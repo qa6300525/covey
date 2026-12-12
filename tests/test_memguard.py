@@ -1,4 +1,4 @@
-"""The memory watchdog (service/memguard.py) and the Bridge's sending of its alerts (app/memguard_alerts.py).
+"""The memory watchdog (service/memguard.py) and the Bridge's sending of its alerts (app/panels/memguard_alerts.py).
 
 Only processes named mgt-* are in the rules' scope (only_comms), so the low test thresholds never touch real
 work; the rg wrapper is exercised on a copy of an rg binary, never on the installed one.
@@ -12,6 +12,7 @@ from pathlib import Path
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import time
 from types import SimpleNamespace
@@ -22,8 +23,8 @@ from support import exec_tempdir
 from support.memguard import GuardCase, alive
 from support.processes import leftover_check
 
-from covey.app import memguard_alerts, pins
-from covey.app.memguard_alerts import MemguardAlerts
+from covey.app.panels import memguard_alerts, pins
+from covey.app.panels.memguard_alerts import MemguardAlerts
 from covey.core.jobs import upsert_job_record
 from covey.service import memguard
 
@@ -112,6 +113,73 @@ class RuleTests(GuardCase):
         self.assertEqual(memguard.thresholds(cfg, 1 << 62), (8192, [32768, 65536, 131072]))  # No limit.
         cfg.update(search_kill_mib=8192, alert_levels_mib=[65536, 32768])
         self.assertEqual(memguard.thresholds(cfg, 16 << 30), (8192, [32768, 65536]))
+        self.assertEqual(memguard.group_threshold_mib(cfg, 230 << 30), 65945)
+        self.assertEqual(memguard.group_threshold_mib(cfg, 16 << 30), 4587)
+        self.assertEqual(memguard.group_threshold_mib(cfg, 1 << 62), 65536)
+        cfg['group_kill_mib'] = 32768
+        self.assertEqual(memguard.group_threshold_mib(cfg, 230 << 30), 32768)
+
+    def test_group_rss_reaps_small_target_swarm_while_preserving_whitelisted_process(self):
+        git_bin = Path(self.bin.name) / 'mgt-git'
+        git_bin.symlink_to(sys.executable)
+        config, data = self.config(
+            only_comms=['mgt-git'],
+            search_names=['mgt-rg'],
+            search_kill_mib=500,
+            group_kill_mib=80,
+            group_min_procs=3,
+            group_target_comms=['mgt-git'],
+            group_protected_cmd_patterns=['keep_resident_marker'],
+            group_cooldown_seconds=60,
+            container_alert_ratio=2.0,
+        )
+        marked = {**os.environ, memguard.TASK_DIR_ENV: '/state/runs/om_swarm'}
+        swarm = [self.start([str(git_bin), '-c', HOLD, '35', '60'], marked) for _ in range(3)]
+        protected_code = HOLD + '  # keep_resident_marker'
+        guarded = self.start([str(git_bin), '-c', protected_code, '35', '60'])
+        time.sleep(0.8)
+
+        beat = self.run_worker(config, 3)
+
+        self.assertEqual(beat['errors'], 0, beat.get('last_error'))
+        for p in swarm:
+            self.assertEqual(p.wait(5), -signal.SIGKILL)
+        self.assertIsNone(guarded.poll(), 'whitelisted process must never be killed by group_rss')
+        kills = [e for e in read_jsonl(data / 'events.jsonl') if e['rule'] == 'group_rss']
+        self.assertEqual(len(kills), 1)
+        self.assertEqual((kills[0]['group_by'], kills[0]['group_key'], kills[0]['killed'], kills[0]['skipped_protected']),
+                         ('comm', 'mgt-git', 3, 1))
+        alerts = [json.loads(p.read_text()) for p in (data / 'outbox').glob('*.json')
+                  if json.loads(p.read_text())['rule'] == 'group_rss']
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(alerts[0]['task_dir'], '/state/runs/om_swarm')
+        self.assertIn('已按进程群终止失控小进程群', alerts[0]['text'])
+        self.assertIn('跳过 1 个白名单进程', alerts[0]['text'])
+
+    def test_group_rss_alerts_only_on_non_target_swarm_below_emergency_ratio(self):
+        worker_bin = Path(self.bin.name) / 'mgt-worker'
+        worker_bin.symlink_to(sys.executable)
+        config, data = self.config(
+            only_comms=['mgt-worker'],
+            search_names=['mgt-rg'],
+            search_kill_mib=500,
+            group_kill_mib=80,
+            group_min_procs=3,
+            group_target_comms=['mgt-git'],
+            group_emergency_container_ratio=2.0,
+            container_alert_ratio=2.0,
+        )
+        swarm = [self.start([str(worker_bin), '-c', HOLD, '35', '60']) for _ in range(3)]
+        time.sleep(0.8)
+
+        beat = self.run_worker(config, 2.5)
+
+        self.assertEqual(beat['errors'], 0, beat.get('last_error'))
+        for p in swarm:
+            self.assertIsNone(p.poll(), 'non-target swarm below emergency container ratio must only alert')
+        evs = [e for e in read_jsonl(data / 'events.jsonl') if e['rule'] == 'group_rss']
+        self.assertEqual(len(evs), 1)
+        self.assertEqual((evs[0]['kind'], evs[0]['result'], evs[0]['killed']), ('alert', 'alert_only', 0))
 
 
 def plain_rg():
@@ -234,7 +302,7 @@ class AlertTests(unittest.TestCase):
             ('oc_owner', '', '【内存看门狗】容器匿名内存已达 81%')])
         self.assertEqual(sorted(p.name for p in self.outbox.iterdir()), [other.name])  # Left for its Bridge.
         self.assertTrue(all(key.startswith('memguard-20261104T') for *_, key in self.sent))
-        # The one at the owner's top level is the Bridge's own message (app/pins.py remember_notice: a reply to it is the
+        # The one at the owner's top level is the Bridge's own message (app/panels/pins.py remember_notice: a reply to it is the
         # butler's); the one in the task's topic is that topic's (2026-11-21 T622).
         self.assertEqual([pins.panel_message(self.state, chat, f'om_sent{n}') for n, (chat, *_) in enumerate(self.sent, 1)],
                          [False, True])
@@ -287,6 +355,75 @@ class CopyTests(unittest.TestCase):
         argv = ['curl', '--token', 'fake-value', 'API_KEY=fake', 'x' * 45, '--password=fake', 'plain']
         self.assertEqual(' '.join(shlex.quote(arg) for arg in memguard.redact_argv(argv)),
                          task_processes.short_command(argv, limit=10_000))
+
+
+class StatusDaemonScanTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+
+    def _add_proc(self, proc_root, pid, state, argv):
+        pdir = proc_root / str(pid)
+        pdir.mkdir(parents=True)
+        # Minimal /proc/<pid>/stat with enough fields for parse_stat (index 21 = rss).
+        fields = [state, '1', str(pid)] + ['0'] * 20
+        (pdir / 'stat').write_text(f'{pid} (python3) ' + ' '.join(fields) + '\n')
+        (pdir / 'cmdline').write_bytes(b'\0'.join(a.encode() for a in argv) + b'\0')
+
+    def test_status_detects_multiple_memguard_daemons_from_proc(self):
+        import contextlib
+        import io
+        proc_root = self.root / 'proc'
+        self._add_proc(proc_root, 101, 'S', ['python3', '-B', '/absolute/.local/libexec/lark-bridge/memguard.py',
+                                             'daemon', '--config', '/absolute/.config/lark-bridge-service/memguard.json'])
+        self._add_proc(proc_root, 202, 'S', ['python3', '-B', '/tmp/agy-home-abc/.local/libexec/lark-bridge/memguard.py',
+                                             'daemon', '--config=/tmp/agy-home-abc/.config/lark-bridge-service/memguard.json'])
+        self._add_proc(proc_root, 303, 'S', ['python3', '-B', '/absolute/.local/libexec/lark-bridge/memguard.py',
+                                             'run', '--config', '/absolute/.config/lark-bridge-service/memguard.json',
+                                             '--parent-pid', '101'])
+        self._add_proc(proc_root, 404, 'Z', ['python3', '-B', '/absolute/.local/libexec/lark-bridge/memguard.py',
+                                             'daemon', '--config', '/z/memguard.json'])
+        self._add_proc(proc_root, 505, 'S', ['python3', '-B', 'other.py', 'daemon'])
+
+        daemons = memguard.list_daemons(str(proc_root))
+        self.assertEqual(daemons, [
+            {'pid': 101, 'config': '/absolute/.config/lark-bridge-service/memguard.json'},
+            {'pid': 202, 'config': '/tmp/agy-home-abc/.config/lark-bridge-service/memguard.json'},
+        ])
+
+        cfg = self.root / 'memguard.json'
+        cfg.write_text(json.dumps({'owner': memguard.OWNER, 'enabled': True}))
+        buf = io.StringIO()
+        with mock.patch.object(memguard, 'query', return_value={'pid': 101}), \
+                mock.patch.object(memguard, 'list_daemons', return_value=daemons), \
+                mock.patch.object(memguard, 'rg_target', return_value=None), \
+                contextlib.redirect_stdout(buf):
+            self.assertEqual(memguard.cmd_status(SimpleNamespace(config=str(cfg))), 0)
+        report = json.loads(buf.getvalue())
+        self.assertTrue(report['running'])
+        self.assertEqual(report['extra_daemon_pids'], [202])
+        self.assertIn('202', report['warning'])
+
+        buf_ok = io.StringIO()
+        with mock.patch.object(memguard, 'query', return_value={'pid': 101}), \
+                mock.patch.object(memguard, 'list_daemons', return_value=[daemons[0]]), \
+                mock.patch.object(memguard, 'rg_target', return_value=None), \
+                contextlib.redirect_stdout(buf_ok):
+            self.assertEqual(memguard.cmd_status(SimpleNamespace(config=str(cfg))), 0)
+        ok_report = json.loads(buf_ok.getvalue())
+        self.assertEqual(ok_report['extra_daemon_pids'], [])
+        self.assertNotIn('warning', ok_report)
+
+        buf_orphan = io.StringIO()
+        with mock.patch.object(memguard, 'query', return_value=None), \
+                mock.patch.object(memguard, 'list_daemons', return_value=[daemons[1]]), \
+                mock.patch.object(memguard, 'rg_target', return_value=None), \
+                contextlib.redirect_stdout(buf_orphan):
+            self.assertEqual(memguard.cmd_status(SimpleNamespace(config=str(cfg))), 0)
+        orphan_report = json.loads(buf_orphan.getvalue())
+        self.assertFalse(orphan_report['running'])
+        self.assertEqual(orphan_report['extra_daemon_pids'], [202])
+        self.assertIn('202', orphan_report['warning'])
 
 
 if __name__ == '__main__':

@@ -21,7 +21,7 @@ WITHDRAW_KIND = "bridge_steer_withdraw"
 INTERRUPT_KIND = "bridge_steer_interrupt"
 # The receipt's buttons in their order, each shown while the record offers it (core/deliveries.py offers).
 # docs/ui.md 第 6 节: verbs, no more than five characters where they can (检查送达状态 and 重新排队执行 in older releases).
-BUTTONS = ((INTERRUPT, "打断它，马上读", INTERRUPT_KIND, "primary"), (WITHDRAW, "撤回", WITHDRAW_KIND, ""),
+BUTTONS = ((INTERRUPT, "马上读", INTERRUPT_KIND, "primary"), (WITHDRAW, "撤回", WITHDRAW_KIND, ""),
            (CHECK, "查送达状态", CHECK_KIND, ""), (REQUEUE, "重新排队", REQUEUE_KIND, "primary"))
 STAGE = {
     "submitting": "已保存，正在送达",
@@ -29,7 +29,7 @@ STAGE = {
     "withdrawn": "已撤回，没有发出",
     # The model takes a supplement in when the step it is on ends: a command or a sub-task can take long
     # (it can be read 45 minutes after 后端已接收; Claude Code reads queued input only then).
-    "sent": "后端已接收 · 当前一步结束后读到",
+    "sent": "已送到 · 做完这一步就读到",
     "read": "模型已读取",
     "refused": "没有发出",
     "uncertain": "送达未确认",
@@ -78,7 +78,7 @@ def stage_line(record):
 def history_lines(record):
     """What happened to it, in the order it happened."""
     steps = [(record.get("saved_at"), "已保存"), (record.get("held_at"), "等任务准备好"),
-             (record.get("sent_at"), "并入本轮请求" if record.get("merged") else "后端已接收"),
+             (record.get("sent_at"), "并入本轮请求" if record.get("merged") else "已送到"),
              (record.get("interrupt_at"), "打断正在跑的命令" if record.get("interrupted") else "试过打断"),
              (record.get("read_at"), "模型已读取"),
              (record.get("withdrawn_at") if record.get("status") == "withdrawn" else None, "已撤回"),
@@ -95,7 +95,7 @@ def history_lines(record):
 
 def requeuing(record) -> bool:
     """A topic's message that went in as it arrived (core/deliveries.py on_arrival) and that its task certainly never
-    took, on its way to a round of its own by itself (app/steering.py requeue_lost): not queued yet."""
+    took, on its way to a round of its own by itself (app/steer/steering.py requeue_lost): not queued yet."""
     lost = record.get("status") == "refused" or (record.get("status") == "sent" and record.get("target_ended")
                                                  and not record.get("merged"))
     return (on_arrival(record) and bool(lost) and not record.get("requeued_job_id")
@@ -169,21 +169,20 @@ def receipt_card(record, *, source=""):
         details.append(source)
     details.append("状态：" + history_lines(record))
     if unread and handled:
-        details.append(f"后端接收了这条补充，但 #{job_id} 在模型读到它之前就结束了，这句话单独排成新一轮。")
+        details.append(f"任务 #{job_id} 在读取该补充前已结束，已单独排入下一轮。")
     elif unread:
-        details.append("后端接收了这条补充，但任务在模型读到它之前就结束了（停止、完成或中断）。需要时"
-                       + ("点“重新排队”，或" if record.get("requeue") else "") + "直接在本话题再发送一次。")
+        details.append("任务在读取该补充前已结束。如需继续，请"
+                       + ("点「重新排队」，或" if record.get("requeue") else "") + "直接在本话题重新发送。")
     elif unread_now(record):
-        details.append("模型在手上这一步（一条命令、一个子任务）结束后才读到补充，长命令在跑时要等它结束。"
-                       + ("点“打断它，马上读”会停掉它正在等的那条命令（不停这一轮），模型马上读到；推送、部署这类命令不打断。"
+        details.append("模型将在当前步骤（命令或子任务）结束后读取补充，跑得久的命令运行时需等待其结束。"
+                       + ("点“马上读”会提前停下当前这条命令（不停这一轮），让模型马上读到；推送、部署类命令不会被打断。"
                           if INTERRUPT in offers(record) else "")
-                       + ("急的补充（带“马上”“立刻”“停”“过期”这类词）送达 20 秒还没读到，会自动打断。"
+                       + ("紧急补充（含“马上”“立刻”“停”“过期”等词）送达 20 秒未读到时将自动打断。"
                           if record.get("stops") else ""))
         if record.get("interrupted"):
-            details.append("停掉的命令：`" + str(record["interrupted"]).replace("`", "'") + "`")
+            details.append("已停止命令：`" + str(record["interrupted"]).replace("`", "'") + "`")
     elif status in {"sent"} and not record.get("merged"):
-        details.append("“后端已接收”表示任务进程已把补充交给模型后端。模型在手上这一步（一条命令、一个子任务）结束后才读到它，"
-                       "长命令或子任务在跑时要等它们结束。Claude 读到后这里变成“模型已读取”；其他后端不提供读取回执，状态停在这里。")
+        details.append("补充已送达，模型将在当前步骤（命令或子任务）结束后读取。Claude 读取后会更新为「模型已读取」；其他模型暂不返回读取状态。")
     if status == "uncertain":
         details.append("不会自动重发。点“查送达状态”重新核对" + ("。" if handled else "；确认没有发出后可重新排队。"))
     if status == "held":
@@ -216,4 +215,4 @@ def receipt_card(record, *, source=""):
             topic_button(label, tone=tone, value={"kind": kind, "topic_id": record.get("topic_id"),
                                                   "token": record.get("token"), "job_id": record.get("job_id")})
             for label, kind, tone in buttons]))
-    return card(elements, summary, update_multi=True)
+    return card(elements, summary, update_multi=True, padding="12px")

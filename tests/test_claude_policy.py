@@ -5,6 +5,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,8 +17,15 @@ from covey.backends.claude.policy import policy_signal
 from covey.core.harness import RunCallbacks, RunInputs, RunRequest
 from covey.core.result import ExecutionOutcome
 from covey.core.process import process_identity
-from covey.app.auto_retry import plan
-from covey.app.outbox import retry_label
+from covey.app.turns.auto_retry import plan
+from covey.app.turns.outbox import retry_label
+
+
+# The task timeout of a fake-CLI run is a safety net, not what a test checks: it starts when the process is spawned and
+# also covers the fake CLI's Python start-up. On a loaded machine (load 350 on 240 cores) 5 s is not enough and the run
+# ends "timeout" before it reads the refusal. Every scenario here ends by itself or is stopped by the policy stop, so a
+# long limit costs no time when the code is right (a regression fails on its assertion, not by waiting for it).
+WIRE_TIMEOUT = 120
 
 
 def refusal(category="cyber", **extra):
@@ -98,7 +106,8 @@ class PolicyTests(unittest.TestCase):
     def test_the_wire_lets_one_subagent_refusal_through_and_says_who_and_doing_what(self):
         def run(scenario):
             events = []
-            ctx = dataclasses.replace(self.ctx, timeout=5, backend_cmd=[sys.executable, str(CLAUDE_JSONL), scenario])
+            ctx = dataclasses.replace(self.ctx, timeout=WIRE_TIMEOUT,
+                                      backend_cmd=[sys.executable, str(CLAUDE_JSONL), scenario])
             answer = ClaudeBackend().run(RunRequest(ctx, "synthetic", callbacks=RunCallbacks(
                 event=lambda kind, data, control: events.append((kind, data))),
                 inputs=RunInputs(threading.Event(), run_id=RUN)))
@@ -107,12 +116,12 @@ class PolicyTests(unittest.TestCase):
         self.assertEqual(answer.outcome.status, "completed")
         self.assertEqual(answer.text, "主任务绕开了被拦的那块")
         self.assertEqual([row["text"] for row in tolerated],
-                         ["子代理「标注第 1 块」在读 chunk01.txt 第 1201–1600 行时被拦（cyber），主任务继续"])
+                         ["子代理「标注第 1 块」在读 chunk01.txt 第 1201–1600 行时被拦（网络安全类），主任务继续"])
         self.assertNotIn("PRIVATE", json.dumps(tolerated, ensure_ascii=False))
         answer, tolerated = run("policy-child-refusal")
         self.assertEqual(answer.outcome.error_code, "policy_refusal")
         self.assertEqual(len(tolerated), 1)
-        self.assertIn("本轮已停止：子代理「标注第 2 块」在读 chunk02.txt 第 1201–1600 行时被拦（cyber）。"
+        self.assertIn("本轮已停止：子代理「标注第 2 块」在读 chunk02.txt 第 1201–1600 行时被拦（网络安全类）。"
                       "这是本任务第 2 次被拦（之前子代理「标注第 1 块」在读 chunk01.txt 第 1201–1600 行时被拦过一次）",
                       answer.outcome.failure_reply(answer.failure_detail))
         self.assertTrue(answer.text.startswith("本轮已停止：子代理「标注第 2 块」"))
@@ -135,7 +144,7 @@ class PolicyTests(unittest.TestCase):
         state.accept(refusal("frontier_llm"))
         ended = state.finish(1, cleanup=False, failure=("timed_out", "settle_timeout"))
         self.assertIn("清理尚未确认", ended.outcome.failure_reply())
-        self.assertIn("frontier_llm", ended.outcome.failure_reply())
+        self.assertIn("前沿模型类", ended.outcome.failure_reply())
         self.assertIsNone(plan(None, None, None, SimpleNamespace(outcome=ended.outcome)))
         self.assertEqual(retry_label({"policy_stop": state.policy_event, "delivery_ok": True}), "")
 
@@ -153,7 +162,8 @@ class PolicyTests(unittest.TestCase):
         for scenario in ("policy-refusal", "policy-child-refusal", "policy-fallback", "policy-child-fallback"):
             with self.subTest(scenario=scenario):
                 processes, saved = [], []
-                ctx = dataclasses.replace(self.ctx, timeout=5, backend_cmd=[sys.executable, str(CLAUDE_JSONL), scenario])
+                ctx = dataclasses.replace(self.ctx, timeout=WIRE_TIMEOUT,
+                                          backend_cmd=[sys.executable, str(CLAUDE_JSONL), scenario])
                 answer = ClaudeBackend().run(RunRequest(ctx, "synthetic", callbacks=RunCallbacks(
                     process=processes.append, verified_reply=saved.append), inputs=RunInputs(threading.Event(), run_id=RUN)))
                 self.assertEqual(answer.outcome.status, "cancelled")
@@ -173,24 +183,25 @@ class PolicyTests(unittest.TestCase):
         self.assertFalse(stopped.delivery_authorized)
         self.assertEqual(stopped.to_dict()["policy_event"], event)
 
-    def test_ordinary_saved_outcomes_keep_the_old_release_wire_shape(self):
+    def test_ordinary_saved_outcomes_keep_their_wire_shape(self):
+        # Every release a rollback may reach reads policy_event (none from before it runs since 0.2.0): always written.
         ordinary = ExecutionOutcome("completed", "", True, True, True, True)
-        legacy_fields = {"status", "error_code", "identity_confirmed", "cleanup_confirmed",
-                         "protection_confirmed", "resume_allowed", "reply_fingerprint"}
-        self.assertEqual(set(ordinary.to_dict()), legacy_fields)
+        fields = {"status", "error_code", "identity_confirmed", "cleanup_confirmed",
+                  "protection_confirmed", "resume_allowed", "reply_fingerprint", "policy_event"}
+        self.assertEqual(set(ordinary.to_dict()), fields)
+        self.assertIsNone(ordinary.to_dict()["policy_event"])
         self.assertEqual(ExecutionOutcome(**ordinary.to_dict()), ordinary)
 
     def test_policy_stop_kills_a_child_that_ignores_term_not_another_task(self):
         other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
         try:
-            ctx = dataclasses.replace(self.ctx, timeout=5,
+            ctx = dataclasses.replace(self.ctx, timeout=WIRE_TIMEOUT,
                 backend_cmd=[sys.executable, str(CLAUDE_JSONL), "policy-child-survivor"])
             answer = ClaudeBackend().run(RunRequest(ctx, "synthetic", inputs=RunInputs(threading.Event(), run_id=RUN)))
             self.assertEqual(answer.outcome.error_code, "policy_refusal")
             child = int((ctx.workdir / 'policy-child.pid').read_text())
-            for _ in range(1000):  # Up to 10 s: a loaded machine takes longer than 1 s to reap it.
-                if process_identity(child) is None:
-                    break
+            reaped = time.monotonic() + 60  # A loaded machine takes longer than 1 s (or 10 s) to reap it.
+            while process_identity(child) is not None and time.monotonic() < reaped:
                 threading.Event().wait(0.01)
             self.assertIsNone(process_identity(child))
             self.assertIsNone(other.poll())

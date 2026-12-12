@@ -1,72 +1,235 @@
-.cv .search-dialog {
-  position: fixed;
-  inset: 0;
-  width: min(720px, calc(100vw - 40px));
-  height: min(620px, calc(100dvh - 80px));
-  max-width: none;
-  max-height: none;
-  margin: auto;
-  padding: 0;
-  overflow: hidden;
-  color: var(--t1);
-  background: var(--bg);
-  border: 1px solid var(--line2);
-  border-radius: 16px;
-  box-shadow: 0 24px 80px rgb(0 0 0 / 28%);
-}
-
-.cv .search-dialog::backdrop {
-  background: rgb(0 0 0 / 36%);
-}
-
-.cv .search-panel, .cv .search-page {
+/* 搜索页（Search.tsx，数据约定 v68）：一个会话一张，卡里一行一处命中；分层靠字重和底色，命中的字用 a-hit 淡底 */
+.cv .sr-in {
   display: flex;
-  flex: 1;
-  flex-direction: column;
-  min-height: 0;
-  height: 100%;
-}
-
-.cv .search-input-row {
-  display: flex;
-  flex: none;
   align-items: center;
-  gap: 12px;
-  padding: 16px;
-  border-bottom: 1px solid var(--line);
+  gap: 8px;
+  min-height: 40px;
+  margin: 0 0 12px;
+  padding: 0 12px;
+  border: 1px solid var(--line2);
+  border-radius: 8px;
+  background: var(--s1);
 }
 
-.cv .search-input-row > svg { color: var(--t3); }
+.cv .sr-in:focus-within {
+  border-color: color-mix(in srgb, var(--a1) 55%, var(--line2));
+}
 
-.cv .search-input-row input {
+.cv .sr-in > svg {
+  width: 16px;
+  height: 16px;
+  color: var(--t3);
+  flex: none;
+}
+
+.cv .sr-in input {
   flex: 1;
   min-width: 0;
-  padding: 4px 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
   color: var(--t1);
   font: inherit;
-  font-size: 16px;
-  background: transparent;
+}
+
+.cv .sr-in input::placeholder {
+  color: var(--t3);
+}
+
+.cv .sr-in button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
   border: 0;
-  outline: none;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--t3);
+  cursor: pointer;
 }
 
-.cv .search-input-row:focus-within { border-bottom-color: var(--a1); }
-.cv .search-hint { padding: 10px 16px 0; color: var(--t3); font-size: 12px; }
-.cv .search-summary { padding: 6px 16px 0; overflow-wrap: anywhere; }
-.cv .search-panel .scroll { overscroll-behavior: contain; }
-.cv .search-panel .col { width: 100%; }
-
-.cv.m .search-dialog {
-  /* Top-layer dialogs reserve their own safe area, independently of page headers. */
-  --search-height: calc(var(--vvh, 100dvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom));
-
-  top: calc(var(--vvt, 0px) + env(safe-area-inset-top));
-  bottom: auto;
-  width: min(720px, calc(100vw - 16px));
-  height: min(620px, calc(var(--search-height) - 24px));
-  margin-top: max(12px, calc((var(--search-height) - 620px) / 2));
-  border-radius: 12px;
+.cv .sr-in button:hover {
+  background: var(--hover);
 }
 
-.cv.m .search-input-row { gap: 8px; padding: 12px; }
-.cv.m .search-input-row .btn { min-width: 36px; min-height: 36px; }
+.cv .sr-in button svg {
+  width: 14px;
+  height: 14px;
+}
+
+.cv .sr-tip {
+  margin: 4px 2px 12px;
+  line-height: 1.6;
+}
+
+.cv .sr-g {
+  margin: 0 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--s1);
+  overflow: hidden;
+}
+
+.cv .sr-gh {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 40px;
+  padding: 8px 12px;
+  color: var(--t2);
+}
+
+.cv .sr-gh:hover,
+.cv .sr-hit:hover,
+.cv .sr-more:hover {
+  background: var(--hover);
+}
+
+.cv .sr-gh b {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--t1);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cv .sr-tag {
+  min-width: 0;
+  max-width: 30%;
+  overflow: hidden;
+  padding: 0 6px;
+  border-radius: 4px;
+  background: var(--s3);
+  color: var(--t3);
+  font-size: 12px;
+  line-height: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: none;
+}
+
+.cv .sr-st {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--t3);
+  font-size: 12px;
+  white-space: nowrap;
+  flex: none;
+}
+
+.cv .sr-meta {
+  margin-left: auto;
+  color: var(--t3);
+  font-size: 12px;
+  white-space: nowrap;
+  flex: none;
+}
+
+.cv .sr-hit {
+  display: flex;
+  gap: 12px;
+  padding: 8px 12px;
+  border-top: 1px solid var(--line);
+  color: var(--t2);
+  line-height: 1.6;
+}
+
+.cv .sr-who {
+  display: flex;
+  flex-direction: column;
+  width: 64px;
+  color: var(--t3);
+  font-size: 12px;
+  line-height: 1.5;
+  flex: none;
+}
+
+.cv .sr-who em {
+  font-style: normal;
+  font-family: var(--mono);
+  font-size: 11px;
+  white-space: nowrap;
+}
+
+.cv .sr-snip {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.cv .sr-more {
+  display: block;
+  padding: 8px 12px 10px 88px;
+  border-top: 1px solid var(--line);
+  color: var(--accent-t);
+  font-size: 12px;
+}
+
+.cv .sr-fetch {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 6px;
+  border: 1px solid var(--line2);
+  border-radius: 4px;
+  color: var(--t3);
+  font-size: 12px;
+  line-height: 18px;
+  flex: none;
+}
+
+.cv .sr-fetch svg {
+  width: 12px;
+  height: 12px;
+}
+
+@media (max-width: 767px) {
+  .cv .sr-in {
+    min-height: 44px;
+  }
+
+  .cv .sr-in button {
+    width: 44px;
+    height: 44px;
+  }
+
+  .cv .sr-gh {
+    min-height: 44px;
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+
+  .cv .sr-gh b {
+    flex: 1 1 60%;
+  }
+
+  .cv .sr-meta {
+    margin-left: 0;
+    width: 100%;
+  }
+
+  .cv .sr-tag {
+    max-width: 45%;
+  }
+
+  .cv .sr-hit {
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .cv .sr-who {
+    flex-direction: row;
+    gap: 8px;
+    width: auto;
+  }
+
+  .cv .sr-more {
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+    padding-left: 12px;
+  }
+}

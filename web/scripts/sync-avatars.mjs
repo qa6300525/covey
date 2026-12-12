@@ -17,7 +17,7 @@ if (fs.existsSync(SRC)) {
   fs.mkdirSync(DST, { recursive: true });
   let copied = 0;
   for (const name of fs.readdirSync(SRC)) {
-    if (!name.endsWith('.png') && name !== 'LICENSE.md') continue;
+    if (!name.endsWith('.png') && !name.endsWith('.webp') && name !== 'LICENSE.md') continue;
     const from = path.join(SRC, name);
     const to = path.join(DST, name);
     if (fs.existsSync(to) && fs.readFileSync(to).equals(fs.readFileSync(from))) continue;

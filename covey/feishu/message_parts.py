@@ -3,9 +3,11 @@ file names given with them (collect_message_parts_named). Pure parsing, nothing 
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 
@@ -18,6 +20,108 @@ FILE_KEY_RE = re.compile(r"\bfile_(?:v\d_[A-Za-z0-9_-]+|[A-Za-z0-9-]{16,})\b")
 RENDERED_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(\s*(img_[A-Za-z0-9_-]+)\s*\)")
 RENDERED_FILE_RE = re.compile(r'<file\s+key="([^"]*)"(?:\s+name="([^"]*)")?\s*/?>')
 PARAGRAPH_RE = re.compile(r"\s*<p>.*</p>\s*", re.DOTALL)
+# The row a Covey card says who speaks in (cards/ui.py ROW_ID): its picture is the speaker's avatar, the card's look and
+# not an image anyone sent, so a quoted or forwarded card does not bring it as one. Feishu gives a card back as it was
+# sent, element ids and all (feishu/message_read.py fetch_message_detail asks for user_card_content).
+SPEAKER_ROW = "speaker_row"
+CARD_NO_TEXT = "[卡片消息，无可提取文本]"
+# Feishu replaces Card 2.0 interactive messages (or unsupported elements in legacy cards) with this legacy-client
+# upgrade prompt in push events and message reads that omit card_msg_content_type=user_card_content.
+CARD_FALLBACK_TEXTS = frozenset({
+    "请升级至最新版本客户端，以查看内容",
+    "请升级客户端至最新版本，以查看内容",
+    "请升级至最新版本以查看内容",
+    "please upgrade to the latest version of the client to view the content",
+    "please update to the latest version to view the content",
+})
+# Feishu's built-in grey rocket PNG (1728x576, 26562 bytes) bundled with whole-card downgrade payloads:
+# Feishu mints a fresh image_key per forward, while the downloaded PNG bytes stay identical.
+CARD_FALLBACK_IMAGE_SIZES = frozenset({26562})
+CARD_FALLBACK_IMAGE_SHA256S = frozenset({
+    "931bf7a54fa7ccf25a2bbdc23118e5809c234742c60adf2e4d8a7772197414d9",
+})
+CARD_FALLBACK_IMAGE_IDS = frozenset({
+    "931bf7a54fa7ccf25a2bbdc23118e580",
+})
+
+
+def is_card_fallback_text(text: str) -> bool:
+    """Whether ``text`` is solely Feishu's legacy-client upgrade prompt for an interactive card."""
+    if not isinstance(text, str):
+        return False
+    return compact_whitespace(text).strip(" 。.!！").lower() in CARD_FALLBACK_TEXTS
+
+
+def is_card_fallback_image_id(ident: str) -> bool:
+    """Whether a 32-char web image id (SHA-256 prefix) matches a known Feishu card fallback placeholder image."""
+    return isinstance(ident, str) and ident.lower() in CARD_FALLBACK_IMAGE_IDS
+
+
+def is_card_fallback_image_file(path: Path | str) -> bool:
+    """Whether ``path`` is a downloaded copy of Feishu's default rocket placeholder PNG."""
+    target = Path(path)
+    try:
+        if target.stat().st_size not in CARD_FALLBACK_IMAGE_SIZES:
+            return False
+        digest = hashlib.sha256()
+        with target.open("rb") as stream:
+            for block in iter(lambda: stream.read(1 << 16), b""):
+                digest.update(block)
+        return digest.hexdigest() in CARD_FALLBACK_IMAGE_SHA256S
+    except OSError:
+        return False
+
+
+def strip_card_fallback_lines(text: str) -> str:
+    """Drop standalone lines equal to Feishu's card upgrade fallback copy, keeping sentences that merely mention it."""
+    if not isinstance(text, str) or not text:
+        return ""
+    lines = text.split("\n")
+    kept = [line for line in lines if not is_card_fallback_text(line)]
+    if len(kept) == len(lines):
+        return text
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+
+
+def _fallback_row_kind(row: list[Any]) -> str:
+    """Classify one row of Feishu's flattened card ``elements: [[...]]``:
+    'drop' when the row carries only the upgrade fallback prompt (plus optional empty text and at most one placeholder img),
+    'partial' when it mixes real content with a fallback text node, or '' for a normal row."""
+    if not row or not all(isinstance(item, dict) for item in row):
+        return ""
+    fallback_texts = 0
+    real_other = 0
+    images = 0
+    for item in row:
+        tag = str(item.get("tag") or "").lower()
+        if tag in {"img", "image"}:
+            images += 1
+        elif tag == "text":
+            raw = item.get("text") if isinstance(item.get("text"), str) else ""
+            if is_card_fallback_text(raw):
+                fallback_texts += 1
+            elif raw.strip():
+                real_other += 1
+        elif tag in {"hr", ""}:
+            continue
+        else:
+            real_other += 1
+    if not fallback_texts:
+        return ""
+    if real_other == 0 and images <= 1:
+        return "drop"
+    return "partial"
+
+
+def is_card_fallback_content(value: Any) -> bool:
+    """Whether ``value`` is Feishu's downgraded flattened interactive-card JSON containing an upgrade placeholder."""
+    parsed = json_object(value)
+    if not isinstance(parsed, dict):
+        return False
+    elements = parsed.get("elements")
+    if not isinstance(elements, list):
+        return False
+    return any(isinstance(row, list) and bool(_fallback_row_kind(row)) for row in elements)
 
 
 def json_object(value: Any) -> Any:
@@ -66,6 +170,8 @@ class _MessageParts:
     image_keys: list[str] = field(default_factory=list)
     file_keys: list[str] = field(default_factory=list)
     names: dict[str, str] = field(default_factory=dict)
+    in_speaker_row: bool = False  # Its images are not collected (SPEAKER_ROW); its words are.
+    in_card_fallback_row: bool = False  # A mixed flattened-card row: skip only its fallback text nodes.
 
     def visit(self, node: Any) -> None:
         node = json_object(node)
@@ -78,7 +184,12 @@ class _MessageParts:
             return
         if not isinstance(node, dict):
             return
+        outer = self.in_speaker_row
+        self.in_speaker_row = outer or node.get("element_id") == SPEAKER_ROW
+        self._visit_dict(node)
+        self.in_speaker_row = outer
 
+    def _visit_dict(self, node: dict[str, Any]) -> None:
         text = self._tag_parts(node, str(node.get("tag") or node.get("type") or "").lower())
         if text is not None:
             self.visit(text)
@@ -92,10 +203,30 @@ class _MessageParts:
         # "columns" are a column set's; a table's column definitions there carry no text.
         for child_key in ("content", "elements", "body", "columns", "zh_cn", "en_us", "items", "files"):
             child = node.get(child_key)
-            if child is not None:
+            if child is None:
+                continue
+            if child_key == "elements" and isinstance(child, list) and any(isinstance(row, list) for row in child):
+                self._visit_flattened_card_elements(child)
+            else:
                 self.visit(child)
 
+    def _visit_flattened_card_elements(self, rows: list[Any]) -> None:
+        """Walk Feishu's flattened card ``elements: [[...]]``, dropping downgrade placeholder rows and their rocket img."""
+        for row in rows:
+            if not isinstance(row, list):
+                self.visit(row)
+                continue
+            kind = _fallback_row_kind(row)
+            if kind == "drop":
+                continue
+            outer = self.in_card_fallback_row
+            self.in_card_fallback_row = outer or kind == "partial"
+            self.visit(row)
+            self.in_card_fallback_row = outer
+
     def _visit_text(self, node: str) -> None:
+        if self.in_card_fallback_row and is_card_fallback_text(node):
+            return
         node = strip_paragraph_markup(node)
         # Remove the whole rendered shell, not just its key: "![Image]()" and
         # '<file key="" .../>' left behind read as broken content.
@@ -104,12 +235,14 @@ class _MessageParts:
                 self.file_keys.append(key)
                 self.names.setdefault(key, name)
         node = RENDERED_FILE_RE.sub("", node)
-        self.image_keys.extend(RENDERED_IMAGE_RE.findall(node))
+        if not self.in_speaker_row:
+            self.image_keys.extend(RENDERED_IMAGE_RE.findall(node))
         node = RENDERED_IMAGE_RE.sub("", node)
         found_images = IMAGE_KEY_RE.findall(node)
         found_files = FILE_KEY_RE.findall(node)
         if found_images or found_files:
-            self.image_keys.extend(found_images)
+            if not self.in_speaker_row:
+                self.image_keys.extend(found_images)
             self.file_keys.extend(found_files)
             display_text = re.sub(
                 r"\[(?:Image|File|Media)\s*:?\s*(?:img[_a-zA-Z0-9-]*|file[_a-zA-Z0-9-]*)?\]",
@@ -142,7 +275,7 @@ class _MessageParts:
         elif tag == "div":
             fields = node.get("fields") if isinstance(node.get("fields"), list) else []
             return [node.get("text"), *(f.get("text") for f in fields if isinstance(f, dict))]
-        elif tag in {"img", "image"}:
+        elif tag in {"img", "image"} and not self.in_speaker_row:
             for key_name in ("image_key", "img_key", "key"):
                 key = node.get(key_name)
                 if isinstance(key, str) and key:
@@ -158,7 +291,7 @@ class _MessageParts:
         """Keys any node may carry, whatever its tag, and the file name given with a file key."""
         for key_name in ("image_key", "img_key"):
             key = node.get(key_name)
-            if isinstance(key, str) and key:
+            if isinstance(key, str) and key and not self.in_speaker_row:
                 self.image_keys.append(key)
         file_key = node.get("file_key")
         if isinstance(file_key, str) and file_key:

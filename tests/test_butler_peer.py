@@ -11,8 +11,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from covey.app import butler_peer, butler_tools, project_lead, prompts
-from covey.app.web_push_client import WebError
+from covey.app import butler_peer, prompts
+from covey.app.butler import butler_tools
+from covey.app.project import project_lead
+from covey.app.web.web_push_client import WebError
 from covey.core import butler, butler_mcp, butler_requests, butler_tool_specs, web_sync
 
 
@@ -251,7 +253,7 @@ class ButlerPeerHandlersTest(unittest.TestCase):
             serving=lambda chat: mock.MagicMock(__enter__=lambda s: None, __exit__=lambda s, *a: False),
             chat=lambda: "oc_owner",
         )
-        tools = butler_tools.ButlerTools(env, handlers={"peer_nodes": slow_peer, "workspaces_list": fast_local})
+        tools = butler_tools.ButlerTools(env, handlers={"peer_nodes": slow_peer, "repos_list": fast_local})
         tools.refusal = lambda req: None
 
         req_dir = butler_requests.folder(self.root)
@@ -263,7 +265,7 @@ class ButlerPeerHandlersTest(unittest.TestCase):
             encoding="utf-8",
         )
         (req_dir / f"{local_req_id}.json").write_text(
-            json.dumps({"id": local_req_id, "tool": "workspaces_list", "args": {}, "job_key": "job-1", "created_at": now + 0.01}),
+            json.dumps({"id": local_req_id, "tool": "repos_list", "args": {}, "job_key": "job-1", "created_at": now + 0.01}),
             encoding="utf-8",
         )
 

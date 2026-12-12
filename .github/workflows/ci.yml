@@ -26,15 +26,45 @@ jobs:
         python-version: ["3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install pyflakes
-        run: python -m pip install pyflakes
+      - name: Install pyflakes and hypothesis
+        # hypothesis drives the property tests that hold the code to formal/'s models (tests/test_formal_*.py).
+        run: python -m pip install pyflakes "hypothesis>=6.100"
       - name: Static checks
         run: |
           python -m pyflakes covey bin tests scripts
           bash -n install scripts/*.sh web/scripts/*.sh web/deploy/selfhost/build.sh
+      - name: Code taste check
+        run: |
+          base=""
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            if git rev-parse --verify HEAD^2 >/dev/null 2>&1; then
+              base="HEAD^1"
+            else
+              for cand in "origin/${{ github.base_ref }}" "${{ github.event.pull_request.base.sha }}"; do
+                if [ -n "$cand" ] && git cat-file -e "${cand}^{commit}" 2>/dev/null; then
+                  base="$cand"
+                  break
+                fi
+              done
+            fi
+          else
+            cand="${{ github.event.before }}"
+            if [ -n "$cand" ] && [ "$cand" != "0000000000000000000000000000000000000000" ] && git cat-file -e "${cand}^{commit}" 2>/dev/null; then
+              base="$cand"
+            else
+              base=$(git rev-parse --verify HEAD~1 2>/dev/null || true)
+            fi
+          fi
+          if [ -n "$base" ]; then
+            python scripts/code_taste_check.py --base "$base" --strict
+          else
+            echo "code_taste_check: skipped (no reachable base commit)"
+          fi
       - name: Privacy check (generic rules)
         run: python scripts/privacy_check.py
       - name: Documentation links
@@ -58,13 +88,16 @@ jobs:
           python -B scripts/test_map.py run --why ci-retry $modules
 
   web:
-    # The web workbench (web/): lint, its unit tests and the self-hosted build.
+    # The web workbench (web/): lint, its unit tests, the generated look files, the one-command deploy script's tests and both
+    # builds (the hosted app's and the self-hosted one).
     runs-on: ubuntu-latest
     defaults:
       run:
         working-directory: web
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v7
         with:
           node-version: 22
@@ -84,5 +117,15 @@ jobs:
             npm run "$name"
             echo "::endgroup::"
           done
+      - name: Generated look files
+        # look.gen.ts and look.gen.css are made from look.json by scripts/gen-look.mjs; a change to one alone fails here.
+        run: node scripts/gen-look.mjs --check
+      - name: Deploy script tests
+        # The one-command deploy to the app platform (web/deploy/, docs/web.md) against a fake lark-cli and local git
+        # repositories: no network, no Feishu (npm run check:deploy, Python's unittest).
+        run: npm run check:deploy
+      - name: Build (hosted app)
+        # What the hosted app's own build runs (scripts/build.sh): the server, then the client with the platform's Vite preset.
+        run: npm run build:hosted
       - name: Build (self-hosted)
         run: npm run build:selfhost

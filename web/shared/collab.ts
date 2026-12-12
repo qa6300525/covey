@@ -1,7 +1,7 @@
 /**
  * 多参与者协作的契约，网页一侧（docs/web.md「协作与三层记忆」；规则的原件是 Covey 的 core/collab.py，
  * 对照测试 tests/test_collab.py 逐条搬到了 scripts/collab.test.mjs）。
- * - route：主人这句话交给谁、谁汇总。大厅不 @ 交给管家；单 @ 直达（可以是普通话题）；多 @ 是协作，汇总方按引用、主人的选择、
+ * - route：用户这句话交给谁、谁汇总。大厅不 @ 交给管家；单 @ 直达（可以是普通话题）；多 @ 是协作，汇总方按引用、用户的选择、
  *   第一个点到的普通话题（输入框写明、可以改）定；只点了负责人由管家归口；协助方超过 3 位发起前就拒。
  * - 两张状态表的词、首版限额；推来的协作条目和一轮的 collab 字段按这里认（collabOf、turnCollabOf），认不出的不画。
  * 纯数据和函数，前后端和测试共用，所以只从 api.interface 取类型，不引别的模块。
@@ -14,7 +14,7 @@ export const BUTLER: Role = 'butler';
 export const LEAD: Role = 'lead';
 export const TOPIC: Role = 'topic';
 
-/** 主人在哪说的：大厅（飞书私聊顶层）或一个话题（话题页、话题串） */
+/** 用户在哪说的：大厅（飞书私聊顶层）或一个话题（话题页、话题串） */
 export type Where = 'room' | 'topic';
 export const ROOM: Where = 'room';
 export const IN_TOPIC: Where = 'topic';
@@ -35,7 +35,7 @@ export const QUEUE_SECONDS = 600;
 export const WINDOW_SECONDS = 1800;
 export const tooMany = (m: number): string => `一次最多请 ${HELPERS_NAMED} 位协助，这次点了 ${m} 位：先少点几位`;
 
-/** 一次协作：咨询还在外面时 open，汇总方交了结论 done，主人停了 cancelled */
+/** 一次协作：咨询还在外面时 open，汇总方交了结论 done，用户停了 cancelled */
 export const OPEN = 'open';
 export const DONE = 'done';
 export const CANCELLED = 'cancelled';
@@ -43,7 +43,7 @@ export const COLLAB_TRANSITIONS: Record<string, readonly string[]> = { [OPEN]: [
 /** 协作本身在界面上的词（docs/glossary.md 状态词） */
 export const COLLAB_WORDS: Record<string, string> = { [OPEN]: '在做', [DONE]: '做完', [CANCELLED]: '已停止' };
 
-/** 一次咨询：待校验 → 排队 → 已接手 → 已答复 → 已被汇总方读取；或未接手、失败、到期、已取消 */
+/** 一次咨询：待校验 → 排队 → 已接手 → 已答复 → 已被汇总方读取；或未接手、停住了、到期、已取消 */
 export const CHECKING = 'checking';
 export const QUEUED = 'queued';
 export const TAKEN = 'taken';
@@ -65,7 +65,7 @@ export const ASK_TRANSITIONS: Record<string, readonly string[]> = {
 };
 export const ASK_WORDS: Record<string, string> = {
   [CHECKING]: '待校验', [QUEUED]: '排队', [TAKEN]: '已接手', [REPLIED]: '已答复', [READ]: '已被汇总方读取',
-  [NOT_TAKEN]: '未接手', [FAILED]: '失败', [EXPIRED]: '到期', [CANCELLED]: '已取消',
+  [NOT_TAKEN]: '未接手', [FAILED]: '停住了', [EXPIRED]: '到期', [CANCELLED]: '已取消',
 };
 /** 还能停的咨询（排着队或在跑）：停这件事停的就是它们 */
 export const ASK_LIVE: ReadonlySet<string> = new Set<string>([CHECKING, QUEUED, TAKEN]);
@@ -90,7 +90,7 @@ export interface QuoteOf {
   integrator?: Participant | null;
 }
 
-/** 主人说的一句：点到的人（mentions，按点的顺序，不从正文里猜）、引用、主人选的汇总方 */
+/** 用户说的一句：点到的人（mentions，按点的顺序，不从正文里猜）、引用、用户选的汇总方 */
 export interface Entry {
   where?: Where;
   here?: Participant | null;
@@ -140,7 +140,7 @@ function collabRoute(owner: Participant, others: readonly (Participant | null | 
 /**
  * 交付归谁（同 core/collab.py 的 route，第一条适用的规则说了算）：
  * 1. 引用了一次协作里的话：那次协作，它的汇总方；点到的人再问一次。
- * 2. 主人选了汇总方：那一位，其余协助。
+ * 2. 用户选了汇总方：那一位，其余协助。
  * 3. 在话题里：这个话题汇总，点到的人协助（没点人就是原来那样直达它）。
  * 4. 大厅、没点人：引用的那位（管家的话是管家），否则管家。
  * 5. 点了一位：照原来交给它（管家就是管家）。

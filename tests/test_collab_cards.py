@@ -1,4 +1,4 @@
-"""协作卡 (cards/collab_card.py, app/collab_cards.py, docs/architecture.md 多参与者协作 · 两端): the card drawn from the record's
+"""协作卡 (cards/collab_card.py, app/collab/collab_cards.py, docs/architecture.md 多参与者协作 · 两端): the card drawn from the record's
 view, sent in the integrator's thread, redrawn when the record says something new, and its 停止这次协作 that acts through
 ``Collaboration.stop`` once; nothing at all with COVEY_COLLAB off."""
 from __future__ import annotations
@@ -12,7 +12,7 @@ from unittest import mock
 from support.fake_lark import FakeCardKit
 from test_collab_flow import Case
 
-from covey.app import collab_cards, collab_channel
+from covey.app.collab import collab_cards, collab_channel
 from covey.app.card_actions import ACTIONS
 from covey.cards import collab_card as view
 from covey.cards.card_cost import CARD_COST_BUDGET, card_cost
@@ -54,7 +54,7 @@ class BuildTest(Case):
         pending = ask(to="c" * 16, state=collab.TAKEN, number=1)
         built = view.collab_card(sample(asks=[answered, pending]))
         text = texts(built)
-        self.assertEqual(built["header"]["title"]["content"], "🤝 协作 · 由 T3 汇总")
+        self.assertEqual(built["header"]["title"]["content"], "协作 · 由 T3 汇总")
         self.assertIn("汇总方", text)
         self.assertIn("T5", text)
         self.assertIn("负责人（迁移）", text)
@@ -71,7 +71,7 @@ class BuildTest(Case):
     def test_the_owner_names_win_over_the_labels_and_a_clarification_says_so(self):
         built = view.collab_card(sample(asks=[ask(number=2, state=collab.QUEUED)]), names={"a" * 16: "管家"})
         text = texts(built)
-        self.assertEqual(built["header"]["title"]["content"], "🤝 协作 · 由 管家 汇总")
+        self.assertEqual(built["header"]["title"]["content"], "协作 · 由 管家 汇总")
         self.assertIn("澄清", text)
         self.assertNotIn("咨询 ·", text)
 
@@ -148,7 +148,7 @@ class SendTest(CardCase):
     def test_starting_sends_the_card_in_the_integrators_thread_and_no_line_says_the_same_again(self):
         record = self.begin()
         [create] = [call for call in self.fake.calls if call.method == "POST"]
-        self.assertEqual(create.created["header"]["title"]["content"], f"🤝 协作 · 由 {self.label(self.integrator)} 汇总")
+        self.assertEqual(create.created["header"]["title"]["content"], f"协作 · 由 {self.label(self.integrator)} 汇总")
         self.assertIn(self.label(self.helper), texts(create.created))
         sent = self.fake.send.call_args
         self.assertEqual(sent.kwargs["reply_to_message_id"], "om_i")  # The thread of the integrator.
@@ -169,7 +169,7 @@ class SendTest(CardCase):
         self.assertEqual(self.record()["card"]["message_id"], "om_collab_card")
 
     def test_nothing_is_sent_with_the_switch_off(self):
-        with mock.patch.dict(os.environ, {turn_source.SWITCH: ""}):
+        with mock.patch.dict(os.environ, {turn_source.SWITCH: "0"}):
             self.end(self.root_turn(self.integrator, [{"to": self.label(self.helper), "question": "?"}]))
             self.assertFalse(self.flow.cards.refresh(self.ctx, "anything"))
             self.assertIsNone(self.flow.cards.claim(self.ctx, {"chat_id": "chat"}, {"kind": view.KIND, "collab": "x"}, True))

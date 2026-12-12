@@ -1,4 +1,4 @@
-"""协作的执行闭环 (app/collab_flow.py, docs/architecture.md 多参与者协作; 验收矩阵 C1–C9): the owner's turn of a topic asks
+"""协作的执行闭环 (app/collab/collab_flow.py, docs/architecture.md 多参与者协作; 验收矩阵 C1–C9): the owner's turn of a topic asks
 another topic; the ask runs in a channel of its own, a read-only fork of the helper's session, with no card; its authorized
 reply goes back to the integrator, whose continuation delivers; and the helper's own things are exactly as they were
 (R17/R18): its session pointer, history, 回退 marker, records and latest delivery, the butler's snapshot record, a lead's
@@ -13,7 +13,8 @@ from pathlib import Path
 from unittest import mock
 
 from support.world import UnifiedCase
-from covey.app import collab_channel, collab_flow, tool_limits
+from covey.app.turns import tool_limits
+from covey.app.collab import collab_channel, collab_flow
 from covey.core import collab, projects, turn_source
 from covey.core import collab_records as records
 from covey.core.harness import CONSULT, TOOL_LIMIT, JobCancelled
@@ -38,7 +39,7 @@ class Case(UnifiedCase):
         super().setUp()
         self.enterContext(mock.patch.dict(os.environ, {turn_source.SWITCH: "1"}))
         self.app.runtime.access.agent_chat = lambda chat, group=None: chat == "chat"
-        # The 协作卡 (app/collab_cards.py) is not sent here (tests/test_collab_cards.py has its own CardKit): the line it would
+        # The 协作卡 (app/collab/collab_cards.py) is not sent here (tests/test_collab_cards.py has its own CardKit): the line it would
         # replace goes out as the fallback, and no request leaves for Feishu.
         self.app.messenger.create_and_send_card = mock.Mock(return_value=("", ""))
         self.state = self.ctx.state_dir
@@ -47,7 +48,8 @@ class Case(UnifiedCase):
 
     def topic(self, mid, *, status="done", session=True):
         """A topic of the owner's private chat on Claude Code whose first turn ended ``status``: its id."""
-        self.receive(mid, "initial " + mid)
+        with mock.patch("covey.app.submission.start_at_once", return_value=False):
+            self.receive(mid, "initial " + mid)
         _, ctx = self.route(mid)
         self.app.topics.select_harness(ctx, "chat", "claude")
         app, ctx = self.route(mid)
@@ -171,7 +173,7 @@ class StartTest(Case):
         self.assertEqual(self.queued(), [])
 
     def test_a_task_runner_after_its_turn_leaves_it_to_the_bridge(self):
-        # app/job_dispatch.py runs the end-of-turn hooks in the runner too: only the Bridge writes and queues.
+        # app/turns/job_dispatch.py runs the end-of-turn hooks in the runner too: only the Bridge writes and queues.
         helper, integrator = self.topic("om_h"), self.topic("om_i")
         self.app.runtime.runner = object()
         self.end(self.root_turn(integrator, [{"to": self.label(helper), "question": "?"}]))
@@ -182,7 +184,7 @@ class StartTest(Case):
 
     def test_off_nothing_is_read_or_written(self):
         helper, integrator = self.topic("om_h"), self.topic("om_i")
-        with mock.patch.dict(os.environ, {turn_source.SWITCH: ""}):
+        with mock.patch.dict(os.environ, {turn_source.SWITCH: "0"}):
             self.end(self.root_turn(integrator, [{"to": self.label(helper), "question": "?"}]))
             self.assertEqual(self.flow.threads(), ())
         self.assertFalse((self.state / records.FOLDER).exists())
@@ -224,7 +226,7 @@ class ReceiverTest(Case):
         helper, integrator = self.topic("om_h"), self.topic("om_i")
         upsert_job_record(self.state, "om_busy", job_id=60, topic_id=helper, chat_id="chat", status="running",
                           message_id="om_busy")
-        with mock.patch.dict(os.environ, {"COVEY_COLLAB_QUEUE_SECONDS": "60", "COVEY_COLLAB_WINDOW_SECONDS": "120"}):
+        with mock.patch.object(collab, "QUEUE_SECONDS", 60), mock.patch.object(collab, "WINDOW_SECONDS", 120):
             ask = self.ask(helper, integrator)
             record = self.record()
             self.assertAlmostEqual(ask["deadline"] - ask["created_at"], 60, delta=1)
@@ -237,26 +239,41 @@ class ReceiverTest(Case):
         integrator, waiting = self.topic("om_i"), self.topic("om_w", status="waiting_user")
         ask = self.ask(waiting, integrator)
         self.assertEqual(ask["state"], collab.NOT_TAKEN)
-        self.assertIn("在等主人回答", ask["reason"])
+        self.assertIn("正在等待你回答问题", ask["reason"])
         self.assertEqual(find_job_record(self.state, "om_w")["status"], "waiting_user")
         [reply] = self.queued()  # The integrator goes on with the gap.
         self.assertEqual(reply.topic_id, integrator)
 
     def test_a_helper_the_owner_stopped_or_that_never_started_is_not_taken(self):
-        from covey.app import collab_checks as checks
+        from covey.app.collab import collab_checks as checks
 
         integrator, stopped = self.topic("om_i"), self.topic("om_s", status="cancelled")
         upsert_job_record(self.state, "om_s", cancel_requested_by="card", timings={"backend_requested": time.time()},
                           execution_status="cancelled")
         ask = self.ask(stopped, integrator)
         self.assertEqual(ask["state"], collab.NOT_TAKEN)
-        self.assertIn("主人停了", ask["reason"])
-        self.receive("om_new", "还没开始")
+        self.assertIn("已被手动停止", ask["reason"])
+        with mock.patch("covey.app.submission.start_at_once", return_value=False):
+            self.receive("om_new", "还没开始")
         _, ctx = self.route("om_new")
         self.assertEqual(checks.receiver_now(self.app.runtime, self.state, "chat", ctx.topic_id), checks.NEVER_RAN)
 
+    def test_a_helper_whose_latest_task_a_lead_handed_it_the_owner_stopped_is_not_taken(self):
+        """T990: only a task of the owner's words counted, so his stop of a lead's hand-on did not hold (core/jobs.py
+        stopped_by_owner is the one reading, the lead's too). The lead's own stop of it does not hold."""
+        from covey.app.collab import collab_checks as checks
+        from covey.core import turn_source
+
+        helper = self.topic("om_h")
+        upsert_job_record(self.state, "lead-hand", job_id=70, topic_id=helper, chat_id="chat", status="cancelled",
+                          message_id="lead-hand", cancel_requested_by="card", execution_status="cancelled",
+                          timings={"backend_requested": time.time()}, turn_source=turn_source.stamp(turn_source.LEAD))
+        self.assertEqual(checks.receiver_now(self.app.runtime, self.state, "chat", helper), checks.STOPPED)
+        upsert_job_record(self.state, "lead-hand", cancel_requested_by="lead")
+        self.assertEqual(checks.receiver_now(self.app.runtime, self.state, "chat", helper), checks.IDLE)
+
     def test_a_topic_on_a_device_or_on_a_harness_without_the_capability_is_not_taken(self):
-        from covey.app import collab_checks as checks
+        from covey.app.collab import collab_checks as checks
         from covey.core import devices
         from covey.core.harness import HarnessCapabilities
 
@@ -270,15 +287,15 @@ class ReceiverTest(Case):
         self.assertEqual((ask["state"], ask["reason"]), (collab.NOT_TAKEN, checks.DEVICE))
         other = self.topic("om_p")
         who = checks.participant(self.state, "chat", integrator)
-        for caps in (HarnessCapabilities(read_only=True), HarnessCapabilities(collab=True)):
+        for caps in (HarnessCapabilities(read_only=True), HarnessCapabilities()):  # consult alone lets it be asked.
             with mock.patch.object(checks, "capabilities", return_value=(self.app.apps["claude"], caps)):
                 reason = checks.helper_refusal(self.app.topics, self.state, "chat", who, other, owner_named=True)
-            self.assertIn("还不能只读咨询", reason)
+            self.assertIn("暂不支持只读咨询", reason)
 
     def test_every_helper_refused_by_the_checks_starts_nothing_and_its_topic_says_why(self):
         """T1178: both helpers on a Harness that could not be asked, and still a 协作卡 (0/2 已答复) and an empty round of
         summing up. Now nothing starts: no record, no card, no continuation; the integrator's topic has one line."""
-        from covey.app import collab_checks as checks
+        from covey.app.collab import collab_checks as checks
         from covey.core import devices
 
         first, second, integrator = self.topic("om_h1"), self.topic("om_h2"), self.topic("om_i")
@@ -300,15 +317,12 @@ class ReceiverTest(Case):
         self.assertIn("所用 Harness 不支持只读咨询的", collab_flow.RULE)
         self.assertIn("不要只留一句“等答复”", collab_flow.RULE)
 
-    def test_redaction_on_one_side_only_and_another_project_unnamed_are_not_taken(self):
-        from covey.app import collab_checks as checks
+    def test_another_project_unnamed_is_not_taken(self):
+        from covey.app.collab import collab_checks as checks
 
         helper, integrator = self.topic("om_h"), self.topic("om_i")
         who = checks.participant(self.state, "chat", integrator)
         data = load_topic(self.state, helper)
-        write_json(topic_file(self.state, helper), {**data, "redaction": True}, ensure_ascii=False)
-        self.assertEqual(checks.helper_refusal(self.app.topics, self.state, "chat", who, helper, owner_named=True),
-                         checks.REDACTION)
         write_json(topic_file(self.state, helper), {**data, "project": {"id": "p1p1p1", "role": projects.MEMBER}},
                    ensure_ascii=False)
         self.assertIn("跨专项", checks.helper_refusal(self.app.topics, self.state, "chat", who, helper, owner_named=False))
@@ -319,7 +333,7 @@ class ReceiverTest(Case):
         self.app.runtime.access.agent_chat = lambda chat, group=None: False
         self.end(self.root_turn(integrator, [{"to": self.label(helper), "question": "?"}]))
         self.assertEqual(records.records(self.state), [])
-        self.assertTrue(any("协作只在主人的私聊里发起" in text for text in self.said()))
+        self.assertTrue(any("仅支持在用户私聊中发起协作" in text for text in self.said()))
 
 
 class AnswerTest(Case):
@@ -373,7 +387,7 @@ class AnswerTest(Case):
         self.assertEqual(turn_source.kind(reply), turn_source.REPLY)
         self.assertFalse(turn_source.behavior(reply).owner_words)
         self.assertIn("定的是方案 B", reply.user_text)
-        self.assertIn("主人的原话", reply.user_text)
+        self.assertIn("用户的原话", reply.user_text)
         lines = self.said()[said:]
         self.assertEqual(len([text for text in lines if text.startswith("🤝 已协助")]), 1)
         # Nothing of the ask in the helper's own records; its latest delivery is its own.
@@ -428,7 +442,7 @@ class AnswerTest(Case):
         [reply] = self.queued()
         note = collab_flow.goal_note(context_for_job(self.app.apps["claude"].harness.context, reply), reply)
         self.assertIn("改成要方案 C 的数据", note)
-        self.assertIn("以主人最新的要求为准", note)
+        self.assertIn("以用户最新的要求为准", note)
 
     def test_a_clarification_goes_on_the_same_fork_or_forks_anew_when_the_helper_ran_since(self):
         job = self.asked()
@@ -519,6 +533,66 @@ class AnswerTest(Case):
         self.assertEqual(self.record()["asks"][0]["state"], collab.READ)
         self.assertEqual(len(self.queued()), 1)  # One continuation, not two.
 
+    def continued(self):
+        """The integrator's first continuation, queued once the helper answered."""
+        job = self.asked()
+        self.answer(job, "方案 B")
+        [reply] = self.queued()
+        return reply
+
+    def test_a_failed_continuation_is_queued_once_more_then_the_collaboration_ends_with_a_line(self):
+        """W2-C: one that did not end well is queued again under a message id of its own (the failed one's 检查并继续 finds
+        nothing to retry); the second ends the collaboration as the Bridge's and says so in the integrator's topic."""
+        reply = self.continued()
+        cid = self.record()["id"]
+        self.answer(reply, "", status="failed")
+        [again] = self.queued()
+        self.assertEqual(again.message_id, collab.reply_message(cid, 1, 2))
+        self.assertEqual(turn_source.kind(again), turn_source.REPLY)
+        record = self.record()
+        self.assertEqual((record["state"], record["replies"][0]["state"], record["replies"][0]["attempt"]), (collab.OPEN, "queued", 2))
+        self.assertEqual(find_job_record(self.state, reply.message_id)["retried_by"], again.message_id)
+        said = len(self.said())
+        self.answer(again, "", status="failed")
+        record = self.record()
+        self.assertEqual((record["state"], record["stopped_by"]), (collab.CANCELLED, "bridge"))
+        self.assertEqual(self.queued(), [])
+        [line] = [text for text in self.said()[said:] if "Bridge 取消了这次协作" in text]
+        self.assertIn("试了 2 次", line)
+        self.flow.tick(self.ctx, now=time.time() + collab_flow.LOST + 1)  # Nothing is open any more: nothing again.
+        self.assertEqual(self.queued(), [])
+
+    def stopped_by(self, by):
+        reply = self.continued()
+        upsert_job_record(self.state, reply.message_id, **({"cancel_requested_by": by} if by else {}))
+        self.answer(reply, "", status="cancelled")
+        [again] = self.queued()
+        self.assertEqual(again.message_id, collab.reply_message(self.record()["id"], 1, 2))
+        self.assertEqual(self.record()["state"], collab.OPEN)
+
+    def test_a_continuation_stopped_with_no_name_is_not_taken_for_the_owners_stop(self):
+        """W2-C: a stop that names nobody was taken for the owner's card before, and the collaboration was cancelled."""
+        self.stopped_by("")
+
+    def test_a_continuation_the_lead_stopped_is_queued_once_more(self):
+        self.stopped_by("lead")
+
+    def test_the_owner_stopping_the_continuation_still_cancels_it_as_his(self):
+        reply = self.continued()
+        upsert_job_record(self.state, reply.message_id, cancel_requested_by="card")
+        self.answer(reply, "", status="cancelled")
+        record = self.record()
+        self.assertEqual((record["state"], record["stopped_by"]), (collab.CANCELLED, "owner"))
+        self.assertEqual(self.queued(), [])
+
+    def test_an_automatic_retry_to_come_is_waited_for(self):
+        reply = self.continued()
+        upsert_job_record(self.state, reply.message_id, auto_retry_state="pending")
+        self.answer(reply, "", status="failed")
+        self.assertEqual(self.queued(), [])
+        record = self.record()
+        self.assertEqual((record["state"], record["replies"][0]["state"]), (collab.OPEN, "failed"))
+
     def test_a_continuation_retried_from_its_card_keeps_its_source(self):
         job = self.asked()
         self.answer(job, "方案 B")
@@ -536,7 +610,7 @@ class ParticipantsTest(Case):
     """The butler and a lead can be asked: their snapshot or state pack is read, never saved or taken (R17)."""
 
     def test_a_leads_receipts_stay_untaken_and_the_pack_is_read_only(self):
-        from covey.app import project_lead
+        from covey.app.project import project_lead
 
         lead_record = {"id": "p1p1p1", "name": "迁移", "chat_id": "chat", "lead_topic_id": projects.lead_topic_id("chat", "p1p1p1"),
                        "threads": [], "state": projects.ACTIVE, "goal": "迁完"}
@@ -548,7 +622,7 @@ class ParticipantsTest(Case):
         self.assertEqual(saved["taken_by"], "")
 
     def test_the_butlers_snapshot_record_is_not_saved_by_a_consult(self):
-        from covey.app import butler as butler_app
+        from covey.app.butler import butler as butler_app
         from covey.core import butler
 
         path = topic_file(self.state, butler.butler_topic_id("chat")).parent / butler_app.SNAPSHOT
@@ -565,7 +639,7 @@ class ReceiptTest(Case):
     """Package D's receipts: an answer goes into the lead's inbox and wakes nobody; a gap the integrator cannot close wakes."""
 
     def test_answered_never_wakes_and_a_gap_always_does(self):
-        from covey.app import project_loop
+        from covey.app.project import project_loop
 
         with mock.patch.dict(os.environ, {projects.AUTOWAKE_ENV: "1"} if hasattr(projects, "AUTOWAKE_ENV") else {}):
             self.assertFalse(project_loop.autowake_due([{"kind": collab.RECEIPT_ANSWERED}]))
@@ -573,7 +647,7 @@ class ReceiptTest(Case):
         self.assertTrue(project_loop.autowake_due([{"kind": "start"}, {"kind": collab.RECEIPT_ANSWERED}]))
 
     def test_a_project_members_ask_writes_the_answered_receipt_and_its_gap_the_gap(self):
-        from covey.app import project_lead
+        from covey.app.project import project_lead
 
         self.enterContext(mock.patch.dict(os.environ, {projects.ENV: "1"}))
         helper, integrator = self.topic("om_h"), self.topic("om_i")
@@ -642,7 +716,8 @@ class HandBackTest(Case):
         remember_topic_message(self.state, self.helper, "chat", mid)
         target = app.submission.event_context(app.harness.context, {"chat_id": "chat", "message_id": mid})
         self.assertEqual(target.topic_id, self.helper)
-        app.submission.enqueue_chat_job(target, "审一遍", "chat", mid, prompt_content="审一遍", sender_id="owner")
+        app.submission.enqueue_chat_job(target, "审一遍", "chat", mid, prompt_content="审一遍", sender_id="owner",
+                                        source=turn_source.stamp(turn_source.RELAY, via="butler"))
         [job] = self.queued()
         return job
 
@@ -706,6 +781,56 @@ class HandBackTest(Case):
         self.assertEqual((record["state"], record["stopped_by"]), (collab.CANCELLED, "owner"))
         self.assertEqual(self.queued(), [])
 
+    def test_non_owner_cancelled_helper_turn_and_explicit_stop_topic_settle_hand_back(self):
+        # 1. 来源为空的 cancelled（如超时或中断、可能还会自动恢复）不提前收口，留给 24h 过期兜底
+        self.linked()
+        job_unattributed = self.helper_turn("om_h_unattributed")
+        upsert_job_record(self.state, job_unattributed.message_id, status="cancelled")
+        self.app.runtime.unregister_reply_job(job_unattributed)
+        self.flow.after_runner(job_unattributed, self.ctx)
+        record = self.record()
+        self.assertEqual((record["state"], record["asks"][0]["state"]), (collab.OPEN, collab.TAKEN))
+        # 2. 明确来源的非主人停止（如 guard / lead / member 等在 STOP_SOURCES 中）时 follow 立即收口交回
+        job = self.helper_turn("om_h_guard")
+        upsert_job_record(self.state, job.message_id, status="cancelled", cancel_requested_by="guard")
+        self.app.runtime.unregister_reply_job(job)
+        self.flow.after_runner(job, self.ctx)
+        record = self.record()
+        self.assertEqual((record["state"], record["asks"][0]["state"]), (collab.CANCELLED, collab.CANCELLED))
+        self.assertEqual(self.queued(), [])
+
+    def test_merged_supplement_or_withdrawn_queue_item_does_not_stop_hand_back(self):
+        self.linked()
+        running = self.helper_turn("om_h_run")
+        upsert_job_record(self.state, running.message_id, status="running")
+        # 帮手话题进行中收到一条并入补充记录（cancelled + merged_into_job_id）
+        merged = self.helper_turn("om_h_merged")
+        upsert_job_record(self.state, merged.message_id, status="cancelled", merged_into_job_id=running.job_id)
+        self.app.runtime.unregister_reply_job(merged)
+        self.flow.after_runner(merged, self.ctx)
+        record = self.record()
+        self.assertEqual((record["state"], record["asks"][0]["state"]), (collab.OPEN, collab.TAKEN))
+        # 帮手话题进行中收到一条队列撤回记录（cancelled + never_started）
+        withdrawn = self.helper_turn("om_h_withdrawn")
+        upsert_job_record(self.state, withdrawn.message_id, status="cancelled", never_started=True)
+        self.app.runtime.unregister_reply_job(withdrawn)
+        self.flow.after_runner(withdrawn, self.ctx)
+        record = self.record()
+        self.assertEqual((record["state"], record["asks"][0]["state"]), (collab.OPEN, collab.TAKEN))
+
+    def test_stop_topic_settles_open_hand_back_even_after_failed_helper_turns(self):
+        # 2. 帮手话题两轮失败后用户在网页点停止话题：stop_topic 立即收口遗留的 open 交回协作
+        self.linked()
+        job = self.helper_turn("om_h_fail")
+        upsert_job_record(self.state, job.message_id, status="failed")
+        self.app.runtime.unregister_reply_job(job)
+        self.flow.after_runner(job, self.ctx)
+        self.assertEqual(self.record()["asks"][0]["state"], collab.TAKEN)
+        closed = self.flow.stop_topic(self.ctx, "chat", self.helper, by="web")
+        self.assertEqual(closed, 1)
+        record = self.record()
+        self.assertEqual((record["state"], record["asks"][0]["state"]), (collab.CANCELLED, collab.CANCELLED))
+
     def test_a_day_with_no_answer_ends_it_with_a_line_and_no_continuation(self):
         self.linked()
         self.flow.tick(self.ctx, now=time.time() + collab.TOPIC_WINDOW_SECONDS + 60)
@@ -715,7 +840,7 @@ class HandBackTest(Case):
         self.assertTrue(any("不再等它交回" in text for text in self.said()))
 
     def test_an_integrator_on_a_harness_that_declares_no_collab_may_integrate(self):
-        from covey.app import collab_checks as checks
+        from covey.app.collab import collab_checks as checks
         from covey.core.harness import HarnessCapabilities
 
         integrator = self.topic("om_i")
@@ -737,39 +862,20 @@ class HandBackTest(Case):
         self.flow.stop(self.ctx, view["id"], by="card")
         self.assertEqual(collab_flow.waiting_note(self.state, "chat", self.integrator), "")
 
-    def test_fork_plan_returns_empty_when_helper_session_is_blocked_or_refused(self):
-        import dataclasses
-        from covey.core.session_guard import claim_native_session
-        from covey.core.state import write_json
+    def test_reply_message_text_redacts_root_words_attachments(self):
+        from covey.core.attachments import ATTACHMENTS_HEADER
 
-        helper = self.topic("om_h_blk")
-        channel = collab.channel_id("c_blk", helper)
-        ch_dir = self.state / "topics" / channel
-        ch_dir.mkdir(parents=True, exist_ok=True)
-        helper_dir = topic_file(self.state, helper).parent
-        wdir = str(read_object(helper_dir / "topic.json").get("workdir") or "")
-        write_json(ch_dir / "topic.json", {"topic_id": channel, "workdir": wdir})
-        app = self.app.apps["claude"]
-        ch_ctx = dataclasses.replace(app.harness.context, topic_id=channel, workdir=Path(wdir),
-                                     history_path=ch_dir / "history.jsonl")
-
-        with mock.patch.object(collab_channel, "_transcript", return_value=True):
-            # Baseline: unblocked & unrefused helper session forks cleanly.
-            self.assertEqual(collab_channel.fork_plan(app.harness, ch_ctx, helper, "chat").get("fork_session"), SESSION)
-            # Blocked session (active native-session guard) must NOT fork.
-            claim_native_session(ch_ctx, "claude", SESSION, "run-active")
-            self.assertEqual(collab_channel.fork_plan(app.harness, ch_ctx, helper, "chat"), {})
-
-        # Unblocked helper session whose helper topic has a refused_session must also NOT fork.
-        helper2 = self.topic("om_h_ref")
-        ch2 = collab.channel_id("c_ref", helper2)
-        ch2_dir = self.state / "topics" / ch2
-        ch2_dir.mkdir(parents=True, exist_ok=True)
-        write_json(ch2_dir / "topic.json", {"topic_id": ch2, "workdir": wdir})
-        ch2_ctx = dataclasses.replace(app.harness.context, topic_id=ch2, workdir=Path(wdir),
-                                      history_path=ch2_dir / "history.jsonl")
-        with mock.patch.object(collab_channel, "_transcript", return_value=True), \
-                mock.patch.object(collab_channel, "session_is_blocked", return_value=False), \
-                mock.patch.object(collab_channel, "refused_session", return_value=True) as ref_mock:
-            self.assertEqual(collab_channel.fork_plan(app.harness, ch2_ctx, helper2, "chat"), {})
-        self.assertEqual(ref_mock.call_args.args[0].topic_id, helper2)
+        raw = (
+            "帮我看图\n\n"
+            f"{ATTACHMENTS_HEADER}\n"
+            "- 图片 1: `/s/topics/t1/incoming_media/a.png`\n"
+            "另见 [图片: /s/topics/t1/incoming_media/b.png] 和 `/s/topics/t1/incoming_media/c.png`"
+        )
+        text = self.flow.reply_message_text(
+            {"id": "12345678abcd", "root": {"job_id": 1, "words": raw}, "helpers": [], "asks": []},
+            {"asks": []},
+        )
+        self.assertIn("帮我看图", text)
+        self.assertNotIn("a.png", text)
+        self.assertNotIn("b.png", text)
+        self.assertNotIn("c.png", text)

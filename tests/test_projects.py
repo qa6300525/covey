@@ -12,14 +12,16 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from support import UNSET_OFF
 from support import enter_context
 from support.records import state_dir, write_job, write_topic
 
-from covey.app import answer_cards, butler_tools, pins
-from covey.app.butler_env import ButlerEnv
-from covey.app.butler_tools import ButlerTools, reply
+from covey.app.panels import pins
+from covey.app.turns import answer_cards, policy_retry
+from covey.app.butler import butler_tools
+from covey.app.butler.butler_env import ButlerEnv
+from covey.app.butler.butler_tools import ButlerTools, reply
 from covey.core import board_read, butler, butler_tracks, placement, projects, topics
-from covey.core import butler_settings as settings
 from covey.core.maintenance import maintain
 from covey.core.state import DAY, write_json
 
@@ -40,14 +42,14 @@ class Case(unittest.TestCase):
         previous = butler.configure_state(self.state)
         self.addCleanup(butler.configure_state, previous)
         env = {name: value for name, value in os.environ.items() if not name.startswith(("COVEY_", "LARK_BRIDGE_"))}
-        enter_context(self, mock.patch.dict(os.environ, env, clear=True))
+        enter_context(self, mock.patch.dict(os.environ, {**env, **UNSET_OFF}, clear=True))
         if self.flag:
             os.environ[projects.ENV] = self.flag
-        self.mode("agent")
+        self.butler(True)
 
-    def mode(self, mode):
-        write_json(self.state / settings.FILE, {"mode": mode})
-        butler.forget_mode()
+    @staticmethod
+    def butler(on):
+        os.environ[butler.ENV] = "1" if on else "0"  # Within setUp's patch of the environment.
 
     def topic(self, topic_id, **fields):
         return write_topic(self.state, topic_id=topic_id, chat_id=CHAT, harness_id="claude", **fields)
@@ -241,6 +243,39 @@ class RecordTest(Case):
         self.assertEqual(Path(shared.call_args[0][0]), projects.record_path(self.state, PID))
 
 
+class ReadOnlyTest(Case):
+    """``readonly`` reads hand out the cached record itself, no copy (a project.json is hundreds of KB and the web page, the cards
+    and 手上的事 read them every second); the tests' guard (support/readonly_records.py) fails a reader that changes one. A plain
+    read is still a copy of its own, free to change."""
+
+    def setUp(self):
+        super().setUp()
+        projects.create(self.state, projects.new_record(chat_id=CHAT, name="一", project_id=PID))
+        projects.create(self.state, projects.new_record(chat_id=CHAT, name="二", project_id=OTHER))
+        projects.add_member(self.state, PID, "a1" * 16)
+        self.lead()
+
+    def test_readonly_reads_copy_nothing_and_refuse_a_change(self):
+        from support.readonly_records import Frozen, RecordChanged
+
+        with mock.patch("covey.core.file_cache.copy.deepcopy") as copied:
+            one = projects.read_record(self.state, PID, readonly=True)
+            lead = projects.lead_record(self.state, LEAD, CHAT, readonly=True)
+            every = projects.records(self.state, CHAT, readonly=True)
+            on = projects.records(self.state, CHAT, states=(projects.ACTIVE,), readonly=True)
+        copied.assert_not_called()
+        self.assertEqual((one["name"], lead["name"], [r["name"] for r in every], len(on)), ("一", "一", ["一", "二"], 2))
+        for record in (one, lead, *every):
+            self.assertIsInstance(record, Frozen)
+        with self.assertRaises(RecordChanged):
+            one["name"] = "改"
+        with self.assertRaises(RecordChanged):
+            every[0]["threads"].append("b2" * 16)
+        mine = projects.read_record(self.state, PID)
+        mine["threads"].append("b2" * 16)  # A copy of its own.
+        self.assertEqual(projects.read_record(self.state, PID, readonly=True)["threads"], ["a1" * 16])
+
+
 class TopicFieldTest(Case):
     def test_set_keeps_the_rest_of_topic_json_and_says_whether_it_changed(self):
         self.topic(THREAD, topic_number=7, workdir="/w", origin={"title": "t"})
@@ -341,7 +376,7 @@ class PredicateTest(Case):
 
 
 class FlagOffTest(Case):
-    flag = ""
+    flag = "0"
 
     def test_every_predicate_is_false_and_cells_are_empty(self):
         lead, thread = self.lead(), self.thread()
@@ -349,7 +384,7 @@ class FlagOffTest(Case):
         self.assertEqual([projects.is_lead_topic(self.state, lead, CHAT), projects.is_member_topic(self.state, thread),
                           butler.is_lead(lead, CHAT), butler.is_butler_topic(lead, CHAT)], [False] * 4)
         self.assertEqual(projects.cells(self.state, CHAT), {})
-        for flag in ("0", "true", "yes", "2"):
+        for flag in ("0", "off", "false", "no"):
             os.environ[projects.ENV] = flag
             self.assertFalse(projects.enabled(), flag)
             self.assertFalse(butler.is_butler_topic(lead, CHAT), flag)
@@ -406,15 +441,16 @@ class ButlerTest(Case):
         self.assertEqual((row.name, row.hold_seconds, row.own_turn, row.listed, row.numbered, row.relays, row.has_thread,
                           row.card_target, row.switch_config, row.rewind, row.top_level),
                          ("lead", 0, True, False, False, False, False, False, False, False, True))
+        self.assertEqual(row.wording, butler.LEAD_WORDING)
         self.assertEqual({field.name: getattr(row, field.name) for field in butler.dataclasses.fields(row)
-                          if field.name not in ("name", "hold_seconds")},
+                          if field.name not in ("name", "hold_seconds", "wording")},
                          {field.name: getattr(butler.BUTLER, field.name) for field in butler.dataclasses.fields(row)
-                          if field.name not in ("name", "hold_seconds")})
+                          if field.name not in ("name", "hold_seconds", "wording")})
         self.assertIs(butler.traits_of({"topic_id": lead, "chat_id": CHAT}), butler.LEAD)
 
     def test_with_the_butler_off_it_is_the_off_row(self):
         lead = self.lead()
-        self.mode("topics")
+        self.butler(False)
         row = butler.traits(lead, CHAT)
         self.assertIs(row, butler.LEAD_OFF)
         self.assertEqual((row.own_turn, row.answers_in_place, row.lists_supplements, row.wording, row.slim_card, row.linkify_body),
@@ -444,7 +480,7 @@ class PlacementTest(Case):
 
     def test_every_layout_and_role_has_a_cell_and_the_two_new_ones_are_the_spec(self):
         p = placement
-        roles = (p.BUTLER_ROLE, p.TOPIC_ROLE, p.LEAD_ROLE, p.MEMBER_ROLE)
+        roles = (p.BUTLER_ROLE, p.TOPIC_ROLE, p.LEAD_ROLE, p.MEMBER_ROLE, p.ANSWER_ROLE)  # 直答话题: test_agent_command.
         self.assertEqual(set(p.TABLE), {(layout, role) for layout in (p.AREA, p.TOPICS) for role in roles})
         self.assertEqual(set(p.ROLES.values()), {p.BUTLER_ROLE, p.TOPIC_ROLE, p.LEAD_ROLE})  # A thread has no Traits row.
         lead, thread = p.TABLE[(p.AREA, p.LEAD_ROLE)], p.TABLE[(p.AREA, p.MEMBER_ROLE)]
@@ -498,13 +534,13 @@ class PlacementTest(Case):
         main = butler.butler_topic_id(CHAT)
         plan = self.plan(main)
         self.assertEqual((plan.role, plan.row.answer_on_card, plan.row.quiet), ("butler", placement.ROUTES, True))
-        self.mode("topics")
+        self.butler(False)
         plan = self.plan(self.thread())
         self.assertEqual((plan.layout, plan.role, plan.row), (placement.TOPICS, "project_member",
                                                               placement.TABLE[(placement.TOPICS, "topic")]))
 
     def test_a_threads_conclusion_does_not_relay(self):
-        from covey.app.relay_targets import relays
+        from covey.app.butler.relay_targets import relays
 
         thread, plain = self.thread(), "cd" * 16
         self.topic(plain)
@@ -611,7 +647,7 @@ class BoardTest(Case):
         rows, _ = pins.PinnedTopics(None, None).look(self.state, CHAT, now)
         self.assertEqual(sorted(row["topic"] for row in rows), sorted([LEAD, "cd" * 16]))
         self.assertEqual({row["topic"]: row["record"]["job_id"] for row in rows}[LEAD], 1)  # Ended last.
-        os.environ[projects.ENV] = ""
+        os.environ[projects.ENV] = "0"
         rows, _ = pins.PinnedTopics(None, None).look(self.state, CHAT, now)
         self.assertEqual(sorted(row["topic"] for row in rows), sorted([self.T1, self.T2, "cd" * 16]))
 
@@ -699,6 +735,13 @@ class AuditTest(Case):
         write_job(self.state, "j2", chat_id=CHAT, topic_id=self.lead_id, job_id=2, status="done")
         self.assertEqual(set(board_read.topic_jobs(self.state, CHAT)), {THREAD})
 
+    def test_the_policy_retry_leaves_the_lead_and_takes_a_thread(self):
+        event = mock.Mock()
+        with mock.patch.object(policy_retry, "fallback_model", return_value=("claude-old", "old")):
+            for topic, found in ((self.lead_id, None), (self.thread_id, ("claude-old", "old"))):
+                record = {"backend": "claude", "topic_id": topic, "chat_id": CHAT, "model": "claude-new"}
+                self.assertEqual(policy_retry.eligible(record, event), found, topic)
+
     def test_a_message_quoting_a_leads_card_stays_with_the_butler_app_and_a_threads_does_not(self):
         write_json(topics_alias(self.state, "om_leadcard"), {"topic_id": self.lead_id})
         write_json(topics_alias(self.state, "om_threadcard"), {"topic_id": self.thread_id})
@@ -714,7 +757,7 @@ class AuditTest(Case):
         self.assertEqual((thread_link.call_count, chat_link.call_count), (1, 1))
 
     def test_a_lead_turn_is_the_owners_whatever_its_sender(self):
-        from covey.app.runs import Runs
+        from covey.app.turns.runs import Runs
 
         runs = Runs.__new__(Runs)
         runs.runtime = mock.Mock(access=mock.Mock(owner_turn=mock.Mock(return_value=False)))
@@ -724,7 +767,7 @@ class AuditTest(Case):
         self.assertEqual(owners, [True, False])
 
     def test_the_lead_cards_quote_stays_the_leads(self):
-        from covey.app import butler_relay
+        from covey.app.butler import butler_relay
 
         gateway = mock.Mock()
         job = {"topic_id": self.lead_id, "chat_id": CHAT, "message_id": "om_x", "job_id": 3}
@@ -739,7 +782,10 @@ class AuditTest(Case):
 
 
 def make_env(state):
-    runtime = mock.Mock(log=lambda line: None, access=mock.Mock(owner_chat=lambda: CHAT))
+    runtime = mock.Mock(log=lambda line: None, access=mock.Mock(
+        owner_chat=lambda: CHAT, owner_space=lambda: CHAT, feishu_owner_chat=lambda: CHAT,
+        feishu_deliverable=lambda c: True, owner_id=lambda: "ou_owner",
+    ))
     return ButlerEnv(runtime, mock.Mock(harnesses={}, default="claude", target=lambda *args: None), None, None,
                    state_dir=Path(state), profile="unit")
 

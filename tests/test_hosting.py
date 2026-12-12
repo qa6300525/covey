@@ -17,7 +17,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from covey.core import harness_probe, protocol
 from support import exec_tempdir
-from covey.service import doctor, install, launchd
+from covey.service import boot, doctor, install, launchd
 
 
 class Calls:
@@ -204,6 +204,148 @@ class MainAutoTests(unittest.TestCase):
             self.assertEqual(doctor.boot_report(self.root)['status'], 'degraded')
 
 
+class LoginWatchdogTests(unittest.TestCase):
+    """Generic Linux container login-shell watchdog in service/boot.py and service/install.py."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+        self.home = self.base / 'home'
+        self.home.mkdir()
+        self.root = self.base / 'services'
+        self.root.mkdir()
+
+    def test_login_block_write_strip_remove_and_has_are_idempotent(self):
+        cfg = self.home / '.config' / 'covey-service' / 'boot.json'
+        hook = self.home / '.config' / 'covey-service' / 'covey_boot_watchdog.py'
+        rc = self.home / '.bashrc'
+        rc.write_text('[ -z "$PS1" ] && return\nexport FOO=bar\n', encoding='utf-8')
+        rc.chmod(0o640)
+
+        block = boot.login_block('/usr/bin/python3', hook, cfg)
+        self.assertIn(boot.LOGIN_BEGIN, block)
+        self.assertIn(boot.LOGIN_END, block)
+        self.assertIn('/proc/net/unix', block)
+        self.assertIn('_TASK_DIR', block)
+        self.assertIn('CLAUDECODE', block)
+        self.assertIn('@' + boot.boot_address(str(cfg)).lstrip('\0'), block)
+
+        boot.write_login_block(rc, block)
+        first_text = rc.read_text(encoding='utf-8')
+        self.assertTrue(first_text.startswith(boot.LOGIN_BEGIN))
+        self.assertIn('[ -z "$PS1" ] && return\nexport FOO=bar\n', first_text)
+        self.assertEqual(rc.stat().st_mode & 0o777, 0o640)
+        self.assertTrue(boot.has_login_block(rc))
+        self.assertTrue(boot.has_login_block(rc, cfg))
+
+        # Re-writing replaces the existing block cleanly without duplication.
+        boot.write_login_block(rc, boot.login_block('/opt/python3', hook, cfg, comment='custom container note'))
+        second_text = rc.read_text(encoding='utf-8')
+        self.assertEqual(second_text.count(boot.LOGIN_BEGIN), 1)
+        self.assertIn('# custom container note', second_text)
+        self.assertIn('export FOO=bar\n', second_text)
+
+        self.assertTrue(boot.remove_login_block(rc))
+        self.assertFalse(boot.has_login_block(rc))
+        self.assertEqual(rc.read_text(encoding='utf-8'), '[ -z "$PS1" ] && return\nexport FOO=bar\n')
+        self.assertEqual(rc.stat().st_mode & 0o777, 0o640)
+        self.assertFalse(boot.remove_login_block(rc))
+
+    def test_install_status_uninstall_and_doctor_for_login_watchdog(self):
+        cfg_dir = self.home / '.config' / 'covey-service'
+        rc = self.home / '.bashrc'
+        rc.write_text('export KEEP=1\n', encoding='utf-8')
+
+        with self.assertRaises(ValueError):
+            install.install_login_watchdog(self.root, config_dir=cfg_dir, login_rc=rc, platform='darwin')
+
+        with mock.patch.dict(os.environ, {'HOME': str(self.home)}, clear=False), \
+             mock.patch.object(boot, 'start_standalone_watchdog') as starter, \
+             mock.patch.object(boot, 'boot_health', return_value=None):
+            receipt = install.install_login_watchdog(
+                self.root, activate=True, config_dir=cfg_dir, login_rc=rc, platform='linux',
+            )
+        starter.assert_called_once()
+        self.assertEqual(receipt['mode'], 'login-watchdog')
+        self.assertTrue(receipt['autostart'])
+        self.assertTrue(receipt['watchdog_started'])
+        hook_path = Path(receipt['hook'])
+        cfg_path = Path(receipt['config'])
+        self.assertTrue(hook_path.is_file())
+        self.assertEqual(hook_path.stat().st_mode & 0o777, 0o600)
+        cfg = json.loads(cfg_path.read_text(encoding='utf-8'))
+        self.assertEqual(cfg['mode'], 'login-watchdog')
+        self.assertEqual(cfg['root'], str(self.root.resolve()))
+        self.assertEqual(cfg['mountpoint'], '')
+        self.assertTrue(cfg['enabled'])
+        self.assertTrue(boot.has_login_block(rc, cfg_path))
+
+        # Status and doctor when standalone watchdog is alive vs down.
+        (self.root / 'boot-installation.json').write_text(json.dumps(receipt), encoding='utf-8')
+        alive = {'mode': 'standalone', 'pid': 999999, 'lag': 2, 'init_identity': None}
+        with mock.patch.object(boot, 'boot_health', return_value=alive):
+            st = install.login_watchdog_status(root=self.root)
+            self.assertTrue(st['registered'])
+            self.assertTrue(st['running'])
+        with mock.patch.object(doctor, 'boot_health', return_value=alive):
+            rep = doctor.boot_report(self.root)
+            self.assertEqual(rep['status'], 'ready')
+            self.assertEqual(rep['mode'], 'login-watchdog')
+            self.assertTrue(rep['registered'])
+        with mock.patch.object(doctor, 'boot_health', return_value=None):
+            rep_down = doctor.boot_report(self.root)
+            self.assertEqual(rep_down['status'], 'degraded')
+            self.assertIn('login-watchdog', rep_down['reason'])
+
+        # Uninstall cleans bashrc, boot.json, hook and sends SIGTERM to standalone watchdog pid.
+        with mock.patch.object(boot, 'boot_health', return_value=alive), \
+             mock.patch('covey.service.install.os.kill') as kill_mock:
+            removed = install.uninstall_login_watchdog(root=self.root)
+        kill_mock.assert_called_once()
+        self.assertTrue(removed['removed'])
+        self.assertTrue(removed['removed_login_block'])
+        self.assertFalse(cfg_path.exists())
+        self.assertFalse(hook_path.exists())
+        self.assertEqual(rc.read_text(encoding='utf-8'), 'export KEEP=1\n')
+
+    def test_main_cli_login_watchdog_round_trip(self):
+        out = []
+        with mock.patch.dict(os.environ, {'HOME': str(self.home)}, clear=False), \
+             mock.patch('covey.service.install.extensions.hook', return_value=None), \
+             mock.patch('covey.service.boot.boot_health', return_value=None), \
+             mock.patch('builtins.print', side_effect=lambda s: out.append(json.loads(s))):
+            install.main(['--root', str(self.root), '--mode', 'login-watchdog'])
+            install.main(['--root', str(self.root), '--mode', 'login-watchdog', '--status'])
+            install.main(['--root', str(self.root), '--mode', 'login-watchdog', '--uninstall'])
+        self.assertEqual(out[0]['mode'], 'login-watchdog')
+        self.assertTrue(out[1]['registered'])
+        self.assertTrue(out[2]['removed'])
+        self.assertFalse((self.root.resolve() / 'boot-installation.json').exists())
+
+    def test_boot_watch_runs_without_host_env_or_mountpoint_for_generic_container(self):
+        import threading
+        cfg_path = self.base / 'generic-boot.json'
+        cfg_path.write_text(json.dumps({
+            'enabled': True,
+            'mode': 'login-watchdog',
+            'root': str(self.root),
+            'mountpoint': '',
+            'watchdog_seconds': 30,
+            'command': [sys.executable, '-c', 'pass'],
+        }), encoding='utf-8')
+        stop = threading.Event()
+        seen = []
+
+        def fake_check(self_watch, cfg, status):
+            seen.append(cfg['mode'])
+            stop.set()
+
+        with mock.patch.object(boot._ManagerWatch, 'check', fake_check):
+            boot.watch(cfg_path, stop=stop, interval=0.05)
+        self.assertEqual(seen, ['login-watchdog'])
+
+
 class ProbeTests(unittest.TestCase):
     def setUp(self):
         self.tmp = exec_tempdir()  # 假的 claude/codex 要能直接执行
@@ -306,52 +448,6 @@ class ProbeTests(unittest.TestCase):
                          protocol.NETWORK_REASON)
         self.assertEqual(protocol.retry_reason('transport_error', 'upstream said no'), protocol.UNAVAILABLE_REASON)
         self.assertEqual(protocol.retry_reason('rate_limited', 'proxy 429'), protocol.RATE_LIMITED_REASON)
-
-
-class AvailabilityProbeTests(unittest.TestCase):
-    def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
-        patch = mock.patch.dict(os.environ, {'COVEY_DATA_HOME': self.tmp.name})
-        patch.start()
-        self.addCleanup(patch.stop)
-        from covey.app import availability
-        self.availability = availability
-        self.ctx = SimpleNamespace(backend_cmd=['sh'], workdir=Path(self.tmp.name), model='m')
-
-    def cache(self, reason):
-        ok = reason == 'ok'
-        row = {'ok': ok, 'reason': reason, 'detail': '', 'checked_at': time.time(),
-               'fingerprint': harness_probe._fingerprint('codex', ['sh'], self.availability.child_process_env(self.ctx.workdir))}
-        (harness_probe.probe_directory()).mkdir(parents=True)
-        (harness_probe.probe_directory() / 'codex.json').write_text(json.dumps(row))
-
-    def test_off_by_default_nothing_changes(self):
-        self.cache('not_logged_in')
-        self.assertEqual(self.availability.local_check('codex', self.ctx)['status'], 'configured')
-
-    def test_on_a_cached_login_failure_makes_the_harness_unavailable_but_a_network_one_does_not(self):
-        self.cache('not_logged_in')
-        with mock.patch.dict(os.environ, {self.availability.PROBE_ENV: '1'}):
-            check = self.availability.local_check('codex', self.ctx)
-        self.assertEqual((check['status'], check['reason']), ('unavailable', 'authentication'))
-        (harness_probe.probe_directory() / 'codex.json').unlink()
-        harness_probe.probe_directory().rmdir()
-        self.cache('network')
-        with mock.patch.dict(os.environ, {self.availability.PROBE_ENV: '1'}):
-            self.assertEqual(self.availability.local_check('codex', self.ctx)['status'], 'configured')
-
-    def test_the_watch_puts_the_probe_into_the_health_snapshot_when_on(self):
-        harness = SimpleNamespace(context=self.ctx)
-        gateway = SimpleNamespace(harnesses={'codex': harness}, runtime=SimpleNamespace())
-        self.ctx.state_dir = Path(self.tmp.name)
-        self.cache('network')
-        with mock.patch.dict(os.environ, {self.availability.PROBE_ENV: '1'}):
-            self.availability.sample(gateway, self.ctx)
-        probe = gateway.runtime.availability_health['preflight']['codex']['probe']
-        self.assertEqual((probe['ok'], probe['reason'], probe['cached']), (False, 'network', True))
-        self.availability.sample(gateway, self.ctx)
-        self.assertNotIn('probe', gateway.runtime.availability_health['preflight']['codex'])
 
 
 if __name__ == '__main__':

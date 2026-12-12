@@ -1,7 +1,8 @@
-/** 自托管服务自己的两个小接口：/healthz（本机体检）和 /openapi/selfhost/backup（网页库快照）。plain express，在 Nest 路由之前注册 */
+/** 自托管服务自己的几个小接口：/healthz（本机体检）、/openapi/selfhost/backup（网页库快照）和 /pair（一次性免飞书配对登录）。plain express，在 Nest 路由之前注册 */
 import type { Request, RequestHandler, Response } from 'express';
+import type { AuthService } from './auth.service';
 import type { SelfhostDb } from './db';
-import { isLoopback } from './auth.logic';
+import { SESSION_COOKIE, SESSION_TTL_MS, buildCookie, isLoopback, isSecureRequest } from './auth.logic';
 import { isHealthPath } from './guards';
 
 export interface PublicHealth {
@@ -23,6 +24,7 @@ export interface HealthState {
 }
 
 export const isBackupPath = (path: string): boolean => /^\/openapi\/selfhost\/backup\/?$/iu.test(path);
+export const isPairPath = (path: string): boolean => /^\/pair\/?$/iu.test(path);
 
 /**
  * GET /healthz：不要会话，只给本机直连（Covey 的体检）：公网监听上的请求在 publicGuard 里已经 404；
@@ -56,6 +58,27 @@ export function backupHandler(db: SelfhostDb, maxBytes: number): RequestHandler 
         res.setHeader('Cache-Control', 'no-store');
         res.setHeader('Content-Length', String(buf.length));
         res.end(buf);
+      })
+      .catch(next);
+  };
+}
+
+/** GET /pair?token=...：校验并一次性消费 pairing.py 颁发的登录令牌；成功写会话 cookie 并 302 跳 /，无效/过期/已用 302 回带提示的登录页 */
+export function pairHandler(auth: AuthService): RequestHandler {
+  return (req: Request, res: Response, next) => {
+    if (req.method !== 'GET' || !isPairPath(req.path)) return next();
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    const rawToken: string = typeof req.query.token === 'string' ? req.query.token : '';
+    auth
+      .redeemPairToken(rawToken, req.ip ?? '', req.headers['user-agent'])
+      .then((outcome) => {
+        if ('reason' in outcome) {
+          res.redirect(302, `/?pair_error=${encodeURIComponent(outcome.reason)}`);
+          return;
+        }
+        res.setHeader('Set-Cookie', buildCookie(SESSION_COOKIE, outcome.token, { maxAgeSec: SESSION_TTL_MS / 1000, secure: isSecureRequest(req) }));
+        res.redirect(302, '/');
       })
       .catch(next);
   };

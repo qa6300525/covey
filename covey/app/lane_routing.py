@@ -82,7 +82,7 @@ def _is_feishu_owner_answer(state_dir: Path, token: str) -> bool:
 
 def _origin_message(state_dir: Path, job) -> str:
     """Trace retry chains (up to 5 hops) to recover the originating message_id of ``job``."""
-    from covey.app.relay_targets import origin_message
+    from covey.app.butler.relay_targets import origin_message
 
     mid = origin_message(state_dir, job)
     if mid:

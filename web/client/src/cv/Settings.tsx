@@ -1,1497 +1,499 @@
-import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
-import { Navigate, NavLink, useParams } from 'react-router-dom';
-import { useQueryClient } from '@tanstack/react-query';
-import { ArrowDown, ArrowUp, Check, ExternalLink, Sparkles, X } from 'lucide-react';
-import { SELFHOST } from '@client/src/selfhost/flag';
+/** 设置页页壳（方案 A）：电脑端单层分组左栏（常规与偏好 / 环境与记忆 / 运行与系统）+ 右侧单列阅读区；手机端同构分组首页。 */
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from 'react';
+import { ErrorBoundary } from 'react-error-boundary';
+import { Link, Navigate, NavLink, useLocation, useParams, useSearchParams } from 'react-router-dom';
+import {
+  ArrowLeft, BarChart3, BookMarked, Bot, CalendarClock, Download, FolderTree, Gauge, Info, MessageSquareReply, Plug, Settings2, SlidersHorizontal,
+} from 'lucide-react';
 import type {
-  CouncilPreset,
-  LaunchModel,
-  SettingsConfigCouncil,
   SettingsConfigPage,
   SettingsData,
   SettingsError,
-  SettingsGroupItem,
   SettingsGroupsPage,
-  SettingsLaneQuiet,
-  SettingsNodesPage,
-  SettingsProxyContact,
+  SettingsMainPage,
   SettingsProxyPage,
-  SettingsRedactionPage,
-  SettingsRow,
-  SettingsTone,
-  SettingsWorkspaceItem,
+  SettingsTopicPage,
   SettingsWorkspacePage,
 } from '@shared/api.interface';
-import { postOutbox } from '@client/src/api/workbench';
-import { waitOutbox } from './sendOp';
-import { newOpId, SETTINGS_KEY, useSettings } from '@client/src/hooks/use-workbench';
-import { errorText } from '@client/src/lib/workbench-format';
-import { Head } from './Head';
-import { BADGE_STYLES, PALETTES } from './palettes';
-import { TopicBadge } from './RoleAvatar';
-import { setBadgeStyle, setPalette, useUi } from './store';
-import { ago } from './topicText';
-import { ConfirmButton, useTick } from './ui';
-import { CustomSelect, HealthDot, parseOptionHealth } from './CustomSelect';
-import './council.css';
-import { sortModels } from './modelSort';
-import { pickKind } from './launch';
-import { appendLines, dropLine, planTerms, type TermLine, type TermPlan } from './redactionTerms';
-import { opWords, plainReceipt } from './opWords';
+import { useMemoryMode, useQuota, useSchedules, useSettings, useSnapshot, useUpgrade } from '@client/src/hooks/use-workbench';
+import { usePluginsIndex } from '@client/src/hooks/use-plugins';
+import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
+import { SettingsHome } from './SettingsHome';
+import { lazyPage } from './pages';
+import { parseWorkRoute, useLastWorkPath } from './workTabs';
+import { schedulesOn } from './schedules';
+import { QUOTA_TAB, capsuleOf, quotaOn, quotaSummary } from './quota';
+import { UPGRADE_TAB, upgradeMark, upgradeOn } from './upgrade';
+import { ABOUT_TAB, aboutOf } from './about';
+import { canDo } from './webOps';
+import { Head } from './Shell';
+import * as RP from './reposPage';
+import { MEMORY_TAB, WORKSPACE_TAB, memoryPending, movedTo, settingsTabs, settingsTabsLeft, withSearch, workspaceOn, workspacePending } from './pathsDevices';
+import { GENERAL_TAB, USAGE_TAB, aboutTargetPath, composeSettingsTabs, groupSettingsTabs, resolveStaticNavFlags } from './settingsNav';
+import { useSettingsOps, type Ops } from './settingsOps';
+import { countByTab, filterGroups, searchGroups, type SearchGroup } from './settingsSearch';
 import './settings.css';
+import { SearchResults, SearchBox } from './settings/SearchResults';
+import { usePluginCatalog } from './settings/usePluginCatalog';
+import { PLUGINS_TAB, PLUGINS_TO, findProxyPluginPage, pluginsAttentionCount, pluginsHomeSummary, pluginsSupported } from './plugins';
+import './settings-paper.css';
 
-/* ---------- 发件：每个动作一个 id，保存中 → 回执（Covey 回的话，回执前 Covey 已推新快照）→ 立刻重拉快照，2 秒后再拉一次保险 ---------- */
-/** late：等满了 Covey 还没回音（不是失败：操作还在发件箱里，Covey 回来会照做；说法同 opWords，P1-C2） */
-interface Phase {
-  phase: 'saving' | 'done' | 'failed' | 'late';
-  message: string;
-}
-/** 一次保存的结果：late 是等满了还没回音（操作还在发件箱里） */
-type OpEnd = 'done' | 'failed' | 'late';
-interface Ops {
-  st: Record<string, Phase>;
-  /** keep：没办成的提示一直留着（表单用：输入还在，人可能没在看）；不给就是 8 秒后收起 */
-  run: (id: string, payload: Record<string, unknown>, keep?: boolean) => Promise<OpEnd>;
-}
+const MainMemory = lazyPage(() => import('./MainMemory.tsx').then((m) => ({ default: m.MainMemory })));
+const UsagePanel = lazyPage(() => import('./UsagePage').then((m) => ({ default: m.UsagePanel })));
+const UpgradePanel = lazyPage(() => import('./Upgrade.tsx').then((m) => ({ default: m.UpgradePanel })));
+const QuotaPanel = lazyPage(() => import('./Quota.tsx').then((m) => ({ default: m.QuotaPanel })));
+const AboutTab = lazyPage(() => import('./settings/AboutTab').then((m) => ({ default: m.AboutTab })));
+const MemoryPane = lazyPage(() => import('./MemoryCenter.tsx').then((m) => ({ default: m.MemoryPane })));
+const WorkspacePane = lazyPage(() => import('./Workspace.tsx').then((m) => ({ default: m.WorkspacePane })));
+const GeneralTab = lazyPage(() => import('./settings/GeneralTab').then((m) => ({ default: m.GeneralTab })));
+const ProxyTab = lazyPage(() => import('./settings/ProxyTab').then((m) => ({ default: m.ProxyTab })));
+const TopicTab = lazyPage(() => import('./settings/LegacyTabs').then((m) => ({ default: m.TopicTab })));
+const WorkspaceTab = lazyPage(() => import('./settings/LegacyTabs').then((m) => ({ default: m.WorkspaceTab })));
+const GroupsTab = lazyPage(() => import('./settings/LegacyTabs').then((m) => ({ default: m.GroupsTab })));
+const LazyConfigTab = lazyPage(() => import('./settings/ConfigTab').then((m) => ({ default: m.ConfigTab })));
+const LazyMainTab = lazyPage(() => import('./settings/ConfigTab').then((m) => ({ default: m.MainTab })));
+const PluginsTab = lazyPage(() => import('./settings/PluginsTab').then((m) => ({ default: m.PluginsTab })));
 
-function useOps(): Ops {
-  const qc = useQueryClient();
-  const [st, setSt] = useState<Record<string, Phase>>({});
-  const alive = useRef<boolean>(true);
-  useEffect(() => {
-    alive.current = true;
-    return () => {
-      alive.current = false;
-    };
-  }, []);
-  const run = useCallback(
-    async (id: string, payload: Record<string, unknown>, keep = false): Promise<OpEnd> => {
-      const put = (p: Phase): void => {
-        if (alive.current) setSt((s: Record<string, Phase>) => ({ ...s, [id]: p }));
-      };
-      const refetch = (): Promise<unknown> => qc.refetchQueries({ queryKey: SETTINGS_KEY });
-      // 失败的提示 8 秒后收起（还是这一条才收）
-      const fade = (message: string): void => {
-        if (keep) return;
-        window.setTimeout(() => {
-          if (alive.current) setSt((s: Record<string, Phase>) => (s[id]?.phase === 'failed' && s[id].message === message ? { ...s, [id]: { phase: 'done', message: '' } } : s));
-        }, 8000);
-      };
-      put({ phase: 'saving', message: '' });
-      const opId: string = newOpId();
-      try {
-        await postOutbox({ op_id: opId, kind: 'settings', payload });
-      } catch (e) {
-        const message = opWords('unsent', errorText(e));
-        put({ phase: 'failed', message });
-        fade(message);
-        return 'failed';
-      }
-      // Covey 回执前已经推了新快照：长轮询挂着等回执（sendOp 的 waitOutbox），done 就立刻重拉快照，拉到了才算保存完（格子在这之前显示“保存中”）
-      const r = await waitOutbox(opId, { ms: 90000 });
-      if (r && (r.state === 'done' || r.state === 'failed')) {
-        try {
-          await refetch();
-        } catch {
-          /* 快照这次没拉到，后面还有一次 */
-        }
-        const message = r.state === 'done' ? plainReceipt(r.message) : opWords('failed', r.message);
-        put({ phase: r.state, message });
-        window.setTimeout(() => void refetch(), 2000);
-        if (r.state === 'failed') fade(message);
-        return r.state;
-      }
-      put({ phase: 'late', message: opWords('timeout') });
-      window.setTimeout(() => void refetch(), 2000);
-      return 'late';
-    },
-    [qc],
-  );
-  return { st, run };
+function preloadSettingsTab(key: string): void {
+  const loaders: Record<string, { preload: () => Promise<unknown> }> = {
+    general: GeneralTab,
+    config: LazyConfigTab,
+    main: LazyMainTab,
+    proxy: ProxyTab,
+    topic: TopicTab,
+    groups: GroupsTab,
+    workspace: WorkspacePane,
+    memory: MemoryPane,
+    plugins: PluginsTab,
+    usage: UsagePanel,
+    quota: QuotaPanel,
+    upgrade: UpgradePanel,
+    about: AboutTab,
+  };
+  const hit = loaders[key];
+  if (hit) void hit.preload().catch(() => undefined);
 }
 
-const Receipt: React.FC<{ s?: Phase; cell?: boolean }> = ({ s, cell }) => {
-  if (!s) return null;
-  if (cell) {
-    // 配置页的格子：保存中、成功都不占位（格子自己有转圈和半透明）；失败是格子下方浮着的一条，不撑高格子
-    return s.phase === 'failed' ? <div className="st-pop" role="alert">{s.message}</div> : s.phase === 'late' ? <div className="st-pop late" role="status">{s.message}</div> : null;
-  }
-  if (s.phase === 'saving') return <div className="st-rc">保存中…</div>;
-  if (s.phase === 'failed') return <div className="st-rc bad">{s.message}</div>;
-  return s.message ? <div className="st-rc">{s.message}</div> : null;
+const TAB_ICONS: Record<string, React.FC<{ 'aria-hidden'?: boolean }>> = {
+  general: SlidersHorizontal,
+  config: Bot,
+  proxy: MessageSquareReply,
+  workspace: FolderTree,
+  memory: BookMarked,
+  plugins: Plug,
+  usage: BarChart3,
+  quota: Gauge,
+  upgrade: Download,
+  about: Info,
 };
 
-/* ---------- 零件 ---------- */
-const TONE: Record<SettingsTone, string> = { green: 'result', orange: 'waiting', red: 'stopped', neutral: 'queued', blue: 'running' };
-const Tag: React.FC<{ tone: SettingsTone; text: string }> = ({ tone, text }) => <span className={`pill tone-${TONE[tone] ?? 'queued'}`}>{text}</span>;
-
-/** 去飞书改：有链接就在新窗口打开机器人；没有就提示去哪里改 */
-const FeishuBtn: React.FC<{ feishu: string; link?: boolean }> = ({ feishu, link }) => {
-  const [hint, setHint] = useState<boolean>(false);
-  const cls: string = link ? 'st-link' : 'btn';
-  if (feishu) {
-    return (
-      <a className={cls} href={feishu} target="_blank" rel="noopener noreferrer">
-        去飞书改{link ? null : <ExternalLink />}
-      </a>
-    );
-  }
-  return (
-    <span className="st-fx">
-      <button type="button" className={cls} onClick={() => setHint(!hint)}>去飞书改</button>
-      {hint ? <span className="st-hint">在飞书机器人菜单「设置」里改</span> : null}
-    </span>
-  );
-};
-
-const Top: React.FC<{ summary: string; feishu: string; extra?: React.ReactNode }> = ({ summary, feishu, extra }) => (
-  <div className="st-top">
-    <div className="st-sum">{summary}</div>
-    {extra}
-    <FeishuBtn feishu={feishu} />
-  </div>
-);
-
-/** 两步确认：先点“移除”，行内换成“确认移除 / 取消”；文案写清楚丢什么 */
-const Confirm: React.FC<{ text: string; ok: string; busy?: boolean; onOk: () => void; onNo: () => void }> = ({ text, ok, busy, onOk, onNo }) => (
-  <div className="st-edit st-ask">
-    <span className="st-usev">{text}</span>
-    <button type="button" className={`btn sm${ok === "确定改" ? " pri" : " danger"}`} disabled={busy} onClick={onOk}>{ok}</button>
-    <button type="button" className="btn sm st-quiet" onClick={onNo}>取消</button>
-  </div>
-);
-
-const Choice: React.FC<{ row: SettingsRow; busy: boolean; onPick: (v: string) => void; compact?: boolean }> = ({ row, busy, onPick, compact }) => {
-  // 配置页的格子（compact）：一个选项是只读文字，其余一律下拉；别处照旧：多于 5 个下拉
-  const kind: 'one' | 'sel' | 'seg' = compact ? pickKind(row.options) : row.options.length > 5 ? 'sel' : 'seg';
-  if (kind === 'one') {
-    return <span className="st-one" title={row.text}>{row.options[0]?.text ?? row.text}</span>;
-  }
-  if (kind === 'sel') {
-    const isModelRow = row.label === '模型';
-    let opts = row.options.map((o) => {
-      const parsed = isModelRow ? parseOptionHealth(o.text) : { clean: o.text };
-      return { value: o.value, text: parsed.clean, health: parsed.health, group: undefined as string | undefined };
-    });
-    if (!opts.some((o) => o.value === row.current)) {
-      const parsed = isModelRow ? parseOptionHealth(row.text) : { clean: row.text };
-      opts.unshift({ value: row.current, text: parsed.clean, health: parsed.health, group: undefined });
-    }
-    if (isModelRow) {
-      opts = sortModels(
-        opts,
-        (o) => o.value,
-        (o) => o.text,
-        (o) => o.health,
-      ).map(({ item, family }) => ({ ...item, group: family.label }));
-    }
-    return (
-      <CustomSelect
-        label={row.label}
-        compact
-        searchable={isModelRow}
-        showHealthDot={isModelRow}
-        options={opts}
-        value={row.current}
-        disabled={busy}
-        onPick={onPick}
-      />
-    );
-  }
-  return (
-    <div className="st-opts" role="radiogroup" aria-label={row.label}>
-      {row.options.map((o) => (
-        <button key={o.value} title={o.text} type="button" role="radio" aria-checked={o.value === row.current} className={`st-opt${o.value === row.current ? ' on' : ''}`} disabled={busy} onClick={() => o.value !== row.current && onPick(o.value)}>
-          {o.text}
-        </button>
-      ))}
-    </div>
-  );
-};
-
-/** 字长的项：手机上占整行 */
-const WIDE: Set<string> = new Set(['t_model', 'model', 'r_model', 'l_model', 't_space', 'space', 'mode', 'subagent']);
-
-const RowView: React.FC<{ row: SettingsRow; ops: Ops; feishu: string; mk?: (row: SettingsRow, option: string) => Record<string, unknown>; cell?: boolean; stale?: boolean }> = ({ row, ops, feishu, mk, cell, stale }) => {
-  const s: Phase | undefined = ops.st[row.key];
-  const busy: boolean = s?.phase === 'saving';
-  // 点了就先照选的画，Covey 推来新快照（current 变了）再以快照为准；没成功就回到快照的值
-  const [want, setWant] = useState<string | null>(null);
-  // 要先确认的选项（管家的“私聊顶层的消息”改成 topics）：先在行内问，确定才发
-  const [ask, setAsk] = useState<string | null>(null);
-  useEffect(() => setWant(null), [row.current]);
-  const shown: SettingsRow =
-    want !== null && s?.phase === 'saving'
-      ? { ...row, current: want, text: row.options.find((o) => o.value === want)?.text ?? row.text }
-      : row;
-  return (
-    <div className={cell ? `st-cell${WIDE.has(row.key) ? ' wd' : ''}${row.key === 'subagent' ? ' x2' : ''}${busy ? ' saving' : ''}${stale ? ' upd' : ''}` : 'st-r'}>
-      <div className="st-l">{row.label}</div>
-      <div className="st-c">
-        {stale ? (
-          <span className="st-one st-wait" aria-live="polite">更新中…</span>
-        ) : row.editable ? (
-          <Choice
-            compact={cell}
-            row={shown}
-            busy={busy}
-            onPick={(v: string) => {
-              if (v === 'topics' && row.confirm?.topics) {
-                setAsk(v);
-                return;
-              }
-              setAsk(null);
-              setWant(v);
-              void ops.run(row.key, mk ? mk(row, v) : { what: 'row', kind: row.kind, option: v });
-            }}
-          />
-        ) : (
-          <div className="st-ro"><span className="st-val" title={row.text}>{row.text}</span><FeishuBtn feishu={feishu} link /></div>
-        )}
-        {ask !== null && row.confirm?.topics ? (
-          <Confirm
-            text={row.confirm.topics}
-            ok="确定改"
-            onOk={() => {
-              setAsk(null);
-              setWant(ask);
-              void ops.run(row.key, { what: 'row', kind: row.kind, option: ask, confirm: true });
-            }}
-            onNo={() => setAsk(null)}
-          />
-        ) : null}
-        <Receipt s={s} cell={cell} />
-      </div>
-    </div>
-  );
-};
-
-const Rows: React.FC<{ rows: SettingsRow[]; ops: Ops; feishu: string; head?: React.ReactNode; mk?: (row: SettingsRow, option: string) => Record<string, unknown> }> = ({ rows, ops, feishu, head, mk }) => (
-  <div className="st-list">
-    {head}
-    {rows.map((r: SettingsRow) => <RowView key={r.key} row={r} ops={ops} feishu={feishu} mk={mk} />)}
-  </div>
-);
-
-/** 联动：Harness → 供应商 → 模型 → 思考预算。同一组里前面的项正在保存，后面的项在新快照到来前显示“更新中…” */
-const LINK = /^(?:t_|r_|l_)?(harness|provider|model|effort)$/;
-const LINK_ORDER: string[] = ['harness', 'provider', 'model', 'effort'];
-const linked = (g: SettingsRow[], i: number, ops: Ops): boolean => {
-  const me: number = LINK_ORDER.indexOf(LINK.exec(g[i].key)?.[1] ?? '');
-  if (me < 1) return false;
-  return g.some((r: SettingsRow) => {
-    const at: number = LINK_ORDER.indexOf(LINK.exec(r.key)?.[1] ?? '');
-    return at >= 0 && at < me && ops.st[r.key]?.phase === 'saving';
-  });
-};
-
-/** 配置页的紧凑排版：按 key 分行（每行一组格子），数据里没有的 key 跳过；不认识的 key 放到最后一行。start（直接开工）在下线，有就照旧一行显示 */
-const Grid: React.FC<{ rows: SettingsRow[]; layout: string[][]; ops: Ops; feishu: string; mk?: (row: SettingsRow, option: string) => Record<string, unknown> }> = ({ rows, layout, ops, feishu, mk }) => {
-  const by: Record<string, SettingsRow> = {};
-  rows.forEach((r: SettingsRow) => { by[r.key] = r; });
-  const known: Set<string> = new Set(layout.flat());
-  const groups: SettingsRow[][] = layout.map((g: string[]) => g.filter((k: string) => by[k]).map((k: string) => by[k])).filter((g: SettingsRow[]) => g.length);
-  const rest: SettingsRow[] = rows.filter((r: SettingsRow) => !known.has(r.key));
-  if (rest.length) groups.push(rest);
-  if (!groups.length) return null;
-  return (
-    <div className="st-list">
-      {groups.map((g: SettingsRow[]) => (
-        <div key={g[0].key} className={`st-gr cfg n${Math.min(g.length, 4)}`}>
-          {g.map((r: SettingsRow, i: number) => <RowView key={r.key} row={r} ops={ops} feishu={feishu} mk={mk} cell stale={linked(g, i, ops)} />)}
-        </div>
-      ))}
-    </div>
-  );
-};
-const TOPIC_LAYOUT: string[][] = [['t_harness', 't_provider', 't_model', 't_effort'], ['t_space', 't_run_mode', 't_redact']];
-const MAIN_LAYOUT: string[][] = [['harness', 'provider', 'model', 'effort'], ['space', 'redact', 'compact'], ['mode']];
-const REVIEW_LAYOUT: string[][] = [['r_harness', 'r_provider', 'r_model', 'r_effort']];
-/** v36 专项负责人：新建的专项，负责人用的 Harness、模型、思考预算（开了专项才有这一段） */
-const LEAD_LAYOUT: string[][] = [['l_harness', 'l_provider', 'l_model', 'l_effort']];
-const MORE_LAYOUT: string[][] = [['subagent']];
-
-const Note: React.FC<{ text?: string }> = ({ text }) => (text ? <p className="st-note">{text}</p> : null);
-
-const ErrorPage: React.FC<{ error: string; feishu: string }> = ({ error, feishu }) => (
+const ErrorPage: React.FC<{ error: string; onRetry?: () => void }> = ({ error, onRetry }) => (
   <div className="st-empty">
     <p>{error}</p>
-    <FeishuBtn feishu={feishu} />
+    {onRetry ? <button type="button" className="btn sm" onClick={onRetry}>重新加载</button> : null}
   </div>
 );
+
 const isErr = (p: unknown): p is SettingsError => !!p && typeof p === 'object' && typeof (p as SettingsError).error === 'string';
+const isConfigPage = (p: unknown): p is SettingsConfigPage => !!p && typeof p === 'object' && !isErr(p);
+const isProxyPage = (p: unknown): p is SettingsProxyPage => !!p && typeof p === 'object' && !isErr(p) && Array.isArray((p as SettingsProxyPage).rows);
 
-/* ---------- 各页 ---------- */
-/** 记住的工作区：管家问过“以后这类直接开工吗”、主人同意过的，每项可移除 */
-const Trusted: React.FC<{ items: { key: string; text: string }[]; ops: Ops }> = ({ items, ops }) => (
-  <>
-    <h4 className="st-h4">记住的工作区</h4>
-    <div className="st-list">
-      {items.length ? items.map((t) => (
-        <div key={t.key} className="st-r st-tr">
-          <div className="st-c">
-            <div className="st-ro"><span className="st-val">{t.text}</span>
-              <ConfirmButton className="st-link" confirm="确认移除" disabled={ops.st[`untrust:${t.key}`]?.phase === 'saving'} onConfirm={() => void ops.run(`untrust:${t.key}`, { what: 'untrust', key: t.key })}>移除</ConfirmButton>
-            </div>
-            <Receipt s={ops.st[`untrust:${t.key}`]} />
-          </div>
-        </div>
-      )) : <div className="st-r st-tr"><span className="st-faint">还没有记住的工作区</span></div>}
-    </div>
-  </>
-);
+/** 自托管构建才有的“账号安全 · 已登录设备” */
+const SessionsPanel = __SELFHOST__ ? lazy(() => import('@client/src/selfhost/SessionsPanel')) : null;
 
-const CouncilDefaultsSection: React.FC<{
-  cfg: SettingsConfigCouncil;
-  launchModels: LaunchModel[];
-  ops: Ops;
-}> = ({ cfg, launchModels, ops }) => {
-  const maxModels = cfg.max_models ?? 4;
-  const defaultTimeout = cfg.default_timeout ?? 180;
-  const minTimeout = cfg.min_timeout ?? 60;
-  const maxTimeout = cfg.max_timeout ?? 600;
-  const timeoutPresets = cfg.timeout_presets ?? [180, 240, 300, 420, 600];
-  const savedTimeout = typeof cfg.timeout === 'number' && Number.isInteger(cfg.timeout) ? cfg.timeout : 0;
-  const [preset, setPreset] = useState<'' | CouncilPreset>(cfg.preset ?? '');
-  const [mode, setMode] = useState<'' | 'chatroom' | 'classic'>(cfg.mode ?? '');
-  const [models, setModels] = useState<string[]>(() => (cfg.models ?? []).slice(0, maxModels));
-  const [timeoutInput, setTimeoutInput] = useState<string>(() => (savedTimeout > 0 ? String(savedTimeout) : ''));
-  const id = 'council';
-  const s: Phase | undefined = ops.st[id];
-  const busy: boolean = s?.phase === 'saving';
-
+/** 超过 200ms 才展示轻骨架，避免快速命中缓存时闪烁“读取中…” */
+const useDelayedShow = (active: boolean, ms = 200): boolean => {
+  const [shown, setShown] = useState<boolean>(false);
   useEffect(() => {
-    setPreset(cfg.preset ?? '');
-    setMode(cfg.mode ?? '');
-    setModels((cfg.models ?? []).slice(0, maxModels));
-    setTimeoutInput(savedTimeout > 0 ? String(savedTimeout) : '');
-  }, [cfg.preset, cfg.mode, cfg.models, maxModels, savedTimeout]);
-
-  const sorted = React.useMemo(
-    () => sortModels(launchModels, (m: LaunchModel) => m.key, (m: LaunchModel) => m.label, (m: LaunchModel) => m.health),
-    [launchModels],
-  );
-  const labelMap = React.useMemo(() => {
-    const m = new Map<string, string>();
-    for (const { item } of sorted) m.set(item.key, `${item.label} · ${item.harness_title}`);
-    return m;
-  }, [sorted]);
-
-  const toggleModel = (key: string): void => {
-    setModels((prev: string[]) => {
-      if (prev.includes(key)) return prev.filter((k: string) => k !== key);
-      if (prev.length >= maxModels) return prev;
-      return [...prev, key];
-    });
-  };
-  const moveModel = (idx: number, delta: -1 | 1): void => {
-    setModels((prev: string[]) => {
-      const next = idx + delta;
-      if (next < 0 || next >= prev.length) return prev;
-      const copy = [...prev];
-      const [item] = copy.splice(idx, 1);
-      copy.splice(next, 0, item);
-      return copy;
-    });
-  };
-
-  const trimmedTimeout = timeoutInput.trim();
-  const parsedTimeout = trimmedTimeout === '' ? 0 : Number(trimmedTimeout);
-  const timeoutValid =
-    trimmedTimeout === ''
-    || (Number.isInteger(parsedTimeout) && parsedTimeout >= minTimeout && parsedTimeout <= maxTimeout);
-  const effectiveTimeout = timeoutValid ? parsedTimeout : savedTimeout;
-
-  const dirty =
-    preset !== (cfg.preset ?? '')
-    || mode !== (cfg.mode ?? '')
-    || effectiveTimeout !== savedTimeout
-    || models.length !== (cfg.models ?? []).length
-    || models.some((k: string, idx: number) => k !== (cfg.models ?? [])[idx]);
-
-  const save = (): void => {
-    if (!timeoutValid) return;
-    void ops.run(id, { what: 'council', preset, mode, models, timeout: parsedTimeout });
-  };
-
-  const presetOpts = cfg.presets ?? [
-    { value: '', label: '默认（方案辩论）' },
-    { value: 'quick', label: '快速把关' },
-    { value: 'debate', label: '方案辩论' },
-    { value: 'deep', label: '深度共创' },
-  ];
-  const modeOpts = cfg.modes ?? [
-    { value: '', label: '默认（主持讨论室）' },
-    { value: 'chatroom', label: '主持讨论室' },
-    { value: 'classic', label: '经典互评' },
-  ];
-
-  return (
-    <section className="st-sec" data-testid="settings-council-section">
-      <h3 className="st-h">{cfg.title}</h3>
-      <div className="mc-opts-row">
-        <span className="mc-opts-label">默认形式</span>
-        <div className="mc-seg" role="group" aria-label="默认讨论形式">
-          {presetOpts.map((opt) => (
-            <button
-              type="button"
-              key={opt.value || 'default'}
-              className={preset === opt.value ? 'on' : undefined}
-              disabled={busy}
-              onClick={() => setPreset(opt.value as '' | CouncilPreset)}
-            >
-              {opt.label}
-            </button>
-          ))}
-        </div>
-      </div>
-      <div className="mc-opts-row" style={{ marginTop: 8 }}>
-        <span className="mc-opts-label">默认模式</span>
-        <div className="mc-seg" role="group" aria-label="默认讨论模式">
-          {modeOpts.map((opt) => (
-            <button
-              type="button"
-              key={opt.value || 'default'}
-              className={mode === opt.value ? 'on' : undefined}
-              disabled={busy}
-              onClick={() => setMode(opt.value as '' | 'chatroom' | 'classic')}
-            >
-              {opt.label}
-            </button>
-          ))}
-        </div>
-      </div>
-      <div className="mc-opts-row" style={{ marginTop: 8, flexWrap: 'wrap', gap: 6 }}>
-        <span className="mc-opts-label">单轮超时</span>
-        <div className="mc-seg" role="group" aria-label="单轮发言超时快捷档位" data-testid="settings-council-timeout-presets">
-          <button
-            type="button"
-            className={trimmedTimeout === '' ? 'on' : undefined}
-            disabled={busy}
-            onClick={() => setTimeoutInput('')}
-          >
-            默认（{defaultTimeout}s）
-          </button>
-          {timeoutPresets.map((sec: number) => (
-            <button
-              type="button"
-              key={sec}
-              className={timeoutValid && parsedTimeout === sec ? 'on' : undefined}
-              disabled={busy}
-              onClick={() => setTimeoutInput(String(sec))}
-            >
-              {sec}s
-            </button>
-          ))}
-        </div>
-        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
-          <input
-            type="number"
-            min={minTimeout}
-            max={maxTimeout}
-            step={10}
-            value={timeoutInput}
-            placeholder={String(defaultTimeout)}
-            disabled={busy}
-            aria-label="单轮发言超时（秒）"
-            data-testid="settings-council-timeout-input"
-            onChange={(e: React.ChangeEvent<HTMLInputElement>) => setTimeoutInput(e.target.value)}
-            style={{
-              width: 74,
-              padding: '3px 6px',
-              borderRadius: 6,
-              border: '1px solid var(--border)',
-              background: 'var(--bg-subtle, transparent)',
-              color: 'inherit',
-              fontSize: 12,
-            }}
-          />
-          <span>秒（{minTimeout}–{maxTimeout}）</span>
-        </label>
-        {!timeoutValid ? (
-          <span style={{ fontSize: 12, color: 'var(--danger, #d9534f)' }} data-testid="settings-council-timeout-error">
-            请输入 {minTimeout}–{maxTimeout} 之间的整数秒，或留空使用默认
-          </span>
-        ) : null}
-      </div>
-      <div className="mc-field" style={{ marginTop: 10 }}>
-        <div className="mc-field-lbl">
-          <span>
-            {models.length === 0
-              ? '默认加入模型（留空：每次按实时健康状态自动挑选异构模型）'
-              : `默认加入模型（已选 ${models.length} / ${maxModels} 个，按顺序优先邀请）`}
-          </span>
-          <span className="mc-field-actions">
-            {models.length > 0 ? (
-              <button
-                type="button"
-                className="mc-preset-btn ghost"
-                disabled={busy}
-                onClick={() => setModels([])}
-              >
-                <Sparkles /> 清空回退自动选模
-              </button>
-            ) : null}
-          </span>
-        </div>
-        {models.length > 0 ? (
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
-            {models.map((k: string, idx: number) => (
-              <span
-                key={k}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 4,
-                  padding: '3px 8px',
-                  borderRadius: 6,
-                  border: '1px solid var(--border)',
-                  background: 'var(--bg-subtle, transparent)',
-                  fontSize: 12,
-                }}
-              >
-                <span>{idx + 1}. {labelMap.get(k) ?? k}</span>
-                <button
-                  type="button"
-                  className="mc-preset-btn ghost"
-                  disabled={busy || idx === 0}
-                  aria-label="上移"
-                  title="上移"
-                  onClick={() => moveModel(idx, -1)}
-                >
-                  <ArrowUp size={12} />
-                </button>
-                <button
-                  type="button"
-                  className="mc-preset-btn ghost"
-                  disabled={busy || idx === models.length - 1}
-                  aria-label="下移"
-                  title="下移"
-                  onClick={() => moveModel(idx, 1)}
-                >
-                  <ArrowDown size={12} />
-                </button>
-                <button
-                  type="button"
-                  className="mc-preset-btn ghost"
-                  disabled={busy}
-                  aria-label="移除"
-                  title="移除"
-                  onClick={() => toggleModel(k)}
-                >
-                  <X size={12} />
-                </button>
-              </span>
-            ))}
-          </div>
-        ) : null}
-        {sorted.length > 0 ? (
-          <div className="mc-list" role="listbox" aria-multiselectable="true" data-testid="settings-council-models">
-            {(() => {
-              let lastGroup = '';
-              return sorted.map(({ item: m, family }) => {
-                const checked = models.includes(m.key);
-                const atMax = !checked && models.length >= maxModels;
-                const needHead = family.label !== lastGroup;
-                lastGroup = family.label;
-                return (
-                  <React.Fragment key={m.key}>
-                    {needHead ? <div className="mc-group" role="presentation">{family.label}</div> : null}
-                    <button
-                      type="button"
-                      role="option"
-                      aria-selected={checked}
-                      className={`mc-opt${checked ? ' on' : ''}`}
-                      disabled={busy || atMax}
-                      onClick={() => toggleModel(m.key)}
-                    >
-                      <span className="mc-chk">{checked ? <Check /> : null}</span>
-                      <HealthDot health={m.health} />
-                      <span className="mc-mname" title={`${m.harness_title} · ${m.label}`}>{m.label}</span>
-                      <span className="mc-mmeta">{m.harness_title}</span>
-                    </button>
-                  </React.Fragment>
-                );
-              });
-            })()}
-          </div>
-        ) : null}
-      </div>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 10 }}>
-        <button
-          type="button"
-          className="btn sm pri"
-          disabled={busy || !dirty || !timeoutValid}
-          onClick={save}
-          data-testid="settings-council-save"
-        >
-          {busy ? '保存中…' : '保存讨论室默认配置'}
-        </button>
-        <Receipt s={s} />
-      </div>
-      <Note text={cfg.note} />
-    </section>
-  );
+    if (!active) {
+      setShown(false);
+      return undefined;
+    }
+    const id = window.setTimeout(() => setShown(true), ms);
+    return () => window.clearTimeout(id);
+  }, [active, ms]);
+  return shown;
 };
 
-const WEEKDAY_OPTS: readonly { day: number; label: string }[] = [
-  { day: 1, label: '周一' },
-  { day: 2, label: '周二' },
-  { day: 3, label: '周三' },
-  { day: 4, label: '周四' },
-  { day: 5, label: '周五' },
-  { day: 6, label: '周六' },
-  { day: 7, label: '周日' },
-];
-
-const LaneQuietSection: React.FC<{ cfg: SettingsLaneQuiet; ops: Ops }> = ({ cfg, ops }) => {
-  const [enabled, setEnabled] = useState<boolean>(cfg.enabled);
-  const [feishuResponseOnly, setFeishuResponseOnly] = useState<boolean>(cfg.feishu_response_only === true);
-  const [start, setStart] = useState<string>(cfg.start || '09:30');
-  const [end, setEnd] = useState<string>(cfg.end || '18:30');
-  const [days, setDays] = useState<number[]>(() => [...(cfg.days ?? [1, 2, 3, 4, 5])].sort((a, b) => a - b));
-  const id = 'lane_quiet';
-  const s: Phase | undefined = ops.st[id];
-  const busy: boolean = s?.phase === 'saving';
-
-  useEffect(() => {
-    setEnabled(cfg.enabled);
-    setFeishuResponseOnly(cfg.feishu_response_only === true);
-    setStart(cfg.start || '09:30');
-    setEnd(cfg.end || '18:30');
-    setDays([...(cfg.days ?? [1, 2, 3, 4, 5])].sort((a, b) => a - b));
-  }, [cfg.enabled, cfg.feishu_response_only, cfg.start, cfg.end, cfg.days]);
-
-  const toggleDay = (d: number): void => {
-    setDays((prev: number[]) => (prev.includes(d) ? prev.filter((x: number) => x !== d) : [...prev, d].sort((a, b) => a - b)));
-  };
-
-  const origDays: number[] = [...(cfg.days ?? [])].sort((a, b) => a - b);
-  const dirty: boolean =
-    enabled !== cfg.enabled
-    || feishuResponseOnly !== (cfg.feishu_response_only === true)
-    || start !== cfg.start
-    || end !== cfg.end
-    || days.length !== origDays.length
-    || days.some((d: number, idx: number) => d !== origDays[idx]);
-
-  const timeInvalid: boolean = !/^([01]\d|2[0-3]):[0-5]\d$/.test(start) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(end) || start === end;
-  const daysInvalid: boolean = days.length === 0;
-  const invalidMsg: string = timeInvalid
-    ? (start === end ? '静默开始时间和结束时间不能相同' : '请填写有效的开始和结束时间')
-    : daysInvalid
-      ? '请至少选择一天生效星期'
-      : '';
-
-  const basePreview: string = !enabled
-    ? '已暂停副线静默：主线与副线全天均照常提醒'
-    : `${days.join(',') === '1,2,3,4,5' ? '周一至周五' : days.length === 7 ? '每天' : days.map((d) => WEEKDAY_OPTS[d - 1]?.label ?? '').join('、')} ${start}–${end} 副线静默，其余时段照常提醒`;
-  const previewText: string = feishuResponseOnly ? `${basePreview} · 飞书仅需回应时提醒` : basePreview;
-
-  const save = (): void => {
-    if (invalidMsg) return;
-    void ops.run(
-      id,
-      { what: 'lane_quiet', enabled, start, end, days, tz: cfg.tz, feishu_response_only: feishuResponseOnly },
-      true,
-    );
-  };
-
-  return (
-    <section className="st-sec" data-testid="settings-lane-quiet-section">
-      <h3 className="st-h">主副线静默免打扰</h3>
-      <div className="mc-opts-row" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
-        <span className="mc-opts-label">仅需我回应才弹飞书</span>
-        <Switch
-          on={feishuResponseOnly}
-          busy={busy}
-          label="仅需我回应才弹飞书"
-          onClick={() => setFeishuResponseOnly((v: boolean) => !v)}
-        />
-      </div>
-      <div style={{ marginTop: 4, marginBottom: 10, fontSize: 12, color: 'var(--t3)' }}>
-        全天生效（主线+副线）：仅待答问题/暂停拍板、含待决定记忆建议的晚间卡、终态失败/被拒与飞书直聊回复弹飞书；普通完成汇报、图片与整理提议仅留网页工作台，纯信息早晚汇总与节点告警静默不发。
-      </div>
-      <div className="mc-opts-row" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
-        <span className="mc-opts-label">启用副线静默</span>
-        <Switch
-          on={enabled}
-          busy={busy}
-          label="启用副线静默"
-          onClick={() => setEnabled((v: boolean) => !v)}
-        />
-      </div>
-      <div className="mc-opts-row" style={{ marginTop: 10, alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-        <span className="mc-opts-label">静默时段</span>
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <input
-            type="time"
-            aria-label="静默开始时间"
-            data-testid="lane-quiet-start"
-            value={start}
-            disabled={busy || !enabled}
-            onChange={(e: React.ChangeEvent<HTMLInputElement>) => setStart(e.target.value)}
-            style={{
-              height: 30,
-              padding: '0 8px',
-              borderRadius: 7,
-              border: '1px solid var(--line)',
-              background: 'var(--s1)',
-              color: 'var(--t1)',
-              fontSize: 13,
-              fontFamily: 'var(--mono)',
-            }}
-          />
-          <span style={{ color: 'var(--t3)', fontSize: 12.5 }}>至</span>
-          <input
-            type="time"
-            aria-label="静默结束时间"
-            data-testid="lane-quiet-end"
-            value={end}
-            disabled={busy || !enabled}
-            onChange={(e: React.ChangeEvent<HTMLInputElement>) => setEnd(e.target.value)}
-            style={{
-              height: 30,
-              padding: '0 8px',
-              borderRadius: 7,
-              border: '1px solid var(--line)',
-              background: 'var(--s1)',
-              color: 'var(--t1)',
-              fontSize: 13,
-              fontFamily: 'var(--mono)',
-            }}
-          />
-          <span style={{ color: 'var(--t3)', fontSize: 12 }}>（{cfg.tz || 'Asia/Shanghai'}）</span>
-        </div>
-      </div>
-      <div className="mc-opts-row" style={{ marginTop: 10, alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-        <span className="mc-opts-label">生效星期</span>
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
-          <div className="mc-seg" role="group" aria-label="生效星期">
-            {WEEKDAY_OPTS.map((opt) => (
-              <button
-                type="button"
-                key={opt.day}
-                className={days.includes(opt.day) ? 'on' : undefined}
-                disabled={busy || !enabled}
-                aria-pressed={days.includes(opt.day)}
-                onClick={() => toggleDay(opt.day)}
-              >
-                {opt.label}
-              </button>
-            ))}
-          </div>
-          <button
-            type="button"
-            className="mc-preset-btn ghost"
-            disabled={busy || !enabled}
-            onClick={() => setDays([1, 2, 3, 4, 5])}
-          >
-            工作日
-          </button>
-          <button
-            type="button"
-            className="mc-preset-btn ghost"
-            disabled={busy || !enabled}
-            onClick={() => setDays([1, 2, 3, 4, 5, 6, 7])}
-          >
-            每天
-          </button>
-        </div>
-      </div>
-      <div style={{ marginTop: 8, fontSize: 12.5, color: invalidMsg ? 'var(--c-stop, #d9534f)' : 'var(--t2)' }}>
-        {invalidMsg || `当前规则：${previewText}`}
-      </div>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 10 }}>
-        <button
-          type="button"
-          className="btn sm pri"
-          disabled={busy || !dirty || !!invalidMsg}
-          onClick={save}
-          data-testid="settings-lane-quiet-save"
-        >
-          {busy ? '保存中…' : '保存静默时段配置'}
-        </button>
-        <Receipt s={s} />
-      </div>
-      <Note text="主线专项全天照常提醒；副线专项在静默时段内仅在话题内落盘，非主人主动发起时不外推私聊；静默时段外（及关闭静默开关时）均照常提醒。" />
-    </section>
-  );
-};
-
-/** 配置（v22）：和飞书设置卡的「配置」同一页同几段；卡片一次只展开一段（放不下），网页没有这个限制，各段都展开 */
-const ConfigTab: React.FC<{ p: SettingsConfigPage; ops: Ops; feishu: string; launchModels: LaunchModel[] }> = ({
-  p,
-  ops,
-  feishu,
-  launchModels,
-}) => (
-  <>
-    <Top summary={p.summary} feishu={feishu} />
-    <Note text={p.locked} />
-    <section className="st-sec">
-      <h3 className="st-h">{p.topic.title}</h3>
-      <Grid rows={p.topic.rows} layout={TOPIC_LAYOUT} ops={ops} feishu={feishu} />
-      <Note text={p.topic.note} />
-      {p.topic.start_note ? <Note text={p.topic.start_note} /> : null}
-      {p.topic.trusted ? <Trusted items={p.topic.trusted} ops={ops} /> : null}
-    </section>
-    {p.main ? (
-      <section className="st-sec">
-        <h3 className="st-h">{p.main.title}</h3>
-        <Grid rows={p.main.rows} layout={MAIN_LAYOUT} ops={ops} feishu={feishu} />
-        <Note text={p.main.note} />
-      </section>
-    ) : null}
-    {p.review ? (
-      <section className="st-sec">
-        <h3 className="st-h">{p.review.title}</h3>
-        <Grid rows={p.review.rows} layout={REVIEW_LAYOUT} ops={ops} feishu={feishu} />
-        <Note text={p.review.note} />
-      </section>
-    ) : null}
-    {p.lead ? (
-      <section className="st-sec">
-        <h3 className="st-h">{p.lead.title}</h3>
-        <Grid rows={p.lead.rows} layout={LEAD_LAYOUT} ops={ops} feishu={feishu} />
-        <Note text={p.lead.note} />
-      </section>
-    ) : null}
-    {p.council ? <CouncilDefaultsSection cfg={p.council} launchModels={launchModels} ops={ops} /> : null}
-    {p.lane_quiet ? <LaneQuietSection cfg={p.lane_quiet} ops={ops} /> : null}
-    {p.more.length ? (
-      <section className="st-sec">
-        <h3 className="st-h">更多</h3>
-        <Grid rows={p.more} layout={MORE_LAYOUT} ops={ops} feishu={feishu} />
-        <Note text={p.more_note} />
-      </section>
-    ) : null}
-  </>
-);
-
-const WsItem: React.FC<{ it: SettingsWorkspaceItem; page: SettingsWorkspacePage; ops: Ops; now: number }> = ({ it, page, ops, now }) => {
-  const [edit, setEdit] = useState<boolean>(false);
-  const [text, setText] = useState<string>(it.note ?? '');
-  const [ask, setAsk] = useState<boolean>(false);
-  const rid = `wsrm:${it.name}`;
-  const id = `note:${it.name}`;
-  const s: Phase | undefined = ops.st[id];
-  const busy: boolean = s?.phase === 'saving';
-  const save = (): void => {
-    setEdit(false);
-    void ops.run(id, { what: 'note', workspace: it.name, note: text.trim() });
-  };
-  return (
-    <div className="st-ws">
-      <div className="st-wh">
-        <b className="st-wn">{it.name}</b>
-        {it.tags.map((t) => <Tag key={t.text} tone={t.tone} text={t.text} />)}
-        <span className="st-when">{it.used ? ago(it.used, now) : '还没用过'}</span>
-        {it.removable && !ask ? <button type="button" className="st-link danger" disabled={ops.st[rid]?.phase === 'saving'} onClick={() => setAsk(true)}>移除</button> : null}
-      </div>
-      {ask ? (
-        <Confirm
-          text="只是不再登记，目录不删"
-          ok="确认移除"
-          busy={ops.st[rid]?.phase === 'saving'}
-          onOk={() => { setAsk(false); void ops.run(rid, { what: 'workspace_remove', workspace: it.name }); }}
-          onNo={() => setAsk(false)}
-        />
-      ) : null}
-      <Receipt s={ops.st[rid]} />
-      <div className="st-path" title={it.path}>{it.path}</div>
-      {page.notes ? (
-        edit ? (
-          <div className="st-edit">
-            <input
-              className="st-in-t"
-              value={text}
-              maxLength={page.note_length}
-              autoFocus
-              placeholder="写一句它是干什么的"
-              onChange={(e: React.ChangeEvent<HTMLInputElement>) => setText(e.target.value)}
-              onKeyDown={(e: React.KeyboardEvent) => { if (e.key === 'Enter') save(); if (e.key === 'Escape') setEdit(false); }}
-            />
-            <span className="st-cnt">{Array.from(text).length}/{page.note_length}</span>
-            <button type="button" className="btn pri sm" onClick={save}>保存</button>
-            <button type="button" className="btn sm st-quiet" onClick={() => { setText(it.note ?? ''); setEdit(false); }}>取消</button>
-          </div>
-        ) : (
-          <div className="st-use">
-            <span className={it.note ? "st-usev" : "st-faint"}>{it.note ? `用途：${it.note}` : '还没写用途'}</span>
-            <button type="button" className="st-link" disabled={busy} onClick={() => { setText(it.note ?? ''); setEdit(true); }}>改用途</button>
-          </div>
-        )
-      ) : null}
-      <Receipt s={s} />
+const SettingsSkeleton: React.FC = () => (
+  <div className="st-skel" aria-busy="true" aria-label="正在加载设置">
+    <div className="st-skel-bar short" />
+    <div className="st-skel-card">
+      <div className="st-skel-row" />
+      <div className="st-skel-row" />
+      <div className="st-skel-row" />
     </div>
-  );
-};
-
-const WorkspaceAdd: React.FC<{ p: SettingsWorkspacePage; ops: Ops }> = ({ p, ops }) => {
-  const [path, setPath] = useState<string>('');
-  const s: Phase | undefined = ops.st['ws:add'];
-  const busy: boolean = s?.phase === 'saving';
-  const ps: Phase | undefined = ops.st['ws:prune'];
-  const missing: number = p.missing ?? 0;
-  const add = (): void => {
-    if (!path.trim()) return;
-    // 办成了才清空：没办成时路径还在框里，改一改再交（以前一提交就清空，失败要重打）
-    void ops.run('ws:add', { what: 'workspace_add', path: path.trim() }, true).then((r: OpEnd) => {
-      if (r === 'done') setPath('');
-    });
-  };
-  return (
-    <>
-      <h3 className="st-h">添加工作区</h3>
-      <div className="st-list">
-        <div className="st-addr">
-          <input className="st-in-t" value={path} maxLength={1000} disabled={busy} placeholder="绝对路径，或 设备别名:路径" aria-label="工作区路径"
-            onChange={(e: React.ChangeEvent<HTMLInputElement>) => setPath(e.target.value)}
-            onKeyDown={(e: React.KeyboardEvent) => { if (e.key === 'Enter') add(); }} />
-          <button type="button" className="btn pri" disabled={busy || !path.trim()} onClick={add}>添加</button>
-        </div>
-        {missing > 0 ? (
-          <div className="st-addr st-prune">
-            <span className="st-why">有 {missing} 个目录确认不存在</span>
-            <ConfirmButton className="btn" confirm={`确认移除 ${missing} 个`} disabled={ps?.phase === 'saving'} onConfirm={() => void ops.run('ws:prune', { what: 'workspace_prune' })}>移除不存在的（{missing}）</ConfirmButton>
-          </div>
-        ) : null}
-      </div>
-      <Receipt s={s} />
-      <Receipt s={ps} />
-    </>
-  );
-};
-
-const WorkspaceTab: React.FC<{ p: SettingsWorkspacePage; ops: Ops; feishu: string }> = ({ p, ops, feishu }) => {
-  const now: number = useTick(60000);
-  return (
-    <>
-      <Top summary={p.summary} feishu={feishu} />
-      <div className="st-list">
-        {p.items.length ? p.items.map((it) => <WsItem key={it.name} it={it} page={p} ops={ops} now={now} />) : <div className="st-r st-tr"><span className="st-faint">还没有工作区</span></div>}
-      </div>
-      <WorkspaceAdd p={p} ops={ops} />
-      <Note text={p.note} />
-      <Note text="目录浏览请到飞书设置卡上用。" />
-    </>
-  );
-};
-
-const Switch: React.FC<{ on: boolean; busy: boolean; label: string; onClick: () => void }> = ({ on, busy, label, onClick }) => (
-  <button type="button" role="switch" aria-checked={on} aria-label={label} className={`st-sw${on ? ' on' : ''}`} disabled={busy} onClick={onClick}><i /></button>
-);
-
-const RedactionTab: React.FC<{ p: SettingsRedactionPage; ops: Ops; feishu: string }> = ({ p, ops, feishu }) => {
-  const now: number = useTick(60000);
-  return (
-    <>
-      <Top summary={p.summary} feishu={feishu} />
-      {Array.isArray(p.terms) ? <TermsEditor p={p} ops={ops} /> : null}
-      <h3 className="st-h">开着脱敏的话题</h3>
-      <div className="st-list">
-        {p.topics.length ? p.topics.map((t) => (
-          <div key={t.number} className="st-r st-tr st-tp">
-            <span className="st-no">T{t.number}</span>
-            <span className="st-tt">{t.title}</span>
-            <span className="st-when">{t.hits} 次{t.last ? ` · ${ago(t.last, now)}` : ''}</span>
-          </div>
-        )) : <div className="st-r st-tr"><span className="st-faint">现在没有话题开着脱敏</span></div>}
-      </div>
-      {p.records ? (
-        <>
-          <h3 className="st-h">记录</h3>
-          <div className="st-list">
-            {p.records.length ? p.records.map((r, i: number) => (
-              <div key={`${r.time}-${i}`} className="st-r st-tr st-tp">
-                <span className="st-when st-rt">{ago(r.time, now)}</span>
-                <span className="st-no">{r.number ? `T${r.number}` : ''}</span>
-                <span className="st-tt">{r.model}</span>
-                <span className="st-when">请求 {r.requests} 次 · 替换 {r.replaced} 处</span>
-              </div>
-            )) : <div className="st-r st-tr"><span className="st-faint">还没有记录</span></div>}
-          </div>
-        </>
-      ) : null}
-      <h3 className="st-h">开关</h3>
-      <div className="st-list">
-        {p.switches.map((w) => {
-          const s: Phase | undefined = ops.st[`redaction:${w.name}`];
-          return (
-            <div key={w.name} className="st-r st-sw-r">
-              <div className="st-c">
-                <div className="st-l2">{w.label}</div>
-                <div className="st-hint2">{w.hint}</div>
-                <Receipt s={s} />
-              </div>
-              {w.editable ? (
-                <Switch on={w.on} busy={s?.phase === 'saving'} label={w.label} onClick={() => void ops.run(`redaction:${w.name}`, { what: 'redaction', name: w.name, on: !w.on })} />
-              ) : (
-                <span className="st-val">{w.on ? '开' : '关'}</span>
-              )}
-            </div>
-          );
-        })}
-      </div>
-    </>
-  );
-};
-
-/* ---------- 脱敏词表（v14，T567）：列表看和点删，“批量编辑”切成一行一个词的文本框；两边改的是同一份草稿，一次保存 ---------- */
-const CHIPS = 12;
-const Chips: React.FC<{ words: string[]; cls: string }> = ({ words, cls }) => (
-  <>
-    {words.slice(0, CHIPS).map((w: string, i: number) => <span key={`${i}-${w}`} className={`st-chip ${cls}`}>{w}</span>)}
-    {words.length > CHIPS ? <span className="st-faint"> 等 {words.length} 个</span> : null}
-  </>
-);
-
-const LineRow: React.FC<{ l: TermLine; busy: boolean; onDrop: () => void }> = ({ l, busy, onDrop }) => (
-  <div className={`st-term ${l.state}`}>
-    <span className="st-tw">{l.text}</span>
-    {l.state === 'add' ? <span className="st-tk add">新加</span> : null}
-    {l.state === 'dup' ? <span className="st-tk">和第 {l.dupOf} 行重复，保存时合并</span> : null}
-    {l.state === 'bad' ? <span className="st-tk bad">{l.why}</span> : null}
-    <button type="button" className="st-x" aria-label="删掉这个词" disabled={busy} onClick={onDrop}>✕</button>
   </div>
 );
 
-const TermsEditor: React.FC<{ p: SettingsRedactionPage; ops: Ops }> = ({ p, ops }) => {
-  const base: string = p.terms.join('\n');
-  const [draft, setDraft] = useState<string | null>(null);
-  const [mode, setMode] = useState<'list' | 'text'>('list');
-  const [adding, setAdding] = useState<string>('');
-  const [find, setFind] = useState<string>('');
-  const s: Phase | undefined = ops.st['redaction:terms'];
-  const busy: boolean = s?.phase === 'saving';
-  const text: string = draft ?? base;
-  const plan: TermPlan = planTerms(text, p.terms, p.ignore_case, p.max_terms, p.max_length);
-  // 保存成功后快照带回新词表，再以它为准（先照草稿画，不闪回旧的）
-  useEffect(() => {
-    if (s?.phase === 'done') setDraft(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [base]);
-  const edit = (t: string): void => setDraft(t === base ? null : t);
-  const save = (): void => void ops.run('redaction:terms', { what: 'terms', add: plan.add, remove: plan.remove });
-  const q: string = find.trim().toLowerCase();
-  const shown: TermLine[] = q ? plan.lines.filter((l: TermLine) => l.text.toLowerCase().includes(q)) : plan.lines;
-  const problems: TermLine[] = plan.lines.filter((l: TermLine) => l.state === 'bad');
-  return (
-    <>
-      <div className="st-hrow">
-        <h3 className="st-h">词表</h3>
-        <div className="st-opts st-mode" role="radiogroup" aria-label="编辑方式">
-          <button type="button" role="radio" aria-checked={mode === 'list'} className={`st-opt${mode === 'list' ? ' on' : ''}`} onClick={() => setMode('list')}>列表</button>
-          <button type="button" role="radio" aria-checked={mode === 'text'} className={`st-opt${mode === 'text' ? ' on' : ''}`} onClick={() => setMode('text')}>批量编辑</button>
-        </div>
-      </div>
-      <p className="st-note st-lead">一行一个词，词里可以有空格；{p.ignore_case ? '不区分大小写开着，Foo 和 foo 算一个词' : '区分大小写'}。替身词自动生成。</p>
-      <div className="st-list">
-        {mode === 'list' ? (
-          <>
-            <div className="st-addr">
-              <textarea className="st-ta st-ta-add" rows={1} value={adding} disabled={busy} placeholder="加词：一行一个，可以粘贴多行" aria-label="加词"
-                onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => setAdding(e.target.value)} />
-              <button type="button" className="btn" disabled={busy || !adding.trim()} onClick={() => { edit(appendLines(text, adding)); setAdding(''); }}>加入</button>
-            </div>
-            {plan.lines.length > 8 ? (
-              <div className="st-addr st-find">
-                <input className="st-in-t" value={find} placeholder="找词" aria-label="找词" onChange={(e: React.ChangeEvent<HTMLInputElement>) => setFind(e.target.value)} />
-              </div>
-            ) : null}
-            {shown.map((l: TermLine) => <LineRow key={`${l.line}-${l.text}`} l={l} busy={busy} onDrop={() => edit(dropLine(text, l.line))} />)}
-            {!plan.lines.length ? <div className="st-term"><span className="st-faint">词表是空的，上面加第一个词</span></div> : null}
-            {q && !shown.length ? <div className="st-term"><span className="st-faint">没有找到</span></div> : null}
-            {plan.remove.map((t: string) => (
-              <div key={`gone-${t}`} className="st-term gone">
-                <span className="st-tw">{t}</span>
-                <span className="st-tk bad">要删</span>
-                <button type="button" className="st-link" disabled={busy} onClick={() => edit(appendLines(text, t))}>撤回</button>
-              </div>
-            ))}
-          </>
-        ) : (
-          <div className="st-tbox">
-            <textarea className="st-ta" value={text} disabled={busy} spellCheck={false} aria-label="词表，一行一个词"
-              rows={Math.min(Math.max(text.split('\n').length + 1, 8), 22)}
-              onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => edit(e.target.value)} />
-            {problems.length ? (
-              <div className="st-probs">{problems.slice(0, 8).map((l: TermLine) => <div key={l.line}>第 {l.line} 行：{l.why}</div>)}
-                {problems.length > 8 ? <div>还有 {problems.length - 8} 行</div> : null}</div>
-            ) : null}
-          </div>
-        )}
-        {plan.changed || plan.dups || plan.bad ? (
-          <div className="st-diff">
-            <b>这次：</b>
-            {plan.add.length ? <><span className="st-plus">加 {plan.add.length} 个</span><Chips words={plan.add} cls="add" /></> : null}
-            {plan.add.length && plan.remove.length ? <span className="st-sep">｜</span> : null}
-            {plan.remove.length ? <><span className="st-minus">删 {plan.remove.length} 个</span><Chips words={plan.remove} cls="del" /></> : null}
-            {!plan.changed ? <span className="st-faint">词表没有变化</span> : null}
-            {plan.dups ? <><span className="st-sep">｜</span><span className="st-faint">合并重复 {plan.dups} 行</span></> : null}
-          </div>
-        ) : null}
-        {plan.changed || draft !== null ? (
-          <div className="st-bar">
-            <span className={`st-why${plan.bad || plan.over ? ' bad' : ''}`}>
-              {plan.bad ? `有 ${plan.bad} 行要先改好才能保存` : plan.over ? `最多 ${p.max_terms} 个词，现在 ${plan.total} 个` : `保存后 ${plan.total} 个词，下一轮起生效`}
-            </span>
-            <button type="button" className="btn st-quiet" disabled={busy} onClick={() => { setDraft(null); setAdding(''); }}>还原</button>
-            <button type="button" className="btn pri" disabled={busy || !plan.canSave} onClick={save}>{busy ? '保存中…' : '保存'}</button>
-          </div>
-        ) : null}
-      </div>
-      <Receipt s={s} />
-    </>
-  );
-};
-
-const GroupRow: React.FC<{ g: SettingsGroupItem; ops: Ops }> = ({ g, ops }) => {
-  const [ask, setAsk] = useState<boolean>(false);
-  const s: Phase | undefined = ops.st[`group:${g.key}`];
-  const busy: boolean = s?.phase === 'saving';
-  const send = (on: boolean): void => {
-    setAsk(false);
-    void ops.run(`group:${g.key}`, { what: 'group', group: g.key, on });
-  };
-  const fid = `free:${g.key}`;
-  const fs: Phase | undefined = ops.st[fid];
-  const choices = g.free_choices ?? [];
-  // 点了先照选的画，快照回来再以快照为准；没成功回到快照
-  const [want, setWant] = useState<string | null>(null);
-  useEffect(() => setWant(null), [g.free_mode]);
-  const mode: string | null = want !== null && fs?.phase !== 'failed' ? want : (g.free_mode ?? null);
-  return (
-    <div className="st-ws st-gr">
-      <div className="st-wh">
-        <b className="st-wn">{g.name}</b>
-        {g.space ? <span className="st-tag">{g.space}</span> : null}
-        {g.state ? <Tag tone={g.state.tone} text={g.state.text} /> : null}
-        <span className="st-when">{g.free}</span>
-        {g.switch === 'off' && !ask ? <button type="button" className="st-link danger" disabled={busy} onClick={() => setAsk(true)}>停用</button> : null}
-        {g.switch === 'on' ? <button type="button" className="btn sm" disabled={busy} onClick={() => send(true)}>启用</button> : null}
-      </div>
-      {ask ? (
-        <div className="st-edit">
-          <span className="st-usev">停用后只处理你的消息</span>
-          <button type="button" className="btn sm danger" onClick={() => send(false)}>确认停用</button>
-          <button type="button" className="btn sm st-quiet" onClick={() => setAsk(false)}>取消</button>
-        </div>
-      ) : null}
-      <Receipt s={s} />
-      {choices.length ? (
-        <div className="st-use st-free">
-          <span className="st-faint">免@</span>
-          <div className="st-opts" role="radiogroup" aria-label="免@">
-            {choices.map((o) => (
-              <button key={o.value} title={o.text} type="button" role="radio" aria-checked={mode === o.value || (o.value === '' && mode === null)} disabled={fs?.phase === 'saving'}
-                className={`st-opt sm${mode === o.value || (o.value === '' && mode === null) ? ' on' : ''}`}
-                onClick={() => {
-                  if (mode === o.value || (o.value === '' && mode === null)) return;
-                  setWant(o.value);
-                  void ops.run(fid, { what: 'free', group: g.key, mode: o.value });
-                }}>{o.text}</button>
-            ))}
-          </div>
-          {mode === 'some' || mode === 'all' ? <span className="st-faint">现在：{g.free}</span> : null}
-        </div>
-      ) : null}
-      <Receipt s={fs} />
-    </div>
-  );
-};
-
-const GroupsTab: React.FC<{ p: SettingsGroupsPage; ops: Ops; feishu: string }> = ({ p, ops, feishu }) => (
-  <>
-    <Top summary={p.summary} feishu={feishu} />
-    <div className="st-list">
-      {p.items.length ? p.items.map((g) => <GroupRow key={g.key} g={g} ops={ops} />) : <div className="st-r st-tr"><span className="st-faint">还没有群</span></div>}
-    </div>
-    <Note text="免@ 里“你和选中的人”“群里所有人”请到飞书设置卡上改。" />
-  </>
-);
-
-const DOT: Record<string, string> = { ok: 'ok', tight: 'tight', down: 'down', never: 'never' };
-const NODE_NAME = /^[a-z][a-z0-9-]{0,23}$/u;
-
-const NodeRow: React.FC<{ n: SettingsNodesPage['items'][number]; ops: Ops }> = ({ n, ops }) => {
-  const [ask, setAsk] = useState<boolean>(false);
-  const id = `node:${n.alias}`;
-  const s: Phase | undefined = ops.st[id];
-  return (
-    <div className="st-ws">
-      <div className="st-wh">
-        <i className={`st-dot ${DOT[n.dot ?? (n.grey ? 'never' : 'ok')] ?? 'never'}`} aria-hidden="true" />
-        <b className="st-wn">{n.title}</b>
-        <span className={`st-nl ${n.grey ? 'st-faint' : 'st-usev'}`}>{n.line}</span>
-        {!n.local && !ask ? <button type="button" className="st-link danger st-end" disabled={s?.phase === 'saving'} onClick={() => setAsk(true)}>移除</button> : null}
-      </div>
-      {ask ? (
-        <Confirm text={`移除设备 ${n.title}？`} ok="确认移除" busy={s?.phase === 'saving'} onOk={() => { setAsk(false); void ops.run(id, { what: 'node_remove', alias: n.alias }); }} onNo={() => setAsk(false)} />
-      ) : null}
-      <Receipt s={s} />
-    </div>
-  );
-};
-
-const NodeAdd: React.FC<{ can: boolean; ops: Ops }> = ({ can, ops }) => {
-  const [name, setName] = useState<string>('');
-  const [title, setTitle] = useState<string>('');
-  const [ssh, setSsh] = useState<string>('');
-  const s: Phase | undefined = ops.st['node:add'];
-  const busy: boolean = s?.phase === 'saving';
-  const nameOk: boolean = NODE_NAME.test(name);
-  const ok: boolean = can && nameOk && !!ssh.trim() && !busy;
-  const send = (): void => {
-    if (!ok) return;
-    void ops.run('node:add', { what: 'node_add', name, title: title.trim(), ssh: ssh.trim() }, true).then((r: OpEnd) => {
-      if (r !== 'done') return;
-      setName('');
-      setTitle('');
-      setSsh('');
-    });
-  };
-  return (
-    <>
-      <h3 className="st-h">添加设备</h3>
-      <div className="st-list">
-        <div className="st-form">
-          <label className="st-fl">名字<input className="st-in-t" value={name} maxLength={24} disabled={!can || busy} placeholder="小写字母开头，如 buildbox" onChange={(e: React.ChangeEvent<HTMLInputElement>) => setName(e.target.value.trim())} /></label>
-          <label className="st-fl">显示名<input className="st-in-t" value={title} maxLength={40} disabled={!can || busy} placeholder="可不填" onChange={(e: React.ChangeEvent<HTMLInputElement>) => setTitle(e.target.value)} /></label>
-          <label className="st-fl">ssh 地址<input className="st-in-t" value={ssh} maxLength={200} disabled={!can || busy} placeholder="user@host -p 22" onChange={(e: React.ChangeEvent<HTMLInputElement>) => setSsh(e.target.value)} onKeyDown={(e: React.KeyboardEvent) => { if (e.key === 'Enter') send(); }} /></label>
-          <div className="st-bar st-bar-in">
-            <span className={`st-why${name && !nameOk ? ' bad' : ''}`}>
-              {!can ? 'Hub 还没开始监听' : name && !nameOk ? '名字只用小写字母、数字和 -，小写字母开头，最多 24 个' : '名字只用小写字母、数字和 -，最多 24 个'}
-            </span>
-            <button type="button" className="btn pri" disabled={!ok} onClick={send}>添加</button>
-          </div>
-        </div>
-      </div>
-      <Receipt s={s} />
-      <Note text="网页上只能经 ssh 添加；不填 ssh 的方式请到飞书设置卡上拿命令。" />
-    </>
-  );
-};
-
-const NodesTab: React.FC<{ p: SettingsNodesPage; ops: Ops; feishu: string }> = ({ p, ops, feishu }) => {
-  const rs: Phase | undefined = ops.st['node:refresh'];
-  return (
-    <>
-      <Top
-        summary={p.summary}
-        feishu={feishu}
-        extra={<button type="button" className="btn" disabled={rs?.phase === 'saving'} onClick={() => void ops.run('node:refresh', { what: 'refresh' })}>刷新</button>}
-      />
-      <Receipt s={rs} />
-      <div className="st-list">
-        {p.items.length ? p.items.map((n) => <NodeRow key={n.alias} n={n} ops={ops} />) : <div className="st-r st-tr"><span className="st-faint">还没有设备</span></div>}
-        {(p.joins ?? []).filter((j) => j.state !== 'done').map((j) => (
-          <div key={`join-${j.alias}`} className="st-ws">
-            <div className="st-wh">
-              <i className={`st-dot ${j.state === 'joining' ? 'busy' : 'down'}`} aria-hidden="true" />
-              <b className="st-wn">{j.alias}</b>
-              <span className={`st-nl ${j.state === 'failed' ? 'st-fail' : 'st-usev'}`}>{j.state === 'joining' ? '安装中…' : `没装上：${j.message}`}</span>
-            </div>
-          </div>
-        ))}
-      </div>
-      <NodeAdd can={p.can_add !== false} ops={ops} />
-    </>
-  );
-};
-
-/* ---------- 代答（v15）：开关、登录状态、问题、模型几行、白名单 ---------- */
-const ContactRow: React.FC<{ c: SettingsProxyContact; ops: Ops }> = ({ c, ops }) => {
-  const [ask, setAsk] = useState<boolean>(false);
-  const id = `contact:${c.key}`;
-  const s: Phase | undefined = ops.st[id];
-  const busy: boolean = s?.phase === 'saving';
-  return (
-    <div className="st-ws">
-      <div className="st-wh">
-        <b className="st-wn">{c.name}</b>
-        <span className="st-tag">{c.kind}</span>
-        {c.from ? <span className="st-faint">来自 {c.from}</span> : null}
-        {c.paused ? <Tag tone="neutral" text="已暂停" /> : null}
-        {!ask ? (
-          <span className="st-end st-acts2">
-            <button type="button" className="st-link" disabled={busy} onClick={() => void ops.run(id, { what: 'proxy', op: c.paused ? 'resume' : 'pause', contact: c.key })}>{c.paused ? '恢复' : '暂停'}</button>
-            <button type="button" className="st-link danger" disabled={busy} onClick={() => setAsk(true)}>移除</button>
-          </span>
-        ) : null}
-      </div>
-      {ask ? <Confirm text={`把 ${c.name} 从白名单里移除？`} ok="确认移除" busy={busy} onOk={() => { setAsk(false); void ops.run(id, { what: 'proxy', op: 'remove', contact: c.key }); }} onNo={() => setAsk(false)} /> : null}
-      <Receipt s={s} />
-    </div>
-  );
-};
-
-const ProxyTab: React.FC<{ p: SettingsProxyPage; ops: Ops; feishu: string }> = ({ p, ops, feishu }) => {
-  const s: Phase | undefined = ops.st['proxy:toggle'];
-  const probs: string[] = p.problems ?? [];
-  return (
-    <>
-      <Top
-        summary={p.summary}
-        feishu={feishu}
-        extra={
-          p.enabled ? (
-            <ConfirmButton className="btn" confirm="确认关闭" disabled={s?.phase === 'saving'} onConfirm={() => void ops.run('proxy:toggle', { what: 'proxy', op: 'disable' })} title="关掉以后不再替你回复，要再点一下">
-              关闭代答
-            </ConfirmButton>
-          ) : (
-            <button type="button" className="btn pri" disabled={s?.phase === 'saving'} onClick={() => void ops.run('proxy:toggle', { what: 'proxy', op: 'enable' })}>
-              开启代答
-            </button>
-          )
-        }
-      />
-      <Receipt s={s} />
-      <div className="st-login">
-        <i className={`st-dot ${p.login_ok ? 'ok' : 'tight'}`} aria-hidden="true" />
-        <span className={p.login_ok ? 'st-usev' : 'st-warn'}>{p.login_ok ? '网页登录正常' : '网页登录需要在飞书代答卡上处理'}</span>
-        {p.login_ok ? null : <FeishuBtn feishu={feishu} link />}
-      </div>
-      {probs.length ? <ul className="st-problems">{probs.map((t: string, i: number) => <li key={i}>{t}</li>)}</ul> : null}
-      <Rows rows={p.rows} ops={ops} feishu={feishu} mk={(row: SettingsRow, option: string) => ({ what: 'proxy', op: 'row', kind: row.kind, option })} />
-      <h3 className="st-h">白名单</h3>
-      <div className="st-list">
-        {p.contacts.length ? p.contacts.map((c) => <ContactRow key={c.key} c={c} ops={ops} />) : <div className="st-r st-tr"><span className="st-faint">白名单是空的</span></div>}
-      </div>
-      <Note text="按名字查找添加联系人、扫码登录请到飞书代答卡上做。" />
-    </>
-  );
-};
-
-/** 自托管构建才有的“已登录的浏览器”（妙搭上不渲染，也不会加载这一块） */
-const SessionsPanel = lazy(() => import('@client/src/selfhost/SessionsPanel'));
-
-const Appearance: React.FC = () => {
-  const ui = useUi();
-  return (
-    <>
-      <h3 className="st-h">外观与配色</h3>
-      <div className="st-list">
-        <div className="st-pal-grid" role="radiogroup" aria-label="主题配色">
-          {PALETTES.map((p) => {
-            const on: boolean = ui.palette === p.key;
-            return (
-              <button
-                key={p.key}
-                type="button"
-                role="radio"
-                aria-checked={on}
-                className={`st-pal-card${on ? ' on' : ''}`}
-                onClick={() => setPalette(p.key)}
-              >
-                <div className="st-pal-preview" style={{ background: p.swatches.bg }}>
-                  <span className="st-pal-side" style={{ background: p.swatches.side }}>
-                    <i style={{ background: p.swatches.accent, width: '68%' }} />
-                    <i style={{ background: p.light ? '#94a3b8' : '#64748b', width: '85%' }} />
-                    <i style={{ background: p.light ? '#cbd5e1' : '#475569', width: '55%' }} />
-                  </span>
-                  <span className="st-pal-canvas" style={{ background: p.swatches.bg }}>
-                    <span className="st-pal-mini-card" style={{ background: p.swatches.card }} />
-                    <span className="st-pal-dot" style={{ background: p.swatches.accent }} />
-                  </span>
-                </div>
-                <div className="st-pal-meta">
-                  <span className="st-pal-name">{p.name}</span>
-                  <span className="st-faint" style={{ fontSize: 11 }}>{p.light ? '浅色' : '深色'}</span>
-                </div>
-                <div className="st-pal-desc">{p.desc}</div>
-              </button>
-            );
-          })}
-        </div>
-        <div className="st-r st-sw-r st-cell" style={{ borderTop: '1px solid var(--line)' }}>
-          <div className="st-l" style={{ display: 'inline-flex', alignItems: 'center', gap: 8 }}>
-            <span>T 号风格</span>
-            <TopicBadge number={59} />
-            <TopicBadge number={35} />
-          </div>
-          <div className="st-opts" role="radiogroup" aria-label="T 号风格">
-            {BADGE_STYLES.map((b) => (
-              <button
-                key={b.key}
-                type="button"
-                role="radio"
-                title={b.desc}
-                aria-checked={ui.badgeStyle === b.key}
-                className={`st-opt${ui.badgeStyle === b.key ? ' on' : ''}`}
-                onClick={() => setBadgeStyle(b.key)}
-              >
-                {b.name}
-              </button>
-            ))}
-          </div>
-        </div>
-      </div>
-    </>
-  );
-};
-
-const Body: React.FC<{ data: SettingsData; tab: string; ops: Ops }> = ({ data, tab, ops }) => {
+const Body: React.FC<{ data: SettingsData; tab: string; ops: Ops; sessions?: React.ReactNode; proxyTarget?: string }> = ({ data, tab, ops, sessions, proxyTarget }) => {
+  const cfg = isConfigPage(data.config) ? data.config : undefined;
+  if (tab === GENERAL_TAB.key) {
+    return <GeneralTab config={cfg} ops={ops} sessions={sessions} />;
+  }
   const page = (data as unknown as Record<string, unknown>)[tab];
   const f: string = data.feishu;
-  if (isErr(page)) return <ErrorPage error={page.error} feishu={f} />;
-  if (!page) return <ErrorPage error="这一页 Covey 还没推过来" feishu={f} />;
+  if (isErr(page)) return <ErrorPage error={page.error} />;
+  if (!page) return <ErrorPage error="这一页还没同步过来，稍后刷新试试" />;
   switch (tab) {
-    case 'config': return <ConfigTab p={page as SettingsConfigPage} ops={ops} feishu={f} launchModels={data.launch?.models ?? []} />;
-    case 'workspace': return <WorkspaceTab p={page as SettingsWorkspacePage} ops={ops} feishu={f} />;
-    case 'redaction': return <RedactionTab p={page as SettingsRedactionPage} ops={ops} feishu={f} />;
-    case 'groups': return <GroupsTab p={page as SettingsGroupsPage} ops={ops} feishu={f} />;
-    case 'nodes': return <NodesTab p={page as SettingsNodesPage} ops={ops} feishu={f} />;
-    case 'proxy': return <ProxyTab p={page as SettingsProxyPage} ops={ops} feishu={f} />;
-    default: return <ErrorPage error="这一页网页还不会画" feishu={f} />;
+    case 'config': return <LazyConfigTab p={page as SettingsConfigPage} hasProxy={isProxyPage(data.proxy) || Boolean(proxyTarget)} proxyTarget={proxyTarget} ops={ops} />;
+    case 'topic': return <TopicTab p={page as SettingsTopicPage} ops={ops} />;
+    case 'main': return <LazyMainTab p={page as SettingsMainPage} ops={ops} />;
+    case 'workspace': return <WorkspaceTab p={page as SettingsWorkspacePage} ops={ops} />;
+    case 'groups': return <GroupsTab p={page as SettingsGroupsPage} ops={ops} />;
+    case 'proxy': return <ProxyTab p={page as SettingsProxyPage} extensions={cfg?.extensions} ops={ops} feishu={f} />;
+    default: return <ErrorPage error="打不开这一页" />;
   }
 };
 
 const SettingsPage: React.FC = () => {
-  const { tab } = useParams<{ tab: string }>();
-  const q = useSettings(true);
-  const ops: Ops = useOps();
+  const { tab, sub, pageId } = useParams<{ tab: string; sub?: string; pageId?: string }>();
+  const loc = useLocation();
+  const [sp, setSp] = useSearchParams();
+  const q = useSettings();
+  const mem = useMemoryMode();
+  const ops: Ops = useSettingsOps();
   const snap = q.data ?? null;
-  const tabs = [...(snap?.data.tabs ?? []), { key: 'appearance', label: '外观与配色' }];
-  if (snap && !tabs.some((t) => t.key === tab)) return <Navigate to={`/settings/${tabs[0].key}`} replace />;
+
+  // 搜索词同步到 URL 参数 ?q=（chinese-and-web 状态写进链接），且切页时自动清空，彻底消除跳转卡死 Bug
+  const urlQuery: string = sp.get('q') ?? '';
+  const [query, setQueryState] = useState<string>(urlQuery);
+  useEffect(() => {
+    setQueryState(urlQuery);
+  }, [urlQuery]);
+
+  const setQuery = useCallback((next: string): void => {
+    setQueryState(next);
+    const updated = new URLSearchParams(sp);
+    if (next.trim()) updated.set('q', next);
+    else updated.delete('q');
+    setSp(updated, { replace: true });
+  }, [sp, setSp]);
+
+  const clearSearch = useCallback((): void => {
+    setQueryState('');
+  }, []);
+
+  // 路由路径切换时（如在搜索结果中点击跳转到其他页签）自动退出搜索态
+  useEffect(() => {
+    if (!sp.has('q')) setQueryState('');
+  }, [loc.pathname, sp]);
+
+  const staticNav = useMemo(() => resolveStaticNavFlags(snap?.data, mem.mode), [snap?.data, mem.mode]);
+  const memoryOn: boolean = staticNav.memory;
+  const pending: number = mem.mode === 'v43' ? memoryPending(mem.index?.counts) : 0;
+  const wsPending: number = mem.mode === 'v43' ? workspacePending(mem.index?.counts) : 0;
+  const upgradable: boolean = canDo(snap?.data.ops, 'upgrade');
+  const up = useUpgrade(upgradable);
+  const upgradeShown: boolean = staticNav.upgrade;
+  const covTabs: { key: string; label: string }[] = snap ? settingsTabsLeft(RP.tabsWithRepos(snap.data.tabs, snap.data)) : [];
+  const oldWorkspace: boolean = covTabs.some((t) => t.key === WORKSPACE_TAB.key);
+  const base: { key: string; label: string }[] = snap ? settingsTabs(covTabs, { workspace: workspaceOn(snap.data), memory: memoryOn }) : [];
+  const quotable: boolean = canDo(snap?.data.ops, 'quota_refresh');
+  const qt = useQuota(quotable);
+  const quotaShown: boolean = staticNav.quota;
+  const pluginsOn: boolean = pluginsSupported(snap?.data.ops);
+  const pluginsQ = usePluginsIndex(pluginsOn, tab === PLUGINS_TAB.key);
+  const pluginsPending: number = pluginsOn ? pluginsAttentionCount(pluginsQ.data?.data) : 0;
+  const about = aboutOf(snap?.data);
+  const proxyPluginPage = useMemo(
+    () => findProxyPluginPage(snap?.data, pluginsOn ? pluginsQ.data?.data : null),
+    [snap?.data, pluginsOn, pluginsQ.data?.data],
+  );
+  const proxyPluginPath: string | undefined = proxyPluginPage
+    ? `${PLUGINS_TO}/${encodeURIComponent(proxyPluginPage.pluginId)}/pages/${encodeURIComponent(proxyPluginPage.pageId)}`
+    : undefined;
+  const visibleBase: { key: string; label: string }[] = useMemo(
+    () => (proxyPluginPage ? base.filter((t) => t.key !== 'proxy') : base),
+    [base, proxyPluginPage],
+  );
+
+  const tabs: { key: string; label: string }[] = useMemo(() => (
+    snap ? composeSettingsTabs({
+      baseTabs: visibleBase,
+      pluginsTab: PLUGINS_TAB,
+      quotaTab: quotaShown ? QUOTA_TAB : null,
+      upgradeTab: upgradeShown ? UPGRADE_TAB : null,
+      aboutTab: about ? { key: ABOUT_TAB.key, label: '关于' } : null,
+    }) : []
+  ), [snap, visibleBase, quotaShown, upgradeShown, about]);
+
+  const groups = useMemo(() => groupSettingsTabs(tabs), [tabs]);
+  const qMark: boolean = quotaOn(snap?.data.ops, qt.data) && !!capsuleOf(qt.data?.data);
+  const mark: boolean = upgradeOn(snap?.data.ops, up.data) && !!upgradeMark(up.data?.data);
+  const first: string | undefined = tabs[0]?.key;
+  const desktop: boolean = useIsDesktop();
+  const lastWork: string = useLastWorkPath();
+  const { data: workSnap } = useSnapshot();
+  const backLabel: string = useMemo(() => {
+    const parsed = parseWorkRoute(lastWork.split('?')[0]);
+    if (parsed?.type === 'topic') {
+      const t = workSnap?.topics.find((x) => x.key === parsed.key);
+      return t?.number ? `返回 T${t.number}` : '返回刚才的话题';
+    }
+    if (parsed?.type === 'project') {
+      const p = workSnap?.projects.find((x) => x.key === parsed.key);
+      return p ? `返回 ${p.title}` : '返回刚才的专项';
+    }
+    return '返回工作区';
+  }, [lastWork, workSnap]);
+
+  const schedQ = useSchedules(staticNav.schedules);
+  const schedOn: boolean = staticNav.schedules && schedulesOn(snap?.data.ops, schedQ.data);
+  const searching: boolean = query.trim().length > 0 && (desktop || !tab);
+  const { catalog: pluginsCatalogData } = usePluginCatalog(pluginsOn, searching || (tab === PLUGINS_TAB.key && !sub));
+  const searchable: SearchGroup[] = useMemo(
+    () => (snap ? searchGroups(snap.data, tabs, pluginsOn ? pluginsQ.data?.data : null, pluginsCatalogData?.items ?? null) : []),
+    [snap, tabs, pluginsOn, pluginsQ.data?.data, pluginsCatalogData?.items],
+  );
+  const found: SearchGroup[] = useMemo(() => filterGroups(searchable, query), [searchable, query]);
+  const counts: Record<string, number> = countByTab(found);
+  const cfg = snap && isConfigPage(snap.data.config) ? snap.data.config : undefined;
+  const moreNote: string = cfg ? cfg.more_note : '';
+  const nextCtx = useMemo(() => ({
+    configNext: cfg?.next,
+    proxyNext: snap && isProxyPage(snap.data.proxy) ? snap.data.proxy.next : undefined,
+  }), [cfg?.next, snap]);
+  const showSkel: boolean = useDelayedShow(q.isLoading, 200);
+
+  // 旧地址一步跳转
+  const moved: string | null = movedTo(tab, sub);
+  if (moved) return <Navigate to={withSearch(moved, loc.search)} replace />;
+  if (pageId && (tab !== PLUGINS_TAB.key || !sub)) return <Navigate to={withSearch(`/settings/${tab ?? GENERAL_TAB.key}`, loc.search)} replace />;
+  if (sub && tab !== MEMORY_TAB.key && tab !== PLUGINS_TAB.key) return <Navigate to={withSearch(`/settings/${tab}`, loc.search)} replace />;
+
+  // 顶层「代答」渐进切换：有启用插件接管代答设置页时，访问 /settings/proxy 自动跳转到该插件子页
+  if (snap && tab === 'proxy' && proxyPluginPath) {
+    return <Navigate to={withSearch(proxyPluginPath, loc.search)} replace />;
+  }
+
+  const waiting: boolean = (tab === MEMORY_TAB.key && mem.mode === 'loading')
+    || (tab === UPGRADE_TAB.key && upgradable && up.isLoading)
+    || (tab === QUOTA_TAB.key && quotable && (qt.isLoading || (qt.isError && !qt.data)));
+
+  // /settings/about：当存在“更新”页时合并跳转到 /settings/upgrade?at=about 自动展开“关于与能力”
+  if (snap && !waiting && tab === ABOUT_TAB.key && upgradeShown) {
+    return <Navigate to={withSearch(aboutTargetPath(true), loc.search)} replace />;
+  }
+  // 无更新页时，/settings/upgrade?at=about 退回独立 /settings/about
+  if (snap && !waiting && tab === UPGRADE_TAB.key && !upgradeShown && sp.get('at') === 'about' && about) {
+    return <Navigate to={withSearch('/settings/about', loc.search)} replace />;
+  }
+
+  if (snap && first && !waiting && tab !== ABOUT_TAB.key && (desktop ? !tab || !tabs.some((t) => t.key === tab) : !!tab && !tabs.some((t) => t.key === tab))) {
+    return <Navigate to={withSearch(desktop ? `/settings/${first}` : '/settings', loc.search)} replace />;
+  }
+
+  // 手机首页（/settings）：3 大组同构列表
+  if (!desktop && !tab) {
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+        <Head title="设置" back="/lobby" />
+        <div className="st-wrap">
+          {q.isLoading ? (showSkel ? <div className="st-in st-flat"><SettingsSkeleton /></div> : null)
+            : snap ? (
+              <SettingsHome
+                groups={groups}
+                marks={{ pending, workspace: oldWorkspace ? 0 : wsPending, plugins: pluginsPending, upgrade: mark, quota: qMark }}
+                schedules={schedOn}
+                quota={quotaShown && quotable ? quotaSummary(qt.data?.data) : ''}
+                pluginsSummary={pluginsOn ? pluginsHomeSummary(pluginsQ.data?.data) : ''}
+                search={<SearchBox q={query} onChange={setQuery} showShortcut={false} />}
+                results={searching ? (
+                  <div className="st-body">
+                    <SearchResults found={found} q={query} ops={ops} moreNote={moreNote} nextCtx={nextCtx} onNavigate={clearSearch} />
+                  </div>
+                ) : null}
+              />
+            ) : q.isError ? (
+              <div className="st-in st-flat">
+                <ErrorPage error="设置没读出来，检查网络后再试试" onRetry={() => void q.refetch()} />
+              </div>
+            ) : (
+              <div className="st-in st-flat">
+                <ErrorPage error="设置还没同步过来，确认 Covey 在运行后再刷新" onRetry={() => void q.refetch()} />
+              </div>
+            )}
+        </div>
+      </div>
+    );
+  }
+
+  const pluginSubName: string = tab === PLUGINS_TAB.key && sub
+    ? pluginsQ.data?.data?.items.find((x) => x.id === sub)?.name ?? sub
+    : '';
+  const pageTitle: string = tab === UPGRADE_TAB.key
+    ? '更新与关于'
+    : tab === ABOUT_TAB.key
+      ? '关于本机'
+      : pluginSubName || tabs.find((t) => t.key === tab)?.label || '设置';
+  const mobileBack: string = tab === PLUGINS_TAB.key && sub && pageId
+    ? `${PLUGINS_TO}/${encodeURIComponent(sub)}`
+    : tab === PLUGINS_TAB.key && sub
+      ? PLUGINS_TO
+      : '/settings';
+  const sessionsNode: React.ReactNode = SessionsPanel ? <Suspense fallback={null}><SessionsPanel /></Suspense> : undefined;
+
+  const degradedWorkers = useMemo(() => {
+    const wh = snap?.data.worker_health;
+    if (!wh) return [];
+    return Object.entries(wh).filter(([, v]) => v && v.state !== 'ok');
+  }, [snap?.data.worker_health]);
+
+  const contentNode = q.isLoading ? (showSkel ? <SettingsSkeleton /> : null)
+    : snap ? (
+      <div className="st-body">
+        {degradedWorkers.length > 0 ? (
+          <div className="st-card" role="status" data-testid="worker-health-banner" style={{ padding: '10px 14px', marginBottom: 12, borderColor: 'var(--warn, #d97706)' }}>
+            <strong>后台服务异常：</strong>
+            {degradedWorkers.map(([name, info]) => `${name}(${info.state}${info.last_error ? `: ${info.last_error}` : ''})`).join('、')}
+          </div>
+        ) : null}
+        <ErrorBoundary
+          resetKeys={[loc.pathname, loc.search]}
+          fallbackRender={({ resetErrorBoundary }) => (
+            <ErrorPage
+              error="这一页渲染出错了，点下方按钮重试，或切换到其他设置项"
+              onRetry={resetErrorBoundary}
+            />
+          )}
+        >
+        <Suspense fallback={<SettingsSkeleton />}>
+          {searching ? (
+            <SearchResults found={found} q={query} ops={ops} moreNote={moreNote} nextCtx={nextCtx} onNavigate={clearSearch} />
+          ) : tab === WORKSPACE_TAB.key && !oldWorkspace ? (
+            <>
+              <h2 className="st-ph">{WORKSPACE_TAB.label}</h2>
+              <WorkspacePane />
+            </>
+          ) : tab === MEMORY_TAB.key ? (
+            <>
+              <h2 className="st-ph">{MEMORY_TAB.label}</h2>
+              {mem.mode === 'v37' ? <MainMemory /> : <MemoryPane sub={sub} />}
+            </>
+          ) : tab === PLUGINS_TAB.key ? (
+            <PluginsTab
+              supported={pluginsOn}
+              sub={sub}
+              pageId={pageId}
+              index={pluginsQ.data?.data ?? null}
+              indexLoading={pluginsQ.isLoading}
+              indexError={pluginsQ.isError}
+              about={about}
+              onRetryIndex={() => void pluginsQ.refetch()}
+            />
+          ) : tab === USAGE_TAB.key ? (
+            <>
+              <h2 className="st-ph">{USAGE_TAB.label}</h2>
+              <UsagePanel />
+            </>
+          ) : tab === ABOUT_TAB.key ? (
+            <>
+              <h2 className="st-ph">关于本机</h2>
+              <AboutTab about={about} />
+            </>
+          ) : tab === UPGRADE_TAB.key ? (
+            <>
+              <h2 className="st-ph">更新与关于</h2>
+              <UpgradePanel about={about} aboutOpenDefault={sp.get('at') === 'about'} />
+            </>
+          ) : tab === QUOTA_TAB.key ? (
+            <>
+              <h2 className="st-ph">{QUOTA_TAB.label}</h2>
+              <QuotaPanel />
+            </>
+          ) : (
+            <>
+              <h2 className="st-ph">{pageTitle}</h2>
+              <Body data={snap.data} tab={tab ?? GENERAL_TAB.key} ops={ops} sessions={sessionsNode} proxyTarget={proxyPluginPath} />
+            </>
+          )}
+        </Suspense>
+        </ErrorBoundary>
+      </div>
+    ) : q.isError ? (
+      <ErrorPage error="设置没读出来，检查网络后再试试" onRetry={() => void q.refetch()} />
+    ) : (
+      <ErrorPage error="设置还没同步过来，确认 Covey 在运行后再刷新" onRetry={() => void q.refetch()} />
+    );
+
+  // 电脑端（方案 A）：单层分组左栏 + 右侧单列通纸正文（已隐藏主侧栏，绝无双侧栏嵌套）
+  if (desktop) {
+    return (
+      <div className="st-shell" data-testid="settings-shell">
+        <aside className="st-rail" aria-label="设置导航" data-testid="settings-rail">
+          <div className="st-rail-top">
+            <Link to={lastWork} className="st-back" title={backLabel} data-testid="settings-back">
+              <ArrowLeft aria-hidden="true" />
+              <span>{backLabel}</span>
+            </Link>
+            <div className="st-rail-search">
+              <SearchBox q={query} onChange={setQuery} showShortcut />
+            </div>
+          </div>
+          <nav className="st-gnav" aria-label="设置分类">
+            {groups.map((grp) => (
+              <div key={grp.key} className="st-group" data-testid={`settings-group-${grp.key}`}>
+                <div className="st-ghead">{grp.label}</div>
+                {grp.tabs.map((t) => {
+                  const Icon = TAB_ICONS[t.key] ?? Settings2;
+                  return (
+                    <NavLink
+                      key={t.key}
+                      to={`/settings/${t.key}`}
+                      onClick={clearSearch}
+                      onMouseEnter={() => preloadSettingsTab(t.key)}
+                      onFocus={() => preloadSettingsTab(t.key)}
+                      data-testid={`settings-nav-${t.key}`}
+                      className={({ isActive }) => ['st-gitem', isActive && !searching ? 'on' : '', searching && !counts[t.key] ? 'dim' : ''].filter(Boolean).join(' ')}
+                    >
+                      <Icon aria-hidden />
+                      <span className="st-gitem-t">{t.label}</span>
+                      {searching && counts[t.key] ? <span className="st-tabn">{counts[t.key]}</span> : null}
+                      {t.key === WORKSPACE_TAB.key && !oldWorkspace && wsPending && !searching ? (
+                        <em className="a-badge wait" title={`有 ${wsPending} 条常用路径或 AGENTS.md 建议待处理`} data-testid="settings-workspace-pending">{wsPending}</em>
+                      ) : null}
+                      {t.key === MEMORY_TAB.key && pending && !searching ? (
+                        <em className="a-badge wait" title={`有 ${pending} 条记忆待审核`} data-testid="settings-memory-pending">{pending}</em>
+                      ) : null}
+                      {t.key === PLUGINS_TAB.key && pluginsPending && !searching ? (
+                        <em className="a-badge wait" title={`有 ${pluginsPending} 个插件待处理`} data-testid="settings-plugins-pending">{pluginsPending}</em>
+                      ) : null}
+                      {t.key === UPGRADE_TAB.key && mark ? <i className="up-tabdot" aria-label="有新版本" /> : null}
+                      {t.key === QUOTA_TAB.key && qMark ? <i className="q-tabdot" aria-label="有账号待处理" /> : null}
+                    </NavLink>
+                  );
+                })}
+              </div>
+            ))}
+            {schedOn ? (
+              <div className="st-group" data-testid="settings-group-automation">
+                <div className="st-ghead">自动化</div>
+                <Link
+                  to="/schedules"
+                  onClick={clearSearch}
+                  data-testid="settings-nav-schedules"
+                  className="st-gitem"
+                >
+                  <CalendarClock aria-hidden />
+                  <span className="st-gitem-t">周期任务</span>
+                </Link>
+              </div>
+            ) : null}
+          </nav>
+        </aside>
+        <main className="st-main">
+          <div className="st-in st-flat">{contentNode}</div>
+        </main>
+      </div>
+    );
+  }
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
-      <Head title="设置" />
+      <Head title={pageTitle} back={mobileBack} />
       <div className="st-wrap">
-        <div className={`st-in${tab === 'config' ? ' wide' : ''}`}>
-          <nav className="st-tabs" aria-label="设置分页">
-            {tabs.map((t) => <NavLink key={t.key} to={`/settings/${t.key}`} className={({ isActive }) => (isActive ? 'on' : '')}>{t.label}</NavLink>)}
-          </nav>
-          {snap?.data.worker_health?.length ? (
-            <ul className="st-problems" role="status" aria-label="后台部件退避状态">
-              {snap.data.worker_health.map((w) => (
-                <li key={w.name}>
-                  后台部件 {w.name} 连续出错 {w.consecutive_failures} 次（{w.last_error || '异常'}），当前退避 {w.backoff_seconds}s 自动重试中，详情见 bridge.log
-                </li>
-              ))}
-            </ul>
-          ) : null}
-          {tab === 'appearance' ? (
-            <Appearance />
-          ) : snap ? (
-            <Body data={snap.data} tab={tab ?? ''} ops={ops} />
-          ) : q.isError ? (
-            // 没读到（网络、服务器）：照实说原因，给重试。不是“需要部署新版 Covey”
-            <div className="st-empty">
-              <p role="alert">设置没读到：{errorText(q.error)}</p>
-              <button type="button" className="btn" onClick={() => void q.refetch()}>重试</button>
-            </div>
-          ) : q.data === undefined ? (
-            <p className="st-faint">读取中…</p>
-          ) : (
-            <div className="st-empty">
-              <p>Covey 还没推送设置（需要部署新版 Covey）</p>
-              <FeishuBtn feishu="" />
-            </div>
-          )}
-          {SELFHOST ? <Suspense fallback={null}><SessionsPanel /></Suspense> : null}
-        </div>
+        <div className="st-in st-flat">{contentNode}</div>
       </div>
     </div>
   );

@@ -1,122 +1,150 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { ArrowDown, Paperclip, RotateCw, X } from 'lucide-react';
+import React, { Suspense, createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { Link, useLocation } from 'react-router-dom';
+import { usePaneFocused, usePaneNavigate, usePaneRootRef } from './PaneContext';
+import { ArrowDown, MessagesSquare } from 'lucide-react';
 import { toast } from 'sonner';
-import type { CollabView, CouncilView, OutboxView, QueuedInputView, SayFile, SnapshotResponse, SnapshotTopic, SubagentCard, TurnView } from '@shared/api.interface';
-import { useQueryClient } from '@tanstack/react-query';
+import type { CollabView, OutboxView, QuestionView, RoomRoleFilter, RoomScopeKind, SayFile, SnapshotProject, SnapshotTopic, StopPayload, TurnView } from '@shared/api.interface';
+import { UPLOAD_MAX_FILES } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { loadOlderRoom, newOpId, postOutboxQuiet, SNAPSHOT_KEY, useRoomTurns, useSendOutbox, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
-import { addPending, getDraft, keepLocalImages, localImagesOf, markSeenSent, patchPending, removePending, setDraft, usePending, type LocalImage, type Pending, type PendingFile } from '@client/src/lib/conv-store';
-import { ageMs, errorText } from '@client/src/lib/workbench-format';
+import { useQueryClient } from '@tanstack/react-query';
+import { isRoomFetched, newOpId, useRoomTurns, useSettings, useSnapshot, useSnapshotLive, useTurns, useWebContract, useWebOps, type RoomQuerySpec } from '@client/src/hooks/use-workbench';
+import { stableList } from '@client/src/lib/stable';
+import { hasOlder, roomFloorOf, withTurnsConfig } from '../data/feedPage';
+import { isOverlayPhase, pendingOps, type PendingOp } from '../data/pendingOps';
+import { seenToken } from '../data/topicSeen';
+import { attachQueueDropRecall, httpStatusOf, sendOp, sendQuiet, useSendOutbox, useTopicOverlayOps, type OpResult } from './sendOp';
+import { addPending, dismissFailedSay, getDraft, getLocalImages, getPending, markSeenSent, patchPending, prepareRetryPending, removePending, setDraft, useFailedSays, type Pending, type PendingFile } from '@client/src/lib/conv-store';
+import { failFix, failedSayIndex, failedTurnsOf, type FailFix, type FailedSay } from './failedSay';
+import { SayFail } from './SayFail';
+import { openSwitch } from './switchOpen';
+import { afterSend } from '@client/src/lib/idle';
+import { ageMs, dateDividerLabel, dayKey, errorText, loadErrorText } from './format';
+import { byMember, starterWords, topicAllows } from './groups';
+import { Dot, useTick } from './ui';
 import type { LaunchBox } from './launch';
 import { Composer, type ComposerHandle } from './Composer';
+import { queueEnterHint } from './composerText';
 import { ConfigBar } from './ConfigBar';
-import { Md } from './Md';
-import { composerWords, QuestionPanel, useQuestionForm } from './Question';
-import { ctxLimitOk, fmtWindow, harnessName, hhmm, isRunning, isWaiting, pref, setPref, toneOf } from './lib';
+import { CouncilCard } from './CouncilCard';
+import { CouncilLauncherModal, familyOfModel, type SortedCouncilModel } from './CouncilPicker';
+import { composerWords, useQuestionForm } from './Question';
+import { ctxLimitOk, harnessTitle, queuedWords, steerQueues } from './lib';
+import {
+  isFailedTurn,
+  isLeadTopic,
+  isManualStoppedTurn,
+  isOpenQuestion,
+  isOrdinaryTopic,
+  isOutboxDone,
+  isOutboxFailed,
+  isRunningTurn,
+  openQuestionKeys,
+  selectStopPressing,
+  selectTopicView,
+} from './topicSelectors';
+import {
+  filterOwnOutbox,
+  liveOwnTurns,
+  mergeRoomOutbox,
+  ownAskFollowed,
+  ownTurnsNeeded,
+  resolveRoomRuntimeState,
+  selectOwnRuntime,
+  type ConversationRoomKind,
+} from './convState';
 import { FailBox, stopWords } from './Timeline';
 import { opLine, opWords } from './opWords';
-import { Hx } from './ui';
-import { ChatRound } from './chatTurn';
-import { saidLabel, shownText, stopPressing } from './topicText';
+import { AgentTurn, ChatRound, OwnerBubble } from './chatTurn';
+import { localImage, restoreDraftAttachments } from './attachments';
+import {
+  advanceDoubleEsc,
+  buildLocalImageSrcById,
+  buildResendPlan,
+  decideQueuedRecallOutcome,
+  decideStopAndRecallOutcome,
+  ESC_DOUBLE_WINDOW_MS,
+  extractRecallFromOwners,
+  extractRecallFromRound,
+  isRecallDomBlocked,
+  mergeRecallIntoDraft,
+  pickUpArrowRecall,
+  planRestoreAttachmentsFeedback,
+  restorePendingDraftText,
+  type RecallDraft,
+} from './recallState';
+import { askBand } from './topicText';
 import { JumpRail } from './JumpRail';
-import { oneLine, type Mark } from './jumpMarks';
-import { SentImages, withoutImageLine } from './TurnImages';
-import { localImage } from './attachments';
+import { type Mark } from './jumpMarks';
+import * as U from './unread';
 import './images.css';
-import { buildRoom, keepRows, namesSig, onlyLead, roomQuestion, type RoomTurn } from './room';
-import { AskBand, ProjectEvent, QuestionRow, SelectionQuote, toQuestion } from './RoomBits';
-import { RoomRound } from './RoomRound';
-import { CollabBlock, CollabReceipt } from './CollabBits';
-import { CouncilCard } from './CouncilCard';
-import { SubagentCards } from './SubagentCards';
-import { QueuedTray } from './QueuedTray';
-import { liveSubagents, onlySubagents } from './subagentWords';
-import { turnsUseOf } from './pollPlan';
-import { groupTurns, receiptOf, roomCollabs, topicRows, type Group, type QuoteRef } from './collab';
-import { useCollaboratorRoute } from './useCollaboratorRoute';
-import { useEditResend } from './useEditResend';
-import { useScrollFollow } from './useScrollFollow';
-import { useStopController } from './useStopController';
+import './unread.css';
+import './conversation-c.css';
+import './m/conversation.css';
+import { replyRefs, type ReplyRef } from './replyRef';
+import { activityReplyLabel, buildRoom, filterActivityRows, handoverGoes, onlyLead, roomQuestion, speaker, type HandoverGo, type RoomTurn, type Speaker } from './room';
+import { RoleAvatar, RouteWho, toQuestion } from './RoomBits';
+import { SelectionToolbar } from './SelectionToolbar';
+import { NoteExcerptCtx, type NoteExcerptRequest } from './noteExcerptCtx';
+import { appendToDraftMarkdown } from './noteModel';
+import { copyText } from '@client/src/lib/clipboard';
+import { answeredElsewhere, olderBannerState, pickQuestion } from './topicSlot';
+import { groupTurns, knownKey, mentionInfo, roomCollabs, topicRows, type Group, type MentionInfo, type QuoteRef } from './collab';
+import { UnreadLine, LivePill, ContextMeter, PendingList, QuestionSlot, chatMarks, usePageVisible } from './ConvBits';
+import { QueuedBubbles } from './QueuedBubbles';
+import { canDo } from './webOps';
+import { buildFeedRows, keepClusterKeys, rowHasTurnKey, rowMatchesTarget, type FeedRow } from './feedRows';
+import { FoldContext, foldScope, type FoldScope } from './foldMemory';
+import { ActCluster, ActRow } from './ActRow';
+import { artifactRefKey } from './docRoute';
+import { registerArtifactMeta } from './docCache';
+
+import { useFeedScroll } from './useFeedScroll';
+import { shouldShowAskJump, shouldShowLivePill } from './scrollFollow';
+import { FeedAnchor } from './FeedAnchor';
+import { groupKey, isHlMatch, useFeedWindow, type HlTarget } from './useFeedWindow';
+import { useConvRoute } from './useConvRoute';
+import { useConvStop } from './useConvStop';
+import { scrollBehavior } from './scrollMotion';
+import { TurnActionsCtx, syncTopicStatusIndex } from './AnswerFoot';
+import { ExcerptFloat } from './Md';
+import type { ShareRound, ShareSpeaker } from './shareFormat';
+
+const ShareModalLazy = React.lazy(() => import('./ShareModal').then((m) => ({ default: m.ShareModal })));
+const ForwardLeadModalLazy = React.lazy(() => import('./ForwardLeadModal').then((m) => ({ default: m.ForwardLeadModal })));
+/** hold 时画的行（空） */
+const NO_ROWS: FeedRow[] = [];
+/** 对象的短编号（元素缓存的签名里认“是不是同一个对象”） */
+const oids = new WeakMap<object, number>();
+let oidNext = 1;
+function oid(o: object | null | undefined): number {
+  if (!o) return 0;
+  let n: number | undefined = oids.get(o);
+  if (!n) {
+    n = oidNext;
+    oidNext += 1;
+    oids.set(o, n);
+  }
+  return n;
+}
 
 /** 没有协作时用同一个空数组（免得每次重算对话的分组） */
 const NO_COLLABS: CollabView[] = [];
-const NO_ROWS: RoomTurn[] = [];
-/** 先只画最近若干轮，更早的滚到顶附近再补：一次画完长话题要同步解析上百条 Markdown。手机屏小、机器慢，先画得少些 */
-const INIT_GROUPS_MOBILE = 14;
-const INIT_GROUPS_DESKTOP = 30;
-const MORE_STEP = 25;
-/** 一轮的记号：先用你说的那句（回答来了它也不变），没有再用回答 */
-const groupKey = (g: Group): string => g.owner[0]?.key ?? g.agent?.key ?? '';
-/** 两组依赖逐项相同 */
-const sameDeps = (a: readonly unknown[], b: readonly unknown[]): boolean => a.length === b.length && a.every((x: unknown, i: number) => x === b[i]);
+/** 没有失败发言时用同一个空表 */
+const NO_FAIL_ELS: ReadonlyMap<string, React.ReactNode> = new Map<string, React.ReactNode>();
 
-/** 一轮开始的时刻（秒）：会议和子 Agent 按它挂到对应的轮次 */
-const groupTime = (g: Group): number =>
-  g.owner[0]?.started_at ?? g.agent?.started_at ?? g.agent?.ended_at ?? 0;
-
-/** 认回显时容的钟差：Covey 记下你那一行的时刻和本页发出的时刻不是一台机器的钟 */
-const ECHO_SKEW_MS = 120_000;
-
-/** 刚发出的一句话：状态按 outbox 行走（发送中 → 已发出，等 Covey → 已执行 / 没办成：原因，opWords.ts）。
- * 没发出去、没办成的：能照原样重发，能把字放回输入框接着改，也能关掉 */
-const PendingBubble: React.FC<{ p: Pending; row: OutboxView | undefined; onClose: () => void; onRetry?: () => void; onPutBack?: () => void }> = ({ p, row, onClose, onRetry, onPutBack }) => {
-  const failed: boolean = p.phase === 'failed' || row?.state === 'failed';
-  const text: string = p.phase === 'failed'
-    ? opWords('unsent', p.error)
-    : row?.state === 'failed' ? opWords('failed', row.message)
-      : row?.state === 'done' ? opWords('done') : p.phase === 'sent' ? opWords('waiting') : opWords('sending');
-  const imgs: LocalImage[] = localImagesOf(p.files);
-  return (
-    <div className={`um${imgs.length ? ' has-img' : ''}`} style={{ opacity: failed ? 1 : 0.8 }}>
-      <div className="um-tx">
-        {p.text ? <Md body={p.text} said /> : null}
-        {p.files?.some((f: PendingFile) => !f.src) ? (
-          <div className="um-files">
-            {p.files.filter((f: PendingFile) => !f.src).map((f: PendingFile, i: number) => (
-              <span className="um-file" key={`${i}-${f.name}`}>
-                <Paperclip /> {f.name}
-              </span>
-            ))}
-          </div>
-        ) : null}
-      </div>
-      <span className="tm" role={failed ? 'alert' : undefined} style={failed ? { color: 'var(--fail)' } : undefined}>
-        {text}
-      </span>
-      {imgs.length ? <SentImages images={imgs} /> : null}
-      {failed ? (
-        <span className="um-acts">
-          {onRetry ? <button type="button" className="btn sm" onClick={onRetry}><RotateCw /> 重发</button> : null}
-          {onPutBack ? <button type="button" className="btn sm" onClick={onPutBack}>放回输入框</button> : null}
-          <button type="button" className="um-x" aria-label="关闭" title="关闭" onClick={onClose}><X /></button>
-        </span>
-      ) : null}
-    </div>
-  );
-};
-
-/** 聊天样式（管家、负责人）的刻度：你说的每一句；卡片正文是紧跟着的那条回答 */
-function chatMarks(groups: Group[]): Mark[] {
-  const out: Mark[] = [];
-  for (const g of groups) {
-    const reply: string = g.agent && g.agent.role !== 'event' ? oneLine(g.agent.body, 160) : '';
-    for (const o of g.owner) {
-      const said: string = oneLine(withoutImageLine(shownText(o), o.images), 90);
-      const by: boolean = !!(o.by && o.by !== 'owner') || !!o.via;
-      out.push({
-        seq: o.seq,
-        title: said || (o.images?.length ? '（图片）' : '（空）'),
-        body: reply,
-        meta: `${by ? `${saidLabel(o, !!o.answers?.length)} · ` : ''}${hhmm(o.started_at)}`,
-        quiet: by,
-      });
-    }
-  }
-  return out;
+/** 只读对话底部停止能力上下文（供允许受控停止的外部直答话题使用） */
+export interface ReadonlyStopContext {
+  stoppable: boolean;
+  stopping: boolean;
+  stopLabel: string;
+  stopTitle: string;
+  onStop: () => void;
 }
 
-/** 一个对话：话题、负责人、管家共用，都是聊天样式（T623：话题页不再有“第 N 轮”的行）。mode=topic 时回答的人是话题的 Harness，没做完的一轮带原因和按钮。 */
+const ReadonlyStopCtx = createContext<ReadonlyStopContext | null>(null);
+export const useReadonlyStop = (): ReadonlyStopContext | null => useContext(ReadonlyStopCtx);
+
+/** 一个对话：话题、负责人、管家共用，一条线三种行（对话块、动作行、动态组）。 */
 export const Conversation: React.FC<{
   topicKey: string;
   mode: 'topic' | 'chat';
@@ -124,537 +152,1061 @@ export const Conversation: React.FC<{
   placeholder: string;
   butler?: boolean;
   head?: React.ReactNode;
+  /** 滚动区最上面的内容（手机话题页的总览） */
+  lead?: React.ReactNode;
+  /** 滚动区最下面的内容（手机与窄屏话题记忆，异步加载完成时不推动上方消息） */
+  tail?: React.ReactNode;
   /** 输入框下面那行小字；不给就是上下文 */
   extra?: React.ReactNode;
-  /** 话题页：输入框下沿的配置栏（换配置，v20） */
+  /** 话题页：输入框下沿的配置栏（换配置） */
   config?: React.ReactNode;
-  /** 主人自己往下滚（true）或滚回顶上（false）：话题页拿它收起、展开总览。程序滚动（打开时定位、新内容贴底）不算 */
+  /** 用户自己往下滚（true）或滚回顶上（false）：话题页拿它收起、展开总览。程序滚动不算 */
   onUserScroll?: (down: boolean) => void;
   /** 大厅：输入框可以切到“开新话题” */
   launch?: LaunchBox | null;
-  /** 大厅（T624）：管家、负责人和发到私聊的话题结论一条时间线；给 lead 时只看和这位负责人有关的部分，说的话都交给它 */
-  room?: { lead?: { key: string; project: string } };
-}> = ({ topicKey, mode, who = '', placeholder, butler = false, head, extra, config, onUserScroll, launch, room }) => {
+  /** 房间视图配置（v83 三路分房：butler 纯管家 / lead 专项负责人 / activity 全部动态） */
+  room?: {
+    scope?: RoomScopeKind;
+    lead?: { key: string; project: string };
+    role?: RoomRoleFilter;
+    memberKey?: string | null;
+    unreadOnly?: boolean;
+    onMarkAllReadRef?: React.MutableRefObject<((cb?: Pick<U.RoomReadSyncDeps, 'onSuccess' | 'onError'>) => void) | null>;
+    onUnreadCount?: (n: number) => void;
+  };
+  /** 第 0 帧先只画问题卡和输入框：对话和总览先不画，打开时的滚动定位也等它放开再做 */
+  hold?: boolean;
+  /** 网页上只能看的话题（群里或外部直答话题，ops 里没有 say）：不画输入框，画这一块（内部可通过 useReadonlyStop 接收受控停止动作） */
+  readonly?: React.ReactNode;
+  /** 手机页头 ⋯ 菜单触发「请人一起看」：每次递增在输入框末尾补 @ 拉起成员候选 */
+  inviteSignal?: number;
+  /** 手机端无换配置栏（管家页等）时的可点短模型标签与跳转目标 */
+  mobileModelLabel?: string;
+  mobileModelTo?: string;
+  /** 旁栏精读笔记摘录回调（划词「记入笔记」/ 段落与表格摘录 / 整轮摘录统一走这里） */
+  onNoteExcerpt?: (req: NoteExcerptRequest) => void;
+  /** 笔记栏「填入输入框」信号：每次递增把 Markdown 追加到当前话题输入框并聚焦（不关笔记栏），带 topicKey 防切话题重放 */
+  composerAppendSignal?: { id: number; topicKey?: string; text: string } | null;
+  /** 房间或过滤态暂无消息时的可操作空态 */
+  empty?: React.ReactNode;
+}> = ({ topicKey, mode, who = '', placeholder, butler = false, head, lead, tail, empty, extra, config, onUserScroll, launch, room, hold = false, readonly, inviteSignal = 0, mobileModelLabel, mobileModelTo, onNoteExcerpt, composerAppendSignal }) => {
   const desktop: boolean = useIsDesktop();
-  const qc = useQueryClient();
   const { data: snap } = useSnapshot();
-  // 大厅、专项页的对话走 /api/room；话题这一路只有管家要（它点了“不处理”的题只在这一路有），负责人的不取（T86 体检第 10 条）
-  const tq = useTurns(topicKey, turnsUseOf(room, butler));
-  // 专项页的负责人对话取这个专项自己的那份（T1144）：以前和大厅共用最近 40 条再筛，专项安静一阵，最近 40 条里没有它的就只剩一行
+  const snapLive: boolean = useSnapshotLive();
+  const webContract: number | undefined = useWebContract();
+  const webOps: readonly string[] | undefined = useWebOps();
   const roomProject: string | null = room?.lead?.project ?? null;
-  const rq = useRoomTurns(!!room, roomProject);
-  const inRoom: boolean = !!room;
-  const leadKey: string = room?.lead?.key ?? '';
-  const leadProject: string = room?.lead?.project ?? '';
-  // 时间线每次都是重排出来的新对象：内容没变的行换回上一次的那个（keepRows），整条没变就还是上一次的数组，
-  // 快照每秒刷新时下面的分组和每一轮都不用重画
-  const keptRoom = useRef<RoomTurn[]>(NO_ROWS);
-  const roomTurns: RoomTurn[] = useMemo(() => {
-    if (!inRoom || !rq.data) return NO_ROWS;
+  const roomScope: RoomScopeKind | null = room ? (room.scope ?? (room.lead ? 'lead' : 'butler')) : null;
+  const isActivityRoom: boolean = roomScope === 'activity';
+  const isPureButlerRoom: boolean = roomScope === 'butler';
+  const roomSpec: RoomQuerySpec | undefined = useMemo(
+    () => (roomScope ? { scope: roomScope, project: roomProject, role: room?.role, unreadOnly: room?.unreadOnly } : undefined),
+    [roomScope, roomProject, room?.role, room?.unreadOnly],
+  );
+  // 首帧无通知预填轻量话题状态索引，effect 统一派发给已挂载的附带条 chip（TurnAttachments 零快照订阅）
+  syncTopicStatusIndex(snap?.topics, false);
+  useEffect(() => {
+    syncTopicStatusIndex(snap?.topics, true);
+  }, [snap?.topics]);
+  const topicOverlayOps: readonly PendingOp[] = useTopicOverlayOps(topicKey);
+  // 本页正在交的回答（含“不处理”和撤销）：交卷期间快照叠加已经把这道题去掉，问题卡和自身轮次都还要接着跟
+  const answeringTokens: string[] = useMemo(
+    () => topicOverlayOps.flatMap((op: PendingOp) => (op.intent.type === 'answer' ? [op.intent.token] : [])),
+    [topicOverlayOps],
+  );
+  // 快照里这个会话开着的题
+  const snapOpen: QuestionView[] = useMemo(
+    () => (snap?.questions ?? []).filter((q: QuestionView) => q.topic_key === topicKey && isOpenQuestion(q)),
+    [snap?.questions, topicKey],
+  );
+  const [ownFollowing, setOwnFollowing] = useState<boolean>(false);
+  const [leadProbed, setLeadProbed] = useState<boolean>(false);
+  // 纯管家与全部动态不双发 /turns；负责人只在有题等你、本页在交回答、或本次拉到的轮次里还有这道题时拉自己的轮次（convState.ownTurnsNeeded）
+  const needOwnTurns: boolean = ownTurnsNeeded({
+    room: !!room,
+    lead: !!room?.lead,
+    answering: answeringTokens.length > 0,
+    snapAsks: snapOpen.length > 0,
+    following: ownFollowing,
+  });
+  // 负责人页挂载时先拉一次：点过“不处理”还能撤销的题快照里没有，只有拉了才知道（拉到之前缓存里那份不用）
+  const tq = useTurns(topicKey, needOwnTurns || (!!room?.lead && !leadProbed));
+  // 本次拉到的负责人轮次里还有这道题：操作收敛、快照去掉题的同一帧照样用，并从下一帧起接着拉，直到拉到的确认题没了（convState.ownAskFollowed）
+  const followNow: boolean = !!room?.lead && ownAskFollowed(tq);
+  useEffect(() => {
+    setOwnFollowing(followNow);
+  }, [followNow]);
+  useEffect(() => {
+    if (tq.isFetchedAfterMount) setLeadProbed(true);
+  }, [tq.isFetchedAfterMount]);
+  // 不拉取时缓存里那份是冻住的旧数据（飞书上答完的题、跑完的轮次、清空了的排队），下面只认 ownData
+  const { data: ownData, ready: ownReady } = liveOwnTurns(needOwnTurns || followNow, tq);
+  const rq = useRoomTurns(
+    !!room,
+    roomProject,
+    room ? (room.lead?.key ?? (isActivityRoom ? 'activity' : topicKey)) : null,
+    roomScope ? { scope: roomScope, role: room?.role, unreadOnly: room?.unreadOnly } : undefined,
+  );
+  const roomReadKey: string | null = roomScope ? U.roomReadKeyOf(roomScope, roomProject) : null;
+  const serverReadMark: U.ReadMark | null = useMemo(
+    () => (roomReadKey ? U.mergeReadMark(snap?.room_reads?.[roomReadKey], rq.data?.room_read ?? null) : null),
+    [roomReadKey, snap?.room_reads, rq.data?.room_read],
+  );
+  const prevRoom = useRef<RoomTurn[] | null>(null);
+  const { roomTurns, unfilteredRoomLatest } = useMemo<{ roomTurns: RoomTurn[]; unfilteredRoomLatest: U.ReadMark | null }>(() => {
+    if (!room || !rq.data) return { roomTurns: [], unfilteredRoomLatest: null };
     const butlerId: string | null = rq.data.butler_key ?? snap?.butler_key ?? null;
-    const all: RoomTurn[] = roomCollabs(buildRoom({ turns: rq.data.turns, outbox: rq.data.outbox, snap, butler: butlerId }), rq.data.collabs ?? NO_COLLABS, snap, butlerId);
-    const next: RoomTurn[] = leadKey ? onlyLead(all, leadKey, leadProject, snap, rq.data.butler_key ?? null) : all;
-    keptRoom.current = keepRows(keptRoom.current, next);
-    return keptRoom.current;
-  }, [inRoom, leadKey, leadProject, rq.data, snap]);
-  // 名字、头像、去向用的快照：只在这些变了时才换（状态、进度每秒在变，不跟）
-  const sig: string = useMemo(() => namesSig(snap), [snap]);
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const names = useMemo(() => snap, [sig]);
-  const topicByKey = useMemo(() => new Map<string, SnapshotTopic>((snap?.topics ?? []).map((t: SnapshotTopic) => [t.key, t])), [snap]);
-  const nameByKey = useMemo(() => new Map<string, SnapshotTopic>((names?.topics ?? []).map((t: SnapshotTopic) => [t.key, t])), [names]);
-  const collabs: CollabView[] = (room ? rq.data?.collabs : tq.data?.collabs) ?? NO_COLLABS;
+    const all: RoomTurn[] = roomCollabs(
+      buildRoom({
+        turns: rq.data.turns,
+        outbox: rq.data.outbox,
+        snap,
+        butler: butlerId,
+        wakes: !!room.lead,
+        hasOlder: hasOlder(rq.data),
+        floor: roomFloorOf(rq.data),
+      }),
+      rq.data.collabs ?? NO_COLLABS,
+      snap,
+      butlerId,
+    );
+    const unfilteredLatest: U.ReadMark | null = U.latestMark(all);
+    let out: RoomTurn[];
+    if (room.lead) {
+      out = onlyLead(all, room.lead.key, room.lead.project, snap, rq.data.butler_key ?? null);
+    } else if (isActivityRoom) {
+      const effectiveActivityMark: U.ReadMark | null = U.mergeReadMark(U.loadRoomMark('activity'), serverReadMark);
+      out = filterActivityRows(all, {
+        role: room.role,
+        memberKey: room.memberKey,
+        butlerKey: butlerId,
+        snap,
+        unreadOnly: room.unreadOnly,
+        activityMark: effectiveActivityMark,
+        homeReads: snap?.room_reads ?? null,
+      });
+    } else {
+      // 纯管家页优先信任后端 v83 写入的 feed_scopes（冻结历史归属不漂移），老数据回退当前独立话题集合
+      const looseKeys = new Set<string>(
+        (snap?.topics ?? []).filter((t: SnapshotTopic) => t.kind === 'topic' && !t.project_key && !t.chat && t.key !== butlerId).map((t: SnapshotTopic) => t.key),
+      );
+      out = all
+        .filter((r: RoomTurn) => {
+          if (r.synth === 'project') return false;
+          if (r.topic_key === butlerId || r.home_room === 'butler') return true;
+          if (r.synth === 'sent') return Boolean(r.ref && (r.ref === butlerId || looseKeys.has(r.ref)));
+          if (r.synth === 'question') return r.topic_key === butlerId || looseKeys.has(r.topic_key);
+          if (Array.isArray(r.feed_scopes)) return r.feed_scopes.includes('butler');
+          return looseKeys.has(r.topic_key);
+        })
+        .map((r: RoomTurn, i: number) => ({ ...r, seq: i + 1 }));
+    }
+    const st: RoomTurn[] = stableList(prevRoom.current, out, (t: RoomTurn) => t.key, 3);
+    prevRoom.current = st;
+    return { roomTurns: st, unfilteredRoomLatest: unfilteredLatest };
+  }, [room, rq.data, snap, isActivityRoom, serverReadMark]);
+  const collabs: CollabView[] = (room ? rq.data?.collabs : ownData?.collabs) ?? NO_COLLABS;
   const collabMap = useMemo(() => new Map<string, CollabView>(collabs.map((c: CollabView) => [c.key, c])), [collabs]);
   const butlerKey: string | null = rq.data?.butler_key ?? snap?.butler_key ?? null;
-  // 管家的题：开着的看快照（快照一直在拉，话题这一路在大厅里 30 秒才取一次，会旧）；点了“不处理”、还能撤销的只在话题这一路有
-  const snapAsk = snap?.questions.find((x) => x.topic_key === topicKey) ?? null;
-  const butlerAsk = butler && !room?.lead
-    ? (room ? (snapAsk ?? (tq.data?.question?.restorable ? tq.data.question : null)) : (tq.data?.question ?? snapAsk))
-    : null;
-  // 专项页的负责人对话：负责人自己在等你的题照话题页画（T952，以前一律没有，只有从看板点进负责人才看得到）
-  const roomAsk = room ? roomQuestion(!!room.lead, tq.data, rq.data?.outbox ?? []) : null;
-  const leadAsk = room?.lead ? (snapAsk ?? (roomAsk?.question?.restorable ? roomAsk.question : null)) : null;
-  const data = room ? (rq.data ? { ...(tq.data ?? {}), turns: roomTurns as TurnView[], question: room.lead ? leadAsk : butlerAsk, outbox: rq.data.outbox } : undefined) : tq.data;
+  const roomAsk = room ? roomQuestion(!!room.lead, ownData, rq.data?.outbox ?? []) : null;
+  const mergedOutbox: OutboxView[] = useMemo(
+    () => (room ? (room.lead || isPureButlerRoom ? mergeRoomOutbox(ownData?.outbox, rq.data?.outbox) : (rq.data?.outbox ?? [])) : (ownData?.outbox ?? [])),
+    [room, isPureButlerRoom, ownData?.outbox, rq.data?.outbox],
+  );
+  const data = room ? (rq.data ? { ...(ownData ?? {}), turns: roomTurns as TurnView[], question: roomAsk?.question ?? null, outbox: mergedOutbox } : undefined) : ownData;
+  useEffect(() => {
+    const list: TurnView[] | undefined = data?.turns;
+    if (!list?.length) return;
+    for (const t of list) {
+      if (!t.artifacts?.length || t.job_id === null || t.job_id === undefined) continue;
+      const tk: string = t.topic_key || topicKey;
+      const jid: string = String(t.job_id);
+      if (!tk || !jid) continue;
+      for (const a of t.artifacts) {
+        const refKey: string = artifactRefKey(a);
+        if (!refKey) continue;
+        registerArtifactMeta(tk, jid, refKey, {
+          name: a.name,
+          ...(a.size !== undefined ? { size: a.size } : {}),
+          ...(a.link ? { link: a.link } : {}),
+        });
+      }
+    }
+  }, [data?.turns, topicKey]);
   const isPlaceholderData: boolean = room ? !rq.data : tq.isPlaceholderData;
   const isError: boolean = room ? rq.isError : tq.isError;
   const error: Error | null = room ? rq.error : tq.error;
   const refetch = room ? rq.refetch : tq.refetch;
-  const pending: Pending[] = usePending(topicKey);
-  const [liveMode, setLiveModeState] = useState<'queue' | 'steer'>(() => (pref('composer.liveMode', 'queue') === 'steer' ? 'steer' : 'queue'));
-  const setLiveMode = (m: 'queue' | 'steer'): void => {
-    setPref('composer.liveMode', m);
-    setLiveModeState(m);
-  };
-  const sendQueue = useSendOutbox();
-  /** 重发失败的那句用的（和排队那一路分开，各自的结果互不覆盖） */
-  const resend = useSendOutbox();
-  const [optQueue, setOptQueue] = useState<QueuedInputView[]>([]);
+  const location = useLocation();
+  const [hl, setHl] = useState<HlTarget | null>(null);
+  const [shareKey, setShareKey] = useState<string | null>(null);
+  const [forwardKey, setForwardKey] = useState<string | null>(null);
+  const [queueEditing, setQueueEditing] = useState<boolean>(false);
+  const [escArmed, setEscArmed] = useState<boolean>(false);
+  const escLastRef = useRef<number>(0);
+  const escTimerRef = useRef<number>(0);
+  const lastStoppedJobIdRef = useRef<string>('');
+  const mountedRef = useRef<boolean>(true);
+  const topicKeyRef = useRef<string>(topicKey);
+  topicKeyRef.current = topicKey;
+  const recallingQueueJobsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    setOptQueue([]);
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+  useEffect(() => {
+    setShareKey(null);
+    setForwardKey(null);
+    setQueueEditing(false);
+    setEscArmed(false);
+    escLastRef.current = 0;
+    lastStoppedJobIdRef.current = '';
+    recallingQueueJobsRef.current.clear();
+    if (escTimerRef.current) {
+      window.clearTimeout(escTimerRef.current);
+      escTimerRef.current = 0;
+    }
   }, [topicKey]);
-  /** 这个话题现在最大的 seq（下面算出来后写进来）：排队没发出去时补一个气泡要用 */
-  const maxSeqRef = useRef<number>(0);
-  const onQueueEnqueue = useCallback(
-    (rawText: string, files: SayFile[]): void => {
-      const trimmed = rawText.trim();
-      if (!trimmed && !files.length) return;
-      const opId = newOpId();
-      const itemId = `q-${opId}`;
-      const nowSec = Date.now() / 1000;
-      const preview = trimmed || files.map((f) => `[附件] ${f.name}`).join(' ');
-      setOptQueue((prev) => [...prev, { id: itemId, text: preview, created_at: nowSec, updated_at: nowSec }]);
-      const payload: Record<string, unknown> = { text: trimmed, ...(files.length ? { files } : {}), queue: true };
-      sendQueue.mutate(
-        { op_id: opId, kind: 'say', topic_key: topicKey, payload },
-        {
-          onError: (e: Error) => {
-            // 没进队列：从队列栏拿掉，在对话里留一个“没发出去”的气泡，能重发、能把字放回输入框（以前只弹一句提示，字就丢了）
-            setOptQueue((prev) => prev.filter((q) => q.id !== itemId));
-            const shown: PendingFile[] = files.map((f: SayFile) => ({ name: f.name, mime: f.mime, ...(f.mime.startsWith('image/') ? localImage(f.id) ?? {} : {}) }));
-            addPending(topicKey, {
-              id: opId, text: trimmed, at: Date.now(), baseSeq: maxSeqRef.current, phase: 'failed', error: errorText(e), ...(shown.length ? { files: shown } : {}),
-              retry: { kind: 'say', topic_key: topicKey, payload }, draft: rawText,
-            });
-          },
-        },
-      );
-    },
-    [topicKey, sendQueue],
-  );
+  const turnActions = useMemo(() => ({
+    onShare: (k: string) => setShareKey(k),
+    onForward: (k: string) => setForwardKey(k),
+  }), []);
+  const qc = useQueryClient();
+  const sendOutbox = useSendOutbox();
+  const elCache = useRef<Map<string, React.ReactElement>>(new Map());
+  const quoteFns = useRef<WeakMap<RoomTurn, () => void>>(new WeakMap());
+  const replyActions = useRef<WeakMap<RoomTurn, { label: string; onClick: () => void }>>(new WeakMap());
+  const editResendFns = useRef<Map<string, { recall: RecallDraft; fn: () => void }>>(new Map());
+  const actRef = useRef<{
+    quoteOf: (t: RoomTurn) => void;
+    putQuote: (q: QuoteRef) => void;
+    replyCollab: (t: RoomTurn, c: CollabView | undefined) => void;
+    fillRecall: (draft: RecallDraft) => void;
+  }>({
+    quoteOf: () => undefined,
+    putQuote: () => undefined,
+    replyCollab: () => undefined,
+    fillRecall: () => undefined,
+  });
 
-  const topic: SnapshotTopic | undefined = snap?.topics.find((t: SnapshotTopic) => t.key === topicKey) ?? (tq.data?.topic as SnapshotTopic | undefined);
-  const serverQueued: QueuedInputView[] = useMemo(() => topic?.queued_inputs ?? [], [topic?.queued_inputs]);
-  // 服务端快照已包含该条排队消息（或已出队且超过 15 秒）后清掉本地乐观条目
-  useEffect(() => {
-    if (!optQueue.length) return;
-    const serverIds = new Set(serverQueued.map((q) => q.id));
-    const nowSec = Date.now() / 1000;
-    const next = optQueue.filter((q) => !serverIds.has(q.id) && nowSec - q.created_at < 15);
-    if (next.length !== optQueue.length) setOptQueue(next);
-  }, [optQueue, serverQueued]);
+  // 精简快照里归档话题没有 config：退回轮次接口回的；复用 topicMap O(1) 查找避免线性扫描全量话题
+  const topicMap: Map<string, SnapshotTopic> = useMemo(() => new Map<string, SnapshotTopic>((snap?.topics ?? []).map((t: SnapshotTopic) => [t.key, t])), [snap?.topics]);
+  const snapTopic: SnapshotTopic | undefined = topicMap.get(topicKey);
+  const fullTopic = ownData?.topic;
+  const topic: SnapshotTopic | undefined = useMemo(
+    () => withTurnsConfig(snapTopic, fullTopic) ?? (fullTopic as SnapshotTopic | undefined),
+    [snapTopic, fullTopic],
+  );
   const turns: TurnView[] = useMemo(() => (isPlaceholderData ? [] : (data?.turns ?? [])), [data, isPlaceholderData]);
   const outbox: OutboxView[] = data?.outbox ?? [];
+  const ownOutbox: OutboxView[] = useMemo(() => filterOwnOutbox(outbox, topicKey), [outbox, topicKey]);
   const maxSeq: number = turns.length ? turns[turns.length - 1].seq : 0;
-  maxSeqRef.current = maxSeq;
-  const turnRunning: boolean = turns.some((t: TurnView) => t.status === 'running');
-  const running: boolean = turnRunning || (!!topic && isRunning(topic));
-  // 只有子 Agent 在做（v37）：主模型这一轮已结束、还没接手。这时没有“插入本轮”，新发的话排队，等子 Agent 交回、主模型看完再发
-  const subOnly: boolean = running && onlySubagents(topic, turnRunning);
-  const subLive: number = liveSubagents(topic);
-  const mainRunning: boolean = running && !subOnly;
-  const question = data?.question ?? null;
-  const loaded: boolean = !isPlaceholderData;
-  const [dismissedOps, setDismissedOps] = useState<string[]>([]);
-  const [draft, setDraftState] = useState<{ key: string; text: string }>(() => ({ key: topicKey, text: getDraft(topicKey) }));
-  const text: string = draft.key === topicKey ? draft.text : getDraft(topicKey);
-  const setText = (v: string): void => setDraftState({ key: topicKey, text: v });
-  const input = useRef<ComposerHandle>(null);
-  const form = useQuestionForm(topicKey, question, roomAsk ? roomAsk.ops : outbox, butler);
-
-  const detailTopic: SnapshotTopic | undefined =
-    loaded && tq.data?.topic?.key === topicKey ? (tq.data.topic as SnapshotTopic) : undefined;
-  const detailKind = detailTopic?.kind;
-  const detailUnseen = detailTopic?.unseen;
-  const detailTone = detailTopic?.tone;
-  const detailUpdatedAt: number = detailTopic?.updated_at ?? 0;
-
-  useEffect(() => {
-    if (butler || detailKind !== 'topic' || (!detailUnseen && detailTone !== 'result')) return;
-    const seenAt: number = detailUpdatedAt;
-    if (!markSeenSent(topicKey, seenAt)) return;
-    qc.setQueryData<SnapshotResponse>(SNAPSHOT_KEY, (prev) =>
-      prev
-        ? {
-            ...prev,
-            topics: prev.topics.map((t: SnapshotTopic) =>
-              t.key === topicKey && t.updated_at <= seenAt
-                ? { ...t, unseen: false, ...(t.tone === 'result' ? { tone: 'done' } : {}) }
-                : t,
-            ),
-          }
-        : prev,
-    );
-    postOutboxQuiet({
-      op_id: newOpId(),
-      kind: 'seen',
-      topic_key: topicKey,
-      payload: seenAt > 0 ? { seen_at: seenAt } : {},
-    });
-  }, [butler, detailKind, detailUnseen, detailTone, detailUpdatedAt, topicKey, qc]);
-
-  useEffect(() => {
-    if (!pending.length || !loaded) return;
-    const gone: string[] = [];
-    for (const p of pending) {
-      // 补充进在跑的任务时，你那一行排在在跑那一轮前面、占了它原来的 seq（它挪到下一个）：同 seq 的，写下的时刻在发出之后（容两分钟钟差）也算回来了
-      const back: TurnView | undefined = turns.find((t: TurnView) => t.role === 'owner'
-        && (t.seq > p.baseSeq || (t.seq === p.baseSeq && (t.started_at ?? 0) * 1000 >= p.at - ECHO_SKEW_MS))
-        && (p.files?.length ? t.body.trim().startsWith(p.text.trim()) : t.body.trim() === p.text.trim()));
-      const echoed: boolean = !!back;
-      // 你那一行回来了、Covey 的图还没到：那一行先接着画这里的本地图（T933），不退回“附件：图片 N 张”
-      if (back && !back.images?.length) keepLocalImages(back.key, localImagesOf(p.files));
-      const row: OutboxView | undefined = outbox.find((o: OutboxView) => o.op_id === p.id);
-      const landed: boolean = !!room && turns.some((t: TurnView) => t.key === `ob-${p.id}`);
-      if (echoed || landed || (row?.state === 'done' && (ageMs(p.at) ?? 0) > 20000)) gone.push(p.id);
-    }
-    if (gone.length) removePending(topicKey, gone);
-  }, [pending, turns, outbox, loaded, topicKey, room]);
-
-  const keptRows = useRef<RoomTurn[]>(NO_ROWS);
-  const rows: TurnView[] = useMemo(() => {
-    if (inRoom) return turns;
-    // 话题页同理：有一轮在跑时轮次每 0.6 秒刷新一次，没变的轮次保持原来的对象
-    keptRows.current = keepRows(keptRows.current, topicRows(turns, collabs, topicKey));
-    return keptRows.current;
-  }, [inRoom, turns, collabs, topicKey]);
-  const groups: Group[] = useMemo(() => groupTurns(rows), [rows]);
-  // 从哪一轮开始画：记的是那一轮的 key，不是“最近 N 轮”。新的一轮来了不会把眼前最上面那轮挤掉；'' 是全部画出来
-  const [shownFrom, setShownFrom] = useState<{ topic: string; key: string } | null>(null);
-  const initGroups: number = desktop ? INIT_GROUPS_DESKTOP : INIT_GROUPS_MOBILE;
-  const fromIdx: number = useMemo(() => {
-    if (shownFrom && shownFrom.topic === topicKey) {
-      if (!shownFrom.key) return 0;
-      const i: number = groups.findIndex((g: Group) => groupKey(g) === shownFrom.key);
-      if (i >= 0) return i;
-    }
-    return Math.max(0, groups.length - initGroups);
-  }, [shownFrom, topicKey, groups, initGroups]);
-  const marks: Mark[] = useMemo(() => (desktop && loaded ? chatMarks(groups) : []), [desktop, loaded, groups]);
-  const lastAgentSeq: number | null = [...groups].reverse().find((g: Group) => g.agent && g.agent.role !== 'event')?.agent?.seq ?? null;
-  const topicWho: string = harnessName(topic?.harness ?? '') || 'Covey';
-  const topicAvatar: React.ReactNode = useMemo(() => <Hx harness={topic?.harness ?? ''} />, [topic?.harness]);
-
-  const asking = question && question.state === 'open' ? question : null;
-  const answering: boolean = !butler && !!asking && asking.questions.length > 0 && !form.locked;
-
-  const councils: CouncilView[] = useMemo(() => topic?.councils ?? [], [topic?.councils]);
-  const { groupCouncils, unmatchedCouncils } = useMemo(() => {
-    const byGroup = new Map<number, CouncilView[]>();
-    const tail: CouncilView[] = [];
-    if (mode !== 'topic' || !councils.length) return { groupCouncils: byGroup, unmatchedCouncils: tail };
-    const pushTo = (idx: number, c: CouncilView): void => {
-      const list = byGroup.get(idx);
-      if (list) list.push(c);
-      else byGroup.set(idx, [c]);
-    };
-    for (const c of councils) {
-      let target = -1;
-      if (c.message_id) {
-        target = groups.findIndex((g) => g.owner.some((o) => o.message_id === c.message_id));
-      }
-      if (target < 0 && c.synth_job_id) {
-        target = groups.findIndex((g) => g.agent?.job_id === c.synth_job_id);
-      }
-      if (target < 0 && c.prompt) {
-        const want = c.prompt.trim();
-        for (let i = groups.length - 1; i >= 0; i -= 1) {
-          if (groups[i].owner.some((o) => o.body.trim() === want)) {
-            target = i;
-            break;
-          }
-        }
-      }
-      if (target < 0 && c.status !== 'running' && c.status !== 'synthesizing' && c.created_at && groups.length) {
-        for (let i = groups.length - 1; i >= 0; i -= 1) {
-          const t = groupTime(groups[i]);
-          if (t && t <= c.created_at + 120) {
-            target = i;
-            break;
-          }
-        }
-        if (target < 0) target = 0;
-      }
-      if (target >= 0) pushTo(target, c);
-      else tail.push(c);
-    }
-    return { groupCouncils: byGroup, unmatchedCouncils: tail };
-  }, [mode, councils, groups]);
-  // 子 Agent 挂在派出它的那一轮（开始时刻之前最近的一轮）下面，跟着对话往上走；对不上轮次的仍放在对话最下面
-  const subagents: SubagentCard[] = useMemo(() => topic?.subagents ?? [], [topic?.subagents]);
-  const { groupSubagents, unmatchedSubagents } = useMemo(() => {
-    const byGroup = new Map<number, SubagentCard[]>();
-    const tail: SubagentCard[] = [];
-    if (mode !== 'topic') return { groupSubagents: byGroup, unmatchedSubagents: tail };
-    for (const s of subagents) {
-      let target = -1;
-      for (let i = groups.length - 1; s.started_at && i >= 0; i -= 1) {
-        const t = groupTime(groups[i]);
-        if (t && t <= s.started_at) {
-          target = i;
-          break;
-        }
-      }
-      if (target < 0) tail.push(s);
-      else byGroup.set(target, [...(byGroup.get(target) ?? []), s]);
-    }
-    return { groupSubagents: byGroup, unmatchedSubagents: tail };
-  }, [mode, subagents, groups]);
-  const councilSignal: string = councils.map((c: CouncilView) => `${c.id}:${c.status}:${c.stage}:${c.messages?.length ?? 0}:${c.updated_at ?? 0}`).join(',');
-  const subagentSignal: string = subagents.map((s) => `${s.thread_id}:${s.status}:${s.step_count}:${s.conclusion.length}`).join(',');
-  const clearSelRef = useRef<() => void>(() => {});
-  const signal = `${turns.length}:${turns[turns.length - 1]?.body.length ?? 0}:${turns[turns.length - 1]?.steps?.length ?? 0}:${pending.length}:${outbox[0]?.seq ?? 0}:${question?.token ?? ''}:${question?.state ?? ''}:${running}:${councilSignal}:${subagentSignal}`;
-  const {
-    box,
-    latest,
-    askSeen,
-    hl,
-    onScroll,
-    onWheel,
-    onTouchStart,
-    onTouchMove,
-    onKeyDown,
-    onPointerDown,
-    toLatest,
-    followOnSend,
-    jumpToSeq,
-    revealSeq,
-    unfollowAndSync,
-    holdPlace,
-    restorePlace,
-  } = useScrollFollow({
-    topicKey,
-    loaded,
-    hasFatalError: isError && !data,
-    signal,
-    turns,
-    onUserScroll,
-    onScrollSideEffect: () => clearSelRef.current(),
-  });
-  const jumpGroup = useMemo(() => revealSeq === null ? -1 : groups.findIndex(
-    (g) => g.agent?.seq === revealSeq || g.owner.some((o) => o.seq === revealSeq),
-  ), [groups, revealSeq]);
-  const hiddenGroups = jumpGroup < 0 ? fromIdx : Math.min(jumpGroup, fromIdx);
-  const visibleGroups = hiddenGroups ? groups.slice(hiddenGroups) : groups;
-  const olderRoom: boolean = !!room && rq.data?.has_more === true;
-  const [fetchingOlder, setFetchingOlder] = useState<boolean>(false);
-  // 载入后把“从哪一轮开始画”定下来；链接或刻度跳到更早的一轮时，从那一轮起都留着
-  const firstShownKey: string = hiddenGroups ? groupKey(groups[hiddenGroups]) : '';
-  useEffect(() => {
-    if (!loaded || !groups.length) return;
-    if (shownFrom?.topic === topicKey && shownFrom.key === firstShownKey) return;
-    setShownFrom({ topic: topicKey, key: firstShownKey });
-  }, [loaded, groups.length, shownFrom, topicKey, firstShownKey]);
-  /** 往上补更早的若干轮：先记下眼前最上面那条，画完把它放回原处，看着的内容不动 */
-  const loadEarlier = (): void => {
-    if (hiddenGroups > 0) {
-      holdPlace();
-      const to: number = Math.max(0, hiddenGroups - MORE_STEP);
-      setShownFrom({ topic: topicKey, key: to ? groupKey(groups[to]) : '' });
-      return;
-    }
-    if (!olderRoom || fetchingOlder) return;
-    setFetchingOlder(true);
-    holdPlace();
-    void loadOlderRoom(qc, roomProject)
-      .then((got: boolean) => {
-        if (got) setShownFrom({ topic: topicKey, key: '' });
-      })
-      .finally(() => {
-        setFetchingOlder(false);
-      });
-  };
-  const loadEarlierRef = useRef(loadEarlier);
-  loadEarlierRef.current = loadEarlier;
-  useLayoutEffect(() => {
-    restorePlace();
-  }, [hiddenGroups, groups.length, restorePlace]);
-  // 滚到顶附近自动补（按钮留着：键盘操作，或浏览器没有 IntersectionObserver 时用）。每补一次重新看一遍：补完还在眼前就接着补
-  const earlier = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    const mark: HTMLDivElement | null = earlier.current;
-    const root: HTMLDivElement | null = box.current;
-    if (!mark || !root || !loaded || (!hiddenGroups && !olderRoom) || typeof IntersectionObserver === 'undefined') return undefined;
-    const io = new IntersectionObserver((hits: IntersectionObserverEntry[]) => {
-      if (hits.some((h: IntersectionObserverEntry) => h.isIntersecting)) loadEarlierRef.current();
-    }, { root, rootMargin: '240px 0px 0px 0px' });
-    io.observe(mark);
-    return () => io.disconnect();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loaded, hiddenGroups, olderRoom, topicKey]);
-  const prevPendingCount = useRef<number>(pending.length);
-  const prevFormLocked = useRef<boolean>(form.locked);
-  useLayoutEffect(() => {
-    const prevP: number = prevPendingCount.current;
-    const prevL: boolean = prevFormLocked.current;
-    prevPendingCount.current = pending.length;
-    prevFormLocked.current = form.locked;
-    if (pending.length > prevP || (!prevL && form.locked)) followOnSend();
-  }, [pending.length, form.locked, followOnSend]);
-  useEffect(() => {
-    prevPendingCount.current = pending.length;
-    prevFormLocked.current = form.locked;
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [topicKey]);
-
-  const {
-    route,
-    councilModal,
-    onText,
-    sel,
-    clearSel,
-    putQuote,
-    quoteOf,
-    replyCollab,
-    focusCollab,
-    onMouseUp,
-  } = useCollaboratorRoute({
-    topicKey,
-    mode,
-    butler,
-    answering,
-    running,
-    liveMode,
-    onQueueEnqueue: mode === 'topic' && !butler ? onQueueEnqueue : undefined,
-    maxSeq,
-    text,
-    setText,
-    inputRef: input,
-    boxRef: box,
-    room,
-    roomTurns,
-    groups,
-    loaded,
-    snap,
-    topic,
-    butlerKey,
-    collabs,
-    collabMap,
-    onUnfollow: unfollowAndSync,
-    onFollowBottom: followOnSend,
-  });
-  clearSelRef.current = () => { if (sel) clearSel(); };
-
-  const leadBusy: boolean = (!!topic && (isRunning(topic) || toneOf(topic) === 'queued'))
-    || roomTurns.some((t: RoomTurn) => t.topic_key === topicKey && t.status === 'running');
-  const { stopping, stop } = useStopController(topicKey, running || Boolean(room?.lead && leadBusy), outbox, topic, turns, room);
-  const { canEditResend, handleEditResend } = useEditResend(
-    topicKey,
-    mode === 'topic' && !butler && !room && !running && topic?.kind === 'topic',
+  // 失败的发言（本页记着的和发件箱里被拒的）：历史里有残留行的在原位画成未发送，删掉的整行藏起来（cv/failedSay.ts）
+  const failedLocal: readonly Pending[] = useFailedSays();
+  const failIdx: ReadonlyMap<string, FailedSay> = useMemo(() => failedSayIndex(outbox, failedLocal), [outbox, failedLocal]);
+  const failedTurns: ReadonlyMap<string, FailedSay> = useMemo(() => failedTurnsOf(turns, failIdx), [turns, failIdx]);
+  const roomKind: ConversationRoomKind = !room ? 'topic' : room.lead ? 'lead' : 'butler';
+  // 三类房间统一只认本会话主角自己的真实轮次和排队：在拉的自身轮次就绪时以它为准，负责人、纯管家没在拉时用房间里自己的轮次和快照里的排队，全部动态页无单一主角运行态
+  const roomFetched: boolean = !!rq.data && (rq.isFetchedAfterMount || isRoomFetched(roomSpec ?? null));
+  const { ownTurnsReady, ownTurns, queuedJobs, queuedTotal } = useMemo(
+    () => selectOwnRuntime({ kind: roomKind, activity: isActivityRoom, own: { data: ownData, ready: ownReady }, turns, roomTurns, roomFetched, topicKey, topic }),
+    [roomKind, isActivityRoom, ownData, ownReady, turns, roomTurns, roomFetched, topicKey, topic],
   );
-  const onEditTurn = useCallback((seq: number, nextText: string): void => {
-    void handleEditResend(seq, nextText);
-  }, [handleEditResend]);
+  const qKeys: Set<string> = useMemo(() => openQuestionKeys(snap), [snap]);
+  const topicView = topic ? selectTopicView(topic, { qKeys, live: snapLive }) : null;
+  const { running, ownHasRunningTurn, queuedNow, stoppable, readonlyStoppable, liveJobId, stopIdleTitle } = useMemo(
+    () => (isActivityRoom
+      ? { running: false, ownHasRunningTurn: false, queuedNow: false, stoppable: false, readonlyStoppable: false, liveJobId: '', stopIdleTitle: '停止当前任务' }
+      : resolveRoomRuntimeState({
+          kind: roomKind,
+          topicKey,
+          ownTurnsReady,
+          ownTurns,
+          roomTurns: room ? roomTurns : undefined,
+          topic,
+          qKeys,
+          snapLive,
+          readonly: Boolean(readonly),
+          allowReadonlyStop: Boolean(topic?.outside && topicAllows(topic, 'stop')),
+          canStop: topicAllows(topic, 'stop'),
+        })),
+    [isActivityRoom, roomKind, topicKey, ownTurnsReady, ownTurns, room, roomTurns, topic, qKeys, snapLive, readonly],
+  );
+  const snapAsk: QuestionView | null = mode === 'topic' && !butler ? (snapOpen[0] ?? null) : null;
+  // 飞书上答完了、快照先到而轮次接口那份还没跟上：不把旧题挂出来让人再选一次（topicSlot.answeredElsewhere）
+  const turnsStale: boolean = answeredElsewhere(data?.question, {
+    snapLive,
+    fetching: tq.isFetching,
+    snapTopicVer: snapTopic?.ver,
+    turnsTopicVer: ownData?.topic?.ver,
+    snapOpen,
+    answering: answeringTokens,
+  });
+  const question: QuestionView | null = pickQuestion({ hold, turnsReady: !!data && !isPlaceholderData, turnsStale, fromTurns: data?.question, fromSnap: snapAsk });
+  const loaded: boolean = !isPlaceholderData;
+  const dataReady: boolean = !isPlaceholderData && (room ? rq.data !== undefined : ownData !== undefined);
+  const hasExplicitTarget: boolean = useMemo(() => {
+    const params = new URLSearchParams(location.search);
+    return params.has('seq') || params.has('turn') || params.has('collab');
+  }, [location.search]);
+  const input = useRef<ComposerHandle>(null);
+  const [councilOpen, setCouncilOpen] = useState<boolean>(false);
+  const settingsData = useSettings().data?.data;
+  const canCouncil: boolean = !room && !readonly && Boolean(settingsData?.ops?.includes('council')) && Boolean(topic && topic.kind === 'topic');
+  const councilModels: SortedCouncilModel[] = useMemo(
+    () => (settingsData?.launch?.models ?? []).map((item) => ({ item, family: familyOfModel(item) })),
+    [settingsData?.launch?.models],
+  );
+  const councilCfg = settingsData && typeof settingsData.config === 'object' && settingsData.config && 'council' in settingsData.config
+    ? settingsData.config.council
+    : undefined;
+  const topicCouncils = topic?.councils ?? [];
+  const form = useQuestionForm(topicKey, butler || isActivityRoom ? null : question, roomAsk ? roomAsk.ops : outbox);
+  // 纯管家页解绑历史枷锁，与负责人/普通话题一致展示独立排队气泡；仅全部动态多路聚合页不展示单会话排队
+  const showQueuedBubbles: boolean = !isActivityRoom;
 
-  // 挂在某一轮上的会议卡、子 Agent 卡和停住原因：每次重画都新造的话，那一轮的“没变不重画”就失效了。
-  // 按轮记着上一次的节点，依赖逐项没变就原样用
-  const slots = useRef<Map<string, { deps: readonly unknown[]; node: React.ReactNode }>>(new Map());
-  const slotTopic = useRef<string>(topicKey);
-  if (slotTopic.current !== topicKey) {
-    slotTopic.current = topicKey;
-    slots.current = new Map();
-  }
-  const slot = (key: string, deps: readonly unknown[], make: () => React.ReactNode): React.ReactNode => {
-    const hit = slots.current.get(key);
-    if (hit && sameDeps(hit.deps, deps)) return hit.node;
-    const node: React.ReactNode = make();
-    slots.current.set(key, { deps, node });
-    return node;
+  const homeReadCtx: U.HomeReadContext = useMemo(
+    () => ({ butlerKey, projects: snap?.projects, topics: snap?.topics }),
+    [butlerKey, snap?.projects, snap?.topics],
+  );
+  const markAllReadFloorAt: number | undefined = useMemo(
+    () => (isActivityRoom ? U.maxSnapRoomAt(snap, unfilteredRoomLatest?.at ?? 0) : undefined),
+    [isActivityRoom, snap, unfilteredRoomLatest?.at],
+  );
+  const suspendAutoRead: boolean = Boolean(isActivityRoom && (room?.unreadOnly || room?.memberKey));
+  const { box, restored, askSeen, liveCardSeen, hall, anchor, paneActive, fs, scrollCause, quietFor, steady, syncLatest, unread, lineKey, stage, onScroll: scrolled, onWheel, onTouchStart, onTouchMove, onTouchEnd, onKeyDown, onPointerDown, toUnread, toLatest, markAllRead } = useFeedScroll({
+    topicKey, mode, desktop, hold, loaded, dataReady, hasExplicitTarget, turns, question, running, queuedCount: showQueuedBubbles ? queuedJobs.length : 0, room, butler, roomTurns, rq, errorNoData: isError && !data, onUserScroll, roomReadKey, serverReadMark, homeReads: snap?.room_reads ?? null, homeReadCtx, suspendAutoRead, latestMarkOverride: isActivityRoom ? unfilteredRoomLatest : undefined, markAllReadFloorAt,
+  });
+  useEffect(() => {
+    if (!room?.onMarkAllReadRef) return undefined;
+    room.onMarkAllReadRef.current = markAllRead;
+    return () => {
+      if (room.onMarkAllReadRef) room.onMarkAllReadRef.current = null;
+    };
+  }, [room?.onMarkAllReadRef, markAllRead]);
+  useEffect(() => {
+    if (room?.onUnreadCount) room.onUnreadCount(unread.n);
+  }, [room?.onUnreadCount, unread.n]);
+  const pageVisible: boolean = usePageVisible();
+  const paneFocused: boolean = usePaneFocused();
+  const paneFocusedRef = useRef<boolean>(paneFocused);
+  paneFocusedRef.current = paneFocused;
+  const paneActiveRef = useRef<boolean>(paneActive);
+  paneActiveRef.current = paneActive;
+  const paneRoot = usePaneRootRef();
+  const seenSig: string = topic ? seenToken(topic) : '';
+  const topicUnread: boolean = Boolean(topicView?.unreadResult);
+  useEffect(() => {
+    if (butler || !paneActive || !pageVisible || !topicUnread || !paneFocused || !topic || topic.kind !== 'topic' || !topicAllows(topic, 'seen')) return;
+    if (!markSeenSent(topicKey, seenSig)) return;
+    sendQuiet(qc, { op_id: newOpId(), kind: 'seen', topic_key: topicKey, payload: {} });
+  }, [butler, paneActive, paneFocused, pageVisible, topicUnread, topic, seenSig, topicKey, qc]);
+
+  // 分组：你说的几句 + 回答（cv/collab.ts groupTurns）
+  const rows: TurnView[] = useMemo(() => {
+    const kept: TurnView[] = [...failedTurns.values()].some((f: FailedSay) => f.dismissed)
+      ? turns.filter((t: TurnView) => !failedTurns.get(t.key)?.dismissed)
+      : turns;
+    return room ? kept : topicRows(kept, collabs, topicKey);
+  }, [room, turns, failedTurns, collabs, topicKey]);
+  const prevGroups = useRef<Group[] | null>(null);
+  const groups: Group[] = useMemo(() => {
+    const st: Group[] = stableList(prevGroups.current, groupTurns(rows), groupKey, 2);
+    prevGroups.current = st;
+    return st;
+  }, [rows]);
+  const replyMap: Map<string, ReplyRef> = useMemo(
+    () => replyRefs(groups, room ? (t: TurnView) => t.topic_key ?? '' : () => topicKey),
+    [groups, room, topicKey],
+  );
+  const older: boolean = room ? hasOlder(rq.data) : hasOlder(ownData);
+  const { shown, canEarlier, olderSeen, retryOlder, fetchingOlder, olderError, autoCapped, setJump, focusCollab, pendingTarget, onFeedScroll } = useFeedWindow({
+    topicKey, desktop, groups, hall, anchor, roomTurns, room, roomProject, roomSpec, older, qc, box, fs, scrollCause, quietFor, restored, hold, loaded, paneActive, turns, location, syncLatest, setHl,
+  });
+  // 条目三层收拢与动态组自动合并：对话块 / 动作行 / 动态组
+  // 动态组沿用上一次的 key（feedRows.keepClusterKeys）：窗口起点后挪、并组边界前后挪时整组不重挂、不折起
+  const prevFeedRows = useRef<FeedRow[] | null>(null);
+  const feedRows: FeedRow[] = useMemo(() => {
+    const kept: FeedRow[] = keepClusterKeys(prevFeedRows.current, buildFeedRows(shown, { mode, room, topicKey, butlerKey, snap, collabs: collabMap, replyMap }));
+    prevFeedRows.current = kept;
+    return kept;
+  }, [shown, mode, room, topicKey, butlerKey, snap, collabMap, replyMap]);
+  // 你点开、收起的动态组、单条动态、执行过程、产物明细按页记住（cv/foldMemory.ts）：重挂、进二级页再回来都照旧
+  const foldPage: string = `${isActivityRoom ? 'activity' : roomKind}:${topicKey}`;
+  const fold: FoldScope = useMemo(() => foldScope(foldPage), [foldPage]);
+  const lastOwnerKey: string | null = useMemo(() => {
+    for (let i = feedRows.length - 1; i >= 0; i -= 1) {
+      const r: FeedRow = feedRows[i];
+      if (r.kind === 'dialog' && r.group.owner.length > 0) {
+        return r.group.owner[r.group.owner.length - 1].key;
+      }
+    }
+    return null;
+  }, [feedRows]);
+  const marks: Mark[] = useMemo(() => (desktop && loaded ? chatMarks(groups) : []), [desktop, loaded, groups]);
+
+  const lastAgentSeq: number | null = [...groups].reverse().find((g: Group) => g.agent && g.agent.role !== 'event')?.agent?.seq ?? null;
+  const topicWho: string = harnessTitle(topic) || 'Covey';
+  const topicIsButler: boolean = topic?.kind === 'butler';
+  const topicIsLead: boolean = isLeadTopic(topic);
+  const topicNumber: number | null = topic?.number ?? null;
+  const topicLeadAvatar: string | undefined = topicIsLead
+    ? snap?.projects.find((p: SnapshotProject) => p.key === topic?.project_key)?.avatar
+    : undefined;
+  const topicFace = useMemo<{ kind: 'butler' | 'lead' | 'topic'; avatar?: string; number?: number | null }>(
+    () => (topicIsButler
+      ? { kind: 'butler' }
+      : topicIsLead
+        ? { kind: 'lead', avatar: topicLeadAvatar }
+        : { kind: 'topic', number: topicNumber }),
+    [topicIsButler, topicIsLead, topicLeadAvatar, topicNumber],
+  );
+
+  // 有题在等时底部输入框就是回答
+  const asking = question && isOpenQuestion(question) ? question : null;
+  const answering: boolean = !readonly && !butler && !!asking && asking.questions.length > 0 && !form.locked;
+  const waiting: boolean = !!asking || Boolean(topicView?.waiting);
+  const { stop: rawStop, stopping, stopLabel, stopTitle } = useConvStop({ topicKey, room, turns: ownTurns, running: stoppable || readonlyStoppable, outbox: ownOutbox, topic, targetJobId: liveJobId });
+  // 正在停掉当前轮时立即剥离旧 target_job_id，防止随后发出的补充撞上已结束任务报红字；纯管家页同样支持精确补充
+  const steerTargetJobId: string = !isActivityRoom && !answering && !stopping && !(waiting && !isLeadTopic(topic)) && !steerQueues(topic, running)
+    ? liveJobId
+    : '';
+  const { route, onText, putQuote, quoteOf, sel, setSel, focusComposer, replyCollab, onMouseUp, askSelection, canQueue: routeCanQueue, isMentionOpen, activityTargetLabel } = useConvRoute({
+    room, topicKey, mode, butler, topic, answering, snap, butlerKey, collabs, collabMap, maxSeq, input, roomTurns, targetJobId: steerTargetJobId, paneActive,
+  });
+  const onScroll = (): void => {
+    if (!box.current) return;
+    if (sel) setSel(null);
+    scrolled();
+    onFeedScroll();
   };
-
-  const turnTopic = (key: string): SnapshotTopic | undefined => topicByKey.get(key);
+  useEffect(() => {
+    if (!sel) return undefined;
+    let selBarPressed = false;
+    let pressTimer: number | null = null;
+    const clearPressTimer = (): void => {
+      if (pressTimer !== null) {
+        window.clearTimeout(pressTimer);
+        pressTimer = null;
+      }
+    };
+    const onBarPointerDown = (e: PointerEvent): void => {
+      const target = e.target as Element | null;
+      if (!target?.closest?.('[data-testid="selection-toolbar"]')) return;
+      selBarPressed = true;
+      clearPressTimer();
+      pressTimer = window.setTimeout(() => {
+        selBarPressed = false;
+        pressTimer = null;
+      }, 400);
+    };
+    const onBarPointerRelease = (): void => {
+      if (!selBarPressed) return;
+      clearPressTimer();
+      pressTimer = window.setTimeout(() => {
+        selBarPressed = false;
+        pressTimer = null;
+      }, 0);
+    };
+    const hideSel = (): void => setSel(null);
+    const onSelChange = (): void => {
+      // 移动端轻点划词条按钮期间暂缓卸载，避免 iOS 先清选区抢在 click 前销毁按钮
+      if (selBarPressed) return;
+      const s: Selection | null = window.getSelection();
+      if (!s || s.isCollapsed || !s.rangeCount) {
+        setSel(null);
+        return;
+      }
+      const root: HTMLDivElement | null = box.current;
+      if (root && !root.contains(s.getRangeAt(0).commonAncestorContainer)) {
+        setSel(null);
+      }
+    };
+    const onEsc = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setSel(null);
+    };
+    window.addEventListener('resize', hideSel);
+    window.addEventListener('blur', hideSel);
+    document.addEventListener('pointerdown', onBarPointerDown, true);
+    document.addEventListener('pointerup', onBarPointerRelease, true);
+    document.addEventListener('pointercancel', onBarPointerRelease, true);
+    document.addEventListener('selectionchange', onSelChange);
+    document.addEventListener('keydown', onEsc);
+    return () => {
+      clearPressTimer();
+      window.removeEventListener('resize', hideSel);
+      window.removeEventListener('blur', hideSel);
+      document.removeEventListener('pointerdown', onBarPointerDown, true);
+      document.removeEventListener('pointerup', onBarPointerRelease, true);
+      document.removeEventListener('pointercancel', onBarPointerRelease, true);
+      document.removeEventListener('selectionchange', onSelChange);
+      document.removeEventListener('keydown', onEsc);
+    };
+  }, [sel, setSel]);
+  const turnTopic = (key: string): SnapshotTopic | undefined => topicMap.get(key);
+  /** 失败的这句往哪儿修：发给谁就修谁的配置（管家去设置 → 模型，负责人和话题就地换配置） */
+  const failFixOf = (p: Pending, reason: string): FailFix | null => {
+    const target: string = (p.targetTopicKey || topicKey).trim();
+    return failFix(reason, target, { butlerKey, topic: turnTopic(target) ?? (target === topicKey ? topic : undefined) });
+  };
+  // 历史残留行原位那块“未发送”：动作在点下去时再取最新的（是否在跑、能否排队都会变），元素只随失败本身变
+  const failActRef = useRef<{ resend: (p: Pending) => void; restore: (p: Pending) => void; fix: (f: FailFix) => void }>({
+    resend: () => undefined,
+    restore: () => undefined,
+    fix: () => undefined,
+  });
+  const ownerFailEls: ReadonlyMap<string, React.ReactNode> = useMemo(() => {
+    if (!failedTurns.size) return NO_FAIL_ELS;
+    const out = new Map<string, React.ReactNode>();
+    for (const [key, f] of failedTurns) {
+      if (f.dismissed) continue;
+      const fix: FailFix | null = failFixOf(f.pending, f.reason);
+      const p: Pending = f.pending;
+      const hasBody: boolean = Boolean(restorePendingDraftText(p).trim() || p.files?.length || p.reuseImages?.length);
+      out.set(key, (
+        <SayFail
+          reason={f.reason}
+          fix={fix}
+          onFix={fix ? () => failActRef.current.fix(fix) : undefined}
+          onResend={readonly || !hasBody ? undefined : () => failActRef.current.resend(p)}
+          onRestore={readonly || !hasBody ? undefined : () => failActRef.current.restore(p)}
+          onDelete={() => dismissFailedSay(topicKey, f.pending)}
+        />
+      ));
+    }
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [failedTurns, readonly, topicKey, butlerKey, snap?.topics, topic]);
   const roomLast: Map<string, string> = useMemo(() => {
     const m = new Map<string, string>();
-    if (inRoom) for (const t of roomTurns) if (t.role !== 'owner' && t.role !== 'event' && !t.synth && t.topic_key) m.set(t.topic_key, t.key);
+    if (room) for (const t of roomTurns) if (t.role !== 'owner' && t.role !== 'event' && !t.synth && t.topic_key) m.set(t.topic_key, t.key);
     return m;
-  }, [inRoom, roomTurns]);
+  }, [room, roomTurns]);
   const busyTopic = (key: string): boolean => {
     const t: SnapshotTopic | undefined = turnTopic(key);
-    return !!t && (isRunning(t) || isWaiting(t));
+    if (!t) return false;
+    const tv = selectTopicView(t, { qKeys });
+    return tv.doing || tv.stuck || tv.waiting;
   };
 
-  const ownConfig: React.ReactNode = mode === 'topic' && !butler && (topic?.kind === 'topic' || topic?.kind === 'lead')
-    ? <ConfigBar topic={topic} workspace={data?.topic.workspace ?? ''} busy={running || toneOf(topic) === 'queued'} onStop={running ? stop : undefined} stopping={stopping} />
-    : room?.lead && !butler && topic?.kind === 'lead'
-      ? <ConfigBar topic={topic} workspace={tq.data?.topic.workspace ?? ''} busy={leadBusy} onStop={leadBusy ? stop : undefined} stopping={stopping} />
-      : undefined;
-
-  const nav = useNavigate();
-  const leadSwitch = (key: string): string | undefined => {
-    const t: SnapshotTopic | undefined = turnTopic(key);
-    if (room?.lead || t?.kind !== 'lead' || !t.project_key) return undefined;
-    return `/projects/${encodeURIComponent(t.project_key)}?switch=1`;
-  };
-  const goSwitch = useCallback((to: string): void => { void nav(to); }, [nav]);
-  // 引用：每次重画都是新函数，包一层不变的再往下传（不然每一轮都跟着重画）
-  const quoteOfRef = useRef(quoteOf);
-  quoteOfRef.current = quoteOf;
-  const quoteRow = useCallback((t: RoomTurn): void => quoteOfRef.current(t), []);
-  const putQuoteRef = useRef(putQuote);
-  putQuoteRef.current = putQuote;
-  const quotePut = useCallback((q: QuoteRef): void => putQuoteRef.current(q), []);
-
-  /** 没发出去或没办成的那句，照原样再发一次。
-   * 请求本身没成功的（没发出去）用原来的发件号：它其实到了服务器的话会回“已经发过了”，不会变成两句；
-   * Covey 回了没办成的，那一条已经有结果，换一个新号发 */
-  const retryPending = (p: Pending, row: OutboxView | undefined): void => {
-    if (!p.retry) return;
-    const renew: boolean = row?.state === 'failed';
-    const id: string = renew ? newOpId() : p.id;
-    if (renew) {
-      removePending(topicKey, [p.id]);
-      addPending(topicKey, { ...p, id, at: Date.now(), baseSeq: maxSeq, phase: 'sending', error: undefined });
-    } else {
-      patchPending(topicKey, id, { phase: 'sending', error: undefined, at: Date.now() });
+  const now: number = useTick(60000);
+  const stop = async (): Promise<OpResult | null> => {
+    const targetJob: string = liveJobId;
+    const originTopic: string = topicKey;
+    const res: OpResult | null = await rawStop();
+    if (res?.phase === 'done' && targetJob && mountedRef.current && topicKeyRef.current === originTopic) {
+      lastStoppedJobIdRef.current = targetJob;
     }
-    resend.mutateAsync({ op_id: id, ...p.retry })
-      .then(() => patchPending(topicKey, id, { phase: 'sent' }))
-      .catch((e: unknown) => {
-        const already: boolean = (e as { response?: { status?: number } })?.response?.status === 409;
-        patchPending(topicKey, id, already ? { phase: 'sent' } : { phase: 'failed', error: errorText(e) });
+    return res;
+  };
+  const isRecallBlocked = (eventTarget?: EventTarget | null): boolean => {
+    if (isMentionOpen() || queueEditing || Boolean(shareKey) || Boolean(forwardKey) || Boolean(sel)) return true;
+    return isRecallDomBlocked(paneRoot.current, eventTarget);
+  };
+  /** 把原文放回输入框；返回失败气泡收掉了没有（附件放不回去时留着气泡） */
+  const fillRecallToComposer = (draft: RecallDraft, opts: { warnFiles?: boolean } = {}): boolean => {
+    if (readonly) return false;
+    const cur: string = getDraft(topicKey);
+    const merged: string = mergeRecallIntoDraft(cur, draft.text);
+    if (merged !== cur) {
+      if (input.current) input.current.setValue(merged);
+      else setDraft(topicKey, merged);
+      onText(merged);
+    }
+    const localSrcById: Record<string, string> = buildLocalImageSrcById(draft.ownerImageMaps, getLocalImages);
+    let keepFailedBubble = false;
+    if (draft.files?.length || draft.reuseImages?.length) {
+      const restoreRes = restoreDraftAttachments(topicKey, {
+        files: draft.files,
+        reuseImages: draft.reuseImages,
+        localSrcById,
       });
-    followOnSend();
-  };
-  /** 把那句的字放回输入框（已有草稿就接在后面），气泡拿掉；附件放不回去，说一声 */
-  const putBackPending = (p: Pending): void => {
-    const back: string = p.draft ?? p.text;
-    const next: string = text.trim() ? `${text.replace(/\s+$/u, '')}\n\n${back}` : back;
-    setDraft(topicKey, next);
-    onText(next);
-    removePending(topicKey, [p.id]);
-    if (p.files?.length) toast.message('文字放回输入框了，附件要重新添加');
+      const feedback = planRestoreAttachmentsFeedback(restoreRes, {
+        maxFiles: UPLOAD_MAX_FILES,
+        source: draft.source,
+      });
+      keepFailedBubble = feedback.keepFailedBubble;
+      if (feedback.limitNotice) {
+        toast.warning(feedback.limitNotice);
+      }
+    }
+    if (draft.source === 'failed' && draft.pendingId && !keepFailedBubble) {
+      removePending(topicKey, [draft.pendingId]);
+    }
+    if (opts.warnFiles && draft.hadFiles) {
+      toast.message(
+        draft.text || draft.reuseImages?.length
+          ? '已放回原消息；原文件附件需重新添加'
+          : '原消息含文件附件，需重新添加',
+      );
+    }
     window.requestAnimationFrame(() => input.current?.focus());
+    return !keepFailedBubble;
   };
+  const stopAndRecall = (): void => {
+    if (readonly || isActivityRoom || answering || !running || stopping) return;
+    const originTopic: string = topicKey;
+    const recalled: RecallDraft | null = extractRecallFromRound(ownTurns, topicKey, liveJobId, getPending(topicKey));
+    void stop().then((res: OpResult | null) => {
+      if (!res || !mountedRef.current || topicKeyRef.current !== originTopic) return;
+      const decision = decideStopAndRecallOutcome(res.phase, recalled);
+      if (decision.shouldRestore && recalled) {
+        fillRecallToComposer(recalled);
+      }
+      if (decision.notice) {
+        toast.message(decision.notice);
+      }
+    });
+  };
+  const recallRef = useRef<{ isBlocked: (t?: EventTarget | null) => boolean; stopAndRecall: () => void }>({
+    isBlocked: isRecallBlocked,
+    stopAndRecall,
+  });
+  recallRef.current = { isBlocked: isRecallBlocked, stopAndRecall };
+  useEffect(() => {
+    if (desktop && paneFocused && paneActive && running && !stopping && !readonly && !isActivityRoom && !answering) return undefined;
+    escLastRef.current = 0;
+    setEscArmed(false);
+    if (escTimerRef.current) {
+      window.clearTimeout(escTimerRef.current);
+      escTimerRef.current = 0;
+    }
+    return undefined;
+  }, [desktop, paneFocused, paneActive, running, stopping, readonly, isActivityRoom, answering]);
+  useEffect(() => {
+    const canDoubleEsc: boolean = desktop && paneFocused && paneActive && running && !stopping && !readonly && !isActivityRoom && !answering;
+    if (!canDoubleEsc) return undefined;
+    const onWinKeyDown = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape' || e.repeat || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey || e.defaultPrevented) return;
+      if (e.isComposing || e.keyCode === 229) return;
+      const blocked: boolean = recallRef.current.isBlocked(e.target);
+      const res = advanceDoubleEsc(escLastRef.current, Date.now(), { paneFocused, active: true, blocked });
+      escLastRef.current = res.nextLastAt;
+      if (res.action === 'ignore') {
+        setEscArmed(false);
+        return;
+      }
+      if (res.action === 'arm') {
+        setEscArmed(true);
+        if (escTimerRef.current) window.clearTimeout(escTimerRef.current);
+        escTimerRef.current = window.setTimeout(() => {
+          escTimerRef.current = 0;
+          if (Date.now() - escLastRef.current >= ESC_DOUBLE_WINDOW_MS) {
+            escLastRef.current = 0;
+            setEscArmed(false);
+          }
+        }, ESC_DOUBLE_WINDOW_MS + 40);
+        return;
+      }
+      e.preventDefault();
+      if (escTimerRef.current) {
+        window.clearTimeout(escTimerRef.current);
+        escTimerRef.current = 0;
+      }
+      setEscArmed(false);
+      recallRef.current.stopAndRecall();
+    };
+    window.addEventListener('keydown', onWinKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onWinKeyDown);
+    };
+  }, [desktop, paneFocused, paneActive, running, stopping, readonly, isActivityRoom, answering]);
+  const leadBusy: boolean = running || queuedNow;
+  const ownConfig: React.ReactNode = mode === 'topic' && !butler && topic?.kind === 'topic'
+    ? <ConfigBar topic={topic} workspace={data?.topic?.workspace ?? ''} busy={running || queuedNow} onStop={stoppable ? stop : undefined} stopping={stopping} stopLabel={stopLabel} />
+    : room?.lead && !butler && isLeadTopic(topic)
+      ? <ConfigBar topic={topic} workspace={ownData?.topic?.workspace ?? ''} busy={leadBusy} onStop={stoppable ? stop : undefined} stopping={stopping} stopLabel={stopLabel} />
+      : undefined;
+  const nav = usePaneNavigate();
+  const leadSwitch = (key: string): (() => void) | undefined => {
+    const t: SnapshotTopic | undefined = turnTopic(key);
+    if (room?.lead || !isLeadTopic(t) || !t?.project_key) return undefined;
+    const to: string = `/projects/${encodeURIComponent(t.project_key)}/chat?switch=1`;
+    return () => { void nav(to); };
+  };
+
+  const shareData = useMemo(() => {
+    if (!shareKey && !forwardKey) return null;
+    const allRounds: ShareRound[] = [];
+    for (const g of groups) {
+      const rt = g.agent as RoomTurn | null;
+      if (rt?.synth || g.agent?.role === 'event') continue;
+      if (!g.owner.length && !g.agent) continue;
+      const sp: Speaker | null = mode !== 'topic' && room && rt ? speaker(rt, snap, butlerKey) : null;
+      const roundWho: string = mode === 'topic' ? topicWho : sp ? sp.name : (who || 'Covey');
+      const key: string = g.agent?.key ?? g.owner[0]?.key ?? '';
+      const seq: number = g.agent?.seq ?? g.owner[0]?.seq ?? 0;
+      // 分享里回答头写短名：负责人、管家，话题保留彩色 T 号徽标；单话题页复用 topicFace 但标记不在左栏选轮次列表重复显示
+      const shareSpeaker: ShareSpeaker | undefined = mode === 'topic'
+        ? topic?.kind === 'butler'
+          ? { kind: 'butler', name: '管家', avatar: 'butler', sameInPicker: true }
+          : isLeadTopic(topic)
+            ? { kind: 'lead', name: '负责人', ...(topicFace.avatar ? { avatar: topicFace.avatar } : {}), sameInPicker: true }
+            : topicFace.number
+              ? { kind: 'topic', name: topicWho, number: topicFace.number, sameInPicker: true }
+              : undefined
+        : !sp
+          ? undefined
+          : isOrdinaryTopic(sp)
+            ? { kind: 'topic', name: sp.title || sp.name, number: sp.number ?? null }
+            : isLeadTopic(sp)
+              ? { kind: 'lead', name: '负责人', ...(sp.avatar ? { avatar: sp.avatar } : {}) }
+              : { kind: 'butler', name: '管家', avatar: 'butler' };
+      if (key) allRounds.push({ key, seq, who: roundWho, owner: g.owner, agent: g.agent, ...(shareSpeaker ? { speaker: shareSpeaker } : {}) });
+    }
+    const findRound = (k: string | null): ShareRound | null =>
+      k ? (allRounds.find((r) => r.key === k || r.agent?.key === k || r.owner.some((o) => o.key === k)) ?? null) : null;
+    const leadProj = room?.lead ? snap?.projects.find((p: SnapshotProject) => p.key === room.lead?.project) : undefined;
+    const title: string = mode === 'topic'
+      ? (topic?.title || (topic?.number ? `T${topic.number}` : ''))
+      : leadProj
+        ? leadProj.title
+        : isActivityRoom
+          ? '全部动态'
+          : '管家';
+    const subtitle: string = mode === 'topic'
+      ? [topic?.number ? `T${topic.number}` : '', topicWho].filter(Boolean).join(' · ')
+      : leadProj
+        ? '专项负责人对话'
+        : isActivityRoom
+          ? 'Covey 全部动态'
+          : '管家对话';
+    return {
+      allRounds,
+      title,
+      subtitle,
+      shareRound: findRound(shareKey),
+      forwardRound: findRound(forwardKey),
+    };
+  }, [shareKey, forwardKey, groups, mode, topicWho, topicFace, room, snap, butlerKey, who, topic]);
+
+  const askEl = useRef<HTMLDivElement>(null);
+  const askMounted: boolean = !!question && (hold || (!!data && !isPlaceholderData));
+  const [leadAskVisible, setLeadAskVisible] = useState<boolean>(true);
+  const leadAskKey: string = room?.lead && asking ? `${topicKey}:${asking.token}` : '';
+  useEffect(() => {
+    setLeadAskVisible(true);
+  }, [leadAskKey]);
+  useEffect(() => {
+    if (!room?.lead || !askMounted || hold || !paneActive) {
+      setLeadAskVisible(true);
+      return undefined;
+    }
+    const root: HTMLDivElement | null = box.current;
+    const target: HTMLDivElement | null = askEl.current;
+    if (!root || !target || typeof IntersectionObserver === 'undefined') return undefined;
+    const io = new IntersectionObserver(
+      (entries: IntersectionObserverEntry[]) => {
+        const entry: IntersectionObserverEntry | undefined = entries[entries.length - 1];
+        if (!entry || root.clientHeight <= 0 || root.closest('.kp-off')) return;
+        setLeadAskVisible(entry.isIntersecting);
+      },
+      { root, threshold: 0 },
+    );
+    io.observe(target);
+    return () => io.disconnect();
+  }, [room?.lead, askMounted, hold, paneActive, leadAskKey]);
+
+  const prevInviteRef = useRef<number>(inviteSignal);
+  useEffect(() => {
+    if (inviteSignal <= prevInviteRef.current) return;
+    prevInviteRef.current = inviteSignal;
+    const curText: string = getDraft(topicKey);
+    input.current?.insert(curText && !/\s$/u.test(curText) ? ' @' : '@');
+  }, [inviteSignal, topicKey]);
+
+  const prevAppendIdRef = useRef<number>(0);
+  useEffect(() => {
+    if (!composerAppendSignal || composerAppendSignal.id <= prevAppendIdRef.current || readonly) return;
+    if (composerAppendSignal.topicKey && composerAppendSignal.topicKey !== topicKey) return;
+    prevAppendIdRef.current = composerAppendSignal.id;
+    const curText: string = getDraft(topicKey);
+    const merged: string = appendToDraftMarkdown(curText, composerAppendSignal.text);
+    if (input.current) input.current.setValue(merged);
+    else setDraft(topicKey, merged);
+    onText(merged);
+    window.requestAnimationFrame(() => input.current?.focus());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [composerAppendSignal, readonly, topicKey]);
+
+  const noteExcerptCtxValue = useMemo(
+    () => (onNoteExcerpt ? { onExcerpt: onNoteExcerpt } : null),
+    [onNoteExcerpt],
+  );
+
+  const [questionExpandSignal, setQuestionExpandSignal] = useState<number>(0);
+  const stableQuote = useCallback((t: RoomTurn): void => actRef.current.quoteOf(t), []);
+  const stablePutQuote = useCallback((q: QuoteRef): void => actRef.current.putQuote(q), []);
+  const stableReplyCollab = useCallback((t: RoomTurn, c: CollabView | undefined): void => actRef.current.replyCollab(t, c), []);
+  const stableScrollToQuestion = useCallback((): void => {
+    toQuestion(paneRoot.current);
+  }, [paneRoot]);
+  const stableAnswerHere = useCallback((): void => {
+    setQuestionExpandSignal((n: number) => n + 1);
+  }, []);
+  const stableClearComposer = useCallback((): void => input.current?.clear(), []);
+  const locationKeyRef = useRef<string>(location.key);
+  locationKeyRef.current = location.key;
+  const stableJump = useCallback((seq: number, tk?: string): void => {
+    setJump((j) => ({ seq, topicKey: tk, id: (j?.id ?? 0) + 1, at: locationKeyRef.current }));
+  }, [setJump]);
+  const questionSourceTopic = useMemo(() => {
+    const srcKey: string = asking?.source_topic_key && asking.source_topic_key !== topicKey ? asking.source_topic_key : '';
+    if (!srcKey) return null;
+    const t: SnapshotTopic | undefined = topicMap.get(srcKey);
+    return {
+      key: srcKey,
+      number: t?.number && t.number > 0 ? t.number : null,
+      title: t?.title ?? '',
+      canOpen: Boolean(t),
+    };
+  }, [asking?.source_topic_key, topicKey, topicMap]);
+  const questionSourceTurn = useMemo(() => {
+    if (!asking) return null;
+    for (let i = feedRows.length - 1; i >= 0; i -= 1) {
+      const r: FeedRow = feedRows[i];
+      if (r.kind === 'dialog' && r.questionContextFor?.includes(asking.token) && r.group.agent) {
+        return r.group.agent as RoomTurn;
+      }
+    }
+    return null;
+  }, [asking, feedRows]);
+  const stableJumpToQuestionSource = useMemo(
+    () => (questionSourceTurn ? () => stableJump(questionSourceTurn.seq, questionSourceTurn.topic_key) : null),
+    [questionSourceTurn, stableJump],
+  );
+  const prevRecentOpsRef = useRef<OutboxView[]>([]);
+  const recentOps: OutboxView[] = useMemo(() => {
+    const next: OutboxView[] = ownOutbox
+      .filter((o: OutboxView) => o.kind !== 'say' && o.kind !== 'seen' && o.kind !== 'settings' && o.kind !== 'steps_fetch' && o.kind !== 'share_doc' && o.kind !== 'queue_edit' && o.kind !== 'note_op' && o.kind !== 'artifact_fetch' && o.kind !== 'browser_op')
+      .filter((o: OutboxView) => !(o.kind === 'answer' && o.payload?.aside !== true && o.payload?.restore !== true && o.payload?.hold_auto !== true))
+      .filter((o: OutboxView) => (isOutboxDone(o) ? (ageMs(o.created_at) ?? 0) < 60000 : isOutboxFailed(o) ? (ageMs(o.created_at) ?? 0) < 30 * 60000 : true))
+      .slice(0, 3);
+    const prev: OutboxView[] = prevRecentOpsRef.current;
+    if (
+      prev.length === next.length
+      && prev.every((o: OutboxView, i: number) => o.op_id === next[i].op_id && o.state === next[i].state && o.message === next[i].message)
+    ) {
+      return prev;
+    }
+    prevRecentOpsRef.current = next;
+    return next;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [ownOutbox, now]);
 
   if (isError && !data) {
     return (
-      <div className="conv" style={{ placeItems: 'center', display: 'grid', textAlign: 'center' }}>
+      <div className="conv conv-err">
         <div>
-          <p style={{ color: 'var(--fail)' }}>{errorText(error)}</p>
+          <p className="conv-err-t">这个话题的对话没读到：{loadErrorText(error)}。</p>
+          <p className="conv-err-sub">话题本身照常在 Covey 里，点“重试”再读一次。</p>
           <button type="button" className="btn" onClick={() => refetch()}>重试</button>
         </div>
       </div>
     );
   }
-
-  const latestTurnMs: number = turns.reduce((best: number, t: TurnView) => {
-    const endMs: number = t.ended_at ? t.ended_at * 1000 : 0;
-    const startMs: number = t.started_at ? t.started_at * 1000 : 0;
-    const okEnd: number = t.status !== 'failed' && t.status !== 'stopped' ? Math.max(endMs, startMs) : 0;
-    return Math.max(best, okEnd);
-  }, 0);
-  const seenOpLines = new Set<string>();
-  const recentOps: OutboxView[] = outbox
-    .filter((o: OutboxView) => o.kind !== 'say' && o.kind !== 'seen')
-    .filter((o: OutboxView) => !dismissedOps.includes(o.op_id))
-    .filter((o: OutboxView) => {
-      const age: number = ageMs(o.created_at) ?? 0;
-      if (o.state === 'new') return true;
-      const opMs: number = Date.parse(o.created_at || '') || 0;
-      if (opMs && latestTurnMs > opMs + 1000) return false;
-      if (o.state === 'done') return age < 30000;
-      if (o.state === 'failed') return age < 2 * 60000;
-      return false;
-    })
-    .filter((o: OutboxView) => {
-      const line: string = opLine(o);
-      if (seenOpLines.has(line)) return false;
-      seenOpLines.add(line);
+  const queued: { placeholder: string; hint: string } | null = !waiting && steerQueues(topic, running) ? queuedWords(topicWho, desktop) : null;
+  const canQueueSend: boolean = ((webContract ?? 0) >= 72 || queuedJobs.length > 0) && !readonly && !answering && !(waiting && !isLeadTopic(topic))
+    && !isActivityRoom && routeCanQueue;
+  const autoQueue: boolean = !readonly && !answering && !(waiting && !isLeadTopic(topic))
+    && !isActivityRoom && routeCanQueue && steerQueues(topic, running);
+  const canQueueDelivery: boolean = canQueueSend && (running || stopping || queuedNow || queuedJobs.length > 0);
+  const canQueueAction: boolean = canQueueSend && running && !stopping && !autoQueue;
+  const steerOnSend: boolean = !readonly && !isActivityRoom && running && !stopping && !autoQueue && !answering && !(waiting && !isLeadTopic(topic)) && routeCanQueue;
+  const queueBubbleOn: boolean = showQueuedBubbles && (canQueueDelivery || autoQueue || queuedNow || queuedJobs.length > 0);
+  const canEditQueue: boolean = !readonly && topicAllows(topic, 'say') && canDo(webOps, 'queue_edit');
+  const canStopAndRecall: boolean = running && !stopping && !readonly && !isActivityRoom && !answering
+    && Boolean(extractRecallFromRound(ownTurns, topicKey, liveJobId, getPending(topicKey)));
+  const copyQueuedToComposer = (text: string): void => {
+    if (input.current) input.current.setValue(text);
+    else setDraft(topicKey, text);
+    window.requestAnimationFrame(() => input.current?.focus());
+  };
+  const restorePendingToComposer = (p: Pending): boolean =>
+    fillRecallToComposer({
+      source: 'failed',
+      text: restorePendingDraftText(p),
+      ...(p.files?.length ? { files: p.files } : {}),
+      ...(p.reuseImages?.length ? { reuseImages: p.reuseImages } : {}),
+      pendingId: p.id,
+    });
+  const canRetryAnswer = (p: Pending): boolean =>
+    p.kind === 'answer' && !!p.answerPayload && !!question && question.token === p.answerToken && isOpenQuestion(question);
+  const resendPlanOf = (p: Pending) => buildResendPlan(
+    p.kind === 'answer' ? { ...p, text: restorePendingDraftText(p) } : p,
+    {
+      viewTopicKey: topicKey,
+      inRoom: !!room,
+      roomLead: !!(room?.lead || isPureButlerRoom),
+      running,
+      stopping,
+      queuedNow,
+      queuedJobsCount: queuedJobs.length,
+      canQueueSend,
+    },
+  );
+  const canResendPending = (p: Pending): boolean => canRetryAnswer(p) || Boolean(resendPlanOf(p));
+  const canRestorePending = (p: Pending): boolean => p.kind !== 'answer' || restorePendingDraftText(p).length > 0;
+  const resendLabelFor = (p: Pending): string =>
+    canRetryAnswer(p) ? '重新提交' : (resendPlanOf(p)?.mode === 'steer' ? '作为补充再发' : '按新一轮发送');
+  /** 重发失败的这句；网络报错未确认时沿用原 op_id 防重复执行，明确被服务端拒收时才换新 op_id；返回真的发出去了没有 */
+  const resendPendingAsNew = (p: Pending): boolean => {
+    if (readonly) return false;
+    const curOp: PendingOp | undefined = pendingOps.get(p.id);
+    const existingRow: OutboxView | undefined = outbox.find((o: OutboxView) => o.op_id === p.id);
+    if (existingRow && !isOutboxDone(existingRow) && !isOutboxFailed(existingRow)) {
+      pendingOps.apply(p.id, 'queued');
+      if (curOp?.error) pendingOps.patch(p.id, { error: undefined, settled: false });
       return true;
-    })
-    .slice(0, 2);
-
-  const waiting: boolean = !!asking || (!!topic && isWaiting(topic));
-  const words = composerWords(form, text);
+    }
+    if (isOutboxDone(existingRow)) {
+      pendingOps.apply(p.id, 'done', { message: existingRow?.message ?? '' });
+      return true;
+    }
+    const isServerRejected: boolean = Boolean(p.rejected || curOp?.phase === 'failed' || isOutboxFailed(existingRow));
+    if (canRetryAnswer(p) && p.answerPayload) {
+      const target: string = (p.targetTopicKey || topicKey).trim();
+      const id: string = isServerRejected ? newOpId() : p.id;
+      if (isServerRejected) removePending(topicKey, [p.id]);
+      else prepareRetryPending(id);
+      sendOutbox.mutate({ op_id: id, kind: 'answer', topic_key: target, payload: { ...p.answerPayload } });
+      return true;
+    }
+    const plan = resendPlanOf(p);
+    if (!plan) {
+      removePending(topicKey, [p.id]);
+      return false;
+    }
+    const id: string = isServerRejected ? newOpId() : p.id;
+    const at: number = Date.now();
+    const base: number = maxSeq;
+    const shown: PendingFile[] = plan.files.map((f: SayFile) => {
+      const prev = p.files?.find((pf: PendingFile) => pf.id === f.id);
+      const img = f.mime.startsWith('image/')
+        ? (prev?.src ? { src: prev.src, w: prev.w, h: prev.h } : localImage(f.id) ?? {})
+        : {};
+      return { id: f.id, name: f.name, mime: f.mime, size: f.size, ...img };
+    });
+    if (isServerRejected) removePending(topicKey, [p.id]);
+    else prepareRetryPending(id);
+    sendOutbox.mutate(
+      { op_id: id, kind: 'say', topic_key: plan.targetTopicKey, payload: { ...plan.payload } },
+      {
+        onSuccess: () => patchPending(topicKey, id, { phase: 'sent' }),
+        onError: (e: Error) => {
+          if (httpStatusOf(e) === 409) return;
+          patchPending(topicKey, id, { phase: 'failed', error: errorText(e) });
+        },
+      },
+    );
+    afterSend(() => addPending(
+      topicKey,
+      {
+        id,
+        text: plan.payload.text,
+        at,
+        baseSeq: base,
+        phase: 'sending',
+        targetTopicKey: plan.targetTopicKey,
+        room: plan.room,
+        ...(plan.targetRoom ? { targetRoom: plan.targetRoom } : {}),
+        ...(plan.fromActivity ? { fromActivity: true } : {}),
+        ...(plan.to?.length ? { to: plan.to } : {}),
+        ...(plan.integrator ? { integrator: plan.integrator } : {}),
+        ...(plan.quote ? { quote: plan.quote } : {}),
+        ...(plan.rawText ? { rawText: plan.rawText } : {}),
+        ...(plan.delivery === 'queue' ? { delivery: 'queue' } : {}),
+        ...(shown.length ? { files: shown } : {}),
+        ...(plan.reuseImages.length ? { reuseImages: plan.reuseImages } : {}),
+      },
+      plan.targetTopicKey,
+      plan.room,
+    ));
+    return true;
+  };
+  const runFailFix = (fix: FailFix): void => {
+    // 换配置面板就在这一页（话题页、负责人页的配置栏）时直接展开；不在就带 ?switch=1 过去，到了自动展开
+    if (fix.kind === 'switch' && openSwitch(fix.topicKey, 'model')) return;
+    void nav(fix.to);
+  };
+  // 残留行只在发件箱里认得出来（别的设备发的）时，本页没有它的记录：真的重发了、放回去了，才补记一个删掉的记号，免得一直红着
+  const thenDismiss = (p: Pending, act: (p: Pending) => boolean): void => {
+    const local: boolean = !!pendingOps.get(p.id);
+    if (act(p) && !local) dismissFailedSay(topicKey, p);
+  };
+  failActRef.current = {
+    resend: (p: Pending) => thenDismiss(p, resendPendingAsNew),
+    restore: (p: Pending) => thenDismiss(p, restorePendingToComposer),
+    fix: runFailFix,
+  };
+  const handleUpArrowRecall = (): boolean => {
+    if (readonly || isActivityRoom || answering || isRecallBlocked()) return false;
+    const canWithdrawQueued: boolean = topicAllows(topic, 'stop');
+    const droppingJobIds = new Set<string>(recallingQueueJobsRef.current);
+    for (const op of topicOverlayOps) {
+      if (op.intent.type === 'queue_drop' && isOverlayPhase(op.phase)) {
+        droppingJobIds.add(op.intent.jobId);
+      }
+    }
+    const hit: RecallDraft | null = pickUpArrowRecall({
+      draft: getDraft(topicKey),
+      paneFocused,
+      blocked: false,
+      pending: getPending(topicKey),
+      outbox,
+      queuedJobs,
+      turns: ownTurns,
+      topicKey,
+      lastStoppedJobId: lastStoppedJobIdRef.current,
+      canWithdrawQueued,
+      droppingJobIds,
+    });
+    if (!hit) return false;
+    if (hit.source === 'queued' && hit.jobId) {
+      if (!canWithdrawQueued || recallingQueueJobsRef.current.has(hit.jobId)) return false;
+      const originTopic: string = topicKey;
+      const jobId: string = hit.jobId;
+      const opId: string = newOpId();
+      recallingQueueJobsRef.current.add(jobId);
+      const req = sendOp(
+        {
+          op_id: opId,
+          kind: 'stop',
+          topic_key: originTopic,
+          payload: { job_id: jobId, ...(room?.lead || isPureButlerRoom ? { room: true } : {}) } satisfies StopPayload,
+        },
+        qc,
+      );
+      attachQueueDropRecall(opId, hit.text);
+      void req.then((r: OpResult) => {
+        recallingQueueJobsRef.current.delete(jobId);
+        const decision = decideQueuedRecallOutcome(r.phase, r.message);
+        if (decision.shouldFill) {
+          // 无论当前是否仍在原话题，done 时已由 sendOp 订阅统一将原文幂等写入原话题草稿并落盘
+          if (mountedRef.current && topicKeyRef.current === originTopic) {
+            const latestDraft: string = getDraft(originTopic);
+            if (input.current) input.current.setValue(latestDraft);
+            onText(latestDraft);
+            if (paneFocusedRef.current && paneActiveRef.current) {
+              window.requestAnimationFrame(() => input.current?.focus());
+            }
+          }
+          return;
+        }
+        if (!mountedRef.current || topicKeyRef.current !== originTopic) return;
+        if (decision.toastKind === 'error' && decision.notice) {
+          toast.error(opWords('unsent', decision.notice));
+        } else if (decision.toastKind === 'message' && decision.notice) {
+          toast.message(decision.notice);
+        }
+      });
+      return true;
+    }
+    fillRecallToComposer(hit, { warnFiles: hit.source === 'stopped' });
+    return true;
+  };
   const answerFromComposer = (value: string): boolean => {
     if (form.complete(value)) {
       form.submit(value);
@@ -662,237 +1214,574 @@ export const Conversation: React.FC<{
     }
     form.nudge();
     window.requestAnimationFrame(() => {
-      const panel: HTMLElement | null = document.getElementById('a-question');
-      (panel?.querySelector<HTMLElement>('[data-missing="1"]') ?? panel)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+      const panel: HTMLElement | null = askEl.current ?? paneRoot.current?.querySelector<HTMLElement>('[data-question-anchor="1"]') ?? null;
+      (panel?.querySelector<HTMLElement>('[data-missing="1"]') ?? panel)?.scrollIntoView({ block: 'center', behavior: scrollBehavior() });
     });
     if (form.missing) toast.message(`还差 ${form.missing} 题没答：答完，或写一句补充说明再提交`);
     return false;
   };
 
+  // 行组件缓存：头像、失败块、交给谁、引用回调按内容缓存成同一个对象，没变的行不重画
+  const els = elCache.current;
+  const keep = (sig: string, make: () => React.ReactElement): React.ReactElement => {
+    let e: React.ReactElement | undefined = els.get(sig);
+    if (!e) {
+      if (els.size > 4000) els.clear();
+      e = make();
+      els.set(sig, e);
+    }
+    return e;
+  };
+  const faceEl = (f: { kind: 'butler' | 'lead' | 'topic'; avatar?: string; number?: number | null }): React.ReactElement =>
+    keep(`av|${f.kind}|${f.avatar ?? ''}|${f.number ?? ''}`, () => <RoleAvatar who={{ kind: f.kind, avatar: f.avatar, number: f.number }} zoom />);
+  const quoteFn = (rt: RoomTurn): (() => void) => {
+    let f: (() => void) | undefined = quoteFns.current.get(rt);
+    if (!f) {
+      f = () => actRef.current.quoteOf(rt);
+      quoteFns.current.set(rt, f);
+    }
+    return f;
+  };
+  const replyActionOf = (rt: RoomTurn, label: string): { label: string; onClick: () => void } => {
+    const prev = replyActions.current.get(rt);
+    if (prev && prev.label === label) return prev;
+    const next = { label, onClick: quoteFn(rt) };
+    replyActions.current.set(rt, next);
+    return next;
+  };
+  const editResendFn = (key: string, recall: RecallDraft | null): (() => void) | undefined => {
+    if (!recall) return undefined;
+    const hit = editResendFns.current.get(key);
+    if (hit) {
+      hit.recall = recall;
+      return hit.fn;
+    }
+    if (editResendFns.current.size > 1000) editResendFns.current.clear();
+    const entry = {
+      recall,
+      fn: () => actRef.current.fillRecall(entry.recall),
+    };
+    editResendFns.current.set(key, entry);
+    return entry.fn;
+  };
+  actRef.current = {
+    quoteOf,
+    putQuote,
+    replyCollab,
+    fillRecall: (draft: RecallDraft) => {
+      fillRecallToComposer(draft, { warnFiles: true });
+    },
+  };
+  const routeEl = (o: RoomTurn): React.ReactNode => {
+    if (!o.route) return undefined;
+    const v = o.routeView;
+    const keys: string[] = v ? [...(v.integrator ? [v.integrator] : []), ...(v.helpers ?? []), ...v.to] : [];
+    const sig: string = keys.map((k: string) => {
+      const i: MentionInfo = mentionInfo(k, snap, butlerKey);
+      return `${k}:${knownKey(k, snap, butlerKey) ? 1 : 0}:${i.kind}:${i.label}:${i.avatar ?? ''}:${i.number ?? ''}`;
+    }).join(',');
+    return keep(`rt|${oid(o)}|${butlerKey ?? ''}|${sig}`, () => <RouteWho t={o} snap={snap} butler={butlerKey} />);
+  };
+
+  const showAskJump: boolean = shouldShowAskJump({
+    isLeadRoom: !!room?.lead,
+    hasAsking: !!asking,
+    hold,
+    mounted: askMounted,
+    questionVisible: typeof IntersectionObserver === 'undefined' ? askSeen : leadAskVisible,
+  });
+
+  const sceneCls: string = room ? ' conv-room' : mode === 'topic' ? ' conv-topic' : '';
+  const askingLeadKey: string | null = asking && room?.lead ? room.lead.key : null;
+
+  const olderBanner = olderBannerState({ loaded, canEarlier, hold, fetchingOlder, olderError, autoCapped, seen: olderSeen });
+  const livePill: boolean = Boolean(!queueEditing && running && topic && !isActivityRoom
+    && shouldShowLivePill({ hasRunningTurn: ownHasRunningTurn, stage, liveCardVisible: liveCardSeen }));
+  const showScrollJump: boolean = !askSeen && !queueEditing && (stage === 'unread' || stage === 'latest');
+  const showBottomDock: boolean = showScrollJump || livePill;
+
   return (
-    <div className="conv">
+    <TurnActionsCtx.Provider value={turnActions}>
+    <NoteExcerptCtx.Provider value={noteExcerptCtxValue}>
+    <FoldContext.Provider value={fold}>
+    <div className={`conv${sceneCls}`}>
       {head}
-      {room?.lead && asking ? <AskBand q={asking} /> : null}
       <div className="feedwrap">
-        <div
-          className="feed"
-          ref={box}
-          onScroll={onScroll}
-          onWheel={onWheel}
-          onTouchStart={onTouchStart}
-          onTouchMove={onTouchMove}
-          onKeyDown={onKeyDown}
-          onPointerDown={onPointerDown}
-          onMouseUp={room ? onMouseUp : undefined}
-          data-testid="turns"
-        >
-          <div className="col">
-            {!loaded && !turns.length ? <p className="t3" style={{ textAlign: 'center', padding: 24 }}>载入对话…</p> : null}
-            {loaded && !turns.length && !pending.length ? <p className="t3" style={{ textAlign: 'center', padding: 24 }}>还没有对话。</p> : null}
-            {hiddenGroups > 0 || olderRoom ? (
-              <div ref={earlier} style={{ display: 'flex', justifyContent: 'center', margin: '6px 0 12px' }}>
-                <button type="button" className="btn sm" disabled={fetchingOlder} onClick={loadEarlier}>
-                  {hiddenGroups > 0 ? `展开更早对话（还有 ${hiddenGroups} 轮）` : fetchingOlder ? '载入更早对话…' : '展开更早对话'}
-                </button>
-              </div>
-            ) : null}
-            {visibleGroups.map((g: Group, idx: number) => {
-              const gi: number = hiddenGroups + idx;
-              const rt = g.agent as RoomTurn | null;
-              if (rt?.synth === 'collab') {
-                return <CollabBlock key={rt.key} c={collabMap.get(rt.ref ?? '')} seq={rt.seq} snap={names} butler={butlerKey} focus={focusCollab === rt.ref} onQuote={quotePut} />;
-              }
-              if (rt?.synth === 'receipt') {
-                const c: CollabView | undefined = collabMap.get(rt.ref ?? '');
-                return (
-                  <CollabReceipt key={rt.key} r={receiptOf(rt, c, topicKey, names, butlerKey)} rows={rt.rows ?? []} c={c} snap={names} butler={butlerKey} onReply={() => replyCollab(rt, c)} />
-                );
-              }
-              if (room && rt?.synth === 'project') return <ProjectEvent key={rt.key} t={rt} />;
-              if (room && rt?.synth === 'question') {
-                // 负责人自己的题就在这页底下（T952）：去答滚过去
-                const here: boolean = !!asking && rt.topic_key === room.lead?.key;
-                return <QuestionRow key={rt.key} t={rt} topic={nameByKey.get(rt.topic_key)} butler={rt.topic_key === butlerKey} onAnswer={here ? toQuestion : undefined} />;
-              }
-              if (g.agent && g.agent.role === 'event') {
-                return (
-                  <div className="mem" key={g.agent.key} data-seq={g.agent.seq} style={{ justifyContent: 'center', margin: '8px 0' }}>
-                    <span>{g.agent.body}</span>
-                    <span className="t3">{hhmm(g.agent.started_at ?? g.agent.ended_at)}</span>
-                  </div>
-                );
-              }
-              const gk: string = g.owner[0]?.key ?? g.agent?.key ?? `o${gi}`;
-              const councilHits: CouncilView[] | undefined = groupCouncils.get(gi);
-              const subHits: SubagentCard[] | undefined = groupSubagents.get(gi);
-              const parentRunning: boolean = mainRunning && gi === groups.length - 1;
-              const failAgent: TurnView | null = g.agent && g.agent.status === 'failed' ? g.agent : null;
-              const actionable: boolean = !!failAgent && failAgent.seq === lastAgentSeq && !running && !asking;
-              const pressing: boolean = !topic || stopPressing(topic);
-              const canSwitch: boolean = topic?.kind === 'topic';
+      <div
+        className={`feed${loaded ? '' : ' wait'}${queueEditing ? ' qedit' : ''}`}
+        ref={box}
+        onScroll={onScroll}
+        onWheel={onWheel}
+        onTouchStart={onTouchStart}
+        onTouchMove={onTouchMove}
+        onTouchEnd={(e: React.TouchEvent<HTMLDivElement>) => {
+          onTouchEnd(e);
+          if (room || mode === 'topic') onMouseUp(box.current);
+        }}
+        onTouchCancel={onTouchEnd}
+        onKeyDown={onKeyDown}
+        onKeyUp={room || mode === 'topic' ? (e: React.KeyboardEvent<HTMLDivElement>) => {
+          if (e.key === 'Escape') return;
+          onMouseUp(box.current);
+        } : undefined}
+        onPointerDown={(e: React.PointerEvent<HTMLDivElement>) => {
+          if (sel && !(e.target instanceof Element && e.target.closest('[data-testid="selection-toolbar"]'))) {
+            setSel(null);
+          }
+          onPointerDown(e);
+        }}
+        onMouseUp={room || mode === 'topic' ? () => onMouseUp(box.current) : undefined}
+        data-testid="turns"
+      >
+        <div className="col">
+          <FeedAnchor box={box} fs={fs} steady={steady} rows={feedRows} />
+          {!hold && (loaded || (mode === 'topic' && !desktop)) ? lead : null}
+          {!loaded && !turns.length ? <p className="t3 feed-wait">载入对话…</p> : null}
+          {loaded && !hold && !turns.length && !question && empty ? empty : null}
+          {olderBanner === 'loading' ? (
+            <div className="feed-older feed-older-loading" role="status" data-testid="feed-older-loading">
+              <span>正在载入更早的对话…</span>
+            </div>
+          ) : olderBanner === 'error' ? (
+            <div className="feed-older feed-older-err" role="alert" data-testid="feed-older-error">
+              <span>更早的对话没载入</span>
+              <button type="button" className="feed-older-retry" onClick={retryOlder}>重试</button>
+            </div>
+          ) : olderBanner === 'end' ? (
+            <div className="feed-older feed-older-end" data-testid="feed-older-end">
+              <span>已经是最早的对话</span>
+            </div>
+          ) : olderBanner !== 'hidden' ? (
+            <div className="feed-older">
+              <button type="button" className="daysep feed-older-btn" onClick={retryOlder} data-testid="feed-older-btn">
+                {olderBanner === 'more-capped' ? '继续载入更早的对话' : '载入更早的对话'}
+              </button>
+            </div>
+          ) : null}
+          {(hold ? NO_ROWS : feedRows).map((row: FeedRow, ri: number, list: FeedRow[]) => {
+            const ts: number | null = row.at;
+            const curDay: string = ts ? dayKey(ts) : '';
+            const prevTs: number | null = ri > 0 ? list[ri - 1].at : null;
+            const prevDay: string = prevTs ? dayKey(prevTs) : '';
+            const showDateSep: boolean = !!curDay && ((ri > 0 && curDay !== prevDay) || (ri === 0 && curDay !== dayKey(now)));
+            const daySep: React.ReactNode = showDateSep && ts ? (
+              <div className="daysep" role="separator" data-testid="conv-daysep">{dateDividerLabel(ts, now)}</div>
+            ) : null;
+            const line: React.ReactNode = lineKey && rowHasTurnKey(row, lineKey) ? <UnreadLine /> : null;
+
+            // 分支 1：单条动作行
+            if (row.kind === 'act') {
+              const actHomeRead: boolean = isActivityRoom && U.isHomeRead(row.turn, snap?.room_reads ?? null, 'activity', homeReadCtx);
               return (
-                <React.Fragment key={g.agent?.key ?? `o${gi}`}>
-                  {mode === 'topic' ? (
-                    <ChatRound
-                      owner={g.owner}
-                      agent={g.agent}
-                      between={councilHits?.length ? slot(`c:${gk}`, [topicKey, ...councilHits], () => (
-                        <div className="mc-inline-slot">
-                          {councilHits.map((c: CouncilView) => (
-                            <CouncilCard key={c.id} council={c} topicKey={topicKey} />
-                          ))}
-                        </div>
-                      )) : undefined}
-                      after={subHits ? slot(`s:${gk}`, [topicKey, parentRunning, ...subHits], () => (
-                        <SubagentCards
-                          key={`sa-${gk}`}
-                          topicKey={topicKey}
-                          subagents={subHits}
-                          parentRunning={parentRunning}
-                        />
-                      )) : undefined}
-                      hl={hl}
-                      who={topicWho}
-                      avatar={topicAvatar}
-                      fail={failAgent ? slot(`f:${gk}`, [topicKey, failAgent, actionable, pressing, canSwitch], () => (
-                        <FailBox
-                          failure={failAgent.failure}
-                          turn={failAgent}
-                          topicKey={topicKey}
-                          actionable={actionable}
-                          pressing={pressing}
-                          canSwitch={canSwitch}
-                        />
-                      )) : undefined}
-                      hideBody={!!g.agent && stopWords(g.agent)}
-                      topicKey={topicKey}
-                      onEditResend={canEditResend ? onEditTurn : undefined}
-                      maxSeq={maxSeq}
-                    />
-                  ) : room ? (
-                    <RoomRound
-                      owner={g.owner}
-                      agent={rt}
-                      hl={hl}
-                      names={names}
-                      butlerKey={butlerKey}
-                      topic={rt ? nameByKey.get(rt.topic_key) : undefined}
-                      liveTopic={rt?.status === 'running' ? topicByKey.get(rt.topic_key) : undefined}
-                      actionable={!!rt && rt.status === 'failed' && roomLast.get(rt.topic_key) === rt.key && !busyTopic(rt.topic_key)}
-                      onQuote={quoteRow}
-                      switchTo={rt && rt.status === 'failed' ? leadSwitch(rt.topic_key) : undefined}
-                      onSwitch={goSwitch}
-                    />
-                  ) : (
-                    <ChatRound owner={g.owner} agent={g.agent} hl={hl} who={who} />
-                  )}
+                <React.Fragment key={row.key}>
+                  {daySep}
+                  {line}
+                  <ActRow
+                    item={row}
+                    now={now}
+                    hl={rowMatchesTarget(row, hl, focusCollab)}
+                    snap={snap}
+                    topicMap={topicMap}
+                    butlerKey={butlerKey}
+                    topicKey={topicKey}
+                    collabMap={collabMap}
+                    focusCollab={focusCollab}
+                    onQuote={room ? stableQuote : undefined}
+                    onPutQuote={stablePutQuote}
+                    onReplyCollab={stableReplyCollab}
+                    onAnswerHere={askingLeadKey ? stableAnswerHere : undefined}
+                    askingLeadKey={askingLeadKey}
+                    homeRead={actHomeRead}
+                    showReplyAction={isActivityRoom}
+                  />
                 </React.Fragment>
               );
-            })}
-            {unmatchedCouncils.map((c: CouncilView) => (
-              <CouncilCard key={c.id} council={c} topicKey={topicKey} />
-            ))}
-            {pending.map((p: Pending) => {
-              const row: OutboxView | undefined = outbox.find((o: OutboxView) => o.op_id === p.id);
+            }
+
+            // 分支 2：动态组（相邻 >=2 条非对话动态自动并组，点开原地展开）
+            if (row.kind === 'cluster') {
               return (
-                <PendingBubble
-                  key={p.id}
-                  p={p}
-                  row={row}
-                  onClose={() => removePending(topicKey, [p.id])}
-                  onRetry={p.retry ? () => retryPending(p, row) : undefined}
-                  onPutBack={p.retry ? () => putBackPending(p) : undefined}
-                />
+                <React.Fragment key={row.key}>
+                  {daySep}
+                  {line}
+                  <ActCluster
+                    cluster={row}
+                    now={now}
+                    hl={hl}
+                    pendingTarget={pendingTarget}
+                    focusCollab={focusCollab}
+                    snap={snap}
+                    topicMap={topicMap}
+                    butlerKey={butlerKey}
+                    topicKey={topicKey}
+                    collabMap={collabMap}
+                    onQuote={room ? stableQuote : undefined}
+                    onPutQuote={stablePutQuote}
+                    onReplyCollab={stableReplyCollab}
+                    onAnswerHere={askingLeadKey ? stableAnswerHere : undefined}
+                    askingLeadKey={askingLeadKey}
+                    isActivityRoom={isActivityRoom}
+                    homeReads={snap?.room_reads ?? null}
+                    homeReadCtx={homeReadCtx}
+                  />
+                </React.Fragment>
               );
-            })}
-            {recentOps.map((o: OutboxView) => (
-              <div className="mem" key={o.op_id} role={o.state === 'failed' ? 'alert' : undefined} style={{ justifyContent: 'center', color: o.state === 'failed' ? 'var(--fail)' : undefined }}>
-                <span>{opLine(o)}</span>
-                {o.state !== 'new' ? (
-                  <button
-                    type="button"
-                    className="a-x"
-                    aria-label="关闭提示"
-                    title="关闭提示"
-                    style={{ marginLeft: 8, fontSize: 12 }}
-                    onClick={() => setDismissedOps((prev: string[]) => (prev.includes(o.op_id) ? prev : [...prev, o.op_id]))}
-                  >
-                    ×
-                  </button>
-                ) : null}
-              </div>
-            ))}
-            {mode !== 'topic' && !asking && !running && !butler && !turns[turns.length - 1]?.failure && ((!!topic && toneOf(topic) === 'stopped') || turns[turns.length - 1]?.status === 'failed') ? (
-              <p className="t3" role="note" style={{ fontSize: 12, textAlign: 'center', margin: '10px 0' }}>这一轮没有做完。在下面写一句话，会开始下一轮。</p>
-            ) : null}
-            {unmatchedSubagents.length ? (
-              <SubagentCards key="sa-tail" topicKey={topicKey} subagents={unmatchedSubagents} parentRunning={mainRunning} />
-            ) : null}
-            {question ? (
-              <div id="a-question">
-                <QuestionPanel key={question.token} form={form} text={butler ? '' : text} onWrite={() => input.current?.focus()} butler={butler} />
-              </div>
-            ) : null}
-          </div>
+            }
+
+            // 分支 3：一级对话块（用户原话、回你的回答、本房间主角自醒汇报）
+            const g: Group = row.group;
+            const rt = g.agent as RoomTurn | null;
+            const topicStoppedRecall: RecallDraft | null = !readonly && mode === 'topic' && isManualStoppedTurn(g.agent?.status)
+              ? extractRecallFromOwners(g.owner)
+              : null;
+            const plainStoppedRecall: RecallDraft | null = !readonly && !room && mode !== 'topic' && isManualStoppedTurn(g.agent?.status)
+              ? extractRecallFromOwners(g.owner)
+              : null;
+            return (
+              <React.Fragment key={row.key}>
+                {daySep}
+                {mode === 'topic' ? (
+                  <ChatRound
+                    owner={g.owner}
+                    agent={g.agent}
+                    readOnly={Boolean(readonly)}
+                    hl={hl?.seq ?? null}
+                    who={topicWho}
+                    avatar={faceEl(topicFace)}
+                    fail={g.agent && isFailedTurn(g.agent.status) ? (() => {
+                      const ag: TurnView = g.agent;
+                      const actionable: boolean = ag.seq === lastAgentSeq && !running && !asking && topicAllows(topic, 'recover');
+                      const pressing: boolean = !topic || selectStopPressing(topic);
+                      const canSwitch: boolean = topic?.kind === 'topic' && topicAllows(topic, 'switch');
+                      const isButlerTopic: boolean = topic?.kind === 'butler';
+                      return keep(`tf|${oid(ag)}|${topicKey}|${actionable ? 1 : 0}|${pressing ? 1 : 0}|${canSwitch ? 1 : 0}|${isButlerTopic ? 1 : 0}`, () => (
+                        <FailBox failure={ag.failure} turn={ag} topicKey={topicKey} actionable={actionable} pressing={pressing} canSwitch={canSwitch} isButler={isButlerTopic} />
+                      ));
+                    })() : undefined}
+                    hideBody={!!g.agent && stopWords(g.agent)}
+                    onEditResend={editResendFn(row.key, topicStoppedRecall)}
+                    topicKey={topicKey}
+                    liveTopic={g.agent && isRunningTurn(g.agent) ? topic : undefined}
+                    replyRef={g.agent ? replyMap.get(g.agent.key) : undefined}
+                    autoReport={row.autoReport}
+                    opNotes={recentOps.length ? recentOps : undefined}
+                    lastOwnerKey={lastOwnerKey}
+                    ownerFails={g.owner.some((o: TurnView) => ownerFailEls.has(o.key)) ? ownerFailEls : undefined}
+                  />
+                ) : room ? (
+                  <>
+                    {g.owner.map((o: TurnView) => (
+                      <OwnerBubble
+                        key={o.key}
+                        o={o}
+                        answers={g.agent?.answers}
+                        hl={isHlMatch(hl, o)}
+                        route={routeEl(o as RoomTurn)}
+                        opNotes={recentOps.length && o.key === lastOwnerKey ? recentOps : undefined}
+                        fail={ownerFailEls.get(o.key)}
+                      />
+                    ))}
+                    {line}
+                    {g.agent && rt ? (() => {
+                      const ag: TurnView = g.agent;
+                      const sp: Speaker = speaker(rt, snap, butlerKey);
+                      const failed: boolean = isFailedTurn(ag.status);
+                      const actionable: boolean = failed && roomLast.get(rt.topic_key) === rt.key && !busyTopic(rt.topic_key);
+                      const sw: string = failed && !room?.lead && isLeadTopic(turnTopic(rt.topic_key)) ? (turnTopic(rt.topic_key)?.project_key ?? '') : '';
+                      const sameRoomTopic: boolean = !rt.topic_key || rt.topic_key === topicKey || (!room.lead && !isActivityRoom && rt.topic_key === butlerKey);
+                      const roomStoppedRecall: RecallDraft | null = !readonly && sameRoomTopic && isManualStoppedTurn(ag.status)
+                        ? extractRecallFromOwners(g.owner)
+                        : null;
+                      const turnHomeRead: boolean = isActivityRoom && U.isHomeRead(rt, snap?.room_reads ?? null, 'activity', homeReadCtx);
+                      const replyLabel: string = activityReplyLabel(sp);
+                      const butlerLeadGoes: HandoverGo[] = isPureButlerRoom && rt.topic_key === butlerKey && ag.handed?.length
+                        ? handoverGoes(ag, snap).filter((go: HandoverGo) => go.key.startsWith('lead:'))
+                        : [];
+                      const handoverCard: React.ReactNode = butlerLeadGoes.length
+                        ? keep(
+                            `ho|${oid(ag)}|${butlerLeadGoes.map((go: HandoverGo) => `${go.key}:${go.to}:${go.text}`).join(',')}`,
+                            () => (
+                              <div className="butler-ho-card" data-testid="butler-handover-card">
+                                <span className="butler-ho-label short">已转交</span>
+                                {butlerLeadGoes.map((go: HandoverGo) => (
+                                  <Link key={go.key} to={`${go.to}/chat`} className="butler-ho-link">
+                                    <span>{go.text} 负责人</span>
+                                    <span className="butler-ho-go short">前往专项 ›</span>
+                                  </Link>
+                                ))}
+                              </div>
+                            ),
+                          )
+                        : undefined;
+                      return (
+                        <AgentTurn
+                          turn={ag}
+                          readOnly={Boolean(readonly)}
+                          hl={isHlMatch(hl, rt)}
+                          who={sp.kind === 'topic' && sp.title ? sp.title : sp.name}
+                          avatar={faceEl(sp)}
+                          onQuote={quoteFn(rt)}
+                          onEditResend={editResendFn(rt.key, roomStoppedRecall)}
+                          roomKey={rt.key}
+                          brief
+                          replyRef={replyMap.get(ag.key)}
+                          liveTopic={isRunningTurn(ag) ? turnTopic(rt.topic_key) : undefined}
+                          autoReport={row.autoReport}
+                          hideBody={stopWords(ag)}
+                          homeRead={turnHomeRead}
+                          replyAction={isActivityRoom ? replyActionOf(rt, replyLabel) : undefined}
+                          handoverCard={handoverCard}
+                          topicHref={sp.kind === 'topic' && rt.topic_key ? `/topics/${encodeURIComponent(rt.topic_key)}` : undefined}
+                          topicLinkLabel={sp.kind === 'topic' ? (sp.number ? `打开 T${sp.number} ›` : '打开话题 ›') : undefined}
+                          questionContextAttr={row.questionContextFor?.length ? row.questionContextFor.join(',') : undefined}
+                          fail={failed ? (() => {
+                            const isButlerTurn: boolean = rt.topic_key === butlerKey || turnTopic(rt.topic_key)?.kind === 'butler';
+                            return keep(`rf|${oid(ag)}|${rt.topic_key}|${actionable ? 1 : 0}|${sw}|${isButlerTurn ? 1 : 0}`, () => (
+                              <FailBox
+                                failure={ag.failure}
+                                turn={{ key: ag.key, job_id: ag.job_id }}
+                                topicKey={rt.topic_key}
+                                actionable={actionable}
+                                pressing={false}
+                                canSwitch={false}
+                                isButler={isButlerTurn}
+                                onSwitch={leadSwitch(rt.topic_key)}
+                              />
+                            ));
+                          })() : undefined}
+                        />
+                      );
+                    })() : null}
+                  </>
+                ) : (
+                  <ChatRound
+                    owner={g.owner}
+                    agent={g.agent}
+                    readOnly={Boolean(readonly)}
+                    hl={hl?.seq ?? null}
+                    who={who}
+                    onEditResend={editResendFn(row.key, plainStoppedRecall)}
+                    autoReport={row.autoReport}
+                    opNotes={recentOps.length ? recentOps : undefined}
+                    lastOwnerKey={lastOwnerKey}
+                  />
+                )}
+              </React.Fragment>
+            );
+          })}
+          {topicCouncils.length > 0 ? (
+            <div className="mc-list" data-testid="topic-councils">
+              {topicCouncils.map((c) => (
+                <CouncilCard
+                  key={c.id}
+                  council={c}
+                  topicKey={topicKey}
+                />
+              ))}
+            </div>
+          ) : null}
+          {question && (hold || (!!data && !isPlaceholderData)) ? (
+            <div data-question-anchor="1" ref={askEl} className={readonly ? 'q-ro' : undefined} aria-disabled={readonly ? true : undefined} style={hold ? { visibility: 'hidden' } : undefined}>
+              <QuestionSlot topicKey={topicKey} form={form} onWrite={focusComposer} onSubmitted={stableClearComposer} readonly={!!readonly} sourceTopic={questionSourceTopic} onJumpToSource={stableJumpToQuestionSource} expandSignal={questionExpandSignal} onExpanded={stableScrollToQuestion} />
+            </div>
+          ) : null}
+          <PendingList topicKey={topicKey} turns={turns} outbox={outbox} loaded={loaded} room={!!room} hasCustomEmpty={Boolean(empty)} queueBubbleOn={queueBubbleOn} queuedJobs={queuedJobs} onResend={readonly ? undefined : resendPendingAsNew} canResendFor={readonly ? undefined : canResendPending} resendLabelFor={readonly ? undefined : resendLabelFor} onRestore={readonly ? undefined : restorePendingToComposer} canRestoreFor={readonly ? undefined : canRestorePending} fixFor={failFixOf} onFix={runFailFix} />
+          {showQueuedBubbles && dataReady ? (
+            <QueuedBubbles
+              topicKey={topicKey}
+              jobs={queuedJobs}
+              total={queuedTotal}
+              outbox={outbox}
+              queueBubbleOn={queueBubbleOn}
+              roomLead={!!(room?.lead || isPureButlerRoom)}
+              turns={turns}
+              canWithdraw={!readonly && topicAllows(topic, 'stop')}
+              canEdit={canEditQueue}
+              onCopyToComposer={readonly ? undefined : copyQueuedToComposer}
+              onEditingChange={setQueueEditing}
+              onResendPending={readonly ? undefined : resendPendingAsNew}
+              onRestorePending={readonly ? undefined : restorePendingToComposer}
+            />
+          ) : null}
+          {recentOps.length > 0 && !lastOwnerKey ? (
+            <div className="um-ops um-ops-lone" data-testid="owner-op-notes">
+              {recentOps.map((o: OutboxView) => (
+                <span key={o.op_id} className={`um-op${isOutboxFailed(o) ? ' bad' : ''}`} role={isOutboxFailed(o) ? 'alert' : undefined}>
+                  {opLine(o)}
+                </span>
+              ))}
+            </div>
+          ) : null}
+          {!hold && dataReady ? tail : null}
         </div>
-        {marks.length > 1 ? (
-          <JumpRail marks={marks} feed={box} onJump={jumpToSeq} />
-        ) : null}
-        {sel ? <SelectionQuote at={{ x: sel.x, y: sel.y }} onClick={() => quoteOf(sel.turn, sel.text)} /> : null}
-        {latest && !askSeen ? (
-          <button type="button" className="btn sm to-latest" onClick={toLatest} data-testid="to-latest">
-            <ArrowDown /> 回到最新
-          </button>
-        ) : null}
       </div>
-      {councilModal}
-      <Composer
+      {showAskJump && asking ? (
+        <div className="ask-jump-wrap" role="region" aria-label="待答问题快捷跳转">
+          <button
+            type="button"
+            className="ask-jump"
+            onClick={stableAnswerHere}
+            data-testid="lead-ask-jump"
+          >
+            <Dot tone="waiting" />
+            <span className="ask-jump-l">等你</span>
+            <span className="ask-jump-q">{askBand(asking).head}</span>
+            <span className="ask-jump-go">去回答 ›</span>
+          </button>
+        </div>
+      ) : null}
+      {marks.length > 1 ? (
+        <JumpRail marks={marks} feed={box} onJump={stableJump} />
+      ) : null}
+      <ExcerptFloat containerRef={box} />
+      {sel ? (
+        <SelectionToolbar
+          selection={sel}
+          onAsk={!readonly ? () => {
+            askSelection(sel, topicWho);
+            window.getSelection?.()?.removeAllRanges();
+          } : undefined}
+          onNote={onNoteExcerpt ? () => {
+            onNoteExcerpt({
+              text: sel.text,
+              seq: sel.seq,
+              origSeq: sel.origSeq ?? sel.seq,
+              topicKey: sel.topicKey || topicKey,
+              heading: sel.heading,
+              kind: 'selection',
+            });
+            setSel(null);
+            window.getSelection?.()?.removeAllRanges();
+          } : undefined}
+          onCopy={() => {
+            const text: string = sel.text;
+            setSel(null);
+            window.getSelection?.()?.removeAllRanges();
+            void copyText(text, { readonly: true }).then((ok: boolean) => {
+              if (ok) toast.success('已复制选中内容');
+              else toast.error('没复制上，请手动复制');
+            });
+          }}
+        />
+      ) : null}
+      {/* 底部统一悬浮容器：绝对定位于对话区底边，不占文档流（显隐不改滚动区高度）；外层透传滚轮和点击，内部交互按钮与运行胶囊垂直排布、绝不重叠 */}
+      {showBottomDock ? (
+        <div className="feed-dock" data-testid="feed-bottom-dock">
+          {askSeen || queueEditing ? null : stage === 'unread' ? (
+            <button type="button" className="btn sm to-latest to-unread" onClick={toUnread} data-testid="to-unread">
+              <span className="to-latest-in short"><ArrowDown /> {U.unreadWords(unread.n)}</span>
+            </button>
+          ) : stage === 'latest' ? (
+            <button type="button" className="btn sm to-latest" onClick={toLatest} data-testid="to-latest">
+              <span className="to-latest-in short"><ArrowDown /> {showQueuedBubbles && queuedJobs.length > 0 ? `回到最新 · ${queuedTotal && queuedTotal > queuedJobs.length ? queuedTotal : queuedJobs.length} 条排队` : '回到最新'}</span>
+            </button>
+          ) : null}
+          {livePill && topic ? <LivePill topic={topic} /> : null}
+        </div>
+      ) : null}
+      </div>
+      {topic && byMember(topic) && !readonly ? (
+        <div className="g-member-note" role="note" data-testid="group-member-note">
+          <span>该群话题由 {starterWords(topic).replace(/发起$/u, '')} 发起，网页发出的回复与操作会同步到群聊</span>
+        </div>
+      ) : null}
+      <ReadonlyStopCtx.Provider
+        value={{
+          stoppable: readonlyStoppable,
+          stopping,
+          stopLabel,
+          stopTitle: stopTitle || stopIdleTitle,
+          onStop: () => { void stop(); },
+        }}
+      >
+        {readonly ?? <Composer
         key={topicKey}
         topicKey={topicKey}
         maxSeq={maxSeq}
-        value={text}
         onValue={onText}
         inputRef={input}
-        placeholder={
-          answering
-            ? words.placeholder
-            : waiting && !butler && topic?.kind !== 'lead' ? '写你的回答'
-              : mode === 'topic' && subOnly && !butler
-                ? (desktop ? '子 Agent 还在做：回车加入队列，等它交回、主模型看完再发' : '加入队列，子 Agent 交回后再发…')
-                : mode === 'topic' && running && !butler && liveMode === 'queue'
-                  ? (desktop ? '输入下一轮要做的事，回车加入队列，本轮结束后自动执行' : '加入队列…')
-                  : placeholder
-        }
-        hint={answering ? words.hint : undefined}
+        placeholder={waiting && !butler && !isLeadTopic(topic) ? '写你的回答' : queued ? queued.placeholder : isActivityRoom && activityTargetLabel ? (desktop ? `发消息给 @${activityTargetLabel}，输入 @ 切换对象或发起协作…` : `发消息给 @${activityTargetLabel}…`) : placeholder}
+        hint={queued?.hint ?? (canQueueAction && desktop ? queueEnterHint() : undefined)}
+        wordsFor={answering ? (t: string) => composerWords(form, t) : undefined}
         onSubmit={answering ? answerFromComposer : undefined}
-        canSubmit={answering ? form.complete(text) : undefined}
+        canSubmitFor={answering ? (t: string) => form.complete(t) : undefined}
         launch={launch}
         route={route}
-        liveMode={mode === 'topic' && running && !answering && !butler
-          ? (subOnly ? { mode: 'queue', setMode: setLiveMode, queueOnly: true } : { mode: liveMode, setMode: setLiveMode })
-          : undefined}
-        queuedSlot={
-          mode === 'topic' && !butler ? (
-            <QueuedTray
-              topicKey={topicKey}
-              items={serverQueued}
-              running={mainRunning}
-              afterSubagents={subOnly}
-              optimisticItems={optQueue}
-              onOptimisticRemove={(id: string) => setOptQueue((prev) => prev.filter((q) => q.id !== id))}
-            />
-          ) : null
-        }
-        onQueueEnqueue={mode === 'topic' && !butler ? onQueueEnqueue : undefined}
-        onSent={followOnSend}
-        harness={topic?.harness}
-        config={config ?? ownConfig}
+        config={hold ? null : (config ?? ownConfig)}
+        mobileModelLabel={mobileModelLabel}
+        mobileModelTo={mobileModelTo}
         sendLabel={answering ? '提交回答' : '发送'}
-        onStop={running && !butler ? stop : undefined}
-        stopping={running && !butler && stopping}
-        stopTitle={subOnly && subLive ? `停止 ${subLive} 个子 Agent` : undefined}
-        extra={extra !== undefined ? extra : topic?.context && !topic.session ? (ctxLimitOk(topic.context) ? `上下文 ${Math.round(topic.context.used / 1000)}K / ${fmtWindow(topic.context.limit)}` : `上下文 ${Math.round(topic.context.used / 1000)}K`) : undefined}
-      />
+        onStop={stoppable ? stop : undefined}
+        stopping={stopping}
+        stopLabel={stopLabel}
+        stopTitle={stopTitle}
+        stopIdleTitle={stopIdleTitle}
+        onStopAndRecall={canStopAndRecall ? stopAndRecall : undefined}
+        canStopAndRecall={canStopAndRecall}
+        onUpArrowRecall={readonly || isActivityRoom ? undefined : handleUpArrowRecall}
+        escArmed={escArmed}
+        queueSend={canQueueSend}
+        queueDelivery={canQueueDelivery}
+        queueAction={canQueueAction}
+        autoQueue={autoQueue}
+        steerOnSend={steerOnSend}
+        targetJobId={steerTargetJobId}
+        extra={
+          extra !== undefined ? extra : (
+            <>
+              {canCouncil ? (
+                <button
+                  type="button"
+                  className="mc-trigger"
+                  title="发起多模型讨论室"
+                  aria-label="多模型讨论室"
+                  onClick={() => setCouncilOpen(true)}
+                >
+                  <MessagesSquare style={{ width: 14, height: 14 }} />
+                  <span>讨论室</span>
+                </button>
+              ) : null}
+              {topic?.context && !topic.session ? <ContextMeter used={topic.context.used} limit={ctxLimitOk(topic.context) ? topic.context.limit : 0} /> : null}
+            </>
+          )
+        }
+      />}
+      </ReadonlyStopCtx.Provider>
+      {canCouncil ? (
+        <CouncilLauncherModal
+          open={councilOpen}
+          onClose={() => setCouncilOpen(false)}
+          topicKey={topicKey}
+          maxSeq={maxSeq}
+          models={councilModels}
+          currentModelKey={topic?.config?.model ?? ''}
+          defaults={councilCfg}
+        />
+      ) : null}
+      {shareKey && shareData?.shareRound ? (
+        <Suspense fallback={null}>
+          <ShareModalLazy
+            topicKey={topicKey}
+            topicTitle={shareData.title}
+            subtitle={shareData.subtitle}
+            allRounds={shareData.allRounds}
+            initialRoundKey={shareData.shareRound.key}
+            onClose={() => setShareKey(null)}
+          />
+        </Suspense>
+      ) : null}
+      {forwardKey && shareData?.forwardRound ? (
+        <Suspense fallback={null}>
+          <ForwardLeadModalLazy
+            sourceTitle={shareData.title}
+            round={shareData.forwardRound}
+            onClose={() => setForwardKey(null)}
+          />
+        </Suspense>
+      ) : null}
     </div>
+    </FoldContext.Provider>
+    </NoteExcerptCtx.Provider>
+    </TurnActionsCtx.Provider>
   );
 };

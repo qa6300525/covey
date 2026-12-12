@@ -8,19 +8,32 @@ from __future__ import annotations
 
 import argparse
 import importlib
+import logging
+import re
 import subprocess
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
-from covey.core import env as cenv
+LOG = logging.getLogger(__name__)
+_HARNESS_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+from covey.core import acp_agents, env as cenv, gates, job_archive
 from covey.core.harness import HARNESS_REGISTRY, BridgeContext, HarnessBackend, HarnessSpec, SessionStore
 from covey.core.paths import component_dir
-from covey.core.roster import HARNESSES, NAMES
+from covey.core.roster import HARNESSES, NAMES, RETIRED
 from covey.core.state import canonical_workdir, ensure_private_dir, keyed_json_path
 from covey.core.store import directory_store
 from covey.feishu.messenger import Voice
+
+
+def chat_records(state_dir, topic_id: str, chat_id: str, **filters) -> list[dict[str, Any]]:
+    """The topic's chat jobs in ``chat_id`` on every Harness it ran on, newest first; ``filters`` (indexed fields, such
+    as status) narrow what is copied."""
+    records = [r for _, r in directory_store(Path(state_dir) / "jobs").query(topic_id=topic_id, chat_id=chat_id, **filters)
+               if r.get("kind", "chat") == "chat"]
+    return sorted(records, key=lambda r: (str(r.get("updated_at") or r.get("created_at") or ""), int(r.get("job_id") or 0)), reverse=True)
 
 
 def components(name):
@@ -33,15 +46,100 @@ def components(name):
     return getattr(module, name.upper().replace('-', '_') + '_SPEC'), HARNESS_REGISTRY.create(name), store()
 
 
-def enabled_names(config):
-    """The bot's enabled Harnesses, default first; an omitted list preserves the full roster."""
+_DECLARED_LOCK = threading.Lock()
+_DECLARED: dict = {}
+
+
+def backend_of(name):
+    """A new backend of the roster's Harness ``name``, its module imported when it is not yet."""
+    if name not in HARNESS_REGISTRY.names():
+        importlib.import_module(HARNESSES[name].module)
+    return HARNESS_REGISTRY.create(name)
+
+
+def _asked(key, test) -> frozenset:
+    """The roster's Harnesses, enabled or not, whose backend's capabilities on this machine pass ``test``: asked once a
+    process of a backend of each (its class's declaration)."""
+    with _DECLARED_LOCK:
+        found = _DECLARED.get(key)
+    if found is not None:
+        return found
+    names = set()
+    for name in NAMES:
+        try:
+            if test(backend_of(name).capabilities(None)):
+                names.add(name)
+        except Exception:  # noqa: BLE001 - a Harness that cannot be made here declares nothing
+            continue
+    with _DECLARED_LOCK:
+        _DECLARED[key] = frozenset(names)
+        return _DECLARED[key]
+
+
+def declared(method) -> frozenset:
+    """The roster's Harnesses whose backend declares the optional method ``method`` on this machine (core/gates.py
+    PROVIDABLE), enabled or not (``_asked``), for a reader that has a Harness's name only (a job record's ``backend``)."""
+    return _asked(("provides", method), lambda caps: gates.provided(caps, method))
+
+
+def able(feature) -> frozenset:
+    """The roster's Harnesses that can do ``feature`` (core/gates.py FEATURES) on this machine, enabled or not."""
+    return _asked(("feature", feature), lambda caps: gates.allows(caps, feature))
+
+
+def title_of(name) -> str:
+    """The title of the roster's Harness ``name`` (its spec's, or retired title); ``name`` if unknown."""
+    entry = HARNESSES.get(name)
+    if entry is None:
+        return RETIRED.get(name, name)
+    try:
+        module = importlib.import_module(entry.module)
+    except ImportError:
+        return name
+    spec = getattr(module, name.upper().replace('-', '_') + '_SPEC', None)
+    return str(getattr(spec, "title", "") or name)
+
+
+def enabled_names(config, paths=None):
+    """The bot's enabled Harnesses, default first; an omitted list preserves the full roster (but ``acp`` without ACP agents).
+    Retired Harnesses (``RETIRED``) and disabled/removed extension Harnesses not in ``NAMES`` are skipped with a warning
+    rather than crashing startup; if none remain, falls back to the active roster."""
     if not isinstance(config, dict):
         raise ValueError('Harness config must be a JSON object')
     names = config.get('enabled_harnesses', list(NAMES))
-    if (not isinstance(names, list) or not names or any(not isinstance(name, str) or name not in NAMES for name in names)
+    if (not isinstance(names, list) or not names
+            or any(not isinstance(name, str) or not _HARNESS_ID_RE.fullmatch(name) for name in names)
             or len(set(names)) != len(names)):
         raise ValueError('enabled_harnesses must be a non-empty list of distinct Harness IDs: ' + ', '.join(NAMES))
-    return tuple(names)
+    unavailable = [name for name in names if name not in NAMES and name not in RETIRED]
+    if unavailable:
+        LOG.warning('harness config enables unavailable Harnesses, left out: %s', ', '.join(unavailable))
+    found = tuple(name for name in names if name in NAMES) or NAMES
+    if acp_agents.plugin_agents(paths=paths):
+        if 'acp' in NAMES and 'acp' not in found:
+            found = (*found, 'acp')
+    elif not acp_agents.configured(config, paths=paths):  # ACP is off until harnesses.json or a plugin provides an agent.
+        found = tuple(name for name in found if name != 'acp') or tuple(name for name in NAMES if name != 'acp')
+    return found
+
+
+def retired_enabled(config):
+    """The retired Harnesses (core/roster.py RETIRED) the enabled list of ``config`` names, which ``enabled_names``
+    leaves out."""
+    names = config.get('enabled_harnesses') if isinstance(config, dict) else None
+    return [name for name in names if isinstance(name, str) and name in RETIRED] if isinstance(names, list) else []
+
+
+def unavailable_enabled(config):
+    """Valid Harness IDs in ``enabled_harnesses`` that are neither active in ``NAMES`` nor listed in ``RETIRED``
+    (for example, engines provided by a disabled or removed extension)."""
+    names = config.get('enabled_harnesses') if isinstance(config, dict) else None
+    if not isinstance(names, list):
+        return []
+    return [
+        name for name in names
+        if isinstance(name, str) and _HARNESS_ID_RE.fullmatch(name) and name not in NAMES and name not in RETIRED
+    ]
 
 
 def models_first(config, name):
@@ -52,24 +150,6 @@ def models_first(config, name):
     if not isinstance(first, list) or not all(isinstance(x, str) and x for x in first):
         raise ValueError('models_first must be a list of model ids: ' + name)
     return tuple(first)
-
-
-def fallback_models(config, name=None):
-    """Optional fallback model list in harnesses.json (per-harness ``harnesses.<name>.fallback_models`` plus top-level
-    ``fallback_models``); () without one."""
-    items = []
-    if name:
-        own = config.get('harnesses', {}).get(name, {}).get('fallback_models', [])
-        if not isinstance(own, list) or not all(isinstance(x, str) and x for x in own):
-            raise ValueError('fallback_models must be a list of model ids: ' + name)
-        items.extend(own)
-    shared = config.get('fallback_models', [])
-    if not isinstance(shared, list) or not all(isinstance(x, str) and x for x in shared):
-        raise ValueError('fallback_models must be a list of model ids')
-    for x in shared:
-        if x not in items:
-            items.append(x)
-    return tuple(items)
 
 
 STARTUP_RETRY_SECONDS = 60  # A failed backend startup check is not run again sooner.
@@ -168,17 +248,21 @@ class Harness:
 
     def runs_jobs_of(self, record) -> bool:
         """Whether job ``record`` is this Harness's."""
+        # A removed Harness's job is none's: a button on its card gets 已失效 (app/clicks/card_routing.py job_route).
         return record.get("backend") == self.spec.name
 
     def topic_records(self, ctx: BridgeContext, chat_id: str, **filters) -> list[dict[str, Any]]:
         """This Harness's chat jobs of the topic, newest first; ``filters`` (indexed fields, such as
-        status) narrow what is copied."""
-        records = [r for _, r in directory_store(ctx.state_dir / "jobs").query(topic_id=ctx.topic_id, chat_id=chat_id, **filters)
-                   if self.runs_jobs_of(r) and r.get("kind", "chat") == "chat"]
-        return sorted(records, key=lambda r: (str(r.get("updated_at") or r.get("created_at") or ""), int(r.get("job_id") or 0)), reverse=True)
+        status) narrow what is copied. A topic 🔁 换配置 moved here has its turns before on the other Harness:
+        ``chat_records`` has them all."""
+        return [r for r in chat_records(ctx.state_dir, ctx.topic_id, chat_id, **filters) if self.runs_jobs_of(r)]
 
     def topic_record(self, ctx, chat_id, job_id):
         """Copy only the requested, topic-scoped job for card navigation."""
-        return next((r for _, r in directory_store(ctx.state_dir / "jobs").query(
+        found = next((r for _, r in directory_store(ctx.state_dir / "jobs").query(
             topic_id=ctx.topic_id, chat_id=chat_id, job_id=job_id)
             if self.runs_jobs_of(r) and r.get("kind", "chat") == "chat"), None)
+        if found is None:  # Archived (core/job_archive.py): an old card still opens its job.
+            found = job_archive.find_by_number(ctx.state_dir, job_id, topic_id=ctx.topic_id, chat_id=chat_id)
+            found = found if found is not None and self.runs_jobs_of(found) and found.get("kind", "chat") == "chat" else None
+        return found

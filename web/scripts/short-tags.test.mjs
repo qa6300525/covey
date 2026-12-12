@@ -13,6 +13,15 @@ import postcss from 'postcss';
 
 const CV = join(dirname(fileURLToPath(import.meta.url)), '..', 'client', 'src', 'cv');
 const css = (name) => postcss.parse(readFileSync(join(CV, name), 'utf8'));
+function walkFiles(ext, dir = CV, prefix = '') {
+  const out = [];
+  for (const e of readdirSync(dir, { withFileTypes: true })) {
+    const rel = prefix ? `${prefix}/${e.name}` : e.name;
+    if (e.isDirectory()) out.push(...walkFiles(ext, join(dir, e.name), rel));
+    else if (e.name.endsWith(ext)) out.push(rel);
+  }
+  return out.sort();
+}
 const MUST = ['.tag', '.pill', '.opt > .n', '.a-tn', '.a-tno', '.nb-tno', '.a-cnt', '.a-badge', '.td-tag', '.st-tag', '.short'];
 const LOOKS_SHORT = /^(?:[a-z0-9]+-)*(?:tag|pill|badge|cnt|tno|flag)$/u;
 
@@ -46,7 +55,7 @@ test('必须覆盖的短标签都在表里', () => {
 test('别处没有把短标签改回能折行、能压缩', () => {
   const simple = new Set(shortList().filter((s) => /^\.[\w-]+$/u.test(s)).map((s) => s.slice(1)));
   const bad = [];
-  for (const f of readdirSync(CV).filter((n) => n.endsWith('.css') && n !== 'tags.css')) {
+  for (const f of walkFiles('.css').filter((n) => n !== 'tags.css')) {
     css(f).walkRules((r) => {
       const last = r.selector.split(',').map((s) => s.trim().split(/[\s>+~]+/u).pop() ?? '');
       const hits = last.filter((s) => s.split('.').slice(1).some((c) => simple.has(c.replace(/[:[].*$/u, ''))));
@@ -64,7 +73,7 @@ test('别处没有把短标签改回能折行、能压缩', () => {
 test('页面代码里像短标签的类名都在表里', () => {
   const list = new Set(shortList().map((s) => s.replace(/^.*\./u, '')));
   const miss = new Set();
-  for (const f of readdirSync(CV).filter((n) => n.endsWith('.tsx'))) {
+  for (const f of walkFiles('.tsx')) {
     const src = readFileSync(join(CV, f), 'utf8');
     for (const m of src.matchAll(/className=(?:"([^"]*)"|\{`([^`]*)`\})/gu)) {
       for (const tok of (m[1] ?? m[2] ?? '').replace(/\$\{[^}]*\}/gu, ' ').split(/\s+/u)) {

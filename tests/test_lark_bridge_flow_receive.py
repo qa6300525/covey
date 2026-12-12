@@ -80,10 +80,10 @@ class ReceiveFlowTest(TopicFixture, unittest.TestCase):
             action = {'job_id': str(job.job_id), 'message_id': job.message_id, **({'by': by} if by else {})}
             self.app.controls.cancel_reply_job_from_card(context_for_job(self.ctx, job), action, 'oc_chat', f'web-op-{by}')
             self.assertTrue(job.cancel_event.is_set())
-            self.assertEqual(any('已请求停止任务' in text for text in texts()), said, by)
+            self.assertEqual(any('正在停 #' in text for text in texts()), said, by)
             self.app.messenger.send_message.reset_mock()
             self.app.controls.cancel_reply_job_from_card(context_for_job(self.ctx, job), action, 'oc_chat', f'web-op-{by}-2')
-            self.assertEqual(any('已经收到停止请求' in text for text in texts()), said, by)  # A second stop.
+            self.assertEqual(any('已经在停了' in text for text in texts()), said, by)  # A second stop.
 
     def test_card_cannot_cancel_another_topic(self):
         self.receive('om_a', 'A')

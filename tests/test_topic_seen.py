@@ -1,5 +1,5 @@
 """When the owner last saw each topic (core/topic_seen.py), from the read receipts of the bot's private chat messages
-(app/topic_seen.py), and the topic aliases of the answers sent on their own, which those receipts are looked up in."""
+(app/panels/topic_seen.py), and the topic aliases of the answers sent on their own, which those receipts are looked up in."""
 from __future__ import annotations
 
 import json
@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from support.world import UnifiedCase
-from covey.app.topic_seen import read_seconds
+from covey.app.panels.topic_seen import read_seconds
 from covey.core import topic_seen
 from covey.core.topic_seen import KEEP, PINNED_TOPICS_ENV, SEEN_FILE, read_seen, record_reads
 from covey.core.topics import message_topic, remember_topic_message
@@ -78,12 +78,12 @@ class StoreTests(unittest.TestCase):
         self.assertEqual(len(seen), 101)
         self.assertEqual(seen["shared"], NOW - 100 + 4 * 20 + 19)
 
-    def test_the_switch_is_on_only_at_1(self):
-        for value, on in (("1", True), (" 1 ", True), ("yes", False), ("0", False), ("", False)):
+    def test_the_switch_is_off_only_at_0(self):
+        for value, on in (("1", True), (" 1 ", True), ("yes", True), ("", True), ("0", False), ("off", False), (" No ", False)):
             with mock.patch.dict(os.environ, {PINNED_TOPICS_ENV: value}):
                 self.assertIs(topic_seen.enabled(), on, value)
         with mock.patch.dict(os.environ, {}, clear=True):
-            self.assertFalse(topic_seen.enabled())
+            self.assertTrue(topic_seen.enabled())
 
 
 class ReadEventTests(UnifiedCase):
@@ -102,25 +102,15 @@ class ReadEventTests(UnifiedCase):
         self.app.topic_seen.handle({"event_id": "ev1", "reader_id": reader, "read_time": read_time,
                                     "message_ids": list(messages)}, self.ctx)
 
-    def test_off_unless_the_switch_is_set(self):
-        with mock.patch.dict(os.environ):
-            os.environ.pop(PINNED_TOPICS_ENV, None)
+    def test_off_at_0(self):
+        with mock.patch.dict(os.environ, {PINNED_TOPICS_ENV: "0"}):
             self.assertNotIn("topic-seen", dict(self.app.worker_targets()))
             self.assertEqual(self.app.topic_seen.threads(), ())
+        with mock.patch.dict(os.environ):
+            os.environ.pop(PINNED_TOPICS_ENV, None)  # Unset: on.
+            self.assertIn("topic-seen", dict(self.app.worker_targets()))
         with mock.patch.dict(os.environ, {PINNED_TOPICS_ENV: "yes"}):
-            self.assertNotIn("topic-seen", dict(self.app.worker_targets()))
-
-    def test_sdk_drains_read_receipts_when_topic_tracking_is_off(self):
-        with mock.patch.dict(os.environ, {'COVEY_EVENT_TRANSPORT': 'sdk', PINNED_TOPICS_ENV: '0'}):
-            target = dict(self.app.worker_targets())['topic-seen']
-            with mock.patch.object(self.app.topic_seen, 'consume') as consume, mock.patch.object(self.app.topic_seen, 'handle') as handle:
-                target(self.ctx)
-                ctx, key, callback = consume.call_args.args
-                self.assertIs(ctx, self.ctx)
-                self.assertEqual(key, events.READ_EVENT_KEY)
-                callback({'reader_id': 'owner', 'message_ids': ['om_answer']}, ctx)
-                handle.assert_not_called()
-            self.assertFalse((self.state / SEEN_FILE).exists())
+            self.assertIn("topic-seen", dict(self.app.worker_targets()))
 
     def test_on_its_worker_consumes_the_read_event_and_stops_with_the_others(self):
         with mock.patch.dict(os.environ, {PINNED_TOPICS_ENV: "1"}):
@@ -142,6 +132,15 @@ class ReadEventTests(UnifiedCase):
         self.read("om_answer", read_time=str(self.ms + 30_000))
         self.read("om_answer", read_time=str(self.ms - 30_000))
         self.assertEqual(read_seen(self.state), {"t1": (self.ms + 30_000) / 1000})
+
+    def test_read_receipt_notifies_on_seen_callback_only_when_read_time_advances(self):
+        self.assertEqual(self.app.topic_seen.on_seen, self.app.web_sync.topics_seen)
+        notified = []
+        self.app.topic_seen.on_seen = notified.append
+        self.read("om_answer")
+        self.read("om_answer", read_time=str(self.ms - 5_000))
+        self.read("om_answer", read_time=str(self.ms + 10_000))
+        self.assertEqual(notified, [["t1"], ["t1"]])
 
     def test_someone_else_reading_records_nothing(self):
         self.read("om_answer", reader="ou_other")
@@ -199,7 +198,7 @@ class SubscriptionTests(unittest.TestCase):
 
 
 class AnswerAliasTests(unittest.TestCase):
-    """An answer sent on its own (app/turn_delivery.py standalone_verified, app/task_controls.py 重新投递) goes through
+    """An answer sent on its own (app/turns/turn_delivery.py standalone_verified, app/clicks/task_controls.py 重新投递) goes through
     Messenger.reply: each message it sends is learned as its topic's, so the owner's read receipt finds the topic."""
 
     def setUp(self):

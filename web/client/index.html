@@ -1,32 +1,61 @@
 <!DOCTYPE html>
-<html lang="zh" translate="no" class="notranslate">
+<html lang="zh">
 
 <head>
   <meta charset="UTF-8">
-  <meta name="google" content="notranslate">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover, interactive-widget=resizes-content">
-  <meta name="theme-color" content="#f6f8fb">
-  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#17181A">
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="icon" type="image/png" sizes="64x64" href="/favicon.png">
+  <!-- 加到手机主屏幕后像 App 一样全屏打开（没有浏览器地址栏）：iPhone 认下面几个 apple- 标签，安卓认 manifest -->
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
+  <link rel="preload" href="/client/src/cv/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
   <meta name="apple-mobile-web-app-title" content="Covey">
-  <meta name="format-detection" content="telephone=no">
-  <link rel="manifest" href="{{publicBase}}/manifest.webmanifest" crossorigin="use-credentials">
-  <link rel="apple-touch-icon" sizes="180x180" href="{{publicBase}}/apple-touch-icon.png">
-  <link rel="icon" type="image/svg+xml" href="{{publicBase}}/favicon.svg">
-  <link rel="icon" type="image/png" sizes="192x192" href="{{publicBase}}/icon-192.png">
-  <title>Covey · 我的 AI 团队</title>
+  <title>Covey</title>
   <script>
     try {
       window.__platform__ = JSON.parse('{{{__platform__}}}');
     } catch (e) {
       console.error('Failed to parse __platform__', e);
     }
+    // 妙搭构建时删掉页面里所有图标标签，换成妙搭应用自己的头像（不是 Covey 的鹌鹑，没登录还取不到），
+    // 手机“加到主屏幕”和标签页就拿不到 Covey 的图标。页面解析完以后换回鹌鹑：地址跟着 apple-touch-icon 走
+    // （构建把它改到妙搭的 CDN 上，公开可取；自托管就是 /）。
+    document.addEventListener('DOMContentLoaded', function () {
+      var touch = document.querySelector('link[rel="apple-touch-icon"]');
+      if (!touch || !/apple-touch-icon\.png/.test(touch.href)) return;
+      var base = touch.href.replace(/apple-touch-icon\.png.*$/, '');
+      document.querySelectorAll('link[rel="icon"], link[rel="shortcut icon"]').forEach(function (old) { old.remove(); });
+      [['image/svg+xml', 'any', 'favicon.svg'], ['image/png', '64x64', 'favicon.png'], ['image/png', '192x192', 'icon-192.png']]
+        .forEach(function (icon) {
+          var link = document.createElement('link');
+          link.setAttribute('rel', 'icon');
+          link.setAttribute('type', icon[0]);
+          link.setAttribute('sizes', icon[1]);
+          link.setAttribute('href', base + icon[2]);
+          document.head.appendChild(link);
+        });
+    });
   </script>
+  <!-- 冷启动的静态骨架（T1253）：脚本还没跑起来、接口还没回来时不白屏；200ms 后才出，快的时候不闪一下。React 挂上就换掉它 -->
+  <style>
+    .boot-ph{position:fixed;inset:0;opacity:0;animation:boot-ph-in 0s linear .2s forwards;background:#17181A;display:flex;flex-direction:column;gap:12px;padding:64px max(24px,calc(50% - 380px)) 24px}
+    .boot-ph.light{background:#FAFAFB}
+    .boot-ph i{display:block;height:20px;border-radius:8px;background:rgba(128,128,128,.16)}
+    .boot-ph i:nth-child(1){width:28%;height:28px}
+    .boot-ph i:nth-child(2){height:120px}
+    .boot-ph i:nth-child(3),.boot-ph i:nth-child(4){height:64px}
+    @keyframes boot-ph-in{to{opacity:1}}
+  </style>
 </head>
 
 <body>
-  <div id="root"></div>
+  <div id="root"><div class="boot-ph" id="boot-ph" aria-busy="true" aria-label="正在打开工作台"><i></i><i></i><i></i><i></i></div></div>
+  <script>try { var lt = localStorage.getItem('covey.theme') === 'light'; var bg = lt ? '#FAFAFB' : '#17181A'; document.documentElement.dataset.theme = lt ? 'light' : 'dark'; document.documentElement.style.colorScheme = lt ? 'light' : 'dark'; document.documentElement.style.backgroundColor = bg; document.body.style.backgroundColor = bg; var mc = document.querySelector('meta[name="theme-color"]'); if (mc) mc.content = bg; if (lt) document.getElementById('boot-ph').className += ' light'; } catch (e) {}</script>
   <script type="module" src="/client/src/index.tsx"></script>
 </body>
 

@@ -1,7 +1,7 @@
 [project]
 name = "covey"
-version = "0.1.0"
-description = "Covey (formerly Harness Bridge): drive Codex, Claude Code, DeepSeek Harness (dsh), Pi and Antigravity on your own machine from Feishu chat."
+version = "0.3.1"
+description = "Covey (formerly Harness Bridge): one person, a whole team of coding agents — drive Claude Code, Codex, Antigravity, DeepSeek Harness (dsh) and ACP agents from the web workbench and Feishu."
 readme = "README.en.md"
 license = {file = "LICENSE"}
 classifiers = [
@@ -24,6 +24,9 @@ Security = "https://github.com/ericxk/covey/blob/main/SECURITY.md"
 
 [project.optional-dependencies]
 feishu-sdk = ["lark-oapi==1.7.4", "cryptography>=43"]
+# The property tests that hold the code to formal/'s models (tests/test_formal_*.py); CI installs it, the tests skip
+# without it.
+test = ["hypothesis>=6.100"]
 
 [tool.ruff]
 line-length = 120

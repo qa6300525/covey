@@ -1,7 +1,7 @@
 """The one read port of the owner's memory (COVEY_MEMORY=1, docs/butler.md 记忆): the principles (core/principles.py), the
 knowledge entries (core/knowledge.py), a project's memory (core/project_memory.py) and a topic's (core/topic_memory.py) become
 one list of items, and one block of a turn's rules (app/prompts.py memory_block) says them. An item is
-{ref, scope, by, text, at, redacted, pinned} and, of a project, what ``describe`` says of its line too:
+{ref, scope, by, text, at, pinned} and, of a project, what ``describe`` says of its line too:
 
 - ``ref`` names the entry in its own store ("principle:<id>", "knowledge:<id>", "project:<project id>:<id>", "topic:<id>").
 - ``scope`` is how far it reaches: 全局 (``GLOBAL``), 工作区 (``WORKSPACE``), 专项 (``PROJECT``), 话题 (``TOPIC``).
@@ -14,39 +14,53 @@ one list of items, and one block of a turn's rules (app/prompts.py memory_block)
   ``part`` a turn carries it in, each with its own room (``PART_LIMITS``): 长期约定 (the owner's rules), 当前决定 (the owner's
   decisions: an answer is one, for what that question asked), 待核对参考 (``REFERENCE``: what anybody but the owner noted, below
   the owner's words and never by itself the ground of an answer in the owner's place). A line of the history is not carried.
-- ``redacted``: it came from a topic with redaction on; only such a topic reads it.
 - ``pinned``: a principle the owner marked 常驻 (core/principles.py ``pin``).
 
 ``select`` keeps, per scope, what fits the scope's character limit (``LIMITS``; a project's three parts each their own, the room
-one leaves unused lent to the others, so new answers never take the room of what holds for good or of the lead's notes): the pinned ones first whatever their room (never
+one leaves unused lent to the others, the rules first, then the decisions, the 待核对参考 last and up to a cap): the pinned ones first whatever their room (never
 crowded out), then the owner's words first, a whole entry or none (no entry is cut in the middle), the newest first within each
 (of the lead's notes, its decisions and constraints before its facts and contacts); the entries kept get a short number "M123"
 that is the same every turn (a hash of the ref; one taken by another bumps to the next). ``fill`` is the same choice scope by
-scope, with the room used and what was left out: the 设置 card's 记忆 tab says it (app/memory_panel.py) rather than leave it to
+scope, with the room used and what was left out, rather than leave it to
 the one line the block ends with. ``project_view`` is a project's memory as every reader takes it, a member topic's turn, the
 lead's state pack and the web page alike: the same items, parts and choice, its version, and the lines voided since the reader's
-previous turn. Nothing here reads a file but through those stores, and nothing is written. Standard library and core only."""
+previous turn. Nothing here reads a file but through those stores, and nothing is written. Standard library and core only.
+
+With COVEY_MEMORY_LEARN on as well (``learning``, docs/butler.md 记忆自己长) two more things count. ``drafts``: what the Bridge
+distilled from the owner's repeated words and has not been confirmed or declined (an older release's evening candidates;
+none are made any more), an item of 它总结的 of 全局 or 工作区 (``ref`` "candidate:<id>"), always after his own words. ``used``: when a turn last used an
+item (core/memory_usage.py, ref -> epoch seconds): an item's ``seen`` is the later of its time and that, and "the newest first"
+is by ``seen``. Without either the choice is the one above, word for word."""
 from __future__ import annotations
 
 import hashlib
 import os
 
+from covey.core.process_env import env_flag
 from covey.core import knowledge, project_memory, turn_source
 from covey.core.state import epoch_seconds
 
 ENV = "COVEY_MEMORY"
+LEARN_ENV = "COVEY_MEMORY_LEARN"  # 记忆自己长 (``learning``): on unset, only with ENV on too.
 GLOBAL, WORKSPACE, PROJECT, TOPIC = "global", "workspace", "project", "topic"
 SCOPES = (GLOBAL, WORKSPACE, PROJECT, TOPIC)
 WORDS = {GLOBAL: "全局", WORKSPACE: "这个工作区", PROJECT: "这个专项", TOPIC: "这个话题"}
 RULE, DECISION, HISTORY = project_memory.LAYERS  # A project line's layer (docs/web.md 三层记忆).
-LAYER_WORDS = {RULE: "长期约定", DECISION: "当前决定", HISTORY: "历史记录"}
 REFERENCE = "reference"  # The part of what anybody but the owner noted: 待核对参考.
 PARTS = (RULE, DECISION, REFERENCE)  # What a turn carries of a project, each in its own room, in the order a block lists them.
-PART_WORDS = {RULE: "长期约定", DECISION: "当前决定", REFERENCE: "待核对参考"}
+PART_WORDS = {RULE: "规矩", DECISION: "决定", REFERENCE: "负责人记的"}  # docs/glossary.md: the memory's words, its parts too.
 PART_LIMITS = {RULE: 1000, DECISION: 1000, REFERENCE: 800}  # Characters of a project's lines, a part each.
-SPARE_ORDER = (RULE, REFERENCE, DECISION)  # Who takes, in turn, the room the parts left unused: never the room a part uses itself.
+SPARE_ORDER = (RULE, DECISION, REFERENCE)  # Who takes, in turn, the room the parts left unused: never the room a part uses itself.
+REFERENCE_CAP = PART_LIMITS[REFERENCE] * 5 // 4  # 待核对参考 (1000) never takes more than this with lent room: the owner's decisions come first.
 LIMITS = {GLOBAL: 1200, WORKSPACE: 800, PROJECT: sum(PART_LIMITS.values()), TOPIC: 800}  # Characters of a scope's lines.
 OWNER, LEAD = "owner", "lead"
+# The owner's words that say "from now on" or "note this" (T908 M3a): the one set of trigger words. A turn whose owner's words
+# hold one is told the checkpoint's memory rule (app/memory/memory_turn.py fix_rule), and its words are read by 记忆自己长
+# (app/memory/memory_learn.py), in an ordinary topic, a project's or its lead's alike. Only words that say so (T852): everyday ones
+# (先, 不要, 别, 不是, 应该, 改成, 又, 必须) are in nearly every message. 总是, 老是 and 说过 are those of a correction said again.
+CUES = ("以后", "每次", "别再", "不要再", "记住", "再也不要", "从现在起", "一律", "永远", "总是", "老是", "说过", "规则是", "默认",
+        "记一下", "记下来")
+CORRECTION_WORDS = CUES  # The name app/memory/memory_turn.py reads them by.
 OWNER_WORDS = {OWNER: "你说的", LEAD: "它总结的"}
 OWNER_SOURCES = project_memory.OWNERS  # Of a project line: the owner's own words.
 ANSWER_SOURCES = project_memory.ANSWERS  # Of a project line: the owner's answer to a question.
@@ -58,7 +72,17 @@ HELD_KINDS = ("decision", "constraint")  # Of the lead's notes: what the project
 
 
 def enabled(environ=None) -> bool:
-    return (os.environ if environ is None else environ).get(ENV) == "1"
+    """Whether the memory is on: COVEY_MEMORY unset or anything but 0/off/false/no, under either spelling (core/env.py get:
+    a Manager from before the rename starts the Bridge with only the manifest's LARK_BRIDGE_MEMORY; read on every call)."""
+    return env_flag(ENV, True, environ)
+
+
+def learning(environ=None) -> bool:
+    """Whether the memory learns by itself (docs/butler.md 记忆自己长): COVEY_MEMORY_LEARN unset or anything but
+    0/off/false/no (T908 M6, the owner's call: on for every deployment, as the T813 switches are; core/switches.py DEFAULTS),
+    with the memory on (``enabled``). Off: every reader and writer of the memory does what it did before it."""
+    env = os.environ if environ is None else environ
+    return enabled(env) and env_flag(LEARN_ENV, True, env)
 
 
 def by_source(source) -> str:
@@ -93,11 +117,10 @@ def _at(value) -> float:
     return float(epoch_seconds(value) or 0.0)
 
 
-def make(ref, scope, by, text, at=0, redacted=False, pinned=False) -> dict:
+def make(ref, scope, by, text, at=0, pinned=False) -> dict:
     """An item; one of a project also has what ``describe`` says (made here without a row: the owner's words a 长期约定 at the
     owner's level, anybody else's a 待核对参考), and its ``kind``."""
-    item = {"ref": ref, "scope": scope, "by": by, "text": " ".join(str(text or "").split()), "at": _at(at),
-            "redacted": bool(redacted), "pinned": bool(pinned)}
+    item = {"ref": ref, "scope": scope, "by": by, "text": " ".join(str(text or "").split()), "at": _at(at), "pinned": bool(pinned)}
     if scope == PROJECT:
         item.update(asserted_by=by, recorded_by=turn_source.PARTY_BRIDGE if by == OWNER else by, origin={},
                     level=turn_source.LEVEL_OWNER if by == OWNER else turn_source.LEVEL_AGENT, layer=RULE,
@@ -105,14 +128,19 @@ def make(ref, scope, by, text, at=0, redacted=False, pinned=False) -> dict:
     return item
 
 
-def items(*, principles=((), ()), entries=((), ()), project=(), topic=(), project_id="", redacted=False) -> list:
+def items(*, principles=((), ()), entries=((), ()), project=(), topic=(), project_id="", drafts=((), ()),
+          used=None) -> list:
     """The items one turn may read: ``principles`` and ``entries`` are (全局, 工作区) lists as core/principles.py and
     core/knowledge.py for_turn give them (the caller leaves 全局 out of a turn that is not the owner's), ``project`` and ``topic``
-    the live rows of those memories. A redacted line is only for a turn with ``redacted`` on."""
+    the live rows of those memories. ``drafts`` (全局, 工作区): the
+    evening candidates an older release carried ({id, text, at}; none now), 它总结的; ``used``: ref -> when a turn last used it
+    (core/memory_usage.py last_used), each item's ``seen``."""
     found = []
     for scope, rows in zip((GLOBAL, WORKSPACE), principles):
         found += [make(f"principle:{row['id']}", scope, OWNER, row["text"], row.get("at"), pinned=row.get("pinned") is True)
                   for row in rows]
+    for scope, rows in zip((GLOBAL, WORKSPACE), drafts):
+        found += [make(f"candidate:{row['id']}", scope, LEAD, row["text"], row.get("at")) for row in rows]
     for scope, rows in zip((GLOBAL, WORKSPACE), entries):
         for row in rows:
             text = f"{knowledge.KINDS[row['kind']]}：{row['text']}" + (f"（原因：{row['why']}）" if row.get("why") else "")
@@ -120,11 +148,18 @@ def items(*, principles=((), ()), entries=((), ()), project=(), topic=(), projec
     for row in project:
         facts = describe(row)
         item = make(f"project:{project_id}:{row['id']}", PROJECT, OWNER if facts["asserted_by"] == turn_source.PARTY_OWNER else LEAD,
-                    row["text"], row.get("at"), row.get("redacted"))
+                    row["text"], row.get("at"))
         found.append({**item, **facts, "kind": str(row.get("kind") or "")})
     for row in topic:
-        found.append(make(f"topic:{row['id']}", TOPIC, by_source(row.get("source")), row["text"], row.get("at"), row.get("redacted")))
-    return [item for item in found if item["text"] and (redacted or not item["redacted"])]
+        found.append(make(f"topic:{row['id']}", TOPIC, by_source(row.get("source")), row["text"], row.get("at")))
+    for item in found if used else ():
+        item["seen"] = max(item["at"], _at(used.get(item["ref"])))
+    return [item for item in found if item["text"]]
+
+
+def seen(item) -> float:
+    """When ``item`` was last of use: its ``seen`` (``items`` with ``used``), else its own time."""
+    return item.get("seen", item["at"])
 
 
 def number(ref, taken) -> str:
@@ -146,11 +181,12 @@ def line_size(item) -> int:
 
 
 def _order(part=""):
-    """The order items are taken in: pinned first, the owner's words first, the newest first; of the 待核对参考 of a project
-    (``REFERENCE``), the decisions and constraints before the facts and contacts, the newest first within each."""
+    """The order items are taken in: pinned first, the owner's words first, the newest first (``seen``: the later of its
+    time and its last use); of the 待核对参考 of a project (``REFERENCE``), the decisions and constraints before the facts and
+    contacts, the newest first within each."""
     if part == REFERENCE:
-        return lambda item: (item.get("kind") not in HELD_KINDS, -item["at"], item["ref"])
-    return lambda item: (not item.get("pinned"), item["by"] != OWNER, -item["at"], item["ref"])
+        return lambda item: (item.get("kind") not in HELD_KINDS, -seen(item), item["ref"])
+    return lambda item: (not item.get("pinned"), item["by"] != OWNER, -seen(item), item["ref"])
 
 
 def _take(items, limit, order) -> dict:
@@ -169,7 +205,8 @@ def fill(found) -> dict:
     whatever their room, then the owner's words first, the newest first within each; an item that does not fit is left out and a
     smaller one after it may still fit. A project's lines are three choices of their own, one a part up to its ``PART_LIMITS``
     (``parts``: part -> the same four), so one part never takes the room another uses; what the three leave unused goes to the
-    lines they left out, part after part in ``SPARE_ORDER`` (new answers come last: they never push out a rule or a 待核对参考).
+    lines they left out, part after part in ``SPARE_ORDER`` (rules, then the owner's decisions, the 待核对参考 last, and never above ``REFERENCE_CAP``
+    in all: what nobody but the owner noted never takes the room of a decision).
     A line of the history is in none."""
     scopes = {}
     for scope in SCOPES:
@@ -182,7 +219,8 @@ def fill(found) -> dict:
         for part in SPARE_ORDER:
             left, parts[part]["left"] = parts[part]["left"], []
             for item in left:
-                if line_size(item) <= spare:
+                cap = REFERENCE_CAP - parts[part]["used"] if part == REFERENCE else spare
+                if line_size(item) <= min(spare, cap):
                     spare -= line_size(item)
                     parts[part]["used"] += line_size(item)
                     parts[part]["kept"].append(item)
@@ -215,35 +253,18 @@ def select(found) -> tuple[list, int]:
     return kept, sum(len(scopes[scope]["left"]) for scope in SCOPES)
 
 
-def _settled_at(row) -> float:
-    """When ``row`` was retired or superseded (the latest matching entry in ``fixes``), or 0 when still active."""
-    if row.get("valid") not in project_memory.SETTLED:
-        return 0.0
-    times = [_at(fix.get("at")) for fix in (row.get("fixes") or ())
-             if isinstance(fix, dict) and fix.get("what") in ("retire", "supersede")]
-    return max(times) if times else _at(row.get("at"))
-
-
-def project_view(rows, project_id, *, redacted=False, since=None) -> dict:
+def project_view(rows, project_id, *, since=None, used=None) -> dict:
     """A project's memory as every reader takes it (a member topic's turn, the lead's pack, the web page): ``rows`` is every
     entry of it, tombstones too (core/project_memory.py entries). {version (core/project_memory.py version), items (the live
     lines but the style line, as ``items`` makes them), kept, left, parts (``fill``'s of the project), voided, new}. ``since``,
-    when the reader's previous turn began (None: it had none, or reads it whole): ``voided`` the lines deleted or settled
-    (done/superseded) after it, as items, ``new`` the refs of the kept ones written after it. A line from a topic with
-    redaction on is only in a view with ``redacted``."""
+    when the reader's previous turn began (None: it had none, or reads it whole): ``voided`` the lines deleted after it,
+    as items, ``new`` the refs of the kept ones written after it. ``used`` (``items``): when a turn last used each line, so the
+    choice is the one the turn's own memory block makes (app/memory/memory_turn.py) and what both say was left out is the same count."""
     live = [row for row in rows if not row["deleted"] and row["kind"] != "style"]
-    found = items(project=live, project_id=project_id, redacted=redacted)
+    found = items(project=live, project_id=project_id, used=used)
     room = fill(found)[PROJECT]
-    gone = [row for row in rows if row["kind"] != "style" and since is not None and (
-        (row["deleted"] and row["deleted"] > since)
-        or (not row["deleted"] and _settled_at(row) > since)
-    )]
-    voided = items(project=gone, project_id=project_id, redacted=redacted)
+    gone = [row for row in rows if row["deleted"] and row["kind"] != "style" and since is not None and row["deleted"] > since]
+    voided = items(project=gone, project_id=project_id)
     new = {item["ref"] for item in room["kept"] if since is not None and item["at"] > since}
     return {"version": project_memory.version(rows), "items": found, "kept": room["kept"], "left": room["left"],
             "parts": room["parts"], "voided": voided, "new": new}
-
-
-def ids_of(kept) -> list:
-    """What the job record's ``memory_ids`` says of the items a turn carried."""
-    return [{"n": item["n"], "ref": item["ref"], "scope": item["scope"], "by": item["by"]} for item in kept]

@@ -1,4 +1,4 @@
-"""↩️ 回退: dropping a topic's latest Claude Code turn (app/rewind.py, backends/claude/rewind.py).
+"""↩️ 回退: dropping a topic's latest Claude Code turn (app/launch/rewind.py, backends/claude/rewind.py).
 
 Claude Code's side over synthetic session files and a mocked CLI (the flags were verified on 2.1.310,
 2026-11-03): the kept entry, the files a file rewind would change, the argv. The runtime's: resuming at
@@ -26,7 +26,7 @@ from support.fake_lark import FakeCardKit
 from support.world import UnifiedCase
 from support.records import write_topic
 
-from covey.app import rewind as rw
+from covey.app.launch import rewind as rw
 from covey.backends.claude import compaction as claude_compaction
 from covey.backends.claude import rewind as claude_rewind
 from covey.backends.claude.argv import stream_argv
@@ -198,36 +198,6 @@ class TurnTest(unittest.TestCase):
 
 
 class HistoryTest(unittest.TestCase):
-    def test_cut_keeps_the_prefix_byte_for_byte(self):
-        from covey.core.history_storage import cut_history
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'history.jsonl'
-            prefix = b'{"note":"a"}\r\n\xff\n'
-            path.write_bytes(prefix + b'{"role":"user","content":"edit"}\n')
-            cut_history(path, 1, role='user')
-            self.assertEqual(path.read_bytes(), prefix)
-
-    def test_runner_append_waits_for_the_bridge_history_write_lock(self):
-        import sys
-        from covey.core import history_storage
-        from covey.core.locks import shared_file_lock
-        from support import REPO
-        code = ('import sys, fcntl\nfrom pathlib import Path\nfrom covey.core.file_lock import file_lock\n'
-                'try:\n with file_lock(Path(sys.argv[1]), operation=fcntl.LOCK_EX|fcntl.LOCK_NB): pass\n'
-                'except BlockingIOError:\n print("held")\nelse:\n print("free")')
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / 'history.jsonl'
-            lock = shared_file_lock(path)
-            with lock:  # Create the sidecar even for the implementation that never takes it.
-                pass
-            def lock_state(*args):
-                probe = subprocess.run([sys.executable, '-B', '-c', code, str(lock.path)], cwd=REPO,
-                                       capture_output=True, text=True, check=True, timeout=15)
-                self.assertEqual(probe.stdout.strip(), 'held')
-            # Observe the lock while the runner is actually writing; process startup time cannot decide the result.
-            with mock.patch.object(history_storage, 'append_private_text', side_effect=lock_state):
-                append_history(path, 'assistant', 'done')
-
     def test_the_last_round_leaves_the_history_and_comes_back(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "history.jsonl"
@@ -249,7 +219,8 @@ class RewindTests(UnifiedCase):
 
     def setUp(self):
         super().setUp()
-        self.receive("src", "first question")
+        with mock.patch("covey.app.submission.start_at_once", return_value=False):
+            self.receive("src", "first question")
         _, self.source = self.route("src")
         data = read_topic(self.source)
         data.update(harness_id="claude", model="claude-model", effort="high", model_settings_snapshot=True,
@@ -399,39 +370,12 @@ class RewindTests(UnifiedCase):
     def test_a_turn_that_began_the_session_clears_the_pointer_and_undo_brings_it_back(self):
         upsert_job_record(self.ctx.state_dir, "job-1", prompt_session="older")  # Job 2 began this session.
         upsert_job_record(self.ctx.state_dir, "job-2", prompt_uuid=FIRST)
-        settled = self.source.history_path.parent / "handoff" / "settled-r1"
-        settled.parent.mkdir(parents=True, exist_ok=True)
-        settled.write_text("1", encoding="utf-8")
         form, path, _ = self.open()
         self.click(form, cards.CONFIRM, files=False)
         self.assertIsNone(read_session_id(self.source.session_path, self.claude.spec.session_pattern))
         self.assertIsNone(self.marker())
-        self.assertFalse(settled.exists())
         self.click(json.loads(path.read_text()), cards.UNDO)
         self.assertEqual(read_session_id(self.source.session_path, self.claude.spec.session_pattern), SID)
-
-    def test_drop_last_round_skips_trailing_noise_and_recent_rounds_stops_at_session_reset(self):
-        from covey.core.history_storage import drop_last_round, recent_rounds
-
-        hist = self.source.history_path
-        rows = [
-            json.dumps({"role": "user", "content": "旧会话问"}, ensure_ascii=False),
-            json.dumps({"role": "assistant", "content": "旧会话答"}, ensure_ascii=False),
-            json.dumps({"type": "session_reset", "role": "system"}, ensure_ascii=False),
-            json.dumps({"role": "user", "content": "新会话问"}, ensure_ascii=False),
-            json.dumps({"type": "notice", "content": "中间标记"}, ensure_ascii=False),
-            json.dumps({"role": "assistant", "content": "新会话答"}, ensure_ascii=False),
-            "",
-        ]
-        hist.write_text("\n".join(rows) + "\n", encoding="utf-8")
-        recent = recent_rounds(hist, 3)
-        self.assertEqual([r.get("content") for r in recent if r.get("role") in ("user", "assistant")],
-                         ["新会话问", "新会话答"])
-        dropped = drop_last_round(hist)
-        self.assertTrue(any("新会话答" in line for line in dropped))
-        self.assertTrue(any("新会话问" in line for line in dropped))
-        # Boundary must not be crossed.
-        self.assertEqual(drop_last_round(hist), [])
 
     def test_cancel_changes_nothing(self):
         form, path, _ = self.open()
@@ -452,6 +396,28 @@ class RewindTests(UnifiedCase):
         turn = self.claude.rewinds.turn_context(self.source, SimpleNamespace(job_id=3, message_id="job-3"), "other")
         self.assertNotIn("resume_at", turn.options)
         self.assertIsNone(self.marker())
+
+    def test_group_click_puts_operator_by_line_on_done_and_undo_cards(self):
+        from covey.core.groups import save_group
+        from covey.core.spaces import note_group
+        save_group(self.ctx.state_dir, "chat", lambda rec: {**rec, "active": True, "external": False})
+        note_group(self.ctx.state_dir, "chat", names={"ou_member": "张三"})
+        form, path, _ = self.open()
+
+        def click_as(item, kind, **value):
+            event = {"chat_id": "chat", "event_id": "ev-grp-" + kind, "message_id": item["message_id"],
+                     "operator_id": "ou_member", "action_value": {"kind": kind, "token": item["token"], **value}}
+            with mock.patch.object(self.cards, "submit", side_effect=lambda busy, handler, *args: handler(*args) or True), \
+                    FakeCardKit({"data": {}}) as lark:
+                self.cards.dispatch(self.ctx, event)
+            return json.dumps([c.data for c in lark.calls], ensure_ascii=False)
+
+        done_payload = click_as(form, cards.CONFIRM, files=False)
+        self.assertRegex(done_payload, r"张三 · \d\d:\d\d")
+        saved = json.loads(path.read_text())
+        self.assertEqual(saved["done"]["by_id"], "ou_member")
+        undo_payload = click_as(saved, cards.UNDO)
+        self.assertRegex(undo_payload, r"张三 · \d\d:\d\d")
 
 
 class RewindCardTest(unittest.TestCase):

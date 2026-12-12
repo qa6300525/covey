@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import tempfile
 import threading
 import time
@@ -11,11 +10,10 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from covey.app.interaction import Interaction
-from covey.backends.agy.bridge import AntigravityEventAdapter, CONVERSATIONS
+from covey.app.clicks.interaction import Interaction
 from covey.backends.claude.events import ClaudeEventAdapter
 from covey.core import subagents as core_subagents
-from covey.core.jobs import job_key, upsert_job_record
+from covey.core.jobs import upsert_job_record
 
 
 def _make_interaction(state_dir: Path, harness_name: str, topic_id: str, model: str = "test/model"):
@@ -46,6 +44,7 @@ def _make_interaction(state_dir: Path, harness_name: str, topic_id: str, model: 
         tool_trace=None,
         timings={},
         backend_retry={},
+        backend_queue=None,
         activity_monitor=None,
         answer_finalized=False,
         execution_started=False,
@@ -164,119 +163,6 @@ class UnifiedSubagentsTests(unittest.TestCase):
         self.assertEqual(len(turns[1]["tool_calls"]), 1)
         self.assertIn("已完成检查", turns[1]["body"])
 
-    def test_agy_subagent_creates_card_updates_steps_usage_and_completes_from_db(self):
-        topic_id = "topic-agy-1"
-        root_cid = "28d001da-10e7-414d-ab33-191a20b8dc9d"
-        sub_cid = "ed6b39a6-47af-4dbd-87f6-15e2e6bbd6e2"
-
-        # Prepare a minimal agy WAL sqlite db matching agy 1.5.21 step payloads
-        agy_home = self.state / "agy-home"
-        db_dir = agy_home / CONVERSATIONS
-        db_dir.mkdir(parents=True, exist_ok=True)
-        main_db = db_dir / f"{root_cid}.db"
-        con = sqlite3.connect(main_db)
-        con.execute("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)")
-        invoke_payload = (
-            b'invoke_subagent '
-            + json.dumps({
-                "Prompt": "只读审查 covey 后端架构并给出量化证据",
-                "Role": "架构审查员",
-                "TypeName": "research",
-            }, ensure_ascii=False).encode("utf-8")
-            + b' Created the following subagent: '
-            + json.dumps({"conversationId": sub_cid}).encode("utf-8")
-        )
-        msg_payload = (
-            f"[Message] sender={sub_cid} ".encode("utf-8")
-            + json.dumps({"Message": "架构审查完成：发现 3 个核心改进点。"}, ensure_ascii=False).encode("utf-8")
-        )
-        con.execute("INSERT INTO steps VALUES (?, ?, ?)", (15, 132, invoke_payload))
-        con.execute("INSERT INTO steps VALUES (?, ?, ?)", (26, 101, msg_payload))
-        con.commit()
-        con.close()
-
-        inter, ctx, job = _make_interaction(self.state, "agy", topic_id, model="gemini-4-carbon-low")
-        adapter = AntigravityEventAdapter(
-            lambda kind, data: inter.structured_harness_event(ctx, job, kind, data, None),
-            model="gemini-4-carbon-low",
-        )
-        adapter.home = agy_home
-        adapter.conversation = root_cid
-
-        # 1. Root invokes subagent
-        now = time.time()
-        adapter.accept({
-            "event": "step_update",
-            "step_update": {
-                "conversation_id": root_cid,
-                "step_index": 15,
-                "state": "DONE",
-                "step_type": "subagent",
-                "tool_name": "invoke_subagent",
-                "subagent_info": {"subagents": [{"role": "架构审查员", "type_name": "research"}]},
-            },
-        }, now)
-
-        cards, _ = core_subagents.sync_topic_subagents(self.state, topic_id, [])
-        self.assertEqual(len(cards), 1)
-        self.assertEqual(cards[0]["thread_id"], sub_cid)
-        self.assertEqual(cards[0]["name"], "架构审查员")
-        self.assertEqual(cards[0]["status"], "running")
-        self.assertIn("只读审查 covey 后端架构", cards[0]["task"])
-        self.assertEqual(cards[0]["role"], "research")
-
-        # 2. Subagent runs its own tool and model response
-        adapter.accept_subagent({
-            "conversation_id": sub_cid,
-            "step_index": 1,
-            "state": "ACTIVE",
-            "step_type": "tool",
-            "tool_name": "run_command",
-            "tool_info": {"name": "run_command", "parameters": {"CommandLine": "rg -n subagent covey/"}},
-        }, now + 1)
-        adapter.accept_subagent({
-            "conversation_id": sub_cid,
-            "step_index": 1,
-            "state": "DONE",
-            "step_type": "tool",
-            "tool_name": "run_command",
-            "tool_info": {"name": "run_command", "parameters": {"CommandLine": "rg -n subagent covey/"}},
-        }, now + 2)
-        adapter.accept_subagent({
-            "conversation_id": sub_cid,
-            "step_index": 2,
-            "state": "DONE",
-            "step_type": "agent_response",
-            "text_delta": "子代理中间结论",
-            "usage": {"input_tokens": 5000, "output_tokens": 400, "cache_read_tokens": 1000},
-        }, now + 3)
-
-        # 3. Root receives system_message with subagent conclusion
-        adapter.accept({
-            "event": "step_update",
-            "step_update": {
-                "conversation_id": root_cid,
-                "step_index": 26,
-                "state": "DONE",
-                "step_type": "system_message",
-            },
-        }, now + 4)
-
-        cards, turns_map = core_subagents.sync_topic_subagents(self.state, topic_id, [])
-        self.assertEqual(len(cards), 1)
-        c = cards[0]
-        self.assertEqual(c["status"], "completed")
-        self.assertEqual(c["step_count"], 1)
-        self.assertEqual(c["recent_steps"][0]["name"], "bash")
-        self.assertEqual(c["recent_steps"][0]["status"], "done")
-        self.assertEqual(c["tokens"]["input"], 6000)
-        self.assertEqual(c["tokens"]["output"], 400)
-        self.assertEqual(c["tokens"]["cache_read"], 1000)
-        self.assertEqual(c["tokens"]["total"], 6400)
-        self.assertIn("发现 3 个核心改进点", c["conclusion"])
-        self.assertTrue(c["rollout_path"].endswith(f"{sub_cid}.db"))
-        self.assertEqual(len(turns_map.get(sub_cid) or []), 2)
-
     def test_cancelled_turn_marks_active_event_subagents_interrupted(self):
         topic_id = "topic-stop-1"
         inter, ctx, job = _make_interaction(self.state, "claude", topic_id)
@@ -291,7 +177,7 @@ class UnifiedSubagentsTests(unittest.TestCase):
         self.assertEqual(cards[0]["status"], "interrupted")
 
     def test_web_collect_marks_subagents_only_for_non_invited_active_subagents(self):
-        from covey.app.web_collect import Collector
+        from covey.app.web.web_collect import Collector
 
         topic_id = "topic-only-sub-1"
         chat = "oc_owner"
@@ -389,7 +275,7 @@ class UnifiedSubagentsTests(unittest.TestCase):
         bare_job = SimpleNamespace(
             message_id=job.message_id, job_id=job.job_id,
             trace_lock=threading.Lock(), tool_trace=None, timings={},
-            backend_retry={}, activity_monitor=None, answer_finalized=False,
+            backend_retry={}, backend_queue=None, activity_monitor=None, answer_finalized=False,
             execution_started=False, agents={}, cancel_event=threading.Event(),
         )
         # Must not raise AttributeError when ctx or job lacks topic_id
@@ -406,7 +292,7 @@ class UnifiedSubagentsTests(unittest.TestCase):
         inter.structured_harness_event(bare_ctx, bare_job, "trace_finished", {}, None)
 
     def test_orphan_subagents_reconciled_on_startup_and_idle_topic_without_harming_live_or_grace(self):
-        from covey.app.web_collect import Collector
+        from covey.app.web.web_collect import Collector
         from covey.core.jobs import upsert_job_record
 
         now = int(time.time())

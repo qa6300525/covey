@@ -1,7 +1,8 @@
 import { BadRequestException, Inject, Injectable } from '@nestjs/common';
-import { DRIZZLE_DATABASE, type PostgresJsDatabase } from '@lark-apaas/fullstack-nestjs-core';
 import { randomBytes } from 'crypto';
 import { sql } from 'drizzle-orm';
+import type { Executes } from './workbench.guard';
+import { WB_DB } from './workbench.tokens';
 import { asRows, nodeName, num, obj, str } from './workbench.util';
 
 /**
@@ -87,7 +88,7 @@ export class WorkbenchExecService {
   private readonly nodeWaiters = new Map<string, Set<() => void>>();
   private readonly callWaiters = new Map<string, Set<() => void>>();
 
-  constructor(@Inject(DRIZZLE_DATABASE) private readonly db: PostgresJsDatabase) {}
+  constructor(@Inject(WB_DB) private readonly db: Executes) {}
 
   private notify(map: Map<string, Set<() => void>>, key: string): void {
     const set = map.get(key);

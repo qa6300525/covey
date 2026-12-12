@@ -18,11 +18,44 @@ import type { CouncilEntry, CouncilMessage, CouncilParticipant, CouncilView } fr
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { newOpId } from '@client/src/hooks/use-workbench';
 import { Md } from './Md';
-import { fmtDur } from './lib';
-import { ConfirmButton } from './ui';
-import { sendAndWait } from './sendOp';
+import { fmtDur } from './format';
+import { useSendAndWait } from './sendOp';
 import { ANGLE_LABEL } from './CouncilPicker';
 import './council.css';
+
+const ConfirmButton: React.FC<{
+  className?: string;
+  confirm: string;
+  onConfirm: () => void;
+  disabled?: boolean;
+  title?: string;
+  children: React.ReactNode;
+}> = ({ className, confirm, onConfirm, disabled, title, children }) => {
+  const [armed, setArmed] = useState(false);
+  useEffect(() => {
+    if (!armed) return;
+    const t = window.setTimeout(() => setArmed(false), 4000);
+    return () => window.clearTimeout(t);
+  }, [armed]);
+  return (
+    <button
+      type="button"
+      className={className}
+      disabled={disabled}
+      title={title}
+      onClick={() => {
+        if (armed) {
+          setArmed(false);
+          onConfirm();
+        } else {
+          setArmed(true);
+        }
+      }}
+    >
+      {armed ? confirm : children}
+    </button>
+  );
+};
 
 const isLive = (c: CouncilView): boolean =>
   c.status === 'running' || c.status === 'awaiting_owner' || c.status === 'synthesizing';
@@ -135,6 +168,8 @@ export const CouncilCard: React.FC<{
     setOpen(!open);
   };
 
+  const sendAndWait = useSendAndWait();
+
   const onStop = async (): Promise<void> => {
     setStopping(true);
     await sendAndWait(
@@ -164,12 +199,12 @@ export const CouncilCard: React.FC<{
       text: clean,
       ...(targetKeys.length ? { target_keys: targetKeys } : {}),
     };
-    const ok = await sendAndWait(
+    const res = await sendAndWait(
       { op_id: newOpId(), kind: 'council_say', topic_key: topicKey, payload },
       '已发出讨论室插话',
     );
     setSendingSay(false);
-    if (ok) {
+    if (res === 'done') {
       setSayText('');
       setTargetKeys([]);
     }
@@ -183,12 +218,12 @@ export const CouncilCard: React.FC<{
       council_id: council.id,
       ...(note ? { text: note } : {}),
     };
-    const ok = await sendAndWait(
+    const res = await sendAndWait(
       { op_id: newOpId(), kind: 'council_decide', topic_key: topicKey, payload },
       '已请主模型汇总决断',
     );
     setDeciding(false);
-    if (ok && note) {
+    if (res === 'done' && note) {
       setSayText('');
     }
   };

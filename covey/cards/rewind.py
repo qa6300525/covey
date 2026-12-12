@@ -1,11 +1,11 @@
-"""The ↩️ 回退 button and card (app/rewind.py keeps the card's record and takes its clicks)."""
+"""The ↩️ 回退 button and card (app/launch/rewind.py keeps the card's record and takes its clicks)."""
 from __future__ import annotations
 
 from pathlib import Path
 
 from covey.cards.elements import (callback, callback_button, md, note, panel_header, row, styled_panel,
                                            topic_button)
-from covey.core.text import safe_text
+from covey.core.text import literal, safe_text
 
 OPEN = "bridge_rewind_open"
 CONFIRM = "bridge_rewind_confirm"  # Its value's "files": the turn's files go back too.
@@ -14,11 +14,11 @@ UNDO = "bridge_rewind_undo"
 KINDS = frozenset({OPEN, CONFIRM, CANCEL, UNDO})
 WHAT = "回退后，下一条消息接在上一轮后面：这一轮的提问和回答 Claude 不会再看到，话题记录里也去掉。"
 # A turn that began its session has no turn before it there: the next message starts a new session, which
-# reads the topic's history without this turn (app/rewind.py clears the session pointer).
+# reads the topic's history without this turn (app/launch/rewind.py clears the session pointer).
 WHAT_FRESH = "这一轮是当前会话的第一轮：回退后，下一条消息开新会话，这一轮的提问和回答从话题记录里去掉。"
 FILES_NOTE = ("只包括 Claude 用编辑工具改的文件；命令改的文件和 git 提交不会动。原目录运行时，"
               "别的话题之后对这些文件的改动也会一起改回。")
-NO_CHECKPOINT = "这一轮没有文件快照（回退功能上线前运行的），只能回退对话；它改过的文件要手动处理。"
+NO_CHECKPOINT = "本轮没有文件快照，仅支持回退对话，文件改动需手动还原。"
 NO_CHANGES = "这一轮没有用编辑工具改文件，文件不用动。"
 UNDO_NOTE = "发下一条消息之前，可以撤销这次回退。"
 
@@ -82,7 +82,7 @@ def rewind_card(form):
     return styled_panel(panel_header("rewind", "回退一步", subtitle(form)), elements, "回退一步 · 去掉最新一轮")
 
 
-def done_card(form):
+def done_card(form, by=""):
     """The card once the turn is gone: what went, the files, and 撤销回退 while the conversation alone went."""
     done = form["done"]
     elements = [md(f"已去掉这一轮：{safe_text(form.get('user_text') or '（没有文字）', 120, markdown=True)}\n"
@@ -94,6 +94,8 @@ def done_card(form):
         # on one line with what a file rewind would have done read as done.
         elements += [note("这些文件没有改回，仍是这一轮改过的样子："),
                      md(file_lines(form["point"], form.get("workdir") or "", actions=False), size="notation")]
+    if by:
+        elements.append(note(literal(by)))
     if form.get("notice"):
         elements.append(md(form["notice"]))
     if not done.get("files"):

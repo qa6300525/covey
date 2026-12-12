@@ -4,12 +4,14 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from support.git import commit_all, init_git_repo
+from covey.core import diff
 from covey.core.diff import (
     DiffLimits,
     append_diff_summary_note,
@@ -203,6 +205,31 @@ class BridgeDiffTest(unittest.TestCase):
             result = finalize_job_diff(snapshot, root / ".state", make_job())
 
             self.assertEqual(result.files, [])
+
+    def test_a_stop_leaves_out_the_repositories_not_reached_yet(self) -> None:
+        # Each repository's snapshot is git over the network disk: a turn stopped during them (its backend never starts,
+        # app/turns/worker.py) does not wait for the rest.
+        with tempfile.TemporaryDirectory() as tmp:
+            roots = [Path(tmp) / name for name in ("work", "one", "two")]
+            for root in roots:
+                root.mkdir()
+                init_git_repo(root)
+                (root / "a.txt").write_text("a\n", encoding="utf-8")
+                commit_all(root)
+            repos = [("one", roots[1]), ("two", roots[2])]
+            stop = threading.Event()
+            self.assertEqual([part.label for part in capture_job_diff_snapshot(roots[0], repos=repos, stop=stop).others],
+                             ["one", "two"])
+            real, reached = diff._capture, []
+
+            def capture(workdir, limits=None):
+                reached.append(Path(workdir).name)
+                if Path(workdir).name == "one":
+                    stop.set()  # The stop clicked while this one is taken.
+                return real(workdir, limits)
+            with mock.patch.object(diff, "_capture", capture):
+                snapshot = capture_job_diff_snapshot(roots[0], repos=repos, stop=stop)
+            self.assertEqual((reached, [part.label for part in snapshot.others]), (["work", "one"], ["one"]))
 
 
 class MissingCommitsTest(unittest.TestCase):

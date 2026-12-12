@@ -1,0 +1,77 @@
+/* 编辑器（tiptap / ProseMirror）的基础样式，原样抄自 @tiptap/core 的 src/style.ts（web/scripts/wrap-legacy-layer.test.mjs 核对两边一致）。
+   tiptap 默认在建编辑器时往 <head> 里插一段没进层的 <style>，没进层的样式压过所有层，会盖掉旧样式表里给编辑器写的
+   折行、空白规则（.cv .ws-pm、.cv .cp-rich）。所以三个编辑器都关了 injectCSS，改由这里放进 base 层：
+   旧样式表和新写的各层照旧压过它，和以前靠选择器更长压过它的结果一样。 */
+@layer base {
+  .ProseMirror {
+    position: relative;
+  }
+
+  .ProseMirror {
+    word-wrap: break-word;
+    white-space: pre-wrap;
+    white-space: break-spaces;
+    -webkit-font-variant-ligatures: none;
+    font-variant-ligatures: none;
+    font-feature-settings: "liga" 0; /* the above doesn't seem to work in Edge */
+  }
+
+  .ProseMirror [contenteditable="false"] {
+    white-space: normal;
+  }
+
+  .ProseMirror [contenteditable="false"] [contenteditable="true"] {
+    white-space: pre-wrap;
+  }
+
+  .ProseMirror pre {
+    white-space: pre-wrap;
+  }
+
+  img.ProseMirror-separator {
+    display: inline !important;
+    border: none !important;
+    margin: 0 !important;
+    width: 0 !important;
+    height: 0 !important;
+  }
+
+  .ProseMirror-gapcursor {
+    display: none;
+    pointer-events: none;
+    position: absolute;
+    margin: 0;
+  }
+
+  .ProseMirror-gapcursor:after {
+    content: "";
+    display: block;
+    position: absolute;
+    top: -2px;
+    width: 20px;
+    border-top: 1px solid black;
+    animation: ProseMirror-cursor-blink 1.1s steps(2, start) infinite;
+  }
+
+  @keyframes ProseMirror-cursor-blink {
+    to {
+      visibility: hidden;
+    }
+  }
+
+  .ProseMirror-hideselection *::selection {
+    background: transparent;
+  }
+
+  .ProseMirror-hideselection *::-moz-selection {
+    background: transparent;
+  }
+
+  .ProseMirror-hideselection * {
+    caret-color: transparent;
+  }
+
+  .ProseMirror-focused .ProseMirror-gapcursor {
+    display: block;
+  }
+}

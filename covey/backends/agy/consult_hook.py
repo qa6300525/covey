@@ -1,10 +1,10 @@
 """agy's PreToolUse command for a 协作 ask's turn (core/harness.py CONSULT): only agy's built-in tools that read and search
 (``READ``) run; every other call, an MCP server's included, is refused with ``REASON``.
 
-backends/agy/bridge.py ``Homes`` writes the consult's scratch home's ``~/.gemini/config/hooks.json`` with this file as
+backends/agy/home.py ``Homes`` writes the consult's scratch home's ``~/.gemini/config/hooks.json`` with this file as
 its one hook (``HOOK_NAME``): the home holds none of the owner's MCP servers, hooks, rules or plugins (core/agy_home.py
 ScratchHome), the turn runs without --dangerously-skip-permissions (a step that asks is skipped) and with the deny rules
-of a turn held to reading (backends/agy/bridge.py READ_ONLY_SETTINGS); this hook is the allow list on top, as Claude Code's
+of a turn held to reading (backends/agy/home.py READ_ONLY_SETTINGS); this hook is the allow list on top, as Claude Code's
 ``--tools Read,Grep,Glob`` is. agy runs it before each tool call, the call on stdin as JSON (``toolCall.name``) and reads
 one JSON object back: ``PASS`` lets the turn's own permissions decide, ``{"decision": "deny", "reason": ...}`` refuses
 the call (its reason reaches the model as the tool's error). Seen on agy 1.5.21 (12-02): read_file ran inside and outside

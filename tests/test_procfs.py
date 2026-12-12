@@ -46,6 +46,33 @@ class StatTests(unittest.TestCase):
         self.assertEqual(procfs.boot_id(), Path("/proc/sys/kernel/random/boot_id").read_text().strip())
         self.assertEqual(process_identity(os.getpid())["boot_id"], procfs.boot_id())
 
+    def test_proc_info_and_process_alive(self):
+        from types import SimpleNamespace
+        from unittest import mock
+        from covey.core import device_shim
+
+        pid = os.getpid()
+        info = procfs.proc_info(pid)
+        self.assertIsNotNone(info)
+        self.assertEqual(info, device_shim.proc_info(pid))
+        self.assertTrue(procfs.process_alive(pid))
+        self.assertTrue(procfs.process_alive(pid, info[2]))
+        self.assertFalse(procfs.process_alive(pid, "not-this-start"))
+        for bad in (0, -1, True, False, "123", None):
+            self.assertFalse(procfs.process_alive(bad))
+        child = subprocess.Popen([sys.executable, "-c", "pass"])
+        child.wait()
+        self.assertIsNone(procfs.proc_info(child.pid))
+        self.assertFalse(procfs.process_alive(child.pid))
+        # Non-/proc platform fallback via ps.
+        ps_out = SimpleNamespace(stdout=b"S 42 Mon Jan 1 00:00:00 2026\n")
+        with mock.patch.object(procfs, "stat", return_value=None), \
+                mock.patch("covey.core.procfs.os.path.isdir", return_value=False), \
+                mock.patch("covey.core.procfs.subprocess.run", return_value=ps_out):
+            self.assertEqual(procfs.proc_info(1234), ("S", 42, "Mon Jan 1 00:00:00 2026"))
+            self.assertTrue(procfs.process_alive(1234, "Mon Jan 1 00:00:00 2026"))
+            self.assertFalse(procfs.process_alive(1234, "Tue Jan 2 00:00:00 2026"))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,0 +1,9 @@
+name = "CoveyFormal"
+defaultTargets = ["CoveyFormal", "export"]
+
+[[lean_lib]]
+name = "CoveyFormal"
+
+[[lean_exe]]
+name = "export"
+root = "Export"

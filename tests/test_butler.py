@@ -1,7 +1,8 @@
-"""The butler's session (app/butler.py, docs/butler.md): which messages it takes, where its replies
+"""The butler's session (app/butler/butler.py, docs/butler.md): which messages it takes, where its replies
 go, supplements while it runs, its turn's message and tools, and compaction between its turns."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import signal
@@ -18,22 +19,24 @@ from unittest import mock
 from support.world import UnifiedCase
 from support.butler import switch_on
 from covey.core import env as cenv
-from covey.app import compact_runner, detached, idle_compaction, runner_spawn
-from covey.app import butler as session
+from covey.app import butler_harness
+from covey.app.turns import detached, runner_spawn
+from covey.app.butler import compact_runner, idle_compaction
+from covey.app.butler import butler as session
 from covey.backends.claude.compaction import command as compaction_command
 from covey.backends.claude.argv import stream_argv, turn_env
-from covey.core import butler, butler_settings, principles
+from covey.core import butler, butler_settings, inbound_ledger, principles
 from covey.core.harness import HarnessCapabilities
-from covey.core.checkpoint import CHECKPOINT_RULES, DELIVERY_RULE, IMAGES_RULE, STEPS_RULE, checkpoint_rules
+from covey.core.checkpoint import DELIVERY_RULE, IMAGES_RULE, STEPS_RULE, checkpoint_rules
 from covey.core.harness import RunResult
 from covey.core.jobs import job_key, job_path, read_job_record, upsert_job_record
 from covey.core.process import JobCancelled, process_identity
 from covey.core.session_state import capture_session_state, compare_and_set_session
 from covey.core.steer import SteerRefused
 from covey.core.topic_seen import SEEN_FILE
-from covey.core.topics import remember_topic_message, topic_number
+from covey.core.topics import remember_topic_message, route_message, topic_number
 from covey.core.state import write_json
-from covey.app.pins import NOTICES_KEPT, panel_message, record_path, remember_notice
+from covey.app.panels.pins import NOTICES_KEPT, panel_message, record_path, remember_notice
 from covey.core.workspaces import add_workspace
 from covey.feishu import message_request
 
@@ -79,8 +82,9 @@ class ButlerUnifiedCase(UnifiedCase):
         enrich_incoming_event adds: attachments, the quoted message)."""
         event = self.event(mid, content, root, **fields)
         with mock.patch('covey.app.app.enrich_incoming_event') as enrich:
-            enrich.return_value = SimpleNamespace(text=content if model_text is None else model_text,
-                                                  display_text=content, event=event)
+            # The event it was given, as enrich_incoming_event's (routing has named the quote parent_id by then).
+            enrich.side_effect = lambda given, *args, **kwargs: SimpleNamespace(
+                text=content if model_text is None else model_text, display_text=content, event=given)
             self.app.handle_event(event, self.ctx)
 
     def butler_jobs(self):
@@ -95,6 +99,11 @@ class ButlerUnifiedCase(UnifiedCase):
 
     def settings(self, **changes):
         butler_settings.update(self.state, **changes)
+
+    @staticmethod
+    def butler_on(on):
+        """The butler on or off (COVEY_BUTLER), within setUp's switch_on."""
+        os.environ[butler.ENV] = '1' if on else '0'
 
     def topic(self):
         return json.loads((self.state / 'topics' / BUTLER / 'topic.json').read_text())
@@ -124,9 +133,9 @@ class RoutingTest(ButlerUnifiedCase):
         self.assertIsNone(self.app.topics.target(self.state, BUTLER, CHAT))
 
     def open_topic(self, mid='om_t'):
-        self.settings(enabled=False)
+        self.butler_on(False)
         self.send(mid)
-        self.settings(enabled=True)
+        self.butler_on(True)
         return self.record(mid)['topic_id']
 
     def test_a_reply_in_a_topic_goes_to_that_topic(self):
@@ -142,6 +151,18 @@ class RoutingTest(ButlerUnifiedCase):
         self.send('om_2', parent_id='om_topic_card')
         self.assertEqual(self.record('om_2')['topic_id'], topic)
 
+    def test_a_quote_named_reply_to_reaches_the_topic_its_card_was_routed_to(self):
+        # W0-3 (Neon B-P0-1): lark-cli and the WS intake name the quoted message reply_to and leave parent_id empty, and the
+        # routes read parent_id alone: quoting the butler's hand-on card (in the owner's message's thread) stayed the butler's.
+        topic = self.open_topic()
+        self.send('om_1')
+        self.done(self.job_of('om_1'))
+        route_message(self.state, CHAT, 'om_card', topic)
+        self.send('om_2', root='om_1', reply_to='om_card', parent_id=None)
+        self.assertEqual(self.record('om_2')['topic_id'], topic)
+        self.send('om_3', root='om_1', parent_id='om_card')  # Named parent_id: the same, as before.
+        self.assertEqual(self.record('om_3')['topic_id'], topic)
+
     def test_a_reply_to_the_butlers_message_stays_with_it(self):
         self.send('om_1')
         self.done(self.job_of('om_1'))
@@ -149,9 +170,34 @@ class RoutingTest(ButlerUnifiedCase):
         self.assertEqual(self.job_of('om_2').topic_id, BUTLER)
         self.assertEqual(self.job_of('om_2').reply_to_message_id, 'om_2')
 
-    def test_a_reply_to_a_message_no_topic_knows_opens_a_topic_as_ever(self):
-        self.send('om_2', root='om_old', parent_id='om_old')
-        self.assertNotEqual(self.record('om_2')['topic_id'], BUTLER)
+    def test_a_top_level_quote_of_an_unclaimed_message_goes_to_the_butler_while_an_unknown_thread_opens_a_topic(self):
+        from covey.core.topics import message_topic
+
+        seen = []
+        event = self.event('om_2', '处理这条转发', root='om_old', parent_id='om_old')
+        with mock.patch('covey.app.app.enrich_incoming_event') as enrich:
+            def capture(given, *args, **kwargs):
+                seen.append(given)
+                return SimpleNamespace(text='[引用合并转发]\n处理这条转发', display_text='处理这条转发', event=given)
+            enrich.side_effect = capture
+            self.app.handle_event(event, self.ctx)
+        self.assertEqual(self.job_of('om_2').topic_id, BUTLER)
+        self.assertEqual(self.job_of('om_2').reply_to_message_id, 'om_2')
+        self.assertEqual(seen[0]['parent_id'], 'om_old')
+        # The unclaimed quoted message itself is not aliased into the butler's topic.
+        self.assertEqual(message_topic(self.state, CHAT, 'om_old'), '')
+        self.done(self.job_of('om_2'))
+        # A legacy alias-less topic on disk is still not hijacked by the butler.
+        legacy_topic = self.open_topic('om_legacy')
+        (self.state / 'topics' / 'aliases' / f'{legacy_topic}.json').unlink(missing_ok=True)
+        self.assertEqual(message_topic(self.state, CHAT, 'om_legacy'), '')
+        self.send('om_legacy_quote', '继续这个老话题', root='om_legacy', parent_id='om_legacy')
+        self.assertEqual(self.record('om_legacy_quote')['topic_id'], legacy_topic)
+        # A reply inside an unknown thread opens its own topic and starts at once.
+        self.send('om_thr_reply', '线程内消息', root='om_thr', parent_id='om_thr', thread_id='omt_unknown')
+        rec = self.record('om_thr_reply')
+        self.assertNotEqual(rec['topic_id'], BUTLER)
+        self.assertNotEqual(rec['status'], 'waiting_workspace')
 
     def test_a_reply_to_the_pinned_overview_or_a_digest_goes_to_the_butler(self):
         # No topic sent them (the Bridge's own cards): a reply to one is not a new topic on it (docs/ui.md 5.3).
@@ -162,17 +208,28 @@ class RoutingTest(ButlerUnifiedCase):
             self.assertEqual(self.job_of('om_r' + parent).topic_id, BUTLER, parent)
             self.done(self.job_of('om_r' + parent))
 
+    def test_a_quote_named_reply_to_of_the_pinned_overview_stays_with_the_butler(self):
+        # WAVE12 RT-7 ① (W1-B regression, W0-3 normalises it upstream: feishu/events.py with_parent in app/clicks/card_routing.py):
+        # the WS intake's event names the quoted panel card reply_to with parent_id None; app/butler/butler.py app_for reads
+        # parent_id, so pins.panel_message sees the card and the message stays the butler's, not a new topic on it.
+        write_json(record_path(self.state, CHAT, 'pinned-overview.json'), {'chat_id': CHAT, 'message_id': 'om_board'})
+        self.send('om_rb', root='om_mine', reply_to='om_board', parent_id=None)
+        self.assertEqual(self.job_of('om_rb').topic_id, BUTLER)
+
     def test_a_reply_to_an_alert_at_the_top_level_goes_to_the_butler(self):
         """2026-11-21 T622: a reply to a disk alert at the top level of the private chat opened a topic on the alert, whose task
         waited 21 minutes for 开始 on its launch card in the alert's thread. An alert the Bridge sent at the top level is one of
-        its own cards, as 手上的事 is (app/pins.py remember_notice): a reply to it is the butler's, which starts on it as its
+        its own cards, as 手上的事 is (app/panels/pins.py remember_notice): a reply to it is the butler's, which starts on it as its
         settings say; a message no one kept is a topic's as ever."""
         self.assertTrue(remember_notice(self.state, CHAT, 'om_alert'))
-        self.send('om_ra', root='om_alert', parent_id='om_alert')
+        self.send('om_ra', root='om_alert', parent_id='om_alert', thread_id='omt_alert')
         self.assertEqual(self.job_of('om_ra').topic_id, BUTLER)
         self.done(self.job_of('om_ra'))
-        self.send('om_rb', root='om_other_alert', parent_id='om_other_alert')
+        self.send('om_rb', root='om_other_alert', parent_id='om_other_alert', thread_id='omt_other')
         self.assertNotEqual(self.record('om_rb')['topic_id'], BUTLER)
+        self.send('om_rc', root='om_other_top', parent_id='om_other_top')
+        self.assertEqual(self.job_of('om_rc').topic_id, BUTLER)
+        self.done(self.job_of('om_rc'))
         # The record keeps the newest NOTICES_KEPT; ids that are no message are not kept.
         for n in range(NOTICES_KEPT):
             remember_notice(self.state, CHAT, f'om_n{n}')
@@ -192,18 +249,33 @@ class RoutingTest(ButlerUnifiedCase):
         self.assertIsNone(self.app.butler.app_for(self.ctx, self.event('om_x'), False))
 
     def test_settings_off_opens_a_topic_as_ever(self):
-        self.settings(enabled=False)
+        self.butler_on(False)
         self.send('om_1')
         self.assertNotEqual(self.record('om_1')['topic_id'], BUTLER)
         self.assertFalse((self.state / 'topics' / BUTLER).exists())
 
     def test_claude_code_unavailable_opens_a_topic_as_ever(self):
+        self.app.runtime.access.remember_owner_chat(CHAT)
         self.app.apps['claude'].harness.startup_failure = (time.monotonic(), 'down')
         self.assertIsNone(self.app.butler.app_for(self.ctx, self.event('om_1'), True))
+        self.assertTrue(any('butler skipped' in line and 'reason=harness_unavailable' in line for line in self.logs))
+
+    def test_app_for_logs_when_skipping_for_unknown_quote_or_missing_harness(self):
+        self.send('om_seed')
+        self.assertIsNone(self.app.butler.app_for(
+            self.ctx, {**self.event('om_q'), 'parent_id': 'om_unknown', 'thread_id': 'omt_unknown'}, True))
+        self.assertTrue(any('butler skipped' in line and 'reason=unknown_quote' in line and 'om_unknown' in line
+                            for line in self.logs))
+        self.settings(harness='missing')
+        self.assertIsNone(self.app.butler.app_for(self.ctx, self.event('om_m'), True))
+        self.assertTrue(any('butler skipped' in line and 'reason=harness_missing' in line and 'harness=missing' in line
+                            for line in self.logs))
 
     def test_the_topic_follows_the_settings(self):
         self.send('om_1')
-        self.assertEqual((self.topic()['model'], self.topic()['effort']), ('', ''))
+        # Omitted model/effort in main-thread.json resolve to Claude's catalog-validated default, not ('', '').
+        self.assertEqual((self.topic()['model'], self.topic()['effort']), ('claude-model', 'xhigh'))
+        self.assertEqual((self.job_of('om_1').model, self.job_of('om_1').effort), ('claude-model', 'xhigh'))
         self.done(self.job_of('om_1'))
         self.settings(model='claude-opus-5-5', effort='high')
         self.send('om_2')
@@ -212,12 +284,12 @@ class RoutingTest(ButlerUnifiedCase):
         self.assertEqual(self.topic()['binding_revision'], 1)
 
     def test_a_budget_without_a_model_runs_on_claude_codes_default_model(self):
-        """ACCEPT-325 问题 1: 私聊默认's 思考预算 with 模型 默认 goes into the topic.json, and the turn runs with it."""
+        """ACCEPT-325 问题 1: explicit budget with omitted model keeps the budget and resolves Claude's default model."""
         self.settings(effort='max')
         self.send('om_1')
-        self.assertEqual((self.topic()['model'], self.topic()['effort']), ('', 'max'))
+        self.assertEqual((self.topic()['model'], self.topic()['effort']), ('claude-model', 'max'))
         job = self.job_of('om_1')
-        self.assertEqual((job.model, job.effort), ('', 'max'))
+        self.assertEqual((job.model, job.effort), ('claude-model', 'max'))
 
     def another_workspace(self):
         other = self.root / 'other'
@@ -226,19 +298,21 @@ class RoutingTest(ButlerUnifiedCase):
         self.settings(workspace='other')
         return other
 
-    def test_another_workspace_waits_until_nothing_runs_and_starts_a_new_session(self):
+    def test_another_workspace_in_the_settings_never_moves_a_butler_that_runs(self):
+        """主目录启动 (docs/configuration.md 主目录与常用路径): no card sets the butler's workspace any more, and a butler that
+        has run keeps its directory and its session whatever an older release saved; a new one starts there."""
         self.send('om_1')
+        first = (self.topic()['workspace_name'], self.topic()['workdir'])
         pointer = self.state / 'topics' / BUTLER / self.app.apps['claude'].spec.session_filename
         pointer.write_text('11111111-1111-4111-8111-111111111111\n')
         other = self.another_workspace()
-        self.app.butler.keep_topic(self.ctx, self.app.apps['claude'], CHAT)
-        self.assertNotEqual(self.topic()['workdir'], str(other.resolve()))  # A job is here.
         self.done(self.job_of('om_1'))
         self.send('om_2')
-        self.assertEqual((self.topic()['workspace_name'], self.topic()['workdir']), ('other', str(other.resolve())))
-        self.assertEqual(self.topic()['binding_revision'], 2)
-        self.assertEqual(self.job_of('om_2').binding_revision, 2)
-        self.assertIsNone(self.app.apps['claude'].sessions.read_session_id(pointer))
+        self.assertEqual((self.topic()['workspace_name'], self.topic()['workdir']), first)
+        self.assertEqual(self.topic()['binding_revision'], 1)
+        self.assertEqual(self.app.apps['claude'].sessions.read_session_id(pointer), '11111111-1111-4111-8111-111111111111')
+        self.assertEqual(butler_harness.workspace_of(self.state, self.ctx.default_workdir, butler_settings.load(self.state)),
+                         ('other', str(other.resolve())))  # Where a butler that never ran would start.
 
     def test_another_harness_waits_until_nothing_runs_and_starts_a_new_session(self):
         """T614: the butler's Harness is a setting. A turn under way keeps the one it has; once nothing runs the topic
@@ -270,23 +344,14 @@ class RoutingTest(ButlerUnifiedCase):
             self.assertIsNone(self.app.butler.app_for(self.ctx, self.event('om_1'), True))
         self.assertIs(self.app.butler.app_for(self.ctx, self.event('om_1'), True), self.app.apps['codex'])
 
-    def test_its_redaction_setting_reaches_its_topic_and_the_relay_from_the_next_turn(self):
-        """T444 (the owner, 2026-11-08): 私聊默认 has 脱敏 as a topic's launch card does. The setting goes into the butler's
-         topic.json, which the term relay reads at each turn (backends/claude/redaction.py wanted); off, the key
-        is gone, as 换配置 leaves a topic's (app/binding.py set_redaction)."""
-        from covey.backends.claude import redaction as relay
-        turn = SimpleNamespace(state_dir=self.state, topic_id=BUTLER)
+    def test_an_old_redaction_flag_in_its_topic_json_is_left_alone(self):
+        """敏感词脱敏 is retired (T947): the butler's topic.json is no longer written with or without ``redaction``; a file
+        that still has it keeps it as it is (not read by anything)."""
         self.send('om_1')
         self.assertNotIn('redaction', self.topic())
-        self.assertFalse(relay.wanted(turn))
-        self.settings(redaction=True)
+        write_json(self.state / 'topics' / BUTLER / 'topic.json', {**self.topic(), 'redaction': True})
         self.app.butler.keep_topic(self.ctx, self.app.apps['claude'], CHAT)
         self.assertIs(self.topic()['redaction'], True)
-        self.assertTrue(relay.wanted(turn))
-        self.settings(redaction=False)
-        self.app.butler.keep_topic(self.ctx, self.app.apps['claude'], CHAT)
-        self.assertNotIn('redaction', self.topic())
-        self.assertFalse(relay.wanted(turn))
 
     def test_the_overview_does_not_list_it(self):
         self.send('om_1')
@@ -373,12 +438,12 @@ class ReplyPlaceTest(ButlerUnifiedCase):
     def test_a_task_runner_builds_the_same(self):
         self.send('om_1')
         message_request.configure_top_level(None)
-        self.bridge()  # build_context, as app/runner.py does.
+        self.bridge()  # build_context, as app/turns/runner.py does.
         self.assertIn('--reply-in-thread', self.argv('om_1'))
 
 
 class SwitchOffTest(ButlerUnifiedCase):
-    switch = ''
+    switch = '0'
 
     def test_a_top_level_message_opens_a_topic_and_replies_are_in_threads(self):
         self.send('om_1')
@@ -396,13 +461,12 @@ class SwitchOffTest(ButlerUnifiedCase):
 
 
 class PrivateModeTest(ButlerUnifiedCase):
-    """The private chat mode (docs/butler.md 私聊模式) with the switch allowing the butler, not saying 1."""
+    """The butler with the switch allowing it, not saying 1, and the switch turned off (COVEY_BUTLER=0)."""
     switch = ''
 
     def setUp(self):
         super().setUp()
         self.addCleanup(butler.configure_state, butler.configure_state(self.state))
-        self.settings(enabled=True)  # 管家.
 
     def argv(self, reply_to):
         return message_request.message_argv('p', chat_id=CHAT, reply_to=reply_to, flag='--text', value='x', key='k')
@@ -412,11 +476,11 @@ class PrivateModeTest(ButlerUnifiedCase):
         self.assertEqual(self.job_of('om_1').topic_id, BUTLER)
         self.assertIn('--reply-in-thread', self.argv('om_1'))  # The butler's card in the message's thread.
 
-    def test_in_the_mode_topics_a_quote_of_a_butler_card_opens_its_own_topic(self):
+    def test_with_the_butler_off_a_quote_of_a_butler_card_opens_its_own_topic(self):
         self.send('om_1')
         self.done(self.job_of('om_1'))
         remember_topic_message(self.state, BUTLER, CHAT, 'om_card')
-        self.settings(enabled=False)
+        self.butler_on(False)
         self.send('om_2', root='om_1', parent_id='om_card')
         record = self.record('om_2')
         self.assertNotEqual(record['topic_id'], BUTLER)
@@ -429,22 +493,9 @@ class PrivateModeTest(ButlerUnifiedCase):
         self.assertIn('--reply-in-thread', self.argv('om_2'))
         self.send('om_t', root='om_2')  # In that topic's thread: that topic's.
         self.assertEqual(self.record('om_t')['topic_id'], record['topic_id'])
-        self.settings(enabled=True)  # Back: the same quote is the butler's again.
+        self.butler_on(True)  # Back: the same quote is the butler's again.
         self.send('om_3', root='om_1', parent_id='om_card')
         self.assertEqual(self.job_of('om_3').topic_id, BUTLER)
-
-    def test_the_start_settles_the_mode_once_and_not_when_ruled_out(self):
-        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        ctx = SimpleNamespace(state_dir=state)
-        with mock.patch.dict(os.environ, {butler.ENV: '0'}):
-            session.Butler.settle(ctx, self.logs.append)
-        self.assertFalse((state / butler_settings.FILE).exists())
-        session.Butler.settle(ctx, self.logs.append)
-        session.Butler.settle(ctx, self.logs.append)
-        self.assertEqual([line for line in self.logs if 'mode' in line], ['main thread mode settled mode=agent'])
-        with mock.patch.object(butler_settings, 'settle_mode', side_effect=OSError('disk')):
-            session.Butler.settle(ctx, self.logs.append)
-        self.assertEqual(self.logs[-1], 'main thread mode not settled: OSError: disk')
 
 
 class SupplementTest(ButlerUnifiedCase):
@@ -536,7 +587,7 @@ class SupplementTest(ButlerUnifiedCase):
         return job
 
     def synchronous(self):
-        return mock.patch('covey.app.steering.background.start', side_effect=lambda _, fn, *a: fn(*a))
+        return mock.patch('covey.app.steer.steering.background.start', side_effect=lambda _, fn, *a: fn(*a))
 
     def test_one_held_when_the_turn_ends_becomes_a_turn_of_its_own(self):
         # ACCEPT-343-A s2: it was a SUPPLEMENT_LOST line in a thread under the message, and the message was lost.
@@ -647,7 +698,7 @@ class SupplementTest(ButlerUnifiedCase):
     def test_one_held_at_the_end_of_a_stopped_turn_its_card_listed_gets_no_turn_and_no_line(self):
         job = self.held('om_2')
         job.cancel_event.set()
-        job.supplements_listed = True  # app/butler_reply.py show_dropped listed it under the stopped card.
+        job.supplements_listed = True  # app/butler/butler_reply.py show_dropped listed it under the stopped card.
         self.app.messenger.send_message.reset_mock()
         self.ended(job)
         self.assertEqual(self.delivery('om_2')['status'], 'refused')
@@ -694,7 +745,7 @@ class SupplementTest(ButlerUnifiedCase):
     def test_marked_in_a_bridge_that_stopped_before_queuing_them_they_queue_at_its_next_start(self):
         job = self.held('om_2')
         self.done(job)
-        with mock.patch('covey.app.steering.background.start'):  # queue_lost never ran: the Bridge stopped.
+        with mock.patch('covey.app.steer.steering.background.start'):  # queue_lost never ran: the Bridge stopped.
             self.app.apps['claude'].steering.drop_held_steers(self.target('om_1'), job)
         self.assertIsNone(self.job_of('om_2'))
         self.assertTrue(self.delivery('om_2')['requeue_auto'])
@@ -722,7 +773,7 @@ class SupplementTest(ButlerUnifiedCase):
 
     def test_one_queued_as_its_own_turn_is_not_asked_by_the_turn_that_ended(self):
         # Review ra P2 (r4): its own turn's "你问" has it; the ended turn's, read again later, does not.
-        from covey.app.butler_handoff import asked
+        from covey.app.butler.butler_handoff import asked
         job = self.running(Control())
         self.send('om_2', 'more')
         self.assertIn('more', [words for words, _ in asked(self.state, 'om_1').said])
@@ -772,7 +823,7 @@ class SupplementTest(ButlerUnifiedCase):
         steering = self.app.apps['claude'].steering
         target = self.app.apps['claude'].submission.event_context(self.app.apps['claude'].harness.context, self.event('om_2'))
         self.app.messenger.send_message.reset_mock()
-        with mock.patch('covey.app.steering.background.start', side_effect=lambda _, fn, *a: fn(*a)):
+        with mock.patch('covey.app.steer.steering.background.start', side_effect=lambda _, fn, *a: fn(*a)):
             job.timings['backend_requested'] = 0
             steering.end_unread_steers(target, job, listed=True)
         self.app.messenger.send_message.assert_not_called()
@@ -816,6 +867,34 @@ class HoldTest(ButlerUnifiedCase):
         self.assertEqual(self.record('om_1')['status_message'], butler.HOLD_STATUS)
         self.assertEqual(butler.HOLD_STATUS, '收到，等你说要做什么（最多 30 秒）')
 
+    def test_a_forward_a_lead_took_ends_here_so_no_restart_runs_it_on_the_butler(self):
+        # Review (12-12): a /p that took a held forward only flagged its butler job. The scheduler dropped it from its
+        # queue, but the registry kept it (the Bridge never idle), its record stayed queued, and ``queued/`` kept its
+        # copy: the next Bridge queued it again and the butler ran what the lead already got.
+        self.send('om_1', '{}', **self.FORWARD)
+        job = self.job_of('om_1')
+        detached.remember_queued(self.state, 'claude', job)  # What a live Bridge saves as it queues it.
+        queued = detached.queued_path(self.state, 'om_1')
+        self.assertTrue(queued.exists())
+        claimed = self.app.butler.claim_pending_bare(CHAT)
+        self.assertEqual(claimed['message_id'], 'om_1')
+        self.assertTrue(job.cancelled_before_start)
+        self.assertIsNone(self.job_of('om_1'))
+        self.assertFalse(queued.exists())
+        self.assertEqual(self.record('om_1')['status'], 'cancelled')
+        self.assertEqual(self.record('om_1')['status_message'], session.BARE_CLAIMED)
+
+    def test_a_forward_taken_while_its_attachments_were_read_ends_here_too(self):
+        # The /p came while the forward was being read (``finish_pending_bare`` binds the job after it was claimed).
+        def enrich(given, *args, **kwargs):
+            self.assertIsNotNone(self.app.butler.claim_pending_bare(CHAT))
+            return SimpleNamespace(text='{}', display_text='{}', event=given)
+
+        with mock.patch('covey.app.app.enrich_incoming_event', side_effect=enrich):
+            self.app.handle_event(self.event('om_1', '{}', **self.FORWARD), self.ctx)
+        self.assertIsNone(self.job_of('om_1'))
+        self.assertEqual(self.record('om_1')['status'], 'cancelled')
+
     def test_the_owners_words_join_its_request_and_start_it_at_once(self):
         self.send('om_1', '[转发的卡片]', **self.FORWARD)
         job = self.job_of('om_1')
@@ -824,10 +903,20 @@ class HoldTest(ButlerUnifiedCase):
         self.assertIn('帮我看看这张卡', job.prompt_text)
         self.assertEqual(job.start_held_until, 0)
 
+    def test_words_that_joined_the_held_request_are_noted_before_the_hold_is_settled(self):
+        # Noted as soon as they went in: routing that raises after it leaves the claim committed, and the retry a duplicate.
+        self.send('om_1', '[转发的卡片]', **self.FORWARD)
+        with mock.patch.object(self.app.butler, 'settle_pending_bare', side_effect=OSError('disk')):
+            with self.assertRaises(OSError):
+                self.send('om_2', '帮我看看这张卡', message_type='text')
+        self.assertEqual(inbound_ledger.entry(self.state, 'om_2').get('fate'), 'supplement')
+        self.send('om_2', '帮我看看这张卡', message_type='text')
+        self.assertEqual(self.butler_jobs(), [self.job_of('om_1')])
+
     def test_the_you_asked_block_shows_the_words_the_owner_added(self):
         # S7 (T444, 2026-11-08): the block showed the link that started the turn, not what he asked.
-        from covey.app import answer_cards
-        from covey.app.runner_spawn import dump_job, load_job
+        from covey.app.turns import answer_cards
+        from covey.app.turns.runner_spawn import dump_job, load_job
         from covey.core.jobs import find_job_record
         self.send('om_1', json.dumps({'text': 'https://x.example/doc'}), message_type='text')
         job = self.job_of('om_1')
@@ -848,7 +937,7 @@ class HoldTest(ButlerUnifiedCase):
     def test_messages_without_words_add_none_to_the_you_asked_block(self):
         # S7 follow-up (T444, 2026-11-08): a second forward or an image the turn took in while it waited showed as
         # what the owner asked, the image's local path with it.
-        from covey.app import answer_cards
+        from covey.app.turns import answer_cards
         image = '收到的附件（已下载到本地）：\n- 图片 1: `/abs/media/om_3/x.png`\n请在需要理解图片或文件内容时读取上述本地路径。'
         self.send('om_1', '[转发的卡片]', **self.FORWARD)
         job = self.job_of('om_1')
@@ -925,7 +1014,7 @@ class HoldTest(ButlerUnifiedCase):
 
     def test_a_restart_releases_it(self):
         # Never saved: neither the queued copy nor a task runner's handoff carries it, so a restart starts it.
-        from covey.app.runner_spawn import dump_job, load_job
+        from covey.app.turns.runner_spawn import dump_job, load_job
         self.send('om_1', '{}', **self.FORWARD)
         job = self.job_of('om_1')
         saved = dump_job(job)
@@ -934,13 +1023,130 @@ class HoldTest(ButlerUnifiedCase):
         self.assertEqual(load_job(json.loads(json.dumps(saved))).start_held_until, 0)
 
 
+class BridgeToolNudgeTest(ButlerUnifiedCase):
+    """W2-A (G8 管家工具提醒): the butler's tool reminder on a Harness that does not send it by itself (core/harness.py
+    nudges): the Bridge counts the main task's tool steps that are not the Bridge's and sends it once at ``after``, as an
+    internal supplement that is never the owner's words."""
+
+    def running(self, name, said='task', mid='om_1'):
+        from covey.app.prompts import tool_nudge
+        self.send(mid, said)
+        job = self.job_of(mid)
+        job.execution_started = True
+        job.backend_control = Control()
+        app = self.app.apps[name]
+        ctx = app.submission.event_context(app.harness.context, self.event(mid))
+        nudge = tool_nudge(said)
+        if nudge:
+            ctx = dataclasses.replace(ctx, options={**ctx.options, 'tool_nudge': nudge})
+        return app, ctx, job
+
+    def steps(self, app, ctx, job, steps, *, events=False):
+        """Each of ``steps`` ((id, name, detail) or a dict) as the backend's tool step, counted as the event thread counts
+        it (``events``: through the event's whole way, the task card's trace mocked), the reminder sent inline."""
+        inline = SimpleNamespace(CARD_UPDATES='card-updates', start=lambda _, fn, *a: fn(*a))
+        with mock.patch('covey.app.clicks.interaction.background', inline), mock.patch.object(app.cards, 'queue_trace'):
+            for step in steps:
+                data = step if isinstance(step, dict) else {'id': step[0], 'name': step[1], 'detail': step[2]}
+                data = {'status': 'running', 'started_at': 1.0, **data}
+                if events:
+                    app.interaction.structured_harness_event(ctx, job, 'tool', data, None)
+                else:
+                    app.interaction.count_for_nudge(ctx, job, data)
+
+    def delivery(self, job):
+        from covey.core.deliveries import delivery_path, read_delivery
+        return read_delivery(delivery_path(self.state, BUTLER, 'nudge_' + job_key(job.message_id, job.job_id)))
+
+    def test_codex_takes_one_reminder_after_six_of_its_own_tool_calls(self):
+        from covey.app.prompts import TOOL_NUDGE_TEXT
+        app, ctx, job = self.running('codex')
+        own = [(f'c{index}', 'bash', 'rg x repo') for index in range(5)]
+        bridge = [('b1', '调用工具', 'topic_read'), ('b2', '调用工具', 'topics_list T7')]
+        self.steps(app, ctx, job, own + bridge + [('c0', 'bash', 'rg x repo'), {'id': 'k1', 'name': 'bash', 'child_id': 'a'}],
+                   events=True)
+        self.assertEqual(job.backend_control.sent, [], "five of its own, two Bridge tools, an update and a subagent's")
+        self.steps(app, ctx, job, [('c5', 'bash', 'ls'), ('c6', 'bash', 'ls'), ('c7', 'read', '/x')], events=True)
+        self.assertEqual(job.backend_control.sent, [(TOOL_NUDGE_TEXT, 'nudge_' + job_key(job.message_id, job.job_id))])
+        record = self.delivery(job)
+        self.assertTrue(record['internal'])
+        self.assertEqual(record['status'], 'sent')
+        history = (self.state / 'topics' / BUTLER / 'history.jsonl').read_text()
+        self.assertNotIn(TOOL_NUDGE_TEXT, history)
+        self.assertTrue(any('butler tool reminder sent' in line for line in self.logs))
+
+    def test_on_antigravity_its_mcp_names_are_the_bridges(self):
+        app, ctx, job = self.running('agy')
+        self.steps(app, ctx, job, [(f'b{index}', f'mcp_bridge_{name}', '') for index, name in
+                                   enumerate(('topics_list', 'topic_read', 'topic_start', 'memory_search', 'repos_list', 'topics_search'))])
+        self.assertEqual(job.backend_control.sent, [])
+        self.steps(app, ctx, job, [(f's{index}', 'bash', 'ls') for index in range(6)])
+        self.assertEqual(len(job.backend_control.sent), 1)
+
+    def test_claude_code_reminds_by_itself_and_dsh_takes_no_supplement(self):
+        for name in ('claude', 'dsh'):
+            with self.subTest(harness=name):
+                app, ctx, job = self.running(name, mid='om_' + name)
+                self.steps(app, ctx, job, [(f'{name}{index}', 'bash', 'ls') for index in range(10)])
+                self.assertEqual(job.backend_control.sent, [])
+                self.assertIsNone(self.delivery(job))
+                self.done(job)
+
+    def test_not_when_the_owner_said_to_do_it_right_there(self):
+        app, ctx, job = self.running('codex', said='这个你直接做')
+        self.steps(app, ctx, job, [(f's{index}', 'bash', 'ls') for index in range(10)])
+        self.assertEqual(job.backend_control.sent, [])
+
+    def test_the_reminder_is_never_the_owners_words(self):
+        """Not a turn of its own, not a line under his message, not what the butler hands on as his words, not on the
+        stopped turn's card, not what waits behind a quiet turn."""
+        from covey.app.butler import butler_handoff, butler_reply, unstick
+        from covey.core.deliveries import delivery_path, update_delivery
+        app, ctx, job = self.running('codex')
+        self.steps(app, ctx, job, [(f's{index}', 'bash', 'ls') for index in range(6)])
+        path = delivery_path(self.state, BUTLER, 'nudge_' + job_key(job.message_id, job.job_id))
+        update_delivery(path, requeue={'kind': 'chat'})  # Even with a requeue it is never queued.
+        key = job_key(job.message_id, job.job_id)
+        self.assertEqual(butler_handoff._supplements(self.state, {'topic_id': BUTLER}, job.message_id, 0), [])
+        self.assertEqual(butler_reply.supplements(self.state, job), [])
+        self.assertEqual(unstick.waiting_behind(self.state, job), [])
+        self.app.messenger.send_message.reset_mock()
+        steering = app.steering
+        inline = SimpleNamespace(CARD_UPDATES='card-updates', start=lambda _, fn, *a: fn(*a))
+        with mock.patch('covey.app.steer.steering.background', inline), mock.patch.object(steering, 'reports_reads', return_value=True):
+            steering.end_unread_steers(ctx, job)
+            steering.tell_butler_lost(ctx, job, self.delivery(job))
+            self.assertEqual(steering.requeue_lost(ctx, job, [self.delivery(job)]), [])
+        self.app.messenger.send_message.assert_not_called()
+        self.assertEqual(len(self.butler_jobs()), 1)
+        self.assertNotIn(key, json.dumps([self.delivery(job).get('requeue_auto')]))
+
+    def test_one_the_turn_cannot_take_now_is_dropped_never_held(self):
+        from covey.core.steer import SteerNotReady
+        app, ctx, job = self.running('codex')
+        job.backend_control = Control(SteerNotReady('还没准备好'))
+        with mock.patch.object(app.steering, 'hold_steer') as hold:
+            self.steps(app, ctx, job, [(f's{index}', 'bash', 'ls') for index in range(6)])
+        hold.assert_not_called()
+        self.assertEqual(self.delivery(job)['status'], 'refused')
+        self.assertTrue(any('butler tool reminder not sent' in line for line in self.logs))
+
+    def test_one_that_may_have_arrived_says_nothing_under_the_owners_message(self):
+        app, ctx, job = self.running('codex')
+        job.backend_control = Control(RuntimeError('lost'))
+        self.app.messenger.send_message.reset_mock()
+        self.steps(app, ctx, job, [(f's{index}', 'bash', 'ls') for index in range(6)])
+        self.assertEqual(self.delivery(job)['status'], 'uncertain')
+        self.app.messenger.send_message.assert_not_called()
+
+
 class SwitchOffHoldTest(ButlerUnifiedCase):
     switch = '0'
 
-    def test_a_forward_opens_a_topic_as_ever(self):
+    def test_a_forward_opens_a_topic_and_starts_at_once(self):
         self.send('om_1', '{}', message_type='interactive')
         self.assertEqual(self.butler_jobs(), [])
-        self.assertEqual(self.record('om_1')['status'], 'waiting_workspace')
+        self.assertEqual(self.record('om_1')['status'], 'queued')
 
 
 class TurnTest(ButlerUnifiedCase):
@@ -972,21 +1178,23 @@ class TurnTest(ButlerUnifiedCase):
         self.assertTrue(prompt.endswith('THE MESSAGE'))
 
     def test_the_butlers_checkpoint_contract_is_the_part_every_turn_uses(self):
-        """5.9 row 7: the butler answers and dispatches, so its rules carry no steps, delivery or show_images; its message
-        gets show_images's rule when the owner speaks of a QR code or a screenshot. A topic's turn has all of it."""
+        """The butler answers and dispatches, so its rules carry the slim BUTLER_CHECKPOINT_RULE (no steps, delivery,
+        show_images or long-run polling); its message gets show_images's rule when the owner speaks of a QR code or
+        screenshot. A topic's turn has all of it."""
+        from covey.core.checkpoint import BUTLER_CHECKPOINT_RULE
         self.send('om_1')
         job = self.job_of('om_1')
         app = self.app.apps['claude']
         target, _ = self.turn(job)
         rules = app.runs.bridge_rules(target, job)
-        self.assertIn(CHECKPOINT_RULES, rules)
+        self.assertIn(BUTLER_CHECKPOINT_RULE, rules)
         for part in (STEPS_RULE, DELIVERY_RULE, IMAGES_RULE):
             self.assertNotIn(part, rules)
         self.assertTrue(app.runs.slim(target, job))
         self.assertEqual(app.runs._images_note(target, job), '')
         job.user_text = '登录要扫码，二维码发我'
         self.assertEqual(app.runs._images_note(target, job), '\n\n' + IMAGES_RULE.removeprefix('- '))
-        self.assertEqual(app.runs.bridge_rules(target), rules.replace(CHECKPOINT_RULES, checkpoint_rules()))
+        self.assertIn(checkpoint_rules(), app.runs.bridge_rules(target))
         topic_job = SimpleNamespace(topic_id='a' * 32, chat_id=CHAT, user_text='二维码发我')
         self.assertFalse(app.runs.slim(target, topic_job))
         self.assertEqual(app.runs.checkpoint_rules(target, topic_job), checkpoint_rules())
@@ -1007,6 +1215,29 @@ class TurnTest(ButlerUnifiedCase):
             target, _ = self.turn(job)
             self.assertNotIn('tool_nudge', target.options, said)
 
+    def test_the_butler_asks_the_way_its_harness_can(self):
+        """W2-A (G8 提问方式): Claude Code's and Codex's question tools by name; Antigravity and dsh, without one, the
+        checkpoint's questions, and no AskUserQuestion anywhere in their rules."""
+        from covey.app.prompts import LATER_PICK
+        self.send('om_1')
+        job = self.job_of('om_1')
+        app = self.app.apps['claude']
+        target = app.submission.event_context(app.harness.context, self.event(job.message_id))
+        compaction = SimpleNamespace(request=lambda ctx: None, supported=lambda ctx: True)
+        for name, tool in (('claude', 'AskUserQuestion'), ('codex', 'request_user_input'), ('agy', ''), ('dsh', '')):
+            with self.subTest(harness=name):
+                _, prompt = session.butler_turn(target, job, 'THE MESSAGE', None, compaction, self.logs.append,
+                                                self.app.apps[name].harness)
+                rules = prompt.split('\n\n')[0]
+                if tool:
+                    self.assertIn(f'用 {tool} 出一道单选题', rules)
+                    self.assertIn(f'照下面说的用 {tool} 当场问', rules)
+                else:
+                    self.assertIn(LATER_PICK, rules)
+                    self.assertNotIn('当场问', rules)
+                for other in {'AskUserQuestion', 'request_user_input'} - {tool}:
+                    self.assertNotIn(other, rules)
+
     def test_the_owners_principles_reach_the_butler_with_its_own_workspaces(self):
         """core/principles.py: the butler's turn reads 通用 and its own workspace's group, as a topic's does."""
         self.send('om_1')
@@ -1020,7 +1251,7 @@ class TurnTest(ButlerUnifiedCase):
         rules = app.runs.bridge_rules(target, job)
         self.assertIn(f'通用：\n- 通用的原则\n工作区 {target.workspace_name}：\n- 管家工作区的原则', rules)
         self.assertNotIn('别处的原则', rules)
-        self.assertIn('principle_save', self.turn(job)[1])
+        self.assertIn('memory_save', self.turn(job)[1])  # The memory tool the butler is listed (T870).
 
     def test_the_next_turn_says_only_what_changed(self):
         self.other_topic('a' * 32, 'running')
@@ -1065,7 +1296,7 @@ class TurnTest(ButlerUnifiedCase):
         self.assertIn('最近有结果', prompt)  # No read receipts in this state directory.
 
     def test_a_topic_taken_off_the_board_is_not_in_the_snapshot(self):
-        from covey.app import pins
+        from covey.app.panels import pins
         from covey.core.topic_seen import PINNED_TOPICS_ENV
         self.other_topic('a' * 32, 'running', card_message_id='om_card_a')
         self.other_topic('b' * 32, 'running', number=8, card_message_id='om_card_b')
@@ -1077,10 +1308,9 @@ class TurnTest(ButlerUnifiedCase):
         self.assertEqual(list(groups['running']), ['b' * 32])
         self.assertNotIn('T7', prompt)
         self.assertIn('T8 topic 8', prompt)
-        for off in ({PINNED_TOPICS_ENV: ''}, {PINNED_TOPICS_ENV: '1', pins.OVERVIEW_ENV: ''}):
-            with self.subTest(off), mock.patch.dict(os.environ, off):  # The board off: its record is not read.
-                self.assertEqual(set(session.snapshot_groups(self.ctx, CHAT, time.time())['running']),
-                                 {'a' * 32, 'b' * 32})
+        for off in ({PINNED_TOPICS_ENV: '0'}, {PINNED_TOPICS_ENV: '1', pins.OVERVIEW_ENV: '0'}):
+            with self.subTest(off), mock.patch.dict(os.environ, off):  # The board off: what was taken off stays off.
+                self.assertEqual(set(session.snapshot_groups(self.ctx, CHAT, time.time())['running']), {'b' * 32})
 
     def test_a_running_topic_says_which_step_and_for_how_long(self):
         now = time.time()
@@ -1149,9 +1379,13 @@ class TurnTest(ButlerUnifiedCase):
         job = self.job_of('om_1')
         ctx, _ = self.turn(job)
         config = ctx.options['mcp_config']['mcpServers'][butler.MCP_SERVER]
-        self.assertEqual(config['env'], cenv.mirrored({butler.STATE_ENV: str(self.state), butler.JOB_ENV: 'om_1'}))
+        # The switches are handed on as they stand (the tests run them at 0, unset would mean on).
+        switches = {name: cenv.get(name, '') for name in ('COVEY_BUTLER_RULES', 'COVEY_PROJECTS', 'COVEY_PROJECT_TRIAGE', 'COVEY_PROJECT_TIDY',
+                                                          'COVEY_SCHEDULES', 'COVEY_TOPIC_FIRST')}
+        self.assertEqual(config['env'], cenv.mirrored({butler.STATE_ENV: str(self.state), butler.JOB_ENV: 'om_1', **switches}))
         self.assertEqual(Path(config['args'][-1]), session.RELEASE / butler.MCP_ENTRY)
-        self.settings(enabled=False)
+        self.assertTrue((session.RELEASE / butler.MCP_ENTRY).is_file())  # RELEASE is the release's root, whatever app/ depth.
+        self.butler_on(False)
         self.send('om_2')
         other = SimpleNamespace(topic_id=self.record('om_2')['topic_id'], chat_id=CHAT)
         ctx, prompt = session.butler_turn(self.ctx, other, 'MSG', None, mock.Mock(), self.logs.append)
@@ -1184,13 +1418,14 @@ class TurnTest(ButlerUnifiedCase):
         app = self.app.apps['claude']
         target = app.submission.event_context(app.harness.context, self.event('om_1'))
         with mock.patch.object(app.backend, 'run', return_value=RunResult('ok', 'sid', False)) as run, \
-                mock.patch('covey.app.runs.stop_task_leftovers'):
+                mock.patch('covey.app.turns.runs.stop_task_leftovers'):
             app.runs.generate_reply_for_worker(target, job, None, None)
         request = run.call_args.args[0]
-        self.assertIn('[管家规则]', request.prompt)
+        # The butler's rules at the system level with the bridge rules (app/memory/rules_sent.py), the snapshot in the message.
+        self.assertIn('[管家规则]', request.instructions)
+        self.assertNotIn('[管家规则]', request.prompt)
         self.assertIn('[快照', request.prompt)
         self.assertIn('hello', request.prompt)
-        self.assertEqual(request.instructions, '')
         self.assertIn(butler.MCP_SERVER, request.context.options['mcp_config']['mcpServers'])
 
     def test_a_butler_turn_runs_its_subagents_light_unless_the_setting_says_same(self):
@@ -1199,7 +1434,7 @@ class TurnTest(ButlerUnifiedCase):
         app = self.app.apps['claude']
         target = app.submission.event_context(app.harness.context, self.event('om_1'))
         with mock.patch.object(app.backend, 'run', return_value=RunResult('ok', 'sid', False)) as run, \
-                mock.patch('covey.app.runs.stop_task_leftovers'):
+                mock.patch('covey.app.turns.runs.stop_task_leftovers'):
             app.runs.generate_reply_for_worker(target, job, None, None)
         ctx = run.call_args.args[0].context
         argv = stream_argv(app.backend, ctx)
@@ -1243,7 +1478,7 @@ class CompactionTest(ButlerUnifiedCase):
         self.assertIsNotNone(self.claude.compaction.request(self.target))
 
     def test_a_topics_turn_is_left_alone(self):
-        self.settings(enabled=False)
+        self.butler_on(False)
         self.send('om_2')
         job = SimpleNamespace(topic_id=self.record('om_2')['topic_id'], chat_id=CHAT, job_id=2,
                               tool_trace=SimpleNamespace(context_tokens=10_000_000))
@@ -1255,17 +1490,18 @@ class CompactionTest(ButlerUnifiedCase):
         """backends/claude/compaction.py command: /compact plus the butler's COMPACT_INSTRUCTIONS."""
         self.assertIsNotNone(self.after(250_000))
         with mock.patch.object(self.claude.backend, 'run', return_value=RunResult('ok', 'sid', False)) as run, \
-                mock.patch('covey.app.runs.stop_task_leftovers'):
+                mock.patch('covey.app.turns.runs.stop_task_leftovers'):
             self.claude.runs.generate_reply_for_worker(self.target, self.job, 'sid', None)
         options = run.call_args.args[0].context.options
         self.assertTrue(options.get('compact_first'))
         self.assertEqual(options['compact_instructions'], session.COMPACT_INSTRUCTIONS)
         self.assertEqual(compaction_command(run.call_args.args[0].context),
                          '/compact ' + ' '.join(session.COMPACT_INSTRUCTIONS.split()))
-        for text in ('2000 token', 'T 号', '主人', '偏好', '还没定的问题', '过程细节'):
+        for text in ('2000 token', 'T 号', '用户', '偏好', '还没定的问题', '过程细节', '只保留快照里没有的'):
             self.assertIn(text, session.COMPACT_INSTRUCTIONS)
+        self.assertNotIn('开过的话题，每个写', session.COMPACT_INSTRUCTIONS)  # Kept and dropped as the snapshot's at once.
         # A topic's turn, and the butler's own topic with the butler off: /compact as before.
-        self.settings(enabled=False)
+        self.butler_on(False)
         self.send('om_2')
         topic = SimpleNamespace(topic_id=self.record('om_2')['topic_id'], chat_id=CHAT)
         for job in (topic, self.job):
@@ -1292,7 +1528,7 @@ def until(check, seconds=5.0):
 
 
 class IdleCompactionTest(ButlerUnifiedCase):
-    """app/idle_compaction.py: the butler's session compacted between its turns, not before the next one."""
+    """app/butler/idle_compaction.py: the butler's session compacted between its turns, not before the next one."""
 
     def setUp(self):
         super().setUp()
@@ -1338,7 +1574,7 @@ class IdleCompactionTest(ButlerUnifiedCase):
         """Start one with the runner's spawn stubbed; (spawn mock, its stand-in process)."""
         finish = finish or threading.Event()
         process = SimpleNamespace(pid=os.getpid(), wait=lambda: 0 if finish.wait(5) else 1)
-        spawn = mock.patch('covey.app.runner_spawn._spawn', return_value=(process, Path('/r'))).start()
+        spawn = mock.patch('covey.app.turns.runner_spawn._spawn', return_value=(process, Path('/r'))).start()
         self.addCleanup(mock.patch.stopall)
         return spawn, finish
 
@@ -1391,14 +1627,14 @@ class IdleCompactionTest(ButlerUnifiedCase):
         self.ask()
         self.done(self.job)
         spawn, _ = self.started()
-        self.settings(enabled=False)
+        self.butler_on(False)
         with self.live(), mock.patch('threading.Thread') as thread:
             idle_compaction.after_runner(self.app, self.claude, self.job, self.claude.harness.context, self.launch())
         self.assertFalse(thread.called)
         self.assertIsNone(self.start())
         self.assertFalse(spawn.called)
         # Nor in a task runner or a test app (no detached jobs).
-        self.settings(enabled=True)
+        self.butler_on(True)
         with mock.patch('threading.Thread') as thread:
             idle_compaction.after_runner(self.app, self.claude, self.job, self.claude.harness.context, self.launch())
         self.assertFalse(thread.called)
@@ -1460,7 +1696,7 @@ class IdleCompactionTest(ButlerUnifiedCase):
         self.assertEqual(sum('idle compaction cancelled at the Bridge' in line for line in self.lines), 2)
 
     def test_the_task_runners_entry_runs_it_with_no_job(self):
-        from covey.app import runner
+        from covey.app.turns import runner
         with mock.patch.object(compact_runner, 'compact_main', return_value=0) as main:
             self.assertEqual(runner.runner_main(['--run-dir', str(self.mark.parent), '--compact-only']), 0)
         main.assert_called_once_with(self.mark.parent)
@@ -1474,8 +1710,9 @@ class IdleCompactionTest(ButlerUnifiedCase):
             detached._compact_when_idle(self.app, self.claude, self.job, self.claude.harness.context)
         self.assertTrue(any('idle compaction not scheduled' in line for line in self.lines))
 
-    def compact(self, result):
-        """``compact_main`` on the marker a start wrote, its Bridge stubbed; (exit status, the backend's request)."""
+    def compact(self, result, tools=False, refresh="compaction"):
+        """``compact_main`` on the marker a start wrote, its Bridge stubbed; (exit status, the backend's request).
+        ``tools``: a backend that compacts with the butler's tools (``compact_with_tools``, agy's)."""
         self.ask()
         self.done(self.job)
         pointer = self.target.session_path
@@ -1484,11 +1721,15 @@ class IdleCompactionTest(ButlerUnifiedCase):
         self.started()[1].set()
         self.assertEqual(self.start(), 0)
         backend = mock.Mock()
+        if tools:
+            backend.compact_with_tools = True
         if isinstance(result, BaseException):
             backend.compact_session.side_effect = result
         else:
             backend.compact_session.return_value = result
-        app = SimpleNamespace(harness=self.claude.harness, sessions=self.claude.sessions, backend=backend)
+        backend.capabilities.return_value = HarnessCapabilities(system_instructions=True, system_refresh=refresh)
+        runs = SimpleNamespace(bridge_rules=lambda ctx, job, system=False: "THE TURN'S RULES" if system else "")
+        app = SimpleNamespace(harness=self.claude.harness, sessions=self.claude.sessions, backend=backend, runs=runs)
         gateway = SimpleNamespace(runtime=SimpleNamespace(runner=None, log=self.lines.append, owner_open_id=None),
                                   build_parser=lambda: SimpleNamespace(parse_args=lambda argv: argv),
                                   build_context=lambda args: None, apps={'claude': app})
@@ -1498,6 +1739,28 @@ class IdleCompactionTest(ButlerUnifiedCase):
         self.assertFalse(self.mark.exists())
         self.assertEqual(self.claude.sessions.read_session_id(pointer), SID)  # The session goes on under its ID.
         return status, backend.compact_session.call_args.args[0]
+
+    def test_reread_backend_idle_compaction_uses_pinned_rules_when_recorded(self):
+        from covey.app.memory import rules_sent
+        # Without a pinned record, a reread backend (agy/dsh) falls back to current bridge rules.
+        status, request = self.compact(True, tools=True, refresh=rules_sent.REREAD)
+        self.assertEqual(status, idle_compaction.DONE)
+        self.assertEqual(request.instructions, "THE TURN'S RULES")
+        # With a pinned record written by a finished turn (which sets result_backend), idle compaction
+        # keeps the session's pinned rules even though the Bridge's handoff job leaves result_backend empty.
+        recorded_job = dataclasses.replace(self.job)
+        recorded_job.result_backend = "claude"
+        rules_sent.record(self.target, recorded_job, SID,
+                          rules_sent.Plan(rules_sent.SYSTEM, "new_session", rules_sent.version("PINNED OLD RULES"),
+                                          rules_sent.REREAD, text="PINNED OLD RULES"))
+        self.assertEqual(self.job.result_backend, "")
+        status, request = self.compact(True, tools=True, refresh=rules_sent.REREAD)
+        self.assertEqual(status, idle_compaction.DONE)
+        self.assertEqual(request.instructions, "PINNED OLD RULES")
+        # ON_COMPACTION (Claude Code) still receives current rules so compaction re-renders the updated system prompt.
+        status, request = self.compact(True, refresh=rules_sent.ON_COMPACTION)
+        self.assertEqual(status, idle_compaction.DONE)
+        self.assertEqual(request.instructions, "THE TURN'S RULES")
 
     def test_the_runner_compacts_the_topics_session_and_the_next_snapshot_is_whole(self):
         snapshot = self.state / 'topics' / BUTLER / session.SNAPSHOT
@@ -1509,6 +1772,8 @@ class IdleCompactionTest(ButlerUnifiedCase):
         self.assertEqual(request.context.options['compact_instructions'], session.COMPACT_INSTRUCTIONS)
         self.assertNotIn('mcp_config', request.context.options)
         self.assertEqual(request.context.topic_id, BUTLER)
+        # The rules at the system level as a turn has them: Claude Code renders them again from this process's.
+        self.assertEqual(request.instructions, "THE TURN'S RULES")
         self.assertIsNone(self.request())
         at = idle_compaction.compacted_at(snapshot.parent)
         self.assertGreater(at, 0)
@@ -1518,6 +1783,21 @@ class IdleCompactionTest(ButlerUnifiedCase):
                     self.ctx, CHAT, time.time())}))
                 text = session.take_snapshot(self.ctx, CHAT, job_key('om_9', 9), full=False)
                 self.assertEqual('：全部]' in text, whole)
+
+    def test_a_backend_that_compacts_with_the_butlers_tools_gets_them(self):
+        # agy's compaction request reads the turn's prompt from the cache only with the same tools (backends/agy/compaction.py).
+        status, request = self.compact(True, tools=True)
+        self.assertEqual(status, idle_compaction.DONE)
+        config = request.context.options['mcp_config']
+        self.assertEqual(config, butler.mcp_config(session.RELEASE, self.state, job_key('om_1', self.job.job_id),
+                                                        sys.executable))
+
+    def test_how_long_a_topic_stays_idle_is_the_backends_when_it_says(self):
+        self.assertEqual(idle_compaction.idle_seconds(SimpleNamespace(compact_idle_seconds=180.0)), 180.0)
+        for backend in (SimpleNamespace(), mock.Mock(), SimpleNamespace(compact_idle_seconds=True),
+                        SimpleNamespace(compact_idle_seconds=-1)):
+            with self.subTest(backend=backend):
+                self.assertEqual(idle_compaction.idle_seconds(backend), idle_compaction.IDLE_SECONDS)
 
     def test_a_failed_compaction_is_the_next_turns_and_a_stopped_one_comes_back_as_it_was(self):
         status, _ = self.compact(False)
@@ -1529,48 +1809,50 @@ class IdleCompactionTest(ButlerUnifiedCase):
         self.assertNotIn('failed', self.request())
         self.assertNotIn('compact_first', self.claude.compaction.turn_context(self.target, self.job, SID).options)
 
-    def test_butler_turn_sends_full_rules_after_idle_or_auto_compaction_and_consumes_rollover(self):
-        from covey.core.trace_store import save_trace
-        from covey.core.jobs import BridgeReplyJob
-
-        snapshot = self.state / 'topics' / BUTLER / session.SNAPSHOT
-        key = job_key('om_1', self.job.job_id)
-        status, _ = self.compact(True)
-        self.assertEqual(status, idle_compaction.DONE)
-        at = idle_compaction.compacted_at(snapshot.parent)
-        snapshot.write_text(json.dumps({'job': key, 'at': at - 10, 'context_tokens': 180_000,
-                                        'groups': session.snapshot_groups(self.ctx, CHAT, time.time())}))
-        nxt = BridgeReplyJob(job_id=2, user_text='看看状态', chat_id=CHAT, message_id='om_2',
-                             topic_id=BUTLER, timeout=0)
-        _, msg = session.butler_turn(self.target, nxt, '看看状态', SID, self.claude.compaction, self.lines.append)
-        self.assertIn('[管家规则]', msg)
-        self.assertNotIn('[管家规则（续接）]', msg)
-
-        # In-turn auto-compaction on Claude butler (trace has 压缩上下文) also sends full rules + full snapshot.
-        upsert_job_record(self.state, job_key('om_2', 2), job_id=2, topic_id=BUTLER, chat_id=CHAT,
-                          status='done', session_id=SID, context_tokens=200_000)
-        save_trace(self.state, job_key('om_2', 2), {'steps': {'c1': {'title': '压缩上下文', 'status': 'done', 'started': time.time()}}})
-        snapshot.write_text(json.dumps({'job': job_key('om_2', 2), 'at': at + 100, 'context_tokens': 180_000,
-                                        'groups': session.snapshot_groups(self.ctx, CHAT, time.time())}))
-        nxt3 = BridgeReplyJob(job_id=3, user_text='继续', chat_id=CHAT, message_id='om_3',
-                              topic_id=BUTLER, timeout=0)
-        _, msg3 = session.butler_turn(self.target, nxt3, '继续', SID, self.claude.compaction, self.lines.append)
-        self.assertIn('[管家规则]', msg3)
-        self.assertIn('：全部]', msg3)
-
-        # Butler on a non-compacting Harness consumes handoff/rollover.json in Runs._turn_message.
-        handoff_dir = self.target.history_path.parent / 'handoff'
-        handoff_dir.mkdir(parents=True, exist_ok=True)
-        (handoff_dir / 'rollover.json').write_text(json.dumps({
-            'version': 1, 'session_id': SID, 'harness_id': 'codex', 'context_tokens': 210_000,
-            'context_window': 380_000, 'at': time.time(),
-        }))
-        self.target.history_path.write_text(json.dumps({'role': 'user', 'content': '早些时候的问题'}) + '\n'
-                                            + json.dumps({'role': 'assistant', 'content': '早些时候的结论'}) + '\n')
-        nxt4 = BridgeReplyJob(job_id=4, user_text='接着干', chat_id=CHAT, message_id='om_4',
-                              topic_id=BUTLER, timeout=0)
-        _, turn_msg = self.claude.runs._turn_message(self.target, nxt4, None)
-        self.assertIn('[上下文滚动精简]', turn_msg)
+    def test_three_consecutive_failures_pause_across_request_unlinks_and_log_traceback(self):
+        self.done(self.job)
+        pointer = self.target.session_path
+        revision, current = capture_session_state(pointer, self.claude.spec.session_pattern)
+        compare_and_set_session(pointer, self.claude.spec.session_pattern, revision, current, SID)
+        req_path = self.claude.compaction.path(self.target).absolute()
+        backend = mock.Mock()
+        backend.capabilities.return_value = HarnessCapabilities(system_instructions=True, system_refresh="compaction")
+        runs = SimpleNamespace(bridge_rules=lambda ctx, job, system=False: "RULES" if system else "")
+        app = SimpleNamespace(harness=self.claude.harness, sessions=self.claude.sessions, backend=backend, runs=runs)
+        gateway = SimpleNamespace(runtime=SimpleNamespace(runner=None, log=self.lines.append, owner_open_id=None),
+                                  build_parser=lambda: SimpleNamespace(parse_args=lambda argv: argv),
+                                  build_context=lambda args: None, apps={'claude': app})
+        self.addCleanup(signal.signal, signal.SIGTERM, signal.getsignal(signal.SIGTERM))
+        # Simulate 3 turns where compact-next.json is unlinked by turn_context between each failure.
+        for attempt in range(1, idle_compaction.MAX_FAILS + 1):
+            self.claude.compaction.set_requested(self.target, attempt, tokens=220_000, threshold=200_000, idle=True)
+            backend.compact_session.side_effect = RuntimeError(f'boom #{attempt} api_key=sk-verysecret')
+            # Run start() with a child process whose wait() runs compact_main in-process, mirroring live execution.
+            with mock.patch.object(compact_runner, 'UnifiedBridgeApp', return_value=gateway):
+                proc = SimpleNamespace(pid=os.getpid(), wait=lambda: compact_runner.compact_main(self.mark.parent))
+                launch = SimpleNamespace(handoff=lambda: {'script_path': '/bin/true', 'argv': [],
+                                                          'harness': 'claude', 'job': {}, 'owner': ''},
+                                         spawn=lambda d: proc)
+                with mock.patch.object(compact_runner.runner_spawn, 'load_job', return_value=self.job):
+                    status = idle_compaction.start(self.app, self.claude, self.job, self.target, launch)
+            self.assertEqual(status, idle_compaction.NOT_DONE)
+            self.assertEqual(idle_compaction.fail_count(req_path, 'claude', SID), attempt)
+            # Next turn takes and unlinks compact-next.json; compact-fails.json must survive!
+            self.assertTrue(self.claude.compaction.turn_context(self.target, self.job, SID).options.get('compact_first'))
+            self.assertFalse(req_path.exists())
+            self.assertEqual(idle_compaction.fail_count(req_path, 'claude', SID), attempt)
+        # Runner log includes redacted error message and traceback tail.
+        self.assertTrue(any('RuntimeError' in line and 'boom #1' in line and 'trace:' in line for line in self.lines), self.lines)
+        self.assertFalse(any('sk-verysecret' in line for line in self.lines), self.lines)
+        # 4th attempt is paused and does not spawn a runner.
+        self.claude.compaction.set_requested(self.target, 4, tokens=220_000, threshold=200_000, idle=True)
+        spawned = []
+        launch = SimpleNamespace(handoff=lambda: {}, spawn=lambda d: spawned.append(d))
+        self.assertIsNone(idle_compaction.start(self.app, self.claude, self.job, self.target, launch))
+        self.assertEqual(spawned, [])
+        self.assertTrue(any('idle compaction paused' in line for line in self.lines), self.lines)
+        # A brand-new session resets the counter cleanly.
+        self.assertEqual(idle_compaction.fail_count(req_path, 'claude', 'other-session-id'), 0)
 
 
 if __name__ == '__main__':
@@ -1583,7 +1865,7 @@ class ActionRowTest(ButlerUnifiedCase):
 
     def card(self, topic_id):
         from support.fake_lark import FakeCardKit
-        from covey.app.cards import Cards
+        from covey.app.clicks.cards import Cards
         from covey.core.jobs import BridgeReplyJob
         app = self.app.apps['claude']
         target = app.submission.event_context(app.harness.context, self.event('om_1'))
@@ -1628,9 +1910,9 @@ class HarnessNoteTest(unittest.TestCase):
         with mock.patch.object(session.contract, "enabled", return_value=True):
             note = self.thread({}).harness_note(self.state)
             self.assertIn("no enabled Harness can take the Bridge tools", note)
-            self.assertIn("纯话题", note)
+            self.assertIn("COVEY_BUTLER=0", note)
             self.assertEqual(self.thread({session.HARNESS: self.app()}).harness_note(self.state), "")
-            note = self.thread({"pi": self.app(tools=False)}).harness_note(self.state)  # Enabled, but no Bridge tools.
+            note = self.thread({"dsh": self.app(tools=False)}).harness_note(self.state)  # Enabled, but no Bridge tools.
             self.assertIn("no enabled Harness can take the Bridge tools", note)
         with mock.patch.object(session.contract, "enabled", return_value=False):
             self.assertEqual(self.thread({}).harness_note(self.state), "", "the main thread off: nothing to warn of")
@@ -1638,13 +1920,13 @@ class HarnessNoteTest(unittest.TestCase):
     def test_with_none_named_the_butler_runs_on_claude_code_else_the_first_enabled_harness_that_takes_the_tools(self):
         """T664: a butler whose settings name no Harness follows what is enabled: Claude Code while it can run it (as
         before), else Codex, else Antigravity; never one without the Bridge's tools; nothing saved."""
-        claude, codex, agy, pi = self.app(), self.app(), self.app(), self.app(tools=False)
+        claude, codex, agy, dsh = self.app(), self.app(), self.app(), self.app(tools=False)
         with mock.patch.object(session.contract, "enabled", return_value=True):
             for apps, want in (({session.HARNESS: claude, "codex": codex, "agy": agy}, (session.HARNESS, claude)),
                                ({"codex": codex, "agy": agy}, ("codex", codex)),
-                               ({"agy": agy, "pi": pi}, ("agy", agy)),
+                               ({"agy": agy, "dsh": dsh}, ("agy", agy)),
                                ({session.HARNESS: self.app(tools=False), "codex": codex}, ("codex", codex)),
-                               ({"pi": pi}, (session.HARNESS, None))):
+                               ({"dsh": dsh}, (session.HARNESS, None))):
                 with self.subTest(apps=sorted(apps)):
                     self.assertEqual(self.thread(apps).harness_app(self.state), want)
                     self.assertEqual(self.thread(apps).harness_note(self.state) == "", want[1] is not None)

@@ -1,0 +1,141 @@
+/* 富文本块（covey docs/ui.md 富文本块，T943）：提示框、折叠块、指标条、代码块、任务清单。都不套底色和框，贴着正文；
+   颜色只说状态（docs/ui.md 1、2.2）：提示框的五种靠图标和类型词分，不用橙、红。数值改这里，同时改规范 */
+.cv{
+.mdr{display:flex;flex-direction:column;gap:12px}
+
+/* 提示框：左边一条 2px 细线，图标 + 类型词（+ 标题）一行，正文在下面；注意、警告的线深一档 */
+.mdc{margin:0;padding:1px 0 1px 12px;border-left:2px solid var(--line2)}
+.mdc-warning,.mdc-caution{border-left-color:var(--t3)}
+.mdc-h{display:flex;align-items:center;gap:6px;min-width:0;font-size:14px;line-height:1.6;color:var(--t1)}
+.mdc-i{width:15px;height:15px;flex:none;color:var(--t2)}
+.mdc-w{font-weight:600;flex:none}
+.mdc-t{font-weight:600;min-width:0;overflow-wrap:anywhere}
+.mdc-b{margin-top:4px}
+.mdc-b .prose{font-size:14px}
+
+/* 折叠块：一行灰字标题带小箭头，点开后正文左边一条发丝线；开着的状态浏览器自己记 */
+.mdd{margin:0}
+.mdd>summary{display:flex;align-items:center;gap:8px;width:fit-content;max-width:100%;padding:2px 0;cursor:pointer;list-style:none;
+  font-size:14px;font-weight:500;line-height:1.6;color:var(--t2);user-select:none;overflow-wrap:anywhere}
+.mdd>summary::-webkit-details-marker{display:none}
+.mdd>summary::before{content:"";flex:none;width:6px;height:6px;margin:0 2px 0 1px;border-right:1.5px solid var(--t3);border-bottom:1.5px solid var(--t3);
+  transform:rotate(-45deg);transition:transform .15s var(--ease)}
+.mdd[open]>summary::before{transform:rotate(45deg) translate(-1px,-1px)}
+.mdd>summary:hover{color:var(--t1)}
+.mdd>summary:focus-visible{outline:2px solid var(--a1);outline-offset:2px;border-radius:4px}
+.mdd-b{margin:6px 0 2px 4px;padding-left:12px;border-left:1px solid var(--line2)}
+
+/* 指标条：等宽小格，格与格之间一条发丝线（用阴影画，行首、首行的被裁掉），四个以内一行；手机上两列 */
+.mdm{--n:4;display:grid;grid-template-columns:repeat(var(--n),minmax(0,1fr));margin:0;overflow:hidden}
+.mdm[data-n="1"]{--n:1}.mdm[data-n="2"]{--n:2}.mdm[data-n="3"]{--n:3}
+.mdm-i{min-width:0;padding:6px 12px;box-shadow:-1px 0 0 var(--line),0 -1px 0 var(--line)}
+.mdm dt{font-size:12px;line-height:1.5;color:var(--t3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.mdm-v{margin:2px 0 0;font-size:20px;font-weight:600;line-height:1.25;color:var(--t1);font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.mdm-d{margin:4px 0 0;font-size:12px;line-height:1.45;color:var(--t3);overflow-wrap:anywhere}
+
+/* 代码块：上面一行是语言和复制，代码不再另套框；diff 一行一色 */
+.mdans .mdk{margin:4px 0 10px;border-radius:8px;background:var(--s3);overflow:hidden}
+.mdk-h{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 4px 0 10px;font:11px/22px var(--mono);color:var(--t3)}
+.mdk-h .mdk-l{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-transform:lowercase}
+.mdans .mdk .mdk-pre{margin:0;padding:2px 10px 8px;border-radius:0;background:transparent}
+/* 代码块在 HScroll 内只由外层承担横滑，避免双层 overflow-x:auto 吃掉左右边缘渐隐 */
+.mdans .mdk .mdk-hs>.mdk-pre{overflow-x:visible;width:max-content;min-width:100%}
+.mdk-copy,.mdt-copy{display:inline-flex;align-items:center;gap:4px;height:22px;padding:0 6px;border:0;border-radius:5px;background:transparent;
+  color:var(--t3);font:11px/1 var(--font);cursor:pointer;white-space:nowrap;flex-shrink:0}
+.mdk-copy:hover,.mdt-copy:hover{color:var(--t1);background:var(--hover)}
+.mdk-copy svg,.mdt-copy svg{width:12px;height:12px}
+.mdans :is(.mdk-copy,.mdt-copy) span{color:inherit}
+/* 行底色铺满最长一行：横向滚到右边也不断 */
+.mdans .mdk .mdk-diff{padding-left:0;padding-right:0}
+.mdk-diff code{display:block;width:max-content;min-width:100%}
+.mdk-diff code>span{display:block;padding:0 10px}
+.mdk-diff .dl-add{background:color-mix(in srgb,var(--done) 13%,transparent);color:var(--t1)}
+.mdk-diff .dl-del{background:color-mix(in srgb,var(--fail) 12%,transparent);color:var(--t1)}
+.mdk-diff .dl-hunk{color:var(--accent-t)}
+.mdk-diff .dl-file{color:var(--t3)}
+
+/* 高亮（lowlight 的类名）：一套收着的颜色，深浅各一；挂在 .mdk 下，压过 reading 里 .mdans span 的正文色 */
+.mdk :is(.hljs-comment,.hljs-quote){color:var(--t3)}
+.mdk :is(.hljs-keyword,.hljs-selector-tag,.hljs-literal,.hljs-doctag){color:#b7a2ff}
+.mdk :is(.hljs-string,.hljs-regexp){color:#8fd4a8}
+.mdk :is(.hljs-number,.hljs-symbol,.hljs-bullet){color:#e8b780}
+.mdk :is(.hljs-title,.hljs-section){color:#86b6ff}
+.mdk :is(.hljs-attr,.hljs-attribute,.hljs-variable,.hljs-template-variable,.hljs-type,.hljs-built_in,.hljs-property){color:#e3a6cf}
+.mdk :is(.hljs-meta,.hljs-tag,.hljs-params){color:var(--t2)}
+.mdk .hljs-addition{color:#8fd4a8}
+.mdk .hljs-deletion{color:#f19a9a}
+.mdk .hljs-emphasis{font-weight:500}
+.mdk .hljs-strong{font-weight:600}
+&.light .mdk :is(.hljs-keyword,.hljs-selector-tag,.hljs-literal,.hljs-doctag){color:#6a3fd1}
+&.light .mdk :is(.hljs-string,.hljs-regexp){color:#18794e}
+&.light .mdk :is(.hljs-number,.hljs-symbol,.hljs-bullet){color:#a1531a}
+&.light .mdk :is(.hljs-title,.hljs-section){color:#1d5fc2}
+&.light .mdk :is(.hljs-attr,.hljs-attribute,.hljs-variable,.hljs-template-variable,.hljs-type,.hljs-built_in,.hljs-property){color:#9b3a86}
+&.light .mdk .hljs-addition{color:#18794e}
+&.light .mdk .hljs-deletion{color:#b42318}
+
+/* 任务清单：不要圆点，方框代替复选框，做完的打勾 */
+.mdans .contains-task-list{list-style:none;padding-left:2px}
+.mdans .contains-task-list .contains-task-list{padding-left:20px}
+.mdans .task-list-item{list-style:none}
+.mdans .task-list-item::marker{content:none}
+.mdans .task-list-item>input[type=checkbox]{appearance:none;-webkit-appearance:none;position:relative;width:14px;height:14px;margin:0 8px 0 0;
+  vertical-align:-2px;border:1.5px solid var(--t3);border-radius:4px;background:transparent;pointer-events:none}
+.mdans .task-list-item>input[type=checkbox]:checked{border-color:var(--done);background:var(--done)}
+.mdans .task-list-item>input[type=checkbox]:checked::after{content:"";position:absolute;left:3.5px;top:.5px;width:4px;height:8px;
+  border:solid #fff;border-width:0 2px 2px 0;transform:rotate(45deg)}
+}
+@media (max-width:767px){
+  .cv .mdm{--n:2}
+  .cv .mdm-v{font-size:20px}
+}
+
+/* 图解（figure）：Covey 出好的图，宽到 360 按原比例；多档时上面一排分段按钮，选中的那档描边加深、字加粗（不用橙、红），说明小灰字在下面 */
+.mdf{margin:0;max-width:360px;display:flex;flex-direction:column;gap:8px}
+.mdf-seg{display:flex;flex-wrap:wrap;gap:4px}
+.mdf-seg button{font:inherit;font-size:12px;line-height:1;padding:6px 10px;border-radius:8px;border:1px solid var(--line);background:transparent;color:var(--t2);cursor:pointer}
+.mdf-seg button.on{border-color:var(--t3);color:var(--t1);font-weight:600}
+.mdf-img{display:block;width:100%;padding:0;border:0;background:transparent;cursor:zoom-in;text-align:left}
+.mdf-img img{display:block;width:100%;height:auto;border-radius:14px}
+.mdf-wait{display:block;width:100%;aspect-ratio:4/5;border-radius:14px;background:var(--line)}
+.mdf-cap{margin:0;font-size:12px;line-height:1.5;color:var(--t2)}
+
+/* 智能 UI 的 ui 块：贴着正文不套外框，输入一排、指标两列（窄屏一列），颜色只用令牌（docs/ui.md 2.2：不用橙红说状态以外的事） */
+.uib{display:flex;flex-direction:column;gap:10px;max-width:560px;container-type:inline-size}
+.uib-title{font-weight:600}
+.uib-sum{font-size:12px;color:var(--t3)}
+.uib-stack{display:flex;flex-direction:column;gap:10px}
+.uib-grid{display:grid;grid-template-columns:repeat(var(--n),minmax(0,1fr));gap:8px}
+@container (max-width:520px){.uib-grid{grid-template-columns:repeat(min(var(--n),2),minmax(0,1fr))}}
+.uib-card{display:flex;flex-direction:column;gap:8px;padding:10px 12px;border:1px solid var(--line);border-radius:10px}
+.uib-h{font-weight:600}
+.uib-text{margin:0}
+.uib-k{display:flex;justify-content:space-between;gap:8px;font-size:12px;color:var(--t3)}
+.uib-metric{padding:6px 10px;border-radius:8px;box-shadow:inset 0 0 0 1px var(--line)}
+.uib-v{font-size:20px;font-weight:600;font-variant-numeric:tabular-nums}
+.uib-u{margin-left:4px;font-size:12px;font-weight:400;color:var(--t3)}
+.uib-info{color:var(--accent-t)}
+.uib-ok{color:var(--done)}
+.uib-warn{color:var(--t1)}
+.uib-tab{font-variant-numeric:tabular-nums;color:var(--t1)}
+.uib-field{display:flex;flex-direction:column;gap:4px}
+.uib-seg{display:flex;flex-wrap:wrap;gap:4px}
+.uib-seg button{font:inherit;font-size:12px;line-height:1;padding:6px 10px;border-radius:8px;border:1px solid var(--line);background:transparent;color:var(--t2);cursor:pointer}
+.uib-seg button.on{border-color:var(--t3);color:var(--t1);font-weight:600}
+.uib-field select,.uib-field input[type=range]{font:inherit;max-width:320px}
+.uib-switch{display:flex;align-items:center;gap:6px;font-size:13px}
+.uib-kv{display:grid;grid-template-columns:auto 1fr;gap:4px 12px;margin:0}
+.uib-kv div{display:contents}
+.uib-kv dt{color:var(--t3);font-size:12px}
+.uib-kv dd{margin:0;font-variant-numeric:tabular-nums}
+.uib-progress{display:grid;grid-template-columns:auto 1fr auto;align-items:center;gap:8px}
+.uib-bar{height:6px;border-radius:3px;background:var(--line)}
+.uib-bar i{display:block;height:100%;border-radius:3px;background:var(--a1)}
+.uib-table{overflow-x:auto}
+.uib-table table{border-collapse:collapse;font-size:13px}
+.uib-table th,.uib-table td{padding:4px 10px;border-bottom:1px solid var(--line);text-align:left}
+.uib-callout{padding:1px 0 1px 12px;border-left:2px solid var(--line2)}
+.uib-chart{margin:0;max-width:420px}
+.uib-chart svg{display:block;width:100%;height:auto}
+.uib-chart figcaption{font-size:12px;color:var(--t3)}
+.uib-btn{align-self:flex-start;font-size:13px}

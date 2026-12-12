@@ -1,0 +1,207 @@
+/* 话题页底部实时交付胶囊（TopicDeliveryCapsule.tsx）：单源 --ui-* 令牌、全量 @layer ui / @layer phone / @layer state */
+@layer ui {
+  .cv .tdc-dock {
+    flex: none;
+    width: 100%;
+    padding: 0 24px 10px;
+    display: flex;
+    justify-content: center;
+    background: transparent;
+  }
+
+  .cv .tdc-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    max-width: 740px;
+    min-height: 32px;
+    padding: 6px 12px;
+    border-radius: var(--ui-r-pill);
+    border: 1px solid var(--ui-line);
+    background: var(--ui-surface);
+    color: var(--ui-ink);
+    font-size: 12px;
+    line-height: 1.4;
+    text-decoration: none;
+    box-shadow: var(--ui-shadow-hairline);
+    transition: background-color var(--ui-dur-color) var(--ui-ease), border-color var(--ui-dur-color) var(--ui-ease);
+    min-width: 0;
+  }
+
+  .cv .tdc-bar:hover {
+    background: var(--ui-inset);
+    border-color: var(--ui-line-strong);
+  }
+
+  .cv .tdc-bar:focus-visible {
+    outline: 2px solid var(--ui-ring);
+    outline-offset: 2px;
+  }
+
+  .cv .tdc-bar.tone-brand {
+    border-color: color-mix(in srgb, var(--ui-brand) 32%, var(--ui-line));
+    background: color-mix(in srgb, var(--ui-brand-tint) 52%, var(--ui-surface));
+  }
+
+  .cv .tdc-bar.tone-warn {
+    border-color: color-mix(in srgb, var(--ui-warn) 34%, var(--ui-line));
+    background: color-mix(in srgb, var(--ui-warn-tint) 56%, var(--ui-surface));
+  }
+
+  .cv .tdc-bar.tone-err {
+    border-color: color-mix(in srgb, var(--ui-err) 34%, var(--ui-line));
+    background: color-mix(in srgb, var(--ui-err-tint) 56%, var(--ui-surface));
+  }
+
+  .cv .tdc-bar.tone-ok {
+    border-color: color-mix(in srgb, var(--ui-ok) 28%, var(--ui-line));
+    background: var(--ui-surface);
+  }
+
+  .cv .tdc-lamp {
+    position: relative;
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: var(--ui-ink-3);
+  }
+
+  .cv .tdc-lamp.lamp-pulse-brand {
+    background: var(--ui-brand);
+  }
+
+  .cv .tdc-lamp.lamp-pulse-warn,
+  .cv .tdc-lamp.lamp-steady-warn {
+    background: var(--ui-warn);
+  }
+
+  .cv .tdc-lamp.lamp-steady-ok {
+    background: var(--ui-ok);
+  }
+
+  .cv .tdc-lamp.lamp-steady-err {
+    background: var(--ui-err);
+  }
+
+  .cv .tdc-lamp.is-pulse::after {
+    content: "";
+    position: absolute;
+    inset: -4px;
+    border-radius: 50%;
+    border: 1.5px solid currentColor;
+    pointer-events: none;
+    animation: tdc-lamp-ring 1.6s var(--ui-ease) infinite;
+  }
+
+  .cv .tdc-lamp.lamp-pulse-brand.is-pulse {
+    color: var(--ui-brand);
+  }
+
+  .cv .tdc-lamp.lamp-pulse-warn.is-pulse {
+    color: var(--ui-warn);
+  }
+
+  .cv .tdc-label {
+    flex: none;
+    font-weight: 600;
+    color: var(--ui-ink);
+  }
+
+  .cv .tdc-detail {
+    flex: 1;
+    min-width: 0;
+    color: var(--ui-ink-2);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .cv .tdc-sha {
+    flex: none;
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--ui-ink-3);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .cv .tdc-go {
+    margin-left: auto;
+    flex: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    color: var(--ui-brand-ink);
+    font-weight: 500;
+  }
+
+  .cv .tdc-go svg {
+    width: 14px;
+    height: 14px;
+    flex: none;
+  }
+
+  .cv .tdc-detail ~ .tdc-go {
+    margin-left: 0;
+  }
+
+  .cv:not(.m).has-plat-badge .sp-stage.is-split > .kp[data-corner="bottom-right"] .tdc-dock {
+    padding-right: var(--wm-clear);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .cv .tdc-lamp.is-pulse::after {
+      animation: none;
+      opacity: 0.45;
+    }
+  }
+}
+
+@keyframes tdc-lamp-ring {
+  0% {
+    opacity: 0.7;
+    transform: scale(0.85);
+  }
+  70%, 100% {
+    opacity: 0;
+    transform: scale(1.65);
+  }
+}
+
+@layer phone {
+  @media (max-width: 767px) {
+    .cv .tdc-dock {
+      padding: 4px 12px calc(8px + var(--sa-b, 0px));
+    }
+
+    .cv.m.has-plat-badge .tdc-dock {
+      padding-right: var(--wm-clear);
+    }
+
+    .cv.m.has-plat-badge .tdc-bar:has([data-slot="badge"]) .tdc-detail {
+      display: none;
+    }
+
+    .cv .tdc-bar {
+      min-height: var(--hit);
+      padding: 8px 12px;
+      border-radius: var(--ui-r-card);
+      gap: 6px;
+    }
+
+    .cv .tdc-sha {
+      display: none;
+    }
+
+    .cv .tdc-go span {
+      display: none;
+    }
+  }
+}
+
+@layer state {
+  .cv.m.kb-open .tdc-dock {
+    display: none;
+  }
+}

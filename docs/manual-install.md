@@ -1,36 +1,18 @@
 # 手工安装
 
-新装用 `./install`（见[安装](install.md)），不用看本文。本文写给要手工控制每一步的人：旧安装脚本怎么用、怎么确定 owner 并启动、装好后怎么验收。飞书应用要有什么、怎么手动配见[飞书应用配置](feishu-app.md)。服务装好以后的日常操作、升级和排障见[运维指南](operations.md)。
+新装用 `./install`（见[安装](install.md)），不用看本文。本文写给要手工控制每一步的人：每一步用哪条命令、怎么确定 owner 并启动、装好后怎么验收。飞书应用要有什么、怎么手动配见[飞书应用配置](feishu-app.md)。
 
-`./install`（[安装](install.md)）取代了下面这套；旧脚本 `scripts/setup_harness_bridge.sh` 和 `scripts/bootstrap_harness_bridge.sh` 仍可用、不再推荐（`./install` 和 `deploy_bridge.sh` 也调 bootstrap），只在需要手工控制每一步时用。
+`./install`（[安装](install.md)）把下面几步连起来做。原来串起这几步的旧安装脚本 `scripts/setup_harness_bridge.sh` 在 `0.2.0` 之后删掉了；最后一步注册服务的 `scripts/bootstrap_harness_bridge.sh` 照常在用（`./install` 和 `deploy_bridge.sh` 也调它）。
 
-## 运行安装脚本
+## 安装前的几步
 
-给机器人用一个单独命名的 lark-cli profile（下例为 `my-bot`）。第一次加 `--no-start`，只做本机安装和登录：
+给机器人用一个单独命名的 lark-cli profile（下例为 `my-bot`）。下面这些不安装 Harness 或扩展的运行环境，不开通模型账号，也不注册开机自启：
 
-```bash
-./scripts/setup_harness_bridge.sh --profile my-bot --workdir /absolute/workspace --no-start
-```
-
-安装时用到的参数如下，其余（`--app-id`、`--state-dir`、`--skip-login`、`--skip-ext-tools`、`--non-interactive`、`--lark-domains`）见 `--help`：
-
-| 参数 | 含义 |
-| --- | --- |
-| `--profile NAME` | 机器人应用的 lark-cli profile，默认 `harness` |
-| `--workdir DIR` | 默认工作区，必须已存在，默认当前目录 |
-| `--no-start` | 只安装和检查，不注册、不启动机器人 |
-| `--skip-app-setup` | 不检查、不补飞书应用的配置 |
-| `--harness-config FILE` | 各 Harness 的启动参数（JSON），见[启动机器人](#启动机器人) |
-| `--owner OPEN_ID` / `--pairing-file FILE` | 指定 owner，见[启动机器人](#启动机器人) |
-
-脚本依次做下面几件事；它不安装 Harness 或扩展的运行环境，不开通模型账号，也不注册开机自启：
-
-- 检查 Bash、Python 和 `rsync`，报告找到的 Harness；一个都没有就在改动任何东西之前退出；
-- 把本仓库 `skills/` 下的每个 Skill 同步到 `${CODEX_HOME:-~/.codex}/skills` 和 `${CLAUDE_HOME:-~/.claude}/skills`，同名目录整个替换；
-- 缺少 `lark-cli` 时用 `npm install -g @larksuite/cli` 安装；
-- profile 不存在时用 `lark-cli config init --new` 创建应用配置，再运行 `lark-cli auth login`，最后用 `auth status --verify` 确认；
-- 检查飞书应用缺不缺 Bridge 要用的权限、事件、回调和菜单；缺了就在终端画一个二维码，用飞书手机端扫码登录开发者后台，浏览器补上并发布新版本，再回读核对（第一次先在数据根装浏览器环境，约 200 MB）；
-- 没加 `--no-start` 时读取 profile 的 appId，注册并启动机器人（见[启动机器人](#启动机器人)）。
+- 确认 Bash、Python 和 `rsync` 都在，要用的 Harness 的命令（`codex`、`claude` 等）在 PATH 里；
+- `./scripts/install_skills.sh`：把本仓库 `skills/` 下的每个 Skill 同步到 `${CODEX_HOME:-~/.codex}/skills` 和 `${CLAUDE_HOME:-~/.claude}/skills`，同名目录整个替换；
+- 缺少 `lark-cli` 时 `npm install -g @larksuite/cli`；
+- profile 不存在时用 `lark-cli config init --new` 创建应用配置，再 `lark-cli --profile my-bot auth login`，最后 `auth status --verify` 确认；
+- `python3 -B bin/covey_app_setup.py check --profile my-bot` 检查飞书应用缺不缺 Bridge 要用的权限、事件、回调和菜单；缺了用 `apply`：在终端画一个二维码，用飞书手机端扫码登录开发者后台，浏览器补上并发布新版本，再回读核对（第一次先在数据根装浏览器环境，约 200 MB）。
 
 按终端给出的浏览器链接完成应用创建和用户授权。已有 profile 会复用；不要拿正在被别的服务使用的应用来装。需要手工创建时：
 
@@ -43,7 +25,7 @@ lark-cli --profile my-bot auth login --domain im,docs,drive,contact
 
 ## 配置飞书应用
 
-一般不用自己做：安装脚本在 lark-cli 登录后检查应用，缺的权限、事件、回调和菜单扫码后由浏览器补上并发布（`bin/covey_app_setup.py`）；升级后 Bridge 自己再查，缺了在私聊发「飞书应用待补」卡。应用要有什么、自动补齐怎么做、它做不了时怎么在开发者后台手工配，见[飞书应用配置](feishu-app.md)。
+一般不用自己做：`./install` 在 lark-cli 登录后检查应用，缺的权限、事件、回调和菜单扫码后由浏览器补上并发布（`bin/covey_app_setup.py`，手工装时就是上面的 `check`、`apply`）；升级后 Bridge 自己再查，缺了在私聊发「飞书应用待补」卡。应用要有什么、自动补齐怎么做、它做不了时怎么在开发者后台手工配，见[飞书应用配置](feishu-app.md)。
 
 ## 启动机器人
 
@@ -61,16 +43,16 @@ export COVEY_DATA_HOME=/absolute/harness-bridge-data
 
 ```bash
 APP_ID=cli_xxx
-STATE_DIR="$(python3 -B bin/covey_paths.py "harness-$APP_ID" --new)"
+STATE_DIR="$(python3 -B bin/covey_paths.py "harness-$APP_ID")"
 python3 -B bin/covey_pairing.py --state-dir "$STATE_DIR" --app-id "$APP_ID"
 ```
 
-把输出里的 `pairing_file` 用 `--pairing-file` 传给安装脚本，机器人起来后在与它的单聊里发送 `message` 的内容（形如 `/pair ...`）。机器人回复“已绑定你的身份。发送任务后，在该消息下选择模型、推理强度和工作区。”即绑定成功，口令文件随之删除。口令 24 小时内有效；绑定前机器人不处理任何消息和卡片；已有 owner 时不能生成口令，也不能用口令替换 owner。不要把口令发到群聊。
+把输出里的 `pairing_file` 用 `--pairing-file` 传给下一步的注册命令，机器人起来后在与它的单聊里发送 `message` 的内容（形如 `/pair ...`）。机器人回复“已绑定你的身份。发送任务后，在该消息下选择模型、推理强度和工作区。”即绑定成功，口令文件随之删除。口令 24 小时内有效；绑定前机器人不处理任何消息和卡片；已有 owner 时不能生成口令，也不能用口令替换 owner。不要把口令发到群聊。
 
-**3. 启动。** 去掉 `--no-start` 重新运行：
+**3. 启动。** 注册并启动机器人（`--owner OPEN_ID` 或 `--pairing-file FILE` 见上一步）：
 
 ```bash
-./scripts/setup_harness_bridge.sh --profile my-bot --workdir /absolute/workspace \
+./scripts/bootstrap_harness_bridge.sh --profile my-bot --app-id "$APP_ID" --workdir /absolute/workspace \
   --harness-config "$COVEY_DATA_HOME/harnesses.json"
 ```
 
@@ -80,7 +62,7 @@ python3 -B bin/covey_pairing.py --state-dir "$STATE_DIR" --app-id "$APP_ID"
 {"harnesses": {"claude": {"args": ["--claude-cmd", "/absolute/bin/claude"]}}}
 ```
 
-这一步调用 `scripts/bootstrap_harness_bridge.sh`：把机器人注册为托管服务（清单在 `$COVEY_DATA_HOME/bridge-services/`，状态目录默认 `$COVEY_DATA_HOME/harness-<APP_ID>/`），需要时拉起 Manager，打印服务状态。服务清单记录的是这次运行的脚本所在目录，之后在这个检出里 `git pull` 会改变下次启动的代码；长期使用建议换成固定的 release 目录，见[升级与回滚](deploy.md#升级与回滚)。
+`scripts/bootstrap_harness_bridge.sh` 把机器人注册为托管服务（清单在 `$COVEY_DATA_HOME/bridge-services/`，状态目录默认 `$COVEY_DATA_HOME/harness-<APP_ID>/`），需要时拉起 Manager，打印服务状态。服务清单记录的是这次运行的脚本所在目录，之后在这个检出里 `git pull` 会改变下次启动的代码；长期使用建议换成固定的 release 目录，见[升级与回滚](deploy.md#升级与回滚)。
 
 **4. 确认就绪。**
 
@@ -103,7 +85,7 @@ grep 'ready event_key=' "$STATE_DIR/bridge.log" | tail -n 2
 
 在飞书里依次完成下面五步，全部通过才算安装完成。本地测试不能代替飞书客户端里的点击和回调。卡片和按钮的完整用法见[使用指南](usage.md)。
 
-1. 在与机器人的单聊发送“只告诉我当前工作目录，不修改文件”。消息下出现启动卡；选模型、思考预算和工作区，运行方式保持默认的“原目录运行”，点“开始任务”。核对答案里的目录与所选工作区一致。
+1. 在与机器人的单聊发送“只告诉我当前工作目录，不修改文件”。消息下出现启动卡；选模型和思考预算，点“开始任务”。核对答案里的目录与主目录（`--workdir`）一致。
 2. 在同一话题追问“我刚才问了什么”，确认延续了上下文；再在主聊天另发一条消息，确认它开了一个独立的新话题。
 3. 发送“等待 30 秒后报告当前目录，不修改文件”，执行中点任务卡上的“停止”。核对这个任务停下，其他话题不受影响。
 4. 对支持原生问答的 Harness（见[支持的 Harness](harnesses.md#支持的-harness)），发送“先问我希望使用中文还是英文，收到回答再继续”。提交回答后，卡片显示明确的状态，任务继续执行。
@@ -113,10 +95,9 @@ grep 'ready event_key=' "$STATE_DIR/bridge.log" | tail -n 2
 
 | 现象 | 优先核对 |
 | --- | --- |
-| `no usable Harness found` | CLI 是否在当前 PATH 里；扩展的运行环境是否通过它自己的检查（见扩展 README） |
-| `lark-cli missing and npm is not available`，或装完仍找不到 `lark-cli` | Node/npm 是否可用、npm 全局安装目录是否在 PATH 里；不要因为命令找不到就反复创建应用 |
-| `lark-cli auth missing for profile ...` | 去掉 `--skip-login` / `--non-interactive` 重新运行，完成浏览器授权 |
-| `profile ... belongs to ..., not --app-id ...` | `--profile` 和 `--app-id` 不是同一个应用 |
+| 启动卡里一个 Harness 都没有 | CLI 是否在服务的 PATH 里；扩展的运行环境是否通过它自己的检查（见扩展 README） |
+| 找不到 `lark-cli`，或装完仍找不到 | Node/npm 是否可用、npm 全局安装目录是否在 PATH 里；不要因为命令找不到就反复创建应用 |
+| `lark-cli auth status --verify` 不通过 | `lark-cli --profile <名字> auth login` 重新完成浏览器授权 |
 | `only non-secret proxy URLs without credentials can be persisted` | 代理 URL 带了用户名或密码，不能写进服务清单；换不带凭据的代理再注册 |
 | `--check-runtime` 输出 `"ok": false` | 按 `error` 对照扩展自己的 README 里的检查项 |
 | 发消息后没有启动卡 | 两行 `ready event_key=...` 是否都在；订阅、权限、发布是否都在同一个应用上；发消息的人是不是 owner |

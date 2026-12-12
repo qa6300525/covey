@@ -39,6 +39,7 @@ def child_process_env(workdir: Path | None = None, *, device: dict | None = None
                  "; dropped: " + ", ".join(dropped) if dropped else "")
         return env
     env = os.environ.copy()
+    env["GIT_PAGER"] = "cat"
     if workdir is not None:
         # subprocess cwd does not update inherited PWD for tools reading env.
         env["PWD"] = str(Path(workdir).resolve())

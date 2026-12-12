@@ -1,0 +1,258 @@
+{
+  "index_version": 1,
+  "market_id": "covey-official",
+  "name": "Covey 官方插件目录",
+  "trust_tier": "official",
+  "updated_at": "2026-12-11T15:56:53Z",
+  "plugins": [
+    {
+      "id": "mac-use",
+      "category": "tool",
+      "tags": [
+        "mac",
+        "browser",
+        "device"
+      ],
+      "featured": false,
+      "manifest": {
+        "manifest_version": 1,
+        "id": "mac-use",
+        "name": "Mac Use",
+        "version": "1.1.2",
+        "description": "借你的 Mac 打开证书网页或操作桌面软件",
+        "publisher": "Covey 官方",
+        "homepage": "https://github.com/ericxk/covey",
+        "license": "MIT",
+        "official_protocol": true,
+        "risk_notice": "",
+        "engines": {
+          "covey": ">=0.3.1",
+          "plugin_protocol": 1
+        },
+        "runtime": {
+          "kind": "python_venv",
+          "entry": [
+            "python",
+            "-I",
+            "run.py"
+          ],
+          "python_requires": ">=3.9",
+          "activation": "on_call",
+          "idle_timeout_seconds": 600,
+          "ready_timeout_seconds": 20,
+          "rpc_timeout_seconds": 30
+        },
+        "contributes": {
+          "declarative": {
+            "skills": [
+              {
+                "name": "covey-mac-use",
+                "path": "skills/covey-mac-use",
+                "scopes": [
+                  "topic"
+                ],
+                "description_bytes_max": 1024
+              }
+            ]
+          },
+          "settings_pages": [
+            {
+              "id": "mac_use",
+              "title": "我的 Mac",
+              "icon": "compass",
+              "description": "查看已连接的 Mac，或生成新 Mac 的接入命令"
+            }
+          ]
+        },
+        "permissions": {
+          "network_hosts": [],
+          "local_data": true,
+          "home_read": true,
+          "write_confirmation": "confirm_always",
+          "risk_level": "high",
+          "summary": [
+            "经你在 Covey 登记的 Mac，在它开着的浏览器里后台开临时标签页读网页、截图，绝不拷贝证书或 Cookie",
+            "用家目录里的 SSH 配置连 Mac；只有你在设置页点添加时，才在 ~/.ssh 生成专用钥匙、写 ssh 别名并登记设备",
+            "你把某台 Mac 切到桌面操控档、并在那台 Mac 上装好桌面助手后，才看屏幕、读控件、点按和输入；锁屏时一律不动",
+            "终端、系统设置、钥匙串和密码管理器每次操作都要你批准；办公主力机的桌面操控 30 分钟自动关，期间每次写操作都问你"
+          ]
+        }
+      },
+      "packages": [
+        {
+          "platforms": [
+            "any"
+          ],
+          "url": "packages/mac-use-1.1.2.tar.gz",
+          "sha256": "6b3c9c508a3b7990d9c3a978f02961868bd56b7d2c7b42802e2104dced3772b2",
+          "size_bytes": 89509
+        }
+      ]
+    },
+    {
+      "id": "wechat-ilink",
+      "category": "channel",
+      "tags": [
+        "wechat",
+        "im",
+        "channel"
+      ],
+      "featured": true,
+      "manifest": {
+        "manifest_version": 1,
+        "id": "wechat-ilink",
+        "name": "微信",
+        "version": "1.0.0",
+        "description": "在微信里和 Covey 聊天",
+        "publisher": "Covey 官方",
+        "homepage": "https://github.com/ericxk/covey",
+        "license": "MIT",
+        "official_protocol": true,
+        "risk_notice": "",
+        "engines": {
+          "covey": ">=0.3.0",
+          "plugin_protocol": 1
+        },
+        "runtime": {
+          "kind": "python_venv",
+          "entry": [
+            "python",
+            "-I",
+            "plugin_main.py"
+          ],
+          "python_requires": ">=3.10",
+          "requirements": "requirements.txt",
+          "activation": "on_startup",
+          "idle_timeout_seconds": 600,
+          "ready_timeout_seconds": 30,
+          "rpc_timeout_seconds": 60
+        },
+        "contributes": {
+          "connector": {
+            "id": "wechat-ilink",
+            "capabilities": [
+              "status",
+              "auth"
+            ],
+            "connection_provider": "wechat_ilink",
+            "read_tools": [],
+            "write_actions": []
+          },
+          "channel": {
+            "id": "wechat",
+            "display_name": "微信 1v1",
+            "connection_provider": "wechat_ilink",
+            "capabilities": {
+              "format": "plain",
+              "max_text": 3500,
+              "asks": "text",
+              "rich_cards": false,
+              "cardkit_stream": false,
+              "threads": false,
+              "reactions": false,
+              "pins": false,
+              "menus": false,
+              "typing": true,
+              "edit_message": false,
+              "recall": false,
+              "images_in": true,
+              "files_in": true,
+              "voice_in": true,
+              "images_out": true,
+              "files_out": true,
+              "supports_group": false,
+              "reply_window_hours": 24
+            },
+            "yields": []
+          }
+        },
+        "auth": {
+          "connection_provider": "wechat_ilink",
+          "mode": "multi_step",
+          "supported_steps": [
+            "qr",
+            "scanned",
+            "pin",
+            "external_verify"
+          ],
+          "requires_login_after_install": true
+        },
+        "configuration": {
+          "type": "object",
+          "title": "微信 1v1 机器人设置",
+          "additionalProperties": false,
+          "properties": {
+            "space_mode": {
+              "type": "string",
+              "title": "对话空间",
+              "description": "默认与网页和飞书共用同一个管家、话题和记忆；切换为独立空间则单独分开管理对话。",
+              "default": "shared",
+              "oneOf": [
+                {
+                  "const": "shared",
+                  "title": "共用默认空间（推荐）"
+                },
+                {
+                  "const": "isolated",
+                  "title": "独立对话空间"
+                }
+              ]
+            },
+            "send_typing": {
+              "type": "boolean",
+              "title": "显示“对方正在输入…”",
+              "description": "处理回复期间每 5 秒刷新一次输入状态，回复发出后自动取消。",
+              "default": true
+            },
+            "max_text_chars": {
+              "type": "integer",
+              "title": "单条消息最长字数",
+              "description": "回复较长时按此字数自动分段发送，避免拆断代码块（建议保持 3500）。",
+              "default": 3500,
+              "minimum": 1000,
+              "maximum": 4000
+            },
+            "receive_voice_transcript": {
+              "type": "boolean",
+              "title": "自动接收微信语音转文字",
+              "description": "收到微信语音消息时，直接使用微信自带的文字转写作为消息内容。",
+              "default": true
+            }
+          }
+        },
+        "secrets": [],
+        "settings_check": {
+          "enabled": true,
+          "timeout_seconds": 10
+        },
+        "permissions": {
+          "network_hosts": [
+            "*.weixin.qq.com",
+            "weixin110.qq.com"
+          ],
+          "local_data": true,
+          "connections": [
+            "wechat_ilink"
+          ],
+          "write_confirmation": "confirm_external",
+          "risk_level": "low",
+          "summary": [
+            "只连接腾讯官方 *.weixin.qq.com 与 weixin110.qq.com 接口收发微信消息",
+            "在本机加密保存微信机器人登录凭据，不写入明文配置文件",
+            "作为微信 1v1 私聊渠道收发文字、图片与文件，并在本地保留近期 1000 条消息摘要用于还原引用"
+          ]
+        }
+      },
+      "packages": [
+        {
+          "platforms": [
+            "any"
+          ],
+          "url": "packages/wechat-ilink-1.0.0.tar.gz",
+          "sha256": "17351ad2cca82003fde70e392d225b97c02e23027014905d363d6fd246a3c702",
+          "size_bytes": 31762
+        }
+      ]
+    }
+  ]
+}

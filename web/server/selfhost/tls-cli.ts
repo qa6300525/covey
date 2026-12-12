@@ -1,5 +1,5 @@
 /**
- * 命令行：保证自签证书在（安装器和 web_selfhost.py 在服务起来前就生成它，好把指纹告诉主人）。
+ * 命令行：保证自签证书在（安装器和 web_selfhost.py 在服务起来前就生成它，好把指纹告诉用户）。
  *   node tls-cli.js --dir <tls 目录> --names a,b
  * stdout 一行 JSON：{cert,key,fingerprint,not_after,names,generated}；出错退出 1，原因写 stderr。
  */

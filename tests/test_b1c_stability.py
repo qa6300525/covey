@@ -12,7 +12,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from covey.app import project_loop, redelivery
+from covey.app.project import project_loop
+from covey.app.turns import redelivery
 from covey.backends.agy import bridge as agy_bridge
 from covey.backends.agy import custom_agents
 from covey.backends.claude import completion as claude_completion
@@ -177,7 +178,7 @@ class B1CStabilityTests(unittest.TestCase):
         self.assertFalse(agy_bridge.ended(""))
 
         events = []
-        adapter = agy_bridge.AntigravityEventAdapter(lambda k, d: events.append((k, d)), model="gemini-4")
+        adapter = agy_bridge.AntigravityEventAdapter(lambda k, d: events.append((k, d)))
         control = agy_bridge.AgyControl(lambda k, d: None)
         adapter.control = control
         adapter.accept({

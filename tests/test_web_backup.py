@@ -45,7 +45,7 @@ class SnapshotTest(unittest.TestCase):
         key.write_text("fake-key-for-tests\n")
         config = self.root / "web.json"
         write_json(config, {"base_url": f"http://127.0.0.1:{server.server_address[1]}/openapi", "key_file": str(key)})
-        return seen, {"COVEY_WEB": "1", "COVEY_WEB_CONFIG": str(config), "COVEY_WEB_SELFHOST": "1"}
+        return seen, {"COVEY_WEB_CONFIG": str(config), "COVEY_WEB_SELFHOST_DIR": "/absolute/page"}
 
     def test_the_page_is_asked_with_the_key_and_its_dump_is_the_member(self):
         seen, environ = self.page()
@@ -55,7 +55,7 @@ class SnapshotTest(unittest.TestCase):
 
     def test_off_or_not_applicable_asks_nothing(self):
         seen, environ = self.page()
-        for change, reason in (({"COVEY_WEB_SELFHOST": "0"}, None), ({"COVEY_WEB_SELFHOST": ""}, None), ({"COVEY_WEB": "0"}, "COVEY_WEB 没开"),
+        for change, reason in (({"COVEY_WEB_SELFHOST_DIR": ""}, None), ({"COVEY_WEB_SELFHOST_DIR": "relative"}, None),
                                ({"COVEY_WEB_CONFIG": ""}, "COVEY_WEB_CONFIG 没设")):
             name, data, info = web_backup.snapshot({**environ, **change})
             self.assertEqual((name, data), (None, None))

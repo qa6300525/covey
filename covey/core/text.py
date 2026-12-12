@@ -446,7 +446,7 @@ def shown_command(detail):
 def tool_detail(inputs, keys, fallback="", said=""):
     """A tool step's one-line detail: the first of ``keys`` that ``inputs`` has (each backend keeps its own
     order: Claude shows Grep's pattern, dsh its path), else ``fallback``. ``said``: what the model said
-    the call is for beside its parameters (Antigravity's toolSummary, backends/agy/bridge.py), which leads the
+    the call is for beside its parameters (Antigravity's toolSummary, backends/agy/trajectory.py), which leads the
     detail ("<purpose> · <parameter>"). A command leads with the model's own one-line purpose: ``said``, its
     description (Claude Code's), else a comment it began the command with (``command_purpose``); a URL loses its
     query and fragment, which may carry a token (dsh showed ``?token=…`` on the card and in traces/)."""
@@ -499,7 +499,7 @@ def cut(text, limit, *, beyond=False, strip=False):
 
 
 def kept_lines(text) -> str:
-    """``text`` with its lines kept, for words shown as Markdown (a lead's note, app/project_tools.py text_of ``lines``): each
+    """``text`` with its lines kept, for words shown as Markdown (a lead's note, app/project/project_tools.py text_of ``lines``): each
     line's indent past the one all lines share kept (a nested list item's), tabs as two spaces, its other whitespace runs one
     space, nothing at its end; the first line's indent dropped; runs of blank lines one, none at either end. Where one
     line is shown, ``cut`` (or ``" ".join(text.split())``) puts it on one line again."""
@@ -517,13 +517,13 @@ def kept_lines(text) -> str:
 
 # What zi_count counts as nothing: control characters (line breaks), combining marks, format characters (ZWJ, VS16).
 _UNCOUNTED = frozenset({"Cc", "Mn", "Me", "Cf"})
-# zi_count in words, for the tools that hold a text to it (core/butler_tool_specs.py project_note, app/project_tools.py).
+# zi_count in words, for the tools that hold a text to it (core/butler_tool_specs.py project_note, app/project/project_tools.py).
 ZI_RULE = "汉字和中文标点算 1 字，字母数字等半角字符 2 个算 1 字"
 
 
 def zi_count(text) -> int:
     """How many 字 ``text`` is as its reader counts them, the way a limit told to a model as "最多 N 字" is held (a lead's note,
-    app/project_tools.py text_of): a full-width character (汉字, 中文标点, and the East Asian ambiguous ones as → and …) is
+    app/project/project_tools.py text_of): a full-width character (汉字, 中文标点, and the East Asian ambiguous ones as → and …) is
     one, two half-width ones (letters, digits, ASCII punctuation, spaces) are one; a line break, a combining mark, a
     variation selector or a zero-width joiner (⚠️ is one 字, not two) none; rounded up. The leads
     counted so; ``len`` came to about twice that for a note with commit ids, paths and figures (T1129: the refused ones
@@ -557,6 +557,14 @@ def stamp(seconds, fmt="%m-%d %H:%M", empty="—", *, lenient=False):
     return time.strftime(fmt, time.localtime(seconds)) if seconds else empty
 
 
+def day_clock(seconds) -> str:
+    """``seconds`` (an epoch) as HH:MM today, MM-DD HH:MM before (docs/ui.md 7: 今天的只写时刻); '' without a time."""
+    if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or seconds <= 0:
+        return ""
+    today = time.localtime(seconds)[:3] == time.localtime()[:3]
+    return time.strftime("%H:%M" if today else "%m-%d %H:%M", time.localtime(seconds))
+
+
 def literal(value):
     """``value`` shown as written on a card: every Markdown and Feishu tag character escaped, newlines and tabs
     as their escapes (a file name, the owner's words)."""
@@ -581,6 +589,15 @@ def clip(text, limit):
     """Cut trace text that is already escaped for Markdown without a dangling escape or entity."""
     text = " ".join(str(text or "").split())
     return text if len(text) <= limit else re.sub(r"\\+$|&[#\w]*$", "", text[:limit]) + "…"
+
+
+# An absolute path of two parts or more: a page that may be hosted on another machine gets its last part only.
+_LOCAL_PATH = re.compile(r"(?<![\w.~/])/(?:[\w.@+-]+/)+([\w.@+-]+)/?")
+
+
+def no_paths(text) -> str:
+    """``text`` with each absolute local path as its last part ("…/worktrees/T1/covey-internal 不在…" -> "covey-internal 不在…")."""
+    return _LOCAL_PATH.sub(r"\1", str(text or ""))
 
 
 _SEGMENTS = re.compile(r"&&|\|\||[;|\n]")
@@ -637,10 +654,12 @@ def step_event(step):
 
 # A Markdown link to a file of the machine the task ran on: [报告](file:///abs/x.md), [x.py](/abs/x.py:12), [a](./a.md),
 # [b](docs/b.md). A card or the page draws it blue and neither opens it (T1046: 429 of 693 answer and relay cards of a
-# colleague's had one). Its words stay, the file named in code, so the 产物 panel's link is the one to click. A fenced
-# block or inline code is left as written (the alternation takes code first where it starts first); an image is not a link.
+# colleague's had one). Its words stay, the file named in code, so the 产物 panel's link is the one to click. A bare
+# file:///abs/x.md in the text is the file's name in code too. A fenced block or inline code is left as written (the
+# alternation takes code first where it starts first); an image is not a link.
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})[^\n]*\n[\s\S]*?(?:^ {0,3}\1[^\S\n]*$|\Z)", re.M)
-_LINK_OR_CODE = re.compile(r"`[^`\n]*`|(?<!!)\[(?P<words>[^\]\n]*)\]\(\s*<?(?P<target>[^)\s>]*)>?(?:\s+\"[^\"\n]*\")?\s*\)")
+_LINK_OR_CODE = re.compile(r"`[^`\n]*`|(?<!!)\[(?P<words>[^\]\n]*)\]\(\s*<?(?P<target>[^)\s>]*)>?(?:\s+\"[^\"\n]*\")?\s*\)"
+                           r"|(?P<bare>(?<![\w/(\[])<?file://[^\s<>()\[\]（）`'\"，。,；;、]+>?)", re.I)
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*:")
 _FILE_WORDS = re.compile(r"[/\\]|\.[A-Za-z0-9]{1,8}(?::\d+)*$")  # A path, or a name with its extension (and a line).
 
@@ -656,6 +675,10 @@ def local_target(target) -> bool:
 
 
 def _unlinked(match):
+    bare = match.group("bare")
+    if bare is not None:
+        path = bare.strip("<>").rstrip("/.:")
+        return f"`{path.rsplit('/', 1)[-1] or path}`"
     target = match.group("target")
     if target is None or not local_target(target):
         return match.group(0)
@@ -671,9 +694,10 @@ def _unlinked(match):
 
 
 def local_links(text) -> str:
-    """``text`` (Markdown) with each link to a local file (``local_target``) as its words, the file named in code."""
+    """``text`` (Markdown) with each link to a local file (``local_target``) as its words, the file named in code, and each
+    bare ``file://`` address as the file's name in code."""
     text = str(text or "")
-    if "](" not in text:
+    if "](" not in text and "file://" not in text.lower():
         return text
     out, at = [], 0
     for fence in _FENCE.finditer(text):
@@ -681,3 +705,111 @@ def local_links(text) -> str:
         at = fence.end()
     out.append(_LINK_OR_CODE.sub(_unlinked, text[at:]))
     return "".join(out)
+
+
+# Display-only shortening for narrow cards (cards/review.py reply_body): raw 45+ char local absolute paths (>= 4
+# segments) and standalone 40-char git SHAs outside fenced code blocks, Markdown links and URLs.
+_CARD_PATH_MIN = 45
+_CARD_PATH_SUFFIX = re.compile(r"(?::L?\d+(?:-L?\d+)?|#L\d+(?:-L?\d+)?)$")
+_CARD_SHA40 = re.compile(r"^[0-9a-f]{40}$")
+_CARD_TOKEN = re.compile(
+    r"!?\[[^\]\n]*\]\([^)\n]*\)"
+    r"|https?://[^\s<>\])\"'，。,；;]+"
+    r"|`(?P<code>[^`\n]+)`"
+    r"|(?P<path>(?<![\w.~:/-])(?:/|~/)(?:[^\s/'\"|;&<>()`$，。,；;：:]+/){3,}[^\s/'\"|;&<>()`$，。,；;：:]*)"
+    r"|(?P<sha>(?<![0-9a-fA-F/_=:-])[0-9a-f]{40}(?![0-9a-fA-F/_=:-]))"
+)
+
+
+def _short_card_path(path: str) -> str:
+    if len(path) < _CARD_PATH_MIN or path.startswith("//"):
+        return path
+    suffix_match = _CARD_PATH_SUFFIX.search(path)
+    suffix = suffix_match.group(0) if suffix_match else ""
+    core = path[:suffix_match.start()] if suffix_match else path
+    trailing = "/" if core.endswith("/") else ""
+    parts = [part for part in core.removeprefix("~/").strip("/").split("/") if part]
+    if len(parts) < 4:
+        return path
+    return "…/" + "/".join(parts[-2:]) + trailing + suffix
+
+
+def _short_card_sha(word: str) -> str:
+    return word[:8] if any(ch.isdigit() for ch in word) and any("a" <= ch <= "f" for ch in word) else word
+
+
+def _compact_card_match(match: re.Match) -> str:
+    code = match.group("code")
+    if code is not None:
+        if any(ch.isspace() for ch in code):
+            return match.group(0)
+        if _CARD_SHA40.fullmatch(code):
+            return f"`{_short_card_sha(code)}`"
+        if code.startswith(("/", "~/")):
+            return f"`{_short_card_path(code)}`"
+        return match.group(0)
+    path = match.group("path")
+    if path is not None:
+        return _short_card_path(path)
+    sha = match.group("sha")
+    if sha is not None:
+        return _short_card_sha(sha)
+    return match.group(0)
+
+
+def compact_card_tokens(text) -> str:
+    """Shorten overlong local absolute paths and standalone 40-char git hashes for card display, outside code fences,
+    URLs, Markdown links and multi-word inline commands."""
+    text = str(text or "")
+    if "/" not in text and not re.search(r"[0-9a-f]{40}", text):
+        return text
+    out, at = [], 0
+    for fence in _FENCE.finditer(text):
+        out += [_CARD_TOKEN.sub(_compact_card_match, text[at:fence.start()]), fence.group(0)]
+        at = fence.end()
+    out.append(_CARD_TOKEN.sub(_compact_card_match, text[at:]))
+    return "".join(out)
+
+
+# File extensions that are top-level domains too. Feishu's client takes a bare name ending in one for an address, inside
+# inline code as well, and draws `raw-reply.md` as a link to http://raw-reply.md and reply_polish.py as one to http://polish.py
+# (Moldova, Paraguay). A word joiner before the dot leaves the name as words. Extensions that are no domain (.json, .ts,
+# .txt) are never linked and stay as written.
+LINKED_EXTENSIONS = ("md", "py", "sh", "rs", "pl", "pm", "pt", "cc", "cu", "so", "in", "ps", "mk", "tf", "zip", "mov")
+WORD_JOINER = "\u2060"
+_EXTENSION = r"(?i:" + "|".join(LINKED_EXTENSIONS) + r")(?![\w-])"
+_LINKED_NAME = re.compile(r"[\w-]\." + _EXTENSION)
+# A link or image, a tag (<font …>) or autolink (<https://…>), and an address are taken whole, as written; the dot of a
+# name is what is left. An address starts where a run of scheme characters does, so a long run of words is tried once.
+_NAME_DOT = re.compile(
+    r"!?\[[^\]\n]*\]\([^)\n]*\)"
+    r"|<[^<>\n]*>"
+    r"|(?<![A-Za-z0-9+.-])[A-Za-z][A-Za-z0-9+.-]*://[^\s<>()\[\]`]+"
+    r"|(?P<dot>(?<=[\w-])\.(?=" + _EXTENSION + r"))"
+)
+
+
+def _joined_dot(match: re.Match) -> str:
+    return WORD_JOINER + "." if match.group("dot") else match.group(0)
+
+
+def unlinked_file_names(text) -> str:
+    """Card Markdown ``text`` with a word joiner before the dot of each bare file name whose extension is a top-level domain
+    too (LINKED_EXTENSIONS), inline code included, so Feishu shows the name and does not link it to http://<name>. Fenced
+    code (copied as it stands), links, images, tags and addresses are left as written; a second pass changes nothing."""
+    text = str(text or "")
+    if not _LINKED_NAME.search(text):
+        return text
+    out, at = [], 0
+    for fence in _FENCE.finditer(text):
+        out += [_NAME_DOT.sub(_joined_dot, text[at:fence.start()]), fence.group(0)]
+        at = fence.end()
+    out.append(_NAME_DOT.sub(_joined_dot, text[at:]))
+    return "".join(out)
+
+
+from covey.core import message_ref as _message_ref
+
+feishu_reply_id = _message_ref.feishu_reply_id
+is_feishu_message_id = _message_ref.is_feishu_message_id
+normalize_reply_target = _message_ref.normalize_reply_target

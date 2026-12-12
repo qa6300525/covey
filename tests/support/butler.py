@@ -42,7 +42,7 @@ class ButlerCase(unittest.TestCase):
         self.state.mkdir(parents=True)
 
     def opened(self, name: str = "a", /, **record) -> Path:
-        """Write ``record`` as main-thread/opened/<name>.json, as app/butler_topics.py records a request; its path."""
+        """Write ``record`` as main-thread/opened/<name>.json, as app/butler/butler_topics.py records a request; its path."""
         path = self.state / "main-thread" / "opened" / f"{name}.json"
         write_json(path, record, ensure_ascii=False)
         return path

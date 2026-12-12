@@ -1,0 +1,27 @@
+/* 专项简报剩下的共用部分（旧版「简报」标签 ProjectBrief.tsx 的样式已删）：状态色变量 pb-s-*、pb-k-*（ProjectBriefOne、BriefFlow、
+   ProjectsPage 拼类名用）、状态胶囊 .pb-pl、专项一览里的简报卡 .pb-oc*（ProjectsPage 的 BriefBlock）。颜色只用 token，深浅两种模式同一套。
+   类名一律 pb- 开头（全局有 .kv、.tl、svg{width:16px} 这类规则，第一期吃过亏）。
+   做完绿 --done、在做蓝 --run、等你琥珀 --wait、卡住和停住红 --fail、待核对 --accent-t、将要做和不做了灰 --t3 */
+.cv .pb-s-done,.cv .pb-k-done{--c:var(--done);--c-bg:var(--ok-bg)}
+.cv .pb-s-run{--c:var(--run);--c-bg:var(--run-bg)}
+.cv .pb-s-wait,.cv .pb-k-wait{--c:var(--wait);--c-bg:var(--wait-bg)}
+.cv .pb-s-stop,.cv .pb-k-stop{--c:var(--fail);--c-bg:var(--stop-bg)}
+.cv .pb-s-check{--c:var(--accent-t);--c-bg:var(--accent-bg)}
+.cv .pb-s-next,.cv .pb-k-next,.cv .pb-k-gone{--c:var(--t3);--c-bg:var(--mute-bg)}
+
+/* 状态胶囊（图标加字）：不折行、不被压缩的规则在 tags.css 的 .short */
+.cv .pb-pl{display:inline-flex;align-items:center;gap:4px;font-size:11px;font-weight:600;line-height:18px;color:var(--c);background:var(--c-bg,color-mix(in srgb,var(--c) 12%,transparent));border-radius:10px;padding:0 8px}
+
+/* 专项一览里的简报卡（ProjectsPage 的 BriefBlock）：背景一句、一个动作一行、话题数和检查表数 */
+.cv .pb-oc{display:block;border-top:1px solid var(--line);padding:8px 12px 8px;color:inherit;min-width:0}
+.cv .pb-oc:active{background:var(--hover)}
+@media (hover:hover){.cv .pb-oc:hover{background:var(--hover)}}
+.cv .pb-ocl{font-size:12px;color:var(--t2);margin-bottom:4px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cv .pb-ocl b{color:var(--t1);font-weight:600}
+.cv .pb-orow{display:flex;align-items:center;gap:8px;font-size:12px;min-height:28px;border-bottom:1px solid color-mix(in srgb,var(--line) 60%,transparent);min-width:0}
+.cv .pb-on{color:var(--t3);font-weight:600;width:16px;flex:none;font-variant-numeric:tabular-nums}
+.cv .pb-otx{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--t1)}
+.cv .pb-onote{max-width:42%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--t3);font-size:12px}
+.cv .pb-ocf{display:flex;align-items:center;gap:8px;margin-top:6px;font-size:12px;color:var(--t3);min-width:0}
+.cv .pb-ogo{margin-left:auto;color:var(--accent-t)}
+

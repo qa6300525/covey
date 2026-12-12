@@ -1,18 +1,17 @@
-"""The proxy reply tests' shared case and helpers (test_proxy, test_proxy_panel, test_proxy_send): ProxyCase
-(a unified app with 代答 set up, one contact, no real lark-cli or CardKit), messages as lark-cli lists them, a
-user_cli stand-in, and the controls of a card."""
+"""The proxy reply tests' shared case and helpers (test_proxy, test_proxy_panel, test_owner_send, test_proxy_check):
+ProxyCase (a unified app with 代答 set up, a faked sender, one contact, no real lark-cli or CardKit), messages as
+lark-cli lists them, a user_cli stand-in, and the controls of a card."""
 import contextlib
 import functools
-import hashlib
 import json
 import time
-from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from support.fake_lark import FakeCardKit
 from support.world import UnifiedCase
-from covey.app import proxy as proxy_module
+from covey.app.proxy import proxy as proxy_module
+from covey.core import extensions
 from covey.core import proxy as records
 from covey.core.jobs import upsert_job_record
 
@@ -22,22 +21,42 @@ PERSON = {'key': 'p2p:ou_zhang', 'kind': 'p2p', 'target': 'ou_zhang', 'name': '�
 GROUP = {'key': 'group:oc_g', 'kind': 'group', 'target': 'oc_g', 'name': '项目群', 'chat_id': 'oc_g',
          'paused': False, 'since': 0, 'added_at': 2, 'seen': []}
 SENT = {'id': 'om_sent', 'time': time.strftime('%Y-%m-%d 09:41')}  # The owner's message a send is read back as.
-# The send tool's receipt (stdout, over many lines) and its error line (stderr), as send-as-user.py prints them.
-RECEIPT = (json.dumps({'ok': True, 'identity': 'user', 'data': {'message_id': 'om_tool', 'create_time': '1761615660000',
-                                                                'web_message_id': '7301'}}, indent=2), [])
+NOT_STUBBED = 'the test did not stub this send'
 
 
-def failure(kind, message='原因'):
-    return '', ['Installed 3 packages\n', json.dumps({'ok': False, 'identity': 'user', 'error': {'type': kind, 'message': message}}) + '\n']
+class FakeSender:
+    """The sender a deployment's extension provides (core/extensions.py hook ``proxy_sender``: ``Sender``), faked.
+    It sends nothing: a send the test does not answer is certainly not sent, the way a sender that cannot start
+    answers; a test answers ``web_send`` itself, on ProxySend or on this object."""
+
+    def __init__(self, proxy) -> None:
+        self.web_send = mock.Mock(return_value={'ok': False, 'submitted': False, 'type': 'launch', 'error': NOT_STUBBED})
+        self.problems = mock.Mock(return_value=[])
 
 
-def installed_tool(folder):
-    """the sender tool as scripts/install_send_as_user.sh leaves it (a stand-in script, its SHA256SUMS)."""
-    script = Path(folder) / 'scripts' / 'send-as-user.py'
-    script.parent.mkdir(parents=True, exist_ok=True)
-    script.write_text('# stand-in\n')
-    (Path(folder) / 'SHA256SUMS').write_text(hashlib.sha256(script.read_bytes()).hexdigest() + '  ./scripts/send-as-user.py\n')
-    return str(folder)
+class FakeLogin:
+    """The sender's login (the hook's ``ProxyLogin``), faked: it runs no tool and never logs in. What it last saw is
+    ``login_seen``; the calls the core makes on it are mocks a test asserts on or answers."""
+    WEB_QR = True  # Its login takes on_qr and on_done, as the web page's 代答 asks (cmd_web_login).
+
+    def __init__(self, proxy) -> None:
+        self.status_next = 0.0
+        self.login_seen = None
+        self.check_login = mock.Mock(return_value=None)
+        self.login = mock.Mock()
+        self.login_gone = mock.Mock()
+        self.login_back = mock.Mock()
+        self.prune_web_caches = mock.Mock()
+
+
+@contextlib.contextmanager
+def fake_sender():
+    """A ``proxy_sender`` hook made of FakeSender and FakeLogin, in place of any an enabled extension provides, so the
+    core's 代答 tests run the same with extensions and without (COVEY_EXTENSIONS=''). Other hooks are the extensions'."""
+    hook = SimpleNamespace(Sender=FakeSender, ProxyLogin=FakeLogin, send_problem=lambda settings: '', tool_dir=lambda: '')
+    real = extensions.hook
+    with mock.patch.object(extensions, 'hook', new=lambda name: hook if name == 'proxy_sender' else real(name)):
+        yield hook
 
 
 @contextlib.contextmanager
@@ -46,7 +65,7 @@ def owner_cli(**fake):
     cli = mock.Mock(**fake)
     with contextlib.ExitStack() as stack:
         for module in ('proxy_intake', 'proxy_commands', 'proxy_send'):
-            stack.enter_context(mock.patch(f'covey.app.{module}.user_cli', cli))
+            stack.enter_context(mock.patch(f'covey.app.proxy.{module}.user_cli', cli))
         yield cli
 
 
@@ -118,14 +137,14 @@ def controls(card):
 
 class ProxyCase(UnifiedCase):
     def setUp(self):
+        self.enterContext(fake_sender())  # Before the app is built: Proxy takes its sender and login then.
         super().setUp()
         self.proxy = self.app.proxy
         self.state = self.ctx.state_dir
         records.write_settings(self.state, {
             'enabled': True, 'group_chat_id': 'oc_proxy', 'user_profile': 'me', 'owner_user_id': OWNER,
             'owner_name': '王小明', 'harness': 'codex', 'model': 'codex-model', 'effort': 'high',
-            'workspace': 'project', 'workdir': str(self.work), 'web_python': '/py', 'web_home': str(self.root / 'web'),
-            'send_tool': installed_tool(self.root / 'tool')})
+            'workspace': 'project', 'workdir': str(self.work), 'web_python': '/py', 'web_home': str(self.root / 'web')})
         records.write_contact(self.state, dict(PERSON))
         self.cards = iter(['om_root', 'om_mirror', 'om_mirror2'])
         self.app.messenger.create_and_send_card = mock.Mock(side_effect=lambda *a, **k: ('card', next(self.cards)))
@@ -153,17 +172,6 @@ class ProxyCase(UnifiedCase):
         self.proxy.intake.listen_once(self.ctx, self.settings(), search=search)
         if search and self.proxy.intake.searching is not None:
             self.proxy.intake.searching.join(10)
-
-    def tool_runs(self, *answers):
-        """The send tool's runs faked (ProxySend.run_tool): each answers the next of ``answers`` (stdout, stderr's
-        lines). ``runs`` keeps each one's arguments, folder, time limit and the text it was given."""
-        runs = []
-
-        def run(settings, args, *, cwd, timeout, on_line=None, **_):
-            text = (Path(cwd) / 'reply.txt').read_text(encoding='utf-8')
-            runs.append(SimpleNamespace(args=list(args), cwd=cwd, timeout=timeout, text=text))
-            return answers[len(runs) - 1]
-        return mock.patch.object(self.proxy.web, 'run_tool', side_effect=run), runs
 
     def panel_chat(self):
         """The owner's newest 代答设置 card is in oc_dm."""

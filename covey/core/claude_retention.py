@@ -3,8 +3,8 @@
 Claude Code deletes transcripts older than ``cleanupPeriodDays`` (default ``DEFAULT_DAYS``) for its whole config dir; an old
 topic then cannot resume its session and 回退一步 cannot read its transcript. ``check`` reads that one setting from
 ``$CLAUDE_CONFIG_DIR/settings.json``, else ``~/.claude/settings.json`` (the user-level file only: a project's, a local one and a
-managed policy can set it too, and are not read), and ``hint`` is the one-line fix the doctor's 诊断 tab (service/doctor.py,
-cards/doctor_card.py) and ``./install`` (service/installer.py) say when it is missing or below ``MIN_DAYS``. Read only.
+managed policy can set it too, and are not read), and ``hint`` is the one-line fix the doctor (service/doctor.py)
+and ``./install`` (service/installer.py) say when it is missing or below ``MIN_DAYS``. Read only.
 Standard library only (the doctor and the installer import it)."""
 from __future__ import annotations
 

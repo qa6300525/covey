@@ -1,4 +1,13 @@
-"""Per-job workspace diff capture for shared Harness bridge jobs."""
+"""Per-job workspace diff capture for shared Harness bridge jobs.
+
+A turn's diff covers its workdir's repository and, beside it, each repository the topic writes to (its worktree, or the
+repository itself written in place): each snapshot is taken before the turn (``capture_job_diff_snapshot`` ``repos``).
+A worktree ``covey repo use --write`` made in the middle of the turn has no snapshot: its diff starts from the commit it
+was made from (the ``base_oid`` of the task's ``runs/<任务键>/repos.json``, core/topic_repos.py). A repository the turn
+wrote to with neither gets its changed files listed by name only, no git diff (``NO_BASE``). The result keeps each
+repository it read (``DiffRepo``: its name, root, starting commit and files), and ``new_commits`` gives the messages of
+the commits the turn made in one (core/repo_check.py reads both).
+"""
 
 from __future__ import annotations
 
@@ -8,9 +17,11 @@ import json
 import os
 import re
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
+from covey.core import topic_repos
 from covey.core.jobs import job_key, safe_slug
 from covey.core.state import ensure_private_dir, write_private_text
 
@@ -19,6 +30,7 @@ MAX_SNAPSHOT_FILE_BYTES = 512 * 1024
 MAX_SNAPSHOT_TOTAL_BYTES = 20 * 1024 * 1024
 MAX_GIT_DIFF_CAPTURE_CHARS = 240_000
 GIT_DIFF_TRUNCATED_MARKER = "[git diff 输出过长，已截断]"
+NO_BASE = "这个仓库没有本轮开始时的基线，只列文件名"
 SENSITIVE_PATH_RE = re.compile(
     r"(^|/)(\.env(?:[./_-]|$)|.*(?:secret|token|credential|password).*)|"
     r"\.(?:pem|key|p12|pfx|crt|cer)$",
@@ -49,6 +61,9 @@ class JobDiffSnapshot:
     started_status: dict[str, str]
     baseline_files: dict[str, BaselineFile]
     skipped_reason: str = ""
+    label: str = ""  # The repository's name, its files' prefix, when the turn's diff covers more than its workdir's.
+    others: list = dataclasses.field(default_factory=list)  # The snapshots of the topic's other repositories written to.
+    taken_at: float = 0.0  # When it was taken: a commit after ``head_oid`` committed before it is no commit of the turn's.
 
 
 @dataclasses.dataclass
@@ -64,6 +79,18 @@ class JobDiffFile:
 
 
 @dataclasses.dataclass
+class DiffRepo:
+    """One repository a turn's diff read: its name (the snapshot's label, else its root's last part), its root, the
+    commit it started from and when (``new_commits``), and its changed files, each with its path in the repository
+    (those of ``JobDiffResult.files`` are the same objects, their paths prefixed with the name)."""
+    name: str
+    root: Path
+    base_oid: str
+    since: float = 0.0
+    files: list = dataclasses.field(default_factory=list)  # (path in the repository, JobDiffFile)
+
+
+@dataclasses.dataclass
 class JobDiffResult:
     files: list[JobDiffFile]
     artifact_path: str = ""
@@ -71,15 +98,23 @@ class JobDiffResult:
     skipped_reason: str = ""
     truncated_file_count: int = 0
     hidden_file_count: int = 0
+    repos: list = dataclasses.field(default_factory=list)  # DiffRepo of each repository read; never written to diff.json.
+
+
+GIT_SECONDS = 120  # A git call of the diff that takes longer fails (that repository's diff is skipped), the turn goes on.
 
 
 def _run_git(workdir: Path, args: list[str], *, max_chars: int | None = None) -> subprocess.CompletedProcess[str]:
-    proc = subprocess.run(
-        ["git", "-C", str(workdir), *args],
-        text=True,
-        capture_output=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(workdir), *args],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=GIT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        proc = subprocess.CompletedProcess(["git", *args], 124, "", f"git {args[0] if args else ''} timed out")
     stdout_truncated = False
     if max_chars is not None and len(proc.stdout) > max_chars:
         proc.stdout = proc.stdout[:max_chars]
@@ -149,6 +184,19 @@ def missing_commits(workdir: Path | str, commits, *, timeout: float = COMMIT_CHE
     if proc.returncode != 0 or len(lines) != len(ids):
         return None
     return [commit for commit, line in zip(ids, lines) if line.strip() == f"{commit}^{{commit}} missing"]
+
+
+def missing_in_repos(directories, commits, *, timeout: float = COMMIT_CHECK_SECONDS) -> list[str] | None:
+    """``missing_commits`` across the repositories a turn wrote to (``directories``: its workdir's and each worktree or
+    repository of the topic): a commit any of them has is not missing. None when none of them can tell."""
+    missing = None
+    for directory in dict.fromkeys(str(d) for d in directories if d):
+        found = missing_commits(directory, commits, timeout=timeout)
+        if found is not None:
+            missing = set(found) if missing is None else missing & set(found)
+    if missing is None:
+        return None
+    return [commit for commit in dict.fromkeys(str(c) for c in commits or ()) if commit in missing]
 
 
 def _changed_paths_between(root: Path, before: str, after: str) -> dict[str, str]:
@@ -243,7 +291,26 @@ def _status_label(code: str, path: str) -> str:
     return "?"
 
 
-def capture_job_diff_snapshot(workdir: Path, limits: DiffLimits | None = None) -> JobDiffSnapshot:
+def capture_job_diff_snapshot(workdir: Path, limits: DiffLimits | None = None, *, repos=(), stop=None) -> JobDiffSnapshot:
+    """The snapshot of ``workdir``'s repository before a turn, with ``others``: one of each of ``repos`` ((name,
+    directory) of the repositories the topic writes to) that is a git checkout ``workdir``'s is not. ``stop`` (the
+    job's ``cancel_event``): once set, the repositories not reached yet are left out. Each takes git a few seconds on
+    the network disk, and a turn stopped meanwhile never starts its backend, so the snapshot is not used."""
+    snapshot = _capture(Path(workdir), limits)
+    seen = {snapshot.git_root} if snapshot.git_root is not None else set()
+    for name, directory in repos:
+        if stop is not None and stop.is_set():
+            break
+        other = _capture(Path(directory), limits)
+        if other.git_root is None or other.git_root in seen:
+            continue
+        seen.add(other.git_root)
+        other.label = str(name)
+        snapshot.others.append(other)
+    return snapshot
+
+
+def _capture(workdir: Path, limits: DiffLimits | None = None) -> JobDiffSnapshot:
     limits = limits or DiffLimits()
     root = _git_root(workdir)
     if root is None:
@@ -256,6 +323,7 @@ def capture_job_diff_snapshot(workdir: Path, limits: DiffLimits | None = None) -
             skipped_reason="非 git workspace",
         )
 
+    taken_at = time.time()
     head_oid = _git_head(root)
     status = _status_paths(root)
     baseline: dict[str, BaselineFile] = {}
@@ -270,7 +338,8 @@ def capture_job_diff_snapshot(workdir: Path, limits: DiffLimits | None = None) -
             continue
         total_bytes += len(text.encode("utf-8", errors="replace"))
         baseline[rel_path] = BaselineFile(rel_path, content=text, missing=missing)
-    return JobDiffSnapshot(workdir=workdir, git_root=root, head_oid=head_oid, started_status=status, baseline_files=baseline)
+    return JobDiffSnapshot(workdir=workdir, git_root=root, head_oid=head_oid, started_status=status, baseline_files=baseline,
+                           taken_at=taken_at)
 
 
 def _git_diff_path(root: Path, rel_path: str, limits: DiffLimits, *, baseline_ref: str = "HEAD") -> tuple[str, str]:
@@ -400,9 +469,31 @@ def finalize_job_diff(
     limits = limits or DiffLimits()
     if snapshot is None:
         return JobDiffResult(files=[], skipped_reason="diff snapshot missing")
-    if snapshot.git_root is None:
+    parts = ([snapshot] if snapshot.git_root is not None else []) + list(snapshot.others)
+    parts += _made_in_turn(state_dir, job, {part.git_root for part in parts})
+    unbased = _unbased(job, snapshot.workdir, {part.git_root for part in parts})
+    if not parts and not unbased:
         return JobDiffResult(files=[], skipped_reason=snapshot.skipped_reason or "非 git workspace")
+    files: list[JobDiffFile] = []
+    repos: list[DiffRepo] = []
+    for part in parts:
+        prefix = f"{part.label}/" if part.label else ""
+        repo = DiffRepo(part.label or part.git_root.name, part.git_root, part.head_oid, part.taken_at)
+        for item in _part_files(part, limits):
+            repo.files.append((item.path, item))
+            item.path = prefix + item.path
+            files.append(item)
+        repos.append(repo)
+    files += unbased
+    result = _build_diff_result(files, limits)
+    result.repos = repos
+    if result.files:
+        _write_diff_artifacts(state_dir, job, result, limits)
+    return result
 
+
+def _part_files(snapshot: JobDiffSnapshot, limits: DiffLimits) -> list[JobDiffFile]:
+    """The changed files of one repository's snapshot, against its state now."""
     root = snapshot.git_root
     end_head = _git_head(root)
     end_status = _status_paths(root)
@@ -426,10 +517,135 @@ def finalize_job_diff(
         )
         if item is not None:
             files.append(item)
-    result = _build_diff_result(files, limits)
-    if result.files:
-        _write_diff_artifacts(state_dir, job, result, limits)
-    return result
+    return files
+
+
+def _made_in_turn(state_dir: Path, job: Any, covered: set) -> list[JobDiffSnapshot]:
+    """Snapshots made up for the worktrees ``covey repo use --write`` made during the turn (its task's requests that say
+    ``created``): the commit each started from, no uncommitted change, so its diff is all the turn did there. One used
+    again has no such base (what an earlier turn left uncommitted is not this turn's)."""
+    try:
+        task_dir = topic_repos.task_dir_of(state_dir, job)
+    except (OSError, ValueError, TypeError):
+        return []
+    made = []
+    for request in topic_repos.requests(task_dir) if task_dir is not None else ():
+        worktree, base = str(request.get("worktree") or ""), str(request.get("base_oid") or "")
+        if request.get("mode") != "write" or request.get("created") is not True or not worktree.startswith("/") \
+                or not COMMIT_ID.fullmatch(base):
+            continue
+        root = _git_root(Path(worktree))
+        if root is None or root in covered:
+            continue
+        covered.add(root)
+        at = request.get("at")
+        made.append(JobDiffSnapshot(workdir=Path(worktree), git_root=root, head_oid=base, started_status={},
+                                    baseline_files={}, label=str(request.get("name") or root.name),
+                                    taken_at=float(at) if isinstance(at, (int, float)) else 0.0))
+    return made
+
+
+COMMITS_MAX = 50  # Of the commits after a repository's starting one, the newest ones read for their messages.
+REFLOG_MAX = 200  # Of a checkout's HEAD reflog, the newest entries read for the commits the turn made.
+# How a reflog entry of HEAD begins when the commit it points at was made in that checkout (by hand or replayed from one
+# made there: a rebase's pick, a cherry-pick), not taken from elsewhere (a pull, a merge, a checkout, a reset).
+MADE_HERE = ("commit:", "commit (amend):", "commit (initial):", "rebase (pick):", "rebase (reword):", "rebase (edit):",
+             "rebase (squash):", "rebase (fixup):", "rebase -i (pick):", "rebase -i (reword):", "rebase -i (squash):",
+             "rebase -i (fixup):", "cherry-pick:", "revert:")
+_REFLOG_AT = re.compile(r"@\{(\d+)\}$")
+NO_COMMIT = "0" * 40  # git blame's commit of a line not committed yet.
+
+
+def own_commits(repo: DiffRepo) -> set[str] | None:
+    """The commits the turn made in ``repo``'s checkout: its HEAD reflog's entries since the snapshot (``since``) that
+    say a commit was made there (``MADE_HERE``), never one a pull, a merge or a checkout brought from another
+    branch, however recent. None when the reflog cannot be read, or says nothing though HEAD moved."""
+    proc = _run_git(repo.root, ["reflog", "show", f"-{REFLOG_MAX}", "--date=unix", "--format=%H%x1f%gd%x1f%gs", "HEAD"])
+    if proc.returncode != 0:
+        return None
+    found, read = set(), False
+    for row in proc.stdout.splitlines():
+        fields = row.split("\x1f", 2)
+        at = _REFLOG_AT.search(fields[1]) if len(fields) == 3 else None
+        if at is None or not COMMIT_ID.fullmatch(fields[0]):
+            continue
+        if repo.since and int(at.group(1)) < int(repo.since):
+            break  # Newest first: the rest is older than the turn.
+        read = True
+        if fields[2].startswith(MADE_HERE):
+            found.add(fields[0])
+    if not read and repo.base_oid and _git_head(repo.root) != repo.base_oid:
+        return None
+    return found
+
+
+def line_commits(root: Path, rel_path: str, numbers) -> dict[int, str] | None:
+    """The commit each of the lines ``numbers`` of the file ``rel_path`` as it is now came from (``git blame``;
+    NO_COMMIT for one not committed yet). None when git cannot tell."""
+    numbers = sorted({int(number) for number in numbers if int(number) > 0})
+    if not numbers:
+        return {}
+    ranges = [arg for number in numbers for arg in ("-L", f"{number},{number}")]
+    proc = _run_git(Path(root), ["blame", "--porcelain", *ranges, "--", rel_path])
+    if proc.returncode != 0:
+        return None
+    found = {}
+    for row in proc.stdout.splitlines():
+        head = re.match(r"^([0-9a-f]{40}) \d+ (\d+)(?: \d+)?$", row)
+        if head:
+            found[int(head.group(2))] = head.group(1)
+    return found
+
+
+def new_commits(repo: DiffRepo, *, limit: int = COMMITS_MAX, own=None) -> list[tuple[str, str]]:
+    """(commit id, message) of each commit the turn made in ``repo``: after its starting commit (``git log
+    <base>..HEAD``), newest first, at most ``limit``, not a merge; with ``own`` (``own_commits``) only those, else
+    those committed since the snapshot was taken (``since``: one older came in with a rebase or a merge of others'
+    work). [] without a starting commit, or when git fails."""
+    if not repo.base_oid or not COMMIT_ID.fullmatch(repo.base_oid):
+        return []
+    proc = _run_git(repo.root, ["log", f"-{int(limit)}", "--no-merges", "--format=%H%x1f%ct%x1f%B%x1e",
+                                f"{repo.base_oid}..HEAD"])
+    if proc.returncode != 0:
+        return []
+    found = []
+    for record in proc.stdout.split("\x1e"):
+        fields = record.strip("\n").split("\x1f", 2)
+        if len(fields) != 3 or not COMMIT_ID.fullmatch(fields[0]):
+            continue
+        try:
+            committed = int(fields[1])
+        except ValueError:
+            continue
+        if own is not None:
+            if fields[0] not in own:
+                continue
+        elif repo.since and committed < int(repo.since):
+            continue
+        found.append((fields[0], fields[2].strip()))
+    return found
+
+
+def _unbased(job: Any, workdir: Path, covered: set) -> list[JobDiffFile]:
+    """The files the turn's steps (``job.tool_trace``) wrote in a git checkout none of ``covered`` is: listed by name
+    only (``NO_BASE``), no git diff."""
+    trace = getattr(job, "tool_trace", None)
+    if trace is None:
+        return []
+    covered = {Path(root).resolve() for root in covered if root is not None}
+    files, seen = [], set()
+    for path, what in topic_repos.paths_of(trace, workdir=workdir):
+        if what != "write":
+            continue
+        top, _ = topic_repos.checkout_of(path)
+        if not top or Path(top).resolve() in covered or os.path.normpath(path) == os.path.normpath(top):
+            continue
+        rel = os.path.relpath(path, top)
+        name = f"{Path(top).name}/{rel}"
+        if name not in seen:
+            seen.add(name)
+            files.append(JobDiffFile(name, "M", hidden_reason=NO_BASE))
+    return files
 
 
 def _file_label(item: JobDiffFile) -> str:
@@ -438,7 +654,7 @@ def _file_label(item: JobDiffFile) -> str:
     if item.truncated:
         flags.append("已截断")
     if item.hidden_reason:
-        flags.append("已隐藏")
+        flags.append("只列文件名" if item.hidden_reason == NO_BASE else "已隐藏")
     flag_text = f" [{' / '.join(flags)}]" if flags else ""
     return " ".join(part for part in (f"{item.status} {item.path}", suffix) if part) + flag_text
 

@@ -8,17 +8,16 @@ rules. ``ScratchHome`` (``with ScratchHome(parent) as home``) is a directory und
 out, its links removed and never followed) whose ``.gemini/antigravity-cli/`` links only ``KEPT`` of the real one, the
 login and the CLI's own files, so the conversation, its log and its summaries land in the scratch home and go with it;
 ``.gemini/config/`` and ``.gemini/settings.json`` are not there at all: no MCP server, hook, rule, plugin or setting of the
-owner's. Seen on agy 1.5.14. Standard library and core/state only.
+owner's (core/private_home.py: the directory, its links, its removal). Seen on agy 1.5.14. Standard library and
+core/private_home.py only.
 """
 from __future__ import annotations
 
 import os
-import shutil
 import sys
-import tempfile
 from pathlib import Path
 
-from covey.core.state import ensure_private_dir
+from covey.core.private_home import TempHome, link_named
 
 GEMINI, CLI = ".gemini", "antigravity-cli"
 TOKEN = "antigravity-oauth-token"
@@ -49,42 +48,36 @@ def signed_in(env=None) -> bool:
     return False
 
 
-class ScratchHome:
+def auth_fingerprint(env=None) -> tuple:
+    """Stat-only fingerprint of agy's login in ``env`` (never reads token contents): sign-in env flags and
+    ``antigravity-oauth-token``'s ``(mtime_ns, size)``, or None when absent."""
+    source = env if env is not None else os.environ
+    env_flags = tuple(bool(str(source.get(name) or "").strip()) for name in SIGN_IN_ENV)
+    try:
+        info = (real_home(env) / GEMINI / CLI / TOKEN).stat()
+    except OSError:
+        mark = None
+    else:
+        mark = (info.st_mtime_ns, info.st_size)
+    return env_flags, mark
+
+
+class ScratchHome(TempHome):
     """``with ScratchHome(parent, env) as home``: the run's HOME (a Path), ``env`` the environment whose HOME is the real
     one."""
 
     PREFIX = "agy-scratch-"
 
     def __init__(self, parent, env=None):
-        self.parent, self.env = Path(parent), env
-        self.path = None
+        super().__init__(parent)
+        self.env = env
 
-    def __enter__(self) -> Path:
-        ensure_private_dir(self.parent)
-        self.path = Path(tempfile.mkdtemp(prefix=self.PREFIX, dir=str(self.parent)))  # mkdtemp is 0700.
-        try:
-            cli = self.path / GEMINI / CLI
-            cli.mkdir(parents=True, mode=0o700)
-            real = real_home(self.env) / GEMINI / CLI
-            for name in KEPT:
-                if os.path.lexists(real / name):
-                    os.symlink(real / name, cli / name)
-            if sys.platform == "darwin":
-                lib = real_home(self.env) / "Library"
-                if lib.is_dir():
-                    os.symlink(lib, self.path / "Library")
-        except BaseException:
-            self.__exit__(None, None, None)
-            raise
-        return self.path
-
-    def __exit__(self, *exc) -> None:
-        if self.path is not None:
-            lib_link = self.path / "Library"
-            if lib_link.is_symlink():
-                try:
-                    lib_link.unlink()
-                except OSError:
-                    pass
-            shutil.rmtree(self.path, ignore_errors=True)
-            self.path = None
+    def fill(self, path: Path) -> Path:
+        cli = path / GEMINI / CLI
+        cli.mkdir(parents=True, mode=0o700)
+        link_named(real_home(self.env) / GEMINI / CLI, cli, KEPT)
+        if sys.platform == "darwin":
+            lib = real_home(self.env) / "Library"
+            if lib.is_dir():
+                os.symlink(lib, path / "Library")
+        return path

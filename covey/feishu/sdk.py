@@ -17,7 +17,6 @@ import sys
 import threading
 import time
 
-from covey.core import env as cenv
 from covey.core import background, timing
 from covey.core.process_env import env_flag
 
@@ -269,16 +268,59 @@ def client(profile):
         return value
 
 
-def enabled():
-    """``COVEY_CARD_TRANSPORT=sdk``. The name predates messages going this way too."""
-    return cenv.get('COVEY_CARD_TRANSPORT') == 'sdk'
+def _has_module(name: str) -> bool:
+    if name in sys.modules:
+        return True
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):
+        return False
+
+
+def packages_installed() -> bool:
+    """Whether ``lark_oapi`` and ``cryptography`` are installed in this Python environment."""
+    return _has_module('lark_oapi') and _has_module('cryptography')
+
+
+def available(profile=None) -> bool:
+    """Whether lark_oapi and cryptography are installed and ``profile``'s local keychain credential
+    files exist with valid permissions (no decryption, no network). Returns False for empty/default profiles."""
+    if not profile or profile == 'default':
+        return False
+    if not packages_installed():
+        return False
+    try:
+        config = json.loads(_private_read(Path.home() / '.lark-cli/config.json'))
+        matches = [a for a in config.get('apps', []) if a.get('name') == profile]
+        if len(matches) != 1:
+            return False
+        app = matches[0]
+        app_id = str(app.get('appId', ''))
+        if not re.fullmatch(r'cli_[A-Za-z0-9]+', app_id) or app.get('brand') not in ('feishu', 'lark'):
+            return False
+        ref = app.get('appSecret')
+        if ref != {'source': 'keychain', 'id': 'appsecret:' + app_id}:
+            return False
+        folder = Path(os.environ.get('LARKSUITE_CLI_DATA_DIR', str(Path.home() / '.local/share'))) / 'lark-cli'
+        for file_path in (folder / (re.sub(r'[^a-zA-Z0-9._-]', '_', ref['id']) + '.enc'), folder / 'master.key'):
+            st = file_path.stat()
+            if st.st_uid != os.getuid() or st.st_mode & 0o077:
+                return False
+    except (OSError, ValueError, TypeError, KeyError):
+        return False
+    return True
+
+
+def enabled(profile=None):
+    """Auto-detected SDK transport: enabled whenever lark_oapi and ``profile``'s local keychain credentials are ready."""
+    return available(profile)
 
 
 def runner_or_none(profile, method, path, data, params=None, *, log=lambda _: None, label='CardKit',
                    cli_errors=False):
-    """``runner(...)`` when the SDK transport is on; None (spawn lark-cli) when it is off or this
+    """``runner(...)`` when the SDK transport is available for ``profile``; None (spawn lark-cli) otherwise or when this
     process cannot build a client. No request has started either way."""
-    if not enabled():
+    if not enabled(profile):
         return None
     try:
         return runner(profile, method, path, data, params, cli_errors=cli_errors)
@@ -368,14 +410,14 @@ def runner(profile, method, path, data, params=None, *, cli_errors=False):
 
 
 def warm_sdk(profile, log):
-    """Build a task runner's SDK client (app/runner.py) on a background thread while its job starts (the Bridge
+    """Build a task runner's SDK client (app/turns/runner.py) on a background thread while its job starts (the Bridge
     builds its own on the main thread at its start and only warms it on a thread, app/unified.py):
     built on the first card write instead, it held the task card's 执行中 and the backend's start
     for 2.7-3.7 s (S32). ``client`` builds under its lock, so a card write meanwhile waits for this
     one. Then ``warm`` it: its HTTP stack, a connection and the tenant token, 330 ms of the first
     card write before (S48). A failure changes nothing: the first card write builds it again or uses
     the CLI. Returns the thread; None when CardKit does not use the SDK."""
-    if not enabled():
+    if not enabled(profile):
         return None
 
     def warm():

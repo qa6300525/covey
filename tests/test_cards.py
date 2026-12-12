@@ -21,43 +21,40 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from support.cards import (TOPIC, redaction_facts, remember_browse_card, sample_job, split_panel,
+from support.cards import (TOPIC, form_structure_problems, remember_browse_card, sample_job, split_panel,
                            stream_runtime, trace_panel)
 from covey.core import extensions
 from support.clock import FakeClock
 from support.fake_lark import FakeCardKit
 from support.world import TopicFixture, UnifiedCase
 
-from covey.app import card_lanes, runner_ipc, task_card
-from covey.app import cards as cards_module
+from covey.app import card_lanes, runner_ipc
+from covey.app.clicks import task_card
+from covey.app.clicks import cards as cards_module
 from covey.core.trace import ToolTrace
 from covey.feishu import events as feishu_events
-from covey.app.cards import Cards
+from covey.app.clicks.cards import Cards
 from covey.app.runtime import Runtime
 from covey.app.unified import UnifiedBridgeApp
 from covey.cards.artifact_panels import artifact_panel
 from covey.app.card_actions import BOT_ONLY, action_label
 from covey.app.card_lanes import CardLanes
 from covey.app.card_queue import CardActionQueue
-from covey.app.runner_spawn import dump_job, load_job
+from covey.app.turns.runner_spawn import dump_job, load_job
 from covey.cards.topic_actions import topic_panel
-from covey.cards.turn_export import export_panel
-from covey.app.switch_handoff import switch_panel
+from covey.app.launch.switch_handoff import switch_panel
 from covey.cards.switch_form import build_switch_card
 from covey.cards.rewind import done_card as rewind_done_card, rewind_card
 from covey.cards.elements import notice_card
 from covey.feishu.events import ConsumerHealth
 from covey.feishu.messenger import Messenger
 from covey.cards.held_note import note_card
-from covey.app.launch import build_launch_card
-from covey.app.task_card import StreamingReply, bind_record
-from covey.app.recovery_cards import recovery_card
+from covey.app.launch.launch import build_launch_card
+from covey.app.clicks.task_card import StreamingReply, bind_record
+from covey.app.turns.recovery_cards import recovery_card
 from covey.cards.directory import directory_card
-from covey.cards.workspace_manager import manager_card
 from covey.cards.launch_receipt import build_preparing_card, build_receipt_card
 from covey.cards.proxy_panel import expired_card, proxy_panel_card
-from covey.cards.redaction_panel import redaction_card
-from covey.cards.settings_hub import LABELS, tab_row
 from covey.cards.proxy_resend import resend_card
 from covey.cards.question_cards import question_card, question_element, question_feedback_card
 from covey.cards.steer_receipts import receipt_card
@@ -114,7 +111,7 @@ def sample_cards(work=None):
 
     work = work or Path(tempfile.gettempdir())
     run = stream_runtime()
-    # A record from before the Harness, provider, workspace and 敏感词脱敏 selects still draws.
+    # A record from before the Harness, provider and workspace selects still draws.
     old_switch_form = {"token": "b" * 24, "topic": "T70", "workspace": "project",
                        "current": {"label": "Codex · GPT-6-Astra", "effort": "xhigh"},
                        "selected_model": "codex:gpt-6-astra", "selected_effort": "xhigh",
@@ -126,16 +123,16 @@ def sample_cards(work=None):
     route = {"codex:gpt-6-astra": {"harness": "codex", "title": "Codex", "provider": "openai",
                                    "provider_title": "Codex 自带", "display_name": "GPT-6-Astra"},
              "claude:opus": {"harness": "claude", "title": "Claude", "provider": "anthropic",
-                             "provider_title": "Claude 自带", "display_name": "Opus 5.5", "redaction": True,
+                             "provider_title": "Claude 自带", "display_name": "Opus 5.5",
                              "label": "Claude · Opus 5.5", "levels": ["high", "xhigh", "max"]},
              "dsh:ali-deepseek-v4.1-flash": {"harness": "dsh", "title": "DeepSeek Harness", "provider": "acme",
                                              "provider_title": "Acme", "display_name": "DeepSeek V4.1 Flash"}}
     switch_form = {**old_switch_form, "models": {key: {**old_switch_form["models"].get(key, {}), **entry}
                                                  for key, entry in route.items()},
                    "current": {"label": "Codex · GPT-6-Astra", "effort": "xhigh", "key": "codex:gpt-6-astra",
-                               "budget": "xhigh", "workspace": "project", "run_mode": "worktree", "redaction": False},
+                               "budget": "xhigh", "workspace": "project", "run_mode": "worktree"},
                    "workspaces": ["project", "DataLab", "demo-app"], "selected_workspace": "project",
-                   "selected_run_mode": "worktree", "selected_redaction": "off"}
+                   "selected_run_mode": "worktree"}
     rewind_form = {"token": "c" * 24, "topic": "T70", "job_id": 12, "user_text": "把 a.py 里的重试改成指数退避",
                    "workdir": str(work), "point": {"keep": "k", "checkpoint": True, "file_count": 2, "files": [
                        (str(work / "a.py"), "restore"), (str(work / "notes.md"), "delete")]}}
@@ -154,9 +151,6 @@ def sample_cards(work=None):
         "task_plain": build_stream_card("正在处理", "任务", run, job=sample_job()),
         "switch_card": build_switch_card(switch_form),
         "switch_card_old": build_switch_card(old_switch_form),
-        "switch_card_redacting": build_switch_card({**switch_form, "selected_model": "claude:opus",
-                                                    "selected_redaction": "off",
-                                                    "current": {**switch_form["current"], "redaction": True}}),
         "switch_card_refused": build_switch_card({**switch_form,
                                                   "notice": "**⚠️ 还没有换（20:08）**：本话题还有任务在排队或执行"}),
         "switch_closed": notice_card("**🔁 已换配置**", "已换配置"),
@@ -187,13 +181,9 @@ def sample_cards(work=None):
                                    "harness_id": "codex", "binding_revision": 2, "user_text": "继续"}),
         "directory": directory_card("e" * 24, {"path": str(work), "revision": 1,
                                                "entries": [{"name": f"child-{i}", "link": False} for i in range(30)]}),
-        **{f"workspace_manager{'' if standalone else '_launch'}": manager_card(
-            "a" * 24, {"revision": 3, "notice": "✓ 已从列表移除 1 项，磁盘目录未删除", "details": "**old** · /x/old"},
-            {"default": "w0", "workspaces": {f"w{i}": f"/x/w{i}" for i in range(14)}, "recent": {"w1": time.time()}},
-            {"/x/w2": False, "/x/w3": None}, standalone=standalone) for standalone in (True, False)},
         "proxy_panel": proxy_panel_card(
-            "f" * 24, {"revision": 2, "notice": "✓ 已加入白名单", "query": "张三", "lookup": {"id": "", "text": "张三", "items": [{"query": "张三", "state": "choices", "candidates": [
-                {"key": "p2p:ou_z", "kind": "p2p", "target": "ou_z", "name": "张三", "detail": "数据", "email": "z@x"}]}]}},
+            "f" * 24, {"revision": 2, "notice": "✓ 已加入白名单", "query": "张三", "found": {"query": "张三", "candidates": [
+                {"key": "p2p:ou_z", "kind": "p2p", "target": "ou_z", "name": "张三", "detail": "数据", "email": "z@x"}]}},
             settings={"enabled": True, "group_chat_id": "oc_p", "harness": "codex", "model": "gpt-6-astra",
                       "effort": "xhigh", "user_profile": "me", "web_python": "/py", "workspace": "project"},
             contacts=[{"key": "p2p:ou_z", "kind": "p2p", "target": "ou_z", "name": "张三", "paused": False},
@@ -220,34 +210,45 @@ def sample_cards(work=None):
                  "source": {"chat_id": "oc_s", "name": "项目群"}} for i in range(5)],
             batches=[], choices=switch_form["models"], current=("codex:gpt-6-astra", "xhigh"), busy="⏳ 正在查找…"),
         "proxy_panel_expired": expired_card(),
-        "redaction_panel": redaction_card(
-            "f" * 24, {"revision": 2, "page": "records", "notice": "已删除「机··（4 字）」。", "undo": True, "at": 1,
-                       "edit": "b" * 12, "probing": 1.0, "open": ["try", "upstream"], "preview": {"redacted": "x", "count": 1, "terms": 1,
-                                                                   "restore": True, "same": False}},
-            redaction_facts(rows=20, upstream="https://gw.example.com"),
-            top=[tab_row("redaction", "f" * 24, list(LABELS))]),
         **{f"proxy_resend_{state}": resend_card({"state": state, "notice": "⚠️ 没有重新发送：代答已关闭。"}, {
             "id": "0" * 32, "reply": "收到 哥\n**这两条** 挺到位的", "reason": "网页端未登录", "messages": []}, "赵六")
            for state in ("failed", "again", "resending", "sent", "uncertain", "void", "dropped")},
     }
-    from covey.app.welcome import EXAMPLES, TOPIC_EXAMPLES
+    from covey.cards.owner_send import owner_send_card
+    draft = {"id": "d" * 32, "ref": "zs", "status": "drafted", "topic_label": "T9「通知」", "why": "把开好的 key 交给他",
+             "text": "key 开好了，在共享盘的 keys 目录", "recipient": {"name": "张三", "department": "算法", "kind": "p2p"}}
+    cards.update(
+        owner_send_drafted=owner_send_card(draft, {"state": "drafted"}),
+        owner_send_confirm=owner_send_card(draft, {"state": "drafted", "confirm": True}),
+        owner_send_unsent_confirm=owner_send_card({**draft, "status": "unsent", "reason": "网页端未登录"},
+                                                  {"state": "unsent", "confirm": True}),
+    )
+    from covey.app.panels.welcome import EXAMPLES, TOPIC_EXAMPLES
     from covey.cards.welcome import NO_CLAUDE, SENT, welcome_card
     welcome = {"host": "devbox", "harnesses": ["Codex"], "down": [["Codex", "没登录"]], "workspace": "work",
                "workdir": str(work), "butler": "", "examples": list(EXAMPLES), "tried": {"1": {"state": SENT}}}
     cards.update(welcome=welcome_card(welcome), welcome_no_butler=welcome_card({**welcome, "butler": NO_CLAUDE, "examples": list(TOPIC_EXAMPLES)}))
-    # T669: relays at the top level with 换配置 (beside 独立复核, alone) and a stop with 换个模型, and the switch card there.
-    from covey.app import relay_stops
-    from covey.cards.answer_card import review_element
+    from covey.cards import first_import as import_cards
+    taken = {"batch": "imp-20261130-170000", "days": 90, "kept_days": 30, "sessions": {"claude": 12, "codex": 3}, "turns": 140,
+             "repos": ["web-app", "lib"], "repos_known": 2, "calls": 4,
+             "unfinished": [{"repo": "web-app", "branch": "fix-login", "when": "2026-11-29T10:00:00Z", "last": "回调地址再查一下",
+                             "why": ["asked", "dirty"]}],
+             "projects": [{"repo": "pipeline", "branch": "cache", "days": 5, "turns": 30, "first": "加缓存"}]}
+    cards.update(first_import=import_cards.card(taken),
+                 first_import_done=import_cards.card({**taken, "state": import_cards.DONE, "resumed": {"0": "sent"}, "done": {
+                     "unfinished": [{"repo": "web-app", "branch": "fix-login", "summary": "登录页跳转改了一半，还差回调地址"}],
+                     "projects": ["pipeline（分支 cache）"], "knowledge": 2, "rules": 1}}),
+                 first_import_undone=import_cards.card({**taken, "state": import_cards.UNDONE, "outcome": "已撤销：去掉了 2 个常用路径、删了历史索引。"}))
+    # T669: relays at the top level with 换配置 (a row of its own) and a stop with 换个模型, and the switch card there.
+    from covey.app.butler import relay_stops
     from covey.cards.relay_card import DONE, STOPPED, relay_card
-    from covey.cards.topic_actions import beside, relay_switch
+    from covey.cards.topic_actions import alone, relay_switch
     from covey.core.failure import failure_view
     stop = {"job_id": 431, "topic_id": TOPIC, "status": "failed", "execution_status": "failed",
             "failure_code": "rate_limited", "harness_id": "codex", "binding_revision": 2}
     cards.update(
-        relay_done_switch=relay_card("T70", DONE, text="改好了。", buttons=beside(
-            [review_element(TOPIC, 431)], relay_switch(TOPIC, 431, "codex", 2)))[0],
-        relay_done_switch_alone=relay_card("T70", DONE, text="改好了。", buttons=beside(
-            [], relay_switch(TOPIC, 431, "codex", 2)))[0],
+        relay_done_switch_alone=relay_card("T70", DONE, text="改好了。", buttons=alone(
+            relay_switch(TOPIC, 431, "codex", 2)))[0],
         relay_stopped_switch=relay_card("T70", STOPPED, reason=failure_view(stop)["title"], buttons=[
             relay_stops.buttons(stop, failure_view(stop))])[0],
         switch_card_top=build_switch_card({**switch_form, "top_level": True}))
@@ -257,10 +258,6 @@ def sample_cards(work=None):
     task_card_panels = {
         "topic_panel": topic_panel(TOPIC, 431, ("claude", 2), rewind=True),
         "switch_panel": switch_panel(TOPIC, 431, "codex", 2),
-        "turn_export": export_panel(TOPIC, 431),
-        "turn_export_done": export_panel(TOPIC, 431, {"status": "done", "url": "https://example.com/file/x", "at": 1,
-                                                      "name": "T291-#2165-请求与结果.json.xz", "requests": 12,
-                                                      "subagents": 2, "size": 85000, "raw_size": 9000000}),
         "question_on_task": question_element(question_record()),
         "trace_panel": split_panel(trace_panel(trace, True)),
         "artifacts": artifact_panel([str(work / "result.md"), str(work / "diff.md")], {"job_id": 431}, TOPIC),
@@ -284,6 +281,18 @@ class CardIdTests(unittest.TestCase):
                 self.assertEqual(bad, [], f"{name}: element IDs CardKit rejects")
                 self.assertEqual(len(ids), len(set(ids)), f"{name}: duplicate element IDs {sorted(ids)}")
 
+    def test_every_card_form_container_meets_cardkit_rules(self):
+        cards = sample_cards()
+        for name, card in cards.items():
+            with self.subTest(card=name):
+                self.assertEqual(form_structure_problems(card), [], f"{name}: CardKit form violation")
+        # Negative check: the gate itself catches a form missing a submit button (CardKit 300123).
+        broken = {"body": {"elements": [{"tag": "form", "name": "f", "elements": [
+            {"tag": "input", "name": "box"},
+            {"tag": "button", "name": "b", "type": "danger", "text": {"tag": "plain_text", "content": "确认不发"}},
+        ]}]}}
+        self.assertTrue(any("300123" in err for err in form_structure_problems(broken)))
+
     def test_open_question_and_supplement_cards_preview_the_topics_state(self):
         # T314 2026-11-02: the topic list shows a topic's latest message's preview.
         card = question_card(question_record(), "T191")
@@ -304,7 +313,8 @@ class CardIdTests(unittest.TestCase):
 
 class LaunchCardIdTests(UnifiedCase):
     def test_the_launch_card_has_valid_ids(self):
-        self.receive("om_launch", "task")
+        with mock.patch("covey.app.submission.start_at_once", return_value=False):
+            self.receive("om_launch", "task")
         app, ctx = self.route("om_launch")
         ids = element_ids(build_launch_card(app.topics, ctx))
         self.assertTrue(ids)
@@ -348,7 +358,7 @@ class TaskCardFallbackTests(unittest.TestCase):
         self.assertEqual(len(cards), 2)
         notice = task_card.card_failure_notice(sample_job())
         self.assertIn("任务 #431 已收到，但任务卡没有发出去（飞书返回 300301 ErrMsg: elementID format error）", notice)
-        self.assertIn("无法在飞书里停止它", notice)
+        self.assertIn("飞书里停不了它", notice)
 
     def test_a_card_accepted_first_time_is_unchanged(self):
         progress, cards, _ = self.create(["card_full"])
@@ -364,7 +374,7 @@ class TaskCardFallbackTests(unittest.TestCase):
         self.assertEqual(cards[0]["config"]["summary"]["content"], progress["summary"])
         running = build_stream_card("", sample_job().user_text, stream_runtime(), job=sample_job(execution_started=True))
         self.assertEqual(running["config"]["summary"]["content"], f"T70 在做 · {title}")
-        self.assertTrue(running["config"]["streaming_mode"])
+        self.assertIs(running["config"]["streaming_mode"], False)  # B8: no card is sent streaming.
 
     def test_a_new_card_has_no_task_details(self):
         # The owner, 2026-11-22: 任务详情就没必要了. Not even with something to say (a timeout): a card has 本轮请求 and
@@ -381,12 +391,81 @@ NUMBERS = "".join(f"{i}\n" for i in range(1, 5001))  # #1150's answer: 23,893 ch
 
 
 
-INTERNAL = Failure("api_rejected", code="2200", detail="Something went wrong. Please contact technical support")
+REFUSED_REPLY = Failure("api_rejected", code="231003", detail="The message is not found, maybe not exist or deleted")
+
+
+class TaskHeadOnAPhoneTests(unittest.TestCase):
+    """T995 (the owner's phone, 2026-11-29 12:19): 正在整理本轮结果，完成后将展示需要确认的内容。 in the column beside the
+    title, as wide as its words, squeezed the title to a character a line, the card very tall, and the T number onto
+    two lines. Beside the title stand a state and its time alone; a sentence goes under the row."""
+
+    SENTENCES = ("正在整理本轮结果，完成后将展示需要确认的内容。", "这句话会在 #6047 结束后单独执行",
+                 "↪ #6 已接着开始，这组问题没有回答", "超过 7 天未处理，已自动关闭；需要继续请在本话题直接发消息。",
+                 "gpu1 连接中断，重连中（设备上照常在跑）· 已断 3 分")
+
+    def test_a_sentence_goes_under_the_title_row_and_a_state_stays_beside_it(self):
+        from covey.cards.task_status import fits_beside, status_rows
+        for sentence in self.SENTENCES:
+            with self.subTest(sentence=sentence):
+                self.assertEqual(status_rows(sentence), ("", sentence))
+                self.assertEqual(status_rows(sentence, True), ("", sentence))
+                self.assertFalse(fits_beside(sentence))
+        self.assertEqual(status_rows("排队 · 这句话会在 #6047 结束后单独执行"), ("排队", "这句话会在 #6047 结束后单独执行"))
+        self.assertEqual(status_rows("在做 · 已运行 1分05秒\n现在：正在整理本轮结果，完成后将展示需要确认的内容。", True),
+                         ("在做", "现在：正在整理本轮结果，完成后将展示需要确认的内容。"))
+        self.assertEqual(status_rows("设备 gpu1 连接中断很久了还没回来 · 已运行 3 分"),
+                         ("已运行 3 分", "设备 gpu1 连接中断很久了还没回来"))
+        for line in ("在做", "有结果 · 14:41 结束", "停住了 · 用时 5 分 19 秒", "↪ 已回答 → #2806", "正在停止…", "等待处理",
+                     "正在处理本轮消息", "↪ 限流后自动重试", "", " "):
+            with self.subTest(line=line):
+                self.assertTrue(fits_beside(line))
+        self.assertFalse(fits_beside("在做\n现在：执行命令"))
+        self.assertFalse(fits_beside("↪ 已回答 → #2806 · 用时 2 小时 15 分 30 秒"))  # The whole line too wide.
+
+    def test_the_title_row_keeps_the_title_its_width(self):
+        from covey.cards.streaming import task_head
+        from covey.cards.task_status import ACTIVITY_ELEMENT_ID
+        job = SimpleNamespace(topic_label="T970", job_id=1)
+        short = task_head(job, "发布部署一下，觉得布局都不好看", "在做")
+        self.assertEqual([column["width"] for column in short["columns"]], ["auto", "weighted", "auto"])
+        self.assertEqual(short["columns"][2]["elements"][0]["element_id"], ACTIVITY_ELEMENT_ID)
+        # A recovery card's ↪ 未全部完成后自动检查并继续: under the title in its column, the badge and title as wide as before.
+        long = task_head(job, "发布部署一下，觉得布局都不好看", "↪ 未全部完成后自动检查并继续")
+        self.assertEqual([column["width"] for column in long["columns"]], ["auto", "weighted"])
+        title, activity = long["columns"][1]["elements"]
+        self.assertIn("发布部署一下", title["content"])
+        self.assertEqual((activity["element_id"], activity["content"]), (ACTIVITY_ELEMENT_ID, "↪ 未全部完成后自动检查并继续"))
+
+    def test_a_queued_card_says_its_state_beside_the_title_and_where_its_message_goes_under_it(self):
+        from covey.app.submission import queued_status
+        from covey.cards.elements import find_element
+        from covey.cards.task_status import ACTIVITY_ELEMENT_ID, STATUS_MORE_ID
+        from covey.cards.ui import state_pill
+        status = queued_status(SimpleNamespace(steer_target_job_id=6047))
+        self.assertEqual(status, "排队 · 这句话会在 #6047 结束后单独执行")
+        self.assertEqual(queued_status(SimpleNamespace(steer_target_job_id=None)), "")
+        drawn = []
+
+        def api(profile, method, path, data, **kwargs):
+            drawn.append(json.loads(data["data"]))
+            return {"code": 0, "data": {"card_id": "card_q"}}
+        run = dataclasses.replace(stream_runtime(), progress_factory=lambda **kw: kw, messenger=Messenger(lambda _: None),
+                                  send_card=lambda *_args, **_kwargs: ("om_card", False))
+        with FakeCardKit(side_effect=api):
+            progress = run.create("unit", sample_job(), "", status=status)
+        card = drawn[0]
+        self.assertEqual(find_element(card, ACTIVITY_ELEMENT_ID)["content"], state_pill("queued"))
+        self.assertEqual(find_element(card, STATUS_MORE_ID)["content"], "这句话会在 #6047 结束后单独执行")
+        # What the card shows under the row: the next status write replaces it, even with nothing.
+        self.assertEqual(progress["more_text"], "这句话会在 #6047 结束后单独执行")
+        with FakeCardKit(side_effect=api):
+            plain = run.create("unit", sample_job(), "")
+        self.assertNotIn("more_text", plain)
 
 
 class TaskCardReplyFallbackTests(unittest.TestCase):
-    """#3560 (2026-11-10 13:46): Feishu refused its card's reply to the topic's root with 2200 ("Something went
-    wrong"; the root was not withdrawn and took a text reply a second later), and the task ran with no card."""
+    """When replying to the topic's root is refused outright (e.g. deleted target 231003), retry once and fall
+    back to top level; when Feishu returns an ambiguous internal error like 2200, never send under a new key."""
 
     def create(self, sends, reply_to="om_root"):
         calls = []
@@ -408,40 +487,49 @@ class TaskCardReplyFallbackTests(unittest.TestCase):
         return progress, job, calls, logs
 
     def test_a_reply_refused_outright_goes_once_more_then_to_the_chat(self):
-        progress, job, calls, logs = self.create([INTERNAL, INTERNAL, "om_top"])
+        progress, job, calls, logs = self.create([REFUSED_REPLY, REFUSED_REPLY, "om_top"])
         self.assertEqual(progress["message_id"], "om_top")
         self.assertEqual([target for _, target in calls], ["om_root", "om_root", ""])
         first = calls[0][0]
         self.assertEqual([key for key, _ in calls], [first, f"{first}-again", f"{first}-top"])
-        self.assertIn("2200", job.last_card_error)
+        self.assertIn("231003", job.last_card_error)
         self.assertTrue(job.last_card_error.endswith("改发到会话顶层成功"))
         self.assertTrue(any("task card sent after a refused reply" in line and "to=top" in line for line in logs))
 
     def test_the_second_reply_is_enough(self):
-        progress, job, calls, _ = self.create([INTERNAL, "om_again"])
+        progress, job, calls, _ = self.create([REFUSED_REPLY, "om_again"])
         self.assertEqual(progress["message_id"], "om_again")
         self.assertEqual(len(calls), 2)
         self.assertTrue(job.last_card_error.endswith("回复重发成功"))
 
     def test_a_reply_that_may_have_landed_is_sent_nowhere_else(self):
-        progress, job, calls, _ = self.create([Failure("timeout", retryable=True, ambiguous=True)])
-        self.assertIsNone(progress)
-        self.assertEqual(len(calls), 1)  # Rule 1: it may be in the thread already.
-        self.assertIn("timeout", job.last_card_error)
+        for ambiguous in (
+            Failure("timeout", retryable=True, ambiguous=True),
+            classify({"ok": False, "error": {"type": "api", "code": 2200, "message": "Something went wrong"}}),
+            Failure("api_rejected", code="2200", detail="Something went wrong"),
+        ):
+            with self.subTest(failure=ambiguous):
+                progress, job, calls, _ = self.create([ambiguous])
+                self.assertIsNone(progress)
+                self.assertEqual(len(calls), 1)  # Rule 1: it may be in the thread already.
+                self.assertTrue(job.last_card_error)
 
     def test_a_card_for_the_chat_itself_is_not_tried_again(self):
-        progress, _, calls, _ = self.create([INTERNAL], reply_to="")
+        progress, _, calls, _ = self.create([REFUSED_REPLY], reply_to="")
         self.assertIsNone(progress)
         self.assertEqual(len(calls), 1)
 
     def test_refused_everywhere_the_job_keeps_why(self):
-        progress, job, calls, _ = self.create([INTERNAL, INTERNAL, Failure("forbidden", code="230002")])
+        progress, job, calls, _ = self.create([REFUSED_REPLY, REFUSED_REPLY, Failure("forbidden", code="230002")])
         self.assertIsNone(progress)
         self.assertEqual(len(calls), 3)
-        self.assertIn("2200", job.last_card_error)
+        self.assertIn("231003", job.last_card_error)
         self.assertIn("230002", job.last_card_error)
         notice = task_card.card_failure_notice(job)
-        self.assertIn("执行中会再补发任务卡", notice)
+        self.assertIn("我会再补发任务卡", notice)
+        self.assertNotIn("网页", notice)  # No web page configured: nothing about it.
+        with mock.patch("covey.core.web_sync.page_url", return_value="https://covey.example.test"):
+            self.assertIn("要停可以在网页上停：https://covey.example.test", task_card.card_failure_notice(job))  # F-B13
 
 
 class TaskCardResendTests(unittest.TestCase):
@@ -480,7 +568,7 @@ class TaskCardResendTests(unittest.TestCase):
     def test_at_most_three_times_a_minute_apart(self):
         job = self.job()
         clock = [1000.0]
-        with mock.patch("covey.app.cards.time.monotonic", side_effect=lambda: clock[0]):
+        with mock.patch("covey.app.clicks.cards.time.monotonic", side_effect=lambda: clock[0]):
             for _ in range(5):
                 self.assertFalse(self.cards.update_card_activity(self.ctx, job, "x"))
             self.assertEqual(self.cards.create_streaming_reply.call_count, 1)
@@ -490,7 +578,7 @@ class TaskCardResendTests(unittest.TestCase):
         self.assertEqual(self.cards.create_streaming_reply.call_count, cards_module.CARD_RESENDS)
 
     def test_a_card_not_sent_marks_the_job_and_its_task_runner_gets_the_mark(self):
-        from covey.app import runner_spawn
+        from covey.app.turns import runner_spawn
         cards = Cards.__new__(Cards)
         cards.runtime, cards.streaming, cards.card_facts = mock.Mock(), True, mock.Mock()
         cards.stream = mock.Mock()
@@ -726,6 +814,22 @@ class CardSequenceRegressionTests(UnifiedCase):
             self.assertTrue(app.cards.replace_record_card(ctx, find_job_record(ctx.state_dir, 'om_live'), CARD))
         self.assertGreater(self.sequences(recovery)[0], last)
 
+    def test_a_question_too_big_for_what_the_card_has_left_is_not_put_on_it(self):
+        # A question and a busy process panel went past the 200 nodes CardKit takes (300305): the question goes on a card
+        # of its own instead (app/questions/native_questions.py), the panel keeps writing.
+        app, ctx = self.route('om_q')
+        job = BridgeReplyJob(job_id=7, user_text='task', chat_id='chat', message_id='om_q', timeout=0, topic_id=ctx.topic_id)
+        job.progress = StreamingReply('q-card', 'q-msg', nodes={'card': 0, 'task_head': 30, 'process_panel': 115})
+        big = {'tag': 'column_set', 'element_id': 'q_big', 'columns': [
+            {'tag': 'column', 'elements': [{'tag': 'markdown', 'content': str(i)}]} for i in range(30)]}  # 61 nodes, 49 left
+        with FakeCardKit({}) as lark:
+            self.assertFalse(app.cards.set_task_element(ctx, job, big))
+        self.assertEqual(lark.calls, [])
+        small = {'tag': 'markdown', 'element_id': 'q_small', 'content': '一道题'}
+        with FakeCardKit({}) as lark:
+            self.assertTrue(app.cards.set_task_element(ctx, job, small))
+        self.assertEqual(job.progress.nodes['q_small'], 1)
+
     def test_a_runners_write_refused_as_behind_the_bots_redraw_is_written_once_more_above_it(self):
         # #1290, 18:17 on 10-28: the next task started, the bot redrew the old card from its job record,
         # and the runner's artifacts panel 11 s later was refused (300317 sequence number compare failed).
@@ -772,6 +876,52 @@ class CardSequenceRegressionTests(UnifiedCase):
             with self.subTest(failure=failure.category), FakeCardKit(side_effect=fail) as lark:
                 self.assertFalse(app.cards.set_task_element(ctx, job, panel))
             self.assertEqual(len(lark.calls), 1)
+
+
+class ElementInsertStormTests(UnifiedCase):
+    """T784: an element the card already has (another runner of the job added it, or an insert whose answer was lost)
+    was inserted again at every trace update for the rest of the turn, each refused with 300315 Duplicate ID."""
+
+    DUPLICATE = Failure('api_rejected', code='300315', detail='ErrMsg: msg: [ElementID process_panel: Code 1001: Duplicate ID]')
+    MISSING = Failure('api_rejected', code='300315', detail='ErrMsg: msg: [not find elementID : current_question]')
+    PANEL = {'tag': 'markdown', 'element_id': 'process_panel', 'content': '过程'}
+
+    def job(self, ctx):
+        job = BridgeReplyJob(job_id=7, user_text='task', chat_id='chat', message_id='om_t', timeout=0, topic_id=ctx.topic_id)
+        job.progress = StreamingReply('card', 'msg', sequence=int(time.time()) + 5)
+        return job
+
+    def cardkit(self, refused, held):
+        def card(profile, method, path, data, **kwargs):
+            if method == 'POST' and path.endswith('/elements') and refused is not None:
+                set_failure(refused)
+                return None
+            set_failure(None)
+            held.append((method, path))
+            return {'code': 0}
+        return FakeCardKit(side_effect=card)
+
+    def test_an_element_the_card_has_is_replaced_in_place_not_inserted_again(self):
+        app, ctx = self.route('om_t')
+        job, held = self.job(ctx), []
+        with self.cardkit(self.DUPLICATE, held) as lark:
+            for _ in range(6):
+                self.assertTrue(app.cards.set_task_element(ctx, job, self.PANEL))
+        self.assertEqual([call.method for call in lark.calls], ['POST', 'PUT', 'PUT', 'PUT', 'PUT', 'PUT', 'PUT'])
+        self.assertEqual(job.progress.failures_total, 0)
+
+    def test_an_element_refused_again_and_again_is_left_alone_for_a_while(self):
+        app, ctx = self.route('om_t')
+        job = self.job(ctx)
+        with mock.patch('time.monotonic', return_value=1000.0), self.cardkit(self.MISSING, []) as lark:
+            for _ in range(20):
+                self.assertFalse(app.cards.set_task_element(ctx, job, self.PANEL))
+            self.assertLess(len(lark.calls), 6)
+            self.assertLess(job.progress.failures_total, 6)
+        with mock.patch('time.monotonic', return_value=1000.0 + 600), self.cardkit(self.MISSING, []) as lark:
+            self.assertFalse(app.cards.set_task_element(ctx, job, self.PANEL))
+            self.assertEqual(len(lark.calls), 1)  # Tried again once the wait is over.
+        self.assertIn('300315', job.last_card_error)  # The reason is in the record, not only in the log.
 
 
 class LeadFirstTests(UnifiedCase):
@@ -828,7 +978,7 @@ class LeadFirstTests(UnifiedCase):
             app.cards.close_streaming_reply(ctx, job.progress)
         plain, summed = (json.loads(call.data['settings']) for call in lark.calls)
         self.assertEqual(plain, {'config': {'streaming_mode': False}})
-        self.assertEqual(summed, {'config': {'streaming_mode': False, 'summary': {'content': '✅ T298 · 界面验收结果（只读）'}}})
+        self.assertEqual(summed, {'config': {'summary': {'content': '✅ T298 · 界面验收结果（只读）'}}})  # Streaming is off by now.
         self.assertEqual({(call.method, call.path.rsplit('/', 1)[-1]) for call in lark.calls}, {('PATCH', 'settings')})
 
 
@@ -1053,24 +1203,131 @@ class CardPublishTest(TopicFixture, unittest.TestCase):
         self.assertEqual(lark.last.path, "/open-apis/cardkit/v1/cards/card-test")
 
 
+    def refused(self, code="300305", detail="ErrMsg: element exceeds the limit;", category="api_rejected"):
+        """A CardKit create that Feishu refused, its failure where the transport leaves it."""
+        def create(*args, **kwargs):
+            from covey.feishu import transport
+            transport.set_failure(transport.Failure(category, code=code, detail=detail))
+            return None
+        return create
+
+    def test_a_card_not_created_says_whose_what_why_and_where_to_go_on(self):
+        """T889 (2026-11-27): T884's copy was refused (300305) and the line in its place said only 卡片暂不可用，请稍后重试。"""
+        from covey.core.topics import topic_label
+        from covey.feishu.messenger import CardAbout
+        card = {"schema": "2.0", "body": {"elements": [{"tag": "markdown", "content": "page"}]}}
+        label = topic_label(self.target.state_dir, self.target.topic_id)
+        self.assertTrue(label)
+        with FakeCardKit(side_effect=self.refused()), mock.patch.object(self.app.messenger, "reply") as reply:
+            self.assertFalse(self.app.messenger.publish_card(
+                self.target, "oc_chat", "question-q1", card, voice=self.app.voice,
+                about=CardAbout("问题卡", where=lambda: "可以直接在话题里回复作答，或到网页工作台答题")))
+        text = reply.call_args.args[2]
+        self.assertTrue(text.startswith(label), text)
+        self.assertIn("的问题卡没建成：卡片超过飞书一张卡 200 个组件的上限（300305）。", text)
+        self.assertTrue(text.endswith("可以直接在话题里回复作答，或到网页工作台答题。"))
+        self.assertEqual(reply.call_args.args[3], self.app.voice.key("browse-error", "question-q1"))  # Said once a card.
+
+    def test_a_card_created_but_not_sent_and_one_of_no_topic(self):
+        from covey.feishu import transport
+        from covey.feishu.messenger import not_shown_text, CardAbout
+        card = {"schema": "2.0", "body": {"elements": [{"tag": "markdown", "content": "page"}]}}
+
+        def not_sent(*args, **kwargs):
+            transport.set_failure(transport.Failure("rate_limited", True))
+            return "", False
+        with FakeCardKit({"data": {"card_id": "card-x"}}, sent_effect=not_sent), \
+                mock.patch.object(self.app.messenger, "reply") as reply:
+            self.assertFalse(self.app.messenger.publish_card(self.target, "oc_chat", "page-1", card, voice=self.app.voice))
+        text = reply.call_args.args[2]
+        self.assertIn("的卡片建好了但没发出去：飞书限流，暂时不收。稍后再试；急的话直接在话题里说。", text)
+        self.assertEqual(reply.call_args.args[3], self.app.voice.key("browse-send-error", "page-1"))
+        # The bot menu's cards have no topic: the line says so without making one up; an unknown code keeps Feishu's words.
+        failure = transport.Failure("api_rejected", code="123", detail="some reason")
+        self.assertEqual(not_shown_text(CardAbout("设置卡"), "", failure, False),
+                         "这张设置卡没建成：飞书拒绝（123：some reason）。稍后再试。")
+
+    def test_a_quiet_card_leaves_the_line_to_its_caller(self):
+        from covey.feishu.messenger import CardAbout
+        card = {"schema": "2.0", "body": {"elements": [{"tag": "markdown", "content": "page"}]}}
+        with FakeCardKit(side_effect=self.refused()), mock.patch.object(self.app.messenger, "reply") as reply, \
+                mock.patch.object(self.app.messenger, "log") as log:
+            self.assertFalse(self.app.messenger.publish_card(self.target, "oc_chat", "note-1", card, voice=self.app.voice,
+                                                             about=CardAbout("暂存卡", quiet=True)))
+        reply.assert_not_called()
+        self.assertIn("card not shown what=暂存卡 step=create category=api_rejected code=300305",
+                      [c.args[0] for c in log.call_args_list])
+
+    def test_whose_names_what_it_could_not_read(self):
+        from covey.feishu.messenger import whose
+        self.assertEqual(whose(SimpleNamespace(state_dir=self.target.state_dir, topic_id="")), "")
+        self.assertEqual(whose(SimpleNamespace(state_dir=self.target.state_dir, topic_id="z" * 64)), "话题（T 号和标题都没读到）")
+
+
+class ForwardTest(unittest.TestCase):
+    """docs/ui.md U40: the cards that carry a login, a draft or a reply meant for the owner alone cannot be forwarded; no other card says so."""
+
+    def test_the_sensitive_cards_say_enable_forward_false_in_every_state(self):
+        import test_card_golden as golden
+        from covey.cards import project_slash, proxy_panel
+        from covey.cards.owner_send import owner_send_card, top_card as owner_send_top_card
+        sensitive = {**golden.web_login_cards(), **golden.app_setup_cards(),
+                     **{name: card for name, card in golden.proxy_cards().items() if name.startswith("resend")}}
+        sensitive.update({f"owner_send_{state}": owner_send_card({"id": "0" * 32, "text": "你好", "recipient": {"name": "张三"}},
+                                                                {"state": state}) for state in ("drafted", "sent", "declined")})
+        settings = {"enabled": True, "group_chat_id": "oc_g", "user_profile": "me"}
+        project_rows = [{"id": "p1", "name": "专项A", "state": "进行中"}]
+        sensitive.update({
+            "owner_send_top": owner_send_top_card("T1", "张三", "https://example.invalid/t"),
+            "proxy_panel": proxy_panel.proxy_panel_card("t" * 24, {"revision": 1}, settings=settings, contacts=[],
+                                                        batches=[], choices={}, current=None),
+            "proxy_panel_web": proxy_panel.proxy_panel_card("t" * 24, {"revision": 1}, settings=settings, contacts=[],
+                                                            batches=[], choices={}, current=None,
+                                                            web="https://example.invalid/p"),
+            "proxy_panel_folded": proxy_panel.folded_card(),
+            "proxy_panel_expired": proxy_panel.expired_card(),
+            "project_slash_picker": project_slash.picker_card(project_rows),
+            "project_slash_picker_empty": project_slash.picker_card([]),
+            "project_slash_folded_picker": project_slash.folded_picker_card(),
+            "project_slash_disambig": project_slash.disambig_card("q", project_rows),
+            "project_slash_not_found": project_slash.not_found_card("q", project_rows),
+            "project_slash_not_found_empty": project_slash.not_found_card("q", []),
+            "project_slash_opened_pick": project_slash.opened_pick_card("专项A"),
+        })
+        self.assertTrue(sensitive)
+        for name, card in sensitive.items():
+            with self.subTest(name):
+                self.assertIs(card["config"]["enable_forward"], False)
+
+    def test_a_card_is_forwardable_unless_it_asks_not_to_be(self):
+        from covey.cards.elements import card, panel_card, styled_panel
+        for built in (card([]), panel_card([], "x"), styled_panel({}, [], "x")):
+            self.assertNotIn("enable_forward", built.get("config", {}))
+        self.assertEqual(card([], "x", forward=False)["config"], {"summary": {"content": "x"}, "enable_forward": False})
+
+
 class CardActionTableTest(unittest.TestCase):
 
     def test_job_starting_kinds_stay_with_the_bot(self):
         # bridge_question_skip: the Bridge hands the answer on to a runner that waits for it (forward_answer).
-        # bridge_fork, bridge_compact: retired buttons on older cards, answered here (app/task_controls.py retired_action).
-        # bridge_project_triage_fix: the owner's correction of the lead's answer queues a message in a member topic (COVEY_PROJECT_TRIAGE).
-        # bridge_job_look: 看看 looks at the task runner from outside (app/stuck_check.py), which may be the stuck one.
-        # bridge_review_open: 独立复核 opens a topic of its own and queues its first turn (app/review.py).
-        # bridge_question_ask: 先问一句 queues the topic's turn or a supplement of its running task (app/questions.py).
-        # bridge_board_project_go: the 看板's 继续 starts a project a guard paused again, which wakes its lead (app/digest.py).
-        # bridge_board_recover: the 看板's 检查并继续 on a stopped row, the task card's retry (app/digest.py Digest.recover).
+        # bridge_fork, bridge_compact: retired buttons on older cards, answered here (app/clicks/task_controls.py retired_action).
+        # bridge_project_triage_wrong, _fix, bridge_revisit_hint, bridge_board_seen, _revisit_cancel, _project_go, _recover: retired
+        # buttons (T898), answered here and never forwarded to a task runner, which an older release might still run them in.
+        # bridge_job_look: 看看 looks at the task runner from outside (app/turns/stuck_check.py), which may be the stuck one.
+        # bridge_question_ask: 先问一句 queues the topic's turn or a supplement of its running task (app/questions/questions.py).
+        # bridge_job_backup: 用备用模型接着做 switches the topic and queues the turn on the backup model (app/turns/worker_failover.py).
         self.assertEqual(BOT_ONLY - set(extensions.card_kinds()), {"bridge_job_retry", "bridge_fork", "bridge_compact", "bridge_steer_requeue",
                                     "bridge_note", "bridge_job_retry_cancel", "bridge_question_skip", "bridge_question_ask",
+                                    "bridge_question_hold_auto", "bridge_question_stop_auto", "bridge_question_override_auto",
                                     "bridge_turn_export",
-                                    "bridge_project_triage_fix", "bridge_project_ask_continue", "bridge_project_ask_finish",
+                                    "bridge_project_triage_fix", "bridge_project_triage_wrong", "bridge_revisit_hint",
+                                    "bridge_board_seen", "bridge_board_revisit_cancel", "bridge_project_ask_continue", "bridge_project_ask_finish",
                                     "bridge_job_look", "bridge_job_diagnose", "bridge_job_split", "bridge_job_report",
-                                    "bridge_welcome_try", "bridge_review_open", "bridge_board_project_go",
-                                    "bridge_board_recover", "bridge_council_decide"})  # 看看 reads a stuck task; 查原因 and 拆小再试 queue a turn; 复制诊断 reads an ended one. Triage: the correction queues a message in a member topic; the pause card's two wake the lead. The welcome card's example is the owner's message.
+                                    "bridge_job_backup",
+                                    "bridge_welcome_try", "bridge_board_project_go",
+                                    "bridge_board_recover", "bridge_first_import_all", "bridge_first_import_resume",
+                                    "bridge_project_talk_send", "bridge_project_picker_send", "bridge_project_pick_send",
+                                    "bridge_council_decide"})  # 看看 reads a stuck task; 查原因 and 拆小再试 queue a turn; 复制诊断 reads an ended one. Triage: the correction queues a message in a member topic; the pause card's two wake the lead. The welcome card's example is the owner's message, and so are the 首次导入 card's 全部导入 and 接着做 messages. bridge_project_talk_send / bridge_project_picker_send / bridge_project_pick_send start a lead turn from panel/slash cards.
         self.assertFalse(runner_ipc.forward_card_action(Runtime(script_path="unit"), None, {},
                                                      {"kind": "bridge_fork"}))
 
@@ -1095,8 +1352,8 @@ class CardLaneTests(unittest.TestCase):
         self.addCleanup(self.shutdown.set)
         self.logs = []
 
-    def lanes(self, handle, health=None):
-        return CardLanes(handle, UnifiedBridgeApp.card_lane_key, self.logs.append, self.shutdown, health)
+    def lanes(self, handle, health=None, notify=None):
+        return CardLanes(handle, UnifiedBridgeApp.card_lane_key, self.logs.append, self.shutdown, health, notify)
 
     def wait(self, predicate, timeout=5):
         end = time.monotonic() + timeout
@@ -1246,6 +1503,32 @@ class CardLaneTests(unittest.TestCase):
         self.wait(lambda: seen == ["boom", "next"])
         self.assertIn("handle_card_action_event error: broken click", self.logs)
 
+    def test_a_click_that_raised_is_told_under_its_card_once_per_card_and_button(self):
+        told = []
+
+        def handle(event, ctx):
+            raise RuntimeError("broken click")
+        lanes = self.lanes(handle, notify=lambda event, ctx, exc: told.append((event["message_id"], type(exc).__name__)))
+        for message, label in (("om_a", "x"), ("om_a", "x"), ("om_b", "x")):
+            lanes.submit(click("t1", label=label, message=message), self.ctx)
+        self.wait(lambda: len([line for line in self.logs if line.startswith("handle_card_action_event error")]) == 3)
+        self.assertEqual(told, [("om_a", "RuntimeError"), ("om_b", "RuntimeError")])
+
+    def test_a_notify_that_raises_does_not_end_the_lane(self):
+        seen = []
+
+        def handle(event, ctx):
+            seen.append(event["message_id"])
+            raise RuntimeError("broken click")
+
+        def notify(event, ctx, exc):
+            raise OSError("no network")
+        lanes = self.lanes(handle, notify=notify)
+        lanes.submit(click("t1", message="om_a"), self.ctx)
+        lanes.submit(click("t1", message="om_b"), self.ctx)
+        self.wait(lambda: seen == ["om_a", "om_b"])
+        self.wait(lambda: self.logs.count("card click failure not told: OSError") == 2)
+
     def test_a_full_backlog_handles_on_the_consumer_thread(self):
         threads = []
         lanes = self.lanes(lambda event, ctx: threads.append(threading.current_thread()))
@@ -1273,6 +1556,57 @@ class CardLaneTests(unittest.TestCase):
         self.wait(lambda: health.snapshot()["handler_ms"]["samples"] == 1)
         self.assertEqual(health.snapshot()["handler_ms"]["p50"], 200)
         self.assertEqual(health.snapshot()["events"], 1)
+
+    def test_slow_followups_filling_followup_pool_do_not_starve_click_acks(self):
+        # Saturate every worker in the follow-up pool, then verify fresh click acks still complete immediately.
+        release = threading.Event()
+        self.addCleanup(release.set)
+        follow_count = card_lanes.FOLLOWUP_WORKERS
+        entered_lock = threading.Lock()
+        entered = []
+        followup_threads = set()
+        ack_threads = set()
+        acked = []
+
+        def slow_followup(tag):
+            with entered_lock:
+                entered.append(tag)
+                followup_threads.add(threading.current_thread().name)
+            release.wait(5)
+
+        def handle(event, ctx):
+            label = json.loads(event["action_value"])["label"]
+            ack_threads.add(threading.current_thread().name)
+            if label.startswith("slow-"):
+                card_lanes.after_ack(lambda tag=label: slow_followup(tag))
+            else:
+                acked.append(label)
+
+        lanes = self.lanes(handle)
+        for i in range(follow_count):
+            lanes.submit(click(f"slow-{i}", label=f"slow-{i}"), self.ctx)
+        self.wait(lambda: len(entered) == follow_count)
+
+        # Follow-up pool is 100% busy; fresh clicks on other topics must still ack immediately in the ack pool.
+        for i in range(4):
+            lanes.submit(click(f"fast-{i}", label=f"fast-{i}"), self.ctx)
+        self.wait(lambda: len(acked) == 4)
+        self.assertEqual(set(acked), {f"fast-{i}" for i in range(4)})
+        self.assertTrue(all(name.startswith("card-lane-") for name in ack_threads))
+        self.assertTrue(all(name.startswith("card-followup-") for name in followup_threads))
+        self.assertFalse(ack_threads & followup_threads)
+        release.set()
+        self.wait(lambda: lanes.unsettled == 0 and not lanes.lanes)
+
+    def test_clicked_message_is_preserved_in_deferred_follow_up(self):
+        seen = []
+
+        def handle(event, ctx):
+            card_lanes.after_ack(lambda: seen.append(card_lanes.clicked_message()), beside=True)
+
+        lanes = self.lanes(handle)
+        lanes.submit(click("t-msg", message="om_top_copy"), self.ctx)
+        self.wait(lambda: seen == ["om_top_copy"] and lanes.unsettled == 0)
 
 
 class CardActionQueueTests(unittest.TestCase):

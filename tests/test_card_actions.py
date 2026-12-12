@@ -15,5 +15,5 @@ class CardActionIngressTest(TopicFixture, unittest.TestCase):
         with mock.patch('covey.app.app.has_topic_message', return_value=False), mock.patch('covey.feishu.message_read.fetch_message_detail', side_effect=OSError("network")):
             self.app.handle_card_action_event(event, self.ctx)
         text = self.app.messenger.reply.call_args.args[2]
-        self.assertIn("发送产物暂未完成", text)
+        self.assertIn("发送产物还没办成", text)
         self.assertNotIn("提交回答", text)

@@ -1,3 +1,4 @@
+@layer components {
 /* 话题内多模型讨论：发起选择器 + 实时/折叠讨论卡 */
 .mc-row {
   display: flex;
@@ -1042,4 +1043,5 @@
   align-items: center;
   gap: 8px;
   flex: none;
+}
 }

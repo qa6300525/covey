@@ -1,4 +1,4 @@
-"""多路并行 (docs/butler.md 同时做几件事; off by default): the butler's family of topics, one per
+"""多路并行 (docs/butler.md 同时做几件事): the butler's family of topics, one per
 track (路). Slot 0 is the butler's own topic (core/butler.py butler_topic_id); slots 1 to SLOTS are topics of the
 same kind, each one a fork of the session of slot 0 that runs a turn of its own at the same time as the others (the
 scheduler keys on the topic, so a topic's turns queue in order and two topics' turns run together).
@@ -15,28 +15,22 @@ from __future__ import annotations
 import functools
 import hashlib
 
-from covey.core import env as cenv
+from covey.core.process_env import env_flag
 
-ENV = "COVEY_BUTLER_TRACKS"  # ``1``: on; anything else, unset too: off.
-MAX_ENV = "COVEY_BUTLER_TRACKS_MAX"  # How many tracks may run at once, 2 to 4: see ``limit``.
+ENV = "COVEY_BUTLER_TRACKS"  # On unset; 0/off/false/no: off.
 SLOTS = 4  # Slots 1..SLOTS besides slot 0: the most tracks a deployment can have.
 DEFAULT_LIMIT, MIN_LIMIT, MAX_LIMIT = 3, 2, 4
 
 
 def enabled() -> bool:
-    """Whether COVEY_BUTLER_TRACKS=1 (only ``1``; read on every call). Whether the butler itself is on is
-    core/butler.py ``enabled``: with it off a slot is still no topic, and nothing starts a track."""
-    return str(cenv.get(ENV, "")).strip() == "1"
+    """Whether COVEY_BUTLER_TRACKS is on: unset or anything but 0/off/false/no (read on every call). Whether the butler
+    itself is on is core/butler.py ``enabled``: with it off a slot is still no topic, and nothing starts a track."""
+    return env_flag(ENV, True)
 
 
 def limit() -> int:
-    """COVEY_BUTLER_TRACKS_MAX: how many tracks may be live at once, DEFAULT_LIMIT unset or unreadable, otherwise held to
-    MIN_LIMIT..MAX_LIMIT (1 would be no parallel at all, more than the slots has nowhere to go)."""
-    try:
-        value = int(str(cenv.get(MAX_ENV, "")).strip())
-    except ValueError:
-        return DEFAULT_LIMIT
-    return max(MIN_LIMIT, min(MAX_LIMIT, value))
+    """How many tracks may be live at once."""
+    return DEFAULT_LIMIT
 
 
 def root_topic_id(chat_id) -> str:
@@ -67,6 +61,18 @@ def family_ids(chat_id) -> tuple:
     with it off."""
     ids = _slots(str(chat_id or ""))
     return ids if enabled() else ids[:1]
+
+
+def slot_of(topic_id, chat_id):
+    """The slot of ``topic_id`` in ``chat_id`` across slots 0..SLOTS regardless of the tracks switch, or None.
+    Used to normalize historical parallel-track topics onto the pure butler room without matching project leads."""
+    if not topic_id or not isinstance(topic_id, str):
+        return None
+    ids = _slots(str(chat_id or ""))
+    try:
+        return ids.index(topic_id)
+    except ValueError:
+        return None
 
 
 def track_of(topic_id, chat_id):

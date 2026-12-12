@@ -6,7 +6,7 @@ in as one ``user`` line on stdin, which is then closed, so agy ends after that t
 ``result`` with the turn's answer and status. ``--conversation <id>`` continues the topic's conversation.
 agy signs in with the Google account it was logged in with on this machine (``agy`` once, interactively);
 the Bridge never sees the token. It has no question a headless run can answer, so a task asks through
-the checkpoint file like dsh and Pi; stdin takes text only, so images are given by their path (agy opens
+the checkpoint file like dsh's; stdin takes text only, so images are given by their path (agy opens
 them with its own read_file).
 
 agy takes nothing into a running turn (another ``user`` line is a turn of its own, after this one), so a
@@ -21,23 +21,28 @@ nothing for ``COVEY_AGY_STALL_MINUTES`` while none of its tool or subagent steps
 conversation goes on with STALL_RESUMED, at most MAX_STALLS times a turn; the next one fails it as ``server_fault``.
 
 The butler's turn (``options["mcp_config"]``, its Bridge tools) runs with a home of its own whose MCP config adds them
-(backends/agy/home.py): agy reads MCP servers from one file in the home and from nowhere a turn could name. agy has no
-system prompt flag either: an ordinary topic with the rules at system level (core/harness.py split_turn) runs with a
-home of its own whose ``.gemini/GEMINI.md`` holds them, which each process puts in its system prompt; the turn's context
-goes in CONTEXT_FILE of the topic and the message is the owner's words alone.
+(backends/agy/home.py): agy reads MCP servers from one file in the home and from nowhere a turn could name. agy may
+still leave some out of what its model gets (its budget for skills and MCP tools); the log says which (``left_out``).
 
-An extension's ``agy_turn`` hook (core/extensions.py) may give a turn on this machine the environment its first process
+Several Google accounts on this machine (backends/agy/accounts.py, on with two or more in agy-accounts.json), else an
+extension's ``agy_turn`` hook (core/extensions.py), may give a turn on this machine the environment its first process
 runs with and, when a process ends failed on a spent quota, a limit or a sign-in (SWITCHED), another one to go on in
 (``switch``): the same conversation goes on there in a new process, at most MAX_SWITCHES times a turn, with SWITCH_RESUMED
-when agy had taken the words in (its ``user_input`` step), else with the same words again, and the hook's line in 执行过程.
-Which environments there are and when one is better is the extension's (several Google accounts, each a HOME of its own;
-agy keeps a conversation in local files, so another account goes on with it); without one a turn runs as before.
+when agy had taken the words in (its ``user_input`` step), else with the same words again, and the switch's line in
+执行过程 (each account a HOME of its own; agy keeps a conversation in local files, so another account goes on with it).
+A turn that found no account left ends as the accounts say (``settle``: 额度用完, and when the first is back); without
+either a turn runs as before.
 
 On a device (``ctx.device``, docs/configuration.md 多设备) the process is the device's (core/process.py
 stream_subprocess_lines with the turn's context): the device's own agy and Google sign-in, an environment from its profile,
 the conversation kept there. A running turn there takes no supplement (``capabilities``, AgyControl: the SIGINT and the
 process tree a supplement needs are this machine's), and its stderr stays on the device. The launch card's models are this
 machine's ``agy models``.
+
+The parts, beside this module's backend class: the session store (backends/agy/sessions.py), the stream-json rows as
+events (events.py), ``agy models`` (models.py), a turn's private home and --settings (home.py), failures (errors.py), the
+words a next process goes on with (words.py), supplements and StallWatch (control.py), one turn's processes (runtime.py),
+and what is read back from a conversation's database (trajectory.py).
 """
 from __future__ import annotations
 
@@ -46,786 +51,85 @@ import dataclasses
 import json
 import logging
 from pathlib import Path
-import re
-import os
 import shlex
-import signal
-import sqlite3
 import subprocess
-import sys
-import threading
 import time
 
-from covey.backends.agy import accounts, trajectory
-from covey.backends.agy.custom_agents import BUILTIN_SUBAGENTS, custom_subagent
-from covey.backends.agy.home import STORES, PrivateHome, store, write_consult_hooks, write_scratch_rules
-from covey.core.harness import (BackendConfig, BackendRuntime, HARNESS_REGISTRY, HarnessCapabilities, HarnessSpec,
-                                CONSULT, JobCancelled, LEAD, READ, TOOL_LIMIT, UUID_RE, for_device, split_turn)
-from covey.core import env as cenv
-from covey.core import agy_home, exec_targets, extensions, model_health, procfs
-from covey.core.agy_home import ScratchHome
-from covey.core.failure import said_of
-from covey.core.file_lock import file_lock
-from covey.core.process import device_of, is_owned, process_identity, stop_group, stream_subprocess_lines
+from covey.backends.agy import accounts
+from covey.backends.agy import compaction as agy_compaction
+from covey.backends.agy import trajectory
+from covey.backends.agy.control import AgyControl, StallWatch, stall_seconds
+from covey.backends.agy.errors import AUTH_RE, error_code, failure_words, stderr_lines, stream_outcome
+from covey.backends.agy.events import AntigravityEventAdapter, StreamRows, ended, tool_inputs
+from covey.backends.agy.home import (COUNCIL_READ_ONLY_SETTINGS, OUTSIDE, READ_ONLY_SETTINGS, REMOTE_EXEC_SETTINGS,
+                                      REMOTE_GUARD_HOOK, REMOTE_MCP_BRIDGE, Homes, consulting, council_guest,
+                                      device_server, home_config, remote_read_only, remote_resolution, remote_target,
+                                      settings_args)
+_HOME_REEXPORTS = (COUNCIL_READ_ONLY_SETTINGS, OUTSIDE, REMOTE_EXEC_SETTINGS, REMOTE_GUARD_HOOK, REMOTE_MCP_BRIDGE, council_guest, ended)
+from covey.core import exec_targets
+from covey.backends.agy.models import EFFORTS, GATEWAY_EFFORTS, extension_models, gateway_models, models_from_listing, with_extension_models
+from covey.backends.agy.runtime import MAX_SWITCHES, run_stream
+from covey.backends.agy.sessions import AntigravitySessionStore, native_home
+from covey.backends.agy.trajectory import CONVERSATIONS, left_out, tool_summary
+from covey.backends.agy.words import SWITCH_RESUMED, stall_words, user_line
+from covey.backends.gateway.catalog import (
+    PLACEHOLDER_KEY,
+    agy_auto_compact_override,
+    gateway_relay,
+    with_loopback_no_proxy,
+)
+from covey.core.harness import (COORDINATOR, BackendConfig, BackendRuntime, HARNESS_REGISTRY, HarnessCapabilities, HarnessSpec,
+                                EXTERNAL, LEAD, UUID_RE, for_device)
+from covey.core import env as cenv, gates, gateways, topic_wake
+from covey.core import home as covey_home
+from covey.core import extensions
+from covey.core.state import read_object
+from covey.core.agy_home import ScratchHome, auth_fingerprint
+from covey.core.process import device_of
 from covey.core.process_env import child_process_env, process_device
-from covey.core.protocol import retry_note
-from covey.core.reply_state import ReplyState
-from covey.core.result import MAX_REPLY_BYTES
-from covey.core.state import read_object, update_json
-from covey.core.steer import SteerRefused, keeps_running, refuse_steer, steer_text
-from covey.core.steps import AnswerNotes, Steps
-from covey.core.text import redact, tool_detail
-from covey.core.usage import TurnTokens
+from covey.core.providers import missing_gateway, provider_of, retired_provider, retired_provider_notice
+from covey.core.tool_limits_map import limit as tool_limit
+
+# The names other modules and the tests import from here: this module's own, and those that moved out of it into the
+# modules above (backends/agy/sessions.py, events.py, models.py, home.py, errors.py, words.py, control.py, runtime.py
+# and trajectory.py), which stay importable from here.
+__all__ = ["AGY_SPEC", "AgyControl", "AntigravityBackend", "AntigravityEventAdapter", "AntigravitySessionStore",
+           "CONVERSATIONS", "DEFAULT_MODEL", "Homes", "MAX_SWITCHES", "NOT_LOGGED_IN", "READ_ONLY_SETTINGS",
+           "SWITCH_RESUMED", "StallWatch", "StreamRows", "error_code", "extension_turn", "home_config", "left_out",
+           "models_from_listing", "native_home", "run_stream", "settings_args", "stall_seconds", "stall_words",
+           "stream_outcome", "tool_inputs", "tool_summary", "user_line"]
 
 DEFAULT_MODEL = ""  # agy's own default (its saved /model, else the account's).
-EFFORTS = ("low", "medium", "high", "xhigh", "max")
-STDERR_LINES = 40
-MODELS_SECONDS = 15  # Bound the periodic refresh of the local model menu.
-# What agy's error says when the turn failed for the account, not the task (its own words, matched loosely).
-REGION_RE = re.compile(
-    r"location is not supported|region.{0,24}not supported|country.{0,24}not supported|"
-    r"unsupported_country_region|not (?:currently )?available in your (?:location|region|country)|"
-    r"eligibility check failed.{0,120}(?:location|region|country)",
-    re.I,
+MODELS_SECONDS = 60  # How long ``agy models`` may take for the launch catalog.
+# Gateway relay vars stripped before running native ``agy models`` and a native model's turn (native_env), so a
+# leaked relay never lists unprefixed gateway slugs as native Google account models nor carries a native turn's requests.
+_NATIVE_STRIP_ENV = (
+    "AGY_LLM_GATEWAY_URL",
+    "AGY_LLM_GATEWAY_API_KEY",
+    "AGY_LLM_GATEWAY_WIRE_PROTOCOL",
+    "AGY_LLM_GATEWAY_HEADERS",
+    "AGY_LLM_GATEWAY_PROXY_URL",
 )
-AUTH_RE = re.compile(r"authenticat|sign(ed)? ?in|log(ged)? ?in|unauthori[sz]ed|\b401\b|credential", re.I)
-LIMIT_RE = re.compile(r"\b429\b|rate.?limit|resource.?exhausted|too many requests", re.I)
-QUOTA_RE = re.compile(r"quota|credits?\b.*(exhausted|insufficient|out)|out of credits|usage limit", re.I)
-# A quota that comes back by itself, as Google words one ("Your quota will reset after 2h31m10s", "… per minute", "model
-# … is out of quota until <time>"), or a gateway's quota of tokens or requests a minute (Ark through AGY_LLM_GATEWAY_URL:
-# "429: TPM quota exhausted. No spare capacity…", 7 turns failed for good on it 11-30 to 12-01, T1167): a limit,
-# retried like one, not a spent one.
-WINDOW_RE = re.compile(r"\b(?:reset|refresh)\w*\s+(?:after|in|at|on)\b|\btry again (?:in|after|at)\b|"
-                       r"\bretry (?:after|in)\b|per minute|\buntil\s+\d|\b[TR]PM\b", re.I)
-# A passing server fault: Google's status names as agy prints them ("UNAVAILABLE (code 503): …"; upper case only, so
-# "internal" in a sentence is none), and the words of an overload or a dropped connection (agy's own "There was a
-# network issue connecting to the server, please try again." among them).
-FAULT_CODES = re.compile(r"\b(?:UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)\b|\(code 50[0234]\)")
-FAULT_RE = re.compile(r"\b50[0234] (?:internal|bad gateway|service unavailable|gateway time-?out)|overloaded|"
-                      r"high demand|temporarily unavailable|service unavailable|connection reset|\beconnreset\b|"
-                      r"broken pipe|unexpected eof|\bgoaway\b|i/o timeout|tls handshake timeout|deadline exceeded|"
-                      r"stream (?:error|closed|disconnected|ended)|network (?:issue|error)|"
-                      r"failed to start conversation|empty conversation id", re.I)
-INVALID_ARG_RE = re.compile(r"invalid model|not supported|unknown flag|unknown option|invalid argument", re.I)
-STARTUP_DELAYS = (1.5, 3.0, 5.0)
-# A safety block (Gemini's finish reasons and policy words): never a limit or a fault, whatever else the error says.
-POLICY_RE = re.compile(r"\bsafety\b|prohibited.?content|blocklist|recitation|\bspii\b|violat|usage polic|"
-                       r"content polic|acceptable use|flagged", re.I)
-# The model is not the account's, not with this budget, or no longer anyone's (T872).
-MODEL_RE = re.compile(r"invalid model selection|unknown model key|model not found", re.I)
-LONG_RESET = 6 * 3600  # A quota back later than this is a spent one, not a passing limit (app/auto_retry.py MAX_RESET_WAIT).
-RESET_RE = re.compile(r"\b(?:reset|refresh)\w*\s+(?:after|in)\s+((?:\d+\s*[dhms]\s*)+)", re.I)
-UNSAID = ("root_failed", "process_exit", "root_incomplete", "output_missing")  # Codes that say nothing of their own.
-RETRIED = ("rate_limited", "server_fault")  # What app/auto_retry.py retries, of what error_code says.
+# agy CLI enforces a ~192 KB per-user-message truncation cutoff when rendering USER_REQUEST to the model; warn loudly
+# before approaching it so any future overflow is visible in logs instead of being silently clipped at the tail.
+AGY_PROMPT_WARN_BYTES = 180 * 1024
+# agy ends a subagent whose model request Google answers NOT_FOUND (code 404) and tells the root "encountered an error and has
+# either stopped or failed to start execution" (2026-12-11, a read-only research subagent): it does not send it again, and
+# the root went on without that research. Sent once more, such a request goes through (backends/agy/runtime.py MAX_LOST).
+# Antigravity's own system prompt asks for every file as a file:// link with its absolute path; the owner reads replies on
+# a phone, where such a link opens nothing, and Covey's rules ask for a short name (app/prompts.py WRITING_DETAIL).
+FILE_LINKS = ("回复里提到文件照 Covey 的约定写短文件名或仓库内相对路径，不写 file:// 链接和本机绝对路径；"
+              "这条优先于 Antigravity 自带的文件链接要求。")
+SUBAGENT_LOST = ("子代理因 NOT_FOUND（code 404）中止，是服务端偶发丢了一次请求：把同一个任务原样重新派一次；"
+                 "再失败就自己接着做，并在结论里说明少了哪部分结果。")
 NOT_LOGGED_IN = ("Antigravity 还没有登录：在运行机器人的账号下执行一次 agy，选 Google OAuth 登录"
                  "（远程机器上打开它给的链接、把授权码贴回终端），再重试本轮。")
-# A project lead's turn (core/harness.py LEAD): agy's own deny rules for this run alone (``--settings`` is never saved): no
-# file written, no command run, no URL read; its reading tools and its MCP tools (the Bridge's) stay. Seen on agy 1.5.14 with
-# --dangerously-skip-permissions: write_file and a shell command were refused ("Matches user-configured deny rule"), a
-# Bridge tool answered and a file was read.
-READ_ONLY_SETTINGS = {"permissions": {"deny": [
-    "write_file(*)", "write_to_file(*)", "edit_file(*)", "replace_file_content(*)",
-    "multi_replace_file_content(*)", "command(*)", "read_url(*)",
-]}}
-# Council guest turns (app/model_council.py): also deny web search, subagents, workflows, timers and background tasks
-# so guests answer directly from the prompt and context pack instead of looping on search_web or hitting command deny walls.
-COUNCIL_READ_ONLY_SETTINGS = {"permissions": {"deny": [
-    *READ_ONLY_SETTINGS["permissions"]["deny"],
-    "search_web(*)", "invoke_subagent(*)", "define_subagent(*)",
-    "run_workflow(*)", "schedule(*)", "manage_task(*)",
-]}}
-HELD = (LEAD, READ, CONSULT)
-OUTSIDE = {"allowNonWorkspaceAccess": True}
-# A session with the rules at system level gets the turn's context in this file of its topic (core/harness.py split_turn).
-CONTEXT_FILE = "agy-turn.md"
-AUTO_COMPACT_ENV = "COVEY_AGY_AUTO_COMPACT_TOKENS"
-AGY_AUTO_COMPACT_ENV = "AGY_CLI_AUTO_COMPACT_OVERRIDE"
-DEFAULT_AUTO_COMPACT_TOKENS = 400_000
-
-
-def auto_compact_tokens(environ=None) -> int:
-    """COVEY_AGY_AUTO_COMPACT_TOKENS: token threshold passed to agy as AGY_CLI_AUTO_COMPACT_OVERRIDE.
-    DEFAULT_AUTO_COMPACT_TOKENS (400000) when unset or not a whole number; <=0 disables injection."""
-    raw = str(cenv.get(AUTO_COMPACT_ENV, "", environ) or "").strip()
-    if not raw:
-        return DEFAULT_AUTO_COMPACT_TOKENS
-    try:
-        tokens = int(raw)
-    except ValueError:
-        return DEFAULT_AUTO_COMPACT_TOKENS
-    return max(0, tokens)
-
-
-def with_auto_compact_env(env: dict[str, str], environ=None) -> dict[str, str]:
-    """Attach AGY_CLI_AUTO_COMPACT_OVERRIDE for an agy conversation process unless already set in ``env``
-    or disabled by COVEY_AGY_AUTO_COMPACT_TOKENS=0."""
-    if str(env.get(AGY_AUTO_COMPACT_ENV) or "").strip():
-        return env
-    tokens = auto_compact_tokens(environ)
-    if tokens <= 0:
-        return env
-    return {**env, AGY_AUTO_COMPACT_ENV: str(tokens)}
-
-
-def auto_compact_enabled(ctx=None, environ=None) -> bool:
-    """Whether agy native auto-compaction is active for ``ctx`` (via COVEY_AGY_AUTO_COMPACT_TOKENS or
-    an explicit AGY_CLI_AUTO_COMPACT_OVERRIDE in the target execution environment)."""
-    if auto_compact_tokens(environ) > 0:
-        return True
-    if ctx is not None and device_of(ctx):
-        dev = process_device(ctx)
-        dev_env = (dev.get("env") if isinstance(dev, dict) else None) or {}
-        return bool(str(dev_env.get(AGY_AUTO_COMPACT_ENV) or "").strip())
-    source = os.environ if environ is None else environ
-    return bool(str(source.get(AGY_AUTO_COMPACT_ENV) or "").strip())
 
 AGY_SPEC = HarnessSpec(
     name="agy", title="Antigravity", prompt_agent_name="Antigravity", idempotency_prefix="agy-lark",
     env_prefix="COVEY_AGY", state_dir_name="agy-bridge", session_filename="agy_session_id",
     session_pattern=UUID_RE,
     default_profile=cenv.get("COVEY_PROFILE", "").strip() or None)  # The Codex Harness's profile.
-
-
-def native_home():
-    """Where agy keeps its settings, conversations and logs."""
-    return Path.home() / ".gemini" / "antigravity-cli"
-
-
-class AntigravitySessionStore:
-    def sessions_dir(self, workdir):
-        return native_home() / "conversations"
-
-    def transcript(self, workdir, session_id):
-        """The conversation's database: in its topic's directory (backends/agy/home.py ``store``), else the shared one."""
-        if not isinstance(session_id, str) or not UUID_RE.fullmatch(session_id):
-            return None
-        own = sorted((native_home().parent / STORES).glob(f"*/conversations/{session_id}*"))
-        return next(iter(own + sorted(self.sessions_dir(workdir).glob(f"{session_id}*"))), None)
-
-
-# agy's tools by the step names the cards know (core/protocol.py STEP_TITLES); any other shows as it is. agy 1.5 renamed some
-# (write_file, edit_file); its timer (schedule: wait DurationSeconds, then go on with Prompt), its plan (update_steps) and its
-# background commands (manage_task) are named for what they do.
-TOOL_NAMES = {"run_command": "bash", "view_file": "read", "read_file": "read", "view_file_outline": "read", "view_code_item": "read",
-              "write_to_file": "write", "write_file": "write", "replace_file_content": "edit", "multi_replace_file_content": "edit",
-              "edit_file": "edit", "grep_search": "grep", "find_by_name": "glob", "list_dir": "glob", "read_url_content": "webfetch",
-              "search_web": "websearch", "invoke_subagent": "agent", "schedule": "定时等待", "update_steps": "更新计划",
-              "manage_task": "后台任务", "define_subagent": "定义子 agent"}
-# A define_subagent or invoke_subagent step about a custom agent (backends/agy/custom_agents.py): what its line in 执行过程
-# leads with, since agy bills that agent's requests at four times the quota (antigravity-cli#1890).
-CUSTOM_AGENT_WORDS = "自定义 agent「{name}」，按 4 倍扣额度"
-# Where agy keeps a conversation under a HOME: one SQLite database each, ``<id>.db`` (``tool_summary``).
-CONVERSATIONS = Path(".gemini") / "antigravity-cli" / "conversations"
-# agy's states that end a step. Besides DONE, agy 1.5.20 ends a tool that failed ERROR (with tool_info.error, "file does
-# not exist") and one whose command was stopped CANCELED; the others are the ending words its binary has. Only DONE without
-# an error is a success (T1051). Any other state keeps its step under way; a state neither here nor ACTIVE is logged once.
-ENDED = frozenset({"DONE", "ERROR", "CANCELED", "CANCELLED", "FAILED", "INTERRUPTED", "HALTED"})
-_new_states = set()
-
-
-def ended(state) -> bool:
-    """Whether a step_update's ``state`` ends its step (``ENDED``); a row without one does not."""
-    state = str(state or "")
-    if state and state not in ENDED and state != "ACTIVE" and state not in _new_states:
-        _new_states.add(state)
-        logging.getLogger(__name__).warning("agy step state %r not seen before: its step is taken as still under way",
-                                            state)
-    return state in ENDED
-
-
-SUMMARY_ROWS = 8  # Rows before a tool step's own looked at for its call: one model response may call several tools.
-SUMMARY_BYTES = 262144  # Of a row's payload, read for its calls.
-SUMMARY_TRIES = 64  # JSON objects tried in a row's payload.
-
-
-def tool_summary(home, conversation, index, parameters):
-    """What agy's model said a tool call is for, its ``toolSummary`` (the bridge rules ask for it in the owner's language,
-    app/prompts.py LANGUAGE_RULE), which agy's stream-json leaves out of the call's ``parameters``: on 1.5.14 a run_command
-    streams its CommandLine alone while the call carries toolSummary and WaitMsBeforeAsync (2026-11-24 T738: 1753 of 1807
-    run_command calls in this machine's latest conversations had one). Read from the call as agy keeps it on this machine:
-    ``<home>/.gemini/antigravity-cli/conversations/<conversation>.db``, table ``steps``, whose ``idx`` is the stream's
-    step_index and whose ``step_payload`` holds the call's arguments as a JSON object; the call is the object there with a
-    toolSummary whose values are the streamed ``parameters`` (none streamed: the step's own row only). Read only, with a
-    short wait for agy's lock, and only to say what a step is for: None for anything it cannot read or find, a format agy
-    no longer has among them, and the step keeps what it streamed."""
-    if not home or not isinstance(conversation, str) or not UUID_RE.fullmatch(conversation) or type(index) is not int:
-        return None
-    path = Path(home) / CONVERSATIONS / f"{conversation}.db"
-    wanted = {str(key): value for key, value in (parameters or {}).items()} if isinstance(parameters, dict) else {}
-    try:
-        if not path.is_file():
-            return None
-        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
-            rows = db.execute("SELECT step_payload FROM steps WHERE idx BETWEEN ? AND ? ORDER BY idx DESC",
-                              (index if not wanted else index - SUMMARY_ROWS, index)).fetchall()
-    except (sqlite3.Error, OSError, ValueError):
-        return None
-    decoder = json.JSONDecoder()
-    for (payload,) in rows:
-        if not isinstance(payload, (bytes, bytearray)):
-            continue
-        text = bytes(payload[:SUMMARY_BYTES]).decode("utf-8", "replace")
-        at, tried = text.find('{"'), 0
-        while at != -1 and tried < SUMMARY_TRIES:
-            tried += 1
-            try:
-                found = decoder.raw_decode(text, at)[0]
-            except ValueError:
-                found = None
-            said = found.get("toolSummary") if isinstance(found, dict) else None
-            if isinstance(said, str) and said.strip() and all(str(found.get(key)) == str(value) for key, value in wanted.items()):
-                return " ".join(said.split())[:160]
-            at = text.find('{"', at + 2)
-    return None
-
-
-SENDER_UUID_RE = re.compile(r"sender=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", re.I)
-
-
-def _scan_json_objects(payload: bytes, *, max_bytes: int = SUMMARY_BYTES, max_tries: int = SUMMARY_TRIES) -> list[dict]:
-    if not isinstance(payload, (bytes, bytearray)):
-        return []
-    text = bytes(payload[:max_bytes]).decode("utf-8", "replace")
-    decoder = json.JSONDecoder()
-    found, at, tried = [], text.find("{"), 0
-    while at != -1 and tried < max_tries:
-        tried += 1
-        try:
-            obj = decoder.raw_decode(text, at)[0]
-        except ValueError:
-            obj = None
-        if isinstance(obj, dict):
-            found.append(obj)
-        at = text.find("{", at + 1)
-    return found
-
-
-def subagent_invoke_info(home, conversation, index) -> dict | None:
-    """Read an invoke_subagent step's Prompt, Role, TypeName and created conversationId from agy's local WAL db."""
-    if not home or not isinstance(conversation, str) or not UUID_RE.fullmatch(conversation) or type(index) is not int:
-        return None
-    path = Path(home) / CONVERSATIONS / f"{conversation}.db"
-    try:
-        if not path.is_file():
-            return None
-        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
-            row = db.execute("SELECT step_payload FROM steps WHERE idx = ?", (index,)).fetchone()
-    except (sqlite3.Error, OSError, ValueError):
-        return None
-    if not row or not isinstance(row[0], (bytes, bytearray)):
-        return None
-    out = {}
-    for obj in _scan_json_objects(row[0]):
-        if isinstance(obj.get("Prompt"), str) and obj["Prompt"].strip() and not out.get("prompt"):
-            out["prompt"] = obj["Prompt"].strip()
-        if isinstance(obj.get("Role"), str) and obj["Role"].strip() and not out.get("role"):
-            out["role"] = obj["Role"].strip()
-        if isinstance(obj.get("TypeName"), str) and obj["TypeName"].strip() and not out.get("type_name"):
-            out["type_name"] = obj["TypeName"].strip()
-        cid = obj.get("conversationId") or obj.get("conversation_id")
-        if isinstance(cid, str) and UUID_RE.fullmatch(cid) and not out.get("conversation_id"):
-            out["conversation_id"] = cid
-    return out or None
-
-
-def subagent_message_info(home, conversation, index) -> dict | None:
-    """Read a system_message step's sender subagent conversationId and message body from agy's local WAL db."""
-    if not home or not isinstance(conversation, str) or not UUID_RE.fullmatch(conversation) or type(index) is not int:
-        return None
-    path = Path(home) / CONVERSATIONS / f"{conversation}.db"
-    try:
-        if not path.is_file():
-            return None
-        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
-            row = db.execute("SELECT step_payload FROM steps WHERE idx = ?", (index,)).fetchone()
-    except (sqlite3.Error, OSError, ValueError):
-        return None
-    if not row or not isinstance(row[0], (bytes, bytearray)):
-        return None
-    payload = row[0]
-    text = bytes(payload[:SUMMARY_BYTES]).decode("utf-8", "replace")
-    m = SENDER_UUID_RE.search(text)
-    if not m:
-        return None
-    sender = m.group(1)
-    message = ""
-    for obj in _scan_json_objects(payload):
-        msg = obj.get("Message") or obj.get("message")
-        if isinstance(msg, str) and msg.strip():
-            message = msg.strip()
-            break
-    if not message:
-        marker = text.find("content=")
-        if marker >= 0:
-            message = text[marker + len("content="):].split("\x00", 1)[0].strip()
-    return {"conversation_id": sender, "message": message}
-
-
-SERVERS_OPEN, SERVERS_CLOSE = b"<mcp_servers>", b"</mcp_servers>"
-GEN_ROWS = 16
-
-
-def listed_in_prompt(block, server):
-    """The tools ``block`` (the text of a ``<mcp_servers>`` block) names under the line "# ``server``"; None when absent."""
-    lines = [line.strip() for line in block.splitlines()]
-    if f"# {server}" not in lines:
-        return None
-    names = set()
-    for line in lines[lines.index(f"# {server}") + 1:]:
-        if line.startswith("#") or line.startswith("</"):
-            break
-        if line and line not in ("Eager:", "Lazy:"):
-            names.add(line)
-    return names
-
-
-def left_out(home, conversation, listed):
-    """Of ``listed`` ({server: [tool]}), the tools agy did not give its model in ``conversation``'s latest request."""
-    if not home or not listed or not isinstance(conversation, str) or not UUID_RE.fullmatch(conversation):
-        return {}
-    path = Path(home) / CONVERSATIONS / f"{conversation}.db"
-    block = None
-    try:
-        if not path.is_file():
-            return {}
-        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
-            for (data,) in db.execute("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT ?", (GEN_ROWS,)):
-                at = data.rfind(SERVERS_OPEN) if isinstance(data, (bytes, bytearray)) else -1
-                if at >= 0:
-                    end = data.find(SERVERS_CLOSE, at)
-                    block = bytes(data[at:end if end >= 0 else None]).decode("utf-8", "replace")
-                    break
-    except (sqlite3.Error, OSError, ValueError):
-        return {}
-    if block is None:
-        return {}
-    missing = {}
-    for server, names in listed.items():
-        named = listed_in_prompt(block, server)
-        gone = [name for name in names if named is None or name not in named]
-        if gone:
-            missing[server] = gone
-    return missing
-
-
-def schedule_words(parameters):
-    """A schedule call (agy's timer) as 执行过程 says it: what it comes back to do and when, "查看波次 2C 的结果（3 分钟后）"."""
-    prompt = " ".join(str((parameters or {}).get("Prompt") or "").split())
-    seconds = (parameters or {}).get("DurationSeconds")
-    when = ""
-    if isinstance(seconds, (int, float)) and not isinstance(seconds, bool) and seconds > 0:
-        when = (f"{round(seconds)} 秒后" if seconds < 90 else f"{round(seconds / 60)} 分钟后" if seconds < 5400
-                else f"{seconds / 3600:.1f} 小时后".replace(".0 ", " "))
-    return f"{prompt}（{when}）" if prompt and when else prompt or (f"{when}回来接着做" if when else "")
-
-
-# A tool parameter by the key tool_detail reads.
-PARAMETER_KEYS = {"commandline": "command", "command": "command", "absolutepath": "path", "targetfile": "path",
-                  "file": "path", "path": "path", "searchpath": "path", "directorypath": "path",
-                  "searchdirectory": "path", "query": "query", "pattern": "pattern", "url": "url"}
-DETAIL_KEYS = ("command", "path", "pattern", "query", "url")
-# Of a step's detail kept: a script's first lines often only set it up (strict mode, the proxy variables, assignments), and
-# what it runs (core/text.py command_core) comes after them; at 500 it was cut before it (T738).
-DETAIL_CHARS = 4000
-
-
-def tool_inputs(parameters):
-    """agy's parameters (``CommandLine``, ``AbsolutePath``…) under the keys tool_detail reads."""
-    if not isinstance(parameters, dict):
-        return {}
-    found = {}
-    for key, value in parameters.items():
-        name = PARAMETER_KEYS.get(str(key).replace("_", "").lower())
-        if name and name not in found and isinstance(value, (str, int, float)) and str(value).strip():
-            found[name] = str(value)
-    return found
-
-
-def usage_counts(usage):
-    """(output, uncached input, cache reads) of agy's usage: its ``input_tokens`` leaves the cache reads out
-    (``total_tokens`` is input plus output; seen on 1.5.13), its output counts the thinking."""
-    if not isinstance(usage, dict):
-        return None
-    output, uncached, read = (usage.get(k) for k in ("output_tokens", "input_tokens", "cache_read_tokens"))
-    if type(output) is not int:
-        return None
-    return output, uncached, read
-
-
-def _agy_context_window(model, usage=None):
-    """Reported or known context window size for ``model`` on Antigravity; None when unknown."""
-    if isinstance(usage, dict):
-        for key in ("context_window", "max_context_tokens", "model_context_window"):
-            val = usage.get(key)
-            if type(val) is int and val > 0:
-                return val
-    slug = str(model or "").strip().lower()
-    if not slug:
-        return None
-    if "gemini" in slug:
-        return 1_000_000
-    if "claude" in slug:
-        return 200_000
-    if slug.startswith(("gpt-", "o1", "o3", "o4")):
-        return 258_400
-    return None
-
-
-class AntigravityEventAdapter:
-    """``step_update`` rows to public Harness events. Thinking and tool output are never published."""
-
-    def __init__(self, emit, model=""):
-        self.emit = emit
-        self.model = str(model or "")
-        self.steps = Steps(emit)
-        self.notes = AnswerNotes(emit)
-        # Where the process that runs now keeps its conversations (its HOME), None on a device (``tool_summary``), and the
-        # conversation its init row named: a tool step's detail leads with its call's toolSummary when they find it.
-        self.home, self.conversation = None, None
-        self.summarized = set()  # The step keys whose detail has the call's toolSummary.
-        self.custom = set()  # The custom agents (custom_subagent) the turn's steps named, each written to the log once.
-        self.texts = {}  # step key -> the text streamed so far
-        self.segment = 0  # Which agy process of the turn (a supplement starts the next one).
-        self.tokens = TurnTokens()
-        self.context_extra = {}  # Latest model request's context_tokens / context_window
-        self.counted = False  # Whether a model request's usage was added.
-        # Whether the process that runs now started its conversation (run_stream sets it for each): agy's result.usage
-        # is the whole conversation's, so it is this turn's only then (T776: a butler turn stopped for a supplement
-        # before its first request had ended took the conversation's 164M as its own).
-        self.fresh = True
-        self.first_output = False
-        # The turn's AgyControl (run_stream sets it): told when a tool or subagent step starts and ends, so a supplement
-        # waits for the running step instead of stopping it (AgyControl.steer).
-        self.control = None
-        self.open = set()  # The step keys the control was told are running (``step_started``) and not yet ended.
-        self.subagents = {}  # confirmed subagent conversation_id -> agent_state dict
-        self.pending_subagent_steps = {}  # unconfirmed conversation_id -> [(step, now)] until invoke/system_message confirms it
-        self.subagent_texts = {}  # subagent conversation_id -> {step_key: accumulated text}
-        self.subagent_usage = {}  # subagent conversation_id -> {"input_tokens", "output_tokens", "cache_read_tokens"}
-
-    @property
-    def tools(self):
-        return self.steps.steps
-
-    def _subagent_db_path(self, sub_id: str) -> str:
-        if not self.home or not UUID_RE.fullmatch(sub_id):
-            return ""
-        candidate = Path(self.home) / CONVERSATIONS / f"{sub_id}.db"
-        try:
-            resolved = candidate.resolve()
-            return str(resolved)
-        except OSError:
-            return str(candidate)
-
-    def _upsert_subagent(self, sub_id, now, *, name="", role="", description="", status="running", summary="", ended_at=None):
-        sub_id = str(sub_id or "").strip()
-        if not sub_id:
-            return None
-        cur = self.subagents.get(sub_id)
-        if cur is None:
-            cur = {"id": sub_id, "name": str(name or role or sub_id[:8])[:80], "started_at": now, "status": status}
-            if role:
-                cur["role"] = str(role)[:80]
-            if description:
-                cur["description"] = str(description).strip()
-            if self.model:
-                cur["model"] = self.model
-            db_path = self._subagent_db_path(sub_id)
-            if db_path:
-                cur["rollout_path"] = db_path
-            if summary:
-                cur["summary"] = str(summary).strip()
-            if ended_at is not None:
-                cur["ended_at"] = ended_at
-            self.subagents[sub_id] = cur
-            self.emit("agent_state", cur.copy())
-            pending = self.pending_subagent_steps.pop(sub_id, None) or []
-            for p_step, p_now in pending:
-                self._apply_subagent_step(sub_id, p_step, p_now)
-            return cur
-        changed = False
-        if name and cur.get("name") in ("", "子任务", sub_id, sub_id[:8]):
-            cur["name"] = str(name)[:80]
-            changed = True
-        if role and not cur.get("role"):
-            cur["role"] = str(role)[:80]
-            changed = True
-        if description and len(str(description).strip()) > len(str(cur.get("description") or "")):
-            cur["description"] = str(description).strip()
-            changed = True
-        if summary and len(str(summary).strip()) > len(str(cur.get("summary") or "")):
-            cur["summary"] = str(summary).strip()
-            changed = True
-        if status and status != cur.get("status"):
-            if not (cur.get("status") in {"completed", "errored", "interrupted"} and status == "running"):
-                cur["status"] = status
-                changed = True
-        if ended_at is not None and not cur.get("ended_at"):
-            cur["ended_at"] = ended_at
-            changed = True
-        if changed:
-            self.emit("agent_state", cur.copy())
-        return cur
-
-    def _emit_subagent_usage(self):
-        agents = {}
-        for sid, counts in self.subagent_usage.items():
-            info = self.subagents.get(sid) or {}
-            agents[sid] = {
-                "name": info.get("name") or sid[:8],
-                "level": 1,
-                "input_tokens": counts["input_tokens"],
-                "cache_read_tokens": counts["cache_read_tokens"],
-                "cache_write_tokens": 0,
-                "output_tokens": counts["output_tokens"],
-            }
-        if agents:
-            self.emit("subtask_usage", {"agents": agents, "unreported": 0, "pending": 0})
-
-    def _record_invoke_subagent(self, step, parameters, info, index, now):
-        sub_info = step.get("subagent_info") if isinstance(step.get("subagent_info"), dict) else {}
-        listed = sub_info.get("subagents") if isinstance(sub_info.get("subagents"), list) else []
-        first = listed[0] if listed and isinstance(listed[0], dict) else {}
-        db_info = subagent_invoke_info(self.home, self.conversation, index) if self.home else None
-        db_info = db_info or {}
-        sub_id = str(db_info.get("conversation_id") or first.get("conversation_id") or first.get("id") or "").strip()
-        if not sub_id:
-            return
-        name = str(first.get("role") or db_info.get("role") or parameters.get("Role") or first.get("type_name")
-                   or db_info.get("type_name") or parameters.get("TypeName") or "").strip()
-        role = str(first.get("type_name") or db_info.get("type_name") or parameters.get("TypeName") or "").strip()
-        desc = str(db_info.get("prompt") or parameters.get("Prompt") or "").strip()
-        state = step.get("state")
-        failed = ended(state) and (state != "DONE" or bool(info.get("error")))
-        if failed:
-            self._upsert_subagent(sub_id, now, name=name, role=role, description=desc, status="errored",
-                                  summary=str(info.get("error") or ""), ended_at=now)
-        else:
-            self._upsert_subagent(sub_id, now, name=name, role=role, description=desc, status="running")
-
-    def _apply_subagent_step(self, sub_id, step, now):
-        kind, index = step.get("step_type"), step.get("step_index")
-        skey = f"sub-{sub_id[:8]}-{self.segment}-{index}"
-        if kind == "tool":
-            info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
-            native = str(step.get("tool_name") or info.get("name") or "tool")
-            parameters = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
-            detail = tool_detail(tool_inputs(parameters), DETAIL_KEYS, "")[:DETAIL_CHARS]
-            if skey not in self.steps:
-                self.steps.start(skey, TOOL_NAMES.get(native, native), detail, now, child_id=sub_id)
-            state = step.get("state")
-            if ended(state):
-                self.steps.finish(skey, state == "DONE" and not info.get("error"), now)
-        elif kind == "agent_response":
-            delta = step.get("text_delta")
-            if isinstance(delta, str) and delta:
-                bucket = self.subagent_texts.setdefault(sub_id, {})
-                bucket[skey] = bucket.get(skey, "") + delta
-            if step.get("state") == "DONE":
-                counts = usage_counts(step.get("usage"))
-                if counts is not None:
-                    out_t, uncached, read_t = counts
-                    acc = self.subagent_usage.setdefault(sub_id, {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0})
-                    acc["input_tokens"] += (uncached or 0) + (read_t or 0)
-                    acc["output_tokens"] += (out_t or 0)
-                    acc["cache_read_tokens"] += (read_t or 0)
-                    self._emit_subagent_usage()
-
-    def accept_subagent(self, step, now):
-        """Handle a subagent's own step_update (conversation_id != root).
-        Only subagents confirmed by invoke_subagent or system_message are published; earlier steps are buffered."""
-        if not isinstance(step, dict):
-            return
-        sub_id = str(step.get("conversation_id") or "").strip()
-        if not sub_id:
-            return
-        if sub_id not in self.subagents:
-            buf = self.pending_subagent_steps.setdefault(sub_id, [])
-            if len(buf) < 200:
-                buf.append((step, now))
-            return
-        self._apply_subagent_step(sub_id, step, now)
-
-    def accept(self, row, now):
-        if row.get("event") == "result":
-            res = row.get("result") if isinstance(row.get("result"), dict) else {}
-            if not self.counted and self.fresh:  # No model request said its usage: the turn's total, untimed.
-                turns = res.get("num_turns")
-                self.add_usage(res.get("usage"), single_request=turns in (None, 1))
-            ok = res.get("status") == "SUCCESS"
-            for sid, info in list(self.subagents.items()):
-                if info.get("status") == "running":
-                    texts = self.subagent_texts.get(sid) or {}
-                    last_txt = "".join(texts.values()).strip() if texts else ""
-                    self._upsert_subagent(sid, now, status="completed" if ok else "errored",
-                                          summary=last_txt, ended_at=now)
-            return
-        step = row.get("step_update")
-        if row.get("event") != "step_update" or not isinstance(step, dict):
-            return
-        kind, index = step.get("step_type"), step.get("step_index")
-        key = f"step-{index}" if not self.segment else f"step-{self.segment}-{index}"
-        if kind == "agent_response":
-            delta = step.get("text_delta")
-            if isinstance(delta, str) and delta:
-                if not self.first_output:
-                    self.first_output = True
-                    self.emit("model_output", {"received_at": now})
-                self.texts[key] = self.texts.get(key, "") + delta
-                if self.texts[key].strip():
-                    self.notes.text(key, self.texts[key])
-            if step.get("state") == "DONE":
-                # One model request: its usage and the time it took (thinking and text, no tool).
-                seconds = step.get("duration_seconds")
-                self.add_usage(step.get("usage"), seconds if isinstance(seconds, (int, float)) else None,
-                               single_request=True)
-        elif kind == "system_message":
-            self.notes.to_notes(now)  # A subagent came back: what the model wrote before it is a progress note.
-            if ended(step.get("state")):
-                msg_info = subagent_message_info(self.home, self.conversation, index) if self.home else None
-                if msg_info and msg_info.get("conversation_id"):
-                    self._upsert_subagent(msg_info["conversation_id"], now, status="completed",
-                                          summary=msg_info.get("message") or "", ended_at=now)
-        elif kind == "checkpoint":
-            if key not in self.steps:
-                self.notes.to_notes(now)
-                self.steps.start(key, "context_compaction", "Antigravity 自动压缩", now)
-            state = step.get("state")
-            if ended(state):
-                usage = step.get("usage")
-                seconds = step.get("duration_seconds")
-                self.add_usage(usage, seconds if isinstance(seconds, (int, float)) else None, single_request=False)
-                out = usage.get("output_tokens") if isinstance(usage, dict) else None
-                detail = (f"Antigravity 自动压缩 · 摘要约 {out:,} token"
-                          if isinstance(out, int) and out > 0 else "Antigravity 自动压缩")
-                self.steps.finish(key, state == "DONE", now, detail=detail)
-        elif kind in ("tool", "subagent"):
-            info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
-            native = str(step.get("tool_name") or info.get("name") or "tool")
-            parameters = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
-            if key not in self.steps:
-                self.notes.to_notes(now)
-                self.steps.start(key, TOOL_NAMES.get(native, native),
-                                 self.detail(key, native, parameters, index, step.get("subagent_info")), now)
-            if kind == "subagent" or native == "invoke_subagent":
-                self._record_invoke_subagent(step, parameters, info, index, now)
-            state = step.get("state")
-            if not ended(state):
-                if self.control is not None and key not in self.open:
-                    self.open.add(key)
-                    # The command a shell tool runs (``keeps_running`` looks at it); "" for any other step.
-                    command = tool_inputs(parameters).get("command", "") if TOOL_NAMES.get(native) == "bash" else ""
-                    self.control.step_started(key, command)
-            else:
-                # A call agy had not written down when it started: its summary is looked for once more.
-                again = ({} if key in self.summarized
-                         else {"detail": self.detail(key, native, parameters, index, step.get("subagent_info"))})
-                self.steps.finish(key, state == "DONE" and not info.get("error"), now, **again)
-                self.open.discard(key)
-                if self.control is not None:
-                    self.control.step_done(key)
-
-    def detail(self, key, native, parameters, index, subagents=None):
-        """A tool step's detail: a schedule's words (``schedule_words``), else its parameter (core/text.py tool_detail),
-        led by what the model said the call is for (``tool_summary``, when it is found); a step about a custom agent
-        (``custom_subagent``, ``subagents`` a subagent step's ``subagent_info``) leads with CUSTOM_AGENT_WORDS, and the log
-        says it once a turn."""
-        if native == "schedule":
-            return schedule_words(parameters)[:DETAIL_CHARS]
-        said = tool_summary(self.home, self.conversation, index, parameters) if self.home else None
-        if said:
-            self.summarized.add(key)
-        text = tool_detail(tool_inputs(parameters), DETAIL_KEYS, said or "", said=said or "")
-        custom = custom_subagent(native, parameters, subagents)
-        if custom:
-            if custom not in self.custom:
-                self.custom.add(custom)
-                logging.getLogger(__name__).warning(
-                    "agy %s custom agent %r: its requests take four times the quota of the default agent's "
-                    "(antigravity-cli#1890); agy's own subagents are %s", native, custom, ", ".join(sorted(BUILTIN_SUBAGENTS)))
-            text = CUSTOM_AGENT_WORDS.format(name=custom) + (f"：{text}" if text else "")
-        return text[:DETAIL_CHARS]
-
-    def stopped(self, now):
-        """The process was stopped for a supplement, or failed and the turn goes on in another environment: its steps
-        still running end failed (their command was stopped), what it wrote becomes a note, and the next process's
-        steps get keys of their own."""
-        for key in self.steps.running():
-            self.steps.finish(key, False, now)
-        self.open.clear()
-        self.notes.to_notes(now)
-        self.segment += 1
-
-    def add_usage(self, usage, seconds=None, *, single_request=True):
-        counts = usage_counts(usage)
-        if counts is not None and self.tokens.add(*counts, 0, seconds=seconds):
-            self.counted = True
-            if single_request:
-                output, uncached, read = counts
-                ctx_tokens = (
-                    (uncached if type(uncached) is int and uncached >= 0 else 0)
-                    + (read if type(read) is int and read >= 0 else 0)
-                    + (output if type(output) is int and output >= 0 else 0)
-                )
-                if ctx_tokens > 0:
-                    window = _agy_context_window(self.model, usage)
-                    self.context_extra = {
-                        "context_tokens": ctx_tokens,
-                        **({"context_window": window} if type(window) is int and window > 0 else {}),
-                    }
-            self.emit("token_usage", self.tokens.payload(**self.context_extra))
-
-
-SLUG_RE = re.compile(r"[a-z][a-z0-9]*(?:[-._][a-z0-9]+)+")
-DEFAULT_EFFORTS = ("high", "medium")  # The budget a model's card preselects, the first it has.
-_SLASH_CMD_RE = re.compile(r"^/[a-zA-Z][a-zA-Z0-9_-]*(?:\s|$)")
-_USER_MSG_MARKERS = ("用户最新的消息：\n", "用户最新的飞书消息：\n")
-
-
-def _hoist_slash_command(prompt: str) -> tuple[str, bool]:
-    """If the owner's message starts with a slash command (/goal, /plan, /skill, ...), hoist it to
-    line 1 so ``agy`` natively expands it when ``--disable-slash-commands`` is omitted."""
-    text = str(prompt or "")
-    stripped = text.lstrip()
-    if _SLASH_CMD_RE.match(stripped):
-        return stripped, True
-    for marker in _USER_MSG_MARKERS:
-        idx = text.rfind(marker)
-        if idx < 0:
-            continue
-        after = text[idx + len(marker):]
-        first_line = after.splitlines()[0].strip() if after else ""
-        if _SLASH_CMD_RE.match(first_line):
-            return f"{first_line}\n\n{text}", True
-    return text, False
-
-
-def models_from_listing(text):
-    """The launch catalog of ``agy models``' output, one ``<slug>\t<name>`` a line (1.5.13: ``gemini-4-neon-high\t
-    Gemini 4 Neon (High)``). A slug ending in a budget is that budget of its model (``--model gemini-4-neon --effort
-    high``, which agy takes and checks), so the card lists the model once with its budgets; one without
-    (``gemini-pro-orchestrator``) is a model of its own. Any other line (``Fetching…``, a heading) is skipped."""
-    catalog = {}
-    for line in str(text or "").splitlines():
-        slug, _, name = line.strip().partition("\t")
-        slug, name = slug.strip(), name.strip()
-        if not SLUG_RE.fullmatch(slug):
-            continue
-        base, _, effort = slug.rpartition("-")
-        if effort in EFFORTS and base:
-            row = catalog.setdefault(base, {"display_name": re.sub(r"\s*\([^()]*\)$", "", name) or base,
-                                            "supported_reasoning_levels": []})
-            if effort not in [level["effort"] for level in row["supported_reasoning_levels"]]:
-                row["supported_reasoning_levels"].append({"effort": effort})
-        else:
-            catalog.setdefault(slug, {"display_name": name or slug, "supported_reasoning_levels": []})
-    for row in catalog.values():
-        row["supported_reasoning_levels"].sort(key=lambda level: EFFORTS.index(level["effort"]))
-        levels = [level["effort"] for level in row["supported_reasoning_levels"]]
-        default = next((effort for effort in DEFAULT_EFFORTS if effort in levels), levels[0] if levels else "")
-        if default:
-            row["default_reasoning_level"] = default
-    return catalog
 
 
 class AntigravityBackend(BackendRuntime):
@@ -841,26 +145,107 @@ class AntigravityBackend(BackendRuntime):
                              args.skip_permissions, {"harness_id": "agy"})
 
     def capabilities(self, ctx):
-        # A supplement stops agy with SIGINT and looks for what it left in this machine's process tree (AgyControl): on a
-        # device, whose program passes on TERM and KILL only, a running turn takes none (the next turn takes the words).
-        # rate_limit_retry, fault_retry: what stream_outcome tells apart in agy's error. bridge_tools: the butler's tools through
+        # steer "queued": a supplement is held until a step ends, then agy is stopped with SIGINT and the next process takes
+        # it, looking for what it left in this machine's process tree (AgyControl): on a device, whose program passes on
+        # TERM and KILL only, a running turn takes none (the next turn takes the words).
+        # retry: what stream_outcome tells apart in agy's error. bridge_tools: the butler's tools through
         # a home of its own (backends/agy/home.py), a lead's turn held to reading by READ_ONLY_SETTINGS. ask_once:
-        # backends/agy/judge.py (this machine's only: DEVICE_OFF). system_instructions: an ordinary topic's rules in the
-        # GEMINI.md of a home of its own (Homes), the turn's context in a file of the topic (core/harness.py split_turn).
-        # collab, read_only: a 协作 ask's turn (CONSULT) in a scratch home with consult_hook.py's allow list, without
-        # --dangerously-skip-permissions and with READ_ONLY_SETTINGS (``Homes``, ``argv``, ``settings_args``), from the
-        # helper's record and its conversation read off its database (``session_digest``).
+        # backends/agy/judge.py (this machine's only: DEVICE_OFF).
+        # compaction: agy's own /compact (backends/agy/compaction.py), on this machine's conversations only.
+        # external_cwd: no setting keeps the home's AGENTS.md out (agy 1.5.19 refuses memoryRulesDisabled and the like), so a
+        # topic that keeps off this machine's files starts in its outputs directory (core/home.py external_cwd).
+        # stop_command: AgyControl.stop_command stops the commands agy runs (the same SIGINT), on this machine's only.
         here = not device_of(ctx)
-        return for_device(HarnessCapabilities(steering=here, steer_reads=here, command_stop=here, bridge_tools=True,
-                                              collab=here, read_only=here,
-                                              rate_limit_retry=True, fault_retry=True, ask_once=True,
-                                              system_instructions=here,
-                                              auto_compaction=auto_compact_enabled(ctx)), ctx)
+        # system_rules "turn": the bridge rules in the private home's ~/.gemini/GEMINI.md, read again at every turn
+        # (``Homes``, backends/agy/home.py), on this machine only.
+        # tool_budget "count": the butler's tool budget, a PreToolUse command of the private home's hooks.json
+        # (backends/agy/budget_hook.py, agy 1.5.20), on this machine only; the Bridge counts the tool events to remind it.
+        # consult, read_only: a 协作 ask's turn (CONSULT) in a scratch home with consult_hook.py's allow list, without
+        # --dangerously-skip-permissions and with READ_ONLY_SETTINGS (``Homes``, ``argv``, ``settings_args``), from the
+        # helper's record and its conversation read off its database (``session_digest``): agy has no fork. Seen refusing
+        # writes, commands, web search and subagents on agy 1.5.21 (docs/architecture.md 多参与者协作 · 能力与预检).
+        # session_digest: its conversation read off its database (``trajectory``); compact_session: the butler's idle
+        # compaction (backends/agy/compaction.py).
+        return for_device(HarnessCapabilities(steer=gates.QUEUED if here else gates.NONE, steer_reads=here,
+                                              bridge_tools=True, consult=here, read_only=here,
+                                              retry=frozenset({gates.RATE_LIMITED, gates.SERVER_FAULT}), ask_once=True,
+                                              compaction=here, external_cwd=True,
+                                              system_rules=gates.TURN if here else "",
+                                              tool_budget=gates.COUNT if here else "",
+                                              provides=frozenset({gates.SESSION_DIGEST, gates.COMPACT_SESSION,
+                                                                  gates.ACCOUNT_POOL, gates.ASK_READY}
+                                                                 | ({gates.STOP_COMMAND} if here else set()))), ctx)
 
-    def ask_once(self, ctx, system, data, *, heavy=False, limit, cwd=None):
-        """One question to agy and nothing else (backends/agy/judge.py): the answer's text, or AskFailed."""
+    @staticmethod
+    def account_pool():
+        """Its Google accounts and their quotas, as the app's quota panels read them (app/account_pools.py)."""
+        from covey.backends.agy import accounts
+        return accounts
+
+    @staticmethod
+    def ask_ready(state) -> str:
+        """Its sign-in before a background question goes to it (app/assist.py ready): '' signed in; with its accounts
+        (two or more) "quota_exhausted" when every one is held out of the Gemini group; "not_signed_in" without a sign-in
+        on this machine. '' when it cannot be told: the call says it."""
+        try:
+            from covey.backends.agy import accounts
+            from covey.core.agy_home import signed_in
+            from covey.core.process_env import child_process_env
+            if accounts.configured():
+                listed = accounts.load()
+                data = accounts.Records(state).read()
+                if all(accounts.held(data, account, "gemini", time.time()) for account in listed):
+                    return "quota_exhausted"
+                return ""
+            if accounts.holding(state, ""):
+                return "quota_exhausted"
+            return "" if signed_in(child_process_env(Path(state))) else "not_signed_in"
+        except Exception:  # noqa: BLE001 - not known: the call says it
+            return ""
+
+    # The butler's idle compaction (app/butler/idle_compaction.py): how long after a turn it starts, and that it runs with the
+    # butler's tools (the turn's MCP servers), so its request starts with the same prompt as the turn and reads it from
+    # the cache (backends/agy/compaction.py).
+    compact_idle_seconds = agy_compaction.COMPACT_IDLE_SECONDS
+    compact_with_tools = True
+
+    def compact_session(self, request):
+        """``/compact`` on ``request.session_id`` and nothing else (the butler's idle compaction), in a turn's
+        environment: the agy_turn hook's and, with ``mcp_config``, the butler's home."""
+        ctx = request.context
+        if device_of(ctx) or not request.session_id:
+            return False  # A device's conversation is on the device.
+        if retired_provider(ctx.model):
+            return False
+        if self.session_refusal(ctx, request.session_id):
+            return False  # Its account is out: no other compacts it (the next turn starts a new conversation).
+        self.normalize_model_settings(ctx, ctx.model, ctx.effort)
+        effort = "" if self.levels(ctx, ctx.model) == [] else ctx.effort
+        env = self.environment(ctx)
+        with _turn_context(ctx, env, run_id=request.inputs.run_id, session_id=request.session_id,
+                           request=request) as (turn_ctx, env, _switch):
+            argv = self.argv(turn_ctx, request.session_id, effort=effort)
+            checkpoint_path = request.inputs.checkpoint_path if request.inputs else ""
+            homes = Homes(turn_ctx, request.instructions, request.session_id, checkpoint_path=checkpoint_path)  # The rules too: its request starts as the turn's does.
+            try:
+                done, _usage = agy_compaction.compact(ctx, argv, homes.env(env), request.session_id,
+                                                      cancel_event=request.inputs.cancel_event,
+                                                      process_observer=request.observers.process)
+                return done
+            finally:
+                homes.close()
+
+    @staticmethod
+    def turn_context(ctx, env, *, run_id="", session_id="", request=None):
+        """Public turn context for ``run``, ``compact_session`` and ``judge.ask_once`` (avoids a judge -> bridge import)."""
+        return _turn_context(ctx, env, run_id=run_id, session_id=session_id, request=request)
+
+    def ask_once(self, ctx, system, data, *, limit, cwd=None, follow="", effort=""):
+        """One question to agy and nothing else (backends/agy/judge.py): the answer's text, or AskFailed with the reason
+        ``error_code`` reads of its error. ``follow``, ``effort``: the model and budget of the 辅助模型's setting."""
         from covey.backends.agy.judge import ask_once
-        return ask_once(self, ctx, system, data, heavy=heavy, limit=limit, cwd=cwd, settings=READ_ONLY_SETTINGS)
+        return ask_once(self, ctx, system, data, limit=limit, cwd=cwd, settings=READ_ONLY_SETTINGS,
+                        follow=follow, effort=effort, classify=error_code)
 
     def session_digest(self, ctx, session_id, limit=trajectory.LIMIT):
         """What the conversation ``session_id`` did, as a 协作 ask of its topic reads it (backends/agy/trajectory.py
@@ -870,37 +255,55 @@ class AntigravityBackend(BackendRuntime):
         path = AntigravitySessionStore().transcript(ctx.workdir, session_id)
         return trajectory.digest(path, limit) if path is not None else ""
 
-    def handoff_summary(self, ctx, session_id, prompt, *, redact, cancel=None, run_id=""):
-        """(text, outcome) of a handoff summary on an isolated SQLite copy of ``session_id``
-        (backends/agy/handoff.py), for 🔁 换配置 (app/switch_handoff.py) and session rollover
-        (app/session_recovery.py). Never writes to the original conversation or real HOME."""
-        from covey.backends.agy.handoff import NOT_REDACTED, summarize
-        if redact:
-            return "", NOT_REDACTED
-        if device_of(ctx):
-            return "", "原会话在设备上"
-        if not isinstance(session_id, str) or not UUID_RE.fullmatch(session_id):
-            return "", "原会话标识不对"
-        source = AntigravitySessionStore().transcript(ctx.workdir, session_id)
-        if source is None:
-            return "", "找不到原会话文件"
-        try:
-            self.normalize_model_settings(ctx, ctx.model, ctx.effort)
-        except ValueError as exc:
-            return "", "出错（" + str(exc).split("；")[0].split("。")[0][:60] + "）"
-        env = self.environment(ctx)
-        try:
-            with extension_turn(ctx, env, run_id=run_id) as (turn_env, _):
-                return summarize(self, ctx, source, session_id, prompt, turn_env, READ_ONLY_SETTINGS, cancel=cancel)
-        except (OSError, RuntimeError, ValueError) as exc:
-            return "", f"出错（{type(exc).__name__}）"
+    def ask_model(self, ctx, *, follow=""):
+        """The model id ``ask_once`` would run on (backends/agy/judge.py model_of); '' for agy's own default, which only
+        agy knows. Nothing is started."""
+        from covey.backends.agy.judge import model_of
+        return model_of(self, ctx, follow=follow)
 
     def environment(self, ctx):
-        return child_process_env(ctx.workdir, device=process_device(ctx))
+        # COVEY_HOME, COVEY_TOPIC, COVEY_STATE and <数据根>/bin on PATH (core/home.py), none on a device; ``PWD`` where its
+        # process starts (core/home.py external_cwd).
+        where = Path(covey_home.external_cwd(ctx)) if ctx.options.get(EXTERNAL) else ctx.workdir
+        return {**child_process_env(where, device=process_device(ctx)), **covey_home.env(ctx)}
+
+    def _native_catalog_env(self, ctx, tried=()) -> tuple[dict, str]:
+        """Environment (stripped of gateway relay vars) and account name for native ``agy models`` probing.
+        With multi-account configured, follows the active unheld Gemini account read-only without probing spare
+        accounts on a timer; ``tried``: the accounts a listing just failed on, left out (none left: ``(base, "")``)."""
+        base = native_env(self.environment(ctx))
+        if device_of(ctx):
+            return base, ""
+        try:
+            listed = [account for account in accounts.load(base) if account.name not in tried]
+        except ValueError:
+            listed = []
+        if not listed:
+            return base, ""
+        state = accounts.Records(ctx.state_dir).read()
+        real = Path(base.get("HOME") or Path.home())
+        picked = accounts.pick(state, listed, "gemini", time.time(), real)
+        if picked.home is None:
+            return base, picked.name
+        return {**base, "HOME": str(picked.home)}, picked.name
+
+    def catalog_fingerprint(self, ctx):
+        """Stat-only fingerprint of the active native Antigravity login, account, and CLI binary."""
+        if device_of(ctx):
+            return None
+        from covey.core.model_settings import binary_fingerprint
+        env, account = self._native_catalog_env(ctx)
+        return account, auth_fingerprint(env), binary_fingerprint("agy")
 
     def start_refusal(self, ctx):
-        """(error code, words, reset, {"group"}) when a turn would only fail, refused before it starts (app/runs.py):
-        offline remote execution target (core/exec_targets.py) or held quota on ``ctx.model``."""
+        """(error code, words, reset, {"group"}) when a turn on ``ctx.model`` would only fail, refused before it starts
+        (app/turns/runs.py): a removed provider's prefix, its group's quota held (accounts.holding, a spent one's reset
+        said by an earlier turn; with the accounts on, accounts.refusal: every account still held out of the group a
+        turn found none left in — skipped for prefixed extension providers), or a prefixed gateway/extension model no
+        longer in that provider's saved catalog. Native Antigravity models are never pre-refused from the cached
+        catalog (stale or partial login-window snapshots must not block a working native turn; agy itself reports
+        ``model_unavailable`` when a model is truly gone). None otherwise, for agy's own default, on a device, and on
+        any doubt."""
         if device_of(ctx):
             return None
         target, config_error = remote_resolution(ctx)
@@ -912,66 +315,155 @@ class AntigravityBackend(BackendRuntime):
                 return ("workdir_missing", reason, 0.0)
         if not ctx.model:
             return None
+        removed = retired_provider(ctx.model)
+        if removed:
+            return ("model_unavailable", retired_provider_notice(removed), 0.0)
         try:
-            now = time.time()
-            if accounts.configured():
-                found = accounts.refusal(ctx.state_dir, ctx.model, now=now)
-                if found is not None:
-                    return ("quota_exhausted", found["detail"] + "；这一轮没有开始", float(found["reset_at"]),
-                            {"group": found["group"]})
-            elif extensions.hook("agy_turn") is None:
-                found = accounts.holding(ctx.state_dir, ctx.model, now)
-                if found is not None:
-                    return ("quota_exhausted", failure_words(ctx, "quota_exhausted", "", found["reset_at"], now),
-                            float(found["reset_at"]), {"group": accounts.group_of(ctx.state_dir, ctx.model)})
+            if not _external_provider(ctx.model):
+                if accounts.configured():
+                    found = accounts.refusal(ctx.state_dir, ctx.model)
+                    if found is not None:
+                        return ("quota_exhausted", found["detail"] + "；这一轮没有开始", float(found["reset_at"]),
+                                {"group": found["group"]})
+                else:
+                    found = accounts.holding(ctx.state_dir, ctx.model)
+                    if found is not None:
+                        return ("quota_exhausted", failure_words(ctx, "quota_exhausted", "", found["reset_at"], time.time()),
+                                float(found["reset_at"]), {"group": accounts.group_of(ctx.state_dir, ctx.model)})
+            if _is_native_model(ctx.model):
+                return None
+            catalog = self.model_catalog(ctx)
+            if catalog and ctx.model not in catalog:
+                provider = provider_of("agy", ctx.model)
+                if provider is not None and provider.prefix and not any(
+                        slug.startswith(provider.prefix) for slug in catalog):
+                    return None
+                return ("model_unavailable", f"Antigravity 的模型列表里已经没有 {ctx.model}（账号没有它的权限，或它已下线），"
+                        "这一轮没有开始；换个模型接着做", 0.0)
         except Exception:  # noqa: BLE001 - a check that fails never stops a turn
             logging.getLogger(__name__).warning("agy start check failed", exc_info=True)
         return None
 
-    def model_catalog(self, ctx):
+    def session_refusal(self, ctx, session_id):
+        """Why the conversation ``session_id`` may not go on now (backends/agy/accounts.py ``session_refusal``: the
+        account it began on is out), '' when it may: app/turns/sessions.py ``relay`` then starts the turn in a new
+        conversation with a handoff. '' on a device, in a 协作 ask, for a prefixed extension provider, with the accounts
+        off and on any doubt."""
+        if not session_id or device_of(ctx) or consulting(ctx) or _external_provider(ctx.model):
+            return ""
+        try:
+            return accounts.session_refusal(ctx.state_dir, session_id, ctx.model)
+        except Exception:  # noqa: BLE001 - a check that fails never stops a conversation
+            logging.getLogger(__name__).warning("agy session check failed", exc_info=True)
+            return ""
+
+    def _saved_catalog(self, ctx):
         path = Path(ctx.state_dir) / "launch-models" / "agy.json"
         try:
             saved = json.loads(path.read_text()).get("models") or {}
         except (OSError, ValueError, AttributeError):
+            return {}
+        if not isinstance(saved, dict):
             return {}
         return {model: {"display_name": row.get("display_name") or model,
                         "supported_reasoning_levels": [{"effort": e} for e in row.get("levels") or ()],
                         **({"default_reasoning_level": row["default"]} if row.get("default") else {})}
                 for model, row in saved.items() if isinstance(row, dict)}
 
+    def model_catalog(self, ctx):
+        catalog = self._saved_catalog(ctx)
+        for slug, row in gateway_models(ctx, refresh=False).items():
+            catalog.setdefault(slug, row)
+        return with_extension_models(catalog)
+
     def refresh_model_catalog(self, ctx):
-        """The models ``agy models`` lists for the signed-in account; none (not signed in, not installed) raises.
-        Runs inside ``ScratchHome`` (login only, no conversations) so non-topic invocations never touch conversation DBs."""
-        env = self.environment(ctx)
-        if not agy_home.signed_in(env):
-            raise ValueError(NOT_LOGGED_IN)
+        """The models ``agy models`` lists for the signed-in account joined with unified gateways and extensions'
+        ``agy_models``; none (not signed in, not installed, and no gateway/extension models) raises. When ``agy models``
+        times out or exits non-zero for a reason other than the login while gateway or extension models are on, the
+        native models the last saved list (``launch-models/agy.json``) had are kept beside them, with a warning:
+        written back without them, the launch card would lose every native model until the next listing came through.
+        Not signed in, agy missing or a listing with no models drops them as before. In a scratch HOME
+        (core/agy_home.py ``ScratchHome``: the login, no conversations) over the active account's HOME with gateway
+        relay vars stripped, as each agy that is no topic's turn: through an LLM gateway even ``agy models`` goes on,
+        as it starts, with the conversations it finds (backends/agy/home.py)."""
+        env, account = self._native_catalog_env(ctx)
+        error = None
+        keep_native = False
+        catalog = {}
+        tried = []
         try:
-            with ScratchHome(Path(ctx.state_dir) / "tmp", env) as home:
-                done = subprocess.run([*ctx.backend_cmd, "models"], cwd=str(ctx.workdir), env={**env, "HOME": str(home)},
-                                      stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=MODELS_SECONDS,
-                                      start_new_session=True, check=False)
+            while True:
+                with ScratchHome(Path(ctx.state_dir) / "tmp", env) as home:
+                    done = subprocess.run([*ctx.backend_cmd, "models"], cwd=str(ctx.workdir), env={**env, "HOME": str(home)},
+                                          stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=MODELS_SECONDS,
+                                          start_new_session=True, check=False)
+                if done.returncode == 0:
+                    catalog = models_from_listing(done.stdout)
+                    if not catalog:
+                        error = ValueError("Antigravity（agy models）没有列出模型")
+                    break
+                said = f"{done.stderr or ''}\n{done.stdout or ''}"
+                refused = bool(accounts.ELIGIBILITY_WORDS.search(said))
+                signed_out = not refused and bool(AUTH_RE.search(said))
+                tail = (stderr_lines(done.stderr) or stderr_lines(done.stdout) or [""])[-1]
+                if account and (refused or signed_out):
+                    # The account's own failure, as a turn's would be (accounts.Turn): held out, and the listing asked
+                    # again of the next account that may take a turn, each account once.
+                    accounts.hold_out(ctx.state_dir, account, said, native_env(self.environment(ctx)), run="models")
+                    tried.append(account)
+                    next_env, next_account = self._native_catalog_env(ctx, tried)
+                    logging.getLogger(__name__).warning("agy models failed on account %s (%s)%s", account, tail,
+                                                        f"; trying {next_account}" if next_account else "")
+                    if next_account:
+                        env, account = next_env, next_account
+                        continue
+                keep_native = not signed_out
+                if signed_out:
+                    error = ValueError(NOT_LOGGED_IN)
+                else:
+                    head = "账号地区或资格不可用" if refused else f"退出码 {done.returncode}"
+                    suffix = f"：{tail[:120]}…" if len(tail) > 120 else (f"：{tail}" if tail else "")
+                    error = ValueError(f"Antigravity（agy models）失败（{head}）{suffix}")
+                break
         except subprocess.TimeoutExpired:
-            raise RuntimeError("agy models 没有回应") from None
+            keep_native = True
+            error = RuntimeError("Antigravity（agy models）没有回应")
         except OSError as exc:
-            raise ValueError(f"agy 不能运行：{exc.strerror or exc}") from None
-        if done.returncode != 0:
-            if AUTH_RE.search(done.stderr + done.stdout):
-                raise ValueError(NOT_LOGGED_IN)
-            # A command failure yielded no list. Let the launch menu keep the last verified catalog temporarily.
-            raise RuntimeError(f"agy models 失败（退出码 {done.returncode}）")
-        catalog = models_from_listing(done.stdout)
-        if not catalog:
-            raise ValueError("agy models 没有列出模型")
-        return catalog
+            error = ValueError(f"Antigravity（agy）不能运行：{exc.strerror or exc}")
+        gw_extra = gateway_models(ctx, refresh=True)
+        if error is not None:
+            try:
+                ext_extra = extension_models()
+            except Exception:  # noqa: BLE001
+                ext_extra = {}
+            combined = {**gw_extra, **{slug: row for slug, row in ext_extra.items() if slug not in gw_extra}}
+            if combined:
+                cached_native = ({slug: row for slug, row in self._saved_catalog(ctx).items() if _is_native_model(slug)}
+                                 if keep_native else {})
+                logging.getLogger(__name__).warning(
+                    "agy models refresh failed (%s); listing %d saved native and %d gateway/extension models",
+                    error, len(cached_native), len(combined),
+                )
+                return {**cached_native, **combined}
+            raise error
+        merged = dict(catalog)
+        for slug, row in gw_extra.items():
+            merged.setdefault(slug, row)
+        return with_extension_models(merged)
 
     def normalize_model_settings(self, ctx, model, effort):
         """An empty model is agy's own default; a budget agy does not know never reaches it, nor one the saved
         catalog says the model lacks (agy refuses those itself, after starting)."""
-        if effort and effort not in EFFORTS:
-            raise ValueError("Antigravity 不支持所选推理档位")
+        allowed = GATEWAY_EFFORTS if gateways.for_model("agy", model) is not None else EFFORTS
+        if effort and effort not in allowed:
+            raise ValueError(f"Antigravity 没有推理档位 {effort}（可选：{'、'.join(allowed)}），请换档位后再发")
         levels = self.levels(ctx, model)
         if effort and levels and effort not in levels:
-            raise ValueError("此模型不支持所选推理档位")
+            # Its name as the launch card lists it, and the id beside it when they differ (a gateway's row may have no name).
+            name = str((self.model_catalog(ctx).get(model) or {}).get("display_name") or model)
+            shown = name if name == model else f"{name}（{model}）"
+            raise ValueError(f"Antigravity 的模型 {shown} 不支持推理档位 {effort}（它可选：{'、'.join(levels)}），"
+                             "请换模型或档位后再发")
         return model, effort
 
     def levels(self, ctx, model):
@@ -979,64 +471,65 @@ class AntigravityBackend(BackendRuntime):
         row = self.model_catalog(ctx).get(model) if model else None
         return None if row is None else [level["effort"] for level in row["supported_reasoning_levels"]]
 
-    def argv(self, ctx, session_id, *, allow_slash=False):
-        argv, _ = self._command(ctx, session_id, allow_slash=allow_slash)
-        return argv
-
-    def _command(self, ctx, session_id, *, allow_slash):
-        """Return the command and the exact native model name verified by the catalog used to build it."""
+    def argv(self, ctx, session_id, *, effort=None):
         # A model the catalog lists without budgets takes no --effort (agy refuses one).
-        # For models whose budgets came from ``agy models``' ``<base>-<effort>`` slugs (e.g. gemini-4-neon-high),
-        # pass the native combined slug directly without ``--effort`` so agy does not reject ``--effort`` when
-        # its online catalog check is degraded.
-        levels = self.levels(ctx, ctx.model)
-        model = ctx.model
-        effort = "" if levels == [] else ctx.effort
-        if model and effort and levels and effort in levels and not model.endswith(f"-{effort}"):
-            model = f"{model}-{effort}"
+        if ctx.options.get("agy_gateway_managed_effort"):
             effort = ""
-        is_consult = consulting(ctx)
-        is_council = council_guest(ctx)
+        elif effort is None:
+            effort = "" if self.levels(ctx, ctx.model) == [] else ctx.effort
         return [*ctx.backend_cmd, "--output-format", "stream-json", "--input-format", "stream-json",
-                *([] if allow_slash and not is_consult and not is_council else ["--disable-slash-commands"]),
-                *(["--dangerously-skip-permissions"] if ctx.skip_permissions and not is_consult else []),
-                *(["--conversation", session_id] if session_id and not is_consult and not is_council else []),
-                *(["--model", model] if model else []),
+                "--disable-slash-commands",
+                *(["--dangerously-skip-permissions"] if ctx.skip_permissions and not consulting(ctx) and not council_guest(ctx) else []),
+                *(["--conversation", session_id] if session_id and not consulting(ctx) and not council_guest(ctx) else []),
+                *(["--model", ctx.model] if ctx.model else []),
                 *(["--effort", effort] if effort else []),
-                *settings_args(ctx)], model if levels is not None and (not effort or effort in levels) else ""
+                *settings_args(ctx)]
 
     def run(self, request):
         request.check_cancelled()
         ctx = request.context
-        if (consulting(ctx) or council_guest(ctx)) and request.session_id:
-            # Its scratch home went with its last turn (``Homes``): always starts a fresh conversation.
+        removed = retired_provider(ctx.model)
+        if removed:
+            raise ValueError(retired_provider_notice(removed))
+        if consulting(ctx) and request.session_id:
+            # Its scratch home went with its last turn (``Homes``): a consult always starts a new conversation.
             request = dataclasses.replace(request, session_id=None)
         self.normalize_model_settings(ctx, ctx.model, ctx.effort)
+        effort = "" if self.levels(ctx, ctx.model) == [] else ctx.effort
         options = {**ctx.options, "harness_id": "agy", "harness_label": "Antigravity",
                    "error_texts": {**ctx.options.get("error_texts", {}), "authentication_error": NOT_LOGGED_IN}}
         request = dataclasses.replace(request, context=dataclasses.replace(ctx, options=options))
-        rules, message = split_turn(request, CONTEXT_FILE)
-        prompt_text, has_slash = _hoist_slash_command(message)
-        stdin = json.dumps({"event": "user", "message": {"content": prompt_text}}, ensure_ascii=False) + "\n"
-        argv, listed_model = self._command(ctx, request.session_id, allow_slash=has_slash)
+        prompt_bytes = len(str(request.prompt or "").encode("utf-8"))
+        if prompt_bytes > AGY_PROMPT_WARN_BYTES:
+            logging.getLogger(__name__).warning(
+                "agy prompt near CLI single-message truncation limit bytes=%d warn_bytes=%d",
+                prompt_bytes, AGY_PROMPT_WARN_BYTES,
+            )
+        stdin = json.dumps({"event": "user", "message": {"content": request.prompt}}, ensure_ascii=False) + "\n"
         env = self.environment(ctx)
-        checkpoint_path = request.inputs.checkpoint_path if request.inputs else ""
-        homes = Homes(ctx, rules, request.session_id, checkpoint_path=checkpoint_path)
-        try:
-            with extension_turn(ctx, env, run_id=request.inputs.run_id) as (env, switch):
-                result = run_stream(request, argv, stdin, homes.env(env), listed_model=listed_model,
+        with _turn_context(ctx, env, run_id=request.inputs.run_id, session_id=request.session_id,
+                           request=request) as (turn_ctx, env, switch):
+            argv = self.argv(turn_ctx, request.session_id, effort=effort)
+            checkpoint_path = request.inputs.checkpoint_path if request.inputs else ""
+            homes = Homes(turn_ctx, request.instructions, request.session_id, checkpoint_path=checkpoint_path)
+            try:
+                result = run_stream(request, argv, stdin, homes.env(env),
                                     switch=None if switch is None else lambda failure: homes.switched(switch(failure)))
-                homes.check(result.session_id)
+                alert = homes.check(result.session_id)
+                if alert:
+                    request.emit("tools_left_out", alert, None)
                 settle = getattr(switch, "settle", None)
                 return settle(result) if callable(settle) else result
-        finally:
-            homes.close()
+            finally:
+                homes.close()
 
     def prompt_runtime_note(self, ctx):
         if consulting(ctx):
             return "Antigravity 权限模式：只读咨询，只能读文件和搜索，写文件、执行命令、联网和子代理都会被拒绝"
-        if ctx.options.get(TOOL_LIMIT) == LEAD:
-            return "Antigravity 权限模式：只读，这一轮写文件、执行命令和读网址都会被拒绝，Bridge 工具照常可用"
+        if tool_limit(ctx) == LEAD:
+            return ("Antigravity 权限模式：只读，这一轮写文件、执行命令和读网址都会被拒绝，Bridge 工具照常可用"
+                    + ("；别的设备用 bridge_workspace 的 device_list、device_ls、device_stat、device_get 看（只读）"
+                       if device_server(ctx) else ""))
         target = remote_target(ctx)
         if target is not None:
             root_note = f"（根目录 {target.remote_root}）" if target.remote_root else ""
@@ -1051,93 +544,54 @@ class AntigravityBackend(BackendRuntime):
     def prompt_notes(self, ctx):
         if consulting(ctx):
             return ()
-        if ctx.options.get(TOOL_LIMIT) == LEAD:
-            return ("跨轮等待或定时回看只通过检查点或负责人下一轮交接处理，禁止调用原生 schedule 工具。",)
+        if tool_limit(ctx) == LEAD:
+            return ("负责人不写检查点；跨轮等待依靠话题回执和下一轮唤醒，不要调用原生 schedule 工具。", FILE_LINKS)
+        if topic_wake.bg_hint_allowed(ctx) and not ctx.options.get(COORDINATOR):
+            return ("只读并行调研照用 invoke_subagent，派发后不要循环调 manage_subagents 忙轮询，等系统异步唤醒交回结果；"
+                    "本机长命令不要用 run_command 异步后台或 schedule 工具（用 covey bg）。" + SUBAGENT_LOST, FILE_LINKS)
         return ("调 invoke_subagent 派发只读子代理后，不要循环调 manage_subagents 忙轮询，等系统异步唤醒交回结果；"
-                "跨轮等待只写检查点 revisit，不要调用原生 schedule 工具。",)
+                "不要调用原生 schedule 工具。" + SUBAGENT_LOST, FILE_LINKS)
 
     def startup_lines(self, ctx):
         return [f"agy_cmd={ctx.backend_cmd} model={ctx.model or '(agy default)'} effort={ctx.effort or '(default)'} "
                 f"home={native_home()}"]
 
 
-def consulting(ctx) -> bool:
-    """Whether ``ctx`` is a 协作 ask's turn on this machine (CONSULT; app/tool_limits.py refuses one on a device)."""
-    return ctx.options.get(TOOL_LIMIT) == CONSULT and not device_of(ctx)
+def _external_provider(model) -> bool:
+    """Whether ``model`` carries a non-empty provider prefix declared for agy (not Google's own login)."""
+    provider = provider_of("agy", model) if model else None
+    return provider is not None and bool(provider.prefix)
 
 
-def council_guest(ctx) -> bool:
-    """Whether ``ctx`` is a council guest turn on this machine: runs in a clean ScratchHome without owner MCP/plugins."""
-    return bool(ctx.options.get("council_read_only")) and not device_of(ctx)
+def _is_native_model(model) -> bool:
+    """Whether ``model`` is an unprefixed Antigravity native model (not a gateway or extension provider slug)."""
+    return bool(model) and "/" not in str(model) and not _external_provider(model)
 
 
-REMOTE_MCP_BRIDGE = Path(__file__).with_name("remote_mcp_bridge.py")
-REMOTE_GUARD_HOOK = Path(__file__).with_name("remote_guard_hook.py")
-REMOTE_GUARD_HOOK_NAME = "covey-remote-exec"
-REMOTE_EXEC_SETTINGS = {"permissions": {"deny": ["command(*)", "run_command(*)"]}}
-REMOTE_RULES_TEMPLATE = """# 远端执行模式（大脑在本机 · 执行环境在 {node}）
-
-当前话题运行在 **模型与执行机器解耦模式**：
-- 推理运行在本机，**真实文件与执行环境在远端节点 `{node}`**{root_hint}；本机工作目录仅为不含代码的空占位目录。
-- **严禁**调用本机命令或读写本机代码（已被工具守卫硬拦截）；本机只放行当前话题上下文 `agy-turn.md`、本轮检查点文件、拉回的附件与 MCP schema。
-- 所有远端操作必须经 `win_exec` MCP 服务器完成（Lazy 工具先用 `read_file` 读 `<appDataDir>/mcp/win_exec/<tool>.json` 再 `call_mcp_tool(ServerName="win_exec")`）：
-  - `win_info` / `win_list` / `win_read` / `win_grep`：查环境、列目录、读和搜索远端文件；
-  - `win_write` / `win_edit` / `win_exec`：修改远端文件或在远端执行命令（直接作用于远端机器，网络出错返回 `[uncertain]` 时禁止盲重试，须先只读核查远端状态）；
-  - `win_pull_file`：把远端图片或日志拉回本机临时目录后再用 `read_file` 查看。
-"""
-
-
-REMOTE_RULES_READ_ONLY_TEMPLATE = """# 远端只读执行模式（大脑在本机 · 只读访问 {node}）
-
-当前话题运行在 **远端只读模式（READ / LEAD）**：
-- 推理运行在本机，**远端节点 `{node}`**{root_hint} 仅开放只读 MCP 工具（`win_info` / `win_list` / `win_read` / `win_grep` / `win_pull_file`）。
-- **严禁**任何远端或本机写入、编辑或命令执行（`win_write`、`win_edit`、`win_exec` 与本机写/命令工具均已被移除并硬拦截）。
-"""
-
-
-def remote_read_only(ctx) -> bool:
-    """Whether a remote-execution turn is restricted to read-only tools (e.g. READ or LEAD)."""
-    return ctx.options.get(TOOL_LIMIT) in HELD
-
-
-def remote_resolution(ctx):
-    """Resolve ``(target, config_error)`` for ``ctx.workdir``; refuses unreadable primary or target config."""
-    if device_of(ctx) or consulting(ctx) or council_guest(ctx):
-        return None, ""
-    return exec_targets.resolve(getattr(ctx, "workdir", None))
-
-
-def remote_target(ctx):
-    """Configured remote execution target (core/exec_targets.py) for ``ctx.workdir``, or None."""
-    target, _ = remote_resolution(ctx)
-    return target
-
-
-def settings_args(ctx) -> list:
-    """agy's ``--settings`` of a turn: READ_ONLY_SETTINGS for LEAD/READ, COUNCIL_READ_ONLY_SETTINGS for council guests,
-    REMOTE_EXEC_SETTINGS for remote execution targets, plus ``OUTSIDE`` for CONSULT."""
-    limit = ctx.options.get(TOOL_LIMIT)
-    if limit == CONSULT:
-        found = {**READ_ONLY_SETTINGS, **OUTSIDE}
-    elif ctx.options.get("council_read_only"):
-        found = COUNCIL_READ_ONLY_SETTINGS
-    elif limit in HELD:
-        found = READ_ONLY_SETTINGS
-    else:
-        target, config_error = remote_resolution(ctx)
-        found = REMOTE_EXEC_SETTINGS if (target is not None or config_error) else None
-    return ["--settings", json.dumps(found, separators=(",", ":"))] if found else []
+def _unpack_turn(ctx, found):
+    """Normalize an ``agy_turn`` hook's yielded value to ``(ctx, env, switch)``: accepts ``(ctx, env, switch)``,
+    ``(ctx, env)`` (when the first element is a context object, not an env dict), and legacy ``(env, switch)``."""
+    if isinstance(found, tuple) and len(found) == 3:
+        return found
+    if isinstance(found, tuple) and len(found) == 2:
+        first, second = found
+        if not isinstance(first, dict) and hasattr(first, "model"):
+            return first, second, None
+        return ctx, first, second
+    raise ValueError(f"agy_turn yielded unexpected value: {type(found).__name__}")
 
 
 @contextlib.contextmanager
-def extension_turn(ctx, env, *, run_id=""):
-    """``(env, switch)`` of a turn on this machine: ``accounts`` when two or more are configured, else the ``agy_turn``
-    extension hook, else ``(env, None)``. A device's turn runs with the device's own agy and sign-in."""
+def extension_turn(ctx, env, *, run_id="", session_id=""):
+    """``(env, switch)`` of a turn on this machine that resumes ``session_id`` ('' a new conversation): the accounts'
+    (backends/agy/accounts.py: the conversation's own account) when two or more are set up, else the agy_turn hook's
+    (core/extensions.py), else ``(env, None)``. A device's turn runs with the device's own agy and sign-in, so it has
+    none. The accounts' switch has a ``settle`` for the turn's result."""
     if device_of(ctx):
         yield env, None
         return
     if accounts.configured():
-        with accounts.turn(ctx, env, run_id=run_id) as found:
+        with accounts.turn(ctx, env, run_id=run_id, session_id=session_id or "") as found:
             yield found
         return
     hook = extensions.hook("agy_turn")
@@ -1145,987 +599,67 @@ def extension_turn(ctx, env, *, run_id=""):
         yield env, None
         return
     with hook.turn(ctx, env, run_id=run_id) as found:
-        yield found
-
-
-class Homes:
-    """A turn of a topic on this machine, the butler's turn (``options["mcp_config"]``) and every turn with ``rules`` at
-    system level run each agy process in a home of its own (backends/agy/home.py) over its environment's HOME; a CONSULT
-    turn runs in a ScratchHome with ``consult_hook.py``. Any other turn runs in the environment as it is."""
-
-    def __init__(self, ctx, rules="", conversation="", *, checkpoint_path=""):
-        self.ctx, self.home, self.rules = ctx, None, "" if device_of(ctx) else str(rules or "")
-        self.conversation = str(conversation or "")
-        self.checkpoint_path = str(checkpoint_path or "")
-
-    def env(self, env):
-        """``env`` for the next process, the home of the one before removed."""
-        self.close()
-        if consulting(self.ctx):
-            return self.consult_env(env)
-        if council_guest(self.ctx):
-            scratch = ScratchHome(Path(self.ctx.state_dir) / "tmp", env)
-            path = scratch.__enter__()
-            self.home = scratch
-            if self.rules:
-                try:
-                    write_scratch_rules(path, self.rules)
-                except OSError:
-                    self.close()
-                    raise
-            return {**env, "HOME": str(path)}
-        target, config_error = remote_resolution(self.ctx)
-        if config_error:
-            raise RuntimeError(config_error)
-        if target is not None:
-            return self.remote_env(env, target)
-        config = self.ctx.options.get("mcp_config")
-        key = "" if device_of(self.ctx) else str(getattr(self.ctx, "topic_id", "") or "")
-        if not config and not self.rules and not key:
-            return with_auto_compact_env(env)
-        # The same name at each turn of the topic (even across AccountHome switches), so agy's prompt prefix stays cached.
-        home = PrivateHome(self.ctx.state_dir, env.get("HOME") or Path.home(), config, env, key=key,
-                           rules=self.rules, name_home=Path.home(), conversation=self.conversation)
-        path = home.__enter__()
-        self.home = home
-        if home.note:
-            logging.getLogger(__name__).warning("agy private home: %s", home.note)
-        return {**with_auto_compact_env(env), "HOME": str(path)}
-
-    def remote_env(self, env, target):
-        """PrivateHome for a remote-execution workspace: isolated win_exec MCP + fail-closed PreToolUse guard."""
-        if target.config_error:
-            raise RuntimeError(target.config_error)
-        read_only = remote_read_only(self.ctx)
-        key = str(getattr(self.ctx, "topic_id", "") or "")
-        real_home = Path(env.get("HOME") or Path.home())
-        name_home = Path.home()
-        state_dir = Path(self.ctx.state_dir)
-        pull_dir = state_dir / "tmp" / "remote-pull" / (key or "turn")
-        root_hint = f"（允许根目录 `{target.remote_root}`）" if target.remote_root else ""
-        template = REMOTE_RULES_READ_ONLY_TEMPLATE if read_only else REMOTE_RULES_TEMPLATE
-        remote_rules = template.format(node=target.node, root_hint=root_hint)
-        full_rules = (self.rules.rstrip("\n") + "\n\n" + remote_rules) if self.rules else remote_rules
-        base_servers = dict(((self.ctx.options.get("mcp_config") or {}).get("mcpServers")) or {})
-        allow_servers = ["win_exec", *sorted(base_servers.keys())]
-
-        def make_extra_files(home_path: Path, cfg_dir: Path) -> dict[str, str]:
-            allow_read_dirs = [str(pull_dir)]
-            for server_name in allow_servers:
-                allow_read_dirs.append(str(home_path / ".gemini" / "antigravity-cli" / "mcp" / server_name))
-                allow_read_dirs.append(str(real_home / ".gemini" / "antigravity-cli" / "mcp" / server_name))
-                if key:
-                    allow_read_dirs.append(str(store(key, name_home) / "mcp" / server_name))
-            allow_read_files = []
-            allow_write_files = []
-            if key:
-                topic_dir = state_dir / "topics" / key
-                allow_read_dirs.append(str(topic_dir / "incoming_media"))
-                allow_read_files.append(str(topic_dir / CONTEXT_FILE))
-            if self.checkpoint_path:
-                allow_read_files.append(self.checkpoint_path)
-                if not read_only:
-                    allow_write_files.append(self.checkpoint_path)
-            exec_cfg = {
-                "relay_url": target.relay_url,
-                "key_file": str(target.key_file),
-                "node": target.node,
-                "pull_dir": str(pull_dir),
-                "direct_relay": target.direct_relay,
-                "read_only": read_only,
-            }
-            guard_cfg = {
-                "node": target.node,
-                "read_only": read_only,
-                "allow_mcp_servers": allow_servers,
-                "allow_read_dirs": allow_read_dirs,
-                "allow_read_files": allow_read_files,
-                "allow_write_files": allow_write_files,
-            }
-            return {
-                "remote-exec.json": json.dumps(exec_cfg, ensure_ascii=False, indent=2),
-                "remote-guard.json": json.dumps(guard_cfg, ensure_ascii=False, indent=2),
-            }
-
-        def make_config(home_path: Path, cfg_dir: Path) -> dict:
-            servers = dict(base_servers)
-            servers["win_exec"] = {
-                "command": sys.executable,
-                "args": ["-I", "-B", str(REMOTE_MCP_BRIDGE.resolve()), str(cfg_dir / "remote-exec.json")],
-                "env": {},
-            }
-            return {"mcpServers": servers}
-
-        def make_hooks(home_path: Path, cfg_dir: Path) -> dict:
-            command = " ".join(
-                shlex.quote(str(part))
-                for part in (
-                    sys.executable, "-I", "-B",
-                    str(REMOTE_GUARD_HOOK.resolve()),
-                    str(cfg_dir / "remote-guard.json"),
-                )
-            )
-            return {
-                REMOTE_GUARD_HOOK_NAME: {
-                    "PreToolUse": [{"matcher": "*", "hooks": [{"type": "command", "timeout": 10, "command": command}]}]
-                }
-            }
-
-        home = PrivateHome(
-            self.ctx.state_dir, real_home, make_config, env, key=key, rules=full_rules,
-            name_home=name_home, conversation=self.conversation,
-            hooks=make_hooks, isolated_mcp=True, extra_files=make_extra_files,
-            server_timeouts={"win_exec": target.timeout_seconds},
-        )
-        try:
-            path = home.__enter__()
-        except OSError as exc:
-            raise RuntimeError(f"远端执行工具守卫没有写好（{type(exc).__name__}），这一轮没有启动") from None
-        self.home = home
-        if home.note:
-            logging.getLogger(__name__).warning("agy private home: %s", home.note)
-        return {**with_auto_compact_env(env), "HOME": str(path)}
-
-    def consult_env(self, env):
-        """A 协作 ask's turn (CONSULT): a scratch home over ``env``'s HOME with ``consult_hook.py`` as its one hook."""
-        scratch = ScratchHome(Path(self.ctx.state_dir) / "tmp", env)
-        path = scratch.__enter__()
-        self.home = scratch
-        try:
-            write_consult_hooks(path)
-        except OSError as exc:
-            self.close()
-            raise RuntimeError(f"只读咨询的工具守卫没有写好（{type(exc).__name__}），这一轮没有启动") from None
-        return {**env, "HOME": str(path)}
-
-    def switched(self, found):
-        """The hook's ``(env, note)`` with this turn's home over ``env``; None stays None."""
-        if found is None:
-            return None
-        env, note = found
-        return self.env(env), note
-
-    def check(self, conversation):
-        """Log any Bridge MCP tools agy dropped from ``conversation``'s latest request."""
-        home = self.home
-        if home is None or device_of(self.ctx) or not getattr(home, "listed", None):
-            return
-        try:
-            missing = left_out(home.path or home.home, conversation, home.listed)
-        except Exception:
-            logging.getLogger(__name__).debug("agy tools check failed", exc_info=True)
-            return
-        for server, tools in missing.items():
-            logging.getLogger(__name__).warning("agy left %d tool(s) of %s out of the turn's prompt: %s",
-                                                len(tools), server, ", ".join(tools))
-
-    def close(self):
-        home, self.home = self.home, None
-        if home is not None:
-            home.__exit__(None, None, None)
-
-
-class StreamRows:
-    """What one run printed, fed line by line by the shared reader."""
-
-    def __init__(self, request, adapter, expected_session, control=None, *, resumed=False):
-        self.request, self.adapter, self.expected_session = request, adapter, expected_session
-        self.control, self.resumed = control, resumed
-        self.sid = self.result = None
-        self.invalid = False
-        self.process = None
-        self.kinds = {}  # step_index -> step_type, of the root conversation's steps
-        self.texts = {}  # step_index -> what an agent_response step wrote
-        # For StallWatch: when the process last printed a line (time.monotonic), the tool and subagent steps of any
-        # conversation under way, until when a timer (schedule) of its waits, and whether a background subagent is out.
-        self.last = time.monotonic()
-        self.under_way = set()
-        self.quiet_until = 0.0
-        self.subagents_out = False
-
-    def reply(self):
-        """The turn's answer: what the model wrote after its last step that was not writing (a tool, a subagent, a
-        system message such as a subagent's return). agy's ``result.response`` joins everything the model wrote in
-        the turn: the progress lines GEMINI.md asks for and the "waiting for the subagents" lines before the answer.
-        '' when the answer is not the end of ``response`` (then ``response`` is taken as it is)."""
-        response = str((self.result or {}).get("response") or "").strip()
-        last = max((index for index, kind in self.kinds.items() if kind != "agent_response"), default=-1)
-        answer = "".join(self.texts[index] for index in sorted(self.texts) if index > last).strip()
-        return answer if answer and response.endswith(answer) else response
-
-    def observe(self, p):
-        self.process = p
-        self.last = time.monotonic()  # Quiet from its start: not any preparation before it.
-        if self.control is not None:
-            self.control.started(p)
-        try:
-            self.request.observers.process(p)
-        except Exception:
-            pass
-
-    def track(self, step):
-        """``under_way``, ``quiet_until`` and ``subagents_out`` after a step_update of any conversation."""
-        conversation = step.get("conversation_id") or self.sid
-        kind = step.get("step_type")
-        if conversation == self.sid and kind == "system_message":
-            self.subagents_out = False
-        if kind not in ("tool", "subagent"):
-            return
-        if conversation == self.sid and kind == "subagent" and ended(step.get("state")):
-            self.subagents_out = True
-        key = (conversation, step.get("step_index"))
-        if ended(step.get("state")):
-            self.under_way.discard(key)
-        else:
-            self.under_way.add(key)
-        info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
-        parameters = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
-        seconds = parameters.get("DurationSeconds")
-        if (str(step.get("tool_name") or info.get("name") or "") == "schedule" and isinstance(seconds, (int, float))
-                and not isinstance(seconds, bool) and seconds > 0):
-            self.quiet_until = max(self.quiet_until, time.monotonic() + min(float(seconds), MAX_TIMER_SECONDS))
-
-    def on_line(self, line):
-        # Never raise here: the shared reader still owns draining and reaping the process.
-        self.last = time.monotonic()
-        try:
-            row = json.loads(line)
-        except ValueError:
-            self.invalid = True
-            return
-        if not isinstance(row, dict):
-            self.invalid = True
-            return
-        kind = row.get("event")
-        if kind == "init":
-            init = row.get("init") if isinstance(row.get("init"), dict) else {}
-            value = row.get("conversation_id") or init.get("conversation_id")
-            if (self.sid is not None or not isinstance(value, str) or not UUID_RE.fullmatch(value)
-                    or (self.expected_session is not None and value != self.expected_session)):
-                self.invalid = True
-                return
-            self.sid = value
-            self.adapter.conversation = value
-            if not self.resumed:  # A process after a supplement goes on with the conversation already reported.
-                try:
-                    self.request.observers.session(value)
-                except Exception:
-                    pass
-            return
-        if kind == "result":
-            result = row.get("result")
-            if self.result is not None or not isinstance(result, dict):
-                self.invalid = True
-                return
-            if self.sid is not None and result.get("conversation_id") not in (None, "", self.sid):
-                self.invalid = True
-                return
-            self.result = result
-        elif kind == "step_update":
-            step = row.get("step_update")
-            if self.sid is None or self.result is not None or not isinstance(step, dict):
-                self.invalid = True
-                return
-            try:
-                self.track(step)
-            except Exception:
-                pass  # Only StallWatch reads it.
-            if step.get("conversation_id") not in (None, self.sid):
-                # A subagent's steps carry their own conversation; never the root's answer.
-                try:
-                    self.adapter.accept_subagent(step, time.time())
-                except Exception:
-                    pass
-                return
-            index = step.get("step_index")
-            if type(index) is int:
-                self.kinds[index] = str(step.get("step_type") or "")
-                if self.kinds[index] == "user_input" and self.control is not None:
-                    # Only now has agy taken this process's words into the conversation: a supplement's SIGINT
-                    # between init and user_input aborts the initial send and loses the turn's original message.
-                    with self.control.lock:
-                        self.control.ready = not self.control.closing
-                if self.kinds[index] == "agent_response" and isinstance(step.get("text_delta"), str):
-                    self.texts[index] = self.texts.get(index, "") + step["text_delta"]
-        try:
-            self.adapter.accept(row, time.time())
-        except Exception:
-            pass  # Observability never decides the outcome.
-
-
-def error_code(error):
-    """The failure code agy's ``result.error`` names, '' for none of these: a region block, a login (never retried),
-    a safety block (``policy_refusal``), a model the account cannot use (``model_unavailable``), a spent quota
-    (never retried), a limit or a quota that resets by itself (``rate_limited``), a passing server fault
-    (``server_fault``); the last two are what app/auto_retry.py retries."""
-    if REGION_RE.search(error):
-        return "region_blocked"
-    if AUTH_RE.search(error):
-        return "authentication_error"
-    if POLICY_RE.search(error):
-        return "policy_refusal"
-    if MODEL_RE.search(error):
-        return "model_unavailable"
-    if QUOTA_RE.search(error) and not WINDOW_RE.search(error):
-        return "quota_exhausted"
-    if LIMIT_RE.search(error) or QUOTA_RE.search(error):
-        return "rate_limited"
-    if FAULT_CODES.search(error) or FAULT_RE.search(error):
-        return "server_fault"
-    return ""
-
-
-def stream_outcome(rows, rc, cancel_event, stderr=""):
-    """(status, code) of a run whose output the reader has drained; ("completed", "") when the result's
-    ``response`` is the reply."""
-    result = rows.result or {}
-    status, error = result.get("status"), str(result.get("error") or "")
-    if rows.invalid:
-        return "failed", "protocol_error"
-    if status == "ERROR" or (rows.result is None and type(rc) is int and rc != 0):
-        code = error_code(error) or (
-            error_code(str(stderr or "")) if rows.sid is None
-            else ("authentication_error" if auth_failure(stderr) else "")
-        )
-        if code in RETRIED and cancel_event is not None and cancel_event.is_set():
-            return "cancelled", "cancelled"  # The stop's own end (a cut stream, a closed connection): no fault.
-        if code:
-            return "failed", code
-    if status in ("CANCELED", "INTERRUPTED") and cancel_event is not None and cancel_event.is_set():
-        return "cancelled", "cancelled"
-    if type(rc) is not int or rc != 0:
-        return "failed", "process_exit" if rows.result is None else "root_failed"
-    if not (rows.sid and rows.result is not None):
-        return "failed", "root_incomplete"
-    if status != "SUCCESS":
-        return "failed", "root_failed"
-    if cancel_event is not None and cancel_event.is_set():
-        return "cancelled", "cancelled"
-    text = result.get("response")
-    if not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > MAX_REPLY_BYTES:
-        return "failed", "output_missing"
-    return "completed", ""
-
-
-def stderr_lines(stderr):
-    """agy's last lines of stderr for the failure log, credentials hidden and its sign-in URL left out."""
-    lines = [line for line in str(stderr or "").splitlines() if line.strip() and "oauth2" not in line]
-    return [redact(line)[:400] for line in lines[-STDERR_LINES:]]
-
-
-def auth_failure(stderr):
-    """Whether agy stopped before its turn for want of a login (it prints its sign-in URL on stderr)."""
-    return bool(AUTH_RE.search(stderr or ""))
-
-
-# The last reply is the turn's whole answer: StreamRows.reply() takes only what the last process wrote.
-WHOLE_REPLY = "最后的回复要写完整的结论，不要只写补充之后的部分。"
-RESUMED = ("用户补充（你刚才的执行被这条补充打断了，已经做完的仍然有效，停下来的命令没有跑完；"
-           f"先看补充，再决定怎么接着做。{WHOLE_REPLY}）：\n")
-# A supplement that waited for the running step to end (AgyControl.step_done): nothing was cut off.
-BETWEEN_RESUMED = ("用户补充（上一步做完后停下来读这条补充，已经做完的仍然有效；"
-                   f"先看补充，再决定怎么接着做。{WHOLE_REPLY}）：\n")
-STOP_SECONDS = 5  # How long the commands a stopped turn left running get to exit before they are killed.
-# A process that failed as one of these may go on in another environment, when the agy_turn hook gives one (``switch``).
-SWITCHED = ("quota_exhausted", "rate_limited", "authentication_error")
-MAX_SWITCHES = 3  # How many times one turn goes on in another environment.
-SWITCH_RESUMED = f"（刚才的执行因为模型额度或登录的问题停下了，已经做完的仍然有效；接着完成上面的要求。{WHOLE_REPLY}）"
-SWITCH_NOTE = "换个环境接着做"  # The line in 执行过程 when the hook gives none.
-# StallWatch (T1051): a process that printed nothing this long while none of its steps was under way is stopped, its
-# model request hung.
-STALL_SWITCH = "COVEY_AGY_STALL_MINUTES"
-STALL_MINUTES = 10
-MAX_STALLS = 2  # Hung requests of one turn that go on in the same conversation; the next one fails it as server_fault.
-STALL_LOOK = 5.0  # Seconds between two looks of StallWatch.
-MAX_TIMER_SECONDS = 86400  # Longest wait of a timer (schedule) StallWatch allows for.
-STALL_RESUMED = ("（刚才那次模型请求{quiet}没有任何回应，Bridge 停下了它，在同一个会话里接着做：已经做完的仍然有效，"
-                 "没有命令被打断。{subagents}上一条回复如果已经写完，把它完整地再写一遍。最后的回复要写完整的结论。）")
-SUBAGENTS_CUT = "在后台跑的子 Agent 也一起停了，还要它的结果就重新派。"
-STALL_NOTE = "模型请求{quiet}没有回应，已停下这次请求，在同一个会话里接着做（第 {n} 次）"
-STALL_SAID = "Antigravity 的模型请求连续 {n} 次{quiet}没有回应"
-STALL_SAID_ONCE = "Antigravity 的模型请求{quiet}没有回应"
-
-
-def stall_seconds() -> float:
-    """COVEY_AGY_STALL_MINUTES (STALL_MINUTES when unset or not a whole number of 0 to 1440) in seconds; 0: no
-    StallWatch."""
-    raw = str(cenv.get(STALL_SWITCH, "") or "").strip()
-    try:
-        minutes = int(raw) if raw else STALL_MINUTES
-    except ValueError:
-        minutes = STALL_MINUTES
-    return float((minutes if 0 <= minutes <= 1440 else STALL_MINUTES) * 60)
-
-
-def quiet_words(seconds) -> str:
-    """" 10 分钟" (" 30 秒" under a minute): how long a hung request said nothing, as STALL_RESUMED says it."""
-    return f" {round(seconds / 60)} 分钟" if seconds >= 60 else f" {round(seconds)} 秒"
-
-
-def descendants(root):
-    """The identities of this user's processes under ``root`` now (agy's commands and helpers)."""
-    parents = procfs.all_ppids()
-    found, frontier = [], [root]
-    while frontier:
-        parent = frontier.pop()
-        for pid, ppid in parents.items():
-            if ppid == parent:
-                identity = process_identity(pid)
-                if identity is not None:
-                    found.append(identity)
-                    frontier.append(pid)
-    return found
-
-
-def stop_left(identities):
-    """Stop the processes of ``identities`` still alive, each checked against its identity first (never a
-    recycled PID): TERM, STOP_SECONDS, then KILL."""
-    alive = [identity for identity in identities if is_owned(identity)]
-    for signum in (signal.SIGTERM, signal.SIGKILL):
-        for identity in alive:
-            if is_owned(identity):
-                try:
-                    os.kill(int(identity["pid"]), signum)
-                except OSError:
-                    pass
-        deadline = time.monotonic() + STOP_SECONDS
-        while signum == signal.SIGTERM and time.monotonic() < deadline and any(map(is_owned, alive)):
-            time.sleep(0.1)
-
-
-class AgyControl:
-    """The task's controls: a supplement is held and is the next process's message. While a tool or subagent step runs
-    it waits for the step to end (``step_done``), then stops the running agy (SIGINT); with no step running it stops it
-    at once. ``stop_command`` stops the step's command for an urgent one. Writes are never replayed (rule 6): an
-    accepted supplement is held here until a process takes it. On a device (``device``) there is no supplement:
-    ``supports_steer`` is false, so app/steering.py sends none."""
-    native_blocking_questions = False
-    supports_steer = True
-    awaiting_answer = False
-
-    def __init__(self, emit, *, device=False):
-        self.emit = emit
-        self.device = bool(device)
-        if self.device:
-            self.supports_steer = False
-        self.user_requests = set()
-        self.lock = threading.Lock()
-        self.process = None
-        # The running process took its words in (root user_input step, StreamRows.on_line); a supplement before it
-        # gets SteerNotReady so steering holds and retries it once agy has accepted the prompt.
-        self.ready = False
-        self.closing = False
-        self.pending = []  # (text, event id), until a process takes them
-        self.reaper = None  # The thread that stops what a stopped process left running, once it has exited.
-        self.stopping = False
-        self.steps = {}  # The running process's tool and subagent steps still running: step key -> its command ("" none).
-        self.cut = False  # The process was stopped while a step ran or at once (not between two steps): RESUMED says so.
-        self.note = ""  # What stop_command tells the model of why its command ended, ahead of the supplements.
-        self.stalled = False  # StallWatch stopped the running process: its model request hung (``take_stall``).
-
-    def steer(self, text, event_id):
-        if self.device:
-            raise SteerRefused("设备上的 Antigravity 不能在执行中补充，请发送下一轮要求")
-        with self.lock:
-            refuse_steer(text, closing=self.closing, ready=self.ready or self.stopping, label="Antigravity")
-            self.pending.append((steer_text(text), event_id))
-            if self.stopping or self.steps:
-                # Already stopping for an earlier one: both go on together. A step runs: its end (step_done) stops the
-                # process, so a command such as the whole test run is not cut off by a supplement.
-                return
-            self.interrupt(cut=True)
-
-    def interrupt(self, *, cut):
-        """Stop the running agy with SIGINT, its reaper after it. Under ``self.lock``. Nothing when there is none
-        running (between two processes: the next one takes the supplements)."""
-        process = self.process
-        if self.stopping or process is None or process.poll() is not None:
-            return False
-        self.stopping = True
-        self.cut = self.cut or cut
-        left = descendants(process.pid)
-        try:
-            os.kill(process.pid, signal.SIGINT)
-        except OSError:
-            pass
-        # Once agy has exited: a command it left may hold its output open, so this cannot wait for its end.
-        self.reaper = threading.Thread(target=self.reap, args=(process, left), daemon=True)
-        self.reaper.start()
-        return True
-
-    def step_started(self, key, command=""):
-        with self.lock:
-            self.steps[key] = str(command or "")
-
-    def step_done(self, key):
-        """A step ended. The last one running with a supplement held stops the process, once (``stopping``)."""
-        with self.lock:
-            self.steps.pop(key, None)
-            if self.steps or not self.pending or self.closing:
-                return
-            self.interrupt(cut=False)
-
-    def stop_command(self, note=""):
-        """Stop the command the running step is, so the supplements held are read now (app/steer_interrupt.py): the
-        same SIGINT as a supplement at once, ``note`` (why the command ended) ahead of them in the next process's
-        message. Returns {"stopped": [commands]}, {"kept": command} for one never stopped (core/steer.py
-        ``keeps_running``), or {"reason": why nothing was stopped}."""
-        with self.lock:
-            if self.device:
-                return {"reason": "任务在设备上运行，不能从这里停命令"}
-            if self.closing:
-                return {"reason": "任务正在收尾"}
-            if self.stopping:
-                return {"reason": "任务正在停下来读补充"}
-            if not self.steps:
-                return {"reason": "模型现在没有在等命令"}
-            commands = [command for command in self.steps.values() if command]
-            if not commands:
-                return {"reason": "模型现在在等子任务，不是命令"}
-            kept = next((command for command in commands if keeps_running(command)), None)
-            if kept is not None:
-                return {"kept": kept}
-            if not self.pending:
-                return {"reason": "没有等着读的补充"}
-            if not self.interrupt(cut=True):
-                return {"reason": "任务进程已经结束"}
-            if note:
-                self.note = steer_text(note)
-        return {"stopped": commands}
-
-    @staticmethod
-    def reap(process, left):
-        """Until agy has exited, keep adding what runs under it (a command it was starting as it was stopped), then
-        stop what is left; one that will not exit in STOP_SECONDS * 6 is stopped with its group."""
-        seen = {identity["pid"]: identity for identity in left}
-        deadline = time.monotonic() + STOP_SECONDS * 6
-        while process.poll() is None and time.monotonic() < deadline:
-            seen.update((identity["pid"], identity) for identity in descendants(process.pid))
-            time.sleep(0.05)
-        if process.poll() is None:
-            stop_group(process, STOP_SECONDS)
-        stop_left(list(seen.values()))
-
-    def take(self):
-        """The held supplements as the next process's message and their event ids; ('', []) when none."""
-        with self.lock:
-            reaper, self.reaper = self.reaper, None
-        if reaper is not None:
-            reaper.join()
-        with self.lock:
-            pending, self.pending = self.pending, []
-            cut, note, self.cut, self.note = self.cut, self.note, False, ""
-            self.stopping, self.ready = False, False
-            self.steps.clear()
-        if not pending:
-            return "", []
-        words = "\n\n".join(text for text, _ in pending)
-        return (RESUMED if cut else BETWEEN_RESUMED) + (note + "\n\n" if note else "") + words, [event_id for _, event_id in pending]
-
-    def stall(self, process):
-        """StallWatch found ``process``'s request hung: stop it as for a supplement between two steps, once. False when
-        it is not the running one (a watch late after its process ended), stopping already, ending or gone."""
-        with self.lock:
-            if (process is None or process is not self.process or self.closing or self.stopping
-                    or not self.interrupt(cut=False)):
-                return False
-            self.stalled = True
-            return True
-
-    def take_stall(self):
-        """Whether StallWatch stopped the process that ended, once (after ``take``)."""
-        with self.lock:
-            stalled, self.stalled = self.stalled, False
-        return stalled
-
-    def started(self, process):
-        with self.lock:
-            self.process, self.ready = process, False
-
-    def answer(self, request_id, answers):
-        raise SteerRefused("Antigravity 没有原生问题")
-
-    def reject_question(self, request_id, reason):
-        raise SteerRefused("Antigravity 没有原生问题")
-
-    def wait_for_answer(self, question):
-        pass
-
-    def close(self):
-        with self.lock:
-            self.closing, self.ready = True, False
-            process = self.process
-        if process is not None and process.poll() is None:
-            stop_group(process, STOP_SECONDS)
-
-
-class StallWatch:
-    """One agy process's watch: once it has printed nothing for ``seconds`` (``rows.last``, or the end of a timer it waits
-    for, ``rows.quiet_until``) while none of its tool or subagent steps is under way (``rows.under_way``), its model
-    request hung, and ``control.stall`` stops it. Looks every ``look`` seconds until ``stop``; ``seconds`` 0: never."""
-
-    def __init__(self, control, rows, seconds, look=None):
-        self.control, self.rows, self.seconds = control, rows, seconds
-        self.look = STALL_LOOK if look is None else look
-        self.done = threading.Event()
-
-    def start(self):
-        if self.seconds > 0:
-            threading.Thread(target=self.run, name="agy-stall-watch", daemon=True).start()
-        return self
-
-    def hung(self, now):
-        rows = self.rows
-        # Once agy said its result the turn is over: a process slow to exit after it is no hung request.
-        return (rows.result is None and not rows.under_way
-                and now - max(rows.last, rows.quiet_until) >= self.seconds)
-
-    def run(self):
-        while not self.done.wait(self.look):
-            if self.hung(time.monotonic()) and not self.done.is_set() and self.control.stall(self.rows.process):
-                logging.getLogger(__name__).warning("agy printed nothing for %ss with no step under way: its model "
-                                                    "request hung, stopped to go on in the same conversation",
-                                                    round(self.seconds))
-                return
-
-    def stop(self):
-        self.done.set()
-
-
-def stall_words(rows, argv, stdin, seconds, message=""):
-    """The argv and words of the process that goes on after ``rows``' one hung: in its conversation when it said one;
-    STALL_RESUMED, then the supplements held (``message``), when agy had taken the words in (its ``user_input`` step),
-    else the same words again."""
-    if rows.sid is not None:
-        argv = resume_argv(argv, rows.sid)
-    if "user_input" in rows.kinds.values():
-        words = STALL_RESUMED.format(quiet=quiet_words(seconds), subagents=SUBAGENTS_CUT if rows.subagents_out else "")
-        return argv, user_line(words + (f"\n\n{message}" if message else ""))
-    return argv, stdin
-
-
-def resume_argv(argv, session_id):
-    """``argv`` resuming ``session_id``: its --conversation set to it."""
-    argv = list(argv)
-    if "--conversation" in argv:
-        argv[argv.index("--conversation") + 1] = session_id
-        return argv
-    return [*argv, "--conversation", session_id]
-
-
-def user_line(text):
-    return json.dumps({"event": "user", "message": {"content": text}}, ensure_ascii=False) + "\n"
-
-
-def next_words(rows, argv, stdin):
-    """The argv and words of the process that goes on after ``rows``' one failed: in its conversation when it said
-    one; SWITCH_RESUMED when agy had taken its words in (its ``user_input`` step), else the same words again."""
-    if rows.sid is not None:
-        argv = resume_argv(argv, rows.sid)
-    if "user_input" in rows.kinds.values():
-        return argv, user_line(SWITCH_RESUMED)
-    return argv, stdin
-
-
-QUOTA_HOLD_FILE = "agy-quota-hold.json"
-RECHECK_SECONDS = 600  # Re-check after 10 minutes in case the local login was changed or topped up.
-
-
-def _agy_clock(stamp: float, now: float) -> str:
-    today = time.localtime(stamp)[:3] == time.localtime(now)[:3]
-    return time.strftime("%H:%M" if today else "%m-%d %H:%M", time.localtime(stamp))
-
-
-def _hold_agy_quota(state_dir, model: str, reset_at: float, now: float) -> None:
-    if not state_dir or not model or reset_at <= now:
+        _ctx, next_env, switch = _unpack_turn(ctx, found)
+        yield next_env, switch
+
+
+def native_env(env):
+    """``env`` without the gateway relay's variables (_NATIVE_STRIP_ENV): one a turn or a shell of the Bridge's left
+    behind would send a native model's requests (or its catalog probe) through a relay that is not its own, which
+    answers 404 for good. A gateway model's turn sets its own after this."""
+    return {k: v for k, v in env.items() if k not in _NATIVE_STRIP_ENV}
+
+
+@contextlib.contextmanager
+def _turn_context(ctx, env, *, run_id="", session_id="", request=None):
+    """``(ctx, env, switch)`` around an Antigravity turn on this machine: unified ``core/gateways.py`` models route
+    through ``gateway_relay`` (Gemini GenAI passthrough or Responses->Gemini bridge) and skip Google's account pool;
+    other prefixed extension providers nest every enabled package's ``agy_turn`` hook; unprefixed models keep
+    ``extension_turn`` (core accounts or legacy switcher)."""
+    if device_of(ctx):
+        yield ctx, env, None
         return
-    path = Path(state_dir) / QUOTA_HOLD_FILE
-    try:
-        with file_lock(path.with_suffix(".lock")):
-            update_json(path, lambda data: {
-                **{k: v for k, v in data.items() if isinstance(v, dict) and float(v.get("until") or 0) > now},
-                model: {"reset_at": float(reset_at), "held_at": float(now),
-                        "until": float(min(reset_at, now + RECHECK_SECONDS))},
+    gateway = gateways.for_model("agy", ctx.model)
+    if gateway is not None:
+        bare_model = ctx.model[len(gateway.prefix):]
+        with gateway_relay(request, gateway, getattr(ctx, "state_dir", None), "agy",
+                           model=bare_model, effort=ctx.effort, env=env) as (server, specs):
+            stripped = {
+                k: v for k, v in env.items()
+                if k not in ("AGY_LLM_GATEWAY_HEADERS", "AGY_LLM_GATEWAY_PROXY_URL", "GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL")
+            }
+            next_env = with_loopback_no_proxy(stripped)
+            next_env.update({
+                "AGY_LLM_GATEWAY_URL": server.base_url,
+                "AGY_LLM_GATEWAY_API_KEY": PLACEHOLDER_KEY,
+                "AGY_LLM_GATEWAY_WIRE_PROTOCOL": "genai",
             })
-    except OSError:
-        pass
-
-
-def _holding_agy_quota(state_dir, model: str, now: float | None = None) -> dict | None:
-    if not state_dir or not model:
-        return None
-    now = time.time() if now is None else now
-    row = read_object(Path(state_dir) / QUOTA_HOLD_FILE).get(model)
-    if not isinstance(row, dict):
-        return None
-    until, reset_at = float(row.get("until") or 0), float(row.get("reset_at") or 0)
-    return row if until > now and reset_at > now else None
-
-
-def error_words(rows, stderr) -> str:
-    """What agy said of a failure: its result's ``error`` and the error lines of its stderr (``AGY_ERROR``, ``error:``)."""
-    lines = [line for line in str(stderr or "").splitlines() if re.match(r"\s*(?:AGY_ERROR|error)\b", line, re.I)]
-    return "\n".join([str((rows.result or {}).get("error") or ""), *lines[-STDERR_LINES:]]).strip()
-
-
-def outcome(rows, rc, stderr, cancel_event, listed_model=""):
-    """``stream_outcome``, with a process that ended before its conversation for want of a login said as one, and one
-    that said nothing of its own whose stderr names a safety block or a model the account cannot use said as that."""
-    status, code = stream_outcome(rows, rc, cancel_event, stderr=stderr)
-    if code in ("process_exit", "root_incomplete", "root_failed") and auth_failure(stderr):
-        code = "authentication_error"
-    elif status == "failed" and code in UNSAID:
-        said = error_code(error_words(rows, stderr))
-        code = said if said in ("policy_refusal", "model_unavailable", "region_blocked", "authentication_error") else code
-    if code == "model_unavailable" and rows.sid is None and listed_model:
-        # agy's startup selector can temporarily omit a slug that its own 'models' command supplied.
-        miss = f"model {listed_model} is not recognized as a known model or custom model in settings"
-        if miss in error_words(rows, stderr):
-            if cancel_event is not None and cancel_event.is_set():
-                return "cancelled", "cancelled"
-            code = "server_fault"
-    return status, code
-
-
-def reset_of(words, now):
-    """When the quota ``words`` say is back ("Resets in 157h33m41s", "reset after 4h12m"), epoch seconds; None."""
-    found = RESET_RE.search(str(words or ""))
-    units = {"d": 86400, "h": 3600, "m": 60, "s": 1}
-    seconds = sum(int(n) * units[u.lower()] for n, u in re.findall(r"(\d+)\s*([dhms])", found.group(1), re.I)) if found else 0
-    return now + seconds if seconds > 0 else None
-
-
-def failure_words(ctx, code, words, reset, now) -> str:
-    """What the failure card's title says of a failed turn in agy's terms (RunResult.failure_detail): the model it could
-    not use, or a spent quota with when it is back; "" otherwise (agy's own words are in 技术详情, ``said_words``)."""
-    model = ctx.model or "所选模型"
-    if code == "authentication_error":
-        return NOT_LOGGED_IN
-    if code == "model_unavailable":
-        return f"Antigravity 不认 {model}（账号没有它的权限、它已下线，或不支持所选档位）"
-    if code == "quota_exhausted" and reset:
-        return f"Antigravity 的 {model} 额度用完了，{_agy_clock(reset, now)} 恢复；恢复前重试不会成功，可以换个模型接着做"
-    return ""
-
-
-def said_words(rows, stderr, rc=None) -> str:
-    """What agy said of a failed turn (RunResult.backend_said, core/failure.py said_of): its result's error, else the
-    last ``AGY_ERROR`` line's short_error, else its last ``error:`` line, else its last line of stderr (a sign-in URL
-    left out, ``stderr_lines``), else its exit code."""
-    said = str((rows.result or {}).get("error") or "").strip()
-    if not said:
-        for line in reversed(str(stderr or "").splitlines()):
-            short = re.search(r'"short_error"\s*:\s*"((?:[^"\\]|\\.)*)"', line) if "AGY_ERROR" in line else None
-            if short or re.match(r"\s*error\b", line, re.I):
-                said = short[1] if short else line.strip()
-                break
-    if not said:
-        lines = stderr_lines(stderr)
-        said = lines[-1] if lines else (f"agy 退出码 {rc}" if type(rc) is int and rc else "")
-    return said_of(said)
-
-
-def failed_turn(result, ctx, code, words, reset, now, said=""):
-    """``result`` of a failed turn with its words (``failure_words``) and a spent quota's reset (``limit.reset_at``),
-    and that quota held on single-login machines (``accounts.hold``); any other result as it is."""
-    if not result.is_error:
-        return result
-    detail = result.failure_detail or failure_words(ctx, code, words, reset, now)
-    limit = {**(result.limit or {}), "reset_at": reset} if reset else result.limit
-    if (code == "quota_exhausted" and reset and not device_of(ctx)
-            and not accounts.configured() and extensions.hook("agy_turn") is None):
-        accounts.hold(ctx.state_dir, ctx.model, reset, now)
-    return dataclasses.replace(result, failure_detail=detail, limit=limit, backend_said=said)
-
-
-def _can_startup_retry(rows, adapter, status, code, stderr) -> bool:
-    """Whether a pre-tool startup failure is transient and safe to retry immediately inside the same turn."""
-    if status != "failed" or code in ("authentication_error", "protocol_error", "quota_exhausted", "region_blocked",
-                                      "model_blocked", "policy_refusal", "model_unavailable"):
-        return False
-    if adapter.steps.steps or any(k in ("tool", "subagent") for k in rows.kinds.values()):
-        return False
-    combined = f"{(rows.result or {}).get('error') or ''}\n{stderr or ''}"
-    if POLICY_RE.search(combined) or INVALID_ARG_RE.search(combined) or MODEL_RE.search(combined):
-        return False
-    reset = reset_of(combined, 0)
-    if reset is not None and reset > 60:
-        return False
-    return code in ("server_fault", "rate_limited") or (
-        rows.sid is None and code in ("process_exit", "root_incomplete", "root_failed")
-    )
-
-
-def run_stream(request, argv, stdin, env, switch=None, *, listed_model=""):
-    """One job's turn: agy processes, the first with the prompt, each next one resuming the same conversation with
-    the supplements that stopped the one before (AgyControl), or, after one that failed as SWITCHED, in the environment
-    ``switch`` gives for the failure (the agy_turn hook's ``(env, note)``; None: the turn fails as it did)."""
-    ctx, expected_session = request.context, request.session_id
-    state = ReplyState(ctx.options, request.inputs.run_id, request.publish)
-    adapter = AntigravityEventAdapter(lambda kind, data: request.emit(kind, data, None), model=ctx.model)
-    control = AgyControl(lambda kind, data: request.emit(kind, data, control), device=bool(device_of(ctx)))
-    adapter.control = control
-    cancel_event = request.inputs.cancel_event
-    deadline = time.monotonic() + ctx.timeout if ctx.timeout > 0 else None
-    rows = StreamRows(request, adapter, expected_session, control)
-    rc, stderr, forced_cleanup = None, "", False
-    status, code, text = "failed", "root_incomplete", ""
-    switches = 0
-    startup_retries = 0
-    stall, stalls, hung = (0.0 if device_of(ctx) else stall_seconds()), 0, False
-    try:
-        request.observers.control(control)
-    except Exception:
-        pass
-    try:
-        state.invalidate()
-        while True:
-            left = 0 if deadline is None else max(1, int(deadline - time.monotonic()))
-            # Where this process keeps its conversations (its HOME, the account the agy_turn hook gave it): a tool step's
-            # summary is read there (tool_summary); a device's are on the device.
-            adapter.home = None if device_of(ctx) else (env or {}).get("HOME") or str(Path.home())
-            adapter.fresh = rows.expected_session is None  # Not resuming a conversation: its result.usage is the turn's.
-            watch = StallWatch(control, rows, stall).start()
-            try:
-                rc, stderr = stream_subprocess_lines(argv, stdin_text=stdin, timeout=left, on_line=rows.on_line,
-                                                     env=env, cwd=str(ctx.workdir), cancel_event=cancel_event,
-                                                     process_observer=rows.observe, ctx=ctx)
-            finally:
-                watch.stop()
-            message, event_ids = control.take()
-            stalled = control.take_stall()
-            if cancel_event.is_set() or rows.invalid or control.closing:
-                break
-            if stalled:
-                # Its model request hung: the same conversation goes on (with the supplements held), or the turn fails.
-                if stalls >= MAX_STALLS or (message and "user_input" not in rows.kinds.values()):
-                    hung = True
-                    break
-                stalls += 1
-                argv, stdin = stall_words(rows, argv, stdin, stall, message)
-                rows = StreamRows(request, adapter, rows.sid or rows.expected_session, control,
-                                  resumed=rows.resumed or rows.sid is not None)
-                now = time.time()
-                adapter.stopped(now)
-                adapter.emit("progress_note", {"id": f"agy-stall-{stalls}", "received_at": now,
-                                               "text": STALL_NOTE.format(quiet=quiet_words(stall), n=stalls)})
-                for event_id in event_ids:
-                    control.emit("steer_read", {"event_id": event_id})
-                continue
-            if message and rows.sid is None:
-                break
-            if message:
-                # Stopped for a supplement (or one came as it ended): the same conversation goes on with it.
-                argv, stdin = resume_argv(argv, rows.sid), user_line(message)
-                rows = StreamRows(request, adapter, rows.sid, control, resumed=True)
-                adapter.stopped(time.time())
-                for event_id in event_ids:
-                    control.emit("steer_read", {"event_id": event_id})
-                continue
-            status, code = outcome(rows, rc, stderr, cancel_event, listed_model)
-            switched_env = False
-            if switch is not None and switches < MAX_SWITCHES and status == "failed" and code in SWITCHED:
-                try:
-                    found = switch({"code": code, "error": str((rows.result or {}).get("error") or ""),
-                                    "stderr": stderr_lines(stderr), "model": ctx.model, "conversation": rows.sid or ""})
-                except Exception:
-                    logging.getLogger(__name__).warning("agy_turn switch failed", exc_info=True)
-                    found = None
-                if found is not None and not cancel_event.is_set() and not control.closing:
-                    env, note = found
-                    switches += 1
-                    switched_env = True
-                    argv, stdin = next_words(rows, argv, stdin)
-                    rows = StreamRows(request, adapter, rows.sid or rows.expected_session, control,
-                                      resumed=rows.resumed or rows.sid is not None)
-                    now = time.time()
-                    adapter.stopped(now)
-                    adapter.emit("progress_note", {"id": f"agy-switch-{switches}", "text": str(note or SWITCH_NOTE)[:300],
-                                                   "received_at": now})
-            if switched_env:
-                continue
-            if (startup_retries < len(STARTUP_DELAYS)
-                    and _can_startup_retry(rows, adapter, status, code, stderr)
-                    and not cancel_event.is_set() and not control.closing):
-                startup_retries += 1
-                delay = STARTUP_DELAYS[startup_retries - 1]
-                now = time.time()
-                adapter.stopped(now)
-                reason = "上游限流" if code == "rate_limited" else "启动连接临时异常"
-                note = retry_note(startup_retries, reason, received_at=now, limit=len(STARTUP_DELAYS))
-                note["text"] = f"{reason}，正在自动重试（第 {startup_retries}/{len(STARTUP_DELAYS)} 次）…"
-                adapter.emit("progress_note", note)
-                if getattr(ctx, "state_dir", None) and getattr(ctx, "model", ""):
-                    try:
-                        model_health.observe(ctx.state_dir, "agy", ctx.model, status="degraded", error=code, retries=startup_retries)
-                    except OSError:
-                        pass
-                if cancel_event.wait(delay) or control.closing:
-                    break
-                argv, stdin = next_words(rows, argv, stdin)
-                rows = StreamRows(request, adapter, rows.sid or rows.expected_session, control,
-                                  resumed=rows.resumed or rows.sid is not None)
-                continue
-            break
-        status, code = outcome(rows, rc, stderr, cancel_event, listed_model)
-        if hung and status != "completed" and not cancel_event.is_set():
-            status, code = "failed", "server_fault"  # app/auto_retry.py tries again later.
-        if status == "completed":
-            text = rows.reply()
-            state.preserve(rows.sid, ("antigravity-stream", rows.sid, state.run_id), ("final:" + state.run_id,), text)
-    except JobCancelled:
-        if not state.enabled:
-            raise
-        status, code = "cancelled", "cancelled"
-    except subprocess.TimeoutExpired:
-        if not state.enabled:
-            raise subprocess.TimeoutExpired("agy", ctx.timeout) from None
-        status, code = "timed_out", "timeout"
-    except OSError:
-        code = "process_exit" if rc is None else "transport_error"
-    except Exception:
-        code = "storage_failed" if state.storage_failed else "protocol_error"
-    finally:
-        with control.lock:
-            control.closing, control.ready = True, False
-        # Only an exceptional exit leaves the process unreaped; signal its private group.
-        process = rows.process
-        if process is not None and process.poll() is None:
-            forced_cleanup = True
-            stop_group(process, 5)
-        try:
-            request.observers.control(None)
-        except Exception:
-            pass
-    if status != "completed":
-        try:
-            request.emit("backend_failure", {"status": status, "code": code, "stage": "turn",
-                                             **({"exit_code": rc} if type(rc) is int else {}),
-                                             "stderr": stderr_lines(stderr)}, None)
-        except Exception:
-            pass
-    observed = process.poll() if process is not None else None
-    now = time.time()
-    words = error_words(rows, stderr) if status == "failed" else ""
-    reset = reset_of(words, now) if code in ("rate_limited", "quota_exhausted") else None
-    if reset is not None and reset - now > LONG_RESET:
-        # "Individual quota reached … Resets in 157h33m41s" (T872): back in days, not minutes.
-        code = "quota_exhausted"
-    untouched = (
-        status != "completed"
-        and rows.sid is None
-        and not rows.invalid
-        and "user_input" not in rows.kinds.values()
-    )
-    sid = rows.sid or (None if untouched else expected_session)
-    result = state.finish(text, sid, status, code,
-                          identity=bool(rows.sid and rows.result is not None and not rows.invalid),
-                          cleanup=not forced_cleanup and type(observed) is int and (rc is None or observed == rc),
-                          cancel_event=cancel_event, emit=request.emit, session_untouched=untouched)
-    said = ("" if status != "failed" else said_words(rows, stderr, rc) if not (hung and code == "server_fault")
-            else STALL_SAID.format(n=stalls + 1, quiet=quiet_words(stall)) if stalls
-            else STALL_SAID_ONCE.format(quiet=quiet_words(stall)))
-    return failed_turn(result, ctx, code, words, reset, now, said)
+            if not str(next_env.get("AGY_CLI_AUTO_COMPACT_OVERRIDE") or "").strip():
+                compact_override = agy_auto_compact_override(specs, bare_model)
+                if compact_override:
+                    next_env["AGY_CLI_AUTO_COMPACT_OVERRIDE"] = compact_override
+            next_options = {**ctx.options, "agy_gateway_managed_effort": True} if (ctx.effort and ctx.effort not in EFFORTS) else ctx.options
+            yield dataclasses.replace(ctx, model=bare_model, options=next_options), next_env, None
+        return
+    env = native_env(env)
+    if "/" in str(ctx.model or "") and not _external_provider(ctx.model):
+        state_dir = getattr(ctx, "state_dir", None)
+        saved = read_object(Path(state_dir) / "launch-models" / "agy.json").get("models") if state_dir else None
+        missing = missing_gateway("agy", ctx.model, saved if isinstance(saved, dict) else ())
+        if missing:
+            raise ValueError(missing)
+    if _external_provider(ctx.model):
+        switch = None
+        with contextlib.ExitStack() as stack:
+            for _package, hook in extensions.hooks("agy_turn"):
+                found = stack.enter_context(hook.turn(ctx, env, run_id=run_id))
+                ctx, env, next_switch = _unpack_turn(ctx, found)
+                if next_switch is not None:
+                    switch = next_switch
+            yield ctx, env, switch
+        return
+    with extension_turn(ctx, env, run_id=run_id, session_id=session_id) as (next_env, switch):
+        yield ctx, next_env, switch
 
 
 HARNESS_REGISTRY.register("agy", AntigravityBackend)

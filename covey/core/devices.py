@@ -1,14 +1,22 @@
-"""Devices: other machines (Linux over ssh) a topic can work on instead of this one. Default off.
+"""Devices: other machines (Linux over ssh) a topic can work on instead of this one.
 
-``COVEY_DEVICES=1`` (old name ``LARK_BRIDGE_DEVICES``) turns it on; the devices are listed in ``devices.json`` under
-the data home (``COVEY_DEVICES_FILE`` names another file; docs/configuration.md "多设备"). Off, this module reads no
-file, makes no ``<state>/devices/`` directory, starts no thread, and ``gpu1:/path`` is an ordinary (relative) path:
-nothing changes. A switch that is on with no device listed behaves the same.
+Enabled by default; the devices are listed in ``devices.json`` under
+the data home (``COVEY_DEVICES_FILE`` names another file; docs/configuration.md "多设备"). Without devices listed,
+this module makes no ``<state>/devices/`` directory, starts no thread, and ``gpu1:/path`` is an ordinary (relative) path:
+nothing changes.
 
 - **Config** (``load``, ``Config``, ``Device``): validated whole; a problem raises ``DeviceConfigError`` naming each
   one. Aliases are ``[a-z][a-z0-9-]{0,23}``; ``control_dir`` must be short enough for a Unix socket. A device declares
   Harnesses whose turns run on a device (``harness_names``: core/roster.py ``devices``), Claude Code and Codex unless
   it names them.
+- **Device home** (``home_of``): an entry may name its ``home`` (``/abs/path`` or ``~/path``, as the device reads it);
+  without one callers keep what they did. ``access`` (``write`` or ``read``; the web page adds a device ``read``) and
+  ``note`` (its use, one line, shown in ``repos.md``'s device table) are written by the settings page (``update``); the
+  channel that obeys ``access`` comes later (``ACCESS``).
+- **Watched only**: an entry without ``ssh`` (a machine whose node reports its state but the hub cannot ssh to) is
+  ``Config.watched``, never ``Config.devices``: nothing runs there, nothing opens a link to it; the settings page lists it.
+- **The file as the page changes it** (``update``): ``change(raw) -> raw`` under ``devices.json.lock``, the whole file
+  checked by ``parse`` and written back at once; keys and entries the change did not touch stay as they were.
 - **Workspace values** (``bind_workdir``): ``gpu1:/home/me/proj`` becomes a ``Binding``: the hub path
   ``<state>/devices/gpu1/standin/<sha12>`` (which never exists, so a place that was not taught about devices fails
   loudly instead of touching a hub directory) with ``device`` and ``remote_workdir``. Callers use it only when
@@ -25,7 +33,8 @@ nothing changes. A switch that is on with no device listed behaves the same.
   ``ls``; one ``exec`` of a small script), for the directory browser. **Codex's model list** (``codex_root``): the
   device's ``models_cache.json`` fetched with the shim's ``get`` into ``<state>/devices/<alias>/codex-home/``.
 
-Standard library plus core/env, core/paths, core/state and core/device_transport (core/roster, read on use).
+Standard library plus core/env, core/paths, core/state, core/file_lock and core/device_transport (core/roster, read on
+use).
 """
 from __future__ import annotations
 
@@ -36,6 +45,7 @@ import os
 import posixpath
 import re
 import secrets
+import shlex
 import threading
 import time
 from pathlib import Path
@@ -43,8 +53,9 @@ from pathlib import Path
 import covey.core.env as cenv
 from covey.core import device_transport as transport_module
 from covey.core.device_transport import LinkError, SshTransport, shim_bytes, shim_id
+from covey.core.file_lock import file_lock
 from covey.core.paths import data_home
-from covey.core.state import ensure_private_dir, read_object, write_json
+from covey.core.state import ensure_private_dir, read_object, write_json, write_private_text
 
 SWITCH = "COVEY_DEVICES"
 FILE_ENV = "COVEY_DEVICES_FILE"
@@ -57,7 +68,16 @@ FILE_NAME_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}\Z")
 # What a device that names no ``harnesses`` declares: the two devices.json meant before any other could run there.
 DEFAULT_HARNESSES = ("claude", "codex")
 SPACES = ("owner_private", "personal_groups", "team")
+# A new topic is never started on a device any more (用户 D2Y4T: the 执行设备 entries are gone, what runs a topic there stays
+# for the topics already on one): the launch card, the page, the butler's and a lead's topic_start and the 换配置 of a topic
+# here all say this instead. A topic uses a device from the home (core/device_access.py, ``covey device``).
+START_RETIRED = ("执行设备入口已下线：新话题都从主目录启动，不能开到设备上；要用别的设备，话题开好后在话题里用 covey device"
+                 "（list、run、get、put、job）")
 DEFAULTS = {"patience_minutes": 15, "waiting_patience_hours": 6, "connect_seconds": 5}
+# A device's ``access`` and ``note`` (its use, one line): the settings page writes them (``update``); a release before the one
+# that wrote them only checks them, so a rollback still reads the file. Nothing obeys ``access`` yet.
+ACCESS = ("write", "read")
+NOTE_MAX = 60
 LIMITS = {"patience_minutes": (1, 1440), "waiting_patience_hours": (1, 168), "connect_seconds": (1, 60)}
 # What a device's environment profile may hold: proxies and certificate paths, the names the shim's hello reports.
 PROFILE_ENV = ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
@@ -82,8 +102,9 @@ class UnknownDevice(ValueError):
 
 
 def enabled(environ=None):
-    """Whether ``COVEY_DEVICES=1`` (only ``1``; read on every call)."""
-    return str(cenv.get(SWITCH, "", environ)).strip() == "1"
+    """多设备默认开启（未配置 devices.json 时不产生副作用；仅在历史测试显式置 0/off 时关闭）。"""
+    raw = cenv.get(SWITCH, None, environ)
+    return raw is None or raw.strip().lower() not in {"0", "false", "no", "off"}
 
 
 # ---------------------------------------------------------------- config
@@ -101,6 +122,9 @@ class Device:
     spaces: tuple
     patience_minutes: float | None = None  # This device's own patience (None: devices.json's defaults).
     waiting_patience_hours: float | None = None
+    home: str = ""  # The home on the device ("" when devices.json gives none); read by ``home_of``, never resolved here.
+    access: str = ""  # ``write`` or ``read`` ("" when devices.json gives none): ACCESS.
+    note: str = ""  # What the device is for, one line of at most NOTE_MAX characters ("" when none).
 
 
 @dataclasses.dataclass(frozen=True, eq=False)
@@ -111,6 +135,8 @@ class Config:
     waiting_patience_hours: float = DEFAULTS["waiting_patience_hours"]
     connect_seconds: float = DEFAULTS["connect_seconds"]
     note: str = ""  # Why there is nothing (switch off, no file, no devices), for one log line.
+    # The entries without ``ssh``: watched (their node), never run on, never linked to; not in ``devices``.
+    watched: dict = dataclasses.field(default_factory=dict)
 
     def __bool__(self):
         return bool(self.devices)
@@ -130,7 +156,7 @@ def harness_names():
 
 
 def _not_on_devices(items):
-    """The Harnesses of ``items`` the roster has but that cannot run on a device (Pi and dsh in the core)."""
+    """The Harnesses of ``items`` the roster has but that cannot run on a device (dsh in the core)."""
     from covey.core.roster import NAMES
     return [item for item in items if isinstance(item, str) and item in NAMES and item not in harness_names()]
 
@@ -229,7 +255,7 @@ def parse(text, *, environ=None):
                      "Unix socket path, so the directory is at most %d bytes" % (size, "/%C.sock", SOCKET_PATH_MAX,
                                                                                 CONTROL_DIR_MAX))
     entries = raw.get("devices", {})
-    devices = {}
+    devices, watched = {}, {}
     if not isinstance(entries, dict):
         fail("devices", "must be an object of aliases")
         entries = {}
@@ -240,11 +266,11 @@ def parse(text, *, environ=None):
             continue
         device = _device(alias, entry, fail)
         if device is not None:
-            devices[alias] = device
+            (devices if device.host else watched)[alias] = device
     if problems:
         raise DeviceConfigError("devices.json has %d problem(s):\n  %s" % (len(problems), "\n  ".join(problems)))
     return Config(devices, control, numbers["patience_minutes"], numbers["waiting_patience_hours"],
-                  numbers["connect_seconds"], "" if devices else "no devices listed")
+                  numbers["connect_seconds"], "" if devices else "no devices listed", watched=watched)
 
 
 def _device(alias, entry, fail):
@@ -253,7 +279,7 @@ def _device(alias, entry, fail):
         fail(where, "must be an object")
         return None
     unknown = sorted(set(entry) - {"title", "ssh", "harnesses", "env", "login_shell", "spaces", "patience_minutes",
-                                   "waiting_patience_hours"})
+                                   "waiting_patience_hours", "home", "access", "note"})
     if unknown:
         fail(where, "unknown keys %s" % ", ".join(unknown))
     ok = True
@@ -263,8 +289,10 @@ def _device(alias, entry, fail):
         title = alias
     ssh = entry.get("ssh")
     host, options, python = "", (), "python3"
-    if not isinstance(ssh, dict):
-        fail(where + ".ssh", "is required: {\"host\": ...}")
+    if ssh is None:
+        pass  # Watched only (Config.watched): its node reports, nothing runs there.
+    elif not isinstance(ssh, dict):
+        fail(where + ".ssh", "must be {\"host\": ...} (or left out for a machine that is only watched)")
         ok = False
     else:
         extra = sorted(set(ssh) - {"host", "options", "python"})
@@ -310,6 +338,19 @@ def _device(alias, entry, fail):
         fail(where + ".spaces", "must be a non-empty list from %s" % ", ".join(SPACES))
         ok, spaces = False, []
     patience = {}
+    home = entry.get("home", "")
+    if home != "" and (not _plain(home) or not home.strip() or len(home) > 1024
+                       or not (home.strip().startswith("/") or home.strip() == "~" or home.strip().startswith("~/"))):
+        fail(where + ".home", "must be an absolute path on the device, or one starting with ~/ (the device's own home)")
+        ok, home = False, ""
+    access = entry.get("access", "")
+    if access != "" and access not in ACCESS:
+        fail(where + ".access", "must be %s" % " or ".join(ACCESS))
+        ok, access = False, ""
+    note = entry.get("note", "")
+    if not _plain(note) or len(note.strip()) > NOTE_MAX:
+        fail(where + ".note", "must be one line of at most %d characters" % NOTE_MAX)
+        ok, note = False, ""
     for key in ("patience_minutes", "waiting_patience_hours"):
         if key in entry:
             value, (low, high) = entry[key], LIMITS[key]
@@ -321,7 +362,13 @@ def _device(alias, entry, fail):
     if not ok:
         return None
     return Device(alias, title.strip(), host, tuple(options), python.strip(), tuple(harnesses), dict(env), login,
-                  tuple(spaces), **patience)
+                  tuple(spaces), home=home.strip(), access=access, note=note.strip(), **patience)
+
+
+def home_of(device):
+    """The home the device's entry names in devices.json (``home``), as written: a ``~`` path is the device's own home and
+    is never resolved on the hub. '' when it names none: callers then keep what they did before (the first workspace)."""
+    return str(getattr(device, "home", "") or "")
 
 
 def load(environ=None, *, path=None):
@@ -360,9 +407,65 @@ def current(environ=None):
     return _CACHE["value"]
 
 
+class Unwritable(ValueError):
+    """devices.json cannot be changed now: it cannot be read, or what the change makes is not valid (the message says)."""
+
+
+def _lock_path(path):
+    return Path(path).with_name(Path(path).name + ".lock")
+
+
+def raw(path=None, environ=None):
+    """devices.json as it is written ({} when there is none); Unwritable when it is there and is no JSON object."""
+    path = Path(path) if path else config_path(environ)
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise Unwritable("devices.json 读不出来（%s）" % type(exc).__name__)
+    try:
+        found = json.loads(text, object_pairs_hook=_unique_pairs)
+    except ValueError:
+        raise Unwritable("devices.json 不是正确的 JSON，请先手工改好")
+    if not isinstance(found, dict):
+        raise Unwritable("devices.json 不是 JSON 对象，请先手工改好")
+    return found
+
+
+def update(change, *, path=None, environ=None):
+    """``change(raw) -> raw`` applied to devices.json under its lock (``devices.json.lock`` beside it), the whole file then
+    checked by ``parse`` and written back at once: every key and entry the change does not touch stays as it was (a newer
+    release's included, as far as this one can check the file). A missing file starts as ``{"schema": 1, "devices": {}}``.
+    The ``Config`` written; Unwritable when the file cannot be read or the result is not valid (nothing written then)."""
+    path = Path(path) if path else config_path(environ)
+    ensure_private_dir(path.parent)
+    with file_lock(_lock_path(path)):
+        before = raw(path)
+        start = json.loads(json.dumps(before)) if before else {"schema": SCHEMA, "devices": {}}
+        after = change(start)
+        text = json.dumps(after, ensure_ascii=False, indent=2) + "\n"
+        try:
+            config = parse(text, environ=environ)
+        except DeviceConfigError as exc:
+            raise Unwritable(str(exc))
+        if after != before:
+            write_private_text(path, text)
+    return config
+
+
 # ---------------------------------------------------------------- workspace values
 
 DEVICE_VALUE = re.compile(r"([a-z][a-z0-9-]{0,23}):(|/[^\0\n]*|~(?:/[^\0\n]*)?)\Z")
+
+
+def device_path(path) -> tuple[str, str]:
+    """(alias, the absolute path on it) of a device's entry path ``<别名>:/abs/path`` (the repo map's, core/repomap.py);
+    ('', '') for any other path."""
+    found = DEVICE_VALUE.match(str(path or "").strip())
+    if not found or not found.group(2).startswith("/"):
+        return "", ""
+    return found.group(1), normalize_remote(found.group(2))
 
 
 @dataclasses.dataclass(frozen=True)
@@ -401,7 +504,7 @@ def bind_workdir(ctx, value, *, config=None, environ=None, strict=True):
     Off, or a value that is not ``alias:/path`` (``alias:~/path``, ``alias:``): ``Binding(Path(value))``, the value
     untouched. On, a device value: the stand-in and the device's path; an alias devices.json does not list raises
     ``UnknownDevice``, or with ``strict=False`` (a stored topic whose device was taken out of the file) still gives the
-    binding, so the turn is refused by name (app/runs.py) instead of failing in the decoder. Creates nothing and
+    binding, so the turn is refused by name (app/turns/runs.py) instead of failing in the decoder. Creates nothing and
     starts nothing."""
     text = str(value)
     if not enabled(environ):
@@ -447,7 +550,7 @@ def is_device_value(value, environ=None):
 def device_shaped(value):
     """Whether ``value`` reads ``alias:path``, the switch on or off (reads nothing): only a device workspace is written so
     (a workspace of this machine is an absolute path), for the place that refuses one while the switch is off
-    (app/butler_topics.py plan_start) instead of taking it for a path here."""
+    (app/butler/butler_topics.py plan_start) instead of taking it for a path here."""
     return bool(DEVICE_VALUE.match(str(value).strip()))
 
 
@@ -526,6 +629,78 @@ def check_dir(state_dir, alias, remote_workdir, *, timeout=CHECK_SECONDS, config
     return found.get("state") or ("offline", "设备 %s 在 %g 秒内没有答复" % (alias, timeout))
 
 
+def _asked(work, timeout, name):
+    """``work()`` on a daemon thread, at most ``timeout`` seconds (plus one): its result, or ``("offline", text)`` when it
+    did not end by then. ``work`` turns its own failures into results."""
+    found = {}
+
+    def run():
+        found["result"] = work()
+
+    worker = threading.Thread(target=run, name=name, daemon=True)
+    worker.start()
+    worker.join(timeout + 1.0)
+    return found.get("result")
+
+
+def inspect_dir(state_dir, alias, remote_dir, *, timeout=CHECK_SECONDS, config=None, environ=None):
+    """``(state, kind, text)`` of ``remote_dir`` on ``alias`` for the 常用路径 page: state as ``check_dir`` says it (``ok``,
+    ``missing``, ``offline``, ``unknown``), kind ``git`` when it holds ``.git``, else ``dir`` ('' unless ok). One shim
+    ``stat`` of ``.`` and ``.git``; the hub never touches the path."""
+    config = config if config is not None else current(environ)
+    try:
+        config.device(alias)
+    except UnknownDevice:
+        return "unknown", "", "设备 %s 不在 devices.json 里（或没有 ssh）" % alias
+
+    def ask():
+        try:
+            link = open_transport(config, alias, state_dir)
+            push_file(link, shim_bytes())
+            answer = link.call("stat", paths=[".", ".git"], base=remote_dir, patience=timeout)
+            here, git = ((answer.get("results") or []) + [{}, {}])[:2]
+            if here.get("is_dir"):
+                return "ok", "git" if git.get("exists") else "dir", ""
+            if here.get("exists"):
+                return "missing", "", "%s 不是目录" % remote_dir
+            return "missing", "", "%s 上没有目录 %s" % (alias, remote_dir)
+        except Exception as exc:  # noqa: BLE001 - any failure to ask is "the device did not answer"
+            return "offline", "", "设备 %s 没有答复（%s）" % (alias, OFFLINE_REASONS.get(type(exc).__name__, type(exc).__name__))
+
+    return _asked(ask, timeout, "device-inspect") or ("offline", "", "设备 %s 在 %g 秒内没有答复" % (alias, timeout))
+
+
+def read_head(state_dir, alias, remote_dir, names, *, limit=4096, timeout=CHECK_SECONDS, config=None, environ=None):
+    """``(file name, its first ``limit`` bytes cut at a line, cut short, why not)`` of the first of ``names`` that is a file
+    in ``remote_dir`` on ``alias``, read with the shim's ``get`` (``limit`` + 1 bytes at most); ``("", "", False, why)``
+    when none is there or the device did not answer within ``timeout`` seconds (``why`` '' for none there)."""
+    config = config if config is not None else current(environ)
+    try:
+        config.device(alias)
+    except UnknownDevice:
+        return "", "", False, "设备 %s 不在 devices.json 里（或没有 ssh）" % alias
+
+    def ask():
+        try:
+            link = open_transport(config, alias, state_dir)
+            push_file(link, shim_bytes())
+            for name in names:
+                try:
+                    _, data = link.get(posixpath.join(remote_dir, name), limit=limit + 1, patience=timeout)
+                except transport_module.ShimError:
+                    continue  # Not there, not a file, not readable: the next name.
+                cut = len(data) > limit
+                text = data[:limit].decode("utf-8", errors="ignore")
+                if cut and "\n" in text:
+                    text = text[:text.rindex("\n") + 1]
+                return name, text, cut, ""
+            return "", "", False, ""
+        except Exception as exc:  # noqa: BLE001 - said as the device not answering
+            return "", "", False, "设备 %s 没有答复（%s）" % (alias, OFFLINE_REASONS.get(type(exc).__name__, type(exc).__name__))
+
+    return _asked(ask, timeout, "device-head") or ("", "", False, "设备 %s 在 %g 秒内没有答复" % (alias, timeout))
+
+
 def stat_paths(state_dir, alias, remote_workdir, *, timeout=CHECK_SECONDS, config=None, environ=None):
     """A function that looks at paths on ``alias`` for ``checkpoint.audit_recovery``: ``paths`` (relative to
     ``remote_workdir``, ``~`` the device's home) in, one shim ``stat`` out: a list of ``{path, exists, size,
@@ -543,6 +718,58 @@ def stat_paths(state_dir, alias, remote_workdir, *, timeout=CHECK_SECONDS, confi
 
 
 # ---------------------------------------------------------------- ssh
+
+SSH_WITH_VALUE = set("bcDEeFIiJLlmOoPpQRSWw")  # ssh options that take the next word.
+# Options that make ssh run something on this machine (or forward its sockets): never taken from what the owner typed.
+SSH_UNSAFE = re.compile(r"(?i)(proxycommand|localcommand|knownhostscommand|^-[^-]*[MSWw])")
+
+
+def ssh_words(text):
+    """The ssh arguments of an address typed as a shell would split it (``user@host -p 22 -J jump``): ValueError when it
+    cannot be one, or when it has an option that runs something here (``SSH_UNSAFE``). app/web/web_panels.py's node_add uses it."""
+    try:
+        args = shlex.split(text or "")
+    except ValueError:
+        raise ValueError("ssh 地址的引号没有配对")
+    if not args:
+        raise ValueError("ssh 地址是空的")
+    if any(SSH_UNSAFE.search(arg) for arg in args):
+        raise ValueError("ssh 地址里有会在本机执行命令的选项，不支持")
+    hosts, skip = [], False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg.startswith("-"):
+            skip = len(arg) == 2 and arg[1] in SSH_WITH_VALUE  # ``-p 22``: the next word is the option's.
+        else:
+            hosts.append(arg)
+    if len(hosts) != 1:
+        raise ValueError("ssh 地址里要有且只有一个 user@host")
+    return args
+
+
+def split_ssh(text):
+    """``(host, options)`` of a typed address (``ssh_words``) as devices.json keeps them: ``{"host", "options"}``. ValueError
+    says why not (a host devices.json would refuse too: spaces, a leading -)."""
+    args, host, options, skip = ssh_words(text), "", [], False
+    for arg in args:
+        if skip:
+            options.append(arg)
+            skip = False
+        elif arg.startswith("-"):
+            options.append(arg)
+            skip = len(arg) == 2 and arg[1] in SSH_WITH_VALUE
+        else:
+            host = arg
+    if not HOST.match(host):
+        raise ValueError("ssh 主机要是 ~/.ssh/config 里的别名或 user@host")
+    return host, options
+
+
+def ssh_text(device):
+    """How a device's ssh is written back to the owner: its options, then its host (``-p 22 me@box``); '' for none."""
+    return shlex.join([*getattr(device, "options", ()), device.host]) if getattr(device, "host", "") else ""
+
 
 def ssh_argv(device, config, *, remote=None, op=None, ssh="ssh", persist=600, alive=15):
     """The ssh command line for ``device``.
@@ -745,7 +972,7 @@ def effective_env(device, profile):
 
 LIST_SECONDS = 5.0
 SEARCH_LIMITS = {"depth": 3, "directories": 5000, "seconds": 6, "results": 200, "scan": 4000}
-# The directory browser's name search (app/directory_picker.py search_directories), run on the device by ``exec``: the
+# The directory browser's name search (app/launch/directory_picker.py search_directories), run on the device by ``exec``: the
 # same walk (breadth first, no link followed, hidden and node_modules skipped), one round trip. Python 3.9.
 SEARCH_SCRIPT = r"""
 import json, os, sys, time

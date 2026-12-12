@@ -13,7 +13,8 @@ from unittest.mock import MagicMock, patch
 
 from support.records import write_job, write_topic
 
-from covey.app import council_cards as app_cc, model_council as app_mc, web_ops as app_web_ops
+from covey.app import council_cards as app_cc, model_council as app_mc
+from covey.app.web import web_ops as app_web_ops
 from covey.cards import council_card as view_cc
 from covey.core import model_council as core_mc
 from covey.core.harness import BridgeContext, RunResult
@@ -134,7 +135,7 @@ class CouncilS7InterjectionTests(unittest.TestCase):
                     model = request.context.model
                     sid = request.session_id or f"sid-{model}"
                     request.observers.session(sid)
-                    if "主人刚刚的插话追问" in request.prompt:
+                    if "用户刚刚的插话追问" in request.prompt:
                         interject_prompts.append((model, request.prompt))
                         return RunResult(f"{model} 收到并回应：按幂等键去重。", sid, False)
                     if "claude" in model:

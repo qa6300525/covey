@@ -1,643 +1,95 @@
-"""Several Google accounts for Antigravity on this machine: when a turn's account has spent its 5-hour or weekly quota
-of the model's group, or its login stopped working, the turn goes on in the same conversation on another account
-(backends/agy/bridge.py ``switch``).
+"""Several Google accounts for Antigravity on this machine (docs/quota.md Antigravity 多账号): when a turn's account has spent
+its 5-hour or weekly quota of the model's group, or its login stopped working, the next account takes over, in a
+conversation of its own: a conversation goes on only on the account it began on (T1208).
+
+A conversation's account (``sessions.json``, ``Records.bind``) is the one its turns ran on; a turn that resumes it runs
+there (``Turn.first``), whichever is the group's active one. When that account is held out (spent, signed out, paused),
+no longer listed or not the one 只用这个号 names, the conversation does not go on (``session_refusal``, asked before the
+turn starts: app/turns/sessions.py ``relay`` clears the topic's pointer, and its next turn starts a new conversation on
+the account ``pick`` gives, handed what the topic did: app/launch/switch_handoff.py ``relay_note``). A turn whose account
+runs out midway no longer goes on in another (``Turn.switch`` gives the core nothing): it ends as 额度用完 with the next
+account already the group's active one and a reset a moment off (``Turn.settle``), so the core's retry starts it again
+there within a minute or two (app/turns/auto_retry.py QUOTA), in a new conversation as above.
 
 Off unless the data home's ``agy-accounts.json`` (or the file COVEY_AGY_ACCOUNTS names) lists two accounts or more::
 
     {"accounts": [{"name": "主号"}, {"name": "副号", "home": "/absolute/.agy-accounts/b"}]}
 
 The account without ``home`` is this machine's own login (the real HOME); each ``home`` is an account directory signed
-in with ``agy-as`` (``homes``, below), whose turns run in a HOME made for the turn (``AccountHome``: the real home's
-entries linked, the login the account's, the conversations shared).
+in with ``agy-as`` (backends/agy/account_homes.py), whose turns run in a HOME made for the turn (``AccountHome``: the
+real home's entries linked, the login the account's, the conversations shared). The list's order breaks ties (``rank``);
+with ``"switch": "order"`` (the default ``"reset"``) it is the order accounts are taken in (``ordered``, 名单顺序).
+``"enabled": false`` turns the whole file off with it kept, ``"enabled": false`` on a row that account.
+
+Which account a turn starts on (``pick``): the one 只用这个号 names when there is one (its quota spent, the turn fails and
+waits for it); else the group's active one (Gemini and Claude/GPT each have their own: a model's group, ``group_of``),
+unless it is held out (``held``: spent until its bucket resets, its login failed, paused, or an account directory not
+signed in); then the one ``rank`` puts first of those that are not (重置时间最近: by their last /usage reads, nothing
+asked), which becomes the group's active one; with every one held out, the one back first. An account stays the active
+one until it fails, so accounts change only on a failure, never back and forth. By order, the list's first that is not
+held out (more than NEAR left before the rest) is taken whichever is active: one before it back takes over again.
+
+A failure (``Turn.switch``, under the group's switch lock: one topic picks, those failing beside it take its pick) is
+the account's quota only when ``agy -p /usage --output-format json`` (no token spent) shows the group's 5-hour or weekly
+bucket at SPENT or below, or agy's own words say a spent quota (QUOTA_WORDS) and /usage shows NEAR or less or says
+nothing (it may lag a request behind), or the state already holds it spent (another topic's turn found it out: not
+asked again); a passing 429 with quota left changes nothing (the core's retry takes it). The account is then held out
+until that bucket resets, the others not held out are asked their /usage at once (one read less than FRESH_READ ago
+stands) and the one ``rank`` puts first becomes the group's active one: of those with more than NEAR left, the one whose
+quota resets soonest (what it has left is lost at its reset; an account whose window has not started keeps its quota
+for later), then those with NEAR or less, then those /usage says nothing of. The next turn starts there, the failed
+one's words saying whose bucket, until when, and what the next one has left. An account /usage says nothing of is not taken for signed out
+(``unknown``: asked again the next time); an account whose own turn says its login failed is held out until it signs in
+again (its login file changes) or a 重新检查 finds it working (``recheck``). With none left the turn fails as 额度用完
+(``Turn.settle``), with when the first comes back: within six hours the core's retry waits for it (app/turns/auto_retry.py
+QUOTA), later only the card says when. For HOLD_RECHECK after that, a new turn of the group whose accounts are all still
+held out is refused before it starts (``refusal``, backends/agy/bridge.py ``start_refusal``) with the same words and
+reset, instead of failing on a spent account again.
+
+Every snapshot of the page (``snapshots``, one a model group, core/quota.py's format) is made from the state alone:
+which account is active, spent until when, signed out or paused, and the last /usage read of each (taken at a switch or
+when the owner asks, ``probe_accounts``); a spare account is never asked on a timer (Google may link accounts seen
+taking turns from one machine).
+
+All of it is fail-open: a configuration, state or probe that fails never fails a turn, it is written to the log.
+
+Each account's snapshot row has ``login``, the Google e-mail its own ``cli.log`` last says it signed in as (``login_email``:
+that log alone, never the token file; the last one seen is kept in the state's ``logins`` when a log says none), and each
+agy entry in ``<state>/quota/`` has ``recent``: the accounts that ran a turn in its group in the last RECENT_DAYS days
+(``recent_use``, from ``turns.jsonl``), for the page to draw only the model groups an account really uses.
+
+Records under ``<state>/agy-accounts/``: ``state.json`` ({"active": {group: name}, "spent": {name: {group: epoch}},
+"login": {name: {"at", "mark"}}, "unknown": {name: epoch}, "groups": {model: group}, "usage": {name: {"at", "groups"}},
+"paused": {name: epoch}, "only": name, "switched": {group: {"at", "from", "to", "why"}}, "logins": {name: e-mail},
+"exhausted": {group: {"at", "back"}}}; an older file's one ``active``
+name is every group's, its ``login`` epochs hold until then), written under ``state.lock``; ``sessions.json``
+({"sessions": {conversation id: {"account", "at"}}}, the latest SESSIONS_LIMIT, under ``sessions.lock``);
+``accounts.log`` (each switch and probe; no token, no answer, no prompt) and ``turns.jsonl`` (which account each turn
+ran on, its run id).
 """
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from dataclasses import dataclass
 import datetime as dt
-import errno
-import fcntl
 import json
 import logging
-import math
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import re
-import shutil
-import signal
 import subprocess
-import sys
-import tempfile
 import time
-from types import SimpleNamespace
 
+from covey.backends.agy.account_homes import CLI, GEMINI, PREFIX, TOKEN, AccountHome, signed_in, sweep
 from covey.core import env as cenv
+from covey.core import quota
 from covey.core.agy_home import ScratchHome
 from covey.core.file_lock import file_lock
 from covey.core.logs import line_log
 from covey.core.paths import data_home
+from covey.core.process import kill_group
 from covey.core.state import ensure_private_dir, read_json, write_json
-
-GEMINI, CLI, CONFIG_DIR, AGY_CONFIG = ".gemini", "antigravity-cli", ".config", "antigravity"
-TOKEN = "antigravity-oauth-token"
-ACCOUNT_PATHS = ((GEMINI, CLI), (CONFIG_DIR, AGY_CONFIG))
-SHARED = ("conversations", "brain", "implicit", "presence", "persistent_terminals")
-ACCOUNTS_DIR = ".agy-accounts"
-HOMES = ".homes"
-PREFIX = "agy-account-"
-LOCK = ".agy-account.lock"
-COMMAND = "agy-as"
-SHEBANG = "#!/usr/bin/env python3\n"
-OLD_PLACE = "/".join(("covey_internal", "bin", "agy_as.py"))
-USAGE = """usage: {prog} 账号名 [agy 的参数]   以这个账号运行 agy（第一次运行时建账号目录，在 agy 里登录）
-       {prog} --list               列出账号和是否已登录
-       {prog} --install [目录]     把 agy-as 装进目录（默认 ~/.local/bin），装的是自带全部代码的一份，升级后不会失效
-账号目录是 ~/.agy-accounts/<账号名>（环境变量 AGY_ACCOUNTS_DIR 可以换）；直接运行 agy 仍是本机原来的登录。"""
-
-
-def private_dir(path) -> Path:
-    """``path``, made owner-only when missing, and so each missing directory above it."""
-    path = Path(path)
-    if not path.is_dir():
-        if not path.parent.is_dir():
-            private_dir(path.parent)
-        try:
-            path.mkdir(mode=0o700)
-        except FileExistsError:
-            pass
-    return path
-
-
-def signed_in(own: Path) -> bool:
-    return (Path(own) / GEMINI / CLI / TOKEN).is_file()
-
-
-def prepare(own, real) -> list[str]:
-    """Make ``own`` an account directory that shares the conversations of ``real`` (a home)."""
-    own, real = Path(own), Path(real)
-    for parts in ACCOUNT_PATHS:
-        private_dir(own.joinpath(*parts))
-    cli, shared = own / GEMINI / CLI, real / GEMINI / CLI
-    moved = []
-    with open(own / LOCK, "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        for name in SHARED:
-            link, target = cli / name, shared / name
-            if os.path.islink(link) and os.readlink(link) == str(target):
-                continue
-            private_dir(target)
-            if os.path.islink(link):
-                os.unlink(link)
-            elif link.is_dir():
-                try:
-                    link.rmdir()
-                except OSError as exc:
-                    if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
-                        raise
-                    aside = cli / f"{name}.own-{time.strftime('%Y%m%d%H%M%S')}"
-                    link.rename(aside)
-                    moved.append(str(aside))
-            elif os.path.lexists(link):
-                aside = cli / f"{name}.own-{time.strftime('%Y%m%d%H%M%S')}"
-                link.rename(aside)
-                moved.append(str(aside))
-            os.symlink(target, link)
-    return moved
-
-
-def _links(target: Path, source: Path, skip) -> None:
-    try:
-        entries = list(os.scandir(source))
-    except OSError:
-        return
-    for entry in entries:
-        if entry.name not in skip:
-            os.symlink(entry.path, target / entry.name)
-
-
-def compose(target: Path, real: Path, own: Path) -> None:
-    """``target`` (made, empty): every entry of ``real`` linked, but each of ACCOUNT_PATHS a link to ``own``'s."""
-    tree = {}
-    for first, second in ACCOUNT_PATHS:
-        tree.setdefault(first, set()).add(second)
-    _links(target, real, set(tree))
-    for first, names in tree.items():
-        inner = target / first
-        inner.mkdir(mode=0o700)
-        _links(inner, real / first, names)
-        for name in names:
-            os.symlink(own / first / name, inner / name)
-
-
-class AccountHome:
-    """``with AccountHome(parent, real, own) as home``: a HOME (a Path under ``parent``) in which agy runs as ``own``."""
-
-    def __init__(self, parent, real, own, *, prefix=PREFIX):
-        self.parent, self.real, self.own, self.prefix = Path(parent), Path(real), Path(own), prefix
-        self.path, self.moved = None, []
-
-    def __enter__(self) -> Path:
-        self.moved = prepare(self.own, self.real)
-        private_dir(self.parent)
-        self.path = Path(tempfile.mkdtemp(prefix=self.prefix, dir=str(self.parent)))
-        try:
-            compose(self.path, self.real, self.own)
-        except BaseException:
-            self.__exit__(None, None, None)
-            raise
-        return self.path
-
-    def __exit__(self, *exc) -> None:
-        if self.path is not None:
-            shutil.rmtree(self.path, ignore_errors=True)
-            self.path = None
-
-
-def accounts_dir(environ=None) -> Path:
-    environ = os.environ if environ is None else environ
-    value = str(environ.get("AGY_ACCOUNTS_DIR") or "").strip()
-    return Path(value).expanduser() if value else Path(environ.get("HOME") or Path.home()) / ACCOUNTS_DIR
-
-
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
-def sweep(parent: Path) -> None:
-    """Remove the HOMEs of agy-as runs whose PID is gone (POSIX-portable across macOS and Linux)."""
-    try:
-        entries = list(os.scandir(parent))
-    except OSError:
-        return
-    for entry in entries:
-        pid = entry.name.removeprefix(PREFIX).split("-", 1)[0]
-        if entry.name.startswith(PREFIX) and pid.isdigit() and not _pid_alive(int(pid)):
-            shutil.rmtree(entry.path, ignore_errors=True)
-
-
-_STANDALONE_AGY_AS = '''#!/usr/bin/env python3
-from __future__ import annotations
-import errno, fcntl, os, shutil, signal, subprocess, sys, tempfile, time
-from pathlib import Path
-
-GEMINI, CLI, CONFIG_DIR, AGY_CONFIG = ".gemini", "antigravity-cli", ".config", "antigravity"
-TOKEN = "antigravity-oauth-token"
-ACCOUNT_PATHS = ((GEMINI, CLI), (CONFIG_DIR, AGY_CONFIG))
-SHARED = ("conversations", "brain", "implicit", "presence", "persistent_terminals")
-ACCOUNTS_DIR, HOMES, PREFIX, LOCK, COMMAND = ".agy-accounts", ".homes", "agy-account-", ".agy-account.lock", "agy-as"
-USAGE = """usage: {prog} 账号名 [agy 的参数]   以这个账号运行 agy（第一次运行时建账号目录，在 agy 里登录）
-       {prog} --list               列出账号和是否已登录
-       {prog} --install [目录]     把 agy-as 装进目录（默认 ~/.local/bin），装的是自带全部代码的一份，升级后不会失效
-账号目录是 ~/.agy-accounts/<账号名>（环境变量 AGY_ACCOUNTS_DIR 可以换）；直接运行 agy 仍是本机原来的登录。"""
-
-
-def private_dir(path) -> Path:
-    path = Path(path)
-    if not path.is_dir():
-        if not path.parent.is_dir():
-            private_dir(path.parent)
-        try:
-            path.mkdir(mode=0o700)
-        except FileExistsError:
-            pass
-    return path
-
-
-def signed_in(own: Path) -> bool:
-    return (Path(own) / GEMINI / CLI / TOKEN).is_file()
-
-
-def prepare(own, real) -> list[str]:
-    own, real = Path(own), Path(real)
-    for parts in ACCOUNT_PATHS:
-        private_dir(own.joinpath(*parts))
-    cli, shared = own / GEMINI / CLI, real / GEMINI / CLI
-    moved = []
-    with open(own / LOCK, "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        for name in SHARED:
-            link, target = cli / name, shared / name
-            if os.path.islink(link) and os.readlink(link) == str(target):
-                continue
-            private_dir(target)
-            if os.path.islink(link):
-                os.unlink(link)
-            elif link.is_dir():
-                try:
-                    link.rmdir()
-                except OSError as exc:
-                    if exc.errno not in (errno.ENOTEMPTY, errno.EEXIST):
-                        raise
-                    aside = cli / f"{name}.own-{time.strftime('%Y%m%d%H%M%S')}"
-                    link.rename(aside)
-                    moved.append(str(aside))
-            elif os.path.lexists(link):
-                aside = cli / f"{name}.own-{time.strftime('%Y%m%d%H%M%S')}"
-                link.rename(aside)
-                moved.append(str(aside))
-            os.symlink(target, link)
-    return moved
-
-
-def _links(target: Path, source: Path, skip) -> None:
-    try:
-        entries = list(os.scandir(source))
-    except OSError:
-        return
-    for entry in entries:
-        if entry.name not in skip:
-            os.symlink(entry.path, target / entry.name)
-
-
-def compose(target: Path, real: Path, own: Path) -> None:
-    tree = {}
-    for first, second in ACCOUNT_PATHS:
-        tree.setdefault(first, set()).add(second)
-    _links(target, real, set(tree))
-    for first, names in tree.items():
-        inner = target / first
-        inner.mkdir(mode=0o700)
-        _links(inner, real / first, names)
-        for name in names:
-            os.symlink(own / first / name, inner / name)
-
-
-class AccountHome:
-    def __init__(self, parent, real, own, *, prefix=PREFIX):
-        self.parent, self.real, self.own, self.prefix = Path(parent), Path(real), Path(own), prefix
-        self.path = None
-
-    def __enter__(self) -> Path:
-        prepare(self.own, self.real)
-        private_dir(self.parent)
-        self.path = Path(tempfile.mkdtemp(prefix=self.prefix, dir=str(self.parent)))
-        try:
-            compose(self.path, self.real, self.own)
-        except BaseException:
-            self.__exit__(None, None, None)
-            raise
-        return self.path
-
-    def __exit__(self, *exc) -> None:
-        if self.path is not None:
-            shutil.rmtree(self.path, ignore_errors=True)
-            self.path = None
-
-
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-        return True
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-
-
-def sweep(parent: Path) -> None:
-    try:
-        entries = list(os.scandir(parent))
-    except OSError:
-        return
-    for entry in entries:
-        pid = entry.name.removeprefix(PREFIX).split("-", 1)[0]
-        if entry.name.startswith(PREFIX) and pid.isdigit() and not _pid_alive(int(pid)):
-            shutil.rmtree(entry.path, ignore_errors=True)
-
-
-def install(folder=None) -> Path:
-    folder = Path(folder).expanduser() if folder else Path.home() / ".local" / "bin"
-    if not folder.is_dir():
-        private_dir(folder)
-    text = Path(__file__).read_text(encoding="utf-8")
-    target = folder / COMMAND
-    staging = folder / f".{COMMAND}.{os.getpid()}"
-    staging.write_text(text, encoding="utf-8")
-    os.chmod(staging, 0o755)
-    os.replace(staging, target)
-    return target
-
-
-def main(argv=None) -> int:
-    argv = list(sys.argv[1:] if argv is None else argv)
-    value = str(os.environ.get("AGY_ACCOUNTS_DIR") or "").strip()
-    root = Path(value).expanduser() if value else Path(os.environ.get("HOME") or Path.home()) / ACCOUNTS_DIR
-    if not argv or argv[0] in ("-h", "--help"):
-        prog = COMMAND if Path(__file__).name == COMMAND else "agy_as.py"
-        print(USAGE.format(prog=prog), file=sys.stderr if not argv else sys.stdout)
-        return 0 if argv else 2
-    if argv[0] == "--install":
-        target = install(argv[1] if len(argv) > 1 else None)
-        print(f"已装好 {target}")
-        return 0
-    if argv[0] == "--list":
-        names = sorted(p.name for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")) if root.is_dir() else []
-        for name in names:
-            print(f"{name}\\t{'已登录' if signed_in(root / name) else '未登录'}\\t{root / name}")
-        if not names:
-            print(f"{root} 下还没有账号：第一次运行 agy-as 账号名 时创建", file=sys.stderr)
-        return 0
-    name, args = argv[0], argv[1:]
-    if not name or name.startswith((".", "-")) or "/" in name:
-        print(f"账号名不能是 {name!r}", file=sys.stderr)
-        return 2
-    own = root / name
-    if not signed_in(own):
-        print(f"账号 {name} 还没有登录：在 agy 里选 Google OAuth，用这个账号登录（登录存在 {own}）", file=sys.stderr)
-    real = Path(os.environ.get("HOME") or Path.home())
-    homes = private_dir(root / HOMES)
-    sweep(homes)
-    child = None
-
-    def forward(signum, _frame):
-        if child is not None:
-            child.send_signal(signum)
-    signal.signal(signal.SIGINT, lambda *_: None)
-    for signum in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, forward)
-    with AccountHome(homes, real, own, prefix=f"{PREFIX}{os.getpid()}-") as home:
-        try:
-            child = subprocess.Popen([os.environ.get("AGY_CMD") or "agy", *args], env={**os.environ, "HOME": str(home)})
-        except OSError as exc:
-            print(f"agy 不能运行：{exc.strerror or exc}", file=sys.stderr)
-            return 127
-        return child.wait()
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-'''
-
-
-def install(folder=None) -> Path:
-    """Write ``agy-as`` as a standalone executable into ``folder`` (default ~/.local/bin)."""
-    folder = Path(folder).expanduser() if folder else Path.home() / ".local" / "bin"
-    if not folder.is_dir():
-        private_dir(folder)
-    target = folder / COMMAND
-    staging = folder / f".{COMMAND}.{os.getpid()}"
-    staging.write_text(_STANDALONE_AGY_AS, encoding="utf-8")
-    os.chmod(staging, 0o755)
-    os.replace(staging, target)
-    return target
-
-
-def link_problem(folder=None) -> str:
-    """Why ``agy-as`` in ``folder`` needs installing again; '' when fine or absent."""
-    target = (Path(folder).expanduser() if folder else Path.home() / ".local" / "bin") / COMMAND
-    if os.path.islink(target):
-        if not target.exists():
-            return f"{target} 指向的文件已经没有了"
-        if "covey_internal" in os.readlink(target):
-            return f"{target} 还指向扩展里的旧文件"
-        return ""
-    try:
-        with open(target, encoding="utf-8", errors="replace") as found:
-            head = found.read(4096)
-    except OSError:
-        return ""
-    return f"{target} 还在找扩展里的旧文件" if OLD_PLACE in head else ""
-
-
-def main(argv=None) -> int:
-    argv = list(sys.argv[1:] if argv is None else argv)
-    root = accounts_dir()
-    if not argv or argv[0] in ("-h", "--help"):
-        prog = COMMAND if Path(__file__).name == COMMAND else "agy_as.py"
-        print(USAGE.format(prog=prog), file=sys.stderr if not argv else sys.stdout)
-        return 0 if argv else 2
-    if argv[0] == "--install":
-        target = install(argv[1] if len(argv) > 1 else None)
-        print(f"已装好 {target}")
-        return 0
-    if argv[0] == "--list":
-        names = sorted(p.name for p in root.iterdir() if p.is_dir() and not p.name.startswith(".")) if root.is_dir() else []
-        for name in names:
-            print(f"{name}\t{'已登录' if signed_in(root / name) else '未登录'}\t{root / name}")
-        if not names:
-            print(f"{root} 下还没有账号：第一次运行 agy-as 账号名 时创建", file=sys.stderr)
-        return 0
-    name, args = argv[0], argv[1:]
-    if not name or name.startswith((".", "-")) or "/" in name:
-        print(f"账号名不能是 {name!r}", file=sys.stderr)
-        return 2
-    own = root / name
-    if not signed_in(own):
-        print(f"账号 {name} 还没有登录：在 agy 里选 Google OAuth，用这个账号登录（登录存在 {own}）", file=sys.stderr)
-    real = Path(os.environ.get("HOME") or Path.home())
-    homes_dir = private_dir(root / HOMES)
-    sweep(homes_dir)
-    child = None
-
-    def forward(signum, _frame):
-        if child is not None:
-            child.send_signal(signum)
-    signal.signal(signal.SIGINT, lambda *_: None)
-    for signum in (signal.SIGTERM, signal.SIGHUP):
-        signal.signal(signum, forward)
-    with AccountHome(homes_dir, real, own, prefix=f"{PREFIX}{os.getpid()}-") as home:
-        try:
-            child = subprocess.Popen([os.environ.get("AGY_CMD") or "agy", *args], env={**os.environ, "HOME": str(home)})
-        except OSError as exc:
-            print(f"agy 不能运行：{exc.strerror or exc}", file=sys.stderr)
-            return 127
-        return child.wait()
-
-
-homes = SimpleNamespace(
-    GEMINI=GEMINI, CLI=CLI, TOKEN=TOKEN, SHARED=SHARED, PREFIX=PREFIX,
-    AccountHome=AccountHome, prepare=prepare, compose=compose, signed_in=signed_in,
-    sweep=sweep, accounts_dir=accounts_dir, install=install, link_problem=link_problem, main=main,
-)
-
-
-# Self-contained quota snapshot schema and store (<state>/quota/agy.<group>.json).
-_Q_SCHEMA = 1
-_Q_FOLDER = "quota"
-_Q_MAX_ACCOUNTS, _Q_MAX_WINDOWS = 50, 8
-_Q_TITLE_CHARS, _Q_ALIAS_CHARS, _Q_LABEL_CHARS, _Q_LOGIN_CHARS = 20, 20, 12, 80
-_Q_MIN_TTL, _Q_MAX_TTL = 30, 7 * 86400
-_Q_OK, _Q_SPENT, _Q_COOLING, _Q_PAUSED, _Q_LOGIN, _Q_EXPIRED, _Q_UNKNOWN = (
-    "ok", "spent", "cooling", "paused", "login_required", "expired", "unknown"
-)
-_Q_STATES = (_Q_OK, _Q_SPENT, _Q_COOLING, _Q_PAUSED, _Q_LOGIN, _Q_EXPIRED, _Q_UNKNOWN)
-_Q_WAITING = (_Q_SPENT, _Q_COOLING, _Q_UNKNOWN)
-_Q_WINDOW_KINDS = ("5h", "7d", "day", "other")
-_Q_SOURCE_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,40}")
-_Q_EMAIL = re.compile(r"[A-Za-z0-9._%+-]{1,64}@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+")
-_Q_CUT = "…"
-_Q_SCRUB = (
-    re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+"),
-    re.compile(r"\b[a-z][a-z0-9+.-]*://\S+", re.I),
-    re.compile(r"(?:~|\.{0,2})/[\w.@-]+(?:/[\w.@-]*)+"),
-    re.compile(r"\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b"),
-    re.compile(r"\b[0-9a-f]{0,4}(?::[0-9a-f]{0,4}){3,}\b", re.I),
-    re.compile(r"\b(?:sk|ak|pk|key|tok|token)[-_][\w-]{6,}", re.I),
-    re.compile(r"[A-Za-z0-9_+/=-]{24,}"),
-)
-
-
-def _q_scrub(text, limit) -> str:
-    text = " ".join(str(text or "").split())
-    for pattern in _Q_SCRUB:
-        text = pattern.sub(_Q_CUT, text)
-    text = re.sub(re.escape(_Q_CUT) + r"(?:\s*" + re.escape(_Q_CUT) + ")+", _Q_CUT, text)
-    return text[:limit].strip()
-
-
-def _q_login_ok(value) -> bool:
-    return isinstance(value, str) and len(value) <= _Q_LOGIN_CHARS and _Q_EMAIL.fullmatch(value) is not None
-
-
-def _q_time(value, what):
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
-        raise ValueError(f"{what} 要是 epoch 秒")
-    return float(value) or None
-
-
-def _q_fraction(value, what):
-    if value is None:
-        return None
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
-        raise ValueError(f"{what} 要是 0 到 1 的数")
-    return min(1.0, max(0.0, float(value)))
-
-
-def _q_window(row, where) -> dict:
-    if not isinstance(row, dict):
-        raise ValueError(f"{where} 要是对象")
-    kind = row.get("kind")
-    if not isinstance(kind, str):
-        raise ValueError(f"{where}.kind 缺了")
-    if "used" not in row:
-        raise ValueError(f"{where}.used 缺了（读不到写 null，不要写 0）")
-    window = {"kind": kind if kind in _Q_WINDOW_KINDS else "other",
-              "used": _q_fraction(row.get("used"), f"{where}.used")}
-    label = _q_scrub(row.get("label"), _Q_LABEL_CHARS) if row.get("label") is not None else ""
-    if label:
-        window["label"] = label
-    for key in ("resets_at", "checked_at"):
-        at = _q_time(row.get(key), f"{where}.{key}")
-        if at:
-            window[key] = at
-    ceiling = _q_fraction(row.get("ceiling"), f"{where}.ceiling")
-    if ceiling is not None:
-        window["ceiling"] = ceiling
-    return window
-
-
-def _q_account(row, number) -> dict:
-    where = f"accounts[{number}]"
-    if not isinstance(row, dict):
-        raise ValueError(f"{where} 要是对象")
-    alias = _q_scrub(row.get("alias"), _Q_ALIAS_CHARS)
-    if not alias or alias == _Q_CUT:
-        raise ValueError(f"{where}.alias 缺了，或只有不能显示的内容（邮箱、地址、密钥）")
-    state = row.get("state")
-    if state not in _Q_STATES:
-        raise ValueError(f"{where}.state 要是 {'、'.join(_Q_STATES)} 之一")
-    windows = row.get("windows", [])
-    if not isinstance(windows, list) or len(windows) > _Q_MAX_WINDOWS:
-        raise ValueError(f"{where}.windows 要是不超过 {_Q_MAX_WINDOWS} 个的列表")
-    account = {"alias": alias, "state": state,
-               "available_at": None if state == _Q_OK else _q_time(row.get("available_at"), f"{where}.available_at"),
-               "windows": [_q_window(w, f"{where}.windows[{n}]") for n, w in enumerate(windows)]}
-    if row.get("active") is True:
-        account["active"] = True
-    if _q_login_ok(row.get("login")):
-        account["login"] = row["login"]
-    expires = _q_time(row.get("expires_at"), f"{where}.expires_at")
-    if expires:
-        account["expires_at"] = expires
-    return account
-
-
-def _q_parse(data) -> dict:
-    if not isinstance(data, dict) or data.get("schema") != _Q_SCHEMA:
-        raise ValueError(f"schema 要是 {_Q_SCHEMA}")
-    collected = _q_time(data.get("collected_at"), "collected_at")
-    if not collected:
-        raise ValueError("collected_at 缺了")
-    ttl = data.get("ttl")
-    if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or not math.isfinite(ttl) or ttl <= 0:
-        raise ValueError("ttl 要是正数（秒）")
-    rows = data.get("accounts")
-    if not isinstance(rows, list) or len(rows) > _Q_MAX_ACCOUNTS:
-        raise ValueError("accounts 要是列表")
-    snap = {"schema": _Q_SCHEMA, "collected_at": collected, "ttl": min(_Q_MAX_TTL, max(_Q_MIN_TTL, float(ttl))),
-            "accounts": [_q_account(row, n) for n, row in enumerate(rows)]}
-    title = _q_scrub(data.get("title"), _Q_TITLE_CHARS) if data.get("title") is not None else ""
-    if title and title != _Q_CUT:
-        snap["title"] = title
-    return snap
-
-
-def _q_pool(snap) -> dict:
-    given = snap.get("pool") if isinstance(snap, dict) else None
-    if isinstance(given, dict):
-        return dict(given)
-    rows = snap.get("accounts") or [] if isinstance(snap, dict) else []
-    usable = sum(1 for a in rows if a.get("state") == _Q_OK)
-    times = [a["available_at"] for a in rows if a.get("state") in _Q_WAITING and a.get("available_at")]
-    return {"usable": usable, "total": len(rows), "next_available_at": min(times) if times and not usable else None}
-
-
-class _QuotaStore:
-    def __init__(self, state_dir):
-        self.folder = Path(state_dir) / _Q_FOLDER
-
-    def path(self, source) -> Path:
-        if not _Q_SOURCE_ID.fullmatch(str(source or "")):
-            raise ValueError(f"来源 id 不对：{source!r}")
-        return self.folder / f"{source}.json"
-
-    def read(self, source) -> dict:
-        try:
-            entry = read_json(self.path(source), {})
-        except (OSError, ValueError):
-            return {}
-        return entry if isinstance(entry, dict) else {}
-
-    def entries(self) -> list:
-        try:
-            names = sorted(p.stem for p in self.folder.glob("*.json"))
-        except OSError:
-            return []
-        found = []
-        for name in names:
-            entry = self.read(name) if _Q_SOURCE_ID.fullmatch(name) else {}
-            if entry.get("source") == name:
-                found.append(entry)
-        return found
-
-    def saved(self, source, kind, snap, *, title="", now=None, **extra) -> dict:
-        now = time.time() if now is None else now
-        entry = {"source": source, "kind": kind, "title": title or snap.get("title") or "", "snapshot": snap,
-                 "read_at": now, "ok_at": now, "error": "", "absent": False, **extra}
-        ensure_private_dir(self.folder)
-        write_json(self.path(source), entry, ensure_ascii=False, indent=1)
-        return entry
-
-    def forget(self, source) -> None:
-        with contextlib.suppress(OSError, ValueError):
-            self.path(source).unlink()
-
-
-quota = SimpleNamespace(
-    SCHEMA=_Q_SCHEMA, OK=_Q_OK, SPENT=_Q_SPENT, PAUSED=_Q_PAUSED, LOGIN=_Q_LOGIN, UNKNOWN=_Q_UNKNOWN,
-    WINDOW_KINDS=_Q_WINDOW_KINDS, ALIAS_CHARS=_Q_ALIAS_CHARS, CUT=_Q_CUT,
-    scrub=_q_scrub, login_ok=_q_login_ok, parse=_q_parse, pool=_q_pool, Store=_QuotaStore,
-)
-
 
 ACCOUNTS_CONFIG_ENV = "COVEY_AGY_ACCOUNTS"
 CONFIG_FILE = "agy-accounts.json"
@@ -646,25 +98,44 @@ NAME_LIMIT = 20
 SPENT = 0.01  # A bucket with this fraction left or less is spent.
 NEAR = 0.1  # When agy's own words say a spent quota, /usage may lag by a request or two: this much left is spent too.
 UNKNOWN_HOLD = 3600  # Seconds a spent account is held out when /usage says no reset.
+ELIGIBILITY_HOLD = 1800  # Seconds an account refused for region/eligibility is held out before a recheck.
+UNKNOWN_AVOID = 3600  # Seconds a recently unprobeable active account yields to a healthy peer.
 PROBE_SECONDS = 30
 LOG_LIMIT = 1024 * 1024
 TURNS_LIMIT = 1024 * 1024
-SNAPSHOT_TTL = 600
+SNAPSHOT_TTL = 600  # How long the page takes an agy snapshot for current (its windows say when each was read).
+# agy's own words for a spent quota (1.5.14's strings: "You have exhausted your quota on this model.", "… your capacity
+# on this model. Your quota will reset after 4h12m."), and how long until it is back.
 QUOTA_WORDS = re.compile(r"exhausted your (?:quota|capacity)|out of quota|quota.?exhausted|individual quota reached",
                          re.I)
+# agy refusing the account itself, not the request (agy 1.5.28's strings: "Eligibility check failed: Your current account
+# is not eligible for Antigravity, because it is not currently available in your location.", "This account is not eligible
+# for Antigravity.", "Your account is not eligible for Gemini Code Assist at this time.", "Ineligible tier: …"): held out
+# ELIGIBILITY_HOLD (``login_row``). A bare "Eligibility check failed" is none of these: agy's own release notes say it
+# printed that for a service briefly unavailable or rate-limited at launch too, and what follows it says which
+# (backends/agy/errors.py reads a limit or a fault from it).
+ELIGIBILITY_WORDS = re.compile(r"not eligible for (?:antigravity|gemini code assist|this service)|account is not eligible|"
+                               r"not currently available in your location|\bineligible tier\b", re.I)
 RESET_WORDS = re.compile(r"reset after\s+((?:\d+\s*[dhms]\s*)+)", re.I)
-GROUPS = ("gemini", "3p")
+GROUPS = ("gemini", "3p")  # The groups agy's /usage has had (its buckets' ids: gemini-5h, 3p-weekly), first on the page.
 GROUP_LABELS = {"gemini": "Gemini", "3p": "Claude/GPT"}
-PROBE_PARALLEL = 4
-GROUP_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,20}")
-LOGIN_WORDS = re.compile(r"OAuth: authenticated successfully as (\S+)")
-LOG_TAIL = 256 * 1024
-RECENT_DAYS = 7
-FRESH_READ = 120
-NEVER = float("inf")
-EXHAUSTED = "exhausted"
+PROBE_PARALLEL = 4  # Accounts whose /usage is read at once (probe_accounts).
+GROUP_ID = re.compile(r"[a-z0-9][a-z0-9_-]{0,20}")  # Another group /usage reports: a source id of its own (agy.<id>).
+LOGIN_WORDS = re.compile(r"OAuth: authenticated successfully as (\S+)")  # The line agy's cli.log keeps of a sign-in.
+LOG_TAIL = 256 * 1024  # How much of the end of cli.log is read for it.
+RECENT_DAYS = 7  # A model group is drawn on the page for an account that ran a turn in it this recently.
+FRESH_READ = 120  # Seconds a /usage read stands at a switch: an account read this recently is not asked again.
+NEVER = float("inf")  # The reset of an account none of whose buckets' clocks runs (``standing``).
+EXHAUSTED = "exhausted"  # In state.json: when a turn of a group last found no account left, and when the first is back.
+SESSIONS_FILE, SESSIONS_LIMIT = "sessions.json", 4000  # Each conversation's account (``Records.bind``), the latest kept.
+# A turn that ran out midway: its reset this far off, so the core's retry starts it again on the next account at once
+# (app/turns/auto_retry.py QUOTA waits for a reset to come, then RESET_AFTER).
+RELAY_AFTER = 30
 WINDOW_LABELS = {"5h": "5 小时额度", "weekly": "周额度"}
-WINDOW_KINDS = {"5h": ("5h", "5 小时"), "weekly": ("7d", "周")}
+WINDOW_KINDS = {"5h": ("5h", "5 小时"), "weekly": ("7d", "周")}  # /usage's window -> the snapshot's kind and label.
+
+
+SWITCH_RULES = ("reset", "order")  # agy-accounts.json's "switch": 重置时间最近 (the default) or 名单顺序 (``rank``).
 
 
 @dataclass(frozen=True)
@@ -673,13 +144,26 @@ class Account:
     home: Path | None  # None: this machine's own login, the real HOME.
 
 
+class Accounts(list):
+    """``load``'s accounts in the file's order; ``by_order`` when its ``"switch"`` is ``"order"``: of those a turn may go
+    on in, the first in the list is taken, not the one whose quota resets soonest (``rank``)."""
+    by_order = False
+
+
+def ordered(accounts) -> bool:
+    """Whether ``accounts`` (``load``'s) take the next account by the list's order (名单顺序)."""
+    return bool(getattr(accounts, "by_order", False))
+
+
 def config_path(environ=None) -> Path:
     value = str(cenv.get(ACCOUNTS_CONFIG_ENV, "", environ) or "").strip()
     return Path(value).expanduser() if value else data_home() / CONFIG_FILE
 
 
 def load(environ=None) -> list[Account]:
-    """The configured accounts; [] when there is no file, it is turned off or lists fewer than two."""
+    """The configured accounts (``Accounts``, ``by_order`` with ``"switch": "order"``); [] when there is no file, it is
+    turned off or lists fewer than two (one account is the machine's own login: nothing to switch to). ValueError when
+    it cannot be used."""
     path = config_path(environ)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -691,7 +175,11 @@ def load(environ=None) -> list[Account]:
         raise ValueError(f"{path} 要有 accounts 列表")
     if data.get("enabled") is False:
         return []
-    accounts, names = [], set()
+    rule = data.get("switch", SWITCH_RULES[0])
+    if rule not in SWITCH_RULES:
+        raise ValueError(f"{path}：switch 只能是 reset（重置时间最近）或 order（名单顺序）")
+    accounts, names = Accounts(), set()
+    accounts.by_order = rule == "order"
     for row in data["accounts"]:
         name = str(row.get("name") or "").strip() if isinstance(row, dict) else ""
         home = row.get("home") if isinstance(row, dict) else None
@@ -716,7 +204,7 @@ def configured(environ=None) -> bool:
 
 
 def epoch(value) -> float:
-    """Seconds of an RFC 3339 time (agy's ``2026-11-30T02:53:56Z``); 0 for none."""
+    """Seconds of an RFC 3339 time (agy's ``2026-11-30T02:53:56Z``; 3.10's fromisoformat takes no Z); 0 for none."""
     try:
         return dt.datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
     except (TypeError, ValueError):
@@ -724,7 +212,10 @@ def epoch(value) -> float:
 
 
 def buckets(text) -> dict | None:
-    """Every bucket of ``agy -p /usage --output-format json``'s output."""
+    """Every bucket of ``agy -p /usage --output-format json``'s output (1.5.14: ``command.data.groups[].buckets[]`` with
+    ``remaining_fraction``, ``reset_time``, ``window``): ``{group: {"name", "models", "buckets": [{"window", "left",
+    "reset"}]}}``, a group's key its buckets' id before the window (``gemini``, ``3p``); an unused bucket resets at 1970
+    (0). None when it is not such an output."""
     try:
         data = json.loads(text)
     except (TypeError, ValueError):
@@ -747,6 +238,8 @@ def buckets(text) -> dict | None:
 
 
 def tightest(group) -> dict:
+    """``{"name", "models", "left", "reset", "window"}`` of a ``buckets`` group: ``left`` its lowest bucket, ``reset``
+    and ``window`` those of its spent bucket that resets last, else of the lowest."""
     rows = group["buckets"]
     lowest = min(rows, key=lambda b: b["left"])
     spent = [b for b in rows if b["left"] <= SPENT]
@@ -756,17 +249,19 @@ def tightest(group) -> dict:
 
 
 def reset_in(words) -> int:
+    """Seconds until the quota is back, as agy's words say it ("reset after 1h2m3s"); 0 when they do not."""
     found = RESET_WORDS.search(str(words or ""))
     units = {"d": 86400, "h": 3600, "m": 60, "s": 1}
     return sum(int(n) * units[u.lower()] for n, u in re.findall(r"(\d+)\s*([dhms])", found.group(1), re.I)) if found else 0
 
 
-HOLD_KEY = "hold"
-HOLD_RECHECK = 600
+HOLD_KEY = "hold"  # In state.json: this machine's own login held out of a group, when no accounts are listed (T872).
+HOLD_RECHECK = 600  # Seconds after the quota was last found spent before one turn on it starts again to look.
 
 
 def hold(state_dir, model, reset_at, now=None) -> None:
-    """With no accounts listed (``configured`` False): hold this machine's login out of ``model``'s group."""
+    """With no accounts listed (``configured`` False): hold this machine's login out of ``model``'s group until
+    ``reset_at``, the spent quota's reset its own words said (backends/agy/errors.py ``failed_turn``). Fail-open."""
     now = time.time() if now is None else now
     group = group_of(state_dir, model)
     try:
@@ -778,16 +273,18 @@ def hold(state_dir, model, reset_at, now=None) -> None:
 
 
 def holding(state_dir, model, now=None) -> dict | None:
-    """The hold of ``model``'s group a new turn is refused for ({reset_at, seen_at, model}), or None."""
+    """The hold of ``model``'s group a new turn is refused for ({reset_at, seen_at, model}), or None: none, over, or
+    found spent more than HOLD_RECHECK ago (that turn then starts, and its failure holds again)."""
     now = time.time() if now is None else now
-    held_map = Records(state_dir).read().get(HOLD_KEY)
-    row = held_map.get(group_of(state_dir, model)) if isinstance(held_map, dict) else None
+    held = Records(state_dir).read().get(HOLD_KEY)
+    row = held.get(group_of(state_dir, model)) if isinstance(held, dict) else None
     if not isinstance(row, dict) or not all(isinstance(row.get(k), (int, float)) for k in ("reset_at", "seen_at")):
         return None
     return row if row["reset_at"] > now and now - row["seen_at"] < HOLD_RECHECK else None
 
 
 def display_name(state_dir, model) -> str:
+    """The launch catalog's name of ``model`` (backends/agy/bridge.py model_catalog's file), '' when it has none."""
     try:
         row = read_json(Path(state_dir) / "launch-models" / "agy.json").get("models", {}).get(model)
     except (OSError, ValueError, AttributeError):
@@ -796,14 +293,18 @@ def display_name(state_dir, model) -> str:
 
 
 def group_of(state_dir, model, usage=None) -> str:
+    """The quota group of ``model``: the one of ``usage`` whose description names the model's catalog name, else by
+    the id: Claude/GPT/OpenAI models are ``3p``, anything else (agy's own default too) ``gemini``."""
     name = display_name(state_dir, model) if model else ""
     for key, group in (usage or {}).items():
         if name and re.search(r"(?<![\w.])" + re.escape(name) + r"(?![\w.])", group["models"], re.I):
             return key
-    return "3p" if str(model or "").lower().startswith(("claude", "gpt")) else "gemini"
+    low = str(model or "").lower()
+    return "3p" if low.startswith(("claude", "gpt", "o1", "o3", "o4", "opus", "sonnet", "haiku", "codex")) else "gemini"
 
 
 def login_mark(account, real=None):
+    """What the account's login file is now ((mtime_ns, size)), None without one: a new login changes it."""
     home = account.home if account.home is not None else Path(real or Path.home())
     try:
         info = (Path(home) / GEMINI / CLI / TOKEN).stat()
@@ -813,23 +314,59 @@ def login_mark(account, real=None):
 
 
 def active_of(state, group) -> str:
+    """The group's active account's name; an older file's one name is every group's."""
     active = state.get("active")
     if isinstance(active, str):
         return active
     return str(active.get(group) or "") if isinstance(active, dict) else ""
 
 
+def login_row(account, words, now, real=None) -> dict:
+    """The state's ``login`` row of ``account`` once a run of its own said it cannot be used (``words``: what agy said):
+    refused for its region or eligibility (ELIGIBILITY_WORDS) until ELIGIBILITY_HOLD passes, for a sign-in changes nothing
+    of a region; else until it signs in again (its login file changes, ``signed_out``)."""
+    row = {"at": now, "mark": login_mark(account, real)}
+    if ELIGIBILITY_WORDS.search(str(words or "")):
+        row.update(reason="eligibility", until=now + ELIGIBILITY_HOLD)
+    return row
+
+
+def ineligible_until(state, account, now, real=None) -> float:
+    """When ``account``'s hold for its region or eligibility (``login_row``) ends; 0 when it is not held so now (none
+    noted, its time passed, or it signed in again since)."""
+    row = (state.get("login") or {}).get(account.name)
+    if not (isinstance(row, dict) and row.get("reason") == "eligibility"
+            and row.get("mark", False) == login_mark(account, real)):
+        return 0.0
+    until = float(row.get("until") or 0)
+    return until if until > now else 0.0
+
+
 def signed_out(state, account, now, real=None) -> bool:
+    """Whether ``account``'s login or eligibility is known not to work: its own run or /usage said so (``login_row``) and
+    it has not signed in since (its login file unchanged), a region or eligibility refusal only until its time passes;
+    an older file's epoch holds until then. An account directory without a login is too."""
     row = (state.get("login") or {}).get(account.name)
     if isinstance(row, (int, float)) and not isinstance(row, bool):
         if row > now:
+            return True
+    elif isinstance(row, dict) and row.get("reason") == "eligibility":
+        if ineligible_until(state, account, now, real):
             return True
     elif isinstance(row, dict) and row.get("mark", False) == login_mark(account, real):
         return True
     return account.home is not None and not signed_in(account.home)
 
 
+def recent_unknown(state, name: str, now: float) -> bool:
+    """Whether ``name``'s latest /usage probe failed more recently than its last successful read and within UNKNOWN_AVOID."""
+    unknown_at = float((state.get("unknown") or {}).get(name) or 0)
+    read_at = float(((state.get("usage") or {}).get(name) or {}).get("at") or 0)
+    return unknown_at > read_at and now - unknown_at < UNKNOWN_AVOID
+
+
 def held(state, account, group, now, real=None) -> bool:
+    """Whether ``account`` is held out of ``group`` now: spent until later, signed out, or paused."""
     if (state.get("spent", {}).get(account.name) or {}).get(group, 0) > now:
         return True
     if account.name in (state.get("paused") or {}):
@@ -838,11 +375,16 @@ def held(state, account, group, now, real=None) -> bool:
 
 
 def only_of(state, accounts):
+    """The account 只用这个号 names, when it is one of ``accounts``."""
     name = state.get("only")
     return next((a for a in accounts if a.name == name), None) if name else None
 
 
 def standing(state, account, group, now) -> tuple:
+    """``(left, reset)`` of ``account`` in ``group`` by its last /usage read (``state["usage"]``): ``left`` its lowest
+    bucket's fraction, a bucket whose reset has passed since the read counted full (None: no read of the group);
+    ``reset`` the earliest reset of a bucket whose clock runs (some of it used, its reset still to come), NEVER when none
+    runs (a window not started: agy says a full bucket resets at 1970, or a whole window from now)."""
     read = (state.get("usage") or {}).get(account.name)
     found = ((read.get("groups") or {}).get(group) if isinstance(read, dict) else None) or {}
     lefts, resets = [], []
@@ -852,19 +394,28 @@ def standing(state, account, group, now) -> tuple:
         except (AttributeError, TypeError, ValueError):
             continue
         if 0 < reset <= now:
-            left = 1.0
+            left = 1.0  # Its window reset since the read.
         lefts.append(left)
         if reset > now and left < 1.0:
             resets.append(reset)
     return (min(lefts) if lefts else None), min(resets, default=NEVER)
 
 
-def rank(state, account, group, now) -> tuple:
+def rank(state, account, group, now, place=None) -> tuple:
+    """Where ``account`` comes among those a turn of ``group`` may go on in, lowest first (重置时间最近): those known to
+    have more than NEAR left, the one whose quota resets soonest first (what it has left is lost at its reset; one whose
+    window has not started keeps its quota for later); then those with NEAR or less (spent again in a request or two);
+    then those no /usage read says anything of. Equals keep the order they are given in (``min`` takes the first).
+    With ``place``, its place in a list taken by order (名单顺序, ``ordered``): those with NEAR or less after the rest,
+    each part in the list's order (one no read says anything of is not put last: agy's own answer will say)."""
     left, reset = standing(state, account, group, now)
+    if place is not None:
+        return (1 if left is not None and left <= NEAR else 0), place
     return (2 if left is None else 1 if left <= NEAR else 0), reset
 
 
 def standing_words(state, account, group, now) -> str:
+    """What the 执行过程 line says of the account a turn went on in: （剩 53%，00:05 重置）; '' with no read."""
     left, reset = standing(state, account, group, now)
     if left is None:
         return ""
@@ -875,48 +426,82 @@ def standing_words(state, account, group, now) -> str:
 
 
 def coming_back(state, accounts, group, now, real=None) -> list:
+    """``(when, account)`` of each account of ``group`` that comes back by itself: spent until then, or held for its
+    region or eligibility until it is tried again then (``ineligible_until``); not one signed out or paused. Soonest
+    first; of the account 只用这个号 names alone when there is one."""
     only = only_of(state, accounts)
     found = []
     for account in ([only] if only else accounts):
+        if account.name in (state.get("paused") or {}):
+            continue
         until = (state.get("spent", {}).get(account.name) or {}).get(group, 0)
-        if (until > now and account.name not in (state.get("paused") or {})
-                and not signed_out(state, account, now, real)):
+        refused = ineligible_until(state, account, now, real)
+        if refused:
+            found.append((max(until, refused), account))
+        elif until > now and not signed_out(state, account, now, real):
             found.append((until, account))
     return sorted(found, key=lambda row: row[0])
 
 
 def pick(state, accounts, group, now, real=None) -> Account:
+    """The account a turn of ``group`` starts on (see the module docstring). One whose latest /usage said nothing
+    (``recent_unknown``: a read that failed, or one just held out) gives way to one whose last read shows more than NEAR
+    left, when there is such a one; never to one no read says anything of or one about to run out."""
     only = only_of(state, accounts)
     if only is not None:
         return only
     active = next((a for a in accounts if a.name == active_of(state, group)), accounts[0])
-    if not held(state, active, group, now, real):
-        return active
+    by_order = ordered(accounts)
     free = [a for a in accounts if not held(state, a, group, now, real)]
+    roomy = [a for a in free if not recent_unknown(state, a.name, now) and rank(state, a, group, now)[0] == 0]
+    if not by_order and active in free:
+        if roomy and recent_unknown(state, active.name, now):
+            return min(roomy, key=lambda a: rank(state, a, group, now))
+        return active
     if free:
-        return min(free, key=lambda a: rank(state, a, group, now))
+        pool = [a for a in free if not recent_unknown(state, a.name, now)] if roomy else free
+        return min(pool, key=lambda a: rank(state, a, group, now, accounts.index(a) if by_order else None))
     back = coming_back(state, accounts, group, now, real)
-    return back[0][1] if back else active
+    return back[0][1] if back else active  # All held out: the one back first is the likeliest to answer.
 
 
 def back_at(state, accounts, group, now, real=None) -> float:
+    """When the first account of ``group`` that comes back by itself does (``coming_back``); 0 when none will."""
     back = coming_back(state, accounts, group, now, real)
     return back[0][0] if back else 0.0
 
 
-def exhausted_words(group, back, count, only="", now=None) -> str:
+def held_words(state, account, group, now, real=None) -> str:
+    """Why ``account`` is held out of ``group``, as the 执行过程 line and a handoff say it."""
+    name, until = account.name, (state.get("spent", {}).get(account.name) or {}).get(group, 0)
+    if until > now:
+        return f"{name}的 {label_of(group)} 额度用完了（{when(until, now)} 恢复）"
+    if name in (state.get("paused") or {}):
+        return f"{name}暂停了"
+    if ineligible_until(state, account, now, real):
+        return f"{name}当前地区或账号资格不可用"
+    return f"{name}的登录用不了了，要重新登录"
+
+
+def exhausted_words(group, back, count, only="", now=None, refused=False) -> str:
+    """What a turn of ``group`` that found no account left says: whose quota (``refused``: one of them held for its region
+    or eligibility), and when the first is back."""
     label = label_of(group)
-    whom = f"只用{only}：它的 {label} 额度用完了" if only else f"{count} 个号的 {label} 额度都用完了或要重新登录"
+    why = "额度都用完了、要重新登录或地区不可用" if refused else "额度都用完了或要重新登录"
+    whom = f"只用{only}：它的 {label} 额度用完了" if only else f"{count} 个号的 {label} {why}"
     return whom + (f"，最早 {when(back, now)} 恢复" if back else "，没有会自己恢复的号（要重新登录的号登录后再试）")
 
 
 def when(seconds, now=None) -> str:
+    """A reset time as the owner reads it: 14:20 today, else 11月28日 16:49."""
     moment = dt.datetime.fromtimestamp(seconds)
     today = dt.datetime.fromtimestamp(time.time() if now is None else now).date()
     return f"{moment:%H:%M}" if moment.date() == today else f"{moment.month}月{moment.day}日 {moment:%H:%M}"
 
 
 def groups_of(state) -> list:
+    """The quota groups shown: GROUPS, then any other group an account's last /usage reported (agy adding one shows
+    with the next reading, nothing to list here), in the order first seen."""
     found = list(GROUPS)
     for read in (state.get("usage") or {}).values():
         for key in ((read or {}).get("groups") or {}) if isinstance(read, dict) else ():
@@ -926,6 +511,7 @@ def groups_of(state) -> list:
 
 
 def label_of(group, state=None) -> str:
+    """What the page calls ``group``: GROUP_LABELS', else the name agy's /usage gave it, else its id."""
     if group in GROUP_LABELS:
         return GROUP_LABELS[group]
     for read in ((state or {}).get("usage") or {}).values():
@@ -950,6 +536,7 @@ class Records:
         return state if isinstance(state, dict) else {}
 
     def change(self, change) -> dict:
+        """``change(state)`` under the lock, then written; the state as written."""
         ensure_private_dir(self.folder)
         with file_lock(self.folder / "state.lock"):
             state = self.read()
@@ -965,11 +552,45 @@ class Records:
 
     @contextlib.contextmanager
     def switching(self, group):
+        """The group's switch lock: one topic picks the next account, the others wait and take its pick."""
         ensure_private_dir(self.folder)
         with file_lock(self.folder / f"switch-{re.sub(r'[^a-z0-9]', '', group.lower()) or 'group'}.lock"):
             yield
 
+    def sessions(self) -> dict:
+        """{conversation id: {"account", "at"}} of ``sessions.json``; {} when there is none or it does not read."""
+        try:
+            found = read_json(self.folder / SESSIONS_FILE, {}).get("sessions")
+        except (OSError, ValueError, AttributeError):
+            return {}
+        return found if isinstance(found, dict) else {}
+
+    def owner(self, session_id) -> str:
+        """The account the conversation ``session_id`` began on (ran its turns on); '' when none is known."""
+        row = self.sessions().get(str(session_id or "")) if session_id else None
+        return str(row.get("account") or "") if isinstance(row, dict) else ""
+
+    def bind(self, session_id, account) -> None:
+        """Note that the conversation ``session_id`` is ``account``'s (the latest SESSIONS_LIMIT kept). Fail-open."""
+        if not session_id or not account:
+            return
+        try:
+            ensure_private_dir(self.folder)
+            with file_lock(self.folder / "sessions.lock"):
+                rows = self.sessions()
+                if (rows.get(session_id) or {}).get("account") == account:
+                    return
+                rows[str(session_id)] = {"account": str(account), "at": round(time.time())}
+                if len(rows) > SESSIONS_LIMIT:
+                    keep = sorted(rows, key=lambda sid: (rows[sid] or {}).get("at", 0) if isinstance(rows[sid], dict)
+                                  else 0)[-SESSIONS_LIMIT:]
+                    rows = {sid: rows[sid] for sid in keep}
+                write_json(self.folder / SESSIONS_FILE, {"sessions": rows}, ensure_ascii=False)
+        except (OSError, ValueError) as exc:
+            self.log(f"bind-error {type(exc).__name__}")
+
     def turn(self, row) -> None:
+        """Note which account a turn ran on (``turns.jsonl``, kept to TURNS_LIMIT bytes and one older file)."""
         path = self.folder / "turns.jsonl"
         try:
             ensure_private_dir(self.folder)
@@ -983,42 +604,100 @@ class Records:
             self.log(f"turns-error {type(exc).__name__}")
 
 
-def probe(command, home, cwd, environ) -> dict | None:
-    """``buckets`` of ``agy -p /usage`` as the account whose HOME is ``home``; runs in a ScratchHome (T1167)."""
+def probe(command, home, cwd, environ) -> tuple:
+    """``(buckets, words)`` of ``agy -p /usage`` as the account whose HOME is ``home``: its ``buckets``, or None and what
+    it printed instead (stderr, then stdout; '' when it does not answer in PROBE_SECONDS, its process group killed then)."""
     try:
         scratch = ScratchHome(cwd, {"HOME": str(home)})
         path = scratch.__enter__()
     except OSError:
-        return None
+        return None, ""
     try:
         try:
             process = subprocess.Popen([*command, "-p", "/usage", "--output-format", "json"], cwd=str(cwd),
                                        env={**environ, "HOME": str(path)}, stdin=subprocess.DEVNULL,
-                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                        start_new_session=True)
         except OSError:
-            return None
+            return None, ""
         try:
-            out, _ = process.communicate(timeout=PROBE_SECONDS)
+            out, err = process.communicate(timeout=PROBE_SECONDS)
         except subprocess.TimeoutExpired:
-            with contextlib.suppress(OSError):
-                os.killpg(process.pid, signal.SIGKILL)
+            kill_group(process.pid)  # Its group, while it still leads it.
             process.communicate()
-            return None
-        return buckets(out)
+            return None, ""
+        found = buckets(out)
+        return found, "" if found is not None else f"{err or ''}\n{out or ''}"
     finally:
         scratch.__exit__(None, None, None)
 
 
+def hold_out(state_dir, name, words, environ=None, now=None, run="") -> bool:
+    """``unusable`` for the account ``name`` of agy-accounts.json (``environ``'s), from a run of its own outside a turn:
+    its /usage, a background question, ``agy models``. False with the accounts off or ``name`` not listed."""
+    try:
+        listed = load(environ)
+    except ValueError:
+        return False
+    account = next((a for a in listed if a.name == name), None)
+    if account is None:
+        return False
+    real = Path((os.environ if environ is None else environ).get("HOME") or Path.home())
+    return unusable(Records(state_dir), listed, account, words, time.time() if now is None else now, real, run)
+
+
+def unusable(records, accounts, account, words, now, real=None, run="", but="") -> bool:
+    """What a run of ``account``'s own does when agy said the account cannot be used (``words``: a login gone, or its
+    region or eligibility refused): the account held out (``login_row``) and noted ``unknown`` (its last read is from
+    before: back in turn, it is neither shown as it read then nor taken first until /usage answers again), and each group
+    it is the active one of (but ``but``, which a turn moves itself after reading the others) goes on in the one ``pick``
+    gives, from the state alone (no other account asked). Whether it was noted; False when the state cannot be written
+    (logged)."""
+    row = login_row(account, words, now, real)
+    code = row.get("reason") or "login"
+    why = f"{account.name}当前地区或账号资格不可用" if row.get("reason") else f"{account.name}的登录用不了了，要重新登录"
+    moved = []
+
+    def update(state):
+        state["login"][account.name] = row
+        state["unknown"][account.name] = now
+        if only_of(state, accounts) is not None:
+            return
+        for group in groups_of(state):
+            if group == but or active_of(state, group) != account.name:
+                continue
+            nxt = pick(state, accounts, group, now, real)
+            if nxt.name != account.name:
+                state["active"][group] = nxt.name
+                state["switched"][group] = {"at": now, "from": account.name, "to": nxt.name, "why": why}
+                moved.append((group, nxt.name))
+    try:
+        records.change(update)
+    except (OSError, ValueError) as exc:
+        records.log(f"hold-error run={run} account={account.name} code={code} {type(exc).__name__}")
+        return False
+    records.log(f"hold run={run} account={account.name} code={code}")
+    for group, target in moved:
+        records.log(f"switch run={run} from={account.name} to={target} code={code} group={group}")
+    return True
+
+
 def read_usage(records, command, account, real, environ, run="") -> dict | None:
+    """/usage of ``account`` (``buckets``), kept in the state as its last read; None when it said nothing (then it
+    is ``unknown``, never taken for signed out), or when agy refused the account's region or eligibility
+    (ELIGIBILITY_WORDS: held out then, ``hold_out``)."""
     cwd = records.folder / "probe"
     ensure_private_dir(cwd)
     started = time.monotonic()
-    found = probe(command, real if account.home is None else account.home, cwd, environ)
+    found, said = probe(command, real if account.home is None else account.home, cwd, environ)
     now = time.time()
+    refused = found is None and bool(ELIGIBILITY_WORDS.search(said))
     left = ",".join("%s:%.3f" % (key, tightest(group)["left"]) for key, group in (found or {}).items())
     records.log(f"probe run={run} account={account.name} ok={int(found is not None)} "
-                f"ms={round((time.monotonic() - started) * 1000)} left={left}")
+                f"ms={round((time.monotonic() - started) * 1000)} left={left}" + (" code=eligibility" if refused else ""))
+    if refused:
+        hold_out(records.folder.parent, account.name, said, environ, now, run)
+        return None
 
     def keep(state):
         if found is None:
@@ -1028,7 +707,7 @@ def read_usage(records, command, account, real, environ, run="") -> dict | None:
         state["usage"][account.name] = {"at": now, "groups": found}
         login = state["login"].get(account.name)
         if isinstance(login, dict) or isinstance(login, (int, float)):
-            state["login"].pop(account.name, None)
+            state["login"].pop(account.name, None)  # /usage answered: its login works.
         for key, group in found.items():
             low = tightest(group)
             if low["left"] <= SPENT:
@@ -1036,30 +715,55 @@ def read_usage(records, command, account, real, environ, run="") -> dict | None:
                 state["spent"].setdefault(account.name, {})[key] = max(
                     until, (state["spent"].get(account.name) or {}).get(key, 0))
             elif (state["spent"].get(account.name) or {}).get(key, 0) > now:
-                state["spent"][account.name].pop(key, None)
+                state["spent"][account.name].pop(key, None)  # Back before its time (more quota, a reset).
     records.change(keep)
     return found
 
 
 class Turn:
-    """One turn's accounts: the one it starts on (``first``), ``__call__`` (switch), and ``settle``."""
+    """One turn's accounts: the one it runs on (``first``: its conversation's, else ``pick``'s), the next one when
+    its own runs out (``__call__``, the core's switch: noted, never gone on in) and its result then (``settle``)."""
 
-    def __init__(self, ctx, env, accounts, stack, records, run_id=""):
+    def __init__(self, ctx, env, accounts, stack, records, run_id="", session_id=""):
         self.ctx, self.env, self.accounts, self.stack, self.records = ctx, env, accounts, stack, records
         self.real = Path(env.get("HOME") or Path.home())
         self.group = group_of(ctx.state_dir, ctx.model)
         self.run = str(run_id or "")
+        self.session = str(session_id or "")  # The conversation the turn resumes; '' a new one.
         self.current = None
-        self.exhausted = None
+        self.exhausted = None  # {"group", "back", "count", "only", "head", "refused"} once none was left.
+        self.relayed = None  # {"group", "to", "words"} once the next account took over, for the next turn.
 
     def first(self) -> dict:
         now = time.time()
         state = self.records.read()
         self.group = str((state.get("groups") or {}).get(self.ctx.model or "") or self.group)
-        self.current = pick(state, self.accounts, self.group, now, self.real)
-        if active_of(state, self.group) != self.current.name and only_of(state, self.accounts) is None:
-            self.records.change(lambda s: s["active"].__setitem__(self.group, self.current.name))
-        self.records.log(f"turn run={self.run[:8]} account={self.current.name} group={self.group}")
+        owner = self.records.owner(self.session) if self.session else ""
+        mine = next((a for a in self.accounts if a.name == owner), None)
+        if mine is not None:
+            # The conversation goes on only where it began (app/turns/sessions.py ``relay`` started a new one before,
+            # when that account was held out): the group's active account is left as it is.
+            self.current = mine
+        else:
+            self.current = pick(state, self.accounts, self.group, now, self.real)
+            was = next((a for a in self.accounts if a.name == active_of(state, self.group)), None)
+            if was != self.current and only_of(state, self.accounts) is None:
+                # The active one gave way though not held out (its /usage said nothing lately): said on the page, as a
+                # failure's switch is.
+                gave_way = (was is not None and not held(state, was, self.group, now, self.real)
+                            and recent_unknown(state, was.name, now))
+
+                def note(s):
+                    s["active"][self.group] = self.current.name
+                    if gave_way:
+                        s["switched"][self.group] = {"at": now, "from": was.name, "to": self.current.name,
+                                                     "why": f"{was.name}最近查不到 /usage"}
+                self.records.change(note)
+                if gave_way:
+                    self.records.log(f"switch run={self.run[:8]} from={was.name} to={self.current.name} code=unknown "
+                                     f"group={self.group}")
+        self.records.log(f"turn run={self.run[:8]} account={self.current.name} group={self.group}"
+                         + (" own=conversation" if mine is not None else ""))
         self.records.turn({"at": round(now), "run": self.run, "account": self.current.name, "group": self.group,
                            "model": str(self.ctx.model or "")})
         return self.env_of(self.current)
@@ -1077,20 +781,27 @@ class Turn:
         return None if found is None else {key: tightest(group) for key, group in found.items()}
 
     def __call__(self, failure):
+        """The core's ``switch``: always None, the turn goes on in no other account (its conversation is this one's).
+        A failure that is the account's own makes the next account the group's active one, for ``settle``."""
         try:
             return self._switch(failure if isinstance(failure, dict) else {})
-        except Exception as exc:
+        except Exception as exc:  # Fail-open: the turn fails as it would have.
             self.records.log(f"switch-error run={self.run[:8]} {type(exc).__name__}: {str(exc)[:200]}")
             return None
 
     switch = __call__
 
     def _spent(self, failure, now):
+        """Whether the current account's failure is its own (its quota spent, its login gone), noted in the state; the
+        head of the 执行过程 line, or None (a passing limit with quota left: the core's retry takes it)."""
         current, code = self.current, str(failure.get("code") or "")
         if code == "authentication_error":
-            mark = login_mark(current, self.real)
-            self.records.change(lambda s: s["login"].__setitem__(current.name, {"at": now, "mark": mark}))
-            return f"{current.name}的登录用不了了，要重新登录"
+            # Every group it is the active one of moves off it now (this one by ``_next``, after reading the others):
+            # left there, a group's next conversation would go on failing on it.
+            said = "\n".join([str(failure.get("error") or ""), *(str(x) for x in (failure.get("stderr") or ()))])
+            unusable(self.records, self.accounts, current, said, now, self.real, self.run[:8], self.group)
+            refused = ELIGIBILITY_WORDS.search(said)
+            return f"{current.name}当前地区或账号资格不可用" if refused else f"{current.name}的登录用不了了，要重新登录"
         usage, words = self.usage(current), str(failure.get("error") or "")
         if usage is not None:
             self.group = group_of(self.ctx.state_dir, self.ctx.model, usage)
@@ -1107,7 +818,7 @@ class Turn:
             self.records.log(f"stay run={self.run[:8]} account={current.name} code={code} group={self.group} why={why}")
             return None
         back = group.get("reset", 0) if by_usage else (now + reset_in(words) if reset_in(words) else
-                                                       group.get("reset", 0))
+                                                      group.get("reset", 0))
         until = back if back > now else now + UNKNOWN_HOLD
         self.records.change(lambda s: s["spent"].setdefault(current.name, {}).__setitem__(
             self.group, max(until, (s["spent"].get(current.name) or {}).get(self.group, 0))))
@@ -1123,11 +834,13 @@ class Turn:
             only = only_of(state, self.accounts)
             moved = next((a for a in self.accounts if a.name == active_of(state, self.group)), None)
             if (only is None and moved is not None and moved != current and not held(state, moved, self.group, now,
-                                                                                     self.real)
+                                                                                    self.real)
                     and held(state, current, self.group, now, self.real)):
+                # Another topic found this account out and picked the next one meanwhile: that one, nothing asked.
                 return self._go(moved, self.why_held(state, now), code, now, "followed")
             known = (code != "authentication_error"
                      and (state.get("spent", {}).get(current.name) or {}).get(self.group, 0) > now)
+            # Already held spent (another topic's turn on it found it out): its /usage is not asked again.
             if known:
                 self.records.log(f"known run={self.run[:8]} account={current.name} code={code} group={self.group}")
             head = self.why_held(state, now) if known else self._spent(failure, now)
@@ -1142,8 +855,13 @@ class Turn:
             return self._go(candidate, head, code, now, "switch", said)
 
     def _next(self, now):
+        """``(account, words)`` the turn goes on in, or None when none is left: of the others not held out (in turn after
+        the current one; by order, from the list's first), each /usage read now, all at once (a read less than
+        FRESH_READ ago stands), the one ``rank`` puts first; one whose /usage says nothing after all of them (not taken
+        for signed out: agy's own answer will say), with no words."""
         state = self.records.read()
-        order = self.accounts.index(self.current) if self.current in self.accounts else -1
+        by_order = ordered(self.accounts)
+        order = self.accounts.index(self.current) if self.current in self.accounts and not by_order else -1
         others = [a for a in self.accounts[order + 1:] + self.accounts[:max(order, 0)]
                   if a != self.current and not held(state, a, self.group, now, self.real)]
         asked = [a for a in others
@@ -1153,26 +871,25 @@ class Turn:
             with ThreadPoolExecutor(max_workers=min(PROBE_PARALLEL, len(asked)), thread_name_prefix="agy-usage") as pool:
                 silent = {a.name for a, found in zip(asked, pool.map(self.usage, asked)) if found is None}
         state = self.records.read()
-        free = [a for a in others if not held(state, a, self.group, now, self.real)]
+        free = [a for a in others if not held(state, a, self.group, now, self.real)]  # read_usage held the spent ones.
         if not free:
             return None
-        ranks = {a.name: (a.name in silent, *rank(state, a, self.group, now)) for a in free}
+        ranks = {a.name: (a.name in silent, *rank(state, a, self.group, now,
+                                                  self.accounts.index(a) if by_order else None)) for a in free}
         best = min(free, key=lambda a: ranks[a.name])
-        self.records.log(f"rank run={self.run[:8]} group={self.group} to={best.name} " + " ".join(
+        self.records.log(f"rank run={self.run[:8]} group={self.group}{' rule=order' if by_order else ''} "
+                         f"to={best.name} " + " ".join(
             f"{name}:" + ("silent" if quiet else f"{tier}/{'never' if reset == NEVER else round(reset)}")
             for name, (quiet, tier, reset) in ranks.items()))
         return best, "" if best.name in silent else standing_words(state, best, self.group, now)
 
     def why_held(self, state, now) -> str:
-        name, until = self.current.name, (state.get("spent", {}).get(self.current.name) or {}).get(self.group, 0)
-        if until > now:
-            return f"{name}的 {label_of(self.group)} 额度用完了（{when(until, now)} 恢复）"
-        if name in (state.get("paused") or {}):
-            return f"{name}暂停了"
-        return f"{name}的登录用不了了，要重新登录"
+        """Why the current account is held out of the group, as the 执行过程 line says it."""
+        return held_words(state, self.current, self.group, now, self.real)
 
     def _go(self, candidate, head, code, now, why, said=""):
-        env = self.env_of(candidate)
+        """``candidate`` the group's active account, for the turn after this one (``settle``); None for the core: this
+        turn's conversation is the current account's and goes on in no other."""
         current = self.current
 
         def note(state):
@@ -1181,31 +898,48 @@ class Turn:
         self.records.change(note)
         self.records.log(f"{why} run={self.run[:8]} from={current.name} to={candidate.name} code={code} "
                          f"group={self.group}")
-        self.records.turn({"at": round(now), "run": self.run, "account": candidate.name, "group": self.group,
-                           "model": str(self.ctx.model or ""), "from": current.name})
-        self.current = candidate
-        return env, f"{head}，换{candidate.name}接着做{said}"
+        self.relayed = {"group": self.group, "to": candidate.name, "words": f"{head}，换{candidate.name}开新会话接着做{said}"}
+        return None
 
     def _none_left(self, code, now, head):
         state = self.records.read()
         only = only_of(state, self.accounts)
         back = back_at(state, self.accounts, self.group, now, self.real)
         self.exhausted = {"group": self.group, "back": back, "count": len(self.accounts),
-                          "only": only.name if only else "", "head": head}
+                          "only": only.name if only else "", "head": head,
+                          "refused": any(ineligible_until(state, a, now, self.real) for a in self.accounts)}
+        # New turns of the group are refused until it is back or HOLD_RECHECK passes (``refusal``).
         self.records.change(lambda s: s[EXHAUSTED].__setitem__(self.group, {"at": now, "back": back}))
         self.records.log(f"stay run={self.run[:8]} account={self.current.name} code={code} group={self.group} "
                          f"why={'only' if only else 'none-left'}")
         return None
 
     def settle(self, result):
+        """``result`` (the turn's RunResult), its conversation noted as the account's (``Records.bind``), as 额度用完
+        when the turn failed with its account out: with the next account taking over, a reset RELAY_AFTER off (the
+        core's retry starts the turn again there, a new conversation); with none left, when the first comes back
+        (``limit.reset_at``) and in whose words. Any other result as it is."""
+        try:
+            self.records.bind(getattr(result, "session_id", None) or self.session,
+                              self.current.name if self.current is not None else "")
+        except Exception as exc:  # Fail-open: an unnoted conversation goes on where the next turn starts.
+            self.records.log(f"bind-error run={self.run[:8]} {type(exc).__name__}")
         found, outcome = self.exhausted, getattr(result, "outcome", None)
-        if (found is None or outcome is None or outcome.status != "failed"
+        if (outcome is None or outcome.status != "failed"
                 or outcome.error_code not in ("quota_exhausted", "rate_limited", "authentication_error")):
             return result
         import dataclasses
 
+        if self.relayed is not None:
+            detail = self.relayed["words"]
+            changed = dataclasses.replace(outcome, error_code="quota_exhausted")
+            limit = {**(result.limit or {}), "reset_at": time.time() + RELAY_AFTER, "group": self.relayed["group"]}
+            return dataclasses.replace(result, text=changed.summary(detail), outcome=changed, failure_detail=detail,
+                                       limit=limit)
+        if found is None:
+            return result
         back = found["back"]
-        detail = exhausted_words(found["group"], back, found["count"], found["only"])
+        detail = exhausted_words(found["group"], back, found["count"], found["only"], refused=found["refused"])
         code = "quota_exhausted" if back or outcome.error_code != "authentication_error" else "authentication_error"
         changed = dataclasses.replace(outcome, error_code=code)
         limit = {**(result.limit or {}), "reset_at": back, "group": found["group"]} if back else result.limit
@@ -1214,7 +948,12 @@ class Turn:
 
 
 def refusal(state_dir, model, environ=None, now=None) -> dict | None:
-    """With the accounts on, ``{"reset_at", "group", "detail"}`` when a new turn on ``model`` would only fail."""
+    """With the accounts on, ``{"reset_at", "group", "detail"}`` when a new turn on ``model`` would only fail: a turn of
+    its group found no account left less than HOLD_RECHECK ago, and every account (只用这个号's alone, when it names
+    one) is still held out of the group, the first back by itself at ``reset_at``. None otherwise: an account free
+    again (its reset passed, it signed in again, a 刷新 found quota), none that comes back by itself (the turn starts and
+    says why), or HOLD_RECHECK passed (one turn starts again to look; failing, it marks the group again), and on any
+    doubt."""
     now = time.time() if now is None else now
     try:
         accounts = load(environ)
@@ -1240,12 +979,46 @@ def refusal(state_dir, model, environ=None, now=None) -> dict | None:
         return None
     Records(state_dir).log(f"refuse model={model or ''} group={group} back={round(back)}")
     return {"reset_at": back, "group": group,
-            "detail": exhausted_words(group, back, len(accounts), only.name if only else "", now)}
+            "detail": exhausted_words(group, back, len(accounts), only.name if only else "", now,
+                                      any(ineligible_until(state, a, now, real) for a in accounts))}
+
+
+def session_refusal(state_dir, session_id, model, environ=None, now=None) -> str:
+    """Why the conversation ``session_id`` may not go on in a turn on ``model`` now, in words for the handoff: the
+    account it began on is held out of the model's group (spent, signed out, paused), no longer listed, or not the one
+    只用这个号 names. '' when it may go on, for a conversation no account is known to have (one from before: the turn's
+    account takes it, ``Turn.settle``), with the accounts off, and on any doubt."""
+    if not session_id:
+        return ""
+    now = time.time() if now is None else now
+    try:
+        accounts = load(environ)
+    except ValueError:
+        return ""
+    if not accounts:
+        return ""
+    records = Records(state_dir)
+    name = records.owner(session_id)
+    if not name:
+        return ""
+    account = next((a for a in accounts if a.name == name), None)
+    if account is None:
+        return f"原会话在{name}上，它已不在账号列表里"
+    state = records.read()
+    only = only_of(state, accounts)
+    if only is not None and only != account:
+        return f"原会话在{name}上，现在只用{only.name}"
+    group = str((state.get("groups") or {}).get(model or "") or group_of(state_dir, model))
+    real = Path((os.environ if environ is None else environ).get("HOME") or Path.home())
+    if held(state, account, group, now, real):
+        return f"原会话在{name}上，{held_words(state, account, group, now, real)}"
+    return ""
 
 
 @contextlib.contextmanager
-def turn(ctx, env, *, run_id=""):
-    """``(env, switch)`` of one turn on this machine; ``(env, None)`` when it is off."""
+def turn(ctx, env, *, run_id="", session_id=""):
+    """``(env, switch)`` of one turn on this machine (backends/agy/bridge.py), resuming the conversation ``session_id``
+    ('' a new one); ``(env, None)`` when it is off."""
     records = Records(ctx.state_dir)
     try:
         accounts = load()
@@ -1256,16 +1029,18 @@ def turn(ctx, env, *, run_id=""):
         yield env, None
         return
     with contextlib.ExitStack() as stack:
-        session = Turn(ctx, env, accounts, stack, records, run_id)
+        session = Turn(ctx, env, accounts, stack, records, run_id, session_id)
         try:
             found = session.first(), session
-        except Exception as exc:
+        except Exception as exc:  # Fail-open: the turn runs as it would have.
             records.log(f"first-error run={session.run[:8]} {type(exc).__name__}: {str(exc)[:200]}")
             found = env, None
         yield found
 
 
 def recheck(state_dir, command, environ, name) -> bool:
+    """重新检查 one account: /usage asked once; when it answers, the account is signed in again (back in turn). Whether
+    it answered."""
     accounts = load(environ)
     account = next((a for a in accounts if a.name == name), None)
     if account is None:
@@ -1275,6 +1050,8 @@ def recheck(state_dir, command, environ, name) -> bool:
 
 
 def probe_accounts(state_dir, command, environ, *, which="active", fresh=0, now=None) -> list:
+    """Read /usage of the active accounts (one a group; ``which`` "all": every account), but not of one read less
+    than ``fresh`` seconds ago; the names read. For the page's 刷新 and 查全部账号 alone, never on a timer."""
     accounts = load(environ)
     if not accounts:
         return []
@@ -1286,12 +1063,17 @@ def probe_accounts(state_dir, command, environ, *, which="active", fresh=0, now=
     asked = [account for account in accounts if account.name in names
              and now - float(((state.get("usage") or {}).get(account.name) or {}).get("at") or 0) >= fresh
              and not (account.home and not signed_in(account.home))]
+    # Every account's /usage at once (each its own HOME and process, the state written under its lock, records.change): the
+    # page's 刷新 waits for the slowest, not for their sum. The same accounts are asked as one after the other; none more.
     with ThreadPoolExecutor(max_workers=max(1, min(PROBE_PARALLEL, len(asked))), thread_name_prefix="agy-usage") as pool:
         list(pool.map(lambda account: read_usage(records, command, account, real, environ), asked))
     return [account.name for account in asked]
 
 
 def login_email(home) -> str:
+    """The Google e-mail the account whose HOME is ``home`` signed in with: the last ``OAuth: authenticated successfully as
+    <e-mail>`` line of its ``.gemini/antigravity-cli/cli.log`` (the end of it); '' when there is none or it does not look
+    like an e-mail. Reads that log alone, never the token file (TOKEN)."""
     try:
         with open(Path(home) / GEMINI / CLI / "cli.log", "rb") as log:
             size = os.fstat(log.fileno()).st_size
@@ -1305,6 +1087,8 @@ def login_email(home) -> str:
 
 
 def logins(records, state, accounts, real) -> dict:
+    """{account name: e-mail} of the accounts whose log says it; one it does not say keeps the e-mail seen last (kept in the
+    state's ``logins``, written only when one changed)."""
     kept, found, changed = dict(state.get("logins") or {}), {}, {}
     for account in accounts:
         email = login_email(real if account.home is None else account.home)
@@ -1318,6 +1102,8 @@ def logins(records, state, accounts, real) -> dict:
 
 
 def recent_use(state_dir, now, days=RECENT_DAYS) -> dict:
+    """{group: {account names}} of the turns of the last ``days`` days (``turns.jsonl`` and the older file; a row that does
+    not read is skipped)."""
     found, folder = {}, Path(state_dir) / FOLDER
     for name in ("turns.jsonl.1", "turns.jsonl"):
         try:
@@ -1335,26 +1121,36 @@ def recent_use(state_dir, now, days=RECENT_DAYS) -> dict:
 
 
 def alias_of(account, number) -> str:
+    """The account's name as the page shows it: an e-mail or a path in it is no name (core/quota.py scrub)."""
     alias = quota.scrub(account.name, quota.ALIAS_CHARS)
     return alias if alias and alias != quota.CUT else f"号 {number}"
 
 
 def snapshot(state, accounts, group, now, real=None, emails=None) -> dict:
+    """The snapshot of ``group`` (core/quota.py's format) made from ``state`` alone, and ``emails`` ({account name: the
+    e-mail it signed in with}, ``logins``) for each account's ``login``. An account held out for its region or eligibility
+    is ``cooling`` until it is asked again, not one to sign in again (a sign-in changes nothing of a region), the
+    snapshot's ``warning`` saying why; one whose latest /usage said nothing after its last read is ``unknown``, its
+    windows that read's."""
     only = only_of(state, accounts)
     active = only.name if only else active_of(state, group) or accounts[0].name
-    rows = []
+    rows, refused = [], []
     for number, account in enumerate(accounts, 1):
         spent_until = (state.get("spent", {}).get(account.name) or {}).get(group, 0)
+        recheck = ineligible_until(state, account, now, real)
         if account.name in (state.get("paused") or {}):
             row = {"state": quota.PAUSED}
+        elif recheck:
+            row = {"state": quota.COOLING, "available_at": recheck}
+            refused.append(f"{alias_of(account, number)}当前地区或账号资格不可用（{when(recheck, now)} 再查）")
         elif signed_out(state, account, now, real):
             row = {"state": quota.LOGIN}
         elif spent_until > now:
             row = {"state": quota.SPENT, "available_at": spent_until}
         else:
             read = ((state.get("usage") or {}).get(account.name) or {})
-            unknown = (state.get("unknown") or {}).get(account.name, 0) > float(read.get("at") or 0)
-            row = {"state": quota.UNKNOWN if unknown and not read else quota.OK}
+            unknown = float((state.get("unknown") or {}).get(account.name) or 0) > float(read.get("at") or 0)
+            row = {"state": quota.UNKNOWN if unknown else quota.OK}
         read = (state.get("usage") or {}).get(account.name) or {}
         windows = []
         for bucket in ((read.get("groups") or {}).get(group) or {}).get("buckets") or ():
@@ -1368,12 +1164,14 @@ def snapshot(state, accounts, group, now, real=None, emails=None) -> dict:
         rows.append({"alias": alias_of(account, number), **row, "windows": windows,
                      **({"active": True} if account.name == active else {}),
                      **({"login": emails[account.name]} if (emails or {}).get(account.name) else {})})
-    data = {"schema": quota.SCHEMA, "title": f"Antigravity · {label_of(group, state)}", "collected_at": now,
-            "ttl": SNAPSHOT_TTL, "accounts": rows}
+    data = {"schema": quota.SCHEMA, "title": f"Antigravity · {label_of(group, state)}", "collected_at": now, "ttl": SNAPSHOT_TTL,
+            "accounts": rows, **({"warning": "；".join(refused)} if refused else {})}
     return quota.parse(data)
 
 
 def snapshots(state_dir, environ=None, now=None) -> list:
+    """Write the agy snapshots (one a group, sources ``agy.<group>``) from the accounts' state; the source ids written.
+    Off, every agy snapshot is removed."""
     store = quota.Store(state_dir)
     try:
         accounts = load(environ)
@@ -1396,12 +1194,8 @@ def snapshots(state_dir, environ=None, now=None) -> list:
                  "to": quota.scrub(moved.get("to"), quota.ALIAS_CHARS),
                  "why": quota.scrub(moved.get("why"), 80)} if moved.get("at") else None)
         recent = [alias_of(account, number) for number, account in enumerate(accounts, 1)
-                  if account.name in used.get(group, ())]
-        store.saved(source, "agy", snapshot(state, accounts, group, now, real, emails),
-                    title=f"Antigravity · {label_of(group, state)}", now=now, group=group, switched=last, recent=recent)
+                  if account.name in used.get(group, ())]  # Who ran a turn in this group lately (the page draws only those).
+        store.saved(source, "agy", snapshot(state, accounts, group, now, real, emails), title=f"Antigravity · {label_of(group, state)}",
+                    now=now, group=group, switched=last, recent=recent)
         written.append(source)
     return written
-
-
-if __name__ == "__main__":
-    sys.exit(main())

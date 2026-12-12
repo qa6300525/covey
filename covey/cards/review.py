@@ -7,18 +7,19 @@ import json
 import re
 from typing import Any
 
-from covey.cards.elements import card, md
-from covey.cards.ui import BODY_PADDING, BODY_SPACING, banded, labelled, role_of, speaker_row, split_ask
-from covey.core import turn_words
-from covey.core.text import redact
+from covey.cards.elements import CARD_NODES, card, element_count, json_size, md
+from covey.cards.ui import BODY_PADDING, BODY_SPACING, alongside_line, banded, labelled, role_of, speaker_row, split_ask
+from covey.core import card_limits, rich_md, turn_words
+from covey.core.by_line import SENDER_HEAD
+from covey.core.text import compact_card_tokens, local_links, redact, unlinked_file_names
 
-STREAM_PROGRESS_STATUS_MAX_CHARS = 22000
+STREAM_PROGRESS_STATUS_MAX_CHARS = card_limits.STREAM_PROGRESS_STATUS_MAX_CHARS
 
 
 def plain_markdown(value: Any) -> str:
-    """Markdown as the words it shows: no code fences, heading, quote or list marks at line starts,
-    bold, inline-code backticks or link syntax; secrets redacted as in the process record."""
-    text = redact(value).replace("\r\n", "\n")
+    """Markdown as the words it shows: no 富文本块 marks (core/rich_md.py plain), code fences, heading, quote or list
+    marks at line starts, bold, inline-code backticks or link syntax; secrets redacted as in the process record."""
+    text = rich_md.plain(redact(value).replace("\r\n", "\n"))
     text = re.sub(r"(?m)^[ \t]*(?:```+|~~~+)[^\n]*$", " ", text)
     text = re.sub(r"(?m)^[ \t]*(?:#{1,6}[ \t]+|>[ \t]?|[-*+][ \t]+|\d{1,3}[.)][ \t]+)+", "", text)
     text = re.sub(r"!?\[([^\]\n]*)\]\([^)\n]*\)", r"\1", text)
@@ -45,7 +46,7 @@ def answer_lead(value: Any, limit: int = LEAD_CHARS) -> str:
     whole when it is a heading (or bold alone), else up to its first sentence end; trailing
     punctuation dropped. "" when there is none (only code, tables or nothing)."""
     fence = ""
-    for raw in str(value or "").replace("\r\n", "\n").split("\n"):
+    for raw in rich_md.plain(str(value or "").replace("\r\n", "\n")).split("\n"):
         line = raw.strip()
         marker = re.match(r"```+|~~~+", line)
         if fence:
@@ -71,8 +72,6 @@ def answer_lead(value: Any, limit: int = LEAD_CHARS) -> str:
 
 
 LEAD_ENDS = "。.!！?？:：;；,，、 "
-GENERIC_LABEL = re.compile(r"^(?:%s)[:：]\s*" % "|".join(sorted(map(re.escape, GENERIC_HEADINGS), key=len, reverse=True)),
-                           re.IGNORECASE)
 
 
 # 露一截 (cards/ui.py peek): how much of a long text's opening stays in view.
@@ -90,7 +89,6 @@ _BOLD_LINE = re.compile(r"\*\*[^*].*\*\*[:：]?")
 _ATOM = re.compile(r"`[^`\n]*`|\*\*[^*\n](?:.*?[^*\n])?\*\*|!?\[[^\]\n]*\]\([^)\n]*\)|<(\w+)\b[^>\n]*>.*?</\1>|<[^>\n]+>")
 _ENDS, _PAUSES = "。！？!?；;", "，、：,:"
 _ORDERED = re.compile(r" {0,3}(\d{1,9})[.)]\s")
-_BLOCK_START = re.compile(r" {0,3}(?:[-*+]\s|\d{1,9}[.)]\s|>|#{1,6}\s)")
 
 
 def _width(text) -> int:
@@ -230,12 +228,18 @@ def recent_user_questions(rows: list[dict[str, Any]], current_text: str, limit: 
 
 
 def render_history(rows: list[dict[str, Any]]) -> str:
+    """The last 12 turns of ``rows`` as "role: words". A group message's row with its ``speaker`` (app/turns/runs.py
+    named_rows: who said it, as the Bridge names him now) is "张三（群成员）: words", its own 发送者 line taken off, so a
+    topic several people take turns in keeps who said what."""
     rendered = []
     for row in rows:
         role = row.get("role", "user")
         content = str(row.get("content", "")).strip()
+        speaker = str(row.get("speaker") or "")
+        if speaker and content.startswith(SENDER_HEAD):
+            content = content.partition("\n")[2].strip()
         if content:
-            rendered.append(f"{role}: {content}")
+            rendered.append(f"{speaker or role}: {content}")
     return "\n".join(rendered[-12:])
 
 
@@ -251,11 +255,11 @@ def render_stream_status(
     *,
     queue_depth: int = 0,
 ) -> str:
-    lines = [f"📌 阶段：{status}"]
+    lines = [f"阶段：{status}"]
     if queue_depth:
         lines.append(f"队列剩余：约 {queue_depth} 个任务")
     if events:
-        lines.extend(["", "📡 执行进度：", *render_stream_progress_lines(events, max_chars=STREAM_PROGRESS_STATUS_MAX_CHARS)])
+        lines.extend(["", "执行进度：", *render_stream_progress_lines(events, max_chars=STREAM_PROGRESS_STATUS_MAX_CHARS)])
     return render_stream_card_content("执行进度", lines)
 
 
@@ -300,7 +304,7 @@ ANSWER = "答案"  # The title of an answer on the card its run streamed it on.
 
 
 def stopped_sentence(job_id: Any) -> str:
-    """How a stopped run's result text starts (app/worker.py)."""
+    """How a stopped run's result text starts (app/turns/worker.py)."""
     return f"任务 #{job_id} 已停止。"
 
 
@@ -311,6 +315,9 @@ def render_stream_final(job: Any, final_text: str, *, status: str = "done", answ
     on a slim card (``bare``, the butler's): the answer is the card, its status line under it says 有结果."""
     title = {"failed": "停住了", "cancelled": "已停止", "waiting_user": "等你"}.get(
         status, "有结果" if answer_elsewhere else ANSWER)
+    # One markdown element: its 富文本块 in words (core/rich_md.py), its file names not taken for addresses (core/text.py
+    # unlinked_file_names).
+    final_text = rich_md.card_markdown(unlinked_file_names(final_text))
     if bare and title == ANSWER:
         return final_text
     if outcome_shown and title != ANSWER:
@@ -323,8 +330,17 @@ def render_stream_final(job: Any, final_text: str, *, status: str = "done", answ
 outcome_line = turn_words.outcome_line  # The task card's status line once its run ended.
 
 
-# A card message's request is at most 30 KB, with its content escaped once more: room for that.
-ANSWER_CARD_BYTES = 25_000
+# A card message is bounded by its once-serialized JSON (core/card_limits.py CARD_BYTES = 30 KB; live IM probe confirmed
+# Feishu does not count the double-escaped request string against 30 KB). SENT_BYTES stays for older imports only.
+ANSWER_CARD_BYTES = card_limits.ANSWER_CARD_BYTES
+SENT_BYTES = card_limits.TARGET_BYTES
+PAGE_NODES = CARD_NODES - 10  # Tagged nodes a card may have, a few kept free (CardKit refuses one over 200: 300305).
+
+
+def one_card(built) -> bool:
+    """Whether one card message can carry ``built``: ANSWER_CARD_BYTES of once-serialized JSON and PAGE_NODES tagged nodes
+    (cards/pages.py fits, which adds CardKit's rendered size for a card it creates)."""
+    return isinstance(built, dict) and json_size(built) <= ANSWER_CARD_BYTES and element_count(built) <= PAGE_NODES
 
 
 def answer_summary(label: str, status: str, lead: str) -> str:
@@ -334,9 +350,9 @@ def answer_summary(label: str, status: str, lead: str) -> str:
 
 
 def bare_answer_summary(status: str, lead: str) -> str:
-    """The chat-list preview of the answer card of a butler turn that sent no card (app/worker.py
+    """The chat-list preview of the answer card of a butler turn that sent no card (app/turns/worker.py
     TurnDelivery.bare): no task number, which the owner never saw; "已答：" and the
-    reply's lead as its card's status line would say it (app/butler_reply.py outcome_words), another outcome's word
+    reply's lead as its card's status line would say it (app/butler/butler_reply.py outcome_words), another outcome's word
     before the lead; without a lead, the outcome's word."""
     words = outcome_line(status)
     if not lead:
@@ -395,12 +411,16 @@ def bold_minor_headings(text: str) -> str:
 
 
 _FENCE = re.compile(r" {0,3}(`{3,}|~{3,})([^`]*)")
+# Blocks a single line of which means more than its code: a metric, a figure or a ui block (core/rich_md.py) and a one-line diff.
 KEEP_FENCED = ("metrics", "figure", "ui", "diff", "patch")
 ONE_LINE_INLINE_CHARS = 60  # Longer multi-word commands stay fenced instead of turning into multi-line inline blobs.
 _HEADING_START = re.compile(r" {0,3}#{1,6}[ \t]+\S")
+_CN_SECTION = re.compile(r" {0,3}[一二三四五六七八九十]+、\S")
 _TABLE_LINE = re.compile(r" {0,3}\|.*\|[ \t]*$")
 _LIST_START = re.compile(r"(?:[-*+]|\d{1,9}[.)])[ \t]+\S")
+_ANY_LIST_LINE = re.compile(r"[ \t]*(?:[-*+]|\d{1,9}[.)])[ \t]+\S")
 _NON_PROSE = re.compile(r" {0,3}(?:[-*+][ \t]+|\d{1,9}[.)][ \t]+|>|#{1,6}[ \t]+|\||</?(?:details|summary)\b|[-*_]{3,}[ \t]*$)")
+_CARD_IMAGE = re.compile(r"!\[[^\]]*\]\(([^)\t\n\f\r ]+)\)")
 
 
 def inline_one_line_code(text: str) -> str:
@@ -426,8 +446,8 @@ def inline_one_line_code(text: str) -> str:
 
 
 def tidy_card_markdown(text: str) -> str:
-    """Ensure clean spacing around tables, section headings and prose-to-list breaks on cards and collapse excess
-    blank lines, leaving the reply's content and fenced code blocks untouched."""
+    """Ensure clean spacing around tables, section headings and prose-to-list breaks on cards, collapse excess blank
+    lines and drop non-``img_`` local image tags, leaving fenced code blocks untouched."""
     lines, out, fence, blanks = text.split("\n"), [], "", 0
     for line in lines:
         marker = re.match(r" {0,3}(```+|~~~+)", line)
@@ -441,6 +461,8 @@ def tidy_card_markdown(text: str) -> str:
             blanks = 0
             out.append(line)
             continue
+        if "![" in line:
+            line = _CARD_IMAGE.sub(lambda m: m.group(0) if m.group(1).startswith("img_") else "", line)
         if not line.strip():
             if out and blanks == 0:
                 out.append("")
@@ -453,7 +475,10 @@ def tidy_card_markdown(text: str) -> str:
                 (_TABLE_LINE.match(line) and not _TABLE_LINE.match(prev))
                 or (_TABLE_LINE.match(prev) and not _TABLE_LINE.match(line))
                 or (_HEADING_START.match(line) and not _HEADING_START.match(prev) and not prev_stripped.startswith(">"))
+                or (_CN_SECTION.match(line) and not _CN_SECTION.match(prev) and not prev_stripped.startswith(">"))
                 or (_LIST_START.match(line) and not _NON_PROSE.match(prev) and not prev_stripped.endswith((":", "：")))
+                or (_ANY_LIST_LINE.match(prev) and not _ANY_LIST_LINE.match(line)
+                    and not line.startswith((" ", "\t")) and not line.lstrip().startswith("</"))
             )
             if need_gap:
                 out.append("")
@@ -463,36 +488,75 @@ def tidy_card_markdown(text: str) -> str:
 
 
 FOLD_ID = "relay_reply"
-TABLE_RULE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$")
 
 
 def reply_body(text) -> str:
-    """A turn's reply as a card shows it: normalized line ends, short or single-token one-line code inline (keeping
-    full copyable paths and commit SHAs intact), tidy block spacing and small headings bold."""
-    return bold_minor_headings(tidy_card_markdown(inline_one_line_code(str(text or "").replace("\r\n", "\n").strip())))
+    """A turn's reply as a card shows it: normalized line ends, local links as words, short one-line code inline,
+    overlong local paths and standalone 40-char commit hashes shortened, file names Feishu would link to http://<name> kept
+    names (core/text.py unlinked_file_names), tidy block spacing and small headings bold."""
+    body = inline_one_line_code(local_links(str(text or "").replace("\r\n", "\n").strip()))
+    return bold_minor_headings(tidy_card_markdown(unlinked_file_names(compact_card_tokens(body))))
 
 
-def reply_size(text):
-    """(lines, characters, tables) of a reply's Markdown: its non-blank lines, its characters without spaces, and its
-    tables (a line of dashes under a header row)."""
-    body = str(text or "")
-    lines = [line for line in body.splitlines() if line.strip()]
-    tables = sum(1 for line in lines if "|" in line and "-" in line and TABLE_RULE.match(line))
-    return len(lines), len("".join(body.split())), tables
-
-
-def reply_shown(text, element_id=FOLD_ID, *, label="") -> list:
+def reply_shown(text, element_id=FOLD_ID, *, label="", closable=False, rich=True) -> list:
     """A reply (Markdown) whole on its card, ``label`` grey before it ("这一轮输出"): the owner, 2026-11-22, after the
     folds he tried (露一截 with a line under it, then the answer itself opening with a round arrow): 不折叠，直接展示全文.
     A reply too large for a card goes as Markdown before it (the callers' CARD_TEXT_BYTES and ANSWER_CARD_BYTES). One
-    element in a list."""
-    return [md(labelled(text, label), element_id=element_id)]
+    element in a list, or two when the reply ends with what the turn reported on its way (core/trace.py with_stage_notes):
+    those go in a closed fold after it, titled with their size (the owner, 2026-11-25: 这一轮中途的汇报 太长，默认折叠，点一下
+    展开). ``closable``: a click on the fold's text closes it too (``stages_fold``), on a card the Bridge keeps and patches
+    (the relay's, app/clicks/fold_close.py); elsewhere (a question's copy, which CardKit holds) only its title closes it.
+    Its 富文本块 as their elements (cards/rich_body.py), or with ``rich`` False in one markdown element's words (a card
+    that would hold too many nodes with them)."""
+    from covey.cards.rich_body import reply_elements
+
+    main, stages = split_stages(text)
+    shown = (reply_elements(main, element_id, label, polish=bold_minor_headings) if rich else
+             [md(labelled(rich_md.card_markdown(main), label, main), element_id=element_id)])
+    if stages:
+        shown.append(stages_fold(stages, element_id + (STAGES_CLOSABLE + "0" if closable else STAGES_SUFFIX), closable))
+    return shown
+
+
+STAGES_SUFFIX = "_stages"
+# A fold whose text closes it is <element_id>_s<n>: each close draws it under the next n, since the client keeps a fold
+# open or closed by its ID (docs/cards.md 启动卡和换配置卡), and an element ID is at most 20 characters (CardKit).
+STAGES_CLOSABLE = "_s"
+FOLD_CLOSE_KIND = "bridge_fold_close"  # A click on the text of a fold of 这一轮中途的汇报: app/clicks/fold_close.py closes it.
+
+
+def stages_fold(stages, fold_id, closable=False) -> dict:
+    """这一轮中途的汇报 closed under its size. ``closable``: its text is one button (FOLD_CLOSE_KIND, naming ``fold_id``)
+    whose click closes it where the owner has read to, not at the title he scrolled past (the owner, 2026-11-25: 随便点
+    一下这个过程项的文字，它自己就能折起来)."""
+    from covey.cards.elements import collapsible
+
+    chars = len("".join(stages.split()))
+    text = md(stages)
+    if closable:
+        text = {"tag": "interactive_container", "width": "fill", "padding": "0px 0px 0px 0px", "has_border": False,
+                "background_style": "default", "elements": [text],
+                "behaviors": [{"type": "callback", "value": {"kind": FOLD_CLOSE_KIND, "fold": fold_id}}]}
+    title = f"这一轮中途的汇报 · 约 {max(10, round(chars / 10) * 10)} 字（点开看" + ("，点正文收起）" if closable else "）")
+    return collapsible(fold_id, title, [text], quiet=True, spacing="6px")
+
+
+def split_stages(text) -> tuple:
+    """(reply, stage notes) of a text that ends with STAGE_HEADING's section; (text, '') without one."""
+    from covey.core.trace import STAGE_HEADING
+
+    text = str(text or "")
+    found = re.search(r"(?:\n\s*---\s*\n|^)\s*" + re.escape(STAGE_HEADING) + r"[ \t]*\n", text)
+    if not found:
+        return text, ""
+    stages = text[found.end():].strip()
+    return (text[:found.start()].rstrip(), stages) if stages else (text, "")
 
 
 ANSWER_ID = "answer_reply"  # The answer on its card, as the relay's is FOLD_ID.
 
 
-def answer_card(text: str, summary: str, tail: list | tuple = (), head: list | tuple = ()) -> dict | None:
+def answer_card(text: str, summary: str, tail: list | tuple = (), head: list | tuple = (), *, rich=True) -> dict | None:
     """A turn's answer sent on its own, as card Markdown (``bold_minor_headings``, ``inline_one_line_code``), in the
     look the relay has (docs/ui.md 5.2 聊天结果卡): the chat list previews ``summary`` where a Markdown message showed
     its first characters ("#### 先确认…"). ``head``: what goes above it, a block that becomes the card's row
@@ -500,22 +564,27 @@ def answer_card(text: str, summary: str, tail: list | tuple = (), head: list | t
     cards/answer_card.py topic_head), a click on it opening what the block links to; a speaker whose row does not
     quote the owner (a topic, a lead) has his words under it as one line that opens (cards/answer_card.py
     ``words_fold``). The answer whole (``reply_shown``), a leading "## 结论" left out. ``tail``: what follows the answer (cards/answer_card.py tail: 产物 and the 输入/输出 lines), a card
-    that can be updated then (its 产物 once uploaded). None when it would not fit one card message; it then goes as
-    Markdown."""
-    from covey.cards.answer_card import lead_origin, origin_note, with_facts_rule, words_fold
+    that can be updated then (its 产物 once uploaded), as one with a figure's state buttons is. None when it would not fit
+    one card message; it then goes as Markdown."""
+    from covey.cards.answer_card import with_facts_rule, words_fold
+    from covey.cards.rich_body import has_inputs
 
-    headed = bool(head)
+    headed, given = bool(head), head
     meta, head = split_ask(head)  # The "你问" block goes into the speaker's row (cards/ui.py speaker_row).
     body = drop_part_heading(reply_body(text))
-    answer = reply_shown(body, ANSWER_ID) if body.strip() else (
+    answer = reply_shown(body, ANSWER_ID, rich=rich) if body.strip() else (
         [] if headed else [{"tag": "markdown", "content": "", "text_size": "normal_v2"}])
     elements = [*head, *answer, *with_facts_rule(answer if body.strip() else (), tail)]
+    # Written again after it went: its 产物 once uploaded (``tail``), a figure's picture or a ui block on a click.
+    changes = bool(tail) or has_inputs(answer)
     if meta:
         quoted = role_of(meta.get("who")) == "butler"  # The butler's row quotes his words itself.
-        lead_web = origin_note(meta) if lead_origin(meta) else None
-        words = [] if quoted else [part for part in (lead_web, words_fold(meta)) if part]
-        built = banded(card([speaker_row(meta), *words, *elements], summary, update_multi=bool(tail),
+        words = [] if quoted else [part for part in (words_fold(meta),) if part]
+        words = [part for part in (alongside_line(meta),) if part] + words  # 同时在做：… under the row (U28).
+        built = banded(card([speaker_row(meta), *words, *elements], summary, update_multi=changes,
                             padding=BODY_PADDING, spacing=BODY_SPACING))
     else:
-        built = banded(card(elements, summary, update_multi=bool(tail)))
+        built = banded(card(elements, summary, update_multi=changes))
+    if rich and rich_md.rich(body) and not one_card(built):
+        return answer_card(text, summary, tail, given, rich=False)  # Its blocks in words, one markdown element, first.
     return built if len(json.dumps(built, ensure_ascii=False).encode("utf-8")) <= ANSWER_CARD_BYTES else None

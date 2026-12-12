@@ -28,22 +28,24 @@ from support.cards import form_button, remember_browse_card, text_of, walk_dicts
 from support.fake_lark import FakeCardKit
 from support.world import QuestionFixture, TopicFixture
 
-from covey.app.questions import QuestionFolded, fold_older_questions, recover_question_delivery
+from covey.app.answers import AnswerBy
+from covey.app.questions.questions import QuestionFolded, fold_older_questions, recover_question_delivery
 from covey.app.artifact_policy import artifact_key
-from covey.core.checkpoint import artifact_paths
+from covey.core.checkpoint import REPLY_ASK_CONTEXT, artifact_paths
 from covey.cards.artifact_panels import artifact_panel
 from covey.cards.held_note import ANSWER_REQUIRED, note_card, note_parts
 from covey.app.answers import (NOTE_EMPTY, AnswerIncomplete, SKIPPED, TITLE_CHARS, UNANSWERED_NOTE, answer_title, form_answers,
                                         picked_fields)
-from covey.app.questions import scoped_question
-from covey.app.task_card import StreamingCard
-from covey.cards.question_cards import (ASK_HEADLINE, PICK, SKIP_ALL_KIND, SKIP_LABEL, STATUS_LABEL, TOP_COPY,
-                                                 question_card,
-                                                 question_element)
+from covey.app.questions.questions import scoped_question
+from covey.app.clicks.task_card import StreamingCard
+from covey.cards.question_cards import (ASK_HEADLINE, PICK, PICK_CHROME, PICK_LONG, PICK_ROW, SKIP_ALL_KIND, SKIP_LABEL,
+                                        STATUS_LABEL, TOP_COPY, pick_rows, question_card, question_element)
+from covey.cards.elements import shown_width
 from covey.cards.review import question_preview, recent_user_questions
-from covey.app.interaction import _cancel_live_question
+from covey.app.clicks.interaction import _cancel_live_question
 from covey.cards.streaming import build_stream_card
 from covey.core.checkpoint import release_user_wait
+from covey.core.turn_words import ASK_CHARS, left_to_owner
 from covey.core.jobs import find_job_record, job_path, upsert_job_record
 from covey.core.longtask import TaskMonitor
 from covey.core.store import transition_question, update_question
@@ -51,6 +53,11 @@ from covey.core.state import write_private_text
 from covey.feishu.events import REPLY_CONTEXT
 from covey.feishu.media import enrich_incoming_event
 
+
+
+def pick_buttons(form):
+    """A picks() card's option buttons and 不回答此题, in the order they are drawn."""
+    return [e for e in walk_dicts(form) if e.get("tag") == "button" and str(e.get("name") or "").startswith("pick_")]
 
 class QuestionTest(QuestionFixture, unittest.TestCase):
     def test_an_answer_refused_by_a_stop_repaints_its_card(self):
@@ -64,7 +71,34 @@ class QuestionTest(QuestionFixture, unittest.TestCase):
         self.assertEqual(json.loads(self.path.read_text())["status"], "cancelled")
         self.rpc.answer.assert_not_called()
         self.app.questions.dispatch_question_event(self.ctx_topic, self.job, "cancel_questions", {}, None)
-        self.assertEqual(painted, ["submitting", "cancelled"])
+        self.assertEqual(painted, ["cancelled"])
+
+    def test_a_web_answer_paints_its_card_once_after_the_pages_ack(self):
+        """The page's answer (web-<op_id>) is saved and held against a second answer before its ack; its card is
+        painted after the ack, once, as the record says then (two card writes, 1.2-2 s, came before it)."""
+        from covey.app import card_lanes
+        painted = []
+        self.app.questions.paint_question_state = lambda ctx, record: painted.append(record["status"])
+        with card_lanes.collecting() as later:
+            self.app.questions.submit_answer(self.ctx_topic, "oc_chat", self.token, {"answer_0": "全部"}, "web-op-1")
+        self.rpc.answer.assert_called_once()  # The running task has it before the ack.
+        self.assertEqual(painted, [])
+        card_lanes.run_follow_ups(later, lambda line: None)
+        self.assertEqual(painted, ["answered"])
+
+    def test_a_web_answer_a_task_runner_hands_on_paints_once_when_settled(self):
+        """Off a card lane (the task runner that asked takes the page's answer, app/runner_ipc.py): collapses
+        submitting -> answered into one settled card paint."""
+        painted = []
+        self.app.questions.paint_question_state = lambda ctx, record: painted.append(record["status"])
+        self.app.questions.submit_answer(self.ctx_topic, "oc_chat", self.token, {"answer_0": "全部"}, "web-op-2")
+        self.assertEqual(painted, ["answered"])
+
+    def test_a_cards_answer_collapses_submitting_into_single_answered_paint(self):
+        painted = []
+        self.app.questions.paint_question_state = lambda ctx, record: painted.append(record["status"])
+        self.app.questions.submit_answer(self.ctx_topic, "oc_chat", self.token, {"answer_0": "全部"}, "om_click")
+        self.assertEqual(painted, ["answered"])
 
     def test_multiple_selection_and_freeform_are_preserved(self):
         self.record['questions'][0]['multiple'] = True
@@ -237,7 +271,7 @@ class QuestionTest(QuestionFixture, unittest.TestCase):
                                                    "action_value": value, "form_value": form}, self.ctx_topic)
                 # Was the decoder's own text, or for a non-object the generic 暂未完成 reply and a log line.
                 self.assertEqual([c.args[2] for c in self.app.messenger.send_message.call_args_list],
-                                 ["提交回答未完成：表单数据无效，请重新提交"])
+                                 ["提交回答没办成：表单数据无效，请重新提交"])
                 self.assertFalse([line for line in self.logs if "card action failed" in line])
                 self.assertEqual(json.loads(self.path.read_text())["status"], "pending")
                 self.rpc.answer.assert_not_called()
@@ -264,6 +298,27 @@ class QuestionTest(QuestionFixture, unittest.TestCase):
         self.assertTrue(self.app.runtime.jobs.queue.empty())
         self.assertFalse((self.ctx_topic.state_dir / "held-notes").exists())
         self.assertIn("也可以直接在话题里回复", json.dumps(question_element(self.record), ensure_ascii=False))
+
+    def test_words_that_are_not_the_owners_are_held_never_taken_as_the_answer(self):
+        # W0-1 (T892 P0-1): a lead's or the butler's topic_send to a topic waiting on its one question had answered it.
+        self.backend.declare(questions=True, steering=True)
+        with mock.patch.object(self.app.questions, "submit_answer") as submit:
+            taken = self.app.interaction.interactive_command(self.ctx_topic, "选第二个", "oc_chat", "main-req-1", note_only=True)
+        self.assertTrue(taken)
+        submit.assert_not_called()
+        self.rpc.answer.assert_not_called()
+        self.assertEqual(json.loads(self.path.read_text())["status"], "pending")  # Still in 等你.
+        (note,) = [json.loads(path.read_text()) for path in (self.ctx_topic.state_dir / "held-notes").glob("*.json")]
+        self.assertEqual((note["text"], note["status"], note["question_tokens"]), ("选第二个", "held", [self.token]))
+
+    def test_the_owners_message_answers_with_who_sent_it(self):
+        self.backend.declare(questions=True, steering=True)
+        with mock.patch.object(self.app.questions, "submit_answer") as submit:
+            self.receive("om_owner_answer", "全部", root="om_question")
+        self.assertEqual(submit.call_args.args[2:4], (self.token, {"answer_0": "全部"}))
+        # app/questions/questions.py owner_submitted: his decision; who and how (WAVE12 C2 AnswerBy), the message he wrote it in.
+        self.assertEqual(submit.call_args.kwargs["by"], AnswerBy(party="owner", channel="message", open_id="ou_user",
+                                                                 message_id="om_owner_answer"))
 
     def add_second_question(self):
         self.record["questions"].append({"id": "order", "question": "顺序？", "options": []})
@@ -474,6 +529,44 @@ class QuestionTest(QuestionFixture, unittest.TestCase):
                              {"token": note["token"], "verb": "feedback"}, "duplicate-feedback")
         self.assertEqual(self.rpc.answer.call_count, 1)
 
+    def test_feedback_for_a_task_runner_is_handed_on_after_the_click_is_acknowledged(self):
+        """A4: 提交反馈 waited for the runner's receipt (up to 45 s, runner_ipc.ANSWER_TIMEOUT) inside the click."""
+        from covey.app.card_lanes import collecting
+        from covey.app.questions import questions as module
+
+        with mock.patch.object(module, "answer_runner", return_value=Path("/run")), \
+                mock.patch.object(module, "forward_answer", return_value=True) as forward:
+            with collecting() as follow_ups:
+                self.app.questions.submit_question_feedback(self.ctx_topic, "oc_chat", self.token, "先别执行", "fb-1")
+            forward.assert_not_called()
+            self.assertEqual(len(follow_ups), 1)
+            follow_ups[0][0]()
+        forward.assert_called_once()
+        self.assertEqual(forward.call_args.args[3], self.token)
+        self.assertIn("先别执行", json.dumps(forward.call_args.args[4], ensure_ascii=False))
+        self.rpc.answer.assert_not_called()  # The runner has it, not this process.
+        # No runner has the question: handled in the click, as before (its own slow part follows the ack anyway).
+        with mock.patch.object(module, "forward_answer", return_value=False) as forward, collecting():
+            self.app.questions.submit_question_feedback(self.ctx_topic, "oc_chat", self.token, "先别执行", "fb-2")
+            forward.assert_called_once()
+
+    def test_the_choice_of_a_question_for_a_held_notes_feedback_is_sent_after_the_acknowledgement(self):
+        from covey.app.card_lanes import collecting
+
+        self.app.messenger.publish_card = mock.Mock(return_value=True)
+        other = {**self.record, "token": "b" * 16}
+        self.app.questions.hold_note(self.ctx_topic, "oc_chat", "两组都看看", "om_two", [self.record, other])
+        note = self.app.questions.notes.held_notes(self.ctx_topic, "oc_chat", "held")[0]
+        self.app.messenger.publish_card.reset_mock()
+        with mock.patch.object(self.app.questions, "pending_questions", return_value=[self.record, other]):
+            with collecting() as follow_ups:
+                self.app.questions.note_action(self.ctx_topic, "oc_chat", {"token": note["token"], "verb": "feedback"}, "om_fb")
+            self.app.messenger.publish_card.assert_not_called()  # A new card: after the acknowledgement.
+            for work, _, _ in follow_ups:
+                work()
+        self.app.messenger.publish_card.assert_called_once()
+        self.rpc.answer.assert_not_called()
+
     def test_feedback_after_restart_queues_reconsideration_without_claiming_answers(self):
         self.add_second_question()
         self.job.backend_control = None
@@ -498,19 +591,6 @@ class QuestionTest(QuestionFixture, unittest.TestCase):
         self.assertEqual(queued.topic_id, self.job.topic_id)
         self.assertIn("later", queued.user_text)
         self.rpc.answer.assert_not_called()
-
-    def test_an_answer_that_would_run_on_a_removed_providers_model_is_refused_before_it_is_saved(self):
-        # Job 2279 of the live data: waiting on a question, on a TRAE model. The answer would start a task
-        # there; it is refused as certain, not saved and left 送达状态未确认.
-        self.job.backend_control = None
-        real = self.app.harness.topic_record
-        retired = lambda *args: {**(real(*args) or {}), "model": "traex/huaxingyao/claude-opus-5-5"}  # noqa: E731
-        with mock.patch.object(self.app.harness, "topic_record", side_effect=retired):
-            with self.assertRaisesRegex(ValueError, "已下线的供应商「TRAE」.*换配置"):
-                self.app.questions.submit_answer(self.ctx_topic, "oc_chat", self.token, {"answer_0": "later"}, "id")
-        saved = json.loads(self.path.read_text())
-        self.assertEqual((saved["status"], saved.get("answers")), ("pending", None))
-        self.assertTrue(self.app.runtime.jobs.queue.empty())
 
     def test_question_card_has_no_default_answer_and_supports_multiline(self):
         # Two questions: the dropdown (one single-choice question has a button per option, TopLevelPickTest).
@@ -560,6 +640,87 @@ class TurnEndCheckpointQuestionTest(QuestionFixture, unittest.TestCase):
                 self.assertIn(f"checkpoint question skipped job=#{self.job.job_id}: native question still open",
                               self.logged)
 
+    def test_questions_without_a_question_are_asked(self):
+        # W1-F step 7 (T891 B5): ``questions`` alone stood 等你 with no card (the turn asked only with ``question``).
+        write_private_text(self.path, json.dumps({**self.record, "status": "answered"}))
+        Path(self.job.checkpoint_path).write_text(json.dumps({
+            "requires_user": True, "questions": [{"id": 2, "header": "方案", "options": ["A", "B"]}]}))
+        defer = self.leave()
+        defer.assert_called_once()
+        self.assertEqual(defer.call_args.args[2], [{"id": "2", "header": "方案", "question": "方案",
+                                                    "options": [{"label": "A"}, {"label": "B"}]}])
+
+    def test_requires_user_with_nothing_to_ask_waits_for_nothing_and_says_so(self):
+        write_private_text(self.path, json.dumps({**self.record, "status": "answered"}))
+        Path(self.job.checkpoint_path).write_text(json.dumps({"requires_user": True, "question": ""}))
+        self.leave().assert_not_called()
+        self.assertIn(f"checkpoint asks nothing job=#{self.job.job_id}: requires_user without a question; not waiting",
+                      self.logged)
+        self.assertFalse(self.job.checkpoint_question_deferred)
+
+    def test_a_failed_registration_counts_its_first_try(self):
+        write_private_text(self.path, json.dumps({**self.record, "status": "answered"}))
+        with mock.patch.object(self.app.runs.questions, "defer_checkpoint_question", side_effect=OSError("NAS")):
+            self.app.runs._leave_checkpoint_question(self.ctx_topic, self.job,
+                                                     mock.Mock(outcome=None, is_error=False, text="方案如下"))
+        record = find_job_record(self.ctx_topic.state_dir, self.job.message_id)
+        self.assertEqual((record["checkpoint_question_tries"], self.job.checkpoint_question_error),
+                         (1, "问题登记失败（OSError）"))
+
+    def test_a_done_turn_waits_only_when_it_asks_something(self):
+        from covey.app.turns import turn_settle
+        for checkpoint, status in (({"requires_user": True, "question": "按 A 做？"}, "waiting_user"),
+                                   ({"requires_user": True, "questions": [{"id": "a", "question": "按 A 做？"}]}, "waiting_user"),
+                                   ({"requires_user": True}, "done")):
+            with self.subTest(checkpoint=checkpoint):
+                Path(self.job.checkpoint_path).write_text(json.dumps(checkpoint))
+                turn = SimpleNamespace(verified_delivery=object(), status="done", allow_resume=True)
+                turn_settle._settle_status(turn, mock.Mock(public_reply=None), self.job, None, "回复", False)
+                self.assertEqual(turn.status, status)
+
+    def leave_reply(self, text):
+        """The turn ends with ``text`` while its checkpoint asks nothing and no native question of it is open."""
+        write_private_text(self.path, json.dumps({**self.record, "status": "answered"}))
+        Path(self.job.checkpoint_path).write_text(json.dumps({"phase": "核查完毕", "requires_user": False,
+                                                             "next_step": "等用户定"}))
+        with mock.patch.object(self.app.runs.questions, "defer_checkpoint_question") as defer:
+            self.app.runs._leave_checkpoint_question(self.ctx_topic, self.job,
+                                                     mock.Mock(outcome=None, is_error=False, text=text))
+        return defer
+
+    def test_a_reply_that_leaves_a_choice_to_the_owner_asks_it_on_a_card_and_waits(self):
+        # It ended 任务完成 with the choice only in its words: no card, nothing 等你, and the owner missed it.
+        from covey.app.turns import turn_settle
+        asked = "有一处口径需要你定一下：关了管家的部署要不要也一起取消启动卡，还是只在开着管家时这样。定下来我就改。"
+        defer = self.leave_reply("核查结果如下。\n\n要改三处。\n\n" + asked)
+        defer.assert_called_once()
+        self.assertEqual(defer.call_args.args[2], [{"id": "answer", "header": "要你定", "question": asked,
+                                                    "context": REPLY_ASK_CONTEXT}])
+        cp = json.loads(Path(self.job.checkpoint_path).read_text())
+        self.assertEqual((cp["requires_user"], cp["question"], cp["phase"]), (True, asked, "核查完毕"))
+        self.assertIn(f"checkpoint question from the reply job=#{self.job.job_id}: it leaves a choice to the owner",
+                      self.logged)
+        turn = SimpleNamespace(verified_delivery=object(), status="done", allow_resume=True)
+        turn_settle._settle_status(turn, mock.Mock(public_reply=None), self.job, None, "回复", False)
+        self.assertEqual(turn.status, "waiting_user")
+
+    def test_a_reply_with_nothing_left_to_decide_ends_done(self):
+        for text in ("改好了，已合进主干。", "现在没有要你定的事。", "不急的话等 17:06 我回来再请你定。"):
+            with self.subTest(text=text):
+                self.leave_reply(text).assert_not_called()
+                self.assertIs(json.loads(Path(self.job.checkpoint_path).read_text())["requires_user"], False)
+
+    def test_only_an_ordinary_topic_asks_from_its_reply(self):
+        # The butler and a lead ask the owner their own ways; a 代答 topic never waits; an open native question asks already.
+        text = "三期做不做、先做哪样，你定了我再开工。"
+        for name, patch in (("butler or lead", mock.patch.object(type(self.app.runs), "slim", return_value=True)),
+                            ("代答", mock.patch("covey.app.turns.runs.proxy_topic", return_value=True)),
+                            ("native question open", mock.patch.object(self.app.runs.questions,
+                                                                       "has_open_native_questions", return_value=True))):
+            with self.subTest(name), patch:
+                self.leave_reply(text).assert_not_called()
+                self.assertIs(json.loads(Path(self.job.checkpoint_path).read_text())["requires_user"], False)
+
     def test_only_native_records_count_as_open(self):
         write_private_text(self.path, json.dumps({**self.record, "status": "cancelled"}))
         checkpoint = {**self.record, "token": "c" * 16, "request_id": "checkpoint-" + self.job.message_id}
@@ -567,6 +728,79 @@ class TurnEndCheckpointQuestionTest(QuestionFixture, unittest.TestCase):
         self.assertFalse(self.app.questions.has_open_native_questions(self.ctx_topic, self.job.job_id))
         self.assertTrue(self.app.questions.has_native_questions(self.ctx_topic, self.job.job_id))
         self.leave().assert_called_once()
+
+
+class ReplyLeftToOwnerTest(unittest.TestCase):
+    """Which words of a reply leave a choice to the owner (core/turn_words.py left_to_owner), as the topics wrote them."""
+
+    def test_a_choice_left_to_the_owner_is_found_in_its_line(self):
+        for text, words in (
+                ("三期做不做、先做哪样，你定了我再开工。", "三期做不做、先做哪样，你定了我再开工。"),
+                ("- 要不要对齐，等你定。", "要不要对齐，等你定。"),
+                ("要恢复得你重新扫码。要不要现在弄，你定。", "要恢复得你重新扫码。要不要现在弄，你定。"),
+                ("如果你现在就想改，直接告诉我选哪套（比如“右键加图标”），我马上改完合入。",
+                 "如果你现在就想改，直接告诉我选哪套（比如“右键加图标”），我马上改完合入。"),
+                ("改动如下。\n\n有一处口径需要你定一下：A 还是 B。定下来我就在工作副本里改。\n\n```\nx\n```",
+                 "有一处口径需要你定一下：A 还是 B。定下来我就在工作副本里改。"),
+                ("代码改完了，剩下两处请你定。", "代码改完了，剩下两处请你定。"),
+                ("测试都跑过了，要不要上线请你拍板。", "测试都跑过了，要不要上线请你拍板。"),
+                ("刚把方案写完，剩下两个细节等你定。", "刚把方案写完，剩下两个细节等你定。"),
+                ("验证通过后已合入，剩下两处需要你决定。", "验证通过后已合入，剩下两处需要你决定。"),
+                ("刚才把脚本跑完了，下面两个参数请你定。", "刚才把脚本跑完了，下面两个参数请你定。"),
+                ("你定了我就不用再改了。", "你定了我就不用再改了。"),
+                ("测试通过后，现在请你拍板", "测试通过后，现在请你拍板"),
+                ("测试通过后，现在请你拍板。", "测试通过后，现在请你拍板。"),
+                ("压测出结果后，现在请你选方案 A 还是 B。", "压测出结果后，现在请你选方案 A 还是 B。"),
+                ("验证通过后，目前剩下两处请你定。", "验证通过后，目前剩下两处请你定。"),
+                ("把日志、配置等清掉了，需要你定一下。", "把日志、配置等清掉了，需要你定一下。"),
+                ("方案 A 和 B 成本差不多等于打平了，请你拍板。", "方案 A 和 B 成本差不多等于打平了，请你拍板。"),
+                ("已经等了两天了，现在请你定。", "已经等了两天了，现在请你定。"),
+                ("按风险等级排序后需要你定一下。", "按风险等级排序后需要你定一下。"),
+                ("你定了我就把改了的文件推上去。", "你定了我就把改了的文件推上去。"),
+                ("已经等到了结果，现在请你拍板。", "已经等到了结果，现在请你拍板。"),
+                ("我们等到结果了，现在请你定。", "我们等到结果了，现在请你定。"),
+                ("把标题、摘要等整理好了，需要你定一下。", "把标题、摘要等整理好了，需要你定一下。"),
+                ("你定了我就不合并分支了。", "你定了我就不合并分支了。")):
+            with self.subTest(text=text):
+                self.assertEqual(left_to_owner(text), words)
+
+    def test_a_line_that_only_leads_into_the_choices_takes_them_along(self):
+        self.assertEqual(left_to_owner("结论如上。\n\n**请您定一下怎么处理：**\n- 回滚\n- 加卡"),
+                         "**请您定一下怎么处理：**\n- 回滚\n- 加卡")
+        self.assertEqual(left_to_owner("请您定一下怎么处理：\n\n1. 回滚\n2. 加卡"), "请您定一下怎么处理：\n1. 回滚\n2. 加卡")
+
+    def test_nothing_to_decide_a_later_ask_or_quoted_words_are_not_a_choice(self):
+        for text in ("现在没有要你定的事。", "也没有需要你决定的事项。", "之前等你定的 R11、U3 还留着。",
+                     "不急的话等 17:06 我回来再请你定。", "验证通过后再发确认卡请你拍板。",
+                     "这几样会改外观，会先出样张，用问题卡请你选。", "出结果后我把结论发给你，要不要照着改由你定。",
+                     "选成转云文档后，卡上只剩结论、「要你定」和全文链接。", "定下来后建议今天就订好座位。",
+                     "```\n你定了我再开工\n```", "你定了我再开工。\n\n第二段。\n\n第三段：已合入。",
+                     "等压测跑完了，要不要扩容请你定。", "代码改完再请你定。", "改完后请你定。",
+                     "上次你拍板了，我就直接合入了。", "昨天你确认了之后，我就照着改完了。",
+                     "刚才你定下来我就提交了。", "你定了之后我就把这块改完了。",
+                     "你拍板了我就直接合入了。", "之前需要你拍板，现在已经改完了。",
+                     "定下来我就把配置推上去了。", "刚才让你选哪套，你已经选了方案 1。",
+                     "你确认了之后我就直接合入了，现在线上跑得正常",
+                     "你确认了之后我就直接部署了，现在线上跑得正常。",
+                     "你确认了之后我就发布了。",
+                     "你确认了之后我就发布了新版本，现在线上跑得正常。",
+                     "你拍板了我就改了两个文件，现在测试全绿。",
+                     "你定了之后我就合入了代码。",
+                     "你确认了之后我就合并分支了",
+                     "你确认了之后我就合并分支了，现在线上跑得正常。",
+                     "先看日志，等压测出结果，请你选。",
+                     "等压测出结果后请你选",
+                     "等压测出数据请你选。",
+                     "等 CI 跑完后请你拍板。"):
+            with self.subTest(text=text):
+                self.assertEqual(left_to_owner(text), "")
+
+    def test_a_long_line_is_cut_from_the_sentence_that_asks(self):
+        words = left_to_owner("背" * 400 + "。要不要对齐，等你定。")
+        self.assertEqual(words, "…要不要对齐，等你定。")
+        words = left_to_owner("要不要对齐，等你定。" + "后" * 400)
+        self.assertTrue(words.startswith("要不要对齐，等你定。") and words.endswith("…"))
+        self.assertEqual(len(words), ASK_CHARS + 1)
 
 
 class QuestionCardSendTest(QuestionFixture, unittest.TestCase):
@@ -641,7 +875,7 @@ class QuestionCardLookTest(unittest.TestCase):
                                                    "→ 你提了反馈，原问题没有回答 · #1125 又提了问题"),
             "#1084 的 2 道题 · 已回答 → #1111 停住了": ({"delivery_state": "failed"}, "→ 你选了「维持排除 / 没有」 · #1111 停住了"),
             "#1084 的 2 道题 · 回答已保存，送达未确认，请先核查，不会自动重复发送": (
-                {"status": "uncertain"}, "→ 你选了「维持排除 / 没有」 · 已保存，送达未确认：先点“查看提交状态”核查，不会自动重复发送"),
+                {"status": "uncertain"}, "→ 你选了「维持排除 / 没有」 · 已保存，送达未确认：先点“查提交状态”核查，不会自动重复发送"),
             "#1084 的 2 道题 · 已取消 · 话题已换配置，直接在话题里回复新模型即可": (
                 {"status": "cancelled", "cancel_reason": "switched"}, "→ 已取消 · 话题已换配置，直接在话题里回复新模型即可"),
         }
@@ -691,13 +925,13 @@ class QuestionCardLookTest(unittest.TestCase):
                          ["elements"][0]["content"], long["questions"][0]["question"])  # Long: as it is, not in bold.
 
     def test_a_settled_question_keeps_its_buttons_in_view(self):
-        """T647 A4: an answer whose delivery was not confirmed hid 查看提交状态 and 核查已保存回答并继续 in a closed fold."""
+        """T647 A4: an answer whose delivery was not confirmed hid 查提交状态 and 检查并继续 in a closed fold."""
         record = two_questions(status="uncertain", answers={"ws": {"answers": ["维持排除"]}})
         panel, line, rest = settled_parts(question_element(record))
         self.assertEqual(panel["tag"], "collapsible_panel")
         self.assertNotIn("button", json.dumps(panel, ensure_ascii=False))
         labels = [button["text"]["content"] for row in rest for button in walk_dicts(row) if button.get("tag") == "button"]
-        self.assertEqual(labels, [STATUS_LABEL, "核查已保存回答并继续"])
+        self.assertEqual(labels, [STATUS_LABEL, "检查并继续"])
         self.assertIn("送达未确认", line["content"])
         aside = settled_parts(question_element(two_questions(status="set_aside", response_kind="set_aside")))
         self.assertEqual([b["text"]["content"] for row in aside[2] for b in walk_dicts(row) if b.get("tag") == "button"], ["撤销"])
@@ -730,10 +964,10 @@ class QuestionCardLookTest(unittest.TestCase):
         self.assertEqual(texts[0], "**1/2 · /workspace 口径**\n按什么口径建 workspace？")  # The first question first.
         self.assertEqual(texts[1], "- **按会话单独建（推荐）**：每个会话自成一个\n- **维持排除**：暂不放开")
         self.assertEqual(texts[2], "**2/2**\n还有什么要说明的？")
-        for gone in ("等你回答后继续", "&#35;1084", "#1084", "要你定"):
+        for gone in ("等待回复后继续", "&#35;1084", "#1084", "要你定"):
             self.assertNotIn(gone, text_of(card["body"]["elements"]))
         # On the task card (no row above it) the form says it waits itself; once settled the card has no bar.
-        self.assertEqual(question_element(two_questions())["elements"][0]["content"], "**等你 · 等你回答后继续**")
+        self.assertEqual(question_element(two_questions())["elements"][0]["content"], "**等你 · 等待回复后继续**")
         self.assertNotIn("header", question_card({**two_questions(), "status": "answered"}, "T191"))
         # How to answer: the form's last line, under the buttons, small and grey, its rules folded under it.
         help_panel = form["elements"][-1]
@@ -751,7 +985,7 @@ class QuestionCardLookTest(unittest.TestCase):
         # 不处理 beside 提交回答 (T604, test_set_aside) has a name of its own; the fields are unchanged.
         self.assertEqual(set(fields), {"option_0", "answer_0", "answer_1", "skip_1", "supplement", "submit", "set_aside"})
         self.assertEqual([o["value"] for o in fields["option_0"]["options"]], ["0", "1", "skip"])
-        self.assertEqual(question_element(two_questions())["elements"][0]["content"], "**等你 · 等你回答后继续**")
+        self.assertEqual(question_element(two_questions())["elements"][0]["content"], "**等你 · 等待回复后继续**")
 
 
 class QuestionTransitionTest(unittest.TestCase):
@@ -770,7 +1004,7 @@ class QuestionTransitionTest(unittest.TestCase):
     def assert_no_band(self, card):
         body = json.dumps(card["body"], ensure_ascii=False)
         self.assertNotIn("band-line", body)
-        for gone in ("等你回答后继续", "#1084", "&#35;1084"):
+        for gone in ("等待回复后继续", "#1084", "&#35;1084"):
             self.assertNotIn(gone, body)
         form = next(e for e in card["body"]["elements"] if e.get("tag") == "form")
         self.assertNotIn("要你定", json.dumps(form, ensure_ascii=False))  # The row may say it: "办你 00:20 交代的事，要你定".
@@ -847,7 +1081,7 @@ class QuestionTransitionTest(unittest.TestCase):
         # On a task card (no row over it) one bold line says it waits, and nothing else comes before the question.
         plain = question_element(self.record(question))
         self.assertEqual([e.get("content") for e in plain["elements"][:2]],
-                         ["**等你 · 等你回答后继续**", "**部署时间**\n什么时候部署？"])
+                         ["**等你 · 等待回复后继续**", "**部署时间**\n什么时候部署？"])
         self.assertEqual(plain["elements"][-1]["element_id"], "qh_" + "b" * 16)
 
     def test_a_copy_sent_before_the_row_keeps_a_line_that_says_it_waits(self):
@@ -856,7 +1090,7 @@ class QuestionTransitionTest(unittest.TestCase):
         elements = mirror_card(self.record(), "T436", "先说结论", ask=legacy)["body"]["elements"]
         self.assertEqual(elements[0], legacy)
         self.assertNotIn("speaker_row", json.dumps(elements))
-        self.assertEqual(elements[-1]["elements"][0]["content"], "**T436 · #1084 · 等你 · 等你回答后继续**")
+        self.assertEqual(elements[-1]["elements"][0]["content"], "**T436 · #1084 · 等你 · 等待回复后继续**")
 
 
 class QuestionContextTest(unittest.TestCase):
@@ -893,7 +1127,7 @@ class QuestionContextTest(unittest.TestCase):
 
 class QuestionStatusClickTest(QuestionFixture, unittest.TestCase):
     def test_an_old_cards_status_button_still_shows_the_answer(self):
-        # Cards sent before kept 查看提交状态 after the answer went through; its click still works.
+        # Cards sent before kept 查提交状态 after the answer went through; its click still works.
         self.path.write_text(json.dumps({**self.record, "status": "answered", "delivery_state": "done",
                                          "continuation_job_id": 9, "answers": {"scope": {"answers": ["全部"]}}}))
         event = {"chat_id": "oc_chat", "event_id": "status", "message_id": "om_old_card",
@@ -957,7 +1191,7 @@ class SkipAllTest(QuestionFixture, unittest.TestCase):
                 self.click({"option_0": "0", "supplement": supplement}, "om_qcard")
                 _, chat, _, source, card = self.app.cards.repaint_browse_card.call_args.args
                 self.assertEqual((chat, source), ("oc_chat", "om_qcard"))
-                self.assertEqual(card["body"]["elements"][-1]["content"], "⚠️ " + NOTE_EMPTY)  # Under the form.
+                self.assertEqual(card["body"]["elements"][-1]["content"], "<font color='red'>●</font> " + NOTE_EMPTY)  # Under the form.
                 self.assertIn('"tag": "form"', json.dumps(card))  # Still open: written and sent again.
         self.rpc.answer.assert_not_called()
         self.assertEqual(json.loads(self.path.read_text())["status"], "pending")
@@ -972,6 +1206,28 @@ class SkipAllTest(QuestionFixture, unittest.TestCase):
         with mock.patch.object(self.app.questions, "submit_answer") as submit:
             self.click({"option_0": "0", "supplement": "换个方向"})
         self.assertEqual(submit.call_args.args[2:4], (self.token, {"skip_0": True, "supplement": "换个方向"}))
+
+
+class PickRowsTest(unittest.TestCase):
+    """pick_rows: how many buttons a row of a picks() card takes, by their labels' display width (2026-11-24 T746)."""
+
+    def test_buttons_that_fit_take_one_row(self):
+        self.assertEqual(pick_rows(["表格", "列表", SKIP_LABEL]), [[0, 1, 2]])
+        self.assertEqual(pick_rows(["现在发布（推荐）", "先不发布", SKIP_LABEL]), [[0, 1, 2]])
+        self.assertEqual(pick_rows(["Schedule later", "Do not schedule", SKIP_LABEL]), [[0, 1, 2]])  # One a letter.
+
+    def test_a_row_takes_up_to_pick_row_and_the_next_starts_after(self):
+        half = "一" * (PICK_LONG // 2)  # Two of them and their chrome are a whole row.
+        self.assertEqual(shown_width(half) * 2 + PICK_CHROME * 2, PICK_ROW)
+        self.assertEqual(pick_rows([half, half, SKIP_LABEL]), [[0, 1], [2]])
+        self.assertEqual(pick_rows(["一" * 8, "二" * 8, "三" * 8, "四" * 8, SKIP_LABEL]), [[0, 1], [2, 3, 4]])
+
+    def test_an_option_wider_than_half_a_row_puts_each_on_a_row_of_its_own(self):
+        self.assertEqual(PICK_LONG, 24)  # Twelve CJK characters.
+        self.assertIsNotNone(pick_rows(["一" * 12, "二", SKIP_LABEL]))
+        self.assertIsNone(pick_rows(["一" * 12 + "x", "二", SKIP_LABEL]))
+        self.assertIsNone(pick_rows(["二", "x" * (PICK_LONG + 1), SKIP_LABEL]))
+        self.assertIsNotNone(pick_rows(["二", "x" * PICK_LONG, SKIP_LABEL]))
 
 
 class TopLevelPickTest(QuestionFixture, unittest.TestCase):
@@ -995,8 +1251,7 @@ class TopLevelPickTest(QuestionFixture, unittest.TestCase):
         form = question_element({**self.record, TOP_COPY: True})
         self.assertFalse([e for e in walk_dicts(form) if str(e.get("tag")).endswith("select_static")])
         self.assertEqual([form_button(form, f"pick_{j}")["text"]["content"] for j in (0, 1)], ["全部", "只要新的"])
-        row = next(e for e in walk_dicts(form) if e.get("tag") == "column_set" and e.get("flex_mode") == "flow")
-        buttons = [c["elements"][0] for c in row["columns"]]
+        buttons = pick_buttons(form)
         self.assertEqual([b["name"] for b in buttons], ["pick_0", "pick_1", "pick_skip"])
         self.assertTrue(all(b["form_action_type"] == "submit" and len(b["name"]) <= 20 for b in buttons))
         self.assertEqual(buttons[1]["behaviors"][0]["value"], {"kind": "bridge_question", "topic_id": self.record["topic_id"],
@@ -1010,11 +1265,77 @@ class TopLevelPickTest(QuestionFixture, unittest.TestCase):
     def test_a_topic_card_shows_option_buttons_too(self):
         form = question_element(self.record)
         self.assertFalse([e for e in walk_dicts(form) if str(e.get("tag")).endswith("select_static")])
-        row = next(e for e in walk_dicts(form) if e.get("tag") == "column_set" and e.get("flex_mode") == "flow")
-        self.assertEqual([c["elements"][0]["name"] for c in row["columns"]], ["pick_0", "pick_1", "pick_skip"])
+        self.assertEqual([b["name"] for b in pick_buttons(form)], ["pick_0", "pick_1", "pick_skip"])
         self.assertIn("怎么回答：点选项就提交，也可以直接在话题里回复", text_of(form))
         self.assertIn("也可以直接在话题里回复，当作这道题的回答。", text_of(form))
         form_button(form, "submit")
+
+    def test_long_options_stand_one_under_another_as_wide_as_the_card(self):
+        """Long options stand one under another at full width, and options wider than 28 display width render full
+        numbered markdown explanations above compact numbered buttons so mobile Feishu never clips meaning."""
+        long = ["保留 v2.3 草稿并在 e2e50c 新版组上继续跑完第 1 轮评审再决定", "回退到 v2.2 基线 8b6ce4d9，重新从第 1 轮开始跑随机 50 道",
+                "两组都停下，先人工核对首轮不单列的 12 道题和 DR 措辞再说"]
+        record = {**self.record, "questions": [{"id": "a", "question": "接下来怎么跑？", "options": [{"label": label} for label in long]}]}
+        form = question_element(record)
+        body = text_of(form)
+        self.assertIn("**选项说明**", body)
+        for index, label in enumerate(long, start=1):
+            self.assertIn(f"{index}. **{label}**", body)
+        buttons = pick_buttons(form)
+        self.assertEqual([b["name"] for b in buttons], ["pick_0", "pick_1", "pick_2", "pick_skip"])
+        self.assertEqual([b["width"] for b in buttons], ["fill", "fill", "fill", "default"])
+        for index, button in enumerate(buttons[:3], start=1):
+            label = button["text"]["content"]
+            self.assertTrue(label.startswith(f"{index}. "))
+            self.assertLessEqual(shown_width(label), 28)
+        holder = next(e for e in walk_dicts(form) if e.get("tag") == "column" and buttons[0] in (e.get("elements") or []))
+        self.assertEqual(holder["elements"], buttons)  # One column: one under another.
+        rows = [e for e in walk_dicts(form) if e.get("tag") == "column_set" and buttons[0] in walk_dicts(e)]
+        self.assertTrue(rows and all(row.get("flex_mode") != "flow" and len(row["columns"]) == 1 for row in rows))
+        # Mid-width options (25..28 display width) stay full-width with verbatim labels and no extra section.
+        medium = ["一" * 13, "二" * 10]
+        med_form = question_element({**record, "questions": [{**record["questions"][0],
+                                                              "options": [{"label": text} for text in medium]}]})
+        self.assertNotIn("**选项说明**", text_of(med_form))
+        med_buttons = pick_buttons(med_form)
+        self.assertEqual([b["text"]["content"] for b in med_buttons[:2]], medium)
+        self.assertEqual([b["width"] for b in med_buttons], ["fill", "fill", "default"])
+        # Extremely long option stays numbered and bounded within 28 display width on its button.
+        huge_btn = pick_buttons(question_element({**record, "questions": [{**record["questions"][0],
+                                                                           "options": [{"label": "长" * 150}]}]}))[0]["text"]["content"]
+        self.assertTrue(huge_btn.startswith("1. ") and huge_btn.endswith("…"))
+        self.assertLessEqual(shown_width(huge_btn), 28)
+
+    def pick_row_sets(self, labels):
+        """The rows of buttons a picks() form with options ``labels`` draws: each row's button names, in order."""
+        record = {**self.record, "questions": [{"id": "a", "question": "怎么办？", "options": [{"label": l} for l in labels]}]}
+        form = question_element(record)
+        sets = [e for e in form["elements"] if e.get("tag") == "column_set" and pick_buttons(e)]
+        return form, sets
+
+    def test_short_options_stand_side_by_side_in_one_row(self):
+        """The owner, 2026-11-24 (T746): one under another, 现在发布（推荐） and 先不发布 were two bars across the card and
+        不回答此题 a small button under them, three rows for three words. Short ones stand in one row that wraps, each as
+        wide as its label, as they did before."""
+        form, sets = self.pick_row_sets(["现在发布（推荐）", "先不发布"])
+        self.assertEqual(len(sets), 1)
+        row = sets[0]
+        self.assertEqual(row["flex_mode"], "flow")
+        self.assertEqual([c["width"] for c in row["columns"]], ["auto"] * 3)
+        self.assertEqual([b["name"] for b in pick_buttons(row)], ["pick_0", "pick_1", "pick_skip"])
+        self.assertTrue(all("width" not in b for b in pick_buttons(form)))
+
+    def test_many_short_options_break_into_rows_that_fit(self):
+        """Four options that together are too wide for a row: rows that wrap, in order, none past PICK_ROW, 不回答此题
+        last; no bar across the card."""
+        labels = ["两项都做（推荐）", "只做任务进程预热", "只做配置变更", "先不做"]
+        form, sets = self.pick_row_sets(labels)
+        self.assertEqual([[b["name"] for b in pick_buttons(row)] for row in sets],
+                         [["pick_0", "pick_1", "pick_2"], ["pick_3", "pick_skip"]])
+        for row in sets:
+            self.assertEqual(row["flex_mode"], "flow")
+            self.assertLessEqual(sum(shown_width(b["text"]["content"]) + PICK_CHROME for b in pick_buttons(row)), PICK_ROW)
+        self.assertTrue(all("width" not in b for b in pick_buttons(form)))
 
     def test_other_cards_keep_the_dropdown(self):
         other = {"id": "b", "question": "顺序？", "options": [{"label": "先后"}]}
@@ -1192,19 +1513,29 @@ class QuestionCardLifecycleTest(TopicFixture, unittest.TestCase):
         self.assertIn(STALE_NOTE, card)
         self.assertNotIn('提交回答', card)
 
-    def test_an_answer_whose_delivery_is_unconfirmed_is_never_closed_as_unhandled(self):
+    def test_an_answer_whose_delivery_is_in_flight_is_not_closed_while_abandoned_uncertain_is(self):
         from covey.app.stale import close_stale_records
         self.record['harness_id'] = 'claude'
         self.path.write_text(json.dumps(self.record))
         record = self.publish()
-        record.update(status='uncertain', answers={})
+        # Transient submitting answers are never closed by stale maintenance.
+        record.update(status='submitting', answers={})
         self.path.write_text(json.dumps(record))
         gateway = SimpleNamespace(apps={'claude': self.app}, runtime=self.app.runtime)
         with FakeCardKit({}) as put, \
                 mock.patch('covey.app.stale._topic_context', return_value=self.ctx):
             self.assertEqual(close_stale_records(gateway, self.ctx, {'stale_questions': [record['token']],
                                                                      'stale_jobs': []}), [])
-        self.assertEqual((json.loads(self.path.read_text())['status'], put.calls), ('uncertain', []))
+        self.assertEqual((json.loads(self.path.read_text())['status'], put.calls), ('submitting', []))
+        # Abandoned uncertain questions surfaced past STALE_DAYS are closed cleanly so the topic unblocks.
+        record.update(status='uncertain', answers={})
+        self.path.write_text(json.dumps(record))
+        with FakeCardKit({}) as put, \
+                mock.patch('covey.app.stale._topic_context', return_value=self.ctx):
+            self.assertEqual(close_stale_records(gateway, self.ctx, {'stale_questions': [record['token']],
+                                                                     'stale_jobs': []}), ['question of job #1'])
+        self.assertEqual(json.loads(self.path.read_text())['status'], 'cancelled')
+        self.assertEqual(len(put.calls), 1)
 
     def test_continuation_updates_saved_question_once_and_rejects_other_topic(self):
         record = self.publish()
@@ -1281,7 +1612,7 @@ class QuestionCardLifecycleTest(TopicFixture, unittest.TestCase):
                               lambda *a: None, lambda *a: None, lambda: None)
         monitor.tick()
         self.assertIn('模型请求重试第 3 次', rendered[-1])
-        self.assertIn('停止按钮', rendered[-1])
+        self.assertIn('点“停止”', rendered[-1])
         self.assertNotIn('上游返回', rendered[-1])
         job.backend_retry = {**job.backend_retry, 'reason': 'Internal Server Error: unknown error'}
         monitor.tick()
@@ -1384,7 +1715,7 @@ class DuplicateCheckpointQuestionTest(TopicFixture, unittest.TestCase):
 
     def test_a_message_reads_no_job_records_while_no_form_is_answered(self):
         # reconcile runs for every message: with no answered form nothing can be retired (S31).
-        from covey.app import checkpoint_questions
+        from covey.app.questions import checkpoint_questions
         read, real = [], checkpoint_questions.directory_store
         self.save({**self.new, 'status': 'pending'})
         with mock.patch.object(checkpoint_questions, 'directory_store', lambda path: read.append(path.name) or real(path)):
@@ -1514,7 +1845,7 @@ class FoldOlderQuestionTest(TopicFixture, unittest.TestCase):
         fold_older_questions(self.base, list(harnesses) or [self.app.questions])
 
     def test_an_unconfirmed_answer_being_resubmitted_is_never_folded(self):
-        """核查已保存回答并继续 writes it back to pending, then submits it: the outbox loop's fold, on its
+        """检查并继续 writes it back to pending, then submits it: the outbox loop's fold, on its
         own thread, waits for both steps and never folds an answer that may have been delivered."""
         job_file = job_path(self.ctx.state_dir, 'om_1105')
         # By hand: the status set back and nothing else, past upsert_job_record's transitions and stamps.
@@ -1568,6 +1899,26 @@ class FoldOlderQuestionTest(TopicFixture, unittest.TestCase):
         self.assertEqual(len(self.painted), 1)
         self.assertIn('question folded token=' + self.old_token, '\n'.join(self.logs))
 
+    def test_fold_older_questions_queries_stores_readonly(self):
+        from covey.core.store import JsonDirectoryStore
+
+        non_readonly = []
+        seen = []
+        real_query = JsonDirectoryStore.query
+
+        def spy_query(store, *args, readonly=False, **filters):
+            if store.directory.name in ('jobs', 'questions'):
+                seen.append((store.directory.name, readonly))
+                if not readonly:
+                    non_readonly.append((store.directory.name, filters))
+            return real_query(store, *args, readonly=readonly, **filters)
+
+        with mock.patch.object(JsonDirectoryStore, 'query', spy_query), \
+                mock.patch.object(self.app.questions, 'fold_question', return_value=False):
+            self.fold()
+        self.assertEqual([name for name, _ in seen], ['questions', 'questions', 'jobs'])
+        self.assertEqual(non_readonly, [])
+
     def test_a_task_still_waiting_for_its_answer_goes_on_as_continued(self):
         job_file = job_path(self.ctx.state_dir, 'om_1105')
         # By hand: the status set back and nothing else, past upsert_job_record's transitions and stamps.
@@ -1600,7 +1951,7 @@ class FoldOlderQuestionTest(TopicFixture, unittest.TestCase):
             'in a task runner': lambda: setattr(self.app.runtime, 'runner', object()),
         }
         for name, change in cases.items():
-            with self.subTest(name), mock.patch('covey.app.questions.runner_alive',
+            with self.subTest(name), mock.patch('covey.app.questions.questions.runner_alive',
                                                 return_value=False) as self.runner_alive:
                 change()
                 before = self.now(self.old_token)
@@ -1687,7 +2038,7 @@ class FoldOlderQuestionTest(TopicFixture, unittest.TestCase):
                 _, chat, _, source, card = self.app.cards.repaint_browse_card.call_args.args
                 self.assertEqual((chat, source), ('oc_chat', message))
                 self.assertEqual(card['body']['elements'][-1]['content'],
-                                 '⚠️ 这组问题已收起，#1106 又提了问题，请在新卡上回答')
+                                 "<font color='red'>●</font> 这组问题已收起，#1106 又提了问题，请在新卡上回答")
                 self.assertIn('已收起 → #1106 又提了问题', text_of(card))
                 self.assertNotIn('"tag": "form"', json.dumps(card))
                 publish.assert_not_called()  # No feedback card opened.
@@ -1705,16 +2056,16 @@ class FoldOlderQuestionTest(TopicFixture, unittest.TestCase):
         self.app.cards.repaint_browse_card = mock.Mock(return_value=True)
         real = self.app.questions.submit_answer
 
-        def racing(*args):
+        def racing(*args, **kw):
             self.fold()  # The outbox poll, between the click reading the form and the answer's own check.
-            return real(*args)
+            return real(*args, **kw)
         for message, value in (('om_card_om_1105', {}), ('om_feedback_card', {'mode': 'feedback_submit'})):
             with self.subTest(value), mock.patch.object(self.app.questions, 'submit_answer', side_effect=racing):
                 self.save(self.old)
                 self.assertTrue(self.click(message, **value))
                 _, _, _, source, card = self.app.cards.repaint_browse_card.call_args.args
                 self.assertEqual(source, message)
-                self.assertIn('⚠️ 这组问题已收起', text_of(card))
+                self.assertIn("<font color='red'>●</font> 这组问题已收起", text_of(card))
                 self.assertEqual(self.now(self.old_token)['status'], 'superseded')
         self.app.messenger.send_message.assert_not_called()
 
@@ -1733,9 +2084,9 @@ class FoldOlderQuestionTest(TopicFixture, unittest.TestCase):
         self.assertEqual(source, 'om_note_card')
         new, old = clock(self.new['created_at']), clock(self.old['created_at'])
         self.assertEqual([e['content'] for e in card['body']['elements'][:2]], [
-            f'📝 **这条消息还没发给模型**：{new} 的 2 道题还没答，提交回答时会一起带上',
+            f'**这条消息还没发给模型**：{new} 的 2 道题还没答，提交回答时会一起带上',
             f'{old} 的提问已收起，改等 {new} 的 2 道题。'])  # By the time they were asked, no task numbers (T666).
-        # Its buttons act on #1106's questions: 作为问题反馈发送 sends it as their feedback.
+        # Its buttons act on #1106's questions: 当反馈发出 sends it as their feedback.
         with mock.patch.object(self.app.questions, 'submit_question_feedback') as feedback:
             self.app.questions.note_action(self.ctx, 'oc_chat', {'token': note['token'], 'verb': 'feedback'}, 'om_fb')
         self.assertEqual(feedback.call_args.args[:4], (self.ctx, 'oc_chat', self.new_token, '另外看看日志'))
@@ -1784,7 +2135,7 @@ class QuestionRecoveryTest(QuestionFixture, unittest.TestCase):
         """A deferred checkpoint-question job already settled as failed must not have its updated_at refreshed on
         every Bridge restart (T138)."""
         from covey.core.jobs import job_path, upsert_job_record
-        from covey.app.questions import retry_hint
+        from covey.app.questions.questions import retry_hint
 
         key = "job-already-failed"
         upsert_job_record(self.ctx.state_dir, key, job_id=50, topic_id=self.job.topic_id, chat_id="oc_chat",
@@ -1934,3 +2285,78 @@ class SettledStampTest(unittest.TestCase):
     def test_a_write_that_does_not_move_the_status_stamps_nothing(self):
         record = update_question(self.path, lambda row: {**row, "mirror_state": "sent"})
         self.assertEqual(set(record) - {"mirror_state"}, {"token", "status", "created_at"})
+
+
+class CardLanesFollowUpOrderTest(unittest.TestCase):
+    def test_primary_follow_ups_run_before_beside_items(self):
+        from covey.app import card_lanes
+
+        order = []
+        with card_lanes.collecting() as later:
+            card_lanes.after_ack(lambda: order.append("beside-1"), beside=True)
+            card_lanes.after_ack(lambda: order.append("primary-1"))
+            card_lanes.after_ack(lambda: order.append("beside-2"), beside=True)
+            card_lanes.after_ack(lambda: order.append("primary-2"))
+        card_lanes.run_follow_ups(later, lambda _: None)
+        self.assertEqual(order, ["primary-1", "primary-2", "beside-1", "beside-2"])
+
+
+class WebAnswerSourceOpAndPaintTest(QuestionFixture, unittest.TestCase):
+    def test_live_web_answer_stamps_source_op_without_message_id(self):
+        from covey.app import card_lanes
+
+        painted = []
+        self.app.questions.paint_question_state = lambda ctx, record: painted.append(record["status"])
+        with card_lanes.collecting() as later:
+            self.app.questions.submit_answer(self.ctx_topic, "oc_chat", self.token, {"answer_0": "全部"}, "web-op-live-1")
+        rows = [json.loads(line) for line in self.ctx_topic.history_path.read_text().splitlines() if line.strip()]
+        self.assertEqual(rows[-1].get("source_op"), "op-live-1")
+        self.assertNotIn("message_id", rows[-1])
+        card_lanes.run_follow_ups(later, lambda _: None)
+        self.assertEqual(painted, ["answered"])
+
+    def test_offline_web_answer_queues_continuation_before_single_answered_paint(self):
+        from support.records import write_job
+        from covey.app import card_lanes
+        from covey.app.web import web_pairing
+        from covey.core.state import write_json
+
+        self.app.runtime.jobs.live_job = lambda topic_id, chat_id, job_id=None: None
+        cp_path = self.ctx_topic.state_dir / "cp.json"
+        write_job(
+            self.ctx_topic.state_dir,
+            "orig-k1",
+            topic_id=self.ctx_topic.topic_id,
+            chat_id="oc_chat",
+            job_id=self.record["job_id"],
+            status="waiting_user",
+            model="opus",
+            effort="high",
+            checkpoint_path=str(cp_path),
+        )
+        write_json(cp_path, {"requires_user": True})
+        order = []
+        self.app.questions.paint_question_state = lambda ctx, record: order.append(("paint", record["status"]))
+
+        def fake_enqueue(ctx, text, chat, msg_id, prior, **kwargs):
+            order.append(("enqueue", msg_id))
+            return SimpleNamespace(job_id=88)
+
+        self.app.questions.enqueue_continuation = fake_enqueue
+        with card_lanes.collecting() as later:
+            self.app.questions.submit_answer(self.ctx_topic, "oc_chat", self.token, {"answer_0": "全部"}, "web-op-cont-1")
+        self.assertEqual(order, [])
+        card_lanes.run_follow_ups(later, lambda _: None)
+        self.assertEqual(order, [("enqueue", "answer-" + self.token), ("paint", "answered")])
+
+        rows = [json.loads(line) for line in self.ctx_topic.history_path.read_text().splitlines() if line.strip()]
+        self.assertEqual(rows[-1].get("source_op"), "op-cont-1")
+        self.assertNotIn("message_id", rows[-1])
+
+        saved_q = json.loads(self.path.read_text())
+        self.assertEqual(saved_q["status"], "answered")
+        self.assertEqual(saved_q["continuation_job_id"], 88)
+
+        paired = list(web_pairing.pair([rows[-1]], [{"job_id": 88, "message_id": "answer-" + self.token, "status": "running"}], [saved_q]))
+        self.assertEqual(len(paired), 1)
+        self.assertIsNotNone(paired[0][2])

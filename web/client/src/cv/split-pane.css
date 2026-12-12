@@ -1,0 +1,656 @@
+/* 桌面端每窗格标签栏与二叉树分屏样式：全量声明在 @layer ui / desktop 内，零裸 hex、零违规媒体查询断点，严守移动端零影响。 */
+
+@keyframes sp-focus-flash {
+  0% {
+    opacity: 1;
+    transform: scaleX(0.35);
+  }
+  40% {
+    opacity: 1;
+    transform: scaleX(1);
+  }
+  100% {
+    opacity: 1;
+    transform: scaleX(1);
+  }
+}
+
+@layer ui {
+  /* 工作区主内容行容器（桌面端并排承载 .sp-stage 与 .gnr-rail，移动端保持纵向透传） */
+  .cv .ws-body {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    position: relative;
+  }
+
+  /* 保活窗格内容承载层：单屏与手机端与 .kp 保持一致的纵向弹性盒，切分屏不换父节点 */
+  .cv .kp-body {
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    position: relative;
+  }
+}
+
+@layer desktop {
+  /* 1024px 档分屏自动收成的 52px 图标轨（可手动展开，留足 44px 按钮加 1px 右边框空间） */
+  .cv:not(.m) .side.a-side.mini.split-mini {
+    width: 52px;
+    min-width: 52px;
+    padding: 0 2px;
+  }
+
+  .cv:not(.m) .side.a-side.mini.split-mini .brand {
+    gap: 6px;
+    padding: 10px 0 8px;
+  }
+
+  .cv:not(.m) .side.a-side.mini.split-mini .row,
+  .cv:not(.m) .side.a-side.mini.split-mini .search {
+    width: 44px;
+  }
+
+  /* ⌘K 行尾「旁边打开」按钮 */
+  .cv:not(.m) .qs-split-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    margin-left: 4px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--t3);
+    cursor: pointer;
+    flex: none;
+    opacity: 0.72;
+    transition: background-color 120ms ease, color 120ms ease, opacity 120ms ease;
+  }
+
+  .cv:not(.m) .qs-row.on .qs-split-btn,
+  .cv:not(.m) .qs-split-btn:hover {
+    opacity: 1;
+    color: var(--t1);
+    background: var(--bg-hover);
+  }
+
+  .cv:not(.m) .qs-split-btn > svg {
+    width: 14px;
+    height: 14px;
+  }
+
+  /* 1. 桌面贴边铺满主舞台（单屏/多屏共享同一无外边距、无外圆角舞台容器） */
+  .cv:not(.m) .ws-body {
+    flex-direction: row;
+    gap: 0;
+    padding: 0;
+  }
+
+  .cv:not(.m) .ws-body.is-settings {
+    gap: 0;
+    padding: 0;
+  }
+
+  .cv:not(.m) .sp-stage {
+    --bg: var(--d-paper-bg);
+    --ptb-h: 38px;
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    margin: 0;
+    border-radius: 0;
+    border: 0;
+    background: var(--d-paper-bg);
+    box-shadow: none;
+    overflow: hidden;
+  }
+
+  .cv:not(.m) .ws-body > .sp-stage {
+    margin: 0;
+  }
+
+  /* 并排（含临时最大化）时每个窗格分组与它专属的 38px 标签栏按同一套 --sr-<id> 比例变量绝对定位，拖分割线零重绘、零卸载 */
+  .cv:not(.m) .sp-stage.is-split {
+    display: block;
+  }
+
+  .cv:not(.m) .sp-stage.is-split > .ptb {
+    position: absolute;
+    z-index: 5;
+    box-sizing: border-box;
+  }
+
+  .cv:not(.m) .sp-stage.is-split > .kp[data-sp="1"] {
+    position: absolute;
+    padding-top: var(--ptb-h);
+    box-sizing: border-box;
+  }
+
+  /* 拖拽分割线期间屏蔽子窗格与标签栏指针命中，避免 iframe / 选中文字掉帧 */
+  .cv:not(.m) .sp-stage[data-resizing="1"] > .kp,
+  .cv:not(.m) .sp-stage[data-resizing="1"] > .ptb {
+    user-select: none;
+    pointer-events: none;
+  }
+
+  /* 2. 分屏窗格容器查询与单层页头守卫（单屏态 .kp 也建立定位上下文，确保 .sp-drop 落位框不盖住顶上 38px 标签栏） */
+  .cv:not(.m) .sp-stage > .kp {
+    position: relative;
+  }
+
+  .cv:not(.m) .sp-stage > .kp[data-sp="1"] {
+    position: relative;
+    overflow: hidden;
+    background: var(--d-paper-bg);
+    container-type: inline-size;
+    container-name: pane;
+  }
+
+  /* 多窗格态每格只留 38px 独立标签栏，隐藏页面内部 44px .hd（单屏时页面 .hd 照常展示） */
+  .cv:not(.m) .sp-stage > .kp[data-sp="1"] .kp-body .hd {
+    display: none;
+  }
+
+  /* 3. 每窗格 38px 标签栏多窗格态：聚焦顶沿 2px 品牌细线、非聚焦退 --ui-inset、标签栏内插入线与按需动作按钮 */
+  .cv:not(.m) .ptb.is-multi:not(.is-focused) {
+    background: var(--ui-inset);
+  }
+
+  .cv:not(.m) .ptb.is-multi:not(.is-focused) .wt-strip-wrap::before {
+    background: linear-gradient(to right, var(--ui-inset) 15%, transparent);
+  }
+
+  .cv:not(.m) .ptb.is-multi:not(.is-focused) .wt-strip-wrap::after {
+    background: linear-gradient(to left, var(--ui-inset) 15%, transparent);
+  }
+
+  .cv:not(.m) .ptb.is-multi:not(.is-focused) .wt-tab.on {
+    background: var(--ui-surface);
+    color: var(--ui-ink-2);
+    font-weight: 500;
+  }
+
+  .cv:not(.m) .ptb.is-multi.is-focused::before {
+    content: "";
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: 2px;
+    background: var(--ui-brand);
+    z-index: 6;
+    pointer-events: none;
+  }
+
+  .cv:not(.m) .ptb.is-multi[data-pane-flash]::before {
+    animation: sp-focus-flash 380ms ease-out;
+  }
+
+  .cv:not(.m) .ptb-acts {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    flex: none;
+    margin-left: 4px;
+  }
+
+  .cv:not(.m) .ptb-act,
+  .cv:not(.m) .sp-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: 0;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--ui-ink-3);
+    cursor: pointer;
+    flex: none;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .cv:not(.m) .ptb-act > svg,
+  .cv:not(.m) .sp-btn > svg,
+  .cv:not(.m) .sp-ic {
+    width: 14px;
+    height: 14px;
+    display: block;
+    flex: none;
+  }
+
+  .cv:not(.m) .ptb-act:hover:not(:disabled),
+  .cv:not(.m) .sp-btn:hover,
+  .cv:not(.m) .sp-btn.on {
+    background: var(--ui-hover);
+    color: var(--ui-ink);
+  }
+
+  .cv:not(.m) .ptb-act.is-on {
+    background: var(--ui-brand-tint);
+    color: var(--ui-brand-ink);
+  }
+
+  /* 标签栏内拖拽插入线（同组换位与跨组移签） */
+  .cv:not(.m) .wt-tab.drop-before::before {
+    content: "";
+    display: block;
+    position: absolute;
+    left: -3px;
+    top: 4px;
+    bottom: 4px;
+    width: 2px;
+    height: auto;
+    transform: none;
+    border-radius: 2px;
+    background: var(--ui-brand);
+    z-index: 4;
+    pointer-events: none;
+  }
+
+  .cv:not(.m) .wt-tab.drop-after::before {
+    content: "";
+    display: block;
+    position: absolute;
+    left: auto;
+    right: -3px;
+    top: 4px;
+    bottom: 4px;
+    width: 2px;
+    height: auto;
+    transform: none;
+    border-radius: 2px;
+    background: var(--ui-brand);
+    z-index: 4;
+    pointer-events: none;
+  }
+
+  .cv:not(.m) .wt-strip.is-empty-drop {
+    background: var(--ui-brand-tint);
+    box-shadow: inset 0 0 0 1.5px var(--ui-brand);
+    border-radius: var(--ui-r-ctl);
+  }
+
+  /* 4. 分屏「⋯」更多菜单浮层（含专项 对话/简报/记忆 切换与窗格操作） */
+  .cv:not(.m) .sp-more-pop {
+    padding: 4px;
+    max-height: min(460px, 78dvh);
+    overflow-y: auto;
+  }
+
+  .cv:not(.m) .wt-menu-note {
+    padding: 2px 10px 6px;
+    font-size: 12px;
+    line-height: 1.35;
+    color: var(--t3);
+  }
+
+  .cv:not(.m) .sp-more-pop.is-members,
+  .cv:not(.m) .sp-more-pop.is-session,
+  .cv:not(.m) .sp-more-pop.is-rename {
+    padding: 8px;
+  }
+
+  .cv:not(.m) .sp-more-subtabs {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 2px;
+    padding: 2px;
+    margin: 2px;
+    border-radius: 8px;
+    background: var(--ui-field);
+  }
+
+  .cv:not(.m) .sp-more-subtab {
+    height: 26px;
+    padding: 0 6px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--ui-ink-2);
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background-color 120ms ease, color 120ms ease;
+  }
+
+  .cv:not(.m) .sp-more-subtab:hover {
+    color: var(--ui-ink);
+  }
+
+  .cv:not(.m) .sp-more-subtab.on {
+    background: var(--ui-surface);
+    color: var(--ui-ink);
+    font-weight: 600;
+    box-shadow: var(--ui-shadow-btn);
+  }
+
+  .cv:not(.m) .sp-more-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    text-decoration: none;
+  }
+
+  .cv:not(.m) .sp-more-item.is-pri {
+    color: var(--accent-t);
+    font-weight: 600;
+  }
+
+  .cv:not(.m) .sp-more-ic {
+    width: 14px;
+    height: 14px;
+    flex: none;
+    color: var(--t3);
+  }
+
+  .cv:not(.m) .sp-more-item:hover .sp-more-ic,
+  .cv:not(.m) .sp-more-item.is-pri .sp-more-ic {
+    color: inherit;
+  }
+
+  .cv:not(.m) .sp-more-tx {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  .cv:not(.m) .sp-more-cnt {
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+    color: var(--t3);
+    flex: none;
+  }
+
+  .cv:not(.m) .sp-more-chev {
+    width: 14px;
+    height: 14px;
+    color: var(--t3);
+    flex: none;
+  }
+
+  .cv:not(.m) .sp-more-subhead {
+    display: flex;
+    align-items: center;
+    padding-bottom: 8px;
+    margin-bottom: 8px;
+    border-bottom: 1px solid var(--hairline);
+  }
+
+  .cv:not(.m) .sp-more-back {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    border: 0;
+    background: transparent;
+    color: var(--t1);
+    font-size: 13px;
+    font-weight: 600;
+    padding: 2px 4px;
+    border-radius: 6px;
+    cursor: pointer;
+  }
+
+  .cv:not(.m) .sp-more-back:hover {
+    background: var(--bg-hover);
+  }
+
+  .cv:not(.m) .sp-more-rename .rn-edit {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    width: 100%;
+  }
+
+  .cv:not(.m) .sp-more-rename .rn-input {
+    width: 100%;
+    box-sizing: border-box;
+  }
+
+  .cv:not(.m) .sp-more-confirm {
+    padding: 6px 8px;
+  }
+
+  .cv:not(.m) .sp-more-said {
+    padding: 6px 8px;
+    font-size: 12px;
+    color: var(--t3);
+    line-height: 1.4;
+  }
+
+  .cv:not(.m) .sp-more-said.bad {
+    color: var(--fail-t);
+  }
+
+  .cv:not(.m) .sp-more-members .mm-list {
+    max-height: 300px;
+    overflow-y: auto;
+  }
+
+  /* 分屏窗格内看板与对话宽度自适应（按各自窗格净宽而非全局 .main 宽度） */
+  @container pane (max-width: 879px) {
+    .cv:not(.m) .sp-stage > .kp[data-sp="1"] .nb-grid {
+      grid-template-columns: minmax(0, 1fr);
+    }
+  }
+
+  @container pane (max-width: 859px) {
+    .cv:not(.m) .sp-stage > .kp[data-sp="1"] .jr,
+    .cv:not(.m) .sp-stage > .kp[data-sp="1"] .jr-card {
+      display: none;
+    }
+  }
+
+  /* 窄分屏窗格下收紧悬浮输入卡外边距，保证正文与输入宽度都不被挤压 */
+  @container pane (max-width: 560px) {
+    .cv:not(.m) .sp-stage > .kp[data-sp="1"] .d-comp-dock {
+      padding: 6px var(--sp-3) var(--sp-3);
+    }
+
+    .cv:not(.m) .sp-stage > .kp[data-sp="1"] .d-comp-dock .composer {
+      padding: 10px var(--sp-3) var(--sp-2);
+    }
+  }
+
+  /* 5. 1px 发丝分割线 + 8px 透明拖拽热区（每次劈分一条，位置由外壳按二叉树几何写在行内） */
+  .cv:not(.m) .sp-div {
+    position: absolute;
+    z-index: 8;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    touch-action: none;
+  }
+
+  .cv:not(.m) .sp-div::before {
+    content: "";
+    position: absolute;
+    background: var(--pane-divider);
+    transition: background-color 140ms ease;
+  }
+
+  .cv:not(.m) .sp-div-v {
+    top: 0;
+    bottom: 0;
+    left: var(--sp-col, 50%);
+    width: 8px;
+    margin-left: -4px;
+    cursor: col-resize;
+  }
+
+  .cv:not(.m) .sp-div-v::before {
+    top: 0;
+    bottom: 0;
+    left: 50%;
+    width: 1px;
+  }
+
+  .cv:not(.m) .sp-div-h {
+    left: 0;
+    right: 0;
+    top: var(--sp-row, 50%);
+    height: 8px;
+    margin-top: -4px;
+    cursor: row-resize;
+  }
+
+  .cv:not(.m) .sp-div-h::before {
+    left: 0;
+    right: 0;
+    top: 50%;
+    height: 1px;
+  }
+
+  .cv:not(.m) .sp-div-grip {
+    position: relative;
+    border-radius: 2px;
+    background: var(--pane-grip);
+    opacity: 0;
+    transition: opacity 140ms ease, background-color 140ms ease;
+  }
+
+  .cv:not(.m) .sp-div-v .sp-div-grip {
+    width: 3px;
+    height: 28px;
+  }
+
+  .cv:not(.m) .sp-div-h .sp-div-grip {
+    width: 28px;
+    height: 3px;
+  }
+
+  .cv:not(.m) .sp-div:hover::before,
+  .cv:not(.m) .sp-div:focus-visible::before {
+    background: var(--pane-focus-bar);
+  }
+
+  .cv:not(.m) .sp-div:hover .sp-div-grip,
+  .cv:not(.m) .sp-div:focus-visible .sp-div-grip {
+    opacity: 1;
+    background: var(--pane-focus-bar);
+  }
+
+  /* 6. 28% 边缘拖拽停靠与中央移入半透明预览层（多窗格下避开顶部 38px 标签栏） */
+  .cv:not(.m) .sp-drop {
+    position: absolute;
+    inset: 0;
+    z-index: 12;
+    pointer-events: none;
+  }
+
+  .cv:not(.m) .sp-stage.is-split > .kp[data-sp="1"] .sp-drop {
+    top: var(--ptb-h);
+  }
+
+  .cv:not(.m) .sp-drop-box {
+    position: absolute;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--drop-bg);
+    border: 1.5px dashed var(--drop-line);
+    border-radius: 8px;
+    transition: inset 90ms ease;
+  }
+
+  .cv:not(.m) .sp-drop.zone-left .sp-drop-box {
+    top: 6px;
+    bottom: 6px;
+    left: 6px;
+    right: 50%;
+  }
+
+  .cv:not(.m) .sp-drop.zone-right .sp-drop-box {
+    top: 6px;
+    bottom: 6px;
+    left: 50%;
+    right: 6px;
+  }
+
+  .cv:not(.m) .sp-drop.zone-top .sp-drop-box {
+    top: 6px;
+    bottom: 50%;
+    left: 6px;
+    right: 6px;
+  }
+
+  .cv:not(.m) .sp-drop.zone-bottom .sp-drop-box {
+    top: 50%;
+    bottom: 6px;
+    left: 6px;
+    right: 6px;
+  }
+
+  .cv:not(.m) .sp-drop.zone-center .sp-drop-box {
+    inset: 10px;
+  }
+
+  .cv:not(.m) .sp-drop-lbl {
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-size: 12px;
+    font-weight: 600;
+    background: var(--drop-pill-bg);
+    color: var(--drop-pill-fg);
+    box-shadow: var(--shadow-sm);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .cv:not(.m) .sp-drag-ghost {
+    position: fixed;
+    top: 0;
+    left: 0;
+    z-index: 90;
+    pointer-events: none;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 300px;
+    padding: 4px 10px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 500;
+    background: var(--surface);
+    color: var(--t1);
+    border: 1px solid var(--hairline-strong);
+    box-shadow: var(--shadow);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .cv:not(.m) .sp-drag-hint {
+    color: var(--ui-ink-3);
+    font-weight: 400;
+  }
+
+  /* 7. 托管水印局部避让（严守零 badge-lift）：仅右下角唯一叶子窗格让出 118px，其余分屏格零偏移 */
+  .cv:not(.m).has-plat-badge .sp-stage.is-split > .kp[data-corner="other"] .d-comp-dock .composer .bar,
+  .cv:not(.m).has-plat-badge .sp-stage.is-split > .kp[data-corner="other"] .pj-ended-bar .pj-ended-inner {
+    padding-right: 0;
+  }
+
+  .cv:not(.m).has-plat-badge .sp-stage.is-split > .kp[data-corner="bottom-right"] .d-comp-dock .composer .bar,
+  .cv:not(.m).has-plat-badge .sp-stage.is-split > .kp[data-corner="bottom-right"] .pj-ended-bar .pj-ended-inner {
+    padding-right: var(--wm-clear);
+  }
+
+  .cv:not(.m).has-plat-badge .sp-stage.is-split > .kp[data-corner="bottom-right"] .nb-board {
+    padding-bottom: 72px;
+  }
+}

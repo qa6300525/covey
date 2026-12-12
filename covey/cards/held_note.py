@@ -1,5 +1,5 @@
 """A held note's card: a message sent while the topic's questions wait, saved to go with the answer
-(app/held_notes.py keeps the record and handles its buttons)."""
+(app/questions/held_notes.py keeps the record and handles its buttons)."""
 from __future__ import annotations
 
 from covey.cards.elements import button_look, callback_button, card, fold, grey, md, plain, row
@@ -7,12 +7,12 @@ from covey.cards.trace_view import clock
 
 NOTE_KIND = "bridge_note"
 LABEL = {
-    "held": "📝 **这条消息还没发给模型**：{waiting}还没答，提交回答时会一起带上",
+    "held": "**这条消息还没发给模型**：{waiting}还没答，提交回答时会一起带上",
     "next_round": "↪ **留作下一轮**：{waiting}回答后单独排队执行",
     "withdrawn": "**已撤回**，这条补充不会发送",
 }
-ANSWER_REQUIRED = "要模型现在就看到它，点“作为问题反馈发送”（问题交回模型重新考虑）；这条消息不算问题的回答。"
-FEEDBACK_LABEL = "作为问题反馈发送"
+ANSWER_REQUIRED = "要模型现在就看到它，点“当反馈发出”（问题交回模型重新考虑）；这条消息不算问题的回答。"
+FEEDBACK_LABEL = "当反馈发出"
 # ANSWER_REQUIRED's one grey line under the buttons, which opens on it (``note_card``).
 ANSWER_GIST = f"怎么处理：要模型现在就看到它，点“{FEEDBACK_LABEL}”"
 
@@ -52,12 +52,12 @@ def note_card(record):
         kind = "问题反馈" if record.get("response_kind") == "feedback" else "回答"
         # Without a job the answer that took it is still being sent, or its delivery is unconfirmed.
         head = (f"✓ **已随{kind}一起提交**" if record.get("job_id")
-                else f"⏳ **已随{kind}一起发送**，送达状态见问题卡片；不会重复发送")
+                else f"**已随{kind}一起发送**，送达状态见问题卡片；不会重复发送")
     elif status == "queued":
         head = ("✓ **已排成下一轮**，在回答之后执行" if record.get("job_id")
-                else "⏳ **已提交单独排队**，送达未确认；不会重复发送")
+                else "**已提交单独排队**，送达未确认；不会重复发送")
     elif status == "steered":
-        head = ("⏳ **已作为补充送入这一轮**，送达未确认" if record.get("unconfirmed")
+        head = ("**已作为补充送入这一轮**，送达未确认" if record.get("unconfirmed")
                 else "✓ **已补充到这一轮**，紧跟在回答之后")
     else:
         head = LABEL.get(status, status).replace("{waiting}", waiting_text(record))
@@ -80,7 +80,7 @@ def note_card(record):
                               for label, verb in buttons), flex="flow"))
         elements.append(quiet_fold("note_help", ANSWER_GIST, ANSWER_REQUIRED))
     summary = {"held": "补充已保存，随回答提交", "next_round": "补充留作下一轮"}.get(status, "补充")
-    return card(elements, summary, update_multi=True)
+    return card(elements, summary, update_multi=True, padding="12px")
 
 
 def feedback_chooser(topic_id, token, pending):
@@ -88,4 +88,4 @@ def feedback_chooser(topic_id, token, pending):
     return card([md("请选择要反馈的一组问题；其他问题保留待答。"), *(
         callback_button(f"反馈第 {i + 1} 组：{q['questions'][0]['question'][:40]}", {
             "kind": NOTE_KIND, "topic_id": topic_id, "token": token, "verb": "feedback", "question_token": q["token"]})
-        for i, q in enumerate(pending))])
+        for i, q in enumerate(pending))], "选一组问题反馈", padding="12px")

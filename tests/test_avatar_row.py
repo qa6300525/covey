@@ -8,7 +8,7 @@ without its picture; a topic has no picture, its T number is its badge (T638).""
 from __future__ import annotations
 
 import json
-import os
+import struct
 from html import unescape
 import tempfile
 import unittest
@@ -110,7 +110,7 @@ class RowTest(unittest.TestCase):
         self.assertTrue(text_of(row).startswith("**发布 · 负责人** <font color='grey'>回你 20:41「"))
         self.assertIsNone(tag(row))
         self.assertTrue(text_of(speaker_row(self.meta("专项「发布」· 负责人", "done"))).startswith(
-            "**发布 · 负责人** <font color='grey'>汇报你 20:41 交代的事"))
+            "**发布 · 负责人** <font color='grey'>汇报你 20:41 问的事"))
         self.assertEqual(("等你", "orange"), tag(speaker_row(self.meta("专项「发布」· 负责人", "waiting"))))
 
     def test_a_topic_s_row_has_its_t_number_as_its_badge_and_its_state_as_the_tag(self):
@@ -120,7 +120,7 @@ class RowTest(unittest.TestCase):
             # The badge in the picture's place, a picture given or not; the title alone after it.
             self.assertEqual(("<font color='white'>**T623**</font>", "topic-7"), badge_of(row))  # 623 × 5 % 12.
             self.assertTrue(text_of(row).startswith("**工作台私聊密度** <text_tag"))
-        self.assertTrue(text_of(speaker_row(self.meta("T623 x", "done"))).endswith("做完了你 20:41 交代的事</font> <font color='grey'>›</font>"))
+        self.assertTrue(text_of(speaker_row(self.meta("T623 x", "done"))).endswith("你 20:41 问的事有结果了</font> <font color='grey'>›</font>"))
         self.assertEqual(URL, badge_of_link(speaker_row(self.meta("T623 x", "done"))))  # The badge opens it too.
         self.assertEqual("", link_of(speaker_row(self.meta("T623 x", "done"), url="")))  # In its own thread: no link.
 
@@ -176,14 +176,14 @@ class RowTest(unittest.TestCase):
 
     def test_an_answer_card_takes_the_block_into_its_row_which_is_the_way_back(self):
         block = ask_block("看板改成彩色块", at="20:41", url=URL, who="管家", doing="answer", avatar="img_b")
-        facts = facts_element(input_parts("Claude Code", "Claude 自带", "Opus 5.5", "xhigh", False, "covey"),
+        facts = facts_element(input_parts("Claude Code", "Claude 自带", "Opus 5.5", "xhigh", "covey"),
                               [figure("用时", "12分40秒")], link="T9")
         built = answer_card("好了", "管家 · 好了", tail=[facts], head=[block])
         self.assertNotIn("header", built)
         self.assertEqual(("6px", "10px 12px 10px 12px"), (built["body"]["vertical_spacing"], built["body"]["padding"]))
         body = built["body"]["elements"]
-        # The row (a link back to his message), the answer, the lines: no grey block, no 看你那句 › at the end, and no
-        # line of his words (the butler's row quotes them itself).
+        # The row (a link back to his message), the answer, a hairline rule, the lines: no grey block, no 看你那句 ›
+        # at the end, and no line of his words (the butler's row quotes them itself).
         self.assertEqual(["interactive_container", "markdown", "hr", "markdown"], [element["tag"] for element in body])
         self.assertEqual(URL, link_of(body[0]))
         self.assertNotIn("看你那句", json.dumps(built, ensure_ascii=False))
@@ -191,6 +191,10 @@ class RowTest(unittest.TestCase):
         quiet = answer_card("好了", "s", head=[ask_block("看板改成彩色块", who="管家")])  # No link: nothing to link back.
         self.assertEqual(2, len(quiet["body"]["elements"]))
         self.assertEqual("markdown", quiet["body"]["elements"][0]["tag"])  # The row without a picture.
+        # A bordered fold right above facts needs no extra hr (avoids double borders).
+        folded = answer_card("<details><summary>明细</summary>\nok\n</details>", "s", tail=[facts], head=[block])
+        self.assertEqual(["interactive_container", "collapsible_panel", "markdown"],
+                         [element["tag"] for element in folded["body"]["elements"]])
 
     def test_a_topic_s_or_a_lead_s_row_has_his_words_one_line_under_it(self):
         block = ask_block("把话题里的卡片和私聊区对齐，任务详情不要了，下载按钮也不要了，换配置做小", at="14:43", url=URL,
@@ -214,7 +218,7 @@ class RowTest(unittest.TestCase):
 
 
 class FactsTest(unittest.TestCase):
-    parts = input_parts("Claude Code", "Claude 自带", "Opus 5.5", "xhigh", False, "covey")
+    parts = input_parts("Claude Code", "Claude 自带", "Opus 5.5", "xhigh", "covey")
     out = [figure("用时", "12分40秒"), "**41** <font color='grey'>token/s</font>", figure("token", "76万"),
            figure("缓存命中", "92%")]
 
@@ -226,7 +230,7 @@ class FactsTest(unittest.TestCase):
         self.assertTrue(lines[0].startswith("<font color='grey'>输入</font> "))
         self.assertTrue(lines[1].startswith("<font color='grey'>输出</font> "))
         plain = element["content"].replace(" ", " ").replace("⁠", "")
-        for words in ("Claude Code", "Claude 自带", "Opus 5.5", "思考 xhigh", "脱敏关", "covey", "用时", "12分40秒", "41", "token/s",
+        for words in ("Claude Code", "Claude 自带", "Opus 5.5", "思考 xhigh", "covey", "用时", "12分40秒", "41", "token/s",
                       "76万", "缓存命中", "92%"):
             self.assertIn(words, plain)
         self.assertNotIn("background", json.dumps(element))
@@ -266,7 +270,7 @@ class RelayTest(unittest.TestCase):
 
     def test_the_foot_has_the_whole_input_and_output_the_change_line_and_the_links(self):
         change = {"commit": "a6bc148d38ce", "deployed": "第 322 代", "verified": "全量通过", "not_found": ["a6bc148d38ce"]}
-        parts = input_parts("Claude Code", "Claude 自带", "Opus 5.5", "xhigh", False, "covey")
+        parts = input_parts("Claude Code", "Claude 自带", "Opus 5.5", "xhigh", "covey")
         built, _ = relay_card("T623", DONE, text="## 结论\n好了\n\n" + "细节很多。" * 60, change=change, inputs=parts,
                               outputs=[figure("用时", "1分"), figure("token", "76万"), figure("缓存命中", "92%")],
                               url=TOPIC_URL, ask=self.asked())
@@ -277,7 +281,7 @@ class RelayTest(unittest.TestCase):
         facts = built["body"]["elements"][-2]  # Over the line where a reply goes (T647 P1-A3).
         self.assertEqual("answer_facts", facts["element_id"])
         plain = facts["content"].replace(" ", " ").replace("⁠", "")
-        for words in ("输入", "Claude Code", "Claude 自带", "Opus 5.5", "思考 xhigh", "脱敏关", "covey", "输出", "用时", "token",
+        for words in ("输入", "Claude Code", "Claude 自带", "Opus 5.5", "思考 xhigh", "covey", "输出", "用时", "token",
                       "缓存命中", "改动", "a6bc148"):
             self.assertIn(words, plain)
         # One way in, the row (the owner, 2026-11-22: 进话题做到卡头 T 号和标题上): no 进话题 › or 看你那句 › at the end.
@@ -415,7 +419,7 @@ class OwnerSendTest(unittest.TestCase):
 
 class LinkedTest(unittest.TestCase):
     def test_a_t_number_inside_the_reply_s_fold_is_a_link_and_the_artifacts_panel_is_left_alone(self):
-        from covey.app.relay_send import linked
+        from covey.app.butler.relay_send import linked
         from covey.cards.answer_card import ARTIFACTS_ID
         from covey.cards.elements import markdown_panel
 
@@ -445,19 +449,27 @@ class AvatarsTest(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.state = Path(self.tmp.name)
 
-    def test_the_pool_is_twenty_files_that_are_there_and_the_butler_has_its_own(self):
-        self.assertEqual(20, len(set(avatars.POOL)))
+    def test_the_pool_files_exist_in_hd_and_the_butler_has_its_own(self):
+        self.assertEqual(79, len(set(avatars.POOL)))
         for name in (*avatars.POOL, avatars.BUTLER):
-            self.assertTrue(avatars.asset(name).is_file(), name)
+            path = avatars.asset(name)
+            self.assertTrue(path.is_file(), name)
+            head = path.read_bytes()[:26]
+            self.assertEqual(head[:8], b"\x89PNG\r\n\x1a\n", name)
+            self.assertEqual((480, 480), struct.unpack(">II", head[16:24]), name)
         self.assertIsNone(avatars.asset("../x"))
         self.assertIsNone(avatars.asset("nobody"))
         self.assertIsNone(avatars.asset("topic"))  # A topic's T number is its badge (T638): no picture to upload.
-        self.assertEqual({"G": 6, "M": 6, "s": 8}, {k: sum(n[0] == k for n in avatars.POOL) for k in "GMs"})
+        self.assertEqual(
+            {"bot": 8, "G": 4, "sea": 3, "meme": 64},
+            {k: sum(n.startswith(f"{k}-") for n in avatars.POOL) for k in ("bot", "G", "sea", "meme")},
+        )
 
     def test_a_lead_keeps_its_picture_and_the_leads_of_one_chat_do_not_share_one(self):
         with mock.patch("covey.core.avatars.projects.read_record", return_value={"id": "x"}):
-            first_run = {pid: avatars.lead_name(self.state, "oc_1", pid) for pid in (f"p{n:02d}" for n in range(20))}
-            self.assertEqual(20, len(set(first_run.values())))  # Twenty projects, twenty pictures: pushed on past a taken one.
+            pool_n = len(avatars.POOL)
+            first_run = {pid: avatars.lead_name(self.state, "oc_1", pid) for pid in (f"p{n:02d}" for n in range(pool_n))}
+            self.assertEqual(pool_n, len(set(first_run.values())))  # Every project gets a distinct picture until POOL fills.
             again = {pid: avatars.lead_name(self.state, "oc_1", pid) for pid in first_run}
             self.assertEqual(first_run, again)  # Kept in <state>/avatars.json: the same next time.
             self.assertEqual(first_run, {pid: avatars.lead_name(self.state, "oc_1", pid) for pid in first_run})
@@ -465,6 +477,24 @@ class AvatarsTest(unittest.TestCase):
             self.assertEqual(avatars.pick("p00"), other)  # Another chat: the id's own place again.
             self.assertEqual(avatars.pick("p00"), avatars.pick("p00"))  # A stable hash, not Python's per-process one.
         self.assertTrue((self.state / "avatars.json").is_file())
+
+    def test_retired_avatar_in_ledger_migrates_cleanly_to_active_pool(self):
+        from covey.core import projects
+
+        self._seed_project("plegacy1", state=projects.ACTIVE, created_at=1000.0)
+        self._seed_project("pkeep001", state=projects.ACTIVE, created_at=900.0)
+        (self.state / avatars.FILE).write_text(
+            json.dumps({
+                "leads": {"oc_1": {"plegacy1": "M-2", "pkeep001": "G-1"}},
+                "manual": {"oc_1": ["plegacy1", "pkeep001"]},
+            }, ensure_ascii=False)
+        )
+        migrated = avatars.lead_name(self.state, "oc_1", "plegacy1")
+        self.assertIn(migrated, avatars.POOL)
+        saved = json.loads((self.state / avatars.FILE).read_text())
+        self.assertEqual(migrated, saved["leads"]["oc_1"]["plegacy1"])
+        # Auto-migration must drop stale manual flag on the migrated project while preserving other manual picks.
+        self.assertEqual(["pkeep001"], saved.get("manual", {}).get("oc_1", []))
 
     def test_a_project_that_is_gone_lets_go_of_its_picture(self):
         with mock.patch("covey.core.avatars.projects.read_record", return_value={"id": "x"}):
@@ -480,13 +510,235 @@ class AvatarsTest(unittest.TestCase):
         self.assertEqual("", avatars.lead_name(self.state, "", "p"))
         self.assertEqual("", avatars.lead_name(self.state, "oc_1", ""))
 
+    def _seed_project(self, pid, *, state=None, created_at=1000.0, state_reason=""):
+        from covey.core import projects
+
+        rec = projects.new_record(chat_id="oc_1", name=f"专项{pid}", project_id=pid, now=created_at)
+        if state is not None:
+            rec["state"] = state
+        if state_reason:
+            rec["state_reason"] = state_reason
+        projects.create(self.state, rec)
+        return rec
+
+    def _fill_archived_pool(self, leads, prefix="pdone"):
+        from covey.core import projects
+
+        for i, pic in enumerate(avatars.POOL):
+            pid = f"{prefix}{i:04d}"
+            self._seed_project(pid, state=projects.DONE, created_at=100.0 + i)
+            leads[pid] = pic
+
+    def test_duplicate_active_avatars_heal_by_keeping_earlier_and_repicking_later(self):
+        from covey.core import projects
+
+        leads = {}
+        self._fill_archived_pool(leads)
+        self._seed_project("polder01", state=projects.ACTIVE, created_at=1000.0)
+        self._seed_project("pnewer02", state=projects.ACTIVE, created_at=2000.0)
+        self._seed_project("pother03", state=projects.PAUSED, created_at=1500.0)
+        leads["polder01"] = "G-9"
+        leads["pnewer02"] = "G-9"
+        leads["pother03"] = "bot-cobalt"
+        # Legacy avatars.json without the optional ``manual`` field.
+        (self.state / avatars.FILE).write_text(json.dumps({"leads": {"oc_1": leads}}, ensure_ascii=False))
+
+        # Earlier active project keeps G-9; later active project heals to an active-unused avatar.
+        self.assertEqual("G-9", avatars.lead_name(self.state, "oc_1", "polder01"))
+        healed = avatars.lead_name(self.state, "oc_1", "pnewer02")
+        self.assertIn(healed, avatars.POOL)
+        self.assertNotIn(healed, {"G-9", "bot-cobalt"})
+        self.assertEqual("G-9", avatars.lead_name(self.state, "oc_1", "polder01"))
+        self.assertEqual(healed, avatars.lead_name(self.state, "oc_1", "pnewer02"))
+        saved = json.loads((self.state / avatars.FILE).read_text())
+        self.assertEqual("G-9", saved["leads"]["oc_1"]["polder01"])
+        self.assertEqual(healed, saved["leads"]["oc_1"]["pnewer02"])
+
+        # Same created_at tie-breaks deterministically by project id.
+        self._seed_project("ptie000a", state=projects.ACTIVE, created_at=3000.0)
+        self._seed_project("ptie000b", state=projects.ACTIVE, created_at=3000.0)
+        saved["leads"]["oc_1"]["ptie000a"] = "G-3"
+        saved["leads"]["oc_1"]["ptie000b"] = "G-3"
+        (self.state / avatars.FILE).write_text(json.dumps(saved, ensure_ascii=False))
+        self.assertEqual("G-3", avatars.lead_name(self.state, "oc_1", "ptie000a"))
+        tie_healed = avatars.lead_name(self.state, "oc_1", "ptie000b")
+        self.assertNotIn(tie_healed, {"G-9", "bot-cobalt", healed, "G-3"})
+
+        # Pool saturated (>len(POOL) active projects): stays stable on a least-used avatar without churning.
+        full_leads = {}
+        for i, pic in enumerate(avatars.POOL):
+            pid = f"pfull{i:03d}"
+            self._seed_project(pid, state=projects.ACTIVE, created_at=4000.0 + i)
+            full_leads[pid] = pic
+        self._seed_project("pextra21", state=projects.ACTIVE, created_at=5000.0)
+        full_leads["pextra21"] = "G-1"
+        (self.state / avatars.FILE).write_text(json.dumps({"leads": {"oc_1": full_leads}}, ensure_ascii=False))
+        self.assertEqual("G-1", avatars.lead_name(self.state, "oc_1", "pextra21"))
+
+    def test_reopened_archived_project_avoids_active_avatar_collision(self):
+        from covey.app.project import project_loop
+        from covey.core import projects
+
+        leads = {}
+        self._fill_archived_pool(leads)
+        # Case 1: newer archived project collides with earlier active holder on G-1.
+        self._seed_project("pkeep001", state=projects.ACTIVE, created_at=1000.0)
+        self._seed_project("preop002", state=projects.DONE, created_at=2000.0)
+        leads["pkeep001"] = "G-1"
+        leads["preop002"] = "G-1"
+        # Case 2: older archived project collides with an active project created later on bot-coral.
+        self._seed_project("poldd003", state=projects.DONE, created_at=500.0)
+        self._seed_project("pcurr004", state=projects.ACTIVE, created_at=1500.0)
+        leads["poldd003"] = "bot-coral"
+        leads["pcurr004"] = "bot-coral"
+        # Case 3: cancelled (downgraded) project revived to paused collides with active holder on sea-octopus.
+        self._seed_project("pstay005", state=projects.ACTIVE, created_at=1200.0)
+        self._seed_project("pcanc006", state=projects.CANCELLED, created_at=800.0, state_reason=projects.DOWNGRADED)
+        leads["pstay005"] = "sea-octopus"
+        leads["pcanc006"] = "sea-octopus"
+        (self.state / avatars.FILE).write_text(json.dumps({"leads": {"oc_1": leads}}, ensure_ascii=False))
+
+        # While still archived, active holders keep their avatars unchanged.
+        self.assertEqual("G-1", avatars.lead_name(self.state, "oc_1", "pkeep001"))
+        self.assertEqual("bot-coral", avatars.lead_name(self.state, "oc_1", "pcurr004"))
+        self.assertEqual("sea-octopus", avatars.lead_name(self.state, "oc_1", "pstay005"))
+
+        projects.update(self.state, "preop002", project_loop.owner_spoke)
+        reop_pic = avatars.lead_name(self.state, "oc_1", "preop002")
+        self.assertNotIn(reop_pic, {"G-1", "bot-coral", "sea-octopus"})
+        self.assertEqual("G-1", avatars.lead_name(self.state, "oc_1", "pkeep001"))
+
+        projects.update(self.state, "poldd003", project_loop.owner_spoke)
+        old_reop_pic = avatars.lead_name(self.state, "oc_1", "poldd003")
+        self.assertNotIn(old_reop_pic, {"G-1", "bot-coral", "sea-octopus", reop_pic})
+        self.assertEqual("bot-coral", avatars.lead_name(self.state, "oc_1", "pcurr004"))
+
+        projects.revive(self.state, "pcanc006", lambda data: None)
+        revived_pic = avatars.reopen_lead(self.state, "oc_1", "pcanc006")
+        self.assertNotIn(revived_pic, {"G-1", "bot-coral", "sea-octopus", reop_pic, old_reop_pic})
+        self.assertEqual("sea-octopus", avatars.lead_name(self.state, "oc_1", "pstay005"))
+        saved = json.loads((self.state / avatars.FILE).read_text())
+        self.assertEqual(revived_pic, saved["leads"]["oc_1"]["pcanc006"])
+
+    def test_manual_avatar_is_recorded_and_protected_from_auto_rewrite(self):
+        from covey.app.project import project_loop
+        from covey.core import projects
+
+        self._seed_project("pfirst01", state=projects.ACTIVE, created_at=1000.0)
+        self._seed_project("psecnd02", state=projects.ACTIVE, created_at=2000.0)
+        self._seed_project("pthird03", state=projects.ACTIVE, created_at=3000.0)
+        (self.state / avatars.FILE).write_text(json.dumps({
+            "leads": {"oc_1": {"pfirst01": "G-9", "psecnd02": "bot-cobalt", "pthird03": "G-9"}},
+        }, ensure_ascii=False))
+
+        # Explicit change via set_lead_name records manual protection even when colliding with an earlier project.
+        self.assertEqual((True, "G-9"), avatars.set_lead_name(self.state, "oc_1", "psecnd02", "G-9"))
+        saved = json.loads((self.state / avatars.FILE).read_text())
+        self.assertIn("psecnd02", saved.get("manual", {}).get("oc_1", []))
+        self.assertEqual("G-9", avatars.lead_name(self.state, "oc_1", "psecnd02"))
+        self.assertEqual("G-9", avatars.lead_name(self.state, "oc_1", "pfirst01"))
+
+        # Confirming an already-held picture also locks it into manual without reporting a picture change.
+        self.assertEqual((False, "G-9"), avatars.set_lead_name(self.state, "oc_1", "pthird03", "G-9"))
+        self.assertEqual((False, "G-9"), avatars.set_lead_name(self.state, "oc_1", "pthird03", "G-9"))
+        self.assertEqual("G-9", avatars.lead_name(self.state, "oc_1", "pthird03"))
+
+        # Manual protection survives archive and reopen.
+        projects.set_state(self.state, "psecnd02", projects.DONE)
+        projects.update(self.state, "psecnd02", project_loop.owner_spoke)
+        self.assertEqual("G-9", avatars.lead_name(self.state, "oc_1", "psecnd02"))
+
+    def test_lead_name_and_reopen_lead_use_lock_free_readonly_cache_when_already_mapped_without_collision(self):
+        from covey.core import file_cache, projects
+
+        self.addCleanup(file_cache.reset)
+        self._seed_project("pcache01", state=projects.ACTIVE, created_at=1000.0)
+        first = avatars.lead_name(self.state, "oc_1", "pcache01")
+        self.assertIn(first, avatars.POOL)
+
+        # Steady-state reads outside reading() must neither acquire shared_file_lock nor call read_for_write.
+        with mock.patch.object(avatars, "shared_file_lock", side_effect=AssertionError("unexpected lock on cached read")), \
+                mock.patch.object(avatars, "read_for_write", side_effect=AssertionError("unexpected read_for_write")):
+            self.assertEqual(first, avatars.lead_name(self.state, "oc_1", "pcache01"))
+            self.assertEqual(first, avatars.reopen_lead(self.state, "oc_1", "pcache01"))
+            self.assertEqual("", avatars.reopen_lead(self.state, "oc_1", "punknown"))
+
+        # Steady-state reads inside file_cache.reading() also stay lock-free.
+        file_cache.enable()
+        with file_cache.reading():
+            with mock.patch.object(avatars, "shared_file_lock", side_effect=AssertionError("unexpected lock inside reading")):
+                self.assertEqual(first, avatars.lead_name(self.state, "oc_1", "pcache01"))
+                self.assertEqual(first, avatars.lead_name(self.state, "oc_1", "pcache01"))
+
+    def test_lead_name_sees_cross_process_update_without_locking_and_serializes_concurrent_first_alloc(self):
+        import os
+        import threading
+        from covey.core import file_cache, projects
+
+        self.addCleanup(file_cache.reset)
+        self._seed_project("pconc001", state=projects.ACTIVE, created_at=1000.0)
+        self._seed_project("pconc002", state=projects.ACTIVE, created_at=1001.0)
+
+        # Concurrent first allocation for the same project must return the same avatar and write the ledger once.
+        write_count = [0]
+        real_write = avatars._write_ledger
+
+        def counting_write(*args, **kwargs):
+            write_count[0] += 1
+            return real_write(*args, **kwargs)
+
+        barrier = threading.Barrier(6)
+        chosen = []
+        errors = []
+
+        def worker(pid):
+            try:
+                barrier.wait(5)
+                chosen.append((pid, avatars.lead_name(self.state, "oc_1", pid)))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        with mock.patch.object(avatars, "_write_ledger", side_effect=counting_write):
+            threads = [
+                threading.Thread(target=worker, args=("pconc001" if i < 4 else "pconc002",))
+                for i in range(6)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(10)
+
+        self.assertEqual(errors, [])
+        p1_pics = {pic for pid, pic in chosen if pid == "pconc001"}
+        p2_pics = {pic for pid, pic in chosen if pid == "pconc002"}
+        self.assertEqual(len(p1_pics), 1)
+        self.assertEqual(len(p2_pics), 1)
+        self.assertNotEqual(p1_pics, p2_pics)
+        # Double-check under the lock prevents redundant writes for duplicate first-alloc racers.
+        self.assertEqual(write_count[0], 2)
+
+        # External process replacing avatars.json is picked up immediately on the next lock-free read.
+        ledger_path = self.state / avatars.FILE
+        updated = json.loads(ledger_path.read_text(encoding="utf-8"))
+        alt = next(name for name in avatars.POOL if name not in p1_pics | p2_pics)
+        updated["leads"]["oc_1"]["pconc001"] = alt
+        updated.setdefault("manual", {})["oc_1"] = ["pconc001"]
+        ext_tmp = self.state / ".avatars.json.ext"
+        ext_tmp.write_text(json.dumps(updated, ensure_ascii=False), encoding="utf-8")
+        os.replace(ext_tmp, ledger_path)
+
+        with mock.patch.object(avatars, "shared_file_lock", side_effect=AssertionError("unexpected lock after external update")):
+            self.assertEqual(alt, avatars.lead_name(self.state, "oc_1", "pconc001"))
+
 
 class UploadTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.state = Path(self.tmp.name)
-        patch = mock.patch.dict(os.environ, {"COVEY_AVATARS": "1"})
+        from support import AVATAR_IMAGE_KEY
+
+        patch = mock.patch.object(uploads, "image_key", AVATAR_IMAGE_KEY)
         patch.start()
         self.addCleanup(patch.stop)
         uploads._failed.clear()
@@ -513,17 +765,15 @@ class UploadTest(unittest.TestCase):
         with mock.patch("covey.feishu.avatars.time.monotonic", return_value=10 ** 9):
             self.assertEqual("img_v3_late", uploads.image_key(self.state, "covey", "G-1", upload=upload))
 
-    def test_an_upload_that_raises_or_a_missing_picture_is_no_key_and_the_switch_turns_it_all_off(self):
+    def test_an_upload_that_raises_or_a_missing_picture_is_no_key(self):
         def boom(path, profile):
             raise OSError("no lark-cli")
         self.assertEqual("", uploads.image_key(self.state, "covey", "butler", upload=boom))
         self.assertEqual("", uploads.image_key(self.state, "covey", "nobody", upload=lambda *_: "img"))
         self.assertEqual("", uploads.image_key(None, "covey", "butler", upload=lambda *_: "img"))
-        with mock.patch.dict(os.environ, {"COVEY_AVATARS": "0"}):
-            self.assertEqual("", uploads.image_key(self.state, "covey", "butler", upload=lambda *_: "img"))
 
     def test_the_speaker_s_key_comes_from_who_speaks(self):
-        from covey.app import answer_cards
+        from covey.app.turns import answer_cards
 
         with mock.patch("covey.core.board_read.avatar_of", return_value="butler"), \
                 mock.patch("covey.feishu.avatars.upload_image", return_value="img_b"):

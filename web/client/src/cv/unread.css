@@ -1,0 +1,12 @@
+/* 大厅的未读分界线与待答快捷跳转条（未读按钮主色已在 chat-v4.css @layer ui 统一定位和着色） */
+.cv .unread-line{display:flex;align-items:center;gap:12px;margin:12px 0 12px;color:var(--accent-t);font-size:12px;line-height:18px}
+.cv .unread-line::before,.cv .unread-line::after{content:"";flex:1;height:1px;background:var(--a1);opacity:.5}
+/* 专项负责人待答问题快捷跳转条（底部完整问题卡滚出可视区时浮现于对话区顶部，零布局跳动） */
+.cv .ask-jump-wrap{position:absolute;top:8px;left:16px;right:16px;z-index:15;display:flex;justify-content:center;pointer-events:none}
+.cv .ask-jump{pointer-events:auto;display:flex;align-items:center;gap:8px;width:100%;max-width:740px;min-height:36px;padding:6px 12px;border:1px solid var(--line2);border-radius:10px;background:var(--s1);color:var(--t1);font-size:13px;line-height:20px;text-align:left;cursor:pointer;box-shadow:var(--shadow-sm)}
+.cv .ask-jump:hover{border-color:var(--st-waiting);background:var(--s2)}
+.cv .ask-jump .dot{flex:none}
+.cv .ask-jump-l{flex:none;font-size:12px;font-weight:500;color:var(--st-waiting);white-space:nowrap}
+.cv .ask-jump-q{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:500;color:var(--t1)}
+.cv .ask-jump-go{flex:none;font-size:12px;font-weight:500;color:var(--a1);white-space:nowrap}
+@media (max-width:767px){.cv .ask-jump-wrap{top:8px;left:12px;right:12px}.cv .ask-jump{min-height:44px;padding:8px 12px}}

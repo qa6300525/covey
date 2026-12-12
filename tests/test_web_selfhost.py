@@ -45,14 +45,13 @@ class SpecTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
-    def test_off_unless_asked_and_told_where(self):
+    def test_off_unless_told_where(self):
         self.assertIsNone(web_selfhost.spec({}, self.root))
-        self.assertIsNone(web_selfhost.spec({"COVEY_WEB_SELFHOST": "0", "COVEY_WEB_SELFHOST_DIR": "/absolute/page"}, self.root))
-        self.assertIsNone(web_selfhost.spec({"COVEY_WEB_SELFHOST": "1"}, self.root))
-        self.assertIsNone(web_selfhost.spec({"COVEY_WEB_SELFHOST": "1", "COVEY_WEB_SELFHOST_DIR": "relative"}, self.root))
+        self.assertIsNone(web_selfhost.spec({"COVEY_WEB_SELFHOST_DIR": ""}, self.root))
+        self.assertIsNone(web_selfhost.spec({"COVEY_WEB_SELFHOST_DIR": "relative"}, self.root))
 
     def test_the_command_and_environment(self):
-        found = web_selfhost.spec({"COVEY_WEB_SELFHOST": "1", "COVEY_WEB_SELFHOST_DIR": "/absolute/page"}, self.root)
+        found = web_selfhost.spec({"COVEY_WEB_SELFHOST_DIR": "/absolute/page"}, self.root)
         self.assertEqual(found["argv"], ["node", "/absolute/page/server/selfhost/main.js"])  # Not server/main.js: the hosted platform's entry.
         self.assertEqual(found["env"], {"COVEY_WEB_HOST": "127.0.0.1", "COVEY_WEB_PORT": "18650",
                                         "COVEY_WEB_DB_DIR": str(self.root / "web" / "db"),
@@ -88,15 +87,14 @@ class PrepareTests(unittest.TestCase):
                                   "page_url": "http://127.0.0.1:19000/"})
         loaded = web_sync.load_config(result["config"])  # What the Bridge reads takes it: loopback http is allowed.
         self.assertEqual((loaded.base_url, loaded.key), (config["base_url"], key.read_text().strip()))
-        self.assertEqual(result["switches"], ["COVEY_WEB=1", f"COVEY_WEB_CONFIG={result['config']}", "COVEY_WEB_SELFHOST=1",
+        self.assertEqual(result["switches"], [f"COVEY_WEB_CONFIG={result['config']}",
                                               "COVEY_WEB_SELFHOST_DIR=/absolute/page", "COVEY_WEB_SELFHOST_PORT=19000"])
 
     def test_page_url_default_explicit_and_kept(self):
         first = web_selfhost.prepare(self.home, 19000)
         self.assertEqual(first["page_url"], "http://127.0.0.1:19000/")
         self.assertEqual(json.loads(Path(first["config"]).read_text())["page_url"], "http://127.0.0.1:19000/")
-        with mock.patch.dict(os.environ, {"COVEY_WEB": "1"}):
-            self.assertEqual(web_sync.page_url(first["config"]), "http://127.0.0.1:19000/")  # What the cards read.
+        self.assertEqual(web_sync.page_url(first["config"]), "http://127.0.0.1:19000/")  # What the cards read.
         again = web_selfhost.prepare(self.home, 19000, page_url="https://page.example/app")  # Given: used.
         self.assertEqual(json.loads(Path(again["config"]).read_text())["page_url"], "https://page.example/app")
         kept = web_selfhost.prepare(self.home, 19001)  # Not given: the one there stays, even when the port changed.
@@ -125,7 +123,7 @@ class PrepareTests(unittest.TestCase):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             self.assertEqual(web_selfhost.main(["--data-root", str(self.home), "--dir", "/absolute/page"]), 0)
-        self.assertIn("COVEY_WEB_SELFHOST=1", out.getvalue())
+        self.assertIn("COVEY_WEB_CONFIG=", out.getvalue())
         self.assertIn("COVEY_WEB_SELFHOST_DIR=/absolute/page", out.getvalue())
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             web_selfhost.main(["--data-root", str(self.home), "--dir", "relative"])

@@ -41,10 +41,21 @@ class SummaryTest(unittest.TestCase):
         lines = text.splitlines()
         self.assertEqual(lines[:2], ["Covey 诊断（服务根 /absolute/data/bridge-services）", "结论：都正常"])
         for words in ("✓ 服务管理器在运行（巡检延迟 0.4 秒）", "✓ 机器人 harness-cli_x 正常：第 7 代，收消息和卡片点击都连着",
-                      "· 设了 1 个可选开关：COVEY_PROJECTS=1", "✓ 开机会自动拉起（systemd 用户服务）", "✓ Claude Code 能调通",
+                      "· 设了 1 项部署参数：COVEY_PROJECTS=1", "✓ 开机会自动拉起（systemd 用户服务）", "✓ Claude Code 能调通",
                       "完整报告（JSON）：python3 -B bin/covey_doctor.py --json"):
             self.assertIn(words, text)
         self.assertNotIn("下一步", text.split("· 上面是上次测的结果")[0])
+
+    def test_the_todo_lines_are_listed_under_one_heading_and_only_when_there_are_some(self):
+        none = said(report(todo=[]))
+        self.assertNotIn("要你补的", none)
+        self.assertEqual(said(report()), none)
+        found = said(report(todo=["事件通道是 lark-cli 消费进程；新装默认是飞书 SDK，切换办法见 docs/configuration.md「飞书 SDK 与直连」",
+                                  "飞书应用还缺 1 项：权限 im:message（撤回消息）"]))
+        self.assertIn("结论：都正常", found)  # only said: no fault, no count
+        self.assertIn("要你补的：\n  - 事件通道是 lark-cli 消费进程", found)
+        self.assertIn("  - 飞书应用还缺 1 项：权限 im:message（撤回消息）", found)
+        self.assertLess(found.index("要你补的"), found.index("完整报告（JSON）"))
 
     def test_each_fault_says_what_is_wrong_and_the_next_step_with_the_real_state_directory(self):
         found = report(status="degraded", alive=False, bridge=None)
@@ -125,13 +136,63 @@ class SummaryTest(unittest.TestCase):
         self.assertIn("✓ 自托管网页在运行", note_only)
         self.assertIn("! 证书 20 天后过期", note_only)
 
+    def test_web_sync_health_shows_ok_warning_and_fault_verdicts(self):
+        plain = said(report())
+        self.assertNotIn("网页同步", plain)
+        healthy = said(report(web_sync={"status": "ready", "contract": 76, "failing": {}, "problems": []}))
+        self.assertIn("✓ 网页同步正常（协议 v76）", healthy)
+        self.assertIn("结论：都正常", healthy)
+        warn = said(report(web_sync={
+            "status": "warning", "failing": {"push": {"failures": 4, "level": "note"}},
+            "problems": [{"what": "网页同步近期出错：push 连续失败 4 次（WebError: http 502）",
+                          "next": f"看日志：grep 'web sync' {STATE}/bridge.log", "level": "note"}],
+        }))
+        self.assertIn("! 网页同步近期出错：push 连续失败 4 次（WebError: http 502）", warn)
+        self.assertIn("结论：都正常，有 1 条提示", warn)
+        broken = report(web_sync={
+            "status": "degraded",
+            "failing": {"push": {"failures": 120, "level": "fault"}, "touch": {"failures": 120, "level": "fault"}},
+            "problems": [{"what": "网页同步持续失败：push 连续失败 120 次（已持续 1 小时 3 分钟，WebError: http 500）",
+                          "next": f"看日志：grep 'web sync' {STATE}/bridge.log；若刚升级过网页应用，请核对数据库迁移是否已执行并发布（见 web/deploy/）",
+                          "level": "fault"}],
+        })
+        broken["status"] = "degraded"
+        text = said(broken)
+        self.assertIn("✗ 网页同步持续失败：push 连续失败 120 次", text)
+        self.assertIn("数据库迁移", text)
+        self.assertIn("结论：机器人在运行；有 1 项要看", text)
+        self.assertNotIn("结论：都正常", text)
+
+    def test_agy_tools_left_out_renders_fault_for_core_and_note_for_non_core(self):
+        self.assertNotIn("裁掉了", said(report()))
+        core_drop = said(report(agy_tools_left_out={"items": [{
+            "role": "butler",
+            "missing": ["topic_start"],
+            "core_missing": ["topic_start"],
+            "listed_count": 22,
+            "at": 1700000000.0,
+        }]}))
+        self.assertIn("✗ Antigravity 裁掉了管家的核心工具：topic_start（22 个里少了 1 个", core_drop)
+        self.assertIn(f"grep 'agy core bridge tools dropped' {STATE}/bridge.log", core_drop)
+        self.assertIn("结论：机器人在运行；有 1 项要看", core_drop)
+
+        minor_drop = said(report(agy_tools_left_out={"items": [{
+            "role": "lead",
+            "missing": ["project_style"],
+            "core_missing": [],
+            "listed_count": 23,
+            "at": 1700000000.0,
+        }]}))
+        self.assertIn("! Antigravity 裁掉了专项负责人的 Bridge 工具：project_style（23 个里少了 1 个", minor_drop)
+        self.assertIn("结论：都正常，有 1 条提示", minor_drop)
+
     def test_diagnose_has_the_page_row_only_for_a_running_service_that_asked(self):
-        asked = {"environment": {"COVEY_WEB_SELFHOST": "1", "COVEY_DATA_HOME": "/absolute/data"}}
+        asked = {"environment": {"COVEY_WEB_SELFHOST_DIR": "/absolute/page", "COVEY_DATA_HOME": "/absolute/data"}}
         with mock.patch.object(doctor.web_selfhost, "check", return_value={"status": "ready", "problems": []}) as check:
             self.assertEqual(doctor.web_selfhost_row(asked), {"status": "ready", "problems": []})
             self.assertEqual(check.call_args.args[1], Path("/absolute/data"))
             check.reset_mock()
-            self.assertIsNone(doctor.web_selfhost_row({"environment": {"COVEY_WEB_SELFHOST": "0"}}))
+            self.assertIsNone(doctor.web_selfhost_row({"environment": {"COVEY_WEB_SELFHOST_DIR": ""}}))
             self.assertIsNone(doctor.web_selfhost_row({}))
             check.assert_not_called()  # Off: nothing asked of the page.
         with mock.patch.object(doctor.web_selfhost, "check", side_effect=RuntimeError("x")):
@@ -160,7 +221,7 @@ class EntryTest(unittest.TestCase):
             root = Path(tmp)
             state = root / "harness-cli_x"
             manifest = register(root, state, [sys.executable, "-c", "pass"], workdir=root,
-                                environment={"LARK_BRIDGE_REVIEW": "1"})
+                                environment={"COVEY_WEB_CONFIG": "/absolute/web.json"})
             save(root / "status" / (service_key(state) + ".json"), {"process": identity, "generation": manifest["generation"]})
             with mock.patch.object(doctor, "manager_health", return_value={"process": identity, "lag": 0}), \
                     mock.patch.object(doctor, "query", return_value={"process": identity, "status": "ready"}), \
@@ -175,7 +236,7 @@ class EntryTest(unittest.TestCase):
         self.assertEqual((code, err), (0, ""))
         self.assertIn("结论：都正常", text)
         self.assertIn("机器人 harness-cli_x 正常", text)
-        self.assertIn("COVEY_REVIEW=1", text)
+        self.assertIn("COVEY_WEB_CONFIG=已设", text)
         self.assertIn(" --root ", text)  # Not the default root: the commands name it.
         code, text, _, _ = self.run_main([], io.StringIO())
         self.assertEqual((code, json.loads(text)["status"]), (0, "ready"))

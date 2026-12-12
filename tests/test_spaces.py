@@ -81,16 +81,14 @@ class SpacesAccessTests(GroupFixture, UnifiedCase):
         self.assertEqual(self.access.spaces, spaces.DEFAULT)
         self.assertFalse(self.access.is_owner(ALIAS))
         self.send(group_event('o1', '@Covey 第一个任务'))
-        self.assertEqual((self.access.pending('group'), self.access.space_of('group')), (True, ''))  # His word first.
-        self.activate('group')
-        self.assertEqual(self.access.space_of('group'), spaces.TEAM)
+        self.assertEqual((self.access.active('group'), self.access.space_of('group')), (True, spaces.TEAM))  # His @ opens it.
         self.assertEqual(self.access.notify_chat(), self.access.owner_chat())
 
     def test_no_team_spaces_never_activates_a_group(self):
         self.access.spaces = spaces.Settings(allow_team_spaces=False)
         self.send(group_event('o1', '@Covey 第一个任务'))
         self.assertFalse(self.access.group('group').get('active'))
-        self.assertFalse(self.access.pending('group'))  # Nothing to ask the owner.
+        self.assertFalse(self.access.group('group').get('pending_at'))  # Nothing to wait for either.
         self.send(group_event('m1', '@Covey 帮我看看', MEMBER))
         self.assertEqual(self.ignored(), ['group_inactive'])
         self.assertEqual(len(self.topic_dirs()), 1)
@@ -98,9 +96,10 @@ class SpacesAccessTests(GroupFixture, UnifiedCase):
         self.assertTrue(self.access.allows('owner', 'group'))
         self.assertEqual(self.access.space_of('group'), '')
 
-    def test_the_group_card_cannot_switch_one_on_and_old_records_stay_off(self):
+    def test_a_member_s_at_opens_nothing_without_team_spaces_and_old_records_stay_off(self):
         self.access.spaces = spaces.Settings(allow_team_spaces=False)
-        self.assertIn('不能启用', self.access.switch(self.ctx, 'group', True))
+        self.assertFalse(self.access.member_message(self.ctx, 'group'))  # Not even a look at the members (T987).
+        self.assertEqual(self.listed, [])
         self.assertFalse(self.access.group('group').get('active'))
         self.access.spaces = spaces.DEFAULT
         self.activate('group')
@@ -114,13 +113,12 @@ class SpacesAccessTests(GroupFixture, UnifiedCase):
         self.send(group_event('m1', '@Covey 帮我看看', MEMBER))
         self.assertEqual(self.ignored(), ['group_inactive'])
         self.assertEqual(len(self.topic_dirs()), 2)
-        self.assertEqual((self.access.group('group').get('active'), self.access.pending('group')), (False, False))
+        self.assertEqual((self.access.group('group').get('active'), self.access.group('group').get('pending_at')), (False, None))
         self.assertEqual(self.access.space_of('group'), spaces.PERSONAL)
         self.assertEqual(self.access.space_of('other'), '')
-        # Other groups still become team spaces, on the owner's word.
+        # Other groups still become team spaces, on the owner's @.
         self.send(group_event('o2', '@Covey 这个群', chat='group2'))
-        self.assertTrue(self.access.pending('group2'))
-        self.activate('group2')
+        self.assertTrue(self.access.active('group2'))
         self.assertEqual(self.access.space_of('group2'), spaces.TEAM)
 
     def test_the_alias_is_the_owner_and_members_are_not(self):
@@ -134,7 +132,7 @@ class SpacesAccessTests(GroupFixture, UnifiedCase):
         self.assertEqual(len(self.topic_dirs()), 1)
         self.send(group_event('a2', '@Covey 群里也行', ALIAS))
         self.assertEqual(len(self.topic_dirs()), 2)
-        self.assertEqual(self.access.sender_label({'sender_id': ALIAS}), '发送者：主人')
+        self.assertEqual(self.access.sender_label({'sender_id': ALIAS}), '发送者：用户')
 
     def test_an_alias_private_chat_is_not_the_owners_chat(self):
         self.access.spaces = spaces.Settings(owner_accounts=frozenset({ALIAS}))

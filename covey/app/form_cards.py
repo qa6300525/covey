@@ -13,6 +13,7 @@ import time
 from covey.core.card_sequence import file_card, reserve
 from covey.core.state import write_json
 from covey.core.topics import remember_topic_message
+from covey.feishu.messenger import CardWriteOp, deliver_card
 
 # The resource lock of a launch card's record (<state>/launch-forms/), and of the workspace manager's: the launch card,
 # its model and directory pickers, its receipt, the workspace manager and the stale-form sweep take it. The name is the
@@ -30,8 +31,8 @@ def click_token(*parts):
 
 
 def refused(prefix, reason):
-    """A refusal said on the card: ``**⚠️ prefix（HH:MM）**：reason``."""
-    return f"**⚠️ {prefix}（{time.strftime('%H:%M')}）**：{reason}"
+    """A refusal said on the card: ``**prefix（HH:MM）**：reason``."""
+    return f"**{prefix}（{time.strftime('%H:%M')}）**：{reason}"
 
 
 def publish_form(path, record, send, *, ready='ready', topic=None):
@@ -61,10 +62,10 @@ def replace_form_card(ctx, path, record, candidate, card, messenger, kind, *, ca
         # Reserved before I/O; failed/uncertain calls never reuse a CardKit sequence.
         sequence = reserve(handle)
         started = time.monotonic()
-        result = messenger.put_card(ctx.profile, record[card_field], card, sequence=sequence,
-                                    key=f'{kind}-{path.stem}-{sequence}', timeout=3)
-    messenger.log(f'{kind} card update ok={result is not None} elapsed_ms={(time.monotonic() - started) * 1000:.0f}')
-    if result is None:
+        result = deliver_card(messenger, CardWriteOp.PUT, ctx.profile, card_id=record[card_field], card=card,
+                              sequence=sequence, key=f'{kind}-{path.stem}-{sequence}', timeout=3)
+    messenger.log(f'{kind} card update ok={result.ok} elapsed_ms={(time.monotonic() - started) * 1000:.0f}')
+    if not result.ok:
         return False
     candidate[sequence_field] = sequence
     save_record(path, candidate)

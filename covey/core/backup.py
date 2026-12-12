@@ -1,23 +1,19 @@
 """The daily backup of a state directory: what it holds, writing and verifying one, restoring it, and which old ones go.
 
 A backup copies with no lock held (core/maintenance.py says why that is safe); ``back_up`` is today's alone,
-jobs running or not. A SQLite database goes in as a consistent copy (its backup API), never as its file and WAL read
-one after the other; the record stores' caches go in not at all (``CACHE_DBS``), nor does a key file."""
+jobs running or not."""
 
 from __future__ import annotations
 
 import hashlib
 import io
 import os
-import sqlite3
 import stat
 import tarfile
-import tempfile
 import time
-from contextlib import closing
 from pathlib import Path
 
-from covey.core import search_index, sqlite_cache, web_backup
+from covey.core import web_backup
 from covey.core.state import DAY, read_json, read_object, write_json
 
 
@@ -28,6 +24,7 @@ BACKUP_BYTES = 400 * 1024 * 1024  # The newest backup is kept whatever its size.
 
 
 BACKUP_DIRS = {
+    "rules",  # 用户追加的管家、负责人做法 (core/role_rules.py), with the copies a save kept.
     "topics",
     "jobs",
     "checkpoints",
@@ -55,82 +52,82 @@ BACKUP_DIRS = {
     # 专项 (core/projects.py) and 整理专项's decisions (projects/tidy/); of a project's folder its memory, index and inbox,
     # not the files its library copied (BACKUP_SKIP).
     "projects",
-    "rules",  # What the owner added to the butler's and the lead's rules (core/role_rules.py).
     "knowledge",  # 知识条目 (core/knowledge.py): what the owner asked to be remembered.
-    "status-cards",  # 手上的事's topic cards it pinned: Feishu lists no pins of a private chat (app/pins.py).
-    # 网页工作台 (core/web_sync.py): the ledger of the page's operations, so a restore does none of them twice. Not its key
-    # (web-openapi.key, CREDENTIALS) nor the 妙搭 deploy's mirror of the app's repository (repo/, BACKUP_SKIP).
+    # The memory (core/memstore.py): the global entries, 待审核, what of the Harnesses' own memory was imported or ignored,
+    # the change log (its 撤销 still works after a restore), the short codes, the counts of use and the topic index.
+    "memory",
+    "status-cards",  # 手上的事's topic cards it pinned: Feishu lists no pins of a private chat (app/panels/pins.py).
+    # 网页工作台 (core/web_sync.py): the ledger of the page's operations, so a restore does none of them twice; its key
+    # is in the config's key_file, outside the state directory.
     "web",
-    # @模型 子 Agent (core/subagents.py): their cards and turns, the page's record of them, and whether each was handed
-    # over (a restore hands nothing over twice); not each run's scratch folder runs/ (BACKUP_SKIP).
-    "subagents",
 }
 
 
 # model-usage.json: the chats' recent model selections, so the model selects keep their order after a restore.
-# principles.json, main-thread.json and redaction/config.json are the owner's: his principles (and so his memory's,
-# core/memory.py), the butler's settings and the sensitive terms. owner-chat.json names the private chat the menu,
+# principles.json and main-thread.json are the owner's: his principles (and so his memory's, core/memory.py) and the
+# butler's settings. owner-chat.json names the private chat the menu,
 # 手上的事 and the digests go to; migrations.json the migrations the records backed up with it have had (core/migrate.py).
 # The pinned board's records (pinned-overview.json, pinned-topics.json, board-priority.json, topic-seen.json) and
 # digest.json: what is pinned and sent is known from them alone, so a restore pins and sends nothing twice; so is the
 # welcome card's (welcome.json, core/welcome.py), sent once a deployment. top-notices.json: the alerts sent at the top
-# level of a chat (app/pins.py remember_notice), so a reply to one is still the butler's after a restore. memory-candidates.json: the evening digest's
-# 你反复说的 and what the owner decided (app/memory_candidates.py): what he declined is not offered again after a restore.
-BACKUP_FILES = {"workspace-config.json", "session_index.jsonl", "bot-identity.json", "launch-defaults.json",
+# level of a chat (app/panels/pins.py remember_notice), so a reply to one is still the butler's after a restore. memory-candidates.json: an older release's
+# evening candidates (you can roll back to one): what the owner declined is not offered again by it after a restore.
+# memory-usage.json, memory-tidy.json, memory-harvest.json (记忆自己长, COVEY_MEMORY_LEARN on): when each memory line was last of
+# use (without it every older line would read as unused and 整理记忆 put it away), what each night's 整理记忆 put away (its
+# 撤销 still works after a restore) and what of the Harnesses' own memory was read (not offered again). repos.json, the
+# repo map (core/repomap.py), and home.json, the home directory's settings (core/home.py): the owner's, written by hand or
+# by the 仓库 page.
+BACKUP_FILES = {"workspace-config.json", "session_index.jsonl", "bot-identity.json", "owner-identity.json",
+                "launch-defaults.json",
                 "model-usage.json", "proxy/settings.json", "proxy/style.md", "proxy/owner-context.md",
-                "principles.json", "main-thread.json", "redaction/config.json", "owner-chat.json", "migrations.json",
-                "pinned-overview.json", "pinned-topics.json", "board-priority.json", "topic-seen.json", "digest.json",
-                "welcome.json", "memory-candidates.json", "top-notices.json"}
+                "principles.json", "main-thread.json", "owner-chat.json", "migrations.json",
+                "pinned-overview.json", "pinned-topics.json", "board-priority.json", "topic-seen.json", "topic-pins.json",
+                "digest.json",
+                "welcome.json", "memory-candidates.json", "top-notices.json", "memory-usage.json", "memory-tidy.json",
+                "memory-harvest.json", "repos.json", "home.json",
+                "path-observations.json",
+                "upgrade.json"}  # How this bot is checked and upgraded (core/upgrader.py): a restore keeps it upgrading itself.
 
 
 # Folders under a backed-up directory that a backup leaves out, by the directory: a project's library/ holds copies of
 # the files the owner gave it, up to core/project_library.py PROJECT_LIMIT a project; its index library.json goes.
-BACKUP_SKIP = {"projects": frozenset({"library"}),
-               # The 妙搭 deploy's checkout of the app's repository with its node_modules (web/deploy/miaoda/deploy.py): some
-               # 96,000 files, 92% of a backup, that pushed the backups past BACKUP_BYTES (two days kept of seven; T86 体检第 1 条).
-               # The next deploy makes it again.
-               "web": frozenset({"repo"}),
-               "subagents": frozenset({"runs"})}
-
-
-# A file of these never goes into a backup, in whatever directory: a credential (the page's open-interface key
-# web/web-openapi.key was in every backup before T86 体检第 1 条, against core/web_backup.py's word).
-CREDENTIALS = (".key", ".pem")
-
-
-# SQLite databases a backup leaves out: the record stores' caches (core/sqlite_cache.py; a cached record counts only while
-# its file's inode, mtime and size are the same, which no restored file's are) and the search index (core/search_index.py,
-# built again from the turns and checkpoints). A database's -wal, -shm and -journal never go in: what it holds goes in
-# whole, from its backup API (``_sqlite_bytes``).
-CACHE_DBS = frozenset({sqlite_cache.DB_FILENAME, search_index.DB_FILENAME})
-SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
-SQLITE_MAGIC = b"SQLite format 3\x00"
+BACKUP_SKIP = {"projects": frozenset({"library"})}
 
 
 # What a backup leaves out of a state directory, and why. With BACKUP_DIRS and BACKUP_FILES it decides every entry
 # docs/operations.md's 状态目录 lists (tests/test_maintenance.py BackupListTest): an entry added there, or a new name
 # the code puts under a state directory, says here or there whether a backup holds it. A directory backed up in
-# part (proxy/, redaction/) is decided by its parts in the two lists.
+# part (proxy/) is decided by its parts in the two lists.
 NOT_BACKED_UP = {
     "bridge.pid": "the running Bridge's process number",
-    ".search-fts.sqlite3*": "the search index of turns and checkpoints (core/search_index.py), built again from them",
+    "repo-checks.jsonl*": "what 仓库出口检查 found in the repositories turns wrote to (core/repo_check.py), and its older "
+                          "file: a log to calibrate its patterns with, read by hand; what it names is in those repositories",
+    "upgrade": "the last check and upgrade of 版本与更新 and the daily automatic upgrade (app/panels/self_upgrade.py, app/panels/auto_upgrade.py): "
+               "the next check writes them again, and a restored upgrade would read as one under way",
+    "home-switch.json": "how the latest change of home went (core/home_switch.py): a restored one under way would be carried "
+                        "on, or rolled back by the Manager, against a manifest it was never written for",
+    "home-switch.lock": "the lock of home-switch.json",
+    "redaction": "what the retired 敏感词脱敏 left (T947): its term list and records, no longer read or written",
+    "claude-upstream.json": "a cache of where the claude command's --gateway-status says requests go, for 10 minutes",
     "bridge.log*": "logs",
     "bridge-console.log*": "logs",
     "maintenance-status.json": "what the last maintenance of this directory did",
     "backups": "the backups themselves",
     "tmp": "temporary files of the Bridge and its task runners",
     "runs": "task runners' run directories: a restore starts no task",
+    "subagents": "invited subagent run records: runtime traces of @model runs, a restore starts no subagent",
     "inbound-messages": "marks against Feishu delivering a message twice, kept 7 days",
     "event-spool": "events taken in and not handled yet, which the next start hands over: a restore hands none over",
     "turn-ends": "turns handed to a task runner whose end the next start runs: a restore runs none",
     "revisits": "到点回来看's turns to queue: a restore starts no task",
+    "bg": "长命令's running records (core/bg.py): a restore starts no task and watches no old process",
     "limit-notices": "the once-only record of a notice already sent: a restore sends nothing again",
     "stranger-replies": "marks of the one line a day a person who is not the owner got, kept 7 days",
     "answer-cards": "answer cards of the last 7 days, for their 产物 links",
+    "fold-cards": "relays of the last 7 days whose 这一轮中途的汇报 closes on its text: without them only its title closes it",
     "job-diffs": "each turn's diff report, up to 200 MiB, uploaded to the cloud space",
     "artifact-drive": "the uploads of 产物 to the cloud space",
     "artifact-upload": "files on their way to the cloud space",
-    "turn-exports": "下载请求与结果's packs of sent cards",
     "policy-stops": "official refusals' stop records (policy-stop.md)",
     "policy-inbox": "the feed of official refusals to the running Bridge",
     "policy-source*.json": "the feed of official refusals to the running Bridge",
@@ -146,19 +143,26 @@ NOT_BACKED_UP = {
     "dashboard-links": "the state of cards already sent",
     "topic-links.json": "a cache of what Feishu said of messages (app/topic_links.py)",
     "main-thread": "the butler's tool requests and send-once ledgers, kept 7 days",
+    "scheduler-failover.json": "runtime failover state for butler and project leads (core/scheduler_failover.py): static backup choice lives in main-thread.json, and a restore should not carry stale failover state",
+    "worker-failover.json": "the routes the 干活话题备用池 put to rest (core/worker_failover.py): minutes of runtime state, a restore should not carry it",
     "app-setup": "自动补齐飞书应用's runs",
     "owner-send": "代发's drafts and sends, tied to cards already sent",
     "butler-asks": "话题转交管家's send-once records of messages already sent: a restore hands nothing on again",
-    "patrol": "what the butler would have said (COVEY_PATROL=shadow), kept 14 days",
+    "patrol": "the retired patrol's records (no longer written)",
     "devices": "a device's working files on the hub",
     "nodes": "节点's keys (credentials) and samples",
     "stuck-check": "the working directory of a small model's run",
     "track-judge": "the working directory of a small model's run",
     "memory-candidates": "the working directory of a small model's run",
+    "memory-learn": "the working directory of a small model's run",
+    "memory-tidy": "the working directory of a small model's run",
+    "memory-harvest": "the working directory of a small model's run",
     "codex-judge": "the working directory of a small model's run",
     "agy-judge": "the working directory of a small model's run",
+    "repos.md": "the repo map drawn for the turns, made again from repos.json (core/repomap.py)",
     "launch-models": "model lists, asked again",
     "native-models": "model lists, asked again",
+    "acp-models": "an ACP agent's model list, asked again (backends/acp/bridge.py)",
     "pi-sessions": "a backend's own sessions: no Harness's session store is backed up",
     "<网关名>": "a model gateway's relay log",
     "<扩展>-sessions": "a backend's own sessions: no Harness's session store is backed up",
@@ -167,32 +171,8 @@ NOT_BACKED_UP = {
 }
 
 
-def backed_up_name(name, folder):
-    """Whether a file named ``name`` in a backed-up directory goes into a backup: not a writer's temporary file, a
-    credential (CREDENTIALS), a cache database (CACHE_DBS) or a database's WAL, shared memory or journal."""
-    if name.startswith(".") and name.endswith(".tmp"):
-        return False
-    if name.endswith(CREDENTIALS) or name in CACHE_DBS:
-        return False
-    for side in SQLITE_SIDECARS:
-        if name.endswith(side):
-            base = name[:-len(side)]
-            if base in CACHE_DBS or base.lower().endswith(('.sqlite3', '.sqlite', '.db')):
-                return False
-            # An extensionless database has sidecars too. Ordinary attachments can also end in '-journal'.
-            sibling = Path(folder) / base
-            try:
-                if sibling.is_file() and not sibling.is_symlink() and not base.endswith(CREDENTIALS):
-                    with sibling.open('rb') as source:
-                        return source.read(len(SQLITE_MAGIC)) != SQLITE_MAGIC
-            except FileNotFoundError:
-                pass
-    return True
-
-
 def backup_paths(state):
-    """The files a backup holds: no lock files, writers' temporary files, symlinked folders, ``BACKUP_SKIP`` or what
-    ``backed_up_name`` leaves out."""
+    """The files a backup holds: no lock files, writers' temporary files, symlinked folders or ``BACKUP_SKIP``."""
     paths = [state / name for name in sorted(BACKUP_FILES)]
     for name in sorted(BACKUP_DIRS):
         if (state / name).is_symlink():
@@ -200,25 +180,8 @@ def backup_paths(state):
         skipped = BACKUP_SKIP.get(name, frozenset())
         for folder, dirs, files in os.walk(state / name):
             dirs[:] = sorted(d for d in dirs if d != ".locks" and d not in skipped)
-            paths += [Path(folder) / f for f in sorted(files) if backed_up_name(f, folder)]
+            paths += [Path(folder) / f for f in sorted(files) if not (f.startswith(".") and f.endswith(".tmp"))]
     return paths
-
-
-def _sqlite_bytes(path):
-    """Snapshot committed pages, including WAL. Fail the backup if a stable copy cannot be obtained."""
-    deadline = time.monotonic() + 60
-
-    def check_deadline(status, remaining, total):
-        if remaining or status in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f'SQLite backup timed out: {path.name}')
-
-    with tempfile.TemporaryDirectory() as folder:
-        copy = Path(folder) / 'copy.sqlite3'
-        with closing(sqlite3.connect(path.absolute().as_uri() + '?mode=ro', uri=True)) as source, \
-                closing(sqlite3.connect(copy)) as target:
-            source.backup(target, pages=256, progress=check_deadline, sleep=0.05)
-        return copy.read_bytes()
 
 
 def _backup_bytes(path):
@@ -229,11 +192,7 @@ def _backup_bytes(path):
     try:
         if not stat.S_ISREG(os.lstat(path).st_mode):
             return None
-        with path.open('rb') as handle:
-            prefix = handle.read(len(SQLITE_MAGIC))
-            if prefix == SQLITE_MAGIC:
-                return _sqlite_bytes(path)
-            data = prefix + handle.read()
+        data = path.read_bytes()
     except FileNotFoundError:
         return None
     return data[:data.rfind(b"\n") + 1] if path.suffix == ".jsonl" else data

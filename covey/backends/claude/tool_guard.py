@@ -1,8 +1,9 @@
-"""The PreToolUse hook of a 代答 topic's Claude Code turn (core/harness.py PROXY, app/tool_limits.py): ``settings`` is the
-``hooks`` part of the turn's --settings, and Claude Code runs bin/covey_tool_guard.py (``main``) before each Bash, Edit,
-Write, MultiEdit or NotebookEdit call, the call as JSON on its stdin. A call it does not allow exits 2 with the reason on
-stderr, which Claude Code gives the model instead of running the call, --dangerously-skip-permissions or not. Anything
-that goes wrong in here refuses the call.
+"""Claude Code's PreToolUse hooks that Covey writes into a turn's --settings (``hooks``), run as bin/covey_tool_guard.py
+(``main``) with the call as JSON on stdin. A call it does not allow exits 2 with the reason on stderr, which Claude Code
+gives the model instead of running the call, --dangerously-skip-permissions or not. Two modes (``--mode``):
+
+``proxy`` (the default; ``settings``): a 代答 topic's turn (core/harness.py PROXY, app/turns/tool_limits.py), before each Bash,
+Edit, Write, MultiEdit or NotebookEdit call. Anything that goes wrong in here refuses the call.
 
 - Bash (``command_refusal``): one ``lark-cli`` command that only reads: a ``+shortcut`` whose first or last word is a
   reading verb (READ_VERBS: ``+chat-messages-list``, ``+messages-search``, ``+fetch``, ``+search-user`` ...), a typed
@@ -12,15 +13,30 @@ that goes wrong in here refuses the call.
   backquote, a newline) and no flag that writes a file (WRITE_FLAGS).
 - The edit tools (``path_refusal``): a file inside the contact's notes directory (``--notes``); none without one.
 
-Standard library only."""
+``home-search`` (``home_search_settings``; backends/claude/argv.py ``home_hooks``): a turn started from the home
+(``--home``, the service's --workdir), before each Bash, Grep or Glob call and never another tool's. It refuses only a
+recursive search with no depth limit over the whole home: the home-search rule every Harness's shell gets, in
+core/home_search.py (``search_refusal``), which lets the call run when anything goes wrong in it.
+
+``shim`` (``--mode shim <命令名> <参数…>``): not a hook but what the search shims in ``<数据根>/bin`` (core/home.py
+``SEARCH_SHIMS``) ask before they run the real program: core/home_search.py ``shim_main``, the same rule. For the shims
+bin/covey_tool_guard.py loads core/home_search.py alone; ``main`` here takes the mode too.
+
+Standard library only, besides core/home_search.py."""
 from __future__ import annotations
 
-import argparse
-import json
 import os
 import re
 import shlex
 import sys
+
+from covey.core.home_search import (SEARCH_HOOKED, SHIM_REFUSED, bash_refusal, covers_home, find_targets, search_refusal,
+                                    searcher_targets, shim_main, shim_refusal)
+
+# This module's names, and those of the home-search rule that moved to core/home_search.py and stay importable from here.
+__all__ = ["BASH_WORDS", "HOME_SEARCH", "HOOKED", "MODES", "PROXY_MODE", "SEARCH_HOOKED", "SHIM_MODE", "SHIM_REFUSED",
+           "TOOLS", "bash_refusal", "command_refusal", "covers_home", "find_targets", "home_search_settings", "main",
+           "path_refusal", "refusal", "search_refusal", "searcher_targets", "settings", "shim_main", "shim_refusal"]
 
 TOOLS = ("Read", "Grep", "Glob", "Bash", "Edit", "Write")  # What --tools gives a 代答 turn.
 HOOKED = ("Bash", "Edit", "Write", "MultiEdit", "NotebookEdit")
@@ -91,11 +107,6 @@ def words(args, count=3):
     return found
 
 
-def first_word(args):
-    """lark-cli's first word (its domain or command); '' when none."""
-    return (words(args, 1) or [""])[0]
-
-
 def reading(name, sep) -> bool:
     """Whether ``name`` (a shortcut without its +, or a method) starts or ends with a word of READ_VERBS."""
     parts = name.lower().split(sep)
@@ -157,16 +168,54 @@ def refusal(call, notes) -> str:
     return ""
 
 
+# ---- home-search and shim: the rule is core/home_search.py's (module docstring) ----
+
+PROXY_MODE, HOME_SEARCH = "proxy", "home-search"
+SHIM_MODE = "shim"
+MODES = (PROXY_MODE, HOME_SEARCH, SHIM_MODE)
+
+
+def home_search_settings(home, *, python=None, script=None) -> dict:
+    """The ``hooks`` of a turn started from ``home``: this module's ``main`` in its home-search mode before every Bash,
+    Grep and Glob call."""
+    if script is None:
+        from covey.core.paths import entry_script
+        script = entry_script("covey_tool_guard.py")
+    command = shlex.join([python or sys.executable, "-B", str(script), "--mode", HOME_SEARCH, "--home", str(home)])
+    return {"PreToolUse": [{"matcher": "|".join(SEARCH_HOOKED), "hooks": [{"type": "command", "command": command}]}]}
+
+
 def main(argv=None, stdin=None) -> int:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:2] == ["--mode", SHIM_MODE]:  # Its arguments are another command's: argparse must not read them.
+        return shim_main(argv[2:])
+    import argparse  # Not at the top: a search shim starts this module on every ``rg`` and wants it light.
+    import json
     parser = argparse.ArgumentParser(prog="covey_tool_guard.py",
-                                     description="A 代答 turn's PreToolUse hook: the call's JSON on stdin, exit 2 refuses it.")
+                                     description="Claude Code's PreToolUse hook: the call's JSON on stdin, exit 2 refuses it.")
+    parser.add_argument("--mode", choices=MODES, default=PROXY_MODE,
+                        help="proxy: a 代答 turn's (the default); home-search: a turn started from the home")
     parser.add_argument("--notes", default="", help="the contact's notes directory, the one place edit tools may write")
-    args = parser.parse_args(argv)  # An argument it does not take exits 2, which refuses the call too.
+    parser.add_argument("--home", default="", help="home-search: the home whose whole tree no search may walk")
+    home_search = any(HOME_SEARCH in arg for arg in argv)
     try:
-        call = json.load(stdin or sys.stdin)
-        reason = refusal(call if isinstance(call, dict) else {}, args.notes)
-    except Exception as exc:  # noqa: BLE001 - a guard that cannot tell refuses
-        reason = f"代答话题的工具检查出错（{type(exc).__name__}），这次调用没有执行。"
+        args = parser.parse_args(argv)  # An argument it does not take exits 2, which refuses the call in proxy mode.
+    except SystemExit:
+        if home_search:
+            return 0
+        raise
+    if args.mode == HOME_SEARCH:
+        try:
+            call = json.load(stdin or sys.stdin)
+            reason = search_refusal(call, args.home) if isinstance(call, dict) else ""
+        except Exception:  # noqa: BLE001 - home-search lets through what it cannot read
+            reason = ""
+    else:
+        try:
+            call = json.load(stdin or sys.stdin)
+            reason = refusal(call if isinstance(call, dict) else {}, args.notes)
+        except Exception as exc:  # noqa: BLE001 - a guard that cannot tell refuses
+            reason = f"代答话题的工具检查出错（{type(exc).__name__}），这次调用没有执行。"
     if reason:
         print(reason, file=sys.stderr)
         return 2

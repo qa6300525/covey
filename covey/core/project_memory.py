@@ -1,7 +1,7 @@
 """The memory of a project (docs/projects.md 专项记忆): what the owner decided and what holds for the project for good, in
 ``<state>/projects/<id>/memory.json``. Entries are {id, text, kind, source, at, deleted}, the format every release reads:
 ``kind`` one of ``KINDS``, ``source`` who wrote it, set by the path that wrote it and never by what a model says (``SOURCES``:
-``lead`` the lead's project_remember and project_style, ``owner`` the owner's own words a turn quoted (app/memory_collect.py),
+``lead`` the lead's project_remember and project_style, ``owner`` the owner's own words a turn quoted (app/memory/memory_collect.py),
 ``owner_answer`` one question of a question card the owner answered, ``owner_fix`` the owner's 不对 on an answer the lead gave
 in his place), ``deleted`` 0 or the time of a delete. A delete writes a tombstone and keeps the text (the lead's pack lists
 the last 30 days of them, so it does not note again what the owner struck out); tombstones go after ``TOMB_DAYS``.
@@ -12,11 +12,18 @@ of memory.json never drops it: where a line came from (``origin``, ``ORIGIN_KEYS
 it ``asserted_by`` and wrote it ``recorded_by``, and the log of them ``fixes``). ``entries`` gives each entry with its
 meta; core/memory.py ``describe`` reads the source, the level (core/turn_source.py provenance) and the layer from them.
 
-An answered question is an entry of its own (``note_answers``): its id is the question record's token and the question's place
-(``answer_id``), so the same answer is noted once, one the owner deleted is not noted again, and its origin is read from the id
-when the meta has none. The question record as it was answered (every question, its options and context, every answer, the
-补充说明) is kept whole in ``answers/<token>.json`` (``answer_record``): the entry's text is the line a turn carries, at most
-``ANSWER_TEXT`` characters; the file is what it was cut from.
+An answered question, as releases before the decision log (core/memstore.py add_decision) noted it, is an entry of its own:
+its id is the question record's token and the question's place (``answer_id``), so the same answer was noted once, one the owner
+deleted not again, and its origin is read from the id when the meta has none. The question record as it was answered (every
+question, its options and context, every answer, the 补充说明) is kept whole in ``answers/<token>.json`` (``answer_path``,
+app/project/project_context.py keep_record): an answer's text is the line a turn carries, at most ``ANSWER_TEXT`` characters; the file
+is what it was cut from.
+
+Some lines are read across projects (``across``). A question that names an entry of another project's memory by its id
+(``quoted``) sorts out that project's memory, as a migration asks how each of its lines counts: its answer is not a decision of
+the project it was asked in (app/project/project_context.py notes it as history at once, ``valid`` done). A question a
+correction of some line names in its origin (``carried_out``) was carried out on that line, which holds what was decided from
+then on; 整理记忆 (app/memory/memory_tidy.py) puts the answer away.
 
 Limits: a text of at most ``TEXT`` characters (``ANSWER_TEXT`` for an answer's), ``MAX_ENTRIES`` live entries, ``MAX_BYTES`` for
 the file; past one the oldest tombstone goes first, then the oldest answer (its record stays in answers/), then the lead's
@@ -44,16 +51,16 @@ import sys
 import time
 from pathlib import Path
 
-from covey.core import projects, turn_source
-from covey.core.state import Unreadable, read_json, read_object, write_json
+from covey.core import limits, memory_rev, projects, turn_source
+from covey.core.state import Unreadable, read_json, write_json
 
 KINDS = ("decision", "constraint", "contact", "fact", "style")
 LEGACY_KINDS = {"practice": "constraint", "pitfall": "constraint"}  # What the lead's tool called two of them before.
 SOURCES = ("lead", "owner", "owner_answer", "owner_fix")  # Who wrote an entry, as the path that wrote it knows.
 OWNERS = ("owner", "owner_answer", "owner_fix")  # The owner's own words (core/memory.py: 你说的); the rest is the lead's.
 ANSWERS = ("owner_answer", "owner_fix")  # The owner's answers to a question: a line each, kept long, the first to go when full.
-TEXT = 200
-ANSWER_TEXT = 600
+TEXT = limits.MEMORY_TEXT_CHARS
+ANSWER_TEXT = limits.MEMORY_DECISION_CHARS
 MAX_ENTRIES = 120
 MAX_BYTES = 64 * 1024
 MAX_TOMBSTONES = 20
@@ -62,16 +69,18 @@ ARCHIVE_ENTRIES = 300
 FILE = "memory.json"
 META = "memory-meta.json"
 ARCHIVE = "memory-archive.json"
+# What a full memory let go is told to this, (state_dir, project_id, rows, now): core/memstore.py sets it (it reads this
+# module, so this one never imports it) and logs each row in the memory's 记录.
+GONE_HOOK = None
 ANSWERS_DIR = "answers"
 SCHEMA = 1
-TOKEN = re.compile(r"[0-9a-f]{16}")  # A question record's token (app/questions.py question_path).
+TOKEN = re.compile(r"[0-9a-f]{16}")  # A question record's token (app/questions/questions.py question_path).
 ANSWER_ID = re.compile(r"([0-9a-f]{16})-([1-9][0-9]{0,2})")
 # Of an entry's origin: the text keys and their lengths (``index``, the question's place from 1, is a number). ``message_id``
 # and ``question`` are what core/turn_source.py provenance takes as the owner's (its ORIGIN_KEYS), ``topic`` where.
 ORIGIN_KEYS = {"message_id": 120, "question": 16, "item": 64, "topic": 64, "job": 120, "quote": 200}
 LAYERS = ("rule", "decision", "history")  # 长期约定, 当前决定, 历史记录 (docs/web.md 三层记忆): a fix's layer.
 VALID = ("active", "done", "superseded")  # Of a live entry (a tombstone's is void).
-SETTLED = ("done", "superseded")  # What a revision or 整理记忆 makes of a line no longer carried.
 FIXES = ("scope", "once", "confirm")  # The owner's corrections (docs/web.md memory_fix).
 REVISIONS = ("edit", "retire", "supersede")  # What the lead's revise tools log in ``fixes`` too (``update``, ``supersede``, ``retire``).
 WHY = 100  # Characters of the reason a revision logs.
@@ -112,7 +121,7 @@ def kind_of(kind) -> str:
 
 
 def clean(text, limit=TEXT) -> str:
-    return " ".join(str(text or "").split())[:limit]
+    return limits.cut_zi(text, limit)
 
 
 def _origin(value) -> dict:
@@ -170,8 +179,6 @@ def _entry(row, index=0):
     entry = {"id": str(row.get("id") or f"i{index}"), "text": clean(row.get("text"), ANSWER_TEXT), "kind": kind_of(row.get("kind")),
              "source": str(row.get("source") or "lead")[:30], "at": at if isinstance(at, (int, float)) else 0,
              "deleted": deleted if isinstance(deleted, (int, float)) and not isinstance(deleted, bool) and deleted else 0}
-    if row.get("redacted") is True:  # COVEY_MEMORY=1: a line from a topic with redaction on (core/memory.py); no key otherwise.
-        entry["redacted"] = True
     return entry
 
 
@@ -305,24 +312,17 @@ VICTIMS = (lambda row: bool(row["deleted"]),
            lambda row: not row["deleted"])
 
 
-def _victim(rows, meta=None):
-    """The entry that goes when ``rows`` are past a limit: the oldest tombstone, then settled history (done/superseded),
-    then answers, lead facts/contacts, other lead notes, owner's own words; never a style line. None when only style
-    lines are left."""
-    meta = meta or {}
-    tiers = (
-        VICTIMS[0],
-        lambda row: not row["deleted"] and (meta.get(row["id"]) or {}).get("valid") in SETTLED,
-        *VICTIMS[1:],
-    )
-    for test in tiers:
+def _victim(rows):
+    """The entry that goes when ``rows`` are past a limit: the oldest that the first of ``VICTIMS`` with one says; never a style
+    line. None when only style lines are left."""
+    for test in VICTIMS:
         found = next((row for row in rows if row["kind"] != "style" and test(row)), None)
         if found is not None:
             return found
     return None
 
 
-def _fitted(rows, now, meta=None) -> tuple[list, list]:
+def _fitted(rows, now) -> tuple[list, list]:
     """(``rows`` inside the limits, the live entries that had to go): tombstones past ``TOMB_DAYS`` gone, then the oldest ones past
     ``MAX_TOMBSTONES``, then, until the count and the size fit, ``_victim`` after ``_victim``."""
     cutoff = now - TOMB_DAYS * 86400
@@ -331,7 +331,7 @@ def _fitted(rows, now, meta=None) -> tuple[list, list]:
         rows.remove(next(row for row in rows if row["deleted"]))
     gone = []
     while sum(1 for row in rows if not row["deleted"]) > MAX_ENTRIES or len(dumps(rows).encode()) > MAX_BYTES:
-        victim = _victim(rows, meta)
+        victim = _victim(rows)
         if victim is None:
             break
         rows.remove(victim)
@@ -340,8 +340,8 @@ def _fitted(rows, now, meta=None) -> tuple[list, list]:
     return rows, gone
 
 
-def _fit(rows, now, meta=None) -> list:
-    return _fitted(rows, now, meta)[0]
+def _fit(rows, now) -> list:
+    return _fitted(rows, now)[0]
 
 
 def _keep_gone(state_dir, project_id, gone, now, meta) -> None:
@@ -377,114 +377,55 @@ def _edit(state_dir, project_id, edit, also=None, now=None):
         rows = _merge([dict(row) for row in before], _legacy_rows(record))
         meta = {key: dict(value) for key, value in meta_before.items()}
         box.append(edit(rows, meta))
-        rows, gone = _fitted(rows, stamp, meta)
+        rows, gone = _fitted(rows, stamp)
         ids = {row["id"] for row in (*rows, *before)}
         meta = {key: _meta(value) for key, value in meta.items() if key in ids and _meta(value)}
         if meta != meta_before:
             write_json(kept, {"schema_version": SCHEMA, "entries": meta}, ensure_ascii=False, indent=1)
         _keep_gone(state_dir, project_id, gone, stamp, meta)
+        box.append(gone)
         if rows != before:
             write_json(path, {"schema_version": SCHEMA, "entries": rows}, ensure_ascii=False, indent=1)
         record.pop("memory", None)
         if also is not None:
             also(record)
-    projects.update(state_dir, project_id, change)
+        box.append(rows != before or meta != meta_before)
+    # Taking the legacy field out is no move of the project (maintenance's ProjectMemories runs it on ended ones); ``also``'s
+    # change of the record is the caller's and stamps it.
+    projects.update(state_dir, project_id, change, stamp=also is not None)
+    if box[-1]:
+        memory_rev.touch(state_dir, stamp, create=False)
+    _log_gone(state_dir, project_id, box[1], stamp)
     return box[0]
 
 
-def seed_from(state_dir, source_project_id, target_project_id, *, entry_ids=None, include_decisions=False, now=None) -> list:
-    """Copy active long-term ``rule`` entries (plus any explicitly requested ``entry_ids`` or ``include_decisions``) from
-    ``source_project_id`` into ``target_project_id`` as seed memory, preserving provenance and redaction flags.
-    Reads the source outside the target's lock so two project locks are never nested."""
-    import shutil
-
-    if not projects.valid_id(source_project_id) or not projects.valid_id(target_project_id) or source_project_id == target_project_id:
-        return []
-    source_record = projects.read_record(state_dir, source_project_id)
-    if not source_record:
-        return []
-    wanted_ids = {str(x).strip() for x in (entry_ids or ()) if str(x).strip()}
-    source_rows = live(state_dir, source_record, style=False)
-    source_meta = _meta_rows(meta_path(state_dir, source_project_id))
-    candidates = []
-    tokens_to_copy = set()
-    for row in source_rows:
-        valid = "void" if row.get("deleted") else (row.get("valid") or "active")
-        if valid != "active" or str(row.get("applies") or "") == ONCE:
-            continue
-        parties = (row.get("asserted_by"), row.get("recorded_by"))
-        if all(p in turn_source.PARTIES for p in parties):
-            asserted = parties[0]
-        else:
-            asserted = turn_source.PARTY_OWNER if str(row.get("source") or "") in OWNERS else turn_source.PARTY_LEAD
-        layer = row.get("layer") or (
-            "decision"
-            if str(row.get("source") or "") in ANSWERS or (asserted != turn_source.PARTY_OWNER and row.get("kind") == "decision")
-            else "rule"
-        )
-        is_owner_rule = asserted == turn_source.PARTY_OWNER and layer == "rule"
-        if is_owner_rule or row["id"] in wanted_ids or (include_decisions and layer == "decision"):
-            candidates.append((dict(row), dict(source_meta.get(row["id"]) or {})))
-            qtok = ((source_meta.get(row["id"]) or {}).get("origin") or {}).get("question")
-            if isinstance(qtok, str) and TOKEN.fullmatch(qtok):
-                tokens_to_copy.add(qtok)
-    if not candidates:
-        return []
-    for qtok in tokens_to_copy:
+def _log_gone(state_dir, project_id, gone, now) -> None:
+    """The live entries a full memory let go (``_keep_gone``) told to ``GONE_HOOK`` (core/memstore.py sets it: each a line of
+    the memory's 记录). Never raises: the log is not the write."""
+    if gone and GONE_HOOK is not None:
         try:
-            src_ans = answer_path(state_dir, source_project_id, qtok)
-            dst_ans = answer_path(state_dir, target_project_id, qtok)
-            if src_ans.is_file() and not dst_ans.exists():
-                dst_ans.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                shutil.copy2(src_ans, dst_ans)
-        except (OSError, ValueError):
+            GONE_HOOK(state_dir, project_id, gone, now)
+        except Exception:  # noqa: BLE001 - what went is kept in memory-archive.json whatever the log says
             pass
 
-    def edit(rows, meta):
-        existing_texts = {(r["kind"], r["text"]) for r in rows if not r["deleted"]}
-        existing_ids = {r["id"] for r in rows}
-        copied = []
-        for src_row, src_m in candidates:
-            if (src_row["kind"], src_row["text"]) in existing_texts:
-                continue
-            new_row = {
-                "id": src_row["id"] if src_row["id"] not in existing_ids else secrets.token_hex(3),
-                "kind": src_row["kind"],
-                "text": src_row["text"],
-                "source": src_row["source"],
-                "at": src_row["at"],
-                "deleted": 0,
-                **({"redacted": True} if src_row.get("redacted") else {}),
-            }
-            rows.append(new_row)
-            existing_ids.add(new_row["id"])
-            existing_texts.add((new_row["kind"], new_row["text"]))
-            if src_m:
-                meta[new_row["id"]] = _meta(src_m)
-            copied.append(new_row)
-        return copied
 
-    return _edit(state_dir, target_project_id, edit, now=now)
-
-
-def add(state_dir, project_id, text, kind="fact", source="lead", *, now=None, also=None, redacted=False, origin=None) -> tuple:
+def add(state_dir, project_id, text, kind="fact", source="lead", *, now=None, also=None, origin=None) -> tuple:
     """(the entry, whether it is new): ``text`` as an entry of ``kind``. The same text of the same kind that is still
-    there is the one returned, not noted twice. ``also(record)``: more to change in the project's record in the same write.
-    ``redacted``: the line came from a topic with redaction on (it is only read back by such a topic, core/memory.py).
+    there is the one returned, not noted twice; the owner's (``source`` one of ``OWNERS``) on a line of the lead's confirms
+    that line where it is (同文就地确认, T908 M3a: its parties the owner's and the Bridge's as ``fix`` writes them, his
+    ``origin`` laid over its own). ``also(record)``: more to change in the project's record in the same write.
     ``source`` is one of ``SOURCES`` (any other is the lead's); ``origin`` where the line came from (``ORIGIN_KEYS``, kept in
     the meta)."""
     stamp = time.time() if now is None else now
     source = source if source in SOURCES else "lead"
     wanted = {"id": secrets.token_hex(3), "text": clean(text, ANSWER_TEXT if source in ANSWERS else TEXT), "kind": kind_of(kind),
-              "source": source, "at": stamp, "deleted": 0, **({"redacted": True} if redacted else {})}
+              "source": source, "at": stamp, "deleted": 0}
     origin = _origin(origin)
     if not wanted["text"]:
         raise ValueError("text 不能为空")
 
     def edit(rows, meta):
-        same = next((row for row in rows if not row["deleted"]
-                     and (meta.get(row["id"]) or {}).get("valid") not in SETTLED
-                     and row["kind"] == wanted["kind"] and row["text"] == wanted["text"]), None)
+        same = next((row for row in rows if not row["deleted"] and row["kind"] == wanted["kind"] and row["text"] == wanted["text"]), None)
         if same is not None:
             kept = dict(meta.get(same["id"]) or {})
             if source in OWNERS and same["source"] not in OWNERS and kept.get("asserted_by") != turn_source.PARTY_OWNER:
@@ -500,47 +441,12 @@ def add(state_dir, project_id, text, kind="fact", source="lead", *, now=None, al
     return _edit(state_dir, project_id, edit, also, stamp)
 
 
-def note_answers(state_dir, project_id, record, lines, *, now=None) -> list:
-    """The owner's answers to one question card: the question record ``record`` (its ``token``, ``topic_id``, ``job_id``,
-    ``questions``, ``answers``, ``supplement``) kept whole in answers/<token>.json the first time, and each of ``lines``
-    ({index, item, text}: the question's place from 1, its id and the line a turn carries) an entry of its own, a decision of
-    ``owner_answer`` whose id is ``answer_id``, its origin in the meta. An answer that is there already, or that the owner
-    deleted, is not noted again. [(the entry, whether it is new)], one a line. ValueError for a record with no token."""
-    stamp = time.time() if now is None else now
-    token = str(record.get("token") or "")
-    path = answer_path(state_dir, project_id, token)
-    kept = {key: record[key] for key in ("token", "topic_id", "job_id", "job_key", "questions", "answers", "supplement",
-                                         "attachments", "created_at") if key in record}
-    job = str(record.get("job_key") or record.get("job_id") or "")
-
-    def edit(rows, meta):
-        if not path.exists():
-            write_json(path, {"schema_version": SCHEMA, **kept, "noted_at": stamp}, ensure_ascii=False, indent=1)
-        out = []
-        for line in lines:
-            entry_id = answer_id(token, line["index"])
-            same = next((row for row in rows if row["id"] == entry_id), None)  # A tombstone too: the owner's delete stands.
-            if same is not None:
-                out.append((same, False))
-                continue
-            origin = _origin({"question": token, "item": str(line.get("item") or ""), "index": line["index"],
-                              "topic": str(record.get("topic_id") or ""), "job": job})
-            entry = {"id": entry_id, "text": clean(line["text"], ANSWER_TEXT), "kind": "decision", "source": "owner_answer",
-                     "at": stamp, "deleted": 0}
-            if entry["text"]:
-                rows.append(entry)
-                meta[entry_id] = {"origin": origin}
-                out.append(({**entry, "origin": origin}, True))
-        return out
-    return _edit(state_dir, project_id, edit, None, stamp)
-
-
 def fix(state_dir, project_id, entry_id, what, *, origin, applies="", now=None) -> dict:
     """The owner's correction ``what`` (``FIXES``) of the live entry ``entry_id``, in its meta: ``scope`` its conditions
     (``applies``), ``once`` a 当前决定 only for that time (``applies`` given, or ``ONCE``), ``confirm`` a 长期约定 the owner says
     holds (``asserted_by`` owner, ``recorded_by`` bridge, ``origin`` this correction's, so its level is the owner's,
     core/turn_source.py provenance). ``origin`` is where the correction came in (a ``message_id`` the Bridge took it in with);
-    each is logged in ``fixes``. Only a caller that checked it is the owner's calls this (app/project_context.py fix_memory).
+    each is logged in ``fixes``. Only a caller that checked it is the owner's calls this (app/project/project_context.py fix_memory).
     The entry as ``entries`` gives it. ValueError for another ``what``, no origin, no conditions to ``scope`` with or an
     entry that is not there; KeyError for a project with no record."""
     stamp = time.time() if now is None else now
@@ -574,6 +480,35 @@ def fix(state_dir, project_id, entry_id, what, *, origin, applies="", now=None) 
     return next(row for row in stored(state_dir, project_id) if row["id"] == found)
 
 
+SETTLED = ("done", "superseded")  # What 整理记忆 makes of a line no longer carried (``settle``).
+
+
+def settle(state_dir, project_id, changes, *, now=None) -> list:
+    """Lines that no longer hold for a turn to carry (整理记忆, app/memory/memory_tidy.py): each of ``changes`` {id, valid (one of
+    ``SETTLED``), superseded_by?} written into the meta of its live entry (not the style line), which core/memory.py describe
+    then reads as history. [(entry id, what its meta said of ``valid`` and ``superseded_by`` before)] of the ones changed, for
+    ``unsettle``. Who may be settled is the caller's to decide (never the owner's 长期约定). KeyError for a project with no
+    record."""
+    def edit(rows, meta):
+        live = {row["id"] for row in rows if not row["deleted"] and row["kind"] != "style"}
+        out = []
+        for change in changes:
+            entry_id, valid = str(change.get("id") or ""), change.get("valid")
+            if entry_id not in live or valid not in SETTLED or any(done == entry_id for done, _ in out):
+                continue
+            entry = dict(meta.get(entry_id) or {})
+            before = {key: entry[key] for key in ("valid", "superseded_by") if key in entry}
+            entry["valid"] = valid
+            if valid == "superseded" and str(change.get("superseded_by") or "").strip():
+                entry["superseded_by"] = clean(change["superseded_by"], 40)
+            else:
+                entry.pop("superseded_by", None)
+            meta[entry_id] = entry
+            out.append((entry_id, before))
+        return out
+    return _edit(state_dir, project_id, edit, None, now)
+
+
 def _revisable(rows, meta, entry_id, allow, action):
     """(the live entry ``entry_id`` of ``rows`` with its meta merged in, its row) for a revision by the lead; ValueError when it is
     not there, is the style line, is history already, or ``allow(action, entry, None)`` (the caller's policy, run under the lock)
@@ -604,19 +539,18 @@ def _free(rows, meta, text, kind, but="") -> None:
     for row in rows:
         if row["id"] != but and row["kind"] == kind and row["text"] == text:
             if row["deleted"]:
-                raise ValueError("主人删掉过这条专项记忆，不再记回去。")
+                raise ValueError("用户删掉过这条专项记忆，不再记回去。")
             if (meta.get(row["id"]) or {}).get("valid") not in SETTLED:
                 raise ValueError(f"专项记忆里已有一条一样的（{row['id']}）：要合并就用 supersede，by 写它的 id。")
-
-
-def _found(state_dir, project_id, entry_id) -> dict:
-    return next(row for row in entries(state_dir, projects.read_record(state_dir, project_id)) if row["id"] == entry_id)
 
 
 def update(state_dir, project_id, entry_id, *, text="", kind="", why="", origin=None, allow=None, now=None) -> dict:
     """The lead's correction of its live entry ``entry_id``: a new ``text`` and/or ``kind`` (one left out stays), the line as it
     was kept in the meta's ``fixes`` (``what`` edit, ``was`` its text and kind, ``why``, ``origin``; at most ``FIXES_KEPT`` of
-    them). ``allow(action, entry, other)`` is the caller's policy, run under the lock: a reason it returns is a ValueError."""
+    them). ``allow(action, entry, other)`` is the caller's policy, run under the lock (``other`` is the entry that takes the
+    place of a ``supersede``'s): a reason it returns is a ValueError. The entry as ``entries`` gives it. ValueError for nothing
+    to change, an entry that is not there or is history, or a text the owner deleted or another line has; KeyError for a
+    project with no record."""
     stamp = time.time() if now is None else now
     text = clean(text) if str(text or "").strip() else ""
     kind = kind_of(kind) if kind else ""
@@ -635,10 +569,17 @@ def update(state_dir, project_id, entry_id, *, text="", kind="", why="", origin=
     return _found(state_dir, project_id, _edit(state_dir, project_id, edit, None, stamp))
 
 
+def _found(state_dir, project_id, entry_id) -> dict:
+    return next(row for row in entries(state_dir, projects.read_record(state_dir, project_id)) if row["id"] == entry_id)
+
+
 def supersede(state_dir, project_id, entry_id, *, text="", kind="", by="", why="", origin=None, allow=None, now=None) -> tuple:
     """The entry that takes the place of the live ``entry_id``, which goes to the history (``valid`` superseded, ``superseded_by``
     the new id, its text stays): ``by`` is another live entry of the project (merging two that say the same), else ``text`` (and
-    ``kind``, the old one's if left out) is written as the lead's new entry in the same write."""
+    ``kind``, the old one's if left out) is written as the lead's new entry in the same write (an equal live one is the one used).
+    ``allow`` as ``update``'s, asked with the replacement as ``other``. (old entry, new entry, whether the new one was written
+    now), as ``entries`` gives them. ValueError as ``update``'s, for a ``by`` that is not live or is the entry itself, or neither
+    ``by`` nor ``text``."""
     stamp = time.time() if now is None else now
     text = clean(text) if str(text or "").strip() else ""
     if not by and not text:
@@ -680,7 +621,9 @@ def supersede(state_dir, project_id, entry_id, *, text="", kind="", by="", why="
 
 
 def retire(state_dir, project_id, entry_id, *, why="", origin=None, allow=None, now=None) -> dict:
-    """The lead puts the live ``entry_id`` away into the history (``valid`` done, its text stays, a line in ``fixes`` with ``why``)."""
+    """The lead puts the live ``entry_id`` away into the history (``valid`` done, its text stays, a line in ``fixes`` with ``why``):
+    a turn does not carry it any more but it can be read, unlike a delete, which is the owner's tombstone. ``allow`` as
+    ``update``'s. The entry as ``entries`` gives it."""
     stamp = time.time() if now is None else now
 
     def edit(rows, meta):
@@ -693,12 +636,120 @@ def retire(state_dir, project_id, entry_id, *, why="", origin=None, allow=None, 
     return _found(state_dir, project_id, _edit(state_dir, project_id, edit, None, stamp))
 
 
-def answer_record(state_dir, project_id, token) -> dict:
-    """The question record ``token`` as it was answered (``note_answers``), {} when it was not kept or cannot be read."""
-    try:
-        return read_object(answer_path(state_dir, project_id, token))
-    except ValueError:
-        return {}
+def unsettle(state_dir, project_id, settled, *, now=None) -> list:
+    """整理记忆's 撤销: each (entry id, before) of ``settle`` put back as its meta was; the ids put back (one the owner or a
+    lead changed since, or that is gone, is left as it is)."""
+    def edit(rows, meta):
+        live = {row["id"] for row in rows if not row["deleted"]}
+        out = []
+        for entry_id, before in settled:
+            entry = dict(meta.get(str(entry_id)) or {})
+            if str(entry_id) not in live or entry.get("valid") not in SETTLED:
+                continue
+            entry.pop("valid", None)
+            entry.pop("superseded_by", None)
+            entry.update({key: value for key, value in (before or {}).items() if key in ("valid", "superseded_by")})
+            meta[str(entry_id)] = entry
+            out.append(str(entry_id))
+        return out
+    return _edit(state_dir, project_id, edit, None, now)
+
+
+def rewrite(state_dir, project_id, entry_id, *, text=None, kind=None, valid=None, superseded_by=None, deleted=None,
+            owner=None, now=None) -> dict | None:
+    """The Bridge's own change of the line ``entry_id`` (live or a tombstone), for core/memstore.py: none of the lead's policy
+    (``update``'s), nothing logged in ``fixes``. ``text`` new words (an answer's up to ``ANSWER_TEXT``), ``kind`` one of
+    ``KINDS``, ``valid`` one of ``SETTLED`` or '' for active again, ``superseded_by`` an id ('' none), ``deleted`` a time for a
+    tombstone or 0 for live again, ``owner`` True for a line the owner confirmed (its parties the owner's and the Bridge's,
+    as ``fix`` writes them: the lead's tools and 整理记忆 read it as his), False for that undone (its source's again). The entry as ``entries`` gives it; None when the file
+    has no such line. KeyError for a project with no record."""
+    stamp = time.time() if now is None else now
+
+    def edit(rows, meta):
+        row = next((row for row in rows if row["id"] == str(entry_id)), None)
+        if row is None:
+            return None
+        if text is not None and clean(text):
+            row["text"] = clean(text, ANSWER_TEXT if row["source"] in ANSWERS else TEXT)
+        if kind is not None:
+            row["kind"] = kind_of(kind)
+        if deleted is not None:
+            row["deleted"] = deleted if isinstance(deleted, (int, float)) and not isinstance(deleted, bool) else 0
+        entry = dict(meta.get(row["id"]) or {})
+        if valid is not None:
+            if valid in SETTLED:
+                entry["valid"] = valid
+            else:
+                entry.pop("valid", None)
+        if superseded_by is not None:
+            if superseded_by:
+                entry["superseded_by"] = clean(superseded_by, 40)
+            else:
+                entry.pop("superseded_by", None)
+        if owner:
+            entry.update(asserted_by=turn_source.PARTY_OWNER, recorded_by=turn_source.PARTY_BRIDGE)
+        elif owner is False:  # The confirmation undone: its parties its source's again.
+            entry.pop("asserted_by", None)
+            entry.pop("recorded_by", None)
+        if entry:
+            meta[row["id"]] = entry
+        else:
+            meta.pop(row["id"], None)
+        return row["id"]
+    found = _edit(state_dir, project_id, edit, None, stamp)
+    if found is None:
+        return None
+    return next((row for row in stored(state_dir, project_id) if row["id"] == found), None)
+
+
+# An entry's id written in a text as a word of its own: six hex digits (``add``'s), an answer's (``answer_id``) or the token
+# of its question record.
+QUOTE = re.compile(r"(?<![0-9A-Za-z])([0-9a-f]{16}(?:-[0-9]{1,3})?|[0-9a-f]{6})(?![0-9A-Za-z])")
+
+
+def across(state_dir) -> dict:
+    """Every project's memory at once, for what is read across projects (``ids``, ``carried_out``): project id -> its entries
+    as ``entries`` gives them (tombstones too, with their meta), then what a full memory let go (``archived``)."""
+    return {record["id"]: [*entries(state_dir, record), *archived(state_dir, record["id"])]
+            for record in projects.records(state_dir)}
+
+
+def ids(found) -> dict:
+    """Entry id -> its project, of ``found`` (``across``'s); an answer's entry is there by its question record's token too."""
+    out = {}
+    for pid, rows in found.items():
+        for row in rows:
+            out[row["id"]] = pid
+            answer = ANSWER_ID.fullmatch(row["id"])
+            if answer:
+                out[answer.group(1)] = pid
+    return out
+
+
+def quoted(known, project_id, text) -> list:
+    """The projects but ``project_id`` an entry of whose memory ``text`` names by its id (``known`` is ``ids``'s), the first
+    named first."""
+    out = []
+    for word in QUOTE.findall(str(text or "")):
+        pid = known.get(word)
+        if pid and pid != project_id and pid not in out:
+            out.append(pid)
+    return out
+
+
+def carried_out(found) -> dict:
+    """The questions a correction of a line came from (``fix`` whose ``origin`` names the question record and the question,
+    as a migration that asked the owner how each line counts writes it), of ``found`` (``across``'s): (token, the question's
+    id) and (token, its place) -> the refs "<project>:<entry>" of the lines corrected."""
+    out = {}
+    for pid, rows in found.items():
+        for row in rows:
+            for fix in row.get("fixes") or (row.get("meta") or {}).get("fixes") or ():
+                origin = _origin(fix.get("origin"))
+                for key in (origin.get("item"), origin.get("index")) if origin.get("question") else ():
+                    if key:
+                        out.setdefault((origin["question"], key), set()).add(f"{pid}:{row['id']}")
+    return out
 
 
 def version(rows) -> str:

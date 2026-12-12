@@ -1,16 +1,18 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { ChevronDown, ChevronRight, CornerUpLeft, ExternalLink, Square } from 'lucide-react';
-import type { CollabEvidence, CollabView, SnapshotResponse, TurnView } from '@shared/api.interface';
+import type { CollabEvidence, CollabView, SnapshotResponse, TurnView, StopPayload } from '@shared/api.interface';
 import { DONE, CANCELLED, TOPIC, stoppable } from '@shared/collab';
 import { newOpId } from '@client/src/hooks/use-workbench';
 import { Md } from './Md';
-import { hhmm, type ToneKey } from './lib';
+import { type ToneKey } from './lib';
+import { shortWhen } from './format';
 import { Pill } from './ui';
 import { askLines, collabHead, collabHref, mentionInfo, participantOf, nameOf, type AskLine, type QuoteRef, type Receipt } from './collab';
 import { Who } from './RoomBits';
 import { useSendAndWait } from './sendOp';
 import { STOPPING_WORD } from './opWords';
+import { stripMarkdownInline } from './topicText';
 import './collab.css';
 
 /* 协作往返（汇总方的话题页、大厅）和协助方的回执（协助方的话题页），包 E，docs/web.md 协作与三层记忆 */
@@ -59,14 +61,19 @@ const AskRow: React.FC<{
         <Pill tone={ASK_TONE[l.state] ?? 'idle'} text={l.word} />
         <span className="sp" />
         {onQuote && (reply || l.text) ? (
-          <button type="button" className="rm-act" onClick={() => onQuote(l)} title="引用这句：话进这次协作，由它的汇总方接">
+          <button type="button" className="rm-act" onClick={() => onQuote(l)} title="引用并在本次协作中回复">
             <CornerUpLeft />引用
           </button>
         ) : null}
       </div>
-      {l.text ? <div className="cb-q">{l.text}</div> : null}
+      {l.text ? <div className="cb-q"><Md body={l.text} dim={false} /></div> : null}
       {l.ask.reason && !reply ? <div className="cb-why" data-testid="ask-reason">原因：{l.ask.reason}</div> : null}
-      {l.ask.late ? <div className="cb-late">迟到的答复（只留档，不再叫醒谁）：{l.ask.late.text}</div> : null}
+      {l.ask.late ? (
+        <div className="cb-late">
+          <div className="cb-late-h">超时后到达的答复（仅记录，不触发新回复）：</div>
+          <Md body={l.ask.late.text} dim={false} />
+        </div>
+      ) : null}
       {reply ? (
         <div className="cb-reply">
           <div className="cb-rwho"><WhoKey k={l.toKey} snap={snap} butler={butler} /> 答 <WhoKey k={l.fromKey} snap={snap} butler={butler} /></div>
@@ -84,7 +91,7 @@ const AskRow: React.FC<{
               {reply.topic_key ? (
                 <Link to={turnHref(reply.topic_key, reply.seq, snap, butler)}>出处 {nameOf(reply.topic_key, snap, butler)}{reply.seq ? ` 第 ${reply.seq} 轮` : ''}</Link>
               ) : null}
-              {reply.at ? <span>核查于 {hhmm(reply.at)}</span> : null}
+              {reply.at ? <span>核查于 {shortWhen(reply.at)}</span> : null}
             </div>
           ) : null}
         </div>
@@ -94,22 +101,27 @@ const AskRow: React.FC<{
 };
 
 /** ▾ 协作往返：谁汇总、谁协助、每次咨询和澄清（谁问谁、状态、问的话、答复、证据和出处）；开着、有排队或在跑的咨询时能停 */
-const CollabBlockInner: React.FC<{
+export const CollabBlock: React.FC<{
   c: CollabView | undefined;
   seq: number;
+  topicKey?: string;
   snap: SnapshotResponse | undefined;
   butler: string | null;
   /** 链接里的 ?collab= 指着它：展开、闪一下 */
   focus?: boolean;
   onQuote?: (q: QuoteRef) => void;
-}> = ({ c, seq, snap, butler, focus = false, onQuote }) => {
+}> = ({ c, seq, topicKey, snap, butler, focus = false, onQuote }) => {
   const [open, setOpen] = useState<boolean>(() => focus || c?.state === 'open');
+  const [autoFocus, setAutoFocus] = useState<boolean>(focus);
   const [stopping, setStopping] = useState<boolean>(false);
   const sendWait = useSendAndWait();
   const stopTimer = useRef<number>(0);
-  useEffect(() => {
-    if (focus) setOpen(true);
-  }, [focus]);
+  if (focus && !autoFocus) {
+    setAutoFocus(true);
+    if (!open) setOpen(true);
+  } else if (!focus && autoFocus) {
+    setAutoFocus(false);
+  }
   // 协作停下了（停止钮没了）或组件卸了：等着放开的定时器一并收掉
   const ended: boolean = !c || !stoppable(c);
   useEffect(() => {
@@ -126,8 +138,9 @@ const CollabBlockInner: React.FC<{
   const stop = async (): Promise<void> => {
     setStopping(true);
     // 只停这次协作排队和在跑的咨询轮，汇总方和协助方别的工作不动（stop 带 payload.collab）
-    const got = await sendWait({ op_id: newOpId(), kind: 'stop', topic_key: c.integrator, payload: { collab: c.key } }, '已发出：停止本次协作');
-    // 办成了照旧锁着写“正在停…”，到协作停下（按钮自己没了）；最多再等 15 秒，没办成、等满没回音马上放开
+    const got = await sendWait({ op_id: newOpId(), kind: 'stop', topic_key: c.integrator, payload: { collab: c.key } satisfies StopPayload }, '已发出：停止本次协作');
+    // 办成了照旧锁着写“正在停…”，到协作停下（按钮自己没了）；协作的新状态晚一步推来，回执一到就放开会让人再点一次（T1130）。
+    // 最多再等 15 秒，没办成、等满没回音马上放开
     if (got === 'done') stopTimer.current = window.setTimeout(() => setStopping(false), 15000);
     else setStopping(false);
   };
@@ -136,7 +149,7 @@ const CollabBlockInner: React.FC<{
     who: `${l.ask.reply ? l.to : l.from}（协作往返）`, text: l.ask.reply?.text || l.text,
   });
   return (
-    <div className={`cb${open ? ' open' : ''}${focus ? ' hl' : ''}`} data-seq={seq} data-collab={c.key} data-testid="collab-block">
+    <div className={`cb${open ? ' open' : ''}${focus ? ' hl' : ''}`} data-seq={seq} data-topic-key={topicKey || undefined} data-collab={c.key} data-testid="collab-block">
       <div className="cb-top">
         <button type="button" className="cb-head" onClick={() => setOpen(!open)} aria-expanded={open}>
           {open ? <ChevronDown /> : <ChevronRight />}
@@ -146,10 +159,10 @@ const CollabBlockInner: React.FC<{
             {c.helpers.length ? <> · 协助 {c.helpers.map((k: string) => <WhoKey key={k} k={k} snap={snap} butler={butler} />)}</> : null}
           </span>
           <Pill tone={collabTone(c.state)} text={head.word} />
-          <span className="t3 cb-n">{head.asks ? `${head.replied}/${head.asks} 已答复` : '还没发出咨询'}</span>
+          <span className="t3 cb-n">{head.asks ? `${head.replied}/${head.asks} 已答复` : '尚未发出咨询'}</span>
         </button>
         {canStop ? (
-          <button type="button" className="btn sm cb-stop" onClick={() => void stop()} disabled={stopping} title="只停这次协作排队和在跑的咨询，大家别的工作不动">
+          <button type="button" className="btn sm cb-stop" onClick={() => void stop()} disabled={stopping} title="仅停止本次协作的咨询，不影响各自其他任务">
             <Square />{stopping ? STOPPING_WORD : '停止本次协作'}
           </button>
         ) : null}
@@ -160,15 +173,12 @@ const CollabBlockInner: React.FC<{
             {lines.map((l: AskLine) => <AskRow key={l.id} l={l} snap={snap} butler={butler} onQuote={onQuote ? quote : undefined} />)}
           </ol>
         ) : (
-          <p className="t3 cb-none">{c.state === 'open' ? '汇总方还在准备要问的话。' : '这次没有发出咨询。'}</p>
+          <p className="t3 cb-none">{c.state === 'open' ? '汇总方正在准备咨询内容。' : '本次未发出咨询。'}</p>
         )
       ) : null}
     </div>
   );
 };
-
-/** 协作条目、名字都没变就不重画（大厅里每秒刷新的快照不带着它动） */
-export const CollabBlock = React.memo(CollabBlockInner);
 
 const PHASE_WORD: Record<Receipt['phase'], string> = { done: '已协助', live: '正在协助', off: '没接手' };
 
@@ -176,18 +186,19 @@ const PHASE_WORD: Record<Receipt['phase'], string> = { done: '已协助', live: 
 export const CollabReceipt: React.FC<{
   r: Receipt;
   rows: TurnView[];
+  topicKey?: string;
   c: CollabView | undefined;
   snap: SnapshotResponse | undefined;
   butler: string | null;
   onReply: () => void;
-}> = ({ r, rows, c, snap, butler, onReply }) => {
+}> = ({ r, rows, topicKey, c, snap, butler, onReply }) => {
   const [open, setOpen] = useState<boolean>(false);
-  const said: string = rows.find((t: TurnView) => t.role === 'event')?.body ?? '';
+  const said: string = stripMarkdownInline(rows.find((t: TurnView) => t.role === 'event')?.body ?? '');
   const title: React.ReactNode = r.name && r.integrator
     ? <>{PHASE_WORD[r.phase]} <WhoKey k={r.integrator} snap={snap} butler={butler} /></>
     : r.name ? `${PHASE_WORD[r.phase]} ${r.name}` : said || PHASE_WORD[r.phase];
   return (
-    <div className={`cb-rcpt ph-${r.phase}`} data-seq={r.seq || undefined} data-collab={r.collab} data-testid="collab-receipt">
+    <div className={`cb-rcpt ph-${r.phase}`} data-seq={r.seq || undefined} data-topic-key={topicKey || undefined} data-collab={r.collab} data-testid="collab-receipt">
       <div className="cb-rline">
         <span className={`cb-dot ph-${r.phase}`} />
         <b>{title}</b>
@@ -196,18 +207,23 @@ export const CollabReceipt: React.FC<{
         <span className="sp" />
         {c ? <Link className="rm-act" to={collabHref(c, snap, butler)}>看这次协作 ›</Link> : null}
         {c ? (
-          <button type="button" className="rm-act" onClick={onReply} title="话进这次协作，由它的汇总方接">
+          <button type="button" className="rm-act" onClick={onReply} title="在本次协作中回复">
             <CornerUpLeft />回复这次协作
           </button>
         ) : null}
         {r.asked || r.answer ? (
-          <button type="button" className="rm-act" onClick={() => setOpen(!open)} aria-expanded={open}>{open ? '收起' : '问了什么、答了什么'}</button>
+          <button type="button" className="rm-act" onClick={() => setOpen(!open)} aria-expanded={open}>{open ? '收起' : '查看详情'}</button>
         ) : null}
       </div>
       {open ? (
         <div className="cb-rbody">
-          {r.asked ? <div className="cb-q"><b>{r.name || '汇总方'} 问：</b>{r.asked}</div> : null}
-          {r.answer ? <Md body={r.answer} dim={false} /> : <p className="t3">还没答。</p>}
+          {r.asked ? (
+            <div className="cb-q">
+              <div className="cb-q-h"><b>{r.name || '汇总方'} 问：</b></div>
+              <Md body={r.asked} dim={false} />
+            </div>
+          ) : null}
+          {r.answer ? <Md body={r.answer} dim={false} /> : <p className="t3">还没有答复。</p>}
         </div>
       ) : null}
     </div>

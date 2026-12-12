@@ -13,7 +13,7 @@ from support.fake_backends import CodexRunCase, FakeRpc, OTHER, RUN, SECRET, SID
 
 import covey.backends.codex.appserver as appserver
 import covey.core.session_guard as guard
-from covey.app.outbox import tick
+from covey.app.turns.outbox import tick
 from covey.backends.codex.rpc import RpcError
 from covey.core.jobs import find_job_record, upsert_job_record
 from covey.core.reply_state import failure_text

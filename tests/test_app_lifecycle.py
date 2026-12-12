@@ -9,13 +9,13 @@ import uuid
 from pathlib import Path
 from unittest import mock
 
-from support import REPO, make_context, quiet, requires_extension
+from support import REPO, hook_provided, make_context, quiet
 from support.fake_backends import FakeBackend
 from support.fake_backends import RecordingBackend
 from support.world import TopicFixture, build_claude_app
 
-from covey.app import runner
-from covey.app.task_card import StreamingReply
+from covey.app.turns import runner
+from covey.app.clicks.task_card import StreamingReply
 from covey.app.topics import DEFAULT
 from covey.app.unified import UnifiedBridgeApp
 from covey.core.harness import RunResult
@@ -59,7 +59,31 @@ class HistorySnapshotTest(unittest.TestCase):
         self.assertEqual(backend.prompts, [])
         self.assertTrue(result.is_error)
         self.assertEqual(result.outcome.error_code, "workdir_missing")
-        self.assertIn("工作目录不存在", result.text)
+        self.assertIn(f"这个话题的工作目录 {ctx.workdir} 已经不在了", result.text)
+        self.assertEqual(result.failure_detail, result.text.partition("。")[2])  # The failure card's detail names it too.
+
+    def test_a_home_the_topic_started_in_and_gone_since_is_named_as_that(self) -> None:
+        """A4: the service moved to another home and the old one was moved or removed: the turn says which and where Covey is now."""
+        import dataclasses
+        import json
+        from covey.core import failure
+        backend = FakeBackend()
+        app = build_claude_app(backend)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gone, now = root / "old-home", root / "new-home"
+            ctx = dataclasses.replace(make_context(root), workdir=gone, default_workdir=now,
+                                      history_path=root / "topic" / "history.jsonl")
+            (root / "topic").mkdir()
+            (root / "topic" / "topic.json").write_text(json.dumps({"home_start": True, "home": str(gone), "workdir": str(gone)}))
+            job = ReplyJob(job_id=1, user_text="x", chat_id="oc", message_id="om1", timeout=0, history_snapshot=[])
+            result = app.runs.generate_reply_for_worker(ctx, job, None, None)
+        self.assertEqual(backend.prompts, [])
+        self.assertIn(f"这个话题开工时的主目录 {gone} 已经不在了", result.text)
+        self.assertIn(f"Covey 现在的主目录是 {now}", result.text)
+        view = failure.failure_view({"status": "failed", "error_code": "workdir_missing", "topic_id": "t",
+                                     "failure_detail": result.failure_detail})
+        self.assertIn(str(gone), view["detail"])
 
     def test_worker_falls_back_to_fresh_history_without_snapshot(self) -> None:
         backend = FakeBackend()
@@ -146,7 +170,7 @@ class StreamingCloseLifetimeTest(unittest.TestCase):
     """The write that ends a card's streaming mode finishes before a task runner exits."""
 
     def test_runner_waits_for_the_streaming_close(self):
-        from covey.app.turn_delivery import close_streaming_reply_async
+        from covey.app.turns.turn_delivery import close_streaming_reply_async
 
         before = set(threading.enumerate())
         release, closed = threading.Event(), []
@@ -270,7 +294,7 @@ class StartOrderTest(unittest.TestCase):
     the identity check and before the recovery (its events wait for their consumers, which start with the workers);
     with lark-cli's consumers it starts with the workers, as before. The job and question records are read meanwhile."""
 
-    def start(self, env):
+    def start(self, env, home=None):
         from covey.feishu import ws_intake
         self.addCleanup(ws_intake.reset)
         app = UnifiedBridgeApp(script_path=REPO / "bin/covey_bridge.py")
@@ -294,43 +318,91 @@ class StartOrderTest(unittest.TestCase):
                 mock.patch.object(app, "notify_stale_jobs", step("adopt and interrupt")), \
                 mock.patch("covey.app.unified.supervised", step("workers", mock.Mock())), \
                 mock.patch.object(app, "consume_loop", step("consume")):
-            app.main(["--state-dir", str(Path(tmp) / "state"), "--workdir", tmp, "--profile", "unit"])
+            workdir = home(Path(tmp)) if home else tmp
+            app.main(["--state-dir", str(Path(tmp) / "state"), "--workdir", str(workdir), "--profile", "unit"])
         return [name for n, name in enumerate(calls) if not n or calls[n - 1] != name]
 
+    def test_the_start_brings_a_home_covey_made_up_to_date_and_leaves_a_taken_over_one_alone(self):
+        """T984: core/home.py refresh at the Bridge's start, after the migration: the old five rules become this
+        release's standard rules, the user's part kept; a home without the mark is never written into."""
+        from covey.core import home as homes
+        seen = {}
+
+        def seeded(tmp):
+            made = tmp / "home"
+            homes.seed_home(made)
+            (made / "AGENTS.md").write_text(homes.OLD_AGENTS_TEXTS[0])
+            (made / "CLAUDE.md").write_text(homes.AGENTS_TEXT + "- 我自己的\n")
+            seen["seeded"] = lambda: ((made / "AGENTS.md").read_text(), (made / "CLAUDE.md").read_text())
+            return made
+
+        def taken(tmp):
+            mine = tmp / "mine"
+            mine.mkdir()
+            (mine / "AGENTS.md").write_text(homes.OLD_AGENTS_TEXTS[0])
+            seen["taken"] = lambda: sorted((p.name, p.read_text()) for p in mine.iterdir())
+            return mine
+
+        original = homes.refresh
+
+        def refresh(where, config=None):
+            found = original(where, config)
+            seen.setdefault("results", []).append((seen[key](), found))
+            return found
+        for key, home in (("seeded", seeded), ("taken", taken)):
+            with mock.patch.object(homes, "refresh", side_effect=refresh):
+                self.start({}, home=home)
+        (agents, claude), made = seen["results"][0]
+        self.assertEqual((agents, claude), (homes.AGENTS_TEXT, homes.AGENTS_TEXT + "- 我自己的\n"))
+        self.assertEqual(made, ["AGENTS.md"])
+        self.assertEqual(seen["results"][1], ([("AGENTS.md", homes.OLD_AGENTS_TEXTS[0])], []))
+
     def test_the_sdk_connection_starts_once_the_identity_is_checked_and_before_the_recovery(self):
-        self.assertEqual(self.start({"COVEY_EVENT_TRANSPORT": "sdk"}),
-                         ["warm records", "connection thread", "init_target", "event connection", "wait for the connection",
-                          "ensure_started",
-                          "recover questions",
-                          "adopt and interrupt", "workers", "consume"])
+        with mock.patch("covey.feishu.sdk.available", return_value=True):
+            self.assertEqual(self.start({}),
+                             ["warm records", "connection thread", "init_target", "event connection", "wait for the connection",
+                              "ensure_started",
+                              "recover questions",
+                              "adopt and interrupt", "workers", "consume"])
 
     def test_lark_cli_consumers_start_with_the_workers_as_before(self):
-        self.assertEqual(self.start({}), ["warm records", "init_target", "ensure_started", "recover questions",
-                                          "adopt and interrupt", "workers", "consume"])
+        with mock.patch("covey.feishu.sdk.available", return_value=False):
+            self.assertEqual(self.start({}), ["warm records", "init_target", "ensure_started", "recover questions",
+                                              "adopt and interrupt", "workers", "consume"])
 
 
 class WorkerTargetsTest(unittest.TestCase):
-    @requires_extension()
     def test_each_optional_feature_adds_its_worker_only_when_on(self):
+        # Run with and without the company extension (dev/test.sh full and core), so a core change that adds a worker
+        # fails here in either: only 代答's workers and menu item come from the extension.
+        proxy = hook_provided("proxy_sender")
+        # The state directory's disk (app/panels/storage_alerts.py) is watched on every deployment.
+        # 用量战报's cache (app/panels/usage_report.py) too: it only writes its own folder, never sends.
         always = ["scheduler", "cards", "menu", "maintenance", "connections", "availability", "outbox", "policy",
-                  "memguard", "proxy", "proxy-in"]
-        on = {"COVEY_PINNED_OVERVIEW": "1"}
-        # The butler's workers and menu key, unless the deployment rules it out (docs/butler.md 私聊模式).
-        main, ruled_out = ["main-tools", "main-search"], {"COVEY_BUTLER": "0"}
-        # The Feishu app's check (app/app_setup.py), on unless COVEY_APP_CHECK=0; the owner's recalled or edited messages
-        # (app/source_watch.py), on unless COVEY_SOURCE_WATCH=0.
-        app_setup = ["app-setup", "source-watch"]
-        # 工作区 and 脱敏 are tabs of 设置 since 2026-11-09; their old keys open it there.
-        menu = ["weekly_usage", "proxy_settings", "manage_groups", "bridge_settings", "manage_workspaces",
-                "redaction_dashboard"]
-        for env, extra in (({}, main + app_setup), (on, ["overview", *main, *app_setup]),
-                           (ruled_out, app_setup)):
+                  "usage-report", "memguard", "storage-alerts", *(["proxy", "proxy-in"] if proxy else [])]
+        # 手上的事 is on unless COVEY_PINNED_OVERVIEW=0 (and it is what shows 看板 in the menu).
+        off = {"COVEY_PINNED_OVERVIEW": "0"}
+        # The butler's workers and menu key, unless the deployment rules it out (docs/butler.md 开不开管家).
+        main, ruled_out = ["main-tools", "main-search"], {"COVEY_BUTLER": "0", **off}
+        # The Feishu app's check (app/panels/app_setup.py), on unless COVEY_APP_CHECK=0; the owner's recalled or edited messages
+        # (app/steer/source_watch.py), on unless COVEY_SOURCE_WATCH=0; 等用户的账's 对账 (app/panels/owner_ledger.py Reconcile), on
+        # unless COVEY_LEDGER_RECONCILE=0.
+        # 账号与额度's thread (app/panels/quota_watch.py) always: a plugin's quota source installed later is read at once.
+        # 夜间自动推进's (app/panels/night_auto_advance.py) always: with the setting off no card is stamped, so it reads nothing.
+        app_setup = ["digest", "app-setup", "source-watch", "bg-commands", "owner-ledger", "quota", "night-auto-advance",
+                     "auto-upgrade"]
+        # The old keys of 工作区, 脱敏 and 群聊 are off the app's menu (core/app_manifest.py STALE_MENU_KEYS), and the Feishu 设置
+        # card's went with it (app/panels/bot_menu.py RETIRED_KEYS): each answered by one line of where it went, last.
+        menu = ["weekly_usage", *(["proxy_settings"] if proxy else [])]
+        stale = ["manage_workspaces", "redaction_dashboard", "manage_groups", "bridge_settings", "main_thread_settings"]
+        for env, extra in ((off, main + app_setup), ({}, ["overview", *main, *app_setup]), (ruled_out, app_setup)):
             with self.subTest(env=sorted(env)), mock.patch.dict(os.environ, env):
-                for name in set(on) - set(env):
-                    os.environ.pop(name, None)
+                for name in ("COVEY_PINNED_OVERVIEW", "COVEY_BUTLER"):  # Unset: on.
+                    if name not in env:
+                        os.environ.pop(name, None)
                 app = UnifiedBridgeApp(script_path=REPO / "bin/covey_bridge.py")
                 self.assertEqual([name for name, _ in app.worker_targets()], always + extra)
-                self.assertEqual(list(app.menu.actions), menu + ([] if env is ruled_out else ["main_thread_settings"]))
+                self.assertEqual(list(app.menu.actions), menu + ["digest_board", "project_talk_picker"] + stale)  # 看板 & /p 找负责人 are always wired on the menu.
 
 
 if __name__ == "__main__":

@@ -6,50 +6,50 @@ from __future__ import annotations
 import itertools
 import json
 import os
+import tempfile
 import time
+import unittest
 import uuid
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 from unittest import mock
 
 from support.fake_lark import FakeCardKit
-from support.cards import page_options, settings_rows, walk_dicts, walk_elements as walk
+from support.cards import page_options, settings_rows, walk_dicts
 from support.fake_backends import InstructedBackend
 from support.git import commit_all, init_git_repo, run_git
-from support.launch_fixtures import MASO_MENU, redacting, write_maso_catalog
 from support.processes import leftover_check
-from support.records import write_topic
+from support.records import write_job, write_topic
 from support.sessions import write_session_id
 from support.world import UnifiedCase
 
-from support import requires_extension
 from covey.core.jobs import context_for_job
 from covey.core.harness import backend_capabilities
 from covey.backends.codex.bridge import CodexBackend
-from covey.backends.pi.bridge import PiBackend
-from covey.app import harness_switch as hs
-from covey.app import switch_handoff
-from covey.app import model_usage
+from covey.app.launch import harness_switch as hs
+from covey.app.launch import switch_handoff
+from covey.app.launch import model_usage
 from covey.cards import switch_form
-from covey.app.topics import retired_notice
+from covey.app.card_actions import STALE_TEXT
+from covey.core import migrate
 from covey.app.app import BridgeApp
 from covey.app.launch_models import available_models, harness_rank
 from covey.app.prompts import first_turn_message
-from covey.app.sessions import started_with_system_rules
+from covey.app.turns.sessions import started_with_system_rules
 from covey.core.checkpoint import CHECKPOINT_RULES
 from covey.core.harness import JobCancelled
 from covey.core.session_guard import block_policy_session
-from covey.app.recovery_cards import recovery_card
+from covey.app.turns.recovery_cards import recovery_card
 from covey.core.menu_choice import effort_options
 from covey.cards.question_cards import question_card, question_element
-from covey.app.task_card import card_look
+from covey.app.clicks.task_card import card_look
 from covey.cards.streaming import build_stop_action_row
 from covey.core.jobs import BridgeReplyJob, find_job_record, job_path, list_job_records, upsert_job_record
 from covey.core.roster import NAMES
 from covey.core.state import write_private_text
 from covey.core.history_storage import append_history
 from covey.core.store import invalidate_directory
-from covey.core.topics import read_topic, remember_topic_message
+from covey.core.topics import read_topic, remember_topic_message, retired_text
 from covey.core.workspaces import load_config, resolve_selection
 
 REAL_CODEX_SUMMARY = CodexBackend.handoff_summary  # Before any test patches it.
@@ -64,11 +64,11 @@ class HarnessSwitchTests(UnifiedCase):
         self.addCleanup(patcher.stop)
         # Leaving setUp's Codex topic asks Codex's own 交接摘要 now (T668), which starts the real CLI: here it answers
         # none unless a test says what it answers (on the backend of the app it routes to).
-        for backend in (CodexBackend, PiBackend):
-            patcher = mock.patch.object(backend, 'handoff_summary', autospec=True, return_value=('', '测试里不写'))
-            patcher.start()
-            self.addCleanup(patcher.stop)
-        self.receive('src', 'first question')
+        patcher = mock.patch.object(CodexBackend, 'handoff_summary', autospec=True, return_value=('', '测试里不写'))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        with mock.patch('covey.app.submission.start_at_once', return_value=False):
+            self.receive('src', 'first question')
         _, self.source = self.route('src')
         data = read_topic(self.source)
         data.update(harness_id='codex', model='codex-model', effort='high', model_settings_snapshot=True,
@@ -106,6 +106,16 @@ class HarnessSwitchTests(UnifiedCase):
         forms = sorted((self.ctx.state_dir / 'switch-forms').glob('*.json'), key=lambda p: p.stat().st_mtime)
         return (json.loads(forms[-1].read_text()), forms[-1], send) if forms else (None, None, send)
 
+    def open_legacy(self, **raw):
+        """A card as one sent before the home start drew it (rule 10: a card already sent keeps working): its record has the
+        workspace and run mode rows' fields, not ``no_place``."""
+        form, path, send = self.open(**raw)
+        form.pop('no_place')
+        form.update(workspaces=sorted(load_config(self.ctx.state_dir, self.ctx.default_workdir)['workspaces']),
+                    selected_workspace=form['workspace'], selected_run_mode=form['current']['run_mode'])
+        path.write_text(json.dumps(form))
+        return form, path, send
+
     def click(self, form, kind, option=None, tag=''):
         event = {'chat_id': 'chat', 'event_id': 'ev-' + kind + str(option) + tag, 'message_id': form['message_id'],
                  'action_value': {'kind': kind, 'token': form['token']}, 'option': option}
@@ -117,13 +127,10 @@ class HarnessSwitchTests(UnifiedCase):
     def notice(path):
         return json.loads(path.read_text()).get('notice', '')
 
-    def switch_to(self, key='claude:claude-model', tag='', redaction=None):
-        """Switch to ``key`` (and 敏感词脱敏 ``redaction`` 'on'/'off'); a second switch in one test gives its own
-        ``tag``: the clicks are new events."""
+    def switch_to(self, key='claude:claude-model', tag=''):
+        """Switch to ``key``; a second switch in one test gives its own ``tag``: the clicks are new events."""
         form, path, _ = self.open(click='click-open' + tag)
         self.click(form, hs.MODEL, key, tag)
-        if redaction:
-            self.click(json.loads(path.read_text()), hs.REDACTION, redaction, tag)
         self.click(json.loads(path.read_text()), hs.CONFIRM, tag=tag)
         return json.loads(path.read_text())
 
@@ -141,6 +148,27 @@ class HarnessSwitchTests(UnifiedCase):
         self.assertEqual((self.topic()['model'], self.topic()['effort']), ('claude-model', 'max'))
         latest = model_usage.recent(self.ctx.state_dir, 'chat')[-1]
         self.assertEqual((latest['model'], latest['effort'], latest['kind']), ('claude:claude-model', 'max', 'switch'))
+
+    def test_group_cancel_and_confirm_put_operator_by_line_on_notice_card(self):
+        from covey.core.groups import save_group
+        from covey.core.spaces import note_group
+        save_group(self.ctx.state_dir, 'chat', lambda rec: {**rec, 'active': True, 'external': False})
+        note_group(self.ctx.state_dir, 'chat', names={'ou_member': '张三'})
+
+        def click_as(item, kind, option=None, tag=''):
+            event = {'chat_id': 'chat', 'event_id': 'ev-grp-' + kind + str(option) + tag,
+                     'message_id': item['message_id'], 'operator_id': 'ou_member',
+                     'action_value': {'kind': kind, 'token': item['token']}, 'option': option}
+            with mock.patch.object(self.switch, 'submit', side_effect=lambda busy, handler, *args: handler(*args) or True), \
+                    FakeCardKit({'data': {}}) as lark:
+                self.switch.dispatch(self.ctx, event)
+            return json.dumps([c.data for c in lark.calls], ensure_ascii=False)
+
+        form, _, _ = self.open(click='open-cancel')
+        self.assertRegex(click_as(form, hs.CANCEL, tag='1'), r'张三 · \d\d:\d\d')
+        form, path, _ = self.open(click='open-confirm')
+        self.click(form, hs.MODEL, 'claude:claude-model', tag='2')
+        self.assertRegex(click_as(json.loads(path.read_text()), hs.CONFIRM, tag='2'), r'张三 · \d\d:\d\d')
 
     def test_a_message_routed_before_a_switch_goes_to_the_new_harness(self):
         """换配置 committed while the message was being read (its details, ~0.5 s): it is submitted to the
@@ -168,40 +196,56 @@ class HarnessSwitchTests(UnifiedCase):
             self.app.handle_event(event, self.ctx)
         self.assertEqual(self.said()[-1], HARNESS_CHANGED_REPLY)
 
-    def test_a_topic_on_a_removed_providers_model_is_refused_and_can_switch_to_a_live_one(self):
-        # TRAE and 豆包 were removed for good (the owner, 2026-11-05): a topic still on one of their models gets a
-        # notice naming the provider, no job, and 换配置 opens on it and moves it to a model that runs.
+    def test_a_card_from_before_the_workspace_select_says_it_is_stale_and_changes_nothing(self):
+        # 旧卡统一回已失效 (P2-4): its record names only the topic's workspace (neither selected_workspace nor no_place);
+        # every button on it gets the one line under the card, the record, the card and the topic stay as they are.
+        form, path, _ = self.open()
+        form.pop('no_place')
+        path.write_text(json.dumps(form))
+        before, topic = path.read_text(), self.topic()
+        self.assertTrue(switch_form.stale_form(form))
+        self.app.messenger.send_message.reset_mock()
+        with mock.patch.object(self.switch, 'replace') as replace:
+            for kind, option in ((hs.MODEL, 'claude:claude-model'), (hs.BUDGET, 'x'), (hs.CONFIRM, None), (hs.CANCEL, None)):
+                self.click(form, kind, option)
+        replace.assert_not_called()
+        self.assertEqual(self.said(), [STALE_TEXT] * 4)
+        self.assertEqual([c.kwargs['reply_to_message_id'] for c in self.app.messenger.send_message.call_args_list],
+                         [form['message_id']] * 4)
+        self.assertEqual((path.read_text(), self.topic()), (before, topic))
+        self.assertTrue(self.app.runtime.jobs.queue.empty())
+        # A card drawn since the home start, or one with the workspace select, is no stale one.
+        self.assertFalse(switch_form.stale_form({**form, 'no_place': True}))
+        self.assertFalse(switch_form.stale_form({**form, 'selected_workspace': 'project'}))
+
+    def test_a_topic_on_a_removed_providers_model_is_frozen_and_told_why(self):
+        # TRAE and 豆包 were removed for good (the owner, 2026-11-05); core/migrate.py retired-topics freezes a topic still
+        # on one of their models at the Bridge's start (P2-3): a message gets the provider's frozen notice in the thread, no
+        # job, and 换配置 no longer opens on it (a new topic picks another model).
         del self.app.apps['claude'].models.prepare_submission_context  # The real one, as the Bridge runs it.
-        for n, (model, name) in enumerate((("traex/meilin/claude-opus-5-5", "TRAE"), ("doubao/claude-opus-5-5", "豆包"))):
+        for n, model in enumerate(("traex/meilin/claude-opus-5-5", "doubao/claude-opus-5-5")):
             with self.subTest(model=model):
-                data = self.topic()
+                data = {k: v for k, v in self.topic().items() if k != 'retired'}
                 data.update(harness_id='claude', model=model, effort='xhigh')
                 write_topic(self.source, data)
+                self.assertEqual(migrate.retire_topics(self.ctx.state_dir), (1, []))  # The step the start runs.
+                self.assertEqual(self.topic()['retired'], 'provider')
                 self.receive(f'gone-{n}', 'continue please', root='src')
-                self.assertIn(f"已下线的供应商「{name}」", self.said()[-1])
-                self.assertIn("换配置", self.said()[-1])
+                self.assertEqual(self.said()[-1], retired_text('provider'))
                 self.assertTrue(self.app.runtime.jobs.queue.empty())
-                form, path, _ = self.open(click=f'open-gone-{n}')
-                self.assertEqual(form['current']['key'], 'claude:' + model)
-                self.assertNotIn('claude:' + model, form['models'])
-                self.assertIn('确认更换', json.dumps(switch_form.build_switch_card(form), ensure_ascii=False))
-                self.click(form, hs.MODEL, 'codex:codex-model')
-                self.click(json.loads(path.read_text()), hs.CONFIRM)
-                self.assertEqual(json.loads(path.read_text())['status'], 'done')
-                self.assertEqual((self.topic()['harness_id'], self.topic()['model']), ('codex', 'codex-model'))
-        self.receive('live', 'continue please', root='src')
-        job = self.app.runtime.jobs.queue.get_nowait()
-        self.assertEqual((job.harness_id, job.model), ('codex', 'codex-model'))
+                form, _, send = self.open(click=f'open-gone-{n}')
+                self.assertIsNone(form)
+                send.assert_not_called()
 
-    def test_a_topic_of_the_doubao_harness_gets_the_retired_notice_and_nothing_runs(self):
+    def test_a_topic_of_the_doubao_harness_is_frozen_and_nothing_runs(self):
         # 豆包 was a Harness until 2026-11-03; topics never moved to Claude Code keep harness_id "doubao". Its native
-        # session is no Claude session of this release, so the topic is retired like any removed Harness's.
+        # session is no Claude session of this release, so the topic is frozen like any removed Harness's.
         data = self.topic()
         data.update(harness_id='doubao', model='claude-opus-5-5')
         write_topic(self.source, data)
+        self.assertEqual(migrate.retire_topics(self.ctx.state_dir), (1, []))
         self.receive('old', 'continue please', root='src')
-        self.assertEqual(self.said()[-1], retired_notice('doubao'))
-        self.assertIn('豆包', self.said()[-1])
+        self.assertEqual(self.said()[-1], retired_text('harness'))
         self.assertTrue(self.app.runtime.jobs.queue.empty())
         form, _, send = self.open(click='open-doubao')
         self.assertIsNone(form)  # No 换配置 card for a topic no Harness of this release can run.
@@ -251,13 +295,13 @@ class HarnessSwitchTests(UnifiedCase):
         self.assertTrue(all(len(i) <= 20 for i in ids(card)))
         # A row's tap from a card sent with options pages draws that row open; a choice there, the current one too,
         # closes it.
-        card = self.tap({'kind': switch_form.PAGE, 'token': form['token'], 'page': 'run_mode', 'current': 'direct'},
+        card = self.tap({'kind': switch_form.PAGE, 'token': form['token'], 'page': 'effort', 'current': ''},
                         form['message_id'])
-        self.assertEqual([key for key, row in settings_rows(card).items() if row['open']], ['run_mode'])
-        current = settings_rows(card)['run_mode']['current']
-        card = self.tap(settings_rows(card)['run_mode']['taps'][current], form['message_id'])
+        self.assertEqual([key for key, row in settings_rows(card).items() if row['open']], ['effort'])
+        current = settings_rows(card)['effort']['current']
+        card = self.tap(settings_rows(card)['effort']['taps'][current], form['message_id'])
         record = json.loads(path.read_text())
-        self.assertEqual((record['page'], record.get('selected_run_mode') or 'direct'), ('', current))
+        self.assertEqual((record['page'], record['selected_effort']), ('', current.split(':', 1)[1]))
         self.assertFalse(any(row['open'] for row in settings_rows(card).values()))
         self.assertIn('确认更换', json.dumps(card, ensure_ascii=False))
 
@@ -294,10 +338,15 @@ class HarnessSwitchTests(UnifiedCase):
         card = json.dumps(switch_form.build_switch_card(form), ensure_ascii=False)
         harnesses = page_options(switch_form.build_switch_card({**form, 'page': 'harness'}))
         self.assertIn(('claude', 'Claude Code'), harnesses)  # Every Harness, on the Harness row's page.
-        for text in ('确认更换', '取消', 'Codex', 'Codex 自带', 'Codex Model', 'project', '原目录', '敏感词脱敏关',
+        for text in ('确认更换', '取消', 'Codex', 'Codex 自带', 'Codex Model',
                      "<font color='grey'>Harness</font>", "<font color='grey'>供应商</font>", "<font color='grey'>模型</font>",
-                     "<font color='grey'>工作区</font>", "<font color='grey'>运行方式</font>", switch_form.SWITCH_NOTE):
+                     switch_form.SWITCH_NOTE):
             self.assertIn(text, card)
+        # No 工作区 or 运行方式 (a topic stays where it starts): not a row, not the current line, not a field of the record.
+        for text in ('工作区', '运行方式', 'project', '原目录'):
+            self.assertNotIn(text, card)
+        self.assertTrue(form['no_place'])
+        self.assertNotIn('selected_workspace', form)
         self.assertNotIn(f'最近 {switch_handoff.HANDOFF_ROUNDS} 轮', card)  # The handoff's details are the model's.
         # What a switch does: one grey line under the buttons that opens on it, not four lines between the choices and
         # the buttons (T666).
@@ -368,12 +417,12 @@ class HarnessSwitchTests(UnifiedCase):
         self.assertNotIn(switch_form.TOP_SUBTITLE, card)
         self.click(form, hs.MODEL, 'claude:claude-model')
         form = json.loads((self.ctx.state_dir / 'switch-forms' / (form['token'] + '.json')).read_text())
-        text = hs.done_text(form, form['models']['claude:claude-model'], 'high', '', None, False, False,
+        text = hs.done_text(form, form['models']['claude:claude-model'], 'high', '', None,
                             ({'harness_id': 'codex', 'model': 'm', 'effort': 'high', 'work_mode': ''},
                              {'harness_id': 'claude', 'model': 'c', 'effort': 'high', 'work_mode': ''}))
         self.assertIn('下一条消息由新会话接手', text)
-        self.assertEqual(hs.done_text(form, {}, '', '', None, True, False, None).splitlines()[-1], '会话不变，下一条消息起生效。')
-        self.assertEqual(hs.done_text({**form, 'top_level': True}, {}, '', '', None, True, False, None).splitlines()[-1],
+        self.assertEqual(hs.done_text(form, {}, '', '', None, None).splitlines()[-1], '会话不变，下一条消息起生效。')
+        self.assertEqual(hs.done_text({**form, 'top_level': True}, {}, '', '', None, None).splitlines()[-1],
                          '会话不变，话题的下一轮起生效。')
 
     def test_what_a_relay_cards_click_is_told_goes_to_the_top_level(self):
@@ -409,9 +458,9 @@ class HarnessSwitchTests(UnifiedCase):
         self.assertEqual(self.said(), [])
 
     def stopped_relay(self, job_id=2):
-        """A 停住了 relay of the topic's job ``job_id`` (its quota ran out) as app/butler_relay.py sends it: its record and its
-        card kept for a redraw (app/relay_send.py), sent as om_relay. Its job record."""
-        from covey.app import relay_send, relay_stops
+        """A 停住了 relay of the topic's job ``job_id`` (its quota ran out) as app/butler/butler_relay.py sends it: its record and its
+        card kept for a redraw (app/butler/relay_send.py), sent as om_relay. Its job record."""
+        from covey.app.butler import relay_send, relay_stops
         from covey.cards.relay_card import STOPPED, relay_card
         from covey.core.failure import failure_view
         from covey.core.state import write_json
@@ -428,9 +477,10 @@ class HarnessSwitchTests(UnifiedCase):
         return record
 
     def test_a_stopped_relays_switch_closes_the_relay_too_and_a_stale_one_says_so_on_it(self):
-        from covey.app import relay_stops
+        from covey.app.butler import relay_stops
         from covey.cards.elements import find_element
         record = self.stopped_relay()
+        self.app.runtime.jobs.counter = 10  # As the Bridge's, past every job on record: the turn that goes on is a new one.
         value = relay_stops.buttons(record, {'actions': ['switch_model']})['columns'][0]['elements'][0]['value']
         with mock.patch('covey.feishu.messenger.Messenger.patch_card', return_value=True) as patch:
             form, path, send = self.open(click='relay-quota', **{k: v for k, v in value.items() if k != 'kind'})
@@ -442,12 +492,84 @@ class HarnessSwitchTests(UnifiedCase):
             self.assertEqual(patch.call_args.args[1], 'om_relay')
             label = form['models']['claude:claude-model']['label']
             area = find_element(patch.call_args.args[2], relay_stops.AREA_ID)
-            self.assertEqual(area['content'], f"<font color='grey'>{relay_stops.SWITCHED.format('：' + label)}</font>")
-            self.assertEqual(self.said(), [])
+            # The stopped turn went on at once on the new model (T1056): the relay names its task.
+            job = self.app.runtime.jobs.queue.get_nowait()
+            self.assertEqual((job.harness_id, job.user_text), ('claude', '换个模型接着做：任务 #2'))
+            self.assertEqual(area['content'],
+                             f"<font color='grey'>{relay_stops.GONE_ON.format('：' + label, job.job_id)}</font>")
+            # Nothing said but what stands for that task's card here (UnifiedCase sends no task card): in its thread.
+            said = self.said()
+            self.assertTrue(all(f"任务 #{job.job_id}" in text for text in said), said)
+            self.assertNotIn('', self.top_sends())
             # Its old 换个模型 clicked again (another client still showing it): said on the relay, redrawn; nothing opens.
             forms = self.forms()
             self.open(click='relay-stale', **{k: v for k, v in value.items() if k != 'kind'})
-            self.assertEqual((patch.call_count, self.forms(), self.said()), (2, forms, []))
+            self.assertEqual((patch.call_count, self.forms(), self.said()), (2, forms, said))
+
+    def stopped_turn(self, job_id=2, **fields):
+        """The topic's turn ``job_id``, stopped by a safety refusal of its main task (core/failure.py: 拆小再试, 换个模型), sent
+        by the owner. Its record."""
+        fields = {'backend': 'codex', 'harness_id': 'codex', 'binding_revision': self.topic().get('binding_revision', 1),
+                  **fields}
+        return upsert_job_record(self.ctx.state_dir, f'job-{job_id}', topic_id=self.source.topic_id, chat_id='chat',
+                                 job_id=job_id, message_id=f'om_m{job_id}', status='cancelled', kind='chat',
+                                 sender_id='owner', policy_stop={'kind': 'refusal', 'category': 'cyber', 'scope': 'main'},
+                                 **fields)
+
+    def confirmed(self, click, **raw):
+        """The switch card ``raw`` opens, switched to Claude Code: (its record, the 已换配置 card's text)."""
+        form, path, _ = self.open(click=click, **raw)
+        self.click(form, hs.MODEL, 'claude:claude-model', click)
+        with mock.patch.object(self.switch, 'replace', wraps=self.switch.replace) as replace:
+            self.click(json.loads(path.read_text()), hs.CONFIRM, tag=click)
+        self.assertEqual(self.topic()['harness_id'], 'claude')
+        return form, json.dumps(replace.call_args.args[4], ensure_ascii=False)
+
+    def test_a_stopped_turns_switch_goes_on_with_it_at_once(self):
+        """T1056: 换个模型 under a turn a safety refusal stopped switched the topic and said 下一条消息由新会话接手, so nothing
+        went on; in a group the owner's 继续 without the bot's @ never even reached the Bridge. Its button (GO_ON) now goes on
+        with that turn once the switch is confirmed: a turn of its own on the new binding, in the topic's thread, still the
+        owner's, the 已换配置 card naming it."""
+        from covey.cards.recovery import result_actions
+        self.stopped_turn()
+        self.app.runtime.jobs.counter = 10  # As the Bridge's, past every job on record.
+        row = result_actions(self.source.topic_id, 2, '', follow_ups=('split', 'switch_model'),
+                             route=('codex', self.topic().get('binding_revision', 1)))
+        value = row['columns'][-1]['elements'][0]['value']
+        self.assertEqual((value['kind'], value['go_on']), (hs.OPEN, True))
+        form, done = self.confirmed('go', **{k: v for k, v in value.items() if k not in ('kind', 'topic_id')})
+        self.assertEqual(form['go_on'], 2)
+        job = self.app.runtime.jobs.queue.get_nowait()
+        self.assertEqual((job.harness_id, job.model, job.user_text), ('claude', 'claude-model', '换个模型接着做：任务 #2'))
+        self.assertIn('上一轮（任务 #2）的结局', job.prompt_text)
+        self.assertEqual(job.reply_to_message_id, self.source.reply_to_message_id)  # In the topic's thread.
+        self.assertEqual(job.sender_id, 'owner')
+        self.assertIn(hs.WENT_ON.format(job.job_id), done)
+        self.assertNotIn('下一条消息由新会话接手', done)
+
+    def test_a_plain_switch_or_a_turn_that_moved_on_goes_on_with_nothing(self):
+        """换配置 itself (no GO_ON) only switches; so does 换个模型 once the topic has a newer turn or its turn offers it no more."""
+        self.stopped_turn()
+        _, done = self.confirmed('plain', job_id=2)
+        self.assertTrue(self.app.runtime.jobs.queue.empty())
+        self.assertIn('下一条消息由新会话接手', done)
+        self.stopped_turn(job_id=3, binding_revision=self.topic()['binding_revision'], backend='claude', harness_id='claude')
+        self.stopped_turn(job_id=4, binding_revision=self.topic()['binding_revision'], backend='claude', harness_id='claude')
+        topic = self.topic()
+        value = {'job_id': 3, 'go_on': True, 'harness_id': topic['harness_id'], 'binding_revision': topic['binding_revision']}
+        form, path, _ = self.open(click='moved', **value)
+        self.click(form, hs.MODEL, 'codex:codex-model', 'moved')
+        self.click(json.loads(path.read_text()), hs.CONFIRM, tag='moved')
+        self.assertEqual(self.topic()['harness_id'], 'codex')
+        self.assertTrue(self.app.runtime.jobs.queue.empty())  # Turn 4 came after it.
+        self.assertTrue(any('switch go-on skipped' in line and 'a newer turn' in line for line in self.logs), self.logs[-5:])
+
+    def test_in_a_group_the_next_message_is_one_with_the_bots_at(self):
+        """In a group Feishu sends the Bridge only the messages that @ it (app/access.py): the 已换配置 card says so."""
+        with mock.patch.object(type(self.app.runtime.access), 'needs_at', return_value=True):
+            form, done = self.confirmed('group')
+        self.assertTrue(form['at'])
+        self.assertIn(hs.AT_NEXT, done)
 
     def test_a_cancel_or_a_switch_from_a_done_relay_redraws_no_relay(self):
         self.stopped_relay()
@@ -465,7 +587,7 @@ class HarnessSwitchTests(UnifiedCase):
             patch.assert_not_called()
 
     def test_the_stop_first_paragraph_shows_only_while_the_topic_has_a_task(self):
-        stop_first = '任务还在排队或执行时不能更换'
+        stop_first = '任务排队或运行中暂不可切换'
         form, path, _ = self.open(click='idle')
         card = json.dumps(switch_form.build_switch_card(form), ensure_ascii=False)
         self.assertNotIn(stop_first, card)
@@ -496,17 +618,6 @@ class HarnessSwitchTests(UnifiedCase):
                 self.assertIn(f"已取消换配置，话题继续使用 {label} · 思考预算 {'模型默认' if current else 'high'}。", notice)
                 self.assertEqual(json.loads(path.read_text())['status'], 'cancelled')
 
-    def test_incomplete_switch_card_cannot_change_binding_or_redaction(self):
-        form, path, _ = self.open()
-        self.click(form, hs.MODEL, 'claude:claude-model')
-        record = json.loads(path.read_text())
-        del record['selected_redaction']
-        path.write_text(json.dumps(record))
-        before = self.topic()
-        self.click(record, hs.CONFIRM)
-        self.assertEqual(self.topic(), before)
-        self.assertIn('请重新打开换配置', self.notice(path))
-
     def test_confirm_rebinds_the_topic_and_keeps_its_workspace(self):
         workdir = self.topic()['workdir']
         revision = self.topic().get('binding_revision', 1)
@@ -529,71 +640,54 @@ class HarnessSwitchTests(UnifiedCase):
         job = self.app.runtime.jobs.queue.get_nowait()
         self.assertEqual((job.harness_id, job.model), ('claude', 'claude-model'))
 
-    @requires_extension()
-    def test_a_redacting_topic_can_switch_harness_and_redaction_turns_off_with_notice(self):
-        # The owner, 2026-11-04 17:13 (T178, redaction on): 当前切换不了Harness. Only Claude Code was listed, a tap on
-        # it changed nothing, and the reason was small print at the bottom.
-        redacting(self)
+    def test_an_old_redaction_flag_changes_nothing_on_the_card_and_a_redaction_only_form_is_no_switch(self):
+        # 敏感词脱敏 is retired (T947): a topic.json that still says ``redaction`` is an ordinary topic (every Harness listed, no 脱敏 row,
+        # the flag left on disk); an older form that chose only 脱敏 changes nothing.
         data = self.topic()
         data.update(redaction=True)
         write_topic(self.source, data)
         form, path, _ = self.open()
-        self.assertEqual((form['selected_model'], form['selected_redaction']), ('claude:claude-model', 'on'))
-        self.assertEqual(len(page_options(switch_form.build_switch_card({**form, 'page': 'harness'}))), len(NAMES))
-        self.assertNotIn(switch_form.AUTO_OFF_NOTE, json.dumps(switch_form.build_switch_card(form), ensure_ascii=False))
-        # Another Harness: chosen, 脱敏 turned off on the card with the reason, and 确认更换 asks first.
-        self.click(form, hs.HARNESS, 'dsh')
-        form = json.loads(path.read_text())
-        self.assertEqual((form['selected_model'], form['selected_redaction']), ('dsh:dsh-model', 'off'))
-        card = switch_form.build_switch_card(form)
-        self.assertIn(switch_form.AUTO_OFF_NOTE, json.dumps(card, ensure_ascii=False))
-        self.assertIn('脱敏', switch_form.changes(form))
-        confirm = next(e for e in walk(card['body']['elements']) if e.get('tag') == 'button' and '确认更换' in json.dumps(e, ensure_ascii=False))
-        self.assertEqual(confirm['confirm']['title']['content'], switch_form.OFF_TITLE)
-        # Back to Claude: 脱敏 on again, as the owner had it; set by hand, it stays as set.
-        self.click(form, hs.HARNESS, 'claude')
-        form = json.loads(path.read_text())
-        self.assertEqual((form['selected_model'], form['selected_redaction']), ('claude:claude-model', 'on'))
-        self.click(form, hs.REDACTION, 'off')
-        self.click(json.loads(path.read_text()), hs.HARNESS, 'dsh')
-        self.click(json.loads(path.read_text()), hs.HARNESS, 'claude')
-        self.assertEqual(json.loads(path.read_text())['selected_redaction'], 'off')
-        # A model that cannot redact with 脱敏 still on (a record forced so, an older card): refused on the card.
-        forced = {**json.loads(path.read_text()), 'selected_model': 'dsh:dsh-model', 'selected_redaction': 'on'}
-        path.write_text(json.dumps(forced, ensure_ascii=False))
-        with mock.patch.object(self.switch, 'replace', wraps=self.switch.replace) as replace:
-            self.click(forced, hs.CONFIRM)
-        self.assertIn(hs.REDACTION_ONLY, self.notice(path))
-        self.assertEqual(replace.call_args.args[4]['schema'], '2.0')  # The whole card, redrawn.
+        self.assertNotIn('脱敏', json.dumps(switch_form.build_switch_card(form), ensure_ascii=False))
+        self.assertEqual(len(page_options(switch_form.build_switch_card({**form, 'page': 'harness'}))), len(NAMES) - 1)  # ACP is off without an agent
+        old = {**form, 'selected_redaction': 'off', 'current': {**form['current'], 'redaction': True}}
+        path.write_text(json.dumps(old, ensure_ascii=False))
+        self.click(old, hs.CONFIRM)
+        self.assertIn(switch_form.UNCHANGED, self.notice(path))
         self.assertEqual(self.topic()['harness_id'], 'codex')
-        self.click(json.loads(path.read_text()), hs.HARNESS, 'dsh')  # Chosen again: 脱敏 follows it off.
-        self.assertEqual(json.loads(path.read_text())['selected_redaction'], 'off')
+        self.click(json.loads(path.read_text()), hs.HARNESS, 'dsh')
         self.click(json.loads(path.read_text()), hs.CONFIRM)
         self.assertEqual(json.loads(path.read_text())['status'], 'done')
-        self.assertEqual(self.topic()['harness_id'], 'dsh')
-        self.assertNotIn('redaction', self.topic())
+        topic = self.topic()
+        self.assertEqual(topic['harness_id'], 'dsh')
+        self.assertIs(topic.get('redaction'), True)  # Left as it was: not read, not written.
 
-    def test_redaction_alone_changes_the_topic_and_keeps_its_session(self):
-        redacting(self, 'codex')
+    def test_a_card_drawn_since_the_home_start_cannot_change_the_directory(self):
+        other = self.root / 'other'
+        other.mkdir()
+        resolve_selection(self.ctx.state_dir, self.ctx.default_workdir, str(other))
         form, path, _ = self.open()
-        revision = self.topic().get('binding_revision', 1)
-        self.click(form, hs.REDACTION, 'on')
-        with mock.patch.object(self.switch, 'replace', wraps=self.switch.replace) as replace:
-            self.click(json.loads(path.read_text()), hs.CONFIRM)
+        self.click(form, hs.WORKSPACE, 'other')  # No row to tap: a stale click is dropped.
+        self.click(form, hs.RUN_MODE, 'worktree')
+        record = json.loads(path.read_text())
+        self.assertEqual((record['status'], record.get('selected_workspace'), record.get('selected_run_mode')), ('ready', None, None))
+        before = self.topic()
+        self.click(record, hs.CONFIRM)
+        self.assertEqual(json.loads(path.read_text())['status'], 'ready')  # Nothing chosen differs.
+        self.assertEqual((self.topic()['workdir'], self.topic().get('binding_revision', 1)),
+                         (before['workdir'], before.get('binding_revision', 1)))
+        # A tapped model alone switches, the topic staying where it is.
+        self.click(record, hs.MODEL, 'claude:claude-model')
+        self.click(json.loads(path.read_text()), hs.CONFIRM)
         self.assertEqual(json.loads(path.read_text())['status'], 'done')
         topic = self.topic()
-        self.assertEqual((topic['redaction'], topic.get('binding_revision', 1)), (True, revision))
-        self.assertNotIn('switches', topic)
-        self.assertEqual(self.codex.sessions.read_session_id(self.source.session_path), self.session)
-        text = json.dumps(replace.call_args.args[4], ensure_ascii=False)
-        self.assertIn('敏感词脱敏：关 → 开', text)
-        self.assertIn('会话不变', text)
+        self.assertEqual((topic['harness_id'], topic['workdir']), ('claude', before['workdir']))
+        self.assertNotIn('工作区', json.dumps(switch_form.current_line(json.loads(path.read_text())), ensure_ascii=False))
 
     def test_another_workspace_rebinds_the_topic_there_with_a_fresh_session(self):
         other = self.root / 'other'
         other.mkdir()
         resolve_selection(self.ctx.state_dir, self.ctx.default_workdir, str(other))
-        form, path, _ = self.open()
+        form, path, _ = self.open_legacy()
         self.assertEqual((form['selected_workspace'], form['selected_run_mode']), ('project', 'direct'))
         self.assertIn('other', form['workspaces'])
         self.click(form, hs.WORKSPACE, 'nowhere')  # Not offered: dropped.
@@ -610,7 +704,8 @@ class HarnessSwitchTests(UnifiedCase):
         note = switch_handoff.handoff_note(topic, Path('/t.md'), 5)
         self.assertIn(f'工作目录从 {self.work} 换成了上面的当前工作目录', note)
 
-    def test_a_harness_the_device_does_not_declare_is_refused_and_a_declared_one_switches(self):
+    def device_workspaces(self):
+        """Two saved workspaces on device gpu1 (declaring Claude Code only): their (name, value) pairs."""
         from support.fake_device import FakeDevice
         from covey.core import devices
         document = {"schema": 1, "control_dir": "/dev/shm/covey-ssh-switch",
@@ -626,17 +721,42 @@ class HarnessSwitchTests(UnifiedCase):
         opened.start()
         self.addCleanup(opened.stop)
         self.app.runtime.access.allows_device = lambda chat, alias: True
-        value = "gpu1:%s" % device.home
-        resolve_selection(self.ctx.state_dir, self.ctx.default_workdir, value)
-        name = next(n for n, v in load_config(self.ctx.state_dir, self.ctx.default_workdir)["workspaces"].items() if v == value)
-        form, path, _ = self.open()
+        (device.home / "proj").mkdir()
+        pairs = []
+        for value in ("gpu1:%s" % device.home, "gpu1:%s/proj" % device.home):
+            resolve_selection(self.ctx.state_dir, self.ctx.default_workdir, value)
+            pairs.append((next(n for n, v in load_config(self.ctx.state_dir, self.ctx.default_workdir)["workspaces"].items()
+                               if v == value), value))
+        return pairs
+
+    def test_an_older_cards_workspace_on_a_device_is_refused_for_a_topic_here(self):
+        """用户 D2Y4T: a topic of this machine is never moved onto a device, whatever an older card offers."""
+        (name, value), _ = self.device_workspaces()
+        form, path, _ = self.open_legacy()
+        self.click(form, hs.WORKSPACE, name)
+        self.click(json.loads(path.read_text()), hs.MODEL, "claude:claude-model")
+        before = self.topic()
+        self.click(json.loads(path.read_text()), hs.CONFIRM)
+        record = json.loads(path.read_text())
+        self.assertEqual(record["status"], "ready")
+        self.assertIn("执行设备入口已下线", record["notice"])
+        self.assertIn("话题配置没有改变", record["notice"])
+        self.assertEqual((self.topic()["harness_id"], self.topic()["workdir"]), (before["harness_id"], before["workdir"]))
+
+    def test_a_topic_already_on_a_device_still_switches_there_on_a_harness_it_declares(self):
+        """An older topic on a device keeps its way (D2Y4T keeps what runs it): another workspace of the device, on a Harness it
+        declares; one it does not declare is refused as before."""
+        (_, here), (name, value) = self.device_workspaces()
+        topic = self.topic()
+        topic["workdir"] = here  # A topic opened on the device before D2Y4T.
+        write_topic(self.source, topic)
+        form, path, _ = self.open_legacy()
         self.click(form, hs.WORKSPACE, name)
         before = self.topic()
         self.click(json.loads(path.read_text()), hs.CONFIRM)  # The topic's Codex on a device that declares Claude only.
         record = json.loads(path.read_text())
         self.assertEqual(record["status"], "ready")
         self.assertIn("设备 gpu1 只声明了 claude（devices.json 的 harnesses），没有", record["notice"])
-        self.assertIn("话题配置没有改变", record["notice"])
         self.assertEqual((self.topic()["harness_id"], self.topic()["workdir"]), (before["harness_id"], before["workdir"]))
         self.click(record, hs.MODEL, "claude:claude-model")
         self.click(json.loads(path.read_text()), hs.CONFIRM)
@@ -651,7 +771,7 @@ class HarnessSwitchTests(UnifiedCase):
         init_git_repo(self.work)
         (self.work / 'README.md').write_text('repo\n')
         commit_all(self.work, 'init')
-        form, path, _ = self.open()
+        form, path, _ = self.open_legacy()
         self.click(form, hs.RUN_MODE, 'worktree')
         upsert_job_record(self.ctx.state_dir, 'job-2', topic_id=self.source.topic_id, chat_id='chat', job_id=2,
                           status='running', backend='codex', kind='chat')
@@ -679,24 +799,23 @@ class HarnessSwitchTests(UnifiedCase):
         card = replace.call_args.args[4]
         self.assertEqual(card['schema'], '2.0')  # A whole card, never one element.
         self.assertEqual(replace.call_args.args[3]['selected_model'], 'dsh:dsh-model')
-        self.assertIn('2:top_minus_one', json.dumps(card))
+        self.assertIn('2:xhigh', json.dumps(card))  # The level 推荐 names, by name (docs/ui.md 13 U5).
+        self.assertNotIn('top_minus_one', json.dumps(card))
 
-    @requires_extension()
     def test_the_switch_card_lists_the_topics_harness_first_and_each_harness_its_models(self):
-        write_maso_catalog(self.ctx.state_dir)
         form, path, _ = self.open()
         fixed = list(available_models(self.app.topics, self.ctx))
         self.assertEqual(list(form['models']), ['codex:codex-model'] + [key for key in fixed if key != 'codex:codex-model'])
 
         def options(name):  # What a row's options page lists.
             return page_options(switch_form.build_switch_card({**json.loads(path.read_text()), 'page': name}))
-        self.assertEqual([v for v, _ in options('harness')], ['codex', 'claude', 'maso', 'dsh', 'pi', 'agy'])
-        self.assertEqual([name for name, _ in itertools.groupby(key.split(':', 1)[0] for key in fixed)], sorted(NAMES, key=harness_rank))
+        ranked = sorted((n for n in NAMES if n != 'acp'), key=harness_rank)  # ACP is on with an agent only.
+        self.assertEqual([v for v, _ in options('harness')], ['codex', *(n for n in ranked if n != 'codex')])
+        self.assertEqual([name for name, _ in itertools.groupby(key.split(':', 1)[0] for key in fixed)], ranked)
         self.assertEqual(options('model'), [('codex:codex-model', 'Codex Model')])
-        self.click(form, hs.HARNESS, 'maso')
-        self.assertEqual(json.loads(path.read_text())['selected_model'], 'maso:seed-stable')
-        self.assertEqual(options('provider'), [('maso', 'MASO 自带')])
-        self.assertEqual([v for v, _ in options('model')], list(MASO_MENU))
+        self.click(form, hs.HARNESS, 'dsh')  # Another Harness: its own model and its models.
+        self.assertEqual(json.loads(path.read_text())['selected_model'], 'dsh:dsh-model')
+        self.assertEqual([v for v, _ in options('model')], ['dsh:dsh-model'])
         self.click(json.loads(path.read_text()), hs.HARNESS, 'codex')  # Back to the topic's own model and budget.
         record = json.loads(path.read_text())
         self.assertEqual((record['selected_model'], record['selected_effort']), ('codex:codex-model', 'high'))
@@ -716,72 +835,6 @@ class HarnessSwitchTests(UnifiedCase):
         self.assertEqual(record['selected_model'], 'codex:acme/gpt-6-astra')
         models = page_options(switch_form.build_switch_card({**record, 'page': 'model'}))
         self.assertEqual([text for _, text in models], ['GPT-6 Astra'])
-
-    def bind_maso(self, model, effort):
-        """The topic as a launch card from before one entry per model left it: bound to a MASO preset."""
-        write_maso_catalog(self.ctx.state_dir)
-        data = self.topic()
-        data.update(harness_id='maso', model=model, effort=effort)
-        write_topic(self.source, data)
-
-    @requires_extension()
-    def test_a_topic_on_a_maso_preset_shows_its_model_and_budget(self):
-        self.bind_maso('gpt56_sol_reasoning_xhigh', 'xhigh')
-        form, path, _ = self.open()
-        self.assertEqual((form['selected_model'], form['selected_effort']), ('maso:gpt56_sol', 'xhigh'))
-        card = json.dumps(switch_form.build_switch_card(form), ensure_ascii=False)
-        self.assertIn('当前：MASO · GPT-5.6 Sol · 思考预算 xhigh', card)
-        self.assertEqual(settings_rows(switch_form.build_switch_card(form))['effort']['current'], '1:xhigh')
-        self.click(form, hs.CONFIRM)  # The same model and budget.
-        self.assertIn(switch_form.UNCHANGED, self.notice(path))
-        self.assertEqual((self.topic()['model'], self.topic()['effort']), ('gpt56_sol_reasoning_xhigh', 'xhigh'))
-        self.click(json.loads(path.read_text()), hs.BUDGET, '1:max')
-        self.click(json.loads(path.read_text()), hs.CONFIRM)
-        self.assertEqual(json.loads(path.read_text())['status'], 'done')
-        self.assertEqual((self.topic()['harness_id'], self.topic()['model'], self.topic()['effort']),
-                         ('maso', 'gpt56_sol_reasoning_max', 'max'))  # The preset of that budget.
-
-    @requires_extension()
-    def test_a_maso_topic_changes_its_work_mode_through_a_switch(self):
-        self.bind_maso('gpt56_sol_reasoning_xhigh', 'xhigh')
-        form, path, _ = self.open()
-        card = json.dumps(switch_form.build_switch_card(form), ensure_ascii=False)
-        self.assertEqual(settings_rows(switch_form.build_switch_card(form))['work_mode']['current'], 'default_v1')
-        self.assertIn('Adaptive（派子 Agent）', json.dumps(switch_form.build_switch_card({**form, 'page': 'work_mode'}),
-                                                         ensure_ascii=False))
-        self.assertIn(switch_form.UNCHANGED, card)  # Unchanged so far; the mode is a change too.
-        self.click(form, hs.WORK_MODE, 'orch_v2')  # Not offered: dropped.
-        self.assertEqual(json.loads(path.read_text())['selected_work_mode'], '')
-        self.click(form, hs.WORK_MODE, 'maso_adaptive')
-        revision = self.topic().get('binding_revision', 1)
-        self.click(json.loads(path.read_text()), hs.CONFIRM)  # The mode alone changed: a switch, a new session.
-        self.assertEqual(json.loads(path.read_text())['status'], 'done')
-        topic = self.topic()
-        self.assertEqual((topic['model'], topic['effort'], topic['work_mode'], topic['binding_revision']),
-                         ('gpt56_sol_reasoning_xhigh', 'xhigh', 'maso_adaptive', revision + 1))
-        self.assertEqual((topic['switches'][-1]['from']['work_mode'], topic['switches'][-1]['to']['work_mode']),
-                         ('', 'maso_adaptive'))
-        form, path, _ = self.open(click='click-again')
-        card = json.dumps(switch_form.build_switch_card(form), ensure_ascii=False)
-        self.assertIn('当前：MASO · GPT-5.6 Sol · 思考预算 xhigh · Adaptive', card)
-        self.assertEqual(settings_rows(switch_form.build_switch_card(form))['work_mode']['current'], 'maso_adaptive')
-        self.click(form, hs.CONFIRM)
-        self.assertIn(switch_form.UNCHANGED, self.notice(path))
-        # Another Harness has no modes: its card has no mode select and the topic keeps none.
-        self.click(json.loads(path.read_text()), hs.MODEL, 'claude:claude-model')
-        self.assertNotIn('工作模式', json.dumps(switch_form.build_switch_card(json.loads(path.read_text())),
-                                               ensure_ascii=False))
-        self.click(json.loads(path.read_text()), hs.CONFIRM)
-        self.assertEqual(json.loads(path.read_text())['status'], 'done')
-        self.assertNotIn('work_mode', self.topic())
-
-    @requires_extension()
-    def test_a_topic_on_a_plain_maso_preset_keeps_the_native_default(self):
-        self.bind_maso('gpt56_sol', '')
-        form, path, _ = self.open()
-        self.assertEqual((form['selected_model'], form['selected_effort']), ('maso:gpt56_sol', 'default'))
-        self.click(form, hs.CONFIRM)
-        self.assertIn(switch_form.UNCHANGED, self.notice(path))
 
     def test_identical_choice_and_busy_topics_are_refused(self):
         form, path, _ = self.open()
@@ -973,6 +1026,26 @@ class HarnessSwitchTests(UnifiedCase):
         self.assertEqual(seen, ['codex'])  # The old job's process view still opens in its own Harness.
         self.assertIn(hs.STALE_CARD, self.said()[-1])
 
+    def test_a_task_card_of_a_removed_harness_s_job_says_it_is_stale(self):
+        # 旧卡统一回已失效 (P2-4): a job of the 豆包 Harness (folded into Claude Code, then removed) in a topic that went on
+        # elsewhere. Every button on its card gets the one line under the card; no handler, no job, no card write.
+        write_job(self.ctx.state_dir, 'doubao-job', job_id=9, backend='doubao', harness_id='doubao', kind='chat',
+                  status='done', chat_id='chat', topic_id=self.source.topic_id, message_id='doubao-job')
+        remember_topic_message(self.ctx.state_dir, self.source.topic_id, 'chat', 'doubao-card')
+        self.app.messenger.send_message.reset_mock()
+        with mock.patch.object(BridgeApp, 'handle_card_action_event', autospec=True) as handler, \
+                mock.patch('covey.app.runner_ipc.forward_card_action') as forward:
+            for kind in ('bridge_trace', 'bridge_job_retry', 'bridge_job_stop'):
+                event = {**self.event('doubao-card'), 'operator_id': 'owner', 'event_id': 'ev-doubao-' + kind,
+                         'action_value': {'kind': kind, 'topic_id': self.source.topic_id, 'job_id': 9}}
+                self.assertEqual(self.app._handle_card_action_event(event, self.ctx), 'stale_job')
+        handler.assert_not_called()
+        forward.assert_not_called()
+        self.assertEqual(self.said(), [STALE_TEXT] * 3)
+        self.assertEqual({c.kwargs['reply_to_message_id'] for c in self.app.messenger.send_message.call_args_list},
+                         {'doubao-card'})
+        self.assertTrue(self.app.runtime.jobs.queue.empty())
+
     def forms(self):
         return len(list((self.ctx.state_dir / 'switch-forms').glob('*.json')))
 
@@ -1085,9 +1158,9 @@ class HarnessSwitchTests(UnifiedCase):
         self.assertNotIn('answer 1\n', prompt)
         self.assertIn('本话题刚从', prompt)
 
-    def leave_claude(self, redaction=None, rewound=False):
-        """The topic on Claude with a session and a long last answer, then switched to Codex (with 敏感词脱敏
-        ``redaction``; ``rewound``: a ↩️ 回退 of the session pending): the old session ID."""
+    def leave_claude(self, rewound=False):
+        """The topic on Claude with a session and a long last answer, then switched to Codex (``rewound``: a ↩️ 回退
+        of the session pending): the old session ID."""
         if self.topic()['harness_id'] != 'claude':
             self.switch_to()
         claude, ctx = self.route('src')
@@ -1100,18 +1173,18 @@ class HarnessSwitchTests(UnifiedCase):
         append_history(self.source.history_path, 'assistant', 'L' * 3000, {})
         upsert_job_record(self.ctx.state_dir, 'job-1', backend='claude', harness_id='claude',
                           binding_revision=self.topic()['binding_revision'])
-        self.switch_to('codex:codex-model', tag='-2', redaction=redaction)
+        self.switch_to('codex:codex-model', tag='-2')
         self.assertEqual(self.topic()['harness_id'], 'codex')
-        self.assertIs(self.topic()['switches'][-1]['from']['redaction'], False)
+        self.assertNotIn('redaction', self.topic()['switches'][-1]['from'])  # No longer recorded (T947).
         return old
 
     def summarized(self, *answers):
         """The Codex app's first prompt after leaving Claude, with Claude's handoff_summary answering ``answers``."""
         calls = []
 
-        def summary(ctx, session_id, prompt, *, redact, cancel=None, run_id=''):
+        def summary(ctx, session_id, prompt, *, cancel=None, run_id=''):
             calls.append({'model': ctx.model, 'effort': ctx.effort, 'workdir': str(ctx.workdir),
-                          'session': session_id, 'redact': redact, 'prompt': prompt, 'cancel': cancel,
+                          'session': session_id, 'prompt': prompt, 'cancel': cancel,
                           'run_id': run_id})
             return answers[len(calls) - 1]
         app, ctx = self.route('src')
@@ -1132,8 +1205,8 @@ class HarnessSwitchTests(UnifiedCase):
         # Once per switch: the next attempt at the first run takes the saved summary.
         self.assertEqual(len(calls), 1)
         call = calls[0]
-        self.assertEqual((call['model'], call['effort'], call['session'], call['redact'], call['workdir']),
-                         ('claude-model', 'xhigh', old, False, str(self.work)))
+        self.assertEqual((call['model'], call['effort'], call['session'], call['workdir']),
+                         ('claude-model', 'xhigh', old, str(self.work)))
         # Its own row in the relay's counts, not one of a turn.
         self.assertEqual(call['run_id'], f"handoff-r{self.topic()['binding_revision']}")
         self.assertTrue(call['prompt'].startswith('[Bridge 交接请求]'))
@@ -1175,17 +1248,17 @@ class HarnessSwitchTests(UnifiedCase):
         self.assertEqual(sum(r['role'] == 'assistant' for r in rows), 3)
 
     def test_leaving_codex_its_model_hands_over_a_summary_too(self):
-        """Codex and Pi write one as Claude does (T668): asked with the old binding's model, budget, workdir and session."""
+        """Codex writes one as Claude does (T668): asked with the old binding's model, budget, workdir and session."""
         self.switch_to()  # From setUp's Codex topic, which has a session.
         calls = []
 
-        def summary(ctx, session_id, prompt, *, redact, cancel=None, run_id=''):
-            calls.append((ctx.model, ctx.effort, str(ctx.workdir), session_id, redact, run_id))
+        def summary(ctx, session_id, prompt, *, cancel=None, run_id=''):
+            calls.append((ctx.model, ctx.effort, str(ctx.workdir), session_id, run_id))
             return '目标：修好 X。下一步：跑测试。', '写好了'
         app, ctx = self.route('src')
         with mock.patch.object(self.app.apps['codex'].backend, 'handoff_summary', side_effect=summary):
             rows, note = app.switch.switch_handoff(ctx, [])
-        self.assertEqual(calls, [('codex-model', 'high', str(self.work), self.session, False,
+        self.assertEqual(calls, [('codex-model', 'high', str(self.work), self.session,
                                   f"handoff-r{self.topic()['binding_revision']}")])
         self.assertIn('目标：修好 X。下一步：跑测试。', note)
         self.assertEqual(sum(r['role'] == 'assistant' for r in rows), switch_handoff.SUMMARY_ROUNDS)
@@ -1211,35 +1284,26 @@ class HarnessSwitchTests(UnifiedCase):
         self.assertTrue(any('switch summary topic=' in line and 'Codex 没有给出分叉' in line for line in self.logs))
         self.assertEqual(list((self.ctx.state_dir / 'tmp').glob('codex-handoff-*')), [])
 
-    def test_no_summary_from_a_harness_that_cannot_fork_or_without_a_redaction_record(self):
-        # dsh has no handoff_summary; Antigravity has no native_fork (its handoff_summary snapshots SQLite into a scratch home).
-        self.assertFalse(hasattr(self.app.apps['dsh'].backend, 'handoff_summary'))
-        self.assertTrue(hasattr(self.app.apps['agy'].backend, 'handoff_summary'))
+    def test_no_summary_from_a_harness_that_cannot_fork(self):
+        # Antigravity and dsh have no handoff_summary: their CLIs only resume a session, never fork one, and a resumed
+        # session would keep the summary's turn.
         for name in ('agy', 'dsh'):
+            self.assertFalse(hasattr(self.app.apps[name].backend, 'handoff_summary'), name)
             self.assertFalse(backend_capabilities(self.app.apps[name].backend, self.ctx).native_fork, name)
         self.switch_to()
         app, ctx = self.route('src')
-        with mock.patch.object(self.app.apps['codex'].harness, 'backend', self.app.apps['dsh'].backend):
+        with mock.patch.object(self.app.apps['codex'].harness, 'backend', self.app.apps['agy'].backend):
             rows, note = app.switch.switch_handoff(ctx, [])
         self.assertNotIn('交接摘要', note)
         self.assertEqual(sum(r['role'] == 'assistant' for r in rows), 3)
         self.assertTrue(any('switch summary skipped' in line and 'not supported' in line for line in self.logs))
-        # From Claude, but switched before the summary existed (no redaction in the record): nothing is sent.
+        # From Claude, a switch written before this release (its record has ``redaction``) is summarized like any other.
         self.leave_claude()
         topic = self.topic()
-        del topic['switches'][-1]['from']['redaction']
-        write_topic(self.source, topic)
-        calls, prompts, _ = self.summarized()
-        self.assertEqual(calls, [])
-        self.assertIn('只有最近 3 轮原文', prompts[0])
-
-    def test_a_redacted_old_binding_summarizes_through_the_relay(self):
-        self.leave_claude()
-        topic = self.topic()
-        topic['switches'][-1]['from']['redaction'] = True  # Its turns went through the term relay.
+        topic['switches'][-1]['from']['redaction'] = False
         write_topic(self.source, topic)
         calls, _, _ = self.summarized(('摘要', '完成'))
-        self.assertIs(calls[0]['redact'], True)
+        self.assertEqual(len(calls), 1)
 
     def handed_over(self):
         """(calls of Claude's handoff_summary, the note) of the switched topic's first run, its summary answered;
@@ -1248,52 +1312,13 @@ class HarnessSwitchTests(UnifiedCase):
             kept.unlink()
         calls = []
 
-        def summary(ctx, session_id, prompt, *, redact, cancel=None, run_id=''):
-            calls.append({'session': session_id, 'redact': redact})
+        def summary(ctx, session_id, prompt, *, cancel=None, run_id=''):
+            calls.append({'session': session_id})
             return '摘要', '完成'
         app, ctx = self.route('src')
         with mock.patch.object(self.app.apps['claude'].backend, 'handoff_summary', side_effect=summary, create=True):
             _, note = app.switch.switch_handoff(ctx, [])
         return calls, note
-
-    def test_redaction_turned_on_in_the_switch_or_after_it_sends_the_summary_through_the_relay(self):
-        # The old turns went out as they were; the fork sends them again, now that the topic has 敏感词脱敏 on.
-        redacting(self, 'codex')
-        self.leave_claude(redaction='on')
-        self.assertIs(self.topic()['redaction'], True)
-        calls, note = self.handed_over()
-        self.assertIs(calls[0]['redact'], True)
-        self.assertIn('摘要', note)
-        # Turned on after the switch (a redaction-only switch before the first run): the same.
-        topic = self.topic()
-        topic.pop('redaction')
-        write_topic(self.source, topic)
-        self.assertIs(self.handed_over()[0][0]['redact'], False)
-        write_topic(self.source, {**topic, 'redaction': True})
-        self.assertIs(self.handed_over()[0][0]['redact'], True)
-
-    def test_no_summary_when_the_topics_redaction_cannot_be_read(self):
-        self.leave_claude()
-        with mock.patch.object(switch_handoff, 'topic_redaction', side_effect=ValueError('unreadable')):
-            calls, note = self.handed_over()
-        self.assertEqual(calls, [])
-        self.assertNotIn('交接摘要', note)
-        self.assertTrue(any('switch summary skipped' in line and 'redaction unknown' in line for line in self.logs))
-
-    def test_a_turn_about_to_be_refused_does_not_wait_for_a_summary(self):
-        # 敏感词脱敏 on while the new Harness cannot redact: generate_reply refuses the turn, so nothing is asked first.
-        self.leave_claude()
-        write_topic(self.source, {**self.topic(), 'redaction': True})
-        app, ctx = self.route('src')
-        backend = InstructedBackend(sid=str(uuid.uuid4()))
-        job = BridgeReplyJob(job_id=2, user_text='go on', chat_id='chat', message_id='om_go', timeout=0)
-        with mock.patch.object(self.app.apps['claude'].backend, 'handoff_summary', create=True) as summary, \
-                mock.patch.object(app.harness, 'backend', backend):
-            result = app.runs.generate_reply_for_worker(ctx, job, None, None)
-        summary.assert_not_called()
-        self.assertEqual(backend.prompts, [])
-        self.assertIn('不支持脱敏', result.failure_detail)
-        self.assertTrue(any('switch summary skipped' in line and 'turn refused' in line for line in self.logs))
 
     def test_a_switch_with_a_rewind_pending_hands_over_no_summary_of_the_dropped_round(self):
         # The session's tip still has the round ↩️ 回退 dropped: a fork of it would summarize that round.
@@ -1418,7 +1443,7 @@ class HarnessSwitchTests(UnifiedCase):
         job.tool_trace = object()
         seen = []
 
-        def stopped(ctx, session_id, prompt, *, redact, cancel=None, run_id=''):
+        def stopped(ctx, session_id, prompt, *, cancel=None, run_id=''):
             job.cancel_event.set()
             return '', '已停止'
         backend = InstructedBackend(sid=str(uuid.uuid4()))
@@ -1433,7 +1458,7 @@ class HarnessSwitchTests(UnifiedCase):
         self.assertNotIn('原文交给新模型', lines[-1])
 
     def test_a_safety_refusal_retry_after_the_switch_starts_from_its_own_history(self):
-        # The first turn on the new binding was refused; its retry (app/policy_retry.py) has the refused round
+        # The first turn on the new binding was refused; its retry (app/turns/policy_retry.py) has the refused round
         # taken out of its snapshot: no handoff brings it back, nor the switch notice or a summary.
         self.leave_claude()
         app, ctx = self.route('src')
@@ -1495,7 +1520,7 @@ class HarnessSwitchTests(UnifiedCase):
         """(calls of Claude's handoff_summary, the note) of the switched topic's first run, card lines to ``note_list``."""
         calls = []
 
-        def summary(ctx, session_id, prompt, *, redact, cancel=None, run_id=''):
+        def summary(ctx, session_id, prompt, *, cancel=None, run_id=''):
             calls.append(session_id)
             return '摘要', '完成'
         app, ctx = self.route('src')
@@ -1553,25 +1578,94 @@ class HarnessSwitchTests(UnifiedCase):
                           status='done', session_id=old)
         self.assertEqual(self.refused_summary([])[0], [old])
 
-    def test_a_turn_about_to_be_refused_says_nothing_of_rounds_for_a_blocked_old_session(self):
-        # Blocked old session and 敏感词脱敏 on while the new Harness cannot redact: the turn is refused, so no
-        # card line may say the old rounds go to the new model.
+    def test_no_summary_when_the_old_sessions_last_turn_failed_on_its_login_quota_model_or_connection(self):
+        """T884 A12 ①: the job records say why the old model very likely cannot answer now (this runs in the task runner,
+        which has no availability watch): its session's last turn failed on its login (or the like)."""
         old = self.leave_claude()
-        block_policy_session(self.source, 'claude', old, 'ev-1')
-        write_topic(self.source, {**self.topic(), 'redaction': True})
-        app, ctx = self.route('src')
-        backend = InstructedBackend(sid=str(uuid.uuid4()))
-        job = BridgeReplyJob(job_id=2, user_text='go on', chat_id='chat', message_id='om_go', timeout=0)
+        upsert_job_record(self.ctx.state_dir, 'job-a', topic_id=self.source.topic_id, chat_id='chat', job_id=5,
+                          status='failed', session_id=old, failure_code='authentication_error')
         notes = []
-        with mock.patch.object(self.app.apps['claude'].backend, 'handoff_summary', create=True) as summary, \
-                mock.patch.object(app.harness, 'backend', backend), \
-                mock.patch.object(app.runs, '_bridge_note', side_effect=lambda ctx, job, key, text: notes.append(text)):
-            result = app.runs.generate_reply_for_worker(ctx, job, None, None)
-        summary.assert_not_called()
-        self.assertEqual(backend.prompts, [])
-        self.assertIn('不支持脱敏', result.failure_detail)
-        self.assertEqual(notes, [])
-        self.assertTrue(any('switch summary skipped' in line and 'turn refused' in line for line in self.logs))
+        calls, note = self.refused_summary(notes)
+        self.assertEqual(calls, [])
+        self.assertIn('只有最近 3 轮原文', note)
+        self.assertEqual(notes, [switch_handoff.REFUSED['last turn authentication_error']])
+        self.assertIn('原会话上一轮因登录失效停下', notes[0])
+        self.assertTrue(any('switch summary skipped' in line and 'last turn authentication_error' in line
+                            for line in self.logs))
+        self.assertEqual(switch_handoff.WHY_WORDS['last turn transport_error'], '原会话上一轮因连不上模型服务停下')
+        # A timeout of its own (not a failure the next call would repeat) does not stop the summary, nor does a later turn
+        # that ended well.
+        upsert_job_record(self.ctx.state_dir, 'job-t', topic_id=self.source.topic_id, chat_id='chat', job_id=6,
+                          status='timed_out', session_id=old, failure_code='timeout')
+        self.assertEqual(self.refused_summary([])[0], [old])
+        for kept in (self.source.history_path.parent / 'handoff').glob('summary-*'):
+            kept.unlink()
+        upsert_job_record(self.ctx.state_dir, 'job-q', topic_id=self.source.topic_id, chat_id='chat', job_id=7,
+                          status='failed', session_id=old, failure_code='quota_exhausted')
+        self.assertEqual(self.refused_summary([])[0], [])
+        upsert_job_record(self.ctx.state_dir, 'job-d', topic_id=self.source.topic_id, chat_id='chat', job_id=8,
+                          status='done', session_id=old)
+        self.assertEqual(self.refused_summary([])[0], [old])
+
+    def test_no_summary_when_the_background_found_the_old_harness_broken_or_its_model_failing(self):
+        """T884 A12 ②: core/assist.py's breaks (written by the main process's background calls) and the last task
+        outcome of the old model (app/availability.py backend-health), read from the state directory."""
+        from covey.app import availability
+        from covey.core import assist
+        old = self.leave_claude()
+        _, ctx = self.route('src')
+        state = ctx.state_dir
+        frm = self.topic()['switches'][-1]['from']
+        model = frm.get('model') or self.app.apps['claude'].harness.context.model
+        assist.settle(state, feature='tidy', harness='claude', model='sonnet', code='transport_error')
+        notes = []
+        self.assertEqual(self.refused_summary(notes)[0], [])
+        self.assertEqual(notes, [switch_handoff.REFUSED['assist broken']])
+        self.assertTrue(any('switch summary skipped' in line and 'assist broken' in line for line in self.logs))
+        # Another model the account cannot use is that model's alone: the old one is still asked.
+        assist.clear(state)
+        assist.settle(state, feature='tidy', harness='claude', model='some-other-model', code='model_unavailable')
+        self.assertEqual(self.refused_summary([])[0], [old])
+        for kept in (self.source.history_path.parent / 'handoff').glob('summary-*'):
+            kept.unlink()
+        assist.clear(state)
+        # The old model's last task failed on its quota a minute ago: not asked; a quarter of an hour later it is.
+        availability.observe(SimpleNamespace(state_dir=state), 'claude', model or '', status='failed',
+                             error='quota_exhausted')
+        notes = []
+        self.assertEqual(self.refused_summary(notes)[0], [])
+        self.assertEqual(notes, [switch_handoff.REFUSED['model failing']])
+        later = time.time() + availability.NOT_NOW_SECONDS + 5
+        self.assertEqual(switch_handoff.unfit(state, 'claude', model, now=later), '')
+        self.assertEqual(switch_handoff.unfit(state, 'claude', model), 'model failing')
+
+    def test_no_summary_when_the_old_backend_refuses_such_a_turn_before_it_starts(self):
+        """T884 A12 ③: the old backend's start_refusal (Antigravity's held quota, a model gone from its list) is asked with
+        the summary's own context; a refusal starts nothing."""
+        self.leave_claude()
+        backend = self.app.apps['claude'].backend
+        seen = []
+
+        def refusal(ctx):
+            seen.append(ctx.model)
+            return 'quota_exhausted', '额度用完', 0.0
+        notes = []
+        with mock.patch.object(backend, 'start_refusal', side_effect=refusal, create=True):
+            self.assertEqual(self.refused_summary(notes)[0], [])
+        self.assertEqual(len(seen), 1)
+        self.assertEqual(notes, [switch_handoff.REFUSED['start refused']])
+        self.assertTrue(any('switch summary skipped' in line and 'start refused' in line for line in self.logs))
+        # A check that fails refuses nothing.
+        self.assertEqual(switch_handoff.start_refused(SimpleNamespace(start_refusal=lambda ctx: 1 / 0), None), '')
+
+    def test_an_antigravity_quota_held_is_a_start_refusal(self):
+        """Antigravity's own start_refusal is what A12 ③ asks: a group whose quota is held (accounts.holding)."""
+        from covey.backends.agy import accounts
+        from covey.backends.agy.bridge import AntigravityBackend
+        target = SimpleNamespace(model='gemini-x', state_dir=self.ctx.state_dir, device='')
+        with mock.patch.object(accounts, 'configured', return_value=False), \
+                mock.patch.object(accounts, 'holding', return_value={'reset_at': time.time() + 600, 'seen_at': time.time()}):
+            self.assertEqual(switch_handoff.start_refused(AntigravityBackend(), target), 'start refused')
 
     def test_a_summary_file_that_is_not_utf8_is_made_again(self):
         self.leave_claude()
@@ -1582,23 +1676,143 @@ class HarnessSwitchTests(UnifiedCase):
         self.assertEqual(len(calls), 1)
         self.assertIn('摘要', note)
 
-    def test_switch_topic_clears_stale_compact_next_and_rollover_from_old_binding(self):
-        tdir = self.source.history_path.parent
-        (tdir / 'compact-next.json').write_text('{"version": 1}\n', encoding='utf-8')
-        (tdir / 'handoff').mkdir(parents=True, exist_ok=True)
-        (tdir / 'handoff' / 'rollover.json').write_text('{"version": 1}\n', encoding='utf-8')
-        self.leave_claude()
-        self.assertFalse((tdir / 'compact-next.json').exists())
-        self.assertFalse((tdir / 'handoff' / 'rollover.json').exists())
+    def test_heavy_confirm_switches_do_not_block_light_open_select_or_cancel(self):
+        import threading
+        from support.world import wait_for
+
+        form1, path1, _ = self.open(click='open-heavy-1')
+        self.click(form1, hs.MODEL, 'claude:claude-model', tag='h1')
+        form2, path2, _ = self.open(click='open-heavy-2')
+        self.click(form2, hs.MODEL, 'claude:claude-model', tag='h2')
+        form_sel, path_sel, _ = self.open(click='open-light-sel')
+        form_cancel, path_cancel, _ = self.open(click='open-light-cancel')
+
+        entered_lock = threading.Lock()
+        entered = []
+        confirm_threads = set()
+        light_threads = set()
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        real_switch = hs.switch_topic
+        real_open = self.switch.open
+        real_rebuild = self.switch.rebuild
+
+        def slow_switch(*args, **kwargs):
+            with entered_lock:
+                entered.append(args[3]['token'])
+                confirm_threads.add(threading.current_thread().name)
+            release.wait(5)
+            return real_switch(*args, **kwargs)
+
+        def tracked_open(*args, **kwargs):
+            with entered_lock:
+                light_threads.add(threading.current_thread().name)
+            return real_open(*args, **kwargs)
+
+        def tracked_rebuild(*args, **kwargs):
+            with entered_lock:
+                light_threads.add(threading.current_thread().name)
+            return real_rebuild(*args, **kwargs)
+
+        with FakeCardKit({'data': {'card_id': 'card_pool'}}, sent=('om_pool', False)), \
+                mock.patch.object(hs, 'switch_topic', side_effect=slow_switch), \
+                mock.patch.object(self.switch, 'open', side_effect=tracked_open), \
+                mock.patch.object(self.switch, 'rebuild', side_effect=tracked_rebuild):
+            # Occupy every worker in the confirm pool with two slow heavy confirmations.
+            for idx, form in enumerate((form1, form2), 1):
+                self.switch.dispatch(self.ctx, {
+                    'chat_id': 'chat', 'event_id': f'ev-confirm-{idx}', 'message_id': form['message_id'],
+                    'action_value': {'kind': hs.CONFIRM, 'token': form['token']},
+                })
+            wait_for(self, lambda: len(entered) == self.switch.CONFIRM_WORKERS)
+
+            # While confirm workers are blocked, light open / select / cancel clicks must finish immediately.
+            topic = self.topic()
+            self.switch.dispatch(self.ctx, {
+                'chat_id': 'chat', 'event_id': 'ev-light-open', 'message_id': 'om_task',
+                'action_value': {
+                    'kind': hs.OPEN, 'topic_id': self.source.topic_id, 'job_id': 1,
+                    'harness_id': topic['harness_id'], 'binding_revision': topic.get('binding_revision', 1),
+                },
+            })
+            self.switch.dispatch(self.ctx, {
+                'chat_id': 'chat', 'event_id': 'ev-light-model', 'message_id': form_sel['message_id'],
+                'option': 'claude:claude-model',
+                'action_value': {'kind': hs.MODEL, 'token': form_sel['token']},
+            })
+            self.switch.dispatch(self.ctx, {
+                'chat_id': 'chat', 'event_id': 'ev-light-cancel', 'message_id': form_cancel['message_id'],
+                'action_value': {'kind': hs.CANCEL, 'token': form_cancel['token']},
+            })
+            light_token = hs.click_token(self.source.topic_id, 'ev-light-open')
+            light_path = self.switch.path(self.ctx, light_token)
+            wait_for(self, lambda: light_path.exists() and json.loads(light_path.read_text()).get('status') == 'ready')
+            wait_for(self, lambda: json.loads(path_sel.read_text()).get('config_pending') is False)
+            wait_for(self, lambda: json.loads(path_cancel.read_text()).get('status') == 'cancelled')
+            self.assertEqual(confirm_threads, {'harness-switch-confirm'})
+            self.assertEqual(light_threads, {'harness-switch'})
+            release.set()
+            self.switch.queue.join()
+            self.switch.confirm_queue.queue.join()
+
+        self.assertEqual(self.topic()['harness_id'], 'claude')
+
+    def test_open_reuses_cached_model_catalog_and_invalidates_on_file_change(self):
+        with mock.patch.object(hs, 'available_models', wraps=hs.available_models) as loader:
+            for n in range(3):
+                form, _, _ = self.open(click=f'cache-hit-{n}')
+                self.assertIsNotNone(form)
+            self.assertEqual(loader.call_count, 1)
+
+            # Updating a catalog file must invalidate the cache immediately.
+            rows = {
+                'codex-model': {'display_name': 'codex model', 'levels': ['high'], 'default': 'high'},
+                'codex-fresh': {'display_name': 'codex fresh', 'levels': ['high'], 'default': 'high'},
+            }
+            write_private_text(self.ctx.state_dir / 'launch-models' / 'codex.json',
+                               json.dumps({'updated_at': time.time(), 'models': rows}))
+            form_after, _, _ = self.open(click='cache-miss-after-write')
+            self.assertEqual(loader.call_count, 2)
+            self.assertIn('codex:codex-fresh', form_after['models'])
 
     def handed_over_keeping(self):
         """``handed_over`` without removing a saved summary first."""
         calls = []
 
-        def summary(ctx, session_id, prompt, *, redact, cancel=None, run_id=''):
+        def summary(ctx, session_id, prompt, *, cancel=None, run_id=''):
             calls.append(session_id)
             return '摘要', '完成'
         app, ctx = self.route('src')
         with mock.patch.object(self.app.apps['claude'].backend, 'handoff_summary', side_effect=summary, create=True):
             _, note = app.switch.switch_handoff(ctx, [])
         return calls, note
+
+
+class UsableTest(unittest.TestCase):
+    """app/availability.py usable, which the 换配置 card's order reads (app/launch/harness_switch.py)."""
+
+    def test_a_harness_is_usable_unless_its_preflight_or_its_last_task_says_not_now(self):
+        from covey.app import availability
+        from covey.core.state import write_json
+
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            runtime = SimpleNamespace(availability_health={"preflight": {"codex": {"status": "unavailable"},
+                                                                         "claude": {"status": "configured"}}})
+            self.assertFalse(availability.usable(runtime, state, "codex"))
+            self.assertTrue(availability.usable(runtime, state, "claude"))
+            self.assertTrue(availability.usable(SimpleNamespace(), state, "dsh"))  # Never sampled.
+            now = time.time()
+            write_json(state / "backend-health" / "claude-a.json",
+                       {"backend": "claude", "model": "m", "checked_at": now - 60, "status": "failed",
+                        "error": "quota_exhausted"})
+            self.assertFalse(availability.usable(runtime, state, "claude", now=now))
+            self.assertTrue(availability.usable(runtime, state, "claude", now=now + 1000))  # An old failure.
+            write_json(state / "backend-health" / "claude-b.json",
+                       {"backend": "claude", "model": "n", "checked_at": now - 10, "status": "responded", "error": ""})
+            self.assertTrue(availability.usable(runtime, state, "claude", now=now))  # Answered since.
+            write_json(state / "backend-health" / "claude-b.json",
+                       {"backend": "claude", "model": "n", "checked_at": now - 5, "status": "failed",
+                        "error": "process_exit"})
+            self.assertTrue(availability.usable(runtime, state, "claude", now=now))  # Not a limit.

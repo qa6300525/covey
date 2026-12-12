@@ -1,0 +1,85 @@
+{
+  "schema_version": 1,
+  "slots": {
+    "channel": {
+      "decision_doc": "docs/plugins.md",
+      "decision_token": "`contributes.channel`",
+      "guide": "docs/plugin-guides/channel-im.md#三层拆解与消息收发",
+      "template": "channel",
+      "validator": "covey.service.plugin_dev:_check_permission_cross_refs"
+    },
+    "connector": {
+      "decision_doc": "docs/plugins.md",
+      "decision_token": "`contributes.connector`",
+      "guide": "docs/plugin-guides/ecosystem-and-slots.md#连接器与外部数据源",
+      "template": "connector",
+      "validator": "covey.service.plugin_dev:_check_permission_cross_refs"
+    },
+    "declarative": {
+      "decision_doc": "docs/plugins.md",
+      "decision_token": "`contributes.declarative`",
+      "guide": "docs/plugin-guides/ecosystem-and-slots.md#技能与提示词工具",
+      "template": "tool",
+      "validator": "covey.service.plugin_dev:_check_referenced_files"
+    },
+    "mcp_servers": {
+      "decision_doc": "docs/plugins.md",
+      "decision_token": "`contributes.mcp_servers`",
+      "guide": "docs/plugin-guides/ecosystem-and-slots.md#stdio-mcp-工具集",
+      "template": "tool",
+      "validator": "covey.service.plugin_dev:_check_referenced_files"
+    },
+    "acp_agent": {
+      "decision_doc": "docs/plugins.md",
+      "decision_token": "`contributes.acp_agent`",
+      "guide": "docs/plugin-guides/ecosystem-and-slots.md#acp-agent-运行时",
+      "template": "acp-agent",
+      "validator": "covey.service.plugin_dev:_check_referenced_files"
+    },
+    "quota_source": {
+      "decision_doc": "docs/plugins.md",
+      "decision_token": "`contributes.quota_source`",
+      "guide": "docs/plugin-guides/model-gateway.md#额度探针与静默退避",
+      "template": "model-gateway",
+      "validator": "covey.service.plugin_dev:_check_referenced_files"
+    },
+    "model_gateways": {
+      "decision_doc": "docs/plugins.md",
+      "decision_token": "`contributes.model_gateways`",
+      "guide": "docs/plugin-guides/model-gateway.md#三种网关接入形态",
+      "template": "model-gateway",
+      "validator": "covey.core.gateways:manifest_problems"
+    },
+    "background_monitor": {
+      "decision_doc": "docs/plugins.md",
+      "decision_token": "`contributes.background_monitor`",
+      "guide": "docs/plugin-guides/ecosystem-and-slots.md#后台监控与主动告警",
+      "template": "background-monitor",
+      "validator": "covey.core.plugin_manifest:load_manifest"
+    },
+    "workbench": {
+      "decision_doc": "docs/plugins.md",
+      "decision_token": "`contributes.workbench`",
+      "guide": "docs/plugin-guides/channel-im.md#工作台原生聊天与页面模板",
+      "template": null,
+      "no_template_reason": "工作台视图叠加在 channel、connector 或纯 external_link 清单声明上，不单独设脚手架模板",
+      "validator": "covey.core.plugin_manifest:load_manifest"
+    },
+    "settings_pages": {
+      "decision_doc": "docs/plugins.md",
+      "decision_token": "`contributes.settings_pages`",
+      "guide": "docs/plugin-guides/ecosystem-and-slots.md#设置子页与详情配置行",
+      "template": null,
+      "no_template_reason": "设置子页叠加在已有子进程插件清单中按需声明，不单独设脚手架模板",
+      "validator": "covey.core.plugin_manifest:load_manifest"
+    },
+    "detail_rows": {
+      "decision_doc": "docs/plugins.md",
+      "decision_token": "`contributes.detail_rows`",
+      "guide": "docs/plugin-guides/ecosystem-and-slots.md#设置子页与详情配置行",
+      "template": null,
+      "no_template_reason": "详情页就地编辑行仅引用既有 configuration 叶子字段，不单独设脚手架模板",
+      "validator": "covey.core.plugin_manifest:load_manifest"
+    }
+  }
+}

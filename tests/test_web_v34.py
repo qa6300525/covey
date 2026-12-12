@@ -11,11 +11,15 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from covey.app import memory_collect, project_lead, project_loop, project_tools, runner_ipc, web_collect, web_turns  # noqa: E402
+from covey.app import runner_ipc
+from covey.app.web import web_collect, web_turns
+from covey.app.project import project_lead, project_loop, project_tools
+from covey.app.memory import memory_collect  # noqa: E402
 from covey.core import criteria, projects, revisits, web_sync  # noqa: E402
 from covey.core.jobs import find_job_record, upsert_job_record  # noqa: E402
 from test_project_lead import LEAD, PID  # noqa: E402
-from test_web_sync import CHAT, TOPIC, Ctx, WebCase  # noqa: E402
+from support.records import write_job  # noqa: E402
+from test_web_sync import BUTLER, CHAT, T0, TOPIC, Ctx, WebCase  # noqa: E402
 
 
 class V34Case(WebCase):
@@ -26,12 +30,14 @@ class V34Case(WebCase):
         self.app.controls.runtime = SimpleNamespace(jobs=SimpleNamespace(open_in_topic=lambda topic, chat: self.open.get(topic, [])),
                                                     owner_open_id="ou_owner", log=self.logs.append)
         self.app.controls.messenger = object()
+        self.env.topics.apps = {"claude": self.app}
         patch = mock.patch.object(runner_ipc, "forward_card_action", return_value=False)
         patch.start()
         self.addCleanup(patch.stop)
 
     def target(self, state, topic, chat):
-        if topic not in (TOPIC, LEAD) or chat != CHAT:
+        """As app/topics.py Topics.target: no lead (its Traits row is no card target); the page reaches it as app/web/web_ops.py lead_topic does."""
+        if topic != TOPIC or chat != CHAT:
             return None
         return self.app, Ctx(topic, state), {}
 
@@ -46,10 +52,10 @@ class ProjectStopTest(V34Case):
         self.open[LEAD] = [SimpleNamespace(job_id=4, message_id="om_l4")]
         ack = self.run_op("project_stop", "op-s1", project=PID)
         self.assertEqual(ack["state"], "done", ack)
-        self.assertIn("已停住专项「迁移账单」，已请 1 个任务停下", ack["message"])
+        self.assertIn("已停止专项「迁移账单」，1 个任务正在停", ack["message"])
         record = self.reload()
         self.assertEqual((record["state"], record["state_reason"]), (projects.PAUSED, projects.OWNER_STOP))
-        self.assertEqual([(a["job_id"], a["by"]) for a in self.app.stopped], [("4", "web")])  # The owner's own stop: 已停止.
+        self.assertEqual([(a["job_id"], a["by"]) for a in self.app.stopped], [("4", "project")])  # 停止专项 as on its card, the owner's.
 
     def test_stop_answers_the_pause_put_to_the_owner(self):
         projects.update(self.state, PID, lambda r: r.update(state=projects.PAUSED, state_reason="tokens", tokens_used=900,
@@ -66,8 +72,56 @@ class ProjectStopTest(V34Case):
         projects.update(self.state, PID, lambda r: r.update(state=projects.ACTIVE))
         self.runtime.access.is_owner = lambda open_id: False
         ack = self.run_op("project_stop", "op-s5", project=PID)
-        self.assertEqual((ack["state"], ack["message"]), ("failed", "只有主人能停止专项"))
+        self.assertEqual((ack["state"], ack["message"]), ("failed", "只有机器人的使用者能停止专项"))
         self.assertEqual(self.reload()["state"], projects.ACTIVE)
+
+
+class ProjectAckTest(V34Case):
+    """重新打开, 继续, 停止 and 收尾 of a project: its item rides on the ack (K5), so the page swaps the read-only bar or the red
+    停住了 bar as it sees done (2026-12-09 17:11: a reopen done in 0.2 s reached the page a minute later, at the next quick look)."""
+
+    def setUp(self):
+        super().setUp()
+        self.web.writes_acks = True  # A page that writes what an ack carries, as the live one does.
+
+    def carried(self, before):
+        """The project's items the acks since ``before`` carried."""
+        return [item for batch in self.web.ack_items[before:] for item in batch if item["type"] == "project" and item["key"] == PID]
+
+    def test_reopen_of_a_done_project_rides_on_its_ack(self):
+        projects.update(self.state, PID, lambda r: r.update(state=projects.DONE, state_reason="迁完了"))
+        self.sync.push_once(T0)
+        before = len(self.web.ack_items)
+        ack = self.run_op("reopen", "op-r1", project=PID)
+        self.assertEqual((ack["state"], ack["message"]), ("done", "已重新打开，负责人等你的新要求"))
+        self.assertEqual([item["data"]["status"] for item in self.carried(before)], ["在做"])
+
+    def test_continue_of_a_paused_project_rides_on_its_ack(self):
+        projects.update(self.state, PID, lambda r: r.update(state=projects.PAUSED, state_reason="stalled"))
+        self.sync.push_once(T0)
+        before = len(self.web.ack_items)
+        self.assertEqual(self.run_op("reopen", "op-r2", project=PID)["state"], "done")
+        self.assertEqual([item["data"]["status"] for item in self.carried(before)], ["在做"])
+
+    def test_stop_and_finish_ride_on_their_acks(self):
+        self.sync.push_once(T0)
+        before = len(self.web.ack_items)
+        self.assertEqual(self.run_op("project_stop", "op-s9", project=PID)["state"], "done")
+        stopped = self.carried(before)
+        self.assertEqual([(item["data"]["status"], item["data"]["status_reason"]) for item in stopped],
+                         [("停住", projects.OWNER_STOP)])  # The words the page reads as the owner's own stop.
+        before = len(self.web.ack_items)
+        with mock.patch.object(project_lead, "add_receipt"):
+            self.assertEqual(self.run_op("project_finish", "op-f9", project=PID)["state"], "done")
+        self.assertEqual([item["data"]["status"] for item in self.carried(before)], ["在做"])  # The owner's word: on again.
+
+    def test_a_reopen_refused_carries_nothing(self):
+        projects.update(self.state, PID, lambda r: r.update(state=projects.CANCELLED))
+        self.sync.push_once(T0)
+        before = len(self.web.ack_items)
+        self.assertEqual(self.run_op("reopen", "op-r3", project=PID)["state"], "failed")
+        self.assertEqual(self.carried(before), [])
+        self.assertEqual(self.sync.ops.pop_touched_projects("op-r3"), [])
 
 
 class ProjectFinishTest(V34Case):
@@ -82,7 +136,7 @@ class ProjectFinishTest(V34Case):
         ack = self.run_op("project_finish", "op-f1", project=PID)
         self.assertEqual(ack["state"], "done", ack)
         self.assertEqual([(pid, kind) for pid, kind, _ in self.receipts], [(PID, "owner_choice")])
-        self.assertIn("主人在网页上选了收尾", self.receipts[0][2])
+        self.assertIn("用户在网页上选了收尾", self.receipts[0][2])
         self.assertTrue(self.reload().get("owner_at"))  # His word: 整理专项's owner-first gate is passed.
 
     def test_finish_answers_the_pause_put_to_the_owner(self):
@@ -134,11 +188,21 @@ class MemoryUndoTest(V34Case):
         self.assertEqual((ack["state"], ack["message"]), ("done", "这条记忆已经撤销过了"))
         self.assertEqual(len(self.forgot), 1)
 
+    def test_the_answer_cards_lines_are_redrawn_after_the_pages_ack(self):
+        """T1083 (2026-12-01): taken back before the ack; the Feishu card's redraw follows it."""
+        from covey.app import card_lanes
+        with card_lanes.collecting() as later:
+            state, message = self.sync.ops.run({"kind": "memory_undo", "op_id": "op-u6", "topic_key": TOPIC,
+                                                "payload": {"job_id": "7", "entry_id": "e1"}})
+        self.assertEqual((state, self.forgot[0][2], self.drawn), ("done", "e1", []))
+        card_lanes.run_follow_ups(later, self.logs.append)
+        self.assertEqual(self.drawn, [["undone"]])
+
     def test_undo_refuses_what_the_turn_did_not_write_and_anyone_but_the_owner(self):
         self.assertEqual(self.run_op("memory_undo", "op-u3", TOPIC, job_id="7", entry_id="nope")["message"], "这一轮没有记下这条记忆")
         self.assertEqual(self.run_op("memory_undo", "op-u4", TOPIC, job_id="99", entry_id="e1")["message"], "这个话题里没有任务 #99")
         self.runtime.access.is_owner = lambda open_id: False
-        self.assertEqual(self.run_op("memory_undo", "op-u5", TOPIC, job_id="7", entry_id="e1")["message"], "只有主人能撤销记忆")
+        self.assertEqual(self.run_op("memory_undo", "op-u5", TOPIC, job_id="7", entry_id="e1")["message"], "只有机器人的使用者能撤销记忆")
         self.assertEqual(self.forgot, [])
 
 
@@ -181,32 +245,10 @@ class LaterAndDraftsTest(WebCase):
                 mock.patch.object(web_collect.owner_send, "enabled", return_value=True), \
                 mock.patch.object(web_collect.owner_send_records, "topic_records", return_value=drafts):
             out = web_collect.later_and_drafts(self.state, TOPIC)
-        self.assertEqual(out["revisit"], {"at": 1800000000, "what": "CI 跑完没有 再看一眼", "set_at": 1799999000.25, "running": False,
-                                          "round": 1, "max_round": revisits.MAX_ROUND})
+        self.assertEqual(out["revisit"], {"at": 1800000000, "what": "CI 跑完没有 再看一眼", "set_at": 1799999000.25, "running": False})
         self.assertEqual([(d["id"], d["to"], d["state"], d["preview"]) for d in out["owner_send"]],
-                         [("d1", "张三", "waiting", "周报已更新， 请看"), ("d3", "王五", "failed", "重发")])
+                         [("d1", "张三", "drafted", "周报已更新， 请看"), ("d3", "王五", "unsent", "重发")])
         self.assertEqual(out["owner_send"][0]["created_at"], 1700000001)
-
-    def test_revisit_includes_round_max_round_minutes_and_optional_progress(self):
-        pending = {"state": revisits.PENDING, "due_at": 1800000000.0, "set_at": 1799999100.0, "look": "看评测",
-                   "round": 3, "minutes": 15, "progress": {"done": 34, "total": 77, "label": "评测"}}
-        with mock.patch.object(revisits, "enabled", return_value=True), mock.patch.object(revisits, "read", return_value=pending), \
-                mock.patch.object(web_collect.revisit_rules, "ordinary", return_value=True), \
-                mock.patch.object(web_collect.owner_send, "enabled", return_value=False):
-            out = web_collect.later_and_drafts(self.state, TOPIC)
-        self.assertEqual(out["revisit"], {"at": 1800000000, "what": "看评测", "set_at": 1799999100.0, "running": False,
-                                          "round": 3, "max_round": 24, "minutes": 15,
-                                          "progress": {"done": 34, "total": 77, "label": "评测"}})
-
-    def test_revisit_with_overflow_progress_or_minutes_degrades_gracefully(self):
-        pending = {"state": revisits.PENDING, "due_at": 1800000000.0, "set_at": 1799999100.0, "look": "看训练",
-                   "round": 2, "minutes": 10 ** 309, "progress": {"done": 10 ** 309, "total": 100}}
-        with mock.patch.object(revisits, "enabled", return_value=True), mock.patch.object(revisits, "read", return_value=pending), \
-                mock.patch.object(web_collect.revisit_rules, "ordinary", return_value=True), \
-                mock.patch.object(web_collect.owner_send, "enabled", return_value=False):
-            out = web_collect.later_and_drafts(self.state, TOPIC)
-        self.assertEqual(out["revisit"], {"at": 1800000000, "what": "看训练", "set_at": 1799999100.0, "running": False,
-                                          "round": 2, "max_round": 24})
 
     def test_off_or_nothing_pending_adds_nothing(self):
         with mock.patch.object(revisits, "enabled", return_value=False), mock.patch.object(web_collect.owner_send, "enabled", return_value=False):
@@ -224,8 +266,7 @@ class LaterAndDraftsTest(WebCase):
                 mock.patch.object(web_collect.owner_send, "enabled", return_value=False):
             with mock.patch.object(web_collect.revisit_rules, "ordinary", return_value=True):
                 out = web_collect.later_and_drafts(self.state, TOPIC)
-            self.assertEqual(out["revisit"], {"at": 1800000000, "what": "看 CI", "set_at": 1799999000.0, "running": True,
-                                              "round": 1, "max_round": revisits.MAX_ROUND})
+            self.assertEqual(out["revisit"], {"at": 1800000000, "what": "看 CI", "set_at": 1799999000.0, "running": True})
             with mock.patch.object(web_collect.revisit_rules, "ordinary", return_value=False):  # A project's topic now.
                 self.assertEqual(web_collect.later_and_drafts(self.state, TOPIC), {})
 
@@ -245,7 +286,7 @@ class RevisitCancelTest(V34Case):
                                                                         now=self.set_at), **extra})
 
     def test_the_kind_is_one_the_page_may_send(self):
-        self.assertIn("revisit_cancel", web_sync.KINDS)  # The settings item's ``ops`` is this list (app/web_settings.py).
+        self.assertIn("revisit_cancel", web_sync.KINDS)  # The settings item's ``ops`` is this list (app/web/web_settings.py).
 
     def test_the_owner_cancels_the_revisit_and_the_topic_is_looked_at_again_at_once(self):
         self.arm()
@@ -285,50 +326,6 @@ class RevisitCancelTest(V34Case):
         self.assertEqual(revisits.read(self.state, TOPIC)["set_at"], self.set_at)
 
 
-class RevisitNowTest(V34Case):
-    """立即看 on the page's 定时回看 (``revisit_now``): pulls due_at forward and wakes the revisits loop."""
-
-    def setUp(self):
-        super().setUp()
-        patch = mock.patch.dict("os.environ", {revisits.SWITCH: "1"})
-        patch.start()
-        self.addCleanup(patch.stop)
-        self.set_at = 1800000000.5
-
-    def arm(self, **extra):
-        revisits.change(self.state, TOPIC, lambda data: {**revisits.armed(TOPIC, CHAT, {"minutes": 30, "look": "看 CI"}, by="job", round_=2,
-                                                                        now=self.set_at), **extra})
-
-    def test_the_kind_is_one_the_page_may_send(self):
-        self.assertIn("revisit_now", web_sync.KINDS)
-
-    def test_the_owner_triggers_now_wakes_revisits_and_touches_topic(self):
-        self.arm()
-        touched, woken = [], []
-        self.sync.collector.touch = touched.append
-        self.sync.ops.env.revisits = SimpleNamespace(wake=lambda: woken.append(True))
-        ack = self.run_op("revisit_now", "op-rn1", topic=TOPIC, set_at=self.set_at)
-        self.assertEqual((ack["state"], ack["message"]), ("done", "已安排立即回看"), ack)
-        saved = revisits.read(self.state, TOPIC)
-        self.assertLessEqual(saved["due_at"], self.set_at + 1800)
-        self.assertEqual(woken, [True])
-        self.assertIn(TOPIC, touched)
-        self.assertTrue(any("revisit triggered now from the page" in line for line in self.logs))
-
-    def test_already_fired_is_idempotent_and_stale_or_non_owner_is_refused(self):
-        self.arm(state=revisits.FIRED)
-        ack = self.run_op("revisit_now", "op-rn2", topic=TOPIC, set_at=self.set_at)
-        self.assertEqual((ack["state"], ack["message"]), ("done", "Covey 已经在回看了"), ack)
-        self.arm()
-        self.assertEqual(self.run_op("revisit_now", "op-rn3", topic=TOPIC, set_at=self.set_at - 10)["state"], "failed")
-        self.runtime.access.is_owner = lambda open_id: False
-        self.assertEqual(self.run_op("revisit_now", "op-rn4", topic=TOPIC, set_at=self.set_at)["state"], "failed")
-        self.runtime.access.is_owner = lambda open_id: open_id == "ou_owner"
-        self.assertEqual(self.run_op("revisit_now", "op-rn5", topic=TOPIC)["state"], "failed")
-        revisits.cancel(self.state, TOPIC, self.set_at)
-        self.assertEqual(self.run_op("revisit_now", "op-rn6", topic=TOPIC, set_at=self.set_at)["state"], "failed")
-
-
 class AsksPushTest(WebCase):
     def test_asks_go_on_their_own_when_they_change_and_a_refusal_is_logged_once(self):
         collector = self.sync.collector
@@ -349,8 +346,86 @@ class AsksPushTest(WebCase):
         looked = SimpleNamespace(dismissed={"t-off": {}}, asks=lambda state, chat, found, now, off, proposals: SimpleNamespace(
             counts=lambda: {"waiting": len(found.all) + (1 if proposals else 0), "stopped": len(off), "stuck": 0}))
         with mock.patch.object(web_collect.board_read, "waits", return_value=SimpleNamespace(all=[1, 2])):
-            self.assertEqual(web_collect.Collector.counted(self.state, CHAT, 0, looked), {"waiting": 3, "stopped": 1, "stuck": 0})
-        self.assertIsNone(web_collect.Collector.counted(self.state, CHAT, 0, SimpleNamespace()))
+            self.assertEqual(web_collect.Collector.asked(self.state, CHAT, 0, looked).counts(), {"waiting": 3, "stopped": 1, "stuck": 0})
+        self.assertIsNone(web_collect.Collector.asked(self.state, CHAT, 0, SimpleNamespace()))
+
+
+class AsksFollowTest(WebCase):
+    """要你处理 on the page follows a question asked and answered while its topic stays hot (2026-11-29 T978: the page said
+    1 件事要你处理 at 01:04, both questions of the last minutes answered on their cards and none pending, and drew no topic under
+    等你). The quick look read the board again only when the topics running, asking or waiting for 开始 came and went; a topic
+    whose task runs, asks and runs on once answered is among them all along, so the count stayed until the next pass."""
+
+    def pushed(self):
+        """(the 要你处理 the page has, the tone of TOPIC on the page)."""
+        asks = [each["data"] for each in self.web.items("settings") if each["key"] == web_sync.ASKS_KEY][-1]
+        topics = [each["data"] for each in self.web.items("topic") if each["key"] == TOPIC]
+        return asks["waiting"], topics[-1]["tone"] if topics else None
+
+    def open_questions(self):
+        """The topics of the questions the page has open now (its last item of each)."""
+        last = {each["key"]: each for each in self.web.items("question")}
+        return sorted(each["data"]["topic_key"] for each in last.values() if each["data"].get("state") == "open")
+
+    def runs_on(self, topic=TOPIC, job_id=8):
+        """The question answered on its card and the topic's next task running, as the Bridge leaves them a moment after."""
+        self.question(created_at=T0 - 5, topic_id=topic, status="answered")
+        write_job(self.state, f"k-next-{topic[:4]}", topic_id=topic, chat_id=CHAT, job_id=job_id, status="running", model="opus",
+                  card_message_id="om_card_next")
+
+    def test_a_question_answered_while_its_topic_runs_on_is_no_longer_counted(self):
+        self.topic(status="waiting_user", lines=(("user", "做一下"),))
+        self.question(created_at=T0 - 5)
+        self.sync.push_once(T0)
+        self.assertEqual(self.pushed(), (1, "waiting"))
+        self.runs_on()
+        self.sync.push_once(T0 + 1)
+        self.assertEqual(self.pushed(), (0, "running"))
+
+    def test_a_question_asked_while_its_topic_runs_is_counted_where_it_is_drawn(self):
+        self.topic(status="running", lines=(("user", "做一下"),))
+        self.sync.push_once(T0)
+        self.assertEqual(self.pushed(), (0, "running"))
+        write_job(self.state, f"k-{TOPIC[:4]}", status="waiting_user")
+        self.question(created_at=T0 + 1, question_message_id="")  # Its card not sent yet: no 等我 (core/board_read.py asks).
+        self.sync.push_once(T0 + 2)
+        # Neither counted nor drawn: the page lists no 等你 and no open question for it (Neon's review of e66440a1 found
+        # the topic drawn 等你 with its question open while the count said 0).
+        self.assertEqual(self.pushed(), (0, "running"))
+        self.assertEqual(self.open_questions(), [])
+        self.question(created_at=T0 + 1)  # Its card went: the same pending question, now one that asks.
+        self.sync.push_once(T0 + 3)
+        self.assertEqual(self.pushed(), (1, "waiting"))
+        self.assertEqual(self.open_questions(), [TOPIC])
+
+    def test_a_question_its_projects_lead_holds_is_neither_counted_nor_drawn(self):
+        self.topic(status="waiting_user", lines=(("user", "做一下"),))
+        self.question(created_at=T0 - 5, display_pending=True)  # Held for its project's lead (app/project/triage.py).
+        self.sync.push_once(T0)
+        self.assertEqual(self.pushed(), (0, "running"))
+        self.assertEqual(self.open_questions(), [])
+
+    def test_the_butlers_question_answered_while_the_butler_runs_on_is_no_longer_counted(self):
+        self.butler_topic(status="waiting_user")
+        self.question(created_at=T0 - 5, topic_id=BUTLER)
+        self.sync.push_once(T0)
+        self.assertEqual(self.pushed()[0], 1)
+        self.runs_on(BUTLER, job_id=4)
+        self.sync.push_once(T0 + 1)
+        self.assertEqual(self.pushed()[0], 0)
+
+    def test_the_quick_look_reads_the_board_again_at_least_every_board_seconds(self):
+        """可能卡住 comes with time, which no index the quick look reads says: the count follows within BOARD_SECONDS, not at the next
+        pass, which on the network disk can be many minutes away."""
+        self.topic(status="running", lines=(("user", "做一下"),))
+        write_job(self.state, f"k-{TOPIC[:4]}", last_activity_at=T0 - 30 * 60 + 30)
+        collector = self.sync.collector
+        collector.collect_hot(CHAT, T0)
+        self.assertEqual(collector.asks["stuck"], 0)
+        collector.collect_hot(CHAT, T0 + 40)  # Stuck since T0 + 30, nothing the indexes say changed: the board's reading is kept.
+        self.assertEqual(collector.asks["stuck"], 0)
+        collector.collect_hot(CHAT, T0 + web_collect.BOARD_SECONDS)
+        self.assertEqual(collector.asks["stuck"], 1)
 
 
 class KindsTest(V34Case):

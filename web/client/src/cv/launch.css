@@ -1,32 +1,52 @@
 /* 开新话题（v16）：颜色只用 token，选项样式沿用设置页的 st-opt / st-sel */
 .cv .lx-line{display:flex;align-items:center;gap:8px;min-width:0;padding:0 2px 8px}
 .cv .lx-switch{display:inline-flex;flex:none;border:1px solid var(--line2);border-radius:8px;overflow:hidden}
-.cv .lx-switch button{padding:3px 10px;font-size:12px;color:var(--t2);background:transparent;border:0;cursor:pointer;white-space:nowrap}
+.cv .lx-switch button{padding:4px 10px;font-size:12px;color:var(--t2);background:transparent;border:0;cursor:pointer;white-space:nowrap}
 .cv .lx-switch button.on{background:color-mix(in srgb,var(--a1) 22%,transparent);color:var(--t1);font-weight:600}
 .cv .lx-tags{display:flex;align-items:center;gap:6px;min-width:0;flex:1;overflow-x:auto;scrollbar-width:none}
 .cv .lx-tags::-webkit-scrollbar{display:none}
 .cv .lx-tag{flex:none;padding:2px 8px;border-radius:999px;border:1px solid var(--line2);background:var(--s2);color:var(--t1);font-size:12px;white-space:nowrap}
 .cv .lx-edit{display:inline-flex;align-items:center;gap:2px;flex:none;margin-left:auto;background:none;border:0;padding:2px 0 2px 4px;font-size:12px;color:var(--t3);cursor:pointer;white-space:nowrap}
-@media (hover:hover){.cv .lx-edit:hover{color:var(--a1)}}
+.cv .lx-edit:hover{color:var(--a1)}
 .cv .lx-edit svg{width:14px;height:14px}
 .cv .lx-hint{font-size:12px;line-height:1.5;color:var(--t3);padding:0 2px 6px}
 .cv .lx-hint.bad{color:var(--fail)}
-.cv .lx-panel{flex:none;margin:0 auto 6px;width:calc(100% - 40px);max-width:800px;border-radius:12px;border:1px solid var(--line2);background:var(--s1);padding:2px 14px}
+
+.cv .lx-panel{flex:none;margin:0 auto 6px;width:calc(100% - 40px);max-width:800px;border-radius:12px;border:1px solid var(--line2);background:var(--s1);padding:2px 12px}
 .cv .lx-panel.flat{width:100%;max-width:none;margin:0}
 .cv .lx-panel>.st-gr:not(.cfg):first-child>.st-cell:first-child{border-top:0}
 .cv .lx-n{color:var(--t3)}
+
+/* 新话题草稿页 */
 .cv .lx-page{flex:1;min-height:0;overflow-y:auto}
-.cv .lx-page-in{width:min(760px,calc(100% - 40px));margin:0 auto;padding:40px 0 48px}
-.cv .lx-page h1{font-size:22px;font-weight:700;color:var(--t1);text-align:center;margin:0 0 6px}
-.cv .lx-sub{color:var(--t3);font-size:13px;text-align:center;margin:0 0 22px}
+.cv .lx-page-in{width:min(760px,calc(100% - 40px));margin:0 auto;padding:28px 0 48px}
+.cv .lx-page h1{font-size:20px;font-weight:600;color:var(--t1);text-align:center;margin:0 0 6px}
+.cv .lx-scope-card{margin-bottom:12px;padding:10px 12px;border-radius:12px;border:1px solid var(--line2);background:var(--s1)}
+.cv .lx-scope-row{display:flex;align-items:center;gap:8px;min-width:0}
+.cv .lx-scope-lbl{font-size:12px;color:var(--t3);white-space:nowrap;flex:none}
+.cv .lx-scope-av{display:inline-flex;align-items:center;flex:none}
+.cv .lx-scope-sel{flex:1;min-width:0;max-width:340px;height:30px;padding:0 10px;border-radius:8px;border:1px solid var(--line2);background:var(--s2);color:var(--t1);font-size:13px;font-weight:600;cursor:pointer}
+.cv .lx-scope-sel:focus-visible{outline:2px solid var(--a1);outline-offset:1px}
+.cv .lx-scope-static{font-size:13px;font-weight:600;color:var(--t1)}
+.cv .lx-scope-hint{margin-top:6px;padding-left:32px;font-size:12px;line-height:1.5;color:var(--t3)}
+.cv .lx-scope-hint.warn{color:var(--wait)}
+/* 新话题页的输入框就是对话里的那个（Composer）：占满这一栏，编辑区起码三行高 */
 .cv .lx-newbox .composer{width:100%;max-width:none;margin:0}
-.cv .lx-newbox .composer .cp-richbox,.cv .lx-newbox .composer>textarea{min-height:76px}
+.cv .lx-newbox .composer .cp-richbox,.cv .lx-newbox .composer>textarea{min-height:84px}
 .cv .lx-newbox .mcomp{margin:0}
 .cv .lx-cfg{margin-top:12px}
+
 @media (max-width:767px){
   .cv .lx-panel{width:calc(100% - 20px);margin:0 10px 6px;max-height:52vh;overflow-y:auto}
   .cv .lx-panel.flat{width:100%;margin:0;max-height:none;overflow:visible}
   .cv .lx-line{padding:0 12px 6px}
-  .cv .lx-hint{padding:0 14px 6px}
-  .cv .lx-page-in{width:calc(100% - 24px);padding:16px 0 30px}
+  /* 小标签一行横着滑：右缘渐隐，看得出后面还有；面板展开时各项都在面板里写全了，不再重复画一排被「收起」截掉的小标签（T1156） */
+  .cv .lx-tags{-webkit-mask-image:linear-gradient(90deg,#000 calc(100% - 20px),transparent);mask-image:linear-gradient(90deg,#000 calc(100% - 20px),transparent)}
+  .cv .lx-line.open .lx-tags{visibility:hidden}
+  .cv .lx-hint{padding:0 12px 6px}
+  .cv .lx-page-in{width:calc(100% - 24px);padding:16px 0 88px}
 }
+
+/* v43：一轮的记忆链接（T985 起网页开新话题、换配置不再选仓库，原来的仓库块和换配置里折起的设备与仓库一行都去掉了） */
+.cv .afoot-list a{color:var(--t2);text-decoration:none}
+.cv .afoot-list a:hover{color:var(--a1)}

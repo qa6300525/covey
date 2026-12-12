@@ -1,0 +1,271 @@
+/* 手机上的专项页、专项一览、简报和专项记忆（手机端重构第 3 批，docs/ui.md 手机布局原语）。
+   都写在 phone 层、选择器带 .cv.m（只在手机外壳上生效，电脑一像素不变），压过旧样式表（legacy）里同一处的写法，不用再叠权重。
+   - 能点的东西给真实尺寸：高、宽至少 --hit（44px），挨着的之间至少 --hit-gap（8px）；a11y.css 里给密集按钮组撑的那圈看不见的 ::after
+     在这几页里关掉（给了真实尺寸以后它只会和隔壁叠在一起）。
+   - 分层靠留白和 1px 发丝线，不再一块卡片套一块卡片；字号、间距用 tokens.css 的刻度。
+   - 不写裸 vh、不直接读 env(safe-area-*)。
+   骨架屏电脑上也会用到（专项页按需载入对话时），放在 ui 层。 */
+
+@layer ui {
+  /* 对话还没到时的骨架：一左一右几条灰条，和对话同样的位置 */
+  .cv .pj-skel{display:flex;flex-direction:column;gap:var(--sp-4);padding:var(--sp-4);flex:none}
+  .cv .pj-skel i{display:block;border-radius:var(--r-md);background:var(--s2);animation:pj-skel 1.4s ease-in-out infinite}
+  .cv .pj-skel .pj-skel-day{width:96px;height:var(--sp-4);align-self:center;border-radius:var(--r-pill)}
+  .cv .pj-skel .pj-skel-msg{height:56px;width:72%}
+  .cv .pj-skel .pj-skel-msg.s{height:var(--sp-8);width:48%}
+  .cv .pj-skel .pj-skel-msg.out{align-self:flex-end}
+  .cv .pj-wait{flex:1}
+  /* 浮在对话区上面的那份骨架：盒子不占高度，拿掉时下面的对话不跳 */
+  .cv .pj-skelbox{position:relative;height:0;flex:none;z-index:1}
+  .cv .pj-skelbox>.pj-skel{position:absolute;left:0;right:0;top:0;background:var(--bg)}
+}
+
+@keyframes pj-skel{50%{opacity:.55}}
+
+@layer phone {
+  /* ---------- 专项页：单层页头 ---------- */
+  /* 面板页（子话题与文件、记忆）的标题后面带着专项名，淡一点 */
+  .cv.m .mtop h1 .pj-ttl-p{color:var(--t3);font-weight:var(--fw-normal)}
+  /* 「简报 / 对话」胶囊：外面 44px 见方好点，里面 28px 高的轻描边胶囊 */
+  .cv.m .pj-cap{display:inline-flex;align-items:center;justify-content:center;min-width:var(--hit);height:var(--hit);flex:none;text-decoration:none}
+  .cv.m .pj-cap-in{display:inline-flex;align-items:center;gap:var(--sp-1);height:28px;padding:0 10px;border-radius:var(--r-pill);
+    background:var(--s2);border:1px solid color-mix(in srgb,var(--line2) 60%,transparent);color:var(--t1);font-size:12px;font-weight:var(--fw-medium)}
+  .cv.m .pj-cap-in svg{width:14px;height:14px;color:var(--t2)}
+  .cv.m .mtop .pj-more{color:var(--t2)}
+  .cv.m .mtop-act:has(.pj-cap){gap:0}
+
+  /* ⋯ 打开的底部面板 */
+  .cv.m .pj-sheet .m-sheet-body{padding:0 0 var(--sp-4)}
+  .cv.m .pj-sh-head{display:flex;align-items:center;gap:var(--sp-3);padding:0 var(--sp-4) var(--sp-2)}
+  .cv.m .pj-sh-av{flex:none;display:inline-flex}
+  .cv.m .pj-sh-st{display:flex;align-items:center;flex-wrap:wrap;gap:var(--sp-2);min-width:0;font-size:var(--fs-sub);color:var(--t2)}
+  .cv.m .pj-sh-goal{margin:0 var(--sp-4) var(--sp-3);font-size:var(--fs-sub);line-height:var(--lh-sub);color:var(--t2);overflow-wrap:anywhere}
+  .cv.m .pj-sh-goal b{display:block;font-size:12px;font-weight:var(--fw-normal);color:var(--t3)}
+  .cv.m .pj-sh-list{display:flex;flex-direction:column;border-top:1px solid var(--line);padding:var(--sp-1) 0}
+  .cv.m .pj-sh-row{display:flex;align-items:center;gap:var(--sp-3);min-height:48px;width:100%;padding:0 var(--sp-4);border:0;background:none;
+    color:var(--t1);font:inherit;font-size:var(--fs-ui);text-align:left;text-decoration:none;cursor:pointer}
+  .cv.m .pj-sh-row.on{background:var(--accent-bg);color:var(--accent-t)}
+  .cv.m .pj-sh-ic{flex:none;display:inline-flex;color:var(--t3)}
+  .cv.m .pj-sh-ic svg{width:18px;height:18px}
+  .cv.m .pj-sh-row.on .pj-sh-ic{color:var(--accent-t)}
+  .cv.m .pj-sh-l{flex:1;min-width:0}
+  .cv.m .pj-sh-n{flex:none;font-size:12px;color:var(--t3)}
+  .cv.m .pj-sh-on{flex:none;font-size:12px;font-weight:var(--fw-medium)}
+  .cv.m .pj-sh-chev{flex:none;width:16px;height:16px;color:var(--t4)}
+  .cv.m .pj-sh-ctx{cursor:default}
+  .cv.m .pj-sh-ctx .sx-btn{height:var(--hit);min-width:var(--hit);padding:0 var(--sp-3);border-radius:var(--r-pill);font-size:12px}
+  .cv.m .pj-sh-ops{display:flex;flex-wrap:wrap;gap:var(--hit-gap);padding:var(--sp-3) var(--sp-4) 0;border-top:1px solid var(--line)}
+  .cv.m .pj-sh-ops .btn{height:var(--hit);min-width:72px;padding:0 var(--sp-4);font-size:var(--fs-ui)}
+  .cv.m .pj-sh-ops .rc-said{flex-basis:100%;font-size:12px}
+
+  /* 对话最上面那条简报摘要：外面 44px 高好点，里面 34px 的一条，跟着对话滚走 */
+  .cv.m .pj-strip{display:flex;align-items:center;min-height:var(--hit);margin:0 0 var(--sp-2);text-decoration:none;color:inherit}
+  .cv.m .pj-strip-in{display:flex;align-items:center;gap:var(--sp-2);width:100%;height:34px;padding:0 var(--sp-3);border-radius:var(--r-sm);
+    background:var(--s2);border:1px solid var(--line);font-size:12px;color:var(--t2)}
+  .cv.m .pj-strip-t{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+  .cv.m .pj-strip-go{flex:none;display:inline-flex;align-items:center;color:var(--accent-t);font-weight:var(--fw-medium)}
+  .cv.m .pj-strip-go svg{width:14px;height:14px}
+  .cv.m .pj-dot{flex:none;width:7px;height:7px;border-radius:50%;background:var(--t3)}
+  .cv.m .pj-dot.h-you{background:var(--wait)}
+  .cv.m .pj-dot.h-lead{background:var(--accent-t)}
+  .cv.m .pj-dot.h-run{background:var(--run)}
+  .cv.m .pj-dot.h-done{background:var(--done)}
+
+  /* 骨架顶着的时候对话区里那行「载入对话…」不再单独挂着 */
+  .cv.m .pj-body .feed-wait{display:none}
+
+  /* 没有负责人：话题列表上面说一句、两个入口 */
+  .cv.m .pj-fb{padding:var(--sp-3) var(--sp-4)}
+  .cv.m .pj-nolead{display:flex;flex-direction:column;gap:var(--sp-3);padding:var(--sp-3) 0 var(--sp-4);margin-bottom:var(--sp-2);border-bottom:1px solid var(--line)}
+  .cv.m .pj-nolead p{margin:0;font-size:var(--fs-ui);line-height:var(--lh-ui);color:var(--t2)}
+  .cv.m .pj-nolead-acts{display:flex;flex-wrap:wrap;gap:var(--hit-gap)}
+  .cv.m .pj-nolead-acts .btn{height:var(--hit);padding:0 var(--sp-4);font-size:var(--fs-ui)}
+  .cv.m .pj-fb .rps .row{min-height:48px}
+
+  /* ---------- 简报 ---------- */
+  .cv.m .bo-page{padding:0}
+  .cv.m .bo-grid{padding:var(--sp-3) var(--sp-4) calc(var(--sp-8) + var(--sa-b))}
+  .cv.m .bo-main{gap:var(--sp-4)}
+
+  .cv.m .bo-jump-res{min-height:var(--hit);padding:0 var(--sp-2);font-size:var(--fs-sub)}
+  .cv.m .bo-bg-btn{min-height:var(--hit);padding:0 var(--sp-1);font-size:var(--fs-sub)}
+
+  /* 待看提醒与正在做：按钮 44px 高、左对齐 */
+  .cv.m .bo-row{gap:var(--sp-2);padding:var(--sp-3)}
+  .cv.m .bo-row .bo-btns{width:100%;padding-left:0;gap:var(--hit-gap);margin-top:var(--sp-1)}
+  .cv.m .bo-row .btn{height:var(--hit);min-width:88px;padding:0 var(--sp-4);font-size:var(--fs-ui)}
+  .cv.m .bo-run-row{padding:var(--sp-3) 0;margin:0}
+
+  /* 进展：列表 / 脉络切换、动作行 */
+  .cv.m .bo-view{margin-left:auto;display:inline-flex;gap:var(--sp-1);padding:2px;border-radius:var(--r-sm)}
+  .cv.m .bo-view button{min-width:56px;min-height:var(--hit);height:var(--hit);padding:0 var(--sp-3);font-size:var(--fs-sub)}
+  .cv.m .bo-act{padding:var(--sp-3) 0}
+  .cv.m .bo-acts-t{display:flex;flex-wrap:wrap;gap:var(--hit-gap);margin-top:var(--sp-1)}
+  .cv.m .bo-fold{min-height:var(--hit);padding:0;display:inline-flex;align-items:center}
+  /* 无框等宽 T 号在手机上撑足 44px 触控高度 */
+  .cv.m :is(.bo-page,.bf-sheet) .bf-t{min-height:var(--hit);min-width:var(--hit);padding:0 var(--sp-2);font-size:12px}
+
+  /* 资源轨（手机单栏收在下方）：大触控目标 + 16px 输入防缩放 */
+  .cv.m .bo-search{min-height:var(--hit);padding:0 var(--sp-3)}
+  .cv.m .bo-search input{font-size:var(--fs-input);min-height:var(--hit)}
+  .cv.m .bo-search-x{width:var(--hit);height:var(--hit)}
+  .cv.m .bo-chips{gap:var(--hit-gap)}
+  .cv.m .bo-chip{min-height:var(--hit);padding:0 var(--sp-3);font-size:var(--fs-sub)}
+  .cv.m .bo-tlist.is-expanded,
+  .cv.m .bo-flist.is-expanded{max-height:none;overflow:visible}
+  .cv.m .bo-trow{min-height:48px;padding:var(--sp-2) 0;margin:0;border-top:1px solid var(--hairline);border-radius:0}
+  .cv.m .bo-trow:first-child{border-top:0}
+  .cv.m .bo-tttl{font-size:var(--fs-ui)}
+  .cv.m .bo-frow{min-height:48px;padding:var(--sp-2) 0}
+  .cv.m .bo-file-name{font-size:var(--fs-ui)}
+  .cv.m .bo-fcopy{width:var(--hit);height:var(--hit)}
+  .cv.m .bo-rmore{min-height:var(--hit);padding:0 var(--sp-2);font-size:var(--fs-sub)}
+  .cv.m .bo-rlink{min-height:48px;padding:0;margin:0;font-size:var(--fs-ui)}
+  .cv.m .bo-tl-toggle{min-height:var(--hit);padding:0 var(--sp-2);font-size:var(--fs-sub)}
+
+  /* ---------- 脉络：按状态分组的阶段列表 ---------- */
+  .cv.m .pf{display:flex;flex-direction:column}
+  .cv.m .pf-g+.pf-g{border-top:1px solid var(--line)}
+  .cv.m .pf-gh{display:flex;align-items:center;gap:var(--sp-2);width:100%;min-height:48px;padding:0;border:0;background:none;color:var(--t1);font:inherit;
+    font-size:var(--fs-ui);text-align:left;cursor:pointer}
+  .cv.m .pf-gh svg{width:16px;height:16px;color:var(--t3)}
+  .cv.m .pf-gh em{font-style:normal;color:var(--t3);font-size:var(--fs-sub)}
+  .cv.m .pf-g.st-wait .pf-gh b,.cv.m .pf-g.st-stop .pf-gh b{color:var(--wait)}
+  .cv.m .pf-g.st-run .pf-gh b{color:var(--run)}
+  .cv.m .pf-it{display:flex;align-items:center;gap:var(--sp-3);width:100%;min-height:48px;padding:var(--sp-2) 0 var(--sp-2) var(--sp-6);border:0;background:none;
+    color:inherit;font:inherit;text-align:left;cursor:pointer}
+  .cv.m .pf-ic{flex:none;display:inline-flex}
+  .cv.m .pf-tx{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+  .cv.m .pf-tx b{font-size:var(--fs-ui);font-weight:var(--fw-medium);line-height:var(--lh-ui);overflow-wrap:anywhere}
+  .cv.m .pf-tx small{font-size:12px;line-height:var(--lh-note);color:var(--t3);overflow-wrap:anywhere}
+  .cv.m .pf-chev{flex:none;width:16px;height:16px;color:var(--t4)}
+
+  /* 上下游：标准底部面板 */
+  .cv.m .bf-sheet .bf-sw{margin:0 0 var(--sp-3);font-size:var(--fs-sub);color:var(--t3)}
+  .cv.m .bf-sheet .bf-open{display:flex;align-items:center;justify-content:center;width:100%;height:var(--hit);margin-bottom:var(--sp-3);font-size:var(--fs-ui)}
+  .cv.m .bf-sheet .bf-sec{padding:var(--sp-3) 0;border-top:1px solid var(--line)}
+  .cv.m .bf-sheet .bf-sec h4{margin:0 0 var(--sp-2);font-size:12px;color:var(--t3)}
+  .cv.m .bf-sheet .bf-itn{min-height:var(--hit);width:100%;text-align:left}
+  .cv.m .bf-sheet .bf-ts{display:flex;flex-wrap:wrap;gap:var(--hit-gap)}
+
+  /* ---------- 复盘 · 时间轴和两块明细 ---------- */
+  .cv.m .bo-tl{gap:var(--sp-3);padding-top:var(--sp-3);border-top:1px solid var(--line)}
+  .cv.m .bo-tl .rt-card,.cv.m .bo-tl .rpt-pva,.cv.m .bo-tl .rpt-tok{padding:var(--sp-3) 0 0;border:0;border-radius:0;background:none;box-shadow:none}
+  .cv.m .bo-tl .rpt-sum{padding:0;border:0;background:none;box-shadow:none}
+  .cv.m .bo-tl .rpt-sum .bo-more{min-height:var(--hit)}
+  .cv.m .rpt-h{flex-wrap:wrap;gap:var(--sp-2)}
+
+  /* 时间范围：今天 / 7 天 / 全部 / 日期 */
+  .cv.m .rtl-head{flex-wrap:wrap;gap:var(--sp-2)}
+  .cv.m .rtl-range{display:flex;gap:var(--sp-1);width:100%;padding:0;border-radius:var(--r-sm);background:var(--s2)}
+  .cv.m .rtl-range button{flex:1;min-width:0;height:var(--hit);padding:0 var(--sp-2);border:0;border-radius:var(--r-sm);background:none;color:var(--t2);font-size:var(--fs-sub)}
+  .cv.m .rtl-range button.on{background:var(--s4,var(--s1));color:var(--t1);font-weight:var(--fw-semibold)}
+  .cv.m .rtl-range .rtl-day{display:inline-flex;align-items:center;justify-content:center;gap:2px}
+  .cv.m .rtl-range .rtl-day svg{width:14px;height:14px}
+  .cv.m .rtl-days .m-sheet-body{padding:0 0 var(--sp-3)}
+  .cv.m .rtl-dayrow{display:flex;align-items:center;justify-content:space-between;gap:var(--sp-3);width:100%;min-height:48px;padding:0 var(--sp-4);border:0;
+    border-top:1px solid var(--line);background:none;color:var(--t1);font:inherit;font-size:var(--fs-ui);text-align:left}
+  .cv.m .rtl-dayrow small{font-size:12px;color:var(--t3)}
+  .cv.m .rtl-dayrow.on{background:var(--accent-bg);color:var(--accent-t)}
+
+  /* 一行 44px：名字那格点了进话题，右边整条轨道点了弹小卡 */
+  .cv.m .rtl-body{position:relative;--nmw:64px;--smw:0px}
+  .cv.m .rtl-row{height:var(--hit)}
+  .cv.m .rtl-row.lead{height:var(--hit)}
+  .cv.m .rtl-nm{align-self:stretch;align-items:center;min-height:var(--hit)}
+  .cv.m .rtl-tr[role=button]{align-self:stretch;cursor:pointer}
+  .cv.m .rtl-tr .rtl-bar,.cv.m .rtl-tr .rtl-wait,.cv.m .rtl-tr .rtl-tick{pointer-events:none}
+  .cv.m .rtl-due{transform:translateX(-50%)}
+  /* 做完那一行：勾按时刻聚在一起，几个同一刻做完的写 ×N；勾整个在轨道里（位置夹在两头 7px 以内） */
+  .cv.m .rtl-donerow .rtl-grp{display:flex;align-items:center;min-width:0;padding:0;font-size:12px;color:var(--t3)}
+  .cv.m .rtl-donerow .rtl-ok{top:50%;margin:0;transform:translate(-50%,-50%);pointer-events:none}
+  .cv.m .rtl-donerow .rtl-ok.n{display:inline-flex;align-items:center;gap:1px;width:auto;padding:0 4px 0 2px;border-radius:7px;transform:translate(-7px,-50%)}
+  .cv.m .rtl-donerow .rtl-ok.n.r{transform:translate(calc(7px - 100%),-50%)}
+  .cv.m .rtl-donerow .rtl-ok b{font-size:11px;line-height:14px;font-weight:var(--fw-semibold)}
+  /* 点一行弹的小卡：贴在那一行下面，通栏 */
+  .cv.m .rtl-tip{position:absolute;left:0;right:0;z-index:var(--z-sticky);padding:var(--sp-2) var(--sp-3);border-radius:var(--r-sm);background:var(--s3);
+    border:1px solid var(--line2);box-shadow:0 8px 24px -8px rgba(0,0,0,.35);font-size:var(--fs-sub);line-height:var(--lh-sub);color:var(--t1);overflow-wrap:anywhere}
+  .cv.m .rtl-folds{gap:0;margin-top:var(--sp-2);padding-top:var(--sp-1)}
+  .cv.m .rtl-fold{min-height:48px;height:auto;align-items:center;padding:0 var(--sp-1);font-size:var(--fs-sub)}
+
+  /* 明细标题行右边的两颗切换 */
+  .cv.m .rpt-sw{display:inline-flex;gap:var(--sp-1);margin-left:auto;padding:0;border-radius:var(--r-sm);background:var(--s2)}
+  .cv.m .rpt-sw button{height:var(--hit);padding:0 var(--sp-3);border:0;border-radius:var(--r-sm);background:none;color:var(--t2);font-size:var(--fs-sub)}
+  .cv.m .rpt-sw button.on{background:var(--s4,var(--s1));color:var(--t1);font-weight:var(--fw-semibold)}
+
+  /* token 账本：一个话题两行，名字整行、条通栏 */
+  .cv.m .rpt-ls{display:flex;flex-direction:column}
+  .cv.m .rpt-li{border-top:1px solid var(--line)}
+  .cv.m .rpt-lh{display:flex;flex-direction:column;gap:6px;width:100%;min-height:48px;padding:var(--sp-2) 0;border:0;background:none;color:inherit;font:inherit;
+    text-align:left;cursor:pointer}
+  .cv.m .rpt-l1{display:flex;align-items:baseline;gap:var(--sp-2);min-width:0}
+  .cv.m .rpt-l1 .dot{flex:none;width:7px;height:7px;border-radius:50%;align-self:center}
+  .cv.m .rpt-l1 .tt{flex:1;min-width:0;font-size:var(--fs-ui);line-height:var(--lh-ui);overflow-wrap:anywhere}
+  .cv.m .rpt-l1 .v{flex:none;font-size:var(--fs-sub)}
+  .cv.m .rpt-l2{display:flex;align-items:center;gap:var(--sp-3)}
+  .cv.m .rpt-l2 .rpt-bar{flex:1;height:6px;border-radius:3px;background:var(--s2);overflow:hidden}
+  .cv.m .rpt-l2 .rpt-bar i{display:block;height:100%;border-radius:3px}
+  .cv.m .rpt-l2 .m{flex:none;display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--t3)}
+  .cv.m .rpt-lsub{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px var(--sp-3);padding:6px 0 6px var(--sp-4);font-size:12px;color:var(--t3)}
+  .cv.m .rpt-lsub span:nth-child(2){grid-row:2}
+  .cv.m .rpt-lsub .mono{grid-row:1 / span 2;align-self:center;color:var(--t2)}
+  .cv.m .rpt-lmore{width:100%;border:0;border-top:1px solid var(--line);background:none;color:var(--accent-t);font:inherit;font-size:var(--fs-sub);cursor:pointer}
+
+  /* 预计 vs 实际用时：通纸无框可点击行，标题最多两行，对比条通栏，触控热区 48px */
+  .cv.m .bo-tl .pva-row{min-height:48px;padding:var(--sp-2) 0;margin:0;border-radius:0;align-items:stretch}
+  .cv.m .bo-tl .pva-r1{align-items:flex-start}
+  .cv.m .bo-tl .pva-ttl{white-space:normal;overflow-wrap:anywhere;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .cv.m .bo-tl .pva-r2{flex-wrap:wrap;gap:var(--sp-1) var(--sp-2)}
+  .cv.m .bo-tl .pva-tr{flex:1 1 100%}
+  .cv.m .bo-tl .pva-never-row{min-height:48px;padding:var(--sp-2) 0;margin:0;border-radius:0}
+  .cv.m .bo-tl .pva-folds{gap:0;margin-top:var(--sp-2);padding-top:var(--sp-1)}
+
+  /* 这几页里的按钮、T 号、折叠行已经给了真实尺寸：a11y.css 撑的那圈看不见的框关掉，免得和隔壁叠在一起 */
+  .cv.m :is(.bo-page,.pj-sheet,.bf-sheet,.rtl-days,.a-prmob,.pm-scroll,.pl-page,.pj-fb) :is(.btn,.bf-t,.rtl-nm,.bo-jump-res,.bo-bg-btn,.bo-chip,.bo-fcopy,.bo-rmore,.bo-tl-toggle,.bo-fold,.bo-more,.chip,.fold,.rn-name,.sx-btn,.pj-av-btn)::after{content:none}
+
+  /* ---------- 子话题与文件 ---------- */
+  .cv.m .a-prmob{padding-bottom:calc(var(--sp-8) + var(--sa-b))}
+  .cv.m .a-prmob .a-pgoal{margin:var(--sp-3) var(--sp-4) 0;padding:var(--sp-3) 0 0;border-radius:0;background:none;box-shadow:none}
+  .cv.m .a-rtopics .a-trow{display:flex;align-items:center;gap:var(--sp-2);min-height:48px;padding:var(--sp-1) 0;border-top:1px solid var(--line);color:inherit;text-decoration:none}
+  .cv.m .a-rtopics .a-trow .dot{flex:none;width:7px;height:7px;border-radius:50%;background:var(--c,var(--t3))}
+  .cv.m .a-rtopics .tx{flex:1;min-width:0;display:flex;flex-direction:column;gap:2px}
+  .cv.m .a-rtopics .tx b{font-size:var(--fs-ui);font-weight:var(--fw-medium);line-height:var(--lh-ui);overflow-wrap:anywhere}
+  .cv.m .a-rtopics .tx small{font-size:12px;color:var(--t3);overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+  .cv.m .a-rtopics .st{flex:none;font-size:12px;color:var(--c,var(--t3))}
+  .cv.m .a-prmob :is(.a-rfold,.a-mrow,.fi,.a-fcopy,.a-mwrong,.ml-row,.a-rnowmore){min-height:var(--hit)}
+
+  /* ---------- 专项一览 ---------- */
+  .cv.m .pl-seg button{min-height:var(--hit);min-width:var(--hit);padding:0 var(--sp-2);font-size:var(--fs-xs)}
+  .cv.m .pl-add{width:var(--hit);height:var(--hit)}
+  .cv.m .pb-ocm{display:flex;flex-direction:column}
+  .cv.m .pb-ocm .pb-orow{display:flex;align-items:center;gap:var(--sp-2);min-height:var(--hit);padding:0;color:inherit;text-decoration:none}
+  .cv.m .pb-ocm .pb-otx{flex:1;min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;font-size:var(--fs-sub)}
+  .cv.m .pb-ocm .pb-omore{align-self:flex-start;min-height:var(--hit);padding:0;border:0;background:none;color:var(--accent-t);font:inherit;font-size:var(--fs-sub);cursor:pointer}
+  .cv.m .pb-ocm .pb-ocf{display:flex;align-items:center;min-height:var(--hit);color:var(--t3);text-decoration:none}
+  .cv.m .pl-page :is(.pl-more-btn,.pl-foot-btn,.pl-oldh,.pl-old-solo-btn,.pl-orow){min-height:var(--hit)}
+
+  /* ---------- 专项记忆 ---------- */
+  .cv.m .pm :is(.mc-search,.mc-btn,.mcv-sh,.mcv-add,.mcv-mini,.pm-dt,.mc-more,.btn){min-height:var(--hit)}
+  .cv.m .pm .mc-search input{min-height:var(--hit)}
+  .cv.m .pm-pend{display:flex;flex-direction:column;margin:var(--sp-2) 0 var(--sp-4);border-top:1px solid var(--line)}
+  .cv.m .pm-pend h3{display:flex;flex-direction:column;gap:2px;margin:var(--sp-3) 0 var(--sp-1);font-size:var(--fs-ui);font-weight:var(--fw-semibold);color:var(--t1)}
+  .cv.m .pm-pend h3 small{font-size:12px;font-weight:var(--fw-normal);color:var(--t3)}
+  .cv.m .pm-prow{display:flex;flex-direction:column;gap:var(--sp-1);padding:var(--sp-3) 0;border-bottom:1px solid var(--line)}
+  .cv.m .pm-prow p{margin:0;font-size:var(--fs-ui);line-height:var(--lh-ui);color:var(--t1);overflow-wrap:anywhere}
+  .cv.m .pm-prow small{font-size:12px;color:var(--t3);overflow-wrap:anywhere}
+  .cv.m .pm-pacts{display:flex;flex-wrap:wrap;gap:var(--hit-gap);margin-top:var(--sp-1)}
+  .cv.m .pm-pacts .btn{height:var(--hit);min-width:88px;padding:0 var(--sp-4);font-size:var(--fs-ui)}
+
+  /* 托管态无底栏的专项简报滚动区：不常驻底边空带，仅在列表末尾叠出右下水印占高，关水印后立即回收 */
+  .cv.m.notabs.has-plat-badge .bo-grid{padding-bottom:calc(var(--sp-8) + max(var(--sa-b),var(--wm-inset,var(--wm-clear-y))))}
+}
+
+@layer state {
+  .cv.m.kb-open .bo-grid{padding-bottom:var(--sp-8)}
+}
+
+@media (prefers-reduced-motion:reduce){
+  @layer ui {
+    .cv .pj-skel i{animation:none}
+  }
+}

@@ -1,14 +1,14 @@
 """Read-only peer-node query tools for the primary node's butler and project leads (docs/web.md): peer_nodes,
 peer_topics, peer_topic_read and peer_search. Enabled only when COVEY_WEB=1 with a primary-node web.json; reuses
-app/web_push_client.py Client with a short timeout, runs outside record locks, and never writes to peers.
+app/web/web_push_client.py Client with a short timeout, runs outside record locks, and never writes to peers.
 """
 from __future__ import annotations
 
 import re
 from urllib.parse import quote, urlencode
 
-from covey.app.butler_env import arg_text, reply
-from covey.app.web_push_client import Client, WebError
+from covey.app.butler.butler_env import arg_text, reply
+from covey.app.web.web_push_client import Client, WebError
 from covey.core import web_sync
 
 PEER_TIMEOUT = 8  # Short timeout (5-10s) so peer lookups never block the main loop.

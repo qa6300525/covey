@@ -8,8 +8,8 @@ the original card in place.
 from __future__ import annotations
 
 import json
-import re
 import shlex
+import re
 import tempfile
 import time
 import unittest
@@ -22,7 +22,7 @@ from support.cards import figures_line, md_text, walk_dicts, panel_title, split_
 from support.fake_lark import FakeCardKit
 from support.world import QuestionFixture, build_claude_app
 
-from covey.app.recovery_cards import recovery_card
+from covey.app.turns.recovery_cards import recovery_card
 from covey.backends.codex.appserver import dispatch_structured_event
 from covey.backends.codex.events import CodexEventAdapter, apply_agent_event
 from covey.cards.streaming import task_details_text
@@ -130,7 +130,7 @@ class TraceTest(unittest.TestCase):
         self.assertEqual(panel['element_id'], 'process_panel')
         nested = next(e for e in panel['elements'] if e['tag']=='collapsible_panel')
         self.assertIn('检查配置', str(nested))
-        self.assertIn('执行中', nested['header']['title']['content'])
+        self.assertIn('在做', nested['header']['title']['content'])
         self.assertIn('cat config.json', str(panel))
         self.assertIn('子任务 · 检查配置', str(panel))
         self.assertIn('等待子任务', str(panel))
@@ -364,7 +364,7 @@ class NestedLifecycleTest(unittest.TestCase):
         trace.accept("agent_state", closed)
         text = str(trace_panel(trace, True))
         self.assertIn("核对配置 · 已关闭", text)
-        self.assertNotIn("执行中", text)
+        self.assertNotIn("· 在做", text)
         self.assertEqual(trace.children["a"].steps["ls"]["status"], "unconfirmed")
         self.assertFalse(trace.accept("agent_state", {**closed, "status": "running"}))  # Late, not a new run.
         self.assertEqual(trace.agents["a"]["status"], "shutdown")
@@ -430,7 +430,7 @@ class AgentStateTest(unittest.TestCase):
         adapter.child("turn/completed", {"threadId": "a", "turn": {"status": "completed"}}, 102)
         self.assertIn("/root/a · 做完", str(trace_panel(trace, True)))
         adapter.agents({**collab, "tool": "resumeAgent", "agentsStates": {"a": {"status": "running"}}}, 105)
-        self.assertIn("/root/a · 执行中", str(trace_panel(trace, True)))
+        self.assertIn("/root/a · 在做", str(trace_panel(trace, True)))
         self.assertEqual(trace.steps["agent-a"]["started"], 105)
         adapter.child("turn/completed", {"threadId": "a", "turn": {"status": "completed"}}, 107)
         self.assertIn("/root/a · 做完 · 2.0 秒", str(trace_panel(trace, True)))
@@ -489,7 +489,7 @@ class StoppedStepsTest(unittest.TestCase):
         trace = self.trace()
         trace.finish(stopped=True)
         text = str(trace_panel(trace, False))
-        for shown in ("⏹ ", "**执行命令** <font color='grey'>· 已停止", "核对配置 · 已停止"):
+        for shown in ("■ ", "**执行命令** <font color='grey'>· 已停止", "核对配置 · 已停止"):
             self.assertIn(shown, text)
         self.assertNotIn("未确认", text)
         self.assertEqual(trace.steps["sleep"]["status"], "unconfirmed")  # The stored status earlier releases draw.
@@ -504,7 +504,7 @@ class StoppedStepsTest(unittest.TestCase):
 
     def test_a_stopped_card_s_last_operations_say_stopped(self):
         trace = self.trace(public=True)
-        self.assertIn("**执行命令** <font color='grey'>· 执行中", str(trace_panel(trace, True)))
+        self.assertIn("**执行命令** <font color='grey'>· 在做", str(trace_panel(trace, True)))
         trace.finish(stopped=True)
         text = str(trace_panel(trace, False))
         self.assertNotIn("最后几项操作", text)
@@ -526,7 +526,7 @@ class StoppedStepsTest(unittest.TestCase):
                 trace.accept("trace_finished", {})
             snapshot = json.loads(json.dumps(trace.snapshot()))
             for text in (str(trace_panel(trace, False)), str(trace_panel(ToolTrace.restore(snapshot), False))):
-                self.assertNotIn("执行中", text)
+                self.assertNotIn("· 在做", text)
                 for name in ("搜索文件", "tail log", "查日志"):  # Each drawn.
                     self.assertIn(name, text)
                 self.assertIn(shown, text)
@@ -544,23 +544,23 @@ class StoppedStepsTest(unittest.TestCase):
             restored = finish_record_trace(ToolTrace.restore(snapshot), {"status": status, "elapsed_seconds": 5})
             self.assertIn(shown, str(trace_panel(restored, False)))
 
-    def test_a_continued_task_s_trace_is_finished_when_paged(self):
-        # continued (a waiting_user task its answer went on from) has no later status: like waiting_user,
-        # its pages never show a step still 执行中.
-        from covey.app.interaction import Interaction
-        record, shown = {"job_id": 7, "status": "continued", "elapsed_seconds": 5}, Mock()
-        app = SimpleNamespace(harness=SimpleNamespace(topic_record=lambda *a: record),
-                              cards=SimpleNamespace(update_record_panel=shown), runtime=SimpleNamespace(log=Mock()))
+    def test_a_page_control_of_an_older_card_says_the_card_is_stale(self):
+        # A task card sent before one page (dd3ee63, 2026-11-04) has page controls: 旧卡统一回已失效, nothing redrawn.
+        from covey.app.card_actions import StaleCard
+        from covey.app.clicks.interaction import Interaction
+        app = SimpleNamespace(cards=SimpleNamespace(update_record_panel=Mock()), harness=SimpleNamespace(topic_record=Mock()))
         ctx = SimpleNamespace(state_dir=Path("unused"), topic_id="topic")
-        with patch("covey.app.interaction.load_trace", return_value=self.trace().snapshot()):
-            Interaction.show_trace_page(app, ctx, "chat", "mid", {}, {"job_id": 7})
-        text = str(shown.call_args.args[5])
-        self.assertIn("执行命令** <font color='grey'>· 结束状态未确认", text)
-        self.assertNotIn("执行中", text)
+        for raw in ({"kind": "bridge_trace", "topic_id": "topic", "job_id": 7, "verb": "latest"},
+                    {"kind": "bridge_trace", "topic_id": "topic", "job_id": 7, "verb": "jump", "page_count": 3}):
+            with self.assertRaises(StaleCard):
+                Interaction.interaction_action(app, ctx, {"chat_id": "chat", "message_id": "mid", "input_value": "9",
+                                                          "action_value": raw})
+        app.cards.update_record_panel.assert_not_called()
+        app.harness.topic_record.assert_not_called()
 
     def test_a_turn_closed_by_a_stop_finishes_its_trace_stopped(self):
         # Codex and dsh send trace_finished as the turn closes, before the worker has the outcome.
-        from covey.app.interaction import Interaction
+        from covey.app.clicks.interaction import Interaction
         from support import make_job
         for cancelled in (True, False):
             job = make_job(tool_trace=self.trace())
@@ -714,8 +714,8 @@ class OperationGroupsTest(unittest.TestCase):
         recent = elements[3]["content"]
         self.assertEqual([recent.count(f"echo b{n}") for n in range(5)], [1] * 5)
         self.assertNotIn("最近操作", str(elements))
-        self.assertIn("<font color='blue'>●</font> **执行命令** <font color='grey'>· 执行中 · ", recent)
-        self.assertRegex(recent, r"\*\*执行命令\*\* <font color='grey'>· 执行中 · (\d\d-\d\d )?\d\d:\d\d:\d\d 开始</font>")
+        self.assertIn("<font color='blue'>●</font> **执行命令** <font color='grey'>· 在做 · ", recent)
+        self.assertRegex(recent, r"\*\*执行命令\*\* <font color='grey'>· 在做 · (\d\d-\d\d )?\d\d:\d\d:\d\d 开始</font>")
         self.assertNotIn("→", recent)  # One time a row: its end, or a running one's start (2026-11-04).
 
     def test_a_checkpoint_write_shows_no_command_and_a_run_of_eight_is_not_folded(self):
@@ -823,7 +823,7 @@ class OperationGroupsTest(unittest.TestCase):
         self.assertEqual(details["elements"][0]["content"], "<font color='grey'>2 步</font>")  # No token line.
         text = json.dumps(details, ensure_ascii=False)
         self.assertIn("<font color='green'>✓</font> **执行命令** <font color='grey'>· 1.2 秒 · ", text)
-        self.assertIn("<font color='blue'>●</font> **执行命令** <font color='grey'>· 执行中 · ", text)
+        self.assertIn("<font color='blue'>●</font> **执行命令** <font color='grey'>· 在做 · ", text)
         self.assertIn("<font color='grey'>wc -l a.py</font>", text)
         self.assertNotIn("最近操作", text)  # The newest operations are at the end where they ran (2026-11-04 15:07).
         trace.accept("tool", {"id": "ls2", "name": "bash", "status": "done", "detail": "ls", "started_at": 1003, "ended_at": 1004})
@@ -1018,7 +1018,7 @@ class IncrementalTests(unittest.TestCase):
         live = split_panel(trace_panel(t, True))
         details = live["columns"][0]["elements"][0]
         self.assertEqual((details["element_id"], details["expanded"]), ("trace_details", False))
-        opened = TraceView(t.snapshot()).panel_model(True, opened=True)  # An old card's page redraw: drawn open.
+        opened = TraceView(t.snapshot()).panel_model(True, opened=True)  # Drawn open, as the owner opened it.
         self.assertTrue(opened.expanded)
         t.note("extra", "new event")
         later = split_panel(trace_panel(t, True))
@@ -1061,7 +1061,8 @@ class IncrementalTests(unittest.TestCase):
 
 
 class TracePaginationTest(unittest.TestCase):
-    """A page picked on a card sent with page controls (before 2026-11-04) redraws the one page."""
+    """The one page of a process record: on a recovery card, from its traces/ file, gzipped or not. A page picked on a card
+    sent with page controls (before 2026-11-04) says the card is stale (旧卡统一回已失效) and redraws nothing."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -1078,20 +1079,27 @@ class TracePaginationTest(unittest.TestCase):
         self.event = dict(message_id='original', chat_id='chat', event_id='click',
                           action_value=dict(kind='bridge_trace', topic_id='topic', job_id=5, page=1))
 
-    def test_first_click_only_updates_process_element_on_original_card(self):
-        with FakeCardKit({}) as lark:
-            self.assertTrue(self.app.interaction.interaction_action(self.ctx, self.event))
+    def test_a_page_picked_on_an_older_card_says_it_is_stale_and_writes_nothing(self):
+        from covey.app.card_actions import StaleCard
+        for extra in ({}, {'verb': 'jump', 'page_count': 10}):
+            self.event['action_value'].update(extra)
+            with FakeCardKit({}) as lark, self.assertRaises(StaleCard):
+                self.app.interaction.interaction_action(self.ctx, self.event)
+            self.assertEqual(lark.calls, [])
         self.app.messenger.publish_card.assert_not_called()
-        self.assertEqual((lark.last.method, lark.last.path), ('PUT', '/open-apis/cardkit/v1/cards/card/elements/process_panel'))
-        element = json.loads(lark.last.data['element'])
-        self.assertFalse([e for e in walk_dicts(element) if e.get('tag') == 'select_static'])
-        self.assertIn('trace_older', json.dumps(element))
-        self.assertIn('执行过程', next(e for e in walk_dicts(element) if e.get('element_id')=='trace_details')['header']['title']['content'])
-        self.assertNotIn('trace_part_', json.dumps(element))
 
-    def test_a_picked_page_is_kept_as_the_newest_and_a_recovery_card_draws_the_one_page(self):
-        with FakeCardKit({}):
-            self.app.interaction.interaction_action(self.ctx, self.event)
+    def test_the_app_says_a_stale_card_s_line_alone_under_the_card(self):
+        # app/app.py card_action_failed: 已失效 alone (app/card_actions.py tell_stale), not "查看执行过程没办成：…".
+        from covey.app.card_actions import STALE_TEXT, StaleCard
+        self.app.messenger.send_message = Mock(return_value=True)
+        self.app.messenger.reply = Mock()
+        self.app.card_action_failed(self.ctx, self.event, self.event['action_value'], '查看执行过程', StaleCard())
+        call, = self.app.messenger.send_message.call_args_list
+        self.assertEqual((call.args[2], call.kwargs['reply_to_message_id']), (STALE_TEXT, 'original'))
+        self.assertEqual(call.args[3], self.app.voice.key('stale-card', 'click'))
+        self.app.messenger.reply.assert_not_called()
+
+    def test_a_recovery_card_draws_the_one_page(self):
         record = {**self.record, 'trace_page': 1, 'topic_id': 'topic', 'status': 'interrupted'}
         card = recovery_card(record)
         panel = next(e for e in card['body']['elements'] if e.get('element_id') == 'process_panel')
@@ -1104,9 +1112,6 @@ class TracePaginationTest(unittest.TestCase):
         card = recovery_card(self.record, state_dir=self.ctx.state_dir)
         self.assertIn('进展全文', json.dumps(card, ensure_ascii=False))
         self.assertFalse([e for e in walk_dicts(card) if e.get('tag') == 'select_static'])
-        with FakeCardKit({}) as lark:
-            self.app.interaction.interaction_action(self.ctx, self.event)
-        self.assertIn('进展全文', lark.last.data['element'])
 
     def test_a_process_file_gzipped_by_maintenance_still_draws_and_rebuilds(self):
         snapshot = self.record.pop('trace_snapshot')
@@ -1117,13 +1122,10 @@ class TracePaginationTest(unittest.TestCase):
         self.assertGreater(compress_trace(self.ctx.state_dir, 'job', older_than=time.time() + 1, finished=lambda: True), 0)
         self.assertEqual(sorted(p.name for p in plain.parent.iterdir()), ['job.jsonl.gz'])  # No temporary left.
         self.assertEqual(load_trace(self.ctx.state_dir, self.record), original)
-        # The retry card and a paging click on the old card read it (task_controls, interaction).
+        # The retry card reads it (task_controls).
         self.record.update(topic_id='topic', status='interrupted')
         card = recovery_card(self.record, state_dir=self.ctx.state_dir)
         self.assertIn('进展全文', json.dumps(card, ensure_ascii=False))
-        with FakeCardKit({}) as lark:
-            self.app.interaction.interaction_action(self.ctx, self.event)
-        self.assertIn('进展全文', lark.last.data['element'])
         # A later save in this process starts a new plain file with the whole snapshot, read first.
         trace = ToolTrace.restore(original)
         trace.note('later', 'after the gzip')
@@ -1144,40 +1146,6 @@ class TracePaginationTest(unittest.TestCase):
         self.assertEqual(compress_trace(self.ctx.state_dir, 'job', older_than=time.time() + 1, finished=append_meanwhile), 0)
         self.assertEqual(sorted(p.name for p in plain.parent.iterdir()), ['job.jsonl'])
 
-    def test_existing_browse_reply_is_updated_in_place(self):
-        folder = self.ctx.state_dir/'browse-cards';folder.mkdir()
-        (folder/'browse.json').write_text(json.dumps(dict(topic_id='topic', chat_id='chat', card_id='browse-card', sequence=1)))
-        self.event['message_id']='browse'
-        with FakeCardKit({}) as lark:
-            self.app.interaction.interaction_action(self.ctx,self.event)
-        self.assertIn('/browse-card/elements/process_panel',lark.last.path)
-        self.app.messenger.publish_card.assert_not_called()
-
-    def test_update_failure_never_falls_back_to_new_reply(self):
-        with FakeCardKit(None):
-            with self.assertRaisesRegex(ValueError,'翻页更新失败'):
-                self.app.interaction.interaction_action(self.ctx,self.event)
-        self.app.messenger.publish_card.assert_not_called()
-
-    def test_jump_uses_selected_page_and_does_not_leak_jump_into_buttons(self):
-        self.event['action_value'].update(verb='jump', page_count=10)
-        self.event['option'] = '3'
-        with FakeCardKit({}) as lark:
-            self.app.interaction.interaction_action(self.ctx, self.event)
-        panel = json.loads(lark.last.data['element'])
-        for e in walk_dicts(panel):
-            if e.get('tag') == 'button':
-                self.assertNotIn('verb', e['behaviors'][0]['value'])
-        self.assertFalse([e for e in walk_dicts(panel) if e.get('tag') == 'select_static'])
-
-    def test_a_stale_page_picker_draws_the_current_panel_and_starts_no_job(self):
-        self.event['action_value'].update(verb='jump', page_count=10)
-        self.event['form_value'] = {'trace_page': 'invalid'}
-        with FakeCardKit({}) as lark:
-            self.app.interaction.interaction_action(self.ctx, self.event)
-        self.assertIn('进展全文', lark.last.data['element'])
-        self.app.messenger.publish_card.assert_not_called()
-
     def test_event_consumer_preserves_selected_option(self):
         fields = [field.strip() for field in CARD_ACTION_EVENT_JQ.strip('{}').split(',')]
         self.assertIn('option', fields)
@@ -1188,8 +1156,9 @@ class TracePaginationTest(unittest.TestCase):
         job = SimpleNamespace(job_id=5, topic_id='topic', chat_id='chat', progress=progress,
                               backend_control=SimpleNamespace(pause_for_question='pending'))
         self.app.runtime.jobs.by_id[5] = job
+        panel = {'tag': 'markdown', 'element_id': 'process_panel', 'content': '执行过程'}
         with FakeCardKit({}) as lark:
-            self.app.interaction.interaction_action(self.ctx,self.event)
+            self.app.cards.update_record_panel(self.ctx, 'chat', 'click', self.event, self.record, panel)
         self.assertEqual(progress.sequence,lark.last.data['sequence'])
 
     def test_a_running_card_draws_the_one_page(self):
@@ -1207,15 +1176,6 @@ class TracePaginationTest(unittest.TestCase):
         first = drawn()
         self.assertFalse([e for e in walk_dicts(first) if e.get('tag') == 'select_static'])
         self.assertEqual(drawn(), first)
-
-    def test_latest_selection_keeps_following_latest_for_live_writer(self):
-        progress = SimpleNamespace(card_id='card', sequence=10)
-        job = SimpleNamespace(job_id=5, topic_id='topic', chat_id='chat', progress=progress)
-        self.app.runtime.jobs.by_id[5] = job
-        self.event['action_value'].update(verb='latest')
-        with FakeCardKit({}) as lark:
-            self.app.interaction.interaction_action(self.ctx,self.event)
-        self.assertNotIn('select_static', lark.last.data['element'])
 
     def test_normal_long_trace_is_continuous_without_navigation_or_duplicate_metrics(self):
         trace=ToolTrace()
@@ -1347,3 +1307,103 @@ class StageNotesTest(unittest.TestCase):
         self.assertEqual(with_stage_notes(" 只有回答 ", []), "只有回答")
         self.assertTrue(with_stage_notes("", notes).startswith(STAGE_HEADING))
         self.assertEqual(stage_notes(None), [])
+
+
+class StageNotesFoldTest(unittest.TestCase):
+    def test_the_stage_reports_under_a_reply_are_a_closed_fold(self):
+        from covey.cards.review import reply_shown
+        from covey.core.trace import with_stage_notes
+
+        shown = reply_shown(with_stage_notes("最终回答", [(None, "x" * 300), (None, "y" * 400)]), "relay_reply")
+        self.assertEqual([part["tag"] for part in shown], ["markdown", "collapsible_panel"])
+        self.assertEqual(shown[0]["content"], "最终回答")
+        self.assertFalse(shown[1]["expanded"])
+        self.assertIn("这一轮中途的汇报", shown[1]["header"]["title"]["content"])
+        self.assertEqual(len(reply_shown("没有汇报的回答")), 1)
+
+
+class FoldCloseTest(unittest.TestCase):
+    """这一轮中途的汇报 on a relay closes on a click on its text (app/clicks/fold_close.py), the owner 2026-11-25."""
+
+    def relay(self):
+        from covey.cards.relay_card import relay_card
+        from covey.core.trace import with_stage_notes
+
+        built, _ = relay_card("T5", "done", text=with_stage_notes("答", [(None, "x" * 300)]))
+        return built
+
+    def test_the_relay_s_fold_text_is_a_button_and_a_question_copy_s_is_not(self):
+        from covey.app import kept_cards
+        from covey.app.clicks import fold_close
+        from covey.cards.review import reply_shown
+        from covey.core.trace import with_stage_notes
+
+        built = self.relay()
+        self.assertTrue(kept_cards.has_fold(built))
+        panel = fold_close._folds(built)[0]
+        self.assertEqual((panel["element_id"], panel["expanded"]), ("relay_reply_s0", False))
+        self.assertIn("点正文收起", panel["header"]["title"]["content"])
+        plain = reply_shown(with_stage_notes("答", [(None, "x" * 300)]), "mirror_output")  # A question's copy.
+        self.assertNotIn("interactive_container", str(plain))
+        self.assertEqual(plain[1]["element_id"], "mirror_output_stages")
+        self.assertFalse(kept_cards.has_fold({"body": {"elements": plain}}))
+
+    def test_each_close_takes_a_new_id_of_at_most_20_characters_and_a_second_click_closes_past_both(self):
+        from covey.app.clicks import fold_close
+
+        built = self.relay()
+        once = fold_close.closed(built, "relay_reply_s0")
+        panel = fold_close._folds(once)[0]
+        self.assertEqual((panel["element_id"], panel["expanded"]), ("relay_reply_s1", False))
+        self.assertEqual(panel["elements"][0]["behaviors"][0]["value"]["fold"], "relay_reply_s1")
+        self.assertEqual(fold_close._folds(built)[0]["element_id"], "relay_reply_s0")  # Its input untouched.
+        # The same click twice (the card changed in between): past both numbers, never one the client has seen.
+        self.assertEqual(fold_close._folds(fold_close.closed(once, "relay_reply_s0"))[0]["element_id"], "relay_reply_s2")
+        self.assertEqual(fold_close._folds(fold_close.closed(built, "relay_reply_s7"))[0]["element_id"], "relay_reply_s8")
+        self.assertIsNone(fold_close.closed(built, "other_s0"))
+        self.assertIsNone(fold_close.closed(built, "relay_reply_stages"))
+        self.assertIsNone(fold_close.closed(built, "relay_reply_s" + "9" * 7))  # Past CardKit's 20 characters.
+        self.assertLessEqual(len("relay_reply_s" + "9" * 6 + "1"), 20)
+
+    def test_a_click_writes_the_card_again_closed_from_the_copy_its_artifacts_are_kept_in(self):
+        import tempfile
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from covey.app import kept_cards
+        from covey.app.clicks import fold_close
+        from covey.app.turns import answer_cards
+
+        built = self.relay()
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            messenger = mock.Mock()
+            messenger.patch_card.return_value = True
+            feature = fold_close.FoldClose(SimpleNamespace(log=lambda *_: None), messenger)
+            ctx = SimpleNamespace(state_dir=state, profile="p")
+            raw = {"kind": "bridge_fold_close", "fold": "relay_reply_s0"}
+            self.assertIsNone(feature.claim(ctx, {}, {"kind": "other"}, True))
+            self.assertEqual(feature.claim(ctx, {"message_id": "om_1"}, raw, False), "owner_only")
+            with mock.patch("covey.app.clicks.fold_close.after_ack", lambda call: call()):
+                self.assertEqual(feature.claim(ctx, {"message_id": "om_1"}, raw, True), "fold_close")  # Not kept.
+                messenger.patch_card.assert_not_called()
+                kept_cards.remember(state, "om_0", {"body": {"elements": []}}, "job-1")  # No such fold: not kept.
+                self.assertFalse(fold_close.path_of(state, "om_0").exists())
+                # Kept as sent, and again by app/turns/answer_cards.py with its 产物 since written: that copy is the one closed.
+                kept_cards.remember(state, "om_1", built, "job-1")
+                newer = {**built, "marker": "产物 uploaded"}
+                answer_cards.register(state, "job-1", "relay", "om_1", newer, "done")
+                feature.claim(ctx, {"message_id": "om_1"}, raw, True)
+            sent = messenger.patch_card.call_args.args[2]
+            self.assertEqual(sent["marker"], "产物 uploaded")
+            self.assertEqual(fold_close._folds(sent)[0]["element_id"], "relay_reply_s1")
+            self.assertEqual(fold_close._folds(answer_cards.kept_card(state, "job-1", "om_1"))[0]["element_id"], "relay_reply_s1")
+            from covey.core.state import read_object
+
+            self.assertEqual(fold_close._folds(read_object(fold_close.path_of(state, "om_1"))["card"])[0]["element_id"],
+                             "relay_reply_s1")
+            # Feishu refused: nothing kept changes, so the next click closes from the same card.
+            messenger.patch_card.return_value = False
+            with mock.patch("covey.app.clicks.fold_close.after_ack", lambda call: call()):
+                feature.claim(ctx, {"message_id": "om_1"}, {**raw, "fold": "relay_reply_s1"}, True)
+            self.assertEqual(fold_close._folds(answer_cards.kept_card(state, "job-1", "om_1"))[0]["element_id"], "relay_reply_s1")

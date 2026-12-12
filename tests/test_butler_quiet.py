@@ -13,10 +13,12 @@ from unittest import mock
 
 from support import make_job
 from support.butler import CHAT, BUTLER, ButlerCase
-from covey.app import answer_cards, auto_retry, butler_reactions, butler_reply
-from covey.app.cards import Cards
-from covey.app.question_display import QuestionDisplay, standalone_card
-from covey.app.turn_delivery import TurnDelivery
+from covey.app import butler_reactions
+from covey.app.turns import answer_cards, auto_retry
+from covey.app.butler import butler_reply
+from covey.app.clicks.cards import Cards
+from covey.app.questions.question_display import QuestionDisplay, standalone_card
+from covey.app.turns.turn_delivery import TurnDelivery
 from covey.core import butler, placement
 from covey.core.jobs import find_job_record, job_key, upsert_job_record
 from covey.core.deliveries import delivery_path, save_delivery
@@ -125,7 +127,7 @@ class DeliverCase(Case):
         with mock.patch.object(TurnDelivery, "texts", return_value=(reply, reply, False)), \
                 mock.patch.object(TurnDelivery, "ask_block", return_value=ASK), \
                 mock.patch.object(TurnDelivery, "answer_tail", return_value=([], False, None)), \
-                mock.patch("covey.app.turn_delivery.close_streaming_reply_async"):
+                mock.patch("covey.app.turns.turn_delivery.close_streaming_reply_async"):
             delivery.deliver(None)
             butler_reply.react_end(delivery)
         return delivery
@@ -242,15 +244,17 @@ class DeliverTest(DeliverCase):
 
     def test_hand_off_sentences_alone(self):
         for text in ("好的，放到 **T444**「查日志」里做。", "接着在 T432 里做", "已交给 T12 处理了",
-                     "放到 T1「甲」里做，接着在 T2 里做。"):
+                     "放到 T1「甲」里做，接着在 T2 里做。", "已转给 T432，结果出来会发给你。",
+                     "这件事开了个新话题 T88 来查。", "好，让 T432 接着跟进。"):
             self.assertTrue(butler_reply.only_handoff(text), text)
-        for text in ("服务状态：三台都正常。放到 T1「看板」里做", "两种做法都行。", "接着在 T2 里做，另外日志里没有报错"):
+        for text in ("服务状态：三台都正常。放到 T1「看板」里做", "两种做法都行。", "接着在 T2 里做，另外日志里没有报错",
+                     "已转给 T12，顺便问下要不要一起部署？", "已转给 T12。\n另外我查了下没有报错。"):
             self.assertFalse(butler_reply.only_handoff(text), text)
 
     def test_an_answer_that_could_not_be_sent_says_so_at_the_top_level_with_its_button(self):
         upsert_job_record(self.state, job_key("om_1", 7), job_id=7, message_id="om_1", chat_id=CHAT, topic_id=BUTLER)
         send = mock.Mock(side_effect=[False, True])
-        with mock.patch("covey.app.quiet_delivery.retry_label", return_value="重新投递结果"):
+        with mock.patch("covey.app.butler.quiet_delivery.retry_label", return_value="重新投递结果"):
             self.deliver_failing(send)
         self.assertEqual(len(send.call_args_list), 2)
         notice = send.call_args_list[1]
@@ -304,7 +308,7 @@ class DeliverTest(DeliverCase):
         self.assertEqual(top[0].args[2], reply)
         notice = top[1].args[2]
         self.assertEqual(notice, "这一轮没做完。回答已经单独发在聊天区，这里不重复。")
-        self.assertEqual(top[1].kwargs["card"]["config"]["summary"]["content"], "⚠️ 没做完：回答已经单独发在聊天区，这里不重复")
+        self.assertEqual(top[1].kwargs["card"]["config"]["summary"]["content"], "没做完：回答已经单独发在聊天区，这里不重复")
         self.assertNotIn("A 比 B", json.dumps(top[1].kwargs["card"], ensure_ascii=False))
         self.assertEqual(top[1].kwargs["card"]["body"]["elements"][0], ASK)
 
@@ -325,7 +329,7 @@ class DeliverTest(DeliverCase):
         self.assertEqual(call.args[0].reply_to_message_id, "")
         self.assertEqual(call.args[2], REFUSAL.splitlines()[0])
         self.assertEqual(call.kwargs["card"]["body"]["elements"][0], ASK)
-        self.assertTrue(call.kwargs["card"]["config"]["summary"]["content"].startswith("❌ 被拒："))  # Not ⏹.
+        self.assertTrue(call.kwargs["card"]["config"]["summary"]["content"].startswith("被拒："))  # Not 已停止.
         self.assertNotIn("#7", call.kwargs["card"]["config"]["summary"]["content"])
         self.assertEqual(self.emojis(), [butler_reactions.FAILED])
 
@@ -333,7 +337,7 @@ class DeliverTest(DeliverCase):
         self.deliver(self.job(), status="failed", reply="", verified=False)
         call = self.send_text.call_args
         self.assertEqual(call.args[2], "这一轮没做完。")
-        self.assertEqual(call.kwargs["card"]["config"]["summary"]["content"], "⚠️ 没做完")
+        self.assertEqual(call.kwargs["card"]["config"]["summary"]["content"], "没做完")
 
     def test_its_own_question_card_at_the_top_level_has_no_task_number(self):
         from covey.cards.question_cards import question_card
@@ -353,8 +357,19 @@ class DeliverTest(DeliverCase):
         self.assertEqual(self.emojis(), [butler_reactions.FAILED])
 
     def test_a_stop_with_no_card_says_nothing_and_takes_on_it_off(self):
-        self.deliver(self.job(), status="cancelled", reply="已停止", verified=False)
+        job = self.job()
+        job.cancel_requested_by = "word"  # The stop word got its reply where it was said.
+        self.deliver(job, status="cancelled", reply="已停止", verified=False)
         self.send_text.assert_not_called()
+        self.assertEqual(self.emojis(), [""])
+
+    def test_a_stop_from_elsewhere_with_no_card_says_it_stopped_at_the_top_level(self):
+        # F-B3: stopped from the web page or the 看板, its OnIt goes and nothing else would say it stopped.
+        job = self.job()
+        job.cancel_requested_by = "web"
+        self.deliver(job, status="cancelled", reply="已停止", verified=False)
+        self.send_text.assert_called_once()
+        self.assertIn("这一轮停下了", self.send_text.call_args.args[2])
         self.assertEqual(self.emojis(), [""])
 
     def supplement(self, mid="om_2", text="再看一下昨天的"):
@@ -467,8 +482,7 @@ class SubmissionTest(Case):
         sub.runtime = mock.Mock()
         sub.harness = SimpleNamespace(name="claude")
         sub.controls = mock.Mock()
-        sub.controls.prepare_waiting_answer.return_value = {"set_aside": None, "previous": None, "record_meta": {}}
-        sub.controls.confirm_waiting_answer.return_value = None
+        sub.controls.acknowledge_waiting_answer.return_value = None
         sub.record_job_state = mock.Mock()
         sub.voice = mock.Mock()
         return sub
@@ -507,7 +521,7 @@ class SubmissionTest(Case):
 
     def test_a_held_cards_facts_reach_its_answer_cards_input_in_the_task_runner(self):
         # ACCEPT-322 problem 1: the answer card of a turn answered with no card read 工作区 "—".
-        from covey.app.runner_spawn import dump_job, load_job
+        from covey.app.turns.runner_spawn import dump_job, load_job
         sub = self.submission()
         cards = Cards.__new__(Cards)
         cards.streaming, cards.topics, cards.runtime = True, None, mock.Mock()
@@ -527,6 +541,113 @@ class SubmissionTest(Case):
         self.assertEqual(answer_cards.inputs(bare, cards.harness)[-1], "—")
         self.assertEqual(answer_cards.inputs(bare, cards.harness, ctx=self.ctx)[-1], "ws")
 
+    def test_deferred_card_uses_cached_model_label_without_scanning_all_catalogs(self):
+        write_json(self.state / "launch-models" / "claude.json", {
+            "updated_at": time.time(),
+            "models": {"claude-opus-5-5": {"display_name": "Claude Opus 5.5"}},
+        })
+        sub = self.submission()
+        cards = Cards.__new__(Cards)
+        cards.streaming, cards.topics, cards.runtime = True, mock.Mock(), mock.Mock()
+        cards.harness = SimpleNamespace(backend=object(), spec=SimpleNamespace(name="claude", title="Claude Code"))
+        cards.create_streaming_reply = mock.Mock()
+        sub.cards = cards
+        job = self.job(model="claude-opus-5-5")
+        with mock.patch("covey.app.launch_models.available_models",
+                        side_effect=AssertionError("deferred card must not synchronously scan all catalogs")):
+            self.publish(sub, job)
+        self.assertEqual(job.model_label, "Claude Code · Opus 5.5")
+        self.assertEqual(job.workspace_label, "ws")
+        self.assertIn("Opus 5.5", job.input_parts)
+
+    def test_early_onit_fires_before_slow_state_write_without_blocking_or_duplicating(self):
+        import threading
+        from support.world import UnifiedCase
+
+        class _BridgeProbe(UnifiedCase):
+            def runTest(self):
+                pass
+
+        probe = _BridgeProbe()
+        probe.setUp()
+        self.addCleanup(probe.tearDown)
+        butler_reactions.HELD.clear()
+        getattr(butler_reactions, "EARLY", {}).clear()
+        getattr(butler_reactions, "_INFLIGHT", {}).clear()
+
+        # 1. Slow record_job_state must not delay OnIt, and publish_submission must not send a second OnIt.
+        entered_write = threading.Event()
+        release_write = threading.Event()
+        reacted = threading.Event()
+        react_calls = []
+
+        def on_react(profile, message, emoji):
+            react_calls.append((message, emoji))
+            if message == "om_early_1" and emoji == butler_reactions.ON_IT:
+                reacted.set()
+            return "r-early"
+
+        probe.app.messenger.react.side_effect = on_react
+        butler_app = probe.app.apps[probe.app.butler.harness_app(probe.ctx.state_dir)[0]]
+        real_record = butler_app.submission.record_job_state
+
+        def slow_record(*args, **kwargs):
+            entered_write.set()
+            release_write.wait(timeout=3.0)
+            return real_record(*args, **kwargs)
+
+        butler_app.submission.record_job_state = slow_record
+        worker = threading.Thread(target=probe.receive, args=("om_early_1", "帮我看一下状态"), daemon=True)
+        worker.start()
+        try:
+            self.assertTrue(entered_write.wait(timeout=2.0))
+            self.assertTrue(reacted.wait(timeout=2.0), "OnIt should fire asynchronously before state_write finishes")
+        finally:
+            release_write.set()
+            worker.join(timeout=3.0)
+        wait_inflight = getattr(butler_reactions, "wait_inflight", lambda *_a, **_kw: None)
+        wait_inflight("om_early_1")
+        self.assertEqual([c for c in react_calls if c[0] == "om_early_1"], [("om_early_1", butler_reactions.ON_IT)])
+
+        # 2. Slow Feishu react API must not block enqueueing the job.
+        for queued in list(probe.app.runtime.jobs.by_id.values()):
+            probe.app.runtime.unregister_reply_job(queued)
+        while not probe.app.runtime.jobs.queue.empty():
+            probe.app.runtime.jobs.queue.get_nowait()
+        butler_app.submission.record_job_state = real_record
+        react_started = threading.Event()
+        release_react = threading.Event()
+
+        def slow_react(profile, message, emoji):
+            if message == "om_early_2" and emoji == butler_reactions.ON_IT:
+                react_started.set()
+                release_react.wait(timeout=3.0)
+            react_calls.append((message, emoji))
+            return "r-slow"
+
+        probe.app.messenger.react.side_effect = slow_react
+        try:
+            probe.receive("om_early_2", "帮我查一下今天线上服务的运行日志情况")
+            self.assertTrue(react_started.wait(timeout=2.0))
+            self.assertFalse(release_react.is_set())
+            self.assertTrue(any(j.message_id == "om_early_2" for j in probe.app.runtime.jobs.by_id.values()))
+        finally:
+            release_react.set()
+            wait_inflight("om_early_2")
+
+        # 3. Ignored (non-owner / duplicate) and refused (model config error) messages must never get OnIt.
+        for queued in list(probe.app.runtime.jobs.by_id.values()):
+            probe.app.runtime.unregister_reply_job(queued)
+        while not probe.app.runtime.jobs.queue.empty():
+            probe.app.runtime.jobs.queue.get_nowait()
+        react_calls.clear()
+        probe.app.messenger.react.side_effect = lambda p, m, e: react_calls.append((m, e)) or "r"
+        probe.app.handle_event({"chat_id": "chat", "sender_id": "stranger", "message_id": "om_stranger", "content": "hi"}, probe.ctx)
+        probe.receive("om_early_1", "重复消息")
+        with mock.patch.object(butler_app.models, "prepare_submission_context", side_effect=ValueError("bad model")):
+            probe.receive("om_refused_1", "被模型配置拒收的消息")
+        self.assertEqual(react_calls, [])
+
 
 class AskLinkTest(Case):
     def fetch(self, message_id, profile):
@@ -541,7 +662,7 @@ class AskLinkTest(Case):
 
     def test_a_topic_turn_of_any_kind_links_its_topic(self):
         # The owner, 2026-11-10 16:55: 都能跳转到话题上 (a hand-on to a topic there linked the chat place before).
-        from covey.app.relay_targets import ask_for
+        from covey.app.butler.relay_targets import ask_for
         with mock.patch.object(answer_cards, "asked", return_value=ASK) as asked:
             for kind in ("send", "steer", "start", "follow"):
                 ask_for(self.state, self.job(), {"kind": kind, "main_key": "", "topic_id": "t444"}, at="om_card")
@@ -590,7 +711,7 @@ if __name__ == "__main__":
 
 class RedeliveryTest(Case):
     def test_the_butlers_saved_answer_goes_again_to_the_chat_a_topics_to_its_thread(self):
-        from covey.app.redelivery import delivery_context
+        from covey.app.turns.redelivery import delivery_context
         saved = SimpleNamespace(reply_to_message_id="om_1")
         record = {"message_id": "om_1", "topic_id": BUTLER, "chat_id": CHAT}
         self.assertEqual(delivery_context(self.ctx, record, saved).reply_to_message_id, "")
@@ -600,7 +721,7 @@ class RedeliveryTest(Case):
         self.assertEqual(delivery_context(self.ctx, record, saved).reply_to_message_id, "")
 
     def test_a_saved_answer_of_a_turn_with_no_card_goes_again_without_its_task_number(self):
-        from covey.app.task_controls import TaskControls
+        from covey.app.clicks.task_controls import TaskControls
         record = {"key": job_key("om_1", 7), "job_id": 7, "message_id": "om_1", "topic_id": BUTLER, "chat_id": CHAT,
                   "execution_status": "done"}
         controls = TaskControls.__new__(TaskControls)
@@ -614,11 +735,11 @@ class RedeliveryTest(Case):
         def redeliver(record):
             authorized = mock.MagicMock()
             authorized.return_value.__enter__.return_value = (reply, outcome, record)
-            with mock.patch("covey.app.redelivery.authorized_delivery", authorized), \
-                    mock.patch("covey.app.redelivery.display_saved_reply", return_value="5"), \
-                    mock.patch("covey.app.redelivery.saved_delivery_kind", return_value="text"), \
-                    mock.patch("covey.app.redelivery.upsert_job_record"), \
-                    mock.patch("covey.app.redelivery.needs_question", return_value=False):
+            with mock.patch("covey.app.turns.redelivery.authorized_delivery", authorized), \
+                    mock.patch("covey.app.turns.redelivery.display_saved_reply", return_value="5"), \
+                    mock.patch("covey.app.turns.redelivery.saved_delivery_kind", return_value="text"), \
+                    mock.patch("covey.app.turns.redelivery.upsert_job_record"), \
+                    mock.patch("covey.app.turns.redelivery.needs_question", return_value=False):
                 controls.redeliver_verified_result(self.ctx, CHAT, record)
             return controls.messenger.reply.call_args.kwargs["card"]["config"]["summary"]["content"]
 
@@ -626,9 +747,9 @@ class RedeliveryTest(Case):
         self.assertEqual(redeliver({**record, "card_message_id": "om_card"}), "#7 有结果 · 5")
 
     def test_a_paused_question_goes_again_where_its_first_send_put_it(self):
-        # B1 (2026-11-10): as app/turn_delivery.py TurnDelivery._question_apart puts it: at the top level only when the quiet
+        # B1 (2026-11-10): as app/turns/turn_delivery.py TurnDelivery._question_apart puts it: at the top level only when the quiet
         # turn sent no card, else where it replies (the owner's message's thread), no longer the top level always.
-        from covey.app.task_controls import TaskControls
+        from covey.app.clicks.task_controls import TaskControls
         controls = TaskControls.__new__(TaskControls)
         controls.harness = SimpleNamespace(spec=SimpleNamespace(name="claude", idempotency_prefix="p", native_default_model=True))
         controls.messenger, controls.voice, controls.artifacts = mock.Mock(), mock.Mock(), mock.Mock()
@@ -642,9 +763,9 @@ class RedeliveryTest(Case):
         def where(record):
             current = mock.MagicMock()
             current.return_value.__enter__.return_value = record
-            with mock.patch("covey.app.redelivery.paused_question_delivery", current), \
-                    mock.patch("covey.app.redelivery.upsert_job_record"), \
-                    mock.patch("covey.app.redelivery.record_attempt"):
+            with mock.patch("covey.app.turns.redelivery.paused_question_delivery", current), \
+                    mock.patch("covey.app.turns.redelivery.upsert_job_record"), \
+                    mock.patch("covey.app.turns.redelivery.record_attempt"):
                 self.assertIn("已重新投递", controls.redeliver_paused_question(self.ctx, CHAT, record))
             return controls.messenger.reply.call_args.args[0].reply_to_message_id
 
@@ -653,11 +774,11 @@ class RedeliveryTest(Case):
 
 
 class RetryAndRecoveryTest(Case):
-    """A quiet turn retried or resumed (app/task_controls.py requeue) or interrupted with no card
+    """A quiet turn retried or resumed (app/clicks/task_controls.py requeue) or interrupted with no card
     (show_recovery_card) opens no thread either, and its reactions stay on the owner's message."""
 
     def controls(self):
-        from covey.app.task_controls import TaskControls
+        from covey.app.clicks.task_controls import TaskControls
         controls = TaskControls.__new__(TaskControls)
         controls.harness = SimpleNamespace(name="claude", spec=SimpleNamespace(name="claude", native_default_model=True))
         controls.voice = SimpleNamespace(key=lambda *parts: "-".join(map(str, parts)))
@@ -681,20 +802,14 @@ class RetryAndRecoveryTest(Case):
     def requeue(self, record):
         controls = self.controls()
         self.ctx.reply_to_message_id = "om_1"
-        with mock.patch("covey.app.task_controls.strict_recorded_model_settings", return_value=("m", "")), \
-                mock.patch("covey.app.task_controls.recovery_card", return_value={"body": {"elements": []}}):
+        with mock.patch("covey.app.clicks.task_controls.strict_recorded_model_settings", return_value=("m", "")), \
+                mock.patch("covey.app.clicks.task_controls.recovery_card", return_value={"body": {"elements": []}}):
             controls.requeue(self.ctx, CHAT, "auto-retry-7-1", record, automatic=1)
         job = controls.runtime.enqueue_reply_job.call_args.args[0]
         return controls, job
 
-    def test_automatic_requeue_requires_a_recognized_kind(self):
-        controls = self.controls()
-        result = controls.requeue(self.ctx, CHAT, 'auto-retry-7-1', self.record(), automatic=1)
-        self.assertIn('重试记录缺少有效类型', result)
-        controls.runtime.enqueue_reply_job.assert_not_called()
-
     def test_a_retry_holds_its_card_and_reacts_on_the_owners_message(self):
-        controls, job = self.requeue(self.record(auto_retry_kind='rate_limited'))
+        controls, job = self.requeue(self.record())
         controls.cards.create_streaming_reply.assert_not_called()
         self.assertIsNone(job.progress)
         self.assertTrue(job.card_deferred)
@@ -709,15 +824,15 @@ class RetryAndRecoveryTest(Case):
         self.assertEqual(controls.messenger.react.call_args.args[1:], ("om_1", butler_reactions.DONE))
 
     def test_a_retry_of_a_turn_with_a_card_gets_one_at_once(self):
-        controls, job = self.requeue(self.record(card_message_id="om_card", auto_retry_kind='rate_limited'))
+        controls, job = self.requeue(self.record(card_message_id="om_card"))
         controls.cards.create_streaming_reply.assert_called_once()
         self.assertFalse(job.card_deferred)
 
     def show(self, record):
         controls = self.controls()
-        with mock.patch("covey.app.task_controls.recovery_card",
+        with mock.patch("covey.app.clicks.task_controls.recovery_card",
                         side_effect=lambda record, **kw: {"body": {"elements": [{"tag": "markdown"}]}}), \
-                mock.patch("covey.app.answer_cards.asked", return_value=ASK):
+                mock.patch("covey.app.turns.answer_cards.asked", return_value=ASK):
             self.assertTrue(controls.show_recovery_card(self.ctx, record))
         return controls
 
@@ -766,138 +881,3 @@ class ResultFileTest(Case):
         call = self.send("om_1")
         self.assertEqual(call.args[2], "/open-apis/im/v1/messages/om_1/reply")
         self.assertNotIn("receive_id", call.args[3])
-
-
-class ActionableFeishuQuietTest(DeliverCase):
-    """COVEY_FEISHU_QUIET=1: only actionable items notify Feishu; Web chats, Lead wakes, handoffs, topic cards, and retry-pending failures stay silent."""
-
-    def test_web_butler_lead_and_topic_done_turns_stay_silent_while_feishu_om_replies(self):
-        from covey.core import projects
-
-        lead_topic = projects.lead_topic_id(CHAT, "proj0001")
-        write_json(self.state / "topics" / lead_topic / "topic.json", {"project": {"id": "proj0001", "role": "lead"}})
-        normal_topic = "a" * 32
-        with mock.patch.dict(os.environ, {placement.FEISHU_QUIET_ENV: "1", "COVEY_PROJECTS": "1"}):
-            # Web Butler chat -> silent in Feishu, saved in history
-            d1 = self.deliver(self.job(topic=BUTLER, message="web-op1"), reply="网页管家回复")
-            self.assertTrue(d1.silent)
-            self.send_text.assert_not_called()
-
-            # Web Lead chat -> silent in Feishu
-            d2 = self.deliver(self.job(topic=lead_topic, message="web-op2"), reply="网页负责人回复")
-            self.assertTrue(d2.silent)
-            self.send_text.assert_not_called()
-
-            # Lead auto-wake stage report -> silent in Feishu even if project_loop.silent were False
-            with mock.patch("covey.app.project_loop.silent", return_value=False):
-                d3 = self.deliver(self.job(topic=lead_topic, message="lead-proj0001-12"), reply="阶段进展汇报")
-            self.assertTrue(d3.silent)
-            self.send_text.assert_not_called()
-
-            # Background dispatched topic done -> silent in Feishu
-            d4 = self.deliver(self.job(topic=normal_topic, message="main-tok1"), reply="话题已完成")
-            self.assertTrue(d4.silent)
-            self.send_text.assert_not_called()
-
-            # Direct Feishu message (om_...) to Butler -> DOES reply in Feishu!
-            d5 = self.deliver(self.job(topic=BUTLER, message="om_user1"), reply="飞书直接回复")
-            self.assertFalse(d5.silent)
-            self.send_text.assert_called_once()
-
-    def test_retry_pending_failures_are_silent_until_retries_exhausted(self):
-        planned = auto_retry.Planned(time.time() + 10, 1, "server_fault")
-        normal_topic = "b" * 32
-        with mock.patch.dict(os.environ, {placement.FEISHU_QUIET_ENV: "1"}):
-            # Transient failure with automatic retry scheduled -> silent in Feishu, retry preserved
-            d_retry = self.deliver(
-                self.job(topic=normal_topic, message="web-op3"),
-                status="failed",
-                reply="connection reset",
-                verified=False,
-                retry=planned,
-            )
-            self.assertTrue(d_retry.silent)
-            self.assertEqual(d_retry.retry, planned)
-            self.send_text.assert_not_called()
-
-            # Terminal failure with retry=None -> notifies Feishu!
-            d_stop = self.deliver(
-                self.job(topic=normal_topic, message="web-op4"),
-                status="failed",
-                reply="重试耗尽彻底停住",
-                verified=False,
-                retry=None,
-            )
-            self.assertFalse(d_stop.silent)
-            self.send_text.assert_called_once()
-
-    def test_waiting_user_question_still_notifies_feishu_at_top_level(self):
-        normal_topic = "c" * 32
-        ctx_quiet_root = self.ctx.__class__(**{**vars(self.ctx), "topic_id": normal_topic, "reply_to_message_id": "quiet-topic-tok9"})
-        with mock.patch.dict(os.environ, {placement.FEISHU_QUIET_ENV: "1"}):
-            job = self.job(topic=normal_topic, message="web-op5", reply_to_message_id="quiet-topic-tok9")
-            self.ctx = ctx_quiet_root
-            questions = mock.Mock()
-            questions.deliver_checkpoint_questions.return_value = True
-            delivered = SimpleNamespace(text="需要确认环境", fingerprint="fq1")
-            turn = SimpleNamespace(
-                status="waiting_user",
-                status_message="",
-                final_text="需要确认环境",
-                verified_delivery=delivered,
-                verified_outcome=SimpleNamespace(status="completed", notice=lambda: "", error_code=""),
-                outcome=None,
-                allow_resume=True,
-            )
-            send_text = mock.Mock(return_value=True)
-            delivery = TurnDelivery(
-                job, ctx_quiet_root, turn, prefix="p", cards=self.cards(), runtime=mock.Mock(),
-                artifacts=mock.Mock(), questions=questions, steering=mock.Mock(),
-                record_job_state=mock.Mock(), send_text=send_text,
-            )
-            with mock.patch.object(TurnDelivery, "texts", return_value=("需要确认环境", "需要确认环境", False)), \
-                    mock.patch.object(TurnDelivery, "ask_block", return_value=ASK), \
-                    mock.patch.object(TurnDelivery, "answer_tail", return_value=([], False, None)):
-                delivery.deliver(None)
-            self.assertFalse(delivery.silent)
-            send_text.assert_called_once()
-            # Pre-question body fell back cleanly to top-level chat (reply_to_message_id="") instead of synthetic quiet-topic-tok9
-            self.assertEqual(send_text.call_args.args[0].reply_to_message_id, "")
-            questions.deliver_checkpoint_questions.assert_called_once()
-
-    def test_send_root_hand_line_and_project_cards_respect_feishu_quiet(self):
-        from covey.app import butler_topics, project_cards
-
-        env = SimpleNamespace(
-            state_dir=self.state,
-            profile="p",
-            messenger=mock.Mock(),
-            voice=SimpleNamespace(key=lambda tag, k: f"{tag}-{k}"),
-            runtime=SimpleNamespace(log=mock.Mock()),
-            topics=SimpleNamespace(apps={}),
-        )
-        path = self.root / "opened.json"
-        rec_direct = {"why": "网页开的", "plan": {"start": True}}
-        rec_worktree = {"why": "需要选worktree", "plan": {"start": False}}
-        env.messenger.create_and_send_card.return_value = ("cid1", "om_root1")
-
-        with mock.patch.dict(os.environ, {placement.FEISHU_QUIET_ENV: "1", "COVEY_PROJECTS": "1"}):
-            # Direct start topic -> synthetic local root, 0 Feishu cards
-            self.assertTrue(butler_topics.send_root(env, path, rec_direct, CHAT, "测试话题", ("Claude",), "tok1"))
-            self.assertEqual(rec_direct["root_message_id"], "quiet-topic-tok1")
-            env.messenger.create_and_send_card.assert_not_called()
-
-            # Worktree topic waiting for launch card click -> still sends Feishu root card so user can click Start
-            self.assertTrue(butler_topics.send_root(env, path, rec_worktree, CHAT, "Worktree话题", ("Claude",), "tok2"))
-            self.assertEqual(rec_worktree["root_message_id"], "om_root1")
-            env.messenger.create_and_send_card.assert_called_once()
-
-            # Handoff line -> silent
-            env.messenger.reply.reset_mock()
-            butler_topics.hand_line(env, self.ctx, CHAT, SimpleNamespace(job_key="om_1"), {}, "next", SimpleNamespace(lead="", said=""), "继续", [], "tok3")
-            env.messenger.reply.assert_not_called()
-
-            # Routine project card creation -> silent, while pause_ask still sends
-            env.messenger.create_and_send_card.reset_mock()
-            self.assertEqual(project_cards.created(env, {"id": "p1", "chat_id": CHAT}), "")
-            env.messenger.create_and_send_card.assert_not_called()

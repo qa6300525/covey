@@ -539,6 +539,13 @@ class CheckpointTest(ShimCase):
     def cp_records(self, task):
         return [r for r in self.journal(task) if r["k"] == "cp"]
 
+    @staticmethod
+    def put(path, data):
+        """Write the checkpoint whole (a poll between write_bytes' truncation and its write reads a short file)."""
+        partial = path.with_name(path.name + ".partial")
+        partial.write_bytes(data)
+        os.replace(partial, path)
+
     def test_a_changed_checkpoint_becomes_a_cp_record_and_the_seed_does_not(self):
         cp = self.home / "cp" / "checkpoint.json"
         self.device.spawn("t1", self.harness("--checkpoint", str(cp)), files=[{"path": str(cp), "text": "seed"}],
@@ -568,13 +575,13 @@ class CheckpointTest(ShimCase):
     def test_a_checkpoint_over_the_limit_is_only_marked_and_binary_goes_through_b64(self):
         cp = self.home / "checkpoint.json"
         self.device.spawn("t1", self.harness(), checkpoint={"path": str(cp), "poll": 0.2})
-        cp.write_bytes(b"\xff\xfe binary")
+        self.put(cp, b"\xff\xfe binary")
         record = self.wait_until(lambda: self.cp_records("t1"), what="the binary cp")[0]
         self.assertEqual(base64.b64decode(record["b64"]), b"\xff\xfe binary")
-        cp.write_bytes(b"x" * (1 << 20))
+        self.put(cp, b"x" * (1 << 20))
         records = self.wait_until(lambda: len(self.cp_records("t1")) >= 2 and self.cp_records("t1"), what="1 MiB")
         self.assertEqual(len(records[1]["d"]), 1 << 20, "exactly the limit is still carried")
-        cp.write_bytes(b"x" * ((1 << 20) + 1))
+        self.put(cp, b"x" * ((1 << 20) + 1))
         records = self.wait_until(lambda: len(self.cp_records("t1")) >= 3 and self.cp_records("t1"), what="over")
         self.assertTrue(records[2]["over"])
         self.assertNotIn("d", records[2])
@@ -836,6 +843,96 @@ class ExecTest(ShimCase):
         self.assertTrue(self.run_exec("true", retry=True).ok, "retry is the hub's flag: accepted, nothing more")
 
 
+class MarkTest(ShimCase):
+    """An ``exec`` with a ``mark`` (core/device_access.py G7): its group kept under ~/.covey/marks while it runs, and
+    ``reap`` with the mark stops what is left of it once the hub's connection went away."""
+
+    MARK = "tabcdef12-0123456789"
+
+    def marks(self):
+        return self.home / ".covey" / "marks" / self.device.hub / self.MARK
+
+    def start(self, *argv):
+        """An exec with the mark whose client (the hub's ssh) is then killed: the shim process, as ssh drops it."""
+        line = json.dumps({"cmd": "exec", "id": "x", "hub": self.device.hub, "mark": self.MARK, "argv": list(argv),
+                           "timeout": 120}).encode() + b"\n"
+        process = subprocess.Popen(self.device.argv("exec"), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, env=self.device.env, start_new_session=True)
+        process.stdin.write(line)
+        process.stdin.flush()
+        self.addCleanup(lambda: process.poll() is None and process.kill())
+        records = self.wait_until(lambda: list(self.marks().glob("*.json")), what="the mark's record")
+        return process, json.loads(records[0].read_text())
+
+    def test_a_marked_exec_keeps_its_group_while_it_runs_and_says_its_mark(self):
+        reply = self.device.call("exec", hub=self.device.hub, mark=self.MARK,
+                                 argv=[PY, "-c", "import os; print(os.environ['COVEY_DEVICE_MARK'])"])
+        self.assertEqual(reply["out"].strip(), "%s/%s" % (self.device.hub, self.MARK))
+        self.assertFalse(self.marks().exists(), "the record and the mark's folder go once its last command ended")
+        self.assertFalse(self.marks().parent.exists(), "and the hub's, with nothing else in it")
+
+    def test_a_mark_with_a_command_still_running_keeps_its_folder_when_another_ends(self):
+        process, record = self.start(PY, "-c", "import time; time.sleep(60)")
+        self.device.call("exec", hub=self.device.hub, mark=self.MARK, argv=["true"])
+        self.assertEqual([path.name for path in self.marks().glob("*.json")], ["%d.json" % record["pid"]])
+        process.kill()
+        process.wait(5)
+        self.device.call("reap", mark=self.MARK, grace=1.0)
+
+    def test_gc_drops_empty_marks_and_records_of_gone_groups_and_keeps_a_running_one(self):
+        """T951: every turn left ``~/.covey/marks/<hub>/<mark>/`` behind on every device it used; gc tidies what is left."""
+        root = self.home / ".covey" / "marks" / self.device.hub
+        (root / "tempty-1").mkdir(parents=True)
+        stale = root / "tgone-2"
+        stale.mkdir()
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        (stale / "999999.json").write_text(json.dumps({"pid": 999999, "pgid": 999999, "start": "x", "boot": boot}))
+        fresh = root / "tfresh-3"
+        fresh.mkdir()
+        (fresh / "999998.json").write_text(json.dumps({"pid": 999998, "pgid": 999998, "start": "x", "boot": boot}))
+        old = time.time() - 7200
+        for path in (stale / "999999.json", root / "tempty-1"):
+            os.utime(path, (old, old))
+        process, record = self.start(PY, "-c", "import time; time.sleep(60)")
+        live = self.marks() / ("%d.json" % record["pid"])
+        os.utime(live, (old, old))
+        answer = self.device.call("gc", keep_days=7)
+        self.assertTrue(answer.ok, answer.head)
+        self.assertEqual(sorted(answer["removed_marks"]), ["%s/%s" % (self.device.hub, name) for name in ("tempty-1", "tgone-2")])
+        self.assertEqual(sorted(path.name for path in root.iterdir()), sorted(["tfresh-3", self.MARK]))
+        self.assertTrue(live.exists(), "a group still running stays for reap")
+        process.kill()
+        process.wait(5)
+        self.device.call("reap", mark=self.MARK, grace=1.0)
+
+    def test_reap_by_mark_stops_a_command_whose_connection_went_away(self):
+        process, record = self.start(PY, "-c", "import time; time.sleep(60)")
+        process.kill()  # The hub's side is gone; the command, in a session of its own, still runs.
+        process.wait(5)
+        self.assertTrue(Path("/proc/%d" % record["pid"]).exists())
+        answer = self.device.call("reap", mark=self.MARK, grace=1.0)
+        self.assertTrue(answer.ok, answer.head)
+        self.assertEqual((answer["groups"], answer["after"], answer["refused"]), ([record["pgid"]], [], []))
+        self.assertTrue(StopAndReapTest.gone(record["pid"]))
+        self.assertFalse(self.marks().exists(), "the mark's records go with its groups")
+
+    def test_reap_by_mark_never_kills_a_group_that_is_no_longer_the_commands(self):
+        other = subprocess.Popen([PY, "-c", "import time; time.sleep(60)"], start_new_session=True, env=self.device.env)
+        self.addCleanup(lambda: (other.kill(), other.wait()))
+        self.marks().mkdir(parents=True)
+        boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        (self.marks() / ("%d.json" % other.pid)).write_text(json.dumps(
+            {"pid": other.pid, "pgid": other.pid, "start": "not-its-start", "boot": boot}))
+        answer = self.device.call("reap", mark=self.MARK, grace=0.5)
+        self.assertEqual((answer["groups"], answer["refused"]), ([], [other.pid]))
+        self.assertIsNone(other.poll(), "a recycled group id is left alone")
+
+    def test_reap_of_a_mark_with_nothing_left_is_an_empty_answer(self):
+        answer = self.device.call("reap", mark=self.MARK)
+        self.assertEqual((answer.ok, answer["groups"], answer["after"]), (True, [], []))
+        self.assertEqual(self.device.call("reap", mark="bad mark").err, "bad_request")
+
+
 class GcTest(ShimCase):
     def make_shim_dirs(self):
         own = hashlib.sha256(SHIM.read_bytes()).hexdigest()[:16]
@@ -983,6 +1080,62 @@ class QueueSanityTest(unittest.TestCase):
                 frames.next(0.2)
         finally:
             frames.close()
+
+
+class NonNfsv4ShimTest(unittest.TestCase):
+    def _load_shim(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("covey_device_shim_mod", SHIM)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_create_exclusive_falls_back_when_hardlink_not_supported(self):
+        import errno
+        from unittest import mock
+
+        shim = self._load_shim()
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for idx, code in enumerate((errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV)):
+                target = root / f"claim-{idx}-{code}.json"
+                with mock.patch.object(shim.os, "link", side_effect=OSError(code, "no link")):
+                    self.assertTrue(shim.create_exclusive(str(target), b'{"ok":1}'))
+                    self.assertFalse(shim.create_exclusive(str(target), b'{"ok":2}'))
+                self.assertEqual(target.read_bytes(), b'{"ok":1}')
+            self.assertEqual([p.name for p in root.glob("*.new*")], [])
+
+    def test_single_chunk_cmd_put_uses_unique_temp_file_and_cleans_up_on_sha_mismatch(self):
+        import hashlib
+        import io
+        from types import SimpleNamespace
+
+        shim = self._load_shim()
+
+        def make_wire(payload: bytes):
+            buf = io.BytesIO(payload)
+            return SimpleNamespace(exact=lambda n: buf.read(n))
+
+        with tempfile.TemporaryDirectory() as folder:
+            target = Path(folder) / "out.bin"
+            # Pre-existing stale .covey-part must not interfere with single-chunk put.
+            stale_part = Path(str(target) + ".covey-part")
+            stale_part.write_bytes(b"stale-partial-data")
+            body = b"hello-unique-put"
+            sha = hashlib.sha256(body).hexdigest()
+            res = shim.cmd_put({"path": str(target), "len": len(body), "offset": 0, "total": len(body),
+                                "sha256": sha, "total_sha256": sha}, make_wire(body + b"\n"))
+            self.assertTrue(res["done"])
+            self.assertEqual(target.read_bytes(), body)
+            # Stale fixed .covey-part was untouched because single-chunk put used its own unique temp path.
+            self.assertEqual(stale_part.read_bytes(), b"stale-partial-data")
+            stale_part.unlink()
+            # SHA mismatch on total_sha256 cleans up the unique temp file cleanly.
+            with self.assertRaises(shim.Fail) as ctx:
+                shim.cmd_put({"path": str(target), "len": len(body), "offset": 0, "total": len(body),
+                              "sha256": sha, "total_sha256": "0" * 64}, make_wire(body + b"\n"))
+            self.assertEqual(ctx.exception.code, "sha_mismatch")
+            self.assertEqual(list(Path(folder).glob("*.covey-part*")), [])
 
 
 if __name__ == "__main__":

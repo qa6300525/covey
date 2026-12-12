@@ -1,7 +1,7 @@
 """知识条目 (docs/butler.md 知识库): short entries the owner asked to be remembered ("记一下"), kept in one place so
 every Harness reads them (app/prompts.py knowledge_block: a new topic's first turn carries them) and the butler
-searches and changes them (app/butler_knowledge.py knowledge_save, knowledge_update, knowledge_drop, knowledge_search).
-Off unless COVEY_KNOWLEDGE=1: without it nothing here is called, no directory is made and no prompt, tool list
+searches and changes them (app/butler/butler_knowledge.py knowledge_save, knowledge_update, knowledge_drop, knowledge_search).
+On unless COVEY_KNOWLEDGE is 0: with it off nothing here is called, no directory is made and no prompt, tool list
 or digest changes.
 
 <state>/knowledge/::
@@ -18,7 +18,7 @@ An event is one JSON line, never rewritten::
 
 ``op`` is ``add``; ``update`` (a new ``id`` with ``replaces``: the old one turns superseded); ``drop`` (``id`` is the
 entry dropped, ``reason`` is required). ``by`` is main (the butler's tool), topic (a topic's turn, collected by
-the Bridge from its checkpoint's ``remember``: app/knowledge_collect.py) or import. A group is read by replaying its
+the Bridge from its checkpoint's ``remember``: app/memory/knowledge_collect.py) or import. A group is read by replaying its
 file from the top: every entry ends current, superseded or dropped. A line that is not an event is skipped; a file
 that cannot be read at all reads as empty and the first write after it keeps it as <file>.bad-<epoch>.
 
@@ -39,6 +39,8 @@ import time
 from pathlib import Path
 
 from covey.core import env as cenv
+from covey.core.process_env import env_flag
+from covey.core import memory_rev
 from covey.core.locks import shared_file_lock
 from covey.core.state import epoch_seconds, write_private_text
 
@@ -60,8 +62,8 @@ STATE_WORDS = {CURRENT: "当前", SUPERSEDED: "已取代", DROPPED: "已作废"}
 
 
 def enabled(environ=None) -> bool:
-    """Whether COVEY_KNOWLEDGE=1: the owner's own deployment only (read on every call)."""
-    return str(cenv.get(ENV, "", environ)).strip() == "1"
+    """Whether 知识条目 is on: COVEY_KNOWLEDGE unset or anything but 0/off/false/no (read on every call)."""
+    return env_flag(ENV, True, environ)
 
 
 def history_cmd(environ=None) -> str:
@@ -307,6 +309,7 @@ def _write(state_dir, file, scope, workspace, make, now):
             _append(file, event, bad, now)
     if event is not None:
         refresh(state_dir)
+        memory_rev.touch(state_dir, now, create=False)
     return result
 
 
@@ -393,7 +396,7 @@ def drop(state_dir, kid, reason, *, source=None, by="main", now=None) -> dict:
 
 
 def remember(state_dir, items, *, job_key, source, workspace) -> list[dict]:
-    """A topic's turn's ``remember`` list (app/knowledge_collect.py) written as ``by=topic`` entries: at most five,
+    """A topic's turn's ``remember`` list (app/memory/knowledge_collect.py) written as ``by=topic`` entries: at most five,
     each {kind, text, why, scope}; a slip (a kind not known, a text too long) is cut to what fits, an item that is
     nothing is left out. Nothing when ``job_key`` wrote entries before. The entries written (the new ones)."""
     if collected(state_dir, job_key):
@@ -515,7 +518,7 @@ def group_markdown(scope, workspace, group) -> str:
 def brief_markdown(all_groups) -> str:
     rows = newest_first(e for _, _, group in all_groups for e in group.values() if e["state"] == CURRENT)
     kept, left = trim(rows)
-    lines = ["# 主人的知识条目（摘要）", "", "> 由 Bridge 生成，不要手改；全文见同目录的 owner.md 和 workspaces/*.md。", ""]
+    lines = ["# 用户的知识条目（摘要）", "", "> 由 Bridge 生成，不要手改；全文见同目录的 owner.md 和 workspaces/*.md。", ""]
     for e in kept:
         lines.append(entry_line(e) + ("" if e["scope"] == OWNER else f" ·{e['workspace']}"))
     if left:

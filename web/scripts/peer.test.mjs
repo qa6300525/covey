@@ -43,7 +43,6 @@ import {
   setPeerInfos,
   topicNodeInfo,
 } from '../client/src/api/peer.ts';
-import { joinBlock, joinable } from '../client/src/cv/joinPlan.ts';
 
 const PEER = { label: '数据机 peer-node', url: 'https://example.invalid/app/app_peer_demo' };
 
@@ -170,8 +169,7 @@ test('registerPeerSnapshot / registerPeerTurns 登记归属并禁止将数据机
   assert.equal(peerUrlForSubagent('sa-2'), PEER.url);
 
   const topicObj = normalizePeerTopic(turns.topic, PEER);
-  assert.equal(joinable(topicObj), false);
-  assert.equal(joinBlock(topicObj, { key: 'p1', title: 'P1', status: '在做' }), '数据机的话题不能收进本机专项');
+  assert.equal(isPeerTopic(topicObj.key), true);
   resetPeerRegistry();
 });
 

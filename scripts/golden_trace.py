@@ -95,10 +95,15 @@ NOISE = [(re.compile(r"(?<!\d)1[78]\d{17}(?!\d)"), "<NS>"), (re.compile(r"pid=\d
 OP = (re.compile(r"<NS>-[0-9a-f]{8}(?![0-9a-f])"), "<OP>")
 
 
+# A time_ns or epoch ms that was a JSON number (an mtime_ns in a list, say) is a bare <NS> after NOISE: quoted, so
+# the recording stays JSON (recordings made before this have them bare; compare quotes them the same way).
+BARE = re.compile(r'(?m)^(\s*(?:"(?:[^"\\\n]|\\.)*": )?)(<(?:NS|TMS)>)(,?)$')
+
+
 def denoise(text: str, ops: bool = False) -> str:
     for pattern, by in NOISE + ([OP] if ops else []):
         text = pattern.sub(by, text)
-    return text
+    return BARE.sub(r'\1"\2"\3', text)
 
 
 def escaped(path: str) -> list[str]:

@@ -16,16 +16,10 @@ EFFORT_ORDER = ("none", "minimal", "low", "medium", "high", "xhigh", "max", "ult
 ORCHESTRATION_MODES = frozenset({"ultra", ULTRACODE})
 
 
-def recommended_effort(levels):
-    """Resolve the next-to-highest budget, never silently select high. An orchestration
-    mode on top does not count, so a model offering one recommends two tiers below it."""
-    available = set(levels)
-    if available - set(EFFORT_ORDER):
-        raise ValueError("该模型包含未知推理档位，请手动选择；未自动降低预算")
-    ordered = [value for value in EFFORT_ORDER if value in available and value not in ORCHESTRATION_MODES]
-    if len(ordered) < 2 or ordered[-2] not in {"xhigh", "max"}:
-        raise ValueError("该模型未提供符合要求的次高档（至少 xhigh）；请选择支持该档位的模型，或手动指定预算")
-    return ordered[-2]
+def budget_of(effort) -> str:
+    """The thinking budget of ``effort`` alone: an orchestration mode (ORCHESTRATION_MODES) is xhigh with the Harness's
+    own orchestration on top, which a question with no tools has no use for (app/assist.py follows a setting's budget)."""
+    return ULTRACODE_RUNS_AS if effort in ORCHESTRATION_MODES else str(effort or "")
 
 
 # The work modes a Harness offers (an extension's manifest, core/extensions.py: mode id -> (label, hint)) and the

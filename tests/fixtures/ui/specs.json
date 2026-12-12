@@ -1,0 +1,137 @@
+[
+ {
+  "name": "batch",
+  "text": "{\"title\": \"Decode batch size 和算术强度\", \"summary\": \"128 还是访存受限，512 越过 H100 拐点变成算力受限\", \"constants\": {\"N\": 4096, \"ridge\": 295}, \"root\": {\"type\": \"stack\", \"children\": [{\"type\": \"segmented\", \"id\": \"b\", \"label\": \"Batch size\", \"options\": [1, 32, 128, 512], \"default\": 128}, {\"type\": \"slider\", \"id\": \"w\", \"label\": \"权重位宽\", \"min\": 8, \"max\": 32, \"step\": 8, \"default\": 16}, {\"type\": \"switch\", \"id\": \"show\", \"label\": \"显示说明\"}, {\"type\": \"select\", \"id\": \"gpu\", \"options\": [{\"label\": \"H100\", \"value\": \"h100\"}, {\"label\": \"A100\", \"value\": \"a100\"}]}, {\"type\": \"grid\", \"columns\": 2, \"children\": [{\"type\": \"metric\", \"label\": \"权重大小\", \"expr\": \"N * N * w / 8 / 1048576\", \"suffix\": \" MiB\"}, {\"type\": \"metric\", \"label\": \"浮点运算量\", \"expr\": \"fixed(2 * b * N * N / 1e9, 3)\", \"suffix\": \" GFLOP\"}, {\"type\": \"metric\", \"label\": \"算术强度\", \"expr\": \"b * 16 / w\", \"suffix\": \" FLOP/B\"}, {\"type\": \"metric\", \"label\": \"瓶颈\", \"expr\": \"b * 16 / w < ridge ? '访存受限' : '算力受限'\", \"tone_expr\": \"b < ridge ? 'info' : 'warning'\"}]}, {\"type\": \"key_value\", \"items\": [{\"label\": \"GPU\", \"expr\": \"gpu == 'h100' ? 'H100 SXM' : 'A100'\"}, {\"label\": \"拐点\", \"value\": 295}]}, {\"type\": \"callout\", \"tone\": \"info\", \"text\": \"按 {{ gpu }} 估算\", \"visible_if\": \"show\"}, {\"type\": \"chart\", \"kind\": \"bar\", \"labels\": [\"1\", \"32\", \"128\", \"512\"], \"series\": [{\"name\": \"算术强度\", \"values\": [1, 32, 128, \"b\"]}]}, {\"type\": \"table\", \"columns\": [\"batch\", \"强度\"], \"rows\": [[\"1\", \"{{ 16 / w }}\"], [\"{{ b }}\", \"{{ b * 16 / w }}\"]]}, {\"type\": \"button\", \"label\": \"看原文\", \"action\": \"open\", \"url\": \"https://example.com/roofline\"}]}}",
+  "ok": true,
+  "defaults": {
+   "b": 128,
+   "w": 16,
+   "show": false,
+   "gpu": "h100"
+  },
+  "lines": [
+   {
+    "values": {},
+    "lines": [
+     "权重大小：32 MiB",
+     "浮点运算量：4.295 GFLOP",
+     "算术强度：128 FLOP/B",
+     "瓶颈：访存受限",
+     "GPU：H100 SXM",
+     "拐点：295"
+    ]
+   },
+   {
+    "values": {
+     "b": 512,
+     "w": 8,
+     "show": true,
+     "gpu": "a100"
+    },
+    "lines": [
+     "权重大小：16 MiB",
+     "浮点运算量：17.180 GFLOP",
+     "算术强度：1024 FLOP/B",
+     "瓶颈：算力受限",
+     "GPU：A100",
+     "拐点：295"
+    ]
+   }
+  ]
+ },
+ {
+  "name": "not_json",
+  "text": "{oops",
+  "ok": false
+ },
+ {
+  "name": "no_title",
+  "text": "{\"root\": {\"type\": \"text\", \"text\": \"x\"}}",
+  "ok": false
+ },
+ {
+  "name": "unknown_type",
+  "text": "{\"title\": \"t\", \"root\": {\"type\": \"badge\", \"text\": \"x\"}}",
+  "ok": false
+ },
+ {
+  "name": "unknown_name",
+  "text": "{\"title\": \"t\", \"root\": {\"type\": \"metric\", \"expr\": \"zz + 1\"}}",
+  "ok": false
+ },
+ {
+  "name": "bad_syntax",
+  "text": "{\"title\": \"t\", \"root\": {\"type\": \"metric\", \"expr\": \"1 +\"}}",
+  "ok": false
+ },
+ {
+  "name": "dup_id",
+  "text": "{\"title\": \"t\", \"root\": {\"type\": \"stack\", \"children\": [{\"type\": \"switch\", \"id\": \"a\"}, {\"type\": \"switch\", \"id\": \"a\"}]}}",
+  "ok": false
+ },
+ {
+  "name": "id_clash",
+  "text": "{\"title\": \"t\", \"constants\": {\"a\": 1}, \"root\": {\"type\": \"switch\", \"id\": \"a\"}}",
+  "ok": false
+ },
+ {
+  "name": "slider_default",
+  "text": "{\"title\": \"t\", \"root\": {\"type\": \"slider\", \"id\": \"a\", \"min\": 0, \"max\": 10, \"default\": 11}}",
+  "ok": false
+ },
+ {
+  "name": "option_default",
+  "text": "{\"title\": \"t\", \"root\": {\"type\": \"segmented\", \"id\": \"a\", \"options\": [1, 2], \"default\": 3}}",
+  "ok": false
+ },
+ {
+  "name": "chart_kind",
+  "text": "{\"title\": \"t\", \"root\": {\"type\": \"chart\", \"kind\": \"scatter\", \"labels\": [\"a\"], \"series\": [{\"name\": \"s\", \"values\": [1]}]}}",
+  "ok": false
+ },
+ {
+  "name": "chart_len",
+  "text": "{\"title\": \"t\", \"root\": {\"type\": \"chart\", \"kind\": \"bar\", \"labels\": [\"a\", \"b\"], \"series\": [{\"name\": \"s\", \"values\": [1]}]}}",
+  "ok": false
+ },
+ {
+  "name": "button_send",
+  "text": "{\"title\": \"t\", \"root\": {\"type\": \"button\", \"label\": \"\\u53d1\", \"action\": \"send\"}}",
+  "ok": false
+ },
+ {
+  "name": "too_deep",
+  "text": "{\"title\": \"t\", \"root\": {\"type\": \"stack\", \"children\": [{\"type\": \"stack\", \"children\": [{\"type\": \"stack\", \"children\": [{\"type\": \"stack\", \"children\": [{\"type\": \"stack\", \"children\": [{\"type\": \"stack\", \"children\": [{\"type\": \"stack\", \"children\": [{\"type\": \"stack\", \"children\": [{\"type\": \"text\", \"text\": \"x\"}]}]}]}]}]}]}]}]}}",
+  "ok": false
+ },
+ {
+  "name": "string_default_vs_number",
+  "text": "{\"title\": \"t\", \"root\": {\"type\": \"segmented\", \"id\": \"a\", \"options\": [1, 2], \"default\": \"1\"}}",
+  "ok": false
+ },
+ {
+  "name": "bool_default_vs_number",
+  "text": "{\"title\": \"t\", \"root\": {\"type\": \"segmented\", \"id\": \"a\", \"options\": [1, 2], \"default\": true}}",
+  "ok": false
+ },
+ {
+  "name": "nan_constant",
+  "text": "{\"title\": \"t\", \"constants\": {\"a\": NaN}, \"root\": {\"type\": \"text\", \"text\": \"x\"}}",
+  "ok": false
+ },
+ {
+  "name": "bad_kv_items",
+  "text": "{\"title\": \"t\", \"root\": {\"type\": \"key_value\", \"items\": \"oops\"}}",
+  "ok": false
+ },
+ {
+  "name": "bad_progress_max",
+  "text": "{\"title\": \"t\", \"root\": {\"type\": \"progress\", \"value\": 1, \"max\": 0}}",
+  "ok": false
+ },
+ {
+  "name": "bad_button_url_bare",
+  "text": "{\"title\": \"t\", \"root\": {\"type\": \"button\", \"label\": \"x\", \"action\": \"open\", \"url\": \"https://\"}}",
+  "ok": false
+ }
+]

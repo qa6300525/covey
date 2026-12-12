@@ -3,14 +3,37 @@ import { createPortal } from 'react-dom';
 import { Check, MessagesSquare, Sparkles, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { CouncilAngle, CouncilPreset, LaunchModel, SettingsConfigCouncil } from '@shared/api.interface';
-import { newOpId, useSendOutbox } from '@client/src/hooks/use-workbench';
+import { newOpId } from '@client/src/hooks/use-workbench';
 import { addPending, patchPending } from '@client/src/lib/conv-store';
-import { errorText } from '@client/src/lib/workbench-format';
-import { HealthDot } from './CustomSelect';
+import { errorText } from './format';
+import { useSendOutbox } from './sendOp';
 import { buildCouncilPayload } from './councilPayload';
-import { type ModelFamily } from './modelSort';
-import { ThemeLayer } from './ThemeLayer';
 import './council.css';
+
+export interface ModelFamily {
+  id: string;
+  label: string;
+  rank?: number;
+}
+
+export function familyOfModel(m: LaunchModel): ModelFamily {
+  const s = `${m.provider_name || ''} ${m.label} ${m.harness}`.toLowerCase();
+  if (s.includes('claude') || s.includes('opus') || s.includes('sonnet')) return { id: 'claude', label: 'Claude', rank: 1 };
+  if (s.includes('gpt') || s.includes('codex') || s.includes('o3') || s.includes('o4')) return { id: 'openai', label: 'OpenAI', rank: 2 };
+  if (s.includes('gemini') || s.includes('agy')) return { id: 'gemini', label: 'Gemini', rank: 3 };
+  return { id: m.harness || 'other', label: m.harness_title || m.harness || '其他', rank: 9 };
+}
+
+const HealthDot: React.FC<{ health?: LaunchModel['health'] }> = ({ health }) => {
+  if (!health || !health.state || health.state === 'ok' || health.state === 'healthy') return null;
+  return (
+    <span
+      className="dot tone-fail"
+      title={health.detail || (health.state === 'degraded' ? '模型当前降级' : health.state)}
+      style={{ marginRight: 4 }}
+    />
+  );
+};
 
 export interface SortedCouncilModel {
   item: LaunchModel;
@@ -205,8 +228,6 @@ export const CouncilLauncherModal: React.FC<{
       at: Date.now(),
       baseSeq: maxSeq,
       phase: 'sending',
-      retry: { kind: 'council', topic_key: topicKey, payload },
-      draft: cleanText,
     });
     send.mutate(
       { op_id: id, kind: 'council', topic_key: topicKey, payload },
@@ -223,7 +244,7 @@ export const CouncilLauncherModal: React.FC<{
   };
 
   return createPortal(
-    <ThemeLayer>
+    <div className="cv-root">
       <div
         className="mc-modal-mask"
         role="dialog"
@@ -439,7 +460,7 @@ export const CouncilLauncherModal: React.FC<{
           </div>
         </div>
       </div>
-    </ThemeLayer>,
+    </div>,
     document.body,
   );
 };

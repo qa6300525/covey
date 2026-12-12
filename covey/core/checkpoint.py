@@ -2,42 +2,229 @@
 
 from __future__ import annotations
 
+import collections
+import errno
 import gzip
 import hashlib
 import json
+import logging
+import os
 import re
+import stat
+import threading
+import zlib
 from pathlib import Path
 
+from covey.core import ask_kinds, file_cache, storage_watch
+from covey.core.statuses import NOT_ENDED
 from covey.core.paths import expand_user
 from covey.core.state import read_object, utc_now_iso, write_private_text
 from covey.core.turn_words import UNSET_PHASES
 
+LOG = logging.getLogger(__name__)
+MAX_CHECKPOINT_BYTES = 1 << 20  # 1 MiB cap: stops oversized files or gzip bombs from stalling Bridge threads.
+BAD_CHECKPOINT_LIMIT = 4096  # Max refused/corrupt checkpoint entries remembered to prevent per-poll re-reads.
+_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_CLOEXEC", 0)
+)
+_SKIP: collections.OrderedDict = collections.OrderedDict()  # str(path) -> ((mode, ino, mtime_ns, size), scope)
+_SKIP_LOCK = threading.Lock()
+
+
+def _skip_hit(target: Path, scopes: tuple[str, ...]) -> bool:
+    """Whether ``target`` was already refused for the same ``(mode, ino, mtime_ns, size)``; clears on change/delete."""
+    key = str(target)
+    with _SKIP_LOCK:
+        entry = _SKIP.get(key)
+    if entry is None or entry[1] not in scopes:
+        return False
+    try:
+        info = os.lstat(target)
+    except FileNotFoundError:
+        with _SKIP_LOCK:
+            _SKIP.pop(key, None)
+        return False
+    except OSError:
+        return False
+    stamp = (info.st_mode, info.st_ino, info.st_mtime_ns, info.st_size)
+    if stamp == entry[0]:
+        with _SKIP_LOCK:
+            if key in _SKIP:
+                _SKIP.move_to_end(key)
+        return True
+    with _SKIP_LOCK:
+        _SKIP.pop(key, None)
+    return False
+
+
+def _remember_bad(target: Path, info, scope: str) -> None:
+    """Remember a refused/corrupt checkpoint by its lstat metadata so unchanged polls skip silently."""
+    if info is None:
+        try:
+            info = os.lstat(target)
+        except OSError:
+            return
+    stamp = (info.st_mode, info.st_ino, info.st_mtime_ns, info.st_size)
+    key = str(target)
+    with _SKIP_LOCK:
+        _SKIP[key] = (stamp, scope)
+        _SKIP.move_to_end(key)
+        while len(_SKIP) > BAD_CHECKPOINT_LIMIT:
+            _SKIP.popitem(last=False)
+
+
+def reset_skip_cache() -> None:
+    """Clear the refused-checkpoint skip table."""
+    with _SKIP_LOCK:
+        _SKIP.clear()
+
 UPLOADS = "artifact-drive"  # <state>/artifact-drive/: each job's ledger of its artifacts' upload to the cloud space (app/artifacts.py).
 
 
-def read_checkpoint(path: Path) -> dict:
-    try:
-        if path.suffix == ".gz":
-            with gzip.open(path, "rt", encoding="utf-8") as stream:
-                text = stream.read()
-        else:
-            text = path.read_text()
-        data = json.loads(text)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
+_live = None  # The Bridge's copy of running turns' checkpoints (core/live_book.py LiveBook.checkpoint), when it has one.
+
+
+def use_live(reader):
+    """``reader(path)``: a turn's checkpoint as the 本机实时通道 last brought it, or None (app/turns/live.py); None: no copy."""
+    global _live
+    _live = reader
+
+
+def current(record) -> dict:
+    """The checkpoint of the turn ``record`` is the job record of ({} without one): while the turn has not ended, from the
+    Bridge's copy when it has one (the 本机实时通道, app/turns/live.py), else read from the disk as ``read_checkpoint``."""
+    path = str((record or {}).get("checkpoint_path") or "")
+    if not path:
         return {}
+    reader = _live
+    if reader is not None and record.get("status") in NOT_ENDED:
+        found = reader(path)
+        if found is not None:
+            return found
+    return read_checkpoint(Path(path))
+
+
+def _read_checkpoint_bytes_with_stat(path: Path) -> tuple[bytes | None, os.stat_result | None]:
+    """Safely read raw UTF-8 JSON bytes together with the opened descriptor's ``fstat`` metadata.
+
+    Returns ``(raw, info)`` where ``info`` is ``None`` when the file changed during the read (e.g. an in-place
+    overwrite in flight), ensuring torn reads are never cached into the bad-checkpoint skip table.
+    """
+    target = Path(path)
+    if _skip_hit(target, ("bytes",)):
+        return None, None
+    with storage_watch.watched("读文件 " + storage_watch.named(target)):
+        try:
+            fd = file_cache.retry_transient(lambda: os.open(target, _OPEN_FLAGS))
+        except FileNotFoundError:
+            return None, None
+        except OSError as exc:
+            if exc.errno == errno.ELOOP:
+                LOG.warning("checkpoint refused (symlink): %s", target.name)
+                _remember_bad(target, None, "bytes")
+            else:
+                LOG.warning("checkpoint open failed (%s): %s", type(exc).__name__, target.name)
+            return None, None
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                LOG.warning("checkpoint refused (not regular file): %s", target.name)
+                _remember_bad(target, info, "bytes")
+                os.close(fd)
+                return None, None
+            if info.st_size > MAX_CHECKPOINT_BYTES:
+                LOG.warning("checkpoint refused (too large: %d > %d bytes): %s",
+                            info.st_size, MAX_CHECKPOINT_BYTES, target.name)
+                _remember_bad(target, info, "bytes")
+                os.close(fd)
+                return None, None
+        except OSError as exc:
+            os.close(fd)
+            LOG.warning("checkpoint stat failed (%s): %s", type(exc).__name__, target.name)
+            return None, None
+        except BaseException:
+            os.close(fd)
+            raise
+        try:
+            with os.fdopen(fd, "rb") as handle:
+                if target.suffix == ".gz":
+                    with gzip.GzipFile(fileobj=handle, mode="rb") as stream:
+                        raw = stream.read(MAX_CHECKPOINT_BYTES + 1)
+                else:
+                    raw = handle.read(MAX_CHECKPOINT_BYTES + 1)
+                try:
+                    info_after = os.fstat(handle.fileno())
+                except OSError:
+                    info_after = None
+        except (gzip.BadGzipFile, EOFError, zlib.error) as exc:
+            LOG.warning("checkpoint read failed (%s): %s", type(exc).__name__, target.name)
+            _remember_bad(target, info, "bytes")
+            return None, None
+        except OSError as exc:
+            LOG.warning("checkpoint read failed (%s): %s", type(exc).__name__, target.name)
+            return None, None
+    if len(raw) > MAX_CHECKPOINT_BYTES:
+        LOG.warning("checkpoint refused (too large > %d bytes): %s", MAX_CHECKPOINT_BYTES, target.name)
+        _remember_bad(target, info, "bytes")
+        return None, None
+    stable = (
+        info_after is not None
+        and (info.st_ino, info.st_mtime_ns, info.st_size) == (info_after.st_ino, info_after.st_mtime_ns, info_after.st_size)
+        and (target.suffix == ".gz" or len(raw) == info.st_size)
+    )
+    return raw, (info if stable else None)
+
+
+def read_checkpoint_bytes(path: Path) -> bytes | None:
+    """Safely read raw UTF-8 JSON bytes from a checkpoint file without following symlinks or blocking on FIFOs.
+
+    Opens with ``O_NOFOLLOW | O_NONBLOCK``, verifies ``S_ISREG`` on the opened descriptor, and enforces
+    ``MAX_CHECKPOINT_BYTES`` (including decompressed ``.gz`` archives). Returns ``None`` silently when absent;
+    logs a warning once and records a skip entry by file metadata on symlink, special file, oversized file, or
+    corrupt archive so unchanged historical files are not re-read on every poll.
+    """
+    return _read_checkpoint_bytes_with_stat(Path(path))[0]
+
+
+def read_checkpoint(path: Path) -> dict:
+    """Read a checkpoint JSON object safely, returning ``{}`` when absent or invalid."""
+    target = Path(path)
+    if _skip_hit(target, ("bytes", "json")):
+        return {}
+    raw, info = _read_checkpoint_bytes_with_stat(target)
+    if raw is None:
+        return {}
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError) as exc:
+        LOG.warning("checkpoint parse failed (%s): %s", type(exc).__name__, target.name)
+        if info is not None:
+            _remember_bad(target, info, "json")
+        return {}
+    if not isinstance(data, dict):
+        LOG.warning("checkpoint refused (not json object): %s", target.name)
+        if info is not None:
+            _remember_bad(target, info, "json")
+        return {}
+    return data
 
 
 def artifact_paths(record):
     """The files ``record``'s task registered as its artifacts: the checkpoint's ``artifacts``, its result file and its
-    diff file, each once. What may be published of them is app/artifact_policy.py."""
+    diff file, each once. What may be published of them is app/artifact_policy.py. A result file the Bridge only kept
+    (``result_file_kept``: a member turn's whole reply, app/artifacts.py write_result_file) was not sent: not one of them."""
     cp = read_checkpoint(Path(record["checkpoint_path"])) if record.get("checkpoint_path") else {}
     raw = cp.get("artifacts", [])
     paths = [p for p in raw if isinstance(p, str)] if isinstance(raw, list) else []
-    if record.get("result_file_path"):
+    if record.get("result_file_path") and not record.get("result_file_kept"):
         paths.append(record["result_file_path"])
     if record.get("diff_artifact_path"):
         paths.append(record["diff_artifact_path"])
+    if record.get("raw_reply_artifact_path"):
+        paths.append(record["raw_reply_artifact_path"])
     return list(dict.fromkeys(paths))
 
 
@@ -65,112 +252,168 @@ def release_user_wait(path: Path, *, drop_questions: bool = False) -> None:
     if drop_questions:
         data.pop("questions", None)
     write_private_text(path, json.dumps(data, ensure_ascii=False))
+    with _SKIP_LOCK:
+        _SKIP.pop(str(Path(path)), None)
 
 
-# What every turn carries (5.9 row 7): when to write, the fields, how to ask the user, recovery and files. It names no
-# file: each turn's message gives the checkpoint file. The JSON is the same as before the split; only the words moved.
-# A write rides along with the next tool call (T1129): written as a step of its own at each phase and each step's end, it
-# cost one more round of thinking each time; a long turn at max effort wrote 4 on average, a third of them 5 or more. A
-# file tool's write goes beside the next call, not chained into a command: a command with ``mv`` in it is never stopped
-# for an urgent supplement (core/steer.py KEEP_RUNNING), and a long one would keep it waiting.
+# A topic's reply that left a choice to the owner in its words while its checkpoint asked nothing (core/turn_words.py
+# left_to_owner): the Bridge asks it in those words on a card of its own, so the turn waits (等你) instead of ending done.
+REPLY_ASK_HEADER = "要你定"
+REPLY_ASK_CONTEXT = "回复里把这件事留给你定，但没发问题卡，我照原话补了这张；直接回复就行。"
+
+
+def ask_from_reply(path: Path, words: str) -> dict:
+    """The checkpoint at ``path`` made to ask ``words`` (a reply's own, core/turn_words.py left_to_owner) as one free
+    question, the rest of it kept; written back and returned."""
+    data = read_checkpoint(path)
+    data.update(requires_user=True, question=words, questions=[
+        {"id": FREE_QUESTION_ID, "header": REPLY_ASK_HEADER, "question": words, "context": REPLY_ASK_CONTEXT}])
+    write_private_text(path, json.dumps(data, ensure_ascii=False))
+    with _SKIP_LOCK:
+        _SKIP.pop(str(Path(path)), None)
+    return data
+
+
+# When a turn asks the owner at all (ASK_RULE): only what he must decide, ASK_SHORT, is asked; what can be undone and has a
+# clear best choice is done that way and said in the conclusion with how to change it back; a request for a plan gets the
+# whole plan first (PLAN_RULE): a question whose 推荐 option is all but always picked only stops the turn until the owner
+# clicks it, and a plan asked about piece by piece before it is given leaves him choosing what he does not know yet. The
+# butler's and a lead's handoffs name ASK_SHORT (core/butler_tool_specs.py ASK_NOTE, app/butler/butler_handoff.py lead_note), so
+# they need not write "never ask" into a task themselves. Every list of the five kinds a prompt gives is ASK_SHORT (or
+# ASK_KINDS, its long form; tests/test_ask_rule.py). Which memory lets a turn go on without asking (ASK_GRANT, the owner's
+# choice of T892 section 7 item 1): what the owner said himself and the turn carries, a rule or one of the entries the butler
+# or the lead picked for the topic (app/memory/memory_picks.py, carried at the tail by the Bridge in their own words: a note a search
+# found is not one), for the one kind of thing it names; never a deletion or anything else that cannot be taken back; never
+# what the lead wrote or the Bridge learned (marked 负责人记的); and what it let spend money or take machines is said afterwards.
+ASK_SHORT = ask_kinds.SHORT  # 部署、删除、花钱、对外发送、占机器 (core/ask_kinds.py: the five in one place).
+ASK_KINDS = ask_kinds.LONG
+# Each sentence names what it is about: "按它没问" once read as the 负责人记的 entries just named, the ones that may not.
+ASK_GRANT = ("能免问的只有用户亲口给过、范围对得上、现在仍有效的授权：这一轮带上的记忆里用户亲口说的“不用再问”"
+             "（规矩，或管家、负责人带给本话题的那几条；没标“负责人记的”），只管它写明的那一类事"
+             "（如“改完直接部署到本机”只管部署到本机、“流量涨了直接扩容”只管扩容），别的照常问。"
+             f"标“负责人记的”的（负责人整理的、自动学到的）不能替用户同意{ASK_SHORT}这几类事。删除和其他撤不回的操作永远照常问。"
+             "依据用户的这种授权没问就花了钱或占了机器的，完工时在结论里说清做了什么。")
+# What a turn says of a choice it made for the owner (T1261): only one that changes outside behaviour or a default, or picks
+# between reasonable directions, in a line where it says what it changed; not names, code layout or order, and no section of
+# its own (a reply's "替你选了什么" tail had grown into one).
+LOW_TIER_TAIL = ("影响外部行为、默认值或路线取舍的，说明改动时顺带写一句选了哪个、怎么改回；命名、代码组织和顺序不写，也不单起一节，"
+                 "结尾不追加“要不要再做 X”，也不在正文里留“你定”“定了我再做”。")
+ASK_RULE = (
+    f"- 什么时候问用户（问题卡、AskUserQuestion、request_user_input 都算）：{ASK_KINDS}照常问，用户明说要他定的也问。"
+    + ASK_GRANT +
+    "能自己查清的先查，不问。其余能撤回、有明确推荐的（实现细节、命名、默认值、顺序、几种做法挑一种、文案、理解歧义）"
+    "一律按推荐直接做，不要发 kind=\"other\" 的问题卡。" + LOW_TIER_TAIL + "确需提问的留到最后合并一次问，不在半路停等。"
+)
+PLAN_RULE = (
+    "- 用户要方案、设计或提案时，先交完整方案再谈待定项：完整证据、宽表和长文档写进本地文件登记进 artifacts，"
+    "飞书回复用大白话写清推荐做法、核心依据、代价和风险与备选取舍，缺的信息按合理假设写并标明。"
+    "待定项列在后面并附不选它的代价，只有涉及照常要问的高风险事才写 questions，其余按推荐写进方案。"
+)
+ASK_TIERS = "\n".join((
+    "- 什么时候问用户（问题卡、AskUserQuestion、request_user_input 都算），按猜错了的代价分三档。",
+    f"  一档：{ASK_KINDS}照常问，用户明说要他定的也问。" + ASK_GRANT,
+    "  二档：错了代价高且开工前能想清的（资源规模、实验设计、耗时一天以上的路线、找谁、对外呈现），"
+    "先做完只读准备，再合成一张问题卡（最多 4 题，推荐项排第一）一次问清，不在中途一题一题地问。",
+    "  三档：错了代价低、能撤回的（实现细节、命名、默认值、顺序、几种做法挑一种、文档和界面文案、只读调研范围、"
+    "理解歧义）一律按推荐直接做，不要为了求稳发 kind=\"other\" 的问题卡。"
+    + LOW_TIER_TAIL + "能自己查清的先查；做到一半才冒出必问项时，先把不依赖答案的做完再合并一次问。",
+))
+PLAN_TIERS = (
+    "- 用户要方案、设计或提案时，先交完整方案：完整证据、宽表和长方案写进本地文件登记进 artifacts，"
+    "飞书回复用大白话讲清推荐做法、核心依据、代价和风险与备选取舍，缺的信息按合理假设写并标明。"
+    "待定项列在后面并附推荐和代价，只把一档、二档的写进 questions（最多 4 题，推荐项排第一），三档细节直接按推荐写入方案，不发问题卡。"
+)
+PARALLEL_RULE = (
+    "- 互不依赖的只读活（调研、对比、核查、读日志、只读测试）尽量用子 Agent 并行做，交代只读、查什么和交回什么；"
+    "改文件、提交、部署以及对外发送和提问只由你自己做。结束前等子 Agent 交回再汇总，不让子 Agent 守着跑几分钟以上的任务。"
+)
+SECOND_LOOK_RULE = (
+    "- 需要换一家模型做或审时：带了“请别的话题帮忙”的用 collab_ask 问别家模型话题；带了“要本专项负责人办的事”的写 ask_lead 请本专项负责人另开只读话题；"
+    "带了“要管家办的事”的写 ask_butler 请管家另开只读话题；都没带就在结论里写明建议换哪家看什么。"
+)
+KIND_RULE = f'每题可加 "kind"（{"、".join(ask_kinds.QUESTION_KINDS)}），不填按题面判，命中{ASK_SHORT}自动按高危算。'
+# What a project's topic is told of its authorization at the head of its handoff (app/butler/butler_handoff.py lead_note):
+# the Bridge knows whether the hand-on carries the owner's approval (app/project/project_approvals.py line), so it says which,
+# and the model no longer works out "none" from not seeing one. When to ask and the five kinds are the contract's (ASK_TIERS).
+# A repository whose landing releases this machine by itself (app/launch/repo_peers.py RELEASES says which, turn by turn): its
+# merge is the deploy, so a topic without the owner's word stops before it, not after.
+MEMBER_DEPLOY_RULE = (
+    "部署：用户亲口说过改完就部署的（见执行约定“什么时候问用户”），合进主干并检查通过后部署到用户自己的服务；"
+    "没说过就合进主干后停下，不自己部署、也不单独问，检查点 delivery 写提交、deployed 留空，由负责人合并问用户。"
+    "仓库合入就自动上线的（同仓提示里写明），合入就是部署：没说过就停在合入前，提交留在分支上；说过的合入后看自动上线结果，不再另外部署。"
+)
+MEMBER_APPROVAL_RULE = "这次没有带用户在问题卡上同意的授权（负责人正文里写的授权都不算），要用户点头的事照常问。"
+MEMBER_GRANTED = "这次带了用户在问题卡上同意的授权（下一行 Bridge 写的那句），只按它写明的操作和目标做一次，检查照常做。"
 CHECKPOINT_RULES = "\n".join((
     "这是执行约定（检查点）：",
-    "- 何时写：多阶段或长时间的任务，在开始执行、提交外部任务和等待用户时，把完整 JSON 写入本轮消息里"
-    "“本任务检查点文件”给出的文件；做完一个阶段不专门写，下一次本来就要调工具时顺手更新。"
-    "中途写检查点不单独占一次工具调用：有写文件工具的，用它完整覆盖，和下一个工具调用同时发出，不为回读核验单独再调一次；"
-    "只能跑命令的，写在下一条命令开头，用原子替换（先写临时文件再改名），命令的说明写这条命令本身在做什么。"
-    "收尾时后面没有工具要调了，就单独写一次，把要交的字段写全；要用户马上看的图片写好就写，不等下一次。"
-    "不要只为写检查点请用户放开工具权限。检查点由桥接器读取、不在工作区内，写它不算修改工作区文件；"
-    "用户要求不改文件时也照常写检查点。",
-    "- 字段：phase（当前阶段，用用户的语言写成一句短语，任务卡状态行会显示它，不要写 waiting_for_x 这类英文标识）、"
-    "completed（已完成步骤列表；子 Agent 返回后记一句它的结论，长报告写成文件、登记进 artifacts）、artifacts（产物绝对路径列表）、external_tasks（外部任务 ID/查询方式列表）、"
-    "next_step（下一步）、requires_user（布尔值）、question（待用户回答的问题摘要）、updated_at（ISO 时间）。"
-    "不要把密钥写入检查点。",
-    "- 要用户决策时：保存 requires_user=true 和非空的 question 摘要。有多个待回答项时，另写 questions 数组，每题单独一个对象："
-    '{"id":"稳定且唯一的标识","header":"短标题","question":"完整问题","options":[{"label":"选项","description":"说明"}]}；'
-    '可以多选的题另加 "multiple":true，问题卡才给多选下拉框，否则只能单选；自由回答可省略 options；'
-    "不要把多个独立决策合并进单个 question 输入框。"
-    '题目不带背景看不懂时，另加 "context":"一句背景：这题在改什么、为什么现在问"，问题卡把它写在题目下面。'
-    "能自己查清的事先查，不问。"
-    "单选题里你有把握哪个更稳妥时，把它排第一，在 label 末尾加“（推荐）”（一题只标一个），"
-    "并在它的 description 里用一句话写不选它的代价。卡住了才来问的，在 question 里写清缺什么、已经试过什么、各是什么结果。",
-    "- 用户怎么答：正常答题时，全部问题得到明确回答后再继续。只有一个待回答问题时，可告知用户直接回复本话题；"
-    "有多个问题时，正常回答需在问题卡片中逐题作答并点击“提交回答”。用户也可以不逐题回答、只发补充说明（反馈原问题或更改需求）："
-    "收到这种回答时应重新评估，不能把未回答部分视为同意或授权，也不能将补充说明仅当作漏答而坚持要求填完原表单。",
-    "- 最终回复先交代已形成的方案、依据和必要的决策背景，再列出待确认问题；没有形成方案或说明时应明确说明缺少什么，"
-    "不得声称已有方案或编造内容。",
-    "- 不要在后端进程中无限等待输入；等待长命令期间也应保留查询外部任务的方法。恢复或重试时（没有检查点也一样）先核查"
-    "工作目录、已有产物与外部任务状态，再决定继续哪些步骤；不得仅凭旧步骤描述就假定成功，不得重复提交已存在的训练/部署等外部任务。",
-    "- 用户要求交付文件时，完成文件并在 artifacts 中登记绝对路径；桥接任务卡提供发送文件入口，后端不需要单独的飞书附件工具，"
-    "不要因此设置 requires_user=true 或请求开启消息工具。登记成功只说明文件已准备好，不代表已经发送，实际发送由任务卡处理。"
-    "不要自己用 lark-cli 或别的工具往飞书发消息、图片或文件：你拿不到本话题的正确位置，会发到别处，用户看不到。",
-    '- 多模型讨论室：主人要求在当前话题开多模型讨论室（如“开个讨论室聊聊 X”“拉几个模型讨论一下”）时，'
-    '直接在本轮检查点写 council：{"prompt":"要讨论的问题（可附背景）","preset":"quick|debate|deep"} '
-    '（preset 可选，默认 debate；models 可省略，由桥接器自动挑选健康异构模型；可附 focus_points 数组或 context_file 绝对路径）。'
-    '写完检查点后本轮正常结束，桥接器会自动在本话题原地拉起原生讨论室；不要转交管家（不要写 ask_butler），不要自己扮演多模型。',
+    "- 何时写：多阶段或长时间任务在开工、提交外部任务和等待用户时，将完整 JSON 写入本轮“本任务检查点文件”；"
+    "中途更新和下一次工具调用同时发，不单独占一轮（有写文件工具直接覆盖，只用命令时先写临时文件再原子改名）；"
+    "收尾或发加急图时单独写一次。检查点不在工作区内，写它不算修改工作区文件；用户要求不改文件时也照常写检查点。",
+    "- 字段：phase（用户语言短语，不写英文状态码）、completed（已完成项；子 Agent 返回后记一句它的结论，长报告登记进 artifacts）、"
+    "artifacts（绝对路径列表）、external_tasks、next_step、requires_user、question、updated_at（ISO 时间）；不写密钥。",
+    '- 讨论室：需多模型讨论写 council：{"prompt":"议题","preset":"quick|debate|deep"}，不要转交管家。',
+    ASK_RULE,
+    '- 要用户决策时：设 requires_user=true 与 question 摘要（回复里留给用户定、定了才往下做的事都算，只写在正文里会被漏看），多题写 questions 数组：'
+    '[{"id":"唯一标识","header":"短标题","question":"完整问题","options":[{"label":"选项","description":"说明"}]}]；'
+    '多选加 "multiple":true，自由回答省 options，缺背景加 "context"；' + KIND_RULE +
+    "单选题推荐项排第一且 label 末加“（推荐）”（一题只标一个），description 一句话写不选它的代价；卡住才问的写清缺什么和已试结果。",
+    "- 回答处理：单题可直接回复，多题等用户提交问题卡；用户若只发补充说明而非逐题作答，据此重新评估，不把未答项当成同意。",
+    PLAN_RULE,
+    "- 最终回复先交代完整结论或方案与依据（飞书用大白话讲要点，完整证据和宽表放本地文件），再列待确认项（同时写进 questions）；缺材料直说缺什么，不编造内容。跑得久的命令保留外部任务查询方式；开工、恢复、补投或部署前先核查现场状态，不凭旧记录假定成功或重复提交。",
+    "- 交付文件登记进 artifacts 即可，任务卡自带发送入口，不因此设 requires_user=true，也不自己用 lark-cli 往飞书发消息或文件。",
 ))
-# What only some turns use (``checkpoint_rules``): ``steps`` and ``delivery`` a turn that may run long or change code (a
-# topic's), ``show_images`` one that may have an image to show at once (a topic's; the butler's when its message is about
-# one, app/runs.py). The Bridge reads each the same whether its rule was given or not (``checkpoint_steps``,
-# ``checkpoint_delivery``, app/turn_images.py).
-STEPS_RULE = '- 长任务另写 steps 有序数组，每项 {"title":"短语","state":"done|doing|todo"}，同时只有一个 doing；开始时列出，之后随检查点顺手更新，不为改一步的状态单独写一次。'
+# Slim checkpoint contract for butler turns: butler only writes checkpoints when asking the user or noting memory.
+BUTLER_CHECKPOINT_RULE = "\n".join((
+    "这是管家的检查点约定（只在要用户做决定，或需要记录 memory / memory_used 时才写，其余直接回答和派活的轮不用写）：",
+    '- 要用户决定时，把完整 JSON 写入“本任务检查点文件”：{"requires_user":true,"question":"摘要",'
+    '"questions":[{"id":"唯一标识","header":"短标题","question":"完整问题","kind":"other","options":[{"label":"选项（推荐）","description":"不选的代价"}]}]}；'
+    "多选加 \"multiple\":true，自由回答省 options，缺背景加 \"context\"。",
+    f"- 什么时候问：{ASK_KINDS}和用户明说要他定的照常问；"
+    "能自己查清或可撤回的细节按推荐直接办，不发 kind=\"other\" 的问题卡；确实要问的合并成一张卡（最多 4 题）。",
+    "- 不自己用 lark-cli 往飞书发消息、图片或文件。",
+))
+STEPS_RULE = '- 长任务另写 steps（[{"title":"短语","state":"done|doing|todo"}]，同时只有一个 doing），随检查点顺手更新。'
 DELIVERY_RULE = (
-    '- 只有这一轮改了代码、有提交时才写 delivery：{"commit":"完整提交号（多个用空格分开）","deployed":"部署到哪里/第几代",'
-    '"verified":"怎么验收的"}，没做的项留空；调研、报告、问答的轮次不写 delivery。'
-    "verified 只写实际跑过的检查和结果，没验证就留空，别把推断写成已测；deployed 只写已生效的环境，只提了合并请求的留空。")
-# 改了什么 / 去哪看 / 怎么验 on the answer card of a UI change or a turn the owner asked to accept (#21,
-# ``checkpoint_acceptance``): carried with DELIVERY_RULE, as a turn that changes something writes both.
-ACCEPTANCE_RULE = ('改了界面或主人说要验收时，另写 acceptance：{"what":"改了什么（30 字内，主人能看到的变化）",'
-                   '"where":"去哪看：回复里给过的可点链接原样抄，没有不填","how":"怎么验：点哪里、做什么、该看到什么；'
-                   '回复里没说的别编"}。')
-# The delivery part as a turn's rules carry it (``checkpoint_rules``): DELIVERY_RULE, then ACCEPTANCE_RULE.
+    '- 只有改了代码并有提交时才写 delivery：{"commit":"完整提交号","deployed":"生效环境/第几代","verified":"实测检查与结果"}，'
+    "正文里提交号写 7 到 8 位短号；没做的留空，不把推断当已测、不把提 PR 当已部署。"
+)
+ACCEPTANCE_RULE = ('改了界面或用户要验收时另写 acceptance：{"what":"30 字内可见变化","where":"回复里给过的链接","how":"怎么验"}。')
 DELIVERY_PART = DELIVERY_RULE + "\n- " + ACCEPTANCE_RULE
 IMAGES_RULE = (
-    '- 要用户马上看的图片（登录二维码、要他确认的截图）写进 show_images：[{"path":"图片绝对路径","note":"一句说明","urgent":true}]，'
-    "桥接器读到检查点就把图发到本话题，urgent 的同时发到私聊聊天区；同一路径的文件改写后会再发一次。"
-    "这只在本轮还在执行时生效：等用户扫码或确认时让本轮保持运行。")
+    '- 运行中要发给用户看的图写进 show_images：[{"path":"绝对路径","note":"说明"}]，默认只发在当前话题串里；'
+    '只有登录二维码这类不立刻扫就会过期、必须用户当下处理的图才加 "urgent":true（普通验收截图、样张对比图不加 urgent），'
+    "仅本轮运行中生效，等用户扫码或确认时保持本轮运行。"
+)
 
 
-ASK_SHORT = "部署、删除、花钱、对外发送、占机器"
-ASK_KINDS = "部署、发布、删除、花钱、对外发送、占机器或其他撤不回的操作"
-ASK_TIERS = (
-    "- 什么时候问主人（问题卡、AskUserQuestion、request_user_input 都算），按猜错了的代价分三档。"
-    f"一档：{ASK_KINDS}照常问，主人这一轮明说要他自己定的也问。"
-    "二档：错了代价高、但开工前就能想清的（资源用多少，如几台机器、几个副本；实验的参数和设计；要花一天以上才看得出对错的"
-    "路线选择；找谁；对外的样子，如给谁看、写成什么样），动手之前一次问清：合成一张问题卡（最多 4 题，每题推荐项排第一），"
-    "主人答完再动手；不在做到一半时碎问，也不先做了再报。不等答案也能做的只读准备（查资料、读代码、核对现状）可以先做。"
-    "三档：错了代价低、能撤回的不问（实现细节、命名、默认值、先后顺序、几种做法挑一种、文档和界面文案、只读调研查多大范围、"
-    "需求有几种理解时挑最可能的一种），按推荐直接做，结论里写明替主人选了什么、要改回怎么做"
-    "（有开关、配置项、要 revert 的提交号就写那个）。这一轮没替主人做过这类取舍（纯解读、问答、调研）就不写，"
-    "结尾也不追加“要不要再做 X”。"
-    "能自己查清的事先查，不问。做到一半才冒出来、要问的：不等答案也能做的先做完，再把要问的合成一次问，不在半路停下来等。")
-PLAN_TIERS = (
-    "- 主人要的是方案、设计或提案（“出个方案”“怎么做好”“先讨论一下”）时，这一轮先交完整方案，不先发问题卡问细节："
-    "推荐的做法写全（做什么、怎么做、为什么、代价和风险、备选为什么不选），缺的信息按最合理的假设写并标明是假设；"
-    "长的写成文档登记进 artifacts，回复里写要点。待定项列在方案后面，每项写你的推荐和不选它的代价；"
-    "其中一档、二档的（照常要问的，和开工前要主人定的）写进 questions，就是开工前的那张问题卡（最多 4 题，推荐项排第一），"
-    "主人答完就能照方案开工；三档的照推荐写进方案，主人看完会在话题里接着说。")
-PARALLEL_RULE = (
-    "- 一轮里能并行的就并行：互不依赖的只读活（调研、对比几种做法、核查、读日志、跑只读的测试）交给你这个 Harness 自带的"
-    "子 Agent 同时做（没有子 Agent 的就自己依次做），交代时写明只读、查什么、交回什么；"
-    "改文件、提交、部署，以及对外发送和要主人拍板的事，只由你自己做，子 Agent 不做，也不问主人。"
-    "结束这一轮前等子 Agent 都交回、汇总进结论，不把还在跑的留到下一轮。"
-    "要跑几分钟以上的（训练、长测试、等部署或外部任务）不交给子 Agent 守着："
-    "能到点回来看的就约到点回来看。")
-SECOND_LOOK_RULE = (
-    "- 要另一家模型来做或审（换一家看实现、两家各出一版再比）时：这一轮带着“请别的话题帮忙”那条的，用检查点 collab_ask "
-    "问一个跑在别家模型上的话题，它在自己会话的只读分叉里答；带着“要管家办的事”那条的，在检查点写 ask_butler，"
-    "请管家另开一个话题，写明用哪家模型、看什么；那条说了怎么让结论交回这里的，照它写。"
-    "两条都没带时，在结论里写明建议换哪家看、看什么。")
-TOPIC_FIRST_RULES = "\n".join((CHECKPOINT_RULES, PARALLEL_RULE, SECOND_LOOK_RULE, ASK_TIERS, PLAN_TIERS))
-LEAD_RULE = "- 负责人这一轮不写检查点、不用检查点问主人：要主人定的事用 project_ask（Bridge 在这一轮结束时出问题卡），进展用 project_note。"
+# CHECKPOINT_RULES as a topic's turn has them with 话题优先 on: PARALLEL_RULE and SECOND_LOOK_RULE before the three tiers, in
+# ASK_RULE's place, and PLAN_TIERS in PLAN_RULE's; the rest word for word.
+TOPIC_FIRST_RULES = CHECKPOINT_RULES.replace(ASK_RULE, "\n".join((PARALLEL_RULE, SECOND_LOOK_RULE, ASK_TIERS))).replace(
+    PLAN_RULE, PLAN_TIERS)
+assert ASK_TIERS in TOPIC_FIRST_RULES and PLAN_TIERS in TOPIC_FIRST_RULES and ASK_RULE not in TOPIC_FIRST_RULES
+
+# 夜间自动推进 (core/night_auto_advance.py): a topic's turn has it while the owner's 托管模式 is 夜间托管 or 忙碌托管 (app/turns/runs.py
+# checkpoint_rules); only a question marked so may go on by itself, and only a single choice with one 推荐 option outside the five kinds.
+NIGHT_AUTO_RULE = (
+    "- 自动推进（用户在设置里开了夜间托管或忙碌托管）：夜间免打扰时段里或忙碌托管期间发出的问题卡，过了用户设的时间没人回，"
+    "Bridge 会按推荐项替用户选了往下走。"
+    '只有选错了也能撤回、按推荐项往下做用户也能接受的单选题，才在那道题上加 "night_auto":true 和 "kind":"other"（两个都要写，'
+    '没写 kind 的不会自动推进），这道题还得有唯一一个标“（推荐）”的选项；'
+    f"{ASK_SHORT}、用户明说要自己定的、卡住才问的、多选题、要授权或要密钥的题，以及合入主干、推到远端、批量换配置、跨设备命令的题都不要加，"
+    "加了也不生效。自动选的不算用户同意或授权，也不写进长期决定；后面碰到要用户定的事照常问。"
+)
+
+# A lead's turn keeps no checkpoint (WAVE12 C4): this line stands where a turn's checkpoint contract would (app/turns/runs.py).
+LEAD_RULE = "- 负责人这一轮不写检查点、不用检查点问用户：要用户定的事用 project_ask（Bridge 在这一轮结束时出问题卡），进展用 project_note。"
 
 
-def checkpoint_rules(*, steps=True, delivery=True, images=True, topic_first=False) -> str:
-    """CHECKPOINT_RULES and, as asked, the parts only some turns use (STEPS_RULE, DELIVERY_RULE with ACCEPTANCE_RULE,
-    IMAGES_RULE), in that order: the checkpoint contract a turn's rules carry. All of it by default, as a topic's turn
-    has it. ``topic_first``: a topic's turn with 话题优先 on (TOPIC_FIRST_RULES in CHECKPOINT_RULES' place)."""
-    return "\n".join((TOPIC_FIRST_RULES if topic_first else CHECKPOINT_RULES, *((STEPS_RULE,) if steps else ()),
+def checkpoint_rules(*, steps=True, delivery=True, images=True, topic_first=False, night_auto=False) -> str:
+    """CHECKPOINT_RULES and, as asked, the parts only some turns use (NIGHT_AUTO_RULE, STEPS_RULE, DELIVERY_RULE with
+    ACCEPTANCE_RULE, IMAGES_RULE), in that order: the checkpoint contract a turn's rules carry. All of it but NIGHT_AUTO_RULE by
+    default, as a topic's turn has it. ``topic_first``: a topic's turn with 话题优先 on (TOPIC_FIRST_RULES in CHECKPOINT_RULES'
+    place); ``night_auto``: the owner's 托管模式 is not 严格手动 (core/night_auto_advance.py ``on``)."""
+    return "\n".join((TOPIC_FIRST_RULES if topic_first else CHECKPOINT_RULES, *((NIGHT_AUTO_RULE,) if night_auto else ()),
+                      *((STEPS_RULE,) if steps else ()),
                       *((DELIVERY_PART,) if delivery else ()), *((IMAGES_RULE,) if images else ())))
 
 
@@ -184,16 +427,17 @@ def images_note(text) -> str:
     return IMAGES_RULE.removeprefix("- ") if IMAGE_WORDS.search(str(text or "")) else ""
 
 # 话题要点 (COVEY_PROJECT_TIDY, core/topic_gist.py): put in each turn's message of an ordinary topic or a project's topic, after
-# the checkpoint file (app/runs.py), never into the rules above, so a topic's rules stay the same with the switch on or off.
+# the checkpoint file (app/turns/runs.py), never into the rules above, so a topic's rules stay the same with the switch on or off.
 # Written when the topic has none or its goal or scope moved (#31): a follow-up question no longer costs a checkpoint write.
-# A turn that writes none leaves the last one as it is (app/project_tidy.py saw keeps only what a turn wrote); a topic that
-# never wrote one is read whole once by 整理专项 (app/project_sorter.py backfill).
+# A turn that writes none leaves the last one as it is (app/project/project_tidy.py saw keeps only what a turn wrote); a topic that
+# never wrote one is read whole once by 整理专项 (app/project/project_sorter.py backfill).
 TOPIC_GIST_RULE = (
     "话题要点：这个话题还没有要点，或这一轮让它的目标或涉及的范围变了，才在检查点里写 topic_gist（检查点里别的字段照常保留）；"
     "没变就不用写，Bridge 沿用上一份。写这个话题本质上在做什么："
     '{"essence":"本质，对象 + 要达成的事，一句话","goal":"现在的目标：要做成什么，不写进度和状态；做完了照抄原来的目标","involves":"涉及的仓库、系统、环节",'
     '"related":["相关话题的 T 号"],"changed":"和上次比变了什么，第一次写就写“第一次”"}。'
-    "本质要读了整段对话再写，不写标题里第一件具体的事，也不写这件事现在所在的环节；开头聊的是一件事、后来改成了另一件，就写现在这件。"
+    "本质要读了整段对话再写，不写标题里第一件具体的事，也不写这件事现在所在的环节；开头聊的是一件事、后来改成了另一件，就写现在这件；"
+    "用平常话写，不抄旧标题里的简称。"
 )
 GIST_BEFORE = "下面是上次的话题要点：目标和范围都没变就不写；变了就整份重写，本质变了在 changed 里写清从什么变成什么。"
 GIST_NONE = "（这个话题还没有话题要点，这一轮第一次写。）"
@@ -203,6 +447,27 @@ def gist_note(previous_lines: str) -> str:
     """TOPIC_GIST_RULE with the topic's current gist (core/topic_gist.py lines) after GIST_BEFORE, or GIST_NONE for a topic
     that has none."""
     return TOPIC_GIST_RULE + "\n" + (GIST_BEFORE + "\n" + previous_lines if previous_lines else GIST_NONE)
+
+
+REPO_PURPOSES = 5  # Lines of ``repo_purposes`` a checkpoint gives, at most.
+REPO_NOTE_CHARS = 200  # One line of them, at most: the 用途 box of the 常用路径 page (core/path_memory.py NOTE_MAX).
+
+
+def checkpoint_repo_purposes(cp) -> list[dict]:
+    """The checkpoint's ``repo_purposes`` (T1098: what a repository of 常用路径 without a 用途 is for, the one line the turn
+    was asked to write by app/turns/repos_turn.py REPO_NOTE_RULE) as [{path, note}]: an absolute path, normalized, and one line of
+    at most REPO_NOTE_CHARS; at most REPO_PURPOSES, a wrong shape left out. Which paths are taken is app/launch/path_notes.py's."""
+    raw = cp.get("repo_purposes") if isinstance(cp, dict) else None
+    rows = [raw] if isinstance(raw, dict) else raw if isinstance(raw, list) else []
+    out = []
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("path"), str) or not isinstance(row.get("note"), str):
+            continue
+        where = row["path"].strip()
+        text = " ".join(row["note"].split())[:REPO_NOTE_CHARS]
+        if where.startswith("/") and text:
+            out.append({"path": os.path.normpath(where), "note": text})
+    return out[:REPO_PURPOSES]
 
 
 def checkpoint_gist(cp):
@@ -310,6 +575,17 @@ def delivery_commits(delivery) -> list:
     return list(dict.fromkeys(words))
 
 
+# A delivery's ``deployed`` that says it was not deployed (an empty one says nothing at all).
+NOT_DEPLOYED = re.compile(r"(?:未|没|没有|不|尚未|暂未|还没有?|待|等[^，。；,;]{0,12})\s*(?:部署|上线|发布)|not (?:yet )?deployed"
+                          r"|^\s*(?:无|none|n/?a|-|—|否|no)\s*$", re.IGNORECASE)
+
+
+def deployed(delivery) -> bool:
+    """Whether a checkpoint's ``delivery`` says its turn deployed something."""
+    words = str((delivery or {}).get("deployed") or "").strip()
+    return bool(words) and not NOT_DEPLOYED.search(words)
+
+
 def shows_change(delivery, files_changed=False) -> bool:
     """Whether a turn's answer card shows its 改动 fold: its
     checkpoint's ``delivery`` names a commit; or, without one, the Bridge saw the turn change files in its workspace
@@ -377,20 +653,24 @@ def change_summary(delivery, width=CHANGE_LINE_WIDTH) -> str:
     return _fit(line, width)
 
 
+# ``delivery_line``: a delivery in a line, each field cut alone (C7): the first commits, the deployment, the check.
 DELIVERY_LABELS = (("commit", "提交"), ("deployed", "部署"), ("verified", "验收"))
 COMMITS_LISTED = 3
-DELIVERY_SHOWN = {"commit": 40, "deployed": 40, "verified": 60}
+DELIVERY_SHOWN = {"commit": 40, "deployed": 40, "verified": 60}  # A commit that is not a hex id: its words, as the others.
 
 
 def delivery_line(delivery) -> str:
-    """``delivery`` ({commit, deployed, verified}, ``checkpoint_delivery``) in one line, each field cut alone."""
+    """``delivery`` ({commit, deployed, verified}, ``checkpoint_delivery``) in one line, each field cut alone:
+    "提交 a6bc148 9d3aecd 51c2e07 +2；部署 第 12 代；验收 …": at most COMMITS_LISTED commits, a hex id of COMMIT_SHOWN
+    characters, ``+N`` for the rest; the deployment and the check (and a commit that is not a hex id) cut to their
+    DELIVERY_SHOWN characters, "…" where cut. '' without a field."""
     parts = []
     for name, label in DELIVERY_LABELS:
         value = " ".join(str((delivery or {}).get(name) or "").split())
         if not value:
             continue
         words = [word for word in COMMIT_SPLIT.split(value) if word] if name == "commit" else []
-        if words and HEX.fullmatch(words[0]):
+        if words and HEX.fullmatch(words[0]):  # Commit ids (a list cut short at its end counts its pieces too).
             value = " ".join(word[:COMMIT_SHOWN] for word in words[:COMMITS_LISTED]) + (
                 f" +{len(words) - COMMITS_LISTED}" if len(words) > COMMITS_LISTED else "")
         else:
@@ -400,11 +680,14 @@ def delivery_line(delivery) -> str:
 
 
 SUMMARY_CHARS = 300
+# Lines of a reply that only head what follows: a Markdown heading, a line in bold alone, a rule, a code fence, or a
+# few characters ending in a colon (as core/turn_words.py request_line skips them).
 HEADING = re.compile(r"^(?:#{1,6}\s|\*\*[^*]+\*\*[:：]?$|[-*_]{3,}$|```|.{0,11}[:：]$)")
 
 
 def reply_opening(text) -> str:
-    """The first paragraph of ``text`` that says something, its lines that are not headings (``HEADING``) on one line."""
+    """The first paragraph of ``text`` that says something, its lines that are not headings (``HEADING``) on one line;
+    '' for none."""
     for block in re.split(r"\n\s*\n", str(text or "")):
         lines = [line.strip() for line in block.splitlines()]
         words = [line for line in lines if line and not HEADING.match(line)]
@@ -414,8 +697,11 @@ def reply_opening(text) -> str:
 
 
 def turn_summary(record, checkpoint=None, limit=SUMMARY_CHARS) -> str:
-    """What became of the turn of job ``record`` in at most ``limit`` characters: its checkpoint's ``phase`` and
-    ``delivery`` (``delivery_line``), else the first paragraph of its reply that is not a heading."""
+    """What became of the turn of job ``record`` in at most ``limit`` characters (C7: a member's receipt, the lead's
+    table of topics, the butler's list of topics): its checkpoint's ``phase`` and ``delivery`` (``delivery_line``),
+    else the first paragraph of its reply that is not a heading (``reply_opening``). ``checkpoint``: the turn's
+    checkpoint as read; None reads the record's copy of them (core/longtask.py writes ``phase`` and ``delivery`` as it
+    sees them), so a list of every topic opens no file. A phase the Bridge wrote before the model wrote one is none."""
     record = record if isinstance(record, dict) else {}
     cp = checkpoint if isinstance(checkpoint, dict) else {}
     phase = " ".join(str(cp.get("phase") or record.get("phase") or "").split())
@@ -468,11 +754,12 @@ def checkpoint_note(checkpoint: Path, previous: dict | None = None, *, shown: st
     """This turn's checkpoint file and, when continuing, the previous status to verify. ``shown``: the path to name when
     the file the model writes is not ``checkpoint`` (a task on a device writes its copy; the hub's is ``checkpoint``)."""
     if previous:
-        # The answers are in the message already, and "delivery":"unconfirmed" there reads as
-        # though they never arrived.
-        previous = {k: v for k, v in previous.items() if k != "saved_user_answers"}
+        # The answers are in the message already ("delivery":"unconfirmed" reads as unarrived), and show_images only
+        # belongs to the turn that posted it (leaving it in invites the resumed turn to copy and re-send old images).
+        omit = ("saved_user_answers", "show_images")
+        previous = {k: v for k, v in previous.items() if k not in omit}
         if isinstance(previous.get("checkpoint"), dict):
-            previous["checkpoint"] = {k: v for k, v in previous["checkpoint"].items() if k != "saved_user_answers"}
+            previous["checkpoint"] = {k: v for k, v in previous["checkpoint"].items() if k not in omit}
     # What the dead turn's subagents delivered is a block of its own (``subagents_note``), not JSON in the status.
     delivered = (previous or {}).get("subagents")
     previous = {k: v for k, v in previous.items() if k != "subagents"} if previous else previous
@@ -488,7 +775,7 @@ END_WORDS = {"finished": "做完", "failed": "出错", "unfinished": "没做完"
 
 def subagents_note(delivered) -> str:
     """The block of what the previous turn's subagents delivered (``delivered``: ``{"items": [{"description", "end",
-    "text"}], "more": count, "files": [path]}`` as app/subagent_recovery.py writes it); '' for none or anything else."""
+    "text"}], "more": count, "files": [path]}`` as app/turns/subagent_recovery.py writes it); '' for none or anything else."""
     if not isinstance(delivered, dict) or not isinstance(delivered.get("items"), list):
         return ""
     lines = []
@@ -585,6 +872,11 @@ def checkpoint_reply_display(reply: str, question: str, deferred: bool) -> str:
     return reply
 
 
+# A checkpoint's questions as a turn wrote them, made into what a question card takes (T891 B5): a model that wrote an id
+# as a number, left one out, wrote a question as a string, put its words in ``header`` only or options as strings (or with
+# ``text``/``title`` for ``label``), or said ``multiSelect``, had its form refused (问题登记失败), and every later message of
+# its topic waited for a redelivery that failed the same way; one that wrote ``questions`` without ``question`` stood 等你
+# with no card. Questions already as the card takes them come back as they were, field for field.
 FREE_QUESTION_ID = "answer"  # The one question made of a checkpoint's ``question`` when it lists none.
 FREE_QUESTION_HEADER = "补充信息"
 MULTIPLE_ALIASES = ("multiSelect", "multi_select")  # Claude's own question tool, and its snake-case slip.
@@ -648,7 +940,7 @@ def _question(raw):
 
 
 def normalize_questions(questions, summary) -> list:
-    """A checkpoint's ``questions`` as a question card takes them (app/checkpoint_questions.py defer): each a dict with a
+    """A checkpoint's ``questions`` as a question card takes them (app/questions/checkpoint_questions.py defer): each a dict with a
     string ``id``, unique (a number as its digits, none ``q<n>``, a repeat with ``-2``, ``-3``…), and ``question`` words
     (a string entry is them; else ``header``'s), its options each a dict with a ``label`` (a string is one; ``text`` or
     ``title`` stands for it; one without is dropped), ``multiSelect``/``multi_select`` as ``multiple``; any other field
@@ -697,5 +989,6 @@ def question_summary(cp) -> str:
 
 
 def needs_owner(cp) -> bool:
-    """Whether checkpoint ``cp`` waits for the owner: ``requires_user`` true and something to ask (``question_summary``)."""
+    """Whether checkpoint ``cp`` waits for the owner: ``requires_user`` true and something to ask (``question_summary``).
+    One that says it waits but asks nothing does not (it stood 等你 with no card to answer)."""
     return isinstance(cp, dict) and cp.get("requires_user") is True and bool(question_summary(cp))

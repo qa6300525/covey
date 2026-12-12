@@ -20,46 +20,45 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from support import requires_extension, REPO as ROOT, exec_tempdir, make_context, quiet
+from support import REPO as ROOT, make_context, quiet
 from support.fake_backends import FakeBackend, InstructedBackend
 from support.processes import wait_gone
 from support.world import harness_app
 from support.records import write_job, run_files, write_topic
 
 import covey.backends.claude.bridge as claude
-from covey.core import extensions
-from covey.app.group_menu import KIND as GROUP_MENU_KIND
-from covey.app.questions import recover_question_delivery
-from covey.app import outbox
+from covey.core import extensions, migrate
+from covey.app.panels.group_menu import KIND as GROUP_MENU_KIND
+from covey.app.questions.questions import recover_question_delivery
+from covey.app.turns import outbox
+from covey.app.memory import rules_sent
 from covey.app.app import BridgeApp
 from covey.app.availability import observe, snapshot
 from covey.app.card_actions import ACTIONS
-from covey.app.detached import queued_path, restart_blockers
+from covey.app.turns.detached import queued_path, restart_blockers
 from covey.cards.launch_config import SUBMIT_PREFIX
+from covey.cards.review import FOLD_CLOSE_KIND
 from covey.app.launch_models import available_models
 from covey.app.harnesses import components
 from covey.app.prompts import resume_reminders
-from covey.app.sessions import SYSTEM_RULES_DIR, mark_system_rules, started_with_system_rules
+from covey.app.turns.sessions import SYSTEM_RULES_DIR, mark_system_rules, started_with_system_rules
 from covey.app.topics import RetiredHarness, retired_notice
 from covey.app.unified import UnifiedBridgeApp
 from covey.backends.claude.bridge import CLAUDE_SPEC, ClaudeBackend
 from covey.backends.claude.argv import stream_argv
 from covey.backends.claude.sessions import ClaudeSessionStore
 from covey.backends.codex.bridge import CODEX_SPEC
-from covey.cards.redaction_panel import ROTATE as ROTATE_KIND
-from covey.cards.group_manager import KINDS as GROUP_KINDS
-from covey.cards.butler_panel import KINDS as BUTLER_PANEL_KINDS
-from covey.cards.redaction_panel import KINDS as REDACTION_KINDS
-from covey.cards.node_panel import KINDS as NODE_PANEL_KINDS
-from covey.cards.memory_panel import KINDS as MEMORY_PANEL_KINDS
-from covey.cards.digest import REMEMBER_KIND
+from covey.app.card_actions import GROUP_KINDS  # The retired 群聊 card's kinds: a click only gets one sentence (T987).
+from covey.cards.answer_card import MEMORY_ACCEPT_KIND
+from covey.cards.digest import MEMORY_KIND, WORKTREE_KIND
 from covey.cards.project_proposal import KINDS as TIDY_KINDS
-from covey.cards.settings_hub import KINDS as SETTINGS_KINDS
 from covey.cards.overview import DISMISS as OVERVIEW_DISMISS, UNDO as OVERVIEW_UNDO
 from covey.cards.board import KINDS as BOARD_KINDS
 from covey.cards.app_setup import SKIP as APP_SETUP_SKIP, START as APP_SETUP_START
 from covey.cards.welcome import KIND as WELCOME_KIND
 from covey.cards.web_login import KINDS as WEB_LOGIN_KINDS
+from covey.cards.batch_switch import KINDS as BATCH_SWITCH_KINDS
+from covey.cards.first_import import KINDS as IMPORT_KINDS
 from covey.cards.proxy_panel import KINDS as PROXY_PANEL_KINDS
 from covey.cards.proxy_resend import RESEND as PROXY_RESEND, SUGGEST as PROXY_SUGGEST
 from covey.cards.owner_send import (ASK as OWNER_SEND_ASK, DROP as OWNER_SEND_DROP, PICK as OWNER_SEND_PICK,
@@ -80,7 +79,6 @@ from covey.core.topics import read_topic, remember_topic_message
 
 
 class HarnessDefaultModelTest(unittest.TestCase):
-    @requires_extension()
     def test_entrypoints_share_top_tier_defaults_whatever_the_ignored_variables_say(self) -> None:
         # core/ignored_env.py's variables no longer set a default (2026-11-10): a fresh interpreter with each set
         # to something else still has the literal ones, in the module constants and in every parser.
@@ -98,14 +96,14 @@ class HarnessDefaultModelTest(unittest.TestCase):
                 "print(claude.DEFAULT_MODEL, claude.DEFAULT_EFFORT, claude.DEFAULT_CLAUDE_CMD, "
                 "claude.DEFAULT_CLAUDE_TIMEOUT, claude.SKIP_PERMISSIONS_DEFAULT, claude.LOGIN_SHELL_DEFAULT); "
                 "from covey.app.harnesses import components\n"
-                "for name, keys in (('maso', ('model', 'maso_end_wait', 'maso_timeout')), ('dsh', ('dsh_cmd',)), "
-                "('pi', ('pi_cmd',)), ('claude', ('no_skip_permissions', 'claude_login_shell'))):\n"
+                "for name, keys in (('dsh', ('dsh_cmd',)), "
+                "('claude', ('no_skip_permissions', 'claude_login_shell'))):\n"
                 "    parser = argparse.ArgumentParser(); components(name)[1].add_cli_args(parser)\n"
                 "    args = parser.parse_args([]); print(*(getattr(args, key) for key in keys))")],
             text=True, capture_output=True, check=True, env=env)
         self.assertEqual(probe.stdout.splitlines(), [
-            "gpt-6-astra max danger-full-access codex 0", "claude-fable-5 xhigh claude 0 True False",
-            "gpt-6-astra_reasoning_xhigh None 0", "dsh", "pi", "False False"])
+            " max danger-full-access codex 0", "claude-fable-5 xhigh claude 0 True False",
+            "dsh", "False False"])
 
 
 class HarnessSubprocessTest(unittest.TestCase):
@@ -176,6 +174,34 @@ class HarnessSubprocessTest(unittest.TestCase):
 
             self.assertTrue(wait_gone(pid_file))  # Killed with the group, before it could finish.
             self.assertFalse(marker.exists())
+
+    def test_a_stop_or_a_timeout_ends_a_command_left_holding_the_output_after_its_cli_exited(self) -> None:
+        # agy and dsh exit while a command they started keeps their stdout: a stop and a timeout waited on the leader,
+        # so neither came until that command ended (a 2 s stop took 25 s, a 3 s timeout returned 0 at 25 s).
+        with tempfile.TemporaryDirectory() as tmp:
+            for case in ("stop", "timeout"):
+                pid_file = Path(tmp) / f"{case}-pid"
+                child_code = (f"import os, pathlib, time; pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
+                              "time.sleep(30)")
+                parent_code = (  # The grandchild inherits stdout; the CLI says a line and exits at once.
+                    "import pathlib, subprocess, sys, time\n"
+                    f"subprocess.Popen([sys.executable, '-c', {child_code!r}])\n"
+                    f"f=pathlib.Path({str(pid_file)!r})\n"
+                    "while not (f.exists() and f.read_text()): time.sleep(.01)\n"
+                    "print('started', flush=True)"
+                )
+                cancel = threading.Event()
+
+                def on_line(_line: str) -> None:
+                    if case == "stop":
+                        threading.Timer(0.5, cancel.set).start()
+
+                started = time.monotonic()
+                with self.assertRaises(JobCancelled if case == "stop" else subprocess.TimeoutExpired):
+                    stream_subprocess_lines([sys.executable, "-c", parent_code], stdin_text=None,
+                                            timeout=0 if case == "stop" else 2, on_line=on_line, cancel_event=cancel)
+                self.assertLess(time.monotonic() - started, 15, case)
+                self.assertTrue(wait_gone(pid_file), case)
 
     def test_a_raising_line_handler_stops_the_command_group(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -384,26 +410,25 @@ class TwoStagePromptTest(unittest.TestCase):
         self.assertNotIn("最近的对话", prompt)
         self.assertNotIn("你是 Claude Code", prompt)
 
-    def _turn(self, backend, sid=None, *, user_text="帮我检查代码", history=None, message_id="om", options=None,
-              prompt_text=None):
+    def _turn(self, backend, sid=None, *, user_text="帮我检查代码", history=None, message_id="om", options=None):
         app = harness_app(CLAUDE_SPEC, backend, ClaudeSessionStore())
         quiet(app)
-        # An ordinary topic's turn: the one whose rules go at system level on a Harness with that channel.
-        ctx = make_context(self.root, options=options or {}, topic_id="t" * 32)
+        ctx = make_context(self.root, options=options or {}, topic_id="s" * 32)
         job = ReplyJob(job_id=1, user_text=user_text, chat_id="oc", message_id=message_id, timeout=0,
-                       history_snapshot=history, topic_id=ctx.topic_id, prompt_text=prompt_text)
+                       history_snapshot=history, topic_id=ctx.topic_id)
         job.checkpoint_path = str(self.root / "checkpoint.json")
         app.runs.generate_reply_for_worker(ctx, job, sid, None)
         for claimed in job.native_session_claims:  # Settled as the worker does, so the next turn may resume it.
             finish_native_session(ctx, CLAUDE_SPEC.name, claimed, job.bridge_run_id, True)
+        rules_sent.settle(ctx, job, "done")  # As app/turns/worker.py does: what the session has of its system-level rules.
         return backend.prompts[-1], job.checkpoint_path
 
     def test_a_backend_with_a_system_channel_gets_the_rules_there_on_every_turn(self) -> None:
-        for sid in (None, "11111111-1111-4111-8111-111111111111"):
+        session = "11111111-1111-4111-8111-111111111111"
+        for sid in (None, session):
             with self.subTest(resumed=bool(sid)):
-                if sid:  # A session that started with the rules at system level (see below for one that did not).
-                    mark_system_rules(make_context(self.root), CLAUDE_SPEC.name, sid)
-                backend = InstructedBackend(note="unit sandbox note")
+                # The first turn starts the session with the rules at the system level (see below for one that did not).
+                backend = InstructedBackend(note="unit sandbox note", sid=session)
                 prompt, checkpoint = self._turn(backend, sid)
                 rules = backend.instructions[-1]
                 self.assertTrue(rules.startswith("你是 Claude Code，通过飞书回复用户。"))
@@ -431,60 +456,98 @@ class TwoStagePromptTest(unittest.TestCase):
                      "本任务检查点文件：" + checkpoint):
             self.assertIn(part, resumed)
 
-    def test_a_resumed_turn_is_reminded_of_steps_delivery_and_images_only_where_the_topic_uses_them(self) -> None:
-        # 5.9 row 7: a new session's first message has the whole contract; a resumed turn, the part every turn uses and
-        # what the topic uses: steps once a turn of it listed steps, delivery once one changed code, show_images when
-        # the owner's words are about an image.
+    def test_a_resumed_turn_is_reminded_of_the_whole_contract_but_images_which_come_with_words_about_one(self) -> None:
+        # 5.9 row 7 then WAVE12 C9: a new session's first message has the whole contract; a resumed turn, all of it but
+        # show_images, the same text whatever the topic's earlier turns did (its version holds, app/memory/rules_sent.py), and
+        # show_images in its message when the owner's words are about an image (it used to follow ``_used``).
         app = harness_app(CLAUDE_SPEC, FakeBackend(), ClaudeSessionStore())
         quiet(app)
         ctx = make_context(self.root, topic_id="t" * 32)
         job = ReplyJob(job_id=3, user_text="接着做", chat_id="oc", message_id="om3", timeout=0, topic_id=ctx.topic_id)
+        lean = checkpoint_rules(images=False)
         self.assertEqual(app.runs.checkpoint_rules(ctx, job), checkpoint_rules())
-        self.assertEqual(app.runs.checkpoint_rules(ctx, job, resumed=True), CHECKPOINT_RULES)
-        resumed = app.runs._with_rules(ctx, job, "MSG", "", fresh=False, rules_session=False)
-        self.assertTrue(resumed.endswith("\n\n" + CHECKPOINT_RULES))
-        job.user_text = "登录要扫码，把二维码发我"
-        self.assertEqual(app.runs.checkpoint_rules(ctx, job, resumed=True), CHECKPOINT_RULES + "\n" + IMAGES_RULE)
-        job.user_text = "接着做"
+        self.assertEqual(app.runs.checkpoint_rules(ctx, job, resumed=True), lean)
+        self.assertEqual(lean, "\n".join((CHECKPOINT_RULES, STEPS_RULE, DELIVERY_PART)))
+        resumed = app.runs._with_rules(ctx, job, "MSG", "", system=False, fresh=False, rules_session=False)
+        self.assertTrue(resumed.endswith("\n\n" + lean))
         write_job(ctx.state_dir, "om1", job_id=1, topic_id=ctx.topic_id, chat_id="oc", backend="claude",
-                  status="done", steps=[{"title": "读代码", "state": "done"}])
-        self.assertEqual(app.runs.checkpoint_rules(ctx, job, resumed=True), CHECKPOINT_RULES + "\n" + STEPS_RULE)
-        write_job(ctx.state_dir, "om2", job_id=2, topic_id=ctx.topic_id, chat_id="oc", backend="claude",
-                  status="done", diff_json_path="/absolute/diff.json")
-        self.assertEqual(app.runs.checkpoint_rules(ctx, job, resumed=True),
-                         "\n".join((CHECKPOINT_RULES, STEPS_RULE, DELIVERY_PART)))
-        write_job(ctx.state_dir, "om3", job_id=3, topic_id=ctx.topic_id, chat_id="oc", backend="claude",
-                  status="running", delivery={"commit": "a6bc148"})  # This turn's own record counts for nothing.
-        write_job(ctx.state_dir, "om0", job_id=9, topic_id="u" * 32, chat_id="oc", backend="claude",
-                  status="done", delivery={"commit": "a6bc148"})  # Nor another topic's.
-        self.assertNotIn(IMAGES_RULE, app.runs.checkpoint_rules(ctx, job, resumed=True))
+                  status="done", steps=[{"title": "读代码", "state": "done"}], diff_json_path="/absolute/diff.json")
+        self.assertEqual(app.runs.checkpoint_rules(ctx, job, resumed=True), lean)
+        self.assertEqual(app.runs._images_note(ctx, job, resumed=True), "")
+        job.user_text = "登录要扫码，把二维码发我"
+        self.assertEqual(app.runs.checkpoint_rules(ctx, job, resumed=True), lean)
+        self.assertIn(IMAGES_RULE.removeprefix("- "), app.runs._images_note(ctx, job, resumed=True))
+        self.assertEqual(app.runs._images_note(ctx, job), "")  # A new session's rules have it already.
 
-    def test_the_harnesses_with_a_system_channel_get_the_rules_there_and_the_owners_words_as_the_message(self) -> None:
-        # Owner 2026-12-01: Claude Code's rules are appended to its system prompt and the message is the owner's words
-        # alone; the same for Codex, Pi, dsh and agy (owner 2026-12-02: agy's through the GEMINI.md of a home of its own).
-        from covey.backends.agy.bridge import AntigravityBackend
+    def test_a_light_topic_has_the_shorter_contract_on_every_turn_and_images_with_words_about_one(self) -> None:
+        # 轻量档 (T1213, app/turns/home_turn.py light): a quick read-only check opened with origin.light has no steps and no
+        # image rule, new session or resumed alike (the same text every turn); the image rule comes with words about one.
+        topic = "l" * 32
+        app = harness_app(CLAUDE_SPEC, FakeBackend(), ClaudeSessionStore())
+        quiet(app)
+        ctx = make_context(self.root, topic_id=topic, history_path=self.root / "state" / "topics" / topic / "history.jsonl")
+        job = ReplyJob(job_id=3, user_text="查一下", chat_id="oc", message_id="om3", timeout=0, topic_id=topic)
+        write_topic(ctx.state_dir, {"origin": {"kind": "main", "light": True}}, topic_id=topic)
+        short = checkpoint_rules(steps=False, images=False)
+        self.assertEqual(short, "\n".join((CHECKPOINT_RULES, DELIVERY_PART)))
+        self.assertEqual(app.runs.checkpoint_rules(ctx, job), short)
+        self.assertEqual(app.runs.checkpoint_rules(ctx, job, resumed=True), short)
+        self.assertEqual(app.runs._images_note(ctx, job), "")
+        job.user_text = "把登录二维码发我"
+        self.assertIn(IMAGES_RULE.removeprefix("- "), app.runs._images_note(ctx, job))
+        write_topic(ctx.state_dir, {"origin": {"kind": "main"}}, topic_id=topic)  # Not light: as before.
+        self.assertEqual(app.runs.checkpoint_rules(ctx, job), checkpoint_rules())
+
+    def test_a_home_topics_resumed_turn_keeps_the_home_block_and_a_backend_note_that_came_later(self) -> None:
+        """T900 W0-4: a resumed turn's reminder had the workspace block, not the rules' 主目录段, so from its second turn a
+        topic from the home lost its repo map and ``covey repo use``; and a backend note that came after the session
+        started never reached a resumed turn."""
+        topic = "h" * 32
+        app = harness_app(CLAUDE_SPEC, ClaudeBackend(), ClaudeSessionStore())
+        quiet(app)
+        ctx = make_context(self.root, topic_id=topic, history_path=self.root / "state" / "topics" / topic / "history.jsonl",
+                           options={"harness_id": "claude"})
+        job = ReplyJob(job_id=3, user_text="接着做", chat_id="oc", message_id="om3", timeout=0, topic_id=topic)
+        write_topic(ctx.state_dir, {"home_start": True}, topic_id=topic)
+        fresh = app.runs.bridge_rules(ctx, job)
+        resumed = app.runs._with_rules(ctx, job, "MSG", "", system=False, fresh=False, rules_session=False)
+        for part in (f"主目录：{self.root}", "常用路径：", "先遵守这里的 AGENTS.md", "covey repo add"):
+            self.assertIn(part, fresh)
+            self.assertIn(part, resumed)
+        self.assertNotIn("当前工作区：", resumed)  # The workspace block is the rules' only for a topic not from the home.
+        note = "后来才有的一条约束。"
+        self.assertNotIn(note, resumed)
+        with mock.patch.object(ClaudeBackend, "prompt_notes", lambda backend, ctx: (note,)):  # Came mid-topic.
+            resumed = app.runs._with_rules(ctx, job, "MSG", "", system=False, fresh=False, rules_session=False)
+            self.assertIn(note, resumed)
+            self.assertIn(resume_reminders(app.runs.backend_notes(ctx)), resumed)
+        # A topic from before the home keeps its workspace block, as the rules have it.
+        write_topic(ctx.state_dir, {}, topic_id=topic)
+        resumed = app.runs._with_rules(ctx, job, "MSG", "", system=False, fresh=False, rules_session=False)
+        self.assertIn(f"当前工作区：ws\n当前工作目录：{self.root.resolve()}", resumed)
+        self.assertNotIn("常用路径：", resumed)
+
+    def test_claude_and_codex_carry_the_rules_at_the_system_level(self) -> None:
+        # The owner's call of 11-28 (app/memory/rules_sent.py): beside the model's own system prompt (Claude Code's
+        # --append-system-prompt, Codex's developerInstructions), no longer in the message (11-02 to 11-28 they were).
         from covey.backends.codex.bridge import CodexBackend
-        from covey.backends.dsh.bridge import DshBackend
-        from covey.backends.pi.bridge import PiBackend
-        for real, system in ((ClaudeBackend, True), (CodexBackend, True), (PiBackend, True), (DshBackend, True),
-                             (AntigravityBackend, True)):
+        for real in (ClaudeBackend, CodexBackend):
             with self.subTest(backend=real.__name__):
-                backend = InstructedBackend(note="unit sandbox note", sid=str(uuid.uuid4()))
+                sid = str(uuid.uuid4())
+                backend = InstructedBackend(note="unit sandbox note", sid=sid)
                 backend.capabilities = real().capabilities
                 first, _ = self._turn(backend)
-                self.assertEqual(bool(backend.instructions[-1]), system)
-                self.assertEqual(backend.user_messages[-1], "帮我检查代码" if system else None)
-                self.assertEqual(first.startswith("你是 Claude Code，通过飞书回复用户。"), not system)
-                resumed, _ = self._turn(backend, backend.sid)
-                self.assertEqual(bool(backend.instructions[-1]), system)
-                self.assert_lean(resumed, system)
-
-    def test_the_message_at_system_level_is_the_turn_s_own_text_with_its_attachments(self) -> None:
-        # A message with a file or a quote: its turn text (prompt_text) goes, not the bare words (user_text).
-        backend = InstructedBackend(sid=str(uuid.uuid4()))
-        backend.capabilities = ClaudeBackend().capabilities
-        self._turn(backend, user_text="看看这个", prompt_text="看看这个\n\n附件：/absolute/a.png")
-        self.assertEqual(backend.user_messages[-1], "看看这个\n\n附件：/absolute/a.png")
+                self.assertTrue(backend.instructions[-1].startswith("你是 Claude Code，通过飞书回复用户。"))
+                self.assertIn(CHECKPOINT_RULES, backend.instructions[-1])
+                self.assertFalse(first.startswith("你是 Claude Code"))
+                self.assertNotIn(CHECKPOINT_RULES, first)
+                resumed, _ = self._turn(backend, sid)
+                self.assertIn(CHECKPOINT_RULES, backend.instructions[-1])
+                self.assert_lean(resumed, True)
+                with mock.patch("covey.app.memory.rules_sent.enabled", return_value=False):  # Off: in the message, as before.
+                    first, _ = self._turn(backend)
+                self.assertEqual(backend.instructions[-1], "")
+                self.assertTrue(first.startswith("你是 Claude Code，通过飞书回复用户。"))
 
     def assert_lean(self, prompt, lean):
         for part in (resume_reminders(), f"当前工作目录：{self.root.resolve()}", CHECKPOINT_RULES):
@@ -507,27 +570,25 @@ class TwoStagePromptTest(unittest.TestCase):
         self.assert_lean(resumed, False)
         self.assertIn("本任务检查点文件：" + checkpoint, resumed)
         self.assertNotIn("这个桥接器的约束", resumed)
-        # The message carries the rules: nothing at system level, and the whole message is sent.
-        self.assertEqual((backend.instructions[-1], backend.user_messages[-1]), ("", None))
+        self.assertIn(CHECKPOINT_RULES, backend.instructions[-1])  # Sent anyway: harmless if ignored.
         self.assertFalse(started_with_system_rules(make_context(self.root), CLAUDE_SPEC.name,
                                                    "22222222-2222-4222-8222-222222222222"))
 
-    def test_a_native_fork_carries_the_rules_in_its_messages(self) -> None:
-        # Its source's system prompt names the source topic's context file: the fork's message carries the rules.
+    def test_a_native_fork_inherits_its_source_mark(self) -> None:
         for marked in (True, False):
             with self.subTest(source_marked=marked):
                 source, forked = str(uuid.uuid4()), str(uuid.uuid4())
                 ctx = make_context(self.root)
-                if marked:
-                    mark_system_rules(ctx, CLAUDE_SPEC.name, source)
-                backend = InstructedBackend(sid=forked)
-                first, _ = self._turn(backend, options={"fork_session": source})
+                # The source session: begun with the rules at the system level, or without them.
+                with mock.patch("covey.app.memory.rules_sent.enabled", return_value=marked):
+                    self._turn(InstructedBackend(sid=source))
+                self.assertEqual(started_with_system_rules(ctx, CLAUDE_SPEC.name, source), marked)
+                first, _ = self._turn(InstructedBackend(sid=forked), options={"fork_session": source})
                 self.assertIn("最近的对话", first)
-                self.assertTrue(first.startswith("你是 Claude Code，通过飞书回复用户。"))
-                self.assertEqual((backend.instructions[-1], backend.user_messages[-1]), ("", None))
-                self.assertFalse(started_with_system_rules(ctx, CLAUDE_SPEC.name, forked))
+                self.assertEqual(started_with_system_rules(ctx, CLAUDE_SPEC.name, forked), marked)
+                self.assert_lean(first.split("用户最新的消息", 1)[1], marked)
                 resumed, _ = self._turn(InstructedBackend(sid=forked), forked)
-                self.assert_lean(resumed, False)
+                self.assert_lean(resumed, marked)
 
     def test_a_lost_or_unreadable_mark_means_the_fuller_message(self) -> None:
         sid, ctx = "33333333-3333-4333-8333-333333333333", make_context(self.root)
@@ -574,7 +635,6 @@ class TwoStagePromptTest(unittest.TestCase):
                 self.assertIn("\n用户最新的消息：\n第一行\n" if sid is None else "\n用户最新的飞书消息：\n第一行\n",
                               prompt)
 
-    @requires_extension()
     def test_runtime_notes_state_each_harness_mode(self) -> None:
         def rules(name, **ctx_fields):
             spec, backend, store = components(name)
@@ -587,10 +647,6 @@ class TwoStagePromptTest(unittest.TestCase):
                       rules("claude", skip_permissions=True))
         self.assertIn("桥接器只回答 AskUserQuestion，其他权限请求一律拒绝。",
                       rules("claude", skip_permissions=False))
-        maso = rules("maso")
-        self.assertIn("\n- 当前运行于独立 MASO 进程，", maso)
-        self.assertNotIn("。.", maso)
-        self.assertNotIn("progress note", maso)
 
     def test_the_previous_status_leaves_out_answers_the_message_already_has(self) -> None:
         saved = {"questions": [{"id": "q1", "question": "Q"}], "answers": {"q1": {"answers": ["A"]}},
@@ -640,7 +696,10 @@ class HarnessPermissionTests(unittest.TestCase):
 GONE = 'neeko'  # The OpenCode-based Neeko, removed.
 
 
-NOTICE = '本话题使用的 Neeko 已下架，不能继续。请在主聊天发送新消息，选择其他模型开始新话题。'
+# What a job of the removed Harness is told (app/topics.py retired_notice); its topic, frozen by core/migrate.py retired-topics
+# at the Bridge's start, gets FROZEN (core/topics.py RETIRED_TEXTS).
+NOTICE = '本机器人没有本话题用的 Harness（neeko），不能继续。请在主聊天发送新消息，选择其他模型开始新话题。'
+FROZEN = '这个话题用的 Harness 已下架，话题已停用、不能继续；请在主聊天发送新消息，选择其他模型开始新话题。'
 
 
 SCRIPT = Path(__file__).parents[1] / 'bin/covey_bridge.py'
@@ -664,6 +723,8 @@ class RetiredHarnessTests(unittest.TestCase):
         write_topic(self.topic, data)
         write_private_text(self.topic.history_path.parent / (GONE + '_session_id'), 'ses_old')
         self.state = self.ctx.state_dir
+        migrate.migrate(self.state)  # As the Bridge's start does before any event: the topic is frozen.
+        self.assertEqual(read_topic(self.topic)['retired'], 'harness')
 
     def build(self, *extra, log=lambda message: None):
         app = UnifiedBridgeApp(script_path=SCRIPT)
@@ -693,33 +754,47 @@ class RetiredHarnessTests(unittest.TestCase):
         event = {'chat_id': 'chat', 'sender_id': 'owner', 'message_id': 'reply-1', 'root_id': 'root', 'content': '继续'}
         self.app.handle_event(event, self.ctx)
         self.app.handle_event(event, self.ctx)  # A redelivered event is dropped on arrival.
-        self.assertEqual(self.sent(), [(NOTICE, self.app.voice.key('retired-harness', 'reply-1'))])
-        self.assertEqual(self.app.messenger.send_message.call_args.kwargs['reply_to_message_id'], 'root')
+        self.assertEqual(self.sent(), [(FROZEN, self.app.voice.key('retired-topic', 'reply-1'))])
+        # In the topic's thread: a reply to the message.
+        self.assertEqual(self.app.messenger.send_message.call_args.kwargs['reply_to_message_id'], 'reply-1')
         self.assertTrue(self.app.runtime.jobs.queue.empty())
         self.assertIsNone(find_job_record(self.state, 'reply-1'))
         self.assertFalse(self.topic.history_path.exists())
-        self.assertIn('message refused harness=neeko message=reply-1 outcome=retired_harness', self.logs)
+        self.assertIn(f'message refused topic={self.topic.topic_id[:12]} message=reply-1 outcome=retired_topic', self.logs)
+
+    def test_a_topic_the_migration_has_not_frozen_yet_is_still_refused(self):
+        # A start whose migration could not write the topic (it tries again at the next start): never rerouted.
+        data = read_topic(self.topic)
+        del data['retired']
+        write_topic(self.topic, data)
+        event = {'chat_id': 'chat', 'sender_id': 'owner', 'message_id': 'reply-3', 'root_id': 'root', 'content': '继续'}
+        self.app.handle_event(event, self.ctx)
+        self.assertEqual(self.sent(), [(NOTICE, self.app.voice.key('retired-harness', 'reply-3'))])
+        self.assertEqual(self.app.messenger.send_message.call_args.kwargs['reply_to_message_id'], 'root')
+        self.assertTrue(self.app.runtime.jobs.queue.empty())
+        self.assertIn('message refused harness=neeko message=reply-3 outcome=retired_harness', self.logs)
 
     def test_every_old_card_click_gets_the_notice_and_reaches_no_handler(self):
         remember_topic_message(self.state, self.topic.topic_id, 'chat', 'om_card')
-        # The 代答设置, 重新发送, 群管理, 旧敏感词看板链接卡, 管家 and 设置 cards' kinds (按建议回复 too) are not on task cards: they
-        # never route to a topic (tests/test_proxy_panel.py, test_group_chat.py, test_redaction_panel.py,
-        # test_butler_panel.py).
-        private = PROXY_PANEL_KINDS | GROUP_KINDS | BUTLER_PANEL_KINDS | SETTINGS_KINDS | {PROXY_RESEND, PROXY_SUGGEST, ROTATE_KIND}
+        # The 代答设置, 重新发送 and 群管理 cards' kinds (按建议回复 too) are not on task cards: they
+        # never route to a topic (tests/test_proxy_panel.py, test_group_chat.py).
+        private = PROXY_PANEL_KINDS | set(GROUP_KINDS) | {PROXY_RESEND, PROXY_SUGGEST}
         private |= set(extensions.card_kinds())  # An enabled extension's cards (tests/test_extension_cards.py).
         private |= {OVERVIEW_DISMISS, OVERVIEW_UNDO}  # 手上的事's 这些都不用回答了 and its 撤销 (tests/test_pins.py).
         private |= BOARD_KINDS  # The 看板's 刷新 and 记为看过 (tests/test_digest.py).
-        private |= {REMEMBER_KIND}  # 你反复说的 on the evening digest (tests/test_memory_candidates.py).
+        private |= {MEMORY_KIND}  # 整理记忆's 撤销 on the evening digest (tests/test_memory_tidy.py).
+        private |= {WORKTREE_KIND}  # 话题 worktree's 清掉 on the evening digest (tests/test_digest.py).
         private |= {APP_SETUP_START, APP_SETUP_SKIP}  # 飞书应用待补 (tests/test_app_setup.py).
         private |= WEB_LOGIN_KINDS  # 网页登录确认 (tests/test_web_login.py).
         private |= {WELCOME_KIND}  # 发这句 on the welcome card (tests/test_welcome.py).
         private |= {GROUP_MENU_KIND}  # A personal group's menu card (tests/test_personal_spaces.py).
-        private |= REDACTION_KINDS  # The 设置 card's 脱敏 tab (tests/test_redaction_panel.py).
-        private |= NODE_PANEL_KINDS  # The 设置 card's 设备 tab (tests/test_nodes.py).
-        private |= MEMORY_PANEL_KINDS  # The 设置 card's 记忆 tab (tests/test_memory_panel.py).
+        private |= {MEMORY_ACCEPT_KIND}  # 采纳 under an answer card's line (tests/test_settings_retired.py).
         private |= set(TIDY_KINDS)  # 整理专项's cards, the private chat's or a topic card's 移出 (tests/test_project_tidy.py).
         private |= {OWNER_SEND, OWNER_SEND_DROP, OWNER_SEND_PICK,
                     OWNER_SEND_ASK}  # The 代发草稿 card (tests/test_owner_send.py, test_ask_first.py).
+        private |= {FOLD_CLOSE_KIND}  # A click on 这一轮中途的汇报's text on a relay (tests/test_trace.py FoldCloseTest).
+        private |= BATCH_SWITCH_KINDS  # The 批量换配置 card (tests/test_batch_switch.py).
+        private |= IMPORT_KINDS  # The 首次导入 card (tests/test_first_import_card.py).
         clicks = [{'action_value': {'kind': kind, 'topic_id': self.topic.topic_id, 'job_id': 7, 'token': 'ab' * 8,
                                     'harness_id': GONE, 'binding_revision': 2}}
                   for kind in ACTIONS if kind not in private]
@@ -733,8 +808,8 @@ class RetiredHarnessTests(unittest.TestCase):
             forward.assert_not_called()
         outcomes = [line for line in self.logs if line.startswith('card action')]
         self.assertEqual(len(outcomes), len(clicks))
-        self.assertTrue(all('outcome=retired_harness' in line for line in outcomes), outcomes)
-        self.assertEqual(self.sent(), [(NOTICE, self.app.voice.key('retired-harness', f'ev_{i}')) for i in range(len(clicks))])
+        self.assertTrue(all('outcome=retired_topic' in line for line in outcomes), outcomes)
+        self.assertEqual(self.sent(), [(FROZEN, self.app.voice.key('retired-topic', f'ev_{i}')) for i in range(len(clicks))])
 
     def test_route_and_components_name_the_missing_harness(self):
         with self.assertRaises(RetiredHarness) as raised:
@@ -761,8 +836,8 @@ class RetiredHarnessTests(unittest.TestCase):
             'status': 'pending', 'native_live_question': True, 'request_id': 'que_1', 'questions': [],
             'live_question_proof': {'version': 1, 'backend': GONE}}))
         is_live = lambda d, **_: Path(d).name == live.name
-        with mock.patch('covey.app.detached.alive', side_effect=is_live), \
-                mock.patch('covey.app.detached.here', side_effect=is_live):
+        with mock.patch('covey.app.turns.detached.alive', side_effect=is_live), \
+                mock.patch('covey.app.turns.detached.here', side_effect=is_live):
             self.assertEqual([b['key'] for b in restart_blockers(self.state)], ['old-running'])
             recover_question_delivery(self.ctx, [a.questions for a in self.app.apps.values()], self.app.runtime.log)
             self.app.notify_stale_jobs(self.ctx)
@@ -777,7 +852,7 @@ class RetiredHarnessTests(unittest.TestCase):
         self.assertEqual(self.app.runtime.jobs.queue.qsize(), 0)
         self.assertEqual(sorted(self.sent()), [('任务 #2 停住了：' + NOTICE, self.app.voice.key('retired-stale', 'old-running')),
                                                ('任务 #3 停住了：' + NOTICE, self.app.voice.key('retired-stale', 'old-queued'))])
-        self.assertIn(f'task runner not adopted: {live.name} harness=neeko not in roster', self.logs)
+        self.assertIn(f'task runner not adopted: {live.name} KeyError', self.logs)  # Its Harness has no app here.
         self.assertIn('queued job not restored: old-queued.json harness=neeko not in roster', self.logs)
         maintain(self.state)
         self.assertEqual(sum(r['status'] == 'interrupted' for r in list_job_records(self.state, limit=0)), 2)
@@ -825,9 +900,11 @@ class RetiredHarnessTests(unittest.TestCase):
         self.assertEqual([row['backend'] for row in snapshot(self.state)], ['codex'])
 
     def test_a_harness_id_neither_routed_nor_named_retired_is_refused_without_its_name(self):
-        # A Harness removed without a RETIRED entry: its topics get the generic notice, its live config is ignored.
+        # A Harness removed without a RETIRED entry (or an extension's switched off): its topics are not frozen for good
+        # but refused by name, its live config is ignored.
         self.assertNotIn('gone', NAMES)
-        self.assertEqual(retired_notice('gone'), NOTICE.replace('Neeko', 'Harness'))
+        self.assertEqual(retired_notice('gone'), NOTICE.replace('neeko', 'gone'))
+        self.assertEqual(migrate.retirement({'harness_id': 'gone'}), '')
         config = self.root / 'harnesses.json'
         config.write_text(json.dumps({'harnesses': {'gone': {'args': ['--gone-cmd', '/opt/gone/bin']}}}))
         logs = []
@@ -835,16 +912,16 @@ class RetiredHarnessTests(unittest.TestCase):
         self.assertNotIn('gone', app.apps)
         self.assertIn('harness config ignores Harnesses not in the roster: gone', logs)
 
-    def test_a_kiro_topic_is_told_kiro_was_removed(self):
+    def test_a_kiro_topic_is_frozen_as_a_removed_harness_s(self):
         # The Kiro Harness went on 2026-11-01; its topics named no Harness until RETIRED had it (the owner, 2026-11-05).
         self.assertNotIn('kiro', NAMES)
-        self.assertEqual(retired_notice('kiro'), NOTICE.replace('Neeko', 'Kiro'))
+        self.assertEqual(migrate.retirement({'harness_id': 'kiro', 'model': ''}), 'harness')
 
     def test_neeko_next_is_retired_and_its_live_config_is_ignored(self):
         # Neeko CLI v3, removed 2026-11-02 (Neeko is no longer maintained). The live harnesses.json
         # still carries its options.
         self.assertNotIn('neeko-next', NAMES)
-        self.assertEqual(retired_notice('neeko-next'), NOTICE.replace('Neeko', 'Neeko Next'))
+        self.assertEqual(migrate.retirement({'harness_id': 'neeko-next'}), 'harness')
         config = self.root / 'harnesses.json'
         config.write_text(json.dumps({'harnesses': {'neeko-next': {'args': [
             '--neeko-next-cmd', '/opt/neeko/bin/neeko-next', '--neeko-next-business', 'neeko-workspace-app']}}}))
@@ -852,167 +929,3 @@ class RetiredHarnessTests(unittest.TestCase):
         app, _ = self.build('--harness-config', str(config), log=logs.append)
         self.assertNotIn('neeko-next', app.apps)
         self.assertIn('harness config ignores Harnesses not in the roster: neeko-next', logs)
-
-
-SETUP_SCRIPT = ROOT / "scripts/setup_harness_bridge.sh"
-
-
-class SetupHarnessTests(unittest.TestCase):
-    def setUp(self):
-        self.temp = exec_tempdir()
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        scripts = self.root / "scripts"
-        scripts.mkdir()
-        shutil.copyfile(SETUP_SCRIPT, scripts / SETUP_SCRIPT.name)
-        bin_dir = self.root / "bin"
-        bin_dir.mkdir()
-        shutil.copyfile(ROOT / "bin/covey_paths.py", bin_dir / "covey_paths.py")
-        (self.root / "covey/core").mkdir(parents=True)
-        for name in ("__init__.py", "core/__init__.py", "core/paths.py", "core/env.py"):
-            shutil.copyfile(ROOT / "covey" / name, self.root / "covey" / name)
-        package_dirs = extensions.package_dirs()  # Wherever the extension is: extensions/ here or a checkout beside the core.
-        hook_source = next((d / "scripts/setup_hook.sh" for d in package_dirs if (d / "scripts/setup_hook.sh").is_file()), None)
-        if hook_source:  # The extension's setup hook (MASO runtime detection) is what these tests exercise.
-            shutil.copyfile(ROOT / "covey/core/extensions.py", self.root / "covey/core/extensions.py")
-            hook = self.root / "extensions/covey_internal/scripts"
-            hook.mkdir(parents=True)
-            (self.root / "extensions/enabled").write_text("covey_internal\n")
-            (self.root / "extensions/covey_internal/__init__.py").write_text("")
-            shutil.copyfile(hook_source, hook / "setup_hook.sh")
-        (bin_dir / "covey_maso_runtime.py").write_text("# Stub: runtime imports are tested separately.\n")
-        self.bin = self.root / "fake-bin"
-        self.bin.mkdir()
-        for name in ("bash", "dirname", "python3"):
-            (self.bin / name).symlink_to(shutil.which(name))
-        self.stub("rsync", "exit 0")
-        self.calls = self.root / "calls"
-        for name, body in (("install_skills.sh", 'echo install-skills >> "$SETUP_TEST_CALLS"'),
-                           ("bootstrap_harness_bridge.sh", 'printf "bootstrap <%s>\\n" "$@" >> "$SETUP_TEST_CALLS"')):
-            path = scripts / name
-            path.write_text("#!/bin/bash\n" + body + "\n")
-            path.chmod(0o755)
-        self.stub("lark-cli", '''echo "lark $*" >> "$SETUP_TEST_CALLS"
-case "$*" in
-  *"config show"*) exit "${SETUP_TEST_CONFIG_RC:-0}" ;;
-  *"auth status"*) echo '{"appId":"cli_unit"}'; exit "${SETUP_TEST_AUTH_RC:-0}" ;;
-esac
-exit 0''')
-        self.python = self.root / "isolated python"
-        self.python.write_text('''#!/bin/bash
-[ "$2" = --check-runtime ] || exit 91
-echo "probe" >> "$SETUP_TEST_CALLS"
-[ "${SETUP_TEST_PROBE_RC:-0}" = 0 ] || exit 1
-echo '{"ok":true}'
-''')
-        self.python.chmod(0o755)
-
-    def stub(self, name, body):
-        path = self.bin / name
-        path.write_text("#!/bin/bash\n" + body + "\n")
-        path.chmod(0o755)
-
-    def run_setup(self, *args, start=False, **env):
-        base = {k: v for k, v in os.environ.items() if not k.startswith(("LARK_", "HARNESS_"))}
-        return subprocess.run(
-            ["/bin/bash", str(self.root / "scripts" / SETUP_SCRIPT.name),
-             "--workdir", str(self.root), "--skip-ext-tools", *([] if start else ["--no-start"]), *args],
-            env={**base, "PATH": str(self.bin), "SETUP_TEST_CALLS": str(self.calls),
-                 "COVEY_DATA_HOME": str(self.root / "data"), **env},
-            capture_output=True, text=True, timeout=10,
-        )
-
-    def call_lines(self):
-        return self.calls.read_text().splitlines() if self.calls.exists() else []
-
-    def test_no_usable_harness_fails_before_install(self):
-        result = self.run_setup("--non-interactive")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("no usable Harness", result.stderr)
-        self.assertEqual(self.call_lines(), [])
-
-    def test_an_extensions_older_skip_flag_is_still_taken(self):
-        # An extension's tools were skipped with --skip-<tool>cli before --skip-ext-tools (rule 10: old callers).
-        self.stub("codex", "exit 0")
-        result = self.run_setup("--non-interactive", "--skip-oldtoolcli")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("unknown argument", result.stderr)
-
-    def test_removed_single_harness_options_are_rejected(self):
-        self.stub("codex", "exit 0")
-        for args in (("--harness", "codex"), ("--maso-profile", "maso")):
-            with self.subTest(args=args):
-                result = self.run_setup(*args)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("unknown argument", result.stderr)
-        self.assertEqual(self.call_lines(), [])
-
-    @requires_extension()
-    def test_broken_optional_maso_runtime_does_not_block_other_harnesses(self):
-        self.stub("codex", "exit 0")
-        result = self.run_setup("--non-interactive", LARK_MASO_BRIDGE_PYTHON=str(self.python), SETUP_TEST_PROBE_RC="1")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("available Harnesses: codex\n", result.stdout)
-
-    @requires_extension()
-    def test_verified_maso_runtime_counts_without_any_cli(self):
-        result = self.run_setup("--non-interactive", LARK_MASO_BRIDGE_PYTHON=str(self.python))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("available Harnesses: maso", result.stdout)
-
-    def test_dsh_is_detected_from_its_cli(self):
-        self.stub("dsh", "exit 91")
-        result = self.run_setup("--non-interactive", HOME=str(self.root / "home"))
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("available Harnesses: dsh", result.stdout)
-
-    @requires_extension()
-    def test_default_maso_runtime_uses_external_data_home(self):
-        external = self.root / "data/maso-runtime/venv/bin/python"
-        external.parent.mkdir(parents=True)
-        shutil.copy2(self.python, external)
-        result = self.run_setup("--non-interactive")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("available Harnesses: maso", result.stdout)
-
-    def test_noninteractive_missing_auth_never_starts_login(self):
-        self.stub("codex", "exit 0")
-        result = self.run_setup("--non-interactive", SETUP_TEST_AUTH_RC="1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("run auth login interactively", result.stderr)
-        self.assertNotIn("auth login", self.calls.read_text())
-
-    def test_noninteractive_missing_profile_never_initializes_app(self):
-        self.stub("codex", "exit 0")
-        result = self.run_setup("--non-interactive", SETUP_TEST_CONFIG_RC="1")
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("lark-cli profile harness is missing", result.stderr)
-        self.assertNotIn("config init", self.calls.read_text())
-
-    def test_authenticated_no_start_does_not_claim_live_verification(self):
-        self.stub("codex", "exit 0")
-        result = self.run_setup("--non-interactive", "--profile", "my-bot")
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("still need end-to-end verification", result.stdout)
-        self.assertIn("lark --profile my-bot auth status --verify --json", self.call_lines())
-        self.assertNotIn("auth login", self.calls.read_text())
-        self.assertFalse(any(line.startswith("bootstrap") for line in self.call_lines()))
-
-    def test_start_passes_resolved_app_and_options_without_shell_splitting(self):
-        self.stub("codex", "exit 0")
-        config = self.root / "harness config.json"
-        config.write_text("{}")
-        result = self.run_setup("--non-interactive", "--owner", "ou_owner", "--harness-config", str(config),
-                                "--state-dir", str(self.root / "bot state"), start=True)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        argv = [line[len("bootstrap <"):-1] for line in self.call_lines() if line.startswith("bootstrap")]
-        self.assertEqual(argv, ["--workdir", str(self.root), "--profile", "harness", "--app-id", "cli_unit",
-                                "--state-dir", str(self.root / "bot state"), "--owner", "ou_owner",
-                                "--harness-config", str(config)])
-
-    def test_mismatched_app_id_never_starts(self):
-        self.stub("codex", "exit 0")
-        result = self.run_setup("--non-interactive", "--app-id", "cli_other", start=True)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("not --app-id cli_other", result.stderr)
-        self.assertFalse(any(line.startswith("bootstrap") for line in self.call_lines()))

@@ -1,25 +1,29 @@
-"""./install 的安装器本体：一遍跑完，扫一次码，最后发一句话就有回答（docs/install.md）。
+"""./install 的安装器本体：一遍跑完，手机扫码，官方斜杠命令自动注册，最后发一句话就有回答（docs/install.md）。
 
 步骤（每步一行标题，之后只有必要的提示）：
-  1 检查环境和目录   Python、平台；数据根、工作区、临时目录、浏览器和 lark-cli 的安装位置都给默认值并自动建；在检出里运行、
-                    没给 --workdir 时终端里问一次默认工作区（回车用 <数据根>/workspace，新建的空目录里放一份说明
-                    core/welcome.py GUIDE）；重跑沿用上次注册的工作区（install.json）
+  1 检查环境和目录   Python、平台；数据根、主目录、临时目录、浏览器和 lark-cli 的安装位置都给默认值并自动建；没给
+                    --workdir 时主目录直接用 <数据根>/home（Covey 建的普通目录，不问、不看在哪运行、不 git init，里面放
+                    打理规范 core/home.py seed_home）；给了 --workdir 就接管那个目录、一个文件都不写；重跑沿用上次注册的
+                    主目录（install.json），Covey 建的那个顺带刷新规范的标准段（core/home.py refresh）
   2 准备 lark-cli   没有就装（npm 全局，不行装到数据根下 tools/）；``--skills`` 才同步 Skills
-  3 检查 Harness    对 claude、codex、agy 各做一次真实调用（service/install_probe.py），分清没登录、网络不通、其他；
-                    像网络问题时问一次代理地址；通过后把代理写进服务环境；扩展的安装钩子在这里跑；重跑时这次调通、上次注册时
-                    没调通的加进 harnesses.json。Claude Code 没调通时（docs/install.md 没有 Claude Code 时）新服务的管家写成
-                    调通了的 Codex 或 Antigravity（core/butler_settings.py preset_harness，第一次启动前）；专项、整理专项这些
-                    开关照常写（负责人和小模型判断都能跑在它们上面），--showcase 也一样
-  4 飞书应用        一个无头浏览器扫一次码：登录、建应用、授权、开发者后台补回调/事件/菜单/权限并发布、读回核对
-                    （feishu/install_browser.py）；浏览器装不上或 ``--no-browser`` 时退回手机多次扫码
+  3 检查 Harness    对 claude、codex、agy 各做一次真实调用（service/install_probe.py），分清没登录、网络不通、其他；PATH 里
+                    没有的再看 ~/.local/bin、~/.claude/local（找到就把目录加进服务的 PATH）；没装的合成一句“不用每个都装”；
+                    装了 dsh 且它的网关密钥在文件里就启用（不调用模型），没装的不提；
+                    像网络问题时问一次代理地址；通过后把代理写进服务环境；扩展的安装钩子在这里跑；重跑时这次能用、上次写
+                    harnesses.json 时不能用的加进去（install-harnesses.json 记每次的结果）。Claude Code 没调通时（docs/install.md 没有 Claude Code 时）新服务的管家写成
+                    调通了的 Codex 或 Antigravity（core/butler_settings.py preset_harness，第一次启动前）；专项、整理专项等核心能力
+                    默认全部开启，负责人和辅助模型也能跑在它们上面
+  4 飞书应用        默认手机扫码 3 步（建应用、授权、事件与回调一键订阅）+ Bot OpenAPI 自动注册斜杠命令（feishu/slash_commands.py），
+                    无需浏览器和电脑端设备认证；显式加 ``--browser`` 时改用无头浏览器扫一次码（feishu/install_browser.py），
+                    遇到浏览器起不来或条件访问拦截自动切回手机扫码
   5 注册并启动服务   scripts/bootstrap_harness_bridge.sh，先 bin/covey_service_install.py --mode auto --activate（托管），再 bootstrap（注册）；
                     先用将注册的 python3 给检出预编译 .pyc（scripts/precompile_release.py，失败只提示）；终端里有
                     Harness 可能靠它登录的变量（API key、网关地址）时，按服务自己的环境再探测一次（check_service_env）
   6 等待就绪        bin/covey_doctor.py 退出码 0（没就绪时打出它的中文摘要）；在终端里运行时接着等私聊里第一句话真的有了回答
                     （core/welcome.py first_answer，最多 ANSWER_SECONDS，每到一步一行；Ctrl-C 不等，超时不算失败，只说该查什么）
 
-停下时（Fail，或命令超时、文件写不了）打印停在哪、下一步做什么和安装日志在哪；装好时最后几行写数据根、状态目录、默认工作区、
-服务开着的功能和多开的命令（演示套餐、单个开关），再请主人去私聊发一句话。
+停下时（Fail，或命令超时、文件写不了）打印停在哪、下一步做什么和安装日志在哪；装好时最后几行写数据根、状态目录、主目录、
+服务默认开启的功能和常用命令，再请用户去私聊发一句话。
 幂等：已有的 lark-cli profile、授权、应用配置、服务都复用，只做缺的；``--reconfigure`` 才重来。
 浏览器登录态放本次运行的临时目录，结束时删掉（``--keep-login`` 留下并说明路径）。
 网页工作台（可选，默认不做）：``--web`` / ``--web-public ADDR``，或终端里在 Node 22+ 和 npm 都有、服务没开过它时问一次；要了就在
@@ -38,6 +42,7 @@ import queue
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -45,20 +50,20 @@ import threading
 import time
 from pathlib import Path
 
-from covey.core import app_manifest, butler_settings, claude_retention, extensions, qr, switches, welcome
+from covey.core import app_manifest, butler_settings, claude_retention, extensions, first_import, gateways, history_index, home, qr
+from covey.core import upgrader, welcome
 from covey.core import env as cenv
-from covey.core.paths import REPO_ROOT, data_home
+from covey.core.paths import REPO_ROOT, data_home, main_checkout
 from covey.core.process import service_key
 from covey.core.state import read_json, write_json
+from covey.feishu import slash_commands
 from covey.feishu.app_config import remove, survey
+from covey.feishu.app_console import CONDITIONAL_ACCESS_CODE
 from covey.service import browser_setup, install_probe, web_selfhost
 from covey.service.app_check import draw, profile_app_id, profile_app_name
-from covey.service.manager import (PROXY_ENV_KEYS, SECRET_NAME, change_settings, manifest_path, persistable,
+from covey.service.manager import (PROXY_ENV_KEYS, SECRET_NAME, manifest_path, persistable,
                                    runtime_environment, service_environment, validate_environment)
 
-# What ./install switches on in the service it registers (docs/install.md): the code's default stays off (AGENTS.md rule 4).
-# One table with the 演示套餐 `--showcase` writes instead (core/switches.py SHOWCASE).
-INSTALL_SWITCHES = switches.INSTALL
 # Settings of a registered service a re-run does not carry over (keep_registered): dev-only names that must never be in a
 # manifest (the deploy pre-check stops them), and what this run decides itself (PATH, LANG, the proxy).
 NOT_KEPT = frozenset({"COVEY_EXTENSIONS", "COVEY_EXTENSION_PATH", "PATH", "LANG"}) | PROXY_ENV_KEYS
@@ -68,8 +73,18 @@ DEFAULT_APP_NAME = "Covey"
 LARK_DOMAINS = "im,docs,drive,contact"
 FEISHU_NO_PROXY = ".feishu.cn,.larksuite.com,.larkoffice.com,.feishucdn.com,localhost,127.0.0.1"  # privacy: allow 飞书自己的域名
 PROXY_VARIABLES = ("HTTPS_PROXY", "HTTP_PROXY")
-PROBED = ("claude", "codex", "agy")  # The Harnesses one real call proves; dsh, Pi and an extension's need set-up of their own.
+PROBED = ("claude", "codex", "agy")  # The Harnesses one real call proves.
+# Enabled without a model call where they are set up (set_up_harnesses): dsh installed and its gateway's key in a file
+# the service reads. Not installed, nothing is said: no one has to install every Harness.
+GATEWAY_HARNESSES = ("dsh",)
+# Where a Harness CLI's own installer may have put it while this shell's PATH lacks it (Claude Code's native installer:
+# ~/.local/bin; its older local install: ~/.claude/local, reached through a shell alias a child process never sees).
+# Found there, its folder goes into this run's PATH, which the service is registered with (locate).
+COMMON_DIRS = (".local/bin", ".claude/local")
 STEPS = 6
+# What the last run that wrote harnesses.json found usable, under the data root (last_harnesses): a re-run adds what is
+# usable since, also after a run that stopped before the registration wrote install.json.
+USABLE_RECORD = "install-harnesses.json"
 URL = re.compile(r"https://\S+")
 RELEASES = "https://nodejs.org/"  # Where a machine without npm gets Node.js.
 ANSWER_SECONDS = 600  # How long a run in a terminal waits for the first answer in the private chat (docs/install.md).
@@ -97,17 +112,11 @@ AGAIN = "重新运行 ./install，做完的步骤会复用"
 ACCOUNT_PREFIXES = {"claude": ("ANTHROPIC_", "CLAUDE_CODE_", "AWS_", "CLOUD_ML_", "GOOGLE_APPLICATION_CREDENTIALS"),
                     "codex": ("OPENAI_", "AZURE_OPENAI_", "CODEX_"),
                     "agy": ("GEMINI_", "GOOGLE_GEMINI_", "AGY_")}
-# The words the closing lines name a service's switches by (docs/install.md 装好以后, docs/configuration.md 演示套餐); every
-# switch of core/switches.py INSTALL and SHOWCASE has one (a test keeps them so).
-SWITCH_WORDS = {"COVEY_PROJECTS": "专项", "COVEY_PROJECT_AUTOWAKE": "叫醒负责人", "COVEY_PROJECT_ASK": "停住问你",
-                "COVEY_PROJECT_MEMORY": "专项记忆", "COVEY_PROJECT_TRIAGE": "问题分流", "COVEY_PROJECT_TIDY": "整理专项",
-                "COVEY_BOARD": "菜单「看板」", "COVEY_REVIEW": "独立复核", "COVEY_REVISIT": "到点回来看", "COVEY_MEMORY": "记忆",
-                "COVEY_KNOWLEDGE": "知识条目", "COVEY_COLLAB": "协作（开发中）", "COVEY_PINNED_OVERVIEW": "置顶的「手上的事」",
-                "COVEY_PINNED_TOPICS": "话题看板", "COVEY_DIGEST_TIMES": "早晚汇总", "COVEY_BUTLER_TRACKS": "管家同时做几件事",
-                "COVEY_DISPATCH_CARD": "派发卡"}
-PROJECT_PARTS = ("COVEY_PROJECT_AUTOWAKE", "COVEY_PROJECT_ASK", "COVEY_PROJECT_MEMORY", "COVEY_PROJECT_TRIAGE")
-PROJECT_SWITCHES = ("COVEY_PROJECTS", "COVEY_PROJECT_TIDY", *PROJECT_PARTS)  # What harness_lines turns on where 专项 is off.
-HARNESS_TITLES = {"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity"}
+# pyproject.toml's ``feishu-sdk``: installed on a fresh machine so feishu/sdk.py auto-detects and uses it (a test keeps the two the same).
+SDK_REQUIREMENTS = ("lark-oapi==1.7.4", "cryptography>=43")
+SDK_PROBE = ("import importlib.metadata as m, sys; import cryptography; "
+             "sys.exit(0 if m.version('lark-oapi') == sys.argv[1] else 3)")
+HARNESS_TITLES = {"claude": "Claude Code", "codex": "Codex", "agy": "Antigravity", "dsh": "DeepSeek Harness"}
 # Besides Claude Code, the probed Harnesses that can run the butler and a project's lead (core/harness.py bridge_tools), in
 # the roster's order: where Claude Code did not answer, a new service's butler is preset to the first of them that did.
 BUTLER_HARNESSES = ("codex", "agy")
@@ -141,6 +150,10 @@ class Fail(Exception):
         self.next = next
 
 
+class ConditionalAccessFallback(Exception):
+    """Browser login hit tenant conditional access: close Chromium and switch to phone QR."""
+
+
 def parser():
     p = argparse.ArgumentParser(prog="covey_install.py", description=__doc__.split("\n\n")[0] + "\n\n" +
                                 "前提：这台机器上已装好并登录了 Claude Code、Codex 或 Antigravity（见 docs/harnesses.md）。")
@@ -148,21 +161,33 @@ def parser():
     p.add_argument("--skills", action="store_true", help="同时把 skills/ 同步到 Codex 和 Claude 的 Skills 目录（默认不做）")
     p.add_argument("--non-interactive", action="store_true", help="不提问（代理地址等）；缺什么就报什么退出")
     p.add_argument("--data-home", help="数据根（默认：COVEY_DATA_HOME，没设时是仓库同级的 <仓库目录名>-data）")
-    p.add_argument("--workdir", help="默认工作区（默认：当前目录；在仓库里运行时用 <数据根>/workspace）")
-    p.add_argument("--keep-login", action="store_true", help="结束后不删浏览器里主人的网页登录（默认删）")
-    p.add_argument("--no-browser", action="store_true", help="不用无头浏览器：每个链接画成二维码，手机上依次打开")
+    p.add_argument("--workdir", help="主目录：每个话题从这里启动（默认 <数据根>/home，Covey 新建的普通目录；给了就接管这个目录，不往里写文件）")
+    p.add_argument("--keep-login", action="store_true", help="结束后不删浏览器里你的网页登录（默认删）")
+    p.add_argument("--browser", action="store_true", help="改用无头浏览器扫一次码完成建应用和授权（默认不用浏览器、直接手机扫码，"
+                   "避免无头 Linux 触发条件访问设备认证；若遇条件访问仍会自动切回手机扫码）")
+    p.add_argument("--no-browser", action="store_true", help="不用无头浏览器：每个链接画成二维码，手机上依次打开（已是默认，保留以兼容）")
     p.add_argument("--profile", default=DEFAULT_PROFILE, help=f"lark-cli profile 名（默认 {DEFAULT_PROFILE}）")
     p.add_argument("--app-name", default=DEFAULT_APP_NAME, help=f"新建飞书应用的名称（默认 {DEFAULT_APP_NAME}）")
     p.add_argument("--browser-login-dir", help=argparse.SUPPRESS)  # 验收用：浏览器从这份已登录的用户目录副本开始，跳过二维码
     p.add_argument("--no-autostart", action="store_true", help="没有 systemd/launchd 时不往 crontab 加开机自启的一行")
     p.add_argument("--no-start", action="store_true", help="只准备到飞书应用为止，不注册、不启动服务")
-    p.add_argument("--showcase", action="store_true", help="演示套餐：新装默认开的之外，再开协作（开发中）、置顶的手上的事和"
-                   "话题看板、早晚汇总、管家同时做几件事、派发卡（docs/configuration.md 演示套餐）")
     p.add_argument("--web", action="store_true", help="在这台机器上自托管网页工作台（要 Node 22+ 和 npm，约 1 GB、几分钟；"
                    "docs/install.md 网页工作台）")
     p.add_argument("--web-public", metavar="ADDR", help="网页工作台也开公网 HTTPS 直连（隐含 --web）：IP 或域名，逗号分隔；"
                    "auto 用本机出网网卡的公网地址")
+    p.add_argument("--no-import", action="store_true", help="新装不做首次导入（默认：服务起来后在后台读这台机器最近 90 天的 "
+                   "Claude Code、Codex 会话，建本机历史检索、记常用路径，docs/install.md 首次导入）")
+    p.add_argument("--no-feishu", action="store_true", help="跳过飞书应用和 lark-cli，只装纯网页模式（默认自动开启自托管网页工作台）")
+    p.add_argument("--instance-id", default="local", help="纯网页模式（--no-feishu）时的实例标识，用于状态目录 harness-<id>（默认 local）")
     return p
+
+
+def spawn_import(argv, log, env):
+    """Start 首次导入's ``argv`` in a session of its own, its output appended to ``log`` (Installer.start_import)."""
+    Path(log).parent.mkdir(parents=True, exist_ok=True)
+    with open(log, "ab") as out:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=out, stderr=subprocess.STDOUT, env=env,
+                         start_new_session=True, cwd=str(REPO_ROOT))
 
 
 def stream_lines(proc):
@@ -271,17 +296,27 @@ class BrowserSession:
             self.proc.kill()
 
 
+STARTUP_ENV = ("BASH_ENV", "ENV")  # Files a non-interactive bash (or sh) runs before its script.
+
+
 class Installer:
     """One run of ./install. ``say``, ``ask`` and the callables below are replaceable so tests need no network."""
 
     def __init__(self, args, *, env=None, say=say_now, ask=input, interactive=None, probe=install_probe.probe,
                  browser_factory=None, survey_app=survey, app_id_of=profile_app_id, app_name_of=profile_app_name, prepare_browser=browser_setup.prepare,
-                 web_prepare=None, web_suggest=None):
+                 web_prepare=None, web_suggest=None, sync_slash=slash_commands.sync, feishu_sdk=None):
         self.args, self.say, self.ask = args, say, ask
+        self.feishu_sdk = feishu_sdk or self.ensure_feishu_sdk  # () -> whether the service's Python has the Feishu SDK.
         # The old spelling inside: what is saved, fingerprinted and passed on is what an older release reads too (core/env.py).
         self.env = cenv.canonical(dict(os.environ if env is None else env))
+        # Not BASH_ENV or sh's ENV: every bash it starts (bootstrap_harness_bridge.sh, the hosting hooks) would run the file
+        # they name first (some ssh setups point BASH_ENV at .bashrc), and the PATH that file sets would be registered
+        # as the service's, which a later upgrade's pre-check then finds differs from a clean shell's (T818).
+        for name in STARTUP_ENV:
+            self.env.pop(name, None)
         self.interactive = (not args.non_interactive and sys.stdin.isatty()) if interactive is None else interactive
         self.probe, self.survey_app, self.app_id_of, self.app_name_of = probe, survey_app, app_id_of, app_name_of
+        self.sync_slash = sync_slash
         self.ready_seconds = self.answer_seconds = None  # tests
         self.ready = False  # The doctor said the service is ready (wait_ready).
         self.waiting_steps = []  # Phone steps (their numbers) whose scan is not seen in the app's online version yet
@@ -292,8 +327,9 @@ class Installer:
         self.workdir, self.phone_step, self.poll_seconds = None, 0, 5
         self.browser_python, self.live_open, self.prepare_browser = None, False, prepare_browser
         self.working, self.extra, self.reasons, self.leftovers = [], [], {}, []
-        self.switches_settled = False  # settle_switches ran
-        self.fresh = False  # settle_switches found no service registered for this app: a new one (D3 presets its butler)
+        self.set_up = []  # Of GATEWAY_HARNESSES, the ones set up here (set_up_harnesses)
+        self.env_settled = False  # settle_environment ran
+        self.fresh = False  # settle_environment found no service registered for this app: a new one (D3 presets its butler)
         self.app_id = ""
         self.web_build = None  # The page's build in the background (start_web_build): proc, folder, started, log, applied
         self.web_names, self.web_result = [], None  # The public addresses asked for; what web_selfhost.prepare returned
@@ -346,15 +382,18 @@ class Installer:
         try:
             self.workdir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
-            raise Fail(f"默认工作区建不了：{self.workdir}（{exc.strerror or type(exc).__name__}）",
-                       next="换一个能写的目录：./install --workdir <你的项目目录>") from None
-        self.note(f"数据根 {self.data}；默认工作区 {self.workdir}")
-        if made and welcome.seed_workspace(self.workdir):
-            self.note("默认工作区是新建的空目录，里面放了一份说明（README.md）。要它在你的项目里干活：飞书里「设置」→「工作区」"
-                      "添加项目目录，或 ./install --workdir <项目目录>")
+            raise Fail(f"主目录建不了：{self.workdir}（{exc.strerror or type(exc).__name__}）",
+                       next="换一个能写的目录：./install --workdir <目录>") from None
+        self.note(f"数据根 {self.data}；主目录 {self.workdir}")
+        if made and home.seed_home(self.workdir):
+            self.note("主目录是 Covey 新建的普通目录，放了打理规范（AGENTS.md）和 tasks/。要在你的项目里干活：飞书里把项目路径"
+                      "发给它，常用路径还空着时它会问一句要不要记，平时说“记住这个路径”就记，开了网页的也能在设置的「工作空间」里管；"
+                      "要换主目录：./install --workdir <目录>")
+        elif not made and home.refresh(self.workdir):
+            self.note("主目录的打理规范已换成这一版的标准段（你自己写的部分原样保留）")
 
     def recorded_workdir(self):
-        """The default workspace this data root's last run registered (install.json, the fingerprint), when it is still a
+        """The home this data root's last run registered (install.json, the fingerprint), when it is still a
         directory; else None."""
         try:
             recorded = json.loads((self.data / "install.json").read_text()).get("workdir")
@@ -363,29 +402,16 @@ class Installer:
         return Path(recorded) if isinstance(recorded, str) and recorded and Path(recorded).is_dir() else None
 
     def choose_workdir(self):
-        """(the default workspace, whether it is the <data>/workspace this run makes): ``--workdir``; else the one the last
-        run registered (a re-run keeps what was chosen); else the current directory, or in the checkout <data>/workspace,
-        which a run in a terminal offers to change once (docs/install.md 它做了什么)."""
+        """(the home, whether it is the <data>/home Covey makes): ``--workdir``, taken over as it is (<data>/home given so
+        counts as the one Covey makes); else the one the last run registered (a re-run keeps what was chosen); else
+        <data>/home, never asked and never the directory the run is in (docs/install.md 它做了什么)."""
+        default = self.data / "home"
         if self.args.workdir:
-            return Path(self.args.workdir).expanduser().resolve(), False
+            chosen = Path(self.args.workdir).expanduser().resolve()
+            return chosen, chosen == default.resolve()
         recorded = self.recorded_workdir()
         if recorded is not None:
             return recorded, False
-        here = Path.cwd().resolve()
-        if here != REPO_ROOT.resolve():
-            return here, False
-        default = self.data / "workspace"
-        if not self.interactive:
-            return default, True
-        for _ in range(2):
-            answer = self.ask(f"    新话题默认在哪个目录干活？输入你的项目目录（如 ~/code/myapp），直接回车用 {default}"
-                              "（新建的空目录，之后在飞书「设置」→「工作区」也能加）：").strip()
-            if not answer:
-                break
-            chosen = Path(answer).expanduser().resolve()
-            if chosen.is_dir():
-                return chosen, False
-            self.note(f"没有这个目录：{chosen}")
         return default, True
 
     # 2 -----------------------------------------------------------------------------------------
@@ -393,7 +419,20 @@ class Installer:
     def which(self, name):
         return shutil.which(name, path=self.env.get("PATH", ""))
 
+    def feishu_enabled(self):
+        return not bool(getattr(self.args, "no_feishu", False))
+
+    def instance_tag(self):
+        return self.app_id or str(getattr(self.args, "instance_id", "") or "local").strip() or "local"
+
     def ensure_lark_cli(self):
+        if not self.feishu_enabled():
+            self.step(2, "跳过 lark-cli（纯网页模式）")
+            self.note("已指定 --no-feishu，不安装也不检查 lark-cli")
+            if self.args.skills:
+                code, tail = self.run_logged("skills", [str(REPO_ROOT / "scripts" / "install_skills.sh")], timeout=600)
+                self.note("Skills 已同步" if code == 0 else f"Skills 同步失败（不影响安装）：{tail}")
+            return
         self.step(2, "准备 lark-cli")
         if self.which("lark-cli"):
             self.note("已有 lark-cli")
@@ -480,9 +519,69 @@ class Installer:
         answer = self.ask(f"    {words}要走代理的话输入代理地址（如 http://127.0.0.1:7890），不用就直接回车：").strip()
         return answer
 
+    def locate(self, name):
+        """Whether Harness ``name``'s CLI is on this run's PATH, or in one of COMMON_DIRS under HOME: then that folder is
+        put at the front of the PATH (the service is registered with this run's PATH) and said once."""
+        if self.which(name):
+            return True
+        home = Path(self.env.get("HOME") or Path.home())
+        for relative in COMMON_DIRS:
+            folder = home / relative
+            path = folder / name
+            if path.is_file() and os.access(path, os.X_OK):
+                self.env["PATH"] = f"{folder}{os.pathsep}{self.env.get('PATH', '')}"
+                self.note(f"{name}：在 ~/{relative} 找到（这个终端的 PATH 里没有它），服务的 PATH 会加上这个目录")
+                return True
+        return False
+
+    def harness_config(self):
+        """<data>/harnesses.json as it is now, {} when it is not there or not an object."""
+        try:
+            config = json.loads((self.data / "harnesses.json").read_text())
+        except (OSError, ValueError):
+            return {}
+        return config if isinstance(config, dict) else {}
+
+    def set_up_harnesses(self):
+        """GATEWAY_HARNESSES installed here, each enabled when its gateway's key is in a file the service reads (a key only
+        in this shell's environment never reaches it: a manifest keeps no credential) and said in one line either way; one
+        not installed is not said. dsh's command is harnesses.json's --dsh-cmd, else ``dsh``; its gateway the first that
+        declares it (core/gateways.py: an extension's or harnesses.json's)."""
+        config = self.harness_config()
+        args = ((config.get("harnesses") or {}).get("dsh") or {}).get("args") or []
+        command = args[args.index("--dsh-cmd") + 1] if "--dsh-cmd" in args[:-1] else "dsh"
+        if not self.which(command):
+            return
+        try:
+            gateways.configure(config.get("gateways"))
+            gateway = gateways.dsh_gateway()
+        except (ValueError, extensions.ExtensionError):
+            gateway = None
+        why = "没有给它用的模型网关（docs/harnesses.md「dsh」）" if gateway is None else self.key_problem(gateway)
+        if why:
+            self.note(f"dsh：装了，{why}，先不启用")
+            return
+        self.set_up.append("dsh")
+        self.note(f"dsh：装了，{gateway.display} 的密钥也在，启用")
+
+    def key_problem(self, gateway):
+        """'' when ``gateway``'s key file is one the service can read (owner-only, not empty), else what to do."""
+        path = gateway.key_path()
+        try:
+            info = path.stat()
+        except OSError:
+            info = None
+        if info is not None and stat.S_ISREG(info.st_mode) and info.st_size and not info.st_mode & 0o077:
+            return ""
+        if info is not None and stat.S_ISREG(info.st_mode) and info.st_size:
+            return f"{gateway.display} 的密钥文件 {path} 要改成只有自己能读（chmod 600）"
+        if self.env.get(gateway.key_env):
+            return f"{gateway.display} 的密钥只在这个终端的 {gateway.key_env} 里，服务拿不到：写进 {path}（权限 600）"
+        return f"没有 {gateway.display} 的密钥：{gateway.missing_key}"
+
     def check_harnesses(self):
         self.step(3, "检查 Harness（各调用一次模型）")
-        installed = [n for n in PROBED if self.which(n)]
+        installed = [n for n in PROBED if self.locate(n)]
         extra = self.run_hooks("ext_ensure", "ext_detect")
         for name in installed:
             result = self.probe(name, self.env, cwd=str(self.data / "tmp"), directory=self.data / "harness-probe")
@@ -501,11 +600,15 @@ class Installer:
                 self.note(f"{name}：{self.reasons[name]}；不启用")
         for name in PROBED:
             if name not in installed:
-                self.reasons[name] = "没装"
+                self.reasons[name] = f"没装（PATH 里没有 {name} 命令）"
+        self.set_up_harnesses()
         self.extra = [h for h in extra if h not in self.working]
         for h in self.extra:
             self.note(f"{h}：扩展提供，沿用它自己的检查")
-        if not self.working and not self.extra:
+        missing = [HARNESS_TITLES[n] for n in PROBED if n not in installed]
+        if missing and (self.working or self.extra or self.set_up):
+            self.note(f"没装 {'、'.join(missing)}：不用每个都装，有一个能调通就能用；以后装了哪个，重新运行 ./install 会把它加进来")
+        if not self.working and not self.extra and not self.set_up:
             raise Fail("没有能调通的 Harness", next=(
                 "按下面的原因修好其中一个：没装的照 docs/harnesses.md「安装和登录 Harness」装；没登录的在终端里运行 claude "
                 "按提示登录，或 codex login，或运行 agy 用 Google 登录；网络不通的先 export HTTPS_PROXY=http://主机:端口。确认 "
@@ -519,19 +622,24 @@ class Installer:
             self.note("提示：" + line)
 
     def last_harnesses(self):
-        """The Harnesses the last registration of this data root had working (install.json, the fingerprint); None
-        without one."""
-        try:
-            found = json.loads((self.data / "install.json").read_text()).get("harnesses")
-        except (OSError, ValueError, AttributeError):
-            return None
-        return found if isinstance(found, list) else None
+        """The Harnesses usable at the last run that wrote harnesses.json (USABLE_RECORD), else at the last registration
+        (install.json, the fingerprint, of a data root an older release installed); None without either."""
+        for name, key in ((USABLE_RECORD, "usable"), ("install.json", "harnesses")):
+            try:
+                found = json.loads((self.data / name).read_text()).get(key)
+            except (OSError, ValueError, AttributeError):
+                continue
+            if isinstance(found, list):
+                return found
+        return None
 
     def write_harness_config(self):
-        """<data>/harnesses.json: the working Harnesses enabled, the default (the roster's first) first; what else the
-        file holds stays, and so do the enabled ones that are not probed here. On a re-run a probed Harness that works
-        now and did not at the last registration (Claude Code installed after an install with only Codex, D3) is added;
-        one the owner took out of the file after an install had it working stays out."""
+        """<data>/harnesses.json: the usable Harnesses (the probed ones that answered, the GATEWAY_HARNESSES set up here and
+        the extensions') enabled, the default (the roster's first) first; what else the file holds stays, and so do the
+        enabled ones that are not probed here. On a re-run one usable now and not at the last run that wrote the file
+        (last_harnesses: Claude Code installed after an install with only Codex, D3; dsh set up since) is added, even when
+        that run stopped before the registration; one the owner took out of the file after a run had it usable stays out.
+        What this run found usable is recorded in USABLE_RECORD."""
         from covey.core.roster import NAMES
 
         path = self.data / "harnesses.json"
@@ -541,20 +649,23 @@ class Installer:
             config = {}
         if not isinstance(config, dict):
             config = {}
+        usable = self.working + self.set_up
         old = config.get("enabled_harnesses") if isinstance(config.get("enabled_harnesses"), list) else []
         if old:  # Upgrade: what the owner enabled stays; a failed probe is only said (the launch card shows it unavailable).
             for n in old:
                 if n in PROBED and n not in self.working:
                     self.leftovers.append(f"{n} {self.reasons.get(n, '探测没通过')}，启动卡上会显示不可用（仍保留在已启用里）")
             last = self.last_harnesses()
-            newly = [n for n in PROBED if n in self.working and n not in old and last is not None and n not in last]
+            newly = [n for n in (*PROBED, *GATEWAY_HARNESSES)
+                     if n in usable and n not in old and last is not None and n not in last]
             for n in newly:
-                self.note(f"{n}：这次能调通了，加进启用的 Harness")
+                self.note(f"{n}：这次能用了，加进启用的 Harness")
             enabled = [n for n in NAMES if n in old or n in self.extra or n in newly]
         else:
-            enabled = [n for n in NAMES if n in self.working or n in self.extra]
+            enabled = [n for n in NAMES if n in usable or n in self.extra]
         config["enabled_harnesses"] = enabled
         write_json(path, config)
+        write_json(self.data / USABLE_RECORD, {"usable": sorted(usable + self.extra)})
         return path
 
     # 4 -----------------------------------------------------------------------------------------
@@ -586,14 +697,23 @@ class Installer:
         sys.stdout.flush()
         self.live_open = True
 
+    def use_browser(self):
+        """Whether this run opts into headless browser automation (default False: phone QR + Bot OpenAPI slash commands)."""
+        return (bool(getattr(self.args, "browser", False)) or bool(self.args.browser_login_dir)) and not self.args.no_browser
+
+    def close_browser(self):
+        if self.browser is not None:
+            self.browser.close()
+            self.browser = None
+
     def ensure_browser(self):
         """The Python that has Playwright and a browser that starts, prepared under the data root (service/browser_setup.py:
         a Chrome the machine has, else Chromium downloaded with mirrors, plus system libraries when they are missing);
-        None (and why) when it cannot be had."""
+        None (and why) when it cannot be had or when browser mode is not requested."""
         if self.browser_python is not None:
             return self.browser_python or None
         self.browser_python = ""
-        if self.args.no_browser:
+        if not self.use_browser():
             return None
         env_python = self.env.get("LARK_BRIDGE_PLAYWRIGHT_PYTHON", "")
         if env_python and os.access(env_python, os.X_OK):
@@ -607,7 +727,7 @@ class Installer:
             prepared = self.prepare_browser(self.data, self.env, self.note, live=self.live if tty else None)
         except browser_setup.Unavailable as why:
             self.note(f"浏览器用不了：{why}")
-            self.note("改用手机扫码：下面每个链接画成二维码，依次扫（以后想直接这样，加 --no-browser）")
+            self.note("改用手机扫码：下面每个链接画成二维码，依次扫（以后想直接这样，不用加 --browser）")
             return None
         self.browser_python = prepared.python
         return prepared.python
@@ -655,12 +775,6 @@ class Installer:
             if proc.poll() is None:
                 proc.kill()
 
-    @staticmethod
-    def open_qr(path: Path) -> None:
-        if platform.system() == "Darwin":
-            with contextlib.suppress(OSError):
-                subprocess.Popen(["open", str(path)])
-
     def by_phone(self, title, link, after="做完这一步后这里会自动继续"):
         """One step for the phone: the title, the link, its QR on the terminal and as a PNG (named by the step)."""
         self.phone_step += 1
@@ -672,12 +786,19 @@ class Installer:
             path.write_bytes(qr.png(qr.matrix(link)))
             os.chmod(path, 0o600)
             self.say(f"    扫不了时打开图片：{path}")
-            if self.interactive:
-                self.open_qr(path)
+            if platform.system() == "Darwin":
+                with contextlib.suppress(OSError):
+                    subprocess.Popen(["open", str(path)])
         self.say(f"    {after}")
 
     def feishu_app(self):
-        self.step(4, "飞书应用（扫一次码）")
+        if not self.feishu_enabled():
+            self.step(4, "跳过飞书应用（纯网页模式）")
+            self.app_id = ""
+            self.settle_environment()
+            self.note(f"纯网页模式不建飞书应用，实例标识 {self.instance_tag()}（后续要接飞书再运行 ./install 即可）")
+            return
+        self.step(4, "飞书应用（扫一次码）" if self.use_browser() else "飞书应用（手机扫码）")
         profile = self.args.profile
         python = None
         try:
@@ -691,23 +812,36 @@ class Installer:
             else:
                 python = self.ensure_browser()
                 self.create_and_authorize(python, have_profile)
-            self.settle_switches()  # Before the app's needs are read: they follow the switches (menu 看板, Pin scopes).
+            self.settle_environment()  # Before the app's needs are read: carry over registered settings or prepare a fresh one.
+            self.sync_slash_commands()
             lacking = self.lacking()
             if lacking and reused and not self.interactive and not self.args.browser_login_dir:
                 # An upgrade with nobody to scan (no login copy either): list what is missing, go on with the service; the Bridge's 飞书应用待补 card finishes it.
                 self.leftovers.append(f"飞书应用还缺 {app_manifest.joined(lacking)}。非交互不等扫码，服务照常换成新代码；"
                                       "给机器人发一句话后会收到「飞书应用待补」卡，点「扫码自动补齐」（或交互运行 ./install）")
             elif lacking:
-                self.configure_app(python or self.ensure_browser(), lacking)
+                self.configure_app(python if self.browser_python else self.ensure_browser(), lacking)
         finally:
-            if self.browser is not None:
-                self.browser.close()
-                self.browser = None
+            self.close_browser()
             if self.browser_home is not None:
                 if self.args.keep_login:
                     self.note(f"浏览器登录留在 {self.browser_home}（--keep-login）；用完请删掉这个目录")
                 else:
                     remove(self.browser_home, self.note)
+
+    def sync_slash_commands(self):
+        """Register Covey's official Feishu slash commands (/p and the projects' own; core/app_manifest.py slash_commands) via
+        Bot OpenAPI, and take the retired menu ones off."""
+        result = self.sync_slash(self.args.profile, self.env)
+        cmds = "、".join(f"/{name}" for name in result.get("wanted") or ())
+        if result.get("ok"):
+            if cmds:
+                self.note(f"斜杠命令已就绪：{cmds}（私聊输入框打 / 呼出，新注册约 5 分钟内生效）")
+            return
+        why = {"no_scope": "应用缺少 application:app_slash_command 权限",
+               "unsupported": "当前 lark-cli 版本不支持斜杠命令注册（请升级 @larksuite/cli）"}.get(
+            result.get("error"), result.get("detail") or "接口报错")
+        self.leftovers.append(f"斜杠命令没注册到输入框面板（{why}）；不影响使用" + (f"，私聊里直接发 {cmds} 照样能用" if cmds else ""))
 
     def create_and_authorize(self, python, have_profile):
         profile = self.args.profile
@@ -715,13 +849,20 @@ class Installer:
         login = ["lark-cli", "--profile", profile, "auth", "login", "--domain", LARK_DOMAINS]
         if python:
             session = self.open_browser(python)
-            if not have_profile:
-                self.note("在浏览器里建应用")
-                self.run_flow(init, lambda link: self.expect(session.create_app(link, self.args.app_name)))
-            self.note("在浏览器里授权")
-            self.run_flow(login, lambda link: self.expect(session.authorize(link)))
+            try:
+                if not have_profile:
+                    self.note("在浏览器里建应用")
+                    self.run_flow(init, lambda link: self.expect(session.create_app(link, self.args.app_name), fallback=True))
+                self.note("在浏览器里授权")
+                self.run_flow(login, lambda link: self.expect(session.authorize(link), fallback=True))
+            except ConditionalAccessFallback:
+                self.close_browser()
+                self.browser_python = ""
+                self.note("飞书网页登录被租户条件访问拦下（需要受信任设备授权），自动改用手机扫码")
+                self.create_and_authorize(None, self.profile_exists())
+                return
         else:
-            self.note("手机上共 3 步：1 建应用、2 授权、3 事件与回调订阅（一个链接）；后面的链接要等前一步做完才有"
+            self.note("手机上共 3 步：1 建应用、2 授权、3 事件与回调订阅（一个链接）；菜单用官方斜杠命令自动注册，不需要浏览器或电脑端认证"
                       + ("" if self.interactive else "。非交互时第 3 步不等待：列出链接，扫完后重新运行 ./install 或等几分钟"))
             if not have_profile:
                 self.run_flow(init, lambda link: self.by_phone(f"建应用（建议把名称改成「{self.args.app_name}」，点「创建」）", link))
@@ -732,8 +873,10 @@ class Installer:
         self.note(f"应用 {self.app_id} 已建好并授权")
 
     @staticmethod
-    def expect(result):
+    def expect(result, *, fallback=False):
         if not result.get("ok"):
+            if fallback and result.get("code") == CONDITIONAL_ACCESS_CODE:
+                raise ConditionalAccessFallback()
             raise Fail(f"浏览器这一步没做成：{result.get('detail')}", next=f"{AGAIN}；还不行就 {NO_BROWSER}")
 
     def lacking(self):
@@ -754,6 +897,12 @@ class Installer:
         plan.write_text(json.dumps(app_manifest.plan(offer, remark=app_manifest.remark(offer)), ensure_ascii=False))
         result = session.configure(self.app_id, plan)
         if not result.get("ok"):
+            if result.get("code") == CONDITIONAL_ACCESS_CODE:
+                self.close_browser()
+                self.browser_python = ""
+                self.note("开发者后台登录被租户条件访问拦下，自动改用手机扫码补齐事件与回调")
+                self.configure_by_phone(offer)
+                return
             self.leftovers.append(f"开发者后台没补完（{result.get('detail')}）；重新运行 ./install 再试，"
                                   "或点机器人发来的「飞书应用待补」卡")
             return
@@ -818,7 +967,7 @@ class Installer:
     def web_registered(self):
         """Whether the service registered for this data root's app has the self-hosted page on (its manifest)."""
         app_id = self.app_id
-        if not app_id:
+        if not app_id and self.feishu_enabled():
             try:
                 app_id = self.app_id_of(self.args.profile)
             except (OSError, ValueError, subprocess.SubprocessError):
@@ -878,12 +1027,14 @@ class Installer:
         if self.args.no_start:
             return
         explicit = bool(getattr(self.args, "web", False) or getattr(self.args, "web_public", None))
+        auto_web = not self.feishu_enabled() and not self.web_registered()
         folder = self.data / "web" / "app"
         wanted = getattr(self.args, "web_public", None) or ""
-        if explicit:
+        if explicit or auto_web:
             why = self.web_prerequisite()
             if why:
-                self.leftovers.append(f"网页工作台没装：{why}。装好 Node.js {WEB_NODE_MAJOR} 以上和 npm 后重新运行 ./install --web，"
+                hint = "./install --no-feishu --web" if not self.feishu_enabled() else "./install --web"
+                self.leftovers.append(f"网页工作台没装：{why}。装好 Node.js {WEB_NODE_MAJOR} 以上和 npm 后重新运行 {hint}，"
                                       f"或手动：{self.web_command(folder)}")
                 return
         else:
@@ -893,7 +1044,7 @@ class Installer:
                               "要输入 y，默认不要：").strip().lower()
             if answer not in YES:
                 return
-        self.web_names = self.ask_web_address(wanted, question=not explicit)
+        self.web_names = self.ask_web_address(wanted, question=not (explicit or auto_web))
         self.start_web_build(folder)
 
     def spawn_web_build(self, argv, log):
@@ -969,7 +1120,9 @@ class Installer:
             return
         extra = {"public": self.web_names} if self.web_names else {}
         try:
-            result = self.web_prepare(self.data, folder=str(folder / "dist-selfhost"), **extra)
+            # The port this run's environment names (COVEY_WEB_SELFHOST_PORT) is the one the page config says: the Manager starts
+            # the page on it, and web.json's base_url must reach it.
+            result = self.web_prepare(self.data, folder=str(folder / "dist-selfhost"), port=web_selfhost.port_of(self.env), **extra)
             switch_lines = [str(line) for line in result["switches"]]
         except Exception as exc:  # noqa: BLE001 - whatever prepare says is only said
             self.leftovers.append(f"网页工作台构建好了，但没能备好配置（{exc}）；服务照常注册。手动：{self.web_command(folder)}")
@@ -988,7 +1141,17 @@ class Installer:
         if not page:
             kept = read_json(self.data / "web" / "web.json", {})
             page = str(kept.get("page_url") or "") if isinstance(kept, dict) else ""
-        lines = [f"网页工作台：{page or f'http://127.0.0.1:{web_selfhost.port_of(environment)}/'}（用法见 docs/web.md；第一次打开在飞书私聊机器人收到确认卡，点「允许」）"]
+        url = page or f"http://127.0.0.1:{web_selfhost.port_of(environment)}/"
+        if self.feishu_enabled():
+            lines = [f"网页工作台：{url}（用法见 docs/web.md；第一次打开在飞书私聊机器人收到确认卡，点「允许」）"]
+        else:
+            lines = [f"网页工作台：{url}（纯网页模式，用法见 docs/web.md）"]
+            try:
+                pair = web_selfhost.issue_login_link(data_home=self.data, state_dir=self.service_state(), page_url=url)
+                lines.append(f"    首次免飞书登录链接（24 小时内有效、一次性）：{pair['url']}")
+            except (OSError, ValueError):
+                pass
+            lines.append("    或在浏览器打开网页后，在本机终端执行：covey web approve <4位对照码>")
         public = result.get("public")
         if public:
             ports = "、".join(str(port) for port in result.get("open_ports") or [])
@@ -1003,31 +1166,92 @@ class Installer:
     # 5, 6 --------------------------------------------------------------------------------------
 
     def service_state(self):
-        return self.data / f"harness-{self.app_id}"
+        return self.data / f"harness-{self.instance_tag()}"
 
     def fingerprint(self, config_path):
         proxy = {k: self.env[k] for k in sorted(PROXY_ENV_KEYS) if self.env.get(k)}
         # The code (REPO_ROOT) and the LARK_BRIDGE_* settings are part of it: an upgrade into another clone, or with
         # other switches, has to re-register instead of "nothing changed".
         settings = {k: v for k, v in sorted(self.env.items()) if k.startswith("LARK_BRIDGE_") and persistable(k)}
-        return {"profile": self.args.profile, "app_id": self.app_id, "workdir": str(self.workdir),
-                "harnesses": sorted(self.working + self.extra), "proxy": proxy, "config": str(config_path),
-                "repo": str(REPO_ROOT), "settings": settings}
+        base = {"profile": self.args.profile if self.feishu_enabled() else "", "app_id": self.app_id,
+                "workdir": str(self.workdir), "harnesses": sorted(self.working + self.set_up + self.extra),
+                "proxy": proxy, "config": str(config_path), "repo": str(REPO_ROOT), "settings": settings}
+        if not self.feishu_enabled():
+            base["instance_id"] = self.instance_tag()
+        return base
 
     def preset(self):
         """The Harness a new service's butler is preset to (``butler_preset`` of the Harnesses that worked), '' for none."""
         return butler_preset(getattr(self, "working", ()))
 
-    def default_switches(self):
-        """The switches a new service starts with on (INSTALL_SWITCHES, core/switches.py INSTALL: 装好就开; with
-        ``--showcase`` the 演示套餐 SHOWCASE), whichever Harnesses work: put into this shell's environment, which the launch
-        saves in the manifest; one the environment already sets stays, under either spelling (``self.env`` holds the old
-        one: ``COVEY_PROJECTS=0`` is ``LARK_BRIDGE_PROJECTS`` there)."""
-        showcase = getattr(getattr(self, "args", None), "showcase", False)
-        table = switches.SHOWCASE if showcase else INSTALL_SWITCHES
-        for key, value in table.items():
-            if not str(cenv.get(key, "", self.env)).strip():
-                self.env[key] = value
+    def history_command(self):
+        """A new service without a history command of its own gets the local index's (core/history_index.py, made by
+        首次导入 once the service is up, start_import): its wrapper is written now and named by COVEY_HISTORY_CMD, so the
+        butler's history_search answers from the first day ("not built yet" until the import is done). ``--no-import``: none."""
+        if (self.feishu_enabled() and not getattr(self, "app_id", "")) \
+                or getattr(getattr(self, "args", None), "no_import", False) \
+                or str(cenv.get("COVEY_HISTORY_CMD", "", self.env)).strip():
+            return
+        try:
+            wrapper = history_index.write_wrapper(self.service_state(), home.bin_dir(self.data) / home.SHIM)
+        except OSError as exc:
+            self.note(f"没写成本机历史检索的命令（{exc.strerror or type(exc).__name__}），管家暂时不能查以前的会话")
+            return
+        self.env["COVEY_HISTORY_CMD"] = str(wrapper)
+
+    def start_import(self):
+        """首次导入 (core/first_import.py) in a process of its own once a new service is up: it reads this machine's own Claude
+        Code and Codex sessions of the last 90 days (nothing leaves it), builds the history index and notes the 常用路径, its
+        output in <state>/import/install-run.log. Only a new service, never with --no-import; a failure to start is only said."""
+        if not self.fresh or getattr(self.args, "no_import", False) or self.args.no_start \
+                or (self.feishu_enabled() and not self.app_id):
+            return
+        state = self.service_state()
+        folder = first_import.folder(state)
+        try:
+            spawn_import([sys.executable, "-B", str(REPO_ROOT / "bin" / "covey_import.py"), "run", "--state-dir", str(state),
+                          "--home", str(self.workdir), "--data-root", str(self.data),
+                          "--covey", str(home.bin_dir(self.data) / home.SHIM)], folder / "install-run.log", self.env)
+        except OSError as exc:
+            self.note(f"首次导入没启动（{exc.strerror or type(exc).__name__}）；以后可以手动跑 bin/covey_import.py run")
+            return
+        self.note(f"首次导入在后台跑：读这台机器最近 {first_import.DAYS} 天的 Claude Code、Codex 会话（只在本机），"
+                  "建历史检索、记常用路径；不要的话 bin/covey_import.py undo 撤销")
+
+    def service_python(self):
+        """The python3 the bootstrap registers the service with (the first on this run's PATH)."""
+        return self.which("python3") or sys.executable
+
+    def ensure_feishu_sdk(self):
+        """Whether the service's Python has the Feishu SDK (SDK_REQUIREMENTS), installed with pip when it has not (into the
+        user's site, or the virtualenv the Python is); False (said, the events and cards then stay on lark-cli) when that did
+        not work. Asked once a run."""
+        if getattr(self, "_feishu_sdk", None) is not None:
+            return self._feishu_sdk
+        python, pinned = self.service_python(), SDK_REQUIREMENTS[0].split("==", 1)[1]
+
+        def has():
+            try:
+                return subprocess.run([python, "-c", SDK_PROBE, pinned], env=self.env, capture_output=True,
+                                      timeout=60).returncode == 0
+            except (OSError, subprocess.TimeoutExpired):
+                return False
+        ok = has()
+        if not ok:
+            self.note("安装飞书 SDK（lark-oapi，收消息和写卡片用；pip）")
+            try:
+                venv = subprocess.run([python, "-c", "import sys; print(sys.prefix != sys.base_prefix)"], env=self.env,
+                                      capture_output=True, text=True, timeout=30).stdout.strip() == "True"
+                code, tail = self.run_logged("feishu-sdk", [python, "-m", "pip", "install", "--quiet",
+                                                            *([] if venv else ["--user"]), *SDK_REQUIREMENTS], timeout=600)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                code, tail = 1, type(exc).__name__
+            ok = code == 0 and has()
+            if not ok:
+                self.note(f"飞书 SDK 没装上（{tail or '见 ' + str(self.log('feishu-sdk'))}）：收消息和写卡片先用 lark-cli，不影响使用。"
+                          f"之后装好（{python} -m pip install {' '.join(SDK_REQUIREMENTS)}）并重启服务就会自动切到 SDK")
+        self._feishu_sdk = ok
+        return ok
 
     def service_up(self):
         root = self.data / "bridge-services"
@@ -1052,10 +1276,10 @@ class Installer:
     def registered_environment(self, app_id=""):
         """The environment the service registered for this app runs with (its manifest under <data>/bridge-services), None
         when there is none yet: a new service. ``app_id`` asks about another app than this run's (before the scan has one)."""
-        app_id = app_id or self.app_id
-        if not app_id:
+        tag = app_id or (self.app_id if self.feishu_enabled() else self.instance_tag())
+        if not tag:
             return None
-        record = read_json(manifest_path(self.data / "bridge-services", service_key(self.data / f"harness-{app_id}")), None)
+        record = read_json(manifest_path(self.data / "bridge-services", service_key(self.data / f"harness-{tag}")), None)
         environment = record.get("environment") if isinstance(record, dict) else None
         return dict(environment) if isinstance(environment, dict) else None
 
@@ -1069,36 +1293,26 @@ class Installer:
             if not any(spelling in self.env for spelling in cenv.spellings(name)):
                 self.env[name] = value
 
-    def settle_switches(self):
-        """The switches the service will run with, settled once the app is known and before anything reads them (the
-        app's needs in feishu_app, the registration in start_service). A new service: INSTALL_SWITCHES, with ``--showcase``
-        the 演示套餐 (default_switches). A service registered for this app already: its manifest's settings this run does
-        not set are kept (keep_registered) and no new default is added (a re-run is safe); ``--showcase`` turns on what
-        the 演示套餐 has that the manifest lacks or has off (core/switches.py preset_changes) unless this shell sets it."""
-        if self.switches_settled:
+    def settle_environment(self):
+        """Settle the service environment once the app is known: a fresh service installs the Feishu SDK (auto-detected
+        at runtime) and wires the local history command; an existing service keeps its registered deployment settings."""
+        if self.env_settled:
             return
-        self.switches_settled = True
+        self.env_settled = True
         registered = self.registered_environment()
         self.fresh = registered is None
         if registered is None:
-            self.default_switches()
+            if self.feishu_enabled():
+                self.feishu_sdk()
+            self.history_command()
             return
-        shell = set(self.env)
         self.keep_registered(registered)
-        if getattr(self.args, "showcase", False):
-            preset = switches.preset_changes("showcase", registered)
-            for name, value in preset.items():
-                spellings = cenv.spellings(name)
-                if not shell & set(spellings):
-                    for spelling in spellings:
-                        self.env.pop(spelling, None)
-                    self.env[spellings[-1]] = value
 
     def start_service(self, config_path):
         self.step(5, "注册并启动服务")
         self.precompile()
-        self.settle_switches()
-        self.finish_web()  # Its switches join this run's environment: the registration below writes them into the manifest.
+        self.settle_environment()
+        self.finish_web()  # Its deployment settings join this run's environment: the registration below writes them into the manifest.
         record = self.data / "install.json"
         now = self.fingerprint(config_path)
         try:
@@ -1106,10 +1320,7 @@ class Installer:
         except (OSError, ValueError):
             before = None
         if before == now and not self.args.reconfigure and self.service_up():
-            if getattr(self.args, "showcase", False):
-                self.showcase_running()
-            else:
-                self.note("服务已在运行，配置没变")
+            self.note("服务已在运行，配置没变")
             self.check_service_env()
             return
         # Hosting first (the unit's Manager takes the single-instance lock), then the registration; without systemd or
@@ -1122,28 +1333,40 @@ class Installer:
             self.note(f"开机自启：{boot_words(self.log('service-install'))}")
         if self.fresh and self.preset():
             self.preset_butler(self.preset())
-        code, tail_boot = self.run_logged("bootstrap", [
-            str(REPO_ROOT / "scripts" / "bootstrap_harness_bridge.sh"), "--workdir", str(self.workdir),
-            "--profile", self.args.profile, "--app-id", self.app_id, "--harness-config", str(config_path)], timeout=300)
+        bootstrap_argv = [str(REPO_ROOT / "scripts" / "bootstrap_harness_bridge.sh"), "--workdir", str(self.workdir)]
+        if self.feishu_enabled():
+            bootstrap_argv += ["--profile", self.args.profile, "--app-id", self.app_id]
+        else:
+            bootstrap_argv += ["--instance-id", self.instance_tag()]
+        bootstrap_argv += ["--harness-config", str(config_path)]
+        code, tail_boot = self.run_logged("bootstrap", bootstrap_argv, timeout=300)
         if code != 0:
             raise Fail(f"服务没注册成功：{tail_boot}", next=f"看 {self.log('bootstrap')} 里的报错，改好后{AGAIN}")
         write_json(record, now)
+        self.write_upgrader()
         if not hosted:
             self.leftovers.append("开机自启没注册上（服务已在运行，重启这台机器后要再运行 ./install）：" + tail)
         self.check_service_env()
 
-    def showcase_running(self):
-        """`--showcase` for a service running unchanged: the 演示套餐 goes into its manifest the way `covey_service.py set
-        --preset showcase` puts it (only the switches it lacks or has off, everything else as it is), never by registering
-        again from this shell, which would drop what was set with `covey_service.py set`. A refusal is only said."""
-        state = self.service_state()
-        registered = self.registered_environment() or {}
-        try:
-            changed = change_settings(self.data / "bridge-services", state, {}, preset="showcase")["changed"]
-        except (OSError, ValueError) as exc:
-            self.leftovers.append(f"演示套餐没打开（{exc}）；稍后运行 {self.showcase_command(state, registered)}")
+    def write_upgrader(self):
+        """This service's upgrade.json, how the page's 版本与更新 and the daily COVEY_AUTO_UPGRADE check and upgrade it
+        (app/panels/self_upgrade.py, app/panels/auto_upgrade.py): this checkout's scripts/upgrade.sh (``--status --json``, and a run) for this
+        app's state directory, in that directory and, while it is the data home's only service, in the data home (core/upgrader.py:
+        another bot of the data home keeps its own). Only when this runs from a git checkout (a release is upgraded by whoever
+        made it: an extension's installer writes its own) and never over one another installer wrote; a failure is only said."""
+        if not (REPO_ROOT / ".git").exists():
             return
-        self.note(f"服务已在运行：演示套餐打开了 {len(changed)} 个开关" if changed else "服务已在运行，演示套餐的开关都开着")
+        root = main_checkout(REPO_ROOT)  # A topic's worktree goes away: upgrades follow the main checkout (T996).
+        script = str((root if (root / "scripts" / "upgrade.sh").is_file() else REPO_ROOT) / "scripts" / "upgrade.sh")
+        state = self.service_state()
+        where = ["--state-dir", str(state)]
+        try:
+            upgrader.write(self.data, state, {"by": "covey", "status": [script, "--status", "--json", *where], "run": [script, *where]},
+                           alone=upgrader.only_one(self.data / "bridge-services", state),
+                           keep=lambda found: found.get("by") not in (None, "", "covey"))
+        except OSError as exc:
+            self.note(f"没写成 upgrade.json（{exc.strerror or type(exc).__name__}）：网页上不能点一下升级、定时自动升级不会跑；"
+                      "终端里的 scripts/upgrade.sh 照常能用")
 
     def preset_butler(self, name):
         """D3: a new service where Claude Code did not answer gets its butler on ``name``, the first of BUTLER_HARNESSES
@@ -1155,10 +1378,10 @@ class Installer:
         try:
             written = butler_settings.preset_harness(self.service_state(), name)
         except OSError as exc:
-            self.note(f"没能把管家设成 {title}（{exc.strerror or str(exc) or type(exc).__name__}）：装好后在飞书「设置」→「配置」的管家一段换")
+            self.note(f"没能把管家设成 {title}（{exc.strerror or str(exc) or type(exc).__name__}）：装好后在网页工作台设置的「模型」页、管家一段换")
             return
         self.note((f"Claude Code 没调通：管家用 {title}" if written else "Claude Code 没调通：管家的 Harness 选过了，照旧")
-                  + f"；专项、整理专项照常开，负责人和小模型判断也用 {title}")
+                  + f"；专项、整理专项照常开，负责人和辅助模型也用 {title}")
 
     def butler_harness(self):
         """The Harness the butler of this app's service runs on: the one its settings name, else Claude Code when it works
@@ -1169,37 +1392,24 @@ class Installer:
         working = [*getattr(self, "working", ()), *getattr(self, "extra", ())]
         return "claude" if "claude" in working else next((h for h in BUTLER_HARNESSES if h in working), "claude")
 
-    def showcase_command(self, state, environment):
-        """The command that turns on the 演示套餐 for the service of ``state``, '' when ``environment`` (its manifest's) has it
-        all: `--preset showcase`."""
-        changes = switches.preset_changes("showcase", environment)
-        head = f"{self.entry('covey_service.py')} set --state-dir {state}"
-        return f"{head} --preset showcase" if changes else ""
-
     def harness_lines(self, state, environment):
         """D3, in the closing lines: what Claude Code not working means for this service (docs/install.md 没有 Claude Code
         时: the butler, a project's lead and the small model's judgments run on the Harness that works) and what to do once
         it works; with Claude Code working, a line while the butler's settings name Codex or Antigravity (a preset's or the
-        owner's choice). Where 专项
-        is off on such a service (one an older release installed with Codex only left it off), the command that turns it
-        and 整理专项 on, which need Claude Code no more."""
-        set_now = dict(switches.shown(environment))
-        projects = str(set_now.get("COVEY_PROJECTS", "")).strip().lower() not in switches.OFF_VALUES
+        owner's choice)."""
         butler = self.butler_harness()
         title = HARNESS_TITLES.get(butler, butler)
-        turn_on = f"{self.entry('covey_service.py')} set --state-dir {state} " + " ".join(
-            f"{key}={switches.INSTALL[key]}" for key in PROJECT_SWITCHES)
-        more = "" if projects else f"；专项和整理专项没开，要开：{turn_on}"
         if "claude" in self.working:
             if butler in BUTLER_HARNESSES:
-                return [f"Claude Code 能用了：管家用的是 {title}，想换在飞书「设置」→「配置」的管家一段改" + more]
+                return [f"Claude Code 能用了：管家用的是 {title}，想换在网页工作台设置的「模型」页、管家一段改"]
             return []
         if butler not in BUTLER_HARNESSES or butler not in self.working:
             return []
-        first = f"Claude Code 没调通：管家用 {title}，专项的负责人和整理专项、同时做几件事的小模型判断也用它" + more
+        first = f"Claude Code 没调通：管家用 {title}，专项的负责人和整理专项、同时做几件事的辅助模型也用它"
         then = ("装好并登录 Claude Code 以后：重新运行 ./install（它会把 Claude Code 加进启用的 Harness）；"
-                "想让管家用它，在「设置」→「配置」的管家一段换成 Claude Code")
-        return [first, then]
+                "想让管家用它，在网页工作台设置的「模型」页、管家一段换成 Claude Code")
+        why = self.reasons.get("claude")  # What step 3 found (T766: a colleague saw only "没调通" and not why).
+        return [first, *([f"    Claude Code 这次：{why}"] if why else []), then]
 
     # The service's own environment (D4) ---------------------------------------------------------------------------
 
@@ -1297,56 +1507,33 @@ class Installer:
         return [line for line in done.stdout.splitlines() if line.strip()]
 
     def feature_words(self, environment):
-        """What the service runs with, in the words of docs/install.md 装好以后: the butler (its Harness working,
-        COVEY_BUTLER not off; one on another Harness than Claude Code says which) and the switches of SWITCH_WORDS it has on
-        (core/switches.py shown: its manifest's, either spelling)."""
-        set_now = dict(switches.shown(environment))
-
-        def on(key):
-            return key in set_now and str(set_now[key]).strip().lower() not in switches.OFF_VALUES
-
+        """Built-in capabilities enabled by default (docs/install.md 装好以后), plus self-hosted web when enabled."""
         words = []
         butler = self.butler_harness()
-        if butler in self.working + self.extra and str(set_now.get("COVEY_BUTLER", "1")).strip().lower() not in switches.OFF_VALUES:
+        if butler in self.working + self.extra:
             words.append("管家" if butler == "claude" else f"管家（{HARNESS_TITLES.get(butler, butler)}）")
-        for key, word in SWITCH_WORDS.items():
-            if key in PROJECT_PARTS or not on(key):
-                continue
-            if key == "COVEY_PROJECTS":
-                parts = [SWITCH_WORDS[part] for part in PROJECT_PARTS if on(part)]
-                word += f"（{'、'.join(parts)}）" if parts else ""
-            elif key == "COVEY_PROJECT_TIDY" and set_now[key] == "suggest":
-                word += "（只提议）"
-            elif key == "COVEY_DIGEST_TIMES" and set_now[key] != switches.HIDDEN:
-                word += f"（{set_now[key].replace(',', '、')}）"
-            words.append(word)
+        words += ["专项与整理", "记忆与知识条目", "到点回来看与定时", "跨模型协作", "多设备", "置顶手上的事与话题看板",
+                  "早晚汇总（可在网页设置调整）"]
         if web_selfhost.enabled(environment):
             words.append("网页工作台")
         return words
 
     def closing_lines(self):
-        """Where the install put things, what the service runs with and the commands for more (docs/install.md 装好以后):
+        """Where the install put things, built-in capabilities and common commands (docs/install.md 装好以后):
         printed before the last line once a service is registered."""
         state = self.service_state()
         environment = self.registered_environment() or {}
-        service = self.entry("covey_service.py")
         lines = ["", "装在这里：", f"    数据根      {self.data}", f"    状态目录    {state}（日志 {state / 'bridge.log'}）"]
         if self.workdir:
-            lines.append(f"    默认工作区  {self.workdir}")
+            lines.append(f"    主目录      {self.workdir}")
         words = self.feature_words(environment)
         if words:
-            lines.append("已经开着：" + "、".join(words))
+            lines.append("默认已开：" + "、".join(words))
         lines += self.web_lines(environment)
         lines += self.harness_lines(state, environment)
-        lines.append("想多开：")
-        showcase = self.showcase_command(state, environment)
-        if showcase:
-            lines.append(f"    演示套餐  {showcase}")
         if not web_selfhost.enabled(environment):
-            lines.append("    网页工作台  ./install --web（在这台机器上自托管，约 1 GB、几分钟；要公网直连加 --web-public <IP或域名>）")
-        lines += [f"    单个开关  {service} set --state-dir {state} --dry-run COVEY_DIGEST_TIMES=09:30,21:30"
-                  "（先看会改什么，去掉 --dry-run 才改）",
-                  "    开关一览  docs/configuration.md「开关速查」",
+            lines.append("要开网页工作台：./install --web（在这台机器上自托管，约 1 GB、几分钟；要公网直连加 --web-public <IP或域名>）")
+        lines += ["个人习惯（早晚汇总时间、免打扰时段、自动升级）在网页「设置」里改；部署参数见 docs/configuration.md",
                   f"出问题时：{self.entry('covey_doctor.py')}（说哪里不对、下一步做什么）；升级：{self.path_of('scripts/upgrade.sh')}"
                   "（docs/deploy.md「日常升级」）"]
         return lines
@@ -1439,11 +1626,13 @@ class Installer:
             if self.interactive:
                 self.run_hooks("ext_login")
             config_path = self.write_harness_config()
+            home.ensure_shim(self.data, force=True)  # The ``covey`` command every Harness process finds first on PATH.
             if self.args.no_start:
-                self.say("已准备到飞书应用为止（--no-start）。")
+                self.say("已准备好，未启动服务（--no-start）。" if not self.feishu_enabled() else "已准备到飞书应用为止（--no-start）。")
             else:
                 self.start_service(config_path)
                 self.wait_ready()
+                self.start_import()
         except Fail as fail:
             self.stopped(str(fail), fail.next)
             return 1
@@ -1458,9 +1647,12 @@ class Installer:
             self.stop_web_build()
         for line in self.leftovers:
             self.say(f"还差：{line}")
-        if not self.args.no_start and self.app_id:
+        if not self.args.no_start and (self.app_id or not self.feishu_enabled()):
             for line in self.closing_lines():
                 self.say(line)
+        if not self.feishu_enabled():
+            self.say("\n已就绪（纯网页模式）。打开上面的网页链接开始使用；后续要接飞书渠道再运行 ./install。")
+            return 0
         name = self.app_name_of(self.args.profile) if self.app_id else ""
         bot = f"机器人「{name}」" if name else "刚建的机器人"
         if not self.waits_for_answer():

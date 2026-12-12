@@ -1,9 +1,10 @@
-"""The answer card (cards/answer_card.py, app/answer_cards.py; the owner, 2026-11-08): the answer, its 产物 folded and
+"""The answer card (cards/answer_card.py, app/turns/answer_cards.py; the owner, 2026-11-08): the answer, its 产物 folded and
 the 输入/输出 box, on the topic's answer card and its relay alike (the relay's 输出 ends in its T number); a reply
 too long for a card gets a small card after it; the 产物 there are brought up to date once uploaded, and the task
 card leaves them out."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import re
 import tempfile
@@ -14,10 +15,10 @@ from types import SimpleNamespace
 from unittest import mock
 
 from support import make_context, make_job
-from covey.app import answer_cards
+from covey.app.turns import answer_cards
 from covey.app.artifacts import Artifacts, answer_files
 from covey.cards.relay_card import DONE, relay_card
-from covey.app.turn_delivery import TurnDelivery
+from covey.app.turns.turn_delivery import TurnDelivery
 from covey.cards.answer_card import (ARTIFACTS_ID, FACTS_ID, figure, facts_element, input_lines, input_parts,
                                               output_lines, output_parts, tail)
 from covey.cards.elements import replace_element
@@ -39,13 +40,13 @@ def ids(built):
 
 class PartsTest(unittest.TestCase):
     def test_input_in_the_owner_s_order_and_output_with_the_cache(self):
-        self.assertEqual(input_parts("Claude Code", "Claude 自带", "Opus 5.5", "xhigh", True, "demo-app"),
-                         ["Claude Code", "Claude 自带", "Opus 5.5", "思考 xhigh", "脱敏开", "demo-app"])
-        # Six parts, none left out (V9, 2026-11-08): a Harness that cannot redact does not; one not known reads "—".
-        self.assertEqual(input_parts("Codex", "Acme", "GPT-6", "", None, "w"),
-                         ["Codex", "Acme", "GPT-6", "思考 默认", "脱敏关", "w"])
-        self.assertEqual(input_parts("Claude Code", "", "", "ultracode", False, ""),
-                         ["Claude Code", "—", "默认模型", "思考 ultracode", "脱敏关", "—"])
+        self.assertEqual(input_parts("Claude Code", "Claude 自带", "Opus 5.5", "xhigh", "demo-app"),
+                         ["Claude Code", "Claude 自带", "Opus 5.5", "思考 xhigh", "demo-app"])
+        # Five parts, none left out (V9, 2026-11-08; 脱敏 went with 敏感词脱敏, T947): one not known reads "—".
+        self.assertEqual(input_parts("Codex", "Acme", "GPT-6", "", "w"),
+                         ["Codex", "Acme", "GPT-6", "思考 默认", "w"])
+        self.assertEqual(input_parts("Claude Code", "", "", "ultracode", ""),
+                         ["Claude Code", "—", "默认模型", "思考 ultracode", "—"])
         out = " · ".join(output_parts(SNAPSHOT, 760))
         for part in ("**12分40秒**", "**41** <font color='grey'>token/s</font>", "**76万**", "缓存命中</font> **92%**"):
             self.assertIn(part, out)
@@ -86,12 +87,12 @@ class PartsTest(unittest.TestCase):
         # The topic side panel's chat column split "推理 / xhigh", "缓存命中 / 94%" (2026-11-08): within a part no
         # space breaks and no two characters part; between parts the line breaks after the grey bar (the owner,
         # 2026-11-09: 不用 · 分割，换成明显的分隔符), never before it.
-        box = facts_element(input_parts("Claude Code", "Claude 自带", "Opus 5.5", "xhigh", False, "ws"),
+        box = facts_element(input_parts("Claude Code", "Claude 自带", "Opus 5.5", "xhigh", "ws"),
                             ["<font color='grey'>缓存命中</font> **94%**"], link="T439")
         rows = [row.split("</font> ", 1)[1] for row in box["content"].split("\n")]
         shown = [re.sub(r"<[^>]*>|\*\*", "", row) for row in rows]
         self.assertEqual([row.replace("\u2060", "").replace("\u00a0", " ") for row in shown],
-                         ["Claude Code ｜ Claude 自带 ｜ Opus 5.5 ｜ 思考 xhigh ｜ 脱敏关 ｜ ws", "缓存命中 94% ｜ T439 ›"])
+                         ["Claude Code ｜ Claude 自带 ｜ Opus 5.5 ｜ 思考 xhigh ｜ ws", "缓存命中 94% ｜ T439 ›"])
         self.assertIn("\u00a0<font color='grey'>｜</font> ", rows[1])
         breaks = [[text.replace("\u2060", "") for text in row.split("\u00a0｜ ")] for row in shown]
         self.assertEqual(breaks[0][3], "思考\u00a0xhigh")
@@ -115,17 +116,19 @@ class LinesTest(unittest.TestCase):
     def test_a_saved_reasoning_part_reads_as_the_thinking_budget(self):
         # The owner, 2026-11-09: 推理深度统一叫思考预算. A job's input_parts and a relay's record saved before then say
         # 推理 <budget>; the box shows them as the new ones do, and leaves a part merely starting with 推理 alone.
+        # And they had 脱敏开/关 before the workspace (taken out with 敏感词脱敏, T947): left out.
         old = facts_element(["Claude Code", "Claude 自带", "Opus 5.5", "推理 xhigh", "脱敏关", "ws"], ["x"])
-        new = facts_element(input_parts("Claude Code", "Claude 自带", "Opus 5.5", "xhigh", False, "ws"), ["x"])
+        self.assertEqual(facts_element(["Claude Code", "Claude 自带", "Opus 5.5", "思考 xhigh", "脱敏开", "ws"], ["x"]), old)
+        new = facts_element(input_parts("Claude Code", "Claude 自带", "Opus 5.5", "xhigh", "ws"), ["x"])
         self.assertEqual(old, new)
-        self.assertEqual(self.rows(old)[0], "Claude Code ｜ Claude 自带 ｜ Opus 5.5 ｜ 思考 xhigh ｜ 脱敏关 ｜ ws")
+        self.assertEqual(self.rows(old)[0], "Claude Code ｜ Claude 自带 ｜ Opus 5.5 ｜ 思考 xhigh ｜ ws")
         self.assertIn("推理器", input_lines(["推理器", "b", "c", "d", "e", "f"])[0].replace("\u2060", ""))
 
     def test_inputs_and_outputs_a_line_each(self):
-        box = facts_element(input_parts("Claude Code", "Claude 自带", "Opus 5.5", "xhigh", True, "demo-app"),
+        box = facts_element(input_parts("Claude Code", "Claude 自带", "Opus 5.5", "xhigh", "demo-app"),
                             output_parts(SNAPSHOT, 760), link="T439")
         given, made = self.rows(box)
-        self.assertEqual(given, "Claude Code ｜ Claude 自带 ｜ Opus 5.5 ｜ 思考 xhigh ｜ 脱敏开 ｜ demo\u2011app")
+        self.assertEqual(given, "Claude Code ｜ Claude 自带 ｜ Opus 5.5 ｜ 思考 xhigh ｜ demo\u2011app")
         self.assertNotIn("\n", made)
         self.assertRegex(made, r"^用时 12分40秒 ｜ 41 token/s ｜ token 76万 ｜ 缓存命中 92% ｜ T439 ›$")
 
@@ -207,6 +210,24 @@ class AskTest(unittest.TestCase):
         plain = answer_cards.asked("/nonexistent", {"user_text": "帮我看看\n第二行", "title": "标题"})
         self.assertIn("你问", plain["elements"][0]["content"])
         self.assertIn("帮我看看", plain["elements"][1]["content"])
+
+    def test_an_answer_the_card_gave_by_itself_says_the_mode_that_gave_it(self):
+        from covey.core import night_auto_advance, turn_source
+
+        source = turn_source.stamp(turn_source.ANSWER_FOR, asserted_by=turn_source.PARTY_BRIDGE, origin={"question": "tok1"})
+        shown = "用户补充回答：\n验收：确认结束吗？\n确认"
+        with tempfile.TemporaryDirectory() as temp:
+            for mode, verb in ((night_auto_advance.BUSY, "忙碌托管自动推进"), (night_auto_advance.NIGHT, "夜间自动推进"),
+                               (None, "夜间自动推进")):  # A card stamped before the modes: the night's.
+                stamp = {"at": 1.0, "wait": 600, "until": 2.0, **({"mode": mode} if mode else {})}
+                write_json(Path(temp) / "questions" / "tok1.json",
+                           {"questions": [{"question": "验收：确认结束吗？"}], night_auto_advance.RECORD: stamp})
+                block = answer_cards.asked(Path(temp), {"user_text": shown, "message_id": "answer-tok1",
+                                                        turn_source.FIELD: source})
+                head = block["header"]["title"]["content"].split("\n")[0]
+                with self.subTest(mode=mode):
+                    self.assertIn(verb, head)
+                    self.assertEqual("忙碌托管" in head, mode == night_auto_advance.BUSY)
 
 
 
@@ -436,9 +457,9 @@ class DefaultsTest(unittest.TestCase):
 
     def test_no_model_chosen_reads_default_and_a_job_s_time_comes_from_its_timings(self):
         harness = SimpleNamespace(spec=SimpleNamespace(name="claude", title="Claude Code"))
-        job = SimpleNamespace(model="", model_label="", effort="", redaction=False, workspace_label="repo.code")
+        job = SimpleNamespace(model="", model_label="", effort="", workspace_label="repo.code")
         self.assertEqual(answer_cards.inputs(job, harness),
-                         ["Claude Code", "Claude 自带", "默认模型", "思考 默认", "脱敏关", "repo.code"])
+                         ["Claude Code", "Claude 自带", "默认模型", "思考 默认", "repo.code"])
         # The model the turn ran (Claude's init row, in its process snapshot) by the launch card's name, the budget
         # its context ran with.
         with tempfile.TemporaryDirectory() as temp:
@@ -446,7 +467,7 @@ class DefaultsTest(unittest.TestCase):
                        {"updated_at": 1, "models": {"claude-opus-5-5": {"display_name": "Opus 5.5"}}})
             ctx = SimpleNamespace(state_dir=Path(temp), effort="xhigh")
             self.assertEqual(answer_cards.inputs(job, harness, {"model": "claude-opus-5-5[1m]"}, ctx),
-                             ["Claude Code", "Claude 自带", "Opus 5.5", "思考 xhigh", "脱敏关", "repo.code"])
+                             ["Claude Code", "Claude 自带", "Opus 5.5", "思考 xhigh", "repo.code"])
             self.assertEqual(answer_cards.inputs(job, harness, {"model": "claude-sonnet-5-5"}, ctx)[2], "Sonnet 5.5")
             # Claude Code's "Default (recommended)" names no model: the one it ran, once said (T698 ran Opus 5.5, T718).
             native = SimpleNamespace(**{**vars(job), "model": "default",
@@ -457,7 +478,7 @@ class DefaultsTest(unittest.TestCase):
         # A MASO budget preset run as it is (no effort of its own): the budget its name gives, not 默认.
         maso = SimpleNamespace(spec=SimpleNamespace(name="maso", title="MASO"))
         argon = SimpleNamespace(model="gemini-4-argon_reasoning_high", model_label="MASO · Gemini 4 Argon", effort="",
-                                redaction=None, workspace_label="w")
+                                workspace_label="w")
         self.assertEqual(answer_cards.inputs(argon, maso)[2:4], ["Gemini 4 Argon", "思考 high"])
         self.assertEqual(answer_cards.inputs(SimpleNamespace(**{**vars(argon), "model": "seed-stable-reasoning"}),
                                              maso)[3], "思考 默认")
@@ -550,6 +571,42 @@ class RefreshTest(Case):
         saved = read_object(answer_cards.record_path(self.state, self.key))
         self.assertEqual({entry["status"] for entry in saved["cards"]}, {"done"})
 
+    def test_a_write_refused_as_too_frequent_is_tried_again_after_a_wait(self):
+        # T1046 (#8873, 16:15:07): the relay card written a second after it was sent, Feishu answered 230429, and the task
+        # runner exited with the card at 上传中.
+        panel = answer_files(self.state, self.record, "t1", VOICE)
+        answer_cards.register(self.state, self.key, "relay", "om_r", answer_card("好了", "s", tail(panel, ["a"], [])))
+        self.ledger("done", folder_url="https://example.invalid/folder")
+        done = answer_files(self.state, self.record, "t1", VOICE)
+        messenger = mock.Mock()
+        messenger.patch_card.side_effect = [False, False, True]
+        with mock.patch.object(answer_cards, "pause") as waited, \
+                mock.patch("covey.feishu.messenger.last_failure", return_value=Failure("api_rejected", code="230429")):
+            self.assertEqual(answer_cards.refresh(self.state, "p", messenger, self.key, done, "done", print), 1)
+        self.assertEqual([call.args[0] for call in waited.call_args_list], list(answer_cards.PATCH_WAITS))
+        saved = read_object(answer_cards.record_path(self.state, self.key))
+        self.assertEqual([entry["status"] for entry in saved["cards"]], ["done"])
+
+    def test_another_refused_write_is_not_tried_again(self):
+        panel = answer_files(self.state, self.record, "t1", VOICE)
+        answer_cards.register(self.state, self.key, "relay", "om_r", answer_card("好了", "s", tail(panel, ["a"], [])))
+        self.ledger("done", folder_url="https://example.invalid/folder")
+        messenger = mock.Mock()
+        messenger.patch_card.return_value = False
+        with mock.patch.object(answer_cards, "pause") as waited, \
+                mock.patch("covey.feishu.messenger.last_failure", return_value=Failure("api_rejected", code="230011")):
+            self.assertEqual(answer_cards.refresh(self.state, "p", messenger, self.key,
+                                                  answer_files(self.state, self.record, "t1", VOICE), "done", print), 0)
+        waited.assert_not_called()
+        messenger.patch_card.assert_called_once()
+        # Rate limited however Feishu said it: tried again, at most PATCH_WAITS times.
+        messenger.patch_card.reset_mock()
+        with mock.patch.object(answer_cards, "pause") as waited, \
+                mock.patch("covey.feishu.messenger.last_failure", return_value=Failure("rate_limited", True)):
+            self.assertEqual(answer_cards.refresh(self.state, "p", messenger, self.key,
+                                                  answer_files(self.state, self.record, "t1", VOICE), "done", print), 0)
+        self.assertEqual(messenger.patch_card.call_count, len(answer_cards.PATCH_WAITS) + 1)
+
     def test_a_failed_upload_opens_the_panel_with_its_retry(self):
         self.ledger("failed", error="没有权限")
         panel = answer_files(self.state, self.record, "t1", VOICE)
@@ -607,6 +664,41 @@ class AttachTest(Case):
         self.assertNotIn("上传中", json.dumps(sent, ensure_ascii=False))
         self.assertIn("产物 1 个 · REPORT.md", json.dumps(sent, ensure_ascii=False))
 
+    def test_a_refresh_that_drew_uploading_as_the_upload_ended_writes_its_cards_again_as_done(self):
+        # T1046 (#1911): the relay's refresh read 上传中 0.18 s before the upload wrote 上传完成; the upload's own refresh
+        # wrote its card first, then the late 上传中 landed on it, and nothing wrote it again.
+        artifacts, _ = self.artifacts()
+        self.ledger("uploading")
+        panel = answer_files(self.state, self.record, "t1", VOICE)
+        answer_cards.register(self.state, self.key, "answer", "om_a", answer_card("好了", "s", tail(panel, ["a"], [])))
+        written = []
+
+        def patch(profile, message_id, built):
+            written.append(json.dumps(built, ensure_ascii=False))
+            if len(written) == 1:  # The upload ended (and painted the card) while this write was on its way.
+                self.ledger("done", folder_url="https://example.invalid/folder")
+                answer_cards.refresh(self.state, "p", mock.Mock(patch_card=lambda *a: True), self.key,
+                                     answer_files(self.state, self.record, "t1", VOICE), "done", print)
+            return True
+        artifacts.messenger.patch_card.side_effect = patch
+        artifacts.refresh_answer_cards(self.ctx, self.record, force=True)
+        self.assertEqual(len(written), 2)
+        self.assertIn("上传中", written[0])
+        self.assertNotIn("上传中", written[1])  # Its last write is the ledger's latest.
+        self.assertIn("产物 1 个 · REPORT.md", written[1])
+        saved = read_object(answer_cards.record_path(self.state, self.key))
+        self.assertEqual([entry["status"] for entry in saved["cards"]], ["done"])
+
+    def test_a_refresh_writes_once_when_the_ledger_stays(self):
+        artifacts, _ = self.artifacts()
+        artifacts.messenger.patch_card.return_value = True
+        panel = answer_files(self.state, self.record, "t1", VOICE)
+        answer_cards.register(self.state, self.key, "answer", "om_a", answer_card("好了", "s", tail(panel, ["a"], [])))
+        self.ledger("done", folder_url="https://example.invalid/folder")
+        artifacts.refresh_answer_cards(self.ctx, self.record)
+        artifacts.refresh_answer_cards(self.ctx, self.record)
+        artifacts.messenger.patch_card.assert_called_once()
+
     def test_a_turn_with_neither_card_has_nothing_to_draw_on(self):
         artifacts, cards = self.artifacts()
         job = SimpleNamespace(progress=None, artifact_controls_attached=False, message_id="om_1")
@@ -642,20 +734,20 @@ class DeliveryTest(Case):
                 set_failure(Failure("audit_rejected"))
                 return False
             if card is not None and on_card is not None:
-                page = re.search(r"-p\d+$", key)  # The n-th card of an answer on several (app/saved_send.py send_pages).
+                page = re.search(r"-p\d+$", key)  # The n-th card of an answer on several (app/turns/saved_send.py send_pages).
                 on_card("om_tail" if key.endswith("-tail") else "om_answer" + (page.group(0) if page else ""))
             return True
         send_text = mock.Mock(side_effect=send)
         runtime = mock.Mock()
         runtime.access.owner_chat.return_value = "oc_1"  # The owner's private chat (app/access.py).
         delivery = TurnDelivery(job, self.ctx, turn, prefix="p", cards=cards, runtime=runtime,
-                                artifacts=SimpleNamespace(voice=VOICE, send_result_file=lambda c, j, text: (
+                                artifacts=SimpleNamespace(voice=VOICE, send_result_file=lambda c, j, text, *_: (
                                     self.files.append(text) or file_ok)),
                                 questions=mock.Mock(), steering=mock.Mock(),
                                 record_job_state=mock.Mock(), send_text=send_text)
         with mock.patch.object(TurnDelivery, "texts", return_value=(reply, reply, False)), \
-                mock.patch("covey.app.answer_delivery.find_job_record", return_value=self.record), \
-                mock.patch("covey.app.turn_delivery.close_streaming_reply_async"):
+                mock.patch("covey.app.turns.answer_delivery.find_job_record", return_value=self.record), \
+                mock.patch("covey.app.turns.turn_delivery.close_streaming_reply_async"):
             delivery.deliver(None)  # The workdir's snapshot (the diff): not what the 输出 line reads.
         self.delivery = delivery
         return send_text
@@ -699,7 +791,7 @@ class DeliveryTest(Case):
 
     def test_an_answer_the_audit_refuses_even_masked_goes_as_a_file_with_one_line_why(self):
         # #24: only the saved text, never the model again (rule 5); the card keeps none of its words.
-        from covey.app.answer_delivery import AUDIT_FILE_NOTE
+        from covey.app.turns.answer_delivery import AUDIT_FILE_NOTE
         send_text = self.deliver("## 结论\n被拦的回答", refuse_card=True)
         self.assertEqual(self.files, ["## 结论\n被拦的回答"])
         said = [call.args[2] for call in send_text.call_args_list]
@@ -716,7 +808,7 @@ class DeliveryTest(Case):
         self.assertNotIn("被拦的回答", json.dumps(self.receipts(), ensure_ascii=False))
         self.assertIsNone(last_failure())
         # The file not sent either: the audit's refusal stays the turn's failure, said as before.
-        from covey.app.outbox import AUDIT_REFUSED_NOTE
+        from covey.app.turns.outbox import AUDIT_REFUSED_NOTE
         self.deliver("## 结论\n被拦的回答", refuse_card=True, file_ok=False)
         last = self.delivery.record_job_state.call_args_list[-1]
         self.assertEqual((last.args[2], last.args[3], last.kwargs["delivery_ok"]), ("failed", AUDIT_REFUSED_NOTE, False))
@@ -806,7 +898,7 @@ class DeliveryTest(Case):
     def test_an_answer_too_large_for_one_card_goes_on_several_with_its_row_and_its_parts_under_the_last(self):
         # T663: under FILE_BYTES, yet its card past ANSWER_CARD_BYTES (quotes and line breaks escape longer): it went
         # as Markdown with no row and its 产物 and 输入/输出 were dropped.
-        from covey.app import saved_send
+        from covey.app.turns import saved_send
         from covey.cards.pages import fits
         from covey.core import placement
         from covey.core.saved_results import FILE_BYTES
@@ -840,7 +932,7 @@ class DeliveryTest(Case):
 
     def test_an_answer_whose_parts_do_not_fit_its_card_has_them_on_the_small_card_after_it(self):
         # One card holds the answer, not its 产物 and 输入/输出 too: they follow on the small card, with the row.
-        from covey.app import answer_cards as cards_of
+        from covey.app.turns import answer_cards as cards_of
         from covey.core.saved_results import FILE_BYTES
         reply = "好了。" + "字" * 6400
         self.assertLess(len(reply.encode("utf-8")), FILE_BYTES)  # Not a file.
@@ -876,7 +968,7 @@ class DeliveryTest(Case):
 class RedeliveryTest(Case):
     """B1 (the owner, 2026-11-10: 重投的答案卡和首发一致): a saved reply whose first send failed goes again (检查并继续,
     the outbox) as the same card under the same key, in the same place: its 产物, 输入/输出 and "你问" block too
-    (app/saved_send.py)."""
+    (app/turns/saved_send.py)."""
 
     def first(self, reply="## 结论\n好了"):
         """The first send of task #7's saved reply, which Feishu refused: (key, context, card) it tried."""
@@ -898,20 +990,20 @@ class RedeliveryTest(Case):
         runtime = mock.Mock()
         runtime.access.owner_chat.return_value = "oc_1"
         delivery = TurnDelivery(job, self.ctx, turn, prefix="p", cards=cards, runtime=runtime,
-                                artifacts=SimpleNamespace(voice=VOICE, send_result_file=lambda c, j, text: False),
+                                artifacts=SimpleNamespace(voice=VOICE, send_result_file=lambda c, j, text, *_: False),
                                 questions=mock.Mock(), steering=mock.Mock(),
                                 record_job_state=mock.Mock(), send_text=send_text)
         with mock.patch.object(TurnDelivery, "texts", return_value=(reply, reply, False)), \
-                mock.patch("covey.app.answer_delivery.find_job_record", return_value=self.record), \
-                mock.patch("covey.app.turn_delivery.close_streaming_reply_async"):
+                mock.patch("covey.app.turns.answer_delivery.find_job_record", return_value=self.record), \
+                mock.patch("covey.app.turns.turn_delivery.close_streaming_reply_async"):
             delivery.deliver(None)
         call = send_text.call_args
         return call.args[3], call.args[0], call.kwargs["card"]
 
     def again(self, said="已重新投递"):
-        """Task #7's saved reply redelivered (app/redelivery.py redeliver_verified_result), its answer ``said``:
+        """Task #7's saved reply redelivered (app/turns/redelivery.py redeliver_verified_result), its answer ``said``:
         (key, context, card), None when nothing was sent."""
-        from covey.app.task_controls import TaskControls
+        from covey.app.clicks.task_controls import TaskControls
         record = {**self.record, "message_id": "om_1", "chat_id": "oc_1", "topic_id": "t1",
                   "execution_status": "done", "card_message_id": "om_card", "model": "claude-opus-5-5",
                   "effort": "xhigh", "workspace_name": self.ctx.workspace_name,
@@ -924,17 +1016,17 @@ class RedeliveryTest(Case):
             on_card is not None and on_card("om_answer" if not key.endswith("-tail") else "om_tail")) or True
         controls.cards.model_label.return_value = ""
         self.refresh = mock.Mock()
-        controls.artifacts = SimpleNamespace(voice=VOICE, send_result_file=lambda c, j, text: False,
+        controls.artifacts = SimpleNamespace(voice=VOICE, send_result_file=lambda c, j, text, *_: False,
                                              refresh_answer_cards=self.refresh)
         controls.runtime = mock.Mock()
         controls.runtime.access.owner_chat.return_value = "oc_1"
         authorized = mock.MagicMock()
         authorized.return_value.__enter__.return_value = (self.reply, SimpleNamespace(job_status="completed", notice=str),
                                                           record)
-        with mock.patch("covey.app.redelivery.authorized_delivery", authorized), \
-                mock.patch("covey.app.redelivery.display_saved_reply", return_value=self.reply.text), \
-                mock.patch("covey.app.redelivery.upsert_job_record") as upsert, \
-                mock.patch("covey.app.redelivery.needs_question", return_value=False):
+        with mock.patch("covey.app.turns.redelivery.authorized_delivery", authorized), \
+                mock.patch("covey.app.turns.redelivery.display_saved_reply", return_value=self.reply.text), \
+                mock.patch("covey.app.turns.redelivery.upsert_job_record") as upsert, \
+                mock.patch("covey.app.turns.redelivery.needs_question", return_value=False):
             self.assertIn(said, controls.redeliver_verified_result(self.ctx, "oc_1", record))
         self.upsert = upsert
         self.replies = controls.messenger.reply.call_args_list
@@ -956,9 +1048,32 @@ class RedeliveryTest(Case):
         saved = read_object(answer_cards.record_path(self.state, self.key))
         self.assertEqual([entry["where"] for entry in saved["cards"]], ["answer"])  # Kept for the upload.
 
+    def test_with_long_replies_in_documents_a_long_answer_goes_again_with_the_same_document(self):
+        # 全文文档 (app/turns/reply_docs.py): the card keeps the conclusion and the link; a redelivery sends the card
+        # as kept, the document made once (rule 5: only saved words, nothing drawn anew); the web page's words stay whole.
+        from covey.app.turns import reply_docs
+        from covey.core import butler_settings
+        write_json(butler_settings.path(self.state),
+                   butler_settings.to_json(dataclasses.replace(butler_settings.Settings(), reply_doc="doc")))
+        long = "## 结论\n按 C 做：预热池加排队时长双指标，晚高峰不再排队。\n\n## 细节\n" + "压测记录。" * 800
+        made = mock.Mock(return_value=("https://x/docx/doc1", False))
+        with mock.patch.object(reply_docs, "document", made):
+            first = self.first(long)
+            words = json.dumps(first[2], ensure_ascii=False)
+            self.assertIn("https://x/docx/doc1", words)
+            self.assertIn("按 C 做：预热池", words)
+            self.assertNotIn("压测记录", words)
+            self.same(first, self.again())
+        self.assertEqual(made.call_count, 1)
+        # Feishu's card alone: the topic's history, which the web page draws the turn from (app/web/web_collect.py), keeps
+        # the whole reply.
+        rows = [json.loads(line) for line in Path(self.ctx.history_path).read_text(encoding="utf-8").splitlines() if line.strip()]
+        answers = [row["content"] for row in rows if row.get("role") == "assistant"]
+        self.assertEqual(answers[-1], long)
+
     def test_the_butlers_answer_goes_again_to_the_top_level_with_its_you_asked_block(self):
         from covey.core import placement
-        top = SimpleNamespace(row=SimpleNamespace(answer=placement.TOP, answer_head=False))
+        top = SimpleNamespace(row=SimpleNamespace(answer=placement.TOP, answer_head=False, plain=False))
         with mock.patch.object(placement, "plan", return_value=top), \
                 mock.patch.object(answer_cards, "ask_link", return_value="https://applink.feishu.cn/x"):
             first = self.first()
@@ -979,7 +1094,7 @@ class RedeliveryTest(Case):
         self.assertEqual(self.refresh.call_args.args[1]["key"], self.key)
 
     def test_a_reply_its_first_send_kept_no_card_of_is_drawn_from_its_record_the_same(self):
-        from covey.app import saved_send
+        from covey.app.turns import saved_send
         from covey.core.trace_store import save_trace
         first = self.first()
         path = answer_cards.record_path(self.state, self.key)
@@ -991,7 +1106,7 @@ class RedeliveryTest(Case):
 
     def outgoing(self, change):
         """The answer-cards record's ``outgoing`` changed by ``change`` (a function of it)."""
-        from covey.app import saved_send
+        from covey.app.turns import saved_send
         path = answer_cards.record_path(self.state, self.key)
         saved = read_object(path)
         change(saved[saved_send.OUTGOING])
@@ -999,7 +1114,7 @@ class RedeliveryTest(Case):
 
     def drawn_again(self, first):
         """The redelivery drew the card again (``rebuilt``): its record's saved trace gives the first send's card."""
-        from covey.app import saved_send
+        from covey.app.turns import saved_send
         from covey.core.trace_store import save_trace
         save_trace(self.state, self.key, SNAPSHOT)
         with mock.patch.object(saved_send, "rebuilt", wraps=saved_send.rebuilt) as drawn:
@@ -1028,7 +1143,7 @@ class RedeliveryTest(Case):
         self.drawn_again(first)
 
     def test_the_kept_card_carries_the_digest_of_the_authorized_text(self):
-        from covey.app import saved_send
+        from covey.app.turns import saved_send
         first = self.first()
         send_key = first[0]
         kept = saved_send.kept(self.state, self.key, send_key, self.reply.text)
@@ -1041,7 +1156,7 @@ class RedeliveryTest(Case):
     def test_a_card_tried_under_the_key_is_not_drawn_again(self):
         # r4 review P1 (rules 1 and 5): with no card kept, a card already tried under the key (its receipt) may have
         # landed; one drawn again is other content under it: not sent, the outbox told it needs reconciling.
-        from covey.app import saved_send
+        from covey.app.turns import saved_send
         from covey.feishu import transport
         from covey.feishu.delivery import safe_idempotency_key
         first = self.first()
@@ -1054,7 +1169,7 @@ class RedeliveryTest(Case):
         receipt = transport._receipt_path(safe_idempotency_key(f"{first[0]}-card", fallback=VOICE.key_prefix))
         receipt.parent.mkdir(parents=True)
         write_json(receipt, {"fingerprint": "the first send's card", "uncertain_since": 1.0})
-        with mock.patch("covey.app.redelivery.record_attempt") as attempt:
+        with mock.patch("covey.app.turns.redelivery.record_attempt") as attempt:
             self.assertIsNone(self.again(said="可能已经送达"))
         self.assertEqual(attempt.call_args.args[2].category, "reconciliation_required")
         self.upsert.assert_not_called()
@@ -1071,7 +1186,7 @@ class RedeliveryTest(Case):
 
     def test_a_kept_answer_on_several_cards_goes_again_only_as_its_digest_says(self):
         # Rule 5: the digest covers each card and its Markdown; one changed since, or not a card, is not sent as kept.
-        from covey.app import saved_send
+        from covey.app.turns import saved_send
         reply = '"name": "value",\n' * 1150
         first = self.first(reply)
         self.assertGreater(len(saved_send.kept(self.state, self.key, first[0], reply).pages), 1)
@@ -1083,7 +1198,7 @@ class RedeliveryTest(Case):
     def test_a_reply_an_older_release_sent_as_markdown_goes_so_again_with_its_parts_after_it(self):
         # Rule 6: a key the Markdown route was tried under never goes as cards (another content); what follows the
         # answer, which that release dropped, goes on the small card after it.
-        from covey.app import saved_send
+        from covey.app.turns import saved_send
         from covey.feishu import transport
         from covey.feishu.delivery import first_chunk_key, safe_idempotency_key, split_text
         reply = '"name": "value",\n' * 1150
@@ -1109,7 +1224,7 @@ class RedeliveryTest(Case):
 
     def test_the_original_text_goes_back_on_the_card_else_as_a_message_else_as_a_file(self):
         # One way for the first send (which paints its task card first) and a redelivery (no card to paint).
-        from covey.app import saved_send
+        from covey.app.turns import saved_send
         calls = []
         artifacts = SimpleNamespace(send_result_file=lambda ctx, job, text: calls.append(("file", text)) or True)
 
@@ -1128,6 +1243,57 @@ class RedeliveryTest(Case):
         self.assertTrue(restore())
         self.assertEqual(calls, [("message", "k"), ("file", "全文")])
         self.assertFalse(restore(paint=lambda: 1 / 0))  # Never raises: not restored.
+
+    def test_redelivery_repairs_synthetic_reply_target_and_starts_missing_artifact_upload(self):
+        from covey.app.clicks.task_controls import TaskControls
+        from covey.feishu import transport
+        from covey.feishu.delivery import safe_idempotency_key
+
+        self.assertEqual(answer_cards.owner_message(self.state, {"message_id": "edit-om_1-2000"}), "om_1")
+        first = self.first()
+        previous = transport.configure_receipts(self.state)
+        self.addCleanup(transport.configure_receipts, previous)
+        receipt = transport._receipt_path(safe_idempotency_key(f"{first[0]}-card", fallback=VOICE.key_prefix))
+        receipt.parent.mkdir(parents=True, exist_ok=True)
+        write_json(receipt, {
+            "fingerprint": "old-edit-argv",
+            "failure": {"category": "validation", "retryable": False, "ambiguous": False,
+                        "detail": 'invalid message ID "edit-om_1-2000": must start with om_'},
+        })
+        dirty_record = {**self.record, "message_id": "edit-om_1-2000", "reply_to_message_id": "edit-om_1-2000",
+                        "chat_id": "oc_1", "topic_id": "t1", "delivery_ok": False, "status": "failed",
+                        "execution_status": "done", "card_message_id": "om_card", "model": "claude-opus-5-5",
+                        "effort": "xhigh", "workspace_name": self.ctx.workspace_name,
+                        "timings": {"backend_started": 100.0, "execution_finished": 860.0}}
+        controls = TaskControls.__new__(TaskControls)
+        controls.harness = SimpleNamespace(spec=SimpleNamespace(name="claude", title="Claude Code",
+                                                                idempotency_prefix="p"))
+        controls.messenger, controls.voice, controls.cards = mock.Mock(), VOICE, mock.Mock()
+        controls.messenger.reply.side_effect = lambda ctx, chat, text, key, voice, card=None, on_card=None: (
+            on_card is not None and on_card("om_answer")) or True
+        controls.cards.model_label.return_value = ""
+        attached, published = mock.Mock(), mock.Mock()
+        controls.artifacts = SimpleNamespace(
+            voice=VOICE, send_result_file=lambda c, j, text, *_: False,
+            refresh_answer_cards=mock.Mock(), attach_artifact_controls=attached,
+            in_background=lambda fn, *a: fn(*a), publish_artifacts=published,
+        )
+        controls.runtime = mock.Mock()
+        controls.runtime.access.owner_chat.return_value = "oc_1"
+        authorized = mock.MagicMock()
+        authorized.return_value.__enter__.return_value = (self.reply, SimpleNamespace(job_status="completed", notice=str),
+                                                          dirty_record)
+        dirty_ctx = dataclasses.replace(self.ctx, reply_to_message_id="edit-om_1-2000")
+        with mock.patch("covey.app.turns.redelivery.authorized_delivery", authorized), \
+                mock.patch("covey.app.turns.redelivery.display_saved_reply", return_value=self.reply.text), \
+                mock.patch("covey.app.turns.redelivery.upsert_job_record") as upsert, \
+                mock.patch("covey.app.turns.redelivery.needs_question", return_value=False):
+            result = controls.redeliver_verified_result(dirty_ctx, "oc_1", dirty_record)
+        self.assertIn("已重新投递", result)
+        self.assertEqual(controls.messenger.reply.call_args.args[0].reply_to_message_id, "om_1")
+        self.assertEqual(upsert.call_args.kwargs["reply_to_message_id"], "om_1")
+        attached.assert_called_once()
+        published.assert_called_once()
 
 
 if __name__ == "__main__":

@@ -8,7 +8,7 @@ from unittest import mock
 from pathlib import Path
 
 from covey.app import topic_links
-from covey.app.relay_send import linked
+from covey.app.butler.relay_send import linked
 from covey.core import butler
 from covey.core.jobs import upsert_job_record
 
@@ -92,22 +92,6 @@ class LinkTest(Case):
         self.assertEqual(topic_links.KEPT, len(kept["messages"]))
         self.assertIn("om_c11", kept["messages"])
         self.assertEqual("om_root", kept["message_id"])
-
-    def test_missing_position_is_cached_per_profile_until_it_can_be_read_again(self):
-        replies = {}
-        fetch = self.fetch(replies)
-        mid = 'om_missing'
-        with mock.patch.object(topic_links.time, 'monotonic', return_value=1000) as clock:
-            lookup = lambda profile: topic_links.place_of(self.state, 'topic', mid, profile, fetch)
-            self.assertEqual(lookup('profile-a'), {})
-            self.assertEqual(lookup('profile-a'), {})
-            self.assertEqual(lookup('profile-b'), {})
-            self.assertEqual(self.calls, [mid, mid])
-            replies[mid] = detail(mid, thread='omt_found')
-            clock.return_value = 1301
-            self.assertEqual(lookup('profile-a')['thread_id'], 'omt_found')
-            self.assertEqual(lookup('profile-a')['thread_id'], 'omt_found')
-            self.assertEqual(self.calls, [mid, mid, mid])
 
     def test_no_link_when_the_message_cannot_be_read(self):
         self.topic("c" * 32, 403, root="om_gone")

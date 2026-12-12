@@ -3,22 +3,84 @@ import { axiosForBackend } from './getAxiosForBackend';
 
 type Phase = 'idle' | 'waiting' | 'denied' | 'expired' | 'error';
 
-/** 飞书里点“允许”登录：点按钮 → 页面显示 4 位对照码 → 去飞书私聊核对并点允许 → 轮询到批准就刷新 */
+/** 把 `/pair` 重定向带回的错误码翻译成明确提示 */
+function pairErrorText(reason: string, feishuEnabled: boolean): string {
+  if (!reason) return '';
+  if (reason === 'expired') {
+    return feishuEnabled
+      ? '这条一次性登录链接已过期，请重新生成链接，或直接用飞书确认登录。'
+      : '这条一次性登录链接已过期，请在终端重新运行 covey web login-link，或点下方按钮获取 4 位对照码。';
+  }
+  if (reason === 'used') {
+    return feishuEnabled
+      ? '这条一次性登录链接已经用过了，请重新生成链接，或直接用飞书确认登录。'
+      : '这条一次性登录链接已经用过了，请在终端重新运行 covey web login-link，或点下方按钮获取 4 位对照码。';
+  }
+  return feishuEnabled
+    ? '一次性登录链接无效，请核对完整链接，或直接用飞书确认登录。'
+    : '一次性登录链接无效，请核对完整链接，或点下方按钮获取 4 位对照码。';
+}
+
+/** 自托管网页登录：按服务端模式走飞书私聊确认卡或本机终端 `covey web approve <4位对照码>` 放行 */
 const LoginPage: React.FC<{ onDone: () => void }> = ({ onDone }) => {
   const [phase, setPhase] = useState<Phase>('idle');
+  const [feishuEnabled, setFeishuEnabled] = useState<boolean | null>(null);
+  const [pairError, setPairError] = useState<string>('');
   const [code, setCode] = useState<string>('');
   const [msg, setMsg] = useState<string>('');
+  const [copied, setCopied] = useState<boolean>(false);
   const timer = useRef<number | null>(null);
+  const copyTimer = useRef<number | null>(null);
 
   const stop = (): void => {
     if (timer.current !== null) window.clearInterval(timer.current);
     timer.current = null;
   };
-  useEffect(() => stop, []);
+  useEffect(() => () => {
+    stop();
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+  }, []);
+
+  useEffect(() => {
+    let live = true;
+    const qs = new URLSearchParams(window.location.search);
+    const reason: string = (qs.get('pair_error') || '').trim();
+    if (reason) {
+      setPairError(reason);
+      qs.delete('pair_error');
+      const rest: string = qs.toString();
+      window.history.replaceState(null, '', `${window.location.pathname || '/'}${rest ? `?${rest}` : ''}${window.location.hash}`);
+    }
+    axiosForBackend
+      .get<{ feishu_enabled?: boolean }>('/api/auth/mode')
+      .then((res) => {
+        if (live) setFeishuEnabled(res.data?.feishu_enabled !== false);
+      })
+      .catch(() => {
+        if (live) setFeishuEnabled(true);
+      });
+    return () => {
+      live = false;
+    };
+  }, []);
+
+  const copyCommand = async (): Promise<void> => {
+    if (!code) return;
+    try {
+      await navigator.clipboard.writeText(`covey web approve ${code}`);
+      setCopied(true);
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+      copyTimer.current = window.setTimeout(() => setCopied(false), 2000);
+    } catch {
+      /* 剪贴板不可用时保留原文供手动复制 */
+    }
+  };
 
   const start = async (): Promise<void> => {
     stop();
     setMsg('');
+    setPairError('');
+    setCopied(false);
     try {
       const res = await axiosForBackend.post<{ id: string; code: string; expires_at: string }>('/api/auth/login-requests');
       setCode(res.data.code);
@@ -54,21 +116,51 @@ const LoginPage: React.FC<{ onDone: () => void }> = ({ onDone }) => {
     }
   };
 
+  const modeKnown: boolean = feishuEnabled !== null;
+  const useFeishu: boolean = feishuEnabled !== false;
+  const notice: string = msg || pairErrorText(pairError, useFeishu);
+
   return (
     <div className="sh-box sh-login">
       <h1>Covey</h1>
       {phase === 'idle' || phase === 'error' ? (
         <>
-          <p className="sh-faint">用飞书确认登录：Covey 会在私聊里给你发一张确认卡。</p>
-          {msg ? <p className="sh-warn">{msg}</p> : null}
-          <button type="button" className="sh-btn sh-primary" onClick={() => void start()}>用飞书登录</button>
+          <p className="sh-faint">
+            {!modeKnown
+              ? '正在读取登录方式…'
+              : useFeishu
+                ? '用飞书确认登录：Covey 会在私聊里给你发一张确认卡。'
+                : '在终端确认登录：发起后页面会显示 4 位对照码，在本机终端运行命令放行。'}
+          </p>
+          {notice ? <p className="sh-warn" role="alert" data-testid="selfhost-login-warn">{notice}</p> : null}
+          <button
+            type="button"
+            className="sh-btn sh-primary"
+            disabled={!modeKnown}
+            data-testid="selfhost-login-btn"
+            onClick={() => void start()}
+          >
+            {useFeishu ? '用飞书登录' : '发起登录'}
+          </button>
         </>
       ) : null}
       {phase === 'waiting' ? (
         <>
           <p className="sh-faint">对照码</p>
-          <div className="sh-code" aria-label="对照码">{code}</div>
-          <p>去飞书私聊，核对卡片上的对照码一致后点“允许”。</p>
+          <div className="sh-code" aria-label="对照码" data-testid="selfhost-login-code">{code}</div>
+          {useFeishu ? (
+            <p>去飞书私聊，核对卡片上的对照码一致后点“允许”。</p>
+          ) : (
+            <>
+              <p>在本机终端运行以下命令确认登录：</p>
+              <div className="sh-cmd-row">
+                <code className="sh-cmd" data-testid="selfhost-approve-cmd">{`covey web approve ${code}`}</code>
+                <button type="button" className="sh-btn sh-copy" onClick={() => void copyCommand()}>
+                  {copied ? '已复制' : '复制'}
+                </button>
+              </div>
+            </>
+          )}
           <p className="sh-faint">等待确认中，5 分钟内有效…</p>
         </>
       ) : null}

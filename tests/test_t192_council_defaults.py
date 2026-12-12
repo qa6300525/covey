@@ -9,7 +9,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from covey.app import model_council as app_mc, web_settings
+from covey.app import model_council as app_mc
+from covey.app.web import web_settings
 from covey.core import butler_settings, model_council as core_mc, model_health
 from covey.core.harness import BridgeContext, RunResult
 from covey.core.state import write_json
@@ -120,7 +121,7 @@ class CouncilDefaultsSettingsTests(unittest.TestCase):
 
         with (
             patch("covey.app.launch_models.available_models", return_value=_fake_catalog()),
-            patch("covey.app.web_launch.base_app", return_value=(host_app, host_app.harness.context)),
+            patch("covey.app.web.web_launch.base_app", return_value=(host_app, host_app.harness.context)),
             patch.object(app_mc, "_run_council_bg", return_value=None),
         ):
             # 1) Omitting preset/mode/models inherits saved defaults
@@ -175,7 +176,7 @@ class CouncilDefaultsSettingsTests(unittest.TestCase):
 
         with (
             patch("covey.app.launch_models.available_models", return_value=_fake_catalog()),
-            patch("covey.app.web_launch.base_app", return_value=(host_app, host_app.harness.context)),
+            patch("covey.app.web.web_launch.base_app", return_value=(host_app, host_app.harness.context)),
             patch.object(app_mc, "_run_council_bg", return_value=None),
         ):
             receipt = app_mc.start_council(
@@ -194,7 +195,7 @@ class CouncilDefaultsSettingsTests(unittest.TestCase):
         env, _ = _make_env(self.state, "oc_ws", "t_ws")
         env.settings = SimpleNamespace()
         ws = web_settings.WebSettings(env)
-        ctx = ws.context()
+        ws.context()
 
         msg = ws.change({"what": "council", "preset": "deep", "mode": "classic", "models": ["codex:gpt-6.2-astra", "agy:gemini-4-carbon-low"]}, owner=True)
         self.assertIn("深度共创", msg)
@@ -280,7 +281,7 @@ class CouncilDefaultsSettingsTests(unittest.TestCase):
 
         with (
             patch("covey.app.launch_models.available_models", return_value=_fake_catalog()),
-            patch("covey.app.web_launch.base_app", return_value=(host_app, host_app.harness.context)),
+            patch("covey.app.web.web_launch.base_app", return_value=(host_app, host_app.harness.context)),
             patch.object(app_mc, "_run_council_bg", return_value=None),
         ):
             app_mc.start_council(

@@ -137,7 +137,7 @@ def council_card(view: dict[str, Any], *, web_url: str = "") -> dict[str, Any]:
             "tag": "button",
             "type": "primary",
             "size": "medium",
-            "text": plain(DECIDE_LABEL),
+            "text": plain("请主模型决断"),
             "behaviors": callback({"kind": DECIDE_KIND, "topic_id": tid, "council_id": cid}),
         })
     if status in ("running", "awaiting_owner"):

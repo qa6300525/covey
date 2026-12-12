@@ -52,6 +52,13 @@ def _open_root():
         raise
 
 
+def open_root():
+    """A descriptor of COVEY_LOCK_ROOT, checked and made as every lock file in it is (owner-private, 0700, no
+    writable ancestor): for what else lives there, the 本机实时通道's socket (core/live_channel.py). The caller closes it;
+    ValueError when the setting or the directory is not fit."""
+    return _open_root()
+
+
 def open_lock(path, *, create=True):
     """Open a lock descriptor, without acquiring it. The caller must close it.
 

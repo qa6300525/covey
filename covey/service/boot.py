@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import signal
 import socket
 import struct
@@ -18,6 +19,126 @@ import subprocess
 import sys
 import threading
 import time
+
+LOGIN_BEGIN = '# >>> covey boot watchdog >>>'
+LOGIN_END = '# <<< covey boot watchdog <<<'
+# Start the watchdog with a clean environment free of per-task markers (core/task_processes.py) or harness nesting
+# variables, preferring PID 1's environment when /proc/1/environ is readable.
+LAUNCH = (
+    'import os, sys; env = dict(x.split("=", 1) for x in open("/proc/1/environ", "rb").read().decode('
+    '"utf-8", "replace").split("\\0") if "=" in x) if os.access("/proc/1/environ", os.R_OK) else '
+    '{k: v for k, v in os.environ.items() if not k.endswith("_TASK_DIR") and k != "CLAUDECODE"}; '
+    'os.execve(sys.executable, [sys.executable, "-B", *sys.argv[1:]], env)'
+)
+DEFAULT_LOGIN_COMMENT = '# Keeps the Covey Manager running via login shell watchdog when systemd is unavailable.'
+
+
+def login_block(interpreter, hook, config, comment: str = '') -> str:
+    """Build a shell startup block that launches the standalone watchdog unless its abstract socket is listening.
+
+    Checks /proc/net/unix via grep so routine shell invocations incur zero Python startup cost.
+    """
+    name = boot_address(str(config)).lstrip('\0')
+    run = ' '.join(shlex.quote(str(x)) for x in (interpreter, '-I', '-c', LAUNCH, hook, config))
+    note = comment.strip()
+    if note and not note.startswith('#'):
+        note = '# ' + note
+    return '\n'.join([
+        LOGIN_BEGIN,
+        note or DEFAULT_LOGIN_COMMENT,
+        f"grep -qs -- {shlex.quote('@' + name)} /proc/net/unix || {{ [ -r {shlex.quote(str(hook))} ] && "
+        f"( setsid {run} </dev/null >/dev/null 2>&1 & ) ; }}",
+        LOGIN_END,
+        '',
+    ])
+
+
+def strip_login_block(text: str) -> tuple[str, bool]:
+    """Remove an existing ``LOGIN_BEGIN``..``LOGIN_END`` block from shell rc text, returning ``(cleaned, existed)``."""
+    start = text.find(LOGIN_BEGIN)
+    end = text.find(LOGIN_END, start + len(LOGIN_BEGIN)) if start >= 0 else -1
+    if start < 0 or end <= start:
+        return text, False
+    prefix = text[:start]
+    suffix = text[end + len(LOGIN_END):].lstrip('\n')
+    if prefix and not prefix.endswith('\n') and suffix:
+        prefix += '\n'
+    return prefix + suffix, True
+
+
+def write_login_block(rc: Path | str, block: str) -> Path:
+    """Idempotently prepend ``block`` to shell startup file ``rc`` before any non-interactive early return."""
+    target = Path(rc)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        text = target.read_text(encoding='utf-8', errors='replace')
+        mode = target.stat().st_mode & 0o777
+    except FileNotFoundError:
+        text, mode = '', 0o644
+    cleaned, _ = strip_login_block(text)
+    temporary = target.with_name(f'.{target.name}.covey-{os.getpid()}')
+    temporary.write_text(block + cleaned, encoding='utf-8')
+    temporary.chmod(mode)
+    temporary.replace(target)
+    return target
+
+
+def remove_login_block(rc: Path | str) -> bool:
+    """Idempotently remove the watchdog block from ``rc`` while preserving file mode and surrounding content."""
+    target = Path(rc)
+    try:
+        text = target.read_text(encoding='utf-8', errors='replace')
+        mode = target.stat().st_mode & 0o777
+    except FileNotFoundError:
+        return False
+    cleaned, existed = strip_login_block(text)
+    if not existed:
+        return False
+    temporary = target.with_name(f'.{target.name}.covey-{os.getpid()}')
+    temporary.write_text(cleaned, encoding='utf-8')
+    temporary.chmod(mode)
+    temporary.replace(target)
+    return True
+
+
+def has_login_block(rc: Path | str, config: Path | str | None = None) -> bool:
+    """Return True when ``rc`` contains a watchdog block (and references ``config`` or its socket if given)."""
+    try:
+        text = Path(rc).read_text(encoding='utf-8', errors='replace')
+    except OSError:
+        return False
+    start = text.find(LOGIN_BEGIN)
+    end = text.find(LOGIN_END, start + len(LOGIN_BEGIN)) if start >= 0 else -1
+    if start < 0 or end <= start:
+        return False
+    if config is None:
+        return True
+    block = text[start:end + len(LOGIN_END)]
+    sock_name = '@' + boot_address(str(config)).lstrip('\0')
+    return str(config) in block or sock_name in block
+
+
+def install_standalone_hook(target: Path | str) -> Path:
+    """Copy this standalone ``boot.py`` module to ``target`` (0o600, atomic replace) for out-of-tree execution."""
+    dest = Path(target)
+    dest.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    data = Path(__file__).read_bytes()
+    temporary = dest.with_name(f'.{dest.name}.covey-{os.getpid()}')
+    temporary.write_bytes(data)
+    temporary.chmod(0o600)
+    temporary.replace(dest)
+    return dest
+
+
+def start_standalone_watchdog(interpreter, hook, config) -> subprocess.Popen:
+    """Launch a detached standalone watchdog process running ``hook`` with ``config``."""
+    return subprocess.Popen(
+        [str(interpreter), '-B', str(hook), str(config)],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
 
 
 def eligible(config, pid, argv, env):
@@ -34,6 +155,8 @@ def mounted(root, mountpoint):
     # this check. An actual stalled NAS is detected by manager control lag.
     if not Path(root).is_relative_to(mountpoint):
         return False
+    if not os.path.isdir("/proc"):
+        return os.path.ismount(mountpoint)
     try:
         for line in Path("/proc/self/mountinfo").read_text().splitlines():
             parts = line.split()
@@ -98,7 +221,7 @@ def manager_health(root):
 
 
 def boot_address(config_path):
-    name = hashlib.sha256(str(config_path).encode()).hexdigest()[:24]
+    name = hashlib.sha256(str(Path(config_path).resolve()).encode()).hexdigest()[:24]  # taste: ignore[TASTE017]
     if sys.platform == 'linux':
         return '\0lark-bridge-boot-' + str(os.getuid()) + '-' + name
     return f'/tmp/covey-{os.getuid()}/boot-{name}.sock'
@@ -126,7 +249,7 @@ def _peer_uid(conn):
     return None
 
 
-def serve(sock, snapshot, stop):
+def serve(sock, snapshot, stop, log=None):
     """Answer each connection on a listening health socket with ``snapshot()`` as JSON until ``stop``,
     to this user's processes only. The Bridge's and the Manager's health servers use it too."""
     sock.listen(4)
@@ -142,9 +265,27 @@ def serve(sock, snapshot, stop):
             conn.settimeout(1)
             try:
                 uid = _peer_uid(conn)
-                if uid == os.getuid():
-                    conn.sendall(json.dumps(snapshot()).encode())
             except (OSError, ValueError):
+                continue
+            if uid != os.getuid():
+                continue
+            try:
+                payload = json.dumps(snapshot()).encode()
+            except Exception as exc:  # noqa: BLE001 - isolate snapshot errors so the health thread stays alive
+                msg = f'health snapshot failed: {type(exc).__name__}: {exc}'
+                if len(msg) > 240:
+                    msg = msg[:237] + '...'
+                try:
+                    if log is not None:
+                        log(msg)
+                    else:
+                        print(msg, file=sys.stderr, flush=True)
+                except (OSError, ValueError):
+                    pass
+                continue
+            try:
+                conn.sendall(payload)
+            except OSError:
                 pass
 
 
@@ -200,12 +341,14 @@ class _ManagerWatch:
         # A binding with no health response can be an existing manager
         # starting or blocked. Its singleton prevents duplicate owners.
         log = manager_log(cfg['root'])
+        mountpoint = cfg.get('mountpoint') or ''
+        child_env = {**os.environ, 'PYTHONDONTWRITEBYTECODE': '1'}
+        if mountpoint:
+            child_env['COVEY_REQUIRED_MOUNT'] = mountpoint
+            child_env['LARK_BRIDGE_REQUIRED_MOUNT'] = mountpoint
         try:
             self.child = subprocess.Popen(cfg['command'], stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                          start_new_session=True,
-                                          env={**os.environ, 'PYTHONDONTWRITEBYTECODE': '1',
-                                               'COVEY_REQUIRED_MOUNT': cfg['mountpoint'],
-                                               'LARK_BRIDGE_REQUIRED_MOUNT': cfg['mountpoint']})
+                                          start_new_session=True, env=child_env)
         finally:
             if log != subprocess.DEVNULL:
                 os.close(log)
@@ -215,10 +358,19 @@ class _ManagerWatch:
 
 
 def watch(config_path, *, stop=None, interval=10):
+    config_path = Path(config_path).resolve()
     stop = stop or threading.Event()
+    addr = boot_address(config_path)
+    if sys.platform != 'linux':
+        folder = Path(addr).parent
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.unlink(addr)
+        except OSError:
+            pass
     singleton = socket.socket(socket.AF_UNIX)
     try:
-        singleton.bind(boot_address(config_path))
+        singleton.bind(addr)
     except OSError:
         singleton.close()
         return
@@ -236,10 +388,14 @@ def watch(config_path, *, stop=None, interval=10):
                 cfg = json.loads(Path(config_path).read_text())
                 if not cfg.get('enabled'):
                     return
-                current_job = hosting_job(cfg.get('host_env'))
-                if current_job != cfg['devbox_id']:
-                    return
-                if not mounted(cfg['root'], cfg['mountpoint']):
+                host_env = cfg.get('host_env') or ''
+                expected_host = cfg.get('devbox_id') or ''
+                if host_env or expected_host:
+                    current_job = hosting_job(host_env)
+                    if current_job != expected_host:
+                        return
+                mountpoint = cfg.get('mountpoint') or ''
+                if mountpoint and not mounted(cfg['root'], mountpoint):
                     status['state'] = 'waiting_mount'
                     stop.wait(interval)
                     continue
@@ -279,7 +435,7 @@ def supervise(config_path, *, stop=None, interval=10):
 
 
 def pid1_start(config_path=None):
-    config_path = config_path or str(Path.home() / '.config/lark-bridge-service/boot.json')
+    config_path = str(Path(config_path or (Path.home() / '.config/lark-bridge-service/boot.json')).resolve())
     try:
         config = json.loads(Path(config_path).read_text())
         if eligible(config, os.getpid(), sys.argv, os.environ):

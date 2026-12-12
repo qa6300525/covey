@@ -1,31 +1,119 @@
-/* 会话体检（SessionChip.tsx，主人选的样张 A）：头部和「成员」同款胶囊，圆环 + 用了多少；点开一行一项。
- * 颜色只表示状态（docs/ui.md 2.2）：灰是离线还远，品牌靛是过了七成或下一轮要压缩、新开（加一个点），在做的蓝是正在后台压缩；不用橙。 */
-.sx{position:relative;flex:none;display:inline-flex}
-.sx-btn{display:inline-flex;align-items:center;gap:6px;height:30px;padding:0 10px 0 8px;border:1px solid var(--line2);border-radius:15px;background:var(--s1);color:var(--t2);font-size:12.5px;white-space:nowrap;cursor:pointer;font-variant-numeric:tabular-nums}
-.sx-btn:hover,.sx-btn.on{border-color:var(--accent-t);color:var(--t1)}
-.sx-ring{flex:none;display:block}
-.sx-ring circle{fill:none;stroke-width:2.4px}
-.sx-ring .sx-track{stroke:var(--line2)}
-.sx-ring .sx-arc{stroke:var(--t3);stroke-linecap:round}
-.sx-ring.near .sx-arc,.sx-ring.due .sx-arc{stroke:var(--a1)}
-.sx-ring.now .sx-arc{stroke:var(--run)}
-.sx-ring.now{animation:sx-spin 1.2s linear infinite;transform-origin:50% 50%}
-.sx-ring.fresh .sx-track{stroke-dasharray:2 2}
-.sx-ring .sx-dot{fill:var(--a1);stroke:var(--s1);stroke-width:1.2px}
-@keyframes sx-spin{to{transform:rotate(360deg)}}
-@media (prefers-reduced-motion:reduce){.sx-ring.now{animation:none}}
-.sx-pop{position:absolute;right:0;top:calc(100% + 6px);z-index:40;width:360px;border:1px solid var(--line2);border-radius:10px;background:var(--s3);box-shadow:0 10px 28px rgba(0,0,0,.3);overflow:hidden;text-align:left;white-space:normal}
-.sx-h{display:flex;align-items:baseline;gap:8px;padding:10px 14px 9px;border-bottom:1px solid var(--line);font-size:13px;font-weight:600;color:var(--t1)}
-.sx-h small{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-weight:400;font-size:11.5px;color:var(--t3)}
-.sx-rows{padding:6px 0 8px}
-.sx-r{display:grid;grid-template-columns:52px 1fr;gap:10px;padding:7px 14px;font-size:13px;line-height:20px}
-.sx-r>b{font-weight:400;font-size:12px;color:var(--t3)}
-.sx-v{min-width:0;color:var(--t1)}
-.sx-aside{float:right;margin-left:8px;font-style:normal;font-size:12px;color:var(--t3);font-variant-numeric:tabular-nums}
-.sx-s{display:block;margin-top:1px;font-size:12px;line-height:18px;color:var(--t3)}
-/* 专项「对话」：说明那句和胶囊并排一行 */
-.rm-lead-head{display:flex;align-items:center;gap:12px;margin:0 0 6px;padding:0 28px}
-.rm-lead-head .rm-lead-note{flex:1;min-width:0;margin:0;padding:0}
-.cv.m .sx-btn{height:30px;padding:0 9px 0 7px}
-.cv.m .sx-pop{position:fixed;left:8px;right:8px;top:58px;width:auto;max-height:70vh;overflow:auto}
-@media (max-width:767px){.rm-lead-head{padding:0 12px}}
+/* 会话状态（SessionChip.tsx）：页头胶囊（圆环 + 用了多少）；电脑点击展开分层仪表盘浮层，手机展开统一贴底抽屉。
+ * 构成堆叠条令牌（--sx-*）统一由 tokens.css 提供，此处不再重复写色值，也不使用警告或错误态色相。 */
+@layer ui {
+  @keyframes sx-spin { to { transform: rotate(36000deg); } }
+  @keyframes sx-fade { from { opacity: 0; } to { opacity: 1; } }
+  @keyframes sx-sheet-in { from { transform: translateY(24px); opacity: 0; } to { transform: none; opacity: 1; } }
+
+  .cv {
+    .sx { position: relative; flex: none; display: inline-flex; }
+    .sx-btn { display: inline-flex; align-items: center; gap: 4px; height: 30px; padding: 0 8px; border: 1px solid var(--line); border-radius: var(--r-pill); background: var(--s2); color: var(--t2); font-size: var(--fs-xs); font-weight: var(--fw-medium); white-space: nowrap; flex-shrink: 0; cursor: pointer; font-variant-numeric: tabular-nums; }
+    .sx-btn:hover, .sx-btn.on { border-color: var(--a1); background: var(--accent-bg); color: var(--accent-t); }
+    .sx-ring { flex: none; display: block; }
+    .sx-ring circle { fill: none; stroke-width: 2.2px; }
+    .sx-ring .sx-track { stroke: var(--line2); }
+    .sx-ring .sx-arc { stroke: var(--t3); stroke-linecap: round; }
+    .sx-ring.near .sx-arc,.sx-ring.due .sx-arc{stroke:var(--a1)}
+    .sx-ring.now .sx-arc{stroke:var(--run)}
+    .sx-ring.now { animation: sx-spin 120s linear infinite; transform-origin: 50% 50%; }
+    .sx-ring.fresh .sx-track,.sx-ring.unknown .sx-track{stroke-dasharray:2.4 2.4}
+    .sx-ring .sx-dot { fill: var(--a1); stroke: var(--s1); stroke-width: 1.2px; }
+
+    /* 桌面浮层：层级落在 --z-modal，确保位于通知条与看图弹层之下 */
+    .sx-pop { position: fixed; z-index: var(--z-modal); width: 376px; max-width: calc(100vw - 16px); max-height: min(calc(var(--app-h, 100dvh) * 0.8), 560px); overflow-y: auto; border: 1px solid var(--line); border-radius: var(--r-lg); background: var(--surface); box-shadow: var(--shadow); text-align: left; white-space: normal; }
+
+    /* 手机贴底抽屉：统一读 --app-h 与 --sa-b */
+    .sx-scrim { position: fixed; top: var(--app-top, 0px); right: 0; bottom: auto; left: 0; height: var(--app-h, 100dvh); z-index: var(--z-modal); background: var(--overlay-scrim); display: flex; flex-direction: column; justify-content: flex-end; animation: sx-fade 0.18s ease both; }
+    .sx-sheet { width: 100%; max-width: 560px; margin: 0 auto; max-height: calc(var(--app-h, 100dvh) * 0.84); overflow-y: auto; overscroll-behavior: contain; border: 1px solid var(--line); border-bottom: 0; border-radius: var(--r-lg) var(--r-lg) 0 0; background: var(--surface); box-shadow: var(--shadow); padding-bottom: calc(12px + var(--sa-b)); animation: sx-sheet-in 0.2s ease both; }
+    .sx-grab { width: 36px; height: 4px; border-radius: var(--r-pill); background: var(--line2); margin: 8px auto 0; }
+
+    /* 头区 */
+    .sx-h { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px; border-bottom: 1px solid var(--line); }
+    .sx-ht { display: flex; align-items: baseline; gap: 8px; min-width: 0; flex: 1; }
+    .sx-title { font-size: var(--fs-sm); font-weight: var(--fw-semibold); color: var(--t1); white-space: nowrap; flex-shrink: 0; }
+    .sx-ht small { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: var(--fw-normal); font-size: var(--fs-xs); color: var(--t3); }
+    .sx-sheet .sx-ht { flex-direction: column; gap: 2px; }
+    .sx-close { width: var(--hit); height: var(--hit); padding: 0; border: 0; border-radius: var(--r-md); background: var(--s2); color: var(--t2); display: grid; place-items: center; flex: none; cursor: pointer; }
+    &:not(.light) .sx-close { background: var(--s3); }
+    .sx-close svg { width: 16px; height: 16px; }
+
+    /* 第一层：核心水位与分段构成条 */
+    .sx-hero { padding: 12px; display: flex; flex-direction: column; gap: 8px; }
+    .sx-hero-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
+    .sx-num { display: inline-flex; align-items: baseline; gap: 6px; min-width: 0; }
+    .sx-big { font-family: var(--mono); font-size: var(--fs-lg); font-weight: var(--fw-semibold); line-height: 24px; color: var(--t1); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .sx-den { font-family: var(--mono); font-size: var(--fs-xs); color: var(--t3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .sx-rem { font-family: var(--mono); font-size: var(--fs-xs); color: var(--t3); font-variant-numeric: tabular-nums; white-space: nowrap; flex-shrink: 0; }
+    .sx-rem.on { color: var(--accent-t); font-weight: var(--fw-medium); }
+    .sx-bar { height: 8px; border-radius: 4px; background: var(--sx-track); overflow: hidden; display: flex; }
+    .sx-fill { display: flex; gap: 2px; height: 100%; min-width: 0; border-radius: 4px; overflow: hidden; }
+    .sx-seg { display: block; height: 100%; flex: 1 1 0; min-width: 2px; }
+    .sx-seg.sx-solo { flex: none; }
+    .sx-seg:first-child { border-radius: 4px 0 0 4px; }
+    .sx-seg:last-child { border-radius: 0 4px 4px 0; }
+    .sx-seg:only-child { border-radius: 4px; }
+    .sx-seg.k-tools, .sx-swatch.k-tools { background: var(--sx-tools); }
+    .sx-seg.k-chat, .sx-swatch.k-chat { background: var(--sx-chat); }
+    .sx-seg.k-system, .sx-swatch.k-system { background: var(--sx-sys); }
+    .sx-seg.k-rules, .sx-swatch.k-rules { background: var(--sx-rules); }
+    .sx-seg.k-thinking, .sx-swatch.k-thinking { background: var(--sx-think); }
+    .sx-seg.sx-solo { background: var(--t3); }
+    .sx-seg.sx-solo.near, .sx-seg.sx-solo.due { background: var(--a1); }
+    .sx-seg.sx-solo.now { background: var(--run); }
+    .sx-hnote { font-size: var(--fs-badge); line-height: 16px; color: var(--t3); }
+
+    /* 第二层：上下文构成明细 */
+    .sx-bd { padding: 0 12px 12px; display: flex; flex-direction: column; gap: 6px; }
+    .sx-bd-h { display: flex; align-items: center; justify-content: space-between; font-size: var(--fs-badge); line-height: 16px; color: var(--t3); }
+    .sx-bd-list { display: flex; flex-direction: column; gap: 6px; }
+    .sx-bd-r { display: grid; grid-template-columns: 8px minmax(0, 1fr) auto 36px; align-items: center; gap: 8px; font-size: var(--fs-xs); line-height: 18px; }
+    .sx-swatch { width: 8px; height: 8px; border-radius: 2px; display: block; }
+    .sx-bd-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--t2); }
+    .sx-bd-name small { margin-left: 6px; font-size: var(--fs-badge); color: var(--t3); }
+    .sx-bd-tok { font-family: var(--mono); font-size: var(--fs-xs); font-weight: var(--fw-medium); color: var(--t1); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+    .sx-bd-pct { font-family: var(--mono); font-size: var(--fs-badge); color: var(--t3); font-variant-numeric: tabular-nums; text-align: right; white-space: nowrap; }
+
+    /* 第三层：实测效率三格 */
+    .sx-eff { display: grid; border-top: 1px solid var(--line); border-bottom: 1px solid var(--line); background: var(--s2); }
+    .sx-eff-c { padding: 8px 12px; display: flex; flex-direction: column; gap: 2px; border-right: 1px solid var(--line); min-width: 0; }
+    .sx-eff-c:last-child { border-right: 0; }
+    .sx-eff-k { font-size: var(--fs-badge); line-height: 16px; color: var(--t3); white-space: nowrap; }
+    .sx-eff-v { font-family: var(--mono); font-size: var(--fs-sm); font-weight: var(--fw-semibold); line-height: 18px; color: var(--t1); font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+    /* 第四层：精简会话摘要 */
+    .sx-rows { padding: 8px 12px 12px; display: flex; flex-direction: column; gap: 6px; }
+    .sx-r { display: grid; grid-template-columns: 44px minmax(0, 1fr); gap: 8px; font-size: var(--fs-xs); line-height: 18px; }
+    .sx-r > b { font-weight: var(--fw-normal); color: var(--t3); white-space: nowrap; }
+    .sx-v { min-width: 0; color: var(--t1); }
+    .sx-s { display: block; margin-top: 2px; font-size: var(--fs-badge); line-height: 16px; color: var(--t3); }
+
+    /* 专项对话：说明句和胶囊并排一行 */
+    .rm-lead-head { display: flex; align-items: center; gap: 12px; margin: 0 0 8px; padding: 0 28px; }
+    .rm-lead-head .rm-lead-note { flex: 1; min-width: 0; margin: 0; padding: 0; }
+    .a-mright { display: inline-flex; align-items: center; gap: 8px; flex: none; }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .cv .sx-ring.now,
+    .cv .sx-scrim,
+    .cv .sx-sheet {
+      animation: none;
+    }
+  }
+}
+
+@layer phone {
+  .cv.m .sx-btn {
+    height: 28px;
+    padding: 0 8px;
+    border-radius: var(--r-pill);
+    font-size: var(--fs-badge);
+    gap: 4px;
+  }
+
+  @media (max-width: 767px) {
+    .cv .rm-lead-head {
+      padding: 0 12px;
+    }
+  }
+}

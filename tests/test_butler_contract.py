@@ -3,6 +3,7 @@ settings file (core/butler_settings.py), the tool channel (core/butler_requests.
 (core/butler_tool_specs.py)."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import tempfile
@@ -20,12 +21,11 @@ from covey.core.butler_tool_specs import NAMES, TOOLS
 
 
 class ButlerNamesTest(unittest.TestCase):
-    def test_the_switch_allows_unless_0_and_without_a_mode_only_1_turns_it_on(self):
-        for value, allowed, on in (("1", True, True), (" 1 ", True, True), ("0", False, False),
-                                   (" 0 ", False, False), ("true", True, False), ("", True, False)):
+    def test_the_switch_allows_and_turns_it_on_unless_0(self):
+        for value, on in (("1", True), (" 1 ", True), ("0", False), (" 0 ", False), ("true", True), ("", True)):
             with mock.patch.dict(os.environ, {butler.ENV: value}):
-                self.assertIs(butler.available(), allowed, value)
-                self.assertIs(butler.enabled(), on, value)  # No state configured: no mode to read.
+                self.assertIs(butler.available(), on, value)
+                self.assertIs(butler.enabled(), on, value)
 
     def test_topic_id_is_hex_stable_and_per_chat(self):
         one = butler.butler_topic_id("oc_a")
@@ -34,10 +34,13 @@ class ButlerNamesTest(unittest.TestCase):
         self.assertNotEqual(one, butler.butler_topic_id("oc_b"))
 
     def test_mcp_config_names_the_entry_and_the_job(self):
-        config = butler.mcp_config(Path("/r"), Path("/s"), "job-1", "/usr/bin/python3")
+        unset = {name: value for name, value in os.environ.items() if not name.startswith(("COVEY_", "LARK_BRIDGE_"))}
+        with mock.patch.dict(os.environ, unset, clear=True):  # None of the switches it hands on set.
+            config = butler.mcp_config(Path("/r"), Path("/s"), "job-1", "/usr/bin/python3")
         server = config["mcpServers"][butler.MCP_SERVER]
         self.assertEqual(server["args"], ["-B", "/r/" + butler.MCP_ENTRY])
-        self.assertEqual(server["env"], cenv.mirrored({butler.STATE_ENV: "/s", butler.JOB_ENV: "job-1"}))
+        self.assertEqual(server["env"], cenv.mirrored({butler.STATE_ENV: "/s", butler.JOB_ENV: "job-1",
+                                                       "COVEY_PROJECT_TRIAGE": "0"}))
 
 
 class SettingsTest(unittest.TestCase):
@@ -49,28 +52,26 @@ class SettingsTest(unittest.TestCase):
 
     def test_bad_fields_read_as_defaults(self):
         with mock.patch.dict(os.environ, {butler.ENV: "1"}):
-            loaded = settings.from_json({"enabled": "yes", "mode": "both", "compact_tokens": -1,
+            loaded = settings.from_json({"enabled": False, "mode": "topics", "compact_tokens": -1,  # Retired: read past.
                                          "start": ["readonly"], "trusted": [1, "x|read"],  # Retired: ignored.
                                          "topic_defaults": {"run_mode": "elsewhere", "redaction": "on"},
                                          "workspace_notes": {"a": "用途", "b": 3}})
-        self.assertTrue(loaded.enabled)
         self.assertEqual(loaded.compact_tokens, settings.COMPACT_TOKENS)
-        self.assertFalse(hasattr(loaded, "start") or hasattr(loaded, "trusted"))
+        self.assertFalse(hasattr(loaded, "start") or hasattr(loaded, "trusted") or hasattr(loaded, "enabled"))
         self.assertEqual(loaded.topic_defaults.run_mode, "direct")
-        self.assertFalse(loaded.topic_defaults.redaction)
         self.assertEqual(loaded.workspace_notes, (("a", "用途"),))
         self.assertEqual(loaded.note("a"), "用途")
 
     def test_round_trip_and_update(self):
         with tempfile.TemporaryDirectory() as tmp:
-            first = settings.Settings(enabled=False, compact_tokens=0,
-                                      topic_defaults=settings.TopicDefaults(workspace="ws", redaction=True),
+            first = settings.Settings(compact_tokens=0,
+                                      topic_defaults=settings.TopicDefaults(workspace="ws"),
                                       workspace_notes=(("ws", "Bridge 仓库"),))
             settings.save(tmp, first)
             self.assertEqual(settings.load(tmp), first)
             self.assertEqual(json.loads((Path(tmp) / settings.FILE).read_text())["schema_version"], settings.SCHEMA)
-            second = settings.update(tmp, enabled=True)
-            self.assertTrue(second.enabled)
+            second = settings.update(tmp, compact_tokens=100_000)
+            self.assertEqual(second.compact_tokens, 100_000)
             self.assertEqual(settings.load(tmp), second)
 
     def test_the_retired_start_and_trusted_fields_are_read_past_and_not_written_back(self):
@@ -81,6 +82,49 @@ class SettingsTest(unittest.TestCase):
             written = json.loads((Path(tmp) / settings.FILE).read_text())
             self.assertNotIn("start", written)
             self.assertNotIn("trusted", written)
+
+    def test_the_retired_review_model_is_read_past_and_kept_for_an_older_release(self):
+        # 独立复核 was taken out (T937): main-thread.json's ``review`` loads, no field reads it, a save keeps it as it was.
+        review = {"harness": "agy", "model": "gemini-4-neon", "effort": "xhigh"}
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {butler.ENV: "1"}):
+            (Path(tmp) / settings.FILE).write_text(json.dumps({"review": review, "model": "m"}))
+            loaded = settings.load(tmp)
+            self.assertEqual(loaded, settings.Settings(model="m"))
+            self.assertFalse(hasattr(loaded, "review"))
+            settings.update(tmp, effort="high")
+            settings.save(tmp, settings.load(tmp))
+            written = json.loads((Path(tmp) / settings.FILE).read_text())
+            self.assertEqual((written["review"], written["effort"]), (review, "high"))
+
+    def test_the_retired_redaction_fields_are_read_past_and_kept_for_an_older_release(self):
+        # 敏感词脱敏 was taken out (T947): main-thread.json's ``redaction`` and ``topic_defaults.redaction`` load, no field reads
+        # them, and every kind of save keeps them as the file has them (topic_defaults is written whole, its other keys from the settings).
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {butler.ENV: "1"}):
+            (Path(tmp) / settings.FILE).write_text(json.dumps(
+                {"redaction": True, "model": "m", "topic_defaults": {"redaction": True, "workspace": "ws"}}))
+            loaded = settings.load(tmp)
+            self.assertEqual(loaded, settings.Settings(model="m", topic_defaults=settings.TopicDefaults(workspace="ws")))
+            self.assertFalse(hasattr(loaded, "redaction") or hasattr(loaded.topic_defaults, "redaction"))
+            settings.update(tmp, effort="high")
+            settings.save(tmp, dataclasses.replace(settings.load(tmp), topic_defaults=settings.TopicDefaults(model="x")))
+            written = json.loads((Path(tmp) / settings.FILE).read_text())
+            self.assertEqual((written["redaction"], written["effort"]), (True, "high"))
+            self.assertEqual(written["topic_defaults"], {"redaction": True, "harness": "", "model": "x", "effort": "",
+                                                         "run_mode": "direct", "workspace": ""})
+            (Path(tmp) / settings.FILE).write_text(json.dumps({"topic_defaults": {"redaction": True}}))
+            settings.update(tmp, compact_tokens=0)  # topic_defaults is rewritten whole.
+            self.assertEqual(json.loads((Path(tmp) / settings.FILE).read_text())["topic_defaults"]["redaction"], True)
+
+    def test_a_retired_harness_chosen_before_reads_as_none_chosen(self):
+        # Pi was retired (T766): the butler, its topics and a lead chosen on it follow what is enabled again.
+        choice = {"harness": "pi", "model": "gpt-6-astra", "effort": "high"}
+        loaded = settings.from_json({**choice, "topic_defaults": {**choice, "run_mode": "worktree"}, "lead": choice})
+        self.assertEqual((loaded.harness, loaded.model, loaded.effort), ("", "", ""))
+        self.assertEqual((loaded.topic_defaults.harness, loaded.topic_defaults.model, loaded.topic_defaults.run_mode),
+                         ("", "", "worktree"))
+        self.assertFalse(hasattr(loaded, "lead"))  # 专项负责人 is retired (T982): a lead runs on the butler's.
+        kept = settings.from_json({"harness": "codex", "model": "gpt-x", "lead": {"harness": "agy", "model": "n"}})
+        self.assertEqual((kept.harness, kept.model), ("codex", "gpt-x"))
 
 
 class RequestsTest(unittest.TestCase):
@@ -138,6 +182,38 @@ class RequestsTest(unittest.TestCase):
         self.assertEqual(butler_requests.pending(self.state, now=10_000.0), [])
         self.assertEqual(sorted(p.name for p in base.iterdir()), [])
 
+    def test_pending_skips_mkdir_and_uses_single_scandir(self):
+        # Missing directory: returns empty without creating main-thread/requests.
+        req_dir = self.state / butler_requests.DIR
+        self.assertFalse(req_dir.exists())
+        self.assertEqual(butler_requests.pending(self.state), [])
+        self.assertFalse(req_dir.exists())
+        self.assertEqual(butler_requests.busy(self.state), 0)
+        self.assertEqual(butler_requests.orphans(self.state), [])
+        self.assertFalse(req_dir.exists())
+
+        # Existing directory: no mkdir, no Path.glob, single os.scandir, skips opening claimed requests.
+        base = butler_requests.folder(self.state)
+        butler_requests._write(base / "claimed.json", {"id": "claimed", "tool": "t", "args": {}, "job_key": "j1", "created_at": 100.0})
+        self.assertTrue(butler_requests.claim(self.state, "claimed"))
+        butler_requests._write(base / "open1.json", {"id": "open1", "tool": "t", "args": {}, "job_key": "j2", "created_at": 9900.0})
+        butler_requests._write(base / "stale.answer.json", {"ok": True})
+        os.utime(base / "stale.answer.json", (1.0, 1.0))
+
+        opened = []
+        real_read = butler_requests._read
+        with mock.patch.object(Path, "mkdir") as mkdir_spy, \
+                mock.patch.object(Path, "glob") as glob_spy, \
+                mock.patch.object(os, "scandir", wraps=os.scandir) as scandir_spy, \
+                mock.patch.object(butler_requests, "_read", side_effect=lambda p: (opened.append(p.name), real_read(p))[1]):
+            found = butler_requests.pending(self.state, now=10_000.0)
+        mkdir_spy.assert_not_called()
+        glob_spy.assert_not_called()
+        self.assertEqual(scandir_spy.call_count, 1)
+        self.assertEqual([r.id for r in found], ["open1"])
+        self.assertNotIn("claimed.json", opened)
+        self.assertFalse((base / "stale.answer.json").exists())
+
 
 class ToolSpecsTest(unittest.TestCase):
     def test_each_tool_is_named_once_and_has_an_object_schema(self):
@@ -158,84 +234,39 @@ class ToolSpecsTest(unittest.TestCase):
             words = schema["text" if name == "topic_send" else "prompt"]["description"]
             self.assertIn("不含路由用语", words, name)
             self.assertNotIn("原话照转", tools[name]["description"] + words, name)
-        for name in ("topic_start", "topic_send"):
-            self.assertIn("结论由 Bridge 发给主人，你不用等、也不用转述。", tools[name]["description"])
-            self.assertIn("Bridge 会", tools[name]["description"])
+        self.assertIn("结论由 Bridge 发给用户，不用等也不用转述。", tools["topic_start"]["description"])
         for tool in TOOLS:
             self.assertNotIn("一分钟内", tool["description"], tool["name"])
             self.assertNotIn("顶层", tool["description"], tool["name"])
         self.assertIn("title", tools["topic_send"]["input_schema"]["properties"])
 
 
-class PrivateModeTest(unittest.TestCase):
-    """The private chat mode (docs/butler.md 私聊模式): the deployment allows the butler unless the switch
-    is 0, the owner's mode in main-thread.json turns it on, and the Bridge's first start writes the mode once."""
+class RetiredModeTest(unittest.TestCase):
+    """The private chat mode (私聊顶层的消息) is retired (docs/legacy.md): COVEY_BUTLER alone turns the butler on or
+    off, main-thread.json's ``mode`` and ``enabled`` are read past and a save keeps them for an older release."""
 
     def setUp(self):
         self.state = Path(enter_context(self, tempfile.TemporaryDirectory()))
         previous = butler.configure_state(self.state)
         self.addCleanup(butler.configure_state, previous)
-        enter_context(self, mock.patch.dict(os.environ, {butler.ENV: ""}))
 
-    def write(self, data):
-        (self.state / settings.FILE).write_text(json.dumps(data))
-        butler.forget_mode()  # Two writes in one clock tick with the same size share a stat stamp.
+    def test_the_switch_alone_decides_whatever_the_file_says(self):
+        for data in ({"mode": "topics", "enabled": False}, {"mode": "agent"}, {"enabled": False}, {}):
+            (self.state / settings.FILE).write_text(json.dumps(data))
+            for switch, on in (("", True), ("1", True), ("0", False)):
+                with self.subTest(data=data, switch=switch), mock.patch.dict(os.environ, {butler.ENV: switch}):
+                    self.assertIs(butler.enabled(), on)
 
-    def test_the_mode_decides_whatever_the_switch_but_0(self):
-        for mode, switch, on in (("agent", "", True), ("agent", "1", True), ("agent", "0", False),
-                                 ("topics", "1", False), ("topics", "", False)):
-            self.write({"mode": mode, "enabled": not on})  # ``enabled`` is only for an older release.
-            with mock.patch.dict(os.environ, {butler.ENV: switch}):
-                self.assertIs(butler.enabled(), on, (mode, switch))
-
-    def test_without_a_mode_it_reads_as_before(self):
-        for data, switch, on in (({}, "1", True), ({"enabled": True}, "1", True), ({"enabled": False}, "1", False),
-                                 ({"enabled": True}, "", False), ({}, "", False)):
-            self.write(data)
-            with mock.patch.dict(os.environ, {butler.ENV: switch}):
-                self.assertIs(butler.enabled(), on, (data, switch))
-                self.assertIs(settings.load(self.state).enabled, on, (data, switch))
-
-    def test_a_file_another_process_writes_is_read_again_and_an_update_at_once(self):
-        self.write({"mode": "agent"})
-        self.assertTrue(butler.enabled())
-        self.write({"mode": "topics", "x": 1})  # Another process: its stat differs.
-        self.assertFalse(butler.enabled())
-        settings.update(self.state, enabled=True)
-        self.assertTrue(butler.enabled())
+    def test_a_save_keeps_the_mode_as_the_file_has_it(self):
+        (self.state / settings.FILE).write_text(json.dumps({"mode": "topics", "enabled": False, "model": "m"}))
+        settings.update(self.state, effort="high")
+        settings.save(self.state, settings.load(self.state))
         data = json.loads((self.state / settings.FILE).read_text())
-        self.assertEqual((data["mode"], data["enabled"]), ("agent", True))
-        settings.update(self.state, enabled=False)
-        self.assertFalse(butler.enabled())
+        self.assertEqual((data["mode"], data["enabled"], data["model"], data["effort"]), ("topics", False, "m", "high"))
         (self.state / settings.FILE).unlink()
-        self.assertFalse(butler.enabled())  # No file, no mode: as before, off without the switch's 1.
-
-    def test_a_new_deployment_settles_on_personal_agent(self):
-        (self.state / "topics" / "aliases").mkdir(parents=True)  # Aliases alone are no topic.
-        self.assertEqual(settings.settle_mode(self.state), "agent")
-        self.assertTrue(butler.enabled())
-        self.assertIsNone(settings.settle_mode(self.state))  # Once: the file has a mode.
-
-    def test_a_deployment_with_records_keeps_its_way(self):
-        for switch, saved, mode in (("", {}, "topics"), ("1", {}, "agent"), ("1", {"enabled": False}, "topics"),
-                                    ("", {"enabled": True, "compact_tokens": 0}, "topics")):
-            with self.subTest(switch=switch, saved=saved), tempfile.TemporaryDirectory() as tmp, \
-                    mock.patch.dict(os.environ, {butler.ENV: switch}):
-                state = Path(tmp)
-                (state / "jobs").mkdir()
-                (state / "jobs" / "om_1.json").write_text("{}")
-                if saved:
-                    (state / settings.FILE).write_text(json.dumps({**saved, "custom": "kept"}))
-                self.assertEqual(settings.settle_mode(state), mode)
-                data = json.loads((state / settings.FILE).read_text())
-                self.assertEqual(data["mode"], mode)
-                if saved:
-                    self.assertEqual((data["custom"], data["compact_tokens"]),
-                                     ("kept", saved.get("compact_tokens", settings.COMPACT_TOKENS)))
-        with tempfile.TemporaryDirectory() as tmp:  # A topic without any job yet counts too.
-            (Path(tmp) / "topics" / "abc").mkdir(parents=True)
-            self.assertEqual(settings.settle_mode(tmp), "topics")
-
+        settings.update(self.state, effort="high")  # A new file: no mode is written.
+        self.assertFalse({"mode", "enabled"} & set(json.loads((self.state / settings.FILE).read_text())))
+        self.assertFalse(hasattr(settings, "settle_mode") or hasattr(butler, "agent_mode") or hasattr(butler, "MODES"))
 
 
 class TraitsFieldsTest(unittest.TestCase):
@@ -254,7 +285,7 @@ class TraitsFieldsTest(unittest.TestCase):
 
 
 class PlacementTest(unittest.TestCase):
-    """core/placement.py: the layout from the mode, a cell for each layout and role."""
+    """core/placement.py: the layout from the switch, a cell for each layout and role."""
 
     def setUp(self):
         from covey.core import placement
@@ -263,27 +294,24 @@ class PlacementTest(unittest.TestCase):
         self.state = Path(enter_context(self, tempfile.TemporaryDirectory()))
         previous = butler.configure_state(self.state)
         self.addCleanup(butler.configure_state, previous)
-        enter_context(self, mock.patch.dict(os.environ, {butler.ENV: ""}))
+        enter_context(self, mock.patch.dict(os.environ, {butler.ENV: ""}))  # Unset: the butler on.
 
-    def write(self, data):
-        (self.state / settings.FILE).write_text(json.dumps(data))
-        butler.forget_mode()
-
-    def test_the_layout_follows_the_mode_alone(self):
-        # desk_topics was retired on 2026-11-09: a file that still says true is read as false.
+    def test_the_layout_follows_the_switch_alone(self):
+        # desk_topics was retired on 2026-11-09 and the mode on 2026-11-28: a file that still says them is read past.
         p = self.placement
-        for data, layout in (({"mode": "topics"}, p.TOPICS), ({"mode": "agent"}, p.AREA),
-                             ({"mode": "agent", "desk_topics": True}, p.AREA),
-                             ({"mode": "topics", "desk_topics": True}, p.TOPICS)):
-            self.write(data)
-            self.assertEqual(p.layout(), layout, data)
+        (self.state / settings.FILE).write_text(json.dumps({"mode": "topics", "desk_topics": True}))
+        for switch, layout in (("", p.AREA), ("1", p.AREA), ("0", p.TOPICS)):
+            with mock.patch.dict(os.environ, {butler.ENV: switch}):
+                self.assertEqual(p.layout(), layout, switch)
         self.assertFalse(hasattr(p, "DESK"))
 
     def test_every_layout_and_role_has_a_cell(self):
         p = self.placement
         self.assertEqual(set(p.TABLE), {(layout, role) for layout in (p.AREA, p.TOPICS)
-                                        for role in (p.BUTLER_ROLE, p.TOPIC_ROLE, p.LEAD_ROLE, p.MEMBER_ROLE)})
-        # A project's thread is no Traits row's (core/placement.py plan reads its topic.json); the lead is (LEAD).
+                                        for role in (p.BUTLER_ROLE, p.TOPIC_ROLE, p.LEAD_ROLE, p.MEMBER_ROLE,
+                                                     p.ANSWER_ROLE)})
+        # A project's thread and a 直答话题 are no Traits row's (core/placement.py plan reads their topic.json); the lead is
+        # (LEAD).
         self.assertEqual(set(p.ROLES.values()), {p.BUTLER_ROLE, p.TOPIC_ROLE, p.LEAD_ROLE})
 
     def test_the_cells_the_call_sites_read(self):
@@ -305,15 +333,14 @@ class PlacementTest(unittest.TestCase):
         chat = "oc_chat"
         main = {"topic_id": butler.butler_topic_id(chat), "chat_id": chat}
         topic = {"topic_id": "ab" * 32, "chat_id": chat}
-        self.write({"mode": "agent"})
         self.assertEqual([(x.layout, x.role) for x in (p.plan(self.state, main), p.plan(self.state, topic))],
                          [(p.AREA, p.BUTLER_ROLE), (p.AREA, p.TOPIC_ROLE)])
         self.assertIs(p.plan(self.state, main).top_level(), False)  # In the owner's message's thread.
-        self.write({"mode": "agent", "desk_topics": True})  # Retired: as without it.
+        (self.state / settings.FILE).write_text(json.dumps({"desk_topics": True}))  # Retired: as without it.
         self.assertIs(p.plan(self.state, main).top_level(), False)
         self.assertIs(p.plan(self.state, topic).top_level(), False)
-        self.write({"mode": "topics"})
-        plan = p.plan(self.state, main)
+        with mock.patch.dict(os.environ, {butler.ENV: "0"}):
+            plan = p.plan(self.state, main)
         self.assertEqual((plan.traits, plan.role, plan.top_level()), (butler.BUTLER_OFF, p.BUTLER_ROLE, False))
 
 

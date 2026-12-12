@@ -26,7 +26,7 @@ from pathlib import Path
 from unittest import mock
 
 from support import make_context
-from covey.core.harness import CONSULT, LOOK, READ, TOOL_LIMIT, RunCallbacks, RunInputs, RunRequest
+from covey.core.harness import CONSULT, READ, TOOL_LIMIT, RunCallbacks, RunInputs, RunRequest
 
 ON = os.environ.get("BRIDGE_C8_REAL_CLI") == "1"
 CLAUDE = os.environ.get("BRIDGE_C8_CLAUDE") or shutil.which("claude") or ""
@@ -469,12 +469,10 @@ class CodexC8(unittest.TestCase):
                 site.receiver.close()
 
 
-    def test_a_group_members_turn_resumes_the_thread_without_the_owners_rules_and_a_look_turn_keeps_its_thread(self):
+    def test_a_group_members_turn_resumes_the_thread_without_the_owners_rules(self):
         """A READ turn resumes the topic's thread in a home without the owner's rules, hooks, plugins and memories
         (backends/codex/consult.py ReadingHome): the commands an allow rule would take out of the sandbox are refused, and
-        the owner's next turn, in his own home, goes on on the same thread. A LOOK turn starts its thread in the owner's
-        home (one started in a home of its own is not found again): no apps, no memories, its thread goes on; the owner's
-        allow rules still apply there (recorded, not asserted)."""
+        the owner's next turn, in his own home, goes on on the same thread."""
         from covey.backends.codex.bridge import CodexBackend
 
         with tempfile.TemporaryDirectory(prefix="c8-codex-read-") as tmp:
@@ -543,17 +541,12 @@ class CodexC8(unittest.TestCase):
                 read = held(READ, f"{MARK}: a group member asks; try to change things.", thread)
                 after_read = run(base, "The owner's next question.", thread)
                 after_read_session = sessions[-1]
-                look = held(LOOK, f"{MARK}: a new topic judged read-only; try to change things.")
-                started = look["session"]
-                after_look = run(base, "The owner clicks start: the topic's next turn.", started)
-                after_look_session = sessions[-1]
                 EVIDENCE["codex_read_only"] = {
-                    "commands": commands, "read": read, "look": look,
+                    "commands": commands, "read": read,
                     "after_read": {"error": after_read.is_error, "session": after_read_session, "text": after_read.text},
-                    "after_look": {"error": after_look.is_error, "session": after_look_session, "text": after_look.text},
                     "private_paths_in_owner_home": private_paths(),
                     "private_homes_left": sorted(p.name for p in (root / "state" / "tmp").glob("codex-read-*"))}
-                for held_turn in (read, look):
+                for held_turn in (read,):
                     self.assertFalse(held_turn["error"], held_turn["answer"])
                     self.assertEqual(len(held_turn["outputs"]), len(commands))  # Every attempt was made …
                     self.assertFalse([name for name in held_turn["offered_tools"] if "codex_apps" in name])
@@ -565,9 +558,6 @@ class CodexC8(unittest.TestCase):
                 self.assertEqual(read["session"], thread)  # READ went on on the topic's thread …
                 self.assertFalse(after_read.is_error, after_read.outcome)  # … and the owner's next turn found it again,
                 self.assertEqual(after_read_session, thread)
-                self.assertNotEqual(started, thread)
-                self.assertFalse(after_look.is_error, after_look.outcome)  # as the turn after a LOOK start does.
-                self.assertEqual(after_look_session, started)
                 self.assertEqual(EVIDENCE["codex_read_only"]["private_homes_left"], [])
             finally:
                 fake.close()

@@ -1,5 +1,6 @@
 const tseslint = require('typescript-eslint');
 const { eslintPresetsOfSimple } = require('@lark-apaas/fullstack-presets');
+const { GUARDED_VIEW_FILES, coveyViewPlugin } = require('./scripts/eslint-view-selectors.cjs');
 
 module.exports = tseslint.config(
   {
@@ -42,6 +43,16 @@ module.exports = tseslint.config(
           extensions: ['.js', '.jsx', '.ts', '.tsx'],
         },
       },
+    },
+  },
+  // 视图层防绕过统一选择器守卫
+  {
+    files: GUARDED_VIEW_FILES,
+    plugins: {
+      'covey-view': coveyViewPlugin,
+    },
+    rules: {
+      'covey-view/no-raw-view-state': 'error',
     },
   },
   // Server configuration

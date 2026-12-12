@@ -59,7 +59,7 @@ def browser_on(profile):
 
 def prune_web_caches(profile, cap=WEB_CACHE_BYTES):
     """Remove the web login's caches (WEB_CACHES) once together past ``cap``: the bytes removed, 0 below it.
-    The caller sees that no browser has the profile meanwhile (``browser_on``; app/proxy_send.py holds Proxy.web_lock)."""
+    The caller sees that no browser has the profile meanwhile (``browser_on``; app/proxy/proxy_send.py holds Proxy.web_lock)."""
     caches = web_caches(profile)
     if sum(size for _, size in caches) < cap:
         return 0

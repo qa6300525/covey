@@ -9,7 +9,8 @@ from covey.core.locks import resource_lock
 from covey.core.state import read_object, utc_now_iso, write_json
 
 GROUPS_DIR = 'groups'
-# A group waiting for the owner's word (``pending``) and its confirmation card going out: both end with any decision.
+# What an older release wrote while a group waited for the owner's word on its confirmation card (T987 took the card
+# out): dropped once the group opens.
 WAITING = ('pending_at', 'pending_by', 'asking_at')
 
 
@@ -18,11 +19,29 @@ def group_path(state_dir, chat_id):
 
 
 def read_group(state_dir, chat_id) -> dict:
-    """The group's record; {} for a direct chat or a group the owner has not @-ed the bot in."""
+    """The group's record; {} for a direct chat or a group no message was served in yet."""
     if not chat_id or state_dir is None:
         return {}
     record = read_object(group_path(state_dir, str(chat_id)))
     return record if record.get('chat_id') == chat_id else {}
+
+
+def list_groups(state_dir) -> list:
+    """Every group record (``read_group``'s, each naming its own ``chat_id``), in no order; [] without the folder. Read only:
+    the web page's groups (app/access.py web_groups) list them, no decision does."""
+    if state_dir is None:
+        return []
+    try:
+        names = sorted(path.name for path in (state_dir / GROUPS_DIR).iterdir() if path.name.endswith('.json'))
+    except OSError:
+        return []
+    found = []
+    for name in names:
+        record = read_object(state_dir / GROUPS_DIR / name)
+        chat_id = record.get('chat_id')
+        if isinstance(chat_id, str) and chat_id and name == hashlib.sha256(chat_id.encode()).hexdigest() + '.json':
+            found.append(record)
+    return found
 
 
 def save_group(state_dir, chat_id, change) -> dict:
@@ -37,34 +56,16 @@ def save_group(state_dir, chat_id, change) -> dict:
         return updated or record
 
 
-def list_groups(state_dir) -> list[dict]:
-    """Every group record, as ``read_group`` reads it."""
-    if state_dir is None:
-        return []
-    found = []
-    for path in sorted((state_dir / GROUPS_DIR).glob('*.json')):
-        record = read_object(path)
-        if isinstance(record.get('chat_id'), str) and path == group_path(state_dir, record['chat_id']):
-            found.append(record)
-    return found
-
-
-def pending(record) -> bool:
-    """Whether the group waits for the owner's word (app/access.py): known not to be external, never turned on or off
-    since his first @ marked it (``pending_at``). A release before it reads such a record as an inactive group."""
-    return (bool(record.get('pending_at')) and record.get('external') is False and record.get('active') is not True
-            and not record.get('deactivated_at'))
-
-
 def decided(record):
-    """``record`` no longer waiting for the owner's word (WAITING dropped)."""
+    """``record`` without an older release's wait for the owner's word (WAITING dropped)."""
     for key in WAITING:
         record.pop(key, None)
     return record
 
 
 def activated(record, owner, external):
-    """``record`` as the lookup's ``external`` decides it: active unless external, and then activated by ``owner``."""
+    """``record`` as the lookup's ``external`` decides it: active unless external, and then activated by ``owner`` (the
+    owner's open_id, also when a member's @ opened it: app/access.py member_message)."""
     record.update(external=external, active=not external)
     if not external:
         record.update(activated_by=owner, activated_at=utc_now_iso())

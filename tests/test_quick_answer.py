@@ -1,10 +1,9 @@
 """追问只发答案卡 (docs/cards.md, T604 #16): a topic's follow-up holds its task card back for a few seconds
 (COVEY_QUICK_ANSWER_SECONDS, app/submission.py quick_hold); its first step, a question or those seconds send it
-(app/cards.py Cards.reveal, reveal_held), and a turn that answered before any of them sends only its answer card, with
+(app/clicks/cards.py Cards.reveal, reveal_held), and a turn that answered before any of them sends only its answer card, with
 换配置 and 回退 under it. Any other end, and an answer that did not go out, sends the card first, as before."""
 from __future__ import annotations
 
-import os
 import time
 import unittest
 from types import SimpleNamespace
@@ -13,10 +12,11 @@ from unittest import mock
 from support import make_context, make_job
 from support.butler import CHAT, BUTLER, ButlerCase
 from support.world import TopicFixture
-from covey.app import submission, worker
-from covey.app.cards import Cards
-from covey.app.interaction import Interaction
-from covey.app.turn_delivery import TurnDelivery
+from covey.app import submission
+from covey.app.turns import worker
+from covey.app.clicks.cards import Cards
+from covey.app.clicks.interaction import Interaction
+from covey.app.turns.turn_delivery import TurnDelivery
 from covey.core import butler
 from covey.core.jobs import find_job_record, job_key, quick_held
 from covey.core.trace import task_trace
@@ -44,14 +44,11 @@ class HoldTest(ButlerCase):
 
     def test_a_topics_follow_up_holds_its_card_for_the_setting_s_seconds(self):
         self.assertEqual(submission.quick_hold(self.ctx, follow_up()), submission.QUICK_SECONDS)
-        with mock.patch.dict(os.environ, {submission.QUICK_ENV: "4"}):
+        with mock.patch.object(submission, "quick_seconds", return_value=4):
             self.assertEqual(submission.quick_hold(self.ctx, follow_up()), 4)
-        for raw in ("x", "-1", str(submission.QUICK_MAX + 1)):
-            with mock.patch.dict(os.environ, {submission.QUICK_ENV: raw}):
-                self.assertEqual(submission.quick_hold(self.ctx, follow_up()), submission.QUICK_SECONDS)
 
     def test_off_and_every_other_turn_send_their_card_at_once(self):
-        with mock.patch.dict(os.environ, {submission.QUICK_ENV: "0"}):
+        with mock.patch.object(submission, "quick_seconds", return_value=0):
             self.assertEqual(submission.quick_hold(self.ctx, follow_up()), 0)  # Off: as before.
         self.assertEqual(submission.quick_hold(self.ctx, follow_up(history_snapshot=[])), 0)  # A topic's first message.
         self.assertEqual(submission.quick_hold(self.ctx, follow_up(message_id="main-tool-1")), 0)  # Not the owner's.
@@ -59,6 +56,35 @@ class HoldTest(ButlerCase):
         self.assertEqual(submission.quick_hold(butler_ctx, follow_up(topic_id=BUTLER)), 0)  # Its own way (Row.quiet).
         with mock.patch.object(submission, "proxy_topic", return_value=True):
             self.assertEqual(submission.quick_hold(self.ctx, follow_up()), 0)  # A 代答 topic's reply goes to others.
+
+    def test_the_owners_words_from_the_web_page_hold_their_card_too(self):
+        """T765 (2026-11-25): a say on the web page (web-<op_id>) is the owner's follow-up as a Feishu message is: its card comes from
+        the task runner, so the page's operation is acknowledged without the card's create and send (about 1 s)."""
+        self.assertEqual(submission.quick_hold(self.ctx, follow_up(message_id="web-0b5c")), submission.QUICK_SECONDS)
+        for other in ("recover-0b5c", "answer-0b5c", "ask-0b5c"):
+            self.assertEqual(submission.quick_hold(self.ctx, follow_up(message_id=other)), 0, other)  # Not the owner's words.
+
+    def test_the_pages_words_that_are_no_follow_up_have_their_card_sent_by_their_runner_as_they_start(self):
+        """T1083 (2026-12-01): a launch's first turn and a say to a topic that has not answered yet sent their task card before the
+        page's ack (1-2 s): their task runner sends it as the turn starts (WEB_HOLD), the page is told done at once."""
+        first = follow_up(message_id="web-0b5c", history_snapshot=[])
+        self.assertEqual(submission.web_hold(self.ctx, first), submission.WEB_HOLD)
+        self.assertEqual(submission.web_hold(self.ctx, follow_up(message_id="web-0b5c")), submission.QUICK_SECONDS)  # A follow-up.
+        self.assertEqual(submission.web_hold(self.ctx, follow_up(message_id="om_2", history_snapshot=[])), 0)  # Feishu's: as before.
+        with mock.patch.object(submission, "quick_seconds", return_value=0):
+            self.assertEqual(submission.web_hold(self.ctx, first), 0)  # Every turn's card at once.
+        with mock.patch.object(submission, "proxy_topic", return_value=True):
+            self.assertEqual(submission.web_hold(self.ctx, first), 0)
+        butler_ctx = make_context(self.root, topic_id=BUTLER)
+        self.assertEqual(submission.web_hold(butler_ctx, follow_up(topic_id=BUTLER, message_id="web-0b5c", history_snapshot=[])), 0)
+
+    def test_a_web_hold_is_due_at_the_turns_first_tick(self):
+        from covey.app.clicks.cards import held_due
+        job = follow_up(message_id="web-0b5c", history_snapshot=[], card_deferred=True, card_after=submission.WEB_HOLD)
+        self.assertTrue(quick_held(job))
+        self.assertFalse(held_due(job))  # Not started yet.
+        job.timings["backend_requested"] = time.time() - 0.05
+        self.assertTrue(held_due(job))
 
     def test_only_a_held_card_not_sent_yet_is_a_quick_one(self):
         self.assertTrue(quick_held(held()))
@@ -71,7 +97,7 @@ class FollowUpSubmissionTest(TopicFixture, unittest.TestCase):
     """Through the Bridge's entry: the first message's card as before, the follow-up's held, no 已入队 notice."""
 
     def acks(self):
-        return [c for c in self.app.messenger.reply.call_args_list if "任务已入队" in str(c.args[2:3])]
+        return [c for c in self.app.messenger.reply.call_args_list if "收到，轮到就开始" in str(c.args[2:3])]
 
     def test_the_follow_up_is_held_and_says_nothing_until_its_card_or_answer(self):
         self.app.messenger.reply = mock.Mock(return_value=True)
@@ -87,7 +113,7 @@ class FollowUpSubmissionTest(TopicFixture, unittest.TestCase):
 
     def test_switched_off_the_follow_up_is_as_before(self):
         self.app.messenger.reply = mock.Mock(return_value=True)
-        with mock.patch.dict(os.environ, {submission.QUICK_ENV: "0"}):
+        with mock.patch.object(submission, "quick_seconds", return_value=0):
             self.receive("om_a", "第一句")
             self.app.process_reply_job(self.app.runtime.jobs.queue.get_nowait(), self.ctx)
             self.receive("om_a2", "追问", root="om_a")
@@ -198,8 +224,8 @@ class EndTest(ButlerCase):
                                 record_job_state=mock.Mock(), send_text=self.send_text)
         with mock.patch.object(TurnDelivery, "texts", return_value=(REPLY, REPLY, False)), \
                 mock.patch.object(TurnDelivery, "answer_tail", return_value=([], False, None)), \
-                mock.patch("covey.app.answer_delivery.topic_controls", return_value=PANEL), \
-                mock.patch("covey.app.turn_delivery.close_streaming_reply_async"):
+                mock.patch("covey.app.turns.answer_delivery.topic_controls", return_value=PANEL), \
+                mock.patch("covey.app.turns.turn_delivery.close_streaming_reply_async"):
             delivery.deliver(None)
         return cards
 

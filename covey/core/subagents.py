@@ -278,7 +278,7 @@ def interrupt_orphan_invites(state_dir: Path, live: set[str], log) -> None:
                 continue
             rec.update(status='interrupted', ended_at=now, last_activity_at=now, file_mtime_ns=time.time_ns())
             if not rec.get('conclusion'):
-                rec['conclusion'] = 'Bridge 重启时受邀子 Agent 已中断'
+                rec['conclusion'] = 'Bridge 重启时受邀子 Agent 停住了'
             try:
                 turns = load_invited_turns(state_dir, rec['thread_id'])
                 changed = False
@@ -1535,7 +1535,7 @@ def prompt_block(
         "preparing": "准备中",
         "running": "运行中",
         "waiting": "等待中",
-        "completed": "已完成",
+        "completed": "做完",
         "failed": "出错",
         "interrupted": "被中断",
     }
@@ -1596,3 +1596,16 @@ def prompt_block(
     if finished_lines:
         sections.append("已结束、尚未向当前主会话汇报的子 Agent 结论：\n" + "\n".join(finished_lines))
     return "\n\n".join(sections)
+
+
+def locate_claude_transcript(workdir: Path | str, session_id: str) -> Path | None:
+    """Locate a Claude Code transcript jsonl without importing covey.backends from covey.app."""
+    home = str(os.environ.get("CLAUDE_CONFIG_DIR") or "").strip()
+    root = (Path(home).expanduser() if home else Path.home() / ".claude") / "projects"
+    wd = Path(workdir)
+    for base in dict.fromkeys((wd, wd.resolve())):
+        encoded = re.sub(r"[^a-zA-Z0-9]", "-", str(base))
+        path = root / encoded / f"{session_id}.jsonl"
+        if path.is_file():
+            return path
+    return None

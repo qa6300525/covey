@@ -20,7 +20,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from covey.core.state import claim_once
-from covey.feishu import ws_intake
+from covey.feishu import event_spool, ws_intake
 from covey.feishu.events import CARD_ACTION_EVENT_KEY, MENU_EVENT_KEY, MESSAGE_EVENT_KEY, READ_EVENT_KEY
 
 FOLDER = 'event-spool'
@@ -96,7 +96,7 @@ class Process:
 
 
 class OwnerMessages:
-    """What app/card_routing.py does first with a message: claim its id once in inbound-messages/."""
+    """What app/clicks/card_routing.py does first with a message: claim its id once in inbound-messages/."""
 
     def __init__(self, state, block=()):
         self.state, self.block = state, set(block)
@@ -292,6 +292,103 @@ class SpoolTest(unittest.TestCase):
         self.assertTrue(wait_for(process.intake.spool.loaded.is_set))
         self.assertTrue(wait_for(lambda: not self.files()), self.files())
         self.assertIn('event spool: dropped 2 unreadable', process.logs)
+
+    def test_queue_full_event_is_deferred_on_disk_and_still_handled(self):
+        import queue
+        process = Process(self, self.state)
+        process.intake.queues[MESSAGE_EVENT_KEY] = queue.Queue(1)
+        process.take(message(1))
+        process.take(message(2))  # Queue full: must stay on spool and drain instead of dropping.
+        seen = []
+        process.consume(MESSAGE_EVENT_KEY, lambda event, ctx: seen.append(event['message_id']))
+        self.assertTrue(wait_for(lambda: sorted(seen) == ['om_1', 'om_2']), seen)
+        self.assertTrue(
+            wait_for(lambda: not process.intake.spool.kept and process.intake.spool.queued == 0 and not self.files()),
+            self.files(),
+        )
+
+    def test_queue_full_overflow_cap_drops_and_forgets_event_id(self):
+        import queue
+        with mock.patch.object(event_spool, 'MAX_DEFERRED', 1):
+            process = Process(self, self.state)
+            process.intake.queues[MESSAGE_EVENT_KEY] = queue.Queue(1)
+            process.take(message(1))  # In memory queue.
+            process.take(message(2))  # Deferred in spool overflow (at cap 1).
+            process.take(message(3))  # Over cap: dropped, spool cleaned, event_id forgotten.
+            self.assertNotIn('ev_message_3', process.intake.seen)
+            seen = []
+            process.consume(MESSAGE_EVENT_KEY, lambda event, ctx: seen.append(event['message_id']))
+            self.assertTrue(wait_for(lambda: sorted(seen) == ['om_1', 'om_2']), seen)
+            self.assertTrue(
+                wait_for(lambda: not process.intake.spool.kept and process.intake.spool.queued == 0 and not self.files()),
+                self.files(),
+            )
+            # Redelivery of message(3) after queue drains is accepted again because event_id was forgotten.
+            process.take(message(3))
+            self.assertTrue(wait_for(lambda: 'om_3' in seen), seen)
+
+    def test_handler_error_keeps_spool_file_for_retry_and_drops_poison_pill_at_limit(self):
+        with mock.patch.object(event_spool, 'RETRY_BACKOFF', (0.05, 0.05)):
+            process = Process(self, self.state)
+            attempts = []
+
+            def flaky(event, ctx):
+                mid = event['message_id']
+                attempts.append(mid)
+                if mid == 'om_1' and attempts.count('om_1') == 1:
+                    raise RuntimeError('transient nas error')
+                if mid == 'om_poison':
+                    raise RuntimeError('permanent bad payload')
+
+            process.consume(MESSAGE_EVENT_KEY, flaky)
+            process.take(message(1))
+            process.take(message('poison'))
+            self.assertTrue(wait_for(lambda: attempts.count('om_1') == 2), attempts)
+            self.assertTrue(wait_for(lambda: attempts.count('om_poison') == event_spool.MAX_ATTEMPTS), attempts)
+            self.assertTrue(
+                wait_for(lambda: not process.intake.spool.kept and process.intake.spool.queued == 0 and not self.files()),
+                self.files(),
+            )
+            self.assertTrue(any('dropped im.message.receive_v1 after 3 handler errors' in line for line in process.logs),
+                            process.logs)
+
+    def test_same_batch_retry_and_done_removes_existing_disk_file(self):
+        spool = event_spool.Spool(self.state, lambda line: None, lambda eid: True)
+        self.addCleanup(spool.close)
+        spool.start()
+        self.assertTrue(spool.wait_loaded(2))
+        ev = {'event_id': 'ev_batch_1', 'message_id': 'om_batch_1'}
+        name = spool.keep(MESSAGE_EVENT_KEY, ev)
+        self.assertTrue(wait_for(lambda: (self.state / FOLDER / name).exists()))
+        # Queue retry and done back-to-back while writer thread is blocked, forcing one batch.
+        blocked = threading.Event()
+        release = threading.Event()
+        orig_remove = spool._remove
+
+        def slow_remove(n):
+            if n == 'dummy':
+                blocked.set()
+                release.wait(2)
+            orig_remove(n)
+
+        spool._remove = slow_remove
+        spool.done('dummy')
+        self.assertTrue(blocked.wait(2))
+        spool.fail(MESSAGE_EVENT_KEY, name, ev)
+        spool.done(name)
+        release.set()
+        self.assertTrue(
+            wait_for(lambda: not spool.kept and spool.queued == 0 and not (self.state / FOLDER / name).exists()),
+            self.files(),
+        )
+
+    def test_settling_non_exception_exit_leaves_file_untouched(self):
+        settled, errored = [], []
+        with self.assertRaises(KeyboardInterrupt):
+            with event_spool.settling(lambda: settled.append(True), on_error=lambda: errored.append(True)):
+                raise KeyboardInterrupt()
+        self.assertEqual(settled, [])
+        self.assertEqual(errored, [])
 
 
 class NeverWaitsTest(unittest.TestCase):

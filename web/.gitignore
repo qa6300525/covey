@@ -74,3 +74,6 @@ dist-selfhost/
 
 # Copied from covey/assets/avatars/ by scripts/sync-avatars.mjs
 client/src/cv/avatars/
+
+# 部署脚本构建前写的构建提交（web/deploy/miaoda/deploy.py、web/deploy/selfhost/build.sh），不进仓库
+shared/build-meta.json

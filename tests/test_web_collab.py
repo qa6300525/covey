@@ -12,8 +12,9 @@ from unittest import mock
 
 from support.records import write_job, write_topic
 
-from covey.app import collab_checks, web_collect as app_collect
-from covey.core import collab, collab_records, memory as core_memory, project_memory, projects, turn_source
+from covey.app.web import web_collect as app_collect
+from covey.app.collab import collab_checks
+from covey.core import collab, collab_records, memory as core_memory, project_memory, turn_source
 from covey.core.history_storage import append_history
 
 from test_web_sync import BUTLER, CHAT, OTHER, PID, T0, TOPIC, WebCase, Ctx
@@ -39,6 +40,10 @@ class Gateway:
     def stop(self, ctx, collab_id, by="card"):
         self.calls.append(("stop", collab_id, by))
         return {"collab": {}}
+
+    def stop_topic(self, ctx, chat, topic, *, by="owner"):
+        self.calls.append(("stop_topic", chat, topic, by))
+        return 1 if getattr(self, "stop_topic_hits", False) else 0
 
 
 class CollabCase(WebCase):
@@ -116,8 +121,8 @@ class SayTest(CollabCase):
         self.assertIn("已经发起过", self.say("op-s4", BUTLER, room=True, text="核对", to=[TOPIC, OTHER])[1])
 
     def test_a_refusal_of_the_start_is_the_failure(self):
-        self.gateway.start_answer = {"refused": "协作只在主人的私聊里发起"}
-        self.assertEqual(self.say("op-s5", BUTLER, room=True, text="核对", to=[TOPIC, OTHER]), ("failed", "协作只在主人的私聊里发起"))
+        self.gateway.start_answer = {"refused": "协作只在用户的私聊里发起"}
+        self.assertEqual(self.say("op-s5", BUTLER, room=True, text="核对", to=[TOPIC, OTHER]), ("failed", "协作只在用户的私聊里发起"))
 
     def test_one_picked_is_the_single_target_as_before(self):
         state, message = self.say("op-s6", TOPIC, room=True, text="你好", to=[TOPIC])
@@ -138,7 +143,7 @@ class SayTest(CollabCase):
             state, message = self.say("op-s9", BUTLER, room=True, text="这件事怎么办", to=[TOPIC, OTHER])
         self.assertEqual((state, message, self.gateway.calls), ("done", "已交给管家", []))
         said = json.loads(self.heard[0]["content"])["text"]
-        self.assertTrue(said.startswith("（主人在网页上点了"), said)
+        self.assertTrue(said.startswith("（用户在网页上点了"), said)
         self.assertTrue(said.endswith("这件事怎么办"), said)
 
     def test_a_quote_of_a_collaboration_asks_each_picked_again(self):
@@ -164,12 +169,12 @@ class SayTest(CollabCase):
             for op, fields in (("op-o2", {"to": [TOPIC, OTHER]}), ("op-o3", {"quote": {"topic_key": OTHER, "collab": "c" * 24}})):
                 state, message = self.say(op, TOPIC, text="核对", **fields)
                 self.assertEqual(state, "failed")
-                self.assertIn("COVEY_COLLAB", message)
+                self.assertIn("尚未开启协作", message)
         self.assertEqual(self.gateway.calls, [])
         self.env.collab = None
         state, message = self.say("op-o4", TOPIC, text="核对", to=[TOPIC, OTHER])
         self.assertEqual(state, "failed")
-        self.assertIn("没有协作部件", message)
+        self.assertIn("未启用协作功能", message)
         self.assertEqual(self.say("op-o5", TOPIC, text="你好", to=[OTHER])[0], "done")  # Without the part too: as before.
 
 
@@ -198,59 +203,37 @@ class StopTest(CollabCase):
             self.web.op("stop", 1, "op-t4", OTHER, collab=cid)
             self.sync.inbox_once()
         self.assertEqual(self.acked()[0], "failed")
-        self.assertIn("COVEY_COLLAB", self.acked()[1])
+        self.assertIn("尚未开启协作", self.acked()[1])
         self.assertEqual((self.gateway.calls, self.app.stopped), ([], []))
+
+    def test_stopping_a_topic_also_settles_its_open_hand_back_collab(self):
+        self.gateway.stop_topic_hits = True
+        self.web.op("stop", 1, "op-t5", TOPIC)
+        self.sync.inbox_once()
+        state, message = self.acked()
+        self.assertEqual(state, "done")
+        self.assertIn("协助交回", message)
+        self.assertIn(("stop_topic", CHAT, TOPIC, "web"), self.gateway.calls)
 
 
 class MemoryFixTest(CollabCase):
+    """v31's ``memory_fix`` is gone (T908 M3b): an older page's correction is refused as an operation not known, and the line
+    stays as it was (the page changes the memory through ``memory_edit`` v43)."""
+
     def setUp(self):
         super().setUp()
         self.entry, _ = project_memory.add(self.state, PID, "对账以月底为准", "constraint", "lead")
 
-    def fix(self, op_id, project=PID, **payload):
-        self.web.op("memory_fix", len(self.web.outbox) + 1, op_id, project=project, project_key=project, entry_id=self.entry["id"], **payload)
-        self.sync.inbox_once()
-        return self.acked()
-
-    def facts(self):
-        row = next(row for row in project_memory.entries(self.state, self.reload()) if row["id"] == self.entry["id"])
-        return core_memory.describe(row)
-
-    def test_confirm_makes_a_rule_at_the_owners_level_with_this_operation_as_its_origin(self):
-        state, message = self.fix("op-m1", what="confirm")
-        self.assertEqual((state, message), ("done", "已确认为长期约定：对账以月底为准"))
-        facts = self.facts()
-        self.assertEqual((facts["layer"], facts["asserted_by"], facts["level"], facts["origin"]["message_id"]),
-                         ("rule", "owner", "owner", "web-op-m1"))
-
-    def test_scope_sets_the_conditions_and_once_a_decision_for_this_time(self):
-        self.assertEqual(self.fix("op-m2", what="scope", applies="只在迁移账单时")[0], "done")
-        self.assertEqual(self.facts()["applies"], "只在迁移账单时")
-        self.assertEqual(self.fix("op-m3", what="once")[0], "done")
-        self.assertEqual(self.facts()["layer"], "decision")
-
-    def test_a_refusal_says_why(self):
-        for op, fields, words in (("op-m4", {"what": "scope"}, "applies"), ("op-m5", {"what": "nope"}, "纠正只有"),
-                                  ("op-m6", {"what": "confirm", "project": "zzzzzz999999"}, "不认识")):
-            state, message = self.fix(op, **fields)
+    def test_an_older_pages_correction_is_refused_and_changes_nothing(self):
+        for n, (op, payload) in enumerate((("op-m1", {"what": "confirm"}), ("op-m2", {"what": "scope", "applies": "只在迁移账单时"}))):
+            self.web.op("memory_fix", n + 1, op, project=PID, project_key=PID, entry_id=self.entry["id"], **payload)
+            self.sync.inbox_once()
+            state, message = self.acked()
             self.assertEqual(state, "failed")
-            self.assertIn(words, message)
-        self.web.op("memory_fix", 20, "op-m7", PID, project_key=PID, entry_id="nope", what="confirm")
-        self.sync.inbox_once()
-        self.assertEqual(self.acked(), ("failed", "这条记忆已经不在了"))
-        projects.update(self.state, PID, lambda record: record.update(chat_id="oc_other"))
-        self.assertEqual(self.fix("op-m8", what="confirm")[0], "failed")
-
-    def test_only_the_owner_confirms(self):
-        self.runtime.owner_open_id = "ou_somebody"
-        state, message = self.fix("op-m9", what="confirm")
-        self.assertEqual((state, message), ("failed", "只有主人能改专项记忆"))
-        self.assertEqual(self.facts()["level"], "agent")
-
-    def test_a_topics_own_memory_is_not_corrected_yet(self):
-        self.web.op("memory_fix", 1, "op-m10", TOPIC, topic_key=TOPIC, entry_id="abc", what="once")
-        self.sync.inbox_once()
-        self.assertEqual(self.acked(), ("failed", "话题记忆的纠正还不支持"))
+            self.assertIn("不认识的操作", message)
+        row = next(row for row in project_memory.entries(self.state, self.reload()) if row["id"] == self.entry["id"])
+        self.assertEqual(core_memory.describe(row)["level"], "agent")
+        self.assertNotIn("applies", row)
 
 
 class PushTest(CollabCase):
@@ -285,12 +268,12 @@ class PushTest(CollabCase):
 
     def test_an_ask_that_was_not_taken_has_its_reason_and_a_late_answer_its_words(self):
         cid = self.collaboration(integrator=OTHER, helpers=(TOPIC, THIRD), asks=[
-            (TOPIC, [collab.NOT_TAKEN], {"reason": "对方在等主人回答问题"}),
-            (THIRD, [collab.QUEUED, collab.CANCELLED], {"reason": "主人停了这件事", "late": {"text": "迟到的答复", "at": T0 - 5}})])
+            (TOPIC, [collab.NOT_TAKEN], {"reason": "对方在等用户回答问题"}),
+            (THIRD, [collab.QUEUED, collab.CANCELLED], {"reason": "用户停了这件事", "late": {"text": "迟到的答复", "at": T0 - 5}})])
         self.sync.push_once(T0)
         asks = self.items()[cid]["asks"]
         self.assertEqual([(ask["state"], ask["reason"], ask["reply"]) for ask in asks],
-                         [("not_taken", "对方在等主人回答问题", None), ("cancelled", "主人停了这件事", None)])
+                         [("not_taken", "对方在等用户回答问题", None), ("cancelled", "用户停了这件事", None)])
         self.assertEqual(asks[1]["late"], {"text": "迟到的答复", "at": int(T0 - 5)})
 
     def test_only_a_changed_collaboration_goes_again_and_one_that_is_gone_is_deleted(self):
@@ -304,7 +287,8 @@ class PushTest(CollabCase):
         self.assertEqual(self.items()[cid]["state"], "cancelled")
         (self.state / "collab" / f"{cid}.json").unlink()
         self.sync.push_once(T0 + 100)
-        self.assertIn({"type": "collab", "key": cid}, [row for batch in self.web.upserts for row in batch["deleted"]])
+        deleted = [row for batch in self.web.upserts for row in batch["deleted"]]
+        self.assertTrue(any(row.get("type") == "collab" and row.get("key") == cid and row.get("ver", 0) > 0 for row in deleted), deleted)
 
     def test_another_chats_collaboration_is_not_pushed(self):
         cid = self.helped()
@@ -353,6 +337,34 @@ class PushTest(CollabCase):
         self.collaboration(integrator=OTHER, helpers=(TOPIC,), asks=[(TOPIC, [collab.NOT_TAKEN], {"reason": "x"})])
         self.sync.push_once(T0)
         self.assertEqual([key for key in self.items("turn") if "collab" in key], [])
+
+    def test_ended_collab_or_inactive_topic_ask_never_leaves_running_event_row(self):
+        # 1. 协作已结束但 ask 状态滞留 taken 时，事件行必须收口为 done
+        cid_ended = self.collaboration(
+            cid="d" * 24,
+            integrator=OTHER,
+            helpers=(TOPIC,),
+            asks=[(TOPIC, [collab.QUEUED, collab.TAKEN], {})],
+            state=collab.CANCELLED,
+        )
+        # 2. 交回（TOPIC_ASK）在帮手话题已停止/无运行任务时，不向前端推送 status=running 的事件行
+        cid_handback = self.collaboration(
+            cid="e" * 24,
+            integrator=OTHER,
+            helpers=(TOPIC,),
+            asks=[(TOPIC, [collab.QUEUED, collab.TAKEN], {"mode": collab.TOPIC_ASK})],
+            hand_back=True,
+        )
+        self.sync.collector.touch(TOPIC)
+        self.sync.push_once(T0)
+        ended_line = self.items("turn")[f"{TOPIC}:collab-{cid_ended}"]
+        self.assertEqual(ended_line["status"], "done")
+        self.assertGreater(ended_line["ended_at"], 0)
+        self.assertIn("没能协助", ended_line["body"])
+        hb_line = self.items("turn")[f"{TOPIC}:collab-{cid_handback}"]
+        self.assertEqual(hb_line["role"], "event")
+        self.assertEqual(hb_line["status"], "done")
+        self.assertGreater(hb_line["ended_at"], 0)
 
     def test_without_the_switch_nothing_is_read_pushed_or_marked(self):
         cid = self.helped()

@@ -1,0 +1,14 @@
+/* 样式分层（docs/ui.md 样式分层与设计令牌）：层的先后一次定死，后面的层压过前面的层，和选择器写得多长无关。
+   - properties、theme、base、antd、components：Tailwind 和平台工具包的底层。设计令牌 tokens.css 也写在 theme 里，
+     在 legacy 和新写的各层下面，它们都能在局部改令牌。
+   - legacy：旧样式表（cv/ 下 wrap-legacy-layer.cjs 的名单），构建时整个文件自动包进来，文件里不用写。
+   - ui、desktop、phone：新写的样式按用途放进去（组件本身、只给电脑、只给手机），不用再靠 .cv.cv 叠权重去压旧样式。
+   - utilities：Tailwind 工具类排在旧样式和新写的各层后面，只低于 state。components/ui 的组件用工具类写样子，
+     调用方再传工具类微调，都压得过旧样式表里同名的类和元素选择器；以前 utilities 排在 legacy 前面，工具类一碰上手写类就被静默压掉。
+   - state：状态（键盘弹起、切深浅色那一帧等），压过一切。
+   注意 !important 的先后反过来：越靠前的层越强，legacy 里的 !important 压得过 utilities 里的 !important。
+   浏览器按“第一次出现”排层的先后，分块样式表挂上来的顺序靠不住（托管构建里曾有一块排在主样式表前面、开头就是 legacy，
+   legacy 排到了最底下、被 base 层的 reset 压住）：构建时 web/scripts/layer-order.cjs 把下面这句写到每张样式表的最前面，
+   哪张先挂上来都一样；web/vite-layer-order.ts 构建完照浏览器的规矩核一遍，对不上构建就失败。
+   新样式表必须自己写 @layer，没进层的样式会压过所有层（web/scripts/phone-rules.test.mjs 拦）。 */
+@layer properties, theme, base, antd, components, legacy, ui, desktop, phone, utilities, state;

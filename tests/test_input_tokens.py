@@ -5,11 +5,7 @@ from support import make_job
 from support.records import saved, state_dir
 from covey.backends.codex.usage import CodexTurnUsage
 from support.cards import figures_line, trace_panel
-from covey.app.interaction import Interaction
-from support import require_extension
-
-require_extension()  # Imports the company extension below.
-from covey_internal.maso.progress import ProgressReporter
+from covey.app.clicks.interaction import Interaction
 from covey.core.trace import ToolTrace
 
 class InputTokensTest(unittest.TestCase):
@@ -35,20 +31,6 @@ class InputTokensTest(unittest.TestCase):
             {'input_tokens':None,'output_tokens':20})
         self.assertEqual(usage.update({'total':{'inputTokens':1000,'outputTokens':40},
             'last':{'inputTokens':500,'outputTokens':20}},True),{'input_tokens':None,'output_tokens':40})
-
-    def test_maso_sums_prompt_usage_once_for_root_and_does_not_add_cache_twice(self):
-        events=[]
-        reporter=ProgressReporter('run','root','.',lambda kind,**data:events.append(data))
-        def response(id,inputs):return NS(id=id,role='assistant',usage={'prompt_tokens':inputs,'completion_tokens':20,'cached_tokens':300})
-        reporter.usage(NS(agent_id='root'),response('a',1000))
-        reporter.usage(NS(agent_id='root'),response('a',1000))
-        reporter.usage(NS(agent_id='child'),response('child',9999))
-        reporter.usage(NS(agent_id='root'),response('b',2000))
-        self.assertEqual(events[-1]['input_tokens'],3000)
-        reporter.usage(NS(agent_id='root'),response('c',None))
-        self.assertIsNone(events[-1]['input_tokens'])
-        reporter.usage(NS(agent_id='root'),response('d',500))
-        self.assertIsNone(events[-1]['input_tokens'])
 
     def test_input_survives_dispatch_snapshot_and_is_displayed_only_once(self):
         app = NS(cards=NS(queue_trace=lambda *a:None))
@@ -79,9 +61,3 @@ class InputTokensTest(unittest.TestCase):
         trace.accept('token_usage',{'input_tokens':0,'output_tokens':700})
         self.assertEqual(trace.input_tokens,0)
 
-    def test_maso_protocol_accepts_numeric_input_and_rejects_invalid_input(self):
-        from covey_internal.maso.progress import validate_progress_event
-        event={'id':'root','input_tokens':3000,'output_tokens':20,'measured_output_tokens':20,'generation_seconds':2}
-        self.assertEqual(validate_progress_event('token_usage',event)['input_tokens'],3000)
-        for bad in [True,-1,'3000']:
-            with self.assertRaises(ValueError):validate_progress_event('token_usage',{**event,'input_tokens':bad})

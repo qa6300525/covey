@@ -8,20 +8,19 @@
  * - 跟随时（follow），新内容来了程序把滚动区拉到底；这次滚动是程序自己的（ownTop），不算你滚的。
  * - 你表示要往上看（滚轮向上、触控板往上推、手指往下拖、↑ / PageUp / Home）马上停止跟随，不等滚过一段距离。
  * - 你自己滚（含拖滚动条）往下回到底部附近（NEAR_BOTTOM 以内）再恢复跟随；点「回到最新」也恢复。
- * - 进入对话停在最新一轮；从别的页后退回来的，回到离开时的位置（useScrollFollow.ts 记着），离底部远就不跟随。
  * - 话题页的总览只跟你滚的走：你往下滚收起（内容多出不到 COMPACT_ROOM 不收），滚到顶、或在顶上还往上滚时展开；程序的滚动不动它。
  */
 
 export const NEAR_BOTTOM = 80;
 /** 你往下滚过这么多才收起总览 */
-export const COMPACT_AFTER = 24;
+const COMPACT_AFTER = 24;
 /**
  * 内容比滚动区多出这么多才收起总览：总览收起约省 200px，多出的不够时一收起就全放得下、滚动区滚不动，
  * 浏览器把 scrollTop 夹回 0，又被当成“滚到顶”展开，来回跳
  */
-export const COMPACT_ROOM = 240;
+const COMPACT_ROOM = 240;
 /** 离顶这么近算在顶上 */
-export const AT_TOP = 4;
+const AT_TOP = 4;
 
 export interface Metrics {
   /** scrollTop */
@@ -44,8 +43,9 @@ export interface Follow {
   downBy: number;
 }
 
+/** 一次滚动是谁滚的：程序自己设的（own）、你滚的（user）、别的（内容变短被夹回、滚动锚定等） */
 export type Cause = 'own' | 'user' | 'other';
-export type Overview = 'compact' | 'expand' | null;
+type Overview = 'compact' | 'expand' | null;
 export interface Step {
   s: Follow;
   cause: Cause;
@@ -108,14 +108,8 @@ export const pulled = (s: Follow, before: number, after: number): Follow =>
 /** 点「回到最新」 */
 export const home = (s: Follow): Follow => ({ ...s, follow: true, homing: true, ownTop: null, downBy: 0 });
 
-/** 你刚发出一句话：立刻恢复跟随到底（清除此前手动上翻或跳转的暂停状态） */
-export const sent = (s: Follow): Follow => ({ ...s, follow: true, homing: false, ownTop: null, downBy: 0 });
-
 /** 跳到某一轮（链接带 seq）或别的不是贴底的程序定位 */
 export const unfollow = (s: Follow): Follow => ({ ...s, follow: false, homing: false });
-
-/** 后退回到这个对话、程序把它滚回了离开时的位置（top）：离底部近就接着跟随，否则不跟随（下一次刷新不把你拉到底） */
-export const restored = (top: number, m: Metrics): Follow => ({ ...start(distance(m) < NEAR_BOTTOM, top), ownTop: top });
 
 /** 刚点了滚动区里的东西（展开一轮、展开全文），内容随之变了：不在底部附近就停止跟随，免得下一次刷新把你拉走 */
 export const clickedResize = (s: Follow, m: Metrics): Follow => (s.follow && distance(m) >= NEAR_BOTTOM ? { ...s, follow: false } : s);
@@ -124,14 +118,35 @@ export const clickedResize = (s: Follow, m: Metrics): Follow => (s.follow && dis
 export const showLatest = (s: Follow, m: Metrics): boolean => !s.follow && !s.homing && distance(m) > 1;
 
 /** 上下两条边（视口坐标）：滚动区、问题卡 */
-export interface Edges {
+interface Edges {
   top: number;
   bottom: number;
 }
 
-/** 问题卡露在滚动区的可视区里（哪怕只露出上沿一截）时不画「回到最新」，避免悬浮按钮压住问题卡上沿 */
+/** 问题卡露在滚动区的可视区里（哪怕只露出上沿一截）：这时不画「回到最新」。按钮浮在滚动区底边上方，
+ *  问题卡在最底下只露一截时正好被它压住上沿（窄屏话题页）；问题卡就是最新、要你处理的那块，看得见它就不用“回到最新”。没有问题卡是 null */
 export const questionInView = (panel: Edges | null, view: Edges): boolean =>
   !!panel && panel.top < view.bottom - 1 && panel.bottom > view.top + 1;
+
+/** 运行中过程卡（live-process-card）仍在滚动区可视范围内：已在眼前展示运行进展，不再重复弹出底部运行胶囊挤压卡片底边 */
+export const liveCardInView = (card: Edges | null, view: Edges): boolean =>
+  !!card && card.top < view.bottom - 1 && card.bottom > view.top + 1;
+
+/** 运行中话题的底部提示条是否需要露出：尚未同步出运行轮次，或上翻历史把运行中过程卡滚出可视区后才显示 */
+export const shouldShowLivePill = (p: {
+  hasRunningTurn: boolean;
+  stage: string;
+  liveCardVisible: boolean;
+}): boolean => !p.hasRunningTurn || (p.stage === 'latest' && !p.liveCardVisible);
+
+/** 专项负责人对话顶部「等你 · 去回答」单行跳转条显示条件：底部完整问题卡已挂载且滚出可视区时才显示 */
+export const shouldShowAskJump = (p: {
+  isLeadRoom: boolean;
+  hasAsking: boolean;
+  hold: boolean;
+  mounted: boolean;
+  questionVisible: boolean;
+}): boolean => p.isLeadRoom && p.hasAsking && !p.hold && p.mounted && !p.questionVisible;
 
 /** 键盘上哪些键是往上、往下看 */
 export const keyDir = (key: string, shift: boolean = false): 'up' | 'down' | null => {
@@ -139,3 +154,58 @@ export const keyDir = (key: string, shift: boolean = false): 'up' | 'down' | nul
   if (key === 'ArrowDown' || key === 'PageDown' || key === 'End' || key === ' ') return 'down';
   return null;
 };
+
+/**
+ * 新消息到达或内容撑高时是否自动贴底跟随：
+ * 只要窗格已就位、当前处于在屏可见态（含分屏里的非聚焦可见窗格）且用户仍停在底部（follow），就继续贴底；
+ * 一旦用户往上翻阅历史（follow = false）或窗格被保活隐藏（paneActive = false），绝不强拉。
+ */
+export const shouldAutoFollowPull = (p: {
+  restored: boolean;
+  follow: boolean;
+  paneActive: boolean;
+}): boolean => p.restored && p.follow && p.paneActive;
+
+/**
+ * 手指离开屏幕后惯性还在走，滚动事件会一帧一帧连着来；连续这么久没有你的输入、也没有非程序的滚动事件，才算停稳
+ */
+export const SETTLE_MS = 150;
+
+/**
+ * 该贴底时现在贴还是等停稳再贴：手指按着（quiet = 0）或者惯性还在走（离上次你的输入或滚动不到 SETTLE_MS）时，
+ * 程序改 scrollTop 会把手指下的内容拽走一截（底部附近往下拖、慢慢回到 NEAR_BOTTOM 里，在跑的一轮一刷新就被拉到底），
+ * iOS 上还会把惯性掐断。这时记下来，停稳后再贴（later）。quiet：离你最后一次动手或滚动过了多少毫秒，按着时传 0。
+ */
+export const followPull = (p: {
+  restored: boolean;
+  follow: boolean;
+  paneActive: boolean;
+  quiet: number;
+}): 'skip' | 'later' | 'now' => {
+  if (!shouldAutoFollowPull(p)) return 'skip';
+  return p.quiet < SETTLE_MS ? 'later' : 'now';
+};
+
+/** 手指拖动多远算有方向（像素） */
+const TOUCH_INTENT_PX = 4;
+
+/**
+ * 手指从 from 拖到 y 是往上看还是往下看：位移从上次认定方向（或按下）的位置累计，超过 TOUCH_INTENT_PX 才算。
+ * 不能每个 touchmove 都拿上一个事件比：120Hz 屏幕慢慢拖一帧只挪 1～3px，逐个比永远不过阈值，跟随停不下来。
+ * 手指往下拖是往上看。
+ */
+export const touchDir = (from: number, y: number): 'up' | 'down' | null => {
+  if (y - from > TOUCH_INTENT_PX) return 'up';
+  if (from - y > TOUCH_INTENT_PX) return 'down';
+  return null;
+};
+
+/**
+ * 是否推进未读游标与自动标记已读：
+ * 仅当页面前台可见、窗格在屏可见且为当前聚焦窗格时才推进，非聚焦分屏跟随新输出也不偷标已读。
+ */
+export const shouldAdvanceReadCursor = (p: {
+  pageVisible: boolean;
+  paneActive: boolean;
+  paneFocused: boolean;
+}): boolean => p.pageVisible && p.paneActive && p.paneFocused;

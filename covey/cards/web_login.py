@@ -1,4 +1,4 @@
-"""The 网页登录确认 card (app/web_login.py, COVEY_WEB=1 with a self-hosted page, docs/web.md 网页登录确认): a browser asks to sign in
+"""The 网页登录确认 card (app/web/web_login.py, COVEY_WEB=1 with a self-hosted page, docs/web.md 网页登录确认): a browser asks to sign in
 to the 网页工作台 and the owner says 允许 or 不是我 in the private chat.
 
 One card, redrawn whole (``update_multi``) as it goes: ``pending_card`` with the browser, system, where the request came from (本机
@@ -19,6 +19,11 @@ DENY = "bridge_web_login_deny"  # 不是我
 KINDS = frozenset({ALLOW, DENY})
 VALID_SECONDS = 300  # A request older than this (its ``at``) is not decided any more.
 SHOWN = 60  # Characters of the browser and system as the page reported them.
+
+
+def panel(head, elements, summary):
+    """A card of this file: not forwardable (``enable_forward: false``), it carries a login or a setup of the owner's."""
+    return styled_panel(head, elements, summary, forward=False)
 
 
 def clock(seconds) -> str:
@@ -57,27 +62,27 @@ def pending_card(view, failed=""):
     elements.append(item(md(" "), text_button("允许", {"kind": ALLOW, **value}, tone="primary"),
                          text_button("不是我", {"kind": DENY, **value}, tone="danger")))
     elements.append(note(f"{VALID_SECONDS // 60} 分钟内有效；不是你发起的，点「不是我」。"))
-    return styled_panel(panel_header(ICON, TITLE, "", [("等你确认", "blue")]), elements, f"{TITLE} · 等你确认")
+    return panel(panel_header(ICON, TITLE, "", [("等你确认", "blue")]), elements, f"{TITLE} · 等你确认")
 
 
 def result_card(view, approved, decided_at):
     """After the page took the decision."""
     words = f"已允许 · {clock(decided_at)}" if approved else f"已拒绝 · {clock(decided_at)}"
     tag = ("已允许", "green") if approved else ("已拒绝", "grey")
-    return styled_panel(panel_header(ICON, TITLE, "", [tag], color=tag[1]), [md(facts(view)), md(words)], f"{TITLE} · {words}")
+    return panel(panel_header(ICON, TITLE, "", [tag], color=tag[1]), [md(facts(view)), md(words)], f"{TITLE} · {words}")
 
 
 def void_card(view, approved):
     """The page answered but took nothing: its request no longer waits (expired or decided over there). No login came of the click."""
     said = "允许" if approved else "不是我"
-    return styled_panel(panel_header(ICON, TITLE, "", [("已失效", "neutral")], color="grey"),
+    return panel(panel_header(ICON, TITLE, "", [("已失效", "neutral")], color="grey"),
                         [md(facts(view)), md(f"你点了「{said}」，但网页上这次登录已经失效（过期或已处理），没有登录。需要的话在网页上重新点「用飞书登录」。")],
                         f"{TITLE} · 已失效")
 
 
 def expired_card(view):
     """Past the five minutes: nothing is sent to the page any more."""
-    return styled_panel(panel_header(ICON, TITLE, "", [("已过期", "neutral")], color="grey"),
+    return panel(panel_header(ICON, TITLE, "", [("已过期", "neutral")], color="grey"),
                         [md(facts(view)), md("已过期，没有处理。需要的话在网页上重新点「用飞书登录」。")], f"{TITLE} · 已过期")
 
 

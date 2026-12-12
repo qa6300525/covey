@@ -37,6 +37,22 @@ Devices (docs/architecture.md "设备"; the switch is COVEY_DEVICES, off in the 
               process has no COVEY_DEVICES, the usual rollback) and device_rollback_on (it still has the switch and the
               devices.json). The topic's turn must be refused: no backend.run in the runner, a finished record that says so.
               ``compare`` prints what the old release did and exits 1 when it ran the turn here.
+
+Runtime locks and the 本机实时通道 (docs/runtime-locks.md; COVEY_LOCK_ROOT moves runner.lock out of the run directory, so
+these compare among themselves): every process of the lr- scenarios gets COVEY_LOCK_ROOT, a private directory of its own
+under /dev/shm; the lr-live- ones also COVEY_LIVE_CHANNEL=1, so a new Bridge listens on the channel and a new runner sends.
+  lr-base-old, lr-base-new  the baselines, with the lock root and without the channel.
+  lr-live-new  a new Bridge and runner with the channel: it must equal both baselines (it changes nothing one can see).
+  lr-live-new-bridge-old-runner, lr-live-old-bridge-new-runner, lr-live-deploy, lr-live-rollback  the mixes of
+              the scenarios above with the channel on where the release has it: each must equal both baselines.
+
+按月归档 (core/job_archive.py, COVEY_ARCHIVE_DAYS): the ar- scenarios start from a state dir where the new release archived an
+old finished job (jobs/archive/<month>/, traces/archive/<month>/; job number 3, another topic), each must equal both baselines:
+  ar-new-bridge-old-runner  new-bridge-old-runner over it: the old runner's turn as before, and afterwards the record still
+              archived, found by key and number, with no record of the same key beside it in jobs/.
+  ar-rollback  rollback-new-to-old over it, with covey_maintenance.py --unarchive's unarchive_all (new release) before the old
+              Bridge starts: the old release then finds the record by key in jobs/, and nothing is left archived.
+  A failed check fails the run (its JSON's "archive" says what was seen).
 """
 from __future__ import annotations
 
@@ -62,14 +78,23 @@ TOOL = "cross_release"  # meta.json's marker: a directory holding it is one of t
 SCENARIOS = {"base-old": ("old", "old", "old"), "base-new": ("new", "new", "new"),
              "new-bridge-old-runner": ("new", "old", "new"), "old-bridge-new-runner": ("old", "new", "old"),
              "deploy-old-to-new": ("old", "old", "new"), "rollback-new-to-old": ("new", "new", "old"),
-             "devices-empty-new": ("new", "new", "new"), "device-rollback": ("new", "old", "old")}
+             "devices-empty-new": ("new", "new", "new"), "device-rollback": ("new", "old", "old"),
+             "lr-base-old": ("old", "old", "old"), "lr-base-new": ("new", "new", "new"), "lr-live-new": ("new", "new", "new"),
+             "lr-live-new-bridge-old-runner": ("new", "old", "new"), "lr-live-old-bridge-new-runner": ("old", "new", "old"),
+             "lr-live-deploy": ("old", "old", "new"), "lr-live-rollback": ("new", "new", "old"),
+             "ar-new-bridge-old-runner": ("new", "old", "new"), "ar-rollback": ("new", "new", "old")}
 # Each scenario against the same-release runs whose code it mixes; base-new against base-old says
 # whether the two releases behave the same here at all.
 PAIRS = [("new-bridge-old-runner", "base-old"), ("new-bridge-old-runner", "base-new"),
          ("old-bridge-new-runner", "base-old"), ("old-bridge-new-runner", "base-new"),
          ("deploy-old-to-new", "base-old"), ("deploy-old-to-new", "base-new"),
          ("rollback-new-to-old", "base-new"), ("rollback-new-to-old", "base-old"), ("base-new", "base-old"),
-         ("devices-empty-new", "base-new"), ("devices-empty-new", "base-old")]
+         ("devices-empty-new", "base-new"), ("devices-empty-new", "base-old"),
+         ("lr-base-new", "lr-base-old"),
+         *((mix, base) for mix in ("lr-live-new", "lr-live-new-bridge-old-runner", "lr-live-old-bridge-new-runner",
+                                   "lr-live-deploy", "lr-live-rollback") for base in ("lr-base-new", "lr-base-old")),
+         *((mix, base) for mix in ("ar-new-bridge-old-runner", "ar-rollback") for base in ("base-new", "base-old"))]
+ARCHIVED = "archived-seed"  # The ar- scenarios' archived job (job number 3: below the scenario's 7, so no counter moves).
 VARIANTS = ("main", "plain", "stop", "sigterm", "killed", "downkilled")
 ROLLBACK_VARIANTS = ("device_rollback", "device_rollback_on")  # Only of the device-rollback scenario, which has no other.
 ALL_VARIANTS = VARIANTS + ROLLBACK_VARIANTS
@@ -88,6 +113,24 @@ def device_env(scenario: str, variant: str, phase_name: str, scratch: Path) -> d
     if scenario == "device-rollback" and (phase_name == "start" or variant == "device_rollback_on"):
         return given
     return {}
+
+
+LOCK_ROOTS = (Path("/dev/shm") if Path("/dev/shm").is_dir() else Path("/tmp")) / f"covey-xr-{os.getuid()}"  # Each lr- run's COVEY_LOCK_ROOT is in here: local, flock, private.
+
+
+def lock_env(scenario: str, root: Path) -> dict:
+    """What every process of an lr- scenario gets besides scrubbed_env(): its lock root, and the channel's switch."""
+    if not scenario.startswith("lr-"):
+        return {}
+    return {"COVEY_LOCK_ROOT": str(root), **({"COVEY_LIVE_CHANNEL": "1"} if scenario.startswith("lr-live-") else {})}
+
+
+def lock_root(stamp: str, scenario: str, variant: str) -> Path:
+    """The run's own lock root (made by the first lock, 0700), under a private folder of /dev/shm made here."""
+    folder = LOCK_ROOTS / stamp
+    folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+    os.chmod(LOCK_ROOTS, 0o700)
+    return folder / f"{scenario}-{variant}"
 
 
 def devices_file(scenario: str, scratch: Path) -> None:
@@ -169,8 +212,8 @@ def read_lines(path: Path) -> list:
 
 def stub_feishu(log, card_result) -> None:
     """Every Feishu call of this process: logged, nothing sent. ``card_result``: what creating a card returns."""
-    from covey.app.cards import Cards
     from covey.feishu.messenger import Messenger
+    Cards = app_module("cards").Cards  # app/clicks/ since app/ was split, app/ before.
 
     def send_message(self, profile, chat, text, key, **kw):
         log("send_message", chat=chat, text=text, key=key, reply_to=kw.get("reply_to_message_id"))
@@ -195,19 +238,33 @@ def stub_feishu(log, card_result) -> None:
 
 # The task runner's process ------------------------------------------------------------------------------------------
 
-def tree_modules() -> list:
-    """The tree's modules that hold the Bridge side of the runs/ protocol, newest home first:
-    app/runner_ipc.py and app/runner_spawn.py since they were split out of app/detached.py, and
-    app/detached.py itself (the only home in older releases)."""
+def app_module(name: str):
+    """The tree's covey.app module ``name``, or None where that tree has none: in its subpackage of app/ once it
+    moved there (MOVED of the tree's covey/app/old_paths.py), else in app/ itself (every release before the move)."""
     import importlib
-    found = []
-    for name in ("runner_ipc", "runner_spawn", "detached"):
+
+    def load(full):  # A tree from before the rename reports a missing module by its harness_bridge name.
         try:
-            found.append(importlib.import_module("covey.app." + name))
+            return importlib.import_module(full)
         except ModuleNotFoundError as error:
-            if error.name != "covey.app." + name:
+            if error.name not in (full, "harness_bridge" + full[len("covey"):]):
                 raise
-    return found
+            return None
+
+    moved = getattr(load("covey.app.old_paths"), "MOVED", {})
+    return load(f"covey.app.{moved[name]}.{name}" if name in moved else f"covey.app.{name}")
+
+
+def tree_modules() -> list:
+    """The tree's modules that hold the Bridge side of the runs/ protocol, newest home first: runner_ipc and
+    runner_spawn since they were split out of detached, and detached itself (the only home in older releases)."""
+    return [module for module in map(app_module, ("runner_ipc", "runner_spawn", "detached")) if module is not None]
+
+
+def tree_root(path) -> str:
+    """The tree a module of it was imported from: the nearest folder above ``path`` with bin/, whatever the module's
+    depth under covey/ (detached is in app/ in older releases, in app/turns/ since app/ was split)."""
+    return str(next(folder for folder in Path(path).parents if (folder / "bin").is_dir()))
 
 
 class TreeNames:
@@ -231,8 +288,7 @@ def runner_entry(tree: str, scratch: str) -> int:
 
     guard_network(log)
     stub_feishu(lambda what, **fields: log("feishu." + what, **fields), ("", ""))
-    from covey.app import runner
-    from covey.app.runs import Runs
+    runner, Runs = app_module("runner"), app_module("runs").Runs  # app/turns/ since app/ was split, app/ before.
     from covey.core.harness import BackendRuntime, HarnessCapabilities, JobCancelled, RunResult
     from covey.core.steer import SteerNotReady, SteerRefused
 
@@ -364,17 +420,11 @@ class Side:
         card = ("", "") if variant == "killed" else ("card-recover", "om-recover")
         guard_network(lambda what, **fields: append(self.events_path, {"what": what, **fields}))
         stub_feishu(lambda what, **fields: append(self.events_path, {"what": "feishu." + what, **fields}), card)
-        from covey.app import detached
+        detached = app_module("detached")
         from covey.app.unified import UnifiedBridgeApp
-        import importlib
-        for name in ("job_dispatch", "unified"):  # Where process_reply_job reads it: app/job_dispatch.py since r3.
-            try:
-                module = importlib.import_module("covey.app." + name)
-            except ModuleNotFoundError as error:
-                if error.name != "covey.app." + name:
-                    raise
-                continue
-            if hasattr(module, "check_or_raise"):
+        for name in ("job_dispatch", "unified"):  # Where process_reply_job reads it: app/turns/job_dispatch.py since r3.
+            module = app_module(name)
+            if module is not None and hasattr(module, "check_or_raise"):
                 module.check_or_raise = lambda *a, **k: None
         self.detached = TreeNames()
         for module in tree_modules():  # Set where they are read; this machine's load, not the protocol.
@@ -382,7 +432,7 @@ class Side:
                 if hasattr(module, name):
                     setattr(module, name, 120.0)
         import covey
-        self.code = str(Path(covey.__file__).parents[1]) if getattr(covey, "__file__", None) else str(Path(detached.__file__).parents[2])
+        self.code = str(Path(covey.__file__).parents[1]) if getattr(covey, "__file__", None) else tree_root(detached.__file__)
         self.gateway = UnifiedBridgeApp(script_path=Path(shim) / "bin" / "covey_bridge.py")
         argv = ["--workdir", str(self.work), "--state-dir", str(self.state), "--profile", "test-bot"]
         self.gateway.runtime.cli_argv = list(argv)
@@ -394,6 +444,15 @@ class Side:
             app.harness.started = True
             app.models.prepare_submission_context = lambda ctx: ctx
             app.submission.selection_card = lambda *a, **k: None
+        self.hub = None
+        live = app_module("live")  # The 本机实时通道, as app/unified.py main starts it; a release before it has none.
+        if live is not None:
+            self.hub = live.start_hub(self.state, self.gateway.runtime.log)
+            if self.hub is not None:
+                from covey.core.store import directory_store
+                for folder in ("jobs", "questions"):
+                    directory_store(self.state / folder).catch_up()
+                self.hub.follow()
 
     def fact(self, name, value):
         self.facts[name] = value
@@ -693,6 +752,44 @@ raise SystemExit(module.runner_entry({tree!r}, {scratch!r}))
 """
 
 
+def archive_entry(tree, state, action):
+    """One step of an ar- scenario, in a process of its own importing covey from ``tree``; prints what it saw (JSON)."""
+    use_tree(tree)
+    state = Path(state)
+    seen = {}
+    if action == "seed":
+        from covey.core import job_archive
+        from covey.core.jobs import job_file
+        from covey.core.state import write_private_text
+        record = {"key": ARCHIVED, "job_id": 3, "topic_id": "t-archived", "chat_id": "chat", "status": "done",
+                  "updated_at": "2020-01-15T00:00:00Z", "title": "归档的旧任务"}
+        write_private_text(job_file(state, ARCHIVED), json.dumps(record, ensure_ascii=False))
+        (state / "traces").mkdir(parents=True, exist_ok=True)
+        (state / "traces" / f"{ARCHIVED}.jsonl").write_text('{"v": 1, "full": true, "set": [[["f", "title"], "x"]]}\n')
+        seen["moved"] = job_archive.archive_one(state, job_file(state, ARCHIVED).name, job_archive.month_of(record),
+                                                   lambda current: True)
+    elif action == "unarchive":
+        from covey.core import job_archive
+        seen["unarchived"] = job_archive.unarchive_all(state)
+    from covey.core.jobs import find_job_record
+    found = find_job_record(state, ARCHIVED) or {}
+    seen.update(hot=(state / "jobs" / f"{ARCHIVED}.json").exists(), found=found.get("job_id"),
+                archived=sorted(str(p.relative_to(state)) for p in (state / "jobs").glob("archive/*/*.json")))
+    if action == "check-new":
+        seen["by_number"] = (find_job_record(state, "#3") or {}).get("key")
+    print(json.dumps(seen, ensure_ascii=False))
+    return 0
+
+
+def archive_step(trees, tree, scratch, action) -> dict:
+    done = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "archive", trees[tree], str(scratch / "state"),
+                           action], env=scrubbed_env(scratch), cwd=scratch, capture_output=True, text=True, timeout=120)
+    try:
+        return json.loads(done.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"error": (done.stderr or done.stdout)[-2000:]}
+
+
 def scrubbed_env(scratch: Path) -> dict:
     return {"PATH": "/usr/bin:/bin", "HOME": str(scratch / "home"), "TMPDIR": str(scratch / "tmp"), "LANG": "C.UTF-8",
             "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1", "COVEY_FEISHU_DIRECT": "0"}
@@ -701,16 +798,35 @@ def scrubbed_env(scratch: Path) -> dict:
 def kill_all(scratch: Path) -> None:
     """Every task runner left that names this scratch dir (a prestarted runner that got no job), and only those."""
     me = os.getpid()
-    for entry in os.scandir("/proc"):
-        if not entry.name.isdigit() or int(entry.name) == me:
-            continue
-        try:
-            cmdline = Path(entry.path, "cmdline").read_bytes().decode(errors="replace")
-        except OSError:
-            continue
-        if str(scratch) + "/" in cmdline.replace("\0", " ") and ("covey_runner.py" in cmdline or "lark_task_runner.py" in cmdline):
+    prefix = str(scratch) + "/"
+    if Path("/proc").is_dir():
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit() or int(entry.name) == me:
+                continue
             try:
-                os.kill(int(entry.name), signal.SIGKILL)
+                cmdline = Path(entry.path, "cmdline").read_bytes().decode(errors="replace")
+            except OSError:
+                continue
+            if prefix in cmdline.replace("\0", " ") and ("covey_runner.py" in cmdline or "lark_task_runner.py" in cmdline):
+                try:
+                    os.kill(int(entry.name), signal.SIGKILL)
+                except OSError:
+                    pass
+        return
+    try:
+        out = subprocess.run(["ps", "-axo", "pid=,command="], capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.SubprocessError):
+        return
+    for line in out.splitlines():
+        parts = line.strip().split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit():
+            continue
+        pid, cmdline = int(parts[0]), parts[1]
+        if pid == me:
+            continue
+        if prefix in cmdline and ("covey_runner.py" in cmdline or "lark_task_runner.py" in cmdline):
+            try:
+                os.kill(pid, signal.SIGKILL)
             except OSError:
                 pass
 
@@ -729,9 +845,10 @@ def run_one(out: Path, trees: dict, stamp: str, scenario: str, variant: str) -> 
         (shim / "bin" / name).write_text("# Only its path is used: a runner's handoff names it.\n")
     result = {"scenario": scenario, "variant": variant, "trees": [bridge_a, runner_tree, bridge_b], "stamp": stamp}
     devices_file(scenario, scratch)
+    locks = lock_root(stamp, scenario, variant) if scenario.startswith("lr-") else None
 
     def phase(name, tree):
-        env = {**scrubbed_env(scratch), **device_env(scenario, variant, name, scratch)}
+        env = {**scrubbed_env(scratch), **device_env(scenario, variant, name, scratch), **lock_env(scenario, locks)}
         try:
             done = subprocess.run([sys.executable, "-B", str(Path(__file__).resolve()), "bridge", trees[tree], str(shim),
                                    str(scratch), name, variant], env=env, cwd=scratch, capture_output=True, text=True,
@@ -746,19 +863,36 @@ def run_one(out: Path, trees: dict, stamp: str, scenario: str, variant: str) -> 
         result[name] = data
         return code == 0
     ok = False
+    archive = scenario.startswith("ar-")
     try:
+        if archive:
+            result["archive"] = {"seed": archive_step(trees, "new", scratch, "seed")}
+            if result["archive"]["seed"].get("moved") is not True:
+                raise RuntimeError(f"archive seed failed: {result['archive']['seed']}")
         ok = phase("start", bridge_a)
         if ok and variant == "downkilled":
             info = json.loads((scratch / "state/runs/task/runner.json").read_text())
             os.kill(info["pid"], signal.SIGKILL)
             time.sleep(0.5)
+        if ok and scenario == "ar-rollback":  # covey_maintenance.py --unarchive, before the old release's Bridge.
+            result["archive"]["unarchive"] = archive_step(trees, "new", scratch, "unarchive")
         if ok and variant in {"main", "downkilled", *ROLLBACK_VARIANTS}:
             ok = phase("adopt", bridge_b)
+        if ok and archive:
+            if scenario == "ar-rollback":  # The old release reads the record --unarchive put back.
+                seen = result["archive"]["check"] = archive_step(trees, "old", scratch, "check")
+                ok = seen.get("hot") is True and seen.get("found") == 3 and seen.get("archived") == []
+            else:  # The old runner went on beside it and wrote nothing of it.
+                seen = result["archive"]["check"] = archive_step(trees, "new", scratch, "check-new")
+                ok = (seen.get("hot") is False and seen.get("found") == 3 and seen.get("by_number") == ARCHIVED
+                      and len(seen.get("archived") or []) == 1)
     except Exception as exc:  # noqa: BLE001 - a run that broke still writes its JSON, as a failed run.
         ok = False
         result["error"] = f"{type(exc).__name__}: {exc}"
     finally:
         kill_all(scratch)
+        if locks is not None:
+            shutil.rmtree(locks, ignore_errors=True)
     result["ok"] = ok
     (out / "runs").mkdir(exist_ok=True)
     (out / "runs" / f"{scenario}-{variant}.json").write_text(json.dumps(result, ensure_ascii=False, indent=1, default=repr))
@@ -804,6 +938,10 @@ def export(ref: str, out: Path) -> tuple[str, Path]:
         archive = subprocess.Popen(["git", "-C", str(REPO), "archive", "--format=tar", commit], stdout=subprocess.PIPE)
         with tarfile.open(fileobj=archive.stdout, mode="r|") as tar:
             tar.extractall(tree, filter="data")
+        # The reader stops at the archive's end marker; git still writes the padding of its last record and would wait on a
+        # full pipe forever (both sides asleep: the tree out, the run never started).
+        archive.stdout.read()
+        archive.stdout.close()
         if archive.wait() != 0:
             raise SystemExit(f"git archive {commit} failed")
     return commit, tree.resolve()
@@ -857,10 +995,16 @@ TIMING_LINE = re.compile(r"(?:\[[^\]]*\] )?timing ")
 # release alone flips between 更新了机器人 and 更新了进度 from run to run, old releases too), not the protocol.
 VOLATILE_RECORD = {"timings", "latency_ms", "revision", "card_update_failures", "token_rate", "context_tokens",
                    "elapsed_seconds", "last_progress_age_seconds", "long_task_summary", "last_activity"}
+# Job record fields the memory's per-turn bookkeeping added (T870): memory_listed, written by the runner (app/memory/memory_turn.py
+# record) and read by the new Bridge (app/memory/memory_observe.py, which takes a missing one as none: an older runner's turn only
+# goes uncounted there); memory_observed, written and read by the new Bridge once it counted the turn. No older release
+# reads either, and every release reads a record's fields it does not know as absent (rule 10), so a release that has them
+# and one that does not differ in their presence only. Left out of the comparison; everything else is compared.
+ADDED_RECORD = {"memory_listed", "memory_observed"}
 # The same, in one variant only: downkilled SIGKILLs the runner right after its first phase, so whether it got to record
 # the native session id first is the kill's timing; every other variant compares session_id as it is.
 VOLATILE_BY_VARIANT = {"downkilled": {"session_id"}}
-# A Bridge line its watcher writes only when it sees done.json while the runner still lives (app/detached.py
+# A Bridge line its watcher writes only when it sees done.json while the runner still lives (app/turns/detached.py
 # release_done); a runner that exits before the next look goes straight to its end, so one release alone has the line in
 # one run and not in the next. Left out of the per-run comparison; how many runs have it is still printed.
 RACED_LOG = re.compile(r"task runner done job=#\d+; its topic goes on while it finishes")
@@ -897,9 +1041,12 @@ def tidy(data, scratch, trees):
             if isinstance(facts.get(name), dict):
                 for field in volatile & set(facts[name]):
                     facts[name][field] = "<PRESENT>"
+                for field in ADDED_RECORD & set(facts[name]):
+                    del facts[name][field]
         # Order of lines and events of different threads is not the protocol, nor are timing lines (their
         # counts, such as journal=jobs:N, vary from run to run within one release).
-        section["log"] = sorted(line for line in section["log"] or [] if not line.startswith("timing ") and not RACED_LOG.search(line))
+        section["log"] = sorted(line for line in section["log"] or [] if not line.startswith(("timing ", "live channel"))
+                                and not RACED_LOG.search(line))
         if isinstance(facts.get("runner_log"), list):
             facts["runner_log"] = sorted(line for line in facts["runner_log"] if not TIMING_LINE.match(line))
         if isinstance(facts.get("runner_events"), list):
@@ -1026,6 +1173,8 @@ def main(argv=None) -> int:
     if argv[:1] == ["bridge"]:
         bridge_entry(*argv[1:6])
         return 0
+    if argv[:1] == ["archive"]:
+        return archive_entry(*argv[1:4])
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="command", required=True)
     run = sub.add_parser("run", help="run the scenarios against an old release")

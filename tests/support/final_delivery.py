@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 from support import make_context
 from covey.core.harness import HarnessCapabilities, RunResult
-from covey.app.worker import process_bridge_reply_job
+from covey.app.turns.worker import process_bridge_reply_job
 from covey.core.jobs import BridgeReplyJob
 
 

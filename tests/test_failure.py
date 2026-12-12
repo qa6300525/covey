@@ -3,7 +3,6 @@ the web page's turn read one view (C4, 2026-11-18)."""
 from __future__ import annotations
 
 import json
-import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -13,7 +12,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from covey.app import auto_retry
+from covey.app.turns import auto_retry
 from covey.cards.recovery import DIAGNOSE_KIND, SPLIT_KIND
 from covey.core import failure
 
@@ -56,11 +55,11 @@ class ViewTest(unittest.TestCase):
             "unfinished": (failed(failure_code="root_failed"), "这一轮没做完（主任务中途出错），已做的部分保留着；可以在新会话里接着做",
                            ["continue", "diagnose"]),
             "restart": ({"job_id": 7, "topic_id": "topic", "status": "interrupted", "interrupted_by": "restart"},
-                        "Covey 重启时打断了这一轮；可以接着做", ["continue"]),
+                        "Covey 重启时打断了这一轮，已做的保留着；可以接着做", ["continue"]),
             "restart_pending": ({"job_id": 7, "topic_id": "topic", "status": "interrupted", "interrupted_by": "restart",
                                  "auto_retry_state": "pending", "auto_retry_at": now + 60, "auto_retry_attempt": 1,
-                                 "auto_retry_kind": "restarted"}, "Covey 重启时打断了这一轮，约 1 分钟后", []),
-            "error": (failed(failure_code="transport_error"), "任务异常：和执行后端的连接断了", ["continue", "diagnose"]),
+                                 "auto_retry_kind": "restarted"}, "Covey 重启时打断了这一轮，已做的保留着；约 1 分钟后", []),
+            "error": (failed(failure_code="transport_error"), "和模型工具的连接断了，已做的保留着", ["continue", "diagnose"]),
             "timeout": (failed(failure_code="timeout"), "到了任务的时间上限", ["continue", "split"]),
             "policy": ({"job_id": 7, "topic_id": "topic", "status": "cancelled", "policy_stop": POLICY,
                         "failure_detail": "子代理「标注第 1 块」在读 chunk01.txt 第 1201–1600 行时被拦（frontier_llm）。"},
@@ -75,6 +74,38 @@ class ViewTest(unittest.TestCase):
                 self.assertNotIn("原生会话", view["title"])
         self.assertIn("toolu_1", failure.failure_view(cases["policy"][0])["detail"])  # Internal words go to the detail.
         self.assertIn("错误码 root_failed", failure.failure_view(cases["unfinished"][0])["detail"])
+
+    def test_a_refusal_and_a_model_the_account_lost_say_so_and_a_vague_ending_shows_what_the_backend_said(self):
+        """T872: a turn the model service's safety review refused, or on a model the account cannot use, says that and
+        offers what can help; one that only did not finish keeps its title, its detail naming what the backend said."""
+        view = failure.failure_view(failed(failure_code="policy_refusal",
+                                           failure_detail="Codex 报：Invalid prompt（OpenAI 判定这次请求可能违反使用政策）"))
+        self.assertIn("模型安全策略拒绝了本轮请求", view["title"])
+        self.assertEqual(view["actions"], ["split", "switch_model"])
+        self.assertIn("Invalid prompt", view["detail"])
+        view = failure.failure_view(failed(failure_code="model_unavailable", failure_detail="Antigravity 不认 gemini-4-neon"))
+        self.assertIn("当前账号里用不了", view["title"])
+        self.assertEqual(view["actions"], ["switch_model"])
+        self.assertIn("gemini-4-neon", view["detail"])
+        view = failure.failure_view(failed(failure_code="root_failed", failure_detail="Codex 报的错误类型：badRequest"))
+        self.assertIn("这一轮没做完（主任务中途出错）", view["title"])
+        self.assertIn("错误码 root_failed；Codex 报的错误类型：badRequest", view["detail"])
+        # A code whose own title says it keeps its detail as it was.
+        view = failure.failure_view(failed(failure_code="rate_limited", failure_detail="whatever the route said"))
+        self.assertNotIn("whatever", view["detail"])
+
+    def test_what_the_harness_said_is_in_the_detail_whatever_the_error(self):
+        """T872: the Harness's own words (failure_said) go to 技术详情 under its name, for any error, known or not."""
+        for code, backend, name in (("root_failed", "codex", "Codex"), ("rate_limited", "agy", "Antigravity"),
+                                    ("process_exit", "claude", "Claude Code"), ("transport_error", "maso", "后端")):
+            with self.subTest(code=code):
+                view = failure.failure_view(failed(failure_code=code, backend=backend, failure_said="contextWindowExceeded: too long"))
+                self.assertIn(f"{name + ' ' if name != '后端' else name}原话：contextWindowExceeded: too long", view["detail"])
+        self.assertNotIn("原话", failure.failure_view(failed(failure_code="root_failed"))["detail"])
+        said = failure.said_of("bad: token=abc123SECRET key=AIzaSyABCDEF0123456789abcdef at /absolute/x/.codex/auth.json 192.0.2.7")
+        for hidden in ("abc123SECRET", "AIzaSyABCDEF0123456789abcdef", "/absolute/x", "192.0.2.7"):
+            self.assertNotIn(hidden, said)
+        self.assertTrue(said.startswith("bad: token="))
 
     def test_an_old_record_is_read_from_its_status_line(self):
         view = failure.failure_view(failed(status_message="本轮执行未全部完成，原生会话不可续接"))
@@ -114,41 +145,32 @@ class ViewTest(unittest.TestCase):
                 self.assertIn("启动出错 BlockingIOError: Resource temporarily unavailable", view["detail"])
         self.assertIsNone(failure.failure_view(failed(runner_start_failed=True, cancel_requested_by="card")))
 
+    def test_group_member_stop_is_distinguished_from_owner_manual_stop(self):
+        self.assertTrue(failure.is_owner_cancel({"status": "cancelled", "cancel_requested_by": "card"}))
+        self.assertTrue(failure.is_owner_cancel({"status": "cancelled", "cancel_requested_by": "web"}))
+        self.assertTrue(failure.is_owner_cancel({"status": "cancelled", "cancel_requested_by": "owner"}))
+        self.assertTrue(failure.is_owner_cancel({"status": "cancelled", "cancel_requested_by": "ou_owner"}))
+        self.assertTrue(failure.is_owner_cancel({"status": "cancelled", "never_started": True}))
+        self.assertFalse(failure.is_owner_cancel({"status": "cancelled", "cancel_requested_by": "member"}))
+        self.assertFalse(failure.is_owner_cancel({"status": "cancelled", "cancel_requested_by": "lead"}))
+        self.assertFalse(failure.is_owner_cancel({"status": "cancelled"}))
+
+        member_rec = {"job_id": 9, "topic_id": "topic", "status": "cancelled",
+                      "cancel_requested_by": "member", "cancel_requested_by_id": "ou_mem"}
+        view = failure.failure_view(member_rec)
+        self.assertIsNotNone(view)
+        self.assertIn("群里有人停下了这一轮", view["title"])
+        self.assertEqual(view["actions"], ["continue"])
+
+        # A guard cancellation with an explicit failure_code keeps its error code instead of being masked.
+        guard_rec = {"job_id": 10, "topic_id": "topic", "status": "cancelled",
+                     "cancel_requested_by": "guard", "failure_code": "runaway_loop"}
+        self.assertEqual(failure.failure_code(guard_rec), "runaway_loop")
+
     def test_each_button_is_named_as_the_card_names_it(self):
         self.assertEqual(failure.label(failed(failure_code="timeout"), failure.CONTINUE), "检查并继续")
         undelivered = failed(execution_status="done", delivery_ok=False, final_text="回答")
-        self.assertEqual(failure.label(undelivered, failure.CONTINUE), "重新投递结果")
-
-    def test_agy_authentication_error_gives_clear_web_relogin_guidance_without_incomplete_status(self):
-        from covey.app import web_turns
-        from covey.core.result import INCOMPLETE_STATUS, STATUS_MESSAGES
-
-        self.assertIn("authentication_error", STATUS_MESSAGES)
-        self.assertNotIn("原生会话不可续接", STATUS_MESSAGES["authentication_error"])
-        self.assertNotEqual(STATUS_MESSAGES["authentication_error"], INCOMPLETE_STATUS)
-
-        record = failed(
-            backend="agy",
-            harness_id="agy",
-            failure_code="authentication_error",
-            status_message=STATUS_MESSAGES["authentication_error"],
-            failure_detail="Antigravity 还没有登录：在运行机器人的账号下执行一次 agy，选 Google OAuth 登录，再重试本轮。",
-            failure_said="authentication failed or timed out",
-        )
-        view = failure.failure_view(record)
-        head, rest = failure.split_title(view["title"])
-        self.assertIn("Antigravity 登录已失效", head)
-        self.assertIn("agy", rest)
-        self.assertIn("重新登录", rest)
-        self.assertIn("Google OAuth", view["detail"])
-        self.assertIn("authentication failed or timed out", view["detail"])
-        self.assertNotIn("原生会话不可续接", view["title"])
-        self.assertNotIn("原生会话不可续接", view["detail"])
-
-        web_fail = web_turns.failure_of(record)
-        self.assertIsNotNone(web_fail)
-        self.assertEqual(web_fail["title"], view["title"])
-        self.assertIn("Google OAuth", web_fail["detail"])
+        self.assertEqual(failure.label(undelivered, failure.CONTINUE), "重新发送")
         self.assertEqual([failure.label(failed(), name) for name in (failure.RETRY, failure.DIAGNOSE, failure.SPLIT,
                                                                      failure.SWITCH_MODEL)],
                          ["现在重试", "看原因", "拆小再试", "换个模型"])
@@ -157,7 +179,7 @@ class ViewTest(unittest.TestCase):
         record = failed(failure_code="timeout")
         view = failure.failure_view(record)
         shown, prompt = failure.follow_up(failure.DIAGNOSE, record, view)
-        self.assertEqual(shown, "看原因：任务 #7 为什么没成功")
+        self.assertEqual(shown, "看原因：任务 #7 为什么停住了")
         self.assertIn("只读排查", prompt)
         self.assertIn("不要改文件", prompt)
         self.assertIn(view["title"], prompt)
@@ -168,10 +190,10 @@ class ViewTest(unittest.TestCase):
 
 class CardTest(unittest.TestCase):
     def test_a_failed_card_has_its_old_words_in_details_and_its_next_steps(self):
-        record = failed(failure_code="root_failed", final_text="本轮任务未全部完成。主任务后续执行失败。")
+        record = failed(failure_code="root_failed", final_text="本轮任务未全部完成。主任务收尾时出错了。")
         text = json.dumps(auto_retry.failed_controls("topic", 7, record), ensure_ascii=False)
         self.assertIn("技术详情", text)
-        self.assertIn("主任务后续执行失败", text)
+        self.assertIn("主任务收尾时出错了", text)
         self.assertIn(DIAGNOSE_KIND, text)
         self.assertIn("检查并继续", text)
         limited = json.dumps(auto_retry.failed_controls("topic", 7, failed(failure_code="rate_limited")), ensure_ascii=False)
@@ -186,13 +208,14 @@ class CardTest(unittest.TestCase):
     def test_a_failure_a_retry_cannot_fix_offers_another_model_in_its_row(self):
         """换个模型 (2026-11-20): 额度用完 and the like put the 换配置 click in the row as 换个模型, with the topic's
         route; a record without one (no binding) gets no such button, as before."""
-        from covey.cards.recovery import SWITCH_LABEL, offers_switch, recovery_view
+        from covey.cards.recovery import Recovery, SWITCH_LABEL, offers_switch, recovery_view
         from covey.cards.topic_actions import SWITCH_OPEN
         bound = failed(failure_code="quota_exhausted", harness_id="claude", binding_revision=3)
         controls = auto_retry.failed_controls("topic", 7, bound)
         switch, = [v for v in map(_value, _buttons(controls)) if v.get("kind") == SWITCH_OPEN]
+        # GO_ON (T1056): once the switch is confirmed, the turn goes on (app/launch/harness_switch.py go_on).
         self.assertEqual(switch, {"kind": SWITCH_OPEN, "topic_id": "topic", "job_id": 7, "harness_id": "claude",
-                                  "binding_revision": 3})
+                                  "binding_revision": 3, "go_on": True})
         text = json.dumps(controls, ensure_ascii=False)
         self.assertIn(SWITCH_LABEL, text)
         self.assertIn("换个模型：打开换配置", text)
@@ -200,21 +223,19 @@ class CardTest(unittest.TestCase):
                                                  ensure_ascii=False))
         # The recovery card puts it in the row and leaves out the 换配置 row under 执行过程 that would open the same card.
         row = auto_retry.result_actions("topic", 7, "", follow_ups=("switch_model",), route=("claude", 3))
-        card = recovery_view({**bound, "status": "failed"}, "", word="stopped", headline="额度用完了", topic="T9", label="",
-                             continued=False, moved_to=None, how="", retry=None, actions=(row,), snapshot=None)
+        card = recovery_view({**bound, "status": "failed"}, "",
+                             Recovery(word="stopped", headline="额度用完了", topic="T9", actions=(row,)))
         self.assertTrue(offers_switch([row]))
         self.assertEqual(json.dumps(card, ensure_ascii=False).count(SWITCH_OPEN), 1)
-        plain = recovery_view({**bound, "status": "failed"}, "", word="stopped", headline="x", topic="T9", label="",
-                              continued=False, moved_to=None, how="", retry=None, actions=(), snapshot=None)
+        plain = recovery_view({**bound, "status": "failed"}, "", Recovery(word="stopped", headline="x", topic="T9"))
         self.assertIn('"element_id": "switch_actions"', json.dumps(plain))
 
     def test_a_limit_offers_another_harness_through_the_switch_card_never_by_itself(self):
         """#36: a rate limit or a used-up quota adds 换个 Harness after 换个模型, the same 换配置 click with ``other``;
-        only with another Harness enabled and a topic that does not redact."""
+        only with another Harness enabled; a topic that had 敏感词脱敏 on (taken out, T947) is offered it like any."""
         import tempfile
         from covey.cards.recovery import OTHER_LABEL
         from covey.cards.topic_actions import SWITCH_OPEN
-        from covey.core.redaction import TOPIC_KEY
         from covey.core.state import write_json
 
         with tempfile.TemporaryDirectory() as directory:
@@ -227,7 +248,7 @@ class CardTest(unittest.TestCase):
                 controls = auto_retry.failed_controls("topic", 7, bound, other=True)
                 values = [v for v in map(_value, _buttons(controls)) if v.get("kind") == SWITCH_OPEN]
                 self.assertEqual(values[-1], {"kind": SWITCH_OPEN, "topic_id": "topic", "job_id": 7, "harness_id": "claude",
-                                              "binding_revision": 3, "other": True})
+                                              "binding_revision": 3, "go_on": True, "other": True})
                 self.assertIn(OTHER_LABEL, json.dumps(controls, ensure_ascii=False))
                 self.assertNotIn(OTHER_LABEL, json.dumps(auto_retry.failed_controls("topic", 7, bound), ensure_ascii=False))
             bound = failed(failure_code="quota_exhausted", harness_id="claude", binding_revision=3)
@@ -235,20 +256,38 @@ class CardTest(unittest.TestCase):
             self.assertFalse(auto_retry.other_harness(state, failed(failure_code="root_failed", harness_id="claude",
                                                                     binding_revision=3), both))
             self.assertFalse(auto_retry.other_harness(state, failed(failure_code="quota_exhausted"), both))  # No route.
-            write_json(state / "topics" / "topic" / "topic.json", {"topic_id": "topic", TOPIC_KEY: True})
-            self.assertFalse(auto_retry.other_harness(state, bound, both))  # A topic that redacts stays where it is.
+            write_json(state / "topics" / "topic" / "topic.json", {"topic_id": "topic", "redaction": True})
+            self.assertTrue(auto_retry.other_harness(state, bound, both))  # An older topic's ``redaction`` is not read.
 
     def test_the_body_of_a_failed_card_is_its_reason(self):
-        from covey.app.turn_delivery import TurnDelivery
+        from covey.app.turns.turn_delivery import TurnDelivery
         turn = SimpleNamespace(status="failed", verified_delivery=None, status_message="本轮执行未全部完成，原生会话不可续接",
                                outcome=SimpleNamespace(error_code="root_failed", policy_event=None), failure_detail="",
-                               final_text="本轮任务未全部完成。主任务后续执行失败。")
+                               final_text="本轮任务未全部完成。主任务收尾时出错了。")
         delivery = SimpleNamespace(job=SimpleNamespace(topic_id="topic", job_id=7, progress=object()), turn=turn, retry=None)
         delivery.failure_fields = lambda: TurnDelivery.failure_fields(delivery)
         self.assertEqual(TurnDelivery.card_text(delivery, turn.final_text),
                          "**这一轮没做完（主任务中途出错），已做的部分保留着；可以在新会话里接着做，或先看原因**")
         turn.outcome = SimpleNamespace(error_code="policy_refusal", policy_event=POLICY)
         self.assertEqual(TurnDelivery.card_text(delivery, "本轮已停止：……"), "本轮已停止：……")
+
+    def test_a_turn_that_failed_after_its_reply_went_out_still_names_its_code(self):
+        """Three turns of 12-09 to 12-11 ended failed after their verified reply was saved (a transport that closed as
+        the turn ended) and their records said failed with no code; an unknown one is root_failed. Their cards still
+        go by the saved reply (failure_code ""), and an owner's policy stop after a reply stays without one."""
+        from covey.app.turns.turn_delivery import TurnDelivery
+        turn = SimpleNamespace(status="failed", verified_delivery=object(), failure_detail="", failure_said="",
+                               outcome=SimpleNamespace(error_code="transport_error", policy_event=None))
+        delivery = SimpleNamespace(turn=turn)
+        self.assertEqual(TurnDelivery.failure_fields(delivery)["failure_code"], "transport_error")
+        turn.outcome = None
+        self.assertEqual(TurnDelivery.failure_fields(delivery)["failure_code"], "root_failed")
+        record = failed(failure_code="transport_error", result_retry_policy="saved_delivery_only",
+                        verified_reply_authorized=True, verified_reply_state="authorized", delivery_ok=True)
+        self.assertEqual(failure.failure_code(record), "")
+        self.assertIsNone(failure.failure_view(record))
+        turn.status, turn.outcome = "cancelled", SimpleNamespace(error_code="policy_refusal", policy_event=POLICY)
+        self.assertEqual(TurnDelivery.failure_fields(delivery), {})
 
     def test_a_click_queues_the_follow_up_once_the_topic_is_idle(self):
         from covey.app.submission import Submission
@@ -260,13 +299,9 @@ class CardTest(unittest.TestCase):
             enqueue_chat_job=lambda ctx, content, chat, mid, **kw: queued.append((content, kw["prompt_content"]))
             or SimpleNamespace(job_id=8))
         submission.follow_up_job = lambda *args: Submission.follow_up_job(submission, *args)
-        from covey.core.topics import message_topic
-        state = Path(self.enterContext(tempfile.TemporaryDirectory()))
-        ctx = SimpleNamespace(topic_id="topic", state_dir=state)
+        ctx = SimpleNamespace(topic_id="topic")
         self.assertEqual(Submission.queue_follow_up(submission, ctx, "chat", "ev1", 7, failure.SPLIT), "")
         self.assertEqual(queued[0][0], "拆小再试：任务 #7")
-        # The follow-up's message id routes back to its topic (a lead's has no root message to route by).
-        self.assertEqual(message_topic(state, "chat", "ev1"), "topic")
         self.assertEqual(Submission.follow_up_job(submission, ctx, "chat", "ev1b", 7, failure.SPLIT), ("", 8))  # Its task's number.
         del queued[1:]
         self.assertEqual(Submission.queue_follow_up(submission, ctx, "chat", "ev2", 7, failure.DIAGNOSE),
@@ -282,6 +317,35 @@ class CardTest(unittest.TestCase):
                                                                              "job_id": 7}}
             self.assertTrue(Submission.follow_up(submission, ctx, event))
             submission.messenger.reply.assert_called_once()
+
+    def test_a_follow_up_is_queued_once_and_its_cards_row_says_what_was_started(self):
+        """A17: 看原因 and 拆小再试 left the card as it was, and a click after the follow-up had run queued another round."""
+        from covey.app.submission import Submission
+        records = [failed(failure_code="timeout", card_id="card-7")]
+        submission = SimpleNamespace(
+            runtime=SimpleNamespace(jobs=SimpleNamespace(topic_jobs=lambda topic, chat: []), log=mock.Mock()),
+            harness=SimpleNamespace(topic_records=lambda ctx, chat: list(records)),
+            enqueue_chat_job=lambda ctx, content, chat, mid, **kw: records.append(
+                {"job_id": 8, "topic_id": "topic", "user_text": content, "status": "done"}) or SimpleNamespace(job_id=8),
+            cards=SimpleNamespace(update_record_elements=mock.Mock(return_value=True)),
+            messenger=mock.Mock(), voice=SimpleNamespace(key=lambda *parts: "-".join(parts)))
+        submission.follow_up_job = lambda *args: Submission.follow_up_job(submission, *args)
+        submission.show_follow_up = lambda *args: Submission.show_follow_up(submission, *args)
+        ctx = SimpleNamespace(topic_id="topic")
+        event = {"chat_id": "chat", "event_id": "ev1", "action_value": {"kind": SPLIT_KIND, "topic_id": "topic", "job_id": 7}}
+        with mock.patch("covey.app.submission.after_ack", lambda run: run()):
+            self.assertTrue(Submission.follow_up(submission, ctx, event))
+            submission.messenger.reply.assert_not_called()
+            record, [line] = submission.cards.update_record_elements.call_args.args[1:]
+            self.assertEqual((record["job_id"], line["element_id"]), (7, "result_actions"))  # The row of its buttons.
+            self.assertRegex(line["content"], r"^<font color='grey'>↪ 已开始拆小再试 · 任务 #8 · \d\d:\d\d</font>$")
+            self.assertTrue(Submission.follow_up(submission, ctx, {**event, "event_id": "ev2"}))  # #8 is over: clicked again.
+        self.assertEqual(len(records), 2)  # Not queued again.
+        self.assertIn("已经拆小再试过（任务 #8）", submission.messenger.reply.call_args.args[2])
+        self.assertEqual(submission.cards.update_record_elements.call_count, 1)
+        # Another follow-up of the same task is not the same one: 看原因 is not offered on a timeout either way.
+        self.assertEqual(Submission.follow_up_job(submission, ctx, "chat", "ev3", 7, failure.DIAGNOSE),
+                         ("这个任务现在没有这一步可做。", None))
 
 
 if __name__ == "__main__":

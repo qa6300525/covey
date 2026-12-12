@@ -24,7 +24,8 @@ from covey.core.topics import read_topic  # noqa: E402
 class ForkTests(UnifiedCase):
     def setUp(self):
         super().setUp()
-        self.receive('src', 'first question')
+        with mock.patch('covey.app.submission.start_at_once', return_value=False):
+            self.receive('src', 'first question')
         self.app_, self.source = self.route('src')
         data = read_topic(self.source)
         data.update(harness_id='codex', model='codex-model', effort='high', model_settings_snapshot=True,
@@ -72,19 +73,39 @@ class ForkTests(UnifiedCase):
         self.assertEqual(len(again), 1)
         self.assertEqual(again[0]['mode'], 'fork')
 
-    def test_a_fork_keeps_redacting(self):
-        # A topic chose 敏感词脱敏 for its life; its forks carry the same history, so they redact too.
-        for n, redacts in enumerate((None, True)):
-            with self.subTest(redacts=redacts):
-                data = read_topic(self.source)
-                if redacts:
-                    data['redaction'] = True
-                write_topic(self.source, data)
-                record = {'job_id': 1, 'status': 'done', 'user_text': 'first question'}
-                with FakeCardKit({'data': {'message_id': f'om_fork_{n}'}}), self.detail:
-                    self.app_.forks.create_fork(self.source, 'chat', record, f'click-{n}')
-                _, target = self.route_reply(f'om_fork_{n}')
-                self.assertEqual(read_topic(target).get('redaction'), redacts)
+    def test_a_fork_of_a_home_topic_keeps_home_start_and_gets_its_repos_read_only(self):
+        data = read_topic(self.source)
+        data.update(home_start=True, repos=[
+            {'name': 'proj', 'path': '/absolute/proj', 'mode': 'write', 'worktree': '/absolute/wt', 'branch': 'covey/T1',
+             'base': 'main', 'base_oid': 'abc', 'source': 'asked', 'first_at': 5, 'rules_read_at': 6}])
+        write_topic(self.source, data)
+        self.app_, self.source = self.route('src')
+        self.fork()
+        _, target = self.route_reply('om_forwarded')
+        made = read_topic(target)
+        self.assertIs(made['home_start'], True)
+        self.assertIsInstance(made['started_at'], float)  # Its own start (T870, core/topics.py mark_home), the slug's 'topic'.
+        self.assertEqual(made['slug'], 'topic')
+        self.assertEqual(made['repos'], [{'name': 'proj', 'path': '/absolute/proj', 'mode': 'read', 'source': 'touched',
+                                          'first_at': 5, 'rules_read_at': 6}])
+        self.assertEqual(read_topic(self.source)['repos'][0]['mode'], 'write')  # The source is untouched.
+
+    def test_a_fork_of_a_topic_without_them_gets_neither(self):
+        self.fork()
+        _, target = self.route_reply('om_forwarded')
+        self.assertNotIn('home_start', read_topic(target))
+        self.assertNotIn('repos', read_topic(target))
+
+    def test_a_fork_does_not_carry_an_old_redaction_flag(self):
+        # 敏感词脱敏 is retired (T947): a topic that still has the flag in its topic.json is an ordinary one, and so is its fork.
+        data = read_topic(self.source)
+        data['redaction'] = True
+        write_topic(self.source, data)
+        record = {'job_id': 1, 'status': 'done', 'user_text': 'first question'}
+        with FakeCardKit({'data': {'message_id': 'om_fork_0'}}), self.detail:
+            self.app_.forks.create_fork(self.source, 'chat', record, 'click-0')
+        _, target = self.route_reply('om_fork_0')
+        self.assertNotIn('redaction', read_topic(target))
 
     def route_reply(self, root):
         return self.app.topics.route(self.ctx, {'chat_id': 'chat', 'sender_id': 'owner', 'message_id': root + '-reply',
@@ -136,35 +157,31 @@ class ForkTests(UnifiedCase):
         ctx, history = app.forks.fork_start(self.source, ['own'])
         self.assertEqual((ctx.options.get('fork_session'), history), (None, ['own']))
 
-    def test_fork_start_stops_after_settled_or_switched_and_blocks_unsafe_origin(self):
-        from covey.core.session_guard import block_policy_session
-
+    def test_a_fork_with_its_own_conversation_does_not_fork_the_source_again(self):
+        # T750: its first turn ran, then 换配置 left it without a session on the new Harness; that run goes on from the
+        # fork's own record (and the switch handoff), not from the source's session or record.
         self.fork()
         app, target = self.route_reply('om_forwarded')
-        # Blocked source session falls back to source history instead of native forking.
-        block_policy_session(self.source, 'codex', self.session, 'ev-policy-1')
+        self.assertEqual(read_topic(target)['forked_from']['harness_id'], 'codex')
+        own = [{'role': 'user', 'content': 'own question'}, {'role': 'assistant', 'content': 'own answer'}]
+        ctx, history = app.forks.fork_start(target, own)
+        self.assertEqual((ctx.options.get('fork_session'), history), (None, own))
+
+    def test_the_source_session_is_forked_only_on_its_own_harness(self):
+        # A fork of a topic that was on another Harness (Antigravity then): its session id means nothing here.
+        self.fork()
+        app, target = self.route_reply('om_forwarded')
+        data = read_topic(target)
+        data['forked_from']['harness_id'] = 'agy'
+        write_topic(target, data)
         ctx, history = app.forks.fork_start(target, [])
         self.assertNotIn('fork_session', ctx.options)
         self.assertEqual([row['content'] for row in history][-2:], ['remember the codeword', 'OK'])
-
-        # Switching binding_revision on a fresh fork disables fork_start (no cross-harness session bleed).
-        own_hist = [{'role': 'user', 'content': 'topic B turn 2'}, {'role': 'assistant', 'content': 'topic B reply 2'}]
-        data = read_topic(target)
-        data['binding_revision'] = 2
+        # A fork recorded before harness_id: as before, forked on the Harness it was bound to.
+        del data['forked_from']['harness_id']
         write_topic(target, data)
-        ctx2, history2 = app.forks.fork_start(target, own_hist)
-        self.assertNotIn('fork_session', ctx2.options)
-        self.assertEqual(history2, own_hist)
-
-        # Reset binding_revision=1 and verify that once the forked topic finished a turn of its own,
-        # clearing session_id later must never re-fork source or overwrite its history.
-        data['binding_revision'] = 1
-        write_topic(target, data)
-        upsert_job_record(target.state_dir, 'b-done-1', job_id=20, status='done', chat_id='chat',
-                          backend='codex', topic_id=target.topic_id, user_text='topic B turn 1')
-        ctx, history = app.forks.fork_start(target, own_hist)
-        self.assertNotIn('fork_session', ctx.options)
-        self.assertEqual(history, own_hist)
+        ctx, history = app.forks.fork_start(target, [])
+        self.assertEqual(ctx.options.get('fork_session'), self.session)
 
     def test_a_reply_in_the_new_topic_runs_without_a_launch_card(self):
         self.fork()
@@ -246,11 +263,12 @@ class ForkTests(UnifiedCase):
 
 
 class CompactionTests(UnifiedCase):
-    """The butler's compaction request (app/compaction.py): the next resumed turn takes it."""
+    """The butler's compaction request (app/butler/compaction.py): the next resumed turn takes it."""
 
     def setUp(self):
         super().setUp()
-        self.receive('src', 'first question')
+        with mock.patch('covey.app.submission.start_at_once', return_value=False):
+            self.receive('src', 'first question')
         _, source = self.route('src')
         data = read_topic(source)
         data.update(harness_id='claude', model='claude-model', effort='high', model_settings_snapshot=True,

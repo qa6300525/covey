@@ -1,5 +1,5 @@
 """What a task's commands leave running once its Harness has closed: found by the run directory in their
-environment (core/task_processes.py), the search tools ended and the rest named on the card (app/leftovers.py)."""
+environment (core/task_processes.py), the search tools ended and the rest named on the card (app/turns/leftovers.py)."""
 from __future__ import annotations
 
 import os
@@ -19,8 +19,9 @@ from support.fake_backends import FakeBackend
 from support.processes import leftover_check
 from support.world import build_claude_app
 
-from covey.app.leftovers import leftover_note, stop_task_leftovers
+from covey.app.turns.leftovers import BG_HINT, leftover_note, stop_task_leftovers
 from covey.cards.trace_view import BRIDGE_NOTE
+from covey.core import bg, procfs
 from covey.core.jobs import BridgeReplyJob
 from covey.core.task_processes import (TASK_DIR_ENV, Leftover, find_leftovers, is_search, short_command,
                                                 stop_leftovers)
@@ -129,6 +130,57 @@ class FindTests(LeftoverCase):
         self.assertFalse(alive(stubborn))
         self.assertLess(time.monotonic() - started, 3)
 
+    def test_registered_bg_session_is_skipped_including_its_search_tools(self):
+        root = self.runner([SLEEP, "60"])
+        wrapper = subprocess.Popen(
+            ["bash", "-c", f"{SLEEP} 65 & wait"],
+            env=self.env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.children.append(wrapper)
+        self.pids.append(wrapper.pid)
+        child_pid = 0
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            out = subprocess.run(["pgrep", "-P", str(wrapper.pid)], capture_output=True, text=True).stdout.strip()
+            if out:
+                child_pid = int(out.splitlines()[0])
+                self.pids.append(child_pid)
+                break
+            time.sleep(0.02)
+        self.assertGreater(child_pid, 0)
+        info = procfs.stat(wrapper.pid)
+        self.assertIsNotNone(info)
+        item = bg.BgCommand(
+            id="bg-112233",
+            kind=bg.KIND_MANAGED,
+            label="scan",
+            command=(SLEEP, "65"),
+            command_text=f"{SLEEP} 65",
+            cwd=str(self.run_dir),
+            log_path=str(bg.run_bg_dir(self.run_dir, "bg-112233") / bg.DEFAULT_LOG),
+            task_dir=str(self.run_dir),
+            pid=wrapper.pid,
+            start_ticks=str(info.start_ticks),
+            boot_id=procfs.boot_id(),
+            pgid=child_pid,
+            started_at=time.time(),
+        )
+        bg.write_bg_meta(bg.run_bg_dir(self.run_dir, item.id), item)
+        rogue = self.orphan([SLEEP, "66"], self.env())
+
+        sessions = bg.managed_sessions(bg.active_turn_commands(self.run_dir))
+        stopped, running = stop_leftovers(self.run_dir, root=root, search=frozenset({"sleep"}), skip_sessions=sessions)
+
+        self.assertEqual([(entry.pid, entry.outcome) for entry in stopped], [(rogue, "stopped")])
+        self.assertEqual(running, [])
+        self.assertFalse(alive(rogue))
+        self.assertTrue(alive(wrapper.pid))
+        self.assertTrue(alive(child_pid))
+
 
 class ClassifyTests(unittest.TestCase):
     def test_a_find_is_a_search_only_while_it_acts_on_nothing(self):
@@ -160,11 +212,16 @@ class NoteTests(LeftoverCase):
         self.assertEqual(note.splitlines(), [
             "机器人 00:12 结束了本轮命令留下的 2 个搜索进程：rg（PID 11，3.0 GiB）rg --files state；"
             "grep（PID 12，0.0 GiB）grep -r x .。其中 1 个还没退出，可能卡在 NAS 读写上。",
-            "本轮命令留下的 1 个进程仍在运行，没有处理：python3（PID 21，0.0 GiB）python3 train.py。"])
+            f"本轮命令留下的 1 个进程仍在运行，没有处理：python3（PID 21，0.0 GiB）python3 train.py。{BG_HINT}"])
         many = [self.item(30 + n, "sleep", "sleep 9", search=False, outcome="") for n in range(7)]
         self.assertEqual(leftover_note([], many, "00:13"),
                          "机器人 00:13 检查：本轮命令留下的 7 个进程仍在运行，没有处理："
-                         + "；".join(f"sleep（PID {30 + n}，0.0 GiB）sleep 9" for n in range(5)) + "；等共 7 个。")
+                         + "；".join(f"sleep（PID {30 + n}，0.0 GiB）sleep 9" for n in range(5))
+                         + f"；等共 7 个。{BG_HINT}")
+        self.assertEqual(leftover_note([], [], "00:14", bg_running=2),
+                         "机器人 00:14 检查：本轮起了 2 条长命令在跑，结束时会叫醒这个话题。")
+        combined = leftover_note(stopped, running, "00:12", bg_running=1).splitlines()
+        self.assertEqual(combined[-1], "本轮起了 1 条长命令在跑，结束时会叫醒这个话题。")
 
     def test_a_runner_ends_its_turns_leftover_search_and_notes_it_on_the_card(self):
         with exec_tempdir() as bin_dir:
@@ -192,6 +249,83 @@ class NoteTests(LeftoverCase):
         self.assertEqual(data["title"], BRIDGE_NOTE)
         self.assertIn(f"结束了本轮命令留下的 1 个搜索进程：rg（PID {search}，", data["text"])
         self.assertEqual(log, [f"task leftovers job=#7 stopped=1 pending=0 running=0 pids={search}"])
+
+    def test_a_runner_notes_active_bg_commands_without_killing_their_session(self):
+        wrapper = subprocess.Popen(
+            ["bash", "-c", f"{SLEEP} 65 & wait"],
+            env=self.env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.children.append(wrapper)
+        self.pids.append(wrapper.pid)
+        info = procfs.stat(wrapper.pid)
+        self.assertIsNotNone(info)
+        item = bg.BgCommand(
+            id="bg-445566",
+            kind=bg.KIND_MANAGED,
+            label="eval",
+            command=(SLEEP, "65"),
+            command_text=f"{SLEEP} 65",
+            cwd=str(self.run_dir),
+            log_path=str(bg.run_bg_dir(self.run_dir, "bg-445566") / bg.DEFAULT_LOG),
+            task_dir=str(self.run_dir),
+            pid=wrapper.pid,
+            start_ticks=str(info.start_ticks),
+            boot_id=procfs.boot_id(),
+            pgid=wrapper.pid + 1,
+            started_at=time.time(),
+        )
+        bg.write_bg_meta(bg.run_bg_dir(self.run_dir, item.id), item)
+        events, log = [], []
+        interaction = SimpleNamespace(structured_harness_event=lambda *args, **kwargs: events.append((args, kwargs)))
+        runtime = SimpleNamespace(log=log.append)
+        job = SimpleNamespace(job_id=9, tool_trace=object())
+
+        with mock.patch.dict(os.environ, {TASK_DIR_ENV: str(self.run_dir)}):
+            stop_task_leftovers(runtime, interaction, "ctx", job)
+
+        self.assertTrue(alive(wrapper.pid))
+        self.assertEqual(len(events), 1, log)
+        self.assertIn("本轮起了 1 条长命令在跑，结束时会叫醒这个话题。", events[0][0][3]["text"])
+        self.assertIn("bg=1", log[0])
+
+    def test_a_runner_skips_registered_watch_process_in_leftovers(self):
+        watched = self.orphan([SLEEP, "65"], self.env())
+        info = procfs.stat(watched)
+        self.assertIsNotNone(info)
+        item = bg.BgCommand(
+            id="bg-556677",
+            kind=bg.KIND_WATCH,
+            label="ext-train",
+            command=(SLEEP, "65"),
+            command_text=f"{SLEEP} 65",
+            cwd=str(self.run_dir),
+            log_path="",
+            task_dir=str(self.run_dir),
+            pid=watched,
+            start_ticks=str(info.start_ticks),
+            boot_id=procfs.boot_id(),
+            pgid=0,
+            started_at=time.time(),
+        )
+        bg.write_bg_meta(bg.run_bg_dir(self.run_dir, item.id), item)
+        events, log = [], []
+        interaction = SimpleNamespace(structured_harness_event=lambda *args, **kwargs: events.append((args, kwargs)))
+        runtime = SimpleNamespace(log=log.append)
+        job = SimpleNamespace(job_id=10, tool_trace=object())
+
+        with mock.patch.dict(os.environ, {TASK_DIR_ENV: str(self.run_dir)}):
+            stop_task_leftovers(runtime, interaction, "ctx", job)
+
+        self.assertTrue(alive(watched))
+        self.assertEqual(len(events), 1, log)
+        text = events[0][0][3]["text"]
+        self.assertNotIn("留下的", text)
+        self.assertIn("本轮起了 1 条长命令在跑，结束时会叫醒这个话题。", text)
+        self.assertIn("running=0 bg=1", log[0])
 
 
 class TurnTests(LeftoverCase):

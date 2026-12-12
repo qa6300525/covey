@@ -1,4 +1,4 @@
-"""多路并行 at run time (app/butler_tracks.py, docs/butler.md 同时做几件事): a message of the owner's while the butler's
+"""多路并行 at run time (app/butler/butler_tracks.py, docs/butler.md 同时做几件事): a message of the owner's while the butler's
 family has live tasks is placed by the router (stop, merge, a track of its own), a track's turn forks the butler's
 session and forgets it at its end, and with the switch off none of it happens. A fake backend: the tasks are registry
 jobs with a fake control, the small model a stub."""
@@ -8,6 +8,7 @@ import dataclasses
 import json
 import os
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,9 +17,9 @@ from unittest import mock
 from support.butler import switch_on
 from support.records import write_topic
 from support.world import UnifiedCase
-from covey.app import butler as session
-from covey.app import butler_tracks as runtime_tracks
-from covey.app import track_judge
+from covey.app.butler import butler as session
+from covey.app.butler import butler_tracks as runtime_tracks
+from covey.app.butler import track_judge
 from covey.core import butler, butler_tracks
 from covey.core.jobs import upsert_job_record
 from covey.core.locks import LOCK
@@ -32,6 +33,7 @@ BUTLER = butler.butler_topic_id(CHAT)
 SLOT1 = butler_tracks.track_topic_id(CHAT, 1)
 SLOT2 = butler_tracks.track_topic_id(CHAT, 2)
 LONG = "帮我查一下上周所有失败任务的原因，并且整理成一份报告"
+KEPT = "00000000-0000-4000-8000-0000000000aa"
 
 
 class Control:
@@ -74,9 +76,6 @@ class TracksCase(UnifiedCase):
         judge = mock.patch.object(track_judge, "judge", side_effect=self.judged)
         self.judge = judge.start()
         self.addCleanup(judge.stop)
-        warm = mock.patch.object(track_judge, "warm", return_value=False)  # No Claude Code is started by a test.
-        self.warm = warm.start()
-        self.addCleanup(warm.stop)
         self.main = self.app.butler
 
     def judged(self, message, **kwargs):
@@ -112,6 +111,31 @@ class TracksCase(UnifiedCase):
 
 
 class RouteTest(TracksCase):
+    def test_a_held_forward_on_a_track_is_bound_even_when_its_routing_raises(self):
+        # Review (12-12): ``Tracks.start`` bound the held job to its pending entry only when ``handle_event`` returned.
+        # A raise after the job was queued left the entry without it, so a /p then took the message for a lead while
+        # the job, never cancelled, ran on the butler too.
+        from covey.core import track_route
+
+        self.send("om_1", LONG)
+        first = self.run_job("om_1")
+        first.timings["received"] = time.time() - (track_route.FORWARD_MERGE_SECONDS + 15)  # Not its 补充.
+        real = self.claude.handle_event
+
+        def queued_then_raised(*args, **kwargs):
+            real(*args, **kwargs)
+            raise OSError("disk")
+
+        with mock.patch.object(self.claude, "handle_event", side_effect=queued_then_raised), \
+                self.assertRaises(OSError):
+            self.send("om_mf", "{}", message_type="merge_forward")
+        job = self.job_of("om_mf")
+        self.assertIsNotNone(job)
+        self.assertNotEqual(self.slot_of("om_mf"), 0)  # A track of its own (Tracks.start), not the main task's 补充.
+        self.assertIsNotNone(self.main.claim_pending_bare(CHAT))
+        self.assertTrue(job.cancelled_before_start)
+        self.assertIsNone(self.job_of("om_mf"))
+
     def test_two_independent_questions_run_on_two_tracks(self):
         self.send("om_1", LONG)
         self.run_job("om_1")
@@ -131,16 +155,14 @@ class RouteTest(TracksCase):
         self.assertEqual(self.slot_of("om_1"), 0)
         self.judge.assert_not_called()
 
-    def test_a_message_keeps_a_standby_ready_and_the_judge_starts_the_next_one(self):
-        order = mock.Mock()
-        order.attach_mock(self.warm, "warm")
-        order.attach_mock(self.judge, "judge")
-        self.send("om_1", LONG)  # Nothing live yet, but this task is what the next message is told from.
-        self.assertEqual([call[0] for call in order.mock_calls], ["warm"])
+    def test_a_message_keeps_nothing_ready_and_the_judge_is_asked_once(self):
+        # T898: no Claude Code is kept waiting between messages (the standby primed one with a real call each message).
+        self.send("om_1", LONG)
+        self.judge.assert_not_called()
         self.run_job("om_1")
         self.send("om_2", "明天北京天气怎么样，要不要带伞呢")
-        self.assertEqual([call[0] for call in order.mock_calls], ["warm", "warm", "judge", "warm"])
-        self.assertIs(self.warm.call_args.args[0], self.claude.harness.backend)
+        self.assertEqual(self.judge.call_count, 1)
+        self.assertIs(self.judge.call_args.kwargs["backend"], self.claude.harness.backend)
 
     def test_a_reply_to_the_leads_message_goes_to_the_lead_while_a_track_runs(self):
         # 2026-11-19 (T531): the lead is of the family (core/butler.py is_lead), so a reply to its answer stayed the
@@ -191,7 +213,7 @@ class RouteTest(TracksCase):
         self.assertFalse(self.job_of("om_2").cancel_event.is_set())
 
     def test_a_stop_word_reaches_the_runner_of_a_task_that_runs_in_one(self):
-        # The task runs in a process of its own (app/detached.py): a stop only set in the Bridge's copy of the job reached
+        # The task runs in a process of its own (app/turns/detached.py): a stop only set in the Bridge's copy of the job reached
         # nobody, and both tasks ran on and sent their answers (2026-11-15). The stop word is the card's 停止 click,
         # forwarded to the runner like the button's, with how many other tracks go on.
         self.send("om_1", LONG)
@@ -223,14 +245,52 @@ class RouteTest(TracksCase):
         self.assertFalse(self.job_of("om_2").cancel_event.is_set())
         self.assertIn("还有 1 件事在做。", " ".join(str(call.args[2]) for call in reply.call_args_list))
 
-    def test_the_answer_to_a_track_that_asks_joins_it(self):
+    def test_the_answer_to_a_track_that_asks_joins_it_only_quoting_it(self):
+        self.send("om_1", LONG)
+        control = Control(paused=True)
+        self.run_job("om_1", control)
+        # Quoting the track's card (rule 4): its answer, the usual continuation, queued behind.
+        self.send("om_2", "好的", parent_id="om_1")
+        self.judge.assert_not_called()
+        self.assertEqual(control.sent, [])  # A paused task takes no supplement.
+        self.assertEqual([job.message_id for job in self.app.runtime.jobs.topic_jobs(BUTLER, CHAT)], ["om_1", "om_2"])
+
+    def test_a_short_message_quoting_nothing_while_a_track_asks_is_a_track_of_its_own(self):
+        # WAVE12 C2, the 1eb6728490 swallow: rule 6 took any short unquoted message for the waiting track's answer.
         self.send("om_1", LONG)
         control = Control(paused=True)
         self.run_job("om_1", control)
         self.send("om_2", "好的")
         self.judge.assert_not_called()
-        self.assertEqual(control.sent, [])  # A paused task takes no supplement: the usual continuation, queued behind.
-        self.assertEqual([job.message_id for job in self.app.runtime.jobs.topic_jobs(BUTLER, CHAT)], ["om_1", "om_2"])
+        self.assertEqual(control.sent, [])
+        self.assertEqual(self.slot_of("om_2"), 1)
+        self.assertEqual([job.message_id for job in self.app.runtime.jobs.topic_jobs(BUTLER, CHAT)], ["om_1"])
+
+    def test_the_butlers_question_waiting_alone_is_answered_only_quoting_its_card(self):
+        # WAVE12 C2 / RT-7 ②, the 1eb6728490 swallow (2026-11-27): only the butler's own slot waited on its question card
+        # ("放到哪个话题区做？"), nothing else ran, and the owner's next request at the top level, quoting nothing, became
+        # its answer. Now that request is a track of its own and the question waits; quoting its card answers it.
+        upsert_job_record(self.state, "om_ask", job_id=31, message_id="om_ask", topic_id=BUTLER, chat_id=CHAT,
+                          status="waiting_user", user_text="HarnessBridge 整体重构")
+        token = "e" * 16
+        write_json(self.state / "questions" / f"{token}.json", {
+            "token": token, "job_id": 31, "job_key": "om_ask", "topic_id": BUTLER, "chat_id": CHAT, "status": "pending",
+            "blocking": True, "request_id": "checkpoint-om_ask", "created_at": 1, "at_top": True,
+            "question_message_id": "om_qcard",
+            "questions": [{"id": "where", "question": "HarnessBridge 整体重构放到哪个话题区做？", "options": [{"label": "新开"}]}]})
+        remember_topic_message(self.state, BUTLER, CHAT, "om_qcard")  # As the card's send records it (feishu/messenger.py).
+        with mock.patch.object(self.claude.questions, "submit_answer") as submit, \
+                mock.patch("covey.core.harness.backend_capabilities",
+                           return_value=SimpleNamespace(questions=True, steering=True, native_fork=False)):
+            self.send("om_new", "我看地域和严肃群里有不少人使用 herdr, orca 等方案，你帮我看看还有没有其他方案")
+            submit.assert_not_called()
+            self.assertEqual(self.slot_of("om_new"), 1)
+            self.assertEqual(json.loads((self.state / "questions" / f"{token}.json").read_text())["status"], "pending")
+            self.send("om_short", "新开")  # Short, an option's words, quoting nothing: still no answer (rule 6 retired).
+            submit.assert_not_called()
+            self.send("om_answer", "新开", parent_id="om_qcard")
+        self.assertEqual(submit.call_args.args[2], token)
+        self.assertEqual(submit.call_args.kwargs["by"].message_id, "om_answer")
 
     def test_the_judge_runs_claude_code_with_its_own_context_not_the_default_harness(self):
         # Deploy check 2026-11-16: with Codex the default Harness the event's context made the judge run `codex -p`.
@@ -242,7 +302,6 @@ class RouteTest(TracksCase):
         self.send("om_2", "明天北京天气怎么样，要不要带伞呢")
         self.assertTrue(self.judge.called)
         self.assertEqual(list(self.judge.call_args.kwargs["ctx"].backend_cmd), own)
-        self.assertTrue(all(list(call.args[1].backend_cmd) == own for call in self.warm.call_args_list))
 
     def test_a_judge_merge_is_a_supplement_to_that_track(self):
         self.send("om_1", LONG)
@@ -292,6 +351,52 @@ class RouteTest(TracksCase):
         self.assertIn("帮我看看这张卡里写了什么", job.prompt_text)
         self.assertEqual(job.start_held_until, 0)
 
+    def test_bare_forward_during_paused_task_opens_buffered_slot_and_takes_follow_up(self):
+        self.send("om_1", LONG)
+        first = self.run_job("om_1", Control(paused=True))
+        self.send("om_2", "{}", message_type="interactive")
+        second = self.job_of("om_2")
+        self.assertIsNotNone(second)
+        self.assertEqual(self.slot_of("om_2"), 1)
+        self.assertGreater(second.start_held_until, 0)  # Slot >= 1 buffers bare forwards for follow-up words.
+        self.assertEqual(first.backend_control.sent, [])  # Paused task was NOT hijacked.
+        self.send("om_3", "帮我看看上面这条转发的需求怎么处理合适", message_type="text")
+        self.judge.assert_not_called()
+        self.assertIsNone(self.job_of("om_3"))
+        self.assertIn("帮我看看上面这条转发的需求怎么处理合适", second.prompt_text)
+        self.assertEqual(second.start_held_until, 0)
+
+    def test_bare_merge_fallback_to_busy_slot_does_not_hold_queued_job(self):
+        from covey.core.steer import SteerRefused
+        self.send("om_1", LONG)
+        self.run_job("om_1", Control(error=SteerRefused("backend refused")))
+        with mock.patch.object(self.app.butler.tracks, "pick_slot", return_value=(0, False)):
+            self.send("om_2", "{}", message_type="interactive")
+        queued = self.job_of("om_2")
+        self.assertIsNotNone(queued)
+        self.assertEqual(queued.start_held_until, 0)
+
+    def test_stale_running_task_is_not_hijacked_by_merge_forward_or_late_image(self):
+        from covey.core import track_route
+
+        self.send("om_1", LONG)
+        first = self.run_job("om_1")
+        # 45 s old: past FORWARD_MERGE_SECONDS (30 s), still within BARE_MERGE_SECONDS (60 s).
+        first.timings["received"] = time.time() - (track_route.FORWARD_MERGE_SECONDS + 15)
+        self.send("om_mf", "{}", message_type="merge_forward")
+        self.assertEqual(self.slot_of("om_mf"), 1)
+        self.assertEqual(first.backend_control.sent, [])
+
+        # Reset: an ordinary image at 45 s still merges, while at 90 s (> BARE_MERGE_SECONDS) it opens a new track.
+        self.app.runtime.jobs.unregister(self.job_of("om_mf"))
+        self.send("om_img_recent", "{}", message_type="image")
+        self.assertEqual([mid for _, mid in first.backend_control.sent], ["om_img_recent"])
+
+        first.timings["received"] = time.time() - (track_route.BARE_MERGE_SECONDS + 30)
+        self.app.butler.tracks.last_owner.pop(first.job_id, None)
+        self.send("om_img_late", "{}", message_type="image")
+        self.assertEqual(self.slot_of("om_img_late"), 1)
+
     def test_the_router_runs_the_judge_only_when_it_cannot_tell(self):
         self.send("om_1", LONG)
         self.run_job("om_1")
@@ -303,7 +408,7 @@ class RouteTest(TracksCase):
 
 class StopButtonTest(TracksCase):
     """The buttons stop a task as the stop word does, and say how many other tracks go on (the same count,
-    app/butler_tracks.py ``others_going``): the task card's 停止 and the 派发卡's ⏹ 停止."""
+    app/butler/butler_tracks.py ``others_going``): the task card's 停止 and the 派发卡's ⏹ 停止."""
     OTHER_TOPIC = "a" * 32  # A topic of its own, as the topic a 派发卡 hands a task to.
 
     def two_tracks(self):
@@ -356,7 +461,7 @@ class StopButtonTest(TracksCase):
         self.assertNotIn("还有", self.said(reply))
 
     def stopped_text(self, job):
-        from covey.app import worker
+        from covey.app.turns import worker
         from covey.core.harness import JobCancelled
         return worker._turn_from_exception(JobCancelled("stopped"), job, True)["final_text"]
 
@@ -386,7 +491,7 @@ class StopButtonTest(TracksCase):
 
     def test_the_forwarded_click_carries_the_count(self):
         job = self.two_tracks()
-        with mock.patch("covey.app.card_routing.runner_ipc.forward_card_action", return_value=True) as forward:
+        with mock.patch("covey.app.clicks.card_routing.runner_ipc.forward_card_action", return_value=True) as forward:
             self.app.handle_card_action_event(self.task_click(job), self.ctx)
         action = forward.call_args.args[2]["action_value"]
         self.assertEqual((action["others"], action["job_id"]), ("1", str(job.job_id)))
@@ -394,7 +499,7 @@ class StopButtonTest(TracksCase):
     def test_the_forwarded_click_of_a_lone_track_carries_no_count(self):
         self.send("om_1", LONG)
         job = self.run_job("om_1")
-        with mock.patch("covey.app.card_routing.runner_ipc.forward_card_action", return_value=True) as forward:
+        with mock.patch("covey.app.clicks.card_routing.runner_ipc.forward_card_action", return_value=True) as forward:
             self.app.handle_card_action_event(self.task_click(job), self.ctx)
         self.assertNotIn("others", forward.call_args.args[2]["action_value"])
 
@@ -422,7 +527,7 @@ class StopButtonTest(TracksCase):
     def test_the_forwarded_dispatch_click_carries_the_count(self):
         self.two_tracks()
         job = self.dispatched_job()
-        with mock.patch("covey.app.card_routing.runner_ipc.forward_card_action", return_value=True) as forward:
+        with mock.patch("covey.app.clicks.card_routing.runner_ipc.forward_card_action", return_value=True) as forward:
             self.app.handle_card_action_event(self.dispatch_click(job.job_id), self.ctx)
         self.assertEqual(forward.call_args.args[2]["action_value"]["others"], "2")
         self.assertEqual(forward.call_args.args[2]["action_value"]["job_id"], str(job.job_id))
@@ -443,14 +548,16 @@ class StopButtonTest(TracksCase):
 
 class CapacityTest(TracksCase):
     def test_at_the_limit_a_new_request_queues_behind_the_least_busy_track(self):
-        with mock.patch.dict(os.environ, {butler_tracks.MAX_ENV: "2"}):
+        with mock.patch.object(butler_tracks, "limit", return_value=2):
             self.send("om_1", LONG)
             self.run_job("om_1")
             self.send("om_2", "明天北京天气怎么样，要不要带伞呢")
             self.run_job("om_2")
             with mock.patch.object(self.main.tracks, "noted") as noted:
                 self.send("om_3", "再来一个问题，帮我看一下日志里的报错")
-            noted.assert_any_call("queued", CHAT, "om_3", ctx=mock.ANY, app=mock.ANY)
+            noted.assert_any_call("queued", CHAT, "om_3", ctx=mock.ANY, app=mock.ANY, behind=mock.ANY)
+            behind = [c for c in noted.call_args_list if c.args[2:3] == ("om_3",)][0].kwargs["behind"]
+            self.assertEqual(behind[0], self.job_of("om_1").job_id)  # The task on the track it queues behind (U28).
             self.assertEqual(self.slot_of("om_3"), 0)  # One each: the lowest slot.
             self.send("om_4", "又一个新的问题，现在磁盘还剩多少空间呢")
             self.assertEqual(self.slot_of("om_4"), 1)  # Slot 0 has two now.
@@ -479,7 +586,7 @@ class CapacityTest(TracksCase):
 
 
 class OffTest(TracksCase):
-    tracks = ""
+    tracks = "0"
 
     def test_with_the_switch_off_the_router_is_never_asked(self):
         self.send("om_1", LONG)
@@ -487,7 +594,6 @@ class OffTest(TracksCase):
         with mock.patch.object(self.main.tracks, "handle") as handle:
             self.send("om_2", "补充一点", parent_id="om_1")
         handle.assert_not_called()
-        self.warm.assert_not_called()  # No standby Claude Code without the switch.
         self.assertEqual([job.message_id for job in self.app.runtime.jobs.topic_jobs(BUTLER, CHAT)], ["om_1", "om_2"])
 
     def test_the_mode_pure_topics_turns_it_off_too(self):
@@ -515,7 +621,7 @@ class OffTest(TracksCase):
 
 
 class TurnTest(TracksCase):
-    """A track's turn (butler.butler_turn, app/butler_tracks.py fork_options)."""
+    """A track's turn (butler.butler_turn, app/butler/butler_tracks.py fork_options)."""
 
     SESSION = "11111111-1111-4111-8111-111111111111"
 
@@ -524,9 +630,10 @@ class TurnTest(TracksCase):
         self.sessions = self.state / "claude-sessions"
 
     def harness(self, *, keep="K1", native_fork=True, rewind=True):
-        backend = SimpleNamespace(rewind_point=mock.Mock(return_value={"keep": keep}))
+        # rewind here stands for the fork at a point (core/gates.py FORK_AT, Claude Code's rewind_point).
+        caps = SimpleNamespace(native_fork=native_fork, rewind=rewind, provides=frozenset({"fork_at"} if rewind else ()))
+        backend = SimpleNamespace(rewind_point=mock.Mock(return_value={"keep": keep}), capabilities=lambda ctx: caps)
         harness = SimpleNamespace(backend=backend, spec=self.claude.harness.spec)
-        caps = SimpleNamespace(native_fork=native_fork, rewind=rewind)
         patch = mock.patch.object(runtime_tracks, "backend_capabilities", return_value=caps)
         patch.start()
         self.addCleanup(patch.stop)
@@ -620,9 +727,9 @@ class TurnTest(TracksCase):
         self.assertEqual(path.read_text(), before)
 
     def test_a_forked_track_gets_the_reminders_not_the_first_turns_rules(self):
-        """app/runs.py _prompt: the fork has its source's conversation (and the rules in it), so the message is a resumed
+        """app/turns/runs.py _prompt: the fork has its source's conversation (and the rules in it), so the message is a resumed
         session's, not a new one's with the whole rules in front."""
-        from covey.app.runs import _Live
+        from covey.app.turns.runs import _Live
         from covey.core.jobs import context_for_job
         self.send("om_1", LONG)
         self.run_job("om_1")
@@ -634,8 +741,14 @@ class TurnTest(TracksCase):
         for options, fresh in ((forked, False), (None, True)):
             with mock.patch.object(runtime_tracks, "fork_options", return_value=options):
                 prompt, rules, system, _ = self.claude.runs._prompt(_Live(ctx), job, None)
-            self.assertEqual(rules in prompt, fresh, options)
+            self.assertTrue(system)  # The rules at the system level (app/memory/rules_sent.py): never in front of the message.
+            self.assertNotIn(rules, prompt)
             self.assertIn("同时在做的几件事之一" if options else "最近的对话：", prompt)
+        with mock.patch("covey.app.memory.rules_sent.enabled", return_value=False):
+            for options, fresh in ((forked, False), (None, True)):
+                with mock.patch.object(runtime_tracks, "fork_options", return_value=options):
+                    prompt, rules, system, _ = self.claude.runs._prompt(_Live(ctx), job, None)
+                self.assertEqual(rules in prompt, fresh, options)
 
     def test_a_track_on_its_own_session_resumes_it_and_forks_nothing(self):
         self.root_session()
@@ -679,19 +792,19 @@ class ReleaseTest(TracksCase):
         self.assertTrue(root.read_text().strip())
 
     def test_the_worker_keeps_the_session_of_a_turn_that_asks(self):
-        from covey.app import worker
+        from covey.app.turns import worker
         self.assertIn("release_pointer", Path(worker.__file__).read_text())
         track = self.pointer(SLOT1)
         track.write_text("00000000-0000-4000-8000-000000000005")
         job = SimpleNamespace(topic_id=SLOT1, chat_id=CHAT, job_id=2, message_id="om_x", kind="chat", cancelled_before_start=False,
                               execution_lock=threading.Lock(), execution_started=False)
-        turn = SimpleNamespace(status="waiting_user")
+        turn = SimpleNamespace(status="waiting_user", final_text="")
         calls = []
         with mock.patch.object(worker, "context_for_job", side_effect=lambda ctx, job: ctx), \
                 mock.patch.object(worker, "_start_turn", return_value=(0, None)), \
                 mock.patch.object(worker, "_run_turn", return_value=(turn, None)), \
                 mock.patch.object(worker, "_deliver_turn"), \
-                mock.patch.object(worker.butler_tracks, "release_pointer", side_effect=lambda *a: calls.append(a)):
+                mock.patch.object(worker.butler_tracks, "release_pointer", side_effect=lambda *a, **k: calls.append((a, k))):
             harness = SimpleNamespace(backend=None, spec=self.claude.harness.spec)
             worker.process_bridge_reply_job(job, self.ctx, harness=harness, runtime=self.app.runtime, messenger=None,
                                             cards=None, sessions=None, runs=None, artifacts=None, questions=None,
@@ -702,6 +815,110 @@ class ReleaseTest(TracksCase):
                                             cards=None, sessions=None, runs=None, artifacts=None, questions=None,
                                             steering=None, record_job_state=mock.Mock())
             self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][1], {"status": "done"})  # A turn that ended well keeps its session a while.
+
+    def test_a_turn_that_ended_well_keeps_its_session_a_while_any_other_forgets_it(self):
+        track = self.pointer(SLOT1)
+        track.write_text(KEPT)
+        ctx, job = SimpleNamespace(state_dir=self.state), SimpleNamespace(topic_id=SLOT1, chat_id=CHAT, job_id=4)
+        runtime = SimpleNamespace(session_lock=threading.RLock(), log=mock.Mock())
+        runtime_tracks.release_pointer(ctx, job, self.claude.harness, runtime, status="done", now=1000.0)
+        self.assertEqual(track.read_text().strip(), KEPT)
+        self.assertEqual(runtime_tracks.held_since(self.claude.harness, self.state, SLOT1, 1060.0), 1000.0)
+        self.assertIsNone(runtime_tracks.held_since(self.claude.harness, self.state, SLOT1,
+                                                    1000.0 + runtime_tracks.KEEP_SECONDS + 1))
+        for status in ("failed", "cancelled", "interrupted"):
+            track.write_text(KEPT)
+            runtime_tracks.release_pointer(ctx, job, self.claude.harness, runtime, status=status, now=1000.0)
+            self.assertFalse(track.exists() and track.read_text().strip())
+            self.assertFalse(runtime_tracks.held_path(self.state, SLOT1).exists())
+
+    def test_a_kept_session_goes_on_within_the_while_and_is_forgotten_past_it(self):
+        sessions = SimpleNamespace(clear_session=mock.Mock(return_value=True), capture_session=mock.Mock(return_value=(5, None)))
+        runtime = SimpleNamespace(session_lock=threading.RLock(), log=mock.Mock())
+        ctx, job = SimpleNamespace(state_dir=self.state), SimpleNamespace(topic_id=SLOT1, chat_id=CHAT, job_id=4)
+        mark = runtime_tracks.held_path(self.state, SLOT1)
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        write_json(mark, {"ended_at": 1000.0, "job_id": "3"})
+        self.assertEqual(runtime_tracks.settle_session(ctx, job, sessions, runtime, 2, KEPT, now=1060.0), (2, KEPT))
+        self.assertFalse(mark.exists())  # This turn's end writes it again.
+        sessions.clear_session.assert_not_called()
+        write_json(mark, {"ended_at": 1000.0, "job_id": "3"})
+        past = 1000.0 + runtime_tracks.KEEP_SECONDS + 1
+        self.assertEqual(runtime_tracks.settle_session(ctx, job, sessions, runtime, 2, KEPT, now=past), (5, None))
+        sessions.clear_session.assert_called_once_with(ctx, 2, KEPT)
+        self.assertFalse(mark.exists())
+        # No mark: a session kept for the owner's answer goes on; the butler's own topic is never touched.
+        self.assertEqual(runtime_tracks.settle_session(ctx, job, sessions, runtime, 2, KEPT, now=past), (2, KEPT))
+        root = runtime_tracks.held_path(self.state, BUTLER)
+        root.parent.mkdir(parents=True, exist_ok=True)
+        write_json(root, {"ended_at": 0.0})
+        own = SimpleNamespace(topic_id=BUTLER, chat_id=CHAT, job_id=5)
+        self.assertEqual(runtime_tracks.settle_session(ctx, own, sessions, runtime, 2, KEPT, now=past), (2, KEPT))
+        self.assertEqual(sessions.clear_session.call_count, 1)
+
+
+class KeptTest(TracksCase):
+    """A track's session kept a while after its turn ended well: a reply quoting its answer goes on in it, a new request
+    takes it only when no other track is free."""
+
+    def keep(self, slot, ago=10.0):
+        topic = butler_tracks.track_topic_id(CHAT, slot)
+        pointer = self.state / "topics" / topic / self.claude.harness.spec.session_filename
+        pointer.parent.mkdir(parents=True, exist_ok=True)
+        pointer.write_text(KEPT)
+        write_json(runtime_tracks.held_path(self.state, topic), {"ended_at": time.time() - ago, "job_id": "3"})
+        return pointer
+
+    def test_a_reply_quoting_a_kept_tracks_answer_goes_on_in_it(self):
+        pointer = self.keep(1)
+        remember_topic_message(self.state, SLOT1, CHAT, "om_answer")
+        self.send("om_1", LONG)
+        self.run_job("om_1")
+        self.send("om_2", "第二点展开说说", parent_id="om_answer")
+        self.assertEqual(self.slot_of("om_2"), 1)
+        self.assertEqual(pointer.read_text().strip(), KEPT)
+        self.judge.assert_not_called()
+
+    def test_past_the_while_the_reply_is_a_new_track_on_a_new_fork(self):
+        pointer = self.keep(1, ago=runtime_tracks.KEEP_SECONDS + 60)
+        remember_topic_message(self.state, SLOT1, CHAT, "om_answer")
+        self.send("om_1", LONG)
+        self.run_job("om_1")
+        self.send("om_2", "第二点展开说说", parent_id="om_answer")
+        self.assertEqual(self.slot_of("om_2"), 1)  # The lowest free track, as before: its old session is gone.
+        self.assertFalse(pointer.exists() and pointer.read_text().strip())
+
+    def test_a_new_request_leaves_a_kept_track_to_its_reply(self):
+        pointer = self.keep(1)
+        self.send("om_1", LONG)
+        self.run_job("om_1")
+        self.send("om_2", "明天北京天气怎么样，要不要带伞呢")
+        self.assertEqual(self.slot_of("om_2"), 2)
+        self.assertEqual(pointer.read_text().strip(), KEPT)
+
+    def test_with_only_kept_tracks_free_the_one_kept_longest_is_taken_and_forgets(self):
+        older, newer = self.keep(1, ago=600), self.keep(2, ago=30)
+        for slot, mid in ((3, "om_w3"), (4, "om_w4")):  # Waiting for answers: held, not under way.
+            upsert_job_record(self.state, mid, status="waiting_user", topic_id=butler_tracks.track_topic_id(CHAT, slot),
+                              chat_id=CHAT, job_id=20 + slot, user_text="old question")
+        self.send("om_1", LONG)
+        self.run_job("om_1")
+        self.send("om_2", "明天北京天气怎么样，要不要带伞呢")
+        self.assertEqual(self.slot_of("om_2"), 1)
+        self.assertFalse(older.exists() and older.read_text().strip())
+        self.assertEqual(newer.read_text().strip(), KEPT)
+
+    def test_a_reply_finds_its_kept_track_while_others_run(self):
+        self.keep(1)
+        remember_topic_message(self.state, SLOT1, CHAT, "om_answer")
+        self.send("om_1", LONG)
+        self.run_job("om_1")
+        self.send("om_t", "另一个独立的问题：磁盘还剩多少空间")
+        self.run_job("om_t")
+        self.assertEqual(self.slot_of("om_t"), 2)
+        self.send("om_2", "第二点展开说说", parent_id="om_answer")
+        self.assertEqual(self.slot_of("om_2"), 1)  # Track 1 is free: its kept session is the reply's.
 
 
 class StoppedReplyTest(TracksCase):
@@ -709,7 +926,7 @@ class StoppedReplyTest(TracksCase):
     (backends/claude/runtime.py ``keep_last_reply``); a task of another topic, or with the switch off, still sends it."""
 
     def settle(self, topic, *, by="card", tracks="1"):
-        from covey.app import turn_settle
+        from covey.app.turns import turn_settle
         from covey.core.result import ExecutionOutcome
         outcome = ExecutionOutcome("cancelled", "cancelled", True, True, True, False, "a" * 64)
         result = SimpleNamespace(text="Reply 1", session_id="sid", is_error=False, outcome=outcome,

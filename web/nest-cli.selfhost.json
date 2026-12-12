@@ -10,6 +10,7 @@
       "type": "swc",
       "options": {
         "filenames": ["server", "shared"],
+        "ignore": ["server/main.ts", "server/app.module.ts", "server/modules/view/**", "server/database/**"],
         "stripLeadingPaths": false
       }
     }

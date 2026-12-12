@@ -15,22 +15,20 @@ from covey.cards.trace_view import panel_metrics, process_title
 
 def panel_json(model):
     """The process panel of a TraceView.panel_model, split for live updates: the collapsible 执行过程
-    (``trace_details``) with the figures line (``trace_metrics``), a page notice and the records (``trace_body``)
-    inside, in a column of its own (``process_panel``)."""
+    (``trace_details``) with the figures line (``trace_metrics``) and the records (``trace_body``) inside, in a column
+    of its own (``process_panel``)."""
     panel = collapsible("process_panel", process_title(model), copy.deepcopy(model.elements), expanded=model.expanded,
                         boxed=True)
-    return _split(panel, panel_metrics(model), copy.deepcopy(model.notice), model.ended_empty)
+    return _split(panel, panel_metrics(model), model.ended_empty)
 
 
-def _split(result, figures, notice, ended_empty):
+def _split(result, figures, ended_empty):
     body = {"tag": "column_set", "element_id": "trace_body", "columns": [
         {"tag": "column", "width": "weighted", "weight": 1, "elements": result["elements"]}]}
     metrics = [{"tag": "markdown", "element_id": "trace_metrics", "text_size": "notation", "content": grey(figures)}
                ] if figures else []
     result["element_id"] = "trace_details"
-    # A page typed on an old card's page box that does not exist (app/interaction.py show_trace_page): its
-    # notice goes above the records.
-    result["elements"] = metrics + ([notice] if notice else []) + [body]
+    result["elements"] = metrics + [body]
     if ended_empty:
         # An ended turn with no records (TraceView.panel_model): nothing to unfold, its title and figures as a
         # line (CardKit takes the collapsible replaced by a markdown element of the same ID).

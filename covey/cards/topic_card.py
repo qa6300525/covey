@@ -1,4 +1,4 @@
-"""The topic card (话题卡): the root message of a topic the butler opens (app/butler_topics.py, docs/butler.md).
+"""The topic card (话题卡): the root message of a topic the butler opens (app/butler/butler_topics.py, docs/butler.md).
 Sent at the top of the owner's private chat, then replaced whole once with the topic's number. Compact, no
 buttons, in the menu panels' style: the title bar names the topic ("T41 · 标题"), one small grey line its
 configuration. Nothing else: the butler's reason and "进展看话题里的任务卡" said

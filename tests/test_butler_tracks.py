@@ -18,9 +18,9 @@ from support.butler import switch_on
 from support.records import state_dir, write_job
 from support.world import UnifiedCase
 from test_butler_tools import make_env, butler_job
-from covey.app import butler_tools, butler_topics
-from covey.app.butler_search import turns_of
-from covey.app.butler_tools import REFUSED, ButlerTools
+from covey.app.butler import butler_tools, butler_topics
+from covey.app.butler.butler_search import turns_of
+from covey.app.butler.butler_tools import REFUSED, ButlerTools
 from covey.app.runtime import JobRegistry, job_stage
 from covey.core import board_read, butler_requests, butler, butler_tracks
 from covey.core.butler import is_butler_root, is_butler_topic, butler_topic_id
@@ -30,11 +30,11 @@ from covey.core.topics import remember_topic_message
 
 CHAT = "oc_dm"
 OTHER_CHAT = "oc_other"
-CLEAN = {butler_tracks.ENV: "", "LARK_BRIDGE_MAIN_TRACKS": "", butler_tracks.MAX_ENV: "", "LARK_BRIDGE_MAIN_TRACKS_MAX": ""}
+CLEAN = {butler_tracks.ENV: "0", "LARK_BRIDGE_MAIN_TRACKS": "0"}
 
 
 class Env(unittest.TestCase):
-    """The tracks' two variables cleared, then set by ``tracks`` (switch) and ``more`` until the test ends."""
+    """The tracks' switch off (0) and its limit cleared, then set by ``tracks`` (switch) and ``more`` until the test ends."""
 
     def setUp(self):
         patch = mock.patch.dict(os.environ, CLEAN)
@@ -72,31 +72,30 @@ class SlotIdsTest(Env):
 
 
 class SwitchTest(Env):
-    def test_off_unless_exactly_1(self):
+    def test_off_at_0(self):
         self.assertFalse(butler_tracks.enabled())
-        for value in ("", "0", "true", "yes", " ", "2"):
+        for value in ("0", "off", "false", "no", " 0 "):
             with mock.patch.dict(os.environ, {butler_tracks.ENV: value}):
                 self.assertFalse(butler_tracks.enabled(), value)
-        for value in ("1", " 1 "):
+        for value in ("", "1", " 1 ", "true", "yes", " "):
             with mock.patch.dict(os.environ, {butler_tracks.ENV: value}):
                 self.assertTrue(butler_tracks.enabled(), value)
 
-    def test_the_old_spelling_works_and_the_new_one_wins(self):
-        with mock.patch.dict(os.environ, {"LARK_BRIDGE_MAIN_TRACKS": "1"}):
-            del os.environ[butler_tracks.ENV]  # The cleared new spelling would win; patch.dict puts it back afterwards.
+    def test_unset_is_on(self):
+        with mock.patch.dict(os.environ, CLEAN):
+            for name in (butler_tracks.ENV, "LARK_BRIDGE_MAIN_TRACKS"):
+                del os.environ[name]
             self.assertTrue(butler_tracks.enabled())
-        with mock.patch.dict(os.environ, {"LARK_BRIDGE_MAIN_TRACKS": "1", butler_tracks.ENV: "0"}):
-            self.assertFalse(butler_tracks.enabled())
 
-    def test_the_limit_is_3_unset_or_unreadable_and_held_to_2_to_4_otherwise(self):
+    def test_the_old_spelling_works_and_the_new_one_wins(self):
+        with mock.patch.dict(os.environ, {"LARK_BRIDGE_MAIN_TRACKS": "0"}):
+            del os.environ[butler_tracks.ENV]  # The new spelling would win; patch.dict puts it back afterwards.
+            self.assertFalse(butler_tracks.enabled())
+        with mock.patch.dict(os.environ, {"LARK_BRIDGE_MAIN_TRACKS": "0", butler_tracks.ENV: "1"}):
+            self.assertTrue(butler_tracks.enabled())
+
+    def test_the_limit_is_fixed_at_3(self):
         self.assertEqual(butler_tracks.limit(), 3)
-        for value, wanted in (("", 3), ("x", 3), ("2.5", 3), ("3", 3), ("2", 2), ("4", 4), ("1", 2), ("0", 2), ("-3", 2),
-                              ("9", 4), (" 4 ", 4)):
-            with mock.patch.dict(os.environ, {butler_tracks.MAX_ENV: value}):
-                self.assertEqual(butler_tracks.limit(), wanted, value)
-        with mock.patch.dict(os.environ, {"LARK_BRIDGE_MAIN_TRACKS_MAX": "4"}):
-            del os.environ[butler_tracks.MAX_ENV]
-            self.assertEqual(butler_tracks.limit(), 4)
 
 
 class PredicateTest(Env):
@@ -135,7 +134,7 @@ class PredicateTest(Env):
         self.assertIsNone(track_of("ab" * 16, CHAT))
 
     def test_the_root_predicate_does_not_depend_on_the_switch(self):
-        for value in ("", "1"):
+        for value in ("0", "1"):
             with mock.patch.dict(os.environ, {butler_tracks.ENV: value}):
                 self.assertTrue(is_butler_root(butler_topic_id(CHAT), CHAT))
                 self.assertFalse(is_butler_root(track_topic_id(CHAT, 1), CHAT))
@@ -169,7 +168,7 @@ class CallSitesTest(Env):
 
     def test_topics_search_leaves_the_slots_out_as_the_butler(self):
         self.jobs()
-        env = SimpleNamespace(state_dir=self.state)
+        env = make_env(self.state)
         self.assertEqual({row["topic_id"] for row in turns_of(env, CHAT)},
                          {"ab" * 16, track_topic_id(CHAT, 1), track_topic_id(CHAT, 2)})
         self.tracks()
@@ -197,7 +196,7 @@ class CallSitesTest(Env):
         self.assertEqual(ask("stranger"), REFUSED)
 
     def test_a_slot_is_no_topic_to_read_or_fork_with_the_switch_on(self):
-        env = SimpleNamespace(state_dir=self.state)
+        env = make_env(self.state)
         slot = track_topic_id(CHAT, 1)
         with mock.patch.object(butler_tools, "topic_data", return_value={"chat_id": CHAT}):
             self.assertEqual(butler_tools.resolve(env, CHAT, slot), (slot, []))  # By id, off: a topic nothing ran in.
@@ -207,7 +206,7 @@ class CallSitesTest(Env):
                     butler_tools.resolve(env, CHAT, ref)
 
     def test_an_area_is_free_on_a_question_kept_by_the_butler_of_any_slot(self):
-        env = SimpleNamespace(state_dir=str(self.state))
+        env = make_env(self.state)
         write_job(self.state, "main-1", chat_id=CHAT, topic_id=butler_topic_id(CHAT), job_id=1, status="running",
                   message_id="om_ask")
         request = SimpleNamespace(job_key="main-1")
@@ -291,7 +290,7 @@ class TrackTopicFileTest(UnifiedCase):
         butler_settings.update(self.state, **changes)
 
     def test_it_copies_slot_0s_settings_and_adds_its_track(self):
-        self.settings(model="claude-opus-5-5", effort="high", redaction=True)
+        self.settings(model="claude-opus-5-5", effort="high")
         topic = self.keep(2)
         self.assertEqual(topic, track_topic_id(CHAT, 2))
         data, root = self.read(topic), self.read(butler_topic_id(CHAT))
@@ -303,8 +302,7 @@ class TrackTopicFileTest(UnifiedCase):
                          {k: v for k, v in root.items() if k != "topic_id"})
         for key in ("model", "effort", "workdir", "workspace_name", "harness_id", "chat_id", "binding_revision"):
             self.assertEqual(data[key], root[key], key)
-        self.assertEqual((data["model"], data["effort"], data["redaction"], data["main_thread"]),
-                         ("claude-opus-5-5", "high", True, True))
+        self.assertEqual((data["model"], data["effort"], data["main_thread"]), ("claude-opus-5-5", "high", True))
         self.assertEqual((data["root_id"], data["thread_id"]), ("", ""))
         self.assertNotIn("topic_number", data)
 
@@ -326,18 +324,14 @@ class TrackTopicFileTest(UnifiedCase):
 
     def test_new_settings_reach_the_slot_on_the_next_call(self):
         topic = self.keep(1)
-        self.assertEqual(self.read(topic)["model"], "")
+        self.assertEqual((self.read(topic)["model"], self.read(topic)["effort"]), ("claude-model", "xhigh"))
         self.settings(model="claude-opus-5-5", effort="max")
         self.keep(1)
         self.assertEqual((self.read(topic)["model"], self.read(topic)["effort"]), ("claude-opus-5-5", "max"))
-        self.settings(redaction=True)
-        self.keep(1)
-        self.assertIs(self.read(topic)["redaction"], True)
-        self.settings(redaction=False)
-        self.keep(1)
-        self.assertNotIn("redaction", self.read(topic))
 
-    def test_another_workspace_waits_until_nothing_runs_in_the_slot_and_starts_a_new_session(self):
+    def test_another_workspace_in_the_settings_never_moves_a_slot_that_runs(self):
+        """主目录启动: the butler keeps its directory once it has run (app/butler/butler.py keep_topic), and so does each track,
+        which takes the main thread's; its session goes on."""
         from covey.core.workspaces import add_workspace
         topic = self.keep(1)
         pointer = self.state / "topics" / topic / self.claude.spec.session_filename
@@ -347,17 +341,10 @@ class TrackTopicFileTest(UnifiedCase):
         add_workspace(self.state, self.ctx.default_workdir, str(other))
         self.settings(workspace="other")
         old = self.read(topic)["workdir"]
-        job = SimpleNamespace(job_id=1, message_id="om_x", topic_id=topic, chat_id=CHAT, execution_started=True)
-        self.app.runtime.jobs.register(job)
-        self.keep(1)
-        self.assertEqual(self.read(topic)["workdir"], old)  # A job runs in the slot: not yet.
-        self.assertTrue(pointer.exists())
-        self.app.runtime.jobs.unregister(job)
         self.keep(1)
         data = self.read(topic)
-        self.assertEqual((data["workspace_name"], data["workdir"]), ("other", str(other.resolve())))
-        self.assertEqual(data["binding_revision"], 2)
-        self.assertIsNone(self.claude.sessions.read_session_id(pointer))
+        self.assertEqual((data["workdir"], data["binding_revision"]), (old, 1))
+        self.assertEqual(self.claude.sessions.read_session_id(pointer), "11111111-1111-4111-8111-111111111111")
 
     def test_a_slot_outside_1_to_4_is_refused_and_writes_nothing(self):
         for slot in (0, 5, -1, "1", None):
@@ -439,109 +426,6 @@ class SchedulerSlotsTest(unittest.TestCase):
             release.set()
             shutdown.set()
             thread.join(3)
-
-
-class TrackSafetyGuardsTest(unittest.TestCase):
-    """T136 P1-12: track fork waits for prompt_uuid, media relocates across tracks, and root idle compaction coordinates."""
-
-    def test_fork_options_returns_none_when_root_turn_runs_without_prompt_uuid(self):
-        import re
-        import tempfile
-        from pathlib import Path
-        from covey.app import butler_tracks as app_tracks
-        from covey.core.harness import HarnessCapabilities
-        from covey.core.jobs import upsert_job_record
-        from covey.core.state import write_json, write_private_text
-        from covey.core.topics import topic_file
-
-        with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp) / "state"
-            workdir = Path(tmp) / "work"
-            sessions_dir = Path(tmp) / "sessions"
-            workdir.mkdir()
-            sessions_dir.mkdir()
-            root = butler_topic_id(CHAT)
-            folder = topic_file(state, root).parent
-            folder.mkdir(parents=True, exist_ok=True)
-            write_json(folder / "topic.json", {"topic_id": root, "workdir": str(workdir)})
-            sid = "11111111-1111-1111-1111-111111111111"
-            write_private_text(folder / "claude_session_id", sid + "\n")
-            (sessions_dir / f"{sid}.jsonl").write_text("{}\n", encoding="utf-8")
-            ctx = SimpleNamespace(state_dir=state, workdir=workdir, sessions_dir=sessions_dir)
-            harness = SimpleNamespace(
-                spec=SimpleNamespace(session_filename="claude_session_id", session_pattern=re.compile(r"^[0-9a-f-]{36}$")),
-                backend=SimpleNamespace(capabilities=lambda _: HarnessCapabilities(native_fork=True, rewind=True)),
-            )
-            # Idle root session: forks cleanly.
-            self.assertEqual(app_tracks.fork_options(ctx, harness, CHAT, lambda _: None), {"fork_session": sid})
-            # Root turn running before prompt_uuid is recorded: must NOT fork without fork_at.
-            upsert_job_record(state, "k-run", job_id=10, topic_id=root, chat_id=CHAT, status="running")
-            self.assertIsNone(app_tracks.fork_options(ctx, harness, CHAT, lambda _: None))
-
-    def test_relocate_incoming_media_copies_referenced_files_and_rewrites_paths(self):
-        import tempfile
-        from pathlib import Path
-        from covey.app.app import BridgeApp
-
-        with tempfile.TemporaryDirectory() as tmp:
-            old_dir = Path(tmp) / "slot0" / "incoming_media"
-            new_dir = Path(tmp) / "slot1" / "incoming_media"
-            old_dir.mkdir(parents=True)
-            img = old_dir / "shot.png"
-            img.write_bytes(b"\x89PNG\r\n")
-            fake_self = SimpleNamespace(runtime=SimpleNamespace(log=lambda _: None))
-            prompt, content = BridgeApp._relocate_incoming_media(
-                fake_self, old_dir, new_dir, f"看图：{img}", f"显示：{img}",
-            )
-            dest = new_dir / "shot.png"
-            self.assertTrue(dest.is_file())
-            self.assertEqual(dest.read_bytes(), b"\x89PNG\r\n")
-            self.assertIn(str(dest), prompt)
-            self.assertIn(str(dest), content)
-            self.assertNotIn(str(old_dir), prompt)
-
-    def test_idle_compaction_defers_while_track_runs_and_fresh_track_stops_root_compaction(self):
-        import tempfile
-        from pathlib import Path
-        from covey.app import butler, idle_compaction
-        from covey.core.jobs import upsert_job_record
-        from covey.core.state import write_json
-
-        with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp) / "state"
-            root = butler_topic_id(CHAT)
-            t1 = track_topic_id(CHAT, 1)
-            rdir = state / "topics" / root
-            rdir.mkdir(parents=True)
-            upsert_job_record(state, "m1", job_id=1, topic_id=root, chat_id=CHAT, status="done")
-            write_json(rdir / "compact-next.json", {"version": 1, "at": 1.0})
-            jobs = SimpleNamespace(in_topic=lambda tid: tid == t1)
-            gw = SimpleNamespace(runtime=SimpleNamespace(jobs=jobs, log=lambda _: None))
-            app = SimpleNamespace(compaction=SimpleNamespace(request=lambda ctx: {"version": 1}))
-            job = SimpleNamespace(topic_id=root, chat_id=CHAT, message_id="m1", job_id=1, kind="chat",
-                                  traits=SimpleNamespace(own_turn=True))
-            ctx = SimpleNamespace(state_dir=state, topic_id=root, history_path=rdir / "history.jsonl", device="")
-            # Track 1 running blocks root idle compaction from starting.
-            with mock.patch.dict(os.environ, {butler_tracks.ENV: "1"}), \
-                    mock.patch("covey.app.idle_compaction.contract.traits_of", return_value=SimpleNamespace(own_turn=True)):
-                self.assertIsNone(idle_compaction.start(gw, app, job, ctx, SimpleNamespace()))
-            # Fresh track turn stops root's idle compaction.
-            from dataclasses import dataclass
-
-            @dataclass
-            class _FakeCtx:
-                state_dir: Path
-                topic_id: str
-                options: dict
-
-            tjob = SimpleNamespace(topic_id=t1, chat_id=CHAT, message_id="m2", job_id=2, kind="other")
-            tctx = _FakeCtx(state_dir=state, topic_id=t1, options={})
-            with mock.patch.dict(os.environ, {butler_tracks.ENV: "1"}), \
-                    mock.patch("covey.app.butler.contract.traits_of", return_value=SimpleNamespace(own_turn=True)), \
-                    mock.patch("covey.app.butler.idle_compaction.stop_for_turn") as stop_mock:
-                butler.butler_turn(tctx, tjob, "hi", None, None, lambda _: None)
-            stop_mock.assert_called_once()
-            self.assertEqual(stop_mock.call_args.kwargs.get("topic_id"), root)
 
 
 if __name__ == "__main__":

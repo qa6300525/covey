@@ -1,6 +1,6 @@
 """What each subagent of a Claude turn delivered, from ``<session>/subagents/agent-*.jsonl`` and its ``.meta.json``.
 
-For a turn that ended badly (app/subagent_recovery.py): the next turn starts a new session, so what the dead one's
+For a turn that ended badly (app/turns/subagent_recovery.py): the next turn starts a new session, so what the dead one's
 subagents handed in would be lost. Per subagent: its description, its end (``finished``: Claude Code's meta says so;
 ``failed``: finished, but its last row is an API error; else ``unfinished``) and its last assistant text, whole.
 Claude Code's own format, read as little as possible: a missing directory, a file or row that does not parse gives
@@ -13,7 +13,8 @@ from pathlib import Path
 
 from covey.backends.claude.sessions import ClaudeSessionStore, claude_projects_root
 from covey.backends.claude.transcript import json_row
-from covey.core.turn_export_rows import MARGIN
+
+MARGIN = 5  # Seconds before the turn's start: its first subagent file can be written just before the request is stamped.
 
 FINISHED, FAILED, UNFINISHED = "finished", "failed", "unfinished"
 MAX_AGENTS = 60  # Newest files only: a turn with more is not a turn to rebuild from.

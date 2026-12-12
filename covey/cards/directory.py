@@ -7,11 +7,12 @@ from typing import NamedTuple
 
 from covey.cards.elements import (CARD_BYTES, CARD_NODES, fits, form_button, md, panel_header, plain, row,
                                             styled_panel, text_submit)
+from covey.core import card_limits
 from covey.core.text import literal
 
 
 DIRECTORY_FORM_PREFIX = 'bridge_dir_'
-PAGE_SIZE = 15  # A row is 9 card nodes (3 columns, text, 2 buttons with their labels): 15 fit with the rest.
+PAGE_SIZE = card_limits.DIRECTORY_PAGE_SIZE  # A row is 9 card nodes (3 columns, text, 2 buttons with their labels): 15 fit with the rest.
 SEARCH_PLACEHOLDER = '搜索子目录名，或粘贴绝对路径'
 DEVICE_PLACEHOLDER = '搜索子目录名，或粘贴绝对路径；设备目录写 别名:路径'  # Where the chat may use a device (``offer``).
 NODE_LIMIT, SIZE_LIMIT = CARD_NODES - 5, CARD_BYTES - 2000  # The margin leaves room for the status line.
@@ -25,10 +26,9 @@ class Host(NamedTuple):
     pick: str  # A row's own button.
     use: str  # The bottom one, for the directory shown.
     back: str
-    adds: bool  # Rows already listed are marked 已添加 and cannot be chosen again.
 
 
-LAUNCH = Host(DIRECTORY_FORM_PREFIX, '', '选择工作区目录', '使用', '使用此目录', '返回', False)
+LAUNCH = Host(DIRECTORY_FORM_PREFIX, '', '选择工作区目录', '使用', '使用此目录', '返回')
 
 
 def visible_entries(view):
@@ -88,8 +88,9 @@ def directory_card(token, view, host=LAUNCH, listed=None, top=()):
     # The folder's own name first, the full path below it in small grey print: a long path does not push
     # the list down, and the name is what tells two places apart.
     folder = os.path.basename(path.rstrip('/')) or '/'
-    head = [md('📂 **' + literal(folder) + '**' + (" <font color='grey'>· 已在列表" + (
+    head = [{**md('**' + literal(folder) + '**' + (" <font color='grey'>· 已在列表" + (
         '' if here == folder else '：' + literal(here)) + '</font>' if here else '')),
+             'icon': {'tag': 'standard_icon', 'token': 'folder_outlined', 'color': 'blue'}},
             md(literal(path if not view.get('device') else f"设备 {view.get('device_title') or view['device']}"
                        f"（{view['device']}）· {path}"), size='notation')]
     if view.get('notice'):
@@ -108,14 +109,15 @@ def directory_card(token, view, host=LAUNCH, listed=None, top=()):
         # result shows where it is below its name.
         known = os.path.normpath(os.path.join(path, entry['name'])) in listed
         parent, _, base = entry['name'].rpartition('/')
-        text = ('🔗 ' if entry['link'] else '📁 ') + '**' + literal(label(base)) + '**'
-        if known and not host.adds:
+        text = '**' + literal(label(base)) + '**' + (" <font color='grey'>· 链接</font>" if entry['link'] else '')
+        if known:
             text += " <font color='grey'>· 已在列表</font>"
         if parent:
             text += "\n<font color='grey'>" + literal(label(parent)) + '</font>'
-        rows.append(row((md(text), 1), (link('进入', f'enter{index}'), None),
-                        (link('已添加' if host.adds and known else host.pick, f'pick{index}', 'primary',
-                              disabled=host.adds and known), None), flex=None, align='center'))
+        # A folder's grey line icon, the one the 工作区 and 看板 cards draw for a folder (not an emoji).
+        rows.append(row(({**md(text), 'icon': {'tag': 'standard_icon', 'token': 'folder_outlined', 'color': 'grey'}}, 1),
+                        (link('进入', f'enter{index}'), None),
+                        (link(host.pick, f'pick{index}', 'primary'), None), flex=None, align='center'))
     if not rows and not blocked:
         rows.append(md('没有匹配的目录' if view.get('results') else '没有子目录', size='notation'))
     tail = []
@@ -124,10 +126,8 @@ def directory_card(token, view, host=LAUNCH, listed=None, top=()):
                         (md(f'第 {page + 1}/{pages} 页'), None),
                         (button('下一页', f'page{min(page + 1, pages - 1)}', disabled=page == pages - 1), None),
                         flex=None, align='center'))
-    listed_here = host.adds and bool(here)
-    tail.append(row((button(host.back, 'back'), None),
-                    (button('此目录已在列表' if listed_here else host.use, 'use', primary=True,
-                            disabled=blocked or listed_here), 1), flex=None))
+    # The main button first, at the left (Feishu's cards: on a computer the primary one leads), 返回 after it.
+    tail.append(row((button(host.use, 'use', primary=True, disabled=blocked), 1), (button(host.back, 'back'), None), flex=None))
     count = len(rows)
     while len(rows) > 1 and not fits(top + head + rows + tail, NODE_LIMIT, SIZE_LIMIT):
         rows.pop()

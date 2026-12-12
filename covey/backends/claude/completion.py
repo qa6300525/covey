@@ -9,67 +9,21 @@ import uuid
 
 from covey.core.harness import RunResult, UUID_RE
 from covey.core.failure import said_of
-from covey.core.limit_reset import account_fault, evidence, fault_in, row_reset, row_text, text_reset
+from covey.core.limit_reset import (account_fault, evidence, fault_in, quota_spent, relative_reset, row_reset,
+                                     row_text, text_reset)
+from covey.core.reply_state import start_generation
 from covey.core.result import ExecutionOutcome, MAX_REPLY_BYTES, VerifiedRootReply
 from covey.core.state import write_private_text
+# A result row read alone (its failure, its words): the shape of a one-shot's JSON envelope too, read in the app.
+from covey.core.result_row import claude_words, result_failure
 from covey.backends.claude.policy import policy_signal
 from covey.core.model_policy import same_refusal
 
 TERMINAL_TASK_STATES = frozenset({"completed", "failed", "stopped"})
 # Failures that say only that the turn did not end well: a rate limit Claude Code gave up on
 # in this turn names them better. 529 overloaded is not a rate limit here, as in the other backends: it is a
-# passing server fault (``server_fault``), retried on a shorter ladder (app/auto_retry.py).
+# passing server fault (``server_fault``), retried on a shorter ladder (app/turns/auto_retry.py).
 RATE_LIMIT_MASKED = frozenset({"root_failed", "root_incomplete", "output_missing", "process_exit", "settle_timeout"})
-
-
-def claude_words(row) -> str:
-    """What Claude Code's result row said of a failure (RunResult.backend_said): the API's status and its error words,
-    or the result's text when the row is an error; "" for a row that is not one."""
-    if not isinstance(row, dict) or row.get("type") != "result":
-        return ""
-    status = row.get("api_error_status")
-    errors = row.get("errors")
-    words = " ".join(str(e) for e in errors) if isinstance(errors, list) and errors else ""
-    if not words and row.get("is_error") is True and isinstance(row.get("result"), str):
-        words = row["result"]
-    if not words and type(status) is not int:
-        return ""
-    return (f"HTTP {status} " if type(status) is int else "") + words
-
-
-def result_failure(row):
-    """Return a public category, keeping raw model/API errors in private diagnostics."""
-    if not isinstance(row, dict) or row.get("type") != "result":
-        return "failed", "output_missing"
-    reason = row.get("terminal_reason")
-    if reason in ("aborted_streaming", "aborted_tools"):
-        return "cancelled", "cancelled"
-    subtype = row.get("subtype")
-    if subtype == "error_max_turns" or reason == "max_turns":
-        return "failed", "max_turns"
-    if subtype == "error_max_budget_usd":
-        return "failed", "budget_exceeded"
-    if row.get("api_error_status") in (401, 403):
-        return "failed", "authentication_error"
-    if row.get("api_error_status") == 402:  # A used-up upstream quota: no retry helps until it resets.
-        return "failed", "quota_exhausted"
-    if row.get("api_error_status") == 451:  # An upstream's block of the account after repeated refusals.
-        return "failed", "model_blocked"
-    if row.get("api_error_status") == 429 or (
-            row.get("is_error") is True and "rate_limit_error" in str(row.get("errors") or "") + str(row.get("result") or "")):
-        return "failed", "rate_limited"
-    words = str(row.get("errors") or "") + str(row.get("result") or "")
-    if row.get("is_error") is True and fault_in(row.get("api_error_status"), words):
-        # A 5xx whose words are the account's (a gateway's lost sign-in, a spent quota) is not a passing fault (T784).
-        return "failed", account_fault(words) or "server_fault"
-    if subtype != "success" or row.get("is_error") is not False or row.get("errors"):
-        return "failed", "root_failed"
-    if reason not in (None, "completed") or row.get("stop_reason") not in (None, "end_turn", "stop_sequence"):
-        return "failed", "root_incomplete"
-    if not isinstance(row.get("result"), str) or not row["result"].strip():
-        return "failed", "output_missing"
-    return "completed", ""
-
 
 MAX_EVIDENCE = 3  # Rows of a limit or fault kept as they came (limit_evidence).
 
@@ -113,7 +67,7 @@ class ClaudeReplyState:
             raise ValueError("Invalid Claude run identity")
         self.expected_session = expected_session
         self.session_id = None
-        self.generation = 1
+        self.generation = start_generation(getattr(ctx, "options", None))  # core/reply_state.py START_GENERATION
         self.publish = publish or (lambda _: None)
         self.on_session = on_session or (lambda _: None)
         self.messages = {}
@@ -231,8 +185,14 @@ class ClaudeReplyState:
             if self.result is not None:
                 self.invalidate()
             if kind == "assistant" and row.get("error") == "rate_limit":
-                self.rate_limited = True
-                self.note_limit(row, row_reset(row) or text_reset(row_text(row), time.time()))
+                words, now = row_text(row), time.time()
+                if quota_spent(words):
+                    # A gateway's accounts all spent (its 429 says when one is back, T831): no passing limit.
+                    self.account_error = "quota_exhausted"
+                    self.note_limit(row, row_reset(row) or text_reset(words, now) or relative_reset(words, now))
+                else:
+                    self.rate_limited = True
+                    self.note_limit(row, row_reset(row) or text_reset(words, now))
             elif kind == "assistant" and (row.get("error") == "server_error" or (
                     row.get("isApiErrorMessage") is True and fault_in(None, row_text(row)))):
                 account = account_fault(row_text(row))
@@ -338,7 +298,7 @@ class ClaudeReplyState:
             state for tid, state in self.tasks.items() if state != "completed" and tid not in self.reported_tasks
         }
 
-    def finish(self, rc, *, cleanup, failure=None, stopped=False, session_untouched: bool = False):
+    def finish(self, rc, *, cleanup, failure=None, stopped=False):
         """The run's outcome. ``stopped``: the Bridge stopped a CLI that had not exited after a
         settled result, so its exit code says nothing about the turn."""
         status, code = failure or result_failure(self.result)
@@ -379,14 +339,6 @@ class ClaudeReplyState:
             with contextlib.suppress(OSError):
                 save_diagnostic(self.ctx, self.run_id, self.result, status, code, cleanup=cleanup, policy_event=self.policy_event,
                                 limit=self.limit_fields())
-        untouched = bool(
-            session_untouched
-            and cleanup
-            and status != "completed"
-            and candidate is None
-            and not self.identity_error
-            and not self.policy_event
-        )
         outcome = ExecutionOutcome(
             status,
             code,
@@ -396,7 +348,6 @@ class ClaudeReplyState:
             status == "completed" and candidate is not None,
             candidate.fingerprint if candidate else "",
             self.policy_event,
-            session_untouched=untouched,
         )
         detail = self.policy_detail if self.policy_event else ""
         said = said_of(claude_words(self.result)) if status not in ("completed", "cancelled") else ""

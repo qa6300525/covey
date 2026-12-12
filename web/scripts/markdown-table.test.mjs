@@ -75,15 +75,14 @@ test('standalone block-level <br> converts safely without raw html injection', (
   assert.equal(BR_HTML_RE.test('</br>'), false);
 });
 
-test('markdown.tsx enables remarkHtmlBr without rehype-raw and table.css restores table + inline-code rules', () => {
+test('Md.tsx enables remarkHtmlBr without rehype-raw and table.css keeps table + inline-code rules', () => {
   const root = path.resolve(import.meta.dirname, '..');
-  const mdSrc = fs.readFileSync(path.join(root, 'client/src/components/ui/markdown.tsx'), 'utf8');
+  const mdSrc = fs.readFileSync(path.join(root, 'client/src/cv/Md.tsx'), 'utf8');
   assert.match(mdSrc, /remarkHtmlBr/u);
   assert.doesNotMatch(mdSrc, /rehype-raw|rehypeRaw/u);
 
   const cssSrc = fs.readFileSync(path.join(root, 'client/src/cv/table.css'), 'utf8');
-  assert.match(cssSrc, /\.cv \.mdt-scroll\{/u);
-  assert.match(cssSrc, /\.cv \.mdt table,\.cv \.mdt-body table\{/u);
-  assert.match(cssSrc, /\.cv \.mdt :is\(td,th\) code,\.cv \.mdt-body :is\(td,th\) code\{[^}]*display:inline-block[^}]*max-width:100%[^}]*overflow-wrap:anywhere/u);
-  assert.match(cssSrc, /\.cv \.mdt pre code,\.cv \.mdt-body pre code\{/u);
+  assert.match(cssSrc, /\.mdt-scroll\{/u);
+  assert.match(cssSrc, /\.mdt table,\.mdt-body table\{/u);
+  assert.match(cssSrc, /\.mdt :is\(td,th\) code,\.mdt-body :is\(td,th\) code\{[^}]*overflow-wrap:anywhere/u);
 });

@@ -6,7 +6,7 @@ GEMINI.md, the standard rate; this says when a custom one comes in all the same.
 
 - ``custom_subagent(tool, parameters, subagents)``: the custom agent a ``define_subagent`` or ``invoke_subagent`` step is
   about ("" for any other step, or one of agy's own subagents, BUILTIN_SUBAGENTS), for the step's line in 执行过程
-  (backends/agy/bridge.py).
+  (backends/agy/events.py).
 - ``found(home, directories)``: where agy would find a custom agent: the ``agents/`` of a customization root, a plugin's
   ``agents/``, or an ``agents.json``/``plugins.json`` naming more; for the doctor (service/doctor.py), which also asks
   ``names_agent`` of the agy command harnesses.json sets. Only looks at those few paths, never walks a tree.

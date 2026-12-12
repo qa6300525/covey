@@ -3,7 +3,9 @@ without a sender, an installer with systemd only, the default web host; a retire
 from __future__ import annotations
 
 import argparse
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -11,7 +13,6 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from covey.core import extensions
-from support import requires_extension
 
 
 def manifest_of(**fields):
@@ -31,14 +32,12 @@ class HookTests(unittest.TestCase):
             read = extensions.read("x")
         self.assertEqual((read.hooks, read.settings), ({"proxy_sender": "x.y"}, {"web_tenant_domain": "t.example.com"}))
 
-    def test_a_retired_hook_still_loads_and_is_never_asked_for(self):
-        # The web dashboard's fixed entry, taken out 2026-11-19: an extension that still names it starts as before.
-        fake = SimpleNamespace(HOOKS={"dashboard_entry": "x.dashboard_entry"})
-        with mock.patch.object(extensions, "_import", return_value=fake):
-            read = extensions.read("x")
+    def test_a_manifest_naming_a_retired_hook_is_refused(self):
+        # The web dashboard's fixed entry, taken out 2026-11-19; a manifest still naming it loaded until after 0.2.0.
         self.assertNotIn("dashboard_entry", extensions.HOOK_NAMES)
-        with mock.patch.object(extensions, "manifests", return_value=(read,)), self.assertRaises(KeyError):
-            extensions.hook("dashboard_entry")
+        fake = SimpleNamespace(HOOKS={"dashboard_entry": "x.dashboard_entry"})
+        with mock.patch.object(extensions, "_import", return_value=fake), self.assertRaises(extensions.ExtensionError):
+            extensions.read("x")
 
     def test_hooks_gives_every_package_that_has_the_hook_in_order(self):
         one, two = extensions.Extension("one", {}, (), {}, {}, hooks={"deploy_check": "json"}), manifest_of()
@@ -64,35 +63,30 @@ class HookTests(unittest.TestCase):
         with mock.patch.object(extensions, "manifests", return_value=(one, two)):
             self.assertEqual(extensions.setting("web_tenant_domain"), "a.example.com")
 
-    @requires_extension()
-    def test_the_company_extension_provides_every_hook(self):
-        for name in extensions.HOOK_NAMES:
-            self.assertIsNotNone(extensions.hook(name), name)
-        self.assertRegex(extensions.setting("web_tenant_domain") or "", r"^[a-z0-9-]+(\.[a-z0-9-]+)+$")  # A tenant's host.
-
 
 class SearchRulesTests(unittest.TestCase):
-    """5.9 rows 12 and 13: the rules are in Chinese and the core says one sentence about searches; a deployment on a
-    shared disk gives its full lines through an extension's SETTINGS ``search_rules`` and ``search_reminder``."""
+    """The rules are in Chinese and include universal scoped-search and process-group stop defaults; an extension
+    may still override them via SETTINGS ``search_rules`` and ``search_reminder``."""
 
-    def test_the_core_says_one_sentence_and_an_extension_its_lines(self):
+    def test_the_core_defaults_and_extension_overrides(self):
         from covey.app import prompts
         with mock.patch.object(extensions, "manifests", return_value=()):
             rules = prompts.constraints("unit")
-            self.assertIn("\n- 搜索限定目录并设超时。\n", rules)
-            for word in ("NAS", "PGID", "PID 1", "rg --files"):
+            for default_line in prompts.DEFAULT_SEARCH_RULES:
+                self.assertIn(f"\n{default_line}\n", rules)
+                self.assertIn(f"\n{default_line}\n", prompts.proxy_constraints("unit"))
+            for word in ("NAS", "PID 1", "rg --files"):
                 self.assertNotIn(word, rules)
-            self.assertIn("\n- 搜索限定目录并设超时。\n", prompts.proxy_constraints("unit"))
             self.assertEqual(prompts.resume_reminders(), prompts.RESUME_REMINDERS)
-            self.assertIn("\n搜索限定目录并设超时。\n", prompts.RESUME_REMINDERS)
-        lines = "- 别把整个 NAS 扫一遍\n按进程组停命令（`kill -TERM -- -<PGID>`）\n  接上一条的第二行"
-        ext = manifest_of(settings={"search_rules": lines, "search_reminder": "限定目录、设超时；按进程组停。"})
+            self.assertIn(f"\n{prompts.SEARCH_RULE}\n", prompts.RESUME_REMINDERS)
+        lines = "- 别把整个共享盘扫一遍\n按自定义规则停命令\n  接上一条的第二行"
+        ext = manifest_of(settings={"search_rules": lines, "search_reminder": "自定义搜索和停进程提醒。"})
         with mock.patch.object(extensions, "manifests", return_value=(ext,)):
             rules = prompts.constraints("unit")
-            self.assertIn("\n- 别把整个 NAS 扫一遍\n- 按进程组停命令（`kill -TERM -- -<PGID>`）\n  接上一条的第二行\n", rules)
-            self.assertNotIn(prompts.SEARCH_RULE, rules)
-            self.assertIn("\n- 别把整个 NAS 扫一遍\n", prompts.proxy_constraints("unit"))
-            self.assertIn("\n限定目录、设超时；按进程组停。\n", prompts.resume_reminders())
+            self.assertIn("\n- 别把整个共享盘扫一遍\n- 按自定义规则停命令\n  接上一条的第二行\n", rules)
+            self.assertNotIn(prompts.DEFAULT_SEARCH_RULES[0], rules)
+            self.assertIn("\n- 别把整个共享盘扫一遍\n", prompts.proxy_constraints("unit"))
+            self.assertIn("\n自定义搜索和停进程提醒。\n", prompts.resume_reminders())
             self.assertNotIn(prompts.SEARCH_RULE, prompts.resume_reminders())
 
     def test_a_manifest_may_set_them(self):
@@ -115,21 +109,20 @@ class SearchRulesTests(unittest.TestCase):
         backend = ClaudeBackend()
         ctx = SimpleNamespace(skip_permissions=False, options={}, timeout=1800, topic_id="")
         self.assertNotIn("permission", backend.prompt_runtime_note(ctx))
-        with mock.patch("covey.backends.claude.bridge._redacted_topic", return_value=False):
-            self.assertNotIn("Background", backend.prompt_notes(ctx)[0])
+        self.assertNotIn("Background", backend.prompt_notes(ctx)[0])
 
 
 class WithoutHooksTests(unittest.TestCase):
     """The same checks with the hooks taken away, whether or not an extension is enabled."""
 
     def test_no_sender_means_no_proxy_entrance(self):
-        from covey.app import proxy_send
-        from covey.app.menu_panel import hub_tabs
-        from covey.app.proxy import Proxy
-        from covey.cards.settings_hub import PROXY
-        with mock.patch.object(extensions, "hook", return_value=None):
+        from covey.app.proxy import proxy_send
+        from covey.app.proxy.proxy import Proxy
+        # No v1 plugin sends either: a data home of its own, not the machine's, whose plugins may well have one
+        # (proxy_send's lookups without a state directory read the data home's plugin registry).
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, {"COVEY_DATA_HOME": home}), \
+                mock.patch.object(extensions, "hook", return_value=None):
             self.assertFalse(proxy_send.available())
-            self.assertNotIn(PROXY, hub_tabs())
             proxy = Proxy.__new__(Proxy)
             self.assertEqual((proxy.threads(), proxy.menu_items(), proxy.menu_folds()), ((), {}, {}))
             web = proxy_send.ProxySend(proxy)
@@ -148,7 +141,7 @@ class WithoutHooksTests(unittest.TestCase):
         with mock.patch.object(extensions, "hook", return_value=None), \
                 mock.patch.object(argparse.ArgumentParser, "parse_args", parse), self.assertRaises(SystemExit):
             install.main()
-        self.assertEqual(seen["modes"], ["systemd", "launchd", "cron", "manager", "auto"])
+        self.assertEqual(seen["modes"], ["systemd", "launchd", "cron", "login-watchdog", "manager", "auto"])
 
     def test_the_web_host_defaults_to_the_open_platform(self):
         import importlib

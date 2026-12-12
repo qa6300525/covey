@@ -2,8 +2,8 @@
 
 ``evaluate(state, sample, now)`` takes a node's rule state (``<state>/nodes/<alias>/alerts.json``) and one sample and
 returns the new state and the events it raised: ``{"rule", "kind": "raise"|"clear"|"once", ...}``. The gateway
-(app/node_gateway.py) calls it for each sample as it arrives; ``offline`` is not here, the Bridge's sender works it
-out from ``link.json`` (app/node_alerts.py).
+(app/nodes/node_gateway.py) calls it for each sample as it arrives; ``offline`` is not here, the Bridge's sender works it
+out from ``link.json`` (app/nodes/node_alerts.py).
 
 - ``mem``: the working set at MEM_RAISE percent of the limit or more for MEM_HOLD seconds raises; under MEM_CLEAR
   clears.
@@ -77,12 +77,16 @@ def evaluate(state, sample, now):
                            "top": top(sample)})
         state["oom"] = {"count": oom, "boot": sample.get("boot")}
 
+    seen = set()  # One alert a disk: two paths on it (HOME and / on one disk, APFS volumes of one container) report the same.
     for disk in sample.get("disk") or []:
         if not isinstance(disk, dict) or not disk.get("path"):
             continue
         rule = "disk:" + disk["path"]
         full = disk.get("pct")
-        if isinstance(full, (int, float)):
+        same = (disk.get("total"), disk.get("free"))
+        twin = same in seen and not (state.get(rule) or {}).get("raised")  # A twin raised before still clears as it was.
+        seen.add(same)
+        if isinstance(full, (int, float)) and not twin:
             if full >= DISK_RAISE:
                 raise_(rule, path=disk["path"], pct=full, free=disk.get("free"), writers=writers(sample),
                        growth=disk.get("growth"), dirs=disk.get("dirs"))

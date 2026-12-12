@@ -2,12 +2,15 @@
 // 跑：npm run test:webbuild
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as W from '../shared/webBuild.ts';
-import * as P from '../client/src/cv/webBuild.ts';
-import { webBuildMeta } from '../vite-web-build.ts';
+import * as P from '../client/src/data/webBuild.ts';
+import { buildRev, webBuildMeta } from '../vite-web-build.ts';
+import * as S from '../server/modules/workbench/workbench.webbuild.ts';
 
 const WEB = join(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (rel) => readFileSync(join(WEB, rel), 'utf8');
@@ -79,4 +82,65 @@ test('接线：两份构建配置都写 meta，服务端两个入口都读 index
   assert.match(api, /url: '\/api\/outbox', method: 'POST'[^\n]*\.\.\.buildHeader\(\)/u);
   assert.match(api, /url: '\/api\/snapshot'[^]*?noteServed\(res\.headers\)/u);
   assert.match(read('client/src/cv/Shell.tsx'), /useStaleReload\(\);/u);
+});
+
+test('妙搭服务端运行时会加载的平台包，它们 require 的东西都装着（T1165：删了没人声明、却被平台包 require 的 @nestjs/config，妙搭发布启动失败）', () => {
+  const req = createRequire(join(WEB, 'package.json'));
+  req('reflect-metadata');
+  for (const p of ['@lark-apaas/fullstack-nestjs-core', '@lark-apaas/nestjs-logger', '@lark-apaas/cache-service']) assert.doesNotThrow(() => req(p), p);
+});
+
+const REV = 'c0ffee12' + '0'.repeat(32);
+
+test('v92 构建提交：部署脚本写的 shared/build-meta.json 进页面的第二个 meta，服务端从 index.html 读回同一个提交', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'covey-webrev-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  assert.equal(buildRev(dir), '');  // 没有这个文件（开发环境、本地构建）：不写
+  mkdirSync(join(dir, 'shared'));
+  writeFileSync(join(dir, W.WEB_REV_FILE), JSON.stringify({ web_rev: REV.toUpperCase() }));
+  assert.equal(buildRev(dir), REV);
+  for (const bad of ['{', JSON.stringify({ web_rev: 'main' }), JSON.stringify([REV])]) {
+    writeFileSync(join(dir, W.WEB_REV_FILE), bad);
+    assert.equal(buildRev(dir), '', bad);
+  }
+  const tags = webBuildMeta(AT, REV).transformIndexHtml();
+  assert.deepEqual(tags[1], { tag: 'meta', attrs: { name: 'covey-web-rev', content: REV }, injectTo: 'head' });
+  assert.equal(webBuildMeta(AT, '').transformIndexHtml().length, 1);
+  assert.equal(W.revOfHtml(`<meta name="covey-web-build" content="${AT}"><meta name="covey-web-rev" content="${REV}">`), REV);
+  assert.equal(W.revOfHtml(`<meta name=covey-web-rev content=${REV}>`), REV);
+  assert.equal(W.revOfHtml(`<meta name="covey-web-rev" content="nope">`), '');
+  assert.equal(W.revOfHtml('<html></html>'), '');
+});
+
+test('v92 服务端：/sync 应答带构建提交、构建时刻和最近还来取快照的旧构建标签页数', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'covey-served-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const index = join(dir, 'index.html');
+  writeFileSync(index, `<head><meta name="covey-web-build" content="${AT}"><meta name="covey-web-rev" content="${REV}"></head>`);
+  assert.equal(S.loadServedBuild(index), AT);
+  const now = AT + 1000;
+  assert.deepEqual(S.pageVersion(now), { web_rev: REV, web_build: AT, stale_tabs: 0 });
+  S.noteTab(String(AT), now);  // 这一版自己的标签页不算
+  S.noteTab(String(AT - 5000), now);
+  S.noteTab([String(AT - 9000)], now);  // axios 给的数组取第一个
+  S.noteTab('junk', now);
+  S.noteTab(undefined, now);
+  assert.equal(S.pageVersion(now).stale_tabs, 2);
+  assert.equal(S.staleTabs(now + S.TAB_SEEN_MS - 1), 2);
+  assert.equal(S.staleTabs(now + S.TAB_SEEN_MS + 1), 0);  // 十分钟没来取快照：关掉了，不算
+  for (let i = 0; i < S.TAB_BUILDS_MAX + 5; i += 1) S.noteTab(String(AT - 100000 - i), now);
+  assert.equal(S.staleTabs(now), S.TAB_BUILDS_MAX);
+  S.loadServedBuild(join(dir, 'missing.html'));  // 读不到：什么都不说
+  assert.deepEqual(S.pageVersion(now + S.TAB_SEEN_MS + 1), { web_rev: '', web_build: 0, stale_tabs: 0 });
+});
+
+test('v92 接线：快照请求带构建时刻、服务端记下，/sync 的两个应答带 pageVersion', () => {
+  const api = read('client/src/api/workbench.ts');
+  assert.match(api, /url: '\/api\/snapshot'[^\n]*\.\.\.buildHeader\(\)/u);
+  const ctl = read('server/modules/workbench/workbench.controller.ts');
+  const snap = ctl.slice(ctl.indexOf("@Get('snapshot')"), ctl.indexOf("@Get('topics/:key/turns')"));
+  assert.match(snap, /noteTab\(req\.headers\[WEB_BUILD_HEADER\.toLowerCase\(\)\]\)/u);
+  const open = read('server/modules/workbench/workbench.openapi.controller.ts');
+  assert.ok((open.match(/contract: CONTRACT_VERSION, \.\.\.pageVersion\(\)/gu)?.length ?? 0) >= 2);
+  assert.match(read('.gitignore'), /^shared\/build-meta\.json$/mu);
 });

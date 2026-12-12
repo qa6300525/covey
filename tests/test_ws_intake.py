@@ -413,7 +413,7 @@ class IntakeTest(unittest.TestCase):
         runtime.shutdown.wait = lambda seconds: runtime.shutdown.set() or True
         ws_intake._intake = self.intake
         self.intake._set_connected(True)
-        with mock.patch.dict(os.environ, {'COVEY_EVENT_TRANSPORT': 'sdk'}), \
+        with mock.patch('covey.feishu.sdk.available', return_value=True), \
                 mock.patch.object(connections, 'bus_sample', side_effect=AssertionError('lark-cli bus asked')):
             connections.watch(runtime, SimpleNamespace(profile='fake'))
         self.assertEqual(runtime.connection_health['status'], 'receiving')
@@ -421,19 +421,16 @@ class IntakeTest(unittest.TestCase):
 
 
 class SwitchTest(unittest.TestCase):
-    def test_enabled_by_the_switch_alone(self):
-        for value, expected in (('sdk', True), ('SDK', True), ('cli', False), ('', False)):
-            with mock.patch.dict(os.environ, {'COVEY_EVENT_TRANSPORT': value}):
-                self.assertEqual(ws_intake.enabled(), expected, value)
-        with mock.patch.dict(os.environ, clear=False):
-            os.environ.pop('COVEY_EVENT_TRANSPORT', None)
-            os.environ.pop('LARK_BRIDGE_EVENT_TRANSPORT', None)
-            self.assertFalse(ws_intake.enabled())
+    def test_enabled_by_sdk_availability_alone(self):
+        self.assertFalse(ws_intake.enabled())
+        self.assertFalse(ws_intake.enabled('default'))
+        with mock.patch('covey.feishu.sdk.available', side_effect=lambda p=None: p == 'bot'):
+            self.assertTrue(ws_intake.enabled('bot'))
+            self.assertFalse(ws_intake.enabled('other'))
 
     def test_off_consume_runs_the_lark_cli_consumer_as_before(self):
         ctx = SimpleNamespace(profile='bot')
-        env = {k: v for k, v in os.environ.items() if k not in ('COVEY_EVENT_TRANSPORT', 'LARK_BRIDGE_EVENT_TRANSPORT')}
-        with mock.patch.dict(os.environ, env, clear=True), \
+        with mock.patch('covey.feishu.sdk.available', return_value=False), \
                 mock.patch.object(events, 'consume_event_stream') as stream:
             events.consume(ctx, CARD_ACTION_EVENT_KEY, handle=lambda e, c: None, set_process=lambda p: None,
                            shutdown=threading.Event(), log=lambda line: None, retry_seconds=300)
@@ -447,7 +444,7 @@ class SwitchTest(unittest.TestCase):
         bridge = SimpleNamespace(runtime=SimpleNamespace(shutdown=threading.Event(), log=lambda line: None), event_procs={})
         bridge.runtime.shutdown.set()
         self.addCleanup(ws_intake.reset)
-        with mock.patch.dict(os.environ, {'COVEY_EVENT_TRANSPORT': 'sdk'}), \
+        with mock.patch('covey.feishu.sdk.available', return_value=True), \
                 mock.patch('covey.app.unified.consume', side_effect=AssertionError('lark-cli consumer')), \
                 mock.patch.object(ws_intake.Intake, '_start') as start:
             UnifiedBridgeApp.consume_events(bridge, SimpleNamespace(profile='bot'), MENU_EVENT_KEY, lambda e, c: None)
@@ -456,8 +453,7 @@ class SwitchTest(unittest.TestCase):
     def test_off_the_bridge_runs_the_lark_cli_consumer(self):
         from covey.app.unified import UnifiedBridgeApp
         bridge = SimpleNamespace(runtime=SimpleNamespace(shutdown=threading.Event(), log=lambda line: None), event_procs={})
-        env = {k: v for k, v in os.environ.items() if k not in ('COVEY_EVENT_TRANSPORT', 'LARK_BRIDGE_EVENT_TRANSPORT')}
-        with mock.patch.dict(os.environ, env, clear=True), mock.patch('covey.app.unified.consume') as lark_cli, \
+        with mock.patch('covey.feishu.sdk.available', return_value=False), mock.patch('covey.app.unified.consume') as lark_cli, \
                 mock.patch.object(ws_intake, 'consume', side_effect=AssertionError('sdk')):
             UnifiedBridgeApp.consume_events(bridge, SimpleNamespace(profile='bot'), MENU_EVENT_KEY, lambda e, c: None)
         lark_cli.assert_called_once()
@@ -465,8 +461,7 @@ class SwitchTest(unittest.TestCase):
     def test_off_imports_no_lark_oapi(self):
         code = ("import sys; import covey.feishu.events, covey.feishu.ws_intake, covey.feishu.connections, "
                 "covey.app.health; assert not any(m == 'lark_oapi' or m.startswith('lark_oapi.') for m in sys.modules)")
-        env = {k: v for k, v in os.environ.items() if k not in ('COVEY_EVENT_TRANSPORT', 'LARK_BRIDGE_EVENT_TRANSPORT')}
-        proc = subprocess.run([sys.executable, '-B', '-c', code], cwd=ROOT, env={**env, 'PYTHONPATH': str(ROOT)},
+        proc = subprocess.run([sys.executable, '-B', '-c', code], cwd=ROOT, env={**os.environ, 'PYTHONPATH': str(ROOT)},
                               capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
@@ -474,9 +469,9 @@ class SwitchTest(unittest.TestCase):
         from covey.app.health import bridge_snapshot
         runtime = SimpleNamespace(connection_health={}, availability_health={}, shutdown=threading.Event(),
                                   jobs=SimpleNamespace(queue=SimpleNamespace(qsize=lambda: 0)))
-        with mock.patch.dict(os.environ, {'COVEY_EVENT_TRANSPORT': 'sdk'}):
+        with mock.patch.object(ws_intake, 'active', return_value=True):
             self.assertEqual(bridge_snapshot(runtime, {})['event_transport'], 'sdk')
-        with mock.patch.dict(os.environ, {'COVEY_EVENT_TRANSPORT': 'cli'}):
+        with mock.patch.object(ws_intake, 'active', return_value=False):
             self.assertNotIn('event_transport', bridge_snapshot(runtime, {}))
 
 

@@ -29,17 +29,14 @@ from support.processes import leftover_check
 from support.world import QuestionFixture, TopicFixture, acknowledging_lanes, harness_app, wait_for
 from support.records import run_files
 
-from covey.app import detached, runner_ipc, runner_spawn
+from covey.app import runner_ipc
+from covey.app.turns import detached, runner_spawn
 from covey.app.submission import queue_hint
 from covey.backends.claude.control import ClaudeControl
-from support import require_extension
-
-require_extension()  # Imports the company extension below.
-from covey_internal.maso.control import MasoControl
 from covey.cards.steer_receipts import (CHECK_KIND, REQUEUE_KIND, WITHDRAW_KIND, history_lines, receipt_card,
                                                  stage_line)
-from covey.app.steer_forms import STEER_CLOSED
-from covey.app.steer_receipts_flow import REQUEUE_IN_FLIGHT
+from covey.app.steer.steer_forms import STEER_CLOSED
+from covey.app.steer.steer_receipts_flow import REQUEUE_IN_FLIGHT
 from covey.cards.streaming import STEER_LABEL, build_stop_action_row, steer_label
 from covey.core import run_dir as rd
 from covey.core.deliveries import (REQUEUE, delivery_path, end_unread, offers, read_delivery, reconcile,
@@ -92,8 +89,9 @@ class ClaudeSteerTest(unittest.TestCase):
 
 
 class AwaitingAnswerTest(unittest.TestCase):
-    def test_claude_and_maso_report_a_pending_question(self):
-        for cls, field in ((ClaudeControl, "user_requests"), (MasoControl, "questions")):
+    def test_claude_reports_a_pending_question(self):
+        # Another backend's control (MASO's, its extension's test) says the same through ``awaiting_answer``.
+        for cls, field in ((ClaudeControl, "user_requests"),):
             control = cls.__new__(cls)
             setattr(control, field, {})
             self.assertFalse(control.awaiting_answer)
@@ -126,11 +124,12 @@ class RemoteSteerTest(unittest.TestCase):
         self.answer(ok=False, error="任务正在等待回答问题，请先回答", refused=True)
         with self.assertRaisesRegex(SteerRefused, "等待回答"):
             control.steer("more", "e1")
-        self.answer(ok=False, error="RuntimeError")  # A runner from before "refused": a failure.
+        self.answer(ok=False, error="RuntimeError", refused=False)
         with self.assertRaises(SteerUncertain):
             control.steer("more", "e2")
-        self.answer(ok=False, error="当前不能补充")  # ... and its refusal message.
-        with self.assertRaises(SteerRefused):
+        # Without "refused" (runners from before it, gone since 0.2.0): may have reached the task, never sent again.
+        self.answer(ok=False, error="当前不能补充")
+        with self.assertRaises(SteerUncertain):
             control.steer("more", "e3")
         self.answer(ok=True, held=True)  # The runner keeps it until its task can take it.
         self.assertEqual(control.steer("more", "e4"), "held")
@@ -226,17 +225,17 @@ class ReceiptCardTest(unittest.TestCase):
         record = {"status": "read", "job_id": 277, "text": "x", "saved_at": 100.0, "held_at": 100.5, "sent_at": 107.0,
                   "read_at": 112.0, "topic_id": "t", "token": "a" * 64}
         line = history_lines(record)
-        self.assertEqual([line.index(w) for w in ("已保存", "等任务准备好", "后端已接收", "模型已读取")],
-                         sorted(line.index(w) for w in ("已保存", "等任务准备好", "后端已接收", "模型已读取")))
+        self.assertEqual([line.index(w) for w in ("已保存", "等任务准备好", "已送到", "模型已读取")],
+                         sorted(line.index(w) for w in ("已保存", "等任务准备好", "已送到", "模型已读取")))
 
     def test_a_received_supplement_says_the_model_reads_it_once_its_step_ends(self):
-        # Repo review U6: #1052 and #1078 were read 45 minutes after "✓ 后端已接收": both came while a foreground
+        # Repo review U6: #1052 and #1078 were read 45 minutes after "✓ 已送到": both came while a foreground
         # subagent ran, and Claude Code takes queued input in only once the step it is on returns.
         record = {"status": "sent", "job_id": 1190, "text": "x", "saved_at": 1.0, "sent_at": 2.0,
                   "topic_id": "t", "token": "a" * 64}
         card = text_of(receipt_card(record))
-        self.assertIn("**已补充到这一轮** · 后端已接收 · 当前一步结束后读到", card)
-        self.assertIn("一个子任务）结束后才读到它", card)
+        self.assertIn("**已补充到这一轮** · 已送到 · 做完这一步就读到", card)
+        self.assertIn("（命令或子任务）结束后读取", card)
         read = text_of(receipt_card({**record, "status": "read", "read_at": 3.0}))
         self.assertIn("· 模型已读取", read)
         self.assertNotIn("当前一步结束后读到", read)
@@ -246,7 +245,7 @@ class ReceiptCardTest(unittest.TestCase):
                   "topic_id": "t", "token": "a" * 64}
         card = receipt_card(record, source="来源：#253 排队的消息")
         self.assertIn("**已补充到这一轮**，不再单独排队", text_of(card))
-        self.assertIn("后端已接收", text_of(card))
+        self.assertIn("已送到", text_of(card))
         self.assertNotIn(CHECK_KIND, text_of(card))
         self.assertNotIn("排队中", text_of(card))
         self.assertIn(CHECK_KIND, text_of(receipt_card({**record, "status": "uncertain", "error": "超时"})))
@@ -265,8 +264,8 @@ class ReceiptCardTest(unittest.TestCase):
         self.assertIn(REQUEUE_KIND, card)
         self.assertNotIn(REQUEUE_KIND, text_of(receipt_card({**record, "target_ended": False})))
         self.assertEqual(stage_line(record), "任务已结束，模型没有读到")  # The text reply of a click.
-        self.assertEqual(stage_line({**record, "target_ended": False}), "后端已接收 · 当前一步结束后读到")
-        self.assertEqual(stage_line({**record, "merged": True}), "后端已接收 · 当前一步结束后读到")
+        self.assertEqual(stage_line({**record, "target_ended": False}), "已送到 · 做完这一步就读到")
+        self.assertEqual(stage_line({**record, "merged": True}), "已送到 · 做完这一步就读到")
         unread = {**record, "target_ended": False, "reads": True}
         self.assertIn(CHECK_KIND, text_of(receipt_card(unread)))  # Its task may end outside the worker.
         self.assertNotIn(CHECK_KIND, text_of(receipt_card({**unread, "reads": False})))
@@ -422,6 +421,30 @@ class FormSteerTest(TopicFixture, unittest.TestCase):
         self.submit("e3")  # A repeated callback shows the receipt and never resends.
         self.assertEqual(self.control.steer.call_count, 2)
 
+    def test_a_form_submitted_again_says_once_in_the_thread_that_it_went_in(self):
+        # 2026-12-03: a phone kept showing the filled form for 40 s after its receipt was drawn, and the owner submitted
+        # it twice more while the supplement was already in. A repeat sends nothing again and says so in the thread.
+        self.control.steer.side_effect = None
+        self.app.messenger.reply = mock.Mock(return_value=True)
+        self.submit("e1")
+        self.assertEqual(self.status(), "sent")
+        self.app.messenger.reply.assert_not_called()  # The first submit shows its receipt alone.
+        self.submit("e2")
+        self.submit("e3")
+        self.assertEqual(self.control.steer.call_count, 1)
+        self.assertIn("已补充到这一轮", text_of(self.app.messenger.publish_card.call_args.args[3]))
+        texts = [c.args[2] for c in self.app.messenger.reply.call_args_list]
+        self.assertTrue(texts and all("已经送进这一轮" in t and "不用再提交" in t for t in texts), texts)
+        # One key for the form: Feishu sends the line once however often it is submitted.
+        self.assertEqual(len({c.args[3] for c in self.app.messenger.reply.call_args_list}), 1)
+
+    def test_a_refused_supplement_submitted_again_says_nothing_extra(self):
+        self.app.messenger.reply = mock.Mock(return_value=True)
+        self.submit("e1")
+        self.submit("e2")  # Refused first, then delivered: an ordinary first delivery.
+        self.assertEqual(self.status(), "sent")
+        self.app.messenger.reply.assert_not_called()
+
     def test_a_runner_opens_the_form_before_its_backend_starts(self):
         # The task card exists before the runner's job has started: 补充 must not say the task ended.
         self.job.execution_started = False
@@ -433,6 +456,25 @@ class FormSteerTest(TopicFixture, unittest.TestCase):
         self.assertIn("任务开始前收到，已并入本轮请求", text_of(self.submit("e1").args[3]))
         self.assertEqual(self.status(), "sent")
         self.assertIn("用户在任务开始前补充：\n加一节对比", self.job.prompt_text)
+
+    def test_the_form_is_sent_after_the_click_is_acknowledged_and_none_for_a_task_ended_meanwhile(self):
+        from covey.app.card_lanes import collecting
+
+        open_form = {"chat_id": "oc_chat", "event_id": "open", "action_value": self.value}
+        with collecting() as follow_ups:
+            self.app.interaction.interaction_action(self.ctx_topic, open_form)
+        self.app.messenger.publish_card.assert_not_called()  # A new card: after the acknowledgement (docs/cards.md).
+        for work, _, _ in follow_ups:
+            work()
+        self.assertIn("提交补充", text_of(self.app.messenger.publish_card.call_args.args[3]))
+        self.app.messenger.publish_card.reset_mock()
+        with collecting() as follow_ups:
+            self.app.interaction.interaction_action(self.ctx_topic, {**open_form, "event_id": "open-2"})
+        self.job.cancel_event.set()  # It ended before the follow-up ran.
+        with self.assertRaisesRegex(ValueError, "已结束，不能补充"):
+            for work, _, _ in follow_ups:
+                work()
+        self.app.messenger.publish_card.assert_not_called()
 
     def test_the_card_of_a_task_about_to_start_takes_a_supplement_into_its_request(self):
         # #279: 补充当前任务 on a card that still said 已入队, with nothing ahead in the topic.
@@ -642,9 +684,11 @@ class FerryAccelerationRetiredTest(TopicFixture, unittest.TestCase):
     def test_a_ferry_acceleration_word_is_an_ordinary_message_even_with_the_retired_switch(self):
         """Ferry auto-acceleration is gone: "加速" while a ferry-* turn runs is a new message, as it
         was with the switch off: queued with COVEY_TOPIC_STEER=0, nothing steered; by default it goes into the
-        running turn as any message does (app/steering.py steer_on_arrival), its own words and nothing else."""
+        running turn as any message does (app/steer/steering.py steer_on_arrival), its own words and nothing else."""
         self.start()
-        with mock.patch.dict(os.environ, {"COVEY_FERRY_AUTO_ACCELERATE": "1", "COVEY_TOPIC_STEER": "0"}):
+        with mock.patch("covey.app.steer.steering.topic_steer", return_value=False), \
+                mock.patch("covey.app.submission.topic_steer", return_value=False), \
+                mock.patch.dict(os.environ, {"COVEY_FERRY_AUTO_ACCELERATE": "1"}):
             self.receive("om_boost", "加速", root="om_run")
         queued = self.app.runtime.jobs.queue.get_nowait()
         self.assertEqual(queued.user_text, "加速")
@@ -668,10 +712,10 @@ class QueueStatusTest(unittest.TestCase):
         waiting = SimpleNamespace(job_id=1191, execution_started=False, message_id="om_wait", timings={})
         with tempfile.TemporaryDirectory() as state:
             self.assertEqual(queue_status(Path(state), [running], now=began + 83 * 60 + 5),
-                             "排队中 · 排在 #1190 后面 · #1190 已运行 1小时23分（10:05 开始）")
+                             "排队 · 排在 #1190 后面 · #1190 已运行 1小时23分（10:05 开始）")
             self.assertEqual(queue_status(Path(state), [running, waiting], now=began + 30),
-                             "排队中 · 本话题前方 2 个任务 · #1190 已运行 30秒（10:05 开始）")
-            self.assertEqual(queue_status(Path(state), [waiting]), "排队中 · 排在 #1191 后面")  # Not started yet.
+                             "排队 · 这个话题前面还有 2 件 · #1190 已运行 30秒（10:05 开始）")
+            self.assertEqual(queue_status(Path(state), [waiting]), "排队 · 排在 #1191 后面")  # Not started yet.
 
 
 class QueuedReceiptTest(MergeFormClicks, TopicFixture, unittest.TestCase):
@@ -696,9 +740,9 @@ class QueuedReceiptTest(MergeFormClicks, TopicFixture, unittest.TestCase):
 
     def test_no_second_queue_notice_when_the_card_says_it(self):
         sent = " ".join(str(c) for c in self.app.messenger.send_message.call_args_list)
-        self.assertNotIn("尚未传给", sent)
+        self.assertNotIn("还没交给在做的那件", sent)
         status = find_job_record(self.ctx_topic.state_dir, "om_next")["status_message"]
-        self.assertIn("排队中", status)
+        self.assertIn("排队 · ", status)
 
     def test_a_queued_message_for_a_task_still_starting_is_held_then_sent(self):
         self.running.backend_control.steer = mock.Mock(side_effect=[SteerNotReady("任务刚开始"), None])
@@ -934,6 +978,44 @@ class ReceiptActionTest(TopicFixture, unittest.TestCase):
         self.assertEqual(self.app.steering.enqueue_chat_job.call_count, 2)
         self.assertIn(REQUEUE_KIND, text_of(receipt_card(read_delivery(self.path))))
 
+    def test_requeue_delivery_dedups_history_for_queued_steer_and_receipt_key(self):
+        from covey.core.deliveries import QUEUED_STEER, delivery_token
+        from covey.core.history_storage import append_history
+
+        ctx = self.ctx_topic
+        state = ctx.state_dir
+        topic_id = ctx.topic_id
+        ctx.history_path.parent.mkdir(parents=True, exist_ok=True)
+        append_history(ctx.history_path, "user", "排队转补充的消息", {"message_id": "om_queued_1"})
+        append_history(ctx.history_path, "user", "带回执键的消息", {"message_id": "om_receipt_key"})
+        before = [json.loads(line)["message_id"] for line in ctx.history_path.read_text().splitlines()]
+
+        # Case 1: origin_mid has QUEUED_STEER prefix while history holds the bare message_id.
+        mid1 = QUEUED_STEER + "om_queued_1"
+        path1 = delivery_path(state, topic_id, mid1)
+        rec1 = {
+            "status": "refused", "text": "排队转补充的消息", "topic_id": topic_id, "chat_id": "oc_chat",
+            "job_id": 1, "job_key": "om_run", "token": delivery_token(topic_id, mid1),
+            "mid": mid1, "saved_at": time.time(), "requeue": {"text": "排队转补充的消息", "prompt": "排队转补充的消息"},
+        }
+        save_delivery(path1, rec1)
+        self.app.steering._requeue(ctx, "oc_chat", path1, rec1)
+
+        # Case 2: receipt["key"] matches existing history row even when mid differs.
+        mid2 = "steer-alt-2"
+        path2 = delivery_path(state, topic_id, mid2)
+        rec2 = {
+            "status": "refused", "text": "带回执键的消息", "topic_id": topic_id, "chat_id": "oc_chat",
+            "job_id": 1, "job_key": "om_run", "token": delivery_token(topic_id, mid2),
+            "mid": mid2, "receipt": {"kind": "job", "key": "om_receipt_key"}, "saved_at": time.time(),
+            "requeue": {"text": "带回执键的消息", "prompt": "带回执键的消息"},
+        }
+        save_delivery(path2, rec2)
+        self.app.steering._requeue(ctx, "oc_chat", path2, rec2)
+
+        after = [json.loads(line)["message_id"] for line in ctx.history_path.read_text().splitlines()]
+        self.assertEqual(after, before)
+
 
 class RunningTaskFormTest(QuestionFixture, unittest.TestCase):
 
@@ -1052,7 +1134,7 @@ class UnreadAtTheEndTest(TopicFixture, unittest.TestCase):
         order = []
         end = self.app.steering.end_unread_steers
         self.app.steering.end_unread_steers = lambda ctx, job, **kw: order.append("marked") or end(ctx, job, **kw)
-        with mock.patch("covey.app.turn_delivery.TurnDelivery.deliver",
+        with mock.patch("covey.app.turns.turn_delivery.TurnDelivery.deliver",
                         autospec=True, side_effect=lambda *a, **k: order.append("delivered")):
             self.run_turn(steer_reads=True)
         self.assertEqual(order, ["delivered", "marked"])
@@ -1182,10 +1264,10 @@ class QueuedSteerTest(MergeFormClicks, TopicFixture, unittest.TestCase):
         with mock.patch.object(self.app.cards, "create_streaming_reply", return_value=None) as create:
             third = self.third_message()
         # The card's first line says where the message goes; its 补充 button names the task it sends it into.
-        self.assertEqual(create.call_args.kwargs["status"], f"这句话会在 #{self.queued.job_id} 结束后单独执行")
+        self.assertEqual(create.call_args.kwargs["status"], f"排队 · 这句话会在 #{self.queued.job_id} 结束后单独执行")
         self.assertIn(f"点“现在补给 #{self.queued.job_id}”，这句话马上交给 #{self.queued.job_id}", create.call_args.args[2])
         # U3: how long the task running ahead of it has run, and since when.
-        self.assertIn(f"排队中 · 本话题前方 2 个任务 · #{self.running.job_id} 已运行 2分0", create.call_args.args[2])
+        self.assertIn(f"排队 · 这个话题前面还有 2 件 · #{self.running.job_id} 已运行 2分0", create.call_args.args[2])
         restored = runner_spawn.load_job(json.loads(json.dumps(runner_spawn.dump_job(third))))
         self.assertEqual(restored.steer_target_job_id, self.queued.job_id)
         self.assertEqual(find_job_record(self.ctx_topic.state_dir, third.message_id)["steer_target_job_id"],
@@ -1233,8 +1315,9 @@ class QueuedSteerTest(MergeFormClicks, TopicFixture, unittest.TestCase):
 
 class ArrivalSteerTest(TopicFixture, unittest.TestCase):
     """COVEY_TOPIC_STEER (on by default): a message sent in a topic while its task runs goes into that task the way a
-    click on its queued card's 补充 sends it (app/steering.py steer_on_arrival): the message itself, one delivery
-    record, the card the receipt; what sends nothing leaves it queued as the next round, the card saying why."""
+    click on its queued card's 补充 sends it (app/steer/steering.py steer_on_arrival): the message itself, one delivery
+    record, DONE on the message and 已补充 on the task's card (no card of its own, B7); what sends nothing leaves it queued as
+    the next round, a card of its own saying why and 没送到 on the task's."""
 
     def setUp(self):
         super().setUp()
@@ -1254,6 +1337,17 @@ class ArrivalSteerTest(TopicFixture, unittest.TestCase):
         self.app.cards.update_job_streaming_reply = mock.Mock(return_value=True)
         self.app.cards.update_card_activity = mock.Mock(return_value=True)
         self.app.cards.set_task_element = mock.Mock(return_value=True)
+        self.running.progress = SimpleNamespace(card_id="card-run", message_id="msg-run", sequence=1, disabled=False)
+
+    def line_on_task(self):
+        """The 最新补充 line the running task's card was given last."""
+        calls = [c for c in self.app.cards.set_task_element.call_args_list if c.args[2].get("element_id") == "latest_request"]
+        return calls[-1].args[2]["content"] if calls else ""
+
+    def said(self):
+        """What was sent to the topic since the first task was acknowledged."""
+        return [str(c.args[2]) for c in self.app.messenger.send_message.call_args_list
+                if "轮到就开始" not in str(c.args[2])]
 
     def card(self, ctx, job, content, **kwargs):
         self.drawn[job.message_id] = (content, kwargs.get("status", ""))
@@ -1275,10 +1369,10 @@ class ArrivalSteerTest(TopicFixture, unittest.TestCase):
         return [job for job in self.app.runtime.jobs.topic_jobs(self.running.topic_id, "oc_chat") if job is not self.running]
 
     def synchronous(self):
-        return mock.patch("covey.app.steering.background.start", side_effect=lambda _, fn, *a: fn(*a))
+        return mock.patch("covey.app.steer.steering.background.start", side_effect=lambda _, fn, *a: fn(*a))
 
     def ended(self):
-        """The running task's end, as its worker settles its supplements (app/worker.py end_unread_steers)."""
+        """The running task's end, as its worker settles its supplements (app/turns/worker.py end_unread_steers)."""
         from covey.core.jobs import context_for_job
         with self.synchronous():
             self.app.steering.end_unread_steers(context_for_job(self.ctx, self.running), self.running)
@@ -1288,12 +1382,11 @@ class ArrivalSteerTest(TopicFixture, unittest.TestCase):
         self.control.steer.assert_called_once_with("等一下，别改那个文件", "queued-steer-om_next")
         self.assertTrue(queued.cancelled_before_start)
         self.assertEqual(self.others(), [])
-        # Its card said where it was going, then became the receipt: into #N, no round of its own.
-        self.assertEqual(self.drawn["om_next"][1], f"正在补充到 #{self.running.job_id}")
-        self.assertNotIn("现在补给", self.drawn["om_next"][0])
-        receipt = self.receipt()
-        self.assertIn("已补充到这一轮**，不另开一轮", receipt)
-        self.assertIn(f"来源：#{self.running.job_id} 在做时发到话题里的消息，自动作为补充交给它", receipt)
+        # B7: no card of its own and no receipt card (DONE on the message says it went in), the task's card says 已补充.
+        self.assertNotIn("om_next", self.drawn)
+        self.app.cards.replace_record_card.assert_not_called()
+        self.assertEqual(self.said(), [])
+        self.assertIn("已补充 · 等一下，别改那个文件", self.line_on_task())
         record = find_job_record(self.ctx_topic.state_dir, "om_next")
         self.assertEqual((record["status"], record["merged_into_job_id"]), ("cancelled", self.running.job_id))
         delivery = self.delivery("om_next")
@@ -1304,6 +1397,38 @@ class ArrivalSteerTest(TopicFixture, unittest.TestCase):
         self.assertFalse([c for c in self.app.messenger.send_message.call_args_list if "已排队" in str(c)])
         self.app.process_reply_job(queued, self.ctx)
         self.assertEqual(len(self.backend.calls), 0)  # It never runs as a round of its own.
+
+    def test_a_question_a_quick_look_takes_goes_neither_into_the_task_nor_into_the_history(self):
+        # 忙时快问 (T1213, app/steer/quick_ask.py take): taken, nothing of the topic changes; not taken, a 补充 as before.
+        taken = []
+        self.app.quick_ask = lambda app, ctx, event, text: taken.append((event["message_id"], text)) or True
+        self.receive("om_q", "进度怎么样了", root="om_run", thread="omt_run")
+        self.assertEqual(taken, [("om_q", "进度怎么样了")])
+        self.control.steer.assert_not_called()
+        self.assertEqual(self.others(), [])
+        self.assertNotIn("进度怎么样了", self.ctx_topic.history_path.read_text())
+        self.app.quick_ask = lambda *args: False
+        self.say("om_q2", "进度怎么样了")
+        self.control.steer.assert_called_once_with("进度怎么样了", "queued-steer-om_q2")
+
+    def test_the_look_reads_the_owners_own_words_not_the_threads_root_appended(self):
+        # The review (T1213): a reply in a thread has parent_id = its root, and the model's text carries the root as
+        # background; the look judges the owner's words alone, or it never takes a real one.
+        taken = []
+        self.app.quick_ask = lambda app, ctx, event, text: taken.append(text) or True
+        self.app.handle_event({"chat_id": "oc_chat", "sender_id": "ou_user", "message_id": "om_q", "content": "进度怎么样了",
+                               "root_id": "om_run", "thread_id": "omt_run", "parent_id": "om_run"}, self.ctx,
+                              fetch_message_details=False)
+        self.assertEqual(taken, ["进度怎么样了"])
+
+    def test_a_message_handed_on_from_a_looks_card_is_never_looked_at_again(self):
+        hook = mock.Mock(return_value=True)
+        self.app.quick_ask = hook
+        self.app.handle_event({"chat_id": "oc_chat", "sender_id": "ou_user", "message_id": "om_q", "content": "进度怎么样了",
+                               "root_id": "om_run", "thread_id": "omt_run"}, self.ctx, fetch_message_details=False,
+                              again=True)
+        hook.assert_not_called()
+        self.control.steer.assert_called_once_with("进度怎么样了", "queued-steer-om_q")
 
     def test_several_messages_in_a_row_each_go_in_once_in_order(self):
         for n in range(3):
@@ -1318,16 +1443,19 @@ class ArrivalSteerTest(TopicFixture, unittest.TestCase):
         self.assertEqual(self.others(), [])
 
     def test_a_task_closing_takes_nothing_and_the_message_stays_queued_saying_why(self):
-        self.control.steer.side_effect = SteerRefused("任务正在收尾，不能再补充；请在本轮结束后发送下一轮要求")
+        self.control.steer.side_effect = SteerRefused("这一轮在收尾，收不了补充了；等它做完再发")
         queued = self.say("om_late", "再加一项")
         self.assertFalse(queued.cancelled_before_start)
         self.assertEqual(self.others(), [queued])
-        notice = self.app.cards.update_job_streaming_reply.call_args.args[2]
-        self.assertIn(f"⚠️ 没有补充到 #{self.running.job_id}：任务正在收尾，不能再补充", notice)
+        # Not in: now it gets its card, which says why, and the task's card says 没送到 (B7).
+        notice, status = self.drawn["om_late"]
+        self.assertIn(f"没有补充到 #{self.running.job_id}：这一轮在收尾，收不了补充了", notice)
+        self.assertNotIn("⚠", notice)
         self.assertNotIn("请在本轮结束后", notice)
         self.assertIn(f"点“现在补给 #{self.running.job_id}”", notice)
-        self.app.cards.update_card_activity.assert_called_once_with(
-            mock.ANY, queued, f"这句话会在 #{self.running.job_id} 结束后单独执行")
+        self.assertEqual(status, f"排队 · 这句话会在 #{self.running.job_id} 结束后单独执行")
+        self.assertEqual(queued.progress.card_id, "card-om_late")
+        self.assertIn("没送到 · 再加一项：没有补充到", self.line_on_task())
         self.assertEqual(self.delivery("om_late")["status"], "refused")
         self.ended()  # Nothing was sent: it is the next round already, never queued a second time.
         self.assertEqual(self.others(), [queued])
@@ -1340,7 +1468,8 @@ class ArrivalSteerTest(TopicFixture, unittest.TestCase):
         queued = self.say("om_wait", "先这样")
         self.control.steer.assert_not_called()
         self.assertEqual(self.others(), [queued])
-        self.assertIn(f"没有补充到 #{self.running.job_id}：它在等回答", self.app.cards.update_job_streaming_reply.call_args.args[2])
+        self.assertIn(f"没有补充到 #{self.running.job_id}：它在等回答", self.drawn["om_wait"][0])
+        self.assertIn("没送到", self.line_on_task())
         self.assertIsNone(self.delivery("om_wait"))
 
     def test_a_task_whose_answer_is_final_takes_nothing_and_the_message_runs_next(self):
@@ -1348,17 +1477,17 @@ class ArrivalSteerTest(TopicFixture, unittest.TestCase):
         queued = self.say("om_after", "再看一下")
         self.control.steer.assert_not_called()
         self.assertEqual(self.others(), [queued])
-        self.assertIn(f"没有补充到 #{self.running.job_id}：它已经结束", self.app.cards.update_job_streaming_reply.call_args.args[2])
-        self.app.cards.update_card_activity.assert_called_once_with(
-            mock.ANY, queued, f"这句话会在 #{self.running.job_id} 结束后单独执行")
+        self.assertIn(f"没有补充到 #{self.running.job_id}：它已经结束", self.drawn["om_after"][0])
+        self.assertEqual(self.drawn["om_after"][1], f"排队 · 这句话会在 #{self.running.job_id} 结束后单独执行")
 
     def test_with_the_switch_off_it_is_queued_as_before(self):
-        with mock.patch.dict(os.environ, {"COVEY_TOPIC_STEER": "0"}):
+        with mock.patch("covey.app.steer.steering.topic_steer", return_value=False), \
+                mock.patch("covey.app.submission.topic_steer", return_value=False):
             queued = self.say("om_next", "顺便看下日志")
         self.control.steer.assert_not_called()
         self.assertEqual(self.others(), [queued])
         body, status = self.drawn["om_next"]
-        self.assertEqual(status, f"这句话会在 #{self.running.job_id} 结束后单独执行")
+        self.assertEqual(status, f"排队 · 这句话会在 #{self.running.job_id} 结束后单独执行")
         self.assertIn(f"点“现在补给 #{self.running.job_id}”，这句话马上交给 #{self.running.job_id}", body)
         self.assertIsNone(self.delivery("om_next"))
 
@@ -1367,21 +1496,22 @@ class ArrivalSteerTest(TopicFixture, unittest.TestCase):
         queued = self.say("om_next", "顺便看下日志")
         self.control.steer.assert_not_called()
         self.assertEqual(self.others(), [queued])
-        self.assertEqual(self.drawn["om_next"][1], f"这句话会在 #{self.running.job_id} 结束后单独执行")
-        self.assertIn("这条消息排在前面的任务之后执行", self.drawn["om_next"][0])
+        self.assertEqual(self.drawn["om_next"][1], f"排队 · 这句话会在 #{self.running.job_id} 结束后单独执行")
+        self.assertIn("这条消息排在前面的任务后面", self.drawn["om_next"][0])
 
     def test_a_supplement_that_went_in_puts_a_done_reaction_on_the_owners_message(self):
         self.app.messenger.react = mock.Mock(return_value="rid")
         self.say("om_next", "等一下，别改那个文件")
         self.app.messenger.react.assert_called_once_with(self.ctx.profile, "om_next", "DONE")
-        self.assertIn("已补充到", self.receipt())  # The receipt card stays.
+        self.assertNotIn("om_next", self.drawn)  # DONE is the whole receipt.
+        self.app.cards.replace_record_card.assert_not_called()
 
     def test_a_reaction_that_fails_leaves_the_supplement_in_and_its_receipt(self):
         self.app.messenger.react = mock.Mock(side_effect=RuntimeError("feishu down"))
         queued = self.say("om_next", "x")
         self.assertTrue(queued.cancelled_before_start)
         self.assertEqual(self.delivery("om_next")["status"], "sent")
-        self.assertIn("已补充到", self.receipt())
+        self.assertIn("已补充", self.line_on_task())  # The task's card still says it.
 
     def test_no_reaction_when_it_was_refused(self):
         self.app.messenger.react = mock.Mock(return_value="rid")
@@ -1402,7 +1532,22 @@ class ArrivalSteerTest(TopicFixture, unittest.TestCase):
         self.running.backend_control = None  # Started, its backend not up yet: held.
         self.say("om_held", "c")
         self.assertEqual(self.delivery("om_held")["status"], "held")
-        self.app.messenger.react.assert_not_called()
+        # Waiting for its task: OneSecond, not DONE (``settle_steer`` puts DONE on once it is in).
+        self.app.messenger.react.assert_called_once_with("unit", "om_held", "OneSecond")
+
+    def test_a_held_one_gets_done_on_its_message_once_it_is_in(self):
+        # B7: no card of its own, so OneSecond (held) turns into DONE (sent) on the message itself.
+        self.app.messenger.react = mock.Mock(return_value="rid")
+        self.app.messenger.reaction_ids = mock.Mock(return_value=["r1"])
+        self.app.messenger.unreact = mock.Mock(return_value=True)
+        self.running.backend_control = None
+        self.say("om_held", "c")
+        self.assertNotIn("om_held", self.drawn)
+        with self.synchronous():
+            self.app.steering.settle_steer(self.ctx_topic, self.running, "queued-steer-om_held", status="sent", error="")
+        self.assertEqual([c.args[1:] for c in self.app.messenger.react.call_args_list],
+                         [("om_held", "OneSecond"), ("om_held", "DONE")])
+        self.app.messenger.unreact.assert_called_once_with(self.ctx.profile, "om_held", "r1")
 
     def test_an_unconfirmed_one_never_runs_again_and_keeps_its_check(self):
         self.control.steer.side_effect = RuntimeError("connection lost")
@@ -1410,7 +1555,9 @@ class ArrivalSteerTest(TopicFixture, unittest.TestCase):
         self.assertTrue(queued.cancelled_before_start)
         delivery = self.delivery("om_next")
         self.assertEqual(delivery["status"], "uncertain")
-        self.assertIn(CHECK_KIND, self.receipt())
+        self.assertNotIn("om_next", self.drawn)
+        self.assertEqual(self.said(), ["这条补充送达没有确认，不会自动重发。需要的话再说一次。"])
+        self.assertIn("未确认", self.line_on_task())
         self.ended()
         self.assertEqual(self.others(), [])  # Rule 6: it may have arrived, so it is never queued by itself.
 
@@ -1423,9 +1570,7 @@ class ArrivalSteerTest(TopicFixture, unittest.TestCase):
                          ("等一下，别改那个文件", "等一下，别改那个文件", "ou_user", self.running.topic_id))
         delivery = self.delivery("om_next")
         self.assertEqual((delivery["requeue_state"], delivery["requeued_job_id"]), ("queued", again.job_id))
-        receipt = self.receipt()
-        self.assertIn("上一轮结束前没有读到这条补充**，已排成新一轮", receipt)
-        self.assertNotIn(REQUEUE_KIND, receipt)
+        self.assertEqual(self.said(), [])  # Its own turn's card is the sign (B7: no receipt card to repaint).
         # Once: the end again, the Bridge after a runner, a restart, a click queue nothing more.
         self.ended()
         detached.queue_lost(self.app, self.running, self.ctx)
@@ -1439,8 +1584,8 @@ class ArrivalSteerTest(TopicFixture, unittest.TestCase):
         self.say("om_next", "等一下")
         self.running.cancel_event.set()  # The owner stopped the turn and what came with it.
         self.ended()
-        self.assertEqual(self.others(), [])
-        self.assertIn(REQUEUE_KIND, self.receipt())  # 重新排队 is offered, nothing queued by itself.
+        self.assertEqual(self.others(), [])  # Nothing queued by itself.
+        self.assertEqual(self.said(), ["这条补充没有送到：任务已结束，模型没有读到。需要的话再说一次。"])
         self.assertNotIn("requeue_next", self.delivery("om_next"))
 
     def test_one_held_until_the_task_could_take_it_becomes_the_next_round_when_it_ends_first(self):
@@ -1454,7 +1599,6 @@ class ArrivalSteerTest(TopicFixture, unittest.TestCase):
         again, = self.others()
         self.assertEqual(again.user_text, "先别动配置")
         self.assertEqual(self.delivery("om_next")["requeued_job_id"], again.job_id)
-        self.assertIn("上一轮没有收到这条补充**，已排成新一轮", self.receipt())
 
     def test_a_task_runner_marks_it_and_its_bridge_queues_it(self):
         self.say("om_next", "等一下")
@@ -1464,9 +1608,8 @@ class ArrivalSteerTest(TopicFixture, unittest.TestCase):
         self.assertTrue(self.delivery("om_next")["requeue_next"])
         # Its own mark: a release before it reads every requeue_auto as the butler's.
         self.assertNotIn("requeue_auto", self.delivery("om_next"))
-        self.assertIn("正在排成新一轮", self.receipt())
-        self.assertNotIn(REQUEUE_KIND, self.receipt())
-        with mock.patch.dict(os.environ, {"COVEY_TOPIC_STEER": "0"}):
+        self.assertEqual(self.said(), [])  # On its way to a round of its own: nothing to say.
+        with mock.patch("covey.app.steer.steering.topic_steer", return_value=False):
             detached.queue_lost(self.app, self.running, self.ctx)  # Off: the Bridge reads none of them.
         self.assertEqual(self.others(), [])
         with self.synchronous():
@@ -1490,7 +1633,7 @@ class ArrivalSteerTest(TopicFixture, unittest.TestCase):
         self.assertTrue(butler.steering.queue_stranded.call_args.kwargs["butler"])
 
     def test_a_recall_of_one_that_went_in_tells_its_task(self):
-        from covey.app import source_watch
+        from covey.app.steer import source_watch
         self.say("om_next", "等一下，别改那个文件")
         self.assertEqual(source_watch.steer_target(self.app.runtime, self.ctx_topic.state_dir, "oc_chat", "om_next"),
                          (self.running.job_id, self.running.topic_id))
@@ -1529,7 +1672,7 @@ class ArrivalRuleTest(unittest.TestCase):
         self.assertTrue(steers_on_arrival(self.job(), [ended]))  # Ended, not gone yet: tried, the card says why.
         self.assertFalse(steers_on_arrival(self.job(steer_target_job_id=3), [self.target()]))  # Bound to another.
         self.assertFalse(steers_on_arrival(self.job(harness_capabilities=HarnessCapabilities()), [self.target()]))
-        with mock.patch.dict(os.environ, {"COVEY_TOPIC_STEER": "0"}):
+        with mock.patch("covey.app.submission.topic_steer", return_value=False):
             self.assertFalse(steers_on_arrival(self.job(), [self.target()]))
         with mock.patch("covey.app.submission.traits_of", return_value=butler.BUTLER):
             self.assertFalse(steers_on_arrival(self.job(), [self.target()]))  # The butler's go their own way.
@@ -1540,7 +1683,7 @@ class QueuedLabelTest(TopicFixture, unittest.TestCase):
     runs, a click supplements that task, and the label says 补充 again."""
 
     def started(self, label="现在补给 #1"):
-        from covey.app.task_card import StreamingReply
+        from covey.app.clicks.task_card import StreamingReply
         self.receive("om_a", "one")
         job = self.app.runtime.jobs.queue.get_nowait()
         job.execution_started = True
@@ -1577,15 +1720,62 @@ class QueuedLabelTest(TopicFixture, unittest.TestCase):
         self.assertEqual(actions, ["activity", "answer"])
 
     def test_the_card_remembers_the_label_it_was_drawn_with(self):
-        from covey.app.submission import queued_line
+        from covey.app.submission import queued_status
         from covey.cards.streaming import build_stream_card
         self.receive("om_a", "one")
         job = self.app.runtime.jobs.queue.get_nowait()
         job.steer_target_job_id, job.harness_capabilities = 7, HarnessCapabilities(steering=True)
         stream = self.app.cards.stream
-        card = build_stream_card("排队中", "任务", stream, job=job, include_stop_action=True, status=queued_line(job))
+        card = build_stream_card("排队中", "任务", stream, job=job, include_stop_action=True, status=queued_status(job))
         self.assertIn("这句话会在 #7 结束后单独执行", text_of(card))
         self.assertEqual(stream._progress(card, "card-q", "om_q").steer_label, "现在补给 #7")
         job.execution_started = True
         running = build_stream_card("执行中", "任务", stream, job=job, include_stop_action=True)
         self.assertEqual(stream._progress(running, "card-r", "om_r").steer_label, "")
+
+
+class ButlerEditRequeueTest(TopicFixture, unittest.TestCase):
+    """Unaliased butler edit supplements auto-requeue back into the butler topic without creating a numbered topic."""
+
+    def test_unaliased_edit_supplement_stays_in_butler_topic_and_records_history(self):
+        from covey.core.butler import butler_topic_id
+        from covey.core.deliveries import delivery_token
+        from covey.core.topics import topic_files
+
+        chat = "oc_private"
+        butler_tid = butler_topic_id(chat)
+        state = self.ctx.state_dir
+        self.app.harness.context = self.ctx
+        tpath = state / "topics" / butler_tid / "topic.json"
+        tpath.parent.mkdir(parents=True, exist_ok=True)
+        tpath.write_text(json.dumps({
+            "topic_id": butler_tid, "chat_id": chat, "main_thread": True,
+            "workspace_name": self.ctx.workspace_name, "workdir": str(self.ctx.workdir),
+            "harness_id": self.app.spec.name, "binding_revision": 1,
+        }))
+
+        mid = "edit-om_card123-1796458598020"
+        path = delivery_path(state, butler_tid, mid)
+        text = "【用户编辑了刚才的消息】修改后的全文如下，以它为准：\n\n真实卡片内容"
+        record = {
+            "status": "refused", "text": text, "topic_id": butler_tid, "chat_id": chat,
+            "job_id": 11, "job_key": "om_orig", "token": delivery_token(butler_tid, mid),
+            "mid": mid, "saved_at": time.time(), "requeue_auto": True,
+            "requeue": {"text": text, "prompt": text, "sender_id": "ou_owner"},
+        }
+        save_delivery(path, record)
+
+        with mock.patch.dict(os.environ, {"COVEY_BUTLER": "1"}):
+            queued = self.app.steering._queue_marked(self.ctx, [(path, record)], chat, "butler end")
+            self.assertEqual(len(queued), 1)
+            # Only the butler topic exists; no orphan numbered topic was spawned.
+            self.assertEqual([p.parent.name for p in topic_files(state)], [butler_tid])
+            job = self.app.runtime.jobs.queue.get_nowait()
+            self.assertEqual(job.topic_id, butler_tid)
+            # Synthetic edit-* message id unwraps to its real Feishu message ID for replies.
+            target_ctx = self.app.submission.event_context(self.app.harness.context, {"chat_id": chat, "message_id": mid})
+            self.assertEqual(target_ctx.reply_to_message_id, "om_card123")
+            # Missing user row was recorded in the target topic's history.jsonl.
+            hist = [json.loads(line) for line in (state / "topics" / butler_tid / "history.jsonl").read_text().splitlines()]
+            self.assertEqual(len(hist), 1)
+            self.assertEqual((hist[0]["role"], hist[0]["message_id"], hist[0]["content"]), ("user", mid, text))

@@ -1,0 +1,145 @@
+/* 记忆画布（MemoryCanvas.tsx、CanvasMoveMenu.tsx 等编辑器零件）：全量 @layer ui / @layer phone 与 --ui-* 令牌 */
+@layer ui {
+  .cv .mcv{display:flex;flex-direction:column;min-width:0}
+  .cv .mcv.hide{display:none}
+  .cv .mcv .mcv-doc{outline:none;display:flex;flex-direction:column;padding:0 0 6px;min-width:0;caret-color:var(--ui-brand)}
+
+  /* 组 */
+  .cv .mcv-ghead:empty{display:none}
+  .cv .mcv-gh{display:flex;align-items:center;gap:8px;width:100%;min-height:40px;padding:12px 2px 2px;border:0;border-top:1px solid var(--ui-line);background:none;color:var(--ui-ink);text-align:left;font:inherit;cursor:pointer;box-sizing:border-box}
+  .cv .mcv-gh.static{cursor:default}
+  .cv .mcv-sec{min-width:0}
+  .cv .mcv-sec:first-child .mcv-gh{border-top:0;padding-top:4px}
+  .cv .mcv-gt{flex:0 1 auto;min-width:0;font-size:14px;line-height:20px;font-weight:600;overflow-wrap:anywhere}
+  .cv .mcv-gn{flex-shrink:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px;color:var(--ui-ink-2)}
+  .cv .mcv-chev{flex:none;width:6px;height:6px;margin:0 4px 2px 2px;border-right:1.5px solid var(--ui-ink-2);border-bottom:1.5px solid var(--ui-ink-2);transform:rotate(-45deg);transition:transform .15s}
+  .cv .mcv-chev.open{transform:rotate(45deg);margin-bottom:4px}
+  .cv .mcv-sec.gclosed:not(.first){display:none}
+  .cv .mcv-sec.gclosed :is(.mcv-shead,.mcv-items,.mcv-foot,.mcv-shelfbox){display:none}
+
+  /* 节 */
+  .cv .mcv-sh{display:flex;align-items:baseline;gap:4px 8px;flex-wrap:wrap;width:100%;min-height:30px;padding:8px 2px 2px;border:0;background:none;color:var(--ui-ink-2);font:inherit;font-size:12px;line-height:18px;text-align:left;cursor:pointer;box-sizing:border-box}
+  .cv .mcv-sh .mcv-chev{align-self:center;margin-bottom:0;width:5px;height:5px}
+  .cv .mcv-sh .mcv-chev.open{margin-bottom:4px}
+  .cv .mcv-sh:hover .mcv-st{color:var(--ui-ink)}
+  .cv .mcv-st{font-weight:500;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex-shrink:0}
+  .cv .mcv-hint{font-size:12px;color:var(--ui-ink-2);min-width:0;overflow-wrap:anywhere}
+  .cv .mcv-sec.closed :is(.mcv-items,.mcv-foot){display:none}
+  .cv .mcv-items{display:flex;flex-direction:column}
+
+  /* 一条 */
+  .cv .mcv-item{position:relative;display:flex;flex-direction:column;padding:4px 8px 4px 24px;border-radius:var(--ui-r-ctl);transition:background-color .15s}
+  .cv .mcv-item+.mcv-item::before{content:'';position:absolute;left:24px;right:8px;top:0;height:1px;background:var(--ui-line);pointer-events:none}
+  .cv .ProseMirror-focused .mcv-item.cur{background:var(--ui-brand-tint)}
+  .cv .ProseMirror-focused .mcv-item.cur::before,.cv .ProseMirror-focused .mcv-item.cur+.mcv-item::before{opacity:0}
+  .cv .mcv-body{display:flex;align-items:flex-start;gap:8px;min-width:0}
+  .cv .mcv-text{flex:1;min-width:0;font-size:14px;line-height:22px;color:var(--ui-ink);white-space:pre-wrap;overflow-wrap:anywhere;outline:none}
+  .cv .mcv-item.is-empty .mcv-text::before{content:attr(data-ph);float:left;height:0;max-width:100%;color:var(--ui-ink-2);opacity:.7;pointer-events:none;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cv .mcv-tags{display:flex;align-items:center;gap:4px;flex-shrink:0;padding-top:2px;user-select:none}
+  .cv .mcv-tags:empty{display:none}
+  .cv .mcv-tag{flex-shrink:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px;line-height:18px;padding:0 6px;border-radius:var(--ui-r-chip);background:var(--ui-field);color:var(--ui-ink-2)}
+  /* 字数计数仅在编辑态显示 */
+  .cv .mcv-count{display:none;flex-shrink:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;padding-top:2px;font:11px/18px var(--mono);color:var(--ui-ink-2);user-select:none}
+  .cv .mcv-count.over{color:var(--ui-err-ink)}
+  .cv .ProseMirror-focused .mcv-item.cur .mcv-count.show,.cv .mcv-item.is-dirty .mcv-count.show{display:inline}
+  /* 改过没存：行首一个小点 */
+  .cv .mcv-item.is-dirty::after,.cv .mcv-item.is-sent::after{content:'';position:absolute;left:10px;top:13px;width:6px;height:6px;border-radius:3px;background:var(--ui-brand);opacity:.75;pointer-events:none}
+  .cv .mcv-item.is-sent::after{opacity:.3}
+  .cv .mcv-item.is-over::after{background:var(--ui-err);opacity:1}
+  .cv .mcv-item.has-conflict{box-shadow:inset 2px 0 0 var(--ui-warn)}
+  .cv .mcv-item.flash{animation:mcv-flash 2.2s ease-out}
+
+  /* 行首把手 */
+  .cv .mcv-grip{position:absolute;left:4px;top:6px;width:14px;height:20px;border-radius:4px;cursor:grab;opacity:0;user-select:none;background-image:radial-gradient(circle,var(--ui-ink-3) 1.1px,transparent 1.3px);background-size:5px 5px;background-position:2px 2px;transition:opacity .12s}
+  .cv .mcv-grip:active{cursor:grabbing}
+  .cv .mcv-drop{background:var(--ui-brand)}
+
+  /* 悬停时行尾的微操作 */
+  .cv .mcv-hov{position:absolute;right:4px;top:3px;display:none;align-items:center;gap:4px;padding:1px 2px 1px 10px;border-radius:var(--ui-r-ctl);background:linear-gradient(90deg,transparent,var(--ui-surface) 10px);user-select:none}
+  .cv .ProseMirror-focused .mcv-item.cur .mcv-hov{display:flex;position:static;justify-content:flex-end;padding:2px 0 0;background:none}
+  @media (hover:hover){
+    .cv .mcv-item:hover .mcv-grip{opacity:.9}
+    .cv .mcv-item:hover .mcv-hov{display:flex}
+    .cv .ProseMirror-focused .mcv-item.cur:hover .mcv-hov{display:none}
+    .cv .mcv-item.is-dirty:hover::after{opacity:0}
+  }
+
+  /* 光标在的那一条下面一行 */
+  .cv .mcv-meta{display:none;flex-wrap:wrap;align-items:center;gap:4px 10px;padding:4px 0 2px;font-size:12px;line-height:18px;color:var(--ui-ink-2);user-select:none}
+  .cv .ProseMirror-focused .mcv-item.cur .mcv-meta,.cv .mcv-item.has-conflict .mcv-meta{display:flex}
+  .cv .mcv-meta:empty{display:none}
+  .cv .mcv-why{min-width:0;overflow-wrap:anywhere}
+  .cv .mcv-warn{color:var(--ui-warn-ink);min-width:0;overflow-wrap:anywhere}
+  .cv .mcv-from{flex-shrink:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--ui-ink-2);font-size:12px}
+  .cv a.mcv-from{text-decoration:underline;text-underline-offset:2px}
+  .cv a.mcv-from:hover{color:var(--ui-ink)}
+  .cv .mcv-code{flex-shrink:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:11px;color:var(--ui-ink-2)}
+  .cv .mcv-mini{flex-shrink:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;height:24px;padding:0 8px;border:1px solid var(--ui-line-strong);border-radius:var(--ui-r-chip);background:var(--ui-surface);color:var(--ui-ink);font:inherit;font-size:12px;line-height:22px;cursor:pointer}
+  .cv .mcv-mini:hover:not(:disabled){background:var(--ui-hover)}
+  .cv .mcv-mini:disabled{opacity:.5;cursor:not-allowed}
+  .cv .mcv-mini.danger{color:var(--ui-err-ink)}
+  .cv :is(.mcv-mini,.mcv-gh,.mcv-sh,.mcv-add):focus-visible{outline:2px solid var(--ui-ring);outline-offset:1px}
+
+  /* 每节末尾一行「＋ 记一条」 */
+  .cv .mcv-foot{display:flex;min-height:28px;padding:0 0 2px;box-sizing:border-box}
+  .cv .mcv-add{border:0;background:none;padding:4px 8px 4px 24px;min-height:26px;color:var(--ui-ink-3);font:inherit;font-size:12px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;border-radius:var(--ui-r-chip)}
+  .cv .mcv-add:hover{color:var(--ui-ink)}
+
+  /* 已收起 N 条 */
+  .cv .mcv-shelfbox:empty{display:none}
+  .cv .mcv-shelf summary{list-style:none;cursor:pointer;padding:4px 2px 4px 24px;color:var(--ui-ink-2);font-size:12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+  .cv .mcv-shelf summary::-webkit-details-marker{display:none}
+  .cv .mcv-shelf summary::before{content:'›';display:inline-block;margin-right:6px;transition:transform .15s}
+  .cv .mcv-shelf[open] summary::before{transform:rotate(90deg)}
+  .cv .mcv-shelf ul{list-style:none;margin:0;padding:0}
+  .cv .mcv-shelf li{display:flex;align-items:center;gap:8px;padding:4px 4px 4px 24px;font-size:13px;line-height:20px;color:var(--ui-ink-2)}
+  .cv .mcv-shelf-t{flex:1;min-width:0;overflow-wrap:anywhere}
+
+  /* 挪到…：Base UI Popover（桌面）与 Sheet（手机） */
+  .cv .mcv-menu{width:300px;max-height:340px;overflow:auto;padding:4px;border:1px solid var(--ui-line-strong);border-radius:var(--ui-r-card);background:var(--ui-surface);box-shadow:var(--ui-shadow-overlay)}
+  .cv .mcv-menu.mcv-menu-in-sheet{width:auto;max-height:none;padding:0;border:0;border-radius:0;background:transparent;box-shadow:none}
+  .cv .mcv-menu-h{padding:6px 10px 4px;font-size:11px;letter-spacing:.06em;color:var(--ui-ink-2)}
+  .cv .mcv-menu button{display:block;width:100%;min-height:32px;padding:6px 10px;border:0;border-radius:var(--ui-r-ctl);background:none;color:var(--ui-ink);font:inherit;font-size:13px;text-align:left;cursor:pointer;overflow-wrap:anywhere}
+  .cv .mcv-menu button:hover:not(:disabled){background:var(--ui-hover)}
+  .cv .mcv-menu button.on{color:var(--ui-ink-2)}
+  .cv .mcv-menu .mcv-menu-sub{display:flex;align-items:center;justify-content:space-between;gap:8px}
+  .cv .mcv-menu .mcv-menu-sub span{color:var(--ui-ink-2)}
+  .cv .mcv-menu .mcv-menu-back{color:var(--ui-ink-2);font-size:12px}
+
+  /* 顶栏下面的保存状态条 */
+  .cv .mc-save{flex:1 1 100%;display:flex;align-items:center;flex-wrap:wrap;gap:2px 10px;min-height:22px;font-size:12px;line-height:18px;color:var(--ui-ink-2)}
+  .cv .mc-save.idle{color:var(--ui-ink-3)}
+  .cv .mc-save.dirty .mc-save-t{color:var(--ui-ink)}
+  .cv .mc-save.failed .mc-save-t{color:var(--ui-err-ink)}
+  .cv .mc-save .mc-link{padding:0 2px;font-size:12px}
+  .cv .mc-save .mc-link:not(:hover){color:var(--ui-brand-ink)}
+  .cv .mc-save-t{min-width:0;overflow-wrap:anywhere}
+
+  @media (prefers-reduced-motion:reduce){
+    .cv .mcv-chev,.cv .mcv-item,.cv .mcv-grip{transition:none}
+    .cv .mcv-item.flash{animation:none;background:var(--ui-brand-tint)}
+  }
+}
+
+@keyframes mcv-flash{0%,30%{background:color-mix(in srgb,var(--ui-brand) 22%,transparent)}100%{background:transparent}}
+
+@layer phone {
+  @media (max-width:767px){
+    .cv .mcv-item{padding:6px 6px 6px 12px}
+    .cv .mcv-item+.mcv-item::before{left:14px;right:6px}
+    .cv .mcv-grip,.cv .mcv-hov{display:none}
+    .cv .ProseMirror-focused .mcv-item.cur .mcv-hov{display:flex}
+    .cv .mcv-item.is-dirty::after,.cv .mcv-item.is-sent::after{left:4px;top:14px}
+    .cv .mcv-text{font-size:15px;line-height:24px}
+    .cv .mcv-meta{gap:6px 8px;padding-top:6px}
+    .cv .mcv-mini{height:40px;min-width:40px;padding:0 12px;font-size:13px}
+    .cv .mcv-gh,.cv .mcv-sh{min-height:40px}
+    .cv .mcv-foot{min-height:42px}
+    .cv .mcv-add{min-height:40px;padding-left:12px}
+    .cv .mcv-shelf summary{padding:10px 2px 10px 12px}
+    .cv .mcv-shelf li{padding-left:12px}
+    .cv .mcv-menu button{min-height:44px}
+    .cv .mc-save{font-size:12px}
+    .cv .mc-save .mc-link{min-height:32px;padding:0 6px}
+  }
+}

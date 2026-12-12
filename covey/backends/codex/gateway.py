@@ -13,7 +13,7 @@ import dataclasses
 import json
 
 from covey.backends.gateway import connection
-from covey.backends.gateway.catalog import ULTRA, ULTRA_WIRE, efforts, launch_catalog
+from covey.backends.gateway.catalog import PLACEHOLDER_KEY, ULTRA, ULTRA_WIRE, efforts, launch_catalog, with_loopback_no_proxy
 from covey.backends.gateway.relay import CODEX_RETRIES
 from covey.core import gateways
 
@@ -23,7 +23,7 @@ def cached(ctx, account):
     found = {}
     for gateway in gateways.for_harness("codex"):
         try:
-            found.update(launch_catalog(gateway, connection.cached_catalog(gateway, ctx.state_dir, connection.RESPONSES),
+            found.update(launch_catalog(gateway, connection.catalog_for_harness(gateway, ctx.state_dir, "codex", refresh=False),
                                         account))
         except ValueError:
             pass
@@ -35,7 +35,7 @@ def refresh(ctx, account):
     found = {}
     for gateway in gateways.for_harness("codex"):
         try:
-            found.update(launch_catalog(gateway, connection.refresh_catalog(gateway, ctx.state_dir, connection.RESPONSES),
+            found.update(launch_catalog(gateway, connection.catalog_for_harness(gateway, ctx.state_dir, "codex", refresh=True),
                                         account))
         except ValueError:
             pass
@@ -44,11 +44,13 @@ def refresh(ctx, account):
 
 def provider_config(gateway, model, base_url):
     key = "model_providers." + gateway.name + "."
+    wire_base = base_url + "/v1" if gateway.models_path.startswith("/v1/") else base_url
+    env_key = gateway.key_env or "COVEY_GATEWAY_RELAY_KEY"
     config = {
         "model": model, "model_provider": gateway.name,
         key + "name": gateway.display,
-        key + "base_url": base_url + "/v1",
-        key + "env_key": gateway.key_env,
+        key + "base_url": wire_base,
+        key + "env_key": env_key,
         key + "wire_api": "responses",
         key + "supports_websockets": False,
         key + "requires_openai_auth": False,
@@ -57,8 +59,9 @@ def provider_config(gateway, model, base_url):
         key + "request_max_retries": CODEX_RETRIES,
         key + "stream_max_retries": CODEX_RETRIES,
     }
-    for header, value in gateway.header_dict().items():
-        config[key + "http_headers." + header] = value
+    if gateway.auth_mode != "relay_lazy":
+        for header, value in gateway.header_dict().items():
+            config[key + "http_headers." + header] = value
     return config
 
 
@@ -72,8 +75,10 @@ def failed_text(gateway):
 def check(ctx, gateway, account):
     model, effort = ctx.model[len(gateway.prefix):], ctx.effort
     if effort == ULTRA:
-        if ULTRA not in efforts(account.get(model)):
-            raise ValueError(f"此 {gateway.display} 模型不支持所选推理档位")
+        levels = efforts(account.get(model))
+        if ULTRA not in levels:
+            raise ValueError(f"{gateway.display} 的模型 {model} 不支持推理档位 {ULTRA}"
+                             f"（它可选：{'、'.join(levels) or '无'}），请换模型或档位后再发")
         effort = ULTRA_WIRE  # What the gateway receives.
     connection.check_model(gateway, ctx.state_dir, connection.RESPONSES, model, effort)
 
@@ -90,8 +95,10 @@ def bind(ctx, gateway, env, base_url):
     options = {**ctx.options, "model_provider": gateway.name, "harness_label": f"Codex ({gateway.display})",
                "thread_config": {**ctx.options.get("thread_config", {}), **config},
                "error_texts": {**ctx.options.get("error_texts", {}), "rate_limited": failed_text(gateway)}}
-    env = connection.child_env(gateway, env)
+    if gateway.auth_mode == "relay_lazy":
+        env = {**env, config["model_providers." + gateway.name + ".env_key"]: PLACEHOLDER_KEY}
+    else:
+        env = connection.child_env(gateway, env)
     # The relay is on loopback; a proxy must never see that hop.
-    for name in ("NO_PROXY", "no_proxy"):
-        env[name] = ",".join(filter(None, [env.get(name, ""), "127.0.0.1"]))
+    env = with_loopback_no_proxy(env)
     return dataclasses.replace(ctx, model=model, backend_cmd=argv, options=options), env

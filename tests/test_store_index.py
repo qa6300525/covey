@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import random
 import shutil
 import stat
 import tempfile
@@ -17,7 +19,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from support.records import write_topic
-from covey.app import outbox
+from covey.app.turns import outbox
 from covey.app.runtime import JobRegistry
 from covey.core.jobs import job_file, upsert_job_record
 from covey.core.state import write_private_text
@@ -185,6 +187,77 @@ class IndexedStorageTest(unittest.TestCase):
                 clock[0] += store_module.LIST_SECONDS
                 self.assertEqual((names()[-1], len(listings)), ('f.json', 3))
 
+    def test_a_lookup_reads_the_records_the_index_names_by_name_and_lists_nothing(self):
+        # A4: a click on a task card read its job's record through a query, whose catch-up lists jobs/ once a minute
+        # (4-6 s on the network disk, T1130), inside the click.
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root) / 'jobs'
+            record = {'topic_id': 't', 'chat_id': 'c', 'job_id': 1, 'status': 'running'}
+            write_private_text(path / 'a.json', json.dumps(record))
+            store, clock, listings = directory_store(path), [100.0], []
+            real_list = type(store)._list
+            with mock.patch('covey.core.store.time.monotonic', lambda: clock[0]), \
+                    mock.patch.object(type(store), '_list', lambda self: listings.append(1) or real_list(self)):
+                self.assertEqual([r['status'] for _, r in store.lookup(job_id=1)], ['running'])  # Nothing known yet: a query.
+                self.assertEqual(len(listings), 1)
+                clock[0] += store_module.LIST_SECONDS + 1  # A query now lists jobs/ again.
+                write_private_text(path / 'a.json', json.dumps({**record, 'status': 'done'}))
+                self.assertEqual([(p.name, r['status']) for p, r in store.lookup(topic_id='t', chat_id='c', job_id=1)],
+                                 [('a.json', 'done')])  # Read again by its name.
+                self.assertEqual(len(listings), 1)
+                self.assertEqual(store.lookup(topic_id='t', job_id=1, chat_id='other'), [])  # Named by nothing: a query.
+                self.assertEqual(len(listings), 2)
+                (path / 'a.json').unlink()  # Archived since: gone by its name, and the query that follows says so too.
+                clock[0] += store_module.LIST_SECONDS + 1
+                self.assertEqual(store.lookup(job_id=1), [])
+                self.assertEqual(len(listings), 3)
+
+    def test_a_failed_note_makes_the_next_reader_list_and_the_listing_interval_is_settable(self):
+        # T1138: with 9,600 job records a listing of jobs/ took 1-8 s on NFS, its journal 40 ms, and every process
+        # listed once a minute. COVEY_LIST_SECONDS lists less often; a writer one of whose notes failed puts RELIST
+        # before its next one, so a reader does not wait the whole interval for what the journal missed.
+        from covey.core import store as store_module
+        self.assertEqual((store_module.LIST_SECONDS, store_module.INDEX_SECONDS, store_module.MARK_MISSES),
+                         (600.0, 300.0, True))
+        self.assertFalse(store_module._record_name(store_module.RELIST))  # An older release skips the line.
+        for marked in (True, False):
+            with tempfile.TemporaryDirectory() as root, self.subTest(marked=marked):
+                path = Path(root) / 'jobs'
+                write_private_text(path / 'a.json', json.dumps({'topic_id': 't'}))
+                store = store_module.JsonDirectoryStore(path)  # Not directory_store: this process only reads.
+                listings, real_list, clock = [], store_module.JsonDirectoryStore._list, [1000.0]
+                names = lambda: sorted(p.name for p, _ in store.query())
+
+                def elsewhere(name, fails=False):  # Another process's write and its note.
+                    (path / name).write_text(json.dumps({'topic_id': 't'}))
+                    real_open = os.open
+
+                    def failing(file, *args, **kwargs):
+                        if fails and Path(file).name == store_module.JOURNAL:
+                            raise OSError(5, 'Input/output error')
+                        return real_open(file, *args, **kwargs)
+                    with mock.patch('covey.core.store.os.open', failing):
+                        store_module.note_change(path, name)
+                    clock[0] += 2
+                with mock.patch('covey.core.store.time.monotonic', lambda: clock[0]), \
+                        mock.patch.object(store_module, 'LIST_SECONDS', 600.0), \
+                        mock.patch.object(store_module, 'MARK_MISSES', marked), \
+                        mock.patch.object(type(store), '_list', lambda self: listings.append(1) or real_list(self)):
+                    self.assertEqual((names(), len(listings)), (['a.json'], 1))
+                    elsewhere('b.json', fails=True)
+                    self.assertEqual((names(), len(listings)), (['a.json'], 1))  # Missed, and 600 s are far off.
+                    elsewhere('c.json')
+                    journal = (path / store_module.JOURNAL).read_text().splitlines()
+                    self.assertEqual(journal, ['a.json', store_module.RELIST, 'c.json'] if marked else ['a.json', 'c.json'])
+                    # Marked: listed at once, b.json with it. Unmarked (COVEY_LIST_SECONDS unset): as before.
+                    self.assertEqual((names(), len(listings)),
+                                     (['a.json', 'b.json', 'c.json'], 2) if marked else (['a.json', 'c.json'], 1))
+                    elsewhere('d.json')
+                    self.assertEqual((names()[-1], len(listings)), ('d.json', 2 if marked else 1))  # The journal again.
+                    clock[0] += 600
+                    self.assertEqual((names()[-2:], len(listings)), (['c.json', 'd.json'], 3 if marked else 2))
+                self.assertNotIn(str(path), store_module._missed)
+
     def test_a_new_process_starts_from_the_saved_index_and_reads_only_what_it_asks_for(self):
         # S46: a task runner read all ~1000 job records at its start; parsing them slowed it by 0.3-0.8 s.
         from covey.core import store as store_module
@@ -228,7 +301,7 @@ class IndexedStorageTest(unittest.TestCase):
     def test_a_new_process_finds_jobs_by_a_set_of_statuses_and_the_last_job_number_from_the_index(self):
         # Repo review R4: the Bridge's start and a deploy's status read every job record (2.6 s for 1185 on
         # NFS) for the few running ones and the largest job number.
-        from covey.app.detached import restart_blockers
+        from covey.app.turns.detached import restart_blockers
         from covey.core import jobs, store as store_module
         from covey.core.statuses import RUNNING
         with tempfile.TemporaryDirectory() as root:
@@ -258,7 +331,7 @@ class IndexedStorageTest(unittest.TestCase):
             with mock.patch.object(store_module.JsonDirectoryStore, '_read',
                                    lambda self, file: read.append(file.name) or real(self, file)), \
                     mock.patch.dict(store_module._stores, clear=True), \
-                    mock.patch('covey.app.detached.live_keys', return_value={'k2'}):
+                    mock.patch('covey.app.turns.detached.live_keys', return_value={'k2'}):
                 blockers = restart_blockers(state)  # A deploy's status: another process.
             self.assertEqual([b['job_id'] for b in blockers], [16, 15, 9, 8, 1])  # Not k2's: its runner lives.
             self.assertEqual(len(read), 9)
@@ -618,6 +691,66 @@ class StuckDiskTest(unittest.TestCase):
             leader.join(5)
         self.assertEqual([p.name for p, _ in store.query(topic_id='t')], ['a.json', 'b.json', 'c.json'])
 
+    def test_a_task_record_its_runner_moves_on_is_seen_while_a_catch_up_is_stuck(self):
+        """T1133: the jobs catch-up stuck for minutes, the Bridge answered from it and its own writes, and a task its runner had
+        started stayed queued: the web page put the topic under 排队, out of 在做, while its turn showed the steps. A record
+        another process may be writing (not ended) is now read again by name; an ended one, and a new one, wait as before."""
+        self.write('a.json', topic_id='t', status='queued', job_id=2)  # The Bridge queued it.
+        self.write('b.json', topic_id='t', status='done', job_id=1)
+        store = directory_store(self.path)
+        self.assertEqual(statuses(store.query(topic_id='t')), {'a.json': 'queued', 'b.json': 'done'})
+        store_module.note_change(self.path, 'b.json')  # The next catch-up opens the journal, and hangs there.
+        with self.stuck_journal() as (entered, release):
+            leader, _ = self.background(store.query)
+            self.assertTrue(entered.wait(5))
+            time.sleep(0.3)  # Older than PATIENCE: stuck.
+            self.elsewhere('a.json', topic_id='t', status='running', job_id=2)  # Its runner.
+            self.elsewhere('b.json', topic_id='t', status='failed', job_id=1)  # Not done after all: the catch-up's to read.
+            self.elsewhere('c.json', topic_id='t', status='queued', job_id=3)  # Made by another process.
+            deadline, found = time.monotonic() + 5, {}
+            while time.monotonic() < deadline:
+                found = statuses(self.promptly(lambda: store.query(topic_id='t')))
+                if found.get('a.json') == 'running':
+                    break
+                time.sleep(0.05)
+            self.assertEqual(found, {'a.json': 'running', 'b.json': 'done'})
+            self.assertEqual([p.name for p, _ in self.promptly(lambda: store.query(status='running'))], ['a.json'])
+            self.assertTrue(leader.is_alive())
+            release.set()
+            leader.join(5)
+        self.assertEqual(statuses(store.query(topic_id='t')), {'a.json': 'running', 'b.json': 'failed', 'c.json': 'queued'})
+
+    def test_one_read_of_the_live_records_at_a_time_and_no_query_waits_for_it(self):
+        self.write('a.json', topic_id='t', status='queued', job_id=1)
+        store = directory_store(self.path)
+        store.query()
+        store_module.note_change(self.path, 'a.json')
+        live = []
+        held, release, asked, patched = self.held('_read', live, 'a.json')
+        real_thread = threading.Thread
+
+        def kept(*args, **kwargs):  # The live read's thread, so that ``held`` stops it at a.json.
+            thread = real_thread(*args, **kwargs)
+            if str(kwargs.get('name', '')).startswith('store-live-'):
+                live.append(thread)
+            return thread
+        with self.stuck_journal() as (entered, done), patched, \
+                mock.patch.object(store_module, 'LIVE_EVERY', 0.0), mock.patch.object(store_module.threading, 'Thread', kept):
+            leader, _ = self.background(store.query)
+            self.assertTrue(entered.wait(5))
+            time.sleep(0.3)  # Older than PATIENCE: stuck.
+            self.elsewhere('a.json', topic_id='t', status='running', job_id=1)
+            self.promptly(store.query)
+            self.assertTrue(held.wait(5))  # The live read hangs on the disk too.
+            for _ in range(5):  # Queries go on, from what they have, and start no other live read meanwhile.
+                self.assertEqual(statuses(self.promptly(store.query, 1)), {'a.json': 'queued'})
+            self.assertEqual(len(live), 1)
+            release.set()
+            live[0].join(5)
+            self.assertEqual(statuses(self.promptly(store.query)), {'a.json': 'running'})
+            done.set()
+            leader.join(5)
+
     def test_one_thread_reads_the_journal_while_the_others_answer_from_the_last_catch_up(self):
         self.write('a.json', topic_id='t')
         store = directory_store(self.path)
@@ -732,7 +865,7 @@ class StuckDiskTest(unittest.TestCase):
         self.elsewhere('4.json', topic_id='t', job_id=4)
         runner = store_module.JsonDirectoryStore(self.path)  # Another process: nothing to answer from yet.
         with self.stuck_journal() as (entered, release):
-            warm, _ = self.background(runner.catch_up)  # app/runner.py warm_records
+            warm, _ = self.background(runner.catch_up)  # app/turns/runner.py warm_records
             self.assertTrue(entered.wait(5))
             with store_module.bounded(0.2), self.assertRaises(store_module.Busy):
                 runner.query(topic_id='t')
@@ -745,3 +878,403 @@ class StuckDiskTest(unittest.TestCase):
             waiting.join(5)
             warm.join(5)
         self.assertEqual(sorted(r['job_id'] for _, r in found[0]), [1, 2, 3, 4])
+
+
+class IndexKeptTest(unittest.TestCase):
+    """The index moves with the records that changed (JsonDirectoryStore._reindex) and stays what a rebuild makes; a
+    selection starts from the smallest of its sets (_selected); a readonly query copies nothing and hands out records
+    no one may change (support/readonly_records.py checks that in every test); a selection's stamp moves with its records."""
+
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.path = self.root / 'jobs'
+        self.clock = [100.0]
+        self.enterContext(mock.patch('covey.core.store.time.monotonic', lambda: self.clock[0]))
+        self.enterContext(mock.patch.dict(store_module._stores, clear=True))
+
+    def write(self, name, record):
+        write_private_text(self.path / name, record if isinstance(record, str) else json.dumps(record))
+
+    def later(self):
+        self.clock[0] += 2  # Past FRESH_SECONDS: the next query catches up.
+
+    def same_as_rebuilt(self, store):
+        with store.lock:
+            self.assertEqual(store.index, store_module._built(store.fields))
+
+    def test_a_change_moves_its_record_in_the_index_and_leaves_the_others_entries_as_they_were(self):
+        # The whole index was rebuilt on each catch-up that read a record: 20 ms for 12000 job records, under the lock.
+        self.write('1.json', {'topic_id': 'a', 'job_id': 1, 'status': 'running'})
+        self.write('2.json', {'topic_id': 'b', 'job_id': 2, 'status': 'done'})
+        store = directory_store(self.path)
+        store.query()
+        other = store.index[('topic_id', 'b')]
+        self.write('1.json', {'topic_id': 'a', 'job_id': 1, 'status': 'done'})
+        self.later()
+        self.assertEqual(statuses(store.query(topic_id='a')), {'1.json': 'done'})
+        self.assertIs(store.index[('topic_id', 'b')], other)  # Not made again: only 1.json's entries moved.
+        self.assertEqual(store.index[('status', 'done')], {'1.json', '2.json'})
+        self.assertNotIn(('status', 'running'), store.index)
+        self.same_as_rebuilt(store)
+
+    def test_the_index_stays_what_a_rebuild_makes_through_writes_moves_removals_bad_files_and_the_channel(self):
+        rng = random.Random(1785)
+        store = directory_store(self.path)
+        store.query()
+        for step in range(240):
+            name = f'{rng.randrange(14)}.json'
+            draw = rng.random()
+            if draw < 0.12:  # Gone: another process removed it.
+                (self.path / name).unlink(missing_ok=True)
+                store_module.note_change(self.path, name)
+            elif draw < 0.2:
+                self.write(name, '{broken')
+            else:
+                record = {key: rng.choice(values) for key, values in (
+                    ('topic_id', 'abc'), ('chat_id', ('c1', 'c2')), ('status', ('running', 'done', 'failed', 3)),
+                    ('job_id', (1, 2, '3', None)), ('updated_at', ('2026-12-09T10:00:00', '2026-12-09T11:00:00')))
+                    if rng.random() < 0.9}
+                if draw < 0.35 and store.known:  # By the 本机实时通道: put in before the disk says it.
+                    store.apply(name, record, origin='local')
+                else:
+                    self.write(name, record)
+            if rng.random() < 0.6:  # Else several changes pile up for one catch-up.
+                self.later()
+            if step == 120:  # A new process from the .index the Bridge saves, going on from there.
+                store.save_index(every=0)
+                store_module._stores.clear()
+                store = directory_store(self.path)
+            filters = rng.choice(({'topic_id': 'a'}, {'chat_id': 'c1', 'status': frozenset({'done', 3})},
+                                  {'topic_id': frozenset('bc'), 'job_id': 1}, {'status': 'running', 'job_id': 'nope'}, {}))
+            found = {path.name for path, _ in store.query(**filters)}
+            self.same_as_rebuilt(store)
+            with store.lock:
+                matching = {each for each, fields in store.fields.items() if all(
+                    fields.get(key) in (value if isinstance(value, frozenset) else {value}) for key, value in filters.items())}
+                self.assertEqual(store._selected(filters), matching)
+            self.assertLessEqual(found, matching)  # Those known by their fields alone are read by the query.
+
+    def test_a_selection_starts_from_its_smallest_set_and_copies_no_other_name(self):
+        for number in range(42):
+            self.write(f'{number}.json', {'topic_id': 'big' if number < 40 else 'small', 'chat_id': 'c', 'job_id': number,
+                                          'status': 'done'})
+        store = directory_store(self.path)
+        store.query()
+
+        class Untouched(dict):
+            def __iter__(self):
+                raise AssertionError('every name was copied')
+
+        class Large(set):
+            def __iter__(self):
+                raise AssertionError('a larger set was copied first')
+        with store.lock:
+            store.fields = Untouched(store.fields)
+            for key in (('chat_id', 'c'), ('topic_id', 'big'), ('status', 'done')):
+                store.index[key] = Large(store.index[key])
+        selected = store._selected({'chat_id': 'c', 'topic_id': 'small', 'status': frozenset({'done', 'failed'})})
+        self.assertEqual(selected, {'40.json', '41.json'})
+        selected.add('mine.json')  # The caller's own set: the index is not changed by it.
+        self.assertEqual(set.__len__(store.index[('topic_id', 'small')]), 2)
+        self.assertEqual(store._selected({'topic_id': 'small', 'status': 'running'}), set())  # One empty: none at all.
+        self.assertEqual(store._selected({'topic_id': 'gone', 'chat_id': 'c'}), set())
+
+    def copies(self):
+        copied, real = [], copy.deepcopy
+        fake = SimpleNamespace(deepcopy=lambda value: copied.append(value.get('job_id')) or real(value))
+        return copied, mock.patch('covey.core.store.copy', fake)
+
+    def test_a_readonly_query_copies_nothing_and_no_one_may_change_what_it_hands_out(self):
+        from support.readonly_records import RecordChanged
+        self.write('1.json', {'topic_id': 't', 'job_id': 1, 'steps': [{'n': 1}], 'timings': {'received': 1.0}})
+        store = directory_store(self.path)
+        copied, patched = self.copies()
+        with patched:
+            (_, record), = store.query(topic_id='t', readonly=True)
+        self.assertEqual(copied, [])
+        self.assertEqual(record, {'topic_id': 't', 'job_id': 1, 'steps': [{'n': 1}], 'timings': {'received': 1.0}})
+        for change in (lambda: record.update(status='done'), lambda: record['steps'][0].update(n=2),
+                       lambda: record['steps'].append({'n': 2}), lambda: record['timings'].setdefault('ended', 2.0)):
+            with self.assertRaises(RecordChanged):
+                change()
+        (_, mine), = store.query(topic_id='t')  # A copy, the caller's own.
+        mine['steps'].append({'n': 2})
+        mine['timings']['ended'] = 2.0
+        self.assertEqual(store.records['1.json'], {'topic_id': 't', 'job_id': 1, 'steps': [{'n': 1}],
+                                                   'timings': {'received': 1.0}})
+
+    def test_a_record_handed_out_readonly_stays_as_it_was_read_when_the_disk_or_the_channel_brings_a_new_one(self):
+        query = store_module.JsonDirectoryStore.query.unchecked  # The store's own, without the tests' view.
+        self.write('1.json', {'topic_id': 't', 'job_id': 1, 'status': 'running', 'steps': [{'n': 1}]})
+        store = directory_store(self.path)
+        (_, first), = query(store, topic_id='t', readonly=True)
+        self.assertIs(first, store.records['1.json'])
+        self.write('1.json', {'topic_id': 't', 'job_id': 1, 'status': 'done', 'steps': [{'n': 1}, {'n': 2}]})
+        self.later()
+        (_, second), = query(store, topic_id='t', readonly=True)
+        store.apply('1.json', {'topic_id': 't', 'job_id': 1, 'status': 'failed'}, origin='local')
+        (_, third), = query(store, topic_id='t', readonly=True)
+        self.assertEqual([first['status'], second['status'], third['status']], ['running', 'done', 'failed'])
+        self.assertEqual(first['steps'], [{'n': 1}])  # Replaced whole each time, never changed in place.
+
+    def test_the_stamp_of_a_selection_moves_with_its_own_records_alone(self):
+        self.write('1.json', {'topic_id': 'a', 'job_id': 1, 'status': 'running'})
+        self.write('2.json', {'topic_id': 'b', 'job_id': 2, 'status': 'running'})
+        store = directory_store(self.path)
+        both = frozenset('ab')
+        stamps = [(store.stamp(topic_id='a'), store.stamp(topic_id=both))]
+
+        def step(change):
+            change()
+            self.later()
+            stamps.append((store.stamp(topic_id='a'), store.stamp(topic_id=both)))
+            return stamps[-2], stamps[-1]
+        (a0, ab0), (a1, ab1) = step(lambda: None)
+        self.assertEqual((a1, ab1), (a0, ab0))  # Nothing changed.
+        (a0, ab0), (a1, ab1) = step(lambda: self.write('2.json', {'topic_id': 'b', 'job_id': 2, 'status': 'done'}))
+        self.assertEqual(a1, a0)  # Another topic's record.
+        self.assertNotEqual(ab1, ab0)
+        for change in (lambda: self.write('1.json', {'topic_id': 'a', 'job_id': 1, 'status': 'done'}),
+                       lambda: self.write('3.json', {'topic_id': 'a', 'job_id': 3}),
+                       lambda: ((self.path / '1.json').unlink(), store_module.note_change(self.path, '1.json')),
+                       lambda: store.apply('3.json', {'topic_id': 'a', 'job_id': 3, 'status': 'done'}, origin='local'),
+                       lambda: self.write('2.json', {'topic_id': 'a', 'job_id': 2})):  # Moved into the selection.
+            (a0, _), (a1, _) = step(change)
+            self.assertNotEqual(a1, a0)
+        self.assertEqual(store.stamp(topic_id='none'), (0, 0))
+
+    def test_the_boards_read_asks_whether_a_topic_is_listed_once_a_topic_not_twice_a_record(self):
+        # Each ``listed`` looks at the topic's topic.json (a stamp under the file cache's lock): three days of a busy chat
+        # are 1600 records of 300 topics, asked twice a record by the narrow and the where of each read of the board.
+        from covey.core import board_read
+        for number in range(12):
+            upsert_job_record(self.root, f'k{number}', job_id=number, status='done', topic_id=f't{number % 3}',
+                              chat_id='chat-1')
+        asked, real = [], board_read.listed
+        with mock.patch.object(board_read, 'listed', side_effect=lambda topic, chat: asked.append(topic) or real(topic, chat)):
+            found = board_read.read(self.root, 'chat-1', time.time()).jobs
+        self.assertEqual(len(found), 12)
+        self.assertEqual(sorted(asked), ['t0', 't1', 't2'])
+
+    def test_auto_retry_state_is_indexed_saved_and_compatible_with_legacy_index(self):
+        # Fresh cold start (no .index): auto_retry_state is indexed and updates across transitions and live apply.
+        for number in range(1, 11):
+            rec = {'topic_id': f't{number % 3}', 'chat_id': 'c1', 'job_id': number, 'status': 'done'}
+            if number == 3:
+                rec.update(status='failed', auto_retry_state='pending')
+            elif number == 7:
+                rec.update(status='interrupted', auto_retry_state='submitting')
+            self.write(f'{number}.json', rec)
+        store = directory_store(self.path)
+        active = frozenset({'pending', 'submitting'})
+        self.assertEqual(sorted(p.name for p, _ in store.query(auto_retry_state=active)), ['3.json', '7.json'])
+        self.same_as_rebuilt(store)
+        self.assertTrue(store.save_index(every=0))
+        saved = json.loads((self.path / store_module.INDEX).read_text())
+        self.assertIn('auto_retry_state', saved['indexed'])
+        self.assertEqual(saved['entries']['3.json'][1]['auto_retry_state'], 'pending')
+        self.assertNotIn('auto_retry_state', saved['entries']['1.json'][1])
+
+        # New process seeding from upgraded .index reads ONLY the matching auto_retry_state records.
+        read, real = [], store_module.JsonDirectoryStore._read
+        with mock.patch.object(store_module.JsonDirectoryStore, '_read',
+                               lambda self, file: read.append(file.name) or real(self, file)):
+            fresh = store_module.JsonDirectoryStore(self.path)
+            self.assertEqual(fresh.count(auto_retry_state=active), 2)
+            self.assertEqual(read, [])
+            self.assertEqual(sorted(p.name for p, _ in fresh.query(auto_retry_state=active)), ['3.json', '7.json'])
+            self.assertEqual(sorted(read), ['3.json', '7.json'])
+        # Transitioning out via write and via live apply removes from index cleanly.
+        self.write('3.json', {'topic_id': 't0', 'chat_id': 'c1', 'job_id': 3, 'status': 'failed',
+                              'auto_retry_state': 'queued'})
+        self.later()
+        self.assertEqual([p.name for p, _ in fresh.query(auto_retry_state=active)], ['7.json'])
+        fresh.apply('7.json', {'topic_id': 't1', 'chat_id': 'c1', 'job_id': 7, 'status': 'interrupted',
+                               'auto_retry_state': 'uncertain'}, origin='local')
+        self.assertEqual(fresh.query(auto_retry_state=active), [])
+        self.same_as_rebuilt(fresh)
+
+        # Legacy .index (no "indexed" key, no auto_retry_state in entries): legacy-indexed queries read only matching
+        # files, while auto_retry_state query / count / field_values hydrate without missing records and upgrade .index.
+        self.write('3.json', {'topic_id': 't0', 'chat_id': 'c1', 'job_id': 3, 'status': 'failed',
+                              'auto_retry_state': 'pending'})
+        self.write('7.json', {'topic_id': 't1', 'chat_id': 'c1', 'job_id': 7, 'status': 'interrupted',
+                              'auto_retry_state': 'uncertain'})
+        self.later()
+        fresh.query()
+        self.assertTrue(fresh.save_index(every=0))
+        legacy = json.loads((self.path / store_module.INDEX).read_text())
+        legacy.pop('indexed', None)
+        for _, fields in legacy['entries'].values():
+            fields.pop('auto_retry_state', None)
+        (self.path / store_module.INDEX).write_text(json.dumps(legacy))
+
+        read.clear()
+        with mock.patch.object(store_module.JsonDirectoryStore, '_read',
+                               lambda self, file: read.append(file.name) or real(self, file)):
+            upgraded = store_module.JsonDirectoryStore(self.path)
+            # Legacy-indexed field query stays selective without reading unrelated records.
+            self.assertEqual(upgraded.count(topic_id='t2'), 3)
+            self.assertEqual(read, [])
+            self.assertEqual(upgraded.query(auto_retry_state=set()), [])
+            self.assertEqual(read, [])
+            # Querying the new field hydrates seeded entries and finds 3.json without losing it.
+            self.assertEqual([p.name for p, _ in upgraded.query(auto_retry_state=active)], ['3.json'])
+            self.assertEqual(len(read), 10)
+            self.assertEqual(upgraded.indexed_fields, frozenset(store_module.INDEXED))
+            self.assertTrue(upgraded.save_index(every=0))
+        rewritten = json.loads((self.path / store_module.INDEX).read_text())
+        self.assertIn('auto_retry_state', rewritten['indexed'])
+        self.assertEqual(rewritten['entries']['3.json'][1]['auto_retry_state'], 'pending')
+
+        # Legacy .index count/stamp/field_values on auto_retry_state also hydrate accurately.
+        (self.path / store_module.INDEX).write_text(json.dumps(legacy))
+        counted = store_module.JsonDirectoryStore(self.path)
+        self.assertEqual(counted.count(auto_retry_state='pending'), 1)
+        self.assertEqual(counted.field_values('auto_retry_state', topic_id='t0'), {'pending'})
+        self.assertEqual(counted.stamp(auto_retry_state='pending')[0], 1)
+
+    def test_active_subsets_avoid_full_scan_and_preserve_index_format(self):
+        due = dict(outbox_version=1, delivery_ok=False, outbox_state='pending', outbox_next_at=0, backend='gone',
+                   verified_reply_authorized=True, verified_reply_state='authorized')
+        self.write('outbox-due.json', {'topic_id': 't1', 'chat_id': 'c1', 'job_id': 1, 'status': 'done', **due})
+        self.write('outbox-later.json', {'topic_id': 't1', 'chat_id': 'c1', 'job_id': 2, 'status': 'done',
+                                         **{**due, 'outbox_next_at': time.time() + 120}})
+        self.write('policy-p.json', {'topic_id': 't2', 'chat_id': 'c1', 'job_id': 3, 'status': 'cancelled',
+                                     'policy_retry_state': 'pending'})
+        self.write('policy-s.json', {'topic_id': 't2', 'chat_id': 'c1', 'job_id': 4, 'status': 'cancelled',
+                                     'policy_retry_state': 'submitting'})
+        for number in range(5, 26):
+            self.write(f'done-{number}.json', {'topic_id': f't{number % 4}', 'chat_id': 'c1', 'job_id': number,
+                                               'status': 'done', 'outbox_version': 1, 'delivery_ok': True})
+        store = directory_store(self.path)
+        store.query()
+
+        visited_outbox = []
+        found_outbox = store.query(lambda r: visited_outbox.append(r['job_id']) or True,
+                                   active='outbox_pending', readonly=True)
+        self.assertEqual(sorted(p.name for p, _ in found_outbox), ['outbox-due.json', 'outbox-later.json'])
+        self.assertEqual(sorted(visited_outbox), [1, 2])
+
+        visited_policy = []
+        found_policy = store.query(lambda r: visited_policy.append(r['job_id']) or True,
+                                   active='policy_retry_active', readonly=True)
+        self.assertEqual(sorted(p.name for p, _ in found_policy), ['policy-p.json', 'policy-s.json'])
+        self.assertEqual(sorted(visited_policy), [3, 4])
+
+        with self.assertRaises(ValueError):
+            store.query(active='unknown_subset')
+
+        # Saved .index keeps the existing format (no active subset keys persisted, auto_retry_state intact).
+        self.assertTrue(store.save_index(every=0))
+        saved = json.loads((self.path / store_module.INDEX).read_text())
+        self.assertEqual(set(saved['indexed']), set(store_module.INDEXED))
+        self.assertNotIn('outbox_pending', saved['indexed'])
+        self.assertNotIn('policy_retry_active', saved['indexed'])
+        self.assertNotIn('outbox_pending', saved['entries']['outbox-due.json'][1])
+
+        # Cold process seeded from .index hydrates unknown entries on first active query, then stays selective.
+        fresh = store_module.JsonDirectoryStore(self.path)
+        self.assertEqual(sorted(p.name for p, _ in fresh.query(active='outbox_pending', readonly=True)),
+                         ['outbox-due.json', 'outbox-later.json'])
+        read, real_read = [], store_module.JsonDirectoryStore._read
+        with mock.patch.object(store_module.JsonDirectoryStore, '_read',
+                               lambda s, f: read.append(f.name) or real_read(s, f)):
+            again = []
+            self.assertEqual(len(fresh.query(lambda r: again.append(r['job_id']) or True,
+                                             active='outbox_pending', readonly=True)), 2)
+        self.assertEqual(read, [])
+        self.assertEqual(sorted(again), [1, 2])
+
+        # Transitions via disk write, local apply, and deletion remove entries from active subsets.
+        self.write('outbox-due.json', {'topic_id': 't1', 'chat_id': 'c1', 'job_id': 1, 'status': 'done',
+                                       'outbox_version': 1, 'delivery_ok': True})
+        self.later()
+        self.assertEqual([p.name for p, _ in fresh.query(active='outbox_pending', readonly=True)], ['outbox-later.json'])
+        fresh.apply('outbox-later.json', {'topic_id': 't1', 'chat_id': 'c1', 'job_id': 2, 'status': 'done',
+                                          'outbox_version': 1, 'outbox_state': 'delivered'}, origin='local')
+        self.assertEqual(fresh.query(active='outbox_pending', readonly=True), [])
+        (self.path / 'policy-p.json').unlink()
+        store_module.note_change(self.path, 'policy-p.json')
+        self.later()
+        self.assertEqual([p.name for p, _ in fresh.query(active='policy_retry_active', readonly=True)], ['policy-s.json'])
+
+    def test_outbox_tick_skips_due_check_when_no_jobs_are_pending(self):
+        for number in range(1, 21):
+            upsert_job_record(self.root, f'done-{number}', job_id=number, topic_id='t1', chat_id='c1',
+                              status='done', outbox_version=1, delivery_ok=True)
+        gateway = SimpleNamespace(runtime=SimpleNamespace(jobs=JobRegistry(), log=lambda *a: None), apps={})
+        real_due = outbox.due
+        checked = []
+        with mock.patch.object(outbox, 'due', side_effect=lambda rec, now: checked.append(rec['job_id']) or real_due(rec, now)):
+            outbox.tick(gateway, SimpleNamespace(state_dir=self.root))
+        self.assertEqual(checked, [])
+
+    def test_merge_and_put_update_records_in_place_without_copying_entire_dict(self):
+        query = store_module.JsonDirectoryStore.query.unchecked
+        for number in range(1, 25):
+            self.write(f'{number}.json', {'topic_id': 't', 'job_id': number, 'status': 'done'})
+        store = directory_store(self.path)
+        (_, first), = query(store, job_id=1, readonly=True)
+        before_records = store.records
+        self.write('1.json', {'topic_id': 't', 'job_id': 1, 'status': 'failed'})
+        self.later()
+        (_, second), = query(store, job_id=1, readonly=True)
+        self.assertIs(store.records, before_records)
+        store.apply('1.json', {'topic_id': 't', 'job_id': 1, 'status': 'cancelled'}, origin='local')
+        (_, third), = query(store, job_id=1, readonly=True)
+        self.assertIs(store.records, before_records)
+        self.assertEqual([first['status'], second['status'], third['status']], ['done', 'failed', 'cancelled'])
+
+    def test_journal_batcher_coalesces_concurrent_appends_with_synchronous_durability(self):
+        self.path.mkdir(parents=True, exist_ok=True)
+        real_open = os.open
+        opens = 0
+        first_entered = threading.Event()
+        release_first = threading.Event()
+        seen_on_return = {}
+        errors = []
+
+        def tracked_open(file, *args, **kwargs):
+            nonlocal opens
+            if Path(file).name == store_module.JOURNAL:
+                opens += 1
+                if opens == 1:
+                    first_entered.set()
+                    release_first.wait(5)
+            return real_open(file, *args, **kwargs)
+
+        def worker(idx):
+            try:
+                name = f'job-{idx}.json'
+                store_module.note_change(self.path, name)
+                lines = set((self.path / store_module.JOURNAL).read_text().splitlines())
+                seen_on_return[idx] = name in lines
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        with mock.patch('covey.core.store.os.open', side_effect=tracked_open):
+            leader = threading.Thread(target=worker, args=(0,))
+            leader.start()
+            self.assertTrue(first_entered.wait(5))
+            followers = [threading.Thread(target=worker, args=(idx,)) for idx in range(1, 12)]
+            for thread in followers:
+                thread.start()
+            batchers = getattr(store_module, '_journal_queues', None)
+            if batchers is not None:
+                deadline = time.monotonic() + 3.0
+                while time.monotonic() < deadline:
+                    batcher = batchers.get(str(self.path))
+                    if batcher is not None and len(batcher.pending) >= 11:
+                        break
+                    time.sleep(0.002)
+            release_first.set()
+            leader.join(5)
+            for thread in followers:
+                thread.join(5)
+        self.assertEqual(errors, [])
+        self.assertEqual(len(seen_on_return), 12)
+        self.assertTrue(all(seen_on_return.values()), seen_on_return)
+        self.assertLessEqual(opens, 3, f'expected coalesced journal opens, got {opens}')
+        lines = (self.path / store_module.JOURNAL).read_text().splitlines()
+        self.assertEqual(set(lines), {f'job-{idx}.json' for idx in range(12)})

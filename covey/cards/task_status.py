@@ -6,7 +6,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from covey.cards.elements import button_row, grey, topic_button
+from covey.cards.elements import button_row, grey, shown_width, topic_button
 from covey.cards.ui import state_pill
 from covey.core.turn_words import TONES
 
@@ -17,18 +17,38 @@ ACTIVITY_ELEMENT_ID = "activity"
 # sent before has no such element: its status line says it all (StreamingReply.status_rows).
 STATUS_MORE_ID = "activity_more"
 # The 看看 button under the status line of a turn that may be stuck (core/progress.py maybe_stuck; Cards.show_stuck): a
-# read-only look at its processes, log and latest output (app/stuck_check.py), its kind LOOK_KIND in app/card_actions.py.
+# read-only look at its processes, log and latest output (app/turns/stuck_check.py), its kind LOOK_KIND in app/card_actions.py.
 LOOK_ID = "stuck_look"
 LOOK_KIND = "bridge_job_look"
 LOOK_LABEL = "看看"
 RAN = "已运行 "
 RAN_MINUTES = 3  # From this many minutes on, 已运行 says minutes alone: the line is written once a minute then.
+# How wide (cards/elements.py shown_width: a CJK character two) the first word of a status line may be beside the task
+# card's title (cards/streaming.py task_head), as wide as it needs: a sentence there (正在整理本轮结果，完成后将展示需要
+# 确认的内容。) took a phone's row and squeezed the title to a character a line and the badge onto two (T995). A
+# state (TONES) always stands there; ↪ 已回答 → #2806 and 正在处理本轮消息 still do.
+BESIDE_WIDTH = 18
+# How wide a whole one-line status may be beside the title: a state and its time (停住了 · 用时 5 分 19 秒).
+LINE_WIDTH = 30
 
 
 def tagged(head: str) -> str:
     """A status line's first word (core/turn_words.py TONES) as its state's coloured tag (cards/ui.py state_pill), the
-    way the answer card's row says a state; any other words as they are (an older card's ✅ 已完成, a device's line)."""
+    way the answer card's row says a state; any other words as they are (an older card's line led by an emoji, a device's line)."""
     return state_pill(TONES[head]) if head in TONES else head
+
+
+def beside_title(head: str) -> bool:
+    """Whether ``head``, a status line's first word (before " · "), stands beside the task card's title: a state
+    (core/turn_words.py TONES) or a few words (BESIDE_WIDTH); a sentence goes under the title's row (``status_rows``)."""
+    return head in TONES or shown_width(head) <= BESIDE_WIDTH
+
+
+def fits_beside(text: str) -> bool:
+    """Whether the status line ``text`` (plain, as ``status_markdown`` takes it) is one line short enough for beside
+    the task card's title (cards/streaming.py task_head): its first word ``beside_title``, the line LINE_WIDTH at most."""
+    text = str(text or "").strip()
+    return "\n" not in text and beside_title(text.partition(" · ")[0]) and shown_width(text) <= LINE_WIDTH
 
 
 def status_markdown(text: str) -> str:
@@ -79,21 +99,23 @@ def slim_activity_element(content: str = "等待处理") -> dict[str, Any]:
 
 def slim_start(content: str) -> tuple[str, str]:
     """A slim card's first (status line, body) from the body it is created with: a queued card's body
-    (cards/review.py render_stream_status: **执行进度**, 📌 阶段：…, its notes) goes in the status line, its
+    (cards/review.py render_stream_status: **执行进度**, 阶段：…, its notes) goes in the status line, its
     stage first and its notes after it; any other body stays the body."""
     lines = [line for line in str(content or "").split("\n") if line.strip()]
-    if not lines or lines[0] != "**执行进度**" or len(lines) < 2 or not lines[1].startswith("📌 阶段："):
+    if not lines or lines[0] != "**执行进度**" or len(lines) < 2 or not lines[1].startswith("阶段："):
         return "等待处理", content
-    stage = lines[1].removeprefix("📌 阶段：")
-    notes = [line.removeprefix("- ").strip() for line in lines[2:] if line.strip() != "📡 执行进度："]
-    return "\n".join(["⏳ " + stage, *notes]), ""
+    stage = lines[1].removeprefix("阶段：")
+    notes = [line.removeprefix("- ").strip() for line in lines[2:] if line.strip() != "执行进度："]
+    return "\n".join([stage, *notes]), ""
 
 
 def status_rows(text: str, io: bool = False) -> tuple[str, str]:
     """``text``, a status line as its producers write it, split for a card with STATUS_MORE_ID: the status with
-    how long it has run or when it ended (在做 · 已运行 6 分 19 秒, 有结果 · 20:01 结束), beside the tiles;
-    the rest (阶段, 当前, why it stops, a retry's attempt and reason), under them. Both as plain text. On a card
-    with the 输入/输出 box (``io``) 已运行 is in 输出 (``ran_of``), on neither part."""
+    how long it has run or when it ended (在做 · 已运行 6 分 19 秒, 有结果 · 20:01 结束), beside the title
+    (cards/streaming.py task_head); the rest (阶段, 当前, why it stops, a retry's attempt and reason), under it, as
+    wide as the card. Both as plain text. A first word that is a sentence, not a state (``beside_title``: a device's
+    line, 超过 7 天未处理…), goes under it too, and nothing but its time stays beside the title. On a card with the
+    输入/输出 box (``io``) 已运行 is in 输出 (``ran_of``), on neither part."""
     text = str(text or "")
     if text.startswith("## "):
         return text, ""
@@ -103,8 +125,10 @@ def status_rows(text: str, io: bool = False) -> tuple[str, str]:
         segments = [part for part in segments if not part.startswith(RAN)]
     beside = [part for part in segments if part.startswith(RAN) or part.endswith(" 结束")]
     below = [part for part in segments if part not in beside]
+    if not beside_title(head):
+        head, below = "", [head, *below]
     lines = [" · ".join(below), *rest.split("\n")]
-    return " · ".join([head, *beside]), "\n".join(line for line in lines if line.strip())
+    return " · ".join(part for part in (head, *beside) if part), "\n".join(line for line in lines if line.strip())
 
 
 def ran_of(text: str) -> str:

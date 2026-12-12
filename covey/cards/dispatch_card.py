@@ -1,4 +1,4 @@
-"""The 派发卡 (app/dispatch_cards.py; docs/butler.md 派发卡): the card the butler's hand-on of a job to a topic leaves, a
+"""The 派发卡 (app/project/dispatch_cards.py; docs/butler.md 派发卡): the card the butler's hand-on of a job to a topic leaves, a
 reply in the thread of the owner's question (``Dispatch.threaded``) or, an older card's or a long job's, a message of its
 own at the chat's top level naming his question. It is drawn whole from ``Dispatch`` (what the job records say), again
 each time that changes, and once more as a single line when the conclusion went out.
@@ -13,6 +13,7 @@ Top to bottom, element IDs (CardKit takes at most 20 characters, rule 9) in the 
 - the header: the owner's request (in the thread: the topic's T number and title), its first ``HEAD_CHARS`` characters,
   and the state as a tag (在做, 等你, 做完, 停住了, 已停止: core/look.py STATES' words);
 - ``dp_meta``: one grey line, "T53 · 12:41 起 · 用时 2分05秒" (in the thread without the T number, which heads the card);
+- ``dp_by``, in a group once the job was stopped by a click: one grey line, who and when, "张三 · 14:05" (core/by_line.py);
 - ``dp_thread``: the fold 话题 (open while the job works or waits on the owner, closed once it ended), its title line the
   topic's T number, title and workspace (in the thread: 进度 and the workspace); inside it ``dp_body`` (the stage or step
   the job is at) and ``dp_notes``;
@@ -42,7 +43,6 @@ RUNNING, WAITING, DONE, FAILED, STOPPED = (look.word("running"), look.word("wait
 # status -> (tag colour, header icon: one the other cards use, '' for none, whether the 话题 fold is open).
 LOOKS = {RUNNING: ("blue", "waiting_outlined", True), WAITING: ("orange", "chat_outlined", True),
          DONE: ("green", "yes_outlined", False), FAILED: ("red", "", False), STOPPED: ("neutral", "", False)}
-LINE_MARKS = {DONE: "✅", FAILED: "⚠️", STOPPED: "⏹"}
 
 
 @dataclass(frozen=True)
@@ -68,6 +68,7 @@ class Dispatch:
     ask_url: str = ""
     who: str = ""  # Its topic as the speaker of the "你问" line (core/look.py speaker): "T48 查登录页的报错".
     threaded: bool = False  # A reply in the thread of the owner's question (the record's ``in_thread``).
+    by: str = ""  # A group's card of a stopped job: who stopped it and when, "张三 · 14:05" (core/by_line.py).
 
 
 def head_words(request) -> str:
@@ -138,6 +139,7 @@ def dispatch_card(dispatch):
                                                                who=dispatch.who, doing=doing, meta=False)
     elements = [ask,
                 md(grey(literal_text(meta_line(dispatch))), element_id="dp_meta", size="notation"),
+                md(grey(literal_text(dispatch.by)), element_id="dp_by", size="notation") if dispatch.by else None,
                 collapsible("dp_thread", thread_title(dispatch), inside, expanded=opened, size="normal_v2"),
                 answer_card.box("dp_io", answer_card.input_lines(dispatch.inputs), list(dispatch.outputs)),
                 *buttons(dispatch)]
@@ -146,14 +148,13 @@ def dispatch_card(dispatch):
 
 def settled_card(status, request, *, url="", reason="", label="", threaded=False, title=""):
     """What a card becomes once its conclusion went out (docs/butler-internals.md 派发卡 · 结论沉底): one grey line,
-    "✅ 做完 · 结论在下方 ›" opening the conclusion at ``url`` (in the owner's question's thread, ``threaded``: "看结论 ›",
+    "做完 · 结论在下方 ›" opening the conclusion at ``url`` (in the owner's question's thread, ``threaded``: "看结论 ›",
     the conclusion being at the chat's top level, and the topic's ``title`` in place of his request); for 停住了 and 已停止
     the line says why (``reason``) and opens nothing. No fold, no buttons."""
-    mark = LINE_MARKS.get(status, "")
     if status == DONE:
-        words = f"{mark} {status} · " + ("看结论" if threaded else "结论在下方") + ("　›" if url else "")
+        words = f"{status} · " + ("看结论" if threaded else "结论在下方") + ("　›" if url else "")
     else:
-        words = f"{mark} {status}" + (f" · {reason}" if reason else "")
+        words = status + (f" · {reason}" if reason else "")
     text = " · ".join(part for part in (label, head_words(title if threaded and title else request)) if part)
     block = {"tag": "interactive_container", "element_id": "dp_line", "width": "fill", "padding": "6px 10px 6px 10px",
              "corner_radius": "6px", "background_style": "grey-50", "vertical_spacing": "2px",

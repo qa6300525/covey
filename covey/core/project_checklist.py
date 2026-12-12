@@ -8,18 +8,20 @@
   said), what is still missing and who does it next (``gap``), and its state (``STATES``): ``open`` not met yet, ``done`` met,
   with its evidence, ``blocked`` held up (by ``needs`` or what ``gap`` says), ``dropped`` the owner let it go (``gap`` says
   why; an item turned dropped names in its ``evidence`` the owner's word for it, ``msg:<his message id>`` or
-  ``ask:<a question he answered>``, which the lead's tool checks when ``bases`` is given; one dropped before is left as it is).
+  ``ask:<a question he answered>``, which the lead's tool checks: ``bases``, W2-C; one dropped before is left as it is).
   Ids are ``c1``, ``c2`` … in the order written and never given again; MAX_ITEMS of them not met at most, MAX_TOTAL in all.
-  ``title``: the short name the web page calls the item by, kept to TITLE characters; a new item the lead's tool writes must
-  have one (``apply``'s ``titled``), SHORT characters at most (a longer one is taken, and the tool says to cut it:
-  ``long_titles``); an item from before without one reads as before, and the pack marks it for the lead to give it one
-  (app/project_lead.py checklist_block, ``untitled``). Optional: ``waiting_on`` ``owner`` when the next step is the owner's
-  ('' when the lead says it is not, writing ``none`` or ''; None when it never said: the gap's words are read then, ``owners``);
-  ``done_at``, written by ``apply`` when the item turns done and cleared when it turns back; ``topics``, the other topics
-  (TOPICS at most) that took part in it beside ``topic`` (``topics_of`` is all of them); ``waiting_since``, written by ``apply``
-  when its next step turns the owner's (``owners``) and kept while it stays so, cleared once it is not.
+  ``title``: the short name the web page calls the item by (docs/web.md 专项条目), kept to TITLE characters; a new item the
+  lead's tool writes must have one (``apply``'s ``titled``), SHORT characters at most (a longer one is taken, and the tool
+  says to cut it: ``long_titles``); an item from before without one reads as before, and the pack marks it for the lead to
+  give it one (app/project/project_lead.py checklist_block, ``untitled``). Optional, for the owner's 简报 and 进度表: ``waiting_on`` ``owner`` when the next step is the owner's
+  ('' when the lead says it is not, writing ``none`` or ''; None when it never said: the gap's words are read then, ``owners``); ``done_at``, written
+  by ``apply`` when the item turns done and cleared when it turns back (0 for one done before it was kept); ``topics``, the
+  other topics (TOPICS at most) that took part in it beside ``topic`` (``topics_of`` is all of them); ``waiting_since``, written
+  by ``apply`` when its next step turns the owner's (``owners``) and kept while it stays so, however often the lead rewrites
+  it (the web page's 已等多久 counts from it), cleared once it is not. A record from before has none of them and reads as
+  before.
 - The record keeps them in ``checklist``: {items, closed, next, at, job}. ``closed`` is the 协作 gaps the lead dealt with
-  (gap id -> {how, at, job}). Only the lead's tool writes it (app/project_tools.py project_checklist), under the record's
+  (gap id -> {how, at, job}). Only the lead's tool writes it (app/project/project_tools.py project_checklist), under the record's
   lock (core/projects.py update), and ``apply`` is that change: it checks everything before it edits, so a refusal writes
   nothing.
 - A gap is a ``collab_gap`` receipt of the project's inbox (core/collab.py RECEIPT_GAP: what an integrator's continuation
@@ -35,35 +37,40 @@ import hashlib
 import re
 import time
 
-from covey.core import collab
+from covey.core import collab, limits
 
 FIELD = "checklist"
 OPEN, DONE, BLOCKED, DROPPED = "open", "done", "blocked", "dropped"
 STATES = (OPEN, DONE, BLOCKED, DROPPED)
 MET = frozenset({DONE, DROPPED})  # What project_finish lets through; ``dropped`` only because the owner let it go.
 STATE_WORDS = {OPEN: "没满足", DONE: "满足", BLOCKED: "卡住", DROPPED: "不做了"}
-MAX_ITEMS = 20  # Items not met (open, blocked) at once: the met ones do not count against it.
-MAX_TOTAL = 100  # Items in all, met or not: the record does not grow without end.
-TEXT = 200  # Characters of a criterion, an evidence, a gap.
-HOW = 120  # Characters of how a gap was dealt with.
-NEEDS = 6  # Items one item may wait on.
-CLOSED_KEPT = 100  # Closed gaps the record remembers.
-TITLE = 24  # Characters of a short title the record keeps.
-SHORT = 14  # Characters a short title is to keep to (T1003): the lead is told to cut a longer one.
-TOPICS = 6  # Topics besides ``topic`` that took part in one item.
+MAX_ITEMS = limits.CHECKLIST_OPEN_MAX  # Items not met (open, blocked) at once (W2-C: the met ones do not count against it).
+MAX_TOTAL = limits.CHECKLIST_TOTAL_MAX  # Items in all, met or not: the record does not grow without end.
+TEXT = limits.CHECKLIST_TEXT_CHARS  # Characters of a criterion, an evidence, a gap.
+HOW = limits.CHECKLIST_HOW_CHARS  # Characters of how a gap was dealt with.
+NEEDS = limits.CHECKLIST_NEEDS_MAX  # Items one item may wait on.
+CLOSED_KEPT = limits.CHECKLIST_CLOSED_KEPT  # Closed gaps the record remembers.
+TITLE = limits.CHECKLIST_TITLE_CHARS  # Characters of a short title the record keeps.
+SHORT = limits.CHECKLIST_SHORT_TITLE_CHARS  # Characters a short title is to keep to: the lead is told to cut a longer one.
+TOPICS = limits.CHECKLIST_TOPICS_MAX  # Topics besides ``topic`` that took part in one item.
 OWNER = "owner"
 WAITING_ON = (OWNER, "")  # What ``waiting_on`` may be: the owner does the next step, or not (None: the lead never said).
 # What the lead may write for it: ``none`` is kept as "" (the web page and older releases read that), and "" itself as
 # before. The tool says ``none`` (core/butler_tool_specs.py): Gemini refuses an empty enum value (T839).
 WAITING_WRITTEN = {OWNER: OWNER, "none": "", "": ""}
-OWNER_GAP = re.compile(r"(只差|等|要|需要)主人")
+# 等你 read off a gap's words where the lead wrote no ``waiting_on``: the lead now calls the owner 用户, and gaps written before
+# the rename say 主人; both are read. The same pattern as the web page's progressData.ts OWNER_GAP.
+OWNER_GAP = re.compile(r"(只差|等|要|需要)(?:用户|主人)")
 DONE_COL, DOING_COL, NEXT_COL, OWNER_COL = "done", "doing", "next", "owner"  # ``column``: 做完, 正在做, 将要做, 等你.
 ITEM_ID = re.compile(r"c([1-9][0-9]{0,3})")
 GAP_ID = re.compile(r"g[0-9a-f]{6}")
 GAP_KIND = collab.RECEIPT_GAP
+# The owner's word an item turned ``dropped`` names in its ``evidence`` (W2-C): his message in the project (msg:<id>, the
+# pack's 用户在专项里说过的话) or a question he answered himself (ask:<token>, the line the Bridge puts after his answer; the
+# pause card's 收尾 too, app/project/project_loop.py pause_receipt). The lead's tool checks each (app/project/project_tools.py dropped_bases).
 BASIS = re.compile(r"(?<![0-9A-Za-z_])((?:msg|ask):[0-9A-Za-z_\-]{4,128})")
-NO_BASIS = ("{item} 标 dropped 要带主人的依据：evidence 写 msg:<消息 id>（主人在专项里说的话，状态包“主人在专项里说过的话”里的）"
-            "或 ask:<问题 token>（主人本人答过的题，Bridge 写在他的回答后面）；没有依据就用 project_ask 问主人哪些不做了，不要自己定")
+NO_BASIS = ("{item} 标 dropped 要带用户的依据：evidence 写 msg:<消息 id>（用户在专项里说的话，专项状态“用户在专项里说过的话”里的）"
+            "或 ask:<问题 token>（用户本人答过的题，Bridge 写在他的回答后面）；没有依据就用 project_ask 问用户哪些不做了，不要自己定")
 
 
 def clean(text, limit=TEXT) -> str:
@@ -94,13 +101,14 @@ def _item(row) -> dict | None:
 
 
 NO_TITLE = f"新加的条目要写 title（不超过 {SHORT} 字的短标题，网页上就用它叫这一条）"
-ASK_LINE = "[Bridge] 这道题是主人本人答的：要据此把目标检查表的条目标 dropped，evidence 写 ask:{token}。"
-PAUSE_REF = "ask:pause-"
+
+
+ASK_LINE = "[Bridge] 这道题是用户本人答的：要据此把目标检查表的条目标 dropped，evidence 写 ask:{token}。"
 
 
 def ask_line(question) -> str:
     """The line after the owner's own answer to a lead's question (``question``, its record: origin ``project_ask``, his
-    ``answer_by``) that names it as the ground of a drop (``BASIS``); '' for any other."""
+    ``answer_by``) that names it as the ground of a drop (``BASIS``); '' for any other. app/questions/questions.py adds it with 协作 on."""
     if not isinstance(question, dict):
         return ""
     by = question.get("answer_by") if isinstance(question.get("answer_by"), dict) else {}
@@ -110,7 +118,12 @@ def ask_line(question) -> str:
     return ASK_LINE.format(token=token)
 
 
+PAUSE_REF = "ask:pause-"  # + when the pause was put to the owner: his 收尾 on the pause card (``pause_ref``).
+
+
 def pause_ref(ask) -> str:
+    """The ref (``ask:pause-<n>``, ``BASIS``) of the owner's choice on the pause card ``ask`` (the record's ``pause_ask``,
+    app/project/project_loop.py): what the 收尾 receipt names as the ground of the drops it asks for; '' for none."""
     at = ask.get("at") if isinstance(ask, dict) else None
     return f"{PAUSE_REF}{int(at)}" if isinstance(at, (int, float)) and not isinstance(at, bool) and at > 0 else ""
 
@@ -182,40 +195,6 @@ def gaps(record, receipts) -> list:
     return found
 
 
-COLD_IDLE_SECONDS = 48 * 3600  # Ended topics off the unmet checklist fold away after 48h of inactivity.
-
-
-def active_topics(record) -> set[str]:
-    """Topic ids attached to any unmet checklist item of ``record``."""
-    return {topic for item in items(record) if item["state"] not in MET for topic in topics_of(item)}
-
-
-def is_cold_member(
-    record,
-    topic_id: str,
-    *,
-    last_at: float = 0.0,
-    live: bool = False,
-    unseen: bool = False,
-    now: float | None = None,
-    idle_seconds: float = COLD_IDLE_SECONDS,
-) -> bool:
-    """Whether ``topic_id`` in ``record`` is inactive, off the unmet checklist, and idle past ``idle_seconds``."""
-    if live or unseen or not topic_id:
-        return False
-    if topic_id in active_topics(record):
-        return False
-    joined_map = record.get("joined") if isinstance(record, dict) else None
-    joined_ts = 0.0
-    if isinstance(joined_map, dict) and isinstance(joined_map.get(topic_id), (int, float)):
-        joined_ts = float(joined_map[topic_id])
-    anchor = max(float(last_at or 0.0), joined_ts)
-    if anchor <= 0:
-        return False
-    ts = time.time() if now is None else float(now)
-    return (ts - anchor) >= idle_seconds
-
-
 def unmet(record, receipts) -> tuple:
     """(the items not met, the gaps not closed): what keeps ``record``'s project from being finished."""
     return [item for item in items(record) if item["state"] not in MET], gaps(record, receipts)
@@ -233,8 +212,10 @@ def owners(item) -> tuple:
 
 
 def column(item, by_id) -> str:
-    """Where the 进度表 puts ``item`` (``by_id``: the checklist's items by id): met (done, dropped) 做完; the owner's next
-    step (``owners``) 等你; waiting on an item not met, or blocked, 将要做; a topic on it (``topics_of``) 正在做; else 将要做."""
+    """Where the 进度表 puts ``item`` (``by_id``: the checklist's items by id), the same rule as the web page's progressData.ts,
+    in this order: met (done, dropped) 做完; the owner's next step (``owners``) 等你; waiting on an item not met, or blocked,
+    将要做; a topic on it (``topics_of``) 正在做 (whether it still runs or has ended and waits for the lead to check it);
+    else 将要做 (可开始)."""
     if item["state"] in MET:
         return DONE_COL
     if owners(item)[0]:
@@ -244,16 +225,6 @@ def column(item, by_id) -> str:
     if item["state"] == BLOCKED:
         return NEXT_COL
     return DOING_COL if topics_of(item) else NEXT_COL
-
-
-def columns(record) -> dict:
-    """How many items of ``record``'s checklist each ``column`` has, and ``total``; every count 0 without a checklist."""
-    entries = items(record)
-    by_id = {item["id"]: item for item in entries}
-    counts = dict.fromkeys((DONE_COL, DOING_COL, NEXT_COL, OWNER_COL), 0)
-    for item in entries:
-        counts[column(item, by_id)] += 1
-    return {**counts, "total": len(entries)}
 
 
 def rev(entries) -> dict:
@@ -303,7 +274,11 @@ def apply(record, rows=(), close=(), *, receipts=(), job="", now=None, bases=Non
     ``criterion`` at least) or to change (an ``id`` of one there: the keys given replace those it has; ``topic`` already a
     topic id or ''), ``close`` the gaps dealt with ({gap, how}; ``receipts`` the inbox, to know the open ones). Everything is
     checked first: ValueError says what does not fit and nothing is changed. The ids of the items added or changed and of the
-    gaps closed, in order."""
+    gaps closed, in order. ``bases``: the owner's words the Bridge found to be his (``BASIS`` refs; the lead's tool always
+    gives them, app/project/project_tools.py): an item that turns ``dropped`` now must name one of them in its ``evidence``
+    (``NO_BASIS``); None checks none (the record's own tests). ``titled``: a new item must have a short ``title`` (the lead's
+    tool always asks it, app/project/project_tools.py; False asks none, the record's own tests); its length is not refused
+    (``long_titles``: the tool asks to cut one past SHORT), so a lead is not turned back again and again over it."""
     stamp = time.time() if now is None else now
     current = items(record)
     before = {item["id"]: item["state"] for item in current}
@@ -320,7 +295,7 @@ def apply(record, rows=(), close=(), *, receipts=(), job="", now=None, bases=Non
         item_id = clean(row.get("id"), 8)
         if item_id:
             if item_id not in by_id:
-                problems.append(f"没有条目 {item_id}（状态包“目标检查表”里每行开头的是 id）")
+                problems.append(f"没有条目 {item_id}（专项状态“目标检查表”里每行开头的是 id）")
                 continue
             item = by_id[item_id]
         else:
@@ -348,7 +323,7 @@ def apply(record, rows=(), close=(), *, receipts=(), job="", now=None, bases=Non
             written = row.get("waiting_on") if row.get("waiting_on") is not None else ""
             waiting = WAITING_WRITTEN.get(written) if isinstance(written, str) else None
             if waiting is None:
-                problems.append(f"{item_id} 的 waiting_on 要是 owner（下一步在主人手上）或 none（不在主人手上）")
+                problems.append(f"{item_id} 的 waiting_on 要是 owner（下一步在用户手上）或 none（不在用户手上）")
                 continue
             item["waiting_on"] = waiting
         if "topic" in row:
@@ -384,17 +359,20 @@ def apply(record, rows=(), close=(), *, receipts=(), job="", now=None, bases=Non
         if item["state"] == BLOCKED and not (item["needs"] or item["gap"]):
             problems.append(f"{item_id} 标 blocked 要写卡在哪（needs 或 gap）")
         if item["state"] == DROPPED and not item["gap"]:
-            problems.append(f"{item_id} 标 dropped 要在 gap 里写为什么不做了（主人怎么说的）")
+            problems.append(f"{item_id} 标 dropped 要在 gap 里写为什么不做了（用户怎么说的）")
         if (item["state"] == DROPPED and bases is not None and before.get(item_id) != DROPPED
                 and not any(ref in bases for ref in bases_of(item["evidence"]))):
             problems.append(NO_BASIS.format(item=item_id))
         if item["waiting_on"] == OWNER and item["state"] not in MET and not item["gap"]:
-            problems.append(f"{item_id} 写了 waiting_on=owner，要在 gap 里写要主人做什么")
+            problems.append(f"{item_id} 写了 waiting_on=owner，要在 gap 里写要用户做什么")
+        # 完成时间: when it turns done (kept while it stays done), none once it turns back.
         if item["state"] == DONE:
             if before.get(item_id) != DONE:
                 item["done_at"] = stamp
         else:
             item["done_at"] = 0
+        # 等你的起点: when its next step turns the owner's, kept while it stays so (an item already the owner's from a release
+        # that kept none starts from when it was last written before), none once it is not.
         was = prior.get(item_id)
         if owners(item)[0]:
             if not item["waiting_since"]:
@@ -412,9 +390,9 @@ def apply(record, rows=(), close=(), *, receipts=(), job="", now=None, bases=Non
         row = row if isinstance(row, dict) else {"gap": row}
         gap, how = clean(row.get("gap"), 8), clean(row.get("how"), HOW)
         if gap not in open_gaps:
-            problems.append(f"没有没处理的缺口 {gap or '（空）'}（状态包“没处理的协作缺口”里每行开头的是 id）")
+            problems.append(f"没有没处理的缺口 {gap or '（空）'}（专项状态“没处理的协作缺口”里每行开头的是 id）")
         elif not how:
-            problems.append(f"关掉缺口 {gap} 要写 how（怎么处理的：谁补了、证据在哪，或主人说不用补）")
+            problems.append(f"关掉缺口 {gap} 要写 how（怎么处理的：谁补了、证据在哪，或用户说不用补）")
         else:
             shut.append((gap, how))
     if problems:

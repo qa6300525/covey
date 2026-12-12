@@ -141,7 +141,7 @@ class MemoryTransport:
         self.events.append(("body_text", text, self.text_ok))
         return self.text_ok
 
-    def send_file(self, ctx, job, text):
+    def send_file(self, ctx, job, text, send_key=""):
         self.events.append(("body_file", text, self.file_ok and not self.file_error))
         if self.file_error:
             raise OSError("synthetic file failure")
@@ -160,7 +160,7 @@ class OutboundTransport:
             "key": key, "reply_to": kwargs.get("reply_to_message_id"), "card": kwargs.get("card"), "ok": self.ok})
         return self.ok
 
-    def send_file(self, ctx, job, text):
+    def send_file(self, ctx, job, text, send_key=""):
         self.events.append({"kind": "file", "chat": job.chat_id, "text": text, "ok": self.ok})
         return self.ok
 

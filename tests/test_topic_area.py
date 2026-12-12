@@ -11,22 +11,24 @@ from types import SimpleNamespace
 from unittest import mock
 
 from support import make_job
+from support.butler import switch_on
 from test_compat_desk_topics import OWNER, DeskCase
 from test_butler_topics import CHAT
 
-from covey.app import answer_cards, butler_relay, relay_targets
+from covey.app.turns import answer_cards
+from covey.app.butler import butler_relay, relay_targets
 from covey.cards import relay_card
 from covey.app.artifacts import answer_files, artifact_key
 from covey.cards.answer_card import ARTIFACTS_ID, tail
 from covey.cards.review import answer_card
-from covey.app.question_display import standalone_card
+from covey.app.questions.question_display import standalone_card
 from covey.cards.question_cards import settled_element, settled_peek
 from covey.app.prompts import BUTLER_RULES_TEXT, butler_message
 from covey.core import butler, butler_opened, butler_settings
 from covey.core.jobs import job_key, upsert_job_record
 from covey.core.butler import TOPIC
 from covey.core.state import read_object, write_json
-from covey.app.butler import Butler
+from covey.app.butler.butler import Butler
 from covey.core.topics import (context_for_topic, load_topic, message_topic, remember_topic_message, route_message,
                                         routed_topic, topic_key)
 from covey.feishu.message_request import reply_in_thread
@@ -54,7 +56,7 @@ class OpenTest(AreaCase):
         self.assertEqual(message_topic(self.ctx.state_dir, CHAT, OWNER), data["topic_id"])
         self.assertEqual((job.topic_id, job.reply_to_message_id), (data["topic_id"], OWNER))
         self.assertTrue(reply_in_thread(CHAT, OWNER))
-        self.assertIn("话题串挂在主人这条提问下面", self.start("open")["text"])
+        self.assertIn("话题串挂在用户这条提问下面", self.start("open")["text"])
 
     def test_a_second_topic_on_the_same_question_gets_a_card_root(self):
         first, _ = self.opened("one")
@@ -84,8 +86,8 @@ class OpenTest(AreaCase):
 
 
 class RelayTest(AreaCase):
-    def opened_turn(self, request="open", **timings):
-        data, job = self.opened(request)
+    def opened_turn(self, request="open", title="查日志", **timings):
+        data, job = self.opened(request, title=title)
         token = butler_opened.request_token(SimpleNamespace(id=request))
         turn = make_job(job_id=job.job_id, chat_id=CHAT, message_id="main-" + token, topic_id=data["topic_id"],
                         timings=timings)
@@ -101,7 +103,7 @@ class RelayTest(AreaCase):
         # S6 (T444, 2026-11-08): both relays linked to the question's thread, which is the first topic's.
         upsert_job_record(self.ctx.state_dir, "main-job", user_text="A 和 B 两件事")
         first, first_turn = self.opened_turn("one")
-        second, second_turn = self.opened_turn("two")
+        second, second_turn = self.opened_turn("two", title="改看板")  # Another topic of the message (W2-B: not the same call).
         self.assertTrue(second["root_message_id"].startswith("om_root"))
         links = []
         with mock.patch("covey.app.topic_links.topic_thread_link",
@@ -145,9 +147,9 @@ class SettleTest(AreaCase):
         butler_relay.after_runner(gateway, turn, self.ctx)
         self.assertEqual(routed_topic(self.ctx.state_dir, CHAT, BUTLER_CARD), "")
 
-    def test_in_the_mode_topics_a_turn_is_not_relayed(self):
+    def test_with_the_butler_off_a_turn_is_not_relayed(self):
         data, job = self.opened()
-        butler_settings.update(self.ctx.state_dir, enabled=False)
+        switch_on(self, "0")
         turn = make_job(job_id=job.job_id, chat_id=CHAT, message_id="om_next", topic_id=data["topic_id"],
                         timings={"backend_requested": 1.0, "execution_finished": 200.0})
         send = mock.Mock()
@@ -170,7 +172,7 @@ class SettleTest(AreaCase):
 
     def test_a_card_handed_on_to_two_topics_stays_the_butlers(self):
         self.opened("one")
-        self.opened("two")
+        self.opened("two", title="改看板")
         upsert_job_record(self.ctx.state_dir, "main-job", status="done")
         gateway = SimpleNamespace(apps=self.app.topics.apps, runtime=self.app.runtime)
         butler_relay.after_runner(gateway, SimpleNamespace(message_id="main-job", job_id=1, chat_id=CHAT, topic_id=self.main),
@@ -232,7 +234,7 @@ class QuoteTest(AreaCase):
         self.assertEqual(message_topic(self.ctx.state_dir, CHAT, "om_q2_in"), data["topic_id"])
         self.assertEqual(message_topic(self.ctx.state_dir, CHAT, "om_q2"), self.main)
         self.assertEqual(message_topic(self.ctx.state_dir, CHAT, "omt_2"), "")
-        # The mode 纯话题: a thread stays its root's, as before.
+        # The butler off (COVEY_BUTLER=0): a thread stays its root's, as before.
         with mock.patch.object(butler, "enabled", return_value=False):
             off = context_for_topic(self.ctx, {**handed, "message_id": "om_q2_off"}, lambda w: w)
         self.assertEqual(off.topic_id, self.main)
@@ -308,7 +310,7 @@ class MirrorTest(MirrorCase):
         # B1 review of S6: the copy took the topic's latest request as a turn the owner started there: the turn's
         # own words, and a link to its main- id, which has none.
         upsert_job_record(self.ctx.state_dir, "main-job", user_text="A 和 B 两件事")
-        answer = self.start("two")
+        answer = self.start("two", title="另一件")  # The second topic of the message: not the first one's call again (W2-B).
         second, job = answer["data"], type(self).job(self, "two")  # setUp's self.job is the first topic's.
         self.assertTrue(second["root_message_id"].startswith("om_root"))
         token = butler_opened.request_token(SimpleNamespace(id="two"))
@@ -370,7 +372,7 @@ class MirrorTest(MirrorCase):
     def test_a_copy_too_large_with_its_output_sends_the_output_first(self):
         # Under MIRROR_OUTPUT_BYTES, yet the copy with it past a card's room (many long questions): apart, so the copy
         # itself is never refused.
-        from covey.app.question_display import MIRROR_OUTPUT_BYTES
+        from covey.app.questions.question_display import MIRROR_OUTPUT_BYTES
         display = self.app_.questions.display
         questions = [{"id": f"q{n}", "question": f"第{n}题：" + "要你定的事说得很长，" * 120,
                       "options": [{"label": "A"}, {"label": "B"}]} for n in range(1, 7)]
@@ -383,6 +385,28 @@ class MirrorTest(MirrorCase):
         self.assertEqual(send.call_count, 1)
         self.assertIn("这一轮输出", json.dumps(send.call_args.kwargs["card"], ensure_ascii=False))
         self.assertEqual(read_object(self.path)["mirror_output"], "")
+
+    def test_a_question_of_a_topic_opened_on_the_web_page_goes_up(self):
+        """T762 (2026-11-25): T753, opened on the web page, copied none of its three questions to the top level: no
+        request of the butler opened it, so it had no 话题区 target, though its topic card is at the top level."""
+        from covey.core.topics import topic_file
+
+        display = self.app_.questions.display
+        web = "e" * 64
+        write_json(topic_file(self.ctx.state_dir, web), {
+            "topic_id": web, "chat_id": CHAT, "root_id": "om_web_root", "topic_number": 753, "harness_id": "claude",
+            "origin": {"kind": "web", "request": "web-op1", "title": "看看视觉"}})
+        record = {**self.record, "token": "q-web", "topic_id": web}
+        write_json(self.ctx.state_dir / "questions" / "q-web.json", record)
+        sends = self.app.messenger.create_and_send_card
+        sends.reset_mock()
+        turn = make_job(job_id=self.job.job_id, chat_id=CHAT, message_id="web-op1", topic_id=web, user_text="看看视觉")
+        mid = display.mirror(self.tctx, record, "两版样稿", job=turn)
+        self.assertTrue(mid)
+        self.assertEqual(sends.call_args.kwargs["reply_to_message_id"], "")  # At the top level.
+        self.assertIn("用哪个做法", json.dumps(sends.call_args.args[2], ensure_ascii=False))
+        self.assertEqual(read_object(self.ctx.state_dir / "questions" / "q-web.json")["mirror_message_id"], mid)
+        self.assertEqual(routed_topic(self.ctx.state_dir, CHAT, mid), web)  # Quoting it answers there.
 
     def test_a_project_topic_s_question_goes_up_though_no_request_of_the_butler_opened_it(self):
         """The owner, 2026-11-19: a question the lead handed on to him (T538's, 09:59) went to the topic's thread alone,
@@ -414,13 +438,13 @@ class MirrorTest(MirrorCase):
         built = sends.call_args.args[2]
         badge, line = (column["elements"][0] for column in built["body"]["elements"][0]["columns"])
         self.assertEqual("<font color='white'>**T538**</font>", badge["elements"][0]["content"])  # Its T number's badge.
-        self.assertEqual("<text_tag color='orange'>等你</text_tag> <font color='grey'>办负责人派的事，要你定</font>",
+        self.assertEqual("<text_tag color='orange'>等你</text_tag> <font color='grey'>专项里的任务，要你定</font>",
                          line["content"])
         self.assertIn(badge["background_style"], built["config"]["style"]["color"])  # Its colour is the card's own.
         self.assertEqual(read_object(self.ctx.state_dir / "questions" / "q-member.json")["mirror_message_id"], mid)
 
     def test_a_running_turn_s_output_is_its_notes_and_the_answer_so_far(self):
-        from covey.app.native_questions import turn_output
+        from covey.app.questions.native_questions import turn_output
         from covey.core.trace import task_trace
         trace = task_trace()
         trace.note("n1", "A：改看板。\nB：改卡片。")  # Text before a tool: a 进展说明.
@@ -464,6 +488,66 @@ class MirrorTest(MirrorCase):
         self.assertIn("第 4 批三组都跑完", output)
 
 
+
+    def refuse_copies(self):
+        """CardKit refuses every card the Messenger creates, as it refused T884's copy (300305)."""
+        from covey.feishu import transport
+
+        def refused(*args, **kwargs):
+            transport.set_failure(transport.Failure("api_rejected", code="300305", detail="ErrMsg: element exceeds the limit;"))
+            return "", ""
+        return mock.patch.object(self.app.messenger, "create_and_send_card", side_effect=refused)
+
+    def test_a_copy_that_would_leave_out_a_sample_sends_its_output_first(self):
+        """T889: the copy's row, output and samples are counted together; the output goes apart before a sample does."""
+        from test_ui_samples import t884
+        from covey.cards.question_cards import SAMPLE_LEFT_OUT
+        from covey.core.trace import STAGE_HEADING
+        from covey.app.questions.question_display import top_fit
+        display = self.app_.questions.display
+        output = "输出\n\n---\n\n" + STAGE_HEADING + "\n\n" + "\n\n".join(f"第 {n} 段汇报。" for n in range(6))
+
+        def asked(nodes):
+            return {**t884(nodes), "token": "qtok", "topic_id": self.topic, "chat_id": CHAT, "job_id": self.job.job_id}
+        # The largest samples whose copy holds them all without the output, and not with it.
+        nodes = max(n for n in range(4, 40) if top_fit(self.tctx, asked(n)).whole
+                    and not top_fit(self.tctx, {**asked(n), "mirror_output": output}).whole)
+        record = asked(nodes)
+        write_json(self.path, record)
+        with mock.patch.object(self.app.messenger, "send_message", return_value=True) as send:
+            self.assertTrue(display.mirror(self.tctx, record, output))
+        self.assertEqual(send.call_count, 1)  # The output, on a card of its own.
+        copy = self.app.messenger.create_and_send_card.call_args.args[2]
+        self.assertNotIn(SAMPLE_LEFT_OUT, json.dumps(copy, ensure_ascii=False))
+        self.assertEqual(read_object(self.path)["mirror_output"], "")
+
+    def test_a_refused_copy_says_why_and_where_to_answer(self):
+        display = self.app_.questions.display
+        from covey.core.topics import topic_label
+        label = topic_label(self.ctx.state_dir, self.topic)
+        with self.refuse_copies(), mock.patch.object(self.app.messenger, "reply") as reply:
+            self.assertEqual(display.mirror(self.tctx, self.record, "输出"), "")
+        text = reply.call_args.args[2]
+        self.assertTrue(label and text.startswith(f"{label}「"), text)
+        self.assertIn("的问题卡副本没建成：卡片超过飞书一张卡 200 个组件的上限（300305）。", text)
+        self.assertIn("里的问题卡作答，或到网页工作台答题。", text)
+        self.assertEqual(read_object(self.path)["mirror_state"], "uncertain")  # Never sent again (rule 1).
+
+    def test_a_waiting_turn_whose_copy_is_refused_relays_where_to_answer_once(self):
+        """The 等你 relay that follows a refused copy says where to answer: the copy's own line would say it twice."""
+        delivery = SimpleNamespace(job=self.job, ctx=self.tctx, questions=self.app_.questions, retry=None,
+                                   runtime=self.app.runtime,
+                                   turn=SimpleNamespace(status="waiting_user", verified_delivery=SimpleNamespace(text="输出"),
+                                                        status_message=""))
+        send = mock.Mock(side_effect=lambda *args, on_sent=None, **kwargs: (on_sent("om_relay") if on_sent else None, True)[1])
+        with self.refuse_copies(), mock.patch.object(self.app.messenger, "reply") as reply, \
+                mock.patch.object(self.app.messenger, "send_message", send):
+            state = butler_relay.after_turn(delivery, True, "waiting_user", messenger=self.app.messenger,
+                                            profile="p", voice=self.app_.voice)
+        self.assertNotEqual(state, "mirrored")
+        reply.assert_not_called()
+        self.assertEqual(send.call_count, 1)
+        self.assertIn("问题卡里答", send.call_args.args[2])
 
 class MemberCopyTest(MirrorCase):
     """A project topic's question copy at the top level (T658, the owner comparing a project topic's copy with an ordinary
@@ -519,11 +603,11 @@ class MemberCopyTest(MirrorCase):
         self.assertEqual(row["behaviors"], [{"type": "open_url", "default_url": self.URL}])  # The row is a link now.
         self.assertIn((self.member, ["om_qcard", "om_task"]), self.links)  # At the question, else its turn's card.
         text = json.dumps(built, ensure_ascii=False)
-        self.assertIn("办负责人派的事，要你定", text)
+        self.assertIn("专项里的任务，要你定", text)
         self.assertNotIn("负责人派的活", text)  # The lead's words are never quoted as the owner's.
         self.assertNotIn("answer_words", text)  # No line of the owner's words: he said nothing here.
         head = json.dumps(self.row(self.settled(saved)), ensure_ascii=False)
-        self.assertIn("办负责人派的事", head)
+        self.assertIn("专项里的任务", head)
         self.assertNotIn("要你定", head)
         self.assertNotIn("关于你", head)
         self.assertIn(self.URL, head)
@@ -532,7 +616,7 @@ class MemberCopyTest(MirrorCase):
         from covey.cards.answer_card import ask_block
         saved = {**self.question, "mirror_ask": ask_block("", who="T538 改看板", doing="member")}  # No link then.
         head = json.dumps(self.row(self.settled(saved)), ensure_ascii=False)
-        self.assertIn("办负责人派的事", head)
+        self.assertIn("专项里的任务", head)
         self.assertNotIn("关于你的问题", head)
 
     def test_a_turn_the_owner_started_in_the_topic_quotes_him_like_an_ordinary_topic(self):
@@ -542,8 +626,8 @@ class MemberCopyTest(MirrorCase):
         text = json.dumps(built, ensure_ascii=False)
         self.assertIn("answer_words", text)  # The line of his words that opens.
         self.assertIn("把 B 方案再细化一下", text)
-        self.assertIn("办你", json.dumps(self.row(built), ensure_ascii=False))  # 办你 HH:MM 交代的事，要你定.
-        self.assertNotIn("负责人派的事", text)
+        self.assertIn("问的事，要你定", json.dumps(self.row(built), ensure_ascii=False))
+        self.assertNotIn("专项里的任务", text)
         self.assertIn("关于你", json.dumps(self.row(self.settled(saved)), ensure_ascii=False))
 
     def test_his_answer_to_its_question_is_his_and_the_lead_s_is_not(self):
@@ -552,7 +636,7 @@ class MemberCopyTest(MirrorCase):
         built, saved = self.copy(self.turn("answer-qprev", "用户补充回答：\n用哪个做法？\nA"))
         self.assertEqual(saved["mirror_ask"]["_ask"]["verb"], "你答")
         self.assertIn("answer_words", json.dumps(built, ensure_ascii=False))
-        # The same question answered by the lead for him (app/triage.py): the lead's turn, nothing of his quoted.
+        # The same question answered by the lead for him (app/project/triage.py): the lead's turn, nothing of his quoted.
         from covey.core import triage
         write_json(self.ctx.state_dir / "questions" / "qprev.json",
                    {**previous, "triage": {"state": triage.ANSWERED, "by": "lead"}})
@@ -562,7 +646,7 @@ class MemberCopyTest(MirrorCase):
         self.assertNotIn("answer_words", json.dumps(built, ensure_ascii=False))
 
     def test_an_automatic_retry_is_followed_back_to_the_message_that_started_it(self):
-        from covey.app.question_display import owner_started
+        from covey.app.questions.question_display import owner_started
 
         state = self.ctx.state_dir
         upsert_job_record(state, job_key("om_owner_m", 41), message_id="om_owner_m", job_id=41, topic_id=self.member,
@@ -795,9 +879,195 @@ class MirrorFilesTest(MirrorCase):
             write.assert_called_once()
 
 
+class ButlerTopCopyNoRepeatTest(MirrorCase):
+    """When a turn's reply was already sent straight to the chat's top level (row.answer == TOP, e.g. the butler's
+    after its task card was revealed), its top-level question copy leaves out mirror_output and never runs output_apart.
+    Threads whose reply stays in the thread (TOPIC_ROLE, MEMBER_ROLE) and butler turns whose body did not go to the top
+    level (live or paused native questions) keep mirror_output."""
+
+    def setUp(self):
+        super().setUp()
+        self.butler = butler.butler_topic_id(CHAT)
+        self.bkey = job_key("om_owner_ask", 91)
+        self.bjob = make_job(job_id=91, chat_id=CHAT, message_id="om_owner_ask", topic_id=self.butler,
+                             user_text="帮我开一个只读审视话题", card_message_id="om_bcard",
+                             timings={"received": 1_800_000_000.0})
+        self.bctx = context_for_topic(self.app_.harness.context,
+                                      {"chat_id": CHAT, "message_id": "om_owner_ask", "root_id": "om_owner_ask"},
+                                      lambda w: w)
+        self.bctx = self.bctx.__class__(**{**self.bctx.__dict__, "topic_id": self.butler})
+        self.btok = "b0123456789abcde"
+        self.bpath = self.ctx.state_dir / "questions" / f"{self.btok}.json"
+        self.brecord = {
+            "token": self.btok, "topic_id": self.butler, "chat_id": CHAT, "job_id": 91, "job_key": self.bkey,
+            "status": "pending", "blocking": True, "created_at": 1.0, "body_delivery_required": True,
+            "body_delivery_confirmed": True,
+            "questions": [{"id": "q1", "header": "确认审视模型", "question": "下一步怎么开？",
+                           "options": [{"label": "用 Opus 5.5（推荐）"}, {"label": "按默认开"}]}],
+        }
+        write_json(self.bpath, self.brecord)
+        upsert_job_record(self.ctx.state_dir, self.bkey, job_id=91, message_id="om_owner_ask", chat_id=CHAT,
+                          topic_id=self.butler, status="waiting_user", execution_status="waiting_user",
+                          card_message_id="om_bcard", delivery_ok=True, verified_reply_authorized=True,
+                          answer_message_id="om_top_ans", user_text="帮我开一个只读审视话题")
+
+    def test_butler_after_turn_copy_omits_output_and_keeps_clean_structure_before_and_after_answer(self):
+        from test_ui_rules import send_row_problems
+        from covey.cards.ui import ROW_ID, has_band
+        from covey.core.trace import task_trace
+
+        trace = task_trace()
+        trace.note("n1", "已核对上下文细节。" + "说明" * 120)
+        self.bjob.tool_trace = trace
+        reply = "这次没能直接用 Opus 5.5 开只读话题，点下面卡片确认一下我就立刻开。"
+        delivery = SimpleNamespace(
+            job=self.bjob, ctx=self.bctx, questions=self.app_.questions, retry=None, runtime=self.app.runtime,
+            display_text=reply, in_place=False, silent=False,
+            turn=SimpleNamespace(status="waiting_user", verified_delivery=SimpleNamespace(text=reply), status_message=""),
+        )
+        sends = self.app.messenger.create_and_send_card
+        sends.reset_mock()
+        with mock.patch.object(self.app.messenger, "send_message") as send_msg:
+            state = butler_relay.after_turn(delivery, True, "waiting_user", messenger=self.app.messenger,
+                                            profile="p", voice=self.app_.voice)
+        self.assertEqual(state, "mirrored")
+        send_msg.assert_not_called()
+        built = sends.call_args.args[2]
+        dumped = json.dumps(built, ensure_ascii=False)
+        self.assertNotIn(reply, dumped)
+        self.assertNotIn("这一轮输出", dumped)
+        self.assertNotIn("mirror_output", dumped)
+        elements = built["body"]["elements"]
+        self.assertNotIn("header", built)
+        self.assertFalse(has_band(elements))
+        self.assertEqual(elements[0].get("element_id"), ROW_ID)
+        self.assertEqual(elements[1].get("element_id"), "answer_words")
+        self.assertEqual(elements[2].get("element_id"), "q_" + self.btok)
+        self.assertEqual(len(elements), 3)
+        self.assertFalse(any(e.get("tag") == "hr" for e in elements))
+        self.assertEqual(send_row_problems(built), [])
+        saved = read_object(self.bpath)
+        self.assertEqual(saved["mirror_output"], "")
+
+        # Repaint after answer (paint_mirror) and an at_top standalone card (paint_standalone) share the same clean layout.
+        answered = {**saved, "status": "answered", "continuation_job_id": 92, "delivery_state": "done",
+                    "answers": {"q1": {"answers": ["用 Opus 5.5（推荐）"]}}}
+        self.app.messenger.put_card.reset_mock()
+        self.assertTrue(self.app_.questions.display.paint_mirror(self.bctx, answered))
+        repainted = self.app.messenger.put_card.call_args.args[2]
+        re_elements = repainted["body"]["elements"]
+        self.assertEqual([e.get("element_id") for e in re_elements], [ROW_ID, "answer_words", "q_" + self.btok])
+        self.assertFalse(any(e.get("tag") == "hr" for e in re_elements))
+        self.assertNotIn("这一轮输出", json.dumps(repainted, ensure_ascii=False))
+
+        at_top_answered = {**answered, "at_top": True, "mirror_state": "at_top"}
+        standalone = standalone_card(self.bctx, at_top_answered)
+        self.assertEqual([e.get("element_id") for e in standalone["body"]["elements"]],
+                         [ROW_ID, "answer_words", "q_" + self.btok])
+        self.assertFalse(any(e.get("tag") == "hr" for e in standalone["body"]["elements"]))
+
+    def test_butler_long_output_never_triggers_output_apart_via_after_turn_or_direct_mirror(self):
+        long_reply = "很长的管家回复内容，" * 1200  # Over MIRROR_OUTPUT_BYTES.
+        delivery = SimpleNamespace(
+            job=self.bjob, ctx=self.bctx, questions=self.app_.questions, retry=None, runtime=self.app.runtime,
+            display_text=long_reply, in_place=False, silent=False,
+            turn=SimpleNamespace(status="waiting_user", verified_delivery=SimpleNamespace(text=long_reply), status_message=""),
+        )
+        with mock.patch.object(self.app.messenger, "send_message") as send_msg:
+            self.assertEqual(butler_relay.after_turn(delivery, True, "waiting_user", messenger=self.app.messenger,
+                                                     profile="p", voice=self.app_.voice), "mirrored")
+        send_msg.assert_not_called()
+        self.assertEqual(read_object(self.bpath)["mirror_output"], "")
+
+        # Direct display.mirror (e.g. reconcile/triage resend) also skips mirror_output and output_apart, including when
+        # a file delivery left answer_message_id empty but delivery_ok and verified_reply_authorized are True.
+        tok2 = "b1123456789abcde"
+        path2 = self.ctx.state_dir / "questions" / f"{tok2}.json"
+        rec2 = {**self.brecord, "token": tok2}
+        write_json(path2, rec2)
+        upsert_job_record(self.ctx.state_dir, self.bkey, answer_message_id="", delivery_ok=True,
+                          verified_reply_authorized=True)
+        with mock.patch.object(self.app.messenger, "send_message") as send_msg:
+            mid = self.app_.questions.display.mirror(self.bctx, rec2, long_reply, job=self.bjob)
+        self.assertTrue(mid)
+        send_msg.assert_not_called()
+        self.assertEqual(read_object(path2)["mirror_output"], "")
+
+    def test_butler_native_live_and_paused_questions_still_keep_output_when_body_not_at_top(self):
+        # Running native_live_question: no top-level answer card yet, so turn_output stays on the copy.
+        live_tok = "b2123456789abcde"
+        live_path = self.ctx.state_dir / "questions" / f"{live_tok}.json"
+        live_rec = {**self.brecord, "token": live_tok, "native_live_question": True, "body_delivery_required": False}
+        write_json(live_path, live_rec)
+        mid = self.app_.questions.display.mirror(self.bctx, live_rec, "运行中上下文", job=self.bjob)
+        self.assertTrue(mid)
+        self.assertEqual(read_object(live_path)["mirror_output"], "运行中上下文")
+
+        # Paused native question with a revealed task card: body went to the thread, not top level.
+        paused_tok = "b3123456789abcde"
+        paused_path = self.ctx.state_dir / "questions" / f"{paused_tok}.json"
+        paused_rec = {**self.brecord, "token": paused_tok, "native_paused_question": True}
+        write_json(paused_path, paused_rec)
+        upsert_job_record(self.ctx.state_dir, self.bkey, answer_message_id="", verified_reply_authorized=False,
+                          paused_question_delivery={"version": 1})
+        delivery = SimpleNamespace(
+            job=self.bjob, ctx=self.bctx, questions=self.app_.questions, retry=None, runtime=self.app.runtime,
+            display_text="暂停前正文", in_place=False, silent=False,
+            turn=SimpleNamespace(status="waiting_user", verified_delivery=None, status_message=""),
+        )
+        self.assertEqual(butler_relay.after_turn(delivery, True, "waiting_user", messenger=self.app.messenger,
+                                                 profile="p", voice=self.app_.voice), "mirrored")
+        self.assertEqual(read_object(paused_path)["mirror_output"], "暂停前正文")
+
+    def test_topic_and_member_copies_keep_output_even_with_delivered_answer_record(self):
+        from covey.core import projects
+        from covey.core.topics import topic_file
+
+        # row.answer == THREAD (TOPIC_ROLE): answer card stays in thread, so top-level copy must still carry mirror_output.
+        tkey = job_key(self.job.message_id, self.job.job_id)
+        upsert_job_record(self.ctx.state_dir, tkey, job_id=self.job.job_id, message_id=self.job.message_id,
+                          chat_id=CHAT, topic_id=self.topic, delivery_ok=True, verified_reply_authorized=True,
+                          answer_message_id="om_thread_ans")
+        trec = {**self.record, "job_key": tkey}
+        write_json(self.path, trec)
+        mid = self.app_.questions.display.mirror(self.tctx, trec, "话题里的结论上下文", job=self.job)
+        self.assertTrue(mid)
+        self.assertEqual(read_object(self.path)["mirror_output"], "话题里的结论上下文")
+
+        # row.answer == THREAD (MEMBER_ROLE): member topic's copy keeps mirror_output and output_apart as before.
+        member = "d" * 64
+        write_json(topic_file(self.ctx.state_dir, member), {
+            "topic_id": member, "chat_id": CHAT, "topic_number": 539, "harness_id": "claude",
+            "project": {"id": "1a5e5c7675eb", "role": projects.MEMBER}})
+        mkey = job_key("lead-1a5e5c7675eb-9", 99)
+        upsert_job_record(self.ctx.state_dir, mkey, job_id=99, message_id="lead-1a5e5c7675eb-9",
+                          chat_id=CHAT, topic_id=member, delivery_ok=True, verified_reply_authorized=True,
+                          answer_message_id="om_member_ans")
+        mtok = "m0123456789abcde"
+        mpath = self.ctx.state_dir / "questions" / f"{mtok}.json"
+        mrec = {**self.record, "token": mtok, "topic_id": member, "job_id": 99, "job_key": mkey}
+        write_json(mpath, mrec)
+        mjob = make_job(job_id=99, chat_id=CHAT, message_id="lead-1a5e5c7675eb-9", topic_id=member)
+        with mock.patch.dict("os.environ", {projects.ENV: "1"}):
+            mid2 = self.app_.questions.display.mirror(self.tctx, mrec, "专项子话题上下文", job=mjob)
+        self.assertTrue(mid2)
+        self.assertEqual(read_object(mpath)["mirror_output"], "专项子话题上下文")
+
+    def test_blank_output_leaves_no_empty_block_or_stray_divider(self):
+        from covey.cards.answer_card import ask_block
+        from covey.cards.question_cards import mirror_card
+
+        ask = ask_block("帮我确认", at="09:09", who="管家", doing="waiting")
+        built = mirror_card(self.brecord, "管家", "   \n\t  ", ask=ask)
+        elements = built["body"]["elements"]
+        self.assertFalse(any(e.get("tag") == "hr" for e in elements))
+        self.assertFalse(any(e.get("element_id") == "mirror_output" for e in elements))
+        self.assertNotIn("这一轮输出", json.dumps(built, ensure_ascii=False))
+
+
 class RulesTest(AreaCase):
     def test_the_rules_say_by_which_matter(self):
-        self.assertIn("放哪儿按“是哪件事”分，不按它会跑多久", BUTLER_RULES_TEXT)
+        self.assertIn("按“是不是同一件事”放", BUTLER_RULES_TEXT)
         self.assertIn("AskUserQuestion", BUTLER_RULES_TEXT)
         self.assertIn("放到 T432「标题」里做", butler_message("快照", "消息"))
 
@@ -806,21 +1076,24 @@ class RulesTest(AreaCase):
         rules = butler_message("快照", "消息").split("\n\n")[0]
         for stale in ("顶层", "一分钟内", "一张回复卡", "写在你这张卡上"):
             self.assertNotIn(stale, rules)
-        self.assertIn("主人在私聊聊天区发的每条消息是你的一轮", rules)
-        self.assertIn("Bridge 把它作为聊天区的一条新消息发出", rules)
+        self.assertIn("私聊聊天区的每条消息由你接手", rules)
+        self.assertIn("直接发回聊天区", rules)
         self.assertNotIn("显示在你这张卡上", rules)
-        self.assertIn("主人原话和附件 Bridge 会自动附上", rules)
+        self.assertIn("用户原话和附件 Bridge 会自动附上", rules)
 
     def test_tool_notes_are_in_the_owners_language_everywhere(self):
         """T444 V11: commands' and subtasks' descriptions show on the card's 执行过程. 5.9 row 13: said once in a turn's
         rules, the constraints (a new session) or the reminder (a resumed turn); the butler's and the lead's rules, which
         open the message of every one of their turns, no longer say it again."""
-        from covey.app import project_lead
+        from covey.app.project import project_lead
         from covey.app.prompts import LANGUAGE_RULE, RESUME_REMINDERS, constraints, proxy_constraints
         for text in (constraints("Claude"), RESUME_REMINDERS, proxy_constraints("Claude")):
             self.assertEqual(text.count("用户提问的语言"), 1)
             self.assertIn(LANGUAGE_RULE, text)
         self.assertIn("工具调用里写给人看的说明（命令和子任务的 description、待办条目", LANGUAGE_RULE)
+        # T738: Antigravity says it in toolSummary, a command with no such field (Codex's) in a comment it begins with.
+        self.assertIn("toolSummary", LANGUAGE_RULE)
+        self.assertIn("命令第一行写一行注释 `# 这一步做什么`", LANGUAGE_RULE)
         for text in (butler_message("快照", "消息"), project_lead.lead_rules()):
             self.assertNotIn("用户提问的语言", text)
 

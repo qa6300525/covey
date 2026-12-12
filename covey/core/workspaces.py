@@ -1,5 +1,10 @@
 """Local allowlist and immutable topic workspace bindings. LOCK and topic_lock live in core/locks.py
-and the topic.json helpers in core/topics.py; the names stay importable from here."""
+and the topic.json helpers in core/topics.py; the names stay importable from here.
+
+A compatibility layer since the home (core/home.py) and the repo map (core/repomap.py): a topic that starts in the home
+names the repositories it uses instead of a workspace, and a repository's worktree is made by ``covey repo use --write``
+(core/repomap.py ``worktree_for``). The workspace list is still read for the topics bound to one, the launch card's
+older choices and a device's ``alias:/path`` values, and it is where the repo map is first made from."""
 
 from __future__ import annotations
 
@@ -15,18 +20,18 @@ from typing import Any
 from covey.core import devices
 from covey.core.locks import LOCK, topic_lock
 from covey.core.state import read_json, write_json
-from covey.core.paths import component_dir, expand_user
+from covey.core.paths import expand_user, worktree_root as _worktree_root
 from covey.core.topics import bind_topic, context_for_topic, proxy_topic, read_topic, workspace_locked
 
 __all__ = ["LOCK", "RUN_MODES", "add_topic_worktree", "add_workspace", "bind_topic", "config_path", "default_context",
            "directory_status", "load_config", "main", "missing_workspaces", "plan_topic_worktree", "proxy_topic", "read_topic",
-           "remove_workspaces", "resolve_binding", "resolve_selection", "set_default_workspace", "topic_context", "topic_lock",
+           "remove_workspaces", "resolve_binding", "resolve_selection", "topic_context", "topic_lock",
            "touch_workspace", "visible_workspaces", "workspace", "workspace_locked", "worktree_root"]
 RUN_MODES = {"direct": "原目录", "worktree": "独立 worktree"}
 
 
 def worktree_root() -> Path:
-    return component_dir("worktrees")
+    return _worktree_root()
 
 
 def _git(*args, cwd, timeout=300):
@@ -131,16 +136,16 @@ def resolve_selection(state: Path, fallback: Path, selection: str) -> tuple[str,
 def resolve_binding(state: Path, fallback: Path, selection: str) -> tuple[str, devices.Binding]:
     """``resolve_selection`` with the whole ``Binding`` (core/devices.py): ``workdir``, and for a device workspace
     (a saved name whose value is ``gpu1:/home/me/proj``, or such a value typed) also ``device``, ``remote_workdir``
-    and ``value``, the text to store in topic.json. A device's directory is checked outside LOCK (the device may
-    take 5 seconds)."""
-    with LOCK:
-        data = load_config(state, fallback)
-        value = data["workspaces"].get(selection)
-        if value is None and not devices.is_device_value(selection):
-            return _resolve_here(state, data, selection)
-        if value is not None and not devices.is_device_value(value):
-            path = workspace(data, selection)
-            return selection, devices.Binding(path, "", "", str(path))
+    and ``value``, the text to store in topic.json. Every directory is checked outside LOCK, a device's (it may take
+    5 seconds) as one here (a workspace on a network disk can hang in resolve() or is_dir(), and every message takes
+    LOCK as it is submitted); LOCK is taken only to list a new one."""
+    data = load_config(state, fallback)
+    value = data["workspaces"].get(selection)
+    if value is None and not devices.is_device_value(selection):
+        return _resolve_here(state, fallback, selection)
+    if value is not None and not devices.is_device_value(value):
+        path = workspace(data, selection)
+        return selection, devices.Binding(path, "", "", str(path))
     binding = device_binding(state, value if value is not None else selection.strip())
     if value is not None:
         return selection, binding
@@ -152,17 +157,15 @@ def resolve_binding(state: Path, fallback: Path, selection: str) -> tuple[str, d
     return name, binding
 
 
-def _resolve_here(state: Path, data: dict, selection: str) -> tuple[str, devices.Binding]:
-    """A directory on this machine typed as a path: listed once, when it exists (the caller holds LOCK)."""
+def _resolve_here(state: Path, fallback: Path, selection: str) -> tuple[str, devices.Binding]:
+    """A directory on this machine typed as a path: listed once, when it exists."""
     path = expand_user(selection)
     if path is None or not path.is_absolute():
         raise ValueError("未找到该工作区，可能已从列表移除；请重新选择工作区或填写绝对目录路径")
     path = path.resolve()
     if not path.is_dir():
         raise ValueError(f"工作区目录不存在：{path}")
-    name, added = _register(data, path)
-    if added:
-        _save_config(state, data)
+    name, _ = _register(state, fallback, path)
     return name, devices.Binding(path, "", "", str(path))
 
 
@@ -181,19 +184,26 @@ def _register_device(data: dict, binding: devices.Binding) -> tuple[str, bool]:
     return name, True
 
 
-def _register(data: dict, path: Path) -> tuple[str, bool]:
-    """The name a resolved directory is listed under, and whether it was just added: a new one is named
-    after its directory, with -2, -3 on a clash. The caller holds LOCK and saves an addition."""
-    for name, existing in data["workspaces"].items():
-        if Path(existing).expanduser().resolve() == path:
-            return name, False
-    base = (path.name or "root")[:32]
-    name, suffix = base, 2
-    while name in data["workspaces"]:
-        name = f"{base}-{suffix}"
-        suffix += 1
-    data["workspaces"][name] = str(path)
-    return name, True
+def _register(state: Path, fallback: Path, path: Path) -> tuple[str, bool]:
+    """The name the resolved directory ``path`` is listed under, and whether it was just added (and saved): a new one
+    is named after its directory, with -2, -3 on a clash. The listed directories are resolved before LOCK, which is
+    held only to read the list again and write it; one listed meanwhile is compared as written (this module writes
+    resolved paths). Called without LOCK."""
+    listed = {existing: Path(existing).expanduser().resolve()
+              for existing in load_config(state, fallback)["workspaces"].values()}
+    with LOCK:
+        data = load_config(state, fallback)
+        for name, existing in data["workspaces"].items():
+            if listed.get(existing, Path(existing)) == path:
+                return name, False
+        base = (path.name or "root")[:32]  # taste: ignore[TASTE017] a listing name, the full path is its value
+        name, suffix = base, 2
+        while name in data["workspaces"]:
+            name = f"{base}-{suffix}"
+            suffix += 1
+        data["workspaces"][name] = str(path)
+        _save_config(state, data)
+        return name, True
 
 
 def add_workspace(state: Path, fallback: Path, text: str, timeout: float = 5) -> tuple[str, bool]:
@@ -226,12 +236,7 @@ def add_workspace(state: Path, fallback: Path, text: str, timeout: float = 5) ->
         raise ValueError(f"目录 {timeout:g} 秒内没有答复，请稍后重试")
     if found["path"] is None:
         raise ValueError(f"目录不存在：{path}")
-    with LOCK:
-        data = load_config(state, fallback)
-        name, added = _register(data, found["path"])
-        if added:
-            _save_config(state, data)
-        return name, added
+    return _register(state, fallback, found["path"])
 
 
 def _save_config(state: Path, data: dict) -> None:
@@ -295,14 +300,6 @@ def missing_workspaces(data: dict, status: dict | None = None) -> list[str]:
             if status.get(path) is False and name != data["default"]]
 
 
-def set_default_workspace(state: Path, fallback: Path, name: str) -> None:
-    with LOCK:
-        data = load_config(state, fallback)
-        workspace(data, name, state)
-        data["default"] = name
-        _save_config(state, data)
-
-
 def topic_context(ctx: Any, event: dict[str, Any], sessions_dir: Any, *, legacy_harness_id: str | None = None) -> Any:
     """``ctx`` in the topic of ``event``; a topic seen for the first time starts in the
     configured default workspace. The workspace list is read only for such a topic (core/topics.py context_for_topic
@@ -327,6 +324,13 @@ def default_context(ctx: Any) -> Any:
 
 
 def main():
+    import sys
+    from covey.core.lock_root import adopt_for_command
+    try:  # From a terminal: lock where the services do (core/lock_root.py).
+        adopt_for_command()
+    except ValueError as exc:
+        print(exc, file=sys.stderr)
+        return 2
     parser = argparse.ArgumentParser(prog="covey_workspaces.py", description="配置机器人允许使用的工作区，仅影响新话题")
     parser.add_argument("--state-dir", type=Path, required=True)
     sub = parser.add_subparsers(dest="action", required=True)

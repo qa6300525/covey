@@ -1,5 +1,5 @@
 """What a failed or interrupted Claude turn's subagents delivered reaches the next turn (backends/claude/subagent_report.py,
-app/subagent_recovery.py, the block core/checkpoint.py ``subagents_note`` words)."""
+app/turns/subagent_recovery.py, the block core/checkpoint.py ``subagents_note`` words)."""
 from __future__ import annotations
 
 import dataclasses
@@ -13,7 +13,7 @@ from support.world import UnifiedCase
 from support.fake_backends import SID
 from test_auto_retry import Failing
 
-from covey.app import auto_retry, subagent_recovery
+from covey.app.turns import auto_retry, subagent_recovery
 from covey.backends.claude import subagent_report
 from covey.core.checkpoint import CHECKPOINT_RULES, checkpoint_note, subagents_note
 from covey.core.harness import HarnessCapabilities, RunResult
@@ -71,7 +71,7 @@ class Backend:
         self.found, self.asked = found, []
 
     def capabilities(self, ctx):
-        return HarnessCapabilities(turn_export=True)
+        return HarnessCapabilities(session_files=True, provides=frozenset({"subagent_report"}))
 
     def subagent_report(self, ctx, session_id, since):
         self.asked.append((session_id, since))
@@ -124,7 +124,7 @@ class CollectTest(unittest.TestCase):
         self.assertTrue(all(f"## 任务{n}" not in body for n in range(1, 13) if f"任务{n}" in shown))
 
     def test_an_unwritable_file_is_a_block_without_it(self):
-        with mock.patch("covey.app.subagent_recovery.run_dir", side_effect=OSError("ro")):
+        with mock.patch("covey.app.turns.subagent_recovery.run_dir", side_effect=OSError("ro")):
             got, _ = self.collect([agent(n) for n in range(1, 11)])
         self.assertEqual((len(got["items"]), got["files"]), (8, []))
 
@@ -160,6 +160,21 @@ class NoteTest(unittest.TestCase):
             self.assertEqual(subagents_note(odd), "", odd)
         self.assertEqual(checkpoint_note(Path("/c.json")), "本任务检查点文件：/c.json")
 
+    def test_checkpoint_note_strips_show_images_top_level_and_nested(self):
+        note = checkpoint_note(
+            Path("/c.json"),
+            {
+                "phase": "继续排查",
+                "show_images": [{"path": "/abs/qr.png", "urgent": True}],
+                "saved_user_answers": {"q1": "A"},
+                "checkpoint": {"phase": "继续排查", "show_images": [{"path": "/abs/nested.png"}]},
+            },
+        )
+        self.assertIn("继续排查", note)
+        self.assertNotIn("show_images", note)
+        self.assertNotIn("qr.png", note)
+        self.assertNotIn("nested.png", note)
+
     def test_the_checkpoint_rule_says_to_note_what_a_subagent_returns(self):
         self.assertIn("子 Agent 返回后记一句它的结论", CHECKPOINT_RULES)
         self.assertIn("登记进 artifacts", CHECKPOINT_RULES)
@@ -169,7 +184,8 @@ class SubagentBackend(Failing):
     found = [agent(1), agent(2, "unfinished", "半截")]
 
     def capabilities(self, ctx):
-        return HarnessCapabilities(rate_limit_retry=True, incomplete_retry=True, turn_export=True)
+        return HarnessCapabilities(rate_limit_retry=True, incomplete_retry=True, session_files=True,
+                                   provides=frozenset({"subagent_report"}))
 
     def subagent_report(self, ctx, session_id, since):
         return self.found
@@ -187,7 +203,8 @@ class WiredTest(UnifiedCase):
         self.claude.cards.update_record_elements = mock.Mock(return_value=True)
 
     def failed(self, mid="task"):
-        self.receive(mid, "initial")
+        with mock.patch("covey.app.submission.start_at_once", return_value=False):
+            self.receive(mid, "initial")
         _, ctx = self.route(mid)
         self.app.topics.select_harness(ctx, "chat", "claude")
         app, ctx = self.route(mid)

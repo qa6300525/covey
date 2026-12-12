@@ -1,9 +1,10 @@
 """协作咨询轮的硬只读 (C8 layer 1, docs/architecture.md 多参与者协作 · 能力与预检): a 协作 ask's turn is held to CONSULT,
 the strictest limit, whatever its options carry; Claude Code gets Read, Grep and Glob and no MCP server at all, Codex its
 read-only sandbox in a private CODEX_HOME with its apps, plugins, memories, hooks, goals and questions off and none of the
-Bridge's tools; READ and LOOK are as they were; a channel's turn forks the helper's session without touching it."""
+Bridge's tools; READ is as it was; a channel's turn forks the helper's session without touching it."""
 from __future__ import annotations
 
+import dataclasses
 import subprocess
 import sys
 import tempfile
@@ -13,13 +14,14 @@ from types import SimpleNamespace
 from unittest import mock
 
 from support import REPO, make_context, make_job
-from covey.app import collab_channel, tool_limits
+from covey.app.turns import tool_limits
+from covey.app.collab import collab_channel
 from covey.backends.claude import argv as claude_argv
 from covey.backends.claude.bridge import ClaudeBackend
 from covey.backends.codex import appserver, consult, turn
 from covey.backends.codex.bridge import CodexBackend
 from covey.core import collab, turn_source
-from covey.core.harness import (CONSULT, LEAD, LOOK, PROXY, READ, TOOL_LIMIT, HarnessCapabilities, backend_capabilities)
+from covey.core.harness import (CONSULT, LEAD, PROXY, READ, TOOL_LIMIT, HarnessCapabilities, backend_capabilities)
 from covey.core.jobs import find_job_record
 from covey.core.state import write_json
 
@@ -32,14 +34,14 @@ def asked():
 
 
 class LimitTest(unittest.TestCase):
-    """app/tool_limits.py: CONSULT apart from READ and LOOK, the strictest of several."""
+    """app/turns/tool_limits.py: CONSULT, then PROXY, the strictest of several; no READ since 群成员只读 was taken out."""
 
     def access(self, read=False):
         return SimpleNamespace(read_only=lambda chat, sender: read)
 
     def limit(self, *, source=None, look=False, read=False, proxy=False):
         job = make_job(chat_id="oc_1", sender_id="ou_x")
-        job.read_only = look
+        job.read_only = look  # What an older release's read-only first turn left on a job: nothing now (T956).
         if source:
             job.turn_source = source
         with mock.patch.object(tool_limits, "proxy_topic", return_value=proxy):
@@ -54,25 +56,27 @@ class LimitTest(unittest.TestCase):
     def test_without_an_ask_each_limit_is_what_it_was(self):
         # COVEY_COLLAB=0 and every job as before: one limit alone is the one it always was.
         self.assertEqual(self.limit(), "")
-        self.assertEqual(self.limit(look=True), LOOK)
-        self.assertEqual(self.limit(read=True), READ)
+        self.assertEqual(self.limit(look=True), "")
+        self.assertEqual(self.limit(read=True), "")  # 群成员只读 is gone (T987): an access that says read holds nothing.
         self.assertEqual(self.limit(proxy=True), PROXY)
         self.assertEqual(self.limit(proxy=True, read=True), PROXY)  # A 代答 topic's own, as before.
         # The integrator's continuation is no read-only turn: as the job says.
         self.assertEqual(self.limit(source=turn_source.make(turn_source.REPLY, asserted_by="bridge", collab="c1")), "")
 
     def test_several_at_once_take_the_strictest(self):
-        # Before, a LOOK job of a member of a read-only group ran with LOOK's wider tools (T641 R4).
-        self.assertEqual(self.limit(look=True, read=True), READ)
+        self.assertEqual(self.limit(source=asked(), proxy=True), CONSULT)
 
     def test_a_harness_that_cannot_hold_an_ask_does_not_run_it(self):
         ctx = make_context(Path("/x"), options={TOOL_LIMIT: CONSULT})
-        for caps in (HarnessCapabilities(), HarnessCapabilities(read_only=True), HarnessCapabilities(collab=True)):
+        # consult alone says the Harness holds an ask's turn read-only (core/gates.py CONSULT); read_only is READ's and
+        # LEAD's. A device turns it off.
+        for caps, ctx_of in ((HarnessCapabilities(), ctx), (HarnessCapabilities(read_only=True), ctx),
+                             (HarnessCapabilities(consult=True), dataclasses.replace(ctx, device="gpu1"))):
             with self.subTest(caps):
-                self.assertIn("还不能做只读咨询", tool_limits.refusal(ctx, caps, "Pi"))
-        self.assertEqual(tool_limits.refusal(ctx, HarnessCapabilities(read_only=True, collab=True), "Claude"), "")
+                self.assertIn("还不能做只读咨询", tool_limits.refusal(ctx_of, caps, "Later"))
+        for caps in (HarnessCapabilities(consult=True), HarnessCapabilities(read_only=True, collab=True)):
+            self.assertEqual(tool_limits.refusal(ctx, caps, "Claude"), "")
         self.assertTrue(tool_limits.note(ctx).endswith(tool_limits.CONSULT_NOTE))
-        self.assertEqual(tool_limits.note(make_context(Path("/x"), options={TOOL_LIMIT: LOOK})), "")
 
 
 class ClaudeConsultTest(unittest.TestCase):
@@ -137,10 +141,13 @@ class CodexConsultTest(unittest.TestCase):
         pairs = dict(flags[i + 1].split("=", 1) for i in range(0, len(flags), 2))
         for key in ("features.apps", "features.plugins", "features.remote_plugin", "features.memories",
                     "memories.generate_memories", "memories.use_memories", "features.hooks", "features.goals",
-                    "features.image_generation", "features.default_mode_request_user_input"):
+                    "features.image_generation", "features.default_mode_request_user_input",
+                    "allow_login_shell", "features.shell_snapshot"):
             self.assertEqual(pairs.get(key), "false", key)  # codex-cli 0.171.0 takes a key it does not know silently.
         self.assertEqual(pairs.get("web_search"), '"disabled"')
-        self.assertEqual(appserver.server_flags(self.ctx()), ["-c", "features.default_mode_request_user_input=true"])  # As before.
+        self.assertEqual(appserver.server_flags(self.ctx()),
+                         ["-c", "features.default_mode_request_user_input=true",
+                          "-c", "allow_login_shell=false", "-c", "features.shell_snapshot=false"])
 
     def test_an_asks_request_for_the_owners_input_is_refused(self):
         sent, events = [], []
@@ -209,23 +216,24 @@ class CodexConsultTest(unittest.TestCase):
 
 
 class CodexReadingTest(unittest.TestCase):
-    """READ and LOOK turns on Codex (backends/codex/consult.py READING_FLAGS, ReadingHome; the real CLI in
+    """READ and LEAD turns on Codex (backends/codex/consult.py READING_FLAGS, ReadingHome; the real CLI in
     tests/test_collab_c8.py)."""
 
     def ctx(self, **options):
         return make_context(Path("/x"), options=options)
 
-    def test_a_read_or_look_turn_turns_off_apps_plugins_memories_and_hooks_and_keeps_the_question(self):
-        for limit in (READ, LOOK):
+    def test_a_read_or_lead_turn_turns_off_apps_plugins_memories_and_hooks_and_keeps_the_question(self):
+        for limit in (READ, LEAD):
             flags = appserver.server_flags(self.ctx(**{TOOL_LIMIT: limit}))
             pairs = dict(flags[i + 1].split("=", 1) for i in range(0, len(flags), 2))
             for key in ("features.apps", "features.plugins", "features.remote_plugin", "features.memories",
-                        "memories.generate_memories", "memories.use_memories", "features.hooks"):
+                        "memories.generate_memories", "memories.use_memories", "features.hooks",
+                        "allow_login_shell", "features.shell_snapshot"):
                 self.assertEqual(pairs.get(key), "false", (limit, key))
             self.assertEqual(pairs.get("features.default_mode_request_user_input"), "true")  # Its question, as before.
             self.assertNotIn("web_search", pairs)
-        proxy = appserver.server_flags(self.ctx(**{TOOL_LIMIT: PROXY}))  # A 代答 turn: its question, no memories.
-        self.assertEqual(proxy[:2], ["-c", "features.default_mode_request_user_input=true"])
+        proxy = appserver.server_flags(self.ctx(**{TOOL_LIMIT: PROXY}))  # A 代答 turn: no question, no memories.
+        self.assertEqual(proxy[:2], ["-c", "features.default_mode_request_user_input=false"])
         self.assertNotIn("features.apps=false", proxy)  # Its lark-cli and the rest as before (tests/test_native_memory.py).
 
     def test_the_reading_home_links_all_but_rules_hooks_plugins_and_memories_and_keeps_the_owners_config(self):
@@ -260,7 +268,7 @@ class CodexReadingTest(unittest.TestCase):
                 mock.patch("covey.backends.codex.bridge.child_process_env", return_value={"CODEX_HOME": tmp}):
             state = Path(tmp) / "state"
             cases = [({TOOL_LIMIT: READ}, "thread-1", False), ({TOOL_LIMIT: READ}, None, False),
-                     ({TOOL_LIMIT: LOOK}, None, False), ({TOOL_LIMIT: LOOK}, "thread-1", False), ({}, "thread-1", False),
+                     ({}, None, False), ({}, "thread-1", False),
                      ({TOOL_LIMIT: READ}, "thread-1", True)]
             for options, session, on_device in cases:
                 ctx = make_context(Path(tmp), state_dir=state, model="gpt-x", options=options)
@@ -268,8 +276,8 @@ class CodexReadingTest(unittest.TestCase):
                 with mock.patch("covey.backends.codex.bridge.device_of", return_value="gpu1" if on_device else ""):
                     self.assertEqual(backend.run(request), "result")
         self.assertTrue(seen[0].startswith(str(state / "tmp" / "codex-read-")))  # A group member's turn going on.
-        # Starting a thread (READ's first turn, every LOOK turn), an ordinary turn, a device's: the owner's home.
-        self.assertEqual(seen[1:], [tmp] * 5)
+        # Starting a thread (READ's first turn), an ordinary turn, a device's: the owner's home.
+        self.assertEqual(seen[1:], [tmp] * 4)
         self.assertFalse(list((state / "tmp").glob("codex-read-*")))
 
 class CapabilityTest(unittest.TestCase):
@@ -284,7 +292,7 @@ class CapabilityTest(unittest.TestCase):
 
 
 class ForkPlanTest(unittest.TestCase):
-    """app/collab_channel.py fork_plan: the helper's session as it is now, only read."""
+    """app/collab/collab_channel.py fork_plan: the helper's session as it is now, only read."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -300,7 +308,8 @@ class ForkPlanTest(unittest.TestCase):
                                                             session_pattern=__import__("re").compile(r"[0-9a-f-]{36}")),
                                        store=SimpleNamespace(transcript=lambda workdir, sid: Path("/t.jsonl")),
                                        backend=SimpleNamespace(rewind_point=self.rewind,
-                                                               capabilities=lambda ctx: HarnessCapabilities(native_fork=True, rewind=True)))
+                                                               capabilities=lambda ctx: HarnessCapabilities(native_fork=True, rewind=True,
+                                                                                                            provides={"fork_at"})))
         self.ctx = make_context(Path("/work"), state_dir=self.state, topic_id=self.channel,
                                 history_path=self.state / "topics" / self.channel / "history.jsonl")
 
@@ -368,10 +377,9 @@ def field(number: int, data) -> bytes:
 
 def conversation(path: Path, rows) -> None:
     """An agy conversation database as 1.5.21 keeps one: table steps (idx, step_type, step_payload), WAL."""
-    import contextlib
     import sqlite3
 
-    with contextlib.closing(sqlite3.connect(path)) as db, db:
+    with sqlite3.connect(path) as db:
         db.execute("PRAGMA journal_mode=wal")
         db.execute("CREATE TABLE steps (idx integer, step_type integer NOT NULL DEFAULT 0, step_payload blob, "
                    "PRIMARY KEY (idx))")
@@ -391,7 +399,7 @@ class TrajectoryTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.path = Path(tmp.name).resolve() / "11111111-2222-4333-8444-555555555555.db"
+        self.path = Path(tmp.name) / "11111111-2222-4333-8444-555555555555.db"
 
     def test_the_text_of_each_step_in_order_ids_left_out(self):
         from covey.backends.agy import trajectory
@@ -405,7 +413,7 @@ class TrajectoryTest(unittest.TestCase):
         text = trajectory.digest(self.path)
         self.assertTrue(text.startswith("原会话的轨迹（共 3 步"))
         self.assertLess(text.index("收到：请把 RLAC 的 Wiki 收口"), text.index("回复：先看 T518 的初稿"))
-        self.assertIn('工具：{"Path":"/work/wiki.md"} ‖ Showing lines 1-3 of 3', text)
+        self.assertIn("工具：{\"Path\":\"/work/wiki.md\"} ‖ Showing lines 1-3 of 3", text)
         self.assertNotIn("0f6ceb42", text)
         self.assertNotIn("call_", text)
 
@@ -417,12 +425,12 @@ class TrajectoryTest(unittest.TestCase):
         conversation(self.path, rows)
         text = trajectory.digest(self.path, 6000)
         self.assertLessEqual(len(text), 6000)
-        self.assertTrue(text.endswith("…"))
-        self.assertIn("[199] 工具：第 199 步做的事", text.splitlines()[-1])
-        earlier, _latest = text.split("最近的步骤：")
+        self.assertTrue(text.endswith("…"))  # Each step cut.
+        self.assertIn("[199] 工具：第 199 步做的事", text.splitlines()[-1])  # The newest step, last.
+        earlier, latest = text.split("最近的步骤：")
         self.assertIn("更早收到的消息：", earlier)
         kept = [line for line in earlier.splitlines() if line.startswith("[")]
-        self.assertTrue(kept and all("] 收到：" in line for line in kept))
+        self.assertTrue(kept and all("] 收到：" in line for line in kept))  # Earlier: the messages it was given only.
         self.assertNotIn("[1] 工具", text)
 
     def test_a_turn_writing_beside_the_reader_is_not_held_up_and_what_it_has_not_committed_is_not_read(self):
@@ -455,7 +463,7 @@ class AntigravityConsultTest(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name).resolve()
+        self.root = Path(tmp.name)
         self.real = self.root / "home"
         cli = self.real / ".gemini" / "antigravity-cli"
         cli.mkdir(parents=True)
@@ -482,12 +490,24 @@ class AntigravityConsultTest(unittest.TestCase):
             settings = json.loads(argv[argv.index("--settings") + 1])
             self.assertEqual(settings["permissions"], READ_ONLY_SETTINGS["permissions"])
             self.assertIs(settings["allowNonWorkspaceAccess"], True)
+            # A lead's turn: as it was.
             lead = backend.argv(self.ctx(**{TOOL_LIMIT: LEAD}), "22222222-2222-4333-8444-555555555555")
             self.assertIn("--dangerously-skip-permissions", lead)
             self.assertIn("--conversation", lead)
             self.assertEqual(json.loads(lead[lead.index("--settings") + 1]), READ_ONLY_SETTINGS)
         self.assertIn("只读咨询", backend.prompt_runtime_note(self.ctx(**{TOOL_LIMIT: CONSULT})))
         self.assertEqual(backend.prompt_notes(self.ctx(**{TOOL_LIMIT: CONSULT})), ())
+        lead_note = backend.prompt_notes(self.ctx(**{TOOL_LIMIT: LEAD}))[0]
+        self.assertNotIn("covey bg", lead_note)
+        self.assertIn("schedule", lead_note)
+        ordinary_note = backend.prompt_notes(self.ctx())[0]
+        for token in ("invoke_subagent", "covey bg", "run_command", "schedule"):
+            self.assertIn(token, ordinary_note)
+        from covey.core.harness import PROXY, READ
+        for limit in (READ, PROXY):
+            blocked_note = backend.prompt_notes(self.ctx(**{TOOL_LIMIT: limit}))[0]
+            self.assertNotIn("covey bg", blocked_note)
+            self.assertIn("schedule", blocked_note)
 
     def test_its_home_has_the_login_and_the_allow_list_and_none_of_the_owners_servers_hooks_or_conversations(self):
         import json
@@ -508,7 +528,7 @@ class AntigravityConsultTest(unittest.TestCase):
         self.assertEqual(list(hooks), [agy_home.CONSULT_NAME])
         command = hooks[agy_home.CONSULT_NAME]["PreToolUse"][0]["hooks"][0]["command"]
         self.assertIn(str(agy_home.CONSULT_HOOK), command)
-        homes.check("22222222-2222-4333-8444-555555555555")
+        homes.check("22222222-2222-4333-8444-555555555555")  # Nothing listed: no note, no error.
         homes.close()
         self.assertFalse(home.exists())
 
@@ -516,7 +536,7 @@ class AntigravityConsultTest(unittest.TestCase):
         from covey.backends.agy.bridge import Homes
 
         homes = Homes(self.ctx(**{TOOL_LIMIT: CONSULT}))
-        with mock.patch("covey.backends.agy.bridge.write_consult_hooks", side_effect=OSError("disk")):
+        with mock.patch("covey.backends.agy.home.write_consult_hooks", side_effect=OSError("disk")):
             with self.assertRaisesRegex(RuntimeError, "工具守卫"):
                 homes.env({"HOME": str(self.real)})
         self.assertEqual(list((self.root / "state" / "tmp").iterdir()), [])
@@ -531,16 +551,13 @@ class AntigravityConsultTest(unittest.TestCase):
                      "schedule", "mcp_bridge_topics_list", ""):
             self.assertEqual(consult_hook.decide({"toolCall": {"name": tool}})["decision"], "deny", tool)
         self.assertEqual(consult_hook.decide(None)["decision"], "deny")
-        for stdin, decision in (('{"toolCall": {"name": "read_file"}}', "ask"),
-                                ('{"toolCall": {"name": "run_command"}}', "deny"),
-                                ("not json", "deny")):
+        for stdin, decision in (('{"toolCall": {"name": "read_file"}}', "ask"), ('{"toolCall": {"name": "run_command"}}',
+                                                                                 "deny"), ("not json", "deny")):
             done = subprocess.run([sys.executable, "-I", "-B", str(consult_hook.__file__)], input=stdin,
                                   capture_output=True, text=True, timeout=30, check=True)
             self.assertEqual(json.loads(done.stdout)["decision"], decision, stdin)
 
     def test_a_channels_turn_from_a_helper_on_antigravity_has_its_conversation_after_the_record(self):
-        if not hasattr(collab_channel, "record_note") or not hasattr(collab, "TRAIL"):
-            self.skipTest("collab_channel.record_note / collab.TRAIL merged in Workstream 1")
         from covey.core.jobs import upsert_job_record
 
         state, helper = self.root / "state", "a1" * 16
@@ -556,8 +573,8 @@ class AntigravityConsultTest(unittest.TestCase):
                                                        session_pattern=__import__("re").compile(r"[0-9a-f-]{36}")),
                                   store=SimpleNamespace(transcript=lambda workdir, sid: None),
                                   backend=SimpleNamespace(session_digest=digest,
-                                                          capabilities=lambda ctx: HarnessCapabilities(collab=True,
-                                                                                                       read_only=True)))
+                                                          capabilities=lambda ctx: HarnessCapabilities(
+                                                              collab=True, read_only=True, provides={"session_digest"})))
         ctx = make_context(Path("/work"), state_dir=state, topic_id=channel,
                            history_path=state / "topics" / channel / "history.jsonl", options={TOOL_LIMIT: CONSULT})
         job = make_job(job_id=3, message_id="collab-x-1", chat_id="oc_1", topic_id=channel)
@@ -569,6 +586,7 @@ class AntigravityConsultTest(unittest.TestCase):
         self.assertIn("只读读出的原会话轨迹", note)
         self.assertIn("[2] 工具：读了 wiki.md", note)
         self.assertNotIn(collab_channel.RECORD_NOTE, note)
+        # Nothing read (or the reading failed): the record alone, as before.
         digest.side_effect = ValueError("locked")
         found, _ = collab_channel.fork_start(harness, lambda _: None, ctx, job, [])
         self.assertEqual(find_job_record(state, job.message_id)[collab_channel.EVIDENCE]["level"], collab.RECORD)

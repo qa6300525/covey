@@ -5,7 +5,7 @@
 .cv .rc-said{font-size:12px;color:var(--t2);line-height:1.5}
 .cv .rc-said.bad{color:var(--fail)}
 /* 失败说明的第二行：能做什么（同 core/failure.py split_title） */
-.cv .a-ft .a-frest{display:block;font-size:12.5px;color:var(--t2);margin-top:2px}
+.cv .a-ft .a-frest{display:block;font-size:12px;color:var(--t2);margin-top:2px}
 /* 在做的进度说明：在等命令、这步比平均慢（不是卡住，用灰；卡住才是橙 .a-stuck） */
 .cv .a-slow{color:var(--t2)}
 /* 护栏停住的专项（T647 P0-3）：红色“停住了 · 原因”和「继续」 */

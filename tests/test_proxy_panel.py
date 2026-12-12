@@ -8,13 +8,11 @@ import unittest
 from collections import Counter
 from unittest import mock
 
-from support import require_extension
-require_extension()
 from support.fake_lark import FakeCardKit
 from support.proxy import GROUP, OWNER, PERSON, ProxyCase, controls, item, lark, owner_cli, user, walk
-from covey.app.card_actions import ACTIONS, BOT_ONLY
+from covey.app.card_actions import ACTIONS, BOT_ONLY, STALE_TEXT
 from covey.app.card_lanes import CardLanes
-from covey.app.proxy_panel import GONE, OWNER_ONLY, STALE
+from covey.app.proxy.proxy_panel import GONE, OWNER_ONLY, STALE
 from covey.cards import proxy_panel as panel
 from covey.cards.elements import element_count, tag
 from covey.core import proxy as records
@@ -36,7 +34,7 @@ class PanelTests(ProxyCase):
     def open(self, event_id='ev-panel'):
         self.app.messenger.create_and_send_card.reset_mock()
         self.app.runtime.access.remember_owner_chat('chat')
-        self.app.menu.owner_said('chat')  # The owner wrote since: a new card, not the last one folded (app/bot_menu.py).
+        self.app.menu.owner_said('chat')  # The owner wrote since: a new card, not the last one folded (app/panels/bot_menu.py).
         self.app.handle_menu_event({'event_id': event_id, 'event_key': 'proxy_settings', 'operator_open_id': 'owner'},
                                    self.ctx)
         self.app.messenger.create_and_send_card.assert_called_once()
@@ -62,6 +60,11 @@ class PanelTests(ProxyCase):
 
     def click(self, kind, **options):
         return self.app._handle_card_action_event(self.click_event(kind, **options), self.ctx)
+
+    def confirmed(self, kind, **options):
+        """A delete as the card takes it now (U38): 删除 or 删除全部 asks in its row, 确认删除 does it; the outcome of the second."""
+        self.click(kind, **options)
+        return self.click(kind, confirm=True, **options)
 
     def tap(self, kind, option):
         """A tap on a settings row's option (cards/launch_config.py setting_row): the option is in the value."""
@@ -146,7 +149,7 @@ class PanelTests(ProxyCase):
         self.assertIn(f"甲 {tag('运行中', 'green')}", self.text())
         removes = [v['contact'] for _, v, _ in self.buttons(panel.REMOVE)]
         self.assertEqual(removes, ['p2p:ou_zhang', 'p2p:ou_m0', 'p2p:ou_m1'])
-        self.click(panel.REMOVE, contact='p2p:ou_m0')
+        self.confirmed(panel.REMOVE, contact='p2p:ou_m0')
         self.assertIn('已移出白名单：甲', self.text())
         self.assertEqual([c['key'] for c in records.read_contacts(self.state)], ['p2p:ou_zhang', 'p2p:ou_m1'])
         self.assertIn(f"**群「项目群」的成员** {tag('1 人', 'violet')}", self.text())  # Still open after the removal.
@@ -191,11 +194,11 @@ class PanelTests(ProxyCase):
         [acknowledged] = seen
         self.assertRegex(acknowledged[-1], r'^card action kind=bridge_proxy_enable .* outcome=proxy_panel ')
         busy, result = self.puts()[1].card, self.puts()[2].card
-        self.assertIn('⏳ 正在开启代答…', json.dumps(busy, ensure_ascii=False))
+        self.assertIn('正在开启代答…', json.dumps(busy, ensure_ascii=False))
         self.assertEqual({k for k, _, _, e in controls(busy) if e['tag'] == 'button' and not e['disabled']}, {panel.REFRESH})
         self.assertTrue(records.read_settings(self.state)['enabled'])
         self.assertIn('代答已开启', json.dumps(result, ensure_ascii=False))
-        self.assertNotIn('⏳', self.text())
+        self.assertNotIn('正在开启代答', self.text())
         self.assertEqual([call.data['sequence'] for call in self.puts()], [1, 2, 3])
         self.assertEqual(len({call.data['uuid'] for call in self.puts()}), 3)
         self.assertEqual(self.proxy.panel.working, {})
@@ -210,6 +213,34 @@ class PanelTests(ProxyCase):
                 rows[label] = re.sub(r'<[^>]+>|\*|✓ ', '', mark)
         return rows
 
+    def test_the_web_pages_proxy_rows_know_ahead_what_a_harness_pick_saves(self):
+        """T1001: the page's 代答 rows come with ``next``, each Harness's rows once picked, worked out as the card's pick and save do:
+        the page draws them the moment the owner picks instead of waiting seconds for the save and the push."""
+        from covey.app.web import web_panels, web_settings
+        menu = {'codex:gpt-own': {'harness': 'codex', 'title': 'Codex', 'model': 'gpt-own', 'provider': 'openai',
+                                  'provider_title': '自带', 'display_name': 'gpt-own', 'label': 'Codex · gpt-own', 'levels': ['low', 'high']},
+                'codex:acme/gpt-6-astra': {'harness': 'codex', 'title': 'Codex', 'model': 'acme/gpt-6-astra',
+                                             'provider': 'acme', 'provider_title': 'Acme', 'display_name': 'gpt-6-astra',
+                                             'label': 'Codex · Acme · gpt-6-astra', 'levels': ['low', 'medium', 'high', 'xhigh']},
+                'claude:claude-model': {'harness': 'claude', 'title': 'Claude Code', 'model': 'claude-model',
+                                        'provider': 'anthropic', 'display_name': 'claude model',
+                                        'label': 'Claude Code · claude model', 'levels': ['low', 'high', 'xhigh', 'max']}}
+        records.write_settings(self.state, {**records.read_settings(self.state), 'harness': 'codex', 'model': 'acme/gpt-6-astra',
+                                            'effort': 'high'})
+        self.enterContext(mock.patch('covey.app.proxy.proxy_panel.available_models', return_value=menu))
+        self.enterContext(mock.patch('covey.app.launch_models.available_models', return_value=menu))
+        proxy_panel = self.app.proxy.panel
+
+        def tab():
+            return web_panels.proxy_tab(self.ctx, proxy_panel, web_settings.row, web_settings.LIMIT)
+        before = tab()
+        self.assertEqual(sorted(before['next']), ['claude'])  # Not the Harness it runs on now.
+        self.open()
+        self.assertEqual(self.tap(panel.HARNESS, 'claude'), 'proxy_panel')
+        after = tab()
+        self.assertEqual(before['next']['claude'], after['rows'])
+        self.assertEqual(sorted(after['next']), ['codex'])
+
     def test_the_model_is_chosen_on_the_launch_cards_rows_harness_provider_model_budget(self):
         # The owner, 2026-11-10: 代答's model as the launch card's settings rows, not a select of every model.
         menu = {'codex:gpt-own': {'harness': 'codex', 'title': 'Codex', 'model': 'gpt-own', 'provider': 'openai',
@@ -223,7 +254,7 @@ class PanelTests(ProxyCase):
                                         'provider': 'anthropic', 'display_name': 'claude model',
                                         'label': 'Claude Code · claude model', 'levels': ['low', 'high', 'xhigh', 'max']}}
         records.write_settings(self.state, {**records.read_settings(self.state), 'model': 'acme/gpt-6-astra'})
-        self.enterContext(mock.patch('covey.app.proxy_panel.available_models', return_value=menu))
+        self.enterContext(mock.patch('covey.app.proxy.proxy_panel.available_models', return_value=menu))
         card = self.open().args[2]
         self.assertNotIn('select_static', json.dumps(card))
         self.assertEqual(self.chosen(card), {'Harness': 'Codex', '供应商': 'Acme', '模型': 'gpt-6-astra', '思考预算': 'high'})
@@ -233,8 +264,8 @@ class PanelTests(ProxyCase):
         self.assertEqual(options[panel.HARNESS], ['codex', 'claude'])
         self.assertEqual(options[panel.PROVIDER], ['openai', 'acme'])
         self.assertEqual(options[panel.TIER_MODEL], ['acme/gpt-6-astra', 'acme/other'])  # That provider's only.
-        # Its levels by name: no 推荐 or 模型原生默认, which do not say what they run (T615).
-        self.assertEqual(options[panel.TIER_BUDGET], ['xhigh', 'high', 'medium', 'low'])
+        # Its levels by name from the lowest up (core/budgets.py): no 推荐 or 模型原生默认, which do not say what they run (T615).
+        self.assertEqual(options[panel.TIER_BUDGET], ['low', 'medium', 'high', 'xhigh'])
 
         def settings():
             saved = records.read_settings(self.state)
@@ -285,7 +316,7 @@ class PanelTests(ProxyCase):
         self.assertEqual(self.chosen(), {'Harness': 'Claude Code', '供应商': 'Claude 自带', '模型': 'claude model',
                                          '思考预算': 'xhigh'})
         self.assertNotIn('select_static', self.text())
-        self.assertIn('已有话题空闲时换过去', self.text())
+        self.assertIn('已有对话空闲时切换', self.text())
         self.assertEqual(self.click(panel.BUDGET, option='max'), 'proxy_panel')
         self.assertEqual(records.read_settings(self.state)['effort'], 'max')
         self.click(panel.BUDGET, option='ultra')
@@ -333,6 +364,26 @@ class PanelTests(ProxyCase):
         self.click(panel.ADD, index=7)  # A card from before several names.
         self.assertIn('查找结果已失效', self.text())
 
+    def test_a_card_whose_view_is_from_before_several_names_says_it_is_stale_and_changes_nothing(self):
+        # 旧卡统一回已失效 (P2-4): a view saved with one query's ``found`` and no ``lookup``; every button gets the one line
+        # under the card, the record and the card stay as they are.
+        self.open()
+        path = records.proxy_dir(self.state) / 'panels' / f'{self.token()}.json'
+        record = self.record()
+        record['view'].update(found={'query': '王五', 'candidates': [{'key': 'p2p:ou_a', 'name': '王五'}]}, lookup=None)
+        path.write_text(json.dumps(record))
+        before, puts = path.read_text(), len([c for c in self.lark.calls if c.method == 'PUT'])
+        self.app.messenger.send_message = mock.Mock(return_value=True)
+        for n, (kind, value) in enumerate(((panel.ADD, {'index': 0}), (panel.REFRESH, {}), (panel.PAGE, {'page': 1}))):
+            event = self.click_event(kind, **value)
+            event['event_id'] = f'ev-stale-{n}'
+            self.assertEqual(self.app._handle_card_action_event(event, self.ctx), 'stale_card')
+        self.assertEqual([c.args[2] for c in self.app.messenger.send_message.call_args_list], [STALE_TEXT] * 3)
+        self.assertEqual({c.kwargs['reply_to_message_id'] for c in self.app.messenger.send_message.call_args_list}, {'om_panel'})
+        self.assertEqual(path.read_text(), before)
+        self.assertEqual(len([c for c in self.lark.calls if c.method == 'PUT']), puts)
+        self.assertIsNone(self.contact('p2p:ou_a'))
+
     def test_several_names_are_looked_up_at_once_each_with_its_own_result(self):
         self.open()
         users = {'李四': [user('ou_li', '李四')], '张三': [user('ou_zhang', '张三')],
@@ -378,8 +429,8 @@ class PanelTests(ProxyCase):
         self.assertIn(f"**“没这个人”** {tag('没找到', 'neutral')}", self.text())
         with self.search(fail=RuntimeError('token expired')):
             self.click(panel.FIND, query='张三')
-        self.assertIn('⚠️ 查找联系人未完成：token expired', self.text())
-        self.assertNotIn('⏳', self.text())
+        self.assertIn("<font color='red'>●</font> 查找联系人未完成：token expired", self.text())
+        self.assertNotIn('正在查找', self.text())
 
     def members(self, users, bots=1, total=None):
         return {'oc_team': {'users': [{'member_id': u, 'name': name} for u, name in users], 'bots': [{}] * bots,
@@ -420,14 +471,14 @@ class PanelTests(ProxyCase):
         self.assertNotIn('甲', self.text().split('**添加**')[0])  # The members are not rows of their own.
         # A second 确认 (a click from the card before) has nothing left to confirm.
         self.assertEqual(self.click(panel.MEMBERS_ADD, pending=pending, revision=3), 'proxy_stale')
-        self.assertIn(STALE + '这个确认已失效', self.text())
+        self.assertIn(STALE.removeprefix('⚠️ ') + '这个确认已失效', self.text())
         self.assertEqual(len(records.read_contacts(self.state)), 3)
 
     def test_a_group_with_nobody_to_add_or_too_many_says_so_without_a_confirmation(self):
         self.open()
         with self.search(members=self.members([(OWNER, '王小明')])):
             self.click(panel.MEMBERS, group='oc_team', name='Covey 验收测试')
-        self.assertIn('⚠️ 群「Covey 验收测试」里没有可以加入的人：共 1 人，除去你自己和已在白名单的 1 人后为 0（机器人 1 个不加）。',
+        self.assertIn("<font color='red'>●</font> 群「Covey 验收测试」里没有可以加入的人：共 1 人，除去你自己和已在白名单的 1 人后为 0（机器人 1 个不加）。",
                       self.text())
         self.assertEqual(self.buttons(panel.MEMBERS_ADD), [])
         with self.search(members=self.members([('ou_a', '甲')], total=records.MEMBER_LIMIT + 1)):
@@ -457,7 +508,7 @@ class PanelTests(ProxyCase):
         self.assertEqual(self.record()['view']['members']['add'], [{'open_id': 'ou_new', 'name': '新人'}])
         self.click(panel.MEMBERS_ADD, pending=self.record()['view']['members']['id'])
         self.assertIn(f"**群「项目群」的成员** {tag('4 人', 'violet')}", self.text())
-        self.assertEqual(self.click(panel.SOURCE_REMOVE, source='oc_team'), 'proxy_panel')
+        self.assertEqual(self.confirmed(panel.SOURCE_REMOVE, source='oc_team'), 'proxy_panel')
         self.assertEqual([c['key'] for c in records.read_contacts(self.state)], ['p2p:ou_zhang'])
         self.assertIn('已把群「项目群」的 4 位成员移出白名单', self.text())
         self.click(panel.SOURCE_PAUSE, source='oc_team')
@@ -597,11 +648,102 @@ class PanelTests(ProxyCase):
         self.click(panel.RESUME, contact='p2p:ou_zhang')
         self.assertFalse(self.contact()['paused'])
         self.assertGreater(self.contact()['since'], 0)
-        self.click(panel.REMOVE, contact='p2p:ou_zhang')
+        self.confirmed(panel.REMOVE, contact='p2p:ou_zhang')
         self.assertIsNone(self.contact())
         self.assertIn(panel.EMPTY, self.text())
         self.click(panel.PAUSE, contact='p2p:ou_zhang')
         self.assertIn(GONE, self.text())
+
+    # -- U38 / U39: the card with the web page, and a delete that asks in its row ------------------------------------------------
+
+    WEB = 'https://page.example/app'
+
+    def web(self):
+        return mock.patch('covey.core.web_sync.page_url', return_value=self.WEB)
+
+    def people(self, count):
+        for index in range(count):
+            records.write_contact(self.state, {**PERSON, 'key': f'p2p:ou_w{index}', 'target': f'ou_w{index}', 'name': f'人{index}',
+                                               'added_at': 10 + index})
+
+    def labels(self, card=None):
+        return [e['text']['content'] for e in walk(card or self.shown()) if e.get('tag') == 'button']
+
+    def test_with_the_web_page_the_card_keeps_the_urgent_and_the_last_few_and_sends_the_rest_there(self):
+        self.people(5)
+        with self.web():
+            call = self.open()
+            card = call.args[2]
+        labels = self.labels(card)
+        self.assertEqual(labels.count('删除'), panel.RECENT_ROWS)  # The last three of the whitelist.
+        self.assertEqual(labels.count('暂停'), panel.RECENT_ROWS)
+        self.assertIn('关闭代答', labels)
+        self.assertIn('刷新', labels)
+        self.assertEqual(labels[-1], '去网页改')
+        link = [e for e in walk(card) if e.get('tag') == 'button' and e['text']['content'] == '去网页改'][0]
+        self.assertEqual(link['behaviors'], [{'type': 'open_url', 'default_url': self.WEB + '/settings/proxy'}])
+        self.assertFalse([e for e in walk(card) if e.get('tag') in ('input', 'form')])  # No search, no add.
+        self.assertFalse([e for e in walk(card) if str(e.get('element_id', '')).startswith('set_p_')])  # No model rows.
+        self.assertNotIn('人0', json.dumps(card, ensure_ascii=False))
+        self.assertIn('人4', json.dumps(card, ensure_ascii=False))
+        # Without the page the card is as it was: the search and the model rows, no 去网页改.
+        call = self.open('ev-panel-2')
+        self.assertNotIn('去网页改', self.labels(call.args[2]))
+        self.assertTrue([e for e in walk(call.args[2]) if e.get('tag') == 'form'])
+
+    def test_a_delete_asks_in_its_row_and_only_the_confirmation_deletes(self):
+        self.open()
+        self.assertEqual(self.click(panel.REMOVE, contact='p2p:ou_zhang'), 'proxy_panel')
+        self.assertIsNotNone(self.contact())  # Asked, not done.
+        self.assertEqual(self.record()['view']['confirm'], {'kind': panel.REMOVE, 'key': 'p2p:ou_zhang'})
+        card = self.shown()
+        buttons = {e['text']['content']: e for e in walk(card) if e.get('tag') == 'button'}
+        self.assertEqual((buttons['确认删除']['type'], buttons['取消']['type']), ('danger', 'default'))  # Red border, not the main one.
+        self.assertNotIn('primary_filled', buttons['确认删除']['type'])
+        self.assertIn('删除「张三」？', json.dumps(card, ensure_ascii=False))
+        self.assertEqual([c for c in self.labels() if c in ('删除', '暂停')], [])  # The row's own buttons are replaced.
+        # 取消 draws it as it was; a confirmation drawn before the cancel asks again instead of deleting.
+        self.click(panel.REFRESH)
+        self.assertNotIn('confirm', self.record()['view'])
+        self.assertIn('删除', self.labels())
+        self.click(panel.REMOVE, confirm=True, contact='p2p:ou_zhang')
+        self.assertIsNotNone(self.contact())
+        self.assertEqual(self.click(panel.REMOVE, confirm=True, contact='p2p:ou_zhang'), 'proxy_panel')
+        self.assertIsNone(self.contact())
+
+    def test_a_question_goes_with_any_other_click_and_is_drawn_again_with_the_card(self):
+        self.people(2)
+        self.open()
+        self.click(panel.REMOVE, contact='p2p:ou_w0')
+        path = self.proxy.panel.path(self.ctx, self.token())
+        self.proxy.panel.redraw(self.ctx, path)  # A redraw (the busy card's) keeps the question.
+        self.assertIn('确认删除', self.labels())
+        self.click(panel.PAUSE, contact='p2p:ou_w1')
+        self.assertNotIn('确认删除', self.labels())
+        self.assertIsNotNone(self.contact('p2p:ou_w0'))
+
+    def test_a_group_row_shows_three_buttons_and_its_delete_apart_and_asks_in_place(self):
+        source = {'chat_id': 'oc_team', 'name': '项目群'}
+        for index in range(3):
+            records.write_contact(self.state, {**PERSON, 'key': f'p2p:ou_m{index}', 'target': f'ou_m{index}',
+                                               'name': f'成员{index}', 'added_at': 10 + index, 'source': source})
+        self.open()
+        self.click(panel.SOURCE_PAUSE, source='oc_team')  # Some paused, some not: both 暂停全部 and 恢复全部 would apply.
+        self.click(panel.SOURCE_RESUME, source='oc_team')
+        rows = [e for e in walk(self.shown()) if e.get('tag') == 'column_set' and any(
+            b.get('text', {}).get('content') == '同步成员' for b in walk(e) if b.get('tag') == 'button')]
+        first = rows[-1]  # The innermost: the row of buttons.
+        self.assertEqual([b['text']['content'] for b in walk(first) if b.get('tag') == 'button'], ['同步成员', '暂停全部'])
+        [apart] = [e for e in walk(self.shown()) if e.get('tag') == 'column_set' and [
+            b['text']['content'] for b in walk(e) if b.get('tag') == 'button'] == ['删除全部']]
+        self.assertEqual(apart['columns'][0]['elements'][0]['type'], 'danger_text')  # A text button, not a bordered one.
+        self.click(panel.SOURCE_REMOVE, source='oc_team')
+        self.assertEqual(len(records.read_contacts(self.state)), 4)  # Asked.
+        self.assertIn('删除群「项目群」的 3 位成员？', json.dumps(self.shown(), ensure_ascii=False))
+        self.assertTrue({'确认删除', '取消'} <= set(self.labels()))
+        self.assertNotIn('同步成员', self.labels())
+        self.click(panel.SOURCE_REMOVE, source='oc_team', confirm=True)
+        self.assertEqual([c['key'] for c in records.read_contacts(self.state)], ['p2p:ou_zhang'])
 
     def test_login_replies_under_the_card(self):
         self.open()
@@ -629,13 +771,14 @@ class PanelTests(ProxyCase):
         self.open()
         self.click(panel.PAUSE, contact='p2p:ou_zhang')
         # Drawn at revision 1: the contact is still there, so it is removed.
-        self.assertEqual(self.click(panel.REMOVE, revision=1, contact='p2p:ou_zhang'), 'proxy_panel')
+        self.click(panel.REMOVE, revision=1, contact='p2p:ou_zhang')  # Asks.
+        self.assertEqual(self.click(panel.REMOVE, revision=1, confirm=True, contact='p2p:ou_zhang'), 'proxy_panel')
         self.assertIsNone(self.contact())
         self.assertEqual(self.click(panel.PAUSE, revision=1, contact='p2p:ou_zhang'), 'proxy_stale')
-        self.assertIn(STALE + GONE, self.text())
+        self.assertIn(STALE.removeprefix('⚠️ ') + GONE, self.text())
         self.assertEqual(self.click(panel.DISABLE, revision=1), 'proxy_panel')
         self.assertEqual(self.click(panel.DISABLE, revision=1), 'proxy_stale')  # Off already.
-        self.assertIn(STALE + '代答已经是关闭的。', self.text())
+        self.assertIn(STALE.removeprefix('⚠️ ') + '代答已经是关闭的。', self.text())
         self.assertEqual(self.click(panel.ENABLE, revision=1), 'proxy_panel')  # Still applies: it is off.
         # A search from an older revision runs; 添加 and 全部添加 of a result a newer search replaced do not.
         with self.search({'李四': [user('ou_li', '李四')]}):
@@ -645,23 +788,10 @@ class PanelTests(ProxyCase):
             self.click(panel.FIND, query='王五', revision=2)
         self.assertEqual(self.click(panel.ADD_ALL, lookup=first, revision=3), 'proxy_stale')
         self.assertEqual(self.click(panel.ADD, candidate='p2p:ou_li', lookup=first, revision=3), 'proxy_stale')
-        self.assertIn(STALE + '这个查找结果已被新的查找替换', self.text())
+        self.assertIn(STALE.removeprefix('⚠️ ') + '这个查找结果已被新的查找替换', self.text())
         self.assertIsNone(self.contact('p2p:ou_li'))
         self.assertEqual(self.click(panel.ADD_ALL, lookup=self.lookup_id(), revision=3), 'proxy_panel')
         self.assertIsNotNone(self.contact('p2p:ou_w'))
-
-    def test_a_stale_card_index_cannot_add_a_contact(self):
-        self.open()
-        path = records.proxy_dir(self.state) / 'panels' / f'{self.token()}.json'
-        record = self.record()
-        record['view'] = {'revision': 2, 'query': '李四', 'busy': '', 'found': {'query': '李四', 'candidates': [
-            {'kind': 'p2p', 'target': 'ou_li', 'name': '李四', 'chat_id': '', 'detail': '数据', 'email': '',
-             'key': 'p2p:ou_li'}]}}
-        path.write_text(json.dumps(record, ensure_ascii=False))
-        self.assertEqual(self.click(panel.ADD, index=0, revision=2), 'proxy_panel')
-        self.assertIsNone(self.contact('p2p:ou_li'))
-        self.assertIn('已失效', self.text())
-        self.assertEqual(self.buttons(panel.ADD), [])
 
     def test_an_older_panel_is_expired_on_its_own_card(self):
         self.open('ev-old')
@@ -686,7 +816,7 @@ class PanelTests(ProxyCase):
         self.assertEqual(self.proxy.panel.click(self.ctx, self.click_event(panel.DISABLE), self.click_event(panel.DISABLE)['action_value'],
                                                 False), 'owner_only')
         self.assertTrue(records.read_settings(self.state)['enabled'])
-        self.assertIn(OWNER_ONLY, self.text())
+        self.assertIn(OWNER_ONLY.removeprefix('⚠️ '), self.text())
         self.assertEqual(self.click(panel.DISABLE, message='om_other'), 'proxy_unknown')
         self.assertEqual(self.click(panel.DISABLE, token='f' * 24, revision=1), 'proxy_unknown')
 
@@ -729,53 +859,8 @@ class PanelTests(ProxyCase):
 
 
 class WebCacheTests(ProxyCase):
-    """Repo review E6: the web login (the owner's only kept one) loses only its caches, past their cap, and only
-    while no batch is sending and no browser has it; web_lock is held throughout, so no send or login starts."""
-
-    def setUp(self):
-        super().setUp()
-        self.profile = self.root / 'web' / 'profile'
-        self.cache = self.profile / 'Default' / 'Cache' / 'Cache_Data' / 'f1'
-        for path in (self.profile / 'Default' / 'Cookies', self.profile / 'Default' / 'IndexedDB' / 'a.ldb', self.cache):
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text('x' * 100)
-        for patch in (mock.patch('covey_internal.proxy_login.WEB_CACHE_BYTES', 100),
-                      mock.patch('covey_internal.proxy_login.browser_on', return_value=False)):
-            patch.start()
-            self.addCleanup(patch.stop)
-        self.logs = []
-        self.app.runtime.log = self.logs.append
-
-    def test_the_caches_go_with_the_browser_held_and_the_login_stays(self):
-        held = []
-        real = __import__('covey.core.web_profile', fromlist=['x']).prune_web_caches
-        with mock.patch('covey_internal.proxy_login.prune_web_caches',
-                        side_effect=lambda *a: held.append(self.proxy.web_lock.locked()) or real(*a)):
-            self.proxy.web_login.prune_web_caches(self.ctx)
-        self.assertEqual(held, [True])
-        self.assertFalse(self.cache.parent.parent.exists())
-        self.assertTrue((self.profile / 'Default' / 'Cookies').exists() and (self.profile / 'Default' / 'IndexedDB').exists())
-        self.assertFalse(self.proxy.web_lock.locked())
-        self.assertEqual(self.logs, ['proxy web login caches removed: 0 MiB; the login and the rest stay'])
-
-    def test_nothing_goes_while_a_batch_is_sending_or_the_browser_is_in_use_or_below_the_cap(self):
-        records.write_batch(self.state, {'id': 'b1', 'status': 'sending', 'created_at': 1, 'history': []})
-        self.proxy.web_login.prune_web_caches(self.ctx)
-        self.assertTrue(self.cache.exists())
-        records.write_batch(self.state, {'id': 'b1', 'status': 'sent', 'created_at': 1, 'history': []})
-        with self.proxy.web_lock:  # A send or a login has the browser.
-            self.proxy.web_login.prune_web_caches(self.ctx)
-        self.assertTrue(self.cache.exists())
-        with mock.patch('covey_internal.proxy_login.browser_on', return_value=True):
-            self.proxy.web_login.prune_web_caches(self.ctx)
-        self.assertTrue(self.cache.exists())
-        with mock.patch('covey_internal.proxy_login.WEB_CACHE_BYTES', 101):
-            self.proxy.web_login.prune_web_caches(self.ctx)
-        self.assertTrue(self.cache.exists())
-        self.assertEqual(self.logs, [])
-        self.assertFalse(self.proxy.web_lock.locked())
-        self.proxy.web_login.prune_web_caches(self.ctx)
-        self.assertFalse(self.cache.exists())
+    """The 代答 login's web caches are bounded by the Bridge's maintenance (what the sender's login removes and keeps is
+    its extension's test)."""
 
     def test_the_bridges_maintenance_bounds_them_each_hour(self):
         [target] = [target for name, target in self.app.worker_targets() if name == 'maintenance']
@@ -825,7 +910,7 @@ class ResendTests(ProxyCase):
         self.assertFalse(any('没有代你回复' in note for note in self.notes()))  # The card, not a line of text.
         [create] = [call for call in self.lark.calls if call.method == 'POST']
         text = json.dumps(create.created, ensure_ascii=False)
-        for said in ('⏸ 没有代你回复', f"原因和建议见上面 #{batch['reply_job_id']} 的回答", '建议回复：\\n我看下预算再回你'):
+        for said in ('没有代你回复', f"原因和建议见上面 #{batch['reply_job_id']} 的回答", '建议回复：\\n我看下预算再回你'):
             self.assertIn(said, text)
         self.assertNotIn('这要你定', text)  # The reason stays in the answer above.
         [(kind, label, _, button)] = controls(create.created)
@@ -839,17 +924,17 @@ class ResendTests(ProxyCase):
         from covey.cards.proxy_resend import SUGGEST
         batch = self.declined()
         self.assertEqual(self.click(batch, kind=SUGGEST), 'proxy_resend')
-        self.assertIn('⏳ 正在发送…', self.shown())
+        self.assertIn('正在发送…', self.shown())
         self.assertEqual(self.buttons(), [('按建议回复', True)])
         self.assertIn(f"proxy resend requested batch={batch['id'][:8]} (the suggested reply)", self.logs)
         sent = self.run_tick('模型没有再跑', {'ok': True, 'submitted': True})
         self.assertEqual(sent.call_args.args[4], '我看下预算再回你')  # The existing send: page, check, read-back.
         self.assertEqual(self.now(batch)['status'], 'sent')
-        self.assertIn('✅ 已发出', self.shown())
+        self.assertIn('已发出', self.shown())
         self.assertEqual(self.buttons(), [])
 
     def test_a_suggestion_only_the_owner_sends_and_one_overtaken_is_void(self):
-        from covey.app.proxy_resend import SUGGEST_OWNER_ONLY
+        from covey.app.proxy.proxy_resend import SUGGEST_OWNER_ONLY
         from covey.cards.proxy_resend import SUGGEST
         batch = self.declined()
         event = self.event(batch, operator='member', kind=SUGGEST)
@@ -858,7 +943,8 @@ class ResendTests(ProxyCase):
         self.assertIsNone(self.now(batch).get('resend_requested'))
         self.proxy.commands.set_paused(self.ctx, '张三', True)
         self.assertEqual(self.click(batch, kind=SUGGEST), 'proxy_resend_refused')
-        self.assertIn('⚠️ 没有发出：已暂停对 张三 的代答。恢复代答后再点“按建议回复”。', self.shown())
+        self.assertIn('没有发出：已暂停对 张三 的代答。恢复代答后再点“按建议回复”。', self.shown())
+        self.assertNotIn('⚠', self.shown())
         self.assertEqual(self.buttons(), [('按建议回复', False)])
         self.proxy.commands.set_paused(self.ctx, '张三', False)
         self.take_in(item('m2', '算了不用了', position='9'))  # Newer messages: this suggestion is void.
@@ -892,7 +978,7 @@ class ResendTests(ProxyCase):
                  '网页端 14708，接口 14709；会话最新一条消息的位置对不上：网页端 14708，接口 14709'}
         card = resend_card({'state': 'failed'}, batch, '钱七')
         first = card['body']['elements'][0]
-        self.assertEqual(first['content'], '**⚠️ 代答没有发出**\n没发出：网页端的「钱七」会话和接口对不上（试了 2 个同名会话、3 次），钱七没收到。')
+        self.assertEqual(first['content'], '**代答没有发出**\n没发出：网页端的「钱七」会话和接口对不上（试了 2 个同名会话、3 次），钱七没收到。')
         [folded] = [e for e in walk(card) if e.get('tag') == 'collapsible_panel']
         self.assertEqual((folded['expanded'], folded['header']['title']['content']), (False, '详情'))
         self.assertEqual(json.dumps(card, ensure_ascii=False).count('14708'), 1)  # Only in the details.
@@ -917,7 +1003,7 @@ class ResendTests(ProxyCase):
         sent = self.run_tick('模型没有再跑', {'ok': True, 'submitted': True})
         self.assertEqual(sent.call_args.args[4], '收到 哥')  # The saved reply, as it is.
         self.assertEqual((self.now(batch)['status'], self.now(batch)['sent_message_id']), ('sent', 'om_sent'))
-        self.assertIn('✅ 已发出', self.shown())
+        self.assertIn('已发出', self.shown())
         self.assertIn('收到 哥', self.shown())
         self.assertEqual(self.buttons(), [])
         self.assertEqual(len(self.notes()), before)  # Said on the card the owner clicked.
@@ -953,7 +1039,7 @@ class ResendTests(ProxyCase):
         self.run_tick('收到 哥', {'ok': True, 'submitted': True}).assert_not_called()
 
     def test_a_click_that_may_not_send_says_why_on_the_card_and_changes_nothing(self):
-        from covey.app.proxy_resend import CHANGED, OWNER_ONLY
+        from covey.app.proxy.proxy_resend import CHANGED, OWNER_ONLY
         batch = self.failed()
         before = self.now(batch)
         self.assertEqual(self.click(batch, operator='stranger'), 'not_owner')  # Access.allows: not served.
@@ -963,7 +1049,8 @@ class ResendTests(ProxyCase):
         self.assertIn(OWNER_ONLY, self.shown())
         self.proxy.commands.set_paused(self.ctx, '张三', True)
         self.assertEqual(self.click(batch), 'proxy_resend_refused')
-        self.assertIn('⚠️ 没有重新发送：已暂停对 张三 的代答。恢复代答后再点“重新发送”。', self.shown())
+        self.assertIn('没有重新发送：已暂停对 张三 的代答。恢复代答后再点“重新发送”。', self.shown())
+        self.assertNotIn('⚠', self.shown())
         self.assertEqual(self.buttons(), [('重新发送', False)])
         self.proxy.commands.set_paused(self.ctx, '张三', False)
         self.proxy.commands.cmd_disable(self.ctx, '', '', '')
@@ -1036,7 +1123,8 @@ class ResendTests(ProxyCase):
         before = len(self.notes())
         for attempt in range(2):  # The next poll does not try it by itself either.
             self.run_tick('收到 哥', {'ok': True, 'submitted': True}).assert_not_called()
-        self.assertIn('⚠️ 没有重新发送：代答已关闭。开启代答后再点“重新发送”。', self.shown())
+        self.assertIn('没有重新发送：代答已关闭。开启代答后再点“重新发送”。', self.shown())
+        self.assertNotIn('⚠', self.shown())
         self.assertEqual(self.buttons(), [('重新发送', False)])
         self.assertEqual(len(self.notes()), before)
         records.write_settings(self.state, {**records.read_settings(self.state), 'enabled': True})
@@ -1116,7 +1204,7 @@ class ResendTests(ProxyCase):
         self.assertEqual(self.now(batch)['status'], 'superseded')
 
     def test_a_click_while_a_poll_takes_an_owners_turn_is_kept_and_sent_next(self):
-        from covey.app import proxy as worker
+        from covey.app.proxy import proxy as worker
         batch = self.failed()
         self.owner_turn(batch)
         turns = worker.topic_job_records

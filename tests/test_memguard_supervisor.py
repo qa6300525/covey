@@ -8,11 +8,13 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import pwd
 import shutil
 import signal
 import subprocess
 import sys
 import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 
@@ -100,6 +102,83 @@ class SupervisorTests(GuardCase):
             memguard._ensured['checked'] = -1e9
             self.assertEqual(memguard.ensure(), 'disabled')
         self.assertIsNone(memguard.query(config))
+
+    def test_symlink_config_shares_singleton_socket_and_normalizes_daemon_args(self):
+        config, _ = self.config(interval_seconds=1.0, only_comms=['mgt-none'], container_alert_ratio=2.0)
+        sandbox_home = self.run_dir / 'tmp' / 'agy-home-0123456789abcdef'
+        (sandbox_home / '.config').mkdir(parents=True)
+        (sandbox_home / '.config' / 'lark-bridge-service').symlink_to(config.parent)
+        symlink_cfg = sandbox_home / '.config' / 'lark-bridge-service' / config.name
+        self.assertEqual(memguard.socket_name(config), memguard.socket_name(symlink_cfg))
+
+        first = self.daemon(config)
+        st = self.status(config, lambda s: s.get('heartbeat'))
+        self.assertEqual(st['config'], str(config.resolve()))
+        # A second supervisor started through a symlinked sandbox HOME hits the same socket and exits immediately.
+        dup = self.daemon(symlink_cfg)
+        self.assertEqual(dup.wait(15), 0)
+        self.assertEqual(memguard.query(symlink_cfg)['pid'], first.pid)
+        memguard.query(config, b'stop')
+        self.assertEqual(first.wait(30), 0)
+
+        # Even if started directly via the symlink path under a sandbox HOME, cmd_daemon normalizes config and HOME.
+        env = {**os.environ, 'HOME': str(sandbox_home)}
+        via_link = subprocess.Popen([sys.executable, '-B', GUARD, 'daemon', '--config', str(symlink_cfg)],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    start_new_session=True, env=env)
+        self.children.append(via_link)
+        try:
+            st = self.status(config, lambda s: s.get('heartbeat'))
+            self.assertEqual(st['pid'], via_link.pid)
+            self.assertEqual(st['config'], str(config.resolve()))
+            worker_pid = st['worker']['pid']
+            worker_argv = Path(f'/proc/{worker_pid}/cmdline').read_bytes().split(b'\0')
+            self.assertIn(str(config.resolve()).encode(), worker_argv)
+            self.assertNotIn(str(symlink_cfg).encode(), worker_argv)
+            worker_env = Path(f'/proc/{worker_pid}/environ').read_bytes().split(b'\0')
+            expected_home = pwd.getpwuid(os.getuid()).pw_dir
+            self.assertIn(f'HOME={expected_home}'.encode(), worker_env)
+        finally:
+            memguard.query(config, b'stop')
+            via_link.wait(30)
+
+    def test_sandbox_home_falls_back_to_real_home_and_spawn_daemon_uses_canonical_paths(self):
+        real_dir = '/real/user/home'
+        with mock.patch.object(memguard.pwd, 'getpwuid', return_value=SimpleNamespace(pw_dir=real_dir)):
+            for prefix in ('agy-home-abc', 'agy-scratch-123', 'agy-account-xyz'):
+                sandbox = f'/data/state/tmp/{prefix}'
+                self.assertTrue(memguard.is_sandbox_home(sandbox))
+                self.assertEqual(memguard.real_home(sandbox), Path(real_dir))
+            self.assertTrue(memguard.is_sandbox_home(''))
+            self.assertEqual(memguard.real_home(''), Path(real_dir))
+            # Non-sandbox custom/isolated HOME must be preserved so tests stay isolated from host memguard.
+            isolated = str(self.run_dir / 'isolated-home')
+            self.assertFalse(memguard.is_sandbox_home(isolated))
+            self.assertEqual(memguard.real_home(isolated), Path(isolated))
+
+            config, _ = self.config()
+            installed = self.run_dir / 'libexec' / 'memguard.py'
+            installed.parent.mkdir()
+            installed.write_text('# stub\n')
+            sandbox_home = self.run_dir / 'tmp' / 'agy-home-fedcba9876543210'
+            sandbox_home.mkdir(parents=True)
+            link_installed = sandbox_home / 'memguard.py'
+            link_config = sandbox_home / 'memguard.json'
+            link_installed.symlink_to(installed)
+            link_config.symlink_to(config)
+            fake_env = {'PATH': os.environ.get('PATH', ''), 'HOME': str(sandbox_home),
+                        memguard.TASK_DIR_ENV: '/state/runs/om_x'}
+            with mock.patch.dict(os.environ, fake_env, clear=True), \
+                    mock.patch.object(memguard, 'INSTALLED', link_installed), \
+                    mock.patch.object(memguard, 'CONFIG', link_config), \
+                    mock.patch.object(memguard.subprocess, 'Popen') as popen:
+                memguard.spawn_daemon('/usr/bin/python3')
+            argv = popen.call_args.args[0]
+            env = popen.call_args.kwargs['env']
+            self.assertEqual(argv, ['/usr/bin/python3', '-B', str(installed.resolve()), 'daemon',
+                                    '--config', str(config.resolve())])
+            self.assertEqual(env['HOME'], real_dir)
+            self.assertNotIn(memguard.TASK_DIR_ENV, env)
 
 
 if __name__ == '__main__':

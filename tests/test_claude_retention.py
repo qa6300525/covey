@@ -11,10 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from test_doctor_panel import NOW, report
 from test_installer import InstallerCase
-from covey.app.doctor_panel import summarize
-from covey.cards.doctor_card import doctor_rows
 from covey.core import claude_retention as retention
 from covey.core.process import service_key
 from covey.service import doctor as doctor_module
@@ -87,18 +84,6 @@ class DoctorTest(Config):
         self.assertIn("cleanupPeriodDays", row["hint"])
         self.assertIsNotNone(doctor_module.retention_row(self.manifest()))  # No list: all enabled.
         self.assertIsNone(doctor_module.retention_row(self.manifest(["codex"])))
-
-    def test_the_tab_says_it_with_the_fix_and_stays_quiet_when_it_is_long_or_off(self):
-        low = {"state": "missing", "days": 30, "path": "/absolute/settings.json", "hint": "要改成 3650"}
-        rows = doctor_rows(summarize(report("k1", service={"claude_cleanup": low}), "k1", NOW))
-        self.assertEqual(rows[3][:2], (None, "Claude Code 只保留最近 30 天的会话"))
-        self.assertEqual(rows[3][2], "要改成 3650")
-        ok = doctor_rows(summarize(report("k1", service={"claude_cleanup": {"state": "ok", "days": 3650}}), "k1", NOW))
-        self.assertEqual(ok[3][:2], (True, "Claude Code 会话保留 3650 天"))
-        unreadable = doctor_rows(summarize(report("k1", service={"claude_cleanup": {"state": "unreadable", "path": "/a/b"}}),
-                                           "k1", NOW))
-        self.assertEqual(unreadable[3][0], "info")
-        self.assertNotIn("会话", " ".join(row[1] for row in doctor_rows(summarize(report("k1"), "k1", NOW))))
 
     def test_diagnose_adds_it_to_the_service_and_does_not_degrade_it(self):
         from covey.service.manager import process_identity, register, save

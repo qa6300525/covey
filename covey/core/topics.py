@@ -11,20 +11,41 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from covey.core import collab, devices, butler, lanes, projects, web_sync
+from covey.core import devices, butler, file_cache, limits, projects
+from covey.core.text import feishu_reply_id, normalize_reply_target
 from covey.core.history_storage import history_lines
 from covey.core.jobs import topic_job_records
 from covey.core.locks import LOCK, resource_lock
-from covey.core.state import read_json, read_object, write_json, write_private_text
+from covey.core.state import read_for_write, read_json, read_object, write_json, write_private_text
 from covey.core.turn_words import request_line
 
-# Held only to write: a new topic (its number from counter.json), the Harness of an old one pinned, a number given to a
-# topic from before numbering. Never to read: topic.json and the aliases are replaced whole (core/state.py
-# atomic_write_bytes), so a read sees one version. A read under it that hung on the network disk held up every click and
-# message of the Bridge for 8 minutes (T680).
+# Held only to write: a new topic (its number from counter.json), the Harness of an old one pinned. Never to read:
+# topic.json and the aliases are replaced whole (core/state.py atomic_write_bytes), so a read sees one version. A read
+# under it that hung on the network disk held up every click and message of the Bridge for 8 minutes (T680).
 _LOCK = threading.RLock()
 # (state dir, topic id) -> its T number: given once and never changed, so kept from its first read.
 _numbers: dict[tuple[str, str], int] = {}
+
+
+def resolve_reply_target(state_dir: Path | None, topic_id: str, *candidates: Any) -> str:
+    """Return the best reply target among ``candidates`` (unwrapping ``edit-om_...`` and clearing synthetic IDs),
+    preferring a real Feishu ``om_...`` ID (including ``topic_id``'s ``root_id``) before falling back to any other
+    non-synthetic target or '' (chat top level)."""
+    pool = list(candidates)
+    if state_dir and topic_id:
+        try:
+            pool.append(load_topic(Path(state_dir), str(topic_id)).get("root_id"))
+        except (OSError, ValueError):
+            pass
+    for candidate in pool:
+        target = feishu_reply_id(candidate)
+        if target:
+            return target
+    for candidate in pool:
+        target = normalize_reply_target(candidate)
+        if target:
+            return target
+    return ""
 
 
 def _key(chat_id: str, identifier: str) -> str:
@@ -58,6 +79,15 @@ def _next_topic_number(state_dir: Path) -> int:
     return number
 
 
+def latest_number(state_dir) -> int:
+    """The last number given (counter.json says the next), read without the lock: a number given meanwhile is the next
+    reader's. 0 before any."""
+    try:
+        return max(0, int(json.loads((Path(state_dir) / "topics" / "counter.json").read_text())["next"]) - 1)
+    except (OSError, ValueError, KeyError, TypeError):
+        return 0
+
+
 def topic_file(state_dir: Path, topic_id: str) -> Path:
     """<state>/topics/<topic_id>/topic.json, the topic's binding."""
     return state_dir / "topics" / topic_id / "topic.json"
@@ -82,6 +112,19 @@ def load_topic(state_dir: Path, topic_id: str) -> dict:
     return read_json(topic_file(state_dir, topic_id))
 
 
+def topic_origin(state_dir: Path, topic_id: str) -> dict:
+    """The ``origin`` of the topic's topic.json (where it came from: the butler's request for it, ``kind`` "main", or the
+    web page's, "web"; app/butler/butler_topics.py bind_topic, app/web/web_launch.py), {} for a topic without one or one whose
+    topic.json cannot be read. Reads without a lock (rule 2): the file is replaced whole. The relay of a turn reads it
+    before the request ledger (app/butler/relay_targets.py), which daily maintenance clears after 7 days."""
+    try:
+        data = load_topic(Path(state_dir), str(topic_id or ""))
+    except (OSError, ValueError):
+        return {}
+    origin = data.get("origin") if isinstance(data, dict) else None
+    return origin if isinstance(origin, dict) else {}
+
+
 def read_topic(ctx) -> dict:
     return read_json(ctx.history_path.parent / "topic.json")
 
@@ -94,16 +137,29 @@ def proxy_topic(ctx) -> bool:
         return False
 
 
-# topic.json's ``retired``: "desk" for a front-desk topic (前台话题, the retired desk_topics layout) that
-# core/migrate.py desk-retire froze. Nothing goes into it any more: a message quoting
-# its cards goes to the butler (app/butler.py app_for), a click on them gets RETIRED_TEXT
-# (app/task_controls.py retired_action), the butler's tools say so (app/butler_topics.py find_topic).
-RETIRED_DESK = "desk"
+# topic.json's ``retired``, what froze the topic (core/migrate.py): "desk" for a front-desk topic (前台话题, the retired
+# desk_topics layout, desk-retire), "harness" for one bound to a removed Harness and "provider" for one on a removed
+# provider's model (retired-topics). Nothing goes into it any more: a message quoting its cards goes to the butler
+# (app/butler/butler.py app_for), a message or a click in it gets its RETIRED_TEXTS line (app/clicks/task_controls.py retired_action), the
+# butler's tools say so (app/butler/butler_topics.py find_topic). Any other non-empty value freezes it as well (an older release
+# treats every one so), with the generic line.
 RETIRED_TEXT = "这个前台话题已下线，不再接新消息；在私聊里直接跟管家说要做什么。"
+RETIRED_TEXTS = {
+    "desk": RETIRED_TEXT,
+    "harness": "这个话题用的 Harness 已下架，话题已停用、不能继续；请在主聊天发送新消息，选择其他模型开始新话题。",
+    "provider": "这个话题的模型来自已下线的供应商，话题已停用、不能继续；请在主聊天发送新消息，选择其他模型开始新话题。",
+}
+RETIRED_ANY = "这个话题已停用，不能继续；请在主聊天发送新消息开始新话题。"
+
+
+def retired_text(kind) -> str:
+    """What a message or a click in a topic frozen as ``kind`` (topic.json ``retired``) is told."""
+    return RETIRED_TEXTS.get(kind, RETIRED_ANY)
 
 
 def retired_topic(state_dir, topic_id) -> str:
-    """``topic_id``'s topic.json ``retired`` (RETIRED_DESK), '' when it is none's or cannot be read."""
+    """``topic_id``'s topic.json ``retired`` (core/migrate.py: "desk", "harness" or "provider"), '' when it is none's or
+    cannot be read."""
     if not topic_id or not isinstance(topic_id, str) or "/" in topic_id:
         return ""
     retired = read_object(topic_file(Path(state_dir), topic_id)).get("retired")
@@ -142,6 +198,60 @@ def set_topic_project(state_dir, topic_id, project_id, role) -> bool:
     return True
 
 
+def set_answer_only(state_dir, topic_id) -> bool:
+    """Mark ``topic_id`` a 直答话题 (core/agent_command.py: topic.json ``answer_only`` true), leaving the rest of it as it is;
+    whether it changed. Under the same locks as ``set_topic_project``. A missing topic.json raises."""
+    return _set_flag(state_dir, topic_id, "answer_only")
+
+
+START_AT_ONCE = "start_at_once"  # topic.json: true for a topic that starts with no launch card (app/submission.py).
+
+
+def set_start_at_once(state_dir, topic_id) -> bool:
+    """Mark ``topic_id`` to start as its launch card would preselect it, with no card (``START_AT_ONCE``, app/launch/launch_submit.py
+    start_at_once), as a group's new topic does: for a topic an extension opens itself, whose turns show as any topic's
+    (covey_internal's /agent in any chat). Whether it changed; as ``set_answer_only``."""
+    return _set_flag(state_dir, topic_id, START_AT_ONCE)
+
+
+def _set_flag(state_dir, topic_id, field) -> bool:
+    path = topic_file(Path(state_dir), topic_id)
+    with LOCK, _LOCK:
+        data = read_json(path)
+        if data.get(field) is True:
+            return False
+        data[field] = True
+        write_private_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return True
+
+
+def set_topic_title(state_dir, topic_id, title) -> bool:
+    """The name the owner gives ``topic_id`` (topic.json ``custom_title``, as ``shown_title`` writes it, TITLE_CHARS at most):
+    every card, the board, the web page and the butler name it by it from now on (``topic_title``); "" or None takes it
+    off, and the topic is named as before. Whether it changed. Under the same locks as ``set_topic_project``, read for the
+    write (core/state.py read_for_write: one that cannot be read is not written over). A missing topic.json raises."""
+    title = shown_title(title)[:TITLE_CHARS].strip() if title else ""
+    path = topic_file(Path(state_dir), topic_id)
+    with LOCK, _LOCK:
+        if not path.exists():
+            raise FileNotFoundError(str(path))
+        data = read_for_write(path)
+        if (data.get("custom_title") or "") == title:
+            return False
+        if title:
+            data["custom_title"] = title
+        else:
+            data.pop("custom_title", None)
+        write_private_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return True
+
+
+def custom_title(state_dir, topic_id) -> str:
+    """The name the owner gave ``topic_id`` (``set_topic_title``), "" without one."""
+    value = read_object(topic_file(Path(state_dir), topic_id)).get("custom_title") if topic_id else None
+    return value if isinstance(value, str) else ""
+
+
 def clear_topic_project(state_dir, topic_id) -> bool:
     """Take ``project`` out of ``topic_id``'s topic.json (a project turned back into a plain job: 不要专项); whether
     there was one. A missing topic.json raises."""
@@ -151,30 +261,6 @@ def clear_topic_project(state_dir, topic_id) -> bool:
         if "project" not in data:
             return False
         del data["project"]
-        write_private_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-    return True
-
-
-def topic_lane(state_dir, topic_id) -> str:
-    """The persisted ``lane`` field (``'main'`` / ``'side'``) in ``topic_id``'s topic.json, or ``''`` when unset."""
-    data = load_topic(state_dir, topic_id)
-    return lanes.normalize(data.get("lane")) if isinstance(data, dict) else ""
-
-
-def set_topic_lane(state_dir, topic_id, lane) -> bool:
-    """Persist ``lane`` (``'main'`` / ``'side'``) into ``topic_id``'s topic.json; returns whether it changed.
-    Returns False when topic.json does not exist."""
-    wanted = lanes.normalize(lane)
-    if not wanted:
-        raise ValueError(f"invalid topic lane {lane!r}: expected 'main' or 'side'")
-    path = topic_file(Path(state_dir), topic_id)
-    if not path.exists():
-        return False
-    with LOCK, _LOCK:
-        data = read_json(path)
-        if lanes.normalize(data.get("lane")) == wanted:
-            return False
-        data["lane"] = wanted
         write_private_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
     return True
 
@@ -192,26 +278,104 @@ def workspace_locked(ctx) -> bool:
 
 def bind_topic(ctx, name: str, directory: Path, *, stored: str = "") -> None:
     """Fix the topic's workspace. ``stored``: the value to write for a device (``gpu1:/home/me/proj``, core/devices.py
-    ``Binding.value``), with ``directory`` its stand-in; '' for a directory here."""
+    ``Binding.value``), with ``directory`` its stand-in; '' for a directory here. A bound topic is compared by the
+    text it keeps, not by resolving both directories: that is a look at the workspace's disk, and LOCK is held."""
+    value = stored or str(directory)
     with LOCK:
         path = ctx.history_path.parent / "topic.json"
         data = read_json(path)
         # Legacy topics with a session are already bound.
-        if (data.get("workspace_locked") or ctx.session_path.exists()) and (
-            data["workdir"] != stored if stored else Path(data["workdir"]).resolve() != directory.resolve()
-        ):
+        if (data.get("workspace_locked") or ctx.session_path.exists()) and data["workdir"] != value:
             raise ValueError("本话题已绑定工作区，请在其他工作区新开话题")
-        data.update(workspace_name=name, workdir=stored or str(directory), workspace_locked=True)
+        data.update(workspace_name=name, workdir=value, workspace_locked=True)
         write_json(path, data, ensure_ascii=False, indent=2)
 
 
-def topic_number(state_dir: Path, topic_id: str) -> int:
-    """A short number shown on a topic's cards (T12), so the topic can be named and found.
-    Topics created before numbering get theirs when first shown. 0 if there is no topic.
+def home_start(data) -> bool:
+    """Whether a topic (its topic.json ``data``) started in the home (core/home.py): its rules show the home block and
+    the repositories it uses, not a workspace. A topic from before the home keeps its workspace."""
+    return isinstance(data, dict) and data.get("home_start") is True
 
-    Read without a lock and kept from then on (a number never changes): every card, the 专项卡 each second for each of
-    its topics and the board ask for it. Only a topic without a number yet takes the locks topic.json's writers hold
-    (``_give_number``). Under them, a read hung on the network disk once held up every route of the Bridge (T680)."""
+
+def start_marks(state_dir, home) -> dict:
+    """What ``mark_home`` records of where a topic starts in ``home``, read before LOCK (rule 2): ``home`` and, when
+    ``home.json`` is there, its ``runs_template`` now (core/home.py ``of`` and ``for_topic`` read them back, so a service
+    moved to another home, or a template changed after, leaves the topic where it started)."""
+    from covey.core import home as homes
+
+    template = homes.read(state_dir).runs_template if homes.configured(state_dir) else ""
+    return {"home": str(home or ""), "runs_template": template}
+
+
+def mark_home(data: dict, *, title: str = "", now: float | None = None, home="", runs_template: str = "") -> dict:
+    """``data`` (a topic.json being written, under LOCK) marked as started in the home: ``home_start``, and once its
+    ``started_at`` and ``slug`` (core/home.py ``slug`` of ``title``), which app/turns/home_turn.py ``outputs_dir`` names the
+    topic's outputs directory by, so it never moves after (a missing start would be each day's date); once too, when
+    given (``start_marks``, with the binding of its workdir), the ``home`` it starts in and the ``runs_template`` it
+    starts with (an older release reads past both). Every writer of ``home_start`` comes here: the
+    butler's and the page's topics (app/butler/butler_topics.py bind_topic), the launch card's (app/launch/launch_submit.py), a
+    project's lead (app/project/projects.py) and a fork (app/butler/forks.py). ``data``."""
+    import time
+
+    from covey.core.home import slug
+
+    data["home_start"] = True
+    if not isinstance(data.get("started_at"), (int, float)) or isinstance(data.get("started_at"), bool):
+        data["started_at"] = time.time() if now is None else now
+    if not str(data.get("slug") or "").strip():
+        data["slug"] = slug(title)
+    for key, value in (("home", str(home or "")), ("runs_template", runs_template)):
+        if isinstance(value, str) and value.strip() and not (isinstance(data.get(key), str) and data[key].strip()):
+            data[key] = value
+    return data
+
+
+def update_repos(state_dir: Path, topic_id: str, change, *, key="repos") -> list:
+    """``change(repos) -> repos`` applied to the topic's topic.json ``repos`` (``key``: another list of dicts, as
+    ``devices``, ``update_devices``) under LOCK; the list
+    written, [] when the topic is not there. Nothing is written when nothing changed. Like every topic.json writer it
+    holds LOCK of its own process only: the read, the change and the write follow each other at once (no git, no
+    network in between), so another process's write of the same moment is the one window left, as for the others. Read
+    first without LOCK: a change that changes nothing (most turns' end) takes no lock at all (T870 Wave 3.5: the end of
+    every turn waited on it before its answer went out)."""
+    path = topic_file(Path(state_dir), topic_id)
+
+    def read():
+        data = read_json(path)
+        return data, [dict(item) for item in data.get(key) or () if isinstance(item, dict)]
+    try:
+        _, before = read()
+    except (OSError, ValueError):
+        return []
+    after = change([dict(item) for item in before])
+    if after == before:
+        return after
+    with LOCK:
+        try:
+            data, before = read()
+        except (OSError, ValueError):
+            return []
+        after = change([dict(item) for item in before])
+        if after != before:
+            data[key] = after
+            write_json(path, data, ensure_ascii=False, indent=2)
+        return after
+
+
+def update_devices(state_dir: Path, topic_id: str, change) -> list:
+    """``change(devices) -> devices`` on the topic's topic.json ``devices`` (core/device_access.py ``fold``), as
+    ``update_repos`` does it."""
+    return update_repos(state_dir, topic_id, change, key="devices")
+
+
+def topic_number(state_dir: Path, topic_id: str) -> int:
+    """A short number shown on a topic's cards (T12), so the topic can be named and found. 0 if there is no topic, or
+    it has no number: the butler, a project's lead, a 咨询通道, and the topics from before numbering.
+
+    Only read, never given here: a number is given once, when ``_place`` makes the topic. Giving one on a read let any
+    process that read a topic number it, and a script run outside the Bridge (which cannot tell a project's lead from a
+    topic there) numbered projects' leads that way. Read without a lock and kept from then on (a number never
+    changes): every card, the 专项卡 each second for each of its topics and the board ask for it."""
     if not topic_id:
         return 0
     key = (str(Path(state_dir)), topic_id)
@@ -220,37 +384,48 @@ def topic_number(state_dir: Path, topic_id: str) -> int:
         return number
     path = topic_file(state_dir, topic_id)
     try:
-        data = json.loads(path.read_text())
+        data = json.loads(file_cache.read_text(path))  # From memory on the web page's threads with the 本机实时通道 on.
     except (OSError, ValueError):
         return 0
     if not butler.traits(topic_id, data.get("chat_id")).numbered:
-        return 0  # The butler (app/butler.py) is no numbered topic.
+        return 0  # The butler (app/butler/butler.py) is no numbered topic.
     number = data.get("topic_number")
     if type(number) is not int:
-        number = _give_number(state_dir, path)
-        if not number:
-            return 0
+        return 0
     _numbers[key] = number
     return number
-
-
-def _give_number(state_dir: Path, path: Path) -> int:
-    """The number of a topic from before numbering, given once: topic.json read again under the locks of its writers
-    (the order of launch submission: workspace LOCK, then _LOCK), so two callers cannot give it two. 0 when unreadable."""
-    with LOCK, _LOCK:
-        try:
-            data = json.loads(path.read_text())
-        except (OSError, ValueError):
-            return 0
-        if type(data.get("topic_number")) is not int:
-            data["topic_number"] = _next_topic_number(state_dir)
-            write_private_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
-        return data["topic_number"]
 
 
 def topic_label(state_dir: Path, topic_id: str) -> str:
     number = topic_number(state_dir, topic_id)
     return f"T{number}" if number else ""
+
+
+def find_topic_by_number(state_dir: Path, label_or_num: str | int) -> dict | None:
+    """Locate a topic's metadata dict by short label (``T12``) or positive integer number."""
+    raw = str(label_or_num or "").strip().upper()
+    if raw.startswith("T"):
+        raw = raw[1:]
+    if not raw.isdigit():
+        return None
+    wanted = int(raw)
+    if wanted <= 0:
+        return None
+    root = Path(state_dir) / "topics"
+    if not root.is_dir():
+        return None
+    try:
+        entries = list(root.iterdir())
+    except OSError:
+        return None
+    for folder in entries:
+        meta_path = folder / "topic.json"
+        if not meta_path.is_file():
+            continue
+        data = read_object(meta_path)
+        if data.get("topic_number") == wanted:
+            return {"topic_id": folder.name, **data}
+    return None
 
 
 _titles: dict[tuple[str, str], tuple[tuple[int, int], str]] = {}  # (state dir, topic id) -> (topic.json's mtime and size, its title).
@@ -267,51 +442,72 @@ def shown_title(text: Any) -> str:
     return _HALF_WIDTH.sub(lambda match: _FULL_WIDTH[match.group(1) or match.group(2)], text)
 
 
+TITLE_CHARS = limits.TOPIC_TITLE_CHARS  # Of a title the owner gives a topic (``set_topic_title``).
+
+
 def topic_title(state_dir: Path, topic_id: str) -> str:
-    """The topic's title, the one every card, the board and the butler name it by (C9): the first
-    line of the title the butler gave it (topic.json ``origin.title``, app/butler_topics.py), else the first line
+    """The topic's title, the one every card, the board and the butler name it by (C9): the name the owner gave it
+    (topic.json ``custom_title``, ``set_topic_title``: the page's 改名, the butler's topic_rename), else the first
+    line of the title the butler gave it (topic.json ``origin.title``, app/butler/butler_topics.py), else the first line
     that says something of its first user message (core/turn_words.py request_line: not a heading the Bridge put
     before the words), as ``shown_title`` writes it; "" without either. The caller cuts it to its own length. Kept
     until topic.json changes."""
     if not topic_id:
         return ""
     path = topic_file(state_dir, topic_id)
-    try:
-        stat = path.stat()
-    except OSError:
+    stamp = file_cache.stamp(path)  # The web page's threads: kept with the 本机实时通道 on (core/file_cache.py).
+    if stamp is None:
         return ""
-    key, stamp = (str(state_dir), topic_id), (stat.st_mtime_ns, stat.st_size)
+    key = (str(state_dir), topic_id)
     kept = _titles.get(key)
     if kept is not None and kept[0] == stamp:
         return kept[1]
     try:
-        origin = json.loads(path.read_text()).get("origin")
+        data = json.loads(file_cache.read_text(path))
+        origin, custom = data.get("origin"), data.get("custom_title")
     except (OSError, ValueError, AttributeError):
         return ""
-    title = origin.get("title") if isinstance(origin, dict) else None
+    title = custom if isinstance(custom, str) and custom.strip() else origin.get("title") if isinstance(origin, dict) else None
     title = title.strip().split("\n")[0] if isinstance(title, str) else ""
-    title = shown_title(title or request_line(_first_user_message(path.parent / "history.jsonl")))
+    title = shown_title(title or request_line(_first_user_message(path.parent / "history.jsonl"))
+                        or _fallback_topic_title(state_dir, topic_id))
     if title:
         _titles[key] = (stamp, title)  # A topic without one yet is read again: its first message may come.
     return title
 
 
+def _fallback_topic_title(state_dir: Path, topic_id: str) -> str:
+    """Fallback title when topic.json and history.jsonl have no user line: first job's title/user_text, else gist."""
+    for record in topic_job_records(state_dir, topic_id):
+        for candidate in (record.get("title"), record.get("user_text")):
+            line = request_line(candidate)
+            if line:
+                return line
+    gist = read_object(state_dir / "topics" / topic_id / "gist.json")
+    for field in ("essence", "goal"):
+        line = request_line(gist.get(field))
+        if line:
+            return line
+    return ""
+
+
 def _first_user_message(path: Path) -> str:
     """The text of the first user message the topic's history keeps (among its first 20 rows), '' without one."""
-    from contextlib import closing
+    lines = history_lines(path)
     try:
-        with closing(history_lines(path)) as lines:
-            for count, line in enumerate(lines):
-                if count >= 20:
-                    break
-                try:
-                    row = json.loads(line)
-                except ValueError:
-                    continue
-                if isinstance(row, dict) and row.get("role") == "user":
-                    return str(row.get("display_content") or row.get("content") or "")
+        for count, line in enumerate(lines):
+            if count >= 20:
+                break
+            try:
+                row = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(row, dict) and row.get("role") == "user":
+                return str(row.get("display_content") or row.get("content") or "")
     except OSError:
         return ""
+    finally:
+        lines.close()
     return ""
 
 
@@ -341,22 +537,32 @@ def _place(ctx, event, base: Path, legacy_harness_id, *, write: bool, make: bool
     topic_id = _key(chat_id, root_id or parent_id or message_id)
     # In a thread, with the butler on, only the quoted message's routes_to counts (the butler's
     #  card is in the owner's message's thread, so quoting it there is the topic it handed on to; the
-    # thread is not that topic's). The mode 纯话题 keeps a thread its root's.
+    # thread is not that topic's). With the butler off (COVEY_BUTLER=0) a thread stays its root's.
     quoted = _routes_to(base, chat_id, parent_id) if not thread_id or butler.enabled() else ""
     if quoted:
         # A reply quoting a message routed to a topic (``route_message``): its chain's root is the owner's
         # message, the butler's, so the quoted message decides, and only this message becomes the topic's
         # alias.
         topic_id, identifiers = quoted, [message_id]
+    found = bool(quoted)
     for identifier in [] if quoted else [*identifiers, parent_id]:
         if not identifier:
             continue
         alias = _alias_path(base, chat_id, identifier)
         if alias.exists():
-            topic_id = json.loads(alias.read_text())["topic_id"]
+            topic_id, found = json.loads(alias.read_text())["topic_id"], True
             break
+    above = root_id or parent_id
+    if (not found and not thread_id and above and above != message_id
+            and not (base / topic_id / "topic.json").exists()):
+        # A reply at the chat's top level quoting a message no topic knows (a group member's, an older one; T1056): the
+        # topic is this message's own, its cards under it where the @ was, not in the quoted message's thread. Only this
+        # message becomes its alias: a later reply to the quoted one is no turn of it. What it quotes still reaches the
+        # model (enrich_incoming_event reads parent_id from the event, not from the topic).
+        root_id = parent_id = ""
+        topic_id, identifiers = _key(chat_id, message_id), [message_id]
     if not thread_id and butler.is_butler_topic(topic_id, chat_id) and not butler.enabled():
-        # The mode 纯话题 (docs/butler.md 私聊模式): a top-level reply quoting one of the butler's
+        # The butler off (COVEY_BUTLER=0; its records stay): a top-level reply quoting one of the butler's
         # messages is a new message like any other, its own topic; the butler's messages stay its own.
         root_id = parent_id = ""
         topic_id, identifiers = _key(chat_id, message_id), [message_id]
@@ -393,15 +599,6 @@ def _place(ctx, event, base: Path, legacy_harness_id, *, write: bool, make: bool
     return _Place(topic_id, path, data, existing, False)
 
 
-# Synthetic message ids generated for automatic retries, web recovery actions and policy fallback retries.
-# None of them exist on Feishu, so top-level replies must never quote them.
-SYNTHETIC_MESSAGE_PREFIXES = ("auto-retry-", "recover-", "policy-retry-")
-
-
-def synthetic_message(message_id: Any) -> bool:
-    return isinstance(message_id, str) and message_id.startswith(SYNTHETIC_MESSAGE_PREFIXES)
-
-
 def context_for_topic(ctx: Any, event: dict[str, Any], sessions_dir: Any, *, legacy_harness_id: str | None = None,
                       default=None) -> Any:
     """``ctx`` in the topic of ``event``: found by its aliases, made when it is new. ``default()``, when given, is the
@@ -427,7 +624,7 @@ def context_for_topic(ctx: Any, event: dict[str, Any], sessions_dir: Any, *, leg
 
 def rootless_context(ctx: Any, data: dict, sessions_dir: Any) -> Any:
     """``ctx`` in the topic whose topic.json is ``data`` when it has no root message to address it by: a project's lead
-    (core/projects.py), the butler's (app/butler.py). No event finds such a topic by a message of it here: one with no
+    (core/projects.py), the butler's (app/butler/butler.py). No event finds such a topic by a message of it here: one with no
     message id gets the default workspace's context, of no topic (core/workspaces.py topic_context), whose history sits
     at the state directory's top and whose topic.json is not there (T1170: an answer's continuation of a lead's task,
     queued for its task runner, was refused with "模型配置无法确认。[Errno 2] … <state>/topic.json"). Its answer is a new
@@ -443,17 +640,14 @@ def _entered(ctx: Any, topic_id: str, path: Path, data: dict, message_id: str, s
     """``ctx`` in topic ``topic_id`` (its topic.json at ``path``, its contents ``data``), as the event of ``message_id``
     ('' for none) reaches it."""
     # A device value (``gpu1:/home/me/proj``) becomes the stand-in and the device's directory; one for a device that
-    # devices.json no longer lists still does (refused by name when a turn starts, app/runs.py).
+    # devices.json no longer lists still does (refused by name when a turn starts, app/turns/runs.py).
     binding = devices.bind_workdir(ctx, data["workdir"], strict=False)
     workdir = binding.workdir
     # The butler's topic has no root: each message is answered quoting it, at the chat's top level.
+    # Unwrap synthetic edit IDs to their real Feishu message ID, and clear non-om_ synthetic IDs so no
+    # reply call ever passes a synthetic key to Feishu.
     top_level = butler.traits(topic_id, data.get("chat_id")).top_level
-    reply_to = message_id if top_level else str(data.get("root_id") or "")
-    if (projects.own_message(reply_to) or web_sync.is_web_message(reply_to)
-            or collab.own_message(reply_to) or synthetic_message(reply_to)):
-        # A project's lead woken or handed the butler's words, words typed on the web page, a turn of 协作: Feishu has no
-        # such message, so the answer is a new top-level message.
-        reply_to = ""
+    reply_to = normalize_reply_target(message_id if top_level else data.get("root_id"))
     return dataclasses.replace(
         ctx, topic_id=topic_id, reply_to_message_id=reply_to,
         workspace_name=data["workspace_name"], workdir=workdir,
@@ -504,9 +698,9 @@ def move_topic_message(state_dir: Path, topic_id: str, chat_id: str, message_id:
 
 def route_message(state_dir: Path, chat_id: str, message_id: str, topic_id: str, *, holder: str = "") -> None:
     """A top-level reply quoting the message ``message_id`` goes to ``topic_id`` (``context_for_topic``,
-    app/butler.py app_for), while the message stays whose it was: a reply the Bridge sends to it stays where that
+    app/butler/butler.py app_for), while the message stays whose it was: a reply the Bridge sends to it stays where that
     topic's replies go (feishu/message_request.py reply_in_thread). For the butler's card that handed work to one
-    话题区 alone, and a relay quoting it (app/butler_relay.py: 引用直达)."""
+    话题区 alone, and a relay quoting it (app/butler/butler_relay.py: 引用直达)."""
     if not topic_id or not chat_id or not message_id:
         return
     path = _alias_path(state_dir / "topics", chat_id, message_id)
@@ -532,11 +726,8 @@ def message_topic(state_dir: Path, chat_id: str, message_id: str) -> str:
     """The topic a message (or a card the bridge sent) belongs to, or ''."""
     if not chat_id or not message_id:
         return ""
-    try:
-        return str(json.loads(_alias_path(state_dir / "topics", chat_id, message_id).read_text())
-                   .get("topic_id") or "")
-    except (OSError, ValueError, AttributeError):
-        return ""
+    alias = file_cache.read_object_cached(_alias_path(state_dir / "topics", chat_id, message_id), copy_result=False)
+    return str(alias.get("topic_id") or "")
 
 
 def has_topic_message(state_dir: Path, chat_id: str, message_id: str) -> bool:
@@ -549,7 +740,7 @@ def label_title(state_dir, topic_id, unknown=""):
     if not topic_id:
         return "", unknown
     if projects.enabled():  # A project's lead is the board's cell of the project (core/projects.py cells): its name.
-        record = projects.lead_record(state_dir, topic_id)
+        record = projects.lead_record(state_dir, topic_id, readonly=True)
         if record:
             return "专项", " ".join(str(record.get("name") or "").split()) or unknown
     number = _numbers.get((str(Path(state_dir)), topic_id))  # Kept by topic_number: a number never changes.
@@ -559,9 +750,35 @@ def label_title(state_dir, topic_id, unknown=""):
 
 
 def claim_area_root(state_dir, chat_id: str, message_id: str) -> str:
-    """The owner's message ``message_id`` made the root of a 话题区 (app/butler_topics.py topic_start, app/forks.py
+    """The owner's message ``message_id`` made the root of a 话题区 (app/butler/butler_topics.py topic_start, app/butler/forks.py
     a fork the butler opens): the butler's message until now, from now on the topic's whose key it makes
     (its first context makes the topic, replies to it go in its thread). That topic's id."""
     topic_id = topic_key(chat_id, message_id)
     move_topic_message(Path(state_dir), topic_id, chat_id, message_id)
     return topic_id
+
+
+def topic_lane(state_dir, topic_id) -> str:
+    """The persisted ``lane`` field (``'main'`` / ``'side'``) in ``topic_id``'s topic.json, or ``''`` when unset."""
+    from covey.core import lanes
+    data = load_topic(state_dir, topic_id)
+    return lanes.normalize(data.get("lane")) if isinstance(data, dict) else ""
+
+
+def set_topic_lane(state_dir, topic_id, lane) -> bool:
+    """Persist ``lane`` (``'main'`` / ``'side'``) into ``topic_id``'s topic.json; returns whether it changed.
+    Returns False when topic.json does not exist."""
+    from covey.core import lanes
+    wanted = lanes.normalize(lane)
+    if not wanted:
+        raise ValueError(f"invalid topic lane {lane!r}: expected 'main' or 'side'")
+    path = topic_file(Path(state_dir), topic_id)
+    if not path.exists():
+        return False
+    with LOCK, _LOCK:
+        data = read_json(path)
+        if lanes.normalize(data.get("lane")) == wanted:
+            return False
+        data["lane"] = wanted
+        write_private_text(path, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return True

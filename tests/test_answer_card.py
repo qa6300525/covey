@@ -35,6 +35,15 @@ class AnswerCardTests(unittest.TestCase):
         self.assertEqual(optimize_markdown(text), "#### 结论\n\n##### 细节\n正文")
         self.assertEqual(optimize_markdown(text, step_headings=False), text)
 
+    def test_a_link_to_a_local_file_is_no_link_on_the_card_nor_in_a_markdown_message(self):
+        # T1046: [报告](file:///…) went blue on 61.9% of a colleague's answer and relay cards; a click opened nothing.
+        reply = "写好了 [报告](file:///absolute/out/report.md)，代码在 [x.py](/absolute/x.py:3)。"
+        body = json.dumps(answer_card(reply, "✅ T1 · 好了"), ensure_ascii=False)
+        self.assertNotIn("](", body)
+        # The file named in code, a word joiner before its dot so Feishu does not link it to http://report.md either.
+        self.assertIn("报告（`report\u2060.md`）", body)
+        self.assertEqual(optimize_markdown(reply), "写好了 报告（`report\u2060.md`），代码在 `x\u2060.py`。")
+
     def test_an_answer_too_big_for_one_card_message_has_none(self):
         fits = "字" * ((ANSWER_CARD_BYTES - 400) // 3)
         self.assertIsNotNone(answer_card(fits, "✅ T1 · 字"))
@@ -48,43 +57,50 @@ class AnswerCardTests(unittest.TestCase):
         self.assertIn("`notes/runs/a/`", answer_card(text, "✅ T1 · x")["body"]["elements"][0]["content"])
         long_cmd = "```bash\npython3 -B scripts/deploy_bridge.py --workdir /data/workspace --commit abcdef12\n```"
         self.assertEqual(inline_one_line_code(long_cmd), long_cmd)
-        long_path = "```\n/Users/bytedance/Documents/ChatGPT/covey/reports/Covey-上游主分支优化对照与吸收评估.md\n```"
-        self.assertEqual(
-            inline_one_line_code(long_path),
-            "`/Users/bytedance/Documents/ChatGPT/covey/reports/Covey-上游主分支优化对照与吸收评估.md`",
-        )
 
-    def test_card_spacing_preserves_image_syntax_in_examples_and_links(self):
-        samples = (
-            ("Example: `![plot](/absolute/plot.png)`", "Example: `![plot](/absolute/plot.png)`"),
-            ("```markdown\n![plot](/absolute/plot.png)\n```", "`![plot](/absolute/plot.png)`"),
-            ("![plot](https://example.invalid/plot.png)", "![plot](https://example.invalid/plot.png)"),
-        )
-        for source, expected in samples:
-            with self.subTest(source=source):
-                built = answer_card(source, "Image example")
-                self.assertEqual(built["body"]["elements"][0]["content"], expected)
-
-    def test_reply_body_tidies_spacing_while_preserving_full_copyable_paths_and_commits(self):
+    def test_reply_body_compacts_long_paths_hashes_and_tidies_spacing(self):
         from covey.cards.review import reply_body, tidy_card_markdown
 
-        sha = "d7b8355352062ae8df3b66f042a5facd7d97d325"
-        path = "/data/workspace/misc/runs/20261204-demo-9532bac7/r1-ff-precheck/report.md"
-        raw = (f"已快进到 {sha}，预检通过。\n"
+        raw = ("已快进到 d7b8355352062ae8df3b66f042a5facd7d97d325，预检通过。\n"
                "- 第一条要点。\n"
                "### 细节\n"
                "表头前\n"
                "| a | b |\n| - | - |\n| 1 | 2 |\n"
-               f"输出在 `{path}`。\n"
-               f"```\n{sha}\n{path}\n```")
+               "输出在 `/data/workspace/misc/runs/20261204-demo-9532bac7/r1-ff-precheck/`。\n"
+               "```\nd7b8355352062ae8df3b66f042a5facd7d97d325\n/data/workspace/misc/runs/20261204-demo-9532bac7/r1-ff-precheck/\n```")
         out = reply_body(raw)
-        # Spacing tidied and minor headings bolded, WITHOUT lossy shortening of full paths or 40-char commit SHAs.
-        self.assertIn(f"已快进到 {sha}，预检通过。\n\n- 第一条要点。", out)
+        self.assertIn("已快进到 d7b83553，预检通过。\n\n- 第一条要点。", out)
         self.assertIn("- 第一条要点。\n\n### **细节**", out)
         self.assertIn("表头前\n\n| a | b |", out)
-        self.assertIn(f"`{path}`", out)
-        self.assertNotIn("…/", out)
+        self.assertIn("`…/20261204-demo-9532bac7/r1-ff-precheck/`", out)
+        self.assertIn("```\nd7b8355352062ae8df3b66f042a5facd7d97d325\n", out)
         self.assertEqual(tidy_card_markdown("下面两点：\n- 一\n- 二\n\n\n\n结尾"), "下面两点：\n- 一\n- 二\n\n结尾")
+        # List followed by a column-0 Chinese numbered section or prose must get a blank line,
+        # otherwise CommonMark/Feishu treats it as a lazy continuation glued to the previous bullet.
+        glued = (
+            "总结论。\n"
+            "一、为什么卡住\n"
+            "- 触发源：命中 426。\n"
+            "  - 二级细节。\n"
+            "二、后续如何避免\n"
+            "- 防线一：已合入。\n"
+            "补充一句总结。"
+        )
+        self.assertEqual(
+            tidy_card_markdown(glued),
+            "总结论。\n\n"
+            "一、为什么卡住\n\n"
+            "- 触发源：命中 426。\n"
+            "  - 二级细节。\n\n"
+            "二、后续如何避免\n\n"
+            "- 防线一：已合入。\n\n"
+            "补充一句总结。",
+        )
+        # Indented continuation lines and closing details tags stay attached to the list block.
+        self.assertEqual(
+            tidy_card_markdown("<details><summary>明细</summary>\n- 第一条\n  续行说明\n</details>"),
+            "<details><summary>明细</summary>\n- 第一条\n  续行说明\n</details>",
+        )
 
     def test_the_task_card_s_preview_is_the_outcome_and_time_the_answer_card_s_the_lead(self):
         # Both read "✅ T325 · 1102 回流" under the topic in the chat (2026-11-02 review).
@@ -160,6 +176,53 @@ class CardFirstSendTests(unittest.TestCase):
         self.assertTrue(calls)
         self.assertTrue(all("--msg-type" in argv for argv in calls))
         self.assertEqual(last_failure().category, "network")
+
+    def test_feishu_2200_internal_error_retries_same_card_uuid_and_never_falls_back_to_markdown(self):
+        from covey.feishu.delivery import refused_outright
+
+        err_2200 = subprocess.CompletedProcess(
+            [], 1, "",
+            '{"ok":false,"error":{"type":"api","code":2200,'
+            '"message":"Something went wrong. Please contact technical support"}}',
+        )
+        # Case 1: 2200 on attempt 1, then Feishu returns the original card message_id on idempotent retry.
+        replies = [err_2200, subprocess.CompletedProcess([], 0, '{"data":{"message_id":"om_card_2200"}}', "")]
+        calls, card_ids = [], []
+
+        def run_recover(argv, **kwargs):
+            calls.append(argv)
+            if "--msg-type" in argv:
+                return replies.pop(0)
+            return subprocess.CompletedProcess(argv, 0, '{"data":{"message_id":"om_md_dup"}}', "")
+
+        with mock.patch("covey.feishu.delivery.subprocess.run", side_effect=run_recover), \
+                mock.patch("covey.feishu.transport.time.sleep"):
+            sent = send_message_with_fallback(
+                profile=None, chat_id="oc", text="正文", idempotency_key="unit-2200-recover", card=CARD,
+                message_format="markdown", chunk_limit=4000, fallback_chunk_limit=1500, log=lambda _: None,
+                fallback_key_prefix="unit", reply_to_message_id="om_root", on_card=card_ids.append)
+        self.assertTrue(sent)
+        self.assertEqual(card_ids, ["om_card_2200"])
+        self.assertEqual(len(calls), 2)
+        self.assertTrue(all("--msg-type" in argv for argv in calls))
+        self.assertEqual(
+            {self.flag(argv, "--idempotency-key") for argv in calls},
+            {safe_idempotency_key("unit-2200-recover-card")},
+        )
+
+        # Case 2: 2200 across all 3 attempts stays ambiguous and never falls back to Markdown.
+        sent, calls = self.send(err_2200)
+        self.assertFalse(sent)
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(all("--msg-type" in argv for argv in calls))
+        failure = last_failure()
+        self.assertEqual((failure.category, failure.code, failure.retryable, failure.ambiguous),
+                         ("network", "2200", True, True))
+        self.assertFalse(refused_outright(failure))
+        self.assertFalse(refused_outright(transport.Failure("api_rejected", code="2200")))
+        card_receipt = transport._receipt_path(safe_idempotency_key("unit-verified-result-k-card"))
+        self.assertIn("uncertain_since", json.loads(card_receipt.read_text()))
+        self.assertFalse(transport._receipt_path("unit-verified-result-k").exists())
 
     def test_an_answer_markdown_was_tried_for_before_cards_stays_markdown(self):
         # A release before answer cards sent this text as Markdown, and that send may have landed.

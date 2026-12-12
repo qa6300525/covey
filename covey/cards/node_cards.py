@@ -1,13 +1,14 @@
-"""The cards of nodes (节点, core/nodes.py): an alert (⚠️ testbox 内存紧张, what was seen, since when, who used the most
+"""The cards of nodes (节点, core/nodes.py): an alert (testbox 内存紧张, what was seen, since when, who used the most
 memory; for a disk who wrote the most, how fast it grew and its biggest places) and the same card redrawn in place
-once it clears (✅ … 已恢复 · 持续 25 分钟); ``alert_text`` is the Markdown sent when Feishu refuses the card. Times are the machine's local time, as on every card.
+once it clears (… 已恢复 · 持续 25 分钟); ``alert_text`` is the Markdown sent when Feishu refuses the card. Times are the machine's local time, as on every card.
 
-``machine_lines`` says one node's state in a line or two, for the 设备 tab (app/node_panel.py) and the butler.
+``machine_lines`` says one node's state in a line or two, for the web page's 设备 (app/web/web_panels.py node_facts) and the butler.
 """
 from __future__ import annotations
 
 import time
 
+from covey.cards import ui
 from covey.cards.elements import md, note, panel_header, styled_panel
 from covey.core.text import safe_text
 
@@ -20,7 +21,7 @@ def clock(seconds, *, dated=False):
 
 
 def since(seconds):
-    """When an alert began, dated when not today: one that waited out the night (app/node_alerts.py hold) began
+    """When an alert began, dated when not today: one that waited out the night (app/nodes/node_alerts.py hold) began
     yesterday."""
     return clock(seconds, dated=time.localtime(seconds)[:3] != time.localtime()[:3])
 
@@ -158,32 +159,47 @@ def sections(event, tasks):
 
 
 def alert_card(event, name, tasks):
-    head = panel_header("robot_outlined", f"⚠️ {title_of(event, name)}", color="red")
+    head = panel_header("robot_outlined", title_of(event, name), color="red")
     elements = [md(safe_text(what(event), 300)), note(f"从 {since(event.get('at') or time.time())} 起")]
     for title, lines, grey in sections(event, tasks):
         elements.append(md("\n".join([title] + [f"- {line}" for line in lines])))
         if grey:
             elements.append(note(grey))
-    return styled_panel(head, elements, f"⚠️ {title_of(event, name)}")
+    return styled_panel(head, elements, title_of(event, name))
 
 
 def cleared_card(event, name, tasks, cleared_at):
     since = event.get("at") or cleared_at
-    head = panel_header("robot_outlined", f"✅ {title_of(event, name)} · 已恢复", color="green")
-    elements = [md(f"✅ 已恢复 · 持续 {lasted(cleared_at - since)}（{clock(since)}–{clock(cleared_at)}）"),
+    head = panel_header("robot_outlined", f"{title_of(event, name)} · 已恢复", color="green")
+    elements = [md(f"{ui.state_word('result')} 已恢复 · 持续 {lasted(cleared_at - since)}（{clock(since)}–{clock(cleared_at)}）"),
                 note(safe_text(what(event), 300))]
-    return styled_panel(head, elements, f"✅ {title_of(event, name)} · 已恢复")
+    return styled_panel(head, elements, f"{title_of(event, name)} · 已恢复")
 
 
 def alert_text(event, name, tasks):
-    lines = [f"⚠️ **{title_of(event, name)}**", safe_text(what(event), 300), f"从 {since(event.get('at') or time.time())} 起"]
+    lines = [f"**{title_of(event, name)}**", safe_text(what(event), 300), f"从 {since(event.get('at') or time.time())} 起"]
     for title, rows, grey in sections(event, tasks):
         lines += [title] + [f"- {row}" for row in rows] + ([grey] if grey else [])
     return "\n".join(lines)
 
 
+# A machine line's leading marker (``machine_lines``, also read by app/web/web_panels.py node_row) and the state whose dot
+# the card draws in its place (docs/ui.md 3): healthy 有结果's green, tight 可能卡住's orange, lost 停住了's red, never seen grey.
+MACHINE_DOTS = {"🟢": "result", "🟠": "stuck", "🔴": "stopped", "⚪": "idle"}
+
+
+def dotted(line):
+    """``line`` (``machine_lines``) with its leading emoji as the colored dot of its state (cards/ui.py dot), for a card."""
+    text = str(line).replace(" \u26a0", "（偏满）")
+    mark, _, rest = text.partition(" ")
+    return f"{ui.dot(MACHINE_DOTS[mark])} {rest}" if mark in MACHINE_DOTS else text
+
+
 def percent(value):
-    return f"{value:.0f}%" if isinstance(value, (int, float)) else "?"
+    """12%; under half a percent but not 0 is <1% (a container using 0.6 GiB of 230 GiB is not at 0%)."""
+    if not isinstance(value, (int, float)):
+        return "?"
+    return "<1%" if 0 < value < 0.5 else f"{value:.0f}%"
 
 
 def machine_lines(name, link, latest, *, online, now=None):
@@ -202,7 +218,7 @@ def machine_lines(name, link, latest, *, online, now=None):
     parts = [f"{'🟠' if tight else '🟢'} {safe_text(name, 40)}", f"CPU {percent(cpu.get('pct'))}",
              f"内存 {percent(mem.get('pct'))}"]
     if fullest:
-        parts.append(f"盘 {percent(fullest['pct'])}" + (" ⚠" if fullest["pct"] >= 85 else ""))
+        parts.append(f"盘 {percent(fullest['pct'])}" + ("（偏满）" if fullest["pct"] >= 85 else ""))
     gpus = latest.get("gpu") or []
     if gpus:
         busy = sum(1 for g in gpus if (g.get("util") or 0) >= 50)

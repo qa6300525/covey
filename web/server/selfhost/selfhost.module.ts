@@ -4,7 +4,7 @@ import { APP_FILTER } from '@nestjs/core';
 import { GlobalExceptionFilter } from '../common/filters/exception.filter';
 import { WorkbenchModule } from '../modules/workbench/workbench.module';
 import { SelfhostAuthModule } from './auth.module';
-import { SelfhostDataModule } from './data.module';
+import { SelfhostDataModule, type SelfhostRuntimePaths } from './data.module';
 import type { SelfhostDb } from './db';
 import { SelfhostViewModule } from './view.module';
 
@@ -12,10 +12,10 @@ import { SelfhostViewModule } from './view.module';
 @Module({})
 export class SelfhostAppModule {}
 
-export function selfhostAppModule(db: SelfhostDb, staticDir: string): DynamicModule {
+export function selfhostAppModule(db: SelfhostDb, staticDir: string, runtimePaths: SelfhostRuntimePaths): DynamicModule {
   return {
     module: SelfhostAppModule,
-    imports: [SelfhostDataModule.forRoot(db, staticDir), SelfhostAuthModule, WorkbenchModule, SelfhostViewModule],
+    imports: [SelfhostDataModule.forRoot(db, staticDir, runtimePaths), SelfhostAuthModule, WorkbenchModule, SelfhostViewModule],
     providers: [{ provide: APP_FILTER, useClass: GlobalExceptionFilter }],
   };
 }

@@ -1,4 +1,4 @@
-"""别人私聊时回一句 (app/strangers.py): a person who is not the owner writing to the bot in private gets one plain
+"""别人私聊时回一句 (app/panels/strangers.py): a person who is not the owner writing to the bot in private gets one plain
 line a day saying whose assistant this is, with the deployment's install link when it has one. Who that is is
 app/access.py's ``stranger`` alone, and the line starts nothing; before T604 the message was only logged."""
 from __future__ import annotations
@@ -11,7 +11,7 @@ from unittest import mock
 
 from support.world import UnifiedCase
 from test_group_chat import MEMBER, OTHER, GroupFixture, group_event
-from covey.app import strangers
+from covey.app.panels import strangers
 from covey.core import extensions
 
 URL = 'https://example.com/covey/install'
@@ -74,7 +74,7 @@ class StrangerTest(GroupFixture, UnifiedCase):
         with mock.patch.dict(os.environ, {strangers.INVITE_ENV: 'not a link'}), \
                 mock.patch.object(extensions, 'setting', side_effect=lambda name, default='': default):
             self.send(direct('m1'))
-        self.assertEqual(self.told(), [('dm-member', '这是主人的个人助手，只处理主人的消息。')])
+        self.assertEqual(self.told(), [('dm-member', '这是一个个人助手，只处理它的使用者本人的消息。')])
 
     def test_the_link_is_the_variables_else_an_extensions_setting(self):
         self.assertIn(strangers.INVITE_SETTING, extensions.SETTING_NAMES)
@@ -85,7 +85,7 @@ class StrangerTest(GroupFixture, UnifiedCase):
                 self.assertEqual(strangers.invite_url(), 'https://ext.example.com/invite')
 
     def test_with_the_switch_off_the_message_is_only_logged_as_before(self):
-        with mock.patch.dict(os.environ, {strangers.SWITCH: '0'}):
+        with mock.patch.object(strangers, 'enabled', return_value=False):
             self.send(direct('m1'))
         self.app.messenger.send_text.assert_not_called()
         self.assertFalse((self.ctx.state_dir / strangers.FOLDER).exists())

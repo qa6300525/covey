@@ -25,10 +25,10 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # support, also when run as tests.test_card_golden
 
-from support.cards import TOPIC, redaction_facts, sample_job, status_block, stream_runtime  # noqa: E402
+from support.cards import TOPIC, form_structure_problems, sample_job, status_block, stream_runtime  # noqa: E402
 
 GOLDEN = Path(__file__).resolve().parent / "golden" / "cards.json"
-PACKED = GOLDEN.with_name("cards.json.xz")  # The public export packs the golden file (scripts/export_core.py).
+PACKED = GOLDEN.with_name("cards.json.xz")  # The golden file packed (xz), read when cards.json is not there.
 FROZEN = 1793790000.0  # 2026-11-04 19:00 at UTC+8
 ZONE = "CST-8"  # POSIX form: no tz database needed
 WORK = Path("/absolute/work")
@@ -52,7 +52,7 @@ CHOICES = {
                           "display_name": "GPT-6-Astra", "label": "Codex · GPT-6-Astra",
                           "levels": ["low", "high", "xhigh", "max"]},
     "claude:opus": {"harness": "claude", "title": "Claude", "provider": "anthropic", "provider_title": "Claude 自带",
-                    "display_name": "Opus 5.5", "redaction": True, "label": "Claude · Opus 5.5",
+                    "display_name": "Opus 5.5", "label": "Claude · Opus 5.5",
                     "levels": ["high", "xhigh", "max"]},
     "maso:preset": {"harness": "maso", "title": "MASO", "provider": "maso", "provider_title": "MASO",
                     "display_name": "Preset", "label": "MASO · Preset", "levels": ["high"],
@@ -107,8 +107,6 @@ def task_cards():
         "figure_cells": figure_cells(snapshot, 100),
         "usage_lines": usage_lines(snapshot),
         "task_details": task_details_panel(sample_job(), snapshot),
-        "task_details_redacting": task_details_panel(sample_job(), {**snapshot, "redaction": {
-            "terms": 1, "hits": 2, "requests": 3}}),
         # A running turn's progress (core/progress.py, cards/streaming.py progress_lines): 阶段, 步骤, 最近动静 at a time
         # of day and the estimate with when it was made; and one that may be stuck.
         "task_details_progress": task_details_panel(sample_job(turn_progress={
@@ -230,8 +228,7 @@ def trace_panels():
                                         name=("bash", "read", "edit", "web_search")[i % 4], detail=f"/absolute/work/f{i}.py"))
                           for i in range(2, 9)],
                         ("tool", tool(9, "running")), usage,
-                        ("first_token", {"ttft_seconds": 1.25, "ttft_source": "stream"}),
-                        ("redaction", {"terms": 3, "hits": 5, "requests": 2}))),
+                        ("first_token", {"ttft_seconds": 1.25, "ttft_source": "stream"}))),
         ("finished", finish()),
     ])
     shots("stopped", task_trace(), [
@@ -318,17 +315,25 @@ def launch_cards():
     from covey.cards.launch_receipt import build_preparing_card, build_receipt_card
 
     def form(model, **kwargs):
-        values = dict(model=model, choices=CHOICES, effort="xhigh", workspace="project",
-                      names=["project", "notes"], run_mode="worktree", topic_tag="T70")
+        # The home start: no workspace, run mode or 其他目录… (what names a workspace is an older card's, ``legacy``).
+        values = dict(model=model, choices=CHOICES, effort="xhigh", topic_tag="T70")
         return launch_form_card("a" * 24, **{**values, **kwargs})
+
+    def legacy(model, **kwargs):
+        return form(model, **{"workspace": "project", "names": ["project", "notes"], "run_mode": "worktree", **kwargs})
 
     return {
         "codex": form("codex:gpt-6-astra"),
         "codex_effort_open": form("codex:gpt-6-astra", expanded=True, page="effort"),
-        "codex_notice": form("codex:gpt-6-astra", notice="⚠️ 提示", run_mode="original"),
-        "claude_redacting": form("claude:opus", redaction="on"),
-        # 脱敏 on and a model that cannot (T647 P0-8): said above the buttons, 不脱敏开始 confirmed in the client.
-        "codex_unredacted": form("codex:gpt-6-astra", redaction="on"),
+        "codex_notice": form("codex:gpt-6-astra", notice="⚠️ 提示"),
+        # COVEY_DEVICES=1 with devices (core/devices.py): one 执行设备 row, 本机 first; with a device chosen the summary says so.
+        "codex_device": form("codex:gpt-6-astra", device_options=[("gpu1", "测试机 gpu1"), ("gpu2", "gpu2")]),
+        "codex_device_chosen": form("codex:gpt-6-astra", expanded=True, page="device", device="gpu1",
+                                    device_options=[("gpu1", "测试机 gpu1"), ("gpu2", "gpu2")]),
+        # A card that names a workspace: a butler's worktree launch, a card sent before the home start.
+        "codex_legacy": legacy("codex:gpt-6-astra"),
+        "codex_legacy_notice": legacy("codex:gpt-6-astra", notice="⚠️ 提示", run_mode="original"),
+        "claude": form("claude:opus"),
         "maso_expanded": form("maso:preset", expanded=True, work_mode="adaptive"),
         "receipt": build_receipt_card({"model_label": "Codex · GPT-6-Astra", "effort": "xhigh",
                                        "workdir": str(WORK), "topic": "T70", "run_mode": "worktree",
@@ -338,6 +343,29 @@ def launch_cards():
     }
 
 
+def sample_question():
+    """One question whose options carry samples as the Bridge keeps them (core/ui_samples.py sample): two button rows,
+    and a third too large to draw."""
+    from covey.core import ui_samples
+
+    def row(*buttons):
+        return {"tag": "column_set", "flex_mode": "none", "horizontal_spacing": "8px", "columns": [
+            {"tag": "column", "width": "weighted", "weight": 1, "elements": [button]} for button in buttons]}
+
+    def button(label, kind, look="default"):
+        return {"tag": "button", "text": {"tag": "plain_text", "content": label}, "type": look, "width": "fill",
+                "name": kind, "behaviors": [{"type": "callback", "value": {"kind": kind, "token": TOKEN}}]}
+    same = ui_samples.sample({"schema": "2.0", "body": {"elements": [
+        row(button("提交回答", "bridge_question", "primary_filled"), button("不处理", "bridge_question_set_aside"))]}}, 0)
+    text = ui_samples.sample([button("提交回答", "bridge_question", "primary_filled"),
+                              {**button("不处理", "bridge_question_set_aside", "text"), "width": "default"}], 1)
+    large = ui_samples.sample([{"tag": "markdown", "content": f"第 {n} 行"} for n in range(ui_samples.SAMPLE_NODES + 1)], 2)
+    return [{"id": "look", "header": "按钮", "question": "不处理按钮用哪一版？", "multiple": False, "options": [
+        {"label": "A 一样宽（推荐）", "description": "和提交回答并排、一样宽的边框按钮", "sample": same},
+        {"label": "B 文字按钮", "description": "提交回答下面一个文字按钮", "sample": text},
+        {"label": "C 很长的一版", "sample": large}]}]
+
+
 def question_cards():
     from covey.cards.question_cards import (TOP_COPY, answer_notice_card, folded_refusal, mirror_card,
                                                      question_card, question_element, question_feedback_card)
@@ -345,9 +373,11 @@ def question_cards():
     cards = {f"card_{status}": question_card(question_record(status, continuation_job_id=432), "T70")
              for status in ("pending", "answered", "cancelled", "superseded", "expired", "submitting", "uncertain")}
     cards["card_answered_running"] = question_card(question_record("answered", delivery_state="running"))
-    # In its topic's thread (app/question_display.py standalone_card): the topic's row on top, as every card of a topic
+    # In its topic's thread (app/questions/question_display.py standalone_card): the topic's row on top, as every card of a topic
     # has it (the owner, 2026-11-22), the first question right under it (T666); answered, the row's tag says so.
     cards["card_in_thread"] = question_card(question_record(), "T70", "改看板的 Pin 目标")
+    # A card 对账 sent again (F-B14): its 补发 line under the row.
+    cards["card_resent"] = question_card(question_record(resent=2), "T70", "改看板的 Pin 目标")
     cards["card_in_thread_answered"] = question_card(question_record("answered", continuation_job_id=432), "T70",
                                                      "改看板的 Pin 目标")
     # 还有 N 件等你 under a card the owner settled (``others_waiting``, never saved): with 去看板, and without it.
@@ -360,12 +390,45 @@ def question_cards():
     cards["card_multi_select"] = question_card(question_record(
         questions=[{"id": "q", "header": "选择", "question": "选哪个？", "multiSelect": True,
                     "options": [{"label": "甲（推荐）"}, {"label": "乙"}]}], answers={}))
+    # 夜间自动推进 (core/night_auto_advance.py): a card the asking turn allowed to go on, stamped in the quiet hours, says when in one
+    # grey line, on its own card and on the task card; answered by itself, it says so where an answer would say 已回答.
+    night = {"id": "fmt", "header": "格式", "question": "导出用哪种格式？", "night_auto": True,
+             "options": [{"label": "CSV（推荐）", "description": "表格软件直接打开"}, {"label": "JSON", "description": "给程序读"}]}
+    plan = {"auto_advance": {"at": FROZEN + 8 * 3600 + 600, "wait": 600, "until": FROZEN + 14 * 3600}}
+    cards["card_night_auto_pending"] = question_card(question_record(questions=[night], answers={}, **plan), "T70", "导出报表")
+    cards["element_night_auto_on_task_card"] = question_element(question_record(questions=[night], answers={}, **plan),
+                                                                "tag", headed=True)
+    cards["card_night_auto_answered"] = question_card(question_record(
+        "answered", questions=[night], answers={"fmt": {"answers": ["CSV（推荐）"]}}, response_kind="night_auto",
+        answer_by={"party": "bridge", "channel": "auto"}, continuation_job_id=432, **plan), "T70", "导出报表")
+    # 忙碌托管 (the same, by day): its grey line says the mode and when it is over; answered, the title says 忙碌托管已自动推进.
+    busy = {"auto_advance": {"at": FROZEN + 8 * 3600 + 300, "wait": 300, "until": FROZEN + 10 * 3600, "mode": "busy"}}
+    cards["card_busy_auto_pending"] = question_card(question_record(questions=[night], answers={}, **busy), "T70", "导出报表")
+    cards["card_busy_auto_answered"] = question_card(question_record(
+        "answered", questions=[night], answers={"fmt": {"answers": ["CSV（推荐）"]}}, response_kind="night_auto",
+        answer_by={"party": "bridge", "channel": "auto"}, continuation_job_id=432, **busy), "T70", "导出报表")
     cards["element_on_task_card"] = question_element(question_record(), "tag", headed=True)
-    # On a task card as the Bridge puts it there (app/cards.py set_task_element): no row above it, its first line says it.
+    # On a task card as the Bridge puts it there (app/clicks/cards.py set_task_element): no row above it, its first line says it.
     cards["element_on_task_card_plain"] = question_element(question_record(answers={}))
     # One short question without a header in its thread: in bold where the band that said it was, never left out (T666).
     cards["card_in_thread_one"] = question_card(question_record(questions=[{"id": "go", "question": "现在部署吗？"}],
                                                                 answers={}), "T70", "改看板的 Pin 目标")
+    # The same short question asked before (app/questions/question_dedup.py, T870 Wave 3.5): its grey line 上次你答过 under the bold
+    # words, then the third same-class question the card adds (``extra_questions``); the record's questions untouched.
+    cards["card_in_thread_one_dedup"] = question_card(question_record(
+        questions=[{"id": "go", "question": "现在合进主干吗？", "options": [{"label": "合进去"}, {"label": "先不合"}]}],
+        answers={}, dedup={"go": {"ref": "decision:a1b2c3d4e5f6:d1", "code": "D7K2Q", "answer": "合进去",
+                                  "question": "这次的改动现在合进主干吗？", "line": "上次你答过：合进去（T12 · 11-26）"}},
+        extra_questions=[{"id": "__memory_class", "header": "以后", "question": "以后这类（合进主干）还要问你吗？",
+                          "options": [{"label": "还要问", "description": "照常问；30 天内不再问这一句"},
+                                      {"label": "以后按这次的做", "description": "记成一条规矩：以后同类的题按这次的回答直接做"}],
+                          "class": {"key": "a1b2c3d4e5f6:merge:c29f6324", "category": "merge"}}]), "T70", "改看板的 Pin 目标")
+    # Only the grey line (no third of its class): the one short question in bold, the grey line its own line under it.
+    cards["card_in_thread_one_seen"] = question_card(question_record(
+        questions=[{"id": "go", "question": "现在合进主干吗？", "options": [{"label": "合进去"}, {"label": "先不合"}]}],
+        answers={}, dedup={"go": {"ref": "decision:a1b2c3d4e5f6:d1", "code": "D7K2Q", "answer": "合进去",
+                                  "question": "这次的改动现在合进主干吗？", "line": "上次你答过：合进去（T12 · 11-26）"}}),
+        "T70", "改看板的 Pin 目标")
     # A question its turn did not wait for, the turn over: that grey line over it, the only line above the question.
     cards["card_in_thread_not_waiting"] = question_card(question_record(
         blocking=False, task_finished=True, answers={},
@@ -375,7 +438,7 @@ def question_cards():
         {"id": "port", "header": "端口", "question": "新服务用哪个端口？", "context": "看板要从外网打开，8080 已被网关占用",
          "options": [{"label": "8443（推荐）", "description": "不用改网关"}, {"label": "9090"}]},
         {"id": "note", "header": "补充", "question": "还有别的要求吗？"}], answers={}), "T70")
-    # A question the project's lead handed back (app/triage.py escalate): its why; with background and a recommendation (T604 #14).
+    # A question the project's lead handed back (app/project/triage.py escalate): its why; with background and a recommendation (T604 #14).
     cards["card_escalated"] = question_card(question_record(answers={}, triage={
         "state": "escalated", "why": "记忆里没有这个版本的依据", "by": "lead"}), "T70")
     cards["card_escalated_recommend"] = question_card(question_record(answers={}, triage={
@@ -389,14 +452,22 @@ def question_cards():
     # A record with a 先问一句 from before T631, which took it off the card: an open form like any, the old field unread.
     cards["card_asked_first"] = question_card(question_record(answers={}, asked_first={
         "at": FROZEN - 30, "text": "表格和列表在手机上哪个好看？", "event": "e"}), "T70")
-    # 提交回答 refused (app/interaction.py refuse_on_card): the card redrawn with the refusal under it and what the click
+    # 提交回答 refused (app/clicks/interaction.py refuse_on_card): the card redrawn with the refusal under it and what the click
     # sent kept in its fields (cards/question_cards.py DRAFT); the dropdown's choice, the answer box and 补充说明.
     cards["card_refused_draft"] = question_card(question_record(answers={}, refusal="回答还没提交：还有 1 题没回答：…", draft={
         "option_0": "1", "answer_0": "都不合适，先出两版给我挑", "supplement": "顺便说下为什么问"}), "T70")
     # One question with options at the private chat's top level: a button per option (cards/question_cards.py picks).
     cards["card_top_pick"] = question_card({**question_record(questions=question_record()["questions"][:1], answers={}),
                                             TOP_COPY: True}, "T70")
-    # A 话题区's question at the top level (app/question_display.py mirror): the turn's output above the form.
+    # Its buttons by how wide their labels are (2026-11-24 T746): short ones in one row as above; too many for a row in
+    # rows, as many to a row as fit; with a long one, each option a row of its own as wide as the card.
+    cards["card_top_pick_rows"] = question_card({**question_record(answers={}, questions=[{
+        "id": "way", "question": "先做哪些？", "options": [{"label": "两项都做（推荐）"}, {"label": "只做任务进程预热"},
+                                                          {"label": "只做配置变更"}, {"label": "先不做"}]}]), TOP_COPY: True}, "T70")
+    cards["card_top_pick_long"] = question_card({**question_record(answers={}, questions=[{
+        "id": "run", "question": "接下来怎么跑？", "options": [{"label": "保留草稿，在新版组上继续跑完第 1 轮再决定（推荐）"},
+                                                            {"label": "回退到基线，重新从第 1 轮开始跑"}]}]), TOP_COPY: True}, "T70")
+    # A 话题区's question at the top level (app/questions/question_display.py mirror): the turn's output above the form.
     output = "## 两种做法\n\n- A：改看板，`pins.py`\n- B：改卡片 <x>"
     cards["mirror_pending"] = mirror_card(question_record(), "T436", output)
     cards["mirror_answered"] = mirror_card(question_record("answered", continuation_job_id=432), "T436", output)
@@ -419,6 +490,14 @@ def question_cards():
     cards["mirror_pick_asked"] = mirror_card(pick, "T436", output, ask=ask_block(
         "问答卡这一部分是不是也可以优化一下", at="00:20", who="T436 精简问题卡", doing="waiting",
         url="https://applink.feishu.cn/client/chat/open?openChatId=oc_x&openThreadId=omt_436"))
+    # 样张 (core/ui_samples.py, docs/ui.md 12): a question whose options carry samples of a card, drawn above the question,
+    # each under its option's label and description; one too large says why; answered, the samples are gone.
+    samples = sample_question()
+    cards["card_samples"] = question_card(question_record(answers={}, questions=samples), "T70", "问题卡的按钮")
+    cards["card_samples_answered"] = question_card(question_record(
+        "answered", continuation_job_id=432, questions=samples, answers={"look": {"answers": ["A 一样宽（推荐）"]}}),
+        "T70", "问题卡的按钮")
+    cards["mirror_samples"] = mirror_card(question_record(answers={}, questions=samples), "T436", output)
     cards["feedback"] = question_feedback_card(question_record())
     cards["answer_notice"] = answer_notice_card("已提交回答")
     cards["folded_refusal"] = folded_refusal(question_record("superseded", superseded_by_job=432))
@@ -434,9 +513,11 @@ def proxy_cards():
     person = {"key": "p2p:ou_fake_z", "kind": "p2p", "target": "ou_fake_z", "name": "张三"}
     cards = {
         "panel": proxy_panel_card(
+            # One name's lookup with one candidate, as the sample was first drawn (a view saved before several names, its
+            # ``found``, now answers 已失效: app/proxy/proxy_panel.py stale_view).
             "f" * 24, {"revision": 2, "notice": "✓ 已加入白名单", "query": "张三",
-                       "lookup": {"id": "", "text": "张三", "items": [{"query": "张三", "state": "choices",
-                                  "candidates": [{**person, "detail": "数据", "email": "z@example.com"}]}]}},
+                       "lookup": {"id": "", "text": "张三", "items": [{"query": "张三", "state": "choices", "candidates": [
+                           {**person, "detail": "数据", "email": "z@example.com"}]}]}},
             settings=settings,
             contacts=[{**person, "paused": False},
                       {"key": "group:oc_fake_g", "kind": "group", "target": "oc_fake_g", "name": "项目群", "paused": True}],
@@ -485,9 +566,12 @@ def proxy_cards():
     draft = {"id": "d" * 32, "ref": "zs", "status": "drafted", "topic_label": "T9「通知」", "why": "把开好的 key 交给他",
              "text": "key 开好了，在共享盘的 keys 目录", "recipient": {"name": "张三", "department": "算法", "kind": "p2p"}}
     cards["owner_send_drafted"] = owner_send_card(draft, {"state": "drafted"})
-    # The small card at the chat's top level that says a draft waits in its topic (app/owner_send.py top_line).
+    cards["owner_send_confirm"] = owner_send_card(draft, {"state": "drafted", "confirm": True})
+    # The small card at the chat's top level that says a draft waits in its topic (app/proxy/owner_send.py top_line).
     cards["owner_send_top"] = top_card("T9「通知」", "张三", "https://applink.feishu.cn/client/thread/open?open_chat_id=oc_x&open_thread_id=omt_x")
     cards["owner_send_unsent"] = owner_send_card({**draft, "status": "unsent", "reason": "网页端未登录"}, {"state": "unsent"})
+    cards["owner_send_unsent_confirm"] = owner_send_card({**draft, "status": "unsent", "reason": "网页端未登录"},
+                                                         {"state": "unsent", "confirm": True})
     # A draft with a blank left in it (T604 #41): the card says so; and one whose text the card cannot edit.
     blank = {**draft, "text": "会议改到【日期】，请确认"}
     cards["owner_send_blank"] = owner_send_card(blank, {"state": "drafted"})
@@ -498,12 +582,11 @@ def proxy_cards():
 
 
 def queued_cards(run):
-    """A topic's queued card with a task before it (app/submission.py queued_line, queue_hint; cards/streaming.py
-    steer_label): its first line says where the message goes and its 补充 the task it sends it into (现在补给 #430);
-    one being sent into that task as it arrived says so until its receipt (steering_line); one that stayed queued
-    says why in one line; a Harness that takes no supplements (dsh) has no 补充.
+    """A topic's queued card with a task before it (app/submission.py queued_status, queue_hint; cards/streaming.py
+    steer_label): 排队 beside its title, where the message goes under the row (T995) and its 补充 the task it sends
+    it into (现在补给 #430); one that stayed queued says why in one line (a message that goes into the task before it gets no card, B7); a Harness that takes no supplements (dsh) has no 补充.
     """
-    from covey.app.submission import queue_hint, queued_line, steering_line
+    from covey.app.submission import queue_hint, queued_status
     from covey.cards.review import render_stream_status
     from covey.cards.streaming import build_stream_card
     from covey.core.harness import HarnessCapabilities
@@ -514,14 +597,12 @@ def queued_cards(run):
     stage = "排队中 · 排在 #430 后面 · #430 已运行 5分（18:55 开始）"
     return {
         "queued_behind": build_stream_card(render_stream_status(queued, stage, [queue_hint(queued)]), "任务", run,
-                                           job=queued, include_stop_action=True, status=queued_line(queued)),
-        "queued_steering": build_stream_card(render_stream_status(queued, stage), "任务", run, job=queued,
-                                             include_stop_action=True, status=steering_line(queued)),
+                                           job=queued, include_stop_action=True, status=queued_status(queued)),
         "queued_refused_text": render_stream_status(queued, "排队中", [
             "⚠️ 没有补充到 #430：任务正在收尾，不能再补充", queue_hint(queued)]),
         "queued_behind_no_steer": build_stream_card(render_stream_status(plain, stage, [queue_hint(plain)]), "任务",
                                                     run, job=plain, include_stop_action=True,
-                                                    status=queued_line(plain)),
+                                                    status=queued_status(plain)),
     }
 
 
@@ -530,7 +611,7 @@ ARRIVAL_SOURCE = "来源：#431 在做时发到话题里的消息，自动作为
 
 def steer_cards():
     from covey.cards.held_note import feedback_chooser, note_card
-    from covey.cards.steer_form import closed_card, latest_request, steer_form
+    from covey.cards.steer_form import closed_card, latest_request, project_talk_form, project_talk_sent, steer_form
     from covey.cards.steer_receipts import receipt_card, stage_line
 
     receipt = {"status": "sent", "job_id": 431, "text": "再补充一点\n第二行", "saved_at": FROZEN - 20,
@@ -541,7 +622,7 @@ def steer_cards():
         "held": {"status": "held", "held_at": FROZEN - 15, "sent_at": None, "error": "任务刚开始"},
         "uncertain": {"status": "uncertain", "error": "飞书超时"},
         "sent_with_reads": {"reads": True},
-        # Unread in a task whose command can be stopped: 已等 N 秒 and 打断它，马上读; then what the stop did.
+        # Unread in a task whose command can be stopped: 已等 N 秒 and 马上读; then what the stop did.
         "unread_stops": {"reads": True, "stops": True, "receipt": {"kind": "job"}},
         "interrupted": {"reads": True, "stops": True, "interrupt_at": FROZEN - 3, "interrupt_by": "click",
                         "interrupt": "已停掉正在跑的命令，模型马上读到", "interrupted": "sleep 600"},
@@ -581,6 +662,15 @@ def steer_cards():
         "form": steer_form(431, "T70 · #431", {"kind": "bridge_steer_submit", "job_id": 431}),
         "form_refused": steer_form(431, "T70 · #431", {"kind": "bridge_steer_submit", "job_id": 431}, text="已写",
                                    notice="⚠️ 没有送达"),
+        "project_talk_form": project_talk_form("把订单库迁到新集群", {"kind": "bridge_project_talk_send", "project_id": "a1b2c3d4e5f6"},
+                                               card_url="https://applink.feishu.cn/p/a1b2c3d4e5f6"),
+        "project_talk_form_running": project_talk_form("把订单库迁到新集群",
+                                                       {"kind": "bridge_project_talk_send", "project_id": "a1b2c3d4e5f6"},
+                                                       running=True, card_url="https://applink.feishu.cn/p/a1b2c3d4e5f6"),
+        "project_talk_sent": project_talk_sent("把订单库迁到新集群", "先把测试库回放跑完",
+                                               card_url="https://applink.feishu.cn/p/a1b2c3d4e5f6"),
+        "project_talk_steered": project_talk_sent("把订单库迁到新集群", "顺便把只读压测补上", steered=True,
+                                                  card_url="https://applink.feishu.cn/p/a1b2c3d4e5f6"),
         "closed": closed_card("任务已结束", "T70 · #431 · 已结束", unsent="没发出的补充"),
         "receipt": receipt_card(receipt, source="来源：#432"),
         # A topic's message that went into #431 as it arrived (core/deliveries.py on_arrival): into #431, no round of
@@ -589,19 +679,33 @@ def steer_cards():
            for name, fields in arrivals.items()},
         **{f"receipt_{name}": receipt_card({**receipt, **fields}) for name, fields in receipts.items()},
         "stage_lines": {name: stage_line({**receipt, **fields}) for name, fields in receipts.items()},
-        "latest_request": latest_request("📝 **最新补充** 19:00 · 再补充一点"),
+        "latest_request": latest_request("📝 **最新补充** 19:00 · 已补充 · 再补充一点"),
+        "latest_request_unsent": latest_request("📝 **最新补充** 19:00 · 没送到 · 再补充一点：任务正在等回答"),
         "feedback_chooser": feedback_chooser(TOPIC, "d" * 24, [question_record(), question_record(token="e" * 16)]),
         "held_note": note_card({"status": "held", "job_id": 431, "text": "这条先暂存", "topic_id": TOPIC,
                                 "token": "d" * 24}),
         "held_note_moved": note_card({"status": "held", "text": "这条先暂存", "topic_id": TOPIC, "token": "d" * 24,
                                       "waiting": [{"job_id": 432, "created_at": FROZEN - 20, "count": 2}],
                                       "folded": [{"job_id": 431, "created_at": FROZEN - 30, "count": 1}]}),
+        # 忙时快问 (cards/quick_ask.py, T1213): a read-only look's answer under a running #431, its failure, and once handed on.
+        **quick_samples(),
     }
 
 
+def quick_samples():
+    from covey.cards import quick_ask as qc
+    look = {"id": "quick-" + "e" * 16, "job": 431, "state": qc.ANSWERED,
+            "text": "在跑第 3/5 步：10 个 Bench 静态跑完 6 个，剩下 4 个预计 20 分钟。\n结论还没出，跑完会在这里汇总。"}
+    return {"quick_answered": qc.quick_card(look),
+            "quick_failed": qc.quick_card({**look, "state": qc.FAILED, "text": "这一轮没有答完（failed）",
+                                           "handed": "已把你这句话交给 T70：在跑就补充给它，没在跑就排成下一轮。"}),
+            "quick_handed": qc.quick_card({**look, "state": qc.HANDED,
+                                           "handed": "已把你这句话交给 T70：在跑就补充给它，没在跑就排成下一轮。"})}
+
+
 def recovery_cards():
-    from covey.app.auto_retry import failed_controls
-    from covey.app.recovery_cards import recovery_card
+    from covey.app.turns.auto_retry import failed_controls
+    from covey.app.turns.recovery_cards import recovery_card
     from covey.cards.recovery import result_actions, result_note, retry_status, stopped_card
 
     record = {"job_id": 431, "topic_id": TOPIC, "status": "interrupted", "message_id": "om_fake_task",
@@ -620,21 +724,31 @@ def recovery_cards():
         # with the task's and the retry's numbers, no 尚无记录, no 检查并继续 note for a button the card does not have.
         "moved_rate_limited": recovery_card({**record, "status": "failed", "execution_status": "failed",
                                              "failure_code": "rate_limited"}, moved_to=432, automatic="rate_limited"),
+        # T995: a how too long for beside the title (↪ 未全部完成后自动检查并继续) goes under it, in the title's column: beside
+        # it, as wide as its words, it squeezed the title to a character a line on a phone.
+        "moved_incomplete": recovery_card({**record, "status": "timed_out", "execution_status": "timed_out",
+                                           "failure_code": "settle_timeout"}, moved_to=432, automatic="incomplete"),
         "stopped": stopped_card("任务 #431 已停止。", retry=("检查并继续", TOPIC, 431),
                                 actions=[result_actions(TOPIC, 431, "重新执行")], header="T70 · #431",
                                 summary="⏹ T70 · #431"),
         "result_actions_auto_retry": result_actions(TOPIC, 431, "检查并继续", stop_kind="bridge_auto_retry_stop"),
         # A failed task card's 技术详情 and next steps (core/failure.py): 检查并继续 and 查原因; a policy stop's 拆小再试.
         "failed_controls": failed_controls(TOPIC, 431, {**record, "status": "failed", "execution_status": "failed",
-                                                        "failure_code": "root_failed", "final_text": "本轮任务未全部完成。主任务后续执行失败。"}),
-        # #36: a used-up quota's 换个模型 and 换个 Harness (app/auto_retry.py other_harness), both the 换配置 click.
+                                                        "failure_code": "root_failed", "final_text": "本轮任务未全部完成。主任务收尾时出错了。"}),
+        # #36: a used-up quota's 换个模型 and 换个 Harness (app/turns/auto_retry.py other_harness), both the 换配置 click.
         "failed_controls_quota": failed_controls(TOPIC, 431, {**record, "status": "failed", "execution_status": "failed",
                                                               "failure_code": "quota_exhausted"}, other=True),
         "failed_controls_policy": failed_controls(TOPIC, 431, {**record, "status": "cancelled", "final_text": "本轮已停止。",
                                                                "policy_stop": {"kind": "refusal", "category": "cyber", "scope": "main",
                                                                                "child_id": "", "response_id": "", "source_model": "",
                                                                                "target_model": "", "evidence": "refusal_stop"}}),
-        # A failed task card while its automatic retry waits (app/auto_retry.py result_elements): a rate limit with no
+        # A safety refusal whose retry on another model waits: only 不用重试 (app/turns/policy_retry.py, F-B10).
+        "failed_controls_policy_pending": failed_controls(TOPIC, 431, {**record, "status": "cancelled", "final_text": "本轮已停止。",
+                                                                       "policy_retry_state": "pending",
+                                                                       "policy_stop": {"kind": "refusal", "category": "cyber", "scope": "main",
+                                                                                       "child_id": "", "response_id": "", "source_model": "",
+                                                                                       "target_model": "", "evidence": "refusal_stop"}}),
+        # A failed task card while its automatic retry waits (app/turns/auto_retry.py result_elements): a rate limit with no
         # reset known, with the reset Claude Code named, and a passing server fault with its count.
         "failed_controls_limit_pending": failed_controls(TOPIC, 431, {
             **record, "status": "failed", "execution_status": "failed", "failure_code": "rate_limited",
@@ -670,26 +784,15 @@ def rewind_cards():
     }
 
 
-def turn_export_panels():
-    from covey.cards.turn_export import export_panel
-
-    return {
-        "offered": export_panel(TOPIC, 431),
-        "building": export_panel(TOPIC, 431, {"status": "building", "at": FROZEN - 30}),
-        "failed": export_panel(TOPIC, 431, {"status": "failed", "error": "上传失败", "at": FROZEN - 30}),
-        "done": export_panel(TOPIC, 431, {"status": "done", "url": "https://example.com/file/x", "at": FROZEN - 30,
-                                          "name": "T70-#431-请求与结果.json.xz", "requests": 12, "subagents": 2,
-                                          "size": 85000, "raw_size": 9000000}),
-    }
-
-
 def switch_cards():
     from covey.cards.elements import notice_card
     from covey.cards.switch_form import build_switch_card, handoff_block
     from covey.cards.topic_actions import switch_panel
 
-    old = {"token": "b" * 24, "topic": "T70", "workspace": "project",
-           "current": {"label": "Codex · GPT-6-Astra", "effort": "xhigh"},
+    # A record with the workspace select but no list of workspaces: its 工作区 row lists the topic's alone. (One from before
+    # the select, without selected_workspace, answers 已失效: cards/switch_form.py stale_form.)
+    old = {"token": "b" * 24, "topic": "T70", "workspace": "project", "selected_workspace": "project",
+           "current": {"label": "Codex · GPT-6-Astra", "effort": "xhigh", "workspace": "project"},
            "selected_model": "codex:gpt-6-astra", "selected_effort": "xhigh", "config_revision": 2,
            "models": {"codex:gpt-6-astra": {"label": "Codex · GPT-6-Astra", "levels": ["low", "high", "xhigh", "max"]},
                       "dsh:ali-deepseek-v4.1-flash": {"label": "DeepSeek Harness · flash",
@@ -697,19 +800,23 @@ def switch_cards():
     form = {**old, "models": {key: CHOICES[key] for key in ("codex:gpt-6-astra", "claude:opus",
                                                             "dsh:ali-deepseek-v4.1-flash")},
             "current": {"label": "Codex · GPT-6-Astra", "effort": "xhigh", "key": "codex:gpt-6-astra",
-                        "budget": "xhigh", "workspace": "project", "run_mode": "worktree", "redaction": False},
-            "workspaces": ["project", "notes"], "selected_workspace": "project", "selected_run_mode": "worktree",
-            "selected_redaction": "off"}
+                        "budget": "xhigh", "workspace": "project", "run_mode": "worktree"},
+            "no_place": True}
+    # A card sent before the home start: the workspace and run mode rows, and the topic's place in its first line.
+    legacy = {key: value for key, value in form.items() if key != "no_place"}
+    legacy.update(workspaces=["project", "notes"], selected_workspace="project", selected_run_mode="worktree")
     return {
         "card": build_switch_card(form),
         "card_changed": build_switch_card({**form, "selected_model": "dsh:ali-deepseek-v4.1-flash",
-                                           "selected_effort": "low", "selected_run_mode": "original"}),
+                                           "selected_effort": "low"}),
+        "card_legacy": build_switch_card(legacy),
+        "card_legacy_changed": build_switch_card({**legacy, "selected_model": "dsh:ali-deepseek-v4.1-flash",
+                                                  "selected_effort": "low", "selected_run_mode": "original"}),
         "card_old_record": build_switch_card(old),
-        "card_redacting": build_switch_card({**form, "selected_model": "claude:opus", "selected_redaction": "off",
-                                             "current": {**form["current"], "redaction": True}}),
+        "card_claude": build_switch_card({**form, "selected_model": "claude:opus"}),
         "card_refused": build_switch_card({**form, "notice": "**⚠️ 还没有换（20:08）**：本话题还有任务在排队或执行"}),
         # T669: opened from a relay card at the private chat's top level: there, its subtitle naming the topic and where a
-        # reply goes (app/harness_switch.py).
+        # reply goes (app/launch/harness_switch.py).
         "card_top": build_switch_card({**form, "top_level": True}),
         # T700: a project's lead's, opened from its 专项卡: only the models a lead can run on, no workspace or run mode
         # rows, the project named, what the lead's next turn gets; and while the lead has a turn going.
@@ -720,7 +827,7 @@ def switch_cards():
                                              "lead": {"project_id": "a1b2c3d4e5f6", "name": "迁移订单库"}}),
         "closed": notice_card("**🔁 已换配置**", "已换配置"),
         "panel_on_task_card": switch_panel(TOPIC, 431, "codex", 2),
-        # T647 E1: the 交接 block above the first task card's answer after a switch (app/switch_handoff.py).
+        # T647 E1: the 交接 block above the first task card's answer after a switch (app/launch/switch_handoff.py).
         "handoff_waiting": handoff_block("Claude Code · claude-opus（high）", "Codex · gpt-6-astra（xhigh）", state="waiting"),
         "handoff_summary": handoff_block("Claude Code · claude-opus（high）", "Codex · gpt-6-astra（xhigh）",
                                          summary="## 目标\n把看板改成彩色块。\n\n## 当前状态\n浅色做完，深色没做。", rounds=12, kept=1),
@@ -762,129 +869,45 @@ def usage_cards():
             "card_reached": usage_card(reached), "text_reached": usage_text(reached)}
 
 
-def free_groups():
-    """Four groups for the 免@ cards: 你和选中的人 (2 picked, one gone from the group), 所有人 while stopped, the proxy's
-    and an external one with 只有你."""
-    return [{"chat_id": "oc_fake_group1", "active": True, "external": False, "free_talk": "some",
-             "free_talk_members": ["ou_fake_m3", "ou_fake_gone1"]},
-            {"chat_id": "oc_fake_group2", "active": True, "external": False},
-            {"chat_id": "oc_fake_group3", "active": False, "external": False, "free_talk": "all",
-             "deactivated_at": "2026-11-09T00:00:00Z"},
-            {"chat_id": "oc_fake_group6", "active": False, "external": True, "free_talk": "owner"}]
-
-
-def waiting_groups():
-    """Three groups for the 群聊 card: one active, one waiting for the owner's word (its card went out), one stopped."""
-    return [{"chat_id": "oc_fake_group1", "active": True, "external": False},
-            {"chat_id": "oc_fake_group7", "active": False, "external": False, "pending_at": "2026-11-04T10:00:00Z",
-             "pending_by": "ou_fake_owner", "asked_at": "2026-11-04T10:00:01Z", "asked_message": "om_fake_ask"},
-            {"chat_id": "oc_fake_group5", "active": False, "external": False, "deactivated_at": "2026-11-04T09:00:00Z",
-             "deactivated_by": "ou_fake_owner"}]
-
-
-def group_ask_cards():
-    """The confirmation card the owner's first @ in a group sends to his private chat (cards/group_manager.py ask_card):
-    waiting for his word, after 启用, after 先不启用, a click on a card decided since, the group's record gone."""
-    from covey.cards.group_manager import ASKING, DECIDED, MISSING, OFF, ON, ask_card
-
-    view = {"chat": "oc_fake_group7", "name": "项目群"}
-    return {"asking": ask_card({**view, "state": ASKING}),
-            # The deployment's members' default is read-only (COVEY_GROUP_MEMBERS=read): what members could do says so.
-            "asking_read": ask_card({**view, "state": ASKING, "members": "read"}),
-            "enabled_read": ask_card({**view, "state": ON, "members": "read"}),
-            "enabled": ask_card({**view, "state": ON}),
-            "declined": ask_card({**view, "state": OFF}),
-            "decided": ask_card({**view, "state": ON, "notice": DECIDED}),
-            "gone": ask_card({**view, "state": MISSING})}
-
-
 def menu_panels():
     from covey.cards.directory import directory_card
-    from covey.cards.group_manager import group_manager_card
-    from covey.cards.group_manager import folded_card as groups_folded
     from covey.cards.proxy_panel import folded_card as proxy_folded
     from covey.cards.weekly_usage import folded_card as usage_folded
-    from covey.cards.workspace_manager import closed_card, manager_card
-    from covey.cards.workspace_manager import folded_card as workspaces_folded
 
-    groups = [{"chat_id": f"oc_fake_group{i}", "active": i % 3 != 0, "external": None if i == 3 else i == 6}
-              for i in range(12)]
-    names = {f"oc_fake_group{i}": f"群{i}" for i in range(10)}
-    config = {"default": "w0", "workspaces": {f"w{i}": f"/absolute/w{i}" for i in range(14)},
-              "recent": {"w1": FROZEN - 60}}
-    view = {"revision": 3, "notice": "✓ 已从列表移除 1 项，磁盘目录未删除", "details": "**old** · /absolute/old"}
     return {
-        "groups": group_manager_card("a" * 24, {"revision": 1, "page": 0}, groups, names),
-        "groups_page_2": group_manager_card("a" * 24, {"revision": 1, "page": 1, "notice": "✓ 已停用"}, groups, names),
-        "groups_empty": group_manager_card("a" * 24, {"revision": 1}, [], {}),
-        # 免@ offered (COVEY_GROUP_ALL_MESSAGES=1): a tag and a 免@ button a row, and a group's 免@ page.
-        "groups_free": group_manager_card("a" * 24, {"revision": 1, "page": 0}, free_groups(), names,
-                                          free={"blocked": {"oc_fake_group2"}}),
-        "groups_free_page": group_manager_card(
-            "a" * 24, {"revision": 2, "free": "oc_fake_group1", "notice": "✓ 群「群1」免@ 改成：你和选中的人",
-                       "members": [{"id": f"ou_fake_m{i}", "name": f"成员{i}"} for i in range(10)]},
-            free_groups(), names, free={"blocked": set()}),
-        "groups_free_unread": group_manager_card(
-            "a" * 24, {"revision": 2, "free": "oc_fake_group1", "members": None, "member_page": 0},
-            free_groups(), names, free={"blocked": set()}),
-        "groups_free_external": group_manager_card(
-            "a" * 24, {"revision": 2, "free": "oc_fake_group6", "members": []}, free_groups(), names,
-            free={"blocked": set()}),
-        "groups_free_proxy": group_manager_card(
-            "a" * 24, {"revision": 2, "free": "oc_fake_group2", "members": []}, free_groups(), names,
-            free={"blocked": {"oc_fake_group2"}}),
-        # A group waiting for the owner's word (his first @ there, app/access.py pending): first, 启用 and 先不启用; with
-        # 免@ offered its row has three buttons.
-        "groups_pending": group_manager_card("a" * 24, {"revision": 1, "page": 0}, waiting_groups(), names),
-        "groups_pending_free": group_manager_card("a" * 24, {"revision": 1, "page": 0}, waiting_groups(), names,
-                                                  free={"blocked": set()}),
-        # 群成员只读: one active group set read-only on the card (its tag, 取消只读), one not (设为只读); with the
-        # deployment's default read-only, every active group not chosen for is read-only too.
-        "groups_read": group_manager_card("a" * 24, {"revision": 2, "page": 0,
-                                                     "notice": "✓ 群「群1」设为只读：群成员开的任务只能读文件和搜索"},
-                                          [{**waiting_groups()[0], "member_mode": "read"}, *waiting_groups()[1:],
-                                           {"chat_id": "oc_fake_group2", "active": True, "external": False}], names),
-        "groups_read_default": group_manager_card("a" * 24, {"revision": 1, "page": 0},
-                                                  [{"chat_id": "oc_fake_group1", "active": True, "external": False},
-                                                   {"chat_id": "oc_fake_group2", "active": True, "external": False,
-                                                    "member_mode": "full"}], names, members="read"),
-        "workspaces": manager_card("a" * 24, view, config, {"/absolute/w2": False, "/absolute/w3": None},
-                                   standalone=True),
-        "workspaces_from_launch": manager_card("a" * 24, view, config, {}, standalone=False),
-        "workspaces_closed": closed_card("**工作区管理已结束**"),
         "directory": directory_card("e" * 24, {"path": str(WORK), "revision": 1,
                                                "entries": [{"name": f"child-{i}", "link": False} for i in range(30)]}),
-        # A second menu click on the newest card folds it in place (app/bot_menu.py).
+        # A second menu click on the newest card folds it in place (app/panels/bot_menu.py).
         "folded_usage": usage_folded(),
-        "folded_workspaces": workspaces_folded(),
         "folded_proxy": proxy_folded(),
-        "folded_groups": groups_folded(),
     }
 
 
 def answer_tail_cards():
     """The answer card with its 产物 and 输入/输出 (cards/answer_card.py, 2026-11-08), its relay at the top level and
     the small card after an answer sent as a file."""
-    from covey.cards.relay_card import DONE, STOPPED, WAITING, merged_card, relay_card
-    from covey.app import relay_stops
+    from covey.cards.relay_card import CHOSEN, DONE, STOPPED, WAITING, merged_card, relay_card
+    from covey.app.butler import relay_stops
+    from covey.cards.answer_card import unfinished_element
+    from covey.core.board_read import ended_line
     from covey.cards.elements import replace_element
     from covey.core.failure import failure_view
 
     def stopped_relay(**fields):
-        """停住了 at the top level as app/relay_stops.py facts draws it: core/failure.py's words of the record, its buttons."""
+        """停住了 at the top level as app/butler/relay_stops.py facts draws it: core/failure.py's words of the record, its buttons."""
         record = {"job_id": 439, "topic_id": TOPIC, "status": "failed", "execution_status": "failed", **fields}
         view = failure_view(record)
         area = relay_stops.buttons(record, view)
         return relay_card("T439", STOPPED, reason=view["title"], buttons=[area] if area else [])[0]
     from covey.cards.answer_card import (ARTIFACTS_ID, acceptance_element, criteria_element, input_parts, memory_element,
-                                         output_parts, review_element, revisit_hint_element, tail, tail_card)
+                                         output_parts, tail, tail_card)
     from covey.cards.elements import markdown_panel
     from covey.cards.review import answer_card
-    from covey.cards.topic_actions import beside, relay_switch, topic_panel
+    from covey.cards.topic_actions import alone, relay_switch, topic_panel
 
     files = markdown_panel(ARTIFACTS_ID, "产物 2 个 · REPORT.md 等", "- [REPORT.md](https://example.invalid/a) · 12 KB\n"
                            "- [本轮改动.diff](https://example.invalid/b) · 3 KB", quiet=True)
-    inputs = input_parts("Claude Code", "Claude 自带", "Opus 5.5", "xhigh", True, "demo-app")
+    inputs = input_parts("Claude Code", "Claude 自带", "Opus 5.5", "xhigh", "demo-app")
     outputs = output_parts({"input_tokens": 750_000, "output_tokens": 10_000, "cache_read_tokens": 690_000,
                             "measured_output_tokens": 8_200, "generation_seconds": 200}, 760)
     text = "**结论**：按钮已经改好。\n\n- 去掉了侧聊\n- 旧卡点了回一句"
@@ -904,7 +927,7 @@ def answer_tail_cards():
                             "7 种风格里选哪一种 → 我重新给你一张图；S3 → 全流程（推荐）", at="14:43")
     from covey.cards.answer_card import topic_head
     head = topic_head("T443", "改看板的 Pin 目标", "done")  # Atop a 话题区's answer card in its thread (D3): the topic's row.
-    # A turn that changed code (app/answer_cards.py change): its checkpoint's delivery as written.
+    # A turn that changed code (app/turns/answer_cards.py change): its checkpoint's delivery as written.
     handed = {"commit": "a6bc148d38ce8c230e96e", "deployed": "第 322 代（10:11 切换，旧进程已退出）",
               "verified": "全量测试通过；在「Covey 验收测试」点开折叠看过"}
     from covey.cards.answer_card import handoff_card, hook_card
@@ -946,22 +969,39 @@ def answer_tail_cards():
             "dispatch_thread_line_done": settled_card(dc.DONE, asked_words, url=thread_url, label="T453", threaded=True,
                                                       title="比对公司主干和 GitHub 快照"),
             "answer_card_tail": answer_card(text, "✅ T439 · 结论", tail(files, inputs, outputs)),
-            # COVEY_MEMORY=1: the memory lines at the bottom (cards/answer_card.py memory_element, app/memory_collect.py).
+            # COVEY_MEMORY=1: the memory lines at the bottom (cards/answer_card.py memory_element, app/memory/memory_collect.py).
             "answer_card_memory": answer_card(text, "✅ T439 · 结论", [*tail(files, inputs, outputs), memory_element([
                 {"kind": "remembered", "text": "选型类的事不用先问侧重点", "scope": "管这个专项", "entry_id": "a1b2c3"},
                 {"kind": "voided", "text": "选型前先问侧重点", "scope": "管这个专项", "entry_id": "d4e5f6"},
-                {"kind": "undone", "text": "产物放 out/", "scope": "管这个话题", "entry_id": "0a1b2c"}], "tf0001", 439)]),
-            # T647 E4: a line 升为全局 says 管全局 and keeps only 不对; one from a topic with redaction on is not offered it.
+                {"kind": "undone", "text": "产物放 out/", "scope": "管这个话题", "entry_id": "0a1b2c"}], "tf0001", 439, url="")]),
+            # With the web page on, 改 opens that entry on the page's 记忆 (?code=, a URL button); a note with a title says the title.
+            "answer_card_memory_web": answer_card(text, "✅ T439 · 结论", [*tail(files, inputs, outputs), memory_element([
+                {"kind": "remembered", "text": "选型类的事不用先问侧重点，直接开工", "title": "选型不先问侧重点", "code": "R4K2M",
+                 "scope": "管这个专项", "entry_id": "a1b2c3"}], "tf0001", 439, url="https://covey.example.test/settings/memory")]),
+            # A line of 管全局 (the 升为全局 button is gone: moving to a larger scope is the web page's).
             "answer_card_memory_global": answer_card(text, "✅ T439 · 结论", [*tail(files, inputs, outputs), memory_element([
                 {"kind": "remembered", "text": "回答先给结论", "scope": "管全局", "entry_id": "p1a2b3c"},
-                {"kind": "remembered", "text": "项目代号用简称", "scope": "管这个话题", "entry_id": "0a1b2d", "redacted": True}],
-                "tf0001", 439)]),
-            # An ordinary topic's reply that put something off with nothing to come back (app/revisit_hint.py): the line, and
-            # with COVEY_REVISIT=1 its 约 30 分钟后回来看 button.
-            "answer_card_unwatched": answer_card(text, "✅ T439 · 结论", tail(files, inputs, outputs, buttons=[
-                revisit_hint_element("tf0001", 439)])),
-            "answer_card_unwatched_revisit": answer_card(text, "✅ T439 · 结论", tail(files, inputs, outputs, buttons=[
-                revisit_hint_element("tf0001", 439, button=True)])),
+                {"kind": "remembered", "text": "项目代号用简称", "scope": "管这个话题", "entry_id": "0a1b2d"}],
+                "tf0001", 439, url="")]),
+            # The two kinds of 待审核 on the card (T908 M3b): a rule held here that may be 全局 (one line, 采纳 and 不对), one that
+            # grants (待审核, 采纳 and 不对), and the lead's rule of its turn (负责人记下了, 不对).
+            "answer_card_memory_review": answer_card(text, "✅ T439 · 结论", [*tail(files, inputs, outputs), memory_element([
+                {"kind": "remembered", "text": "以后回复都用中文", "code": "R7M2Q", "scope": "管这个专项", "entry_id": "a1b2c3",
+                 "review": "review:learn:9f8e7d"},
+                {"kind": "pending", "text": "以后改完直接部署到本机", "scope": "涉及要你点头的事，采纳后才生效", "entry_id": "review:learn:1a2b3c"},
+                {"kind": "remembered", "by": "lead", "text": "发版先灰度再全量", "code": "R3K8W", "scope": "管这个专项",
+                 "entry_id": "d4e5f6"}], "tf0001", 439, url="https://covey.example.test/settings/memory")]),
+            # 常用路径 (T994, app/launch/path_notes.py): a change the owner asked for (不对, 去记忆页 with the page on), and the light hint of an
+            # empty map (记下, 不用), one grey line each under the memory's.
+            "answer_card_paths": answer_card(text, "✅ T439 · 结论", [*tail(files, inputs, outputs), memory_element([
+                {"kind": "remembered", "text": "以后回复都用中文", "scope": "管这个话题", "entry_id": "a1b2c3"},
+                {"kind": "path_done", "text": "已记下常用路径：rec-service（推荐服务）", "name": "rec-service", "entry_id": "path:0"},
+                {"kind": "path_hint", "text": "发现新仓库 rank-lab，要记进记忆里的常用路径吗？", "name": "rank-lab", "entry_id": "path:hint"}],
+                "tf0001", 439, url="https://covey.example.test/settings/memory")]),
+            "answer_card_paths_local": answer_card(text, "✅ T439 · 结论", [*tail(files, inputs, outputs), memory_element([
+                {"kind": "path_done", "text": "已改常用路径：rec-service（只读）", "name": "rec-service", "entry_id": "path:0"},
+                {"kind": "path_undone", "text": "已撤销：old-repo 回到常用路径", "entry_id": "path:1"},
+                {"kind": "path_ignored", "text": "不再提醒：rank-lab", "entry_id": "path:hint"}], "tf0001", 439, url="")]),
             "answer_card_thread": answer_card(text, "✅ T443 · 结论", tail(files, inputs, outputs), [head]),
             "answer_card_thread_stopped": answer_card(text, "⏹ T443 · 结论", tail(None, inputs, outputs),
                                                       [topic_head("T443", "改看板的 Pin 目标", "cancelled")]),
@@ -970,10 +1010,9 @@ def answer_tail_cards():
             "answer_card_thread_long": answer_card(
                 "看板的颜色换好了：浅色那套和深色那套都换了。" + "原因是深色模式下旧颜色的对比度不够。" * 40,
                 "T443 有结果 · 结论", tail(files, inputs, outputs, change=handed, notes=[acceptance_element(
-                    {"what": "看板的按钮改成蓝色", "where": "", "how": "打开看板，点任一按钮"})],
-                    buttons=[review_element(TOPIC, 443)]), [head]),
+                    {"what": "看板的按钮改成蓝色", "where": "", "how": "打开看板，点任一按钮"})]), [head]),
             # 追问只发答案卡 (docs/cards.md): a follow-up that only answered sent no task card; its 换配置 and 回退 go
-            # under its answer (app/answer_delivery.py topic_controls).
+            # under its answer (app/turns/answer_delivery.py topic_controls).
             "answer_card_quick": answer_card(
                 text, "T443 有结果 · 结论", [*tail(None, inputs, outputs), topic_panel(TOPIC, 443, ("claude", 2), rewind=True)],
                 [head]),
@@ -984,7 +1023,7 @@ def answer_tail_cards():
                 "&open_thread_id=omt_x", who="T439 改看板的 Pin 目标", doing="done",
                 parts=[("question", "用哪种格式输出？"), ("answer", "表格")]))[0],
             "relay_waiting": relay_card("T439", WAITING, question="用哪种格式输出？表格还是列表，表格方便对比、列表方便手机上看")[0],
-            # 做完了 relays that came close together, as one (app/relay_send.py send_merged).
+            # 做完了 relays that came close together, as one (app/butler/relay_send.py send_merged).
             "relay_merged": merged_card([{"label": "T439", "title": "改看板的 Pin 目标", "lead": "按钮已经改好",
                                           "url": thread_url},
                                          {"label": "T441", "title": "查一下昨晚的日志", "lead": "没有异常"}])[0],
@@ -992,6 +1031,14 @@ def answer_tail_cards():
             # 检查并继续 and its follow-up under them; once clicked, the line of what it started in their place.
             "relay_stopped": stopped_relay(failure_code="timeout", status_message="本轮任务已超时。任务执行时间已到。"),
             "relay_stopped_unfinished": stopped_relay(failure_code="root_failed", status_message="任务异常（RuntimeError）"),
+            # A project lead's stop is no failure (core/look.py CHOSEN_STOPS): 已停止 in grey, the why it gave and the phase it
+            # stopped at as the 看板 says them (core/board_read.py ended_line), nothing to click.
+            "relay_stopped_by_lead": relay_card("T439", CHOSEN, reason=ended_line(
+                {"status": "cancelled", "cancel_requested_by": "lead", "cancel_why": "和群里的 T88 重了，交给那边一起修",
+                 "phase": "定位根因中"}))[0],
+            # A failed run whose saved reply reached its topic: 有结果, that reply, and the 没正常收尾 line among what must be seen.
+            "answer_relay_unfinished": relay_card("T439", DONE, text=text, inputs=inputs, outputs=outputs,
+                                                  notes=[unfinished_element("和模型工具的连接断了")])[0],
             "relay_stopped_limit": stopped_relay(failure_code="rate_limited"),
             "relay_stopped_quota": stopped_relay(failure_code="quota_exhausted"),
             "relay_stopped_started": (lambda built: replace_element(built, relay_stops.AREA_ID, relay_stops.line(
@@ -1003,12 +1050,9 @@ def answer_tail_cards():
             "relay_stopped_switched": (lambda built: replace_element(built, relay_stops.AREA_ID, relay_stops.line(
                 relay_stops.SWITCHED.format("：Claude · Opus 5.5"))) and built)(
                 stopped_relay(failure_code="quota_exhausted", harness_id="codex", binding_revision=2)),
-            # T669 E1: a 做完了 relay's 换配置, beside 独立复核 when the turn changed code, else in a row of its own.
+            # T669 E1: a 做完了 relay's 换配置, in a row of its own.
             "answer_relay_switch": relay_card("T439", DONE, text=text, inputs=inputs, outputs=outputs, files=files,
-                                              buttons=beside([], relay_switch(TOPIC, 439, "codex", 2)))[0],
-            "answer_relay_review_switch": relay_card(
-                "T439", DONE, text=text, inputs=inputs, outputs=outputs, files=files,
-                buttons=beside([review_element(TOPIC, 439)], relay_switch(TOPIC, 439, "codex", 2)))[0],
+                                              buttons=alone(relay_switch(TOPIC, 439, "codex", 2)))[0],
             "answer_card_asked": answer_card(text, "✅ 结论", tail(files, inputs, outputs), [ask]),
             "answer_relay_asked": relay_card("T439", DONE, text=text, inputs=inputs, outputs=outputs, files=files,
                                              ask=ask)[0],
@@ -1070,8 +1114,7 @@ def answer_tail_cards():
             # 11:02: everything under the answer but 输入/输出 in one fold whose title names the parts.
             "answer_relay_details": relay_card(
                 "T439", DONE, text=text, inputs=inputs, outputs=outputs, files=files, change=handed, url=thread_url,
-                notes=[acceptance_element({"what": "看板的按钮改成蓝色", "where": "", "how": "打开看板，点任一按钮"})],
-                buttons=[review_element("tf0439", 2906)])[0],
+                notes=[acceptance_element({"what": "看板的按钮改成蓝色", "where": "", "how": "打开看板，点任一按钮"})])[0],
             "answer_card_butler": answer_card(text, "✅ 结论", tail(files, inputs, outputs),
                                               [ask_block("看板改成彩色块，字大一点，颜色用暖色，再把图例挪到右边去", at="12:31",
                                                          who="管家", avatar="img_v3_fake_butler")]),
@@ -1100,10 +1143,7 @@ def answer_tail_cards():
             "answer_card_acceptance_local": answer_card(text, "✅ T443 · 结论", tail(
                 files, inputs, outputs, notes=[acceptance_element({"what": "看板的按钮改成蓝色", "where": "",
                                                                    "how": "本地起页面看过按钮颜色"})]), [head]),
-            # #20: 独立复核 under the box of a turn that changed code (COVEY_REVIEW=1, app/review.py).
-            "answer_card_review": answer_card(text, "✅ T443 · 结论", tail(
-                files, inputs, outputs, change=handed, buttons=[review_element("tf0443", 2906)]), [head]),
-            # #18: a commit the repository of the turn's workdir lacks (app/answer_cards.py absent_commits), marked.
+            # #18: a commit the repository of the turn's workdir lacks (app/turns/answer_cards.py absent_commits), marked.
             "answer_card_delivery_mismatch": answer_card(text, "✅ T443 · 结论", tail(
                 files, inputs, outputs, change={**handed, "not_found": ["a6bc148d38ce8c230e96e"]}), [head]),
             # A release before 2026-11-09 kept the line as a string: one grey 改动 line.
@@ -1124,7 +1164,7 @@ def main_task_cards():
     """The butler's slim task card (core/butler.py Traits.slim_card) as it is sent, and as its writes
     leave it: queued and held, running, a direct answer, a turn that opened and handed over topics, stopped with
     the supplements it took, failed with its 重试 row. The writes are drawn by the builders the Bridge writes with."""
-    from covey.app.butler_reply import DROPPED, reply_fold, routed_body
+    from covey.app.butler.butler_reply import DROPPED, reply_fold, routed_body
     from covey.cards.elements import md
     from covey.cards.recovery import result_actions
     from covey.cards.review import render_stream_final, render_stream_status
@@ -1138,7 +1178,7 @@ def main_task_cards():
                 "measured_output_tokens": 800, "generation_seconds": 10.0, "steps": {}}
 
     def job():
-        # Who speaks, as app/cards.py speaker_facts gives it when the card is made: its first row (T667).
+        # Who speaks, as app/clicks/cards.py speaker_facts gives it when the card is made: its first row (T667).
         return sample_job(topic_id=butler.butler_topic_id("chat"), topic_label="", harness_id="claude",
                           user_text="帮我看看昨晚的失败日志", title="",
                           card_speaker={"who": "管家", "avatar": "img_v3_fake_butler"})
@@ -1177,7 +1217,7 @@ def main_task_cards():
 
 
 def ended_box(job, snapshot, took):
-    """The 输入/输出 box of ``job``'s card once its run ended (app/task_details.py _io_figures writes its 输出)."""
+    """The 输入/输出 box of ``job``'s card once its run ended (app/clicks/task_details.py _io_figures writes its 输出)."""
     from covey.cards.answer_card import output_lines, output_parts
     from covey.cards.task_figures import io_box
     return io_box(job, output_lines(output_parts(snapshot, took)))
@@ -1196,9 +1236,9 @@ def status_cards_samples():
         "seen": status_card("T432 · 调研 Mac mini <雷电5>", "done", "13:01 · 2 轮 · 用时 5 分 49 秒", "结论：没找到 *完全* 对口的实测"),
         # 停住了 (red: failed, interrupted, stopped by the lead) and the owner's own stop (已停止, grey).
         "stopped": status_card("T433 · 迁库", "stopped", "13:05 · 3 轮 · 用时 9 分 2 秒", "原因：任务异常（transport_error）"),
-        "cancelled": status_card("T434 · 查日志", "cancelled", "13:07 · 1 轮 · 用时 40 秒", "原因：用户停止了任务"),
+        "cancelled": status_card("T434 · 查日志", "cancelled", "13:07 · 1 轮 · 用时 40 秒", "原因：你停下了这一轮"),
         "bare": status_card("T7", "queued", "第 1 轮", ""),
-        # The checkpoint's steps in place of its phase (app/status_cards.py lines).
+        # The checkpoint's steps in place of its phase (app/panels/status_cards.py lines).
         "running_steps": status_card("T445 · 检查点里的步骤与交付进度", "running", "第 2 轮 · 14:25 开始 · 第 3/5 步：改卡片",
                                      "这一轮：长任务看得出走到第几步"),
         # With its estimate as a time of day (core/progress.py finish_words), and one that may be stuck (可能卡住 in its tag).
@@ -1209,272 +1249,6 @@ def status_cards_samples():
         "running_command": status_card("T484 · 进度和预计时间", "running", "第 3 轮 · 14:25 开始 · 阶段：跑全量 · 在等一条命令跑完",
                                        "这一轮：加上进度"),
     }
-
-
-# As app/launch_models.py available_models names them: each with its provider (core/providers.py).
-CLAUDE_OWN = {"provider": "anthropic", "provider_title": "Claude 自带"}
-BUTLER_CHOICES = {"claude:claude-opus-5-5": {"harness": "claude", "model": "claude-opus-5-5", "title": "Claude Code",
-                                          "display_name": "Opus 5.5", "levels": ["low", "high", "xhigh", "max"],
-                                          "redaction": True, **CLAUDE_OWN},
-               "claude:claude-sonnet-5-5": {"harness": "claude", "model": "claude-sonnet-5-5", "title": "Claude Code",
-                                            "display_name": "Sonnet 5.5", "levels": ["low", "high"], "redaction": True,
-                                            **CLAUDE_OWN},
-               "codex:gpt-6": {"harness": "codex", "model": "gpt-6", "title": "Codex", "display_name": "GPT-6",
-                               "levels": ["low", "medium", "high", "xhigh"], "provider": "openai",
-                               "provider_title": "Codex 自带"},
-               "codex:acme/gpt-6-astra": {"harness": "codex", "model": "acme/gpt-6-astra", "title": "Codex",
-                                            "provider": "acme", "provider_title": "Acme",
-                                            "display_name": "GPT-6 Astra", "levels": ["high"]}}
-# The same menu as the Bridge marks it (app/launch_models.py): Claude Code's and Codex's models take the Bridge's tools.
-LEAD_CHOICES = {key: {**entry, "bridge_tools": True} for key, entry in BUTLER_CHOICES.items()}
-
-
-def butler_panels():
-    from covey.cards.butler_panel import butler_panel_card
-    from covey.core.butler_settings import Settings, TopicDefaults
-
-    names = ["bridge", "docs", "scratch"]
-    changed = Settings(enabled=False, model="claude-opus-5-5", effort="high", compact_tokens=300_000, redaction=True,
-                       topic_defaults=TopicDefaults(harness="codex", model="gpt-6", effort="xhigh", run_mode="worktree",
-                                                    workspace="bridge"),
-                       workspace_notes=(("bridge", "Harness Bridge 本体"), ("docs", "文档")))
-    follows = {"t_harness": "跟随上次：Claude Code · Opus · max", "t_model": "跟随上次：Opus · max",
-               "t_effort": "Bridge 默认：high"}
-    return {"default": butler_panel_card("b" * 24, {"revision": 1}, Settings(), BUTLER_CHOICES, names),
-            # Empty defaults say what they resolve to now (app/butler_panel.py follows).
-            "follows": butler_panel_card("b" * 24, {"revision": 2}, Settings(), BUTLER_CHOICES, names,
-                                              follows=follows),
-            "follows_model": butler_panel_card(
-                "b" * 24, {"revision": 3}, Settings(topic_defaults=TopicDefaults(harness="claude")), BUTLER_CHOICES,
-                names, follows=follows),
-            "changed": butler_panel_card("b" * 24, {"revision": 4, "notice": "⚠️ 只有机器人主人能改管家的设置。"},
-                                              changed, BUTLER_CHOICES, names)}
-
-
-def doctor_report(**service):
-    """service/doctor.py diagnose's report of service k1 (and one more in the root), for the 诊断 tab's samples."""
-    row = {"id": "k1", "desired_state": "running", "status": "ready", "alive": True, "generation": 463,
-           "bridge": {"status": "ready", "remote_connection": {"status": "receiving"}},
-           "events": {"status": "ready", "owned_required_consumers": True, "dropped": 0}, **service}
-    return {"status": "ready", "runtime_status": "ready", "boot": {"status": "ready", "mode": "systemd-user"},
-            "manager": {"lag": 0.42}, "services": [row, {"id": "k2", "desired_state": "running", "status": "ready"}],
-            "harness_probe": {"claude": {"ok": True, "reason": "ok", "checked_at": FROZEN - 3600},
-                              "codex": {"ok": False, "reason": "network", "checked_at": FROZEN - 120,
-                                        "advice": "连不上模型服务（网络或代理问题）：检查出口，必要时设置 HTTPS_PROXY 后重新注册服务"}}}
-
-
-def doctor_trouble():
-    """doctor_report with every part that needs a look: no Manager, the connection stalled, events dropped, a permission
-    variable kept, start at boot broken, no probe yet."""
-    service = {"status": "degraded", "permission_env": ["LARK_BRIDGE_CODEX_SANDBOX=read-only"],
-               "bridge": {"status": "degraded", "remote_connection": {"status": "stalled"}},
-               "events": {"status": "degraded", "owned_required_consumers": False, "dropped": 2}}
-    return {**doctor_report(**service), "manager": None, "boot": {"status": "degraded", "mode": "cron"}, "harness_probe": {}}
-
-
-def settings_cards():
-    """The 设置 card on each tab (cards/settings_hub.py): the panel's card with the tab row on top; the butler's
-    two pages, 新话题 (with 记住的工作区 under 直接开工 too) and 管家 (its question before 每条直接开一个话题, and in the
-    mode 纯话题), 工作区 (with the butler's 用途, being edited, and without), 脱敏 and 诊断. 代答 is an older card's tab."""
-    from covey.app.doctor_panel import summarize
-    from covey.cards.doctor_card import doctor_card
-    from covey.cards.group_manager import group_manager_card
-    from covey.cards.butler_panel import WORKSPACE_NOTE, butler_panel_card, notes_button
-    from covey.cards.elements import note
-    from covey.cards.proxy_panel import proxy_panel_card
-    from covey.cards.redaction_panel import redaction_card
-    from covey.cards.settings_hub import folded_hub, tab_row
-    from covey.cards.workspace_manager import manager_card
-    from covey.core.butler_settings import LeadModel, ReviewModel, Settings
-
-    tabs = ["config", "workspace", "redaction", "groups"]
-
-    def row(tab):
-        return [tab_row(tab, "c" * 24, tabs)]
-
-    settings = {"enabled": True, "group_chat_id": "oc_fake_proxy", "harness": "codex", "model": "gpt-6-astra",
-                "effort": "xhigh", "user_profile": "me", "web_python": "/absolute/python", "workspace": "project"}
-    person = {"key": "p2p:ou_fake_z", "kind": "p2p", "target": "ou_fake_z", "name": "张三", "paused": False}
-    groups = [{"chat_id": f"oc_fake_group{i}", "active": i % 3 != 0, "external": False} for i in range(4)]
-    view = {"revision": 1, "hub": True}
-    config = {"default": "bridge", "workspaces": {"bridge": "/absolute/bridge", "docs": "/absolute/docs"}, "recent": {}}
-    kept = Settings(workspace_notes=(("bridge", "Bridge 的代码"),))
-
-    def value(kind, **more):
-        return {"kind": kind, "token": "c" * 24, "revision": 1, **more}
-
-    return {
-        # 配置 (T619): the butler's settings on one page, a section open at a time (新话题 first; 管家 from the butler's
-        # tool; 独立复核 with COVEY_REVIEW=1, picked by itself or a model chosen for it).
-        "config": butler_panel_card("c" * 24, view, Settings(), BUTLER_CHOICES, ["bridge", "docs"], top=row("config"),
-                                    page="config"),
-        "config_butler": butler_panel_card("c" * 24, {**view, "open": "butler"}, Settings(), BUTLER_CHOICES,
-                                           ["bridge", "docs"], top=row("config"), page="config"),
-        "config_review": butler_panel_card("c" * 24, {**view, "open": "review"}, Settings(), BUTLER_CHOICES,
-                                           ["bridge", "docs"], top=row("config"), page="config", review_on=True),
-        "config_review_chosen": butler_panel_card(
-            "c" * 24, {**view, "open": "review"},
-            Settings(review=ReviewModel(harness="codex", model="gpt-6-astra", effort="high")),
-            BUTLER_CHOICES, ["bridge", "docs"], top=row("config"), page="config", review_on=True),
-        # T700: 专项负责人 with COVEY_PROJECTS=1, following the butler or a model chosen for it; its Harness row lists the
-        # Harnesses whose models take the Bridge's tools.
-        "config_lead": butler_panel_card("c" * 24, {**view, "open": "lead"}, Settings(), LEAD_CHOICES,
-                                         ["bridge", "docs"], top=row("config"), page="config", lead_on=True),
-        "config_lead_chosen": butler_panel_card(
-            "c" * 24, {**view, "open": "lead"},
-            Settings(lead=LeadModel(harness="codex", model="gpt-6", effort="high")),
-            LEAD_CHOICES, ["bridge", "docs"], top=row("config"), page="config", lead_on=True),
-        "config_confirm": butler_panel_card("c" * 24, {**view, "confirm": True}, Settings(), BUTLER_CHOICES,
-                                            ["bridge", "docs"], top=row("config"), page="config"),
-        "config_topics": butler_panel_card("c" * 24, {**view, "open": "butler"}, Settings(enabled=False), BUTLER_CHOICES,
-                                           ["bridge", "docs"], top=row("config"), page="config"),
-        # A record still on a retired page (管家, 新话题, 模型) is drawn as 配置.
-        "main_retired": butler_panel_card("c" * 24, view, Settings(), BUTLER_CHOICES, ["bridge", "docs"],
-                                          top=row("main"), page="main"),
-        "workspace": manager_card("c" * 24, view, config, {}, standalone=True, hub=True, top=row("workspace"),
-                                  notes=(dict(kept.workspace_notes), lambda names: notes_button(value, names)),
-                                  after=[note(WORKSPACE_NOTE)]),
-        "workspace_notes": manager_card("c" * 24, {**view, "notes_edit": True}, config, {}, standalone=True, hub=True,
-                                        top=row("workspace"),
-                                        notes=(dict(kept.workspace_notes), lambda names: notes_button(value, names)),
-                                        after=[note(WORKSPACE_NOTE)]),
-        "workspace_no_main": manager_card("c" * 24, view, config, {}, standalone=True, hub=True,
-                                          top=[tab_row("workspace", "c" * 24, [t for t in tabs if t != "main"])]),
-        # 脱敏 (cards/redaction_panel.py): no term, only its first character and length.
-        "redaction": redaction_card("c" * 24, {**view, "notice": "已删除「机··（4 字）」。", "undo": True},
-                                    redaction_facts(), top=row("redaction")),
-        "redaction_found": redaction_card("c" * 24, {**view, "found": ["b" * 12]}, redaction_facts(),
-                                          top=row("redaction")),
-        "redaction_pages": redaction_card("c" * 24, {**view, "at": 1}, redaction_facts(rows=12), top=row("redaction")),
-        # The 开关 fold's probe, the upstream box and a try-out open (no form may sit in a fold).
-        "redaction_folds": redaction_card(
-            "c" * 24, {**view, "open": ["try", "upstream"], "probe": {"upstream": "https://api.example.com",
-                                                                     "source": "默认"},
-                       "preview": {"redacted": "我们的 RXFAKE000 上线了\n第二行", "count": 1, "terms": 1,
-                                   "restore": True, "same": True}},
-            redaction_facts(upstream="https://gw.example.com/v1"), top=row("redaction")),
-        "redaction_probing": redaction_card("c" * 24, {**view, "probing": FROZEN}, redaction_facts(),
-                                            top=row("redaction")),
-        # A view of the 2026-11-13 layout (page, edit): its card is drawn in the new one.
-        "redaction_old_view": redaction_card("c" * 24, {**view, "page": "records", "edit": "b" * 12},
-                                             redaction_facts(), top=row("redaction")),
-        "redaction_idle": redaction_card("c" * 24, view, redaction_facts(rows=0), top=row("redaction")),
-        "redaction_unreadable": redaction_card("c" * 24, view, {**redaction_facts(), "error": "词表文件读不了或有错。"},
-                                               top=row("redaction")),
-        "proxy": proxy_panel_card("c" * 24, view, settings=settings, contacts=[person], batches=[], choices=CHOICES,
-                                  current=("codex:gpt-6-astra", "xhigh"), top=row("proxy")),
-        "groups": group_manager_card("c" * 24, {**view, "page": 0}, groups, {"oc_fake_group0": "群0"},
-                                     top=row("groups")),
-        # Folded by a click on the tab shown or the menu's 设置: the panel's title bar and the tab row.
-        "config_folded": folded_hub("config", "c" * 24, tabs),
-        "main_folded": folded_hub("main", "c" * 24, tabs),  # A record still on 管家 folds as 配置.
-        "proxy_folded": folded_hub("proxy", "c" * 24, tabs),
-        "groups_folded_no_main": folded_hub("groups", "c" * 24, [t for t in tabs if t != "main"]),
-        "workspace_folded": folded_hub("workspace", "c" * 24, tabs),
-        # A record still on the retired 其他 folds as 工作区.
-        "other_folded": folded_hub("other", "c" * 24, tabs),
-        **memory_tab_cards(), **about_tab_cards(),
-        # 诊断 (cards/doctor_card.py): service/doctor.py's report in words, read-only; one where every part needs a look.
-        "doctor": doctor_card("c" * 24, view, summarize(doctor_report(), "k1", FROZEN - 300),
-                              top=[tab_row("doctor", "c" * 24, tabs + ["doctor"])]),
-        # The switches the service has set (core/switches.py), a row of its own after the service's.
-        "doctor_switches": doctor_card("c" * 24, view, summarize(doctor_report(switches=[
-            ["COVEY_BUTLER_TRACKS", "1"], ["COVEY_DIGEST_TIMES", "09:30,21:30"], ["COVEY_WEB_CONFIG", "已设"]]), "k1", FROZEN - 300),
-                                       top=[tab_row("doctor", "c" * 24, tabs + ["doctor"])]),
-        # Claude Code keeps few days of sessions (core/claude_retention.py): to know, with the fix; and fine at 90 days or more.
-        "doctor_cleanup_low": doctor_card("c" * 24, view, summarize(doctor_report(claude_cleanup={
-            "state": "missing", "days": 30, "path": "/absolute/claude/settings.json",
-            "hint": "Claude Code 只保留最近 30 天的会话，更早的话题不能接着做、也不能回退一步；想留久一点，请自己在 "
-                    "/absolute/claude/settings.json 里加一行 \"cleanupPeriodDays\": 3650（Covey 不会替你改）"}), "k1", FROZEN - 300),
-                                          top=[tab_row("doctor", "c" * 24, tabs + ["doctor"])]),
-        "doctor_cleanup_ok": doctor_card("c" * 24, view, summarize(doctor_report(claude_cleanup={
-            "state": "ok", "days": 3650, "path": "/absolute/claude/settings.json"}), "k1", FROZEN - 300),
-                                         top=[tab_row("doctor", "c" * 24, tabs + ["doctor"])]),
-        "doctor_problems": doctor_card("c" * 24, view, summarize(doctor_trouble(), "k1", FROZEN - 60),
-                                       top=[tab_row("doctor", "c" * 24, tabs + ["doctor"])]),
-        "doctor_failed": doctor_card("c" * 24, view, {"checked_at": FROZEN, "error": "OSError"},
-                                     top=[tab_row("doctor", "c" * 24, tabs + ["doctor"])]),
-        "doctor_folded": folded_hub("doctor", "c" * 24, tabs + ["doctor"]),
-    }
-
-
-FULL_TABS = ["config", "workspace", "redaction", "groups", "memory", "nodes", "about"]
-
-
-def memory_tab_cards():
-    """The 设置 card's 记忆 tab (cards/memory_panel.py, COVEY_MEMORY=1; T604 #29, #27): the next turn's block for the chosen
-    workspace with each scope's room (one past it: 放不下 2 条), the entries by scope (常驻, 这次带不上, 它总结的, a topic's), a
-    section open on its page with an entry asking 确认删除, and no memory at all."""
-    from covey.app.prompts import memory_block
-    from covey.cards.memory_panel import memory_card
-    from covey.cards.settings_hub import tab_row
-
-    def entry(key, text, *, by="你说的", pinned=False, out=False, where="", at=0):
-        return {"key": key, "text": text, "by": by, "pinned": pinned, "pinnable": key.startswith("principle:"),
-                "where": where, "out": out, "at": at}
-    kept = [{"n": "M12", "scope": "global", "by": "owner", "text": "回答先给结论，细节放后面"},
-            {"n": "M240", "scope": "global", "by": "owner", "text": "测试通过就合并进 main 并推送，不用再问"},
-            {"n": "M31", "scope": "workspace", "by": "owner", "text": "决定：卡片 JSON 变了要真实客户端验收"}]
-    data = {"preview": {"workspace": "bridge", "workspaces": ["bridge", "docs"], "count": 3, "chars": 1132, "left": 2,
-                        "rooms": [["全局", 1100, 1200], ["工作区 bridge", 32, 800]],
-                        "warnings": ["⚠️ 全局放不下 2 条，下一轮不带它们（最早的先放不下）：要一直带上的点「常驻」，用不着的删掉。"],
-                        "text": memory_block(kept, 2)},
-            "parts": [{"scope": "global", "title": "全局", "rows": [
-                          entry("principle:p00000c", "回答先给结论，细节放后面", pinned=True),
-                          entry("principle:p0000f0", "测试通过就合并进 main 并推送，不用再问"),
-                          entry("knowledge:k000001", "坑：NAS 上别递归扫整个工作区", out=True),
-                          entry("principle:p000001", "周报用表格", out=True)]},
-                      {"scope": "workspace", "title": "工作区 bridge", "rows": [
-                          entry("knowledge:k00001f", "决定：卡片 JSON 变了要真实客户端验收")],
-                       "others": "其他工作区：docs 3 条（上面的工作区一行换着看）"},
-                      {"scope": "project", "title": "专项", "rows": [
-                          entry("project:acc0unt1:a1b2c3", "额度低于 10% 先停新话题", by="它总结的", where="专项「账号额度运行台」")]},
-                      {"scope": "topic", "title": "话题", "rows": [
-                          entry(f"topic:{'ab' * 8}:d4e5f6", "这个话题不要再问部署", where="T412")]}]}
-    view = {"revision": 3, "hub": True, "token": "c" * 24, "workspace": "bridge", "open": "", "page": 0}
-    row = [tab_row("memory", "c" * 24, FULL_TABS)]
-    empty = {"preview": {"workspace": "bridge", "workspaces": ["bridge"], "count": 0, "chars": 0, "left": 0,
-                         "rooms": [["全局", 0, 1200], ["工作区 bridge", 0, 800]], "warnings": [], "text": ""},
-             "parts": [{"scope": "global", "title": "全局", "rows": []},
-                       {"scope": "workspace", "title": "工作区 bridge", "rows": []},
-                       {"scope": "project", "title": "专项", "rows": [], "empty": "专项的记忆没开（COVEY_PROJECT_MEMORY=1）"},
-                       {"scope": "topic", "title": "话题", "rows": []}]}
-    return {"memory": memory_card("c" * 24, view, data, top=row),
-            "memory_open": memory_card("c" * 24, {**view, "open": "global", "confirm": "principle:p0000f0",
-                                                  "notice": "已标常驻：回答先给结论，细节放后面"}, data, top=row),
-            "memory_empty": memory_card("c" * 24, view, empty, top=row)}
-
-
-def about_tab_cards():
-    """The 设置 card's 能做什么 tab (cards/about_panel.py; T604 #62, T647 D6), read only: three groups by what the owner does
-    with them, each line what it does for him first, on with its switch, off grey with how to get it; without Claude Code
-    there is no butler and it says how to get one."""
-    from covey.app.about_panel import FEATURES, GROUPS
-    from covey.cards.about_panel import about_card
-    from covey.cards.settings_hub import folded_hub, tab_row
-    from covey.cards.welcome import BUTLER_WORDS, NO_CLAUDE
-
-    off = {"早晚汇总": "设 COVEY_DIGEST_TIMES=09:30,21:30（按北京时间）", "手上的事": "设 COVEY_PINNED_OVERVIEW=1",
-           "同时做几件事": "设 COVEY_BUTLER_TRACKS=1（要有管家）", "派发卡": "设 COVEY_DISPATCH_CARD=1",
-           "代答": "要一个带代答发送器的扩展（核心没有），再设 COVEY_PROXY_PROFILE",
-           "新话题带上最近话题的要点": "设 COVEY_WORKSPACE_GISTS=3（话题要点要整理专项开着才会写）",
-           "网页工作台": "要一个配套的网页应用，再设 COVEY_WEB=1 和 COVEY_WEB_CONFIG", "历史搜索": "设 COVEY_HISTORY_CMD=搜索命令的绝对路径",
-           "设备与机器状况": "设 COVEY_NODE_LISTEN=设备能连进来的监听地址", "我本来想找你的事": "设 COVEY_PATROL=shadow（只记不打扰）"}
-    details = {"敏感词脱敏": ("词表在「脱敏」，话题开了才替换", ""), "管家": ("", "COVEY_BUTLER"), "专项": ("", "COVEY_PROJECTS"),
-               "看板": ("", "COVEY_BOARD"), "记忆": ("", "COVEY_MEMORY、COVEY_KNOWLEDGE"),
-               "负责人自己往下推": ("", "COVEY_PROJECT_AUTOWAKE 等四个"), "限流后自动继续": ("", "COVEY_AUTO_RETRY_LONG")}
-    features = [{"name": name, "group": group, "good": good, "on": name not in off,
-                 "line": off.get(name) or details.get(name, ("", ""))[0], "switch": details.get(name, ("", ""))[1]}
-                for name, group, good, _ in FEATURES]
-    view = {"host": "devbox", "harnesses": ["Claude Code", "Codex"], "down": [["Codex", "没登录"]],
-            "groups": [list(group) for group in GROUPS], "features": features, "extensions": [], "state_dir": "/absolute/state"}
-    why, how = BUTLER_WORDS[NO_CLAUDE]
-    no_butler = [{**row, "on": False, "line": f"{why}；{how}"} if row["name"] in ("管家", "回退一步") else row for row in features]
-    return {"about": about_card("c" * 24, view, top=[tab_row("about", "c" * 24, FULL_TABS)]),
-            "about_no_butler": about_card("c" * 24, {**view, "harnesses": ["Codex"], "down": [], "features": no_butler,
-                                                     "extensions": ["covey_internal"], "notice": "⚠️ 仅机器人主人可以看这一页。"},
-                                          top=[tab_row("about", "c" * 24, [t for t in FULL_TABS if t != "main"])]),
-            "about_folded": folded_hub("about", "c" * 24, FULL_TABS)}
 
 
 def overview_cards():
@@ -1489,7 +1263,8 @@ def overview_cards():
                          {"label": "专项「迁库」", "title": "", "topic": "lead", "project": "a1b2c3d4e5f6", "tone": "stopped",
                           "at": FROZEN - 1200, "line": "token 用完了 · 在看板上点「继续」接着做"}],
              "result": [{"label": "T392", "title": "看板", "status": "done", "at": FROZEN - 800, "seen": False,
-                         "tone": "result", "line": "改好了"}],
+                         "tone": "result", "line": "改好了",
+                         "delivery": {"layer": "shipping", "stage": "queued_release", "phase": "排队测试"}}],
              "cancelled": [{"label": "T393", "title": "日志", "status": "cancelled", "at": FROZEN - 900, "seen": True,
                             "tone": "cancelled", "line": "被停止了"}],
              "running": [{"label": "T391", "title": "logid", "harness": "Codex", "workspace": "DataLab",
@@ -1507,7 +1282,7 @@ def overview_cards():
     empty = {"counts": {"waiting": 0, "result": 0, "running": 0}, "pinned": 0, "waiting": [], "result": [],
              "running": [], "stale": []}
     view = {"waiting": [], "running": [], "ended": []}
-    # The butler's question waits under 等你 too, under its speaker (core/board_read.py top_questions).
+    # The butler's question waits under 等你 too, under its speaker (core/board_read.py waits).
     butler_waiting = {"waiting": [{"label": "管家", "title": "", "ask": "现在部署吗？", "since": FROZEN - 60},
                                   {"label": "T396", "title": "你为啥没有pin？", "ask": "置顶汇总卡", "since": FROZEN - 180}],
                       "running": [], "ended": []}
@@ -1520,13 +1295,21 @@ def overview_cards():
     # Without the board: what stopped and what may be stuck, each a part of its own after 等你 (P0-1, P0-2, B4), and the
     # band's grey line does not say nothing runs while something does (P0-10).
     asking = {**view, "stopped": [{"label": "T397", "title": "迁库", "status": "failed", "at": FROZEN - 900, "tone": "stopped",
-                                   "line": "这一轮没有成功；可以接着做，或先看原因；停在：跑全量",
+                                   "line": "这一轮停住了，没查到具体原因；可以接着做，或先看原因；停在：跑全量",
                                    "url": "https://applink.feishu.cn/t/397"}],
               "running": [{"label": "T398", "title": "跑评测", "harness": "Codex", "workspace": "DataLab", "status": "running",
                            "started": FROZEN - 7200, "phase": "跑评测", "progress": ["可能卡住了"], "stuck": True},
                           {"label": "T399", "title": "写文档", "harness": "Claude Code", "workspace": "covey",
                            "status": "running", "started": FROZEN - 600, "phase": "改 README", "stuck": False}]}
     calm = {**view, "running": asking["running"][1:]}
+    # 待拍板 (等你) and 报错停住 (停住了, 可能卡住) apart, a line between them; a result tagged with where its commits are
+    # (core/delivery_state.py: on their way blue, live green, a stopped release red, a commit nothing here follows grey).
+    decide_and_errors = {**asking, "waiting": butler_waiting["waiting"][1:]}
+    delivered = {**view, "ended": [
+        {**ended["ended"][1], "delivery": {"layer": "shipping", "stage": "releasing", "phase": "自动测试中"}},
+        {**ended["ended"][2], "label": "T393", "delivery": {"layer": "live", "stage": "live", "phase": "已生效"}},
+        {**ended["ended"][2], "label": "T392", "delivery": {"layer": "shipping", "stage": "held", "phase": "自动上线暂停", "held": True}},
+        {**ended["ended"][2], "label": "T391", "delivery": {"layer": "shipping", "stage": "committed", "phase": "已提交待部署"}}]}
     # Every row opens what it is about (T657 B5): a running task's and a result's card too; 整理专项's proposals waiting
     # are 等你, counted and listed as the 看板 lists them (B3); the web page's link on the last line (B9).
     proposals = [{"id": "b84c9a1e00000000", "name": "提示词优化", "goal": "各环节新提示词验证通过",
@@ -1534,8 +1317,13 @@ def overview_cards():
     linked = {**view, "proposals": proposals, "web": "https://example.invalid/app/covey",
               "running": [{**asking["running"][1], "url": "https://applink.feishu.cn/t/399"}],
               "ended": [{**ended["ended"][1], "url": "https://applink.feishu.cn/t/395"}]}
+    live_projects = [{"id": "a1b2c3d4e5f6", "name": "把订单库迁到新集群", "state": "running",
+                      "line": "周末前切完", "url": "https://applink.feishu.cn/p/a1b2c3d4e5f6"}]
     return {"pinned_board": overview_card({**view, "board": board}, FROZEN, "14:40"),
+            "pinned_board_projects": overview_card({**view, "projects": live_projects,
+                                                    "board": {**board, "projects": live_projects}}, FROZEN, "14:40"),
             "overview_linked": overview_card(linked, FROZEN, "14:40"),
+            "overview_projects": overview_card({**linked, "projects": live_projects}, FROZEN, "14:40"),
             "pinned_board_proposals": overview_card({**view, "web": "https://example.invalid/app/covey", "board": {
                 **board, "counts": {**board["counts"], "waiting": 3}, "proposals": proposals}}, FROZEN, "14:40"),
             "overview_ended": overview_card(ended, FROZEN, "14:40"),
@@ -1546,7 +1334,9 @@ def overview_cards():
             "overview_first_use": overview_card({**view, "first_use": True}, FROZEN, "14:40"),
             "pinned_board_first_use": overview_card({**view, "board": empty, "first_use": True}, FROZEN, "14:40"),
             "overview_stopped_stuck": overview_card(asking, FROZEN, "14:40"),
-            "overview_running_only": overview_card(calm, FROZEN, "14:40")}
+            "overview_running_only": overview_card(calm, FROZEN, "14:40"),
+            "overview_decide_and_errors": overview_card(decide_and_errors, FROZEN, "14:40"),
+            "overview_delivered": overview_card(delivered, FROZEN, "14:40")}
 
 
 def digest_cards():
@@ -1556,7 +1346,7 @@ def digest_cards():
     def old_row(label, title, state, took, seen=False):  # As an older release saved a view (its link in its label).
         return {"label": label, "title": title, "state": state, "took": took, "seen": seen}
 
-    def row(label, title, state, took, line, meta, url="", **fields):  # As app/digest.py collect and tick give it now.
+    def row(label, title, state, took, line, meta, url="", **fields):  # As app/panels/digest.py collect and tick give it now.
         return {"topic": label.lower(), "label": label, "title": title, "state": state, "took": took, "line": line,
                 "meta": meta, "url": url, **fields}
 
@@ -1568,7 +1358,7 @@ def digest_cards():
             "running": [row("T390", "重构", "跑全量 · 预计还要约 40 分钟", "已运行 1小时5分", "现在：跑全量",
                             ["4/7 步", "预计还要约 40 分钟", "2 分钟前有动静", "已跑 1 小时 5 分钟"], "https://applink.feishu.cn/t/390",
                             card="om_t390", stuck=False)],
-            "done": [row("T394", "群晖公钥", "停住了", "用时 2分10秒", "这一轮没有成功；可以接着做，或先看原因",
+            "done": [row("T394", "群晖公钥", "停住了", "用时 2分10秒", "这一轮停住了，没查到具体原因；可以接着做，或先看原因",
                          ["20:31 停", "下一步：在任务卡上点「检查并继续」"], "https://applink.feishu.cn/t/394c", card="om_t394",
                          status="failed", tone="stopped", seen=False),
                      row("T393", "日志", "做完", "用时 45秒", "日志切到新目录了", ["用时 1 分钟"], "https://applink.feishu.cn/t/393",
@@ -1581,7 +1371,7 @@ def digest_cards():
                                   "你为啥没有pin？", "等你：置顶汇总卡", "等了 3分00秒")],
               "running": [old_row("T390", "重构", "跑全量 · 预计还要约 40 分钟", "已运行 1小时5分")],
               "done": [old_row("T394", "群晖公钥", "停住了", "用时 2分10秒"), old_row("T393", "日志", "做完", "用时 45秒", seen=True)]}
-    from covey.app.digest import cleared
+    from covey.app.panels.digest import cleared
 
     old = {**view, "dismissable": True, "done": view["done"][:2],
            "stale": [{"topic": f"t{n}", "label": f"T{n}", "title": "旧问题"} for n in (370, 371, 372)]}
@@ -1597,13 +1387,16 @@ def digest_cards():
                                                                    "url": "https://applink.feishu.cn/t/488"}]}],
                                  "web": "https://example.invalid/app/covey"}),
             "done_only": digest_card({**view, "waiting": [], "running": [], "done": view["done"][:1]}),
+            # 记忆：待审核 N 条 with the link to the page's 记忆, 待审核 on its top (app/panels/digest.py review_view).
+            "memory_review": digest_card({**view, "waiting": [], "running": [], "done": view["done"][:1],
+                                          "review": {"pending": 3, "url": "https://covey.example.test/settings/memory"}}),
             # Results not seen that ended before the digest before are listed too, the heading says how many.
             "older_unseen": digest_card({**view, "waiting": [], "running": [], "done": view["done"][:2], "older": 1}),
             "old_questions": digest_card(old),
             "after_dismiss": digest_card(cleared(old, {"t370", "t371", "t372"})),
             # 撤销 on the line it left (``cleared_taken``: what it puts back); a view saved before it has no button.
             "after_dismiss_undo": digest_card(cleared(old, {"t370", "t371", "t372"}, FROZEN + 60)),
-            # The bot menu's 看板 (app/digest.py board): the same card at any time, and with nothing to list.
+            # The bot menu's 看板 (app/panels/digest.py board): the same card at any time, and with nothing to list.
             "asked": digest_card({**old, "asked": True}),
             "asked_empty": digest_card({"slot": FROZEN, "since": FROZEN - 3 * 3600, "waiting": [], "stale": [],
                                         "running": [], "done": [], "asked": True}),
@@ -1618,14 +1411,14 @@ def digest_cards():
                             {"topic": "c", "label": "T519", "title": "从追问记录盘点 Covey 痛点", "url": "https://applink.feishu.cn/t/519c",
                              "card": "om_t519", "line": "现在：在审看板", "meta": ["35 分钟前有动静"], "stuck": True}],
                 "done": [{"topic": "d", "label": "T525", "title": "修 Covey开发机重启后自启", "url": "https://applink.feishu.cn/t/525c",
-                          "card": "om_t525", "status": "failed", "line": "这一轮没有成功；可以接着做，或先看原因；停在：等你选插件形态",
+                          "card": "om_t525", "status": "failed", "line": "这一轮停住了，没查到具体原因；可以接着做，或先看原因；停在：等你选插件形态",
                           "meta": ["20:31 停", "下一步：在任务卡上点「检查并继续」"], "seen": False},
                          {"topic": "e", "label": "T528", "title": "提炼两群 AI 高手的认知", "status": "done", "line": "炼化完了",
                           "url": "https://applink.feishu.cn/t/528",
                           "meta": [], "seen": False, "state": "做完", "took": "用时 19分22秒"},
                          {"topic": "f", "label": "T527", "title": "修停止慢和任务卡重复", "status": "done", "seen": True,
                           "state": "做完", "took": "用时 11分26秒"}],
-                "projects": [{"name": "数据包生产链路提示词优化", "goal": "各环节新提示词验证通过并合入", "topics": ["g"],
+                "projects": [{"id": "a1b2c3d4e5f6", "name": "数据包生产链路提示词优化", "goal": "各环节新提示词验证通过并合入", "topics": ["g"],
                               "waiting": 1, "running": 0, "stopped": 0, "url": "https://applink.feishu.cn/t/600"}],
                 "proposals": 1, "tidy": {}, "stamp": "20:59", "done_since": "09:30",
                 "pending": [{"id": "b84c9a1e00000000", "name": "数据包生产链路提示词优化", "goal": "各环节新提示词验证通过并合入 !248",
@@ -1641,6 +1434,9 @@ def digest_cards():
                              {"name": "旧的上线收尾", "goal": "", "topics": ["u"], "waiting": 0, "running": 0, "stopped": 0,
                               "folded": True, "url": "https://applink.feishu.cn/t/650"}]}),
             "board_empty": board_card({"waiting": [], "stale": [], "running": [], "done": [], "stamp": "08:00"}),
+            # 对账 gave up sending two cards (F-B14): one grey line under 等你.
+            "board_unsent": board_card({"waiting": [], "stale": [], "running": [], "done": [], "stamp": "08:00",
+                                        "unsent": ["T12", "T15"]}),
             # Nothing to list, told apart (T604 #53): the owner never had a topic; a record from 08:00 drawn later.
             "board_first_use": board_card({"waiting": [], "stale": [], "running": [], "done": [], "stamp": "08:00",
                                            "at": FROZEN, "first_use": True}),
@@ -1661,18 +1457,18 @@ def digest_cards():
                                                  "tone": "cancelled", "state": "已取消", "took": "用时 2分0秒"},
                                                 {"topic": "l", "label": "T533", "title": "看板", "status": "done",
                                                  "tone": "done", "state": "做完", "took": "用时 9分0秒", "seen": True}]}),
-            # A stopped row whose record takes 检查并继续 on has it as its button (T657 B10); 重新投递结果 for a result that did
-            # not go out; one without (a pending automatic retry, a refusal) keeps 去任务卡. The web page's link (B9).
+            # A stopped row has 去任务卡 (its 检查并继续 button was taken off, T898; an old view's ``recover`` is ignored).
+            # The web page's link (B9).
             "board_recover": board_card({"waiting": [], "stale": [], "running": [], "stamp": "08:00", "can_dismiss": True,
                                          "web": "https://example.invalid/app/covey",
                                          "done": [{"topic": "c" * 16, "label": "T551", "title": "跑全量", "status": "failed",
-                                                   "tone": "stopped", "line": "这一轮没有成功；可以接着做，或先看原因",
+                                                   "tone": "stopped", "line": "这一轮停住了，没查到具体原因；可以接着做，或先看原因",
                                                    "meta": ["07:40 停"], "url": "https://applink.feishu.cn/t/551c", "card": "om_t551",
                                                    "recover": {"action": "continue", "label": "检查并继续", "job": 41}},
                                                   {"topic": "d" * 16, "label": "T552", "title": "发结论", "status": "failed",
-                                                   "tone": "stopped", "line": "结果没能发出去；可以重新投递",
+                                                   "tone": "stopped", "line": "结果没能发出去；可以重新发送",
                                                    "meta": ["07:41 停"], "url": "https://applink.feishu.cn/t/552c", "card": "om_t552",
-                                                   "recover": {"action": "continue", "label": "重新投递结果", "job": 42}},
+                                                   "recover": {"action": "continue", "label": "重新发送", "job": 42}},
                                                   {"topic": "e" * 16, "label": "T553", "title": "限流", "status": "failed",
                                                    "tone": "stopped", "line": "上游限流，08:10 自动重试",
                                                    "meta": ["07:42 停"], "url": "https://applink.feishu.cn/t/553c", "card": "om_t553"}]},
@@ -1681,7 +1477,7 @@ def digest_cards():
             # owner stopped 已停止; a stopped topic of a live project is listed under 停住了 too (it asks for him).
             "board_halted_project": board_card({"waiting": [], "stale": [], "running": [], "stamp": "08:00",
                                                 "done": [{"topic": "pm", "label": "T541", "title": "改写大表", "status": "failed",
-                                                          "tone": "stopped", "line": "这一轮没有成功；可以接着做，或先看原因",
+                                                          "tone": "stopped", "line": "这一轮停住了，没查到具体原因；可以接着做，或先看原因",
                                                           "url": "https://applink.feishu.cn/t/541c", "card": "om_t541"}],
                                                 "projects": [{"id": "a1b2c3d4e5f6", "name": "把订单库迁到新集群", "goal": "周末前切完",
                                                               "topics": ["pl", "pm"], "waiting": 0, "stopped": 1, "stuck": 0,
@@ -1701,7 +1497,7 @@ def digest_cards():
                              "stuck": n % 2 == 0} for n in range(18)],
                 "done": [{"topic": f"d{n}", "label": f"T{740 + n}", "title": "结束的事" * 3, "url": f"https://applink.feishu.cn/t/d{n}",
                           "card": f"om_d{n}", "status": ("failed", "done", "done", "cancelled")[n % 4],
-                          "tone": ("stopped", "result", "done", "cancelled")[n % 4], "line": "这一轮没有成功；可以接着做，或先看原因",
+                          "tone": ("stopped", "result", "done", "cancelled")[n % 4], "line": "这一轮停住了，没查到具体原因；可以接着做，或先看原因",
                           "meta": ["20:31 停"], "state": "做完", "took": "用时 3分0秒"} for n in range(36)],
                 "projects": [*({"id": f"{n:012x}", "name": f"专项 {n}", "goal": "目标" * 10, "topics": [f"pt{n}"], "waiting": 1,
                                 "stopped": 1, "stuck": 0, "running": 1, "url": f"https://applink.feishu.cn/t/p{n}",
@@ -1710,7 +1506,7 @@ def digest_cards():
                                 "stopped": 0, "stuck": 0, "running": 0, "folded": True, "url": f"https://applink.feishu.cn/t/f{n}"}
                                for n in range(30))],
                 "tidy": {}, "stamp": "20:59", "done_since": "09:30"}),
-            # 到点回来看 (COVEY_REVISIT=1, app/revisits.py): a topic waiting for its time with 取消, one being looked at now.
+            # 到点回来看 (COVEY_REVISIT=1, app/panels/revisits.py): a topic waiting for its time (its 取消 button was taken off, T898), one being looked at now.
             "board_revisits": board_card({"waiting": [], "stale": [], "done": [], "stamp": "08:00",
                                           "running": [{"topic": "r", "label": "T42", "title": "跑全量", "line": "现在：在跑测试",
                                                        "url": "https://applink.feishu.cn/t/42", "meta": ["3/5 步"]}],
@@ -1719,47 +1515,49 @@ def digest_cards():
                                                         "url": "https://applink.feishu.cn/t/40", "fired": False},
                                                        {"topic": "x", "label": "T41", "title": "等 CI", "at": "08:00",
                                                         "look": "", "set_at": 1795000001.0, "url": "", "fired": True}]}),
-            # 我本来想找你的事 (COVEY_PATROL=shadow): what the butler would have acted on, under the other parts.
+            "board_bg_commands": board_card({"waiting": [], "stale": [], "done": [], "running": [], "stamp": "15:30",
+                                             "bg_commands": [{"topic": "b1", "label": "T43", "title": "跑评测", "count": 2,
+                                                              "pending": 0, "since": "15:20",
+                                                              "url": "https://applink.feishu.cn/t/43"}],
+                                             "revisits": [{"topic": "w", "label": "T40", "title": "盯训练", "at": "16:00",
+                                                           "look": "看结果", "set_at": 1795000000.5,
+                                                           "url": "https://applink.feishu.cn/t/40", "fired": False}]}),
             # 整理专项 on (cards/project_proposal.py board_rows): the projects and the 整理专项 button.
             "tidy": digest_card({**view, "tidy": {"projects": ["账号额度运行台", "DataLab Prompt 优化"]}}),
             "tidy_none": digest_card({**view, "tidy": {"projects": []}}),
-            "wanted": digest_card({**view, "wanted": [
-                {"what": "T396 你为啥没有pin？：有个问题等了你 3小时0分", "why": "你一直没回，像是卡住了", "would": "主动来问你"},
-                {"what": "专项「重构」有事没人动，已经 1天0小时 没有进展", "why": "收件箱有回执没人读", "would": "叫醒负责人看一眼"}]}),
             **evening_digest_cards(view)}
 
 
 def evening_digest_cards(view):
-    """The evening digest's own parts (app/digest.py daily; T604 #1, #45, #28): 本周找你 and 今天代答 after the three parts, then
-    你反复说的 with an open candidate (its 记下 / 不用), one written, one set aside and one 记下 refused; with only a
-    candidate (the card is sent for it alone); and its Markdown."""
+    """The evening digest's own parts (app/panels/digest.py daily; T604 #1, #45): 本周找你 and 今天代答 after the three parts, then
+    整理记忆 with 撤销 and the 待审核 line; with only 整理记忆 (the card is sent for it alone), after 撤销, and its Markdown.
+    A view of before (``remember``, ``wanted``, rules in 整理记忆) is drawn without them."""
     from covey.cards.digest import digest_card, digest_text
 
-    remember = [{"id": "c0a1b2c3d", "text": "回答先给结论，细节放后面", "labels": ["T396", "T401"],
-                 "sources": "[T396](https://applink.feishu.cn/client/thread/open?open_chat_id=oc_fake_chat)、T401",
-                 "workspace": "covey", "state": "open"},
-                {"id": "c1a2b3c4d", "text": "测试没跑全量不说通过", "labels": ["T402", "T405"], "workspace": "", "state": "saved"},
-                {"id": "c2a3b4c5d", "text": "周报用表格", "labels": ["T403", "T404"], "workspace": "", "state": "declined"},
-                {"id": "c3a4b5c6d", "text": "别用表情", "labels": ["T406", "T407"], "workspace": "", "state": "open",
-                 "error": "这一组的记忆已有 30 条，先在菜单「设置」→「记忆」里删掉不用的"}]
-    evening = {**view, "reached": {"questions": 9, "stopped": 3}, "proxy": {"sent": 5, "unsent": 1}, "remember": remember}
+    tidied = {"run": "t0a1b2c3d", "away": {"idle": 1, "done": 8, "foreign": 2}, "undone": False}
+    evening = {**view, "reached": {"questions": 9, "stopped": 3}, "proxy": {"sent": 5, "unsent": 1}, "memory_tidy": tidied,
+               "review": {"pending": 3, "url": "https://covey.example.com/settings/memory"}}
     alone = {"slot": FROZEN, "since": FROZEN - 9.5 * 3600, "waiting": [], "stale": [], "running": [], "done": [],
-             "reached": {"questions": 0, "stopped": 0}, "remember": remember[:1]}
-    return {"evening": digest_card(evening), "evening_candidate_alone": digest_card(alone),
-            "evening_text": {"text": digest_text(evening)}}
+             "reached": {"questions": 0, "stopped": 0}, "memory_tidy": tidied}
+    undone = {**alone, "memory_tidy": {**tidied, "undone": True}}
+    older = {**evening, "remember": [{"id": "c0a1b2c3d", "text": "回答先给结论", "labels": ["T396"], "workspace": "", "state": "open"}],
+             "wanted": [{"what": "T396 等了你 3小时0分", "why": "你一直没回", "would": "主动来问你"}]}
+    return {"evening": digest_card(evening), "evening_tidy_alone": digest_card(alone), "evening_tidy_undone": digest_card(undone),
+            "evening_of_before": digest_card(older), "evening_text": {"text": digest_text(evening)}}
 
 
 def app_setup_cards():
     """飞书应用待补 (cards/app_setup.py): the offer, with and without reviewed scopes and a full menu, the run's
     steps with the QR prompt, the result after a published run and after one stopped at a step."""
-    from covey.app.app_setup import need_dict
+    from covey.app.panels.app_setup import need_dict
     from covey.cards.app_setup import offer_card, progress_card, result_card, skipped_card, unavailable_card
     from covey.core import app_manifest
 
-    needs = [need for need in app_manifest.required({"COVEY_DIGEST_TIMES": "09:30",
-                                                      "COVEY_GROUP_ALL_MESSAGES": "1"})
+    needs = [need for need in app_manifest.required({"COVEY_DIGEST_TIMES": "09:30"}, bottom_menu=True)
              if need.name in ("application.bot.menu_v6", "im:message", "drive:file:upload", "weekly_usage",
-                              "bridge_settings", "digest_board", "im:message.group_msg")]
+                              "digest_board")]
+    # No core need is reviewed any more (T987): a stand-in reviewed scope draws the review part of the card.
+    needs.append(app_manifest.Need("scope", "im:message.group_msg", "群聊免@ 收群里全部消息", review=True))
     offer = [need_dict(n) for n in needs if not n.review]
     review = [need_dict(n) for n in needs if n.review]
     view = {"offer": offer, "review": [], "full": [], "version": "1.0.11", "digest": "0123456789abcdef"}
@@ -1780,7 +1578,7 @@ def app_setup_cards():
 def welcome_cards():
     """The welcome card (cards/welcome.py): with the butler; without it (Claude Code not enabled, a Harness not logged
     in); and after a click, one example sent and one that did not go out, with its line."""
-    from covey.app.welcome import EXAMPLES, TOPIC_EXAMPLES
+    from covey.app.panels.welcome import EXAMPLES, TOPIC_EXAMPLES
     from covey.cards.welcome import FAILED, NO_CLAUDE, SENT, welcome_card
 
     view = {"host": "devbox", "harnesses": ["Codex", "Claude Code"], "down": [], "workspace": "work",
@@ -1806,7 +1604,7 @@ def web_login_cards():
 
 def project_cards():
     """The 专项卡 (cards/project_card.py): the live card in each state, and the lines it shrinks to."""
-    from covey.cards import project_card as pc, triage_card
+    from covey.cards import project_card as pc
 
     link = "https://applink.feishu.cn/client/thread/open?open_chat_id=oc_x&open_thread_id=omt_x"
     ask = "https://applink.feishu.cn/client/chat/open?openChatId=oc_x&position=76"
@@ -1820,17 +1618,19 @@ def project_cards():
         outputs=("**开始** 09:12　**已运行** 2小时3分", "**token** 33万"), ask_text="把订单库迁到新集群，周末前要有结果",
         ask_at="09:10", ask_url=ask)
     full = pc.Project(**{**work.__dict__, "triage": ("09:40 答了：用哪个库版本？", "10:05 转给你：能不能停服务？"),
-                         "memory": (("m1", "迁移窗口在周六凌晨"), ("m2", "旧集群只读到周日")),
+                         "memory": (("m1", "迁移窗口在周六凌晨"), ("m2", "旧集群只读到周日")), "memory_counts": (2, 1),
+                         "memory_url": "https://covey.example.test/settings/memory?scope=p%3Aa1b2c3d4e5f6",
                          "library": (("迁移方案.md",), ("表清单.csv",))})
     many = tuple(pc.Member(f"{index:02x}" * 3 + "0" * 10, pc.DONE if index % 3 else pc.RUNNING, f"T{600 + index}", f"话题 {index}",
                            "做完了", "5分00秒") for index in range(11))
     # A member that failed (停住了, open, why), one the owner stopped (已停止), one that may be stuck (P0-1, T647).
-    ended = (pc.Member("d4e5f6" + "0" * 10, pc.STOPPED, "T504", "改写大表", "这一轮没有成功；可以接着做，或先看原因；停在：第 3 张表",
+    ended = (pc.Member("d4e5f6" + "0" * 10, pc.STOPPED, "T504", "改写大表", "这一轮停住了，没查到具体原因；可以接着做，或先看原因；停在：第 3 张表",
                        "20分00秒", link),
              pc.Member("e5f6a7" + "0" * 10, pc.CANCELLED, "T505", "导出旧数据", "被停止了", "1分00秒", link),
              pc.Member("f6a7b8" + "0" * 10, pc.STUCK, "T506", "核对行数", "第 1/2 步：逐表比对", "40分00秒", link))
     return {"running": pc.project_card(work),
             "running_full": pc.project_card(full),
+            "running_lead_turn": pc.project_card(pc.Project(**{**work.__dict__, "lead_running": True})),  # 停这一轮 (F-B6).
             # The lead's speaker row with its picture (T657 B2), what waits for the owner as a band opening the question card.
             "waiting": pc.project_card(pc.Project(**{**full.__dict__, "status": pc.WAITING, "members": threads,
                                                      "need": "按日期还是按租户分区？", "need_from": "T503", "need_url": ask,
@@ -1838,7 +1638,7 @@ def project_cards():
             # A guard's pause: 停住了 and why, red (P0-3); the owner's own stop: 已停止, grey.
             "paused": pc.project_card(pc.Project(**{**work.__dict__, "status": pc.STOPPED, "reason": "token 用完了",
                                                     "lead_state": "停住了 · token 用完了"})),
-            "stopped_by_owner": pc.project_card(pc.Project(**{**work.__dict__, "status": pc.CANCELLED, "lead_state": "待命"})),
+            "stopped_by_owner": pc.project_card(pc.Project(**{**work.__dict__, "status": pc.CANCELLED, "lead_state": "空闲"})),
             "members_ended": pc.project_card(pc.Project(**{**work.__dict__, "members": threads[:1] + ended})),
             "many_threads": pc.project_card(pc.Project(**{**full.__dict__, "members": many})),
             "line_done": pc.settled_card("把订单库迁到新集群", url=link),
@@ -1850,12 +1650,9 @@ def project_cards():
             "line_merged": pc.merged_card("把订单库迁到新集群", link),
             # Nothing to do for COVEY_PROJECT_IDLE_DAYS: the project folds away into one line until new work opens it again.
             "line_idle": pc.idle_card("把订单库迁到新集群", 7),
-            # COVEY_PROJECT_TRIAGE=1: a row of an answer the lead gave has the 不对 button, and the form it opens.
+            # COVEY_PROJECT_TRIAGE=1: a row of an answer the lead gave is a plain line (its 不对 button was taken off, T898).
             "running_triage": pc.project_card(pc.Project(**{**full.__dict__, "triage": (
                 ("09:40 答了：T501 · 用哪个库版本？ → 新版", "c" * 16), "10:05 转给你：T503 · 能不能停服务？（碰到硬闸）")})),
-            "triage_fix_form": triage_card.fix_form("T501 · 用哪个库版本？ → 新版", {"project_id": "a1b2c3d4e5f6", "topic_id": "f" * 32,
-                                                                              "token": "c" * 16}),
-            "triage_fixed": triage_card.fixed_card("T501 · 用哪个库版本？ → 新版 → 这类库版本的事要等我看过再定"),
             "ask_tokens": pc.ask_card("把订单库迁到新集群", "token 用到上限 1000 万", project_id="a1b2c3d4e5f6", lead_topic="f" * 32,
                                       note="在做的 2 个话题已请它们停下。"),
             "ask_wakes": pc.ask_card("把订单库迁到新集群", "负责人连续叫醒 30 次没有你的消息", project_id="a1b2c3d4e5f6",
@@ -1865,6 +1662,19 @@ def project_cards():
             "line_asked_finish": pc.asked_card("把订单库迁到新集群", "62 分钟没有进展", "finish"),
             "line_asked_stop": pc.asked_card("把订单库迁到新集群", "负责人连续叫醒 30 次没有你的消息", "stop"),
             "line_asked_elsewhere": pc.asked_card("把订单库迁到新集群", "62 分钟没有进展")}
+
+
+def promote_samples():
+    from covey.cards import topic_promote as pc
+    view = {"topic": "b2" * 16, "row": {"label": "T518", "title": "RLAC 质检 review wiki",
+                                        "link": "https://applink.feishu.cn/client/thread/open?t=518",
+                                        "essence": "把 RLAC 质检做成能复核的流程", "now": "2.0.31 开发中，10 个 Bench 静态跑完一半。",
+                                        "days": 1.2, "turns": 10},
+            "why": "起初是看资料、写文档，现在要改代码、建 MR 或跑实验", "name": "RLAC 质检 review wiki", "state": pc.OPEN}
+    return {"promote_open": pc.promote_card(view),
+            "promote_done": pc.promote_card({**view, "name": "RLAC 质检优化", "state": pc.DONE,
+                                             "note": "已转成专项「RLAC 质检优化」：专项卡在聊天区，负责人接着统筹，这个话题照常做。"}),
+            "promote_skipped": pc.promote_card({**view, "state": pc.SKIPPED, "note": "不管了：这个话题照常做，不会再提醒。"})}
 
 
 def tidy_cards():
@@ -1900,6 +1710,8 @@ def tidy_cards():
                                                       "goal": "额度看得准、异常即时置顶", "why": "一直在迭代同一个运行台"})}
     return {**cards_, "proposal_first": tc.proposal_card(view),
             "proposal_ask_auto": tc.proposal_card({**view, "first": False, "ask_auto": True, "accepted": 5}),
+            # 转成专项提醒 (cards/topic_promote.py, T1213): an ordinary topic grown big, offered in its own thread; then decided.
+            **promote_samples(),
             "proposal_declined": tc.proposal_card({**view, "state": "declined", "lesson": True,
                                                    "note": "不建了：这几个话题不会再这样提，等又多出相关的话题才会再提。"}),
             "proposal_done": tc.proposal_card({**view, "state": "done", "note": "已建专项「DataLab Prompt 优化」：专项卡在聊天区，负责人接着跟进。"}),
@@ -1919,6 +1731,15 @@ def tidy_cards():
                 "skipped_md": True}),
             "tidy_nothing": tc.tidy_card({"run": "r", "state": "done", "scope": "Covey"}),
             "tidy_failed": tc.tidy_card({"run": "r", "state": "failed", "why": "判断超时了"}),
+            # T884 (the owner's choice A): the reason through which Harness, what to do next and its buttons by the kind.
+            "tidy_failed_login": tc.tidy_card({"run": "r", "state": "failed", "why": "Codex 登录失效或没有权限",
+                                               "why_code": "authentication_error", "via": "codex", "model": "gpt-6-astra"}),
+            "tidy_failed_refused": tc.tidy_card({"run": "r", "state": "failed", "why": "Claude Code 被官方内容安全拦了",
+                                                 "why_code": "policy_refusal", "via": "claude", "model": "sonnet"}),
+            "tidy_failed_timeout": tc.tidy_card({"run": "r", "state": "failed", "why": "Codex 判断超时了",
+                                                 "why_code": "timeout", "via": "codex", "retry": True}),
+            "tidy_failed_none": tc.tidy_card({"run": "r", "state": "failed", "why": "辅助模型选了不用模型",
+                                              "why_code": "none"}),
             "leave_answer": tc.lesson_card("已把这个话题移出专项「DataLab Prompt 优化」，以后它不会再被自动归进专项。",
                                            {"kind": tc.LESSON_KIND, "topic": "f" * 32, "project": "a1b2c3d4e5f6"}),
             "joined_line": tc.joined_card("DataLab Prompt 优化", "f" * 32, "a1b2c3d4e5f6"),
@@ -1928,23 +1749,12 @@ def tidy_cards():
 
 
 def node_cards_samples():
-    from covey.cards.node_cards import alert_card, alert_text, cleared_card, machine_lines
-    from covey.cards.node_panel import node_panel_card
-    from covey.cards.settings_hub import tab_row
+    from covey.cards.node_cards import alert_card, alert_text, cleared_card
 
     top = [{"comm": "rg", "rss": 160 << 30, "cpu": 98.5, "task": "k1"}, {"comm": "python3", "rss": 3 << 30}]
     mem = {"rule": "mem", "kind": "raise", "at": FROZEN - 300, "pct": 93.5, "used": 215 << 30, "limit": 230 << 30,
            "top": top}
     tasks = {"k1": "T512 · 任务 #4664"}
-    latest = {"cpu": {"pct": 12.0, "cores": 56.0}, "mem": {"pct": 41.0, "used": 94 << 30, "limit": 230 << 30},
-              "disk": [{"path": "/", "pct": 87.0}], "gpu": [{"util": 90}, {"util": 3}]}
-    rows = [{"alias": "local", "title": "本机", "local": True,
-             "line": machine_lines("本机", {"connected": True, "heard": FROZEN}, latest, online=True)[0], "grey": "内存 94.0 GiB / 230.0 GiB · 56 核"},
-            {"alias": "gpu1", "title": "训练机（gpu1）", "local": False,
-             "line": machine_lines("训练机（gpu1）", {"heard": FROZEN - 2220}, latest, online=False)[0], "grey": "最后：CPU 12% · 内存 41%"}]
-    data = {"address": "[2001:db8::1]:10603", "rows": rows}
-    view = {"token": "d" * 24, "revision": 3, "hub": True}
-    row = [tab_row("nodes", "d" * 24, ["workspace", "nodes", "redaction"])]
     return {
         "alert_mem": alert_card(mem, "本机", tasks),
         "alert_oom_text": alert_text({"rule": "oom", "kind": "once", "at": FROZEN, "count": 2, "pct": 97.0, "top": top},
@@ -1958,13 +1768,6 @@ def node_cards_samples():
         "alert_write": alert_card({"rule": "write:/absolute/data", "kind": "raise", "at": FROZEN, "path": "/absolute/data",
                                    "error": "Disk quota exceeded"}, "本机", {}),
         "cleared_mem": cleared_card(mem, "本机", tasks, FROZEN + 1500),
-        "panel": node_panel_card("d" * 24, view, data, top=row),
-        "panel_adding": node_panel_card("d" * 24, {**view, "adding": {"alias": "gpu2", "until": "19:30",
-                                        "command": "curl -fsSk --noproxy '*' --pinnedpubkey 'sha256//AAAA' "
-                                                   "'https://[2001:db8::1]:10603/join/TOKEN' | python3 -"}}, data, top=row),
-        "panel_confirm": node_panel_card("d" * 24, {**view, "confirm": "gpu1", "notice": "⏳ 正在经 ssh 登上 gpu2 安装节点…"},
-                                         data, top=row),
-        "panel_empty": node_panel_card("d" * 24, view, {"address": "", "rows": []}, top=row),
     }
 
 
@@ -1983,7 +1786,7 @@ def paged_cards():
         "\n\n```py\n" + "".join(f"print({n})\n" for n in range(40)) + "```")
     files = {"tag": "collapsible_panel", "element_id": "answer_artifacts", "expanded": False,
              "header": {"title": {"tag": "markdown", "content": "产物 1 个 · REPORT.md"}}, "elements": []}
-    inputs = input_parts("Claude Code", "Claude 自带", "Opus 5.5", "xhigh", None, "covey")
+    inputs = input_parts("Claude Code", "Claude 自带", "Opus 5.5", "xhigh", "covey")
     outputs = output_parts({"usage": {"input_tokens": 120000, "cache_read_input_tokens": 90000, "output_tokens": 3000}}, 100)
     block = ask_block("看板改成彩色块，字大一点", at="12:31", url="https://applink.feishu.cn/t/439", who="T439 改看板的颜色",
                       doing="done")
@@ -2008,13 +1811,36 @@ def paged_cards():
         }
 
 
+def project_slash_cards():
+    from covey.cards import project_slash as ps
+
+    rows = [
+        {"id": "2837148da5c3", "name": "产品打磨与界面体验优化", "state": "在做"},
+        {"id": "ea55a7eddec8", "name": "优化 Covey 回复表达", "state": "在做"},
+        {"id": "be0179bd853b", "name": "推理服务快速部署与扩缩容", "state": "停住"},
+    ]
+    many = rows + [
+        {"id": "31e968376c9b", "name": "写作规范与 Skills 整理", "state": "在做"},
+        {"id": "ef9e621aba53", "name": "评测集瓶颈定位与优化", "state": "在做"},
+        {"id": "cafe00112233", "name": "收起的专项样例", "state": "收起"},
+    ]
+    return {
+        "picker": ps.picker_card(rows),
+        "picker_empty": ps.picker_card([]),
+        "folded": ps.folded_picker_card(),
+        "disambig": ps.disambig_card("优化", rows[:2], "把这个按钮样式改一下", has_quote=True),
+        "not_found": ps.not_found_card("未知词", rows, "帮我查下报错", has_media=True),
+        "not_found_many": ps.not_found_card("未知词", many, "帮我查下报错"),
+        "opened": ps.opened_pick_card("产品打磨与界面体验优化", card_url="https://applink.feishu.cn/p/card"),
+    }
+
+
 GROUPS = {"task": task_cards, "trace": trace_panels, "launch": launch_cards, "question": question_cards,
           "proxy": proxy_cards, "steer": steer_cards, "recovery": recovery_cards, "rewind": rewind_cards,
-          "turn_export": turn_export_panels, "switch": switch_cards, "topic": topic_panels,
+          "switch": switch_cards, "topic": topic_panels,
           "weekly_usage": usage_cards, "menu": menu_panels, "main_topic": main_topic_cards, "main_task": main_task_cards, "status_card": status_cards_samples,
-          "main_thread": butler_panels, "settings": settings_cards,
           "overview": overview_cards, "digest": digest_cards, "app_setup": app_setup_cards, "welcome": welcome_cards, "web_login": web_login_cards,
-          "project": project_cards, "tidy": tidy_cards, "nodes": node_cards_samples, "group_ask": group_ask_cards,
+          "project": project_cards, "project_slash": project_slash_cards, "tidy": tidy_cards, "nodes": node_cards_samples,
           "pages": paged_cards}
 
 
@@ -2102,6 +1928,12 @@ class CardGoldenTests(unittest.TestCase):
         twice = {sample: sorted({name for name in found if found.count(name) > 1})
                  for sample, card in render().items() for found in [names(card, [])]}
         self.assertEqual({sample: dup for sample, dup in twice.items() if dup}, {})
+
+    def test_every_form_container_meets_cardkit_rules(self):
+        # CardKit rejects form containers without a submit button (300123), nested forms, or stray inputs.
+        bad = {sample: problems for sample, card in render().items()
+               for problems in [form_structure_problems(card)] if problems}
+        self.assertEqual(bad, {})
 
     def test_button_labels_follow_the_ui_rules(self):
         """docs/ui.md 6: a button's label has no emoji (a standard_icon is the icon) and none of the words the table

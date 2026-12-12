@@ -1,4 +1,4 @@
-"""The pinned board (app/pins.py) under 手上的事: which topics are pinned in which order, the steps from the pins
+"""The pinned board (app/panels/pins.py) under 手上的事: which topics are pinned in which order, the steps from the pins
 there to that order, the rounds that take them against a fake Feishu, and the card as its index."""
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ from unittest import mock
 
 from support.world import UnifiedCase
 from support.records import write_topic
-from covey.app import overview, pins
-from covey.app.pins import MAX_PINS, active_dismissed, board, buffered, choose, dismiss, plan
+from covey.app.panels import overview, pins
+from covey.app.panels.pins import MAX_PINS, active_dismissed, board, buffered, choose, dismiss, plan
 from covey.core import board_read
 from covey.core.board_read import KEEP_SEEN, ended_at
 from covey.core.topic_seen import PINNED_TOPICS_ENV, SEEN_FILE
@@ -518,13 +518,13 @@ class RoundTests(UnifiedCase):
     def test_off_unless_both_switches(self):
         (self.state / pins.RECORD).unlink()
         self.job("a", 1, topic="t1")
-        with mock.patch.dict(os.environ, {PINNED_TOPICS_ENV: ""}):
+        with mock.patch.dict(os.environ, {PINNED_TOPICS_ENV: "0"}):
             self.overview.tick(self.ctx, NOW)
             self.assertEqual(self.feishu.calls, [("pin", "om_index1")])  # The index card's own pin only.
             self.assertFalse((self.state / pins.RECORD).exists())
             card = self.app.messenger.create_and_send_card.call_args.args[2]
             self.assertNotIn("Pin 着", json.dumps(card, ensure_ascii=False))
-        with mock.patch.dict(os.environ, {overview.ENV: ""}):
+        with mock.patch.dict(os.environ, {overview.ENV: "0"}):
             self.assertNotIn("overview", dict(self.app.worker_targets()))
 
 
@@ -747,6 +747,30 @@ class DismissTests(RoundTests):
         self.tick(start + 60 + pins.DEMOTE)
         self.assertEqual(self.feishu.order(), [f"om_loop{cycles}", "om_run4", "om_run3", "om_res", "om_index1"])
 
+    def test_look_and_tick_run_inside_file_cache_reading(self):
+        from covey.core import file_cache
+
+        file_cache.enable()
+        self.addCleanup(file_cache.reset)
+        self.job("a", 1, timings={"backend_started": NOW - 60}, topic="t1")
+        seen = []
+        real_read = pins.read_object
+
+        def spy_read(*args, **kwargs):
+            seen.append(file_cache.active() is not None)
+            return real_read(*args, **kwargs)
+
+        with mock.patch.object(pins, "read_object", side_effect=spy_read):
+            self.overview.pins.look(self.state, "oc_dm", NOW)
+            look_seen = list(seen)
+            seen.clear()
+            self.overview.pins.tick(self.ctx, "oc_dm", {"chat_id": "oc_dm", "message_id": "om_index1",
+                                                        "pinned_at": NOW - 60}, NOW + pins.GAP)
+            tick_seen = list(seen)
+        self.assertEqual(look_seen, [True])
+        self.assertTrue(tick_seen and tick_seen[0] is True, tick_seen)
+        self.assertFalse(tick_seen[-1], tick_seen)  # Locked save() bypasses file_cache.
+
 
 class CardTests(unittest.TestCase):
     def test_the_index_card(self):
@@ -756,9 +780,9 @@ class CardTests(unittest.TestCase):
         card = overview_card(view, NOW)
         # The 看板's look (T604 #52): the band alone, the counts in the chat list's preview.
         (band,) = card["body"]["elements"]
-        self.assertIn("都在掌握中", json.dumps(band, ensure_ascii=False))
+        self.assertIn("暂无待处理", json.dumps(band, ensure_ascii=False))
         self.assertEqual(card["header"]["subtitle"]["content"], "私聊里在推进的事")
-        self.assertEqual(card["config"]["summary"]["content"], "手上的事 · 都在掌握中")
+        self.assertEqual(card["config"]["summary"]["content"], "手上的事 · 暂无待处理")
 
     def test_a_stop_without_a_pin_is_listed_by_who_stopped_it_not_with_the_results(self):
         """P0-1 (T647): 停住了 has a part of its own and counts among 要你处理; the owner's own stop is 已停止, background,

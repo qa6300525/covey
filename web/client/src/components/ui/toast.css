@@ -1,0 +1,76 @@
+/* 全站通知条样式（挂在 .cv 主题子树内）：严格消费暖石令牌，受控于 @layer ui / @layer phone，
+ * 浅色白底深字不发黑，桌面悬于输入框上方不压正文首行，手机撤销/动作钮热区 >= 44px。 */
+@layer ui {
+  .cv [data-sonner-toaster].cv-toaster {
+    z-index: var(--z-toast);
+    font-family: var(--font);
+  }
+
+  .cv [data-sonner-toaster].cv-toaster [data-sonner-toast][data-styled="true"] {
+    background: var(--surface);
+    color: var(--ink);
+    border: 1px solid var(--hairline-strong);
+    border-radius: var(--r-lg);
+    box-shadow: var(--elev-shadow);
+    padding: var(--sp-3) var(--sp-4);
+    font-size: var(--fs-sm);
+    line-height: var(--lh-ui);
+    gap: var(--sp-2);
+  }
+
+  .cv [data-sonner-toaster].cv-toaster [data-sonner-toast][data-styled="true"] [data-title] {
+    color: var(--ink);
+    font-size: var(--fs-sm);
+    font-weight: var(--fw-medium);
+    line-height: var(--lh-ui);
+  }
+
+  .cv [data-sonner-toaster].cv-toaster [data-sonner-toast][data-styled="true"] [data-description] {
+    color: var(--ink-2);
+    font-size: var(--fs-xs);
+    line-height: var(--lh-note);
+  }
+
+  .cv [data-sonner-toaster].cv-toaster [data-sonner-toast][data-styled="true"] [data-button] {
+    background: var(--btn-bg);
+    color: var(--btn-fg);
+    border: 0;
+    border-radius: var(--r-md);
+    min-height: 32px;
+    height: auto;
+    padding: var(--sp-1) var(--sp-3);
+    font-size: var(--fs-sm);
+    font-weight: var(--fw-medium);
+    line-height: var(--lh-ui);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+
+  .cv [data-sonner-toaster].cv-toaster [data-sonner-toast][data-styled="true"] [data-cancel] {
+    background: var(--bg-subtle);
+    color: var(--ink-2);
+  }
+
+  .cv [data-sonner-toaster].cv-toaster [data-sonner-toast][data-styled="true"] [data-close-button] {
+    background: var(--surface);
+    border-color: var(--hairline-strong);
+    color: var(--ink-2);
+  }
+}
+
+@layer phone {
+  .cv.m [data-sonner-toaster].cv-toaster [data-sonner-toast][data-styled="true"] {
+    padding: var(--sp-2) var(--sp-3);
+  }
+
+  .cv.m [data-sonner-toaster].cv-toaster [data-sonner-toast][data-styled="true"] [data-button],
+  .cv.m [data-sonner-toaster].cv-toaster [data-sonner-toast][data-styled="true"] [data-cancel] {
+    min-height: var(--hit);
+    min-width: 56px;
+    padding: 0 var(--sp-3);
+    font-size: var(--fs-sm);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+}

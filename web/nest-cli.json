@@ -12,13 +12,6 @@
         "filenames": ["server", "shared"],
         "stripLeadingPaths": false
       }
-    },
-    "assets": [
-      {
-        "include": "capabilities/**/*.json",
-        "outDir": "dist/server",
-        "watchAssets": true
-      }
-    ]
+    }
   }
 }

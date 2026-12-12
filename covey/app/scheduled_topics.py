@@ -18,7 +18,8 @@ from __future__ import annotations
 import datetime
 import time
 
-from covey.app import butler_topics, project_loop
+from covey.app.butler import butler_topics
+from covey.app.project import project_loop
 from covey.core import projects
 from covey.core import scheduled_topics as records
 from covey.core.butler_requests import Request

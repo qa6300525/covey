@@ -1,4 +1,4 @@
-"""早晚汇总 (app/digest.py, cards/digest.py): off unless COVEY_DIGEST_TIMES lists a time; which time is due
+"""早晚汇总 (app/panels/digest.py, cards/digest.py): configured via main-thread.json ``digest_times`` (default 09:30,21:30); which time is due
 (across midnight, within the catch-up hour, each once), what the three parts list, nothing sent when all are empty,
 each part cut at SHOWN rows, a send retried with the same key and given up; the topics taken off the board left out,
 the questions waiting over a day as 手上的事's line with its button 这些都不用回答了 (only while it takes effect), and
@@ -17,12 +17,13 @@ from unittest import mock
 
 from support.records import state_dir, write_topic
 from support.world import UnifiedCase
-from covey.app import digest, overview, pins
-from covey.app.digest import (CATCH_UP, ENV, RECORD, ZONE, Digest, collect, due, parse_times, since_of,
+from covey.app.panels import digest, overview, pins
+from covey.app.panels.digest import (CATCH_UP, RECORD, ZONE, Digest, collect, due, parse_times, since_of,
                                        slots, taken_off)
 from covey.cards.board import OPEN_KIND, board_card
 from covey.cards.digest import SHOWN, digest_card, digest_text
 from covey.cards.overview import DISMISS, UNDO
+from covey.core import butler_settings
 from covey.core.jobs import upsert_job_record
 from covey.core.butler import butler_topic_id
 from covey.core.state import write_json, write_private_text
@@ -139,7 +140,7 @@ class Records:
             "created_at": asked_at, "question_message_id": f"om_{token}", "questions": [{"question": text}]}))
 
     def launch(self, topic, status="ready"):
-        """``topic``'s launch card (app/launch.py): a task waiting for 开始 is 等我 only with one that can start it."""
+        """``topic``'s launch card (app/launch/launch.py): a task waiting for 开始 is 等我 only with one that can start it."""
         write_private_text(self.state / "launch-forms" / f"form-{topic}.json", json.dumps({
             "topic_id": topic, "chat_id": CHAT, "status": status, "message_id": f"om_launch_{topic}"}))
 
@@ -179,7 +180,7 @@ class CollectTests(Records, unittest.TestCase):
 
     def test_a_task_the_owner_stopped_reads_已停止_in_the_words_of_turn_words_and_never_做完(self):
         """Acceptance 2026-11-17: a stopped T3 read 做完 · 用时 40秒. A stopped task (its card's stop, or the lead's stop of a
-        topic that waited for an answer: app/project_tools.py project_topic_stop) is ``cancelled`` and reads as turn_words says."""
+        topic that waited for an answer: app/project/project_tools.py project_topic_stop) is ``cancelled`` and reads as turn_words says."""
         from covey.core import turn_words
         now = self.now
         for number, topic in enumerate(("stopped", "waited", "queued"), 421):
@@ -229,10 +230,12 @@ class CollectTests(Records, unittest.TestCase):
             self.question("q-ask2", "ask", now - 30)
             self.assertEqual([row["label"] for row in collect(self.state, CHAT, now, now - 3600, now,
                                                               board=True)["waiting"]], ["T421"])
-        # 手上的事 or the board off: nothing is taken off (手上的事 does not filter either).
+        # 手上的事 or the board off: what was taken off stays off (the page's and the butler's 不管了 work without the board);
+        # only the line's button is not drawn.
         view = collect(self.state, CHAT, now, now - 3600, now)
-        self.assertEqual(sorted(row["topic"] for row in view["stale"]), ["kept", "old"])
-        self.assertEqual([row["label"] for row in view["running"]], ["T423"])
+        self.assertEqual(sorted(row["topic"] for row in view["stale"]), ["kept"])
+        self.assertEqual(view["running"], [])
+        self.assertFalse(view["dismissable"])
 
 
 class FakeMessenger:
@@ -351,13 +354,13 @@ class TickTests(Records, unittest.TestCase):
         text = json.dumps(card, ensure_ascii=False)
         self.assertIn("**2**</font> **件事**", text)
         self.assertIn("专项「把订单库迁到新集群」", text)
-        self.assertIn("token 用完了；在菜单「看板」上点「继续」接着做", text)
+        self.assertIn("token 用完了；打开专项卡，直接回复负责人或点暂停卡的「继续」", text)
         self.assertIn("「迁库收尾」", text)
         self.assertIn("在它的提议卡或菜单「看板」上定", text)
         self.assertEqual([value for value in buttons(card) if "proposal" in value], [])
 
     def test_the_web_page_s_link_is_on_its_last_line_only_once_its_address_is_set(self):
-        """B9 (T657): 打开 Covey with COVEY_WEB=1 and the config's ``page_url``; without, the card is as it was."""
+        """B9 (T657): 打开网页 with COVEY_WEB=1 and the config's ``page_url``; without, the card is as it was."""
         import tempfile
         from pathlib import Path
         from covey.core import web_sync
@@ -367,15 +370,15 @@ class TickTests(Records, unittest.TestCase):
         self.addCleanup(folder.cleanup)
         config = Path(folder.name) / "web.json"
         config.write_text(json.dumps({"page_url": "https://example.invalid/app/x"}))
-        with mock.patch.dict(os.environ, {web_sync.ENV: "1", web_sync.CONFIG_ENV: str(config)}):
+        with mock.patch.dict(os.environ, {web_sync.CONFIG_ENV: str(config)}):
             self.feature.tick(self.ctx, self.times, now=self.slot + 5)
             board = self.feature.board_view(self.ctx, CHAT, self.now)
-        self.assertIn('"default_url": "https://example.invalid/app/x/"', json.dumps(self.messenger.sends[0]["card"]))
+        self.assertIn('"default_url": "https://example.invalid/app/x"', json.dumps(self.messenger.sends[0]["card"]))
         self.assertEqual(board["web"], "https://example.invalid/app/x")
-        self.assertIn("打开 Covey", json.dumps(board_card(board), ensure_ascii=False))
+        self.assertIn("打开网页", json.dumps(board_card(board), ensure_ascii=False))
         plain = self.feature.board_view(self.ctx, CHAT, self.now)
         self.assertNotIn("web", plain)
-        self.assertNotIn("打开 Covey", json.dumps(board_card(plain), ensure_ascii=False))
+        self.assertNotIn("打开网页", json.dumps(board_card(plain), ensure_ascii=False))
 
     def test_a_send_that_fails_is_tried_again_with_the_same_key_then_given_up(self):
         self.topic("run", 403)
@@ -398,7 +401,7 @@ class CardTests(unittest.TestCase):
                             "done": [row]})
         self.assertEqual(card["body"]["elements"][0]["border_color"], "band-line")  # The conclusion band.
         self.assertIn("要你处理 · 09:30", texts_of(card["body"]["elements"][0]))
-        self.assertIn("**都在掌握中**", texts_of(card["body"]["elements"][0]))
+        self.assertIn("**暂无待处理**", texts_of(card["body"]["elements"][0]))
         headings = [line for line in texts(card) if line.startswith("**")]
         self.assertEqual(headings, [])  # No 等你, 停住了, 有结果没看 or 在做 heading: none of them has a row.
         fold = next(element for element in card["body"]["elements"] if element.get("element_id") == "board_done")
@@ -468,12 +471,13 @@ class CardTests(unittest.TestCase):
 
 
 class SwitchTests(UnifiedCase):
-    def test_off_unless_the_variable_lists_a_time(self):
-        self.assertNotIn("digest", dict(self.app.worker_targets()))
-        with mock.patch.dict(os.environ, {ENV: "09:30,23:30"}):
-            self.assertIn("digest", dict(self.app.worker_targets()))
-        with mock.patch.dict(os.environ, {ENV: "nine"}):
-            self.assertNotIn("digest", dict(self.app.worker_targets()))
+    def test_worker_is_always_started_and_times_follow_settings(self):
+        self.assertIn("digest", dict(self.app.worker_targets()))
+        self.assertEqual(digest.configured(state_dir=self.ctx.state_dir), [570, 1290])
+        butler_settings.update(self.ctx.state_dir, digest_times="08:00,22:00")
+        self.assertEqual(digest.configured(state_dir=self.ctx.state_dir), [480, 1320])
+        butler_settings.update(self.ctx.state_dir, digest_times="off")
+        self.assertEqual(digest.configured(state_dir=self.ctx.state_dir), [])
 
 
 class ClickTests(UnifiedCase):
@@ -569,48 +573,13 @@ class ClickTests(UnifiedCase):
         self.app.messenger.patch_card.assert_not_called()
 
 
-class RecoverRedeliveryTest(unittest.TestCase):
-    """The 看板's 检查并继续 on a turn whose result did not go out, through the real task controls (T657 B10): the saved result is
-    sent again (重新投递结果), the model does not run again, as the task card's click and the web page's recover do."""
-
-    def test_the_board_redelivers_the_saved_result(self):
-        import tempfile
-        from pathlib import Path
-        from support import make_context
-        from support.world import build_claude_app
-        from covey.app import auto_retry
-        topic = "cd" * 16
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        app = build_claude_app()
-        self.addCleanup(app.runtime.shutdown.set)
-        ctx = make_context(Path(tmp.name), topic_id=topic)
-        state = ctx.state_dir
-        write_topic(state, {"chat_id": CHAT, "harness_id": "claude", "root_id": "om_root", "topic_number": 61}, topic_id=topic)
-        upsert_job_record(state, "job-k", job_id=5, chat_id=CHAT, topic_id=topic, backend="claude", harness_id="claude",
-                          kind="chat", status="failed", execution_status="done", final_text="回答全文", delivery_ok=False,
-                          delivery_error="network_timeout", message_id="job-k")
-        record = digest.find_job_record(state, "job-k")
-        self.assertEqual(digest.recovery(state, record, digest.failure_view(record)["actions"])["label"], "重新投递结果")
-        board = Digest(app.runtime, app.messenger, app.voice)
-        board.topics = SimpleNamespace(apps={"claude": app})
-        with mock.patch.object(auto_retry, "retry_context", return_value=ctx), \
-                mock.patch.object(auto_retry, "record_topic", return_value={}), \
-                mock.patch.object(app.controls.messenger, "reply", return_value=True) as reply:
-            said = board.recovered(ctx, CHAT, topic, 5, "continue", "c1")
-        self.assertEqual(said, "↪ T61 的结果已重新发出")
-        self.assertEqual(reply.call_args.args[2], "回答全文")
-        self.assertIs(digest.find_job_record(state, "job-k")["delivery_ok"], True)
-        self.assertEqual(app.runtime.jobs.topic_jobs(topic, CHAT), [])  # Nothing queued: the model did not run again.
-
-
 class BoardTests(UnifiedCase):
-    """看板 (app/digest.py board): the bot menu's item with a time set, the same card as the timed one at any time."""
+    """看板 (app/panels/digest.py board): the bot menu's item with a time set, the same card as the timed one at any time."""
 
     def setUp(self):
         super().setUp()
         self.state = self.ctx.state_dir
-        self.enterContext(mock.patch.dict(os.environ, {ENV: "09:30,23:30", **ON}))
+        self.enterContext(mock.patch.dict(os.environ, ON))
         self.puts = []
         messenger = self.app.messenger
         messenger.create_and_send_card = mock.Mock(side_effect=lambda profile, chat, card, key, **kw: (
@@ -656,7 +625,7 @@ class BoardTests(UnifiedCase):
         self.assertIn("目标：额度看得准", card)
         self.assertIn(project_proposal.START_KIND, card)
         self.assertNotIn(project_proposal.START_KIND, timed)
-        with mock.patch.dict(os.environ, {projects.ENV: "1", project_proposals.ENV: ""}):
+        with mock.patch.dict(os.environ, {projects.ENV: "1", project_proposals.ENV: "off"}):
             self.assertNotIn("tidy", self.app.digest.board_view(self.ctx, CHAT))
 
     def test_a_stopped_topic_has_its_own_group_with_why_and_its_not_my_concern_takes_it_off(self):
@@ -683,167 +652,115 @@ class BoardTests(UnifiedCase):
         self.assertNotIn("T525", redrawn)
         self.assertIn("T526", redrawn)
 
-    def test_a_project_a_guard_paused_is_停住了_with_why_and_continue_starts_it_again(self):
-        """P0-3 (T647): 护栏停住的专项 on the 看板 is 停住了 in red with why (docs/ui.md 2.2), counted among 要你处理, and its
-        继续 starts it again as the pause card's would (app/project_loop.py resume); the card is redrawn in place."""
-        from covey.app import project_loop
+    def test_a_project_a_guard_paused_is_停住了_with_why_and_its_old_continue_button_starts_nothing(self):
+        """P0-3 (T647): 护栏停住的专项 on the 看板 is 停住了 in red with why (docs/ui.md 2.2), counted among 要你处理. Its 继续
+        button was taken off (T898: the pause card has it): a click on an older card's says where, starts nothing, and the card is
+        redrawn without it."""
+        from covey.app.card_actions import RETIRED_TEXT
         from covey.cards.board import PROJECT_GO_KIND
         from covey.core import projects
         record = projects.new_record(chat_id=CHAT, name="把订单库迁到新集群", goal="周末前切完")
         projects.create(self.state, {**record, "state": projects.PAUSED, "state_reason": "tokens"})
-        with mock.patch.dict(os.environ, {projects.ENV: "1"}), mock.patch("time.time", return_value=self.now):
+        with mock.patch.dict(os.environ, {projects.ENV: "1"}), mock.patch("time.time", return_value=self.now), \
+                mock.patch.object(self.app.messenger, "reply", return_value=True) as reply:
             self.press("ev1")
             text = json.dumps(self.card(), ensure_ascii=False)
             self.assertIn("<font color='red'>**停住了**</font><font color='grey'> · token 用完了</font>", text)
             self.assertIn("**1**</font> **件事**", text)  # 要你处理: the project.
             self.assertIn("先看：停住了 · 专项「把订单库迁到新集群」", text)
-            go, = [v for v in buttons(self.card()) if v.get("kind") == PROJECT_GO_KIND]
-            self.assertEqual(go, {"kind": PROJECT_GO_KIND, "project": record["id"]})
-            self.app.handle_card_action_event({"event_id": "c0", "operator_id": "someone", "chat_id": CHAT,
-                                                       "message_id": "om_board1", "action_value": go}, self.ctx)
-            self.assertEqual(projects.read_record(self.state, record["id"])["state"], projects.PAUSED)  # The owner's only.
-            self.app.handle_card_action_event({"event_id": "c1", "operator_id": "owner", "chat_id": CHAT,
-                                               "message_id": "om_board1", "action_value": go}, self.ctx)
-        now = projects.read_record(self.state, record["id"])
-        self.assertEqual((now["state"], now["state_reason"]), (projects.ACTIVE, ""))
-        self.assertEqual([item["kind"] for item in project_loop.unread(self.state, record["id"])], ["owner_choice"])
-        redrawn = json.dumps([c for cid, c, _ in self.puts if cid == "bcard"][-1], ensure_ascii=False)
-        self.assertNotIn("token 用完了", redrawn)
-        self.assertNotIn(PROJECT_GO_KIND, redrawn)
+            self.assertEqual([v for v in buttons(self.card()) if v.get("kind") == PROJECT_GO_KIND], [])
+            old = {"kind": PROJECT_GO_KIND, "project": record["id"]}
+            for operator, event_id in (("someone", "c0"), ("owner", "c1")):
+                self.app.handle_card_action_event({"event_id": event_id, "operator_id": operator, "chat_id": CHAT,
+                                                   "message_id": "om_board1", "action_value": old}, self.ctx)
+            self.assertEqual(reply.call_args.args[2], RETIRED_TEXT[PROJECT_GO_KIND])
+        self.assertEqual(projects.read_record(self.state, record["id"])["state"], projects.PAUSED)  # Nothing resumed it.
+        self.assertTrue(any("outcome=board_retired" in line for line in self.logs))
+
+    def test_an_older_evening_cards_remember_button_says_where_and_records_nothing(self):
+        """你反复说的 left the evening digest: 记下 / 不用 on a card sent before is answered in words (app/card_actions.py
+        MOVED_CARDS, before any panel), records nothing."""
+        from covey.app.card_actions import MEMORY_RETIRED
+        with mock.patch.object(self.app.messenger, "reply", return_value=True) as reply:
+            self.app.handle_card_action_event({"event_id": "r1", "operator_id": "owner", "chat_id": CHAT,
+                                               "message_id": "om_evening", "action_value": {
+                                                   "kind": "bridge_digest_remember", "op": "save", "group": "g1"}}, self.ctx)
+        self.assertEqual(reply.call_args.args[2], MEMORY_RETIRED["bridge_digest_remember"])
+        self.assertTrue(any("outcome=extension_missing" in line for line in self.logs))
+        self.assertFalse((self.state / "memory-candidates.json").exists())
 
     def test_a_stopped_topic_opens_its_task_card_and_says_what_comes_next(self):
         """看板走查 1 and 3 (2026-11-19): 停住了 and 可能卡住 rows open their task card (去任务卡), where 检查并继续 and 看看 are;
         a guard's stop says who stopped it."""
         self.app.digest.url = lambda ctx, topic, card="": f"https://applink.example/{topic}/{card}"
-        write_topic(self.state, {"topic_number": 530}, topic_id="lead")
-        upsert_job_record(self.state, "j-lead", job_id=11, status="cancelled", chat_id=CHAT, topic_id="lead",
-                          card_message_id="om_lead", harness_id="claude", cancel_requested_by="guard",
+        write_topic(self.state, {"topic_number": 530}, topic_id="guard")
+        upsert_job_record(self.state, "j-guard", job_id=11, status="cancelled", chat_id=CHAT, topic_id="guard",
+                          card_message_id="om_guard", harness_id="claude", cancel_requested_by="guard",
                           timings={"backend_started": self.now - 900, "execution_finished": self.now - 600})
         with mock.patch("time.time", return_value=self.now):
             self.press("ev1")
         text = json.dumps(self.card(), ensure_ascii=False)
-        self.assertIn("专项护栏停了它", text)
+        self.assertIn("专项停住了，一起停下了它", text)
         self.assertIn("去任务卡", text)
-        self.assertIn("https://applink.example/lead/om_lead", text)
+        self.assertIn("https://applink.example/guard/om_guard", text)
 
     STOPPED = "ab" * 16  # A topic id as the Bridge makes them (the 看板's 检查并继续 names it, Digest.claim checks its form).
 
     def stopped_topic(self, number=560, job_id=21, **fields):
-        """A topic whose latest turn stopped (``fields`` on its record), and the app the 看板's 检查并继续 runs it in: its
-        retry_topic as the task card's click runs it (TaskControls.retry_topic: a stopped task queued again, once)."""
+        """A topic whose latest turn stopped (``fields`` on its record)."""
         write_topic(self.state, {"topic_number": number, "chat_id": CHAT, "harness_id": "claude"}, topic_id=self.STOPPED)
         upsert_job_record(self.state, f"j-{job_id}", job_id=job_id, chat_id=CHAT, topic_id=self.STOPPED, backend="claude",
                           harness_id="claude", card_message_id=f"om_card{job_id}", message_id=f"om_j{job_id}",
                           **{"status": "failed", "failure_code": "root_failed",
                              "timings": {"backend_started": self.now - 900, "execution_finished": self.now - 600}, **fields})
-        self.retries = []
-
-        def retry_topic(ctx, chat, message, *, job_id=None):
-            self.retries.append((ctx.topic_id, chat, message, job_id))
-            upsert_job_record(self.state, f"j-{job_id}", retried_by="j-next")
-            upsert_job_record(self.state, "j-next", job_id=job_id + 1, chat_id=CHAT, topic_id=self.STOPPED, backend="claude",
-                              harness_id="claude", message_id=message, status="queued")
-            return f"本话题任务已重新入队，任务 #{job_id + 1}。"
-        self.app.digest.topics = SimpleNamespace(apps={"claude": SimpleNamespace(controls=SimpleNamespace(retry_topic=retry_topic))})
-        from covey.app import auto_retry
-        for name, value in (("retry_context", SimpleNamespace(topic_id=self.STOPPED)), ("record_topic", {})):
-            self.enterContext(mock.patch.object(auto_retry, name, return_value=value))
 
     def recover_buttons(self, card):
         from covey.cards.board import RECOVER_KIND
         return [value for value in buttons(card) if value.get("kind") == RECOVER_KIND]
 
-    def test_a_stopped_row_takes_its_check_and_continue_from_the_board_once_and_says_what_came_of_it(self):
-        """B10 (T657): a stopped row whose record 检查并继续 takes on has that button on the 看板 (not 去任务卡, two clicks
-        away): it does what the task card's does (TaskControls.retry_topic, the click's event id the new turn's message) and the
-        card is redrawn in place, the row gone to 在做 and one line saying so. A second click, a repeated event, or the owner's
-        click on the task card first: nothing starts twice. Only the owner's click counts."""
-        self.stopped_topic()
-        with mock.patch("time.time", return_value=self.now):
-            self.press("ev1")
-            value, = self.recover_buttons(self.card())
-            self.assertEqual(value, {"kind": "bridge_board_recover", "topic_id": self.STOPPED, "job_id": 21, "action": "continue"})
-            self.assertNotIn("去任务卡", json.dumps(self.card(), ensure_ascii=False))
-            self.assertNotIn("下一步：在任务卡上点", json.dumps(self.card(), ensure_ascii=False))  # Its button says it.
-            click = {"operator_id": "owner", "chat_id": CHAT, "message_id": "om_board1", "action_value": value}
-            self.app.handle_card_action_event({**click, "event_id": "c0", "operator_id": "someone"}, self.ctx)
-            self.assertEqual(self.retries, [])  # The owner's only.
-            self.app.handle_card_action_event({**click, "event_id": "c1"}, self.ctx)
-            self.assertEqual(self.retries, [(self.STOPPED, CHAT, "c1", 21)])
-            redrawn = json.dumps([c for cid, c, _ in self.puts if cid == "bcard"][-1], ensure_ascii=False)
-            self.assertIn("↪ T560 已接着做 · 任务 &#35;22", redrawn)  # What came of it, under the band.
-            self.assertNotIn("bridge_board_recover", redrawn)  # Not 停住了 any more: queued again, under 在做.
-            self.assertIn("<font color='blue'>**在做**</font>", redrawn)
-            self.app.handle_card_action_event({**click, "event_id": "c2"}, self.ctx)  # The same button again.
-        self.assertEqual(len(self.retries), 1)
-        again = json.dumps([c for cid, c, _ in self.puts if cid == "bcard"][-1], ensure_ascii=False)
-        self.assertIn("T560 已经接着做了 · 任务 &#35;22，没有再开一次", again)
-        later = self.app.digest.board_view(self.ctx, CHAT)  # The line is that redraw's alone: not kept in the view.
-        self.assertNotIn("已经接着做了", json.dumps(board_card(later), ensure_ascii=False))
-
-    def test_a_stop_the_board_cannot_take_on_keeps_its_task_card_button(self):
-        """B10 (T657): 去任务卡 stays for a stop whose record takes no 检查并继续 here: one that wants another model, one taken on
-        already, one from before the topic's latest 换配置 (its card's click starts nothing then), and with no app to run it in."""
-        self.app.digest.url = lambda ctx, topic, card="": f"https://applink.example/{card}"
-        cases = (("model", {"failure_code": "quota_exhausted"}), ("taken", {"retried_by": "j-other"}),
-                 ("switched", {"binding_revision": 1}))
-        for name, fields in cases:
-            with self.subTest(name), mock.patch("time.time", return_value=self.now):
-                self.stopped_topic(**fields)
-                if name == "switched":
-                    write_topic(self.state, {"topic_number": 560, "chat_id": CHAT, "harness_id": "claude",
-                                             "switches": [{"revision": 2}]}, topic_id=self.STOPPED)
-                card = board_card(self.app.digest.board_view(self.ctx, CHAT))
-                self.assertEqual(self.recover_buttons(card), [])
-                self.assertIn("https://applink.example/om_card21", json.dumps(card, ensure_ascii=False))  # 去任务卡.
-        self.stopped_topic()
-        self.app.digest.topics = None
-        with mock.patch("time.time", return_value=self.now):
-            self.assertEqual(self.recover_buttons(board_card(self.app.digest.board_view(self.ctx, CHAT))), [])
-
-    def test_a_click_the_records_no_longer_allow_says_why_and_starts_nothing(self):
-        """B10 (T657): between the card's drawing and the click the topic was switched, or its Harness went: the redraw says why,
-        nothing is queued; a value not of a stopped row's button is ignored."""
+    def test_a_stopped_row_has_its_task_card_button_and_an_old_check_and_continue_starts_nothing(self):
+        """B10 (T657), T898: a stopped row opens its task card (去任务卡), where 检查并继续 is; the 看板's own 检查并继续 button was
+        taken off. A click on an older card's says where, queues nothing (nothing starts twice), and the card is redrawn."""
+        from covey.app.card_actions import RETIRED_TEXT
         from covey.cards.board import RECOVER_KIND
+        self.app.digest.url = lambda ctx, topic, card="": f"https://applink.example/{card}"
         self.stopped_topic()
-        with mock.patch("time.time", return_value=self.now):
+        with mock.patch("time.time", return_value=self.now), mock.patch.object(self.app.messenger, "reply", return_value=True) as reply, \
+                mock.patch("covey.app.clicks.task_controls.TaskControls.retry_topic") as retry:
             self.press("ev1")
-            value, = self.recover_buttons(self.card())
-            write_topic(self.state, {"topic_number": 560, "chat_id": CHAT, "harness_id": "claude",
-                                     "switches": [{"revision": 2}]}, topic_id=self.STOPPED)
-            upsert_job_record(self.state, "j-21", binding_revision=1)
-            self.app.handle_card_action_event({"event_id": "c1", "operator_id": "owner", "chat_id": CHAT,
-                                               "message_id": "om_board1", "action_value": value}, self.ctx)
-            self.assertIn("T560 现在不能在这里接着做了", json.dumps([c for cid, c, _ in self.puts if cid == "bcard"][-1],
-                                                              ensure_ascii=False))
-            self.app.digest.topics = SimpleNamespace(apps={})
-            self.app.handle_card_action_event({"event_id": "c2", "operator_id": "owner", "chat_id": CHAT,
-                                               "message_id": "om_board1", "action_value": value}, self.ctx)
-            self.assertIn("Harness 现在不可用", json.dumps([c for cid, c, _ in self.puts if cid == "bcard"][-1],
-                                                       ensure_ascii=False))
-            for bad in ({"topic_id": "stop"}, {"job_id": "21"}, {"action": "diagnose"}):
-                outcome = self.app.digest.claim(self.ctx, {"event_id": "c3", "message_id": "om_board1", "chat_id": CHAT},
-                                                {**value, **bad}, True)
-                self.assertEqual(outcome, "board_recover_ignored")
-        self.assertEqual(self.retries, [])
-        self.assertEqual(value["kind"], RECOVER_KIND)
+            text = json.dumps(self.card(), ensure_ascii=False)
+            self.assertEqual(self.recover_buttons(self.card()), [])
+            self.assertIn("去任务卡", text)
+            self.assertIn("https://applink.example/om_card21", text)
+            self.assertIn("下一步：在任务卡上点", text)
+            old = {"kind": RECOVER_KIND, "topic_id": self.STOPPED, "job_id": 21, "action": "continue"}
+            for operator, event_id in (("someone", "c0"), ("owner", "c1")):
+                self.app.handle_card_action_event({"operator_id": operator, "chat_id": CHAT, "message_id": "om_board1",
+                                                   "event_id": event_id, "action_value": old}, self.ctx)
+            retry.assert_not_called()
+            self.assertEqual(reply.call_args.args[2], RETIRED_TEXT[RECOVER_KIND])
+        self.assertTrue(any("outcome=board_retired" in line for line in self.logs))
 
-    def test_a_result_is_marked_seen_from_the_board_and_refresh_redraws_it_in_place(self):
-        """看板走查 2 and 6: 记为看过 under a result marks its topic seen and redraws the card; 刷新 redraws it in place,
-        no fold (a second menu click folds it)."""
+    def test_a_result_has_no_seen_button_and_an_old_one_marks_nothing_while_refresh_redraws_in_place(self):
+        """看板走查 2 and 6, T898: 记为看过 and 全部记为看过 were taken off the rows; a click on an older card's marks nothing and
+        redraws the card. 刷新 redraws it in place, no fold (a second menu click folds it)."""
+        from covey.app.card_actions import RETIRED_TEXT
         from covey.cards.board import REFRESH_KIND, SEEN_KIND, board_card
-        card = board_card({"waiting": [], "running": [], "stale": [], "stamp": "08:00",
-                           "done": [{"topic": "res", "label": "T531", "title": "看板", "status": "done", "tone": "result"}]})
-        seen, = [v for v in buttons(card) if v.get("kind") == SEEN_KIND]
-        self.assertEqual(seen, {"kind": SEEN_KIND, "topic": "res"})
+        done = [{"topic": f"r{n}", "label": f"T60{n}", "title": "看板", "status": "done", "tone": "result"} for n in range(3)]
+        card = board_card({"waiting": [], "running": [], "stale": [], "stamp": "08:00", "done": done})
+        self.assertEqual([v for v in buttons(card) if v.get("kind") == SEEN_KIND], [])
+        self.assertNotIn("全部记为看过", json.dumps(card, ensure_ascii=False))
         self.assertTrue([v for v in buttons(card) if v.get("kind") == REFRESH_KIND])
         self.press("ev1")
         with mock.patch("covey.core.board_read.mark_seen", return_value=True) as mark, \
+                mock.patch.object(self.app.messenger, "reply", return_value=True) as reply, \
                 mock.patch.object(self.app.digest, "board_refresh", wraps=self.app.digest.board_refresh) as redraw:
-            self.app.handle_card_action_event({"event_id": "c1", "operator_id": "owner", "chat_id": CHAT,
-                                               "message_id": "om_board1", "action_value": seen}, self.ctx)
-            self.assertEqual(mark.call_args.args[1:3], (CHAT, "res"))
-            redraw.assert_called_once()
+            for action in ({"kind": SEEN_KIND, "topic": "r0"}, {"kind": SEEN_KIND, "topics": ["r0", "r1"]}):
+                self.app.handle_card_action_event({"event_id": "c1" + str(len(action)), "operator_id": "owner", "chat_id": CHAT,
+                                                  "message_id": "om_board1", "action_value": action}, self.ctx)
+            mark.assert_not_called()
+            self.assertEqual(redraw.call_count, 2)
+            self.assertEqual(reply.call_args.args[2], RETIRED_TEXT[SEEN_KIND])
         before = len(self.puts)
         self.app.handle_card_action_event({"event_id": "c2", "operator_id": "owner", "chat_id": CHAT,
                                            "message_id": "om_board1", "action_value": {"kind": REFRESH_KIND}}, self.ctx)
@@ -851,68 +768,6 @@ class BoardTests(UnifiedCase):
         self.assertEqual(self.puts[-1][0], "bcard")  # The same card, redrawn whole.
         self.assertNotIn("已收起", json.dumps(self.card(), ensure_ascii=False))
         self.assertTrue(any("outcome=board_refresh" in line for line in self.logs))
-
-    def test_all_results_are_marked_seen_with_one_click_and_one_redraw(self):
-        """全部记为看过 (2026-11-20): with two or more results, one text button beside 有结果没看 marks them all seen and
-        the card is redrawn once; with one there is only its row's 记为看过."""
-        from covey.cards.board import ALL_SEEN, SEEN_KIND, board_card
-        done = [{"topic": f"r{n}", "label": f"T60{n}", "title": "看板", "status": "done", "tone": "result"} for n in range(3)]
-        card = board_card({"waiting": [], "running": [], "stale": [], "stamp": "08:00", "done": done})
-        every, = [v for v in buttons(card) if v.get("kind") == SEEN_KIND and "topics" in v]
-        self.assertEqual(every, {"kind": SEEN_KIND, "topics": ["r0", "r1", "r2"]})
-        self.assertIn(ALL_SEEN, json.dumps(card, ensure_ascii=False))
-        one = board_card({"waiting": [], "running": [], "stale": [], "stamp": "08:00", "done": done[:1]})
-        self.assertNotIn(ALL_SEEN, json.dumps(one, ensure_ascii=False))
-        self.press("ev1")
-        with mock.patch("covey.core.board_read.mark_seen", return_value=True) as mark, \
-                mock.patch.object(self.app.digest, "board_refresh") as redraw:
-            self.app.handle_card_action_event({"event_id": "c1", "operator_id": "owner", "chat_id": CHAT,
-                                               "message_id": "om_board1", "action_value": every}, self.ctx)
-        self.assertEqual([call.args[1:3] for call in mark.call_args_list], [(CHAT, "r0"), (CHAT, "r1"), (CHAT, "r2")])
-        redraw.assert_called_once()
-        with mock.patch("covey.core.board_read.mark_seen") as mark:  # Nothing that is a topic: nothing marked.
-            self.app.handle_card_action_event({"event_id": "c2", "operator_id": "owner", "chat_id": CHAT,
-                                               "message_id": "om_board1", "action_value": {"kind": SEEN_KIND,
-                                                                                           "topics": [1, ""]}}, self.ctx)
-        mark.assert_not_called()
-
-    def test_old_failed_job_with_refreshed_updated_at_does_not_mask_newer_done_job(self):
-        """An older failed job whose updated_at was touched recently must not hide a newer done job of the same
-        topic that aged past RESULT_AGE and falsely count the topic as 停住了 (T138)."""
-        from covey.core import board_read
-        from covey.core.jobs import job_path
-        from covey.app import pins
-
-        topic = "t-stale-updated"
-        old_end = self.now - board_read.RESULT_AGE - 7200
-        new_end = self.now - board_read.RESULT_AGE - 3600
-        old_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(old_end))
-        new_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(new_end))
-        fresh_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(self.now - 60))
-
-        # Older failed job (#10) has a card_message_id and a recently refreshed updated_at.
-        upsert_job_record(self.state, "j-old-fail", job_id=10, status="failed", chat_id=CHAT, topic_id=topic,
-                          card_message_id="om_old_card", harness_id="agy",
-                          timings={"backend_started": old_end - 60, "execution_finished": old_end})
-        # Newer done job (#11) ended before RESULT_AGE and its updated_at is also before RESULT_AGE.
-        upsert_job_record(self.state, "j-new-done", job_id=11, status="done", chat_id=CHAT, topic_id=topic,
-                          card_message_id="", harness_id="agy",
-                          timings={"backend_started": new_end - 60, "execution_finished": new_end})
-
-        # Pin updated_at directly on disk so #10 is inside RESULT_AGE while #11 is outside RESULT_AGE.
-        for key, stamp in (("j-old-fail", fresh_iso), ("j-new-done", new_iso)):
-            p = job_path(self.state, key)
-            data = json.loads(p.read_text())
-            data["updated_at"] = stamp
-            p.write_text(json.dumps(data))
-
-        read = board_read.read(self.state, CHAT, self.now)
-        looked = pins.PinnedTopics(None, None)
-        looked.look(self.state, CHAT, self.now, read, board=False)
-        waits = board_read.waits(self.state, CHAT, self.now)
-        asks = looked.asks(self.state, CHAT, waits, self.now, proposals=False)
-        self.assertEqual(asks.stopped, {})
-        self.assertEqual(asks.counts()["stopped"], 0)
 
     def test_marking_a_result_seen_records_a_read_after_its_end(self):
         from covey.core import board_read
@@ -926,9 +781,12 @@ class BoardTests(UnifiedCase):
         self.assertFalse(board_read.mark_seen(self.state, CHAT, "res2", self.now))  # Seen already.
 
     def test_a_topic_the_owner_stopped_himself_is_folded_as_stopped_by_him(self):
+        """His own stop and a project lead's (core/look.py CHOSEN_STOPS) are 已停止 in the fold; a guard's is 停住了, a row."""
         write_topic(self.state, {"topic_number": 527}, topic_id="mine")
-        write_topic(self.state, {"topic_number": 528}, topic_id="lead")
-        for key, number, topic, by in (("j-mine", 9, "mine", "card"), ("j-lead", 10, "lead", "lead")):
+        write_topic(self.state, {"topic_number": 528}, topic_id="guard")
+        write_topic(self.state, {"topic_number": 529}, topic_id="lead")
+        for key, number, topic, by in (("j-mine", 9, "mine", "card"), ("j-guard", 10, "guard", "guard"),
+                                       ("j-lead", 11, "lead", "lead")):
             upsert_job_record(self.state, key, job_id=number, status="cancelled", chat_id=CHAT, topic_id=topic,
                               card_message_id=f"om_{topic}", harness_id="claude", cancel_requested_by=by,
                               timings={"backend_started": self.now - 900, "execution_finished": self.now - 600})
@@ -936,11 +794,12 @@ class BoardTests(UnifiedCase):
             self.press("ev1")
         card = self.card()
         stopped = [e for e in card["body"]["elements"] if e.get("tag") == "interactive_container" and "T528" in json.dumps(e, ensure_ascii=False)]
-        self.assertFalse(stopped)  # The lead explicitly ended it; it no longer needs attention.
+        self.assertTrue(stopped)  # The guard's stop: 停住了, a row of its own.
         fold, = [e for e in card["body"]["elements"] if e.get("element_id") == "board_done"]
         self.assertIn("T527", json.dumps(fold, ensure_ascii=False))  # The owner's own: 已停止, in the fold.
+        self.assertIn("T529", json.dumps(fold, ensure_ascii=False))  # The lead's, on purpose: 已停止 too.
         self.assertIn("已停止", json.dumps(fold, ensure_ascii=False))
-        self.assertIn("T528", json.dumps(fold, ensure_ascii=False))
+        self.assertNotIn("T528", json.dumps(fold, ensure_ascii=False))
 
     def test_the_button_under_an_answered_question_sends_the_board_to_the_owner_only(self):
         """去看板 (cards/board.py OPEN_KIND): a new 看板 card, as the menu's item sends one; keyed by the click's event."""
@@ -956,13 +815,14 @@ class BoardTests(UnifiedCase):
         self.assertEqual(self.card()["header"]["title"]["content"], "看板")
         click("ev-open")  # Delivered twice: one card.
         self.assertEqual(len(self.puts), 1)
-        with mock.patch.dict(os.environ, {ENV: ""}):  # No 看板 in this bot.
-            click("ev-off")
-        self.assertEqual(len(self.puts), 1)
+        butler_settings.update(self.state, digest_times="off")  # 看板 is always in the bot even with digest off.
+        click("ev-off")
+        self.assertEqual(len(self.puts), 2)
 
-    def test_off_without_a_time(self):
-        with mock.patch.dict(os.environ, {ENV: ""}):
-            self.assertEqual((self.app.digest.menu_items(), self.app.digest.menu_folds()), ({}, {}))
+    def test_the_board_is_there_without_a_time(self):
+        butler_settings.update(self.state, digest_times="off")
+        self.assertEqual(set(self.app.digest.menu_items()), {"digest_board"})
+        self.assertEqual(set(self.app.digest.menu_folds()), {"digest_board"})
 
     def test_the_same_card_as_the_timed_one_and_digest_json_untouched(self):
         for number, topic in enumerate(("ask", "run", "done", "early", "old"), 501):
@@ -1020,13 +880,13 @@ class BoardTests(UnifiedCase):
         text = json.dumps(self.card(), ensure_ascii=False)
         self.assertIn("还没有话题", text)
         self.assertIn("在私聊里发一句要做的事", text)
-        self.assertNotIn("都在掌握中", text)
+        self.assertNotIn("暂无待处理", text)
         self.assertEqual([tag["text"]["content"] for tag in self.card()["header"]["text_tag_list"]], ["还没有话题"])
         self.assertTrue(self.app.digest.board_view(self.ctx, CHAT)["first_use"])
         upsert_job_record(self.state, "j-old", job_id=1, status="done", chat_id=CHAT, topic_id="old")  # Never ran: not listed.
         view = self.app.digest.board_view(self.ctx, CHAT)
         self.assertNotIn("first_use", view)
-        self.assertIn("**都在掌握中**", json.dumps(board_card(view), ensure_ascii=False))
+        self.assertIn("**暂无待处理**", json.dumps(board_card(view), ensure_ascii=False))
         # The butler's own topic is not a topic of the owner's.
         upsert_job_record(self.state, "j-butler", job_id=2, status="done", chat_id="oc_b", topic_id=butler_topic_id("oc_b"))
         self.assertTrue(self.app.digest.board_view(self.ctx, "oc_b")["first_use"])
@@ -1037,12 +897,12 @@ class BoardTests(UnifiedCase):
         view = {**view, "stale": [{"topic": "s1", "label": "T9", "title": "旧问题"}], "dismissable": True}
         taken = taken_off(view, {"s1"})
         fresh = json.dumps(board_card(taken, view["at"] + 60), ensure_ascii=False)
-        self.assertIn("**都在掌握中**", fresh)  # Drawn a minute after it was read: it is now.
+        self.assertIn("**暂无待处理**", fresh)  # Drawn a minute after it was read: it is now.
         later = board_card(taken, view["at"] + 3600)
         text = json.dumps(later, ensure_ascii=False)
         self.assertIn(f"{view['stamp']} 时没有等你的事", text)
         self.assertIn("不是现在的", text)
-        self.assertNotIn("都在掌握中", text)
+        self.assertNotIn("暂无待处理", text)
         self.assertEqual([tag["text"]["content"] for tag in later["header"]["text_tag_list"]], [f"{view['stamp']} 的记录"])
         asked = {**taken, "waiting": [{"topic": "w", "label": "T1", "title": "问", "url": "u", "line": "等你回答", "meta": []}]}
         text = json.dumps(board_card(asked, view["at"] + 3600), ensure_ascii=False)
@@ -1053,7 +913,7 @@ class BoardTests(UnifiedCase):
         upsert_job_record(self.state, "j-old", job_id=1, status="done", chat_id=CHAT, topic_id="old")  # Not a first use.
         self.press("ev1")
         text = json.dumps(self.card(), ensure_ascii=False)
-        self.assertIn("都在掌握中", text)
+        self.assertIn("暂无待处理", text)
         self.press("ev2")
         self.assertEqual((self.puts[-1][0], self.card()["header"]["title"]["content"]), ("bcard", "看板"))
         self.assertIn("再点菜单「看板」展开", json.dumps(self.card(), ensure_ascii=False))
@@ -1067,6 +927,205 @@ class BoardTests(UnifiedCase):
         self.assertEqual(self.app.messenger.create_and_send_card.call_count, 2)
         self.app.messenger.recall.assert_called_with(self.ctx.profile, "om_board1")
         self.assertEqual(json.loads((self.state / RECORD).read_text()), self.saved)
+
+    def test_board_unifies_bg_commands_and_revisits_under_waiting_on(self):
+        from covey.cards.board import RETIRED_KINDS
+        from covey.core import bg, revisits as revisit_records
+
+        self.app.runtime.access.remember_owner_chat(CHAT)
+        now = datetime.datetime(2026, 12, 6, 15, 30, tzinfo=digest.ZONE).timestamp()
+        t_bg = "bg_topic_01"
+        t_both = "both_topic_02"
+        write_topic(self.state, {"chat_id": CHAT, "workdir": str(self.root),
+                                 "custom_title": "跑评测", "topic_number": 43}, topic_id=t_bg)
+        write_topic(self.state, {"chat_id": CHAT, "workdir": str(self.root),
+                                 "custom_title": "训模型", "topic_number": 44}, topic_id=t_both)
+        bg.change_topic_record(
+            self.state,
+            t_bg,
+            lambda _cur: bg.TopicBgRecord(
+                topic_id=t_bg,
+                chat_id=CHAT,
+                items=(
+                    bg.BgCommand(
+                        id="bg-111111", kind=bg.KIND_MANAGED, label="eval-1", command=("python3", "a.py"),
+                        command_text="python3 a.py", cwd=str(self.root), log_path="", task_dir="",
+                        pid=101, start_ticks="10", boot_id="b", pgid=102, started_at=now - 600,
+                    ),
+                    bg.BgCommand(
+                        id="bg-222222", kind=bg.KIND_MANAGED, label="eval-2", command=("python3", "b.py"),
+                        command_text="python3 b.py", cwd=str(self.root), log_path="", task_dir="",
+                        pid=103, start_ticks="11", boot_id="b", pgid=104, started_at=now - 300,
+                    ),
+                ),
+            ),
+        )
+        bg.change_topic_record(
+            self.state,
+            t_both,
+            lambda _cur: bg.TopicBgRecord(
+                topic_id=t_both,
+                chat_id=CHAT,
+                items=(
+                    bg.BgCommand(
+                        id="bg-333333", kind=bg.KIND_MANAGED, label="train", command=("python3", "t.py"),
+                        command_text="python3 t.py", cwd=str(self.root), log_path="", task_dir="",
+                        pid=105, start_ticks="12", boot_id="b", pgid=106, started_at=now - 120,
+                    ),
+                ),
+            ),
+        )
+        revisit_records.change(
+            self.state,
+            t_both,
+            lambda _cur: {"topic_id": t_both, "chat_id": CHAT, "state": revisit_records.PENDING,
+                          "due_at": now + 1800, "set_at": now - 60, "look": "看指标", "round": 1},
+        )
+        with mock.patch.dict(os.environ, {revisit_records.SWITCH: "1"}), \
+                mock.patch.object(self.app.digest, "url", side_effect=lambda _ctx, tid, card="": f"https://applink.feishu.cn/t/{tid}"):
+            view = self.app.digest.board_view(self.ctx, CHAT, now=now)
+        self.assertEqual(len(view["bg_commands"]), 2)
+        self.assertEqual(view["bg_commands"][0]["count"], 2)
+        self.assertEqual(view["bg_commands"][0]["since"], "15:20")
+        card = json.dumps(board_card(view), ensure_ascii=False)
+        self.assertIn("**在等什么**  <font color='grey'>2</font>", card)
+        self.assertIn("2 条长命令在跑（最早 15:20 起）", card)
+        self.assertIn("1 条长命令在跑（最早 15:28 起）；Covey 将于 16:00 自动回看：看指标（第 1 次）", card)
+        self.assertIn(f"https://applink.feishu.cn/t/{t_bg}", card)
+        self.assertIn(f"https://applink.feishu.cn/t/{t_both}", card)
+        for retired in RETIRED_KINDS:
+            self.assertNotIn(retired, card)
+
+
+
+class WorktreeTests(UnifiedCase):
+    """话题 worktree on the evening digest (T992): the topic worktrees whose topic ended over a day ago, the 网页「路径与设备」's rule,
+    counted with 清掉; the click removes, of the ones the card listed, those that still may go, without --force and keeping the
+    branches, and redraws the card with what it did; once."""
+
+    def setUp(self):
+        super().setUp()
+        from covey.app import worktrees
+        self.state = self.ctx.state_dir
+        (self.state / "topics").mkdir(parents=True, exist_ok=True)
+        self.wt_root = self.root / "wt-root"
+        self.wt_root.mkdir()
+        patcher = mock.patch.object(worktrees, "worktree_root", return_value=self.wt_root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.app.messenger.patch_card = mock.Mock(return_value=True)
+        self.app.runtime.access.remember_owner_chat(CHAT)
+
+    def git(self, *args, cwd):
+        import subprocess
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=cwd, check=True, capture_output=True)
+
+    def worktree(self, rel):
+        main = self.root / "mains" / "covey"
+        if not main.exists():
+            main.mkdir(parents=True)
+            self.git("init", "-q", "-b", "main", cwd=main)
+            self.git("commit", "-q", "--allow-empty", "-m", "first", cwd=main)
+        target = self.wt_root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        self.git("worktree", "add", "-q", "-b", f"topic/{rel.replace('/', '-')}", str(target), cwd=main)
+        return target
+
+    def topic(self, topic_id, number, status):
+        write_json(self.state / "topics" / topic_id / "topic.json", {"chat_id": CHAT, "topic_number": number})
+        upsert_job_record(self.state, "job-" + topic_id, status=status, topic_id=topic_id)
+
+    def branches(self):
+        import subprocess
+        return subprocess.run(["git", "branch", "--format=%(refname:short)"], cwd=self.root / "mains" / "covey",
+                              capture_output=True, text=True, check=True).stdout.split()
+
+    def test_the_card_counts_them_with_a_button_and_after_the_click_says_what_was_done(self):
+        from covey.cards.digest import WORKTREE_KIND
+        view = {"slot": 1.0, "since": 0.0, "waiting": [], "running": [], "done": [],
+                "worktrees": {"count": 3, "paths": ["T1-aaaa1111/covey", "T2-bbbb2222/covey", "T3-cccc3333/covey"]}}
+        card = digest_card(view)
+        self.assertIn("3 个话题已结束一天以上，它们的 worktree 可以清掉", "\n".join(words(card)))
+        self.assertEqual([value for value in buttons(card) if value["kind"] == WORKTREE_KIND], [{"kind": WORKTREE_KIND}])
+        self.assertIn("**话题 worktree**", digest_text(view))
+        done = digest_card({**view, "worktrees": {**view["worktrees"], "done": {"removed": 1, "kept": 1, "gone": 1}}})
+        self.assertEqual([value for value in buttons(done) if value["kind"] == WORKTREE_KIND], [])
+        self.assertIn("已清掉 1 个，1 个没清（有没提交的改动或删不了），1 个已经不用清（话题又动了，或已经不在）",
+                      json.dumps(done, ensure_ascii=False))
+        none = digest_card({**view, "worktrees": {"count": 0, "paths": []}})
+        self.assertNotIn("话题 worktree", json.dumps(none, ensure_ascii=False))
+
+    def test_the_view_lists_only_worktrees_whose_topic_ended_over_a_day_ago(self):
+        self.worktree("T12-aaaa1111/covey")
+        self.worktree("T13-bbbb2222/covey")  # Its topic still runs.
+        self.topic("aaaa1111-1", 12, "done")
+        self.topic("bbbb2222-2", 13, "running")
+        now = time.time()
+        self.assertEqual(digest.worktrees_view(self.state, now), {})  # Ended just now: not yet a day.
+        self.assertEqual(digest.worktrees_view(self.state, now + 2 * 86400),
+                         {"worktrees": {"count": 1, "paths": ["T12-aaaa1111/covey"]}})
+
+    def test_the_click_removes_only_listed_worktrees_that_still_may_go_and_keeps_their_branches(self):
+        clean = self.worktree("T12-aaaa1111/covey")
+        dirty = self.worktree("T13-bbbb2222/covey")
+        (dirty / "work.txt").write_text("unsaved")
+        moved = self.worktree("T14-cccc3333/covey")  # Its topic started again after the card was sent.
+        not_listed = self.worktree("T15-dddd4444/covey")
+        for topic_id, number in (("aaaa1111-1", 12), ("bbbb2222-2", 13), ("cccc3333-3", 14), ("dddd4444-4", 15)):
+            self.topic(topic_id, number, "done")
+        later = time.time() + 2 * 86400
+        view = {"slot": 1.0, "since": 0.0, "waiting": [], "running": [], "done": [],
+                **digest.worktrees_view(self.state, later)}
+        self.assertEqual(view["worktrees"]["count"], 4)
+        view["worktrees"]["paths"].remove("T15-dddd4444/covey")
+        write_json(self.state / RECORD, {"sent": {"om_digest": {"slot": 1.0, "view": view}}})
+        upsert_job_record(self.state, "job-again", status="running", topic_id="cccc3333-3")
+        self.app.digest.worktrees_cleaned(self.ctx, "om_digest", now=later)
+        self.assertFalse(clean.exists())
+        self.assertTrue(dirty.is_dir() and moved.is_dir() and not_listed.is_dir())
+        self.assertIn("topic/T12-aaaa1111-covey", self.branches())  # The branch stays: the topic can build it again.
+        message, card = self.app.messenger.patch_card.call_args.args[1:]
+        self.assertEqual(message, "om_digest")
+        self.assertIn("已清掉 1 个，1 个没清（有没提交的改动或删不了），1 个已经不用清", json.dumps(card, ensure_ascii=False))
+        saved = json.loads((self.state / RECORD).read_text())["sent"]["om_digest"]["view"]["worktrees"]
+        self.assertEqual({key: saved["done"][key] for key in ("removed", "kept", "gone")}, {"removed": 1, "kept": 1, "gone": 1})
+        self.assertNotIn("cleaning", saved)
+        self.app.messenger.patch_card.reset_mock()
+        self.app.digest.worktrees_cleaned(self.ctx, "om_digest", now=later)  # Once: a second click does nothing.
+        self.app.messenger.patch_card.assert_not_called()
+
+    def test_a_click_while_the_cleaning_is_queued_or_runs_is_told_so_and_cleans_nothing_more(self):
+        """A17: 清掉 clicked again while it ran was a log line only."""
+        from covey.app.card_lanes import collecting
+        from covey.cards.digest import WORKTREE_KIND
+
+        event = {"chat_id": CHAT, "message_id": "om_digest", "action_value": {"kind": WORKTREE_KIND}}
+        with mock.patch.object(Digest, "worktrees_cleaned") as cleaned:
+            with collecting() as follow_ups:
+                self.assertEqual(self.app.digest.worktree_click(self.ctx, {**event, "event_id": "c1"}), "digest_worktrees")
+                self.assertEqual(self.app.digest.worktree_click(self.ctx, {**event, "event_id": "c2"}), "digest_worktrees_busy")
+            self.app.messenger.send_message.assert_not_called()  # Said after the acknowledgement.
+            for work, _, _ in follow_ups:
+                work()
+            self.assertEqual(cleaned.call_count, 1)
+            [said] = self.app.messenger.send_message.call_args_list
+            self.assertEqual((said.args[2], said.kwargs["reply_to_message_id"]), (digest.CLEANING, "om_digest"))
+            # Done here: a click again cleans (worktrees_cleaned says it is done already); one marked by a process before a
+            # restart, less than CLEAN_STALE ago, is told so too.
+            self.assertEqual(self.app.digest.worktree_click(self.ctx, {**event, "event_id": "c3"}), "digest_worktrees")
+            write_json(self.state / RECORD, {"sent": {"om_digest": {"view": {"worktrees": {"cleaning": time.time()}}}}})
+            self.app.digest.cleaning.clear()
+            self.assertEqual(self.app.digest.worktree_click(self.ctx, {**event, "event_id": "c4"}), "digest_worktrees_busy")
+
+    def test_the_click_is_the_owners_and_routed_to_the_cleaning(self):
+        from covey.cards.digest import WORKTREE_KIND
+        with mock.patch.object(Digest, "worktrees_cleaned") as cleaned:
+            self.app.handle_card_action_event({"event_id": "c9", "operator_id": "someone", "chat_id": CHAT,
+                                               "message_id": "om_digest", "action_value": {"kind": WORKTREE_KIND}}, self.ctx)
+            cleaned.assert_not_called()
+            self.app.handle_card_action_event({"event_id": "c10", "operator_id": "owner", "chat_id": CHAT,
+                                               "message_id": "om_digest", "action_value": {"kind": WORKTREE_KIND}}, self.ctx)
+        self.assertEqual(cleaned.call_args.args[1:], ("om_digest",))
 
 
 if __name__ == "__main__":

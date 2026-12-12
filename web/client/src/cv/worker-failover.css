@@ -1,0 +1,520 @@
+/* 干活话题备用池（设置页配置卡片、话题顶栏琥珀色备用模型提示条、失败恢复区目标模型说明）：
+ * 样式全入 @layer ui / phone，零裸色值，统一读取 tokens.css 方案 A v2 令牌，兼顾深浅双色、分屏窄格与 390 手机热区。 */
+@layer ui {
+  /* ---------- 话题顶栏下方单行琥珀色备用模型提示条 ---------- */
+  .cv .wf-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-3);
+    min-height: 40px;
+    padding: var(--sp-2) var(--sp-4);
+    border-bottom: 1px solid color-mix(in srgb, var(--ui-warn) 32%, var(--ui-line));
+    background: var(--ui-warn-tint);
+    color: var(--ui-ink);
+    flex: none;
+  }
+
+  .cv .wf-bar-head {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
+    flex: none;
+  }
+
+  .cv .wf-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: var(--r-pill);
+    background: var(--ui-warn);
+    flex: none;
+  }
+
+  .cv .wf-lead {
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-semibold);
+    line-height: var(--lh-note);
+    color: var(--ui-warn-ink);
+  }
+
+  /* 桌面与分屏：优先完整展示“现用模型”，宽度不足时先省略右侧的“原模型与原因” */
+  .cv .wf-text {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+    font-size: var(--fs-xs);
+    line-height: var(--lh-note);
+  }
+
+  .cv .wf-to {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: var(--fw-medium);
+    color: var(--ui-ink);
+  }
+
+  .cv .wf-sep {
+    flex: none;
+    color: var(--ui-ink-3);
+  }
+
+  .cv .wf-origin {
+    flex: 1 100 0;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ui-ink-2);
+  }
+
+  .cv .wf-restore-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    flex: none;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+
+  /* ---------- 失败恢复区目标模型说明 ---------- */
+  .cv .rc-backup-note {
+    flex: 1 0 100%;
+    font-size: var(--fs-xs);
+    line-height: var(--lh-note);
+    color: var(--ui-ink-2);
+  }
+
+  /* ---------- 设置 → 模型页「受限自动备用」普通话题区与规则说明 Popover ---------- */
+  .cv .wf-info-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-1);
+    min-height: 24px;
+    padding: 0 var(--sp-2);
+    border: 0;
+    border-radius: var(--ui-r-pill);
+    background: transparent;
+    color: var(--ui-ink-3);
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-normal);
+    line-height: 1;
+    cursor: pointer;
+    transition: background-color var(--ui-dur-color), color var(--ui-dur-color);
+  }
+
+  .cv .wf-info-btn:hover,
+  .cv .wf-info-btn[data-popup-open],
+  .cv .wf-info-btn[aria-expanded="true"] {
+    background: var(--ui-hover);
+    color: var(--ui-ink);
+  }
+
+  .cv .wf-info-btn:focus-visible {
+    outline: 2px solid var(--ui-ring);
+    outline-offset: 2px;
+  }
+
+  .cv .wf-info-btn svg {
+    width: 13px;
+    height: 13px;
+    flex: none;
+  }
+
+  .cv .wf-info-pop {
+    width: 320px;
+    max-width: calc(100vw - 32px);
+    padding: var(--sp-3) var(--sp-4);
+    border: 1px solid var(--ui-line-strong);
+    font-size: var(--fs-xs);
+    line-height: 1.55;
+  }
+
+  .cv .wf-info-list {
+    margin: 0;
+    padding-left: var(--sp-4);
+    list-style: disc;
+    color: var(--ui-ink-2);
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+  }
+
+  .cv .wf-fold-panel {
+    margin: 0;
+  }
+
+  .cv .wf-sub-fold {
+    margin: 2px 0 var(--sp-4) var(--sp-1);
+    padding: var(--sp-3) 0 var(--sp-1) var(--sp-4);
+    border-left: 2px solid var(--ui-line-strong);
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+  }
+
+  .cv .wf-sub-switch {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-4);
+    padding-top: var(--sp-3);
+    border-top: 1px solid var(--ui-line);
+  }
+
+  .cv .wf-rules-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-3);
+  }
+
+  .cv .wf-rules-title-row {
+    display: flex;
+    align-items: baseline;
+    gap: var(--sp-2);
+    min-width: 0;
+  }
+
+  .cv .wf-rules-title {
+    font-size: var(--fs-sm);
+    font-weight: var(--fw-medium);
+    line-height: var(--lh-ui);
+    color: var(--ui-ink);
+  }
+
+  .cv .wf-rules-count {
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    font-size: var(--fs-xs);
+    color: var(--ui-ink-3);
+  }
+
+  .cv .wf-muted-hint {
+    margin: 0;
+    font-size: var(--fs-xs);
+    line-height: var(--lh-note);
+    color: var(--ui-ink-3);
+  }
+
+  .cv .wf-empty {
+    padding: var(--sp-2) var(--sp-3);
+    border-radius: var(--ui-r-ctl);
+    background: var(--ui-inset);
+    font-size: var(--fs-xs);
+    line-height: var(--lh-note);
+    color: var(--ui-ink-3);
+  }
+
+  .cv .wf-rule-list {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+  }
+
+  .cv .wf-rule-row {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+    padding: var(--sp-2) var(--sp-3);
+    border: 1px solid var(--ui-line);
+    border-radius: var(--ui-r-ctl);
+    background: var(--ui-inset);
+  }
+
+  .cv .wf-rule-row.has-issue {
+    border-color: color-mix(in srgb, var(--ui-warn) 38%, var(--ui-line));
+  }
+
+  .cv .wf-rule-main {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-3);
+    min-width: 0;
+  }
+
+  .cv .wf-rule-issue {
+    font-size: var(--fs-xs);
+    line-height: var(--lh-note);
+    color: var(--ui-warn-ink);
+  }
+
+  .cv .wf-rule-route {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+    min-width: 0;
+    flex: 1;
+    font-size: var(--fs-sm);
+    line-height: var(--lh-ui);
+    color: var(--ui-ink-2);
+  }
+
+  .cv .wf-route-node {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .cv .wf-route-node.is-to {
+    font-weight: var(--fw-medium);
+    color: var(--ui-ink);
+  }
+
+  .cv .wf-arrow {
+    color: var(--ui-ink-3);
+    flex: none;
+  }
+
+  .cv .wf-rule-acts {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-1);
+    flex: none;
+  }
+
+  .cv .wf-del-btn:hover:not(:disabled) {
+    background: var(--ui-err-tint);
+    color: var(--ui-err-ink);
+  }
+
+  /* 内联规则编辑器（使用方案 A v2 凹槽底，不套双层阴影卡片） */
+  .cv .wf-editor {
+    padding: var(--sp-3);
+    border: 1px solid var(--ui-line-strong);
+    border-radius: var(--ui-r-ctl);
+    background: var(--ui-inset);
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+  }
+
+  .cv .wf-editor-head {
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-semibold);
+    color: var(--ui-ink);
+  }
+
+  .cv .wf-editor-groups {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: var(--sp-3);
+  }
+
+  .cv .wf-editor-group {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    min-width: 0;
+  }
+
+  .cv .wf-group-lbl {
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-medium);
+    color: var(--ui-ink-2);
+  }
+
+  .cv .wf-field {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-1);
+    min-width: 0;
+  }
+
+  .cv .wf-field-lbl {
+    font-size: var(--fs-xs);
+    color: var(--ui-ink-3);
+  }
+
+  .cv .wf-select-trigger {
+    width: 100%;
+    min-width: 0;
+    background: var(--ui-surface);
+    box-shadow: var(--ui-shadow-hairline);
+  }
+
+  .cv .wf-editor-err {
+    padding: var(--sp-2) var(--sp-3);
+    border-radius: var(--ui-r-chip);
+    background: var(--ui-err-tint);
+    color: var(--ui-err-ink);
+    font-size: var(--fs-xs);
+    line-height: var(--lh-note);
+  }
+
+  .cv .wf-editor-foot {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: var(--sp-2);
+  }
+
+  /* 冷却中的线路提醒区 */
+  .cv .wf-resting {
+    margin-top: var(--sp-1);
+    padding: var(--sp-3) var(--sp-4);
+    border: 1px solid color-mix(in srgb, var(--ui-warn) 28%, var(--ui-line));
+    border-radius: var(--ui-r-ctl);
+    background: var(--ui-warn-tint);
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+  }
+
+  .cv .wf-resting-head {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-semibold);
+    color: var(--ui-warn-ink);
+  }
+
+  .cv .wf-resting-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+
+  .cv .wf-resting-row {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    font-size: var(--fs-xs);
+    line-height: var(--lh-note);
+    color: var(--ui-ink);
+  }
+
+  .cv .wf-resting-name {
+    min-width: 0;
+    overflow-wrap: anywhere;
+    font-weight: var(--fw-medium);
+  }
+
+  .cv .wf-resting-meta {
+    flex: none;
+    color: var(--ui-ink-2);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+@layer phone {
+  /* 手机 390：将状态标题与 44px 切回按钮收在同一顶行，压缩竖向占位 */
+  .cv.m .wf-bar {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      'head act'
+      'text text';
+    align-items: center;
+    column-gap: var(--sp-2);
+    row-gap: var(--sp-1);
+    min-height: 0;
+    padding: 6px var(--sp-3) var(--sp-2);
+  }
+
+  .cv.m .wf-bar-head {
+    grid-area: head;
+    min-width: 0;
+  }
+
+  .cv.m .wf-restore-btn {
+    grid-area: act;
+    min-height: var(--hit);
+    width: auto;
+    padding: 0 var(--sp-3);
+    font-size: var(--fs-xs);
+  }
+
+  .cv.m .wf-text {
+    grid-area: text;
+    display: block;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+
+  .cv.m .wf-to,
+  .cv.m .wf-origin {
+    display: inline;
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
+  }
+
+  .cv.m .wf-sep {
+    display: inline;
+    margin: 0 var(--sp-1);
+  }
+
+  .cv.m .wf-info-btn {
+    min-height: var(--hit);
+    padding: 0 var(--sp-3);
+  }
+
+  .cv.m .wf-sub-fold {
+    margin-left: 2px;
+    padding-left: var(--sp-3);
+  }
+
+  .cv.m .wf-add-btn,
+  .cv.m .wf-act-btn,
+  .cv.m .wf-select-trigger {
+    min-height: var(--hit);
+  }
+
+  @media (max-width: 767px) {
+    .cv .wf-info-btn {
+      min-height: var(--hit);
+      padding: 0 var(--sp-3);
+    }
+
+    .cv .wf-add-btn,
+    .cv .wf-act-btn,
+    .cv .wf-select-trigger {
+      min-height: var(--hit);
+    }
+  }
+
+  .cv.m .wf-rules-head {
+    flex-wrap: wrap;
+    gap: var(--sp-2);
+  }
+
+  .cv.m .wf-rule-main {
+    flex-direction: column;
+    align-items: stretch;
+    gap: var(--sp-2);
+  }
+
+  .cv.m .wf-rule-acts {
+    justify-content: flex-end;
+    gap: var(--hit-gap);
+  }
+
+  .cv.m .wf-editor-groups {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .cv.m .wf-editor-foot {
+    gap: var(--hit-gap);
+  }
+
+  .cv.m .wf-resting {
+    padding: var(--sp-3);
+  }
+
+  .cv.m .wf-resting-row {
+    flex-direction: column;
+    gap: 2px;
+  }
+}

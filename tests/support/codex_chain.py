@@ -64,7 +64,7 @@ class CodexChainCase(unittest.TestCase):
         c.backend_run = self.stack.enter_context(mock.patch.object(backend, "run", wraps=backend.run))
         c.finalize_session = self.stack.enter_context(mock.patch.object(app.sessions, "finalize_session_from_worker",
             wraps=app.sessions.finalize_session_from_worker))
-        import covey.app.sessions as sessions
+        import covey.app.turns.sessions as sessions
         c.cas = self.stack.enter_context(mock.patch.object(sessions, "compare_and_set_session",
             wraps=sessions.compare_and_set_session))
         original_event = app.interaction.structured_harness_event

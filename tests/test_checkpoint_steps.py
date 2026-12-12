@@ -8,14 +8,16 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from support import make_job
 
-from covey.app import answer_cards, butler_tools
+from covey.app.turns import answer_cards
+from covey.app.butler import butler_tools
 from covey.cards.answer_card import CHANGE_ID, tail
 from covey.cards import question_cards
 from covey.cards.relay_card import DONE, relay_card
-from covey.core.checkpoint import (ACCEPTANCE_RULE, CHECKPOINT_RULES, DELIVERY_PART, DELIVERY_RULE, IMAGES_RULE, MAX_STEPS,
+from covey.core.checkpoint import (ACCEPTANCE_RULE, ASK_KINDS, ASK_RULE, ASK_SHORT, CHECKPOINT_RULES, LOW_TIER_TAIL, PLAN_RULE, DELIVERY_PART, DELIVERY_RULE, IMAGES_RULE, MAX_STEPS,
                                    STEPS_RULE, checked, checkpoint_delivery, checkpoint_rules, checkpoint_steps, change_summary,
                                    clock_steps, delivery_commits, images_note, shows_change, step_words)
 from covey.core.longtask import TaskMonitor
@@ -34,22 +36,20 @@ class RulesTest(unittest.TestCase):
         for words in ('"state":"done|doing|todo"', "同时只有一个 doing", "delivery", '"commit"', '"deployed"',
                       '"verified"'):
             self.assertIn(words, added)
-        # Only a turn that changed code writes one, its commits in full (the owner, 2026-11-09).
-        for words in ("改了代码、有提交时才写 delivery", "完整提交号", "调研、报告、问答的轮次不写 delivery"):
+        # Only a turn that changed code writes one, its commits in full.
+        for words in ("改了代码并有提交时才写 delivery", "完整提交号"):
             self.assertIn(words, added)
         self.assertLessEqual(sum(1 for char in added if "一" <= char <= "鿿"), 150)
         # What ``verified`` and ``deployed`` may claim: only what was run, only what took effect.
-        for words in ("verified 只写实际跑过的检查和结果，没验证就留空", "别把推断写成已测", "只提了合并请求的留空"):
+        for words in ("实测检查与结果", "不把推断当已测", "不把提 PR 当已部署"):
             self.assertIn(words, added)
 
     def test_every_turn_carries_a_few_lines_and_the_rest_only_where_it_is_used(self):
-        # Keep the shared rules to a head and eight lines, including council startup;
-        # steps, delivery and show_images remain separate.
         lines = CHECKPOINT_RULES.split("\n")
         self.assertEqual(lines[0], "这是执行约定（检查点）：")
-        self.assertLessEqual(len(lines), 9)
+        self.assertLessEqual(len(lines), 10)
         self.assertTrue(all(line.startswith("- ") for line in lines[1:]))
-        for words in ("- 何时写：", "- 字段：", "- 要用户决策时：", "- 用户怎么答："):
+        for words in ("- 何时写：", "- 字段：", "- 什么时候问用户", "- 要用户决策时：", "- 回答处理：", "- 用户要方案"):
             self.assertEqual(sum(line.startswith(words) for line in lines), 1, words)
         # The JSON is the same: every field it had, under the same name.
         for field in ("phase", "completed", "artifacts", "external_tasks", "next_step", "requires_user", "question",
@@ -62,16 +62,37 @@ class RulesTest(unittest.TestCase):
         self.assertEqual(checkpoint_rules(), "\n".join((CHECKPOINT_RULES, STEPS_RULE, DELIVERY_PART, IMAGES_RULE)))
         self.assertEqual(checkpoint_rules(steps=False, delivery=False, images=False), CHECKPOINT_RULES)
         self.assertEqual(checkpoint_rules(steps=False, images=False), CHECKPOINT_RULES + "\n" + DELIVERY_PART)
-        # Nothing of the old paragraph is lost: each of its sentences' key words is in one of the parts.
-        for words in ("原子替换", "写它不算修改工作区文件", "回读核验", "waiting_for_x", "不要把密钥写入检查点", "提交回答",
-                      "不能把未回答部分视为同意或授权", "不得声称已有方案或编造内容", "无限等待输入", "保留查询外部任务的方法",
-                      "不得重复提交已存在的训练/部署等外部任务", "没有检查点也一样", "发送文件入口", "不代表已经发送",
-                      "不要自己用 lark-cli", "urgent", "让本轮保持运行", "只提了合并请求的留空"):
+        for words in ("原子改名", "写它不算修改工作区文件", "不写密钥", "不把未答项当成同意", "不编造内容",
+                      "保留外部任务查询方式", "重复提交", "发送入口", "lark-cli", "urgent", "保持本轮运行"):
             self.assertIn(words, checkpoint_rules(), words)
 
+    def test_only_what_the_owner_must_decide_is_asked_and_the_rest_is_done_the_recommended_way(self):
+        self.assertIn(ASK_RULE, CHECKPOINT_RULES)
+        for kind in ASK_SHORT.split("、"):
+            self.assertIn(kind, ASK_KINDS, kind)
+        for words in (ASK_KINDS + "照常问", "AskUserQuestion", "request_user_input", "能自己查清的先查，不问。",
+                      "能撤回、有明确推荐的", "按推荐直接做", 'kind="other"', "怎么改回", "结尾不追加", "留到最后合并一次问"):
+            self.assertIn(words, ASK_RULE, words)
+        self.assertIn(LOW_TIER_TAIL, ASK_RULE)
+        for words in ("影响外部行为、默认值", "路线取舍", "顺带写一句", "命名、代码组织和顺序不写", "不单起一节"):
+            self.assertIn(words, LOW_TIER_TAIL, words)
+        self.assertNotIn("结论里写明替用户选了什么", CHECKPOINT_RULES)
+        for words in ("回一句就行", "按 X 做了"):
+            self.assertNotIn(words, CHECKPOINT_RULES, words)
+        lines = CHECKPOINT_RULES.split("\n")
+        self.assertEqual(lines.index(ASK_RULE) + 1, next(i for i, line in enumerate(lines) if line.startswith("- 要用户决策时：")))
+        self.assertIn("（推荐）", CHECKPOINT_RULES)
+
+    def test_a_request_for_a_plan_gets_the_whole_plan_before_any_question(self):
+        self.assertIn(PLAN_RULE, CHECKPOINT_RULES)
+        for words in ("先交完整方案", "代价和风险", "合理假设写并标明", "登记进 artifacts",
+                      "待定项列在后面", "不选它的代价", "questions"):
+            self.assertIn(words, PLAN_RULE, words)
+        lines = CHECKPOINT_RULES.split("\n")
+        self.assertLess(lines.index(PLAN_RULE), next(i for i, line in enumerate(lines) if line.startswith("- 最终回复")))
+
     def test_a_stuck_turn_says_what_it_tried(self):
-        # #14: collie's BLOCKED report says what was tried; a question that only says "选哪个" leaves the owner guessing.
-        self.assertIn("卡住了才来问的，在 question 里写清缺什么、已经试过什么、各是什么结果。", CHECKPOINT_RULES)
+        self.assertIn("卡住才问的写清缺什么和已试结果", CHECKPOINT_RULES)
 
     def test_a_turn_without_the_image_rule_gets_it_when_the_owner_speaks_of_an_image(self):
         for text in ("帮我登录一下", "二维码发我", "截个图看看", "给我一张 screenshot", "扫码登录 QR code"):
@@ -79,14 +100,19 @@ class RulesTest(unittest.TestCase):
         for text in ("", None, "看看昨天的日志", "部署到第 331 代"):
             self.assertEqual(images_note(text), "", text)
 
+    def test_images_rule_omits_urgent_from_default_example_and_reserves_it_for_expiring_prompts(self):
+        self.assertIn('show_images：[{"path":"绝对路径","note":"说明"}]', IMAGES_RULE)
+        self.assertNotIn('"note":"说明","urgent":true', IMAGES_RULE)
+        self.assertIn("登录二维码", IMAGES_RULE)
+        self.assertIn("普通验收截图", IMAGES_RULE)
+        self.assertIn("当前话题串", IMAGES_RULE)
+
     def test_the_rules_teach_how_to_mark_the_recommended_option(self):
-        # The cards set an option marked （推荐） apart (cards/streaming.py RECOMMENDED); the rules say how to mark one.
-        self.assertIn("在 label 末尾加“（推荐）”（一题只标一个）", CHECKPOINT_RULES)
+        self.assertIn("label 末加“（推荐）”（一题只标一个）", CHECKPOINT_RULES)
         self.assertIn("不选它的代价", CHECKPOINT_RULES)
 
     def test_the_rules_name_the_background_line_the_card_shows(self):
-        # T604 #14: a question may carry one line of background, which the card writes under it.
-        self.assertIn('"context":"一句背景：这题在改什么、为什么现在问"', CHECKPOINT_RULES)
+        self.assertIn('"context"', CHECKPOINT_RULES)
         self.assertEqual(question_cards.question_context({"question": "端口？", "context": "8080 被网关占了"}),
                          "8080 被网关占了")
 
@@ -255,7 +281,7 @@ class StatusLineTest(unittest.TestCase):
 
 
 class AnswerCardTest(unittest.TestCase):
-    inputs = ("Claude Code", "Claude 自带", "Opus 5.5", "xhigh", "脱敏关", "repo")
+    inputs = ("Claude Code", "Claude 自带", "Opus 5.5", "xhigh", "repo")
     outputs = ("用时 1分", "**69** token/s")
 
     change = {"commit": "951327a0c1d2e3f4a5b6 a6bc148d38ce8c230e96e", "deployed": "第 331 代，" + "部" * 300,
@@ -342,6 +368,28 @@ class AnswerCardTest(unittest.TestCase):
             self.assertEqual(answer_cards.change(SimpleNamespace(checkpoint_path=str(point), diff_json_path=str(diff))), {})
             self.assertEqual(answer_cards.change(SimpleNamespace(checkpoint_path="")), {})
 
+    def test_the_change_carries_where_its_commits_are_measured_as_the_card_goes_out(self):
+        # core/delivery_pipeline.py card_stage, local files and git only: a row 实测 after 部署 in the open fold.
+        from covey.cards.answer_card import STAGE, change_rows
+        with tempfile.TemporaryDirectory() as directory:
+            point = Path(directory) / "cp.json"
+            point.write_text(json.dumps({"delivery": {"commit": "a6bc148d38", "deployed": "第 322 代"}}, ensure_ascii=False))
+            with mock.patch.object(answer_cards.delivery_pipeline, "card_stage", return_value="本机与网页已生效") as stage:
+                found = answer_cards.change(SimpleNamespace(checkpoint_path=str(point)), state_dir=directory)
+                self.assertEqual(found[STAGE], "本机与网页已生效")
+                self.assertEqual(stage.call_args.args, (directory, ["a6bc148d38"]))
+                # Not measured without a state directory, nor for a turn on a device (its commits are there).
+                self.assertNotIn(STAGE, answer_cards.change(SimpleNamespace(checkpoint_path=str(point))))
+                self.assertNotIn(STAGE, answer_cards.change(SimpleNamespace(checkpoint_path=str(point), device="box"),
+                                                            state_dir=directory))
+            with mock.patch.object(answer_cards.delivery_pipeline, "card_stage", return_value=""):
+                self.assertNotIn(STAGE, answer_cards.change(SimpleNamespace(checkpoint_path=str(point)), state_dir=directory))
+        rows = json.dumps(change_rows({**found}), ensure_ascii=False)
+        self.assertLess(rows.index("部署"), rows.index("实测"))
+        self.assertLess(rows.index("实测"), rows.index("自检"))
+        self.assertIn("本机与网页已生效", rows)
+        self.assertNotIn("实测", json.dumps(change_rows({"commit": "a6bc148d38"}), ensure_ascii=False))
+
     def test_a_commit_its_workdir_lacks_is_marked_over_the_change(self):
         # #18: the commit is what the model wrote; the Bridge looks it up in the repository of the turn's workdir.
         from support.git import commit_all, init_git_repo, run_git
@@ -361,10 +409,10 @@ class AnswerCardTest(unittest.TestCase):
             shown = tail(None, self.inputs, self.outputs, change=changed)
             # Out on the card, never folded (T647 P1-A2: in the fold it went unseen), over the 改动 alone left to look up.
             self.assertEqual([element.get("element_id") for element in shown], [CHECK_ID, CHANGE_ID, "answer_facts"])
-            self.assertEqual(shown[0]["content"], "**提交号对不上**<font color='grey'>：工作区的仓库里没有 a6bc148</font>")
+            self.assertEqual(shown[0]["content"], "**提交号对不上**<font color='grey'>：写过的仓库里没有 a6bc148</font>")
             rows = self.fold(shown)["elements"]
             self.assertEqual(rows[0]["columns"][1]["elements"][0]["content"].split("\n"),
-                             [head, "a6bc148d38 <font color='grey'>（工作区的仓库里没有）</font>"])
+                             [head, "a6bc148d38 <font color='grey'>（写过的仓库里没有）</font>"])
             relayed = relay_card("T1", DONE, text="好了", inputs=self.inputs, outputs=self.outputs, change=changed)[0]
             self.assertIn("提交号对不上", json.dumps(relayed, ensure_ascii=False))
             # Every commit there: the 改动 as before, no line.
@@ -378,6 +426,45 @@ class AnswerCardTest(unittest.TestCase):
                           {"checkpoint_path": str(point), "workdir": str(Path(directory) / "gone")}):
                 self.assertEqual(answer_cards.change(other), {"commit": "a6bc148d38", "deployed": "", "verified": ""})
 
+    def test_a_home_topics_commit_is_looked_up_in_the_repositories_it_writes_to(self):
+        """Seam W1 ↔ W2 (T870): a topic that started in the home runs in a directory no repository is in; its commits are
+        in the worktree (or the repository written in place) of each repository it writes to (core/diff.py
+        missing_in_repos over app/turns/repos_turn.py write_dirs)."""
+        from support.git import commit_all, init_git_repo, run_git
+        from support.records import write_topic
+
+        with tempfile.TemporaryDirectory() as directory:
+            base = Path(directory)
+            home, state, worktree, point = base / "home", base / "state", base / "wt" / "covey", base / "cp.json"
+            home.mkdir()
+            worktree.mkdir(parents=True)
+            init_git_repo(worktree)
+            (worktree / "a.txt").write_text("a")
+            commit_all(worktree)
+            head = run_git(worktree, "rev-parse", "HEAD").strip()
+            write_topic(state, topic_id="t" * 16, home_start=True, workdir=str(home), repos=[
+                {"name": "covey", "path": str(base / "covey"), "mode": "write", "worktree": str(worktree), "source": "declared"}])
+            point.write_text(json.dumps({"delivery": {"commit": f"{head} a6bc148d38"}}))
+            job = SimpleNamespace(checkpoint_path=str(point), workdir=home, topic_id="t" * 16)
+            self.assertEqual(answer_cards.change(job, state)["not_found"], ["a6bc148d38"])
+            point.write_text(json.dumps({"delivery": {"commit": head}}))
+            self.assertNotIn("not_found", answer_cards.change(job, state))
+            # Without the state directory: the home alone, which cannot tell; nothing said, as before.
+            point.write_text(json.dumps({"delivery": {"commit": "a6bc148d38"}}))
+            self.assertNotIn("not_found", answer_cards.change(job))
+            # A commit made in another repository's main checkout (no worktree of it): found there, not marked.
+            checkout = base / "web"
+            checkout.mkdir()
+            init_git_repo(checkout)
+            (checkout / "b.txt").write_text("b")
+            commit_all(checkout)
+            other = run_git(checkout, "rev-parse", "HEAD").strip()
+            write_topic(state, topic_id="t" * 16, home_start=True, workdir=str(home), repos=[
+                {"name": "covey", "path": str(base / "covey"), "mode": "write", "worktree": str(worktree), "source": "declared"},
+                {"name": "web", "path": str(checkout), "mode": "write", "source": "touched"}])
+            point.write_text(json.dumps({"delivery": {"commit": f"{head} {other}"}}))
+            self.assertNotIn("not_found", answer_cards.change(job, state))
+
 
 class AcceptanceTest(unittest.TestCase):
     """#21: 改了什么 / 去哪看 / 怎么验 of a UI change or a turn the owner asked to accept, from the checkpoint."""
@@ -388,8 +475,8 @@ class AcceptanceTest(unittest.TestCase):
         self.assertIn(DELIVERY_PART, checkpoint_rules())
         self.assertNotIn(ACCEPTANCE_RULE, checkpoint_rules(delivery=False))
         self.assertNotIn(ACCEPTANCE_RULE, CHECKPOINT_RULES)
-        self.assertIn("改了界面或主人说要验收时，另写 acceptance", ACCEPTANCE_RULE)
-        for words in ('"what"', '"where"', '"how"', "原样抄", "回复里没说的别编"):
+        self.assertIn("改了界面或用户要验收时另写 acceptance", ACCEPTANCE_RULE)
+        for words in ('"what"', '"where"', '"how"', "链接", "怎么验"):
             self.assertIn(words, ACCEPTANCE_RULE)
         self.assertLessEqual(sum(1 for char in ACCEPTANCE_RULE if "一" <= char <= "鿿"), 70)
 

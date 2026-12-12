@@ -106,7 +106,8 @@ class MessageSdkTests(unittest.TestCase):
         self.addCleanup(transport.configure_receipts, transport.configure_receipts(self.state))
         self.addCleanup(transport.set_failure, None)
         self.logs = []
-        for patcher in (mock.patch.dict(os.environ, SDK), mock.patch.object(transport.time, "sleep")):
+        for patcher in (mock.patch("covey.feishu.sdk.available", return_value=True),
+                        mock.patch.object(transport.time, "sleep")):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.cli = mock.Mock(side_effect=AssertionError("lark-cli was spawned"))
@@ -170,6 +171,8 @@ class MessageSdkTests(unittest.TestCase):
         cases = [  # (response, category, retryable, ambiguous)
             ((400, {"code": 230002, "msg": "Bot/User can NOT be out of the chat."}), "api_rejected", False, False),
             ((500, {"code": 1000, "msg": "internal"}), "api_rejected", False, False),  # The code, not the status.
+            ((500, {"code": 2200, "msg": "Something went wrong. Please contact technical support"}), "network", True, True),
+            ((200, {"code": 2200, "msg": "internal error"}), "network", True, True),
             ((404, b"404 page not found"), "api_rejected", False, False),
             ((502, b"<html>bad gateway</html>"), "network", True, True),
             ((429, {"code": 99991400, "msg": "request trigger frequency limit"}), "rate_limited", True, False),
@@ -210,7 +213,7 @@ class MessageSdkTests(unittest.TestCase):
         self.cli.return_value = subprocess.CompletedProcess([], 0, '{"ok":true,"data":{"message_id":"om_cli"}}', "")
         fake = self.client((200, SENT))
         self.assertTrue(self.send("![图](https://example.com/a.png)", "key-image"))  # Its image upload.
-        with mock.patch.dict(os.environ, {"COVEY_CARD_TRANSPORT": "cli"}):
+        with mock.patch("covey.feishu.sdk.available", return_value=False):
             self.assertTrue(self.send("plain", "key-off"))
             self.assertTrue(self.send("@notes.txt", "key-at-cli"))
         self.assertEqual(fake.requests, [])
@@ -237,11 +240,50 @@ class MessageSdkTests(unittest.TestCase):
         self.cli.side_effect = None
         self.cli.return_value = subprocess.CompletedProcess([], 0, '{"ok":true,"data":{}}', "")
         self.assertTrue(messenger.recall("named", "not-a-message"))
-        with mock.patch.dict(os.environ, {"COVEY_CARD_TRANSPORT": "cli"}):
+        with mock.patch("covey.feishu.sdk.available", return_value=False):
             self.assertTrue(messenger.unreact("named", "om_1", "r_1"))
         argvs = [call.args[0] for call in self.cli.call_args_list]
         self.assertEqual([argv[argv.index("im"):argv.index("im") + 3] for argv in argvs],
                          [["im", "messages", "delete"], ["im", "reactions", "delete"]])
+
+    def test_patch_card_and_reaction_ids_use_in_process_sdk_with_cli_fallback(self):
+        from covey.feishu.messenger import Messenger
+        card = {"body": {"elements": [{"tag": "markdown", "content": "ok"}]}}
+        items = [
+            {"reaction_id": "r_app", "operator": {"operator_type": "app"}},
+            {"reaction_id": "r_user", "operator": {"operator_type": "user"}},
+        ]
+        fake = self.client((200, {"code": 0, "msg": "success", "data": {}}),
+                           (200, {"code": 0, "msg": "success", "data": {"items": items}}))
+        messenger = Messenger(self.logs.append)
+        self.assertTrue(messenger.patch_card("named", "om_card", card))
+        self.assertEqual(messenger.last_outcome(), transport.SENT)
+        self.assertEqual(messenger.reaction_ids("named", "om_1", "OneSecond"), ["r_app"])
+        self.assertEqual([(r.http_method.name, r.uri, r.queries) for r in fake.requests], [
+            ("PATCH", "/open-apis/im/v1/messages/om_card", []),
+            ("GET", "/open-apis/im/v1/messages/om_1/reactions", [("reaction_type", "OneSecond"), ("page_size", "50")]),
+        ])
+        self.assertEqual(fake.bodies()[0], {"content": json.dumps(card, ensure_ascii=False)})
+        self.assertIsNone(fake.bodies()[1])
+        self.cli.assert_not_called()
+        # Feishu refusal (expired >14d card) preserves error code and NOT_SENT outcome.
+        self.client((400, {"code": 230031, "msg": "card expired"}))
+        self.assertFalse(messenger.patch_card("named", "om_card", card))
+        self.assertEqual(messenger.last_outcome(), transport.NOT_SENT)
+        self.assertEqual(transport.last_failure().code, "230031")
+        # Invalid message id, SDK disabled, or client construction failure falls back to lark-cli.
+        self.cli.side_effect = None
+        self.cli.return_value = subprocess.CompletedProcess(
+            [], 0, json.dumps({"ok": True, "data": {"items": [{"reaction_id": "r_cli", "operator": {"operator_type": "app"}}]}}), "")
+        self.assertTrue(messenger.patch_card("named", "not-a-message", card))
+        with mock.patch("covey.feishu.sdk.available", return_value=False):
+            self.assertEqual(messenger.reaction_ids("named", "om_1", "OneSecond"), ["r_cli"])
+        with mock.patch("covey.feishu.sdk.client", side_effect=ValueError("SDK credential unreadable")):
+            self.assertTrue(messenger.patch_card("named", "om_card", card))
+        argvs = [call.args[0] for call in self.cli.call_args_list]
+        self.assertEqual([argv[argv.index("im"):argv.index("im") + 3] for argv in argvs], [
+            ["im", "messages", "patch"], ["im", "reactions", "list"], ["im", "messages", "patch"],
+        ])
 
     def test_text_starting_with_at_or_a_lone_dash_is_sent_as_text(self):
         fake = self.client((200, SENT), (200, SENT))
@@ -608,21 +650,21 @@ class CliReadTests(unittest.TestCase):
             transport.cli_json(["lark-cli"], timeout=1, runner=self.runner(stdout="[1]")[0], expect=dict)
 
     def test_the_owners_reads_for_代答_say_what_they_said(self):
-        from covey.app.proxy_send import user_cli
+        from covey.app.proxy.proxy_send import user_cli
         cases = (((1, self.ERROR, "e"), "permission denied: im:message"), ((1, "", " too\n many "), "too many"),
                  ((5, "", ""), "lark-cli rc=5"), ((1, "", "y" * 400), "y" * 300))
         for (returncode, stdout, stderr), said in cases:
             run, calls = self.runner(returncode, stdout, stderr)
-            with mock.patch("covey.app.proxy_send.subprocess.run", run), self.assertRaises(RuntimeError) as caught:
+            with mock.patch("covey.app.proxy.proxy_send.subprocess.run", run), self.assertRaises(RuntimeError) as caught:
                 user_cli("me", "im", "+chat-search", "--query", "q")
             self.assertEqual((type(caught.exception), str(caught.exception)), (RuntimeError, said))
         self.assertEqual(calls[0], (["lark-cli", "--profile", "me", "im", "+chat-search", "--query", "q", "--as", "user",
                                      "--format", "json"], {"capture_output": True, "text": True, "timeout": 60, "check": False}))
         run, calls = self.runner(stdout='{"data": {"chats": []}}')
-        with mock.patch("covey.app.proxy_send.subprocess.run", run):
+        with mock.patch("covey.app.proxy.proxy_send.subprocess.run", run):
             self.assertEqual(user_cli("me", "x", timeout=7), {"data": {"chats": []}})
         self.assertEqual(calls[0][1]["timeout"], 7)
-        with mock.patch("covey.app.proxy_send.subprocess.run", self.runner(stdout="")[0]), \
+        with mock.patch("covey.app.proxy.proxy_send.subprocess.run", self.runner(stdout="")[0]), \
                 self.assertRaises(ValueError):
             user_cli("me", "x")
 

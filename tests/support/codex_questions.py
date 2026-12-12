@@ -48,7 +48,7 @@ class CodexNativeQuestionCase(CodexChainCase):
             c.saved_callbacks.append({"job_id": job.job_id, "none": reply is None,
                 "generation": getattr(reply, "generation", None)})
             return result
-        c.observe = self.stack.enter_context(mock.patch("covey.app.runs.observe_verified_reply", side_effect=observe))
+        c.observe = self.stack.enter_context(mock.patch("covey.app.turns.runs.observe_verified_reply", side_effect=observe))
         def rpc_factory(argv, cwd, env):
             if not c.rpc_instances:
                 rows = [{"id": 7, "method": "item/tool/requestUserInput", "params": {

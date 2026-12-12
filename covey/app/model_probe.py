@@ -4,43 +4,68 @@ from __future__ import annotations
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
-import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import time
 import urllib.error
 import urllib.request
 
-from covey.backends.agy import bridge as agy_bridge
-from covey.backends.codex import turn as codex_turn
-from covey.backends.gateway import connection as gateway_conn
-from covey.core import agy_home, gateways, model_health
+from covey.core import agy_home, gateways, http_upstream, model_health
 from covey.core.process_env import child_process_env
 
 PROMPT = "Reply with the single word: ok"
 DEFAULT_TIMEOUT = 35
 GATEWAY_TIMEOUT = 20
 MAX_BATCH = 8
+_NO_REDIRECT = http_upstream.opener()
+
+_REGION_RE = re.compile(r"region|country|territory|not available in your|unsupported location|geo.?block|ineligib", re.I)
+_AUTH_RE = re.compile(r"authenticat|\bsign(ed)? ?in|\blog(ged)? ?in|unauthori[sz]ed|\b401\b|credential", re.I)
+_LIMIT_RE = re.compile(
+    r"\b429\b|rate.?limit|resource.?exhausted|too many requests|(?:model[_ ])?capacity[_ ]exhausted|no capacity available",
+    re.I,
+)
+_QUOTA_RE = re.compile(
+    r"quota|credits?\b.*(exhausted|insufficient|out)|out of credits|usage limit|exhausted your capacity",
+    re.I,
+)
+_WINDOW_RE = re.compile(
+    r"\b(?:reset|refresh)\w*\s+(?:after|in|at|on)\b|\btry again (?:in|after|at)\b|"
+    r"\bretry (?:after|in)\b|per minute|\buntil\s+\d|\b[TR]PM\b",
+    re.I,
+)
+_FAULT_CODES = re.compile(r"\b(?:UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)\b|\(code 50[0234]\)")
+_FAULT_RE = re.compile(
+    r"\b50[0234] (?:internal|bad gateway|service unavailable|gateway time-?out)|overloaded|"
+    r"high demand|temporarily unavailable|service unavailable|connection reset|\beconnreset\b|"
+    r"broken pipe|unexpected eof|\bgoaway\b|i/o timeout|tls handshake timeout|deadline exceeded|"
+    r"stream (?:error|closed|disconnected|ended)|network (?:issue|error)",
+    re.I,
+)
+_SPENT_RE = re.compile(r"quota exceeded|billing details|insufficient_quota|upgrade to plus", re.I)
+_POLICY_RE = re.compile(r"\binvalid prompt\b|flagged as potentially violating", re.I)
+_MODEL_MISSING_RE = re.compile(r"model_not_found|model not found|does not exist|unknown model", re.I)
 
 
 def _classify_text(harness: str, text: str, status_code: int | None = None, gateway=None) -> str:
     """Map probe output / HTTP status to a canonical error_code in model_health.FAILOVER_CODES or root_failed."""
     body = str(text or "")
     if harness == "agy":
-        if agy_bridge.REGION_RE.search(body):
+        if _REGION_RE.search(body):
             return "region_blocked"
-        if agy_bridge.AUTH_RE.search(body):
+        if _AUTH_RE.search(body):
             return "authentication_error"
-        if agy_bridge.LIMIT_RE.search(body):
+        if _LIMIT_RE.search(body):
             return "rate_limited"
-        if agy_bridge.QUOTA_RE.search(body):
-            return "rate_limited" if agy_bridge.WINDOW_RE.search(body) else "quota_exhausted"
-        if agy_bridge.FAULT_CODES.search(body) or agy_bridge.FAULT_RE.search(body):
+        if _QUOTA_RE.search(body):
+            return "rate_limited" if _WINDOW_RE.search(body) else "quota_exhausted"
+        if _FAULT_CODES.search(body) or _FAULT_RE.search(body):
             return "server_fault"
         return "root_failed"
     if status_code == 429:
-        return "quota_exhausted" if codex_turn.SPENT.search(body) else "rate_limited"
+        return "quota_exhausted" if _SPENT_RE.search(body) else "rate_limited"
     if status_code == 401:
         return "authentication_error"
     if status_code == 403:
@@ -49,13 +74,25 @@ def _classify_text(harness: str, text: str, status_code: int | None = None, gate
         return "authentication_error"
     if status_code in (500, 502, 503, 504, 529):
         return "server_fault"
-    return codex_turn.codex_failure_code({"message": body})
+    if _SPENT_RE.search(body):
+        return "quota_exhausted"
+    if _AUTH_RE.search(body):
+        return "authentication_error"
+    if _POLICY_RE.search(body):
+        return "policy_refusal"
+    if _MODEL_MISSING_RE.search(body):
+        return "model_unavailable"
+    if _LIMIT_RE.search(body):
+        return "rate_limited"
+    if _FAULT_CODES.search(body) or _FAULT_RE.search(body):
+        return "server_fault"
+    return "root_failed"
 
 
 def _probe_gateway(gateway, model: str, *, timeout: int = GATEWAY_TIMEOUT) -> tuple[bool, str]:
     """Direct 1-token Responses API probe against a configured model gateway (1-3s, no subprocess)."""
     try:
-        key = gateway_conn.api_key(gateway)
+        key = gateways.api_key(gateway)
     except ValueError:
         return False, "authentication_error"
     if not key:
@@ -78,7 +115,7 @@ def _probe_gateway(gateway, model: str, *, timeout: int = GATEWAY_TIMEOUT) -> tu
         },
     )
     try:
-        with gateway_conn.NO_REDIRECT.open(req, timeout=timeout) as resp:
+        with _NO_REDIRECT.open(req, timeout=timeout) as resp:
             status = int(getattr(resp, "status", 200) or 200)
             body = resp.read(64 * 1024).decode("utf-8", "replace")
             if 200 <= status < 300:

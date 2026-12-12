@@ -2,9 +2,14 @@
 // 网页的点名、汇总方、发出去的 payload、协作往返和回执放在哪。跑：npm run test:collab
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import * as K from '../shared/collab.ts';
 import * as C from '../client/src/cv/collab.ts';
 import * as R from '../client/src/cv/room.ts';
+import { firstParagraph, stripMarkdownInline } from '../client/src/cv/topicText.ts';
+import { mergeCollabs } from '../client/src/data/feedPage.ts';
 
 const { BUTLER, LEAD, TOPIC, ROOM, IN_TOPIC, DESK, DIRECT, COLLAB, ROUTER, REFUSED, route } = K;
 const P = (key, role, project = '') => ({ key, role, ...(project ? { project } : {}) });
@@ -204,7 +209,7 @@ test('移掉一位：实时重算汇总方；移掉选定的汇总方就退回�
 test('只点了负责人：写“由管家归口”，可以改成其中一位', () => {
   const p = C.plan(base({ picks: [L1, L2] }));
   assert.deepEqual([p.route.to, p.topicKey, p.change, p.choices], [ROUTER, B, true, [L1, L2]]);
-  assert.match(p.line, /^由管家归口/u);
+  assert.match(p.line, /^由管家分派/u);
   const chosen = C.plan(base({ picks: [L1, L2], integrator: L2 }));
   assert.deepEqual([chosen.route.to, chosen.topicKey, chosen.integrator], [COLLAB, L2, L2]);
 });
@@ -343,7 +348,7 @@ test('大厅：协作往返跟在发起它的那句后面，那句写谁汇总�
 });
 
 test('合并协作：同一条用新的，最近动过的在前', () => {
-  const merged = C.mergeCollabs([collab({ updated_at: 5 }), collab({ key: 'c0', updated_at: 9 })], [collab({ updated_at: 20, state: 'done' })]);
+  const merged = mergeCollabs([collab({ updated_at: 5 }), collab({ key: 'c0', updated_at: 9 })], [collab({ updated_at: 20, state: 'done' })]);
   assert.deepEqual(merged.map((c) => [c.key, c.state]), [['c1', 'done'], ['c0', 'open']]);
 });
 
@@ -411,9 +416,8 @@ test('负责人对话里引用一次协作的话：回复那次协作，交给�
   assert.equal(C.strayed(C.fixedTo(leadBox(L1)), p, snap, B), '');
 });
 
-test('认定的对象：负责人对话是负责人，话题页是这个话题，大厅和席位台的管家没有；算出别人就拦下', () => {
+test('认定的对象：负责人对话是负责人，话题页是这个话题，大厅的管家没有；算出别人就拦下', () => {
   assert.equal(C.fixedTo({ room: {}, topicKey: B }), null);
-  assert.equal(C.fixedTo({ room: { butlerOnly: true }, topicKey: B }), null);
   assert.equal(C.fixedTo({ room: { lead: { key: L1, project: 'p1' } }, topicKey: L1 }), L1);
   assert.equal(C.fixedTo({ room: null, topicKey: 'k586' }), 'k586');
   // 大厅：照点名走，不拦
@@ -428,4 +432,55 @@ test('认定的对象：负责人对话是负责人，话题页是这个话题�
   // 认定了负责人，算出来却是管家：拦下，写清该给谁、算成了谁
   const desk = C.plan(base());
   assert.equal(C.strayed(L1, desk, snap, B), '没发出：这句话该交给 夜航改版 负责人，算出来却是交给 管家。请刷新页面再发');
+});
+
+test('Covey 自己起的那一行（v78 source，或旧行按开头认）画成一行事件，不当你说的话，也不吞掉前面你说的', () => {
+  const S = 'k700';
+  const turns = [
+    turn(S, 1, 'owner', 100),
+    turn(S, 2, 'agent', 105),
+    turn(S, 3, 'owner', 200, { source: 'bridge_wake', auto: true, body: '[Bridge 叫醒] 到了上一轮约定的回看时间，要看的是：CI 跑完没有\n先看现在的状态。', display: '到点回来看：CI 跑完没有' }),
+    turn(S, 4, 'agent', 205),
+    turn(S, 5, 'owner', 300, { body: '[Bridge 叫醒] 长命令 bg-1a2b 结束了' }),
+    turn(S, 6, 'agent', 305),
+    turn(S, 7, 'owner', 400, { source: 'handover', body: '↪ T12 转给管家\n你在 T12 说：帮我开个专项', display: '↪ T12 转给管家' }),
+  ];
+  const groups = C.groupTurns(turns);
+  assert.deepEqual(groups.map((g) => [g.owner.map((o) => o.seq), g.agent?.role ?? null, g.agent?.body ?? null]), [
+    [[1], 'agent', 'k700-2'],
+    [[], 'event', '到点回来看：CI 跑完没有'],
+    [[], 'agent', 'k700-4'],
+    [[], 'event', '长命令 bg-1a2b 结束了'],
+    [[], 'agent', 'k700-6'],
+    [[], 'event', 'T12 转给管家'],
+  ]);
+  // 画成事件的那一行不能被认成转交回执（回执按 ↪ 开头认）
+  assert.equal(R.isHandoverReceipt(groups[5].agent), false);
+  // 你自己说的、answer 续接、经管家转来的都不算
+  assert.equal(C.groupTurns([turn(S, 1, 'owner', 1, { source: 'answer' })])[0].owner.length, 1);
+  assert.equal(C.groupTurns([turn(S, 1, 'owner', 1, { source: 'relay', by: 'butler' })])[0].owner.length, 1);
+  assert.equal(C.groupTurns([turn(S, 1, 'owner', 1, { body: '⏰ 周期任务「晨会」到点了（工作日 09:00）：看看昨天的进展' })])[0].agent?.role, 'event');
+});
+
+test('全部动态与协作行不裸露原始 Markdown 记号：仅剥成对记号、保留技术符号、剥空回退原文、协作正文走 Md 渲染', () => {
+  assert.equal(
+    stripMarkdownInline('### 结论\n- **核心修复**：更新 `settings.css` 与 [说明](https://example.com)（保留 snake_case）'),
+    '结论 核心修复：更新 settings.css 与 说明（保留 snake_case）',
+  );
+  assert.equal(stripMarkdownInline('```ts\nconst x = 1;\n```\n> *斜体*与~~删除~~'), '斜体与删除');
+  assert.equal(firstParagraph('## 标题\n\n- **第一项**：改完 `quota.css` 样式'), '第一项：改完 quota.css 样式');
+  // S2：非成对技术符号与行内代码内容必须原样保留，不能误伤
+  assert.equal(stripMarkdownInline('满足 a > b 且 2*3 = 6，检查 *.test.mjs'), '满足 a > b 且 2*3 = 6，检查 *.test.mjs');
+  assert.equal(stripMarkdownInline('修改 __init__.py 与 _private_helper，支持 C# 和 #123'), '修改 __init__.py 与 _private_helper，支持 C# 和 #123');
+  assert.equal(stripMarkdownInline('路径 ~/data 走 A -> B 或 A | B，保留 `a > b && c*d`'), '路径 ~/data 走 A -> B 或 A | B，保留 a > b && c*d');
+  assert.equal(stripMarkdownInline('排查 d*e*f.py 路径'), '排查 d*e*f.py 路径');
+  // 只有代码块时不能剥成空串，应回退原文正文
+  assert.equal(stripMarkdownInline('```ts\nconst x = 1;\n```'), 'const x = 1;');
+  const cvDir = join(dirname(fileURLToPath(import.meta.url)), '..', 'client', 'src', 'cv');
+  const collabBits = readFileSync(join(cvDir, 'CollabBits.tsx'), 'utf8');
+  assert.match(collabBits, /<Md body=\{l\.text\}/u, '协作问句用 Md 渲染');
+  assert.match(collabBits, /<Md body=\{l\.ask\.late\.text\}/u, '协作补充说明用 Md 渲染');
+  assert.match(collabBits, /<Md body=\{r\.asked\}/u, '协助方回执问句用 Md 渲染');
+  const actRow = readFileSync(join(cvDir, 'ActRow.tsx'), 'utf8');
+  assert.match(actRow, /stripMarkdownInline\(/u, '全部动态行摘要与预览剥离原始 Markdown 记号');
 });

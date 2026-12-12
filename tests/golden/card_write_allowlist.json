@@ -1,0 +1,11 @@
+{
+  "about": "Shrink-only allowlists for hardcoded Feishu card size/page/node/cost literals outside covey/core/card_limits.py and direct low-level card writes outside covey/feishu/(messenger|cardkit|delivery).py. Enforced bidirectionally by tests/test_structure.py CardLimitsAndDirectWriteTest.",
+  "card_size_literals": [],
+  "direct_card_writes": {
+    "covey/app/clicks/task_card.py::StreamingCard._send_elsewhere::send_card": 1,
+    "covey/app/clicks/task_card.py::StreamingCard.create::send_card": 1,
+    "covey/app/web/web_login.py::WebLogin.claim::patch_card": 2,
+    "covey/app/council_cards.py::CouncilCards._send::create_and_send_card": 1,
+    "covey/app/council_cards.py::CouncilCards._write::put_card": 1
+  }
+}

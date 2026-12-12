@@ -10,6 +10,7 @@ from typing import NamedTuple
 from covey.cards.card_cost import card_cost, text_cost
 from covey.cards.elements import (element_count, fold, grey, json_size, markdown_blocks,
                                            markdown_panel, md)
+from covey.core import card_limits
 from covey.core.metrics import clock_text, took_text
 from covey.core.gateways import is_busy_note
 from covey.core.protocol import COMPACT_STEP
@@ -22,9 +23,9 @@ from covey.cards.trace import cut_escaped, literal_code
 
 NOTE_TITLES = {"进展说明", "子任务说明"}
 # A step's mark in 执行过程: done green, running blue, failed red; the others as they are.
-STEP_MARKS = {"running": "●", "done": "✓", "failed": "✕", "unconfirmed": "?", "stopped": "⏹", "note": "•"}
+STEP_MARKS = {"running": "●", "done": "✓", "failed": "✕", "unconfirmed": "?", "stopped": "■", "note": "•"}
 STEP_COLORS = {"done": "green", "running": "blue", "failed": "red"}
-# BRIDGE_NOTE (core/trace.py), app/detached.py: "机器人 HH:MM 重启过，任务未中断。", a line of its own, not an operation.
+# BRIDGE_NOTE (core/trace.py), app/turns/detached.py: "机器人 HH:MM 重启过，任务未中断。", a line of its own, not an operation.
 # A sub-task's last note longer than this shows its start; the rest folds (a final report
 # of several thousand characters, written for the main task, took about 2,000 px).
 FOLD_CHARS = 600
@@ -49,9 +50,9 @@ def clock(stamp, *, seconds=False, day_of=None):
 
 def compaction_line(step):
     """A context compaction's line in 执行过程: seen at a glance, not folded among operations."""
-    states = {"running": "执行中", "done": "做完", "failed": "未成功", "unconfirmed": "结束状态未确认", "stopped": "已停止"}
+    states = {"running": "在做", "done": "做完", "failed": "出错", "unconfirmed": "结束状态未确认", "stopped": "已停止"}
     took = f" · 用时 {clock_text(step['elapsed'])}" if "elapsed" in step else ""
-    return (f"📦 {clock(step['started'])} · {COMPACT_STEP} · {states.get(step['status'], '状态未知')}{took}"
+    return (f"{clock(step['started'])} · {COMPACT_STEP} · {states.get(step['status'], '状态未知')}{took}"
             + (f"\n{step['detail']}" if step.get("detail") else ""))
 
 
@@ -250,19 +251,19 @@ def fold_older(elements, briefs, room, end=None):
 
 # CardKit update docs advise <=30 KB per card; 200 tagged nodes is a hard
 # limit. Reserve space for the request, task controls, status and delivery text.
-OLD_SNAPSHOT_BYTES = 23200  # The budget of a snapshot saved without one; a new trace writes its own (core/trace.py TRACE_BYTES).
-TRACE_ELEMENTS = 115  # The whole panel's nodes, its wrapper's (WRAPPER_NODES) among them.
+OLD_SNAPSHOT_BYTES = card_limits.OLD_SNAPSHOT_BYTES  # The budget of a snapshot saved without one; a new trace writes its own (core/trace.py TRACE_BYTES).
+TRACE_ELEMENTS = card_limits.TRACE_ELEMENTS  # The whole panel's nodes, its wrapper's (WRAPPER_NODES) among them.
 # The wrapper cards/trace_updates.py panel_json puts around the records: the two column sets and their columns, the
-# collapsible with its title and chevron, the figures line, and a page notice of an older card's.
-WRAPPER_NODES = 9
+# collapsible with its title and chevron, the figures line, and one node to spare (an older card's page notice, once).
+WRAPPER_NODES = card_limits.WRAPPER_NODES
 # The whole panel's CardKit size (cards/card_cost.py), of the card's CARD_COST_BUDGET (300,000). A panel full to its bytes
 # with ordinary steps measured 100,000-112,000, a 600-line plan beside 100 commands 130,000; one of many very short steps
 # and notes 211,000 (a card of it left the answer less than a third of its room). Its wrapper's part (WRAPPER_COST) comes
 # off first.
-TRACE_COST = 150_000
-WRAPPER_COST = 3000
+TRACE_COST = card_limits.TRACE_COST
+WRAPPER_COST = card_limits.WRAPPER_COST
 CHILD_STEPS_BELOW = "子任务的过程记录见下方"
-CHILD_NO_EVENTS = "尚未收到子任务的公开过程事件"
+CHILD_NO_EVENTS = "暂无子任务执行过程记录"
 
 
 SENTENCE_END = re.compile(r"[。！？；]|[.!?;:][ \t]+")  # A Latin one with the spaces after it.
@@ -475,7 +476,7 @@ def step_row(s, step_id, owner, owner_id):
     """An operation's row in tool_rows. The A 仪表盘 sample's step line: the mark, the kind in bold, then
     grey how long it took (or its state) and when it started, the exit code; the detail on a grey line under it."""
     facts = [f"{s['elapsed']:g} 秒"] if "elapsed" in s else []
-    facts += [{"unconfirmed": "结束状态未确认", "stopped": "已停止", "running": "执行中"}.get(s["status"], "")]
+    facts += [{"unconfirmed": "结束状态未确认", "stopped": "已停止", "running": "在做"}.get(s["status"], "")]
     # One time: an ended step's end, else its start (a phone's side panel wrapped "13:13:39 → 13:13:39"). The date
     # only when the step did not start today; the group's title names the sub-task.
     facts.append(clock(s["ended"], seconds=True, day_of=s["started"]) if "ended" in s
@@ -520,12 +521,11 @@ class PanelModel(NamedTuple):
     """The process panel 执行过程 (TraceView.panel_model), drawn by cards/trace_updates.py ``panel_json``."""
     state: str  # "12 步", "等待进展" or "无执行记录", with " · 用时 …" on an ended timed one.
     live: bool  # The turn runs: the title says 在做 and the first line inside has ``state``.
-    # Drawn open: only a redraw the owner asked for by opening it (an old card's page controls, app/interaction.py
-    # show_trace_page). A running panel starts folded too: the status line says 现在：… (docs/ui.md 5.2).
+    # Drawn open (``panel_model``'s ``opened``): only as the owner left it open. A running panel starts folded too: the
+    # status line says 现在：… (docs/ui.md 5.2).
     expanded: bool
     elements: list  # The records, or one line that there are none.
     rows: int  # The records' count.
-    notice: dict | None = None  # Above the records: a typed page that does not exist (app/interaction.py).
 
     @property
     def ended_empty(self):
@@ -568,7 +568,7 @@ class TraceView:
 
     def agent_element(self, sid):
         agent = self.agents[sid]
-        labels = {"running":"执行中", "pendingInit":"等待启动", "completed":"做完", "errored":"出错", "interrupted":"已停止", "shutdown":"已关闭"}
+        labels = {"running":"在做", "pendingInit":"等待启动", "completed":"做完", "errored":"出错", "interrupted":"已停止", "shutdown":"已关闭"}
         status = labels.get(agent["status"], "状态未知")
         if self.ended_at and agent["status"] in {"running", "pendingInit"}:
             status = "已停止" if self.stopped else "结束状态未确认"
@@ -583,13 +583,14 @@ class TraceView:
         title = f"{time.strftime('%H:%M:%S', time.localtime(agent['started_at']))} · {agent['name']} · {status} · {elapsed:.1f} 秒"
         return markdown_panel("sub_" + hashlib.sha256(sid.encode()).hexdigest()[:16], title, content[:2400], size="notation", border=False)
 
-    def _elements(self, running, cost=TRACE_COST):
+    def _elements(self, running, cost=TRACE_COST, nodes=TRACE_ELEMENTS):
         """(elements, lines) of the panel, oldest first: the oldest operations' details hidden first when there is
         no room for all (fit_items), then the oldest entries folded (fold_older). ``cost``: the whole panel's CardKit
-        size at most (TRACE_COST, less where the card has less room: app/task_card.py panel_room)."""
+        size at most (TRACE_COST, less where the card has less room: app/clicks/task_card.py panel_room); ``nodes``: its
+        tagged nodes at most (TRACE_ELEMENTS, fewer where a question on the card takes some: panel_nodes)."""
         chunk_bytes = max(400, min(4000, self.byte_budget - 7500))
         lines, child_elements, notes, tool_rows = self._trace_lines()
-        room = Room(self.byte_budget - 1400, TRACE_ELEMENTS - WRAPPER_NODES, max(0, cost - WRAPPER_COST))
+        room = Room(self.byte_budget - 1400, max(1, min(nodes, TRACE_ELEMENTS) - WRAPPER_NODES), max(0, cost - WRAPPER_COST))
         items = trace_items(lines, child_elements, notes, tool_rows, chunk_bytes)
         hidden = self.total - len(self.steps)
         if hidden:
@@ -601,12 +602,13 @@ class TraceView:
         first = 1 if elements and elements[0].get("element_id") == "trace_older" else 0
         return [short.get(id(e), e) if i > first else e for i, e in enumerate(elements)], lines
 
-    def panel_model(self, running=True, *, timed=False, opened=False, cost=TRACE_COST):
+    def panel_model(self, running=True, *, timed=False, opened=False, cost=TRACE_COST, nodes=TRACE_ELEMENTS):
         """The process panel as data, one page (``fold_older``); cards/trace_updates.py
         ``panel_json`` draws it. ``timed``: an ended turn's state says how long it took, on a card whose status
         line does not (the interrupted task's). ``opened``: drawn open (``PanelModel.expanded``); every other panel
-        is drawn folded, running or ended, and the owner opens it. ``cost``: its CardKit size at most (``_elements``)."""
-        elements, lines = self._elements(running, cost)
+        is drawn folded, running or ended, and the owner opens it. ``cost``, ``nodes``: its CardKit size and tagged
+        nodes at most (``_elements``)."""
+        elements, lines = self._elements(running, cost, nodes)
         # The rows and the time; no token line: the 输入/输出 box has the tokens and the speed, 任务详情 the TTFT
         # (cards/streaming.py task_details_text, by ``ttft_line``), kept
         # current while the turn runs. The time is on the status line (✅ 已完成 · 用时 …), not here as well.

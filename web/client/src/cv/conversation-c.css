@@ -1,0 +1,1027 @@
+/* 方案 C · 场景分治与全端正文排版（docs/ui.md 2.4、U30、U32）：
+   - 管家大厅与专项负责人页（.conv-room）：轻卡片强分界，卡内一体收口（头像头带、承接锚点、无框过程轻条、紧致派活条、顶沿 1px 封底尾栏）；
+   - 普通话题页（.conv-topic）：满宽淡底身份头带，零外框保最大净宽，正文永不折叠，代码块与宽表格零双层套框；
+   - 全端严格整数刻度（桌面正文 14/24、手机正文 15/25、发言人名 14px/600、h1/h2 16/24/600、h3 15/22/600、h4..h6 14/22/600），不动侧栏与顶部工作标签栏。 */
+
+@layer ui {
+  /* 全端字阶校准：严格整数刻度，仅用 400/500/600 字重 */
+  .cv .conv .msg > .who {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .cv .conv .msg > .who b {
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 1.35;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cv .conv .msg > .who > span:not(.rm-pic):not(.avc):not(.a-tbadge):not(.pill) {
+    font-size: 12px;
+    flex: none;
+    color: var(--t3);
+  }
+  .cv .conv .msg > .who .rm-pic .a-avatar,
+  .cv .conv .msg > .who .rm-av,
+  .cv .conv .msg > .who span.avc {
+    width: 24px;
+    height: 24px;
+    font-size: 12px;
+  }
+
+  /* 正文与文内标题：正文 14px，h1/h2 15px/600，h3 14px/600，h4..h6 13px/600 */
+  /* 统一把 @tailwindcss/typography 的 prose 变量绑定到 Covey 暖石语义令牌，亮暗双色与托管/自托管一致，并压平过亮蓝色项目符号 */
+  .cv .mdans .prose,
+  .cv .cp-rich.prose {
+    --tw-prose-body: var(--t1);
+    --tw-prose-headings: var(--t1);
+    --tw-prose-lead: var(--t2);
+    --tw-prose-links: var(--ui-brand-ink);
+    --tw-prose-bold: var(--t1);
+    --tw-prose-counters: var(--t3);
+    --tw-prose-bullets: var(--t3);
+    --tw-prose-hr: var(--line);
+    --tw-prose-quotes: var(--t2);
+    --tw-prose-quote-borders: var(--line2);
+    --tw-prose-captions: var(--t3);
+    --tw-prose-kbd: var(--t1);
+    --tw-prose-code: var(--t1);
+    --tw-prose-pre-code: var(--t1);
+    --tw-prose-pre-bg: var(--s3);
+    --tw-prose-th-borders: var(--line2);
+    --tw-prose-td-borders: var(--line);
+    --tw-prose-invert-body: var(--t1);
+    --tw-prose-invert-headings: var(--t1);
+    --tw-prose-invert-lead: var(--t2);
+    --tw-prose-invert-links: var(--ui-brand-ink);
+    --tw-prose-invert-bold: var(--t1);
+    --tw-prose-invert-counters: var(--t3);
+    --tw-prose-invert-bullets: var(--t3);
+    --tw-prose-invert-hr: var(--line);
+    --tw-prose-invert-quotes: var(--t2);
+    --tw-prose-invert-quote-borders: var(--line2);
+    --tw-prose-invert-captions: var(--t3);
+    --tw-prose-invert-kbd: var(--t1);
+    --tw-prose-invert-code: var(--t1);
+    --tw-prose-invert-pre-code: var(--t1);
+    --tw-prose-invert-pre-bg: var(--s3);
+    --tw-prose-invert-th-borders: var(--line2);
+    --tw-prose-invert-td-borders: var(--line);
+  }
+  .cv .mdans code::before,
+  .cv .mdans code::after,
+  .cv .cp-rich code::before,
+  .cv .cp-rich code::after,
+  .cv .mdans blockquote p::before,
+  .cv .mdans blockquote p::after,
+  .cv .cp-rich blockquote p::before,
+  .cv .cp-rich blockquote p::after {
+    content: none;
+  }
+  .cv .mdans :not(pre) > code,
+  .cv .cp-rich :not(pre) > code {
+    font-family: var(--mono);
+    font-weight: 400;
+    font-size: 13px;
+    padding: 0 4px;
+    border: 0;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--ink) 5%, transparent);
+    color: inherit;
+    overflow-wrap: break-word;
+    word-break: normal;
+  }
+  .cv:not(.light) .mdans :not(pre) > code,
+  .cv:not(.light) .cp-rich :not(pre) > code {
+    background: color-mix(in srgb, var(--ink) 7%, transparent);
+  }
+  .cv .cp-rich pre code {
+    font-weight: 400;
+    padding: 0;
+    background: transparent;
+    color: var(--t1);
+  }
+  .cv .mdans blockquote,
+  .cv .cp-rich blockquote {
+    font-style: normal;
+    color: var(--t2);
+    border-left: 2px solid var(--line2);
+    padding-left: 10px;
+  }
+  .cv .mdans blockquote p,
+  .cv .cp-rich blockquote p {
+    color: inherit;
+  }
+  .cv .mdans strong,
+  .cv .cp-rich strong {
+    font-weight: 600;
+    color: var(--t1);
+  }
+  .cv .mdans del,
+  .cv .cp-rich del {
+    color: var(--t3);
+    text-decoration: line-through;
+  }
+  .cv .cp-rich a {
+    color: var(--ui-brand-ink);
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .cv .mdans ul.contains-task-list {
+    list-style: none;
+    padding-left: 4px;
+  }
+  .cv .mdans ul.contains-task-list ul.contains-task-list,
+  .cv .mdans li ul.contains-task-list {
+    padding-left: 20px;
+  }
+  .cv .mdans li.task-list-item {
+    list-style: none;
+  }
+  .cv .mdans li.task-list-item input[type="checkbox"] {
+    margin: 0 6px 0 0;
+    vertical-align: -2px;
+    accent-color: var(--a1);
+  }
+  .cv .cp-rich ul[data-type="taskList"] {
+    list-style: none;
+    padding-left: 2px;
+  }
+  .cv .cp-rich ul[data-type="taskList"] ul[data-type="taskList"],
+  .cv .cp-rich li ul[data-type="taskList"] {
+    padding-left: 20px;
+  }
+  .cv .cp-rich ul[data-type="taskList"] li {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    margin: 2px 0;
+  }
+  .cv .cp-rich ul[data-type="taskList"] li > label {
+    flex: none;
+    margin-top: 4px;
+  }
+  .cv .cp-rich ul[data-type="taskList"] li > label input[type="checkbox"] {
+    accent-color: var(--a1);
+  }
+  .cv .cp-rich ul[data-type="taskList"] li > div {
+    flex: 1 1 auto;
+    min-width: 0;
+  }
+  .cv .cp-rich .cp-mdtbl {
+    margin: 6px 0;
+    overflow-x: auto;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+  }
+  .cv .cp-rich .cp-mdtbl table {
+    width: 100%;
+    margin: 0;
+    border-collapse: collapse;
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  .cv .cp-rich .cp-mdtbl th,
+  .cv .cp-rich .cp-mdtbl td {
+    padding: 4px 8px;
+    border-bottom: 1px solid var(--line);
+    text-align: left;
+    color: var(--t1);
+  }
+  .cv .cp-rich .cp-mdtbl th {
+    background: var(--s2);
+    font-weight: 600;
+    color: var(--t2);
+  }
+  .cv .cp-rich .cp-mdtbl tbody tr:last-child td {
+    border-bottom: 0;
+  }
+
+  .cv .conv .mdans .prose {
+    font-size: 14px;
+    line-height: 24px;
+  }
+  .cv .conv .mdans p {
+    margin: 0 0 8px;
+    line-height: 24px;
+  }
+  .cv .conv .mdans .prose > :first-child {
+    margin-top: 0;
+  }
+  .cv .conv .mdans .prose > :last-child {
+    margin-bottom: 0;
+  }
+  .cv .conv .mdans h1,
+  .cv .conv .mdans h2 {
+    font-size: 16px;
+    font-weight: 600;
+    line-height: 24px;
+    margin: 16px 0 6px;
+  }
+  .cv .conv .mdans h3 {
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 22px;
+    margin: 12px 0 4px;
+  }
+  .cv .conv .mdans h4,
+  .cv .conv .mdans h5,
+  .cv .conv .mdans h6 {
+    font-size: 14px;
+    font-weight: 600;
+    line-height: 22px;
+    margin: 10px 0 4px;
+  }
+  .cv .conv .mdans ul,
+  .cv .conv .mdans ol {
+    margin: 4px 0 12px;
+    padding-left: 20px;
+  }
+  .cv .conv .mdans li > ul,
+  .cv .conv .mdans li > ol {
+    margin: 4px 0;
+    padding-left: 20px;
+  }
+  .cv .conv .mdans ul.contains-task-list {
+    padding-left: 4px;
+  }
+  .cv .conv .mdans ul.contains-task-list ul.contains-task-list,
+  .cv .conv .mdans li ul.contains-task-list {
+    padding-left: 20px;
+  }
+  .cv .conv .mdans li {
+    margin: 4px 0;
+    line-height: 24px;
+  }
+  .cv .conv .mdans li > p {
+    margin: 0 0 4px;
+  }
+  .cv .conv .mdans li > p:last-child {
+    margin-bottom: 0;
+  }
+  /* 用户气泡（.mdsaid）在 ui 层显式收紧间距与标题字阶，避免被上方 .mdans 规则覆盖 */
+  .cv .conv .mdans.mdsaid .prose {
+    font-size: inherit;
+    line-height: 1.6;
+  }
+  .cv .conv .mdans.mdsaid p {
+    margin: 0 0 6px;
+    line-height: 1.6;
+  }
+  .cv .conv .mdans.mdsaid .prose > :last-child {
+    margin-bottom: 0;
+  }
+  .cv .conv .mdans.mdsaid h1,
+  .cv .conv .mdans.mdsaid h2,
+  .cv .conv .mdans.mdsaid h3,
+  .cv .conv .mdans.mdsaid h4 {
+    font-size: inherit;
+    font-weight: 600;
+    margin: 4px 0;
+  }
+  .cv .conv .mdans.mdsaid ul,
+  .cv .conv .mdans.mdsaid ol {
+    margin: 2px 0 6px;
+    padding-left: 20px;
+  }
+  .cv .conv .mdans.mdsaid ul.contains-task-list {
+    padding-left: 4px;
+  }
+  .cv .conv .mdans.mdsaid ul.contains-task-list ul.contains-task-list,
+  .cv .conv .mdans.mdsaid li ul.contains-task-list {
+    padding-left: 20px;
+  }
+  .cv .conv .mdans.mdsaid li {
+    margin: 2px 0;
+    line-height: 1.6;
+  }
+  .cv .conv .mdans.mdsaid pre {
+    margin: 4px 0 6px;
+  }
+  /* 过程流里的进展说明保持 13px 次级层次，补回 legacy 层的 500 字重与 12px 暖石灰行内代码，不被正文样式压过 */
+  .cv .ps-ch-md .mdans,
+  .cv .ps-ch-md .mdans .prose,
+  .cv .conv .ps-ch-md .mdans,
+  .cv .conv .ps-ch-md .mdans .prose {
+    font-size: 13px;
+    line-height: 1.55;
+  }
+  .cv .ps-ch-md .mdans p,
+  .cv .conv .ps-ch-md .mdans p {
+    margin: 0 0 6px;
+    line-height: 1.55;
+  }
+  .cv .ps-ch-md .mdans strong,
+  .cv .conv .ps-ch-md .mdans strong {
+    font-weight: 500;
+    color: var(--t1);
+  }
+  .cv .ps-ch-md .mdans :not(pre) > code,
+  .cv .conv .ps-ch-md .mdans :not(pre) > code {
+    font-size: 12px;
+    font-weight: 400;
+    padding: 0 4px;
+    border: 1px solid var(--line);
+    background: var(--s3);
+    color: var(--t2);
+  }
+
+  /* 承接锚点：回你 HH:MM「原话前 24 字…」 / 同步进展 · HH:MM */
+  .cv .conv .msg-ref {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    max-width: 100%;
+    margin: 0 0 8px;
+    padding: 4px 8px;
+    border-radius: 6px;
+    background: var(--s2);
+    color: var(--t3);
+    font-size: 12px;
+    line-height: 1.4;
+  }
+  .cv .conv .msg-ref svg {
+    width: 12px;
+    height: 12px;
+    flex: none;
+    color: var(--t3);
+  }
+  .cv .conv .msg-ref > span {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cv .conv .msg-ref.msg-ref-sync {
+    background: transparent;
+    padding: 0 2px;
+  }
+
+  /* U30 超过 1200 字折叠态：无框轻柔底部渐隐 + 克制纯文字展开行，展开后干净消失 */
+  .cv .conv .brief-clip {
+    position: relative;
+  }
+  .cv .conv .brief-fade {
+    position: absolute;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: 28px;
+    pointer-events: none;
+    background: linear-gradient(180deg, transparent, var(--room-msg-bg, var(--s1)));
+  }
+  .cv .conv .brief-more {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    margin: 4px 0 2px;
+    padding: 2px 0;
+    min-height: 24px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: var(--t2);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.4;
+    cursor: pointer;
+  }
+  .cv .conv .brief-more:hover,
+  .cv .conv .brief-more:focus-visible {
+    color: var(--accent-t);
+    background: transparent;
+  }
+  .cv .conv .brief-more:hover span,
+  .cv .conv .brief-more:focus-visible span {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+  .cv .conv .brief-more svg {
+    width: 13px;
+    height: 13px;
+    flex: none;
+    opacity: 0.8;
+  }
+
+  /* 用户消息气泡（方案 A v2 柔灰无框圆润胶囊） */
+  .cv .conv .feed .um {
+    background: var(--owner-bubble);
+    border: 0;
+    border-radius: 18px 18px 6px 18px;
+  }
+  .cv .conv .feed .um .mdans :not(pre) > code {
+    background: color-mix(in srgb, var(--ink) 7%, transparent);
+  }
+
+  /* 场景 1：管家大厅与专项负责人页（.conv-room）—— 云雾浮卡清晰分界 */
+  .cv .conv.conv-room .feed {
+    background: var(--room-feed);
+  }
+  .cv .conv.conv-room .feedwrap::before {
+    background: linear-gradient(180deg, var(--room-feed), transparent);
+  }
+  .cv .conv.conv-room .feed .um {
+    background: var(--room-um-bg);
+    border: 0;
+  }
+  .cv .conv.conv-room .feed .msg {
+    margin: 12px 0 16px;
+    padding: 12px 16px 12px;
+    border-radius: var(--ui-r-card);
+    background: var(--ui-surface);
+    border: 0;
+    box-shadow: var(--ui-shadow-card);
+  }
+  .cv .conv.conv-room .msg > .who {
+    padding-bottom: 8px;
+    margin-bottom: 8px;
+    border-bottom: 1px solid var(--ui-line);
+  }
+  /* 卡内派活胶囊：浅底轻边框 24px 紧凑条 */
+  .cv .conv.conv-room .msg .chips {
+    margin: 8px 0 0;
+    gap: 6px;
+  }
+  .cv .conv.conv-room .msg .chips .chip {
+    min-height: 24px;
+    padding: 2px 8px;
+    border-radius: var(--ui-r-chip);
+    border: 1px solid var(--ui-line);
+    background: var(--ui-inset);
+    font-size: 12px;
+  }
+
+  /* 场景 2：普通话题页（.conv-topic）—— 纯白/丝绒石墨无框流，最大化正文净宽 */
+  .cv .conv.conv-topic .feed {
+    background: var(--ui-surface);
+  }
+  .cv:not(.light) .conv.conv-topic .feed {
+    background: var(--ui-canvas);
+  }
+  .cv .conv.conv-topic .feed .msg {
+    margin: 16px 0 20px;
+    padding: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  .cv .conv.conv-topic .msg > .who {
+    padding: 0;
+    margin: 0 0 8px;
+    border: 0;
+    background: transparent;
+  }
+  .cv .conv.conv-topic .msg-ref {
+    background: transparent;
+    padding: 0 2px;
+    margin: 0 0 8px;
+  }
+
+  /* 尾栏轻盈收口 */
+  .cv .conv .msg .afoot {
+    width: 100%;
+    margin: 8px 0 0;
+    padding-top: 6px;
+    border-top: 1px solid var(--ui-line);
+  }
+
+  /* 过程流长命令按词换行，避免中文与命令路径孤字断裂 */
+  .cv .ps-sdet-c {
+    word-break: normal;
+    overflow-wrap: break-word;
+  }
+
+  /* 运行中过程卡顶行与输入框运行胶囊的实时预计剩余时间 */
+  .cv .ps-eta {
+    flex: 0 1 auto;
+    min-width: 0;
+    color: var(--t3);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .cv .ps-dur + .ps-eta::before {
+    content: '· ';
+    color: var(--t4);
+  }
+  .cv .ps-head-main:has(.ps-eta) .ps-now {
+    flex: 1 1 0%;
+  }
+  .cv .livepill .livepill-txt {
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+  .cv .livepill .livepill-eta {
+    flex: 0 0 auto;
+    color: var(--t3);
+    font-variant-numeric: tabular-nums;
+  }
+
+  /* 代码块：头栏右侧操作组（换行/横滑轻切 + 复制）+ HScroll 容器 */
+  .cv .mdk-acts {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex: none;
+  }
+  .cv .mdk-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 6px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--t3);
+    font: 11px/1 var(--font);
+    cursor: pointer;
+    flex: none;
+  }
+  .cv .mdk-wrap:hover {
+    color: var(--t1);
+    background: var(--hover);
+  }
+  .cv .mdk-wrap.on {
+    color: var(--accent-t);
+    background: var(--accent-bg);
+  }
+  .cv .mdk-hs {
+    display: block;
+    width: 100%;
+  }
+  .cv .mdk-hs.is-wrap {
+    overflow-x: hidden;
+  }
+  .cv .mdk-hs.is-wrap .mdk-pre,
+  .cv .mdk-hs.is-wrap .mdk-pre code {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    width: auto;
+  }
+  .cv .mdk-hs.is-wrap .mdk-diff code > span {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .cv .mdt-mscroll {
+    width: 100%;
+  }
+  .cv .mdt-head-acts {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex: none;
+  }
+  .cv .mdt-head-acts .mdt-copy {
+    position: static;
+    opacity: 1;
+    height: 28px;
+    padding: 0 8px;
+    border: 1px solid var(--line2);
+    background: var(--s2);
+  }
+  .cv .mdt-head .mdt-head-acts .mdt-close {
+    margin-left: 0;
+  }
+
+  /* 配置栏只读/不可切状态清晰轻提示 */
+  .cv .cfg-ro-hint {
+    color: var(--t3);
+    font-size: 12px;
+    margin-left: 4px;
+  }
+
+  /* 失败气泡一键恢复操作区（按新一轮发送 / 放回输入框 / 关闭） */
+  .cv .feed .um.is-failed,
+  .cv .conv .feed .um.is-failed,
+  .cv .conv.conv-room .feed .um.is-failed,
+  .cv .conv.conv-topic .feed .um.is-failed {
+    border-color: color-mix(in srgb, var(--fail) 45%, var(--line));
+  }
+  .cv .feed .um.is-failed > .tm {
+    flex: 1 0 100%;
+    margin-left: 0;
+    margin-top: 6px;
+    padding-top: 6px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 8px;
+    text-align: left;
+  }
+  .cv .um-fail-acts {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
+  }
+  .cv .um-fail-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 8px;
+    border: 1px solid var(--line2);
+    border-radius: 6px;
+    background: var(--s1);
+    color: var(--t1);
+    font: 12px/1 var(--font);
+    cursor: pointer;
+    flex: none;
+  }
+  .cv .um-fail-btn:hover {
+    background: var(--hover);
+    border-color: var(--a1);
+  }
+  .cv .um-fail-btn.pri {
+    border-color: color-mix(in srgb, var(--a1) 45%, var(--line2));
+    color: var(--accent-t);
+    background: var(--accent-bg);
+  }
+  .cv .um-fail-btn.pri:hover {
+    border-color: var(--a1);
+  }
+  .cv .um-fail-btn svg {
+    width: 12px;
+    height: 12px;
+    flex: none;
+  }
+  .cv .um-fail-x {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--t3);
+    font: 15px/1 var(--font);
+    cursor: pointer;
+    flex: none;
+  }
+  .cv .um-fail-x:hover {
+    color: var(--t1);
+    background: var(--hover);
+  }
+
+  /* 失败发言（待发气泡和历史里的残留行共用 SayFail）：气泡描红、至少放得下一行原因；
+     底下一块先写红字“未发送”，后面是 Covey 的原话（换行写全，不截断），再一排修法，删掉放最后、最轻 */
+  .cv .feed .um.is-failed {
+    min-width: min(86%, 440px);
+  }
+  .cv .feed .um > .um-fail {
+    flex: 1 0 100%;
+    min-width: 0;
+    margin-top: 6px;
+    padding-top: 8px;
+    border-top: 1px solid color-mix(in srgb, var(--fail) 24%, var(--line));
+    display: grid;
+    gap: 8px;
+    text-align: left;
+  }
+  .cv .um-fail-why {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.6;
+    color: color-mix(in srgb, var(--fail) 62%, var(--t1));
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .cv .um-fail-why > svg {
+    width: 14px;
+    height: 14px;
+    flex: none;
+    margin-top: 4px;
+    color: var(--fail);
+  }
+  .cv .um-fail-why b {
+    font-weight: 600;
+    color: var(--fail);
+  }
+  .cv .um-fail .um-fail-acts {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-left: 0;
+  }
+  .cv .um-fail-btn.quiet {
+    border-color: transparent;
+    background: transparent;
+    color: var(--t2);
+  }
+  .cv .um-fail-btn.quiet:hover {
+    border-color: transparent;
+    background: color-mix(in srgb, var(--fail) 9%, transparent);
+    color: var(--fail);
+  }
+
+  /* 已停止空轮次瘦身单行：收拢模板正文，克制灰字展示 + 右侧编辑重发 */
+  .cv .conv .feed .msg.msg-stopped-slim,
+  .cv .conv.conv-room .feed .msg.msg-stopped-slim,
+  .cv.light .conv.conv-room .feed .msg.msg-stopped-slim {
+    margin: 4px 0 12px;
+    padding: 2px 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  .cv .stopped-slim-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    min-height: 26px;
+    font-size: 12px;
+    color: var(--t3);
+  }
+  .cv .stopped-slim-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 24px;
+    padding: 2px 6px 2px 2px;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--t3);
+    font: 12px/1.4 var(--font);
+    cursor: pointer;
+  }
+  .cv .stopped-slim-toggle:hover {
+    color: var(--t1);
+    background: var(--hover);
+  }
+  .cv .stopped-slim-toggle svg {
+    width: 13px;
+    height: 13px;
+    flex: none;
+  }
+  .cv .stopped-slim-text {
+    color: var(--t3);
+    font-size: 12px;
+    line-height: 1.4;
+  }
+  .cv .stopped-slim-time {
+    color: var(--t3);
+    font-size: 11px;
+    opacity: 0.85;
+  }
+  .cv .stopped-resend {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 8px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--t2);
+    font: 12px/1 var(--font);
+    cursor: pointer;
+    flex: none;
+  }
+  .cv .stopped-resend:hover {
+    color: var(--t1);
+    border-color: var(--line2);
+    background: var(--hover);
+  }
+  .cv .stopped-resend svg {
+    width: 12px;
+    height: 12px;
+    flex: none;
+  }
+  .cv .stopped-foot {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 6px;
+    font-size: 12px;
+  }
+
+  /* 通用划词轻工具条（SelectionToolbar）：随对话首屏加载，保证管家大厅、负责人房间与精读页风格一致 */
+  .cv .sel-bar {
+    position: fixed;
+    z-index: var(--z-modal);
+    transform: translate(-50%, -100%);
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    max-width: calc(100vw - 16px);
+    padding: var(--sp-1);
+    border-radius: var(--r-md);
+    background: var(--surface);
+    border: 1px solid var(--hairline-strong);
+    box-shadow: var(--elev-shadow);
+    user-select: none;
+  }
+  .cv .sel-bar-btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    min-height: 28px;
+    min-width: 28px;
+    padding: 0 10px;
+    border: 0;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--t1);
+    font: var(--fw-medium) var(--fs-xs)/1 var(--font);
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition: background-color 140ms var(--ease), color 140ms var(--ease);
+  }
+  .cv .sel-bar-btn.is-pri {
+    color: var(--accent-t);
+  }
+  .cv .sel-bar-btn:hover,
+  .cv .sel-bar-btn:focus-visible {
+    background: var(--bg-hover);
+    color: var(--ink);
+  }
+  .cv .sel-bar-btn svg {
+    width: 13px;
+    height: 13px;
+    flex: none;
+    color: var(--t2);
+  }
+  .cv .sel-bar-btn.is-pri svg,
+  .cv .sel-bar-btn:hover svg,
+  .cv .sel-bar-btn:focus-visible svg {
+    color: var(--a1);
+  }
+
+  /* 非悬停段落、标题与表格摘录入口（按钮文案经 ::after 绘制，不进正文 DOM 文本流，跨段划词与复制零混入） */
+  .cv .ex-blk {
+    position: relative;
+  }
+  .cv .ex-act {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 24px;
+    padding: 0 8px;
+    margin-left: var(--sp-2);
+    border: 1px solid transparent;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--t3);
+    font: var(--fw-normal) var(--fs-xs)/1 var(--font);
+    vertical-align: middle;
+    cursor: pointer;
+    user-select: none;
+    opacity: 0.72;
+    transition: opacity 140ms var(--ease), background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease);
+  }
+  .cv .ex-act.ex-float {
+    position: absolute;
+    z-index: 12;
+    margin-left: 0;
+    opacity: 1;
+    pointer-events: auto;
+    background: var(--surface);
+    border-color: var(--hairline);
+    color: var(--t2);
+    box-shadow: var(--shadow-sm);
+  }
+  .cv .ex-act-lbl::after {
+    content: attr(data-label);
+  }
+  .cv .ex-act:hover,
+  .cv .ex-act:focus-visible,
+  .cv .ex-blk.is-armed .ex-act {
+    opacity: 1;
+    background: var(--bg-subtle);
+    border-color: var(--hairline);
+    color: var(--t1);
+  }
+  .cv .ex-act svg {
+    width: 12px;
+    height: 12px;
+    flex: none;
+  }
+  .cv .ex-blk.is-p .ex-act {
+    opacity: 0;
+    pointer-events: none;
+  }
+  .cv .ex-blk.is-p:hover .ex-act,
+  .cv .ex-blk.is-p:focus-within .ex-act,
+  .cv .ex-blk.is-p.is-armed .ex-act {
+    opacity: 1;
+    pointer-events: auto;
+  }
+  .cv .mdt-excerpt {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-height: 24px;
+    padding: 0 8px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--r-sm);
+    background: var(--surface);
+    color: var(--t2);
+    font: var(--fw-normal) var(--fs-xs)/1 var(--font);
+    cursor: pointer;
+    user-select: none;
+    transition: background-color 140ms var(--ease), color 140ms var(--ease), border-color 140ms var(--ease);
+  }
+  .cv .mdt-excerpt:hover {
+    background: var(--bg-hover);
+    border-color: var(--hairline-strong);
+    color: var(--t1);
+  }
+  .cv .mdt-excerpt svg {
+    width: 12px;
+    height: 12px;
+    flex: none;
+  }
+}
+
+@layer desktop {
+  /* 桌面方案 B · 极简通纸：全域纯白/暖炭大通纸、管家与负责人流去外框呼吸排版（零改动手机端 .cv.m） */
+  .cv:not(.m) .conv.conv-room .feed,
+  .cv:not(.m) .conv.conv-topic .feed {
+    background: var(--d-paper-bg);
+  }
+  .cv:not(.m) .conv.conv-room .feedwrap::before {
+    background: linear-gradient(180deg, var(--d-paper-bg), transparent);
+  }
+  .cv:not(.m) .conv.conv-room .feed .msg {
+    margin: var(--sp-3) 0 var(--sp-4);
+    padding: var(--sp-1) 2px var(--sp-4);
+    border: 0;
+    border-bottom: 1px solid var(--d-paper-line);
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+  }
+  .cv:not(.m) .conv.conv-room .msg > .who {
+    padding-bottom: 2px;
+    margin-bottom: 6px;
+    border-bottom: 0;
+  }
+  .cv:not(.m) .conv.conv-room .msg .afoot {
+    margin-top: var(--sp-2);
+    padding-top: var(--sp-1);
+    border-top: 0;
+  }
+  .cv:not(.m) .conv.conv-room .brief-fade {
+    background: linear-gradient(180deg, transparent, var(--d-paper-bg));
+  }
+  .cv:not(.m) .conv.conv-room .feed .um,
+  .cv:not(.m) .conv.conv-topic .feed .um {
+    background: var(--d-um-bg);
+    border: 1px solid var(--d-um-line);
+  }
+  .cv:not(.m) .conv.conv-room .feed .um.is-failed,
+  .cv:not(.m) .conv.conv-topic .feed .um.is-failed {
+    border-color: color-mix(in srgb, var(--fail) 45%, var(--line));
+  }
+  .cv:not(.m) .conv.conv-room .msg .chips .chip {
+    background: var(--d-chip-bg);
+    border-color: var(--d-paper-line);
+  }
+  .cv:not(.m) .conv.conv-topic .msg > .who {
+    border-radius: var(--r-md);
+    background: var(--d-shell-bg);
+    border-top: 1px solid var(--d-paper-line);
+    border-bottom: 1px solid var(--d-paper-line);
+    border-left: 1px solid var(--d-paper-line);
+    border-right: 1px solid var(--d-paper-line);
+  }
+  .cv:not(.m) .ps-head-top,
+  .cv:not(.m) .ps-chip-in,
+  .cv:not(.m) .ps-tpill-in,
+  .cv:not(.m) .to-latest-in {
+    display: contents;
+  }
+}
+
+@layer phone {
+  .cv.m .sel-bar-btn {
+    min-height: var(--hit);
+    min-width: var(--hit);
+    padding: 0 10px;
+    font-size: var(--fs-sm);
+  }
+}

@@ -1,4 +1,4 @@
-"""How a butler turn ends on its card (app/butler_reply.py, docs/butler.md 一次请求一张卡): the answer in place,
+"""How a butler turn ends on its card (app/butler/butler_reply.py, docs/butler.md 一次请求一张卡): the answer in place,
 one line per topic it opened, the butler's wording, and the supplements a stopped or refused turn took."""
 from __future__ import annotations
 
@@ -11,9 +11,9 @@ from unittest import mock
 
 from support import make_job
 from support.butler import CHAT, BUTLER, ButlerCase
-from covey.app import butler_reply
-from covey.app.turn_delivery import TurnDelivery
-from covey.app.worker import STOPPED_NOTE
+from covey.app.butler import butler_reply
+from covey.app.turns.turn_delivery import TurnDelivery
+from covey.app.turns.worker import STOPPED_NOTE
 from covey.core import butler, turn_words
 from covey.core.deliveries import delivery_path, save_delivery
 from covey.core.jobs import job_key
@@ -54,7 +54,7 @@ class DeliverCase(Case):
                                 questions=mock.Mock(), steering=mock.Mock(), record_job_state=mock.Mock(),
                                 send_text=send_text)
         with mock.patch.object(TurnDelivery, "texts", return_value=(reply, reply, False)), \
-                mock.patch("covey.app.turn_delivery.close_streaming_reply_async"):
+                mock.patch("covey.app.turns.turn_delivery.close_streaming_reply_async"):
             delivery.deliver(None)
         return delivery, send_text
 
@@ -67,7 +67,7 @@ class InPlaceTest(DeliverCase):
         # 2026-11-08 (the owner): the card is in the owner's message's thread; the answer is a message of its own at
         # the top level, quoting nothing, a "你问" block on it (cards/answer_card.py ask_block).
         cards = self.cards()
-        with mock.patch("covey.app.answer_cards.asked",
+        with mock.patch("covey.app.turns.answer_cards.asked",
                         return_value={"tag": "interactive_container", "element_id": "answer_ask"}):
             delivery, send_text = self.deliver(self.job(), cards)
         self.assertFalse(delivery.in_place)
@@ -174,8 +174,8 @@ class LeadInPlaceTest(DeliverCase):
 
         row = placement.TABLE[(placement.AREA, placement.LEAD_ROLE)]
         cards = self.cards()
-        with mock.patch("covey.app.butler_reply.traits_of", return_value=roles.LEAD), \
-                mock.patch("covey.app.butler_reply.placement.plan", return_value=SimpleNamespace(row=row)):
+        with mock.patch("covey.app.butler.butler_reply.traits_of", return_value=roles.LEAD), \
+                mock.patch("covey.app.butler.butler_reply.placement.plan", return_value=SimpleNamespace(row=row)):
             delivery, send_text = self.deliver(self.job(), cards)
         self.assertFalse(delivery.in_place)
         send_text.assert_called_once()
@@ -206,13 +206,13 @@ class TopicLinesTest(DeliverCase):
         self.opened("e", 1, title="别的轮", topic_id="t408", plan={}, answer={"ok": True}, job_key="other")
 
     def test_one_line_per_topic_it_opened_forked_or_handed_over(self):
-        self.assertEqual(butler_reply.opened_lines(self.state, job_key("om_1", 7)), [
+        self.assertEqual(butler_reply.routes(self.state, job_key("om_1", 7)), [
             "开了 **T405**「迁移数据」· DataLab · 只读", "转给 **T403**", "从 **T403** 分叉出 **T406**「换个做法」"])
 
     def test_a_topic_waiting_for_its_launch_card_says_so(self):
         self.opened("a", 2, title="迁移数据", topic_id="t405", plan={"workspace": "DataLab", "start": False},
                     answer={"ok": True})
-        self.assertIn("等你点开始", butler_reply.opened_lines(self.state, job_key("om_1", 7))[0])
+        self.assertIn("等你点开始", butler_reply.routes(self.state, job_key("om_1", 7))[0])
 
     def test_the_lines_are_the_body_and_the_answer_is_folded_below(self):
         cards = self.cards()
@@ -264,7 +264,7 @@ class WordingTest(DeliverCase):
                          (False, False, False, 0, ()))
 
     def test_a_refusal_or_failure_the_bridge_writes_and_never_the_models_reply(self):
-        from covey.app.turn_settle import TurnResult, _settle_status
+        from covey.app.turns.turn_settle import TurnResult, _settle_status
         refusal = "本轮因官方拒绝已停止。请先检查任务内容，再在本话题明确提出调整后的要求。"
         outcome = SimpleNamespace(failure_reply=lambda detail: refusal, job_status="failed", error_code="policy",
                                   policy_event={"kind": "refusal"}, summary=lambda detail="": "官方拒绝")
@@ -280,7 +280,7 @@ class WordingTest(DeliverCase):
         self.assertEqual(turn.final_text, "这件事在本话题里说过")
 
     def test_a_recovery_card_and_a_steer_receipt(self):
-        from covey.app.recovery_cards import recovery_card
+        from covey.app.turns.recovery_cards import recovery_card
         from covey.cards.steer_receipts import receipt_card
         record = {"job_id": 7, "topic_id": BUTLER, "chat_id": CHAT, "status": "failed", "execution_status": "failed",
                   "final_text": "x", "policy_stop": {"kind": "refusal"}}
@@ -308,7 +308,7 @@ class DroppedTest(DeliverCase):
                                outcome=SimpleNamespace(policy_event=policy) if policy else None)
         delivery = TurnDelivery(job, self.ctx, turn, prefix="p", cards=cards, runtime=mock.Mock(), artifacts=None,
                                 questions=None, steering=None, record_job_state=mock.Mock(), send_text=mock.Mock())
-        with mock.patch("covey.app.turn_delivery.close_streaming_reply_async"):
+        with mock.patch("covey.app.turns.turn_delivery.close_streaming_reply_async"):
             delivery.finish_card(True, status, "", False, False)
         self.sent = [call.args[2] for call in delivery.send_text.call_args_list]
         self.delivery_send = delivery.send_text
@@ -348,8 +348,8 @@ class DroppedTest(DeliverCase):
         self.assertIn("出错了", json.dumps(call.kwargs["card"], ensure_ascii=False))
 
     def test_a_turn_the_policy_guard_stopped_lists_them_on_its_recovery_card(self):
-        # app/policy_guard.py finish repaints the card with the recovery card: the runner is gone by then.
-        from covey.app.recovery_cards import recovery_card
+        # app/turns/policy_guard.py finish repaints the card with the recovery card: the runner is gone by then.
+        from covey.app.turns.recovery_cards import recovery_card
         from covey.core.model_policy import POLICY_RECOVERY
         record = {"job_id": 7, "message_id": "om_1", "topic_id": BUTLER, "chat_id": CHAT, "status": "cancelled",
                   "execution_status": "cancelled", "policy_stop": {"kind": "refusal"}, "final_text": "被拒。" + POLICY_RECOVERY}
@@ -373,7 +373,7 @@ if __name__ == "__main__":
 
 
 class SlimLinesTest(DeliverCase):
-    """A slim card's body when the turn sent work to topics (app/butler_reply.py opened_lines, routed_body)."""
+    """A slim card's body when the turn sent work to topics (app/butler/butler_reply.py routes, routed_body)."""
 
     def setUp(self):
         super().setUp()
@@ -386,12 +386,12 @@ class SlimLinesTest(DeliverCase):
         self.opened("b", 3, topic_id="t403", note="顺便把日志也看一下", answer={"ok": True, "data": {"label": "T403"}})
 
     def test_each_topic_line_leads_with_its_arrow_and_a_hand_over_names_title_and_note(self):
-        self.assertEqual(butler_reply.opened_lines(self.state, job_key("om_1", 7), slim=True), [
+        self.assertEqual(butler_reply.routes(self.state, job_key("om_1", 7), slim=True), [
             "↪ 开了 **T405**「查日志」· DataLab · 只读", "↪ 转给 **T403**「迁移数据」：顺便把日志也看一下"])
 
     def test_a_hand_over_recorded_before_the_note_was_kept_names_the_title_only(self):
         self.opened("b", 3, topic_id="t403", answer={"ok": True, "data": {"label": "T403"}})
-        self.assertEqual(butler_reply.opened_lines(self.state, job_key("om_1", 7), slim=True)[1],
+        self.assertEqual(butler_reply.routes(self.state, job_key("om_1", 7), slim=True)[1],
                          "↪ 转给 **T403**「迁移数据」")
 
     def test_the_body_is_the_lines_alone_in_the_area_layout_and_the_reply_goes_in_the_details(self):
@@ -428,8 +428,8 @@ class OutcomeWordsTest(DeliverCase):
         return butler_reply.outcome_words(self.state, self.key, reply)
 
     def test_an_answer_says_its_lead_after_its_heading(self):
-        self.assertEqual(self.words(), "✅ 已答：两种做法都行，先用第一种")
-        self.assertEqual(self.words("**好**"), "✅ 已答：好")
+        self.assertEqual(self.words(), "已答：两种做法都行，先用第一种")
+        self.assertEqual(self.words("**好**"), "已答：好")
         self.assertEqual(self.words(""), "")
 
     def test_each_kind_of_hand_on_and_more_than_one(self):
@@ -448,7 +448,7 @@ class OutcomeWordsTest(DeliverCase):
         job = self.job()
         cards = self.cards()
         self.deliver(job, cards)
-        cards.say_outcome.assert_called_once_with(self.ctx, job, "✅ 已答：两种做法都行，先用第一种")
+        cards.say_outcome.assert_called_once_with(self.ctx, job, "已答：两种做法都行，先用第一种")
 
     def test_desk_topics_left_true_too(self):
         write_json(self.state / "main-thread.json", {"desk_topics": True})  # Retired 2026-11-09: as without it.
@@ -481,7 +481,7 @@ class SupplementPreviewTest(Case):
         self.assertEqual(shown_preview({"text": "没有上下文"}), "没有上下文")
 
     def test_the_latest_supplement_line_and_the_dropped_list(self):
-        from covey.app.steering import Steering
+        from covey.app.steer.steering import Steering
         fake = SimpleNamespace(cards=mock.Mock())
         job = self.job()
         Steering.note_latest_request(fake, self.ctx, job, self.TEXT)
@@ -500,9 +500,9 @@ class SupplementPreviewTest(Case):
 
 
 class SlimCardTest(Case):
-    """The butler's slim task card (cards/streaming.py build_stream_card, app/task_card.py StreamingReply.slim)."""
+    """The butler's slim task card (cards/streaming.py build_stream_card, app/clicks/task_card.py StreamingReply.slim)."""
 
-    def build(self, topic=BUTLER, content="**执行进度**\n📌 阶段：已入队"):
+    def build(self, topic=BUTLER, content="**执行进度**\n阶段：已入队"):
         from covey.cards.streaming import build_stream_card
         from support.cards import sample_job, stream_runtime
         job = sample_job(topic_id=topic, chat_id=CHAT, topic_label="")
@@ -516,7 +516,7 @@ class SlimCardTest(Case):
         answer, activity, details = card["body"]["elements"]
         self.assertEqual((answer["element_id"], answer["content"]), ("answer", ""))
         self.assertEqual(activity["element_id"], "activity")
-        self.assertEqual(activity["content"], "⏳ 已入队")  # The queued stage, no ## heading.
+        self.assertEqual(activity["content"], "已入队")  # The queued stage, no ## heading.
         self.assertEqual(details["element_id"], SLIM_DETAILS_ID)
         self.assertEqual(details["tag"], "collapsible_panel")
         self.assertFalse(details["expanded"])
@@ -545,13 +545,13 @@ class SlimCardTest(Case):
         from covey.cards.ui import BODY_PADDING, BODY_SPACING, ROW_ID
         from support.cards import sample_job, stream_runtime
         job = sample_job(topic_id=BUTLER, chat_id=CHAT, topic_label="", card_speaker={"who": "管家", "avatar": "img_v3_b"})
-        card = build_stream_card("**执行进度**\n📌 阶段：已入队", "任务", stream_runtime(), job=job, include_stop_action=True)
+        card = build_stream_card("**执行进度**\n阶段：已入队", "任务", stream_runtime(), job=job, include_stop_action=True)
         head, answer, activity, details = card["body"]["elements"]
         self.assertEqual((head["element_id"], head["tag"]), (ROW_ID, "column_set"))  # No interactive_container: no link.
         picture, words = head["columns"]
         self.assertEqual(picture["elements"][0]["img_key"], "img_v3_b")
         self.assertEqual(words["elements"][0]["content"], "**管家**")
-        self.assertEqual([answer["element_id"], activity["element_id"], activity["content"]], ["answer", "activity", "⏳ 已入队"])
+        self.assertEqual([answer["element_id"], activity["element_id"], activity["content"]], ["answer", "activity", "已入队"])
         self.assertEqual(details["element_id"], "slim_details")
         self.assertEqual((card["body"]["padding"], card["body"]["vertical_spacing"]), (BODY_PADDING, BODY_SPACING))
         job.card_speaker = {"who": "专项「迁移账单」· 负责人", "avatar": ""}  # No picture: the name alone.
@@ -565,13 +565,13 @@ class SlimCardTest(Case):
                          "task_head")
 
     def test_the_card_learns_who_speaks_when_it_is_made_and_a_replacement_keeps_it(self):
-        from covey.app.cards import Cards
-        from covey.app.task_card import StreamingCard, StreamingReply, card_look
+        from covey.app.clicks.cards import Cards
+        from covey.app.clicks.task_card import StreamingCard, StreamingReply, card_look
         cards = Cards.__new__(Cards)
         cards.runtime = mock.Mock()
         cards.stream = SimpleNamespace(look=card_look)
         job = make_job(job_id=7, topic_id=BUTLER, chat_id=CHAT, message_id="om_1")
-        with mock.patch("covey.app.answer_cards.avatar", return_value="img_v3_b") as avatar:
+        with mock.patch("covey.app.turns.answer_cards.avatar", return_value="img_v3_b") as avatar:
             cards.speaker_facts(self.ctx, job)
             topic = make_job(job_id=8, topic_id="a" * 32, chat_id=CHAT)
             cards.speaker_facts(self.ctx, topic)
@@ -601,14 +601,14 @@ class SlimCardTest(Case):
                          state_pill("cancelled") + " · 用时 2 秒")
 
     def test_the_progress_knows_it_and_anchors_in_the_details(self):
-        from covey.app.task_card import StreamingCard, StreamingReply, body_anchor, bottom_anchor, under_body
+        from covey.app.clicks.task_card import StreamingCard, StreamingReply, body_anchor, bottom_anchor, under_body
         from support.cards import sample_job
         created = {}
         messenger = SimpleNamespace(create_card=lambda profile, card: {"data": {"card_id": "card_1"}})
         stream = StreamingCard("t", "t", "answer", lambda **kw: created.update(kw) or StreamingReply(**kw),
                                lambda _: None, lambda s: s, lambda *a: True, lambda s, n: s[:n], messenger,
                                lambda *a, **k: ("om_card", False))
-        progress = stream.create(None, sample_job(topic_id=BUTLER, chat_id=CHAT, topic_label=""), "**执行进度**\n📌 阶段：已入队")
+        progress = stream.create(None, sample_job(topic_id=BUTLER, chat_id=CHAT, topic_label=""), "**执行进度**\n阶段：已入队")
         self.assertTrue(progress.slim)
         self.assertTrue(progress.dashboard)
         self.assertTrue(progress.io_box)
@@ -634,8 +634,8 @@ class SlimCardTest(Case):
         self.assertEqual(render_stream_final(job, "出错", status="failed", bare=True), "**停住了**\n出错")
 
     def test_what_stays_under_the_body_and_what_goes_in_the_details(self):
-        from covey.app.cards import Cards
-        from covey.app.task_card import StreamingReply
+        from covey.app.clicks.cards import Cards
+        from covey.app.clicks.task_card import StreamingReply
         from covey.cards.elements import md
         fake = SimpleNamespace(_write=mock.Mock(return_value={}), _write_failed=mock.Mock())
         job = SimpleNamespace(progress=StreamingReply(card_id="c", message_id="m", slim=True, dashboard=True),
@@ -653,22 +653,27 @@ class SlimCardTest(Case):
 
 
     def test_a_queued_body_and_a_records_status_line(self):
-        from covey.app.cards import Cards
-        from covey.app.record_cards import RecordCards
-        from covey.app.task_card import StreamingReply
+        from covey.app.clicks.cards import Cards
+        from covey.app.turns.record_cards import RecordCards
+        from covey.app.clicks.task_card import StreamingReply
         job = SimpleNamespace(progress=StreamingReply(card_id="c", message_id="m", slim=True))
         self.assertEqual(Cards.render_stream_status(SimpleNamespace(), job, "正在停止", ["已收到"]),
                          "<font color='grey'>正在停止 · 已收到</font>")
         fake = SimpleNamespace(_record_part=mock.Mock(return_value=True))
         RecordCards.set_record_activity(fake, self.ctx, {"topic_id": BUTLER, "chat_id": CHAT}, "↪ 已回答 → #8")
-        self.assertEqual(json.loads(fake._record_part.call_args.args[5]["partial_element"])["content"], "↪ 已回答 → #8")
+        line, preview = (call.args[5] for call in fake._record_part.call_args_list)
+        self.assertEqual(json.loads(line["partial_element"])["content"], "↪ 已回答 → #8")
+        # The chat-list preview says it too; the butler's card has its line alone, as its own outcome words.
+        self.assertEqual(json.loads(preview["settings"]), {"config": {"summary": {"content": "↪ 已回答 → #8"}}})
+        fake._record_part.reset_mock()
         RecordCards.set_record_activity(fake, self.ctx, {"topic_id": "a" * 32, "chat_id": CHAT}, "↪ 已回答 → #8")
-        self.assertEqual(json.loads(fake._record_part.call_args.args[5]["partial_element"])["content"], "↪ 已回答 → #8")
+        self.assertEqual(json.loads(fake._record_part.call_args_list[0].args[5]["partial_element"])["content"],
+                         "↪ 已回答 → #8")
 
 
 class PolicyWordingTest(Case):
     def test_the_policy_guards_saved_text_is_in_the_butlers_words(self):
-        from covey.app import policy_guard
+        from covey.app.turns import policy_guard
         from covey.core.jobs import find_job_record, upsert_job_record
         upsert_job_record(self.state, "k1", job_id=7, backend="none", status="running", topic_id=BUTLER, chat_id=CHAT)
         path = policy_guard.intent_path(self.state, "k1")

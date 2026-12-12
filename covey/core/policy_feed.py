@@ -24,17 +24,20 @@ def valid_observation(row):
             and valid_policy_event(row['event']))
 
 
-def match_task(row, records, now):
+def match_task(row, records, now, backends=None):
     """No time-nearest matching, no native-VPS-session -> client-session guessing.
 
     A resumed session can belong to several task intervals: only the currently
     running interval that contains this request is eligible. Ambiguity is retained.
+    ``backends``: the Harnesses whose turns give the explicit safety signals the evidence is about (app/turns/policy_guard.py
+    ``signalling``, core/gates.py POLICY_SIGNALS); None: the records' own, as the caller chose them.
     """
     if not valid_observation(row) or stamp(row['time']) > now + 30:
         return None, 'invalid_or_future_event'
     candidates = []
     for record in records:
-        if record.get('backend') != 'claude' or record.get('status') not in {'running', 'cancel_requested'}:
+        if ((backends is not None and record.get('backend') not in backends)
+                or record.get('status') not in {'running', 'cancel_requested'}):
             continue
         if digest(record.get('session_id')) != row['session']:
             continue

@@ -13,10 +13,16 @@ import {
   type LoginState,
 } from './auth.logic';
 
-/** 登录用的接口。前三个不需要登录（auth.middleware.ts 放行），其余要有效会话 */
+/** 登录用的接口。前三个（查询登录模式、发起登录、轮询结果）不需要登录（guards.ts 的 apiGuard 按 isLoginRoute 放行），其余要有效会话 */
 @Controller('api/auth')
 export class AuthController {
   constructor(private readonly auth: AuthService) {}
+
+  @Get('mode')
+  async mode(@Res({ passthrough: true }) res: Response): Promise<{ feishu_enabled: boolean }> {
+    res.setHeader('Cache-Control', 'no-store');
+    return { feishu_enabled: await this.auth.feishuEnabled() };
+  }
 
   @Post('login-requests')
   @HttpCode(200)

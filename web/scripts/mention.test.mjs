@@ -2,10 +2,17 @@
 // 插入先后定默认汇总方、发出去的 payload 和旧实现逐字段一样、mentionAt 放宽。跑：npm run test:mention
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import * as M from '../client/src/cv/mention.ts';
 import * as C from '../client/src/cv/collab.ts';
 import * as R from '../client/src/cv/room.ts';
+import * as E from '../client/src/cv/mentionEnv.ts';
 import * as K from '../shared/collab.ts';
+
+const CV = join(dirname(fileURLToPath(import.meta.url)), '..', 'client', 'src', 'cv');
+const readCv = (rel) => readFileSync(join(CV, rel), 'utf8');
 
 const B = 'butler0';
 const L1 = 'lead1';
@@ -132,7 +139,7 @@ test('底栏小胶囊和发送钮 title：多人协作、管家归口、协助�
   assert.deepEqual([many.chip, many.title], ['collab', '由 T586 汇总，请 T505、T601 协助']);
   const router = C.plan(base({ picks: [L1, L2] }));
   assert.equal(router.chip, 'router');
-  assert.match(router.title, /^由管家归口/u);
+  assert.match(router.title, /^由管家在/u);
   const bad = C.plan(base({ picks: ['k586', 'k505', 'k601', 'k12', 'k7'] }));
   assert.equal(bad.chip, 'bad');
   assert.match(bad.title, /一次最多请 3 位协助，这次点了 4 位/u);
@@ -204,6 +211,20 @@ test('胶囊的样子：话题 T 号、管家、负责人（专项头像），�
   assert.ok(C.candidates(snap, ['k586']).every((c) => c.key !== 'k586'));
 });
 
+test('胶囊上写什么（T720）：话题写标题、负责人拆出“负责人”只截专项名、悬停看全名；草稿读回来认不得时写 label', () => {
+  assert.deepEqual(M.pillText(C.mentionInfo('k586', snap, B)), { name: 'Golden 作答', role: '', full: 'T586 Golden 作答' });
+  assert.deepEqual(M.pillText(C.mentionInfo(L1, snap, B)), { name: '夜航改版', role: '负责人', full: '夜航改版 负责人' });
+  assert.deepEqual(M.pillText(C.mentionInfo(B, snap, B)), { name: '管家', role: '', full: '管家' });
+  // 负责人的名字和 room.leadName 是同一个词拼的；专项名里带“负责人”也只拆最后那个
+  assert.deepEqual(M.pillText({ kind: 'lead', label: R.leadName('找负责人') }), { name: '找负责人', role: '负责人', full: '找负责人 负责人' });
+  assert.deepEqual(M.pillText({ kind: 'lead', label: '负责人' }), { name: '负责人', role: '', full: '负责人' });
+  // 话题没有标题：T 号已在头像上，名字空着；草稿读回来认不得（kind 默认 topic、没有号码）时写 label
+  assert.deepEqual(M.pillText({ kind: 'topic', label: 'T12' }), { name: '', role: '', full: 'T12' });
+  assert.deepEqual(M.pillText({ kind: 'topic', label: '夜航改版 负责人' }), { name: '夜航改版 负责人', role: '', full: '夜航改版 负责人' });
+  // 没有号码的话题 label 就是标题，全名不重复写
+  assert.deepEqual(M.pillText({ kind: 'topic', label: '密度', title: '密度' }), { name: '密度', role: '', full: '密度' });
+});
+
 test('去向的结构化写法：协作写汇总、协助，直达和经管家转的写 to', () => {
   const outbox = [{ seq: 1, op_id: 'o1', kind: 'say', topic_key: 'k586', project_key: null, payload: { text: '两位', room: true, to: ['k586', 'k505', 'k601'] }, state: 'done', message: '', created_at: new Date(990_000).toISOString() },
     { seq: 2, op_id: 'o2', kind: 'say', topic_key: 'k12', project_key: null, payload: { text: '单个', room: true, to: ['k12'] }, state: 'done', message: '', created_at: new Date(991_000).toISOString() }];
@@ -213,45 +234,103 @@ test('去向的结构化写法：协作写汇总、协助，直达和经管家�
   assert.deepEqual(rows.find((r) => r.key === 'ob-o2').routeView, { to: ['k12'] });
 });
 
-test('话题内 @ 模型胶囊：支持带斜杠与 [1m] 的模型 key 往返编码、纯正文提取与移除', () => {
-  const claudeKey = M.modelMentionKey('claude:claude/claude-opus-5-5[1m]');
-  const gptKey = M.modelMentionKey('codex:gpt-6.2-sol');
-  assert.equal(M.isModelMention(claudeKey), true);
-  assert.equal(M.isModelMention('k586'), false);
-  assert.equal(M.modelKeyFromMention(claudeKey), 'claude:claude/claude-opus-5-5[1m]');
-
-  const md = `${M.mentionToken(claudeKey, 'Claude Opus 5.5 · routing group (1M context)')} ${M.mentionToken(gptKey, 'GPT-6.2 Sol · Codex')} 帮我定位并修复这个死锁问题`;
-  assert.deepEqual(
-    M.mentionsIn(md).map((x) => x.key),
-    [claudeKey, gptKey],
-  );
-  assert.equal(M.stripMentionsText(md), '帮我定位并修复这个死锁问题');
-  assert.equal(
-    M.stripMentionsText(`${M.mentionToken(claudeKey, 'Claude Opus 5.5')}   `),
-    '',
-  );
-  assert.equal(
-    M.plainMentions(md),
-    '@Claude Opus 5.5 · routing group (1M context) @GPT-6.2 Sol · Codex 帮我定位并修复这个死锁问题',
-  );
-  const dropped = M.dropMention(md, claudeKey);
-  assert.deepEqual(M.mentionsIn(dropped).map((x) => x.key), [gptKey]);
+test('mentionAt 同时识别半角 @ 与全角 ＠，选中替换时整段清除全角触发片段', () => {
+  assert.deepEqual(R.mentionAt('＠', 1), { query: '', start: 0 });
+  assert.deepEqual(R.mentionAt('请＠T5', 4), { query: 'T5', start: 1 });
+  assert.deepEqual(R.mentionAt('帮我 ＠夜', 5), { query: '夜', start: 3 });
+  assert.deepEqual(R.mentionAt('好，＠管', 4), { query: '管', start: 2 });
+  assert.deepEqual(R.mentionAt(`${R.OBJ}＠T`, 3), { query: 'T', start: 1 });
+  assert.deepEqual(R.mentionAt('请＠＠管', 4), { query: '管', start: 2 });
+  assert.equal(R.mentionAt('邮箱a＠b', 5), null);
+  assert.equal(R.mentionAt('x1＠', 3), null);
+  assert.equal(R.mentionAt('＠夜航 改', 6), null);
+  assert.equal(R.mentionAt(`＠${R.OBJ}`, 2), null);
+  // 模拟轻输入框选中候选：从全角 ＠ 触发位置替换为 @名字 并转成记号，正文不残留全角 ＠
+  const text = '请＠夜';
+  const hit = R.mentionAt(text, text.length);
+  assert.deepEqual(hit, { query: '夜', start: 1 });
+  const replaced = `${text.slice(0, hit.start)}@夜航改版 负责人 ${text.slice(text.length)}`;
+  assert.equal(replaced, '请@夜航改版 负责人 ');
+  assert.equal(M.fromLite(replaced, [{ key: L1, label: '夜航改版 负责人' }]), `请${tok(L1, '夜航改版 负责人')} `);
 });
 
-test('讨论聊天室使用独立入口，不再通过话题 @ 模型共用切换胶囊触发', async () => {
-  const fs = await import('node:fs');
-  const path = await import('node:path');
-  const url = await import('node:url');
-  const webRoot = path.resolve(path.dirname(url.fileURLToPath(import.meta.url)), '..');
-  const roomBits = fs.readFileSync(path.join(webRoot, 'client/src/cv/RoomBits.tsx'), 'utf8');
-  const routeHook = fs.readFileSync(path.join(webRoot, 'client/src/cv/useCollaboratorRoute.tsx'), 'utf8');
-  const composer = fs.readFileSync(path.join(webRoot, 'client/src/cv/Composer.tsx'), 'utf8');
-  const picker = fs.readFileSync(path.join(webRoot, 'client/src/cv/CouncilPicker.tsx'), 'utf8');
+test('输入法组字与候选匹配：组字时输入 ＠/@T5/拼音空格不吞候选，落字后按中文筛选，退格删掉立即关闭', () => {
+  assert.equal(typeof R.resolveMentionTrigger, 'function', 'room.ts 应导出 resolveMentionTrigger');
+  assert.equal(typeof C.matchMentionCandidates, 'function', 'collab.ts 应导出 matchMentionCandidates');
+  const list = C.candidates(snap);
+  // 1) 中文输入法组字态直接打出全角 ＠：立即弹出全部候选
+  const t1 = R.resolveMentionTrigger('请＠', 2, true, null);
+  assert.deepEqual(t1, { query: '', from: 1, to: 2, composing: true });
+  assert.ok(C.matchMentionCandidates(list, t1).length > 0);
+  // 2) 移动联想键盘组字态打 @T5：立即筛出 T586/T505
+  const t2 = R.resolveMentionTrigger('@T5', 3, true, null);
+  assert.deepEqual(t2, { query: 'T5', from: 0, to: 3, composing: true });
+  const m2 = C.matchMentionCandidates(list, t2);
+  assert.ok(m2.some((c) => c.key === 'k586') && m2.some((c) => c.key === 'k505'));
+  // 3) 已有 @ 触发后在 iOS 拼音输入带空格的未落字拼音 “@g u a n”：不闪退、保留已有候选且拉长替换区间
+  const opened = R.resolveMentionTrigger('@', 1, false, null);
+  assert.deepEqual(opened, { query: '', from: 0, to: 1 });
+  const t3 = R.resolveMentionTrigger('@g u a n', 8, true, opened);
+  assert.deepEqual(t3, { query: '', from: 0, to: 8, composing: true });
+  assert.ok(C.matchMentionCandidates(list, t3).length > 0);
+  // 4) 组字态输入纯拼音 “@guan” 未命中汉字：不闪“未找到”，暂保默认候选列表
+  const t4 = R.resolveMentionTrigger('@guan', 5, true, opened);
+  assert.deepEqual(t4, { query: 'guan', from: 0, to: 5, composing: true });
+  assert.ok(C.matchMentionCandidates(list, t4).length > 0);
+  // 5) 落字（compositionend，composing=false）变成 “@管家”：精准筛出管家
+  const t5 = R.resolveMentionTrigger('@管家', 3, false, t4);
+  assert.deepEqual(t5, { query: '管家', from: 0, to: 3 });
+  assert.deepEqual(C.matchMentionCandidates(list, t5).map((c) => c.key), [B]);
+  // 6) 非组字态无匹配词照常返回空数组（展示“未找到匹配成员或话题”）
+  const tMiss = R.resolveMentionTrigger('@不存在的人', 6, false, t5);
+  assert.deepEqual(C.matchMentionCandidates(list, tMiss), []);
+  // 7) 退格删掉 @ 或输入空格后关闭候选
+  assert.equal(R.resolveMentionTrigger('', 0, false, t5), null);
+  assert.equal(R.resolveMentionTrigger('请', 1, true, t1), null);
+  assert.equal(R.resolveMentionTrigger('@ ', 2, false, opened), null);
+  assert.equal(C.matchMentionCandidates(list, null), null);
+});
 
-  assert.equal(roomBits.includes('ModelRouteChip'), false);
-  assert.equal(routeHook.includes('ModelRouteChip'), false);
-  assert.equal(routeHook.includes("kind: 'council'"), false);
-  assert.equal(composer.includes('data-testid="council-open-btn"'), true);
-  assert.equal(picker.includes('CouncilLauncherModal'), true);
-  assert.equal(picker.includes('data-testid="council-host-select"'), true);
+test('手机端 @ 候选交互链路守卫：键盘态放行 .mcroute/.rm-picks、触控点选、失焦保护、空白收起与抽屉焦点不抢回', () => {
+  // 1) 键盘态不能一刀切隐藏 .mdock .mcroute，且 .rm-picks 在手机正常/键盘态限高可滚、.rm-pick ≥44px 且不压缩
+  const prim = readCv('m/primitives.css');
+  assert.doesNotMatch(prim, /\.cv\.m\.kb-open[^{]*\.mdock\s+\.mcroute\b/u, 'kb-open 不得隐藏包含 @ 候选的 .mdock .mcroute');
+  const convCss = readCv('m/conversation.css');
+  assert.match(convCss, /\.cv\.m\.kb-open\s+\.mdock\s+\.rm-picks\s*\{[^}]*max-height:/u, '键盘态需给 .rm-picks 有界限高防止裁剪');
+  assert.match(convCss, /\.cv\.m\s+\.mdock\s+\.rm-pick\s*\{[^}]*flex:\s*none[^}]*min-height:\s*var\(--hit\)/u, '候选行需禁止压缩并保 44px 触控高');
+
+  // 2) RoomBits：.rm-pick 补齐触控与点击（非仅 onMouseDown），且滚动不误触
+  const bits = readCv('RoomBits.tsx');
+  assert.match(bits, /onTouchStart=/u, '.rm-pick 需监听触控开始');
+  assert.match(bits, /onTouchMove=/u, '.rm-pick 需识别滑动滚动避免误选');
+  assert.match(bits, /onTouchEnd=/u, '.rm-pick 需支持触控抬手立即点选');
+  assert.match(bits, /onClick=/u, '.rm-pick 需兼容点击事件');
+  assert.match(bits, /markMentionListInteraction/u, '触碰候选列表时需通知失焦保护');
+
+  // 3) Composer / RichText / useConvRoute / Sheet / mentionEnv 接线
+  assert.equal(typeof E.markMentionListInteraction, 'function');
+  assert.equal(typeof E.isMentionListInteracting, 'function');
+  assert.equal(typeof E.clearMentionListInteraction, 'function');
+  E.markMentionListInteraction(1000);
+  assert.equal(E.isMentionListInteracting(1100), true);
+  assert.equal(E.isMentionListInteracting(2000), false);
+  E.clearMentionListInteraction();
+  assert.equal(E.isMentionListInteracting(1100), false);
+
+  const comp = readCv('Composer.tsx');
+  assert.match(comp, /resolveMentionTrigger\(/u, 'Composer 应使用 resolveMentionTrigger 统一处理组字与 @/＠');
+  assert.match(comp, /onCompositionStart=/u, 'Composer 需追踪组字开始');
+  assert.match(comp, /onCompositionEnd=/u, 'Composer 需在组字结束补算候选');
+  assert.match(comp, /onBlur=/u, 'Composer 轻输入框失焦时需在非候选交互态收起弹层');
+
+  const rich = readCv('RichText.tsx');
+  assert.match(rich, /isMentionListInteracting\(\)/u, 'RichText 失焦时需保护候选列表点击');
+  assert.match(rich, /trig\(edRef\.current,\s*true\)/u, 'RichText compositionend 需绕过延迟未清的 view.composing');
+
+  const routeSrc = readCv('useConvRoute.tsx');
+  assert.match(routeSrc, /matchMentionCandidates\(/u, 'useConvRoute 需使用 matchMentionCandidates');
+  assert.match(routeSrc, /document\.addEventListener\('pointerdown'/u, '候选打开时点空白处需能收起');
+
+  const sheetSrc = readCv('m/Sheet.tsx');
+  assert.match(sheetSrc, /sheetEl\.contains\(active\)/u, 'Sheet 关闭时仅在焦点仍滞留抽屉或 body 时才还原焦点，不抢走已移到输入框的焦点');
 });

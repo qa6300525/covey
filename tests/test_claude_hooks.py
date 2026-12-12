@@ -35,8 +35,6 @@ class Clean(unittest.TestCase):
         patcher = mock.patch.dict(os.environ, {})
         patcher.start()
         self.addCleanup(patcher.stop)
-        for name in (hooks.SWITCH, "LARK_BRIDGE_CLAUDE_HOOKS"):
-            os.environ.pop(name, None)
 
 
 class RegistrationTest(Clean):
@@ -48,22 +46,16 @@ class RegistrationTest(Clean):
         self.assertEqual(butler["PreToolUse"], [{"matcher": "mcp__bridge__.*", "hookCallbackIds": [hooks.BRIDGE_TOOL]}])
         self.assertNotIn("PostToolUse", butler)
 
-    def test_the_switch_off_registers_nothing(self):
-        for value in ("0", "false", "off", "no"):
-            with mock.patch.dict(os.environ, {hooks.SWITCH: value}):
-                turn = hooks.TurnHooks(context(mcp_config=BRIDGE, tool_nudge={"after": 2, "text": "交给话题"}))
-                self.assertEqual(turn.registration(), {})
-                self.assertEqual(turn.answer(hooks.START, {"agent_id": "a", "agent_type": "general-purpose"}), {})
-        with mock.patch.dict(os.environ, {hooks.SWITCH: "1"}):
-            self.assertTrue(hooks.TurnHooks(context()).registration())
+    def test_hooks_are_always_registered(self):
+        self.assertTrue(hooks.TurnHooks(context()).registration())
 
     def test_the_rules_are_the_four_sentences(self):
         # 5.9 row 10, the four sentences ClaudePartner gives each subagent, in the owner's words.
         lines = hooks.RULES.split("\n")
         self.assertEqual(lines, ["[子 Agent 守则]",
-                                 "- 你在替主 Agent 干活，不直接对主人说话，也不能发消息和文件。",
+                                 "- 你在替主 Agent 干活，不直接对用户说话，也不能发消息和文件。",
                                  "- 最终回复就是你的全部交付：写清做了什么、结果、没做完的、每个产物的绝对路径。",
-                                 "- 需要主人拍板时，不可逆的事不要猜，用一个能原样转给主人的问题收尾。",
+                                 "- 需要用户拍板时，不可逆的事不要猜，用一个能原样转给用户的问题收尾。",
                                  "- 你之后可能被带着答案叫回来接着做。"])
 
 
@@ -145,7 +137,7 @@ class ControlTest(Clean):
         def answer():
             return {"type": "control_response", "response": {"subtype": "success", "request_id": sent[-1]["request_id"],
                                                              "response": {}}}
-        fake = SimpleNamespace(send=sent.append, receive=answer, prelude=[])
+        fake = SimpleNamespace(send=sent.append, receive=answer, prelude=[], queue=None)
         registration = hooks.TurnHooks(context(mcp_config=BRIDGE)).registration()
         ClaudeProcess.initialize(fake, registration)
         self.assertEqual(sent[0]["request"], {"subtype": "initialize", "forwardSubagentText": True, "hooks": registration})
@@ -178,7 +170,7 @@ class TurnTest(Clean):
             ctx = dataclasses.replace(base, options={**base.options, **options})
             self.assertEqual(run(ctx).outcome.status, "completed")
             self.assertEqual(set(started[-1].hooks), expected)
-        with mock.patch.dict(os.environ, {hooks.SWITCH: "0"}):
+        with mock.patch.object(hooks, "enabled", return_value=False):
             run(base)
         self.assertEqual(started[-1].hooks, {})
 

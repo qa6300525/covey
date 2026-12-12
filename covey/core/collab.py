@@ -23,7 +23,6 @@ import hashlib
 
 # Participants' roles.
 BUTLER, LEAD, TOPIC = "butler", "lead", "topic"
-ROLES = frozenset({BUTLER, LEAD, TOPIC})
 
 # Where the owner said it: the room (the web page's 大厅, the private chat's top level in Feishu) or a topic (its page,
 # its thread).
@@ -189,22 +188,22 @@ def ask_id(collab, to, number) -> str:
     return f"{collab}-{_digest('ask', to)[:8]}-{int(number)}"
 
 
-# 咨询通道 (app/collab_channel.py): the topic an ask runs in. Its id is no hex topic id (core/projects.py TOPIC_RE,
+# 咨询通道 (app/collab/collab_channel.py): the topic an ask runs in. Its id is no hex topic id (core/projects.py TOPIC_RE,
 # app/topics.py target pass it by) and core/butler.py traits reads it as CHANNEL: no T number, not listed, no thread.
 CHANNEL_PREFIX = "collab-"
 # The message ids of 协作's turns (an ask's, an integrator's continuation): the Bridge's, no Feishu message has one, so
-# no reply quotes it (core/topics.py context_for_topic) and no 你问 block shows its words (app/answer_cards.py asked).
+# no reply quotes it (core/topics.py context_for_topic) and no 你问 block shows its words (app/turns/answer_cards.py asked).
 MESSAGE_PREFIX = "collab-"
 RETRIES = 1  # An ask's turn that ended for a passing cause (a limit, a server fault) is queued again this many times.
 # What an answer is grounded on: a fork of the helper's own session, its topic's record alone (no session to fork), or a
 # turn of the helper's own topic (交回, below).
 # TRAIL: the topic's record and its native conversation read off its local files, read only (a Harness with no fork:
-# Antigravity, app/collab_channel.py ``trail``).
+# Antigravity, app/collab/collab_channel.py ``trail``).
 FORKED, RECORD, TOPIC_TURN, TRAIL = "fork", "record", "topic", "trail"
 EVIDENCE_WORDS = {FORKED: "原会话分叉", RECORD: "话题记录（无原会话）", TOPIC_TURN: "它自己话题里的一轮",
                   TRAIL: "话题记录和原会话轨迹（只读读出）"}
 
-# 交回 (app/collab_flow.py hand_back): a topic handed the butler something with ``back`` (app/butler_asks.py: another topic
+# 交回 (app/collab/collab_flow.py hand_back): a topic handed the butler something with ``back`` (app/butler/butler_asks.py: another topic
 # opened for a second look on another model, or work handed to a topic that is there), and the topic the butler opened or
 # handed it to answers in a turn of its own, in its own thread and on its own card: no channel, no fork, its own delivery.
 # Such an ask's ``mode`` is TOPIC_ASK (an ask without one runs in a channel, as before). The collaboration's id takes HAND_BACK
@@ -242,6 +241,7 @@ def ask_message(ask, attempt=1) -> str:
     return f"{MESSAGE_PREFIX}{ask}" + (f"-r{int(attempt)}" if int(attempt) > 1 else "")
 
 
-def reply_message(collab, number) -> str:
-    """The message id of the integrator's ``number``-th continuation turn of ``collab``."""
-    return f"{MESSAGE_PREFIX}{collab}-reply-{int(number)}"
+def reply_message(collab, number, attempt=1) -> str:
+    """The message id of try ``attempt`` of the integrator's ``number``-th continuation turn of ``collab`` (one that did not
+    end well is queued once more, app/collab/collab_flow.py settle_reply)."""
+    return f"{MESSAGE_PREFIX}{collab}-reply-{int(number)}" + (f"-r{int(attempt)}" if int(attempt) > 1 else "")

@@ -15,14 +15,11 @@ import shutil
 import subprocess
 import time
 
-from covey.core import env as cenv
 from covey.core import app_manifest
-from covey.core.paths import data_home
 from covey.feishu.transport import CliFailed, cli_json, lark_argv, last_json
 
 TIMEOUT = 30
 SCOPE_CODES = {99991672, 99991679}  # Feishu: the app lacks the scope this API needs.
-PYTHON_ENV = "COVEY_PLAYWRIGHT_PYTHON"  # The interpreter feishu/app_console.py runs under.
 
 
 def api_get(profile, path, params, *, runner=None):
@@ -45,8 +42,11 @@ def api_get(profile, path, params, *, runner=None):
 
 
 class ApiError(RuntimeError):
-    def __init__(self, code, message):
+    def __init__(self, code, message, status_code=None, error_type="", subtype=""):
         self.code, self.message = code, message
+        self.status_code = status_code
+        self.error_type = str(error_type or "")
+        self.subtype = str(subtype or "")
         super().__init__(f"{code} {message}".strip())
 
     @property
@@ -99,13 +99,6 @@ def survey(profile, app_id, env=None, *, read=None):
         return online, [], []
     lacking, full = app_manifest.missing(os.environ if env is None else env, online)
     return online, lacking, full
-
-
-def playwright_python(env=None):
-    """The interpreter that has Playwright, or None."""
-    env = os.environ if env is None else env
-    path = str(cenv.get(PYTHON_ENV, "", env)).strip() or str(data_home() / "proxy-web" / "venv" / "bin" / "python")
-    return path if os.path.isfile(path) and os.access(path, os.X_OK) else None
 
 
 def remove(folder, log, tries=5):

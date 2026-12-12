@@ -1,4 +1,4 @@
-"""Topic status cards (app/status_cards.py, cards/status_card.py): what each line says per group, the card sent into
+"""Topic status cards (app/panels/status_cards.py, cards/status_card.py): what each line says per group, the card sent into
 the topic's thread once and rewritten only when what it says changed, and the board pinning it in place of the task
 or question card."""
 from __future__ import annotations
@@ -11,8 +11,8 @@ from support.world import UnifiedCase
 import test_pins
 from test_pins import NOW, ON, FakePins
 
-from covey.app import pins, status_cards
-from covey.app.status_cards import StatusCards, lines, record_path
+from covey.app.panels import pins, status_cards
+from covey.app.panels.status_cards import StatusCards, lines, record_path
 from covey.cards.status_card import status_card
 from covey.core.state import read_object, write_json
 from covey.core.topics import message_topic
@@ -55,7 +55,7 @@ class CardTest(Base):
     def test_each_state_says_the_words_and_colours_every_card_says(self):
         """P0-1 (T647): the tag is core/look.py STATES' word and colour, as the 看板 and 手上的事 say it: 停住了 red, the owner's
         own stop 已停止 grey, a result not seen 有结果 green and one seen 做完 grey; a card an older release recorded with
-        its words (``shown``, redrawn by app/tidy_apply.py) reads the same."""
+        its words (``shown``, redrawn by app/project/tidy_apply.py) reads the same."""
         from covey.core import look
         for key in ("waiting", "stopped", "stuck", "result", "running", "queued", "done", "cancelled"):
             self.assertIn(f"<text_tag color='{look.STATES[key].color}'>{look.word(key)}</text_tag>",
@@ -106,11 +106,11 @@ class LinesTest(Base):
         stopped = {**done, "status": "cancelled", "status_message": "用户停止了任务", "cancel_requested_by": "card"}
         self.assertEqual(lines(self.state, "oc_dm", self.row("result", stopped), NOW)[1:4:2],
                          ("cancelled", "原因：用户停止了任务"))
-        self.assertEqual(lines(self.state, "oc_dm", self.row("result", {**stopped, "cancel_requested_by": "lead"}), NOW)[1], "cancelled")
-        # Guard and unknown stops still need attention (docs/ui.md 10.6).
-        for by in ({"cancel_requested_by": "guard"}, {}):
+        # Stopped by a guard, or by no one known: 停住了 (docs/ui.md 10.6); by a project's lead, on purpose: 已停止.
+        for by, want in (({"cancel_requested_by": "guard"}, "stopped"), ({}, "stopped"),
+                         ({"cancel_requested_by": "lead"}, "cancelled")):
             record = {**done, "status": "cancelled", "status_message": "任务已停止", **by}
-            self.assertEqual(lines(self.state, "oc_dm", self.row("result", record), NOW)[1], "stopped")
+            self.assertEqual(lines(self.state, "oc_dm", self.row("result", record), NOW)[1], want, by)
         asked = {"topic_id": "tq", "job_id": 1, "created_at": NOW - 60,
                  "questions": [{"question": "要不要做？"}, {"question": "哪个仓库？"}]}
         _, state, facts, line = lines(self.state, "oc_dm", self.row("waiting", asked), NOW)
@@ -193,6 +193,56 @@ class EnsureTest(Base):
         self.messenger.create_and_send_card.assert_called_once()
         write_topic(self.state, {"topic_number": 9, "chat_id": "oc_dm"}, topic_id="bare")
         self.assertEqual(self.cards.ensure(self.ctx, "oc_dm", [{**self.running, "topic": "bare"}], NOW), {})
+
+
+class SendOutcomeTest(EnsureTest):
+    """WAVE12 C10 (T904): a status card that surely did not go (no card made, or Feishu refused its message) is ``failed``
+    and sent again under the same key every RETRY_GAP seconds, at most RETRIES times; one that may have gone is
+    ``uncertain`` and never sent again."""
+
+    def test_a_card_not_made_is_tried_again_under_its_key_every_gap_at_most_three_more_times(self):
+        self.messenger.create_and_send_card.return_value = ("", "")
+        self.assertEqual(self.cards.ensure(self.ctx, "oc_dm", [self.running], NOW), {})
+        saved = read_object(record_path(self.state, "tq"))
+        self.assertEqual((saved["state"], saved["tries"]), ("failed", 1))
+        self.cards.ensure(self.ctx, "oc_dm", [self.running], NOW + status_cards.RETRY_GAP - 1)
+        self.assertEqual(self.messenger.create_and_send_card.call_count, 1)  # Within its gap: the old pin stays.
+        for n in range(1, status_cards.RETRIES + 3):
+            self.cards.ensure(self.ctx, "oc_dm", [self.running], NOW + n * status_cards.RETRY_GAP)
+        self.assertEqual(self.messenger.create_and_send_card.call_count, 1 + status_cards.RETRIES)
+        keys = {call.args[3] for call in self.messenger.create_and_send_card.call_args_list}
+        self.assertEqual(keys, {self.app.voice.key("status-card", "tq")})
+        self.assertEqual(read_object(record_path(self.state, "tq"))["tries"], 1 + status_cards.RETRIES)
+
+    def test_a_message_feishu_refused_goes_again_with_the_card_made_and_then_is_sent(self):
+        self.messenger.create_and_send_card.return_value = ("card_s", "")
+        with mock.patch.object(self.messenger, "last_outcome", return_value="not_sent"):
+            self.assertEqual(self.cards.ensure(self.ctx, "oc_dm", [self.running], NOW), {})
+        self.assertEqual(read_object(record_path(self.state, "tq"))["state"], "failed")
+        self.messenger.create_and_send_card.return_value = ("card_s", "om_status")
+        self.assertEqual(self.cards.ensure(self.ctx, "oc_dm", [self.running], NOW + status_cards.RETRY_GAP),
+                         {"tq": "om_status"})
+        self.assertEqual(self.messenger.create_and_send_card.call_args.kwargs["card_id"], "card_s")  # The same card.
+        saved = read_object(record_path(self.state, "tq"))
+        self.assertEqual((saved["state"], saved["message_id"]), ("sent", "om_status"))
+
+    def test_a_card_left_creating_by_a_bridge_that_stopped_goes_again_under_its_key_with_its_card(self):
+        """The Bridge stopped between ``creating`` and the outcome: the next tick sends the same card under the same key
+        (Feishu takes a key once)."""
+        write_json(record_path(self.state, "tq"), {"schema_version": 1, "topic_id": "tq", "chat_id": "oc_dm",
+                                                   "state": "creating", "card_id": "card_left", "at": NOW - 60})
+        self.assertEqual(self.cards.ensure(self.ctx, "oc_dm", [self.running], NOW), {"tq": "om_status"})
+        call = self.messenger.create_and_send_card.call_args
+        self.assertEqual((call.args[3], call.kwargs["card_id"]), (self.app.voice.key("status-card", "tq"), "card_left"))
+        self.assertEqual(read_object(record_path(self.state, "tq"))["state"], "sent")
+
+    def test_one_that_may_have_gone_is_uncertain_and_never_sent_again(self):
+        self.messenger.create_and_send_card.return_value = ("card_s", "")
+        with mock.patch.object(self.messenger, "last_outcome", return_value="uncertain"):
+            self.cards.ensure(self.ctx, "oc_dm", [self.running], NOW)
+            self.cards.ensure(self.ctx, "oc_dm", [self.running], NOW + 10 * status_cards.RETRY_GAP)
+        self.assertEqual(read_object(record_path(self.state, "tq"))["state"], "uncertain")
+        self.messenger.create_and_send_card.assert_called_once()
 
 
 class BoardPinsTheCardTest(Base):

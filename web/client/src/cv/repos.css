@@ -1,0 +1,52 @@
+/* 设置页「仓库 / 常用路径」行样式：全量 @layer ui / @layer phone 与 --ui-* 令牌 */
+@layer ui {
+  .cv .rp-row{display:grid;grid-template-columns:minmax(0,1fr) auto;column-gap:16px;row-gap:6px;align-items:start;padding:12px 16px;border-top:1px solid var(--ui-line);min-width:0}
+  .cv .rp-row:first-child{border-top:0}
+  .cv .rp-main{min-width:0;display:flex;flex-direction:column;gap:4px}
+  .cv .rp-hd{display:flex;align-items:center;gap:8px;min-width:0;flex-wrap:wrap}
+  .cv .rp-name{font-size:14px;color:var(--ui-ink);overflow-wrap:anywhere}
+  .cv .rp-row.dim .rp-name{color:var(--ui-ink-2)}
+  .cv .rp-note{font-size:13px;line-height:1.5;color:var(--ui-ink-2);overflow-wrap:anywhere}
+  .cv .rp-meta{font-size:12px;line-height:1.5;color:var(--ui-ink-3);overflow-wrap:anywhere;word-break:break-word}
+  .cv .rp-act{display:flex;align-items:center;gap:12px;padding-top:2px}
+  /* 行内编辑、确认、回执占满整行 */
+  .cv .rp-edit,.cv .rp-row>.st-ask,.cv .rp-row>.st-rc{grid-column:1/-1}
+  .cv .rp-edit{display:flex;flex-wrap:wrap;align-items:center;gap:10px;min-width:0}
+  .cv .rp-f{display:flex;align-items:center;gap:8px;min-width:0}
+  .cv .rp-f:first-child{flex:1 1 280px}
+  .cv .rp-f .st-in-t{min-width:0}
+  .cv .rp-edit .st-sel{width:auto;min-width:112px}
+  /* 添加仓库 */
+  .cv .rp-add{display:flex;flex-direction:column;gap:8px;padding:10px 16px;align-items:flex-start}
+  .cv .rp-addrow{display:flex;gap:10px;width:100%;min-width:0}
+  .cv .rp-addrow .st-in-t{min-width:0}
+  .cv .rp-addrow .btn{flex:none;height:32px}
+  /* 设备页（v46） */
+  .cv .dv-alias{font-size:12px}
+  .cv .dv-access{flex-wrap:nowrap;gap:0}
+  .cv .dv-access .st-opt.sm{border-radius:0;margin-left:-1px}
+  .cv .dv-access .st-opt.sm:first-child{border-radius:var(--ui-r-ctl) 0 0 var(--ui-r-ctl);margin-left:0}
+  .cv .dv-access .st-opt.sm:last-child{border-radius:0 var(--ui-r-ctl) var(--ui-r-ctl) 0}
+  .cv .dv-bad{color:var(--ui-err-ink)}
+  .cv .dv-fl .dv-access{justify-self:start}
+}
+
+@layer phone {
+  @media (max-width:767px){
+    .cv .rp-row{grid-template-columns:minmax(0,1fr);padding:12px}
+    .cv .rp-act{gap:8px;padding-top:4px}
+    .cv .rp-act .st-link{min-height:40px;min-width:56px;justify-content:center;padding:0 10px;font-size:14px}
+    /* 竖排时去掉上面那条 flex-wrap：竖排一允许换列，这一列就按最宽那一项的整行宽度排，顶出卡片 */
+    .cv .rp-edit{flex-direction:column;flex-wrap:nowrap;align-items:stretch}
+    .cv .rp-f{flex-wrap:wrap}
+    .cv .rp-f:first-child{flex:none}
+    .cv .rp-f .st-in-t{flex:1 1 0;width:100%}
+    .cv .rp-edit .st-sel{flex:1 1 0;width:100%;min-width:0}
+    .cv .rp-edit .btn{height:40px}
+    .cv .rp-add{padding:10px 12px}
+    .cv .rp-addrow{flex-direction:column}
+    .cv .rp-addrow .btn{height:40px;width:100%}
+    .cv .rp-addrow .st-in-t,.cv .rp-add .st-in-t{min-height:40px}
+    .cv .dv-access .st-opt.sm{min-height:36px}
+  }
+}

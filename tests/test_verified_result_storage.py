@@ -21,7 +21,6 @@ import sys
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
-from support import requires_extension
 from covey.core.jobs import job_key, job_path, read_job_record, upsert_job_record
 from covey.core.result import ExecutionOutcome, MAX_REPLY_BYTES, VerifiedRootReply
 from covey.core.saved_results import (
@@ -68,9 +67,8 @@ def confirmed_outcome(**changes):
 
 
 class VerifiedReplyAcceptance(unittest.TestCase):
-    @requires_extension()
     def test_supported_backends_roundtrip_json_without_losing_identity(self):
-        for backend in ("maso", "claude", "codex", "dsh"):
+        for backend in ("claude", "codex", "dsh"):
             with self.subTest(backend=backend):
                 reply = reply_value(backend=backend)
                 restored = VerifiedRootReply.from_dict(json.loads(json.dumps(reply.to_dict())))
@@ -179,11 +177,10 @@ class VerifiedReplyAcceptance(unittest.TestCase):
         self.assertEqual(reply.sha256, expected)
         self.assertEqual(reply.fingerprint, hashlib.sha256(raw).hexdigest())
 
-    @requires_extension()
     def test_fingerprint_binds_every_reply_identity_field_and_order(self):
         original = reply_value()
         changes = (
-            {"backend": "maso"}, {"run_id": OTHER_RUN_ID}, {"session_id": "other-session"},
+            {"backend": "codex"}, {"run_id": OTHER_RUN_ID}, {"session_id": "other-session"},
             {"generation": 2},
             {"boundary": tuple(reversed(original.boundary))},
             {"message_ids": tuple(reversed(original.message_ids))}, {"text": original.text + "!"},
@@ -373,9 +370,8 @@ class SavedResultAcceptance(unittest.TestCase):
         self.assertIsNone(self.job.verified_reply)
         self.assertEqual(list((self.state / "verified-results").glob("*.json")), [])
 
-    @requires_extension()
     def test_observation_rejects_cross_backend_and_cross_run(self):
-        for reply in (reply_value(backend="maso"), reply_value(run_id=OTHER_RUN_ID)):
+        for reply in (reply_value(backend="codex"), reply_value(run_id=OTHER_RUN_ID)):
             with self.subTest(reply=reply), self.assertRaises(ValueError):
                 observe_verified_reply(self.ctx, self.job, self.backend, reply)
         self.assertIsNone(self.job.verified_reply)
@@ -635,13 +631,13 @@ class SavedResultAcceptance(unittest.TestCase):
                 self.assert_authorization_denied(reply, job=changed)
         changed_ctx = SimpleNamespace(**{**vars(self.ctx), "workdir": self.root / "other-workspace"})
         self.assert_authorization_denied(reply, ctx=changed_ctx)
-        self.assert_authorization_denied(reply, backend="maso")
+        self.assert_authorization_denied(reply, backend="codex")
         self.assertEqual(self.saved()["state"], "candidate")
 
     def test_saved_scope_tampering_prevents_authorization(self):
         reply = self.stage()
         original = self.saved()
-        mutations = {"backend": "maso", "run_id": OTHER_RUN_ID, "job_key": "other-message", "job_id": 8,
+        mutations = {"backend": "codex", "run_id": OTHER_RUN_ID, "job_key": "other-message", "job_id": 8,
                      "chat_id": "other-chat", "topic_id": "other-topic", "workdir": str(self.root / "other")}
         for field, value in mutations.items():
             with self.subTest(field=field):
@@ -704,7 +700,7 @@ class SavedResultAcceptance(unittest.TestCase):
             with self.subTest(ctx=ctx), self.assertRaises(ValueError):
                 self.load(record, ctx=ctx)
         with self.assertRaises(ValueError):
-            self.load(record, backend="maso")
+            self.load(record, backend="codex")
         with self.assertRaises(ValueError):
             self.load(record, chat_id="other-chat")
 
@@ -717,7 +713,7 @@ class SavedResultAcceptance(unittest.TestCase):
     def test_load_saved_scope_rejects_each_identity_mutation(self):
         _, _, record = self.grant()
         original = self.saved()
-        mutations = {"backend": "maso", "run_id": OTHER_RUN_ID, "job_key": "other-message", "job_id": 8,
+        mutations = {"backend": "codex", "run_id": OTHER_RUN_ID, "job_key": "other-message", "job_id": 8,
                      "chat_id": "other-chat", "topic_id": "other-topic", "workdir": str(self.root / "other")}
         for field, value in mutations.items():
             with self.subTest(field=field):
@@ -743,7 +739,7 @@ class SavedResultAcceptance(unittest.TestCase):
     def test_load_rejects_saved_reply_field_or_body_tampering(self):
         _, _, record = self.grant()
         original = self.saved()
-        changes = {"backend": "maso", "run_id": OTHER_RUN_ID, "session_id": "other-session", "generation": 2,
+        changes = {"backend": "codex", "run_id": OTHER_RUN_ID, "session_id": "other-session", "generation": 2,
                    "boundary": ["other-user"], "message_ids": ["other-final"], "text": "Changed body"}
         for field, value in changes.items():
             with self.subTest(field=field):

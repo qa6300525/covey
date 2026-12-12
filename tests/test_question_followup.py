@@ -17,7 +17,7 @@ from unittest import mock
 from support.cards import text_of
 from support.world import TopicFixture, acknowledging_lanes, wait_for
 
-from covey.app.questions import recover_question_delivery
+from covey.app.questions.questions import recover_question_delivery
 from covey.app.card_lanes import CardLanes
 from covey.cards.held_note import ANSWER_REQUIRED, note_card
 from covey.app.answers import SKIPPED, TITLE_CHARS, UNANSWERED_NOTE
@@ -31,7 +31,7 @@ class HeldNoteCardLookTest(unittest.TestCase):
 
     def test_a_held_note_names_the_questions_it_waits_for_and_offers_feedback_first(self):
         # T182: the note did not say it waited for #1106's two questions; the owner sent it again 18 min later.
-        from covey.app.held_notes import waiting_for
+        from covey.app.questions.held_notes import waiting_for
         from covey.cards.held_note import FEEDBACK_LABEL
         asked = time.mktime(time.localtime()[:3] + (20, 24, 0, 0, 0, -1))
         pending = [{"job_id": 1106, "created_at": asked, "questions": [{}, {}]},
@@ -41,7 +41,7 @@ class HeldNoteCardLookTest(unittest.TestCase):
                 "waiting": waiting_for(pending)}
         card = note_card(note)
         self.assertEqual(card["body"]["elements"][0]["content"],
-                         "📝 **这条消息还没发给模型**：20:24 的 3 道题、20:24 的提问还没答，提交回答时会一起带上")  # No task numbers (T666).
+                         "**这条消息还没发给模型**：20:24 的 3 道题、20:24 的提问还没答，提交回答时会一起带上")  # No task numbers (T666).
         # What its buttons do: one grey line under them that opens on it, not a line between the note and the buttons.
         from covey.cards.held_note import ANSWER_GIST, ANSWER_REQUIRED
         help_line = card["body"]["elements"][-1]
@@ -129,7 +129,7 @@ class AnswerFollowUpTest(AnswerFollowUpFixture, unittest.TestCase):
         try:
             saved = self.record()
             self.assertEqual((saved["status"], saved["answers"]["q"]["answers"]), ("submitting", ["全部"]))
-            self.assertEqual(self.painted, ["submitting"])  # The card said so before the click returned.
+            self.assertEqual(self.painted, [])  # No synchronous submitting repaint before ack.
             self.click("again")  # Handled while the continuation is still being queued.
             self.wait(lambda: any("正在创建后续任务" in text for text in self.said()))
         finally:
@@ -138,14 +138,15 @@ class AnswerFollowUpTest(AnswerFollowUpFixture, unittest.TestCase):
         self.assertEqual((self.record()["continuation_job_id"], self.record()["delivery_state"]), (91, "queued"))
         self.assertEqual(self.app.questions.enqueue_continuation.call_count, 1)
         self.assertEqual(seen, ["submitting"])
-        self.wait(lambda: self.painted[-1] == "answered")
+        self.wait(lambda: not self.lanes.lanes)
+        self.assertEqual(self.painted[-1], "answered")
         self.wait(lambda: any(line.startswith("card follow-up kind=bridge_question") for line in self.lane_logs))
 
     def test_a_continuation_that_cannot_be_queued_is_unconfirmed_and_told(self):
         self.app.questions.enqueue_continuation = mock.Mock(return_value=None)
         self.click("first")
         self.wait(lambda: self.record()["status"] == "uncertain")
-        self.wait(lambda: any(text.startswith("提交回答未完成：回答已保存，但后续任务未能入队") for text in self.said()))
+        self.wait(lambda: any(text.startswith("提交回答没办成：回答已保存，但后续任务未能入队") for text in self.said()))
         self.click("again")
         self.wait(lambda: any("送达状态未确认" in text for text in self.said()))
         self.assertEqual(self.app.questions.enqueue_continuation.call_count, 1)
@@ -323,7 +324,7 @@ class RestartDuringFollowUpTest(HeldNoteFixture, unittest.TestCase):
         self.assertEqual((self.record()["status"], self.painted), ("uncertain", ["uncertain"]))
         shown = json.dumps(question_element(self.record()), ensure_ascii=False)
         self.assertIn("送达未确认，请先核查，不会自动重复发送", shown)
-        self.assertIn("核查已保存回答并继续", shown)
+        self.assertIn("检查并继续", shown)
         card = self.app.cards.repaint_browse_card.call_args.args[4]  # The note it took says so too.
         self.assertIn("送达状态见问题卡片", text_of(card))
         self.assertNotIn("撤回", json.dumps(card, ensure_ascii=False))
@@ -342,7 +343,7 @@ class RestartDuringFollowUpTest(HeldNoteFixture, unittest.TestCase):
 
 
 class ResumeSavedAnswerTest(HeldNoteFixture, unittest.TestCase):
-    """核查已保存回答并继续 on an answer whose continuation is unconfirmed."""
+    """检查并继续 on an answer whose continuation is unconfirmed."""
 
     def resume(self):
         action = {"kind": "bridge_question_resume", "topic_id": self.ctx_topic.topic_id, "token": self.token}
@@ -559,3 +560,178 @@ class HeldNoteTest(TopicFixture, unittest.TestCase):
         release.set()
         wait_for(self, lambda: self.notes()["m1"].get("job_id") == 95)
         self.assertEqual(self.app.questions.enqueue_continuation.call_count, 1)
+
+
+class FeishuQuestionDeferredPaintTest(AnswerFollowUpFixture, unittest.TestCase):
+    """Feishu question clicks defer card repaints past ack and collapse submitting -> answered into one paint."""
+
+    def test_feishu_answer_click_defers_paint_and_merges_submitting_into_single_answered_paint(self):
+        paint_gate = threading.Event()
+        self.addCleanup(paint_gate.set)
+        painted = []
+
+        def slow_paint(ctx, record):
+            paint_gate.wait(5)
+            painted.append(record["status"])
+
+        self.app.questions.paint_question_state = slow_paint
+        self.app.questions.enqueue_continuation = mock.Mock(return_value=SimpleNamespace(job_id=97))
+        lanes, acknowledged = acknowledging_lanes(self, self.app.handle_card_action_event)
+        started = time.monotonic()
+        lanes.submit({
+            "operator_id": "ou_user", "chat_id": "oc_chat", "event_id": "feishu-ans-1", "message_id": "om_qcard",
+            "action_value": {"kind": "bridge_question", "topic_id": self.ctx_topic.topic_id, "token": self.token},
+            "form_value": {"answer_0": "全部"},
+        }, self.ctx_topic)
+        wait_for(self, lambda: acknowledged == ["feishu-ans-1"])
+        ack_elapsed = time.monotonic() - started
+        self.assertLess(ack_elapsed, 1.0)
+        self.assertEqual(painted, [])
+        self.assertIn(self.record()["status"], {"submitting", "answered"})
+        paint_gate.set()
+        wait_for(self, lambda: self.record()["status"] == "answered" and not lanes.lanes)
+        self.assertEqual(painted, ["answered"])
+        self.assertEqual(self.app.questions.enqueue_continuation.call_count, 1)
+
+    def test_feishu_live_answer_click_defers_paint_and_paints_once_answered(self):
+        paint_gate = threading.Event()
+        self.addCleanup(paint_gate.set)
+        painted = []
+
+        def slow_paint(ctx, record):
+            paint_gate.wait(5)
+            painted.append(record["status"])
+
+        control = SimpleNamespace(answer=mock.Mock(), steer=mock.Mock(), user_requests={"r"},
+                                  control_lock=threading.RLock())
+        checkpoint = self.root / "live-cp.json"
+        checkpoint.write_text("{}")
+        live = mock.MagicMock(job_id=self.record()["job_id"], topic_id=self.ctx_topic.topic_id, chat_id="oc_chat",
+                              backend_control=control, cancel_event=threading.Event(), checkpoint_path=str(checkpoint),
+                              device="")
+        self.app.runtime.jobs.live_job = mock.Mock(return_value=live)
+        self.app.questions.paint_question_state = slow_paint
+        lanes, acknowledged = acknowledging_lanes(self, self.app.handle_card_action_event)
+        lanes.submit({
+            "operator_id": "ou_user", "chat_id": "oc_chat", "event_id": "feishu-live-1", "message_id": "om_qcard",
+            "action_value": {"kind": "bridge_question", "topic_id": self.ctx_topic.topic_id, "token": self.token},
+            "form_value": {"answer_0": "全部"},
+        }, self.ctx_topic)
+        wait_for(self, lambda: acknowledged == ["feishu-live-1"])
+        control.answer.assert_called_once()
+        self.assertEqual(self.record()["status"], "answered")
+        self.assertEqual(painted, [])
+        paint_gate.set()
+        wait_for(self, lambda: painted == ["answered"] and not lanes.lanes)
+
+    def test_concurrent_repeat_clicks_stay_idempotent_and_do_not_block_ack(self):
+        queuing, release_enqueue = threading.Event(), threading.Event()
+        paint_gate = threading.Event()
+        self.addCleanup(release_enqueue.set)
+        self.addCleanup(paint_gate.set)
+        painted = []
+
+        def slow_paint(ctx, record):
+            paint_gate.wait(5)
+            painted.append(record["status"])
+
+        def slow_enqueue(*args, **kwargs):
+            queuing.set()
+            release_enqueue.wait(5)
+            return SimpleNamespace(job_id=98)
+
+        self.app.questions.paint_question_state = slow_paint
+        self.app.questions.enqueue_continuation = mock.Mock(side_effect=slow_enqueue)
+        lanes, acknowledged = acknowledging_lanes(self, self.app.handle_card_action_event)
+
+        def press(ev):
+            lanes.submit({
+                "operator_id": "ou_user", "chat_id": "oc_chat", "event_id": ev, "message_id": "om_qcard",
+                "action_value": {"kind": "bridge_question", "topic_id": self.ctx_topic.topic_id, "token": self.token},
+                "form_value": {"answer_0": "全部"},
+            }, self.ctx_topic)
+
+        press("ev-c1")
+        self.assertTrue(queuing.wait(5))
+        wait_for(self, lambda: "ev-c1" in acknowledged)
+        # Concurrent repeat clicks must ack immediately without waiting on blocked card repaints or enqueue.
+        threads = [threading.Thread(target=press, args=(f"ev-c{n}",)) for n in (2, 3)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(5)
+        wait_for(self, lambda: set(acknowledged) == {"ev-c1", "ev-c2", "ev-c3"})
+        self.assertEqual(painted, [])
+        release_enqueue.set()
+        paint_gate.set()
+        wait_for(self, lambda: self.record()["status"] == "answered" and not lanes.lanes)
+        self.assertEqual(self.app.questions.enqueue_continuation.call_count, 1)
+        self.assertEqual(painted, ["answered"])
+
+        # After settling, consecutive repeat clicks must also ack without waiting on an in-flight repaint lock.
+        paint_gate.clear()
+        press("ev-after-1")
+        press("ev-after-2")
+        wait_for(self, lambda: {"ev-after-1", "ev-after-2"}.issubset(set(acknowledged)))
+        self.assertEqual(painted, ["answered"])
+        paint_gate.set()
+        wait_for(self, lambda: len(painted) == 3 and not lanes.lanes)
+        self.assertEqual(self.app.questions.enqueue_continuation.call_count, 1)
+
+    def test_set_aside_restore_and_turn_page_defer_paint_after_ack(self):
+        from covey.cards.question_cards import FORM_PAGE, RESTORE_KIND, SET_ASIDE, SET_ASIDE_KIND
+
+        # Multi-page question form (6 questions -> 2 pages) so turn_page moves to page 1.
+        record = self.record()
+        record["questions"] = [
+            {"id": f"q{i}", "question": f"问题 {i}？", "header": f"题{i}", "options": []}
+            for i in range(6)
+        ]
+        self.path.write_text(json.dumps(record, ensure_ascii=False))
+
+        paint_gate = threading.Event()
+        self.addCleanup(paint_gate.set)
+        painted = []
+
+        def gated_paint(ctx, rec):
+            paint_gate.wait(5)
+            painted.append((rec["status"], rec.get(FORM_PAGE, 0)))
+
+        self.app.questions.paint_question_state = gated_paint
+        lanes, acknowledged = acknowledging_lanes(self, self.app.handle_card_action_event)
+
+        # 1. turn_page
+        lanes.submit({
+            "operator_id": "ou_user", "chat_id": "oc_chat", "event_id": "ev-page", "message_id": "om_qcard",
+            "action_value": {"kind": "bridge_question", "topic_id": self.ctx_topic.topic_id, "token": self.token, "page": 1},
+            "form_value": {"answer_0": "第一页答案"},
+        }, self.ctx_topic)
+        wait_for(self, lambda: "ev-page" in acknowledged)
+        self.assertEqual(self.record().get(FORM_PAGE), 1)
+        self.assertEqual(painted, [])
+        paint_gate.set()
+        wait_for(self, lambda: painted == [("pending", 1)] and not lanes.lanes)
+
+        # 2. set_aside
+        paint_gate.clear()
+        lanes.submit({
+            "operator_id": "ou_user", "chat_id": "oc_chat", "event_id": "ev-aside", "message_id": "om_qcard",
+            "action_value": {"kind": SET_ASIDE_KIND, "topic_id": self.ctx_topic.topic_id, "token": self.token},
+        }, self.ctx_topic)
+        wait_for(self, lambda: "ev-aside" in acknowledged)
+        self.assertEqual(self.record()["status"], SET_ASIDE)
+        self.assertEqual(len(painted), 1)
+        paint_gate.set()
+        wait_for(self, lambda: len(painted) == 2 and painted[-1][0] == SET_ASIDE and not lanes.lanes)
+
+        # 3. restore
+        paint_gate.clear()
+        lanes.submit({
+            "operator_id": "ou_user", "chat_id": "oc_chat", "event_id": "ev-restore", "message_id": "om_qcard",
+            "action_value": {"kind": RESTORE_KIND, "topic_id": self.ctx_topic.topic_id, "token": self.token},
+        }, self.ctx_topic)
+        wait_for(self, lambda: "ev-restore" in acknowledged)
+        self.assertEqual(self.record()["status"], "pending")
+        self.assertEqual(len(painted), 2)
+        paint_gate.set()
+        wait_for(self, lambda: len(painted) == 3 and painted[-1][0] == "pending" and not lanes.lanes)

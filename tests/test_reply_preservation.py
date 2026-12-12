@@ -14,7 +14,7 @@ from support import make_job
 from support.worker_seams import leave_out_side_work
 from support.fake_lark import MemoryTransport, install_card_transport
 
-from covey.app.questions import recover_question_delivery
+from covey.app.questions.questions import recover_question_delivery
 from covey.core.checkpoint import CHECKPOINT_RULES
 from covey.core.harness import RunResult
 from covey.cards.question_cards import question_element
@@ -23,10 +23,10 @@ from covey.core.longtask import TaskMonitor
 from covey.app.prompts import RESUME_REMINDERS, bridge_rules
 from covey.core.state import write_private_text
 from covey.core.history_storage import recent_history
-from covey.app.task_card import StreamingReply
-from covey.app.outbox import AUDIT_REFUSED_NOTE, REDELIVER_LABEL, retry_label
-from covey.app.recovery_cards import recovery_card
-from covey.app.redelivery import REDELIVERED_STATUS
+from covey.app.clicks.task_card import StreamingReply
+from covey.app.turns.outbox import AUDIT_REFUSED_NOTE, REDELIVER_LABEL, retry_label
+from covey.app.turns.recovery_cards import recovery_card
+from covey.app.turns.redelivery import REDELIVERED_STATUS
 from covey.core.checkpoint import QUESTION_ONLY_REPLY, checkpoint_reply_display
 from support import make_context
 from support.world import build_claude_app
@@ -61,7 +61,7 @@ class PublicBackend:
 
 
 class ReplyPreservationTest(unittest.TestCase):
-    def case(self, *, body=BODY, with_card=True, limit=20000, native=False, backend_name="maso", questions=None, question_store_error=False, **transport):
+    def case(self, *, body=BODY, with_card=True, limit=20000, native=False, backend_name="claude", questions=None, question_store_error=False, **transport):
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
         root = Path(stack.enter_context(tempfile.TemporaryDirectory()))
@@ -71,7 +71,7 @@ class ReplyPreservationTest(unittest.TestCase):
         app = build_claude_app(backend)
         app.harness.spec = dataclasses.replace(app.spec, name=backend_name)
         ctx = dataclasses.replace(make_context(root), topic_id="synthetic-topic", reply_to_message_id="om-root")
-        stack.enter_context(mock.patch("covey.app.worker.context_for_job", lambda _, job: ctx))
+        stack.enter_context(mock.patch("covey.app.turns.worker.context_for_job", lambda _, job: ctx))
         app.sessions.capture_session = lambda _: (0, None)
         app.sessions.record_session_from_worker = mock.Mock()
         app.runtime.log_sink = mock.Mock()
@@ -86,9 +86,9 @@ class ReplyPreservationTest(unittest.TestCase):
             if Path(path).parent.name == "questions" and tx.question_store_error:
                 raise OSError("synthetic question storage failure")
             return write_private_text(path, text)
-        stack.enter_context(mock.patch("covey.app.questions.write_private_text", side_effect=save_question))
-        stack.enter_context(mock.patch("covey.app.native_questions.write_private_text", side_effect=save_question))
-        stack.enter_context(mock.patch("covey.app.question_display.write_private_text", side_effect=save_question))
+        stack.enter_context(mock.patch("covey.app.questions.questions.write_private_text", side_effect=save_question))
+        stack.enter_context(mock.patch("covey.app.questions.native_questions.write_private_text", side_effect=save_question))
+        stack.enter_context(mock.patch("covey.app.questions.question_display.write_private_text", side_effect=save_question))
         leave_out_side_work(stack)
         job = BridgeReplyJob(job_id=8, user_text="请给出方案及待确认问题", chat_id="oc-unit", message_id="om-job",
             topic_id=ctx.topic_id, reply_to_message_id="om-root", timeout=0, model="saved-model", effort="high",
@@ -149,12 +149,24 @@ class ReplyPreservationTest(unittest.TestCase):
         self.assertEqual(c.record["status"], "failed")
         self.assertFalse(any(e[0].startswith("question_") for e in c.tx.events))
 
+    def test_a_result_redelivered_tells_the_top_level_once_it_went(self):
+        # W1-F step 6 (T891 B4): a first send that failed left the butler's top level without the turn's end; the
+        # redelivery that gets it to the topic relays it then (app/clicks/task_controls.py delivered_relay), with the reply sent.
+        c = self.case(limit=300, text_ok=False, file_ok=False)
+        with mock.patch.object(type(c.app.controls), "delivered_relay") as relayed:
+            self.assertNotIn(REDELIVERED_STATUS, c.app.controls.retry_topic(c.ctx, "oc-unit", "retry-fails"))
+            relayed.assert_not_called()  # Not delivered: nothing said at the top level yet.
+            c.tx.file_ok = True
+            self.assertIn(REDELIVERED_STATUS, c.app.controls.retry_topic(c.ctx, "oc-unit", "retry-event"))
+        relayed.assert_called_once()
+        self.assertEqual(relayed.call_args.args[1:], (c.job.message_id, c.record["final_text"]))
+
     def test_failed_body_blocks_form_callback_restart_and_plain_answer(self):
         c = self.case(limit=300, text_ok=False, file_ok=False)
         self.assertFalse(c.record["delivery_ok"])
         self.assertEqual(c.record["status"], "failed")
         self.assertEqual(c.app.cards.finish_result_controls.call_args.args[-1], "failed")
-        self.assertIn("完整结果尚未成功发送", c.tx.cards["result-card"][0]["content"])
+        self.assertIn("完整结果还没发出去", c.tx.cards["result-card"][0]["content"])
         self.assertEqual(c.record["execution_status"], "waiting_user")
         self.assertFalse(any(e[0].startswith("question_") for e in c.tx.events))
         self.assertEqual(c.app.questions.pending_questions(c.ctx, "oc-unit"), [])
@@ -249,7 +261,9 @@ class ReplyPreservationTest(unittest.TestCase):
         self.assertEqual(c.backend.calls, 1)
 
     def test_invalid_checkpoint_question_does_not_replace_successful_body(self):
-        c = self.case(questions=["not-a-question-object"])
+        # A question a card cannot collect (a secret) is still refused: the body stays (W1-F step 7 drops it, and with none
+        # left nothing is asked).
+        c = self.case(questions=[{"id": "pw", "question": "密码是多少？", "isSecret": True}])
         self.assertEqual(c.record["status"], "failed")
         self.assertEqual(c.record["execution_status"], "waiting_user")
         self.assertTrue(c.record["delivery_ok"])
@@ -258,6 +272,19 @@ class ReplyPreservationTest(unittest.TestCase):
         self.assertIn(BODY, c.tx.cards["result-card"][0]["content"])
         self.assertIsNone(c.question)
         self.assertNotIn("调用失败", c.record["final_text"])
+
+    def test_a_checkpoint_question_written_loosely_is_still_asked(self):
+        # W1-F step 7 (T891 B5): a number id, a string question, a string option, ``title`` for a label and
+        # ``multi_select`` failed the registration (问题登记失败), and the topic held every later message for it.
+        c = self.case(questions=[{"id": 1, "question": "先做哪个？", "options": ["A", {"title": "B"}], "multi_select": True},
+                                 "还有别的要求吗？"])
+        self.assertTrue(c.record["question_delivery_ok"])
+        self.assertNotIn("checkpoint_question_error", {k for k, v in c.record.items() if v})
+        self.assertEqual([(q["id"], q["question"]) for q in c.question["questions"]],
+                         [("1", "先做哪个？"), ("q2", "还有别的要求吗？")])
+        self.assertEqual([o["label"] for o in c.question["questions"][0]["options"]], ["A", "B"])
+        self.assertIs(c.question["questions"][0]["multiple"], True)
+        self.assertFalse(c.app.questions.undelivered_checkpoint_jobs(c.ctx, "oc-unit"))
 
     def test_a_checkpoint_question_marked_multiple_gets_a_multi_select(self):
         # T290 2026-11-03: "可以多选" in the question text alone gave a single select.
@@ -331,7 +358,7 @@ class ReplyPreservationTest(unittest.TestCase):
         c = self.case(body=original, with_card=False, text_ok=False, file_ok=False)
         c.tx.text_ok = True
         c.tx.question_ok = False
-        self.assertIn("问题控件仍未能发送", c.app.controls.retry_topic(c.ctx, "oc-unit", "retry-full-original"))
+        self.assertIn("问题卡仍未能发送", c.app.controls.retry_topic(c.ctx, "oc-unit", "retry-full-original"))
         self.assertTrue(any(e[0] == "body_text" and e[1] == original and e[2] for e in c.tx.events))
         self.assertEqual(find_job_record(c.ctx.state_dir, c.job.message_id)["final_text"], original)
         self.assertEqual(c.backend.calls, 1)
@@ -369,12 +396,40 @@ class ReplyPreservationTest(unittest.TestCase):
         self.assertEqual(c.backend.calls, 1)
 
     def test_retry_registration_failure_restores_original_question(self):
+        # A registration whose first try was not the turn's (a restart cut it short): a redelivery that fails it is the
+        # first failure, so the original reply is put back with the question in it and the topic still waits.
         original = BODY + "\n\n" + QUESTION
         c = self.case(body=original, with_card=False, question_store_error=True, text_ok=False, file_ok=False)
+        upsert_job_record(c.ctx.state_dir, c.job.message_id, checkpoint_question_tries=0)
         c.tx.text_ok = True
         self.assertIn("问题仍未能登记", c.app.controls.retry_topic(c.ctx, "oc-unit", "retry-registration-fails"))
         self.assertTrue(any(e[0] == "body_text" and e[1] == original and e[2] for e in c.tx.events))
-        self.assertEqual(find_job_record(c.ctx.state_dir, c.job.message_id)["final_text"], original)
+        current = find_job_record(c.ctx.state_dir, c.job.message_id)
+        self.assertEqual((current["final_text"], current["checkpoint_question_tries"]), (original, 1))
+        self.assertTrue(c.app.questions.undelivered_checkpoint_jobs(c.ctx, "oc-unit"))
+        self.assertEqual(c.backend.calls, 1)
+
+    def test_a_second_registration_failure_stops_the_wait_and_asks_in_words(self):
+        # W1-F step 7 (T891 B5): the turn's registration failed, its redelivery's failed again: trying once more would
+        # fail the same way while every message of the topic waited. The wait ends (checkpoint_question_stopped), the
+        # question goes to the topic as words, and the topic's next message is a turn of its own.
+        from covey.app.turns.redelivery import QUESTION_STOPPED_REPLY
+        from covey.core.checkpoint import read_checkpoint
+        from covey.core.recovery import WAIT_CANCELLED, classify
+        original = BODY + "\n\n" + QUESTION
+        c = self.case(body=original, with_card=False, question_store_error=True, text_ok=False, file_ok=False)
+        self.assertEqual(c.record["checkpoint_question_tries"], 1)  # The turn's try.
+        self.assertTrue(c.app.questions.undelivered_checkpoint_jobs(c.ctx, "oc-unit"))
+        c.tx.text_ok = True
+        before = len(c.tx.events)
+        self.assertEqual(QUESTION_STOPPED_REPLY, c.app.controls.retry_topic(c.ctx, "oc-unit", "retry-registration-fails"))
+        said = [e[1] for e in c.tx.events[before:] if e[0] == "body_text" and e[2]]
+        self.assertTrue(any(text.startswith("问题卡登记不了，问题是：") and QUESTION in text for text in said), said)
+        current = find_job_record(c.ctx.state_dir, c.job.message_id)
+        self.assertEqual((current["checkpoint_question_stopped"], current["checkpoint_question_tries"]), (True, 2))
+        self.assertFalse(read_checkpoint(Path(c.job.checkpoint_path)).get("requires_user"))  # release_user_wait.
+        self.assertFalse(c.app.questions.undelivered_checkpoint_jobs(c.ctx, "oc-unit"))  # The topic takes messages.
+        self.assertEqual(classify(current, saved=False).kind, WAIT_CANCELLED)
         self.assertEqual(c.backend.calls, 1)
 
     def test_restart_recovers_saved_registration_intent_without_question_record(self):
@@ -436,14 +491,15 @@ class ReplyPreservationTest(unittest.TestCase):
                 self.assertEqual(merge_job_record(current, change)["status"], status)
 
     def test_prompt_contract_preserves_plan_before_question(self):
-        self.assertIn("最终回复先交代已形成的方案", CHECKPOINT_RULES)
-        self.assertIn("不得声称已有方案或编造内容", CHECKPOINT_RULES)
+        self.assertIn("最终回复先交代完整结论或方案与依据", CHECKPOINT_RULES)
+        self.assertIn("不编造内容", CHECKPOINT_RULES)
         self.assertIn("写它不算修改工作区文件；用户要求不改文件时也照常写检查点", CHECKPOINT_RULES)
         rules = bridge_rules(backend_name="unit", workspace_name="unit", workdir=Path("."))
         self.assertNotIn("Keep replies concise and useful", rules)
-        self.assertIn("用户要的完整方案、证据和决策背景都写全", rules)
+        self.assertIn("完整证据、宽表、逐项清单和长日志写进本地报告", rules)
+        self.assertIn("正文只留影响判断的结论、依据和取舍", rules)
         self.assertIn(CHECKPOINT_RULES, rules)
-        self.assertIn("要确认之前，先把用户要的方案和决策背景写完整", RESUME_REMINDERS)
+        self.assertIn("要确认之前，先把方案和决策背景写全", RESUME_REMINDERS)
 
 
 if __name__ == "__main__":

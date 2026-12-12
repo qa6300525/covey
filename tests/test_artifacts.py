@@ -1,6 +1,7 @@
 """Products of a turn (app/artifacts.py): finding them, packing a directory, the Drive panel and sending."""
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
@@ -13,7 +14,7 @@ import zipfile
 from pathlib import Path
 from unittest import mock
 
-from support import requires_extension
+from covey.app import artifact_policy
 from covey.app.artifact_policy import artifact_key, drive_paths, resolve_artifact, zip_directory
 from covey.cards.artifact_panels import drive_artifact_panel
 from support.fake_lark import FakeCardKit
@@ -53,12 +54,48 @@ class ArtifactTest(TopicFixture, unittest.TestCase):
             with self.assertRaises(ValueError):
                 resolve_artifact(self.record, artifact_key(str(secret)))
 
+    def test_a_home_start_topic_resolves_against_its_home_and_may_publish_from_its_worktrees(self):
+        """workdir is the home for a ``home_start`` topic; a file in the topic's worktree is an artifact, a secret there is not."""
+        home = self.root / "home"
+        tree = self.root / "worktrees" / "T7-abcd1234" / "proj"
+        for folder in (home / "tasks", tree):
+            folder.mkdir(parents=True)
+        (home / "tasks" / "out.md").write_text("out")
+        (tree / "report.md").write_text("report")
+        (tree / ".env").write_text("secret")
+        record = {**self.record, "workdir": str(home)}
+        self.cp.write_text(json.dumps({"artifacts": ["tasks/out.md", str(tree / "report.md"), str(tree / ".env")]}))
+        self.assertEqual(resolve_artifact(record, artifact_key("tasks/out.md")), (home / "tasks" / "out.md").resolve())
+        self.assertEqual(resolve_artifact(record, artifact_key(str(tree / "report.md"))), (tree / "report.md").resolve())
+        with self.assertRaises(ValueError):
+            resolve_artifact(record, artifact_key(str(tree / ".env")))
+        self.assertEqual(drive_paths(record), ["tasks/out.md", str(tree / "report.md")])
+
     def test_a_diff_report_removed_by_maintenance_says_so(self):
         from covey.app.artifact_policy import DIFF_PRUNED
         diff = self.root / "job-diffs" / "artifact" / "diff.md"
         record = {**self.record, "diff_artifact_path": str(diff)}
         with self.assertRaisesRegex(ValueError, DIFF_PRUNED):
             resolve_artifact(record, artifact_key(str(diff)))
+
+    def test_a_kept_result_file_is_no_artifact_until_a_send_writes_it_over(self):
+        from covey.app.artifacts import write_result_file
+        from covey.core.jobs import job_path, read_job_record, upsert_job_record
+
+        state = self.ctx.state_dir
+        upsert_job_record(state, "artifact", status="done", checkpoint_path=str(self.cp), workdir=str(self.root))
+        path = write_result_file(state, "artifact", "短的结论")  # C7: kept, sent nowhere.
+        record = read_job_record(job_path(state, "artifact"))
+        self.assertEqual((record["result_file_path"], record["result_file_kept"]), (str(path), True))
+        self.assertEqual(drive_paths(record), [str(self.file)])  # No 产物 line for it on a card repainted later.
+        self.assertEqual(write_result_file(state, "artifact", "又一次"), path)
+        self.assertEqual(path.read_text(), "短的结论")
+        self.assertIsNone(write_result_file(state, "blank", "  \n"))
+        self.assertFalse((path.parent / "blank.md").exists())
+        self.assertEqual(write_result_file(state, "artifact", "要发的长文", replace=True), path)  # send_result_file's.
+        record = read_job_record(job_path(state, "artifact"))
+        self.assertEqual((path.read_text(), record["result_file_kept"]), ("要发的长文", False))
+        self.assertEqual(drive_paths(record), [str(self.file), str(path)])
 
     def test_upload_and_topic_delivery_are_deduplicated(self):
         with (
@@ -108,10 +145,11 @@ class ArtifactTest(TopicFixture, unittest.TestCase):
                 stuck.join(5)
         self.assertEqual(len(send.calls), 2)
 
-    def drive(self, *, fail=None, error=None, full=()):
+    def drive(self, *, fail=None, error=None, full=(), drop=None):
         """Fake lark-cli drive calls; records argv and the uploaded bytes and answers like the real CLI.
         ``fail``: the verb refused with ``error`` (the missing Drive scope by default); ``full``: folder tokens a
-        folder cannot be created in, refused as Feishu does (code 1062507, the JSON on stderr)."""
+        folder cannot be created in, refused as Feishu does (code 1062507, the JSON on stderr); ``drop``: verb ->
+        fields its successful answer leaves out (lark-cli omits ``url`` when its lookup of the tenant's link fails)."""
         calls, self.uploaded = [], {}
 
         def run(argv, **kwargs):
@@ -135,6 +173,7 @@ class ArtifactTest(TopicFixture, unittest.TestCase):
                 data = {"file_token": f"box{len(calls)}", "file_name": argv[argv.index("--name") + 1],
                         "url": f"https://drive/file/box{len(calls)}"}
                 self.uploaded[data["file_name"]] = (Path(kwargs["cwd"]) / argv[argv.index("--file") + 1]).read_bytes()
+            data = {k: v for k, v in data.items() if k not in (drop or {}).get(verb, ())}
             return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "data": data}), "")
         return calls, mock.patch("covey.feishu.drive.subprocess.run", side_effect=run)
 
@@ -182,6 +221,60 @@ class ArtifactTest(TopicFixture, unittest.TestCase):
         with patch:
             self.app.artifacts.upload_artifacts(self.ctx_topic, self.record)
         self.assertEqual([argv[argv.index("drive") + 1] for argv, _ in calls[5:]], ["+upload"])
+
+    def test_an_upload_answered_without_its_url_links_the_file_on_its_folders_host(self):
+        # lark-cli 1.0.100 leaves ``url`` out when it cannot look the tenant's link up; the file is up all the same
+        # (its file_token is there), and once that was a failed upload whose card read "上传失败：'url'".
+        calls, patch = self.drive(drop={"+upload": ("url",)})
+        with patch:
+            ledger = self.app.artifacts.upload_artifacts(self.ctx_topic, self.record)
+        self.assertEqual((ledger["status"], ledger["error"]), ("done", ""))
+        uploaded = ledger["files"][artifact_key(str(self.file))]
+        self.assertEqual((uploaded["token"], uploaded["url"]), ("box5", "https://drive/file/box5"))
+        self.assertIn("artifact upload answered without url: built", self.logs)
+        panel = drive_artifact_panel(drive_paths(self.record), self.record, self.ctx_topic.topic_id, ledger)
+        listing = [e["content"] for e in panel["elements"] if e["tag"] == "markdown"][0]
+        self.assertIn("[result.txt](https://drive/file/box5) · 1 KB", listing)
+        self.assertNotIn("没拿到", listing)
+
+    def test_without_any_link_to_build_on_the_file_still_counts_as_up(self):
+        # No answer carried a link: the task folder gets none, the file is listed as up, without a link, never failed.
+        calls, patch = self.drive(drop={"+create-folder": ("url",), "+upload": ("url",)})
+        with patch:
+            ledger = self.app.artifacts.upload_artifacts(self.ctx_topic, self.record)
+        self.assertEqual((ledger["status"], ledger["folder_url"]), ("done", ""))
+        self.assertEqual(ledger["files"][artifact_key(str(self.file))]["url"], "")
+        self.assertIn("artifact upload answered without url: none known", self.logs)
+        panel = drive_artifact_panel(drive_paths(self.record), self.record, self.ctx_topic.topic_id, ledger)
+        listing = [e["content"] for e in panel["elements"] if e["tag"] == "markdown"][0]
+        self.assertEqual(listing, "- result.txt · 1 KB · 已上传，没拿到文件链接")
+        self.assertFalse([e for e in panel["elements"] if e["tag"] == "button"])
+        # A file up without its own link, its task folder's link known: the name opens the folder.
+        ledger["folder_url"] = "https://drive/drive/folder/fld4"
+        panel = drive_artifact_panel(drive_paths(self.record), self.record, self.ctx_topic.topic_id, ledger)
+        listing = [e["content"] for e in panel["elements"] if e["tag"] == "markdown"][0]
+        self.assertEqual(listing, "- [result.txt](https://drive/drive/folder/fld4) · 1 KB · 已上传，没拿到文件链接")
+
+    def test_an_answer_missing_the_token_it_must_carry_fails_with_words_not_a_key(self):
+        from covey.feishu.drive import drive_link
+        for n, (drop, said) in enumerate([({"+upload": ("file_token",)}, "云空间接口没有返回文件标识，可重新上传"),
+                                          ({"+create-folder": ("folder_token",)}, "云空间接口没有返回文件夹标识，可重新上传")]):
+            self.logs.clear()
+            calls, patch = self.drive(drop=drop)
+            with patch:
+                ledger = self.app.artifacts.upload_artifacts(self.ctx_topic, {**self.record, "key": f"artifact-{n}"})
+            self.assertEqual((ledger["status"], ledger["error"]), ("failed", said))
+            [line] = [line for line in self.logs if line.startswith("drive call answered without")]
+            self.assertIn("op=+upload" if "+upload" in drop else "op=+create-folder", line)
+            panel = drive_artifact_panel(drive_paths(self.record), self.record, self.ctx_topic.topic_id, ledger)
+            self.assertIn("上传失败：" + said, [e["content"] for e in panel["elements"] if e["tag"] == "markdown"][-1])
+        # Any other missing key still reads as words on the card.
+        with mock.patch.object(self.app.artifacts, "in_day_folder", side_effect=KeyError("folder_token")):
+            ledger = self.app.artifacts.upload_artifacts(self.ctx_topic, self.record)
+        self.assertEqual(ledger["error"], "上传记录缺少 folder_token")
+        self.assertEqual(drive_link("file", "box1", "", None, "http://x/a", "https://t.example.com/drive/folder/f"),
+                         "https://t.example.com/file/box1")
+        self.assertEqual(drive_link("file", "box1", "", None), "")
 
     @staticmethod
     def folder_args(argv):
@@ -391,22 +484,27 @@ class ArtifactTest(TopicFixture, unittest.TestCase):
                                             artifact_key("~nosuchuser-s25/x"): "产物路径无法解析"})
         self.assertEqual(list(self.uploaded), ["result.txt"])
 
-    @requires_extension()
     def test_files_in_agent_worktrees_upload_like_ordinary_files(self):
-        maso, claude = self.root / "home" / ".maso" / "worktrees" / "w1", self.root / ".claude" / "worktrees" / "w2"
-        for name, text in [(maso / "report.md", "r"), (claude / "notes.md", "n"), (claude / "out" / "a.txt", "a"),
+        # An extension's agent directory (its manifest's AGENT_DIRS) is one more such place: .fakeagent here.
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(artifact_policy, "AGENT_DIRS", {".claude", ".fakeagent"}))
+        stack.enter_context(mock.patch.object(artifact_policy, "SENSITIVE_NAMES",
+                                              {*artifact_policy.SENSITIVE_NAMES, ".fakeagent"}))
+        agent, claude = self.root / "home" / ".fakeagent" / "worktrees" / "w1", self.root / ".claude" / "worktrees" / "w2"
+        for name, text in [(agent / "report.md", "r"), (claude / "notes.md", "n"), (claude / "out" / "a.txt", "a"),
                            (claude / "out" / ".env", "TOKEN=1"), (claude / "out" / ".claude" / "settings.json", "{}"),
                            (claude / ".env", "TOKEN=2"), (claude / ".git" / "config", "git"),
-                           (maso / ".ssh" / "id_rsa", "key"), (self.root / ".claude" / "settings.json", "{}"),
-                           (maso.parent / "index.json", "{}"), (self.root / "home" / ".ssh" / "id_rsa", "key")]:
+                           (agent / ".ssh" / "id_rsa", "key"), (self.root / ".claude" / "settings.json", "{}"),
+                           (agent.parent / "index.json", "{}"), (self.root / "home" / ".ssh" / "id_rsa", "key")]:
             name.parent.mkdir(parents=True, exist_ok=True)
             name.write_text(text)
         (claude / "link.md").symlink_to(self.root / ".claude" / "settings.json")
-        uploaded = [maso / "report.md", claude / "notes.md", claude / "out"]
+        uploaded = [agent / "report.md", claude / "notes.md", claude / "out"]
         # Still refused below the root, outside worktrees/<name>/, and wherever ../ or a link leads.
-        skipped = [claude / ".env", claude / ".git" / "config", maso / ".ssh" / "id_rsa",
-                   self.root / ".claude" / "settings.json", maso.parent / "index.json", maso,
-                   f"{claude}/../../settings.json", f"{maso}/../../../.ssh/id_rsa", claude / "link.md"]
+        skipped = [claude / ".env", claude / ".git" / "config", agent / ".ssh" / "id_rsa",
+                   self.root / ".claude" / "settings.json", agent.parent / "index.json", agent,
+                   f"{claude}/../../settings.json", f"{agent}/../../../.ssh/id_rsa", claude / "link.md"]
         self.cp.write_text(json.dumps({"artifacts": [str(p) for p in uploaded + skipped]}))
         calls, patch = self.drive()
         with patch:
@@ -470,6 +568,54 @@ class ArtifactTest(TopicFixture, unittest.TestCase):
             self.assertEqual([c.args[2] for c in update.call_args_list], ["click", "click-uploaded"])
             self.assertEqual(sent.called, refresh is not None)
 
+    def test_expired_230031_panel_update_does_not_double_send_or_contradict(self):
+        from covey.feishu.transport import CARD_EXPIRED, CardWriteError, Failure, set_failure
+
+        record = {**self.record, "job_id": 7, "card_id": "c_old", "card_message_id": "om_card_old", "card_sequence": 1}
+        expired_err = CardWriteError("expired card without Chinese code text", code=CARD_EXPIRED)
+
+        # 1. Post-upload refresh hitting structured CARD_EXPIRED must NOT send the contradictory “再点一次重新上传” reply,
+        # even when the exception message wording does not contain “（230031）”.
+        upload_ev = {"chat_id": "oc_chat", "event_id": "ev_up", "message_id": "om_card_old",
+                     "action_value": {"kind": "bridge_artifact_upload", "topic_id": self.ctx_topic.topic_id, "job_id": 7}}
+        with mock.patch.object(self.app.harness, "topic_records", return_value=[record]), \
+                mock.patch.object(self.app.artifacts, "upload_artifacts", return_value={"status": "done", "files": {}, "errors": {}}), \
+                mock.patch.object(self.app.artifacts, "in_background", side_effect=lambda target, *a: target(*a)), \
+                mock.patch.object(type(self.app.cards), "update_record_panel", side_effect=[None, expired_err]), \
+                mock.patch.object(self.app.messenger, "reply") as sent:
+            self.assertTrue(self.app.artifacts.artifact_action(self.ctx_topic, upload_ev))
+        sent.assert_not_called()
+
+        # Plain ValueError merely mentioning the Chinese text without structured CardWriteError code still falls back to reply.
+        plain_err = ValueError("卡片已超过 14 天无法更新（230031）")
+        with mock.patch.object(self.app.harness, "topic_records", return_value=[record]), \
+                mock.patch.object(self.app.artifacts, "upload_artifacts", return_value={"status": "done", "files": {}, "errors": {}}), \
+                mock.patch.object(self.app.artifacts, "in_background", side_effect=lambda target, *a: target(*a)), \
+                mock.patch.object(type(self.app.cards), "update_record_panel", side_effect=[None, plain_err]), \
+                mock.patch.object(self.app.messenger, "reply") as sent_plain:
+            self.assertTrue(self.app.artifacts.artifact_action(self.ctx_topic, upload_ev))
+        sent_plain.assert_called_once()
+
+        # 2. Initial upload update and page turn hitting real record_cards 230031 send only tell_not_updated (no extra reply).
+        page_ev = {"chat_id": "oc_chat", "event_id": "ev_pg", "message_id": "om_card_old",
+                   "action_value": {"kind": "bridge_artifact_page", "topic_id": self.ctx_topic.topic_id, "job_id": 7, "page": 1}}
+
+        def fail_230031(*args, **kwargs):
+            set_failure(Failure("api_rejected", code="230031", detail="expired"))
+            return None
+
+        for ev in (page_ev, upload_ev):
+            self.app.messenger._told = set()
+            with mock.patch.object(self.app.harness, "topic_records", return_value=[record]), \
+                    mock.patch.object(self.app.messenger, "write_card", side_effect=fail_230031), \
+                    mock.patch.object(self.app.messenger, "send_message", return_value=True) as told, \
+                    mock.patch.object(self.app.messenger, "reply") as extra_reply:
+                self.assertTrue(self.app.artifacts.artifact_action(self.ctx_topic, ev))
+            self.assertEqual(told.call_count, 1)
+            self.assertIn("卡片已超过 14 天无法更新（230031）", told.call_args.args[2])
+            self.assertNotIn("重新上传", told.call_args.args[2])
+            extra_reply.assert_not_called()
+
     def test_missing_drive_scope_is_reported_and_retryable(self):
         self.app.runtime.owner_open_id = "ou_owner"
         calls, patch = self.drive(fail="+create-folder")
@@ -494,3 +640,115 @@ class ArtifactTest(TopicFixture, unittest.TestCase):
             self.app.artifacts.send_artifact(self.ctx_topic, self.record, artifact_key(str(self.file)))
         self.assertEqual(upload.call_count, 1)
         self.assertEqual(send.calls[0].data["uuid"], send.calls[1].data["uuid"])
+
+    def test_a_saved_reply_sent_as_a_file_is_one_file_under_its_send_key_whatever_text_goes(self):
+        # A polished long answer goes as a file and its message is not confirmed; 检查并继续 sends the saved reply
+        # again under the same send key with the authorized text (app/turns/redelivery.py, rule 5). Its uuid named by
+        # the text would be a second file.
+        from types import SimpleNamespace
+        from covey.app.turns import saved_send
+
+        job = SimpleNamespace(message_id="om_a", job_id=1, topic_id=self.ctx_topic.topic_id, chat_id="oc_chat",
+                              reply_to_message_id="om_a")
+        outgoing = saved_send.Outgoing("p-verified-result-om_a-1-fp", file=True)
+        upload_ok = subprocess.CompletedProcess([], 0, '{"data":{"file_key":"file-test"}}', "")
+        with (
+            mock.patch("covey.feishu.drive.subprocess.run", return_value=upload_ok) as upload,
+            FakeCardKit(side_effect=[None, {"data": {}}]) as send,
+        ):
+            first = saved_send.send_saved(self.ctx_topic, job, "润色后的长答" * 50, outgoing, send=mock.Mock(),
+                                          artifacts=self.app.artifacts, log=lambda _: None)
+            again = saved_send.send_saved(self.ctx_topic, job, "保存的原文" * 50, outgoing, send=mock.Mock(),
+                                          artifacts=self.app.artifacts, log=lambda _: None)
+        self.assertEqual((first, again), ((False, ""), (True, "")))
+        self.assertEqual(upload.call_count, 1)  # The file the first send uploaded goes again.
+        self.assertEqual(send.calls[0].data, send.calls[1].data)  # Under the same uuid.
+
+    def test_send_artifact_repairs_synthetic_reply_targets_and_falls_back_to_root_or_chat(self):
+        from covey.core.topics import topic_file
+
+        upload_ok = subprocess.CompletedProcess([], 0, '{"data":{"file_key":"file-test"}}', "")
+        edited = {**self.record, "key": "art-edit", "reply_to_message_id": "edit-om_a-2000"}
+        with mock.patch("covey.feishu.drive.subprocess.run", return_value=upload_ok), FakeCardKit({"data": {}}) as send:
+            self.assertEqual(self.app.artifacts.send_artifact(self.ctx_topic, edited, artifact_key(str(self.file))), "")
+        self.assertEqual(send.last.path, "/open-apis/im/v1/messages/om_a/reply")
+
+        recalled = {**self.record, "key": "art-recall", "reply_to_message_id": "recall-om_gone"}
+        with mock.patch("covey.feishu.drive.subprocess.run", return_value=upload_ok), FakeCardKit({"data": {}}) as send:
+            self.assertEqual(self.app.artifacts.send_artifact(self.ctx_topic, recalled, artifact_key(str(self.file))), "")
+        self.assertEqual(send.last.path, "/open-apis/im/v1/messages/om_a/reply")
+
+        tpath = topic_file(self.ctx.state_dir, self.ctx_topic.topic_id)
+        data = json.loads(tpath.read_text())
+        data["root_id"] = "recall-om_gone"
+        tpath.write_text(json.dumps(data))
+        top_only = {**self.record, "key": "art-top", "reply_to_message_id": "recall-om_gone"}
+        with mock.patch("covey.feishu.drive.subprocess.run", return_value=upload_ok), FakeCardKit({"data": {}}) as send:
+            self.assertEqual(self.app.artifacts.send_artifact(self.ctx_topic, top_only, artifact_key(str(self.file))), "")
+        self.assertEqual(send.last.path, "/open-apis/im/v1/messages")
+        self.assertEqual(send.last.data["receive_id"], "oc_chat")
+
+    def test_installed_acp_plugin_agent_dir_is_protected_without_legacy_extension(self):
+        from covey.core import plugin_manifest, plugin_store
+
+        data_home = self.root / "acp-data-home"
+        paths = plugin_store.PluginPaths(data_home, self.ctx.state_dir)
+        vdir = paths.plugin_version_dir("demo-maso", "1.0.0")
+        vdir.mkdir(parents=True, exist_ok=True)
+        (vdir / "agent.py").write_text("print('ok')\n", encoding="utf-8")
+        mf = {
+            "manifest_version": 1,
+            "id": "demo-maso",
+            "name": "测试 ACP 代理",
+            "version": "1.0.0",
+            "description": "测试动态保护插件隐藏目录",
+            "publisher": "covey-test",
+            "homepage": "https://example.com/demo-maso",
+            "license": "MIT",
+            "official_protocol": True,
+            "risk_notice": "",
+            "engines": {"covey": ">=0.3.0", "plugin_protocol": 1},
+            "runtime": None,
+            "contributes": {
+                "acp_agent": {
+                    "id": "maso",
+                    "display": "TestAgent",
+                    "entry": "agent.py",
+                }
+            },
+            "permissions": {
+                "network_hosts": [],
+                "local_data": False,
+                "connections": [],
+                "write_confirmation": "none",
+                "risk_level": "low",
+                "summary": ["测试目录保护"],
+            },
+        }
+        (vdir / plugin_manifest.MANIFEST_FILENAME).write_text(json.dumps(mf, ensure_ascii=False), encoding="utf-8")
+        plugin_store.upsert_installed(
+            paths,
+            "demo-maso",
+            {
+                "id": "demo-maso",
+                "name": mf["name"],
+                "current_version": "1.0.0",
+                "enabled": True,
+                "source": "local",
+                "runtime_kind": "declarative",
+                "activation": "declarative",
+            },
+        )
+        secret_file = self.root / ".maso" / "instances.json"
+        wt_file = self.root / ".maso" / "worktrees" / "w1" / "report.md"
+        secret_file.parent.mkdir(parents=True, exist_ok=True)
+        wt_file.parent.mkdir(parents=True, exist_ok=True)
+        secret_file.write_text("{}", encoding="utf-8")
+        wt_file.write_text("ok", encoding="utf-8")
+
+        with mock.patch.dict(os.environ, {"COVEY_DATA_HOME": str(data_home)}):
+            self.assertTrue(artifact_policy.config_path(self.record, str(secret_file)))
+            self.assertFalse(artifact_policy.config_path(self.record, str(wt_file)))
+            policy = artifact_policy.device_policy()
+            self.assertIn(".maso", policy.names)
+            self.assertIn("~/.maso", policy.dirs)

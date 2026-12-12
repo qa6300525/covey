@@ -1,4 +1,4 @@
-"""网页工作台同步的快看与全量 (app/web_sync.py, app/web_collect.py, core/store.py; T673, 2026-11-23): what runs, asks or just ended reaches
+"""网页工作台同步的快看与全量 (app/web/web_sync.py, app/web/web_collect.py, core/store.py; T673, 2026-11-23): what runs, asks or just ended reaches
 the page within seconds whatever the full pass is doing. Live on 2026-11-23 the owner answered T646's question at 09:07:52 and the page
 still said 1 件事要你处理 minutes later: the one push thread built 25 quiet topics before the hot ones every step, a read stuck on the network
 disk (an open of T646's topic.json, of jobs/.journal under the index's lock) held it 60 s at a time, and each time it started over with
@@ -20,8 +20,8 @@ from unittest import mock
 
 from support.records import write_job, write_topic
 
-from covey.app import web_collect as app_collect, web_sync as app_web, web_turns
-from covey.app.web_collect import Collector
+from covey.app.web import web_collect as app_collect, web_sync as app_web, web_turns
+from covey.app.web.web_collect import Collector
 from covey.core import board_read, project_memory, store, web_sync
 from covey.core.history_storage import append_history
 from covey.core.state import read_object, write_json
@@ -171,7 +171,7 @@ class CacheTest(LanesCase):
         self.assertEqual(read.call_count, 300)
 
     def test_a_full_cache_drops_its_oldest_quarter_and_a_hit_is_kept(self):
-        from covey.app.web_collect import Shared
+        from covey.app.web.web_collect import Shared
         shared = Shared()
         for n in range(8):
             shared.keep(shared.extra, n, {"n": n}, 8)
@@ -378,7 +378,7 @@ class OwnerChatTest(LanesCase):
         from covey.app import access as app_access
         write_json(self.state / "owner-chat.json", {"owner": "ou_owner", "chat_id": CHAT})
         access = self.access()
-        with mock.patch.object(app_access, "read_object", wraps=app_access.read_object) as read:
+        with mock.patch.object(app_access, "read_json", wraps=app_access.read_json) as read:
             self.assertEqual({access.owner_chat() for _ in range(50)}, {CHAT})
             self.assertEqual(read.call_count, 1)
             write_json(self.state / "owner-chat.json", {"owner": "ou_owner", "chat_id": "oc_another0123"})

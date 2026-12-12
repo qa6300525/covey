@@ -312,6 +312,28 @@ for line in sys.stdin:
                 task_event("task_started", f"bg-{n}")
                 finish(f"Reply {n}")
             time.sleep(30)
+        elif scenario == "late-requests":
+            # Claude Code 2.1.331 (task #15262): right after the result a queued notification woke a background
+            # subagent, and the CLI asked for its SubagentStart hook once the Bridge had closed input; a permission
+            # and a root question then are no different.
+            finish()
+            sys.stdin.read()  # Until the Bridge closes input on the settled result.
+            emit({"type": "control_request", "request_id": "late-hook", "request": {
+                "subtype": "hook_callback", "callback_id": "covey_subagent_start",
+                "input": {"hook_event_name": "SubagentStart", "agent_type": "general-purpose"}}})
+            emit({"type": "control_request", "request_id": "late-tool", "request": {
+                "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "echo PRIVATE_INPUT"},
+                "agent_id": "late"}})
+            emit({"type": "control_request", "request_id": "late-question", "request": {
+                "subtype": "can_use_tool", "tool_name": "AskUserQuestion", "tool_use_id": "ask-call",
+                "input": question_input}})
+        elif scenario == "hook-input-lost":
+            # Mid-turn the CLI stops reading its input, then asks for a hook: the answer cannot be written.
+            os.close(0)
+            emit({"type": "control_request", "request_id": "hook-1", "request": {
+                "subtype": "hook_callback", "callback_id": "covey_subagent_start",
+                "input": {"hook_event_name": "SubagentStart", "agent_type": "general-purpose"}}})
+            time.sleep(30)  # The Bridge must end the turn on the failed write, not wait for a result.
         elif scenario == "max-tokens":
             finish(stop_reason="max_tokens")
         elif scenario == "image":

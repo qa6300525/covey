@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import re
 
+from covey.core import card_limits
 from covey.core.jobs import find_job_record, job_key, upsert_job_record
 from covey.core.locks import shared_file_lock
 from covey.core.result import ExecutionOutcome, VerifiedRootReply
@@ -83,7 +84,7 @@ def _index(state, key):
 def run_began(state, key):
     """A run of job ``key`` (its record's key) has begun saving its replies: the job's index is there (written with its
     first generation, observe_verified_reply), so a task runner began it. One that cannot be looked at counts as begun:
-    app/detached.py never starts the job's runner again then, as a second run of the job could only fail at this index
+    app/turns/detached.py never starts the job's runner again then, as a second run of the job could only fail at this index
     (its run id is another) and send that failure where the first run's reply goes."""
     try:
         return _index(state, key).exists()
@@ -123,6 +124,14 @@ def _generation(ctx, scope):
     if saved.get("run_id") != scope["run_id"] or type(generation) is not int or generation < 1:
         raise ValueError("保存回复的周期记录无效")
     return generation
+
+
+def current_generation(ctx, job, backend) -> int:
+    """The generation job's saved results are at now (1 before any), for a second run of the job to start at
+    (core/reply_state.py START_GENERATION)."""
+    scope = _scope(ctx, job, backend)
+    with _locked_results(ctx, scope["job_key"], create=True):
+        return _generation(ctx, scope)
 
 
 def observe_verified_reply(ctx, job, backend, reply):
@@ -406,7 +415,7 @@ def authorized_delivery(ctx, record, backend, chat_id):
         yield reply, outcome, current
 
 
-FILE_BYTES = 20000  # A saved reply or a question's words longer than this (UTF-8) goes out as a file.
+FILE_BYTES = card_limits.RESULT_FILE_BYTES  # A saved reply or a question's words longer than this (UTF-8) goes out as a file.
 
 
 def saved_delivery_kind(reply, outcome):
@@ -417,9 +426,6 @@ def saved_delivery_key(prefix, key, reply):
     return f"{prefix}-verified-result-{key}-{reply.fingerprint}"
 
 
-def display_saved_reply(reply, outcome, *, kept=False):
-    """The saved reply as it goes out: the line before it of a turn that did not complete (``kept``: the turn's native
-    session was kept, app/sessions.py keeps; the line then says the next message goes on in it, not in a new one), then
-    the reply. A redelivery passes the record's ``session_kept``, so it sends the words the first delivery did."""
-    notice = outcome.notice(kept=True) if kept else outcome.notice()
+def display_saved_reply(reply, outcome):
+    notice = outcome.notice()
     return notice + "\n\n" + reply.text if notice else reply.text

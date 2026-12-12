@@ -84,8 +84,8 @@ def timings_of(record) -> dict:
 def job_took(timings, snapshot=None, *, gate=None, fallback=None):
     """A run's 用时 as a card says it: ``run_seconds`` of ``timings`` and its process ``snapshot`` when ``gate``
     (called with them; None: always) lets it, else, or when that knows no start, ``fallback``. The answer card's
-    has no gate (app/answer_cards.py took); a task that asked has ``ended`` and its monitor's elapsed seconds
-    (app/recovery_cards.py asked_took)."""
+    has no gate (app/turns/answer_cards.py took); a task that asked has ``ended`` and its monitor's elapsed seconds
+    (app/turns/recovery_cards.py asked_took)."""
     if gate is None or gate(timings, snapshot):
         seconds = run_seconds(timings, snapshot)
         if seconds is not None:
@@ -102,7 +102,7 @@ def ended(timings, snapshot):
 
 def mark_first_output(job) -> bool:
     """``mark`` the backend's first output of ``job`` (any output marks it, the first time only); whether this was
-    it, for what is said once (app/worker.py's record line, app/interaction.py's record write)."""
+    it, for what is said once (app/turns/worker.py's record line, app/clicks/interaction.py's record write)."""
     first = 'first_output' not in job.timings
     mark(job, 'first_output')
     return first

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import logging
 import math
 import re
 import threading
@@ -25,12 +26,15 @@ import uuid
 from collections import namedtuple
 from pathlib import Path
 
-from covey.core import env as cenv, lanes
+from covey.core import env as cenv, file_cache, lanes
+from covey.core.process_env import env_flag
+from covey.core import limits
 from covey.core.locks import resource_lock
 from covey.core import state as cstate
 from covey.core.state import keyed_json_path, read_object, write_json
 
 ENV = "COVEY_PROJECTS"  # ``1``: on; anything else, unset too: off.
+logger = logging.getLogger(__name__)
 FOLDER = "projects"
 SCHEMA = 1
 
@@ -38,37 +42,53 @@ ACTIVE, PAUSED, DONE, CANCELLED = "active", "paused", "done", "cancelled"
 MERGED = "merged"  # state_reason of a project 整理专项 merged into another (cancelled; its topics are the other's now).
 DOWNGRADED = "downgraded"  # The record's state_reason of a project the owner turned back (its state is cancelled).
 # Rule 4: the only way a project's state moves. cancelled is final; done goes back to active only when the owner speaks
-# in the project again (app/project_loop.py reopen).
+# in the project again (app/project/project_loop.py reopen).
 PROJECT_TRANSITIONS = {ACTIVE: {PAUSED, DONE, CANCELLED}, PAUSED: {ACTIVE, DONE, CANCELLED}, DONE: {ACTIVE}, CANCELLED: set()}
 STATES = frozenset(PROJECT_TRANSITIONS)
 
 LEAD, MEMBER = "lead", "thread"  # topic.json project.role. A project topic is a ``member`` in the code; its role stays "thread" on disk, as an older release's task runner reads it.
+# topic.json of a lead the owner gave its own Harness, model and budget (换配置, or the butler's call naming them): the butler's
+# {harness, model, effort} as they were then (app/butler_harness.py current). The lead keeps its own while the butler's are
+# those; once they change it runs on the butler's again (app/project/lead_harness.py follow, T982).
+LEAD_OWN = "lead_own"
 ROLES = (LEAD, MEMBER)
 
-# The defaults for the guards of a later package (the lead's runs, the loop): not read here.
-DEFAULT_WAKES = 30  # Wake-ups in a row with no one stepping in.
+# The wake-up guard (app/project/project_loop.py hold): no fixed total cap for healthy progress. Only genuine
+# runaway loops, repeated failures, or repeated idle wake-ups with no external progress pause the project.
+IDLE_WAKES = 6
+IDLE_WAKES_HOUR = 12
+FAIL_WAKES = 6
+LOOP_WAKES = 12
+LOOP_WINDOW = 10 * 60
 # Projects active at the same time: a guard against a runaway, not a quota for the owner to manage. A new project at the
-# limit first folds the quietest one away (app/project_loop.py make_room); a folded or stopped one does not count.
+# limit first folds the quietest one away (app/project/project_loop.py make_room); a folded or stopped one does not count.
 MAX_ACTIVE = 50
+DONE_SHOWN = 14 * 86400  # A finished project stays in the butler's snapshot this long: the owner's words for it still reach its lead.
 
-NAME_CHARS = 60
+NAME_CHARS = limits.PROJECT_NAME_CHARS
 GOAL_CHARS = 2000
 ID_RE = re.compile(r"[0-9a-z]{6,32}")
 TOPIC_RE = re.compile(r"[0-9a-f]{16,128}")
 
 
-def enabled() -> bool:
-    """Whether COVEY_PROJECTS=1 (only ``1``; read on every call). The predicates below are all False without it."""
-    return str(cenv.get(ENV, "")).strip() == "1"
+def enabled(environ=None) -> bool:
+    """Whether 专项 is on: COVEY_PROJECTS unset or anything but 0/off/false/no (read on every call; ``environ`` as in
+    core/env.py ``get``). The predicates below are all False with it off."""
+    return env_flag(ENV, True, environ)
 
 
-MEMORY_ENV = "COVEY_PROJECT_MEMORY"  # ``1``: the project's memory and library reach its topics, the lead and the card's 资料库 (docs/butler.md).
+MEMORY_ENV = "COVEY_PROJECT_MEMORY"  # On unset (0/off: off): the project's memory and library reach its topics, the lead and the card's 资料库 (docs/butler.md).
 
 
 def memory_enabled() -> bool:
-    """Whether COVEY_PROJECTS=1 and COVEY_PROJECT_MEMORY=1 (read on every call). Off: the memory is still one place
+    """Whether 专项 (``enabled``) and COVEY_PROJECT_MEMORY are on (read on every call). Off: the memory is still one place
     (core/project_memory.py), but nothing is put into a topic's turn, no answer is noted and no library is kept."""
-    return enabled() and str(cenv.get(MEMORY_ENV, "")).strip() == "1"
+    return enabled() and env_flag(MEMORY_ENV, True)
+
+
+def thread_enabled() -> bool:
+    """负责人话题串随专项默认开启：负责人给成员派活和有用户参与的轮次进度卡都落在专项卡的话题串里。"""
+    return enabled()
 
 
 def valid_id(project_id) -> bool:
@@ -144,27 +164,40 @@ def _lock(path):
     return resource_lock("record", path)
 
 
-def read_record(state_dir, project_id) -> dict:
-    """The record of ``project_id``; {} when there is none or it cannot be read (or the id is not one)."""
+def read_record(state_dir, project_id, readonly=False) -> dict:
+    """The record of ``project_id``; {} when there is none or it cannot be read (or the id is not one). ``readonly``: the
+    cached record itself, not a copy, for a caller that changes nothing in it (a project.json is hundreds of KB, and the web
+    page, the cards and the patrol read them many times a second); the tests hand such a caller a view that refuses any change
+    (tests/support/readonly_records.py)."""
     if not valid_id(project_id):
         return {}
-    return read_object(record_path(state_dir, project_id))
+    return file_cache.read_object_cached(record_path(state_dir, project_id), copy_result=not readonly)
 
 
-def records(state_dir, chat_id=None) -> list:
-    """Every record (of ``chat_id`` alone, when given), the oldest first. One that cannot be read is left out."""
+def _records_iter(state_dir, chat_id=None, copy_result: bool = True) -> list:
+    """Every valid project record (of ``chat_id`` alone, when given), oldest first, backed by stat-validated caches."""
+    root = folder(state_dir)
     found = []
-    try:
-        paths = sorted(folder(state_dir).glob("*.json"))
-    except OSError:
-        return found
-    for path in paths:
-        if path.is_symlink() or not valid_id(path.stem):
+    for name, _, is_link, _ in file_cache.dir_entries(root, ".json", dots=False):
+        stem = name[:-5]
+        if is_link or not valid_id(stem):
             continue
-        record = read_object(path)
-        if record.get("id") == path.stem and (chat_id is None or record.get("chat_id") == chat_id):
+        record = file_cache.read_object_cached(root / name, copy_result=copy_result)
+        if record.get("id") == stem and (chat_id is None or record.get("chat_id") == chat_id):
             found.append(record)
     return sorted(found, key=lambda record: (record.get("created_at") or 0, record["id"]))
+
+
+def records(state_dir, chat_id=None, states=None, readonly=False) -> list:
+    """Every record (of ``chat_id`` alone, when given), the oldest first. One that cannot be read is left out. ``states``: only
+    those whose ``state`` is one of them (as written: one that names none is left out), and only they are copied, so a look
+    every few seconds at the few that are on does not copy the dozens done (12-09: 24 done, 1.4 MB, every 10 s).
+    ``readonly``: the cached records themselves, none copied, for a caller that changes nothing in them (``read_record``)."""
+    if readonly:
+        return [record for record in _records_iter(state_dir, chat_id, copy_result=False) if states is None or record.get("state") in states]
+    if states is None:
+        return _records_iter(state_dir, chat_id=chat_id, copy_result=True)
+    return [copy.deepcopy(record) for record in _records_iter(state_dir, chat_id, copy_result=False) if record.get("state") in states]
 
 
 class Unreadable(cstate.Unreadable, KeyError):
@@ -193,11 +226,15 @@ def create(state_dir, record) -> tuple:
         return record, True
 
 
-def update(state_dir, project_id, change) -> dict:
+def update(state_dir, project_id, change, *, stamp=True) -> dict:
     """Read the record, let ``change(record)`` edit it in place (no I/O in it: the lock is held), write it, return it.
     KeyError for a record that does not exist. A change of ``state`` must be one ``PROJECT_TRANSITIONS`` allows (ValueError,
-    nothing written); ``updated_at`` is set on every write; nothing is written when ``change`` changed nothing. Unreadable
-    (a KeyError too, nothing written) for a record that is there and cannot be read now."""
+    nothing written); ``updated_at`` is set on every write, save with ``stamp`` False: the Bridge's bookkeeping (the card's
+    sequence and digest, ``update_card``; a marker of the lead's loop; a migration), no move of the project. The web page's
+    「HH:MM 停住」 and order, 等用户的账, 手上的事 and the digests read ``updated_at`` as the project's last move: the card
+    redrawn each minute for its 用时 stamped every project on or paused with the minute (T1205). Nothing is written when
+    ``change`` changed nothing. Unreadable (a KeyError too, nothing written) for a record that is there and cannot be read
+    now."""
     path = record_path(state_dir, project_id)
     with _lock(path):
         record = _for_write(path)
@@ -212,7 +249,33 @@ def update(state_dir, project_id, change) -> dict:
             transition(record, after)
         if record == before:
             return record
-        record["updated_at"] = time.time()
+        now = time.time()
+        if state not in (ACTIVE, PAUSED) and after in (ACTIVE, PAUSED):
+            record["activated_at"] = now
+        if stamp:
+            record["updated_at"] = now
+        write_json(path, record, ensure_ascii=False, indent=2)
+        return record
+
+
+def revive(state_dir, project_id, change) -> dict:
+    """The one way back out of ``cancelled``: a project the owner turned back (state_reason ``downgraded``) paused again, the
+    owner's stop its reason (撤销 on the card it became, app/project/project_clicks.py undo_downgrade). ``change(record)`` edits
+    the record in the same write (no I/O in it: the lock is held) and may raise ValueError to refuse; it is not called
+    for any other record. KeyError for a record that does not exist, ValueError (nothing written) for one that was not turned back.
+    The state machine (``PROJECT_TRANSITIONS``) is not changed: no other cancelled project moves."""
+    path = record_path(state_dir, project_id)
+    with _lock(path):
+        record = _for_write(path)
+        if record.get("id") != project_id:
+            raise KeyError(project_id)
+        if record.get("state") != CANCELLED or record.get("state_reason") != DOWNGRADED:
+            raise ValueError("project was not turned back")
+        change(record)
+        record["state"], record["state_reason"] = PAUSED, OWNER_STOP
+        now = time.time()
+        record["updated_at"] = now
+        record["activated_at"] = now
         write_json(path, record, ensure_ascii=False, indent=2)
         return record
 
@@ -224,12 +287,12 @@ def set_state(state_dir, project_id, to, reason="") -> dict:
     return update(state_dir, project_id, change)
 
 
-TOKEN_JOBS_KEPT = 300  # Task keys a record remembers it has counted in ``tokens_used`` (``token_jobs``, app/project_loop.py).
+TOKEN_JOBS_KEPT = 300  # Task keys a record remembers it has counted in ``tokens_used`` (``token_jobs``, app/project/project_loop.py).
 
 
 def add_member(state_dir, project_id, topic_id, now=None) -> dict:
     """``topic_id`` in the record's ``threads`` (the member topics; the name stays on disk), once (the list keeps the order they came in),
-    and when it came in: ``joined`` {topic id: epoch seconds}. The 专项卡's token (``tokens_used``, app/project_loop.py) counts a
+    and when it came in: ``joined`` {topic id: epoch seconds}. The 专项卡's token (``tokens_used``, app/project/project_loop.py) counts a
     member's tasks that end from then on; the web page's 专项报告 counts its turns from the same time (data contract v13)."""
     if not isinstance(topic_id, str) or not TOPIC_RE.fullmatch(topic_id):
         raise ValueError(f"topic id {topic_id!r} is not a topic id")
@@ -253,9 +316,30 @@ def joined_at(record, topic_id):
 
 
 JOINS_KEPT = 30  # Entries of a record's ``joins``, the 归入记录 on the project's card.
-# Who took a topic in: the direct start, the judge, the 话题要点 rule, the lead's send, the butler's project_send, the owner on the
-# web page (app/web_ops.py project_join).
+# Who took a topic in: the direct start, the judge, the 话题要点 rule, the lead's send, the butler's project_send, the owner on the page.
 JOIN_BY = ("start", "tidy", "rule", "lead", "butler", "owner")
+
+
+def set_name(state_dir, project_id, title, *, by="owner") -> tuple[bool, str]:
+    """Rename project ``project_id`` to ``title`` (whitespace collapsed, 1..NAME_CHARS): writes ``name_by`` so 整理专项 does not
+    overwrite an owner's title, and keeps ``updated_at`` unchanged (``stamp=False``). Returns ``(changed, name)``."""
+    cleaned = " ".join(str(title or "").split())
+    if not cleaned:
+        raise ValueError("专项名字不能为空")
+    if len(cleaned) > NAME_CHARS:
+        raise ValueError(f"名字太长（最多 {NAME_CHARS} 个字）")
+    changed = [False]
+
+    def change(record):
+        cur = str(record.get("name") or "")
+        if cur != cleaned:
+            record["name"] = cleaned
+            changed[0] = True
+        if by and record.get("name_by") != by:
+            record["name_by"] = by
+
+    update(state_dir, project_id, change, stamp=False)
+    return changed[0], cleaned
 
 
 def log_join(state_dir, project_id, topic_id, by, why="", now=None) -> dict:
@@ -279,7 +363,7 @@ def log_leave(state_dir, project_id, topic_id, now=None) -> dict:
 
 
 def remove_member(state_dir, project_id, topic_id) -> dict:
-    """``topic_id`` out of the record's ``threads`` (移出 of 整理专项, app/project_members.py leave_topic); the record as it is when it
+    """``topic_id`` out of the record's ``threads`` (移出 of 整理专项, app/project/project_members.py leave_topic); the record as it is when it
     was not there."""
     def change(record):
         threads = record.get("threads")
@@ -288,17 +372,18 @@ def remove_member(state_dir, project_id, topic_id) -> dict:
     return update(state_dir, project_id, change)
 
 
-def lead_record(state_dir, topic_id, chat_id=None) -> dict:
+def lead_record(state_dir, topic_id, chat_id=None, readonly=False) -> dict:
     """The record of the project whose lead topic is ``topic_id`` ({} for any other topic, and without COVEY_PROJECTS):
-    what the board's cell of a project (``cells``) and a click on its card (app/project_cards.py) are looked up by."""
+    what the board's cell of a project (``cells``) and a click on its card (app/project/project_cards.py) are looked up by.
+    ``readonly``: as ``read_record``'s."""
     if not is_lead_topic(state_dir, topic_id, chat_id):
         return {}
     found = topic_project(state_dir, topic_id)
-    return read_record(state_dir, found.id) if found is not None else {}
+    return read_record(state_dir, found.id, readonly=readonly) if found is not None else {}
 
 
 def card_message(record) -> str:
-    """The message id of the project's card ('' while it has none): the board pins it (app/pins.py aimed)."""
+    """The message id of the project's card ('' while it has none): the board pins it (app/panels/pins.py aimed)."""
     card = record.get("card") if isinstance(record, dict) else None
     message = card.get("message_id") if isinstance(card, dict) else ""
     return message if isinstance(message, str) else ""
@@ -306,7 +391,7 @@ def card_message(record) -> str:
 
 def update_card(state_dir, project_id, **fields) -> dict:
     """``update`` of the record's ``card`` alone: ``fields`` merged into it (``card_id``, ``message_id``, ``sequence``, and
-    what app/project_cards.py keeps there), a field given as None removed."""
+    what app/project/project_cards.py keeps there), a field given as None removed. Bookkeeping: ``updated_at`` stays."""
     def change(record):
         card = record.get("card") if isinstance(record.get("card"), dict) else {}
         card = {**{"card_id": "", "message_id": "", "sequence": 0}, **card}
@@ -316,7 +401,7 @@ def update_card(state_dir, project_id, **fields) -> dict:
             else:
                 card[key] = value
         record["card"] = card
-    return update(state_dir, project_id, change)
+    return update(state_dir, project_id, change, stamp=False)
 
 
 def cells(state_dir, chat_id) -> dict:
@@ -326,7 +411,7 @@ def cells(state_dir, chat_id) -> dict:
     if not enabled() or not state_dir:
         return {}
     found = {}
-    for record in records(state_dir, chat_id):
+    for record in _records_iter(state_dir, chat_id, copy_result=False):
         if record.get("state") == CANCELLED or not valid_id(record.get("id")):
             continue
         lead = lead_topic_id(chat_id, record["id"])
@@ -364,13 +449,11 @@ def topic_project(state_dir, topic_id):
         return None
     path = topic_file(state_dir, topic_id)
     key = (str(state_dir), topic_id)
-    try:
-        stat = path.stat()
-    except OSError:
+    stamp = file_cache.stamp(path)  # The web page's threads (the board asks it of every row): kept with the 本机实时通道 on.
+    if stamp is None:
         with _cache_lock:
             _cache.pop(key, None)
         return None
-    stamp = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
     with _cache_lock:
         kept = _cache.get(key)
     if kept is not None and kept[0] == stamp:
@@ -409,71 +492,57 @@ def is_member_topic(state_dir, topic_id) -> bool:
 
 def active_count(state_dir) -> int:
     """How many projects are on right now (``ACTIVE``; a stopped or folded one, ``PAUSED``, uses no turns and does not
-    count): the limit is ``MAX_ACTIVE``. Read-only: a new project asks it, through app/project_loop.py make_room, before
+    count): the limit is ``MAX_ACTIVE``. Read-only: a new project asks it, through app/project/project_loop.py make_room, before
     it is written. 0 without COVEY_PROJECTS."""
     if not enabled() or not state_dir:
         return 0
-    return sum(1 for record in records(state_dir) if (record.get("state") or ACTIVE) == ACTIVE)
+    return sum(1 for record in _records_iter(state_dir, copy_result=False) if (record.get("state") or ACTIVE) == ACTIVE)
 
 
-# Continuing runs and their guards (phase 2's P2-6, app/project_loop.py): the switches, the owner's numbers, the id of a
+# Continuing runs and their guards (phase 2's P2-6, app/project/project_loop.py): the switches, the owner's numbers, the id of a
 # wake-up turn and the words of a stop. Pure, and nothing here reads a record.
 
-AUTOWAKE_ENV = "COVEY_PROJECT_AUTOWAKE"  # ``1``: every receipt wakes the lead; else only a project's first one (start) does.
+AUTOWAKE_ENV = "COVEY_PROJECT_AUTOWAKE"  # ``1``: every receipt wakes the lead; else only app/project/project_loop.py ALWAYS_WAKE's do.
 BUDGET_ENV = "COVEY_PROJECT_BUDGET"  # One project's token budget; none (no ``tokens`` pause) when unset or not a positive integer.
 # The older name: TOKEN in it makes the service manifest take it for a secret (service/manager.py SECRET_NAME), so a
-# ``launch`` dropped it without a word; still read when BUDGET_ENV is unset (a Manager started with it in its own environment).
-TOKENS_ENV = "COVEY_PROJECT_TOKENS"
 WAKE_PREFIX = "lead-"  # A wake-up turn's message id is ``lead-<project id>-<n>`` (``wake_id``).
-MAX_WAKES_HOUR = 12  # Wake-ups in the last hour, whoever stepped in or not.
 STALL_SECONDS = 30 * 60  # Idle this long: one reminder; as long again with nothing moving: the project is paused.
 # state_reason of a project a guard stopped, and what the owner's own turn may start again (a click on 停止专项 too).
-GUARD_REASONS = ("tokens", "wakes", "stalled")
+# ``wakes`` is kept so records paused by older releases stay halted, worded, and resumable.
+WAKE_REASONS = ("wake_idle", "wake_loop", "wake_failed", "wakes")
+GUARD_REASONS = ("tokens", *WAKE_REASONS, "stalled")
 OWNER_STOP = "主人停止"
 IDLE = "idle"  # state_reason of a project folded away for want of work (PAUSED + this; the owner's word or new work opens it again).
 RESUMABLE = (*GUARD_REASONS, OWNER_STOP, IDLE)
-REASON_WORDS = {"tokens": "token 用完了", "wakes": "连续唤醒次数到上限", "stalled": "很久没有动静"}
+REASON_WORDS = {
+    "tokens": "token 用完了",
+    "wake_idle": "负责人连续空转",
+    "wake_loop": "疑似陷入唤醒死循环",
+    "wake_failed": "负责人连续失败",
+    "wakes": "触发了唤醒保护",
+    "stalled": "很久没有动静",
+}
 
 
-ASK_ENV = "COVEY_PROJECT_ASK"  # ``1``: a project a guard paused sends the owner a card (继续 / 收尾 / 停); else it only shows 停住.
-STALL_ENV = "COVEY_PROJECT_STALL_SECONDS"  # Seconds of idle for one reminder (and as long again for the pause); STALL_SECONDS when unset.
-STYLE_KEEP_ENV = "COVEY_PROJECT_STYLE_KEEP"  # ``1``: a new project starts with the style last set on any project.
+ASK_ENV = "COVEY_PROJECT_ASK"  # On unset: a project a guard paused sends the owner a card (继续 / 收尾 / 停); 0/off: it only shows 停住.
 
 
 def ask_enabled() -> bool:
-    """Whether COVEY_PROJECT_ASK=1 (and COVEY_PROJECTS=1): a guard's pause is put to the owner on a card of its own."""
-    return enabled() and str(cenv.get(ASK_ENV, "")).strip() == "1"
-
-
-def style_keep_enabled() -> bool:
-    """Whether COVEY_PROJECT_STYLE_KEEP=1 (and COVEY_PROJECTS=1): the style set last is the next project's start."""
-    return enabled() and str(cenv.get(STYLE_KEEP_ENV, "")).strip() == "1"
+    """Whether 专项 and COVEY_PROJECT_ASK are on (unset is on): a guard's pause is put to the owner on a card of its own."""
+    return enabled() and env_flag(ASK_ENV, True)
 
 
 def stall_seconds() -> int:
-    """How long a project may be idle before the lead is reminded (and as long again before it is paused):
-    COVEY_PROJECT_STALL_SECONDS, else STALL_SECONDS (also for a value that is not a positive integer)."""
-    try:
-        value = int(str(cenv.get(STALL_ENV, "")).strip())
-    except ValueError:
-        return STALL_SECONDS
-    return value if value > 0 else STALL_SECONDS
+    """How long a project may be idle before the lead is reminded (and as long again before it is paused)."""
+    return STALL_SECONDS
 
 
-IDLE_ENV = "COVEY_PROJECT_IDLE_DAYS"  # Days a project may have nothing to do (and the owner not mention it) before it is folded away.
 DEFAULT_IDLE_DAYS = 7
 
 
 def idle_days():
-    """COVEY_PROJECT_IDLE_DAYS, else DEFAULT_IDLE_DAYS (also for a value that is not a positive number). A fraction is fine:
-    0.001 is about 86 seconds, for trying the fold out; a whole number comes back as an int."""
-    try:
-        value = float(str(cenv.get(IDLE_ENV, "")).strip())
-    except ValueError:
-        return DEFAULT_IDLE_DAYS
-    if not 0 < value < 36500:  # Also NaN and infinity.
-        return DEFAULT_IDLE_DAYS
-    return int(value) if value == int(value) else value
+    """Days a project may have nothing to do (and the owner not mention it) before it is folded away."""
+    return DEFAULT_IDLE_DAYS
 
 
 def idle_seconds() -> float:
@@ -497,14 +566,14 @@ def count_words(number) -> str:
 
 
 def autowake_enabled() -> bool:
-    """Whether every kind of receipt wakes the lead (COVEY_PROJECTS=1 and COVEY_PROJECT_AUTOWAKE=1)."""
-    return enabled() and str(cenv.get(AUTOWAKE_ENV, "")).strip() == "1"
+    """Whether every kind of receipt wakes the lead (专项 and COVEY_PROJECT_AUTOWAKE on; unset is on)."""
+    return enabled() and env_flag(AUTOWAKE_ENV, True)
 
 
 def token_limit() -> int:
-    """One project's token budget: COVEY_PROJECT_BUDGET, else the older COVEY_PROJECT_TOKENS; 0, no budget, when neither is a
-    positive integer (a project is not paused for its tokens unless a deployment asks for it)."""
-    raw = str(cenv.get(BUDGET_ENV, "") or "").strip() or str(cenv.get(TOKENS_ENV, "") or "").strip()
+    """One project's token budget: COVEY_PROJECT_BUDGET; 0, no budget, when unset or not a positive integer
+    (a project is not paused for its tokens unless a deployment asks for it)."""
+    raw = str(cenv.get(BUDGET_ENV, "") or "").strip()
     try:
         value = int(raw)
     except ValueError:
@@ -522,13 +591,46 @@ def is_wake(message_id) -> bool:
     return isinstance(message_id, str) and message_id.startswith(WAKE_PREFIX)
 
 
-LEAD_ALIAS_PREFIX = "project-lead-"  # The alias the butler's project_send addresses a lead by (app/butler_projects.py lead_target).
+# A lead's job record: the owner's words went into this wake-up turn as it ran (a supplement: his message in the lead's
+# topic, the butler's project_send, the web page; app/project/project_loop.py owner_steered), so the turn is his, not the
+# Bridge's alone (W0-2). ``woken`` reads it.
+OWNER_PRESENT = "owner_present"
+
+
+def wake_turn(job) -> bool:
+    """Whether ``job`` (a job or its record) is a lead's wake-up turn: its 轮次来源 says ``wake`` (WAVE12 C1), or, one queued
+    before the Bridge stamped them (no source), its message id is a wake-up's (``is_wake``)."""
+    from collections.abc import Mapping
+
+    from covey.core import turn_source
+
+    if turn_source.of(job) is not None:
+        return turn_source.kind(job) == turn_source.WAKE
+    get = job.get if isinstance(job, Mapping) else lambda name: getattr(job, name, None)
+    return is_wake(get("message_id"))
+
+
+def woken(job) -> bool:
+    """Whether ``job`` (a job or its record) is a wake-up turn the owner was not in (the one read of 用户在场, WAVE12 C5): a
+    wake-up (``wake_turn``), none of his words went into it (``OWNER_PRESENT``), and it carries no message of his (a ``wake``
+    source's ``origin.message_id``: his own start or upgrade of a project, C5 item 5)."""
+    from collections.abc import Mapping
+
+    from covey.core import turn_source
+
+    get = job.get if isinstance(job, Mapping) else lambda name: getattr(job, name, None)
+    if not wake_turn(job) or get(OWNER_PRESENT) is True:
+        return False
+    return not turn_source.origin(job).get("message_id")
+
+
+LEAD_ALIAS_PREFIX = "project-lead-"  # The alias the butler's project_send addresses a lead by (app/butler/butler_projects.py lead_target).
 
 
 def own_message(message_id) -> bool:
     """Whether ``message_id`` is one the Bridge made up for a project's lead, a wake-up turn's (``wake_id``) or the alias
     the butler's ``project_send`` hands it a message under: Feishu has no such message, so no reply quotes it (core/topics.py
-    context_for_topic) and no "你问" block shows its words (app/answer_cards.py asked)."""
+    context_for_topic) and no "你问" block shows its words (app/turns/answer_cards.py asked)."""
     return isinstance(message_id, str) and message_id.startswith((WAKE_PREFIX, LEAD_ALIAS_PREFIX))
 
 
@@ -545,7 +647,7 @@ def pause_tone(record) -> str:
 
 def halted(record) -> bool:
     """Whether ``record`` is a project paused as 停住了 (``pause_tone``: a guard's pause, ``GUARD_REASONS``): what asks for
-    the owner (docs/ui.md 2.2: 护栏停住的专项是“停住了”的红) and what 继续 starts again (app/project_loop.py resume)."""
+    the owner (docs/ui.md 2.2: 护栏停住的专项是“停住了”的红) and what 继续 starts again (app/project/project_loop.py resume)."""
     return pause_tone(record) == "stopped"
 
 
@@ -558,6 +660,25 @@ def reason_words(record) -> str:
     """What the card says of a project a guard paused ('' for any other record): 停住了 and the guard's words."""
     words = stop_reason(record)
     return f"停住了 · {words}" if words else ""
+
+
+def read_full_text_file(path) -> str | None:
+    """Read a companion full-text file (such as origin-request.md) verbatim; returns '' when no path is given,
+    or None (with a warning log) on OSError so callers explicitly surface incomplete fallback context."""
+    if not path:
+        return ""
+    try:
+        return Path(path).read_text(encoding="utf-8").strip()
+    except OSError as exc:
+        logger.warning("project full-text file unreadable path=%s error=%s", path, exc)
+        return None
+
+
+def unreadable_full_text_notice(path, fallback_text: str = "") -> str:
+    """Build an explicit downstream notice when a full-text file cannot be read and only truncated text remains."""
+    if fallback_text:
+        return f"（注：原文全文文件 `{path}` 读取失败，以下仅为截短摘要，内容不完整）\n{fallback_text}"
+    return f"（注：原文全文文件 `{path}` 读取失败，当前内容不完整）"
 
 
 PIN_SKEW = 60.0  # An ``at`` brought back by an unpin's 撤销 may be this far ahead of the Bridge's clock, no further.

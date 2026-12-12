@@ -2,44 +2,54 @@
 Its status line is cards/task_status.py, its tiles and 输入/输出 box cards/task_figures.py, what it costs CardKit
 cards/card_cost.py.
 
-Creating, updating and closing the card on CardKit is app/task_card.py (StreamingCard, which these take as ``runtime``:
+Creating, updating and closing the card on CardKit is app/clicks/task_card.py (StreamingCard, which these take as ``runtime``:
 CardRuntime is what they read of it).
 """
 
 from __future__ import annotations
 
-import re
 from typing import Any, Callable, NamedTuple, Protocol
 
+from urllib.parse import quote
+
 from covey.core.defaults import work_mode_tag
+from covey.core import look, web_sync
 from covey.core.jobs import job_stop_action_value
 from covey.core.text import safe_text
 from covey.core.topics import shown_title
+from covey.core.turn_words import bridge_title
 from covey.cards.elements import button_row, find_element, fold, grey, markdown_panel, md, topic_button
 from covey.cards.review import question_preview, queued_summary, running_summary
 from covey.cards.topic_actions import switch_button
-from covey.cards.ui import BODY_PADDING, BODY_SPACING, ROW_ID, banded, speaker_row, topic_badge
+from covey.cards.ui import BODY_PADDING, BODY_SPACING, ROW_ID, banded, link_button, speaker_row, topic_badge
 from covey.core.text import literal
 from covey.cards.card_cost import card_cost, truncate_card_content
 from covey.cards.task_figures import FIGURES_ELEMENT_ID, IO_BOX_ID, STATUS_BLOCK_ID, io_box
-from covey.cards.task_status import (activity_element, more_element, slim_activity_element,
-                                              slim_start)
+from covey.cards.task_status import (activity_element, fits_beside, more_element, slim_activity_element,
+                                              slim_start, status_rows)
 from covey.cards.trace_view import clock, ttft_line
 from covey.core.progress import command_words, eta_words, slow_words, stuck_words
 from covey.core.trace import has_subtasks, turn_usage
 
 
 class CardLook(NamedTuple):
-    """How a job's task card is drawn, worked out by app/task_card.py card_look: ``steer``, its 补充 button (the
-    Harness steers); ``switch``, its 换配置 button; ``slim``, the butler's slim card."""
+    """How a job's task card is drawn, worked out by app/clicks/task_card.py card_look: ``steer``, its 补充 button (the
+    Harness steers); ``switch``, its 换配置 button; ``slim``, the butler's slim card; ``said``, a grey line under its row
+    saying whose words the turn answers in a group (who and when, app/clicks/cards.py said_line: "李四 · 14:05 · 在网页上" for the
+    owner's words typed on the web page in a group's topic, docs/web.md 数据约定 v61; "张三 · 14:05" for a message sent in a
+    group open to its members), '' for every other turn."""
 
     steer: bool = False
     switch: bool = False
     slim: bool = False
+    said: str = ""
+
+
+SAID_ELEMENT_ID = "said_line"
 
 
 class CardRuntime(Protocol):
-    """What the card is built with: app/task_card.py's StreamingCard (cards/ does not import app/)."""
+    """What the card is built with: app/clicks/task_card.py's StreamingCard (cards/ does not import app/)."""
 
     idempotency_prefix: str
     default_title: str
@@ -55,26 +65,27 @@ STOP_ACTION_ELEMENT_ID = "job_stop_action"
 SIDE_CHAT_ELEMENT_ID = "side_chat_action"  # 💬 侧聊 on a card sent before the action row (an older release).
 ACTION_ROW_ELEMENT_ID = "action_row"
 BOXED_PANELS = {"current_question", "task_details"}
-# 任务详情's text, by its own ID: a running turn's figures replace it in place (app/cards.py queue_trace), so
+# 任务详情's text, by its own ID: a running turn's figures replace it in place (app/clicks/cards.py queue_trace), so
 # a panel the user opened stays open. A card sent before it had one gets the whole panel when the turn ends.
 TASK_DETAILS_TEXT_ID = "task_details_text"
 STEER_LABEL = "补充"  # docs/ui.md 第 6 节; "📝 补充当前任务" in older releases.
 STEER_ELEMENT_ID = "steer_action"
 # The slim card's fold (the butler's, core/butler.py Traits.slim_card): the
 # tiles, 本轮请求, 任务详情 and the running buttons, folded under 详情 below the body and its status line; what a
-# card puts "after the body" or "at the bottom" goes in it too (app/task_card.py body_anchor, bottom_anchor).
+# card puts "after the body" or "at the bottom" goes in it too (app/clicks/task_card.py body_anchor, bottom_anchor).
 SLIM_DETAILS_ID = "slim_details"
 SLIM_DETAILS_TITLE = "详情"
 # An option's recommendation mark, which an answer's title carried as the answer ("远端旧分支 →
 # 删两个已合并的（推荐）; 本…").
-RECOMMENDED = re.compile(r"\s*(?:（推荐）|\(推荐\)|\(Recommended\))")
 
 
 def card_title_for_question(question: str, runtime: CardRuntime) -> str:
     """The title after T12 · #196 (the title bar and the chat-list and Pin preview): the request's first 24
     characters, two lines in the topic side panel (36 took three there), written as every card
-    writes a title (core/topics.py shown_title: 验收：睡 75 秒, as the answer card and the hand-off say it)."""
-    return shown_title(runtime.compact_text(RECOMMENDED.sub("", question), 24)) or runtime.default_title
+    writes a title (core/topics.py shown_title: 验收：睡 75 秒, as the answer card and the hand-off say it). A turn the
+    Bridge started reads as what it is about (core/turn_words.py bridge_title: 收件箱有新回执), never its orders."""
+    shown = bridge_title(question) or look.strip_recommended(question)
+    return shown_title(runtime.compact_text(shown, 24)) or runtime.default_title
 
 
 HEAD_ID = "task_head"
@@ -85,22 +96,32 @@ def task_head(job: Any, heading: str, status: str) -> dict[str, Any]:
     the topic's T number as its badge, the turn's title bold, and the status line
     (ACTIVITY_ELEMENT_ID, cards/task_status.py status_markdown: the state a coloured tag, 14:41 结束 grey) at its
     right, written by its own ID as before. It took the white title bar's place: a sent card's title bar never
-    changes, this row's state does. Without a T number the title alone leads."""
+    changes, this row's state does. Without a T number the title alone leads.
+
+    The status column is as wide as its words: a status too long for it (``fits_beside``: a recovery card's ↪
+    未全部完成后自动检查并继续) goes under the title in the title's column, else on a phone it took the row and drew
+    the title a character a line (T995). A task card's own status is split before it gets here (build_stream_card,
+    cards/task_status.py status_rows): its state beside the title, the rest under the row."""
     label = str(getattr(job, "topic_label", "") or "")
     badge = topic_badge(label) if label else None
     # No grey task number after the title (the owner, 2026-11-23: #6047 said nothing to him); the cards that named a
     # task by it (补充, 回执, 暂存的消息) say 这一轮 instead.
-    title = md(f"**{literal(heading)}**", size="normal_v2")
-    columns = ([{"tag": "column", "width": "auto", "vertical_align": "center", "elements": [badge]}] if badge else []) + [
-        {"tag": "column", "width": "weighted", "weight": 1, "vertical_align": "center", "elements": [title]},
-        {"tag": "column", "width": "auto", "vertical_align": "center", "elements": [activity_element(status)]}]
+    title = md(f"**{literal(' '.join(str(heading or '').split()) or '任务')}**", size="normal_v2")
+    activity = activity_element(status)
+    columns = [{"tag": "column", "width": "auto", "vertical_align": "center", "elements": [badge]}] if badge else []
+    if fits_beside(status):
+        columns += [{"tag": "column", "width": "weighted", "weight": 1, "vertical_align": "center", "elements": [title]},
+                    {"tag": "column", "width": "auto", "vertical_align": "center", "elements": [activity]}]
+    else:
+        columns += [{"tag": "column", "width": "weighted", "weight": 1, "vertical_align": "center",
+                     "vertical_spacing": "2px", "elements": [title, activity]}]
     return {"tag": "column_set", "element_id": HEAD_ID, "horizontal_spacing": "8px", "columns": columns}
 
 
 def speaker_head(job: Any) -> dict[str, Any] | None:
     """A slim card's first row (docs/ui.md 5.3 说话人; the owner, 2026-11-22: 所有 slim_card 补齐 speaker_row 卡头): who
     speaks, the picture and the name bold (cards/ui.py speaker_row: **管家**, **<专项名> · 负责人**), as
-    ``job.card_speaker`` says it (app/cards.py speaker_facts). No link and no grey words, as every card in a thread has
+    ``job.card_speaker`` says it (app/clicks/cards.py speaker_facts). No link and no grey words, as every card in a thread has
     it: the card is in the thread of the owner's message, his words right above it. Static: the state is the status
     line's, under the body. None without a speaker (a card sent before had no row, and one with no speaker still has
     none)."""
@@ -158,8 +179,7 @@ def usage_lines(snapshot):
 
 
 def task_details_text(job, usage=None) -> str:
-    """What 任务详情 says, "" for nothing: a task's work mode, a timeout when one is set, how many terms
-    redaction replaced this turn, a turn with subtasks their tokens (``usage_lines``) and the TTFT the backend
+    """What 任务详情 says, "" for nothing: a task's work mode, a timeout when one is set, a turn with subtasks their tokens (``usage_lines``) and the TTFT the backend
     gave (``ttft_line``). ``usage`` is the process snapshot: a running turn's figures so far, an ended one's.
 
     No 任务编号 (the title has #N and T…), no 模型 line, no
@@ -168,11 +188,6 @@ def task_details_text(job, usage=None) -> str:
     mode = work_mode_tag(getattr(job, "work_mode", ""))
     lines = ([f"工作模式：{mode}"] if mode else []) + (
         [f"超时：{job.timeout}s"] if getattr(job, "timeout", 0) > 0 else [])
-    redaction = (usage or {}).get("redaction")
-    if isinstance(redaction, dict):
-        # Counts only (core/trace.py keeps no more): the terms never show on a card. The box says 脱敏开.
-        lines.append("敏感词脱敏：" + (f"本轮替换 {redaction.get('hits', 0):,} 处（词表 {redaction['terms']:,} 个词）"
-                                  if redaction.get("terms") else "词表为空，未替换"))
     if usage is not None and "subtask_usage" in usage:
         lines += usage_lines(usage)
     if usage is not None:
@@ -209,7 +224,7 @@ def progress_lines(found) -> list[str]:
 
 def task_details_panel(job, usage=None):
     """The 任务详情 panel: None, always (the owner, 2026-11-22: 任务详情就没必要了, the card keeps 本轮请求 and 执行过程).
-    What it said (``task_details_text``) is on no card: app/task_details.py writes nothing for a None panel, so a new
+    What it said (``task_details_text``) is on no card: app/clicks/task_details.py writes nothing for a None panel, so a new
     card never gets one and a card sent before keeps the words it shows."""
     return None
 
@@ -235,17 +250,30 @@ def steer_button(job: Any, label: str = STEER_LABEL) -> dict[str, Any]:
         "kind": "bridge_steer", "topic_id": getattr(job, "topic_id", ""), "job_id": job.job_id})
 
 
+WEB_LABEL, WEB_BUTTON_ID = "打开网页", "running_web"
+
+
+def topic_page_url(topic_id: str) -> str:
+    """The web page's page for topic ``topic_id`` (``/topics/<topic_id>``: the page's key of a topic is its full id, web/client
+    cv/Board.tsx topicPath); '' without the web page (core/web_sync.py page_url) or without a topic."""
+    url = web_sync.page_url()
+    if not url or not topic_id or "?" in url or "#" in url:
+        return ""
+    return url.rstrip("/") + "/topics/" + quote(str(topic_id), safe="")
+
+
 def build_stop_action_row(job: Any, include_steer: bool = False, *, essential: bool = False,
-                          switch: bool = False, label: str = STEER_LABEL) -> list[dict[str, Any]]:
+                          switch: bool = False, label: str = STEER_LABEL, web: str = "") -> list[dict[str, Any]]:
     """The job's buttons (bordered, button_look) in a row that wraps (flow, each column as wide as its label,
-    so none is cut in a topic's side panel), at the bottom of the card. 停止 ends the task, so it comes
-    last, in red. It has no ``confirm``: the client sends nothing on 确定 once the card was redrawn while its
-    dialog was open (a running card's status line redraws every few seconds, and a
-    real 停止 → 确定 never reached the Bridge; a probe card redrawn under an open dialog did the same). An
-    `essential` row has only 停止: the card to fall back on when CardKit rejects the full one. ``switch``: with
-    换配置 (CardLook.switch). ``label``: the 补充 button's (``steer_label``). The element IDs and values are those of
-    every card before (the status line was under the row in older releases; it is in the status block at the top
-    now)."""
+    so none is cut in a topic's side panel), at the bottom of the card. At most three bordered buttons stay in the
+    row (补充, 换配置, 停止); 停止 ends the task, so it comes last among bordered ones, in red. It has no ``confirm``:
+    the client sends nothing on 确定 once the card was redrawn while its dialog was open (a running card's status
+    line redraws every few seconds, and a real 停止 → 确定 never reached the Bridge; a probe card redrawn under an
+    open dialog did the same). An `essential` row has only 停止: the card to fall back on when CardKit rejects the
+    full one. ``switch``: with 换配置 (CardLook.switch). ``label``: the 补充 button's (``steer_label``). ``web``: the
+    topic's page on the web (``topic_page_url``): 打开网页 as a text button after 停止 (none for an ``essential`` row).
+    The element IDs and values are those of every card before (the status line was under the row in older releases;
+    it is in the status block at the top now)."""
     buttons = []
     if essential:
         include_steer = False
@@ -257,6 +285,8 @@ def build_stop_action_row(job: Any, include_steer: bool = False, *, essential: b
         buttons.append(button)
     buttons.append(topic_button("停止", element_id=STOP_ACTION_ELEMENT_ID, tone="danger",
                                 value=job_stop_action_value(job)))
+    if web and not essential:
+        buttons.append({**link_button(WEB_LABEL, web), "element_id": WEB_BUTTON_ID})
     return [button_row(buttons, ACTION_ROW_ELEMENT_ID)]
 
 
@@ -275,8 +305,11 @@ def build_stream_card(
     lines, 输出 the run's figures, FIGURES_ELEMENT_ID), the body (the answer as it streams, the lead under 结论 at the
     end), then 执行过程 when the first step comes (inserted after the body), 本轮请求 and 任务详情 as grey blocks, and
     the buttons at the bottom. Every element keeps the ID it had on cards sent before, which keep their order
-    (app/task_card.py StreamingReply.dashboard, io_box). ``status``: the status line to start with, 等待处理 when
-    empty (a queued card's says where its message goes, app/submission.py queued_line).
+    (app/clicks/task_card.py StreamingReply.dashboard, io_box). ``status``: the status line to start with, 等待处理 when
+    empty (a queued card's says where its message goes, app/submission.py queued_line). The card is sent out of
+    streaming mode (``streaming_mode`` false): every write to it is a plain element update (PATCH, batch_update), none of
+    them the streaming text API, so nothing is turned off before a stop or at the run's end, and the chat list
+    shows its ``config.summary`` from the start, never "[生成中...]".
 
     The butler's card is slim (core/butler.py Traits.slim_card): no title
     bar (the quoted message says it, and a sent one never changes), its speaker's row (``speaker_head``: the picture and
@@ -292,26 +325,26 @@ def build_stream_card(
         request = build_collapsible_markdown_panel("current_question", "本轮请求",
                                                    question_preview(job.user_text, max_lines=40, max_chars=4000))
         buttons = (build_stop_action_row(job, look.steer, essential=essential, switch=look.switch,
-                                         label=steer_label(job, slim)) if include_stop_action else [])
+                                         label=steer_label(job, slim),
+                                         web="" if slim else topic_page_url(getattr(job, "topic_id", "")))
+                   if include_stop_action else [])
         if slim:
             line, content = slim_start(content)  # The slim card's line comes from its body, not ``status``.
             elements = [e for e in (speaker_head(job), answer, slim_activity_element(line),
                                     slim_details([e for e in (io_box(job), request, *buttons) if e])) if e]
         else:
             # The answer card's look: its row (T number, title, the state as a tag), the 输入/输出 lines, the body, then
-            # 本轮请求 and 执行过程 folded; no 任务详情 (task_details_panel) and no 下载请求与结果 (app/turn_export.py).
-            elements = [e for e in (task_head(job, heading, status or "等待处理"), more_element(), io_box(job), answer,
+            # 本轮请求 and 执行过程 folded; no 任务详情 (task_details_panel). The status in two parts as every later
+            # write puts it (status_rows): a queued card's 这句话会在 #N 结束后单独执行 under the row, not beside the title.
+            top, more = status_rows(status or "等待处理")
+            said = {"tag": "markdown", "element_id": SAID_ELEMENT_ID, "text_size": "notation", "content": grey(look.said)} if look.said else None
+            elements = [e for e in (task_head(job, heading, top), said, more_element(more), io_box(job), answer,
                                     request, *buttons) if e]
     card = {
         "schema": "2.0",
         "config": {
             "update_multi": True,
-            "streaming_mode": True,
-            "streaming_config": {
-                "print_frequency_ms": {"default": 10, "android": 10, "ios": 10, "pc": 10},
-                "print_step": {"default": 10000, "android": 10000, "ios": 10000, "pc": 10000},
-                "print_strategy": "fast",
-            },
+            "streaming_mode": False,
         },
         "body": {
             # A slim card with its speaker's row is spaced as every card that opens with one (docs/ui.md 5.3).
@@ -329,6 +362,8 @@ def build_stream_card(
         # running_summary); a replacement card for a running task says so from the start.
         card["config"]["summary"] = {"content": running_summary(label, heading) if getattr(job, "execution_started", False)
                                      else queued_summary(label, heading)}
+    else:  # No task to name: its title, not the client's own “[卡片]”.
+        card["config"]["summary"] = {"content": heading}
     # The body gets what the card's size leaves it: the rest of the card is counted first.
     answer["content"] = truncate_card_content(content, runtime, sum(other_costs(card, runtime.element_id).values()))
     return card
@@ -349,23 +384,24 @@ def card_details_text(card: dict[str, Any]) -> str | None:
     return None if text is None else text["content"]
 
 
-def other_costs(card: dict[str, Any], body_id: str = "answer") -> dict[str, int]:
+def other_costs(card: dict[str, Any], body_id: str = "answer", measure: Callable[[Any], int] = card_cost) -> dict[str, int]:
     """card_cost of a task card's parts besides its body, by element_id (the header and the card's
-    settings under ``card``): what StreamingReply.others starts from."""
+    settings under ``card``): what StreamingReply.others starts from; ``measure`` element_count: their tagged nodes,
+    what StreamingReply.nodes starts from."""
     elements = card["body"]["elements"]
     details = next((e for e in elements if e.get("element_id") == SLIM_DETAILS_ID), None)
     if details is not None:
         # A slim card's 详情 holds what other cards have at the top level, written by their own IDs: each counted
         # on its own, the fold without them.
         elements = [e for e in elements if e is not details] + list(details["elements"]) + [{**details, "elements": []}]
-    costs = {e.get("element_id") or f"element_{i}": card_cost(e) for i, e in enumerate(elements)
+    costs = {e.get("element_id") or f"element_{i}": measure(e) for i, e in enumerate(elements)
              if e.get("element_id") != body_id}
     figures = find_element(card, FIGURES_ELEMENT_ID)
     holder = next((key for key in (STATUS_BLOCK_ID, IO_BOX_ID) if key in costs), None)
     if figures is not None and FIGURES_ELEMENT_ID not in costs and holder:
         # The tiles inside the status block, or 输出 in the 输入/输出 box, are written on their own
-        # (app/task_details.py card_figures, note_element): counted once.
-        costs[FIGURES_ELEMENT_ID] = card_cost(figures)
+        # (app/clicks/task_details.py card_figures, note_element): counted once.
+        costs[FIGURES_ELEMENT_ID] = measure(figures)
         costs[holder] -= costs[FIGURES_ELEMENT_ID]
-    costs["card"] = card_cost({key: value for key, value in card.items() if key != "body"})
+    costs["card"] = measure({key: value for key, value in card.items() if key != "body"})
     return costs

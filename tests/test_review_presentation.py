@@ -7,30 +7,13 @@ from types import SimpleNamespace
 from covey.backends.claude.events import ClaudeEventAdapter
 from covey.backends.claude.completion import ClaudeReplyState
 from covey.backends.claude.usage import ClaudeTurnUsage
-from support import require_extension
-
-require_extension()  # Imports the company extension below.
-from covey_internal.maso.reply import PublicReplyCapture
 from covey.cards.review import answer_lead, compact_text
 from covey.cards.streaming import card_title_for_question
-from support.fake_backends import maso_message
 from support.fake_backends import SID, assistant, result
 from support.fake_backends import codex_context
 
 
 class ReviewPresentationTests(unittest.TestCase):
-    def test_maso_explicit_commentary_stays_out_of_final_but_unknown_plan_survives(self):
-        capture = PublicReplyCapture('root')
-        capture.start('root')
-        progress = maso_message('p', 'Reading source now', tools=True)
-        progress.extra['phase'] = ['commentary']
-        capture.response('root', progress)
-        capture.response('root', maso_message('plan', 'Plan to confirm', tools=True))
-        capture.response('root', maso_message('final', 'Final finding'))
-        capture.end('root')
-        self.assertEqual(capture.completed_text('final'), 'Plan to confirm\n\nFinal finding')
-        self.assertIn('p', capture.parts)
-
     def test_claude_tool_preambles_not_delivered_but_final_parts_preserved(self):
         with tempfile.TemporaryDirectory() as folder:
             state = ClaudeReplyState(codex_context(Path(folder), 'stream-json'))

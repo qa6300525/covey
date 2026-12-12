@@ -30,7 +30,8 @@ def drop_mentions(mentions: Any, ids) -> list:
 
 
 # Lines a message body could use to pass for the Bridge's own labels of who sent what.
-_LABEL_LINE = re.compile(r"(?m)^([ \t]*)(?=发送者[：:]|被回复消息|话题起始消息|回复上下文[：:]|提及信息[：:]|\[\d+\][ 　]*发送者[：:])")
+_LABEL_LINE = re.compile(r"(?m)^([ \t]*)(?=发送者[：:]|被回复消息|话题起始消息|群里前面的消息|群聊最新消息|用户最新的|回复上下文[：:]|提及信息[：:]"
+                         r"|\[\d+\][ 　]*发送者[：:])")
 
 
 def quote_label_lines(text: str) -> str:

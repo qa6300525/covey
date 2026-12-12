@@ -35,7 +35,7 @@ class TopicTest(TopicFixture, unittest.TestCase):
             store.return_value.query.assert_called_once_with(topic_id=topic.topic_id, chat_id='chat', job_id=10)
             record['backend']='codex'
             self.assertIsNone(self.app.harness.topic_record(topic, 'chat', 10))
-            # Buttons on an old Doubao task cannot claim another Harness's job.
+            # A job of the removed 豆包 Harness is none's (旧卡统一回已失效: its card's buttons get 已失效, app/clicks/card_routing.py).
             record['backend']='doubao'
             self.assertIsNone(self.app.harness.topic_record(topic, 'chat', 10))
             self.assertEqual(self.app.harness.topic_records(topic, 'chat'), [])
@@ -84,6 +84,32 @@ class TopicTest(TopicFixture, unittest.TestCase):
         root_only = self.topic("om_d", root_id="om_a")
         self.assertEqual(root_only.session_path, a.session_path)
 
+    def test_a_top_level_quote_of_a_message_no_topic_knows_is_a_topic_of_its_own(self):
+        """T1056: in a group the owner quoted a member's older message and @ the bot (Feishu: root_id and parent_id that
+        message, no thread_id); the topic opened on the quoted message, so its card went into that message's thread, not
+        under the @. It is the message's own now, its cards under it; a quote of a topic's message still goes there."""
+        from covey.app.butler_reactions import top_message
+        event = {"chat_id": "oc_chat", "message_id": "om_at", "root_id": "om_old", "parent_id": "om_old"}
+        quote = context_for_topic(self.ctx, event, lambda _: self.root)
+        self.assertEqual(quote.reply_to_message_id, "om_at")
+        self.assertEqual(json.loads((quote.history_path.parent / "topic.json").read_text())["root_id"], "om_at")
+        self.assertEqual(top_message(quote, event), "")  # Its card is under it: no reactions to say how it stands.
+        # Its thread is its own; another reply to the quoted message is no turn of it.
+        self.assertEqual(self.topic("om_next", root_id="om_at", thread_id="omt_at").topic_id, quote.topic_id)
+        self.assertNotEqual(self.topic("om_again", root_id="om_old", parent_id="om_old").topic_id, quote.topic_id)
+        # A quote of the topic's message, at the top level or down a quote chain, still goes to it.
+        self.assertEqual(self.topic("om_q", root_id="om_at", parent_id="om_at").topic_id, quote.topic_id)
+        self.assertEqual(self.topic("om_q2", root_id="om_older", parent_id="om_at").topic_id, quote.topic_id)
+        # In a thread (a thread on a member's message) the topic is its root's, as before.
+        thread = self.topic("om_in", root_id="om_t", parent_id="om_t", thread_id="omt_t")
+        self.assertEqual(thread.reply_to_message_id, "om_t")
+        # A topic opened on its root before (its topic.json under the root's key) keeps it.
+        older = self.topic("om_root")
+        for alias in (older.history_path.parent.parent / "aliases").glob("*.json"):
+            if json.loads(alias.read_text())["topic_id"] == older.topic_id:
+                alias.unlink()
+        self.assertEqual(self.topic("om_late", root_id="om_root", parent_id="om_root").topic_id, older.topic_id)
+
     def test_queued_jobs_keep_topic_paths(self):
         self.receive("om_a", "甲")
         self.receive("om_b", "乙")
@@ -113,7 +139,7 @@ class TopicTest(TopicFixture, unittest.TestCase):
 
     def test_stream_replacement_keeps_original_root(self):
         from covey.core.jobs import BridgeReplyJob
-        from covey.app.task_card import StreamingCard
+        from covey.app.clicks.task_card import StreamingCard
 
         job = BridgeReplyJob(1, "question", "oc", "om_in", 0,
                              reply_to_message_id="om_root", topic_id="topic")
@@ -250,3 +276,76 @@ class TopicDeliveryTest(unittest.TestCase):
             send_card_message(None, "oc", "card_1", "key", log=lambda _: None)
         self.assertIn("+messages-send", call.call_args.args[0])
         self.assertNotIn("--reply-in-thread", call.call_args.args[0])
+
+    def test_synthetic_reply_targets_unwrap_edits_and_never_reach_feishu(self):
+        from covey.app.clicks.task_card import card_target
+        from covey.core.jobs import BridgeReplyJob
+        from covey.core.text import feishu_reply_id, normalize_reply_target
+        from covey.feishu.message_request import message_argv
+        from covey.feishu.messenger import Messenger
+
+        self.assertEqual(normalize_reply_target("edit-om_x100abc-1796458598020"), "om_x100abc")
+        self.assertEqual(normalize_reply_target("edit-om_a-b-1796458598020"), "om_a-b")
+        self.assertEqual(feishu_reply_id("edit-om_x100abc-1796458598020"), "om_x100abc")
+        for synthetic in ("recall-om_1", "web-op1", "lead-p1-1", "collab-c1", "requeue-abc",
+                          "answer-tok", "ask-1", "main-1", "revisit-1", "edit-web-op1-1234"):
+            self.assertEqual(normalize_reply_target(synthetic), "", synthetic)
+            self.assertEqual(feishu_reply_id(synthetic), "", synthetic)
+        self.assertEqual(feishu_reply_id("unknown-synthetic-1"), "")
+
+        edited_argv = message_argv("named", chat_id="oc_1", reply_to="edit-om_x100abc-1796458598020",
+                                   flag="--markdown", value="hi", key="k1")
+        self.assertIn("+messages-reply", edited_argv)
+        self.assertEqual(edited_argv[edited_argv.index("--message-id") + 1], "om_x100abc")
+        for bad in ("recall-om_1", "web-op1", "unknown-synthetic-1"):
+            top_argv = message_argv("named", chat_id="oc_1", reply_to=bad, flag="--markdown", value="hi", key="k2")
+            self.assertIn("+messages-send", top_argv)
+            self.assertNotIn("--message-id", top_argv)
+            self.assertEqual(top_argv[top_argv.index("--chat-id") + 1], "oc_1")
+
+        self.assertEqual(card_target(BridgeReplyJob(1, "q", "oc_1", "edit-om_1-2000", 0,
+                                                    reply_to_message_id="edit-om_1-2000")), "om_1")
+        self.assertEqual(card_target(BridgeReplyJob(1, "q", "oc_1", "recall-om_1", 0,
+                                                    reply_to_message_id="recall-om_1")), "")
+
+        from pathlib import Path
+        messenger = Messenger(lambda _: None)
+        with self.assertRaises(ValueError):
+            messenger.reply_image("named", "recall-om_1", Path("/tmp/a.png"))
+        with mock.patch("covey.feishu.messenger.subprocess.run",
+                        return_value=subprocess.CompletedProcess([], 0, "{}", "")) as run:
+            messenger.reply_image("named", "edit-om_1-2000", Path("/tmp/a.png"))
+            argv = run.call_args.args[0]
+        self.assertEqual(argv[argv.index("--message-id") + 1], "om_1")
+
+
+class SyntheticTopicResolutionTest(TopicFixture, unittest.TestCase):
+    def test_topic_context_and_resolve_reply_target_repair_dirty_roots(self):
+        from covey.core.butler import butler_topic_id
+        from covey.core.topics import resolve_reply_target, topic_file
+
+        dirty = self.topic("edit-om_orig-1796458598020")
+        self.assertEqual(dirty.reply_to_message_id, "om_orig")
+        self.assertEqual(resolve_reply_target(self.ctx.state_dir, dirty.topic_id, "edit-om_orig-1796458598020"), "om_orig")
+        self.assertEqual(resolve_reply_target(self.ctx.state_dir, dirty.topic_id, "recall-om_orig"), "om_orig")
+
+        clean = self.topic("om_real_root")
+        self.assertEqual(resolve_reply_target(self.ctx.state_dir, clean.topic_id, "recall-om_x"), "om_real_root")
+        self.assertEqual(resolve_reply_target(self.ctx.state_dir, clean.topic_id, "unknown-synthetic"), "om_real_root")
+
+        recalled = self.topic("recall-om_gone")
+        self.assertEqual(recalled.reply_to_message_id, "")
+        self.assertEqual(resolve_reply_target(self.ctx.state_dir, recalled.topic_id, "recall-om_gone"), "")
+
+        butler_id = butler_topic_id("oc_chat")
+        path = topic_file(self.ctx.state_dir, butler_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"topic_id": butler_id, "chat_id": "oc_chat", "root_id": "",
+                                    "workspace_name": self.ctx.workspace_name, "workdir": str(self.ctx.workdir)}))
+        remember_topic_message(self.ctx.state_dir, butler_id, "oc_chat", "edit-om_b1-2000")
+        remember_topic_message(self.ctx.state_dir, butler_id, "oc_chat", "recall-om_b1")
+        with mock.patch("covey.core.butler.enabled", return_value=True):
+            edited_ctx = context_for_topic(self.ctx, {"chat_id": "oc_chat", "message_id": "edit-om_b1-2000"}, lambda d: d)
+            recalled_ctx = context_for_topic(self.ctx, {"chat_id": "oc_chat", "message_id": "recall-om_b1"}, lambda d: d)
+        self.assertEqual((edited_ctx.topic_id, edited_ctx.reply_to_message_id), (butler_id, "om_b1"))
+        self.assertEqual((recalled_ctx.topic_id, recalled_ctx.reply_to_message_id), (butler_id, ""))

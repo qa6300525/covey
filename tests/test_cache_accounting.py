@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from support import requires_extension, make_job
+from support import make_job
 from support.fake_lark import FakeCardKit
 from support.cards import panel_title, trace_panel
 from covey.backends.codex.usage import CodexTurnUsage
@@ -28,16 +28,6 @@ class CacheAccountingTests(unittest.TestCase):
   self.assertEqual((events[-1]['input_tokens'],events[-1]['cache_read_tokens'],events[-1]['cache_write_tokens']),(100,60,30))
   u.update('two',{'input_tokens':10,'output_tokens':1},3)
   self.assertIsNone(events[-1]['cache_read_tokens'])
- @requires_extension()
- def test_maso_cached_tokens_are_subset_and_missing_is_unknown(self):
-  from covey_internal.maso.progress import ProgressReporter
-  rows=[];u=ProgressReporter('run','root','.',lambda k,**d:rows.append(d))
-  ctx=NS(agent_id='root')
-  one=NS(id='one',role='assistant',usage={'prompt_tokens':100,'completion_tokens':5,'cached_tokens':70})
-  u.usage(ctx,one);u.usage(ctx,one)
-  self.assertEqual(len(rows),1);self.assertEqual(rows[-1]['cache_read_tokens'],70)
-  u.usage(ctx,NS(id='two',role='assistant',usage={'prompt_tokens':100,'completion_tokens':5}))
-  self.assertIsNone(rows[-1]['cache_read_tokens']);self.assertEqual(rows[-1]['input_tokens'],200)
  def test_trace_persists_cache_but_rejects_invalid_or_partial_counts(self):
   t=ToolTrace();base={'input_tokens':100,'output_tokens':10,'measured_output_tokens':10,'generation_seconds':1}
   t.accept('token_usage',{**base,'cache_read_tokens':80,'cache_write_tokens':20})
@@ -58,27 +48,6 @@ class CacheAccountingTests(unittest.TestCase):
    self.assertIsNone(task_details_panel(job,usage),usage)
   self.assertEqual(task_details_text(NS(job_id=3,model='test',timeout=600),None),'超时：600s')
   self.assertIsNone(task_details_panel(NS(job_id=3,model='test',timeout=600),None))  # On no card (2026-11-22).
- def test_a_redacted_turn_says_how_many_replacements_without_the_terms(self):
-  import json
-  from covey.app.interaction import Interaction
-  queued=[]
-  app=NS(cards=NS(queue_trace=lambda *a:queued.append(a)))
-  job=make_job(message_id='job',timings={})
-  Interaction._dispatch_structured_event(app,NS(state_dir=Path('/nonexistent')),job,'redaction',
-      {'terms':3,'hits':1234,'requests':2},None)
-  self.assertEqual(len(queued),1)  # Through the process record, as token usage goes.
-  snapshot=json.loads(json.dumps(job.tool_trace.snapshot()))
-  self.assertEqual(snapshot['redaction'],{'terms':3,'hits':1234,'requests':2})
-  def details(usage):return task_details_text(NS(job_id=3,model='test',timeout=0),usage)
-  restored=ToolTrace.restore(snapshot).snapshot()
-  self.assertIn('敏感词脱敏：本轮替换 1,234 处（词表 3 个词）',details(restored))  # 脱敏开 is the box's.
-  empty=task_trace();empty.accept('redaction',{'terms':0,'hits':0,'requests':1})
-  self.assertIn('敏感词脱敏：词表为空，未替换',details(empty.snapshot()))
-  # Not a redacted turn, or counts that are not counts: no line, and nothing kept.
-  for bad in ({},{'terms':2,'hits':-1,'requests':1},{'terms':'2','hits':1,'requests':1},{'terms':True,'hits':1,'requests':1}):
-   t=task_trace();self.assertFalse(t.accept('redaction',bad))
-   self.assertNotIn('redaction',t.snapshot());self.assertNotIn('敏感词',details(t.snapshot()))
-  self.assertNotIn('敏感词',details(None))
  def test_trace_refresh_uses_separate_queue_and_terminal_is_immediate(self):
   from support.world import build_claude_app
   app=build_claude_app()
@@ -93,7 +62,7 @@ class CacheAccountingTests(unittest.TestCase):
   app=build_claude_app()
   progress=NS(card_id='card',element_id='answer',sequence=1,update_failures=0)
   job=make_job(job_id=3,model='test',timeout=0,message_id='message',progress=progress)
-  panel=build_collapsible_markdown_panel('task_details','任务详情',task_details_text(job,{'redaction':{'terms':3,'hits':1,'requests':1}}),
+  panel=build_collapsible_markdown_panel('task_details','任务详情','超时：600s',
                                          'task_details_text')  # A card sent before 2026-11-22 has one.
   with FakeCardKit({}) as lark:
    self.assertTrue(app.cards.set_task_element(NS(profile='test'),job,panel))
@@ -184,7 +153,7 @@ class SubtaskUsageCardTests(unittest.TestCase):
   self.assertIsNone(task_details_panel(NS(job_id=3,model='test',timeout=0),old))
  def test_record_keeps_the_report_beside_the_main_task_fields(self):
   from support.records import saved,state_dir
-  from covey.app.interaction import Interaction
+  from covey.app.clicks.interaction import Interaction
   app=NS(cards=NS(queue_trace=lambda *a:None));job=make_job(message_id='job',timings={})
   state=state_dir(self)
   Interaction._dispatch_structured_event(app,NS(state_dir=state),job,'subtask_usage',{'agents':self.agents(1),'unreported':0,'pending':0},None)

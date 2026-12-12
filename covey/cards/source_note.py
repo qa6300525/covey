@@ -1,11 +1,11 @@
 """The line a topic's thread gets when the owner recalled the message it was opened or handed work from
-(app/source_watch.py): 来源消息已撤回, and 停止 while a task of the topic still runs or waits in the queue."""
+(app/steer/source_watch.py): 来源消息已撤回, and 停止 while a task of the topic still runs or waits in the queue."""
 from __future__ import annotations
 
 from covey.cards.elements import card, item, note, text_button
 from covey.core.jobs import JOB_STOP_ACTION_KIND
 
-RECALLED_LINE = "来源消息已撤回：你撤回了管家据以开这个话题（或交来这件事）的那条消息"
+RECALLED_LINE = "你撤回了这条消息"
 
 
 def recalled_card(job_id=None, message_id="", by=""):

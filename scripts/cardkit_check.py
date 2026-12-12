@@ -26,8 +26,9 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 from covey.cards.elements import element_count  # noqa: E402
+from covey.core import card_limits  # noqa: E402
 
-LIMITS = {"nodes": 200, "bytes": 30000}  # CardKit's bounds for one card: tagged nodes, JSON size.
+LIMITS = card_limits.LIMITS  # CardKit's bounds for one card: tagged nodes, JSON size.
 CARD_KEYS = {"schema", "config", "header", "body", "elements", "i18n_elements", "card_link"}  # Top-level keys of a card.
 CREATE = "/open-apis/cardkit/v1/cards"
 

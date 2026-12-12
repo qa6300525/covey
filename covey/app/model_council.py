@@ -5,10 +5,12 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextlib
 import dataclasses
 import hashlib
 import json
 import logging
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -20,20 +22,82 @@ import urllib.request
 import uuid
 
 from covey.app import council_shared, invited_subagents, model_probe
-from covey.backends.agy import bridge as agy_bridge, judge as agy_judge
-from covey.backends.codex import judge as codex_judge
-from covey.backends.gateway import connection as gateway_conn
-from covey.core import agy_home, backup, butler, butler_settings, gateways, model_council as store_mc, model_health, turn_source
+from covey.core import agy_home, backup, butler, butler_settings, gateways, http_upstream, model_council as store_mc, model_health, turn_source
 from covey.core.checkpoint import read_checkpoint
 from covey.core.harness import AskFailed, READ, RunCallbacks, RunInputs, RunRequest, TOOL_LIMIT, normalize_run_result
 from covey.core.history_storage import append_history, history_lines
 from covey.core.jobs import find_job_record, job_field, job_key
 from covey.core.menu_choice import harness_of
 from covey.core.one_shot import run_lines
+from covey.core.private_home import TempHome, link_entries
 from covey.core.process_env import child_process_env
 from covey.core.state import ensure_private_dir, read_object
 from covey.core.statuses import RUNNING
 from covey.core.topics import remember_topic_message
+
+_NO_REDIRECT = http_upstream.opener()
+_COUNCIL_READ_ONLY_SETTINGS = {"permissions": {"deny": [
+    "write_file(*)", "edit_file(*)", "write_to_file(*)", "replace_file_content(*)", "multi_replace_file_content(*)",
+    "command(*)", "read_url(*)",
+    "search_web(*)", "invoke_subagent(*)", "define_subagent(*)",
+    "run_workflow(*)", "schedule(*)", "manage_task(*)",
+]}}
+_CODEX_COUNCIL_FLAGS = (
+    "features.apps=false", "features.plugins=false", "features.remote_plugin=false", "features.memories=false",
+    "memories.generate_memories=false", "memories.use_memories=false", "features.hooks=false",
+    "features.goals=false", "features.image_generation=false", "features.default_mode_request_user_input=false",
+    'web_search="disabled"', "features.shell_tool=false", "features.multi_agent=false",
+    "features.browser_use=false", "features.computer_use=false", "features.in_app_browser=false",
+    "features.sleep_tool=false", "features.tool_suggest=false", "features.skill_search=false",
+    "features.shell_snapshot=false",
+)
+_CODEX_LEFT_OUT = frozenset({
+    "rules", "hooks", "hooks.json", "plugins", "skills", "memories", "config.toml", "history.jsonl", "AGENTS.md",
+})
+_CODEX_RETRYING_RE = re.compile(r"^\s*(?:re-?connecting|retrying)\b", re.I)
+
+
+def _agy_answer_of(rows) -> str:
+    result = next((row.get("result") for row in rows if row.get("event") == "result"), None)
+    if not isinstance(result, dict):
+        raise AskFailed("bad_output")
+    if result.get("status") != "SUCCESS":
+        error = str(result.get("error") or result.get("status") or "")
+        raise AskFailed("model_error", error[:200])
+    text = result.get("response")
+    if not isinstance(text, str) or not text.strip():
+        raise AskFailed("bad_output")
+    return text
+
+
+def _codex_answer_of(rows) -> str:
+    failed = next((row for row in rows if row.get("type") == "turn.failed"), None) or next(
+        (row for row in rows if row.get("type") == "error" and not _CODEX_RETRYING_RE.search(str(row.get("message") or ""))),
+        None,
+    )
+    if failed is not None:
+        err = failed.get("error") if isinstance(failed.get("error"), dict) else failed
+        detail = str(err.get("message") or err.get("code") or err.get("type") or "")
+        raise AskFailed("model_error", detail[:200])
+    texts = [
+        (row.get("item") or {}).get("text")
+        for row in rows
+        if row.get("type") == "item.completed" and (row.get("item") or {}).get("type") in ("agent_message", "assistant_message")
+    ]
+    text = next((t for t in reversed(texts) if isinstance(t, str) and t.strip()), "")
+    if not text:
+        raise AskFailed("bad_output")
+    return text
+
+
+@contextlib.contextmanager
+def _codex_council_home(state: Path, env: dict):
+    raw_home = str((env or {}).get("CODEX_HOME") or os.environ.get("CODEX_HOME") or "").strip()
+    source = Path(raw_home).expanduser() if raw_home else Path.home() / ".codex"
+    with TempHome(Path(state) / "tmp", "codex-judge-") as home:
+        if source.is_dir():
+            link_entries(source, home, skip=lambda name: name in _CODEX_LEFT_OUT or name.startswith("memories"))
+        yield {**env, "CODEX_HOME": str(home)}
 
 MODEL_TIMEOUT = 180
 GATEWAY_TIMEOUT = 120
@@ -112,7 +176,7 @@ def _release_project_council_ends(state: Path, topic_id: str) -> None:
             return
         import importlib
 
-        importlib.import_module("covey.app.project_loop").release_council_ends(state, topic_id=topic_id)
+        importlib.import_module("covey.app.project.project_loop").release_council_ends(state, topic_id=topic_id)
     except Exception:  # noqa: BLE001 - never break council teardown
         return
 
@@ -425,7 +489,7 @@ _SENSITIVE_FILE_NAMES = frozenset({
     ".pypirc",
 })
 _ENV_SAFE_EXAMPLES = frozenset({".env.example", ".env.sample", ".env.template"})
-_SENSITIVE_SUFFIXES = tuple(backup.CREDENTIALS) + (".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".secret", ".secrets")
+_SENSITIVE_SUFFIXES = tuple(getattr(backup, "CREDENTIALS", (".key", ".pem"))) + (".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".secret", ".secrets")
 
 
 def _is_sensitive_context_path(resolved: Path) -> bool:
@@ -528,7 +592,7 @@ def _extract_gateway_text(body: str) -> str:
 
 def _call_gateway(gateway, model: str, system: str, prompt: str, *, timeout: int = GATEWAY_TIMEOUT) -> tuple[bool, str, str]:
     try:
-        key = gateway_conn.api_key(gateway)
+        key = gateways.api_key(gateway)
     except ValueError:
         return False, "", "authentication_error"
     if not key:
@@ -552,7 +616,7 @@ def _call_gateway(gateway, model: str, system: str, prompt: str, *, timeout: int
         },
     )
     try:
-        with gateway_conn.NO_REDIRECT.open(req, timeout=timeout) as resp:
+        with _NO_REDIRECT.open(req, timeout=timeout) as resp:
             status = int(getattr(resp, "status", 200) or 200)
             body = resp.read(512 * 1024).decode("utf-8", "replace")
             if 200 <= status < 300:
@@ -617,7 +681,7 @@ def ask_council_model(
                     eff_model, _ = _normalize_agy_council_model_effort(model, len(combined))
                     eff_timeout = max(timeout, AGY_LONG_TIMEOUT) if len(combined) >= AGY_LONG_INPUT_CHARS else timeout
                     line = json.dumps({"event": "user", "message": {"content": combined}}, ensure_ascii=False) + "\n"
-                    settings = agy_bridge.COUNCIL_READ_ONLY_SETTINGS
+                    settings = _COUNCIL_READ_ONLY_SETTINGS
                     cmd = [exe, "--output-format", "stream-json", "--input-format", "stream-json",
                            "--disable-slash-commands", "--model", eff_model,
                            "--settings", json.dumps(settings, separators=(",", ":"))]
@@ -629,7 +693,7 @@ def ask_council_model(
                             run_cwd = empty_cwd
                         rows = run_lines(cmd, line, env={**proc_env, "HOME": str(home)}, cwd=str(run_cwd),
                                          limit=eff_timeout, done=lambda row: row.get("event") == "result", skip=("oauth2",))
-                    text = agy_judge.answer_of(rows)
+                    text = _agy_answer_of(rows)
                     ok, code = True, ""
                 except AskFailed as exc:
                     reason = str(exc.reason or "")
@@ -638,13 +702,13 @@ def ask_council_model(
                     ok, text = False, ""
         elif harness == "codex":
             try:
-                flags = [part for flag in codex_judge.FLAGS for part in ("-c", flag)]
+                flags = [part for flag in _CODEX_COUNCIL_FLAGS for part in ("-c", flag)]
                 cmd = [exe, "exec", "--ephemeral", "--skip-git-repo-check", "-s", "read-only", "--color", "never",
                        "--json", "-m", model, *flags, "-c", "developer_instructions=" + json.dumps(system), "-"]
-                with codex_judge.JudgeHome(state, proc_env) as home_env:
+                with _codex_council_home(state, proc_env) as home_env:
                     rows = run_lines(cmd, prompt, env=home_env, cwd=str(cwd), limit=timeout,
                                      done=lambda row: row.get("type") in ("turn.completed", "turn.failed", "error"))
-                text = codex_judge.answer_of(rows)
+                text = _codex_answer_of(rows)
                 ok, code = True, ""
             except AskFailed as exc:
                 reason = str(exc.reason or "")
@@ -715,7 +779,7 @@ def _run_stage0_explorer(
         return local_facts
     sys_prompt = (
         "你是本话题的主模型背景收集助手（Stage 0：评审前事实备料，严格只读）。"
-        "主人即将邀请多个外部模型评审下面的问题，但受邀模型看不到你此前调用工具读过的本地源码与配置。"
+        "用户即将邀请多个外部模型评审下面的问题，但受邀模型看不到你此前调用工具读过的本地源码与配置。"
         "请你快速只读检索或查看与问题直接相关的关键源码/配置文件（最多做 2–4 次精准只读查看，不要发散），"
         "输出一份客观紧凑的《评审背景事实包》（控制在 600–1500 字）：\n"
         "1. 相关核心模块路径、函数/数据结构与当前实现机制；\n"
@@ -910,7 +974,7 @@ def _run_moderator_framing(
     """Step 1 of chatroom: host/moderator model frames the agenda (title, summary, focus_points) and codebase facts in one read-only pass."""
     default_agenda = {
         "title": " ".join(user_prompt.splitlines()[0].split())[:28] or "多模型方案讨论",
-        "summary": "请围绕主人提出的核心问题，结合当前话题上下文分别给出独立方案与风险权衡。",
+        "summary": "请围绕用户提出的核心问题，结合当前话题上下文分别给出独立方案与风险权衡。",
         "focus_points": [],
     }
     if stop_event.is_set():
@@ -927,7 +991,7 @@ def _run_moderator_framing(
 
     sys_prompt = (
         "你是本场多模型讨论聊天室的「主持人」（严格只读）。"
-        "请根据主人的问题与工作区上下文（必要时最多做 2–3 次精准只读文件查看），把讨论议题梳理清楚，避免受邀模型跑偏或缺少代码事实。\n"
+        "请根据用户的问题与工作区上下文（必要时最多做 2–3 次精准只读文件查看），把讨论议题梳理清楚，避免受邀模型跑偏或缺少代码事实。\n"
         "请严格输出一个 JSON 代码块（```json ... ```），格式如下：\n"
         "{\n"
         '  "title": "20字以内的讨论主题短标题",\n'
@@ -940,7 +1004,7 @@ def _run_moderator_framing(
         usr_parts.append(f"## 已知话题与产物元数据\n{local_facts}")
     if history_excerpt:
         usr_parts.append(f"## 近期对话摘录\n{history_excerpt[:6000]}")
-    usr_parts.append(f"## 主人发起讨论的问题\n{user_prompt}")
+    usr_parts.append(f"## 用户发起讨论的问题\n{user_prompt}")
     usr_text = "\n\n".join(usr_parts)
     if harness == "maso":
         ok, out, _, _ = run_council_guest_turn(
@@ -1171,11 +1235,11 @@ def _chatroom_synthesis_prompt(record: dict[str, Any]) -> str:
     transcript = _chatroom_transcript(record, max_chars=18000)
     id_line = f"本次讨论室 ID：`{council_id}`（本话题记录文件：`councils/{council_id}.json`）\n\n" if council_id else ""
     return (
-        f"主人在本话题发起了「多模型讨论聊天室」，原问题如下：\n\n"
+        f"用户在本话题发起了「多模型讨论聊天室」，原问题如下：\n\n"
         f"{id_line}"
         f"> {user_prompt}\n\n"
-        f"以下是主持人议题拆解、各受邀模型的立论与交锋、以及主人中途插话追问的完整聊天室记录：\n\n{transcript}\n\n"
-        "请你作为本话题的主模型（讨论主持人），综合上述所有交锋观点与主人的插话意图，输出最终拍板决断结论，结构清晰：\n"
+        f"以下是主持人议题拆解、各受邀模型的立论与交锋、以及用户中途插话追问的完整聊天室记录：\n\n{transcript}\n\n"
+        "请你作为本话题的主模型（讨论主持人），综合上述所有交锋观点与用户的插话意图，输出最终拍板决断结论，结构清晰：\n"
         "1. **最终决断方案**（直接给出明确可执行的推荐方案）\n"
         "2. **各方核心共识**\n"
         "3. **关键分歧与取舍理由**（点名说明哪位模型提出了什么观点、为何采纳或舍弃）\n"
@@ -1217,11 +1281,11 @@ def _synthesis_prompt(record: dict[str, Any]) -> str:
         sections.append("\n\n".join(tb_lines))
     joined = "\n\n".join(sections)
     return (
-        f"主人在本话题发起了多模型讨论（共 {rounds} 轮），原问题如下：\n\n"
+        f"用户在本话题发起了多模型讨论（共 {rounds} 轮），原问题如下：\n\n"
         f"{id_line}"
         f"> {user_prompt}\n\n"
         f"以下是受邀模型的完整讨论记录：\n\n{joined}\n\n"
-        "请你作为本话题的主模型，结合我们已有的上下文与上述各模型的评审意见，为主人输出最终定稿结论，结构清晰：\n"
+        "请你作为本话题的主模型，结合我们已有的上下文与上述各模型的评审意见，为用户输出最终定稿结论，结构清晰：\n"
         "1. **推荐定稿方案**（清晰可执行）\n"
         "2. **各方共识**\n"
         "3. **关键分歧与取舍**（明确说明哪个模型提出了什么、为什么采纳或不采纳）\n"
@@ -1357,7 +1421,7 @@ def _enqueue_council_synthesis(
         def _custom_mod_worker() -> None:
             sys_synth = (
                 "你是本场多模型讨论聊天室的指定「主持人」（严格只读）。"
-                "请综合各位嘉宾的立论、交锋以及主人的插话偏好，输出结构清晰、可直接执行的最终拍板方案（注明共识结论、采纳取舍与少数派风险提醒）。"
+                "请综合各位嘉宾的立论、交锋以及用户的插话偏好，输出结构清晰、可直接执行的最终拍板方案（注明共识结论、采纳取舍与少数派风险提醒）。"
             )
             model_t, gw_t, _, _ = _record_timeouts(record, state)
             ok_m, out_m, code_m, _ = run_council_guest_turn(
@@ -1541,14 +1605,14 @@ def _run_guest_interjection_pass(
 
     sys_p = (
         "你正在参与「多模型讨论聊天室」的自由追问与交锋环节。"
-        "主人刚刚在讨论室里插话提出了追问或新约束。"
-        "请用紧凑自然的聊天室发言风格直接回应主人的追问（建议 120–380 字，直奔重点，不要重复开场寒暄；"
+        "用户刚刚在讨论室里插话提出了追问或新约束。"
+        "请用紧凑自然的聊天室发言风格直接回应用户的追问（建议 120–380 字，直奔重点，不要重复开场寒暄；"
         "若同时回应某位同行模型，可在首行写 `[回应: 模型名]`）。"
     )
     usr_p = (
         f"# 所属话题：{topic_title or '当前话题'}\n\n"
         f"## 聊天室最新进展摘录\n{transcript_snap[-6000:]}\n\n"
-        f"## 主人刚刚的插话追问\n{combined_text}"
+        f"## 用户刚刚的插话追问\n{combined_text}"
     )
 
     slot_map = {str(p["key"]): idx for idx, p in enumerate(participants, 1)}
@@ -1657,7 +1721,7 @@ _CONVERGENCE_SYSTEM = (
     "规则：\n"
     "1. 各方核心推荐方案与关键前提一致（仅有措辞或细枝末节差异）→ consensus=\"high\"。\n"
     "2. 表面推荐相同但前置条件互斥，或核心方案对立 → consensus=\"medium\" 或 \"low\"，并在 unresolved_focus 写清争点。\n"
-    "3. 只有当分歧取决于主人主观偏好、业务目标取舍或风险授权时，needs_owner 才为 true；纯工程/事实权衡为 false。"
+    "3. 只有当分歧取决于用户主观偏好、业务目标取舍或风险授权时，needs_owner 才为 true；纯工程/事实权衡为 false。"
 )
 
 
@@ -1669,17 +1733,15 @@ def _judge_council_convergence(
     *,
     after_debate: bool = False,
 ) -> dict[str, Any] | None:
-    """Single-track out-of-lock convergence check via ``app/track_judge.py``; returns None if judge unavailable."""
+    """Single-track out-of-lock convergence check via ``app/butler/track_judge.py``; returns None if judge unavailable."""
     if len(replies) < 2:
         return None
     try:
-        from covey.app import track_judge
+        from covey.app import assist
+        from covey.app.butler import track_judge
 
-        apps = getattr(getattr(env, "topics", None), "apps", None) or {}
-        if not track_judge.available(apps):
-            return None
-        backend, ctx = track_judge.tools(apps)
-        if backend is None or ctx is None:
+        topics = getattr(env, "topics", None)
+        if topics is None:
             return None
         participants = {str(p.get("key") or ""): str(p.get("label") or p.get("key") or "") for p in (record.get("participants") or ()) if isinstance(p, dict)}
         stage_name = "交锋后" if after_debate else "首轮立论后"
@@ -1692,7 +1754,7 @@ def _judge_council_convergence(
             lbl = participants.get(k, k)
             lines.append(f"### {lbl}\n{str(body or '').strip()[:1500]}")
         cwd = workdir if (workdir is not None and workdir.is_dir()) else Path.cwd()
-        raw = track_judge.ask(_CONVERGENCE_SYSTEM, "\n\n".join(lines), backend=backend, ctx=ctx, limit=18.0, cwd=cwd)
+        raw = assist.ask(assist.TRACK, _CONVERGENCE_SYSTEM, "\n\n".join(lines), topics=topics, limit=18.0, cwd=cwd)
         obj = json.loads(track_judge.answer_text(raw, "claude"))
         if not isinstance(obj, dict):
             return None
@@ -2073,7 +2135,7 @@ def _chatroom_step_opening(
         usr_open_parts.append(f"## 主持人提供的背景事实包\n{context_brief[:brief_limit]}")
     if history_excerpt:
         usr_open_parts.append(f"## 话题已有对话上下文\n{history_excerpt[:8000]}")
-    usr_open_parts.append(f"## 主人提出的问题\n{user_prompt}{focus_block}")
+    usr_open_parts.append(f"## 用户提出的问题\n{user_prompt}{focus_block}")
     usr_open = "\n\n".join(usr_open_parts)
 
     r1_ok: dict[str, str] = {}
@@ -2545,7 +2607,7 @@ def _run_chatroom_council_bg(
                 queued_early = [it for it in queued_early if (it.get("target_keys") or ())]
                 early_owner_note = ""
                 if broadcast_early:
-                    early_owner_note = "\n\n## 主人刚刚补充的插话（请一并回应）\n" + "\n".join(
+                    early_owner_note = "\n\n## 用户刚刚补充的插话（请一并回应）\n" + "\n".join(
                         str(it.get("text") or "") for it in broadcast_early if str(it.get("text") or "").strip()
                     )
                 unresolved_focus = str((convergence or {}).get("unresolved_focus") or "").strip()
@@ -2943,7 +3005,7 @@ def start_council(
 ) -> str:
     """Validate and start a multi-model council inside ``topic_id``; returns user-facing receipt message."""
     from covey.app.launch_models import available_models
-    from covey.app.web_launch import base_app
+    from covey.app.web.web_launch import base_app
     from covey.core.menu_choice import tiers
 
     text = str(payload.get("text") or payload.get("prompt") or "").strip()
@@ -3432,12 +3494,12 @@ def decide_council(
         for e in cur.get("entries") or ():
             if e.get("status") in ("pending", "running"):
                 e["status"] = "skipped"
-                e["error"] = "主人提前发起决断"
+                e["error"] = "用户提前发起决断"
                 e["ended_at"] = now
         for m in cur.get("messages") or ():
             if isinstance(m, dict) and m.get("status") in ("pending", "running"):
                 m["status"] = "skipped"
-                m["error"] = "主人提前发起决断"
+                m["error"] = "用户提前发起决断"
                 m["ended_at"] = now
         cur["status"] = "synthesizing"
         cur["stage"] = "synthesizing"
@@ -3587,7 +3649,7 @@ def _notify_council_skipped(topic_app, state: Path, chat_id: str, topic_id: str,
 
 
 def after_runner(gateway, job, ctx) -> None:
-    """Bridge hook after a task runner exits (app/detached.py council_after): when an ordinary or project-member
+    """Bridge hook after a task runner exits (app/turns/detached.py council_after): when an ordinary or project-member
     topic finishes ``done`` with a ``council`` handoff block in its checkpoint, start a native council idempotently.
     Never raises."""
     topic_app = None

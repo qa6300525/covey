@@ -12,7 +12,6 @@ from covey.core import project_memory, projects
 from covey.core.checkpoint import checkpoint_delivery, checkpoint_steps, read_checkpoint
 from covey.core.history_storage import history_lines
 from covey.core.jobs import job_key, topic_job_records
-from covey.core.redaction import topic_redaction
 from covey.core.state import read_object
 from covey.core.statuses import ENDED
 
@@ -49,14 +48,8 @@ def claim_topic_start(topic_id: str):
 
 
 def check_redaction(state: Path, topic_id: str, action: str) -> None:
-    """Fail-closed guard: model council and @-model subagents bypass the redaction relay, so a topic with
-    sensitive-term redaction on (or whose setting cannot be read) must never send prompts out here."""
-    try:
-        redacting = bool(topic_redaction(state, topic_id))
-    except ValueError:
-        raise ValueError(f"本话题的敏感词脱敏配置无法读取，已禁止发起{action}，避免敏感词明文外泄") from None
-    if redacting:
-        raise ValueError(f"本话题开着敏感词脱敏，暂不支持发起{action}（多模型与子 Agent 不走脱敏中继，避免敏感词明文外泄）")
+    """No-op after upstream retired sensitive-term redaction."""
+    return None
 
 
 def human_error(code: str, detail: str = "") -> str:
@@ -135,7 +128,7 @@ def local_topic_facts(state: Path, topic_id: str) -> str:
             # relay: lines marked ``redacted`` and settled history rows (done/superseded) are always excluded.
             mems = []
             try:
-                from covey.app import project_context
+                from covey.app.project import project_context
 
                 tctx = SimpleNamespace(state_dir=state, topic_id=topic_id,
                                        history_path=state / "topics" / str(topic_id) / "history.jsonl")

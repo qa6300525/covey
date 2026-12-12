@@ -14,13 +14,17 @@ order, and answers a ``Decision(action, target, why)``; the first rule that matc
 5. it quotes something that ended (an answer, a relay, the owner's own old message): ``new``, a follow-up on its own track;
 6. no quote, exactly one track waits for an answer, and the text is short with no question mark or is an option
    (OPTION_WORDS): ``merge`` into it as the answer;
-7. no quote, only attachments or a link (``bare``): ``merge`` into the newest track;
+7. no quote, only attachments, a forward or a link (``bare``): ``merge`` into the newest non-paused track only when
+   the owner spoke to it within BARE_MERGE_SECONDS (or FORWARD_MERGE_SECONDS for a merged forward), else ``new``;
 8. no quote, the newest track's last owner message is less than CORRECTION_SECONDS old and the text starts with a
    CORRECTION_PREFIXES word: ``merge`` into the newest track;
-9. the rest: ``ask_judge`` (app/track_judge.py asks a small model); with ``judge`` false (switch off, the topic
-   redacts, no model) it is ``new``.
+9. the rest: ``ask_judge`` (app/butler/track_judge.py asks a small model); with ``judge`` false (switch off, no model) it is ``new``.
 
-Who a quote points at is the caller's work (app/butler_tracks.py reads the topic aliases and the supplement delivery
+Rules 6 to 9 only see the tasks an unquoted message may join (``LiveJob.joins``, core/turn_source.py Behavior.joinable): a
+turn the Bridge started for the owner (a handover, "↪ T12 转给管家") takes his words only when he quotes it (rule 4). With
+none of those live, the message is ``new`` (why ``UNJOINED``) and the small model is not asked (T957).
+
+Who a quote points at is the caller's work (app/butler/butler_tracks.py reads the topic aliases and the supplement delivery
 records); this module reads no file and calls no interface. A quote it cannot place (``unknown``) skips rules 3 to 8:
 it is not a plain message, and not what any of them recognises, so only the judge or ``new`` may decide it.
 
@@ -70,9 +74,19 @@ OPTION_PATTERNS = (
 )
 QUESTION_MARKS = ("?", "？")
 
+# Rule 7: a bare message (only attachments, forward or link) merges into the newest non-paused track only if the owner
+# spoke to it recently, preventing an older running task from hijacking a fresh attachment or forward. Merged forwards
+# use a tighter window than ordinary images/files/links because they more often start a separate topic.
+BARE_MERGE_SECONDS = 60
+FORWARD_MERGE_SECONDS = 30
+
 # Rule 8: a correction of what the owner just said, started within CORRECTION_SECONDS of it.
-CORRECTION_SECONDS = 60
-CORRECTION_PREFIXES = ("不对", "不是", "错了", "我是说", "我的意思是", "补充", "另外", "改成", "换成", "等一下", "对，", "对,")
+CORRECTION_SECONDS = 180
+CORRECTION_PREFIXES = ("不对", "不是", "错了", "我是说", "我的意思是", "补充", "另外", "改成", "换成", "等一下", "对，", "对,",
+                       "再补一句", "刚才那条", "接着刚才")
+
+# Why a message that quotes nothing is ``new`` when no live task may take it (each is a turn the Bridge started).
+UNJOINED = "unjoined"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -88,6 +102,7 @@ class LiveJob:
     started_at: float = 0
     last_owner_at: float = 0
     number: int = 0
+    joins: bool = True  # A message that quotes nothing may join it (rules 6 to 9); False: only by a quote (rule 4).
 
 
 @dataclasses.dataclass(frozen=True)
@@ -105,7 +120,7 @@ class Quote:
 class Message:
     """What the caller assembles for ``route``. ``live`` is the family's tasks that have not ended, in any order;
     ``now`` epoch seconds; ``bare`` the message is only a forward, images, files or a link (core/butler.py
-    bare_message); ``judge`` whether a small model may be asked (the judge switch, no redaction, a model to call)."""
+    bare_message); ``judge`` whether a small model may be asked (the judge switch, a model to call)."""
 
     text: str
     live: tuple[LiveJob, ...] = ()
@@ -114,13 +129,15 @@ class Message:
     now: float = 0
     bare: bool = False
     judge: bool = True
+    forward: bool = False  # True when a bare message is a merged forward (tighter Rule 7 window).
 
 
 @dataclasses.dataclass(frozen=True)
 class Decision:
     """``target`` is a track (a slot number) or None; ``why`` the rule's number ("1" to "9") as a string. ``job_id``
     is the task the decision is about when there is one; ``text`` replaces the message's text as the request (rule 3
-    only); ``answers`` marks a merge into a track that waits for an answer."""
+    only); ``answers`` marks a merge into a track that waits for an answer; ``guessed``: a stop word quoting no task,
+    which stops the newest (its reply says how to go on if that was not the one)."""
 
     action: str
     target: int | None = None
@@ -128,6 +145,7 @@ class Decision:
     job_id: str = ""
     text: str = ""
     answers: bool = False
+    guessed: bool = False
 
 
 def squash(text: str) -> str:
@@ -164,7 +182,7 @@ def route(message: Message) -> Decision:
 
     if sentence in STOP_WORDS and len(sentence) <= STOP_MAX:
         job = target or newest(live)
-        return Decision(STOP, job.track, "2", job.job_id)
+        return Decision(STOP, job.track, "2", job.job_id, guessed=target is None)
     if quote.kind == Q_MERGED and sentence in ALONE_WORDS:
         return Decision(NEW, None, "3", quote.job_id, quote.text.strip() or text)
     if quote.kind == Q_LIVE and target is not None:
@@ -175,13 +193,20 @@ def route(message: Message) -> Decision:
     if quote.kind == Q_UNKNOWN:
         return Decision(ASK_JUDGE if message.judge else NEW, None, "9")
 
-    paused = [job for job in live if job.phase == PAUSED]
+    joinable = tuple(job for job in live if job.joins)
+    if not joinable:
+        return Decision(NEW, None, UNJOINED)
+    paused = [job for job in joinable if job.phase == PAUSED]
     if len(paused) == 1 and not message.bare and text and not any(mark in text for mark in QUESTION_MARKS) and (
             len(text) <= ANSWER_MAX or is_option(sentence)):
         return Decision(MERGE, paused[0].track, "6", paused[0].job_id, answers=True)
-    latest = newest(live)
+    latest = newest(joinable)
     if message.bare:
-        return Decision(MERGE, latest.track, "7", latest.job_id)
+        window = FORWARD_MERGE_SECONDS if message.forward else BARE_MERGE_SECONDS
+        if (latest.phase != PAUSED and latest.last_owner_at
+                and 0 <= message.now - latest.last_owner_at <= window):
+            return Decision(MERGE, latest.track, "7", latest.job_id)
+        return Decision(NEW, None, "7")
     if (latest.last_owner_at and 0 <= message.now - latest.last_owner_at < CORRECTION_SECONDS
             and text.startswith(CORRECTION_PREFIXES)):
         return Decision(MERGE, latest.track, "8", latest.job_id)

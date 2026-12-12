@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import signal
 import tempfile
 import threading
 import time
@@ -10,9 +11,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from covey.app.cards import STOPPING
-from covey.app.task_card import StreamingReply
-from covey.app.recovery_cards import recovery_card
+from covey.app.clicks.cards import STOPPING
+from covey.app.clicks.task_card import StreamingReply
+from covey.app.turns.recovery_cards import recovery_card
 from covey.cards.review import stopped_sentence
 from covey.cards.task_status import status_markdown
 from covey.cards.ui import state_pill
@@ -41,6 +42,135 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
         record = next(r for r in self.app.harness.topic_records(ctx, "oc_chat") if r["job_id"] == jobs[1].job_id)
         self.assertEqual((record["status"], record.get("never_started")), ("cancelled", True))
         self.assertEqual(len(self.backend.calls), 0)
+        self.assertEqual(record.get("cancel_requested_by"), "card")  # His click on the queued task's card (T990).
+
+    def test_a_queued_task_taken_out_by_a_lead_says_so(self):
+        """T990: a queued task cancelled by a lead's stop (``by`` lead) said nobody and was read as the owner's own stop."""
+        self.receive("om_a", "one")
+        self.receive("om_a2", "two", root="om_a")
+        jobs = list(self.app.runtime.jobs.queue.queue)
+        ctx = self.topic("om_a")
+        self.app.controls.cancel_reply_job_from_card(ctx, {"job_id": str(jobs[1].job_id), "by": "lead"}, "oc_chat", "cancel")
+        self.app.process_reply_job(jobs[1], ctx)
+        record = next(r for r in self.app.harness.topic_records(ctx, "oc_chat") if r["job_id"] == jobs[1].job_id)
+        self.assertEqual((record["status"], record.get("cancel_requested_by")), ("cancelled", "lead"))
+        from covey.core.jobs import owner_stopped
+        self.assertFalse(owner_stopped(record))
+
+    def test_a_running_task_a_lead_stopped_keeps_the_why_in_its_status_line(self):
+        """A lead's stop with a why (app/project/project_clicks.py stop_task): the job and its record keep it, and the stopped
+        turn's status line says it (app/turns/worker.py, core/turn_words.py stop_line)."""
+        from covey.app.turns.worker import _turn_from_exception
+        from covey.core.harness import JobCancelled
+        self.receive("om_a", "one")
+        job = list(self.app.runtime.jobs.queue.queue)[0]
+        job.execution_started = True
+        ctx = self.topic("om_a")
+        with FakeCardKit():
+            self.app.controls.cancel_reply_job_from_card(
+                ctx, {"job_id": str(job.job_id), "by": "lead", "why": "和 T12 重了"}, "oc_chat", "cancel")
+        self.assertEqual((job.cancel_requested_by, job.cancel_why), ("lead", "和 T12 重了"))
+        record = next(r for r in self.app.harness.topic_records(ctx, "oc_chat") if r["job_id"] == job.job_id)
+        self.assertEqual(record.get("cancel_why"), "和 T12 重了")
+        self.assertEqual(_turn_from_exception(JobCancelled("stop"), job, False)["status_message"],
+                         "负责人停下了这一轮：和 T12 重了")
+
+    def stop_click(self, ctx, job, operator, kind="task"):
+        """停止 on ``job``'s task card (or its 派发卡, ``kind`` "dispatch") clicked by ``operator``; the job's record after."""
+        from covey.cards.dispatch_card import STOP_KIND
+        from covey.core.jobs import job_stop_action_value
+        value = (job_stop_action_value(job) if kind == "task"
+                 else {"kind": STOP_KIND, "topic_id": ctx.topic_id, "job_id": str(job.job_id)})
+        event = {"chat_id": "oc_chat", "event_id": f"stop-{operator}", "message_id": "om_card", "operator_id": operator,
+                 "action_value": value}
+        with FakeCardKit():
+            self.assertTrue((self.app.controls.stop_action if kind == "task" else self.app.controls.dispatch_stop)(ctx, event))
+        return next(r for r in self.app.harness.topic_records(ctx, "oc_chat") if r["job_id"] == job.job_id)
+
+    def test_a_group_members_stop_is_his_not_the_owners(self):
+        """A2: 停止 clicked by a group member in an open group was kept as "card", the owner's own (已停止, not 停住了),
+        and nothing said who. It is MEMBER now, with who clicked; core/look.py reads it as 停住了."""
+        from covey.core import look
+        from covey.core.jobs import MEMBER, STOP_SOURCES, owner_stopped
+        job, ctx = self.running_with_card()
+        record = self.stop_click(ctx, job, "ou_member")
+        self.assertEqual((job.cancel_requested_by, job.cancel_requested_by_id), (MEMBER, "ou_member"))
+        self.assertEqual((record["status"], record["cancel_requested_by"], record["cancel_requested_by_id"]),
+                         ("cancel_requested", "member", "ou_member"))
+        self.assertIn(MEMBER, STOP_SOURCES)
+        self.assertNotIn(MEMBER, look.OWNER_STOPS)
+        stopped = {**record, "status": "cancelled"}
+        self.assertFalse(owner_stopped(stopped))
+        self.assertEqual(look.record_tone(stopped), "stopped")  # 停住了
+
+    def test_the_owners_stop_click_is_his_as_before(self):
+        """His click, from any of his accounts (app/access.py is_owner), is "card" as before, and adds nothing to the record."""
+        import dataclasses
+        from covey.core import look
+        self.app.runtime.access.spaces = dataclasses.replace(self.app.runtime.access.spaces,
+                                                             owner_accounts=frozenset({"ou_user_alt"}))
+        for n, operator in enumerate(("ou_user", "ou_user_alt")):
+            with self.subTest(operator=operator):
+                self.receive(f"om_o{n}", "one")  # A topic and a record of its own each.
+                job = self.app.runtime.jobs.queue.get_nowait()
+                job.execution_started = True
+                job.progress = StreamingReply(f"card-{n}", f"om_card{n}", sequence=1)
+                ctx = self.topic(f"om_o{n}")
+                record = self.stop_click(ctx, job, operator)
+                self.assertEqual(record["cancel_requested_by"], "card")
+                self.assertNotIn("cancel_requested_by_id", record)
+                self.assertEqual(look.record_tone({**record, "status": "cancelled"}), "cancelled")  # 已停止
+
+    def test_a_group_member_taking_a_queued_task_out_is_not_the_owner(self):
+        from covey.core import look
+        from covey.core.jobs import job_stop_action_value
+        self.receive("om_a", "one")
+        self.receive("om_a2", "two", root="om_a")
+        jobs = list(self.app.runtime.jobs.queue.queue)
+        ctx = self.topic("om_a")
+        event = {"chat_id": "oc_chat", "event_id": "cancel", "message_id": "om_card", "operator_id": "ou_member",
+                 "action_value": job_stop_action_value(jobs[1])}
+        self.assertTrue(self.app.controls.stop_action(ctx, event))
+        self.app.process_reply_job(jobs[1], ctx)
+        record = next(r for r in self.app.harness.topic_records(ctx, "oc_chat") if r["job_id"] == jobs[1].job_id)
+        self.assertEqual((record["status"], record.get("never_started"), record["cancel_requested_by"],
+                          record["cancel_requested_by_id"]), ("cancelled", True, "member", "ou_member"))
+        self.assertEqual(look.record_tone(record), "stopped")
+        self.assertEqual(len(self.backend.calls), 0)
+
+    def test_a_group_members_stop_on_a_dispatch_card_is_his_too(self):
+        job, ctx = self.running_with_card()
+        record = self.stop_click(ctx, job, "ou_member", kind="dispatch")
+        self.assertEqual((record["cancel_requested_by"], record["cancel_requested_by_id"]), ("member", "ou_member"))
+
+    def test_group_retry_and_stop_auto_retry_put_operator_by_line(self):
+        from covey.core.groups import save_group
+        from covey.core.spaces import note_group
+        self.receive("om_fail", "run check")
+        job = self.app.runtime.jobs.queue.get_nowait()
+        self.app.runtime.unregister_reply_job(job)
+        ctx = self.topic("om_fail")
+        save_group(ctx.state_dir, "oc_chat", lambda rec: {**rec, "active": True, "external": False})
+        note_group(ctx.state_dir, "oc_chat", names={"ou_member": "张三"})
+        upsert_job_record(ctx.state_dir, job.message_id, topic_id=ctx.topic_id, chat_id="oc_chat",
+                          job_id=job.job_id, status="failed", execution_status="failed", backend="claude",
+                          harness_id="claude", kind="chat", user_text="run check", model="claude-sonnet",
+                          effort="medium", model_settings_snapshot=True, auto_retry_state="pending",
+                          card_id="card-fail", card_message_id="om_fail_card", card_sequence=2)
+        stopped = self.app.controls.stop_auto_retry(ctx, "oc_chat", job.job_id, operator_id="ou_member")
+        self.assertRegex(stopped, r"张三 · \d\d:\d\d")
+        replaced = []
+        with mock.patch.object(self.app.cards, "replace_record_card",
+                               side_effect=lambda c, rec, card: replaced.append(card) or True), \
+                mock.patch.object(self.app.cards, "create_streaming_reply", return_value=None):
+            retried = self.app.controls.retry_topic(ctx, "oc_chat", "ev-retry", job_id=job.job_id,
+                                                    operator_id="ou_member")
+        self.assertRegex(retried, r"张三 · \d\d:\d\d")
+        self.assertEqual(len(replaced), 1)
+        self.assertRegex(json.dumps(replaced[0], ensure_ascii=False), r"张三 · \d\d:\d\d")
+        updated = find_job_record(ctx.state_dir, job.message_id)
+        self.assertEqual(updated.get("retried_by_id"), "ou_member")
+        self.assertTrue(updated.get("retried_at"))
 
     def running_with_card(self):
         self.receive("om_a", "one")
@@ -54,7 +184,7 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
         # looked at the stop; Claude ran on. The stop SIGTERMs the backend's group once HARD_STOP_AFTER has passed.
         import signal
         import subprocess
-        from covey.app import task_controls
+        from covey.app.clicks import task_controls
         job, ctx = self.running_with_card()
         job.backend_process = subprocess.Popen(["sleep", "30"], start_new_session=True)
         self.addCleanup(lambda: job.backend_process.poll() is None and job.backend_process.kill())
@@ -65,7 +195,7 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
         self.assertTrue(any("SIGTERM job=#" in line for line in self.logs), self.logs)
 
     def test_a_backend_that_ended_gets_no_signal(self):
-        from covey.app import task_controls
+        from covey.app.clicks import task_controls
         process = mock.Mock(**{"poll.return_value": 0})
         with mock.patch.object(task_controls, "signal_group") as signal_group:
             timer = task_controls.hard_stop_later(SimpleNamespace(job_id=1, backend_process=process), self.logs.append, 0.01)
@@ -73,11 +203,35 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
         signal_group.assert_not_called()
         self.assertIsNone(task_controls.hard_stop_later(SimpleNamespace(job_id=1, backend_process=None), self.logs.append))
 
+    def test_hard_stop_escalates_to_sigkill_when_process_ignores_sigterm(self):
+        from covey.app.clicks import task_controls
+        process = mock.Mock(**{"poll.return_value": None})
+        sent = []
+        done = threading.Event()
+
+        def record_signal(_proc, sig):
+            sent.append(sig)
+            if sig == signal.SIGKILL:
+                done.set()
+
+        with mock.patch.object(task_controls, "signal_group", side_effect=record_signal):
+            timer = task_controls.hard_stop_later(
+                SimpleNamespace(job_id=9, backend_process=process), self.logs.append, after=0.01, kill_after=0.02
+            )
+            timer.join(5)
+            self.assertTrue(done.wait(2.0), sent)
+        self.assertEqual(sent, [signal.SIGTERM, signal.SIGKILL])
+        self.assertTrue(any("SIGKILL job=#9" in line for line in self.logs), self.logs)
+
     def test_stop_changes_the_top_of_the_card_in_its_first_write(self):
         job, ctx = self.running_with_card()
         with FakeCardKit() as lark:
             self.app.controls.cancel_reply_job_from_card(ctx, {"job_id": str(job.job_id)}, "oc_chat", "stop")
-        first = lark.calls[0]
+        # A card still streaming (a run younger than 180 s) is taken out of streaming first (A6): a stop does not change
+        # a card in streaming mode. Then the top, in one batch.
+        off, first = lark.calls[:2]
+        self.assertEqual((off.method, off.path), ("PATCH", "/open-apis/cardkit/v1/cards/card-a/settings"))
+        self.assertEqual(json.loads(off.data["settings"]), {"config": {"streaming_mode": False}})
         self.assertEqual((first.method, first.path), ("POST", "/open-apis/cardkit/v1/cards/card-a/batch_update"))
         status, buttons = json.loads(first.data["actions"])
         self.assertEqual(status["action"], "update_element")
@@ -91,26 +245,38 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
 
     def test_a_card_without_the_action_row_still_shows_stopping_first(self):
         job, ctx = self.running_with_card()
-        with FakeCardKit(side_effect=[None] + [{"code": 0}] * 20) as lark:  # Old card: the batch is refused.
+        # Streaming off, then the batch is refused (an old card).
+        with FakeCardKit(side_effect=[{"code": 0}, None] + [{"code": 0}] * 20) as lark:
             self.app.controls.cancel_reply_job_from_card(ctx, {"job_id": str(job.job_id)}, "oc_chat", "stop")
-        self.assertTrue(lark.calls[1].path.endswith("/elements/activity"))
-        self.assertEqual(json.loads(lark.calls[1].data["partial_element"])["content"], status_markdown(STOPPING))
-        self.assertTrue(lark.calls[2].path.endswith("/elements/action_row"))
-        self.assertFalse([c for c in lark.calls if "📌 阶段" in json.dumps(c.data, ensure_ascii=False)])
+        self.assertTrue(lark.calls[2].path.endswith("/elements/activity"))
+        self.assertEqual(json.loads(lark.calls[2].data["partial_element"])["content"], status_markdown(STOPPING))
+        self.assertTrue(lark.calls[3].path.endswith("/elements/action_row"))
+        self.assertFalse([c for c in lark.calls if "阶段：正在停" in json.dumps(c.data, ensure_ascii=False)])
 
     def test_a_stop_shown_at_the_top_leaves_the_body_alone(self):
-        # S29 client run: "📌 阶段：正在停止" stayed in the body for about 1 s after "⏹ 已停止".
+        # S29 client run: "📌 阶段：正在停…" stayed in the body for about 1 s after "⏹ 已停止".
         job, ctx = self.running_with_card()
         with FakeCardKit() as lark:
             self.app.controls.cancel_reply_job_from_card(ctx, {"job_id": str(job.job_id)}, "oc_chat", "stop")
-        self.assertEqual(len(lark.calls), 1)  # The batch alone: status line and buttons.
+        # Streaming off, then the batch alone: status line and buttons.
+        self.assertEqual([c.path.rsplit("/", 1)[-1] for c in lark.calls], ["settings", "batch_update"])
         self.assertTrue(job.cancel_event.is_set())
+
+    def test_a_stop_of_a_task_without_a_card_names_it_and_a_guessed_one_says_how_to_go_on(self):
+        # F-B5: the text reply quotes the first 24 characters of the request; a stop word that quoted no task adds how to go on.
+        from covey.app.clicks.task_controls import guessed_note, stopped_brief
+        job = SimpleNamespace(user_text="把重试改成指数退避，  顺便补一下单元测试和文档说明，再跑一遍全量")
+        self.assertEqual(stopped_brief(job), "「把重试改成指数退避， 顺便补一下单元测试和文档说…」")
+        self.assertEqual(stopped_brief(SimpleNamespace(user_text="")), "")
+        self.assertEqual(stopped_brief(SimpleNamespace(user_text="[Bridge 唤醒] 专项有新回执，请接着处理")), "")
+        self.assertEqual(guessed_note({"guess": "1"}), "停错了的话，回一句“接着做”。")
+        self.assertEqual(guessed_note({}), "")
 
     def test_a_card_without_the_status_line_says_stopping_in_its_body(self):
         job, ctx = self.running_with_card()
-        with FakeCardKit(side_effect=[None, None] + [{"code": 0}] * 20) as lark:  # No batch, no status line.
+        with FakeCardKit(side_effect=[{"code": 0}, None, None] + [{"code": 0}] * 20) as lark:  # No batch, no status line.
             self.app.controls.cancel_reply_job_from_card(ctx, {"job_id": str(job.job_id)}, "oc_chat", "stop")
-        body = [c for c in lark.calls if "📌 阶段：正在停止" in json.dumps(c.data, ensure_ascii=False)]
+        body = [c for c in lark.calls if "阶段：正在停…" in json.dumps(c.data, ensure_ascii=False)]
         self.assertEqual(len(body), 1)
         self.assertTrue(job.action_controls_removed)
 
@@ -146,7 +312,7 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
         self.assertEqual([c.path.rsplit("/", 1)[-1] for c in lark.calls], ["batch_update", "answer", "activity"])
 
     def test_the_queued_text_is_never_cleared_over_an_answer(self):
-        from covey.app.interaction import _show_answer_snapshot
+        from covey.app.clicks.interaction import _show_answer_snapshot
         job, ctx = self.running_with_card()
         job.body_clear_pending = True
         with FakeCardKit() as lark:
@@ -161,7 +327,7 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
     def test_an_empty_answer_so_far_leaves_the_body_blank(self):
         # T182 #1128: Claude's empty snapshot at each tool start wrote 正在处理… under a status line
         # that already said 执行中.
-        from covey.app.interaction import _show_answer_snapshot
+        from covey.app.clicks.interaction import _show_answer_snapshot
         job, ctx = self.running_with_card()
         with FakeCardKit() as lark:
             _show_answer_snapshot(self.app.cards, ctx, job, {"text": ""})
@@ -171,7 +337,7 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
     def test_a_streamed_answer_over_the_cards_size_still_lets_the_run_end_on_the_card(self):
         # #1150 (T202): 5,000 numbers streamed, PATCH …/elements/answer refused three times with 200860
         # card over max size, the card disabled and the top stuck at 执行中 · 已运行 33 秒.
-        from covey.app.interaction import _show_answer_snapshot
+        from covey.app.clicks.interaction import _show_answer_snapshot
         from covey.feishu.transport import Failure, set_failure
         job, ctx = self.running_with_card()
 
@@ -189,7 +355,8 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
             self.assertFalse(job.progress.disabled)
             self.assertTrue(self.app.cards.show_outcome(ctx, job, "有结果"))
         self.assertTrue(self.app.cards.body_cut(job))
-        status, _ = json.loads(lark.calls[-1].data["actions"])
+        self.assertTrue(lark.calls[-1].path.endswith("/settings"))  # Streaming off with the preview, after the outcome.
+        status, _ = json.loads(lark.calls[-2].data["actions"])
         self.assertEqual(json.loads(status["params"]["element"])["content"], status_markdown("有结果"))
 
     def test_a_card_disabled_by_failed_writes_still_gets_its_outcome_once(self):
@@ -199,7 +366,9 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
         with FakeCardKit() as lark:
             self.assertTrue(self.app.cards.show_outcome(ctx, job, "有结果"))
             self.assertTrue(self.app.cards.update_streaming_reply(ctx, job.progress, "↓ 结论", force=True))
-        self.assertEqual([c.path.rsplit("/", 1)[-1] for c in lark.calls], ["batch_update", "answer"])
+        # Its streaming off and its preview with the outcome (A7), here: the close after the delivery skipped a card
+        # disabled again by one more failed write.
+        self.assertEqual([c.path.rsplit("/", 1)[-1] for c in lark.calls], ["batch_update", "settings", "answer"])
         self.assertNotIn("action_row", job.progress.others)  # The row went: the body's room counts it no more.
         # A card closed or replaced stays as it is.
         job, ctx = self.running_with_card()
@@ -333,10 +502,10 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
         # Stopping: 正在停止… beside the tiles and why under them, with the buttons' removal in the same batch.
         with FakeCardKit() as lark:
             self.app.controls.cancel_reply_job_from_card(ctx, {"job_id": str(job.job_id)}, "oc_chat", "stop")
-        actions = json.loads(lark.calls[0].data["actions"])
+        actions = json.loads(lark.calls[1].data["actions"])  # After streaming off.
         self.assertEqual([(a["action"], a["params"].get("element_id")) for a in actions],
                          [("update_element", "activity"), ("update_element", "activity_more"), ("delete_elements", None)])
-        self.assertEqual(json.loads(actions[1]["params"]["element"])["content"], "已收到停止请求，正在中断后台任务。")
+        self.assertEqual(json.loads(actions[1]["params"]["element"])["content"], "收到停止，正在停下后台的任务。")
 
     @staticmethod
     def outputs(call):
@@ -500,7 +669,7 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
             stopping = len(lark.calls)
             self.assertTrue(self.app.cards.show_outcome(ctx, job, "已停止"))  # Not a monitor tick: not held back.
         end = lark.calls[stopping:]
-        self.assertEqual([c.path.rsplit("/", 1)[-1] for c in end], ["activity"])
+        self.assertEqual([c.path.rsplit("/", 1)[-1] for c in end], ["activity", "settings"])  # The outcome's preview too.
         self.assertEqual(json.loads(end[0].data["partial_element"])["content"], status_markdown("已停止"))
         sequences = [c.data["sequence"] for c in lark.calls]
         self.assertEqual(sequences, sorted(set(sequences)))
@@ -540,9 +709,10 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
         # The status line has the time, and a turn without records has nothing to unfold (2026-11-02 review).
         self.assertNotIn("用时", panel)
         self.assertNotIn("查看过程记录", panel)
-        # The result's finalize_trace finds the panel ended: only 任务详情 would be left to write, and with nothing
-        # to say (the 输入/输出 box has the figures since 2026-11-09) it is not.
-        self.assertEqual([c.path.rsplit("/", 1)[-1] for c in end[1:]], [])
+        # Then streaming off with the outcome's preview (show_outcome). The result's finalize_trace finds the panel
+        # ended: only 任务详情 would be left to write, and with nothing to say (the 输入/输出 box has the figures since
+        # 2026-11-09) it is not.
+        self.assertEqual([c.path.rsplit("/", 1)[-1] for c in end[1:]], ["settings"])
         sequences = [c.data["sequence"] for c in lark.calls]
         self.assertEqual(sequences, sorted(set(sequences)))
 
@@ -554,7 +724,7 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
             self.assertTrue(self.app.cards.show_outcome(ctx, job, "已停止", stopped=True))
             end = lark.calls[drawn:]
             self.assertTrue(self.app.cards.finalize_trace(ctx, job, stopped=True))
-        self.assertEqual([c.path.rsplit("/", 1)[-1] for c in end], ["batch_update", "activity"])
+        self.assertEqual([c.path.rsplit("/", 1)[-1] for c in end], ["batch_update", "activity", "settings"])
         self.assertIn("无执行记录", json.dumps(end[0].data, ensure_ascii=False))
         self.assertTrue(job.tool_trace.stopped)
 
@@ -580,7 +750,7 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
 
     def test_task_details_never_go_on_a_card_and_one_sent_before_keeps_its_words(self):
         # The owner, 2026-11-22: 任务详情就没必要了 (the card keeps 本轮请求 and 执行过程). A turn with words for it (a
-        # timeout, redacted terms, its figures) writes none, running or ended, and a card that had one (sent before)
+        # timeout, its figures) writes none, running or ended, and a card that had one (sent before)
         # keeps what it shows: no write of 任务详情, none refused.
         from covey.core.trace import task_trace
         for live in (False, True):
@@ -591,7 +761,6 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
                 job.progress.live_details, job.progress.details_text = live, "token 用量：输入 1 · 输出 1 token" if live else ""
                 job.tool_trace = task_trace()
                 job.tool_trace.accept("token_usage", self.USAGE)
-                job.tool_trace.accept("redaction", {"terms": 3, "hits": 5, "requests": 1})
                 with FakeCardKit() as lark:
                     self.flush(ctx, job)
                     job.tool_trace.accept("tool", {"id": "a", "name": "bash", "status": "running", "detail": "ls",
@@ -648,7 +817,7 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
         render = self.app.cards.render_stream_final
         with FakeCardKit(None) as lark:  # An old card without the status line, or CardKit refused both writes.
             self.assertFalse(self.app.cards.show_outcome(ctx, job, "已停止"))
-        self.assertEqual(len(lark.calls), 2)
+        self.assertEqual(len(lark.calls), 3)  # The batch, the status line and the close, each refused.
         stopped = stopped_sentence(job.job_id) + self.NEXT
         self.assertEqual(render(job, stopped, status="cancelled"), "**已停止**\n" + stopped)
         with FakeCardKit():
@@ -669,9 +838,126 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
         writes = [c.path.rsplit("/", 1)[-1] for c in lark.calls]
         self.assertLess(writes.index("batch_update"), writes.index("answer"))  # The top before the body.
         status, _ = json.loads(lark.calls[writes.index("batch_update")].data["actions"])
-        self.assertEqual(json.loads(status["params"]["element"])["content"], status_markdown("⏹ 已取消排队"))
+        self.assertEqual(json.loads(status["params"]["element"])["content"], status_markdown("已停止 · 没开始就撤下了"))
         # No later write blanks it, and the row is not deleted twice.
         self.assertFalse([c for c in lark.calls if c.path.endswith("/elements/activity") or c.method == "DELETE"])
+
+    def said(self):
+        return [str(call.args[2]) for call in self.app.messenger.send_message.call_args_list]
+
+    def test_cancelling_a_queued_task_turns_its_streaming_off_first_and_says_it_on_the_card_alone(self):
+        # A6: the queued card's close came last, after its top, body and buttons were written. A22: "已取消排队任务 #N，其他
+        # 任务继续。" said again what the card says.
+        self.receive("om_a", "one")
+        job = self.app.runtime.jobs.queue.queue[0]
+        job.progress = StreamingReply("card-q", "om_card", sequence=1)
+        self.app.messenger.send_message.reset_mock()
+        with FakeCardKit() as lark:
+            self.app.controls.cancel_reply_job_from_card(self.topic("om_a"), {"job_id": str(job.job_id)}, "oc_chat",
+                                                         "cancel", others=2)
+        first = lark.calls[0]
+        self.assertEqual((first.method, first.path.rsplit("/", 1)[-1]), ("PATCH", "settings"))
+        self.assertFalse(json.loads(first.data["settings"])["config"]["streaming_mode"])
+        # Its preview ends on what became of it (show_outcome), not written again by the last close.
+        previews = [json.loads(c.data["settings"])["config"].get("summary") for c in lark.calls
+                    if c.path.endswith("/settings")]
+        self.assertEqual(previews[-1], {"content": f"{self.app.cards.summary_label(job)} 已停止 · 没开始就撤下了"})
+        self.assertEqual(len(previews), 2)
+        # The butler's other tracks, which the reply said, are on the card.
+        self.assertIn("还有 2 件事在做。", json.dumps([c.data for c in lark.calls], ensure_ascii=False))
+        self.assertFalse([text for text in self.said() if "已撤下排着的" in text])
+        self.assertTrue(job.progress.stop_shown)
+
+    def test_a_queued_task_whose_card_took_nothing_is_cancelled_in_words(self):
+        self.receive("om_a", "one")
+        job = self.app.runtime.jobs.queue.queue[0]
+        job.progress = StreamingReply("card-q", "om_card", sequence=1)
+        with FakeCardKit(None):  # Every write refused.
+            self.app.controls.cancel_reply_job_from_card(self.topic("om_a"), {"job_id": str(job.job_id)}, "oc_chat",
+                                                         "cancel")
+        self.assertTrue([text for text in self.said() if f"已撤下排着的 #{job.job_id}" in text])
+
+    def test_a_second_stop_says_nothing_beside_a_card_that_says_it_is_stopping(self):
+        # A22: "任务 #N 已经在停了。" under a card that said 正在停止… already.
+        job, ctx = self.running_with_card()
+        with FakeCardKit():
+            self.app.controls.cancel_reply_job_from_card(ctx, {"job_id": str(job.job_id)}, "oc_chat", "stop")
+            self.assertTrue(job.progress.stop_shown)
+            self.app.messenger.send_message.reset_mock()
+            self.app.controls.cancel_reply_job_from_card(ctx, {"job_id": str(job.job_id)}, "oc_chat", "stop-2")
+        self.assertEqual(self.said(), [])
+
+    def test_a_second_stop_is_told_in_words_when_the_card_does_not_say_it(self):
+        job, ctx = self.running_with_card()
+        with FakeCardKit(None):  # The card took none of the stop's writes.
+            self.app.controls.cancel_reply_job_from_card(ctx, {"job_id": str(job.job_id)}, "oc_chat", "stop")
+            self.app.controls.cancel_reply_job_from_card(ctx, {"job_id": str(job.job_id)}, "oc_chat", "stop-2")
+        self.assertFalse(job.progress.stop_shown)
+        self.assertTrue([text for text in self.said() if "已经在停了" in text])
+
+    def test_a_card_sent_before_cards_left_streaming_mode_is_taken_out_of_it_once_and_a_new_one_never_needs_it(self):
+        # B8: a card is sent with streaming off, so a stop and a run's end have nothing to turn off. A card sent by the
+        # release before (``closed_summary`` None) still gets it, once, at the 180 s mark or a stop.
+        job, ctx = self.running_with_card()
+        with FakeCardKit() as lark:
+            self.app.cards.leave_streaming(ctx, job)
+            self.app.cards.leave_streaming(ctx, job)  # Out of streaming with that preview: nothing more to send.
+        self.assertEqual([(c.method, c.path.rsplit("/", 1)[-1]) for c in lark.calls], [("PATCH", "settings")])
+        with FakeCardKit() as lark:  # A stop then changes the top at once.
+            self.assertTrue(self.app.cards.show_stopping(ctx, job))
+        self.assertEqual([c.path.rsplit("/", 1)[-1] for c in lark.calls], ["batch_update"])
+        self.app.cards.streaming = True
+        job.progress = None
+        job.action_controls_removed = False
+        with FakeCardKit({"code": 0, "data": {"card_id": "card-late"}}, sent=("om_late", False)) as lark:
+            progress = self.app.cards.create_streaming_reply(ctx, job, "执行中")
+        job.progress = progress
+        created = json.loads(next(c for c in lark.calls if c.path.endswith("/cards")).data["data"])
+        self.assertFalse(created["config"]["streaming_mode"])
+        self.assertEqual(progress.closed_summary, created["config"]["summary"]["content"])
+        with FakeCardKit() as lark:  # Nothing to turn off on it: neither the 180 s mark nor a stop writes settings first.
+            self.app.cards.leave_streaming(ctx, job)
+            self.assertTrue(self.app.cards.show_stopping(ctx, job))
+        self.assertEqual([c.path.rsplit("/", 1)[-1] for c in lark.calls], ["batch_update"])
+
+    def test_the_outcome_closes_the_card_and_the_one_a_replacement_took_over_from(self):
+        # A7: a replaced card was disabled and never closed; a card disabled again after its last writes skipped the
+        # close after the delivery. The outcome's writes close both, with its preview.
+        from covey.app.clicks.task_card import StreamingCard
+        job, ctx = self.running_with_card()
+        old = job.progress
+        with mock.patch.object(StreamingCard, "create",
+                               side_effect=lambda profile, copy, content: StreamingReply("card-b", "om_card_b", sequence=1)):
+            self.assertTrue(self.app.cards.stream.replace_card(ctx.profile, job, "正文", "failed", "test"))
+        with FakeCardKit() as lark:
+            self.assertTrue(self.app.cards.show_outcome(ctx, job, "有结果"))
+            self.app.cards.close_streaming_reply(ctx, job.progress)  # After the delivery: the preview is the same.
+        closed = {"streaming_mode": False, "summary": {"content": f"{self.app.cards.summary_label(job)} 有结果"}}
+        self.assertEqual([(c.path.split("/")[-2], json.loads(c.data["settings"])["config"]) for c in lark.calls
+                          if c.path.endswith("/settings")], [("card-b", closed), ("card-a", closed)])
+        self.assertTrue(old.disabled)
+
+    def test_a_card_s_status_writes_keep_its_pace_and_a_stop_and_the_end_go_at_once(self):
+        # A8: a task card had no write limit of its own (Feishu takes 10 a second on one card).
+        from covey.core.card_limits import WRITE_BURST
+        job, ctx = self.running_with_card()
+        with FakeCardKit() as lark, mock.patch("covey.app.clicks.task_card.time.sleep") as sleep:
+            for second in range(WRITE_BURST + 1):
+                self.assertTrue(self.app.cards.update_card_activity(ctx, job, f"在做 · 已运行 {second} 秒"))
+            self.assertEqual(sleep.call_count, 1)  # The one past the burst waited its turn, and went.
+            self.assertTrue(self.app.cards.show_stopping(ctx, job))
+            self.assertTrue(self.app.cards.show_outcome(ctx, job, "已停止", stopped=True))
+            self.assertEqual(sleep.call_count, 1)
+        self.assertEqual(len([c for c in lark.calls if c.path.endswith("/elements/activity")]), WRITE_BURST + 2)
+
+    def test_a_run_s_monitor_ends_its_card_s_streaming_through_its_cards(self):
+        from covey.app.turns import worker
+        job, ctx = self.running_with_card()
+        cards = mock.Mock()
+        monitor = worker._task_monitor(ctx, job, cards=cards, runtime=mock.Mock(), record_job_state=mock.Mock(),
+                                       send_text=mock.Mock(), prefix="p")
+        monitor.end_stream()
+        cards.leave_streaming.assert_called_once_with(ctx, job)
 
     def test_an_answered_question_task_says_so_in_its_status_line_and_keeps_what_it_said(self):
         # Repo review U1: the body ("↓ <the reply's lead>") became "已收到回答 · 后续任务 #6 继续处理。结果见下方任务卡。"
@@ -697,9 +983,13 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
                     paint = self.app.controls.acknowledge_waiting_answer(ctx, follow_up)
                     self.assertEqual(lark.calls, [])  # S37: the card waits until the continuation is queued.
                     paint()
-                self.assertEqual([(c.method, c.path.rsplit("/", 1)[-1]) for c in lark.calls], [("PATCH", "activity")])
+                self.assertEqual([(c.method, c.path.rsplit("/", 1)[-1]) for c in lark.calls],
+                                 [("PATCH", "activity"), ("PATCH", "settings")])
                 self.assertEqual(json.loads(lark.calls[0].data["partial_element"])["content"],
                                  status_markdown("↪ 已回答 → #6 · 用时 2分22秒"))  # It said ❓ 需要你回答 · 用时 2 分 22 秒.
+                # Its chat-list preview said 等你 (A7): the topic and what the line says.
+                self.assertEqual(json.loads(lark.calls[1].data["settings"]),
+                                 {"config": {"summary": {"content": "T1 ↪ 已回答 → #6 · 用时 2分22秒"}}})
                 self.assertEqual(find_job_record(ctx.state_dir, key)["status"], "continued")
                 (questions / ("b" * 16 + ".json")).unlink(missing_ok=True)
         with FakeCardKit(side_effect=[None, {"code": 0}]) as lark:  # A card without the status line.
@@ -711,7 +1001,7 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
 
     def test_a_card_with_the_time_tile_does_not_say_its_time_again_once_answered(self):
         # The owner, 2026-11-04 17:54 (T386): ↪ 已回答 → #2794 · 用时 13 分 24 秒 under a 用时 13分24秒 tile.
-        from covey.app.recovery_cards import DASHBOARD_SINCE, answered_line
+        from covey.app.turns.recovery_cards import DASHBOARD_SINCE, answered_line
         record = {"job_id": 5, "elapsed_seconds": 804, "created_at": "2026-11-04T09:00:00Z"}
         self.assertGreater(record["created_at"], DASHBOARD_SINCE)
         self.assertEqual(answered_line(record, 6, self.root), "↪ 已回答 → #6")
@@ -732,12 +1022,52 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
         with FakeCardKit() as lark, mock.patch.object(self.app.cards, "replace_record_card") as replace:
             self.app.runs._checkpoint_note(ctx, job)
         replace.assert_not_called()
-        self.assertEqual([(c.method, c.path.rsplit("/", 1)[-1]) for c in lark.calls], [("PATCH", "activity")])
-        self.assertEqual(json.loads(lark.calls[0].data["partial_element"])["content"],
-                         status_markdown("↪ #6 已接着开始，这组问题没有回答 · 用时 1分01秒"))
+        # T995: beside the title on a phone the line squeezed the title to a character a line; it goes under the row.
+        self.assertEqual([(c.method, c.path.rsplit("/", 1)[-1]) for c in lark.calls],
+                         [("POST", "batch_update"), ("PATCH", "settings")])  # The preview too.
+        written = {action["params"]["element_id"]: json.loads(action["params"]["element"])["content"]
+                   for action in json.loads(lark.calls[0].data["actions"])}
+        self.assertEqual(written, {"activity": " ", "activity_more": "↪ #6 已接着开始，这组问题没有回答 · 用时 1分01秒"})
         record = find_job_record(ctx.state_dir, "om_q")
         self.assertEqual((record["status"], record["status_message"]), ("continued", "#6 已接着开始，这组问题没有回答"))
         self.assertEqual(job.recovery_context["question"], "哪个数据集？")
+
+    def test_a_long_status_written_from_the_record_goes_under_the_title_row(self):
+        # T995: a finished card's status line rewritten from its record (set_record_activity) put a sentence in the
+        # column beside the title, as wide as its words: on a phone the title stood a character a line.
+        from covey.core.stale import STALE_NOTE
+        from covey.feishu.transport import Failure
+        ctx = self.topic("om_q")
+        upsert_job_record(ctx.state_dir, "om_q", topic_id=ctx.topic_id, chat_id="oc_chat", job_id=5, kind="chat",
+                          backend="claude", status="waiting_user", card_id="card-q", card_message_id="om_card_q")
+        record = find_job_record(ctx.state_dir, "om_q")
+        with FakeCardKit() as lark:
+            self.assertTrue(self.app.cards.set_record_activity(ctx, record, STALE_NOTE))
+        self.assertEqual([(c.method, c.path.rsplit("/", 1)[-1]) for c in lark.calls],
+                         [("POST", "batch_update"), ("PATCH", "settings")])
+        written = {action["params"]["element_id"]: json.loads(action["params"]["element"])["content"]
+                   for action in json.loads(lark.calls[0].data["actions"])}
+        self.assertEqual(written, {"activity": " ", "activity_more": STALE_NOTE})
+        # The chat-list preview no longer says 等你 over a closed task (A7).
+        self.assertEqual(json.loads(lark.calls[1].data["settings"])["config"]["summary"]["content"], "T1 " + STALE_NOTE)
+        # A card sent before it had activity_more: CardKit refuses the batch, and the line goes whole in activity.
+        with FakeCardKit(side_effect=[None, {"code": 0}, {"code": 0}]) as lark:
+            with mock.patch("covey.app.turns.record_cards.last_failure", return_value=Failure("api_rejected", code="300309")):
+                self.assertTrue(self.app.cards.set_record_activity(ctx, record, STALE_NOTE))
+        self.assertEqual([(c.method, c.path.rsplit("/", 1)[-1]) for c in lark.calls],
+                         [("POST", "batch_update"), ("PATCH", "activity"), ("PATCH", "settings")])
+        self.assertEqual(json.loads(lark.calls[1].data["partial_element"])["content"], status_markdown(STALE_NOTE))
+        self.assertLess(lark.calls[0].data["sequence"], lark.calls[1].data["sequence"])
+
+        with FakeCardKit(side_effect=[None]) as lark:  # It may have landed (a timeout): nothing written after it.
+            with mock.patch("covey.app.turns.record_cards.last_failure", return_value=Failure("network_timeout", True, True)):
+                self.assertFalse(self.app.cards.set_record_activity(ctx, record, STALE_NOTE))
+        self.assertEqual([(c.method, c.path.rsplit("/", 1)[-1]) for c in lark.calls], [("POST", "batch_update")])
+
+        with FakeCardKit() as lark:  # A state and its time fit beside the title: one line, as before.
+            self.assertTrue(self.app.cards.set_record_activity(ctx, record, "↪ 已回答 → #6 · 用时 2分22秒"))
+        self.assertEqual([(c.method, c.path.rsplit("/", 1)[-1]) for c in lark.calls],
+                         [("PATCH", "activity"), ("PATCH", "settings")])
 
     def test_an_answer_s_continuation_is_queued_before_the_answered_card_is_repainted(self):
         ctx = self.topic("om_q")
@@ -859,9 +1189,9 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
         return ctx, notice, shown.call_args.args[1]
 
     def test_an_unsent_stop_notice_is_no_result_and_the_interrupted_task_continues(self):
-        # T331 #2407: its runner read the container's SIGTERM as 停止. The card offered only 重新投递结果,
+        # T331 #2407: its runner read the container's SIGTERM as 停止. The card offered only 重新发送,
         # which resent the notice and ended the task as stopped; the next click found nothing to retry.
-        from covey.app.outbox import retry_label
+        from covey.app.turns.outbox import retry_label
         ctx, notice, record = self.stopped_while_sending()
         self.assertEqual((record["status"], record["final_text"], retry_label(record)), ("interrupted", None, "检查并继续"))
         self.app.controls.task_action(ctx, {"chat_id": "oc_chat", "event_id": "retry", "action_value": {
@@ -871,10 +1201,10 @@ class TaskControlsTest(TopicFixture, unittest.TestCase):
         self.assertNotIn(notice, [c.args[2] for c in self.app.messenger.send_message.call_args_list])
 
     def test_a_stop_the_user_asked_for_keeps_its_unsent_notice(self):
-        from covey.app.outbox import retry_label
+        from covey.app.turns.outbox import retry_label
         _, notice, record = self.stopped_while_sending(cancel_requested_by="card")
         self.assertEqual((record["status"], record["final_text"], retry_label(record)),
-                         ("interrupted", notice, "重新投递结果"))
+                         ("interrupted", notice, "重新发送"))
 
     def test_retry_button_rejects_different_topic(self):
         self.receive("om_a", "one")
@@ -951,8 +1281,8 @@ class TurnBodyTest(unittest.TestCase):
 
     def finish(self, status, text, *, proxy=False, question=False, topic_label="", taken=True, timed=""):
         """(cards, job) once the turn's card was finished."""
-        from covey.app.cards import Cards
-        from covey.app.turn_delivery import TurnDelivery
+        from covey.app.clicks.cards import Cards
+        from covey.app.turns.turn_delivery import TurnDelivery
         cards = mock.Mock()
         cards.render_stream_final = lambda job, note, **kwargs: note
         # The preview is computed in Cards alone (rule 3): the real method, on this mock.
@@ -965,21 +1295,21 @@ class TurnBodyTest(unittest.TestCase):
         delivery = TurnDelivery(job, SimpleNamespace(), turn, prefix="p", cards=cards, runtime=mock.Mock(),
                                 artifacts=None, questions=None, steering=None, record_job_state=mock.Mock(),
                                 send_text=mock.Mock())
-        with mock.patch("covey.app.turn_delivery.close_streaming_reply_async"), \
-                mock.patch("covey.app.turn_delivery.proxy_topic", return_value=proxy):
+        with mock.patch("covey.app.turns.turn_delivery.close_streaming_reply_async"), \
+                mock.patch("covey.app.turns.turn_delivery.proxy_topic", return_value=proxy):
             delivery.finish_card(True, status, {}, reply is not None, question)
         return cards, job
 
     def test_a_dashboard_card_has_its_lead_under_a_bold_conclusion(self):
         # The A 仪表盘 sample: 「结论」 over the lead, which is under the status line and the tiles already.
-        from covey.app.turn_delivery import TurnDelivery
+        from covey.app.turns.turn_delivery import TurnDelivery
         turn = SimpleNamespace(status="done", verified_delivery=SimpleNamespace(text="## 迁移有两种做法\n先说第一种。"),
                                verified_outcome=SimpleNamespace(notice=lambda: ""))
         job = SimpleNamespace(progress=SimpleNamespace(dashboard=True), job_id=7)
         delivery = TurnDelivery(job, SimpleNamespace(), turn, prefix="p", cards=mock.Mock(), runtime=mock.Mock(),
                                 artifacts=None, questions=None, steering=None, record_job_state=mock.Mock(),
                                 send_text=mock.Mock())
-        with mock.patch("covey.app.turn_delivery.proxy_topic", return_value=False):
+        with mock.patch("covey.app.turns.turn_delivery.proxy_topic", return_value=False):
             self.assertEqual(delivery.delivered_note(), ("**结论**\n迁移有两种做法", "迁移有两种做法"))
 
     def test_a_turn_that_asked_leads_with_what_it_said_too(self):
@@ -1024,7 +1354,7 @@ class TurnBodyTest(unittest.TestCase):
 
 
 class RedeliveryKeyTest(unittest.TestCase):
-    """重新投递结果 on a result that is not a verified reply (a failure text) whose send timed out."""
+    """重新发送 on a result that is not a verified reply (a failure text) whose send timed out."""
 
     def setUp(self):
         from support import make_context
@@ -1055,7 +1385,7 @@ class RedeliveryKeyTest(unittest.TestCase):
         return keys, files, said
 
     def test_every_click_sends_the_same_message_under_one_key(self):
-        from covey.app.outbox import REDELIVER_LABEL, retry_label
+        from covey.app.turns.outbox import REDELIVER_LABEL, retry_label
         self.assertEqual(retry_label(find_job_record(self.ctx.state_dir, "job-k")), REDELIVER_LABEL)
         keys, _, said = self.clicks("ev-click-1", "ev-click-2")
         self.assertEqual(len(keys), 2)
@@ -1063,7 +1393,7 @@ class RedeliveryKeyTest(unittest.TestCase):
         self.assertEqual(said, ["结果仍未能发送，请稍后重试。"] * 2)
 
     def test_a_send_that_may_have_landed_is_not_sent_again_as_a_file_and_says_so(self):
-        from covey.app.redelivery import REDELIVERY_UNCONFIRMED
+        from covey.app.turns.redelivery import REDELIVERY_UNCONFIRMED
         keys, files, said = self.clicks("ev-click-1", ambiguous=True)
         self.assertEqual((len(keys), files, said), (1, [], [REDELIVERY_UNCONFIRMED]))
 
@@ -1083,3 +1413,48 @@ class QuestionDeliveryTest(unittest.TestCase):
             harness.run(job)
             self.assertFalse(harness.sent)
             self.assertEqual(harness.card_updates[-1].count("用哪个数据集？"), 1)
+
+
+class StatusesAndTransitionGuardTest(TopicFixture, unittest.TestCase):
+    def test_merge_job_record_only_allows_continued_from_waiting_or_failed_delivery(self):
+        from covey.core.statuses import merge_job_record
+
+        # Allowed: waiting_user -> continued, and delivery-failed failed -> continued.
+        self.assertEqual(
+            merge_job_record({"status": "waiting_user"}, {"status": "continued", "resumed_by": "ans-1"})["status"],
+            "continued",
+        )
+        for reason in (
+            {"delivery_ok": False},
+            {"question_delivery_ok": False},
+            {"checkpoint_question_error": "send failed"},
+            {"checkpoint_question_registration_pending": True},
+        ):
+            merged = merge_job_record({"status": "failed", **reason}, {"status": "continued", "resumed_by": "ans-2"})
+            self.assertEqual(merged["status"], "continued", reason)
+        # Blocked: cancelled, done, interrupted, and ordinary failed without delivery error.
+        for terminal in (
+            {"status": "cancelled"},
+            {"status": "done"},
+            {"status": "interrupted"},
+            {"status": "failed", "delivery_ok": True},
+        ):
+            merged = merge_job_record(terminal, {"status": "continued", "resumed_by": "ans-3"})
+            self.assertEqual(merged["status"], terminal["status"], terminal)
+
+    def test_acknowledge_waiting_answer_and_checkpoint_questions_skip_terminal_jobs(self):
+        from covey.core.jobs import BridgeReplyJob, transition_job_record
+
+        ctx = self.topic("om_term")
+        upsert_job_record(ctx.state_dir, "job-cancelled", job_id=11, message_id="job-cancelled", chat_id="oc_chat",
+                          topic_id=ctx.topic_id, status="cancelled", card_id="card-1")
+        # 1. task_controls.acknowledge_waiting_answer skips cancelled job (does not revert to continued or return repaint).
+        followup = BridgeReplyJob(job_id=12, user_text="继续", chat_id="oc_chat", message_id="ans-1", timeout=0,
+                                  topic_id=ctx.topic_id, harness_id="claude", binding_revision=1)
+        self.assertIsNone(self.app.controls.acknowledge_waiting_answer(ctx, followup))
+        self.assertEqual(find_job_record(ctx.state_dir, "job-cancelled")["status"], "cancelled")
+        # 2. transition_job_record used by checkpoint_questions refuses to move cancelled -> continued.
+        updated = transition_job_record(ctx.state_dir, "job-cancelled", {"waiting_user"},
+                                        status="continued", resumed_by="ans-1")
+        self.assertIsNone(updated)
+        self.assertEqual(find_job_record(ctx.state_dir, "job-cancelled")["status"], "cancelled")

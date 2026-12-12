@@ -15,16 +15,14 @@ import argparse
 import json
 import os
 import sys
-import threading
 
 from covey.core import env as cenv
 from covey.core import butler_requests, butler
 from covey.core.butler_tool_specs import ALL_NAMES, BUTLER_PROJECT_NAMES, PEER_NAMES, PROJECT_NAMES, current_name, listed
+from covey.core.mcp_stdio import handle, serve
 
-PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")  # Newest first: the answer to a version not here.
 SERVER = {"name": "harness-bridge", "title": "Harness Bridge", "version": "1"}
 DATA_CHARS = 2000  # Of the JSON line after an answer's text.
-PARSE_ERROR, INVALID_REQUEST, NO_METHOD, INVALID_PARAMS = -32700, -32600, -32601, -32602
 
 
 def tool_list(environ=None) -> list[dict]:
@@ -77,70 +75,7 @@ class Server:
 
     def handle(self, message):
         """The response to one message, None for a notification (or a response the client sent)."""
-        if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
-            return error(message.get("id") if isinstance(message, dict) else None, INVALID_REQUEST, "invalid request")
-        method, params, request_id = message.get("method"), message.get("params"), message.get("id")
-        if "id" not in message or not isinstance(method, str):
-            return None  # A notification (notifications/initialized, cancelled ...), or a response.
-        params = params if isinstance(params, dict) else {}
-        if method == "initialize":
-            asked = params.get("protocolVersion")
-            return result(request_id, {"protocolVersion": asked if asked in PROTOCOLS else PROTOCOLS[0],
-                                       "capabilities": {"tools": {"listChanged": False}}, "serverInfo": SERVER})
-        if method == "ping":
-            return result(request_id, {})
-        if method == "tools/list":
-            return result(request_id, {"tools": tool_list(self.environ)})
-        if method == "tools/call":
-            if not isinstance(params.get("name"), str):
-                return error(request_id, INVALID_PARAMS, "tools/call needs a tool name")
-            return result(request_id, self.call(params))
-        return error(request_id, NO_METHOD, f"method not found: {method}")
-
-
-def result(request_id, value) -> dict:
-    return {"jsonrpc": "2.0", "id": request_id, "result": value}
-
-
-def error(request_id, code, message) -> dict:
-    return {"jsonrpc": "2.0", "id": request_id, "error": {"code": code, "message": message}}
-
-
-def serve(server: Server, lines, write) -> None:
-    """Answer each line of ``lines`` with ``write(line)``; a tools/call on its own thread. Returns at the end of
-    input once the calls in flight have answered."""
-    lock, calls = threading.Lock(), []
-
-    def send(response):
-        if response is not None:
-            text = json.dumps(response, ensure_ascii=False)
-            with lock:
-                write(text + "\n")
-
-    def one(message):
-        try:
-            send(server.handle(message))
-        except Exception as exc:  # noqa: BLE001 - the client hears of it; the server keeps serving.
-            send(error(message.get("id"), -32603, f"internal error: {type(exc).__name__}"))
-
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            message = json.loads(line)
-        except ValueError:
-            send(error(None, PARSE_ERROR, "parse error"))
-            continue
-        if isinstance(message, dict) and message.get("method") == "tools/call" and "id" in message:
-            thread = threading.Thread(target=one, args=(message,), name="main-mcp-call", daemon=True)
-            thread.start()
-            calls.append(thread)
-        elif isinstance(message, dict):
-            one(message)
-        else:
-            send(error(None, INVALID_REQUEST, "invalid request"))
-    for thread in calls:
-        thread.join()
+        return handle(message, SERVER, lambda: tool_list(self.environ), self.call)
 
 
 def main(argv=None) -> None:

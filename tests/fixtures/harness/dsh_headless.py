@@ -11,6 +11,11 @@ scenario = os.environ["FAKE_DSH_SCENARIO"]
 sid = args[args.index("--session-id") + 1] if "--session-id" in args else "session-11111111-1111-4111-8111-111111111111"
 def emit(row):
     print(json.dumps(row), flush=True)
+if scenario == "home-missing":  # Node's report of an uncaught error: dsh could not create its DSH_HOME.
+    sys.stderr.write("node:fs:1410\n  const result = binding.mkdir(\n                         ^\n\n"
+                     "Error: ENOENT: no such file or directory, mkdir '/absolute/dsh-home/profiles/headless'\n"
+                     "    at mkdirSync (node:fs:1410:26)\n  code: 'ENOENT',\n}\n\nNode.js v24.22.1\n")
+    sys.exit(1)
 if scenario == "usage-error":
     emit({"type": "error", "message": "unknown option"}); sys.exit(1)
 if scenario == "garbage":

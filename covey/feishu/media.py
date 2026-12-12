@@ -16,11 +16,12 @@ from covey.core.attachments import (ATTACHMENTS_HEADER, ATTACHMENTS_HINT, FAILED
                                              attachment_summary, document_link_note)
 from covey.core.state import ensure_private_dir, write_private_text
 from covey.feishu import message_read
-from covey.feishu.events import REPLY_CONTEXT
+from covey.feishu.events import REPLY_CONTEXT, with_parent
 from covey.feishu.forward import (MERGE_FORWARD_TYPE, new_forward_state, render_merge_forward_detail,
                                            render_replied_message_context)
 from covey.feishu.mentions import drop_mentions, render_mentions
-from covey.feishu.message_parts import collect_message_parts_named, resource_specs, text_message_texts
+from covey.feishu.message_parts import (CARD_NO_TEXT, collect_message_parts_named, is_card_fallback_content,
+                                        is_card_fallback_image_file, resource_specs, text_message_texts)
 from covey.feishu.message_read import (IncomingMedia, apply_message_metadata, fetch_detail_or_error,
                                                 fetch_message_detail, fetch_resources, message_item)
 
@@ -60,30 +61,27 @@ def _save_root(media_dir: Path, message_id: str, detail: dict[str, Any]) -> None
         pass  # Fetched again next time.
 
 
-def _needs_own_detail(event: dict[str, Any], message_type: str) -> bool:
-    """Whether the message's own detail adds anything to its event. The body is the event's
-    anyway; the consumer marks an event (REPLY_CONTEXT) when its lark-cli puts the type, root,
-    thread, mentions and the parent of a reply (``reply_to``, our ``parent_id``) in it. A reply
-    always has a root_id (so did every one of 652 live user messages): an unmarked
-    event, a root without a parent, or no type still fetches."""
-    return (not event.get(REPLY_CONTEXT) or not message_type
-            or (bool(event.get("root_id")) and not event.get("parent_id")))
-
-
 def _current_message_type(
     enriched_event: dict[str, Any],
     message_id: str,
     message_type: str,
+    raw_content: str,
     message_detail: dict[str, Any] | None,
     profile: str | None,
     fetch_message_details: bool,
     fetcher: Any,
-) -> str:
-    """Copy the message's own detail onto the event; return the type it names. It is fetched only
-    when the event lacks what it would add (_needs_own_detail)."""
+) -> tuple[str, str]:
+    """Copy the message's own detail onto the event; return (message_type, raw_content).
+
+    An unmarked event (lacking REPLY_CONTEXT), a reply root without a parent, an unknown type, or
+    an interactive card still fetches its own detail: push events carry Feishu's legacy-client
+    downgrade copy and rocket placeholder image for interactive cards, whereas fetch_message_detail
+    requests user_card_content."""
+    needs_detail = (not enriched_event.get(REPLY_CONTEXT) or not message_type or message_type == "interactive"
+                    or (bool(enriched_event.get("root_id")) and not enriched_event.get("parent_id")))
     current_detail = message_detail
     if (fetch_message_details and message_id and message_type != MERGE_FORWARD_TYPE and current_detail is None
-            and _needs_own_detail(enriched_event, message_type)):
+            and needs_detail):
         current_detail = fetch_detail_or_error(fetcher, message_id, profile)
         timing.note(detail="fetched")  # Its own detail: skipped when the event names all it would add.
     if current_detail and message_type != MERGE_FORWARD_TYPE and current_detail.get("ok") is not False:
@@ -91,7 +89,13 @@ def _current_message_type(
         if item:
             apply_message_metadata(enriched_event, item)
             message_type = str(enriched_event.get("message_type") or message_type).strip()
-    return message_type
+            if message_type == "interactive":
+                body = item.get("body")
+                detail_content = body.get("content") if isinstance(body, dict) else item.get("content")
+                if (isinstance(detail_content, str) and detail_content.strip()
+                        and (not is_card_fallback_content(detail_content) or is_card_fallback_content(raw_content))):
+                    raw_content = detail_content.strip()
+    return message_type, raw_content
 
 
 def _merge_forward_message(
@@ -103,8 +107,10 @@ def _merge_forward_message(
     profile: str | None,
     fetcher: Any,
     owner_id: str = "",
+    names: dict[str, str] | None = None,
 ) -> EnrichedIncomingMessage:
     state = new_forward_state(owner=owner_id)
+    state["names"].update(names or {})
     text = render_merge_forward_detail(
         detail,
         parent_message_id=message_id,
@@ -132,10 +138,19 @@ def _download_incoming_media(
 ) -> list[IncomingMedia]:
     if not message_id:
         return []
-    # Images and files are numbered apart.
-    return [downloaded for specs in (resource_specs(image_keys, []), resource_specs([], file_keys, file_names))
-            for *_, downloaded in fetch_resources(specs, [message_id], media_dir=media_dir, profile=profile,
-                                                  downloader=message_read.download_resource)]
+    # Images and files are numbered apart; drop Feishu's built-in card fallback rocket image if it slipped through.
+    kept: list[IncomingMedia] = []
+    for specs in (resource_specs(image_keys, []), resource_specs([], file_keys, file_names)):
+        for *_, downloaded in fetch_resources(specs, [message_id], media_dir=media_dir, profile=profile,
+                                              downloader=message_read.download_resource):
+            if downloaded.kind == "image" and downloaded.local_path and is_card_fallback_image_file(downloaded.local_path):
+                try:
+                    downloaded.local_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                continue
+            kept.append(downloaded)
+    return kept
 
 
 def _attachment_lines(
@@ -172,6 +187,7 @@ def _reply_context_lines(
     fetch_message_details: bool,
     fetcher: Any,
     owner_id: str = "",
+    names: dict[str, str] | None = None,
 ) -> tuple[list[str], str]:
     """Mentions and the replied-to message, for a message that is not a command; and the quote:
     the replied-to message when it is not the topic's first message, which every reply in a topic
@@ -188,6 +204,13 @@ def _reply_context_lines(
                       and str(enriched_event.get("root_id") or "").strip() == parent_id)
         parent_detail = _saved_root(media_dir, parent_id) if fetch_message_details and topic_root else None
         if parent_detail is not None:
+            cached_item = message_item(parent_detail, parent_id)
+            if isinstance(cached_item, dict) and message_read.item_type(cached_item).lower() == "interactive":
+                cached_body = cached_item.get("body")
+                content = cached_body.get("content", "") if isinstance(cached_body, dict) else ""
+                if is_card_fallback_content(content):
+                    parent_detail = None
+        if parent_detail is not None:
             timing.note(parent="saved")
         else:
             parent_detail = (fetch_detail_or_error(fetcher, parent_id, profile) if fetch_message_details
@@ -202,6 +225,7 @@ def _reply_context_lines(
             media_dir=media_dir,
             profile=profile,
             owner_id=owner_id,
+            names=names,
         )
         if reply_context:
             lines.append(reply_context)
@@ -219,26 +243,28 @@ def enrich_incoming_event(
     message_detail_fetcher: Any = fetch_message_detail,
     owner_id: str = "",
     hidden_mentions=(),
+    names: dict[str, str] | None = None,
 ) -> EnrichedIncomingMessage:
     """Build backend prompt text from a Lark event, downloading image resources when possible.
 
-    In a group topic ``owner_id`` labels who sent quoted and forwarded messages, and the
+    In a group topic ``owner_id`` labels who sent quoted and forwarded messages (by the name ``names``, open_id -> name as
+    the group's record has it, gives them), and the
     mentions naming one of ``hidden_mentions`` (this bot) are left out, also when the
     message detail fetched here lists them again."""
-    enriched_event = dict(event)
-    if not enriched_event.get("parent_id") and enriched_event.get("reply_to"):
-        enriched_event["parent_id"] = enriched_event["reply_to"]  # lark-cli's name for it.
+    enriched_event = dict(with_parent(event))  # lark-cli's name for the parent is reply_to.
     raw_content = str(event.get("content") or "").strip()
     message_id = str(event.get("message_id") or event.get("id") or "").strip()
-    message_type = _current_message_type(enriched_event, message_id, str(event.get("message_type") or "").strip(),
-                                         message_detail, profile, fetch_message_details, message_detail_fetcher)
+    message_type, raw_content = _current_message_type(
+        enriched_event, message_id, str(event.get("message_type") or "").strip(), raw_content,
+        message_detail, profile, fetch_message_details, message_detail_fetcher,
+    )
     if hidden_mentions and isinstance(enriched_event.get("mentions"), list):
         enriched_event["mentions"] = drop_mentions(enriched_event["mentions"], hidden_mentions)
 
     if message_type == MERGE_FORWARD_TYPE:
         detail = message_detail if message_detail is not None else fetch_detail_or_error(message_detail_fetcher, message_id, profile)
         return _merge_forward_message(detail, enriched_event, message_id, media_dir=media_dir, profile=profile,
-                                      fetcher=message_detail_fetcher, owner_id=owner_id)
+                                      fetcher=message_detail_fetcher, owner_id=owner_id, names=names)
 
     texts, image_keys, file_keys, file_names = collect_message_parts_named(raw_content)
 
@@ -247,24 +273,23 @@ def enrich_incoming_event(
 
     media = _download_incoming_media(message_id, image_keys, file_keys, file_names, media_dir, profile)
 
-    lines: list[str] = []
-    if texts:
-        lines.append("\n".join(texts).strip())
-    elif raw_content and not image_keys and not file_keys:
-        lines.append(raw_content)
-
     successful = [item for item in media if item.local_path]
     failed = [item for item in media if item.error]
+    has_media = bool(successful or failed or file_keys) or (bool(image_keys) and not message_id)
+
+    lines: list[str] = []
+    primary_text = "\n".join(texts).strip()
+    if not primary_text and raw_content and not has_media:
+        primary_text = CARD_NO_TEXT if message_type == "interactive" else raw_content
+    if primary_text:
+        lines.append(primary_text)
+
     attachment_lines = _attachment_lines(media, successful, failed, file_names)
     lines.extend(attachment_lines)
     attachments = "\n".join(attachment_lines)
-
-    primary_text = "\n".join(texts).strip()
-    if not primary_text and raw_content and not image_keys and not file_keys:
-        primary_text = raw_content
     context, quote = _reply_context_lines(enriched_event, message_id, media_dir=media_dir, profile=profile,
                                           fetch_message_details=fetch_message_details,
-                                          fetcher=message_detail_fetcher, owner_id=owner_id)
+                                          fetcher=message_detail_fetcher, owner_id=owner_id, names=names)
     lines.extend(context)
 
     note = document_link_note("\n".join(lines))

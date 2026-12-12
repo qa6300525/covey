@@ -9,8 +9,15 @@
  * 纯函数，页面和服务端共用；没有这个标记的页面（开发环境、加这个标记之前的构建）都当 0，不比。
  */
 export const WEB_BUILD_META = 'covey-web-build';
+/**
+ * v92：构建这一版网页的核心提交（web_rev）。部署脚本在构建前把它写进 shared/build-meta.json（WEB_REV_FILE，不进仓库），构建插件照它
+ * 往页面里再写一个 `<meta name="covey-web-rev" content="<提交号>">`；服务端从同一份 index.html 读出来，在 /sync 的应答里告诉 Covey，
+ * Covey 拿它和自己跑的核心比，认出 Bridge 升了、网页没跟上（core/delivery_pipeline.py）。没有这个文件的构建（开发环境、本地构建）不写。
+ */
+export const WEB_REV_META = 'covey-web-rev';
+export const WEB_REV_FILE = 'shared/build-meta.json';
 export const WEB_BUILD_HEADER = 'X-Covey-Web-Build';
-/** 旧页面发来的话被拦下时写给主人的 */
+/** 旧页面发来的话被拦下时写给用户的 */
 export const STALE_WORDS = '网页已经发了新版本，这一页还是旧的：这句没有发出，刷新页面后再发一次';
 
 const BUILD_RE = /^\d{10,16}$/u;
@@ -37,5 +44,24 @@ export function buildOfHtml(html: string): number {
 /** 这一页比服务端带的旧：两边都认得、服务端的更新。服务端的旧（发版时新旧实例并存一会儿）不算 */
 export const behind = (page: number, served: number): boolean => page > 0 && served > page;
 
-/** 发件时服务端看页面带来的构建时刻（请求头）：比自己带的旧就拦，返回写给主人的原因；不拦是空串 */
+/** 发件时服务端看页面带来的构建时刻（请求头）：比自己带的旧就拦，返回写给用户的原因；不拦是空串 */
 export const staleRefusal = (header: unknown, served: number): string => (behind(buildOf(header), served) ? STALE_WORDS : '');
+
+const REV_RE = /^[0-9a-f]{7,40}$/u;
+
+/** 提交号：7 到 40 位十六进制（大写转小写），别的都是空串 */
+export function revOf(v: unknown): string {
+  const s: string = typeof v === 'string' ? v.trim().toLowerCase() : '';
+  return REV_RE.test(s) ? s : '';
+}
+
+/** 页面里写的构建提交：找 name 是 covey-web-rev 的 meta，读它的 content；没有就是空串 */
+export function revOfHtml(html: string): string {
+  for (const m of html.matchAll(/<meta\b[^>]*>/giu)) {
+    const tag: string = m[0];
+    if (!new RegExp(`\\bname\\s*=\\s*["']?${WEB_REV_META}["'\\s/>]`, 'iu').test(tag)) continue;
+    const c: RegExpExecArray | null = /\bcontent\s*=\s*["']?([0-9a-fA-F]{7,40})(?=["'\s/>])/iu.exec(tag);
+    return c ? revOf(c[1]) : '';
+  }
+  return '';
+}

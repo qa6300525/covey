@@ -1,0 +1,36 @@
+/* 专项页标题栏的 ⋯ 菜单（ProjectOps.tsx ProjectMenu，用户 11-29 定：收尾、停止不再单独占一整行）和时间轴页的复盘摘要、更多明细（ProjectReport.tsx）。
+ * 颜色都走主题变量，深浅色一样；手机上菜单贴右、宽度不超出屏幕 */
+.cv .pj-menu{position:relative;display:inline-flex;flex:none}
+.cv .pj-mbtn{width:30px;height:30px;border-radius:8px;display:grid;place-items:center;color:var(--t3);background:transparent;border:1px solid transparent}
+.cv .pj-mbtn svg{width:16px;height:16px}
+.cv .pj-mbtn:hover,.cv .pj-mbtn.on{background:var(--hover);color:var(--t1);border-color:var(--line2)}
+.cv .pj-pop{z-index:40;width:280px;max-width:calc(100vw - 24px);display:flex;flex-direction:column;gap:2px;padding:6px;border-radius:12px;background:var(--s2);border:1px solid var(--line2);box-shadow:var(--hi),var(--shadow)}
+.cv .pj-mi{display:flex;flex-direction:column;align-items:flex-start;gap:2px;width:100%;padding:8px 10px;border-radius:8px;text-align:left;color:var(--t1);background:transparent;border:0;cursor:pointer}
+.cv .pj-mi:hover:not(:disabled),.cv .pj-mi:focus-visible{background:var(--hover)}
+.cv .pj-mi:disabled{opacity:.5;cursor:default}
+.cv .pj-mi b{display:inline-flex;align-items:center;gap:4px;font-size:13px;font-weight:600}
+.cv .pj-mi b svg{width:13px;height:13px}
+.cv .pj-mi span{font-size:12px;line-height:1.5;color:var(--t3)}
+.cv .pj-mi.stop b{color:var(--ui-err-ink)}
+.cv .pj-mviews{display:flex;flex-direction:column;gap:2px}
+.cv .pj-mi.pj-mv{flex-direction:row;align-items:center;justify-content:space-between;gap:8px;text-decoration:none}
+.cv .pj-mi.pj-mv.on{background:var(--ui-hover)}
+.cv .pj-mv-l{display:inline-flex;align-items:center;gap:8px;min-width:0;color:var(--ui-ink)}
+.cv .pj-mv-l svg{width:14px;height:14px;flex:none;color:var(--ui-ink-2)}
+.cv .pj-mi.pj-mv.on .pj-mv-l svg{color:var(--ui-brand-ink)}
+.cv .pj-mv-cur{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--ui-brand-ink);flex:none}
+.cv .pj-mv-cur svg{width:13px;height:13px;flex:none}
+.cv .pj-msep{height:1px;margin:4px 6px;background:var(--ui-line)}
+.cv .pj-pop .pj-confirm{padding:8px 10px;gap:8px}
+.cv .pj-pop .pj-cq{flex-basis:100%;line-height:1.5}
+.cv .pj-msaid{display:block;padding:6px 10px 4px;border-top:1px dashed var(--line);margin-top:2px}
+.cv .pj-mnone{padding:8px 10px;font-size:12px;color:var(--t3)}
+.cv .mtop .pj-mbtn{width:36px;height:36px}
+
+/* 简报里复盘 · 时间轴的标题行：复盘摘要（口径同 briefOne.ts retroOf） */
+.cv .rpt-sum{display:flex;align-items:center;gap:6px 16px;flex-wrap:wrap;flex:none;font-size:13px;color:var(--t2);background:var(--s1);border:1px solid var(--line);border-radius:12px;padding:8px 12px}
+.cv .rpt-sum b{color:var(--t1);font-size:14px}
+.cv .rpt-sum .rpt-sum-t{color:var(--t1);font-weight:600}
+@media (max-width:767px){
+  .cv .rpt-sum{gap:4px 12px;padding:8px 12px;font-size:12px}
+}

@@ -1,6 +1,6 @@
 """Feishu web's browser service, for the acceptance page alone: one long-lived process (``covey_feishu_web.py serve
 --home DIR``, the Playwright interpreter) that alone opens the login DIR/profile (for acceptance a copy of the
-owner's). 代答 does not send through it (app/proxy_send.py runs the sender tool), and it has no send, login or
+owner's). 代答 does not send through it (app/proxy/proxy_send.py runs the sender tool), and it has no send, login or
 status command.
 Commands come one JSON line each over the Unix socket DIR/web.sock (0600, DIR 0700); the answer is a last line
 with ``"done": true``.

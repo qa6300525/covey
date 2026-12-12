@@ -52,6 +52,7 @@ class RuleTwoTest(unittest.TestCase):
         for word in sorted(track_route.STOP_WORDS):
             decision = say(word, *live)
             self.assertEqual((decision.action, decision.target, decision.why, decision.job_id), (STOP, 2, "2", "j2"), word)
+            self.assertTrue(decision.guessed, word)  # It quoted no task: the newest (F-B5).
 
     def test_punctuation_spaces_and_case_do_not_matter(self):
         for text in ("停止。", " 停 ", "别做了！！", "Stop!", "CANCEL", "算了…", "撤回 ", "不用了~"):
@@ -63,6 +64,7 @@ class RuleTwoTest(unittest.TestCase):
         self.assertEqual((decision.action, decision.target), (STOP, 1))
         decision = say("发错了", *live, quote=Quote(track_route.Q_MERGED, 1, "j1", "原话"))
         self.assertEqual((decision.action, decision.target), (STOP, 1))
+        self.assertFalse(decision.guessed)  # A quoted task is not a guess.
 
     def test_a_quote_of_something_that_ended_stops_the_newest(self):
         live = (job(1, started=400), job(2, started=100))
@@ -178,17 +180,43 @@ class RuleSixTest(unittest.TestCase):
 
     def test_an_attachment_message_is_not_the_answer_of_this_rule(self):
         decision = say("", *self.paused, bare=True)
-        self.assertEqual((decision.action, decision.why), (MERGE, "7"))
+        self.assertEqual((decision.action, decision.why), (NEW, "7"))
         self.assertEqual(say("   ", *self.paused).action, ASK_JUDGE)  # No words, nothing flagged bare: the judge or new.
 
 
 class RuleSevenTest(unittest.TestCase):
-    def test_a_bare_message_joins_the_newest_track(self):
-        decision = say("https://example.com/a", job(1, started=400), job(2, started=60), job(3, started=200), bare=True)
+    def test_a_bare_message_joins_only_a_recent_non_paused_track(self):
+        decision = say("https://example.com/a", job(1, started=400, owner=200),
+                       job(2, started=60, owner=track_route.BARE_MERGE_SECONDS),
+                       job(3, started=200, owner=200), bare=True)
         self.assertEqual((decision.action, decision.target, decision.why, decision.job_id), (MERGE, 2, "7", "j2"))
+        stale = say("", job(1, started=400, owner=200),
+                    job(2, started=120, owner=track_route.BARE_MERGE_SECONDS + 1), bare=True)
+        self.assertEqual((stale.action, stale.target, stale.why), (NEW, None, "7"))
+
+    def test_merge_forward_uses_tighter_window_than_ordinary_bare_attachments(self):
+        # Within FORWARD_MERGE_SECONDS: both ordinary bare attachment and merge_forward merge.
+        recent = job(1, started=60, owner=track_route.FORWARD_MERGE_SECONDS)
+        self.assertEqual(say("", recent, bare=True, forward=True).action, MERGE)
+        self.assertEqual(say("", recent, bare=True, forward=False).action, MERGE)
+        # Between FORWARD_MERGE_SECONDS and BARE_MERGE_SECONDS: ordinary image/link still merges, merge_forward opens NEW.
+        mid = job(1, started=90, owner=track_route.FORWARD_MERGE_SECONDS + 15)
+        self.assertLessEqual(track_route.FORWARD_MERGE_SECONDS + 15, track_route.BARE_MERGE_SECONDS)
+        self.assertEqual(say("", mid, bare=True, forward=False).action, MERGE)
+        self.assertEqual(say("", mid, bare=True, forward=True), Decision(NEW, None, "7"))
+        # Unknown last_owner_at or clock skew never merges.
+        self.assertEqual(say("", LiveJob(1, "j1", "running", "x", NOW - 10, 0), bare=True), Decision(NEW, None, "7"))
+        self.assertEqual(say("", LiveJob(1, "j1", "running", "x", NOW - 10, NOW + 5), bare=True), Decision(NEW, None, "7"))
+
+    def test_a_bare_message_does_not_merge_into_a_paused_track(self):
+        decision = say("", job(1, "paused", started=20, owner=5), bare=True)
+        self.assertEqual((decision.action, decision.target, decision.why), (NEW, None, "7"))
+        mixed = say("", job(1, "running", started=400), job(2, "paused", started=60), bare=True)
+        self.assertEqual((mixed.action, mixed.target, mixed.why), (NEW, None, "7"))
 
     def test_a_tie_in_start_time_takes_the_larger_track(self):
-        self.assertEqual(say("", job(1, started=100), job(3, started=100), job(2, started=100), bare=True).target, 3)
+        self.assertEqual(say("", job(1, started=100, owner=10), job(3, started=100, owner=10),
+                             job(2, started=100, owner=10), bare=True).target, 3)
 
     def test_bare_with_a_quote_follows_the_quote(self):
         self.assertEqual(say("", job(1), job(2), quote=Quote(track_route.Q_ENDED), bare=True).action, NEW)
@@ -217,10 +245,10 @@ class RuleEightTest(unittest.TestCase):
     def test_only_at_the_start(self):
         self.assertEqual(say("我觉得不对，是英文版", job(1, owner=10)).action, ASK_JUDGE)
 
-    def test_the_minute_counts_from_the_newest_tracks_last_owner_message(self):
-        self.assertEqual(say("不对", job(1, owner=59)).why, "8")
-        self.assertEqual(say("不对", job(1, owner=60)).action, ASK_JUDGE)
-        self.assertEqual(say("不对", job(1, owner=200)).action, ASK_JUDGE)
+    def test_the_window_counts_from_the_newest_tracks_last_owner_message(self):
+        self.assertEqual(say("不对", job(1, owner=track_route.CORRECTION_SECONDS - 1)).why, "8")
+        self.assertEqual(say("不对", job(1, owner=track_route.CORRECTION_SECONDS)).action, ASK_JUDGE)
+        self.assertEqual(say("不对", job(1, owner=track_route.CORRECTION_SECONDS + 100)).action, ASK_JUDGE)
         self.assertEqual(say("不对", job(1, owner=0)).why, "8")
         # The older track's recent message does not count: the target is the newest track.
         self.assertEqual(say("不对", job(1, started=500, owner=5), job(2, started=50, owner=300)).action, ASK_JUDGE)
@@ -255,9 +283,9 @@ class PropertyTest(unittest.TestCase):
                  (job(1, "paused"), job(2, "paused")), (job(4, "starting", started=0, owner=0),)]
         quotes = [Quote(kind, track, job_id, text) for kind in sorted(track_route.QUOTE_KINDS) + ["bogus"]
                   for track, job_id, text in ((None, "", ""), (1, "j1", "原文"), (9, "j9", ""))]
-        for text, live, quote, bare, judge, enabled in itertools.product(
-                texts, lives, quotes, (False, True), (False, True), (False, True)):
-            decision = route(Message(text, live, quote, enabled, NOW, bare, judge))
+        for text, live, quote, bare, forward, judge, enabled in itertools.product(
+                texts, lives, quotes, (False, True), (False, True), (False, True), (False, True)):
+            decision = route(Message(text, live, quote, enabled, NOW, bare, judge, forward))
             self.assertIn(decision.action, {LEGACY, STOP, MERGE, NEW, ASK_JUDGE})
             self.assertEqual(decision.action == LEGACY, not enabled or not live, (text, live, quote, enabled))
             if decision.action in (MERGE, STOP):
@@ -330,3 +358,36 @@ class CorpusTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class JoinableTest(unittest.TestCase):
+    """T957: a turn the Bridge started for the owner (a handover, "↪ T12 转给管家") takes his next message only when he
+    quotes it: rules 6 to 9 see only the tasks a message that quotes nothing may join (``LiveJob.joins``)."""
+
+    @staticmethod
+    def handover(track=0, phase="running", started=20):
+        return LiveJob(track, "jh", phase, "↪ T818 转给管家", NOW - started, 0, joins=False)
+
+    def test_with_only_a_handover_live_a_message_is_its_own_and_no_judge_is_asked(self):
+        hand = self.handover()
+        for text, fields in (("将上述谱子整理成pdf发我", {}), ("", {"bare": True}), ("另外再看一下日志", {}),
+                             ("好", {}), ("可以", {})):
+            with self.subTest(text=text, **fields):
+                self.assertEqual(say(text, hand, **fields), Decision(NEW, None, track_route.UNJOINED))
+        self.assertEqual(say("另外再看一下", self.handover(phase="paused")).action, NEW)
+
+    def test_quoting_the_handover_still_joins_it_and_a_stop_word_still_stops_it(self):
+        hand = self.handover()
+        self.assertEqual(say("这个先别开专项", hand, quote=Quote(track_route.Q_LIVE, 0, "jh")),
+                         Decision(MERGE, 0, "4", "jh"))
+        self.assertEqual(say("停", hand).action, STOP)
+
+    def test_attachments_and_a_correction_go_to_the_owners_own_task_not_the_newer_handover(self):
+        mine = LiveJob(1, "j1", "running", "整理对比表", NOW - 300, NOW - 30)
+        hand = self.handover(track=0, started=10)
+        self.assertEqual(say("", mine, hand, bare=True), Decision(MERGE, 1, "7", "j1"))
+        self.assertEqual(say("另外加上价格一列", mine, hand), Decision(MERGE, 1, "8", "j1"))
+        self.assertEqual(say("明天北京天气怎么样", mine, hand).action, ASK_JUDGE)
+
+    def test_a_task_joins_by_default(self):
+        self.assertTrue(LiveJob(0, "j0", "running").joins)

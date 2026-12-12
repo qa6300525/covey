@@ -1,4 +1,4 @@
-"""The Manager tells the owner when his bot is down (COVEY_DOWN_NOTICE in the service's manifest, on unless 0): one plain
+"""The Manager tells the owner when his bot is down: one plain
 message through the bot's own lark-cli profile (no other bot), and one more once it is back.
 
 - Down: the Manager failed to start the Bridge CRASHES times in a row (its ``failures``), the same pass error kept it from
@@ -6,11 +6,10 @@ message through the bot's own lark-cli profile (no other bot), and one more once
   been receiving Feishu messages for OFFLINE_AFTER seconds (its health snapshot: the connection lost, or the message
   consumer not ready).
 - Back: once the owner was told, the Bridge running with a ready health snapshot for BACK_AFTER seconds. Each task runs in its
-  own process (app/detached.py), so the ones that began before the trouble and still run are counted in it
+  own process (app/turns/detached.py), so the ones that began before the trouble and still run are counted in it
   (``running_tasks``, T647 E2); a down message for a Bridge that does not run counts the ones running then.
 - At most one down message every COOLDOWN seconds for a service: one that falls due sooner waits, and is sent then only
-  when it is still down. A service stopped on purpose says nothing more; with the switch off the Manager does not call
-  this at all (nothing read, written or sent: as before).
+  when it is still down. A service stopped on purpose says nothing more.
 - The message goes to the owner of ``<state>/bot-identity.json`` (written by the Bridge at its start; nothing is sent
   before there is one), as ``im +messages-send --user-id … --as bot`` in the service's own environment (its PATH and
   proxy), under an idempotency key of its own: a try that may have landed is tried again with the same key, which
@@ -31,11 +30,9 @@ import subprocess
 import threading
 import time
 
-from covey.core.process_env import env_flag
 from covey.core.run_dir import RUNNER, live_dirs
 from covey.core.state import read_json, write_durable_json
 
-SWITCH = "COVEY_DOWN_NOTICE"
 CRASH, ERROR, OFFLINE = "crash", "error", "offline"
 CRASHES = 3  # Failed starts in a row (the Manager's ``failures``).
 ERROR_AFTER = 120  # Seconds a pass error kept the Bridge from starting.
@@ -52,17 +49,14 @@ OWNER = re.compile(r"ou_[A-Za-z0-9_-]+")
 ERROR_CHARS = 160
 
 
-def enabled(manifest) -> bool:
-    """Whether the service's manifest leaves the notice on (COVEY_DOWN_NOTICE unset, or anything but 0/false/no/off)."""
-    environment = manifest.get("environment")
-    return env_flag(SWITCH, True, environment if isinstance(environment, dict) else {})
-
-
 def offline(health) -> bool:
     """Whether a Bridge's health snapshot (app/health.py) says Feishu's messages cannot reach it: the connection is lost,
     or the message consumer is not ready. A snapshot that did not come (``unavailable``) says nothing: a Bridge that does
-    not answer is replaced by the Manager's health timeout."""
+    not answer is replaced by the Manager's health timeout. Web-only services (``event_transport == 'none'``) have no
+    Feishu channel and are never offline for Feishu."""
     if not isinstance(health, dict) or health.get("status") not in ("ready", "degraded"):
+        return False
+    if health.get("event_transport") == "none":
         return False
     connection = health.get("remote_connection")
     consumers = health.get("consumers")
@@ -259,12 +253,39 @@ class DownNotice:
                                  running_tasks(manifest["state_dir"]) if kind != OFFLINE else 0), now)
 
     def owner(self, manifest) -> str:
-        """The owner's open_id from the Bridge's record of its bot (app/unified.py init_target); '' before there is one."""
-        found = read_json(Path(manifest["state_dir"]) / "bot-identity.json", {})
+        """The owner's Feishu open_id from bot-identity.json (or owner-identity.json's feishu actor); '' before there is one."""
+        state_dir = Path(manifest["state_dir"])
+        found = read_json(state_dir / "bot-identity.json", {})
         owner = found.get("owner") if isinstance(found, dict) else None
-        return owner if isinstance(owner, str) and OWNER.fullmatch(owner) else ""
+        if isinstance(owner, str) and OWNER.fullmatch(owner):
+            return owner
+        ident = read_json(state_dir / "owner-identity.json", {})
+        if isinstance(ident, dict):
+            ch_actors = ident.get("channel_actors")
+            if isinstance(ch_actors, dict) and isinstance(ch_actors.get("feishu"), list):
+                for actor in ch_actors["feishu"]:
+                    if isinstance(actor, str) and OWNER.fullmatch(actor):
+                        return actor
+            oid = ident.get("owner_id")
+            if isinstance(oid, str) and OWNER.fullmatch(oid):
+                return oid
+        return ""
 
     def begin(self, key, manifest, state, what, kind, since, text, now) -> None:
+        if not str(manifest.get("profile") or "").strip():
+            # Web-only service without Feishu: persist local notice banner instead of invoking lark-cli.
+            if what == "down":
+                state["told"] = {"kind": kind, "since": since, "at": now, "mode": "local"}
+                state["last_down"] = now
+                state["banner"] = {"kind": kind, "since": since, "at": now, "text": text}
+                self.save(key, state)
+                self.once(key, f"service is down ({kind}; web-only mode, recorded local notice)")
+            else:
+                state.pop("told", None)
+                state.pop("banner", None)
+                self.save(key, state)
+                self.once(key, f"service is back ({kind}; web-only mode, cleared local notice)")
+            return
         owner = self.owner(manifest)
         if not owner:
             self.once(key, f"the owner is not told it is {'back' if what == 'back' else 'down'}: "

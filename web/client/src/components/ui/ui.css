@@ -1,0 +1,367 @@
+/* components/ui 的共用样式（docs/ui.md 样式分层与设计令牌；用法见同目录 README.md）。
+ * 组件的样子大多写成 Tailwind 工具类（utilities 层，压得过旧样式表）；这里放工具类写不顺的几样：键盘焦点环、触屏热区、
+ * 抽屉的滑动、五项动效原语和切深浅色那一帧。只读 tokens.css 的 --ui-* 令牌，不写裸色值；动效全部带“减弱动效”降级。 */
+@layer ui {
+  /* 键盘焦点环只给键盘（:focus-visible）：2px 焦点蓝，留 2px 间隙；鼠标点出来的焦点不画环 */
+  .ui-focus:focus-visible {
+    outline: 2px solid var(--ui-ring);
+    outline-offset: 2px;
+  }
+
+  /* 触屏热区：控件看上去多大不变，手指能点到的范围用伪元素往外撑到 --hit（44px），不挤布局 */
+  @media (pointer: coarse) {
+    .ui-hit {
+      position: relative;
+    }
+    .ui-hit::after {
+      content: "";
+      position: absolute;
+      top: 50%;
+      left: 50%;
+      width: max(100%, var(--hit));
+      height: max(100%, var(--hit));
+      transform: translate(-50%, -50%);
+    }
+  }
+
+  /* Base UI 的 Select 自带一段隐藏原生滚动条的内联 <style>（没进层），组件里用 CSPProvider 关掉了，由这里给同样两条 */
+  .base-ui-disable-scrollbar {
+    scrollbar-width: none;
+  }
+  .base-ui-disable-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+
+  /* ── 抽屉（Drawer / Sheet）：右侧面板与手机底部抽屉，跟手滑动关闭 ── */
+  .ui-drawer-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-modal);
+    background: var(--ui-scrim);
+    opacity: calc(1 - var(--drawer-swipe-progress, 0));
+    transition: opacity var(--ui-dur-fold) var(--ui-ease);
+  }
+  .ui-drawer-backdrop[data-starting-style],
+  .ui-drawer-backdrop[data-ending-style] {
+    opacity: 0;
+  }
+  .ui-drawer-backdrop[data-ending-style] {
+    pointer-events: none;
+  }
+  .ui-drawer-backdrop[data-swiping] {
+    transition-duration: 0ms;
+  }
+  .cv.m .ui-drawer-backdrop,
+  .cv.m .ui-dialog-backdrop {
+    top: var(--app-top, 0px);
+    height: var(--app-h, 100dvh);
+    bottom: auto;
+  }
+  .ui-drawer-viewport {
+    position: fixed;
+    inset: 0;
+    z-index: var(--z-modal);
+    display: flex;
+    pointer-events: none;
+  }
+  .cv.m .ui-drawer-viewport {
+    top: var(--app-top, 0px);
+    height: var(--app-h, 100dvh);
+    bottom: auto;
+  }
+  .ui-drawer-viewport[data-side="right"] {
+    justify-content: flex-end;
+  }
+  .ui-drawer-viewport[data-side="bottom"] {
+    align-items: flex-end;
+    justify-content: center;
+  }
+  .ui-drawer {
+    box-sizing: border-box;
+    display: flex;
+    flex-direction: column;
+    pointer-events: auto;
+    background: var(--ui-surface);
+    color: var(--ui-ink);
+    box-shadow: var(--ui-shadow-overlay);
+    outline: 0;
+    overflow: hidden;
+    overscroll-behavior: contain;
+    transition: transform var(--ui-dur-fold) var(--ui-ease);
+    will-change: transform;
+  }
+  .ui-drawer[data-ending-style] {
+    pointer-events: none;
+  }
+  .ui-drawer[data-side="right"] {
+    width: min(420px, 100%);
+    height: 100%;
+    border-radius: var(--ui-r-card) 0 0 var(--ui-r-card);
+    transform: translateX(var(--drawer-swipe-movement-x, 0px));
+  }
+  .ui-drawer[data-side="right"][data-starting-style],
+  .ui-drawer[data-side="right"][data-ending-style] {
+    transform: translateX(calc(100% + 8px));
+  }
+  .ui-drawer[data-side="bottom"] {
+    width: 100%;
+    max-height: calc(var(--app-h, 100dvh) - var(--sa-t) - 40px);
+    padding-bottom: var(--sa-b);
+    border-radius: var(--ui-r-card) var(--ui-r-card) 0 0;
+    transform: translateY(var(--drawer-swipe-movement-y, 0px));
+  }
+  .ui-drawer[data-side="bottom"][data-starting-style],
+  .ui-drawer[data-side="bottom"][data-ending-style] {
+    transform: translateY(calc(100% + 8px));
+  }
+  .ui-drawer[data-swiping] {
+    transition-duration: 0ms;
+  }
+  .ui-drawer-grip {
+    flex: none;
+    width: 36px;
+    height: 4px;
+    margin: 8px auto 0;
+    border-radius: var(--ui-r-pill);
+    background: var(--ui-line-strong);
+  }
+
+  /* ── 对话框（Dialog）：几何定位、尺寸与内边距落在 ui 层，业务样式在同层或 desktop/phone 层即可覆盖 ── */
+  .ui-dialog {
+    position: fixed;
+    left: 50%;
+    border-radius: var(--ui-r-card);
+    background: var(--ui-surface);
+    color: var(--ui-ink);
+    font-size: 14px;
+    line-height: var(--ui-lh-body);
+    box-shadow: var(--ui-shadow-overlay);
+    outline: none;
+    transition: opacity var(--ui-dur-size) var(--ui-ease), scale var(--ui-dur-size) var(--ui-ease);
+  }
+  .ui-dialog[data-pos="center"] {
+    top: calc(var(--app-top, 0px) + var(--app-h, 100dvh) / 2);
+    transform: translate(-50%, -50%);
+    max-height: calc(var(--app-h, 100dvh) - 48px);
+  }
+  .ui-dialog[data-pos="top"] {
+    top: calc(var(--app-top, 0px) + min(calc(var(--app-h, 100dvh) * 0.12), 88px));
+    transform: translateX(-50%);
+    max-height: calc(var(--app-h, 100dvh) - min(calc(var(--app-h, 100dvh) * 0.12), 88px) - 32px);
+  }
+  .ui-dialog[data-size="sm"] {
+    width: min(400px, calc(100vw - 32px));
+  }
+  .ui-dialog[data-size="md"] {
+    width: min(480px, calc(100vw - 32px));
+  }
+  .ui-dialog[data-size="lg"] {
+    width: min(640px, calc(100vw - 32px));
+  }
+  .ui-dialog[data-size="xl"] {
+    width: min(960px, calc(100vw - 32px));
+  }
+  .ui-dialog[data-size="full"] {
+    width: calc(100vw - 32px);
+    height: calc(var(--app-h, 100dvh) - 32px);
+  }
+  .ui-dialog[data-pad="default"] {
+    padding: 20px;
+    overflow-y: auto;
+  }
+  .ui-dialog[data-pad="none"] {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    padding: 0;
+  }
+  .ui-dialog[data-starting-style],
+  .ui-dialog[data-ending-style] {
+    opacity: 0;
+    scale: 0.98;
+  }
+  .ui-dialog[data-ending-style] {
+    pointer-events: none;
+  }
+
+  /* ── 动效 1 · GlideMenu：一块柔灰底随悬停、焦点在行间滑移，不在各行上各画各的悬停底 ── */
+  .ui-glide {
+    position: relative;
+    isolation: isolate;
+  }
+  .ui-glide-mark {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    z-index: -1;
+    height: var(--glide-h, 0px);
+    border-radius: var(--ui-r-ctl);
+    background: var(--ui-hover);
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(var(--glide-y, 0px));
+    transition:
+      transform var(--ui-dur-glide) var(--ui-ease),
+      height var(--ui-dur-glide) var(--ui-ease),
+      opacity var(--ui-dur-color) ease;
+  }
+  .ui-glide-mark[data-on] {
+    opacity: 1;
+  }
+  /* 第一次出现时就在那一行，不从顶上滑过来 */
+  .ui-glide-mark[data-jump] {
+    transition: opacity var(--ui-dur-color) ease;
+  }
+
+  /* ── 动效 2 · 平滑折叠：grid 行高 0fr → 1fr，高度跟着内容走；左侧竖线随内容一起展开；子项逐条错开轻柔上浮 ── */
+  .ui-fold {
+    display: grid;
+    grid-template-rows: 0fr;
+    transition: grid-template-rows var(--ui-dur-fold) var(--ui-ease);
+  }
+  .ui-fold[data-open] {
+    grid-template-rows: 1fr;
+  }
+  .ui-fold-inner {
+    min-height: 0;
+    overflow: hidden;
+  }
+  .ui-fold-rail {
+    margin-left: 10px;
+    padding-left: 12px;
+    border-left: 1px solid var(--ui-line);
+  }
+  .ui-stagger > * {
+    animation: ui-fade-up var(--ui-dur-size) var(--ui-ease) both;
+    animation-delay: calc(var(--i, 0) * var(--ui-stagger));
+  }
+
+  /* ── 动效 3 · 翻题竖滑与里程表数字：题干竖着滑走、下一题从下面滑进来，卡片高度平滑过渡；页码一位一位滚动 ── */
+  .ui-slide {
+    position: relative;
+    overflow: visible;
+    transition: height var(--ui-dur-slide) var(--ui-ease-slide);
+  }
+  .ui-slide[data-animating="1"] {
+    overflow: hidden;
+  }
+  .ui-slide-pane[data-enter="up"] {
+    animation: ui-slide-in-up var(--ui-dur-slide) var(--ui-ease-slide) both;
+  }
+  .ui-slide-pane[data-enter="down"] {
+    animation: ui-slide-in-down var(--ui-dur-slide) var(--ui-ease-slide) both;
+  }
+  .ui-slide-pane[data-leave] {
+    position: absolute;
+    top: 0;
+    left: 0;
+    right: 0;
+    pointer-events: none;
+  }
+  .ui-slide-pane[data-leave="up"] {
+    animation: ui-slide-out-up var(--ui-dur-slide) var(--ui-ease-slide) both;
+  }
+  .ui-slide-pane[data-leave="down"] {
+    animation: ui-slide-out-down var(--ui-dur-slide) var(--ui-ease-slide) both;
+  }
+  .ui-odometer {
+    display: inline-flex;
+    font-variant-numeric: tabular-nums;
+    line-height: 1;
+  }
+  .ui-odometer-digit {
+    display: inline-block;
+    height: 1em;
+    overflow: hidden;
+  }
+  .ui-odometer-strip {
+    display: flex;
+    flex-direction: column;
+    transform: translateY(calc(var(--d, 0) * -1em));
+    transition: transform var(--ui-dur-slide) var(--ui-ease-slide);
+  }
+  .ui-odometer-strip > span {
+    height: 1em;
+  }
+
+  /* ── 动效 4 · 状态圆徽标轻弹出（不回弹）与出错重试的转圈 ── */
+  .ui-pop {
+    animation: ui-pop-in var(--ui-dur-pop) var(--ui-ease) both;
+  }
+  .ui-spin {
+    animation: ui-spin 0.9s linear infinite;
+  }
+
+  @keyframes ui-fade-up {
+    from {
+      opacity: 0;
+      transform: translateY(8px);
+    }
+  }
+  @keyframes ui-pop-in {
+    from {
+      opacity: 0;
+      transform: scale(0.95);
+    }
+  }
+  @keyframes ui-spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  @keyframes ui-slide-in-up {
+    from {
+      opacity: 0;
+      transform: translateY(24px);
+    }
+  }
+  @keyframes ui-slide-in-down {
+    from {
+      opacity: 0;
+      transform: translateY(-24px);
+    }
+  }
+  @keyframes ui-slide-out-up {
+    to {
+      opacity: 0;
+      transform: translateY(-24px);
+    }
+  }
+  @keyframes ui-slide-out-down {
+    to {
+      opacity: 0;
+      transform: translateY(24px);
+    }
+  }
+
+  /* 减弱动效：位移、缩放、滑动一律不做，只留瞬时的状态变化；转圈换成静止的图标由组件自己处理 */
+  @media (prefers-reduced-motion: reduce) {
+    .ui-glide-mark,
+    .ui-fold,
+    .ui-slide,
+    .ui-odometer-strip,
+    .ui-drawer,
+    .ui-drawer-backdrop,
+    .ui-dialog {
+      transition: none;
+    }
+    .ui-stagger > *,
+    .ui-pop,
+    .ui-spin,
+    .ui-slide-pane[data-enter],
+    .ui-slide-pane[data-leave] {
+      animation: none;
+    }
+  }
+}
+
+/* ── 动效 5 · 切深浅色一帧干净重绘：切换那一下根节点挂 .theme-switching，所有过渡停一帧，几百个节点不再各自异步变色 ── */
+@layer state {
+  .theme-switching,
+  .theme-switching *,
+  .theme-switching *::before,
+  .theme-switching *::after {
+    transition: none !important;
+  }
+}

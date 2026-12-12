@@ -14,9 +14,11 @@ import { openDb } from './db';
 import { OWNER_ID } from './auth.logic';
 import { AuthService } from './auth.service';
 import { apiGuard, openapiGuard, publicGuard, securityHeaders, stripPlatformHeaders, type PublicRequest } from './guards';
-import { backupHandler, healthHandler, type HealthState, type PublicHealth } from './routes';
+import { backupHandler, healthHandler, pairHandler, type HealthState, type PublicHealth } from './routes';
 import { ensureSelfSigned, loadProvided, type TlsMaterial } from './tls';
+import { createStaticCompressMiddleware } from './static-compress';
 import { selfhostAppModule } from './selfhost.module';
+import { bodyLimit } from '../modules/workbench/workbench.limits';
 import { loadServedBuild } from '../modules/workbench/workbench.webbuild';
 
 async function bootstrap(): Promise<void> {
@@ -24,10 +26,13 @@ async function bootstrap(): Promise<void> {
   const cfg = loadConfig();
   const keys = new KeySource();
   const nodeKeys = new NodeKeySource();
-  // 自托管下主人是固定的一个人（会话有效就是主人），workbench 控制器里的 mustBeOwner 照旧比这个值
+  // 自托管下用户是固定的一个人（会话有效就是用户），workbench 控制器里的 mustBeOwner 照旧比这个值
   process.env.COVEY_OWNER_USER_ID = OWNER_ID;
   const db = await openDb(cfg);
-  const app = await NestFactory.create<NestExpressApplication>(selfhostAppModule(db, cfg.staticDir), { bodyParser: false });
+  const app = await NestFactory.create<NestExpressApplication>(
+    selfhostAppModule(db, cfg.staticDir, { dbDir: cfg.dbDir, keyFile: process.env.COVEY_WEB_KEY_FILE || '' }),
+    { bodyParser: false },
+  );
   // 这一版网页的构建时刻（shared/webBuild.ts）：快照和发件的响应带上它，页面认出没刷新的旧页面
   loadServedBuild(join(cfg.staticDir, 'index.html'));
   // 本机反代（tailscale serve、nginx）带来的 X-Forwarded-*：只信回环来的，req.ip 和 req.secure 才对
@@ -40,11 +45,18 @@ async function bootstrap(): Promise<void> {
   app.use(healthHandler(health));
   app.use(openapiGuard(keys, cfg.allowRemoteOpenapi, nodeKeys));
   app.use(backupHandler(db, cfg.backupMaxBytes));
-  app.useBodyParser('json', { limit: '2mb' });
-  app.useBodyParser('urlencoded', { extended: true, limit: '2mb' });
+  // 和妙搭同一个上限（T876，workbench.limits.ts）：limits.body_bytes 报的就是它，Covey 照它放大一批
+  app.useBodyParser('json', { limit: bodyLimit() });
+  app.useBodyParser('urlencoded', { extended: true, limit: bodyLimit() });
   app.use(apiGuard(app.get(AuthService)));
-  app.useStaticAssets(cfg.staticDir, { index: false, maxAge: '1h', setHeaders: (res, path) => {
-    if (path.includes('/assets/')) res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  app.use(pairHandler(app.get(AuthService)));
+  app.use(createStaticCompressMiddleware(cfg.staticDir));
+  app.useStaticAssets(cfg.staticDir, { index: false, maxAge: '1h', setHeaders: (res, filePath) => {
+    if (filePath.includes('/assets/')) res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    if (filePath.endsWith('.webmanifest')) {
+      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=0, must-revalidate');
+    }
   } });
   if (!keys.current()) log.warn('没有开放接口密钥（COVEY_WEB_KEY_FILE 或 COVEY_WEB_OPENAPI_KEY）：/openapi 会拒绝所有请求');
   await app.init();

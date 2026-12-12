@@ -1,5 +1,5 @@
 """先问一句 on a 代发草稿 card (T604 #13): the owner asks the topic that drafted it something first. It reaches the topic the
-way its messages do (its next turn, or into the task it runs), the card stays open and the draft unsent (app/owner_send.py
+way its messages do (its next turn, or into the task it runs), the card stays open and the draft unsent (app/proxy/owner_send.py
 ask). On a question card it was folded into 提交回答 (T631): a 补充说明 alone is sent with every question 不回答此题, and a
 card sent before still sends its 先问一句 so (test_question_submit)."""
 
@@ -16,7 +16,7 @@ from support.cards import walk_dicts
 from support.world import TopicFixture
 
 from covey.app.answers import ASK_PREFIX, ask_id
-from covey.app.owner_send import ASK_EMPTY as DRAFT_ASK_EMPTY, ASK_GONE, ASK_START as DRAFT_ASK_START, OwnerSend
+from covey.app.proxy.owner_send import ASK_EMPTY as DRAFT_ASK_EMPTY, ASK_GONE, ASK_START as DRAFT_ASK_START, OwnerSend
 from covey.cards.owner_send import ASK, ASK_FIELD, owner_send_card
 from covey.core import owner_send as drafts
 from covey.core.jobs import find_job_record, upsert_job_record

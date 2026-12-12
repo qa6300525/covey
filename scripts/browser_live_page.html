@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>网页签验证页</title>
+<!-- 直连实时通道（covey docs/browser.md）最简验证页：scripts/browser_live_check.py 起一个本机网页把它发出来，
+     地址的 # 后面带 port、ticket（一次性令牌），可选 slow（每帧确认前等的毫秒数）、reuse（连上后拿同一张令牌再连一次）、reconnect。
+     不是正式网页签：正式的在网页工作台里，按 docs/web.md 数据约定 v93 接。 -->
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 12px; color: #222; }
+  #bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+  canvas { border: 1px solid #bbb; max-width: 100%; display: block; }
+  #log { white-space: pre-wrap; font: 12px monospace; max-height: 160px; overflow: auto; color: #555; }
+  input { min-width: 12em; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <span id="status">未连接</span> · <span id="drive">—</span> · <span id="ask"></span>
+  <button id="take">我来接管</button>
+  <input id="note" placeholder="交还时的附言">
+  <button id="give">还给它继续</button>
+  <input id="text" placeholder="整段文字（可用中文输入法）">
+  <button id="send">整段发送</button>
+  <button id="selectall">全选</button>
+  <button id="copy">复制选中</button>
+  <span id="copied"></span>
+  <button id="approve">同意</button>
+  <button id="deny">不同意</button>
+  <button id="done">已处理，继续</button>
+</div>
+<canvas id="screen" width="1280" height="800" tabindex="0"></canvas>
+<div id="log"></div>
+<script>
+const hash = new URLSearchParams(location.hash.slice(1));
+const port = hash.get('port');
+const first = hash.get('ticket');
+const slow = Number(hash.get('slow') || 0);
+const $ = (id) => document.getElementById(id);
+const stats = { opened: false, closed: null, frames: 0, ahead: 0, maxAhead: 0, size: null, state: null, copied: null,
+  done: [], renewals: 0, reuse: null, errors: 0 };
+window.coveyStats = stats;
+let ws = null, ticket = first, next = 1, request = null;
+const say = (text) => { $('log').textContent = `${new Date().toLocaleTimeString()} ${text}\n` + $('log').textContent.slice(0, 4000); };
+
+function send(message) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) { say('没连上'); return 0; }
+  const id = next++;
+  ws.send(JSON.stringify({ id, ...message }));
+  return id;
+}
+
+async function draw(seq, w, h, jpeg) {
+  try {
+    const bitmap = await createImageBitmap(new Blob([jpeg], { type: 'image/jpeg' }));
+    const canvas = $('screen');
+    if (canvas.width !== bitmap.width || canvas.height !== bitmap.height) { canvas.width = bitmap.width; canvas.height = bitmap.height; }
+    canvas.getContext('2d').drawImage(bitmap, 0, 0);
+    stats.size = { w, h };
+  } catch (e) { stats.errors++; }
+  if (slow) await new Promise((r) => setTimeout(r, slow));
+  stats.ahead--;
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: 'ack', seq }));
+}
+
+function connect(withTicket) {
+  ws = new WebSocket(`ws://127.0.0.1:${port}/live?ticket=${encodeURIComponent(withTicket)}`);
+  ws.binaryType = 'arraybuffer';
+  ws.onopen = () => {
+    stats.opened = true; $('status').textContent = '实时';
+    if (hash.get('reuse') && stats.reuse === null) {
+      const again = new WebSocket(`ws://127.0.0.1:${port}/live?ticket=${encodeURIComponent(withTicket)}`);
+      again.onopen = () => { stats.reuse = 'opened'; again.close(); };
+      again.onerror = () => { stats.reuse = 'refused'; };
+    }
+  };
+  ws.onclose = (e) => {
+    stats.closed = stats.opened ? `closed ${e.code}` : 'refused';
+    $('status').textContent = stats.opened ? '断了' : '连不上';
+    if (hash.get('reconnect') && stats.opened && ticket !== withTicket) setTimeout(() => connect(ticket), 500);
+  };
+  ws.onmessage = (event) => {
+    if (typeof event.data !== 'string') {
+      const view = new DataView(event.data);
+      const seq = view.getUint32(1), w = view.getUint16(5), h = view.getUint16(7);
+      stats.frames++; stats.ahead++; stats.maxAhead = Math.max(stats.maxAhead, stats.ahead);
+      draw(seq, w, h, new Uint8Array(event.data, 9));
+      return;
+    }
+    const message = JSON.parse(event.data);
+    if (message.t === 'ticket') { ticket = message.ticket; stats.renewals++; }
+    if (message.t === 'state') {
+      stats.state = message;
+      $('drive').textContent = message.drive ? { free: '你在看', harness: '它在操作', human: '你在操作' }[message.drive.state] : '没有页面';
+      request = message.drive && message.drive.requests.length ? message.drive.requests[0] : null;
+      $('ask').textContent = request ? `请你${request.kind === 'confirm' ? '确认' : '接手'}：${request.reason}` : '';
+    }
+    if (message.t === 'done') {
+      stats.done.push(message);
+      if (message.copied !== undefined) {
+        stats.copied = message.copied; $('copied').textContent = `已复制：${message.copied}`;
+        if (navigator.clipboard) navigator.clipboard.writeText(message.copied).catch(() => {});
+      }
+      if (!message.ok) say(`没办成：${message.error}`);
+    }
+  };
+}
+
+function point(event) {
+  const canvas = $('screen');
+  const box = canvas.getBoundingClientRect();
+  const size = stats.size || { w: canvas.width, h: canvas.height };
+  return { x: Math.round((event.clientX - box.left) * size.w / box.width), y: Math.round((event.clientY - box.top) * size.h / box.height) };
+}
+
+$('screen').addEventListener('click', (event) => {
+  const { x, y } = point(event);
+  send({ t: 'input', events: [{ type: 'click', x, y }] });
+});
+$('screen').addEventListener('wheel', (event) => {
+  event.preventDefault();
+  const { x, y } = point(event);
+  send({ t: 'input', events: [{ type: 'wheel', x, y, dx: event.deltaX, dy: event.deltaY }] });
+}, { passive: false });
+$('screen').addEventListener('keydown', (event) => {
+  if (event.isComposing) return;
+  event.preventDefault();
+  const mods = [event.ctrlKey && 'Control', event.metaKey && 'Meta', event.altKey && 'Alt', event.shiftKey && event.key.length > 1 && 'Shift'].filter(Boolean);
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'c') { send({ t: 'input', events: [{ type: 'copy' }] }); return; }
+  if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'v' && navigator.clipboard) {
+    navigator.clipboard.readText().then((text) => send({ t: 'input', events: [{ type: 'text', text }] })).catch(() => {});
+    return;
+  }
+  send({ t: 'input', events: [{ type: 'key', key: [...mods, event.key].join('+') }] });
+});
+$('take').onclick = () => send({ t: 'takeover' });
+$('give').onclick = () => send({ t: 'release', note: $('note').value });
+$('send').onclick = () => { send({ t: 'input', events: [{ type: 'text', text: $('text').value }] }); $('text').value = ''; };
+$('selectall').onclick = () => send({ t: 'input', events: [{ type: 'cmd', name: 'selectAll' }] });
+$('copy').onclick = () => send({ t: 'input', events: [{ type: 'copy' }] });
+$('approve').onclick = () => request && send({ t: 'answer', request: request.id, decision: 'approve', note: $('note').value });
+$('deny').onclick = () => request && send({ t: 'answer', request: request.id, decision: 'deny', note: $('note').value });
+$('done').onclick = () => request && send({ t: 'answer', request: request.id, decision: 'done', note: $('note').value });
+if (port && first) connect(first); else $('status').textContent = '地址里没有 port 和 ticket';
+</script>
+</body>
+</html>

@@ -1,4 +1,4 @@
-"""Answer submission (app/submission.py, app/questions.py): a duplicate of the same event cannot mark the original
+"""Answer submission (app/submission.py, app/questions/questions.py): a duplicate of the same event cannot mark the original
 uncertain."""
 from __future__ import annotations
 
@@ -75,3 +75,31 @@ class SubmissionIsolationTest(QuestionFixture, unittest.TestCase):
         with self.assertRaises(ValueError):
             f.app.questions.submit_answer(f.ctx_topic, 'oc_chat', f.token, {'answer_0':'A'}, 'late')
         f.rpc.answer.assert_not_called()
+
+
+class FullHouseWordsTest(unittest.TestCase):
+    """F-B8: a message that waits for a slot says which topics hold them, and where to look at them."""
+
+    def test_the_line_names_the_topics_that_hold_the_slots(self):
+        from covey.app import submission
+
+        labels = {"t1": "T12", "t2": "T15", "butler": ""}
+        with mock.patch.object(submission, "topic_label", lambda state, topic: labels.get(topic, "")):
+            self.assertEqual(submission.holding_words("state", [("chat", "t1"), ("chat", "t2"), ("chat", "butler")], board=True),
+                             "占着位子的：T12、T15，管家或负责人的 1 件。有一个做完，我就开始这条；要看它们在做什么，去看板。")
+            self.assertEqual(submission.holding_words("state", [("chat", "t1")]), "占着位子的：T12。有一个做完，我就开始这条。")
+            self.assertEqual(submission.holding_words("state", []), "")
+            many = [("chat", f"t{n}") for n in range(7)]
+            with mock.patch.object(submission, "topic_label", lambda state, topic: "T" + topic[1:]):
+                self.assertIn("T0、T1、T2、T3、T4 等 7 个话题", submission.holding_words("state", many))
+
+    def test_the_registry_lists_the_topics_it_counts_the_first_first(self):
+        from covey.app.runtime import JobRegistry
+
+        registry = JobRegistry()
+        for number, topic in ((1, "a"), (2, "b"), (3, "a")):
+            registry.register(SimpleNamespace(job_id=number, chat_id="chat", topic_id=topic, message_id=f"m{number}",
+                                              cancel_event=None))
+        self.assertEqual(registry.topics_holding(), [("chat", "a"), ("chat", "b")])
+        self.assertEqual(len(registry.topics_holding()), registry.topic_count())
+        self.assertEqual(registry.topics_holding(lambda job: job.topic_id == "b"), [("chat", "b")])

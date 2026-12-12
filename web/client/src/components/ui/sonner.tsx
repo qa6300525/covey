@@ -1,7 +1,5 @@
-'use client';
-
-import * as React from 'react';
-import { cn } from '@/lib/utils';
+import React from 'react';
+import { cn } from '@client/src/lib/utils';
 import {
   CircleAlertIcon,
   CircleCheckIcon,
@@ -10,63 +8,57 @@ import {
   Loader2Icon,
   XIcon,
 } from 'lucide-react';
-import { useTheme } from 'next-themes';
 import { Toaster as Sonner, type ToasterProps } from 'sonner';
+import { useUi } from '@client/src/cv/store';
+import { resolveToasterOffsets } from '@client/src/cv/toastConfig';
+import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
+import './toast.css';
 
-const SAFE_TOP_DESKTOP = 'calc(var(--vvt, 0px) + max(24px, calc(env(safe-area-inset-top, 0px) + 8px)))';
-const SAFE_TOP_MOBILE = 'calc(var(--vvt, 0px) + max(16px, calc(env(safe-area-inset-top, 0px) + 8px)))';
-
-function Toaster({ className, style, icons, offset, mobileOffset, ...props }: ToasterProps) {
-  const { theme = 'system' } = useTheme();
+/**
+ * 工作台统一通知条（挂在 .cv 主题子树内）：
+ * - 显式订阅 store.ts 的浅/深色并传给 Sonner，避免缺少 Provider 时退回默认深色；
+ * - 桌面端悬于输入框上方居中（留出底距不压输入框顶边），手机端让出顶栏并保持操作按钮 >= 44px；
+ * - 显式传 dir：Sonner 缺省 dir 时每次重画都 getComputedStyle(<html>) 读书写方向，切页那一刻样式正脏，等于整页强制同步重算一遍样式；
+ * - memo：外壳每次换路由都重画，通知条的入参没变就不跟着重画。
+ */
+const Toaster = React.memo(function Toaster({ className, style, icons, theme, position, offset, mobileOffset, ...props }: ToasterProps) {
+  const ui = useUi();
+  const desktop: boolean = useIsDesktop();
+  const defaults = resolveToasterOffsets(desktop);
+  const resolvedTheme: ToasterProps['theme'] = theme ?? (ui.light ? 'light' : 'dark');
+  const resolvedPosition: ToasterProps['position'] = position ?? defaults.position;
+  const resolvedOffset: ToasterProps['offset'] = offset ?? defaults.offset;
+  const resolvedMobileOffset: ToasterProps['mobileOffset'] = mobileOffset ?? defaults.mobileOffset;
 
   return (
     <Sonner
-      theme={theme as ToasterProps['theme']}
-      className={cn('toaster group', className)}
-      position="top-center"
-      offset={offset ?? { top: SAFE_TOP_DESKTOP }}
-      mobileOffset={mobileOffset ?? { top: SAFE_TOP_MOBILE }}
+      dir="ltr"
+      theme={resolvedTheme}
+      className={cn('toaster cv-toaster group', className)}
+      position={resolvedPosition}
+      offset={resolvedOffset}
+      mobileOffset={resolvedMobileOffset}
       icons={{
-        success: (
-          <CircleCheckIcon
-            fill="currentColor"
-            className="size-4 text-success [&>:not(circle)]:stroke-(--normal-bg)"
-          />
-        ),
-        info: (
-          <InfoIcon
-            fill="currentColor"
-            className="size-4 text-info [&>:not(circle)]:stroke-(--normal-bg)"
-          />
-        ),
-        warning: (
-          <CircleAlertIcon
-            fill="currentColor"
-            className="size-4 text-warning [&>:not(circle)]:stroke-(--normal-bg)"
-          />
-        ),
-        error: (
-          <CircleXIcon
-            fill="currentColor"
-            className="size-4 text-destructive [&>:not(circle)]:stroke-(--normal-bg)"
-          />
-        ),
-        close: <XIcon className="size-4 text-accent-foreground" />,
-        loading: <Loader2Icon className="size-4 animate-spin text-primary" />,
+        success: <CircleCheckIcon className="size-4" style={{ color: 'var(--done)' }} />,
+        info: <InfoIcon className="size-4" style={{ color: 'var(--a1)' }} />,
+        warning: <CircleAlertIcon className="size-4" style={{ color: 'var(--wait)' }} />,
+        error: <CircleXIcon className="size-4" style={{ color: 'var(--fail)' }} />,
+        close: <XIcon className="size-4" style={{ color: 'var(--t3)' }} />,
+        loading: <Loader2Icon className="size-4 animate-spin" style={{ color: 'var(--a1)' }} />,
         ...icons,
       }}
       style={
         {
-          '--normal-bg': 'var(--popover)',
-          '--normal-text': 'var(--popover-foreground)',
-          '--normal-border': 'var(--border)',
-          '--border-radius': 'var(--radius)',
+          '--normal-bg': 'var(--surface)',
+          '--normal-text': 'var(--ink)',
+          '--normal-border': 'var(--hairline-strong)',
+          '--border-radius': 'var(--r-lg)',
           ...style,
         } as React.CSSProperties
       }
       {...props}
     />
   );
-}
+});
 
 export { Toaster };

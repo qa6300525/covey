@@ -7,12 +7,16 @@ on Python 3.9 with the standard library only; ``scripts/check_shim_compat.py`` c
 
 What it does, in one process (``run``):
 - **samples** the machine every ``INTERVAL`` seconds (``BURST`` while memory is tight or growing fast, for at least
-  ``BURST_HOLD``): CPU and memory of the container (cgroup v1 or v2; the machine's /proc when there is no limit),
+  ``BURST_HOLD``): CPU and memory of the container (cgroup v1 or v2; the machine's /proc when there is no limit; on
+  macOS the CPU from Mach's ``host_statistics`` through ctypes, ``mach_cpu_ticks``, and the memory as Activity Monitor
+  counts it), rates over the monotonic clock (a wall clock set back makes no 10⁸ %), the cores this process may use
+  (``sched_getaffinity``: a cpuset counts, not the host's),
   pressure, load, the disks of ``paths``, GPUs when ``nvidia-smi`` is there, and the processes using the most memory
   and CPU, each with the Covey task it belongs to (the ``COVEY_TASK_DIR`` of its environment, the only variable
   read). For the disks also: the processes that wrote the most (``writers``, from ``/proc/<pid>/io`` every
   WRITERS_EVERY), and on a disk DIRS_AT full or more how much it grew (``growth``) and its biggest places
-  (``dirs``: counted in a thread, never entering another mount, DIRS_BUDGET seconds at most). Each sample is one JSON line in a local ring (``~/.covey/node/data/``: SEGMENT bytes a segment, RING bytes and
+  (``dirs``: counted in a thread, never entering another mount, DIRS_BUDGET seconds at most); a statvfs that does not
+  answer in DISK_TIMEOUT (a stuck network disk) is reported ``hung`` and the sample goes on. Each sample is one JSON line in a local ring (``~/.covey/node/data/``: SEGMENT bytes a segment, RING bytes and
   KEEP_DAYS at most), so a hung or full network disk stops nothing and the hub can take what it missed.
 - **dials the hub** (TLS, the hub's certificate pinned by the SHA-256 of its DER; never listens on a port): ``hello``
   with its key, then the samples the hub has not acknowledged (``welcome.ack``), then each new one. The hub may say
@@ -32,7 +36,6 @@ added.
 """
 from __future__ import annotations
 
-import fcntl
 import getpass
 import hashlib
 import json
@@ -47,6 +50,11 @@ import subprocess
 import sys
 import threading
 import time
+
+try:
+    import fcntl
+except ImportError:  # Windows: the node does not run there (``supported``), and says so instead of a traceback.
+    fcntl = None
 
 PROTO = 1
 INTERVAL = 10.0
@@ -86,6 +94,9 @@ SHAPES_MAX = 2000  # Name shapes kept a folder of loose files.
 HOOK_BEGIN = "# >>> covey node >>>"
 HOOK_END = "# <<< covey node <<<"
 LAUNCHD_LABEL = "com.covey.node"
+DISK_TIMEOUT = 3.0  # Seconds a statvfs may take before its path is reported ``hung`` (a stuck network disk).
+SUPPORTED = ("Linux", "Darwin")
+HOST_CPU_LOAD_INFO = 3  # Mach's flavor for host_statistics: (user, system, idle, nice) ticks of the whole machine.
 
 HOME = os.path.expanduser("~")
 ROOT = os.path.join(HOME, ".covey", "node")
@@ -197,7 +208,8 @@ def cgroup_memory():
 
 
 def machine_memory():
-    """/proc/meminfo's total and available, in bytes; on macOS what sysctl and vm_stat say."""
+    """/proc/meminfo's total and available, in bytes; on macOS what sysctl and vm_stat say (used as Activity Monitor counts
+    it where vm_stat has ``Anonymous pages``, else what is free, inactive, speculative or purgeable is available)."""
     info = parse_kv((read_text("/proc/meminfo") or "").replace(":", ""))
     if info.get("MemTotal"):
         return {"total": info["MemTotal"] * 1024, "available": info.get("MemAvailable", info.get("MemFree", 0)) * 1024}
@@ -215,6 +227,10 @@ def machine_memory():
         number = int_or(value.replace(".", ""))
         if number is not None:
             pages[name.strip()] = number
+    if "Anonymous pages" in pages:  # Activity Monitor's 已使用内存: app memory (anonymous - purgeable) + wired + compressed.
+        used = (max(0, pages["Anonymous pages"] - pages.get("Pages purgeable", 0)) + pages.get("Pages wired down", 0)
+                + pages.get("Pages occupied by compressor", 0)) * size
+        return {"total": total, "available": max(0, total - used)}
     free = sum(pages.get(k, 0) for k in ("Pages free", "Pages inactive", "Pages speculative", "Pages purgeable"))
     return {"total": total, "available": free * size}
 
@@ -252,8 +268,10 @@ def pressure(kind):
 
 
 def cpu_counters():
-    """(usage seconds, cores the container may use, throttled seconds): the cgroup's, else the machine's /proc/stat."""
-    cores = float(os.cpu_count() or 1)
+    """(usage seconds, cores the container may use, throttled seconds): the cgroup's, else the machine's /proc/stat. The
+    cores are the ones this process may run on (a cpuset, ``allowed_cores``) under the cgroup's quota; usage read from
+    /proc/stat is the whole machine's, so it goes with all its cores, and leaves out guest time (already in user)."""
+    cores = float(allowed_cores())
     usage = throttled = None
     for base in ("/sys/fs/cgroup/cpu,cpuacct", "/sys/fs/cgroup/cpu"):
         quota, period = int_or(read_text(base + "/cpu.cfs_quota_us")), int_or(read_text(base + "/cpu.cfs_period_us"))
@@ -280,9 +298,51 @@ def cpu_counters():
     if usage is None:
         fields = (read_text("/proc/stat", 4096) or "").splitlines()
         if fields and fields[0].startswith("cpu "):
-            ticks = [int(x) for x in fields[0].split()[1:]]
+            ticks = [int(x) for x in fields[0].split()[1:9]]  # user .. steal; guest and guest_nice are counted in user.
             usage = (sum(ticks) - ticks[3] - (ticks[4] if len(ticks) > 4 else 0)) / HZ
+            cores = float(os.cpu_count() or 1)
     return usage, cores, throttled
+
+
+def allowed_cores():
+    """The CPUs this process may run on (a container's cpuset), else the machine's."""
+    try:
+        return len(os.sched_getaffinity(0)) or os.cpu_count() or 1
+    except (AttributeError, OSError):
+        return os.cpu_count() or 1
+
+
+_MACH = []  # [(libSystem, host port)] once opened: each mach_host_self() call adds a send right, so it is asked once.
+
+
+def mach_cpu_ticks():
+    """macOS: the whole machine's CPU ticks since boot, (user, system, idle, nice), from Mach's ``host_statistics``
+    (HOST_CPU_LOAD_INFO) through ctypes. None elsewhere or when it cannot be read. Each counter wraps at 2**32."""
+    if sys.platform != "darwin":
+        return None
+    try:
+        import ctypes
+        if not _MACH:
+            lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            lib.mach_host_self.restype = ctypes.c_uint
+            lib.host_statistics.argtypes = [ctypes.c_uint, ctypes.c_int, ctypes.POINTER(ctypes.c_uint),
+                                            ctypes.POINTER(ctypes.c_uint)]
+            lib.host_statistics.restype = ctypes.c_int
+            _MACH.append((lib, lib.mach_host_self()))
+        lib, host = _MACH[0]
+        info, count = (ctypes.c_uint * 4)(), ctypes.c_uint(4)
+        if lib.host_statistics(host, HOST_CPU_LOAD_INFO, info, ctypes.byref(count)) != 0:
+            return None
+        return tuple(int(value) for value in info)
+    except (OSError, AttributeError, TypeError, ValueError):
+        return None
+
+
+def busy_share(before, after):
+    """The share (0 to 1) of CPU time spent busy between two ``mach_cpu_ticks`` readings; None when no tick passed."""
+    delta = [(b - a) % (1 << 32) for a, b in zip(before, after)]
+    total = sum(delta)
+    return (delta[0] + delta[1] + delta[3]) / total if total else None
 
 
 def disks(paths):
@@ -484,9 +544,15 @@ def processes_ps():
 class Sampler:
     """One sample a call; keeps what it needs between calls (CPU counters, per-process ticks, the burst state)."""
 
-    def __init__(self, paths=(), probe=(), clock=time.time):
+    def __init__(self, paths=(), probe=(), clock=time.time, mono=None, disk_timeout=DISK_TIMEOUT):
         self.paths, self.probe_paths, self.clock = list(paths), list(probe), clock
+        if "microsoft" in platform.release().lower() and os.path.isdir("/mnt/c") and "/mnt/c" not in self.paths:
+            self.paths.append("/mnt/c")  # WSL: "/" is the virtual disk's ceiling; the Windows disk is the one that fills.
+        # Rates (CPU, a process's CPU, bytes written) over a clock that never goes back; ``t`` stays the wall clock.
+        self.mono = mono or (time.monotonic if clock is time.time else clock)
+        self.disk_timeout, self.disk_busy = disk_timeout, set()
         self.last_cpu = None
+        self.last_mach = None  # macOS: the last mach_cpu_ticks().
         self.last_ticks = {}
         self.history = []  # (time, used) for GROWTH_WINDOW.
         self.burst_until = 0.0
@@ -504,7 +570,7 @@ class Sampler:
         return BURST if self.clock() < self.burst_until else INTERVAL
 
     def sample(self):
-        now = self.clock()
+        now, tick = self.clock(), self.mono()
         out = {"t": round(now, 3), "proto": PROTO, "boot": self.boot}
         mem = memory()
         out["mem"] = mem
@@ -514,29 +580,58 @@ class Sampler:
                "psi": pressure("cpu")}
         if self.last_cpu and usage is not None:
             t0, u0, th0 = self.last_cpu
-            span = max(now - t0, 1e-6)
+            span = max(tick - t0, 1e-6)
             cpu["used"] = round(max(0.0, usage - u0) / span, 2)
             cpu["pct"] = round(100.0 * cpu["used"] / cores, 1) if cores else None
             if throttled is not None and th0 is not None:
                 cpu["throttled_pct"] = round(100.0 * max(0.0, throttled - th0) / span, 1)
-        self.last_cpu = (now, usage, throttled) if usage is not None else None
+        self.last_cpu = (tick, usage, throttled) if usage is not None else None
+        if usage is None:  # No cgroup and no /proc/stat: macOS, where Mach counts the ticks.
+            ticks = mach_cpu_ticks()
+            share = busy_share(self.last_mach, ticks) if ticks is not None and self.last_mach is not None else None
+            if share is not None:
+                cpu["used"] = round(share * cores, 2)
+                cpu["pct"] = round(100.0 * share, 1)
+            self.last_mach = ticks
         out["cpu"] = cpu
         out["io"] = {"psi": pressure("io")}
-        out["disk"] = disks(self.paths)
+        out["disk"] = self.disks()
         self.probe(now, out["disk"])
         self.disk_extras(now, out["disk"])
         if now - self.gpu_at >= GPU_EVERY:
             self.gpu_rows, self.gpu_at = gpus(), now
         if self.gpu_rows is not None:
             out["gpu"] = self.gpu_rows
-        out["procs"] = self.top(now)
+        out["procs"] = self.top(tick)
         if self.writers:
             out["writers"] = self.writers
         self.update_burst(now, mem)
         out["burst"] = now < self.burst_until
         return out
 
+    def disks(self):
+        """``disks`` of each path, each in a thread of its own: a statvfs not answered in ``disk_timeout`` is ``hung`` and
+        is not asked again until it answers (one stuck thread a path at most)."""
+        out = []
+        for name in self.paths:
+            if name in self.disk_busy:
+                out.append({"path": name, "error": "hung"})
+                continue
+            got, done = [], threading.Event()
+
+            def work(name=name, got=got, done=done):
+                try:
+                    got.extend(disks([name]))
+                finally:
+                    self.disk_busy.discard(name)
+                    done.set()
+            self.disk_busy.add(name)
+            threading.Thread(target=work, name="statvfs", daemon=True).start()
+            out.append(got[0] if done.wait(self.disk_timeout) and got else {"path": name, "error": "hung"})
+        return out
+
     def top(self, now):
+        """The processes using the most memory and CPU; ``now`` is the monotonic clock (their CPU is a rate)."""
         rows = processes_linux() if self.linux else processes_ps()
         ticks = {}
         for row in rows:
@@ -840,7 +935,15 @@ class Lines:
 def host_info():
     return {"hostname": socket.gethostname(), "os": platform.system(), "release": platform.release(),
             "machine": platform.machine(), "python": list(sys.version_info[:3]), "cpus": os.cpu_count(),
-            "boot": boot_id(), "user": getpass.getuser(), "home": HOME}
+            "boot": boot_id(), "user": user_name(), "home": HOME}
+
+
+def user_name():
+    """The login name; the uid where there is none (a container whose user has no passwd entry and no USER)."""
+    try:
+        return getpass.getuser()
+    except Exception:  # noqa: BLE001 - KeyError, OSError or ImportError, by Python version
+        return str(os.getuid()) if hasattr(os, "getuid") else ""
 
 
 class Link:
@@ -876,7 +979,7 @@ class Link:
         lines = Lines(sock)
         try:
             lines.send({"k": "hello", "proto": PROTO, "alias": self.config["alias"], "key": self.config["key"],
-                        "version": version(), "info": host_info(), "last": self.ring.seq})
+                        "version": version(), "info": host_info(), "last": self.ring.seq, "now": round(time.time(), 3)})
             welcome = lines.read(30)
             if not isinstance(welcome, dict) or welcome.get("k") != "welcome":
                 if isinstance(welcome, dict) and welcome.get("k") == "revoke":
@@ -910,15 +1013,21 @@ class Link:
 
 # ---------------------------------------------------------------- the daemon
 
-def take_lock():
+def take_lock(wait=False):
+    """The daemon's lock, or None when another holds it; ``wait``: block until it is free."""
     os.makedirs(ROOT, mode=0o700, exist_ok=True)
     handle = open(path("lock"), "a+")
     try:
-        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(handle, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
     except OSError:
         handle.close()
         return None
     return handle
+
+
+def managed():
+    """Whether launchd or systemd started this ``run`` (they start it again when it exits: 10 s later, for ever)."""
+    return os.environ.get("XPC_SERVICE_NAME") == LAUNCHD_LABEL or bool(os.environ.get("INVOCATION_ID"))
 
 
 def running():
@@ -936,9 +1045,17 @@ def running():
 
 
 def cmd_run(args):
+    """The daemon. When one runs already: exit, unless a service manager started this one, which then waits for the lock
+    (a standby that takes over when the running one ends) instead of exiting to be started again every 10 seconds."""
     held = take_lock()
+    if held is None and managed():
+        held = take_lock(wait=True)
     if held is None:
         print(json.dumps({"ok": True, "running": "already"}))
+        return 0
+    if not os.path.exists(path("config.json")) or os.path.exists(path("revoked.json")):
+        held.close()  # Uninstalled or revoked while this one waited.
+        print(json.dumps({"ok": False, "err": "not_installed"}))
         return 0
     config = read_json(path("config.json"))
     ring = Ring(path("data"))
@@ -948,8 +1065,8 @@ def cmd_run(args):
 
     def revoke():
         log("revoked by the hub: uninstalling")
+        write_json(path("revoked.json"), {"at": time.time()})  # First: a standby that takes the lock sees it and leaves.
         remove_autostart()
-        write_json(path("revoked.json"), {"at": time.time()})
         stop.set()
 
     def upgrade(wanted):
@@ -1053,10 +1170,12 @@ def shell_quote(text):
 
 
 def install_autostart():
-    """Every way this machine has: the login hook at the top of ~/.bashrc (and ~/.zshrc on a Mac), a systemd user
+    """Every way this machine has: the login hook at the top of ~/.bashrc (and ~/.zshrc on a Mac or where zsh is used), a systemd user
     unit where systemd answers, a launchd agent on macOS. Returns the ones written."""
     done = []
-    for rc in (".bashrc", ".zshrc") if platform.system() == "Darwin" else (".bashrc",):
+    zsh = platform.system() == "Darwin" or os.path.exists(os.path.join(HOME, ".zshrc")) or \
+        os.environ.get("SHELL", "").endswith("zsh")
+    for rc in (".bashrc", ".zshrc") if zsh else (".bashrc",):
         name = os.path.join(HOME, rc)
         try:
             text = open(name).read() if os.path.exists(name) else ""
@@ -1121,7 +1240,7 @@ def remove_autostart():
         os.unlink(plist)
     unit = os.path.join(HOME, ".config", "systemd", "user", "covey-node.service")
     if os.path.exists(unit):
-        subprocess.run(["systemctl", "--user", "disable", "covey-node.service"], capture_output=True, timeout=10)
+        subprocess.run(["systemctl", "--user", "disable", "--now", "covey-node.service"], capture_output=True, timeout=10)
         os.unlink(unit)
 
 
@@ -1206,7 +1325,18 @@ def cmd_uninstall(args):
 COMMANDS = {"join": cmd_join, "run": cmd_run, "ensure": cmd_ensure, "status": cmd_status, "uninstall": cmd_uninstall}
 
 
+def supported():
+    """'' where the node runs (Linux, macOS), else why not."""
+    if fcntl is None or platform.system() not in SUPPORTED:
+        return "监控节点只支持 Linux 和 macOS（这台是 %s；Windows 请装在 WSL2 里）" % (platform.system() or "未知系统")
+    return ""
+
+
 def main(argv):
+    why = supported()
+    if why:
+        print(json.dumps({"ok": False, "err": "platform", "msg": why}, ensure_ascii=False))
+        return 2
     if len(argv) < 2 or argv[1] not in COMMANDS:
         print(json.dumps({"ok": False, "err": "usage", "msg": "commands: " + ", ".join(sorted(COMMANDS))}))
         return 2

@@ -1,5 +1,5 @@
 """A handoff summary from an Antigravity (``agy``) conversation the topic is leaving or rolling over
-(🔁 换配置, app/switch_handoff.py; 300k auto-rollover, app/session_recovery.py).
+(🔁 换配置, app/launch/switch_handoff.py; 300k auto-rollover, app/session_recovery.py).
 
 ``agy`` has no native ``--fork-session`` flag, so resuming the real conversation directly would append the summary turn
 to it. Instead, we take a read-only SQLite snapshot (``sqlite3.Connection.backup``) of ``<session_id>.db`` into an

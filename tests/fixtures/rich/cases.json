@@ -1,0 +1,608 @@
+[
+ {
+  "name": "plain",
+  "text": "结论一句。\n\n- 一\n- 二",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "结论一句。\n\n- 一\n- 二"
+   }
+  ]
+ },
+ {
+  "name": "callout_title",
+  "text": "前面一段。\n\n> [!WARNING] 迁移风险\n> 第一行 **粗**\n>\n> - 列表项\n\n后面一段。",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "前面一段。"
+   },
+   {
+    "kind": "callout",
+    "tone": "warning",
+    "title": "迁移风险",
+    "body": "第一行 **粗**\n\n- 列表项"
+   },
+   {
+    "kind": "md",
+    "source": "后面一段。"
+   }
+  ]
+ },
+ {
+  "name": "callout_lower_no_title",
+  "text": "> [!tip]\n> 小写也认",
+  "blocks": [
+   {
+    "kind": "callout",
+    "tone": "tip",
+    "title": "",
+    "body": "小写也认"
+   }
+  ]
+ },
+ {
+  "name": "callout_code_inside",
+  "text": "> [!NOTE]\n> ```bash\n> ls -la\n> ```",
+  "blocks": [
+   {
+    "kind": "callout",
+    "tone": "note",
+    "title": "",
+    "body": "```bash\nls -la\n```"
+   }
+  ]
+ },
+ {
+  "name": "callout_only_head",
+  "text": "> [!CAUTION] 只有标题",
+  "blocks": [
+   {
+    "kind": "callout",
+    "tone": "caution",
+    "title": "只有标题",
+    "body": ""
+   }
+  ]
+ },
+ {
+  "name": "callout_indented_is_quote",
+  "text": "- 列表\n  > [!NOTE] 列表里的引用\n  > 不算提示框",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "- 列表\n  > [!NOTE] 列表里的引用\n  > 不算提示框"
+   }
+  ]
+ },
+ {
+  "name": "callout_unknown_tone",
+  "text": "> [!DANGER] 不认的类型\n> 照旧是引用",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "> [!DANGER] 不认的类型\n> 照旧是引用"
+   }
+  ]
+ },
+ {
+  "name": "quote_plain",
+  "text": "> 普通引用\n> 第二行",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "> 普通引用\n> 第二行"
+   }
+  ]
+ },
+ {
+  "name": "details_next_line_summary",
+  "text": "<details>\n<summary>完整日志（120 行）</summary>\n\n```\nline 1\n</details> 在代码里\n```\n\n| a | b |\n| --- | --- |\n| 1 | 2 |\n\n</details>\n\n之后",
+  "blocks": [
+   {
+    "kind": "details",
+    "title": "完整日志（120 行）",
+    "body": "```\nline 1\n</details> 在代码里\n```\n\n| a | b |\n| --- | --- |\n| 1 | 2 |",
+    "open": false
+   },
+   {
+    "kind": "md",
+    "source": "之后"
+   }
+  ]
+ },
+ {
+  "name": "details_inline_summary",
+  "text": "<details><summary>点开看</summary>\n\n里面 `code`\n\n</details>",
+  "blocks": [
+   {
+    "kind": "details",
+    "title": "点开看",
+    "body": "里面 `code`",
+    "open": false
+   }
+  ]
+ },
+ {
+  "name": "details_open_no_summary",
+  "text": "<details open>\n\n直接正文\n\n</details>",
+  "blocks": [
+   {
+    "kind": "details",
+    "title": "",
+    "body": "直接正文",
+    "open": true
+   }
+  ]
+ },
+ {
+  "name": "details_unclosed",
+  "text": "<details>\n<summary>写到一半</summary>\n\n还没闭合",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "<details>\n<summary>写到一半</summary>\n\n还没闭合"
+   }
+  ]
+ },
+ {
+  "name": "details_nested_flattened",
+  "text": "<details>\n<summary>外层</summary>\n\n<details>\n<summary>内层</summary>\n\n内层正文\n\n</details>\n\n外层尾巴\n\n</details>",
+  "blocks": [
+   {
+    "kind": "details",
+    "title": "外层",
+    "body": "**内层**\n\n内层正文\n\n外层尾巴",
+    "open": false
+   }
+  ]
+ },
+ {
+  "name": "details_upper",
+  "text": "<DETAILS>\n<SUMMARY>大写</SUMMARY>\nbody\n</DETAILS>",
+  "blocks": [
+   {
+    "kind": "details",
+    "title": "大写",
+    "body": "body",
+    "open": false
+   }
+  ]
+ },
+ {
+  "name": "metrics_forms",
+  "text": "```metrics\n标签 | 数值 | 变化\n| --- | --- | --- |\n当前版本 | v0.3.15 | +6 路合入\n成功率：98.5%\n| 用时 | 3 分 | 比上次 -20 秒 | 备注 |\n乱写的一行\n```",
+  "blocks": [
+   {
+    "kind": "metrics",
+    "items": [
+     [
+      "当前版本",
+      "v0.3.15",
+      "+6 路合入"
+     ],
+     [
+      "成功率",
+      "98.5%",
+      ""
+     ],
+     [
+      "用时",
+      "3 分",
+      "比上次 -20 秒 · 备注"
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "metrics_empty_is_code",
+  "text": "```metrics\n没有一行像指标\n```",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "```metrics\n没有一行像指标\n```"
+   }
+  ]
+ },
+ {
+  "name": "metrics_one_line",
+  "text": "```metrics\n通过 | 120/120\n```",
+  "blocks": [
+   {
+    "kind": "metrics",
+    "items": [
+     [
+      "通过",
+      "120/120",
+      ""
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "metrics_indented_is_code",
+  "text": "- 项\n  ```metrics\n  a | 1\n  ```",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "- 项\n  ```metrics\n  a | 1\n  ```"
+   }
+  ]
+ },
+ {
+  "name": "fence_four_backticks",
+  "text": "````markdown\n```metrics\na | 1\n```\n> [!NOTE] 代码里的\n````",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "````markdown\n```metrics\na | 1\n```\n> [!NOTE] 代码里的\n````"
+   }
+  ]
+ },
+ {
+  "name": "fence_tilde",
+  "text": "~~~\n<details>\n~~~\n\n> [!TIP] 外面的",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "~~~\n<details>\n~~~"
+   },
+   {
+    "kind": "callout",
+    "tone": "tip",
+    "title": "外面的",
+    "body": ""
+   }
+  ]
+ },
+ {
+  "name": "fence_unclosed",
+  "text": "前面\n\n```python\nprint(1)\n> [!NOTE] 还在代码里",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "前面\n\n```python\nprint(1)\n> [!NOTE] 还在代码里"
+   }
+  ]
+ },
+ {
+  "name": "crlf",
+  "text": "> [!NOTE] 标题\r\n> 正文\r\n\r\n收尾",
+  "blocks": [
+   {
+    "kind": "callout",
+    "tone": "note",
+    "title": "标题",
+    "body": "正文"
+   },
+   {
+    "kind": "md",
+    "source": "收尾"
+   }
+  ]
+ },
+ {
+  "name": "task_list",
+  "text": "- [ ] 待做\n- [x] 做完\n  - [X] 子项",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "- [ ] 待做\n- [x] 做完\n  - [X] 子项"
+   }
+  ]
+ },
+ {
+  "name": "adjacent_blocks",
+  "text": "> [!NOTE]\n> 一\n> [!TIP]\n> 二",
+  "blocks": [
+   {
+    "kind": "callout",
+    "tone": "note",
+    "title": "",
+    "body": "一"
+   },
+   {
+    "kind": "callout",
+    "tone": "tip",
+    "title": "",
+    "body": "二"
+   }
+  ]
+ },
+ {
+  "name": "starts_with_details",
+  "text": "<details><summary>先折起来</summary>\n明细\n</details>\n结论在后面",
+  "blocks": [
+   {
+    "kind": "details",
+    "title": "先折起来",
+    "body": "明细",
+    "open": false
+   },
+   {
+    "kind": "md",
+    "source": "结论在后面"
+   }
+  ]
+ },
+ {
+  "name": "details_single_line_inside",
+  "text": "<details>\n<summary>外层</summary>\n<details><summary>内</summary>x</details>\n</details>\n后续正文",
+  "blocks": [
+   {
+    "kind": "details",
+    "title": "外层",
+    "body": "**内**\n\nx",
+    "open": false
+   },
+   {
+    "kind": "md",
+    "source": "后续正文"
+   }
+  ]
+ },
+ {
+  "name": "details_single_line",
+  "text": "<details><summary>一行收起</summary>只有一句</details>\n\n后面",
+  "blocks": [
+   {
+    "kind": "details",
+    "title": "一行收起",
+    "body": "只有一句",
+    "open": false
+   },
+   {
+    "kind": "md",
+    "source": "后面"
+   }
+  ]
+ },
+ {
+  "name": "metrics_dash_rule_keeps_pair",
+  "text": "```metrics\n成功率：98%\n---\n用时：3分\n```",
+  "blocks": [
+   {
+    "kind": "metrics",
+    "items": [
+     [
+      "成功率",
+      "98%",
+      ""
+     ],
+     [
+      "用时",
+      "3分",
+      ""
+     ]
+    ]
+   }
+  ]
+ },
+ {
+  "name": "lone_cr",
+  "text": "> [!NOTE] 标题\r正文一行\n> 第二行",
+  "blocks": [
+   {
+    "kind": "callout",
+    "tone": "note",
+    "title": "标题",
+    "body": ""
+   },
+   {
+    "kind": "md",
+    "source": "正文一行\n> 第二行"
+   }
+  ]
+ },
+ {
+  "name": "callout_in_details",
+  "text": "<details>\n<summary>细节</summary>\n\n> [!WARNING] 里面的提示\n> 正文\n\n```metrics\na | 1\n```\n\n</details>",
+  "blocks": [
+   {
+    "kind": "details",
+    "title": "细节",
+    "body": "> [!WARNING] 里面的提示\n> 正文\n\n```metrics\na | 1\n```",
+    "open": false
+   }
+  ]
+ },
+ {
+  "name": "figure_states_default",
+  "text": "看这张：\n\n```figure\nDecode batch size 和算术强度\n128 还是访存受限\n1 | /abs/run/batch-1.png\n32 | /abs/run/batch-32.png\n128 | /abs/run/batch-128.png | 默认\n512 | /abs/run/batch-512.png\n```\n\n后面一句。",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "看这张："
+   },
+   {
+    "kind": "figure",
+    "caption": "Decode batch size 和算术强度 128 还是访存受限",
+    "states": [
+     [
+      "1",
+      "/abs/run/batch-1.png"
+     ],
+     [
+      "32",
+      "/abs/run/batch-32.png"
+     ],
+     [
+      "128",
+      "/abs/run/batch-128.png"
+     ],
+     [
+      "512",
+      "/abs/run/batch-512.png"
+     ]
+    ],
+    "pick": 2
+   },
+   {
+    "kind": "md",
+    "source": "后面一句。"
+   }
+  ]
+ },
+ {
+  "name": "figure_single_key",
+  "text": "```figure\nripgrep 的罕见字节预筛选\nimg_v3_02ab-Cd_9\n```",
+  "blocks": [
+   {
+    "kind": "figure",
+    "caption": "ripgrep 的罕见字节预筛选",
+    "states": [
+     [
+      "",
+      "img_v3_02ab-Cd_9"
+     ]
+    ],
+    "pick": 0
+   }
+  ]
+ },
+ {
+  "name": "figure_first_is_default",
+  "text": "```figure\n两档\n冷 | /a/x.PNG\n热 | img:0123456789abcdef0123456789abcdef | Default\n```",
+  "blocks": [
+   {
+    "kind": "figure",
+    "caption": "两档",
+    "states": [
+     [
+      "冷",
+      "/a/x.PNG"
+     ],
+     [
+      "热",
+      "img:0123456789abcdef0123456789abcdef"
+     ]
+    ],
+    "pick": 1
+   }
+  ]
+ },
+ {
+  "name": "figure_no_caption_is_code",
+  "text": "```figure\n1 | /a/b.png\n```",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "```figure\n1 | /a/b.png\n```"
+   }
+  ]
+ },
+ {
+  "name": "figure_bad_picture_is_code",
+  "text": "```figure\n说明\n1 | b.png\n```",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "```figure\n说明\n1 | b.png\n```"
+   }
+  ]
+ },
+ {
+  "name": "figure_too_many_is_code",
+  "text": "```figure\n说明\n0 | /a/0.png\n1 | /a/1.png\n2 | /a/2.png\n3 | /a/3.png\n4 | /a/4.png\n5 | /a/5.png\n6 | /a/6.png\n```",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "```figure\n说明\n0 | /a/0.png\n1 | /a/1.png\n2 | /a/2.png\n3 | /a/3.png\n4 | /a/4.png\n5 | /a/5.png\n6 | /a/6.png\n```"
+   }
+  ]
+ },
+ {
+  "name": "figure_indented_is_code",
+  "text": "  ```figure\n  说明\n  1 | /a/b.png\n  ```",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "  ```figure\n  说明\n  1 | /a/b.png\n  ```"
+   }
+  ]
+ },
+ {
+  "name": "figure_unlabelled_beside_labelled_is_code",
+  "text": "```figure\n说明\n/a/1.png\nB | /a/2.png\n```",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "```figure\n说明\n/a/1.png\nB | /a/2.png\n```"
+   }
+  ]
+ },
+ {
+  "name": "figure_caption_with_pipes",
+  "text": "```figure\n1 | 32 | 128 三档的算术强度\n1 | /a/1.png\n32 | /a/32.png\n```",
+  "blocks": [
+   {
+    "kind": "figure",
+    "caption": "1 | 32 | 128 三档的算术强度",
+    "states": [
+     [
+      "1",
+      "/a/1.png"
+     ],
+     [
+      "32",
+      "/a/32.png"
+     ]
+    ],
+    "pick": 0
+   }
+  ]
+ },
+ {
+  "name": "figure_bad_state_after_caption_is_code",
+  "text": "```figure\n说明\n1 | /a/1.png\n这行坏了 | 不是图\n```",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "```figure\n说明\n1 | /a/1.png\n这行坏了 | 不是图\n```"
+   }
+  ]
+ },
+ {
+  "name": "ui_block",
+  "text": "先看：\n\n```ui\n{\"title\": \"批大小\", \"constants\": {\"N\": 4096}, \"root\": {\"type\": \"stack\", \"children\": [{\"type\": \"segmented\", \"id\": \"b\", \"options\": [1, 128], \"default\": 128}, {\"type\": \"metric\", \"label\": \"GFLOP\", \"expr\": \"fixed(2*b*N*N/1e9, 3)\"}]}}\n```\n\n结论在这。",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "先看："
+   },
+   {
+    "kind": "ui",
+    "title": "批大小",
+    "defaults": {
+     "b": 128
+    }
+   },
+   {
+    "kind": "md",
+    "source": "结论在这。"
+   }
+  ]
+ },
+ {
+  "name": "ui_bad_json_is_code",
+  "text": "```ui\n{bad json}\n```",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "```ui\n{bad json}\n```"
+   }
+  ]
+ },
+ {
+  "name": "ui_word_in_text_is_md",
+  "text": "这是 ui 设计，不是块。",
+  "blocks": [
+   {
+    "kind": "md",
+    "source": "这是 ui 设计，不是块。"
+   }
+  ]
+ }
+]

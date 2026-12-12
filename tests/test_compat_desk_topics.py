@@ -13,10 +13,10 @@ from unittest import mock
 from test_butler_topics import CHAT, ButlerTopicsCase
 from support.butler import switch_on
 
-from covey.app import butler_topics
-from covey.app.butler_env import reply
-from covey.app.butler import HARNESS, Butler
-from covey.app.butler_tools import TOOLS as BUTLER_TOOLS
+from covey.app.butler import butler_topics
+from covey.app.butler.butler_env import reply
+from covey.app.butler.butler import HARNESS, Butler
+from covey.app.butler.butler_tools import TOOLS as BUTLER_TOOLS
 from covey.core import butler, butler_opened, butler_settings, migrate
 from covey.core.jobs import find_job_record, job_key, upsert_job_record
 from covey.core.butler_requests import Request
@@ -39,7 +39,7 @@ class DeskCase(ButlerTopicsCase):
         self.addCleanup(butler.configure_state, previous_state)
         Butler.configure(self.ctx)  # As the Bridge and every task runner do (app/unified.py build_context).
         self.main = butler_topic_id(CHAT)
-        remember_topic_message(self.ctx.state_dir, self.main, CHAT, OWNER)  # app/butler.py handle_event.
+        remember_topic_message(self.ctx.state_dir, self.main, CHAT, OWNER)  # app/butler/butler.py handle_event.
         upsert_job_record(self.ctx.state_dir, "main-job", job_id=1, message_id=OWNER, chat_id=CHAT,
                           topic_id=self.main, reply_to_message_id=OWNER)
 
@@ -95,7 +95,7 @@ class DeskCase(ButlerTopicsCase):
         return data
 
     def notices(self):
-        """The texts the default app's controls sent as messages of their own (app/task_controls.py retired_action)."""
+        """The texts the default app's controls sent as messages of their own (app/clicks/task_controls.py retired_action)."""
         return [c.args[2] for c in self.send.call_args_list]
 
     def setUp_send(self):
@@ -220,7 +220,7 @@ class FrozenTest(DeskCase):
 
 class OwnerMessageTest(DeskCase):
     def test_owner_message_reads_the_butler_job(self):
-        from covey.app.relay_targets import butler_job_owner_message
+        from covey.app.butler.relay_targets import butler_job_owner_message
         self.assertEqual(butler_job_owner_message(self.ctx.state_dir, "main-job"), OWNER)
         self.assertEqual(butler_job_owner_message(self.ctx.state_dir, "nothing"), "")
         upsert_job_record(self.ctx.state_dir, job_key("om_9", 9), job_id=9, message_id="om_9", reply_to_message_id="")

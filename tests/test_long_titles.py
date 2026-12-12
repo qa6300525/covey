@@ -93,5 +93,53 @@ class PreviewTest(unittest.TestCase):
         self.assertLeads(summary, "等你")
 
 
+
+class BridgeTitleTest(unittest.TestCase):
+    """2026-12-09 17:25: a lead's wake-up that stopped put "[Bridge 唤醒] 收件箱有新回执，用户这…" atop its card, the Bridge's
+    orders to the Agent as the owner's request. A turn the Bridge started reads as what it is about wherever a title or a
+    request line shows it (core/turn_words.py bridge_title): the task card, its recovery card, the status card, the web page."""
+
+    def texts(self):
+        from covey.app.panels import revisits
+        from covey.app.project.project_loop import OWNER_START_TEXT, WAKE_TEXT
+        return {
+            WAKE_TEXT: "收件箱有新回执",
+            OWNER_START_TEXT: "安排专项开工",
+            revisits.WAKE.format(look="CI 跑完没有"): "到点回来看：CI 跑完没有",
+            revisits.WAKE_MET.format(look="CI 跑完没有", command="test -e x", said="0"): "回看条件满足了：CI 跑完没有",
+            revisits.WAKE_ERROR.format(look="CI 跑完没有", command="test -e x", said="超时"): "回看条件检查出错：CI 跑完没有",
+            "[Bridge 叫醒] 这个话题起的长命令有结束的了：\n- bg-1a2b 正常结束": "长命令有结束的了",
+            "[Bridge 叫醒] 这个话题起的长命令已超时未结束（进程仍在运行，未停掉），请巡检是否卡住：": "长命令超时还没结束",
+            "[Bridge 唤醒]": "收件箱有新回执",
+            "[Bridge 叫醒] 长命令 bg-1a2b 结束了\n先看日志。": "长命令 bg-1a2b 结束了",
+        }
+
+    def test_every_title_of_a_turn_the_bridge_started_is_what_it_is_about(self):
+        from covey.core.turn_words import bridge_title, request_line
+        for text, title in self.texts().items():
+            with self.subTest(text=text[:30]):
+                self.assertEqual(bridge_title(text), title)
+                self.assertEqual(request_line(text), title)
+                self.assertEqual(card_title_for_question(text, stream_runtime()), title[:23] + "…" if len(title) > 24 else title)
+        self.assertEqual(bridge_title("帮我看看 [Bridge 唤醒] 这个词"), "")
+        self.assertEqual(request_line("帮我看看这个"), "帮我看看这个")
+
+    def test_a_stopped_wake_ups_recovery_card_and_its_web_line_never_say_the_orders(self):
+        import json
+        from covey.app.project.project_loop import WAKE_TEXT
+        from covey.app.turns.recovery_cards import recovery_card
+        from covey.app.web.web_turns import system_words
+        from covey.core import turn_source
+        record = {"key": "lead-p1-3", "job_id": 3, "topic_id": "t" * 32, "chat_id": "oc_x", "message_id": "lead-p1-3",
+                  "status": "failed", "execution_status": "failed", "failure_code": "root_failed",
+                  "failure_said": "NOT_FOUND (code 404): Requested entity was not found.", "user_text": WAKE_TEXT,
+                  "final_text": "本轮任务未全部完成。", "status_message": "本轮执行未全部完成"}
+        card = json.dumps(recovery_card(record), ensure_ascii=False)
+        self.assertIn("**收件箱有新回执**", card)
+        self.assertNotIn("[Bridge", card)
+        self.assertNotIn("project_ask", card)
+        self.assertEqual(system_words(turn_source.WAKE, WAKE_TEXT), "收件箱有新回执")
+        self.assertEqual(system_words(turn_source.WAKE, ""), "收件箱有新回执")
+
 if __name__ == "__main__":
     unittest.main()

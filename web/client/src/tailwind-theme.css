@@ -1,46 +1,41 @@
-:root {
-  --background: var(--lk-surface);
-  --foreground: var(--lk-ink);
-  --card: var(--lk-panel);
-  --card-foreground: var(--lk-ink);
-  --popover: var(--lk-panel);
-  --popover-foreground: var(--lk-ink);
-  --primary: var(--lk-brand);
-  --primary-foreground: #ffffff;
-  --secondary: color-mix(in srgb, var(--lk-panel) 88%, #fff 6%);
-  --secondary-foreground: var(--lk-ink);
-  --muted: color-mix(in srgb, var(--lk-panel) 88%, #fff 6%);
-  --muted-foreground: var(--lk-muted);
-  --accent: color-mix(in srgb, var(--lk-panel) 84%, #fff 10%);
-  --accent-foreground: var(--lk-ink);
-  --destructive: var(--st-stopped);
-  --destructive-foreground: #ffffff;
-  --border: var(--lk-line);
-  --input: var(--lk-line);
-  --ring: var(--lk-brand);
-  --radius: 0.5rem;
-}
-
-.cv.light {
-  --background: hsl(0 0% 100%);
-  --foreground: hsl(220 14% 14%);
-  --card: hsl(0 0% 100%);
-  --card-foreground: hsl(220 14% 14%);
-  --popover: hsl(0 0% 100%);
-  --popover-foreground: hsl(220 14% 14%);
-  --primary: hsl(221 83% 53%);
-  --primary-foreground: hsl(220 14% 98%);
-  --secondary: hsl(220 14% 96%);
-  --secondary-foreground: hsl(220 14% 14%);
-  --muted: hsl(220 14% 96%);
-  --muted-foreground: hsl(218 7% 59%);
-  --accent: hsl(220 14% 96%);
-  --accent-foreground: hsl(220 14% 14%);
-  --destructive: hsl(2 84% 62%);
-  --destructive-foreground: hsl(0 0% 100%);
-  --border: hsl(220 14% 89%);
-  --input: hsl(220 14% 89%);
-  --ring: hsl(221 83% 53%);
+/* 颜色不在这里：shadcn 名字的基础色（--background、--primary、--accent…）和全站令牌都在 cv/tokens.css，由 covey 的
+ * core/tokens.py 生成（docs/ui.md 样式分层与设计令牌）。这里只留 Tailwind 主题自己的字体、圆角基数、阴影和间距基数：
+ * 下面 @theme inline 把同名变量接成 var(--font-sans) 这类自引用，Tailwind 会在 theme 层先写一份 :root{--font-sans:var(--font-sans)}，
+ * 必须由同一张样式表里排在它后面的这份真值盖过去，放进别的文件就要靠分块样式表的先后，靠不住。 */
+@layer theme {
+  :root {
+    --font-sans:
+      'LarkHackSafariFont', 'LarkEmojiFont', 'LarkChineseQuote', '-apple-system',
+      'BlinkMacSystemFont', 'Helvetica Neue', 'Tahoma', 'PingFang SC',
+      'Microsoft Yahei', 'Arial', 'Hiragino Sans GB', 'sans-serif',
+      'Apple Color Emoji', 'Segoe UI Emoji', 'Segoe UI Symbol', 'Noto Color Emoji';
+    --font-serif:
+      'Geist', 'Geist Fallback', ui-serif, Georgia, Cambria, 'Times New Roman',
+      Times, serif;
+    --font-mono: ui-monospace, 'SF Mono', SFMono-Regular, 'JetBrains Mono', Menlo, Consolas, monospace;
+    --radius: 0.5rem;
+    --shadow-x: 0px;
+    --shadow-y: 2px;
+    --shadow-blur: 12px;
+    --shadow-spread: 0px;
+    --shadow-opacity: 0.02;
+    --shadow-color: #000000;
+    --shadow-2xs: 0px 2px 12px 0px hsl(0 0% 0% / 0.01);
+    --shadow-xs: 0px 2px 12px 0px hsl(0 0% 0% / 0.01);
+    --shadow-sm:
+      0px 2px 12px 0px hsl(0 0% 0% / 0.02), 0px 1px 2px -1px hsl(0 0% 0% / 0.02);
+    --shadow:
+      0px 2px 12px 0px hsl(0 0% 0% / 0.02), 0px 1px 2px -1px hsl(0 0% 0% / 0.02);
+    --shadow-md:
+      0px 2px 12px 0px hsl(0 0% 0% / 0.02), 0px 2px 4px -1px hsl(0 0% 0% / 0.02);
+    --shadow-lg:
+      0px 2px 12px 0px hsl(0 0% 0% / 0.02), 0px 4px 6px -1px hsl(0 0% 0% / 0.02);
+    --shadow-xl:
+      0px 2px 12px 0px hsl(0 0% 0% / 0.02), 0px 8px 10px -1px hsl(0 0% 0% / 0.02);
+    --shadow-2xl: 0px 2px 12px 0px hsl(0 0% 0% / 0.05);
+    --tracking-normal: 0em;
+    --spacing: 0.25rem;
+  }
 }
 
 @theme inline {
@@ -58,18 +53,137 @@
   --color-muted-foreground: var(--muted-foreground);
   --color-accent: var(--accent);
   --color-accent-foreground: var(--accent-foreground);
+  --color-info: var(--info);
+  --color-info-foreground: var(--info-foreground);
   --color-destructive: var(--destructive);
   --color-destructive-foreground: var(--destructive-foreground);
+  --color-success: var(--success);
+  --color-success-foreground: var(--success-foreground);
+  --color-warning: var(--warning);
+  --color-warning-foreground: var(--warning-foreground);
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+
+  --font-sans: var(--font-sans);
+  --font-mono: var(--font-mono);
+  --font-serif: var(--font-serif);
+
   --radius-sm: calc(var(--radius) - 4px);
   --radius-md: calc(var(--radius) - 2px);
   --radius-lg: var(--radius);
   --radius-xl: calc(var(--radius) + 4px);
+
+  --shadow-2xs: var(--shadow-2xs);
+  --shadow-xs: var(--shadow-xs);
+  --shadow-sm: var(--shadow-sm);
+  --shadow: var(--shadow);
+  --shadow-md: var(--shadow-md);
+  --shadow-lg: var(--shadow-lg);
+  --shadow-xl: var(--shadow-xl);
+  --shadow-2xl: var(--shadow-2xl);
+
+  /* 方案 A v2 的语义色、阴影、圆角和缓动（cv/tokens.css 的 --ui-*，深浅两套由 .cv / .cv.light 切换）：components/ui 的组件写
+     bg-surface、text-ink-2、border-line、shadow-card、rounded-ctl 这类类名，不写裸色值。名字避开上面 shadcn 那套（accent 仍是中性灰） */
+  --color-page: var(--ui-page);
+  --color-canvas: var(--ui-canvas);
+  --color-surface: var(--ui-surface);
+  --color-inset: var(--ui-inset);
+  --color-field: var(--ui-field);
+  --color-hover: var(--ui-hover);
+  --color-hover-2: var(--ui-hover-2);
+  --color-line: var(--ui-line);
+  --color-line-strong: var(--ui-line-strong);
+  --color-ink: var(--ui-ink);
+  --color-ink-2: var(--ui-ink-2);
+  --color-ink-3: var(--ui-ink-3);
+  --color-placeholder: var(--ui-placeholder);
+  --color-brand: var(--ui-brand);
+  --color-brand-hover: var(--ui-brand-hover);
+  --color-brand-fg: var(--ui-brand-fg);
+  --color-brand-tint: var(--ui-brand-tint);
+  --color-brand-ink: var(--ui-brand-ink);
+  --color-owner-bg: var(--ui-owner-bg);
+  --color-owner-line: var(--ui-owner-line);
+  --color-pri: var(--ui-pri-bg);
+  --color-pri-fg: var(--ui-pri-fg);
+  --color-danger: var(--ui-danger-bg);
+  --color-danger-fg: var(--ui-danger-fg);
+  --color-ok: var(--ui-ok);
+  --color-ok-ink: var(--ui-ok-ink);
+  --color-ok-tint: var(--ui-ok-tint);
+  --color-warn: var(--ui-warn);
+  --color-warn-ink: var(--ui-warn-ink);
+  --color-warn-tint: var(--ui-warn-tint);
+  --color-err: var(--ui-err);
+  --color-err-ink: var(--ui-err-ink);
+  --color-err-tint: var(--ui-err-tint);
+  --shadow-hairline: var(--ui-shadow-hairline);
+  --shadow-btn: var(--ui-shadow-btn);
+  --shadow-card: var(--ui-shadow-card);
+  --shadow-raised: var(--ui-shadow-raised);
+  --shadow-overlay: var(--ui-shadow-overlay);
+  --shadow-filled: var(--ui-shadow-filled);
+  --radius-chip: var(--ui-r-chip);
+  --radius-ctl: var(--ui-r-ctl);
+  --radius-card: var(--ui-r-card);
+  --radius-capsule: var(--ui-r-capsule);
+  --ease-ui: var(--ui-ease);
+  --ease-ui-slide: var(--ui-ease-slide);
 }
 
 @layer utilities {
-  input[type="search"]::-webkit-search-cancel-button { @apply hidden; }
-  [contenteditable][data-placeholder]:empty::before { content: attr(data-placeholder); color: var(--muted-foreground); pointer-events: none; }
+  input[type="search"]::-webkit-search-cancel-button {
+    @apply hidden;
+  }
+
+  [contenteditable][data-placeholder]:empty::before {
+    content: attr(data-placeholder);
+    color: var(--muted-foreground);
+    pointer-events: none;
+  }
+
+  :where(.hover-elevate:not(.no-default-hover-elevate)),
+  :where(.active-elevate:not(.no-default-active-elevate)),
+  :where(.hover-elevate-2:not(.no-default-hover-elevate)),
+  :where(.active-elevate-2:not(.no-default-active-elevate)) {
+    position: relative;
+    z-index: 0;
+  }
+
+  .hover-elevate:not(.no-default-hover-elevate)::after,
+  .active-elevate-2:not(.no-default-active-elevate)::after {
+    content: "";
+    pointer-events: none;
+    position: absolute;
+    inset: 0px;
+    border-radius: inherit;
+    z-index: 999;
+  }
+
+  .hover-elevate:hover:not(.no-default-hover-elevate)::after {
+    background-color: var(--elevate-1);
+  }
+
+  .active-elevate-2:active:not(.no-default-active-elevate)::after {
+    background-color: var(--elevate-2);
+  }
+
+  .border.hover-elevate:not(.no-hover-interaction-elevate)::after,
+  .border.active-elevate-2:not(.no-active-interaction-elevate)::after {
+    inset: -1px;
+  }
 }

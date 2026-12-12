@@ -1,4 +1,4 @@
-"""The model selects in use order (app/model_usage.py): a chat's recent launches and switches put its last
+"""The model selects in use order (app/launch/model_usage.py): a chat's recent launches and switches put its last
 used model first and its most used next, and give each model the budget it usually runs on."""
 import json
 import os
@@ -8,17 +8,17 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from support import requires_extension
-from covey.app import model_usage
-from covey.app.model_usage import (WINDOW_DAYS, ensure, last_selection, ranked, recent, record, usage_path,
+from covey.app.launch import model_usage
+from covey.app.launch.model_usage import (WINDOW_DAYS, ensure, last_selection, ranked, recent, record, usage_path,
                                             usual_effort)
+from covey.core.defaults import DEFAULT_WORK_MODE
 from covey.core.state import write_json
 
 SOL = {'': 'gpt56_sol', 'high': 'gpt56_sol_reasoning_high', 'max': 'gpt56_sol_reasoning_max'}
-# available_models' fixed order: Claude (its own models, then its gateway's), Codex, MASO, DeepSeek Harness.
+# available_models' fixed order: Claude (its own models, then its gateway's), Codex, Acme, DeepSeek Harness.
 CHOICES = {key: {'harness': key.split(':', 1)[0], 'model': key.split(':', 1)[1], 'label': key} for key in (
     'claude:opus', 'claude:fable', 'claude:claude/claude-opus-5', 'codex:gpt-6-astra', 'codex:acme/gpt-6-astra')}
-CHOICES['maso:gpt56_sol'] = {'harness': 'maso', 'model': 'gpt56_sol', 'label': 'MASO · GPT-5.6 Sol',
+CHOICES['acme:gpt56_sol'] = {'harness': 'acme', 'model': 'gpt56_sol', 'label': 'Acme · GPT-5.6 Sol',
                              'levels': ['high', 'max'], 'presets': SOL}
 CHOICES['dsh:flash'] = {'harness': 'dsh', 'model': 'flash', 'label': 'DeepSeek Harness · Flash'}
 DAY = 86400
@@ -48,7 +48,7 @@ class OrderTests(unittest.TestCase):
                       ('codex:acme/gpt-6-astra', 'ultra'))
         menu = ranked(CHOICES, used, 'dsh:flash')
         self.assertEqual(list(menu), ['dsh:flash', 'claude:opus', 'codex:gpt-6-astra', 'codex:acme/gpt-6-astra',
-                                      'claude:fable', 'claude:claude/claude-opus-5', 'maso:gpt56_sol'])
+                                      'claude:fable', 'claude:claude/claude-opus-5', 'acme:gpt56_sol'])
         self.assertEqual(menu['claude:opus'], CHOICES['claude:opus'])  # The entries themselves are untouched.
         # Nothing preselected: by use alone (a tie: the more recent); a preselected model nobody chose leads too.
         self.assertEqual(list(ranked(CHOICES, used))[:4],
@@ -65,14 +65,14 @@ class OrderTests(unittest.TestCase):
         self.assertEqual(list(ranked(CHOICES, used))[0], 'claude:opus')
         self.assertEqual(last_selection(CHOICES, used), ('claude:opus', '', ''))
 
-    def test_a_maso_preset_chosen_before_one_entry_per_model_counts_for_its_model(self):
-        used = events(('claude:opus', 'max'), ('maso:gpt56_sol_reasoning_high', ''))
-        self.assertEqual(list(ranked(CHOICES, used))[:2], ['maso:gpt56_sol', 'claude:opus'])
-        self.assertEqual(last_selection(CHOICES, used), ('maso:gpt56_sol', 'high', ''))
+    def test_a_preset_chosen_before_one_entry_per_model_counts_for_its_model(self):
+        used = events(('claude:opus', 'max'), ('acme:gpt56_sol_reasoning_high', ''))
+        self.assertEqual(list(ranked(CHOICES, used))[:2], ['acme:gpt56_sol', 'claude:opus'])
+        self.assertEqual(last_selection(CHOICES, used), ('acme:gpt56_sol', 'high', ''))
 
     def test_the_last_selection_brings_its_work_mode(self):
-        used = [{**events(('maso:gpt56_sol', 'high'))[0], 'work_mode': 'maso_adaptive'}]
-        self.assertEqual(last_selection(CHOICES, used), ('maso:gpt56_sol', '', 'maso_adaptive'))
+        used = [{**events(('acme:gpt56_sol', 'high'))[0], 'work_mode': 'acme_adaptive'}]
+        self.assertEqual(last_selection(CHOICES, used), ('acme:gpt56_sol', '', 'acme_adaptive'))
 
 
 class BudgetTests(unittest.TestCase):
@@ -159,15 +159,14 @@ class FormHistoryTests(unittest.TestCase):
         write_json(path, record)
         os.utime(path, (at, at))
 
-    @requires_extension()
     def test_the_done_forms_of_the_window_in_the_order_they_finished(self):
         now = time.time()
         self.form('launch-forms', 'a', now - 30, status='done', chat_id='chat', selected_model='claude:opus',
                   selected_effort='max', selected_work_mode='')
-        self.form('switch-forms', 'b', now - 20, status='done', chat_id='chat', selected_model='maso:gpt56_sol',
-                  selected_effort='high', selected_work_mode='maso_adaptive')
+        self.form('switch-forms', 'b', now - 20, status='done', chat_id='chat', selected_model='acme:gpt56_sol',
+                  selected_effort='high', selected_work_mode='acme_adaptive')
         self.form('launch-forms', 'c', now - 10, status='done', chat_id='oc_group', selected_model='dsh:flash',
-                  selected_effort='top_minus_one', selected_work_mode='default_v1')
+                  selected_effort='top_minus_one', selected_work_mode=DEFAULT_WORK_MODE)
         self.form('launch-forms', 'ready', now - 5, status='ready', chat_id='chat', selected_model='claude:fable')
         self.form('switch-forms', 'cancelled', now - 5, status='cancelled', chat_id='chat', selected_model='claude:fable')
         self.form('launch-forms', 'old', now - WINDOW_DAYS * DAY - 60, status='done', chat_id='chat',
@@ -176,8 +175,8 @@ class FormHistoryTests(unittest.TestCase):
         self.assertTrue(ensure(self.state, now=now))
         saved = json.loads(usage_path(self.state).read_text())['events']
         self.assertEqual([(e['chat'], e['model'], e['effort'], e['work_mode'], e['kind']) for e in saved], [
-            ('chat', 'claude:opus', 'max', '', 'launch'), ('chat', 'maso:gpt56_sol', 'high', 'maso_adaptive', 'switch'),
-            ('oc_group', 'dsh:flash', 'top_minus_one', '', 'launch')])  # Focus is stored as "", like a topic's.
+            ('chat', 'claude:opus', 'max', '', 'launch'), ('chat', 'acme:gpt56_sol', 'high', 'acme_adaptive', 'switch'),
+            ('oc_group', 'dsh:flash', 'top_minus_one', '', 'launch')])  # The default mode (Focus) is stored as "", like a topic's.
         self.assertFalse(ensure(self.state, now=now))  # Once: the file is the record from here.
 
     def test_a_selection_before_the_start_finished_reading_the_forms_keeps_them_and_counts_once(self):

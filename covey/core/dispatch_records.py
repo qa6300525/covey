@@ -1,5 +1,5 @@
 """The records of the 派发卡 (docs/butler.md 派发卡): <state>/main-thread/dispatch/<token>.json, one per
-card the butler's topic_send put at the chat's top level (app/dispatch_cards.py; ``kind`` send, and start or fork in the
+card the butler's topic_send put at the chat's top level (app/project/dispatch_cards.py; ``kind`` send, and start or fork in the
 records of the cards topic_start and topic_fork sent before), and the sidecar <token>.relay.json a task runner leaves
 when that card's conclusion went out (``mark_relayed``).
 
@@ -44,14 +44,14 @@ def new_record(*, token, chat_id, topic_id, job_key, mid, kind, owner_message, r
     topic's job it follows, ``kind`` send (start or fork in older records), ``starts`` whether the topic starts at once
     (else it waits on its launch card: an older start record's). ``ask_at``, ``ask_url``: the owner's message the card's
     "你问" block names (the time he wrote it, the link that opens it). ``in_thread``: the card is a reply in the thread of
-    the owner's message (app/dispatch_cards.py), not a message of its own at the chat's top level (an older record's)."""
+    the owner's message (app/project/dispatch_cards.py), not a message of its own at the chat's top level (an older record's)."""
     request = " ".join(str(request or "").split())
     return {"schema_version": SCHEMA, "token": token, "chat_id": chat_id, "topic_id": topic_id, "job_key": job_key,
             "mid": mid, "kind": kind, "owner_message": owner_message, "request": request[:REQUEST_CHARS],
             "starts": bool(starts), "ask_at": ask_at, "ask_url": ask_url, "in_thread": bool(in_thread),
             "card_id": "", "card_message_id": "", "sequence": 0, "state": LIVE,
             "started_at": time.time() if now is None else now,
-            # upgrade_hint: the butler's ``project`` is added by app/dispatch_cards.py. No keyword of the owner's is matched any more
+            # upgrade_hint: the butler's ``project`` is added by app/project/dispatch_cards.py. No keyword of the owner's is matched any more
             # (older records may still carry ``long_word``; nothing reads it).
             "rounds": rounds, "upgrade_hint": {}, "project_id": None}
 
@@ -112,7 +112,7 @@ def sent(state_dir, token) -> bool:
 
 def threaded(state_dir, chat_id, owner_message) -> bool:
     """Whether a card went out in the thread of the owner's message ``owner_message`` (``in_thread``): that thread holds
-    another topic's card, so a topic opened on the same question takes no root there (app/butler_topics.py place)."""
+    another topic's card, so a topic opened on the same question takes no root there (app/butler/butler_topics.py place)."""
     if not chat_id or not owner_message:
         return False
     for path in live_paths(state_dir):

@@ -4,7 +4,7 @@ import React from 'react';
 export const ErrorRender: React.FC<{ error?: Error; resetErrorBoundary?: () => void }> = ({ error, resetErrorBoundary }) => (
   <div className="sh-box" role="alert">
     <h2>页面出错了</h2>
-    <p className="sh-faint">{error?.message || '未知错误'}</p>
+    <p className="sh-faint">{error?.message ? `${error.message}。` : ''}点“重试”重新加载，还不行就刷新页面。</p>
     <button type="button" className="sh-btn" onClick={() => (resetErrorBoundary ? resetErrorBoundary() : window.location.reload())}>重试</button>
   </div>
 );

@@ -22,9 +22,8 @@ from support.device_guard import DeviceGuard
 from support.fake_device import FakeDevice
 from support.world import LaunchCardCase, PickerCase
 
-import test_workspaces as tw
 from covey.app import availability
-from covey.app.directory_picker import DirectoryCache, device_hop, listed_paths, step
+from covey.app.launch.directory_picker import DirectoryCache, device_hop, listed_paths, step
 from covey.backends.codex.bridge import CodexBackend
 from covey.cards.directory import DEVICE_PLACEHOLDER, SEARCH_PLACEHOLDER, directory_card
 from covey.core.text import literal
@@ -318,8 +317,7 @@ class OffTest(PickerCase):
     """With devices off nothing of this shows: the browser, the card and the cache key are the old ones."""
 
     def test_the_browser_stays_what_it_was_and_gpu1_colon_is_a_name_search(self):
-        for name in ("COVEY_DEVICES", "LARK_BRIDGE_DEVICES"):
-            self.assertNotIn(name, os.environ)
+        self.enterContext(mock.patch.dict(os.environ, {"COVEY_DEVICES": "0"}))
         self.prepare()
         (self.work / "gpu1:x").mkdir()
         self.picker.process(self.ctx, self.open_event)
@@ -341,76 +339,31 @@ class LaunchCardLabelTest(DeviceEnv, LaunchCardCase):
         super().setUp()
         self.start_devices(self.root)
 
-    def test_the_launch_card_names_the_device_of_the_chosen_workspace(self):
-        from covey.app.launch import build_launch_card
+    def test_the_launch_card_offers_no_device_and_an_older_cards_workspace_names_its_device(self):
+        """主目录启动 (docs/configuration.md 主目录与常用路径): a new card has no 工作区 row and no 执行设备 row (用户 D2Y4T: a topic
+        uses a device from the home); a card rebuilt from an older card's workspace on a device names that device as before,
+        and 开始任务 refuses it (tests/test_launch.py DeviceHarnessLaunchTests)."""
+        from covey.app.launch.launch import build_launch_card
         config = load_config(self.ctx.state_dir, self.work)
         config["workspaces"]["gpu1-proj"] = "gpu1:/home/me/proj"
         (self.ctx.state_dir / "workspace-config.json").write_text(json.dumps(config))
         self.app.runtime.access.remember_owner_chat("chat")
         self.prepare_card()
-        self.assertIn("gpu1-proj · GPU 1", json.dumps(self.card, ensure_ascii=False))  # The row's option.
-        self.assertNotIn("设备 GPU 1", json.dumps(self.card, ensure_ascii=False))  # Not chosen: no label in the summary.
+        text = json.dumps(self.card, ensure_ascii=False)
+        self.assertNotIn("执行设备", text)
+        self.assertNotIn("GPU 1", text)  # No row, no option.
+        self.assertNotIn("gpu1-proj", text)  # No 工作区 row.
+        self.assertNotIn("设备 GPU 1", text)  # 本机 chosen: no label in the summary.
         draft = {"workspace": "gpu1-proj", "model": self.record()["selected_model"]}
         chosen = build_launch_card(self.child.topics, self.target, draft=draft)
         self.assertIn("工作区 gpu1-proj · 设备 GPU 1", json.dumps(chosen, ensure_ascii=False))
         self.assertIn("gpu1-proj · GPU 1", json.dumps(chosen, ensure_ascii=False))
 
-    def test_a_local_workspace_gets_no_label(self):
+    def test_the_home_on_this_machine_gets_no_device_label(self):
         self.prepare_card()
-        self.assertNotIn("设备", json.dumps(self.card, ensure_ascii=False))
-
-
-class ManagerDeviceTest(DeviceEnv, LaunchCardCase):
-    """The workspace card: a status line per device, the device tag of its rows, the browser on a device."""
-
-    prepare = tw.WorkspaceManagerTests.prepare
-    workspaces = tw.WorkspaceManagerTests.workspaces
-    menu = tw.WorkspaceManagerTests.menu
-    standalone = tw.WorkspaceManagerTests.standalone
-    config_of = tw.WorkspaceManagerTests.config
-    updates = tw.WorkspaceManagerTests.updates
-    shown = tw.WorkspaceManagerTests.shown
-    text = tw.WorkspaceManagerTests.text
-    click = tw.WorkspaceManagerTests.click
-    record = tw.WorkspaceManagerTests.record
-
-    def setUp(self):
-        super().setUp()
-        self.start_devices(self.root)
-        self.make_tree()
-
-    def test_the_card_has_a_line_for_each_device_it_may_use_from_the_last_check(self):
-        self.prepare()
-        self.standalone()
-        self.click("refresh")
-        text = self.text()
-        self.assertIn(literal("设备 GPU 1（gpu1）：还没自检：在 Bridge 所在机器上运行 covey_devices.py check gpu1"), text)
-        self.assertNotIn("gpu2", text)  # Its spaces are team: not for the owner's private chat.
-        devices.write_json(devices.device_dir(self.ctx.state_dir, "gpu1") / "profile.json", {
-            "tools": {"claude": {"found": True, "version": "2.1.310 (Claude Code)"}},
-            "check": {"at": __import__("time").time() - 300, "ok": True, "failed": "", "text": ""}})
-        self.click("refresh")
-        self.assertIn(literal("设备 GPU 1（gpu1）：自检通过（5 分钟前） · claude 2.1.310"), self.text())
-
-    def test_adding_a_workspace_browses_the_device_and_adds_alias_and_path(self):
-        self.prepare()
-        self.standalone()
-        self.click("browse")
-        self.assertIn(DEVICE_PLACEHOLDER, self.text())
-        with DeviceGuard(self.root / "state" / "devices" / "gpu1" / "standin", device_root=self.device.home) as guard:
-            self.click("dir-search", query="gpu1:~/proj")
-            browse = self.record()["manager"]["browse"]
-            self.assertEqual((browse["device"], browse["path"]), ("gpu1", str(self.device.home / "proj")))
-            self.assertIn("设备 GPU 1（gpu1）", self.text())
-            self.click("dir-use")
-        guard.assert_untouched(self)
-        self.assertEqual(self.config_of()["workspaces"]["gpu1-proj"], f"gpu1:{self.device.home}/proj")
-        self.assertIn("✓ 已添加 gpu1&#45;proj", self.text())
-        self.assertIn("此目录已在列表", self.text())  # Marked as listed: by its path on the device.
-        self.click("dir-back")
-        self.assertIn("设备 gpu1", self.text())  # The row's tag.
-        self.assertIn(literal(f"gpu1:{self.device.home}/proj"), self.text())
-
+        text = json.dumps(self.card, ensure_ascii=False)
+        self.assertNotIn("设备 GPU 1", text)
+        self.assertNotIn("工作区", text)
 
 class AvailabilityTest(DeviceEnv, unittest.TestCase):
     def setUp(self):
@@ -459,22 +412,6 @@ class AvailabilityTest(DeviceEnv, unittest.TestCase):
     def test_a_local_context_is_checked_as_before(self):
         local = make_context(self.root, backend_cmd=["definitely-not-installed-xyz"])
         self.assertEqual(availability.local_check("claude", local)["reason"], "executable_missing")
-
-    def test_the_two_probe_cache_reads_take_the_devices_environment(self):
-        seen = []
-        with mock.patch.object(availability, "child_process_env", side_effect=lambda *a, **k: seen.append(k) or {}), \
-                mock.patch.object(availability, "probe_enabled", return_value=True), \
-                mock.patch.object(availability.harness_probe, "read_cache", return_value=None), \
-                mock.patch.object(availability.harness_probe, "cached_probe", return_value={"ok": True}), \
-                mock.patch.object(availability.shutil, "which", return_value="/bin/true"), \
-                mock.patch.object(availability.subprocess, "run", side_effect=OSError):
-            availability.local_check("codex", make_context(self.root, backend_cmd=["codex"]))
-            gateway = mock.Mock()
-            gateway.harnesses = {"codex": mock.Mock(context=self.ctx)}
-            gateway.runtime = mock.Mock()
-            availability.sample(gateway, self.ctx)
-        self.assertEqual(seen[0], {"device": None})
-        self.assertEqual(seen[-1]["device"]["alias"], "gpu1")
 
 
 class CodexModelsTest(DeviceEnv, unittest.TestCase):
@@ -691,7 +628,7 @@ class SelfCheckTest(DeviceEnv, unittest.TestCase):
         self.device.faults.fail(1)
         result = self.check(now=lambda: 20.0)
         self.assertEqual([s.name for s in result.steps], ["connect"])
-        self.assertIn("连不上 gpu1", result.explain())
+        self.assertIn("无法连接 gpu1", result.explain())
         self.assertIn("BatchMode", result.explain())
         profile = devices.read_profile(self.state, "gpu1")
         self.assertEqual((profile["check"]["ok"], profile["check"]["failed"], profile["check"]["at"]), (False, "connect", 20.0))
@@ -717,7 +654,7 @@ class SelfCheckTest(DeviceEnv, unittest.TestCase):
         with mock.patch.dict(self.device.transport.env, {"PATH": "%s:/usr/bin:/bin" % self.bin.name, "HOME": str(self.device.home)}):
             result = self.check()
         self.assertEqual(result.failed.name, "tools")
-        self.assertIn("gpu1 上没装 claude。", result.explain())
+        self.assertIn("gpu1 上未安装 claude。", result.explain())
 
     def test_the_check_touches_nothing_of_the_hub_but_its_own_records(self):
         self.good_tools()
@@ -754,7 +691,7 @@ class CommandTest(DeviceEnv, unittest.TestCase):
         self.assertEqual(code, 2)
         payload = json.loads(out)
         self.assertEqual((payload["ok"], payload["steps"][0]["detail"]), (False, "boom"))
-        self.assertIn("连不上 gpu1", payload["text"])
+        self.assertIn("无法连接 gpu1", payload["text"])
 
     def test_off_and_unknown_aliases_exit_3_with_a_reason(self):
         code, out = self.run_main("check", "gpu9")

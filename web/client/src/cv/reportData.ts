@@ -1,4 +1,17 @@
 import type { ReportQuestion, ReportResponse, ReportTurn, SnapshotTopic } from '@shared/api.interface';
+import type { ToneKey } from './look.gen';
+import {
+  isAnsweredQuestion,
+  isEndedTurn,
+  isFailedTurn,
+  isHeldQuestion,
+  isLeadTopic,
+  isManualStoppedTurn,
+  isOpenQuestion,
+  isRunningTurn,
+  isWaitingTurn,
+  selectTopicView,
+} from './topicSelectors';
 
 /** 专项报告要画的东西，全部从 /api/projects/:key/report 和快照里的话题算出来（纯函数，不碰页面） */
 
@@ -9,12 +22,14 @@ export interface Round {
   live: boolean;
   hold: boolean;
   failed: boolean;
+  /** 用户手动停止的轮次（stopped / cancelled）：不计交付、不计工时超支 */
+  stopped?: boolean;
   /** 前一轮没做成，这一轮是重来 */
   rework: boolean;
   seconds: number;
   turn: ReportTurn;
 }
-export interface Mark {
+interface Mark {
   at: number;
   text: string;
 }
@@ -24,6 +39,8 @@ export interface Lane {
   title: string;
   lead: boolean;
   state: string;
+  /** 经统一选择器派生的标准状态 key（时间轴分组与做完勾优先读它，不再比对中文 state） */
+  tone?: ToneKey;
   rounds: Round[];
   /** 你交代或拍板：你说的话、你答问题的时刻 */
   said: number[];
@@ -79,21 +96,18 @@ const BUCKETS = 12;
 /** 你自己答的（答了、只发补充说明、每题都选了不回答）：画成“你交代或拍板” */
 const BY_OWNER = new Set(['owner', 'feedback', 'skipped']);
 
-/** 题目现在还等不等你：Covey 推的 state 为准（open 才算）；没有 state 的旧数据按有没有答题时间算 */
-export const isWaiting = (q: ReportQuestion): boolean => (q.state ? q.state === 'open' : !q.answered_at);
 /** 题目不再等的时刻：Covey 推的 closed_at，旧推送退回 answered_at；不知道为 null */
 export const closedAt = (q: ReportQuestion): number | null => q.closed_at ?? q.answered_at ?? null;
 /** 谁关的：旧推送没有 closed_by，有答题时间的当作你答的 */
-const closedBy = (q: ReportQuestion): string => q.closed_by || (q.state === 'answered' || (!q.state && q.answered_at) ? 'owner' : '');
+const closedBy = (q: ReportQuestion): string => q.closed_by || (isAnsweredQuestion(q) ? 'owner' : '');
 
 /** 缓存命中：缓存读 ÷ 输入。Covey 推的 input 已经含缓存读，和任务卡的“缓存命中”、看板的本周用量同一个公式 */
 export function cacheShare(cache: number, input: number): number | null {
   return input > 0 ? Math.min(100, Math.round((cache / input) * 100)) : null;
 }
-const ENDED = new Set(['done', 'failed', 'stopped', 'interrupted', 'cancelled']);
 
 function endOf(t: ReportTurn, now: number): number {
-  if (t.status === 'running' || t.status === 'waiting') return now;
+  if (isRunningTurn(t) || isWaitingTurn(t.status)) return now;
   if (t.ended_at && t.ended_at >= (t.started_at ?? 0)) return t.ended_at;
   return (t.started_at ?? now) + (t.seconds || 5);
 }
@@ -125,24 +139,30 @@ export function buildReport(rep: ReportResponse | undefined, topics: SnapshotTop
   // 话题算进专项以前就不等了的题不算（挂进来的话题带着以前的题）
   const questions: ReportQuestion[] = (rep?.questions ?? []).filter((q: ReportQuestion) => {
     const from: number | null = laneSince(q.topic_key);
-    if (!from || isWaiting(q)) return true;
+    if (!from || isOpenQuestion(q)) return true;
     const end: number | null = closedAt(q) ?? q.asked_at;
     return end === null || end >= from;
   });
   const byKey = new Map<string, Lane>();
-  const laneFor = (key: string, label: string, title: string, isLead: boolean, state: string): Lane => {
+  const laneFor = (key: string, label: string, title: string, isLead: boolean, state: string, tone?: ToneKey): Lane => {
     let lane: Lane | undefined = byKey.get(key);
     if (!lane) {
-      lane = { key, label, title, lead: isLead, state, rounds: [], said: [], leadSaid: [], delivered: [], waits: [], due: null, earlier: 0 };
+      lane = { key, label, title, lead: isLead, state, ...(tone ? { tone } : {}), rounds: [], said: [], leadSaid: [], delivered: [], waits: [], due: null, earlier: 0 };
       byKey.set(key, lane);
     }
     return lane;
   };
   // 先放负责人，再放话题（按 T 号），这样没有轮次的话题也有一行
-  if (lead) laneFor(lead.key, '负责人', '', true, lead.state);
-  [...topics].sort((a, b) => a.number - b.number).forEach((t: SnapshotTopic) => laneFor(t.key, `T${t.number}`, t.title, false, t.state));
+  if (lead) {
+    const lv = selectTopicView(lead, { now });
+    laneFor(lead.key, '负责人', '', true, lv.word, lv.tone);
+  }
+  [...topics].sort((a, b) => (a.number ?? 0) - (b.number ?? 0)).forEach((t: SnapshotTopic) => {
+    const tv = selectTopicView(t, { now });
+    laneFor(t.key, `T${t.number}`, t.title, false, tv.word, tv.tone);
+  });
   for (const t of turns) {
-    const isLead: boolean = t.kind === 'lead';
+    const isLead: boolean = isLeadTopic(t);
     const lane: Lane = laneFor(t.topic_key, isLead ? '负责人' : `T${t.number ?? ''}`, t.title, isLead, '');
     if (t.role === 'owner') {
       if (t.started_at) lane.said.push(t.started_at);
@@ -150,9 +170,10 @@ export function buildReport(rep: ReportResponse | undefined, topics: SnapshotTop
     }
     if (!t.started_at) continue;
     const prev: Round | undefined = lane.rounds[lane.rounds.length - 1];
-    const failed: boolean = t.status === 'failed' || t.status === 'interrupted';
-    const live: boolean = t.status === 'running';
-    const hold: boolean = t.status === 'waiting';
+    const failed: boolean = isFailedTurn(t.status);
+    const stopped: boolean = isManualStoppedTurn(t.status);
+    const live: boolean = isRunningTurn(t);
+    const hold: boolean = isWaitingTurn(t.status);
     const e: number = endOf(t, now);
     // 从历史里来的轮次 Covey 推的开始和结束是同一刻（只知道结束）：用这一轮的用时往回推，不然每轮都缩成一个点
     const s: number = !live && !hold && t.seconds > 0 && t.started_at >= e - 1 ? e - t.seconds : t.started_at;
@@ -163,12 +184,14 @@ export function buildReport(rep: ReportResponse | undefined, topics: SnapshotTop
       live,
       hold,
       failed,
-      rework: !!prev && (prev.failed || prev.turn.status === 'stopped'),
-      seconds: t.seconds || (ENDED.has(t.status) || live || hold ? Math.max(0, e - t.started_at) : 0),
+      stopped,
+      rework: !!prev && (prev.failed || Boolean(prev.stopped)),
+      seconds: t.seconds || (isEndedTurn(t.status) || live || hold ? Math.max(0, e - t.started_at) : 0),
       turn: t,
     };
     lane.rounds.push(r);
-    if (t.artifacts > 0 && !live && !hold) lane.delivered.push({ at: e, text: t.artifact ? `交付 ${t.artifact}` : `交付 ${t.artifacts} 个产物` });
+    // 手动停止的轮次（stopped / cancelled）彻底不算交付
+    if (t.artifacts > 0 && !live && !hold && !stopped) lane.delivered.push({ at: e, text: t.artifact ? `交付 ${t.artifact}` : `交付 ${t.artifacts} 个产物` });
     if (live && t.estimate_seconds) lane.due = t.started_at + t.estimate_seconds;
   }
   // 等你：只有还开着的题等到现在；关掉的题等到关掉那一刻。负责人先接手（held）、替你答（lead）的题没等过你
@@ -183,8 +206,8 @@ export function buildReport(rep: ReportResponse | undefined, topics: SnapshotTop
       if (lane && end) lane.leadSaid.push(end);
       continue;
     }
-    if (!lane || !q.asked_at || q.state === 'held') continue;
-    if (isWaiting(q)) {
+    if (!lane || !q.asked_at || isHeldQuestion(q)) continue;
+    if (isOpenQuestion(q)) {
       lane.waits.push({ s: q.asked_at, e: now, open: true });
       continue;
     }
@@ -230,7 +253,7 @@ export function buildReport(rep: ReportResponse | undefined, topics: SnapshotTop
   const dues: number[] = lanes.map((l: Lane) => l.due ?? 0);
   const t1: number = Math.max(now, ...stamps, ...dues);
   // 同时在跑的话题数：只算话题，不算负责人
-  const edges: [number, number][] = rounds.filter((r: Round) => r.turn.kind !== 'lead').flatMap((r: Round): [number, number][] => [[r.s, 1], [r.e, -1]]);
+  const edges: [number, number][] = rounds.filter((r: Round) => !isLeadTopic(r.turn)).flatMap((r: Round): [number, number][] => [[r.s, 1], [r.e, -1]]);
   edges.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
   let cur = 0;
   let parallel = 0;
@@ -238,7 +261,7 @@ export function buildReport(rep: ReportResponse | undefined, topics: SnapshotTop
     cur += d;
     parallel = Math.max(parallel, cur);
   }
-  const topicRounds: Round[] = rounds.filter((r: Round) => r.turn.kind !== 'lead');
+  const topicRounds: Round[] = rounds.filter((r: Round) => !isLeadTopic(r.turn));
   const work: number = topicRounds.reduce((s: number, r: Round) => s + r.seconds, 0);
   let tokens = 0;
   let output = 0;
@@ -254,14 +277,15 @@ export function buildReport(rep: ReportResponse | undefined, topics: SnapshotTop
   const plans: Plan[] = lanes
     .filter((l: Lane) => !l.lead && l.rounds.length)
     .map((l: Lane): Plan => {
-      const est: Round[] = l.rounds.filter((r: Round) => (r.turn.estimate_seconds ?? 0) > 0);
+      // 预计 vs 实际只比较已结束且非手动停止的轮次，排除在跑、等你与手动停止轮次，避免未结束轮次被误算成提前
+      const est: Round[] = l.rounds.filter((r: Round) => (r.turn.estimate_seconds ?? 0) > 0 && !r.stopped && !r.live && !r.hold);
       return {
         key: l.key,
         label: l.label,
         plan: est.reduce((s: number, r: Round) => s + (r.turn.estimate_seconds ?? 0), 0),
         act: est.reduce((s: number, r: Round) => s + r.seconds, 0),
         total: l.rounds.reduce((s: number, r: Round) => s + r.seconds, 0),
-        live: l.rounds.some((r: Round) => r.live),
+        live: l.rounds.some((r: Round) => r.live || r.hold),
         failed: l.rounds.some((r: Round) => r.failed),
       };
     });
@@ -273,7 +297,7 @@ export function buildReport(rep: ReportResponse | undefined, topics: SnapshotTop
     rounds,
     plans,
     questions,
-    waiting: questions.filter(isWaiting),
+    waiting: questions.filter(isOpenQuestion),
     answeredWaits,
     leadAnswered,
     parallel,
@@ -294,11 +318,16 @@ export function buildReport(rep: ReportResponse | undefined, topics: SnapshotTop
   };
 }
 
-/** 时间轴的刻度：按跨度挑 5/10/15/30/60/120… 分钟一格，对齐整点 */
-export function ticks(t0: number, t1: number): number[] {
+const DAY = 86400;
+/** 刻度可选步长：5 分钟到 12 小时，再到 1、2、3、5、7、14 天，避免跨周专项挤成密排条码 */
+const TICK_STEPS: readonly number[] = [300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, DAY, 2 * DAY, 3 * DAY, 5 * DAY, 7 * DAY, 14 * DAY];
+
+/** 时间轴的刻度：按跨度选最小步长并把格数控制在上限以内（桌面最多 6 格，手机最多 4 格），对齐整点或整天 */
+export function ticks(t0: number, t1: number, most = 6): number[] {
   const span: number = Math.max(t1 - t0, 60);
-  const steps: number[] = [300, 600, 900, 1800, 3600, 7200, 10800, 21600, 43200, 86400];
-  const step: number = steps.find((s: number) => span / s <= 6) ?? 86400;
+  const cap: number = Math.max(2, most);
+  const picked: number | undefined = TICK_STEPS.find((s: number) => span / s <= cap);
+  const step: number = picked ?? Math.max(14 * DAY, Math.ceil(span / (cap * DAY)) * DAY);
   const out: number[] = [];
   for (let v = Math.ceil(t0 / step) * step; v <= t1; v += step) out.push(v);
   return out;

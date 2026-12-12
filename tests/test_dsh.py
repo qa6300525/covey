@@ -13,10 +13,10 @@ from unittest import mock
 from support import FIXTURES
 from covey.app.availability import local_check
 from covey.app.unified import UnifiedBridgeApp
-from covey.backends.dsh.bridge import CONTEXT_FILE, HEADLESS_PERSONA, DshEventAdapter, route_patch
+from covey.backends.dsh.bridge import DshEventAdapter, route_patch
 from covey.backends.gateway import connection
 from support import acme as acme_gateway
-from covey.core.harness import LEAD, LOOK, TOOL_LIMIT, RunCallbacks, RunInputs, RunRequest
+from covey.core.harness import LEAD, READ, TOOL_LIMIT, RunCallbacks, RunInputs, RunRequest
 
 KEY = "sk-unit-private-key"
 RUN = "33333333-3333-4333-8333-333333333333"
@@ -52,14 +52,14 @@ class DshTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps({"updated_at": time.time(), "rows": catalog_rows()}))
 
-    def run_dsh(self, scenario, session=None, cancel=None, options=None, **rules):
+    def run_dsh(self, scenario, session=None, cancel=None, options=None):
         os.environ["FAKE_DSH_SCENARIO"] = scenario
         if options is not None:
             self.ctx = dataclasses.replace(self.ctx, options={**self.ctx.options, **options})
         events, replies, sessions = [], [], []
         result = self.backend.run(RunRequest(self.ctx, "做个任务", session_id=session, callbacks=RunCallbacks(
             event=lambda kind, data, control: events.append((kind, data)), session=sessions.append,
-            verified_reply=replies.append), inputs=RunInputs(cancel or threading.Event(), run_id=RUN), **rules))
+            verified_reply=replies.append), inputs=RunInputs(cancel or threading.Event(), run_id=RUN)))
         record = json.loads((self.root / "record.json").read_text()) if (self.root / "record.json").exists() else {}
         return result, events, [r for r in replies if r is not None], sessions, record
 
@@ -80,7 +80,7 @@ class DshTests(unittest.TestCase):
         usage = [d for k, d in events if k == "token_usage"][-1]
         seconds = usage.pop("generation_seconds")
         self.assertEqual(usage, {"output_tokens": 10, "input_tokens": 210, "cache_read_tokens": 90,
-                                 "cache_write_tokens": 0, "measured_output_tokens": 10})
+                                 "cache_write_tokens": 0, "measured_output_tokens": 10, "context_tokens": 113})
         self.assertGreaterEqual(seconds, 0)
         self.assertEqual(events[-1][0], "trace_finished")
         self.assertEqual(record["stdin"], "做个任务")
@@ -114,28 +114,6 @@ class DshTests(unittest.TestCase):
     BRIDGE_TOOLS = {"mcpServers": {"bridge": {"command": "/abs/python3", "args": ["/abs/mcp.py", "--state", "/abs/state"],
                                               "env": {"COVEY_X": "1", "COVEY_Y": "2"}}}}
 
-    def test_a_rules_session_puts_them_in_the_system_prompt_and_sends_the_owners_words(self):
-        # app/runs.py: an ordinary topic's session with the rules at system level. Each turn is a process: the patch
-        # gives the rules as the persona suffix every turn (dsh adds nothing to the session while they stay the same),
-        # keeping the headless profile's persona prefix that the row's config replaces.
-        context_file = self.ctx.session_path.parent / CONTEXT_FILE
-        _r, _e, _rep, _s, plain = self.run_dsh("ok")
-        for session in (None, SID):
-            with self.subTest(resumed=bool(session)):
-                result, _e, _rep, _s, record = self.run_dsh("ok", session=session, instructions="RULES",
-                                                            user_message="主人的原话")
-                self.assertFalse(result.is_error, result.text)
-                self.assertEqual(record["patch"][:3], plain["patch"])
-                row = record["patch"][3]
-                self.assertEqual((row["id"], row["config"]["personaPrefix"]), ("system-prompt", HEADLESS_PERSONA))
-                self.assertTrue(row["config"]["personaSuffix"].startswith("RULES\n\n"))
-                self.assertIn(str(context_file), row["config"]["personaSuffix"])
-                self.assertEqual(record["stdin"], "主人的原话")
-                self.assertEqual(context_file.read_text(), "做个任务")
-        self.assertTrue(self.backend.capabilities(self.ctx).system_instructions)
-        self.assertEqual(len(plain["patch"]), 3)  # Without rules at system level: no row of them, the whole prompt.
-        self.assertEqual(plain["stdin"], "做个任务")
-
     def test_bridge_tools_become_an_insert_of_mcp_client_rows(self):
         self.assertTrue(self.backend.capabilities(self.ctx).bridge_tools)
         _r, _e, _rep, _s, plain = self.run_dsh("ok")
@@ -165,7 +143,7 @@ class DshTests(unittest.TestCase):
 
     def test_other_turns_keep_full_access_and_their_argv(self):
         _r, _e, _rep, _s, base = self.run_dsh("ok")
-        for options in ({}, {TOOL_LIMIT: LOOK}, {"mcp_config": self.BRIDGE_TOOLS}):
+        for options in ({}, {TOOL_LIMIT: READ}, {"mcp_config": self.BRIDGE_TOOLS}):
             self.ctx = dataclasses.replace(self.ctx, options=options)
             _r, _e, _rep, _s, record = self.run_dsh("ok")
             self.assertEqual(record["env"], base["env"])
@@ -185,7 +163,7 @@ class DshTests(unittest.TestCase):
         self.assertEqual(replies, [])
 
     def test_a_stopped_turn_is_never_a_limit_or_a_fault(self):
-        """The stop's own end (dsh cut off mid-stream) says cancelled, never what app/auto_retry.py would retry."""
+        """The stop's own end (dsh cut off mid-stream) says cancelled, never what app/turns/auto_retry.py would retry."""
         from types import SimpleNamespace
         from covey.backends.dsh.bridge import headless_outcome
         stopped, running = threading.Event(), threading.Event()
@@ -222,6 +200,17 @@ class DshTests(unittest.TestCase):
                 self.assertNotIn("PRIVATE_DETAIL", result.text)
                 self.assertEqual(replies, [])
 
+    def test_a_failed_turn_shows_what_dsh_said_on_the_card(self):
+        """dsh's own words go to the failure card's 技术详情 (backend_said), paths hidden: its error message when it
+        printed one, else the stderr line that names the error (a crash at start-up ends with Node's version line)."""
+        for scenario, code, said in (("home-missing", "process_exit", "Error: ENOENT: no such file or directory, mkdir '…'"),
+                                     ("usage-error", "process_exit", "unknown option"),
+                                     ("server", "server_fault", "503 PRIVATE_DETAIL"), ("ok", "", "")):
+            with self.subTest(scenario=scenario):
+                result, *_rest = self.run_dsh(scenario)
+                self.assertEqual((result.outcome.error_code, result.backend_said), (code, said))
+                self.assertNotIn("dsh-home", result.text + result.backend_said)
+
     def test_stop_ends_the_process_and_is_not_resumable(self):
         cancel = threading.Event()
         threading.Timer(1.0, cancel.set).start()
@@ -240,6 +229,19 @@ class DshTests(unittest.TestCase):
             self.backend.run(RunRequest(self.ctx, "x"))
         self.assertFalse((self.root / "record.json").exists())
         self.assertEqual(local_check("dsh", self.ctx)["reason"], "authentication")
+
+    def test_each_step_says_the_context_the_next_request_starts_from_and_no_window(self):
+        seen = []
+        adapter = DshEventAdapter(lambda kind, data: seen.append((kind, data)))
+        for usage in ({"inputTokens": 100, "cacheReadTokens": 5000, "cacheWriteTokens": 50, "outputTokens": 70},
+                      {"inputTokens": 10, "cacheReadTokens": 6000, "outputTokens": 30}):
+            adapter.accept({"type": "status", "phase": "step_start"}, 1.0)
+            adapter.accept({"type": "status", "phase": "step_end", "usage": usage}, 2.0)
+        counts = [d for k, d in seen if k == "token_usage"]
+        # The latest request's input with the cache and its output, not the turn's sum.
+        self.assertEqual([d["context_tokens"] for d in counts], [100 + 5000 + 50 + 70, 10 + 6000 + 30])
+        self.assertEqual(counts[-1]["input_tokens"], 100 + 5000 + 50 + 10 + 6000)
+        self.assertTrue(all("context_window" not in d for d in counts))  # The gateway's directory has no window field.
 
     def test_generation_time_stops_at_each_steps_first_commit(self):
         seen = []

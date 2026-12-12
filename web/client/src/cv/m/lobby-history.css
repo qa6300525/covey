@@ -1,0 +1,110 @@
+/* 手机端消息大厅历史专项入口、专项筛选栏与底栏未读结果角标样式（@layer phone） */
+@layer phone {
+  /* 消息底栏角标只计未读新结果，用主题蓝底与看板橙色待处理角标严格区分 */
+  .cv.m .m-tab-badge.is-unread {
+    background: var(--btn-bg);
+    color: var(--btn-fg);
+  }
+
+  /* 消息流内紧贴活跃专项下方的历史专项入口条（不再沉到上百条普通话题末尾） */
+  .cv.m .m-proj-hist {
+    border-top: 1px solid var(--hairline);
+    border-bottom: 1px solid var(--hairline);
+    background: var(--bg-subtle);
+  }
+
+  .cv.m .m-proj-hist-open {
+    border-bottom: 0;
+    background: var(--bg);
+  }
+
+  .cv.m .m-proj-hist-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    min-height: var(--hit);
+    padding: 0 var(--sp-2) 0 var(--sp-3);
+  }
+
+  .cv.m .m-proj-hist-btn {
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: var(--hit);
+    padding: 0 var(--sp-1);
+    border: 0;
+    background: transparent;
+    color: var(--ink-2);
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-medium);
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-1);
+    text-align: left;
+    cursor: pointer;
+  }
+
+  .cv.m .m-proj-hist-btn:active {
+    color: var(--ink);
+  }
+
+  .cv.m .m-proj-hist-btn svg {
+    width: 15px;
+    height: 15px;
+    color: var(--ink-3);
+    flex: none;
+  }
+
+  .cv.m .m-proj-hist-n {
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    font-size: var(--fs-xs);
+    color: var(--ink-3);
+  }
+
+  .cv.m .m-proj-all-link {
+    min-height: var(--hit);
+    padding: 0 var(--sp-2);
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    color: var(--accent-t);
+    font-size: var(--fs-xs);
+    font-weight: var(--fw-medium);
+    text-decoration: none;
+    flex: none;
+  }
+
+  .cv.m .m-proj-all-link svg {
+    width: 14px;
+    height: 14px;
+    flex: none;
+  }
+
+  .cv.m .m-proj-hist-list {
+    background: var(--bg);
+    border-top: 1px solid var(--hairline);
+  }
+
+  /* 「专项」筛选视图顶部的活跃/历史摘要与专项一览入口 */
+  .cv.m .m-proj-tab-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--sp-2);
+    min-height: var(--hit);
+    padding: 0 var(--sp-2) 0 var(--sp-4);
+    border-bottom: 1px solid var(--hairline);
+    background: var(--bg-subtle);
+  }
+
+  .cv.m .m-proj-tab-sum {
+    flex: 1 1 auto;
+    min-width: 0;
+    font-size: var(--fs-xs);
+    color: var(--ink-3);
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+}

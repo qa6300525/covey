@@ -22,7 +22,7 @@ class SteerUncertain(RuntimeError):
 
 
 def steer_text(text):
-    """A supplement as the task receives it. Claude Code and pi run a message that starts with "/" as one of their
+    """A supplement as the task receives it. Claude Code runs a message that starts with "/" as one of its
     commands; a supplement such as "/mnt/data/x 也看看" is text for the model."""
     return ("用户补充：" + text) if text.lstrip().startswith("/") else text
 
@@ -35,7 +35,7 @@ def refuse_steer(text, *, closing, ready, label, waiting=False):
     if waiting:
         raise SteerRefused("任务正在等待回答问题，请先回答")
     if closing:
-        raise SteerRefused("任务正在收尾，不能再补充；请在本轮结束后发送下一轮要求")
+        raise SteerRefused("这一轮在收尾，收不了补充了；等它做完再发")
     if not ready:
         raise SteerNotReady(f"任务刚开始，{label} 还没准备好接收补充")
 
@@ -43,7 +43,7 @@ def refuse_steer(text, *, closing, ready, label, waiting=False):
 # 急的补充 (docs/architecture.md 补充投递): words that say the owner wants it taken in now, not after the step the model
 # is on. Claude Code reads a supplement only between two tool calls; one sent while a long command runs can wait minutes
 # ("二维码过期，马上重发"). A supplement with one of these that is still unread URGENT_SECONDS after it was sent
-# has the command the model waits on stopped (app/steer_interrupt.py); any other waits for a click.
+# has the command the model waits on stopped (app/steer/steer_interrupt.py); any other waits for a click.
 URGENT = re.compile(r"马上|立刻|立即|立马|赶紧|赶快|紧急|急事|很急|着急|现在就|先停|停一下|停下|停掉|别跑了|别等了|不用等了|"
                     r"打断|过期|重发|搞错了|弄错了|不对了|快停|\burgent\b|\basap\b|\bstop\b|right now|immediately",
                     re.IGNORECASE)
@@ -67,3 +67,20 @@ def is_urgent(text) -> bool:
 def keeps_running(command) -> bool:
     """Whether ``command`` is one a supplement never stops (``KEEP_RUNNING``)."""
     return bool(KEEP_RUNNING.search(str(command or "")))
+
+
+# Commands that only wait on local work a rerun redoes (T1174): running tests, a merge queue's hand-in or wait, a
+# `sleep` or a loop of sleeps. A supplement unread URGENT_SECONDS after it was sent stops one of these even when its
+# words are not urgent: the model was told to run them in the foreground (app/prompts.py) instead of polling, and
+# the owner's words must not wait ten minutes behind them. Never one KEEP_RUNNING names.
+WAITS = re.compile(
+    r"\bscripts/test_map\.py\s+(?:run|build|prove|select)\b|\bdev/test\.sh\b|(?:^|\s)-m\s+(?:unittest|pytest)\b|\bpytest\b"
+    r"|\bscripts/land\.py\s+(?:submit|wait|status)\b"
+    r"|^\s*(?:sleep\s+\d|until\b|while\b)",
+    re.MULTILINE)
+
+
+def waits_only(command) -> bool:
+    """Whether ``command`` only waits on local, rerunnable work (``WAITS``) and is not one KEEP_RUNNING keeps."""
+    text = "\n".join(line for line in str(command or "").splitlines() if not line.strip().startswith("#"))
+    return bool(WAITS.search(text)) and not keeps_running(text)

@@ -11,8 +11,10 @@
     python3 -B scripts/test_map.py patches MODULE                # the tests that patch MODULE's names by its path
 
 ``run`` and ``build`` run each test module in a child process of its own (``child``), ``--jobs`` at
-a time (default JOBS; 1 still works), the slowest of the last run first (TIMES next to the
-ledger); the parent merges their results into one, prints failures and errors as unittest does,
+a time (default JOBS, from the CPU quota; 1 still works), the slowest of the last run first (TIMES next to the
+ledger: each module's wall time, the child's start included); a module slower than SHARD_SECONDS last time runs
+as shards, a child each. Each child holds one of the machine's test slots and keeps its compiled files in this
+checkout's cache on /dev/shm (scripts/test_host.py). The parent merges their results into one, prints failures and errors as unittest does,
 and counts a module that crashes, cannot start or exceeds MODULE_TIMEOUT as an error naming the
 test it was in. A timeout, Ctrl-C or SIGTERM kills the children's process groups; a finished
 module's group goes too (processes its tests left behind). ``build`` has each child record the
@@ -44,9 +46,12 @@ support files too); so does a PATH argument. tests/support/ maps like any other 
 selects the modules that ran anything in it or still import it. A Python file the map does not
 know (a new one, an import-only module) selects the test modules that import it, through
 tests/support/ too, and the modules that ran the files importing it (for a new file only when no
-test imports it). Other paths no module maps to and an old-format map select the full suite. A
-changed test module selects itself; Markdown selects nothing. ALWAYS runs every time, after a doc
-edit too (DOCS are in the fingerprint). The import scan of every file (2-4 s on the NAS) is kept next
+test imports it). Other paths no module maps to select the modules that ran or read files under their
+nearest folder with files in the map (not the repository root); without one, the full suite, as an old-format map
+does. A changed test module selects itself; Markdown selects nothing. test_structure and test_glossary come with
+what this branch touches (``guards``: Markdown, files added or removed, the lines and files they check; every
+time where origin/main is not there to tell the branch by; DOCS are in the fingerprint), test_test_map with a test
+module added or removed or tests/support/ changed, and a test module whose source names a changed test file. The import scan of every file (2-4 s on the NAS) is kept next
 to the ledger (SCAN_CACHE) per file, by path, mtime and size (at a commit: its blob), and only files
 changed since are parsed again.
 
@@ -90,17 +95,12 @@ from __future__ import annotations
 import argparse
 import ast
 import contextlib
-try:
-    import fcntl
-except ImportError:
-    fcntl = None
 import hashlib
 import importlib
 import inspect
 import json
 import os
 import re
-import secrets
 import shutil
 import signal
 import subprocess
@@ -120,24 +120,49 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 from covey.core import extensions  # noqa: E402 - standard library only
 
+sys.path.append(str(REPO / "scripts"))  # Its own folder: on sys.path already when run as a script, not when loaded by path.
+import test_host  # noqa: E402 - standard library only
+
 TESTS = REPO / "tests"
 MAP = TESTS / "test_map.json"
 VERSION = 2
 FULL = "python3 -B -m unittest discover -s tests"
 DIRS = ("covey", "bin", "tests", "scripts", "extensions")  # What the tests read (the map shows nothing else).
-# What test_structure's DocReferenceTest also reads (ALWAYS runs it): a doc edit must not pass as tested.
+# What test_structure's DocReferenceTest also reads (a Markdown change takes it, see guards): a doc edit must not pass as tested.
 DOCS = ("AGENTS.md", "README.md", "docs", "integrations", "skills")
 PYTHON = ("covey", "bin", "tests", "extensions")  # What the import scan reads.
 DOTTED = re.compile(r"[A-Za-z_][\w.]*")  # A string that may name a module attribute (mock.patch targets).
 # Calls and attributes that read every field of an object: asdict(job), dataclasses.fields(job), row._fields.
 LISTS_FIELDS = frozenset({"fields", "asdict", "astuple", "vars", "_asdict", "_fields", "__dict__"})
 SCAN_CACHE = "test-map-scan.json"  # Next to the ledger: each file's import scan, see scan().
-# Structure tests: they scan the package source (card kinds, sequence writes), start the
-# entry scripts in a clean environment or check the backend table. ~3 s.
-ALWAYS = ("test_structure",)
+# Structure tests: they scan the package source (card kinds, sequence writes, imports, docs), start the entry scripts in a
+# clean environment or check the backend table; ~70 s, so a run takes them only when this branch touches what they read
+# (``guards``, T1174: they ran every time, and most of each targeted run was theirs). test_glossary (~8 s) guards the
+# public docs no module maps: any Markdown change takes it.
+STRUCTURE, GLOSSARY = "test_structure", "test_glossary"
+ALWAYS = (STRUCTURE,)  # Where this branch's changes cannot be told (no origin/main): as before, every time.
+# Paths test_structure reads as a whole or names in its tables, besides every Markdown file and any file added or removed
+# under DIRS; a file tests/test_structure.py names (its registries) counts too.
+STRUCTURE_PATHS = re.compile(
+    r"^bin/|(?:^|/)__init__\.py$|^covey/core/(?:paths|roster|harness|providers|gateways|butler_tool_specs|extensions)\.py$"
+    r"|^covey/app/(?:\w+/)?(?:card_actions|app|unified|assist|track_judge|prompts|project_lead|project_loop|old_paths)\.py$"
+    r"|^scripts/(?:code_map|concepts)\.py$"
+    r"|^tests/golden/(?:concepts|midstates|state_writes)\.json$|^tests/(?:test_matrix|test_structure)\.py$"
+    r"|^tests/support/source_cache\.py$")
+# Added or removed Python lines test_structure checks across the package: imports, settings and options read, the
+# registered calls and card kinds, mid-states, ids and codes, module-level names, f-strings reusing their quotes.
+STRUCTURE_LINES = re.compile(
+    r"^\s*(?:import|from)\s|environ|getenv|env_flag|\bcenv\b|add_argument\(|\benv\.get\("
+    r"|\"kind\"\s*:\s*\"bridge_|\"tag\"\s*:|questions\._[a-z]|sequence\s*\+=|read_object|memstore|principles\.|memory_gate"
+    r"|Proven|submit_answer|submit_question_feedback|turn_source|patch_card|put_card|track_judge|ask_once|standby"
+    r"|claude_once|\"(?:sending|creating|running|submitting|uncertain)\"|[0-9a-f]{8}-[0-9a-f]{4}|\b[RDN][0-9][0-9A-Z]{2,6}\b"
+    r"|^[A-Z_][A-Z0-9_]*\s*[:=]|\bf\"[^\"\n]*\{[^}\n]*\"|\bf'[^'\n]*\{[^}\n]*'")
 UNREAD = ("tests/test_map.json",)  # Changes that no test reads.
 # The build machinery runs inside every module, so the map leaves this script out; its tests are:
 SELF, SELF_TESTS = "scripts/test_map.py", "test_test_map"
+# test_test_map also reads every test module (which skip whole without the extension, which patch what): ``guards``
+# takes it when a test module is added or removed or tests/support/ changes (a support change broke it so, 2026-12-08).
+# test_privacy_check reads every file too, but scripts/land.py runs it before every batch (GATE): guards leaves it.
 FORBIDDEN = (Path.home(), Path("/tmp"), Path("/var/tmp"), Path("/dev/shm"))  # Never the ledger's place.
 FAILED = 20  # Test ids a ledger line names at most, see failed_ids().
 SHM = Path("/dev/shm")  # Default base for test temp files, see test_temp().
@@ -202,16 +227,20 @@ with open(out, "w") as f:
     json.dump(report, f)
 """
 PROVE_TIMEOUT = 900  # Seconds per test module.
-# run and build: test modules at once. On the shared machine (load ~1,400 on 64 cores, 2026-11-03) a full run
-# took ~64 s with 4, ~54 s with 8 and ~43 s with 12 (medians, noisy); past 8 the slowest module (~28 s) bounds it.
-JOBS = min(8, os.cpu_count() or 1)
+# run and build: test processes at once, from the container's CPU quota (test_host.JOBS: 12 at most), each holding
+# one of the machine's test slots (test_host.slot) while it runs.
+JOBS = test_host.JOBS
+# A module that took longer than this last time runs as ceil(seconds / SHARD_SECONDS) shards of its tests, MAX_SHARDS at
+# most, each in a child of its own (each shard runs the setUpClass and setUpModule of its tests): one slow module
+# no longer bounds a full run (test_deploy_extensions ~140-240 s, test_structure ~110-150 s, 2026-12-11).
+SHARD_SECONDS, MAX_SHARDS = 90, 4
 MODULE_TIMEOUT = 600  # Seconds per test module in run and build (the slowest takes ~60 s alone, ~185 s on an NFS stall).
+# run and build: when at most this many modules failed, they run once more (scripts/ci_retry_modules.py's LIMIT):
+# a module that waits on the clock or a child process fails now and then on a loaded machine; more failed
+# modules than this is no loaded machine.
+RETRY = 4
 TIMES = "test-map-times.json"  # Next to the ledger: each module's last seconds, longest started first.
 LIST_KINDS = ("failures", "errors", "skipped", "expectedFailures", "unexpectedSuccesses")  # unittest.TestResult's.
-TEST_RUN_ENV = "TEST_MAP_RUN"  # Unique token per run_modules/prove invocation; catches detached (setsid) strays.
-TEST_SCOPE_ENV = "TEST_MAP_SCOPE"  # Per-module token for immediate reaping on module timeout/crash.
-HEAVY_RUN_MODULES = 30  # Full runs (or >= this many modules) serialize across checkouts on this host.
-LOCK_ENV = "TEST_MAP_LOCK"  # Override heavy-run lock path, or "none" to bypass serialization.
 
 
 class Change(NamedTuple):
@@ -232,28 +261,58 @@ def note(text) -> None:
     print("# " + text, file=sys.stderr)
 
 
+def _plugin_test_dirs() -> list[Path]:
+    """Locate ``plugins/*/tests`` in this repository and companion extension checkouts (deduplicated)."""
+    bases: list[Path] = [REPO]
+    for directory in extensions.search_path():
+        path = Path(directory).resolve()
+        bases.append(path)
+        if path.name == extensions.DEFAULT_DIR:
+            bases.append(path.parent)
+    found: list[Path] = []
+    seen: set[Path] = set()
+    for base in bases:
+        plugins_dir = base / "plugins"
+        if not plugins_dir.is_dir():
+            continue
+        for child in sorted(plugins_dir.iterdir()):
+            tests_dir = child / "tests"
+            if tests_dir.is_dir():
+                resolved = tests_dir.resolve()
+                if resolved not in seen:
+                    seen.add(resolved)
+                    found.append(tests_dir)
+    return found
+
+
 def test_roots() -> list[Path]:
-    """tests/, then the tests/ of each enabled extension (core/extensions.py; COVEY_EXTENSIONS=''
-    leaves them out). Module names are unique across them; an extension's tests/support/ joins the support package."""
-    return [TESTS, *(d / "tests" for d in extensions.package_dirs() if (d / "tests").is_dir())]
+    """tests/, enabled extensions' tests/, then any ``plugins/*/tests`` directories."""
+    roots: list[Path] = [TESTS]
+    seen: set[Path] = {TESTS.resolve()}
+    for candidate in [*(d / "tests" for d in extensions.package_dirs() if (d / "tests").is_dir()), *_plugin_test_dirs()]:
+        resolved = candidate.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            roots.append(candidate)
+    return roots
 
 
 def test_modules() -> list[str]:
     return sorted(path.stem for root in test_roots() for path in root.glob("test*.py"))
 
 
-GATED = re.compile(r"^require_extension\(", re.MULTILINE)
+GATED = re.compile(r"^require_(?:extension|hook)\(", re.MULTILINE)
 
 
 def gated_modules() -> list[str]:
-    """The core test modules that skip whole without the company extension (a top-level require_extension()):
+    """The core test modules that skip whole without an extension (a top-level require_hook(), or require_extension()):
     their cases depend on whether it is enabled, so the case list a map compares leaves them out and a map built
     with the extension on describes the suite CI runs without it."""
     return sorted(path.stem for path in TESTS.glob("test*.py") if GATED.search(path.read_text(encoding="utf-8")))
 
 
-TEST_PATH = re.compile(r"(?:tests|extensions/[^/]+/tests)/test")
-SUPPORT_PATH = re.compile(r"(?:tests|extensions/[^/]+/tests)/support/")
+TEST_PATH = re.compile(r"(?:tests|(?:extensions|plugins)/[^/]+/tests)/test")
+SUPPORT_PATH = re.compile(r"(?:tests|(?:extensions|plugins)/[^/]+/tests)/support/")
 
 
 def is_test(path) -> bool:
@@ -321,7 +380,7 @@ def stale(data, state) -> list[str]:
             moved = [("+" if name in now else "-") + name for name in sorted(set(recorded) ^ set(now))]
             reasons.append(f"{what} {' '.join(moved[:6])}" + (f" and {len(moved) - 6} more" if len(moved) > 6 else ""))
     # With an extension from outside this tree on, core tests that need it run more cases than the map recorded
-    # (requires_extension), so the case list cannot be compared; the module and file lists above still are.
+    # (requires_hook), so the case list cannot be compared; the module and file lists above still are.
     # Nor when a module cannot be imported on this machine (a package it needs is missing): that is no stale map,
     # and the run shows the module's import error as its one failing case (run() says so first).
     if data["tests"] != state["tests"] and not state.get("outside") and not state.get("broken"):
@@ -341,6 +400,7 @@ def folded(qualname) -> str:
 
 def build(args) -> int:
     os.environ["BRIDGE_TESTS_SLOW"] = "1"  # The slow tier costs ~15 s more and its code belongs in the map.
+    cache = compiled_cache()
     prepare()
     suites, state = suite_state()
     if state["broken"]:  # The map would record a stand-in case for each, not its tests.
@@ -371,15 +431,13 @@ def build(args) -> int:
 
     entry = ledger_entry(args, "build", sorted(wanted) or "build", slow=True)
     picked = [name for name in suites if not wanted or name in wanted]
-    heavy = not wanted or len(picked) >= HEAVY_RUN_MODULES
-    lock_info = {"command": "build", "modules": len(picked), "jobs": args.jobs, "why": args.why}
-    with heavy_run_lock(heavy, lock_info), test_temp(args.test_tmpdir) as temp:
+    with test_temp(args.test_tmpdir) as temp:
         hooks = Path(tempfile.mkdtemp(prefix="test_map-"))
         (hooks / "sitecustomize.py").write_text(CHILD_HOOK)
         os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(hooks), os.environ.get("PYTHONPATH"))))
         try:
             start = time.time()
-            result, reports = run_modules(picked, args.jobs, entry, temp, hooks)
+            result, reports = run_retrying(picked, args.jobs, entry, temp, hooks, cache)
             for name in picked:
                 seen[name]  # A module that runs nothing tracked still gets an entry.
                 for line in reports[name]["coverage"]:  # The child resolved its paths in its working directory.
@@ -641,8 +699,8 @@ def module_of(path) -> str | None:
     parts = list(Path(path).with_suffix("").parts)
     if not path.endswith(".py"):
         return None
-    if parts[0] == "extensions" and len(parts) > 3 and parts[2] == "tests":
-        parts = parts[2:]  # An extension's tests: extensions/<package>/tests/... as tests/....
+    if parts[0] in ("extensions", "plugins") and len(parts) > 3 and parts[2] == "tests":
+        parts = parts[2:]  # An extension's or plugin's tests: (extensions|plugins)/<name>/tests/... as tests/....
     elif parts[0] == "extensions" and len(parts) > 2 and parts[2] not in ("scripts", "tests"):
         parts = parts[1:]  # An extension's code: extensions/<package>/a/b.py -> <package>.a.b.
         return ".".join(parts[:-1] if parts[-1] == "__init__" else parts)
@@ -822,6 +880,18 @@ class Scope:
             for other in importers(self.files, module):
                 modules |= self.ran(other)
         return modules
+
+    def directory(self, path) -> tuple[str, set[str]] | None:
+        """A path the map does not know: the modules that ran or read files under its nearest folder that has files
+        in the map (not the repository root) -> (that folder, the modules); None when there is none."""
+        parts = path.split("/")[:-1]
+        while parts:
+            folder = "/".join(parts) + "/"
+            modules = set().union(*(self.ran(known) for known in self.data["files"] if known.startswith(folder)))
+            if modules:
+                return folder, modules
+            parts.pop()
+        return None
 
     def unmapped(self, path, new) -> set[str] | None:
         """A Python file the map does not know: the test modules that import it (through support files too)
@@ -1008,7 +1078,7 @@ def affected(data, found) -> tuple[set[str], list[str]]:
         elif path == SELF:
             picked.add(SELF_TESTS)
         elif path.endswith(".md") or path.startswith("docs/") or path in UNREAD:
-            note(f"{path}: selects no module ({', '.join(ALWAYS)} runs anyway)")
+            note(f"{path}: selects no module (Markdown takes {STRUCTURE} and {GLOSSARY}, see guards)")
         elif (change is None or not change.new) and not source(change.new_rev if change else None, path):
             modules = scope.deleted(path)
             note(f"{path}: deleted, {len(modules)} modules ran or import it")
@@ -1025,9 +1095,102 @@ def affected(data, found) -> tuple[set[str], list[str]]:
         elif (modules := scope.unmapped(path, new=not source(change.old_rev if change else "HEAD", path))) is not None:
             note(f"{path}: not in the map, {len(modules)} modules import it or ran its importers")
             picked |= modules
+        elif found_under := scope.directory(path):
+            folder, modules = found_under
+            note(f"{path}: not in the map, {len(modules)} modules ran or read files under {folder}")
+            picked |= modules
         else:
             full.append(path)
     return picked, full
+
+
+def docstring_end(text) -> int:
+    """The last line of the module docstring of ``text`` (0: none, or it does not parse)."""
+    try:
+        body = ast.parse(text).body
+    except (SyntaxError, ValueError):
+        return 0
+    first = body[0] if body else None
+    if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+        return first.end_lineno or 0
+    return 0
+
+
+def guards() -> set[str]:
+    """The modules that read files as a whole, which the map cannot tell, when this branch (HEAD and the working tree,
+    against where it left origin/main) touches what they read: STRUCTURE and GLOSSARY (see STRUCTURE_PATHS and
+    STRUCTURE_LINES), SELF_TESTS for a test module added or removed or a tests/support/ file, and the test modules
+    whose source names a changed test module or support file (named_readers); ALWAYS when that cannot be told."""
+    try:
+        base = git("merge-base", "HEAD", "origin/main").strip()
+        status = git("diff", "--name-status", "--no-renames", base)
+        diff = git("diff", "-U0", "--no-color", "--no-renames", "--no-ext-diff", base)
+        others = git("ls-files", "--others", "--exclude-standard").splitlines()
+        named = (REPO / "tests" / "test_structure.py").read_text(errors="replace")
+    except (subprocess.CalledProcessError, OSError):
+        note(f"no origin/main to tell this branch's changes by: {', '.join(ALWAYS)} runs")
+        return set(ALWAYS)
+    kinds = {path: kind for kind, path in (line.split("\t", 1) for line in status.splitlines() if "\t" in line)}
+    kinds.update((path, "A") for path in others)
+    lines = parse_diff(diff)
+    out, why = set(), {}
+    for path, kind in sorted(kinds.items()):
+        if (is_test(path) and path.endswith(".py") and kind in ("A", "D")) or is_support(path):
+            out.add(SELF_TESTS)
+            why.setdefault(SELF_TESTS, f"{path}: a test module added or removed, or tests/support/")
+        if path.endswith(".md"):
+            out |= {STRUCTURE, GLOSSARY}
+            why.setdefault(STRUCTURE, f"{path}: Markdown")
+            continue
+        if not path.startswith(tuple(f"{root}/" for root in DIRS)):
+            continue
+        relative = path.split("/", 1)[1] if path.startswith("covey/") else path
+        dotted = path[:-3].replace("/", ".") if path.endswith(".py") else None
+        if kind in ("A", "D"):
+            reason = "added" if kind == "A" else "removed"
+        elif STRUCTURE_PATHS.search(path) or f"{relative}" in named or (dotted and f"{dotted}" in named):
+            reason = "read as a whole or named in its tables"
+        elif path.endswith(".py"):
+            removed, added = lines.get(path, ({}, {}))
+            hit = next((text for text in (*removed.values(), *added.values()) if STRUCTURE_LINES.search(text)), None)
+            reason = f"a line it checks: {hit.strip()[:60]}" if hit is not None else None
+            if reason is None and min([*removed, *added] or [10 ** 9]) <= 60:  # The module docstring (the code map's).
+                old_end = docstring_end(source(base, path)) if removed else 0
+                new_end = docstring_end(source(None, path)) if added else 0
+                if any(n <= old_end for n in removed) or any(n <= new_end for n in added):
+                    reason = "its module docstring"
+        else:
+            reason = None
+        if reason:
+            out.add(STRUCTURE)
+            why.setdefault(STRUCTURE, f"{path}: {reason}")
+    for module, path in named_readers([path for path in kinds if is_test(path) or is_support(path)]).items():
+        out.add(module)
+        why.setdefault(module, f"{path}: named in its source")
+    note(f"{STRUCTURE}: " + (why[STRUCTURE] if STRUCTURE in why else "this branch touches nothing it reads, left out")
+         + "".join(f"; {name}: {why[name]}" for name in sorted(why) if name != STRUCTURE)
+         + (f"; {GLOSSARY}: Markdown changed" if GLOSSARY in out else ""))
+    return out
+
+
+def named_readers(paths) -> dict[str, str]:
+    """The core test modules whose source names one of these test files: a test module by its name (test_matrix lists
+    the tests of its cells, test_harness_scenarios the proofs of a capability), a support file by its path under
+    tests/ (test_old_paths reads support/__init__.py). They read it; the map leaves tests/ out. -> module -> the path."""
+    patterns = {}
+    for path in paths:
+        if is_support(path):
+            parts = path.split("/support/", 1)[1].split("/")
+            patterns[path] = re.compile(r"\bsupport\W{1,8}" + r"\W{1,8}".join(map(re.escape, parts)))
+        elif path.endswith(".py"):
+            patterns[path] = re.compile(rf"\b{re.escape(Path(path).stem)}\b")
+    found = {}
+    for file in sorted((REPO / "tests").glob("test*.py")) if patterns else ():
+        text = file.read_text(errors="replace")
+        for path, pattern in patterns.items():
+            if f"tests/{file.name}" != path and pattern.search(text):
+                found.setdefault(file.stem, path)
+    return found
 
 
 def choose(args, data, state) -> list[str] | None:
@@ -1044,26 +1207,40 @@ def choose(args, data, state) -> list[str] | None:
     if full:
         note("full suite, no test module maps to: " + " ".join(full))
         return None
-    picked = sorted((picked | new | set(ALWAYS)) & set(state["modules"]))
+    picked = sorted((picked | new | guards()) & set(state["modules"]))
     note(f"{len(picked)} of {len(state['modules'])} modules, {sum(state['modules'][n] for n in picked)} of "
          f"{sum(state['modules'].values())} tests (map built at {data['built_at']})")
     return picked
+
+
+def core_only(names) -> list[str]:
+    """``names`` without the test modules of extensions and plugins (``--core-only``: their own runner runs them,
+    dev/test.sh ext in the company extension)."""
+    core = {path.stem for path in TESTS.glob("test*.py")}
+    kept = sorted(name for name in names if name in core)
+    note(f"--core-only: {len(kept)} core modules, {len(set(names)) - len(kept)} of extensions and plugins left out")
+    return kept
 
 
 def select(args) -> int:
     prepare()
     _, state = suite_state()
     picked = choose(args, json.loads(args.map.read_text()) if args.map.exists() else None, state)
-    print(FULL + "".join(f" -k '{name}.*'" for name in picked) if picked is not None else FULL)
+    if args.core_only and picked is not None:
+        picked = core_only(picked)
+    print(FULL + "".join(f" -k '{name}.*'" for name in picked) if picked is not None else FULL)  # FULL: tests/ only.
     return 0
 
 
 def run(args) -> int:
+    cache = compiled_cache()
     prepare()
     suites, state = suite_state()
     data = json.loads(args.map.read_text()) if args.map.exists() else None
     picked = None if args.full else choose(args, data, state)
     reasons = stale(data, state) if picked is None else []
+    if args.core_only:  # A list, not "full": the ledger must not take it for a run of everything.
+        picked = core_only(list(suites) if picked is None else picked)
     for name, error in sorted(state.get("broken", {}).items()):
         if picked is None or name in picked:
             print(f"cannot import {name} here ({error}): it runs as one error, its cases are not compared with the map",
@@ -1081,12 +1258,9 @@ def run(args) -> int:
         print(f"skipped, this tree already passed: {json.dumps(hit, ensure_ascii=False)} (--force runs anyway)")
         append(entry, {"start": stamp(time.time()), **entry, "result": "skipped", "covered_by": hit["start"]})
         return 0
-    selected = list(suites) if picked is None else picked
-    heavy = picked is None or len(selected) >= HEAVY_RUN_MODULES
-    lock_info = {"command": "run", "modules": len(selected), "jobs": args.jobs, "why": args.why}
-    with heavy_run_lock(heavy, lock_info), test_temp(args.test_tmpdir) as temp:
-        start = time.time()
-        result, _ = run_modules(selected, args.jobs, entry, temp)
+    start = time.time()
+    with test_temp(args.test_tmpdir) as temp:
+        result, _ = run_retrying(list(suites) if picked is None else picked, args.jobs, entry, temp, cache=cache)
     return finish(args, entry, result, start)
 
 
@@ -1102,32 +1276,38 @@ class Ran(NamedTuple):
         return self.shown
 
 
-def run_modules(names, jobs, entry, temp, hooks=None) -> tuple[unittest.TestResult, dict[str, dict]]:
+def shards(seconds) -> int:
+    """How many shards a module that took ``seconds`` last time runs as (see SHARD_SECONDS)."""
+    return min(MAX_SHARDS, -(-int(seconds) // SHARD_SECONDS)) if seconds > SHARD_SECONDS else 1
+
+
+def run_modules(names, jobs, entry, temp, hooks=None, cache=None) -> tuple[unittest.TestResult, dict[str, dict]]:
     """Each test module in its own child process (``child``), ``jobs`` at a time, the slowest last time first
-    (TIMES next to the ledger; unknown ones in name order after them); with ``hooks`` (build) each records what it ran. -> the
-    children's results merged as one unittest result (failures and errors printed as unittest does), and per
-    module its report (see run_module). A module that crashes, fails to start or exceeds MODULE_TIMEOUT is an
-    error of its own; an interrupt or SIGTERM kills every child's process group and any detached descendants."""
+    (TIMES next to the ledger; unknown ones in name order after them); a module that took more than SHARD_SECONDS
+    runs as shards, one child each, whose reports make the module's. With ``hooks`` (build) each records what it
+    ran; with ``cache`` the children keep their compiled files there (test_host.pyc_cache). -> the children's
+    results merged as one unittest result (failures and errors printed as unittest does), and per module its
+    report (see run_module). A module that crashes, fails to start or exceeds MODULE_TIMEOUT is an error of its
+    own; an interrupt or SIGTERM kills every child's process group."""
     times_path = entry["ledger"].parent / TIMES if entry["ledger"] else None
     try:
         times = json.loads(times_path.read_text()) if times_path and times_path.exists() else {}
     except ValueError:
         times = {}
     counts = {name: index for index, name in enumerate(test_modules())}
-    order = sorted(names, key=lambda name: (-times.get(name, 0), counts.get(name, 0)))
+    split = {name: shards(times.get(name, 0)) for name in names}
+    order = sorted(((name, index) for name in names for index in range(split[name])),
+                   key=lambda part: (-times.get(part[0], 0) / split[part[0]], counts.get(part[0], 0), part[1]))
     work = Path(tempfile.mkdtemp(prefix="test_map-jobs-"))  # Under the test temp dir: removed with it.
-    run_token = f"test-map-{os.getpid()}-{secrets.token_hex(8)}"
-    run_markers = [f"{TEST_RUN_ENV}={run_token}"]
-    if temp:
-        run_markers.extend(dict.fromkeys((str(temp), str(temp.resolve()))))
-    live, lock, stop = set(), threading.Lock(), threading.Event()
-    reports: dict[str, dict] = {}
+    live, lock, stop, waited = set(), threading.Lock(), threading.Event(), threading.Event()
+    parts: dict[tuple[str, int], dict] = {}
     previous = signal.signal(signal.SIGTERM, interrupted) if threading.current_thread() is threading.main_thread() else None
     pool = ThreadPoolExecutor(max(1, jobs))
     try:
-        futures = {pool.submit(run_module, name, work, temp, hooks, (live, lock, stop, run_token)): name for name in order}
+        futures = {pool.submit(run_module, name, (index, split[name]), work, temp, hooks, cache,
+                               (live, lock, stop, waited)): (name, index) for name, index in order}
         for future in as_completed(futures):
-            reports[futures[future]] = future.result()
+            parts[futures[future]] = future.result()
     except BaseException:
         with lock:
             stop.set()
@@ -1137,26 +1317,32 @@ def run_modules(names, jobs, entry, temp, hooks=None) -> tuple[unittest.TestResu
         raise
     finally:
         pool.shutdown()
-        strays = reap_markers(run_markers)
-        if strays:
-            note(f"reaped {len(strays)} detached test process(es): {' '.join(map(str, strays))}")
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
         shutil.rmtree(work, ignore_errors=True)
+    reports = {name: joined([parts[(name, index)] for index in range(split[name])]) for name in names}
     if times_path:
         times.update((name, report["seconds"]) for name, report in reports.items() if report["seconds"] is not None)
         with contextlib.suppress(OSError):
             times_path.parent.mkdir(parents=True, exist_ok=True)
             times_path.write_text(json.dumps(dict(sorted(times.items())), indent=0) + "\n")
-    result = unittest.TestResult()
-    for name in names:  # Module order, as a serial run printed them.
-        result.testsRun += reports[name]["ran"]
-        for kind, items in reports[name]["lists"].items():
-            getattr(result, kind).extend(items)
+    result = merged(names, reports)
     for flavour, items in (("ERROR", result.errors), ("FAIL", result.failures)):
         for test, text in items:
             print(f"{'=' * 70}\n{flavour}: {test}\n{'-' * 70}\n{text}", file=sys.stderr)
     return result, reports
+
+
+def joined(reports) -> dict:
+    """The reports of a module's shards as one (see run_module); its seconds are theirs added up (None: one did
+    not finish), so the next run shards it alike."""
+    if len(reports) == 1:
+        return reports[0]
+    seconds = [report["seconds"] for report in reports]
+    return {"ran": sum(report["ran"] for report in reports),
+            "lists": {kind: [item for report in reports for item in report["lists"][kind]] for kind in LIST_KINDS},
+            "seconds": None if None in seconds else round(sum(seconds), 2),
+            "coverage": sorted({line for report in reports for line in report["coverage"]})}
 
 
 def interrupted(*_):
@@ -1168,109 +1354,60 @@ def kill_group(child) -> None:
         os.killpg(child.pid, signal.SIGKILL)
 
 
-def find_marked_pids(markers) -> list[int]:
-    """Live non-zombie PIDs whose command line or environment carries any non-empty marker string."""
-    needles = tuple(m for m in dict.fromkeys(markers) if m)
-    if not needles:
-        return []
-    exclude = {os.getpid(), os.getppid()}
-    found = []
-    if Path("/proc").is_dir():
-        needles_b = tuple(m.encode("utf-8", "surrogateescape") for m in needles)
-        for entry in Path("/proc").iterdir():
-            if not entry.name.isdigit():
-                continue
-            pid = int(entry.name)
-            if pid in exclude:
-                continue
-            try:
-                state = (entry / "stat").read_text().rsplit(")", 1)[1].split()[0]
-                if state in "ZX":
-                    continue
-                blob = (entry / "cmdline").read_bytes() + b"\0" + (entry / "environ").read_bytes()
-            except (OSError, IndexError):
-                continue
-            if any(needle in blob for needle in needles_b):
-                found.append(pid)
-        return sorted(found)
-    try:
-        out = subprocess.run(["ps", "eww", "-ax", "-o", "pid=,state=,command="], stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, text=True, timeout=10).stdout
-    except (OSError, subprocess.SubprocessError):
-        return []
-    for line in out.splitlines():
-        parts = line.strip().split(None, 2)
-        if len(parts) < 3 or not parts[0].isdigit():
-            continue
-        pid, state, cmd = int(parts[0]), parts[1], parts[2]
-        if pid in exclude or state.startswith(("Z", "X")):
-            continue
-        if any(needle in cmd for needle in needles):
-            found.append(pid)
-    return sorted(found)
-
-
-def reap_markers(markers) -> list[int]:
-    """SIGKILL any detached descendants matching ``markers`` (surviving os.setsid / double-fork)."""
-    killed = set()
-    for _ in range(3):
-        pids = find_marked_pids(markers)
-        if not pids:
-            break
-        for pid in pids:
-            with contextlib.suppress(OSError):
-                os.kill(pid, signal.SIGKILL)
-                killed.add(pid)
-        time.sleep(0.05)
-    return sorted(killed)
-
-
-def run_module(name, work, temp, hooks, control) -> dict:
-    """One test module in a child -> {"ran": tests started, "lists": unittest result lists (kind -> [(Ran,
-    text)], unexpectedSuccesses [Ran]), "seconds": its time (None when it did not finish), "coverage": with
-    hooks the lines "path<TAB>qualname" it recorded}. A child that ends without its report (a crash, a kill,
-    MODULE_TIMEOUT) adds an error naming the test it was in and its output's tail."""
-    live, lock, stop, run_token = control
-    out, log = work / f"{name}.jsonl", work / f"{name}.log"
-    scope_token = f"{run_token}:{name}"
+def run_module(name, shard, work, temp, hooks, cache, control) -> dict:
+    """One test module (``shard``: (index, count), its tests' index-th part of count) in a child that holds one of the
+    machine's test slots (test_host.slot; it waits for one) -> {"ran": tests started, "lists": unittest result lists
+    (kind -> [(Ran, text)], unexpectedSuccesses [Ran]), "seconds": the child's wall time, its start and imports
+    included (None when it did not finish), "coverage": with hooks the lines "path<TAB>qualname" it recorded}. A
+    child that ends without its report (a crash, a kill, MODULE_TIMEOUT) adds an error naming the test it was in
+    and its output's tail."""
+    live, lock, stop, waited = control
+    index, count = shard
+    part = f"{name}.{index + 1}" if count > 1 else name
+    out, log = work / f"{part}.jsonl", work / f"{part}.log"
     env = {key: value for key, value in os.environ.items() if key != "TEST_MAP_CHILD"}  # Its own hook stays off.
-    env[TEST_RUN_ENV] = run_token
-    env[TEST_SCOPE_ENV] = scope_token
-    mod_markers = [f"{TEST_SCOPE_ENV}={scope_token}"]
-    if temp:  # Test temp files per module: no two modules share a TMPDIR.
-        mod_dir = temp / name
-        mod_dir.mkdir(exist_ok=True)
-        env["TMPDIR"] = str(mod_dir)
-        mod_markers.extend(dict.fromkeys((str(mod_dir), str(mod_dir.resolve()))))
-    command = [sys.executable, "-B", str(Path(__file__).resolve()), "child", name, str(out)]
+    if temp:  # Test temp files per child: no two share a TMPDIR.
+        (temp / part).mkdir(exist_ok=True)
+        env["TMPDIR"] = str(temp / part)
+    command = [sys.executable, "-B", *(("-X", f"pycache_prefix={cache}") if cache else ()), str(Path(__file__).resolve()),
+               "child", name, str(out), *(("--shard", f"{index + 1}/{count}") if count > 1 else ())]
     if hooks:
         (hooks / name).mkdir(exist_ok=True)
         command += ["--hooks", str(hooks / name)]
-    problem, start, child = None, time.time(), None
-    with log.open("w") as sink, lock:
-        if stop.is_set():
-            raise KeyboardInterrupt("stopped")
+
+    def waiting():
+        if not waited.is_set():
+            waited.set()
+            note(f"all {test_host.SLOTS} test slots of this machine are taken (other runs): waiting for one")
+
+    problem, child, start, took = None, None, time.time(), 0.0
+    with test_host.slot(waiting, stop.is_set) as number:
+        if number is not None:
+            env[test_host.SLOT_ENV] = str(number)
+        start = time.time()
+        with log.open("w") as sink, lock:
+            if stop.is_set():
+                raise KeyboardInterrupt("stopped")
+            try:
+                child = subprocess.Popen(command, cwd=REPO, env=env, stdin=subprocess.DEVNULL, stdout=sink,
+                                         stderr=subprocess.STDOUT, start_new_session=True)  # Its own process group.
+                live.add(child)
+            except OSError as error:  # Out of processes or memory on a loaded machine: this module's error.
+                problem = f"could not start: {error}"
         try:
-            child = subprocess.Popen(command, cwd=REPO, env=env, stdin=subprocess.DEVNULL, stdout=sink,
-                                     stderr=subprocess.STDOUT, start_new_session=True)  # Its own process group.
-            live.add(child)
-        except OSError as error:  # Out of processes or memory on a loaded machine: this module's error.
-            problem = f"could not start: {error}"
-    try:
-        code = child.wait(timeout=MODULE_TIMEOUT) if child else None
-        if code:
-            problem = f"exit code {code}" if code > 0 else f"killed by signal {-code}"
-    except subprocess.TimeoutExpired:
-        problem = f"timed out after {MODULE_TIMEOUT} s"
-    finally:
-        if child:
-            kill_group(child)  # Its leftovers too: a serial run left them to the next module.
-            child.wait()
-            with lock:
-                live.discard(child)
-        if problem or stop.is_set():
-            reap_markers(mod_markers)
-    lists, ran, running, seconds, coverage = {kind: [] for kind in LIST_KINDS}, 0, None, None, []
+            code = child.wait(timeout=MODULE_TIMEOUT) if child else None
+            if code:
+                problem = f"exit code {code}" if code > 0 else f"killed by signal {-code}"
+        except subprocess.TimeoutExpired:
+            problem = f"timed out after {MODULE_TIMEOUT} s"
+        finally:
+            took = time.time() - start
+            if child:
+                kill_group(child)  # Its leftovers too: a serial run left them to the next module.
+                child.wait()
+                with lock:
+                    live.discard(child)
+    lists, ran, running, finished, coverage = {kind: [] for kind in LIST_KINDS}, 0, None, False, []
     for line in out.read_text(errors="replace").splitlines() if out.exists() else ():
         try:
             event = json.loads(line)
@@ -1282,15 +1419,16 @@ def run_module(name, work, temp, hooks, control) -> dict:
             test = Ran(event["test"], event["shown"])
             lists[event["kind"]].append(test if event["kind"] == "unexpectedSuccesses" else (test, event["text"]))
         elif "done" in event:
-            seconds, running, coverage = event["done"], None, event.get("coverage", [])
-    if seconds is None or problem:
+            finished, running, coverage = True, None, event.get("coverage", [])
+    if not finished or problem:
         tail = log.read_text(errors="replace").splitlines()[-20:] if log.exists() else []
         where = f" in {running}" if running else " outside a test"
-        text = (f"{name}: no report from its child process ({problem or 'it ended without one'}{where}, "
-                f"after {time.time() - start:.0f} s); its output ends:\n" + "\n".join(tail))
-        lists["errors"].append((Ran(running or name, f"{name} ({problem or 'no report'})"), text))
-        seconds = None
-    return {"ran": ran, "lists": lists, "seconds": seconds, "coverage": coverage}
+        which = f"shard {index + 1}/{count}, " if count > 1 else ""
+        text = (f"{name}: no report from its child process ({which}{problem or 'it ended without one'}{where}, "
+                f"after {took:.0f} s); its output ends:\n" + "\n".join(tail))
+        lists["errors"].append((Ran(running or name, f"{name} ({which}{problem or 'no report'})"), text))
+    return {"ran": ran, "lists": lists, "seconds": round(took, 2) if finished and not problem else None,
+            "coverage": coverage}
 
 
 def child(args) -> int:
@@ -1298,12 +1436,19 @@ def child(args) -> int:
     per event to OUT as it goes (a test started, a result list entry, done with the seconds). With --hooks
     (build) it records each function its tests ran (PY_START once per code object) and each non-Python file
     they opened, as paths relative to the repo, in the done line; its child processes report to DIR through
-    CHILD_HOOK. The module loads before recording starts, as build loaded every module first."""
+    CHILD_HOOK. The module loads before recording starts, as build loaded every module first. With --shard I/N it
+    runs the I-th of N parts of the module's tests in id order. Started with -X pycache_prefix, it writes the
+    compiled files of what it imports there (test_host.cache_writes)."""
+    test_host.cache_writes(checkouts())
     prepare()
     try:
         suite = unittest.defaultTestLoader.loadTestsFromName(args.module)
-    except unittest.SkipTest:  # A module that needs an extension that is not enabled (support.require_extension).
+    except unittest.SkipTest:  # A module that needs an extension that is not enabled (support.require_hook).
         suite = unittest.TestSuite()
+    if args.shard:
+        index, count = (int(number) for number in args.shard.split("/"))
+        cases = sorted(tests(suite), key=lambda test: test.id())
+        suite = unittest.TestSuite(cases[len(cases) * (index - 1) // count:len(cases) * index // count])
     sink = open(args.out, "a", buffering=1)
     sent = dict.fromkeys(LIST_KINDS, 0)
 
@@ -1370,79 +1515,30 @@ def child(args) -> int:
     return 0
 
 
+def checkouts() -> list[Path]:
+    """This checkout and those of the enabled extensions (an extension folder named extensions/ is its checkout's)."""
+    found = [REPO]
+    for directory in extensions.search_path():
+        path = Path(directory).resolve()
+        found.append(path.parent if path.name == extensions.DEFAULT_DIR else path)
+    return found
+
+
+def compiled_cache() -> Path | None:
+    """The children's compiled-file cache of this checkout (test_host.pyc_cache), with what this process has loaded so
+    far (what a child loads before it starts writing there); None where /dev/shm is no writable tmpfs."""
+    cache = test_host.pyc_cache(REPO)
+    if cache:
+        test_host.seed(cache, checkouts())
+        note(f"compiled files of the test processes in {cache} (scripts/test_host.py)")
+    return cache
+
+
 def tmpfs(path) -> bool:
     try:
         return any(line.split()[1:3] == [str(path), "tmpfs"] for line in Path("/proc/mounts").read_text().splitlines())
     except OSError:
         return False
-
-
-def heavy_lock_path() -> Path | None:
-    """Host-wide per-user advisory lock for heavy runs (survives across repo checkouts/worktrees); None when disabled."""
-    value = os.environ.get(LOCK_ENV, "").strip()
-    if value.lower() in ("none", "0", "false"):
-        return None
-    if value:
-        return Path(value)
-    base = Path(os.environ["XDG_RUNTIME_DIR"]) if os.environ.get("XDG_RUNTIME_DIR") else Path("/tmp")
-    return base / f"covey-test-map-heavy-{os.getuid()}.lock"
-
-
-def describe_lock_holder(fd: int) -> str:
-    try:
-        os.lseek(fd, 0, os.SEEK_SET)
-        raw = os.read(fd, 8192).decode("utf-8", "replace").strip()
-        info = json.loads(raw) if raw else {}
-    except (OSError, ValueError):
-        return "holder unknown"
-    if not isinstance(info, dict) or not info:
-        return "holder unknown"
-    parts = [f"{k}={info[k]}" for k in ("pid", "command", "modules", "jobs", "repo", "why", "started") if info.get(k) not in (None, "")]
-    return ", ".join(parts) or "holder unknown"
-
-
-@contextlib.contextmanager
-def heavy_run_lock(enabled: bool, info: dict):
-    """Serialize heavy runs (full suite / build / >= HEAVY_RUN_MODULES) on the same host via kernel flock."""
-    if not enabled or fcntl is None:
-        yield
-        return
-    path = heavy_lock_path()
-    if path is None:
-        yield
-        return
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(path), os.O_CREAT | os.O_RDWR, 0o600)
-    except OSError as exc:
-        note(f"heavy-run lock unavailable at {path}: {exc}")
-        yield
-        return
-    locked = False
-    try:
-        try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            locked = True
-        except BlockingIOError:
-            waited_start = time.monotonic()
-            note(f"waiting for another heavy test_map run to finish ({describe_lock_holder(fd)}); "
-                 f"set {LOCK_ENV}=none to bypass")
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            locked = True
-            note(f"acquired heavy test_map lock after {time.monotonic() - waited_start:.1f} s")
-        payload = json.dumps({"pid": os.getpid(), "repo": str(REPO), **info, "started": stamp(time.time())},
-                             ensure_ascii=False) + "\n"
-        with contextlib.suppress(OSError):
-            os.lseek(fd, 0, os.SEEK_SET)
-            os.ftruncate(fd, 0)
-            os.write(fd, payload.encode("utf-8"))
-        yield
-    finally:
-        if locked:
-            with contextlib.suppress(OSError):
-                fcntl.flock(fd, fcntl.LOCK_UN)
-        with contextlib.suppress(OSError):
-            os.close(fd)
 
 
 @contextlib.contextmanager
@@ -1540,6 +1636,42 @@ def append(entry, record) -> None:
             ledger.write(json.dumps(record, ensure_ascii=False) + "\n")
 
 
+def failing(report) -> list[str]:
+    """The ids of the tests a module's report (run_module) lists with failures or errors, in order."""
+    return [getattr(test, "test_case", test).id() for test, _ in report["lists"]["failures"] + report["lists"]["errors"]]
+
+
+def merged(names, reports) -> unittest.TestResult:
+    """The reports of ``names`` as one unittest result, in module order (as a serial run printed them)."""
+    result = unittest.TestResult()
+    for name in names:
+        result.testsRun += reports[name]["ran"]
+        for kind, items in reports[name]["lists"].items():
+            getattr(result, kind).extend(items)
+    return result
+
+
+def run_retrying(names, jobs, entry, temp, hooks=None, cache=None) -> tuple[unittest.TestResult, dict[str, dict]]:
+    """run_modules, then once more the modules that failed when at most RETRY did, as CI does: each retried
+    module's second report takes the place of its first. -> (the merged result, the reports). The tests of a
+    module that passed only the second time go in ``entry["flaky"]`` (the ledger line keeps them; `flaky` counts
+    them), so a retry hides nothing from the record."""
+    result, reports = run_modules(names, jobs, entry, temp, hooks, cache)
+    failed = [name for name in names if failing(reports[name])]
+    if not failed or len(failed) > RETRY:
+        return result, reports
+    first = {name: failing(reports[name]) for name in failed}
+    print(f"retrying the failed module{'s' * (len(failed) > 1)} once: {' '.join(failed)}", file=sys.stderr)
+    _, again = run_modules(failed, jobs, entry, temp, hooks, cache)  # A sharded module's parts run side by side.
+    reports.update(again)
+    passed = [name for name in failed if not failing(again[name])]
+    if passed:
+        entry["flaky"] = [test for name in passed for test in first[name]]
+        print(f"passed the second time: {' '.join(passed)} (failed the first time: {', '.join(entry['flaky'])})",
+              file=sys.stderr)
+    return merged(names, reports), reports
+
+
 def failed_ids(result) -> list[str]:
     """The ids of the tests with failures or errors, in order, FAILED at most: "test_x.SomeTests.test_y";
     a subtest as its test, a setUpClass or import error as unittest names it."""
@@ -1572,15 +1704,16 @@ def flaky(args) -> int:
         note(f"no ledger{f' at {path}' if path else ''}: set --ledger or BRIDGE_TEST_LEDGER (or a TMPDIR outside "
              "the repo, $HOME and /tmp)")
         return 2
-    runs = [entry for entry in read_ledger(path) if entry.get("result") == "fail"]
+    runs = [entry for entry in read_ledger(path) if entry.get("result") == "fail" or entry.get("flaky")]
     found: dict[str, dict] = {}
     for order, entry in enumerate(runs):  # The ledger is appended to: a later line is a later run.
-        for test in entry.get("failed") or ():
+        # A run that passed on a retry names the tests that failed the first time in ``flaky``.
+        for test in [*(entry.get("failed") or () if entry.get("result") == "fail" else ()), *(entry.get("flaky") or ())]:
             seen = found.setdefault(test, {"count": 0, "heads": []})
             seen.update(count=seen["count"] + 1, last=entry.get("start", "?"), order=order)
             if entry.get("head") and entry["head"] not in seen["heads"]:
                 seen["heads"].append(entry["head"])
-    unnamed = sum("failed" not in entry for entry in runs)
+    unnamed = sum("failed" not in entry and not entry.get("flaky") for entry in runs)
     print(f"{path}: {len(runs)} failed runs" + (f" ({unnamed} logged before the ledger named tests)" if unnamed else "")
           + f", {len(found)} tests named")
     for test, seen in sorted(found.items(), key=lambda item: (-item[1]["count"], -item[1]["order"], item[0])):
@@ -1834,40 +1967,21 @@ def proof_tree(rev, target) -> None:
         subprocess.run(["git", *identity, *command], cwd=target, capture_output=True, check=True)
 
 
-def prove_module(target, module, wanted, temp=None, run_token=None) -> dict[str, tuple[str, str]]:
+def prove_module(target, module, wanted) -> dict[str, tuple[str, str]]:
     """Test id -> (fail, pass, skip or missing; first line) for the ``wanted`` methods of one module in ``target``."""
     out, log = target / f"prove-{module}.json", target / f"prove-{module}.log"
-    run_token = run_token or f"test-map-prove-{os.getpid()}-{secrets.token_hex(8)}"
-    scope_token = f"{run_token}:{module}"
-    env = {**os.environ, "PYTHONPATH": str(target), TEST_RUN_ENV: run_token, TEST_SCOPE_ENV: scope_token}
-    mod_markers = [f"{TEST_SCOPE_ENV}={scope_token}"]
-    if temp:
-        mod_dir = temp / module
-        mod_dir.mkdir(exist_ok=True)
-        env["TMPDIR"] = str(mod_dir)
-        mod_markers.extend(dict.fromkeys((str(mod_dir), str(mod_dir.resolve()))))
-    child = None
-    timed_out = False
+    env = {**os.environ, "PYTHONPATH": str(target)}
     try:
         with log.open("w") as sink:
-            child = subprocess.Popen([sys.executable, "-B", "-c", PROVE_CHILD, module, str(out), *wanted],
-                                     cwd=target / "tests", env=env, stdin=subprocess.DEVNULL, stdout=sink,
-                                     stderr=subprocess.STDOUT, start_new_session=True)
-            child.wait(timeout=PROVE_TIMEOUT)
+            subprocess.run([sys.executable, "-B", "-c", PROVE_CHILD, module, str(out), *wanted], cwd=target / "tests",
+                           env=env, stdout=sink, stderr=subprocess.STDOUT, timeout=PROVE_TIMEOUT)
         report = json.loads(out.read_text())
     except subprocess.TimeoutExpired:
-        timed_out = True
         return {f"{module}.{name}": ("fail", f"timed out after {PROVE_TIMEOUT} s") for name in wanted}
     except (OSError, ValueError):
         tail = log.read_text(errors="replace").strip().splitlines()[-1:] if log.exists() else []
         return {f"{module}.{name}": ("fail", f"no report from the child: {tail[0] if tail else '?'}")
                 for name in wanted}
-    finally:
-        if child:
-            kill_group(child)
-            child.wait()
-        if timed_out:
-            reap_markers(mod_markers)
     if "import" in report:
         return {f"{module}.{name}": ("fail", first_line(report["import"])) for name in wanted}
     fixture = first_line(report["fixtures"][0][1]) if report["fixtures"] else ""
@@ -1899,20 +2013,13 @@ def prove(args) -> int:
         print(f"prove: no test added or changed since {base}" + (f" among {' '.join(args.tests)}" if args.tests else ""))
         return 2
     target = Path(tempfile.mkdtemp(prefix="bridge-prove-"))
-    run_token = f"test-map-prove-{os.getpid()}-{secrets.token_hex(8)}"
-    run_markers = [f"{TEST_RUN_ENV}={run_token}", *dict.fromkeys((str(target), str(target.resolve())))]
     try:
         proof_tree(args.base, target)
         print(f"prove: {count} tests added or changed since {base} in {len(picked)} modules, on {base}'s "
               f"covey/ and bin/ in {target}", flush=True)
-        with test_temp(args.test_tmpdir) as temp, ThreadPoolExecutor(max(1, args.jobs)) as pool:
-            if temp:
-                run_markers.extend(dict.fromkeys((str(temp), str(temp.resolve()))))
-            reports = list(pool.map(lambda item: prove_module(target, *item, temp=temp, run_token=run_token), picked.items()))
+        with test_temp(args.test_tmpdir), ThreadPoolExecutor(max(1, args.jobs)) as pool:
+            reports = list(pool.map(lambda item: prove_module(target, *item), picked.items()))
     finally:
-        strays = reap_markers(run_markers)
-        if strays:
-            note(f"reaped {len(strays)} detached prove process(es): {' '.join(map(str, strays))}")
         if not args.keep:
             shutil.rmtree(target, ignore_errors=True)
     results = {test: outcome for report in reports for test, outcome in report.items()}
@@ -1940,12 +2047,13 @@ def main() -> int:
     prove_parser.add_argument("tests", nargs="*", help="only the ids starting with one of these (test_x, test_x.Class)")
     prove_parser.set_defaults(paths=[])
     patches_parser = commands.add_parser("patches", help="list the tests that patch a module's names by its import path")
-    patches_parser.add_argument("module", help="covey.app.detached, app.detached or covey/app/detached.py")
+    patches_parser.add_argument("module", help="covey.app.turns.detached, app.turns.detached or covey/app/turns/detached.py")
     patches_parser.set_defaults(paths=[])
     child_parser = commands.add_parser("child", help="internal: one test module in this process, for run and build")
     child_parser.add_argument("module")
     child_parser.add_argument("out", help="JSON lines file to append to")
     child_parser.add_argument("--hooks", help="build: record what the module runs; its child processes report here")
+    child_parser.add_argument("--shard", metavar="I/N", help="run the I-th of N parts of its tests (in id order)")
     child_parser.set_defaults(paths=[])
     for sub in (run_parser, build_parser):
         sub.add_argument("--jobs", type=int, default=JOBS, help=f"test modules run at once (default: {JOBS})")
@@ -1957,6 +2065,8 @@ def main() -> int:
         sub.add_argument("--ledger", help="ledger file (default: $BRIDGE_TEST_LEDGER, else next to $TMPDIR)")
     run_parser.add_argument("--full", action="store_true", help="the whole default tier")
     for sub in (run_parser, select_parser):
+        sub.add_argument("--core-only", action="store_true",
+                         help="only the core's tests/ modules, not those of extensions and plugins (their own runner runs them)")
         sub.add_argument("--diff", metavar="REV", help="compare with REV (REV..REV2: two commits) instead of HEAD")
         sub.add_argument("paths", nargs="*", help="changed paths instead of git (the whole file counts)")
     build_parser.add_argument("paths", nargs="*", help="test modules to refresh (default: all, when the map is stale)")

@@ -185,14 +185,7 @@ class DownNoticeTests(NoticeCase):
         self.assertIn("2 分钟启动不了机器人", text)
         self.assertIn("No such file or directory", text)
 
-    def test_switched_off_or_stopped_it_says_nothing(self):
-        manager = Manager(self.manager_root, base_delay=0, max_delay=0)
-        manager.notices.clock = lambda: self.now[0]
-        manifest = self.manifest(LARK_BRIDGE_DOWN_NOTICE="0")
-        with mock.patch.object(DownNotice, "check", side_effect=AssertionError("called")) as check:
-            manager.tell(manifest, None)
-        check.assert_not_called()
-        self.assertFalse((self.manager_root / down_notice.FOLDER).exists())
+    def test_stopped_on_purpose_says_nothing(self):
         # Stopped on purpose while the owner was told: no word of it coming back.
         notice, manifest = self.notices(), self.manifest()
         self.check(notice, manifest, {"status": "backoff", "failures": 3})
@@ -300,15 +293,6 @@ class ManagerNoticeTests(NoticeCase):
         self.assertIn(f"service {manifest['id'][:8]}: told the owner it is down (crash)", said)
         saved = read_json(self.manager_root / down_notice.FOLDER / (manifest["id"] + ".json"))
         self.assertEqual(saved["told"]["kind"], "crash")
-
-    def test_switched_off_the_manager_passes_as_before(self):
-        manifest = register(self.manager_root, self.state, [sys.executable, "-B", "-c", "import sys; sys.exit(3)"],
-                            workdir=self.root, profile="bot", environment=self.environment(LARK_BRIDGE_DOWN_NOTICE="0"))
-        said = self.passes(10)
-        self.assertEqual(self.sent(), [])
-        self.assertFalse((self.manager_root / down_notice.FOLDER).exists())
-        self.assertNotIn("owner", said)
-        self.assertGreaterEqual(read_json(self.manager_root / "status" / (manifest["id"] + ".json"))["failures"], 3)
 
     def test_a_notice_that_fails_never_stops_the_pass(self):
         manifest = register(self.manager_root, self.state, [sys.executable, "-B", "-c", "import time; time.sleep(60)"],

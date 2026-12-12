@@ -9,12 +9,7 @@ from support.cards import figures_line, panel_title, trace_panel
 from covey.core.trace import ToolTrace
 from covey.core.usage import ActiveGenerationClock, rate
 from covey.cards.streaming import usage_lines
-from covey.app.interaction import Interaction
-from support import require_extension
-
-require_extension()  # Imports the company extension below.
-from covey_internal.maso.progress import CAPABILITY, ProgressReporter
-from covey_internal.maso.bridge import MasoEvents, MasoProtocolError
+from covey.app.clicks.interaction import Interaction
 
 
 class TokenRateTests(unittest.TestCase):
@@ -81,37 +76,6 @@ class TokenRateTests(unittest.TestCase):
         self.assertEqual(len(queued), 1)
         self.assertEqual(saved(state, 'job')['generation_seconds'], 10)
         self.assertIn('30.0 token/s', figures_line(job.tool_trace.snapshot()))
-
-    def test_maso_native_usage_excludes_gap_and_deduplicates_messages(self):
-        now, events = [100], []
-        reporter = ProgressReporter('run', 'root', '.', lambda kind, **data: events.append((kind, data)),
-                                    clock=lambda: now[0])
-        ctx = NS(agent_id='root')
-        reporter.request(ctx)
-        now[0] = 110
-        reporter.usage(ctx, NS(id='a', role='assistant', usage={'completion_tokens': 200}))
-        now[0] = 900  # external tool/user waiting is outside the next request.
-        reporter.request(ctx)
-        reporter.usage(ctx, NS(id='a', role='assistant', usage={'completion_tokens': 200}))
-        now[0] = 920
-        reporter.usage(ctx, NS(id='b', role='assistant', usage={'completion_tokens': 400}))
-        reporter.usage(NS(agent_id='child'), NS(id='c', role='assistant', usage={'completion_tokens': 999}))
-        # The first request also says the model call started (S30: 正在启动 MASO… until then).
-        self.assertEqual([kind for kind, _ in events], ['model_request', 'token_usage', 'token_usage'])
-        self.assertEqual(events[-1][1]['generation_seconds'], 30)
-        self.assertEqual(events[-1][1]['output_tokens'], 600)
-        received = []
-        consumer = MasoEvents('run', 'root', NS(event=lambda *args: received.append(args)), capabilities=[CAPABILITY])
-        consumer.accept(json.dumps({'version': 1, 'run_id': 'run', 'type': 'session',
-                                    'session_id': 'root', 'capabilities': [CAPABILITY], 'progress_sequence': True}))
-        for kind, data in events:
-            envelope = {'version': 1, 'run_id': 'run', 'type': kind, **data}
-            consumer.accept(json.dumps(envelope))
-            consumer.accept(json.dumps(envelope))
-        self.assertEqual([args[0] for args in received], ['model_request', 'token_usage', 'token_usage'])
-        bad = {**envelope, 'sequence': 4, 'id': 'different-root'}
-        with self.assertRaises(MasoProtocolError):
-            consumer.accept(json.dumps(bad))
 
 
 if __name__ == '__main__':

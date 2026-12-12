@@ -1,23 +1,18 @@
 """T210 regression tests for C1, C2, and U5 (council visibility, clean handoff, turn_source, and active-council gates)."""
 from __future__ import annotations
 
-import json
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from covey.app import (
-    binding,
-    butler_topics,
-    detached,
-    launch_submit,
-    model_council as app_council,
-    project_loop,
-    web_collect,
-    web_ops,
-)
+from covey.app import binding, model_council as app_council
+from covey.app.butler import butler_topics
+from covey.app.launch import launch_submit
+from covey.app.project import project_loop
+from covey.app.turns import detached
+from covey.app.web import web_collect, web_ops
 from covey.core import model_council as core_council, projects, queued_inputs, turn_source
 from covey.core.state import read_json, write_json
 
@@ -624,7 +619,7 @@ class U5ActiveCouncilGatesTests(unittest.TestCase):
             self.assertIn("多模型讨论", reason)
 
             # 3) Ops.stop must stop the active council instead of raising ValueError
-            with mock.patch.object(ops, "topic", return_value=(app, {"harness_id": "codex", "chat_id": chat})):
+            with mock.patch.object(ops, "topic", return_value=(app, ctx)):
                 msg = ops.stop(state, chat, {"topic_key": topic, "op_id": "op-stop-1"}, {})
             self.assertIn("已停止 1 场多模型讨论", msg)
             self.assertFalse(core_council.topic_council_active(state, topic))
@@ -633,7 +628,7 @@ class U5ActiveCouncilGatesTests(unittest.TestCase):
             # 4) Ops.end must also stop an active council
             _make_active_council(state, topic, council_id="mc-u5-2", status="awaiting_owner", stage="awaiting_owner")
             self.assertTrue(core_council.topic_council_active(state, topic))
-            with mock.patch.object(ops, "topic", return_value=(app, {"harness_id": "codex", "chat_id": chat})):
+            with mock.patch.object(ops, "topic", return_value=(app, ctx)):
                 end_msg = ops.end(state, chat, {"topic_key": topic, "op_id": "op-end-1"}, {})
             self.assertIn("停了多模型讨论", end_msg)
             self.assertFalse(core_council.topic_council_active(state, topic))

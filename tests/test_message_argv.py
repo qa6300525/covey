@@ -5,8 +5,8 @@ argv's fingerprint, and task runners of an older release share those receipts, s
 argv fails closed as idempotency_conflict. Each list below is the argv as the Bridge builds it today, element
 by element: text and Markdown (send, reply in thread, chunks, audit masking, plain-text and smaller-piece
 fallbacks), answer cards sent first, card messages and CardKit creates (feishu/cardkit.py), the owner's first
-private message (app/bot_menu.py), file replies and thread forwards (``api POST``) and the login QR image
-(app/proxy_send.py). The SDK transport is off: every write goes to lark-cli, here a fake."""
+private message (app/panels/bot_menu.py), file replies and thread forwards (``api POST``) and the login QR image
+(app/proxy/proxy_send.py). The SDK transport is off: every write goes to lark-cli, here a fake."""
 from __future__ import annotations
 
 import contextlib
@@ -19,8 +19,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from support import requires_extension
-from covey.app.bot_menu import open_owner_chat
+from covey.app.panels.bot_menu import open_owner_chat
 from covey.feishu import transport
 from covey.feishu.delivery import send_message_with_fallback
 from covey.feishu.messenger import Messenger, Voice
@@ -85,8 +84,7 @@ def text_messages(cli):
 
 
 def messenger_text(cli):
-    with mock.patch.dict(os.environ, {"GOLDEN_ARGV_MESSAGE_FORMAT": "text"}):
-        Messenger(lambda _: None).send_message(P, "oc_1", "好", "cx-final-om_7", voice=VOICE)
+    Messenger(lambda _: None).send_message(P, "oc_1", "好", "cx-final-om_7", voice=VOICE)
     Messenger(lambda _: None).reply(SimpleNamespace(profile=P, reply_to_message_id="om_root"), "oc_1", "答",
                                     "cx-final-om_8", voice=VOICE)
 
@@ -134,22 +132,6 @@ def api_messages(cli):
                       params={"receive_id_type": "chat_id", "uuid": "fork-merge0-tok"})
 
 
-def login_qr(cli):
-    from covey_internal.proxy_login import ProxyLogin  # The company's sender (hook proxy_sender).
-    home = cli.tmp / "home"
-    folder = cli.tmp / "tmp"
-    for path in (home, folder):
-        path.mkdir()
-    (home / "qr.png").write_bytes(b"png")
-    login = ProxyLogin(SimpleNamespace(runtime=SimpleNamespace(log=lambda _: None), messenger=Messenger(lambda _: None)))
-    login.login_line(SimpleNamespace(profile=P), {"send_home": str(home)}, folder, "om_panel",
-                     json.dumps({"event": "qr_login", "qr_path": str(home / "qr.png")}))
-    # The copy's name has the time in it: the argv's last element is checked by its shape only.
-    name = cli.argvs[-1][-1]
-    assert name.startswith("login-") and name.endswith(".png"), name
-    cli.argvs[-1][-1] = "login-<ns>.png"
-
-
 # Scenario -> the argv of each lark-cli call it made, in order.
 GOLDEN = {
     "text_messages": [
@@ -172,7 +154,7 @@ GOLDEN = {
          "怪键", "--idempotency-key", "cx-reply-om_6--", "--format", "json"],
     ],
     "messenger_text": [
-        ["lark-cli", "--profile", "named", "im", "+messages-send", "--as", "bot", "--chat-id", "oc_1", "--text", "好",
+        ["lark-cli", "--profile", "named", "im", "+messages-send", "--as", "bot", "--chat-id", "oc_1", "--markdown", "好",
          "--idempotency-key", "cx-final-om_7", "--format", "json"],
         ["lark-cli", "--profile", "named", "im", "+messages-reply", "--as", "bot", "--message-id", "om_root",
          "--reply-in-thread", "--markdown", "答", "--idempotency-key", "cx-final-om_8", "--format", "json"],
@@ -264,10 +246,6 @@ GOLDEN = {
          '{"receive_id_type": "chat_id", "uuid": "fork-merge0-tok"}', "--as", "bot", "--data",
          '{"receive_id": "oc_2", "message_id_list": ["om_a", "om_b"]}', "--format", "json"],
     ],
-    "login_qr": [
-        ["lark-cli", "--profile", "named", "im", "+messages-reply", "--as", "bot", "--message-id", "om_panel",
-         "--image", "login-<ns>.png"],
-    ],
 }
 
 
@@ -300,13 +278,10 @@ class MessageArgvTests(unittest.TestCase):
     def test_file_replies_and_thread_forwards(self):
         self.check(api_messages)
 
-    @requires_extension()
-    def test_the_login_qr_image(self):
-        self.check(login_qr)
 
 
 SCENARIOS = (text_messages, messenger_text, answer_cards, fallbacks, card_messages, owner_first_message,
-             api_messages, login_qr)
+             api_messages)  # An extension's sends (the 代答 login's QR image) are its tests'.
 
 
 if __name__ == "__main__":

@@ -2,21 +2,24 @@ from __future__ import annotations
 
 import re
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from support import make_job
 from support.fake_lark import FakeCardKit
 from support.final_delivery import FinalDeliveryHarness, make_reply_job
 from support.git import commit_all, init_git_repo
 from covey.core.harness import RunResult
+from covey.core.jobs import find_job_record, record_bridge_job_state
 from covey.cards.ui import state_pill, state_word
 from covey.cards.review import render_stream_final, render_stream_progress_lines
-from covey.app.task_card import StreamingCard
+from covey.app.clicks.task_card import StreamingCard
 from covey.cards.streaming import STOP_ACTION_ELEMENT_ID, build_stream_card, task_details_panel, task_details_text
-from covey.app.worker import format_received_progress_event
+from covey.app.turns.worker import format_received_progress_event
 
 
 class ChatFinalDeliveryTest(unittest.TestCase):
@@ -27,6 +30,25 @@ class ChatFinalDeliveryTest(unittest.TestCase):
 
         self.assertIn("我开始读实际 diff", first)
         self.assertNotIn("距上次", first)
+
+    def test_turn_progress_does_not_upload_outgoing_images(self) -> None:
+        from unittest import mock
+        from covey.app.turns.worker import TurnProgress
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ctx = SimpleNamespace(history_path=root / "history.jsonl", profile=None, workdir=str(root))
+            job = SimpleNamespace(job_id=7, message_id="om_p", progress=None, progress_body_cleared=False,
+                                  body_clear_pending=False, cancel_event=threading.Event())
+            recorded: list[tuple] = []
+            progress = TurnProgress(job, ctx, record_job_state=lambda *args: recorded.append(args))
+            with (mock.patch("covey.feishu.outgoing_images.upload_image", side_effect=AssertionError("must not upload")),
+                  mock.patch("covey.app.turns.turn_delivery.prepare_outgoing_markdown_images",
+                             side_effect=AssertionError("must not rewrite"))):
+                progress("生成图解 ![曲线](/tmp/chart.png)")
+            self.assertEqual(len(recorded), 1)
+            self.assertEqual(recorded[0][3], "生成图解 ![曲线](/tmp/chart.png)")
+            self.assertIn("chart.png", (root / "job-progress.jsonl").read_text(encoding="utf-8"))
 
     def test_chat_final_card_omits_inline_progress_timeline(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -70,7 +92,9 @@ class ChatFinalDeliveryTest(unittest.TestCase):
         self.assertIn("07-06 01:12:39", text)
         self.assertIn("已折叠中间", text)
 
-    def test_stream_card_prints_updates_in_one_large_step(self) -> None:
+    def test_a_task_card_is_sent_out_of_streaming_mode(self) -> None:
+        # B8: every write to the card is a plain element update, so there is no streaming to turn off before a stop or at
+        # the run's end, and the chat list shows its summary from the start.
         runtime = StreamingCard(
             idempotency_prefix="unit",
             default_title="Unit",
@@ -88,9 +112,9 @@ class ChatFinalDeliveryTest(unittest.TestCase):
         )
         card = build_stream_card("处理中", "question", runtime)
 
-        config = card["config"]["streaming_config"]
-        self.assertEqual(config["print_frequency_ms"]["default"], 10)
-        self.assertEqual(config["print_step"]["default"], 10000)
+        self.assertIs(card["config"]["streaming_mode"], False)
+        self.assertNotIn("streaming_config", card["config"])
+        self.assertTrue(card["config"]["summary"]["content"])
 
     def test_stream_card_omits_process_panel_until_final(self) -> None:
         runtime = StreamingCard(
@@ -162,11 +186,10 @@ class ChatFinalDeliveryTest(unittest.TestCase):
         from covey.cards.recovery import result_actions
         from covey.cards.rewind import rewind_button
         from covey.cards.steer_receipts import receipt_card
-        from covey.cards.turn_export import export_panel
         from covey.cards.elements import text_button
 
         record = {"status": "held", "topic_id": "t", "token": "x", "job_id": 1, "text": "补一句", "waiting": []}
-        cards = {"download": export_panel("t", 1), "rewind": rewind_button("t", 1, "claude", 2),
+        cards = {"rewind": rewind_button("t", 1, "claude", 2),
                  "receipt": receipt_card(record), "held note": note_card(record),
                  "retry": result_actions("t", 1, "检查并继续", stop_kind="k")}
         for name, element in cards.items():
@@ -179,12 +202,7 @@ class ChatFinalDeliveryTest(unittest.TestCase):
         self.assertEqual((rows[-1]["flex_mode"], rows[-1]["horizontal_spacing"]), ("flow", "8px"))
         self.assertEqual((text_button("移除", {})["type"], text_button("移除", {})["size"]), ("text", "small"))
 
-    def test_the_title_bar_says_whether_a_redacting_harness_redacts(self) -> None:
-        # The owner, 2026-11-04 17:38: 这个卡片也看不出是否开启敏感过滤.
-        from covey.cards.elements import redaction_tags
-        self.assertEqual(redaction_tags(True), [("敏感词脱敏：开", "green")])
-        self.assertEqual(redaction_tags(False), [("敏感词脱敏：关", "neutral")])
-        self.assertEqual(redaction_tags(None), [])  # Another Harness, or a job from before.
+    def test_the_task_card_says_its_inputs_in_the_box_not_in_a_title_bar(self) -> None:
         runtime = StreamingCard(idempotency_prefix="unit", default_title="Unit", element_id="answer",
                                 progress_factory=lambda **kwargs: kwargs, log=lambda _message: None,
                                 safe_idempotency_key=lambda value: value, card_limit=10000, update_interval=0.0,
@@ -192,13 +210,14 @@ class ChatFinalDeliveryTest(unittest.TestCase):
                                 compact_text=lambda text, _limit: str(text), messenger=None,
                                 send_card=lambda *_args, **_kwargs: (None, False))
         job = make_job(job_id=7, model="opus", effort="max")
-        job.redaction = False
         card = build_stream_card("", "统计行数", runtime, job=job)
         # Since the 输入/输出 box (the "E" sample, 2026-11-08) its 输入 says it, not a tag the side panel cut; no title
         # bar since the title row (2026-11-22).
         self.assertNotIn("header", card)
         box = next(e for e in card["body"]["elements"] if e.get("element_id") == "task_io")
-        self.assertIn("脱敏关", box["columns"][0]["elements"][0]["columns"][1]["elements"][0]["content"].replace("\u2060", ""))
+        words = box["columns"][0]["elements"][0]["columns"][1]["elements"][0]["content"].replace("\u2060", "").replace("\xa0", " ")
+        self.assertIn("思考 max", words)
+        self.assertNotIn("脱敏", words)  # 敏感词脱敏 was taken out (T947).
 
     def test_the_task_card_has_the_dashboard_look_with_the_ids_it_always_had(self) -> None:
         # The A 仪表盘 sample the owner picked (2026-11-04).
@@ -241,7 +260,7 @@ class ChatFinalDeliveryTest(unittest.TestCase):
         # One line, its parts apart by a grey bar (the owner, 2026-11-09 13:48).
         self.assertFalse(shown.startswith("<font color='grey'>"), shown)
         self.assertNotIn("\n", shown)
-        self.assertEqual(re.sub(r"<[^>]*>", "", shown), "— ｜ — ｜ Opus 5 ｜ 思考 max ｜ 脱敏关 ｜ demo\u2011app")
+        self.assertEqual(re.sub(r"<[^>]*>", "", shown), "— ｜ — ｜ Opus 5 ｜ 思考 max ｜ demo\u2011app")
         self.assertEqual((texts[1]["element_id"], texts[1]["content"]), ("task_figures", "<font color='grey'>—</font>"))
         for panel in card["body"]["elements"][4:5]:  # White, in a thin grey border (the "E 白底细边框" pick).
             self.assertNotIn("background_color", panel)
@@ -270,14 +289,14 @@ class ChatFinalDeliveryTest(unittest.TestCase):
     def test_a_status_line_splits_into_the_status_beside_the_tiles_and_the_rest_under_them(self) -> None:
         # The "A 一行仪表" pick: the status with how long it ran or when it ended beside the tiles, the rest as wide
         # as the card (the owner, 2026-11-04 20:21: 执行中下面的文案感觉占的面积比较小，右侧留白比较多).
-        from covey.app.cards import STOPPING
+        from covey.app.clicks.cards import STOPPING
         from covey.cards.task_status import status_elements, status_rows
         self.assertEqual(status_rows("在做 · 已运行 6 分 19 秒 · 阶段：合入主干\n现在：模型思考或生成回复中"),
                          ("在做 · 已运行 6 分 19 秒", "阶段：合入主干\n现在：模型思考或生成回复中"))
         self.assertEqual(status_rows("有结果 · 20:01 结束"), ("有结果 · 20:01 结束", ""))
-        self.assertEqual(status_rows(STOPPING), ("正在停止…", "已收到停止请求，正在中断后台任务。"))
-        self.assertEqual(status_rows("在做 · 已运行 2 分 05 秒 · 模型请求重试第 3 次\n本次模型请求尚未成功。"),
-                         ("在做 · 已运行 2 分 05 秒", "模型请求重试第 3 次\n本次模型请求尚未成功。"))
+        self.assertEqual(status_rows(STOPPING), ("正在停…", "收到停止，正在停下后台的任务。"))
+        self.assertEqual(status_rows("在做 · 已运行 2 分 05 秒 · 模型请求重试第 3 次\n这次模型请求还没通。"),
+                         ("在做 · 已运行 2 分 05 秒", "模型请求重试第 3 次\n这次模型请求还没通。"))
         for whole in ("等待处理", "↪ 已回答 → #2806", f"## {state_word('result')}", ""):
             self.assertEqual(status_rows(whole), (whole, ""))
         top, more = status_elements("在做 · 已运行 5 秒 · 阶段：读代码\n现在：执行命令", True)
@@ -361,7 +380,7 @@ class ChatFinalDeliveryTest(unittest.TestCase):
             root = Path(tmp)
             harness = FinalDeliveryHarness(root, card_update_ok=True, overflow=False)
             job = make_reply_job("chat", root=root, with_progress=True)
-            job.cancel_event.set()  # Stopped before it started: the top said 正在停止… until now.
+            job.cancel_event.set()  # Stopped before it started: the top said 正在停… until now.
             harness.run(job)
             self.assertEqual(self.outcomes(harness), ["已停止"])
 
@@ -396,7 +415,7 @@ class ChatFinalDeliveryTest(unittest.TestCase):
         # S33: a task runner's first card write held the backend's start for 3 s. S34: 执行中 came a
         # write later (2 s), and the monitor that shows it started after the git snapshot (0.2-0.35 s).
         from unittest import mock
-        from covey.app import worker
+        from covey.app.turns import worker
         from covey.core.harness import HarnessCapabilities
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -415,7 +434,7 @@ class ChatFinalDeliveryTest(unittest.TestCase):
             with mock.patch.object(worker.TaskMonitor, "start", autospec=True,
                                    side_effect=lambda monitor: (order.append("monitor"), start(monitor))[1]), \
                  mock.patch.object(worker, "capture_job_diff_snapshot",
-                                   side_effect=lambda _workdir: order.append("snapshot")):
+                                   side_effect=lambda _workdir, **_repos: order.append("snapshot")):
                 harness.run(make_reply_job("chat", root=root, with_progress=True))
             self.assertEqual(order, ["monitor", "snapshot", "backend"])
             # The first status line write takes the queued text away (every turn has a trace).
@@ -531,6 +550,83 @@ class ChatFinalDeliveryTest(unittest.TestCase):
             self.assertIn("任务 #1 已停止", harness.card_updates[-1])
             self.assertNotIn("旧答案不应展示", harness.card_updates[-1])
 
+    def recorded(self, harness):
+        """``harness``'s job-state writes into real job records (core/statuses.py checks each transition)."""
+        def record(_ctx, job, status, status_message="", **fields):
+            record_bridge_job_state(state_dir=harness.ctx.state_dir, backend="unit", job=job, status=status,
+                                    status_message=status_message, **fields)
+        harness.app.record_job_state = record
+        return record
+
+    def stop(self, harness, job, record):
+        """The stop button (app/clicks/task_controls.py) while ``job`` runs: its record says cancel_requested."""
+        job.cancel_event.set()
+        job.cancel_requested_at = "2026-12-09T00:00:16+08:00"
+        record(harness.ctx, job, "cancel_requested", "用户点击卡片停止按钮")
+
+    def test_a_stop_during_the_diff_snapshot_starts_no_backend_and_writes_no_running_over_it(self) -> None:
+        # A stop clicked 6 s into a 10 s snapshot of four repositories still started the backend 5 s later, and three
+        # "running" writes after it were refused as cancel_requested->running.
+        from covey.app.turns import worker
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            harness = FinalDeliveryHarness(root, card_update_ok=True, overflow=False)
+            record = self.recorded(harness)
+
+            def generate_reply(*_args):
+                raise AssertionError("a stopped turn starts no backend")
+
+            harness.app.runs.generate_reply_for_worker = generate_reply
+            job = make_reply_job("chat", root=root, with_progress=True)
+            real = worker.capture_job_diff_snapshot
+
+            def snapshot(workdir, **kwargs):
+                self.stop(harness, job, record)  # While git runs over the repositories.
+                return real(workdir, **kwargs)
+
+            with mock.patch.object(worker, "capture_job_diff_snapshot", snapshot), \
+                 mock.patch("covey.app.turns.turn_delivery.finalize_job_diff") as diffed, \
+                 self.assertNoLogs("covey.core.statuses", level="WARNING"):
+                harness.run(job)
+            self.assertNotIn("backend_requested", job.timings)
+            self.assertEqual(diffed.call_count, 0)  # No backend ran: no git again for a diff that cannot be there.
+            self.assertEqual(find_job_record(harness.ctx.state_dir, "om_msg")["status"], "cancelled")
+            self.assertIn("任务 #1 已停止", harness.card_updates[-1])
+
+    def test_a_stop_while_the_backend_runs_writes_no_running_over_it(self) -> None:
+        # Its first output, its progress events and the delivery's 正在发送本轮结果 each wrote "running" after the stop.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            harness = FinalDeliveryHarness(root, card_update_ok=True, overflow=False)
+            record = self.recorded(harness)
+            job = make_reply_job("chat", root=root, with_progress=True)
+
+            def generate_reply(_ctx, job, _session_id, progress):
+                self.stop(harness, job, record)
+                progress("后端停下前的最后一条进展")
+                return RunResult("旧答案不应展示", "sess_new")
+
+            harness.app.runs.generate_reply_for_worker = generate_reply
+            with self.assertNoLogs("covey.core.statuses", level="WARNING"):
+                harness.run(job)
+            self.assertEqual(find_job_record(harness.ctx.state_dir, "om_msg")["status"], "cancelled")
+            self.assertIn("后端停下前的最后一条进展", (root / "job-progress.jsonl").read_text(encoding="utf-8"))
+
+    def test_only_a_stop_asked_for_keeps_cancel_requested_over_running(self) -> None:
+        # A SIGTERM or the Bridge's own stop (a hung model request, a loop) records no cancel_requested: a turn they end
+        # writes "running" as before (app/turns/worker.py leave_interrupted).
+        from covey.app.turns.worker import keep_stop
+        written = []
+        record = keep_stop(lambda _ctx, _job, status, *_args, **_fields: written.append(status))
+        job = make_job()
+        record(None, job, "running")
+        job.cancel_event.set()
+        record(None, job, "running")
+        job.cancel_requested_at = "2026-12-09T00:00:16+08:00"
+        record(None, job, "running", "正在发送本轮结果", final_text="任务 #1 已停止。")
+        record(None, job, "cancelled")
+        self.assertEqual(written, ["running", "running", "cancel_requested", "cancelled"])
+
     def test_chat_final_includes_workspace_diff_summary_without_diff_panels(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -591,7 +687,7 @@ class FailureTraceTest(unittest.TestCase):
 
     def test_a_failed_turn_logs_where_it_was_raised(self):
         from types import SimpleNamespace
-        from covey.app.worker import TRACE_CHARS, failure_trace
+        from covey.app.turns.worker import TRACE_CHARS, failure_trace
 
         def deep_down():
             raise RuntimeError("dictionary changed size during iteration")

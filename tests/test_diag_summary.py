@@ -1,4 +1,4 @@
-"""复制诊断 beside 看原因: the block a failed turn's owner copies to whoever helps him (app/diag_summary.py)."""
+"""复制诊断 beside 看原因: the block a failed turn's owner copies to whoever helps him (app/turns/diag_summary.py)."""
 from __future__ import annotations
 
 import json
@@ -10,9 +10,9 @@ from pathlib import Path
 from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from covey.app import diag_summary
+from covey.app.turns import diag_summary
 from covey.app.card_actions import ACTIONS, BOT_ONLY
-from covey.app.diag_summary import DiagSummary, NOT_OWNER, summary
+from covey.app.turns.diag_summary import DiagSummary, NOT_OWNER, summary
 from covey.cards.recovery import REPORT_KIND, REPORT_LABEL, result_actions
 from covey.core.jobs import job_path
 from covey.core.state import write_json

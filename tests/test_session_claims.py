@@ -13,14 +13,11 @@ from unittest import mock
 REPO = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(REPO), str(REPO / "tests")]
 
-import covey.app.sessions as sessions
+import covey.app.turns.sessions as sessions
 import covey.core.session_guard as guards
 from covey.core.session_state import capture_session_state
-from support import require_extension
-
-require_extension()  # Imports the company extension below.
-from covey_internal.maso.bridge import MASO_SPEC, MasoBackend
-from covey_internal.maso.sessions import MasoSessionStore
+from covey.backends.claude.bridge import CLAUDE_SPEC, ClaudeBackend
+from covey.backends.claude.sessions import ClaudeSessionStore
 from support import make_context
 from support.sessions import clear_session_id, write_session_id
 from support.world import harness_app
@@ -37,20 +34,20 @@ class SessionClaimsFinalizationTests(unittest.TestCase):
     def fixture(self, claims, old_sid=FIRST):
         temporary = tempfile.TemporaryDirectory(prefix="session-claims-fixture-")
         self.addCleanup(temporary.cleanup)
-        ctx = dataclasses.replace(make_context(Path(temporary.name), profile="synthetic-maso"),
+        ctx = dataclasses.replace(make_context(Path(temporary.name), profile="synthetic-claims"),
                                   topic_id="claims-topic", reply_to_message_id="om-claims")
         ctx.state_dir.mkdir(mode=0o700)
-        backend = MasoBackend()
+        backend = ClaudeBackend()  # The finalizer is the shared worker's, whichever Harness ran the turn.
         backend.run = mock.Mock(side_effect=AssertionError("finalizer test must not run a backend"))
-        app = harness_app(MASO_SPEC, backend, MasoSessionStore())
+        app = harness_app(CLAUDE_SPEC, backend, ClaudeSessionStore(Path(temporary.name) / "claude-projects"))
         app.runtime.log_sink = mock.Mock()
         if old_sid is not None:
             write_session_id(ctx.session_path, old_sid)
-        revision, actual_sid = capture_session_state(ctx.session_path, MASO_SPEC.session_pattern)
+        revision, actual_sid = capture_session_state(ctx.session_path, CLAUDE_SPEC.session_pattern)
         self.assertEqual(actual_sid, old_sid)
         job = SimpleNamespace(bridge_run_id=RUN, native_session_claims=set(claims))
         for sid in claims:
-            guards.claim_native_session(ctx, "maso", sid, RUN)
+            guards.claim_native_session(ctx, "claude", sid, RUN)
         return ctx, app, job, revision
 
     def test_multiple_claims_never_unlink_even_if_later_finish_fails_or_is_interrupted(self):
@@ -72,7 +69,7 @@ class SessionClaimsFinalizationTests(unittest.TestCase):
                     return original_finish(context, backend, sid, run_id, allow_resume)
 
                 def unlink(path, *args, **kwargs):
-                    if path in {guards._path(ctx, "maso", FIRST), guards._path(ctx, "maso", SECOND)}:
+                    if path in {guards._path(ctx, "claude", FIRST), guards._path(ctx, "claude", SECOND)}:
                         removed.append(path.name)
                     return original_unlink(path, *args, **kwargs)
 
@@ -89,15 +86,15 @@ class SessionClaimsFinalizationTests(unittest.TestCase):
                 self.assertTrue(all(allowed is False for _, allowed in calls))
                 self.assertEqual(removed, [], "even a transient first-claim unlink is unsafe")
                 for sid in (FIRST, SECOND):
-                    self.assertTrue(guards.session_is_blocked(ctx, "maso", sid))
-                    self.assertTrue(guards._path(ctx, "maso", sid).is_file())
-                self.assertNotEqual(capture_session_state(ctx.session_path, MASO_SPEC.session_pattern)[1], SECOND)
+                    self.assertTrue(guards.session_is_blocked(ctx, "claude", sid))
+                    self.assertTrue(guards._path(ctx, "claude", sid).is_file())
+                self.assertNotEqual(capture_session_state(ctx.session_path, CLAUDE_SPEC.session_pattern)[1], SECOND)
                 self.assertIsNone(app.sessions.capture_session(ctx)[1])
                 app.backend.run.assert_not_called()
 
     def test_shared_worker_does_not_treat_multiple_protected_roots_as_resume_permission(self):
         # These deliberately inconsistent callbacks test the shared safety branch,
-        # not a capability claimed for MASO or any real SDK.
+        # not a capability claimed for any real Harness or SDK.
         from covey.core.harness import RunResult
         from covey.core.jobs import BridgeReplyJob, find_job_record
         from covey.core.result import ExecutionOutcome, VerifiedRootReply
@@ -120,7 +117,7 @@ class SessionClaimsFinalizationTests(unittest.TestCase):
                     request.callbacks.session(SECOND)
                     if not verified:
                         return RunResult("Synthetic unverified completion", SECOND)
-                    reply = VerifiedRootReply("maso", request.inputs.run_id, SECOND,
+                    reply = VerifiedRootReply("claude", request.inputs.run_id, SECOND,
                         ("synthetic-user",), ("synthetic-message",), "Synthetic current-root public text")
                     request.callbacks.verified_reply(reply)
                     outcome = ExecutionOutcome("completed", identity_confirmed=True,
@@ -137,7 +134,7 @@ class SessionClaimsFinalizationTests(unittest.TestCase):
                 original_unlink = Path.unlink
 
                 def unlink(path, *args, **kwargs):
-                    if path in {guards._path(ctx, "maso", FIRST), guards._path(ctx, "maso", SECOND)}:
+                    if path in {guards._path(ctx, "claude", FIRST), guards._path(ctx, "claude", SECOND)}:
                         removed.append(path.name)
                     return original_unlink(path, *args, **kwargs)
 
@@ -149,7 +146,7 @@ class SessionClaimsFinalizationTests(unittest.TestCase):
                 self.assertEqual(removed, [])
                 self.assertIsNone(app.sessions.read_session_id(ctx.session_path))
                 for sid in (FIRST, SECOND):
-                    self.assertTrue(guards.session_is_blocked(ctx, "maso", sid))
+                    self.assertTrue(guards.session_is_blocked(ctx, "claude", sid))
                 if verified:
                     self.assertEqual(record["execution_status"], "failed")
                     self.assertIs(record["native_resume_allowed"], False)
@@ -165,13 +162,13 @@ class SessionClaimsFinalizationTests(unittest.TestCase):
                 ctx, app, job, revision = self.fixture((sid,), old_sid=old_sid)
                 current = None
                 if user_new is not None:
-                    clear_session_id(ctx.session_path, MASO_SPEC.session_pattern)
+                    clear_session_id(ctx.session_path, CLAUDE_SPEC.session_pattern)
                     write_session_id(ctx.session_path, user_new)
-                    current = capture_session_state(ctx.session_path, MASO_SPEC.session_pattern)
+                    current = capture_session_state(ctx.session_path, CLAUDE_SPEC.session_pattern)
                 self.assertIs(app.sessions.finalize_session_from_worker(ctx, job, old_sid, sid, revision, allow_resume=True), True)
-                self.assertFalse(guards.session_is_blocked(ctx, "maso", sid))
+                self.assertFalse(guards.session_is_blocked(ctx, "claude", sid))
                 app.sessions.record_session_from_worker(ctx, old_sid, sid, revision)
-                after = capture_session_state(ctx.session_path, MASO_SPEC.session_pattern)
+                after = capture_session_state(ctx.session_path, CLAUDE_SPEC.session_pattern)
                 if current is not None:
                     self.assertEqual(after, current, "an old result must not replace a /new revision")
                 else:
@@ -182,13 +179,13 @@ class SessionClaimsFinalizationTests(unittest.TestCase):
         for replacement in (FIRST, THIRD):
             with self.subTest(replacement=replacement):
                 ctx, app, job, revision = self.fixture((FIRST, SECOND))
-                clear_session_id(ctx.session_path, MASO_SPEC.session_pattern)
+                clear_session_id(ctx.session_path, CLAUDE_SPEC.session_pattern)
                 write_session_id(ctx.session_path, replacement)
-                before = capture_session_state(ctx.session_path, MASO_SPEC.session_pattern)
+                before = capture_session_state(ctx.session_path, CLAUDE_SPEC.session_pattern)
                 self.assertIs(app.sessions.finalize_session_from_worker(ctx, job, FIRST, SECOND, revision, allow_resume=True), False)
-                self.assertEqual(capture_session_state(ctx.session_path, MASO_SPEC.session_pattern), before)
+                self.assertEqual(capture_session_state(ctx.session_path, CLAUDE_SPEC.session_pattern), before)
                 for sid in (FIRST, SECOND):
-                    self.assertTrue(guards.session_is_blocked(ctx, "maso", sid))
+                    self.assertTrue(guards.session_is_blocked(ctx, "claude", sid))
                 app.backend.run.assert_not_called()
 
 

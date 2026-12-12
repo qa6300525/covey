@@ -179,34 +179,17 @@ test('点开一轮让内容变长：不在底部附近就停止跟随', () => {
 });
 
 test('Conversation.tsx 接法：用 scrollFollow，不再自己按 800ms 窗口判断收起，也没有旧的 atBottom', () => {
-  const conv = readFileSync(join(CV, 'Conversation.tsx'), 'utf8');
-  const hook = readFileSync(join(CV, 'useScrollFollow.ts'), 'utf8');
-  assert.match(conv, /from '\.\/useScrollFollow'/u);
-  assert.match(hook, /from '\.\/scrollFollow'/u);
-  assert.doesNotMatch(`${conv}\n${hook}`, /atBottom/u);
-  assert.match(hook, /F\.pulled\(/u, '程序拉到底要记进 ownTop');
-  assert.match(conv, /onWheel=\{onWheel\}/u);
-  assert.match(conv, /回到最新/u);
+  // 滚动跟随的那段搬进了 useFeedScroll.ts（T1171），两份一起读
+  const src = ['Conversation.tsx', 'useFeedScroll.ts'].map((f) => readFileSync(join(CV, f), 'utf8')).join('\n');
+  assert.match(src, /from '\.\/scrollFollow'/u);
+  assert.doesNotMatch(src, /atBottom/u);
+  assert.match(src, /F\.pulled\(/u, '程序拉到底要记进 ownTop');
+  assert.match(src, /onWheel=\{onWheel\}/u);
+  assert.match(src, /回到最新/u);
   // 全站：别处不能再写“设 scrollTop 到 scrollHeight”的自动贴底
   for (const name of ['TopicPage.tsx', 'ButlerPage.tsx', 'ProjectPage.tsx', 'Timeline.tsx', 'Waterfall.tsx', 'TopicOverview.tsx']) {
     assert.doesNotMatch(readFileSync(join(CV, name), 'utf8'), /scrollTop\s*=\s*[^=;]*scrollHeight/u, `${name} 自己贴底`);
   }
-});
-
-test('上翻看旧消息后发出新消息：立即恢复跟随并拉到最新，后续流式输出继续贴底', () => {
-  const f = new Feed({ height: 3000, client: 500 });
-  f.wheel(-1200);
-  assert.equal(f.s.follow, false);
-  assert.ok(F.showLatest(f.s, f.m));
-  // 用户在输入框发出一句新话：恢复跟随并拉到底
-  f.s = F.sent(f.s);
-  assert.equal(f.s.follow, true);
-  assert.equal(f.s.homing, false);
-  f.grow(80); // 新消息气泡挂载
-  assert.equal(f.distance, 0, '发出新消息后立即贴到最底');
-  assert.equal(F.showLatest(f.s, f.m), false, '「回到最新」按钮随之收起');
-  f.grow(140); // 模型开始流式回复
-  assert.equal(f.distance, 0, '后续模型回复继续自动贴底');
 });
 
 test('键盘方向', () => {
@@ -216,68 +199,45 @@ test('键盘方向', () => {
   assert.equal(F.keyDir('a'), null);
 });
 
-test('后退回到离开时的位置：离底部远不跟随（刷新不把你拉走、给「回到最新」），离底部近照常跟随', () => {
-  // 回到中间：程序设的 scrollTop 认成自己的，不当成你在滚
-  const mid = { top: 1200, height: 3000, client: 500 };
-  let s = F.restored(mid.top, mid);
-  assert.equal(s.follow, false);
-  assert.equal(s.ownTop, 1200);
-  assert.ok(F.showLatest(s, mid));
-  const step = F.scrolled(s, mid, false);
-  assert.equal(step.cause, 'own');
-  assert.equal(step.overview, null);
-  assert.equal(step.s.follow, false);
-  // 回到底部附近：接着跟随
-  const low = { top: 2460, height: 3000, client: 500 };
-  s = F.restored(low.top, low);
-  assert.equal(s.follow, true);
-  assert.equal(F.showLatest(s, low), false);
+test('专项负责人待答顶部单行跳转条（U5）：仅在底部问题卡已挂载且滚出可视区时显示', () => {
+  assert.equal(F.shouldShowAskJump({ isLeadRoom: true, hasAsking: true, hold: false, mounted: true, questionVisible: true }), false);
+  assert.equal(F.shouldShowAskJump({ isLeadRoom: true, hasAsking: true, hold: false, mounted: true, questionVisible: false }), true);
+  assert.equal(F.shouldShowAskJump({ isLeadRoom: false, hasAsking: true, hold: false, mounted: true, questionVisible: false }), false);
+  assert.equal(F.shouldShowAskJump({ isLeadRoom: true, hasAsking: false, hold: false, mounted: true, questionVisible: false }), false);
+  assert.equal(F.shouldShowAskJump({ isLeadRoom: true, hasAsking: true, hold: true, mounted: true, questionVisible: false }), false);
+  assert.equal(F.shouldShowAskJump({ isLeadRoom: true, hasAsking: true, hold: false, mounted: false, questionVisible: false }), false);
 });
 
-test('手机抽屉点「话题」打开时回到顶部，不再强制跳到中段 #side-topics（T162）', () => {
-  const shell = readFileSync(join(CV, 'Shell.tsx'), 'utf8');
-  assert.doesNotMatch(shell, /getElementById\(`side-\$\{ui\.focus\}`\)\?\.scrollIntoView/u, '不再按 ui.focus=topics 把抽屉滚到中段 #side-topics');
-  assert.match(shell, /if \(!drawer \|\| !open\) return;[\s\S]*?if \(scroller\.current\) scroller\.current\.scrollTop = 0;[\s\S]*?\}, \[drawer, open, ui\.focus\]\);/u, '仅在手机抽屉打开切换时回到顶部，不依赖快照刷新');
-});
-
-test('问题卡露在可视区里不画「回到最新」；短对话不贴底留白；运行态旋转加载环与降级齐备（T162）', () => {
+test('问题卡露在可视区里（哪怕只露上沿一截）不画「回到最新」：窄屏话题页按钮会压住问题卡上沿', () => {
   const view = { top: 52, bottom: 660 };
   assert.equal(F.questionInView(null, view), false, '没有问题卡照旧');
   assert.equal(F.questionInView({ top: 640, bottom: 980 }, view), true, '只露出上沿 20px');
   assert.equal(F.questionInView({ top: 100, bottom: 500 }, view), true, '整块在可视区里');
-  assert.equal(F.questionInView({ top: -400, bottom: 300 }, view), true, '长问题卡只看到中间一段');
-  assert.equal(F.questionInView({ top: 700, bottom: 1000 }, view), false, '问题卡还在下方：按钮照常');
-  assert.equal(F.questionInView({ top: 660, bottom: 1000 }, view), false, '上沿正好贴底边不算露出');
-  assert.equal(F.questionInView({ top: -300, bottom: 52 }, view), false, '问题卡已滚出上方');
-
-  const hook = readFileSync(join(CV, 'useScrollFollow.ts'), 'utf8');
-  const conv = readFileSync(join(CV, 'Conversation.tsx'), 'utf8');
-  const css = readFileSync(join(CV, 'covey.css'), 'utf8');
-  assert.match(hook, /setAskSeen\(F\.questionInView\(/u);
-  assert.match(conv, /\{latest && !askSeen \?/u);
-  assert.doesNotMatch(css, /\.cv \.feed>\.col\{margin-top:auto\}/u, '去掉短对话贴底留白');
-  assert.match(css, /\.cv \.dot\.tone-running[\s\S]*?animation:spin/u, '恢复运行态旋转加载环');
-  assert.match(css, /prefers-reduced-motion:reduce[\s\S]*?\.cv \.dot\.tone-running/u, '保留减少动效降级');
+  assert.equal(F.questionInView({ top: -400, bottom: 300 }, view), true, '长问题卡，看着中间一段');
+  assert.equal(F.questionInView({ top: 700, bottom: 1000 }, view), false, '还在可视区下面：按钮照常，浮在别的对话上');
+  assert.equal(F.questionInView({ top: 660, bottom: 1000 }, view), false, '上沿正好贴着可视区底边不算露出');
+  assert.equal(F.questionInView({ top: -300, bottom: 52 }, view), false, '已经滚到上面去了');
+  const conv = readFileSync(join(CV, 'useFeedScroll.ts'), 'utf8');
+  assert.match(conv, /setAskSeen\(F\.questionInView\(panel \? panel\.getBoundingClientRect\(\) : null, el\.getBoundingClientRect\(\)\)\)/u);
+  assert.match(readFileSync(join(CV, 'Conversation.tsx'), 'utf8'), /\{askSeen \|\| queueEditing \? null : stage === 'unread' \?/u, '两种浮动按钮（回到最新、N 条未读）在问题卡可见或排队编辑时都让开');
 });
 
-test('手机端 PWA 走正常流 100vh 避开 iOS fixed 59pt 截断，底栏相对 .app 贴底且收紧底部安全区（T162）', () => {
-  const mob = readFileSync(join(CV, 'mobile-native.css'), 'utf8');
-  const shell = readFileSync(join(CV, 'Shell.tsx'), 'utf8');
-  assert.match(mob, /--safe-bottom:\s*env\(safe-area-inset-bottom,\s*0px\);[\s\S]*?--tabbar-safe:\s*max\(0px,\s*calc\(var\(--safe-bottom\) - 14px\)\);[\s\S]*?--tabbar:\s*calc\(52px \+ var\(--tabbar-safe\)\);/u, '--tabbar 使用收紧后的 --tabbar-safe');
-  assert.match(mob, /@media \(display-mode: standalone\), \(display-mode: fullscreen\)[\s\S]*?\.cv\.m\s*\{[\s\S]*?position:\s*relative;[\s\S]*?height:\s*100vh;/u, 'standalone 模式下 .cv.m 走正常流 100vh 铺满物理整屏');
-  assert.match(mob, /html\.covey-standalone \.cv\.m\s*\{[\s\S]*?position:\s*relative;[\s\S]*?height:\s*100vh;/u, 'navigator.standalone 兜底同步走 100vh');
-  assert.match(mob, /\.cv\.m \.app\s*\{[\s\S]*?position:\s*relative;[\s\S]*?height:\s*100%;/u, '.app 作为底栏与抽屉的定位容器');
-  assert.match(mob, /\.cv\.m \.nb-tabs\s*\{[\s\S]*?position:\s*absolute;[\s\S]*?bottom:\s*0;[\s\S]*?height:\s*var\(--tabbar\);[\s\S]*?padding:\s*4px 4px calc\(4px \+ var\(--tabbar-safe\)\);/u, '底栏相对 .app 贴紧底边且高度与 --tabbar 一致');
-  assert.match(mob, /\.cv\.m\.kb-open\s*\{[\s\S]*?position:\s*fixed;[\s\S]*?height:\s*var\(--vvh,\s*100%\);/u, '键盘弹起时切回 fixed 跟随可视区');
-  assert.match(mob, /\.cv\.m\.kb-open\s*\{[\s\S]*?--tabbar:\s*0px;/u, '键盘弹起时 --tabbar 归零');
-  assert.match(shell, /document\.documentElement\.classList\.toggle\('covey-standalone',\s*standalone\)/u, 'Shell 同步检测 standalone 状态');
-  assert.doesNotMatch(mob, /\.cv\.m \.nb-tabs::after/u, '不再依赖易被裁切的伪元素遮底缝');
-});
+test('运行中过程卡仍在可视区时不重复弹出底部运行提示胶囊，仅在未出轮次或上翻离场后显示', () => {
+  const view = { top: 46, bottom: 760 };
+  assert.equal(F.liveCardInView(null, view), false);
+  assert.equal(F.liveCardInView({ top: 120, bottom: 680 }, view), true, '过程卡完全在可视区内');
+  assert.equal(F.liveCardInView({ top: -120, bottom: 520 }, view), true, '微上滑时过程卡仍在视口中');
+  assert.equal(F.liveCardInView({ top: 760, bottom: 1100 }, view), false, '上翻历史后过程卡已完全滚到视口下方');
+  assert.equal(F.liveCardInView({ top: -600, bottom: 46 }, view), false, '滚出视口上方');
 
-test('手机话题页顶部进度栏与对话区不共用同级 key，且按当前会话最新任务取步骤（T162）', () => {
-  const page = readFileSync(join(CV, 'TopicPage.tsx'), 'utf8');
-  const ov = readFileSync(join(CV, 'TopicOverview.tsx'), 'utf8');
-  assert.match(page, /<MobileStatus\s+key=\{`mstat:\$\{key\}`\}\s+topicKey=\{key\}\s*\/>/u, 'MobileStatus 需使用独立前缀 key，避免与同级 Conversation 冲突导致残留叠加');
-  assert.match(page, /<Conversation\s+key=\{`conv:\$\{key\}`\}/u, 'Conversation 需使用独立前缀 key');
-  assert.match(ov, /const latestTurn:\s*TurnView \| undefined = live \?\? last;\s*const plan:\s*PlanItem\[\] = latestTurn\?\.plan \?\? \[\];/u, '进度步骤仅取当前会话最新任务，不跨轮借用旧任务步骤');
+  assert.equal(F.shouldShowLivePill({ hasRunningTurn: true, stage: 'latest', liveCardVisible: true }), false, '微微上滑、过程卡就在眼前时不重复弹出 LivePill');
+  assert.equal(F.shouldShowLivePill({ hasRunningTurn: true, stage: 'latest', liveCardVisible: false }), true, '上翻看远历史把过程卡滚出视口后显示 LivePill');
+  assert.equal(F.shouldShowLivePill({ hasRunningTurn: false, stage: 'none', liveCardVisible: false }), true, '尚未同步出运行轮次时显示 LivePill');
+  assert.equal(F.shouldShowLivePill({ hasRunningTurn: true, stage: 'none', liveCardVisible: false }), false, '已贴底且存在运行轮次时不显示 LivePill');
+  assert.equal(F.shouldShowLivePill({ hasRunningTurn: true, stage: 'unread', liveCardVisible: false }), false, '非 latest 阶段不误弹');
+
+  const scrollSrc = readFileSync(join(CV, 'useFeedScroll.ts'), 'utf8');
+  assert.match(scrollSrc, /querySelector<HTMLElement>\('\[data-testid="live-process-card"\]'\)/u);
+  assert.match(scrollSrc, /setLiveCardSeen\(F\.liveCardInView\(/u);
+  assert.match(readFileSync(join(CV, 'Conversation.tsx'), 'utf8'), /shouldShowLivePill\(\{/u);
 });

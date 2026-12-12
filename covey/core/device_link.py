@@ -113,7 +113,7 @@ _TRANSPORTS_LOCK = threading.Lock()
 
 def transport_for(config, alias, state_dir):
     """The one ssh transport of this hub (``state_dir``) to ``alias``, made on first use: the turns' links and the
-    ``devices`` thread (app/devices.py) share its master connection."""
+    ``devices`` thread (app/nodes/devices.py) share its master connection."""
     with _TRANSPORTS_LOCK:
         transport = _TRANSPORTS.get((str(state_dir), alias))
         if transport is None:
