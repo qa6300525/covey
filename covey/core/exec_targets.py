@@ -37,6 +37,7 @@ class ExecTarget:
     remote_root: str = ""
     direct_relay: str = "auto"
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS
+    config_error: str = ""
 
 
 def enabled(environ=None) -> bool:
@@ -56,7 +57,7 @@ def config_path(environ=None) -> Path | None:
     return Path(raw).expanduser().resolve(strict=False)
 
 
-def _resolve_relay(entry: dict, cfg_dir: Path) -> tuple[str, Path] | None:
+def _resolve_relay(entry: dict, cfg_dir: Path, label: str) -> tuple[str, Path, str]:
     relay_url = str(entry.get("relay_url") or "").strip().rstrip("/")
     raw_key = str(entry.get("key_file") or "").strip()
     raw_cfg = str(entry.get("relay_config") or "").strip()
@@ -66,28 +67,39 @@ def _resolve_relay(entry: dict, cfg_dir: Path) -> tuple[str, Path] | None:
             cfg_file = cfg_dir / cfg_file
         try:
             data = json.loads(cfg_file.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
-            return None
-        if isinstance(data, dict):
-            if not relay_url:
-                relay_url = str(data.get("base_url") or "").strip().rstrip("/")
-            if not raw_key:
-                kf = str(data.get("key_file") or "").strip()
-                if kf:
-                    kf_path = Path(kf).expanduser()
-                    if not kf_path.is_absolute():
-                        kf_path = cfg_file.parent / kf_path
-                    raw_key = str(kf_path)
+        except (OSError, ValueError) as exc:
+            return "", Path(), (
+                f"远端执行目标 {label} 的中转配置无法读取（{cfg_file}: {type(exc).__name__}），"
+                "这一轮没有开始；不会回退到本机执行，请检查 exec_targets.json 后重试。"
+            )
+        if not isinstance(data, dict):
+            return "", Path(), (
+                f"远端执行目标 {label} 的中转配置格式无效（{cfg_file} 不是 JSON 对象），"
+                "这一轮没有开始；不会回退到本机执行，请检查 exec_targets.json 后重试。"
+            )
+        if not relay_url:
+            relay_url = str(data.get("base_url") or "").strip().rstrip("/")
+        if not raw_key:
+            kf = str(data.get("key_file") or "").strip()
+            if kf:
+                kf_path = Path(kf).expanduser()
+                if not kf_path.is_absolute():
+                    kf_path = cfg_file.parent / kf_path
+                raw_key = str(kf_path)
     if not relay_url or not raw_key:
-        return None
+        missing = "relay_url/base_url" if not relay_url else "key_file"
+        return "", Path(), (
+            f"远端执行目标 {label} 缺少有效的 {missing} 配置，"
+            "这一轮没有开始；不会回退到本机执行，请检查 exec_targets.json 后重试。"
+        )
     key_path = Path(raw_key).expanduser()
     if not key_path.is_absolute():
         key_path = cfg_dir / key_path
-    return relay_url, key_path.resolve(strict=False)
+    return relay_url, key_path.resolve(strict=False), ""
 
 
 def load(environ=None) -> dict[str, ExecTarget]:
-    """Load configured remote targets keyed by target name; empty when off or missing."""
+    """Load configured remote targets keyed by target name; invalid declared workdirs keep ``config_error``."""
     path = config_path(environ)
     if path is None or not path.is_file():
         return {}
@@ -103,25 +115,28 @@ def load(environ=None) -> dict[str, ExecTarget]:
     for name, entry in mapping.items():
         if not isinstance(name, str) or not name.strip() or not isinstance(entry, dict):
             continue
+        clean_name = name.strip()
         raw_workdir = str(entry.get("workdir") or "").strip()
         if not raw_workdir:
             continue
-        relay = _resolve_relay(entry, path.parent)
-        if relay is None:
-            continue
-        relay_url, key_file = relay
-        node = str(entry.get("node") or name).strip()
-        if not node:
-            continue
+        workdir = Path(raw_workdir).expanduser().resolve(strict=False)
+        node = str(entry.get("node") or clean_name).strip()
         remote_root = str(entry.get("remote_root") or "").strip()
         direct = str(entry.get("direct_relay") or "auto").strip().lower() or "auto"
         try:
             timeout_s = max(60, int(entry.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)))
         except (TypeError, ValueError):
             timeout_s = DEFAULT_TIMEOUT_SECONDS
-        workdir = Path(raw_workdir).expanduser().resolve(strict=False)
-        found[name.strip()] = ExecTarget(
-            name=name.strip(),
+        if not node:
+            found[clean_name] = ExecTarget(
+                name=clean_name, workdir=workdir, node="", relay_url="", key_file=Path(),
+                remote_root=remote_root, direct_relay=direct, timeout_seconds=timeout_s,
+                config_error=f"远端执行目标 {clean_name} 缺少有效的 node 名称，这一轮没有开始；不会回退到本机执行。",
+            )
+            continue
+        relay_url, key_file, err = _resolve_relay(entry, path.parent, node)
+        found[clean_name] = ExecTarget(
+            name=clean_name,
             workdir=workdir,
             node=node,
             relay_url=relay_url,
@@ -129,6 +144,7 @@ def load(environ=None) -> dict[str, ExecTarget]:
             remote_root=remote_root,
             direct_relay=direct,
             timeout_seconds=timeout_s,
+            config_error=err,
         )
     return found
 
@@ -180,6 +196,8 @@ def probe_online(target: ExecTarget, *, timeout: float = PROBE_SECONDS) -> tuple
     import urllib.error
     import urllib.request
 
+    if target.config_error:
+        return False, target.config_error
     try:
         key = target.key_file.read_text(encoding="utf-8-sig").strip()
     except OSError as exc:

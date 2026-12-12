@@ -905,6 +905,8 @@ class AntigravityBackend(BackendRuntime):
             return None
         target = remote_target(ctx)
         if target is not None:
+            if target.config_error:
+                return ("workdir_missing", target.config_error, 0.0)
             ok, reason = exec_targets.probe_online(target)
             if not ok:
                 return ("workdir_missing", reason, 0.0)
@@ -1038,6 +1040,9 @@ class AntigravityBackend(BackendRuntime):
         target = remote_target(ctx)
         if target is not None:
             root_note = f"（根目录 {target.remote_root}）" if target.remote_root else ""
+            if remote_read_only(ctx):
+                return (f"Antigravity 远端只读模式：模型运行在本机，仅允许通过 win_exec MCP 只读访问节点 {target.node}{root_note}；"
+                        "远端写入/命令与本机写/命令工具均已被移除并硬拦截")
             return (f"Antigravity 远端执行模式：模型运行在本机，所有远端代码读写与命令通过 win_exec MCP 发往节点 {target.node}{root_note}；"
                     "本机工作区为空占位目录，本机命令与非白名单文件读写已被守卫硬拦截")
         return ("Antigravity 权限模式：always-proceed（--dangerously-skip-permissions）" if ctx.skip_permissions
@@ -1080,6 +1085,19 @@ REMOTE_RULES_TEMPLATE = """# 远端执行模式（大脑在本机 · 执行环�
   - `win_write` / `win_edit` / `win_exec`：修改远端文件或在远端执行命令（直接作用于远端机器，网络出错返回 `[uncertain]` 时禁止盲重试，须先只读核查远端状态）；
   - `win_pull_file`：把远端图片或日志拉回本机临时目录后再用 `read_file` 查看。
 """
+
+
+REMOTE_RULES_READ_ONLY_TEMPLATE = """# 远端只读执行模式（大脑在本机 · 只读访问 {node}）
+
+当前话题运行在 **远端只读模式（READ / LEAD）**：
+- 推理运行在本机，**远端节点 `{node}`**{root_hint} 仅开放只读 MCP 工具（`win_info` / `win_list` / `win_read` / `win_grep` / `win_pull_file`）。
+- **严禁**任何远端或本机写入、编辑或命令执行（`win_write`、`win_edit`、`win_exec` 与本机写/命令工具均已被移除并硬拦截）。
+"""
+
+
+def remote_read_only(ctx) -> bool:
+    """Whether a remote-execution turn is restricted to read-only tools (e.g. READ or LEAD)."""
+    return ctx.options.get(TOOL_LIMIT) in HELD
 
 
 def remote_target(ctx):
@@ -1169,13 +1187,17 @@ class Homes:
 
     def remote_env(self, env, target):
         """PrivateHome for a remote-execution workspace: isolated win_exec MCP + fail-closed PreToolUse guard."""
+        if target.config_error:
+            raise RuntimeError(target.config_error)
+        read_only = remote_read_only(self.ctx)
         key = str(getattr(self.ctx, "topic_id", "") or "")
         real_home = Path(env.get("HOME") or Path.home())
         name_home = Path.home()
         state_dir = Path(self.ctx.state_dir)
         pull_dir = state_dir / "tmp" / "remote-pull" / (key or "turn")
         root_hint = f"（允许根目录 `{target.remote_root}`）" if target.remote_root else ""
-        remote_rules = REMOTE_RULES_TEMPLATE.format(node=target.node, root_hint=root_hint)
+        template = REMOTE_RULES_READ_ONLY_TEMPLATE if read_only else REMOTE_RULES_TEMPLATE
+        remote_rules = template.format(node=target.node, root_hint=root_hint)
         full_rules = (self.rules.rstrip("\n") + "\n\n" + remote_rules) if self.rules else remote_rules
         base_servers = dict(((self.ctx.options.get("mcp_config") or {}).get("mcpServers")) or {})
         allow_servers = ["win_exec", *sorted(base_servers.keys())]
@@ -1195,16 +1217,19 @@ class Homes:
                 allow_read_files.append(str(topic_dir / CONTEXT_FILE))
             if self.checkpoint_path:
                 allow_read_files.append(self.checkpoint_path)
-                allow_write_files.append(self.checkpoint_path)
+                if not read_only:
+                    allow_write_files.append(self.checkpoint_path)
             exec_cfg = {
                 "relay_url": target.relay_url,
                 "key_file": str(target.key_file),
                 "node": target.node,
                 "pull_dir": str(pull_dir),
                 "direct_relay": target.direct_relay,
+                "read_only": read_only,
             }
             guard_cfg = {
                 "node": target.node,
+                "read_only": read_only,
                 "allow_mcp_servers": allow_servers,
                 "allow_read_dirs": allow_read_dirs,
                 "allow_read_files": allow_read_files,
@@ -1221,7 +1246,6 @@ class Homes:
                 "command": sys.executable,
                 "args": ["-I", "-B", str(REMOTE_MCP_BRIDGE.resolve()), str(cfg_dir / "remote-exec.json")],
                 "env": {},
-                "timeoutSeconds": target.timeout_seconds,
             }
             return {"mcpServers": servers}
 
@@ -1244,6 +1268,7 @@ class Homes:
             self.ctx.state_dir, real_home, make_config, env, key=key, rules=full_rules,
             name_home=name_home, conversation=self.conversation,
             hooks=make_hooks, isolated_mcp=True, extra_files=make_extra_files,
+            server_timeouts={"win_exec": target.timeout_seconds},
         )
         try:
             path = home.__enter__()

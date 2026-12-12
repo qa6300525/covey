@@ -416,7 +416,7 @@ def _urllib_json(
                 if not idempotent:
                     raise UncertainWriteError(f"Relay HTTP {exc.code}（状态不明，已禁止自动重试）: {detail}") from None
             raise RuntimeError(f"Relay HTTP {exc.code}: {detail}") from None
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             last_err = exc
             if idempotent and attempt < effective_retries:
                 time.sleep(0.5 * (attempt + 1))
@@ -457,16 +457,23 @@ class RelayBridge:
             raise UncertainWriteError(
                 f"[uncertain] 写操作 {tool} 提交结果不明，已禁止自动重试（{exc}）；请先只读核查远端状态再决定是否重做。"
             ) from None
-        call_id = str(enq.get("call_id") or "")
+        call_id = str(enq.get("call_id") or "").strip() if isinstance(enq, dict) else ""
         if not call_id:
+            if not read_only:
+                raise UncertainWriteError(
+                    f"[uncertain] 写操作 {tool} 已提交但中转未返回调用编号（call_id），结果未知且已禁止自动重试；"
+                    "请先只读核查远端状态再决定是否重做。"
+                )
             raise RuntimeError(f"中转未返回 call_id: {enq}")
 
         deadline = time.monotonic() + total_timeout
         while True:
             rem = deadline - time.monotonic()
             if rem <= 0:
+                cancel_ok = False
+                cancel_err = ""
                 try:
-                    self.pool.request_json(
+                    cancel_res = self.pool.request_json(
                         "POST",
                         f"{self.base_url}/sync/exec/cancel",
                         self.key,
@@ -475,18 +482,36 @@ class RelayBridge:
                         retries=1,
                         idempotent=True,
                     )
-                except Exception:
-                    pass
-                raise TimeoutError(f"等待远端节点 {self.node} 执行 {tool} 超时（{int(total_timeout)}s）；请确认远端 win_agent.py 在线。")
+                    cancel_ok = bool(cancel_res.get("ok", True)) if isinstance(cancel_res, dict) else False
+                except Exception as exc:
+                    cancel_err = str(exc)
+                if not read_only:
+                    cancel_note = (f"且取消请求失败（{cancel_err}）" if cancel_err
+                                   else ("且取消未确认" if not cancel_ok else "（已发送取消，但执行前是否已生效不可确认）"))
+                    raise UncertainWriteError(
+                        f"[uncertain] 写操作 {tool}（call_id={call_id}）等待超时（{int(total_timeout)}s）{cancel_note}，"
+                        "结果未知且已禁止自动重试；请先只读核查远端状态再决定是否重做。"
+                    )
+                raise TimeoutError(
+                    f"等待远端节点 {self.node} 执行 {tool}（call_id={call_id}）超时（{int(total_timeout)}s）；请确认远端 win_agent.py 在线。"
+                )
             wait_ms = int(min(25.0, rem) * 1000)
-            res = self.pool.request_json(
-                "GET",
-                f"{self.base_url}/sync/exec/result?call_id={urllib.parse.quote(call_id)}&wait_ms={wait_ms}",
-                self.key,
-                timeout=(wait_ms / 1000.0) + 15.0,
-                retries=2,
-                idempotent=True,
-            )
+            try:
+                res = self.pool.request_json(
+                    "GET",
+                    f"{self.base_url}/sync/exec/result?call_id={urllib.parse.quote(call_id)}&wait_ms={wait_ms}",
+                    self.key,
+                    timeout=(wait_ms / 1000.0) + 15.0,
+                    retries=2,
+                    idempotent=True,
+                )
+            except Exception as exc:
+                if not read_only:
+                    raise UncertainWriteError(
+                        f"[uncertain] 写操作 {tool}（call_id={call_id}）已提交但查询执行结果失败（{exc}），"
+                        "结果未知且未重新提交；请先只读核查远端状态再决定是否重做。"
+                    ) from None
+                raise
             status = str(res.get("status") or "")
             if status == "done":
                 return res.get("result") if isinstance(res.get("result"), dict) else {"value": res.get("result")}
@@ -527,8 +552,14 @@ class RelayBridge:
 
 
 class McpServer:
-    def __init__(self, bridge: RelayBridge) -> None:
+    def __init__(self, bridge: RelayBridge, *, read_only: bool = False) -> None:
         self.bridge = bridge
+        self.read_only = bool(read_only)
+
+    def listed_tools(self) -> list[dict[str, Any]]:
+        if self.read_only:
+            return [t for t in TOOLS if t["name"] in READ_ONLY_TOOLS]
+        return list(TOOLS)
 
     def call_tool(self, params: dict[str, Any]) -> dict[str, Any]:
         name = str(params.get("name") or "")
@@ -536,11 +567,15 @@ class McpServer:
         args = {} if args is None else args
         if name not in TOOL_NAMES:
             return {"content": [{"type": "text", "text": f"未知工具：{name}"}], "isError": True}
+        if self.read_only and not is_read_only_tool(name):
+            return {"content": [{"type": "text", "text": f"当前处于只读模式，禁止调用远端写入/命令工具：{name}"}], "isError": True}
         if not isinstance(args, dict):
             return {"content": [{"type": "text", "text": "arguments 必须是对象"}], "isError": True}
         try:
             data = self.bridge.pull_file_to_mac(args) if name == "win_pull_file" else self.bridge.invoke_remote(name, args)
             return {"content": [{"type": "text", "text": json.dumps(data, ensure_ascii=False, indent=2)}], "isError": False}
+        except UncertainWriteError as exc:
+            return {"content": [{"type": "text", "text": str(exc)}], "isError": True}
         except Exception as exc:
             return {"content": [{"type": "text", "text": f"调用失败：{exc}"}], "isError": True}
 
@@ -563,7 +598,7 @@ class McpServer:
         if method == "ping":
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}}
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": self.listed_tools()}}
         if method == "tools/call":
             if not isinstance(params.get("name"), str):
                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": INVALID_PARAMS, "message": "missing tool name"}}
@@ -623,9 +658,10 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write("Incomplete remote_mcp_bridge config\n")
         return 2
     key = Path(key_file).expanduser().read_text(encoding="utf-8-sig").strip()
+    read_only = bool(cfg.get("read_only", False))
     bridge = RelayBridge(relay_url, key, node, pull_dir, direct_mode=direct_mode)
     try:
-        serve_stdio(McpServer(bridge))
+        serve_stdio(McpServer(bridge, read_only=read_only))
     finally:
         bridge.close()
     return 0

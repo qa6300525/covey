@@ -60,17 +60,20 @@ RULES_BYTES = 23000  # Of one rules file: agy 1.5.18 cuts one at 24000 bytes, by
 EAGER_ENV = "COVEY_AGY_EAGER_BYTES"
 
 
-def agy_servers(config, env=None) -> dict:
+def agy_servers(config, env=None, *, timeouts: dict[str, int] | None = None) -> dict:
     """``config`` (an --mcp-config: {"mcpServers": {name: {command, args, env}}}) as agy's mcp_config.json entries.
-    Bridge tools are left lazy (no ``tools.<name>.eager``) so agy never drops large schemas under its eager budget."""
+    Bridge tools are left lazy (no ``tools.<name>.eager``) so agy never drops large schemas under its eager budget.
+    Custom timeouts apply only to servers explicitly named in ``timeouts``; ordinary MCP servers always use TOOL_SECONDS."""
     servers = {}
     for name, server in ((config or {}).get("mcpServers") or {}).items():
-        timeout_s = server.get("timeoutSeconds")
+        override = (timeouts or {}).get(name)
+        timeout_s = (int(override) if not isinstance(override, bool) and isinstance(override, (int, float))
+                     and override > 0 else TOOL_SECONDS)
         servers[name] = {
             "command": server["command"],
             "args": list(server.get("args") or ()),
             "env": dict(server.get("env") or {}),
-            "timeoutSeconds": int(timeout_s) if isinstance(timeout_s, (int, float)) and timeout_s > 0 else TOOL_SECONDS,
+            "timeoutSeconds": timeout_s,
         }
     return servers
 
@@ -184,7 +187,7 @@ class PrivateHome:
     the topic's store when it is not there yet (``adopt``)."""
 
     def __init__(self, state_dir, home, config, env, key="", rules="", budget=None, *, name_home=None,
-                 conversation="", hooks=None, isolated_mcp: bool = False, extra_files=None):
+                 conversation="", hooks=None, isolated_mcp: bool = False, extra_files=None, server_timeouts=None):
         self.state_dir, self.home, self.config, self.env = Path(state_dir), Path(home), config, env
         self.name_home = Path(name_home) if name_home else self.home
         self.key = str(key or "")
@@ -194,6 +197,7 @@ class PrivateHome:
         self.hooks = hooks
         self.isolated_mcp = bool(isolated_mcp)
         self.extra_files = extra_files
+        self.server_timeouts = dict(server_timeouts) if isinstance(server_timeouts, dict) else None
         self.path = None
         self.lock = None  # The descriptor that holds the topic's name while the turn runs.
         self.stored = None
@@ -260,7 +264,7 @@ class PrivateHome:
                 resolved_config = self.config(self.path, cfg_dir) if callable(self.config) else self.config
                 if resolved_config or self.isolated_mcp:
                     own = {} if self.isolated_mcp else self.owner_servers(real / CONFIG / MCP_FILE)
-                    data = {"mcpServers": {**own, **agy_servers(resolved_config, self.env)}}
+                    data = {"mcpServers": {**own, **agy_servers(resolved_config, self.env, timeouts=self.server_timeouts)}}
                     create(cfg_dir / MCP_FILE, json.dumps(data, ensure_ascii=False, indent=2))
                 if self.hooks:
                     resolved_hooks = self.hooks(self.path, cfg_dir) if callable(self.hooks) else self.hooks
