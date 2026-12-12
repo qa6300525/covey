@@ -319,7 +319,7 @@ def settle(log, state, record, now=None) -> None:
             if through and data.get("hit"):
                 # 条件回看: what its check found may be news to the owner's turn; its words say when he was through.
                 return {**data, "owner_at": ended_at(record)}
-            if through and float(data.get("due_at") or 0) <= now:
+            if through and float(data.get("due_at") or 0) <= now and not data.get("triggered_at"):
                 said.append(f"revisit dropped topic={topic[-8:]}: the owner moved on past its time")
                 return None  # Its time passed and the owner has been through the topic himself since: nothing is left to wake.
             if through and data.get("check"):

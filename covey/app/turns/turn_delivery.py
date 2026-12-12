@@ -248,7 +248,7 @@ class TurnDelivery(AnswerParts, QuietDelivery):
         # JOB_TRANSITIONS['cancel_requested'] allows done/failed/cancelled/interrupted, never waiting_user:
         # if the owner already asked to stop while the turn was finishing with a question, settle legally to done
         # instead of triggering a rejected cancel_requested->waiting_user transition that strands the job in RUNNING.
-        if delivered and execution_status == "waiting_user" and job.cancel_requested_at and job.cancel_event.is_set():
+        if delivered and execution_status == "waiting_user" and getattr(job, "cancel_requested_at", 0) and job.cancel_event.is_set():
             execution_status = "done"
             turn.status = "done"
             turn.status_message = "本轮已完成并送达（任务在收尾前收到停止请求）"
@@ -682,7 +682,7 @@ class TurnDelivery(AnswerParts, QuietDelivery):
         if not delivered and turn.status == "failed" and self.bare():
             self.undelivered_notice(execution_status)
         if job.progress and delivered and (standalone_verified or standalone_question) and turn.status != "failed" \
-                and not self.in_place:
+                and not self.in_place and not self.silent:
             # Only a confirmed delivery (including question controls) may say sent.
             note, lead = self.delivered_note(ASKED_ELSEWHERE if turn.status == "waiting_user" else DELIVERED_ELSEWHERE)
             if self.answer_message and turn.status != "waiting_user" and \
@@ -715,10 +715,13 @@ class TurnDelivery(AnswerParts, QuietDelivery):
                 notice_text = (f"任务 #{job.job_id}：任务失败。已保存的回复见本话题正文或文件。" if standalone_verified
                                else f"任务 #{job.job_id}：任务失败。{auto_retry.status_line(*self.retry)}。" if self.retry
                                else f"任务 #{job.job_id}：任务失败。请查看本话题的结果卡片。")
+                from covey.app import lane_routing
                 if refused or placement.quiet(ctx.state_dir, job):
                     # The card is in the owner's message's thread: a failure or a refusal is said at the top level too
                     # (D1); the card lists the supplements a refusal took (butler_reply.show_dropped).
                     notified = self.top_notice(worded(self.notice_words(), job), f"{prefix}-terminal-{job.message_id}")
+                elif lane_routing.should_suppress_dm(ctx.state_dir, job):
+                    notified = False
                 else:
                     notified = send_text(ctx, job.chat_id, worded(notice_text, job),
                                          f"{prefix}-terminal-{job.message_id}")

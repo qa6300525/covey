@@ -189,10 +189,12 @@ class Cards:
         card's, app/submission.py queued_line)."""
         if not self.streaming:
             return None
+        self._state_dir = ctx.state_dir
         reply_to = str(getattr(ctx, "reply_to_message_id", "") or getattr(job, "reply_to_message_id", "") or "")
         if not reply_to.startswith("om_"):
             from covey.app import lane_routing
             if lane_routing.should_suppress_dm(ctx.state_dir, job):
+                job.card_missing = False
                 return None
         self.card_facts(ctx, job)
         self.speaker_facts(ctx, job)

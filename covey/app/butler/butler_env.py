@@ -33,6 +33,7 @@ class ButlerEnv:
     web_client: Any = None
     council_cards: Any = None
     council_start: Any = None
+    revisits: Any = None
 
     def chat(self) -> str:
         """The chat of the butler whose call this thread runs (``serving``: each chat with a butler has its

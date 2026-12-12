@@ -163,6 +163,9 @@ class QuietDelivery:
         with this turn's "你问" block above it (core/placement.py Row.quiet); a 直答话题's as a message in its thread
         (``top_ctx``, ``Row.plain``). Whether it went."""
         job = self.job
+        from covey.app import lane_routing
+        if lane_routing.should_suppress_dm(self.ctx.state_dir, job):
+            return False
         if placement.plan(self.ctx.state_dir, job).row.plain:
             return bool(self.send_text(self.top_ctx(), job.chat_id, text, key))
         ask = self.ask_block("about")

@@ -59,6 +59,7 @@ class LaunchModelPicker(CardActionQueue):
         if stale_form_at(path, event):  # Its form and waiting messages stay as they are.
             self.submit('stale form notice dropped', tell_stale, self.topics.messenger, ctx.profile, event, self.topics.voice)
             return
+        removed_notice = None
         with resource_lock(LAUNCH_FORM_LOCK, path):
             try:
                 record = read_json(path)
@@ -130,15 +131,18 @@ class LaunchModelPicker(CardActionQueue):
                           selected_effort=budget or (record.get('selected_effort', '') if same else ''))
             if not choice:
                 self.save(path, record)
-                self.topics.messenger.send_message(ctx.profile, record['chat_id'],
-                    '该模型已不在当前可用目录中，尚未启动任务；请选择其他模型。',
-                    self.topics.voice.key('launch-model-removed', token + '-' + str(revision)),
-                    reply_to_message_id=topic['root_id'], voice=self.topics.voice)
-                return
-            record['models'][model] = choice
-            self.save(path, record)
-            # A full queue must fail closed; an older budget may never start.
-            self.submit('configuration remains pending', self.process, ctx, path, revision)
+                removed_notice = (record['chat_id'], topic['root_id'], revision)
+            else:
+                record['models'][model] = choice
+                self.save(path, record)
+                # A full queue must fail closed; an older budget may never start.
+                self.submit('configuration remains pending', self.process, ctx, path, revision)
+        if removed_notice is not None:
+            chat_id, root_id, revision = removed_notice
+            self.topics.messenger.send_message(ctx.profile, chat_id,
+                '该模型已不在当前可用目录中，尚未启动任务；请选择其他模型。',
+                self.topics.voice.key('launch-model-removed', token + '-' + str(revision)),
+                reply_to_message_id=root_id, voice=self.topics.voice)
 
     @staticmethod
     def fit_device(ctx, record, workspace):

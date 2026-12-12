@@ -175,6 +175,38 @@ class ViewTest(unittest.TestCase):
                                                                      failure.SWITCH_MODEL)],
                          ["现在重试", "看原因", "拆小再试", "换个模型"])
 
+    def test_agy_authentication_error_gives_clear_web_relogin_guidance_without_incomplete_status(self):
+        from covey.app.web import web_turns
+        from covey.core.result import INCOMPLETE_STATUS, STATUS_MESSAGES
+
+        self.assertIn("authentication_error", STATUS_MESSAGES)
+        self.assertNotIn("原生会话不可续接", STATUS_MESSAGES["authentication_error"])
+        self.assertNotEqual(STATUS_MESSAGES["authentication_error"], INCOMPLETE_STATUS)
+
+        record = failed(
+            backend="agy",
+            harness_id="agy",
+            failure_code="authentication_error",
+            status_message=STATUS_MESSAGES["authentication_error"],
+            failure_detail="Antigravity 还没有登录：在运行机器人的账号下执行一次 agy，选 Google OAuth 登录，再重试本轮。",
+            failure_said="authentication failed or timed out",
+        )
+        view = failure.failure_view(record)
+        head, rest = failure.split_title(view["title"])
+        self.assertIn("Antigravity 登录已失效", head)
+        self.assertIn("agy", rest)
+        self.assertIn("重新登录", rest)
+        self.assertNotIn("原生会话不可续接", view["detail"])
+        self.assertIn("Antigravity 还没有登录", view["detail"])
+        self.assertIn("authentication failed or timed out", view["detail"])
+
+        web_fail = web_turns.failure_of(record)
+        self.assertIsNotNone(web_fail)
+        self.assertIn("Antigravity 登录已失效", web_fail["title"])
+        self.assertIn("agy", web_fail["title"])
+        self.assertIn("重新登录", web_fail["title"])
+        self.assertNotIn("原生会话不可续接", web_fail["detail"])
+
     def test_the_follow_ups_say_what_the_owner_asked_for(self):
         record = failed(failure_code="timeout")
         view = failure.failure_view(record)

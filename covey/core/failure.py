@@ -119,7 +119,7 @@ def said_of(text) -> str:
 # Where the backend's own words (the record's failure_detail: its kind of error, what it said in its words of record)
 # go in the detail too: a failure whose title says no more than that the turn did not finish, or one of the two above.
 SAID_TOO = frozenset({"failed", "incomplete", "policy_refusal", "model_unavailable", "runaway_loop",
-                      "workdir_missing"})  # Which directory is gone, and whether it was the home the topic started in.
+                      "workdir_missing", "authentication_error"})  # Which directory is gone, or what auth error the backend reported.
 
 
 def clock(at, now=None):
@@ -273,6 +273,9 @@ def failure_view(record, now=None):
     elif code in OWN:
         title, actions = OWN[code]
         said = str(record.get("failure_detail") or "").strip()
+        if (code == "authentication_error" and (record.get("backend") == "agy" or record.get("harness_id") == "agy")
+                and "地区" not in said):
+            title = "Antigravity 登录已失效，本轮无法执行；请在本机终端运行 agy 重新登录，再重试或先换个模型接着做"
         if code == "quota_exhausted" and said:
             # In the route's words: a gateway's quota (core/quota_hold.py), the accounts' (backends/agy/accounts.py,
             # app/turns/quota_failure.py): when it is back, where to go.

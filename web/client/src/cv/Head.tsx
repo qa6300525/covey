@@ -3,6 +3,8 @@ import React, { useEffect, useState } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import { ChevronDown, ChevronLeft } from 'lucide-react';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
+import { formatDocTitle } from '@shared/brand';
+import { setCoveyDocTitle } from './brandHead';
 import { backStep } from './pageMotion';
 
 /** 返回键：站内有上一页就后退（回到你来的那一页、那个滚动位置）；从链接直接打开的没有上一页，换成页面给的上一级 */
@@ -35,6 +37,10 @@ export const Head: React.FC<{
   useEffect(() => {
     setOpen(false);
   }, [loc.pathname, desktop]);
+
+  useEffect(() => {
+    if (typeof title === 'string') setCoveyDocTitle(formatDocTitle(title));
+  }, [title]);
 
   useEffect(() => {
     if (!mExpand) setOpen(false);

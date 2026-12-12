@@ -2374,6 +2374,77 @@ class FeishuResponseOnlyModeTest(unittest.TestCase):
                 view_expired = tw.view(now=time.time() + (tidy_web.WEB_DECIDED_HOURS + 1) * 3600)
                 self.assertEqual(view_expired["proposals"], [])
 
+    def test_replace_card_preserves_turn_source_and_terminal_notices_respect_side_quiet(self):
+        from covey.app.clicks.task_card import StreamingCard
+        from covey.app.turns.turn_delivery import TurnDelivery
+        from covey.core import turn_source
+        from covey.core.jobs import BridgeReplyJob
+
+        seen_sources = []
+
+        def fake_create(_profile, replacement_job, _content, **_kw):
+            seen_sources.append(getattr(replacement_job, "turn_source", None))
+            return None
+
+        sc = StreamingCard(
+            idempotency_prefix="p",
+            default_title="t",
+            element_id="e",
+            progress_factory=mock.Mock(),
+            log=lambda _m: None,
+            safe_idempotency_key=lambda s: s,
+            send_text_message=mock.Mock(),
+            compact_text=lambda s, _n=0: s,
+            messenger=mock.Mock(),
+            send_card=mock.Mock(),
+            suppress_top=lambda _j: False,
+        )
+        job = BridgeReplyJob(
+            job_id=501, user_text="x", chat_id="oc_dm", message_id="web-handover-1",
+            timeout=60, topic_id="t" * 32, sender_id="ou_owner", reply_to_message_id="",
+        )
+        job.turn_source = {"kind": turn_source.HANDOVER, "asserted_by": "butler", "topic_id": "s" * 32}
+        with mock.patch.object(StreamingCard, "create", side_effect=fake_create):
+            sc.replace_card(None, job, "body", "reason", "p")
+        self.assertEqual(seen_sources, [job.turn_source])
+
+        sent = []
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            ctx = SimpleNamespace(state_dir=state, profile=None, topic_id=job.topic_id, reply_to_message_id="")
+            td = TurnDelivery.__new__(TurnDelivery)
+            td.ctx = ctx
+            td.job = job
+            td.turn = SimpleNamespace(status="failed", status_message="fail", final_text="x", outcome=None)
+            td.prefix = "p"
+            td.silent = True
+            td.web_only = False
+            td.external_channel = False
+            td.in_place = False
+            td.cut = False
+            td.retry = None
+            td.answer_message = ""
+            td.listed = False
+            td.cards = SimpleNamespace(
+                exceeds_stream_card_limit=lambda _c: False,
+                render_stream_final=lambda *a, **kw: "card",
+                finish_result_controls=lambda *a, **kw: None,
+                close_streaming_reply=lambda *a, **kw: None,
+            )
+            td.runtime = SimpleNamespace(log=lambda *_a: None)
+            td.record_job_state = lambda *a, **kw: None
+            td.send_text = lambda *a, **kw: sent.append(a) or True
+            td.bare = lambda: False
+            td.refused = lambda: False
+            td.notice_words = lambda: "fail"
+            td._paint = lambda *a, **kw: True
+            job.progress = SimpleNamespace(card_id="c1", message_id="m1")
+            with mock.patch("covey.app.lane_routing.should_suppress_dm", return_value=True), \
+                 mock.patch("covey.core.placement.quiet", return_value=False), \
+                 mock.patch("covey.app.turns.turn_delivery.butler_reply.show_dropped", return_value=False):
+                td.finish_card(True, "failed", "card", False, False)
+            self.assertEqual(sent, [])
+
 
 if __name__ == "__main__":
     unittest.main()

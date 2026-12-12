@@ -476,6 +476,8 @@ def run_appserver(request, env, *, remote_files=None):
     native_question = False
     paused_turn_id = ""
     legacy_exception = None
+    failure_logged = False
+    turn_sent = False
     try:
         # Bound before anything can fail, so that finally closes the server.
         rpc = AppServer(
@@ -490,6 +492,7 @@ def run_appserver(request, env, *, remote_files=None):
         generation_clock = ActiveGenerationClock()
         first_token_start = generation_clock.last
         start_turn(rpc, request, ctx, prompt, session_id, remote=remote_files is not None)
+        turn_sent = True
         identity = True
         control(rpc)
         status, code, text, native_question, paused_turn_id, finished = read_turn(
@@ -499,6 +502,7 @@ def run_appserver(request, env, *, remote_files=None):
         if status == "failed" and getattr(rpc, "turn_error", None) is not None:
             # Only the run's log hears Codex's own words (app/turns/runs.py); the card shows them too, secrets hidden (said_words).
             event("backend_failure", turn_outcome.failure_data(status, code, stderr=logged_words(rpc.turn_error)), rpc)
+            failure_logged = True
     except (JobCancelled, subprocess.TimeoutExpired) as exc:
         # Raised after the server is closed when the turn has no verified reply (the old protocol).
         status, code = turn_outcome.stopped_by(exc)
@@ -517,6 +521,18 @@ def run_appserver(request, env, *, remote_files=None):
                 except Exception:
                     pass
             status, code, cleanup, protection = close_turn(rpc, control, event, status, code)
+            if status in ("failed", "timed_out") and not failure_logged:
+                stderr_lines = []
+                for line in list(getattr(rpc, "error_lines", ()) or ()) + list(getattr(rpc, "stderr_tail", ()) or ()):
+                    if isinstance(line, str) and line.strip() and line not in stderr_lines:
+                        stderr_lines.append(line)
+                proc = getattr(rpc, "process", None)
+                rc = proc.poll() if proc is not None and callable(getattr(proc, "poll", None)) else None
+                data = turn_outcome.failure_data(
+                    status, code, "turn" if turn_sent else "open",
+                    rc=rc if type(rc) is int else None, stderr=stderr_lines,
+                )
+                event("backend_failure", data, rpc)
     sid = rpc.thread_id if rpc is not None and rpc.thread_id else session_id
     cancel = request.inputs.cancel_event
     if native_question and status == "completed" and not cancel.is_set():

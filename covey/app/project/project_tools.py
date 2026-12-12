@@ -1024,7 +1024,7 @@ def project_goal(env, request):
                     False,
                     "专项的目标已锁定，不能在没有用户新要求的情况下自行修改或扩大范围。"
                     "若用户已在消息或问题卡中改了要求，请填 evidence（msg:<消息 id> 或 ask:<问题 token>）；"
-                    "若推进中长出了独立的另一件事，请用 project_branch 分出新专项，或先用 project_ask 问用户。",
+                    "若推进中长出了独立的另一件事，请先用 project_ask 问用户，或通过 project_ask_butler 请管家新开专项。",
                 )
     stamp = {"at": time.time(), "job": job_key}
 

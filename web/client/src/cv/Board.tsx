@@ -981,7 +981,7 @@ const Board: React.FC = () => {
               </h3>
               <div className="nb-rows">
                 {shownResults.live.map(({ topic, delivery }) => (
-                  <ResultRow key={topic.key} t={topic} snap={viewSnap} delivery={delivery} />
+                  <ResultRow key={`${topic.key}:${topic.updated_at}`} t={topic} snap={viewSnap} delivery={delivery} />
                 ))}
               </div>
             </div>
@@ -1002,7 +1002,7 @@ const Board: React.FC = () => {
               </h3>
               <div className="nb-rows">
                 {shownResults.shipping.map(({ topic, delivery }) => (
-                  <ResultRow key={topic.key} t={topic} snap={viewSnap} delivery={delivery} />
+                  <ResultRow key={`${topic.key}:${topic.updated_at}`} t={topic} snap={viewSnap} delivery={delivery} />
                 ))}
               </div>
             </div>
@@ -1017,7 +1017,7 @@ const Board: React.FC = () => {
               </h3>
               <div className="nb-rows">
                 {shownResults.other.map(({ topic, delivery }) => (
-                  <ResultRow key={topic.key} t={topic} snap={viewSnap} delivery={delivery} />
+                  <ResultRow key={`${topic.key}:${topic.updated_at}`} t={topic} snap={viewSnap} delivery={delivery} />
                 ))}
               </div>
             </div>

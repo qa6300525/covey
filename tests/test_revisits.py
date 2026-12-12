@@ -160,6 +160,22 @@ class FlowTest(RevisitCase):
         self.end(turn, status="cancelled")
         self.assertEqual(self.record(), {})
 
+    def test_trigger_now_on_a_busy_topic_survives_the_in_flight_owner_turn_and_fires_after_it(self):
+        self.end(self.first, revisit={"minutes": 30, "look": "看训练"})
+        set_at = self.record()["set_at"]
+        self.receive("next", "顺便问一句", root="src")  # In-flight ordinary turn makes the topic busy.
+        owner_turn = self.app.runtime.jobs.queue.get_nowait()
+        self.assertTrue(revisits.trigger_now(self.state, self.topic, set_at))
+        self.tick(after=1)
+        self.assertTrue(self.app.runtime.jobs.queue.empty())  # Still busy: waits for owner_turn.
+        self.end(owner_turn)  # Ordinary turn finishes after due_at was pulled to now: must NOT drop the triggered revisit.
+        saved = self.record()
+        self.assertEqual(saved.get("state"), records.PENDING)
+        self.tick(after=2)
+        turn = self.app.runtime.jobs.queue.get_nowait()
+        self.assertTrue(records.is_revisit(turn.message_id))
+        self.assertIn("看训练", turn.user_text)
+
     def test_busy_aligns_with_waiting_on_for_questions_set_aside_launch_card_and_orphan(self):
         from covey.core.store import invalidate_directory
 

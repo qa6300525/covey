@@ -56,7 +56,7 @@ function useProgressView(topicKey: string): ProgressView {
   const agents: TurnView[] = turns.filter((t: TurnView) => t.role !== 'owner' && t.role !== 'event');
   const live: TurnView | undefined = agents.find(isRunningTurn);
   const last: TurnView | undefined = lastAgent(turns);
-  const withPlan: TurnView | undefined = live?.plan?.length ? live : [...agents].reverse().find((t: TurnView) => t.plan?.length);
+  const withPlan: TurnView | undefined = live ? (live.plan?.length ? live : undefined) : (last?.plan?.length ? last : undefined);
   const plan: PlanItem[] = withPlan?.plan ?? [];
   const progress: TopicProgress | undefined = topic?.progress ?? (data?.topic as SnapshotTopic | undefined)?.progress;
   const total: number = progress?.plan_total ?? plan.length;

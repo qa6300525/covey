@@ -1555,6 +1555,54 @@ class RecordToolsTest(ToolsCase):
         self.assertNotIn("还没用 project_goal", pack)
         self.assertIn("text 不能为空", self.refused("project_goal", text=" "))
 
+    def test_project_goal_ask_evidence_authorizes_owner_answer_and_rejects_unauthorized(self):
+        from covey.core.state import write_json
+
+        write_job(self.state, "lead-a1", topic_id=LEAD, chat_id=CHAT, job_id=10, status="running")
+        with mock.patch("covey.app.project.project_tools.time.time", return_value=NOW):
+            first = project_tools.project_goal(
+                self.env,
+                Request(id="ra1", tool="project_goal", args={"text": "原目标：完成清洗"}, job_key="lead-a1", created_at=NOW),
+            )
+        self.assertTrue(first["ok"], first)
+
+        qdir = self.state / "questions"
+        qdir.mkdir(parents=True, exist_ok=True)
+        write_json(qdir / "q_open.json", {"topic_id": LEAD, "status": "open", "created_at": NOW + 5})
+        write_json(qdir / "q_old.json", {"topic_id": LEAD, "status": "answered", "answered_at": NOW - 5,
+                                         "answer_by": {"party": "owner"}})
+        write_json(qdir / "q_other.json", {"topic_id": "99" * 16, "status": "answered", "answered_at": NOW + 15,
+                                           "answer_by": {"party": "owner"}})
+        write_json(qdir / "q_lead.json", {"topic_id": LEAD, "status": "answered", "answered_at": NOW + 15,
+                                          "answer_by": {"party": "lead"}})
+        write_json(qdir / "q_triage.json", {"topic_id": LEAD, "status": "answered", "answered_at": NOW + 15,
+                                            "triage": {"state": "answered_by_lead"}})
+        write_json(qdir / "q_ok.json", {"topic_id": LEAD, "status": "answered", "answered_at": NOW + 20,
+                                        "answer_by": {"party": "owner"}})
+
+        write_job(self.state, "lead-a2", topic_id=LEAD, chat_id=CHAT, job_id=11, status="running")
+        for bad in ("ask:q_missing", "ask:q_open", "ask:q_old", "ask:q_other", "ask:q_lead", "ask:q_triage"):
+            with self.subTest(evidence=bad):
+                res = project_tools.project_goal(
+                    self.env,
+                    Request(id="ra_bad", tool="project_goal", args={"text": "非法修改目标", "evidence": bad},
+                            job_key="lead-a2", created_at=NOW + 25),
+                )
+                self.assertFalse(res["ok"], res)
+                self.assertIn("目标已锁定", res["text"])
+                self.assertNotIn("project_branch", res["text"])
+        self.assertEqual(self.reload()["lead_goal"]["text"], "原目标：完成清洗")
+
+        ok = project_tools.project_goal(
+            self.env,
+            Request(id="ra_ok", tool="project_goal", args={"text": "新目标：清洗并回归对账", "evidence": "ask:q_ok"},
+                    job_key="lead-a2", created_at=NOW + 30),
+        )
+        self.assertTrue(ok["ok"], ok)
+        rec = self.reload()
+        self.assertEqual(rec["lead_goal"]["text"], "新目标：清洗并回归对账")
+        self.assertEqual(rec["goal_history"][-1]["text"], "原目标：完成清洗")
+
     def test_the_lists_are_capped(self):
         for number in range(project_lead.NOTES_KEPT + 5):
             self.tool("project_note", text=f"n{number}")

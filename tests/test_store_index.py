@@ -1387,3 +1387,16 @@ class IndexKeptTest(unittest.TestCase):
         store_module.note_change(self.path, 'b.json')  # A thread again for the next one.
         self.assertTrue(store_module.flush_notes())
         self.assertEqual((self.path / store_module.JOURNAL).read_text().splitlines(), ['a.json', 'b.json'])
+
+    def test_history_lines_releases_locks_before_yielding(self):
+        from covey.core import history_storage
+
+        hist = self.path / 'history.jsonl'
+        hist.parent.mkdir(parents=True, exist_ok=True)
+        hist.write_text('{"role":"user","content":"one"}\n{"role":"assistant","content":"two"}\n', encoding='utf-8')
+        gen = history_storage.history_lines(hist, newest_first=False)
+        first = next(gen)
+        self.assertIn('one', first)
+        # Shared history lock must be released before yielding so writers are never blocked mid-iteration.
+        self.assertEqual(history_storage.HISTORY_LOCK.readers, 0)
+        gen.close()

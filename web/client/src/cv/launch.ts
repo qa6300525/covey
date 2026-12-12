@@ -217,6 +217,7 @@ export function useLaunchBox(projectKey?: string | null): LaunchBox | null {
     : [];
   const selectedNodeKey: string = activePeerUrl ?? 'local';
   const selectNode = (peerUrl: string | null): void => {
+    if (phase === 'sending') return;
     put({ peerUrl, touched: null });
     setMessage('');
     setPhase('idle');

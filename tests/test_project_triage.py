@@ -1288,6 +1288,31 @@ class ForwardedAnswerTest(Held):
         self.assertIn("还没确认", answer["text"])
         self.assertNotIn("已替用户答了", answer["text"])
 
+    def test_paint_task_card_ignores_empty_non_dict_missing_fields_and_invalid_job_id(self):
+        from covey.app.questions.question_display import QuestionDisplay
+
+        cards = mock.Mock()
+        harness = SimpleNamespace(voice=None, topic_record=mock.Mock())
+        jobs = SimpleNamespace(lock=threading.Lock(), by_id={})
+        display = QuestionDisplay(harness, runtime=SimpleNamespace(jobs=jobs), messenger=None,
+                                  cards=cards, questions=None)
+        for bad_record in (
+            None,
+            "not-a-dict",
+            {},
+            {"token": "tok0", "job_id": 1, "status": "pending"},
+            {"chat_id": "oc_1", "job_id": 1, "status": "pending"},
+            {"token": "tok1", "chat_id": "oc_1", "job_id": "", "status": "pending", "triage": {"state": triage.ESCALATED}},
+            {"token": "tok2", "chat_id": "oc_1", "job_id": "not-an-int", "status": "pending", "triage": {"state": triage.ESCALATED}},
+            {"token": "tok3", "chat_id": "oc_1", "job_id": True, "status": "pending", "triage": {"state": triage.ESCALATED}},
+            {"token": "tok4", "chat_id": "oc_1", "status": "pending", "triage": {"state": triage.ESCALATED}},
+        ):
+            display.paint_task_card(self.ctx, bad_record)
+            display._paint_task_element(self.ctx, bad_record, {"tag": "markdown", "content": "x"})
+        cards.update_record_panel.assert_not_called()
+        cards.set_task_element.assert_not_called()
+        harness.topic_record.assert_not_called()
+
 
 
 class EndedTaskQuestionTest(HeldFixture):

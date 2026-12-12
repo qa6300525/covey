@@ -1484,6 +1484,45 @@ class WebSettingsTest(SettingsCase):
         with mock.patch.object(self.app.runtime.access, "is_owner", return_value=False):
             self.assertEqual(self.switch(topic, "op-r6", **base), ("failed", "只有机器人的使用者能换配置"))
 
+    def test_settings_snapshot_exposes_degraded_worker_health_and_clears_on_recovery(self):
+        self.assertNotIn("worker_health", self.snap())
+        before_stamp = self.web.stamps()
+        self.app.runtime.worker_health["scheduled-topics"] = {
+            "name": "scheduled-topics",
+            "state": "retrying",
+            "consecutive_failures": 5,
+            "total_failures": 5,
+            "backoff_seconds": 80,
+            "last_error": "AttributeError",
+            "last_failed_at": 1700000000.0,
+            "last_started_at": 1700000000.0,
+        }
+        after_stamp = self.web.stamps()
+        self.assertNotEqual(before_stamp, after_stamp)
+        snap = self.snap()
+        self.assertEqual(len(snap.get("worker_health") or ()), 1)
+        self.assertEqual(snap["worker_health"][0]["name"], "scheduled-topics")
+        self.assertEqual(snap["worker_health"][0]["backoff_seconds"], 80)
+
+        self.app.runtime.worker_health["scheduled-topics"]["consecutive_failures"] = 0
+        self.app.runtime.worker_health["scheduled-topics"]["state"] = "ok"
+        self.app.runtime.worker_health["scheduled-topics"]["backoff_seconds"] = 0
+        self.assertNotIn("worker_health", self.snap())
+
+    def test_launch_workspaces_and_submit_honor_remote_exec_targets(self):
+        targets = self.root / "exec_targets.json"
+        write_json(targets, {"other": {"workdir": str(self.work), "node": "build-box", "harnesses": ["agy"],
+                                       "relay_url": "http://127.0.0.1:18765", "key_file": "test.key"}})
+        with mock.patch.dict(os.environ, COVEY_EXEC_TARGETS=str(targets)):
+            spaces = {w["name"]: w for w in self.snap()["launch"]["workspaces"]}
+            self.assertEqual(spaces["project"]["exec_node"], "build-box")
+            self.assertEqual(spaces["project"]["harnesses"], ["agy"])
+            other = next(m for m in self.snap()["launch"]["models"] if m["harness"] != "agy")
+            status, reason = self.launch("op-exec-refuse", text="x", workspace="project",
+                                         model=other["key"], effort=other["start_budget"])
+            self.assertEqual(status, "failed")
+            self.assertIn("build-box", reason)
+
 
 class DevicesPageTest(SettingsCase):
     """F1 (T930 第 7 节): the 设置 page's 设备 tab with devices on, even without nodes: devices.json and the node registry as one row a

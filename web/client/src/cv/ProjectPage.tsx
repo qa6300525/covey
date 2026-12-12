@@ -562,6 +562,7 @@ const ProjectPage: React.FC = () => {
           <span>{projectStashed.length > 0 ? `笔记 ${projectStashed.length}` : '笔记'}</span>
         </button>
       ) : null}
+      <ProjectLaneButton p={p} className="btn sm" />
       {view === 'chat' || view === 'brief' ? <SwitchCap to={view === 'brief' ? base : `${base}/brief`} brief={view === 'brief'} /> : null}
       <button
         type="button"

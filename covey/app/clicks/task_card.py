@@ -843,7 +843,7 @@ class StreamingCard:
             return False
         replacement_job = dataclasses.replace(job, message_id=f"{job.message_id}-replacement-{int(time.time() * 1000)}")
         # replace() leaves init=False fields at their defaults and drops attributes set on the job.
-        for name in CARD_FACTS:
+        for name in (*CARD_FACTS, "turn_source"):
             if hasattr(job, name):
                 setattr(replacement_job, name, getattr(job, name))
         replacement = self.create(profile, replacement_job, content)
