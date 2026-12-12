@@ -184,7 +184,7 @@ def _drawn(view, shown):
     if isinstance(view.get("tidy"), dict):  # A view saved when this card had 整理专项 (it is the 看板's alone now).
         elements += board_rows([str(name) for name in view["tidy"].get("projects") or ()])
     last = note(f"只列这个{view.get('where') or '私聊'}里的话题，管家不列")
-    elements.append(item(last, ui.link_button(board.WEB, view["web"])) if view.get("web") else last)
+    elements.append(item(last, ui.covey_home_button(view["web"])) if view.get("web") else last)
     title = title_of(view)
     tags = board.counts(found, None, sizes)
     head = panel_header(ICON, title, f"{view.get('where') or '私聊'}里在推进的事", tags)

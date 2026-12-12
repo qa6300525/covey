@@ -29,7 +29,7 @@ from __future__ import annotations
 import re
 
 from covey.cards.elements import chevron, grey, md
-from covey.core import look
+from covey.core import look, web_sync
 from covey.core.text import literal
 
 EDGE, GAP = "10px", "3px"  # A band row's padding at the band's top and bottom edge, and between two rows.
@@ -367,6 +367,11 @@ def link_button(label, url) -> dict:
     """A small text button that opens ``url``: what a card points to elsewhere, never its main button."""
     return {"tag": "button", "text": {"tag": "plain_text", "content": label}, "type": "text", "size": "small",
             "behaviors": [{"type": "open_url", "default_url": url}]}
+
+
+def covey_home_button(url: str) -> dict:
+    """Resolve the home page at render time so old saved views get the same link."""
+    return link_button(OPEN_COVEY, web_sync.page_link(url))
 
 
 DONE_MARK = "✓"  # The mark the setting cards' notices started with before docs/ui.md 5.2.

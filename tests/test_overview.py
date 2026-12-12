@@ -446,7 +446,7 @@ class OverviewTests(OverviewCase):
         self.assertEqual(shown["web"], "https://example.invalid/app/x")
         drawn = json.dumps(overview_card(shown, NOW, "14:40"), ensure_ascii=False)
         self.assertIn('"content": "打开 Covey"', drawn)
-        self.assertIn('"default_url": "https://example.invalid/app/x"', drawn)
+        self.assertIn('"default_url": "https://example.invalid/app/x/"', drawn)
         self.assertNotIn("打开 Covey", json.dumps(overview_card(plain_view, NOW, "14:40"), ensure_ascii=False))
 
     def test_a_task_that_ended_stays_under_recently_ended_for_a_while(self):

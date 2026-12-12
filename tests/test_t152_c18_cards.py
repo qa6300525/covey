@@ -273,9 +273,13 @@ class FeishuQuietProjectWebEntryTest(unittest.TestCase):
                 "stamp": "00:45",
                 "web": web_sync.page_url(),
             })
-            b_json = json.dumps(b_card, ensure_ascii=False)
-            self.assertIn(f"https://bytedance.feishuapp.com/app/app_demo/projects/{pid}", b_json)
-            self.assertGreaterEqual(b_json.count('"content": "打开 Covey"'), 2)  # Project block + board footer
+            with self.subTest("T287: all four links stay under the installed app's scope"):
+                root = "https://bytedance.feishuapp.com/app/app_demo/"
+                links = [node["behaviors"][0]["default_url"] for node in walk_dicts(b_card)
+                         if node.get("tag") == "button" and node["text"]["content"] == "打开 Covey"]
+                self.assertCountEqual(links, [root, f"{root}projects/{pid}"])
+                self.assertEqual(web_sync.topic_url("t1"), f"{root}topics/t1")
+                self.assertEqual(web_sync.topic_url("t1", project_id=pid), f"{root}projects/{pid}/graph?sel=t1")
 
 
     def test_multi_project_board_links_stay_with_their_projects_and_ids_are_unique(self):

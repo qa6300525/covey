@@ -106,27 +106,34 @@ def page_url(path=None) -> str:
     return url if page_url_ok(url) else ""
 
 
+def page_link(base: str, route: str = "") -> str:
+    """The installed app's ./ scope includes the slash even for its home page."""
+    if not route and ("?" in base or "#" in base):
+        return base  # An explicit target in a saved view, not a directory.
+    return f"{base.rstrip('/')}/{route}"
+
+
 def project_url(project_id, path=None) -> str:
     """The web page's deep link for ``project_id`` (``/projects/<id>``), with COVEY_WEB=1 and a configured ``page_url``
     without query or fragment; '' otherwise. Reads no key; never raises."""
-    base = page_url(path).rstrip("/")
+    base = page_url(path)
     project = str(project_id or "").strip()
     if not base or "?" in base or "#" in base or not project:
         return ""
-    return f"{base}/projects/{quote(project, safe='')}"
+    return page_link(base, f"projects/{quote(project, safe='')}")
 
 
 def topic_url(topic_id, *, project_id="", path=None) -> str:
     """The web page's deep link for ``topic_id`` (in its project's graph when ``project_id`` is given, else its
     topic page), with COVEY_WEB=1 and a configured ``page_url``; '' otherwise. Reads no key; never raises."""
-    base = page_url(path).rstrip("/")
+    base = page_url(path)
     topic = str(topic_id or "").strip()
     if not base or not topic:
         return ""
     project = str(project_id or "").strip()
     if project:
-        return f"{base}/projects/{quote(project, safe='')}/graph?sel={quote(topic, safe='')}"
-    return f"{base}/topics/{quote(topic, safe='')}"
+        return page_link(base, f"projects/{quote(project, safe='')}/graph?sel={quote(topic, safe='')}")
+    return page_link(base, f"topics/{quote(topic, safe='')}")
 
 
 LOOPBACK_HOSTS = ("127.0.0.1", "localhost", "::1")  # urlsplit(...).hostname has no brackets.

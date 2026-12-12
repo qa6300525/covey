@@ -370,7 +370,7 @@ class TickTests(Records, unittest.TestCase):
         with mock.patch.dict(os.environ, {web_sync.ENV: "1", web_sync.CONFIG_ENV: str(config)}):
             self.feature.tick(self.ctx, self.times, now=self.slot + 5)
             board = self.feature.board_view(self.ctx, CHAT, self.now)
-        self.assertIn('"default_url": "https://example.invalid/app/x"', json.dumps(self.messenger.sends[0]["card"]))
+        self.assertIn('"default_url": "https://example.invalid/app/x/"', json.dumps(self.messenger.sends[0]["card"]))
         self.assertEqual(board["web"], "https://example.invalid/app/x")
         self.assertIn("打开 Covey", json.dumps(board_card(board), ensure_ascii=False))
         plain = self.feature.board_view(self.ctx, CHAT, self.now)

@@ -427,7 +427,7 @@ def _drawn(view, now, shown, notice=""):
         # 刷新 redraws it here; a second click on the menu's 看板 folds it (the owner wanted fresh figures, not a fold).
         # 打开 Covey with the web page's address set (``web``).
         elements.append(item(note(f"更新于 {view['stamp']}"), text_button("刷新", {"kind": REFRESH_KIND}),
-                             *([link_button(WEB, view["web"])] if view.get("web") else [])))
+                             *([ui.covey_home_button(view["web"])] if view.get("web") else [])))
     tags = counts(found, empty, sizes)
     head = {"title": plain("看板"), "subtitle": plain("私聊里在推进的事"),
             "text_tag_list": [{"tag": "text_tag", "text": plain(text), "color": color} for text, color in tags[:3]],

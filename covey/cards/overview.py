@@ -381,7 +381,7 @@ def _drawn(view, now, stamp, where, shown):
         summary = f"{TITLE} · {counts_words(view, empty)}"
     if stamp:
         line = note(f"更新于 {stamp} · 只列这个{where}里的任务")
-        elements.append(item(line, ui.link_button(ui.OPEN_COVEY, view["web"])) if view.get("web") else line)
+        elements.append(item(line, ui.covey_home_button(view["web"])) if view.get("web") else line)
     return ui.styled(styled_panel(head(subtitle, found), elements, summary, spacing="8px"))
 
 
