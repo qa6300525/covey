@@ -478,6 +478,8 @@ class HarnessSwitch(CardActionQueue):
                     raise ValueError(lead_harness.CANNOT_LEAD)
                 place = None if lead_of(record) else self.place(target, record)  # A lead stays where it reads.
                 if isinstance(place, dict) and "top" in place:
+                    from covey.app.launch import check_execution_target
+                    check_execution_target(place["source"], name, "worktree")
                     record = self.make_worktree(ctx, path, record, place)
                     place = self.place(target, record)
                 if isinstance(place, dict) and devices.is_device_value(place.get("workdir") or ""):

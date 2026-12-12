@@ -6,7 +6,7 @@ import secrets
 from pathlib import Path
 from types import SimpleNamespace
 
-from covey.core import devices, butler_settings, timing
+from covey.core import devices, butler_settings, exec_targets, timing
 from covey.core.state import read_json
 from covey.core.locks import LOCK, resource_lock, topic_lock
 from covey.core.workspaces import RUN_MODES, load_config, visible_workspaces
@@ -104,6 +104,26 @@ def topic_budget(state_dir):
     return (defaults.harness.lower(), defaults.effort) if defaults.effort else ('', '')
 
 
+def execution_nodes(config):
+    """Map saved local placeholders to their execution nodes, without probing the network."""
+    targets = exec_targets.load()
+    if not targets:
+        return {}
+    # add_workspace already saves resolved local paths. Do not stat the whole list (it may include NAS mounts).
+    nodes = {str(target.workdir): target.node for target in targets.values()}
+    return {name: nodes[value] for name, value in config['workspaces'].items() if value in nodes}
+
+
+def check_execution_target(workdir, harness, run_mode):
+    if not exec_targets.enabled() or not workdir or devices.is_device_value(str(workdir)):
+        return
+    target, error = exec_targets.resolve(workdir)
+    if error:
+        raise ValueError(error)
+    if target is not None and (harness != 'agy' or run_mode != 'direct'):
+        raise ValueError(f'远端执行 {target.node} 只能使用 Antigravity 和原目录，请重新选择')
+
+
 def device_titles(config):
     """name -> the device's title for each device workspace of ``config`` (empty unless devices are on): the launch
     card's device label."""
@@ -152,7 +172,9 @@ def build_launch_card(topics, ctx, *, new_topic=False, draft=None, notice=''):
         saved = launch_defaults(ctx.state_dir, chat_id) if fresh else None
     except (OSError, ValueError):
         saved = None
-    selection = launch_selection(available_models(topics, ctx), usage, config, device_harnesses=device_harnesses(config),
+    remote = execution_nodes(config)
+    harnesses = {**device_harnesses(config), **{name: ('agy',) for name in remote}}
+    selection = launch_selection(available_models(topics, ctx), usage, config, device_harnesses=harnesses,
                                  model=ctx.options['harness_id'] + ':' + ctx.model, workspace=ctx.workspace_name,
                                  work_mode=ctx.work_mode, fresh=fresh, saved=saved, draft=draft, notice=notice,
                                  topic_budget=topic_budget(ctx.state_dir), topic_model=(defaults.harness.lower(), defaults.model),
@@ -164,6 +186,8 @@ def build_launch_card(topics, ctx, *, new_topic=False, draft=None, notice=''):
     token = secrets.token_hex(12)
     run_mode = draft.get('run_mode') if draft.get('run_mode') in RUN_MODES else (
         defaults.run_mode if defaults.run_mode in RUN_MODES else 'direct')
+    if selection.workspace in remote:
+        run_mode = 'direct'
     page = draft.get('page') if draft.get('page') in PAGES else ''  # The row drawn open.
     # Budget, work mode, workspace and run mode are selects outside the form: each choice is
     # recorded when made, so a model change (a whole new card) can keep them.
@@ -183,7 +207,7 @@ def build_launch_card(topics, ctx, *, new_topic=False, draft=None, notice=''):
                             workspace=selection.workspace, names=selection.names, run_mode=run_mode,
                             notice=selection.notice, work_mode=selection.work_mode, redaction=redaction,
                             topic_tag=topic_label(ctx.state_dir, ctx.topic_id), expanded=bool(draft.get('expanded')),
-                            page=page, devices=device_titles(config))
+                            page=page, devices=device_titles(config), remote=remote)
 
 
 def remember_launch_card(ctx, card, card_id, message_id, *, sequence=0):

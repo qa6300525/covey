@@ -379,6 +379,7 @@ test('useLaunchBox 路由回归：单副节点刷新失败绝不静默错投，�
 
   // 1) 单副节点设置刷新失败时，无论主节点是否配置开题，都不得静默改投到其他副节点或主节点
   for (const hasLocal of [false, true]) {
+    const local = hasLocal ? mkSettings() : null;
     const nodes = [
       { url: 'node:rubrics', label: '数据机 rubrics' },
       { url: 'node:win-pc', label: '数据机 win-pc' },
@@ -398,7 +399,7 @@ test('useLaunchBox 路由回归：单副节点刷新失败绝不静默错投，�
       '@client/src/api/peer': peerMod,
       '@client/src/hooks/use-workbench': {
         usePeers: () => nodes,
-        useSettings: () => ({ data: hasLocal ? mkSettings() : null }),
+        useSettings: () => ({ data: local }),
         useSnapshot: () => ({ data: undefined }),
         useAllPeerSettings: () => ({ data: peerData }),
         newOpId: () => 'op-test',
@@ -430,6 +431,29 @@ test('useLaunchBox 路由回归：单副节点刷新失败绝不静默错投，�
       { target: 'node:win-pc', workspace: 'workspace' },
       { target: 'node:win-pc', workspace: 'workspace' },
     ]);
+    if (local) {
+      local.data.launch.models.push({ key: 'a', harness: 'agy', work_modes: [], budgets: [] });
+      local.data.launch.workspaces.push({ name: 'remote-project', exec_node: 'rubrics', harnesses: ['agy'] });
+      nodes[0].last_sync = new Date().toISOString();
+      box = hook.useLaunchBox();
+      assert.ok(box.nodes.some((n) => n.key === 'node:rubrics'));
+      box.selectNode('node:rubrics');
+      nodes[0].last_sync = nodes[1].last_sync = '2021-01-01T00:00:00Z';
+      box = hook.useLaunchBox();
+      assert.deepEqual(box.nodes.map((n) => n.key), ['local', 'node:win-pc']);
+      assert.ok(!box.data.workspaces.some((w) => w.name === '数据机 rubrics'));
+      box.send('旧节点草稿', () => {});
+      assert.equal(calls.length, 2);
+      box.selectNode(null);
+      box = hook.useLaunchBox();
+      box.edit((d, s) => hook.pickWorkspace(d, { ...s, run_mode: 'worktree' }, 'remote-project'));
+      box = hook.useLaunchBox();
+      assert.equal(box.sel.model, 'a');
+      assert.equal(box.sel.run_mode, 'direct');
+      assert.ok(hook.summaryTags(box.data, box.sel, box.selectedNodeLabel).includes('远端执行 · rubrics'));
+      box.send('新入口', () => {});
+      assert.deepEqual(calls.at(-1), { target: 'main', workspace: 'remote-project' });
+    }
   }
 
   // 2) 两台副节点展示名相同时，分别选择各自发往对应 URL
@@ -1102,6 +1126,7 @@ test('T244 复核回归 4：直达新节点会话在快照缺行时兜底使用 
   const jsx = (type, props) => ({ type, props });
   const FragmentSym = Symbol('Fragment');
   let isDesktop = true;
+  let sourceNode = 'new-peer';
   const mod = {};
   new Function('exports', 'require', js)(mod, (k) => ({
     'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: FragmentSym },
@@ -1119,11 +1144,12 @@ test('T244 复核回归 4：直达新节点会话在快照缺行时兜底使用 
     '@client/src/hooks/use-workbench': {
       useArchiveTopic: () => ({ isPending: false, mutate: () => {} }),
       usePeers: () => [], // 标签页打开时尚未发现 new-peer
+      useSettings: () => ({ data: { data: { launch: { workspaces: [{ name: 'workspace', exec_node: 'remote' }] } } } }),
       useRenameTopic: () => ({ isPending: false, mutate: () => {} }),
       useSnapshot: () => ({ data: { synced_at: null, butler_key: null, projects: [], topics: [], questions: [] } }),
       useTurns: () => ({
         data: {
-          topic: { key: 'np-topic-1', kind: 'topic', number: 9, title: '新节点直达', state: '做完', node: 'new-peer', workspace: 'workspace', round: 1 },
+          topic: { key: 'np-topic-1', kind: 'topic', number: 9, title: '新节点直达', state: '做完', harness: 'agy', node: sourceNode, workspace: 'workspace', round: 1 },
           turns: [],
           question: null,
           outbox: [],
@@ -1181,6 +1207,11 @@ test('T244 复核回归 4：直达新节点会话在快照缺行时兜底使用 
   const mobHead = findHeadProps(mod.default());
   assert.ok(mobHead, '手机端应渲染 Head');
   assert.ok(String(mobHead.sub ?? '').includes('数据机 new-peer'), `手机端 sub 应含机名，实际: ${mobHead.sub}`);
+  assert.ok(!mobHead.sub.includes('远端执行'));
+  sourceNode = '';
+  assert.match(findHeadProps(mod.default()).sub, /模型在主节点 · 远端执行 remote/);
+  isDesktop = true;
+  assert.match(collectText(findHeadProps(mod.default()).badge), /模型在主节点 · 远端执行 remote/);
 });
 
 test('T244 #4648 回归 1：副节点从无配置恢复同步后自动回填默认工作区，保留用户选定的机器/模型/预算并成功开题', () => {

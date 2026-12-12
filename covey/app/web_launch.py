@@ -79,6 +79,7 @@ def _selection(env, choices, config, harnesses, reads, draft=None):
 
 def catalog(env, ctx, chat) -> dict:
     """The data contract v17 ``launch`` block (see the module's docstring)."""
+    from covey.app.launch import execution_nodes
     from covey.app.launch_models import available_models
     from covey.core import model_health
     from covey.core.menu_choice import budget_options, harness_of, plain_budget, plain_budgets, tiers
@@ -86,6 +87,8 @@ def catalog(env, ctx, chat) -> dict:
     from covey.core.workspaces import RUN_MODES
     choices = available_models(env.topics, ctx)
     config, titles, harnesses = workspace_config(env, ctx, chat)
+    remote = execution_nodes(config)
+    harnesses.update({name: ('agy',) for name in remote})
     reads = _reads(env, ctx, chat)
     found = _selection(env, choices, config, harnesses, reads)
     ranked = found.choices
@@ -115,14 +118,15 @@ def catalog(env, ctx, chat) -> dict:
                                            for mode in entry.get("work_modes") or ()}})
     from covey.core import slash_catalog
     defaults = reads["defaults"]
-    workspaces = [{"name": name, "device": titles.get(name, ""), "harnesses": list(harnesses.get(name) or ())}
+    workspaces = [{"name": name, "device": titles.get(name, ""), "harnesses": list(harnesses.get(name) or ()),
+                   **({"exec_node": remote[name]} if name in remote else {})}
                   for name in found.names]
     return {"models": models, "workspaces": workspaces,
             "commands": slash_catalog.items(),
             "run_modes": [{"value": key, "text": text} for key, text in RUN_MODES.items()],
             "preselect": {"model": found.model, "effort": plain_budget(ranked.get(found.model) or {}, found.effort), "work_mode": found.work_mode,
                           "redaction": "on" if defaults.redaction else "off", "workspace": found.workspace,
-                          "run_mode": defaults.run_mode if defaults.run_mode in RUN_MODES else "direct"}}
+                          "run_mode": defaults.run_mode if found.workspace not in remote and defaults.run_mode in RUN_MODES else "direct"}}
 
 
 def record_path(state_dir, op_id) -> Path:
@@ -157,6 +161,7 @@ def model_choice(env, ctx, payload) -> tuple:
 
 def plan_of(env, ctx, chat, payload) -> dict:
     """The topic's plan from the page's choices, checked as 开始任务 checks them; ValueError says why not."""
+    from covey.app.launch import check_execution_target
     from covey.app.launch_models import run_choice
     from covey.core import devices
     from covey.core.menu_choice import chosen_work_mode
@@ -170,6 +175,7 @@ def plan_of(env, ctx, chat, payload) -> dict:
     if workspace not in config["workspaces"]:
         raise ValueError(f"没有登记工作区「{workspace}」，请重新选")
     name, binding = resolve_binding(Path(ctx.state_dir), ctx.default_workdir, workspace)
+    check_execution_target(binding.value, harness, run_mode)
     if binding.device:
         if not env.runtime.access.allows_device(chat, binding.device):
             raise ValueError(f"设备 {binding.device} 不允许在这个聊天里使用")

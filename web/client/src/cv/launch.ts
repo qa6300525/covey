@@ -80,10 +80,13 @@ export function pickWorkspace(d: LaunchData, sel: Sel, name: string): Sel {
     const m: LaunchModel | undefined = d.models.find((x: LaunchModel) => ws.harnesses.includes(x.harness));
     if (m) next = withModel(m, next);
   }
-  if (ws.device) next = { ...next, run_mode: 'direct' };
+  if (ws.device || ws.exec_node) next = { ...next, run_mode: 'direct' };
   return next;
 }
-export const onDevice = (d: LaunchData, sel: Sel): boolean => !!workspaceOf(d, sel.workspace)?.device;
+export const onDevice = (d: LaunchData, sel: Sel): boolean => {
+  const ws = workspaceOf(d, sel.workspace);
+  return !!(ws?.device || ws?.exec_node);
+};
 
 export interface LaunchNodeOption {
   /** 'local' 表示主节点，其余为 peer.url（如 'node:win-pc'） */
@@ -150,7 +153,9 @@ export function buildLaunchNodes(params: {
 export function summaryTags(d: LaunchData, sel: Sel, nodeLabel?: string): string[] {
   const m: LaunchModel | undefined = modelOf(d, sel.model);
   const out: string[] = [];
-  if (nodeLabel) out.push(nodeLabel);
+  const remote = workspaceOf(d, sel.workspace)?.exec_node;
+  if (remote) out.push(`模型在${nodeLabel || LOCAL_NODE_LABEL}`, `远端执行 · ${remote}`);
+  else if (nodeLabel) out.push(nodeLabel);
   out.push(m?.harness_title ?? sel.model, m?.label ?? sel.model);
   out.push(`思考 ${m?.budgets.find((b: SettingsOption) => b.value === sel.effort)?.text ?? sel.effort}`);
   // 卡上的叫法去掉括号里的说明（“自适应（按任务自己定）”→“自适应”）
@@ -159,7 +164,8 @@ export function summaryTags(d: LaunchData, sel: Sel, nodeLabel?: string): string
     nodeLabel && nodeLabel !== LOCAL_NODE_LABEL
       ? displayWorkspaceForNode(sel.workspace, { isPeer: true, label: nodeLabel })
       : sel.workspace;
-  out.push(wsText, d.run_modes.find((r: SettingsOption) => r.value === sel.run_mode)?.text ?? sel.run_mode);
+  if (wsText !== remote) out.push(wsText);
+  out.push(d.run_modes.find((r: SettingsOption) => r.value === sel.run_mode)?.text ?? sel.run_mode);
   out.push(m?.redaction && sel.redaction === 'on' ? '脱敏' : '不脱敏');
   return out;
 }
@@ -239,7 +245,15 @@ export function useLaunchBox(): LaunchBox | null {
     };
   }, []);
   const localLaunch: LaunchData | undefined = settings?.data?.launch;
-  const safePeers: PeerInfo[] = disambiguatePeers(peers);
+  const executionPeers = new Set(
+    localLaunch?.workspaces.filter((w) => w.exec_node).map((w) => `node:${w.exec_node}`),
+  );
+  // Only retire the duplicate launch route. History and existing topics still use the full peer registry.
+  const safePeers: PeerInfo[] = disambiguatePeers(peers).filter((p) => {
+    if (!executionPeers.has(p.url)) return true;
+    const last = peerLastSync(p.url) ?? p.last_sync ?? peerSettingsMap?.[p.url]?.at;
+    return nodeSyncStatus(last).state !== 'offline';
+  });
   const peerByUrl = new Map<string, PeerInfo>(safePeers.map((p) => [p.url, p]));
   const peerEntries: Array<{ peer: PeerInfo; raw: LaunchData; normalized: LaunchData }> = [];
   for (const peer of safePeers) {
@@ -303,10 +317,12 @@ export function useLaunchBox(): LaunchBox | null {
         ? st.touched
         : data.preselect);
   // 节点配置可用后，若工作区为空或不属于当前节点有效工作区（如从“离线无配置”恢复同步），自动回填该节点默认工作区并保留用户选定的模型/预算
-  const sel: Sel =
+  const selected: Sel =
     nodeReady && fallbackWs && (!rawSel.workspace || (activeWsNames.size > 0 && !activeWsNames.has(rawSel.workspace)))
       ? pickWorkspace(data, { ...rawSel, workspace: fallbackWs }, fallbackWs)
       : rawSel;
+  const execNode = workspaceOf(data, selected.workspace)?.exec_node;
+  const sel = execNode ? pickWorkspace(data, selected, selected.workspace) : selected;
   const peerUrl: string | undefined = boundPeerUrl ?? undefined;
   const selectedNodeKey: string = boundPeerUrl ?? 'local';
   const peerAvailable = new Set<string>(peerEntries.map((e) => e.peer.url));
@@ -382,6 +398,11 @@ export function useLaunchBox(): LaunchBox | null {
   const send = (text: string, onDone: () => void, files: SayFile[] = []): void => {
     const value: string = text.trim();
     if (!value || phase === 'sending') return;
+    if (execNode && modelOf(data, sel.model)?.harness !== 'agy') {
+      setPhase('failed');
+      setMessage(`远端执行 ${execNode} 需要 Antigravity，当前没有可用模型`);
+      return;
+    }
     if (targetUnavailable) {
       setPhase('failed');
       setMessage(`${boundPeer?.label ?? boundPeerUrl} 当前不可用（设置刷新失败），已阻止发送，请稍后重试或切换工作区`);

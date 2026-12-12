@@ -119,20 +119,23 @@ export const ConfigBar: React.FC<{
   const nodeInfo = topicNodeInfo(topic, peers);
   const shownWorkspace: string = displayWorkspaceForNode(effectiveWorkspace, nodeInfo);
   const model: LaunchModel | undefined = all && effectiveModelKey ? all.models.find((m: LaunchModel) => m.key === effectiveModelKey) : undefined;
+  const remote = !nodeInfo.isPeer && (model?.harness ?? topic?.harness) === 'agy'
+    ? all?.workspaces.find((w) => w.name === effectiveWorkspace)?.exec_node
+    : undefined;
   const label: string = [
-    shownWorkspace ? `工作区 ${shownWorkspace}` : '',
+    remote ? `模型在${nodeInfo.label}` : shownWorkspace ? `工作区 ${shownWorkspace}` : '',
     // 话题现在绑定的模型（config.model）在目录里时一律用目录名：topic.model_name 可能还是上一轮实际跑的模型，
     // 和 harness_title 拼在一起会出现「Codex · Gemini 4 Neon」这种换了却看不出来的混搭
     model ? `${model.harness_title} · ${model.label}` : engineText(topic),
   ].filter(Boolean).join(' · ');
   const nodeBadge = (
     <span
-      className={`cfg-node${nodeInfo.isPeer ? ' peer' : ''}`}
-      title={nodeInfo.isPeer ? `机器节点：${nodeInfo.label}（${nodeInfo.nodeId}）` : '机器节点：主节点（本机）'}
+      className={`cfg-node${nodeInfo.isPeer || remote ? ' peer' : ''}`}
+      title={remote ? `模型在${nodeInfo.label}，远端执行 ${remote}` : nodeInfo.isPeer ? `机器节点：${nodeInfo.label}（${nodeInfo.nodeId}）` : '机器节点：主节点（本机）'}
       data-testid="config-node-badge"
     >
       <Server aria-hidden="true" />
-      <span>{nodeInfo.label}</span>
+      <span>{remote ? `远端 · ${remote}` : nodeInfo.label}</span>
     </span>
   );
   if (!all || !data || !config || !base || !effectiveBase) {

@@ -429,6 +429,15 @@ class WebSettingsTest(UnifiedCase):
         self.assertEqual([w["name"] for w in data["workspaces"]][0:1] and sorted(w["name"] for w in data["workspaces"]),
                          ["docs", "gone", "project"])
         self.assertEqual([r["value"] for r in data["run_modes"]], ["direct", "worktree"])
+        self.assertFalse(any("exec_node" in row for row in data["workspaces"]))
+        targets = self.root / "exec_targets.json"
+        write_json(targets, {"other": {"workdir": str(self.work), "node": "build-box",
+                                      "relay_url": "http://127.0.0.1:18765", "key_file": "test.key"}})
+        with mock.patch.dict(os.environ, COVEY_EXEC_TARGETS=str(targets)):
+            spaces = {w["name"]: w for w in self.snap()["launch"]["workspaces"]}
+            self.assertEqual(spaces["project"]["exec_node"], "build-box")
+            self.assertEqual(spaces["project"]["harnesses"], ["agy"])
+            self.assertNotIn("exec_node", spaces["docs"])
 
     def launch(self, op_id="op-l1", **payload):
         access = self.app.runtime.access
@@ -505,6 +514,14 @@ class WebSettingsTest(UnifiedCase):
         self.assertEqual(self.launch("op-b4", **{**base, "text": " "}), ("failed", "要先写这个话题做什么"))
         if not model["redaction"]:
             self.assertEqual(self.launch("op-b5", **{**base, "redaction": "on"}), ("failed", "这个模型不能脱敏"))
+        targets = self.root / "exec_targets.json"
+        write_json(targets, {"build-box": {"workdir": str(self.root), "relay_url": "http://127.0.0.1:18765",
+                                           "key_file": "test.key"}})
+        with mock.patch.dict(os.environ, COVEY_EXEC_TARGETS=str(targets)):
+            other = next(m for m in self.snap()["launch"]["models"] if m["harness"] != "agy")
+            status, reason = self.launch("op-b6", text="x", workspace="docs", model=other["key"], effort=other["start_budget"])
+            self.assertEqual(status, "failed")
+            self.assertIn("远端执行 build-box 只能使用 Antigravity 和原目录", reason)
 
     def test_the_topic_a_launch_opened_is_built_on_the_next_push(self):
         """2026-11-20 live (T576): the page waited over a minute for the topic it had just opened; the inbox now touches it."""

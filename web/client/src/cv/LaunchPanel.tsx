@@ -101,9 +101,14 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
   const selectedNodeKey: string = box.selectedNodeKey ?? (box.peerUrl ?? 'local');
   const selectedNode: LaunchNodeOption | undefined = nodeChoices.find((n) => n.key === selectedNodeKey);
   const workspaceList: LaunchWorkspace[] = hasNodePicker && box.activeWorkspaces ? box.activeWorkspaces : data.workspaces;
+  const remote = workspaceList.filter((w) => w.exec_node);
+  const current = workspaceList.find((w) => w.name === sel.workspace);
+  const local = workspaceList.filter((w) => !w.exec_node);
+  const localDefault = local.find((w) => w.name === data.preselect.workspace) ?? local[0];
+  const chooseWorkspace = (name: string) => box.edit((d, s) => pickWorkspace(d, s, name));
   const workspaceOptions: CustomSelectOption[] = useMemo(
     () =>
-      workspaceList.map((w) => {
+      workspaceList.filter((w) => !w.exec_node).map((w) => {
         const cleanName = selectedNode?.isPeer
           ? displayWorkspaceForNode(w.name, { isPeer: true, label: selectedNode.shortLabel })
           : w.name;
@@ -149,7 +154,7 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
             <div className="mp-field grow">
               <span className="mp-label">机器节点</span>
               {nodeChoices.length <= 4 ? (
-                <div className="mp-seg" role="radiogroup" aria-label="机器节点" data-testid="launch-node-picker">
+                <div className="mp-seg mp-place-options" role="radiogroup" aria-label="机器节点" data-testid="launch-node-picker">
                   {nodeChoices.map((n: LaunchNodeOption) => {
                     const on = n.key === selectedNodeKey;
                     return (
@@ -199,6 +204,37 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
           <div className="mp-node-hint" role="status">{box.nodeHint}</div>
         ) : null}
 
+        {place && remote.length > 0 ? (
+          <div className="mp-row mp-exec">
+            <div className="mp-field grow">
+              <span className="mp-label">执行位置</span>
+              <div className="mp-seg mp-place-options" role="radiogroup" aria-label="执行位置">
+                {localDefault && (
+                  <button type="button" role="radio" aria-checked={!current?.exec_node}
+                    className={`mp-seg-btn${!current?.exec_node ? ' on' : ''}`}
+                    disabled={box.phase === 'sending'}
+                    onClick={() => { if (current?.exec_node) chooseWorkspace(localDefault.name); }}>
+                    {selectedNode?.isPeer ? selectedNode.shortLabel : '本机'}
+                  </button>
+                )}
+                {remote.map((w) => (
+                  <button key={w.name} type="button" role="radio" aria-checked={sel.workspace === w.name}
+                    className={`mp-seg-btn${sel.workspace === w.name ? ' on' : ''}`}
+                    disabled={box.phase === 'sending'}
+                    onClick={() => chooseWorkspace(w.name)}>
+                    远端 · {w.exec_node}{w.name !== w.exec_node ? ` / ${w.name}` : ''}
+                  </button>
+                ))}
+              </div>
+            </div>
+            {current?.exec_node && (
+              <div className="mp-exec-note" role="status">
+                模型在{selectedNode?.shortLabel ?? '主节点'}，文件读写和命令在 <strong>{current.exec_node}</strong>。
+              </div>
+            )}
+          </div>
+        ) : null}
+
         {/* 第一行：Harness 分段切换 + 供应商 */}
         <div className="mp-row">
           <div className="mp-field">
@@ -217,6 +253,7 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
                       role="radio"
                       aria-checked={on}
                       className={`mp-seg-btn${on ? ' on' : ''}`}
+                      disabled={!!current?.exec_node && h.value !== 'agy'}
                       onClick={() => box.edit((d, s) => pickHarness(d, s, h.value))}
                     >
                       <HealthDot health={hHealth} />
@@ -353,7 +390,7 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
         {/* 附加配置区（普通话题：工作区、运行方式、工作模式、脱敏） */}
         {modes.length || place || m?.redaction ? (
           <div className="mp-extras">
-            {place ? (
+            {place && !current?.exec_node ? (
               <div className="mp-extra-item">
                 <span className="mp-label">工作区</span>
                 <CustomSelect
@@ -363,11 +400,11 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
                   searchPlaceholder="搜索工作区…"
                   options={workspaceOptions}
                   value={sel.workspace}
-                  onPick={(v: string) => box.edit((d, s) => pickWorkspace(d, s, v))}
+                  onPick={chooseWorkspace}
                 />
               </div>
             ) : null}
-            {place ? (
+            {place && !current?.exec_node ? (
               <div className="mp-extra-item">
                 <span className="mp-label">运行方式</span>
                 <CustomSelect

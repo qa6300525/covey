@@ -300,12 +300,17 @@ def summary_block(choice, lines):
 
 
 def launch_form_card(token, *, model, choices, effort, workspace, names, run_mode, topic_tag='', notice='',
-                     work_mode='', redaction='off', expanded=False, page='', devices=None):
+                     work_mode='', redaction='off', expanded=False, page='', devices=None, remote=None):
     """The launch card under the panels' title bar: the summary (summary_block), the settings list folded under
     ADJUST_TITLE (``expanded`` after a choice on it; ``page``, a row drawn open), then 其他目录… and 开始任务 in the
     form. Its token routes every callback to the record build_launch_card saved. ``devices``: the title of the device
     each of the ``names`` that is a device's workspace is on; the summary and the 工作区 row name it."""
     devices = devices or {}
+    remote = remote or {}
+    labels = {name: f'{name} · {title}' for name, title in devices.items()}
+    labels.update({name: f'远端执行 {node}' + (f' / {name}' if name != node else '') for name, node in remote.items()})
+    location = labels[workspace] if workspace in remote else (
+        f'工作区 {workspace}' + (f' · 设备 {devices[workspace]}' if workspace in devices else ''))
     title = '开始任务'
     choice = choices.get(model, {})
     lost = unredacted(choice, redaction)  # 脱敏 on, a model that cannot: said, and asked once more.
@@ -318,15 +323,15 @@ def launch_form_card(token, *, model, choices, effort, workspace, names, run_mod
                                   limit=limit) if choice else []
         if choice.get('redaction'):
             settings.append(redaction_setting('redaction', REDACTION_ACTION, 'on' if redaction == 'on' else 'off'))
-        settings += [workspace_setting('workspace', WORKSPACE_ACTION, workspace, names,
-                                       last=[(MANAGE_OPTION, '⚙️ 添加或管理工作区…')],
-                                       labels={name: f'{name} · {title}' for name, title in devices.items()}),
-                     run_mode_setting('run_mode', MODE_ACTION, run_mode)]
+        settings.append(workspace_setting('workspace', WORKSPACE_ACTION, workspace, names,
+                                          last=[(MANAGE_OPTION, '⚙️ 添加或管理工作区…')], labels=labels))
+        if workspace not in remote:
+            settings.append(run_mode_setting('run_mode', MODE_ACTION, run_mode))
         rows = cut_rows(settings, [setting_row(setting, token=token, open_key=page) for setting in settings], total)
         facts = [f'思考预算 {effort_text(choice, effort)}', *(['工作模式 {}（{}）'.format(*WORK_MODES[mode])] if mode else []),
                  *([f"敏感词脱敏 {REDACTION_LABELS.get(redaction, '关')}"] if choice.get('redaction') else []),
                  *(['不脱敏'] if lost else []),
-                 f'工作区 {workspace}' + (f' · 设备 {devices[workspace]}' if workspace in devices else ''), RUN_MODES['direct'] + '运行' if run_mode == 'direct' else RUN_MODES['worktree']]
+                 location, RUN_MODES['direct'] + '运行' if run_mode == 'direct' else RUN_MODES['worktree']]
         summary = summary_block(choice, facts) if choice else md('模型目录准备中，请稍后重新打开配置。')
         adjust = fold('launch_adjust', md(grey(ADJUST_TITLE)), rows, expanded=bool(expanded or page), background='grey-50',
                       padding='0px 12px 0px 12px', spacing='0px')

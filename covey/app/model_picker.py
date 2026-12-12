@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from covey.app.card_queue import CardActionQueue
 from covey.app.form_cards import LAUNCH_FORM_LOCK
-from covey.app.launch import (device_harnesses, form_draft, form_topic_root, rebuild_launch_card, refuse_retired_form,
+from covey.app.launch import (device_harnesses, execution_nodes, form_draft, form_topic_root, rebuild_launch_card, refuse_retired_form,
                                        retired_form, retired_form_at)
 from covey.cards.launch_config import (BUDGET_ACTION, HARNESS_ACTION, MANAGE_OPTION, MODE_ACTION, MODEL_ACTION,
                                                 PAGE_ACTION, PAGES, PROVIDER_ACTION, REDACTION_ACTION, REDACTION_LABELS,
@@ -153,7 +153,8 @@ class LaunchModelPicker(CardActionQueue):
         (app/preselection.py device_fit), so the card does not start from a Harness the device lacks. Any other
         workspace leaves the selection alone; one the owner then chooses by hand is refused at 开始任务."""
         try:
-            declared = device_harnesses(load_config(ctx.state_dir, ctx.default_workdir)).get(workspace)
+            config = load_config(ctx.state_dir, ctx.default_workdir)
+            declared = ('agy',) if workspace in execution_nodes(config) else device_harnesses(config).get(workspace)
         except (OSError, ValueError):
             return
         fitted = device_fit(record['models'], record['selected_model'], declared)

@@ -5,7 +5,7 @@ import { toast } from 'sonner';
 import type { SnapshotTopic, TurnView } from '@shared/api.interface';
 import { displayWorkspaceForNode, topicNodeInfo } from '@client/src/api/peer';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { useArchiveTopic, usePeers, useRenameTopic, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
+import { useArchiveTopic, usePeers, useRenameTopic, useSettings, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
 import { errorText, shortTime } from '@client/src/lib/workbench-format';
 import { Conversation } from './Conversation';
 import { Head } from './Head';
@@ -35,6 +35,7 @@ export const TopicHead: React.FC<{
   const nav = useNavigate();
   const desktop: boolean = useIsDesktop();
   const peers = usePeers();
+  const { data: settings } = useSettings();
   const canPin: boolean = useCanPin(t?.key);
   const archiveMut = useArchiveTopic();
   const renameMut = useRenameTopic();
@@ -62,17 +63,21 @@ export const TopicHead: React.FC<{
   // 只有子 Agent 在做（v37）：页头写几个子 Agent，不写第几轮（那一轮已经结束了）
   const stateText: string = onlySubagents(t) ? `${word} · ${liveSubagents(t)} 个子 Agent` : t.round ? `${word} · 第 ${t.round} 轮` : word;
   const nodeInfo = topicNodeInfo({ key: t.key, node: node || t.node }, peers);
+  const remote = !nodeInfo.isPeer && t.harness === 'agy'
+    ? settings?.data?.launch?.workspaces.find((w) => w.name === workspace)?.exec_node
+    : undefined;
+  const location = remote ? `模型在${nodeInfo.label} · 远端执行 ${remote}` : nodeInfo.label;
   const shownWorkspace: string = displayWorkspaceForNode(workspace, nodeInfo);
   const started: string = t.started_at ? `${shortTime(t.started_at).split(' ')[0]} 起` : '';
   const meta: string = [engineText(t), shownWorkspace, started].filter(Boolean).join(' · ');
   const nodeChip = (
     <span
-      className={`a-node-chip${nodeInfo.isPeer ? ' peer' : ''}`}
-      title={nodeInfo.isPeer ? `运行节点：${nodeInfo.label}（${nodeInfo.nodeId}）` : '运行节点：主节点（本机）'}
+      className={`a-node-chip${nodeInfo.isPeer || remote ? ' peer' : ''}`}
+      title={remote ? location : nodeInfo.isPeer ? `运行节点：${nodeInfo.label}（${nodeInfo.nodeId}）` : '运行节点：主节点（本机）'}
       data-testid="topic-node-badge"
     >
       <Server aria-hidden="true" />
-      <span>{nodeInfo.label}</span>
+      <span>{location}</span>
     </span>
   );
   const archived: boolean = !!t.archived;
@@ -169,7 +174,7 @@ export const TopicHead: React.FC<{
     <Head
       title={titleNode}
       docTitle={t.number ? `T${t.number} ${t.title}` : t.title}
-      sub={desktop ? undefined : `${nodeInfo.label} · ${stateText}`}
+      sub={desktop ? undefined : `${location} · ${stateText}`}
       back={desktop ? undefined : t.project_key ? `/projects/${encodeURIComponent(t.project_key)}` : '/board'}
       tags={t.number && desktop ? <TopicBadge number={t.number} /> : undefined}
       badge={desktop ? <><Pill tone={tn} text={stateText} />{nodeChip}</> : undefined}

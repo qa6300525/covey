@@ -166,6 +166,9 @@ def switch_topic(topics, ctx, chat, form, name, model, effort, work_mode="", *, 
     A new work mode or place alone is a switch too: like any, it starts a fresh session. ``redaction``
     (True/False, None to keep it) alone only sets the topic's 敏感词脱敏, the session going on: returns None."""
     topic = read_topic(ctx)
+    from covey.app.launch import check_execution_target
+    location = place if place is not None else topic
+    check_execution_target(location.get("workdir"), name, location.get("run_mode") or "direct")
     old_app, new_app = topics.apps[topic["harness_id"]], topics.apps[name]
     topic_dir = ctx.history_path.parent
     old_sid = old_app.sessions.read_session_id(topic_dir / old_app.spec.session_filename) or ""

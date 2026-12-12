@@ -31,8 +31,8 @@ from covey.app.topics import route_locked, topic_target
 from covey.core.jobs import topic_job_records, upsert_job_record
 from covey.core.topics import load_topic, read_topic, topic_label, workspace_locked
 from covey.core.statuses import WORKTREE_STATUS
-from covey.app.launch import (CLOSED, LATEST_DEFAULTS, RETIRED_TEXT, chat_defaults_path, form_draft, rebuild_launch_card,
-                              retired_form, selected_effort)
+from covey.app.launch import (CLOSED, LATEST_DEFAULTS, RETIRED_TEXT, chat_defaults_path, check_execution_target,
+                              form_draft, rebuild_launch_card, retired_form, selected_effort)
 
 OWNER_ONLY_PATH = '仅机器人主人可以填写其他目录，请选择已保存的工作区'  # A group member's, said on the card (app/access.py).
 RUN_MODE_INVALID = '运行方式只能是原目录或独立 worktree'
@@ -170,6 +170,7 @@ def _submit_launch_form(app, ctx, event):
             raise ValueError('本话题没有待启动的消息，请先发送任务')
         timing.mark('checked')
         workspace, binding = resolve_binding(ctx.state_dir, ctx.default_workdir, selection)
+        check_execution_target(binding.value, name, run_mode)
         source = binding.workdir
         if binding.device:
             if not app.runtime.access.allows_device(event['chat_id'], binding.device):

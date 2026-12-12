@@ -1423,6 +1423,8 @@ export interface LaunchModel {
 export interface LaunchWorkspace {
   name: string;
   device: string;
+  /** 仅工具在这台机器执行，模型和话题仍在原节点。 */
+  exec_node?: string;
   harnesses: string[];
 }
 export interface LaunchPreselect {
