@@ -335,9 +335,14 @@ def launch_form_card(token, *, model, choices, effort, workspace=None, names=(),
                    for prefix, label, style in [*([(PICKER_PREFIX, '其他目录…', 'default')] if legacy else []),
                                                 (SUBMIT_PREFIX, title, 'primary_filled')]]
         head = panel_header('launch', title, f'话题 {topic_tag}' if topic_tag else '')
+        remote_note = (
+            '远端执行话题使用 Claude Code 时不支持回退一步（文件快照仅追踪本机改动）'
+            if legacy and workspace in remote and (choice.get('harness') or model.partition(':')[0]) == 'claude' else ''
+        )
         return styled_panel(head, [
             *([md(notice)] if notice else []),
             summary,
+            *([note(remote_note)] if remote_note else []),
             adjust,
             # The form holds the buttons only: each choice is recorded as made, and a directory not in the
             # list is pasted into 其他目录…'s browser (the path input went).

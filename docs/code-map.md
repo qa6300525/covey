@@ -471,7 +471,7 @@
 | `core/dispatch_records.py` | The records of the 派发卡 |
 | `core/dropped_config.py` | What a deployment configured that this release no longer uses |
 | `core/env.py` | Environment variable names: `COVEY_<X>` is the name, `LARK_BRIDGE_<X>` the old one that still works |
-| `core/exec_targets.py` | Remote execution targets for Antigravity workspaces (default off) |
+| `core/exec_targets.py` | Remote execution targets for supported Harnesses (default off) |
 | `core/extensions.py` | Optional extension packages: which are enabled, where they are found, the data and features they add |
 | `core/fact_check.py` | A turn's reply looked at against what is there, without a model (实查观测) |
 | `core/failure.py` | Why a turn did not succeed and what can be done next, in plain words |
@@ -597,6 +597,7 @@
 | `core/quota_hold.py` | A model gateway's spent daily quota, held until it resets so that new requests on it fail here at once |
 | `core/quota_sources.py` | 额度来源: who gives the snapshots core/quota.py keeps, and reading one |
 | `core/recovery.py` | What a failed, interrupted or stopped task's record allows next, decided in one place |
+| `core/remote_mcp_bridge.py` | Stdio MCP server bridging supported Harnesses to a remote executor via HTTP Keep-Alive relay |
 | `core/reply_check.py` | Deterministic readability triage, jargon/calque guards, report density checks, and fact preservation … |
 | `core/reply_state.py` | The verified reply and the outcome of one turn of Codex or dsh |
 | `core/repo_check.py` | 仓库出口检查: what a turn wrote into repositories that are not Covey's own, read for Covey's inside words |
@@ -766,7 +767,7 @@
 | `backends/agy/judge.py` | One question to Antigravity and nothing else: the background model's questions when they go to Antigravity |
 | `backends/agy/models.py` | The launch catalog of `agy models` and enabled extensions' `agy_models` hooks |
 | `backends/agy/remote_guard_hook.py` | agy PreToolUse guard hook for remote-execution workspaces (fail-closed, stdlib only) |
-| `backends/agy/remote_mcp_bridge.py` | Stdio MCP server bridging Antigravity tool calls to a remote executor via HTTP Keep-Alive relay |
+| `backends/agy/remote_mcp_bridge.py` | Compatibility re-export of `covey.core.remote_mcp_bridge` for Antigravity remote execution |
 | `backends/agy/runtime.py` | One job's turn of agy processes over stream-json (`run_stream`) |
 | `backends/agy/sessions.py` | Where Antigravity (agy) keeps its conversations on this machine, as the Bridge's session store … |
 | `backends/agy/trajectory.py` | What an Antigravity (agy) conversation did, read from its local database for a 协作 ask |
@@ -789,6 +790,7 @@
 | `backends/claude/models.py` | Public model metadata from the Claude initialization response, never account data |
 | `backends/claude/policy.py` | Explicit upstream safety signals only |
 | `backends/claude/process.py` | The Claude CLI's process and its JSONL transport |
+| `backends/claude/remote_guard_hook.py` | Claude Code PreToolUse guard hook for remote-execution workspaces (fail-closed, stdlib only) |
 | `backends/claude/rewind.py` | ↩️ 回退 on Claude Code: drop the last turn of a session and put back the files it changed |
 | `backends/claude/runtime.py` | One turn of the Claude CLI over its JSONL transport, following the official Agent SDK protocol (run_stream) |
 | `backends/claude/sessions.py` | Claude Code session store for the Lark bridge |

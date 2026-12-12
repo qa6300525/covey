@@ -147,10 +147,10 @@ class LaunchModelPicker(CardActionQueue):
         (app/launch/preselection.py device_fit), so the card does not start from a Harness the device lacks. Any other
         workspace leaves the selection alone; one the owner then chooses by hand is refused at 开始任务."""
         try:
-            from covey.app.launch.launch import execution_nodes
+            from covey.app.launch.launch import execution_harnesses
             cfg = load_config(ctx.state_dir, ctx.default_workdir)
-            remote = execution_nodes(cfg)
-            declared = ('agy',) if workspace in remote else device_harnesses(cfg).get(workspace)
+            exec_h = execution_harnesses(cfg)
+            declared = exec_h[workspace] if workspace in exec_h else device_harnesses(cfg).get(workspace)
         except (OSError, ValueError):
             return
         fitted = device_fit(record['models'], record['selected_model'], declared)

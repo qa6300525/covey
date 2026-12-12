@@ -11,6 +11,7 @@ import {
   pickProvider,
   pickWorkspace,
   providerOptions,
+  remoteHarnessesOf,
   summaryTags,
   type LaunchBox,
 } from './launch';
@@ -42,7 +43,7 @@ const Pick: React.FC<{
  *  fixedPlace（v36，负责人的换配置）：不画工作区、运行方式两行，选择里照带原值（负责人留在它读的地方）。
  *  T985 起新 Covey 的面板只有 Harness、供应商、模型、思考预算（和工作模式）：不选仓库（话题从主目录开工，用到哪个由 Covey 记下），
  *  也不选执行设备（D2Y4T）；旧 Covey（推了 workspaces）照旧多工作区、运行方式两行 */
-export type PanelBox = Pick<LaunchBox, 'data' | 'sel' | 'edit'> & { fixedPlace?: boolean };
+export type PanelBox = Pick<LaunchBox, 'data' | 'sel' | 'edit'> & { fixedPlace?: boolean; executionBlocked?: string };
 
 /** 配置面板：飞书启动卡的各行，A 版展开时、B 版一直在；话题页换配置也用它（v20） */
 export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: React.ReactNode }> = ({ box, className, foot }) => {
@@ -59,6 +60,7 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
   const hasRemoteExec: boolean = !box.fixedPlace && remoteWorkspaces.length > 0;
   const curWs = allWorkspaces.find((w) => w.name === (sel.workspace ?? ''));
   const curIsRemote: boolean = Boolean(curWs?.exec_node);
+  const allowedRemote: string[] = curIsRemote ? remoteHarnessesOf(curWs) : [];
   const filteredWorkspaces = hasRemoteExec
     ? (curIsRemote ? remoteWorkspaces : localWorkspaces)
     : allWorkspaces;
@@ -85,7 +87,7 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
     <div className={`lx-panel${className ? ` ${className}` : ''}`}>
       {/* 模型那一组：Harness、供应商、模型、思考预算，模型有的话再加工作模式（换个模型只要改这一组） */}
       <div className="st-gr cfg">
-        {row('Harness', <Pick label="Harness" options={harnessOptions(data)} value={m?.harness ?? ''} onPick={(v: string) => box.edit((d, s) => pickHarness(d, s, v))} />)}
+        {row('Harness', <Pick label="Harness" options={harnessOptions(data)} value={m?.harness ?? ''} onPick={(v: string) => box.edit((d, s) => pickHarness(d, s, v))} disabled={curIsRemote ? (v: string) => (!allowedRemote.includes(v) ? `远端 · ${curWs?.exec_node} 不支持此 Harness` : '') : undefined} />)}
         {row('供应商', <Pick label="供应商" options={providerOptions(data, m?.harness ?? '')} value={m?.provider ?? ''} onPick={(v: string) => box.edit((d, s) => pickProvider(d, s, v))} />)}
         {row('模型', <Pick label="模型" options={modelOptions(data, m?.harness ?? '', m?.provider ?? '')} value={sel.model} onPick={(v: string) => box.edit((d, s) => pickModel(d, s, v))} />)}
         {row('思考预算', <Pick label="思考预算" options={m?.budgets ?? []} value={sel.effort} onPick={(v: string) => box.edit((_d, s) => ({ ...s, effort: v }))} />)}
@@ -98,19 +100,26 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
                 '执行位置',
                 <div className="lx-switch" role="radiogroup" aria-label="执行位置">
                   <button type="button" role="radio" aria-checked={!curIsRemote} className={!curIsRemote ? 'on' : ''} onClick={() => switchExecLocation(false)}>本机</button>
-                  {remoteWorkspaces.map((w) => (
-                    <button
-                      key={w.name}
-                      type="button"
-                      role="radio"
-                      aria-checked={sel.workspace === w.name}
-                      className={sel.workspace === w.name ? 'on' : ''}
-                      onClick={() => box.edit((d, s) => pickWorkspace(d, s, w.name))}
-                    >
-                      远端 · {w.exec_node}{w.name !== w.exec_node ? ` / ${w.name}` : ''}
-                    </button>
-                  ))}
+                  {remoteWorkspaces.map((w) => {
+                    const online = w.exec_online === true;
+                    const suffix = w.exec_online === false ? '（离线）' : w.exec_online === undefined ? '（状态未确认）' : '';
+                    return (
+                      <button
+                        key={w.name}
+                        type="button"
+                        role="radio"
+                        aria-checked={sel.workspace === w.name}
+                        className={sel.workspace === w.name ? 'on' : ''}
+                        disabled={!online}
+                        title={online ? undefined : `远端 · ${w.exec_node} ${w.exec_online === false ? '已离线，请启动执行端' : '状态未确认'}`}
+                        onClick={() => box.edit((d, s) => pickWorkspace(d, s, w.name))}
+                      >
+                        远端 · {w.exec_node}{w.name !== w.exec_node ? ` / ${w.name}` : ''}{suffix}
+                      </button>
+                    );
+                  })}
                 </div>,
+                box.executionBlocked || (curIsRemote && m?.harness === 'claude' ? '远端执行话题不支持回退一步（文件快照仅追踪本机改动）' : undefined),
               )
             : null}
           {place ? row(

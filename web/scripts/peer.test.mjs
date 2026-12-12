@@ -430,13 +430,16 @@ test('useLaunchBox 路由回归：单副节点刷新失败绝不静默错投，�
       { target: 'node:win-pc', workspace: 'workspace' },
     ]);
     if (local) {
-      local.data.launch.models.push({ key: 'a', harness: 'agy', work_modes: [], budgets: [] });
-      local.data.launch.workspaces.push({ name: 'remote-project', exec_node: 'rubrics', harnesses: ['agy'] });
+      local.data.launch.models.push(
+        { key: 'a', harness: 'agy', harness_title: 'Antigravity', work_modes: [], budgets: [] },
+        { key: 'c', harness: 'claude', harness_title: 'Claude Code', work_modes: [], budgets: [] },
+      );
+      const target = { name: 'remote-project', exec_node: 'rubrics', exec_online: true, harnesses: ['agy', 'claude'] };
       nodes[0].last_sync = new Date().toISOString();
       box = hook.useLaunchBox();
       assert.ok(box.nodes.some((n) => n.key === 'node:rubrics'));
       box.selectNode('node:rubrics');
-      nodes[0].last_sync = nodes[1].last_sync = '2021-01-01T00:00:00Z';
+      local.data.launch.workspaces.push(target);
       box = hook.useLaunchBox();
       assert.deepEqual(box.nodes.map((n) => n.key), ['local', 'node:win-pc']);
       assert.ok(!box.data.workspaces.some((w) => w.name === '数据机 rubrics'));
@@ -451,6 +454,39 @@ test('useLaunchBox 路由回归：单副节点刷新失败绝不静默错投，�
       assert.ok(hook.summaryTags(box.data, box.sel, box.selectedNodeLabel).includes('远端执行 · rubrics'));
       box.send('新入口', () => {});
       assert.deepEqual(calls.at(-1), { target: 'main', workspace: 'remote-project' });
+      // Claude Code 也支持远端执行
+      box.edit((d, s) => ({ ...s, model: 'c' }));
+      box = hook.useLaunchBox();
+      assert.equal(box.sel.model, 'c');
+      box.send('Claude 远端入口', () => {});
+      assert.equal(calls.length, 4);
+      assert.deepEqual(calls.at(-1), { target: 'main', workspace: 'remote-project' });
+      local.data.launch.workspaces.push({ name: 'second', exec_node: 'win-pc', exec_online: false, harnesses: ['agy', 'claude'] });
+      box = hook.useLaunchBox();
+      assert.deepEqual(box.nodes.map((n) => n.key), ['local']);
+      box.edit((d, s) => hook.pickWorkspace(d, s, 'second'));
+      box = hook.useLaunchBox();
+      assert.match(box.executionBlocked, /win-pc.*离线/);
+      box.send('离线不发', () => {});
+      assert.equal(calls.length, 4);
+      local.data.launch.workspaces.at(-1).exec_online = true;
+      box = hook.useLaunchBox();
+      assert.equal(box.executionBlocked, undefined);
+      box.send('重新上线', () => {});
+      assert.deepEqual(calls.at(-1), { target: 'main', workspace: 'second' });
+      local.data.launch.workspaces.at(-1).exec_online = false;
+      box = hook.useLaunchBox();
+      box.send('选中后离线', () => {});
+      assert.equal(box.sel.workspace, 'second');
+      assert.equal(calls.length, 5);
+      // harnesses 为空数组时 fail-closed 拦截发送（不回退放行）
+      local.data.launch.workspaces.push({ name: 'broken-remote', exec_node: 'broken', exec_online: true, harnesses: [] });
+      box = hook.useLaunchBox();
+      box.edit((d, s) => hook.pickWorkspace(d, s, 'broken-remote'));
+      box = hook.useLaunchBox();
+      box.send('坏配置不发', () => {});
+      assert.equal(calls.length, 5);
+      assert.ok(messages.some((m) => typeof m === 'string' && m.includes('没有可用的 Harness')));
     }
   }
 

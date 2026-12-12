@@ -16,8 +16,8 @@ from unittest import mock
 
 from covey.backends.agy import bridge as agy_bridge, home as agy_home
 from covey.backends.agy import home as agy_home_mod
-from covey.backends.agy import remote_guard_hook, remote_mcp_bridge
-from covey.core import exec_targets
+from covey.backends.agy import remote_guard_hook
+from covey.core import exec_targets, remote_mcp_bridge
 from covey.core.harness import BridgeContext, LEAD, READ, TOOL_LIMIT
 
 
@@ -86,6 +86,7 @@ class ExecTargetsConfigTest(unittest.TestCase):
 
         with mock.patch.dict(os.environ, env, clear=False):
             os.environ.pop("COVEY_EXEC_TARGETS", None)
+            os.environ.pop("LARK_BRIDGE_EXEC_TARGETS", None)
             ctx = _make_ctx(self.root / "state", self.workdir)
             self.assertIsNone(agy_bridge.remote_target(ctx))
             self.assertEqual(agy_bridge.settings_args(ctx), [])

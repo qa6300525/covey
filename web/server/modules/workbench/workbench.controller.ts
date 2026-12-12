@@ -40,6 +40,7 @@ import type {
 import { MEMORY_KEY_RE, PLUGIN_ID_RE, ROOM_LIMIT_MAX, ROOM_ROLES, ROOM_SCOPES, TURNS_LIMIT_MAX } from '@shared/api.interface';
 import { contentDisposition, inlineMediaMime, parseByteRange, planPartSlices, type ByteRange, type PartSlice } from './workbench.download';
 import { memory } from './workbench.guard';
+import { WorkbenchExecService } from './workbench.exec.service';
 import { WorkbenchImagesService } from './workbench.images.service';
 import { imageTiming } from './workbench.images.read';
 import { isPluginHeavyReadAction, isPluginReadAction } from './workbench.plugins';
@@ -86,7 +87,13 @@ export class WorkbenchController {
     private readonly svc: WorkbenchQueryService,
     private readonly images: WorkbenchImagesService,
     private readonly uploads: WorkbenchUploadsService,
+    private readonly exec: WorkbenchExecService,
   ) {}
+
+  private async onlineExecutors(): Promise<Set<string>> {
+    const { nodes } = await this.exec.listNodes();
+    return new Set(nodes.filter((n) => n.online).map((n) => n.node));
+  }
 
   /** 当前登录的人：页面左下角头像用。没有名字就是 null，页面画中性图标。
    *  id（T992）：登录身份的编号，页面只拿它算哈希、给首屏本地快照的键分身份（cv/snapCache.ts）；旧服务端没有，页面就只认名字 */
@@ -120,7 +127,22 @@ export class WorkbenchController {
   settings(@Req() req: Request, @Res() res: Response): Promise<void> {
     mustBeOwner(req);
     const node: string = nodeOf(req);
-    return respond<SettingsResponse | null>(req, res, () => this.svc.settings(node), { etag: true });
+    return respond<SettingsResponse | null>(
+      req,
+      res,
+      async () => {
+        const settings = await this.svc.settings(node);
+        const workspaces = settings?.data.launch?.workspaces;
+        if (workspaces?.some((w) => w.exec_node)) {
+          const online = await this.onlineExecutors();
+          for (const w of workspaces) {
+            if (w.exec_node) w.exec_online = online.has(w.exec_node);
+          }
+        }
+        return settings;
+      },
+      { etag: true },
+    );
   }
 
   /** v52：主目录的文件（AGENTS.md 全文和自己的约定、快照、操作记录、仓库 AGENTS.md 的预览）；Covey 还没推过就是 null。
@@ -511,7 +533,7 @@ export class WorkbenchController {
   }
 
   @Post('outbox')
-  outbox(
+  async outbox(
     @Req() req: Request,
     @Res() res: Response,
     @Body() body: OutboxRequest,
@@ -534,6 +556,13 @@ export class WorkbenchController {
     const stale: string = body?.kind === 'say' ? staleRefusal(req.headers[WEB_BUILD_HEADER.toLowerCase()], servedBuild()) : '';
     if (stale) throw new ConflictException(stale);
     const node: string = nodeOf(req);
+    if (body.kind === 'launch') {
+      const launch = (await this.svc.settings(node))?.data.launch;
+      const target = launch?.workspaces?.find((w) => w.name === body.payload.workspace)?.exec_node;
+      if (target && !(await this.onlineExecutors()).has(target)) {
+        throw new ConflictException(`远端 · ${target} 已离线，请启动执行端后再发送`);
+      }
+    }
     const waitMs: number = body?.kind === 'plugin_op' && isPluginReadAction(action)
       ? waitSeconds(wait, OUTBOX_WAIT_MAX) * 1000
       : 0;

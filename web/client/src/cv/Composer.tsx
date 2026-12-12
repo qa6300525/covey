@@ -575,7 +575,7 @@ export const Composer: React.FC<{
   const sendable: boolean = onSubmit
     ? !!canSubmit
     : fresh
-      ? !!text.trim() && box?.phase !== 'sending' && att.ready
+      ? !!text.trim() && box?.phase !== 'sending' && !box?.executionBlocked && att.ready
       : hasDraft && att.ready && !route?.blocked;
   const onKeyDown = useComposerKeys({ big, setBig, route, sendOnEnter, modQueue, submit, caret, change, fromShown, onUpArrowRecall });
   const richOnKey = (e: KeyboardEvent): boolean => {

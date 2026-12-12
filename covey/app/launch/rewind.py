@@ -28,7 +28,7 @@ from covey.app.binding import busy_reason, marker_path, read_marker, retire_open
 from covey.app.form_cards import click_token, publish_form, refused, replace_form_card
 from covey.cards.elements import notice_card
 from covey.cards.rewind import CANCEL, CONFIRM, KINDS, OPEN, UNDO, done_card, rewind_card
-from covey.core import by_line
+from covey.core import by_line, exec_targets
 from covey.core.harness import backend_capabilities
 from covey.core.jobs import upsert_job_record
 from covey.app.menu_panel import valid_token
@@ -100,6 +100,11 @@ def latest_turn(state_dir, topic_id, chat, session_id):
 
 def check_rewind(topics, app, ctx, chat, job_id):
     """(the job's record, the session) when the turn of ``job_id`` can go back now; ValueError saying why not."""
+    target, config_error = exec_targets.resolve(getattr(ctx, "workdir", None))
+    if config_error:
+        raise ValueError(config_error)
+    if target is not None:
+        raise ValueError(f"远端执行（{target.node}）的话题不支持回退一步（文件快照仅追踪本机改动）")
     if not backend_capabilities(app.backend, ctx).rewind:
         raise ValueError(UNSUPPORTED)
     if proxy_topic(ctx):

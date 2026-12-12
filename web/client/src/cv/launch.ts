@@ -61,17 +61,24 @@ export function pickModel(d: LaunchData, sel: Sel, key: string): Sel {
   const m: LaunchModel | undefined = modelOf(d, key);
   return m && m.key !== sel.model ? withModel(m, sel) : sel;
 }
+export function remoteHarnessesOf(ws: LaunchWorkspace | undefined): string[] {
+  if (!ws?.exec_node) return [];
+  if (Array.isArray(ws.harnesses)) return ws.harnesses;
+  return ['agy', 'claude'];
+}
+
 /** 规则 4：换工作区 */
 export function pickWorkspace(d: LaunchData, sel: Sel, name: string): Sel {
   const ws: LaunchWorkspace | undefined = workspaceOf(d, name);
   let next: Sel = { ...sel, workspace: name };
   if (!ws) return next;
   const cur: LaunchModel | undefined = modelOf(d, sel.model);
-  if (ws.harnesses.length && cur && !ws.harnesses.includes(cur.harness)) {
-    const m: LaunchModel | undefined = d.models.find((x: LaunchModel) => ws.harnesses.includes(x.harness));
+  const allowed: string[] = ws.exec_node ? remoteHarnessesOf(ws) : ws.harnesses;
+  if (allowed.length && cur && !allowed.includes(cur.harness)) {
+    const m: LaunchModel | undefined = d.models.find((x: LaunchModel) => allowed.includes(x.harness));
     if (m) next = withModel(m, next);
   }
-  if (ws.device) next = { ...next, run_mode: 'direct' };
+  if (ws.device || ws.exec_node) next = { ...next, run_mode: 'direct' };
   return next;
 }
 export const onDevice = (d: LaunchData, sel: Sel): boolean => !!workspaceOf(d, sel.workspace)?.device;
@@ -135,6 +142,8 @@ export interface LaunchBox {
   edit: (f: (d: LaunchData, s: Sel) => Sel) => void;
   phase: Phase;
   message: string;
+  /** 所选远端执行目标离线或状态未确认时阻止发送的提示 */
+  executionBlocked?: string;
   /** 发出；done 时调用 onDone（清输入框）；之后等话题出现在快照里再跳过去 */
   send: (text: string, onDone: () => void, files?: SayFile[]) => void;
 }
@@ -157,12 +166,34 @@ export function useLaunchBox(projectKey?: string | null): LaunchBox | null {
   const data: LaunchData | undefined = settings?.data?.launch;
   if (!data) return null;
   const kept: Sel | null = st.touched && modelOf(data, st.touched.model) ? st.touched : null;
-  const sel: Sel = kept ?? data.preselect;
+  const rawSel: Sel = kept ?? data.preselect;
+  const workspace: LaunchWorkspace | undefined = rawSel.workspace ? workspaceOf(data, rawSel.workspace) : undefined;
+  const execNode: string | undefined = workspace?.exec_node;
+  const executionBlocked: string | undefined = execNode && !workspace?.exec_online
+    ? `远端 · ${execNode} ${workspace?.exec_online === false ? '已离线，请启动执行端' : '状态未确认，请稍后重试'}`
+    : undefined;
+  const sel: Sel = execNode && rawSel.workspace ? pickWorkspace(data, rawSel, rawSel.workspace) : rawSel;
   const edit = (f: (d: LaunchData, s: Sel) => Sel): void => put({ touched: f(data, sel) });
   const targetProject: string | undefined = projectKey && data.supports_project ? projectKey : undefined;
   const send = (text: string, onDone: () => void, files: SayFile[] = []): void => {
     const value: string = text.trim();
-    if (!value || phase === 'sending') return;
+    if (!value || phase === 'sending' || executionBlocked) return;
+    if (execNode) {
+      const allowedRemote = remoteHarnessesOf(workspace);
+      const curHarness = modelOf(data, sel.model)?.harness ?? '';
+      if (!allowedRemote.includes(curHarness)) {
+        setPhase('failed');
+        if (!allowedRemote.length) {
+          setMessage(`远端执行 ${execNode} 当前没有可用的 Harness（请检查 exec_targets.json 配置）`);
+        } else {
+          const names = allowedRemote
+            .map((h) => data.models.find((m) => m.harness === h)?.harness_title ?? h)
+            .join(' / ');
+          setMessage(`远端执行 ${execNode} 需要 ${names}，当前没有可用模型`);
+        }
+        return;
+      }
+    }
     const payload: LaunchPayload = launchPayload(data, sel, value, files, onDevice(data, sel), targetProject);
     setPhase('sending');
     setMessage('');
@@ -237,6 +268,7 @@ export function useLaunchBox(projectKey?: string | null): LaunchBox | null {
     edit,
     phase,
     message,
+    executionBlocked,
     send,
   };
 }

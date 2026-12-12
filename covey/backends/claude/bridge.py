@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from covey.core import extensions, gates, gateways, home, topic_wake
+from covey.core import exec_targets, extensions, gates, gateways, home, topic_wake
 from covey.core.budgets import default_level
 from covey.core.harness import BackendRuntime, HarnessCapabilities, HARNESS_REGISTRY, for_device
 
@@ -38,7 +38,7 @@ from covey.backends.claude.models import (
     with_extension_models,
 )
 from covey.backends.claude import rewind, upstream
-from covey.backends.claude.argv import TURN_HOOKS, merge_hooks
+from covey.backends.claude.argv import TURN_HOOKS, merge_hooks, remote_read_only, remote_resolution, remote_target
 from covey.backends.gateway.catalog import PLACEHOLDER_KEY, gateway_relay, with_loopback_no_proxy
 from covey.core.providers import missing_gateway, provider_of, retired_provider, retired_provider_notice
 
@@ -242,12 +242,30 @@ class ClaudeBackend(BackendRuntime):
         env = child_process_env(ctx.workdir, device=process_device(ctx))
         env.update(home.env(ctx))  # COVEY_HOME, COVEY_TOPIC, COVEY_STATE and <数据根>/bin on PATH (core/home.py).
         env.setdefault(GATEWAY_MODELS_ENV, "1")
-        # Every turn backs up the files it edits, so ↩️ 回退 can put them back (backends/claude/rewind.py).
-        env.setdefault(rewind.FILE_CHECKPOINTS_ENV, "1")
+        target, config_error = remote_resolution(ctx)
+        if target is None and not config_error:
+            # Every local turn backs up the files it edits, so ↩️ 回退 can put them back (backends/claude/rewind.py).
+            env.setdefault(rewind.FILE_CHECKPOINTS_ENV, "1")
         window = ctx.options.get("auto_compact_window")
         if window:
             env[AUTO_COMPACT_ENV] = str(window)
         return env
+
+    def start_refusal(self, ctx: BridgeContext):
+        """Refuse a remote-execution turn before Claude Code starts when config is broken, harness is disallowed, or node is offline."""
+        if device_of(ctx):
+            return None
+        target, config_error = remote_resolution(ctx)
+        if config_error:
+            return ("workdir_missing", config_error, 0.0)
+        if target is not None:
+            refused = exec_targets.harness_refusal(target, "claude")
+            if refused:
+                return ("workdir_missing", refused, 0.0)
+            ok, reason = exec_targets.probe_online(target)
+            if not ok:
+                return ("workdir_missing", reason, 0.0)
+        return None
 
     def wrap_argv(self, argv: list[str], ctx: BridgeContext) -> list[str]:
         if device_of(ctx):  # The device's login shell is the spawn request's ``shell`` (core/device_link.py).
@@ -259,6 +277,12 @@ class ClaudeBackend(BackendRuntime):
     def capabilities(self, ctx):
         from covey.backends.claude.process import IMAGE_FRAME
         from covey.core.attachments import MAX_IMAGE_BYTES
+        target, config_error = remote_resolution(ctx)
+        remote_active = target is not None or bool(config_error)
+        provided = {gates.STOP_COMMAND, gates.HANDOFF_SUMMARY, gates.SUBAGENT_REPORT,
+                    gates.COMPACT_SESSION, gates.POLICY_SIGNALS, gates.QUOTA_REFINE, gates.ONE_SHOT}
+        if not remote_active:
+            provided.add(gates.FORK_AT)
         return for_device(HarnessCapabilities(
             # question_mode, question_tool: backends/claude/control.py answers the root's AskUserQuestion, its turn open.
             question_mode=gates.LIVE, question_tool="AskUserQuestion", steer=gates.LIVE, steer_reads=True,
@@ -266,7 +290,7 @@ class ClaudeBackend(BackendRuntime):
             # renders them again from the invocation's own (Claude Code 2.1.331, app/memory/rules_sent.py).
             system_rules=gates.COMPACTION, retry=frozenset(gates.RETRIES),
             # 协作 asks held to CONSULT in a fork (C8 on the installed CLI: tests/test_collab_c8.py).
-            consult=True, read_only=True, bridge_tools=True, native_fork=True, rewind=True, session_files=True,
+            consult=True, read_only=True, bridge_tools=True, native_fork=True, rewind=not remote_active, session_files=True,
             compaction=True,
             # tool_budget: TurnHooks' PostToolUse reminds the butler, its PreToolUse refuses past the budget.
             tool_budget=gates.HOOK, images=(MAX_IMAGE_BYTES, IMAGE_FRAME),
@@ -274,8 +298,7 @@ class ClaudeBackend(BackendRuntime):
             # resume_at fork a session at one of its prompts (backends/claude/rewind.py); policy_signals: its explicit
             # upstream safety signals (backends/claude/policy.py); quota_refine: a failure read with its login's quota
             # snapshot (app/turns/quota_failure.py); one_shot: the Bridge's own one-shot of it (app/butler/track_judge.py).
-            provides=frozenset({gates.STOP_COMMAND, gates.HANDOFF_SUMMARY, gates.SUBAGENT_REPORT, gates.FORK_AT,
-                                gates.COMPACT_SESSION, gates.POLICY_SIGNALS, gates.QUOTA_REFINE, gates.ONE_SHOT})), ctx)
+            provides=frozenset(provided)), ctx)
 
     def _catalog_with_extras(self, ctx, refresh: bool = False):
         try:
@@ -453,6 +476,14 @@ class ClaudeBackend(BackendRuntime):
         return rewind.rewind_files(self, ctx, session_id, prompt_uuid, self.child_env(ctx))
 
     def prompt_runtime_note(self, ctx: BridgeContext) -> str:
+        target = remote_target(ctx)
+        if target is not None:
+            root_note = f"（根目录 {target.remote_root}）" if target.remote_root else ""
+            if remote_read_only(ctx):
+                return (f"Claude Code 远端只读模式：模型运行在本机，仅允许通过 win_exec MCP 只读访问节点 {target.node}{root_note}；"
+                        "远端写入/命令与本机写/命令工具均已被移除并硬拦截，不支持回退一步")
+            return (f"Claude Code 远端执行模式：模型运行在本机，所有远端代码读写与命令通过 win_exec MCP 发往节点 {target.node}{root_note}；"
+                    "本机工作区为空占位目录，本机命令与非白名单文件读写已被守卫硬拦截；本话题不支持回退一步（文件快照仅追踪本机改动）")
         if ctx.skip_permissions:
             return "Claude Code 权限模式：bypass（--dangerously-skip-permissions）"
         # backends/claude/control.py answers the root AskUserQuestion and denies anything else.

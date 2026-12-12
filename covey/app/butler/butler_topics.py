@@ -1069,7 +1069,7 @@ def plan_start(env, args, settings):
         if refused:
             return refused
     try:
-        repos = declared_repos(env.state_dir, args.get("repos"), workspace=named)
+        repos = declared_repos(env.state_dir, args.get("repos"), workspace="" if args.get("_scheduled") is True else named)
     except ValueError as exc:
         return f"没有开话题：{exc}"
     from covey.app.launch.launch_submit import home_binding
@@ -1081,6 +1081,11 @@ def plan_start(env, args, settings):
         raw_ws = config["workspaces"].get(named)
         if raw_ws and not device_refusal(named, str(raw_ws)):
             workspace, workdir, home_start = named, str(raw_ws), False
+    from covey.app.launch.launch import check_execution_target
+    try:
+        check_execution_target(workdir, found["harness"], "direct")
+    except ValueError as exc:
+        return str(exc)
     plan = {"harness": found["harness"], "model": found["model"], "model_key": found["model_key"],
             "effort": found["effort"], "work_mode": getattr(base, "work_mode", "") or "", "workspace": workspace,
             "workdir": workdir, "run_mode": "direct", "repos": repos, "home_start": home_start}

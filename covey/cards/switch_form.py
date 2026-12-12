@@ -51,12 +51,19 @@ UNCHANGED = "先改一项再点确认更换"
 # The subtitle's second half on a card at the private chat's top level (``top_level``, opened from a relay card there,
 # app/launch/harness_switch.py): a top-level message is the butler's, a reply to this card the topic's.
 TOP_SUBTITLE = "确认后回复这张卡接着做"
+REMOTE_REWIND_NOTE = "远端执行话题使用 Claude Code 时不支持回退一步（文件快照仅追踪本机改动）"
 
 
 def offered(form):
     """The models the card offers: all of them, each naming its Harness (a record from before the Harness select: its
-    route key's)."""
-    return {key: {"harness": key.partition(":")[0], **entry} for key, entry in form["models"].items()}
+    route key's); when ``remote_harnesses`` restricts the selected workspace, only those Harnesses."""
+    models = {key: {"harness": key.partition(":")[0], **entry} for key, entry in form["models"].items()}
+    workspace = form.get("selected_workspace") or form.get("workspace") or ""
+    remote_harnesses = form.get("remote_harnesses") or {}
+    if not form.get("lead") and workspace in remote_harnesses:
+        allowed = set(remote_harnesses[workspace] or ())
+        return {key: entry for key, entry in models.items() if harness_of(key, entry) in allowed}
+    return models
 
 
 def place(workspace, run_mode):
@@ -116,8 +123,11 @@ def switch_settings(form, limit=None):
     names = form.get("workspaces") or [workspace]
     if form.get("lead") or form.get("no_place"):
         return settings  # A project's lead stays where it reads; a card of the home start has no place to choose.
-    settings += [workspace_setting("workspace", WORKSPACE, workspace, names),
-                 run_mode_setting("run_mode", RUN_MODE, form.get("selected_run_mode") or "direct")]
+    remote = form.get("remote") or {}
+    labels = {name: f"远端执行 {node}" + (f" / {name}" if name != node else "") for name, node in remote.items()}
+    settings.append(workspace_setting("workspace", WORKSPACE, workspace, names, labels=labels))
+    if workspace not in remote:
+        settings.append(run_mode_setting("run_mode", RUN_MODE, form.get("selected_run_mode") or "direct"))
     return settings
 
 
@@ -147,6 +157,10 @@ def switch_card(form, settings, total):
     elements.append(settings_block(cut_rows(settings, [setting_row(setting, token=token, open_key=form.get("page") or "",
                                                                    changed=setting.label in changed, stamp=stamp)
                                                        for setting in settings], total)))
+    workspace = form.get("selected_workspace") or form.get("workspace") or ""
+    remote = form.get("remote") or {}
+    if not lead and workspace in remote and harness_of(model, form["models"].get(model) or {}) == "claude":
+        elements.append(note(REMOTE_REWIND_NOTE))
     if form.get("active_task"):
         elements.append(note(LEAD_BUSY if lead else "任务排队或运行中暂不可切换：请先在任务卡点击「停止」，待停止后再确认。"))
     if form.get("notice"):

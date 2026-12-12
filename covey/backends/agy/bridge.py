@@ -310,6 +310,9 @@ class AntigravityBackend(BackendRuntime):
         if config_error:
             return ("workdir_missing", config_error, 0.0)
         if target is not None:
+            refused = exec_targets.harness_refusal(target, "agy")
+            if refused:
+                return ("workdir_missing", refused, 0.0)
             ok, reason = exec_targets.probe_online(target)
             if not ok:
                 return ("workdir_missing", reason, 0.0)

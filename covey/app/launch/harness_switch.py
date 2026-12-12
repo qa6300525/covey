@@ -84,17 +84,20 @@ LEAD_NEXT = ("负责人下一轮起由新会话接着做：它重新读一遍专
 NO_LEAD_MODEL = "现在没有能当负责人的模型：要能接 Bridge 工具的 Harness（网页设置「模型」里管家一段能选的那些），在 harnesses.json 里启用一个。"
 
 
-def other_harness_key(topics, state_dir, sel, topic) -> str:
+def other_harness_key(topics, state_dir, sel, topic, *, allowed_harnesses=None) -> str:
     """The menu entry 换个 Harness preselects (#36): the first in the card's order (the chat's recent ones first,
     app/launch/preselection.py switch_selection) on another Harness than the topic's that can take a task now
-    (app/availability.py usable); '' for none. The owner still confirms the switch."""
+    (app/availability.py usable); '' for none. ``allowed_harnesses`` (not None): only Harnesses in that set."""
     from covey.app import availability
     from covey.core.menu_choice import harness_of
 
+    allowed = None if allowed_harnesses is None else set(allowed_harnesses)
     usable = {}
     for key, entry in sel.choices.items():
         name = harness_of(key, entry)
         if name == topic.get("harness_id"):
+            continue
+        if allowed is not None and name not in allowed:
             continue
         if name not in usable:
             usable[name] = availability.usable(topics.runtime, state_dir, name)
@@ -317,6 +320,8 @@ class HarnessSwitch(CardActionQueue):
             return False  # A card drawn since the home start has neither row: a stale tap moves nothing.
         elif kind == WORKSPACE and option in (record.get("workspaces") or ()):
             record["selected_workspace"] = option
+            if option in (record.get("remote") or {}):
+                record["selected_run_mode"] = "direct"
         elif kind == RUN_MODE and option in RUN_MODES:
             record["selected_run_mode"] = option
         else:
@@ -511,12 +516,15 @@ class HarnessSwitch(CardActionQueue):
                     alias = place["workdir"].split(":", 1)[0]
                     if not self.topics.runtime.access.allows_device(chat, alias):
                         raise ValueError(f"设备 {alias} 不允许在这个聊天里使用（devices.json 的 spaces）")
-                # Where the topic runs after the switch: its Harness must be one that device declares.
+                # Where the topic runs after the switch: its Harness must be one that device or remote target declares.
                 where = place["workdir"] if isinstance(place, dict) else str(topic.get("workdir") or "")
                 if devices.is_device_value(where):
                     refused = devices.undeclared_refusal(where.split(":", 1)[0], name, choice.get("title") or name)
                     if refused:
                         raise ValueError(refused.replace("任务尚未启动", "话题配置没有改变"))
+                else:
+                    from covey.app.launch.launch import check_execution_target
+                    check_execution_target(where, name, "direct")
                 # A lead with a turn queued or running is switched all the same: 停止本轮并更换 (``force``, the button of a card
                 # drawn while it ran) stops that turn first, a 确认更换 of a card drawn before it began waits for it.
                 busy = bool(lead_of(record)) and active_task(self.topics, ctx.state_dir, record["topic_id"])

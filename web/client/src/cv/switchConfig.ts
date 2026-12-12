@@ -48,6 +48,16 @@ export function switchBlock(d: LaunchData, base: SwitchSel, sel: SwitchSel, runn
   if (lead && m.bridge_tools !== true) return LEAD_ONLY;
   if (!changedFields(base, sel).length) return '';
   if (lead) return '';
+  const ws = (d.workspaces ?? []).find((w) => w.name === sel.workspace);
+  if (ws?.exec_node) {
+    const allowed = Array.isArray(ws.harnesses) ? ws.harnesses : ['agy', 'claude'];
+    if (!allowed.includes(m.harness)) {
+      if (!allowed.length) {
+        return `远端执行 ${ws.exec_node} 当前没有可用的 Harness（请检查 exec_targets.json 配置）`;
+      }
+      return `远端执行 ${ws.exec_node} 暂不支持 ${m.harness_title}，请改选支持远端执行的 Harness`;
+    }
+  }
   // 原地回到话题现在的 worktree 不用新建；换工作区或从原目录换过去都要新建，只有飞书的换配置卡能建
   // 只有旧 Covey（有 workspaces、run_mode）才有这条；新 Covey 没有运行方式
   if (!isRepoMode(d) && sel.run_mode === 'worktree' && !(base.run_mode === 'worktree' && base.workspace === sel.workspace)) {

@@ -16,12 +16,13 @@ the new model gets the last rounds instead.
 """
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import subprocess
 import time
 import uuid
 
-from covey.backends.claude.argv import stream_argv, turn_env
+from covey.backends.claude.argv import remote_turn_files, stream_argv, turn_env
 from covey.backends.claude.process import INITIALIZE_SECONDS, TRANSPORT_FAILURES, ClaudeProcess
 from covey.backends.claude.sessions import ClaudeSessionStore, claude_projects_root
 from covey.core.harness import UUID_RE, JobCancelled
@@ -43,8 +44,13 @@ def summarize(backend, ctx, session_id, prompt, env, *, cancel=None, seconds=SUM
     ctx = dataclasses.replace(ctx, timeout=seconds, skip_permissions=False,
                               options={**options, "fork_session": session_id})
     fork, process = "", None
+    remote_stack = contextlib.ExitStack()
     try:
-        process = ClaudeProcess(stream_argv(backend, ctx, None), ctx, turn_env(ctx, env), cancel=cancel)
+        target, remote_files = remote_stack.enter_context(remote_turn_files(ctx, read_only=True))
+        process = ClaudeProcess(
+            stream_argv(backend, ctx, None, remote_files=remote_files),
+            ctx, turn_env(ctx, env, remote_target=target), cancel=cancel,
+        )
         process.initialize()
         process.send({"type": "user", "uuid": str(uuid.uuid4()), "session_id": "default", "parent_tool_use_id": None,
                       "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}})
@@ -85,8 +91,12 @@ def summarize(backend, ctx, session_id, prompt, env, *, cancel=None, seconds=SUM
     except (OSError, ValueError) as exc:
         return "", f"出错（{type(exc).__name__}）"
     finally:
-        if process is not None:
-            process.close()
+        # Close the Claude subprocess BEFORE deleting temp remote-exec/remote-guard files.
+        try:
+            if process is not None:
+                process.close()
+        finally:
+            remote_stack.close()
         drop_fork(ctx, env, fork, session_id)
 
 

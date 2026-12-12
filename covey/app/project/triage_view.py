@@ -37,7 +37,9 @@ def pack_block(state_dir, project) -> str:
     """The lead's 状态 block of the questions held for it: empty when there are none (and without the switch)."""
     if not triage.enabled():
         return ""
-    rows = held_questions(state_dir, set(project.get("threads") or ()))
+    pid = str(project.get("id") or "")
+    rows = [item for item in held_questions(state_dir, set(project.get("threads") or ()))
+            if not pid or triage.of(item[1]).get("project") == pid]
     if not rows:
         return ""
     now, out = time.time(), []

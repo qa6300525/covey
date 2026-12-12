@@ -127,11 +127,13 @@ def catalog(env, ctx, chat, choices=None) -> dict:
     from covey.core import exec_targets, projects
     remote_workspaces = []
     if exec_targets.enabled():
-        from covey.app.launch.launch import execution_nodes
+        from covey.app.launch.launch import execution_harnesses, execution_nodes
         cfg, _, _ = workspace_config(env, ctx, chat)
         remote = execution_nodes(cfg)
+        remote_harnesses = execution_harnesses(cfg)
         remote_workspaces = [
-            {"name": name, "path": str(cfg["workspaces"][name]), "harnesses": ["agy"], "exec_node": node}
+            {"name": name, "path": str(cfg["workspaces"][name]),
+             "harnesses": list(remote_harnesses.get(name) or ()), "exec_node": node}
             for name, node in remote.items()
         ]
     return {"models": models, "supports_project": bool(projects.enabled()),

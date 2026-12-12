@@ -687,7 +687,7 @@ COUNCIL_READ_ONLY_SETTINGS = {"permissions": {"deny": [
 # workspace (the directory it starts in) without this; what it may do there is still its toolPermission's.
 OUTSIDE = {"allowNonWorkspaceAccess": True}
 
-REMOTE_MCP_BRIDGE = Path(__file__).with_name("remote_mcp_bridge.py")
+REMOTE_MCP_BRIDGE = Path(exec_targets.__file__).with_name("remote_mcp_bridge.py")
 REMOTE_GUARD_HOOK = Path(__file__).with_name("remote_guard_hook.py")
 REMOTE_GUARD_HOOK_NAME = "covey-remote-exec"
 REMOTE_EXEC_SETTINGS = {"permissions": {"deny": ["command(*)", "run_command(*)"]}}
@@ -845,8 +845,9 @@ class Homes:
 
     def remote_env(self, env, target):
         """PrivateHome for a remote-execution workspace: isolated win_exec MCP + fail-closed PreToolUse guard."""
-        if target.config_error:
-            raise RuntimeError(target.config_error)
+        refused = exec_targets.harness_refusal(target, "agy")
+        if refused:
+            raise RuntimeError(refused)
         read_only = remote_read_only(self.ctx)
         key = str(getattr(self.ctx, "topic_id", "") or "")
         real_home = Path(env.get("HOME") or Path.home())
