@@ -530,10 +530,26 @@ class MoveTriageTest(MoveCase):
                 ack = self.run_move("op-m-triage-fail", from_project=PID)
         self.assertEqual(ack["state"], "done", ack)
         self.assertNotIn("已转给你处理", ack["message"])
-        self.assertIn("卡片暂未送出", ack["message"])
+        self.assertIn("卡片暂未送出，请在话题里重新投递", ack["message"])
+        self.assertNotIn("自动重试", ack["message"])
         saved = read_object(qpath)
         self.assertEqual(triage.state(saved), triage.ESCALATED)
         self.assertTrue(saved["display_pending"])
+
+    def test_web_move_checkpoint_question_card_failure_guides_manual_redelivery(self):
+        """检查点问题发卡失败后不会自动重显（reshow_due=False），网页必须仅指引手动重新投递而非等自动重试。"""
+        qpath = self._write_held_question(token="q_fail_ckpt", pid=PID)
+        with mock.patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_TRIAGE": "1"}):
+            with mock.patch.object(triage_flow, "show", return_value=False):
+                ack = self.run_move("op-m-triage-ckpt-fail", from_project=PID)
+        self.assertEqual(ack["state"], "done", ack)
+        self.assertTrue(
+            ack["message"].endswith("；原专项分流中的问题已撤回分流，但卡片暂未送出，请在话题里重新投递"),
+            ack["message"],
+        )
+        self.assertNotIn("自动重试", ack["message"])
+        saved = read_object(qpath)
+        self.assertFalse(triage_flow.reshow_due(saved, time.time() + 3600))
 
     def test_web_move_triage_mixed_delivery_reports_both_sent_and_pending(self):
         """多题转交时部分送出、部分失败，回执如实区分。"""
