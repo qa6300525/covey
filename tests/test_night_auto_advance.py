@@ -825,5 +825,190 @@ class AutonomySettingsTest(SettingsCase):
         self.assertEqual(self.snap()["config"]["night_auto_advance"]["current"], "10")  # 忙碌托管 returns to 夜间托管 now.
 
 
+class SideQuietOverBusyAutonomyTest(QuestionFixture, unittest.TestCase):
+    """NEW-W50-4 guardrail: weekday 09:30-18:30 side-lane quiet (T233) takes precedence over 忙碌托管 (OBS-2 busy)."""
+
+    MON_QUIET_TS = datetime.datetime(2026, 12, 7, 10, 30, tzinfo=ZONE).timestamp()
+    MON_PRE_QUIET_TS = datetime.datetime(2026, 12, 7, 9, 25, tzinfo=ZONE).timestamp()
+    MON_JUST_IN_QUIET_TS = datetime.datetime(2026, 12, 7, 9, 35, tzinfo=ZONE).timestamp()
+    SAT_DAYTIME_TS = datetime.datetime(2026, 12, 12, 14, 0, tzinfo=ZONE).timestamp()
+
+    def _set_topic_lane(self, lane: str) -> None:
+        from covey.core.topics import topic_file
+
+        path = topic_file(self.ctx_topic.state_dir, self.job.topic_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_json(path, {
+            "topic_id": self.job.topic_id,
+            "chat_id": self.job.chat_id,
+            "root_id": "om_root_lane",
+            "thread_id": "omt_lane",
+            "workspace_name": "covey",
+            "workdir": "/tmp",
+            "lane": lane,
+        })
+
+    def _enable_busy(self, *, since: float, until: float) -> None:
+        write_json(self.ctx_topic.state_dir / butler_settings.FILE, {
+            "autonomy_mode": night.BUSY,
+            "busy_since": since,
+            "busy_until": until,
+            "busy_wait_minutes": 10,
+            "busy_return_mode": night.MANUAL,
+            "quiet_hours": "22:00-09:00",
+        })
+
+    def test_side_lane_not_stamped_during_weekday_quiet_while_main_lane_and_weekend_are(self):
+        import os
+
+        self._enable_busy(since=self.MON_QUIET_TS - 600, until=self.MON_QUIET_TS + 7200)
+        self._set_topic_lane("side")
+        with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1"}, clear=False), \
+                mock.patch("covey.app.questions.native_questions.time.time", return_value=self.MON_QUIET_TS):
+            _, saved_side, _, _ = self.app.questions.native.register(
+                self.ctx_topic, self.job, {"request_id": "checkpoint-side-busy", "isBlocking": True,
+                                           "questions": [allowed()]}, None, defer_question=True)
+        self.assertNotIn("auto_advance", saved_side)
+
+        # Main-lane topic in the exact same weekday window IS stamped under busy autonomy.
+        self._set_topic_lane("main")
+        with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1"}, clear=False), \
+                mock.patch("covey.app.questions.native_questions.time.time", return_value=self.MON_QUIET_TS):
+            _, saved_main, _, _ = self.app.questions.native.register(
+                self.ctx_topic, self.job, {"request_id": "checkpoint-main-busy", "isBlocking": True,
+                                           "questions": [allowed()]}, None, defer_question=True)
+        self.assertEqual(saved_main["auto_advance"]["mode"], night.BUSY)
+
+        # Side-lane topic on Saturday (outside weekday quiet window) IS stamped under busy autonomy.
+        self._set_topic_lane("side")
+        self._enable_busy(since=self.SAT_DAYTIME_TS - 600, until=self.SAT_DAYTIME_TS + 7200)
+        with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1"}, clear=False), \
+                mock.patch("covey.app.questions.native_questions.time.time", return_value=self.SAT_DAYTIME_TS):
+            _, saved_sat, _, _ = self.app.questions.native.register(
+                self.ctx_topic, self.job, {"request_id": "checkpoint-sat-busy", "isBlocking": True,
+                                           "questions": [allowed()]}, None, defer_question=True)
+        self.assertEqual(saved_sat["auto_advance"]["mode"], night.BUSY)
+
+        # Feature default-off (COVEY_SIDE_QUIET=0) preserves upstream busy behavior unchanged.
+        self._enable_busy(since=self.MON_QUIET_TS - 600, until=self.MON_QUIET_TS + 7200)
+        with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "0"}, clear=False), \
+                mock.patch("covey.app.questions.native_questions.time.time", return_value=self.MON_QUIET_TS):
+            _, saved_off, _, _ = self.app.questions.native.register(
+                self.ctx_topic, self.job, {"request_id": "checkpoint-off-busy", "isBlocking": True,
+                                           "questions": [allowed()]}, None, defer_question=True)
+        self.assertEqual(saved_off["auto_advance"]["mode"], night.BUSY)
+
+    def test_watcher_and_submit_block_pre_stamped_busy_card_on_side_lane_during_weekday_quiet(self):
+        import os
+
+        self._set_topic_lane("side")
+        self._enable_busy(since=self.MON_PRE_QUIET_TS - 60, until=self.MON_PRE_QUIET_TS + 7200)
+        pre_stamped = {
+            **self.record,
+            "questions": [allowed()],
+            "created_at": self.MON_PRE_QUIET_TS,
+            "question_message_id": "om_q_side",
+            "auto_advance": {
+                "at": self.MON_JUST_IN_QUIET_TS,
+                "wait": 600,
+                "until": self.MON_PRE_QUIET_TS + 7200,
+                "mode": night.BUSY,
+            },
+        }
+        self.path.write_text(json.dumps(pre_stamped, ensure_ascii=False))
+        topics = SimpleNamespace(target=lambda state, topic, chat: (self.app, self.ctx_topic, {"chat_id": chat}))
+        watcher = NightAutoAdvance(self.app.runtime, topics)
+        ctx = SimpleNamespace(state_dir=self.ctx_topic.state_dir)
+
+        with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1"}, clear=False):
+            # Defense-in-depth: direct submit_answer under lock refuses busy auto-advance during weekday side quiet.
+            fields = {**night.picks(pre_stamped), night.FIELD: True, night.AT: self.MON_JUST_IN_QUIET_TS}
+            with self.assertRaisesRegex(ValueError, "副线工作日静默优先于忙碌托管"):
+                self.app.questions.submit_answer(
+                    self.ctx_topic, "oc_chat", self.token, fields, "night-auto-" + self.token,
+                    by=AnswerBy(party=turn_source.PARTY_BRIDGE, channel=AUTO))
+
+            # Watcher tick must NOT answer, must drop the busy stamp, and must NOT push any new Feishu card.
+            with mock.patch.object(self.app.questions, "submit_answer") as submit, \
+                    mock.patch.object(self.app.messenger, "publish_card") as pub_card:
+                answered = watcher.tick(ctx, now=self.MON_JUST_IN_QUIET_TS)
+            self.assertEqual(answered, [])
+            submit.assert_not_called()
+            pub_card.assert_not_called()
+            saved = json.loads(self.path.read_text(encoding="utf-8"))
+            self.assertEqual(saved["status"], "pending")
+            self.assertNotIn("auto_advance", saved)
+
+    def test_auto_answered_continuation_never_pushes_side_lane_to_feishu_card_in_quiet_window(self):
+        import os
+        from covey.app import lane_routing
+        from covey.app.butler import butler_relay
+
+        self._set_topic_lane("side")
+        auto_q = {
+            **self.record,
+            "status": "answered",
+            "answer_event": "night-auto-" + self.token,
+            "response_kind": night.KIND,
+            "answer_by": {"party": turn_source.PARTY_BRIDGE, "channel": AUTO},
+        }
+        self.path.write_text(json.dumps(auto_q, ensure_ascii=False))
+        cont_job = SimpleNamespace(
+            job_id=99,
+            topic_id=self.job.topic_id,
+            chat_id=self.job.chat_id,
+            message_id="answer-" + self.token,
+            sender_id="",
+            turn_source=turn_source.ANSWER_FOR,
+            status="waiting_user",
+        )
+        with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1", "COVEY_BUTLER": "1", "COVEY_FEISHU_QUIET": "0"}):
+            self.assertFalse(lane_routing.owner_initiated_turn(self.ctx_topic.state_dir, cont_job))
+            self.assertTrue(lane_routing.should_suppress_dm(
+                self.ctx_topic.state_dir, cont_job, now=self.MON_QUIET_TS))
+            with mock.patch("covey.core.lanes.in_quiet_window", return_value=True):
+                # Standalone top-level question card is suppressed.
+                q_rec = {"chat_id": self.job.chat_id, "topic_id": self.job.topic_id, "token": "tok_sup",
+                         "status": "pending", "job_key": cont_job.message_id}
+                from covey.core.jobs import upsert_job_record
+                upsert_job_record(self.ctx_topic.state_dir, cont_job.message_id, job_id=99,
+                                  topic_id=self.job.topic_id, chat_id=self.job.chat_id,
+                                  turn_source=turn_source.ANSWER_FOR, status="waiting_user")
+                top_ctx = dataclasses.replace(self.ctx_topic, reply_to_message_id="")
+                with mock.patch.object(self.app.messenger, "publish_card") as pub_card:
+                    self.assertTrue(self.app.questions.display.publish(top_ctx, q_rec))
+                    self.assertEqual(self.app.questions.display.mirror(self.ctx_topic, q_rec, "请定", job=cont_job), "")
+                    pub_card.assert_not_called()
+                # Relay after_turn is also suppressed.
+                delivery = SimpleNamespace(
+                    job=cont_job,
+                    turn=SimpleNamespace(status="waiting_user", verified_delivery=None),
+                    ctx=SimpleNamespace(state_dir=self.ctx_topic.state_dir),
+                    retry=None,
+                    runtime=SimpleNamespace(log=lambda *a, **k: None),
+                )
+                with mock.patch("covey.app.butler.butler_relay.mirror_questions") as m_mirror, \
+                        mock.patch("covey.app.butler.butler_relay.relay") as m_relay:
+                    self.assertIsNone(butler_relay.after_turn(
+                        delivery, True, "waiting_user", messenger=mock.Mock(), profile=mock.Mock(), voice=mock.Mock()))
+                    m_mirror.assert_not_called()
+                    m_relay.assert_not_called()
+
+    def test_checkpoint_rules_omit_night_auto_for_side_lane_under_busy_in_weekday_quiet(self):
+        import os
+        from covey.app.turns.runs import Runs
+
+        self._enable_busy(since=self.MON_QUIET_TS - 600, until=self.MON_QUIET_TS + 7200)
+        self._set_topic_lane("side")
+        runs = Runs.__new__(Runs)
+        with mock.patch.dict(os.environ, {"COVEY_SIDE_QUIET": "1"}, clear=False), \
+                mock.patch("covey.app.turns.runs.time.time", return_value=self.MON_QUIET_TS), \
+                mock.patch("covey.app.turns.runs.is_lead", return_value=False), \
+                mock.patch("covey.app.turns.runs.traits", return_value=SimpleNamespace(own_turn=False)):
+            self.assertNotIn(checkpoint.NIGHT_AUTO_RULE, Runs.checkpoint_rules(runs, self.ctx_topic, self.job))
+            self._set_topic_lane("main")
+            self.assertIn(checkpoint.NIGHT_AUTO_RULE, Runs.checkpoint_rules(runs, self.ctx_topic, self.job))
+
+
 if __name__ == "__main__":
     unittest.main()

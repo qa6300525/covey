@@ -224,12 +224,16 @@ class NativeQuestions:
             # 夜间自动推进: the settings read only for a card the asking turn allowed to go on by itself.
             loaded = butler_settings.load(ctx.state_dir)
             active = night_auto_advance.window(loaded, record["created_at"])
-            window_count = 0
-            if active is not None:
+            suppressed = False
+            if active is not None and active.mode == night_auto_advance.BUSY:
+                from covey.app import lane_routing
+                suppressed = lane_routing.should_suppress_busy_autonomy(
+                    ctx.state_dir, topic_id=job.topic_id, chat_id=job.chat_id, now=record["created_at"])
+            if active is not None and not suppressed:
                 past = [row for _, row in directory_store(ctx.state_dir / "questions").query(
                     topic_id=job.topic_id, status="answered", readonly=True)]
                 window_count = night_auto_advance.topic_window_count(past, job.topic_id, active.start, active.end)
-            record.update(night_auto_advance.stamp(record, loaded, record["created_at"], window_count=window_count))
+                record.update(night_auto_advance.stamp(record, loaded, record["created_at"], window_count=window_count))
         pause_question = (not defer_question and record["blocking"] and rpc is not None
             and not getattr(rpc, "native_blocking_questions", False)
             and bool(job.bridge_run_id))

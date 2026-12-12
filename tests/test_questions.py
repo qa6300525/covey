@@ -729,6 +729,72 @@ class TurnEndCheckpointQuestionTest(QuestionFixture, unittest.TestCase):
         self.assertTrue(self.app.questions.has_native_questions(self.ctx_topic, self.job.job_id))
         self.leave().assert_called_once()
 
+    def test_reply_ask_does_not_duplicate_in_same_turn_and_counts_duplicates(self):
+        """FEAT-004 guardrail: same turn supplements at most once and increments duplicate counter on re-entry."""
+        from covey.core.checkpoint import REPLY_ASK_JOB_KEY, release_user_wait
+
+        asked = "有一处口径需要你定一下：A 还是 B。定下来我就改。"
+        write_private_text(self.path, json.dumps({**self.record, "status": "answered"}))
+        Path(self.job.checkpoint_path).write_text(json.dumps({"phase": "核查完毕", "requires_user": False}))
+        result = mock.Mock(outcome=None, is_error=False, text="核查完毕。\n\n" + asked)
+
+        with mock.patch.object(self.app.runs.questions, "defer_checkpoint_question") as defer:
+            self.app.runs._leave_checkpoint_question(self.ctx_topic, self.job, result)
+            self.assertEqual(defer.call_count, 1)
+            cp = json.loads(Path(self.job.checkpoint_path).read_text())
+            self.assertEqual(cp.get(REPLY_ASK_JOB_KEY), self.job.message_id)
+            saved = find_job_record(self.ctx_topic.state_dir, self.job.message_id)
+            self.assertTrue(saved.get("reply_ask_supplemented"))
+            self.assertEqual(self.app.runs.reply_ask_duplicate_count, 0)
+
+            # Simulate checkpoint wait cleared + in-memory flag reset in the same turn (re-entry / retry):
+            release_user_wait(Path(self.job.checkpoint_path), drop_questions=True)
+            self.job.checkpoint_question_deferred = False
+            self.app.runs._leave_checkpoint_question(self.ctx_topic, self.job, result)
+            self.assertEqual(defer.call_count, 1)  # Must NOT supplement a second time.
+            cp_after = json.loads(Path(self.job.checkpoint_path).read_text())
+            self.assertFalse(cp_after.get("requires_user"))
+            saved_after = find_job_record(self.ctx_topic.state_dir, self.job.message_id)
+            self.assertEqual(saved_after.get("reply_ask_duplicate_count"), 1)
+            self.assertEqual(self.app.runs.reply_ask_duplicate_count, 1)
+            self.assertTrue(any("skipped duplicate" in line and "duplicate_count=1" in line for line in self.logged))
+
+            # Third attempt in the same turn increments counter to 2.
+            self.app.runs._leave_checkpoint_question(self.ctx_topic, self.job, result)
+            self.assertEqual(defer.call_count, 1)
+            saved_third = find_job_record(self.ctx_topic.state_dir, self.job.message_id)
+            self.assertEqual(saved_third.get("reply_ask_duplicate_count"), 2)
+            self.assertEqual(self.app.runs.reply_ask_duplicate_count, 2)
+
+    def test_reply_ask_skips_when_checkpoint_question_record_already_exists_and_allows_next_turn(self):
+        """Existing checkpoint question for same turn blocks duplicate; a new turn on same checkpoint still works."""
+        asked = "方案选哪套，你定了我就改。"
+        write_private_text(self.path, json.dumps({**self.record, "status": "answered"}))
+        existing = {**self.record, "token": "d" * 16, "request_id": "checkpoint-" + self.job.message_id}
+        write_private_text(self.path.with_name("d" * 16 + ".json"), json.dumps(existing))
+        Path(self.job.checkpoint_path).write_text(json.dumps({"phase": "核查完毕", "requires_user": False}))
+        result = mock.Mock(outcome=None, is_error=False, text=asked)
+
+        with mock.patch.object(self.app.runs.questions, "defer_checkpoint_question") as defer:
+            self.app.runs._leave_checkpoint_question(self.ctx_topic, self.job, result)
+            defer.assert_not_called()
+        saved = find_job_record(self.ctx_topic.state_dir, self.job.message_id)
+        self.assertEqual(saved.get("reply_ask_duplicate_count"), 1)
+
+        # Next turn (new job_id & message_id) sharing the same checkpoint file is NOT blocked by prior turn's marker.
+        import dataclasses
+        Path(self.job.checkpoint_path).write_text(json.dumps({
+            "phase": "下一轮完毕", "requires_user": False, "reply_ask_job_key": self.job.message_id,
+        }))
+        next_job = dataclasses.replace(self.job, job_id=self.job.job_id + 1, message_id="om_next_turn")
+        upsert_job_record(self.ctx_topic.state_dir, next_job.message_id, job_id=next_job.job_id,
+                          topic_id=next_job.topic_id, chat_id=next_job.chat_id, status="running")
+        with mock.patch.object(self.app.runs.questions, "defer_checkpoint_question") as defer:
+            self.app.runs._leave_checkpoint_question(self.ctx_topic, next_job, result)
+            defer.assert_called_once()
+        next_cp = json.loads(Path(next_job.checkpoint_path).read_text())
+        self.assertEqual(next_cp.get("reply_ask_job_key"), "om_next_turn")
+
 
 class ReplyLeftToOwnerTest(unittest.TestCase):
     """Which words of a reply leave a choice to the owner (core/turn_words.py left_to_owner), as the topics wrote them."""

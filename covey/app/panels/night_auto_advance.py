@@ -59,15 +59,21 @@ class NightAutoAdvance:
         for path, record in sorted(rows, key=lambda row: night_auto_advance.plan(row[1])["at"]):
             if self.runtime.shutdown.is_set():
                 break
+            found = night_auto_advance.plan(record)
+            topic_id = str(record.get("topic_id") or "")
             said = night_auto_advance.verdict(record, settings, now)
+            if (said in (night_auto_advance.DUE, night_auto_advance.WAIT)
+                    and night_auto_advance.stamped_mode(found) == night_auto_advance.BUSY):
+                from covey.app import lane_routing
+                if lane_routing.should_suppress_busy_autonomy(
+                        state, topic_id=topic_id, chat_id=str(record.get("chat_id") or ""), now=now):
+                    said = "副线工作日静默优先于忙碌托管"
             if said == night_auto_advance.WAIT:
                 continue
             target = self.target(state, record)
             if target is None:
                 said = "话题已结束或不能在卡上作答"
-            found = night_auto_advance.plan(record)
             span = night_auto_advance.span(found, settings, now) if said == night_auto_advance.DUE else None
-            topic_id = str(record.get("topic_id") or "")
             key = (topic_id, span)
             if span is not None and topic_id:
                 if key not in counts:
