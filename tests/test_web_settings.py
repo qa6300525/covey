@@ -436,7 +436,7 @@ class WebSettingsTest(UnifiedCase):
         with mock.patch.dict(os.environ, COVEY_EXEC_TARGETS=str(targets)):
             spaces = {w["name"]: w for w in self.snap()["launch"]["workspaces"]}
             self.assertEqual(spaces["project"]["exec_node"], "build-box")
-            self.assertEqual(spaces["project"]["harnesses"], ["agy"])
+            self.assertEqual(spaces["project"]["harnesses"], ["agy", "claude"])
             self.assertNotIn("exec_node", spaces["docs"])
 
     def launch(self, op_id="op-l1", **payload):
@@ -518,10 +518,19 @@ class WebSettingsTest(UnifiedCase):
         write_json(targets, {"build-box": {"workdir": str(self.root), "relay_url": "http://127.0.0.1:18765",
                                            "key_file": "test.key"}})
         with mock.patch.dict(os.environ, COVEY_EXEC_TARGETS=str(targets)):
-            other = next(m for m in self.snap()["launch"]["models"] if m["harness"] != "agy")
+            models = self.snap()["launch"]["models"]
+            other = next(m for m in models if m["harness"] not in ("agy", "claude"))
             status, reason = self.launch("op-b6", text="x", workspace="docs", model=other["key"], effort=other["start_budget"])
             self.assertEqual(status, "failed")
-            self.assertIn("远端执行 build-box 只能使用 Antigravity 和原目录", reason)
+            self.assertIn("远端执行 build-box 只能使用 Antigravity / Claude Code 和原目录", reason)
+            claude_model = next((m for m in models if m["harness"] == "claude"), None)
+            if claude_model is not None:
+                self.app.messenger.create_and_send_card = mock.Mock(return_value=("card-rc", "om_root_rc"))
+                ok_status, ok_words = self.launch(
+                    "op-b7", text="远端测试", workspace="docs",
+                    model=claude_model["key"], effort=claude_model["start_budget"], run_mode="direct",
+                )
+                self.assertEqual(ok_status, "done", ok_words)
 
     def test_the_topic_a_launch_opened_is_built_on_the_next_push(self):
         """2026-11-20 live (T576): the page waited over a minute for the topic it had just opened; the inbox now touches it."""

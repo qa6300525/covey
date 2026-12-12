@@ -1,4 +1,4 @@
-"""Remote execution targets for Antigravity workspaces (default off).
+"""Remote execution targets for supported Harnesses (default off).
 
 Controlled by ``COVEY_EXEC_TARGETS``: empty or ``0``/``off``/``false`` leaves the feature off (reads no file, starts no
 thread, changes nothing). ``1``/``true``/``yes``/``on`` reads ``<data_home>/exec_targets.json``; any other non-empty
@@ -21,6 +21,8 @@ SWITCH = "COVEY_EXEC_TARGETS"
 FILE_NAME = "exec_targets.json"
 DEFAULT_TIMEOUT_SECONDS = 660
 PROBE_SECONDS = 3.0
+SUPPORTED_HARNESSES = ("agy", "claude")
+HARNESS_TITLES = {"agy": "Antigravity", "claude": "Claude Code"}
 _OFF = frozenset({"", "0", "false", "no", "off"})
 _ON = frozenset({"1", "true", "yes", "on"})
 
@@ -38,6 +40,19 @@ class ExecTarget:
     direct_relay: str = "auto"
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS
     config_error: str = ""
+    harnesses: tuple[str, ...] = ()
+
+
+def supported_harnesses(target: ExecTarget | None = None) -> tuple[str, ...]:
+    """Harnesses supported for ``target`` (global support intersected with optional per-target ``harnesses``)."""
+    if target is None or not target.harnesses:
+        return SUPPORTED_HARNESSES
+    return tuple(h for h in target.harnesses if h in SUPPORTED_HARNESSES)
+
+
+def harness_titles(harnesses) -> str:
+    """Human-readable display names for a sequence of harness ids."""
+    return " / ".join(HARNESS_TITLES.get(h, h) for h in harnesses)
 
 
 def enabled(environ=None) -> bool:
@@ -172,11 +187,22 @@ def load_result(environ=None) -> LoadResult:
             timeout_s = max(60, int(entry.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS)))
         except (TypeError, ValueError):
             timeout_s = DEFAULT_TIMEOUT_SECONDS
+        raw_harnesses = entry.get("harnesses")
+        harnesses: tuple[str, ...] = ()
+        if isinstance(raw_harnesses, list):
+            seen: list[str] = []
+            for item in raw_harnesses:
+                if isinstance(item, str):
+                    h = item.strip().lower()
+                    if h and h not in seen:
+                        seen.append(h)
+            harnesses = tuple(seen)
         if not node:
             found[clean_name] = ExecTarget(
                 name=clean_name, workdir=workdir, node="", relay_url="", key_file=Path(),
                 remote_root=remote_root, direct_relay=direct, timeout_seconds=timeout_s,
                 config_error=f"远端执行目标 {clean_name} 缺少有效的 node 名称，这一轮没有开始；不会回退到本机执行。",
+                harnesses=harnesses,
             )
             continue
         relay_url, key_file, err = _resolve_relay(entry, path.parent, node)
@@ -190,6 +216,7 @@ def load_result(environ=None) -> LoadResult:
             direct_relay=direct,
             timeout_seconds=timeout_s,
             config_error=err,
+            harnesses=harnesses,
         )
     return LoadResult(found, "")
 

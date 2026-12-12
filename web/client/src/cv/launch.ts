@@ -404,9 +404,13 @@ export function useLaunchBox(): LaunchBox | null {
   const send = (text: string, onDone: () => void, files: SayFile[] = []): void => {
     const value: string = text.trim();
     if (!value || phase === 'sending' || executionBlocked) return;
-    if (execNode && modelOf(data, sel.model)?.harness !== 'agy') {
+    const allowedRemote = workspace?.harnesses?.length ? workspace.harnesses : ['agy', 'claude'];
+    if (execNode && !allowedRemote.includes(modelOf(data, sel.model)?.harness ?? '')) {
+      const names = allowedRemote
+        .map((h) => data.models.find((m) => m.harness === h)?.harness_title ?? h)
+        .join(' / ');
       setPhase('failed');
-      setMessage(`远端执行 ${execNode} 需要 Antigravity，当前没有可用模型`);
+      setMessage(`远端执行 ${execNode} 需要 ${names}，当前没有可用模型`);
       return;
     }
     if (targetUnavailable) {

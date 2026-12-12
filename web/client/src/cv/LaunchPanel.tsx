@@ -238,6 +238,7 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
             {current?.exec_node && (
               <div className="mp-exec-note" role="status">
                 模型在{selectedNode?.shortLabel ?? '主节点'}，文件读写和命令在 <strong>{current.exec_node}</strong>。
+                {harness === 'claude' ? '远端执行暂不支持 Claude Code「回退一步」（文件快照仅追踪本机改动）。' : ''}
               </div>
             )}
           </div>
@@ -254,6 +255,9 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
                 {harnesses.map((h: SettingsOption) => {
                   const hHealth = bestHealth(data.models.filter((x) => x.harness === h.value));
                   const on = h.value === harness;
+                  const remoteAllowed = !current?.exec_node || (
+                    current.harnesses?.length ? current.harnesses.includes(h.value) : (h.value === 'agy' || h.value === 'claude')
+                  );
                   return (
                     <button
                       key={h.value}
@@ -261,7 +265,8 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
                       role="radio"
                       aria-checked={on}
                       className={`mp-seg-btn${on ? ' on' : ''}`}
-                      disabled={!!current?.exec_node && h.value !== 'agy'}
+                      disabled={!remoteAllowed}
+                      title={!remoteAllowed ? `远端执行 ${current?.exec_node} 暂不支持 ${h.text}` : undefined}
                       onClick={() => box.edit((d, s) => pickHarness(d, s, h.value))}
                     >
                       <HealthDot health={hHealth} />

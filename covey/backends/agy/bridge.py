@@ -1071,7 +1071,7 @@ def council_guest(ctx) -> bool:
     return bool(ctx.options.get("council_read_only")) and not device_of(ctx)
 
 
-REMOTE_MCP_BRIDGE = Path(__file__).with_name("remote_mcp_bridge.py")
+REMOTE_MCP_BRIDGE = Path(exec_targets.__file__).with_name("remote_mcp_bridge.py")
 REMOTE_GUARD_HOOK = Path(__file__).with_name("remote_guard_hook.py")
 REMOTE_GUARD_HOOK_NAME = "covey-remote-exec"
 REMOTE_EXEC_SETTINGS = {"permissions": {"deny": ["command(*)", "run_command(*)"]}}

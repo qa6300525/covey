@@ -319,7 +319,7 @@
 | `core/diff.py` | Per-job workspace diff capture for shared Harness bridge jobs |
 | `core/dispatch_records.py` | The records of the 派发卡 |
 | `core/env.py` | Environment variable names: `COVEY_<X>` is the name, `LARK_BRIDGE_<X>` the old one that still works |
-| `core/exec_targets.py` | Remote execution targets for Antigravity workspaces (default off) |
+| `core/exec_targets.py` | Remote execution targets for supported Harnesses (default off) |
 | `core/extensions.py` | Optional extension packages: which are enabled, where they are found, the data and features they add |
 | `core/failure.py` | Why a turn did not succeed and what can be done next, in plain words |
 | `core/fast_json.py` | Fast JSON serialization and parsing backed by Rust orjson, falling back to stdlib json when unavailable |
@@ -386,6 +386,7 @@
 | `core/redaction.py` | Sensitive-term redaction: the owner's term list, which topics use it and what each turn replaced |
 | `core/redaction_views.py` | What the 设置 card's 脱敏 tab shows of the relays' records |
 | `core/redactor.py` | Matching for sensitive-term redaction: terms to stand-ins in requests, stand-ins back in replies |
+| `core/remote_mcp_bridge.py` | Stdio MCP server bridging supported Harnesses to a remote executor via HTTP Keep-Alive relay |
 | `core/reply_state.py` | The verified reply and the outcome of one turn of Codex, Pi or dsh |
 | `core/result.py` | Validated root reply identity, separate from execution and continuation rights |
 | `core/revisits.py` | 到点回来看: a topic ends its turn with `revisit` in its checkpoint (when, and what to look at) and the Bridge … |
@@ -502,7 +503,7 @@
 | `backends/agy/home.py` | agy's private home for one turn that takes a topic's own conversation store, the Bridge's tools … |
 | `backends/agy/judge.py` | One question to Antigravity and nothing else |
 | `backends/agy/remote_guard_hook.py` | agy PreToolUse guard hook for remote-execution workspaces (fail-closed, stdlib only) |
-| `backends/agy/remote_mcp_bridge.py` | Stdio MCP server bridging Antigravity tool calls to a remote executor via HTTP Keep-Alive relay |
+| `backends/agy/remote_mcp_bridge.py` | Compatibility re-export of `covey.core.remote_mcp_bridge` for Antigravity remote execution |
 | `backends/agy/trajectory.py` | What an Antigravity (agy) conversation did, read from its local database for a 协作 ask |
 
 ### backends/claude
@@ -523,6 +524,7 @@
 | `backends/claude/policy.py` | Explicit upstream safety signals only |
 | `backends/claude/process.py` | The Claude CLI's process and its JSONL transport |
 | `backends/claude/redaction.py` | The loopback relay that redacts one Claude Code turn of a topic that chose redaction |
+| `backends/claude/remote_guard_hook.py` | Claude Code PreToolUse guard hook for remote-execution workspaces (fail-closed, stdlib only) |
 | `backends/claude/rewind.py` | ↩️ 回退 on Claude Code: drop the last turn of a session and put back the files it changed |
 | `backends/claude/runtime.py` | One turn of the Claude CLI over its JSONL transport, following the official Agent SDK protocol (run_stream) |
 | `backends/claude/sessions.py` | Claude Code session store for the Lark bridge |

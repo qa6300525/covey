@@ -114,14 +114,27 @@ def execution_nodes(config):
     return {name: nodes[value] for name, value in config['workspaces'].items() if value in nodes}
 
 
+def execution_harnesses(config):
+    """Map saved remote execution workspaces to their supported Harnesses, without probing the network."""
+    targets = exec_targets.load()
+    if not targets:
+        return {}
+    by_workdir = {str(target.workdir): exec_targets.supported_harnesses(target) for target in targets.values()}
+    return {name: by_workdir[value] for name, value in config['workspaces'].items() if value in by_workdir}
+
+
 def check_execution_target(workdir, harness, run_mode):
     if not exec_targets.enabled() or not workdir or devices.is_device_value(str(workdir)):
         return
     target, error = exec_targets.resolve(workdir)
     if error:
         raise ValueError(error)
-    if target is not None and (harness != 'agy' or run_mode != 'direct'):
-        raise ValueError(f'远端执行 {target.node} 只能使用 Antigravity 和原目录，请重新选择')
+    if target is None:
+        return
+    allowed = exec_targets.supported_harnesses(target)
+    if harness not in allowed or run_mode != 'direct':
+        names = exec_targets.harness_titles(allowed) or '已支持的 Harness'
+        raise ValueError(f'远端执行 {target.node} 只能使用 {names} 和原目录，请重新选择')
 
 
 def device_titles(config):
@@ -173,7 +186,7 @@ def build_launch_card(topics, ctx, *, new_topic=False, draft=None, notice=''):
     except (OSError, ValueError):
         saved = None
     remote = execution_nodes(config)
-    harnesses = {**device_harnesses(config), **{name: ('agy',) for name in remote}}
+    harnesses = {**device_harnesses(config), **execution_harnesses(config)}
     selection = launch_selection(available_models(topics, ctx), usage, config, device_harnesses=harnesses,
                                  model=ctx.options['harness_id'] + ':' + ctx.model, workspace=ctx.workspace_name,
                                  work_mode=ctx.work_mode, fresh=fresh, saved=saved, draft=draft, notice=notice,

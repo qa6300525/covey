@@ -20,12 +20,13 @@ import dataclasses
 import shlex
 from typing import Any
 
-from covey.core import extensions
+from covey.core import exec_targets, extensions
 from covey.core.harness import BackendRuntime, HarnessCapabilities, HARNESS_REGISTRY, for_device
 
 from covey.core.process import device_of
 from covey.core.process_env import child_process_env, process_device
 from covey.core.harness import BackendConfig, BridgeContext, HarnessSpec, RunRequest, RunResult, UUID_RE
+from covey.backends.claude.argv import remote_read_only, remote_resolution, remote_target
 from covey.backends.claude.models import model_catalog
 from covey.backends.claude import redaction, rewind
 from covey.core.providers import retired_provider, retired_provider_notice
@@ -128,12 +129,27 @@ class ClaudeBackend(BackendRuntime):
         environment names its own value; the compaction window only when configured."""
         env = child_process_env(ctx.workdir, device=process_device(ctx))
         env.setdefault(GATEWAY_MODELS_ENV, "1")
-        # Every turn backs up the files it edits, so ↩️ 回退 can put them back (backends/claude/rewind.py).
-        env.setdefault(rewind.FILE_CHECKPOINTS_ENV, "1")
+        target, config_error = remote_resolution(ctx)
+        if target is None and not config_error:
+            # Every local turn backs up the files it edits, so ↩️ 回退 can put them back (backends/claude/rewind.py).
+            env.setdefault(rewind.FILE_CHECKPOINTS_ENV, "1")
         window = ctx.options.get("auto_compact_window")
         if window:
             env[AUTO_COMPACT_ENV] = str(window)
         return env
+
+    def start_refusal(self, ctx: BridgeContext):
+        """Refuse a remote-execution turn before Claude Code starts when its config is broken or node is offline."""
+        if device_of(ctx):
+            return None
+        target, config_error = remote_resolution(ctx)
+        if config_error:
+            return ("workdir_missing", config_error, 0.0)
+        if target is not None:
+            ok, reason = exec_targets.probe_online(target)
+            if not ok:
+                return ("workdir_missing", reason, 0.0)
+        return None
 
     def wrap_argv(self, argv: list[str], ctx: BridgeContext) -> list[str]:
         if device_of(ctx):  # The device's login shell is the spawn request's ``shell`` (core/device_link.py).
@@ -145,9 +161,11 @@ class ClaudeBackend(BackendRuntime):
     def capabilities(self, ctx):
         from covey.backends.claude.process import IMAGE_FRAME
         from covey.core.attachments import MAX_IMAGE_BYTES
+        target, config_error = remote_resolution(ctx)
+        remote_active = target is not None or bool(config_error)
         return for_device(HarnessCapabilities(questions=True, image_bytes=MAX_IMAGE_BYTES, image_frame=IMAGE_FRAME, steering=True,
             native_fork=True, rate_limit_retry=True, incomplete_retry=True, fault_retry=True, steer_reads=True, compaction=True,
-            command_stop=True, turn_export=True, redaction=True, rewind=True, bridge_tools=True, read_only=True,
+            command_stop=True, turn_export=True, redaction=True, rewind=not remote_active, bridge_tools=True, read_only=True,
             # 协作 asks held to CONSULT in a fork (C8 on the installed CLI: tests/test_collab_c8.py).
             collab=True,
             # The rules at system level and the owner's words alone as the message, for an ordinary topic (app/runs.py).
@@ -248,6 +266,14 @@ class ClaudeBackend(BackendRuntime):
         return rewind.rewind_files(self, ctx, session_id, prompt_uuid, self.child_env(ctx))
 
     def prompt_runtime_note(self, ctx: BridgeContext) -> str:
+        target = remote_target(ctx)
+        if target is not None:
+            root_note = f"（根目录 {target.remote_root}）" if target.remote_root else ""
+            if remote_read_only(ctx):
+                return (f"Claude Code 远端只读模式：模型运行在本机，仅允许通过 win_exec MCP 只读访问节点 {target.node}{root_note}；"
+                        "远端写入/命令与本机写/命令工具均已被移除并硬拦截，不支持回退一步")
+            return (f"Claude Code 远端执行模式：模型运行在本机，所有远端代码读写与命令通过 win_exec MCP 发往节点 {target.node}{root_note}；"
+                    "本机工作区为空占位目录，本机命令与非白名单文件读写已被守卫硬拦截；本话题不支持回退一步（文件快照仅追踪本机改动）")
         if ctx.skip_permissions:
             return "Claude Code 权限模式：bypass（--dangerously-skip-permissions）"
         # backends/claude/control.py answers the root AskUserQuestion and denies anything else.

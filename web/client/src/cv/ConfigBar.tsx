@@ -119,9 +119,12 @@ export const ConfigBar: React.FC<{
   const nodeInfo = topicNodeInfo(topic, peers);
   const shownWorkspace: string = displayWorkspaceForNode(effectiveWorkspace, nodeInfo);
   const model: LaunchModel | undefined = all && effectiveModelKey ? all.models.find((m: LaunchModel) => m.key === effectiveModelKey) : undefined;
-  const remote = !nodeInfo.isPeer && (model?.harness ?? topic?.harness) === 'agy'
-    ? all?.workspaces.find((w) => w.name === effectiveWorkspace)?.exec_node
-    : undefined;
+  const effectiveHarness: string = model?.harness ?? topic?.harness ?? '';
+  const remoteWs = !nodeInfo.isPeer ? all?.workspaces.find((w) => w.name === effectiveWorkspace) : undefined;
+  const remoteAllowed = !!remoteWs?.exec_node && (
+    remoteWs.harnesses?.length ? remoteWs.harnesses.includes(effectiveHarness) : (effectiveHarness === 'agy' || effectiveHarness === 'claude')
+  );
+  const remote = remoteAllowed ? remoteWs?.exec_node : undefined;
   const label: string = [
     remote ? `模型在${nodeInfo.label}` : shownWorkspace ? `工作区 ${shownWorkspace}` : '',
     // 话题现在绑定的模型（config.model）在目录里时一律用目录名：topic.model_name 可能还是上一轮实际跑的模型，
@@ -131,7 +134,9 @@ export const ConfigBar: React.FC<{
   const nodeBadge = (
     <span
       className={`cfg-node${nodeInfo.isPeer || remote ? ' peer' : ''}`}
-      title={remote ? `模型在${nodeInfo.label}，远端执行 ${remote}` : nodeInfo.isPeer ? `机器节点：${nodeInfo.label}（${nodeInfo.nodeId}）` : '机器节点：主节点（本机）'}
+      title={remote
+        ? `模型在${nodeInfo.label}，远端执行 ${remote}${effectiveHarness === 'claude' ? '（不支持回退一步：文件快照仅追踪本机改动）' : ''}`
+        : nodeInfo.isPeer ? `机器节点：${nodeInfo.label}（${nodeInfo.nodeId}）` : '机器节点：主节点（本机）'}
       data-testid="config-node-badge"
     >
       <Server aria-hidden="true" />

@@ -9,13 +9,15 @@ backends/claude/control.py, the argv and environment backends/claude/argv.py.
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import subprocess
 import time
 import uuid
 
 from covey.backends.claude import redaction
-from covey.backends.claude.argv import stream_argv, subagents_dir, turn_env
+from covey.backends.claude.argv import (CONTEXT_FILE, RemoteConfigError, remote_turn_files, stream_argv,
+                                        subagents_dir, turn_env)
 from covey.backends.claude.compaction import compact_before_turn
 from covey.backends.claude.completion import ClaudeReplyState, result_failure
 from covey.backends.claude.control import ClaudeControl
@@ -178,16 +180,14 @@ def settle_subtasks(adapter, ctx, session_id, env):
         return
 
 
-# A session with the rules at system level (request.instructions) gets the turn's context in this file of its topic, the
-# owner's words alone as the message (core/harness.py turn_context_note).
-CONTEXT_FILE = "claude-turn.md"
-
-
-def system_prompt(request) -> str:
+def system_prompt(request, *, remote_rules: str = "") -> str:
     """What ``--append-system-prompt`` adds: the rules and the line naming the turn's context file; '' without rules."""
-    if not request.instructions:
-        return ""
-    return request.instructions + "\n\n" + turn_context_note(request.context.session_path.parent / CONTEXT_FILE)
+    base = ""
+    if request.instructions:
+        base = request.instructions + "\n\n" + turn_context_note(request.context.session_path.parent / CONTEXT_FILE)
+    if remote_rules:
+        return (base.rstrip("\n") + "\n\n" + remote_rules) if base else remote_rules
+    return base
 
 
 class _Uncounted:
@@ -203,12 +203,18 @@ def compact_only(backend, request, env):
     claude process the turn would start (its argv, environment and, in ``request.context``, the term relay of a
     redacted topic), its step and events dropped. Whether the session was compacted; ``request.inputs.cancel_event``
     stops it (JobCancelled), as the task's deadline does."""
-    ctx, child = request.context, turn_env(request.context, env)
+    ctx = request.context
+    with remote_turn_files(ctx, read_only=True) as (target, remote_files):
+        child = turn_env(ctx, env, remote_target=target)
+        rules = remote_files.rules_text() if remote_files is not None else ""
 
-    def spawn():
-        return ClaudeProcess(stream_argv(backend, ctx, request.session_id, instructions=system_prompt(request)), ctx,
-                             child, cancel=request.inputs.cancel_event, observe=request.observers.process)
-    return compact_before_turn(request, env, spawn, lambda kind, data: None, lambda: None, _Uncounted())
+        def spawn():
+            return ClaudeProcess(
+                stream_argv(backend, ctx, request.session_id, instructions=system_prompt(request, remote_rules=rules),
+                            remote_files=remote_files),
+                ctx, child, cancel=request.inputs.cancel_event, observe=request.observers.process,
+            )
+        return compact_before_turn(request, env, spawn, lambda kind, data: None, lambda: None, _Uncounted())
 
 
 def run_stream(backend, request, env):
@@ -261,12 +267,19 @@ def run_stream(backend, request, env):
     # An ended subagent's transcript is read while the turn runs (repo review S1), from the session's store.
     adapter.subtasks.locate = lambda: (subagents_dir(ctx, state.session_id, env), adapter.usage.start)
     child_env = turn_env(ctx, env)
+    remote_files = None
+    remote_rules = ""
+    remote_error = ""
+    remote_stack = contextlib.ExitStack()
 
     session_touched = False
 
     def spawn():
-        return ClaudeProcess(stream_argv(backend, ctx, session_id, instructions=system_prompt(request)), ctx, child_env,
-                             cancel=request.inputs.cancel_event, observe=request.observers.process)
+        return ClaudeProcess(
+            stream_argv(backend, ctx, session_id, instructions=system_prompt(request, remote_rules=remote_rules),
+                        remote_files=remote_files),
+            ctx, child_env, cancel=request.inputs.cancel_event, observe=request.observers.process,
+        )
 
     def spawn_for_compact():
         nonlocal session_touched
@@ -274,6 +287,11 @@ def run_stream(backend, request, env):
         return spawn()
 
     try:
+        checkpoint_path = request.inputs.checkpoint_path if request.inputs else ""
+        target, remote_files = remote_stack.enter_context(remote_turn_files(ctx, checkpoint_path=checkpoint_path))
+        if target is not None:
+            child_env = turn_env(ctx, env, remote_target=target)
+            remote_rules = remote_files.rules_text()
         compact_before_turn(request, env, spawn_for_compact, emit, flush_events, adapter.usage)
         process = spawn()
         stage = "initialize"
@@ -306,12 +324,18 @@ def run_stream(backend, request, env):
         failure = ("timed_out", "background_timeout" if keep_last_reply() else "timeout")
     except ValueError:
         failure = ("failed", "protocol_error")
+    except RemoteConfigError as exc:
+        failure = ("failed", "workdir_missing")
+        remote_error = str(exc)
     except (OSError, RuntimeError) as exc:
         failure = ("failed", "transport_error")
         transport_details = transport_failure_details(exc, stage, process)
     finally:
         failure, cleanup, rc = close_stream(request, process, control, emit, flush_events, failure, rc)
+        remote_stack.close()
     result = state.finish(rc, cleanup=cleanup, failure=failure, stopped=stopped, session_untouched=not session_touched)
+    if remote_error and result.is_error and not result.backend_said:
+        result = dataclasses.replace(result, backend_said=remote_error)
     if result.is_error and not result.backend_said and result.outcome is not None and result.outcome.status == "failed":
         # No result row said why (a transport failure, an exit): the CLI's stderr or the transport's reason does (T872).
         said = said_of(said_words(process, transport_details, stage, rc))

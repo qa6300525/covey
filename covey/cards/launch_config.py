@@ -328,10 +328,12 @@ def launch_form_card(token, *, model, choices, effort, workspace, names, run_mod
         if workspace not in remote:
             settings.append(run_mode_setting('run_mode', MODE_ACTION, run_mode))
         rows = cut_rows(settings, [setting_row(setting, token=token, open_key=page) for setting in settings], total)
+        remote_claude = workspace in remote and (choice.get('harness') == 'claude' or str(model).startswith('claude:'))
         facts = [f'思考预算 {effort_text(choice, effort)}', *(['工作模式 {}（{}）'.format(*WORK_MODES[mode])] if mode else []),
                  *([f"敏感词脱敏 {REDACTION_LABELS.get(redaction, '关')}"] if choice.get('redaction') else []),
                  *(['不脱敏'] if lost else []),
-                 location, RUN_MODES['direct'] + '运行' if run_mode == 'direct' else RUN_MODES['worktree']]
+                 location, RUN_MODES['direct'] + '运行' if run_mode == 'direct' else RUN_MODES['worktree'],
+                 *(['不支持回退一步（文件快照仅追踪本机改动）'] if remote_claude else [])]
         summary = summary_block(choice, facts) if choice else md('模型目录准备中，请稍后重新打开配置。')
         adjust = fold('launch_adjust', md(grey(ADJUST_TITLE)), rows, expanded=bool(expanded or page), background='grey-50',
                       padding='0px 12px 0px 12px', spacing='0px')

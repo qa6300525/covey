@@ -79,7 +79,7 @@ def _selection(env, choices, config, harnesses, reads, draft=None):
 
 def catalog(env, ctx, chat) -> dict:
     """The data contract v17 ``launch`` block (see the module's docstring)."""
-    from covey.app.launch import execution_nodes
+    from covey.app.launch import execution_harnesses, execution_nodes
     from covey.app.launch_models import available_models
     from covey.core import model_health
     from covey.core.menu_choice import budget_options, harness_of, plain_budget, plain_budgets, tiers
@@ -88,7 +88,7 @@ def catalog(env, ctx, chat) -> dict:
     choices = available_models(env.topics, ctx)
     config, titles, harnesses = workspace_config(env, ctx, chat)
     remote = execution_nodes(config)
-    harnesses.update({name: ('agy',) for name in remote})
+    harnesses.update(execution_harnesses(config))
     reads = _reads(env, ctx, chat)
     found = _selection(env, choices, config, harnesses, reads)
     ranked = found.choices

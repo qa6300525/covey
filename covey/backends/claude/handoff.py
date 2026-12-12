@@ -15,7 +15,7 @@ import dataclasses
 import subprocess
 import uuid
 
-from covey.backends.claude.argv import stream_argv, turn_env
+from covey.backends.claude.argv import remote_turn_files, stream_argv, turn_env
 from covey.backends.claude.process import ClaudeProcess
 from covey.backends.claude.sessions import ClaudeSessionStore, claude_projects_root
 from covey.core.harness import UUID_RE, JobCancelled
@@ -35,30 +35,34 @@ def summarize(backend, ctx, session_id, prompt, env, *, cancel=None, seconds=SUM
                               options={**options, "fork_session": session_id})
     fork, process = "", None
     try:
-        process = ClaudeProcess(stream_argv(backend, ctx, None), ctx, turn_env(ctx, env), cancel=cancel)
-        process.initialize()
-        process.send({"type": "user", "uuid": str(uuid.uuid4()), "session_id": "default", "parent_tool_use_id": None,
-                      "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}})
-        while True:
-            row = process.receive()
-            if row is None:
-                continue
-            kind = row.get("type")
-            if kind in {"bridge_error", "bridge_eof"}:
-                return "", "Claude Code 进程提前结束"
-            if isinstance(row.get("session_id"), str) and row["session_id"] != session_id:
-                fork = fork or row["session_id"]
-            if kind == "control_request" and isinstance(row.get("request_id"), str):
-                process.send({"type": "control_response", "response": {
-                    "subtype": "success", "request_id": row["request_id"],
-                    "response": {"behavior": "deny", "message": DENIED}}})
-                continue
-            if kind != "result" or row.get("parent_tool_use_id") is not None:
-                continue
-            text = row.get("result") if isinstance(row.get("result"), str) else ""
-            if row.get("is_error") or row.get("subtype") != "success":
-                return "", "Claude Code 报告失败"
-            return (text.strip(), "写好了") if text.strip() else ("", "回答为空")
+        with remote_turn_files(ctx, read_only=True) as (target, remote_files):
+            process = ClaudeProcess(
+                stream_argv(backend, ctx, None, remote_files=remote_files),
+                ctx, turn_env(ctx, env, remote_target=target), cancel=cancel,
+            )
+            process.initialize()
+            process.send({"type": "user", "uuid": str(uuid.uuid4()), "session_id": "default", "parent_tool_use_id": None,
+                          "message": {"role": "user", "content": [{"type": "text", "text": prompt}]}})
+            while True:
+                row = process.receive()
+                if row is None:
+                    continue
+                kind = row.get("type")
+                if kind in {"bridge_error", "bridge_eof"}:
+                    return "", "Claude Code 进程提前结束"
+                if isinstance(row.get("session_id"), str) and row["session_id"] != session_id:
+                    fork = fork or row["session_id"]
+                if kind == "control_request" and isinstance(row.get("request_id"), str):
+                    process.send({"type": "control_response", "response": {
+                        "subtype": "success", "request_id": row["request_id"],
+                        "response": {"behavior": "deny", "message": DENIED}}})
+                    continue
+                if kind != "result" or row.get("parent_tool_use_id") is not None:
+                    continue
+                text = row.get("result") if isinstance(row.get("result"), str) else ""
+                if row.get("is_error") or row.get("subtype") != "success":
+                    return "", "Claude Code 报告失败"
+                return (text.strip(), "写好了") if text.strip() else ("", "回答为空")
     except JobCancelled:
         return "", "已停止"
     except subprocess.TimeoutExpired:

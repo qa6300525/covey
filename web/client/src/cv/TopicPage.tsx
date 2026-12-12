@@ -63,9 +63,11 @@ export const TopicHead: React.FC<{
   // 只有子 Agent 在做（v37）：页头写几个子 Agent，不写第几轮（那一轮已经结束了）
   const stateText: string = onlySubagents(t) ? `${word} · ${liveSubagents(t)} 个子 Agent` : t.round ? `${word} · 第 ${t.round} 轮` : word;
   const nodeInfo = topicNodeInfo({ key: t.key, node: node || t.node }, peers);
-  const remote = !nodeInfo.isPeer && t.harness === 'agy'
-    ? settings?.data?.launch?.workspaces.find((w) => w.name === workspace)?.exec_node
-    : undefined;
+  const remoteWs = !nodeInfo.isPeer ? settings?.data?.launch?.workspaces.find((w) => w.name === workspace) : undefined;
+  const remoteAllowed = !!remoteWs?.exec_node && (
+    remoteWs.harnesses?.length ? remoteWs.harnesses.includes(t.harness ?? '') : (t.harness === 'agy' || t.harness === 'claude')
+  );
+  const remote = remoteAllowed ? remoteWs?.exec_node : undefined;
   const location = remote ? `模型在${nodeInfo.label} · 远端执行 ${remote}` : nodeInfo.label;
   const shownWorkspace: string = displayWorkspaceForNode(workspace, nodeInfo);
   const started: string = t.started_at ? `${shortTime(t.started_at).split(' ')[0]} 起` : '';
@@ -73,7 +75,9 @@ export const TopicHead: React.FC<{
   const nodeChip = (
     <span
       className={`a-node-chip${nodeInfo.isPeer || remote ? ' peer' : ''}`}
-      title={remote ? location : nodeInfo.isPeer ? `运行节点：${nodeInfo.label}（${nodeInfo.nodeId}）` : '运行节点：主节点（本机）'}
+      title={remote
+        ? `${location}${t.harness === 'claude' ? '（不支持回退一步：文件快照仅追踪本机改动）' : ''}`
+        : nodeInfo.isPeer ? `运行节点：${nodeInfo.label}（${nodeInfo.nodeId}）` : '运行节点：主节点（本机）'}
       data-testid="topic-node-badge"
     >
       <Server aria-hidden="true" />
