@@ -97,10 +97,11 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
   const device: boolean = onDevice(data, sel);
   const place: boolean = !box.fixedPlace;
   const nodeChoices: LaunchNodeOption[] = box.nodes ?? [];
-  const hasNodePicker: boolean = place && nodeChoices.length > 0 && !!box.selectNode;
+  const hasNodePicker: boolean = place && !!box.selectNode && nodeChoices.length > 0 &&
+    (nodeChoices.some((n) => n.isPeer) || !data.workspaces.some((w) => w.exec_node));
   const selectedNodeKey: string = box.selectedNodeKey ?? (box.peerUrl ?? 'local');
   const selectedNode: LaunchNodeOption | undefined = nodeChoices.find((n) => n.key === selectedNodeKey);
-  const workspaceList: LaunchWorkspace[] = hasNodePicker && box.activeWorkspaces ? box.activeWorkspaces : data.workspaces;
+  const workspaceList: LaunchWorkspace[] = box.activeWorkspaces ?? data.workspaces;
   const remote = workspaceList.filter((w) => w.exec_node);
   const current = workspaceList.find((w) => w.name === sel.workspace);
   const local = workspaceList.filter((w) => !w.exec_node);
@@ -203,6 +204,12 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
         {hasNodePicker && box.nodeHint ? (
           <div className="mp-node-hint" role="status">{box.nodeHint}</div>
         ) : null}
+        {place && !hasNodePicker && box.peerUrl && box.selectNode && (
+          <div className="mp-node-hint" role="status">
+            原机器已退出新建列表。请重新选择执行位置。
+            <button type="button" className="btn" onClick={() => box.selectNode?.(null)}>返回本机</button>
+          </div>
+        )}
 
         {place && remote.length > 0 ? (
           <div className="mp-row mp-exec">
@@ -220,9 +227,10 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
                 {remote.map((w) => (
                   <button key={w.name} type="button" role="radio" aria-checked={sel.workspace === w.name}
                     className={`mp-seg-btn${sel.workspace === w.name ? ' on' : ''}`}
-                    disabled={box.phase === 'sending'}
+                    disabled={box.phase === 'sending' || !w.exec_online}
                     onClick={() => chooseWorkspace(w.name)}>
                     远端 · {w.exec_node}{w.name !== w.exec_node ? ` / ${w.name}` : ''}
+                    {w.exec_online === false ? '（离线）' : !w.exec_online ? '（状态未知）' : ''}
                   </button>
                 ))}
               </div>
@@ -466,6 +474,7 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
 /** 输入框上沿一行：左边“交给管家 / 开新话题”，开新话题时是当前选择的小标签和“调整” */
 export const LaunchLine: React.FC<{ box: LaunchBox }> = ({ box }) => {
   const fresh: boolean = box.mode === 'new';
+  useSettings(fresh && !box.open && box.activeWorkspaces.some((w) => w.name === box.sel.workspace && !!w.exec_node));
   return (
     <div className="lx-line">
       <div className="lx-switch" role="radiogroup" aria-label="这句话交给谁">
@@ -496,6 +505,7 @@ export const LaunchNote: React.FC<{ box: LaunchBox }> = ({ box }) => {
     <>
       {worktree ? <div className="lx-hint">独立 worktree 要在飞书启动卡上点开始（建 worktree 只有启动卡能做）</div> : null}
       {box.phase === 'sending' ? <div className="lx-hint">正在开话题…</div> : null}
+      {box.executionBlocked && <div className="lx-hint bad" role="status">{box.executionBlocked}</div>}
       {box.phase === 'failed' ? <div className="lx-hint bad" role="alert">{box.message}</div> : null}
       {box.phase === 'late' ? <div className="lx-hint" role="status">{box.message}</div> : null}
       {box.phase === 'done' && box.message ? <div className="lx-hint" role="status">{box.message}</div> : null}

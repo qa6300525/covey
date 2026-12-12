@@ -1425,6 +1425,8 @@ export interface LaunchWorkspace {
   device: string;
   /** 仅工具在这台机器执行，模型和话题仍在原节点。 */
   exec_node?: string;
+  /** 妙搭根据执行端心跳填写，与整机同步状态无关。 */
+  exec_online?: boolean;
   harnesses: string[];
 }
 export interface LaunchPreselect {

@@ -27,6 +27,7 @@ import {
   type UploadStartResponse,
 } from '@shared/api.interface';
 import { WorkbenchImagesService } from './workbench.images.service';
+import { WorkbenchExecService } from './workbench.exec.service';
 import { WorkbenchQueryService } from './workbench.query.service';
 import { WorkbenchUploadsService } from './workbench.uploads.service';
 import { servedBuild, stampBuild } from './workbench.webbuild';
@@ -64,6 +65,7 @@ export class WorkbenchController {
     private readonly svc: WorkbenchQueryService,
     private readonly images: WorkbenchImagesService,
     private readonly uploads: WorkbenchUploadsService,
+    private readonly exec: WorkbenchExecService,
   ) {}
 
   /** 当前登录的人：页面左下角头像用。没有名字就是 null，页面画中性图标。
@@ -90,9 +92,22 @@ export class WorkbenchController {
 
   /** v7：设置页的快照；Covey 还没推过就是 null */
   @Get('settings')
-  settings(@Req() req: Request): Promise<SettingsResponse | null> {
+  async settings(@Req() req: Request): Promise<SettingsResponse | null> {
     mustBeOwner(req);
-    return this.svc.settings(nodeOf(req));
+    const settings = await this.svc.settings(nodeOf(req));
+    const workspaces = settings?.data.launch?.workspaces;
+    if (workspaces?.some((w) => w.exec_node)) {
+      const online = await this.onlineExecutors();
+      for (const w of workspaces) {
+        if (w.exec_node) w.exec_online = online.has(w.exec_node);
+      }
+    }
+    return settings;
+  }
+
+  private async onlineExecutors(): Promise<Set<string>> {
+    const { nodes } = await this.exec.listNodes();
+    return new Set(nodes.filter((n) => n.online).map((n) => n.node));
   }
 
   /** v16：整理专项的建议；Covey 还没推过就是 null */
@@ -268,7 +283,7 @@ export class WorkbenchController {
   }
 
   @Post('outbox')
-  outbox(
+  async outbox(
     @Req() req: Request,
     @Res({ passthrough: true }) res: Response,
     @Body() body: OutboxRequest,
@@ -280,6 +295,13 @@ export class WorkbenchController {
     const stale: string = body?.kind === 'say' ? staleRefusal(req.headers[WEB_BUILD_HEADER.toLowerCase()], servedBuild()) : '';
     if (stale) throw new ConflictException(stale);
     const node: string = nodeOf(req);
+    if (body.kind === 'launch') {
+      const launch = (await this.svc.settings(node))?.data.launch;
+      const target = launch?.workspaces.find((w) => w.name === body.payload.workspace)?.exec_node;
+      if (target && !(await this.onlineExecutors()).has(target)) {
+        throw new ConflictException(`远端 · ${target} 已离线，请启动执行端后再发送`);
+      }
+    }
     const w: number = Number(waitMs ?? 0) || 0;
     if (w <= 0) return this.svc.addOutbox(body, 0, undefined, node);
     const ctrl = new AbortController();

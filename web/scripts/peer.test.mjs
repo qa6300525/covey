@@ -433,12 +433,12 @@ test('useLaunchBox 路由回归：单副节点刷新失败绝不静默错投，�
     ]);
     if (local) {
       local.data.launch.models.push({ key: 'a', harness: 'agy', work_modes: [], budgets: [] });
-      local.data.launch.workspaces.push({ name: 'remote-project', exec_node: 'rubrics', harnesses: ['agy'] });
+      const target = { name: 'remote-project', exec_node: 'rubrics', exec_online: true, harnesses: ['agy'] };
       nodes[0].last_sync = new Date().toISOString();
       box = hook.useLaunchBox();
       assert.ok(box.nodes.some((n) => n.key === 'node:rubrics'));
       box.selectNode('node:rubrics');
-      nodes[0].last_sync = nodes[1].last_sync = '2021-01-01T00:00:00Z';
+      local.data.launch.workspaces.push(target);
       box = hook.useLaunchBox();
       assert.deepEqual(box.nodes.map((n) => n.key), ['local', 'node:win-pc']);
       assert.ok(!box.data.workspaces.some((w) => w.name === '数据机 rubrics'));
@@ -453,6 +453,24 @@ test('useLaunchBox 路由回归：单副节点刷新失败绝不静默错投，�
       assert.ok(hook.summaryTags(box.data, box.sel, box.selectedNodeLabel).includes('远端执行 · rubrics'));
       box.send('新入口', () => {});
       assert.deepEqual(calls.at(-1), { target: 'main', workspace: 'remote-project' });
+      local.data.launch.workspaces.push({ name: 'second', exec_node: 'win-pc', exec_online: false, harnesses: ['agy'] });
+      box = hook.useLaunchBox();
+      assert.deepEqual(box.nodes.map((n) => n.key), ['local']);
+      box.edit((d, s) => hook.pickWorkspace(d, s, 'second'));
+      box = hook.useLaunchBox();
+      assert.match(box.executionBlocked, /win-pc.*离线/);
+      box.send('离线不发', () => {});
+      assert.equal(calls.length, 3);
+      local.data.launch.workspaces.at(-1).exec_online = true;
+      box = hook.useLaunchBox();
+      assert.equal(box.executionBlocked, undefined);
+      box.send('重新上线', () => {});
+      assert.deepEqual(calls.at(-1), { target: 'main', workspace: 'second' });
+      local.data.launch.workspaces.at(-1).exec_online = false;
+      box = hook.useLaunchBox();
+      box.send('选中后离线', () => {});
+      assert.equal(box.sel.workspace, 'second');
+      assert.equal(calls.length, 4);
     }
   }
 

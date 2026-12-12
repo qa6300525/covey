@@ -496,7 +496,7 @@ export const Composer: React.FC<{
   const sendable: boolean = onSubmit
     ? !!canSubmit
     : fresh
-      ? !!text.trim() && box?.phase !== 'sending' && att.ready
+      ? !!text.trim() && box?.phase !== 'sending' && !box?.executionBlocked && att.ready
       : (!!text.trim() || att.items.length > 0) && att.ready && !route?.blocked;
   const addFiles = (list: FileList | File[] | null | undefined): void => {
     if (!list || !Array.from(list).length) return;

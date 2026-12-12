@@ -220,6 +220,7 @@ export interface LaunchBox {
   activeWorkspaces: LaunchWorkspace[];
   /** 当前选中机器节点离线或配置不可用时的提示 */
   nodeHint?: string;
+  executionBlocked?: string;
   /** 发出；done 时调用 onDone（清输入框）；之后等话题出现在快照里再跳过去 */
   send: (text: string, onDone: () => void, files?: SayFile[]) => void;
 }
@@ -228,7 +229,7 @@ const sleep = (ms: number): Promise<void> => new Promise<void>((r) => window.set
 
 /** 页面用的开新话题：没有 launch 块（旧 Covey）是 null；配置了数据机时把数据机工作区一并纳入工作区下拉 */
 export function useLaunchBox(): LaunchBox | null {
-  const { data: settings } = useSettings();
+  const { data: settings, isError } = useSettings();
   const { data: snap } = useSnapshot();
   const { data: peerSettingsMap } = useAllPeerSettings();
   const peers = usePeers();
@@ -244,16 +245,17 @@ export function useLaunchBox(): LaunchBox | null {
       alive.current = false;
     };
   }, []);
-  const localLaunch: LaunchData | undefined = settings?.data?.launch;
+  // 先等本机目录，避免冷启动时把同名整机当成默认的执行位置。
+  if (settings === undefined) return null;
+  const saved = settings?.data?.launch;
+  const localLaunch = isError && saved
+    ? { ...saved, workspaces: saved.workspaces.map((w) => w.exec_node ? { ...w, exec_online: undefined } : w) }
+    : saved;
   const executionPeers = new Set(
     localLaunch?.workspaces.filter((w) => w.exec_node).map((w) => `node:${w.exec_node}`),
   );
   // Only retire the duplicate launch route. History and existing topics still use the full peer registry.
-  const safePeers: PeerInfo[] = disambiguatePeers(peers).filter((p) => {
-    if (!executionPeers.has(p.url)) return true;
-    const last = peerLastSync(p.url) ?? p.last_sync ?? peerSettingsMap?.[p.url]?.at;
-    return nodeSyncStatus(last).state !== 'offline';
-  });
+  const safePeers: PeerInfo[] = disambiguatePeers(peers).filter((p) => !executionPeers.has(p.url));
   const peerByUrl = new Map<string, PeerInfo>(safePeers.map((p) => [p.url, p]));
   const peerEntries: Array<{ peer: PeerInfo; raw: LaunchData; normalized: LaunchData }> = [];
   for (const peer of safePeers) {
@@ -321,7 +323,11 @@ export function useLaunchBox(): LaunchBox | null {
     nodeReady && fallbackWs && (!rawSel.workspace || (activeWsNames.size > 0 && !activeWsNames.has(rawSel.workspace)))
       ? pickWorkspace(data, { ...rawSel, workspace: fallbackWs }, fallbackWs)
       : rawSel;
-  const execNode = workspaceOf(data, selected.workspace)?.exec_node;
+  const workspace = workspaceOf(data, selected.workspace);
+  const execNode = workspace?.exec_node;
+  const executionBlocked = execNode && !workspace.exec_online
+    ? `远端 · ${execNode} ${workspace.exec_online === false ? '已离线，请启动执行端' : '状态未确认，请稍后重试'}`
+    : undefined;
   const sel = execNode ? pickWorkspace(data, selected, selected.workspace) : selected;
   const peerUrl: string | undefined = boundPeerUrl ?? undefined;
   const selectedNodeKey: string = boundPeerUrl ?? 'local';
@@ -397,7 +403,7 @@ export function useLaunchBox(): LaunchBox | null {
 
   const send = (text: string, onDone: () => void, files: SayFile[] = []): void => {
     const value: string = text.trim();
-    if (!value || phase === 'sending') return;
+    if (!value || phase === 'sending' || executionBlocked) return;
     if (execNode && modelOf(data, sel.model)?.harness !== 'agy') {
       setPhase('failed');
       setMessage(`远端执行 ${execNode} 需要 Antigravity，当前没有可用模型`);
@@ -478,6 +484,7 @@ export function useLaunchBox(): LaunchBox | null {
     selectNode,
     activeWorkspaces,
     nodeHint,
+    executionBlocked,
     setMode: (m: 'butler' | 'new') => {
       setPref('launch_mode', m);
       put({ mode: m });
