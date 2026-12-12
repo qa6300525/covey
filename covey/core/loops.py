@@ -98,7 +98,8 @@ def supervised(runtime, name, target, *args):
                 total_failures += 1
                 last_failed_at = time.time()
                 delay = min(MAX_DELAY, BASE_DELAY * (2 ** (consecutive - 1)))
-                err_name = type(exc).__name__
+                storage_watch.note_failure(exc, f"worker {name}")
+                err_name = storage_watch.reason(exc)
                 _record_worker_health(
                     runtime, name,
                     state="retrying",

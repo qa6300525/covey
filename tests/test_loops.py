@@ -152,6 +152,31 @@ class SupervisedTests(unittest.TestCase):
         problems = bridge_problems({"alive": True, "bridge": snap})
         self.assertTrue(any("scheduled-topics" in p and "退避 40s" in p for p in problems), problems)
 
+    def test_supervised_disk_full_notes_storage_watch_and_keeps_backoff(self):
+        import errno
+        from covey.core import storage_watch
+
+        rt = runtime(2)
+
+        def target():
+            raise OSError(errno.ENOSPC, "No space left on device", "/tmp/state/jobs.json")
+
+        saved_full = dict(storage_watch._full)
+        storage_watch._full.clear()
+        try:
+            thread = supervised(rt, "outbox", target)
+            thread.join(10)
+            self.assertEqual(rt.shutdown.waits, [5, 10])
+            self.assertEqual(rt.logs[0], "worker outbox failed: OSError: No space left on device; consecutive=1 backoff=5s; restarting")
+            degraded = degraded_workers(rt)
+            self.assertEqual(degraded[0]["last_error"], "OSError: No space left on device")
+            full = storage_watch.snapshot().get("full") or {}
+            self.assertEqual(full.get("where"), "worker outbox")
+            self.assertEqual(full.get("count"), 2)
+        finally:
+            storage_watch._full.clear()
+            storage_watch._full.update(saved_full)
+
 
 if __name__ == "__main__":
     unittest.main()
