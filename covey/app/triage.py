@@ -27,7 +27,9 @@ from __future__ import annotations
 import dataclasses
 import re
 import time
+from collections import namedtuple
 from pathlib import Path
+from types import SimpleNamespace
 
 from covey.app import project_lead
 from covey.app.triage_view import held_questions, lead_held
@@ -36,10 +38,11 @@ from covey.cards.question_cards import triage_element
 from covey.core import memory as core_memory
 from covey.core import project_gates, project_memory, projects, triage, turn_source
 from covey.core.jobs import find_job_record, saved_job, upsert_job_record
+from covey.core.locks import topic_lock
 from covey.core.state import keyed_json_path, read_object
 from covey.core.store import directory_store, update_question
 from covey.core.text import cut
-from covey.core.topics import topic_label
+from covey.core.topics import topic_file, topic_label
 from covey.core.trace import stage_notes, with_stage_notes
 from covey.core.trace_store import load_trace
 
@@ -146,19 +149,35 @@ def summary(record, answered=None) -> str:
     return line
 
 
-def escalate(env, record, why, *, by="lead", context="", recommend="", if_not="") -> bool:
-    """The held question sent on to the owner: its triage moves to ``escalated`` (with ``why``, which its card says), and the card
-    goes out through the door the question would have used. True when the card was sent; a card that could not go is made good by
-    the topic's 重新投递 (the task's record says its question was not delivered). A question no longer held changes nothing (False).
-    ``context`` (a line of background), ``recommend`` (the option the lead recommends) and ``if_not`` (what not taking it costs) go
-    into the triage record when given and on the card (cards/question_cards.py ``lead_notes``)."""
+MoveEscalation = namedtuple("MoveEscalation", "sent pending")
+
+
+def _answering_active(row, now) -> bool:
+    answering = float(triage.of(row).get("answering") or 0)
+    return bool(answering and now - answering < triage.ANSWERING)
+
+
+def _escalate_detail(env, record, why, *, by="lead", context="", recommend="", if_not="", project="", skip_answering=False) -> tuple[bool, bool]:
+    """Internal helper for ``escalate`` returning ``(moved_now, card_sent)``.
+    Checks triage state, optional ``project``, and optional active ``answering`` claim under the question lock so a
+    concurrent lead claim is never overwritten."""
     state = Path(env.state_dir)
     path = question_path(state, record["token"])
-    moved = update_question(path, lambda row: {**triage.moved(row, triage.ESCALATED, why=cut(why, 120), by=by, at=time.time(),
-                                                **{k: cut(v, 120) for k, v in (("context", context), ("recommend", recommend), ("if_not", if_not)) if v}),
-                                               "display_pending": True} if triage.held(row) else None)
+    extra = {k: cut(v, 120) for k, v in (("context", context), ("recommend", recommend), ("if_not", if_not)) if v}
+
+    def change(row):
+        if not triage.held(row):
+            return None
+        if project and triage.of(row).get("project") != project:
+            return None
+        now = time.time()
+        if skip_answering and _answering_active(row, now):
+            return None
+        return {**triage.moved(row, triage.ESCALATED, why=cut(why, 120), by=by, at=now, **extra), "display_pending": True}
+
+    moved = update_question(path, change)
     if moved is None:
-        return False
+        return False, False
     found = triage.of(moved)
     label = topic_label(state, moved.get("topic_id")) or str(moved.get("topic_id"))[:8]
     if found.get("project"):
@@ -176,6 +195,17 @@ def escalate(env, record, why, *, by="lead", context="", recommend="", if_not=""
     elif not ok:
         upsert_job_record(state, moved.get("job_key"), status="failed", question_delivery_ok=False,
                           status_message="问题要主人答，但问题控件还没送到；请重新投递")
+    return True, ok
+
+
+def escalate(env, record, why, *, by="lead", context="", recommend="", if_not="", project="", skip_answering=False) -> bool:
+    """The held question sent on to the owner: its triage moves to ``escalated`` (with ``why``, which its card says), and the card
+    goes out through the door the question would have used. True when the card was sent; a card that could not go is made good by
+    the topic's 重新投递 (the task's record says its question was not delivered). A question no longer held changes nothing (False).
+    ``context`` (a line of background), ``recommend`` (the option the lead recommends) and ``if_not`` (what not taking it costs) go
+    into the triage record when given and on the card (cards/question_cards.py ``lead_notes``)."""
+    _, ok = _escalate_detail(env, record, why, by=by, context=context, recommend=recommend, if_not=if_not,
+                             project=project, skip_answering=skip_answering)
     return ok
 
 
@@ -307,18 +337,18 @@ def sweep(env, now=None) -> None:
             if answering and now - answering < triage.ANSWERING:
                 continue  # The lead's answer is being sent: neither the pause, nor the time, nor the switch takes the question.
             if closed:
-                escalate(env, record, "问题分流已关闭", by="switch")
+                escalate(env, record, "问题分流已关闭", by="switch", skip_answering=True)
             elif answering:
                 escalate(env, record, "负责人的回答没有送到", by="error")
             else:
                 held_pid = found.get("project") or ""
                 cur_proj = projects.topic_project(state, str(record.get("topic_id") or ""))
                 if cur_proj is None or cur_proj.role != projects.MEMBER or cur_proj.id != held_pid:
-                    escalate(env, record, "话题已不在原专项里", by="project")
+                    escalate(env, record, "话题已不在原专项里", by="project", project=held_pid, skip_answering=True)
                 elif projects.read_record(state, held_pid).get("state") != projects.ACTIVE:
-                    escalate(env, record, "专项现在没有在做", by="project")
+                    escalate(env, record, "专项现在没有在做", by="project", project=held_pid, skip_answering=True)
                 elif triage.expired(record, now):
-                    escalate(env, record, "3 分钟没人处理", by="timeout")
+                    escalate(env, record, "3 分钟没人处理", by="timeout", project=held_pid, skip_answering=True)
                 elif not found.get("receipt"):
                     receipt(state, projects.read_record(state, held_pid), record, now)
         except Exception as exc:  # noqa: BLE001 - the others are looked at all the same
@@ -335,24 +365,25 @@ def settle_closed(env) -> None:
         sweep(env)
 
 
-def escalate_moved(env, topic_id, from_pid, from_name="", to_name="") -> int:
+def escalate_moved(env, topic_id, from_pid, from_name="", to_name="") -> MoveEscalation:
     """Escalate any question of ``topic_id`` still held for ``from_pid``'s lead to the owner after a cross-project move.
-    Skips a question whose lead answer is already in flight (within ``triage.ANSWERING`` seconds). Returns how many escalated."""
+    Checks the latest triage project and active ``answering`` claim under the question lock so an in-flight lead claim
+    is never overwritten. Returns ``MoveEscalation(sent, pending)`` reflecting actual card delivery."""
     if not getattr(env, "state_dir", None) or not triage.enabled():
-        return 0
-    state, now, count = Path(env.state_dir), time.time(), 0
+        return MoveEscalation(0, 0)
+    state, sent, pending = Path(env.state_dir), 0, 0
     why = f"话题已从专项「{from_name or '原专项'}」移到「{to_name or '目标专项'}」"
     for _, record in held_questions(state, {topic_id}):
-        found = triage.of(record)
-        if found.get("project") != from_pid:
+        if triage.of(record).get("project") != from_pid:
             continue
-        answering = float(found.get("answering") or 0)
-        if answering and now - answering < triage.ANSWERING:
+        moved, ok = _escalate_detail(env, record, why, by="project", project=from_pid, skip_answering=True)
+        if not moved:
             continue
-        escalate(env, record, why, by="project")
-        if triage.state(read_object(question_path(state, record["token"]))) == triage.ESCALATED:
-            count += 1
-    return count
+        if ok:
+            sent += 1
+        else:
+            pending += 1
+    return MoveEscalation(sent, pending)
 
 
 def owner_spoke(env, topic, chat) -> None:
@@ -362,8 +393,8 @@ def owner_spoke(env, topic, chat) -> None:
     try:
         now = time.time()
         for _, record in held_questions(Path(env.state_dir), {topic}):
-            if record.get("chat_id") == chat and not (triage.of(record).get("answering") and now - float(triage.of(record)["answering"]) < triage.ANSWERING):
-                escalate(env, record, "你在这个话题里说话了", by="owner")
+            if record.get("chat_id") == chat and not _answering_active(record, now):
+                escalate(env, record, "你在这个话题里说话了", by="owner", skip_answering=True)
     except Exception as exc:  # noqa: BLE001 - the topic's own refusal says what to do
         env.runtime.log(f"question triage hand-over failed: {type(exc).__name__}")
 
@@ -495,16 +526,30 @@ def answer(env, app, ctx, chat, project, answers, event_id, found=()) -> dict:
     (``ground_note`` when it stands on grounds, ``found``: ``grounds``'s, also kept on its 分流记录 row). ValueError says what
     does not fit (the answer is not sent then, and the question stays held)."""
     state = Path(env.state_dir)
-    rows = [item for item in held_questions(state, {ctx.topic_id}) if triage.of(item[1]).get("project") == project["id"]]
-    if not rows:
-        raise ValueError("这个话题现在没有交给你的问题（可能已经转给主人，或超过 3 分钟了）。")
-    path, record = rows[-1]
-    fields = answer_fields(record, answers, ground_note(found))
-    now = time.time()
-    taken = update_question(path, lambda row: {**row, "display_pending": False, "triage": {**triage.of(row), "answering": now}}
-                            if triage.held(row) else None)
-    if taken is None:
-        raise ValueError("这个问题已经不在你手上了（转给了主人，或已经有回答）。")
+    lock_ctx = SimpleNamespace(history_path=topic_file(state, ctx.topic_id).parent / "history.jsonl")
+    with topic_lock(lock_ctx):
+        cur_proj = projects.topic_project(state, ctx.topic_id)
+        if cur_proj is None or cur_proj.role != projects.MEMBER or cur_proj.id != project["id"]:
+            raise ValueError("这个话题现在已经不在这个专项里了，不能替主人答题。")
+        rows = [item for item in held_questions(state, {ctx.topic_id}) if triage.of(item[1]).get("project") == project["id"]]
+        if not rows:
+            raise ValueError("这个话题现在没有交给你的问题（可能已经转给主人，或超过 3 分钟了）。")
+        path, record = rows[-1]
+        fields = answer_fields(record, answers, ground_note(found))
+        now = time.time()
+
+        def claim(row):
+            if not triage.held(row):
+                return None
+            if triage.of(row).get("project") != project["id"]:
+                return None
+            if _answering_active(row, now):
+                return None
+            return {**row, "display_pending": False, "triage": {**triage.of(row), "answering": now}}
+
+        taken = update_question(path, claim)
+        if taken is None:
+            raise ValueError("这个问题已经不在你手上了（转给了主人，或已经有回答）。")
     try:
         app.questions.submit_answer(ctx, chat, record["token"], fields, event_id)
     except Exception as exc:

@@ -181,62 +181,63 @@ def move_topic(state, from_pid, to_pid, topic, *, why="", by="owner", log=None) 
 
     affected: list[dict] = []
     with topic_lock(topic_ctx(state, topic)):
-        src = projects.read_record(state, from_pid)
-        if not src or projects.state_of(src) not in (projects.ACTIVE, projects.PAUSED):
-            raise ValueError("来源专项已经结束了，不能移出话题")
-        dst = projects.read_record(state, to_pid)
-        if not dst or projects.state_of(dst) not in (projects.ACTIVE, projects.PAUSED):
-            raise ValueError("目标专项已经结束了，不能移入话题")
-        found = projects.topic_project(state, topic)
-        if found is None:
-            raise ValueError("这个话题现在不在任何专项里")
-        if found.role == projects.LEAD:
-            raise ValueError("负责人话题不能在专项之间移动")
-        if found.id != from_pid:
-            raise ValueError("这个话题现在已经不在原专项里了")
+        with projects.lock_records(state, from_pid, to_pid):
+            src = projects.read_record(state, from_pid)
+            if not src or projects.state_of(src) not in (projects.ACTIVE, projects.PAUSED):
+                raise ValueError("来源专项已经结束了，不能移出话题")
+            dst = projects.read_record(state, to_pid)
+            if not dst or projects.state_of(dst) not in (projects.ACTIVE, projects.PAUSED):
+                raise ValueError("目标专项已经结束了，不能移入话题")
+            found = projects.topic_project(state, topic)
+            if found is None:
+                raise ValueError("这个话题现在不在任何专项里")
+            if found.role == projects.LEAD:
+                raise ValueError("负责人话题不能在专项之间移动")
+            if found.id != from_pid:
+                raise ValueError("这个话题现在已经不在原专项里了")
 
-        from_name = cut(src.get("name"), 30) or "原专项"
-        to_name = cut(dst.get("name"), 30) or "目标专项"
-        affected = [
-            {"id": item["id"], "title": item.get("title") or "", "criterion": cut(item.get("criterion"), 60)}
-            for item in project_checklist.items(src)
-            if item["state"] not in project_checklist.MET and topic in project_checklist.topics_of(item)
-        ]
+            from_name = cut(src.get("name"), 30) or "原专项"
+            to_name = cut(dst.get("name"), 30) or "目标专项"
+            affected = [
+                {"id": item["id"], "title": item.get("title") or "", "criterion": cut(item.get("criterion"), 60)}
+                for item in project_checklist.items(src)
+                if item["state"] not in project_checklist.MET and topic in project_checklist.topics_of(item)
+            ]
 
-        # Direct atomic switch in topic.json: never unassigned between A and B.
-        set_topic_project(state, topic, to_pid, projects.MEMBER)
-        dst_lane = projects.lane_of(dst)
-        if dst_lane:
-            set_topic_lane(state, topic, dst_lane)
-        elif topic_lane(state, topic):
-            set_topic_lane(state, topic, projects.effective_lane(dst))
+            # Direct atomic switch in topic.json: never unassigned between A and B.
+            set_topic_project(state, topic, to_pid, projects.MEMBER)
+            dst_lane = projects.lane_of(dst)
+            if dst_lane:
+                set_topic_lane(state, topic, dst_lane)
+            elif topic_lane(state, topic):
+                set_topic_lane(state, topic, projects.effective_lane(dst))
 
-        now = round(time.time(), 3)
-        join_why = cut(why, 120) or f"从专项「{from_name}」移来"
-        if topic not in (dst.get("threads") or ()):
-            projects.add_member(state, to_pid, topic, now=now)
-        dst = projects.log_join(state, to_pid, topic, by, join_why, now=now)
-        if projects.folded(dst):
-            dst = projects.update(state, to_pid, project_loop.reopen)
+            now = round(time.time(), 3)
+            join_why = cut(why, 120) or f"从专项「{from_name}」移来"
+            if topic not in (dst.get("threads") or ()):
+                projects.add_member(state, to_pid, topic, now=now)
+            dst = projects.log_join(state, to_pid, topic, by, join_why, now=now)
+            if projects.folded(dst):
+                dst = projects.update(state, to_pid, project_loop.reopen)
 
-        leave_note = f"已移去专项「{to_name}」"
+            leave_note = f"已移去专项「{to_name}」"
 
-        def clean_source(data):
-            threads = data.get("threads")
-            if isinstance(threads, list) and topic in threads:
-                data["threads"] = [t for t in threads if t != topic]
-            for held_key in (project_loop.RETRY_HELD, project_loop.COUNCIL_HELD):
-                rows = data.get(held_key)
-                if isinstance(rows, list):
-                    kept = [r for r in rows if not (isinstance(r, dict) and r.get("topic") == topic)]
-                    if len(kept) != len(rows):
-                        if kept:
-                            data[held_key] = kept
-                        else:
-                            data.pop(held_key, None)
+            def clean_source(data):
+                threads = data.get("threads")
+                if isinstance(threads, list) and topic in threads:
+                    data["threads"] = [t for t in threads if t != topic]
+                for held_key in (project_loop.RETRY_HELD, project_loop.COUNCIL_HELD):
+                    rows = data.get(held_key)
+                    if isinstance(rows, list):
+                        kept = [r for r in rows if not (isinstance(r, dict) and r.get("topic") == topic)]
+                        if len(kept) != len(rows):
+                            if kept:
+                                data[held_key] = kept
+                            else:
+                                data.pop(held_key, None)
 
-        src = projects.update(state, from_pid, clean_source)
-        src = projects.log_leave(state, from_pid, topic, now=now, went=leave_note, by=by)
+            src = projects.update(state, from_pid, clean_source)
+            src = projects.log_leave(state, from_pid, topic, now=now, went=leave_note, by=by)
 
     revisits.drop_for_project(state, topic, log)
     title = cut(topic_title(state, topic), 30)

@@ -1256,20 +1256,24 @@ class Ops:
         from covey.app.project_members import move_topic
 
         moved = move_topic(state, found.id, to_pid, topic, by="owner", log=self.runtime.log)
-        escalated = triage_flow.escalate_moved(self.env, topic, found.id, from_name, to_name)
+        esc = triage_flow.escalate_moved(self.env, topic, found.id, from_name, to_name)
         tidy = getattr(self.env, "tidy", None)
         if tidy is not None:
             tidy.show_joined(topic, to_pid)
         self.runtime.log(
             f"web project_move topic={topic[-8:]} from={found.id[:8]} to={to_pid[:8]} "
-            f"checklist={len(moved.affected_checklist)} escalated={escalated}"
+            f"checklist={len(moved.affected_checklist)} escalated_sent={esc.sent} escalated_pending={esc.pending}"
         )
         msg = f"已从专项「{from_name}」移到「{to_name}」，两边负责人都会看到"
         if moved.affected_checklist:
             ids = "、".join(it["id"] for it in moved.affected_checklist)
             msg += f"；原专项检查表条目 {ids} 需改派"
-        if escalated:
+        if esc.sent and esc.pending:
+            msg += f"；原专项分流中的问题部分已转给你处理，另有 {esc.pending} 个卡片暂未送出，请在话题里重新投递"
+        elif esc.sent:
             msg += "；原专项分流中的问题已转给你处理"
+        elif esc.pending:
+            msg += "；原专项分流中的问题已撤回分流，但卡片暂未送出，请在话题里重新投递或等自动重试"
         return msg
 
     # -- 记忆的「不对」 (data contract v34) ------------------------------------------------------------------------------------

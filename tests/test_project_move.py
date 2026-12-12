@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -15,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from covey.app import (  # noqa: E402
     lane_routing,
+    project_end,
     project_facts,
     project_lead,
     project_loop,
@@ -35,7 +37,7 @@ from covey.core import (  # noqa: E402
 )
 from covey.core.jobs import job_key  # noqa: E402
 from covey.core.state import read_object, write_json  # noqa: E402
-from covey.core.topics import set_topic_lane, topic_file, topic_lane  # noqa: E402
+from covey.core.topics import set_topic_lane, topic_lane  # noqa: E402
 from support.records import write_job, write_topic  # noqa: E402
 from test_project_lead import LEAD, PID  # noqa: E402
 from test_web_sync import BUTLER, CHAT, OTHER, TOPIC, Ctx, WebCase  # noqa: E402
@@ -251,6 +253,116 @@ class MoveTopicCoreTest(MoveCase):
             self.assertEqual(cards.follow_project(Ctx(TOPIC, self.state), prop), 1)
             self.assertEqual(project_proposals.read_proposal(self.state, prop["id"]).get("state"), project_proposals.EXPIRED)
 
+    def test_race_dest_ended_before_move_refuses_cleanly(self):
+        """先收尾、后移动: destination cancelled under its record lock before move acquires it -> move refuses cleanly."""
+        end_holding = threading.Event()
+        release_end = threading.Event()
+        move_result: dict = {}
+
+        def end_dest():
+            def also(_rec):
+                end_holding.set()
+                release_end.wait(2.0)
+
+            project_end.end(self.state, DEST_PID, projects.CANCELLED, "并发取消", also=also)
+
+        t_end = threading.Thread(target=end_dest)
+        t_end.start()
+        self.assertTrue(end_holding.wait(2.0))
+
+        def do_move():
+            try:
+                move_result["res"] = project_members.move_topic(self.state, PID, DEST_PID, TOPIC, by="owner")
+            except Exception as exc:  # noqa: BLE001
+                move_result["exc"] = exc
+
+        # Pre-lock check sees ACTIVE because end_dest has not committed yet; move blocks on DEST_PID's record lock.
+        t_move = threading.Thread(target=do_move)
+        t_move.start()
+        time.sleep(0.05)
+        release_end.set()
+        t_end.join(timeout=3.0)
+        t_move.join(timeout=3.0)
+
+        self.assertIsInstance(move_result.get("exc"), ValueError)
+        self.assertIn("目标专项已经结束了", str(move_result["exc"]))
+        self.assertEqual(projects.topic_project(self.state, TOPIC).id, PID)
+        self.assertIn(TOPIC, projects.read_record(self.state, PID)["threads"])
+        self.assertNotIn(TOPIC, projects.read_record(self.state, DEST_PID)["threads"])
+        self.assertEqual(projects.read_record(self.state, DEST_PID)["state"], projects.CANCELLED)
+
+    def test_race_move_before_dest_end_serializes_under_record_lock(self):
+        """先移动、后收尾: once move holds DEST_PID's record lock, concurrent project_end must wait until move commits."""
+        end_entered = threading.Event()
+        events: list[str] = []
+        end_thread: list[threading.Thread] = []
+        real_set = project_members.set_topic_project
+
+        def end_dest():
+            def also(_rec):
+                events.append("end_write")
+                end_entered.set()
+
+            project_end.end(self.state, DEST_PID, projects.CANCELLED, "并发取消", also=also)
+
+        def wrapped_set(state, topic, pid, role):
+            # Trigger concurrent cancellation right before writing topic.json; must wait for move's record lock.
+            t = threading.Thread(target=end_dest)
+            end_thread.append(t)
+            t.start()
+            # Under the old code (no record lock), end_dest commits immediately here before set_topic_project runs.
+            self.assertFalse(end_entered.wait(0.15), "project_end entered before move released destination record lock")
+            events.append("move_write")
+            return real_set(state, topic, pid, role)
+
+        with mock.patch.object(project_members, "set_topic_project", side_effect=wrapped_set):
+            project_members.move_topic(self.state, PID, DEST_PID, TOPIC, by="owner")
+
+        self.assertEqual(len(end_thread), 1)
+        end_thread[0].join(timeout=3.0)
+        self.assertTrue(end_entered.is_set())
+        self.assertEqual(events, ["move_write", "end_write"])
+        self.assertEqual(projects.topic_project(self.state, TOPIC).id, DEST_PID)
+        self.assertIn(TOPIC, projects.read_record(self.state, DEST_PID)["threads"])
+        self.assertNotIn(TOPIC, projects.read_record(self.state, PID)["threads"])
+        self.assertEqual(projects.read_record(self.state, DEST_PID)["state"], projects.CANCELLED)
+
+    def test_race_source_ended_before_move_refuses_cleanly(self):
+        """来源专项在锁前校验后被并发取消 -> 锁内重读拒绝，不改动两边归属。"""
+        end_holding = threading.Event()
+        release_end = threading.Event()
+        move_result: dict = {}
+
+        def end_src():
+            def also(_rec):
+                end_holding.set()
+                release_end.wait(2.0)
+
+            project_end.end(self.state, PID, projects.CANCELLED, "并发取消来源", also=also)
+
+        t_end = threading.Thread(target=end_src)
+        t_end.start()
+        self.assertTrue(end_holding.wait(2.0))
+
+        def do_move():
+            try:
+                move_result["res"] = project_members.move_topic(self.state, PID, DEST_PID, TOPIC, by="owner")
+            except Exception as exc:  # noqa: BLE001
+                move_result["exc"] = exc
+
+        t_move = threading.Thread(target=do_move)
+        t_move.start()
+        time.sleep(0.05)
+        release_end.set()
+        t_end.join(timeout=3.0)
+        t_move.join(timeout=3.0)
+
+        self.assertIsInstance(move_result.get("exc"), ValueError)
+        self.assertIn("来源专项已经结束了", str(move_result["exc"]))
+        self.assertEqual(projects.topic_project(self.state, TOPIC).id, PID)
+        self.assertIn(TOPIC, projects.read_record(self.state, PID)["threads"])
+        self.assertNotIn(TOPIC, projects.read_record(self.state, DEST_PID)["threads"])
+
 
 class MoveTriageTest(MoveCase):
     def _write_held_question(self, token="q_move_1", pid=PID, *, answering=0.0):
@@ -332,6 +444,108 @@ class MoveTriageTest(MoveCase):
         saved = read_object(qpath)
         self.assertEqual(saved["status"], "pending")
         self.assertFalse(saved["display_pending"])
+
+    def test_race_move_before_lead_answer_blocks_old_snapshot_claim(self):
+        """先移动、后领取: source lead holds an old project snapshot and calls triage.answer after move_topic committed
+        but before escalate_moved runs -> answer must be refused without calling submit_answer, and escalate_moved hands off."""
+        qpath = self._write_held_question(token="q_race_move_first", pid=PID)
+        stale_src_snapshot = projects.read_record(self.state, PID)
+        submitted = []
+        app = SimpleNamespace(questions=SimpleNamespace(submit_answer=lambda *a, **k: submitted.append((a, k))))
+
+        project_members.move_topic(self.state, PID, DEST_PID, TOPIC, by="owner")
+
+        with mock.patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_TRIAGE": "1"}):
+            with self.assertRaisesRegex(ValueError, "不在这个专项里"):
+                triage_flow.answer(self.env, app, Ctx(TOPIC, self.state), CHAT, stale_src_snapshot, {"q1": "A"}, "ev-stale")
+            self.assertEqual(submitted, [])
+            self.assertEqual(triage.state(read_object(qpath)), triage.HELD)
+            self.assertFalse(triage.of(read_object(qpath)).get("answering"))
+
+            with mock.patch.object(triage_flow, "show", return_value=True) as mocked_show:
+                esc = triage_flow.escalate_moved(self.env, TOPIC, PID, "迁移账单", "对账报表")
+            self.assertEqual((esc.sent, esc.pending), (1, 0))
+            mocked_show.assert_called_once()
+            self.assertEqual(triage.state(read_object(qpath)), triage.ESCALATED)
+
+    def test_race_lead_claim_before_move_handoff_is_not_overwritten(self):
+        """先领取、后转交: escalate_moved reads a stale snapshot (answering=0), source lead claims the question before
+        escalate writes -> escalate checks the latest answering claim under the question lock and must not overwrite it."""
+        qpath = self._write_held_question(token="q_race_claim_first", pid=PID)
+        src_record = projects.read_record(self.state, PID)
+        submitted = []
+        real_held = triage_flow.held_questions
+
+        def submit_and_mark(ctx, chat, token, fields, event_id):
+            submitted.append((token, fields, event_id))
+            cur = read_object(qpath)
+            write_json(qpath, {**cur, "status": "answered", "answers": {"q1": {"answers": ["A"]}}})
+
+        claim_ready = threading.Event()
+        allow_submit = threading.Event()
+        answer_result: dict = {}
+
+        def submit_with_pause(ctx, chat, token, fields, event_id):
+            claim_ready.set()
+            allow_submit.wait(2.0)
+            submit_and_mark(ctx, chat, token, fields, event_id)
+
+        app = SimpleNamespace(questions=SimpleNamespace(submit_answer=submit_with_pause))
+
+        def run_lead_answer():
+            answer_result["done"] = triage_flow.answer(
+                self.env, app, Ctx(TOPIC, self.state), CHAT, src_record, {"q1": "A"}, "ev-claim"
+            )
+
+        lead_thread: list[threading.Thread] = []
+
+        def stale_held_then_claim(state, topic_ids):
+            # Capture snapshot while answering is still 0, then let source lead claim before escalate writes.
+            snap = real_held(state, topic_ids)
+            if not lead_thread:
+                t = threading.Thread(target=run_lead_answer)
+                lead_thread.append(t)
+                t.start()
+                self.assertTrue(claim_ready.wait(2.0))
+            return snap
+
+        with mock.patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_TRIAGE": "1"}):
+            with mock.patch.object(triage_flow, "held_questions", side_effect=stale_held_then_claim):
+                with mock.patch.object(triage_flow, "show", return_value=True) as mocked_show:
+                    esc = triage_flow.escalate_moved(self.env, TOPIC, PID, "迁移账单", "对账报表")
+            allow_submit.set()
+            self.assertEqual(len(lead_thread), 1)
+            lead_thread[0].join(timeout=3.0)
+
+        mocked_show.assert_not_called()
+        self.assertEqual(len(submitted), 1)
+        self.assertEqual(triage.state(read_object(qpath)), triage.ANSWERED)
+        self.assertEqual((esc.sent, esc.pending), (0, 0))
+
+    def test_web_move_triage_card_send_failure_reports_pending_not_handed_over(self):
+        """飞书发卡失败时，问题保持待投递(display_pending=True)，网页回执不能谎称「已转给你处理」。"""
+        qpath = self._write_held_question(token="q_fail_card", pid=PID)
+        with mock.patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_TRIAGE": "1"}):
+            with mock.patch.object(triage_flow, "show", return_value=False):
+                ack = self.run_move("op-m-triage-fail", from_project=PID)
+        self.assertEqual(ack["state"], "done", ack)
+        self.assertNotIn("已转给你处理", ack["message"])
+        self.assertIn("卡片暂未送出", ack["message"])
+        saved = read_object(qpath)
+        self.assertEqual(triage.state(saved), triage.ESCALATED)
+        self.assertTrue(saved["display_pending"])
+
+    def test_web_move_triage_mixed_delivery_reports_both_sent_and_pending(self):
+        """多题转交时部分送出、部分失败，回执如实区分。"""
+        self._write_held_question(token="q_mix_1", pid=PID)
+        self._write_held_question(token="q_mix_2", pid=PID)
+        results = iter([True, False])
+        with mock.patch.dict(os.environ, {"COVEY_PROJECTS": "1", "COVEY_PROJECT_TRIAGE": "1"}):
+            with mock.patch.object(triage_flow, "show", side_effect=lambda *a, **k: next(results)):
+                ack = self.run_move("op-m-triage-mix", from_project=PID)
+        self.assertEqual(ack["state"], "done", ack)
+        self.assertIn("部分已转给你处理", ack["message"])
+        self.assertIn("另有 1 个卡片暂未送出", ack["message"])
 
 
 class WebProjectMoveTest(MoveCase):

@@ -15,6 +15,7 @@ Fields written for phase 3 and read by nothing now: ``leader``, ``claims``, ``ag
 Standard library and core only: the MCP server imports core/butler.py, which imports this."""
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import math
@@ -142,6 +143,17 @@ def _lock(path):
     # "record" is a shared (cross-process) namespace: the Bridge of an old and a new release may overlap while a deploy
     # runs. Held around reading and writing the one file only: no network call, no other lock (rule 1).
     return resource_lock("record", path)
+
+
+@contextlib.contextmanager
+def lock_records(state_dir, *project_ids):
+    """Hold the record locks of ``project_ids`` in sorted order (the same lock as ``update`` and ``project_end.end``).
+    Never hold across network calls (AGENTS rule 1). Callers take ``topic_lock`` before this."""
+    ordered = sorted({pid for pid in project_ids if valid_id(pid)})
+    with contextlib.ExitStack() as stack:
+        for pid in ordered:
+            stack.enter_context(_lock(record_path(state_dir, pid)))
+        yield
 
 
 def read_record(state_dir, project_id) -> dict:
