@@ -342,3 +342,169 @@ def retire_open_questions(topics, old_app, ctx, chat, *, reason="switched", mess
             except (OSError, ValueError):
                 pass
     return retired
+
+
+# -- Project lead running two-mode switch (UI-B4′: next_turn / stop_and_switch) -------------------------------------------
+PENDING_SWITCH_KEY = "pending_switch"
+PENDING_SWITCH_TTL = 1800.0  # Seconds before an unapplied pending lead switch expires.
+LEAD_SWITCH_MODES = frozenset({"next_turn", "stop_and_switch"})
+_TRANSIENT_SWITCH_ERRORS = ("运行", "排队", "worktree", "会话状态正在变化", "正在提交", "送达未确认")
+
+
+def resume_lead_wakes_if_paused(state_dir, project_id: str) -> None:
+    """Clear ``lead_wakes_paused`` on a project record using the exact same lock as ``project_loop.resume_lead_wakes``."""
+    pid = str(project_id or "")
+    if not pid:
+        return
+    with resource_lock("project-wake", f"{Path(state_dir).resolve()}:{pid}"):
+        projects.update(state_dir, pid, lambda record: record.pop("lead_wakes_paused", None))
+
+
+def pending_switch_view(topic: dict | None, *, now: float | None = None) -> dict | None:
+    """Read-only projection of an unexpired ``pending_switch`` on a lead's ``topic.json``, else None."""
+    if not isinstance(topic, dict):
+        return None
+    raw = topic.get(PENDING_SWITCH_KEY)
+    if not isinstance(raw, dict):
+        return None
+    at = raw.get("at")
+    if not isinstance(at, (int, float)) or isinstance(at, bool):
+        return None
+    now = time.time() if now is None else now
+    if now - float(at) > PENDING_SWITCH_TTL:
+        return None
+    mode = "stop_and_switch" if raw.get("force") is True or raw.get("mode") == "stop_and_switch" else "next_turn"
+    model_key = str(raw.get("key") or "").strip()
+    if not model_key:
+        harness = str(raw.get("harness_id") or "").strip()
+        model = str(raw.get("model") or "").strip()
+        model_key = f"{harness}:{model}" if harness else model
+    if not model_key:
+        return None
+    return {
+        "mode": mode,
+        "force": mode == "stop_and_switch",
+        "model": model_key,
+        "effort": str(raw.get("budget") or raw.get("effort") or ""),
+        "label": str(raw.get("label") or model_key),
+        "at": float(at),
+    }
+
+
+def _rewrite_topic_pending(ctx, mutator) -> bool:
+    """Atomically mutate ``topic.json`` under ``topic_lock`` + ``LOCK``."""
+    from covey.core.topics import topic_file
+
+    path = topic_file(ctx.state_dir, ctx.topic_id)
+    with topic_lock(ctx):
+        with LOCK:
+            try:
+                data = read_json(path)
+            except (OSError, ValueError):
+                return False
+            if not isinstance(data, dict):
+                return False
+            if mutator(data) is False:
+                return False
+            write_json(path, data, ensure_ascii=False, indent=2)
+            return True
+
+
+def save_pending_lead_switch(ctx, entry: dict) -> bool:
+    """Persist ``pending_switch`` onto a lead's ``topic.json`` without disturbing the running turn."""
+    def _put(data: dict) -> bool:
+        data[PENDING_SWITCH_KEY] = dict(entry)
+        return True
+    return _rewrite_topic_pending(ctx, _put)
+
+
+def clear_pending_lead_switch(ctx, *, expected_op_id: str = "") -> bool:
+    """Remove ``pending_switch`` from ``topic.json`` (only when ``expected_op_id`` matches if provided)."""
+    def _drop(data: dict) -> bool:
+        raw = data.get(PENDING_SWITCH_KEY)
+        if not isinstance(raw, dict):
+            return False
+        if expected_op_id and str(raw.get("op_id") or "") != str(expected_op_id):
+            return False
+        data.pop(PENDING_SWITCH_KEY, None)
+        return True
+    return _rewrite_topic_pending(ctx, _drop)
+
+
+def consume_pending_lead_switch(env_or_topics, state_dir, topic_id: str, chat: str, *,
+                                runtime=None, expected_op_id: str = ""):
+    """Apply a lead's persisted ``pending_switch`` once no task is active, strictly via ``switch_topic``.
+
+    Accepts either a ButlerEnv-like object (with ``.topics`` and ``.runtime``) or a ``Topics`` instance directly
+    (with optional ``runtime``). Returns ``(outgoing, incoming)`` when switched, ``"already"`` when already on
+    target, or ``None`` when not ready / no pending switch / expired / refused. On expiry or permanent refusal,
+    clears the stale pending switch and restores ``lead_wakes_paused`` so auto-wakes are never left stranded."""
+    from covey.app import lead_harness, model_usage
+
+    topics = getattr(env_or_topics, "topics", env_or_topics)
+    rt = runtime if runtime is not None else getattr(env_or_topics, "runtime", getattr(topics, "runtime", None))
+    log = getattr(rt, "log", lambda _msg: None)
+    state = Path(state_dir)
+    lead = lead_harness.target(topics, state, str(topic_id or ""), chat, allow_alias=True)
+    if lead is None:
+        return None
+    _, target, topic, project = lead
+    pid = str(project.get("id") or "")
+    raw = topic.get(PENDING_SWITCH_KEY)
+    if not isinstance(raw, dict):
+        return None
+    at = raw.get("at")
+    if not isinstance(at, (int, float)) or isinstance(at, bool) or time.time() - float(at) > PENDING_SWITCH_TTL:
+        clear_pending_lead_switch(target)
+        resume_lead_wakes_if_paused(state, pid)
+        return None
+    op_id = str(raw.get("op_id") or "")
+    if expected_op_id and op_id != str(expected_op_id):
+        return None
+    harness = str(raw.get("harness_id") or "")
+    if not lead_harness.runs_lead(topics.apps.get(harness)):
+        clear_pending_lead_switch(target, expected_op_id=op_id)
+        resume_lead_wakes_if_paused(state, pid)
+        return None
+    if active_task(topics, state, target.topic_id):
+        return None
+    force = raw.get("force") is True or raw.get("mode") == "stop_and_switch"
+    # Non-force next_turn switch waits for any open owner question on the lead so it never voids a live question card.
+    if not force:
+        has_open_q = any(
+            row.get("status") in OPEN_FOR_THE_OWNER
+            for _, row in directory_store(state / "questions").query(topic_id=target.topic_id, chat_id=chat)
+        )
+        if has_open_q:
+            return None
+    form = {"harness_id": topic["harness_id"], "binding_revision": topic.get("binding_revision", 1), "job_id": None}
+    try:
+        switched = switch_topic(
+            topics, target, chat, form, harness,
+            str(raw.get("model") or ""), str(raw.get("effort") or ""), str(raw.get("work_mode") or ""),
+            place=None, redaction=bool(raw.get("redaction")),
+        )
+    except ValueError as exc:
+        msg = str(exc)
+        if msg == UNCHANGED:
+            clear_pending_lead_switch(target, expected_op_id=op_id)
+            resume_lead_wakes_if_paused(state, pid)
+            return "already"
+        if any(tok in msg for tok in _TRANSIENT_SWITCH_ERRORS):
+            log(f"pending lead switch deferred topic={target.topic_id[:12]}: {msg}")
+            return None
+        # Permanent refusal (e.g. redaction mismatch, stale revision, invalid config): drop pending & restore wakes.
+        clear_pending_lead_switch(target, expected_op_id=op_id)
+        resume_lead_wakes_if_paused(state, pid)
+        log(f"pending lead switch dropped topic={target.topic_id[:12]}: {msg}")
+        return None
+    clear_pending_lead_switch(target, expected_op_id=op_id)
+    resume_lead_wakes_if_paused(state, pid)
+    key = str(raw.get("key") or "")
+    if key:
+        try:
+            model_usage.record(state, chat, key, str(raw.get("budget") or ""), str(raw.get("work_mode") or ""),
+                               "switch", form="web-" + op_id)
+        except OSError as exc:
+            log(f"model usage save failed: {type(exc).__name__}; the switch is done")
+    return switched

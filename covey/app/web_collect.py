@@ -918,12 +918,12 @@ class Collector:
             choices = self.menu()
             config = web_switch.topic_config(data, choices)
             if config:
-                from covey.app import auto_fallback, harness_switch
+                from covey.app import auto_fallback, binding
                 fb = auto_fallback.topic_fallback_status(data, choices)
                 if fb:
                     config["fallback"] = fb
                 if project:
-                    ps = harness_switch.pending_switch_view(data, now=now)
+                    ps = binding.pending_switch_view(data, now=now)
                     if ps:
                         config["pending_switch"] = ps
                 body["config"] = config

@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 import time
 from typing import Any
 
-from covey.core import background, devices, failure, placement, timing, turn_source
+from covey.core import background, devices, failure, placement, projects, timing, turn_source
 from covey.core import env as cenv
 from covey.core.jobs import BridgeReplyJob, carry_device, find_job_record
 from covey.core.metrics import mark, run_start, took_text
@@ -18,7 +19,10 @@ from covey.core.scheduler import keeps_slot, room_for, topic_limit, worker_limit
 from covey.core.butler import HOLD_STATUS, traits_of
 from covey.core.state import write_json
 from covey.core.history_storage import recent_history
-from covey.core.topics import bind_topic, proxy_topic, read_topic, remember_topic_message, rootless_context, workspace_locked
+from covey.core.topics import (
+    bind_topic, has_topic_message, load_topic, proxy_topic, read_topic, remember_topic_message, rootless_context,
+    workspace_locked,
+)
 from covey.core.locks import LOCK, topic_lock
 from covey.core.workspaces import load_config, resolve_selection, topic_context, touch_workspace
 from covey.app import butler_reactions, relay_stops
@@ -531,6 +535,36 @@ class Submission:
         quoted from outside the topic's thread, or the answer, held note or supplement of one). In a task runner it
         raises RuntimeError before anything is written or sent (Runtime.refuse_new_job): a runner never starts a job."""
         self.runtime.refuse_new_job()
+        # Single common entry for project-lead pending_switch (next_turn / stop_and_switch): apply before
+        # opening the next turn across Feishu, web say, queue drain, project_send, edit_resend, retry_switched,
+        # and ProjectLoop.wake. If the switch moves the lead to another Harness, delegate transparently.
+        if self.topics is not None and ctx.topic_id and projects.is_lead_topic(ctx.state_dir, ctx.topic_id, chat_id):
+            from covey.app import binding as app_binding
+            applied = app_binding.consume_pending_lead_switch(
+                self.topics, ctx.state_dir, ctx.topic_id, chat_id, runtime=self.runtime,
+            )
+            if isinstance(applied, tuple):
+                new_harness = str((applied[1] or {}).get("harness_id") or "")
+                target_app = self.topics.apps.get(new_harness) if new_harness else None
+                if target_app is not None:
+                    if message_id and has_topic_message(ctx.state_dir, chat_id, message_id):
+                        rebuilt = target_app.submission.event_context(
+                            target_app.harness.context, {"chat_id": chat_id, "message_id": message_id},
+                        )
+                    else:
+                        rebuilt = target_app.submission.rootless_context(
+                            target_app.harness.context, load_topic(ctx.state_dir, ctx.topic_id),
+                        )
+                    rebuilt = dataclasses.replace(rebuilt, reply_to_message_id=ctx.reply_to_message_id)
+                    if target_app.submission is not self:
+                        return target_app.submission.enqueue_chat_job(
+                            rebuilt, content, chat_id, message_id,
+                            prompt_content=prompt_content, recovery_context=recovery_context,
+                            received_at=received_at, title=title, sender_id=sender_id, hold=hold,
+                            policy_retry=policy_retry, steer=steer, read_only=read_only, source=source,
+                            top=top, defer_card=defer_card,
+                        )
+                    ctx = rebuilt
         try:
             ctx = self.models.prepare_submission_context(ctx)
         except (ValueError, OSError, RuntimeError) as exc:

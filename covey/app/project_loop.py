@@ -1093,17 +1093,31 @@ class ProjectLoop:
     def look(self, record, now) -> None:
         state, pid, lead = Path(self.env.state_dir), record["id"], str(record.get("lead_topic_id") or "")
         if lead:
-            from covey.app import harness_switch
+            from covey.app import binding
             try:
                 lead_data = load_topic(state, lead)
             except (OSError, ValueError):
                 lead_data = {}
-            ps = harness_switch.pending_switch_view(lead_data, now=now)
+            ps = binding.pending_switch_view(lead_data, now=now)
             if ps is not None:
                 if lead_busy(state, lead):
                     return  # Wait for running turn to settle before applying pending switch or waking lead.
                 chat_id = str(record.get("chat_id") or lead_data.get("chat_id") or "")
-                harness_switch.consume_pending_lead_switch(self.env, state, lead, chat_id)
+                applied = binding.consume_pending_lead_switch(self.env, state, lead, chat_id)
+                if applied is None:
+                    # If pending_switch is still held (e.g. open owner project_ask or transient busy),
+                    # never fall through to wake() on the old model.
+                    try:
+                        after_data = load_topic(state, lead)
+                    except (OSError, ValueError):
+                        after_data = {}
+                    if binding.pending_switch_view(after_data, now=now) is not None:
+                        return
+                record = projects.read_record(state, pid) or record
+            elif isinstance(lead_data.get(binding.PENDING_SWITCH_KEY), dict):
+                # Expired pending_switch on disk: consume cleans it up and restores any paused auto-wakes.
+                chat_id = str(record.get("chat_id") or lead_data.get("chat_id") or "")
+                binding.consume_pending_lead_switch(self.env, state, lead, chat_id)
                 record = projects.read_record(state, pid) or record
         if hold(record, now) == "tokens":
             return self.pause(record, "tokens", now)

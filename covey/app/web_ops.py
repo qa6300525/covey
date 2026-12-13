@@ -253,10 +253,6 @@ class Ops:
         if is_butler_root(topic, chat):
             return self.tell_butler(chat, row, self.attach(state, topic, text, files))
         lead = projects.lead_record(state, topic, chat)
-        if lead:
-            from covey.app import harness_switch
-            if not any(self.runtime.jobs.topic_jobs(topic, chat)):
-                harness_switch.consume_pending_lead_switch(self.env, state, topic, chat)
         app = self.lead_app(state, lead) if lead else self.topic(state, chat, topic)[0]
         text = self.attach(state, topic, text, files)
         # A topic's words while its question waits answer it (``answer_with_words``). A lead's are a turn of its own and its question
@@ -453,7 +449,7 @@ class Ops:
         return web_files.with_files(text, web_files.fetch(self.fetch, state / "topics" / topic / "incoming_media", files))
 
     def switch(self, state, chat, row, payload) -> str:
-        from covey.app import harness_switch, web_switch
+        from covey.app import binding, web_switch
         topic = str(row.get("topic_key") or "")
         if is_butler_root(topic, chat):
             raise ValueError("管家的配置在设置的「配置」里改")
@@ -463,12 +459,12 @@ class Ops:
         if not mode and payload.get("force") is True:
             mode = "stop_and_switch"
         if mode:
-            if mode not in harness_switch.LEAD_SWITCH_MODES:
+            if mode not in binding.LEAD_SWITCH_MODES:
                 raise ValueError(f"不认识的切换方式：{mode}")
             if mode == "next_turn":
-                msg = harness_switch.lead_switch_next_turn(self.env, row.get("op_id"), chat, topic, payload)
+                msg = web_switch.lead_switch_next_turn(self.env, row.get("op_id"), chat, topic, payload)
             else:
-                msg = harness_switch.lead_stop_and_switch(
+                msg = web_switch.lead_stop_and_switch(
                     self.env, row.get("op_id"), chat, topic, payload,
                     stop_fn=lambda: self.stop(state, chat, row, {}),
                 )
@@ -482,7 +478,7 @@ class Ops:
             from covey.app import lead_harness
             found = lead_harness.target(self.env.topics, state, topic, chat, allow_alias=True)
             if found is not None:
-                harness_switch.clear_pending_lead_switch(found[1])
+                binding.clear_pending_lead_switch(found[1])
         if self.on_touch is not None:
             self.on_touch(topic)
         return msg
@@ -1687,9 +1683,9 @@ class Ops:
             raise ValueError("请在具体话题里发起讨论决断")
         lead = projects.lead_record(state, topic, chat)
         if lead:
-            from covey.app import harness_switch
+            from covey.app import binding
             if not any(self.runtime.jobs.topic_jobs(topic, chat)):
-                harness_switch.consume_pending_lead_switch(self.env, state, topic, chat)
+                binding.consume_pending_lead_switch(self.env, state, topic, chat)
         app = self.lead_app(state, lead) if lead else self.topic(state, chat, topic)[0]
         cid = str(payload.get("council_id") or "")
         note = str(payload.get("text") or "").strip()

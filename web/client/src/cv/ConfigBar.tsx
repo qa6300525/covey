@@ -117,7 +117,7 @@ export const ConfigBar: React.FC<{
 
   const measurePop = useCallback((): void => {
     if (!desktop || !wrap.current || typeof window === 'undefined') return;
-    const anchor: Element = wrap.current.closest('.comp') ?? wrap.current;
+    const anchor: Element = wrap.current.closest('.composer') ?? wrap.current;
     const rect: DOMRect = anchor.getBoundingClientRect();
     setPlace(popPlace(rect, window.innerHeight, 8, 8, window.innerWidth, 380));
   }, [desktop]);

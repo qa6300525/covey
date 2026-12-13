@@ -198,6 +198,8 @@ test('UI-B4′ #6：组件接线与文件护栏（WorkerFailoverBar 仅挂 Topic
   assert.doesNotMatch(fbCard, /postOutbox|sendOp|useOutboxOp/u);
   assert.match(cfgBar, /createPortal\(/u);
   assert.match(cfgBar, /popPlace\(/u);
+  assert.match(cfgBar, /closest\(['"]\.composer['"]\)/u);
+  assert.doesNotMatch(cfgBar, /closest\(['"]\.comp['"]\)/u);
   assert.match(cfgBar, /<Sheet\b/u);
   assert.match(cfgBar, /position:\s*'fixed'/u);
   assert.match(cfgBar, /cfg-lead-next-turn/u);
