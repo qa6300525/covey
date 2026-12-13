@@ -580,31 +580,40 @@ def blocker(gateway, record, records, topic):
 
 def fire(app, ctx, target, record):
     """Claim ``record``'s retry, then queue it as the 检查并继续 button does; never sent twice."""
+    from covey.core import run_dir
     key, attempt, spec = record["key"], int(record.get("auto_retry_attempt") or 1), KINDS[kind_of(record)]
-    if advance(ctx.state_dir, key, "pending", "submitting") is None:
-        return
-    try:
-        app.controls.retry_topic(target, record["chat_id"], f"auto-retry-{record['job_id']}-{attempt}",
-                                 job_id=record["job_id"], automatic=attempt)
-    except Exception as exc:  # noqa: BLE001 - its card may have gone out: never retried automatically
-        app.runtime.log(f"auto retry of job #{record['job_id']} uncertain: {type(exc).__name__}")
-        current = advance(ctx.state_dir, key, "submitting", "uncertain", auto_retry_note=type(exc).__name__)
-        if current is not None:
-            show(app, ctx, current, CANCELLED["uncertain"])
-        return
-    current = find_job_record(ctx.state_dir, key) or {}
-    queued = bool(current.get("retried_by"))
-    current = advance(ctx.state_dir, key, "submitting", "queued" if queued else "cancelled",
-                      auto_retry_note="" if queued else "refused",
-                      status_message=(f"{spec.reason}，已{spec.action}{count_words(kind_of(record), attempt)}"
-                                      if queued else spec.failed_status))
-    app.runtime.log(f"auto retry of job #{record['job_id']} {'queued' if queued else 'refused'} (attempt {attempt})")
-    if not queued and current is not None:
-        show(app, ctx, current, CANCELLED["refused"])
+    with run_dir.inflight_intent(
+        ctx.state_dir, kind="auto_retry", key=f"{key}-{attempt}",
+        detail=f"auto retry job #{record.get('job_id')}",
+        shutdown=getattr(getattr(app, "runtime", None), "shutdown", None),
+    ) as intent:
+        if intent is None:
+            return  # Restart gate active: leave pending untouched for the next Bridge.
+        if advance(ctx.state_dir, key, "pending", "submitting") is None:
+            return
+        try:
+            app.controls.retry_topic(target, record["chat_id"], f"auto-retry-{record['job_id']}-{attempt}",
+                                     job_id=record["job_id"], automatic=attempt)
+        except Exception as exc:  # noqa: BLE001 - its card may have gone out: never retried automatically
+            app.runtime.log(f"auto retry of job #{record['job_id']} uncertain: {type(exc).__name__}")
+            current = advance(ctx.state_dir, key, "submitting", "uncertain", auto_retry_note=type(exc).__name__)
+            if current is not None:
+                show(app, ctx, current, CANCELLED["uncertain"])
+            return
+        current = find_job_record(ctx.state_dir, key) or {}
+        queued = bool(current.get("retried_by"))
+        current = advance(ctx.state_dir, key, "submitting", "queued" if queued else "cancelled",
+                          auto_retry_note="" if queued else "refused",
+                          status_message=(f"{spec.reason}，已{spec.action}{count_words(kind_of(record), attempt)}"
+                                          if queued else spec.failed_status))
+        app.runtime.log(f"auto retry of job #{record['job_id']} {'queued' if queued else 'refused'} (attempt {attempt})")
+        if not queued and current is not None:
+            show(app, ctx, current, CANCELLED["refused"])
 
 
 def fire_fallback(gateway, owner, ctx, target, record):
     """Switch the topic to the configured fallback model and queue a continuation turn; never loops or replays."""
+    from covey.core import run_dir
     key = record["key"]
     chat_id = str(record["chat_id"])
     cfg = auto_fallback.config()
@@ -619,45 +628,52 @@ def fire_fallback(gateway, owner, ctx, target, record):
             owner.runtime.log(f"auto fallback of job #{record.get('job_id')} refused: {reason}")
             show(owner, ctx, current, f"自动切换备用模型未执行：{reason}")
         return
-    if advance(ctx.state_dir, key, "pending", "submitting") is None:
-        return
-    try:
-        fallback_info = auto_fallback.switch_to_fallback(gateway, target, chat_id, topic, record, cfg,
-                                                         model, effort, label)
-    except ValueError as exc:
-        reason = str(exc)
-        current = advance(ctx.state_dir, key, "submitting", "cancelled", auto_retry_note="incompatible",
-                          status_message=f"自动切换备用模型未执行：{reason}")
-        if current is not None:
-            owner.runtime.log(f"auto fallback switch of job #{record.get('job_id')} refused: {reason}")
-            show(owner, ctx, current, f"自动切换备用模型未执行：{reason}")
-        return
-    except Exception as exc:  # noqa: BLE001 - switch state may be uncertain, never auto-replay
-        owner.runtime.log(f"auto fallback switch of job #{record.get('job_id')} uncertain: {type(exc).__name__}")
-        current = advance(ctx.state_dir, key, "submitting", "uncertain", auto_retry_note=type(exc).__name__)
-        if current is not None:
-            show(owner, ctx, current, CANCELLED["uncertain"])
-        return
-    try:
-        updated_topic = read_topic(target)
-        new_target = retry_context(new_app, record, updated_topic)
-        new_app.controls.retry_after_fallback(new_target, chat_id, f"auto-fallback-{record['job_id']}",
-                                              record, fallback_info)
-    except Exception as exc:  # noqa: BLE001 - switched, continuation uncertain; never auto-replay
-        owner.runtime.log(f"auto fallback requeue of job #{record.get('job_id')} uncertain: {type(exc).__name__}")
-        current = advance(ctx.state_dir, key, "submitting", "uncertain", auto_retry_note=type(exc).__name__)
-        if current is not None:
-            show(owner, ctx, current,
-                 f"已切换至 {label}，但自动接续任务是否入队未确认；请查看本话题，需要时手动发消息继续。")
-        return
-    current = find_job_record(ctx.state_dir, key) or {}
-    queued = bool(current.get("retried_by"))
-    status = f"原模型资源不可用，已自动切换至 {label} 接着做" if queued else f"已切换至 {label}，但未自动入队"
-    current = advance(ctx.state_dir, key, "submitting", "queued" if queued else "cancelled",
-                      auto_retry_note="" if queued else "refused", status_message=status)
-    owner.runtime.log(f"auto fallback of job #{record.get('job_id')} {'queued' if queued else 'refused'} -> {label}")
-    if not queued and current is not None:
-        show(owner, ctx, current, f"已切换至 {label}，但自动接续未入队；请查看本话题后继续。")
+    with run_dir.inflight_intent(
+        ctx.state_dir, kind="auto_fallback", key=key,
+        detail=f"auto fallback job #{record.get('job_id')}",
+        shutdown=getattr(getattr(owner, "runtime", None), "shutdown", None),
+    ) as intent:
+        if intent is None:
+            return  # Restart gate active: leave pending and topic binding untouched.
+        if advance(ctx.state_dir, key, "pending", "submitting") is None:
+            return
+        try:
+            fallback_info = auto_fallback.switch_to_fallback(gateway, target, chat_id, topic, record, cfg,
+                                                             model, effort, label)
+        except ValueError as exc:
+            reason = str(exc)
+            current = advance(ctx.state_dir, key, "submitting", "cancelled", auto_retry_note="incompatible",
+                              status_message=f"自动切换备用模型未执行：{reason}")
+            if current is not None:
+                owner.runtime.log(f"auto fallback switch of job #{record.get('job_id')} refused: {reason}")
+                show(owner, ctx, current, f"自动切换备用模型未执行：{reason}")
+            return
+        except Exception as exc:  # noqa: BLE001 - switch state may be uncertain, never auto-replay
+            owner.runtime.log(f"auto fallback switch of job #{record.get('job_id')} uncertain: {type(exc).__name__}")
+            current = advance(ctx.state_dir, key, "submitting", "uncertain", auto_retry_note=type(exc).__name__)
+            if current is not None:
+                show(owner, ctx, current, CANCELLED["uncertain"])
+            return
+        try:
+            updated_topic = read_topic(target)
+            new_target = retry_context(new_app, record, updated_topic)
+            new_app.controls.retry_after_fallback(new_target, chat_id, f"auto-fallback-{record['job_id']}",
+                                                  record, fallback_info)
+        except Exception as exc:  # noqa: BLE001 - switched, continuation uncertain; never auto-replay
+            owner.runtime.log(f"auto fallback requeue of job #{record.get('job_id')} uncertain: {type(exc).__name__}")
+            current = advance(ctx.state_dir, key, "submitting", "uncertain", auto_retry_note=type(exc).__name__)
+            if current is not None:
+                show(owner, ctx, current,
+                     f"已切换至 {label}，但自动接续任务是否入队未确认；请查看本话题，需要时手动发消息继续。")
+            return
+        current = find_job_record(ctx.state_dir, key) or {}
+        queued = bool(current.get("retried_by"))
+        status = f"原模型资源不可用，已自动切换至 {label} 接着做" if queued else f"已切换至 {label}，但未自动入队"
+        current = advance(ctx.state_dir, key, "submitting", "queued" if queued else "cancelled",
+                          auto_retry_note="" if queued else "refused", status_message=status)
+        owner.runtime.log(f"auto fallback of job #{record.get('job_id')} {'queued' if queued else 'refused'} -> {label}")
+        if not queued and current is not None:
+            show(owner, ctx, current, f"已切换至 {label}，但自动接续未入队；请查看本话题后继续。")
 
 
 def failed_controls(topic_id, job_id, record, other=False) -> list:

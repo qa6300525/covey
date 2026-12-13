@@ -213,33 +213,45 @@ class Questions:
         # The card lock across both steps: the fold of older questions takes it too, so it never finds
         # this answer pending between being written back and resubmitted.
         with question_card_lock(path):
-            with resource_lock("question", path):
-                record = scoped_question(ctx, chat, token)
-                if record['status'] != 'uncertain' or not record.get('answers'):
-                    raise ValueError('该回答无需恢复，或已进入后续任务')
-                if self.runtime.jobs.live_job(ctx.topic_id, chat):
-                    raise ValueError('本话题仍有任务运行，请等待结束后核查')
-                # Refused before the record turns pending: a pending answer no one can submit holds the topic.
-                if record.get('native_live_question') is True:
-                    raise ValueError('原生问题已失去原执行上下文')  # Its task has ended; only that task could take it.
-                queued = find_job_record(ctx.state_dir, 'answer-' + token)
-                if not queued:
-                    self.require_delivered_question(ctx, record)
-                    update_question(path, lambda current: {**current, 'status': 'pending', 'reconcile_saved': True})
-                    fields = {f'answer_{i}':'；'.join(record['answers'][q['id']]['answers']) for i,q in enumerate(record['questions'])}
-            if queued:
-                # Its continuation was queued after all (a task runner stopped waiting for the Bridge's
-                # receipt): that task has the answer. Another under the same key would share its record.
-                answered = transition_question(path, {'uncertain'}, status='answered', delivery_state='queued',
-                                               continuation_job_id=queued.get('job_id'))
-                if answered:
-                    self.paint_question_state(ctx, answered)
-                    notes = self.notes
-                    taken = [n for n in notes.held_notes(ctx, chat, 'attached')
-                             if n.get('answer_token') == token and not n.get('job_id')]
-                    notes.settle_notes(ctx, chat, taken, queued.get('job_id'))
-                return
-            self.submit_answer(ctx, chat, token, fields, mid)
+            from covey.core import run_dir
+            with run_dir.inflight_intent(
+                ctx.state_dir, kind="answer_resume", key=token, detail=f"resume saved answer {token[:12]}",
+                shutdown=getattr(self.runtime, "shutdown", None), allow_uncertain=True,
+            ) as resume_intent:
+                if resume_intent is None:
+                    raise run_dir.RestartGateBlockedValueError("服务正在自动重启恢复，请几秒后再试")
+                with resource_lock("question", path):
+                    record = scoped_question(ctx, chat, token)
+                    if record['status'] != 'uncertain' or not record.get('answers'):
+                        raise ValueError('该回答无需恢复，或已进入后续任务')
+                    if self.runtime.jobs.live_job(ctx.topic_id, chat):
+                        raise ValueError('本话题仍有任务运行，请等待结束后核查')
+                    # Refused before the record turns pending: a pending answer no one can submit holds the topic.
+                    if record.get('native_live_question') is True:
+                        raise ValueError('原生问题已失去原执行上下文')  # Its task has ended; only that task could take it.
+                    queued = find_job_record(ctx.state_dir, 'answer-' + token)
+                    if not queued:
+                        self.require_delivered_question(ctx, record)
+                        update_question(path, lambda current: {**current, 'status': 'pending', 'reconcile_saved': True})
+                        fields = {f'answer_{i}':'；'.join(record['answers'][q['id']]['answers']) for i,q in enumerate(record['questions'])}
+                if queued:
+                    # Its continuation was queued after all (a task runner stopped waiting for the Bridge's
+                    # receipt): that task has the answer. Another under the same key would share its record.
+                    answered = transition_question(path, {'uncertain'}, status='answered', delivery_state='queued',
+                                                   continuation_job_id=queued.get('job_id'))
+                    if answered:
+                        self.paint_question_state(ctx, answered)
+                        notes = self.notes
+                        taken = [n for n in notes.held_notes(ctx, chat, 'attached')
+                                 if n.get('answer_token') == token and not n.get('job_id')]
+                        notes.settle_notes(ctx, chat, taken, queued.get('job_id'))
+                    return
+                try:
+                    self.submit_answer(ctx, chat, token, fields, mid)
+                except run_dir.RestartGateBlockedError:
+                    if not resume_intent.io_started:
+                        transition_question(path, {'pending'}, status='uncertain')
+                    raise
 
     def require_delivered_question(self, ctx, record):
         if record.get("display_pending") or (record.get("body_delivery_required") and (
@@ -289,7 +301,7 @@ class Questions:
             except run_dir.UncertainIntentError:
                 raise ValueError("上次回答已保存，但送达状态未确认；请先核查任务，不会重复发送") from None
             if intent is None:
-                raise ValueError("服务正在自动重启恢复，请几秒后再提交回答")
+                raise run_dir.RestartGateBlockedValueError("服务正在自动重启恢复，请几秒后再提交回答")
             # Persist intent first. Never retry an ambiguous write as another task.
             record = transition_question(path, {"pending"}, status="submitting", answers=answers, answer_event=event_id,
                                          **response)
@@ -483,9 +495,17 @@ class Questions:
         a supplement, when it takes one, else as the topic's next turn. ``message_id`` starts with ASK_PREFIX, so the
         turn does not take the task that waits for an answer for one that went on (app/task_controls.py). ``prior``: the
         checkpoint it goes on from. The job, or None when it was not queued (the topic was told why)."""
-        append_history(ctx.history_path, "user", text, {"message_id": message_id})
-        return self.enqueue_chat_job(ctx, shown, chat, message_id, prompt_content=text, recovery_context=prior,
-                                     title=title, sender_id=sender, steer=True)
+        from covey.core import run_dir
+        with run_dir.inflight_intent(
+            ctx.state_dir, kind="owner_send_ask", key=str(message_id),
+            detail=f"queue ask {str(message_id)[:16]}",
+            shutdown=getattr(self.runtime, "shutdown", None),
+        ) as intent:
+            if intent is None:
+                raise run_dir.RestartGateBlockedError("服务正在自动重启恢复，请几秒后重试")
+            append_history(ctx.history_path, "user", text, {"message_id": message_id})
+            return self.enqueue_chat_job(ctx, shown, chat, message_id, prompt_content=text, recovery_context=prior,
+                                         title=title, sender_id=sender, steer=True)
 
     def set_aside(self, ctx, chat, token, event_id, *, by=""):
         """不处理 on question ``token``'s form (T604 #15): every question 不回答此题 with nothing added (as a 补充说明 alone

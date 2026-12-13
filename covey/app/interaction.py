@@ -304,8 +304,11 @@ class Interaction:
         """Whether the message ``mid`` was an answer, a held note or refused as either (said in the topic); False: a
         turn of its own. ``top``: its ``top_message`` (app/butler_reactions.py), quoted from outside the topic's thread,
         whose reactions say which (DONE in, 排队中 kept, CrossMark refused, a continuation's own)."""
+        from covey.core import run_dir
         try:
             return self._interactive_command(ctx, content, chat, mid, attachments, **({"top": top} if top else {}))
+        except run_dir.RestartGateBlockedError:
+            raise  # Let card_routing roll back pre-IO inbound dedup and hold event_spool for replay.
         except (ValueError, OSError, RuntimeError) as exc:
             self.messenger.reply(ctx, chat, f"交互暂未完成：{exc}", self.voice.key("interaction-error", mid), voice=self.voice)
             butler_reactions.top_refused(self.messenger, ctx.profile, top, self.runtime.log)

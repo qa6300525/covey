@@ -145,15 +145,53 @@ class BotMenu:
             return 'unknown_key'
         if not event_id:
             return 'no_event_id'
-        if not claim_once(ctx.state_dir / self.inbound, hashlib.sha256(('menu:' + event_id).encode()).hexdigest()):
+        from covey.core import run_dir
+        digest = hashlib.sha256(('menu:' + event_id).encode()).hexdigest()
+        claim_state, menu_intent = run_dir.claim_inbound_intent(
+            ctx.state_dir,
+            ctx.state_dir / self.inbound,
+            digest,
+            kind='menu',
+            key=event_id,
+            detail=f'bot menu {key}',
+            shutdown=getattr(self.runtime, 'shutdown', None),
+        )
+        if claim_state == 'blocked':
+            from covey.feishu import event_spool
+            event_spool.hold()
+            return 'deferred'
+        if claim_state == 'duplicate':
             return 'duplicate'
         timing.mark('dedup')
-        chat_id = self.owner_chat(ctx, event_id, operator)
-        timing.mark('chat')
-        if not chat_id:
-            return 'no_chat'
-        how = self.run(ctx, key, chat_id, event_id, clicked=click_time(event))
-        return 'twice' if how == 'twice' else key
+        try:
+            with run_dir.track_intent(menu_intent):
+                chat_id = self.owner_chat(ctx, event_id, operator)
+                timing.mark('chat')
+                if not chat_id:
+                    return 'no_chat'
+                if menu_intent is not None:
+                    menu_intent.mark_io_started()
+                how = self.run(ctx, key, chat_id, event_id, clicked=click_time(event))
+                return 'twice' if how == 'twice' else key
+        except run_dir.RestartGateBlockedError:
+            if menu_intent is not None and not menu_intent.io_started:
+                menu_intent.rollback_claim()
+                from covey.feishu import event_spool
+                event_spool.hold()
+                return 'deferred'
+            if menu_intent is not None and not menu_intent.settled:
+                menu_intent.mark_uncertain(reason='RestartGateBlockedError')
+            raise
+        except BaseException as exc:
+            if menu_intent is not None and not menu_intent.settled and not menu_intent.handed_off:
+                if menu_intent.io_started:
+                    menu_intent.mark_uncertain(reason=type(exc).__name__)
+                else:
+                    menu_intent.abort()
+            raise
+        finally:
+            if menu_intent is not None and not menu_intent.settled and not menu_intent.handed_off:
+                menu_intent.commit()
 
     def run(self, ctx, key, chat_id, source, clicked=None):
         """Item ``key``'s card in ``chat_id`` for the click ``source``: its last card there folded or unfolded while it

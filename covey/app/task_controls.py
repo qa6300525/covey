@@ -696,7 +696,7 @@ class TaskControls(Redelivery):
                 shutdown=getattr(self.runtime, "shutdown", None),
             )
             if intent is None:
-                raise RuntimeError("服务正在自动重启恢复，请几秒后重试")
+                raise run_dir.RestartGateBlockedError("服务正在自动重启恢复，请几秒后重试")
             if not quiet:
                 intent.mark_io_started()
             job.progress = None if quiet else self.cards.create_streaming_reply(
@@ -705,7 +705,7 @@ class TaskControls(Redelivery):
             card_notice = card_failure_notice(job) if not quiet and not job.progress and self.cards.streaming else ""
             with run_dir.enter_unprotected(ctx.state_dir, shutdown=getattr(self.runtime, "shutdown", None)) as allowed:
                 if not allowed:
-                    raise RuntimeError("服务正在自动重启恢复，请几秒后重试")
+                    raise run_dir.RestartGateBlockedError("服务正在自动重启恢复，请几秒后重试")
                 self.record_job_state(ctx, job, "queued", queued, retry_of=record["key"],
                                       **({"reaction_message": job.reaction_message} if quiet else {}),
                                       **{name: count for name, count in counts.items() if count})

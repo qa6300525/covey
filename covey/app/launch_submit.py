@@ -392,8 +392,11 @@ def _start_topic(app, ctx, path, record, plan, directory, branch, *, intent=None
         })
         save_record(path, record)
         after_ack(functools.partial(publish_receipt, app, ctx, path), beside=True)
+    release_now = pending_council is None or has_other_pending
+    release_intent = intent if (release_now and pending_council is None) else None
     result = target_app.submission.start_workspace(target_app.models.configured_context(target), chat_id, plan['workspace'],
-                                        directory=directory, on_bound=bound, release=(pending_council is None or has_other_pending))
+                                        directory=directory, on_bound=bound, release=release_now,
+                                        **({'intent': release_intent} if release_intent is not None else {}))
     if result:
         raise ValueError(result)
     if pending_council is not None:
@@ -495,12 +498,21 @@ def finish_worktree_launch(app, ctx, path):
         plan = read_json(path)['pending']
         directory, branch = add_topic_worktree(plan['worktree'])
         created = plan['worktree']
-        with resource_lock(LAUNCH_FORM_LOCK, path), topic_lock(ctx):
-            record = read_json(path)
-            if record.get('status') != WORKTREE_STATUS:
-                app.runtime.log(f'launch worktree created after its form closed status={record.get("status")}')
+        from covey.core import run_dir
+        with run_dir.inflight_intent(
+            ctx.state_dir, kind='launch_worktree_finish', key=path.stem,
+            detail=f'finish worktree launch {path.stem[:12]}',
+            shutdown=getattr(app.runtime, 'shutdown', None),
+        ) as wt_intent:
+            if wt_intent is None:
+                app.runtime.log(f'launch worktree finish deferred by restart gate form={path.stem[:12]}')
                 return
-            _start_topic(app, ctx, path, record, plan, directory, branch)
+            with resource_lock(LAUNCH_FORM_LOCK, path), topic_lock(ctx):
+                record = read_json(path)
+                if record.get('status') != WORKTREE_STATUS:
+                    app.runtime.log(f'launch worktree created after its form closed status={record.get("status")}')
+                    return
+                _start_topic(app, ctx, path, record, plan, directory, branch, intent=wt_intent)
     except Exception as exc:  # noqa: BLE001 - every failure must give the card back
         app.runtime.log(f'launch worktree failed: {type(exc).__name__} elapsed_ms={(time.monotonic() - started) * 1000:.0f}')
         abandon_worktree_launch(app, ctx, path, str(exc) if isinstance(exc, ValueError) else

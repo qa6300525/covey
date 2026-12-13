@@ -18,6 +18,7 @@ import hashlib
 import os
 import re
 import secrets
+import threading
 import time
 from pathlib import Path
 
@@ -26,7 +27,7 @@ from covey.core.jobs import job_path, running_job_records
 from covey.core.locks import direct_file_lock
 from covey.core.statuses import RUNNING
 from covey.core.process import owned_state, process_identity
-from covey.core.state import read_json, write_json
+from covey.core.state import claim_once, read_json, write_json
 
 RUNS = "runs"
 QUEUED = "queued"
@@ -326,6 +327,42 @@ class UncertainIntentError(RuntimeError):
     """Raised when an admission/send key already has an uncertain prior attempt (never auto-resent)."""
 
 
+class RestartGateBlockedError(RuntimeError):
+    """Raised when an entry is blocked by an active Manager restart gate before external I/O starts."""
+
+
+class RestartGateBlockedValueError(RestartGateBlockedError, ValueError):
+    """RestartGateBlockedError that also satisfies ValueError callers (e.g. card click toast handlers)."""
+
+
+_active_intents = threading.local()
+
+
+def _intent_stack() -> list["InflightIntent"]:
+    stack = getattr(_active_intents, "stack", None)
+    if stack is None:
+        stack = []
+        _active_intents.stack = stack
+    return stack
+
+
+@contextlib.contextmanager
+def track_intent(intent: "InflightIntent | None"):
+    """Track an active ``InflightIntent`` on this thread so nested ``mark_io_started()`` propagates outward."""
+    if intent is None:
+        yield None
+        return
+    stack = _intent_stack()
+    stack.append(intent)
+    try:
+        yield intent
+    finally:
+        for idx in range(len(stack) - 1, -1, -1):
+            if stack[idx] is intent:
+                stack.pop(idx)
+                break
+
+
 def pending_intents_dir(state_dir: Path) -> Path:
     return Path(state_dir) / PENDING_INTENTS
 
@@ -345,18 +382,18 @@ class InflightIntent:
     """
 
     def __init__(self, path: Path | None, *, state_dir: Path | None, kind: str, key: str,
-                 record: dict | None = None) -> None:
+                 record: dict | None = None, claim_path: Path | None = None) -> None:
         self.path = path
         self.state_dir = Path(state_dir) if state_dir is not None else None
         self.kind = kind
         self.key = str(key)
         self.record = dict(record) if isinstance(record, dict) else {}
+        self.claim_path = Path(claim_path) if claim_path is not None else None
         self.io_started = False
         self.settled = False
         self.handed_off = False
 
-    def mark_io_started(self, **meta) -> None:
-        """Record that an external side effect (e.g. Feishu card/message API or runner send) is starting."""
+    def _mark_self_io_started(self, **meta) -> None:
         self.io_started = True
         if self.path is None or self.settled:
             return
@@ -371,6 +408,13 @@ class InflightIntent:
             write_json(self.path, self.record, ensure_ascii=False)
         except OSError:
             pass
+
+    def mark_io_started(self, **meta) -> None:
+        """Record that an external side effect (e.g. Feishu card/message API or runner send) is starting."""
+        self._mark_self_io_started(**meta)
+        for outer in list(_intent_stack()):
+            if outer is not self and not outer.settled and not outer.io_started:
+                outer._mark_self_io_started()
 
     def handoff(self) -> "InflightIntent":
         """Keep this ``submitting`` intent alive on disk across an async hop (e.g. ``after_ack``)."""
@@ -391,6 +435,21 @@ class InflightIntent:
     def abort(self) -> None:
         """Remove this intent after a clean failure where nothing could have landed (or card/record settled)."""
         self.commit()
+
+    def rollback_claim(self) -> bool:
+        """Undo a pre-I/O dedup claim and abort this intent so a restart-deferred event can replay cleanly.
+
+        Refuses to remove the claim once ``io_started`` is True so an uncertain external send never replays.
+        """
+        if self.io_started:
+            return False
+        if self.claim_path is not None:
+            try:
+                self.claim_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        self.abort()
+        return True
 
     def mark_uncertain(self, reason: str = "") -> None:
         """Keep this intent on disk as ``status="uncertain"`` (``auto_resend=False``) — never auto-resent."""
@@ -481,6 +540,78 @@ def begin_inflight_intent(state_dir: Path | None, *, kind: str, key: str, detail
             time.sleep(pause)
 
 
+def claim_inbound_intent(state_dir: Path | None, claim_dir: Path, claim_name: str, *,
+                         kind: str = "inbound", key: str = "", detail: str = "",
+                         shutdown=None, wait: float | None = None) -> tuple[str, InflightIntent | None]:
+    """Atomically check ``restart_gate_active``, write a dedup marker (``claim_once``), and register a
+    ``submitting`` intent under ``restart_gate_lock``.
+
+    Returns:
+      - ``("blocked", None)`` when the restart gate stayed sealed (no dedup marker written).
+      - ``("duplicate", None)`` when ``claim_name`` was already claimed.
+      - ``("claimed", intent)`` when the dedup marker and ``submitting`` intent are both on disk so
+        Manager's ``restart_refusals`` immediately sees in-flight work the moment the lock is released.
+    """
+    claim_path = (Path(claim_dir) / claim_name) if claim_name else None
+    if state_dir is None:
+        if claim_name and not claim_once(Path(claim_dir), claim_name):
+            return ("duplicate", None)
+        return ("claimed", InflightIntent(None, state_dir=None, kind=kind, key=key or claim_name, claim_path=claim_path))
+    base = Path(state_dir)
+    timeout = RESTART_GATE_WAIT if wait is None else float(wait)
+    deadline = time.monotonic() + max(0.0, timeout)
+    intent_key = str(key or claim_name or f"anon-{time.time_ns()}")
+    path = pending_intent_path(base, kind, intent_key)
+    while True:
+        lock = _acquire_gate_lock(base)
+        if lock is None:
+            if claim_name and not claim_once(Path(claim_dir), claim_name):
+                return ("duplicate", None)
+            return ("claimed", InflightIntent(None, state_dir=base, kind=kind, key=intent_key, claim_path=claim_path))
+        try:
+            if not restart_gate_active(base):
+                if claim_name and not claim_once(Path(claim_dir), claim_name):
+                    return ("duplicate", None)
+                now = time.time()
+                record = {
+                    "schema_version": 1,
+                    "id": path.stem,
+                    "kind": str(kind),
+                    "key": intent_key,
+                    "detail": str(detail or f"{kind} {intent_key}")[:160],
+                    "status": "submitting",
+                    "io_started": False,
+                    "auto_resend": False,
+                    "created_at": now,
+                    "updated_at": now,
+                    "process": process_identity(os.getpid()),
+                }
+                try:
+                    write_json(path, record, ensure_ascii=False)
+                except OSError:
+                    if claim_path is not None:
+                        try:
+                            claim_path.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    raise
+                return ("claimed", InflightIntent(path, state_dir=base, kind=kind, key=intent_key,
+                                                  record=record, claim_path=claim_path))
+        finally:
+            lock.__exit__(None, None, None)
+        if shutdown is not None and shutdown.is_set():
+            return ("blocked", None)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return ("blocked", None)
+        pause = min(0.05, remaining)
+        if shutdown is not None:
+            if shutdown.wait(pause):
+                return ("blocked", None)
+        else:
+            time.sleep(pause)
+
+
 @contextlib.contextmanager
 def inflight_intent(state_dir: Path | None, *, kind: str, key: str, detail: str = "",
                     meta: dict | None = None, shutdown=None, wait: float | None = None,
@@ -496,7 +627,8 @@ def inflight_intent(state_dir: Path | None, *, kind: str, key: str, detail: str 
         shutdown=shutdown, wait=wait, allow_uncertain=allow_uncertain,
     )
     try:
-        yield intent
+        with track_intent(intent):
+            yield intent
     except BaseException as exc:
         if intent is not None and not intent.settled and not intent.handed_off:
             if intent.io_started:

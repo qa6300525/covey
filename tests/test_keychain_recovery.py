@@ -1488,7 +1488,7 @@ class InflightWindowRecoveryTests(unittest.TestCase):
              mock.patch("covey.app.launch.publish_form", side_effect=lambda p, rec, send_fn, **kw: send_fn()):
             with self.assertRaises(SystemExit):
                 launch_mod.publish_launch_cards(topics2, voice, ctx, "oc_chat", "om_m2")
-        self.assertEqual(json.loads(run_dir.pending_intent_path(self.state, "launch_card", token2).read_text())["status"],
+        self.assertEqual(json.loads(run_dir.pending_intent_path(self.state, "launch_card", "om_m2").read_text())["status"],
                          "uncertain")
         with mock.patch("covey.app.launch.build_launch_card", return_value={"token": token2}), \
              mock.patch("covey.app.launch.card_token", return_value=token2), \
@@ -1643,6 +1643,252 @@ class InflightWindowRecoveryTests(unittest.TestCase):
             self.assertFalse(ans["ok"])
             self.assertTrue(ans.get("uncertain") or (ans.get("data") or {}).get("uncertain"))
             self.assertEqual(hand_calls[0], 1)
+
+    def test_inbound_dedup_interleave_with_manager_gate_never_swallows_message(self):
+        """Regression for T159 round-4 blocker (inbound_replay.py): dedup + intent atomic under gate lock;
+        pre-IO gate refusal rolls back dedup & holds spool; post-IO exit keeps dedup & marks uncertain."""
+        from contextlib import ExitStack
+        import hashlib
+        from covey.app.card_routing import CardRouting, INBOUND_DIR
+        from covey.app.submission import Submission
+        from covey.feishu import event_spool
+
+        def make_router(log, submit, after_dedup):
+            r = CardRouting()
+            r.runtime = SimpleNamespace(
+                owner_open_id="test-owner",
+                shutdown=threading.Event(),
+                log=log.append,
+                unregister_reply_job=mock.MagicMock(),
+                access=SimpleNamespace(admit=lambda _: SimpleNamespace(owner=True, group=False)),
+            )
+            r.menu = SimpleNamespace(owner_said=after_dedup)
+            r.extension_features = []
+            r.butler = SimpleNamespace(handle_event=lambda *_: False)
+            r.topics = SimpleNamespace(route_or_refuse=lambda *args: (SimpleNamespace(handle_event=submit), args[0]))
+            return r
+
+        # Case A: Exact T159 inbound_replay.py interleave — the instant dedup marker lands on disk,
+        # Manager's restart_refusals(state) under restart_gate_lock MUST see the in-flight inbound intent
+        # and refuse to stop Bridge!
+        ev_a = {"message_id": "om_test_inbound_a", "chat_id": "oc_test", "chat_type": "p2p"}
+        marker_a = self.state / INBOUND_DIR / hashlib.sha256(ev_a["message_id"].encode()).hexdigest()
+        seen_refusals = []
+        submitted_a = []
+
+        def after_dedup_a(_chat):
+            self.assertTrue(marker_a.exists())
+            with run_dir.restart_gate(self.state, reason="test recovery"):
+                with run_dir.restart_gate_lock(self.state):
+                    seen_refusals.extend(manager.restart_refusals(self.state))
+
+        router_a = make_router([], lambda e, t: submitted_a.append(e["message_id"]), after_dedup_a)
+        ctx = SimpleNamespace(state_dir=self.state, profile="covey")
+        router_a._handle_event(ev_a, ctx)
+        self.assertTrue(any("inbound" in r and "om_test_inbound_a" in r for r in seen_refusals),
+                        f"Manager saw idle after dedup persisted! refusals={seen_refusals}")
+        self.assertEqual(submitted_a, ["om_test_inbound_a"])
+        self.assertEqual(manager.restart_refusals(self.state), [])
+
+        # Case B: Even if a forced restart gate + shutdown blocks downstream publish_submission BEFORE
+        # external I/O starts, dedup marker MUST roll back and event_spool MUST stay unsettled so replay runs.
+        ev_b = {"message_id": "om_test_inbound_b", "chat_id": "oc_test", "chat_type": "p2p"}
+        marker_b = self.state / INBOUND_DIR / hashlib.sha256(ev_b["message_id"].encode()).hexdigest()
+        log_b, settled_b = [], []
+        sub_b = SimpleNamespace(cards=mock.MagicMock(), record_job_state=mock.MagicMock())
+        job_b = SimpleNamespace(job_id=1, message_id=ev_b["message_id"], progress=None)
+
+        def submit_b(_ev, target):
+            return Submission.publish_submission(sub_b, target, job_b, {"ahead": 0, "capacity_full": False})
+
+        with ExitStack() as forced_gate:
+            def after_dedup_b(_chat):
+                self.assertTrue(marker_b.exists())
+                forced_gate.enter_context(run_dir.restart_gate(self.state, reason="forced gate"))
+                router_b.runtime.shutdown.set()
+
+            router_b = make_router(log_b, submit_b, after_dedup_b)
+            sub_b.runtime = router_b.runtime
+            with event_spool.settling(lambda: settled_b.append("original")):
+                router_b._handle_event(ev_b, ctx)
+
+        sub_b.cards.create_streaming_reply.assert_not_called()
+        sub_b.record_job_state.assert_not_called()
+        self.assertEqual(settled_b, [], f"spool must remain held for replay, got settled={settled_b}")
+        self.assertFalse(marker_b.exists(), "pre-IO gate refusal must roll back inbound dedup marker!")
+
+        replay_submit_b = mock.MagicMock()
+        replacement_b = make_router(log_b, replay_submit_b, mock.MagicMock())
+        with event_spool.settling(lambda: settled_b.append("replay")):
+            replacement_b._handle_event(ev_b, ctx)
+        replay_submit_b.assert_called_once()
+        self.assertEqual(settled_b, ["replay"])
+
+        # Case C: Once external I/O has started (mark_io_started), exit before ack MUST keep dedup marker
+        # and mark intent uncertain (never auto-resend on replay).
+        ev_c = {"message_id": "om_test_inbound_c", "chat_id": "oc_test", "chat_type": "p2p"}
+        marker_c = self.state / INBOUND_DIR / hashlib.sha256(ev_c["message_id"].encode()).hexdigest()
+        send_calls_c = [0]
+
+        def crash_card(*a, **k):
+            send_calls_c[0] += 1
+            raise SystemExit(143)
+
+        sub_c = SimpleNamespace(
+            cards=SimpleNamespace(create_streaming_reply=mock.MagicMock(side_effect=crash_card), streaming=True),
+            record_job_state=mock.MagicMock(),
+            controls=SimpleNamespace(not_queued=mock.MagicMock()),
+        )
+        job_c = SimpleNamespace(job_id=2, message_id=ev_c["message_id"], progress=None,
+                                card_deferred=False, topic_id="t_c", chat_id="oc_test")
+
+        def submit_c(_ev, target):
+            return Submission.publish_submission(sub_c, target, job_c, {"ahead": 0, "capacity_full": False})
+
+        router_c = make_router([], submit_c, lambda *_: None)
+        sub_c.runtime = router_c.runtime
+        with mock.patch("covey.app.submission.prestart_runner"), \
+             mock.patch("covey.app.submission.placement.quiet", return_value=False):
+            with self.assertRaises(SystemExit):
+                router_c._handle_event(ev_c, ctx)
+        self.assertEqual(send_calls_c[0], 1)
+        self.assertTrue(marker_c.exists(), "post-IO exit must keep dedup marker to prevent duplicate send!")
+        self.assertEqual(
+            json.loads(run_dir.pending_intent_path(self.state, "inbound", ev_c["message_id"]).read_text())["status"],
+            "uncertain",
+        )
+        replay_submit_c = mock.MagicMock()
+        replacement_c = make_router([], replay_submit_c, mock.MagicMock())
+        replacement_c._handle_event(ev_c, ctx)
+        replay_submit_c.assert_not_called()
+
+    def test_other_entries_never_persist_unrolled_state_before_restart_gate(self):
+        """Audit regression across Windows 1-4 & 6: active restart gate must block BEFORE durable
+        state mutation (auto_retry, steer_requeue, held_notes, resume_saved_answer, launch_card,
+        scheduled_topics, revisits, bot_menu)."""
+        import hashlib
+        from covey.app import auto_retry, bot_menu, launch as launch_mod
+        from covey.app.held_notes import HeldNotes
+        from covey.app.questions import Questions
+        from covey.app.revisits import Revisits
+        from covey.app.scheduled_topics import ScheduledTopics
+        from covey.app.steer_receipts_flow import SteerReceiptFlow, REQUEUE_KIND
+        from covey.core import jobs as job_records, revisits as revisit_records, scheduled_topics as sched_records
+        from covey.core.state import keyed_json_path, write_private_text
+        from covey.feishu import event_spool
+
+        ctx = SimpleNamespace(state_dir=self.state, topic_id="t_pre", profile="covey",
+                              reply_to_message_id="om_root", history_path=self.root / "pre" / "history.jsonl")
+        shutdown = threading.Event()
+        shutdown.set()
+
+        with mock.patch.object(run_dir, "RESTART_GATE_WAIT", 0.01), \
+             run_dir.restart_gate(self.state, reason="keychain:session_mismatch"):
+
+            # Window 1: auto_retry.fire must NOT flip pending -> submitting/uncertain while gate is sealed.
+            job_records.upsert_job_record(
+                self.state, "job_ar_1", job_id=10, topic_id="t_pre", chat_id="oc_chat",
+                status="failed", auto_retry_state="pending",
+                auto_retry_kind=next(iter(auto_retry.KINDS)), auto_retry_attempt=1,
+            )
+            ar_app = SimpleNamespace(runtime=SimpleNamespace(shutdown=shutdown, log=lambda *_: None),
+                                     controls=SimpleNamespace(retry_topic=mock.MagicMock()))
+            auto_retry.fire(ar_app, ctx, ctx, job_records.find_job_record(self.state, "job_ar_1"))
+            self.assertEqual(job_records.find_job_record(self.state, "job_ar_1")["auto_retry_state"], "pending")
+            ar_app.controls.retry_topic.assert_not_called()
+
+            # Window 2A: steer_receipt_action(REQUEUE_KIND) must NOT persist requeue_state="submitting".
+            s_tok = "b" * 64
+            d_path = self.state / "interaction-deliveries" / (s_tok + ".json")
+            write_private_text(d_path, json.dumps({
+                "token": s_tok, "topic_id": "t_pre", "chat_id": "oc_chat", "job_id": 10, "job_key": "job_ar_1",
+                "status": "refused", "requeue": {"text": "try again"},
+            }))
+            s_flow = SteerReceiptFlow.__new__(SteerReceiptFlow)
+            s_flow.runtime = SimpleNamespace(shutdown=shutdown, log=lambda *_: None)
+            s_flow.requeuing = set()
+            with self.assertRaises(run_dir.RestartGateBlockedValueError):
+                s_flow.steer_receipt_action(ctx, "oc_chat", REQUEUE_KIND, {"token": s_tok}, "om_s")
+            self.assertFalse(json.loads(d_path.read_text()).get("requeue_state"))
+
+            # Window 2B: held_notes.queue_notes must NOT flip next_round -> queued while gate is sealed.
+            h_tok = "c" * 32
+            h_path = keyed_json_path(self.state, "held-notes", h_tok)
+            write_private_text(h_path, json.dumps({
+                "token": h_tok, "topic_id": "t_pre", "chat_id": "oc_chat", "text": "note text",
+                "message_id": "om_h", "status": "next_round",
+            }))
+            h_notes = HeldNotes(
+                SimpleNamespace(voice=SimpleNamespace()),
+                messenger=SimpleNamespace(),
+                cards=SimpleNamespace(),
+                questions=SimpleNamespace(runtime=SimpleNamespace(shutdown=shutdown),
+                                          enqueue_continuation=mock.MagicMock()),
+            )
+            with self.assertRaises(run_dir.RestartGateBlockedError):
+                h_notes.queue_notes(ctx, "oc_chat", [json.loads(h_path.read_text())])
+            self.assertEqual(json.loads(h_path.read_text())["status"], "next_round")
+
+            # Window 3: questions.resume_saved_answer must NOT flip uncertain -> pending while gate is sealed.
+            q_tok = "d" * 16
+            q_path = keyed_json_path(self.state, "questions", q_tok)
+            write_private_text(q_path, json.dumps({
+                "token": q_tok, "topic_id": "t_pre", "chat_id": "oc_chat", "job_id": 10,
+                "status": "uncertain", "questions": [{"id": "q0", "question": "Q?"}],
+                "answers": {"q0": {"answers": ["A"]}},
+            }))
+            qs = Questions.__new__(Questions)
+            qs.runtime = SimpleNamespace(shutdown=shutdown, jobs=SimpleNamespace(live_job=lambda *a: None))
+            with self.assertRaises(run_dir.RestartGateBlockedValueError):
+                qs.resume_saved_answer(ctx, "oc_chat", q_tok, "om_q")
+            self.assertEqual(json.loads(q_path.read_text())["status"], "uncertain")
+
+            # Window 4: launch.publish_launch_cards must NOT write an orphan launch-forms/*.json before gate.
+            forms_dir = self.state / "launch-forms"
+            before_forms = set(forms_dir.iterdir()) if forms_dir.is_dir() else set()
+            with mock.patch("covey.app.launch.build_launch_card") as build_mock:
+                with self.assertRaises(run_dir.RestartGateBlockedError):
+                    launch_mod.publish_launch_cards(
+                        SimpleNamespace(runtime=SimpleNamespace(shutdown=shutdown)),
+                        SimpleNamespace(key=lambda *a: "k"), ctx, "oc_chat", "om_lc_gate",
+                    )
+                build_mock.assert_not_called()
+            after_forms = set(forms_dir.iterdir()) if forms_dir.is_dir() else set()
+            self.assertEqual(before_forms, after_forms)
+
+            # Window 6A: scheduled_topics._run_rule must NOT claim slot or advance last_slot while gate is sealed.
+            now = 1796691660.0  # Tue 2026-12-08 09:01 CST
+            rule = {"id": "r1", "weekdays": [1], "minute": 540, "catch_up": 3600,
+                    "title": "Daily", "prompt": "Go", "enabled": True}
+            sched = ScheduledTopics.__new__(ScheduledTopics)
+            sched.runtime = SimpleNamespace(shutdown=shutdown, log=lambda *_: None)
+            sched.butler_env = SimpleNamespace()
+            sched._run_rule(ctx, rule, now)
+            self.assertEqual(sched_records.read_state(self.state).get("rules", {}), {})
+
+            # Window 6B: revisits.fire must NOT flip PENDING -> FIRED while gate is sealed.
+            rev_rec = {"topic_id": "t_pre", "chat_id": "oc_chat", "state": revisit_records.PENDING,
+                       "set_at": 100.0, "due_at": 100.0, "tries": 0, "look": "check"}
+            revisit_records.change(self.state, "t_pre", lambda _: dict(rev_rec))
+            rev = Revisits.__new__(Revisits)
+            rev.runtime = SimpleNamespace(shutdown=shutdown, log=lambda *_: None)
+            rev.enqueue = mock.MagicMock()
+            rev.fire(self.state, rev_rec, 120.0)
+            self.assertEqual(revisit_records.read(self.state, "t_pre")["state"], revisit_records.PENDING)
+            rev.enqueue.assert_not_called()
+
+            # Window 6C: bot_menu.handle must NOT claim inbound marker and MUST hold spool while gate is sealed.
+            menu = bot_menu.BotMenu.__new__(bot_menu.BotMenu)
+            menu.runtime = SimpleNamespace(shutdown=shutdown, access=SimpleNamespace(is_owner=lambda _: True))
+            menu.actions = {"board": mock.MagicMock()}
+            menu.inbound = "inbound-messages"
+            menu_settled = []
+            with event_spool.settling(lambda: menu_settled.append("menu")):
+                outcome = menu.handle({"operator_id": "owner", "event_key": "board", "event_id": "ev_menu_1"}, ctx)
+            self.assertEqual(outcome, "deferred")
+            self.assertEqual(menu_settled, [])
+            self.assertFalse((self.state / "inbound-messages" /
+                              hashlib.sha256(b"menu:ev_menu_1").hexdigest()).exists())
 
 
 if __name__ == "__main__":

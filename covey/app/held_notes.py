@@ -15,6 +15,7 @@ Questions (app/questions.py) owns a HeldNotes and settles its notes when an answ
 """
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import json
@@ -93,10 +94,10 @@ class HeldNotes:
         path = self.note_path(ctx, token)
         with run_dir.inflight_intent(
             ctx.state_dir, kind="held_note", key=token, detail=f"hold note {token[:12]}",
-            shutdown=getattr(getattr(self, "runtime", None), "shutdown", None),
+            shutdown=getattr(getattr(self.questions, "runtime", None), "shutdown", None),
         ) as intent:
             if intent is None:
-                raise RuntimeError("服务正在自动重启恢复，请几秒后重试")
+                raise run_dir.RestartGateBlockedError("服务正在自动重启恢复，请几秒后重试")
             with resource_lock("question", path):
                 if path.exists():
                     intent.commit()
@@ -167,14 +168,28 @@ class HeldNotes:
         elif verb == "attach":
             changed = self.update_note(ctx, token, {"next_round"}, status="held")
         elif verb == "next":
+            run_now = not (self.questions.pending_questions(ctx, chat) or self.questions.answer_in_flight(ctx, chat))
+            next_intent = None
+            if run_now:
+                from covey.core import run_dir
+                next_intent = run_dir.begin_inflight_intent(
+                    ctx.state_dir, kind="held_note_queue", key=token, detail=f"queue held note {token[:12]}",
+                    shutdown=getattr(getattr(self.questions, "runtime", None), "shutdown", None),
+                )
+                if next_intent is None:
+                    raise run_dir.RestartGateBlockedValueError("服务正在自动重启恢复，请几秒后再试")
             changed = self.change_note(ctx, token, {"held"}, status="next_round")
             if changed is not None and not (self.questions.pending_questions(ctx, chat)
                                             or self.questions.answer_in_flight(ctx, chat)):
                 # Nothing left to answer: it runs now, in order; its task card follows the acknowledgement.
-                after_ack(functools.partial(self.queue_notes, ctx, chat, [changed]))
-            elif changed is not None:
-                # An answer being sent queues it once it is through (settle_notes), behind that answer.
-                self.repaint_note(ctx, changed)
+                carried = next_intent.handoff() if next_intent is not None else None
+                after_ack(functools.partial(self.queue_notes, ctx, chat, [changed], intent=carried))
+            else:
+                if next_intent is not None:
+                    next_intent.abort()
+                if changed is not None:
+                    # An answer being sent queues it once it is through (settle_notes), behind that answer.
+                    self.repaint_note(ctx, changed)
         elif verb == "feedback":
             if self.questions.answer_in_flight(ctx, chat):
                 # The answer being sent may take this note with it; it cannot also become feedback.
@@ -244,26 +259,52 @@ class HeldNotes:
             if note.get("answer_token") == token and not note.get("job_id"):
                 self.repaint_note(ctx, note)
 
-    def queue_notes(self, ctx, chat, notes):
-        for note in notes:
-            # Taken first: a note queued by a click and by an answer's settle at once runs once.
-            note = self.change_note(ctx, note["token"], {"next_round"}, status="queued")
-            if note is None:
-                continue
-            said, paths = note_parts(note)
-            text = said + ("\n" + paths if paths else "")
-            append_history(ctx.history_path, "user", text, {"message_id": note["message_id"]})
-            try:
-                top = self.top_of(note)
-                job = self.questions.enqueue_continuation(ctx, text, chat, "note-" + note["token"], None, display=said,
-                                                          **({"top": top} if top else {}))
-            except Exception:
-                self.repaint_note(ctx, note)  # It may have been queued: never sent again by itself.
-                raise
-            if job is None:
-                self.update_note(ctx, note["token"], {"queued"}, status="next_round")
-                continue
-            self.update_note(ctx, note["token"], {"queued"}, job_id=job.job_id)
+    def queue_notes(self, ctx, chat, notes, *, intent=None):
+        from covey.core import run_dir
+        shutdown = getattr(getattr(self.questions, "runtime", None), "shutdown", None)
+        try:
+            with run_dir.track_intent(intent):
+                for note in notes:
+                    own_ctx = (run_dir.inflight_intent(
+                        ctx.state_dir, kind="held_note_queue", key=note["token"],
+                        detail=f"queue held note {note['token'][:12]}", shutdown=shutdown,
+                    ) if intent is None else contextlib.nullcontext(intent))
+                    with own_ctx as active_intent:
+                        if active_intent is None:
+                            raise run_dir.RestartGateBlockedError("服务正在自动重启恢复，请几秒后重试")
+                        # Taken first: a note queued by a click and by an answer's settle at once runs once.
+                        note = self.change_note(ctx, note["token"], {"next_round"}, status="queued")
+                        if note is None:
+                            continue
+                        said, paths = note_parts(note)
+                        text = said + ("\n" + paths if paths else "")
+                        append_history(ctx.history_path, "user", text, {"message_id": note["message_id"]})
+                        try:
+                            top = self.top_of(note)
+                            job = self.questions.enqueue_continuation(ctx, text, chat, "note-" + note["token"], None, display=said,
+                                                                      **({"top": top} if top else {}))
+                        except run_dir.RestartGateBlockedError:
+                            if not active_intent.io_started:
+                                self.update_note(ctx, note["token"], {"queued"}, status="next_round")
+                            else:
+                                self.repaint_note(ctx, note)
+                            raise
+                        except Exception:
+                            self.repaint_note(ctx, note)  # It may have been queued: never sent again by itself.
+                            raise
+                        if job is None:
+                            self.update_note(ctx, note["token"], {"queued"}, status="next_round")
+                            continue
+                        self.update_note(ctx, note["token"], {"queued"}, job_id=job.job_id)
+            if intent is not None:
+                intent.commit()
+        except BaseException as exc:
+            if intent is not None and not intent.settled:
+                if intent.io_started:
+                    intent.mark_uncertain(reason=type(exc).__name__)
+                else:
+                    intent.abort()
+            raise
 
     def settle_notes(self, ctx, chat, attached, job_id, *, response_kind="answer"):
         """After an answer: the notes it took (claim_held) show its job; notes left for the next

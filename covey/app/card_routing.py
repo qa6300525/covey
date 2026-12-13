@@ -71,54 +71,87 @@ class CardRouting:
             strangers.answer(self.runtime, self.messenger, self.voice, ctx, event)  # A person's direct message.
             return
         # Feishu delivers at least once: the same message again, even after a restart, is not a new task.
-        # Do not claim the inbound message while a Manager restart gate is sealed: leave any spooled event
-        # unsettled so the replacement Bridge handles it once instead of dropping it.
+        # Atomically check the Manager restart gate, write the inbound dedup marker, and record a Manager-visible
+        # submitting intent under restart_gate_lock so Manager cannot judge Bridge idle between claim_once and
+        # downstream submission. If a gate still blocks before external I/O starts, roll back the dedup marker
+        # and hold the spool entry so the replacement Bridge replays the message once.
         from covey.core import run_dir
-        if not run_dir.await_restart_gate(ctx.state_dir, shutdown=getattr(self.runtime, 'shutdown', None)):
+        message_id = str(event.get('message_id') or event.get('id') or '')
+        digest = hashlib.sha256(message_id.encode()).hexdigest() if message_id else ''
+        claim_state, inbound_intent = run_dir.claim_inbound_intent(
+            ctx.state_dir,
+            ctx.state_dir / INBOUND_DIR,
+            digest,
+            kind='inbound',
+            key=message_id or 'inbound',
+            detail=f'inbound {message_id}' if message_id else 'inbound message',
+            shutdown=getattr(self.runtime, 'shutdown', None),
+        )
+        if claim_state == 'blocked':
             from covey.feishu import event_spool
             event_spool.hold()
             self.runtime.log('deferring inbound message while restart gate is active')
             return
-        message_id = str(event.get('message_id') or event.get('id') or '')
-        claimed = not message_id or claim_once(ctx.state_dir / INBOUND_DIR, hashlib.sha256(message_id.encode()).hexdigest())
         timing.mark('dedup')
-        if not claimed:
+        if claim_state == 'duplicate':
             timing.outcome('duplicate')
             self.runtime.log(f'duplicate message id={message_id} skipped')
             return
-        if admitted.owner and (not admitted.group or access.agent_chat(str(event.get('chat_id') or ''), True)) \
-                and not str(event.get('thread_id') or ''):
-            self.menu.owner_said(str(event.get('chat_id') or ''))  # The menu's cards there are no longer the newest.
-        if admitted.owner and admitted.group:
-            # A group sends no read receipts: the owner's message there reads its board (app/group_boards.py).
-            self.group_boards.owner_active(ctx, str(event.get('chat_id') or ''))
-        if admitted.group:
-            event = access.strip(event)  # The prompt sees the text without the bot's @.
-            if not admitted.owner:
-                event = access.member_text(event)
-            else:
-                # The owner's first @ in a group asks him in his private chat whether to open it to its members
-                # (app/access.py owner_message, app/group_manager.py ask); there are no text commands (the bot menu).
-                ask = access.owner_message(ctx, str(event.get('chat_id') or ''), self.runtime.owner_open_id)
-                if ask is not None:
-                    self.group_manager.ask(ctx, ask)
-        if admitted.group and not str(event.get('content') or '').strip():
-            timing.outcome('ignored')
-            access.ignore(event, 'empty')  # Only the bot's @ (an owner's may have asked him about the group).
-            return
-        if any(feature.handle_event(ctx, event, admitted.owner) for feature in self.extension_features
-               if hasattr(feature, 'handle_event')):
-            return
-        if self.butler.handle_event(ctx, event, admitted.owner):
-            return
-        # Every other text is a task, a supplement or a group message.
-        routed = self.topics.route_or_refuse(ctx, event)
-        timing.mark('route')
-        if routed is None:
-            timing.outcome('refused')
-            return
-        app, target = routed
-        return app.handle_event(event, target)
+        try:
+            with run_dir.track_intent(inbound_intent):
+                if admitted.owner and (not admitted.group or access.agent_chat(str(event.get('chat_id') or ''), True)) \
+                        and not str(event.get('thread_id') or ''):
+                    self.menu.owner_said(str(event.get('chat_id') or ''))  # The menu's cards there are no longer the newest.
+                if admitted.owner and admitted.group:
+                    # A group sends no read receipts: the owner's message there reads its board (app/group_boards.py).
+                    self.group_boards.owner_active(ctx, str(event.get('chat_id') or ''))
+                if admitted.group:
+                    event = access.strip(event)  # The prompt sees the text without the bot's @.
+                    if not admitted.owner:
+                        event = access.member_text(event)
+                    else:
+                        # The owner's first @ in a group asks him in his private chat whether to open it to its members
+                        # (app/access.py owner_message, app/group_manager.py ask); there are no text commands (the bot menu).
+                        ask = access.owner_message(ctx, str(event.get('chat_id') or ''), self.runtime.owner_open_id)
+                        if ask is not None:
+                            self.group_manager.ask(ctx, ask)
+                if admitted.group and not str(event.get('content') or '').strip():
+                    timing.outcome('ignored')
+                    access.ignore(event, 'empty')  # Only the bot's @ (an owner's may have asked him about the group).
+                    return
+                if any(feature.handle_event(ctx, event, admitted.owner) for feature in self.extension_features
+                       if hasattr(feature, 'handle_event')):
+                    return
+                if self.butler.handle_event(ctx, event, admitted.owner):
+                    return
+                # Every other text is a task, a supplement or a group message.
+                routed = self.topics.route_or_refuse(ctx, event)
+                timing.mark('route')
+                if routed is None:
+                    timing.outcome('refused')
+                    return
+                app, target = routed
+                return app.handle_event(event, target)
+        except run_dir.RestartGateBlockedError:
+            if inbound_intent is not None and not inbound_intent.io_started:
+                inbound_intent.rollback_claim()
+                from covey.feishu import event_spool
+                event_spool.hold()
+                self.runtime.log('deferring inbound message after pre-io restart gate refusal')
+                return
+            if inbound_intent is not None and not inbound_intent.settled:
+                inbound_intent.mark_uncertain(reason='RestartGateBlockedError')
+            raise
+        except BaseException as exc:
+            if inbound_intent is not None and not inbound_intent.settled and not inbound_intent.handed_off:
+                if inbound_intent.io_started:
+                    inbound_intent.mark_uncertain(reason=type(exc).__name__)
+                else:
+                    inbound_intent.abort()
+            raise
+        finally:
+            if inbound_intent is not None and not inbound_intent.settled and not inbound_intent.handed_off:
+                inbound_intent.commit()
 
     def handle_menu_event(self, event, ctx):
         """A click on the bot menu (app/bot_menu.py): one ``timing`` line and one log line."""

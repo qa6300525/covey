@@ -498,22 +498,45 @@ def topic_start(env, request):
     record = read_object(path)
     if record.get("answer"):
         return record["answer"]  # The same request: the same topic, nothing sent again.
-    if not record.get("plan"):
-        settings = butler_settings.load(env.state_dir)
-        plan = plan_start(env, args, settings, ask=True)
-        if isinstance(plan, str):
-            return reply(False, plan)
-        # A worktree takes minutes to check out; the launch card creates it and survives a restart. A device's workspace
-        # runs in 原目录 only: with 独立 worktree in the settings the owner's click on the launch card starts it there.
-        plan["start"] = plan["run_mode"] == "direct" and not plan.get("worktree_wanted")
-        # No read-only first turn any more (T956); a plan saved with ``read_only`` by an older release keeps it.
-        record = {"request": request.id, "job_key": request.job_key, "chat_id": chat, "title": title,
-                  "why": why, "plan": plan, "at": time.time(), "sequence": 0}
-        save(path, record)
-    return _open(env, request, path, record, chat, prompt, args)
+    from covey.core import run_dir
+    try:
+        start_intent = run_dir.begin_inflight_intent(
+            Path(env.state_dir), kind="topic_start", key=str(request.id),
+            detail=f"topic_start {title[:24]}",
+            shutdown=getattr(getattr(env, "runtime", None), "shutdown", None),
+        )
+    except run_dir.UncertainIntentError as exc:
+        return reply(False, f"开话题「{title}」的上一条请求结果不确定（{exc}），不会重复开。", uncertain=True)
+    if start_intent is None:
+        return reply(False, "服务正在自动重启恢复，请几秒后再开话题。")
+    try:
+        with run_dir.track_intent(start_intent):
+            if not record.get("plan"):
+                settings = butler_settings.load(env.state_dir)
+                plan = plan_start(env, args, settings, ask=True)
+                if isinstance(plan, str):
+                    start_intent.abort()
+                    return reply(False, plan)
+                # A worktree takes minutes to check out; the launch card creates it and survives a restart. A device's workspace
+                # runs in 原目录 only: with 独立 worktree in the settings the owner's click on the launch card starts it there.
+                plan["start"] = plan["run_mode"] == "direct" and not plan.get("worktree_wanted")
+                # No read-only first turn any more (T956); a plan saved with ``read_only`` by an older release keeps it.
+                record = {"request": request.id, "job_key": request.job_key, "chat_id": chat, "title": title,
+                          "why": why, "plan": plan, "at": time.time(), "sequence": 0}
+                save(path, record)
+            answer = _open(env, request, path, record, chat, prompt, args, intent=start_intent)
+            start_intent.commit()
+            return answer
+    except BaseException as exc:
+        if not start_intent.settled:
+            if start_intent.io_started:
+                start_intent.mark_uncertain(reason=type(exc).__name__)
+            else:
+                start_intent.abort()
+        raise
 
 
-def _open(env, request, path, record, chat, prompt, args):
+def _open(env, request, path, record, chat, prompt, args, *, intent=None):
     """topic_start's steps, each kept in the request's record so a second try does the same: where the topic goes
     (``_place``), its root message (``send_root``), its topic.json (``bind_topic``), its first turn (``_enqueue``)."""
     plan, token, title = record["plan"], request_token(request), record["title"]
@@ -522,6 +545,8 @@ def _open(env, request, path, record, chat, prompt, args):
         return reply(False, f"本机器人没有启用 {plan['harness']}。")
     config = config_line(env, plan)
     _place(env, request, path, record, chat, token)
+    if intent is not None:
+        intent.mark_io_started()
     if not send_root(env, path, record, chat, title, config, token):
         return reply(False, "话题卡没有发出去，没有开话题；可以稍后再开。")
     root = record["root_message_id"]
@@ -877,79 +902,86 @@ def topic_send(env, request):
     record = read_object(path)
     if record.get("answer"):
         return record["answer"]
-    record = {"request": request.id, "job_key": request.job_key, "chat_id": chat, "topic_id": ctx.topic_id,
-              "at": time.time(), **({"note": note} if note else {})}  # The note: the card's 转给 line.
-    save(path, record)
-    data = {"topic_id": ctx.topic_id, "label": label}
-    changed = set_criteria(env, ctx, request.args.get("criteria"))
-    if changed is not None:
-        data["criteria"] = changed
-    title = arg_text(request.args.get("title"), 40) or topic_title(Path(env.state_dir), ctx.topic_id)
-    owner, items = handed(env, request, ctx)
-    job = live_turn(app, ctx, chat)
-
-    def end(answer):
-        if answer.get("ok"):  # Handed on: it may be the topic whose result goes back to the asking one (交回).
-            answer = {**answer, "text": joined(answer["text"], link_back(env, request, ctx, ctx.topic_id, text=text))}
-        return done(path, record, answer)
-
-    if job is not None:
-        shown = butler_handoff.shown(owner, text, items)
-        steer = butler_handoff.handoff_prompt(butler_handoff.STEER, label=label, title=title, task=text, owner=owner,
-                                            items=items, extra=note)
-        next_prompt = butler_handoff.handoff_prompt(butler_handoff.NEXT, label=label, title=title, task=text, owner=owner,
-                                                    items=items, extra=note)
-        remember_topic_message(Path(env.state_dir), ctx.topic_id, chat, mid)
-        try:
-            saved = app.steering.deliver_steer(ctx, job, steer, mid, shown=shown,
-                                               requeue={"text": shown, "prompt": next_prompt})
-        except SteerUncertain as exc:
-            return end(reply(False, f"补充可能已送到 {label} 的任务 #{job.job_id}，送达没有确认（{exc}）；"
-                                    "不会重发，别再转一次。", **data, job_id=job.job_id, uncertain=True))
-        except SteerRefused as exc:  # Nothing was sent (rule 6).
-            return end(reply(False, f"没有送进 {label} 正在跑的任务 #{job.job_id}：{exc}。没有发出；"
-                                    "等这一轮结束后再转，或者告诉主人。", **data, job_id=job.job_id))
-        hand_line(env, ctx, chat, request, record, butler_handoff.STEER, owner, text, items, token)
-        dispatch_card(env, request, ctx.topic_id, mid=job.message_id, **project_hint(request))
-        return end(reply(True, f"已转给 {label}：{steered_words(job, saved)}。",
-                         **data, job_id=job.job_id, steered=True))
-    if not workspace_locked(ctx):
-        return end(reply(False, f"{label} 还在等主人点启动卡上的开始，没有转；等它开工后再转。", **data))
     from covey.core import run_dir
+    data = {"topic_id": ctx.topic_id, "label": label}
     try:
         send_intent = run_dir.begin_inflight_intent(
             Path(env.state_dir), kind="topic_send", key=str(request.id),
             detail=f"topic_send {label}", shutdown=getattr(getattr(env, "runtime", None), "shutdown", None),
         )
     except run_dir.UncertainIntentError as exc:
-        return end(reply(False, f"转给 {label} 的上一条请求结果不确定（{exc}），不会重复发送。", **data, uncertain=True))
+        return done(path, record, reply(False, f"转给 {label} 的上一条请求结果不确定（{exc}），不会重复发送。", **data, uncertain=True))
     if send_intent is None:
         return reply(False, "服务正在自动重启恢复，请几秒后再转。")
     try:
-        send_intent.mark_io_started()
-        hand_line(env, ctx, chat, request, record, butler_handoff.NEXT, owner, text, items, token)
-        # As a message written in the topic: its open question takes it, and a topic whose result or question card
-        # has not arrived takes nothing.
-        waiting = len(app.questions.pending_questions(ctx, chat))
-        if app.workspace_command(ctx, words, chat, mid, "\n".join(attachment_block(items))):
-            send_intent.commit()
-            if waiting:
-                return end(reply(True, f"已转给 {label}：它在等主人回答问题，这条没有开下一轮，按话题里的消息处理"
-                                       "（只有一道题时作为回答，否则留给下一次回答），结果看话题。", **data, steered=False))
-            return end(reply(False, f"{label} 没有开下一轮：它的结果或问题卡还没送达，话题里有说明。", **data))
-        if not (find_job_record(Path(env.state_dir), mid) or app.runtime.jobs.settling(mid)):
-            content = butler_handoff.shown(owner, text, items)
-            append_history(ctx.history_path, "user", content, {"message_id": mid})
-            sent = butler_handoff.handoff_prompt(butler_handoff.NEXT, label=label, title=title, task=text, owner=owner,
-                                               items=items, extra=note)
-            # Its card is headed by the topic's title, not the owner's words about where it goes.
-            if app.submission.enqueue_chat_job(ctx, content, chat, mid, prompt_content=sent, title=title) is None:
+        with run_dir.track_intent(send_intent):
+            record = {"request": request.id, "job_key": request.job_key, "chat_id": chat, "topic_id": ctx.topic_id,
+                      "at": time.time(), **({"note": note} if note else {})}  # The note: the card's 转给 line.
+            save(path, record)
+            changed = set_criteria(env, ctx, request.args.get("criteria"))
+            if changed is not None:
+                data["criteria"] = changed
+            title = arg_text(request.args.get("title"), 40) or topic_title(Path(env.state_dir), ctx.topic_id)
+            owner, items = handed(env, request, ctx)
+            job = live_turn(app, ctx, chat)
+
+            def end(answer):
+                if answer.get("ok"):  # Handed on: it may be the topic whose result goes back to the asking one (交回).
+                    answer = {**answer, "text": joined(answer["text"], link_back(env, request, ctx, ctx.topic_id, text=text))}
+                return done(path, record, answer)
+
+            if job is not None:
+                shown = butler_handoff.shown(owner, text, items)
+                steer = butler_handoff.handoff_prompt(butler_handoff.STEER, label=label, title=title, task=text, owner=owner,
+                                                    items=items, extra=note)
+                next_prompt = butler_handoff.handoff_prompt(butler_handoff.NEXT, label=label, title=title, task=text, owner=owner,
+                                                            items=items, extra=note)
+                remember_topic_message(Path(env.state_dir), ctx.topic_id, chat, mid)
+                try:
+                    saved = app.steering.deliver_steer(ctx, job, steer, mid, shown=shown,
+                                                       requeue={"text": shown, "prompt": next_prompt})
+                except SteerUncertain as exc:
+                    send_intent.mark_uncertain(reason=type(exc).__name__)
+                    return end(reply(False, f"补充可能已送到 {label} 的任务 #{job.job_id}，送达没有确认（{exc}）；"
+                                            "不会重发，别再转一次。", **data, job_id=job.job_id, uncertain=True))
+                except SteerRefused as exc:  # Nothing was sent (rule 6).
+                    send_intent.commit()
+                    return end(reply(False, f"没有送进 {label} 正在跑的任务 #{job.job_id}：{exc}。没有发出；"
+                                            "等这一轮结束后再转，或者告诉主人。", **data, job_id=job.job_id))
+                send_intent.mark_io_started()
+                hand_line(env, ctx, chat, request, record, butler_handoff.STEER, owner, text, items, token)
+                dispatch_card(env, request, ctx.topic_id, mid=job.message_id, **project_hint(request))
+                ans = end(reply(True, f"已转给 {label}：{steered_words(job, saved)}。",
+                                **data, job_id=job.job_id, steered=True))
                 send_intent.commit()
-                return end(reply(False, f"{label} 的下一轮没有提交：模型配置无法确认。", **data))
-        dispatch_card(env, request, ctx.topic_id, **project_hint(request))
-        answer = end(reply(True, f"已转给 {label}：它已经停了，开了下一轮。", **data, steered=False))
-        send_intent.commit()
-        return answer
+                return ans
+            if not workspace_locked(ctx):
+                send_intent.commit()
+                return end(reply(False, f"{label} 还在等主人点启动卡上的开始，没有转；等它开工后再转。", **data))
+            send_intent.mark_io_started()
+            hand_line(env, ctx, chat, request, record, butler_handoff.NEXT, owner, text, items, token)
+            # As a message written in the topic: its open question takes it, and a topic whose result or question card
+            # has not arrived takes nothing.
+            waiting = len(app.questions.pending_questions(ctx, chat))
+            if app.workspace_command(ctx, words, chat, mid, "\n".join(attachment_block(items))):
+                send_intent.commit()
+                if waiting:
+                    return end(reply(True, f"已转给 {label}：它在等主人回答问题，这条没有开下一轮，按话题里的消息处理"
+                                           "（只有一道题时作为回答，否则留给下一次回答），结果看话题。", **data, steered=False))
+                return end(reply(False, f"{label} 没有开下一轮：它的结果或问题卡还没送达，话题里有说明。", **data))
+            if not (find_job_record(Path(env.state_dir), mid) or app.runtime.jobs.settling(mid)):
+                content = butler_handoff.shown(owner, text, items)
+                append_history(ctx.history_path, "user", content, {"message_id": mid})
+                sent = butler_handoff.handoff_prompt(butler_handoff.NEXT, label=label, title=title, task=text, owner=owner,
+                                                   items=items, extra=note)
+                # Its card is headed by the topic's title, not the owner's words about where it goes.
+                if app.submission.enqueue_chat_job(ctx, content, chat, mid, prompt_content=sent, title=title) is None:
+                    send_intent.commit()
+                    return end(reply(False, f"{label} 的下一轮没有提交：模型配置无法确认。", **data))
+            dispatch_card(env, request, ctx.topic_id, **project_hint(request))
+            answer = end(reply(True, f"已转给 {label}：它已经停了，开了下一轮。", **data, steered=False))
+            send_intent.commit()
+            return answer
     except BaseException as exc:
         if not send_intent.settled:
             if send_intent.io_started:
@@ -990,42 +1022,64 @@ def topic_fork(env, request):
     source = next((r for r in records if r.get("status") in FINISHED), None)
     if source is None:
         return reply(False, f"{label} 还没有结束的任务，不能分叉。")
-    record.update(request=request.id, job_key=request.job_key, chat_id=chat, source=ctx.topic_id,
-                  job_id=source["job_id"], at=record.get("at") or time.time())
-    save(path, record)
-    click = "main-" + token
-    if "area_root" not in record:  # Decided once, as topic_start's (_open).
-        record["area_root"], record["area_taken"] = place(env, request, chat)
-        save(path, record)
-    forks = app.forks.create_fork(ctx, chat, source, click, area=record.get("area_root") or "")
-    fork = next(f for f in forks if f.get("token") == fork_token(ctx.topic_id, click))
-    record.update(fork_topic_id=fork["topic_id"], root_message_id=fork["root_id"])
-    save(path, record)
-    new_topic = load_topic(Path(env.state_dir), fork["topic_id"])
-    if not (new_topic.get("origin") or {}).get("request"):
-        with LOCK:
+    from covey.core import run_dir
+    try:
+        fork_intent = run_dir.begin_inflight_intent(
+            Path(env.state_dir), kind="topic_fork", key=str(request.id),
+            detail=f"topic_fork {label}", shutdown=getattr(getattr(env, "runtime", None), "shutdown", None),
+        )
+    except run_dir.UncertainIntentError as exc:
+        return reply(False, f"分叉 {label} 的上一条请求结果不确定（{exc}），不会重复分叉。", uncertain=True)
+    if fork_intent is None:
+        return reply(False, "服务正在自动重启恢复，请几秒后再试。")
+    try:
+        with run_dir.track_intent(fork_intent):
+            record.update(request=request.id, job_key=request.job_key, chat_id=chat, source=ctx.topic_id,
+                          job_id=source["job_id"], at=record.get("at") or time.time())
+            save(path, record)
+            click = "main-" + token
+            if "area_root" not in record:  # Decided once, as topic_start's (_open).
+                record["area_root"], record["area_taken"] = place(env, request, chat)
+                save(path, record)
+            fork_intent.mark_io_started()
+            forks = app.forks.create_fork(ctx, chat, source, click, area=record.get("area_root") or "")
+            fork = next(f for f in forks if f.get("token") == fork_token(ctx.topic_id, click))
+            record.update(fork_topic_id=fork["topic_id"], root_message_id=fork["root_id"])
+            save(path, record)
             new_topic = load_topic(Path(env.state_dir), fork["topic_id"])
-            new_topic["origin"] = {"kind": "main", "request": request.id, "job_key": request.job_key, "why": "",
-                                   "user_requested": False, "title": title,
-                                   "at": record["at"], "fork_of": ctx.topic_id}
-            write_json(Path(env.state_dir) / "topics" / fork["topic_id"] / "topic.json", new_topic,
-                       ensure_ascii=False, indent=2)
-    new_label = topic_label(Path(env.state_dir), fork["topic_id"])
-    target_app = env.topics.apps[new_topic["harness_id"]]
-    mid = "main-" + token
-    if not (find_job_record(Path(env.state_dir), mid) or target_app.runtime.jobs.settling(mid)):
-        target = target_app.submission.event_context(
-            target_app.harness.context, {"chat_id": chat, "message_id": fork["root_id"]})
-        owner, items = handed(env, request, target)
-        content = butler_handoff.shown(owner, prompt, items)
-        sent = butler_handoff.handoff_prompt(butler_handoff.FORK, label=new_label, title=title, task=prompt, owner=owner,
-                                           items=items, source=label)
-        append_history(target.history_path, "user", content, {"message_id": mid})
-        target_app.submission.enqueue_chat_job(target, content, chat, mid, prompt_content=sent, title=title)
-    data = {"topic_id": fork["topic_id"], "label": new_label, "root_message_id": fork["root_id"],
-            "source_topic_id": ctx.topic_id, "source_job_id": source["job_id"]}
-    return done(path, record, reply(True, f"已从 {label} 的任务 #{source['job_id']} 分叉出 {new_label}「{title}」，"
-                                     "第一轮已提交。", **data))
+            if not (new_topic.get("origin") or {}).get("request"):
+                with LOCK:
+                    new_topic = load_topic(Path(env.state_dir), fork["topic_id"])
+                    new_topic["origin"] = {"kind": "main", "request": request.id, "job_key": request.job_key, "why": "",
+                                           "user_requested": False, "title": title,
+                                           "at": record["at"], "fork_of": ctx.topic_id}
+                    write_json(Path(env.state_dir) / "topics" / fork["topic_id"] / "topic.json", new_topic,
+                               ensure_ascii=False, indent=2)
+            new_label = topic_label(Path(env.state_dir), fork["topic_id"])
+            target_app = env.topics.apps[new_topic["harness_id"]]
+            mid = "main-" + token
+            if not (find_job_record(Path(env.state_dir), mid) or target_app.runtime.jobs.settling(mid)):
+                target = target_app.submission.event_context(
+                    target_app.harness.context, {"chat_id": chat, "message_id": fork["root_id"]})
+                owner, items = handed(env, request, target)
+                content = butler_handoff.shown(owner, prompt, items)
+                sent = butler_handoff.handoff_prompt(butler_handoff.FORK, label=new_label, title=title, task=prompt, owner=owner,
+                                                   items=items, source=label)
+                append_history(target.history_path, "user", content, {"message_id": mid})
+                target_app.submission.enqueue_chat_job(target, content, chat, mid, prompt_content=sent, title=title)
+            data = {"topic_id": fork["topic_id"], "label": new_label, "root_message_id": fork["root_id"],
+                    "source_topic_id": ctx.topic_id, "source_job_id": source["job_id"]}
+            answer = done(path, record, reply(True, f"已从 {label} 的任务 #{source['job_id']} 分叉出 {new_label}「{title}」，"
+                                              "第一轮已提交。", **data))
+            fork_intent.commit()
+            return answer
+    except BaseException as exc:
+        if not fork_intent.settled:
+            if fork_intent.io_started:
+                fork_intent.mark_uncertain(reason=type(exc).__name__)
+            else:
+                fork_intent.abort()
+        raise
 
 
 TOOLS = {"topic_start": topic_start, "topic_send": topic_send, "topic_fork": topic_fork}

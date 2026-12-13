@@ -96,101 +96,119 @@ class ScheduledTopics:
             rules_state[rule_id] = entry
             return {**state, "rules": rules_state}
 
-        records.update_state(ctx.state_dir, reserve_slot)
-        if claim["uncertain"]:
-            stamp = datetime.datetime.fromtimestamp(claim["slot"], records.ZONE).strftime("%Y-%m-%d %H:%M")
-            self.runtime.log(f"scheduled topic rule={rule_id} slot={stamp} left uncertain; skipped without replay")
+        from covey.core import run_dir
+        slot_hint = records.due(rule["weekdays"], rule["minute"], now, None, catch_up=rule["catch_up"])
+        if slot_hint is None:
             return
-        slot, req_id = claim["slot"], claim["request_id"]
-        if slot is None or not req_id:
-            return
-
-        # Outside any lock (rule 1): resolve project, create topic card & enqueue first turn.
-        project_id = rule.get("project_id") or ""
-        project_name = ""
-        if project_id:
-            if not projects.enabled():
-                self._settle(ctx.state_dir, rule_id, slot, status="failed",
-                             error="COVEY_PROJECTS 未开启，无法归入目标专项")
-                self.runtime.log(f"scheduled topic rule={rule_id} failed: COVEY_PROJECTS disabled")
+        with run_dir.inflight_intent(
+            ctx.state_dir, kind="scheduled_topic", key=f"{rule_id}-{int(slot_hint)}",
+            detail=f"scheduled topic {rule_id}",
+            shutdown=getattr(self.runtime, "shutdown", None),
+        ) as sched_intent:
+            if sched_intent is None:
+                return  # Restart gate active: leave slot unclaimed for the next Bridge.
+            records.update_state(ctx.state_dir, reserve_slot)
+            if claim["uncertain"]:
+                stamp = datetime.datetime.fromtimestamp(claim["slot"], records.ZONE).strftime("%Y-%m-%d %H:%M")
+                self.runtime.log(f"scheduled topic rule={rule_id} slot={stamp} left uncertain; skipped without replay")
                 return
-            try:
-                proj = projects.read_record(ctx.state_dir, project_id)
-            except (KeyError, ValueError, OSError):
-                proj = {}
-            if not proj or proj.get("id") != project_id:
-                self._settle(ctx.state_dir, rule_id, slot, status="failed",
-                             error=f"找不到目标专项 {project_id}")
-                self.runtime.log(f"scheduled topic rule={rule_id} failed: project {project_id} not found")
+            slot, req_id = claim["slot"], claim["request_id"]
+            if slot is None or not req_id:
                 return
-            if proj.get("state") not in (projects.ACTIVE, projects.PAUSED):
-                self._settle(ctx.state_dir, rule_id, slot, status="failed",
-                             error=f"目标专项 {project_id} 状态为 {proj.get('state')}，未自动开启")
-                self.runtime.log(f"scheduled topic rule={rule_id} skipped: project {project_id} state={proj.get('state')}")
-                return
-            project_name = str(proj.get("name") or "")
 
-        title = records.render_template(rule["title"], slot)
-        prompt = records.render_template(rule["prompt"], slot)
-        args = {
-            "title": title,
-            "prompt": prompt,
-            "why": rule.get("why") or "按星期定时自动开启新会话",
-            "user_requested": True,
-            "run_mode": rule.get("run_mode") or "direct",
-            "_scheduled": True,
-        }
-        if rule.get("workspace"):
-            args["workspace"] = rule["workspace"]
-        if rule.get("criteria"):
-            args["criteria"] = list(rule["criteria"])
-        for opt in ("harness", "model", "effort"):
-            if rule.get(opt):
-                args[opt] = rule[opt]
-        if rule.get("redaction") is not None:
-            args["redaction"] = rule["redaction"]
-        if project_id:
-            args["_project_id"] = project_id
-            args["_project_name"] = project_name
-
-        request = Request(id=req_id, tool="topic_start", args=args, job_key="", created_at=now)
-        try:
-            answer = butler_topics.topic_start(self.butler_env, request)
-        except Exception as exc:  # noqa: BLE001 - network/send uncertainty must never replay
-            self._settle(ctx.state_dir, rule_id, slot, status="uncertain", request_id=req_id,
-                         error=f"{type(exc).__name__}: {exc}")
-            self.runtime.log(f"scheduled topic rule={rule_id} uncertain: {type(exc).__name__}")
-            return
-
-        data = answer.get("data") if isinstance(answer, dict) and isinstance(answer.get("data"), dict) else {}
-        topic_id = str(data.get("topic_id") or "")
-        label = str(data.get("label") or "")
-        if isinstance(answer, dict) and answer.get("ok") and topic_id:
+            # Outside any lock (rule 1): resolve project, create topic card & enqueue first turn.
+            project_id = rule.get("project_id") or ""
+            project_name = ""
             if project_id:
+                if not projects.enabled():
+                    self._settle(ctx.state_dir, rule_id, slot, status="failed",
+                                 error="COVEY_PROJECTS 未开启，无法归入目标专项")
+                    self.runtime.log(f"scheduled topic rule={rule_id} failed: COVEY_PROJECTS disabled")
+                    return
                 try:
-                    projects.add_member(ctx.state_dir, project_id, topic_id)
-                except (KeyError, ValueError, OSError) as exc:
-                    self.runtime.log(f"scheduled topic rule={rule_id} add_member failed: {type(exc).__name__}")
-                project_loop.reset_wakes(ctx.state_dir, project_id)
-            self._settle(ctx.state_dir, rule_id, slot, status="done", topic_id=topic_id, label=label)
-            stamp = datetime.datetime.fromtimestamp(slot, records.ZONE).strftime("%Y-%m-%d %H:%M")
-            self.runtime.log(f"scheduled topic opened rule={rule_id} slot={stamp} topic={label or topic_id[:8]}"
-                             + (f" project={project_id[:8]}" if project_id else ""))
-            return
+                    proj = projects.read_record(ctx.state_dir, project_id)
+                except (KeyError, ValueError, OSError):
+                    proj = {}
+                if not proj or proj.get("id") != project_id:
+                    self._settle(ctx.state_dir, rule_id, slot, status="failed",
+                                 error=f"找不到目标专项 {project_id}")
+                    self.runtime.log(f"scheduled topic rule={rule_id} failed: project {project_id} not found")
+                    return
+                if proj.get("state") not in (projects.ACTIVE, projects.PAUSED):
+                    self._settle(ctx.state_dir, rule_id, slot, status="failed",
+                                 error=f"目标专项 {project_id} 状态为 {proj.get('state')}，未自动开启")
+                    self.runtime.log(f"scheduled topic rule={rule_id} skipped: project {project_id} state={proj.get('state')}")
+                    return
+                project_name = str(proj.get("name") or "")
 
-        err_text = str((answer or {}).get("text") or "开话题失败")[:200]
-        if not topic_id and err_text == butler_topics.NO_CHAT:
-            # Transient: private chat not known yet; clear pending without advancing last_slot.
-            self._clear_pending(ctx.state_dir, rule_id, slot)
-            return
-        if topic_id:
-            # Topic was opened but first turn or follow-up failed: uncertain, do not auto-replay.
-            self._settle(ctx.state_dir, rule_id, slot, status="uncertain", request_id=req_id,
-                         topic_id=topic_id, label=label, error=err_text)
-            self.runtime.log(f"scheduled topic rule={rule_id} partial/uncertain topic={label or topic_id[:8]}: {err_text}")
-            return
-        self._settle(ctx.state_dir, rule_id, slot, status="failed", error=err_text)
-        self.runtime.log(f"scheduled topic rule={rule_id} failed: {err_text}")
+            title = records.render_template(rule["title"], slot)
+            prompt = records.render_template(rule["prompt"], slot)
+            args = {
+                "title": title,
+                "prompt": prompt,
+                "why": rule.get("why") or "按星期定时自动开启新会话",
+                "user_requested": True,
+                "run_mode": rule.get("run_mode") or "direct",
+                "_scheduled": True,
+            }
+            if rule.get("workspace"):
+                args["workspace"] = rule["workspace"]
+            if rule.get("criteria"):
+                args["criteria"] = list(rule["criteria"])
+            for opt in ("harness", "model", "effort"):
+                if rule.get(opt):
+                    args[opt] = rule[opt]
+            if rule.get("redaction") is not None:
+                args["redaction"] = rule["redaction"]
+            if project_id:
+                args["_project_id"] = project_id
+                args["_project_name"] = project_name
+
+            request = Request(id=req_id, tool="topic_start", args=args, job_key="", created_at=now)
+            try:
+                answer = butler_topics.topic_start(self.butler_env, request)
+            except run_dir.RestartGateBlockedError:
+                if not sched_intent.io_started:
+                    self._clear_pending(ctx.state_dir, rule_id, slot)
+                    return
+                self._settle(ctx.state_dir, rule_id, slot, status="uncertain", request_id=req_id,
+                             error="RestartGateBlockedError")
+                return
+            except Exception as exc:  # noqa: BLE001 - network/send uncertainty must never replay
+                self._settle(ctx.state_dir, rule_id, slot, status="uncertain", request_id=req_id,
+                             error=f"{type(exc).__name__}: {exc}")
+                self.runtime.log(f"scheduled topic rule={rule_id} uncertain: {type(exc).__name__}")
+                return
+
+            data = answer.get("data") if isinstance(answer, dict) and isinstance(answer.get("data"), dict) else {}
+            topic_id = str(data.get("topic_id") or "")
+            label = str(data.get("label") or "")
+            if isinstance(answer, dict) and answer.get("ok") and topic_id:
+                if project_id:
+                    try:
+                        projects.add_member(ctx.state_dir, project_id, topic_id)
+                    except (KeyError, ValueError, OSError) as exc:
+                        self.runtime.log(f"scheduled topic rule={rule_id} add_member failed: {type(exc).__name__}")
+                    project_loop.reset_wakes(ctx.state_dir, project_id)
+                self._settle(ctx.state_dir, rule_id, slot, status="done", topic_id=topic_id, label=label)
+                stamp = datetime.datetime.fromtimestamp(slot, records.ZONE).strftime("%Y-%m-%d %H:%M")
+                self.runtime.log(f"scheduled topic opened rule={rule_id} slot={stamp} topic={label or topic_id[:8]}"
+                                 + (f" project={project_id[:8]}" if project_id else ""))
+                return
+
+            err_text = str((answer or {}).get("text") or "开话题失败")[:200]
+            if not topic_id and (err_text == butler_topics.NO_CHAT or ("自动重启恢复" in err_text and not sched_intent.io_started)):
+                # Transient: private chat not known yet or deferred before I/O; clear pending without advancing last_slot.
+                self._clear_pending(ctx.state_dir, rule_id, slot)
+                return
+            if topic_id:
+                # Topic was opened but first turn or follow-up failed: uncertain, do not auto-replay.
+                self._settle(ctx.state_dir, rule_id, slot, status="uncertain", request_id=req_id,
+                             topic_id=topic_id, label=label, error=err_text)
+                self.runtime.log(f"scheduled topic rule={rule_id} partial/uncertain topic={label or topic_id[:8]}: {err_text}")
+                return
+            self._settle(ctx.state_dir, rule_id, slot, status="failed", error=err_text)
+            self.runtime.log(f"scheduled topic rule={rule_id} failed: {err_text}")
 
     def _clear_pending(self, state_dir, rule_id: str, slot: float) -> None:
         def edit(state):

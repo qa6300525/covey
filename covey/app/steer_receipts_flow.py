@@ -85,6 +85,7 @@ class SteerReceiptFlow:
                 # reports reads, and this one was never read.
                 record = update_delivery(path, target_ended=True, ended_at=time.time(),
                                          error=f"任务 #{record.get('job_id')} 在模型读到这条补充之前就结束了") or record
+            requeue_intent = None
             if kind == REQUEUE_KIND:
                 if token in self.requeuing:
                     raise ValueError(REQUEUE_IN_FLIGHT)
@@ -94,12 +95,26 @@ class SteerReceiptFlow:
                 # the two refusals above (a "queued" one always has requeued_job_id, which offers refuses).
                 if REQUEUE not in offers({**record, "requeue_state": ""}):
                     raise ValueError("这条补充不能重新排队，或已经排过队")
+                # Acquire a Manager-visible intent BEFORE persisting requeue_state="submitting" so Manager
+                # cannot stop Bridge across the after_ack boundary or strand the receipt in uncertain.
+                from covey.core import run_dir
+                try:
+                    requeue_intent = run_dir.begin_inflight_intent(
+                        ctx.state_dir, kind="steer_requeue", key=token,
+                        detail=f"steer requeue {token[:12]}",
+                        shutdown=getattr(self.runtime, "shutdown", None),
+                    )
+                except run_dir.UncertainIntentError:
+                    raise ValueError(REQUEUE_UNCONFIRMED) from None
+                if requeue_intent is None:
+                    raise run_dir.RestartGateBlockedValueError("服务正在自动重启恢复，请几秒后再试")
                 # The intent is saved under the lock; queuing sends cards and notices, so it runs outside (rule 1).
                 record = update_delivery(path, requeue_state="submitting", requeue_at=time.time()) or record
                 self.requeuing.add(token)
         if kind == REQUEUE_KIND:
             # The new task's card and the receipt took 2.9 s in the click: after the acknowledgement.
-            after_ack(lambda: self._requeue_and_show(ctx, chat, path, record, mid))
+            carried = requeue_intent.handoff() if requeue_intent is not None else None
+            after_ack(lambda: self._requeue_and_show(ctx, chat, path, record, mid, intent=carried))
             return
         if kind == INTERRUPT_KIND:
             self._interrupt_click(ctx, chat, path, record, mid)
@@ -125,9 +140,20 @@ class SteerReceiptFlow:
         # Stopping waits for the command to exit (seconds): after the acknowledgement.
         after_ack(interrupt)
 
-    def _requeue_and_show(self, ctx, chat, path, record, mid):
+    def _requeue_and_show(self, ctx, chat, path, record, mid, *, intent=None):
+        from covey.core import run_dir
         try:
-            record = self._requeue(ctx, chat, path, record)
+            with run_dir.track_intent(intent):
+                record = self._requeue(ctx, chat, path, record)
+            if intent is not None:
+                intent.commit()
+        except BaseException as exc:
+            if intent is not None and not intent.settled:
+                if intent.io_started:
+                    intent.mark_uncertain(reason=type(exc).__name__)
+                else:
+                    intent.abort()
+            raise
         finally:
             self.requeuing.discard(record["token"])
         self._show_receipt(ctx, chat, record, mid)

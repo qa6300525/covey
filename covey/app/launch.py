@@ -232,16 +232,17 @@ def remember_launch_card(ctx, card, card_id, message_id, *, sequence=0):
 
 def publish_launch_cards(topics, voice, ctx, chat_id, message_id, *, new_topic=False):
     from covey.core import run_dir
-    card = build_launch_card(topics, ctx, new_topic=new_topic)
-    token = card_token(card)
-    path = ctx.state_dir / 'launch-forms' / (token + '.json')
     shutdown = getattr(getattr(topics, 'runtime', None), 'shutdown', None)
+    intent_key = str(message_id or ctx.topic_id)
     with run_dir.inflight_intent(
-        ctx.state_dir, kind='launch_card', key=token, detail=f'launch card {token[:12]}',
+        ctx.state_dir, kind='launch_card', key=intent_key, detail=f'launch card {intent_key[:12]}',
         shutdown=shutdown,
     ) as intent:
         if intent is None:
-            raise RuntimeError('服务正在自动重启恢复，请几秒后重试')
+            raise run_dir.RestartGateBlockedError('服务正在自动重启恢复，请几秒后重试')
+        card = build_launch_card(topics, ctx, new_topic=new_topic)
+        token = card_token(card)
+        path = ctx.state_dir / 'launch-forms' / (token + '.json')
 
         def send():
             intent.mark_io_started()

@@ -350,7 +350,7 @@ class Submission:
                 shutdown=getattr(self.runtime, "shutdown", None),
             )
             if intent is None:
-                raise RuntimeError("服务正在自动重启恢复，请几秒后重试")
+                raise run_dir.RestartGateBlockedError("服务正在自动重启恢复，请几秒后重试")
             # A held one may wait longer than a prestarted runner waits for its handoff.
             if not ahead and not capacity_full and not held:
                 # It runs next: its task runner starts while its card and record are written (S35).
@@ -390,7 +390,7 @@ class Submission:
             # Not its history_snapshot: a restart rebuilds a queued job from queued/<key>.json (S41).
             with run_dir.enter_unprotected(ctx.state_dir, shutdown=getattr(self.runtime, "shutdown", None)) as allowed:
                 if not allowed:
-                    raise RuntimeError("服务正在自动重启恢复，请几秒后重试")
+                    raise run_dir.RestartGateBlockedError("服务正在自动重启恢复，请几秒后重试")
                 self.record_job_state(ctx, job, "queued", status, **pending_fields)
                 recorded = True
                 timing.mark("recorded")
@@ -515,7 +515,7 @@ class Submission:
         job.binding_revision = int(r.get('binding_revision') or ctx.options.get('binding_revision', 1))
         return job
 
-    def start_workspace(self, ctx, chat_id, name, directory=None, *, on_bound=None, release=True):
+    def start_workspace(self, ctx, chat_id, name, directory=None, *, on_bound=None, release=True, intent=None):
         """Bind the topic and release its waiting messages; `directory` overrides the
         workspace's own path (a topic worktree). `on_bound()` runs once the binding is saved
         (the launch card's receipt). The messages' task cards (seconds each) follow once the click
@@ -540,7 +540,24 @@ class Submission:
             if on_bound is not None:
                 on_bound()  # Outside LOCK: it may talk to Feishu.
         if release:
-            after_ack(functools.partial(self.release_waiting, ctx, chat_id))
+            carried = intent.handoff() if intent is not None else None
+            if carried is not None:
+                def _release_with_intent():
+                    from covey.core import run_dir
+                    try:
+                        with run_dir.track_intent(carried):
+                            self.release_waiting(ctx, chat_id)
+                        carried.commit()
+                    except BaseException as exc:
+                        if not carried.settled:
+                            if carried.io_started:
+                                carried.mark_uncertain(reason=type(exc).__name__)
+                            else:
+                                carried.abort()
+                        raise
+                after_ack(_release_with_intent)
+            else:
+                after_ack(functools.partial(self.release_waiting, ctx, chat_id))
         return ""
 
     def selection_card(self, ctx, chat_id, message_id, *, new_topic=False):

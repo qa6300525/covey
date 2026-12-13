@@ -394,30 +394,50 @@ class Revisits:
 
     def fire(self, state, record, now) -> None:
         """The revisit turn queued: marked FIRED with its message id first, then queued outside the lock."""
+        from covey.core import run_dir
         set_at, mine = record.get("set_at"), []
 
-        def mark(data):
-            if data.get("set_at") != set_at or data.get("state") != records.PENDING:
-                return data or None  # Replaced or cancelled meanwhile.
-            if int(data.get("tries") or 0) >= MAX_TRIES:
-                mine.append(None)
-                return None  # Its topic cannot take a turn (its Harness is gone): the watch ends.
-            data = {**data, "state": records.FIRED, "fired_at": now, "tries": int(data.get("tries") or 0) + 1}
-            data["message"] = records.message_id(data)
-            mine.append(data)
-            return data
-        records.change(state, record["topic_id"], mark)
-        if mine == [None]:
-            self.runtime.log(f"revisit dropped topic={record['topic_id'][-8:]}: not queued {MAX_TRIES} times")
-        if not mine or mine == [None]:
-            return
-        marked = mine[0]
-        if self.enqueue(state, marked):
-            self.runtime.log(f"revisit queued topic={marked['topic_id'][-8:]} message={marked['message']}")
-            return
-        self.runtime.log(f"revisit not queued topic={marked['topic_id'][-8:]} message={marked['message']}")
-        records.change(state, marked["topic_id"], lambda data: {**data, "state": records.PENDING, "due_at": now + RETRY}
-                       if data.get("message") == marked["message"] else data or None)
+        with run_dir.inflight_intent(
+            state, kind="revisit", key=f"{record['topic_id']}-{set_at}",
+            detail=f"revisit {str(record['topic_id'])[-8:]}",
+            shutdown=getattr(self.runtime, "shutdown", None),
+        ) as intent:
+            if intent is None:
+                return  # Restart gate active: keep revisit PENDING for the next Bridge.
+
+            def mark(data):
+                if data.get("set_at") != set_at or data.get("state") != records.PENDING:
+                    return data or None  # Replaced or cancelled meanwhile.
+                if int(data.get("tries") or 0) >= MAX_TRIES:
+                    mine.append(None)
+                    return None  # Its topic cannot take a turn (its Harness is gone): the watch ends.
+                data = {**data, "state": records.FIRED, "fired_at": now, "tries": int(data.get("tries") or 0) + 1}
+                data["message"] = records.message_id(data)
+                mine.append(data)
+                return data
+            records.change(state, record["topic_id"], mark)
+            if mine == [None]:
+                self.runtime.log(f"revisit dropped topic={record['topic_id'][-8:]}: not queued {MAX_TRIES} times")
+            if not mine or mine == [None]:
+                return
+            marked = mine[0]
+            try:
+                queued = self.enqueue(state, marked)
+            except run_dir.RestartGateBlockedError:
+                if not intent.io_started:
+                    records.change(
+                        state, marked["topic_id"],
+                        lambda data: {**data, "state": records.PENDING,
+                                      "tries": max(0, int(data.get("tries") or 1) - 1), "due_at": now}
+                        if data.get("message") == marked["message"] else data or None,
+                    )
+                return
+            if queued:
+                self.runtime.log(f"revisit queued topic={marked['topic_id'][-8:]} message={marked['message']}")
+                return
+            self.runtime.log(f"revisit not queued topic={marked['topic_id'][-8:]} message={marked['message']}")
+            records.change(state, marked["topic_id"], lambda data: {**data, "state": records.PENDING, "due_at": now + RETRY}
+                           if data.get("message") == marked["message"] else data or None)
 
     def enqueue(self, state, record) -> bool:
         """The revisit turn queued as a message of its topic (an alias makes the message the topic's)."""
