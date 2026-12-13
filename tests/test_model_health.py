@@ -519,6 +519,29 @@ class PreDispatchAndInTurnFailoverTest(UnifiedCase):
         self.assertEqual(res.outcome.error_code, "authentication_error")
         self.assertEqual(calls, ["gemini-4-neon"])
 
+    def test_authentication_cooldown_thaws_when_sibling_recovers_but_quota_does_not(self):
+        state = self.ctx.state_dir
+        now = 1_700_000_000.0
+        # authentication_error on neon cools both neon and sibling carbon.
+        model_health.observe(state, "agy", "gemini-4-neon", status="failed", error="authentication_error", now=now)
+        self.assertTrue(model_health.is_cooling_down(state, "agy", "gemini-4-neon", now=now + 5)[0])
+        self.assertTrue(model_health.is_cooling_down(state, "agy", "gemini-4-carbon", now=now + 5)[0])
+        # After re-login, sibling carbon responds -> neon's backend-wide auth cooldown immediately thaws.
+        model_health.observe(state, "agy", "gemini-4-carbon", status="responded", now=now + 10)
+        neon_state = model_health.model_state(state, "agy", "gemini-4-neon", now=now + 15)
+        self.assertEqual(neon_state["health_state"], "half_open")
+        self.assertEqual(neon_state["cooldown_remaining"], 0)
+        self.assertFalse(model_health.is_cooling_down(state, "agy", "gemini-4-neon", now=now + 15)[0])
+
+        # Guardrail: quota_exhausted is NOT a backend-wide error and must never be thawed by a sibling recovery.
+        model_health.observe(state, "agy", "gemini-4-neon", status="failed", error="quota_exhausted", now=now + 20)
+        self.assertTrue(model_health.is_cooling_down(state, "agy", "gemini-4-neon", now=now + 25)[0])
+        model_health.observe(state, "agy", "gemini-4-carbon", status="responded", now=now + 30)
+        still_cooled = model_health.model_state(state, "agy", "gemini-4-neon", now=now + 35)
+        self.assertEqual(still_cooled["health_state"], "cooldown")
+        self.assertGreater(still_cooled["cooldown_remaining"], 0)
+        self.assertEqual(still_cooled["error"], "quota_exhausted")
+
 
 if __name__ == "__main__":
     unittest.main()
