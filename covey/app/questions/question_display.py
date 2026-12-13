@@ -63,7 +63,7 @@ def owner_view(ctx, record):
     if not butler.is_butler_topic(record.get("topic_id"), record.get("chat_id")):
         url = web_sync.page_url()
         if url:
-            extra[WEB_URL] = url
+            extra[WEB_URL] = web_sync.page_link(url)
     return {**view, **extra} if extra else view
 
 

@@ -261,7 +261,7 @@ class StreamingModeTest(unittest.TestCase):
 
 
 class WebButtonTest(unittest.TestCase):
-    """打开网页 on the task card: the web page's page of the topic, only with the page set."""
+    """打开 Covey on the task card: the web page's page of the topic, only with the page set."""
 
     def job(self, **fields):
         return SimpleNamespace(job_id=3, message_id="m", chat_id="c", topic_id="e" * 32, user_text="x", title="", harness_id="claude",
@@ -278,7 +278,7 @@ class WebButtonTest(unittest.TestCase):
         job = self.job()
         row = build_stop_action_row(job, include_steer=True, switch=True, web="https://covey.example/topics/x")[0]
         buttons = [column["elements"][0] for column in row["columns"]]
-        self.assertEqual([b["text"]["content"] for b in buttons], ["补充", "换配置", "停止", "打开网页"])
+        self.assertEqual([b["text"]["content"] for b in buttons], ["补充", "换配置", "停止", "打开 Covey"])
         self.assertEqual([b["type"] for b in buttons], ["primary", "default", "danger", "text"])  # At most 3 bordered.
         self.assertEqual(buttons[3]["element_id"], WEB_BUTTON_ID)
         self.assertEqual(buttons[3]["behaviors"], [{"type": "open_url", "default_url": "https://covey.example/topics/x"}])
@@ -294,8 +294,8 @@ class WebButtonTest(unittest.TestCase):
             card = build_stream_card("在做", "x", stream_card(), job=self.job(), include_stop_action=True)
         with mock.patch("covey.core.web_sync.page_url", return_value=""):
             bare = build_stream_card("在做", "x", stream_card(), job=self.job(), include_stop_action=True)
-        self.assertIn("打开网页", texts(card))
-        self.assertNotIn("打开网页", texts(bare))
+        self.assertIn("打开 Covey", texts(card))
+        self.assertNotIn("打开 Covey", texts(bare))
         self.assertLessEqual(card_limits.element_count(card) - card_limits.element_count(bare), 6)
         self.assertLess(card_limits.element_count(card), card_limits.TARGET_NODES)
 

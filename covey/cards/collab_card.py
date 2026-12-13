@@ -118,7 +118,7 @@ def collab_card(view, names=None) -> dict:
         elements.append(note("答复已交给汇总方，它做完了。"))
     elif failed_replies:
         reason = str(failed_replies[-1].get("reason") or "汇总方的续接没能排上")
-        elements.append(note(f"⚠️ 汇总方的续接没有排上：{literal(cut(reason, REASON_CHARS))}；以上咨询答复已保留。"))
+        elements.append(note(f"汇总方的续接没有排上：{literal(cut(reason, REASON_CHARS))}；以上咨询答复已保留。"))
     if stoppable(view):
         elements.append(button_row([{"tag": "button", "type": "danger", "size": "medium", "text": plain(STOP_LABEL),
                                      "behaviors": callback({"kind": KIND, "collab": str(view.get("id") or "")})}]))

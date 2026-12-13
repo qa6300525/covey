@@ -24,7 +24,7 @@ def settings_url(page) -> str:
     url = web_sync.page_url()
     if not url or "?" in url or "#" in url:
         return url
-    return url.rstrip("/") + SETTINGS_PAGES[page]
+    return web_sync.page_link(url, SETTINGS_PAGES[page].lstrip("/"))
 
 
 def center_url(code="", scope="") -> str:
@@ -36,9 +36,9 @@ def center_url(code="", scope="") -> str:
     if not url or "?" in url or "#" in url:
         return url
     if scope.startswith("p:") and scope[2:] and not code:
-        return url.rstrip("/") + PROJECT_MEMORY.format(quote(scope[2:], safe=""))
+        return web_sync.page_link(url, PROJECT_MEMORY.format(quote(scope[2:], safe="")).lstrip("/"))
     query = f"?code={quote(code)}" if code else f"?scope={quote(scope)}" if scope else ""
-    return url.rstrip("/") + MEMORY_PATH + query
+    return web_sync.page_link(url, MEMORY_PATH.lstrip("/") + query)
 
 
 def workspace_url(at="", **query) -> str:
@@ -49,7 +49,7 @@ def workspace_url(at="", **query) -> str:
     if not url or "?" in url or "#" in url:
         return url
     found = {**({"at": at} if at else {}), **{k: v for k, v in query.items() if v}}
-    return url.rstrip("/") + WORKSPACE_PATH + (f"?{urlencode(found)}" if found else "")
+    return web_sync.page_link(url, WORKSPACE_PATH.lstrip("/") + (f"?{urlencode(found)}" if found else ""))
 
 
 def browser_url(topic) -> str:
@@ -58,7 +58,7 @@ def browser_url(topic) -> str:
     url = web_sync.page_url()
     if not url or not topic or "?" in url or "#" in url:
         return url if topic else ""
-    return url.rstrip("/") + TOPIC_PATH.format(quote(str(topic), safe="")) + f"?tab={BROWSER_TAB}"
+    return web_sync.page_link(url, TOPIC_PATH.format(quote(str(topic), safe="")).lstrip("/") + f"?tab={BROWSER_TAB}")
 
 
 def conversation_url(topic, project="") -> str:
@@ -70,7 +70,7 @@ def conversation_url(topic, project="") -> str:
     if not url or not topic or "?" in url or "#" in url:
         return ""
     path = PROJECT_PATH.format(quote(str(project), safe="")) if project else TOPIC_PATH.format(quote(str(topic), safe=""))
-    return url.rstrip("/") + path
+    return web_sync.page_link(url, path.lstrip("/"))
 
 
 def url_button(label, url):

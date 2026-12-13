@@ -360,7 +360,7 @@ class TickTests(Records, unittest.TestCase):
         self.assertEqual([value for value in buttons(card) if "proposal" in value], [])
 
     def test_the_web_page_s_link_is_on_its_last_line_only_once_its_address_is_set(self):
-        """B9 (T657): 打开网页 with COVEY_WEB=1 and the config's ``page_url``; without, the card is as it was."""
+        """B9 (T657): 打开 Covey with COVEY_WEB=1 and the config's ``page_url``; without, the card is as it was."""
         import tempfile
         from pathlib import Path
         from covey.core import web_sync
@@ -373,12 +373,14 @@ class TickTests(Records, unittest.TestCase):
         with mock.patch.dict(os.environ, {web_sync.CONFIG_ENV: str(config)}):
             self.feature.tick(self.ctx, self.times, now=self.slot + 5)
             board = self.feature.board_view(self.ctx, CHAT, self.now)
-        self.assertIn('"default_url": "https://example.invalid/app/x"', json.dumps(self.messenger.sends[0]["card"]))
+        self.assertIn('"default_url": "https://example.invalid/app/x/"', json.dumps(self.messenger.sends[0]["card"]))
         self.assertEqual(board["web"], "https://example.invalid/app/x")
-        self.assertIn("打开网页", json.dumps(board_card(board), ensure_ascii=False))
+        drawn_board = json.dumps(board_card(board), ensure_ascii=False)
+        self.assertIn("打开 Covey", drawn_board)
+        self.assertIn('"default_url": "https://example.invalid/app/x/"', drawn_board)
         plain = self.feature.board_view(self.ctx, CHAT, self.now)
         self.assertNotIn("web", plain)
-        self.assertNotIn("打开网页", json.dumps(board_card(plain), ensure_ascii=False))
+        self.assertNotIn("打开 Covey", json.dumps(board_card(plain), ensure_ascii=False))
 
     def test_a_send_that_fails_is_tried_again_with_the_same_key_then_given_up(self):
         self.topic("run", 403)

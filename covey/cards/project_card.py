@@ -31,7 +31,7 @@ lead's speaker row, as the lead's answers have (cards/ui.py speaker_row, docs/ui
   MOVED_CARDS's line);
 - ``pj_io``: the grey 输入/输出 box (cards/answer_card.py ``box``);
 - ``pj_btns``: at most three bordered buttons: 补充 (``pj_steer``), 换配置 (``pj_switch``: the lead's Harness, model and budget, app/launch/harness_switch.py's card
-  with the project named, ``SWITCH_LEAD``), 停止专项 (``pj_stop``, while the project is at work); ``pj_btns_more`` under it: 不要专项 (``pj_down``) as a text
+  with the project named, ``SWITCH_LEAD``), 停止专项 (``pj_stop``, while the project is at work); 打开 Covey (``pj_web``, when ``page_url`` is set) has its own row (``pj_open``) above ``pj_btns_more``: 不要专项 (``pj_down``) as a text
   button (and 换配置 with it when 停这一轮 makes four). A 资料库 row's 删除 asks first (``library_confirm``: 确认删除 / 取消 in the row's place).
 
 Two cards of the project's own more, with COVEY_PROJECT_ASK=1 (``ask_card``, ``asked_card``): the one a guard's pause sends the owner,
@@ -44,7 +44,6 @@ Two more cards of one line: ``settled_card`` (the project is done: ``pj_line``, 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from urllib.parse import quote
 
 from covey.cards import answer_card, ui
 from covey.cards.answer_card import literal_text
@@ -367,8 +366,8 @@ def buttons(project) -> list:
     budget: 换配置's own kind, the project named, SWITCH_LEAD) until the project is done, 停这一轮 while the lead runs a turn,
     停止专项 while it is at work, 不要专项 until it is done: the lead's topic id and the project's id are what a click
     carries (the click routes to the lead's topic, which the card's message belongs to). At most MAIN_BUTTONS bordered
-    buttons in the first row (``pj_btns``); 不要专项, which ends the project, is a text button on a row of its own under it
-    (``pj_btns_more``), where 打开网页 and 换配置 (when the lead's turn running makes four) join it."""
+    buttons in the first row (``pj_btns``); 打开 Covey (``pj_web``) sits on its own row (``pj_open``) above 不要专项
+    (``pj_btns_more``), where 换配置 (when the lead's turn running makes four) joins 不要专项."""
     web = web_link(project.project_id)
     if project.status == DONE:
         return [button_row([web], "pj_btns_more")] if web else []
@@ -385,21 +384,23 @@ def buttons(project) -> list:
     if len(row) > MAIN_BUTTONS:
         row.remove(switch)
         quiet.insert(0, switch)
+    rows = [button_row(row, "pj_btns")]
     if web:
-        quiet.insert(0, web)
-    return [button_row(row, "pj_btns"), button_row([{**one, "type": "text"} for one in quiet], "pj_btns_more")]
+        rows.append(button_row([web], "pj_open"))
+    rows.append(button_row([{**one, "type": "text"} for one in quiet], "pj_btns_more"))
+    return rows
 
 
 WEB_PATH = "/projects/{}"  # The web page's 专项页 (docs/web.md 专项页): its key is the project's id, as cards/web_links.py uses it.
 
 
 def web_link(project_id) -> dict | None:
-    """「打开网页」 to the project's page on the web page (``page_url`` + WEB_PATH), a text button on the card's second row;
+    """「打开 Covey」 to the project's page on the web page (``page_url`` + WEB_PATH), a text button on its own row;
     None without the page (or a ``page_url`` with a query or fragment, as web_links.center_url leaves those)."""
-    url = web_sync.page_url()
-    if not url or "?" in url or "#" in url or not project_id:
+    url = web_sync.project_url(project_id)
+    if not url:
         return None
-    return {**ui.link_button("打开网页", url.rstrip("/") + WEB_PATH.format(quote(str(project_id), safe=""))), "element_id": "pj_web"}
+    return {**ui.link_button(ui.OPEN_COVEY, url), "element_id": "pj_web"}
 
 
 def summary(project) -> str:
@@ -415,7 +416,7 @@ def project_elements(project, rows, folds) -> list:
     elements.append(md(grey(literal_text(meta_line(project))), element_id="pj_meta", size="notation"))
     if not project.progress:
         elements.append(md(lead_line(project), element_id="pj_lead", size="normal_v2"))
-    # Conversation first: put 发消息 / 打开网页 and the reply hint ahead of member topics and secondary folds.
+    # Conversation first: put 发消息 / 打开 Covey and the reply hint ahead of member topics and secondary folds.
     elements += buttons(project)
     if project.status != DONE:
         elements.append(md(grey(TALK_HINT), element_id="pj_hint", size="notation"))

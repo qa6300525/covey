@@ -13,7 +13,7 @@ a record of its time) and the questions waiting over a day as one grey line of t
 ``done`` rows as the 看板's (label, title, line, meta, url, card, tone, stuck, seen), ``older`` (results not seen that
 ended before ``since``), ``stale`` rows {topic, label, title, url}, ``pending`` (proposals), ``projects`` (the projects a guard
 paused), ``knowledge``, ``dismissable``, ``cleared`` (the labels
-taken off from this card), ``web`` (the web page's address: 打开网页 on the last line). A view saved by an older release
+taken off from this card), ``web`` (the web page's address: 打开 Covey on the last line). A view saved by an older release
 (its link in its label, a ``state`` and ``took`` in place of a line and figures, no ``tone``) is drawn the same way
 (``shaped``). ``asked``: the bot menu's 看板 of an older release (随时查看 in the title). With 话题优先 on (core/topic_first.py)
 ``progress``: the projects at work, each {id, name, url, and 进度一行: state, lead, text, next, revisit, revisit_fired,
@@ -197,7 +197,7 @@ def _drawn(view, shown):
     if isinstance(view.get("tidy"), dict):  # A view saved when this card had 整理专项 (it is the 看板's alone now).
         elements += board_rows([str(name) for name in view["tidy"].get("projects") or ()])
     last = note(f"只列这个{view.get('where') or '私聊'}里的话题，管家不列")
-    elements.append(item(last, ui.link_button(board.WEB, view["web"])) if view.get("web") else last)
+    elements.append(item(last, ui.covey_home_button(view["web"])) if view.get("web") else last)
     title = title_of(view)
     tags = board.counts(found, None, sizes)
     head = panel_header(ICON, title, f"{view.get('where') or '私聊'}里在推进的事", tags)

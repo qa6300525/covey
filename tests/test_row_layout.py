@@ -95,8 +95,8 @@ class RecoveryRowTest(unittest.TestCase):
 
 
 class ProjectWebLinkTest(unittest.TestCase):
-    """The 专项卡's 打开网页: with the web page's address set, a text button on the second row to /projects/<id>; without it,
-    none (a deployment without the page draws the card as before)."""
+    """The 专项卡's 打开 Covey: with the web page's address set, a text button on its own row (pj_open) to /projects/<id>
+    above 不要专项; without it, none (a deployment without the page draws the card as before)."""
 
     def test_the_card_opens_its_project_page_only_once_the_address_is_set(self):
         import json as _json
@@ -109,15 +109,16 @@ class ProjectWebLinkTest(unittest.TestCase):
 
         project = mock.Mock(project_id="pj/1", lead_topic="t" * 32, status="running", lead_running=False)
         with mock.patch.dict(os.environ, {web_sync.CONFIG_ENV: ""}):
-            self.assertNotIn("打开网页", _json.dumps(project_card.buttons(project), ensure_ascii=False))
+            self.assertNotIn("打开 Covey", _json.dumps(project_card.buttons(project), ensure_ascii=False))
         folder = tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR") or None)
         self.addCleanup(folder.cleanup)
         config = Path(folder.name) / "web.json"
         config.write_text(_json.dumps({"page_url": "https://example.invalid/app/x"}))
         with mock.patch.dict(os.environ, {web_sync.CONFIG_ENV: str(config)}):
             rows = project_card.buttons(project)
-        more = [row for row in rows if row.get("element_id") == "pj_btns_more"][0]
-        link = more["columns"][0]["elements"][0]
-        self.assertEqual(link["text"]["content"], "打开网页")
+        self.assertEqual([row.get("element_id") for row in rows], ["pj_btns", "pj_open", "pj_btns_more"])
+        open_row = rows[1]
+        link = open_row["columns"][0]["elements"][0]
+        self.assertEqual(link["text"]["content"], "打开 Covey")
         self.assertEqual(link["type"], "text")
         self.assertEqual(link["behaviors"][0]["default_url"], "https://example.invalid/app/x/projects/pj%2F1")

@@ -10,8 +10,6 @@ from __future__ import annotations
 
 from typing import Any, Callable, NamedTuple, Protocol
 
-from urllib.parse import quote
-
 from covey.core.defaults import work_mode_tag
 from covey.core import look, web_sync
 from covey.core.jobs import job_stop_action_value
@@ -21,7 +19,7 @@ from covey.core.turn_words import bridge_title
 from covey.cards.elements import button_row, find_element, fold, grey, markdown_panel, md, topic_button
 from covey.cards.review import question_preview, queued_summary, running_summary
 from covey.cards.topic_actions import switch_button
-from covey.cards.ui import BODY_PADDING, BODY_SPACING, ROW_ID, banded, link_button, speaker_row, topic_badge
+from covey.cards.ui import BODY_PADDING, BODY_SPACING, OPEN_COVEY, ROW_ID, banded, link_button, speaker_row, topic_badge
 from covey.core.text import literal
 from covey.cards.card_cost import card_cost, truncate_card_content
 from covey.cards.task_figures import FIGURES_ELEMENT_ID, IO_BOX_ID, STATUS_BLOCK_ID, io_box
@@ -250,16 +248,13 @@ def steer_button(job: Any, label: str = STEER_LABEL) -> dict[str, Any]:
         "kind": "bridge_steer", "topic_id": getattr(job, "topic_id", ""), "job_id": job.job_id})
 
 
-WEB_LABEL, WEB_BUTTON_ID = "打开网页", "running_web"
+WEB_LABEL, WEB_BUTTON_ID = OPEN_COVEY, "running_web"
 
 
 def topic_page_url(topic_id: str) -> str:
     """The web page's page for topic ``topic_id`` (``/topics/<topic_id>``: the page's key of a topic is its full id, web/client
     cv/Board.tsx topicPath); '' without the web page (core/web_sync.py page_url) or without a topic."""
-    url = web_sync.page_url()
-    if not url or not topic_id or "?" in url or "#" in url:
-        return ""
-    return url.rstrip("/") + "/topics/" + quote(str(topic_id), safe="")
+    return web_sync.topic_url(topic_id)
 
 
 def build_stop_action_row(job: Any, include_steer: bool = False, *, essential: bool = False,
