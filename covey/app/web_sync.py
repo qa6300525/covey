@@ -39,6 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 import functools
 import itertools
 import json
+import random
 import threading
 import time
 import urllib.parse
@@ -79,6 +80,25 @@ INBOX_QUEUE_WAIT_MS = 400  # Shorter wait when a topic has queued_inputs waiting
 PACE_SECONDS = 60.0  # A quick look's and a touch's step times are logged once this often (Pace).
 PACED = ("push",)  # The loops whose step times are logged by loop(); a touch logs its own (from its wake, not its wait).
 PATCHES = ("seen", "dismiss", "topic_pin", "topic_archive")
+PUSH_RETRY_MIN_WAIT = 0.2  # Minimum jittered wait (s) before one fast retry of an idempotent POST /sync/upsert.
+PUSH_RETRY_MAX_WAIT = 0.6  # Maximum jittered wait (s) before one fast retry of an idempotent POST /sync/upsert.
+PUSH_TRANSIENT_STATUSES = frozenset({500, 502, 503, 504})
+PUSH_TRANSIENT_ERRORS = frozenset({
+    "TimeoutError",
+    "ConnectionResetError",
+    "ConnectionAbortedError",
+    "BrokenPipeError",
+    "ConnectionRefusedError",
+    "SSLEOFError",
+    "SSLZeroReturnError",
+    "SSLError",
+    "OSError",
+    "URLError",
+    "gaierror",
+})
+PUSH_TRANSIENT_LOG_LABELS = frozenset({"push", "pass", "touch"})
+USER_VISIBLE_FAILURES = 3  # Consecutive push-loop failures before emitting an explicit failed log line.
+TRANSIENT_LOG_SECONDS = 300.0  # Aggregation window (s) for transient push retry/failure summary logs.
 
 
 class Pace:
@@ -98,6 +118,93 @@ class Pace:
             self.since[label] = now
             at = lambda share: got[min(len(got) - 1, int(len(got) * share))] * 1000  # noqa: E731
             self.log(f"web sync {label} steps={len(got)} p50={at(0.5):.0f}ms p90={at(0.9):.0f}ms max={got[-1] * 1000:.0f}ms")
+
+
+def is_transient_push_error(exc: Exception) -> bool:
+    """Whether ``exc`` is a transient network/gateway WebError safe for one fast retry on idempotent POST /sync/upsert."""
+    if not isinstance(exc, WebError):
+        return False
+    if exc.status in PUSH_TRANSIENT_STATUSES:
+        return True
+    if exc.status != 0:
+        return False
+    return str(exc).strip() in PUSH_TRANSIENT_ERRORS
+
+
+class TransientLog:
+    """Aggregate transient idempotent-push retries and suppressed short loop failures into one periodic summary line."""
+
+    def __init__(self, log, every=TRANSIENT_LOG_SECONDS, clock=time.monotonic) -> None:
+        self.log, self.every, self.clock = log, every, clock
+        self.lock = threading.Lock()
+        self.since = None
+        self.retried_ok = 0
+        self.retried_failed = 0
+        self.suppressed = 0
+        self.retry_reasons = collections.Counter()
+        self.suppressed_reasons = collections.Counter()
+
+    @staticmethod
+    def reason_of(exc: Exception) -> str:
+        detail = str(exc).strip()[:40] if isinstance(exc, WebError) else ""
+        return detail or type(exc).__name__
+
+    def _record(self, field: str, reasons: collections.Counter, exc: Exception) -> None:
+        line = None
+        now = self.clock()
+        reason = self.reason_of(exc)
+        with self.lock:
+            if self.since is None:
+                self.since = now
+            setattr(self, field, getattr(self, field) + 1)
+            reasons[reason] += 1
+            if now - self.since >= self.every:
+                line = self._drain_locked(now)
+        if line:
+            self.log(line)
+
+    def note_retry_ok(self, exc: Exception) -> None:
+        self._record("retried_ok", self.retry_reasons, exc)
+
+    def note_retry_failed(self, exc: Exception) -> None:
+        self._record("retried_failed", self.retry_reasons, exc)
+
+    def note_suppressed(self, exc: Exception) -> None:
+        self._record("suppressed", self.suppressed_reasons, exc)
+
+    def flush(self, *, force: bool = False) -> bool:
+        line = None
+        with self.lock:
+            if self.since is None:
+                return False
+            now = self.clock()
+            if force or now - self.since >= self.every:
+                line = self._drain_locked(now)
+        if line:
+            self.log(line)
+            return True
+        return False
+
+    def _drain_locked(self, now: float) -> str | None:
+        total = self.retried_ok + self.retried_failed + self.suppressed
+        if not total:
+            self.since = None
+            return None
+        elapsed = max(1, int(round(now - (self.since if self.since is not None else now))))
+        counts = self.retry_reasons if (self.retried_ok or self.retried_failed) else self.suppressed_reasons
+        top = ", ".join(f"{name}={count}" for name, count in counts.most_common(6))
+        line = (
+            f"web sync push transient summary ({elapsed}s): "
+            f"retried_ok={self.retried_ok} retried_failed={self.retried_failed} "
+            f"suppressed={self.suppressed} ({top})"
+        )
+        self.since = None
+        self.retried_ok = 0
+        self.retried_failed = 0
+        self.suppressed = 0
+        self.retry_reasons.clear()
+        self.suppressed_reasons.clear()
+        return line
 
 
 class OpLanes:
@@ -179,14 +286,16 @@ class WebSync:
         self.op_lanes = OpLanes(runtime.log)
         self.inbox_waited = False
         self.pace = Pace(runtime.log)
+        self.transient_log = TransientLog(runtime.log)  # Aggregated summary for transient push retries & suppressed short failures.
         # The last completely consumed page. On restart scan from zero: the server only returns unacked rows,
         # including any earlier rows left behind if a fast operation from their page was prioritized before a crash.
         self._inbox_after = 0
         self._in_flight_ops: set[str] = set()
         self._in_flight_lock = threading.Lock()
         self._slow_inbox_pool: ThreadPoolExecutor | None = None  # Write slow-op pool (settings, tidy, tidy_decide, quota_config).
-        self._probe_inbox_pool: ThreadPoolExecutor | None = None  # Read-only probe pool (quota_refresh, semantic_search) with hard timeout.
+        self._probe_inbox_pool: ThreadPoolExecutor | None = None  # Read-only probe pool (quota_refresh, semantic_search, stuck_look) with hard timeout.
         self.down = {}  # thread name -> failures in a row.
+        self.down_logged = {}  # thread name -> whether the active failure streak logged an explicit failed line.
         self.images_wait, self.images_down = 0.0, 0  # push_images: no sending before this time; failures in a row.
 
     @property
@@ -219,6 +328,7 @@ class WebSync:
                       lambda: self.collector.moved, stuck=HOT_STUCK_SECONDS, wake=self.wake, where=lambda: self.collector.doing)
         finally:
             store.unlisten(self.heard)
+            self.transient_log.flush(force=True)
 
     def heard(self, folder, name) -> None:
         """core/store.py listen: this process wrote record ``name`` in ``folder`` (a card's answer, a job's start or end, or a topic switch)."""
@@ -253,7 +363,12 @@ class WebSync:
                 if label in PACED:
                     self.pace.note(label, time.monotonic() - began)
                 if self.down.pop(label, 0):
-                    self.runtime.log(f"web sync {label} recovered")
+                    if self.down_logged.pop(label, False):
+                        self.runtime.log(f"web sync {label} recovered")
+                else:
+                    self.down_logged.pop(label, None)
+                if label in PUSH_TRANSIENT_LOG_LABELS:
+                    self.transient_log.flush()
                 wait = 0 if again and got else seconds()
             except Stuck:
                 left = [each for each in (*left, worker) if each.thread.is_alive()]
@@ -271,7 +386,10 @@ class WebSync:
                 worker, wait = Worker(f"web-{label}-step"), 0
             except Exception as exc:  # noqa: BLE001 - a failing page must not stop anything else
                 failed = self.down[label] = self.down.get(label, 0) + 1
-                if failed == 1 or failed % 10 == 0:
+                if label in PUSH_TRANSIENT_LOG_LABELS and is_transient_push_error(exc) and failed < USER_VISIBLE_FAILURES:
+                    self.transient_log.note_suppressed(exc)
+                elif not self.down_logged.get(label) or failed % 10 == 0:
+                    self.down_logged[label] = True
                     self.runtime.log(f"web sync {label} failed ({failed}): {type(exc).__name__}: {self.why(exc)}")
                 wait, backing = min(MAX_BACKOFF, 2 ** min(failed, 5)), True
             if wake is None or backing:
@@ -289,6 +407,30 @@ class WebSync:
     @staticmethod
     def why(exc) -> str:
         return str(exc)[:80] if isinstance(exc, (WebError, ValueError)) else ""
+
+    def _push_retry_delay(self) -> float:
+        """Short jittered wait before one fast retry of an idempotent POST /sync/upsert."""
+        return random.uniform(PUSH_RETRY_MIN_WAIT, PUSH_RETRY_MAX_WAIT)
+
+    def _post_upsert(self, body: dict, *, on_retry=None) -> dict:
+        """POST /sync/upsert with at most one jittered fast retry on transient network/5xx errors.
+        Strictly for idempotent push upserts; /sync/inbox and non-idempotent write ops never use this (Rule 1)."""
+        try:
+            return self.client.request("POST", "/sync/upsert", body)
+        except WebError as exc:
+            if not is_transient_push_error(exc):
+                raise
+            if self.runtime.shutdown.wait(self._push_retry_delay()):
+                raise
+            if on_retry is not None:
+                on_retry()
+            try:
+                answer = self.client.request("POST", "/sync/upsert", body)
+            except WebError as retry_exc:
+                self.transient_log.note_retry_failed(retry_exc)
+                raise retry_exc
+            self.transient_log.note_retry_ok(exc)
+            return answer
 
     # -- push -----------------------------------------------------------------------------------------------------------
 
@@ -396,7 +538,8 @@ class WebSync:
             for batch in web_sync.batches(urgent + later):
                 if collector is not self.collector:
                     return count  # Left behind (start_over) while it looked: what it read is old, the page would go back to it.
-                self.client.request("POST", "/sync/upsert", {"items": batch, "deleted": []})
+                self._post_upsert({"items": batch, "deleted": []},
+                                  on_retry=lambda: setattr(collector, "moved", time.monotonic()))
                 collector.moved = time.monotonic()  # The first push of a big chat is many batches: each one taken is progress.
                 with self.backlog_lock:
                     for each in batch:
@@ -414,7 +557,8 @@ class WebSync:
             deleted = [each for seq, rows in deletions for each in rows
                        if self.fresh.get(each["key"] if each["type"] == "topic" else f"{each['type']}:{each['key']}", 0) < seq]
             if deleted or (ended and not count):
-                self.client.request("POST", "/sync/upsert", {"items": [], "deleted": deleted})
+                self._post_upsert({"items": [], "deleted": deleted},
+                                  on_retry=lambda: setattr(collector, "moved", time.monotonic()))
             posted = True
         finally:
             if not posted:  # Failed or left behind: the page took none of them, the next quick look sends the deletions.
@@ -501,7 +645,8 @@ class WebSync:
                 for batch in web_sync.batches(items):
                     if toucher is not self.toucher:
                         return count
-                    self.client.request("POST", "/sync/upsert", {"items": batch, "deleted": []})
+                    self._post_upsert({"items": batch, "deleted": []},
+                                      on_retry=lambda: setattr(toucher, "moved", time.monotonic()))
                     toucher.moved = time.monotonic()
                     with self.backlog_lock:
                         for each in batch:
@@ -717,7 +862,7 @@ class WebSync:
             if not due:
                 return 0
             try:
-                self.client.request("POST", "/sync/upsert", {"items": due, "deleted": []})
+                self._post_upsert({"items": due, "deleted": []})
             except Exception as exc:  # noqa: BLE001 - the inbox goes on; the settings are due again
                 self.settings_due = True
                 self.runtime.log(f"web settings not pushed: {type(exc).__name__}: {self.why(exc)}")
@@ -741,7 +886,7 @@ class WebSync:
             return 0
         self.asks_tried = each["rev"]
         try:
-            self.client.request("POST", "/sync/upsert", {"items": [each], "deleted": []})
+            self._post_upsert({"items": [each], "deleted": []})
         except Exception as exc:  # noqa: BLE001 - logged; a change or the next full look tries again
             self.asks_failed += 1
             if self.asks_failed == 1 or self.asks_failed % 10 == 0:
@@ -773,7 +918,7 @@ class WebSync:
             if self.sent.get((each["type"], each["key"])) == each["rev"]:
                 return 0
             try:
-                self.client.request("POST", "/sync/upsert", {"items": [each], "deleted": []})
+                self._post_upsert({"items": [each], "deleted": []})
             except Exception as exc:  # noqa: BLE001 - logged; the next full look or change tries again
                 self.tidy_failed += 1
                 if self.tidy_failed == 1 or self.tidy_failed % 10 == 0:
@@ -834,7 +979,7 @@ class WebSync:
                     return 0
                 self.fresh[topic] = seq
                 self.backlog.pop(("topic", topic), None)
-            self.client.request("POST", "/sync/upsert", {"items": [made], "deleted": []})
+            self._post_upsert({"items": [made], "deleted": []})
             with self.backlog_lock:
                 self.sent[("topic", topic)] = made["rev"]
                 self.topic_items[topic] = made
@@ -869,7 +1014,7 @@ class WebSync:
         if not self.post_lock.acquire(blocking=False):
             return 0
         try:
-            self.client.request("POST", "/sync/upsert", {"items": [made], "deleted": []})
+            self._post_upsert({"items": [made], "deleted": []})
             with self.backlog_lock:
                 self.sent[("project", project_id)] = made["rev"]
             self.sent_changed = True
@@ -898,7 +1043,7 @@ class WebSync:
         if not stale_keys:
             return
         try:
-            self.client.request("POST", "/sync/upsert", {
+            self._post_upsert({
                 "items": [],
                 "deleted": [{"type": "turn", "key": key} for key in sorted(stale_keys)],
             })
@@ -906,8 +1051,8 @@ class WebSync:
         except Exception as exc:  # noqa: BLE001 - next pass still reconciles
             self.runtime.log(f"web prune rewound turns failed topic={topic_key[:12]}: {type(exc).__name__}")
 
-    SLOW_INBOX_KINDS = frozenset({"settings", "tidy", "tidy_decide", "quota_refresh", "quota_config", "semantic_search"})
-    PROBE_INBOX_KINDS = frozenset({"quota_refresh", "semantic_search"})
+    SLOW_INBOX_KINDS = frozenset({"settings", "tidy", "tidy_decide", "quota_refresh", "quota_config", "semantic_search", "stuck_look"})
+    PROBE_INBOX_KINDS = frozenset({"quota_refresh", "semantic_search", "stuck_look"})
     PROBE_OP_TIMEOUT_SECONDS = 25.0
     FAST_INBOX_KINDS = frozenset({"file_preview", "file_open"})
     # Operations whose full JSON body must not be persisted in the local inbox ledger:
@@ -916,6 +1061,7 @@ class WebSync:
     EPHEMERAL_RESULT_RETRY_ERRORS = {
         "semantic_search": "语义搜索结果回传中断，未保存原文，请重新搜索",
         "file_preview": "文件预览结果回传中断，未保存原文，请重新预览",
+        "stuck_look": "卡死诊断结果回传中断，未保存原文，请重新查看",
     }
 
     @classmethod

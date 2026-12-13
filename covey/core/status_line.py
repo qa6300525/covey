@@ -10,6 +10,7 @@ from covey.core.metrics import clock_text, duration, step_age, took_text
 from covey.core.text import safe_text, step_event, step_label
 from covey.core import turn_words
 from covey.core.progress import BACKGROUND_CHARS, activity_line, ago_words, background_words, command_words, eta_words, stuck_words, usual_words
+from covey.core.trace import BRIDGE_NOTE
 from covey.core.turn_words import RUNNING, STUCK, UNSET_PHASES
 
 
@@ -97,6 +98,8 @@ def trace_progress(trace, now):
         for key, step in node.steps.items():
             if step.get("agent_id") is not None or key in agents:
                 continue  # A sub-task's own row; its state changes are counted above.
+            if step.get("title") == BRIDGE_NOTE:
+                continue  # The Bridge's own line (a restart, a reminder it sent): never resets quiet/progress.
             stamp = step.get("ended") if plausible(step.get("ended")) else step.get("started")
             if plausible(stamp) and (newest[0] is None or stamp >= newest[0]):
                 newest = (stamp, None if owner is None else who(owner) + step_event(step))

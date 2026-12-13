@@ -87,7 +87,7 @@ import re
 import time
 from pathlib import Path
 
-from covey.app import auto_retry, memory_collect, project_clicks, project_lead, project_loop, project_tools, revisits as revisit_rules, web_files, web_local_ops, web_semantic_search
+from covey.app import auto_retry, memory_collect, project_clicks, project_lead, project_loop, project_tools, revisits as revisit_rules, stuck_check, web_files, web_local_ops, web_semantic_search
 from covey.app.answers import AnswerIncomplete, answer_fields, skip_all_fields, submitted_answer
 from covey.app.binding import stale_job_card
 from covey.app.runtime import job_stage, supplement_target_of
@@ -103,6 +103,7 @@ from covey.core.history_storage import append_history
 from covey.core.jobs import JOB_STOP_ACTION_KIND, find_job_record, topic_job_records, upsert_job_record
 from covey.core.locks import resource_lock, topic_lock
 from covey.core.state import read_object
+from covey.core.statuses import RUNNING
 from covey.core.steer import SteerRefused, SteerUncertain
 from covey.core.topics import remember_topic_message, topic_file
 from covey.cards.question_cards import SET_ASIDE, SUPPLEMENT
@@ -162,7 +163,8 @@ class Ops:
                        "queue_edit": self.queue_edit, "queue_remove": self.queue_remove, "queue_steer": self.queue_steer,
                        "quota_refresh": self.quota_refresh, "quota_config": self.quota_config, "project_join": self.project_join,
                        "project_move": self.project_move,
-                       "project_pin": self.project_pin, "project_lane": self.project_lane, "topic_pin": self.topic_pin, "topic_archive": self.topic_archive}.get(kind)
+                       "project_pin": self.project_pin, "project_lane": self.project_lane, "topic_pin": self.topic_pin, "topic_archive": self.topic_archive,
+                       "stuck_look": self.stuck_look}.get(kind)
             if handler is None:
                 raise ValueError(f"不认识的操作：{kind[:20]}")
             chat = self.runtime.access.owner_chat()
@@ -1392,6 +1394,51 @@ class Ops:
 
     def edit_resend(self, state, chat, row, payload) -> str:
         return web_local_ops.edit_resend(self, state, chat, row, payload)
+
+    def stuck_look(self, state, chat, row, payload) -> str:
+        """Read-only diagnostic look for web UI (W50 Batch 2 / Batch 6): returns JSON string of ``diagnostic_view`` for
+        one running topic when ``topic_key`` is given, or ``running_diagnostics`` overview when omitted.
+        Never stops, kills or mutates any task."""
+        if self.runtime.access.is_owner(self.runtime.owner_open_id or "") is not True:
+            raise ValueError("只有机器人的使用者能查看运行诊断")
+        topic = str(row.get("topic_key") or "").strip()
+        if not topic:
+            data = stuck_check.running_diagnostics(state, chat_id=chat)
+            return json.dumps(data, ensure_ascii=False)
+        if not TOPIC_ID.fullmatch(topic):
+            raise ValueError("没有话题编号")
+        if not is_butler_root(topic, chat):
+            is_lead = (bool(projects.lead_record(state, topic, chat))
+                       or any(str(rec.get("lead_topic_id") or "") == topic for rec in projects.records(state, chat)))
+            if not is_lead:
+                data = read_object(topic_file(state, topic))
+                if not data or data.get("chat_id") != chat:
+                    raise ValueError("这个话题不认识，或不在你的私聊里")
+                if data.get("proxy"):
+                    raise ValueError("代答的话题不在网页上")
+        records = topic_job_records(state, topic, chat_id=chat)
+        want_job = payload.get("job_id")
+        if want_job is not None and str(want_job).strip():
+            record = next((each for each in reversed(records) if str(each.get("job_id") or "") == str(want_job).strip()), None)
+        else:
+            record = next((each for each in reversed(records) if each.get("status") in RUNNING), None)
+        if record is None:
+            raise ValueError("当前话题没有正在运行的任务")
+        if record.get("status") not in RUNNING:
+            ended = {
+                "mode": "topic",
+                "topic_key": topic,
+                "job_id": record.get("job_id"),
+                "status": str(record.get("status") or ""),
+                "ended": True,
+                "verdict": f"任务 #{record.get('job_id')} 已经结束了，不用再看。",
+                "lines": [],
+                "checked_at": int(time.time()),
+            }
+            return json.dumps(ended, ensure_ascii=False)
+        found = stuck_check.facts(state, record)
+        view = stuck_check.diagnostic_view(found, job_id=record.get("job_id"), status=record.get("status"), topic_key=topic)
+        return json.dumps(view, ensure_ascii=False)
 
     # -- 话题内 @模型 子 Agent (app/invited_subagents.py) 与多模型讨论 (app/model_council.py) ------------------------------------
 

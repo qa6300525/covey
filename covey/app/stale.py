@@ -8,7 +8,9 @@ task runner is never closed.
 """
 from __future__ import annotations
 
+import json
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 from covey.app.form_cards import LAUNCH_FORM_LOCK, replace_form_card
@@ -16,12 +18,13 @@ from covey.app.launch import close_launch_form
 from covey.app.questions import question_card_lock
 from covey.app.topics import topic_target
 from covey.cards.elements import notice_card
-from covey.core.jobs import job_path, read_job_record, transition_job_record
+from covey.core.jobs import job_path, jobs_dir, read_job_record, transition_job_record
 from covey.core.locks import resource_lock, topic_lock
+from covey.core.metrics import run_start, timings_of
 from covey.core.stale import STALE_QUESTION_STATES, STALE_NOTE, UNDELIVERED_LAUNCH_NOTE
-from covey.core.statuses import OPEN_FORMS, WORKTREE_STATUS
+from covey.core.statuses import OPEN_FORMS, RUNNING, WORKTREE_STATUS
 from covey.core.run_dir import run_dir, runner_alive
-from covey.core.state import read_json, utc_now_iso
+from covey.core.state import epoch_seconds, read_json, utc_now_iso, write_private_text
 from covey.core.store import directory_store, transition_question
 from covey.core.topics import load_topic
 
@@ -87,7 +90,8 @@ def _close_waiting_user(gateway, ctx, key):
     if _running(gateway, ctx, key):
         return []
     updated = transition_job_record(ctx.state_dir, key, {"waiting_user"}, status="cancelled",
-                                    status_message=STALE_NOTE, stale_closed_at=utc_now_iso())
+                                    status_message=STALE_NOTE, stale_closed_at=utc_now_iso(),
+                                    process_alive=False, command_since=None)
     if updated is None:
         return []
     noted = directory_store(ctx.state_dir / "questions").query(
@@ -160,3 +164,157 @@ def _close_launch(gateway, ctx, topic_id, chat_id, keys, undelivered=frozenset()
                 gateway.runtime.log(f"stale job closed job=#{record.get('job_id')} was=waiting_workspace card=none")
                 closed.append(f"job #{record.get('job_id')} waiting_workspace")
     return closed
+
+
+ZOMBIE_SETTLED_STATUSES = frozenset({"waiting_user", "cancelled", "done", "failed", "interrupted"})
+ZOMBIE_DEFAULT_OLDER_THAN_HOURS = 18.0
+
+
+def _zombie_age_hours(record: dict, now: float) -> float:
+    begun = run_start(timings_of(record))
+    if begun is None:
+        begun = epoch_seconds(record.get("created_at"))
+    if begun is None:
+        return 0.0
+    return max(0.0, (now - begun) / 3600.0)
+
+
+def _is_waiting_settlement(record: dict) -> bool:
+    if str(record.get("execution_status") or "") == "waiting_user":
+        return True
+    return bool(record.get("delivery_ok")) and bool(record.get("question_delivery_ok"))
+
+
+def scan_zombie_jobs(
+    state_dir: Path,
+    *,
+    now: float | None = None,
+    older_than_hours: float = ZOMBIE_DEFAULT_OLDER_THAN_HOURS,
+    job_ids: set[int] | None = None,
+    check_runner: bool = True,
+) -> list[dict]:
+    """Read-only scan for historical stranded waiting-user running zombies and settled records with dirty runtime fields.
+    Used by the one-off cleanup CLI ``scripts/cleanup_w50_zombie_jobs.py`` (dry-run by default)."""
+    now = time.time() if now is None else float(now)
+    root = jobs_dir(Path(state_dir))
+    if not root.is_dir():
+        return []
+    found = []
+    for path in sorted(root.glob("*.json")):
+        record = read_job_record(path)
+        if not isinstance(record, dict):
+            continue
+        raw_id = record.get("job_id")
+        try:
+            jid = int(raw_id) if raw_id is not None else None
+        except (TypeError, ValueError):
+            jid = None
+        if job_ids is not None and jid not in job_ids:
+            continue
+        key = str(record.get("key") or path.stem)
+        status = str(record.get("status") or "")
+        age_h = round(_zombie_age_hours(record, now), 2)
+        if status in RUNNING:
+            if not _is_waiting_settlement(record) or age_h < float(older_than_hours):
+                continue
+            alive = bool(runner_alive(run_dir(Path(state_dir), key))) if check_runner else False
+            if alive:
+                continue  # Never touch a genuinely live runner process.
+            target_status = "waiting_user" if status == "running" else ("done" if record.get("delivery_ok") else "cancelled")
+            found.append({
+                "kind": "stranded_running",
+                "key": key,
+                "job_id": jid,
+                "topic_id": str(record.get("topic_id") or ""),
+                "status": status,
+                "target_status": target_status,
+                "execution_status": str(record.get("execution_status") or ""),
+                "age_hours": age_h,
+                "process_alive": record.get("process_alive"),
+                "command_since": record.get("command_since"),
+                "runner_alive": False,
+            })
+        elif status in ZOMBIE_SETTLED_STATUSES:
+            if record.get("process_alive") is not True and record.get("command_since") is None:
+                continue
+            found.append({
+                "kind": "dirty_settled",
+                "key": key,
+                "job_id": jid,
+                "topic_id": str(record.get("topic_id") or ""),
+                "status": status,
+                "target_status": status,
+                "execution_status": str(record.get("execution_status") or ""),
+                "age_hours": age_h,
+                "process_alive": record.get("process_alive"),
+                "command_since": record.get("command_since"),
+                "runner_alive": False,
+            })
+    found.sort(key=lambda row: (0 if row["kind"] == "stranded_running" else 1, -row["age_hours"], row["job_id"] or 0))
+    return found
+
+
+def _clear_dirty_settled_in_place(state_dir: Path, key: str, expected_status: str, now_iso: str) -> dict | None:
+    """Clear stale process_alive/command_since on a settled record without bumping updated_at."""
+    path = job_path(Path(state_dir), key)
+    with resource_lock("record", path.absolute()):
+        current = read_job_record(path)
+        if not isinstance(current, dict) or str(current.get("status") or "") != expected_status:
+            return None
+        if current.get("process_alive") is not True and current.get("command_since") is None:
+            return None
+        updated = {
+            **current,
+            "process_alive": False,
+            "command_since": None,
+            "zombie_cleaned_at": now_iso,
+            "revision": int(current.get("revision") or 0) + 1,
+        }
+        write_private_text(path, json.dumps(updated, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        return updated
+
+
+def apply_zombie_cleanup(
+    state_dir: Path,
+    candidates: list[dict],
+    *,
+    now_iso: str | None = None,
+    check_runner: bool = True,
+) -> dict:
+    """Apply one-off cleanup to ``candidates`` safely under per-record locks along legal JOB_TRANSITIONS."""
+    stamp = now_iso or utc_now_iso()
+    cleaned_running, cleaned_dirty, skipped = [], [], []
+    root = Path(state_dir)
+    for item in candidates:
+        key, kind = str(item["key"]), str(item["kind"])
+        if kind == "stranded_running":
+            if check_runner and runner_alive(run_dir(root, key)):
+                skipped.append({"key": key, "reason": "runner_became_alive"})
+                continue
+            target = str(item["target_status"])
+            note = (
+                "历史滞留等待态已由 W50 一次性清理脚本收敛"
+                if target == "waiting_user"
+                else "历史取消竞态滞留记录已由 W50 一次性清理脚本收敛"
+            )
+            updated = transition_job_record(
+                root, key, {str(item["status"])},
+                status=target, status_message=note,
+                process_alive=False, command_since=None, zombie_cleaned_at=stamp,
+            )
+            if updated is not None:
+                cleaned_running.append(key)
+            else:
+                skipped.append({"key": key, "reason": "state_changed"})
+        elif kind == "dirty_settled":
+            if _clear_dirty_settled_in_place(root, key, str(item["status"]), stamp) is not None:
+                cleaned_dirty.append(key)
+            else:
+                skipped.append({"key": key, "reason": "already_clean_or_changed"})
+    return {
+        "applied": True,
+        "cleaned_stranded_running": cleaned_running,
+        "cleaned_dirty_settled": cleaned_dirty,
+        "skipped": skipped,
+        "cleaned_at": stamp,
+    }

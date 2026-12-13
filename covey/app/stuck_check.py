@@ -28,8 +28,11 @@ from covey.app.track_standby import Failed
 from covey.core import progress as turn_progress
 from covey.core import procfs
 from covey.core.checkpoint import read_checkpoint
+from covey.core.jobs import running_job_records
+from covey.core.metrics import run_start, timings_of
 from covey.core.redaction import topic_redaction
 from covey.core.run_dir import LOG, run_dir, runner_alive, runner_info
+from covey.core.state import epoch_seconds
 from covey.core.statuses import RUNNING
 from covey.core.text import redact
 from covey.core.trace_store import load_trace
@@ -194,6 +197,89 @@ def facts_lines(found, now=None) -> list:
 def reply_text(found, sentence, job_id, now=None) -> str:
     """The reply in the thread: the sentence, then its facts."""
     return "\n".join([f"🔍 看了一下任务 #{job_id}：{sentence}", *(f"- {line}" for line in facts_lines(found, now))])
+
+
+def diagnostic_view(found, *, job_id, status="", topic_key="", now=None) -> dict:
+    """Read-only diagnostic payload of one running turn for the web UI (app/web_ops.py ``stuck_look``)."""
+    now = time.time() if now is None else now
+    sentence = verdict(found, now)
+    prog = found["progress"]
+    at = prog.get("last_activity_at")
+    quiet = max(0, int(now - at)) if isinstance(at, (int, float)) and not isinstance(at, bool) else None
+    out = {
+        "mode": "topic",
+        "job_id": job_id,
+        "status": str(status or ""),
+        "verdict": sentence,
+        "lines": facts_lines(found, now),
+        "progress": prog,
+        "quiet_seconds": quiet,
+        "runner": bool(found["runner"]),
+        "detached": bool(found["detached"]),
+        "processes": list(found["processes"][:SHOWN]),
+        "process_count": len(found["processes"]),
+        "log_quiet": round(found["log_quiet"], 1) if found["log_quiet"] is not None else None,
+        "steps": list(found["steps"]),
+        "checked_at": int(now),
+    }
+    if topic_key:
+        out["topic_key"] = str(topic_key)
+    return out
+
+
+OVER_24H_SECONDS = 24 * 3600
+
+
+def running_diagnostics(state_dir, *, chat_id="", now=None, stuck_after=None, check_runner=True) -> dict:
+    """Read-only diagnostic snapshot of all currently running turns (for web diagnostics / Batch 6).
+    Never mutates records or stops any process."""
+    now = time.time() if now is None else now
+    state_dir = Path(state_dir)
+    threshold = turn_progress.stuck_seconds() if stuck_after is None else int(stuck_after)
+    items = []
+    for record in running_job_records(state_dir):
+        if chat_id and str(record.get("chat_id") or "") != str(chat_id):
+            continue
+        status = str(record.get("status") or "")
+        if status not in RUNNING:
+            continue
+        key = str(record.get("key") or "")
+        point = read_checkpoint(Path(record["checkpoint_path"])) if record.get("checkpoint_path") else {}
+        found = turn_progress.progress(record, checkpoint=point, now=now, stuck_after=threshold)
+        begun = run_start(timings_of(record))
+        if begun is None:
+            begun = epoch_seconds(record.get("created_at"))
+        elapsed = max(0, int(now - begun)) if begun is not None else int(record.get("elapsed_seconds") or 0)
+        at = found.get("last_activity_at")
+        quiet = max(0, int(now - at)) if isinstance(at, (int, float)) and not isinstance(at, bool) else None
+        alive = bool(key and runner_alive(run_dir(state_dir, key))) if check_runner else None
+        item = {
+            "job_id": record.get("job_id"),
+            "key": key,
+            "topic_id": str(record.get("topic_id") or ""),
+            "status": status,
+            "phase": found.get("phase") or "",
+            "elapsed_seconds": elapsed,
+            "quiet_seconds": quiet,
+            "last_activity_at": at,
+            "last_activity": found.get("last_activity") or "",
+            "maybe_stuck": bool(found.get("maybe_stuck")),
+            "command": found.get("command"),
+            "over_24h": elapsed >= OVER_24H_SECONDS,
+            "runner_alive": alive,
+        }
+        items.append(item)
+    items.sort(key=lambda row: (not row["maybe_stuck"], -(row["quiet_seconds"] or 0), -row["elapsed_seconds"]))
+    return {
+        "mode": "overview",
+        "running_count": len(items),
+        "maybe_stuck_count": sum(1 for row in items if row["maybe_stuck"]),
+        "command_silent_count": sum(1 for row in items if row["maybe_stuck"] and row["command"] is not None),
+        "over_24h_count": sum(1 for row in items if row["over_24h"]),
+        "stuck_after_seconds": threshold,
+        "checked_at": int(now),
+        "items": items,
+    }
 
 
 def ask_model(found, rule, backend, ctx, limit=MODEL_SECONDS, state_dir=None) -> str:

@@ -422,8 +422,8 @@ class LookTest(unittest.TestCase):
 
 
 class RunningCommandTest(unittest.TestCase):
-    """A turn whose newest step is a command still running waits for it: never 可能卡住, however long (the quiet-turn rule
-    stays for every other turn)."""
+    """A turn whose newest step is a command still running waits for it: active output within stuck_after stays not
+    stuck (在等一条命令跑完), while once silent past stuck_after it is marked maybe_stuck (no permanent exemption)."""
 
     def trace(self, *, status="running", at=NOW - 2400, name="bash"):
         from covey.core.trace import ToolTrace
@@ -433,12 +433,19 @@ class RunningCommandTest(unittest.TestCase):
         return trace
 
     def test_a_running_command_is_never_stuck_and_says_how_long_it_has_run(self):
-        record = running(last_activity_at=NOW - 2400, command_since=NOW - 2400)
-        found = progress.progress(record, now=NOW, stuck_after=1800)
+        # Active command (started 40m ago, had output 2m ago): not stuck, says it waits for the command.
+        active = running(last_activity_at=NOW - 120, command_since=NOW - 2400)
+        found = progress.progress(active, now=NOW, stuck_after=1800)
         self.assertFalse(found["maybe_stuck"])
         self.assertEqual(found["command"], {"since": int(NOW - 2400), "seconds": 2400, "long": True})
         self.assertEqual(progress.command_words(found), "在等一条命令跑完 · 已 40 分钟")
         self.assertEqual(progress.board_words(found, NOW), ["在等一条命令跑完"])
+        # Silent command past threshold (40m without new output): marked maybe_stuck while keeping command info.
+        silent_cmd = progress.progress(running(last_activity_at=NOW - 2400, command_since=NOW - 2400),
+                                       now=NOW, stuck_after=1800)
+        self.assertTrue(silent_cmd["maybe_stuck"])
+        self.assertEqual(silent_cmd["command"], {"since": int(NOW - 2400), "seconds": 2400, "long": True})
+        self.assertEqual(progress.board_words(silent_cmd, NOW), ["可能卡住了"])
         # A turn quiet as long with no command running keeps the 30-minute rule.
         quiet = progress.progress(running(last_activity_at=NOW - 2400), now=NOW, stuck_after=1800)
         self.assertTrue(quiet["maybe_stuck"])
@@ -449,8 +456,12 @@ class RunningCommandTest(unittest.TestCase):
         found = progress.progress(running(), now=NOW, trace=self.trace(at=NOW - 300), stuck_after=1800)
         self.assertEqual(found["command"], {"since": int(NOW - 300), "seconds": 300, "long": False})
         self.assertNotIn(progress.COMMAND_WAIT, progress.board_words(found, NOW))
+        # Trace-only command started 40m ago: with recent record activity -> not stuck;
+        # without recent record activity -> maybe_stuck.
         long = progress.progress(running(), now=NOW, trace=self.trace(), stuck_after=1800)
         self.assertEqual((long["maybe_stuck"], long["command"]["seconds"]), (False, 2400))
+        long_silent = progress.progress({"status": "running"}, now=NOW, trace=self.trace(), stuck_after=1800)
+        self.assertEqual((long_silent["maybe_stuck"], long_silent["command"]["seconds"]), (True, 2400))
 
     def test_only_the_newest_step_being_a_running_command_counts(self):
         self.assertEqual(progress.running_command(self.trace(), NOW), NOW - 2400)
@@ -475,8 +486,16 @@ class RunningCommandTest(unittest.TestCase):
         stale = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(NOW - progress.COMMAND_FRESH - 60))
         self.assertTrue(progress.progress(running(health_checked_at=stale, **held), now=NOW, stuck_after=1800)["maybe_stuck"])
         fresh = time.strftime("%Y-%m-%dT%H:%M:%S+00:00", time.gmtime(NOW - 30))
-        self.assertFalse(progress.progress(running(health_checked_at=fresh, process_alive=True, **held), now=NOW,
-                                           stuck_after=1800)["maybe_stuck"])
+        fresh_cmd = progress.progress(running(health_checked_at=fresh, process_alive=True, **held), now=NOW,
+                                      stuck_after=1800)
+        self.assertIn("command", fresh_cmd)  # Fresh health check still vouches that the command runs.
+        self.assertTrue(fresh_cmd["maybe_stuck"])  # Silent 2h without new output is still maybe_stuck.
+        fresh_active = progress.progress(
+            running(health_checked_at=fresh, process_alive=True, command_since=NOW - 7200, last_activity_at=NOW - 60),
+            now=NOW, stuck_after=1800,
+        )
+        self.assertIn("command", fresh_active)
+        self.assertFalse(fresh_active["maybe_stuck"])
         for fields in ({"status": "queued"}, {"status": "cancel_requested"}):
             self.assertNotIn("command", progress.progress(running(**held, **fields), now=NOW))
         self.assertNotIn("command", progress.progress(running(**held), now=NOW, waiting=True))
@@ -486,13 +505,20 @@ class RunningCommandTest(unittest.TestCase):
         from covey.cards.overview import running_kind
         from covey.cards.streaming import progress_lines
         from covey.core import look
-        record = running(last_activity_at=NOW - 2400, command_since=NOW - 2400)
+        # Active running command (started 40m ago, had output 2m ago): blue 在做, not 可能卡住.
+        record = running(last_activity_at=NOW - 120, command_since=NOW - 2400)
         found = progress.progress(record, now=NOW)
         self.assertEqual(progress_words(record, [], NOW), ["在等一条命令跑完 · 已 40 分钟"])
         row = {"progress": progress.board_words(found, NOW, clock=True)}
-        self.assertEqual(running_kind(row), "running")  # The 看板 row and 手上的事 row: blue 在做, not 可能卡住.
+        self.assertEqual(running_kind(row), "running")
         self.assertIn("在等一条命令跑完 · 已 40 分钟", progress_lines({**found, "at": NOW}))
         self.assertEqual(look.record_tone(record, stuck=found["maybe_stuck"]), "running")
+        # Silent running command past threshold (40m with no output): flagged stuck across readers.
+        silent_rec = running(last_activity_at=NOW - 2400, command_since=NOW - 2400)
+        silent_found = progress.progress(silent_rec, now=NOW)
+        self.assertTrue(silent_found["maybe_stuck"])
+        self.assertEqual(running_kind({"progress": progress.board_words(silent_found, NOW, clock=True)}), "stuck")
+        self.assertEqual(look.record_tone(silent_rec, stuck=silent_found["maybe_stuck"]), "stuck")
 
 
 class CommandMonitorTest(unittest.TestCase):
@@ -507,10 +533,11 @@ class CommandMonitorTest(unittest.TestCase):
             wall[0] = NOW + seconds
             monitor.last_ui = float("-inf")
             monitor.tick()
-        self.assertEqual(told, [])  # No 看看 button: it never may be stuck.
+        # Silent > 30m triggers stuck notification (看看 button), while keeping command_since & command text.
+        self.assertEqual(told, [True])
         self.assertEqual(records[-1]["command_since"], int(NOW))
         self.assertIn("\n现在：执行命令 · 跑评测 · 在等一条命令跑完 · 已 40 分钟", updates[-1])
-        self.assertNotIn("可能卡住", updates[-1])
+        self.assertIn("可能卡住了", updates[-1])
         self.assertNotIn("较长时间没有新进展", updates[-1])
         job.tool_trace.accept("tool", {"id": "a", "name": "bash", "status": "done", "detail": "跑评测 · python3 eval.py",
                                        "started_at": NOW, "ended_at": NOW + 2401})
