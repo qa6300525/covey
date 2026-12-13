@@ -5,11 +5,19 @@ import { toast } from 'sonner';
 import type { CollabView, CouncilView, OutboxView, QueuedInputView, SayFile, SnapshotResponse, SnapshotTopic, SubagentCard, TurnView } from '@shared/api.interface';
 import { useQueryClient } from '@tanstack/react-query';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { loadOlderRoom, newOpId, postOutboxQuiet, SNAPSHOT_KEY, useRoomTurns, useSendOutbox, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
+import { loadOlderRoom, newOpId, postOutboxQuiet, SNAPSHOT_KEY, turnsKey, useRoomTurns, useSendOutbox, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
 import { addPending, getDraft, keepLocalImages, localImagesOf, markSeenSent, patchPending, removePending, setDraft, usePending, type LocalImage, type Pending, type PendingFile } from '@client/src/lib/conv-store';
 import { ageMs, errorText } from '@client/src/lib/workbench-format';
 import type { LaunchBox } from './launch';
 import { Composer, type ComposerHandle } from './Composer';
+import {
+  canUpArrowRecall,
+  decideDoubleEscAction,
+  ESC_DOUBLE_WINDOW_MS,
+  mergeQueuedInputs,
+  mergeRecallIntoDraft,
+  type DoubleEscAction,
+} from './composerText';
 import { ConfigBar } from './ConfigBar';
 import { Md } from './Md';
 import { QuestionPanel, useQuestionForm } from './Question';
@@ -17,6 +25,7 @@ import { QuestionAsideBanner, QuestionYieldBar } from './QuestionYieldBar';
 import { ctxLimitOk, fmtWindow, harnessName, hhmm, isRunning, isWaiting, pref, setPref, toneOf } from './lib';
 import { FailBox, stopWords } from './Timeline';
 import { opLine, opWords } from './opWords';
+import { sendOp, type OpResult } from './sendOp';
 import { Hx } from './ui';
 import { ChatRound } from './chatTurn';
 import { saidLabel, shownText, stopPressing } from './topicText';
@@ -43,6 +52,16 @@ import { useStopController } from './useStopController';
 /** 没有协作时用同一个空数组（免得每次重算对话的分组） */
 const NO_COLLABS: CollabView[] = [];
 const NO_ROWS: RoomTurn[] = [];
+const EMPTY_QUEUE_OVERRIDES: Readonly<Record<string, string>> = {};
+/** 检测是否有弹窗/菜单/大图/标注/放大输入等阻断浮层，避免双击 Esc 或空框 ↑ 穿透误触发 */
+function hasRecallBlockingOverlay(): boolean {
+  if (typeof document === 'undefined') return false;
+  return Boolean(
+    document.querySelector(
+      '[role="dialog"], [role="alertdialog"], [role="menu"], [role="listbox"], [data-testid="mention-list"], [data-testid="model-mention-list"], .cp-slash, .lbx, .composer.big, .cfg-pop',
+    ),
+  );
+}
 /** 先只画最近若干轮，更早的滚到顶附近再补：一次画完长话题要同步解析上百条 Markdown。手机屏小、机器慢，先画得少些 */
 const INIT_GROUPS_MOBILE = 14;
 const INIT_GROUPS_DESKTOP = 30;
@@ -190,8 +209,21 @@ export const Conversation: React.FC<{
   /** 重发失败的那句用的（和排队那一路分开，各自的结果互不覆盖） */
   const resend = useSendOutbox();
   const [optQueue, setOptQueue] = useState<QueuedInputView[]>([]);
+  const [queueHiddenIds, setQueueHiddenIds] = useState<Set<string>>(() => new Set());
+  const [queueEditing, setQueueEditing] = useState<boolean>(false);
+  const recallingQueueRef = useRef<Set<string>>(new Set());
+  const [escArmed, setEscArmed] = useState<{ action: Exclude<DoubleEscAction, 'none'>; at: number } | null>(null);
+  const escTimerRef = useRef<number | null>(null);
   useEffect(() => {
     setOptQueue([]);
+    setQueueHiddenIds(new Set());
+    setQueueEditing(false);
+    recallingQueueRef.current = new Set();
+    setEscArmed(null);
+    if (escTimerRef.current !== null) {
+      window.clearTimeout(escTimerRef.current);
+      escTimerRef.current = null;
+    }
   }, [topicKey]);
   /** 这个话题现在最大的 seq（下面算出来后写进来）：排队没发出去时补一个气泡要用 */
   const maxSeqRef = useRef<number>(0);
@@ -225,6 +257,10 @@ export const Conversation: React.FC<{
 
   const topic: SnapshotTopic | undefined = snap?.topics.find((t: SnapshotTopic) => t.key === topicKey) ?? (tq.data?.topic as SnapshotTopic | undefined);
   const serverQueued: QueuedInputView[] = useMemo(() => topic?.queued_inputs ?? [], [topic?.queued_inputs]);
+  const unconsumedQueued: QueuedInputView[] = useMemo(
+    () => (mode === 'topic' && !butler ? mergeQueuedInputs(serverQueued, optQueue, queueHiddenIds, EMPTY_QUEUE_OVERRIDES) : []),
+    [mode, butler, serverQueued, optQueue, queueHiddenIds],
+  );
   // 服务端快照已包含该条排队消息（或已出队且超过 15 秒）后清掉本地乐观条目
   useEffect(() => {
     if (!optQueue.length) return;
@@ -547,6 +583,133 @@ export const Conversation: React.FC<{
   const leadBusy: boolean = (!!topic && (isRunning(topic) || toneOf(topic) === 'queued'))
     || roomTurns.some((t: RoomTurn) => t.topic_key === topicKey && t.status === 'running');
   const { stopping, stop } = useStopController(topicKey, running || Boolean(room?.lead && leadBusy), outbox, topic, turns, room);
+  const textRef = useRef<string>(text);
+  textRef.current = text;
+  const onTextRef = useRef(onText);
+  onTextRef.current = onText;
+
+  const recallToComposer = useCallback(
+    (recalled: string): void => {
+      if (activeAskToken) setYieldChattingToken(activeAskToken);
+      const next: string = mergeRecallIntoDraft(textRef.current, recalled);
+      setDraft(topicKey, next);
+      onTextRef.current(next);
+      window.requestAnimationFrame(() => input.current?.focus());
+    },
+    [activeAskToken, topicKey],
+  );
+
+  const recallLatestQueued = useCallback((): boolean => {
+    if (mode !== 'topic' || butler || !unconsumedQueued.length) return false;
+    const target: QueuedInputView = unconsumedQueued[unconsumedQueued.length - 1];
+    if (recallingQueueRef.current.has(target.id)) return false;
+    recallingQueueRef.current.add(target.id);
+    setQueueHiddenIds((prev) => new Set([...prev, target.id]));
+    void (async (): Promise<void> => {
+      try {
+        const r: OpResult = await sendOp({
+          op_id: newOpId(),
+          kind: 'queue_remove',
+          topic_key: topicKey,
+          payload: { item_id: target.id },
+        });
+        if (r.phase !== 'done') {
+          setQueueHiddenIds((prev) => {
+            const next = new Set(prev);
+            next.delete(target.id);
+            return next;
+          });
+          toast.error(opWords(r.phase, r.message));
+          return;
+        }
+        setOptQueue((prev) => prev.filter((q) => q.id !== target.id));
+        recallToComposer(target.text);
+        toast.message('已撤回排队消息并放回输入框');
+        void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
+        void qc.invalidateQueries({ queryKey: turnsKey(topicKey) });
+      } finally {
+        recallingQueueRef.current.delete(target.id);
+      }
+    })();
+    return true;
+  }, [mode, butler, unconsumedQueued, topicKey, recallToComposer, qc]);
+
+  const onUpArrowRecall = useCallback((): boolean => {
+    if (mode !== 'topic' || butler) return false;
+    const ok: boolean = canUpArrowRecall({
+      text: textRef.current,
+      hasAttachments: false,
+      hasBlockedOverlay: queueEditing || hasRecallBlockingOverlay(),
+      unconsumedQueuedCount: unconsumedQueued.length,
+    });
+    if (!ok) return false;
+    return recallLatestQueued();
+  }, [mode, butler, queueEditing, unconsumedQueued.length, recallLatestQueued]);
+
+  const stopRef = useRef(stop);
+  stopRef.current = stop;
+  const recallLatestRef = useRef(recallLatestQueued);
+  recallLatestRef.current = recallLatestQueued;
+  const escArmedRef = useRef(escArmed);
+  escArmedRef.current = escArmed;
+
+  useEffect(() => {
+    if (mode !== 'topic' || butler) return undefined;
+    const clearArm = (): void => {
+      if (escTimerRef.current !== null) {
+        window.clearTimeout(escTimerRef.current);
+        escTimerRef.current = null;
+      }
+      setEscArmed(null);
+    };
+    const onWinKey = (e: KeyboardEvent): void => {
+      if (e.key !== 'Escape' || e.isComposing || e.repeat || e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) return;
+      const inRich: boolean = e.target instanceof Element && Boolean(e.target.closest('.cp-rich'));
+      if (e.defaultPrevented && !inRich) return;
+      const action: DoubleEscAction = decideDoubleEscAction({
+        running,
+        stopping,
+        unconsumedQueuedCount: unconsumedQueued.length,
+        hasBlockedOverlay: queueEditing || hasRecallBlockingOverlay(),
+      });
+      if (action === 'none') {
+        clearArm();
+        return;
+      }
+      const cur = escArmedRef.current;
+      const now: number = Date.now();
+      if (cur && cur.action === action && now - cur.at <= ESC_DOUBLE_WINDOW_MS) {
+        e.preventDefault();
+        clearArm();
+        if (action === 'recall_queued') {
+          recallLatestRef.current();
+        } else if (action === 'stop_only') {
+          stopRef.current();
+        }
+        return;
+      }
+      if (escTimerRef.current !== null) window.clearTimeout(escTimerRef.current);
+      setEscArmed({ action, at: now });
+      escTimerRef.current = window.setTimeout(() => {
+        escTimerRef.current = null;
+        setEscArmed(null);
+      }, ESC_DOUBLE_WINDOW_MS + 40);
+    };
+    window.addEventListener('keydown', onWinKey);
+    return () => {
+      window.removeEventListener('keydown', onWinKey);
+      if (escTimerRef.current !== null) {
+        window.clearTimeout(escTimerRef.current);
+        escTimerRef.current = null;
+      }
+    };
+  }, [mode, butler, running, stopping, unconsumedQueued.length, queueEditing]);
+
+  const escHint: string | undefined = escArmed?.action === 'recall_queued'
+    ? '再按一次 Esc 撤回最近一条排队消息'
+    : escArmed?.action === 'stop_only'
+      ? '再按一次 Esc 停止当前轮'
+      : undefined;
   const { canEditResend, handleEditResend } = useEditResend(
     topicKey,
     mode === 'topic' && !butler && !room && !running && topic?.kind === 'topic',
@@ -890,7 +1053,7 @@ export const Conversation: React.FC<{
             onValue={onText}
             inputRef={input}
             placeholder={
-              waiting && !butler && topic?.kind !== 'lead' ? '写你的回答或补充'
+              waiting && !butler && topic?.kind !== 'lead' ? '写你的回答'
                 : mode === 'topic' && subOnly && !butler
                   ? (desktop ? '子 Agent 还在做：回车加入队列，等它交回、主模型看完再发' : '加入队列，子 Agent 交回后再发…')
                   : mode === 'topic' && running && !butler && liveMode === 'queue'
@@ -911,10 +1074,15 @@ export const Conversation: React.FC<{
                   afterSubagents={subOnly}
                   optimisticItems={optQueue}
                   onOptimisticRemove={(id: string) => setOptQueue((prev) => prev.filter((q) => q.id !== id))}
+                  externalHiddenIds={queueHiddenIds}
+                  onRecallToComposer={recallToComposer}
+                  onEditingChange={setQueueEditing}
                 />
               ) : null
             }
             onQueueEnqueue={mode === 'topic' && !butler ? onQueueEnqueue : undefined}
+            onUpArrowRecall={mode === 'topic' && !butler ? onUpArrowRecall : undefined}
+            escHint={escHint}
             onSent={followOnSend}
             harness={topic?.harness}
             config={config ?? ownConfig}

@@ -1,10 +1,14 @@
 /* 输入框（T616）：长高、放大、预览、附件小卡、配置栏的换配置面板。颜色只用 token */
 .cv div.composer{display:flex;flex-direction:column;flex:0 1 auto;min-height:0;max-height:calc(100% - 44px)}
-.cv div.composer>textarea,.cv div.composer>.cp-richbox{flex:1 1 auto;min-height:24px}
+.cv div.composer>textarea,.cv div.composer>.cp-richwrap,.cv div.composer>.cp-richbox{flex:1 1 auto;min-height:24px}
 .cv div.composer>.bar,.cv div.composer>.cp-atts,.cv div.composer>.lx-line,.cv div.composer>.lx-hint{flex:none}
-.cv div.composer textarea{max-height:none;min-height:24px;color:var(--t1)}
-.cv div.composer textarea.big{resize:none}
-.cv div.mcomp textarea{max-height:none}
+.cv div.composer textarea{max-height:none;min-height:24px;color:var(--t1);field-sizing:content}
+.cv div.composer textarea.big{resize:none;field-sizing:fixed}
+.cv div.mcomp textarea{max-height:none;field-sizing:content}
+.cv .cp-richwrap{width:100%;min-width:0}
+.cv .composer .cp-richwrap{display:flex;flex-direction:column}
+.cv .cp-esc-warn{color:var(--wait);font-weight:600}
+.cv .cp-esc-banner{margin:0 12px 4px;padding:4px 10px;border-radius:8px;border:1px solid color-mix(in srgb,var(--wait) 40%,var(--line2));background:color-mix(in srgb,var(--wait) 10%,var(--s2));color:var(--wait);font-size:12px;font-weight:600;text-align:center}
 .cv .composer.drag{outline:2px dashed color-mix(in srgb,var(--a1) 70%,transparent);outline-offset:2px}
 .cv .mcomp.drag .in{outline:2px dashed color-mix(in srgb,var(--a1) 70%,transparent)}
 .cv .cp-drop{position:absolute;inset:0;border-radius:14px;display:grid;place-items:center;background:color-mix(in srgb,var(--s1) 82%,transparent);color:var(--t1);font-size:13px;pointer-events:none}

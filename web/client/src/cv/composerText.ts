@@ -161,3 +161,342 @@ export function slashAt(text: string, caret: number): SlashTrigger | null {
   const from: number = caret - query.length - 1;
   return { prefix, query, from, to: caret };
 }
+
+/* ---------- UI-B2′：粘贴 HTML 链接转 Markdown ---------- */
+
+const HTML_ENTITIES: Record<string, string> = {
+  amp: '&',
+  lt: '<',
+  gt: '>',
+  quot: '"',
+  apos: "'",
+  nbsp: ' ',
+};
+
+function decodeHtmlEntities(input: string): string {
+  return input.replace(/&(?:#x([0-9a-fA-F]+)|#(\d+)|([a-zA-Z]+));/gu, (raw: string, hex?: string, dec?: string, named?: string): string => {
+    if (hex) {
+      const code = Number.parseInt(hex, 16);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : raw;
+    }
+    if (dec) {
+      const code = Number.parseInt(dec, 10);
+      return Number.isFinite(code) && code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : raw;
+    }
+    if (named && Object.prototype.hasOwnProperty.call(HTML_ENTITIES, named.toLowerCase())) {
+      return HTML_ENTITIES[named.toLowerCase()];
+    }
+    return raw;
+  });
+}
+
+function safePasteHref(raw: string): string | null {
+  const decoded: string = decodeHtmlEntities(raw).trim();
+  if (!decoded || /[\u0000-\u001f\u007f]/u.test(decoded)) return null;
+  if (!/^(?:https?:\/\/|mailto:)/iu.test(decoded)) return null;
+  return decoded
+    .replace(/\(/gu, '%28')
+    .replace(/\)/gu, '%29')
+    .replace(/\s+/gu, '%20');
+}
+
+function escapeMdLinkLabel(label: string): string {
+  return label.replace(/([\\[\]])/gu, '\\$1');
+}
+
+const SKIP_HTML_TAGS = new Set(['script', 'style', 'head', 'title', 'noscript', 'template']);
+const BLOCK_CLOSE_TAGS = new Set(['p', 'div', 'li', 'tr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'blockquote', 'section', 'article']);
+
+/**
+ * 将剪贴板 HTML 中的安全链接（http/https/mailto）转为 Markdown `[标题](url)`。
+ * - 忽略 script/style/head/title 等不可见标签；
+ * - 保留 `<pre>` 代码块原样不转链接；
+ * - 裸 URL（标签与 href 相同）不冗余包裹，已有 Markdown `](url)` 不重复套娃；
+ * - 若整段未产生任何有效链接转换，返回 `null` 交给浏览器原生粘贴。
+ */
+export function htmlLinksToMarkdown(html: string, plainText = ''): string | null {
+  if (!html || !/<a\b/iu.test(html)) return null;
+  let body: string = html;
+  const startFrag: number = body.indexOf('<!--StartFragment-->');
+  const endFrag: number = body.lastIndexOf('<!--EndFragment-->');
+  if (startFrag >= 0 && endFrag > startFrag) {
+    body = body.slice(startFrag + '<!--StartFragment-->'.length, endFrag);
+  }
+
+  let out = '';
+  let skipDepth = 0;
+  let preDepth = 0;
+  let convertedCount = 0;
+  let anchor: { href: string | null; text: string } | null = null;
+
+  const append = (chunk: string): void => {
+    if (!chunk) return;
+    if (anchor) anchor.text += chunk;
+    else out += chunk;
+  };
+
+  const closeAnchor = (): void => {
+    if (!anchor) return;
+    const { href, text } = anchor;
+    anchor = null;
+    const lead: string = /^\s/u.test(text) ? ' ' : '';
+    const trail: string = /\s$/u.test(text) ? ' ' : '';
+    const cleanLabel: string = text.replace(/\s+/gu, ' ').trim();
+    if (!cleanLabel) {
+      out += lead || trail;
+      return;
+    }
+    if (href && cleanLabel !== href && !plainText.includes(`](${href})`)) {
+      out += `${lead}[${escapeMdLinkLabel(cleanLabel)}](${href})${trail}`;
+      convertedCount += 1;
+    } else {
+      out += `${lead}${cleanLabel}${trail}`;
+    }
+  };
+
+  const tokenRe = /<!--[\s\S]*?-->|<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)([^>]*)>|([^<]+)/gu;
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(body)) !== null) {
+    const [, slash, rawTag, rawAttrs, textChunk] = m;
+    if (textChunk !== undefined) {
+      if (skipDepth > 0) continue;
+      const decoded: string = decodeHtmlEntities(textChunk);
+      if (preDepth > 0) {
+        append(decoded);
+      } else {
+        const collapsed: string = decoded.replace(/\r\n?/gu, '\n').replace(/[ \t\f\v\n]+/gu, ' ');
+        append(collapsed);
+      }
+      continue;
+    }
+    if (!rawTag) continue;
+    const tag: string = rawTag.toLowerCase();
+    const closing: boolean = slash === '/';
+    const selfClosing: boolean = /\/\s*$/u.test(rawAttrs ?? '');
+
+    if (SKIP_HTML_TAGS.has(tag)) {
+      if (closing) skipDepth = Math.max(0, skipDepth - 1);
+      else if (!selfClosing) skipDepth += 1;
+      continue;
+    }
+    if (skipDepth > 0) continue;
+
+    if (tag === 'pre') {
+      if (closing) preDepth = Math.max(0, preDepth - 1);
+      else if (!selfClosing) {
+        closeAnchor();
+        preDepth += 1;
+      }
+      continue;
+    }
+    if (preDepth > 0) {
+      if (tag === 'br') append('\n');
+      continue;
+    }
+
+    if (tag === 'a') {
+      if (closing) {
+        closeAnchor();
+      } else {
+        closeAnchor();
+        const hrefMatch: RegExpExecArray | null = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/iu.exec(rawAttrs ?? '');
+        const rawHref: string = hrefMatch ? (hrefMatch[1] ?? hrefMatch[2] ?? hrefMatch[3] ?? '') : '';
+        anchor = { href: safePasteHref(rawHref), text: '' };
+      }
+      continue;
+    }
+
+    if (tag === 'br') {
+      append(anchor ? ' ' : '\n');
+      continue;
+    }
+
+    if (closing && (tag === 'td' || tag === 'th')) {
+      append('\t');
+      continue;
+    }
+
+    if (closing && BLOCK_CLOSE_TAGS.has(tag)) {
+      if (anchor) append(' ');
+      else if (out && !out.endsWith('\n')) out += '\n';
+    }
+  }
+  closeAnchor();
+
+  if (convertedCount === 0) return null;
+  const cleaned: string = out
+    .replace(/[ \t]+\n/gu, '\n')
+    .replace(/\n[ \t]+/gu, '\n')
+    .replace(/\n{3,}/gu, '\n\n')
+    .trim();
+  return cleaned || null;
+}
+
+/** 将粘贴文本替换进选区并计算新光标位置 */
+export function applyTextPaste(value: string, start: number, end: number, inserted: string): TextEdit {
+  const from: number = Math.max(0, Math.min(start, value.length));
+  const to: number = Math.max(from, Math.min(end, value.length));
+  const next: string = value.slice(0, from) + inserted + value.slice(to);
+  const pos: number = from + inserted.length;
+  return { value: next, start: pos, end: pos };
+}
+
+/* ---------- UI-B2′：LiteComposer 首屏秒弹与同帧升格判定 ---------- */
+
+export function shouldStartLite(opts: {
+  desktop: boolean;
+  source: boolean;
+  hasDraft: boolean;
+  hasAttachments: boolean;
+  forceRich?: boolean;
+}): boolean {
+  if (opts.source || opts.forceRich) return false;
+  if (opts.hasDraft || opts.hasAttachments) return false;
+  return true;
+}
+
+export function shouldUpgradeLiteOnInput(opts: {
+  reason: 'focus' | 'change' | 'paste_rich' | 'drop' | 'action';
+  text?: string;
+}): boolean {
+  if (opts.reason === 'focus' || opts.reason === 'paste_rich' || opts.reason === 'drop' || opts.reason === 'action') {
+    return true;
+  }
+  return typeof opts.text === 'string' && opts.text.length > 0;
+}
+
+/* ---------- UI-B2′：排队消息合并、双击 Esc 与空框 ↑ 撤回 ---------- */
+
+export const ESC_DOUBLE_WINDOW_MS = 650;
+
+export interface QueuedItemLike {
+  id: string;
+  text: string;
+  created_at: number;
+  updated_at: number;
+}
+
+/** 合并服务端未消费排队列表与前端尚未同步回来的乐观排队项，剔除隐藏项并应用本地编辑覆盖 */
+export function mergeQueuedInputs<T extends QueuedItemLike>(
+  serverItems: readonly T[],
+  optimisticItems: readonly T[],
+  hiddenIds: ReadonlySet<string>,
+  textOverrides: Readonly<Record<string, string>>,
+): T[] {
+  const merged: T[] = [];
+  const seen = new Set<string>();
+  for (const it of serverItems) {
+    if (hiddenIds.has(it.id)) continue;
+    seen.add(it.id);
+    merged.push(textOverrides[it.id] !== undefined ? { ...it, text: textOverrides[it.id] } : it);
+  }
+  for (const opt of optimisticItems) {
+    if (seen.has(opt.id) || hiddenIds.has(opt.id)) continue;
+    merged.push(textOverrides[opt.id] !== undefined ? { ...opt, text: textOverrides[opt.id] } : opt);
+  }
+  return merged;
+}
+
+export type DoubleEscAction = 'none' | 'recall_queued' | 'stop_only';
+
+/**
+ * 双击 Esc 动作判定：
+ * - 有浮层/弹层阻断 -> 不处理；
+ * - 存在尚未被消费的排队消息 -> 撤回最近一条未消费排队消息；
+ * - 无未消费排队消息但正在运行且未在停止中 -> 仅停止当前轮，绝不撤回已消费消息。
+ */
+export function decideDoubleEscAction(opts: {
+  running: boolean;
+  stopping: boolean;
+  unconsumedQueuedCount: number;
+  hasBlockedOverlay: boolean;
+}): DoubleEscAction {
+  if (opts.hasBlockedOverlay) return 'none';
+  if (opts.unconsumedQueuedCount > 0) return 'recall_queued';
+  if (opts.running && !opts.stopping) return 'stop_only';
+  return 'none';
+}
+
+/** 空框按 ↑ 撤回最近一条未投递排队消息的门控判定 */
+export function canUpArrowRecall(opts: {
+  text: string;
+  hasAttachments: boolean;
+  hasBlockedOverlay: boolean;
+  unconsumedQueuedCount: number;
+}): boolean {
+  if (opts.hasBlockedOverlay) return false;
+  if (opts.hasAttachments) return false;
+  if (opts.text.trim().length > 0) return false;
+  return opts.unconsumedQueuedCount > 0;
+}
+
+/** 无损合入撤回文字：当前草稿为空时直接填入；非空时前置拼接不覆盖已有草稿 */
+export function mergeRecallIntoDraft(currentDraft: string, recalledText: string): string {
+  const rec: string = recalledText.trim();
+  if (!rec) return currentDraft;
+  const cur: string = currentDraft.trim();
+  if (!cur) return rec;
+  return `${rec}\n\n${currentDraft.replace(/^\s+/u, '')}`;
+}
+
+/* ---------- UI-B2′：原生 Canvas 标注几何纯函数 ---------- */
+
+export interface CropRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** 计算标注画布在舞台内的显示尺寸（等比缩放、不超过原图 1:1） */
+export function fitAnnotatorBox(
+  imgW: number,
+  imgH: number,
+  stageW: number,
+  stageH: number,
+): { width: number; height: number; scale: number } {
+  const iw: number = Math.max(1, imgW);
+  const ih: number = Math.max(1, imgH);
+  const sw: number = Math.max(1, stageW);
+  const sh: number = Math.max(1, stageH);
+  const scale: number = Math.min(1, sw / iw, sh / ih);
+  return {
+    width: Math.max(1, Math.round(iw * scale)),
+    height: Math.max(1, Math.round(ih * scale)),
+    scale,
+  };
+}
+
+/** 夹紧裁切框到原图范围内，并保证最小宽高不小于 minSize（不超过原图本身） */
+export function clampCropRect(rect: CropRect, imgW: number, imgH: number, minSize = 16): CropRect {
+  const maxW: number = Math.max(1, Math.round(imgW));
+  const maxH: number = Math.max(1, Math.round(imgH));
+  const minW: number = Math.min(minSize, maxW);
+  const minH: number = Math.min(minSize, maxH);
+  let x: number = Math.round(rect.x);
+  let y: number = Math.round(rect.y);
+  let w: number = Math.round(rect.w);
+  let h: number = Math.round(rect.h);
+  if (w < 0) {
+    x += w;
+    w = -w;
+  }
+  if (h < 0) {
+    y += h;
+    h = -h;
+  }
+  x = Math.max(0, Math.min(x, maxW - minW));
+  y = Math.max(0, Math.min(y, maxH - minH));
+  w = Math.max(minW, Math.min(w, maxW - x));
+  h = Math.max(minH, Math.min(h, maxH - y));
+  return { x, y, w, h };
+}
+
+/** 构造标注后的文件名（已带 `-标注` 时不重复拼接） */
+export function annotatedFileName(originalName: string, mime: string): string {
+  const ext: string = mime === 'image/jpeg' ? 'jpg' : 'png';
+  const dot: number = originalName.lastIndexOf('.');
+  const base: string = (dot > 0 ? originalName.slice(0, dot) : originalName) || '图片';
+  const stem: string = base.endsWith('-标注') ? base : `${base}-标注`;
+  return `${stem}.${ext}`;
+}

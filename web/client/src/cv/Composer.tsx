@@ -1,6 +1,6 @@
-import React, { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
-import { ArrowUp, AtSign, Code2, ExternalLink, FileText, Maximize2, MessagesSquare, Minimize2, Paperclip, Plus, RotateCw, Square, X } from 'lucide-react';
+import { AtSign, Code2, ExternalLink, FileText, Maximize2, MessagesSquare, Minimize2, Paperclip, Pencil, Plus, RotateCw, Square, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { SayFile, SayPayload, SlashCommandItem } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
@@ -9,10 +9,24 @@ import { peerUrlForTopic } from '@client/src/api/peer';
 import { addPending, getDraft, patchPending, setDraft, type PendingFile } from '@client/src/lib/conv-store';
 import { errorText } from '@client/src/lib/workbench-format';
 import { blobOf, localImage, useAttachments, type Attachment } from './attachments';
-import { fmtSize, isTouchOnly, listEnter, listIndent, NEWLINE_KEY, SEND_KEY, slashAt, type SlashTrigger, type TextEdit } from './composerText';
+import {
+  applyTextPaste,
+  fmtSize,
+  htmlLinksToMarkdown,
+  isTouchOnly,
+  listEnter,
+  listIndent,
+  NEWLINE_KEY,
+  SEND_KEY,
+  shouldStartLite,
+  slashAt,
+  type SlashTrigger,
+  type TextEdit,
+} from './composerText';
 import type { LaunchBox } from './launch';
 import { LaunchLine, LaunchNote, LaunchPanel } from './LaunchPanel';
 import { pref, setPref } from './lib';
+import { ComposerSendButton, LiteComposer, type LiteUpgradeEvent } from './LiteComposer';
 import { RichText, type EditHandle, type Trigger } from './RichText';
 import { mentionAt } from './room';
 import { mentionToken, plainMentions } from './mention';
@@ -20,6 +34,8 @@ import type { MentionAttrs } from './mention';
 import { STOPPING_WORD } from './opWords';
 import { ThemeLayer } from './ThemeLayer';
 import './composer.css';
+
+const ImageAnnotator = lazy(() => import('./ImageAnnotator'));
 
 /** 对话题说一句（发件箱 say）：先进“刚发出”的气泡，结果跟着发件行走。输入框和「继续」这类按钮共用。v20：可带附件（已传完的） */
 export function useSay(topicKey: string): (text: string, baseSeq: number, files?: SayFile[], opts?: { queue?: boolean }) => void {
@@ -125,8 +141,14 @@ export interface ComposerRoute {
   blocked?: string;
 }
 
-/** 一个附件小卡：图片缩略图、文件图标 + 名字 + 大小；传的时候有进度，失败能重试，随时能删 */
-const Chip: React.FC<{ a: Attachment; onRemove: () => void; onRetry: () => void; onOpen: () => void }> = ({ a, onRemove, onRetry, onOpen }) => (
+/** 一个附件小卡：图片缩略图、文件图标 + 名字 + 大小；传的时候有进度，失败能重试，随时能删；本地原图支持原位标注 */
+const Chip: React.FC<{
+  a: Attachment;
+  onRemove: () => void;
+  onRetry: () => void;
+  onOpen: () => void;
+  onAnnotate?: () => void;
+}> = ({ a, onRemove, onRetry, onOpen, onAnnotate }) => (
   <div className={`cp-att${a.phase === 'failed' ? ' bad' : ''}`} title={a.error ? `${a.name}：${a.error}` : a.name} data-testid="attachment">
     <button type="button" className="cp-open" onClick={onOpen} aria-label={`看 ${a.name}`} title={a.image ? '点开看大图' : blobOf(a.key) ? '在新标签页打开' : a.name}>
       {a.image && a.thumb ? <img src={a.thumb} alt="" className="cp-thumb" /> : <span className="cp-ficon"><FileText /></span>}
@@ -137,6 +159,11 @@ const Chip: React.FC<{ a: Attachment; onRemove: () => void; onRetry: () => void;
         {a.phase === 'uploading' ? `传 ${Math.round(a.progress * 100)}%` : a.phase === 'failed' ? '没传上' : fmtSize(a.size)}
       </span>
     </span>
+    {onAnnotate ? (
+      <button type="button" className="cp-x" onClick={onAnnotate} aria-label={`标注 ${a.name}`} title="标注图片（框选/箭头/马赛克/裁切）" data-testid="att-annotate">
+        <Pencil />
+      </button>
+    ) : null}
     {a.phase === 'failed' ? (
       <button type="button" className="cp-x" onClick={onRetry} aria-label={`重传 ${a.name}`} title="重传">
         <RotateCw />
@@ -150,7 +177,13 @@ const Chip: React.FC<{ a: Attachment; onRemove: () => void; onRetry: () => void;
 );
 
 /** 草稿附件里的图点开看大图：有原文件就看原图，刷新过页面只剩小图；Esc、点空白处关，左右键换一张 */
-const DraftLightbox: React.FC<{ items: Attachment[]; at: number; onAt: (i: number) => void; onClose: () => void }> = ({ items, at, onAt, onClose }) => {
+const DraftLightbox: React.FC<{
+  items: Attachment[];
+  at: number;
+  onAt: (i: number) => void;
+  onAnnotate?: (key: string) => void;
+  onClose: () => void;
+}> = ({ items, at, onAt, onAnnotate, onClose }) => {
   const a: Attachment = items[at];
   const n: number = items.length;
   const [url, setUrl] = useState<string>('');
@@ -181,6 +214,20 @@ const DraftLightbox: React.FC<{ items: Attachment[]; at: number; onAt: (i: numbe
         <div className="lbx-top" onClick={(e: React.MouseEvent) => e.stopPropagation()}>
           <span className="lbx-n">{n > 1 ? `${at + 1} / ${n}` : ''}</span>
           <span className="lbx-note">{a.name}{blobOf(a.key) ? '' : '（刷新过页面，只剩小图）'}</span>
+          {onAnnotate && blobOf(a.key) ? (
+            <button
+              type="button"
+              className="lbx-btn"
+              onClick={() => {
+                onClose();
+                onAnnotate(a.key);
+              }}
+              title="标注这张图片"
+              aria-label="标注图片"
+            >
+              <Pencil />
+            </button>
+          ) : null}
           {url && blobOf(a.key) ? (
             <a className="lbx-btn" href={url} target="_blank" rel="noreferrer" title="新标签页打开"><ExternalLink /></a>
           ) : null}
@@ -238,7 +285,11 @@ export const Composer: React.FC<{
   harness?: string;
   /** 停止键的说明（只有子 Agent 在做时写“停止 N 个子 Agent”）；不给就是停止这一轮 */
   stopTitle?: string;
-}> = ({ topicKey, maxSeq, placeholder: basePlaceholder, hint, onStop, stopping = false, extra, config, value, onValue, onSubmit, canSubmit, sendLabel: baseLabel = '发送', inputRef, launch, route, launchOnly = false, liveMode, queuedSlot, onQueueEnqueue, onSent, harness, stopTitle }) => {
+  /** 空框按 ↑ 撤回最近一条未投递排队消息 */
+  onUpArrowRecall?: () => boolean;
+  /** 双击 Esc 倒计时提示文字（高亮显示在底栏/输入栏上方） */
+  escHint?: string;
+}> = ({ topicKey, maxSeq, placeholder: basePlaceholder, hint, onStop, stopping = false, extra, config, value, onValue, onSubmit, canSubmit, sendLabel: baseLabel = '发送', inputRef, launch, route, launchOnly = false, liveMode, queuedSlot, onQueueEnqueue, onSent, harness, stopTitle, onUpArrowRecall, escHint }) => {
   const [own, setOwn] = useState<string>(() => getDraft(topicKey));
   const text: string = value ?? own;
   const desktop: boolean = useIsDesktop();
@@ -260,8 +311,29 @@ export const Composer: React.FC<{
     setPref('composer_source', v ? '1' : '0');
     setSourceState(v);
   };
+  /** 首屏轻量模式（UI-B2′）：未聚焦且无草稿/附件时先挂 LiteComposer，触发交互即同帧升格 */
+  const [upgraded, setUpgraded] = useState<boolean>(() => !shouldStartLite({
+    desktop,
+    source: pref('composer_source', '0') === '1',
+    hasDraft: Boolean((value ?? getDraft(topicKey)).length),
+    hasAttachments: att.items.length > 0,
+  }));
+  const isLite: boolean = !upgraded && shouldStartLite({
+    desktop,
+    source,
+    hasDraft: text.length > 0,
+    hasAttachments: att.items.length > 0,
+  });
+  const pendingUpgradeRef = useRef<{
+    focus?: boolean;
+    caret?: { start: number; end: number };
+    insertText?: string;
+    mentionArgs?: { attrs: MentionAttrs; range?: Trigger };
+    afterAction?: 'at' | 'council';
+  } | null>(null);
   const [drag, setDrag] = useState<boolean>(false);
   const [viewing, setViewing] = useState<number | null>(null);
+  const [annotatingKey, setAnnotatingKey] = useState<string | null>(null);
   /** 手机：加号点开的小菜单（图片或文件、@ 模型） */
   const [plusOpen, setPlusOpen] = useState<boolean>(false);
   const plusRef = useRef<HTMLDivElement | null>(null);
@@ -288,11 +360,21 @@ export const Composer: React.FC<{
   /** 改写后要放回的光标（列表续行、缩进） */
   const caret = useRef<{ start: number; end: number } | null>(null);
   const focus = (): void => {
+    if (isLite) {
+      pendingUpgradeRef.current = { ...(pendingUpgradeRef.current ?? {}), focus: true };
+      setUpgraded(true);
+      return;
+    }
     if (source) localRef.current?.focus();
     else rich.current?.focus();
   };
   // 插字：边写边渲染时交给编辑器（走它的 onUpdate），源码框直接改值、光标放到最后
   const insert = (s: string): void => {
+    if (isLite) {
+      pendingUpgradeRef.current = { ...(pendingUpgradeRef.current ?? {}), focus: true, insertText: s };
+      setUpgraded(true);
+      return;
+    }
     if (!source) {
       rich.current?.insert(s);
       return;
@@ -305,6 +387,11 @@ export const Composer: React.FC<{
   };
   // 源码模式：把“@查询词”（或光标处）换成胶囊记号
   const mention = (attrs: MentionAttrs, range?: Trigger): void => {
+    if (isLite) {
+      pendingUpgradeRef.current = { ...(pendingUpgradeRef.current ?? {}), focus: true, mentionArgs: { attrs, range } };
+      setUpgraded(true);
+      return;
+    }
     if (!source) {
       rich.current?.mention(attrs, range);
       return;
@@ -325,6 +412,64 @@ export const Composer: React.FC<{
     else setOwn(v);
     setDraft(topicKey, v);
   };
+  const handleLiteUpgrade = (ev: LiteUpgradeEvent): void => {
+    if (ev.text !== undefined && ev.text !== text) {
+      change(ev.text);
+    }
+    if (ev.openSource) setSource(true);
+    if (ev.openBig) setBig(true);
+    pendingUpgradeRef.current = {
+      focus: ev.focus ?? true,
+      caret: ev.caret,
+      afterAction: ev.afterAction,
+    };
+    setUpgraded(true);
+  };
+  useLayoutEffect(() => {
+    if (isLite || !pendingUpgradeRef.current) return;
+    const pending = pendingUpgradeRef.current;
+    pendingUpgradeRef.current = null;
+    if (pending.insertText) {
+      if (source) {
+        const v: string = text + pending.insertText;
+        change(v);
+        route?.onTrigger?.(mentionTrigger(v, v.length));
+        caret.current = { start: v.length, end: v.length };
+        localRef.current?.focus();
+      } else {
+        rich.current?.insert(pending.insertText);
+      }
+      return;
+    }
+    if (pending.mentionArgs) {
+      mention(pending.mentionArgs.attrs, pending.mentionArgs.range);
+      return;
+    }
+    if (pending.afterAction === 'at') {
+      route?.onAtClick?.();
+      return;
+    }
+    if (pending.focus) {
+      if (source) {
+        localRef.current?.focus();
+        if (pending.caret && localRef.current) {
+          localRef.current.setSelectionRange(pending.caret.start, pending.caret.end);
+        }
+      } else {
+        rich.current?.focus();
+        if (text) {
+          const pos: number = pending.caret?.end ?? text.length;
+          const st: SlashTrigger | null = slashAt(text, pos);
+          if (st) {
+            setSlashTrig(st);
+            setSlashIdx(0);
+          }
+          const mt: Trigger | null = mentionTrigger(text, pos);
+          if (mt) route?.onTrigger?.(mt);
+        }
+      }
+    }
+  });
   const activeHarness: string = fresh
     ? (box?.data.models.find((m) => m.key === box.sel.model)?.harness ?? '')
     : (harness ?? '');
@@ -367,7 +512,25 @@ export const Composer: React.FC<{
     }
     return false;
   };
-  const mergedKeys = (e: KeyLike): boolean => slashKeys(e) || !!route?.keys?.(e);
+  const mergedKeys = (e: KeyLike): boolean => {
+    if (slashKeys(e) || route?.keys?.(e)) return true;
+    const ke = e as Partial<KeyboardEvent>;
+    if (
+      e.key === 'ArrowUp'
+      && !e.metaKey
+      && !e.ctrlKey
+      && !ke.altKey
+      && !ke.shiftKey
+      && !big
+      && !text.trim()
+      && att.items.length === 0
+      && onUpArrowRecall?.()
+    ) {
+      e.preventDefault();
+      return true;
+    }
+    return false;
+  };
   const placeholder: string = fresh ? '写下要开的新话题：要做什么' : basePlaceholder;
   const sendLabel: string = fresh ? '开始任务' : liveMode && !onSubmit ? (liveMode.mode === 'queue' ? '加入队列' : '插入本轮') : baseLabel;
   // 开新话题、答题时不带附件
@@ -393,15 +556,24 @@ export const Composer: React.FC<{
       el.style.overflowY = 'auto';
       return;
     }
-    el.style.height = 'auto';
     const max: number = fit(Math.round(vh * (desktop ? 0.4 : 0.3)));
+    if (!text) {
+      el.style.height = '';
+      el.style.maxHeight = `${max}px`;
+      el.style.overflowY = 'hidden';
+      el.scrollTop = 0;
+      return;
+    }
+    el.style.maxHeight = `${max}px`;
+    el.style.height = 'auto';
     const want: number = el.scrollHeight + 2;
     el.style.height = `${Math.min(want, max)}px`;
     el.style.overflowY = want > max ? 'auto' : 'hidden';
-  }, [big, desktop, source]);
+    if (want <= max) el.scrollTop = 0;
+  }, [big, desktop, source, text]);
   useLayoutEffect(() => {
     syncHeight();
-  }, [syncHeight, text, room, att.items.length]);
+  }, [syncHeight, text, room, att.items.length, isLite]);
   useEffect(() => {
     const conv: Element | null | undefined = (source ? localRef.current : rich.current?.box())?.closest('.conv');
     if (!conv || typeof ResizeObserver === 'undefined') return undefined;
@@ -444,6 +616,8 @@ export const Composer: React.FC<{
     change('');
     att.clear();
     setBig(false);
+    setSlashTrig(null);
+    window.requestAnimationFrame(() => syncHeight());
   };
   const submit = (): void => {
     if (box && fresh) {
@@ -537,9 +711,33 @@ export const Composer: React.FC<{
   };
   const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>): void => {
     const files: File[] = Array.from(e.clipboardData?.files ?? []);
-    if (!files.length) return;
+    if (files.length) {
+      e.preventDefault();
+      addFiles(files);
+      return;
+    }
+    const html: string = e.clipboardData?.getData('text/html') ?? '';
+    const plain: string = e.clipboardData?.getData('text/plain') ?? '';
+    const md: string | null = htmlLinksToMarkdown(html, plain);
+    if (md === null) return;
     e.preventDefault();
-    addFiles(files);
+    const el: HTMLTextAreaElement = e.currentTarget;
+    const edit: TextEdit = applyTextPaste(el.value, el.selectionStart ?? el.value.length, el.selectionEnd ?? el.value.length, md);
+    caret.current = { start: edit.start, end: edit.end };
+    change(edit.value);
+  };
+  const onRichPasteCapture = (e: React.ClipboardEvent<HTMLDivElement>): void => {
+    if (source) return;
+    const files: File[] = Array.from(e.clipboardData?.files ?? []);
+    if (files.length) return;
+    const html: string = e.clipboardData?.getData('text/html') ?? '';
+    const plain: string = e.clipboardData?.getData('text/plain') ?? '';
+    const md: string | null = htmlLinksToMarkdown(html, plain);
+    if (md === null) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const inserted: boolean = typeof document.execCommand === 'function' && document.execCommand('insertText', false, md);
+    if (!inserted) rich.current?.insert(md);
   };
   const dropProps = {
     onDragOver: (e: React.DragEvent): void => {
@@ -559,22 +757,24 @@ export const Composer: React.FC<{
     },
   };
   const area = !source ? (
-    <RichText
-      ref={rich}
-      value={text}
-      onChange={change}
-      placeholder={placeholder}
-      onSubmit={submit}
-      onKey={mergedKeys}
-      onTrigger={route?.onTrigger}
-      onSlashTrigger={(t: SlashTrigger | null) => {
-        setSlashTrig(t);
-        if (t) setSlashIdx(0);
-      }}
-      onLayout={syncHeight}
-      onFiles={addFiles}
-      className={big ? 'big' : undefined}
-    />
+    <div className="cp-richwrap" onPasteCapture={onRichPasteCapture}>
+      <RichText
+        ref={rich}
+        value={text}
+        onChange={change}
+        placeholder={placeholder}
+        onSubmit={submit}
+        onKey={mergedKeys}
+        onTrigger={route?.onTrigger}
+        onSlashTrigger={(t: SlashTrigger | null) => {
+          setSlashTrig(t);
+          if (t) setSlashIdx(0);
+        }}
+        onLayout={syncHeight}
+        onFiles={addFiles}
+        className={big ? 'big' : undefined}
+      />
+    </div>
   ) : (
     <textarea
       ref={localRef}
@@ -622,12 +822,49 @@ export const Composer: React.FC<{
       window.setTimeout(() => URL.revokeObjectURL(u), 60000);
     } else toast.message('刷新过页面，这个文件只留了名字；发出后 Covey 那边照样拿得到');
   };
+  const annotatingAtt: Attachment | undefined = annotatingKey
+    ? att.items.find((a: Attachment) => a.key === annotatingKey)
+    : undefined;
+  const annotatingFile: File | undefined = annotatingAtt ? blobOf(annotatingAtt.key) : undefined;
   const chips = att.items.length ? (
     <div className="cp-atts">
       {att.items.map((a: Attachment) => (
-        <Chip key={a.key} a={a} onRemove={() => att.remove(a.key)} onRetry={() => att.retry(a.key)} onOpen={() => openChip(a)} />
+        <Chip
+          key={a.key}
+          a={a}
+          onRemove={() => att.remove(a.key)}
+          onRetry={() => att.retry(a.key)}
+          onOpen={() => openChip(a)}
+          onAnnotate={a.image && blobOf(a.key) ? () => setAnnotatingKey(a.key) : undefined}
+        />
       ))}
-      {viewing !== null && images[viewing] ? <DraftLightbox items={images} at={viewing} onAt={setViewing} onClose={() => setViewing(null)} /> : null}
+      {viewing !== null && images[viewing] ? (
+        <DraftLightbox
+          items={images}
+          at={viewing}
+          onAt={setViewing}
+          onAnnotate={(key: string) => setAnnotatingKey(key)}
+          onClose={() => setViewing(null)}
+        />
+      ) : null}
+      {annotatingAtt && annotatingFile ? (
+        <Suspense fallback={null}>
+          <ImageAnnotator
+            file={annotatingFile}
+            name={annotatingAtt.name}
+            onClose={() => setAnnotatingKey(null)}
+            onSave={(nextFile: File) => {
+              const err: string = att.replace(annotatingAtt.key, nextFile);
+              if (err) {
+                toast.error(err);
+                return;
+              }
+              setAnnotatingKey(null);
+              toast.message('已应用图片标注');
+            }}
+          />
+        </Suspense>
+      ) : null}
     </div>
   ) : null;
   const fileInput = (
@@ -671,12 +908,12 @@ export const Composer: React.FC<{
       type="button"
       className={`mc-invite${route.councilActive ? ' open' : ''}`}
       onClick={route.onCouncilClick}
-      aria-label={route.councilActive ? '查看进行中的讨论聊天室' : '开启多模型讨论聊天室'}
-      title={route.councilActive ? '当前话题有正在进行的讨论聊天室，点击定位查看' : '独立开启多模型讨论聊天室（选主持人与 2–4 位嘉宾围绕议题交锋）'}
+      aria-label={route.councilActive ? '查看正在聊的讨论聊天室' : '开启多模型讨论聊天室'}
+      title={route.councilActive ? '当前话题有正在聊的讨论聊天室，点击定位查看' : '独立开启多模型讨论聊天室（选主持人与 2–4 位嘉宾围绕议题交锋）'}
       data-testid="council-open-btn"
     >
       <MessagesSquare />
-      {route.councilActive ? '讨论室进行中' : '讨论室'}
+      {route.councilActive ? '讨论室在聊' : '讨论室'}
     </button>
   ) : null;
   const tools = (
@@ -738,6 +975,34 @@ export const Composer: React.FC<{
       </button>
     </span>
   ) : null;
+  if (isLite) {
+    return (
+      <LiteComposer
+        desktop={desktop}
+        placeholder={placeholder}
+        hint={hint}
+        escHint={escHint}
+        extra={extra}
+        config={config}
+        box={box}
+        fresh={fresh}
+        launchOnly={launchOnly}
+        route={route}
+        queuedSlot={queuedSlot}
+        modeToggle={modeToggle}
+        noFiles={noFiles}
+        sendable={sendable}
+        sendLabel={sendLabel}
+        onStop={onStop}
+        stopping={stopping}
+        stopTitle={stopTitle}
+        onSubmit={submit}
+        onFiles={addFiles}
+        onUpArrowRecall={onUpArrowRecall}
+        onUpgrade={handleLiteUpgrade}
+      />
+    );
+  }
   if (!desktop) {
     const canExtra: boolean = !fresh && !!(route?.onAtClick || route?.onCouncilClick);
     // 没字没附件、也没有可提交的回答时，这个位置才是停止
@@ -749,6 +1014,7 @@ export const Composer: React.FC<{
         {box && fresh && !launchOnly ? <LaunchNote box={box} /> : null}
         {config ? <div className="mcfg">{config}</div> : null}
         {queuedSlot}
+        {escHint ? <div className="cp-esc-banner" role="status">{escHint}</div> : null}
         {slashPopup}
         {modeToggle ? <div className="mcqmode">{modeToggle}</div> : null}
         {route?.top ? <div className="mcroute">{route.top}</div> : null}
@@ -806,7 +1072,7 @@ export const Composer: React.FC<{
                       route.onCouncilClick?.();
                     }}
                   >
-                    <MessagesSquare /> {route.councilActive ? '查看进行中的讨论室' : '讨论聊天室'}
+                    <MessagesSquare /> {route.councilActive ? '查看正在聊的讨论室' : '讨论聊天室'}
                   </button>
                 ) : null}
               </div>
@@ -815,24 +1081,17 @@ export const Composer: React.FC<{
           <div className="in" style={{ padding: '6px 14px', display: 'flex', alignItems: 'center' }}>
             {area}
           </div>
-          {showStop ? (
-            <button
-              type="button"
-              className={`send mstop${stopping ? ' stopping' : ''}`}
-              onClick={stopping ? undefined : onStop}
-              disabled={stopping}
-              aria-busy={stopping}
-              aria-label={stopping ? '正在停' : stopTitle || '停止'}
-              title={stopping ? STOPPING_WORD : `${stopTitle || '停止这一轮'}（打字后这里变回发送）`}
-              style={{ border: 0 }}
-            >
-              <Square />
-            </button>
-          ) : (
-            <button type="button" className="send" onClick={submit} disabled={!sendable} aria-label={sendLabel} title={route?.blocked || route?.title || sendLabel} style={{ border: 0 }}>
-              <ArrowUp />
-            </button>
-          )}
+          <ComposerSendButton
+            mobile
+            showStop={showStop}
+            stopping={stopping}
+            onStop={onStop}
+            stopTitle={stopTitle}
+            sendable={sendable}
+            sendLabel={sendLabel}
+            sendTitle={route?.blocked || route?.title || sendLabel}
+            onSubmit={submit}
+          />
         </div>
       </>
     );
@@ -857,7 +1116,11 @@ export const Composer: React.FC<{
           {config ?? <span className="t3" style={{ fontSize: 12 }}>{extra}</span>}
           {config && extra ? <span className="t3 cp-extra" style={{ fontSize: 12 }}>{extra}</span> : null}
           <span className="sp" />
-          <span className="cp-kbhint" title={`${SEND_KEY} 发送 · ${NEWLINE_KEY} 换行`}>{hint ?? `${SEND_KEY} 发送`}</span>
+          {escHint ? (
+            <span className="cp-kbhint cp-esc-warn" role="status">{escHint}</span>
+          ) : (
+            <span className="cp-kbhint" title={`${SEND_KEY} 发送 · ${NEWLINE_KEY} 换行`}>{hint ?? `${SEND_KEY} 发送`}</span>
+          )}
           {modeToggle}
           {tools}
           {onStop || stopping ? (
@@ -873,10 +1136,13 @@ export const Composer: React.FC<{
               <Square /> {stopping ? STOPPING_WORD : '停止'}
             </button>
           ) : null}
-          <button type="button" className="send" onClick={submit} disabled={!sendable} aria-label={sendLabel} title={route?.blocked || `${route?.title ? `${route.title}：` : ''}${sendLabel}（${SEND_KEY}）`} style={{ border: 0 }}>
-            <ArrowUp />
-            <span className="send-lbl">{sendLabel}</span>
-          </button>
+          <ComposerSendButton
+            mobile={false}
+            sendable={sendable}
+            sendLabel={sendLabel}
+            sendTitle={route?.blocked || `${route?.title ? `${route.title}：` : ''}${sendLabel}（${SEND_KEY}）`}
+            onSubmit={submit}
+          />
         </div>
         {drag ? <div className="cp-drop">松开就加进附件</div> : null}
       </div>

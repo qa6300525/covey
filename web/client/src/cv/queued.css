@@ -211,3 +211,135 @@
   width: 15px;
   height: 15px;
 }
+
+/* UI-B2′ 手机端/全屏编辑排队消息浮层与已出队草稿保留条 */
+.cv .qt-gone-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--wait) 42%, var(--line2));
+  background: color-mix(in srgb, var(--wait) 10%, var(--s2));
+  color: var(--wait);
+  font-size: 12px;
+}
+
+.cv .qt-gone-bar svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+}
+
+.cv .qt-fs-wrap {
+  position: fixed;
+  inset: 0;
+  z-index: var(--z-modal, 60);
+  display: flex;
+  flex-direction: column;
+  background: var(--s1);
+  color: var(--t1);
+  padding-top: env(safe-area-inset-top, 0px);
+  padding-bottom: env(safe-area-inset-bottom, 0px);
+}
+
+.cv.kb-open .qt-fs-wrap {
+  top: var(--app-top, 0px);
+  height: var(--app-h, 100dvh);
+  bottom: auto;
+  padding-bottom: 0;
+}
+
+.cv .qt-fs-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 52px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--line);
+  background: var(--s1);
+}
+
+.cv .qt-fs-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--t1);
+}
+
+.cv .qt-fs-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  padding: 12px;
+}
+
+.cv .qt-fs-ta {
+  flex: 1 1 auto;
+  width: 100%;
+  min-height: 100%;
+  resize: none;
+  border: 1px solid var(--line2);
+  border-radius: 12px;
+  padding: 12px 14px;
+  background: var(--s2);
+  color: var(--t1);
+  font: inherit;
+  font-size: 16px;
+  line-height: 1.55;
+  outline: none;
+}
+
+.cv .qt-fs-ta:focus {
+  border-color: var(--a1);
+  background: var(--s1);
+}
+
+.cv .qt-fs-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px 10px;
+  border-top: 1px solid var(--line);
+  background: var(--s1);
+}
+
+.cv .qt-fs-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 40px;
+  padding: 0 14px;
+  border-radius: 10px;
+  border: 1px solid var(--line2);
+  background: var(--s2);
+  color: var(--t1);
+  font-size: 13.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.cv .qt-fs-btn svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+}
+
+.cv .qt-fs-btn.pri {
+  border-color: var(--a1);
+  background: var(--a1);
+  color: #fff;
+}
+
+@media (max-width: 767px) {
+  .cv .qt-fs-btn {
+    min-height: 44px;
+    padding: 0 14px;
+  }
+}

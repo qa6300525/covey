@@ -179,11 +179,12 @@ async function upload(conv: string, key: string, f: File, name: string, peer?: s
 /** 附件的原文件（这次打开页面以来加的才有） */
 export const blobOf = (key: string): File | undefined => blobs.get(key);
 
-/** 一个对话（conv：话题、管家、负责人的 key）的草稿附件：add 选进来就开始传，remove 删掉，retry 重传失败的，clear 发出后清空 */
+/** 一个对话（conv：话题、管家、负责人的 key）的草稿附件：add 选进来就开始传，remove 删掉，replace 原位替换并重传，retry 重传失败的，clear 发出后清空 */
 export function useAttachments(conv: string, peerUrl?: string): {
   items: Attachment[];
   add: (files: FileList | File[]) => string;
   remove: (key: string) => void;
+  replace: (key: string, file: File) => string;
   retry: (key: string) => void;
   clear: () => void;
   ready: boolean;
@@ -231,6 +232,34 @@ export function useAttachments(conv: string, peerUrl?: string): {
     blobs.delete(key);
     setList(conv, (cur: Attachment[]) => cur.filter((a: Attachment) => a.key !== key));
   };
+  const replace = (key: string, file: File): string => {
+    if (!file.size) return `${file.name} 是空文件，未替换`;
+    if (file.size > UPLOAD_MAX_BYTES) return `${file.name} 超过 ${UPLOAD_MAX_BYTES / 1024 / 1024} MB，未替换`;
+    const curItem: Attachment | undefined = getAttachments(conv).find((x: Attachment) => x.key === key);
+    if (!curItem) return '原附件已移除';
+    const name: string = nameOf(file);
+    const mime: string = file.type || 'image/png';
+    const image: boolean = mime.startsWith('image/');
+    blobs.set(key, file);
+    patch(conv, key, {
+      name,
+      mime,
+      size: file.size,
+      image,
+      phase: 'uploading',
+      progress: 0,
+      error: undefined,
+      file: undefined,
+      at: Date.now(),
+    });
+    if (image) {
+      void thumbOf(file).then((thumb?: string) => {
+        if (thumb && blobs.get(key) === file) patch(conv, key, { thumb });
+      });
+    }
+    void upload(conv, key, file, name, peerUrl);
+    return '';
+  };
   const retry = (key: string): void => {
     const f: File | undefined = blobs.get(key);
     const a: Attachment | undefined = items.find((x: Attachment) => x.key === key);
@@ -242,5 +271,5 @@ export function useAttachments(conv: string, peerUrl?: string): {
   };
   const ready: boolean = items.every((a: Attachment) => a.phase === 'done');
   const files: SayFile[] = items.filter((a: Attachment) => a.file).map((a: Attachment) => a.file as SayFile);
-  return { items, add, remove, retry, clear, ready, files };
+  return { items, add, remove, replace, retry, clear, ready, files };
 }
