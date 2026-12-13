@@ -195,8 +195,8 @@ test('UI-B2′：组件结构、独占文件、手机 46px 圆形发送键、懒
   assert.match(queuedSrc, /data-testid="queued-fullscreen-editor"/u);
   assert.match(queuedCss, /\.cv \.qt-fs-wrap\b/u);
 
-  // Conversation 接入双击 Esc 与空框 ↑ 撤回，且恢复 room.test.mjs 契约
+  // Conversation 接入双击 Esc 与空框 ↑ 撤回，且与 room.test.mjs（a15aa7f0）契约一致
   assert.match(convSrc, /decideDoubleEscAction\(/u);
   assert.match(convSrc, /canUpArrowRecall\(/u);
-  assert.match(convSrc, /waiting && !butler && topic\?\.kind !== 'lead' \? '写你的回答'/u);
+  assert.match(convSrc, /waiting && !butler && topic\?\.kind !== 'lead' \? '写你的回答或补充'/u);
 });

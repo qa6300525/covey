@@ -1053,7 +1053,7 @@ export const Conversation: React.FC<{
             onValue={onText}
             inputRef={input}
             placeholder={
-              waiting && !butler && topic?.kind !== 'lead' ? '写你的回答'
+              waiting && !butler && topic?.kind !== 'lead' ? '写你的回答或补充'
                 : mode === 'topic' && subOnly && !butler
                   ? (desktop ? '子 Agent 还在做：回车加入队列，等它交回、主模型看完再发' : '加入队列，子 Agent 交回后再发…')
                   : mode === 'topic' && running && !butler && liveMode === 'queue'
