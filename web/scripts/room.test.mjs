@@ -137,8 +137,8 @@ test('专项页的负责人对话接上了负责人自己的题：顶上“等�
   assert.doesNotMatch(src, /question: null, outbox: rq\.data\.outbox/u);
   assert.match(src, /roomQuestion\(!!room\.lead, tq\.data/u);
   assert.match(src, /room\?\.lead && asking \? <AskBand q=\{asking\} \/>/u);
-  // 负责人在等你时输入框不写“写你的回答”：不引用问题卡对它说的话是它新的一轮，题照旧等着（和飞书一样）
-  assert.match(src, /waiting && !butler && topic\?\.kind !== 'lead' \? '写你的回答'/u);
+  // 负责人在等你时输入框不写“写你的回答或补充”：不引用问题卡对它说的话是它新的一轮，题照旧等着（和飞书一样）
+  assert.match(src, /waiting && !butler && topic\?\.kind !== 'lead' \? '写你的回答或补充'/u);
 });
 
 test('负责人/专项已结束或已有更新终态轮次时，过滤空占位僵尸 running 气泡并结算带正文旧 running 行，不误伤新启动的真实 running（T228）', () => {
