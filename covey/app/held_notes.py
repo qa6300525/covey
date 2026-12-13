@@ -29,6 +29,7 @@ from covey.core.state import keyed_json_path, write_private_text
 from covey.core.history_storage import append_history
 from covey.core.store import directory_store
 from covey.feishu.messenger import CardAbout
+from covey.feishu.transport import is_ambiguous_failure, last_failure, set_failure
 
 IN_FLIGHT = "回答正在发送，稍后再操作这条补充"
 
@@ -117,12 +118,19 @@ class HeldNotes:
                     current["card_message_id"] = card_message
                     write_private_text(path, json.dumps(current, ensure_ascii=False))
             intent.mark_io_started()
+            set_failure(None)
             if not self.messenger.publish_card(ctx, chat, mid, note_card(record), on_sent=remember, voice=self.voice,
                                                about=CardAbout("暂存卡", quiet=True)):  # The line below says it.
-                self.messenger.reply(ctx, chat, f"这条消息还没发给模型：{waiting_text(record)}还没答，提交回答时会一起带上。"
-                                     + ANSWER_REQUIRED,
-                                     self.voice.key("note-held", mid), voice=self.voice)
-            intent.commit()
+                failure = last_failure()
+                if is_ambiguous_failure(failure):
+                    intent.mark_uncertain(reason=getattr(failure, "category", "") or "ambiguous_held_note_card")
+                else:
+                    self.messenger.reply(ctx, chat, f"这条消息还没发给模型：{waiting_text(record)}还没答，提交回答时会一起带上。"
+                                         + ANSWER_REQUIRED,
+                                         self.voice.key("note-held", mid), voice=self.voice)
+                    intent.abort()
+            else:
+                intent.commit()
 
     def change_note(self, ctx, token, expected=None, **changes):
         """Apply ``changes`` under the note's lock; with ``expected``, only while its status is one of

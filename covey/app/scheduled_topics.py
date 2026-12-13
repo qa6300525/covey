@@ -100,13 +100,34 @@ class ScheduledTopics:
         slot_hint = records.due(rule["weekdays"], rule["minute"], now, None, catch_up=rule["catch_up"])
         if slot_hint is None:
             return
-        with run_dir.inflight_intent(
-            ctx.state_dir, kind="scheduled_topic", key=f"{rule_id}-{int(slot_hint)}",
-            detail=f"scheduled topic {rule_id}",
-            shutdown=getattr(self.runtime, "shutdown", None),
-        ) as sched_intent:
-            if sched_intent is None:
-                return  # Restart gate active: leave slot unclaimed for the next Bridge.
+        try:
+            sched_intent = run_dir.begin_inflight_intent(
+                ctx.state_dir, kind="scheduled_topic", key=f"{rule_id}-{int(slot_hint)}",
+                detail=f"scheduled topic {rule_id}",
+                shutdown=getattr(self.runtime, "shutdown", None),
+            )
+        except run_dir.UncertainIntentError:
+            self.runtime.log(f"scheduled topic rule={rule_id} slot={int(slot_hint)} left uncertain; skipped without replay")
+            return
+        if sched_intent is None:
+            return  # Restart gate active: leave slot unclaimed for the next Bridge.
+        try:
+            with run_dir.track_intent(sched_intent):
+                self._run_rule_claimed(ctx, rule, rule_id, now, claim, reserve_slot, sched_intent)
+        except BaseException as exc:
+            if not sched_intent.settled:
+                if sched_intent.io_started:
+                    sched_intent.mark_uncertain(reason=type(exc).__name__)
+                else:
+                    sched_intent.abort()
+            raise
+        else:
+            if not sched_intent.settled:
+                sched_intent.commit()
+
+    def _run_rule_claimed(self, ctx, rule, rule_id: str, now: float, claim: dict, reserve_slot, sched_intent) -> None:
+        from covey.core import run_dir
+        if True:
             records.update_state(ctx.state_dir, reserve_slot)
             if claim["uncertain"]:
                 stamp = datetime.datetime.fromtimestamp(claim["slot"], records.ZONE).strftime("%Y-%m-%d %H:%M")
@@ -170,13 +191,16 @@ class ScheduledTopics:
             except run_dir.RestartGateBlockedError:
                 if not sched_intent.io_started:
                     self._clear_pending(ctx.state_dir, rule_id, slot)
+                    sched_intent.abort()
                     return
                 self._settle(ctx.state_dir, rule_id, slot, status="uncertain", request_id=req_id,
                              error="RestartGateBlockedError")
+                sched_intent.mark_uncertain(reason="RestartGateBlockedError")
                 return
             except Exception as exc:  # noqa: BLE001 - network/send uncertainty must never replay
                 self._settle(ctx.state_dir, rule_id, slot, status="uncertain", request_id=req_id,
                              error=f"{type(exc).__name__}: {exc}")
+                sched_intent.mark_uncertain(reason=type(exc).__name__)
                 self.runtime.log(f"scheduled topic rule={rule_id} uncertain: {type(exc).__name__}")
                 return
 
@@ -201,13 +225,21 @@ class ScheduledTopics:
                 # Transient: private chat not known yet or deferred before I/O; clear pending without advancing last_slot.
                 self._clear_pending(ctx.state_dir, rule_id, slot)
                 return
+            if isinstance(answer, dict) and (data.get("uncertain") or answer.get("uncertain")):
+                self._settle(ctx.state_dir, rule_id, slot, status="uncertain", request_id=req_id,
+                             topic_id=topic_id, label=label, error=err_text)
+                sched_intent.mark_uncertain(reason=err_text)
+                self.runtime.log(f"scheduled topic rule={rule_id} uncertain: {err_text}")
+                return
             if topic_id:
                 # Topic was opened but first turn or follow-up failed: uncertain, do not auto-replay.
                 self._settle(ctx.state_dir, rule_id, slot, status="uncertain", request_id=req_id,
                              topic_id=topic_id, label=label, error=err_text)
+                sched_intent.mark_uncertain(reason=err_text)
                 self.runtime.log(f"scheduled topic rule={rule_id} partial/uncertain topic={label or topic_id[:8]}: {err_text}")
                 return
             self._settle(ctx.state_dir, rule_id, slot, status="failed", error=err_text)
+            sched_intent.abort()
             self.runtime.log(f"scheduled topic rule={rule_id} failed: {err_text}")
 
     def _clear_pending(self, state_dir, rule_id: str, slot: float) -> None:

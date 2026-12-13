@@ -20,7 +20,7 @@ from covey.app import model_usage
 from covey.app.topics import route_locked, topic_target
 from covey.core.jobs import job_key, topic_job_records, transition_job_record, upsert_job_record
 from covey.core.topics import load_topic, read_topic, topic_label
-from covey.feishu.transport import last_failure
+from covey.feishu.transport import is_ambiguous_failure, last_failure, set_failure
 
 # A waiting message whose launch card was not delivered (publish_launch_cards).
 WAITING_STATUS = '等待选择工作区，尚未执行'  # app/submission.py
@@ -247,6 +247,7 @@ def publish_launch_cards(topics, voice, ctx, chat_id, message_id, *, new_topic=F
         def send():
             intent.mark_io_started()
             timing.mark('build')
+            set_failure(None)
             return topics.messenger.create_and_send_card(ctx.profile, chat_id, card, voice.key('launch-card', message_id),
                                                          reply_to_message_id=ctx.reply_to_message_id, voice=voice)
         _, mid = publish_form(path, read_json(path), send, topic=(ctx.state_dir, ctx.topic_id, chat_id))
@@ -271,8 +272,9 @@ def publish_launch_cards(topics, voice, ctx, chat_id, message_id, *, new_topic=F
                                     status_message=UNDELIVERED_STATUS, launch_delivery_error=error)
         topics.messenger.log(f'launch card not delivered form={token} job=#{(job or {}).get("job_id", "-")} '
                              f'error={error} notice={"sent" if told else "failed"}')
-        if failure and failure.ambiguous:
+        if is_ambiguous_failure(failure):
             intent.mark_uncertain(reason=error)
+            set_failure(failure)
         else:
             intent.abort()
 

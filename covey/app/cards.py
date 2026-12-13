@@ -43,6 +43,7 @@ from covey.cards.trace_view import TraceView, clock
 from covey.cards.trace_updates import incremental_actions, panel_json
 from covey.core.harness import BridgeContext, backend_capabilities
 from covey.core.jobs import BridgeReplyJob as ReplyJob
+from covey.feishu.transport import is_ambiguous_failure, last_failure, set_failure
 from covey.core.jobs import RUN_STAGES, find_job_record, job_key, quick_held, upsert_job_record
 from covey.core.locks import card_lock
 from covey.core.metrics import run_seconds, run_start, took_text
@@ -150,11 +151,15 @@ class Cards:
             return None
         self.card_facts(ctx, job)
         self.speaker_facts(ctx, job)
+        set_failure(None)
         progress = self.stream.create(ctx.profile, job, initial_content, **({"status": status} if status else {}))
-        job.card_missing = progress is None  # Sent again while the task runs (resend_missing).
+        ambiguous = progress is None and is_ambiguous_failure(last_failure())
+        job.card_missing = progress is None and not ambiguous  # Sent again while the task runs (resend_missing) only on definite non-send.
         if progress:
             remember_topic_message(ctx.state_dir, job.topic_id, job.chat_id, progress.message_id)
             bind_record(progress, ctx.state_dir, job_key(job.message_id, job.job_id))
+        elif ambiguous:
+            self.runtime.log(f"task card create/send ambiguous job=#{job.job_id}: {getattr(last_failure(), 'category', 'unknown')}; not scheduling resend_missing")
         else:
             self.runtime.log(f"task card missing job=#{job.job_id}: {job.last_card_error or 'not created'}")
         return progress

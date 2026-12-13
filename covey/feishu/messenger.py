@@ -16,7 +16,7 @@ from covey.core.topics import remember_topic_message, topic_label, topic_title
 from covey.feishu import cardkit, sdk
 from covey.feishu.delivery import resolve_message_format, safe_idempotency_key, send_message_with_fallback
 from covey.feishu.message_request import message_argv, runner as message_runner
-from covey.feishu.transport import call, data_of, last_failure, lark_argv, message_id_of, reason, run_cli
+from covey.feishu.transport import Failure, call, data_of, last_failure, lark_argv, message_id_of, reason, run_cli, set_failure
 
 _MESSAGE_ID = re.compile(r"om_[A-Za-z0-9_-]+")
 _PATH_ID = re.compile(r"[A-Za-z0-9_-]+")  # An id put in an API path (a reaction id) as it is.
@@ -318,7 +318,10 @@ class Messenger:
         """Create ``card`` and send it as a card message (``kwargs`` as send_card takes them):
         (card_id, message_id), each '' when that step did not happen."""
         if not card_id:
-            card_id = cardkit.extract_card_id(self.create_card(profile, card) or {})
+            payload = self.create_card(profile, card)
+            card_id = cardkit.extract_card_id(payload or {})
+            if not card_id and payload is not None and last_failure() is None:
+                set_failure(Failure("unconfirmed", retryable=False, ambiguous=True))
             if card_id and on_created:
                 on_created(card_id)  # Persist before sending so retries retain the same message content.
         if not card_id:
@@ -393,4 +396,9 @@ class Messenger:
         if about.quiet:
             return
         text = not_shown_text(about, about.topic or whose(ctx), failure, created)
-        self.reply(ctx, chat_id, text, voice.key("browse-send-error" if created else "browse-error", event_id), voice=voice)
+        try:
+            self.reply(ctx, chat_id, text, voice.key("browse-send-error" if created else "browse-error", event_id), voice=voice)
+        finally:
+            # Preserve the primary card create/send failure so callers never lose an ambiguous timeout
+            # when this fallback notice succeeds or times out on its own.
+            set_failure(failure)

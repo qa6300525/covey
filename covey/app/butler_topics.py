@@ -43,6 +43,7 @@ from covey.cards.topic_card import topic_card
 from covey.app.relay_targets import butler_job_owner_message
 from covey.core import criteria, devices, butler, butler_settings, dispatch_records, lead_only, model_health, placement, projects, topic_first
 from covey.core.attachments import attachment_block
+from covey.feishu.transport import is_ambiguous_failure, last_failure, set_failure
 from covey.core.card_sequence import file_card, reserve
 from covey.core.harness import backend_capabilities
 from covey.core.jobs import find_job_record, topic_job_records
@@ -525,7 +526,8 @@ def topic_start(env, request):
                           "why": why, "plan": plan, "at": time.time(), "sequence": 0}
                 save(path, record)
             answer = _open(env, request, path, record, chat, prompt, args, intent=start_intent)
-            start_intent.commit()
+            if not start_intent.settled:
+                start_intent.commit()
             return answer
     except BaseException as exc:
         if not start_intent.settled:
@@ -547,7 +549,15 @@ def _open(env, request, path, record, chat, prompt, args, *, intent=None):
     _place(env, request, path, record, chat, token)
     if intent is not None:
         intent.mark_io_started()
+    set_failure(None)
     if not send_root(env, path, record, chat, title, config, token):
+        failure = last_failure()
+        if is_ambiguous_failure(failure):
+            if intent is not None:
+                intent.mark_uncertain(reason=getattr(failure, "category", "") or "ambiguous_topic_root")
+            return reply(False, "话题卡发送结果未确认，不会自动重试；请先查看群聊确认是否已建出。", uncertain=True)
+        if intent is not None:
+            intent.abort()
         return reply(False, "话题卡没有发出去，没有开话题；可以稍后再开。")
     root = record["root_message_id"]
     event = {"chat_id": chat, "message_id": root, "root_id": root}
@@ -1042,6 +1052,7 @@ def topic_fork(env, request):
                 record["area_root"], record["area_taken"] = place(env, request, chat)
                 save(path, record)
             fork_intent.mark_io_started()
+            set_failure(None)
             forks = app.forks.create_fork(ctx, chat, source, click, area=record.get("area_root") or "")
             fork = next(f for f in forks if f.get("token") == fork_token(ctx.topic_id, click))
             record.update(fork_topic_id=fork["topic_id"], root_message_id=fork["root_id"])
@@ -1076,7 +1087,11 @@ def topic_fork(env, request):
     except BaseException as exc:
         if not fork_intent.settled:
             if fork_intent.io_started:
-                fork_intent.mark_uncertain(reason=type(exc).__name__)
+                failure = last_failure()
+                if isinstance(exc, ValueError) and failure is not None and not is_ambiguous_failure(failure):
+                    fork_intent.abort()
+                else:
+                    fork_intent.mark_uncertain(reason=getattr(failure, "category", "") or type(exc).__name__)
             else:
                 fork_intent.abort()
         raise

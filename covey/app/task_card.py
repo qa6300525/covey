@@ -26,7 +26,7 @@ from covey.core.jobs import job_path, read_job_record
 from covey.core.locks import card_lock
 from covey.feishu.cardkit import extract_card_id, json_log_summary
 from covey.feishu.delivery import refused_outright
-from covey.feishu.transport import last_failure
+from covey.feishu.transport import Failure, is_ambiguous_failure, last_failure, set_failure
 
 # What the task card is drawn with besides the job's own fields, set when its first card is made
 # (app/cards.py create_streaming_reply); a replacement card is drawn with the same.
@@ -349,14 +349,20 @@ class StreamingCard:
                 essential=essential,
                 status=status,
             )
+            set_failure(None)
             payload = self.messenger.create_card(profile, card)
             card_id = extract_card_id(payload or {})
+            if not card_id and payload is not None and last_failure() is None:
+                set_failure(Failure("unconfirmed", retryable=False, ambiguous=True))
             if payload:
                 self.log(
                     f"cardkit create attempt={attempt} "
                     f"card_id={card_id or '(missing)'} response={json_log_summary(payload, 2000)}"
                 )
             if not card_id:
+                if is_ambiguous_failure(last_failure()):
+                    self.log(f"task card create ambiguous job=#{job.job_id}; not retrying")
+                    return None
                 if essential:
                     return None
                 # One optional control CardKit rejects (an over-long element ID once left

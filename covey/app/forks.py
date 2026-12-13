@@ -31,6 +31,7 @@ from covey.core.topics import claim_area_root, context_for_topic, read_topic, to
 from covey.cards.elements import notice_card
 from covey.core.store import directory_store
 from covey.core.text import cut
+from covey.feishu.transport import is_ambiguous_failure, last_failure, set_failure
 
 TITLE = "🔀 分叉"
 FINISHED = frozenset({"done", "waiting_user", "continued"})  # A turn a fork may start from.
@@ -88,12 +89,18 @@ class Forks:
                     claim_area_root(ctx.state_dir, chat, area)
                 if not area:
                     item = message_item(fetch_message_detail(source["root_id"], ctx.profile), source["root_id"]) or {}
+                    set_failure(None)
                     root = self.forward_thread(ctx, chat, item["thread_id"], token) if item.get("thread_id") else ""
                     forwarded = bool(root)
+                    if not root and is_ambiguous_failure(last_failure()):
+                        raise ValueError("原话题转发结果未确认，不会再发新起始卡；请先查看群聊确认")
                 if not root:
                     self.runtime.log(f"fork thread not forwarded topic={ctx.topic_id[:12]}; starting from a root card")
+                    set_failure(None)
                     root = self.fork_root_card(ctx, chat, record, token, source_label)
                 if not root:
+                    if is_ambiguous_failure(last_failure()):
+                        raise ValueError("新话题起始卡发送结果未确认，不会自动重发；请先查看群聊确认")
                     raise ValueError("新话题的起始消息发送失败，未创建新话题；可稍后再点")
             target = context_for_topic(ctx, {"chat_id": chat, "message_id": root, "root_id": root},
                                        self.harness.store.sessions_dir)
@@ -142,11 +149,14 @@ class Forks:
     def forward_thread(self, ctx, chat, thread_id, token):
         """The source thread as one merged message in ``chat``: the thread itself, else a merge of its newest
         messages (THREAD_PAGE); the new message's ID, '' when none went."""
+        set_failure(None)
         sent = self.messenger.cardkit(ctx.profile, "POST", f"/open-apis/im/v1/threads/{thread_id}/forward",
                                       {"receive_id": chat}, params={"receive_id_type": "chat_id", "uuid": "fork-" + token})
         root = ((sent or {}).get("data") or {}).get("message_id") or ""
         if root:
             return root
+        if is_ambiguous_failure(last_failure()):
+            return ""
         from covey.feishu.message_read import list_thread_messages
         items = [m for m in list_thread_messages(thread_id, ctx.profile, THREAD_PAGE)
                  if m.get("message_id") and not m.get("deleted") and m.get("msg_type") not in ("system", "merge_forward")]
@@ -154,6 +164,7 @@ class Forks:
             ids = [m["message_id"] for m in items if kinds is None or m.get("msg_type") in kinds]
             if not ids:
                 continue
+            set_failure(None)
             sent = self.messenger.cardkit(ctx.profile, "POST", "/open-apis/im/v1/messages/merge_forward",
                                           {"receive_id": chat, "message_id_list": ids},
                                           params={"receive_id_type": "chat_id", "uuid": f"fork-merge{attempt}-{token}"})
@@ -162,6 +173,8 @@ class Forks:
             if root:
                 self.runtime.log(f"fork thread not forwarded whole thread={thread_id}; merged its newest {len(ids)} messages")
                 return root
+            if is_ambiguous_failure(last_failure()):
+                return ""
         return ""
 
     def fork_root_card(self, ctx, chat, record, token, source_label):

@@ -25,7 +25,7 @@ from covey.core.history_storage import append_history
 from covey.core.text import safe_text
 from covey.core.butler import traits_of, worded
 from covey.core.paths import tool_root
-from covey.feishu.transport import last_failure, set_failure
+from covey.feishu.transport import Failure, last_failure, set_failure
 from covey.app.outbox import AUDIT_REFUSED_NOTE, record_attempt
 from covey.app import auto_retry, butler_reply, project_loop, revisits, saved_send, topic_links
 from covey.app.answer_delivery import AnswerParts
@@ -385,6 +385,9 @@ class TurnDelivery(AnswerParts, QuietDelivery):
                 try:
                     question_ok = questions.deliver_checkpoint_questions(ctx, job, bool(updated and not self.cut))
                 except Exception as exc:  # A failed form must not cause model execution on retry.
+                    from covey.core import run_dir
+                    if isinstance(exc, run_dir.UncertainIntentError):
+                        set_failure(Failure("reconciliation_required"))
                     question_ok = False
                     runtime.log(f"checkpoint question delivery failed: {exc}")
                 if question_ok:

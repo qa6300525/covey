@@ -111,6 +111,14 @@ def last_failure():
     return getattr(_local, 'failure', None)
 
 
+def is_ambiguous_failure(failure) -> bool:
+    """Whether ``failure`` leaves external creation/send outcome unconfirmed (never auto-resend)."""
+    return bool(
+        failure is not None
+        and (getattr(failure, 'ambiguous', False) or getattr(failure, 'category', '') == 'reconciliation_required')
+    )
+
+
 def set_failure(value):
     _local.failure = value
 

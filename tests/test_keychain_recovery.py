@@ -1890,6 +1890,455 @@ class InflightWindowRecoveryTests(unittest.TestCase):
             self.assertFalse((self.state / "inbound-messages" /
                               hashlib.sha256(b"menu:ev_menu_1").hexdigest()).exists())
 
+    def test_r6_question_card_timeout_marks_uncertain_blocks_outbox_resend_and_allows_definite_retry(self):
+        """Regression for T159 round-5 blocker (question_replay.py): CardKit create timeout -> fallback
+        browse-error reply timeout -> outbox.tick due MUST preserve uncertain intent, pause outbox, never
+        create a 2nd card, and NOT block Manager idle checks; definite non-creation MUST still retry."""
+        from covey.app.outbox import tick
+        from covey.core.jobs import find_job_record, job_key, upsert_job_record
+        from covey.core.state import read_json, write_json
+        from covey.core.store import directory_store
+        from covey.feishu.transport import Failure, set_failure
+        from support import make_context, make_job
+        from support.world import build_claude_app
+
+        # Part A: Exact T159 3-step repro — create_card succeeds remotely then times out,
+        # fallback browse-error notice ALSO times out, then outbox.tick runs past backoff.
+        state_a = self.root / "r6_q_ambig"
+        state_a.mkdir(parents=True, exist_ok=True)
+        app = build_claude_app()
+        self.addCleanup(app.runtime.shutdown.set)
+        ctx = make_context(state_a, topic_id="topic-q-replay")
+        state_a = ctx.state_dir
+        app.harness.context = ctx
+        write_json(ctx.history_path.parent / "topic.json", {"chat_id": "oc_chat", "harness_id": "claude"})
+
+        job = make_job(job_id=7, message_id="om_q_replay", chat_id="oc_chat", topic_id="topic-q-replay",
+                       reply_to_message_id="om_root", checkpoint_path=str(state_a / "cp.json"))
+        upsert_job_record(
+            state_a, job.message_id, job_id=7, message_id="om_q_replay", chat_id="oc_chat", topic_id="topic-q-replay",
+            backend="claude", harness_id="claude", kind="chat", status="waiting_user",
+            execution_status="waiting_user", delivery_ok=True, question_delivery_ok=False,
+            checkpoint_question_deferred=True, outbox_version=1,
+            verified_reply_authorized=True, verified_reply_state="authorized",
+            reply_to_message_id="om_root", session_id="sess-1", workdir=str(state_a),
+        )
+        app.questions.defer_checkpoint_question(ctx, job, [{
+            "id": "q1", "header": "确认", "question": "要继续吗？",
+            "options": [{"label": "继续", "description": "继续执行"}],
+        }])
+        token = next(row["token"] for _, row in directory_store(state_a / "questions").query(job_id=7))
+        jk = job_key(job.message_id, job.job_id)
+        app.questions.triage.route = lambda *_a, **_k: "owner"
+
+        creates = []
+        reply_calls = []
+
+        def create_card_timeout(_profile, _card):
+            creates.append(f"standalone-{len(creates) + 1}")
+            set_failure(Failure("network_timeout", True, True))
+            return None
+
+        def reply_also_timeout(*_a, **_k):
+            reply_calls.append(True)
+            set_failure(Failure("network_timeout", True, True))
+            return False
+
+        app.messenger.create_card = create_card_timeout
+        app.messenger.reply = reply_also_timeout
+        app.messenger.send_card = lambda *_a, **_k: ("om_card_unexpected", False)
+
+        from covey.app.turn_delivery import TurnDelivery
+        turn = SimpleNamespace(status="waiting_user", status_message="", final_text="正文已送达")
+        td = TurnDelivery(
+            job, ctx, turn, prefix=app.harness.spec.idempotency_prefix,
+            cards=app.cards, runtime=app.runtime, artifacts=app.artifacts,
+            questions=app.questions, steering=None, record_job_state=lambda *_a, **_k: None,
+            send_text=lambda *_a, **_k: True,
+        )
+        td.deliver_questions(True, False, "waiting_user", {}, "正文已送达", False, True, True)
+
+        self.assertEqual(creates, ["standalone-1"])
+        self.assertGreaterEqual(len(reply_calls), 1)
+        intent_path = run_dir.pending_intent_path(state_a, "question_card", token)
+        self.assertTrue(intent_path.exists(), "question_card intent was deleted instead of marked uncertain!")
+        intent_rec = read_json(intent_path, {})
+        self.assertEqual(intent_rec.get("status"), "uncertain")
+        self.assertIs(intent_rec.get("auto_resend"), False)
+        rec = find_job_record(state_a, jk)
+        self.assertEqual(rec.get("outbox_state"), "paused")
+        self.assertEqual(rec.get("delivery_error"), "reconciliation_required")
+        # Manager idle check MUST NOT block on settled uncertain intents (would deadlock recovery for 7 days).
+        self.assertEqual(manager.restart_refusals(state_a), [])
+
+        # Even if CardKit recovers later and outbox.tick runs well past backoff (or redeliver is invoked),
+        # NO 2nd card creation may happen!
+        app.messenger.create_card = lambda _p, _c: (creates.append(f"standalone-{len(creates) + 1}"), {"data": {"card_id": f"cid-{len(creates)}"}})[1]
+        app.messenger.send_card = lambda *_a, **_k: ("om_card_2", False)
+        tick(SimpleNamespace(runtime=app.runtime, apps={"claude": app}), ctx, now=time.time() + 3600)
+        self.assertEqual(creates, ["standalone-1"], "outbox.tick created a duplicate question card!")
+        # Direct redelivery attempt is ALSO blocked by the uncertain intent on disk.
+        self.assertFalse(app.questions.deliver_checkpoint_questions(ctx, job, False))
+        self.assertEqual(creates, ["standalone-1"])
+        self.assertEqual(read_json(intent_path, {}).get("status"), "uncertain")
+
+        # Part B: Definite non-creation (keychain failure, ambiguous=False) MUST abort intent and allow retry.
+        state_b = self.root / "r6_q_def"
+        state_b.mkdir(parents=True, exist_ok=True)
+        app_b = build_claude_app()
+        self.addCleanup(app_b.runtime.shutdown.set)
+        ctx_b = make_context(state_b, topic_id="topic-q-def")
+        state_b = ctx_b.state_dir
+        app_b.harness.context = ctx_b
+        write_json(ctx_b.history_path.parent / "topic.json", {"chat_id": "oc_chat", "harness_id": "claude"})
+
+        job_b = make_job(job_id=8, message_id="om_q_def", chat_id="oc_chat", topic_id="topic-q-def",
+                         reply_to_message_id="om_root", checkpoint_path=str(state_b / "cp.json"))
+        upsert_job_record(
+            state_b, job_b.message_id, job_id=8, message_id="om_q_def", chat_id="oc_chat", topic_id="topic-q-def",
+            backend="claude", harness_id="claude", kind="chat", status="waiting_user",
+            execution_status="waiting_user", delivery_ok=True, question_delivery_ok=False,
+            checkpoint_question_deferred=True, outbox_version=1,
+            verified_reply_authorized=True, verified_reply_state="authorized",
+            reply_to_message_id="om_root", session_id="sess-2", workdir=str(state_b),
+        )
+        app_b.questions.defer_checkpoint_question(ctx_b, job_b, [{
+            "id": "q1", "header": "确认", "question": "继续吗？",
+            "options": [{"label": "继续", "description": "继续执行"}],
+        }])
+        token_b = next(row["token"] for _, row in directory_store(state_b / "questions").query(job_id=8))
+        jk_b = job_key(job_b.message_id, job_b.job_id)
+        app_b.questions.triage.route = lambda *_a, **_k: "owner"
+
+        creates_b = []
+
+        def create_card_keychain_fail(_profile, _card):
+            creates_b.append("keychain-fail")
+            set_failure(Failure("keychain", True, False))
+            return None
+
+        app_b.messenger.create_card = create_card_keychain_fail
+        app_b.messenger.reply = lambda *_a, **_k: True  # not_shown succeeds; MUST still preserve keychain failure!
+
+        td_b = TurnDelivery(
+            job_b, ctx_b, SimpleNamespace(status="waiting_user", status_message="", final_text="正文已送达"),
+            prefix=app_b.harness.spec.idempotency_prefix,
+            cards=app_b.cards, runtime=app_b.runtime, artifacts=app_b.artifacts,
+            questions=app_b.questions, steering=None, record_job_state=lambda *_a, **_k: None,
+            send_text=lambda *_a, **_k: True,
+        )
+        td_b.deliver_questions(True, False, "waiting_user", {}, "正文已送达", False, True, True)
+
+        intent_path_b = run_dir.pending_intent_path(state_b, "question_card", token_b)
+        self.assertFalse(intent_path_b.exists(), "definite non-creation should abort intent, not lock it uncertain")
+        rec_b = find_job_record(state_b, jk_b)
+        self.assertEqual(rec_b.get("outbox_state"), "pending")
+        self.assertEqual(rec_b.get("delivery_error"), "keychain")
+
+        # Once keychain recovers, retry succeeds and delivers the card.
+        app_b.messenger.create_card = lambda _p, _c: (creates_b.append("recovered"), {"data": {"card_id": "cid-rec"}})[1]
+        app_b.messenger.send_card = lambda *_a, **_k: ("om_card_rec", False)
+        self.assertTrue(app_b.questions.deliver_checkpoint_questions(ctx_b, job_b, False))
+        self.assertEqual(creates_b, ["keychain-fail", "recovered"])
+        saved_q = next(row for _, row in directory_store(state_b / "questions").query(job_id=8))
+        self.assertFalse(saved_q.get("display_pending"))
+
+    def test_r6_other_five_entries_ambiguous_timeout_vs_definite_non_creation(self):
+        """Regression for T159 round-5 requirement 2: audit & enforce uncertain-on-timeout (no auto-resend)
+        vs abort-on-definite-failure across the remaining 5 entry classes."""
+        from covey.app import butler_topics, forks as forks_mod, held_notes, proxy as proxy_mod, proxy_topics
+        from covey.app import revisits as revisits_mod, scheduled_topics as sched_mod, web_launch
+        from covey.app.cards import Cards
+        from covey.app.task_card import StreamingCard
+        from covey.core import proxy as proxy_records, revisits as revisit_records, scheduled_topics as sched_records
+        from covey.core.state import read_json, write_json, write_private_text
+        from covey.feishu.transport import Failure, set_failure
+        from support import make_context, make_job
+        from support.world import build_claude_app
+
+        # 1. Window 1 (StreamingCard.create + Cards.create_streaming_reply):
+        #    Ambiguous timeout stops after 1 create_card (no essential=True retry) and keeps card_missing=False.
+        create_calls = []
+
+        def ambig_create(_p, _c):
+            create_calls.append("ambig")
+            set_failure(Failure("network_timeout", True, True))
+            return None
+
+        sc = StreamingCard.__new__(StreamingCard)
+        object.__setattr__(sc, "messenger", SimpleNamespace(create_card=ambig_create))
+        object.__setattr__(sc, "log", lambda *_: None)
+        object.__setattr__(sc, "_suppress_top", lambda *_: False)
+        object.__setattr__(sc, "idempotency_prefix", "claude-lark")
+        object.__setattr__(sc, "look", lambda *_: SimpleNamespace(slim=False, show_title=True, show_meta=True))
+        object.__setattr__(sc, "cards", None)
+        job1 = make_job(job_id=91, message_id="om_sc_1", chat_id="oc_chat", topic_id="t_sc_1")
+        with mock.patch("covey.app.task_card.build_stream_card", return_value={"schema": "2.0"}):
+            cards_obj = Cards.__new__(Cards)
+            cards_obj.runtime = SimpleNamespace(log=lambda *_: None, state_dir=self.state)
+            cards_obj.streaming = True
+            cards_obj._state_dir = self.state
+            cards_obj.card_facts = lambda *_a, **_k: None
+            cards_obj.speaker_facts = lambda *_a, **_k: None
+            cards_obj.stream = sc
+            ctx1 = make_context(self.state, topic_id="t_sc_1")
+            self.assertIsNone(cards_obj.create_streaming_reply(ctx1, job1, "已入队"))
+            self.assertEqual(len(create_calls), 1, "StreamingCard.create retried essential=True after ambiguous timeout!")
+            self.assertFalse(job1.card_missing, "Cards.create_streaming_reply scheduled resend_missing after ambiguous timeout!")
+
+            # Definite rejection (300301) STILL retries essential=True and marks card_missing=True.
+            def_calls = []
+
+            def def_create(_p, _c):
+                def_calls.append("def")
+                set_failure(Failure("api_rejected", False, False, code="300301"))
+                return None
+
+            object.__setattr__(sc, "messenger", SimpleNamespace(create_card=def_create))
+            job1b = make_job(job_id=92, message_id="om_sc_2", chat_id="oc_chat", topic_id="t_sc_1")
+            self.assertIsNone(cards_obj.create_streaming_reply(ctx1, job1b, "已入队"))
+            self.assertEqual(len(def_calls), 2)
+            self.assertTrue(job1b.card_missing)
+
+        # 2. Window 2 (HeldNotes.hold_note):
+        #    Ambiguous publish_card timeout marks held_note uncertain and skips duplicate note-held fallback text.
+        ctx2 = make_context(self.root / "r6_hn", topic_id="t_hn_1")
+        hn_replies = []
+        hn = held_notes.HeldNotes.__new__(held_notes.HeldNotes)
+        hn.voice = SimpleNamespace(key=lambda *a: "-".join(map(str, a)))
+        hn.questions = SimpleNamespace(runtime=SimpleNamespace(shutdown=threading.Event(), log=lambda *_: None))
+        hn._log = lambda *_: None
+        hn.top_of = lambda *_: False
+        hn.messenger = SimpleNamespace(
+            publish_card=lambda *_a, **_k: (set_failure(Failure("network_timeout", True, True)), False)[1],
+            reply=lambda *_a, **_k: hn_replies.append(True) or True,
+        )
+        import hashlib
+        pending = [{"token": "qtok1", "job_id": 1, "created_at": 1.0, "questions": [{"id": "q0", "question": "?"}]}]
+        hn.hold_note(ctx2, "oc_chat", "补充一下", "om_hn_ambig", pending)
+        hn_tok_a = hashlib.sha256(f"{ctx2.topic_id}-om_hn_ambig".encode()).hexdigest()[:32]
+        hn_path_a = run_dir.pending_intent_path(ctx2.state_dir, "held_note", hn_tok_a)
+        self.assertTrue(hn_path_a.exists())
+        self.assertEqual(read_json(hn_path_a, {}).get("status"), "uncertain")
+        self.assertEqual(hn_replies, [], "ambiguous held_note sent duplicate fallback text!")
+        self.assertEqual(manager.restart_refusals(ctx2.state_dir), [])
+
+        # Definite failure aborts intent and sends fallback text.
+        hn.messenger = SimpleNamespace(
+            publish_card=lambda *_a, **_k: (set_failure(Failure("rate_limited", True, False)), False)[1],
+            reply=lambda *_a, **_k: hn_replies.append("fallback") or True,
+        )
+        hn.hold_note(ctx2, "oc_chat", "再补一句", "om_hn_def", pending)
+        hn_tok_d = hashlib.sha256(f"{ctx2.topic_id}-om_hn_def".encode()).hexdigest()[:32]
+        self.assertFalse(run_dir.pending_intent_path(ctx2.state_dir, "held_note", hn_tok_d).exists())
+        self.assertEqual(hn_replies, ["fallback"])
+
+        # 3. Window 3 (NativeQuestions.show + retry_live):
+        #    Ambiguous publish_question_card marks question_card uncertain; retry_live refuses 2nd publish!
+        app3 = build_claude_app()
+        self.addCleanup(app3.runtime.shutdown.set)
+        ctx3 = make_context(self.root / "r6_nq", topic_id="t_nq_1")
+        job3 = make_job(job_id=93, message_id="om_nq_1", chat_id="oc_chat", topic_id="t_nq_1",
+                        checkpoint_path=str(self.root / "cp_nq.json"))
+        q3_tok = "e" * 16
+        q3_path = ctx3.state_dir / "questions" / f"{q3_tok}.json"
+        q3_rec = {
+            "token": q3_tok, "topic_id": "t_nq_1", "chat_id": "oc_chat", "job_id": 93,
+            "status": "pending", "blocking": False, "display_pending": True,
+            "native_live_question": True, "questions": [{"id": "q0", "question": "选哪个？"}],
+        }
+        write_private_text(q3_path, json.dumps(q3_rec))
+        pub3_calls = []
+        app3.questions.triage.route = lambda *_a, **_k: "owner"
+        app3.questions.native.live_control = lambda *_a, **_k: SimpleNamespace(control_lock=threading.Lock())
+        app3.questions.publish_question_card = lambda *_a, **_k: (
+            pub3_calls.append(1), set_failure(Failure("network_timeout", True, True)), False
+        )[2]
+        rpc3 = SimpleNamespace(control_lock=threading.Lock())
+        job3.backend_control = rpc3
+        app3.questions.native.show(ctx3, job3, rpc3, q3_path, q3_rec, False, True)
+        q3_intent = run_dir.pending_intent_path(ctx3.state_dir, "question_card", q3_tok)
+        self.assertEqual(read_json(q3_intent, {}).get("status"), "uncertain")
+        retry_msg = app3.questions.native.retry_live(ctx3, "oc_chat", job3)
+        self.assertEqual(len(pub3_calls), 1, "retry_live called publish_question_card again after uncertain timeout!")
+        self.assertIn("未确认", retry_msg)
+
+        # 4. Window 4 (web_launch.launch):
+        #    Ambiguous send_root timeout marks web_launch uncertain and blocks replay for same op_id;
+        #    definite failure aborts intent.
+        wl_ctx = make_context(self.root / "r6_wl", topic_id="t_wl")
+        wl_state = wl_ctx.state_dir
+        wl_env = SimpleNamespace(
+            state_dir=wl_state,
+            profile="covey",
+            runtime=SimpleNamespace(shutdown=threading.Event(), log=lambda *_: None, owner_open_id="ou_1"),
+            topics=SimpleNamespace(default="claude", apps={"claude": SimpleNamespace(
+                harness=SimpleNamespace(context=wl_ctx),
+                models=SimpleNamespace(configured_context=lambda c: c),
+            )}),
+            chat=lambda: "oc_chat",
+        )
+        wl_path = wl_state / "web" / "launches"
+        wl_path.mkdir(parents=True, exist_ok=True)
+        send_root_calls = []
+
+        def fake_send_root_ambig(*_a, **_k):
+            send_root_calls.append("ambig")
+            set_failure(Failure("network_timeout", True, True))
+            return False
+
+        plan = {"harness": "claude", "model": "m", "effort": "", "workspace": "w", "workdir": str(wl_state), "start": True}
+        with mock.patch.object(web_launch, "plan_of", return_value=plan), \
+             mock.patch.object(web_launch, "staged_files", return_value=[]), \
+             mock.patch.object(butler_topics, "config_line", return_value="cfg"), \
+             mock.patch.object(butler_topics, "send_root", side_effect=fake_send_root_ambig):
+            with self.assertRaisesRegex(ValueError, "未确认"):
+                web_launch.launch(wl_env, "op_wl_ambig", "oc_chat", {"text": "开个话题"})
+            self.assertEqual(read_json(run_dir.pending_intent_path(wl_state, "web_launch", "op_wl_ambig"), {}).get("status"), "uncertain")
+            with self.assertRaisesRegex(ValueError, "不确定"):
+                web_launch.launch(wl_env, "op_wl_ambig", "oc_chat", {"text": "开个话题"})
+            self.assertEqual(send_root_calls, ["ambig"])
+
+        def fake_send_root_def(*_a, **_k):
+            set_failure(Failure("keychain", True, False))
+            return False
+
+        with mock.patch.object(web_launch, "plan_of", return_value=plan), \
+             mock.patch.object(web_launch, "staged_files", return_value=[]), \
+             mock.patch.object(butler_topics, "config_line", return_value="cfg"), \
+             mock.patch.object(butler_topics, "send_root", side_effect=fake_send_root_def):
+            with self.assertRaisesRegex(ValueError, "没有发出去"):
+                web_launch.launch(wl_env, "op_wl_def", "oc_chat", {"text": "开个话题"})
+            self.assertFalse(run_dir.pending_intent_path(wl_state, "web_launch", "op_wl_def").exists())
+
+        # 5. Window 5 (proxy.submit + proxy_topics.ensure_topic):
+        #    proxy.submit ambiguous mirror timeout marks uncertain -> next poll skips (no duplicate mirror card);
+        #    proxy_topics.ensure_topic ambiguous -> uncertain, definite keychain -> abort (no 7-day lockout!).
+        px_ctx = make_context(self.root / "r6_proxy", topic_id="t_px")
+        px_state = px_ctx.state_dir
+        px_calls = []
+        px = proxy_mod.Proxy.__new__(proxy_mod.Proxy)
+        px.lock = threading.Lock()
+        px.web = SimpleNamespace(owner_replied=lambda *_a, **_k: False)
+        px.recent_chat = lambda *_a, **_k: []
+        px.owner_quiet_until = lambda *_a, **_k: 0.0
+        px.runtime = SimpleNamespace(shutdown=threading.Event(), log=lambda *_: None, owner_open_id="ou_1")
+        px.voice = SimpleNamespace(key=lambda *a: "-".join(map(str, a)))
+        px.messenger = SimpleNamespace(
+            create_and_send_card=lambda *_a, **_k: (
+                px_calls.append(1), set_failure(Failure("network_timeout", True, True)), ("", "")
+            )[2]
+        )
+        contact = {"key": "p2p:ou_c1", "name": "Alice", "kind": "p2p", "topic_id": "t_px_c1", "root_id": "om_px_root", "added_at": 100}
+        px.contact_topics = SimpleNamespace(ensure_topic=lambda *_a, **_k: contact)
+        settings = {"group_chat_id": "oc_group", "harness": "claude", "workspace": "w", "workdir": str(px_state)}
+        batch = {"id": "batch_ambig_1", "contact": contact["key"], "status": "collecting",
+                 "messages": [{"sender_name": "Alice", "content": "hi", "at": 1.0, "time": "2026-12-08 09:00"}]}
+        px.submit(px_ctx, settings, contact, batch)
+        self.assertEqual(read_json(run_dir.pending_intent_path(px_state, "proxy_submit", "batch_ambig_1"), {}).get("status"), "uncertain")
+        px.submit(px_ctx, settings, contact, batch)
+        self.assertEqual(len(px_calls), 1, "proxy.submit created a 2nd mirror card after ambiguous timeout!")
+
+        # proxy_topics.ensure_topic: definite keychain failure MUST abort (not lock contact uncertain).
+        pt = proxy_topics.ProxyTopics(px)
+        pt.earlier_root = lambda *_a, **_k: ""
+        pt.app_for = lambda *_: SimpleNamespace()
+        px.messenger = SimpleNamespace(
+            create_and_send_card=lambda *_a, **_k: (set_failure(Failure("keychain", True, False)), ("", ""))[1]
+        )
+        c_def = {"key": "p2p:ou_c_def", "name": "Bob", "kind": "p2p", "added_at": 200}
+        with self.assertRaisesRegex(RuntimeError, "发送失败"):
+            pt.ensure_topic(px_ctx, settings, c_def)
+        pt_key_def = f"{proxy_records.digest(c_def['key'])}-200"
+        self.assertFalse(run_dir.pending_intent_path(px_state, "proxy_topic", pt_key_def).exists())
+
+        # proxy_topics.ensure_topic: ambiguous timeout MUST mark uncertain.
+        px.messenger = SimpleNamespace(
+            create_and_send_card=lambda *_a, **_k: (set_failure(Failure("network_timeout", True, True)), ("", ""))[1]
+        )
+        c_amb = {"key": "p2p:ou_c_amb", "name": "Carol", "kind": "p2p", "added_at": 300}
+        with self.assertRaisesRegex(RuntimeError, "未确认"):
+            pt.ensure_topic(px_ctx, settings, c_amb)
+        pt_key_amb = f"{proxy_records.digest(c_amb['key'])}-300"
+        self.assertEqual(read_json(run_dir.pending_intent_path(px_state, "proxy_topic", pt_key_amb), {}).get("status"), "uncertain")
+
+        # 6A. Window 6 (butler_topics.topic_start + scheduled_topics._run_rule):
+        #     Ambiguous send_root marks topic_start uncertain & returns uncertain=True;
+        #     scheduled_topics settles slot as uncertain + marks scheduled_topic uncertain and skips replay.
+        st_ctx = make_context(self.root / "r6_sched", topic_id="t_st")
+        st_state = st_ctx.state_dir
+        st_env = SimpleNamespace(
+            state_dir=st_state,
+            runtime=SimpleNamespace(shutdown=threading.Event(), log=lambda *_: None),
+            topics=SimpleNamespace(apps={"claude": SimpleNamespace()}),
+            chat=lambda: "oc_chat",
+        )
+        now_st = 1796691660.0  # Tue 2026-12-08 09:01 CST
+        slot_st = int(sched_records.due([1, 2, 3, 4, 5, 6, 7], 540, now_st, None, catch_up=3600))
+        rule_st = {"id": "r6-rule", "weekdays": [1, 2, 3, 4, 5, 6, 7], "minute": 540, "catch_up": 3600,
+                   "title": "Daily", "prompt": "Go", "enabled": True}
+        st_calls = []
+
+        def fake_st_send_root(*_a, **_k):
+            st_calls.append(1)
+            set_failure(Failure("network_timeout", True, True))
+            return False
+
+        sched_feat = sched_mod.ScheduledTopics(st_env.runtime, st_env)
+        with mock.patch.object(butler_topics, "plan_start", return_value={"harness": "claude", "run_mode": "direct", "model": "m", "effort": "", "workspace": "w", "workdir": str(st_state)}), \
+             mock.patch.object(butler_topics, "config_line", return_value="cfg"), \
+             mock.patch.object(butler_topics, "_place", return_value=None), \
+             mock.patch.object(butler_topics, "send_root", side_effect=fake_st_send_root):
+            sched_feat._run_rule(st_ctx, rule_st, now_st)
+            st_state_data = sched_records.read_state(st_state)["rules"]["r6-rule"]
+            self.assertEqual(st_state_data["last_status"], "uncertain")
+            self.assertEqual(read_json(run_dir.pending_intent_path(st_state, "scheduled_topic", f"r6-rule-{slot_st}"), {}).get("status"), "uncertain")
+            # Next tick MUST NOT replay or raise!
+            sched_feat._run_rule(st_ctx, rule_st, now_st + 60)
+            self.assertEqual(st_calls, [1])
+
+        # 6B. Window 6 (forks.create_fork / forward_thread):
+        #     Ambiguous forward_thread timeout MUST NOT fall through to merge_forward or fork_root_card!
+        fk_ctx = make_context(self.root / "r6_fork", topic_id="t_fk_src")
+        fk_state = fk_ctx.state_dir
+        write_json(fk_ctx.history_path.parent / "topic.json", {"chat_id": "oc_chat", "root_id": "om_src_root", "harness_id": "claude"})
+        fk = forks_mod.Forks.__new__(forks_mod.Forks)
+        fk.runtime = SimpleNamespace(log=lambda *_: None)
+        fk.harness = SimpleNamespace(spec=SimpleNamespace(name="claude"), store=SimpleNamespace(sessions_dir=fk_state / "s"))
+        fk_cardkit_calls = []
+        fk.messenger = SimpleNamespace(
+            cardkit=lambda *_a, **_k: (fk_cardkit_calls.append(_a[2]), set_failure(Failure("network_timeout", True, True)), None)[2]
+        )
+        fk.fork_root_card = mock.MagicMock(return_value="om_dup_root")
+        with mock.patch("covey.feishu.message_read.fetch_message_detail", return_value={}), \
+             mock.patch("covey.feishu.message_read.message_item", return_value={"thread_id": "omt_1"}), \
+             mock.patch("covey.feishu.message_read.list_thread_messages") as list_mock:
+            with self.assertRaisesRegex(ValueError, "未确认"):
+                fk.create_fork(fk_ctx, "oc_chat", {"job_id": 1, "status": "done", "user_text": "hi"}, "click-1")
+            self.assertEqual(len(fk_cardkit_calls), 1)
+            list_mock.assert_not_called()
+            fk.fork_root_card.assert_not_called()
+
+        # 6C. Window 6 (revisits.fire):
+        #     RestartGateBlockedError after io_started MUST mark revisit intent uncertain (not commit/delete it!).
+        rv_state = self.root / "r6_rev"
+        rv_state.mkdir(parents=True, exist_ok=True)
+        rv_rec = {"topic_id": "t_rv_1", "chat_id": "oc_chat", "state": revisit_records.PENDING,
+                  "set_at": 100.0, "due_at": 100.0, "tries": 0, "look": "check"}
+        revisit_records.change(rv_state, "t_rv_1", lambda _: dict(rv_rec))
+        rv = revisits_mod.Revisits.__new__(revisits_mod.Revisits)
+        rv.runtime = SimpleNamespace(shutdown=threading.Event(), log=lambda *_: None)
+
+        def enqueue_after_io(_st, _marked):
+            stack = run_dir._intent_stack()
+            if stack:
+                stack[-1].mark_io_started()
+            raise run_dir.RestartGateBlockedError("gate")
+
+        rv.enqueue = enqueue_after_io
+        rv.fire(rv_state, rv_rec, 120.0)
+        self.assertEqual(read_json(run_dir.pending_intent_path(rv_state, "revisit", "t_rv_1-100.0"), {}).get("status"), "uncertain")
+
 
 if __name__ == "__main__":
     unittest.main()

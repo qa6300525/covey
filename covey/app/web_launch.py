@@ -29,6 +29,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from covey.core.state import keyed_json_path, read_object, write_json
+from covey.feishu.transport import is_ambiguous_failure, last_failure, set_failure
 
 FOLDER = "launches"
 TITLE_CHARS = 40
@@ -274,7 +275,12 @@ def launch(env, op_id, chat, payload, fetch=None) -> str:
         raise ValueError("服务正在自动重启恢复，请几秒后再开")
     try:
         wl_intent.mark_io_started()
+        set_failure(None)
         if not butler_topics.send_root(env, path, record, chat, record["title"], config, "web-" + str(op_id)):
+            failure = last_failure()
+            if is_ambiguous_failure(failure):
+                wl_intent.mark_uncertain(reason=getattr(failure, "category", "") or "ambiguous_topic_root")
+                raise ValueError("话题卡发送结果未确认，不会自动重发；请先查看群聊确认是否已建出")
             wl_intent.abort()
             raise ValueError("话题卡没有发出去，没有开话题；可以稍后再开")
         root = record["root_message_id"]

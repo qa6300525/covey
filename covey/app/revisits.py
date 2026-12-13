@@ -397,11 +397,17 @@ class Revisits:
         from covey.core import run_dir
         set_at, mine = record.get("set_at"), []
 
-        with run_dir.inflight_intent(
-            state, kind="revisit", key=f"{record['topic_id']}-{set_at}",
-            detail=f"revisit {str(record['topic_id'])[-8:]}",
-            shutdown=getattr(self.runtime, "shutdown", None),
-        ) as intent:
+        try:
+            intent_cm = run_dir.inflight_intent(
+                state, kind="revisit", key=f"{record['topic_id']}-{set_at}",
+                detail=f"revisit {str(record['topic_id'])[-8:]}",
+                shutdown=getattr(self.runtime, "shutdown", None),
+            )
+            intent = intent_cm.__enter__()
+        except run_dir.UncertainIntentError:
+            self.runtime.log(f"revisit skipped topic={record['topic_id'][-8:]}: prior attempt uncertain, never auto-replaying")
+            return
+        try:
             if intent is None:
                 return  # Restart gate active: keep revisit PENDING for the next Bridge.
 
@@ -431,6 +437,9 @@ class Revisits:
                                       "tries": max(0, int(data.get("tries") or 1) - 1), "due_at": now}
                         if data.get("message") == marked["message"] else data or None,
                     )
+                    intent.abort()
+                else:
+                    intent.mark_uncertain(reason="RestartGateBlockedError")
                 return
             if queued:
                 self.runtime.log(f"revisit queued topic={marked['topic_id'][-8:]} message={marked['message']}")
@@ -438,6 +447,12 @@ class Revisits:
             self.runtime.log(f"revisit not queued topic={marked['topic_id'][-8:]} message={marked['message']}")
             records.change(state, marked["topic_id"], lambda data: {**data, "state": records.PENDING, "due_at": now + RETRY}
                            if data.get("message") == marked["message"] else data or None)
+        except BaseException:
+            import sys
+            if not intent_cm.__exit__(*sys.exc_info()):
+                raise
+        else:
+            intent_cm.__exit__(None, None, None)
 
     def enqueue(self, state, record) -> bool:
         """The revisit turn queued as a message of its topic (an alias makes the message the topic's)."""

@@ -15,6 +15,7 @@ from covey.cards.question_cards import question_element
 from covey.app.question_display import question_card_lock
 from covey.app.triage import LEAD
 from covey.core.store import directory_store, transition_question, update_question
+from covey.feishu.transport import Failure, is_ambiguous_failure, last_failure, set_failure
 
 
 def _checkpoint_source(record, jobs):
@@ -192,26 +193,46 @@ class CheckpointQuestions:
                     continue
                 visible = {**record, "display_pending": False}
                 from covey.core import run_dir
-                with run_dir.inflight_intent(
-                    ctx.state_dir, kind="question_card", key=str(record.get("token") or path.stem),
-                    detail=f"checkpoint question card {str(record.get('token') or path.stem)[:12]}",
-                    shutdown=getattr(getattr(self.questions, "runtime", None), "shutdown", None),
-                ) as intent:
-                    if intent is None:
-                        ok = False
-                        continue
-                    intent.mark_io_started()
-                    on_result_card = bool(use_result_card and self.cards.set_task_element(ctx, job, question_element(visible)))
-                    shown = on_result_card
-                    if not shown:
-                        shown = bool(self.questions.publish_question_card(ctx, record, visible=visible))
-                    if shown:
-                        self.questions.display.commit_display(ctx, path, True,
-                                                              **({"card_id": job.progress.card_id} if on_result_card else {}))
-                        intent.commit()
-                    else:
-                        ok = False
-                        intent.commit()
+                try:
+                    with run_dir.inflight_intent(
+                        ctx.state_dir, kind="question_card", key=str(record.get("token") or path.stem),
+                        detail=f"checkpoint question card {str(record.get('token') or path.stem)[:12]}",
+                        shutdown=getattr(getattr(self.questions, "runtime", None), "shutdown", None),
+                    ) as intent:
+                        if intent is None:
+                            ok = False
+                            continue
+                        intent.mark_io_started()
+                        on_result_card = False
+                        if use_result_card:
+                            set_failure(None)
+                            on_result_card = bool(self.cards.set_task_element(ctx, job, question_element(visible)))
+                            if not on_result_card and is_ambiguous_failure(last_failure()):
+                                failure = last_failure()
+                                intent.mark_uncertain(reason=getattr(failure, "category", "") or "ambiguous_task_element")
+                                set_failure(Failure("reconciliation_required"))
+                                ok = False
+                                continue
+                        shown = on_result_card
+                        if not shown:
+                            set_failure(None)
+                            shown = bool(self.questions.publish_question_card(ctx, record, visible=visible))
+                        if shown:
+                            self.questions.display.commit_display(ctx, path, True,
+                                                                  **({"card_id": job.progress.card_id} if on_result_card else {}))
+                            intent.commit()
+                        else:
+                            failure = last_failure()
+                            ok = False
+                            if is_ambiguous_failure(failure):
+                                intent.mark_uncertain(reason=getattr(failure, "category", "") or "ambiguous_question_card")
+                                set_failure(Failure("reconciliation_required"))
+                            else:
+                                intent.abort()
+                except run_dir.UncertainIntentError:
+                    set_failure(Failure("reconciliation_required"))
+                    ok = False
+                    continue
         return ok
 
     def undelivered_jobs(self, ctx, chat):

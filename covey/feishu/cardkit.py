@@ -10,7 +10,7 @@ from typing import Any
 from covey.feishu import message_request, sdk
 from covey.feishu.message_request import message_argv
 from covey.feishu.delivery import safe_idempotency_key
-from covey.feishu.transport import call, last_failure, lark_argv, message_id_of
+from covey.feishu.transport import Failure, call, last_failure, lark_argv, message_id_of, set_failure
 
 
 def json_log_summary(value: Any, limit: int = 2000) -> str:
@@ -92,6 +92,8 @@ def send_card_message(
         return "", bool(last_failure() and last_failure().category == 'invalid_card')
     message_id = message_id_of(payload)
     if not message_id:
+        if last_failure() is None:
+            set_failure(Failure("unconfirmed", retryable=False, ambiguous=True))
         log(f"send card did not return message_id card_id={card_id} key={key}")
         return "", False
     log(f"sent streaming card to {chat_id} card_id={card_id} message_id={message_id}")

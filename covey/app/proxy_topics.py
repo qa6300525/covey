@@ -17,6 +17,7 @@ from covey.core import proxy as records
 from covey.core.locks import LOCK
 from covey.core.state import read_object, write_json
 from covey.core.topics import context_for_topic, read_topic, topic_files
+from covey.feishu.transport import is_ambiguous_failure, last_failure, set_failure
 
 
 class ProxyTopics:
@@ -96,9 +97,15 @@ class ProxyTopics:
                 if intent is None:
                     raise RuntimeError("服务正在自动重启恢复，稍后重试打开代答话题")
                 intent.mark_io_started()
+                set_failure(None)
                 _, root = self.proxy.messenger.create_and_send_card(ctx.profile, group, notice_card(text, "代答"),
                                                                      self.proxy.voice.key("proxy-root", key), voice=self.proxy.voice)
                 if not root:
+                    failure = last_failure()
+                    if is_ambiguous_failure(failure):
+                        intent.mark_uncertain(reason=getattr(failure, "category", "") or "ambiguous_proxy_root")
+                        raise RuntimeError("代答话题起始消息发送结果未确认，不会自动重发")
+                    intent.abort()
                     raise RuntimeError("代答话题的起始消息发送失败")
                 base = dataclasses.replace(app.harness.context, workspace_name=settings["workspace"],
                                            workdir=Path(settings["workdir"]))

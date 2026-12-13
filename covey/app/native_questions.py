@@ -24,6 +24,7 @@ from covey.app.question_display import question_card_lock
 from covey.core.state import write_private_text
 from covey.core.store import directory_store, transition_question
 from covey.core.topics import read_topic
+from covey.feishu.transport import Failure, is_ambiguous_failure, last_failure, set_failure
 
 
 def turn_output(job):
@@ -193,29 +194,70 @@ class NativeQuestions:
                 # task-card element refreshes. Keep live forms on their
                 # own stable card; activity and process pages stay live.
                 from covey.core import run_dir
-                with run_dir.inflight_intent(
-                    ctx.state_dir, kind="question_card", key=str(record.get("token") or path.stem),
-                    detail=f"question card {str(record.get('token') or path.stem)[:12]}",
-                    shutdown=getattr(getattr(self.questions, "runtime", None), "shutdown", None),
-                ) as intent:
-                    if intent is None:
-                        shown = False
-                    else:
-                        intent.mark_io_started()
-                        shown = bool(self.questions.publish_question_card(ctx, record, visible=visible))
-                        record = self.questions.display.commit_display(ctx, path, shown and not job.cancel_event.is_set())
-                        upsert_job_record(ctx.state_dir, job.message_id, question_delivery_ok=not record["display_pending"])
-                        intent.commit()
-                    if intent is None:
-                        record = self.questions.display.commit_display(ctx, path, False)
-                        upsert_job_record(ctx.state_dir, job.message_id, question_delivery_ok=not record["display_pending"])
+                try:
+                    with run_dir.inflight_intent(
+                        ctx.state_dir, kind="question_card", key=str(record.get("token") or path.stem),
+                        detail=f"question card {str(record.get('token') or path.stem)[:12]}",
+                        shutdown=getattr(getattr(self.questions, "runtime", None), "shutdown", None),
+                    ) as intent:
+                        if intent is None:
+                            shown = False
+                        else:
+                            intent.mark_io_started()
+                            set_failure(None)
+                            shown = bool(self.questions.publish_question_card(ctx, record, visible=visible))
+                            failure = last_failure()
+                            record = self.questions.display.commit_display(ctx, path, shown and not job.cancel_event.is_set())
+                            upsert_job_record(ctx.state_dir, job.message_id, question_delivery_ok=not record["display_pending"])
+                            if shown:
+                                intent.commit()
+                            elif is_ambiguous_failure(failure):
+                                intent.mark_uncertain(reason=getattr(failure, "category", "") or "ambiguous_question_card")
+                                set_failure(Failure("reconciliation_required"))
+                            else:
+                                intent.abort()
+                        if intent is None:
+                            record = self.questions.display.commit_display(ctx, path, False)
+                            upsert_job_record(ctx.state_dir, job.message_id, question_delivery_ok=not record["display_pending"])
+                except run_dir.UncertainIntentError:
+                    set_failure(Failure("reconciliation_required"))
+                    record = self.questions.display.commit_display(ctx, path, False)
+                    upsert_job_record(ctx.state_dir, job.message_id, question_delivery_ok=not record["display_pending"])
             return
         if pause_question:
             rpc.wait_for_answer("\n".join(q["question"] for q in record["questions"]))
             return
         self.cards.close_streaming_reply(ctx, job.progress) if job.progress else None
-        if not self.cards.set_task_element(ctx, job, question_element(record)):
-            self.questions.publish_question_card(ctx, record)
+        from covey.core import run_dir
+        try:
+            with run_dir.inflight_intent(
+                ctx.state_dir, kind="question_card", key=str(record.get("token") or path.stem),
+                detail=f"question card {str(record.get('token') or path.stem)[:12]}",
+                shutdown=getattr(getattr(self.questions, "runtime", None), "shutdown", None),
+            ) as intent:
+                if intent is not None:
+                    intent.mark_io_started()
+                    set_failure(None)
+                    on_task = bool(self.cards.set_task_element(ctx, job, question_element(record)))
+                    if on_task:
+                        intent.commit()
+                    elif is_ambiguous_failure(last_failure()):
+                        failure = last_failure()
+                        intent.mark_uncertain(reason=getattr(failure, "category", "") or "ambiguous_task_element")
+                        set_failure(Failure("reconciliation_required"))
+                    else:
+                        set_failure(None)
+                        shown = bool(self.questions.publish_question_card(ctx, record))
+                        if shown:
+                            intent.commit()
+                        elif is_ambiguous_failure(last_failure()):
+                            failure = last_failure()
+                            intent.mark_uncertain(reason=getattr(failure, "category", "") or "ambiguous_question_card")
+                            set_failure(Failure("reconciliation_required"))
+                        else:
+                            intent.abort()
+        except run_dir.UncertainIntentError:
+            set_failure(Failure("reconciliation_required"))
         if record["blocking"] and rpc is not None and not getattr(rpc, "native_blocking_questions", False):
             rpc.wait_for_answer("\n".join(q["question"] for q in record["questions"]))
 
@@ -264,11 +306,28 @@ class NativeQuestions:
                     if not record.get("display_pending"):
                         continue
                     visible = {**record, "display_pending": False}
-                    shown = bool(self.questions.publish_question_card(ctx, record, visible=visible))
-                    if not shown or job.cancel_event.is_set():
-                        upsert_job_record(ctx.state_dir, job.message_id, question_delivery_ok=False)
-                        return "原生问题控件仍未送达；没有发送答案或重新执行任务。"
-                    self.questions.display.commit_display(ctx, path, True)
+                    from covey.core import run_dir
+                    with run_dir.inflight_intent(
+                        ctx.state_dir, kind="question_card", key=str(record.get("token") or path.stem),
+                        detail=f"question card retry {str(record.get('token') or path.stem)[:12]}",
+                        shutdown=getattr(getattr(self.questions, "runtime", None), "shutdown", None),
+                    ) as intent:
+                        if intent is None:
+                            return "服务正在自动重启恢复，请几秒后再试；没有发送答案或重新执行任务。"
+                        intent.mark_io_started()
+                        set_failure(None)
+                        shown = bool(self.questions.publish_question_card(ctx, record, visible=visible))
+                        failure = last_failure()
+                        if not shown or job.cancel_event.is_set():
+                            upsert_job_record(ctx.state_dir, job.message_id, question_delivery_ok=False)
+                            if not shown and is_ambiguous_failure(failure):
+                                intent.mark_uncertain(reason=getattr(failure, "category", "") or "ambiguous_question_card")
+                                set_failure(Failure("reconciliation_required"))
+                                return "原生问题控件发送结果未确认，不会自动重发；没有发送答案或重新执行任务。"
+                            intent.abort()
+                            return "原生问题控件仍未送达；没有发送答案或重新执行任务。"
+                        self.questions.display.commit_display(ctx, path, True)
+                        intent.commit()
             upsert_job_record(ctx.state_dir, job.message_id, question_delivery_ok=True)
             return "原生问题控件已重新投递；仍由原任务等待回答，没有重新执行。"
         except Exception as exc:  # Unconfirmed delivery: leave the question pending and never submit an answer here.

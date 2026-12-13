@@ -43,6 +43,7 @@ from covey.core import extensions
 from covey.app.proxy_topics import ProxyTopics
 from covey.cards.elements import notice_card
 from covey.core import proxy as records
+from covey.feishu.transport import is_ambiguous_failure, last_failure, set_failure
 from covey.core.jobs import JOB_STOP_ACTION_KIND, find_job_record, job_key, topic_job_records
 from covey.core.statuses import NOT_ENDED
 from covey.core.saved_results import load_authorized_reply
@@ -363,12 +364,21 @@ class Proxy:
             mirror = batch.get("mirror_id")
             if not mirror:
                 submit_intent.mark_io_started()
+                set_failure(None)
                 _, mirror = self.messenger.create_and_send_card(
                     ctx.profile, settings["group_chat_id"], notice_card(shown, "代答"),
                     self.voice.key("proxy-in", batch["id"]), voice=self.voice, reply_to_message_id=contact["root_id"])
                 if not mirror:
+                    failure = last_failure()
+                    if is_ambiguous_failure(failure):
+                        submit_intent.mark_uncertain(reason=getattr(failure, "category", "") or "ambiguous_proxy_mirror")
+                        self.runtime.log(
+                            f"proxy mirror uncertain batch={batch['id'][:8]}: "
+                            f"{getattr(failure, 'category', 'unknown')}; never auto-resending"
+                        )
+                        return
                     submit_intent.abort()
-                    return  # Tried again next poll; the key makes Feishu return the same message.
+                    return  # Definite non-send: tried again next poll under the same key.
                 batch = {**batch, "mirror_id": mirror}
                 records.write_batch(ctx.state_dir, batch)
             app, event, target = self.contact_topics.topic_context(ctx, settings, contact, mirror)
