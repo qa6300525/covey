@@ -118,7 +118,7 @@
   appearance: none;
 }
 
-.cv .qs-scope-tag {
+.cv .qs-scope {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -134,7 +134,7 @@
   font-weight: 500;
 }
 
-.cv .qs-scope-tag > span {
+.cv .qs-scope > span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

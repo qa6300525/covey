@@ -332,4 +332,8 @@ test('UI-A4 护栏：保留 Search.tsx / Shell.tsx 契约、T246 节点徽标与
   assert.match(cssSrc, /\.cv \.search-panel/u);
   assert.match(cssSrc, /\.cv \.search-input-row/u);
   assert.match(cssSrc, /\.cv\.m \.search-dialog\.qs-dialog/u);
+
+  // 短标签守卫：SearchDialog.tsx 复用已登记的 short 类，不引入未登记短标签类名
+  assert.match(dialogSrc, /className="short qs-scope"/u);
+  assert.doesNotMatch(dialogSrc, /qs-scope-tag/u);
 });

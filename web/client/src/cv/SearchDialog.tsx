@@ -356,7 +356,7 @@ const SearchDialog: React.FC<{ onClose: () => void }> = ({ onClose }) => {
           <div className="qs-input-row">
             <Search className="qs-search-ico" aria-hidden="true" />
             {activeScopeMeta ? (
-              <span className="qs-scope-tag" data-testid="qs-active-scope">
+              <span className="short qs-scope" data-testid="qs-active-scope">
                 {activeScopeMeta.avatar ? <RoleAvatar name={activeScopeMeta.avatar} size={16} /> : null}
                 <span>@{activeScopeMeta.label}</span>
                 <button
