@@ -1,3 +1,4 @@
+/* 现网 Search.tsx 与 W50 UI-A4 ⌘K 命令面板样式（保留 SearchPanel 与 SearchPage 原有类名，兼容 6 套主题与双端视口） */
 .cv .search-dialog {
   position: fixed;
   inset: 0;
@@ -19,7 +20,21 @@
   background: rgb(0 0 0 / 36%);
 }
 
-.cv .search-panel, .cv .search-page {
+.cv .search-dialog.qs-dialog {
+  top: min(10vh, 78px);
+  bottom: auto;
+  width: min(680px, calc(100vw - 32px));
+  height: auto;
+  max-height: min(640px, calc(100dvh - 110px));
+  margin: 0 auto;
+  background: var(--s1);
+  border: 1px solid var(--line2);
+  border-radius: 14px;
+  box-shadow: 0 24px 72px rgb(0 0 0 / 28%), 0 2px 8px rgb(0 0 0 / 12%);
+}
+
+.cv .search-panel,
+.cv .search-page {
   display: flex;
   flex: 1;
   flex-direction: column;
@@ -56,6 +71,512 @@
 .cv .search-panel .scroll { overscroll-behavior: contain; }
 .cv .search-panel .col { width: 100%; }
 
+/* ---- UI-A4：⌘K 0ms 命令面板 ---- */
+.cv .qs-panel {
+  display: flex;
+  flex-direction: column;
+  max-height: min(640px, calc(100dvh - 110px));
+  min-height: 0;
+  background: var(--s1);
+  color: var(--t1);
+}
+
+.cv .qs-input-row {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  min-height: 52px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--line);
+}
+
+.cv .qs-search-ico {
+  width: 17px;
+  height: 17px;
+  flex: none;
+  color: var(--t3);
+}
+
+.cv .qs-input {
+  flex: 1;
+  min-width: 0;
+  padding: 4px 0;
+  border: 0;
+  outline: 0;
+  background: transparent;
+  color: var(--t1);
+  font: inherit;
+  font-size: 15px;
+}
+
+.cv .qs-input::placeholder {
+  color: var(--t3);
+}
+
+.cv .qs-input::-webkit-search-cancel-button {
+  appearance: none;
+}
+
+.cv .qs-scope-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  max-width: 180px;
+  height: 26px;
+  padding: 0 6px 0 8px;
+  border-radius: 999px;
+  background: var(--sel);
+  border: 1px solid color-mix(in srgb, var(--a1) 30%, var(--line2));
+  color: var(--accent-t, var(--a1));
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.cv .qs-scope-tag > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cv .qs-scope-x {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 50%;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.cv .qs-scope-x:hover {
+  background: var(--hover);
+}
+
+.cv .qs-scope-x svg {
+  width: 12px;
+  height: 12px;
+}
+
+.cv .qs-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 28px;
+  height: 28px;
+  padding: 0;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--t3);
+  cursor: pointer;
+}
+
+.cv .qs-icon-btn:hover {
+  background: var(--hover);
+  color: var(--t1);
+}
+
+.cv .qs-icon-btn svg {
+  width: 15px;
+  height: 15px;
+}
+
+.cv .qs-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  height: 28px;
+  padding: 0 9px;
+  border: 1px solid var(--line2);
+  border-radius: 7px;
+  background: var(--s2);
+  color: var(--t2);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.cv .qs-mode-btn:hover {
+  background: var(--hover);
+  color: var(--t1);
+  border-color: color-mix(in srgb, var(--a1) 42%, var(--line2));
+}
+
+.cv .qs-mode-btn svg {
+  width: 13px;
+  height: 13px;
+  color: var(--accent-t, var(--a1));
+}
+
+.cv .qs-esc {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid var(--line2);
+  border-radius: 6px;
+  background: var(--s2);
+  color: var(--t3);
+  font: 11px/1 var(--mono);
+  cursor: pointer;
+}
+
+.cv .qs-esc:hover {
+  color: var(--t1);
+  background: var(--hover);
+}
+
+.cv .qs-scopes {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.cv .qs-scopes::-webkit-scrollbar {
+  display: none;
+}
+
+.cv .qs-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex: none;
+  max-width: 196px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--s2);
+  color: var(--t2);
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.cv .qs-chip > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cv .qs-chip:hover {
+  background: var(--hover);
+  color: var(--t1);
+}
+
+.cv .qs-chip.on,
+.cv .qs-chip.hit {
+  background: var(--sel);
+  border-color: color-mix(in srgb, var(--a1) 40%, var(--line2));
+  color: var(--accent-t, var(--a1));
+  font-weight: 500;
+}
+
+.cv .qs-chip-dim {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--t3);
+}
+
+.cv .qs-scope-empty {
+  color: var(--t3);
+  font-size: 12px;
+  padding: 2px 4px;
+}
+
+.cv .qs-list {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 6px 8px 10px;
+}
+
+.cv .qs-sec + .qs-sec {
+  margin-top: 6px;
+}
+
+.cv .qs-sec-h {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px 4px;
+  color: var(--t3);
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.cv .qs-sec-h em {
+  font-style: normal;
+  font-size: 11px;
+  color: var(--t3);
+  opacity: 0.85;
+}
+
+.cv .qs-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  min-height: 44px;
+  padding: 7px 10px;
+  border: 0;
+  border-radius: 9px;
+  background: transparent;
+  color: var(--t1);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cv .qs-row:hover {
+  background: var(--hover);
+}
+
+.cv .qs-row.on {
+  background: var(--sel);
+}
+
+.cv .qs-row.dim {
+  opacity: 0.72;
+}
+
+.cv .qs-ico {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  background: var(--s2);
+  color: var(--t2);
+}
+
+.cv .qs-ico svg {
+  width: 14px;
+  height: 14px;
+}
+
+.cv .qs-ico-proj {
+  background: transparent;
+}
+
+.cv .qs-ico-sem {
+  background: var(--sel);
+  color: var(--accent-t, var(--a1));
+}
+
+.cv .qs-body {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-width: 0;
+  gap: 1px;
+}
+
+.cv .qs-title-line {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cv .qs-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: var(--t1);
+}
+
+.cv .qs-sub {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--t3);
+}
+
+.cv .qs-peer {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex: none;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--a1) 35%, var(--line2));
+  background: color-mix(in srgb, var(--a1) 10%, var(--s2));
+  color: var(--accent-t, var(--a1));
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.cv .qs-peer svg {
+  width: 11px;
+  height: 11px;
+  flex: none;
+}
+
+.cv .qs-lane-main {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  height: 17px;
+  padding: 0 5px;
+  border-radius: 4px;
+  background: var(--sel);
+  color: var(--accent-t, var(--a1));
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.cv .qs-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  margin-left: 6px;
+}
+
+.cv .qs-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--t3);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.cv .qs-kbd {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  height: 20px;
+  padding: 0 5px;
+  border: 1px solid var(--line2);
+  border-radius: 5px;
+  background: var(--s2);
+  color: var(--t3);
+  font: 11px/1 var(--mono);
+  white-space: nowrap;
+}
+
+.cv .qs-go {
+  width: 14px;
+  height: 14px;
+  color: var(--t3);
+}
+
+.cv .qs-fetching {
+  padding: 8px 12px;
+  color: var(--t3);
+  font-size: 12px;
+  text-align: center;
+}
+
+.cv .qs-foot {
+  display: flex;
+  flex: none;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 8px 14px;
+  border-top: 1px solid var(--line);
+  background: var(--s2);
+  color: var(--t3);
+  font-size: 11.5px;
+}
+
+.cv .qs-foot > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cv .qs-foot kbd {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 5px;
+  border: 1px solid var(--line2);
+  border-radius: 4px;
+  background: var(--s1);
+  color: var(--t2);
+  font: 10.5px/1 var(--mono);
+}
+
+/* 弹窗内切换到原版 SearchPanel 时的顶部返回条 */
+.cv .qs-full-wrap {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  min-height: 0;
+}
+
+.cv .qs-full-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--s2);
+}
+
+.cv .qs-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--line2);
+  border-radius: 7px;
+  background: var(--s1);
+  color: var(--t1);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.cv .qs-back-btn:hover {
+  background: var(--hover);
+}
+
+.cv .qs-back-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+.cv .qs-full-tip {
+  color: var(--t3);
+  font-size: 12px;
+}
+
+/* ---- 手机端（393×852 及键盘弹起适配：输入框固定顶部，结果列表独立滚动不遮挡） ---- */
 .cv.m .search-dialog {
   /* Top-layer dialogs reserve their own safe area, independently of page headers. */
   --search-height: calc(var(--vvh, 100dvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom));
@@ -66,6 +587,55 @@
   height: min(620px, calc(var(--search-height) - 24px));
   margin-top: max(12px, calc((var(--search-height) - 620px) / 2));
   border-radius: 12px;
+}
+
+.cv.m .search-dialog.qs-dialog {
+  top: calc(var(--vvt, 0px) + env(safe-area-inset-top) + 8px);
+  bottom: auto;
+  width: calc(100vw - 16px);
+  height: min(620px, calc(var(--search-height) - 16px));
+  max-height: calc(var(--search-height) - 16px);
+  margin: 0 auto;
+  border-radius: 14px;
+}
+
+.cv.m .qs-panel {
+  height: 100%;
+  max-height: none;
+}
+
+.cv.m .qs-input-row {
+  gap: 6px;
+  min-height: 48px;
+  padding: 8px 10px;
+}
+
+.cv.m .qs-input {
+  font-size: 16px;
+}
+
+.cv.m .qs-icon-btn {
+  width: 36px;
+  height: 36px;
+}
+
+.cv.m .qs-mode-btn {
+  height: 34px;
+  padding: 0 10px;
+}
+
+.cv.m .qs-scopes {
+  padding: 6px 10px;
+}
+
+.cv.m .qs-chip {
+  height: 30px;
+  padding: 0 11px;
+}
+
+.cv.m .qs-row {
+  min-height: 48px;
+  padding: 8px 10px;
 }
 
 .cv.m .search-input-row { gap: 8px; padding: 12px; }
