@@ -7,7 +7,20 @@ html,
 body {
   min-height: 100%;
   overscroll-behavior: none;
+  touch-action: pan-x pan-y;
   -webkit-text-size-adjust: 100%;
+}
+
+:root {
+  --sa-t: env(safe-area-inset-top, 0px);
+  --sa-b: env(safe-area-inset-bottom, 0px);
+  --hit: 44px;
+  --hit-gap: 8px;
+}
+
+/* 键盘态安全区单源归零：避免 iOS PWA 底部残余 34pt 黑带 */
+html[data-kb="1"] {
+  --sa-b: 0px;
 }
 
 .cv {
@@ -103,6 +116,9 @@ html.covey-standalone .cv.m.kb-open {
 }
 
 .cv.m.kb-open {
+  --sa-b: 0px;
+  --safe-bottom: 0px;
+  --tabbar-safe: 0px;
   --tabbar: 0px;
 }
 
@@ -163,10 +179,10 @@ html.covey-standalone .cv.m.kb-open {
   overscroll-behavior-y: contain;
 }
 
-/* ---------- 1. 手机端轻毛玻璃顶栏 + 安全区 ---------- */
+/* ---------- 1. 手机端轻毛玻璃顶栏 + 安全区（常态 52px，键盘态压缩至 44px） ---------- */
 .cv.m .mtop {
   height: auto;
-  min-height: calc(48px + var(--safe-top));
+  min-height: calc(52px + var(--safe-top));
   padding: var(--safe-top) 8px 0;
   gap: 6px;
   background: var(--craft-hd-bg);
@@ -174,24 +190,82 @@ html.covey-standalone .cv.m.kb-open {
   -webkit-backdrop-filter: blur(10px);
   border-bottom: 1px solid var(--line);
   position: relative;
-  z-index: 10;
+  z-index: var(--z-sticky, 10);
 }
 
 /* 飞书内置浏览器自带原生顶栏，收紧应用顶栏高度减少双顶栏压迫感 */
 .cv.m.in-feishu .mtop {
-  min-height: calc(44px + var(--safe-top));
+  min-height: calc(48px + var(--safe-top));
+}
+
+.cv.m .mtop .tt {
+  flex: 1 1 0%;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+}
+
+.cv.m .mtop .mtop-tline {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
 }
 
 .cv.m .mtop.open {
-  padding-top: calc(8px + var(--safe-top));
+  padding-top: calc(10px + var(--safe-top));
   padding-bottom: 10px;
+  align-items: flex-start;
+}
+
+.cv.m .mtop.open h1 {
+  white-space: normal;
+  overflow: visible;
+  text-overflow: clip;
+  word-break: break-word;
+}
+
+.cv.m .mtop.open .mtop-tline {
+  align-items: flex-start;
+}
+
+.cv.m .mtop.open .mtop-tline .msc {
+  transform: rotate(180deg);
+  margin-top: 4px;
+}
+
+/* 键盘弹起时顶栏 52px -> 44px 压缩并收起副标题，留出最大阅读与输入视野 */
+.cv.m.kb-open .mtop {
+  height: calc(44px + var(--safe-top));
+  min-height: calc(44px + var(--safe-top));
+  padding-top: var(--safe-top);
+  padding-bottom: 0;
+  align-items: center;
+}
+
+.cv.m.kb-open .mtop h1 {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cv.m.kb-open .mtop .tt .ms {
+  display: none;
 }
 
 .cv.m .mtop .ib {
-  width: 38px;
-  height: 38px;
+  width: var(--hit);
+  height: var(--hit);
+  min-width: var(--hit);
+  min-height: var(--hit);
+  flex: none;
+  border: 0;
+  padding: 0;
+  background: none;
   border-radius: 10px;
   color: var(--t1);
+  cursor: pointer;
   transition: transform 0.08s var(--ease), background 0.1s var(--ease);
 }
 
@@ -200,10 +274,42 @@ html.covey-standalone .cv.m.kb-open {
   background: var(--hover);
 }
 
+/* T233 专项顶栏主副线/置顶按钮：通过透明伪元素纵向扩至 44px 触控热区，不挤占中间标题宽度 */
+.cv.m .mtop .a-hpin {
+  position: relative;
+  flex: none;
+}
+
+.cv.m .mtop .a-hpin::after {
+  content: "";
+  position: absolute;
+  left: -4px;
+  right: -4px;
+  top: 50%;
+  min-height: var(--hit);
+  transform: translateY(-50%);
+}
+
+/* 孤立小图标统一扩热区工具类（不改变视觉尺寸） */
+.cv.m .hit-x {
+  position: relative;
+}
+
+.cv.m .hit-x::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: max(100%, var(--hit));
+  height: max(100%, var(--hit));
+  transform: translate(-50%, -50%);
+}
+
 .cv.m .mtop h1 {
   font-size: 15px;
   font-weight: 600;
   letter-spacing: -0.015em;
+  min-width: 0;
 }
 
 /* ---------- 2. 手机端侧栏抽屉（固定在左侧，从左往右平滑滑出 + 左滑关闭） ---------- */
@@ -270,25 +376,25 @@ html.covey-standalone .cv.m.kb-open {
 }
 
 .cv.m .drawer-side .a-nav {
-  min-height: 40px;
+  min-height: var(--hit);
   font-size: 15px;
   border-radius: 10px;
 }
 
 .cv.m .drawer-side .a-tp {
-  height: 40px;
-  line-height: 40px;
+  height: var(--hit);
+  line-height: var(--hit);
   font-size: 14px;
   border-radius: 10px;
 }
 
 .cv.m .drawer-side .a-grph {
-  min-height: 40px;
+  min-height: var(--hit);
 }
 
 .cv.m .drawer-side .a-more,
 .cv.m .drawer-side .a-archive-toggle {
-  min-height: 38px;
+  min-height: var(--hit);
 }
 
 .cv.m .drawer-side :is(.a-nav, .a-tp, .a-grph, .a-archive-toggle):active {
@@ -443,7 +549,14 @@ html.covey-standalone .cv.m.kb-open {
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--a1) 12%, transparent);
 }
 
-/* 移动端可输入元素 ≥16px，避免 iOS WebView 聚焦自动放大页面 */
+/* 移动端全部可输入元素 ≥16px，避免 iOS Safari / 飞书 WebView 聚焦自动放大页面 */
+.cv.m :is(
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([type="button"]):not([type="submit"]),
+  textarea,
+  select,
+  [contenteditable="true"],
+  [contenteditable=""]
+),
 .cv.m .mcomp textarea,
 .cv.m .mcomp .cp-rich,
 .cv.m .qc .qa,
@@ -454,8 +567,8 @@ html.covey-standalone .cv.m.kb-open {
 }
 
 .cv.m .mcomp .pl {
-  width: 40px;
-  height: 40px;
+  width: var(--hit);
+  height: var(--hit);
   transition: transform 0.08s var(--ease), opacity 0.12s var(--ease);
 }
 
@@ -539,8 +652,8 @@ html.covey-standalone .cv.m.kb-open {
 }
 
 .cv.m .fp-ib {
-  width: 36px;
-  height: 36px;
+  width: var(--hit);
+  height: var(--hit);
   border-radius: 10px;
 }
 
@@ -555,7 +668,7 @@ html.covey-standalone .cv.m.kb-open {
 }
 
 .cv.m .opt {
-  min-height: 42px;
+  min-height: var(--hit);
   height: auto;
   padding: 8px 12px;
   border-radius: 10px;
@@ -572,11 +685,10 @@ html.covey-standalone .cv.m.kb-open {
   font-weight: 500;
 }
 
-/* 手机上不到 40px 的几个点击目标放大：答题卡的“收起”、新话题输入框上沿的“换配置”、邀请模型标签上的 ×。
-   × 的样子不变，可点的范围用透明的一圈撑大 */
+/* 手机上不到 44px 的点击目标统一拉到 --hit（44px）：答题卡“收起”、新话题“换配置”、邀请模型标签上的 × */
 .cv.m .qc-fold,
 .cv.m .lx-edit {
-  min-height: 40px;
+  min-height: var(--hit);
   padding-left: 10px;
   padding-right: 4px;
 }
@@ -597,7 +709,7 @@ html.covey-standalone .cv.m.kb-open {
 }
 
 .cv.m .a-mstat .a-ovmini {
-  min-height: 40px;
+  min-height: var(--hit);
   padding: 6px 12px;
   gap: 8px;
 }
@@ -609,7 +721,7 @@ html.covey-standalone .cv.m.kb-open {
 .cv.m .m-sheet-wrap {
   position: fixed;
   inset: 0;
-  z-index: 70;
+  z-index: var(--z-viewer, 70);
   display: flex;
   flex-direction: column;
   justify-content: flex-end;
@@ -620,6 +732,11 @@ html.covey-standalone .cv.m.kb-open {
   inset: 0;
   background: rgb(10 12 18 / 46%);
   animation: m-sheet-fade 0.18s var(--ease) both;
+  transition: opacity 0.18s var(--ease);
+}
+
+.cv.m .m-sheet-scrim.dragging {
+  transition: none;
 }
 
 .cv.m .m-sheet {
@@ -633,6 +750,11 @@ html.covey-standalone .cv.m.kb-open {
   box-shadow: 0 -16px 48px rgb(0 0 0 / 32%);
   animation: m-sheet-rise 0.24s var(--ease) both;
   transition: transform 0.18s var(--ease);
+  will-change: transform;
+}
+
+.cv.m .m-sheet.dragging {
+  transition: none;
 }
 
 .cv.m .m-sheet-hd {
@@ -660,8 +782,10 @@ html.covey-standalone .cv.m.kb-open {
 }
 
 .cv.m .m-sheet-x {
-  width: 40px;
-  height: 40px;
+  width: var(--hit);
+  height: var(--hit);
+  min-width: var(--hit);
+  min-height: var(--hit);
   display: grid;
   place-items: center;
   border: 0;
@@ -685,7 +809,7 @@ html.covey-standalone .cv.m.kb-open {
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior-y: contain;
-  padding: 2px 14px calc(18px + env(safe-area-inset-bottom));
+  padding: 2px 14px calc(18px + var(--sa-b));
 }
 
 /* 弹层里的进度栏：不要电脑右栏的宽度、边线和自己的滚动 */
@@ -810,5 +934,6 @@ html.covey-standalone .cv.m.kb-open {
   .cv.m .m-sheet,
   .cv.m .m-sheet-scrim {
     animation: none !important;
+    transition: none !important;
   }
 }

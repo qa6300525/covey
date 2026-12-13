@@ -23,6 +23,7 @@ import { SyncDot } from './Head';
 import { ThemeLayer, themeClass } from './ThemeLayer';
 import { setBadgeStyle, setCollapsed, setMenu, setPalette, useUi, type UiState } from './store';
 import { notePath } from './navBack';
+import { useKeyboardFit, useNoZoom, usePageMotion } from './pageMotion';
 import { BADGE_STYLES, computeThemePopLayout, PALETTES, paletteMeta, type ThemePopLayout } from './palettes';
 import { listTone } from './topicText';
 import { askNumbers, asks, askSum, projectGroups, haltWords, isEarlierProject, isHalted, isMainLaneProject, isPinnedProject, QUIET_DAYS, stoppedSet, withProjectLaneIntents, withProjectPinIntents, type Asks, type ProjectLaneIntent, type ProjectPinIntent } from './projectData';
@@ -1356,22 +1357,13 @@ const QuickThemePicker: React.FC<{ active?: boolean }> = ({ active = true }) => 
   );
 };
 
-function isEditableEl(el: EventTarget | null): boolean {
-  if (!(el instanceof HTMLElement)) return false;
-  if (el.isContentEditable) return true;
-  const tag: string = el.tagName;
-  if (tag === 'TEXTAREA') return true;
-  if (tag === 'INPUT') {
-    const type: string = (el as HTMLInputElement).type;
-    return !['button', 'checkbox', 'radio', 'submit', 'reset', 'file', 'range', 'color'].includes(type);
-  }
-  return false;
-}
-
-/** 同步 Chrome/PWA theme-color、底色，并在移动端检测飞书容器与软键盘状态 */
+/** 同步 Chrome/PWA theme-color、底色，并在移动端检测飞书容器、standalone PWA 与软键盘同帧响应 */
 function useMobileNativeShell(desktop: boolean, palette: UiState['palette'], light: boolean): { inFeishu: boolean; kbOpen: boolean } {
   const [inFeishu] = useState<boolean>(() => typeof navigator !== 'undefined' && /Lark|Feishu/i.test(navigator.userAgent));
   const [kbOpen, setKbOpen] = useState<boolean>(false);
+
+  useNoZoom();
+  useKeyboardFit(!desktop, setKbOpen);
 
   useEffect(() => {
     const bg: string = paletteMeta(palette).swatches.bg;
@@ -1395,82 +1387,7 @@ function useMobileNativeShell(desktop: boolean, palette: UiState['palette'], lig
         (window.matchMedia('(display-mode: standalone)').matches || window.matchMedia('(display-mode: fullscreen)').matches)) ||
         (navigator as Navigator & { standalone?: boolean }).standalone === true);
     document.documentElement.classList.toggle('covey-standalone', standalone);
-    if (desktop) {
-      setKbOpen(false);
-      document.documentElement.style.removeProperty('--vvh');
-      document.documentElement.style.removeProperty('--vvt');
-      return () => {
-        document.documentElement.classList.remove('covey-standalone');
-      };
-    }
-    let maxH: number = window.visualViewport?.height ?? window.innerHeight;
-    let lastOrient: boolean = window.innerWidth > window.innerHeight;
-    let focusOn = false;
-    let blurTimer = 0;
-    // 焦点还在输入框、键盘却已经收了（Android 按返回键收键盘不会让输入框失焦）：
-    // 这次聚焦期间量到过可视区变矮、现在又回来了，就算键盘收了，标签栏回来。再点输入框键盘弹出，可视区又变矮，照常收起
-    let sawShrunk = false;
-    let folded = false;
-
-    const sync = (): void => {
-      const vv: VisualViewport | null = window.visualViewport;
-      const curH: number = vv ? vv.height : window.innerHeight;
-      const orient: boolean = window.innerWidth > window.innerHeight;
-      const turned: boolean = orient !== lastOrient;
-      if (turned) {
-        lastOrient = orient;
-        maxH = curH;
-      } else if (curH > maxH) {
-        maxH = curH;
-      }
-      const shrunk: boolean = maxH - curH > 130;
-      if (shrunk) {
-        sawShrunk = true;
-        folded = false;
-      } else if (focusOn && sawShrunk && !turned) {
-        folded = true;
-      }
-      setKbOpen(shrunk || (focusOn && !folded));
-      if (vv && shrunk) {
-        document.documentElement.style.setProperty('--vvh', `${Math.round(curH)}px`);
-        document.documentElement.style.setProperty('--vvt', `${Math.max(0, Math.round(vv.offsetTop))}px`);
-      } else {
-        document.documentElement.style.removeProperty('--vvh');
-        document.documentElement.style.removeProperty('--vvt');
-      }
-    };
-    const onFocusIn = (e: FocusEvent): void => {
-      if (!isEditableEl(e.target)) return;
-      window.clearTimeout(blurTimer);
-      focusOn = true;
-      sawShrunk = false;
-      folded = false;
-      sync();
-    };
-    const onFocusOut = (): void => {
-      window.clearTimeout(blurTimer);
-      blurTimer = window.setTimeout(() => {
-        focusOn = isEditableEl(document.activeElement);
-        sync();
-      }, 120);
-    };
-    const vv: VisualViewport | null = window.visualViewport;
-    // iOS 弹出键盘后会再把可视区往下平移（只发 scroll、不发 resize），不跟着更新的话整页框停在原处，输入框被顶到屏幕最上面
-    vv?.addEventListener('resize', sync);
-    vv?.addEventListener('scroll', sync);
-    window.addEventListener('resize', sync);
-    document.addEventListener('focusin', onFocusIn);
-    document.addEventListener('focusout', onFocusOut);
-    sync();
     return () => {
-      window.clearTimeout(blurTimer);
-      vv?.removeEventListener('resize', sync);
-      vv?.removeEventListener('scroll', sync);
-      window.removeEventListener('resize', sync);
-      document.removeEventListener('focusin', onFocusIn);
-      document.removeEventListener('focusout', onFocusOut);
-      document.documentElement.style.removeProperty('--vvh');
-      document.documentElement.style.removeProperty('--vvt');
       document.documentElement.classList.remove('covey-standalone');
     };
   }, [desktop]);
@@ -1495,6 +1412,7 @@ const Shell: React.FC = () => {
   useStaleReload();
   const { inFeishu, kbOpen } = useMobileNativeShell(desktop, ui.palette, ui.light);
   const gap = usePlatformBadgeGap(desktop);
+  const motionRef = usePageMotion<HTMLElement>(!desktop);
   const { isLoading, isError, error, refetch, data, fetchStatus } = useSnapshot();
   const loc = useLocation();
   const staleNow: number = useTick(15000);
@@ -1590,7 +1508,7 @@ const Shell: React.FC = () => {
         style={{ '--badge-right': `${gap.right}px`, '--badge-bottom': `${gap.bottom}px` } as React.CSSProperties}
       >
         {desktop ? <Sidebar mini={ui.collapsed} onSearch={openSearch} /> : null}
-        <main className="main">
+        <main className="main" ref={motionRef}>
           {staleWordsLine ? <StaleBar words={staleWordsLine} onRetry={() => void refetch()} /> : null}
           <Outlet />
         </main>
