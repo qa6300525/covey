@@ -36,6 +36,14 @@ if (typeof Node === 'function' && Node.prototype) {
 const CLIENT_BASE_PATH = process.env.CLIENT_BASE_PATH || '/';
 installCoveyBrandHeadGuard(CLIENT_BASE_PATH);
 
+/** React 接管首屏时摘除残留的静态冷启骨架并标记 bootReady */
+function dismissBootSkeleton(): void {
+  if (typeof document === 'undefined') return;
+  document.documentElement.dataset.bootReady = '1';
+  const ph: HTMLElement | null = document.getElementById('boot-ph');
+  if (ph && ph.parentNode) ph.parentNode.removeChild(ph);
+}
+
 const MainApp = () => {
   return (
     <BrowserRouter basename={CLIENT_BASE_PATH}>
@@ -57,4 +65,6 @@ const MainApp = () => {
   );
 };
 
-createRoot(document.getElementById('root')!).render(<MainApp />);
+const rootEl: HTMLElement = document.getElementById('root')!;
+dismissBootSkeleton();
+createRoot(rootEl).render(<MainApp />);

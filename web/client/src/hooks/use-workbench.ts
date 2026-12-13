@@ -22,13 +22,14 @@ import type {
 import { fetchAllPeerSettings, fetchMe, fetchReport, fetchRoom, fetchSearch, fetchSettings, fetchStats, fetchSubagent, fetchTidy, fetchSnapshot, fetchTurns, fetchUsage, getLatestMe, isActionBurstWindow, postOutbox, postTopicArchive, postTopicTitle, ROOM_FIRST, type WorkbenchMe } from '@client/src/api/workbench';
 import { isPeerTopic, peersOfMe, peerUrlForTopic, type PeerInfo } from '@client/src/api/peer';
 import { mergeCollabs } from '@client/src/cv/collab';
-import { ASIDE_TURNS_MS, subagentPollMs, type TurnsUse } from '@client/src/cv/pollPlan';
+import { adaptivePollMs, ASIDE_TURNS_MS, createPollBackoffController, subagentPollMs, type PollBackoffController, type TurnsUse } from '@client/src/cv/pollPlan';
 import { applyPendingJoins } from '@client/src/cv/joinPlan';
 import { askCounts, asks } from '@client/src/cv/projectData';
 import { mergeOlderRoom, mergeRoomResponse, mergeTopicTurns, olderRoomBefore, type RoomWithFloor } from '@client/src/data/roomFloor';
 import { trackOp, waitOutbox } from '@client/src/cv/sendOp';
+import { noteSyncFailure, reconcileSnapshotWithSyncMeta } from '@client/src/lib/syncMeta';
 
-/** 空闲时默认轮询间隔；运行中或刚发完指令 15s 内自动切换到高频丝滑轮询 */
+/** 空闲时默认轮询间隔；运行中或刚发完指令/刚交互时立刻走最快档，静置/报错自动退避（有上限） */
 export const POLL_MS = 2500;
 export const FAST_TURNS_MS = 600;
 export const FAST_ROOM_MS = 800;
@@ -38,27 +39,127 @@ const KEEP_MS = 30 * 60 * 1000;
 export const ME_KEY = ['me'] as const;
 export const SNAPSHOT_KEY = ['snapshot'] as const;
 
+let pollCtrl: PollBackoffController | null = null;
+function getPollCtrl(): PollBackoffController | null {
+  if (pollCtrl) return pollCtrl;
+  if (typeof createPollBackoffController === 'function') {
+    pollCtrl = createPollBackoffController();
+  }
+  return pollCtrl;
+}
+
+const isDocHidden = (): boolean => typeof document !== 'undefined' && document.hidden;
+
+let interactionWatchers = 0;
+let stopInteractionWatch: (() => void) | null = null;
+let watchedQueryClient: QueryClient | null = null;
+
+function usePollInteractionWatcher(qc: QueryClient): void {
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return undefined;
+    watchedQueryClient = qc;
+    interactionWatchers += 1;
+    if (!stopInteractionWatch) {
+      const onInteract = (): void => {
+        const ctrl = getPollCtrl();
+        if (!ctrl) return;
+        const shouldWake: boolean = ctrl.noteInteraction(FAST_SNAPSHOT_MS);
+        if (shouldWake && watchedQueryClient && !isDocHidden()) {
+          void watchedQueryClient.refetchQueries({ queryKey: SNAPSHOT_KEY, type: 'active' });
+          void watchedQueryClient.refetchQueries({ queryKey: ['turns'], type: 'active' });
+          void watchedQueryClient.refetchQueries({ queryKey: ROOM_KEY, type: 'active' });
+        }
+      };
+      const onResume = (): void => {
+        if (isDocHidden()) return;
+        const ctrl = getPollCtrl();
+        ctrl?.resetFailures();
+        ctrl?.noteInteraction(FAST_SNAPSHOT_MS);
+        if (watchedQueryClient) {
+          void watchedQueryClient.refetchQueries({ queryKey: SNAPSHOT_KEY, type: 'active' });
+          void watchedQueryClient.refetchQueries({ queryKey: ['turns'], type: 'active' });
+          void watchedQueryClient.refetchQueries({ queryKey: ROOM_KEY, type: 'active' });
+        }
+      };
+      const passive: AddEventListenerOptions = { passive: true };
+      document.addEventListener('pointerdown', onInteract, passive);
+      document.addEventListener('keydown', onInteract, passive);
+      document.addEventListener('wheel', onInteract, passive);
+      document.addEventListener('touchstart', onInteract, passive);
+      document.addEventListener('visibilitychange', onResume);
+      window.addEventListener('online', onResume);
+      stopInteractionWatch = () => {
+        document.removeEventListener('pointerdown', onInteract);
+        document.removeEventListener('keydown', onInteract);
+        document.removeEventListener('wheel', onInteract);
+        document.removeEventListener('touchstart', onInteract);
+        document.removeEventListener('visibilitychange', onResume);
+        window.removeEventListener('online', onResume);
+      };
+    }
+    return () => {
+      interactionWatchers = Math.max(0, interactionWatchers - 1);
+      if (interactionWatchers === 0 && stopInteractionWatch) {
+        stopInteractionWatch();
+        stopInteractionWatch = null;
+        watchedQueryClient = null;
+      }
+    };
+  }, [qc]);
+}
+
+function computeAdaptiveInterval(active: boolean, fastMs: number): number | false {
+  const ctrl = getPollCtrl();
+  const hidden: boolean = isDocHidden();
+  const actionBurst: boolean = isActionBurstWindow();
+  if (ctrl) {
+    return ctrl.interval({ active, fastMs, baseMs: POLL_MS, hidden, actionBurst });
+  }
+  if (typeof adaptivePollMs === 'function') {
+    return adaptivePollMs({ active, fastMs, baseMs: POLL_MS, hidden, actionBurst });
+  }
+  return active || actionBurst ? fastMs : POLL_MS;
+}
+
 /** 取快照：刚在网页上收进专项、Covey 新数据还没到的话题先挂到专项下（cv/joinPlan.ts），不闪回原处 */
-const fetchSnapshotJoined = async (): Promise<SnapshotResponse> =>
-  applyPendingJoins(await fetchSnapshot((peerOnly) => askCounts(asks(peerOnly, Date.now() / 1000))));
+const fetchSnapshotJoined = async (): Promise<SnapshotResponse> => {
+  try {
+    const snap: SnapshotResponse = applyPendingJoins(
+      await fetchSnapshot((peerOnly) => askCounts(asks(peerOnly, Date.now() / 1000))),
+    );
+    getPollCtrl()?.recordFetchAt();
+    return snap;
+  } catch (err) {
+    getPollCtrl()?.recordFailure();
+    if (typeof noteSyncFailure === 'function') noteSyncFailure(err);
+    throw err;
+  }
+};
 export const turnsKey = (key: string): readonly unknown[] => ['turns', key];
 
 /** 当前登录的人（头像用）；取不到就是 null，页面画中性图标 */
 export const useMe = () =>
   useQuery({ queryKey: ME_KEY, queryFn: fetchMe, staleTime: Infinity, gcTime: Infinity, retry: 1 });
 
-export const useSnapshot = () =>
-  useQuery<SnapshotResponse>({
+export const useSnapshot = () => {
+  const qc: QueryClient = useQueryClient();
+  usePollInteractionWatcher(qc);
+  return useQuery<SnapshotResponse>({
     queryKey: SNAPSHOT_KEY,
     queryFn: fetchSnapshotJoined,
+    structuralSharing: (oldData, newData) =>
+      typeof reconcileSnapshotWithSyncMeta === 'function'
+        ? reconcileSnapshotWithSyncMeta(oldData as SnapshotResponse | undefined, newData as SnapshotResponse)
+        : newData,
     refetchInterval: (q) => {
       const d = q.state.data;
       const active = !!d && d.topics.some((t: SnapshotTopic) => t.state === '在做' || t.tone === 'running');
-      return active || isActionBurstWindow() ? FAST_SNAPSHOT_MS : POLL_MS;
+      return computeAdaptiveInterval(active, FAST_SNAPSHOT_MS);
     },
     staleTime: 500,
     gcTime: KEEP_MS,
   });
+};
 
 /** 编号 → 话题（正文里 T12 链到它，避免数据机同号覆盖本机 T 号） */
 export function useTopicByNumber(): Map<number, SnapshotTopic> {
@@ -130,7 +231,14 @@ export async function fetchMerged(qc: QueryClient, key: string): Promise<TurnsRe
   const prev: TurnsResponse | undefined = qc.getQueryData<TurnsResponse>(turnsKey(key));
   const after: number | null = afterOf(prev);
   // since：排在在跑那一轮前面、后来才补全的行（你那一行的图后传上来）也要换新的；只按 after 取，它们要刷新页面才看得到（2026-11-28 T932）
-  const res: TurnsResponse = await fetchTurns(key, after, prev?.cursor ?? null);
+  let res: TurnsResponse;
+  try {
+    res = await fetchTurns(key, after, prev?.cursor ?? null);
+    getPollCtrl()?.recordFetchAt();
+  } catch (err) {
+    getPollCtrl()?.recordFailure();
+    throw err;
+  }
   // 仅当 /api/me 返回的节点清单内容真正变化时（如新接入节点或配置机名更新），才同步 ME_KEY 并触发一次设置刷新
   const latestMe = getLatestMe();
   const cachedMe = qc.getQueryData<WorkbenchMe>(ME_KEY);
@@ -152,12 +260,13 @@ export async function fetchMerged(qc: QueryClient, key: string): Promise<TurnsRe
 /** 一个话题的对话：合并进每话题自己的缓存；没有缓存时先拿快照里的头部当占位，不出骨架。use 见 cv/pollPlan.ts 的 TurnsUse */
 export function useTurns(key: string, use: TurnsUse = 'full') {
   const qc: QueryClient = useQueryClient();
+  usePollInteractionWatcher(qc);
   return useQuery<TurnsResponse>({
     queryKey: turnsKey(key),
     queryFn: () => fetchMerged(qc, key),
     enabled: use !== 'off',
     refetchInterval: (q) => {
-      if (use === 'aside') return ASIDE_TURNS_MS;
+      if (use === 'aside') return isDocHidden() ? false : ASIDE_TURNS_MS;
       const d = q.state.data;
       const active =
         !!d &&
@@ -165,7 +274,7 @@ export function useTurns(key: string, use: TurnsUse = 'full') {
           d.topic.tone === 'running' ||
           d.turns.some((t: TurnView) => t.status === 'running') ||
           d.outbox.some((o) => o.state === 'new'));
-      return active || isActionBurstWindow() ? FAST_TURNS_MS : POLL_MS;
+      return computeAdaptiveInterval(active, FAST_TURNS_MS);
     },
     staleTime: 400,
     gcTime: KEEP_MS,
@@ -190,14 +299,21 @@ export const roomKey = (project?: string | null): readonly unknown[] => (project
  * project：专项页的负责人对话只取这个专项的（T1144） */
 export function useRoomTurns(enabled = true, project: string | null = null) {
   const qc: QueryClient = useQueryClient();
+  usePollInteractionWatcher(qc);
   const key: readonly unknown[] = roomKey(project);
   return useQuery<RoomWithFloor>({
     queryKey: key,
     queryFn: async (): Promise<RoomWithFloor> => {
       const prev: RoomWithFloor | undefined = qc.getQueryData<RoomWithFloor>(key);
       const after: string | null = prev?.cursor ?? null;
-      const res: RoomResponse = await fetchRoom(after, after ? { project } : { limit: ROOM_FIRST, project });
-      return mergeRoomResponse(qc.getQueryData<RoomWithFloor>(key) ?? prev, res);
+      try {
+        const res: RoomResponse = await fetchRoom(after, after ? { project } : { limit: ROOM_FIRST, project });
+        getPollCtrl()?.recordFetchAt();
+        return mergeRoomResponse(qc.getQueryData<RoomWithFloor>(key) ?? prev, res);
+      } catch (err) {
+        getPollCtrl()?.recordFailure();
+        throw err;
+      }
     },
     enabled,
     refetchInterval: (q) => {
@@ -215,7 +331,7 @@ export function useRoomTurns(enabled = true, project: string | null = null) {
         (!!d &&
           (d.turns.some((t: TurnView) => t.status === 'running') ||
             d.outbox.some((o) => o.state === 'new')));
-      return active || isActionBurstWindow() ? FAST_ROOM_MS : POLL_MS;
+      return computeAdaptiveInterval(active, FAST_ROOM_MS);
     },
     staleTime: 2000,
     gcTime: KEEP_MS,
@@ -439,6 +555,7 @@ export const useSendOutbox = () => {
     mutationFn: (body: OutboxRequest) => postOutbox(body),
     retry: false,
     onSuccess: (_res: OutboxResponse, vars: OutboxRequest) => {
+      if (vars.kind !== 'seen') getPollCtrl()?.noteInteraction(FAST_SNAPSHOT_MS);
       void trackOp(qc, vars);
       if (vars.topic_key) void qc.invalidateQueries({ queryKey: turnsKey(vars.topic_key) });
       if (vars.payload?.room === true) void qc.invalidateQueries({ queryKey: ROOM_KEY });

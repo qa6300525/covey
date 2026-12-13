@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useRef } from 'react';
 import { Bot, Circle, FileText, Globe, Lightbulb, Pencil, Search, Terminal } from 'lucide-react';
 import type { StepView } from '@shared/api.interface';
 import { fmtShort, STEP_CLS } from './lib';
@@ -75,11 +75,46 @@ export function stepText(s: StepView): string {
   return stepParts(s).name;
 }
 
-interface Row {
+export interface WaterfallRow {
   s: StepView;
   st: number;
   en: number;
   run: boolean;
+}
+
+/** W50 UI-B5 稳态引用：已完成且数据未变的步骤行复用原对象引用，避免每秒 tick 整表重造 */
+export function stabilizeWaterfallRows(
+  shown: readonly StepView[],
+  t0: number,
+  now: number,
+  cache: Map<string, WaterfallRow>,
+): WaterfallRow[] {
+  const nextKeys = new Set<string>();
+  const rows: WaterfallRow[] = shown.map((s: StepView, idx: number) => {
+    const key: string = s.id || `${idx}-${s.started_at}`;
+    nextKeys.add(key);
+    const run: boolean = s.status === 'running';
+    const st: number = (s.started_at ?? t0) - t0;
+    const en: number = Math.max(st, (s.ended_at ?? (run ? now : (s.started_at ?? t0))) - t0);
+    const prev: WaterfallRow | undefined = cache.get(key);
+    if (
+      prev &&
+      !run &&
+      !prev.run &&
+      prev.s === s &&
+      prev.st === st &&
+      prev.en === en
+    ) {
+      return prev;
+    }
+    const row: WaterfallRow = { s, st, en, run };
+    cache.set(key, row);
+    return row;
+  });
+  for (const k of [...cache.keys()]) {
+    if (!nextKeys.has(k)) cache.delete(k);
+  }
+  return rows;
 }
 
 /**
@@ -87,19 +122,16 @@ interface Row {
  * 宽屏左列随宽度走、名字最多两行；窄屏（<768px）名字占一整行、下面一条细时间轴（covey.css .wfg-wrap）。
  * 点一行展开完整名字、命令、开始和结束时间、用时。
  */
-export const Waterfall: React.FC<{ steps: StepView[]; live: boolean; rows?: number }> = ({ steps, live, rows = ROWS }) => {
-  const now: number = useTick(live ? 1000 : 3600000);
+const WaterfallInner: React.FC<{ steps: StepView[]; live: boolean; rows?: number }> = ({ steps, live, rows = ROWS }) => {
+  // 非运行态传 0（零计时器订阅）
+  const now: number = useTick(live ? 1000 : 0);
   const [open, setOpen] = React.useState<string>('');
+  const rowCacheRef = useRef<Map<string, WaterfallRow>>(new Map());
   const shown: StepView[] = steps.filter((s: StepView) => s.started_at && s.kind !== 'content' && s.kind !== 'reasoning');
   if (!shown.length) return null;
   const t0: number = Math.min(...shown.map((s: StepView) => s.started_at ?? now));
-  const all: Row[] = shown.map((s: StepView) => {
-    const run: boolean = s.status === 'running';
-    const st: number = (s.started_at ?? t0) - t0;
-    const en: number = Math.max(st, (s.ended_at ?? (run ? now : (s.started_at ?? t0))) - t0);
-    return { s, st, en, run };
-  });
-  const tEnd: number = Math.max(...all.map((r: Row) => r.en), live ? now - t0 : 0);
+  const all: WaterfallRow[] = stabilizeWaterfallRows(shown, t0, now, rowCacheRef.current);
+  const tEnd: number = Math.max(...all.map((r: WaterfallRow) => r.en), live ? now - t0 : 0);
   const span: number = Math.max(tEnd, 8);
   const step: number = NICE.find((n: number) => span / n <= 6) ?? 14400;
   const ticks: number[] = [];
@@ -107,19 +139,19 @@ export const Waterfall: React.FC<{ steps: StepView[]; live: boolean; rows?: numb
   const pct = (v: number): number => Math.min(100, Math.max(0, (v / span) * 100));
 
   // 在跑的、失败的、子任务一定单列；其余按时长从长到短补满 rows 行，剩下的合成一行
-  let kept: Row[] = all;
-  let folded: Row[] = [];
+  let kept: WaterfallRow[] = all;
+  let folded: WaterfallRow[] = [];
   if (all.length > rows) {
-    const must = (r: Row): boolean => r.run || r.s.status === 'failed' || r.s.kind === 'subagent';
+    const must = (r: WaterfallRow): boolean => r.run || r.s.status === 'failed' || r.s.kind === 'subagent';
     const room: number = Math.max(0, rows - 1 - all.filter(must).length);
-    const longest: Set<Row> = new Set(all.filter((r: Row) => !must(r)).sort((a: Row, b: Row) => b.en - b.st - (a.en - a.st)).slice(0, room));
-    kept = all.filter((r: Row) => must(r) || longest.has(r));
-    folded = all.filter((r: Row) => !must(r) && !longest.has(r));
+    const longest: Set<WaterfallRow> = new Set(all.filter((r: WaterfallRow) => !must(r)).sort((a: WaterfallRow, b: WaterfallRow) => b.en - b.st - (a.en - a.st)).slice(0, room));
+    kept = all.filter((r: WaterfallRow) => must(r) || longest.has(r));
+    folded = all.filter((r: WaterfallRow) => !must(r) && !longest.has(r));
   }
-  const foldedSec: number = folded.reduce((n: number, r: Row) => n + (r.en - r.st), 0);
-  const kinds: Set<string> = new Set(all.map((r: Row) => STEP_CLS[r.s.kind] ?? ''));
+  const foldedSec: number = folded.reduce((n: number, r: WaterfallRow) => n + (r.en - r.st), 0);
+  const kinds: Set<string> = new Set(all.map((r: WaterfallRow) => STEP_CLS[r.s.kind] ?? ''));
   const grid = (): React.ReactNode => ticks.map((v: number) => <i key={v} className="gl" style={{ left: `${pct(v)}%` }} />);
-  const bar = (r: Row, extra = ''): React.ReactNode => (
+  const bar = (r: WaterfallRow, extra = ''): React.ReactNode => (
     <i
       key={r.s.id ?? `${r.st}`}
       className={`bb ${STEP_CLS[r.s.kind] ?? ''}${r.run ? ' live' : ''}${r.s.status === 'failed' ? ' fail' : ''}${extra}`}
@@ -127,7 +159,7 @@ export const Waterfall: React.FC<{ steps: StepView[]; live: boolean; rows?: numb
       style={{ left: `${pct(r.st)}%`, width: `${Math.max(pct(r.en) - pct(r.st), 0.6)}%`, ...(r.s.status === 'failed' ? { background: 'var(--fail)' } : null) }}
     />
   );
-  const detail = (r: Row, p: StepParts): React.ReactNode => (
+  const detail = (r: WaterfallRow, p: StepParts): React.ReactNode => (
     <div className="wfd">
       <div className="wfd-n">{p.name.startsWith('…/') && p.more ? p.more : p.name}</div>
       {p.more && !(p.name.startsWith('…/') && p.more) ? <code className="wfd-c">{p.more}</code> : null}
@@ -161,7 +193,7 @@ export const Waterfall: React.FC<{ steps: StepView[]; live: boolean; rows?: numb
         </div>
       </div>
       <div className="wfrows">
-        {kept.map((r: Row, i: number) => {
+        {kept.map((r: WaterfallRow, i: number) => {
           const key: string = r.s.id ?? String(i);
           const on: boolean = open === key;
           const p: StepParts = stepParts(r.s);
@@ -204,7 +236,7 @@ export const Waterfall: React.FC<{ steps: StepView[]; live: boolean; rows?: numb
             </div>
             <div className="wfa">
               {grid()}
-              {folded.map((r: Row) => bar(r, ' mini'))}
+              {folded.map((r: WaterfallRow) => bar(r, ' mini'))}
             </div>
           </div>
         ) : null}
@@ -226,3 +258,5 @@ export const Waterfall: React.FC<{ steps: StepView[]; live: boolean; rows?: numb
     </div>
   );
 };
+
+export const Waterfall = React.memo(WaterfallInner);

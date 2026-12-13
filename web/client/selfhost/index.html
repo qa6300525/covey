@@ -15,7 +15,32 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
   <title>Covey · 我的 AI 团队</title>
   <style>
-    html, body { background-color: var(--cv-root-bg, #f6f8fb); }
+    html, body { background-color: var(--cv-root-bg, #f6f8fb); margin: 0; }
+    .boot-ph {
+      position: fixed;
+      inset: 0;
+      z-index: 1;
+      opacity: 0;
+      pointer-events: none;
+      animation: boot-ph-in 0s linear 200ms forwards;
+      background: var(--cv-root-bg, #f6f8fb);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      padding: 64px max(20px, calc(50% - 380px)) 24px;
+      box-sizing: border-box;
+    }
+    .boot-ph-bar {
+      display: block;
+      height: 20px;
+      border-radius: 10px;
+      background: var(--cv-skel-fg, rgba(15, 23, 42, 0.08));
+    }
+    .boot-ph-bar:nth-child(1) { width: 32%; height: 26px; }
+    .boot-ph-bar:nth-child(2) { width: 100%; height: 112px; }
+    .boot-ph-bar:nth-child(3) { width: 100%; height: 64px; }
+    .boot-ph-bar:nth-child(4) { width: 72%; height: 64px; }
+    @keyframes boot-ph-in { to { opacity: 1; } }
   </style>
   <script>
     try {
@@ -27,17 +52,27 @@
         obsidian: '#0c0e13',
         nord: '#101620'
       };
+      var skels = {
+        mist: 'rgba(15, 23, 42, 0.075)',
+        paper: 'rgba(68, 48, 32, 0.08)',
+        sage: 'rgba(18, 66, 48, 0.08)',
+        rose: 'rgba(92, 34, 62, 0.08)',
+        obsidian: 'rgba(226, 232, 240, 0.095)',
+        nord: 'rgba(203, 224, 248, 0.10)'
+      };
       var darks = { obsidian: 1, nord: 1 };
       var saved = localStorage.getItem('covey.palette') || '';
       var pal = bgs[saved] ? saved : (localStorage.getItem('covey.theme') === 'dark' ? 'obsidian' : 'mist');
       var dark = !!darks[pal];
       var bg = bgs[pal];
+      var skelFg = skels[pal] || (dark ? 'rgba(226, 232, 240, 0.095)' : 'rgba(15, 23, 42, 0.075)');
       var root = document.documentElement;
       root.dataset.palette = pal;
       root.dataset.theme = dark ? 'dark' : 'light';
       root.classList.toggle('light', !dark);
       root.style.colorScheme = dark ? 'dark' : 'light';
       root.style.setProperty('--cv-root-bg', bg);
+      root.style.setProperty('--cv-skel-fg', skelFg);
       root.style.backgroundColor = bg;
       var mc = document.querySelector('meta[name="theme-color"]');
       if (mc) mc.content = bg;
@@ -48,7 +83,14 @@
 </head>
 
 <body>
-  <div id="root"></div>
+  <div id="root">
+    <div class="boot-ph" id="boot-ph" data-boot-skeleton="1" aria-busy="true" aria-label="正在打开工作台">
+      <i class="boot-ph-bar"></i>
+      <i class="boot-ph-bar"></i>
+      <i class="boot-ph-bar"></i>
+      <i class="boot-ph-bar"></i>
+    </div>
+  </div>
   <script type="module" src="../src/selfhost/main.tsx"></script>
 </body>
 

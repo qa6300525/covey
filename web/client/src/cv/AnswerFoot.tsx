@@ -1,11 +1,114 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState, useSyncExternalStore } from 'react';
 import { Check, Copy } from 'lucide-react';
 import { toast } from 'sonner';
-import type { TurnRanWith, TurnView } from '@shared/api.interface';
+import type { SnapshotTopic, TurnRanWith, TurnView } from '@shared/api.interface';
 import { fmtDur, fmtTok, turnStats } from './lib';
 import { criteriaSummary, deliveryBits } from './v34';
 
-/* 回答下面的输入、输出两行和「复制」（T645）：话题页、大厅的回答和大厅里展开的话题结论（回带）共用，和飞书答案卡、回带卡一样 */
+/* 回答下面的输入、输出两行和「复制」（T645 + W50 UI-B5 独立状态索引 + React.memo 稳态）：
+ * 话题页、大厅的回答和大厅里展开的话题结论（回带）共用，和飞书答案卡、回带卡一样。 */
+
+/* ================= 按 topicKey 细粒度话题状态索引（不订阅整份快照） ================= */
+
+export interface TopicChipStatus {
+  cls: ' wait' | ' run' | '';
+  harnessTitle?: string;
+}
+
+const topicStatusMap = new Map<string, TopicChipStatus>();
+const topicStatusListeners = new Map<string, Set<() => void>>();
+const pendingStatusNotify = new Set<string>();
+let lastSyncedTopicsRef: readonly Pick<SnapshotTopic, 'key' | 'tone' | 'state' | 'harness'>[] | undefined;
+
+function deriveStatus(t: Pick<SnapshotTopic, 'tone' | 'state' | 'harness'>): TopicChipStatus {
+  const cls: TopicChipStatus['cls'] =
+    t.tone === 'waiting' || t.state === '等你'
+      ? ' wait'
+      : t.tone === 'running' || t.state === '在做'
+        ? ' run'
+        : '';
+  return t.harness ? { cls, harnessTitle: t.harness } : { cls };
+}
+
+function sameTopicStatus(a: TopicChipStatus | undefined, b: TopicChipStatus | undefined): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  return a.cls === b.cls && a.harnessTitle === b.harnessTitle;
+}
+
+function flushTopicStatusNotify(): void {
+  if (!pendingStatusNotify.size) return;
+  const keys: string[] = [...pendingStatusNotify];
+  pendingStatusNotify.clear();
+  for (const k of keys) {
+    const subs = topicStatusListeners.get(k);
+    if (!subs) continue;
+    for (const fn of [...subs]) fn();
+  }
+}
+
+/**
+ * 同步轻量话题状态索引（仅在状态真有变化或话题被移除时标记通知，避免每秒快照把无关历史轮次全部重绘）。
+ * notify=false 可在渲染期首帧预填，随后在 useEffect 中以 notify=true 统一派发。
+ */
+export function syncTopicStatusIndex(
+  topics: readonly Pick<SnapshotTopic, 'key' | 'tone' | 'state' | 'harness'>[] | undefined,
+  notify = true,
+): void {
+  if (topics && topics !== lastSyncedTopicsRef) {
+    lastSyncedTopicsRef = topics;
+    const seen = new Set<string>();
+    for (const t of topics) {
+      seen.add(t.key);
+      const next: TopicChipStatus = deriveStatus(t);
+      const prev: TopicChipStatus | undefined = topicStatusMap.get(t.key);
+      if (!sameTopicStatus(prev, next)) {
+        topicStatusMap.set(t.key, next);
+        if (topicStatusListeners.has(t.key)) pendingStatusNotify.add(t.key);
+      }
+    }
+    for (const k of [...topicStatusMap.keys()]) {
+      if (!seen.has(k)) {
+        topicStatusMap.delete(k);
+        if (topicStatusListeners.has(k)) pendingStatusNotify.add(k);
+      }
+    }
+  }
+  if (notify) flushTopicStatusNotify();
+}
+
+export function getTopicStatus(topicKey: string): TopicChipStatus | undefined {
+  return topicStatusMap.get(topicKey);
+}
+
+export function subscribeTopicStatus(topicKey: string, fn: () => void): () => void {
+  let set = topicStatusListeners.get(topicKey);
+  if (!set) {
+    set = new Set<() => void>();
+    topicStatusListeners.set(topicKey, set);
+  }
+  set.add(fn);
+  return () => {
+    const cur = topicStatusListeners.get(topicKey);
+    if (!cur) return;
+    cur.delete(fn);
+    if (cur.size === 0) topicStatusListeners.delete(topicKey);
+  };
+}
+
+export function useTopicStatus(topicKey: string): TopicChipStatus | undefined {
+  return useSyncExternalStore(
+    (cb: () => void) => subscribeTopicStatus(topicKey, cb),
+    () => topicStatusMap.get(topicKey),
+    () => topicStatusMap.get(topicKey),
+  );
+}
+
+export function resetTopicStatusIndex(): void {
+  topicStatusMap.clear();
+  pendingStatusNotify.clear();
+  lastSyncedTopicsRef = undefined;
+}
 
 /** 复制一段字：先用剪贴板接口，嵌在飞书里拿不到时退回选中再复制 */
 async function copyText(text: string): Promise<boolean> {
@@ -73,25 +176,29 @@ function compactMetaBits(turn: TurnView): { bits: string[]; tip: string } {
   return { bits, tip: tipParts.join('\n') || '这一轮的配置与用量' };
 }
 
-/** 回答底栏（高密度单行版）：模型与用时/token 合为紧凑单行（悬停看完整输入输出明细），复制按钮紧随其后；
- *  有代码改动或完成标准时才额外展开对应行。 */
-export const AnswerFoot: React.FC<{
+interface AnswerFootProps {
   turn: TurnView;
   /** 复制什么（默认是回答正文）；停住那一轮正文是停下时的原话、不画，复制的是原因和技术详情 */
   copy?: { text: string; label: string };
-}> = ({ turn, copy: what }) => {
+}
+
+/** 回答底栏（高密度单行版）：模型与用时/token 合为紧凑单行（悬停看完整输入输出明细），复制按钮紧随其后；
+ *  有代码改动或完成标准时才额外展开对应行。已包 React.memo 且不订阅整份快照。 */
+const AnswerFootInner: React.FC<AnswerFootProps> = ({ turn, copy: what }) => {
   const [done, setDone] = useState<boolean>(false);
   const [open, setOpen] = useState<boolean>(false);
-  const meta = compactMetaBits(turn);
-  const deliv: string[] = deliveryBits(turn.delivery);
-  const rows: { key: string; label?: string; tip: string; bits: string[] }[] = [
-    ...(meta.bits.length ? [{ key: 'meta', tip: meta.tip, bits: meta.bits }] : []),
-    ...(deliv.length
-      ? [{ key: 'deliv', label: '改动', tip: turn.delivery?.verified ? `自检：${turn.delivery.verified}` : '这一轮的提交和部署', bits: deliv }]
-      : []),
-  ];
+  const rows = useMemo(() => {
+    const meta = compactMetaBits(turn);
+    const deliv: string[] = deliveryBits(turn.delivery);
+    return [
+      ...(meta.bits.length ? [{ key: 'meta', tip: meta.tip, bits: meta.bits }] : []),
+      ...(deliv.length
+        ? [{ key: 'deliv', label: '改动', tip: turn.delivery?.verified ? `自检：${turn.delivery.verified}` : '这一轮的提交和部署', bits: deliv }]
+        : []),
+    ];
+  }, [turn]);
   // v34：完成标准一行：几条满足，点开是每一条和它的依据
-  const crit = criteriaSummary(turn.criteria);
+  const crit = useMemo(() => criteriaSummary(turn.criteria), [turn.criteria]);
   const copy = (): void => {
     void copyText(what?.text ?? turn.body).then((ok: boolean) => {
       if (!ok) {
@@ -140,3 +247,7 @@ export const AnswerFoot: React.FC<{
     </div>
   );
 };
+
+export const AnswerFoot = React.memo(AnswerFootInner, (prev: AnswerFootProps, next: AnswerFootProps): boolean => (
+  prev.turn === next.turn && prev.copy?.text === next.copy?.text && prev.copy?.label === next.copy?.label
+));

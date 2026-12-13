@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react';
 import { Check, Copy, FileText } from 'lucide-react';
 import { defaultUrlTransform, type Components } from 'react-markdown';
 import { Link } from 'react-router-dom';
@@ -7,6 +7,132 @@ import { useTopicKeyByNumber } from '@client/src/hooks/use-workbench';
 import { openFilePreview, parseLocalHref, parseLocalTextPath, type FileTarget } from './filePreview';
 import { useHighlight } from './highlight';
 import { MdTable } from './MdTable';
+
+/** 流式尾块节流间隔（ms）：仅对尚未闭合的最后一块节流，已闭合的历史块零重绘 */
+export const STREAM_THROTTLE_MS = 120;
+
+const MdStreamingCtx = createContext<boolean>(false);
+
+const REF_DEF_RE = /^\s{0,3}\[[^\]\n]+\]:\s+\S/mu;
+const FENCE_OPEN_RE = /^\s{0,3}(`{3,}|~{3,})/u;
+const FENCE_CLOSE_RE = /^\s{0,3}(`{3,}|~{3,})\s*$/u;
+const BLANK_RE = /^\s*$/u;
+const INDENT_CONT_RE = /^(?: {2,}|\t)/u;
+const DETAILS_OPEN_RE = /<details\b/giu;
+const DETAILS_CLOSE_RE = /<\/details>/giu;
+
+/**
+ * 将流式 Markdown 切分为「已闭合稳定块（stable）」与「仍在增长的尾块（tail）」：
+ * - 引用链接定义（[ref]: url）出现时保守退化不拆块，避免破坏跨段引用；
+ * - 围栏代码块（``` / ~~~）与 <details> 块内绝不在空行切分；
+ * - 下一非空行带缩进续行（多段列表项）时不切断；
+ * - 表格块内部无空行，天然整块进入 stable，配合 Markdown 内置 remarkHtmlBr 严保 T292 表格断行。
+ */
+export function splitStableMarkdownBlocks(body: string): { stable: string[]; tail: string } {
+  if (!body || REF_DEF_RE.test(body)) {
+    return { stable: [], tail: body };
+  }
+  const lines: string[] = body.split(/\r?\n/u);
+  const stable: string[] = [];
+  let cur: string[] = [];
+  let hasNonBlank = false;
+  let fenceChar = '';
+  let fenceLen = 0;
+  let detailsDepth = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line: string = lines[i];
+
+    if (fenceChar) {
+      cur.push(line);
+      const closeMatch = FENCE_CLOSE_RE.exec(line);
+      if (closeMatch && closeMatch[1][0] === fenceChar && closeMatch[1].length >= fenceLen) {
+        fenceChar = '';
+        fenceLen = 0;
+      }
+      continue;
+    }
+
+    const openMatch = FENCE_OPEN_RE.exec(line);
+    if (openMatch) {
+      fenceChar = openMatch[1][0];
+      fenceLen = openMatch[1].length;
+      cur.push(line);
+      hasNonBlank = true;
+      continue;
+    }
+
+    const opens: number = line.match(DETAILS_OPEN_RE)?.length ?? 0;
+    const closes: number = line.match(DETAILS_CLOSE_RE)?.length ?? 0;
+    if (opens || closes) {
+      detailsDepth = Math.max(0, detailsDepth + opens - closes);
+    }
+
+    if (detailsDepth === 0 && BLANK_RE.test(line)) {
+      if (hasNonBlank) {
+        let nextIdx: number = i + 1;
+        while (nextIdx < lines.length && BLANK_RE.test(lines[nextIdx])) nextIdx += 1;
+        if (nextIdx < lines.length && !INDENT_CONT_RE.test(lines[nextIdx])) {
+          const block: string = cur.join('\n').trim();
+          if (block) stable.push(block);
+          cur = [];
+          hasNonBlank = false;
+          i = nextIdx - 1;
+          continue;
+        }
+      }
+      cur.push(line);
+      continue;
+    }
+
+    if (!BLANK_RE.test(line)) hasNonBlank = true;
+    cur.push(line);
+  }
+
+  let tail: string = cur.join('\n');
+  if (!tail.trim() && stable.length > 0) {
+    tail = stable.pop() ?? '';
+  }
+  return { stable, tail };
+}
+
+function useThrottledStreamText(text: string, active: boolean, ms: number = STREAM_THROTTLE_MS): string {
+  const [shown, setShown] = useState<string>(text);
+  const lastAtRef = useRef<number>(0);
+  const timerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!active) {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+      setShown(text);
+      return undefined;
+    }
+    const now: number = Date.now();
+    const elapsed: number = now - lastAtRef.current;
+    if (lastAtRef.current === 0 || elapsed >= ms) {
+      lastAtRef.current = now;
+      setShown(text);
+      return undefined;
+    }
+    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
+    timerRef.current = window.setTimeout(() => {
+      timerRef.current = null;
+      lastAtRef.current = Date.now();
+      setShown(text);
+    }, Math.max(16, ms - elapsed));
+    return () => {
+      if (timerRef.current !== null) {
+        window.clearTimeout(timerRef.current);
+        timerRef.current = null;
+      }
+    };
+  }, [text, active, ms]);
+
+  return active ? shown : text;
+}
 
 /** 代码块一键复制 + 语言标签（Codex 风格） */
 const MdPre: React.FC<React.HTMLAttributes<HTMLPreElement>> = ({ children, ...rest }) => {
@@ -40,11 +166,12 @@ const MdPre: React.FC<React.HTMLAttributes<HTMLPreElement>> = ({ children, ...re
   );
 };
 
-/** 带语言标注的代码块按语言着色；认不出的语言照原样显示 */
+/** 带语言标注的代码块按语言着色；流式尾块暂缓高亮，闭合后自动一次着色 */
 const HlCode: React.FC<{ className: string; code: string }> = ({ className, code }) => {
+  const streamingTail: boolean = useContext(MdStreamingCtx);
   const lang: string = className.match(/language-([\w+-]+)/u)?.[1].toLowerCase() ?? '';
-  const html: string | null = useHighlight(code, lang);
-  if (html === null) return <code className={className}>{code}</code>;
+  const html: string | null = useHighlight(streamingTail ? '' : code, streamingTail ? '' : lang);
+  if (streamingTail || html === null) return <code className={className}>{code}</code>;
   return <code className={`${className} hljs`} dangerouslySetInnerHTML={{ __html: html }} />;
 };
 
@@ -187,10 +314,12 @@ const MdLink: React.FC<{ href?: string; children?: React.ReactNode }> = ({ href,
 // （打开的放大弹层没了、高亮重算、正在选的字被清掉）
 const COMPONENTS: Components = { table: MdTable, pre: MdPre, code: MdCode, a: MdLink };
 
-/** said：你说的话（气泡、时间线里你说的那行、输入框的预览），换行照写的保留，字号和留白收紧 */
-const MdInner: React.FC<{ body: string; dim?: boolean; said?: boolean }> = ({ body, dim, said }) => {
-  // 只在话题的编号表变了时才变（不跟整份快照）：正文和它都没变，这一块就不重新解析
-  const byNumber = useTopicKeyByNumber();
+/** 单块 Markdown 渲染器（通过 React.memo 让流式渲染中的已闭合块零重解析） */
+const MdBlockInner: React.FC<{
+  body: string;
+  byNumber: ReadonlyMap<number, string>;
+  said?: boolean;
+}> = ({ body, byNumber, said }) => {
   const plugins = useMemo(
     () => [
       () => (tree: MdNode) => {
@@ -201,10 +330,48 @@ const MdInner: React.FC<{ body: string; dim?: boolean; said?: boolean }> = ({ bo
     [byNumber, said],
   );
   return (
+    <Markdown className="break-words" remarkPlugins={plugins} urlTransform={urlTransform} components={COMPONENTS}>
+      {body}
+    </Markdown>
+  );
+};
+const MdBlock = React.memo(MdBlockInner);
+
+/** said：你说的话（气泡、时间线里你说的那行、输入框的预览），换行照写的保留，字号和留白收紧。
+ * streaming：流式输出时按闭合块拆分（MdBlock memo），仅对未闭合尾块节流解析。 */
+const MdInner: React.FC<{ body: string; dim?: boolean; said?: boolean; streaming?: boolean }> = ({ body, dim, said, streaming = false }) => {
+  // 只在话题的编号表变了时才变（不跟整份快照）：正文和它都没变，这一块就不重新解析
+  const byNumber = useTopicKeyByNumber();
+  const split = useMemo(
+    () => (streaming && !said ? splitStableMarkdownBlocks(body) : null),
+    [body, streaming, said],
+  );
+  const throttledTail: string = useThrottledStreamText(split ? split.tail : body, Boolean(split), STREAM_THROTTLE_MS);
+
+  if (split && split.stable.length > 0) {
+    return (
+      <div className={said ? 'mdans mdsaid' : 'mdans'} style={dim ? { opacity: 0.75 } : undefined}>
+        {split.stable.map((block: string, idx: number) => (
+          <MdBlock key={idx} body={block} byNumber={byNumber} said={said} />
+        ))}
+        {throttledTail ? (
+          <MdStreamingCtx.Provider value={true}>
+            <MdBlock body={throttledTail} byNumber={byNumber} said={said} />
+          </MdStreamingCtx.Provider>
+        ) : null}
+      </div>
+    );
+  }
+
+  return (
     <div className={said ? 'mdans mdsaid' : 'mdans'} style={dim ? { opacity: 0.75 } : undefined}>
-      <Markdown className="break-words" remarkPlugins={plugins} urlTransform={urlTransform} components={COMPONENTS}>
-        {body}
-      </Markdown>
+      {streaming && !said ? (
+        <MdStreamingCtx.Provider value={true}>
+          <MdBlock body={throttledTail} byNumber={byNumber} said={said} />
+        </MdStreamingCtx.Provider>
+      ) : (
+        <MdBlock body={body} byNumber={byNumber} said={said} />
+      )}
     </div>
   );
 };

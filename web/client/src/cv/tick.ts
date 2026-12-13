@@ -1,8 +1,10 @@
-// 全站共用一个计时器（T86 体检 #21b）：以前 27 处 useTick 各开一个 setInterval，页面切到后台也一直走。
-// 现在只有一个 1 秒一拍的计时器，各处按自己的间隔到点才收到；页面隐藏时停掉，回来时先让各处补一次再接着走。
-// 纯逻辑在 makeTicker 里（单测在 scripts/tick.test.mjs 用假时钟测），useTick / useNow 用的是 ticker 这一个实例。
+// 全站共用分桶计时器（T86 体检 #21b + W50 UI-B5 分桶时钟）：
+// 1. 按间隔 ms 分桶归组，每拍只遍历少量桶（通常 1~4 个），不再扫描数百个单独订阅；
+// 2. ms <= 0 或非有限数直接忽略（已完成轮次零订阅、零定时开销）；
+// 3. 全局最多只开 1 个主计时器，其步长自适应当前最密桶的间隔（仅有 30s/60s 慢桶时不按 1s 空醒）；
+// 4. 页面切到后台时停表，回来时先让各桶补一次再按最密步长恢复。
 
-/** 一拍多久：用到的最短间隔是 1 秒 */
+/** 一拍的最短基准间隔（ms） */
 export const TICK_BASE_MS = 1000;
 
 export interface TickerEnv {
@@ -13,50 +15,102 @@ export interface TickerEnv {
 }
 
 export interface Ticker {
-  /** 每 ms 毫秒叫一次 fn(现在的毫秒数)；返回退订 */
+  /** 每 ms 毫秒叫一次 fn(现在的毫秒数)；ms <= 0 或非有限数不订阅；返回退订 */
   subscribe: (ms: number, fn: (now: number) => void) => () => void;
   /** 页面显隐变了时调：隐藏就停表；回来让各处补一次再接着走 */
   visibility: () => void;
   /** 现在开着的计时器个数（0 或 1），单测用 */
   running: () => number;
+  /** 当前活跃的分桶数（去重后的间隔种类数），单测与诊断用 */
+  buckets: () => number;
+  /** 当前各分桶的间隔（ms 升序），单测用 */
+  bucketIntervals: () => number[];
 }
 
-interface Sub {
+interface Bucket {
   ms: number;
   last: number;
-  fn: (now: number) => void;
+  listeners: Set<(now: number) => void>;
+}
+
+const NOOP = (): void => {};
+
+function gcd(a: number, b: number): number {
+  let x = Math.abs(Math.round(a));
+  let y = Math.abs(Math.round(b));
+  while (y !== 0) {
+    const t = x % y;
+    x = y;
+    y = t;
+  }
+  return x || TICK_BASE_MS;
 }
 
 export function makeTicker(env: TickerEnv): Ticker {
-  const subs = new Set<Sub>();
+  const bucketMap = new Map<number, Bucket>();
   let timer: number | null = null;
+  let timerStep = 0;
+
+  const desiredStep = (): number => {
+    if (bucketMap.size === 0) return 0;
+    let step = 0;
+    for (const ms of bucketMap.keys()) {
+      step = step === 0 ? ms : gcd(step, ms);
+    }
+    return Math.max(TICK_BASE_MS, step);
+  };
+
   const beat = (): void => {
     const now: number = env.now();
-    // 早到几十毫秒也算到点：拍子和各处的间隔对不齐，不让 2 秒的拖成 3 秒
-    for (const s of subs) {
-      if (now - s.last >= s.ms - 50) {
-        s.last = now;
-        s.fn(now);
+    // 按桶判定：每个桶每拍只比较一次，早到 50ms 以内也算到点，不让 2 秒拖成 3 秒
+    for (const b of [...bucketMap.values()]) {
+      if (now - b.last >= b.ms - 50) {
+        b.last = now;
+        for (const fn of [...b.listeners]) fn(now);
       }
     }
   };
+
   const stop = (): void => {
     if (timer !== null) {
       env.clearInterval(timer);
       timer = null;
+      timerStep = 0;
     }
   };
-  const start = (): void => {
-    if (timer === null && subs.size > 0 && !env.hidden()) timer = env.setInterval(beat, TICK_BASE_MS);
+
+  const syncTimer = (): void => {
+    if (bucketMap.size === 0 || env.hidden()) {
+      stop();
+      return;
+    }
+    const want: number = desiredStep();
+    if (timer !== null && timerStep === want) return;
+    stop();
+    timerStep = want;
+    timer = env.setInterval(beat, want);
   };
+
   return {
     subscribe(ms: number, fn: (now: number) => void): () => void {
-      const s: Sub = { ms: Math.max(1, ms), last: env.now(), fn };
-      subs.add(s);
-      start();
+      if (!Number.isFinite(ms) || ms <= 0) return NOOP;
+      const key: number = Math.max(1, Math.round(ms));
+      let bucket: Bucket | undefined = bucketMap.get(key);
+      if (!bucket) {
+        bucket = { ms: key, last: env.now(), listeners: new Set() };
+        bucketMap.set(key, bucket);
+      }
+      bucket.listeners.add(fn);
+      syncTimer();
+      let active = true;
       return () => {
-        subs.delete(s);
-        if (subs.size === 0) stop();
+        if (!active) return;
+        active = false;
+        const cur: Bucket | undefined = bucketMap.get(key);
+        if (!cur) return;
+        cur.listeners.delete(fn);
+        if (cur.listeners.size === 0) bucketMap.delete(key);
+        syncTimer();
       };
     },
     visibility(): void {
@@ -65,13 +119,15 @@ export function makeTicker(env: TickerEnv): Ticker {
         return;
       }
       const now: number = env.now();
-      for (const s of subs) {
-        s.last = now;
-        s.fn(now);
+      for (const b of [...bucketMap.values()]) {
+        b.last = now;
+        for (const fn of [...b.listeners]) fn(now);
       }
-      start();
+      syncTimer();
     },
     running: () => (timer === null ? 0 : 1),
+    buckets: () => bucketMap.size,
+    bucketIntervals: () => [...bucketMap.keys()].sort((a, b) => a - b),
   };
 }
 

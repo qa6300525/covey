@@ -19,6 +19,8 @@ import {
   type DoubleEscAction,
 } from './composerText';
 import { ConfigBar } from './ConfigBar';
+import { syncTopicStatusIndex } from './AnswerFoot';
+import { computeFeedWindow, computeMountedIndices, expandedReplyStore, observeResize, type FeedWindowResult } from './feedWindow';
 import { Md } from './Md';
 import { QuestionPanel, useQuestionForm } from './Question';
 import { QuestionAsideBanner, QuestionYieldBar } from './QuestionYieldBar';
@@ -62,10 +64,38 @@ function hasRecallBlockingOverlay(): boolean {
     ),
   );
 }
-/** 先只画最近若干轮，更早的滚到顶附近再补：一次画完长话题要同步解析上百条 Markdown。手机屏小、机器慢，先画得少些 */
-const INIT_GROUPS_MOBILE = 14;
-const INIT_GROUPS_DESKTOP = 30;
-const MORE_STEP = 25;
+/** 整条消息块容器：挂载时注册进全站共享的单例 ResizeObserver 记录真实高度；被 UP-13 保活且暂在滑窗外时以零高度隐藏且不卸载 React 状态 */
+const FeedWindowItem: React.FC<{
+  itemKey: string;
+  outside: boolean;
+  onMeasure: (key: string, height: number) => void;
+  children: React.ReactNode;
+}> = React.memo(function FeedWindowItem({ itemKey, outside, onMeasure, children }) {
+  const ref = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    const el: HTMLDivElement | null = ref.current;
+    if (!el || outside) return undefined;
+    const record = (): void => {
+      const h: number = Math.round(el.getBoundingClientRect().height);
+      if (h > 0) onMeasure(itemKey, h);
+    };
+    record();
+    return observeResize(el, record);
+  }, [itemKey, outside, onMeasure]);
+  return (
+    <div
+      ref={ref}
+      className="fw-item"
+      data-fw-key={itemKey}
+      data-fw-pinned={outside ? '1' : undefined}
+      aria-hidden={outside || undefined}
+      style={outside ? { display: 'none' } : undefined}
+    >
+      {children}
+    </div>
+  );
+});
+
 /** 一轮的记号：先用你说的那句（回答来了它也不变），没有再用回答 */
 const groupKey = (g: Group): string => g.owner[0]?.key ?? g.agent?.key ?? '';
 /** 两组依赖逐项相同 */
@@ -158,6 +188,11 @@ export const Conversation: React.FC<{
   const desktop: boolean = useIsDesktop();
   const qc = useQueryClient();
   const { data: snap } = useSnapshot();
+  // AnswerFoot 脱离 useSnapshot 后，由 Conversation 统一同步轻量话题状态索引（渲染期预填 + effect 派发）
+  syncTopicStatusIndex(snap?.topics, false);
+  useEffect(() => {
+    syncTopicStatusIndex(snap?.topics, true);
+  }, [snap?.topics]);
   // 大厅、专项页的对话走 /api/room；话题这一路只有管家要（它点了“不处理”的题只在这一路有），负责人的不取（T86 体检第 10 条）
   const tq = useTurns(topicKey, turnsUseOf(room, butler));
   // 专项页的负责人对话取这个专项自己的那份（T1144）：以前和大厅共用最近 40 条再筛，专项安静一阵，最近 40 条里没有它的就只剩一行
@@ -345,18 +380,33 @@ export const Conversation: React.FC<{
     return keptRows.current;
   }, [inRoom, turns, collabs, topicKey]);
   const groups: Group[] = useMemo(() => groupTurns(rows), [rows]);
-  // 从哪一轮开始画：记的是那一轮的 key，不是“最近 N 轮”。新的一轮来了不会把眼前最上面那轮挤掉；'' 是全部画出来
-  const [shownFrom, setShownFrom] = useState<{ topic: string; key: string } | null>(null);
-  const initGroups: number = desktop ? INIT_GROUPS_DESKTOP : INIT_GROUPS_MOBILE;
-  const fromIdx: number = useMemo(() => {
-    if (shownFrom && shownFrom.topic === topicKey) {
-      if (!shownFrom.key) return 0;
-      const i: number = groups.findIndex((g: Group) => groupKey(g) === shownFrom.key);
-      if (i >= 0) return i;
+  const groupKeys: string[] = useMemo(() => groups.map((g: Group, i: number) => groupKey(g) || `o${i}`), [groups]);
+  // W50 UI-B5 滑窗状态：按整条消息块管理真实高度表、视口、锚点与 UP-13 展开保活
+  const heightsRef = useRef<Map<string, number>>(new Map());
+  const heightsTopicRef = useRef<string>(topicKey);
+  if (heightsTopicRef.current !== topicKey) {
+    heightsTopicRef.current = topicKey;
+    heightsRef.current = new Map<string, number>();
+  }
+  const onMeasureItem = useCallback((key: string, height: number): void => {
+    const prev: number | undefined = heightsRef.current.get(key);
+    if (prev === undefined || Math.abs(prev - height) >= 2) {
+      heightsRef.current.set(key, height);
     }
-    return Math.max(0, groups.length - initGroups);
-  }, [shownFrom, topicKey, groups, initGroups]);
-  const marks: Mark[] = useMemo(() => (desktop && loaded ? chatMarks(groups) : []), [desktop, loaded, groups]);
+  }, []);
+  const [feedViewportH, setFeedViewportH] = useState<number>(0);
+  const [feedScrollTop, setFeedScrollTop] = useState<number>(0);
+  const [followBottom, setFollowBottom] = useState<boolean>(true);
+  const [jumpAnchorGroup, setJumpAnchorGroup] = useState<number | null>(null);
+  const [expandedVersion, setExpandedVersion] = useState<number>(0);
+  const lastClearedRevealRef = useRef<number | null>(null);
+  useEffect(() => {
+    setFeedScrollTop(0);
+    setFollowBottom(true);
+    setJumpAnchorGroup(null);
+    lastClearedRevealRef.current = null;
+  }, [topicKey]);
+  const baseMarks: Mark[] = useMemo(() => (desktop && loaded ? chatMarks(groups) : []), [desktop, loaded, groups]);
   const lastAgentSeq: number | null = [...groups].reverse().find((g: Group) => g.agent && g.agent.role !== 'event')?.agent?.seq ?? null;
   const topicWho: string = harnessName(topic?.harness ?? '') || 'Covey';
   const topicAvatar: React.ReactNode = useMemo(() => <Hx harness={topic?.harness ?? ''} />, [topic?.harness]);
@@ -455,7 +505,7 @@ export const Conversation: React.FC<{
     askSeen,
     hl,
     onScroll,
-    onWheel,
+    onWheel: onFollowWheel,
     onTouchStart,
     onTouchMove,
     onKeyDown,
@@ -479,32 +529,185 @@ export const Conversation: React.FC<{
   const jumpGroup = useMemo(() => revealSeq === null ? -1 : groups.findIndex(
     (g) => g.agent?.seq === revealSeq || g.owner.some((o) => o.seq === revealSeq),
   ), [groups, revealSeq]);
-  const hiddenGroups = jumpGroup < 0 ? fromIdx : Math.min(jumpGroup, fromIdx);
-  const visibleGroups = hiddenGroups ? groups.slice(hiddenGroups) : groups;
+  const effectiveAnchor: number | null =
+    revealSeq !== null && jumpGroup >= 0 && revealSeq !== lastClearedRevealRef.current
+      ? jumpGroup
+      : jumpAnchorGroup;
+  const windowResult: FeedWindowResult = useMemo(
+    () => computeFeedWindow({
+      keys: groupKeys,
+      heights: heightsRef.current,
+      scrollTop: feedScrollTop,
+      viewportHeight: feedViewportH,
+      desktop,
+      followBottom: followBottom && effectiveAnchor === null,
+      anchorIndex: effectiveAnchor,
+    }),
+    [groupKeys, feedScrollTop, feedViewportH, desktop, followBottom, effectiveAnchor],
+  );
+  const windowResultRef = useRef<FeedWindowResult>(windowResult);
+  windowResultRef.current = windowResult;
+  const followBottomRef = useRef<boolean>(followBottom);
+  followBottomRef.current = followBottom;
+  const groupKeysRef = useRef<string[]>(groupKeys);
+  groupKeysRef.current = groupKeys;
+  const desktopRef = useRef<boolean>(desktop);
+  desktopRef.current = desktop;
+
+  // 滑窗区间 [start, end) 移动时刷新 marks 数组引用，令 A3 JumpRail 重建当前挂载窗口的 [data-seq] 二分位置表
+  const marks: Mark[] = useMemo(
+    () => (baseMarks.length > 1 ? [...baseMarks] : baseMarks),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [baseMarks, windowResult.start, windowResult.end],
+  );
+
+  // 手机端已展开的 UP-13 长回复跨滑窗保活（桌面端不折叠且有 JumpRail，不参与保活）
+  const pinnedIndices: number[] = useMemo(() => {
+    if (desktop) return [];
+    const set: ReadonlySet<string> = expandedReplyStore.expandedIdsOf(topicKey);
+    if (!set.size) return [];
+    const out: number[] = [];
+    for (let i = 0; i < groupKeys.length; i += 1) {
+      if (set.has(groupKeys[i])) out.push(i);
+    }
+    return out;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [desktop, topicKey, groupKeys, expandedVersion]);
+
+  const mountedIndices: number[] = useMemo(
+    () => computeMountedIndices(windowResult.start, windowResult.end, pinnedIndices),
+    [windowResult.start, windowResult.end, pinnedIndices],
+  );
+
+  const onFeedClickCapture = useCallback((e: React.MouseEvent<HTMLDivElement>): void => {
+    const target = e.target as Element | null;
+    const btn = target?.closest<HTMLButtonElement>('[data-testid="mobile-reply-fold-toggle"]');
+    if (!btn) return;
+    const itemEl = btn.closest<HTMLElement>('[data-fw-key]');
+    const itemKey: string | undefined = itemEl?.dataset.fwKey;
+    if (!itemKey) return;
+    const wasExpanded: boolean = btn.getAttribute('aria-expanded') === 'true';
+    expandedReplyStore.setExpanded(topicKey, itemKey, !wasExpanded);
+    setExpandedVersion((v: number) => v + 1);
+  }, [topicKey]);
+
+  // 共享单例 ResizeObserver 跟踪滚动容器高度
+  useEffect(() => {
+    const el: HTMLDivElement | null = box.current;
+    if (!el) return undefined;
+    const syncH = (): void => {
+      const h: number = el.clientHeight;
+      if (h > 0) setFeedViewportH((cur: number) => (cur === h ? cur : h));
+    };
+    syncH();
+    return observeResize(el, syncH);
+  }, [box, loaded, topicKey]);
+
+  // 仅当滚动跨过当前滑窗边界时才触发 React 更新，窗口内滚动零重渲染
+  const winRafRef = useRef<number>(0);
+  const clearJumpAnchor = useCallback((): void => {
+    lastClearedRevealRef.current = revealSeq;
+    setJumpAnchorGroup(null);
+  }, [revealSeq]);
+  const syncWindowFromScroll = useCallback((): void => {
+    winRafRef.current = 0;
+    const el: HTMLDivElement | null = box.current;
+    if (!el) return;
+    const top: number = el.scrollTop;
+    const client: number = el.clientHeight;
+    const dist: number = Math.max(0, el.scrollHeight - top - client);
+    const nextFollow: boolean = dist < 80;
+    const cur: FeedWindowResult = windowResultRef.current;
+    const candidate: FeedWindowResult = computeFeedWindow({
+      keys: groupKeysRef.current,
+      heights: heightsRef.current,
+      scrollTop: top,
+      viewportHeight: client,
+      desktop: desktopRef.current,
+      followBottom: nextFollow,
+      anchorIndex: null,
+    });
+    if (
+      candidate.start !== cur.start ||
+      candidate.end !== cur.end ||
+      candidate.windowed !== cur.windowed ||
+      nextFollow !== followBottomRef.current
+    ) {
+      if (!nextFollow && candidate.start < cur.start) holdPlace();
+      setFollowBottom(nextFollow);
+      setFeedScrollTop(top);
+    }
+  }, [box, holdPlace]);
+
+  useEffect(() => () => {
+    if (winRafRef.current) {
+      window.cancelAnimationFrame(winRafRef.current);
+      winRafRef.current = 0;
+    }
+  }, []);
+
+  const onFeedScroll = useCallback((): void => {
+    onScroll();
+    if (!winRafRef.current) {
+      winRafRef.current = window.requestAnimationFrame(syncWindowFromScroll);
+    }
+  }, [onScroll, syncWindowFromScroll]);
+
+  const onWheel = useCallback((e: React.WheelEvent): void => {
+    clearJumpAnchor();
+    onFollowWheel(e);
+  }, [clearJumpAnchor, onFollowWheel]);
+
+  const onFeedTouchMove = useCallback((e: React.TouchEvent): void => {
+    clearJumpAnchor();
+    onTouchMove(e);
+  }, [clearJumpAnchor, onTouchMove]);
+
+  const onFeedKeyDown = useCallback((e: React.KeyboardEvent): void => {
+    clearJumpAnchor();
+    onKeyDown(e);
+  }, [clearJumpAnchor, onKeyDown]);
+
+  const onJumpMark = useCallback((seq: number): void => {
+    const idx: number = groups.findIndex((g: Group) => g.agent?.seq === seq || g.owner.some((o) => o.seq === seq));
+    if (idx >= 0) {
+      lastClearedRevealRef.current = null;
+      setFollowBottom(false);
+      setJumpAnchorGroup(idx);
+    }
+    jumpToSeq(seq);
+  }, [groups, jumpToSeq]);
+
+  const onToLatest = useCallback((): void => {
+    lastClearedRevealRef.current = revealSeq;
+    setJumpAnchorGroup(null);
+    setFollowBottom(true);
+    toLatest();
+  }, [revealSeq, toLatest]);
+
+  const onFollowOnSend = useCallback((): void => {
+    lastClearedRevealRef.current = revealSeq;
+    setJumpAnchorGroup(null);
+    setFollowBottom(true);
+    followOnSend();
+  }, [revealSeq, followOnSend]);
+
   const olderRoom: boolean = !!room && rq.data?.has_more === true;
   const [fetchingOlder, setFetchingOlder] = useState<boolean>(false);
-  // 载入后把“从哪一轮开始画”定下来；链接或刻度跳到更早的一轮时，从那一轮起都留着
-  const firstShownKey: string = hiddenGroups ? groupKey(groups[hiddenGroups]) : '';
-  useEffect(() => {
-    if (!loaded || !groups.length) return;
-    if (shownFrom?.topic === topicKey && shownFrom.key === firstShownKey) return;
-    setShownFrom({ topic: topicKey, key: firstShownKey });
-  }, [loaded, groups.length, shownFrom, topicKey, firstShownKey]);
-  /** 往上补更早的若干轮：先记下眼前最上面那条，画完把它放回原处，看着的内容不动 */
+  /** 往上补更早的大厅/专项分页：滑窗已到最顶部且服务端还有更早批次时拉取 */
   const loadEarlier = (): void => {
-    if (hiddenGroups > 0) {
+    if (windowResult.start > 0) {
       holdPlace();
-      const to: number = Math.max(0, hiddenGroups - MORE_STEP);
-      setShownFrom({ topic: topicKey, key: to ? groupKey(groups[to]) : '' });
+      clearJumpAnchor();
+      setFollowBottom(false);
+      const targetStart: number = Math.max(0, windowResult.start - 15);
+      setJumpAnchorGroup(targetStart);
       return;
     }
     if (!olderRoom || fetchingOlder) return;
     setFetchingOlder(true);
     holdPlace();
     void loadOlderRoom(qc, roomProject)
-      .then((got: boolean) => {
-        if (got) setShownFrom({ topic: topicKey, key: '' });
-      })
       .finally(() => {
         setFetchingOlder(false);
       });
@@ -513,20 +716,20 @@ export const Conversation: React.FC<{
   loadEarlierRef.current = loadEarlier;
   useLayoutEffect(() => {
     restorePlace();
-  }, [hiddenGroups, groups.length, restorePlace]);
-  // 滚到顶附近自动补（按钮留着：键盘操作，或浏览器没有 IntersectionObserver 时用）。每补一次重新看一遍：补完还在眼前就接着补
+  }, [windowResult.start, windowResult.end, groups.length, restorePlace]);
+  // 滚到顶附近自动补服务端更早分页（大厅/专项页 room 模式）
   const earlier = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const mark: HTMLDivElement | null = earlier.current;
     const root: HTMLDivElement | null = box.current;
-    if (!mark || !root || !loaded || (!hiddenGroups && !olderRoom) || typeof IntersectionObserver === 'undefined') return undefined;
+    if (!mark || !root || !loaded || windowResult.start > 0 || !olderRoom || typeof IntersectionObserver === 'undefined') return undefined;
     const io = new IntersectionObserver((hits: IntersectionObserverEntry[]) => {
       if (hits.some((h: IntersectionObserverEntry) => h.isIntersecting)) loadEarlierRef.current();
     }, { root, rootMargin: '240px 0px 0px 0px' });
     io.observe(mark);
     return () => io.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loaded, hiddenGroups, olderRoom, topicKey]);
+  }, [loaded, windowResult.start, olderRoom, topicKey]);
   const prevPendingCount = useRef<number>(pending.length);
   const prevFormLocked = useRef<boolean>(form.locked);
   useLayoutEffect(() => {
@@ -534,8 +737,8 @@ export const Conversation: React.FC<{
     const prevL: boolean = prevFormLocked.current;
     prevPendingCount.current = pending.length;
     prevFormLocked.current = form.locked;
-    if (pending.length > prevP || (!prevL && form.locked)) followOnSend();
-  }, [pending.length, form.locked, followOnSend]);
+    if (pending.length > prevP || (!prevL && form.locked)) onFollowOnSend();
+  }, [pending.length, form.locked, onFollowOnSend]);
   useEffect(() => {
     prevPendingCount.current = pending.length;
     prevFormLocked.current = form.locked;
@@ -576,7 +779,7 @@ export const Conversation: React.FC<{
     collabs,
     collabMap,
     onUnfollow: unfollowAndSync,
-    onFollowBottom: followOnSend,
+    onFollowBottom: onFollowOnSend,
   });
   clearSelRef.current = () => { if (sel) clearSel(); };
 
@@ -853,118 +1056,131 @@ export const Conversation: React.FC<{
         <div
           className="feed"
           ref={box}
-          onScroll={onScroll}
+          onScroll={onFeedScroll}
           onWheel={onWheel}
           onTouchStart={onTouchStart}
-          onTouchMove={onTouchMove}
-          onKeyDown={onKeyDown}
+          onTouchMove={onFeedTouchMove}
+          onKeyDown={onFeedKeyDown}
           onPointerDown={onPointerDown}
+          onClickCapture={onFeedClickCapture}
           onMouseUp={room ? onMouseUp : undefined}
           data-testid="turns"
+          data-fw-start={windowResult.start}
+          data-fw-end={windowResult.end}
+          data-fw-total={groups.length}
         >
           <div className="col">
             {!loaded && !turns.length ? <p className="t3" style={{ textAlign: 'center', padding: 24 }}>载入对话…</p> : null}
             {loaded && !turns.length && !pending.length ? <p className="t3" style={{ textAlign: 'center', padding: 24 }}>还没有对话。</p> : null}
-            {hiddenGroups > 0 || olderRoom ? (
+            {windowResult.start === 0 && olderRoom ? (
               <div ref={earlier} style={{ display: 'flex', justifyContent: 'center', margin: '6px 0 12px' }}>
                 <button type="button" className="btn sm" disabled={fetchingOlder} onClick={loadEarlier}>
-                  {hiddenGroups > 0 ? `展开更早对话（还有 ${hiddenGroups} 轮）` : fetchingOlder ? '载入更早对话…' : '展开更早对话'}
+                  {fetchingOlder ? '载入更早对话…' : '展开更早对话'}
                 </button>
               </div>
             ) : null}
-            {visibleGroups.map((g: Group, idx: number) => {
-              const gi: number = hiddenGroups + idx;
+            {windowResult.topSpacerPx > 0 ? (
+              <div key="__fw_top" className="fw-spacer" data-testid="fw-top-spacer" aria-hidden="true" style={{ height: windowResult.topSpacerPx }} />
+            ) : null}
+            {mountedIndices.map((gi: number) => {
+              const g: Group = groups[gi];
+              const outside: boolean = gi < windowResult.start || gi >= windowResult.end;
               const rt = g.agent as RoomTurn | null;
+              const itemKey: string = groupKeys[gi];
+              let node: React.ReactNode;
               if (rt?.synth === 'collab') {
-                return <CollabBlock key={rt.key} c={collabMap.get(rt.ref ?? '')} seq={rt.seq} snap={names} butler={butlerKey} focus={focusCollab === rt.ref} onQuote={quotePut} />;
-              }
-              if (rt?.synth === 'receipt') {
+                node = <CollabBlock c={collabMap.get(rt.ref ?? '')} seq={rt.seq} snap={names} butler={butlerKey} focus={focusCollab === rt.ref} onQuote={quotePut} />;
+              } else if (rt?.synth === 'receipt') {
                 const c: CollabView | undefined = collabMap.get(rt.ref ?? '');
-                return (
-                  <CollabReceipt key={rt.key} r={receiptOf(rt, c, topicKey, names, butlerKey)} rows={rt.rows ?? []} c={c} snap={names} butler={butlerKey} onReply={() => replyCollab(rt, c)} />
+                node = (
+                  <CollabReceipt r={receiptOf(rt, c, topicKey, names, butlerKey)} rows={rt.rows ?? []} c={c} snap={names} butler={butlerKey} onReply={() => replyCollab(rt, c)} />
                 );
-              }
-              if (room && rt?.synth === 'project') return <ProjectEvent key={rt.key} t={rt} />;
-              if (room && rt?.synth === 'question') {
+              } else if (room && rt?.synth === 'project') {
+                node = <ProjectEvent t={rt} />;
+              } else if (room && rt?.synth === 'question') {
                 // 负责人自己的题就在这页底下（T952）：去答滚过去
                 const here: boolean = !!asking && rt.topic_key === room.lead?.key;
-                return <QuestionRow key={rt.key} t={rt} topic={nameByKey.get(rt.topic_key)} butler={rt.topic_key === butlerKey} onAnswer={here ? toQuestion : undefined} />;
-              }
-              if (g.agent && g.agent.role === 'event') {
-                return (
-                  <div className="mem" key={g.agent.key} data-seq={g.agent.seq} style={{ justifyContent: 'center', margin: '8px 0' }}>
+                node = <QuestionRow t={rt} topic={nameByKey.get(rt.topic_key)} butler={rt.topic_key === butlerKey} onAnswer={here ? jumpToQuestion : undefined} />;
+              } else if (g.agent && g.agent.role === 'event') {
+                node = (
+                  <div className="mem" data-seq={g.agent.seq} style={{ justifyContent: 'center', margin: '8px 0' }}>
                     <span>{g.agent.body}</span>
                     <span className="t3">{hhmm(g.agent.started_at ?? g.agent.ended_at)}</span>
                   </div>
                 );
+              } else {
+                const gk: string = g.owner[0]?.key ?? g.agent?.key ?? `o${gi}`;
+                const councilHits: CouncilView[] | undefined = groupCouncils.get(gi);
+                const subHits: SubagentCard[] | undefined = groupSubagents.get(gi);
+                const parentRunning: boolean = mainRunning && gi === groups.length - 1;
+                const failAgent: TurnView | null = g.agent && g.agent.status === 'failed' ? g.agent : null;
+                const actionable: boolean = !!failAgent && failAgent.seq === lastAgentSeq && !running && !asking;
+                const pressing: boolean = !topic || stopPressing(topic);
+                const canSwitch: boolean = topic?.kind === 'topic';
+                node = mode === 'topic' ? (
+                  <ChatRound
+                    owner={g.owner}
+                    agent={g.agent}
+                    between={councilHits?.length ? slot(`c:${gk}`, [topicKey, ...councilHits], () => (
+                      <div className="mc-inline-slot">
+                        {councilHits.map((c: CouncilView) => (
+                          <CouncilCard key={c.id} council={c} topicKey={topicKey} />
+                        ))}
+                      </div>
+                    )) : undefined}
+                    after={subHits ? slot(`s:${gk}`, [topicKey, parentRunning, ...subHits], () => (
+                      <SubagentCards
+                        key={`sa-${gk}`}
+                        topicKey={topicKey}
+                        subagents={subHits}
+                        parentRunning={parentRunning}
+                      />
+                    )) : undefined}
+                    hl={hl}
+                    who={topicWho}
+                    avatar={topicAvatar}
+                    fail={failAgent ? slot(`f:${gk}`, [topicKey, failAgent, actionable, pressing, canSwitch], () => (
+                      <FailBox
+                        failure={failAgent.failure}
+                        turn={failAgent}
+                        topicKey={topicKey}
+                        actionable={actionable}
+                        pressing={pressing}
+                        canSwitch={canSwitch}
+                      />
+                    )) : undefined}
+                    hideBody={!!g.agent && stopWords(g.agent)}
+                    topicKey={topicKey}
+                    onEditResend={canEditResend ? onEditTurn : undefined}
+                    maxSeq={maxSeq}
+                  />
+                ) : room ? (
+                  <RoomRound
+                    owner={g.owner}
+                    agent={rt}
+                    hl={hl}
+                    names={names}
+                    butlerKey={butlerKey}
+                    topic={rt ? nameByKey.get(rt.topic_key) : undefined}
+                    liveTopic={rt?.status === 'running' ? topicByKey.get(rt.topic_key) : undefined}
+                    actionable={!!rt && rt.status === 'failed' && roomLast.get(rt.topic_key) === rt.key && !busyTopic(rt.topic_key)}
+                    onQuote={quoteRow}
+                    switchTo={rt && rt.status === 'failed' ? leadSwitch(rt.topic_key) : undefined}
+                    onSwitch={goSwitch}
+                  />
+                ) : (
+                  <ChatRound owner={g.owner} agent={g.agent} hl={hl} who={who} />
+                );
               }
-              const gk: string = g.owner[0]?.key ?? g.agent?.key ?? `o${gi}`;
-              const councilHits: CouncilView[] | undefined = groupCouncils.get(gi);
-              const subHits: SubagentCard[] | undefined = groupSubagents.get(gi);
-              const parentRunning: boolean = mainRunning && gi === groups.length - 1;
-              const failAgent: TurnView | null = g.agent && g.agent.status === 'failed' ? g.agent : null;
-              const actionable: boolean = !!failAgent && failAgent.seq === lastAgentSeq && !running && !asking;
-              const pressing: boolean = !topic || stopPressing(topic);
-              const canSwitch: boolean = topic?.kind === 'topic';
               return (
-                <React.Fragment key={g.agent?.key ?? `o${gi}`}>
-                  {mode === 'topic' ? (
-                    <ChatRound
-                      owner={g.owner}
-                      agent={g.agent}
-                      between={councilHits?.length ? slot(`c:${gk}`, [topicKey, ...councilHits], () => (
-                        <div className="mc-inline-slot">
-                          {councilHits.map((c: CouncilView) => (
-                            <CouncilCard key={c.id} council={c} topicKey={topicKey} />
-                          ))}
-                        </div>
-                      )) : undefined}
-                      after={subHits ? slot(`s:${gk}`, [topicKey, parentRunning, ...subHits], () => (
-                        <SubagentCards
-                          key={`sa-${gk}`}
-                          topicKey={topicKey}
-                          subagents={subHits}
-                          parentRunning={parentRunning}
-                        />
-                      )) : undefined}
-                      hl={hl}
-                      who={topicWho}
-                      avatar={topicAvatar}
-                      fail={failAgent ? slot(`f:${gk}`, [topicKey, failAgent, actionable, pressing, canSwitch], () => (
-                        <FailBox
-                          failure={failAgent.failure}
-                          turn={failAgent}
-                          topicKey={topicKey}
-                          actionable={actionable}
-                          pressing={pressing}
-                          canSwitch={canSwitch}
-                        />
-                      )) : undefined}
-                      hideBody={!!g.agent && stopWords(g.agent)}
-                      topicKey={topicKey}
-                      onEditResend={canEditResend ? onEditTurn : undefined}
-                      maxSeq={maxSeq}
-                    />
-                  ) : room ? (
-                    <RoomRound
-                      owner={g.owner}
-                      agent={rt}
-                      hl={hl}
-                      names={names}
-                      butlerKey={butlerKey}
-                      topic={rt ? nameByKey.get(rt.topic_key) : undefined}
-                      liveTopic={rt?.status === 'running' ? topicByKey.get(rt.topic_key) : undefined}
-                      actionable={!!rt && rt.status === 'failed' && roomLast.get(rt.topic_key) === rt.key && !busyTopic(rt.topic_key)}
-                      onQuote={quoteRow}
-                      switchTo={rt && rt.status === 'failed' ? leadSwitch(rt.topic_key) : undefined}
-                      onSwitch={goSwitch}
-                    />
-                  ) : (
-                    <ChatRound owner={g.owner} agent={g.agent} hl={hl} who={who} />
-                  )}
-                </React.Fragment>
+                <FeedWindowItem key={itemKey} itemKey={itemKey} outside={outside} onMeasure={onMeasureItem}>
+                  {node}
+                </FeedWindowItem>
               );
             })}
+            {windowResult.bottomSpacerPx > 0 ? (
+              <div key="__fw_bottom" className="fw-spacer" data-testid="fw-bottom-spacer" aria-hidden="true" style={{ height: windowResult.bottomSpacerPx }} />
+            ) : null}
             {unmatchedCouncils.map((c: CouncilView) => (
               <CouncilCard key={c.id} council={c} topicKey={topicKey} />
             ))}
@@ -1020,11 +1236,11 @@ export const Conversation: React.FC<{
           </div>
         </div>
         {marks.length > 1 ? (
-          <JumpRail marks={marks} feed={box} onJump={jumpToSeq} />
+          <JumpRail marks={marks} feed={box} onJump={onJumpMark} />
         ) : null}
         {sel ? <SelectionQuote at={{ x: sel.x, y: sel.y }} onClick={() => quoteOf(sel.turn, sel.text)} /> : null}
         {latest && !askSeen ? (
-          <button type="button" className="btn sm to-latest" onClick={toLatest} data-testid="to-latest">
+          <button type="button" className="btn sm to-latest" onClick={onToLatest} data-testid="to-latest">
             <ArrowDown /> 回到最新
           </button>
         ) : null}
@@ -1083,7 +1299,7 @@ export const Conversation: React.FC<{
             onQueueEnqueue={mode === 'topic' && !butler ? onQueueEnqueue : undefined}
             onUpArrowRecall={mode === 'topic' && !butler ? onUpArrowRecall : undefined}
             escHint={escHint}
-            onSent={followOnSend}
+            onSent={onFollowOnSend}
             harness={topic?.harness}
             config={config ?? ownConfig}
             sendLabel="发送"

@@ -1,9 +1,9 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Bot, ChevronDown, ChevronRight, Circle, FileText, Globe, Lightbulb, Pencil, Search, Terminal } from 'lucide-react';
 import type { LiveProcessEvent, StepView } from '@shared/api.interface';
 import { Md } from './Md';
 import { fmtDur, fmtShort, STEP_VERB } from './lib';
-import { batchOpen, pickedIn, stepKey, togglePick, toggleBatch } from './processFold';
+import { AUTO_FOLD_MS, batchOpen, pickedIn, shouldScheduleAutoFold, stepKey, toggleBatch, togglePick } from './processFold';
 import { stepParts } from './Waterfall';
 import { useTick } from './ui';
 
@@ -81,7 +81,7 @@ export function readableStepLabel(s: StepView): { title: string; full: string; t
   return { title: p.name, full: rawFull, tag: p.tag };
 }
 
-interface NarrativeGroup {
+export interface NarrativeGroup {
   id: string;
   ts: number | null;
   content: string;
@@ -89,7 +89,24 @@ interface NarrativeGroup {
   tools: StepView[];
 }
 
-function buildGroups(steps: StepView[], liveEvents?: LiveProcessEvent[], fallbackBody?: string): NarrativeGroup[] {
+function sameStringList(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((x, i) => x === b[i]);
+}
+
+function sameToolList(a: readonly StepView[], b: readonly StepView[]): boolean {
+  return a.length === b.length && a.every((x, i) => (
+    x === b[i] || (
+      x.id === b[i].id &&
+      x.status === b[i].status &&
+      x.ended_at === b[i].ended_at &&
+      x.started_at === b[i].started_at &&
+      x.label === b[i].label &&
+      x.detail === b[i].detail
+    )
+  ));
+}
+
+function buildGroups(steps: readonly StepView[], liveEvents?: readonly LiveProcessEvent[], fallbackBody?: string): NarrativeGroup[] {
   // 将模型带时间戳的 content/reasoning 事件与工具调用按时间戳稳定混排（同秒时模型说明排在工具前面）
   const combined: StepView[] = [];
   const tagged: { ts: number; pri: number; idx: number; step: StepView }[] = [];
@@ -197,6 +214,36 @@ function buildGroups(steps: StepView[], liveEvents?: LiveProcessEvent[], fallbac
   return groups;
 }
 
+/** W50 UI-B5 稳态引用：未变化的历史叙事组复用原对象引用，避免流式/定时刷新触发整段过程流重绘 */
+export function stabilizeNarrativeGroups(
+  steps: readonly StepView[],
+  liveEvents: readonly LiveProcessEvent[] | undefined,
+  fallbackBody: string | undefined,
+  cache: Map<string, NarrativeGroup>,
+): NarrativeGroup[] {
+  const raw: NarrativeGroup[] = buildGroups(steps, liveEvents, fallbackBody);
+  const nextKeys = new Set<string>();
+  const out: NarrativeGroup[] = raw.map((g: NarrativeGroup) => {
+    nextKeys.add(g.id);
+    const prev: NarrativeGroup | undefined = cache.get(g.id);
+    if (
+      prev &&
+      prev.ts === g.ts &&
+      prev.content === g.content &&
+      sameStringList(prev.reasonings, g.reasonings) &&
+      sameToolList(prev.tools, g.tools)
+    ) {
+      return prev;
+    }
+    cache.set(g.id, g);
+    return g;
+  });
+  for (const k of [...cache.keys()]) {
+    if (!nextKeys.has(k)) cache.delete(k);
+  }
+  return out;
+}
+
 function summarizeKinds(tools: StepView[]): string {
   const counts = new Map<string, number>();
   for (const t of tools) {
@@ -215,8 +262,9 @@ const ToolBatch: React.FC<{
   picked: string;
   onToggle: () => void;
   onPick: (key: string) => void;
-}> = ({ tools, live, open, picked, onToggle, onPick }) => {
-  const now: number = useTick(live ? 1000 : 3600000);
+}> = React.memo(function ToolBatch({ tools, live, open, picked, onToggle, onPick }) {
+  // 非运行态传 0（零计时器订阅）
+  const now: number = useTick(live ? 1000 : 0);
   const runningStep: StepView | undefined = [...tools].reverse().find((t) => t.status === 'running');
   const failedCount: number = tools.filter((t) => t.status === 'failed').length;
   const totalSec: number = tools.reduce((acc, t) => {
@@ -286,7 +334,7 @@ const ToolBatch: React.FC<{
       ) : null}
     </div>
   );
-};
+});
 
 const ReasoningFold: React.FC<{ items: string[] }> = ({ items }) => {
   const [open, setOpen] = useState<boolean>(false);
@@ -310,16 +358,61 @@ const ReasoningFold: React.FC<{ items: string[] }> = ({ items }) => {
 };
 
 /** 叙事式过程流：每个模型中间回复（content）在上，它触发的一组工具调用紧凑挂在下方，可一键展开。
- * 工具调用默认都收起（在跑的、已结束的一轮一样），标题一行写着在做什么；主人点开的记在这里，快照刷新、新步骤进来不收回去。 */
-export const ProcessTimeline: React.FC<{
+ * 工具调用默认都收起（在跑的、已结束的一轮一样），标题一行写着在做什么；主人点开的记在这里，快照刷新、新步骤进来不收回去。
+ * 完成轮（turnStatus === 'completed' 且无报错步骤）结束后 2.6s 自动收折已展开的工具批次；手动停止/报错轮一律保持展开。 */
+const ProcessTimelineInner: React.FC<{
   steps: StepView[];
   liveEvents?: LiveProcessEvent[];
   live: boolean;
   fallbackBody?: string;
-}> = ({ steps, liveEvents, live, fallbackBody }) => {
+  turnStatus?: string;
+  onAutoFold?: () => void;
+}> = ({ steps, liveEvents, live, fallbackBody, turnStatus, onAutoFold }) => {
   const [opened, setOpened] = useState<ReadonlySet<string>>(() => new Set<string>());
   const [picked, setPicked] = useState<ReadonlySet<string>>(() => new Set<string>());
-  const groups = buildGroups(steps, liveEvents, fallbackBody);
+  const groupCacheRef = useRef<Map<string, NarrativeGroup>>(new Map());
+  const prevLiveRef = useRef<boolean>(live);
+  const userLockedRef = useRef<boolean>(false);
+  const autoFoldTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    const wasLive: boolean = prevLiveRef.current;
+    prevLiveRef.current = live;
+    if (live) {
+      userLockedRef.current = false;
+      if (autoFoldTimerRef.current !== null) {
+        window.clearTimeout(autoFoldTimerRef.current);
+        autoFoldTimerRef.current = null;
+      }
+      return undefined;
+    }
+    const hasFailedStep: boolean = steps.some((s: StepView) => s.status === 'failed');
+    const reducedMotion: boolean = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+    const schedule: boolean = shouldScheduleAutoFold({
+      prevLive: wasLive,
+      live,
+      status: turnStatus,
+      hasOpenContent: opened.size > 0 || picked.size > 0,
+      userLocked: userLockedRef.current,
+      hasFailedStep,
+      reducedMotion,
+    });
+    if (!schedule) return undefined;
+    autoFoldTimerRef.current = window.setTimeout(() => {
+      autoFoldTimerRef.current = null;
+      setOpened(new Set<string>());
+      setPicked(new Set<string>());
+      onAutoFold?.();
+    }, AUTO_FOLD_MS);
+    return () => {
+      if (autoFoldTimerRef.current !== null) {
+        window.clearTimeout(autoFoldTimerRef.current);
+        autoFoldTimerRef.current = null;
+      }
+    };
+  }, [live, turnStatus, steps, opened.size, picked.size, onAutoFold]);
+
+  const groups = stabilizeNarrativeGroups(steps, liveEvents, fallbackBody, groupCacheRef.current);
   if (!groups.length) return null;
   return (
     <div className="pt-flow">
@@ -331,7 +424,7 @@ export const ProcessTimeline: React.FC<{
             {g.content ? (
               <div className="pt-content">
                 {g.ts ? <span className="pt-ts">{clockHM(g.ts)}</span> : null}
-                <Md body={g.content} />
+                <Md body={g.content} streaming={live && isLast} />
               </div>
             ) : null}
             {g.tools.length ? (
@@ -340,7 +433,16 @@ export const ProcessTimeline: React.FC<{
                 live={live}
                 open={batchOpen(opened, g.tools)}
                 picked={pickedIn(picked, g.tools)}
-                onToggle={() => setOpened((prev: ReadonlySet<string>) => toggleBatch(prev, g.tools))}
+                onToggle={() => {
+                  if (!live) {
+                    userLockedRef.current = true;
+                    if (autoFoldTimerRef.current !== null) {
+                      window.clearTimeout(autoFoldTimerRef.current);
+                      autoFoldTimerRef.current = null;
+                    }
+                  }
+                  setOpened((prev: ReadonlySet<string>) => toggleBatch(prev, g.tools));
+                }}
                 onPick={(key: string) => setPicked((prev: ReadonlySet<string>) => togglePick(prev, g.tools, key))}
               />
             ) : null}
@@ -350,3 +452,5 @@ export const ProcessTimeline: React.FC<{
     </div>
   );
 };
+
+export const ProcessTimeline = React.memo(ProcessTimelineInner);
