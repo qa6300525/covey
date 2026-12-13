@@ -231,35 +231,49 @@ def remember_launch_card(ctx, card, card_id, message_id, *, sequence=0):
 
 
 def publish_launch_cards(topics, voice, ctx, chat_id, message_id, *, new_topic=False):
+    from covey.core import run_dir
     card = build_launch_card(topics, ctx, new_topic=new_topic)
     token = card_token(card)
     path = ctx.state_dir / 'launch-forms' / (token + '.json')
+    shutdown = getattr(getattr(topics, 'runtime', None), 'shutdown', None)
+    with run_dir.inflight_intent(
+        ctx.state_dir, kind='launch_card', key=token, detail=f'launch card {token[:12]}',
+        shutdown=shutdown,
+    ) as intent:
+        if intent is None:
+            raise RuntimeError('服务正在自动重启恢复，请几秒后重试')
 
-    def send():
-        timing.mark('build')
-        return topics.messenger.create_and_send_card(ctx.profile, chat_id, card, voice.key('launch-card', message_id),
-                                                     reply_to_message_id=ctx.reply_to_message_id, voice=voice)
-    _, mid = publish_form(path, read_json(path), send, topic=(ctx.state_dir, ctx.topic_id, chat_id))
-    if mid:
-        timing.mark('saved')
-        timing.outcome('launch_card')
-        # The topic's earlier messages whose card failed can start from this one: they are no longer undelivered.
-        for job in topic_job_records(ctx.state_dir, ctx.topic_id, chat_id=chat_id, status='waiting_workspace'):
-            if job.get('launch_delivery_error'):
-                transition_job_record(ctx.state_dir, job['key'], {'waiting_workspace'},
-                                      status_message=WAITING_STATUS, launch_delivery_error='')
-        return
-    failure = last_failure()  # Read now: the notice below replaces it.
-    error = ' '.join(filter(None, [failure.code or failure.category, failure.detail[:80]])) if failure else 'unknown'
-    timing.outcome('launch_card_failed')
-    told = topics.messenger.reply(ctx, chat_id, '配置卡暂未送达，请在本话题回复消息以重新显示；任务尚未启动。',
-                                  voice.key('launch-delivery-failed', message_id), voice=voice)
-    # The topic's next message gets its own launch card; until then the record says why nothing shows,
-    # and maintenance closes it after UNDELIVERED_LAUNCH_DAYS (core/stale.py).
-    job = transition_job_record(ctx.state_dir, job_key(message_id, ''), {'waiting_workspace'},
-                                status_message=UNDELIVERED_STATUS, launch_delivery_error=error)
-    topics.messenger.log(f'launch card not delivered form={token} job=#{(job or {}).get("job_id", "-")} '
-                         f'error={error} notice={"sent" if told else "failed"}')
+        def send():
+            intent.mark_io_started()
+            timing.mark('build')
+            return topics.messenger.create_and_send_card(ctx.profile, chat_id, card, voice.key('launch-card', message_id),
+                                                         reply_to_message_id=ctx.reply_to_message_id, voice=voice)
+        _, mid = publish_form(path, read_json(path), send, topic=(ctx.state_dir, ctx.topic_id, chat_id))
+        if mid:
+            timing.mark('saved')
+            timing.outcome('launch_card')
+            # The topic's earlier messages whose card failed can start from this one: they are no longer undelivered.
+            for job in topic_job_records(ctx.state_dir, ctx.topic_id, chat_id=chat_id, status='waiting_workspace'):
+                if job.get('launch_delivery_error'):
+                    transition_job_record(ctx.state_dir, job['key'], {'waiting_workspace'},
+                                          status_message=WAITING_STATUS, launch_delivery_error='')
+            intent.commit()
+            return
+        failure = last_failure()  # Read now: the notice below replaces it.
+        error = ' '.join(filter(None, [failure.code or failure.category, failure.detail[:80]])) if failure else 'unknown'
+        timing.outcome('launch_card_failed')
+        told = topics.messenger.reply(ctx, chat_id, '配置卡暂未送达，请在本话题回复消息以重新显示；任务尚未启动。',
+                                      voice.key('launch-delivery-failed', message_id), voice=voice)
+        # The topic's next message gets its own launch card; until then the record says why nothing shows,
+        # and maintenance closes it after UNDELIVERED_LAUNCH_DAYS (core/stale.py).
+        job = transition_job_record(ctx.state_dir, job_key(message_id, ''), {'waiting_workspace'},
+                                    status_message=UNDELIVERED_STATUS, launch_delivery_error=error)
+        topics.messenger.log(f'launch card not delivered form={token} job=#{(job or {}).get("job_id", "-")} '
+                             f'error={error} notice={"sent" if told else "failed"}')
+        if failure and failure.ambiguous:
+            intent.mark_uncertain(reason=error)
+        else:
+            intent.abort()
 
 
 def rebuild_launch_card(topics, ctx, path, record, draft, *, kind, notice='', harness_id='',

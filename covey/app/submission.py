@@ -335,11 +335,21 @@ class Submission:
         # The status line, the card's first: where the message goes (the butler's slim card takes its own from the body).
         line = (steering_line(job) if steering else queued_line(job)) if ahead and not traits_of(job).slim_card else ""
         recorded = False
+        intent = None
         try:
-            # Check the restart gate BEFORE prestarting a runner or sending an "已入队" card so a rejected
-            # submission never leaves a dangling queued card without a record.
+            # Record an in-flight submitting intent under restart_gate_lock BEFORE prestarting a runner or
+            # sending an "已入队" card so Manager's restart_refusals sees this admission while Feishu I/O runs
+            # outside the lock; exit before ack leaves an uncertain intent instead of auto-resending.
             from covey.core import run_dir
-            if not run_dir.await_restart_gate(ctx.state_dir, shutdown=getattr(self.runtime, "shutdown", None)):
+            intent = run_dir.begin_inflight_intent(
+                ctx.state_dir,
+                kind="submission",
+                key=job.message_id,
+                detail=f"job #{job.job_id} submission",
+                meta={"job_id": job.job_id, "topic_id": getattr(job, "topic_id", ""), "chat_id": getattr(job, "chat_id", "")},
+                shutdown=getattr(self.runtime, "shutdown", None),
+            )
+            if intent is None:
                 raise RuntimeError("服务正在自动重启恢复，请几秒后重试")
             # A held one may wait longer than a prestarted runner waits for its handoff.
             if not ahead and not capacity_full and not held:
@@ -364,6 +374,8 @@ class Submission:
                 except Exception as exc:  # noqa: BLE001 - the answer card falls back to the job's own fields
                     self.runtime.log(f"held card facts unavailable job=#{job.job_id}: {type(exc).__name__}")
             # Being sent into the task before it, the card says no more than where it waits: its receipt follows.
+            if not job.card_deferred:
+                intent.mark_io_started()
             job.progress = None if job.card_deferred else self.cards.create_streaming_reply(
                 ctx, job, render_stream_status(job, status, [queue_hint(job)] if ahead and not steering else []),
                 **({"status": line} if line else {}))
@@ -386,11 +398,22 @@ class Submission:
                 # card was gone by the time the answered card was repainted, and a text notice went out).
                 carded = job.progress is not None or job.card_deferred
                 self.runtime.enqueue_reply_job(job, self.harness.name)
+            intent.commit()
             timing.outcome("queued_card" if carded else "queued_text")
         except BaseException as exc:
             self.runtime.unregister_reply_job(job)  # Never queued: it must not keep the topic busy.
+            settled_card = False
             if (recorded or job.progress is not None) and isinstance(exc, Exception):
                 self.controls.not_queued(ctx, job, exc)  # Never leave a dangling queued record or "已入队" card.
+                settled_card = True
+            if intent is not None and not intent.settled:
+                from covey.feishu.transport import last_failure
+                failure = last_failure()
+                ambiguous = not isinstance(exc, Exception) or bool(failure and failure.ambiguous)
+                if intent.io_started and not settled_card and ambiguous:
+                    intent.mark_uncertain(reason=type(exc).__name__)
+                else:
+                    intent.abort()
             raise
         answered = None
         if custom_ack:

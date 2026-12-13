@@ -709,10 +709,12 @@ def manager_environment(root):
 
 def restart_refusals(state):
     """What a restart of the Bridge of ``state`` would cut short now, as scripts/deploy_bridge.sh's pre-checks see it:
-    jobs it would interrupt (restart_blockers), a launch form creating its worktree, a 代答 batch being sent."""
+    jobs it would interrupt (restart_blockers), in-flight submitting intents (pending_intent_refusals), a launch form
+    creating its worktree, or a 代答 batch being sent."""
     from covey.core import run_dir  # Only here: the Manager itself never loads the job records.
     refusals = [f"job #{row.get('job_id')} ({row.get('status')}) would be interrupted"
                 for row in run_dir.restart_blockers(state, run_dir.live_keys(state))]
+    refusals.extend(run_dir.pending_intent_refusals(state))
     for folder, status, what in (("launch-forms", "creating_worktree", "a launch form is creating its worktree"),
                                  ("proxy/batches", "sending", "a 代答 batch is being sent")):
         for path in sorted((state / folder).glob("*.json")):

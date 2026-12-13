@@ -87,24 +87,40 @@ class ProxyTopics:
                     "我会按你的意思回复对方。")
             # Keyed on this time on the whitelist: a key once used never carries another card
             # (feishu/transport.py refuses it), and a contact added back may have had a topic.
+            from covey.core import run_dir
             key = f"{records.digest(contact['key'])}-{int(float(contact.get('added_at') or 0))}"
-            _, root = self.proxy.messenger.create_and_send_card(ctx.profile, group, notice_card(text, "代答"),
-                                                                 self.proxy.voice.key("proxy-root", key), voice=self.proxy.voice)
-            if not root:
-                raise RuntimeError("代答话题的起始消息发送失败")
-            base = dataclasses.replace(app.harness.context, workspace_name=settings["workspace"],
-                                       workdir=Path(settings["workdir"]))
-            target = context_for_topic(base, {"chat_id": group, "message_id": root, "root_id": root},
-                                       app.harness.store.sessions_dir)
-            with LOCK:
-                data = read_topic(target)
-                data.update(harness_id=app.harness.spec.name, model=settings.get("model", ""),
-                            effort=settings.get("effort", ""), model_settings_snapshot=True,
-                            workspace_name=settings["workspace"], workdir=settings["workdir"], binding_revision=1,
-                            workspace_locked=True, harness_locked=True,
-                            proxy={"contact": contact["key"], "chat_id": group, "root_id": root})
-                write_json(target.history_path.parent / "topic.json", data, ensure_ascii=False, indent=2)
-            opened = "opened"
+            with run_dir.inflight_intent(
+                ctx.state_dir, kind="proxy_topic", key=key, detail=f"proxy topic {key[:12]}",
+                shutdown=getattr(getattr(self.proxy, "runtime", None), "shutdown", None),
+            ) as intent:
+                if intent is None:
+                    raise RuntimeError("服务正在自动重启恢复，稍后重试打开代答话题")
+                intent.mark_io_started()
+                _, root = self.proxy.messenger.create_and_send_card(ctx.profile, group, notice_card(text, "代答"),
+                                                                     self.proxy.voice.key("proxy-root", key), voice=self.proxy.voice)
+                if not root:
+                    raise RuntimeError("代答话题的起始消息发送失败")
+                base = dataclasses.replace(app.harness.context, workspace_name=settings["workspace"],
+                                           workdir=Path(settings["workdir"]))
+                target = context_for_topic(base, {"chat_id": group, "message_id": root, "root_id": root},
+                                           app.harness.store.sessions_dir)
+                with LOCK:
+                    data = read_topic(target)
+                    data.update(harness_id=app.harness.spec.name, model=settings.get("model", ""),
+                                effort=settings.get("effort", ""), model_settings_snapshot=True,
+                                workspace_name=settings["workspace"], workdir=settings["workdir"], binding_revision=1,
+                                workspace_locked=True, harness_locked=True,
+                                proxy={"contact": contact["key"], "chat_id": group, "root_id": root})
+                    write_json(target.history_path.parent / "topic.json", data, ensure_ascii=False, indent=2)
+                opened = "opened"
+                with self.proxy.lock:
+                    current = next((c for c in records.read_contacts(ctx.state_dir) if c["key"] == contact["key"]), None)
+                    if current is not None:
+                        current.update(root_id=root, topic_id=target.topic_id)
+                        records.write_contact(ctx.state_dir, current)
+                intent.commit()
+                self.proxy.runtime.log(f"proxy topic {opened} topic={target.topic_id[:12]} contact={records.digest(contact['key'])[:8]}")
+                return current
         with self.proxy.lock:
             current = next((c for c in records.read_contacts(ctx.state_dir) if c["key"] == contact["key"]), None)
             if current is not None:

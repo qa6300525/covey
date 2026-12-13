@@ -71,6 +71,14 @@ class CardRouting:
             strangers.answer(self.runtime, self.messenger, self.voice, ctx, event)  # A person's direct message.
             return
         # Feishu delivers at least once: the same message again, even after a restart, is not a new task.
+        # Do not claim the inbound message while a Manager restart gate is sealed: leave any spooled event
+        # unsettled so the replacement Bridge handles it once instead of dropping it.
+        from covey.core import run_dir
+        if not run_dir.await_restart_gate(ctx.state_dir, shutdown=getattr(self.runtime, 'shutdown', None)):
+            from covey.feishu import event_spool
+            event_spool.hold()
+            self.runtime.log('deferring inbound message while restart gate is active')
+            return
         message_id = str(event.get('message_id') or event.get('id') or '')
         claimed = not message_id or claim_once(ctx.state_dir / INBOUND_DIR, hashlib.sha256(message_id.encode()).hexdigest())
         timing.mark('dedup')

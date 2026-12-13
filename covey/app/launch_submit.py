@@ -211,7 +211,27 @@ def _submit_launch_form(app, ctx, event):
             app.runtime.log(f'launch form accepted harness={name} run_mode=worktree '
                     f'elapsed_ms={(time.monotonic() - started) * 1000:.0f}')
             return 'worktree'
-        _start_topic(app, ctx, path, record, plan, source, '')
+        from covey.core import run_dir
+        try:
+            direct_intent = run_dir.begin_inflight_intent(
+                ctx.state_dir, kind='launch_submit', key=token, detail=f'launch direct {token[:12]}',
+                shutdown=getattr(app.runtime, 'shutdown', None),
+            )
+        except run_dir.UncertainIntentError as exc:
+            raise ValueError(str(exc)) from None
+        if direct_intent is None:
+            raise ValueError('服务正在自动重启恢复，请几秒后再试')
+        try:
+            _start_topic(app, ctx, path, record, plan, source, '', intent=direct_intent)
+            if not direct_intent.settled and not direct_intent.handed_off:
+                direct_intent.commit()
+        except BaseException as exc:
+            if not direct_intent.settled and not direct_intent.handed_off:
+                if direct_intent.io_started:
+                    direct_intent.mark_uncertain(reason=type(exc).__name__)
+                else:
+                    direct_intent.abort()
+            raise
     app.runtime.log(f'launch form submitted harness={name} new_topic={record["new_topic"]} '
             f'elapsed_ms={(time.monotonic() - started) * 1000:.0f}')
     return True
@@ -297,7 +317,7 @@ def _waiting_jobs(ctx, chat_id):
     return topic_job_records(ctx.state_dir, ctx.topic_id, chat_id=chat_id, status='waiting_workspace')
 
 
-def _start_topic(app, ctx, path, record, plan, directory, branch):
+def _start_topic(app, ctx, path, record, plan, directory, branch, *, intent=None):
     """Bind the topic and queue its waiting messages; the caller holds the form lock and the topic lock."""
     chat_id, name = plan['chat_id'], plan['harness']
     # Messages sent while a worktree was being created wait with the first one.
@@ -377,12 +397,16 @@ def _start_topic(app, ctx, path, record, plan, directory, branch):
     if result:
         raise ValueError(result)
     if pending_council is not None:
+        carried_intent = intent.handoff() if intent is not None else None
+
         def _start_deferred_council():
             import importlib
 
             env = getattr(app.topics, 'butler_env', None)
             if env is None:
                 app.runtime.log(f'deferred council skipped topic={ctx.topic_id[-8:]}: butler_env unavailable')
+                if carried_intent is not None:
+                    carried_intent.commit()
                 return
             start_fn = getattr(env, 'council_start', None)
             if not callable(start_fn):
@@ -391,6 +415,8 @@ def _start_topic(app, ctx, path, record, plan, directory, branch):
             on_update = (lambda: touch(ctx.topic_id)) if callable(touch) else None
             c_workdir = None if plan.get('device') else Path(directory)
             try:
+                if carried_intent is not None:
+                    carried_intent.mark_io_started()
                 start_fn(
                     env,
                     target_app,
@@ -408,7 +434,11 @@ def _start_topic(app, ctx, path, record, plan, directory, branch):
                     default_preset='debate',
                     on_update=on_update,
                 )
+                if carried_intent is not None:
+                    carried_intent.commit()
             except Exception as exc:  # noqa: BLE001 - launch binding succeeded; surface council failure cleanly
+                if carried_intent is not None:
+                    carried_intent.mark_uncertain(reason=type(exc).__name__)
                 app.runtime.log(f'deferred council start failed topic={ctx.topic_id[-8:]}: {type(exc).__name__}: {exc}')
                 try:
                     app.messenger.reply(

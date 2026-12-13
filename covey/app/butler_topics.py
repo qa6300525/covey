@@ -915,25 +915,48 @@ def topic_send(env, request):
                          **data, job_id=job.job_id, steered=True))
     if not workspace_locked(ctx):
         return end(reply(False, f"{label} 还在等主人点启动卡上的开始，没有转；等它开工后再转。", **data))
-    hand_line(env, ctx, chat, request, record, butler_handoff.NEXT, owner, text, items, token)
-    # As a message written in the topic: its open question takes it, and a topic whose result or question card
-    # has not arrived takes nothing.
-    waiting = len(app.questions.pending_questions(ctx, chat))
-    if app.workspace_command(ctx, words, chat, mid, "\n".join(attachment_block(items))):
-        if waiting:
-            return end(reply(True, f"已转给 {label}：它在等主人回答问题，这条没有开下一轮，按话题里的消息处理"
-                                   "（只有一道题时作为回答，否则留给下一次回答），结果看话题。", **data, steered=False))
-        return end(reply(False, f"{label} 没有开下一轮：它的结果或问题卡还没送达，话题里有说明。", **data))
-    if not (find_job_record(Path(env.state_dir), mid) or app.runtime.jobs.settling(mid)):
-        content = butler_handoff.shown(owner, text, items)
-        append_history(ctx.history_path, "user", content, {"message_id": mid})
-        sent = butler_handoff.handoff_prompt(butler_handoff.NEXT, label=label, title=title, task=text, owner=owner,
-                                           items=items, extra=note)
-        # Its card is headed by the topic's title, not the owner's words about where it goes.
-        if app.submission.enqueue_chat_job(ctx, content, chat, mid, prompt_content=sent, title=title) is None:
-            return end(reply(False, f"{label} 的下一轮没有提交：模型配置无法确认。", **data))
-    dispatch_card(env, request, ctx.topic_id, **project_hint(request))
-    return end(reply(True, f"已转给 {label}：它已经停了，开了下一轮。", **data, steered=False))
+    from covey.core import run_dir
+    try:
+        send_intent = run_dir.begin_inflight_intent(
+            Path(env.state_dir), kind="topic_send", key=str(request.id),
+            detail=f"topic_send {label}", shutdown=getattr(getattr(env, "runtime", None), "shutdown", None),
+        )
+    except run_dir.UncertainIntentError as exc:
+        return end(reply(False, f"转给 {label} 的上一条请求结果不确定（{exc}），不会重复发送。", **data, uncertain=True))
+    if send_intent is None:
+        return reply(False, "服务正在自动重启恢复，请几秒后再转。")
+    try:
+        send_intent.mark_io_started()
+        hand_line(env, ctx, chat, request, record, butler_handoff.NEXT, owner, text, items, token)
+        # As a message written in the topic: its open question takes it, and a topic whose result or question card
+        # has not arrived takes nothing.
+        waiting = len(app.questions.pending_questions(ctx, chat))
+        if app.workspace_command(ctx, words, chat, mid, "\n".join(attachment_block(items))):
+            send_intent.commit()
+            if waiting:
+                return end(reply(True, f"已转给 {label}：它在等主人回答问题，这条没有开下一轮，按话题里的消息处理"
+                                       "（只有一道题时作为回答，否则留给下一次回答），结果看话题。", **data, steered=False))
+            return end(reply(False, f"{label} 没有开下一轮：它的结果或问题卡还没送达，话题里有说明。", **data))
+        if not (find_job_record(Path(env.state_dir), mid) or app.runtime.jobs.settling(mid)):
+            content = butler_handoff.shown(owner, text, items)
+            append_history(ctx.history_path, "user", content, {"message_id": mid})
+            sent = butler_handoff.handoff_prompt(butler_handoff.NEXT, label=label, title=title, task=text, owner=owner,
+                                               items=items, extra=note)
+            # Its card is headed by the topic's title, not the owner's words about where it goes.
+            if app.submission.enqueue_chat_job(ctx, content, chat, mid, prompt_content=sent, title=title) is None:
+                send_intent.commit()
+                return end(reply(False, f"{label} 的下一轮没有提交：模型配置无法确认。", **data))
+        dispatch_card(env, request, ctx.topic_id, **project_hint(request))
+        answer = end(reply(True, f"已转给 {label}：它已经停了，开了下一轮。", **data, steered=False))
+        send_intent.commit()
+        return answer
+    except BaseException as exc:
+        if not send_intent.settled:
+            if send_intent.io_started:
+                send_intent.mark_uncertain(reason=type(exc).__name__)
+            else:
+                send_intent.abort()
+        raise
 
 
 # topic_fork ----------------------------------------------------------------------------------------------------

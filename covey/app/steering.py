@@ -181,58 +181,80 @@ class Steering(SteerForms, SteerReceiptFlow, SteerInterrupt):
         delivery_id = QUEUED_STEER + queued.message_id
         # Holding the lock keeps the worker from starting this message while it is
         # delivered. If nothing is sent, the message stays queued and runs in order.
+        from covey.core import run_dir
         refused = ""
-        with queued.execution_lock:
-            if queued.execution_started or queued.cancelled_before_start or queued.cancel_event.is_set():
-                raise ValueError(f"任务 #{queued.job_id} 已开始或已取消，未作为补充发送")
-            # The message is already in the topic history from when it arrived.
-            # One that went in as it arrived becomes a round of its own should its task never take it
-            # (``requeue_lost``): queued as its sender's, as the message would have run.
-            # A message quoted from outside the topic's thread (``top``) keeps its reactions on a turn of its own too.
-            again = {"text": shown, "prompt": sent,
-                     **({"sender_id": queued.sender_id} if auto and getattr(queued, "sender_id", "") else {}),
-                     **({"top": queued.top_message} if getattr(queued, "top_message", "") else {})}
-            try:
-                saved = self.deliver_steer(
-                    ctx, target, sent, delivery_id, record_history=False,
-                    receipt=({"kind": "browse", "source": form, "text": shown} if form else
-                             {"kind": "job", "key": queued.message_id, "job_id": queued.job_id, "text": shown,
-                              **({"auto": True} if auto else {})}),
-                    requeue=again)
-            except SteerRefused as exc:
-                refused = str(exc)
-            except SteerUncertain:
-                # It may already be in the target task: running it again could repeat the work.
-                saved = read_delivery(delivery_path(ctx.state_dir, target.topic_id, delivery_id))
-                if saved is None:
-                    raise
-                self.watch_steer(ctx, delivery_path(ctx.state_dir, target.topic_id, delivery_id))
-            if not refused:
-                if saved.get("job_id") != target.job_id:
-                    raise ValueError("本条补充已绑定其他任务，未重复发送；请检查送达记录")
-                queued.cancelled_before_start = True
-                queued.cancel_event.set()
-        if refused:
-            # Nothing was sent: the message stays queued, and its card says why; a form takes the text again.
-            if auto:  # Its card's first line says it runs on its own; this one says why, in its own words.
-                self.queued_card_notice(ctx, chat, queued, f"没有补充到 #{target.job_id}：{refusal_reason(refused)}", mid,
-                                        arrival=True)
+        try:
+            sq_intent = run_dir.begin_inflight_intent(
+                ctx.state_dir, kind="steer_queued", key=queued.message_id,
+                detail=f"steer queued job #{queued.job_id} -> #{target.job_id}",
+                shutdown=getattr(self.runtime, "shutdown", None),
+            )
+        except run_dir.UncertainIntentError as exc:
+            raise ValueError(str(exc)) from None
+        if sq_intent is None:
+            raise ValueError("服务正在自动重启恢复，请几秒后重试")
+        try:
+            with queued.execution_lock:
+                if queued.execution_started or queued.cancelled_before_start or queued.cancel_event.is_set():
+                    raise ValueError(f"任务 #{queued.job_id} 已开始或已取消，未作为补充发送")
+                # The message is already in the topic history from when it arrived.
+                # One that went in as it arrived becomes a round of its own should its task never take it
+                # (``requeue_lost``): queued as its sender's, as the message would have run.
+                # A message quoted from outside the topic's thread (``top``) keeps its reactions on a turn of its own too.
+                again = {"text": shown, "prompt": sent,
+                         **({"sender_id": queued.sender_id} if auto and getattr(queued, "sender_id", "") else {}),
+                         **({"top": queued.top_message} if getattr(queued, "top_message", "") else {})}
+                sq_intent.mark_io_started()
+                try:
+                    saved = self.deliver_steer(
+                        ctx, target, sent, delivery_id, record_history=False,
+                        receipt=({"kind": "browse", "source": form, "text": shown} if form else
+                                 {"kind": "job", "key": queued.message_id, "job_id": queued.job_id, "text": shown,
+                                  **({"auto": True} if auto else {})}),
+                        requeue=again)
+                except SteerRefused as exc:
+                    refused = str(exc)
+                except SteerUncertain:
+                    # It may already be in the target task: running it again could repeat the work.
+                    saved = read_delivery(delivery_path(ctx.state_dir, target.topic_id, delivery_id))
+                    if saved is None:
+                        raise
+                    self.watch_steer(ctx, delivery_path(ctx.state_dir, target.topic_id, delivery_id))
+                if not refused:
+                    if saved.get("job_id") != target.job_id:
+                        raise ValueError("本条补充已绑定其他任务，未重复发送；请检查送达记录")
+                    queued.cancelled_before_start = True
+                    queued.cancel_event.set()
+            if refused:
+                sq_intent.abort()
+                # Nothing was sent: the message stays queued, and its card says why; a form takes the text again.
+                if auto:  # Its card's first line says it runs on its own; this one says why, in its own words.
+                    self.queued_card_notice(ctx, chat, queued, f"没有补充到 #{target.job_id}：{refusal_reason(refused)}", mid,
+                                            arrival=True)
+                    return False
+                notice = f"补充没有发出：{refused}；本条继续排队，按顺序执行"
+                if not (form and self.cards.repaint_browse_card(ctx, chat, mid, form, self.steer_form_card(
+                        target, raw, text=text or "", notice=f"⚠️ {notice}。"))):
+                    self.queued_card_notice(ctx, chat, queued, notice, mid)
                 return False
-            notice = f"补充没有发出：{refused}；本条继续排队，按顺序执行"
-            if not (form and self.cards.repaint_browse_card(ctx, chat, mid, form, self.steer_form_card(
-                    target, raw, text=text or "", notice=f"⚠️ {notice}。"))):
-                self.queued_card_notice(ctx, chat, queued, notice, mid)
-            return False
-        note = {"sent": f"已作为补充送入正在执行的任务 #{target.job_id}，不再单独执行",
-                "read": f"已作为补充送入正在执行的任务 #{target.job_id}，不再单独执行",
-                "held": f"已转为任务 #{target.job_id} 的补充，任务准备好后自动送入；不再单独执行"}.get(
-            saved.get("status"), f"已转为任务 #{target.job_id} 的补充，送达未确认；不再单独执行")
-        if saved.get("merged"):
-            note = f"已并入上一任务 #{target.job_id}，开始后会一并处理；本条不再单独执行"
-        self.record_job_state(ctx, queued, "cancelled", note, merged_into_job_id=target.job_id)
-        if queued.progress:
-            self.cards.close_streaming_reply(ctx, queued.progress)  # Then the whole card becomes the receipt.
-        self.runtime.unregister_reply_job(queued)
+            note = {"sent": f"已作为补充送入正在执行的任务 #{target.job_id}，不再单独执行",
+                    "read": f"已作为补充送入正在执行的任务 #{target.job_id}，不再单独执行",
+                    "held": f"已转为任务 #{target.job_id} 的补充，任务准备好后自动送入；不再单独执行"}.get(
+                saved.get("status"), f"已转为任务 #{target.job_id} 的补充，送达未确认；不再单独执行")
+            if saved.get("merged"):
+                note = f"已并入上一任务 #{target.job_id}，开始后会一并处理；本条不再单独执行"
+            self.record_job_state(ctx, queued, "cancelled", note, merged_into_job_id=target.job_id)
+            if queued.progress:
+                self.cards.close_streaming_reply(ctx, queued.progress)  # Then the whole card becomes the receipt.
+            self.runtime.unregister_reply_job(queued)
+            sq_intent.commit()
+        except BaseException as exc:
+            if not sq_intent.settled:
+                if sq_intent.io_started:
+                    sq_intent.mark_uncertain(reason=type(exc).__name__)
+                else:
+                    sq_intent.abort()
+            raise
         if getattr(queued, "top_message", ""):
             # Its card is in the topic's thread: the message itself says it went in (or waits to).
             butler_reactions.top_steered(self.messenger, ctx.profile, queued.top_message, saved.get("status"),
@@ -339,7 +361,9 @@ class Steering(SteerForms, SteerReceiptFlow, SteerInterrupt):
         control = job.backend_control
         if control is not None and not getattr(control, "supports_steer", True):
             raise SteerRefused("此后端暂不支持执行中补充，请发送下一轮要求")
+        from covey.core import run_dir
         path = delivery_path(ctx.state_dir, job.topic_id, mid)
+        intent = None
         with resource_lock("question", path):
             saved = read_delivery(path)
             if saved is not None:
@@ -348,6 +372,16 @@ class Steering(SteerForms, SteerReceiptFlow, SteerInterrupt):
                     return saved  # requeue_auto: a turn of its own already (requeue_lost), the same message again.
                 if saved.get("status") in {"submitting", "uncertain"}:
                     raise SteerUncertain("这条补充之前已提交，送达还没确认；不会重复发送，可点“检查送达状态”核对")
+            try:
+                intent = run_dir.begin_inflight_intent(
+                    ctx.state_dir, kind="steer", key=f"{job.topic_id}:{mid}",
+                    detail=f"steer job #{job.job_id}",
+                    shutdown=getattr(self.runtime, "shutdown", None),
+                )
+            except run_dir.UncertainIntentError as exc:
+                raise SteerUncertain(str(exc)) from None
+            if intent is None:
+                raise SteerRefused("服务正在自动重启恢复，请几秒后重试")
             saved = {"status": "submitting", "text": text, "topic_id": job.topic_id, "chat_id": job.chat_id,
                      "job_id": job.job_id, "job_key": job.message_id, "token": delivery_token(job.topic_id, mid),
                      "mid": mid, "saved_at": time.time(), **({"receipt": receipt} if receipt else {}),
@@ -355,44 +389,58 @@ class Steering(SteerForms, SteerReceiptFlow, SteerInterrupt):
                      **({"stops": True} if self.stops_commands(ctx) else {}),
                      **({"shown": shown} if shown else {})}
             save_delivery(path, saved)
-        merged = self.merge_before_start(ctx, job, text, mid, path, asked=asked)
-        if merged is not None:
-            if record_history:
-                append_history(ctx.history_path, "user", shown or text, {"message_id": mid})
-            return merged
-        # A task on a device cannot read this machine's incoming_media: its files go there first, the text names the copies
-        # (the delivery record and the history keep what was written). A queued task read none of it: its request does.
-        sent = self.device_text(ctx, job, text, mid)
         try:
-            if job.cancel_event.is_set() or job.answer_finalized:
-                raise SteerRefused("任务已结束或已取消")
-            if control is None:
-                raise SteerNotReady("任务刚开始，后端还没准备好接收补充")
-            outcome = control.steer(sent, mid)
-            timing.mark("delivered")
-        except SteerNotReady as exc:
-            outcome, reason = "held", str(exc)
-            if not getattr(control, "remote", False):
-                self.hold_steer(ctx, job, sent, mid, saved=lambda: self._mark_held(path, reason))
-        except SteerRefused as exc:
-            update_delivery(path, status="refused", error=str(exc))
-            raise
-        except Exception as exc:
-            error = str(exc) if isinstance(exc, (ValueError, SteerUncertain)) else "后端没有确认收到"
-            op, run_dir = getattr(exc, "op", ""), getattr(exc, "run_dir", "")
-            update_delivery(path, status="uncertain", error=error, op=op, run_dir=run_dir)
-            raise SteerUncertain(error, op=op, run_dir=run_dir) from exc
-        else:
-            reason = "任务刚开始，还没准备好接收补充"
-        if outcome == "held":
-            current = self._mark_held(path, reason)
+            merged = self.merge_before_start(ctx, job, text, mid, path, asked=asked)
+            if merged is not None:
+                if record_history:
+                    append_history(ctx.history_path, "user", shown or text, {"message_id": mid})
+                intent.commit()
+                return merged
+            # A task on a device cannot read this machine's incoming_media: its files go there first, the text names the copies
+            # (the delivery record and the history keep what was written). A queued task read none of it: its request does.
+            sent = self.device_text(ctx, job, text, mid)
+            try:
+                if job.cancel_event.is_set() or job.answer_finalized:
+                    raise SteerRefused("任务已结束或已取消")
+                if control is None:
+                    raise SteerNotReady("任务刚开始，后端还没准备好接收补充")
+                intent.mark_io_started()
+                outcome = control.steer(sent, mid)
+                timing.mark("delivered")
+            except SteerNotReady as exc:
+                outcome, reason = "held", str(exc)
+                if not getattr(control, "remote", False):
+                    self.hold_steer(ctx, job, sent, mid, saved=lambda: self._mark_held(path, reason))
+            except SteerRefused as exc:
+                update_delivery(path, status="refused", error=str(exc))
+                intent.abort()
+                raise
+            except Exception as exc:
+                error = str(exc) if isinstance(exc, (ValueError, SteerUncertain)) else "后端没有确认收到"
+                op, run_dir_path = getattr(exc, "op", ""), getattr(exc, "run_dir", "")
+                update_delivery(path, status="uncertain", error=error, op=op, run_dir=run_dir_path)
+                intent.mark_uncertain(reason=type(exc).__name__)
+                raise SteerUncertain(error, op=op, run_dir=run_dir_path) from exc
+            else:
+                reason = "任务刚开始，还没准备好接收补充"
+            if outcome == "held":
+                current = self._mark_held(path, reason)
+                if record_history:
+                    append_history(ctx.history_path, "user", shown or text, {"message_id": mid})
+                intent.commit()
+                return current
+            # Claude's replay may already have marked it read.
+            current = update_delivery(path, status="sent", error="") or read_delivery(path) or saved
             if record_history:
                 append_history(ctx.history_path, "user", shown or text, {"message_id": mid})
-            return current
-        # Claude's replay may already have marked it read.
-        current = update_delivery(path, status="sent", error="") or read_delivery(path) or saved
-        if record_history:
-            append_history(ctx.history_path, "user", shown or text, {"message_id": mid})
+            intent.commit()
+        except BaseException as exc:
+            if intent is not None and not intent.settled:
+                if intent.io_started:
+                    intent.mark_uncertain(reason=type(exc).__name__)
+                else:
+                    intent.abort()
+            raise
         if not getattr(control, "remote", False):  # A task runner notes it on its own card, and watches it.
             note = functools.partial(self.note_latest_request, ctx, job, text, mid)
             if later is None:

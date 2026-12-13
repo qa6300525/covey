@@ -257,37 +257,60 @@ def launch(env, op_id, chat, payload, fetch=None) -> str:
                   "at": time.time(), "sequence": 0}
         record["files"] = staged_files(env, op_id, record, payload, fetch)
         write_json(path, record, ensure_ascii=False)
+    from covey.core import run_dir
     plan = record["plan"]
     app = env.topics.apps[plan["harness"]]
     request = SimpleNamespace(id="web-" + str(op_id), job_key="")
     config = butler_topics.config_line(env, plan)
-    if not butler_topics.send_root(env, path, record, chat, record["title"], config, "web-" + str(op_id)):
-        raise ValueError("话题卡没有发出去，没有开话题；可以稍后再开")
-    root = record["root_message_id"]
-    event = {"chat_id": chat, "message_id": root, "root_id": root}
-    label = butler_topics.bind_topic(env, app, request, path, record, {}, event, config, kind="web", defer_number=True)
-    message = "web-" + str(op_id)
-    from covey.core.history_storage import append_history
-    from covey.core.jobs import find_job_record
-    if not find_job_record(Path(env.state_dir), message) and not app.runtime.jobs.settling(message):
-        target = app.submission.event_context(app.harness.context, event)
-        owner = env.runtime.owner_open_id or ""
-        if record.get("files"):  # The first turn lists them as a Feishu message's attachments (app/web_files.py with_files).
-            from covey.app.web_files import with_files
-            text = with_files(text, placed_files(record["files"], target.history_path.parent / "incoming_media"))
-        append_history(target.history_path, "user", text, {"message_id": message, "chat_id": chat, **({"sender_id": owner} if owner else {})})
-        if app.submission.enqueue_chat_job(target, text, chat, message, prompt_content=text, title=record["title"],
-                                           sender_id=owner, defer_card=True) is None:
-            raise ValueError(f"{label or '话题'}已开，但第一轮没有排上：模型配置无法确认（见话题里的说明）")
-    if plan["start"] and not record.get("remembered"):
-        remember_launch(env.state_dir, chat, plan, form="web-" + str(op_id), log=env.runtime.log)
-        record["remembered"] = True
+    try:
+        wl_intent = run_dir.begin_inflight_intent(
+            Path(env.state_dir), kind="web_launch", key=str(op_id),
+            detail=f"web launch {str(op_id)[:12]}",
+            shutdown=getattr(getattr(env, "runtime", None), "shutdown", None),
+        )
+    except run_dir.UncertainIntentError as exc:
+        raise ValueError(f"上次开话题结果不确定（{exc}），没有自动重发") from None
+    if wl_intent is None:
+        raise ValueError("服务正在自动重启恢复，请几秒后再开")
+    try:
+        wl_intent.mark_io_started()
+        if not butler_topics.send_root(env, path, record, chat, record["title"], config, "web-" + str(op_id)):
+            wl_intent.abort()
+            raise ValueError("话题卡没有发出去，没有开话题；可以稍后再开")
+        root = record["root_message_id"]
+        event = {"chat_id": chat, "message_id": root, "root_id": root}
+        label = butler_topics.bind_topic(env, app, request, path, record, {}, event, config, kind="web", defer_number=True)
+        message = "web-" + str(op_id)
+        from covey.core.history_storage import append_history
+        from covey.core.jobs import find_job_record
+        if not find_job_record(Path(env.state_dir), message) and not app.runtime.jobs.settling(message):
+            target = app.submission.event_context(app.harness.context, event)
+            owner = env.runtime.owner_open_id or ""
+            if record.get("files"):  # The first turn lists them as a Feishu message's attachments (app/web_files.py with_files).
+                from covey.app.web_files import with_files
+                text = with_files(text, placed_files(record["files"], target.history_path.parent / "incoming_media"))
+            append_history(target.history_path, "user", text, {"message_id": message, "chat_id": chat, **({"sender_id": owner} if owner else {})})
+            if app.submission.enqueue_chat_job(target, text, chat, message, prompt_content=text, title=record["title"],
+                                               sender_id=owner, defer_card=True) is None:
+                wl_intent.commit()
+                raise ValueError(f"{label or '话题'}已开，但第一轮没有排上：模型配置无法确认（见话题里的说明）")
+        if plan["start"] and not record.get("remembered"):
+            remember_launch(env.state_dir, chat, plan, form="web-" + str(op_id), log=env.runtime.log)
+            record["remembered"] = True
+            write_json(path, record, ensure_ascii=False)
+        named = f"{label}「{record['title']}」" if label else f"「{record['title']}」"
+        answer = (f"已开 {named}：直接开工" if plan["start"]
+                  else f"已开 {named}：独立 worktree 要由启动卡创建，启动卡已按你的选择填好，在飞书话题里点开始任务")
+        record["answer"] = answer
         write_json(path, record, ensure_ascii=False)
-    named = f"{label}「{record['title']}」" if label else f"「{record['title']}」"
-    answer = (f"已开 {named}：直接开工" if plan["start"]
-              else f"已开 {named}：独立 worktree 要由启动卡创建，启动卡已按你的选择填好，在飞书话题里点开始任务")
-    record["answer"] = answer
-    write_json(path, record, ensure_ascii=False)
+        wl_intent.commit()
+    except BaseException as exc:
+        if not wl_intent.settled:
+            if wl_intent.io_started:
+                wl_intent.mark_uncertain(reason=type(exc).__name__)
+            else:
+                wl_intent.abort()
+        raise
     if label and not record.get("numbered") and record.get("card_id"):
         import threading
         from covey.cards.topic_card import topic_card

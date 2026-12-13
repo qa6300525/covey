@@ -192,9 +192,23 @@ class NativeQuestions:
                 # Feishu can clear unsent form values when any sibling
                 # task-card element refreshes. Keep live forms on their
                 # own stable card; activity and process pages stay live.
-                shown = bool(self.questions.publish_question_card(ctx, record, visible=visible))
-                record = self.questions.display.commit_display(ctx, path, shown and not job.cancel_event.is_set())
-                upsert_job_record(ctx.state_dir, job.message_id, question_delivery_ok=not record["display_pending"])
+                from covey.core import run_dir
+                with run_dir.inflight_intent(
+                    ctx.state_dir, kind="question_card", key=str(record.get("token") or path.stem),
+                    detail=f"question card {str(record.get('token') or path.stem)[:12]}",
+                    shutdown=getattr(getattr(self.questions, "runtime", None), "shutdown", None),
+                ) as intent:
+                    if intent is None:
+                        shown = False
+                    else:
+                        intent.mark_io_started()
+                        shown = bool(self.questions.publish_question_card(ctx, record, visible=visible))
+                        record = self.questions.display.commit_display(ctx, path, shown and not job.cancel_event.is_set())
+                        upsert_job_record(ctx.state_dir, job.message_id, question_delivery_ok=not record["display_pending"])
+                        intent.commit()
+                    if intent is None:
+                        record = self.questions.display.commit_display(ctx, path, False)
+                        upsert_job_record(ctx.state_dir, job.message_id, question_delivery_ok=not record["display_pending"])
             return
         if pause_question:
             rpc.wait_for_answer("\n".join(q["question"] for q in record["questions"]))

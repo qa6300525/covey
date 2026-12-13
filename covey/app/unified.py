@@ -452,6 +452,13 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             self.log_startup(ctx)
             self.runtime.jobs.state_dir = ctx.state_dir
             self.runtime.jobs.counter = max_job_id(ctx.state_dir)
+            try:
+                from covey.core import run_dir
+                reconciled = run_dir.reconcile_pending_intents(ctx.state_dir)
+                if reconciled:
+                    self.runtime.log(f"reconciled {len(reconciled)} uncertain in-flight intent(s) from prior exit")
+            except Exception as exc:  # noqa: BLE001 - startup reconciliation never blocks boot
+                self.runtime.log(f"pending intents not reconciled at start: {type(exc).__name__}")
             recover_question_delivery(ctx, [app.questions for app in self.apps.values()], self.runtime.log)
             try:  # Questions an earlier run held for a project's lead, with the question triage off now: the owner's (app/triage.py).
                 from covey.app import triage as triage_flow

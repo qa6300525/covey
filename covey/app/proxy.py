@@ -346,43 +346,68 @@ class Proxy:
         contact = self.contact_topics.ensure_topic(ctx, settings, contact)
         if contact is None:
             return  # Removed meanwhile: the next poll drops the batch.
-        shown = records.mirror_text(contact, batch)
-        mirror = batch.get("mirror_id")
-        if not mirror:
-            _, mirror = self.messenger.create_and_send_card(
-                ctx.profile, settings["group_chat_id"], notice_card(shown, "代答"),
-                self.voice.key("proxy-in", batch["id"]), voice=self.voice, reply_to_message_id=contact["root_id"])
+        from covey.core import run_dir
+        try:
+            submit_intent = run_dir.begin_inflight_intent(
+                ctx.state_dir, kind="proxy_submit", key=batch["id"],
+                detail=f"proxy submit batch={batch['id'][:8]}",
+                shutdown=getattr(self.runtime, "shutdown", None),
+            )
+        except run_dir.UncertainIntentError:
+            self.runtime.log(f"proxy submit batch={batch['id'][:8]} skipped: prior send uncertain, never auto-resending")
+            return
+        if submit_intent is None:
+            return  # Restart gate active: try again on the next poll after replacement Bridge starts.
+        try:
+            shown = records.mirror_text(contact, batch)
+            mirror = batch.get("mirror_id")
             if not mirror:
-                return  # Tried again next poll; the key makes Feishu return the same message.
-            batch = {**batch, "mirror_id": mirror}
-            records.write_batch(ctx.state_dir, batch)
-        app, event, target = self.contact_topics.topic_context(ctx, settings, contact, mirror)
-        existing = [r for r in topic_job_records(ctx.state_dir, target.topic_id) if r.get("message_id") == mirror]
-        if existing:
-            job_id = int(existing[0]["job_id"])
-        else:
-            # The chat as it is: the owner's own messages too, which the topic's history never has.
-            recent = self.recent_chat(ctx, settings, contact) if recent is None else recent
-            context = records.read_context(ctx.state_dir)
-            prompt = records.batch_prompt(contact, batch, settings, records.read_style(ctx.state_dir),
-                                          context=context, recent=recent)
-            # The projects the chat itself brought up: a reply may name those (``decide``, unprompted_projects).
-            heard = "\n".join(m["content"] for m in [*recent, *batch["messages"]] if not m.get("by_proxy"))
-            named = [n for n in records.project_names(context) if records.mentions(n, heard)]
-            append_history(target.history_path, "user", prompt, {**event, "display_content": shown})
-            last = batch["messages"][-1]
-            job = app.submission.enqueue_chat_job(target, f"{last['sender_name']}：{last['content'][:200]}",
-                                                  settings["group_chat_id"], mirror, prompt_content=prompt,
-                                                  sender_id=self.runtime.owner_open_id or "")
-            if job is None:
-                # Not submitted (its model could not be confirmed, said in the topic): not again every poll.
-                records.move_batch(ctx.state_dir, batch, "skipped", reason="任务未提交")
-                return
-            job_id = job.job_id
-        records.move_batch(ctx.state_dir, batch, "submitted", job_id=job_id, job_key=job_key(mirror, job_id),
-                           topic_id=target.topic_id, considered_job_id=job_id,
-                           **({"named_in_chat": named} if named is not None else {}))
-        self.runtime.log(f"proxy submitted job=#{job_id} batch={batch['id'][:8]}")
+                submit_intent.mark_io_started()
+                _, mirror = self.messenger.create_and_send_card(
+                    ctx.profile, settings["group_chat_id"], notice_card(shown, "代答"),
+                    self.voice.key("proxy-in", batch["id"]), voice=self.voice, reply_to_message_id=contact["root_id"])
+                if not mirror:
+                    submit_intent.abort()
+                    return  # Tried again next poll; the key makes Feishu return the same message.
+                batch = {**batch, "mirror_id": mirror}
+                records.write_batch(ctx.state_dir, batch)
+            app, event, target = self.contact_topics.topic_context(ctx, settings, contact, mirror)
+            existing = [r for r in topic_job_records(ctx.state_dir, target.topic_id) if r.get("message_id") == mirror]
+            if existing:
+                job_id = int(existing[0]["job_id"])
+            else:
+                # The chat as it is: the owner's own messages too, which the topic's history never has.
+                recent = self.recent_chat(ctx, settings, contact) if recent is None else recent
+                context = records.read_context(ctx.state_dir)
+                prompt = records.batch_prompt(contact, batch, settings, records.read_style(ctx.state_dir),
+                                              context=context, recent=recent)
+                # The projects the chat itself brought up: a reply may name those (``decide``, unprompted_projects).
+                heard = "\n".join(m["content"] for m in [*recent, *batch["messages"]] if not m.get("by_proxy"))
+                named = [n for n in records.project_names(context) if records.mentions(n, heard)]
+                append_history(target.history_path, "user", prompt, {**event, "display_content": shown})
+                last = batch["messages"][-1]
+                submit_intent.mark_io_started()
+                job = app.submission.enqueue_chat_job(target, f"{last['sender_name']}：{last['content'][:200]}",
+                                                      settings["group_chat_id"], mirror, prompt_content=prompt,
+                                                      sender_id=self.runtime.owner_open_id or "")
+                if job is None:
+                    # Not submitted (its model could not be confirmed, said in the topic): not again every poll.
+                    records.move_batch(ctx.state_dir, batch, "skipped", reason="任务未提交")
+                    submit_intent.commit()
+                    return
+                job_id = job.job_id
+            records.move_batch(ctx.state_dir, batch, "submitted", job_id=job_id, job_key=job_key(mirror, job_id),
+                               topic_id=target.topic_id, considered_job_id=job_id,
+                               **({"named_in_chat": named} if named is not None else {}))
+            submit_intent.commit()
+            self.runtime.log(f"proxy submitted job=#{job_id} batch={batch['id'][:8]}")
+        except BaseException as exc:
+            if not submit_intent.settled:
+                if submit_intent.io_started:
+                    submit_intent.mark_uncertain(reason=type(exc).__name__)
+                else:
+                    submit_intent.abort()
+            raise
 
     def recent_chat(self, ctx, settings, contact):
         """The chat's newest messages as the owner read them (ProxySend.recent_chat), those this proxy sent

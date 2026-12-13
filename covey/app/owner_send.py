@@ -353,11 +353,28 @@ class OwnerSend:
         if blanks:
             words = BLANK if editable(record.get("text")) and not shown.get("hide") else BLANK_FIXED
             return {"state": state, "notice": words.format(shown="、".join(blanks[:3]))}, "owner_send_refused", record
+        from covey.core import run_dir
+        next_attempts = int(record.get("attempts") or 0) + 1
+        try:
+            send_intent = run_dir.begin_inflight_intent(
+                ctx.state_dir, kind="owner_send", key=f"{record['id']}:{next_attempts}",
+                detail=f"owner send draft={record['id'][:8]}",
+                meta={"draft_id": record["id"]},
+                shutdown=getattr(getattr(self.proxy, "runtime", None), "shutdown", None),
+            )
+        except run_dir.UncertainIntentError:
+            return {"state": state, "notice": "上次发送结果未确认，请先核查聊天记录，不会重复发送"}, "owner_send_refused", record
+        if send_intent is None:
+            return {"state": state, "notice": "服务正在自动重启恢复，请几秒后再点发送"}, "owner_send_refused", record
         moved = records.move(ctx.state_dir, record, "sending", text=text,
                              edited=bool(record.get("edited")) or text != record.get("text"),
-                             confirmed_by=str(event.get("operator_id") or ""), attempts=int(record.get("attempts") or 0) + 1,
+                             confirmed_by=str(event.get("operator_id") or ""), attempts=next_attempts,
                              send_started_at=time.time(), reason="")
-        return ({"state": "sending"}, "owner_send", moved) if moved else ({"state": status}, "owner_send_stale", record)
+        if moved:
+            send_intent.handoff()
+            return {"state": "sending"}, "owner_send", moved
+        send_intent.abort()
+        return {"state": status}, "owner_send_stale", record
 
     def ask(self, ctx, record, words, sender, event_id) -> None:
         """先问一句 on draft ``record``'s card (T604 #13), after the click's acknowledgement: ``words`` go to the topic that
@@ -389,10 +406,27 @@ class OwnerSend:
 
     def send(self, ctx, draft_id) -> None:
         """The confirmed draft sent as the owner (outside every record lock), its outcome kept, drawn and said."""
+        from covey.core import run_dir
         proxy = self.proxy
         record = records.read(ctx.state_dir, draft_id)
         if record.get("status") != "sending":
             return
+        attempts = int(record.get("attempts") or 1)
+        intent_key = f"{draft_id}:{attempts}"
+        intent_path = run_dir.pending_intent_path(ctx.state_dir, "owner_send", intent_key)
+        existing_intent = run_dir.read_json(intent_path, None)
+        if isinstance(existing_intent, dict) and existing_intent.get("status") == "submitting":
+            send_intent = run_dir.InflightIntent(intent_path, state_dir=ctx.state_dir, kind="owner_send",
+                                                 key=intent_key, record=existing_intent)
+        else:
+            send_intent = run_dir.begin_inflight_intent(
+                ctx.state_dir, kind="owner_send", key=intent_key,
+                detail=f"owner send draft={draft_id[:8]}",
+                meta={"draft_id": draft_id},
+                shutdown=getattr(getattr(proxy, "runtime", None), "shutdown", None),
+            )
+            if send_intent is None:
+                return
         settings = proxy.settings(ctx)
         recipient = record.get("recipient") or {}
         text = record["text"]
@@ -400,34 +434,47 @@ class OwnerSend:
                    "chat_id": recipient.get("chat_id") or "", "name": recipient.get("name") or ""}
         batch = {"id": draft_id, "messages": [{"chat_id": recipient.get("chat_id") or ""}],
                  "send_started_at": record.get("send_started_at") or time.time(), "reply": text}
-        if not proxy.web_lock.acquire(timeout=WEB_WAIT):
-            result = {"ok": False, "submitted": False, "type": "busy",
-                      "error": "发送工具一直被占用（代答在发或在扫码登录）"}
-        else:
-            try:
-                result = proxy.web.web_send(ctx, settings, contact, batch, text)
-            except Exception as exc:  # noqa: BLE001 - it may have run: counted as maybe sent
-                result = {"ok": False, "submitted": True, "type": "error", "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
-            finally:
-                proxy.web_lock.release()
-        found = {}
-        if not result.get("ok") and result.get("submitted") and contact["chat_id"] and settings.get("owner_user_id"):
-            found = proxy.web.read_back(settings, contact, batch, tries=2)
-        if result.get("ok") or found:
-            status, fields = "sent", {"message_id": result.get("message_id") or found.get("id") or "",
-                                      "sent_at_text": time.strftime("%H:%M")}
-        elif not result.get("submitted") or result.get("type") in NOT_SENT:
-            status, fields = "unsent", {"reason": result.get("error") or "发送失败"}
-            if result.get("type") == "auth":
-                proxy.web_login.login_gone(ctx)
-        else:
-            status, fields = "uncertain", {"reason": result.get("error") or "没有结果"}
-        with self.lock(ctx, draft_id):
-            moved = records.move(ctx.state_dir, record, status, **fields)
-            if moved:
-                self.publish(ctx, moved, {"state": status, **({"hide": True} if (record.get("view") or {}).get("hide") else {})})
-        proxy.runtime.log(f"owner send draft={draft_id[:8]} status={status} type={result.get('type')} "
-                          f"message_id={fields.get('message_id') or None}")
+        try:
+            if not proxy.web_lock.acquire(timeout=WEB_WAIT):
+                result = {"ok": False, "submitted": False, "type": "busy",
+                          "error": "发送工具一直被占用（代答在发或在扫码登录）"}
+            else:
+                try:
+                    send_intent.mark_io_started()
+                    result = proxy.web.web_send(ctx, settings, contact, batch, text)
+                except Exception as exc:  # noqa: BLE001 - it may have run: counted as maybe sent
+                    result = {"ok": False, "submitted": True, "type": "error", "error": f"{type(exc).__name__}: {str(exc)[:200]}"}
+                finally:
+                    proxy.web_lock.release()
+            found = {}
+            if not result.get("ok") and result.get("submitted") and contact["chat_id"] and settings.get("owner_user_id"):
+                found = proxy.web.read_back(settings, contact, batch, tries=2)
+            if result.get("ok") or found:
+                status, fields = "sent", {"message_id": result.get("message_id") or found.get("id") or "",
+                                          "sent_at_text": time.strftime("%H:%M")}
+            elif not result.get("submitted") or result.get("type") in NOT_SENT:
+                status, fields = "unsent", {"reason": result.get("error") or "发送失败"}
+                if result.get("type") == "auth":
+                    proxy.web_login.login_gone(ctx)
+            else:
+                status, fields = "uncertain", {"reason": result.get("error") or "没有结果"}
+            with self.lock(ctx, draft_id):
+                moved = records.move(ctx.state_dir, record, status, **fields)
+                if moved:
+                    self.publish(ctx, moved, {"state": status, **({"hide": True} if (record.get("view") or {}).get("hide") else {})})
+            if status == "uncertain":
+                send_intent.mark_uncertain(reason=str(fields.get("reason") or "uncertain"))
+            else:
+                send_intent.commit()
+            proxy.runtime.log(f"owner send draft={draft_id[:8]} status={status} type={result.get('type')} "
+                              f"message_id={fields.get('message_id') or None}")
+        except BaseException as exc:
+            if not send_intent.settled:
+                if send_intent.io_started:
+                    send_intent.mark_uncertain(reason=type(exc).__name__)
+                else:
+                    send_intent.abort()
+            raise
         if moved:
             self.say(ctx, moved)
 

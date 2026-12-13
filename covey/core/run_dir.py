@@ -14,6 +14,7 @@ from __future__ import annotations
 import contextlib
 import errno
 import fcntl
+import hashlib
 import os
 import re
 import secrets
@@ -315,6 +316,280 @@ def restart_blockers(state_dir: Path, live: set) -> list:
 RESTART_GATE = "restart-gate.json"
 RESTART_GATE_TTL = 60.0
 RESTART_GATE_WAIT = 10.0
+
+PENDING_INTENTS = "pending-intents"
+INTENT_MAX_AGE = 180.0
+UNCERTAIN_RETENTION = 7 * 86400.0
+
+
+class UncertainIntentError(RuntimeError):
+    """Raised when an admission/send key already has an uncertain prior attempt (never auto-resent)."""
+
+
+def pending_intents_dir(state_dir: Path) -> Path:
+    return Path(state_dir) / PENDING_INTENTS
+
+
+def pending_intent_path(state_dir: Path, kind: str, key: str) -> Path:
+    digest = hashlib.sha256(f"{kind}\0{key}".encode("utf-8", errors="replace")).hexdigest()[:32]
+    return pending_intents_dir(state_dir) / f"{digest}.json"
+
+
+class InflightIntent:
+    """Handle for one in-flight Bridge admission/send operation recorded under ``<state>/pending-intents/``.
+
+    Written inside ``restart_gate_lock`` before external Feishu/runner I/O begins so Manager's
+    ``restart_refusals`` always sees in-flight work even outside the lock. If the process exits before
+    ``commit()``/``abort()`` (e.g. before a Feishu card acknowledgement returns), the next Bridge
+    reconciles the dead ``submitting`` record to ``status="uncertain"`` (``auto_resend=False``).
+    """
+
+    def __init__(self, path: Path | None, *, state_dir: Path | None, kind: str, key: str,
+                 record: dict | None = None) -> None:
+        self.path = path
+        self.state_dir = Path(state_dir) if state_dir is not None else None
+        self.kind = kind
+        self.key = str(key)
+        self.record = dict(record) if isinstance(record, dict) else {}
+        self.io_started = False
+        self.settled = False
+        self.handed_off = False
+
+    def mark_io_started(self, **meta) -> None:
+        """Record that an external side effect (e.g. Feishu card/message API or runner send) is starting."""
+        self.io_started = True
+        if self.path is None or self.settled:
+            return
+        now = time.time()
+        self.record["io_started"] = True
+        self.record["updated_at"] = now
+        if meta:
+            merged = dict(self.record.get("meta") or {})
+            merged.update(meta)
+            self.record["meta"] = merged
+        try:
+            write_json(self.path, self.record, ensure_ascii=False)
+        except OSError:
+            pass
+
+    def handoff(self) -> "InflightIntent":
+        """Keep this ``submitting`` intent alive on disk across an async hop (e.g. ``after_ack``)."""
+        self.handed_off = True
+        return self
+
+    def commit(self) -> None:
+        """Remove this intent once durable target state is safely persisted on disk."""
+        if self.settled:
+            return
+        self.settled = True
+        if self.path is not None:
+            try:
+                self.path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def abort(self) -> None:
+        """Remove this intent after a clean failure where nothing could have landed (or card/record settled)."""
+        self.commit()
+
+    def mark_uncertain(self, reason: str = "") -> None:
+        """Keep this intent on disk as ``status="uncertain"`` (``auto_resend=False``) — never auto-resent."""
+        if self.settled:
+            return
+        self.settled = True
+        if self.path is None:
+            return
+        now = time.time()
+        self.record.update(
+            status="uncertain",
+            io_started=bool(self.io_started or self.record.get("io_started")),
+            auto_resend=False,
+            uncertain_at=now,
+            updated_at=now,
+            reason=str(reason or "interrupted_before_ack")[:200],
+        )
+        try:
+            write_json(self.path, self.record, ensure_ascii=False)
+        except OSError:
+            pass
+
+
+def begin_inflight_intent(state_dir: Path | None, *, kind: str, key: str, detail: str = "",
+                          meta: dict | None = None, shutdown=None, wait: float | None = None,
+                          allow_uncertain: bool = False) -> InflightIntent | None:
+    """Atomically check ``restart_gate_active`` and record a ``submitting`` intent under ``restart_gate_lock``.
+
+    Returns an ``InflightIntent`` handle after releasing ``restart_gate_lock`` (so Feishu I/O runs outside
+    the lock while remaining visible to Manager's ``restart_refusals``), or ``None`` if a restart gate stayed
+    sealed past ``wait`` / ``shutdown``. Raises ``UncertainIntentError`` if the same ``(kind, key)`` already
+    has an unconfirmed prior attempt (never auto-resent).
+    """
+    if state_dir is None:
+        return InflightIntent(None, state_dir=None, kind=kind, key=key)
+    base = Path(state_dir)
+    timeout = RESTART_GATE_WAIT if wait is None else float(wait)
+    deadline = time.monotonic() + max(0.0, timeout)
+    path = pending_intent_path(base, kind, str(key))
+    while True:
+        lock = _acquire_gate_lock(base)
+        if lock is None:
+            return InflightIntent(None, state_dir=base, kind=kind, key=key)
+        try:
+            if not restart_gate_active(base):
+                existing = read_json(path, None)
+                if isinstance(existing, dict) and not allow_uncertain:
+                    st = existing.get("status")
+                    if st == "uncertain":
+                        raise UncertainIntentError(f"{kind} {key} 上次发送结果不确定，不会自动重发")
+                    if st == "submitting":
+                        proc = existing.get("process")
+                        if not isinstance(proc, dict) or owned_state(proc) is False:
+                            now = time.time()
+                            existing.update(status="uncertain", auto_resend=False, uncertain_at=now,
+                                            updated_at=now, reason="exited_before_ack")
+                            write_json(path, existing, ensure_ascii=False)
+                            raise UncertainIntentError(f"{kind} {key} 上次在确认前退出，结果不确定，不会自动重发")
+                now = time.time()
+                record = {
+                    "schema_version": 1,
+                    "id": path.stem,
+                    "kind": str(kind),
+                    "key": str(key),
+                    "detail": str(detail or f"{kind} {key}")[:160],
+                    "status": "submitting",
+                    "io_started": False,
+                    "auto_resend": False,
+                    "created_at": now,
+                    "updated_at": now,
+                    "process": process_identity(os.getpid()),
+                    **({"meta": dict(meta)} if meta else {}),
+                }
+                write_json(path, record, ensure_ascii=False)
+                return InflightIntent(path, state_dir=base, kind=kind, key=key, record=record)
+        finally:
+            lock.__exit__(None, None, None)
+        if shutdown is not None and shutdown.is_set():
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        pause = min(0.05, remaining)
+        if shutdown is not None:
+            if shutdown.wait(pause):
+                return None
+        else:
+            time.sleep(pause)
+
+
+@contextlib.contextmanager
+def inflight_intent(state_dir: Path | None, *, kind: str, key: str, detail: str = "",
+                    meta: dict | None = None, shutdown=None, wait: float | None = None,
+                    allow_uncertain: bool = False):
+    """Context manager wrapping ``begin_inflight_intent``.
+
+    Yields ``InflightIntent`` (or ``None`` when blocked by an active restart gate). If an exception unwinds
+    after ``mark_io_started()`` without ``commit()``/``abort()``/``handoff()``, marks the intent ``uncertain``
+    instead of deleting it; otherwise cleans up on exit unless handed off.
+    """
+    intent = begin_inflight_intent(
+        state_dir, kind=kind, key=key, detail=detail, meta=meta,
+        shutdown=shutdown, wait=wait, allow_uncertain=allow_uncertain,
+    )
+    try:
+        yield intent
+    except BaseException as exc:
+        if intent is not None and not intent.settled and not intent.handed_off:
+            if intent.io_started:
+                intent.mark_uncertain(reason=type(exc).__name__)
+            else:
+                intent.abort()
+        raise
+    else:
+        if intent is not None and not intent.settled and not intent.handed_off:
+            intent.commit()
+
+
+def pending_intent_refusals(state_dir: Path, *, now: float | None = None) -> list[str]:
+    """In-flight ``submitting`` intents owned by a live (or transiently indeterminate) Bridge process."""
+    folder = pending_intents_dir(Path(state_dir))
+    if not folder.is_dir():
+        return []
+    stamp = time.time() if now is None else float(now)
+    refusals: list[str] = []
+    for path in sorted(folder.glob("*.json")):
+        record = read_json(path, None)
+        if not isinstance(record, dict) or record.get("status") != "submitting":
+            continue
+        proc = record.get("process")
+        alive = owned_state(proc) if isinstance(proc, dict) else False
+        try:
+            updated = float(record.get("updated_at") or record.get("created_at") or 0)
+        except (TypeError, ValueError):
+            updated = 0.0
+        age = max(0.0, stamp - updated) if updated > 0 else INTENT_MAX_AGE + 1.0
+        if alive is True or (alive is None and age <= INTENT_MAX_AGE):
+            kind = str(record.get("kind") or "op")
+            key = str(record.get("key") or path.stem)[:24]
+            refusals.append(f"in-flight {kind} ({key}) is submitting and would be interrupted")
+    return refusals
+
+
+def reconcile_pending_intents(state_dir: Path, *, now: float | None = None) -> list[dict]:
+    """Reconcile orphaned ``submitting`` intents left by an exited Bridge into ``uncertain`` (never auto-resent).
+
+    Also transitions any associated ``owner-send/<draft_id>.json`` left in ``sending`` to ``uncertain`` so
+    an interrupted owner-identity send never stays stuck in ``sending`` or auto-resends.
+    """
+    base = Path(state_dir)
+    folder = pending_intents_dir(base)
+    if not folder.is_dir():
+        return []
+    stamp = time.time() if now is None else float(now)
+    reconciled: list[dict] = []
+    for path in sorted(folder.glob("*.json")):
+        record = read_json(path, None)
+        if not isinstance(record, dict):
+            continue
+        status = record.get("status")
+        if status == "submitting":
+            proc = record.get("process")
+            if isinstance(proc, dict) and owned_state(proc) is not False:
+                continue
+            record.update(
+                status="uncertain",
+                auto_resend=False,
+                uncertain_at=stamp,
+                updated_at=stamp,
+                reason="exited_before_ack",
+            )
+            try:
+                write_json(path, record, ensure_ascii=False)
+            except OSError:
+                continue
+            reconciled.append(dict(record))
+            if record.get("kind") == "owner_send":
+                draft_id = str((record.get("meta") or {}).get("draft_id") or "")
+                if draft_id:
+                    draft_path = base / "owner-send" / f"{draft_id}.json"
+                    draft = read_json(draft_path, None)
+                    if isinstance(draft, dict) and draft.get("status") == "sending":
+                        draft.update(status="uncertain", reason="服务在发送结果确认前退出，未自动重发",
+                                     updated_at=stamp)
+                        try:
+                            write_json(draft_path, draft, ensure_ascii=False)
+                        except OSError:
+                            pass
+        elif status == "uncertain":
+            try:
+                at = float(record.get("uncertain_at") or record.get("updated_at") or 0)
+            except (TypeError, ValueError):
+                at = 0.0
+            if at > 0 and stamp - at > UNCERTAIN_RETENTION:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+    return reconciled
 
 
 def restart_gate_path(state_dir: Path) -> Path:

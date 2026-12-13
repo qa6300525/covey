@@ -1099,5 +1099,551 @@ class DoctorKeychainTests(unittest.TestCase):
             self.assertIn("launchctl kickstart -k", nxt)
 
 
+class InflightWindowRecoveryTests(unittest.TestCase):
+    """Per-window regression tests closing the card-send / pre-commit restart interleave across all Bridge entry classes.
+
+    Every test here fails on old candidate 99a8744b and passes after the unified pending-intents mechanism:
+      1) While external card/send acknowledgement is pending, Manager's restart_refusals sees busy and defers stop.
+      2) When old Bridge exits before acknowledgement returns, reconcile_pending_intents marks the intent uncertain
+         (auto_resend=False) and a replay never auto-resends.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.state = self.root / "state"
+        self.state.mkdir(parents=True, exist_ok=True)
+        self.svc_root = self.root / "svc"
+        self.manager = Manager(self.svc_root)
+
+    def tearDown(self):
+        try:
+            for path in (self.svc_root / "status").glob("*.json"):
+                row = manager.read_json(path, {}) or {}
+                proc = row.get("process")
+                if isinstance(proc, dict):
+                    manager.terminate_owned(proc, timeout=2)
+            for proc in list(self.manager.children.values()):
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=2)
+        finally:
+            self._tmp.cleanup()
+
+    def _stale_reconcile(self):
+        manifest = register(self.svc_root, self.state, [sys.executable, "-c", "import time; time.sleep(30)"],
+                            workdir=self.root)
+        self.manager.reconcile(manifest)
+        status_path = self.svc_root / "status" / (service_key(self.state) + ".json")
+        first = json.loads(status_path.read_text())["process"]
+        mgr_kc = {"ok": True, "has_graphic_access": True, "session_id": 200, "reason": "ok"}
+        stale = {"process": first, "status": "ready",
+                 "keychain": {"ok": False, "has_graphic_access": True, "session_id": 100, "reason": "locked"}}
+        return manifest, status_path, first, mgr_kc, stale
+
+    def test_submission_and_retry_window_blocks_manager_while_card_ack_pending_and_reconciles_exit_as_uncertain(self):
+        """Window 1 (Submission & Retry): reproduces T159 card-restart-interleave.log verbatim."""
+        from covey.app.submission import Submission
+        from covey.app.task_controls import TaskControls
+
+        manifest, status_path, first, mgr_kc, stale = self._stale_reconcile()
+        in_card = threading.Event()
+        release_card = threading.Event()
+        seen_refusals = []
+        stop_called = []
+
+        def slow_card(*a, **k):
+            in_card.set()
+            release_card.wait(5)
+            return SimpleNamespace(card_id="c_live_1", message_id="om_card_1")
+
+        runtime = SimpleNamespace(
+            shutdown=threading.Event(),
+            log=lambda *_: None,
+            unregister_reply_job=mock.MagicMock(),
+            enqueue_reply_job=mock.MagicMock(),
+        )
+        cards = SimpleNamespace(streaming=True, create_streaming_reply=mock.MagicMock(side_effect=slow_card),
+                                card_facts=mock.MagicMock())
+        controls = SimpleNamespace(prepare_waiting_answer=mock.MagicMock(return_value=None), not_queued=mock.MagicMock())
+        harness = SimpleNamespace(name="codex", voice=mock.MagicMock())
+        sub = Submission(harness, runtime=runtime, messenger=mock.MagicMock(), cards=cards,
+                         models=mock.MagicMock(), controls=controls, record_job_state=mock.MagicMock(),
+                         topics=mock.MagicMock())
+        job = SimpleNamespace(
+            job_id=71, message_id="om_interleave_71", chat_id="oc_chat", topic_id="t_71",
+            progress=None, card_deferred=False, card_after=0, top_message="",
+            source=None, start_held_until=0, workspace_name="", workdir="",
+            model="gpt-5.4", effort="high", harness_capabilities=SimpleNamespace(steering=False),
+            user_text="hi", steer_target_job_id=0,
+        )
+        ctx = SimpleNamespace(state_dir=self.state, profile="covey", topic_id="t_71")
+        plan = {"ahead": 0, "jobs_ahead": [], "capacity_full": False, "steer": False, "follow_up": False}
+
+        err = []
+
+        def run_sub():
+            try:
+                with mock.patch("covey.app.submission.prestart_runner"), \
+                     mock.patch("covey.app.submission.placement.quiet", return_value=False):
+                    sub.publish_submission(ctx, job, plan)
+            except BaseException as exc:  # noqa: BLE001
+                err.append(exc)
+
+        t = threading.Thread(target=run_sub)
+        t.start()
+        self.assertTrue(in_card.wait(5), "submission did not enter create_streaming_reply")
+        try:
+            # While Feishu card ack is pending, Manager idle check MUST see busy and NEVER stop Bridge.
+            seen_refusals.extend(manager.restart_refusals(self.state))
+            with mock.patch("covey.service.manager.query", return_value=stale), \
+                 mock.patch("covey.service.manager.keychain.session_info", return_value=mgr_kc), \
+                 mock.patch("covey.service.manager.terminate_owned",
+                            side_effect=lambda *a, **k: stop_called.append(True)):
+                self.manager.reconcile(manifest)
+        finally:
+            release_card.set()
+            t.join(5)
+
+        self.assertEqual(err, [])
+        self.assertTrue(any("submission" in r for r in seen_refusals), f"expected refusal, got {seen_refusals}")
+        self.assertEqual(stop_called, [], "Manager stopped Bridge while card ack was pending!")
+        st = json.loads(status_path.read_text())
+        self.assertEqual(st["process"], first)
+        self.assertEqual(st["keychain_recovery"]["state"], "deferred")
+        # After commit, pending intent is cleaned up.
+        self.assertEqual(manager.restart_refusals(self.state), [])
+
+        # Simulate old Bridge exiting before Feishu card ack returns (SystemExit mid-card-send).
+        send_count = [0]
+
+        def crash_mid_card(*a, **k):
+            send_count[0] += 1
+            raise SystemExit(143)
+
+        cards2 = SimpleNamespace(streaming=True, create_streaming_reply=mock.MagicMock(side_effect=crash_mid_card),
+                                 card_facts=mock.MagicMock())
+        sub2 = Submission(harness, runtime=runtime, messenger=mock.MagicMock(), cards=cards2,
+                          models=mock.MagicMock(), controls=controls, record_job_state=mock.MagicMock(),
+                          topics=mock.MagicMock())
+        job2 = SimpleNamespace(**{**vars(job), "job_id": 72, "message_id": "om_exit_before_ack_72", "progress": None})
+        with mock.patch("covey.app.submission.prestart_runner"), \
+             mock.patch("covey.app.submission.placement.quiet", return_value=False):
+            with self.assertRaises(SystemExit):
+                sub2.publish_submission(ctx, job2, plan)
+        intent_path = run_dir.pending_intent_path(self.state, "submission", "om_exit_before_ack_72")
+        saved_intent = json.loads(intent_path.read_text())
+        self.assertEqual(saved_intent["status"], "uncertain")
+        self.assertFalse(saved_intent["auto_resend"])
+        # Replay of the same message_id MUST refuse without auto-resending a second card.
+        with mock.patch("covey.app.submission.prestart_runner"), \
+             mock.patch("covey.app.submission.placement.quiet", return_value=False):
+            with self.assertRaises(run_dir.UncertainIntentError):
+                sub2.publish_submission(ctx, job2, plan)
+        self.assertEqual(send_count[0], 1)
+
+        # Also verify TaskControls.requeue holds a visible retry intent while card ack is pending.
+        requeue_refusals = []
+        tc_cards = SimpleNamespace(
+            streaming=True,
+            render_stream_status=lambda *a, **k: "重试已入队",
+            create_streaming_reply=mock.MagicMock(side_effect=lambda *a, **k: (
+                requeue_refusals.extend(manager.restart_refusals(self.state)),
+                SimpleNamespace(card_id="c_retry_1"),
+            )[1]),
+            replace_record_card=mock.MagicMock(),
+        )
+        tc_runtime = SimpleNamespace(
+            shutdown=threading.Event(),
+            refuse_new_job=lambda: None,
+            jobs=SimpleNamespace(next_id=lambda: 73, register=lambda *_: None),
+            enqueue_reply_job=mock.MagicMock(),
+            unregister_reply_job=mock.MagicMock(),
+            log=lambda *_: None,
+        )
+        tc_harness = SimpleNamespace(name="codex", voice=mock.MagicMock(),
+                                     spec=SimpleNamespace(native_default_model="gpt-5.4"))
+        tc_models = SimpleNamespace(effort_preset=lambda ctx, m, e: (m or "gpt-5.4", e or "high"))
+        tc = TaskControls(tc_harness, runtime=tc_runtime, messenger=mock.MagicMock(), cards=tc_cards,
+                          questions=mock.MagicMock(), artifacts=mock.MagicMock(), models=tc_models,
+                          steering=mock.MagicMock(), record_job_state=mock.MagicMock())
+        hist = self.root / "topic" / "history.jsonl"
+        hist.parent.mkdir(parents=True, exist_ok=True)
+        tc_ctx = SimpleNamespace(
+            state_dir=self.state, profile="covey", topic_id="t_73", timeout=60,
+            reply_to_message_id="om_root", workspace_name="ws", workdir=self.root,
+            history_path=hist, session_path=hist.parent / "s.json", sessions_dir=hist.parent,
+            options={"binding_revision": 1}, model="gpt-5.4", effort="high",
+        )
+        old_rec = {"key": "om_old_73", "job_id": 70, "status": "failed", "user_text": "retry me",
+                   "model": "gpt-5.4", "effort": "high", "model_settings_snapshot": True,
+                   "card_message_id": "om_c70", "chat_id": "oc_chat"}
+        with mock.patch("covey.app.task_controls.placement.quiet", return_value=False), \
+             mock.patch("covey.app.task_controls.remember_topic_message"), \
+             mock.patch("covey.app.task_controls.upsert_job_record"), \
+             mock.patch("covey.app.task_controls.recovery_card", return_value={}):
+            tc.requeue(tc_ctx, "oc_chat", "om_retry_73", old_rec)
+        self.assertTrue(any("retry" in r for r in requeue_refusals), f"expected retry refusal, got {requeue_refusals}")
+        self.assertEqual(manager.restart_refusals(self.state), [])
+
+    def test_steer_and_held_note_window_blocks_manager_and_reconciles_exit_before_ack(self):
+        """Window 2 (Steering & Held Notes): in-flight steer/hold_note visible to restart_refusals; exit -> uncertain."""
+        from covey.app.held_notes import HeldNotes
+        from covey.app.steering import SteerUncertain, Steering
+
+        steer_refusals = []
+        calls = [0]
+
+        def slow_steer(text, mid):
+            calls[0] += 1
+            steer_refusals.extend(manager.restart_refusals(self.state))
+            return "sent"
+
+        runtime = SimpleNamespace(shutdown=threading.Event(), log=lambda *_: None)
+        harness = SimpleNamespace(name="codex", voice=mock.MagicMock())
+        st = Steering(harness, runtime=runtime, messenger=mock.MagicMock(), cards=mock.MagicMock(),
+                      record_job_state=mock.MagicMock(), enqueue_chat_job=mock.MagicMock())
+        hist = self.root / "steer_topic" / "history.jsonl"
+        hist.parent.mkdir(parents=True, exist_ok=True)
+        ctx = SimpleNamespace(state_dir=self.state, profile="covey", topic_id="t_steer", history_path=hist)
+        job = SimpleNamespace(
+            job_id=81, message_id="om_job_81", topic_id="t_steer", chat_id="oc_chat",
+            cancel_event=threading.Event(), answer_finalized=False, progress=None,
+            backend_control=SimpleNamespace(supports_steer=True, remote=True, steer=slow_steer),
+        )
+        with mock.patch.object(st, "steer_stage", return_value="running"), \
+             mock.patch.object(st, "merge_before_start", return_value=None), \
+             mock.patch.object(st, "reports_reads", return_value=False), \
+             mock.patch.object(st, "stops_commands", return_value=False):
+            st._deliver_steer(ctx, job, "extra detail", "om_steer_1")
+        self.assertTrue(any("steer" in r for r in steer_refusals), f"expected steer refusal, got {steer_refusals}")
+        self.assertEqual(manager.restart_refusals(self.state), [])
+
+        # Simulate old Bridge exiting before steer ack (SystemExit inside control.steer).
+        crash_calls = [0]
+
+        def crash_steer(text, mid):
+            crash_calls[0] += 1
+            raise SystemExit(143)
+
+        job2 = SimpleNamespace(**{**vars(job), "backend_control": SimpleNamespace(
+            supports_steer=True, remote=True, steer=crash_steer)})
+        with mock.patch.object(st, "steer_stage", return_value="running"), \
+             mock.patch.object(st, "merge_before_start", return_value=None), \
+             mock.patch.object(st, "reports_reads", return_value=False), \
+             mock.patch.object(st, "stops_commands", return_value=False):
+            with self.assertRaises(SystemExit):
+                st._deliver_steer(ctx, job2, "extra detail", "om_steer_exit")
+        intent_path = run_dir.pending_intent_path(self.state, "steer", "t_steer:om_steer_exit")
+        self.assertEqual(json.loads(intent_path.read_text())["status"], "uncertain")
+        # Replay refuses without calling control.steer again.
+        with mock.patch.object(st, "steer_stage", return_value="running"), \
+             mock.patch.object(st, "merge_before_start", return_value=None):
+            with self.assertRaises(SteerUncertain):
+                st._deliver_steer(ctx, job2, "extra detail", "om_steer_exit")
+        self.assertEqual(crash_calls[0], 1)
+
+        # Also verify HeldNotes.hold_note blocks restart while publish_card ack is pending.
+        note_refusals = []
+        messenger = SimpleNamespace(
+            publish_card=mock.MagicMock(side_effect=lambda *a, **k: (
+                note_refusals.extend(manager.restart_refusals(self.state)), True)[1]),
+            reply=mock.MagicMock(),
+        )
+        notes = HeldNotes(harness, messenger=messenger, cards=mock.MagicMock(), questions=mock.MagicMock())
+        notes.hold_note(ctx, "oc_chat", "wait note", "om_note_1", [{"token": "q1", "questions": []}])
+        self.assertTrue(any("held_note" in r for r in note_refusals), f"expected held_note refusal, got {note_refusals}")
+        self.assertEqual(manager.restart_refusals(self.state), [])
+
+    def test_answer_and_question_card_window_blocks_manager_across_after_ack_and_reconciles_exit(self):
+        """Window 3 (Answers): intent stays visible across async after_ack continuation; exit before ack -> uncertain."""
+        import dataclasses
+        from covey.app.card_lanes import collecting
+        from covey.app.questions import Questions
+
+        @dataclasses.dataclass
+        class _Ctx:
+            state_dir: Path
+            profile: str
+            topic_id: str
+            history_path: Path
+            model: str = "gpt-5.4"
+            effort: str = "high"
+            work_mode: str = ""
+
+        qdir = self.state / "questions"
+        qdir.mkdir(parents=True, exist_ok=True)
+        token = "1" * 16
+        qpath = qdir / f"{token}.json"
+        qrec = {
+            "schema_version": 1, "token": token, "topic_id": "t_ans", "chat_id": "oc_chat",
+            "job_id": 91, "status": "pending", "blocking": False, "request_id": "req_91",
+            "questions": [{"id": "q1", "question": "pick?", "options": [{"label": "A"}]}],
+        }
+        qpath.write_text(json.dumps(qrec))
+
+        hist = self.root / "ans_topic" / "history.jsonl"
+        hist.parent.mkdir(parents=True, exist_ok=True)
+        ctx = _Ctx(state_dir=self.state, profile="covey", topic_id="t_ans", history_path=hist)
+        runtime = SimpleNamespace(
+            in_runner=False, shutdown=threading.Event(), log=lambda *_: None,
+            jobs=SimpleNamespace(by_id={}, live_job=lambda *a: None, find=lambda *a: None),
+        )
+        harness = SimpleNamespace(
+            name="codex", voice=mock.MagicMock(), backend=None,
+            spec=SimpleNamespace(native_default_model="gpt-5.4"),
+            topic_record=lambda *a: {"key": "om_91", "job_id": 91, "model": "gpt-5.4", "effort": "high",
+                                     "model_settings_snapshot": True},
+        )
+        enqueue = mock.MagicMock(return_value=SimpleNamespace(job_id=92))
+        q = Questions(harness, runtime=runtime, messenger=mock.MagicMock(), cards=mock.MagicMock(),
+                      enqueue_chat_job=enqueue)
+        q.enqueue_continuation = enqueue
+        q.notes = SimpleNamespace(claim_held=lambda *a, **k: [], settle_notes=lambda *a, **k: None,
+                                  answer_unconfirmed=lambda *a, **k: None)
+        q.paint_question_state = mock.MagicMock()
+        q.reconcile_checkpoint_questions = mock.MagicMock()
+
+        with mock.patch("covey.app.questions.project_context.remember_answer"), \
+             mock.patch("covey.app.questions.backend_capabilities",
+                        return_value=SimpleNamespace(system_instructions=False)):
+            with collecting() as follow_ups:
+                q.submit_answer(ctx, "oc_chat", token, {"option_0": "0"}, "evt_ans_1")
+                # submit_answer returned and deferred _queue_continuation to after_ack:
+                # Manager MUST STILL see the in-flight answer intent!
+                refusals_between_ack_and_continuation = manager.restart_refusals(self.state)
+            self.assertTrue(any("answer" in r for r in refusals_between_ack_and_continuation),
+                            f"expected answer refusal across after_ack, got {refusals_between_ack_and_continuation}")
+            for item in follow_ups:
+                (item[0] if isinstance(item, tuple) else item)()
+        self.assertEqual(manager.restart_refusals(self.state), [])
+        enqueue.assert_called_once()
+
+        # Simulate old Bridge exiting while answer continuation was still pending on disk (dead PID).
+        token2 = "2" * 16
+        qpath2 = qdir / f"{token2}.json"
+        qpath2.write_text(json.dumps({**qrec, "token": token2}))
+        dead_intent_path = run_dir.pending_intent_path(self.state, "answer", token2)
+        run_dir.write_json(dead_intent_path, {
+            "schema_version": 1, "id": dead_intent_path.stem, "kind": "answer", "key": token2,
+            "status": "submitting", "io_started": True, "auto_resend": False,
+            "created_at": time.time(), "updated_at": time.time(),
+            "process": {"pid": 99999999, "started_at": "dead"},
+        }, ensure_ascii=False)
+        reconciled = run_dir.reconcile_pending_intents(self.state)
+        self.assertEqual(len(reconciled), 1)
+        self.assertEqual(json.loads(dead_intent_path.read_text())["status"], "uncertain")
+        # Automatic replay of the same answer token MUST fail closed without re-enqueueing.
+        with self.assertRaises(ValueError):
+            q.submit_answer(ctx, "oc_chat", token2, {"option_0": "0"}, "evt_ans_2")
+
+    def test_launch_card_and_direct_submit_window_blocks_manager_and_reconciles_exit_before_ack(self):
+        """Window 4 (Launch Card): publish_launch_cards blocks Manager while send ack pending; exit -> uncertain."""
+        from covey.app import launch as launch_mod
+
+        launch_refusals = []
+        token = "launch_tok_1"
+        card = {"token": token}
+        form_path = self.state / "launch-forms" / f"{token}.json"
+        form_path.parent.mkdir(parents=True, exist_ok=True)
+        form_path.write_text(json.dumps({"token": token, "status": "publishing", "topic_id": "t_l1", "chat_id": "oc_chat"}))
+
+        def send_card(*a, **k):
+            launch_refusals.extend(manager.restart_refusals(self.state))
+            return ("c_launch_1", "om_launch_1")
+
+        topics = SimpleNamespace(
+            runtime=SimpleNamespace(shutdown=threading.Event()),
+            messenger=SimpleNamespace(create_and_send_card=mock.MagicMock(side_effect=send_card),
+                                      reply=mock.MagicMock(), log=lambda *_: None),
+        )
+        ctx = SimpleNamespace(state_dir=self.state, profile="covey", topic_id="t_l1", reply_to_message_id="om_r")
+        voice = SimpleNamespace(key=lambda *a: "k_launch")
+        with mock.patch("covey.app.launch.build_launch_card", return_value=card), \
+             mock.patch("covey.app.launch.card_token", return_value=token), \
+             mock.patch("covey.app.launch.publish_form",
+                        side_effect=lambda p, rec, send_fn, **kw: send_fn()):
+            launch_mod.publish_launch_cards(topics, voice, ctx, "oc_chat", "om_m1")
+        self.assertTrue(any("launch_card" in r for r in launch_refusals),
+                        f"expected launch_card refusal, got {launch_refusals}")
+        self.assertEqual(manager.restart_refusals(self.state), [])
+
+        # Simulate old Bridge exiting before launch card ack returns -> uncertain, replay blocked.
+        token2 = "launch_tok_exit"
+        form_path2 = self.state / "launch-forms" / f"{token2}.json"
+        form_path2.write_text(json.dumps({"token": token2, "status": "publishing", "topic_id": "t_l2", "chat_id": "oc_chat"}))
+        send_count = [0]
+
+        def crash_launch(*a, **k):
+            send_count[0] += 1
+            raise SystemExit(143)
+
+        topics2 = SimpleNamespace(
+            runtime=SimpleNamespace(shutdown=threading.Event()),
+            messenger=SimpleNamespace(create_and_send_card=mock.MagicMock(side_effect=crash_launch),
+                                      reply=mock.MagicMock(), log=lambda *_: None),
+        )
+        with mock.patch("covey.app.launch.build_launch_card", return_value={"token": token2}), \
+             mock.patch("covey.app.launch.card_token", return_value=token2), \
+             mock.patch("covey.app.launch.publish_form", side_effect=lambda p, rec, send_fn, **kw: send_fn()):
+            with self.assertRaises(SystemExit):
+                launch_mod.publish_launch_cards(topics2, voice, ctx, "oc_chat", "om_m2")
+        self.assertEqual(json.loads(run_dir.pending_intent_path(self.state, "launch_card", token2).read_text())["status"],
+                         "uncertain")
+        with mock.patch("covey.app.launch.build_launch_card", return_value={"token": token2}), \
+             mock.patch("covey.app.launch.card_token", return_value=token2), \
+             mock.patch("covey.app.launch.publish_form", side_effect=lambda p, rec, send_fn, **kw: send_fn()):
+            with self.assertRaises(run_dir.UncertainIntentError):
+                launch_mod.publish_launch_cards(topics2, voice, ctx, "oc_chat", "om_m2")
+        self.assertEqual(send_count[0], 1)
+
+    def test_proxy_submit_and_owner_send_window_blocks_manager_and_reconciles_exit_before_ack(self):
+        """Window 5 (Proxy & Owner Send): mirror card & owner-send block Manager; exit before ack -> uncertain."""
+        from covey.app.owner_send import OwnerSend, SEND, TEXT_FIELD
+        from covey.app.proxy import Proxy
+        from covey.core import owner_send as os_records
+
+        # 5A: Proxy.submit mirror card send
+        proxy_refusals = []
+        proxy_calls = [0]
+
+        def mirror_send(*a, **k):
+            proxy_calls[0] += 1
+            proxy_refusals.extend(manager.restart_refusals(self.state))
+            raise SystemExit(143)
+
+        proxy = Proxy.__new__(Proxy)
+        proxy.runtime = SimpleNamespace(shutdown=threading.Event(), log=lambda *_: None, owner_open_id="ou_owner")
+        proxy.messenger = SimpleNamespace(create_and_send_card=mock.MagicMock(side_effect=mirror_send))
+        proxy.voice = SimpleNamespace(key=lambda *a: "k_proxy")
+        proxy.web = SimpleNamespace(owner_replied=lambda *a: False)
+        proxy.recent_chat = lambda *a: []
+        proxy.owner_quiet_until = lambda *a: 0
+        proxy.contact_topics = SimpleNamespace(ensure_topic=lambda ctx, s, c: c)
+
+        ctx = SimpleNamespace(state_dir=self.state, profile="covey")
+        settings = {"group_chat_id": "oc_group"}
+        contact = {"key": "p2p:ou_alice", "name": "Alice", "kind": "p2p", "root_id": "om_root_a", "topic_id": "t_a"}
+        batch = {"id": "batch_exit_1", "messages": [{"sender_name": "Alice", "content": "hello", "time": "21:55"}]}
+        with self.assertRaises(SystemExit):
+            proxy.submit(ctx, settings, contact, batch)
+        self.assertTrue(any("proxy_submit" in r for r in proxy_refusals),
+                        f"expected proxy_submit refusal, got {proxy_refusals}")
+        self.assertEqual(json.loads(run_dir.pending_intent_path(self.state, "proxy_submit", "batch_exit_1").read_text())["status"],
+                         "uncertain")
+        # Next poll MUST skip without re-calling create_and_send_card.
+        proxy.submit(ctx, settings, contact, batch)
+        self.assertEqual(proxy_calls[0], 1)
+
+        # 5B: OwnerSend decide -> send async window + exit before web_send ack
+        draft_id = "a" * 32
+        draft = {
+            "id": draft_id, "status": "drafted", "text": "hello Alice", "attempts": 0,
+            "recipient": {"open_id": "ou_alice", "chat_id": "oc_alice", "name": "Alice"},
+            "card_id": "c_os_1", "message_id": "om_os_1", "chat_id": "oc_chat", "topic_id": "t_os",
+        }
+        os_records.write(self.state, draft)
+        os_proxy = SimpleNamespace(
+            runtime=SimpleNamespace(shutdown=threading.Event(), log=lambda *_: None),
+            settings=lambda *a: {"owner_user_id": "ou_owner"},
+            web_lock=threading.Lock(),
+            web=SimpleNamespace(web_send=mock.MagicMock(side_effect=SystemExit(143))),
+            web_login=SimpleNamespace(login_gone=mock.MagicMock()),
+        )
+        osend = OwnerSend(os_proxy)
+        osend.publish = mock.MagicMock()
+        event = {"operator_id": "ou_owner", "message_id": "om_os_1", "form_value": {TEXT_FIELD: "hello Alice"}}
+        value = {"kind": SEND, "draft": draft_id, "text": os_records.digest("hello Alice")}
+        view, outcome, moved = osend.decide(ctx, draft, value, event, {"state": "drafted"})
+        self.assertEqual(outcome, "owner_send")
+        # Between decide() and after_ack(send()), Manager MUST see owner_send as busy!
+        between_refusals = manager.restart_refusals(self.state)
+        self.assertTrue(any("owner_send" in r for r in between_refusals),
+                        f"expected owner_send refusal before send(), got {between_refusals}")
+        # Simulate old Bridge dying mid-web_send (dead PID on disk, no cleanup).
+        intent_path = run_dir.pending_intent_path(self.state, "owner_send", f"{draft_id}:1")
+        raw_intent = json.loads(intent_path.read_text())
+        raw_intent["process"] = {"pid": 99999999, "started_at": "dead"}
+        run_dir.write_json(intent_path, raw_intent, ensure_ascii=False)
+        reconciled = run_dir.reconcile_pending_intents(self.state)
+        self.assertEqual(len(reconciled), 1)
+        self.assertEqual(json.loads(intent_path.read_text())["status"], "uncertain")
+        # Both pending-intents AND owner-send draft MUST transition from sending -> uncertain!
+        self.assertEqual(os_records.read(self.state, draft_id)["status"], "uncertain")
+
+    def test_inbound_dedup_and_topic_entry_window_blocks_manager_and_preserves_spooled_event(self):
+        """Window 6 (Inbound Dedup & Butler topic_send): gate preserves spooled msg; topic_send blocks restart."""
+        from covey.app import butler_topics
+        from covey.app.card_routing import CardRouting, INBOUND_DIR
+        from covey.feishu import event_spool
+
+        # 6A: Inbound message under active restart gate MUST NOT claim inbound-messages and MUST hold spool.
+        class DummyRouter(CardRouting):
+            def __init__(self, rt):
+                self.runtime = rt
+                self.pairing_file = None
+                self.menu = SimpleNamespace(owner_said=lambda *_: None)
+                self.group_boards = SimpleNamespace(owner_active=lambda *_: None)
+                self.topics = SimpleNamespace(resolve=lambda *a, **k: None)
+
+            def route_message(self, *a, **k):
+                return None
+
+        rt = SimpleNamespace(
+            owner_open_id="ou_owner",
+            shutdown=threading.Event(),
+            log=lambda *_: None,
+            access=SimpleNamespace(admit=lambda ev: SimpleNamespace(owner=True, group=False)),
+        )
+        router = DummyRouter(rt)
+        ctx = SimpleNamespace(state_dir=self.state, profile="covey")
+        settled = []
+        with mock.patch.object(run_dir, "RESTART_GATE_WAIT", 0.05), \
+             run_dir.restart_gate(self.state, reason="keychain:session_mismatch"):
+            with event_spool.settling(lambda: settled.append(True)):
+                router._handle_event({"message_id": "om_inbound_1", "chat_id": "oc_chat", "chat_type": "p2p"}, ctx)
+        self.assertEqual(settled, [], "spooled event was settled/dropped during active restart gate!")
+        self.assertFalse((self.state / INBOUND_DIR).exists() and any((self.state / INBOUND_DIR).iterdir()),
+                         "inbound-messages claimed message while restart gate was active!")
+
+        # 6B: butler_topics.topic_send holds visible intent during hand_line and reconciles exit -> uncertain.
+        send_refusals = []
+        hand_calls = [0]
+
+        def crash_hand_line(*a, **k):
+            hand_calls[0] += 1
+            send_refusals.extend(manager.restart_refusals(self.state))
+            raise SystemExit(143)
+
+        topic_ctx = SimpleNamespace(state_dir=self.state, topic_id="t_bt_1", profile="covey",
+                                    history_path=self.root / "bt" / "history.jsonl")
+        app = SimpleNamespace(runtime=SimpleNamespace(shutdown=threading.Event(), jobs=SimpleNamespace(settling=lambda *_: False)))
+        env = SimpleNamespace(state_dir=self.state, chat=lambda: "oc_chat",
+                              runtime=SimpleNamespace(shutdown=threading.Event()))
+        req = SimpleNamespace(id="req_bt_exit_1", job_key="jk_1",
+                              args={"topic": "T1", "text": "do work", "note": ""})
+        with mock.patch("covey.app.butler_topics.lead_of", return_value=None), \
+             mock.patch("covey.app.butler_topics.butler_handoff.asked", return_value=None), \
+             mock.patch("covey.app.butler_topics.butler_handoff.message_error", return_value=""), \
+             mock.patch("covey.app.butler_topics.find_topic", return_value=(app, topic_ctx, {})), \
+             mock.patch("covey.app.butler_topics.topic_label", return_value="T1"), \
+             mock.patch("covey.app.butler_topics.projects.enabled", return_value=False), \
+             mock.patch("covey.app.butler_topics.set_criteria", return_value=None), \
+             mock.patch("covey.app.butler_topics.topic_title", return_value="Title"), \
+             mock.patch("covey.app.butler_topics.handed", return_value=("", [])), \
+             mock.patch("covey.app.butler_topics.live_turn", return_value=None), \
+             mock.patch("covey.app.butler_topics.workspace_locked", return_value=True), \
+             mock.patch("covey.app.butler_topics.hand_line", side_effect=crash_hand_line):
+            with self.assertRaises(SystemExit):
+                butler_topics.topic_send(env, req)
+            self.assertTrue(any("topic_send" in r for r in send_refusals),
+                            f"expected topic_send refusal, got {send_refusals}")
+            # Replay of same request id MUST return uncertain=True without calling hand_line again.
+            ans = butler_topics.topic_send(env, req)
+            self.assertFalse(ans["ok"])
+            self.assertTrue(ans.get("uncertain") or (ans.get("data") or {}).get("uncertain"))
+            self.assertEqual(hand_calls[0], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

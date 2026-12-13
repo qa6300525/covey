@@ -88,30 +88,40 @@ class HeldNotes:
     def hold_note(self, ctx, chat, text, mid, pending, attachments="", *, top=""):
         """Keep ``text`` (message ``mid``) for the next submitted answer and show its card in the topic. ``top``: ``mid``
         was typed outside the topic's thread (app/butler_reactions.py top_message): 排队中 on it while it is held."""
+        from covey.core import run_dir
         token = hashlib.sha256(f"{ctx.topic_id}-{mid}".encode()).hexdigest()[:32]
         path = self.note_path(ctx, token)
-        with resource_lock("question", path):
-            if path.exists():
-                return  # A redelivered event.
-            record = {"schema_version": 1, "token": token, "topic_id": ctx.topic_id, "chat_id": chat, "text": text,
-                      "message_id": mid, "status": "held", "created_at": time.time(),
-                      "question_tokens": [q["token"] for q in pending], "waiting": waiting_for(pending),
-                      **({"attachments": attachments} if attachments else {}),
-                      **({"top": True} if top and top == mid else {})}
-            write_private_text(path, json.dumps(record, ensure_ascii=False))
-        if self.top_of(record):
-            butler_reactions.top_waits(self.messenger, ctx.profile, mid, self._log)
-
-        def remember(card_message):
+        with run_dir.inflight_intent(
+            ctx.state_dir, kind="held_note", key=token, detail=f"hold note {token[:12]}",
+            shutdown=getattr(getattr(self, "runtime", None), "shutdown", None),
+        ) as intent:
+            if intent is None:
+                raise RuntimeError("服务正在自动重启恢复，请几秒后重试")
             with resource_lock("question", path):
-                current = json.loads(path.read_text())
-                current["card_message_id"] = card_message
-                write_private_text(path, json.dumps(current, ensure_ascii=False))
-        if not self.messenger.publish_card(ctx, chat, mid, note_card(record), on_sent=remember, voice=self.voice,
-                                           about=CardAbout("暂存卡", quiet=True)):  # The line below says it.
-            self.messenger.reply(ctx, chat, f"这条消息还没发给模型：{waiting_text(record)}还没答，提交回答时会一起带上。"
-                                 + ANSWER_REQUIRED,
-                                 self.voice.key("note-held", mid), voice=self.voice)
+                if path.exists():
+                    intent.commit()
+                    return  # A redelivered event.
+                record = {"schema_version": 1, "token": token, "topic_id": ctx.topic_id, "chat_id": chat, "text": text,
+                          "message_id": mid, "status": "held", "created_at": time.time(),
+                          "question_tokens": [q["token"] for q in pending], "waiting": waiting_for(pending),
+                          **({"attachments": attachments} if attachments else {}),
+                          **({"top": True} if top and top == mid else {})}
+                write_private_text(path, json.dumps(record, ensure_ascii=False))
+            if self.top_of(record):
+                butler_reactions.top_waits(self.messenger, ctx.profile, mid, self._log)
+
+            def remember(card_message):
+                with resource_lock("question", path):
+                    current = json.loads(path.read_text())
+                    current["card_message_id"] = card_message
+                    write_private_text(path, json.dumps(current, ensure_ascii=False))
+            intent.mark_io_started()
+            if not self.messenger.publish_card(ctx, chat, mid, note_card(record), on_sent=remember, voice=self.voice,
+                                               about=CardAbout("暂存卡", quiet=True)):  # The line below says it.
+                self.messenger.reply(ctx, chat, f"这条消息还没发给模型：{waiting_text(record)}还没答，提交回答时会一起带上。"
+                                     + ANSWER_REQUIRED,
+                                     self.voice.key("note-held", mid), voice=self.voice)
+            intent.commit()
 
     def change_note(self, ctx, token, expected=None, **changes):
         """Apply ``changes`` under the note's lock; with ``expected``, only while its status is one of

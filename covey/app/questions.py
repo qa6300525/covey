@@ -278,14 +278,33 @@ class Questions:
                 if removed:
                     raise ValueError(retired_provider_notice(removed))
             answers, response = submitted_answer(record, fields)
+            from covey.core import run_dir
+            try:
+                intent = run_dir.begin_inflight_intent(
+                    ctx.state_dir, kind="answer", key=token, detail=f"answer {token[:12]}",
+                    meta={"job_id": record.get("job_id"), "topic_id": ctx.topic_id},
+                    shutdown=getattr(self.runtime, "shutdown", None),
+                    allow_uncertain=bool(record.get("reconcile_saved")),
+                )
+            except run_dir.UncertainIntentError:
+                raise ValueError("上次回答已保存，但送达状态未确认；请先核查任务，不会重复发送") from None
+            if intent is None:
+                raise ValueError("服务正在自动重启恢复，请几秒后再提交回答")
             # Persist intent first. Never retry an ambiguous write as another task.
             record = transition_question(path, {"pending"}, status="submitting", answers=answers, answer_event=event_id,
                                          **response)
         project_context.remember_answer(ctx.state_dir, ctx.topic_id, record, self.runtime.log)  # A project's topic: a decision noted.
         try:
-            return self._deliver_answer(ctx, chat, token, record, answers, event_id, path, **({"top": top} if top else {}))
-        except Exception:
-            self._answer_unconfirmed(ctx, path)
+            return self._deliver_answer(ctx, chat, token, record, answers, event_id, path,
+                                        intent=intent, **({"top": top} if top else {}))
+        except BaseException as exc:
+            if isinstance(exc, Exception):
+                self._answer_unconfirmed(ctx, path)
+            if intent is not None and not intent.settled and not intent.handed_off:
+                if intent.io_started:
+                    intent.mark_uncertain(reason=type(exc).__name__)
+                else:
+                    intent.abort()
             raise
 
     def _answer_unconfirmed(self, ctx, path, paint=True):
@@ -298,7 +317,7 @@ class Questions:
             except Exception as exc:  # noqa: BLE001 - the question card already says it
                 self.runtime.log(f"held notes not repainted: {type(exc).__name__}")
 
-    def _deliver_answer(self, ctx, chat, token, record, answers, event_id, path, *, top=""):
+    def _deliver_answer(self, ctx, chat, token, record, answers, event_id, path, *, top="", intent=None):
         feedback = record.get("feedback", "") if record.get("response_kind") == "feedback" else ""
         original = self.harness.topic_record(ctx, chat, record['job_id']) or {}
         if original.get('checkpoint_path'):
@@ -318,6 +337,8 @@ class Questions:
                     cancelled = transition_question(path, {"submitting"}, status="cancelled")
                 if cancelled:
                     self.paint_later(ctx, path)
+                if intent is not None:
+                    intent.abort()
                 raise ValueError("任务已停止，本次回答未发送")
             notes = self.notes.claim_held(ctx, chat, token, "feedback" if feedback else "answer")
             # `shown` is what the user wrote, for cards; `text` adds the attachments' local paths for the model.
@@ -325,6 +346,8 @@ class Questions:
             sent = text
             if getattr(job, "device", ""):  # Its attachments are put on the device first (app/device_files.py).
                 sent, delivered = self._device_message(ctx, chat, job, token, record, text, delivered)
+            if intent is not None:
+                intent.mark_io_started()
             if record.get("native_live_question") is True:
                 control = job.backend_control
                 with control.control_lock:
@@ -343,6 +366,8 @@ class Questions:
                 release_user_wait(Path(job.checkpoint_path))
             append_history(ctx.history_path, "user", text)
             self._commit_answer(ctx, chat, token, record, path, notes, feedback, paint=False)
+            if intent is not None:
+                intent.commit()
             self.paint_later(ctx, path)
             self._took(ctx, top)  # The running task has the answer.
             return
@@ -362,9 +387,10 @@ class Questions:
             sender = str(original.get("sender_id") or "")
             # Persist submitting before ack for concurrency idempotency; the continuation after it.
             self.answering.add(token)
+            carried = intent.handoff() if intent is not None else None
             after_ack(functools.partial(self._queue_continuation, ctx, chat, token, record, path, answers, feedback,
                                         prior, title, retried, sender, **({"top": top} if top else {}),
-                                        paint=not in_collecting()))
+                                        paint=not in_collecting(), intent=carried))
             if deferring():
                 # A click's card says the answer is saved and being sent right after the ack, beside the continuation:
                 # before the new turn is queued the answered task's record turns continued, a write in the jobs folder
@@ -392,7 +418,7 @@ class Questions:
         return text, delivered
 
     def _queue_continuation(self, ctx, chat, token, record, path, answers, feedback, prior, title, policy_retry=None,
-                            sender_id="", *, top="", paint=True):
+                            sender_id="", *, top="", paint=True, intent=None):
         try:
             # The held notes as they are now: one withdrawn or kept for the next round since the click stays out.
             notes = self.notes.claim_held(ctx, chat, token, "feedback" if feedback else "answer",
@@ -404,6 +430,8 @@ class Questions:
             append_history(ctx.history_path, "user", text)
             if record.get('reconcile_saved'):
                 text = '上次回答送达状态未确认。先核查后端会话、已有产物和外部操作是否已完成，避免重复执行。\n' + text
+            if intent is not None:
+                intent.mark_io_started()
             continuation = self.enqueue_continuation(ctx, text, chat, "answer-" + token, prior, title=title,
                                                      display=shown, policy_retry=policy_retry, sender_id=sender_id,
                                                      **({"top": top} if top else {}))
@@ -412,8 +440,16 @@ class Questions:
             record["continuation_job_id"] = continuation.job_id
             record["delivery_state"] = "queued"
             self._commit_answer(ctx, chat, token, record, path, notes, feedback, paint=paint)
-        except Exception:
-            self._answer_unconfirmed(ctx, path, paint=paint)  # It may have been queued: never sent again by itself.
+            if intent is not None:
+                intent.commit()
+        except BaseException as exc:
+            if isinstance(exc, Exception):
+                self._answer_unconfirmed(ctx, path, paint=paint)  # It may have been queued: never sent again by itself.
+            if intent is not None and not intent.settled:
+                if intent.io_started:
+                    intent.mark_uncertain(reason=type(exc).__name__)
+                else:
+                    intent.abort()
             raise
         finally:
             self.answering.discard(token)
