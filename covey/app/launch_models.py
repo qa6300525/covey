@@ -1,6 +1,7 @@
 """Local launch choices; slow native catalog probes never run on card clicks."""
 from __future__ import annotations
 
+import logging
 import re
 import threading
 import time
@@ -8,7 +9,6 @@ from pathlib import Path
 from typing import NamedTuple
 
 from covey.core.harness import backend_capabilities
-from covey.core.loops import every
 from covey.core.model_names import readable_model
 from covey.core import gateways, model_health
 from covey.core.providers import RETIRED_PREFIXES, menu_name, provider_of
@@ -297,6 +297,42 @@ def refresh_once(topics, app, ctx):
 
 
 STARTUP_STAGGER = 35  # Delay initial CLI catalog probe on multi-harness startup when a fresh cache already exists.
+CATALOG_REFRESH_SECONDS = 300
+FINGERPRINT_POLL_SECONDS = 5
+FINGERPRINT_MIN_GAP = 10.0
+
+
+def _safe_fingerprint(app, ctx):
+    probe = getattr(app.backend, 'catalog_fingerprint', None)
+    if not callable(probe):
+        return None
+    try:
+        return probe(ctx)
+    except Exception as exc:  # noqa: BLE001 - fingerprint failure falls back to timed polling
+        logging.getLogger(__name__).warning('catalog fingerprint check failed harness=%s: %s', app.spec.name, exc)
+        return None
+
+
+def _wait_for_next_refresh(topics, name, app, ctx, last_fp, last_at: float) -> bool:
+    """Wait up to CATALOG_REFRESH_SECONDS; wake early when ``catalog_fingerprint`` changes. Returns True on stop."""
+    probe = getattr(app.backend, 'catalog_fingerprint', None)
+    if not callable(probe):
+        return topics.runtime.shutdown.wait(CATALOG_REFRESH_SECONDS)
+    deadline = time.monotonic() + CATALOG_REFRESH_SECONDS
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        if topics.runtime.shutdown.wait(min(FINGERPRINT_POLL_SECONDS, remaining)):
+            return True
+        if topics.apps.get(name) is not app:
+            return True
+        if time.monotonic() - last_at < FINGERPRINT_MIN_GAP:
+            continue
+        current = _safe_fingerprint(app, ctx)
+        if current is not None and current != last_fp:
+            topics.runtime.log(f'launch catalog fingerprint changed harness={name}; refreshing early')
+            return False
 
 
 def _has_fresh_catalog(ctx, name: str) -> bool:
@@ -310,11 +346,17 @@ def _has_fresh_catalog(ctx, name: str) -> bool:
 def start_catalog_refresh(topics):
     stagger = len(topics.apps) > 1
 
-    def refresh(app, ctx, wait):
+    def refresh(name, app, ctx, wait):
         if wait > 0 and topics.runtime.shutdown.wait(wait):
             return
-        every(topics.runtime, 300, refresh_once, args=(topics, app, ctx))
+        while not topics.runtime.shutdown.is_set() and topics.apps.get(name) is app:
+            refresh_once(topics, app, ctx)
+            last_at = time.monotonic()
+            last_fp = _safe_fingerprint(app, ctx)
+            if _wait_for_next_refresh(topics, name, app, ctx, last_fp, last_at):
+                break
+
     for idx, (name, app) in enumerate(topics.apps.items()):
         ctx = app.harness.context
         wait = (STARTUP_STAGGER + idx * 5) if (stagger and _has_fresh_catalog(ctx, name)) else 0
-        threading.Thread(target=refresh, args=(app, ctx, wait), daemon=True).start()
+        threading.Thread(target=refresh, args=(name, app, ctx, wait), daemon=True).start()

@@ -706,3 +706,117 @@ class ModelSettingsTest(TopicFixture, unittest.TestCase):
         self.assertEqual(saved["model"], "model-a")
         restored = self.app.submission.job_from_record(ctx, saved)
         self.assertEqual(restored.effort, "xhigh")
+
+
+class BinaryFingerprintCatalogRefreshTest(unittest.TestCase):
+    def test_binary_fingerprint_and_three_backends_detect_cli_upgrade(self):
+        import os
+        import stat
+        import tempfile
+        from pathlib import Path
+        from types import SimpleNamespace
+        from covey.backends.agy.bridge import AntigravityBackend
+        from covey.backends.claude.bridge import ClaudeBackend
+        from covey.backends.codex.bridge import CodexBackend
+        from covey.core.model_settings import binary_fingerprint
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            state = root / "state"
+            state.mkdir()
+            bins = {}
+            for name in ("agy", "claude", "codex"):
+                p = root / name
+                p.write_text("#!/bin/sh\necho v1\n", encoding="utf-8")
+                p.chmod(p.stat().st_mode | stat.S_IXUSR)
+                bins[name] = p
+            codex_dir = root / "codex_home"
+            codex_dir.mkdir()
+            (codex_dir / "models_cache.json").write_text(json.dumps({"client_version": "0.176.0", "models": []}))
+            with mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_dir), "HOME": str(root)}):
+                fp_before = binary_fingerprint(str(bins["agy"]))
+                self.assertIsNotNone(fp_before)
+                agy_ctx = SimpleNamespace(state_dir=state, workdir=root, device="", backend_cmd=[str(bins["agy"])], options={})
+                claude_ctx = SimpleNamespace(state_dir=state, workdir=root, device="", backend_cmd=[str(bins["claude"])], options={})
+                codex_ctx = SimpleNamespace(state_dir=state, workdir=root, device="", backend_cmd=[str(bins["codex"])], options={})
+                agy_fp1 = AntigravityBackend().catalog_fingerprint(agy_ctx)
+                claude_fp1 = ClaudeBackend().catalog_fingerprint(claude_ctx)
+                codex_fp1 = CodexBackend().catalog_fingerprint(codex_ctx)
+                # Simulate CLI binary upgrade (new content/size + newer mtime).
+                for p in bins.values():
+                    p.write_text("#!/bin/sh\necho v2-upgraded\n", encoding="utf-8")
+                    st = p.stat()
+                    os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns + 2_000_000_000))
+                self.assertNotEqual(AntigravityBackend().catalog_fingerprint(agy_ctx), agy_fp1)
+                self.assertNotEqual(ClaudeBackend().catalog_fingerprint(claude_ctx), claude_fp1)
+                self.assertNotEqual(CodexBackend().catalog_fingerprint(codex_ctx), codex_fp1)
+                # Device topics never probe local binary fingerprint.
+                dev_ctx = SimpleNamespace(state_dir=state, workdir=root, device="mac-dev", backend_cmd=[str(bins["agy"])], options={})
+                self.assertIsNone(AntigravityBackend().catalog_fingerprint(dev_ctx))
+                self.assertIsNone(ClaudeBackend().catalog_fingerprint(dev_ctx))
+                self.assertIsNone(CodexBackend().catalog_fingerprint(dev_ctx))
+
+    def test_wait_for_next_refresh_wakes_early_on_fingerprint_change(self):
+        import threading
+        from types import SimpleNamespace
+        from covey.app import launch_models
+
+        fps = [("v1", 1, 10), ("v2", 2, 20)]
+        idx = {"n": 0}
+
+        def fake_fp(_ctx):
+            i = min(idx["n"], len(fps) - 1)
+            idx["n"] += 1
+            return fps[i]
+
+        app = SimpleNamespace(spec=SimpleNamespace(name="agy"), backend=SimpleNamespace(catalog_fingerprint=fake_fp))
+        logs = []
+        topics = SimpleNamespace(
+            apps={"agy": app},
+            runtime=SimpleNamespace(shutdown=threading.Event(), log=logs.append),
+        )
+        with mock.patch.object(launch_models, "FINGERPRINT_POLL_SECONDS", 0.01), \
+             mock.patch.object(launch_models, "FINGERPRINT_MIN_GAP", 0.0), \
+             mock.patch.object(launch_models, "CATALOG_REFRESH_SECONDS", 5.0):
+            stopped = launch_models._wait_for_next_refresh(topics, "agy", app, None, ("v1", 1, 10), 0.0)
+        self.assertFalse(stopped)
+        self.assertTrue(any("fingerprint changed" in m for m in logs))
+
+    def test_codex_refresh_local_models_cache_runs_app_server_only_when_version_stale(self):
+        import os
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from covey.backends.codex.bridge import CodexBackend
+
+        with tempfile.TemporaryDirectory() as td:
+            codex_dir = Path(td)
+            (codex_dir / "models_cache.json").write_text(json.dumps({"client_version": "0.177.1", "models": []}))
+            with mock.patch.dict(os.environ, {"CODEX_HOME": str(codex_dir)}):
+                with mock.patch.object(subprocess, "check_output", return_value="codex-cli 0.177.1\n"), \
+                     mock.patch.object(subprocess, "Popen") as popen:
+                    CodexBackend._refresh_local_models_cache("codex")
+                    popen.assert_not_called()
+                # Stale cache version triggers short-lived app-server model/list refresh.
+                (codex_dir / "models_cache.json").write_text(json.dumps({"client_version": "0.176.0", "models": []}))
+                fake_script = (
+                    "import json, sys\n"
+                    "for line in sys.stdin:\n"
+                    "    msg = json.loads(line)\n"
+                    "    if msg.get('id') == 1:\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': 1, 'result': {}}), flush=True)\n"
+                    "    elif msg.get('id') == 2:\n"
+                    "        print(json.dumps({'jsonrpc': '2.0', 'id': 2, 'result': {'data': []}}), flush=True)\n"
+                )
+                import sys
+                real_popen = subprocess.Popen
+                launched = []
+
+                def fake_popen(cmd, **kwargs):
+                    launched.append(cmd)
+                    return real_popen([sys.executable, "-c", fake_script], **kwargs)
+
+                with mock.patch.object(subprocess, "check_output", return_value="codex-cli 0.177.1\n"), \
+                     mock.patch.object(subprocess, "Popen", side_effect=fake_popen):
+                    CodexBackend._refresh_local_models_cache("codex")
+                self.assertEqual(launched, [["codex", "app-server", "--listen", "stdio://"]])

@@ -942,6 +942,28 @@ class AntigravityBackend(BackendRuntime):
                         **({"default_reasoning_level": row["default"]} if row.get("default") else {})}
                 for model, row in saved.items() if isinstance(row, dict)}
 
+    def catalog_fingerprint(self, ctx):
+        """Stat-only fingerprint of the active native Antigravity login, account, and CLI binary."""
+        if device_of(ctx):
+            return None
+        from covey.core.model_settings import binary_fingerprint
+        env = self.environment(ctx)
+        account = ""
+        try:
+            if accounts.configured():
+                loaded = accounts.load()
+                if loaded:
+                    records = accounts.Records(ctx.state_dir)
+                    picked = accounts.pick(records.read(), loaded, "gemini", time.time())
+                    if picked is not None:
+                        account = picked.name
+                        if picked.home is not None:
+                            env = {**env, "HOME": str(picked.home)}
+        except Exception:  # noqa: BLE001 - fingerprint falls back to base env
+            pass
+        cmd = ctx.backend_cmd[0] if getattr(ctx, "backend_cmd", None) else "agy"
+        return account, agy_home.auth_fingerprint(env), binary_fingerprint(cmd)
+
     def refresh_model_catalog(self, ctx):
         """The models ``agy models`` lists for the signed-in account; none (not signed in, not installed) raises.
         Runs inside ``ScratchHome`` (login only, no conversations) so non-topic invocations never touch conversation DBs."""

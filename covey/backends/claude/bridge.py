@@ -176,6 +176,14 @@ class ClaudeBackend(BackendRuntime):
             # A stopped or rate-limited turn resumes in its own session (--resume after stdin closed and a SIGTERM, 2.1.332).
             resume_interrupted=True), ctx)
 
+    def catalog_fingerprint(self, ctx):
+        """Stat-only fingerprint of the local Claude CLI binary; changes wake catalog refresh."""
+        if device_of(ctx):
+            return None
+        from covey.core.model_settings import binary_fingerprint
+        cmd = ctx.backend_cmd[0] if getattr(ctx, "backend_cmd", None) else "claude"
+        return binary_fingerprint(cmd)
+
     def model_catalog(self, ctx):
         return model_catalog(self, ctx, self.child_env(ctx))
 

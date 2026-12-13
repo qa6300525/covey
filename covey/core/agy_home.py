@@ -49,6 +49,21 @@ def signed_in(env=None) -> bool:
     return False
 
 
+def auth_fingerprint(env=None):
+    """Stat-only fingerprint of agy's active sign-in state (env vars or token file); changes on re-login."""
+    source = env if env is not None else os.environ
+    env_flags = tuple(bool(str(source.get(name) or "").strip()) for name in SIGN_IN_ENV)
+    cli_dir = real_home(env) / GEMINI / CLI
+    files = []
+    for name in (TOKEN, "installation_id"):
+        try:
+            st = os.stat(cli_dir / name)
+            files.append((name, st.st_mtime_ns, st.st_size))
+        except OSError:
+            files.append((name, None, None))
+    return env_flags, tuple(files)
+
+
 class ScratchHome:
     """``with ScratchHome(parent, env) as home``: the run's HOME (a Path), ``env`` the environment whose HOME is the real
     one."""

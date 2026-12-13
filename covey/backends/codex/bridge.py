@@ -129,6 +129,14 @@ class CodexBackend(BackendRuntime):
         return ask_once(ctx, system, data, heavy=heavy, limit=limit, cwd=cwd)
 
     # The signed-in account's models plus the gateways' Responses models (<prefix><model>, core/gateways.py).
+    def catalog_fingerprint(self, ctx: BridgeContext):
+        """Stat-only fingerprint of the local Codex CLI binary and models_cache.json."""
+        if device_of(ctx):
+            return None
+        from covey.core.model_settings import binary_fingerprint, codex_cache_fingerprint
+        cmd = ctx.backend_cmd[0] if getattr(ctx, "backend_cmd", None) else "codex"
+        return binary_fingerprint(cmd), codex_cache_fingerprint()
+
     def model_catalog(self, ctx: BridgeContext) -> dict:
         account = self.account_models(ctx)
         return {**account, **gateway_models.cached(ctx, account)}
@@ -138,12 +146,86 @@ class CodexBackend(BackendRuntime):
         return {**account, **gateway_models.refresh(ctx, account)}
 
     @staticmethod
-    def account_models(ctx, *, refresh=False) -> dict:
+    def _refresh_local_models_cache(cmd: str = "codex") -> None:
+        """Refresh ~/.codex/models_cache.json via a short-lived stdio app-server when missing or stale-version."""
+        import json as _json
+        import re as _re
+        import select as _select
+        import subprocess as _sub
+        import time as _time
+        from covey.core.model_settings import codex_cache_version
+
+        try:
+            ver_out = _sub.check_output([cmd, "--version"], text=True, stderr=_sub.STDOUT, timeout=5)
+        except (OSError, _sub.SubprocessError):
+            return
+        match = _re.search(r"(\d+\.\d+\.\d+)", ver_out)
+        if not match or codex_cache_version() == match.group(1):
+            return
+        try:
+            proc = _sub.Popen(
+                [cmd, "app-server", "--listen", "stdio://"],
+                stdin=_sub.PIPE,
+                stdout=_sub.PIPE,
+                stderr=_sub.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+        except OSError:
+            return
+        try:
+            def _send(payload):
+                proc.stdin.write(_json.dumps(payload) + "\n")
+                proc.stdin.flush()
+
+            def _wait_id(target_id, timeout):
+                end = _time.monotonic() + timeout
+                while _time.monotonic() < end:
+                    ready, _, _ = _select.select([proc.stdout], [], [], max(0.05, end - _time.monotonic()))
+                    if not ready:
+                        break
+                    line = proc.stdout.readline()
+                    if not line:
+                        break
+                    try:
+                        if _json.loads(line).get("id") == target_id:
+                            return True
+                    except ValueError:
+                        continue
+                return False
+
+            _send({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                   "params": {"clientInfo": {"name": "covey-refresh", "version": "1.0"}}})
+            if _wait_id(1, 10.0):
+                _send({"jsonrpc": "2.0", "method": "initialized"})
+                _send({"jsonrpc": "2.0", "id": 2, "method": "model/list", "params": {}})
+                _wait_id(2, 15.0)
+        except OSError:
+            pass
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except _sub.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=3)
+            for stream in (proc.stdin, proc.stdout):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+
+    @classmethod
+    def account_models(cls, ctx, *, refresh=False) -> dict:
         """The signed-in account's models: this machine's Codex home, or for a turn on a device (``ctx.device``) the
         device's own list, fetched with the shim's ``get`` (core/devices.py ``codex_root``)."""
         from covey.core.model_settings import model_catalog
         alias = device_of(ctx)
         if not alias:
+            if refresh:
+                cmd = ctx.backend_cmd[0] if getattr(ctx, "backend_cmd", None) else "codex"
+                cls._refresh_local_models_cache(cmd)
             return model_catalog()
         from covey.core import devices
         return model_catalog(devices.codex_root(ctx.state_dir, alias, refresh=refresh))
