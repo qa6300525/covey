@@ -991,6 +991,7 @@ class AgyCacheAndSummaryTests(unittest.TestCase):
     def test_authentication_error_recognized_with_or_without_sid_and_gives_relogin_words(self):
         from types import SimpleNamespace
         from covey.backends.agy import bridge as agy_bridge
+        from covey.core.harness import BridgeContext
 
         stderr = "Error: authentication required. Run 'agy' to log in, then retry.\n"
         stopped = threading.Event()
@@ -1009,6 +1010,105 @@ class AgyCacheAndSummaryTests(unittest.TestCase):
         words = agy_bridge.failure_words(ctx, "authentication_error", stderr, None, 0.0)
         self.assertEqual(words, agy_bridge.NOT_LOGGED_IN)
         self.assertIn("agy", words)
+
+    def test_agy_model_map_retry_goes_on_in_the_conversation_the_failed_process_opened(self):
+        from types import SimpleNamespace
+        from covey.backends.agy import bridge as agy_bridge
+        from covey.core.harness import BridgeContext
+
+        sid = "055a398f-db14-4c5f-abbb-1bf03f8120a7"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            calls = root / "agy-calls.jsonl"
+            fake_cli = root / "fake_agy_resume.py"
+            fake_cli.write_text(
+                "import json, os, sys\n"
+                f"p = {str(calls)!r}\n"
+                "n = len(open(p).read().splitlines()) if os.path.exists(p) else 0\n"
+                "open(p, 'a').write(json.dumps({'argv': sys.argv[1:], 'stdin': sys.stdin.read()}) + '\\n')\n"
+                "opened = ['055a398f-db14-4c5f-abbb-1bf03f8120a7', '9b1c2d3e-0f4a-4b5c-8d6e-7f8091a2b3c4'][min(n, 1)]\n"
+                "conv = sys.argv[sys.argv.index('--conversation') + 1] if '--conversation' in sys.argv else opened\n"
+                "print(json.dumps({'event': 'init', 'conversation_id': conv, 'init': {'cwd': '.', 'tools': []}}), flush=True)\n"
+                "if n == 0:\n"
+                "    print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': conv, 'step_index': 0, 'step_type': 'user_input', 'state': 'DONE'}}), flush=True)\n"
+                "    sys.stderr.write('error: unknown model key MODEL_PLACEHOLDER_M26\\n')\n"
+                "    sys.exit(1)\n"
+                "print(json.dumps({'event': 'result', 'result': {'conversation_id': conv, 'status': 'SUCCESS', 'response': '接着做完了', 'error': ''}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            ctx = BridgeContext(
+                profile=None, workspace_name="ws", default_workdir=root, workdir=root, state_dir=root,
+                history_path=root / "history.jsonl", session_path=root / "sid", sessions_dir=root / "sessions",
+                model="gemini-3.1-pro", effort="", timeout=15, backend_cmd=[sys.executable, str(fake_cli)],
+                skip_permissions=True, options={"harness_id": "agy", "harness_label": "Antigravity"},
+            )
+            request = SimpleNamespace(
+                context=ctx, prompt="hi", session_id=None, instructions="", publish=lambda *a, **kw: None,
+                inputs=SimpleNamespace(run_id="00000000-0000-4000-8000-000000000011", attachments=(),
+                                       cancel_event=threading.Event(), progress=lambda *a, **kw: None),
+                observers=SimpleNamespace(control=lambda c: None, session=lambda s: None, process=lambda p: None,
+                                          verified_reply=lambda r: None),
+                emit=lambda name, data, cb=None: None,
+            )
+            with mock.patch.object(agy_bridge, "MAP_RETRY_DELAY", 0.01), \
+                    mock.patch.object(agy_bridge, "StreamRows", wraps=agy_bridge.StreamRows) as rows_cls:
+                res = agy_bridge.run_stream(request, [sys.executable, str(fake_cli)], "hi\n", os.environ.copy())
+
+            first, second = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()]
+            self.assertNotIn("--conversation", first["argv"])
+            self.assertEqual(second["argv"][second["argv"].index("--conversation") + 1], sid)
+            self.assertIn("没找到模型映射", second["stdin"])
+            self.assertFalse(res.is_error, res.text)
+            self.assertEqual((res.text, res.session_id), ("接着做完了", sid))
+            retried = rows_cls.call_args_list[-1]
+            self.assertEqual((retried.args[2], retried.kwargs.get("resumed")), (sid, True))
+
+    def test_agy_native_run_and_catalog_probe_strip_leaked_gateway_relay_env(self):
+        import contextlib
+        from types import SimpleNamespace
+        from covey.backends.agy import bridge as agy_bridge
+        from covey.core.harness import BridgeContext
+
+        leaked = {name: "http://127.0.0.1:19999" for name in agy_bridge._NATIVE_STRIP_ENV}
+        seen_turn = []
+        seen_probe = []
+
+        @contextlib.contextmanager
+        def fake_ext(ctx, env, *, run_id=""):
+            seen_turn.append(dict(env))
+            yield env, None
+
+        def fake_sub_run(argv, **kwargs):
+            seen_probe.append(dict(kwargs.get("env") or {}))
+            return SimpleNamespace(returncode=0, stdout="gemini-4-neon\tGemini 4 Neon\n", stderr="")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            ctx = BridgeContext(
+                profile=None, workspace_name="ws", default_workdir=root, workdir=root, state_dir=root,
+                history_path=root / "history.jsonl", session_path=root / "sid", sessions_dir=root / "sessions",
+                model="gemini-4-neon", effort="", timeout=15, backend_cmd=["agy"],
+                skip_permissions=True, options={},
+            )
+            backend = agy_bridge.AntigravityBackend()
+            with mock.patch.object(backend, "environment", return_value={"BASE": "1", "HOME": str(root), **leaked}), \
+                    mock.patch.object(agy_bridge.agy_home, "signed_in", return_value=True), \
+                    mock.patch.object(agy_bridge.subprocess, "run", side_effect=fake_sub_run):
+                backend.refresh_model_catalog(ctx)
+            self.assertEqual(len(seen_probe), 1)
+            for key in agy_bridge._NATIVE_STRIP_ENV:
+                self.assertNotIn(key, seen_probe[0])
+
+            from covey.core.harness import RunInputs, RunRequest
+            request = RunRequest(
+                context=ctx, prompt="hi", session_id=None, instructions="",
+                inputs=RunInputs(threading.Event(), run_id="r1"),
+            )
+            with mock.patch.object(backend, "environment", return_value={"BASE": "1", "HOME": str(root), **leaked}), \
+                    mock.patch.object(agy_bridge, "extension_turn", side_effect=fake_ext), \
+                    mock.patch.object(agy_bridge, "run_stream", return_value=SimpleNamespace(session_id=None)):
+                backend.run(request)
+            self.assertEqual(seen_turn, [{"BASE": "1", "HOME": str(root)}])
 
 
 if __name__ == "__main__":

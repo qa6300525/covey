@@ -33,7 +33,7 @@ from covey.core.process import (cleanup_group, instance_lock, is_owned, log_to, 
 from covey.core import procfs
 from covey.core.state import read_json, write_durable_json as save
 from covey.core.logs import LOG_BYTES, LOG_KEEP, rotate_live
-from covey.core.task_processes import TASK_DIR_ENV
+from covey.core.task_processes import OLD_TASK_DIR_ENV, TASK_DIR_ENV
 
 
 RUNTIME_ENV_KEYS = frozenset({"PATH", "LANG", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "DSH_HOME"})
@@ -573,14 +573,37 @@ def parse_settings(words, unset=False):
     return changes
 
 
+# What a turn's environment has for that turn alone (app/runner.py, core/home.py, backends/claude/bridge.py and
+# turn_relay.py): its markers and the per-turn knobs of its Claude Code; agy's gateway relay (AGY_LLM_GATEWAY_*) too.
+TURN_ONLY_ENV = frozenset({TASK_DIR_ENV, OLD_TASK_DIR_ENV, "CLAUDECODE", "COVEY_TOPIC",
+                           "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "COVEY_CLAUDE_RELAY_ENDPOINT",
+                           "COVEY_CLAUDE_RELAY_UPSTREAM"})
+# A Claude turn through a gateway: its relay's address on this machine and the placeholder keys set beside it.
+TURN_RELAY_ENV = ("ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY")
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+
+
+def outside_turn(environ):
+    """``environ`` for a Manager to start from, and so its Bridges: in a shell of a turn (it has a task directory),
+    without what that turn alone had (TURN_ONLY_ENV, AGY_LLM_GATEWAY_*, an ANTHROPIC_BASE_URL on this machine and the
+    keys beside it). Kept, every Harness of every service went on sending to a relay that ended with that turn.
+    Anywhere else, as it is: the owner's own settings (an upstream ANTHROPIC_BASE_URL) stay."""
+    if TASK_DIR_ENV not in environ:  # A task runner sets both spellings; one of an older release only the old one.
+        return dict(environ)
+    relay = urlsplit(environ.get("ANTHROPIC_BASE_URL") or "").hostname in LOOPBACK_HOSTS
+    return {name: value for name, value in environ.items()
+            if name not in TURN_ONLY_ENV and not name.startswith("AGY_LLM_GATEWAY_")
+            and not (relay and name in TURN_RELAY_ENV)}
+
+
 def manager_environment(root):
     """The environment a service's Bridge starts from besides its manifest (service_environment): that of the running
     Manager (core/procfs.py pid_environ: /proc, or on macOS what ``ps -E`` reads; before, a Mac never had it and
-    ``set KEY`` with no value never said the Manager would still pass it on), else this process's own (a Manager
-    ensure_manager would start inherits it); None when the running Manager's cannot be read."""
+    ``set KEY`` with no value never said the Manager would still pass it on), else this process's own as a Manager
+    ensure_manager would start has it (outside_turn); None when the running Manager's cannot be read."""
     identity = (read_json(root / "manager.json", None) or {}).get("process")
     if not is_owned(identity):
-        return dict(os.environ)
+        return outside_turn(os.environ)
     try:
         return procfs.pid_environ(int(identity["pid"]))
     except (ValueError, KeyError, TypeError):
@@ -706,7 +729,8 @@ def ensure_manager(root):
     fd = os.open(root / "manager.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
         subprocess.Popen([sys.executable, "-B", str(entry_script("covey_service.py")), "--root", str(root), "run"],
-                         stdin=subprocess.DEVNULL, stdout=fd, stderr=fd, start_new_session=True)
+                         env=outside_turn(os.environ), stdin=subprocess.DEVNULL, stdout=fd, stderr=fd,
+                         start_new_session=True)
     finally:
         os.close(fd)
 

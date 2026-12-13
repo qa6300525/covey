@@ -81,6 +81,21 @@ DEFAULT_MODEL = ""  # agy's own default (its saved /model, else the account's).
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 STDERR_LINES = 40
 MODELS_SECONDS = 15  # Bound the periodic refresh of the local model menu.
+# Gateway relay vars stripped before running native ``agy models`` and a native model's turn (native_env), so a
+# leaked relay never lists unprefixed gateway slugs as native Google account models nor carries a native turn's requests.
+_NATIVE_STRIP_ENV = (
+    "AGY_LLM_GATEWAY_URL",
+    "AGY_LLM_GATEWAY_API_KEY",
+    "AGY_LLM_GATEWAY_MODEL",
+    "AGY_LLM_GATEWAY_EXTRA_HEADERS",
+)
+
+
+def native_env(env):
+    """``env`` without the gateway relay's variables (_NATIVE_STRIP_ENV): one a turn or a shell of the Bridge's left
+    behind would send a native model's requests (or its catalog probe) through a relay that is not its own, which
+    answers 404 for good. A gateway model's turn sets its own after this."""
+    return {k: v for k, v in env.items() if k not in _NATIVE_STRIP_ENV}
 # What agy's error says when the turn failed for the account, not the task (its own words, matched loosely).
 REGION_RE = re.compile(
     r"location is not supported|region.{0,24}not supported|country.{0,24}not supported|"
@@ -113,6 +128,9 @@ POLICY_RE = re.compile(r"\bsafety\b|prohibited.?content|blocklist|recitation|\bs
                        r"content polic|acceptable use|flagged", re.I)
 # The model is not the account's, not with this budget, or no longer anyone's (T872).
 MODEL_RE = re.compile(r"invalid model selection|unknown model key|model not found", re.I)
+# Transient AGY model-mapping glitches (cold-start or remote catalog race), excluding deterministic effort mismatches.
+TRANSIENT_MODEL_MAP_RE = re.compile(r"unknown model key|MODEL_PLACEHOLDER_\w+|model mapping|failed to resolve model", re.I)
+EFFORT_MISMATCH_RE = re.compile(r"--effort\s+is\s+not\s+supported", re.I)
 LONG_RESET = 6 * 3600  # A quota back later than this is a spent one, not a passing limit (app/auto_retry.py MAX_RESET_WAIT).
 RESET_RE = re.compile(r"\b(?:reset|refresh)\w*\s+(?:after|in)\s+((?:\d+\s*[dhms]\s*)+)", re.I)
 UNSAID = ("root_failed", "process_exit", "root_incomplete", "output_missing")  # Codes that say nothing of their own.
@@ -888,7 +906,7 @@ class AntigravityBackend(BackendRuntime):
             self.normalize_model_settings(ctx, ctx.model, ctx.effort)
         except ValueError as exc:
             return "", "出错（" + str(exc).split("；")[0].split("。")[0][:60] + "）"
-        env = self.environment(ctx)
+        env = native_env(self.environment(ctx))
         try:
             with extension_turn(ctx, env, run_id=run_id) as (turn_env, _):
                 return summarize(self, ctx, source, session_id, prompt, turn_env, READ_ONLY_SETTINGS, cancel=cancel)
@@ -967,7 +985,7 @@ class AntigravityBackend(BackendRuntime):
     def refresh_model_catalog(self, ctx):
         """The models ``agy models`` lists for the signed-in account; none (not signed in, not installed) raises.
         Runs inside ``ScratchHome`` (login only, no conversations) so non-topic invocations never touch conversation DBs."""
-        env = self.environment(ctx)
+        env = native_env(self.environment(ctx))
         if not agy_home.signed_in(env):
             raise ValueError(NOT_LOGGED_IN)
         try:
@@ -1044,7 +1062,7 @@ class AntigravityBackend(BackendRuntime):
         prompt_text, has_slash = _hoist_slash_command(message)
         stdin = json.dumps({"event": "user", "message": {"content": prompt_text}}, ensure_ascii=False) + "\n"
         argv, listed_model = self._command(ctx, request.session_id, allow_slash=has_slash)
-        env = self.environment(ctx)
+        env = native_env(self.environment(ctx))
         checkpoint_path = request.inputs.checkpoint_path if request.inputs else ""
         homes = Homes(ctx, rules, request.session_id, checkpoint_path=checkpoint_path)
         try:
@@ -1501,6 +1519,14 @@ def error_code(error):
     return ""
 
 
+def is_transient_model_map(words) -> bool:
+    """Whether ``words`` indicates a transient AGY model-mapping lookup miss eligible for automatic short retry."""
+    text = str(words or "")
+    if not text or EFFORT_MISMATCH_RE.search(text):
+        return False
+    return bool(TRANSIENT_MODEL_MAP_RE.search(text))
+
+
 def stream_outcome(rows, rc, cancel_event, stderr=""):
     """(status, code) of a run whose output the reader has drained; ("completed", "") when the result's
     ``response`` is the reply."""
@@ -1557,6 +1583,11 @@ SWITCHED = ("quota_exhausted", "rate_limited", "authentication_error")
 MAX_SWITCHES = 3  # How many times one turn goes on in another environment.
 SWITCH_RESUMED = f"（刚才的执行因为模型额度或登录的问题停下了，已经做完的仍然有效；接着完成上面的要求。{WHOLE_REPLY}）"
 SWITCH_NOTE = "换个环境接着做"  # The line in 执行过程 when the hook gives none.
+# agy missed its model mapping once (is_transient_model_map) after it had taken the words in.
+MAX_MAP_RETRIES = 1
+MAP_RETRY_DELAY = 1.5
+MAP_RESUMED = ("（刚才那次模型请求 Antigravity 偶发没找到模型映射，Bridge 在同一个会话里接着做：已经做完的仍然有效，"
+               f"没有命令被打断；上一条回复如果已经写完，把它完整地再写一遍。{WHOLE_REPLY}）")
 # StallWatch (T1051): a process that printed nothing this long while none of its steps was under way is stopped, its
 # model request hung.
 STALL_SWITCH = "COVEY_AGY_STALL_MINUTES"
@@ -1843,13 +1874,13 @@ def user_line(text):
     return json.dumps({"event": "user", "message": {"content": text}}, ensure_ascii=False) + "\n"
 
 
-def next_words(rows, argv, stdin):
+def next_words(rows, argv, stdin, resumed=SWITCH_RESUMED):
     """The argv and words of the process that goes on after ``rows``' one failed: in its conversation when it said
-    one; SWITCH_RESUMED when agy had taken its words in (its ``user_input`` step), else the same words again."""
+    one; ``resumed`` when agy had taken its words in (its ``user_input`` step), else the same words again."""
     if rows.sid is not None:
         argv = resume_argv(argv, rows.sid)
     if "user_input" in rows.kinds.values():
-        return argv, user_line(SWITCH_RESUMED)
+        return argv, user_line(resumed)
     return argv, stdin
 
 
@@ -1998,6 +2029,7 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model=""):
     status, code, text = "failed", "root_incomplete", ""
     switches = 0
     startup_retries = 0
+    map_retries = 0
     stall, stalls, hung = (0.0 if device_of(ctx) else stall_seconds()), 0, False
     try:
         request.observers.control(control)
@@ -2049,6 +2081,22 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model=""):
                     control.emit("steer_read", {"event_id": event_id})
                 continue
             status, code = outcome(rows, rc, stderr, cancel_event, listed_model)
+            if (status == "failed" and code == "model_unavailable" and map_retries < MAX_MAP_RETRIES
+                    and is_transient_model_map(error_words(rows, stderr))
+                    and not cancel_event.is_set() and not control.closing):
+                map_retries += 1
+                if cancel_event.wait(MAP_RETRY_DELAY) or control.closing:
+                    break
+                # In the conversation the failed process opened or resumed, as after a stall: a new one would fail
+                # session_guard (two roots in one turn), and resumed=False would book its history's tokens as this turn's.
+                argv, stdin = next_words(rows, argv, stdin, MAP_RESUMED)
+                rows = StreamRows(request, adapter, rows.sid or rows.expected_session, control,
+                                  resumed=rows.resumed or rows.sid is not None)
+                now = time.time()
+                adapter.stopped(now)
+                adapter.emit("progress_note", {"id": f"agy-model-map-{map_retries}", "received_at": now,
+                                               "text": "Antigravity 偶发丢模型映射，正在自动重试一次"})
+                continue
             switched_env = False
             if switch is not None and switches < MAX_SWITCHES and status == "failed" and code in SWITCHED:
                 try:

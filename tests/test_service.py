@@ -597,6 +597,30 @@ class ServiceTests(unittest.TestCase):
             self.assertIsNone(core_process.owned_state(first))
             self.assertFalse(core_process.is_owned(first))
 
+    def test_a_manager_started_from_a_turns_shell_leaves_that_turns_relay_behind(self):
+        from covey.service import manager
+        turn = {"COVEY_TASK_DIR": "/absolute/runs/t1", "LARK_BRIDGE_TASK_DIR": "/absolute/runs/t1", "CLAUDECODE": "1",
+                "COVEY_TOPIC": "T1", "ANTHROPIC_BASE_URL": "http://127.0.0.1:41234",
+                "ANTHROPIC_AUTH_TOKEN": "relay-placeholder", "ANTHROPIC_API_KEY": "",
+                "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "0", "AGY_LLM_GATEWAY_URL": "http://127.0.0.1:41235",
+                "AGY_LLM_GATEWAY_API_KEY": "relay-placeholder", "KEEP_ME": "1"}
+
+        def started(environ):
+            with mock.patch.dict(os.environ, environ, clear=True), \
+                    mock.patch.object(manager, "instance_lock", return_value=mock.Mock()), \
+                    mock.patch.object(manager.subprocess, "Popen") as popen:
+                manager.ensure_manager(self.root / "manager-root")
+                self.assertEqual(manager.manager_environment(self.root / "manager-root"), popen.call_args.kwargs["env"])
+            return popen.call_args.kwargs["env"]
+
+        self.assertEqual(started(turn), {"KEEP_ME": "1"})  # Before: all of the turn's, so every Harness used its relay.
+        # The owner's own upstream inherited by the turn stays; outside a turn nothing is dropped.
+        upstream = {**turn, "ANTHROPIC_BASE_URL": "https://upstream.example", "ANTHROPIC_AUTH_TOKEN": "sk-unit"}
+        self.assertEqual(started(upstream), {"ANTHROPIC_BASE_URL": "https://upstream.example",
+                                             "ANTHROPIC_AUTH_TOKEN": "sk-unit", "ANTHROPIC_API_KEY": "", "KEEP_ME": "1"})
+        shell = {k: v for k, v in turn.items() if not k.endswith("_TASK_DIR")}
+        self.assertEqual(started(shell), shell)
+
 
 if __name__ == '__main__':
     unittest.main()
