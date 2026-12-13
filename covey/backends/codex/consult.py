@@ -47,9 +47,10 @@ FLAGS = ("features.apps=false", "features.plugins=false", "features.remote_plugi
 # A READ or LOOK turn's: what runs outside the read-only sandbox (an exec-policy allow rule, a hook, a plugin's hook or MCP
 # server) or writes on its own across sessions (the memories); "memories" again covers its databases.
 READING_LEFT_OUT = ("rules", "hooks", "hooks.json", "plugins", "memories")
-READING_FLAGS = ("features.apps=false", "features.plugins=false", "features.remote_plugin=false", "features.memories=false",
-                 "memories.generate_memories=false", "memories.use_memories=false", "features.hooks=false",
-                 "features.default_mode_request_user_input=true")
+READING_BASE = ("features.apps=false", "features.plugins=false", "features.remote_plugin=false", "features.memories=false",
+                "memories.generate_memories=false", "memories.use_memories=false", "features.hooks=false")
+READING_FLAGS = READING_BASE + ("features.default_mode_request_user_input=true",)
+LEAD_FLAGS = READING_BASE + ("features.default_mode_request_user_input=false",)
 KEPT = ("model_provider", "model", "service_tier", "openai_base_url", "model_catalog_json")  # Of the owner's config.toml, all a consult's own config keeps.
 BUILT_IN = frozenset({"openai", "oss", "ollama", "lmstudio"})  # Providers Codex knows without a table of the owner's.
 

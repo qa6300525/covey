@@ -219,6 +219,9 @@ def update(state_dir, project_id, change, *, touch=True) -> dict:
         state = record.get("state") or ACTIVE
         change(record)
         after = record.get("state") or ACTIVE
+        if "coordinating" in record and (record.get("expired") or after in (DONE, CANCELLED)):
+            # A restore or reopen must not renew a delegation or turn a steward into an ordinary lead.
+            record["coordinating"] = {}
         if after != state:
             record["state"] = state
             transition(record, after)
@@ -669,6 +672,16 @@ def lane_of(record) -> str:
 def effective_lane(record) -> str:
     """The effective lane of ``record``: its persisted lane, defaulting to ``'side'`` for unset/legacy records."""
     return lane_of(record) or lanes.SIDE
+
+
+def coordination_lane(state_dir, record) -> str:
+    """A main commitment must never wait for the next patrol to escape side-lane silence."""
+    for pid in record["coordinating"]:
+        target = read_record(state_dir, pid)
+        if (target.get("chat_id") == record["chat_id"] and not target.get("expired")
+                and effective_lane(target) == lanes.MAIN):
+            return lanes.MAIN
+    return lanes.SIDE
 
 
 def set_lane(state_dir, project_id, lane) -> tuple:

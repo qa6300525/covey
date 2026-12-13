@@ -162,6 +162,7 @@
 | `app/steer_interrupt.py` | A supplement the model has not read yet: how long it has waited, and stopping the command that holds it back |
 | `app/steer_receipts_flow.py` | What became of a supplement, on its receipt card |
 | `app/steering.py` | Supplements (补充) to a task of this topic: which task takes one, and how it gets there |
+| `app/steward.py` | 幕僚长：在用户点名的多个专项之间协调，沿用专项负责人的收件箱与唤醒。 |
 | `app/strangers.py` | The one line a person who is not the owner gets for writing to the bot in private |
 | `app/stuck_check.py` | 看看: a read-only look at a turn that may be stuck, from the button under its task card's status line, answered … |
 | `app/subagent_recovery.py` | What a failed or interrupted Claude turn's subagents delivered, for the next turn |

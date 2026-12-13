@@ -73,7 +73,7 @@ class Realtime:
         "rule_declined"; the gist counts as judged either way."""
         state = Path(ctx.state_dir)
         record = projects.read_record(state, pid)
-        if record.get("expired"):
+        if record.get("expired") or "coordinating" in record:
             return "rule_declined"
         backend, context = facts.judge_tools(self.env)
         verdict = sorter.judge(state, [record], [sorter.material(state, chat, topic, now)], backend=backend, ctx=context,
@@ -110,7 +110,8 @@ class Realtime:
         them against this project alone (a rule hit among them too), the joins it is sure of. How many joined."""
         state = Path(ctx.state_dir)
         record = projects.read_record(state, pid)
-        if not proposals.enabled() or record.get("expired") or record.get("state") not in (projects.ACTIVE, projects.PAUSED):
+        if (not proposals.enabled() or "coordinating" in record or record.get("expired")
+                or record.get("state") not in (projects.ACTIVE, projects.PAUSED)):
             return 0
         records = facts.live_projects(state, chat)
         joined, rest = 0, []

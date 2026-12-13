@@ -51,7 +51,7 @@ import time
 from collections import namedtuple
 from pathlib import Path
 
-from covey.app import butler_harness, project_context, project_end, project_lead, revisits, triage as triage_flow
+from covey.app import butler_harness, project_context, project_end, project_lead, revisits, steward, triage as triage_flow
 from covey.core import board_read, collab, collab_records, failure, look, projects, topic_first, triage, turn_source
 from covey.core import env as cenv
 from covey.core.checkpoint import SUMMARY_CHARS, read_checkpoint, turn_summary
@@ -77,7 +77,6 @@ TOKEN_JOBS_KEPT = projects.TOKEN_JOBS_KEPT
 EXECUTING = frozenset({"running", "cancel_requested"})
 COUNTED = ENDED | {"waiting_user"}  # A turn waiting for the owner's answer has used its tokens too.
 RECEIPT_ENDS = ("done", "failed", "cancelled")  # What a member's receipt says; an interrupted turn goes on by itself.
-RECEIPT_CHARS = 500
 RECEIPT_JOB = re.compile(r"的任务 #(\d+) ")
 SAID = 300  # Characters of the owner's words in an ``owner_said`` receipt.
 RETOLD = ("thread", "note")  # The report kinds that would tell a result the owner was sent again; a milestone or finish goes on.
@@ -261,7 +260,8 @@ def quietest(state_dir, now=None) -> list:
     for record in projects.records(state_dir):
         if record.get("expired") or projects.state_of(record) != projects.ACTIVE:
             continue
-        found.append((now - quiet_since(state_dir, record), record, resting(state_dir, record, unread(state_dir, record["id"]))))
+        rests = not record.get("coordinating") and resting(state_dir, record, unread(state_dir, record["id"]))
+        found.append((now - quiet_since(state_dir, record), record, rests))
     return sorted(found, key=lambda item: item[0], reverse=True)
 
 
@@ -274,7 +274,7 @@ def room_possible(state_dir, now=None) -> bool:
                for quiet, record, rests in quietest(state_dir, now))
 
 
-def make_room(state_dir, log=None, now=None) -> Room:
+def make_room(state_dir, log=None, now=None, *, keep=()) -> Room:
     """Whether a new project may begin. Fewer than MAX_ACTIVE on: yes. Else the quietest active project that rests and has been
     quiet ROOM_IDLE at least is folded away as the idle fold does it (PAUSED, ``idle`` with ``by`` "room" and the days it
     rested; its card becomes 收起 and new work opens it again), and its name is in ``folded``. None to fold: ``words`` says
@@ -285,7 +285,7 @@ def make_room(state_dir, log=None, now=None) -> Room:
     now = time.time() if now is None else now
     ranked = quietest(state_dir, now)
     for quiet, record, rests in ranked:
-        if not rests or quiet < ROOM_IDLE or projects.is_pinned(record):
+        if not rests or quiet < ROOM_IDLE or projects.is_pinned(record) or record["id"] in keep:
             continue
         days, done = max(1, int(quiet // 86400)), []
 
@@ -560,6 +560,12 @@ def reset_wakes(state_dir, project_id) -> None:
         return
 
 
+def owner_finish(record):
+    owner_spoke(record)
+    if "coordinating" in record:
+        record["coordinating"] = {}
+
+
 def answer_pause(state_dir, project_id, choice, message="", now=None) -> str:
     """What a click on the pause card (``pause_ask``, cards/project_card.py ask_card) does to the record, once and under the
     record's lock: 'ok' with the choice kept in ``pause_ask`` (``continue`` and ``finish`` start the project again,
@@ -584,6 +590,8 @@ def answer_pause(state_dir, project_id, choice, message="", now=None) -> str:
             record["state_reason"] = projects.OWNER_STOP
             if ask.get("reason") == "tokens":
                 record["token_floor"] = int(record.get("tokens_used") or 0)  # Started again later, it has a budget (as ``reopen`` gives).
+        elif choice == "finish":
+            owner_finish(record)
         else:
             owner_spoke(record)  # His click: a project 整理专项 made may be finished from here (project_finish's gate).
         outcome.append("ok")
@@ -817,7 +825,7 @@ def end_receipt(state_dir, project_id, topic, key, record) -> dict:
     head = f"{label} 的任务 #{record.get('job_id')} {RESULTS.get(status, status)}"
     stop_note = _stop_note(record) if status == "cancelled" else ""
     said = turn_summary(record, read_checkpoint(Path(checkpoint)) if checkpoint else {},
-                        max(40, min(SUMMARY_CHARS, RECEIPT_CHARS - len(head) - 1)))
+                        max(40, min(SUMMARY_CHARS, project_lead.RECEIPT_CHARS - len(head) - 1)))
     detail = f"{stop_note}；{cut(said, 120)}" if stop_note and said else (stop_note or cut(said, 160))
     owner_stop = status == "cancelled" and look.owner_stopped(record) is True
     return project_lead.add_receipt(state_dir, project_id, "thread_end", head + (f"：{detail}" if detail else ""),
@@ -1010,7 +1018,7 @@ class ProjectLoop:
         if triage.enabled():  # COVEY_PROJECT_TRIAGE=1: receipts for the held questions, the owner's turn for the late ones.
             triage_flow.sweep(self.env, now)
         for record in projects.records(state):
-            if record.get("state") != projects.ACTIVE:
+            if record.get("expired") or record.get("state") != projects.ACTIVE:
                 continue
             try:
                 self.look(record, now)
@@ -1063,6 +1071,35 @@ class ProjectLoop:
         except Exception as exc:  # noqa: BLE001 - the pause stands; the tasks can be stopped from their cards
             self.runtime.log(f"project pause could not stop its tasks project={str(record.get('id'))[:8]}: {type(exc).__name__}")
 
+    def observe(self, record, now) -> None:
+        state, pid = Path(self.env.state_dir), record["id"]
+        lane = projects.coordination_lane(state, record)
+        changes = {}
+        for other, before in record["coordinating"].items():
+            target = steward.target_of(state, record, other)
+            if not target or target.get("expired") or steward.quiet(state, target, now):
+                continue
+            current = steward.signal(state, target)
+            if current != before:
+                changes[other] = current
+        if not changes and lane == record.get("lane"):
+            return
+        changed = []
+
+        def mark(data):
+            if data.get("expired") or data["state"] != projects.ACTIVE or not data["coordinating"]:
+                return
+            data["lane"] = lane
+            for other, current in changes.items():
+                if data["coordinating"].get(other) == record["coordinating"][other]:
+                    data["coordinating"][other] = current
+                    changed.append(other)
+
+        projects.update(state, pid, mark, touch=False)
+        if changed:
+            text = "这些专项有变化，请核对是否需要协调：" + "、".join(changed)
+            project_lead.add_receipt(state, pid, "project_progress", text, at=now)
+
     def look(self, record, now) -> None:
         state, pid, lead = Path(self.env.state_dir), record["id"], str(record.get("lead_topic_id") or "")
         if hold(record, now) == "tokens":
@@ -1073,6 +1110,8 @@ class ProjectLoop:
             release_council_ends(state, project_id=pid, log=self.runtime.log)
         if record.get("lead_wakes_paused"):
             return
+        if record.get("coordinating") and projects.autowake_enabled():
+            self.observe(record, now)
         pending = unread(state, pid)
         if pending:
             fewer = topic_first.enabled()
@@ -1142,6 +1181,8 @@ class ProjectLoop:
         owner spoke, the project was opened or opened again). Pinned projects are kept active and not auto-folded. The pause card is not sent and nothing is asked."""
         pid = record["id"]
         self.unstall(record, state)  # Nothing left to do: a reminder of a stall is over.
+        if record.get("coordinating"):
+            return
         if record.get("expired") or projects.is_pinned(record):
             return
         if now - quiet_since(state, record) < projects.idle_seconds():
@@ -1210,7 +1251,9 @@ class ProjectLoop:
         self.waiting.pop(pid, None)
 
         def change(data):
-            if data.get("state") != projects.ACTIVE or data.get("lead_wakes_paused"):
+            if data.get("state") != projects.ACTIVE or data.get("expired"):
+                return
+            if data.get("lead_wakes_paused"):
                 return
             wakes = wakes_of(data)
             data["wakes"] = {"count": wakes["count"] + 1, "streak": wakes["streak"] + 1, "last_at": now,

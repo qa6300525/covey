@@ -378,10 +378,12 @@ class Ops:
         picked, quoted = self.picked(payload), self.quoted_collab(payload)
         gateway = self.collab_ready()
 
-        def who(key):
+        def who(key, optional=False):
             found = checks.participant(state, chat, key)
-            if found is None:
+            if found is None and not optional:
                 raise ValueError(f"{str(key)[:12]} 不能参与协作（不在你的私聊里，或是代答话题）")
+            if found and found.project and "coordinating" in projects.read_record(state, found.project):
+                raise ValueError("幕僚长只协调点名专项，不参与话题协作")
             return found
         mentions = tuple(who(key) for key in picked)
         here = None if room else who(topic)
@@ -394,7 +396,7 @@ class Ops:
             lead = who(str((record.get("integrator") or {}).get("key") or ""))
             quote = collab.Quote(of=(who(str(raw.get("topic_key"))) if raw.get("topic_key") else lead), collab=quoted, integrator=lead)
         elif raw.get("topic_key"):
-            quoted_by = checks.participant(state, chat, str(raw.get("topic_key")))
+            quoted_by = who(str(raw.get("topic_key")), optional=True)
             quote = collab.Quote(of=quoted_by) if quoted_by is not None else None
         integrator = who(str(payload.get("integrator"))) if payload.get("integrator") else None
         route = collab.route(collab.Entry(where=collab.ROOM if room else collab.IN_TOPIC, here=here, mentions=mentions, quote=quote,
@@ -682,6 +684,8 @@ class Ops:
         from covey.app import web_launch
         if not self.runtime.access.is_owner(self.runtime.owner_open_id or ""):
             raise ValueError("只有机器人主人能开话题")
+        if row.get("project_key"):
+            payload = {**payload, "project_key": row["project_key"]}
         return web_launch.launch(self.env, row.get("op_id"), chat, payload, fetch=self.fetch)
 
     def opened_topic(self, row) -> str:
@@ -1276,9 +1280,11 @@ class Ops:
                 raise ValueError(project_clicks.ASK_REFUSED[outcome].format(name=name))
             project_loop.pause_receipt(state, pid, "finish", (projects.read_record(state, pid) or {}).get("pause_ask") or {})
         else:
-            projects.update(state, pid, project_loop.owner_spoke)  # His word: on again if it was folded or stopped.
+            projects.update(state, pid, project_loop.owner_finish)
             project_lead.add_receipt(state, pid, "owner_choice",
                                      WEB_FINISH + (project_loop.CHOICE_CHECKLIST if turn_source.enabled() else ""))
+        if record.get("coordinating"):
+            return "已解除幕僚长的委托，请它总结收尾；原专项继续按各自进度执行"
         return f"已请负责人收尾专项「{name}」：它会总结做完了什么、还有什么没做完，再结束这个专项"
 
     def project_join(self, state, chat, row, payload) -> str:
@@ -1289,6 +1295,9 @@ class Ops:
         only the automatic joins away). Refused, nothing done: a project that is over, the butler's or a lead's topic, a topic of
         another project (moving between projects is not done from the page); one already in it says so, done."""
         record = self.owned_project(state, chat, row, "把话题收进")
+        from covey.app.project_members import check_destination, join_topic
+
+        check_destination(record)
         pid, name = str(record["id"]), str(record.get("name") or "专项")[:30]
         topic = str(row.get("topic_key") or "")
         if not TOPIC_ID.fullmatch(topic):
@@ -1308,8 +1317,6 @@ class Ops:
             return f"这个话题已经在专项「{name}」里了"
         if found is not None:
             raise ValueError(f"这个话题已经在专项「{other}」里，网页上不能在专项之间移动")
-        from covey.app.project_members import join_topic
-
         join_topic(state, pid, topic, why=WEB_JOIN_WHY, by="owner", log=self.runtime.log)  # ValueError: the project ended meanwhile.
         tidy = getattr(self.env, "tidy", None)
         if tidy is not None:
@@ -1323,6 +1330,9 @@ class Ops:
         Optional ``payload.from_project`` checks the topic has not moved elsewhere meanwhile. Held triage questions for the
         source project are escalated to the owner immediately; Feishu cards are redrawn for the new project."""
         record = self.owned_project(state, chat, row, "把话题移入")
+        from covey.app.project_members import check_destination
+
+        check_destination(record)
         to_pid, to_name = str(record["id"]), str(record.get("name") or "专项")[:30]
         topic = str(row.get("topic_key") or "")
         if not TOPIC_ID.fullmatch(topic):

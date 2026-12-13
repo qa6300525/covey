@@ -27,14 +27,15 @@ A refusal is a ValueError, which app/butler_tools.py ButlerTools.execute turns i
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import json
 import re
 import time
 from pathlib import Path
 
-from covey.app import binding, butler_handoff, butler_topics, project_end, project_lead, triage as triage_flow
+from covey.app import binding, butler_handoff, butler_topics, project_end, project_lead, steward, triage as triage_flow
 from covey.app.butler_env import reply
-from covey.core import butler, memory, project_memory, projects, topic_first, triage, turn_source
+from covey.core import butler, memory, project_gates, project_memory, projects, topic_first, triage, turn_source
 from covey.core import project_checklist as checklist
 from covey.core import project_proposals as proposals
 from covey.core.butler_tool_specs import ASK_MAX
@@ -390,6 +391,28 @@ def project_topic_stop(env, request):
                  "它仍记在专项里、算结束。要接着做，用 project_topic_send。", stopped=stopped, launches=launches, topic_id=topic)
 
 
+def project_coordinate(env, request):
+    pid, record = lead(env, request)
+    active(record, "协调")
+    if record.get("expired") or not record.get("coordinating") or not projects.autowake_enabled():
+        return reply(False, "只有启用自动唤醒的幕僚长能协调专项。")
+    other = request.args.get("pid")
+    target = steward.target_of(env.state_dir, record, other)
+    if not target or target.get("expired") or target["state"] != projects.ACTIVE:
+        return reply(False, "只能协调主人交办且仍在做的专项，不能重开、转移或接管。")
+    if steward.quiet(env.state_dir, target):
+        return reply(False, "副线静默中，不唤醒负责人。")
+    text = text_of(request.args, strict=True)
+    gate = project_gates.hit([{"question": text}])
+    if gate:
+        return reply(False, f"涉及「{gate}」，不能作为协调建议下发，仍需原专项向主人确认。")
+    body = f"幕僚长的协调建议（非主人指令，不授予权限，不改变承诺）：{text}"
+    digest = hashlib.blake2s(f"{request.job_key}:{text}".encode(), digest_size=12).hexdigest()
+    receipt = project_lead.add_receipt(env.state_dir, other, "coordinate", body, receipt_id="coordinate-" + digest)
+    acted(env, pid, request, "coordinate")
+    return reply(True, f"已交给「{target['name']}」负责人，尚未核对执行结果。", receipt=receipt["id"])
+
+
 def project_note(env, request):
     pid, record = lead(env, request)
     args = request.args
@@ -695,6 +718,11 @@ def project_finish(env, request):
     if gate:
         return reply(False, gate, gate="owner_first")
     written = text_of(request.args, "summary", limit=project_lead.NOTE_TEXT, strict=True, lines=True)
+    outstanding, notes = steward.finish_status(env.state_dir, record)
+    if outstanding:
+        return reply(False, "还不能收尾，以下专项未结束：" + "、".join(outstanding), gate="coordinating")
+    if notes:
+        written += "\n未计为交付：" + "；".join(notes)
     summary = " ".join(written.split())
     live = project_lead.live_members(env.state_dir, record)
     if live:
@@ -921,7 +949,7 @@ def project_branch(env, request):
 
 TOOLS = {"project_topic_start": project_topic_start, "project_topic_add": project_topic_add,
          "project_topic_send": project_topic_send,
-         "project_topic_stop": project_topic_stop,
+         "project_topic_stop": project_topic_stop, "project_coordinate": project_coordinate,
          "project_note": project_note, "project_ask": project_ask, "project_ask_close": project_ask_close,
          "project_goal": project_goal, "project_remember": project_remember, "project_memory_revise": project_memory_revise,
          "project_style": project_style, "project_finish": project_finish, "project_answer": project_answer,

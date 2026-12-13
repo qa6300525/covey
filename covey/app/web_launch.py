@@ -244,6 +244,14 @@ def launch(env, op_id, chat, payload, fetch=None) -> str:
     record = read_object(path)
     if record.get("answer"):
         return record["answer"]
+    if payload.get("project_key"):
+        from covey.app.project_members import check_destination
+        from covey.core import projects
+
+        target = projects.read_record(env.state_dir, str(payload["project_key"]))
+        if target.get("chat_id") != chat or projects.state_of(target) not in (projects.ACTIVE, projects.PAUSED):
+            raise ValueError("目标专项不存在或已经结束")
+        check_destination(target)
     if not record.get("plan"):
         record = {"op_id": op_id, "chat_id": chat, "title": _title(text), "why": "你在网页上开的", "plan": plan_of(env, ctx, chat, payload),
                   "at": time.time(), "sequence": 0}

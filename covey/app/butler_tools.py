@@ -28,7 +28,8 @@ from pathlib import Path
 
 from covey.app import model_probe, pins, project_tools
 from covey.app.launch_models import available_models
-from covey.core import board_read, model_health
+from covey.core import board_read, model_health, projects
+from covey.core.butler_tool_specs import STEWARD_NAMES
 from covey.core.board_read import PRIORITY, TOOLS_AGE, job_number, topic_jobs, topic_questions
 from covey.app.answers import AnswerIncomplete, answer_fields
 from covey.app.butler_env import reply
@@ -222,6 +223,9 @@ class ButlerTools:
             return reply(False, REFUSED)
         if request.tool not in self.handlers:
             return reply(False, f"Bridge 没有工具 {request.tool}：这次调用没有执行。")
+        if request.tool not in STEWARD_NAMES and "coordinating" in projects.lead_record(
+                self.env.state_dir, record["topic_id"], chat):
+            return reply(False, "幕僚长不直接操作话题或替主人答题，请用 project_coordinate 协调负责人。")
         return None
 
 

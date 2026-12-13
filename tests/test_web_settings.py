@@ -444,6 +444,23 @@ class WebSettingsTest(UnifiedCase):
         with mock.patch.object(access, "owner_chat", return_value="oc_dm"):
             return self.ops.run({"kind": "launch", "op_id": op_id, "payload": payload})
 
+    def test_steward_launch_rejected_before_card_or_topic(self):
+        from covey.core import projects
+
+        state = self.ctx.state_dir
+        group = projects.new_record(chat_id="oc_dm", name="幕僚长")
+        projects.create(state, {**group, "coordinating": {}})
+        model = self.snap()["launch"]["models"][-1]
+        sent = self.app.messenger.create_and_send_card = mock.Mock(return_value=("card1", "om_root1"))
+        before = set((state / "topics").glob("*/topic.json"))
+        status, words = self.launch(text="不该开", project_key=group["id"], model=model["key"],
+                                    effort=model["start_budget"], workspace="docs", run_mode="direct", redaction="off")
+        self.assertNotEqual(status, "done")
+        self.assertIn("幕僚长", words)
+        sent.assert_not_called()
+        self.assertFalse((state / "web" / "launches" / "op-l1.json").exists())
+        self.assertEqual(set((state / "topics").glob("*/topic.json")), before)
+
     def test_a_launch_from_the_page_opens_a_topic_that_starts_at_once_and_is_remembered(self):
         from covey.app.launch import launch_defaults
         from covey.core.jobs import find_job_record

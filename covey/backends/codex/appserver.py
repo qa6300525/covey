@@ -194,14 +194,15 @@ def server_flags(ctx, *, remote: bool = False) -> list:
     """The app server's -c switches after its thread limit: the non-blocking question on, as before; a remote-execution
     turn's (``remote=True``, ``remote_exec.remote_server_flags``): all local tools, browser, hooks, plugins, memories
     and apps off without re-reading disk config; a CONSULT turn's (backends/codex/consult.py FLAGS) instead: apps,
-    plugins, memories, hooks and the question off; a READ, LOOK or LEAD turn's (READING_FLAGS): apps, plugins, memories
-    and hooks off, the question on; a 代答 turn's or a gateway model's turn's (``PROXY_FLAGS``,
+    plugins, memories, hooks and the question off; a READ, LOOK or LEAD turn's: apps, plugins, memories
+    and hooks off, the question on except for LEAD (project_ask); a 代答 turn's or a gateway model's turn's (``PROXY_FLAGS``,
     ``options["model_provider"]``): the question on and Codex's memories neither read into the turn nor made by this
     server (T1167)."""
     if remote:
         return remote_exec.remote_server_flags(ctx)
     limit = ctx.options.get(TOOL_LIMIT)
-    flags = (consult.FLAGS if limit == CONSULT else consult.READING_FLAGS if limit in (READ, LOOK, LEAD)
+    flags = (consult.FLAGS if limit == CONSULT else consult.LEAD_FLAGS if limit == LEAD
+             else consult.READING_FLAGS if limit in (READ, LOOK)
              else PROXY_FLAGS if limit == PROXY or ctx.options.get("model_provider") else (QUESTION_FLAG,))
     return [part for flag in flags for part in ("-c", flag)]
 

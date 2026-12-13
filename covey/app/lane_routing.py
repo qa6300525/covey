@@ -26,6 +26,8 @@ def effective_topic_lane(state_dir, topic_id: str) -> str:
     found = projects.topic_project(state, tid)
     if found is not None:
         record = projects.read_record(state, found.id)
+        if record.get("coordinating"):
+            return projects.coordination_lane(state, record)
         project_lane = projects.lane_of(record)
         if project_lane:
             return project_lane
@@ -188,6 +190,8 @@ def should_suppress_project_dm(state_dir, record: dict | None, *, now=None) -> b
     """Whether project-level proactive DM notifications (e.g. pause ask cards) should be suppressed."""
     if not lanes.in_quiet_window(now, state_dir=state_dir):
         return False
+    if record and record.get("coordinating"):
+        return projects.coordination_lane(state_dir, record) == lanes.SIDE
     return projects.effective_lane(record) == lanes.SIDE
 
 

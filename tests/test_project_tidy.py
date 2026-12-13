@@ -374,8 +374,11 @@ class AutoJoinTest(TidyCase):
     def test_a_project_just_made_takes_in_the_recent_topics_the_judge_is_sure_of(self):
         member = self.topic("一轮")
         pid = self.project("DataLab Prompt 优化", [member])
-        other = self.project("别的专项", [self.topic("别的一轮")])
+        another = self.topic("别的一轮")
+        other = self.project("别的专项", [another])
         sure, unsure = self.gisted(A, {"essence": B}), self.gisted("杂事", {"essence": "杂事"})
+        # The judge's numbered verdict is about these candidates, regardless of which second each was created.
+        self.see(lambda: [member, another, sure, unsure])
         self.verdicts.append({"suggestions": [
             {"kind": "join", "topic": 1, "project": 1, "why": "同一件事", "confidence": 0.95},
             {"kind": "join", "topic": 2, "project": 1, "why": "沾边", "confidence": 0.5}]})

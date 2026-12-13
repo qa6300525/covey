@@ -492,7 +492,16 @@ DOWNGRADE_TOOL = {
     "input_schema": {"type": "object", "required": ["why"], "properties": {
         "why": {"type": "string", "description": "一句话：为什么只有一条线（最多 200 字）"}}}}
 TOPIC_FIRST_TOOLS = (DOWNGRADE_TOOL,)
-PROJECT_NAMES = tuple(tool["name"] for tool in PROJECT_TOOLS + TRIAGE_TOOLS + CHECKLIST_TOOLS + TOPIC_FIRST_TOOLS)
+STEWARD_TOOLS = (
+    {"name": "project_coordinate",
+     "description": "仅幕僚长：在原授权和承诺内向点名专项的负责人发协调建议，不是主人授权，不代答。",
+     "input_schema": {"type": "object", "required": ["pid", "text"], "properties": {
+         "pid": {"type": "string", "description": "主人交办列表中的专项完整 id"},
+         "text": {"type": "string", "description": "必要事实、可逆的下一步和需核对的结果"}}}},
+)
+STEWARD_NAMES = frozenset({"project_coordinate", "project_goal", "project_note", "project_ask", "project_ask_close",
+                           "project_checklist", "project_finish"})
+PROJECT_NAMES = tuple(tool["name"] for tool in PROJECT_TOOLS + TRIAGE_TOOLS + CHECKLIST_TOOLS + TOPIC_FIRST_TOOLS + STEWARD_TOOLS)
 LEAD_ASK_TOOL = "project_ask"
 
 
@@ -529,6 +538,8 @@ START_PROJECT = {"type": "boolean", "description": START_WHEN + START_HOW}
 OPEN_WHEN = ("有终点、要拆成几条互相咬合的线、并且占管家规则里开专项那条的五种情形之一，或主人直接说“开个专项”“转成专项”时"
              "填 true：开一个专项，由它的负责人去开专项的话题；只有一条线的、讲措辞口味要主人反复微调的开普通话题，不填。")
 START_PROJECT_FIRST = {"type": "boolean", "description": OPEN_WHEN + START_HOW}
+COORDINATE = {"type": "array", "minItems": 2, "items": {"type": "string"},
+              "description": "仅幕僚长：主人点名的专项完整 id"}
 START_TOPICS = {"type": "array", "items": {"type": "string"},
                 "description": "只在 project 为 true 时用：主人要收进这个专项的已有话题，T 号（如 T531）或话题 id，一个一项。"
                                "它们会直接挂进专项、交给负责人跟进，正在跑的不打断，等主人回答的问题仍归主人；"
@@ -585,7 +596,8 @@ def project_butler_tools(tools, tidy=False, first=False, lane_on=False) -> tuple
     changed = []
     start, send = (START_PROJECT_FIRST, SEND_PROJECT_FIRST) if first else (START_PROJECT, SEND_PROJECT)
     for tool in tools:
-        extra = {"topic_start": {"project": start, "topics": START_TOPICS, **({"lane": START_LANE} if lane_on else {})},
+        extra = {"topic_start": {"project": start, "topics": START_TOPICS, "coordinate": COORDINATE,
+                                 **({"lane": START_LANE} if lane_on else {})},
                  "topic_send": {"project": send}}.get(tool["name"])
         if extra is not None:
             schema = tool["input_schema"]
@@ -609,6 +621,14 @@ def lead_tools(environ=None) -> tuple:
     triage = environ is not None and str(cenv.get(TRIAGE_ENV, "", environ)).strip() == "1"
     collab = environ is not None and str(cenv.get(COLLAB_ENV, "", environ)).strip() == "1"
     asked = tuple(map(with_evidence, TRIAGE_TOOLS)) if collab else TRIAGE_TOOLS
+    if environ is not None:
+        from covey.core import butler, projects
+
+        state = cenv.get(butler.STATE_ENV, "", environ)
+        pid = cenv.get(LEAD_ENV, "", environ)
+        if state and pid and "coordinating" in projects.read_record(state, pid):
+            allowed = PROJECT_TOOLS + (CHECKLIST_TOOLS if collab else ())
+            return STEWARD_TOOLS + tuple(tool for tool in allowed if tool["name"] in STEWARD_NAMES)
     tools = PROJECT_TOOLS
     if environ is not None and str(cenv.get(AUTOWAKE_ENV, "", environ)).strip() != "1":
         tools = tuple({**tool, "description": tool["description"].replace(WOKEN, NOT_WOKEN)}

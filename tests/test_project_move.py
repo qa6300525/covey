@@ -565,6 +565,20 @@ class MoveTriageTest(MoveCase):
 
 
 class WebProjectMoveTest(MoveCase):
+    def test_steward_and_expired_destination_never_detach_the_source(self):
+        write_topic(self.state, topic_id=OTHER, chat_id=CHAT, harness_id="claude")
+        for changes, reason in (({"expired": True}, "过期"), ({"expired": False, "coordinating": {}}, "幕僚长")):
+            projects.update(self.state, DEST_PID, lambda record: record.update(changes))
+            with self.assertRaisesRegex(ValueError, reason):
+                project_members.join_topic(self.state, DEST_PID, OTHER, by="owner")
+            with self.assertRaisesRegex(ValueError, reason):
+                project_members.move_topic(self.state, PID, DEST_PID, TOPIC)
+            ack = self.run_move("op-block-" + str(len(self.web.outbox)))
+            self.assertIn(reason, ack["message"])
+            self.assertIsNone(projects.topic_project(self.state, OTHER))
+            self.assertEqual(projects.topic_project(self.state, TOPIC).id, PID)
+            self.assertFalse(self.receipts(DEST_PID))
+
     def test_web_move_happy_path_with_checklist_and_card_mark(self):
         projects.update(
             self.state,

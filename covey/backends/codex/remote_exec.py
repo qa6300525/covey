@@ -591,6 +591,7 @@ def remote_server_flags(ctx) -> list[str]:
         "memories.generate_memories=false",
         "memories.use_memories=false",
         'web_search="disabled"',
+        "features.default_mode_request_user_input=false" if ctx.options.get(TOOL_LIMIT) == LEAD else
         "features.default_mode_request_user_input=true",
     ])
     return [part for flag in flags for part in ("-c", flag)]

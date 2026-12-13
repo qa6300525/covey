@@ -30,7 +30,7 @@ import sys
 import time
 from pathlib import Path
 
-from covey.app import project_context
+from covey.app import project_context, steward
 from covey.app.prompts import project_memory_lines
 from covey.app.triage_view import pack_block
 from covey.core import (board_read, butler, collab, devices, model_health, project_checklist, project_library,
@@ -41,7 +41,7 @@ from covey.core.checkpoint import ASK_SHORT, read_checkpoint, turn_summary
 from covey.core.harness import CONSULT, LEAD, PROXY, READ, TOOL_LIMIT
 from covey.core.jobs import job_key, job_path, read_job_record, topic_job_records
 from covey.core.locks import resource_lock
-from covey.core.state import epoch_seconds, read_object, write_json
+from covey.core.state import epoch_seconds, read_for_write, read_object, write_json
 from covey.core.statuses import ENDED, RUNNING
 from covey.core.text import cut, kept_lines, last_line, stamp  # noqa: F401  (last_line: app/project_loop.py)
 from covey.core.topics import topic_file, topic_label, topic_title
@@ -58,6 +58,8 @@ TEXT = 200  # Characters of one goal, decision or memory entry (a note's copy in
 NOTE_TEXT = 600  # 字 of one note or finish summary (project_note, project_finish), counted with zi_count.
 LINE = 120
 INBOX_ROWS = 20
+RECEIPT_CHARS = 500
+RECEIPT_TAG_CHARS = 20
 GOOD_ENDS = frozenset({"done", "waiting_user", "continued"})  # A turn that took its inbox and answered.
 
 # What the lead may do itself, on any Harness: read and search, and its Bridge tools; it changes nothing and runs no command
@@ -328,22 +330,34 @@ def inbox_dir(state_dir, project_id) -> Path:
     return projects.folder(state_dir) / project_id / "inbox"
 
 
-def add_receipt(state_dir, project_id, kind, text, thread="", at=None, relayed=False, outcome="",
-                owner_stopped=False, checklist_affected=()) -> dict:
+def _receipt_fields(relayed=False, outcome="", owner_stopped=False, checklist_affected=()):
+    affected = [str(x)[:16] for x in checklist_affected if x]
+    return {**({"relayed": True} if relayed else {}),
+            **({"outcome": str(outcome)[:RECEIPT_TAG_CHARS]} if outcome else {}),
+            **({"owner_stopped": True} if owner_stopped else {}),
+            **({"checklist_affected": affected} if affected else {})}
+
+
+def add_receipt(state_dir, project_id, kind, text, thread="", at=None, *, receipt_id="", **details) -> dict:
     """One receipt in the inbox (what a member's turn did, a question held, what the owner said in a member topic): a file of
     its own, named in the order they came, so writers never share one. ``relayed``: the member turn's result went to the
     owner already (app/project_loop.py after_runner), kept only when true. ``outcome``: optional terminal status of ``thread_end``.
     ``owner_stopped``: true when the owner manually stopped a member turn (never auto-wakes the lead).
     ``checklist_affected``: unmet checklist item ids whose delivering topic moved away (kept only when non-empty)."""
     stamp = now_of(at)
-    affected = [str(x)[:16] for x in checklist_affected if x]
-    item = {"id": f"{int(stamp * 1000):013d}-{secrets.token_hex(2)}", "kind": str(kind)[:20], "thread": str(thread or ""),
-            "text": " ".join(str(text or "").split())[:500], "at": stamp, "taken_by": "",
-            **({"relayed": True} if relayed else {}),
-            **({"outcome": str(outcome)[:20]} if outcome else {}),
-            **({"owner_stopped": True} if owner_stopped else {}),
-            **({"checklist_affected": affected} if affected else {})}
-    write_json(inbox_dir(state_dir, project_id) / (item["id"] + ".json"), item, ensure_ascii=False, indent=1)
+    item = {"id": receipt_id or f"{int(stamp * 1000):013d}-{secrets.token_hex(2)}",
+            "kind": str(kind)[:RECEIPT_TAG_CHARS], "thread": str(thread or ""),
+            "text": " ".join(str(text or "").split())[:RECEIPT_CHARS], "at": stamp, "taken_by": "", **_receipt_fields(**details)}
+    path = inbox_dir(state_dir, project_id) / (item["id"] + ".json")
+    if receipt_id:
+        # A replay must not clear taken_by after a lead has read the original.
+        with resource_lock("record", path):
+            existing = read_for_write(path)
+            if existing:
+                return existing
+            write_json(path, item, ensure_ascii=False, indent=1)
+        return item
+    write_json(path, item, ensure_ascii=False, indent=1)
     return item
 
 
@@ -664,6 +678,14 @@ def state_pack(state_dir, record, key, *, full, receipts=None, since=None, redac
         receipts = take_receipts(state_dir, record["id"], key)
     collab_on = turn_source.enabled()
     out = [f"[专项状态：{record.get('name') or record['id']}]"]
+    if "coordinating" in record:
+        out.append(steward.brief(state_dir, record))
+    elif not record.get("expired") and record.get("chat_id") and any(
+            row.get("state") == projects.ACTIVE and not row.get("expired") and record["id"] in row.get("coordinating", ())
+            for row in projects.records(state_dir, record["chat_id"])):
+        out.append("幕僚长正在跟进。跨专项阻塞、新证据或交付有变化，用 project_note 写清事实和所需协调，"
+                   "kind=milestone、report=false，普通确认不记里程碑。协调建议不是主人指令，不改变授权或承诺。"
+                   "共同取舍交给幕僚长合并问；本专项要主人本人定的事仍用 project_ask，已问过的不重问。")
     if full:
         out.append("目标和完成标准：\n" + (record.get("goal") or "（主人没有写目标：第一轮先问清楚，或按专项名推断）")
                    + ("\n你写下的（project_goal）：" + lead_goal(record) if lead_goal(record) else ""))
@@ -869,8 +891,11 @@ def lead_turn(ctx, job, prompt, session_id, log, release, now=None):
     except Exception as exc:  # noqa: BLE001 - the turn goes on with the rules alone
         log(f"lead state pack unavailable job=#{job.job_id}: {type(exc).__name__}")
         pack = "[专项状态暂时读不到：先用 topic_read 看话题]"
-    rules = (lead_rules(record.get("style"), state_dir=ctx.state_dir) if full
-             else lead_resume_rules(record.get("style"), state_dir=ctx.state_dir))
+    if "coordinating" in record:
+        rules = steward.RULES
+    else:
+        rules = (lead_rules(record.get("style"), state_dir=ctx.state_dir) if full
+                 else lead_resume_rules(record.get("style"), state_dir=ctx.state_dir))
     note = ANSWER_NOTE if str(job.message_id or "").startswith("answer-") else ""
     return ctx, "\n\n".join(part for part in (rules, pack, note, prompt) if part)
 

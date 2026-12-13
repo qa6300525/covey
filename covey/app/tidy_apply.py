@@ -52,7 +52,7 @@ class Applier:
 
         state, topic, pid = Path(ctx.state_dir), made["topics"][0], made["project"]
         try:
-            record = join_topic(state, pid, topic, why=made.get("why") or "", by=by, log=self.runtime.log, from_tidy=True)
+            record = join_topic(state, pid, topic, why=made.get("why") or "", by=by, log=self.runtime.log)
         except (ValueError, KeyError) as exc:
             self.runtime.log(f"project tidy join skipped topic={topic[:12]}: {exc}")
             return False
@@ -81,6 +81,10 @@ class Applier:
         from covey.app.project_members import join_topic, leave_topic
 
         state, kind, pid = Path(ctx.state_dir), record["kind"], record.get("project") or ""
+        current = projects.read_record(state, pid) if pid else {}
+        if "coordinating" in current or any("coordinating" in projects.read_record(state, other)
+                                           for other in record.get("projects", ()) if other != pid):
+            return False, "幕僚长不参与整理专项"
         if kind == proposals.CREATE:
             room = project_loop.make_room(state, self.runtime.log)
             if not room.ok:
@@ -94,7 +98,6 @@ class Applier:
             return ok, "已归进" if ok else "没归进去：话题或专项已经变了"
         if kind == proposals.LEAVE:
             return True, self.leave(ctx, chat, record["topics"][0], pid)
-        current = projects.read_record(state, pid)
         if not current or current.get("state") not in (projects.ACTIVE, projects.PAUSED):
             return False, "这个专项已经结束了"
         if kind == proposals.RENAME:
@@ -171,7 +174,7 @@ class Applier:
     def fold(state, pid) -> None:
         """收起: a project with nothing to do, folded away as the idle fold does it (app/project_loop.py rest)."""
         def change(data):
-            if data.get("state") == projects.ACTIVE and not data.get("expired"):
+            if data.get("state") == projects.ACTIVE and not data.get("expired") and "coordinating" not in data:
                 data["state"], data["state_reason"] = projects.PAUSED, projects.IDLE
                 data["idle"] = {"at": time.time(), "days": 0, "by": "tidy"}
                 data.pop("stall", None)

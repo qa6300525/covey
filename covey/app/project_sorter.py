@@ -244,6 +244,8 @@ class Verdict:
 def project_rows(state, records, topics_by_id) -> list:
     rows = []
     for index, record in enumerate(records, 1):
+        if "coordinating" in record:
+            continue
         essences = []
         for topic in record.get("threads") or ():
             item = topics_by_id.get(topic)
@@ -303,6 +305,8 @@ def parse(text, records, items, *, focus=None, run="", source="tidy") -> list:
         topic = _index(raw.get("topic"), size_t)
         topics = [items[i - 1].topic for i in _indexes(raw.get("topics"), size_t)]
         project = _index(raw.get("project"), size_p)
+        if project and "coordinating" in records[project - 1]:
+            continue
         pid = records[project - 1]["id"] if project else ""
         common = {"why": raw.get("why"), "confidence": confidence, "run": run, "source": source, "now": now}
         try:
@@ -323,7 +327,7 @@ def parse(text, records, items, *, focus=None, run="", source="tidy") -> list:
                 made = proposals.new_proposal(kind, topics=[item.topic], project=pid, **common)
             elif kind == proposals.MERGE:
                 chosen_records = [records[i - 1] for i in _indexes(raw.get("projects"), size_p)]
-                if len(chosen_records) < 2:
+                if len(chosen_records) < 2 or any("coordinating" in row for row in chosen_records):
                     continue
                 # Never propose cancelling a pinned project (projects[1:]) or auto-merging two pinned projects.
                 if any(projects.is_pinned(record) for record in chosen_records[1:]):

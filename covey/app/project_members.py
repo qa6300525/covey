@@ -18,7 +18,6 @@ from __future__ import annotations
 import re
 import time
 from collections import namedtuple
-from contextlib import nullcontext
 from pathlib import Path
 
 from covey.app import project_clicks, project_facts, project_lead, revisits
@@ -83,7 +82,14 @@ JOINED, LEFT = "joined", "left"  # The receipts the lead gets.
 BY_WORDS = {"start": "建专项时", "tidy": "整理专项", "rule": "整理专项", "lead": "负责人", "butler": "管家", "owner": "主人"}
 
 
-def join_topic(state, pid, topic, *, why="", by="tidy", log=None, from_tidy=False) -> dict:
+def check_destination(record):
+    if "coordinating" in record:
+        raise ValueError("幕僚长只协调专项，不能接管话题")
+    if record.get("expired"):
+        raise ValueError("这个专项已过期")
+
+
+def join_topic(state, pid, topic, *, why="", by="tidy", log=None) -> dict:
     """An ordinary topic becomes a topic of project ``pid``: ``project`` {id, role thread} in its topic.json (under its topic lock),
     in the record's ``threads`` (so the board and the Pins show it in the project's cell, core/projects.py cells), a line of
     its ``joins`` (the card's 归入记录, ``by`` who took it in) and a ``joined`` receipt in the lead's inbox; a project folded
@@ -96,11 +102,10 @@ def join_topic(state, pid, topic, *, why="", by="tidy", log=None, from_tidy=Fals
     if not record or projects.state_of(record) not in (projects.ACTIVE, projects.PAUSED):
         raise ValueError("这个专项已经结束了")
     added = False
-    # Like move_topic, take the topic lock first. Only 整理 must serialize membership writes with expiry.
-    with topic_lock(topic_ctx(state, topic)), (projects.lock_records(state, pid) if from_tidy else nullcontext()):
+    # Serialize all membership writes with expiry, taking the topic lock first as move_topic does.
+    with topic_lock(topic_ctx(state, topic)), projects.lock_records(state, pid):
         record = projects.read_record(state, pid)
-        if from_tidy and record.get("expired"):
-            raise ValueError("这个专项已过期")
+        check_destination(record)
         if not record or projects.state_of(record) not in (projects.ACTIVE, projects.PAUSED):
             raise ValueError("这个专项已经结束了")
         found = projects.topic_project(state, topic)
@@ -192,6 +197,7 @@ def move_topic(state, from_pid, to_pid, topic, *, why="", by="owner", log=None) 
             dst = projects.read_record(state, to_pid)
             if not dst or projects.state_of(dst) not in (projects.ACTIVE, projects.PAUSED):
                 raise ValueError("目标专项已经结束了，不能移入话题")
+            check_destination(dst)
             found = projects.topic_project(state, topic)
             if found is None:
                 raise ValueError("这个话题现在不在任何专项里")

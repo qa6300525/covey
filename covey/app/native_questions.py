@@ -19,7 +19,7 @@ from covey.core.roster import LIVE_QUESTIONS
 from covey.cards.question_cards import question_element
 from covey.app import butler_relay
 from covey.app.triage import LEAD
-from covey.core import triage as triage_state
+from covey.core import butler, triage as triage_state
 from covey.app.question_display import question_card_lock
 from covey.core.state import write_private_text
 from covey.core.store import directory_store, transition_question
@@ -50,6 +50,10 @@ class NativeQuestions:
     def dispatch(self, ctx, job, kind, data, rpc, *, defer_question=False):
         """A backend question, or the end of the turn or task that its pending questions depend on."""
         if kind == "question":
+            if not defer_question and butler.is_lead(job.topic_id, job.chat_id):
+                if rpc is not None:
+                    rpc.reject_question(data["request_id"], "负责人请使用 project_ask 向主人提问")
+                return
             if not defer_question and rpc is not None and self.refused_in_proxy_topic(ctx, job, data, rpc):
                 return
             registered = self.register(ctx, job, data, rpc, defer_question=defer_question)

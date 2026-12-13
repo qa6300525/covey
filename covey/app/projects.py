@@ -29,7 +29,7 @@ import time
 from pathlib import Path
 
 from covey.app import (butler_harness, dispatch_cards, lead_harness, project_cards, project_facts, project_lead, project_loop,
-                       revisits)
+                       revisits, steward)
 from covey.app.project_clicks import topic_ctx
 from covey.app.project_members import GATHERED_NOTE, topic_line, wanted_topics
 from covey.app.butler_env import arg_text, reply
@@ -38,7 +38,7 @@ from covey.core import dispatch_records as drecords
 from covey.core import env as cenv
 from covey.core import butler, butler_opened, butler_settings, devices, lanes, placement, project_proposals, projects
 from covey.core.card_sequence import file_card, reserve
-from covey.core.jobs import topic_job_records
+from covey.core.jobs import find_job_record, topic_job_records
 from covey.core.locks import LOCK, resource_lock, topic_lock
 from covey.core.loops import every
 from covey.core.state import read_object, write_json
@@ -473,7 +473,7 @@ class Projects:
                     else self.branched(state, record) if origin.get("kind") == "branch"
                     else self.started(state, record))
             project_lead.add_receipt(state, pid, "start", text, thread=origin.get("topic_id") or "")
-            if project_proposals.enabled():
+            if project_proposals.enabled() and "coordinating" not in record:
                 project_proposals.queue_sweep(state, pid)  # The recent topics that belong in it join too (app/tidy_realtime.py sweep).
         return True
 
@@ -722,12 +722,26 @@ class Projects:
             lead = lead_wanted(env, args, plan, settings.redaction)
             if isinstance(lead, str):
                 return reply(False, lead)
-            room = project_loop.make_room(state, env.runtime.log)
+            words = butler_handoff.asked(state, request.job_key).words
+            scope = {}
+            if "coordinate" in args:
+                job = find_job_record(state, request.job_key)
+                if (not job or job.get("chat_id") != chat or not project_lead.owner_message(job)
+                        or not env.runtime.access.owner_turn(chat, job.get("sender_id"))):
+                    return reply(False, "只有主人本人可以把专项交给幕僚长。")
+                if args.get("topics"):
+                    return reply(False, "幕僚长只协调已有专项，不把话题收进来。")
+                try:
+                    scope = steward.assign(state, chat, args["coordinate"], words)
+                except ValueError as exc:
+                    return reply(False, str(exc))
+            room = project_loop.make_room(state, env.runtime.log, keep=scope)
             if not room.ok:
+                if scope:
+                    return reply(False, "在做专项已满，不能收起交办名单里的专项来腾位置。这次没开幕僚长。")
                 return reply(False, room.words + "。这次没开；也可以把这件事当普通话题开（topic_start 不带 project）。")
             joins, refused = wanted_topics(env, chat, args.get("topics"))
             title, prompt = arg_text(args.get("title"), 40), arg_text(args.get("prompt"))
-            words = butler_handoff.asked(state, request.job_key).words
             requested_lane = lanes.normalize(args.get("lane")) or (lanes.SIDE if lanes.enabled() else "")
             made = projects.new_record(
                 chat_id=chat, name=title, goal=prompt, project_id=pid, lane=requested_lane,
@@ -735,6 +749,9 @@ class Projects:
                         "workdir": plan["workdir"], "why": arg_text(args.get("why"), 200), "text": words or prompt,
                         **({"topics": joins} if joins else {}), **({"refused": refused} if refused else {}),
                         **({"lead": lead} if lead else {})})
+            if scope:
+                made.update(coordinating=scope, name_by="owner")
+                made["lane"] = projects.coordination_lane(state, made)
             made["steps"] = {"record": round(time.time(), 3)}
             ask = dispatch_cards.ask_of(env, state, request.job_key)
             asked = dispatch_cards.request_words(state, request.job_key)
@@ -746,7 +763,8 @@ class Projects:
         record = projects.read_record(state, pid) or record
         sent = bool(projects.card_message(record))
         note = {"request": request.id, "job_key": request.job_key, "chat_id": chat, "project_id": pid, "at": time.time()}
-        text = (f"已开专项「{record.get('name')}」（{pid}）：负责人会开话题去做，专项卡在聊天区，进展看卡；不用等它做完。"
+        how = "幕僚长会跟进指定专项" if record.get("coordinating") else "负责人会开话题去做"
+        text = (f"已开专项「{record.get('name')}」（{pid}）：{how}，专项卡在聊天区，进展看卡；不用等它做完。"
                 if done else f"专项「{record.get('name')}」已建（{pid}），"
                              f"{'' if sent else '专项卡还没发出去，'}有一步没做完，Bridge 会自己补；不要再开一次。")
         text += project_loop.room_words(room)

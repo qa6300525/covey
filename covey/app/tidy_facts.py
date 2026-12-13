@@ -92,7 +92,7 @@ def latest(conclusions) -> str:
 def foldable(state, pid) -> bool:
     """Whether project ``pid`` is active, not pinned, and nothing of it runs or waits for the owner (so folding it away loses nothing)."""
     record = projects.read_record(state, pid)
-    if record.get("expired") or record.get("state") != projects.ACTIVE or projects.is_pinned(record):
+    if "coordinating" in record or record.get("expired") or record.get("state") != projects.ACTIVE or projects.is_pinned(record):
         return False
     topics = [record.get("lead_topic_id"), *(record.get("threads") or ())]
     return not any(job.get("status") in RUNNING or job.get("status") == "waiting_user"
@@ -113,14 +113,14 @@ def judge_tools(env) -> tuple:
 
 def live_projects(state, chat) -> list:
     return [record for record in projects.records(state, chat)
-            if not record.get("expired") and record.get("state") in (projects.ACTIVE, projects.PAUSED)]
+            if "coordinating" not in record and not record.get("expired") and record.get("state") in (projects.ACTIVE, projects.PAUSED)]
 
 
 def recent_topics(state, chat, now, *, scope="", records=()) -> list:
     """The topics a 整理 looks at, the latest first: those with a turn in the last days, and every topic of a live project."""
     window = now - proposals.number("days") * 86400
     members = {topic for record in records for topic in record.get("threads") or ()}
-    excluded = {topic for project in projects.records(state, chat) if project.get("expired")
+    excluded = {topic for project in projects.records(state, chat) if project.get("expired") or "coordinating" in project
                 for topic in (project.get("lead_topic_id"), *(project.get("threads") or ()))}
     latest = {}
     for _, record in directory_store(jobs_dir(state)).query(chat_id=chat):

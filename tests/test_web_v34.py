@@ -70,6 +70,28 @@ class ProjectStopTest(V34Case):
         self.assertEqual(self.reload()["state"], projects.ACTIVE)
 
 
+class StewardWebTest(V34Case):
+    def test_expire_restore_does_not_revive_delegation(self):
+        projects.update(self.state, PID, lambda r: r.update(coordinating={"abcdef123456": "prior"}))
+        for i, expired in enumerate((True, False)):
+            ack = self.run_op("project_expire", f"op-expire{i}", project=PID, expired=expired)
+            self.assertEqual(ack["state"], "done", ack)
+            self.assertEqual(self.reload()["coordinating"], {})
+
+    def test_web_finish_releases_only_the_delegation_and_writes_owner_choice(self):
+        from covey.app import project_loop
+
+        child = projects.create(self.state, projects.new_record(chat_id=CHAT, name="目标"))[0]
+        projects.update(self.state, PID, lambda r: r.update(coordinating={child["id"]: "prior"}))
+        ack = self.run_op("project_finish", "op-finish", project=PID)
+        self.assertEqual(ack["state"], "done", ack)
+        self.assertIn("解除", ack["message"])
+        self.assertEqual(self.reload()["coordinating"], {})
+        self.assertEqual(projects.read_record(self.state, child["id"])["state"], projects.ACTIVE)
+        receipt, = project_loop.unread(self.state, PID)
+        self.assertEqual(receipt["kind"], "owner_choice")
+
+
 class ProjectFinishTest(V34Case):
     def setUp(self):
         super().setUp()

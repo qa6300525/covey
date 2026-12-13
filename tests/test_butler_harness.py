@@ -136,8 +136,13 @@ class LeadLimitTest(Case):
         appserver.start_turn(rpc, SimpleNamespace(inputs=SimpleNamespace(attachments=())),
                              self.ctx(**{TOOL_LIMIT: LEAD}), "hi", None)
         self.assertEqual(sent["sandboxPolicy"], {"type": "readOnly"})
-        flags = appserver.server_flags(self.ctx(**{TOOL_LIMIT: LEAD}))
-        self.assertEqual(flags, [part for flag in appserver.consult.READING_FLAGS for part in ("-c", flag)])
+        for remote in (False, True):
+            for limit in (LEAD, READ, LOOK):
+                flags = appserver.server_flags(self.ctx(**{TOOL_LIMIT: limit}), remote=remote)
+                question = [flag for flag in flags if flag.startswith("features.default_mode_request_user_input=")]
+                self.assertEqual(question, ["features.default_mode_request_user_input=" + ("false" if limit == LEAD else "true")])
+                if not remote:
+                    self.assertTrue(set(appserver.consult.READING_BASE) <= set(flags))
 
     def test_the_butlers_codex_turn_is_as_before(self):
         params, _ = appserver.thread_params(self.ctx(mcp_config=BRIDGE_TOOLS), None)

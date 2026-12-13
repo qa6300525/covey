@@ -89,6 +89,15 @@ class CollabCase(WebCase):
 
 
 class SayTest(CollabCase):
+    def test_steward_cannot_be_picked_or_quoted_in_web_collaboration(self):
+        projects.update(self.state, PID, lambda row: row.update(coordinating={}))
+        lead = projects.lead_topic_id(CHAT, PID)
+        for i, args in enumerate(({"to": [lead]}, {"to": [OTHER], "quote": {"topic_key": lead}})):
+            state, message = self.say(f"op-block{i}", text="核对", **args)
+            self.assertNotEqual(state, "done")
+            self.assertIn("幕僚长", message)
+        self.assertEqual(self.gateway.calls, [])
+
     def test_several_picked_in_the_room_start_a_collaboration_whose_integrator_is_the_first_topic(self):
         state, message = self.say("op-s1", BUTLER, room=True, text="三位核对一下账", to=[TOPIC, OTHER, THIRD])
         self.assertEqual(state, "done")

@@ -492,6 +492,8 @@ def topic_start(env, request):
             return reply(False, msg_err)
     if args.get("project") is True and getattr(env, "projects", None) is not None and projects.enabled() and lead_of(env, request) is None:
         return env.projects.start(request, args)  # 直接开专项: a project, not a topic (COVEY_PROJECTS=1; the butler's call alone).
+    if "coordinate" in args:
+        return reply(False, "幕僚长由管家用 project=true 单独开专项，不能作为普通话题派出。")
     path = record_path(env.state_dir, request)
     record = read_object(path)
     if record.get("answer"):
