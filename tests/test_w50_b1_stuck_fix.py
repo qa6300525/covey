@@ -277,6 +277,36 @@ class WaitingUserStateMachineTest(unittest.TestCase):
             self.assertFalse(rec["process_alive"])
             self.assertIsNone(rec["command_since"])
 
+    def test_standalone_record_attempt_exception_logs_via_self_runtime_without_name_error(self):
+        with tempfile.TemporaryDirectory() as tmp1:
+            state1 = Path(tmp1)
+            # Branch 1: standalone_verified (done turn) -> deliver() logs via self.runtime.log
+            key1, delivery1, turn1, logs1, _sent1 = self._make_delivery(state1, status="done", deferred=False)
+            turn1.verified_delivery = {"body": "ok"}
+            turn1.verified_outcome = SimpleNamespace(status="completed")
+            with mock.patch.object(turn_delivery, "record_attempt", side_effect=OSError("disk full")), \
+                 mock.patch.object(delivery1, "send", return_value=(True, False)), \
+                 mock.patch.object(delivery1, "note_standalone_result"):
+                delivery1.deliver(snapshot=None)
+            rec1 = read_job_record(job_path(state1, key1))
+            self.assertEqual(rec1["status"], "done")
+            self.assertFalse(rec1["process_alive"])
+            self.assertTrue(any("delivery attempt recording failed: disk full" in line for line in logs1))
+
+        with tempfile.TemporaryDirectory() as tmp2:
+            state2 = Path(tmp2)
+            # Branch 2: standalone_question undelivered -> deliver() logs via self.runtime.log
+            key2, delivery2, _turn2, logs2, _sent2 = self._make_delivery(state2, status="waiting_user", deferred=False)
+            delivery2.job.paused_question_delivery = {"question": "要继续吗？"}
+            with mock.patch.object(turn_delivery, "record_attempt", side_effect=OSError("io err")), \
+                 mock.patch.object(delivery2, "send", return_value=(False, False)), \
+                 mock.patch.object(delivery2, "note_standalone_result"):
+                delivery2.deliver(snapshot=None)
+            rec2 = read_job_record(job_path(state2, key2))
+            self.assertEqual(rec2["status"], "failed")
+            self.assertFalse(rec2["process_alive"])
+            self.assertTrue(any("paused question attempt recording failed: io err" in line for line in logs2))
+
     def test_awaiting_form_restore_original_exception_still_settles_to_failed(self):
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)

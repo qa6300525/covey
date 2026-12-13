@@ -205,12 +205,12 @@ class TurnDelivery(AnswerParts, QuietDelivery):
             try:
                 record_attempt(ctx.state_dir, job_key(job.message_id, job.job_id), delivery_failure, delivered=bool(delivered))
             except Exception as exc:  # noqa: BLE001 - never leave awaiting_form stranded in running
-                runtime.log(f"delivery attempt recording failed: {exc}")
+                self.runtime.log(f"delivery attempt recording failed: {exc}")
         elif standalone_question and not delivered:
             try:
                 record_attempt(ctx.state_dir, job_key(job.message_id, job.job_id), delivery_failure)
             except Exception as exc:  # noqa: BLE001 - never block final settlement
-                runtime.log(f"paused question attempt recording failed: {exc}")
+                self.runtime.log(f"paused question attempt recording failed: {exc}")
         delivered = self.deliver_questions(delivered, updated, execution_status, final_card, delivery_text,
                                       question_omitted, standalone_verified, standalone_question)
         self.finish_card(delivered, execution_status, final_card, standalone_verified, standalone_question)
