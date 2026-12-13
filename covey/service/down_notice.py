@@ -31,6 +31,7 @@ import subprocess
 import threading
 import time
 
+from covey.core import keychain
 from covey.core.process_env import env_flag
 from covey.core.run_dir import RUNNER, live_dirs
 from covey.core.state import read_json, write_durable_json
@@ -144,6 +145,18 @@ def back_text(kind, lasted, running=0) -> str:
             "这段时间发的消息要是没人回，请再发一次。")
 
 
+def keychain_recovered_text(reason, running=0) -> str:
+    """Owner notice after Manager replaced a stale-keychain Bridge into the active macOS GUI session."""
+    return (f"🔄 检测到 macOS 钥匙串会话失效（{keychain.reason_words(reason)}），"
+            f"已在空闲时自动重启机器人并恢复正常，无需手动处理。{kept_words(running, back=True)}")
+
+
+def keychain_failed_text(reason) -> str:
+    """Owner notice when automatic Bridge restarts could not clear a macOS keychain session failure."""
+    return (f"⚠️ 检测到 macOS 钥匙串会话失效（{keychain.reason_words(reason)}），"
+            "已尝试自动重启机器人但仍未恢复，请确认本机桌面已登录解锁后运行 covey_doctor.py 排查。")
+
+
 def idempotency_key(key, what, since) -> str:
     """The message's key (lark-cli takes at most 50 characters): one per service, message and episode."""
     return "covey-down-" + hashlib.sha256(f"{key}:{what}:{since}".encode()).hexdigest()[:32]
@@ -175,6 +188,9 @@ class DownNotice:
         self.states = {}  # service key -> its record (``load``), kept here once read and written at each change.
         self.flight = {}  # service key -> the thread sending its message.
         self.outcomes = {}  # service key -> (delivered, what to log), from a finished thread.
+        self.pending_events = {}  # service key -> one-shot event notice (e.g. keychain auto-recovery).
+        self.flight_events = {}  # service key -> thread sending its event notice.
+        self.event_outcomes = {}  # service key -> (delivered, detail) for event notice.
         self.lock = threading.Lock()
         self.reported = {}  # service key -> the last line said about it that is not news when it repeats.
 
@@ -210,6 +226,7 @@ class DownNotice:
         """One pass over the service of ``manifest``: its ``status`` as the Manager saved it, ``failed`` the error its
         pass ended with (None when it did not), ``alive`` whether the process the status names runs."""
         key, now = manifest["id"], self.clock()
+        self.tick_events(manifest, now=now)
         if key in self.flight and not self.flight[key].is_alive():
             self.flight.pop(key).join()
         if key in self.flight:
@@ -333,7 +350,75 @@ class DownNotice:
         self.say(f"service {key[:8]}: the {sending.get('what')} message to the owner was not sent after "
                  f"{sending.get('tries')} tries; given up")
 
+    def notify_event(self, manifest, kind, text, *, since=None) -> None:
+        """Queue a bounded one-shot owner notice (such as keychain auto-recovery) without disturbing down/back state."""
+        if not isinstance(manifest, dict) or not isinstance(manifest.get("id"), str) or not enabled(manifest):
+            return
+        key, now = manifest["id"], self.clock()
+        owner = self.owner(manifest)
+        if not owner:
+            self.once(key, f"the owner is not told ({kind}): no owner in bot-identity.json yet")
+            return
+        stamp = now if since is None else float(since)
+        self.pending_events[key] = {
+            "kind": str(kind), "since": stamp, "key": idempotency_key(key, str(kind), stamp),
+            "owner": owner, "text": str(text), "first": now, "last": 0.0, "tries": 0,
+        }
+        self.tick_events(manifest, now=now)
+
+    def tick_events(self, manifest, *, now=None) -> None:
+        """Advance or retry a queued one-shot event notice for ``manifest``."""
+        key = manifest["id"]
+        now = self.clock() if now is None else float(now)
+        if key in self.flight_events and not self.flight_events[key].is_alive():
+            self.flight_events.pop(key).join()
+        if key in self.flight_events:
+            return
+        with self.lock:
+            outcome = self.event_outcomes.pop(key, None)
+        event = self.pending_events.get(key)
+        if outcome is not None and event is not None:
+            ok, detail = outcome
+            if ok:
+                self.pending_events.pop(key, None)
+                self.say(f"service {key[:8]}: told the owner ({event['kind']})")
+                return
+            self.say(f"service {key[:8]}: the {event['kind']} message to the owner did not go out "
+                     f"(try {event.get('tries')}: {detail}); trying again in {RETRY_AFTER}s")
+        event = self.pending_events.get(key)
+        if not event:
+            return
+        if now - float(event.get("first") or 0) > RETRY_WINDOW:
+            self.pending_events.pop(key, None)
+            self.say(f"service {key[:8]}: the {event['kind']} message to the owner was not sent after "
+                     f"{event.get('tries')} tries; given up")
+            return
+        if event["tries"] > 0 and now - float(event.get("last") or 0) < RETRY_AFTER:
+            return
+        event["last"] = now
+        event["tries"] = int(event.get("tries") or 0) + 1
+        profile = str(manifest.get("profile") or "")
+        argv = ["lark-cli", *(["--profile", profile] if profile else []), "im", "+messages-send",
+                "--user-id", event["owner"], "--text", event["text"], "--as", "bot",
+                "--idempotency-key", event["key"], "--format", "json"]
+        thread = threading.Thread(target=self._send_event, args=(key, argv, self.environment(manifest), manifest["state_dir"]),
+                                  name=f"event-notice-{key[:8]}", daemon=True)
+        self.flight_events[key] = thread
+        thread.start()
+
+    def _send_event(self, key, argv, env, cwd) -> None:
+        try:
+            proc = subprocess.run(argv, env=env, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                  timeout=SEND_SECONDS, check=False)
+            outcome = delivered(proc)
+        except subprocess.TimeoutExpired:
+            outcome = (False, "timeout")
+        except (OSError, ValueError) as exc:
+            outcome = (False, type(exc).__name__)
+        with self.lock:
+            self.event_outcomes[key] = outcome
+
     def wait(self, timeout=None) -> None:
         """Until the messages on their way have their outcome (tests)."""
-        for thread in list(self.flight.values()):
+        for thread in (*list(self.flight.values()), *list(self.flight_events.values())):
             thread.join(timeout)

@@ -20,7 +20,7 @@ ERROR_CODES = frozenset({"", "child_error", "child_aborted", "child_unknown", "s
     "protocol_error", "session_guard", "process_exit", "identity_mismatch", "output_missing", "storage_failed",
     "max_turns", "budget_exceeded", "authentication_error", "rate_limited", "workspace_routing_timeout",
     "workdir_missing", "background_timeout", "quota_exhausted", "model_blocked", "redaction_failed",
-    "read_only_refused", "server_fault", "region_blocked", "model_unavailable"}) | POLICY_CODES
+    "read_only_refused", "server_fault", "region_blocked", "model_unavailable", "keychain_unavailable"}) | POLICY_CODES
 
 
 # What the user can do next, where a failure has a clear way on. The plain words replace
@@ -54,6 +54,9 @@ RECOVERY = {
     "model_unavailable": ("本轮没有产出回复。\n\n**怎么继续**\n"
                           "- 这个模型在当前账号里用不了，重试和“继续”都不会成功，机器人也不会自动重试。\n"
                           "- 点任务卡上的“🔁 换配置”换一个模型接着做。"),
+    "keychain_unavailable": ("本轮没有产出回复。\n\n**怎么继续**\n"
+                             "- 本机 macOS 钥匙串会话已失效或处于锁定状态，导致暂时读不到本地登录凭据（并非账号退出登录）。\n"
+                             "- 解锁本机桌面后，服务管理器会在空闲时自动重启恢复，届时直接点“现在重试”或发“继续”即可。"),
 }
 RECOVERY_DEFAULT = ("这一轮没有可以发出的回复。需要继续时，在本话题再发一条消息（例如“继续”）：会开一个新会话，"
                     "带上本话题最近的对话接着做。")
@@ -93,6 +96,7 @@ STATUS_MESSAGES = {
     "cancelled": "任务已停止，发出停止前最后一条完整回复",
     "policy_refusal": "模型服务的安全审查拒了这一轮，本轮没有产出回复",
     "model_unavailable": "所选模型在当前账号里用不了，本轮没有产出回复",
+    "keychain_unavailable": "本机 macOS 钥匙串会话失效或已锁定，暂时读不到本地凭据，本轮没有产出回复",
 }
 INCOMPLETE_STATUS = "本轮执行未全部完成，原生会话不可续接"
 # The detail after a failure's label (ExecutionOutcome.summary: Claude Code and the failure card), by error
@@ -130,6 +134,7 @@ DETAILS = {
     "redaction_failed": "本话题开着敏感词脱敏，但本轮没法脱敏，没有发给模型服务。",
     "read_only_refused": "这个群的群成员只读，这个 Harness 做不到只读，后端没有启动。",
     "region_blocked": "模型服务拒绝了当前网络出口地区（User location is not supported），请换模型或检查代理出口。",
+    "keychain_unavailable": "本机 macOS 钥匙串会话失效或已锁定，暂时读不到本地登录凭据（不是账号过期）。",
 }
 # The whole failure text of Codex, Pi and dsh by error code (core/reply_state.failure_text), the Harness that
 # failed named by {label}. The same codes are worded twice for now, in DETAILS and here.
@@ -151,6 +156,7 @@ FAILURES = {
     "storage_failed": "{label} 本轮结果保存未确认，请检查本地状态。",
     "cancelled": "{label} 本轮任务已停止，原生会话不可续接。",
     "timeout": "{label} 本轮任务已超时，原生会话不可续接。",
+    "keychain_unavailable": "{label} 所在进程的本机钥匙串会话失效，暂时读不到本地登录凭据，请等待自动恢复或重试。",
 }
 
 

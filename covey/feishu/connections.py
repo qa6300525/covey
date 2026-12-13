@@ -14,6 +14,7 @@ import signal
 import subprocess
 import time
 
+from covey.core import keychain
 from covey.core.process import descendant, is_owned, owned_state, process_identity
 from covey.core.logs import rotate_live
 from covey.feishu.events import SUBSCRIPTIONS
@@ -37,7 +38,11 @@ def event_status_apps(profile):
     proc = run_cli(lark_argv(profile, 'event', 'status', '--current', '--json'), runner=subprocess.run,
                    capture_output=True, text=True, timeout=8, check=False)
     if proc.returncode:
+        combined = f"{proc.stderr or ''}\n{proc.stdout or ''}"
+        if keychain.is_keychain_error(combined):
+            keychain.note_runtime_error(combined, source='event_status')
         raise EventStatusUnavailable(proc.returncode)
+    keychain.clear_runtime_error()
     payload = json.loads(proc.stdout)
     apps = payload.get('apps', []) if isinstance(payload, dict) else None
     if not isinstance(apps, list) or not all(

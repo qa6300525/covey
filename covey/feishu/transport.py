@@ -16,7 +16,7 @@ import subprocess
 import threading
 import time
 
-from covey.core import timing
+from covey.core import keychain, timing
 from covey.core.locks import resource_lock
 from covey.core.state import write_durable_json, read_json
 
@@ -67,6 +67,7 @@ CODE_REASONS = {CARD_NODES_OVER: "卡片超过飞书一张卡 200 个组件的�
                 AUDIT_REJECTED: "内容里有邮箱或手机号，被飞书的安全审核拦下"}
 CATEGORY_REASONS = {"rate_limited": "飞书限流，暂时不收", "network": "网络出错，飞书没有确认",
                     "network_timeout": "飞书超时没有回应", "authentication": "机器人的飞书鉴权没过",
+                    "keychain": "本机钥匙串会话失效，暂时读不到飞书凭据",
                     "invalid_card": "飞书认为这张卡无效", "content": "飞书不收这段内容", "validation": "飞书说请求参数不对",
                     "local_process": "本机调用飞书的命令没跑起来", "idempotency_conflict": "同一个发送键已用于别的内容",
                     "reconciliation_required": "上一次发送的结果还没核对清楚", "unconfirmed": "飞书没有确认"}
@@ -139,6 +140,9 @@ def _classify(payload=None, *, returncode=1, exception=None):
         delay = min(3600, max(0, float(error.get('retry_after') or payload.get('retry_after') or 0)))
     except (ValueError, TypeError):
         delay = 0
+    message = str(error.get('message') or error.get('msg') or payload.get('msg') or '')
+    if keychain.is_keychain_error(message):
+        return Failure('keychain', True, False, 15)
     if kind == 'rate_limit' or subtype in {'rate_limit', 'rate_limited'} or status == '429' or code == '99991400':
         return Failure('rate_limited', True, False, delay)
     if kind in {'auth', 'authentication', 'authorization', 'permission'} or status in {'401', '403'} or returncode == 3:
@@ -171,6 +175,10 @@ def decode(proc):
                 return None, classify(payload, returncode=proc.returncode)
         except (ValueError, TypeError):
             pass
+    raw_text = '\n'.join(part for part in (proc.stderr, proc.stdout) if part)
+    if keychain.is_keychain_error(raw_text):
+        detail = ' '.join(raw_text.split())[:120]
+        return None, Failure('keychain', True, False, 15, detail=detail)
     return None, classify(returncode=proc.returncode)
 
 
@@ -265,7 +273,11 @@ def cli_json(argv, *, timeout, runner=None, cwd=None, empty=None, expect=None):
     proc = run_cli(argv, runner=runner, capture_output=True, text=True, timeout=timeout, check=False,
                    **({"cwd": cwd} if cwd is not None else {}))
     if proc.returncode != 0:
+        combined = f"{proc.stderr or ''}\n{proc.stdout or ''}"
+        if keychain.is_keychain_error(combined):
+            keychain.note_runtime_error(combined, source='cli_json')
         raise CliFailed(proc)
+    keychain.clear_runtime_error()
     payload = empty if empty is not None and not proc.stdout else json.loads(proc.stdout)
     if expect is not None and not isinstance(payload, expect):
         raise CliFailed(proc)
@@ -279,7 +291,10 @@ def cli_result(argv, *, timeout, cwd=None, runner=None):
     proc = run_cli(argv, runner=runner, capture_output=True, text=True, timeout=timeout, check=False, cwd=cwd)
     payload, failure = decode(proc)
     if failure is None:
+        keychain.clear_runtime_error()
         return payload, None
+    if failure.category == 'keychain':
+        keychain.note_runtime_error(failure.detail, source='cli_result')
     try:
         error = json.loads(proc.stdout or proc.stderr)
     except (TypeError, ValueError):
@@ -337,6 +352,7 @@ def _call(argv, *, timeout, log, uuid, retry_safe, runner, clock):
                     'an earlier try landed')
                 result = {'code': 0, 'data': {}}
             if result is not None:
+                keychain.clear_runtime_error()
                 data = result.get('data', result)
                 saved.update(delivered=True, response={'ok': True, 'data': {
                     'message_id': data.get('message_id', '') if isinstance(data, dict) else ''}})
@@ -344,6 +360,8 @@ def _call(argv, *, timeout, log, uuid, retry_safe, runner, clock):
                 _save(path, saved)
                 set_failure(None)
                 return result
+            if failure.category == 'keychain':
+                keychain.note_runtime_error(failure.detail, source='delivery')
             set_failure(failure)
             if not failure.ambiguous and prior_uncertain is None:
                 saved.pop('uncertain_since', None)

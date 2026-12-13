@@ -529,7 +529,11 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
         try:
             status = run_json(lark_argv(ctx.profile, 'auth', 'status', '--verify', '--json'))
         except (RuntimeError, subprocess.TimeoutExpired) as exc:
-            transient = isinstance(exc, subprocess.TimeoutExpired) or 'keychain get failed: keychain access blocked' in str(exc).lower()
+            from covey.core import keychain
+            is_kc = keychain.is_keychain_error(str(exc))
+            if is_kc:
+                keychain.note_runtime_error(str(exc), source='init_target')
+            transient = isinstance(exc, subprocess.TimeoutExpired) or is_kc
             if (not transient or persisted.get('profile') != ctx.profile or not persisted.get('owner')
                     or not persisted.get('app_id') or self.expected_app_id and persisted['app_id'] != self.expected_app_id):
                 raise

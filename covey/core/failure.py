@@ -72,6 +72,8 @@ OWN = {
     "model_blocked": ("账号因多次安全拒绝被模型服务暂时拦住了（一般次日解除），重试不会成功；可以换个模型接着做",
                       (SWITCH_MODEL,)),
     "authentication_error": ("模型服务不认当前的登录或权限，需要重新登录或检查授权", (DIAGNOSE,)),
+    "keychain_unavailable": ("本机 macOS 钥匙串会话失效或已锁定，暂时读不到本地凭据（不是登录过期）；解锁桌面后会自动重启恢复，可稍后重试",
+                             (RETRY, DIAGNOSE)),
     "region_blocked": ("当前网络出口地区不被该模型服务支持，重试不会成功；可以换个模型或检查代理出口", (SWITCH_MODEL, DIAGNOSE)),
     "workspace_routing_timeout": ("连不上模型服务（工作区路由超时），可能是网络或代理的问题", (RETRY, DIAGNOSE)),
     "workdir_missing": ("本话题的工作目录不在了，这一轮没有开始；恢复目录后可以接着做", (CONTINUE,)),
@@ -115,7 +117,8 @@ def said_of(text) -> str:
 
 # Where the backend's own words (the record's failure_detail: its kind of error, what it said in its words of record)
 # go in the detail too: a failure whose title says no more than that the turn did not finish, or one of the two above.
-SAID_TOO = frozenset({"failed", "incomplete", "policy_refusal", "model_unavailable", "authentication_error"})
+SAID_TOO = frozenset({"failed", "incomplete", "policy_refusal", "model_unavailable", "authentication_error",
+                      "keychain_unavailable"})
 
 
 def clock(at):

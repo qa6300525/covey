@@ -23,11 +23,13 @@ import time
 from urllib.parse import urlsplit
 
 from covey.core import env as cenv
+from covey.core import keychain
 from covey.core.paths import entry_script, service_root
 from covey.core.file_lock import file_lock
 from covey.service import memguard, web_selfhost
 from covey.service.boot import serve
-from covey.service.down_notice import DownNotice, enabled as notice_enabled
+from covey.service.down_notice import (DownNotice, enabled as notice_enabled, keychain_failed_text,
+                                       keychain_recovered_text, running_tasks)
 from covey.core.process import (cleanup_group, instance_lock, is_owned, log_to, owned_state, process_identity, query,
                                          service_key, terminate_owned)
 from covey.core import procfs
@@ -53,6 +55,10 @@ PROXY_ENV_KEYS = frozenset({"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"
 CONSOLE_LOG = "bridge-console.log"
 # Seconds the self-hosted page (COVEY_WEB_SELFHOST) gets after SIGTERM to close its database before SIGKILL; it ends itself at 8.
 SELFHOST_STOP = 10
+# macOS keychain stale-session auto-recovery guardrails: bounded attempts and cooldown prevent restart thrashing.
+KEYCHAIN_MIN_INTERVAL = 30
+KEYCHAIN_MAX_ATTEMPTS = 2
+KEYCHAIN_COOLDOWN = 1800
 
 
 def say(message):
@@ -193,6 +199,8 @@ class Manager:
         self.children = {}
         self.last_tick = time.monotonic()
         self.unresponsive = {}
+        self.keychain_recovery = {}  # service key -> {attempts, last_at, alerted_failed}.
+        self.keychain_pending = {}  # service key -> {reason, old_pid, at} awaiting verified ready after restart.
         self.reported = {}  # The error last said for each service, for when it cannot be saved (a full disk).
         # The owner's word when a service stays down and when it is back (COVEY_DOWN_NOTICE), sent through the bot's
         # lark-cli profile in the service's own environment.
@@ -201,8 +209,11 @@ class Manager:
         self.notices = DownNotice(root, say, lambda manifest: service_environment(os.environ, manifest["environment"]))
 
     def health_server(self, sock):
-        serve(sock, lambda: {"process": process_identity(os.getpid()), "lag": time.monotonic() - self.last_tick},
-              self.stop)
+        def snapshot():
+            kc = keychain.session_info()
+            return {"process": process_identity(os.getpid()), "lag": time.monotonic() - self.last_tick,
+                    **({"keychain": kc} if kc is not None else {})}
+        serve(sock, snapshot, self.stop)
 
     def reconcile_all(self):
         for path in sorted((self.root / "services").glob("*.json")):
@@ -270,6 +281,8 @@ class Manager:
             status = {}
         now = time.time()
         if manifest["desired_state"] != "running":
+            self.keychain_pending.pop(key, None)
+            self.keychain_recovery.pop(key, None)
             save(path, {"status": "stopped", "checked_at": now, "generation": manifest["generation"]})
             return False
         if alive:
@@ -304,6 +317,8 @@ class Manager:
         if health and health.get('process') == identity:
             status['health'] = health
             self.unresponsive.pop(key, None)
+            if self._check_keychain(manifest, key, path, status, identity, health, now):
+                return
         else:
             status['health'] = {'status': 'unavailable'}
             if manifest.get('health_timeout', 0):
@@ -322,6 +337,73 @@ class Manager:
         if now - status.get("started_at", now) > 300:
             status["failures"] = 0
         save(path, status)
+
+    def _check_keychain(self, manifest, key, path, status, identity, health, now) -> bool:
+        """Replace a macOS Bridge stuck in a stale keychain/GUI session once Manager holds a healthy GUI session and no
+        in-flight tasks would be interrupted. Returns True when the Bridge was replaced."""
+        bridge_kc = health.get("keychain")
+        if not isinstance(bridge_kc, dict):
+            return False
+        manager_kc = keychain.session_info()
+        reason = keychain.stale_session_reason(manager_kc, bridge_kc, now=now)
+        defer_key = f"keychain-defer-{key}"
+        if reason is None:
+            self.reported.pop(defer_key, None)
+            status.pop("keychain_recovery", None)
+            pending = self.keychain_pending.get(key)
+            if pending and identity.get("pid") != pending["old_pid"] and health.get("status") == "ready":
+                self.keychain_pending.pop(key, None)
+                self.keychain_recovery.pop(key, None)
+                say(f"service {key[:8]} pid={identity['pid']}: macOS keychain recovery verified ({pending['reason']})")
+                running = running_tasks(manifest["state_dir"], before=pending["at"])
+                self.notices.notify_event(manifest, f"keychain-ok-{pending['reason']}",
+                                          keychain_recovered_text(pending["reason"], running=running), since=pending["at"])
+            return False
+        rec = self.keychain_recovery.setdefault(key, {"attempts": 0, "last_at": 0.0, "alerted_failed": False})
+        if rec["attempts"] > 0 and now - rec["last_at"] >= KEYCHAIN_COOLDOWN:
+            rec["attempts"] = 0
+            rec["alerted_failed"] = False
+        if rec["attempts"] >= KEYCHAIN_MAX_ATTEMPTS:
+            status["keychain_recovery"] = {"state": "cooldown", "reason": reason, "attempts": rec["attempts"]}
+            if not rec["alerted_failed"]:
+                rec["alerted_failed"] = True
+                say(f"service {key[:8]} pid={identity['pid']}: macOS keychain still stale ({reason}) after "
+                    f"{rec['attempts']} auto-restarts; cooling down for {KEYCHAIN_COOLDOWN}s")
+                self.notices.notify_event(manifest, f"keychain-fail-{reason}", keychain_failed_text(reason),
+                                          since=rec["last_at"] or now)
+            return False
+        if rec["last_at"] and now - rec["last_at"] < KEYCHAIN_MIN_INTERVAL:
+            status["keychain_recovery"] = {"state": "waiting", "reason": reason, "attempts": rec["attempts"]}
+            return False
+        try:
+            with deploy_lock(self.root, take=False):
+                pass
+        except ValueError:
+            status["keychain_recovery"] = {"state": "deferred_deploy", "reason": reason}
+            return False
+        refusals = restart_refusals(Path(manifest["state_dir"]))
+        if refusals:
+            msg = f"macOS keychain stale ({reason}), deferring restart while busy: {'; '.join(refusals[:3])}"
+            if self.reported.get(defer_key) != msg:
+                say(f"service {key[:8]} pid={identity['pid']}: {msg}")
+                self.reported[defer_key] = msg
+            status["keychain_recovery"] = {"state": "deferred", "reason": reason, "blockers": len(refusals)}
+            return False
+        self.reported.pop(defer_key, None)
+        say(f"service {key[:8]} pid={identity['pid']}: macOS keychain session stale ({reason}, "
+            f"bridge_asid={bridge_kc.get('session_id')}, manager_asid={manager_kc.get('session_id')}); "
+            "replacing Bridge in current GUI session")
+        terminate_owned(identity)
+        child = self.children.pop(key, None)
+        if child is not None:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                child.wait(timeout=5)
+        self.unresponsive.pop(key, None)
+        rec["attempts"] += 1
+        rec["last_at"] = now
+        self.keychain_pending[key] = {"reason": reason, "old_pid": identity["pid"], "at": now}
+        self._start(manifest, key, path, {"generation": manifest["generation"], "failures": 0}, now)
+        return True
 
     def _start(self, manifest, key, path, status, now):
         """Spawn the service and record it as running, or as backing off when it is gone at once."""
@@ -725,6 +807,19 @@ def ensure_manager(root):
     if probe is None:
         return
     probe.close()
+    if sys.platform == "darwin":
+        receipt = read_json(Path(root) / "boot-installation.json", {})
+        if isinstance(receipt, dict) and receipt.get("mode") == "launchd":
+            from covey.service import launchd
+            label = str(receipt.get("label") or launchd.DEFAULT_LABEL)
+            if launchd.kickstart(label):
+                deadline = time.monotonic() + 2.0
+                while time.monotonic() < deadline:
+                    check = instance_lock("manager-" + service_key(root))
+                    if check is None:
+                        return
+                    check.close()
+                    time.sleep(0.1)
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(root / "manager.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:

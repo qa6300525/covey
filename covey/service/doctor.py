@@ -17,6 +17,7 @@ from covey.feishu.connections import EventStatusUnavailable, event_status_apps
 from covey.core.paths import service_root
 from covey.core import claude_retention
 from covey.core import env as cenv
+from covey.core import keychain
 from covey.core.ignored_env import loosened
 from covey.core.switches import shown as switches_set
 from covey.service import doctor_words, web_selfhost
@@ -284,6 +285,10 @@ def diagnose(root, *, check_events=True, probe=False):
             if not connected or events['dropped']:
                 row['status'] = 'degraded'
         if loose:
+            row['status'] = 'degraded'
+        stale_kc = keychain.stale_session_reason((manager or {}).get('keychain'), (health or {}).get('keychain'))
+        if stale_kc:
+            row['keychain_stale'] = stale_kc
             row['status'] = 'degraded'
         services.append(row)
     runtime_ok = manager_ok and bool(services) and all(s['status'] in {'ready', 'stopped'} for s in services)

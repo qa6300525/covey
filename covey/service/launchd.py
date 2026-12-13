@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import os
 import plistlib
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -18,6 +19,8 @@ DEFAULT_LABEL = 'com.covey.manager'
 # 传给 Manager 进程的环境：它自己要找数据根和服务根；PATH 取安装时的，launchd 给的 PATH 只有 /usr/bin:/bin。
 PASS_ENV = ('PATH', 'HOME', 'LANG', 'COVEY_DATA_HOME', 'COVEY_SERVICE_ROOT', 'COVEY_EXTENSIONS',
             'LARK_BRIDGE_DATA_HOME', 'LARK_BRIDGE_SERVICE_ROOT', 'LARK_BRIDGE_EXTENSIONS')
+_ASID_RE = re.compile(r'^\s*asid\s*=\s*(\d+)\b', re.M)
+_DOMAIN_RE = re.compile(r'^\s*domain\s*=\s*(\S+)', re.M)
 
 
 def plist_path(label, home=None):
@@ -38,6 +41,8 @@ def plist_data(root, label=DEFAULT_LABEL, *, python=None, environ=None):
         'ProgramArguments': [python or sys.executable, '-B', str(entry_script('covey_service.py').resolve()),
                              '--root', str(root), 'run'],
         'EnvironmentVariables': env,
+        # 显式限定在已登录的图形会话（Aqua）里加载，避免从 SSH/Background 会话加载导致登录钥匙串不可用。
+        'LimitLoadToSessionType': 'Aqua',
         'RunAtLoad': True,
         'KeepAlive': True,
         'ThrottleInterval': 10,
@@ -52,6 +57,18 @@ def plist_data(root, label=DEFAULT_LABEL, *, python=None, environ=None):
 
 def _launchctl(run, *args, check=False):
     return run(['launchctl', *args], capture_output=True, text=True, timeout=30, check=check)
+
+
+def kickstart(label=DEFAULT_LABEL, *, run=subprocess.run, home=None, kill=False) -> bool:
+    """在当前用户的 gui/<uid> 域里拉起已注册的 LaunchAgent（不带 kill 时若已在跑则无副作用）。"""
+    if not plist_path(label, home).is_file():
+        return False
+    args = ('kickstart', '-k', f'{domain()}/{label}') if kill else ('kickstart', f'{domain()}/{label}')
+    try:
+        proc = _launchctl(run, *args)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return proc.returncode == 0
 
 
 def install(root, label=DEFAULT_LABEL, *, activate=False, run=subprocess.run, home=None, python=None, environ=None):
@@ -92,5 +109,11 @@ def status(label=DEFAULT_LABEL, *, run=subprocess.run, home=None):
     except (OSError, subprocess.SubprocessError):
         return row
     row['loaded'] = proc.returncode == 0
-    row['running'] = proc.returncode == 0 and 'state = running' in (proc.stdout or '')
+    stdout = proc.stdout or ''
+    row['running'] = proc.returncode == 0 and 'state = running' in stdout
+    if proc.returncode == 0:
+        if matched := _ASID_RE.search(stdout):
+            row['asid'] = int(matched.group(1))
+        if matched := _DOMAIN_RE.search(stdout):
+            row['domain'] = matched.group(1)
     return row

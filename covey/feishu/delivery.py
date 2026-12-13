@@ -14,9 +14,9 @@ from covey.feishu import message_request
 from covey.feishu.message_request import message_argv
 from covey.feishu.transport import call, last_failure, message_id_of, tried
 
-# A card refused with these is not refused for what it shows: Markdown would fare no better (authentication),
+# A card refused with these is not refused for what it shows: Markdown would fare no better (authentication/keychain),
 # or the key's earlier try must be settled first (rule 1), so the answer stays on the card's route.
-CARD_KEPT = {"authentication", "idempotency_conflict", "reconciliation_required"}
+CARD_KEPT = {"authentication", "keychain", "idempotency_conflict", "reconciliation_required"}
 
 
 def safe_idempotency_key(value: str, fallback: str = "lark-bridge", digest_prefix: str | None = None) -> str:

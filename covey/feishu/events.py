@@ -11,7 +11,7 @@ from collections import deque
 from collections.abc import Callable, Sequence
 from typing import Any, NamedTuple
 
-from covey.core import timing
+from covey.core import keychain, timing
 from covey.core.process import stop_process
 from covey.feishu.transport import lark_argv, run_cli
 
@@ -66,11 +66,15 @@ class ConsumerHealth:
             if ready and ready[0] == self.key:
                 self.ready_at = time.monotonic()
                 self.state, self.error = 'ready', None
+                keychain.clear_runtime_error()
             # Never persist raw stderr, event content, identities or tokens.
             if text.startswith('{'):
                 try:
                     error = json.loads(text).get('error')
                     if isinstance(error, dict):
+                        msg = str(error.get('message') or '')
+                        if keychain.is_keychain_error(msg):
+                            keychain.note_runtime_error(msg, source='event_consumer')
                         kind = error.get('type')
                         self.error = kind if kind in {'auth', 'permission', 'network', 'validation', 'api', 'internal'} else 'cli_error'
                         self.state = 'degraded'

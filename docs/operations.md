@@ -484,9 +484,10 @@ python3 -B bin/covey_service_install.py --mode auto --uninstall   # 删掉单元
 
 **launchd 模式**（macOS）
 
-- 写入 `~/Library/LaunchAgents/<label>.plist`（`--label`，默认 `com.covey.manager`）：`RunAtLoad`、`KeepAlive`、`ThrottleInterval 10`、`AbandonProcessGroup`（停掉 Manager 不连带结束子进程），日志在 `<root>/launchd.log`，Manager 自己的日志仍是 `manager.log`。
+- 写入 `~/Library/LaunchAgents/<label>.plist`（`--label`，默认 `com.covey.manager`）：`LimitLoadToSessionType: Aqua`（限定在已登录的图形会话里加载，避免落入无钥匙串的 `Background` 会话）、`RunAtLoad`、`KeepAlive`、`ThrottleInterval 10`、`AbandonProcessGroup`（停掉 Manager 不连带结束子进程），日志在 `<root>/launchd.log`，Manager 自己的日志仍是 `manager.log`。
 - plist 里的环境变量只有 Manager 自己要的：安装时终端的 `PATH`、`HOME`、`LANG`，以及设了的 `COVEY_DATA_HOME`、`COVEY_SERVICE_ROOT`、`COVEY_EXTENSIONS`。Bridge 的环境（代理、`CODEX_HOME` 等）仍在服务清单里，由 Manager 带给它。
-- `--activate` 用 `launchctl bootstrap gui/<uid>` 加载。它是用户代理：Mac 登录后才运行，登录前不会自己起来。
+- `--activate` 用 `launchctl bootstrap gui/<uid>` 加载。它是用户代理：Mac 登录后才运行，登录前不会自己起来；后续通过 `covey_service.py` 拉起 Manager 时，也会优先用 `launchctl kickstart gui/<uid>/<label>` 确保它落在当前图形会话中。
+- **macOS 钥匙串会话自动恢复**：当桌面注销重登、切换会话或钥匙串会话失效，导致旧 Bridge 仍停留在失效的旧 `audit session`（而 Manager 已在已解锁的新图形会话中）或持续报 `keychain not initialized` / `keychain access blocked` 时，Manager 会在无在途任务阻塞（`restart_blockers` 为空）且无部署锁时自动在当前图形会话重建 Bridge，验证就绪后向主人发飞书通知；真登录过期与网络代理故障不会触发误重启。
 
 `./install --browser-login-dir DIR`（验收用，不在 `--help` 里）：浏览器会话从 `DIR/profile`（或 `DIR` 本身）这份已登录的用户目录副本开始，跳过二维码；副本由安装器再拷一份到临时目录，用完删掉那份，`DIR` 里的由调用方删。
 

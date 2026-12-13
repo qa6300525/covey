@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import time
 
+from covey.core import keychain
+
 OK, FAULT, NOTE, INFO = "✓", "✗", "!", "·"
 ENTRY = "python3 -B bin/covey_doctor.py"
 SERVICE = "python3 -B bin/covey_service.py"
@@ -46,6 +48,10 @@ def _dict(value) -> dict:
 def manager_row(manager, root_arg, state="") -> tuple:
     lag = _dict(manager).get("lag")
     if isinstance(lag, (int, float)) and not isinstance(lag, bool) and lag < 120:
+        kc = _dict(_dict(manager).get("keychain"))
+        if kc and kc.get("ok") is False and kc.get("reason") not in ("probe_unavailable", "no_keychain_dir"):
+            return (NOTE, f"服务管理器在运行（巡检延迟 {round(lag, 1)} 秒），但当前拿不到 macOS 登录钥匙串（{kc.get('reason')}）",
+                    "确认本机桌面已登录解锁后，在终端运行：launchctl kickstart -k gui/$(id -u)/com.covey.manager")
         return OK, f"服务管理器在运行（巡检延迟 {round(lag, 1)} 秒）", ""
     return (FAULT, "服务管理器没有回应：机器人退出了没人拉起",
             f"{SERVICE}{root_arg} start --state-dir {state or '<状态目录>'}（顺带拉起服务管理器）")
@@ -89,6 +95,8 @@ def bridge_problems(row) -> list:
         problems.append(f"丢了 {events['dropped']} 个事件")
     if row.get("permission_env"):
         problems.append("清单里留着已不生效的权限变量")
+    if row.get("keychain_stale"):
+        problems.append(keychain.reason_words(row["keychain_stale"]))
     if not problems and _dict(bridge).get("status") == "degraded":
         problems.append("有部件不正常")
     if not problems and bridge and _dict(bridge).get("status") == "ready":
@@ -116,6 +124,8 @@ def service_rows(row, state, root_arg) -> list:
         problems = bridge_problems(row)
         if permission:
             next_step = fix_permission + f"（{permission}）"
+        elif row.get("keychain_stale"):
+            next_step = f"确认无在途任务阻塞后重启机器人：{SERVICE}{root_arg} restart{state_arg}（空闲时管理器也会自动重启）"
         elif any(p.startswith("新的一代") for p in problems):
             next_step = f"半分钟后再运行一次 {ENTRY}"
         else:

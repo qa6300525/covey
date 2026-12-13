@@ -333,6 +333,7 @@
 | `core/http_upstream.py` | Requests a local relay or gateway sends on to its upstream, and the answer it passes back |
 | `core/ignored_env.py` | Backend parameters the environment no longer sets, and the two whose old values a service must not keep |
 | `core/jobs.py` | Shared durable job-state helpers for the Feishu bridge scripts |
+| `core/keychain.py` | macOS security-session and login-keychain health checks, error classification and stale-session detection |
 | `core/knowledge.py` | 知识条目: short entries the owner asked to be remembered ("记一下"), kept in one place so every Harness reads them … |
 | `core/lanes.py` | Main / side lane definitions, weekday quiet-window rules, and optional per-state runtime quiet-window config |
 | `core/lead_only.py` | The Bridge's lines written for a project's lead alone, which a lead's hand-on never quotes to a topic |

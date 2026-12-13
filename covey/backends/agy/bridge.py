@@ -63,7 +63,7 @@ from covey.backends.agy.transcript import NoteWatch
 from covey.core.harness import (BackendConfig, BackendRuntime, HARNESS_REGISTRY, HarnessCapabilities, HarnessSpec,
                                 CONSULT, JobCancelled, LEAD, READ, TOOL_LIMIT, UUID_RE, for_device, split_turn)
 from covey.core import env as cenv
-from covey.core import agy_home, exec_targets, extensions, model_health, procfs
+from covey.core import agy_home, exec_targets, extensions, keychain, model_health, procfs
 from covey.core.agy_home import ScratchHome
 from covey.core.failure import said_of
 from covey.core.file_lock import file_lock
@@ -2029,6 +2029,8 @@ def outcome(rows, rc, stderr, cancel_event, listed_model=""):
             if cancelled:
                 return "cancelled", "cancelled"
             code = "server_fault"
+    if code == "authentication_error" and keychain.is_session_broken(stderr):
+        code = "keychain_unavailable"
     return status, code
 
 
@@ -2046,6 +2048,8 @@ def failure_words(ctx, code, words, reset, now) -> str:
     model = ctx.model or "所选模型"
     if code == "authentication_error":
         return NOT_LOGGED_IN
+    if code == "keychain_unavailable":
+        return "本机 macOS 钥匙串会话失效或已锁定，Antigravity 暂时读不到本地凭据（不是账号登录过期）；服务管理器会在空闲时自动重启恢复"
     if code == "model_unavailable":
         return f"Antigravity 不认 {model}（账号没有它的权限、它已下线，或不支持所选档位）"
     if code == "quota_exhausted" and reset:
