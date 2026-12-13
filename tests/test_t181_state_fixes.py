@@ -49,6 +49,12 @@ class S1WebAnswerAckFailureTest(WebCase):
         self.app.questions.submit_answer = fake_submit_answer
         self.web.op("answer", seq, op_id, TOPIC, token=TOKEN, answers={"q1": ["A"]})
 
+    def _wait_lanes(self, timeout=5.0):
+        deadline = time.monotonic() + timeout
+        while self.sync.op_lanes.lanes and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(self.sync.op_lanes.lanes)
+
     def test_ack_failure_before_db_write_still_queues_continuation_once(self):
         self._setup_answer_op("op-s1-before", 1)
         real_request = self.sync.client.request
@@ -63,6 +69,7 @@ class S1WebAnswerAckFailureTest(WebCase):
         self.sync.client.request = flaky_request
         with self.assertRaises(ConnectionError):
             self.sync.inbox_once()
+        self._wait_lanes()
 
         # Continuation must have run once even though the first ack raised before DB write.
         self.assertEqual(len(self.continued), 1)
@@ -71,12 +78,14 @@ class S1WebAnswerAckFailureTest(WebCase):
 
         # Next inbox_once retries the ack from ledger without re-running continuation.
         self.sync.inbox_once()
+        self._wait_lanes()
         self.assertEqual(len(self.continued), 1)
         self.assertEqual([a["op_id"] for a in self.web.acks], ["op-s1-before"])
         self.assertEqual(self.web.acks[0]["state"], "done")
 
         # Another pass / duplicate delivery still does not re-trigger continuation.
         self.sync.inbox_once()
+        self._wait_lanes()
         self.assertEqual(len(self.continued), 1)
 
     def test_ack_response_lost_after_db_write_still_queues_continuation_once(self):
@@ -94,6 +103,7 @@ class S1WebAnswerAckFailureTest(WebCase):
         self.sync.client.request = flaky_request
         with self.assertRaises(TimeoutError):
             self.sync.inbox_once()
+        self._wait_lanes()
 
         self.assertEqual(len(self.continued), 1)
         saved_q = read_object(self.state / "questions" / f"{TOKEN}.json")
@@ -101,6 +111,7 @@ class S1WebAnswerAckFailureTest(WebCase):
 
         # Retry ack succeeds and does not re-trigger continuation.
         self.sync.inbox_once()
+        self._wait_lanes()
         self.assertEqual(len(self.continued), 1)
 
     def test_successful_ack_still_runs_before_follow_up_callback(self):
@@ -114,6 +125,7 @@ class S1WebAnswerAckFailureTest(WebCase):
 
         self.sync.client.request = recording_request
         self.sync.inbox_once()
+        self._wait_lanes()
         self.assertEqual(self.ack_order, ["ack", "follow_up"])
         self.assertEqual(len(self.continued), 1)
 

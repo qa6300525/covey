@@ -85,7 +85,7 @@ class TurnExportTests(UnifiedCase):
                                         session_id=SID, timings={'backend_requested': 100.0, 'execution_finished': 160.0})
         self.uploads, self.folders = [], []
 
-    def upload(self, profile, *args, cwd=None, timeout=120, log=None):
+    def upload(self, profile, *args, cwd=None, timeout=120, log=None, need=()):
         if args[0] == "+create-folder":
             self.folders.append(args)
             token = f"fld{len(self.folders)}"
