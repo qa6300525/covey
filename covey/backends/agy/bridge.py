@@ -101,6 +101,33 @@ __all__ = ["AGY_SPEC", "AgyControl", "AntigravityBackend", "AntigravityEventAdap
 
 DEFAULT_MODEL = ""  # agy's own default (its saved /model, else the account's).
 MODELS_SECONDS = 60  # How long ``agy models`` may take for the launch catalog.
+AUTO_COMPACT_ENV = "COVEY_AGY_AUTO_COMPACT_TOKENS"
+AGY_AUTO_COMPACT_ENV = "AGY_CLI_AUTO_COMPACT_OVERRIDE"
+DEFAULT_AUTO_COMPACT_TOKENS = 400_000
+
+
+def auto_compact_tokens(environ=None) -> int:
+    """COVEY_AGY_AUTO_COMPACT_TOKENS: token threshold passed to native agy as AGY_CLI_AUTO_COMPACT_OVERRIDE.
+    DEFAULT_AUTO_COMPACT_TOKENS (400000) when unset or not a whole number; <=0 disables injection."""
+    raw = str(cenv.get("COVEY_AGY_AUTO_COMPACT_TOKENS", "", environ) or "").strip()
+    if not raw:
+        return DEFAULT_AUTO_COMPACT_TOKENS
+    try:
+        tokens = int(raw)
+    except ValueError:
+        return DEFAULT_AUTO_COMPACT_TOKENS
+    return max(0, tokens)
+
+
+def with_auto_compact_env(env: dict[str, str], environ=None) -> dict[str, str]:
+    """Attach AGY_CLI_AUTO_COMPACT_OVERRIDE for a native agy conversation process unless already set in ``env``
+    or disabled by COVEY_AGY_AUTO_COMPACT_TOKENS=0. Never overrides gateway models (they use gateway catalog thresholds)."""
+    if str(env.get(AGY_AUTO_COMPACT_ENV) or "").strip():
+        return env
+    tokens = auto_compact_tokens(environ)
+    if tokens <= 0:
+        return env
+    return {**env, AGY_AUTO_COMPACT_ENV: str(tokens)}
 # Gateway relay vars stripped before running native ``agy models`` and a native model's turn (native_env), so a
 # leaked relay never lists unprefixed gateway slugs as native Google account models nor carries a native turn's requests.
 _NATIVE_STRIP_ENV = (
@@ -618,7 +645,10 @@ def _turn_context(ctx, env, *, run_id="", session_id="", request=None):
     other prefixed extension providers nest every enabled package's ``agy_turn`` hook; unprefixed models keep
     ``extension_turn`` (core accounts or legacy switcher)."""
     if device_of(ctx):
-        yield ctx, env, None
+        if gateways.for_model("agy", ctx.model) is None and not _external_provider(ctx.model):
+            yield ctx, with_auto_compact_env(env), None
+        else:
+            yield ctx, env, None
         return
     gateway = gateways.for_model("agy", ctx.model)
     if gateway is not None:
@@ -660,7 +690,7 @@ def _turn_context(ctx, env, *, run_id="", session_id="", request=None):
             yield ctx, env, switch
         return
     with extension_turn(ctx, env, run_id=run_id, session_id=session_id) as (next_env, switch):
-        yield ctx, next_env, switch
+        yield ctx, with_auto_compact_env(next_env), switch
 
 
 HARNESS_REGISTRY.register("agy", AntigravityBackend)

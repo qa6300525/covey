@@ -2708,10 +2708,11 @@ class WebSync:
         with self.inflight_lock:
             doing = list(self.inflight_seq.values())
         after = ledger.after()
+        lookback = "&lookback=1" if after > 0 else ""
         with self.client.urgent():
             data = self._request_with_429_retry(
                 "GET",
-                f"/sync/inbox?after={after}&limit=100&wait={INBOX_WAIT:g}{web_sync.skip_param(doing)}",
+                f"/sync/inbox?after={after}&limit=100&wait={INBOX_WAIT:g}{lookback}{web_sync.skip_param(doing)}",
             )
         fetched = time.time()
         top = data.get("max_seq")
@@ -2933,6 +2934,8 @@ class WebSync:
         bundle = None
         touched = []
         later = []
+        ran = began
+        touched_started = False
         try:
             with card_lanes.collecting() as later:
                 state, message = self.ops.run(row)
@@ -3031,6 +3034,7 @@ class WebSync:
                     self.bundle_local.bundle = None
             pushed = time.monotonic()
             if touched:
+                touched_started = True
                 # Start building touched topics in parallel with the /sync/ack round-trip instead of waiting for ack to return.
                 self.touch_soon(touched)
             self.ack(kind, seq, op_id, state, ledger, bundle, data=op_data, message=clipped_msg, skip_ledger=readonly_op)
@@ -3047,8 +3051,12 @@ class WebSync:
             with self.inflight_lock:
                 self.inflight.pop(op_id, None)
                 self.inflight_seq.pop(op_id, None)
-        if not later:
-            return
+            if touched and not touched_started:
+                self.touch_soon(touched)
+            if later:
+                self._dispatch_later(row, kind, seq, ran, touched, later)
+
+    def _dispatch_later(self, row, kind, seq, ran, touched, later) -> None:
         primary = [item for item in later if not item[2]]
         beside = [item for item in later if item[2]]
         if kind == "answer" and primary:

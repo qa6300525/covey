@@ -156,7 +156,7 @@ class AgyProviderTurnTests(unittest.TestCase):
             ctx = self._ctx(Path(td), model="gemini-4-neon")
             with mock.patch.object(bridge, "extension_turn", side_effect=turn):
                 with bridge._turn_context(ctx, {"BASE": "1", **leaked}, run_id="r1") as (_inner, env, _switch):
-                    self.assertEqual(env, {"BASE": "1"})
+                    self.assertEqual(env, {"BASE": "1", bridge.AGY_AUTO_COMPACT_ENV: str(bridge.DEFAULT_AUTO_COMPACT_TOKENS)})
         self.assertEqual(seen, [{"BASE": "1"}])
 
     def test_prefixed_provider_skips_start_refusal_session_refusal_and_accounts_hold(self):

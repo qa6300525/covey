@@ -113,6 +113,8 @@ from covey.app.answers import (ATTACHMENTS, WEB, AnswerBy, AnswerIncomplete, ans
 from covey.app.binding import stale_job_card
 from covey.app.card_lanes import after_ack
 from covey.app.runtime import job_stage, supplement_target_of
+from covey.app.submission import HarnessChanged
+from covey.app.topics import RetiredHarness
 from covey.app.panels import bg_commands, quota_watch, schedules, self_upgrade
 from covey.app import artifact_policy
 from covey.app.web import (web_artifacts, web_files, web_im_assist, web_memory, web_plugin_images, web_plugins, web_quota,
@@ -625,7 +627,18 @@ class Ops:
             **({"sender_id": owner} if owner else {}),
             **({"source_op": op_id} if op_id else {}),
         })
-        queued = app.submission.enqueue_chat_job(where, text, chat, message, prompt_content=prompt, sender_id=owner)
+        try:
+            queued = app.submission.enqueue_chat_job(where, text, chat, message, prompt_content=prompt, sender_id=owner)
+        except HarnessChanged:
+            lead = projects.lead_record(state, topic, chat)
+            try:
+                app = self.lead_app(state, lead) if lead else self.topic(state, chat, topic)[0]
+                where = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": message})
+                if where.topic_id != topic:
+                    raise ValueError("这个话题现在不能收话")
+                queued = app.submission.enqueue_chat_job(where, text, chat, message, prompt_content=prompt, sender_id=owner)
+            except (HarnessChanged, RetiredHarness) as exc:
+                raise ValueError("话题配置已变化，本轮未入队，请重试") from exc
         if queued is not None:
             _stamp_job_source_op(state, message, op_id)
         inbound_ledger.note(state, message, "job" if queued is not None else "not_queued", topic_id=topic,

@@ -477,6 +477,7 @@ covey device job stop gpu1 job-0123456789                      # 停整个进程
 | `COVEY_NODE_AUTOSTART` | `core/node_agent.py`（`install_autostart`，设备上读） | 空：登录钩子、systemd 用户服务、launchd 有哪个装哪个；`hook`：只装登录钩子（测试用临时 HOME 时） | 否 |
 | `XPC_SERVICE_NAME`、`INVOCATION_ID`、`SHELL` | `core/node_agent.py`（设备上读：前两个判断是否为 launchd/systemd 拉起，第三个用于判断 zsh 登录钩子） | 系统设的，不用配 | 否 |
 | `COVEY_AGY_ACCOUNTS` | `backends/agy/accounts.py`（`config_path`） | 数据根的 `agy-accounts.json`；写了两个及以上的号才开 Antigravity 多账号，见 [quota.md Antigravity 多账号](quota.md#antigravity-多账号) | 否 |
+| `COVEY_AGY_AUTO_COMPACT_TOKENS`、`AGY_CLI_AUTO_COMPACT_OVERRIDE` | `backends/agy/bridge.py`（`auto_compact_tokens`、`with_auto_compact_env`、`_turn_context`） | 400000：原生 Antigravity 模型的 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 自动压缩阈值；设为 `0` 关闭注入；环境里已有 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 时原样保留，也不影响统一网关模型自身的目录阈值 | 否 |
 | `AGY_ACCOUNTS_DIR`、`AGY_CMD` | `backends/agy/account_homes.py`（终端命令 `agy-as` 的账号目录与 agy 路径） | `~/.agy-accounts`、`agy` | 否 |
 | `COVEY_PROJECT_BUDGET` | `core/projects.py`（`token_limit`） | 空：没有上限；正整数：一个专项的 token 合计到了就停住（`state_reason` 是 `tokens`） | 否 |
 | `COVEY_WEB_CONFIG` | `core/web_sync.py`（`load_config`、`enabled`：配了即启用网页工作台同步）、`core/web_backup.py`（`snapshot`）、`core/butler.py`（管家上下文）、`app/web/web_push_client.py`（`config_stamp`）、`core/delivery_pipeline.py`（`gather`：网页部署脚本的进度文件在配置旁边） | 空：不启网页同步。指向一个 JSON：`base_url`（`https://` 或本机回环）、`key_file`、`push_seconds`、`poll_seconds`、`direct` | 否 |

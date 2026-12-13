@@ -493,6 +493,57 @@ class TaskControls(Redelivery):
             return "换模型重试已经开始；要停止它，在新的任务卡上点“停止”。"
         return f"任务 #{job_id} 没有待执行的自动重试。"
 
+    def prepare_waiting_answer(self, ctx, job):
+        """Read-only phase of acknowledging a waiting task and set-aside questions before ``job`` is durably queued.
+
+        Populates ``job.prompt_text`` (set-aside answers) and ``job.recovery_context`` (previous checkpoint), and
+        returns metadata for ``confirm_waiting_answer`` plus ``record_meta`` persisted on the new job record so a crash
+        after enqueue can be reconciled on restart without ever mutating the old waiting_user job or SET_ASIDE
+        questions prior to durable enqueue."""
+        prep_set_aside = getattr(self.questions, "prepare_set_aside", None)
+        raw_set_aside = prep_set_aside(ctx, job) if callable(prep_set_aside) else None
+        set_aside = raw_set_aside if isinstance(raw_set_aside, dict) else None
+        previous = None
+        if not (str(job.message_id or "").startswith(ASK_PREFIX) or not turn_source.behavior(job).answers_questions):
+            candidate = next(iter(self.harness.topic_records(ctx, job.chat_id, status="waiting_user")), None)
+            timing.mark("ack_query")
+            if candidate and not (not is_answer_continuation(job) and self._still_asked(ctx, candidate)):
+                previous = candidate
+                if job.recovery_context is None and previous.get("checkpoint_path"):
+                    job.recovery_context = read_checkpoint(Path(previous["checkpoint_path"]))
+        record_meta = {}
+        if set_aside and set_aside.get("tokens"):
+            record_meta["set_aside_tokens"] = list(set_aside["tokens"])
+        if previous and previous.get("key"):
+            record_meta["previous_key"] = str(previous["key"])
+        if set_aside is None and previous is None:
+            return None
+        return {"set_aside": set_aside, "previous": previous, "record_meta": record_meta}
+
+    def confirm_waiting_answer(self, ctx, job, prepared):
+        """Durable commit phase after ``job`` is enqueued: commits prepared set-aside questions and transitions the
+        waiting task to ``continued``. Returns the repaint callable (or None)."""
+        if not isinstance(prepared, dict):
+            return None
+        conf_set_aside = getattr(self.questions, "confirm_set_aside", None)
+        if callable(conf_set_aside) and prepared.get("set_aside") is not None:
+            conf_set_aside(ctx, job, prepared.get("set_aside"))
+        previous = prepared.get("previous")
+        if not previous:
+            return None
+        updated = transition_job_record(
+            ctx.state_dir,
+            previous["key"],
+            {"waiting_user"},
+            status="continued",
+            status_message="已收到回答，后续任务继续处理",
+            resumed_by=job.message_id,
+        )
+        timing.mark("ack_upsert")
+        if updated is None or not previous.get("card_id"):
+            return None
+        return functools.partial(self.paint_answered, ctx, job.chat_id, job.job_id, previous)
+
     def acknowledge_waiting_answer(self, ctx, job):
         """``job`` continues the topic's task that waits for an answer: that task's record says so now,
         and ``job`` takes its checkpoint. Returns what repaints that task's card (None: nothing to
@@ -504,31 +555,12 @@ class TaskControls(Redelivery):
         to the question still waiting there (app/clicks/interaction.py took it for a turn of its own: it quoted no card of it):
         the task waits on, and app/turns/runs.py _continue_previous says at its start that the questions went unanswered.
         Every turn first takes the questions the owner set aside there (不处理: Questions.take_set_aside)."""
-        self.questions.take_set_aside(ctx, job)
-        if str(job.message_id or "").startswith(ASK_PREFIX) or not turn_source.behavior(job).answers_questions:
-            return None
-        previous = next(iter(self.harness.topic_records(ctx, job.chat_id, status="waiting_user")), None)
-        timing.mark("ack_query")
-        if not previous:
-            return None
-        if not is_answer_continuation(job) and self._still_asked(ctx, previous):
-            return None
-        updated = transition_job_record(
-            ctx.state_dir,
-            previous["key"],
-            {"waiting_user"},
-            status="continued",
-            status_message="已收到回答，后续任务继续处理",
-            resumed_by=job.message_id,
-        )
-        timing.mark("ack_upsert")
-        if updated is None:
-            return None
-        if job.recovery_context is None and previous.get("checkpoint_path"):
-            job.recovery_context = read_checkpoint(Path(previous["checkpoint_path"]))
-        if not previous.get("card_id"):
-            return None
-        return functools.partial(self.paint_answered, ctx, job.chat_id, job.job_id, previous)
+        if not callable(getattr(self.questions, "prepare_set_aside", None)):
+            take = getattr(self.questions, "take_set_aside", None)
+            if callable(take):
+                take(ctx, job)
+        prepared = self.prepare_waiting_answer(ctx, job)
+        return self.confirm_waiting_answer(ctx, job, prepared)
 
     @staticmethod
     def _still_asked(ctx, previous) -> bool:

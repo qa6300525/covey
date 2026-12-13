@@ -768,7 +768,6 @@
 | `backends/agy/custom_agents.py` | Antigravity's custom agents, which agy bills at four times the quota of its default agent since 1.5.17 … |
 | `backends/agy/errors.py` | What agy's failures mean in Covey's failure codes (`error_code`, `outcome`), and what a failed turn says of … |
 | `backends/agy/events.py` | agy's stream-json rows as public Harness events (AntigravityEventAdapter), and what one agy process printed … |
-| `backends/agy/handoff.py` | A handoff summary from an Antigravity (`agy`) conversation the topic is leaving or rolling over |
 | `backends/agy/home.py` | agy's private home for one turn that takes the Bridge's tools (`options["mcp_config"]`, the butler's), or the … |
 | `backends/agy/input_watch.py` | A command of agy's that waits for keyboard input nobody will type (InputWatch) |
 | `backends/agy/judge.py` | One question to Antigravity and nothing else: the background model's questions when they go to Antigravity |

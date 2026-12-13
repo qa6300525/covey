@@ -434,8 +434,12 @@ class Submission:
         data = read_topic(ctx)
         if data.get('harness_id') != self.harness.spec.name:
             raise HarnessChanged('话题 Harness 已改变，请在当前选择下重新提交')
+        current_rev = int(data.get('binding_revision', 1))
+        expected_rev = int(ctx.options.get('binding_revision') or getattr(job, 'binding_revision', 0) or 0)
+        if expected_rev and expected_rev != current_rev:
+            raise HarnessChanged('话题配置已改变，请在当前配置下重新提交')
         job.harness_id = self.harness.spec.name
-        job.binding_revision = int(data.get('binding_revision', 1))
+        job.binding_revision = current_rev
         locked = workspace_locked(ctx)  # Setting harness_locked below does not change it.
         if locked and data.get('harness_locked') is not True:  # Once: no rewrite of topic.json under LOCK per message (T680).
             data['harness_locked'] = True
@@ -563,7 +567,17 @@ class Submission:
             if not web_only and not job.progress and self.cards.streaming and not job.card_deferred and not steering:
                 # Read the failure now: later calls on this thread replace it.
                 card_notice = card_failure_notice(job)
-            answered = self.controls.acknowledge_waiting_answer(ctx, job)
+            custom_ack = (
+                "acknowledge_waiting_answer" in getattr(self.controls, "__dict__", {})
+                or not callable(getattr(self.controls, "prepare_waiting_answer", None))
+                or not callable(getattr(self.controls, "confirm_waiting_answer", None))
+            )
+            prepared_answer = None
+            answered = None
+            if not custom_ack:
+                candidate = self.controls.prepare_waiting_answer(ctx, job)
+                if isinstance(candidate, dict):
+                    prepared_answer = candidate
             # Record whether a QUEUED reaction applies before handoff so the task runner skips listing reactions
             # on direct-start turns that never received QUEUED.
             waits = bool(ahead or capacity_full or held or waiting_question)
@@ -574,7 +588,12 @@ class Submission:
             else:
                 job.queued_reaction = False
             # Not its history_snapshot: a restart rebuilds a queued job from queued/<key>.json (S41).
-            self.record_job_state(ctx, job, "queued", status)
+            pending_fields = (
+                {"pending_continuation": prepared_answer["record_meta"]}
+                if isinstance(prepared_answer, dict) and prepared_answer.get("record_meta")
+                else {}
+            )
+            self.record_job_state(ctx, job, "queued", status, **pending_fields)
             recorded = True
             timing.mark("recorded")
             # Read before it is queued: a task runner may take the job, and its card, at once (S37: the
@@ -587,6 +606,13 @@ class Submission:
             if recorded and isinstance(exc, Exception):
                 self.controls.not_queued(ctx, job, exc)  # Nor may its record stay queued with nothing to run it.
             raise
+        try:
+            if custom_ack:
+                answered = self.controls.acknowledge_waiting_answer(ctx, job)
+            elif prepared_answer is not None:
+                answered = self.controls.confirm_waiting_answer(ctx, job, prepared_answer)
+        except Exception as exc:  # noqa: BLE001 - job is already durably queued; startup reconciliation finishes the transition
+            self.runtime.log(f"confirm waiting answer failed job=#{job.job_id}: {type(exc).__name__}: {str(exc)[:160]}")
         if web_only:
             if external_channel and ahead and not is_isolated_external(self.runtime, job, ctx):
                 route = resolve_plain_channel(self.runtime, job, ctx)
@@ -902,6 +928,7 @@ class Submission:
             model=getattr(ctx,"model",""), effort=getattr(ctx,"effort",""), model_settings_snapshot=True,
             work_mode=getattr(ctx, "work_mode", ""),
             topic_id=getattr(ctx, "topic_id", ""),
+            binding_revision=int(ctx.options.get("binding_revision") or 0),
             reply_to_message_id=getattr(ctx, "reply_to_message_id", ""),
             prompt_text=prompt_content or None,
             workspace_name=ctx.workspace_name,

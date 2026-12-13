@@ -280,7 +280,6 @@
     "app/web/web_panels.py:_listed",
     "app/web/web_switch.py:_label",
     "app/web/web_switch.py:_worktree_prefix",
-    "backends/agy/handoff.py:_is_lock_error",
     "backends/claude/usage.py:_after",
     "cards/artifact_panels.py:_size",
     "cards/card_cost.py:_close_fence",

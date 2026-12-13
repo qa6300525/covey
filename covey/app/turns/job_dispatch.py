@@ -174,6 +174,7 @@ class JobDispatch:
         from covey.core import queued_inputs
         recover_worktree_launches(self.topics, ctx)
         detached.adopt_runners(self, ctx)  # Live task runners keep their jobs; only the rest are interrupted.
+        detached.reconcile_pending_continuations(ctx.state_dir, log=self.runtime.log)
         queued_inputs.reconcile_dispatching(
             ctx.state_dir,
             current_pid=os.getpid(),
