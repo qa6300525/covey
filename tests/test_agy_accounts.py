@@ -732,5 +732,44 @@ class ProbeAtOnceTest(unittest.TestCase):
         self.assertEqual((done, sorted(asked)), (["主号", "副号", "三号"], sorted(["主号", "副号", "三号"])))
 
 
+class StaleQuotaCacheAndCapacityTests(unittest.TestCase):
+    def test_unknown_probe_with_stale_usage_reports_unknown_and_demotes_in_pick(self):
+        from covey.backends.agy import bridge as agy_bridge
+        now = 1_700_000_000.0
+        a1 = agy_accounts.Account("主号", None)
+        a2 = agy_accounts.Account("副号", None)
+        state = {
+            "active": {"gemini": "主号"},
+            "usage": {
+                "主号": {"at": now - 7200, "groups": {"gemini": {"buckets": [{"window": "5h", "left": 0.9, "reset": now + 3600}]}}},
+                "副号": {"at": now - 60, "groups": {"gemini": {"buckets": [{"window": "5h", "left": 0.8, "reset": now + 3600}]}}},
+            },
+            "unknown": {"主号": now - 30},
+        }
+        # Stale usage + newer unknown probe must NOT fake state=ok in snapshot.
+        snap = agy_accounts.snapshot(state, [a1, a2], "gemini", now)
+        by_alias = {row["alias"]: row for row in snap["accounts"]}
+        self.assertEqual(by_alias["主号"]["state"], agy_accounts.quota.UNKNOWN)
+        self.assertEqual(by_alias["副号"]["state"], agy_accounts.quota.OK)
+
+        # pick() yields from recently-unknown active account to healthy peer; falls back when no healthy peer exists.
+        self.assertTrue(agy_accounts.recent_unknown(state, "主号", now))
+        self.assertEqual(agy_accounts.pick(state, [a1, a2], "gemini", now).name, "副号")
+        both_unknown = {**state, "unknown": {"主号": now - 30, "副号": now - 20}}
+        self.assertEqual(agy_accounts.pick(both_unknown, [a1, a2], "gemini", now).name, "主号")
+        # After UNKNOWN_AVOID elapses, active account is eligible again.
+        self.assertEqual(agy_accounts.pick(state, [a1, a2], "gemini", now + agy_accounts.UNKNOWN_AVOID + 1).name, "主号")
+
+        # Expanded 3p prefixes in group_of().
+        for model in ("o3-pro", "o4-mini", "opus-5", "sonnet-4", "haiku-4", "codex-1"):
+            self.assertEqual(agy_accounts.group_of(Path("/nonexistent"), model), "3p", model)
+        self.assertEqual(agy_accounts.group_of(Path("/nonexistent"), "gemini-4-neon"), "gemini")
+
+        # CAPACITY_EXHAUSTED / no capacity available / exhausted your capacity classification.
+        self.assertEqual(agy_bridge.error_code("MODEL_CAPACITY_EXHAUSTED"), "rate_limited")
+        self.assertEqual(agy_bridge.error_code("No capacity available for model"), "rate_limited")
+        self.assertEqual(agy_bridge.error_code("You have exhausted your capacity on this model."), "quota_exhausted")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -105,8 +105,10 @@ REGION_RE = re.compile(
     re.I,
 )
 AUTH_RE = re.compile(r"authenticat|sign(ed)? ?in|log(ged)? ?in|unauthori[sz]ed|\b401\b|credential", re.I)
-LIMIT_RE = re.compile(r"\b429\b|rate.?limit|resource.?exhausted|too many requests", re.I)
-QUOTA_RE = re.compile(r"quota|credits?\b.*(exhausted|insufficient|out)|out of credits|usage limit", re.I)
+LIMIT_RE = re.compile(r"\b429\b|rate.?limit|resource.?exhausted|too many requests|"
+                      r"(?:model[_ ])?capacity[_ ]exhausted|no capacity available", re.I)
+QUOTA_RE = re.compile(r"quota|credits?\b.*(exhausted|insufficient|out)|out of credits|usage limit|"
+                      r"exhausted your capacity", re.I)
 # A quota that comes back by itself, as Google words one ("Your quota will reset after 2h31m10s", "… per minute", "model
 # … is out of quota until <time>"), or a gateway's quota of tokens or requests a minute (Ark through AGY_LLM_GATEWAY_URL:
 # "429: TPM quota exhausted. No spare capacity…", 7 turns failed for good on it 11-30 to 12-01, T1167): a limit,

@@ -646,6 +646,7 @@ NAME_LIMIT = 20
 SPENT = 0.01  # A bucket with this fraction left or less is spent.
 NEAR = 0.1  # When agy's own words say a spent quota, /usage may lag by a request or two: this much left is spent too.
 UNKNOWN_HOLD = 3600  # Seconds a spent account is held out when /usage says no reset.
+UNKNOWN_AVOID = 3600  # Seconds a recently unprobeable active account yields to a healthy peer.
 PROBE_SECONDS = 30
 LOG_LIMIT = 1024 * 1024
 TURNS_LIMIT = 1024 * 1024
@@ -800,7 +801,8 @@ def group_of(state_dir, model, usage=None) -> str:
     for key, group in (usage or {}).items():
         if name and re.search(r"(?<![\w.])" + re.escape(name) + r"(?![\w.])", group["models"], re.I):
             return key
-    return "3p" if str(model or "").lower().startswith(("claude", "gpt")) else "gemini"
+    low = str(model or "").lower()
+    return "3p" if low.startswith(("claude", "gpt", "o1", "o3", "o4", "opus", "sonnet", "haiku", "codex")) else "gemini"
 
 
 def login_mark(account, real=None):
@@ -827,6 +829,13 @@ def signed_out(state, account, now, real=None) -> bool:
     elif isinstance(row, dict) and row.get("mark", False) == login_mark(account, real):
         return True
     return account.home is not None and not signed_in(account.home)
+
+
+def recent_unknown(state, name: str, now: float) -> bool:
+    """Whether ``name``'s latest /usage probe failed more recently than its last successful read and within UNKNOWN_AVOID."""
+    unknown_at = float((state.get("unknown") or {}).get(name) or 0)
+    read_at = float(((state.get("usage") or {}).get(name) or {}).get("at") or 0)
+    return unknown_at > read_at and now - unknown_at < UNKNOWN_AVOID
 
 
 def held(state, account, group, now, real=None) -> bool:
@@ -891,10 +900,18 @@ def pick(state, accounts, group, now, real=None) -> Account:
         return only
     active = next((a for a in accounts if a.name == active_of(state, group)), accounts[0])
     if not held(state, active, group, now, real):
+        if not recent_unknown(state, active.name, now):
+            return active
+        healthy = [a for a in accounts if a != active and not held(state, a, group, now, real)
+                   and not recent_unknown(state, a.name, now)]
+        if healthy:
+            return min(healthy, key=lambda a: rank(state, a, group, now))
         return active
     free = [a for a in accounts if not held(state, a, group, now, real)]
     if free:
-        return min(free, key=lambda a: rank(state, a, group, now))
+        healthy = [a for a in free if not recent_unknown(state, a.name, now)]
+        pool = healthy or free
+        return min(pool, key=lambda a: rank(state, a, group, now))
     back = coming_back(state, accounts, group, now, real)
     return back[0][1] if back else active
 
@@ -1353,8 +1370,8 @@ def snapshot(state, accounts, group, now, real=None, emails=None) -> dict:
             row = {"state": quota.SPENT, "available_at": spent_until}
         else:
             read = ((state.get("usage") or {}).get(account.name) or {})
-            unknown = (state.get("unknown") or {}).get(account.name, 0) > float(read.get("at") or 0)
-            row = {"state": quota.UNKNOWN if unknown and not read else quota.OK}
+            unknown = float((state.get("unknown") or {}).get(account.name) or 0) > float(read.get("at") or 0)
+            row = {"state": quota.UNKNOWN if unknown else quota.OK}
         read = (state.get("usage") or {}).get(account.name) or {}
         windows = []
         for bucket in ((read.get("groups") or {}).get(group) or {}).get("buckets") or ():
