@@ -375,35 +375,50 @@ class Manager:
         if rec["last_at"] and now - rec["last_at"] < KEYCHAIN_MIN_INTERVAL:
             status["keychain_recovery"] = {"state": "waiting", "reason": reason, "attempts": rec["attempts"]}
             return False
+        lock_cm = deploy_lock(self.root, take=True, what="keychain auto-recovery")
         try:
-            with deploy_lock(self.root, take=False):
-                pass
+            lock_cm.__enter__()
         except ValueError:
             status["keychain_recovery"] = {"state": "deferred_deploy", "reason": reason}
             return False
-        refusals = restart_refusals(Path(manifest["state_dir"]))
-        if refusals:
-            msg = f"macOS keychain stale ({reason}), deferring restart while busy: {'; '.join(refusals[:3])}"
-            if self.reported.get(defer_key) != msg:
-                say(f"service {key[:8]} pid={identity['pid']}: {msg}")
-                self.reported[defer_key] = msg
-            status["keychain_recovery"] = {"state": "deferred", "reason": reason, "blockers": len(refusals)}
-            return False
-        self.reported.pop(defer_key, None)
-        say(f"service {key[:8]} pid={identity['pid']}: macOS keychain session stale ({reason}, "
-            f"bridge_asid={bridge_kc.get('session_id')}, manager_asid={manager_kc.get('session_id')}); "
-            "replacing Bridge in current GUI session")
-        terminate_owned(identity)
-        child = self.children.pop(key, None)
-        if child is not None:
-            with contextlib.suppress(subprocess.TimeoutExpired):
-                child.wait(timeout=5)
-        self.unresponsive.pop(key, None)
-        rec["attempts"] += 1
-        rec["last_at"] = now
-        self.keychain_pending[key] = {"reason": reason, "old_pid": identity["pid"], "at": now}
-        self._start(manifest, key, path, {"generation": manifest["generation"], "failures": 0}, now)
-        return True
+        try:
+            state = Path(manifest["state_dir"])
+            refusals = restart_refusals(state)
+            if refusals:
+                msg = f"macOS keychain stale ({reason}), deferring restart while busy: {'; '.join(refusals[:3])}"
+                if self.reported.get(defer_key) != msg:
+                    say(f"service {key[:8]} pid={identity['pid']}: {msg}")
+                    self.reported[defer_key] = msg
+                status["keychain_recovery"] = {"state": "deferred", "reason": reason, "blockers": len(refusals)}
+                return False
+            from covey.core import run_dir
+            with run_dir.restart_gate(state, reason=f"keychain:{reason}"):
+                with run_dir.restart_gate_lock(state):
+                    refusals = restart_refusals(state)
+                if refusals:
+                    msg = f"macOS keychain stale ({reason}), deferring restart while busy: {'; '.join(refusals[:3])}"
+                    if self.reported.get(defer_key) != msg:
+                        say(f"service {key[:8]} pid={identity['pid']}: {msg}")
+                        self.reported[defer_key] = msg
+                    status["keychain_recovery"] = {"state": "deferred", "reason": reason, "blockers": len(refusals)}
+                    return False
+                self.reported.pop(defer_key, None)
+                say(f"service {key[:8]} pid={identity['pid']}: macOS keychain session stale ({reason}, "
+                    f"bridge_asid={bridge_kc.get('session_id')}, manager_asid={manager_kc.get('session_id')}); "
+                    "replacing Bridge in current GUI session")
+                terminate_owned(identity)
+                child = self.children.pop(key, None)
+                if child is not None:
+                    with contextlib.suppress(subprocess.TimeoutExpired):
+                        child.wait(timeout=5)
+            self.unresponsive.pop(key, None)
+            rec["attempts"] += 1
+            rec["last_at"] = now
+            self.keychain_pending[key] = {"reason": reason, "old_pid": identity["pid"], "at": now}
+            self._start(manifest, key, path, {"generation": manifest["generation"], "failures": 0}, now)
+            return True
+        finally:
+            lock_cm.__exit__(None, None, None)
 
     def _start(self, manifest, key, path, status, now):
         """Spawn the service and record it as running, or as backing off when it is gone at once."""
@@ -708,9 +723,10 @@ def restart_refusals(state):
 
 
 @contextlib.contextmanager
-def deploy_lock(root, take=True):
-    """<root>/deploy.lock, the one scripts/deploy_bridge.sh holds through a deploy, held while a setting changes (not
-    kept when ``take`` is False: a dry run only looks); ValueError when a deploy holds it."""
+def deploy_lock(root, take=True, *, what="covey_service.py set"):
+    """<root>/deploy.lock, the one scripts/deploy_bridge.sh holds through a deploy, held while a setting changes
+    or keychain auto-recovery replaces a Bridge (not kept when ``take`` is False: a dry run only looks);
+    ValueError when a deploy holds it."""
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(root / "deploy.lock", os.O_RDWR | os.O_CREAT, 0o644)
     try:
@@ -727,7 +743,7 @@ def deploy_lock(root, take=True):
         if take:
             import socket
             os.ftruncate(fd, 0)
-            os.pwrite(fd, json.dumps({"pid": os.getpid(), "host": socket.gethostname(), "command": "covey_service.py set",
+            os.pwrite(fd, json.dumps({"pid": os.getpid(), "host": socket.gethostname(), "command": what,
                                       "started": time.strftime("%Y-%m-%dT%H:%M:%S%z")}).encode(), 0)
         yield
     finally:
@@ -820,6 +836,11 @@ def ensure_manager(root):
                         return
                     check.close()
                     time.sleep(0.1)
+            raise RuntimeError(
+                f"launchd could not start manager {label} in the macOS GUI (Aqua) session; "
+                "refusing direct fallback outside launchd. Log in to the macOS desktop or run "
+                "`python3 -B bin/covey_service_install.py --mode launchd --activate` from a GUI terminal."
+            )
     root.mkdir(parents=True, exist_ok=True, mode=0o700)
     fd = os.open(root / "manager.log", os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:

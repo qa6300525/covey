@@ -689,11 +689,15 @@ class TaskControls(Redelivery):
                 ctx, job, self.cards.render_stream_status(job, queued))
             # Read now: later calls on this thread replace the failure (app/submission.py says it the same way).
             card_notice = card_failure_notice(job) if not quiet and not job.progress and self.cards.streaming else ""
-            self.record_job_state(ctx, job, "queued", queued, retry_of=record["key"],
-                                  **({"reaction_message": job.reaction_message} if quiet else {}),
-                                  **{name: count for name, count in counts.items() if count})
-            recorded = True
-            self.runtime.enqueue_reply_job(job, self.harness.name)
+            from covey.core import run_dir
+            with run_dir.enter_unprotected(ctx.state_dir, shutdown=getattr(self.runtime, "shutdown", None)) as allowed:
+                if not allowed:
+                    raise RuntimeError("服务正在自动重启恢复，请几秒后重试")
+                self.record_job_state(ctx, job, "queued", queued, retry_of=record["key"],
+                                      **({"reaction_message": job.reaction_message} if quiet else {}),
+                                      **{name: count for name, count in counts.items() if count})
+                recorded = True
+                self.runtime.enqueue_reply_job(job, self.harness.name)
         except BaseException as exc:
             self.runtime.unregister_reply_job(job)
             if recorded and isinstance(exc, Exception):

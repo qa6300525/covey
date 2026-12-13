@@ -115,8 +115,8 @@ def set_failure(value):
     _local.failure = value
 
 
-def classify(payload=None, *, returncode=1, exception=None):
-    failure = _classify(payload, returncode=returncode, exception=exception)
+def classify(payload=None, *, returncode=1, exception=None, local_cli=True):
+    failure = _classify(payload, returncode=returncode, exception=exception, local_cli=local_cli)
     payload = payload if isinstance(payload, dict) else {}
     error = payload.get('error') or payload
     error = error if isinstance(error, dict) else {}
@@ -125,7 +125,7 @@ def classify(payload=None, *, returncode=1, exception=None):
     return replace(failure, code='' if code == '0' else code[:20], detail=detail)
 
 
-def _classify(payload=None, *, returncode=1, exception=None):
+def _classify(payload=None, *, returncode=1, exception=None, local_cli=True):
     if isinstance(exception, subprocess.TimeoutExpired):
         return Failure('network_timeout', True, True)
     if isinstance(exception, OSError):
@@ -140,9 +140,6 @@ def _classify(payload=None, *, returncode=1, exception=None):
         delay = min(3600, max(0, float(error.get('retry_after') or payload.get('retry_after') or 0)))
     except (ValueError, TypeError):
         delay = 0
-    message = str(error.get('message') or error.get('msg') or payload.get('msg') or '')
-    if keychain.is_keychain_error(message):
-        return Failure('keychain', True, False, 15)
     if kind == 'rate_limit' or subtype in {'rate_limit', 'rate_limited'} or status == '429' or code == '99991400':
         return Failure('rate_limited', True, False, delay)
     if kind in {'auth', 'authentication', 'authorization', 'permission'} or status in {'401', '403'} or returncode == 3:
@@ -161,10 +158,12 @@ def _classify(payload=None, *, returncode=1, exception=None):
         return Failure('validation')
     if kind in {'api', 'business'} or code not in {'', '0'}:
         return Failure('api_rejected')
+    if keychain.is_local_cli_keychain_error(payload, returncode=returncode, local_cli=local_cli):
+        return Failure('keychain', True, False, 15)
     return Failure('unconfirmed', True, True)
 
 
-def decode(proc):
+def decode(proc, *, local_cli=True):
     for raw in (proc.stdout, proc.stderr):
         try:
             payload = json.loads(raw or '')
@@ -172,14 +171,14 @@ def decode(proc):
                 if (proc.returncode == 0 and payload.get('ok') is not False
                         and payload.get('code', 0) in {0, '0'}):
                     return payload, None
-                return None, classify(payload, returncode=proc.returncode)
+                return None, classify(payload, returncode=proc.returncode, local_cli=local_cli)
         except (ValueError, TypeError):
             pass
     raw_text = '\n'.join(part for part in (proc.stderr, proc.stdout) if part)
-    if keychain.is_keychain_error(raw_text):
+    if keychain.is_local_cli_keychain_error(text=raw_text, returncode=proc.returncode, local_cli=local_cli):
         detail = ' '.join(raw_text.split())[:120]
         return None, Failure('keychain', True, False, 15, detail=detail)
-    return None, classify(returncode=proc.returncode)
+    return None, classify(returncode=proc.returncode, local_cli=local_cli)
 
 
 def _save(path, value):
@@ -270,14 +269,17 @@ def cli_json(argv, *, timeout, runner=None, cwd=None, empty=None, expect=None):
     Each caller words its own failure (repo review R7: these were five hand-written copies). Reads, and the
     image upload of outgoing_images.upload_image, which carries no key: a keyed write goes through ``call`` and its
     receipt (rule 1). Holds no lock: callable from any thread."""
+    local_cli = getattr(runner, 'via', None) != 'sdk'
     proc = run_cli(argv, runner=runner, capture_output=True, text=True, timeout=timeout, check=False,
                    **({"cwd": cwd} if cwd is not None else {}))
     if proc.returncode != 0:
         combined = f"{proc.stderr or ''}\n{proc.stdout or ''}"
-        if keychain.is_keychain_error(combined):
+        payload = last_json(proc.stdout) or last_json(proc.stderr) or None
+        if keychain.is_local_cli_keychain_error(payload, text=combined, returncode=proc.returncode, local_cli=local_cli):
             keychain.note_runtime_error(combined, source='cli_json')
         raise CliFailed(proc)
-    keychain.clear_runtime_error()
+    if local_cli:
+        keychain.clear_runtime_error()
     payload = empty if empty is not None and not proc.stdout else json.loads(proc.stdout)
     if expect is not None and not isinstance(payload, expect):
         raise CliFailed(proc)
@@ -288,12 +290,14 @@ def cli_result(argv, *, timeout, cwd=None, runner=None):
     """An unkeyed lark-cli call's result as ``decode`` reads it, timed like every call (run_cli): (its JSON,
     None), or (the JSON object it printed on stdout, on stderr when stdout is empty, else None; its Failure).
     OSError and TimeoutExpired are the caller's."""
+    local_cli = getattr(runner, 'via', None) != 'sdk'
     proc = run_cli(argv, runner=runner, capture_output=True, text=True, timeout=timeout, check=False, cwd=cwd)
-    payload, failure = decode(proc)
+    payload, failure = decode(proc, local_cli=local_cli)
     if failure is None:
-        keychain.clear_runtime_error()
+        if local_cli:
+            keychain.clear_runtime_error()
         return payload, None
-    if failure.category == 'keychain':
+    if local_cli and failure.category == 'keychain':
         keychain.note_runtime_error(failure.detail, source='cli_result')
     try:
         error = json.loads(proc.stdout or proc.stderr)
@@ -339,12 +343,13 @@ def _call(argv, *, timeout, log, uuid, retry_safe, runner, clock):
             prior_uncertain = saved.get('uncertain_since')
             saved.update(uncertain_since=prior_uncertain or now, attempted_at=now)
             _save(path, saved)  # A process exit during the call is an uncertain write.
+            local_cli = getattr(runner, 'via', None) != 'sdk'
             try:
                 proc = clock.run(runner or subprocess.run, argv, text=True, capture_output=True, timeout=timeout,
                                  check=False)
-                result, failure = decode(proc)
+                result, failure = decode(proc, local_cli=local_cli)
             except (OSError, subprocess.TimeoutExpired) as exc:
-                result, failure = None, classify(exception=exc)
+                result, failure = None, classify(exception=exc, local_cli=local_cli)
             if result is None and failure.code == CARD_SERVER_ERROR and card_write(argv):
                 failure = replace(failure, category='network', retryable=True, ambiguous=True)
             elif result is None and prior_uncertain is not None and landed_before(argv, failure):
@@ -352,7 +357,8 @@ def _call(argv, *, timeout, log, uuid, retry_safe, runner, clock):
                     'an earlier try landed')
                 result = {'code': 0, 'data': {}}
             if result is not None:
-                keychain.clear_runtime_error()
+                if local_cli:
+                    keychain.clear_runtime_error()
                 data = result.get('data', result)
                 saved.update(delivered=True, response={'ok': True, 'data': {
                     'message_id': data.get('message_id', '') if isinstance(data, dict) else ''}})
@@ -360,7 +366,7 @@ def _call(argv, *, timeout, log, uuid, retry_safe, runner, clock):
                 _save(path, saved)
                 set_failure(None)
                 return result
-            if failure.category == 'keychain':
+            if local_cli and failure.category == 'keychain':
                 keychain.note_runtime_error(failure.detail, source='delivery')
             set_failure(failure)
             if not failure.ambiguous and prior_uncertain is None:

@@ -9,6 +9,7 @@ import plistlib
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -16,8 +17,9 @@ from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from covey.app import detached, job_dispatch, launch_submit, proxy as proxy_mod
 from covey.backends.agy import bridge as agy_bridge
-from covey.core import failure, keychain, result
+from covey.core import failure, keychain, result, run_dir
 from covey.core.process import is_owned, process_identity, query, service_key, terminate_owned
 from covey.core.state import read_json
 from covey.feishu import connections, delivery, events, transport
@@ -54,30 +56,39 @@ class KeychainClassifierTests(unittest.TestCase):
             with self.subTest(non_keychain_error=text):
                 self.assertFalse(keychain.is_keychain_error(text))
 
-    def test_runtime_error_tracks_safe_kind_and_clears_on_success(self):
-        keychain.note_runtime_error("keychain Get failed: keychain not initialized secret=xyz", source="delivery", now=100.0)
-        keychain.note_runtime_error("keychain Get failed: keychain not initialized", source="event_status", now=105.0)
-        err = keychain.runtime_error(now=110.0)
-        self.assertEqual(err["kind"], "not_initialized")
-        self.assertEqual(err["count"], 2)
-        self.assertEqual(err["first_at"], 100.0)
-        self.assertEqual(err["last_at"], 105.0)
-        self.assertNotIn("secret", json.dumps(err))
-        self.assertIsNone(keychain.runtime_error(now=1000.0))
-        keychain.clear_runtime_error()
-        self.assertIsNone(keychain.runtime_error(now=110.0))
+    def test_runtime_error_tracks_safe_kind_on_macos_and_is_noop_on_linux(self):
+        with mock.patch.object(keychain.sys, "platform", "linux"):
+            keychain.note_runtime_error("keychain Get failed: keychain not initialized", source="delivery", now=100.0)
+            self.assertIsNone(keychain.runtime_error(now=100.0))
 
-    def test_stale_session_reason_rules_prevent_false_restarts(self):
-        mgr_ok = {"ok": True, "has_graphic_access": True, "session_id": 200, "reason": "ok"}
-        brg_ok = {"ok": True, "has_graphic_access": True, "session_id": 200, "reason": "ok"}
+        with mock.patch.object(keychain.sys, "platform", "darwin"):
+            keychain.note_runtime_error("keychain Get failed: keychain not initialized secret=xyz", source="delivery", now=100.0)
+            keychain.note_runtime_error("keychain Get failed: keychain not initialized", source="event_status", now=105.0)
+            err = keychain.runtime_error(now=110.0)
+            self.assertEqual(err["kind"], "not_initialized")
+            self.assertEqual(err["count"], 2)
+            self.assertEqual(err["first_at"], 100.0)
+            self.assertEqual(err["last_at"], 105.0)
+            self.assertNotIn("secret", json.dumps(err))
+            self.assertIsNone(keychain.runtime_error(now=1000.0))
+            keychain.clear_runtime_error()
+            self.assertIsNone(keychain.runtime_error(now=110.0))
+
+    def test_stale_session_reason_requires_verified_graphic_access_and_repeated_runtime_errors(self):
+        mgr_ok = {"ok": True, "has_graphic_access": True, "graphic_access_verified": True, "session_id": 200, "reason": "ok"}
+        brg_ok = {"ok": True, "has_graphic_access": True, "graphic_access_verified": True, "session_id": 200, "reason": "ok"}
         self.assertIsNone(keychain.stale_session_reason(mgr_ok, brg_ok, now=100.0))
 
-        # Manager locked or non-GUI -> NEVER restart Bridge.
-        mgr_locked = {"ok": False, "has_graphic_access": True, "session_id": 200, "reason": "locked"}
-        mgr_nongui = {"ok": True, "has_graphic_access": False, "session_id": 200, "reason": "ok"}
+        # Manager locked, non-GUI, or unverified graphic access (None / omitted) -> NEVER restart Bridge.
         brg_stale = {"ok": False, "has_graphic_access": True, "session_id": 100, "reason": "no_default_keychain"}
-        self.assertIsNone(keychain.stale_session_reason(mgr_locked, brg_stale, now=100.0))
-        self.assertIsNone(keychain.stale_session_reason(mgr_nongui, brg_stale, now=100.0))
+        for bad_mgr in (
+            {"ok": False, "has_graphic_access": True, "session_id": 200, "reason": "locked"},
+            {"ok": True, "has_graphic_access": False, "graphic_access_verified": True, "session_id": 200, "reason": "ok"},
+            {"ok": True, "has_graphic_access": None, "graphic_access_verified": False, "reason": "ok"},
+            {"ok": True, "reason": "ok"},
+        ):
+            with self.subTest(manager_info=bad_mgr):
+                self.assertIsNone(keychain.stale_session_reason(bad_mgr, brg_stale, now=100.0))
 
         # Mismatched GUI session -> immediate session_mismatch.
         brg_old_sid = {"ok": True, "has_graphic_access": True, "session_id": 100, "reason": "ok"}
@@ -87,13 +98,29 @@ class KeychainClassifierTests(unittest.TestCase):
         brg_broken = {"ok": False, "has_graphic_access": True, "session_id": 200, "reason": "interaction_not_allowed"}
         self.assertEqual(keychain.stale_session_reason(mgr_ok, brg_broken, now=100.0), "keychain_unavailable")
 
-        # Single brief transient runtime error -> wait; repeated or persisted -> keychain_error.
-        brg_blip = {**brg_ok, "runtime_error": {"kind": "not_initialized", "count": 1, "first_at": 98.0, "last_at": 98.0}}
-        self.assertIsNone(keychain.stale_session_reason(mgr_ok, brg_blip, now=100.0))
-        brg_persist = {**brg_ok, "runtime_error": {"kind": "not_initialized", "count": 1, "first_at": 85.0, "last_at": 85.0}}
-        self.assertEqual(keychain.stale_session_reason(mgr_ok, brg_persist, now=100.0), "keychain_error")
+        # Single isolated runtime error NEVER triggers restart (even after 15s); count >= 2 triggers keychain_error.
+        brg_single_fresh = {**brg_ok, "runtime_error": {"kind": "not_initialized", "count": 1, "first_at": 98.0, "last_at": 98.0}}
+        self.assertIsNone(keychain.stale_session_reason(mgr_ok, brg_single_fresh, now=100.0))
+        brg_single_old = {**brg_ok, "runtime_error": {"kind": "not_initialized", "count": 1, "first_at": 85.0, "last_at": 85.0}}
+        self.assertIsNone(keychain.stale_session_reason(mgr_ok, brg_single_old, now=100.0))
         brg_repeat = {**brg_ok, "runtime_error": {"kind": "not_initialized", "count": 2, "first_at": 98.0, "last_at": 99.0}}
         self.assertEqual(keychain.stale_session_reason(mgr_ok, brg_repeat, now=100.0), "keychain_error")
+
+    def test_session_info_distinguishes_unverified_from_confirmed_graphic_access(self):
+        fake_sec = mock.MagicMock()
+        fake_sec.SessionGetInfo.return_value = -60008  # Session probe failed -> unverified.
+        fake_sec.SecKeychainCopyDefault.side_effect = lambda ref: (setattr(ref._obj, "value", 1), 0)[1]
+        fake_sec.SecKeychainGetStatus.side_effect = lambda _kc, bits: (setattr(bits._obj, "value", 0x3), 0)[1]
+        fake_cf = mock.MagicMock()
+        with mock.patch.object(keychain.sys, "platform", "darwin"), \
+             mock.patch.object(keychain, "_load_darwin_security", return_value=(fake_sec, fake_cf)):
+            info = keychain.session_info()
+        self.assertTrue(info["ok"])
+        self.assertIsNone(info["has_graphic_access"])
+        self.assertFalse(info["graphic_access_verified"])
+        self.assertIsNone(keychain.stale_session_reason(
+            info, {"ok": False, "has_graphic_access": True, "session_id": 100, "reason": "locked"}, now=100.0,
+        ))
 
 
 class TransportAndAgyClassificationTests(unittest.TestCase):
@@ -101,63 +128,150 @@ class TransportAndAgyClassificationTests(unittest.TestCase):
         keychain.clear_runtime_error()
         self.addCleanup(keychain.clear_runtime_error)
 
-    def test_transport_classifies_keychain_error_as_retryable_unambiguous_and_not_auth(self):
-        proc = subprocess.CompletedProcess(
-            ["lark-cli"], 1,
-            stdout=json.dumps({"ok": False, "error": {"type": "auth", "message": "keychain Get failed: keychain not initialized"}}),
-            stderr="",
-        )
-        payload, fail = transport.decode(proc)
-        self.assertIsNone(payload)
-        self.assertEqual(fail.category, "keychain")
-        self.assertTrue(fail.retryable)
-        self.assertFalse(fail.ambiguous)
-        self.assertGreaterEqual(fail.retry_after, 10)
-        self.assertIn("keychain", delivery.CARD_KEPT)
+    def test_transport_classifies_local_cli_keychain_error_and_preserves_remote_errors(self):
+        with mock.patch.object(keychain.sys, "platform", "darwin"):
+            # Real local lark-cli storage error -> keychain (retryable, unambiguous).
+            local_proc = subprocess.CompletedProcess(
+                ["lark-cli"], 1,
+                stdout=json.dumps({"ok": False, "error": {
+                    "type": "internal", "subtype": "storage",
+                    "message": "keychain Get failed: keychain not initialized",
+                }}),
+                stderr="",
+            )
+            payload, fail = transport.decode(local_proc, local_cli=True)
+            self.assertIsNone(payload)
+            self.assertEqual(fail.category, "keychain")
+            self.assertTrue(fail.retryable)
+            self.assertFalse(fail.ambiguous)
+            self.assertGreaterEqual(fail.retry_after, 10)
+            self.assertIn("keychain", delivery.CARD_KEPT)
 
-        # Plain stderr non-JSON keychain failure is also classified as keychain.
-        raw_proc = subprocess.CompletedProcess(["lark-cli"], 1, stdout="", stderr="keychain Get failed: keychain access blocked\n")
-        _, raw_fail = transport.decode(raw_proc)
-        self.assertEqual(raw_fail.category, "keychain")
+            # Plain stderr non-JSON local CLI keychain failure -> keychain.
+            raw_proc = subprocess.CompletedProcess(["lark-cli"], 1, stdout="", stderr="keychain Get failed: keychain access blocked\n")
+            _, raw_fail = transport.decode(raw_proc, local_cli=True)
+            self.assertEqual(raw_fail.category, "keychain")
 
-        # Real Feishu auth failure stays authentication (not keychain).
-        auth_proc = subprocess.CompletedProcess(
-            ["lark-cli"], 3,
-            stdout=json.dumps({"ok": False, "error": {"type": "auth", "message": "invalid app_secret"}}),
-            stderr="",
-        )
-        _, auth_fail = transport.decode(auth_proc)
-        self.assertEqual(auth_fail.category, "authentication")
-        self.assertFalse(auth_fail.retryable)
+            # Synthetic remote Feishu permission/auth errors whose message mentions keychain MUST stay authentication.
+            for remote_payload, expected_cat, rc in (
+                ({"ok": False, "error": {"type": "authorization", "code": 99991672,
+                                         "message": "permission denied: keychain not initialized"}}, "authentication", 1),
+                ({"ok": False, "error": {"type": "auth", "message": "keychain Get failed: keychain not initialized"}}, "authentication", 1),
+                ({"ok": False, "error": {"type": "permission", "status_code": 403,
+                                         "message": "User interaction is not allowed"}}, "authentication", 1),
+                ({"ok": False, "error": {"type": "internal", "message": "keychain not initialized"}}, "authentication", 3),
+                ({"ok": False, "error": {"type": "network", "status_code": 502,
+                                         "message": "proxy connection refused: keychain access blocked"}}, "network", 1),
+                ({"ok": False, "error": {"type": "internal", "code": 99991663,
+                                         "message": "keychain not initialized"}}, "api_rejected", 1),
+            ):
+                with self.subTest(remote=remote_payload, rc=rc):
+                    proc = subprocess.CompletedProcess(["lark-cli"], rc, stdout=json.dumps(remote_payload), stderr="")
+                    _, got = transport.decode(proc, local_cli=True)
+                    self.assertEqual(got.category, expected_cat)
 
-    def test_event_status_and_consumer_record_and_clear_keychain_runtime_error(self):
-        bad = subprocess.CompletedProcess(["lark-cli"], 1, stdout="", stderr="keychain Get failed: keychain not initialized")
-        with mock.patch("covey.feishu.connections.run_cli", return_value=bad):
-            with self.assertRaises(connections.EventStatusUnavailable):
-                connections.event_status_apps("covey")
-        self.assertEqual(keychain.runtime_error()["kind"], "not_initialized")
+            # Delivery path with remote SDK runner (via='sdk') MUST NOT classify as keychain or write runtime marker.
+            def fake_sdk_runner(argv, **kwargs):
+                return subprocess.CompletedProcess(
+                    argv, 1, stdout="",
+                    stderr=json.dumps({"ok": False, "error": {"type": "authorization", "code": 99991672,
+                                                              "message": "keychain not initialized"}}),
+                )
+            fake_sdk_runner.via = "sdk"
+            self.assertIsNone(transport.call(["lark-cli", "api", "POST", "/open-apis/im/v1/messages"], runner=fake_sdk_runner))
+            self.assertEqual(transport.last_failure().category, "authentication")
+            self.assertIsNone(keychain.runtime_error())
 
-        good = subprocess.CompletedProcess(["lark-cli"], 0, stdout=json.dumps({"apps": []}), stderr="")
-        with mock.patch("covey.feishu.connections.run_cli", return_value=good):
-            self.assertEqual(connections.event_status_apps("covey"), [])
-        self.assertIsNone(keychain.runtime_error())
+            # Even if SDK runner returned type='internal' with keychain text, local_cli=False refuses keychain classification.
+            def fake_sdk_internal(argv, **kwargs):
+                return subprocess.CompletedProcess(
+                    argv, 1, stdout="",
+                    stderr=json.dumps({"ok": False, "error": {"type": "internal", "message": "keychain not initialized"}}),
+                )
+            fake_sdk_internal.via = "sdk"
+            self.assertIsNone(transport.call(["lark-cli", "api", "POST", "/open-apis/im/v1/messages"], runner=fake_sdk_internal))
+            self.assertEqual(transport.last_failure().category, "unconfirmed")
+            self.assertIsNone(keychain.runtime_error())
 
-        health = events.ConsumerHealth("im.message.receive_v1")
-        health.stderr(json.dumps({"error": {"type": "internal", "message": "keychain Get failed: keychain access blocked"}}))
-        self.assertEqual(keychain.runtime_error()["kind"], "access_blocked")
-        health.stderr("[event] ready event_key=im.message.receive_v1")
-        self.assertIsNone(keychain.runtime_error())
+    def test_non_macos_keeps_exact_baseline_classification_and_no_runtime_markers(self):
+        with mock.patch.object(keychain.sys, "platform", "linux"):
+            # Synthetic permission error -> authentication (exact baseline).
+            perm_proc = subprocess.CompletedProcess(
+                ["lark-cli"], 1,
+                stdout=json.dumps({"ok": False, "error": {"type": "authorization", "code": 99991672,
+                                                          "message": "keychain not initialized"}}),
+                stderr="",
+            )
+            _, perm_fail = transport.decode(perm_proc, local_cli=True)
+            self.assertEqual(perm_fail.category, "authentication")
 
-    def test_agy_outcome_distinguishes_keychain_unavailable_from_real_login_expiry(self):
+            # Even local storage JSON or plain stderr with keychain text stays unconfirmed on Linux (exact baseline).
+            local_proc = subprocess.CompletedProcess(
+                ["lark-cli"], 1,
+                stdout=json.dumps({"ok": False, "error": {"type": "internal", "subtype": "storage",
+                                                          "message": "keychain Get failed: keychain not initialized"}}),
+                stderr="",
+            )
+            _, local_fail = transport.decode(local_proc, local_cli=True)
+            self.assertEqual(local_fail.category, "unconfirmed")
+
+            raw_proc = subprocess.CompletedProcess(["lark-cli"], 1, stdout="", stderr="keychain Get failed: keychain access blocked")
+            _, raw_fail = transport.decode(raw_proc, local_cli=True)
+            self.assertEqual(raw_fail.category, "unconfirmed")
+
+            # Connections, events, and agy on Linux never write runtime markers or reclassify to keychain_unavailable.
+            with mock.patch("covey.feishu.connections.run_cli", return_value=raw_proc):
+                with self.assertRaises(connections.EventStatusUnavailable):
+                    connections.event_status_apps("covey")
+            health = events.ConsumerHealth("im.message.receive_v1")
+            health.stderr(json.dumps({"error": {"type": "internal", "message": "keychain Get failed: keychain access blocked"}}))
+            self.assertIsNone(keychain.runtime_error())
+
+            rows = mock.Mock(invalid=False, result=None, sid=None)
+            self.assertEqual(
+                agy_bridge.outcome(rows, 1, "Error: authentication required\nkeychain not initialized\n", None),
+                ("failed", "authentication_error"),
+            )
+
+    def test_event_status_and_consumer_record_local_only_and_clear_on_success(self):
+        with mock.patch.object(keychain.sys, "platform", "darwin"):
+            # Remote auth error on event consumer must NOT write runtime marker.
+            health = events.ConsumerHealth("im.message.receive_v1")
+            health.stderr(json.dumps({"error": {"type": "permission", "code": 99991672,
+                                                "message": "keychain not initialized"}}))
+            self.assertIsNone(keychain.runtime_error())
+
+            # Local CLI storage error on event_status writes marker, success clears it.
+            bad = subprocess.CompletedProcess(["lark-cli"], 1, stdout="", stderr="keychain Get failed: keychain not initialized")
+            with mock.patch("covey.feishu.connections.run_cli", return_value=bad):
+                with self.assertRaises(connections.EventStatusUnavailable):
+                    connections.event_status_apps("covey")
+            self.assertEqual(keychain.runtime_error()["kind"], "not_initialized")
+
+            good = subprocess.CompletedProcess(["lark-cli"], 0, stdout=json.dumps({"apps": []}), stderr="")
+            with mock.patch("covey.feishu.connections.run_cli", return_value=good):
+                self.assertEqual(connections.event_status_apps("covey"), [])
+            self.assertIsNone(keychain.runtime_error())
+
+            health.stderr(json.dumps({"error": {"type": "internal", "subtype": "storage",
+                                                "message": "keychain Get failed: keychain access blocked"}}))
+            self.assertEqual(keychain.runtime_error()["kind"], "access_blocked")
+            health.stderr("[event] ready event_key=im.message.receive_v1")
+            self.assertIsNone(keychain.runtime_error())
+
+    def test_agy_outcome_distinguishes_keychain_unavailable_and_ignores_lark_cli_runtime_markers(self):
         rows = mock.Mock(invalid=False, result=None, sid=None)
         stderr = "Error: authentication required. Run 'agy' to log in, then retry.\n"
-        with mock.patch("covey.backends.agy.bridge.keychain.is_session_broken", return_value=True):
-            status, code = agy_bridge.outcome(rows, 1, stderr, None)
-        self.assertEqual((status, code), ("failed", "keychain_unavailable"))
+        with mock.patch.object(keychain.sys, "platform", "darwin"):
+            # Even with repeated lark-cli runtime errors recorded, a healthy macOS session keeps agy as authentication_error.
+            keychain.note_runtime_error("keychain Get failed: keychain not initialized", source="delivery", now=100.0)
+            keychain.note_runtime_error("keychain Get failed: keychain not initialized", source="delivery", now=101.0)
+            with mock.patch.object(keychain, "session_info", return_value={"ok": True, "has_graphic_access": True, "reason": "ok"}):
+                self.assertEqual(agy_bridge.outcome(rows, 1, stderr, None), ("failed", "authentication_error"))
 
-        with mock.patch("covey.backends.agy.bridge.keychain.is_session_broken", return_value=False):
-            status, code = agy_bridge.outcome(rows, 1, stderr, None)
-        self.assertEqual((status, code), ("failed", "authentication_error"))
+            # When macOS session probe itself reports broken keychain, agy classifies as keychain_unavailable.
+            with mock.patch.object(keychain, "session_info", return_value={"ok": False, "has_graphic_access": True, "reason": "no_default_keychain"}):
+                self.assertEqual(agy_bridge.outcome(rows, 1, stderr, None), ("failed", "keychain_unavailable"))
 
         self.assertIn("keychain_unavailable", result.ERROR_CODES)
         view = failure.failure_view({"status": "failed", "failure_code": "keychain_unavailable", "backend": "agy",
@@ -165,26 +279,53 @@ class TransportAndAgyClassificationTests(unittest.TestCase):
         self.assertIn("钥匙串", view["title"])
         self.assertNotIn("重新登录", view["title"])
 
-    def test_init_target_accepts_keychain_not_initialized_with_saved_binding(self):
-        from covey.app.unified import UnifiedBridgeApp
+    def test_init_target_accepts_local_keychain_and_rejects_remote_auth(self):
+        from covey.app import unified
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
             (state / "bot-identity.json").write_text(json.dumps({
                 "app_id": "cli_app", "owner": "ou_owner1", "profile": "covey", "bot_open_id": "ou_bot1",
             }))
-            app = UnifiedBridgeApp.__new__(UnifiedBridgeApp)
-            app.expected_app_id = "cli_app"
-            app.owner = ""
-            app.pairing_file = None
-            app.runtime = mock.MagicMock()
-            app.runtime.access = mock.MagicMock()
-            app.bot_open_id = mock.MagicMock(return_value="")
+
+            def make_app():
+                app = unified.UnifiedBridgeApp.__new__(unified.UnifiedBridgeApp)
+                app.expected_app_id = "cli_app"
+                app.owner = ""
+                app.pairing_file = None
+                app.runtime = mock.MagicMock()
+                app.runtime.access = mock.MagicMock()
+                app.bot_open_id = mock.MagicMock(return_value="")
+                return app
+
             ctx = SimpleNamespace(state_dir=state, profile="covey")
-            with mock.patch("covey.app.unified.run_json",
-                            side_effect=RuntimeError("lark-cli failed: keychain Get failed: keychain not initialized")):
-                app.init_target(ctx)
-            self.assertEqual(app.runtime.owner_open_id, "ou_owner1")
-            self.assertEqual(keychain.runtime_error()["kind"], "not_initialized")
+            with mock.patch.object(unified.sys, "platform", "darwin"), \
+                 mock.patch.object(keychain.sys, "platform", "darwin"):
+                app = make_app()
+                with mock.patch("covey.app.unified.run_json",
+                                side_effect=RuntimeError("lark-cli failed: keychain Get failed: keychain not initialized")):
+                    app.init_target(ctx)
+                self.assertEqual(app.runtime.owner_open_id, "ou_owner1")
+
+                # Remote authorization JSON carrying keychain text must NOT be treated as transient.
+                remote_err = json.dumps({"ok": False, "error": {
+                    "type": "authorization", "code": 99991672, "message": "keychain not initialized",
+                }})
+                with mock.patch("covey.app.unified.run_json", side_effect=RuntimeError(f"lark-cli failed: {remote_err}")):
+                    with self.assertRaises(RuntimeError):
+                        make_app().init_target(ctx)
+
+            # On Linux: keep exact baseline behavior (access blocked falls back, not initialized raises).
+            with mock.patch.object(unified.sys, "platform", "linux"), \
+                 mock.patch.object(keychain.sys, "platform", "linux"):
+                app = make_app()
+                with mock.patch("covey.app.unified.run_json",
+                                side_effect=RuntimeError("lark-cli failed: keychain Get failed: keychain access blocked")):
+                    app.init_target(ctx)
+                self.assertEqual(app.runtime.owner_open_id, "ou_owner1")
+                with mock.patch("covey.app.unified.run_json",
+                                side_effect=RuntimeError("lark-cli failed: keychain Get failed: keychain not initialized")):
+                    with self.assertRaises(RuntimeError):
+                        make_app().init_target(ctx)
 
 
 class LaunchdAndEnsureManagerTests(unittest.TestCase):
@@ -224,6 +365,57 @@ class LaunchdAndEnsureManagerTests(unittest.TestCase):
             manager.ensure_manager(self.root)
         kick.assert_called_once_with("com.covey.manager")
         popen.assert_not_called()
+
+    def test_ensure_manager_refuses_direct_fallback_when_launchd_gui_domain_unavailable(self):
+        self.root.mkdir(parents=True, exist_ok=True)
+        (self.root / "boot-installation.json").write_text(json.dumps({"mode": "launchd", "label": "com.covey.manager"}))
+        with mock.patch.object(manager.sys, "platform", "darwin"), \
+             mock.patch.object(manager, "instance_lock", side_effect=lambda _: mock.MagicMock()), \
+             mock.patch("covey.service.launchd.kickstart", return_value=False) as kick, \
+             mock.patch.object(manager.subprocess, "Popen") as popen:
+            with self.assertRaises(RuntimeError) as ctx:
+                manager.ensure_manager(self.root)
+        self.assertIn("refusing direct fallback", str(ctx.exception))
+        kick.assert_called_once_with("com.covey.manager")
+        popen.assert_not_called()
+
+        # Even if kickstart returns True, failing to acquire the manager lock must still refuse Popen fallback.
+        now = [0.0]
+
+        def fake_monotonic():
+            now[0] += 1.5
+            return now[0]
+
+        with mock.patch.object(manager.sys, "platform", "darwin"), \
+             mock.patch.object(manager, "instance_lock", side_effect=lambda _: mock.MagicMock()), \
+             mock.patch("covey.service.launchd.kickstart", return_value=True) as kick2, \
+             mock.patch.object(manager.time, "monotonic", side_effect=fake_monotonic), \
+             mock.patch.object(manager.time, "sleep"), \
+             mock.patch.object(manager.subprocess, "Popen") as popen2:
+            with self.assertRaises(RuntimeError):
+                manager.ensure_manager(self.root)
+        kick2.assert_called_once_with("com.covey.manager")
+        popen2.assert_not_called()
+
+    def test_ensure_manager_allows_direct_popen_without_launchd(self):
+        # No boot-installation.json -> direct Popen allowed (no launchd installed).
+        with mock.patch.object(manager.sys, "platform", "darwin"), \
+             mock.patch.object(manager, "instance_lock", side_effect=lambda _: mock.MagicMock()), \
+             mock.patch("covey.service.launchd.kickstart") as kick, \
+             mock.patch.object(manager.subprocess, "Popen") as popen:
+            manager.ensure_manager(self.root)
+        kick.assert_not_called()
+        popen.assert_called_once()
+
+        # mode == 'manager' (explicit non-launchd install) -> direct Popen allowed.
+        (self.root / "boot-installation.json").write_text(json.dumps({"mode": "manager"}))
+        with mock.patch.object(manager.sys, "platform", "darwin"), \
+             mock.patch.object(manager, "instance_lock", side_effect=lambda _: mock.MagicMock()), \
+             mock.patch("covey.service.launchd.kickstart") as kick2, \
+             mock.patch.object(manager.subprocess, "Popen") as popen2:
+            manager.ensure_manager(self.root)
+        kick2.assert_not_called()
+        popen2.assert_called_once()
 
 
 class ManagerAutoRecoveryTests(unittest.TestCase):
@@ -283,6 +475,216 @@ class ManagerAutoRecoveryTests(unittest.TestCase):
         self.assertNotEqual(second["pid"], first["pid"])
         self.assertFalse(is_owned(first))
         self.assertTrue(is_owned(second))
+
+    def test_race_unprotected_job_arriving_between_idle_check_and_stop_aborts_restart(self):
+        """Adversarial TOCTOU test: initial check sees idle, then an unprotected running job appears before stop;
+        post-gate re-check under restart_gate_lock must abort and NEVER call terminate_owned."""
+        manifest = self.register()
+        self.manager.reconcile(manifest)
+        first = self.status()["process"]
+        mgr_kc = {"ok": True, "has_graphic_access": True, "session_id": 200, "reason": "ok"}
+        stale_health = {"process": first, "status": "ready",
+                        "keychain": {"ok": False, "has_graphic_access": True, "session_id": 100, "reason": "locked"}}
+
+        real_refusals = manager.restart_refusals
+        calls = [0]
+
+        def racing_refusals(state_path):
+            calls[0] += 1
+            if calls[0] == 1:
+                # Initial check is idle; simulate an unprotected running job arriving right before the gate closes.
+                jobs_dir = Path(state_path) / "jobs"
+                jobs_dir.mkdir(parents=True, exist_ok=True)
+                (jobs_dir / "race.json").write_text(json.dumps({
+                    "key": "race-key", "job_id": 99, "status": "running",
+                }))
+                return []
+            return real_refusals(state_path)
+
+        with mock.patch("covey.service.manager.query", return_value=stale_health), \
+             mock.patch("covey.service.manager.keychain.session_info", return_value=mgr_kc), \
+             mock.patch("covey.service.manager.restart_refusals", side_effect=racing_refusals), \
+             mock.patch("covey.service.manager.terminate_owned") as stop_mock:
+            self.manager.reconcile(manifest)
+
+        stop_mock.assert_not_called()
+        self.assertEqual(calls[0], 2)
+        self.assertEqual(self.status()["process"], first)
+        self.assertEqual(self.status()["keychain_recovery"]["state"], "deferred")
+        self.assertTrue(is_owned(first))
+        self.assertFalse(run_dir.restart_gate_path(self.state).exists())
+
+    def test_deploy_lock_held_across_stop_and_start_blocks_concurrent_deploy(self):
+        manifest = self.register()
+        self.manager.reconcile(manifest)
+        first = self.status()["process"]
+        mgr_kc = {"ok": True, "has_graphic_access": True, "session_id": 200, "reason": "ok"}
+        stale_health = {"process": first, "status": "ready",
+                        "keychain": {"ok": False, "has_graphic_access": True, "session_id": 100, "reason": "locked"}}
+
+        # 1. Another deploy already holds deploy.lock -> keychain recovery defers without stopping Bridge.
+        with manager.deploy_lock(self.manager_root, take=True, what="concurrent deploy"):
+            with mock.patch("covey.service.manager.query", return_value=stale_health), \
+                 mock.patch("covey.service.manager.keychain.session_info", return_value=mgr_kc), \
+                 mock.patch("covey.service.manager.terminate_owned") as stop_mock:
+                self.manager.reconcile(manifest)
+        stop_mock.assert_not_called()
+        self.assertEqual(self.status()["keychain_recovery"]["state"], "deferred_deploy")
+        self.assertTrue(is_owned(first))
+
+        # 2. While keychain recovery stops AND restarts Bridge, deploy.lock stays held (concurrent deploy refused).
+        observed = {}
+        real_terminate = manager.terminate_owned
+        real_start = self.manager._start
+
+        def assert_locked_during(label):
+            with self.assertRaises(ValueError):
+                with manager.deploy_lock(self.manager_root, take=True, what="probe"):
+                    pass
+            holder = json.loads((self.manager_root / "deploy.lock").read_text())
+            observed[label] = {
+                "command": holder.get("command"),
+                "gate_exists": run_dir.restart_gate_path(self.state).exists(),
+            }
+
+        def wrapped_terminate(ident, *args, **kwargs):
+            assert_locked_during("terminate")
+            return real_terminate(ident, *args, **kwargs)
+
+        def wrapped_start(*args, **kwargs):
+            assert_locked_during("start")
+            return real_start(*args, **kwargs)
+
+        with mock.patch("covey.service.manager.query", return_value=stale_health), \
+             mock.patch("covey.service.manager.keychain.session_info", return_value=mgr_kc), \
+             mock.patch("covey.service.manager.terminate_owned", side_effect=wrapped_terminate), \
+             mock.patch.object(self.manager, "_start", side_effect=wrapped_start):
+            self.manager.reconcile(manifest)
+
+        self.assertEqual(observed["terminate"], {"command": "keychain auto-recovery", "gate_exists": True})
+        self.assertEqual(observed["start"], {"command": "keychain auto-recovery", "gate_exists": False})
+        # After reconcile completes, deploy.lock is released again.
+        with manager.deploy_lock(self.manager_root, take=True, what="after"):
+            pass
+
+    def test_restart_gate_seals_bridge_unprotected_entries_and_self_heals_stale_gate(self):
+        # Stale gate owned by a dead PID self-heals immediately.
+        run_dir.restart_gate_path(self.state).write_text(json.dumps({
+            "schema_version": 1, "reason": "stale", "at": time.time(), "expires_at": time.time() + 60,
+            "process": {"pid": 999999, "start_ticks": 1},
+        }))
+        self.assertFalse(run_dir.restart_gate_active(self.state))
+        self.assertFalse(run_dir.restart_gate_path(self.state).exists())
+
+        # Active gate seals: detached runner spawn, non-detached JobDispatch, proxy send, and launch worktree start.
+        with mock.patch.object(run_dir, "RESTART_GATE_WAIT", 0.05), \
+             run_dir.restart_gate(self.state, reason="keychain:session_mismatch"):
+            self.assertTrue(run_dir.restart_gate_active(self.state))
+
+            # 1. detached.run_detached refuses to spawn runner while gate is active.
+            fake_job = SimpleNamespace(
+                detached_run_dir=None, execution_lock=threading.Lock(),
+                cancelled_before_start=False, execution_started=False,
+            )
+            fake_gw = SimpleNamespace(runtime=SimpleNamespace(shutdown=threading.Event()))
+            fake_app = SimpleNamespace(spec=SimpleNamespace(name="codex"), runtime=mock.MagicMock())
+            fake_ctx = SimpleNamespace(state_dir=self.state)
+            with mock.patch("covey.app.detached.start_runner") as spawn_mock:
+                detached.run_detached(fake_gw, fake_app, fake_job, fake_ctx)
+            spawn_mock.assert_not_called()
+            self.assertFalse(fake_job.execution_started)
+
+            # 2. Non-detached JobDispatch refuses to mark running / execute job while gate is active.
+            class FakeDispatch(job_dispatch.JobDispatch):
+                def __init__(self, app_obj):
+                    self.apps = {"codex": app_obj}
+                    self.runtime = SimpleNamespace(
+                        in_runner=False, shutdown=threading.Event(), detached=lambda: False, log=lambda *_: None,
+                    )
+                def refuse_source(self, *args):
+                    return False
+
+            harness_app = mock.MagicMock()
+            harness_app.harness.context = SimpleNamespace(state_dir=self.state, topic_id="")
+            disp = FakeDispatch(harness_app)
+            job2 = SimpleNamespace(
+                job_id=7, message_id="m7", harness_id="codex", detached_run_dir=None,
+                cancelled_before_start=False, topic_id="", binding_revision=0, progress=None,
+            )
+            with mock.patch("covey.app.job_dispatch.check_or_raise"), \
+                 mock.patch("covey.app.job_dispatch.context_for_job", return_value=harness_app.harness.context):
+                disp._process_reply_job(job2, SimpleNamespace(state_dir=self.state))
+            harness_app.record_job_state.assert_not_called()
+            harness_app.process_reply_job.assert_not_called()
+
+            # 3. Proxy.send defers (returns LATER) without moving batch to 'sending'.
+            p = proxy_mod.Proxy.__new__(proxy_mod.Proxy)
+            p.runtime = SimpleNamespace(shutdown=threading.Event(), log=lambda *_: None)
+            p.lock = threading.Lock()
+            p.web_lock = threading.Lock()
+            p.stopped = lambda *a: None
+            p.web = SimpleNamespace(owner_replied=lambda *a: False, web_send=mock.MagicMock())
+            batch = {"id": "b12345678", "contact": "c1", "status": "submitted", "attempts": 0}
+            with mock.patch("covey.app.proxy.records.read_batches", return_value=[]), \
+                 mock.patch("covey.app.proxy.records.move_batch") as move_mock:
+                res = p.send(SimpleNamespace(state_dir=self.state), {}, {"key": "c1"}, batch, "hi", 1)
+            self.assertEqual(res, proxy_mod.LATER)
+            move_mock.assert_not_called()
+            p.web.web_send.assert_not_called()
+
+            # 4. launch_submit worktree start raises ValueError without writing creating_worktree.
+            token = "a" * 24
+            forms_dir = self.state / "launch-forms"
+            forms_dir.mkdir(parents=True, exist_ok=True)
+            form_path = forms_dir / f"{token}.json"
+            form_path.write_text(json.dumps({
+                "topic_id": "t1", "chat_id": "oc_1", "new_topic": False,
+                "status": "ready", "selected_model": "m1", "selected_run_mode": "worktree",
+            }))
+            topic_dir = self.state / "topics" / "t1"
+            topic_dir.mkdir(parents=True, exist_ok=True)
+            launch_ctx = SimpleNamespace(
+                state_dir=self.state, topic_id="t1", default_workdir=self.root,
+                history_path=topic_dir / "history.jsonl",
+            )
+            launch_app = SimpleNamespace(
+                runtime=SimpleNamespace(
+                    shutdown=threading.Event(),
+                    access=SimpleNamespace(is_owner=lambda *_: True, allows_device=lambda *_: True),
+                    log=lambda *_: None,
+                ),
+            )
+            choice = {"harness": "codex", "label": "Codex", "model": "gpt-5", "effort": "medium"}
+            binding = SimpleNamespace(value=str(self.root), workdir=self.root, device="")
+            with mock.patch("covey.app.launch_submit._launch_record_state", return_value=None), \
+                 mock.patch("covey.app.launch_submit._launch_fields", return_value={}), \
+                 mock.patch("covey.app.launch_submit._launch_model", return_value=("m1", choice)), \
+                 mock.patch("covey.app.launch_submit._launch_effort", return_value=("medium", "medium")), \
+                 mock.patch("covey.app.launch_submit.run_choice", return_value=("gpt-5", "medium")), \
+                 mock.patch("covey.app.launch_submit.chosen_work_mode", return_value="focus"), \
+                 mock.patch("covey.app.launch_submit._launch_workspace", return_value=("ws", "worktree")), \
+                 mock.patch("covey.app.launch_submit.route_locked", return_value=False), \
+                 mock.patch("covey.app.launch_submit.workspace_locked", return_value=False), \
+                 mock.patch("covey.app.launch_submit._waiting_jobs", return_value=[{"key": "j1"}]), \
+                 mock.patch("covey.app.launch_submit.resolve_binding", return_value=("ws", binding)), \
+                 mock.patch("covey.app.launch_submit.check_execution_target"), \
+                 mock.patch("covey.app.launch_submit.plan_topic_worktree", return_value={"path": str(self.root / "wt")}):
+                with self.assertRaises(ValueError) as lctx:
+                    launch_submit._submit_launch_form(
+                        launch_app, launch_ctx,
+                        {"action_name": f"{launch_submit.SUBMIT_PREFIX}{token}", "chat_id": "oc_1", "operator_id": "ou_1"},
+                    )
+            self.assertIn("自动重启恢复", str(lctx.exception))
+            self.assertEqual(read_json(form_path)["status"], "ready")
+
+            # 5. enter_unprotected yields False while gate is active.
+            with run_dir.enter_unprotected(self.state, wait=0.05) as allowed:
+                self.assertFalse(allowed)
+
+        # Gate cleared -> enter_unprotected succeeds.
+        self.assertFalse(run_dir.restart_gate_active(self.state))
+        with run_dir.enter_unprotected(self.state, wait=0.05) as allowed:
+            self.assertTrue(allowed)
 
     def test_healthy_keychain_never_triggers_restart_even_on_external_auth_or_proxy_errors(self):
         manifest = self.register()

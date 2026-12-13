@@ -8,7 +8,7 @@ from covey.app import butler_harness, detached, project_loop
 from covey.app.availability import check_or_raise
 from covey.app.launch_submit import recover_worktree_launches
 from covey.app.topics import retired_notice, topic_target
-from covey.core import failure, timing, turn_source
+from covey.core import failure, run_dir, timing, turn_source
 from covey.core.harness import backend_capabilities
 from covey.core.jobs import (context_for_job, find_job_record, harness_of, running_job_records,
                                       upsert_job_record)
@@ -85,6 +85,10 @@ class JobDispatch:
         if self.runtime.detached():
             # The task runs to the end in its own process; restarts and deploys leave it running.
             return detached.run_detached(self, app, job, app.harness.context)
+        if not self.runtime.in_runner:
+            with run_dir.enter_unprotected(ctx.state_dir, shutdown=getattr(self.runtime, 'shutdown', None)) as allowed:
+                if not allowed:
+                    return
         app.process_reply_job(job, app.harness.context)
         # The Bridge's end of a turn run here, as a runner's exit has it (finish_detached). A task runner comes here
         # too (its runtime.detached() is False), and after_job does nothing there: its Bridge does it once it exits.

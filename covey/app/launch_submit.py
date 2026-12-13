@@ -200,10 +200,14 @@ def _submit_launch_form(app, ctx, event):
             plan['work_modes'] = True  # Its receipt names the mode, the default too (Focus).
         if run_mode == 'worktree':
             # Only the checkout is slow; a directory outside git is refused now.
+            from covey.core import run_dir
             plan['worktree'] = plan_topic_worktree(source, ctx.topic_id)
-            record.update(status=WORKTREE_STATUS, pending=plan)
-            save_record(path, record)
-            _mark_launching(ctx, token)
+            with run_dir.enter_unprotected(ctx.state_dir, shutdown=getattr(app.runtime, "shutdown", None)) as allowed:
+                if not allowed:
+                    raise ValueError('服务正在自动重启恢复，请几秒后再试')
+                record.update(status=WORKTREE_STATUS, pending=plan)
+                save_record(path, record)
+                _mark_launching(ctx, token)
             app.runtime.log(f'launch form accepted harness={name} run_mode=worktree '
                     f'elapsed_ms={(time.monotonic() - started) * 1000:.0f}')
             return 'worktree'

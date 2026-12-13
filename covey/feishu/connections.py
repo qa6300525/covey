@@ -18,7 +18,7 @@ from covey.core import keychain
 from covey.core.process import descendant, is_owned, owned_state, process_identity
 from covey.core.logs import rotate_live
 from covey.feishu.events import SUBSCRIPTIONS
-from covey.feishu.transport import lark_argv, run_cli
+from covey.feishu.transport import lark_argv, last_json, run_cli
 
 
 class BusUnresponsive(RuntimeError):
@@ -39,7 +39,8 @@ def event_status_apps(profile):
                    capture_output=True, text=True, timeout=8, check=False)
     if proc.returncode:
         combined = f"{proc.stderr or ''}\n{proc.stdout or ''}"
-        if keychain.is_keychain_error(combined):
+        payload = last_json(proc.stdout) or last_json(proc.stderr) or None
+        if keychain.is_local_cli_keychain_error(payload, text=combined, returncode=proc.returncode, local_cli=True):
             keychain.note_runtime_error(combined, source='event_status')
         raise EventStatusUnavailable(proc.returncode)
     keychain.clear_runtime_error()

@@ -196,10 +196,21 @@ def process_bridge_reply_job(job: Any, ctx: Any, *, harness, runtime, messenger,
         record_job_state(ctx, job, "cancelled", refused)
         runtime.log(f"turn source refused job=#{job.job_id} kind={turn_source.kind(job)}")
         return
-    with job.execution_lock:
-        if job.cancelled_before_start:
-            return
-        job.execution_started = True
+    if not getattr(runtime, "in_runner", False) and getattr(ctx, "state_dir", None):
+        from covey.core import run_dir
+        with run_dir.enter_unprotected(ctx.state_dir, shutdown=getattr(runtime, "shutdown", None)) as allowed:
+            if not allowed:
+                return
+            with job.execution_lock:
+                if job.cancelled_before_start:
+                    return
+                job.execution_started = True
+            record_job_state(ctx, job, "running", "后台 worker 已开始处理")
+    else:
+        with job.execution_lock:
+            if job.cancelled_before_start:
+                return
+            job.execution_started = True
     butler_reactions.begin(messenger, ctx.state_dir, ctx.profile, job, runtime.log)  # 排队中 off, OnIt on (多路并行).
     capabilities = backend_capabilities(getattr(harness, "backend", None), ctx)
     revision, session_id = _start_turn(

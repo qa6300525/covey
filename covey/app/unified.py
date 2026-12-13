@@ -530,9 +530,14 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             status = run_json(lark_argv(ctx.profile, 'auth', 'status', '--verify', '--json'))
         except (RuntimeError, subprocess.TimeoutExpired) as exc:
             from covey.core import keychain
-            is_kc = keychain.is_keychain_error(str(exc))
-            if is_kc:
-                keychain.note_runtime_error(str(exc), source='init_target')
+            from covey.feishu.transport import last_json
+            if sys.platform == 'darwin':
+                raw = str(exc)
+                body = raw.split('failed:', 1)[1].strip() if 'failed:' in raw else raw
+                payload = last_json(body) or None
+                is_kc = keychain.is_local_cli_keychain_error(payload, text=body, local_cli=True)
+            else:
+                is_kc = 'keychain get failed: keychain access blocked' in str(exc).lower()
             transient = isinstance(exc, subprocess.TimeoutExpired) or is_kc
             if (not transient or persisted.get('profile') != ctx.profile or not persisted.get('owner')
                     or not persisted.get('app_id') or self.expected_app_id and persisted['app_id'] != self.expected_app_id):

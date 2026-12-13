@@ -45,8 +45,8 @@ from covey.core.jobs import (DEVICE_LOST_STATUS, SIGTERM_STATUS, context_for_job
 from covey.core.butler import traits_of
 from covey.core.deliveries import lost, topic_steer
 from covey.core.statuses import RUNNING
-from covey.core.run_dir import (DONE, EXIT, HANDOFF, INBOX, QUEUED, READ_PAUSES, ack, live_dirs,
-                                         live_keys as _live_keys, queued_path, read_exit, read_steady,
+from covey.core.run_dir import (DONE, EXIT, HANDOFF, INBOX, QUEUED, READ_PAUSES, ack, enter_unprotected,
+                                         live_dirs, live_keys as _live_keys, queued_path, read_exit, read_steady,
                                          restart_blockers as _restart_blockers, run_dir, runner_alive as alive,
                                          runner_here as here, runner_info, take)
 from covey.core.saved_results import run_began
@@ -124,25 +124,28 @@ def run_detached(gateway, app, job, ctx) -> None:
     """Hand the job to a task runner, or keep watching an adopted one, until that runner exits."""
     directory = job.detached_run_dir
     if directory is None:
-        with job.execution_lock:
-            if job.cancelled_before_start:
-                app.runtime.unregister_reply_job(job)
-                return
-            if gateway.runtime.shutdown.is_set():
+        with enter_unprotected(ctx.state_dir, shutdown=getattr(gateway.runtime, "shutdown", None)) as allowed:
+            if not allowed:
                 return  # Still queued on disk: the next bridge queues it again.
-            job.execution_started = True  # No longer queued: a queued message may steer into it.
-            # Under the lock, so a click that missed the queued job waits for the runner to exist.
-            started = True
-            try:
-                directory = job.detached_run_dir = start_runner(gateway.runtime, app.spec.name, job, ctx)
-            except RunnerAlive as exc:
-                # A live runner holds the job's run directory (its key) already: watched as an adopted one is, never
-                # joined by a second, and its files and record left as they are.
-                directory = job.detached_run_dir = exc.directory
-                started = False
-            except Exception as exc:  # noqa: BLE001 - no runner has the job: it ends here
-                not_started(gateway, app, job, ctx, exc)
-                return
+            with job.execution_lock:
+                if job.cancelled_before_start:
+                    app.runtime.unregister_reply_job(job)
+                    return
+                if gateway.runtime.shutdown.is_set():
+                    return  # Still queued on disk: the next bridge queues it again.
+                job.execution_started = True  # No longer queued: a queued message may steer into it.
+                # Under the lock, so a click that missed the queued job waits for the runner to exist.
+                started = True
+                try:
+                    directory = job.detached_run_dir = start_runner(gateway.runtime, app.spec.name, job, ctx)
+                except RunnerAlive as exc:
+                    # A live runner holds the job's run directory (its key) already: watched as an adopted one is, never
+                    # joined by a second, and its files and record left as they are.
+                    directory = job.detached_run_dir = exc.directory
+                    started = False
+                except Exception as exc:  # noqa: BLE001 - no runner has the job: it ends here
+                    not_started(gateway, app, job, ctx, exc)
+                    return
         timing.mark("spawned")
         timing.end_current("job_start")  # Its line: from the scheduler taking the job to this spawn.
         end_due(ctx.state_dir, job, app.runtime.log)  # Outside the job's lock and its start's timing: one small write.

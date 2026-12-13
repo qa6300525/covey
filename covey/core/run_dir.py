@@ -11,6 +11,7 @@ op id, ``<time_ns>-<hex8>``, read once, oldest first. A job waiting for its turn
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import fcntl
 import os
@@ -21,8 +22,9 @@ from pathlib import Path
 
 from covey.core.file_lock import open_lock
 from covey.core.jobs import job_path, running_job_records
+from covey.core.locks import shared_file_lock
 from covey.core.statuses import RUNNING
-from covey.core.process import process_identity
+from covey.core.process import is_owned, process_identity
 from covey.core.state import read_json, write_json
 
 RUNS = "runs"
@@ -308,6 +310,107 @@ def restart_blockers(state_dir: Path, live: set) -> list:
             continue  # Stopped, and no runner has it: a restart interrupts nothing (one never started).
         blockers.append({"key": key, "job_id": record.get("job_id"), "status": record.get("status")})
     return blockers
+
+
+RESTART_GATE = "restart-gate.json"
+RESTART_GATE_TTL = 60.0
+RESTART_GATE_WAIT = 10.0
+
+
+def restart_gate_path(state_dir: Path) -> Path:
+    return Path(state_dir) / RESTART_GATE
+
+
+def restart_gate_lock(state_dir: Path):
+    """Cross-process lock ordering Manager's restart-gate open/recheck against Bridge's unprotected transitions."""
+    return shared_file_lock(restart_gate_path(state_dir))
+
+
+def restart_gate_active(state_dir: Path, *, now: float | None = None) -> bool:
+    """Whether a live Manager has sealed ``state_dir`` against new unprotected work for an imminent restart."""
+    path = restart_gate_path(state_dir)
+    record = read_json(path, None)
+    if not isinstance(record, dict):
+        return False
+    stamp = time.time() if now is None else float(now)
+    try:
+        expires_at = float(record.get("expires_at") or 0)
+    except (TypeError, ValueError):
+        expires_at = 0.0
+    proc = record.get("process")
+    if stamp < expires_at and isinstance(proc, dict) and is_owned(proc):
+        return True
+    # Stale or crashed Manager: remove abandoned gate so Bridge never deadlocks.
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+    return False
+
+
+@contextlib.contextmanager
+def restart_gate(state_dir: Path, *, reason: str = "", ttl: float = RESTART_GATE_TTL):
+    """Seal ``state_dir`` against new unprotected work while Manager re-checks idle and stops Bridge."""
+    path = restart_gate_path(state_dir)
+    now = time.time()
+    payload = {
+        "schema_version": 1,
+        "reason": str(reason or ""),
+        "at": now,
+        "expires_at": now + max(1.0, float(ttl)),
+        "process": process_identity(os.getpid()),
+    }
+    with restart_gate_lock(state_dir):
+        write_json(path, payload, ensure_ascii=False)
+    try:
+        yield path
+    finally:
+        with restart_gate_lock(state_dir):
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+@contextlib.contextmanager
+def enter_unprotected(state_dir: Path, *, shutdown=None, wait: float | None = None):
+    """Serialize an unprotected Bridge state transition against Manager's restart gate.
+
+    Yields True while holding ``restart_gate_lock(state_dir)`` when no restart gate is active; the caller
+    writes the state that ``restart_refusals`` observes before leaving the block. When a gate is active,
+    waits until it clears (aborted restart), ``shutdown`` is set, or ``wait`` seconds elapse, yielding False
+    without holding the lock if the transition must be deferred.
+    """
+    timeout = RESTART_GATE_WAIT if wait is None else float(wait)
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        lock = restart_gate_lock(state_dir)
+        lock.__enter__()
+        try:
+            if not restart_gate_active(state_dir):
+                break
+        except BaseException:
+            lock.__exit__(None, None, None)
+            raise
+        lock.__exit__(None, None, None)
+        if shutdown is not None and shutdown.is_set():
+            yield False
+            return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            yield False
+            return
+        pause = min(0.05, remaining)
+        if shutdown is not None:
+            if shutdown.wait(pause):
+                yield False
+                return
+        else:
+            time.sleep(pause)
+    try:
+        yield True
+    finally:
+        lock.__exit__(None, None, None)
 
 
 def new_op() -> str:

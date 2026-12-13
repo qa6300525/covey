@@ -643,12 +643,16 @@ class Proxy:
             self.runtime.log(f"proxy batch={batch['id'][:8]} waits: the send tool's login is under way")
             return LATER
         try:
-            with self.lock:
-                # Checked again where 暂停, 删除 and 关闭 write: one from now on finds the batch sending.
-                stop = self.stopped(ctx, batch, job_id)
-                sending = None if stop else records.move_batch(
-                    ctx.state_dir, batch, "sending", reply=reply, reply_job_id=job_id, send_started_at=time.time(),
-                    attempts=int(batch.get("attempts") or 0) + 1)
+            from covey.core import run_dir
+            with run_dir.enter_unprotected(ctx.state_dir, shutdown=getattr(self.runtime, "shutdown", None)) as allowed:
+                if not allowed:
+                    return LATER
+                with self.lock:
+                    # Checked again where 暂停, 删除 and 关闭 write: one from now on finds the batch sending.
+                    stop = self.stopped(ctx, batch, job_id)
+                    sending = None if stop else records.move_batch(
+                        ctx.state_dir, batch, "sending", reply=reply, reply_job_id=job_id, send_started_at=time.time(),
+                        attempts=int(batch.get("attempts") or 0) + 1)
             result = None if sending is None else self.web.web_send(ctx, settings, contact, sending, reply)
         finally:
             self.web_lock.release()

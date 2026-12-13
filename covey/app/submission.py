@@ -371,13 +371,17 @@ class Submission:
             pending_fields = ({"pending_continuation": prepared_answer["record_meta"]}
                               if prepared_answer and prepared_answer.get("record_meta") else {})
             # Not its history_snapshot: a restart rebuilds a queued job from queued/<key>.json (S41).
-            self.record_job_state(ctx, job, "queued", status, **pending_fields)
-            recorded = True
-            timing.mark("recorded")
-            # Read before it is queued: a task runner may take the job, and its card, at once (S37: the
-            # card was gone by the time the answered card was repainted, and a text notice went out).
-            carded = job.progress is not None or job.card_deferred
-            self.runtime.enqueue_reply_job(job, self.harness.name)
+            from covey.core import run_dir
+            with run_dir.enter_unprotected(ctx.state_dir, shutdown=getattr(self.runtime, "shutdown", None)) as allowed:
+                if not allowed:
+                    raise RuntimeError("服务正在自动重启恢复，请几秒后重试")
+                self.record_job_state(ctx, job, "queued", status, **pending_fields)
+                recorded = True
+                timing.mark("recorded")
+                # Read before it is queued: a task runner may take the job, and its card, at once (S37: the
+                # card was gone by the time the answered card was repainted, and a text notice went out).
+                carded = job.progress is not None or job.card_deferred
+                self.runtime.enqueue_reply_job(job, self.harness.name)
             timing.outcome("queued_card" if carded else "queued_text")
         except BaseException as exc:
             self.runtime.unregister_reply_job(job)  # Never queued: it must not keep the topic busy.
