@@ -145,6 +145,18 @@ test('服务端：project_join 与 project_move 参数校验与 OUTBOX_KINDS（v
   assert.match(words, /project_move: '移到另一个专项'/u);
 });
 
+test('专项一览展开已过期后，普通成员仍有跨专项拖出入口', () => {
+  const page = src('ProjectsPage.tsx');
+  const start = page.indexOf('expiredOpen && expired.map');
+  const expanded = page.slice(start, page.indexOf('</section>', start));
+  assert.match(expanded, /<ProjectCard\b[^>]*canMove=\{canMove\}/u);
+  assert.match(page, /p\.expired \? x\.topics :/u);
+  const from = project('p1', { expired: true });
+  const member = topic('t1', { project_key: from.key });
+  assert.equal(J.movable(member, 'butler', [from]), true);
+  assert.equal(J.joinBlock(member, project('p2'), [from], true), '');
+});
+
 test('拖动在桌面侧栏、看板与专项一览页接线，手机抽屉不开；跨专项移动先弹确认', () => {
   const shell = src('Shell.tsx');
   assert.match(shell, /const dragOn: boolean = !mini && !drawer && canDo\(settingsQuery\.data\?\.data\?\.ops, 'project_join'\);/u);

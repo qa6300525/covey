@@ -51,10 +51,8 @@ class Applier:
         from covey.app.project_members import join_topic
 
         state, topic, pid = Path(ctx.state_dir), made["topics"][0], made["project"]
-        if projects.read_record(state, pid).get("expired"):
-            return False
         try:
-            record = join_topic(state, pid, topic, why=made.get("why") or "", by=by, log=self.runtime.log)
+            record = join_topic(state, pid, topic, why=made.get("why") or "", by=by, log=self.runtime.log, from_tidy=True)
         except (ValueError, KeyError) as exc:
             self.runtime.log(f"project tidy join skipped topic={topic[:12]}: {exc}")
             return False

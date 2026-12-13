@@ -18,6 +18,7 @@ from __future__ import annotations
 import re
 import time
 from collections import namedtuple
+from contextlib import nullcontext
 from pathlib import Path
 
 from covey.app import project_clicks, project_facts, project_lead, revisits
@@ -82,7 +83,7 @@ JOINED, LEFT = "joined", "left"  # The receipts the lead gets.
 BY_WORDS = {"start": "建专项时", "tidy": "整理专项", "rule": "整理专项", "lead": "负责人", "butler": "管家", "owner": "主人"}
 
 
-def join_topic(state, pid, topic, *, why="", by="tidy", log=None) -> dict:
+def join_topic(state, pid, topic, *, why="", by="tidy", log=None, from_tidy=False) -> dict:
     """An ordinary topic becomes a topic of project ``pid``: ``project`` {id, role thread} in its topic.json (under its topic lock),
     in the record's ``threads`` (so the board and the Pins show it in the project's cell, core/projects.py cells), a line of
     its ``joins`` (the card's 归入记录, ``by`` who took it in) and a ``joined`` receipt in the lead's inbox; a project folded
@@ -95,8 +96,11 @@ def join_topic(state, pid, topic, *, why="", by="tidy", log=None) -> dict:
     if not record or projects.state_of(record) not in (projects.ACTIVE, projects.PAUSED):
         raise ValueError("这个专项已经结束了")
     added = False
-    with topic_lock(topic_ctx(state, topic)):
+    # Like move_topic, take the topic lock first. Only 整理 must serialize membership writes with expiry.
+    with topic_lock(topic_ctx(state, topic)), (projects.lock_records(state, pid) if from_tidy else nullcontext()):
         record = projects.read_record(state, pid)
+        if from_tidy and record.get("expired"):
+            raise ValueError("这个专项已过期")
         if not record or projects.state_of(record) not in (projects.ACTIVE, projects.PAUSED):
             raise ValueError("这个专项已经结束了")
         found = projects.topic_project(state, topic)

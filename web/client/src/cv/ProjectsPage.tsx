@@ -68,8 +68,8 @@ const ProjectCard: React.FC<{
   const counts: [ToneKey, number][] = toneCounts(tones);
   const goal: string = projectNote(p);
   const leadWaits: boolean = !!lead && isWaiting(lead);
-  const shown: SnapshotTopic[] = x.hot.slice(0, HOT_SHOWN);
-  const more: number = x.hot.length - shown.length;
+  const shown: SnapshotTopic[] = p.expired ? x.topics : x.hot.slice(0, HOT_SHOWN);
+  const more: number = p.expired ? 0 : x.hot.length - shown.length;
   const pinned: boolean = isPinnedProject(p);
   // 侧栏或专项一览页里拖来的话题放在这张卡上：普通话题收进，专项话题确认后跨专项移动
   const drop = useJoinDrop(p, all);
@@ -288,7 +288,7 @@ const ProjectsPage: React.FC = () => {
                 <ChevronRight /><span>已过期</span><em>{expired.length}</em>
               </button>
               {expiredOpen && expired.map((x) => (
-                <OldProjectRow key={x.p.key} x={x} all={projects} now={now} canPin={canPinProject} canSwitchLane={canSwitchLane} />
+                <ProjectCard key={x.p.key} x={x} all={projects} butlerKey={snap.butler_key} now={now} canPin={canPinProject} canSwitchLane={canSwitchLane} canMove={canMove} />
               ))}
             </section>
           ) : null}

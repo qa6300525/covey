@@ -219,6 +219,21 @@ class GistTest(TidyCase):
 
 
 class JoinTest(TidyCase):
+    def test_expiry_before_join_leaves_both_sides_unchanged(self):
+        pid, topic = self.project("整理目标"), self.topic(A)
+        proposal = proposals.new_proposal(proposals.JOIN, topics=[topic], project=pid, confidence=.95)
+        join = members.join_topic
+
+        def expire_then_join(*args, **kwargs):
+            status, msg = Ops(self.env).run({"kind": "project_expire", "project_key": pid, "payload": {"expired": True}})
+            self.assertEqual(status, "done", msg)
+            return join(*args, **kwargs)
+
+        with mock.patch.object(members, "join_topic", side_effect=expire_then_join):
+            self.assertFalse(self.tidy.applier.join(self.ctx, proposal, CHAT))
+        self.assertIsNone(projects.topic_project(self.state, topic))
+        self.assertNotIn(topic, projects.read_record(self.state, pid)["threads"])
+
     def test_a_sure_join_makes_the_topic_the_projects_tells_the_lead_and_marks_it_and_after_leave_never_again(self):
         member = self.topic("DataLab Prompt 第一轮")
         pid = self.project("DataLab Prompt 优化", [member])
