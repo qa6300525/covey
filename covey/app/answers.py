@@ -50,15 +50,17 @@ NOTE_EMPTY = f"补充说明是空的，这次没有提交：先在最下面的�
 
 
 def skip_all_fields(questions, fields):
-    """Every question 不回答此题, whatever was picked or written, and the 补充说明, which this requires (AnswerIncomplete when
-    it is empty): 只发补充说明 and 先问一句 on a card sent before T631, and the web page's ``skip``. The fields a runner of any
-    release reads the same way (forward_answer)."""
+    """Every question 不回答此题, whatever was picked or written, and the 补充说明 or attachments, which this requires
+    (AnswerIncomplete when both are empty): 只发补充说明 and 先问一句 on a card sent before T631, and the web page's
+    ``skip`` (UI-B1: pure-attachment skip is also accepted). The fields a runner of any release reads the same way
+    (forward_answer)."""
     supplement = str(fields.get(SUPPLEMENT) or "").strip()
-    if not supplement:
+    attachments = str(fields.get(ATTACHMENTS) or "").strip()
+    if not supplement and not attachments:
         raise AnswerIncomplete(NOTE_EMPTY)
     skipped = {f"skip_{i}": True for i in range(len(questions))}
     return {**skipped, SUPPLEMENT: supplement,
-            **({ATTACHMENTS: fields[ATTACHMENTS]} if fields.get(ATTACHMENTS) else {})}
+            **({ATTACHMENTS: attachments} if attachments else {})}
 
 
 def given(fields, i):
@@ -181,6 +183,8 @@ def answer_title(record, answers, feedback=""):
         parts.append(f"{label} → {given or '不回答'}" if label else given or "不回答")
     if supplement and not answered:
         return compact_text("补充：" + supplement, TITLE_CHARS)
+    if not answered and record.get("attachments"):
+        return compact_text("回答：见附件", TITLE_CHARS)
     title = compact_text(("" if labelled else "回答：") + "；".join(parts), TITLE_CHARS)
     if supplement and len(title) + len(SUPPLEMENT_JOIN) + SUPPLEMENT_MIN <= TITLE_CHARS and not title.endswith("…"):
         title = compact_text(title + SUPPLEMENT_JOIN + supplement, TITLE_CHARS)
@@ -225,8 +229,19 @@ def answer_parts(shown, questions=()):
         return []
     pieces = NOTE_SECTION.split(text[len(ANSWER_START):].removeprefix("\n"))
     parts = []
-    for question, answer in _answer_pairs(pieces[0], [str(q) for q in questions or () if str(q or "").strip()]):
+    extra_attach = ""
+    pairs = _answer_pairs(pieces[0], [str(q) for q in questions or () if str(q or "").strip()])
+    if pairs:
+        last_q, last_a = pairs[-1]
+        if "\n附件：" in last_a:
+            head_a, tail_a = last_a.rsplit("\n附件：", 1)
+            if head_a.strip() and "\n" not in tail_a:
+                pairs = [*pairs[:-1], (last_q, head_a)]
+                extra_attach = "附件：" + tail_a.strip()
+    for question, answer in pairs:
         parts += [*([("question", question.strip())] if question.strip() else []), ("answer", answer.strip())]
+    if extra_attach:
+        parts += [("heading", "附件"), ("note", extra_attach)]
     for name, said in zip(pieces[1::2], pieces[2::2]):
         if said.strip():
             parts += [("heading", name), ("note", said.strip())]
@@ -344,15 +359,19 @@ def set_aside_message(records, notes=()):
     return SET_ASIDE_START + "\n" + "\n\n".join(parts)
 
 
-def answer_fields(record, answers, note, owner=False):
+def answer_fields(record, answers, note, owner=False, attachments="", attach_summary=""):
     """The form fields 提交回答 would send for ``answers`` (question id or text -> option label, or labels for a
     multiple choice), with ``note`` as the 补充说明: ``form_answers`` the other way, for the butler's
     question_answer (app/butler_tools.py, its PROXY_NOTE). ``owner``: the owner's own answer (the web page,
     app/web_ops.py): a question without options takes the text given, a text that is no option of its question
     is a written answer, as the card's answer box is (a written answer wins in form_answers), ``{"skip": true}``
-    is 不回答此题 (the card's ``skip_i``), and with ``note`` a question left out is 不回答此题, as 提交回答 has it
-    (``with_note``; ``answers`` may then be empty). ValueError says what does not fit."""
-    noted = owner and bool(str(note or "").strip())
+    is 不回答此题 (the card's ``skip_i``), and with ``note`` or ``attachments`` a question left out is 不回答此题
+    (or, for a single question answered purely by attachments, the attachment summary becomes ``answer_0``).
+    ValueError says what does not fit."""
+    note_text = str(note or "").strip()
+    attach_text = str(attachments or "").strip()
+    attached = owner and bool(attach_text)
+    noted = owner and (bool(note_text) or attached)
     if answers is None and noted:
         answers = {}
     if not isinstance(answers, dict) or not (answers or noted):
@@ -378,9 +397,13 @@ def answer_fields(record, answers, note, owner=False):
     if missing and not noted:
         raise ValueError("每题都要答，还差：" + "；".join(missing) + ("（不答的题写上补充说明就算不回答）" if owner else ""))
     fields = {}
+    pure_single_attachment = attached and len(questions) == 1 and not given and not note_text
     for i, q in enumerate(questions):
-        if i not in given:  # Left out with the owner's 补充说明: 不回答此题.
-            fields[f"skip_{i}"] = True
+        if i not in given:  # Left out with the owner's 补充说明 or attachments.
+            if pure_single_attachment:
+                fields[f"answer_{i}"] = str(attach_summary or "").strip() or "附件"
+            else:
+                fields[f"skip_{i}"] = True
             continue
         value = given[i]
         labels = [str(o.get("label") or "") for o in q.get("options") or [] if isinstance(o, dict)]
@@ -405,5 +428,7 @@ def answer_fields(record, answers, note, owner=False):
             if index not in chosen:
                 chosen.append(index)
         fields[f"option_{i}"] = chosen if q.get("multiple") else chosen[0]
-    fields[SUPPLEMENT] = note
+    fields[SUPPLEMENT] = note_text
+    if attached:
+        fields[ATTACHMENTS] = attach_text
     return fields

@@ -1457,8 +1457,8 @@ export class WorkbenchQueryService {
     delete payload._node;
     this.checkPayload(req.kind, payload, req);
     if (node) payload._node = node;
-    // v25：开新话题也能带附件，同 say
-    if ((req.kind === 'say' || req.kind === 'launch') && payload.files !== undefined) {
+    // v25 / UI-B1：开新话题与问题卡回答也能带附件，同 say（复用现有 uploads 表，零 SQL 迁移）
+    if ((req.kind === 'say' || req.kind === 'launch' || req.kind === 'answer') && payload.files !== undefined) {
       const files: SayFile[] = sayFiles(payload.files);
       payload.files = files;
       if (files.length) {
@@ -2075,19 +2075,20 @@ export class WorkbenchQueryService {
     if (!str(payload.token)) throw new BadRequestException('answer 要 token');
     // 不处理和它的撤销不带答案（Covey v20；以前这里要 answers，网页上点不处理会被拒）
     if (payload.aside === true || payload.restore === true) return;
+    const files: SayFile[] = payload.files !== undefined ? sayFiles(payload.files) : [];
     const note: string = str(payload.note).trim();
-    // skip：只交补充说明；ask 是 v29 前的网页发的“先问一句”，Covey 按 skip 处理
+    // skip：只交补充说明（UI-B1：允许纯附图空文本提交）；ask 是 v29 前的网页发的“先问一句”，Covey 按 skip 处理
     if (payload.skip === true || payload.ask === true) {
-      if (!note) throw new BadRequestException('补充说明是空的：写上你想说的再提交');
+      if (!note && !files.length) throw new BadRequestException('补充说明是空的：写上你想说的或附上文件再提交');
       return;
     }
     const answers: unknown = payload.answers;
     if (answers !== undefined && (answers === null || typeof answers !== 'object' || Array.isArray(answers))) {
       throw new BadRequestException('answers 要是“题目 id → 回答”的对象');
     }
-    // 提交回答：带了补充说明时没答的题算不回答，answers 可以为空（Covey v29）
-    if (!note && (!answers || !Object.keys(answers as Record<string, unknown>).length)) {
-      throw new BadRequestException('先答题，或写上补充说明再提交');
+    // 提交回答：带了补充说明或附件时没答的题算不回答，answers 可以为空（Covey v29 + UI-B1 纯附图提交）
+    if (!note && !files.length && (!answers || !Object.keys(answers as Record<string, unknown>).length)) {
+      throw new BadRequestException('先答题，或写上补充说明、附上文件再提交');
     }
   }
 }

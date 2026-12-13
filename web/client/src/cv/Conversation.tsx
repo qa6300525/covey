@@ -12,7 +12,8 @@ import type { LaunchBox } from './launch';
 import { Composer, type ComposerHandle } from './Composer';
 import { ConfigBar } from './ConfigBar';
 import { Md } from './Md';
-import { composerWords, QuestionPanel, useQuestionForm } from './Question';
+import { QuestionPanel, useQuestionForm } from './Question';
+import { QuestionAsideBanner, QuestionYieldBar } from './QuestionYieldBar';
 import { ctxLimitOk, fmtWindow, harnessName, hhmm, isRunning, isWaiting, pref, setPref, toneOf } from './lib';
 import { FailBox, stopWords } from './Timeline';
 import { opLine, opWords } from './opWords';
@@ -325,7 +326,26 @@ export const Conversation: React.FC<{
   const topicAvatar: React.ReactNode = useMemo(() => <Hx harness={topic?.harness ?? ''} />, [topic?.harness]);
 
   const asking = question && question.state === 'open' ? question : null;
-  const answering: boolean = !butler && !!asking && asking.questions.length > 0 && !form.locked;
+  const activeAskToken: string = asking?.token ?? '';
+  const [questionFolded, setQuestionFolded] = useState<boolean>(false);
+  const [yieldChattingToken, setYieldChattingToken] = useState<string>('');
+  const [expandQuestionSig, setExpandQuestionSig] = useState<number>(0);
+  useEffect(() => {
+    setQuestionFolded(false);
+    setYieldChattingToken('');
+  }, [topicKey, activeAskToken]);
+  const hasOpenQuestion: boolean = !butler && !!asking && asking.questions.length > 0 && !form.locked;
+  const yieldChatting: boolean = Boolean(activeAskToken && yieldChattingToken === activeAskToken);
+  const yieldBottom: boolean = hasOpenQuestion && !questionFolded && !yieldChatting;
+  const jumpToQuestion = useCallback((): void => {
+    setYieldChattingToken('');
+    setExpandQuestionSig((n: number) => n + 1);
+    window.requestAnimationFrame(() => {
+      document.getElementById('a-question')?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    });
+  }, []);
+  // UI-B1：问题卡作答已收归卡内原生输入，底栏只在点“先聊别的”或题卡收折/答完后显示 Composer，不再劫持底栏提交
+  const answering = false;
 
   const councils: CouncilView[] = useMemo(() => topic?.councils ?? [], [topic?.councils]);
   const { groupCouncils, unmatchedCouncils } = useMemo(() => {
@@ -578,10 +598,16 @@ export const Conversation: React.FC<{
   // 引用：每次重画都是新函数，包一层不变的再往下传（不然每一轮都跟着重画）
   const quoteOfRef = useRef(quoteOf);
   quoteOfRef.current = quoteOf;
-  const quoteRow = useCallback((t: RoomTurn): void => quoteOfRef.current(t), []);
+  const quoteRow = useCallback((t: RoomTurn): void => {
+    if (activeAskToken) setYieldChattingToken(activeAskToken);
+    quoteOfRef.current(t);
+  }, [activeAskToken]);
   const putQuoteRef = useRef(putQuote);
   putQuoteRef.current = putQuote;
-  const quotePut = useCallback((q: QuoteRef): void => putQuoteRef.current(q), []);
+  const quotePut = useCallback((q: QuoteRef): void => {
+    if (activeAskToken) setYieldChattingToken(activeAskToken);
+    putQuoteRef.current(q);
+  }, [activeAskToken]);
 
   /** 没发出去或没办成的那句，照原样再发一次。
    * 请求本身没成功的（没发出去）用原来的发件号：它其实到了服务器的话会回“已经发过了”，不会变成两句；
@@ -606,6 +632,7 @@ export const Conversation: React.FC<{
   };
   /** 把那句的字放回输入框（已有草稿就接在后面），气泡拿掉；附件放不回去，说一声 */
   const putBackPending = (p: Pending): void => {
+    if (activeAskToken) setYieldChattingToken(activeAskToken);
     const back: string = p.draft ?? p.text;
     const next: string = text.trim() ? `${text.replace(/\s+$/u, '')}\n\n${back}` : back;
     setDraft(topicKey, next);
@@ -654,20 +681,6 @@ export const Conversation: React.FC<{
     .slice(0, 2);
 
   const waiting: boolean = !!asking || (!!topic && isWaiting(topic));
-  const words = composerWords(form, text);
-  const answerFromComposer = (value: string): boolean => {
-    if (form.complete(value)) {
-      form.submit(value);
-      return true;
-    }
-    form.nudge();
-    window.requestAnimationFrame(() => {
-      const panel: HTMLElement | null = document.getElementById('a-question');
-      (panel?.querySelector<HTMLElement>('[data-missing="1"]') ?? panel)?.scrollIntoView({ block: 'center', behavior: 'smooth' });
-    });
-    if (form.missing) toast.message(`还差 ${form.missing} 题没答：答完，或写一句补充说明再提交`);
-    return false;
-  };
 
   return (
     <div className="conv">
@@ -830,7 +843,15 @@ export const Conversation: React.FC<{
             ) : null}
             {question ? (
               <div id="a-question">
-                <QuestionPanel key={question.token} form={form} text={butler ? '' : text} onWrite={() => input.current?.focus()} butler={butler} />
+                <QuestionPanel
+                  key={question.token}
+                  form={form}
+                  topicKey={topicKey}
+                  topicNode={topic?.node}
+                  butler={butler}
+                  onFoldChange={setQuestionFolded}
+                  expandSignal={expandQuestionSig}
+                />
               </div>
             ) : null}
           </div>
@@ -846,53 +867,65 @@ export const Conversation: React.FC<{
         ) : null}
       </div>
       {councilModal}
-      <Composer
-        key={topicKey}
-        topicKey={topicKey}
-        maxSeq={maxSeq}
-        value={text}
-        onValue={onText}
-        inputRef={input}
-        placeholder={
-          answering
-            ? words.placeholder
-            : waiting && !butler && topic?.kind !== 'lead' ? '写你的回答'
-              : mode === 'topic' && subOnly && !butler
-                ? (desktop ? '子 Agent 还在做：回车加入队列，等它交回、主模型看完再发' : '加入队列，子 Agent 交回后再发…')
-                : mode === 'topic' && running && !butler && liveMode === 'queue'
-                  ? (desktop ? '输入下一轮要做的事，回车加入队列，本轮结束后自动执行' : '加入队列…')
-                  : placeholder
-        }
-        hint={answering ? words.hint : undefined}
-        onSubmit={answering ? answerFromComposer : undefined}
-        canSubmit={answering ? form.complete(text) : undefined}
-        launch={launch}
-        route={route}
-        liveMode={mode === 'topic' && running && !answering && !butler
-          ? (subOnly ? { mode: 'queue', setMode: setLiveMode, queueOnly: true } : { mode: liveMode, setMode: setLiveMode })
-          : undefined}
-        queuedSlot={
-          mode === 'topic' && !butler ? (
-            <QueuedTray
-              topicKey={topicKey}
-              items={serverQueued}
-              running={mainRunning}
-              afterSubagents={subOnly}
-              optimisticItems={optQueue}
-              onOptimisticRemove={(id: string) => setOptQueue((prev) => prev.filter((q) => q.id !== id))}
-            />
-          ) : null
-        }
-        onQueueEnqueue={mode === 'topic' && !butler ? onQueueEnqueue : undefined}
-        onSent={followOnSend}
-        harness={topic?.harness}
-        config={config ?? ownConfig}
-        sendLabel={answering ? '提交回答' : '发送'}
-        onStop={running && !butler ? stop : undefined}
-        stopping={running && !butler && stopping}
-        stopTitle={subOnly && subLive ? `停止 ${subLive} 个子 Agent` : undefined}
-        extra={extra !== undefined ? extra : topic?.context && !topic.session ? (ctxLimitOk(topic.context) ? `上下文 ${Math.round(topic.context.used / 1000)}K / ${fmtWindow(topic.context.limit)}` : `上下文 ${Math.round(topic.context.used / 1000)}K`) : undefined}
-      />
+      {yieldBottom && asking ? (
+        <QuestionYieldBar
+          count={asking.questions.length}
+          showJump={!askSeen}
+          onJump={jumpToQuestion}
+          onSwitchChat={() => {
+            if (activeAskToken) setYieldChattingToken(activeAskToken);
+            window.requestAnimationFrame(() => input.current?.focus());
+          }}
+        />
+      ) : (
+        <>
+          {hasOpenQuestion && yieldChatting ? (
+            <QuestionAsideBanner queued={mode === 'topic' && !butler} onBack={jumpToQuestion} />
+          ) : null}
+          <Composer
+            key={topicKey}
+            topicKey={topicKey}
+            maxSeq={maxSeq}
+            value={text}
+            onValue={onText}
+            inputRef={input}
+            placeholder={
+              waiting && !butler && topic?.kind !== 'lead' ? '写你的回答或补充'
+                : mode === 'topic' && subOnly && !butler
+                  ? (desktop ? '子 Agent 还在做：回车加入队列，等它交回、主模型看完再发' : '加入队列，子 Agent 交回后再发…')
+                  : mode === 'topic' && running && !butler && liveMode === 'queue'
+                    ? (desktop ? '输入下一轮要做的事，回车加入队列，本轮结束后自动执行' : '加入队列…')
+                    : placeholder
+            }
+            launch={launch}
+            route={route}
+            liveMode={mode === 'topic' && running && !butler
+              ? (subOnly ? { mode: 'queue', setMode: setLiveMode, queueOnly: true } : { mode: liveMode, setMode: setLiveMode })
+              : undefined}
+            queuedSlot={
+              mode === 'topic' && !butler ? (
+                <QueuedTray
+                  topicKey={topicKey}
+                  items={serverQueued}
+                  running={mainRunning}
+                  afterSubagents={subOnly}
+                  optimisticItems={optQueue}
+                  onOptimisticRemove={(id: string) => setOptQueue((prev) => prev.filter((q) => q.id !== id))}
+                />
+              ) : null
+            }
+            onQueueEnqueue={mode === 'topic' && !butler ? onQueueEnqueue : undefined}
+            onSent={followOnSend}
+            harness={topic?.harness}
+            config={config ?? ownConfig}
+            sendLabel="发送"
+            onStop={running && !butler ? stop : undefined}
+            stopping={running && !butler && stopping}
+            stopTitle={subOnly && subLive ? `停止 ${subLive} 个子 Agent` : undefined}
+            extra={extra !== undefined ? extra : topic?.context && !topic.session ? (ctxLimitOk(topic.context) ? `上下文 ${Math.round(topic.context.used / 1000)}K / ${fmtWindow(topic.context.limit)}` : `上下文 ${Math.round(topic.context.used / 1000)}K`) : undefined}
+          />
+        </>
+      )}
     </div>
   );
 };

@@ -88,7 +88,7 @@ import time
 from pathlib import Path
 
 from covey.app import auto_retry, memory_collect, project_clicks, project_lead, project_loop, project_tools, revisits as revisit_rules, stuck_check, web_files, web_local_ops, web_semantic_search
-from covey.app.answers import AnswerIncomplete, answer_fields, skip_all_fields, submitted_answer
+from covey.app.answers import ATTACHMENTS, AnswerIncomplete, answer_fields, skip_all_fields, submitted_answer
 from covey.app.binding import stale_job_card
 from covey.app.runtime import job_stage, supplement_target_of
 from covey.app.web_settings import WebSettings
@@ -97,7 +97,7 @@ from covey.app.web_turns import STOP_AUTO_RETRY
 from covey.core import (board_read, collab, collab_records, failure, look, project_memory, projects, queued_inputs,
                         revisits, topic_pins, triage, turn_source, turn_words, web_archive as core_web_archive, web_sync)
 from covey.core.metrics import timings_of
-from covey.core.attachments import message_words
+from covey.core.attachments import ListedAttachment, message_words, parse_attachment_block
 from covey.core.butler import is_butler_root, is_butler_topic
 from covey.core.history_storage import append_history
 from covey.core.jobs import JOB_STOP_ACTION_KIND, find_job_record, topic_job_records, upsert_job_record
@@ -141,6 +141,8 @@ class Ops:
         self.on_touch = on_touch  # Optional callback(topic_key) to wake WebSync immediately on background updates.
         self.web_settings = WebSettings(env)  # The 设置 page's snapshot (app/web_sync.py) and its changes (``settings``).
         self._stop_forwarded: dict[int, float] = {}  # job_id -> monotonic ts of last forwarded stop (prevents duplicate spam)
+        # Idempotency cache for answer attachments: (op_id, topic, file_ids) -> (block, paths), bounded to 128 entries.
+        self._answer_attachments: dict[tuple, tuple[str, list[str]]] = {}
 
     @property
     def runtime(self):
@@ -503,10 +505,62 @@ class Ops:
         return any(row.get("status", "pending") == "pending" and not row.get("display_pending")
                    for _, row in directory_store(state / "questions").query(chat_id=chat, topic_id=topic, status="pending"))
 
+    @staticmethod
+    def _files_summary(files) -> str:
+        """Human-readable summary for answer attachments (starts with 附件： so web_images.scrub avoids duplicating it)."""
+        images = [f for f in files if str(f.get("mime") or "").startswith("image/")]
+        docs = [f for f in files if not str(f.get("mime") or "").startswith("image/")]
+        parts = []
+        if images:
+            parts.append(f"图片 {len(images)} 张")
+        if docs:
+            names = [str(f.get("name") or "").strip() for f in docs if str(f.get("name") or "").strip()]
+            suffix = f"（{'、'.join(names[:3])}{' 等' if len(names) > 3 else ''}）" if names else ""
+            parts.append(f"文件 {len(docs)} 个{suffix}")
+        return f"附件：{'、'.join(parts)}" if parts else ""
+
+    def _attach_answer_files(self, state, topic, op_id, files) -> str:
+        """Idempotently land ``files`` into ``topics/<topic>/incoming_media`` for an ``answer`` op:
+        retrying with the same ``op_id`` (or already-landed immutable upload ids) reuses existing files without
+        re-downloading or writing duplicates."""
+        if not files:
+            return ""
+        ids = tuple(str(f["id"]) for f in files)
+        cache_key = (str(op_id or ""), str(topic), ids)
+        if op_id and cache_key in self._answer_attachments:
+            block, paths = self._answer_attachments[cache_key]
+            if paths and all(Path(p).is_file() for p in paths):
+                return block
+        media_dir = Path(state) / "topics" / str(topic) / "incoming_media"
+        reused = []
+        if op_id and media_dir.is_dir():
+            for each in files:
+                prefix = f"web-{each['id'][:16]}-"
+                matches = sorted(p for p in media_dir.glob(prefix + "*") if p.is_file() and p.stat().st_size > 0)
+                if not matches:
+                    reused = []
+                    break
+                mime = str(each.get("mime") or "")
+                kind = "image" if mime.startswith("image/") else "file"
+                name = "" if kind == "image" else str(each.get("name") or matches[0].name)
+                reused.append(ListedAttachment(kind, name, str(matches[0])))
+        if reused:
+            block = web_files.with_files("", reused)
+            paths = [item.path for item in reused]
+        else:
+            block = self.attach(state, topic, "", files)
+            paths = [item.path for item in parse_attachment_block(block)]
+        if op_id:
+            if len(self._answer_attachments) >= 128:
+                self._answer_attachments.pop(next(iter(self._answer_attachments)))
+            self._answer_attachments[cache_key] = (block, paths)
+        return block
+
     # -- answer ------------------------------------------------------------------------------------------------------------
 
     def answer(self, state, chat, row, payload) -> str:
         token, topic = str(payload.get("token") or ""), str(row.get("topic_key") or "")
+        op_id = str(row.get("op_id") or "")
         if not TOKEN.fullmatch(token):
             raise ValueError("没有问题编号")
         record = read_object(state / "questions" / (token + ".json"))
@@ -515,28 +569,40 @@ class Ops:
         if payload.get("restore") is True or payload.get("aside") is True:
             return self.aside(state, chat, row, record, restore=payload.get("restore") is True)
         if record.get("status", "pending") != "pending":
-            return self.settled(state, record, payload)
+            return self.settled(state, record, payload, op_id=op_id)
         if triage.held(record):
             raise ValueError("这个问题还在专项负责人手上，到时间会转给你")
         topic = str(record.get("topic_id") or topic)
         app, ctx = self.question_target(state, chat, topic, row)
         note = payload.get("note")
         note = str(note).strip() if isinstance(note, str) else ""
-        # ``skip``, and ``ask`` from a page before v29 (先问一句 folded into 提交回答): the 补充说明 alone.
+        files = web_files.listed(payload.get("files"))
+        attach_summary = self._files_summary(files)
+        # ``skip``, and ``ask`` from a page before v29 (先问一句 folded into 提交回答): the 补充说明 and/or attachments alone.
         if payload.get("skip") is True or payload.get("ask") is True:
+            if not note and not files:
+                raise ValueError("补充说明是空的：写上你想说的或附上文件再提交")
+            attachments = self._attach_answer_files(state, topic, op_id, files)
             try:
-                fields = skip_all_fields(record.get("questions") or [], {SUPPLEMENT: note})
+                fields = skip_all_fields(
+                    record.get("questions") or [],
+                    {SUPPLEMENT: note, **({ATTACHMENTS: attachments} if attachments else {})},
+                )
             except AnswerIncomplete:
-                raise ValueError("补充说明是空的：写上你想说的再提交") from None
-            app.questions.submit_answer(ctx, chat, token, fields, PREFIX + str(row.get("op_id")))
+                raise ValueError("补充说明是空的：写上你想说的或附上文件再提交") from None
+            app.questions.submit_answer(ctx, chat, token, fields, PREFIX + op_id)
             if self.on_touch is not None:
                 self.on_touch(topic)
             return "补充说明已交给任务（题目算没答）"
-        fields = answer_fields(record, payload.get("answers"), note, owner=True)
-        app.questions.submit_answer(ctx, chat, token, fields, PREFIX + str(row.get("op_id")))
+        # Validate answer structure before fetching remote attachment bytes so bad payloads never write incoming_media.
+        if files:
+            answer_fields(record, payload.get("answers"), note, owner=True, attachments=attach_summary or "附件", attach_summary=attach_summary)
+        attachments = self._attach_answer_files(state, topic, op_id, files)
+        fields = answer_fields(record, payload.get("answers"), note, owner=True, attachments=attachments, attach_summary=attach_summary)
+        app.questions.submit_answer(ctx, chat, token, fields, PREFIX + op_id)
         if self.on_touch is not None:
             self.on_touch(topic)
-        if note and not any(key.startswith(("option_", "answer_")) for key in fields):
+        if (note or attachments) and not any(key.startswith(("option_", "answer_")) for key in fields):
             return "补充说明已交给任务（题目算没答）"
         return "答案已交给任务"
 
@@ -575,17 +641,31 @@ class Ops:
         return "先不管了：每题记为不回答，话题下一轮开始时告诉模型；在那之前可以撤销"
 
     @staticmethod
-    def settled(state, record, payload) -> str:
+    def settled(state, record, payload, *, op_id: str = "") -> str:
         """The answer to a question that no longer waits: the same answer the owner gave it already is done (a second click,
         or the page showing the form until its next push), nothing sent again; any other is refused with who closed the
         question and how, and what to do now (app/web_pairing.py settled_words)."""
         from covey.app import web_pairing
         from covey.core.store import directory_store
         topic = str(record.get("topic_id") or "")
+        if op_id and record.get("status") in ("answered", "submitting") and record.get("answer_event") == PREFIX + op_id:
+            return "这题你已经答过同样的答案，已经交给任务，这次没有重复发送"
         if record.get("status") == "answered" and triage.of(record).get("state") != triage.ANSWERED \
                 and record.get("response_kind") != "feedback" and payload.get("skip") is not True:
             try:
-                given = submitted_answer(record, answer_fields(record, payload.get("answers"), payload.get("note"), owner=True))[0]
+                files = web_files.listed(payload.get("files"))
+                attach_summary = Ops._files_summary(files)
+                given = submitted_answer(
+                    record,
+                    answer_fields(
+                        record,
+                        payload.get("answers"),
+                        payload.get("note"),
+                        owner=True,
+                        attachments=attach_summary,
+                        attach_summary=attach_summary,
+                    ),
+                )[0]
             except (ValueError, KeyError, TypeError):
                 given = None
             if given is not None and given == record.get("answers"):

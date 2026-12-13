@@ -1495,6 +1495,16 @@ export interface SayPayload {
   /** 话题页通过 @ 邀请作为完整子 Agent 工作的模型目录 key 列表 */
   models?: string[];
 }
+/** outbox kind=answer 的 payload（UI-B1：支持随回答或纯附图提交 files，复用现有 uploads 表，零 SQL 迁移） */
+export interface AnswerPayload {
+  token: string;
+  answers?: Record<string, string | string[] | { skip: true }>;
+  note?: string;
+  files?: SayFile[];
+  skip?: boolean;
+  aside?: boolean;
+  restore?: boolean;
+}
 /** outbox kind=stop 的 payload（v31）：带 collab 时只停这次协作排队和在跑的咨询轮，不停接收方别的工作；room 表示专项页负责人对话 */
 export interface StopPayload {
   collab?: string;
