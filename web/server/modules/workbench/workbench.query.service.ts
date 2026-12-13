@@ -60,7 +60,7 @@ import { WAKE_FALLBACK_MS } from './workbench.wake.logic';
 import { collabOf, turnCollabOf } from '@shared/collab';
 import { arr, asRows, missingTable, nodeName, nodeStateName, num, obj, oneLine, str, unescapeHtml } from './workbench.util';
 import {
-  answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectLaneShape, projectMoveShape, projectOpShape, projectPinShape, recoverShape, revisitCancelShape, revisitNowShape, revisitOf, sessionOf, topicArchiveShape, topicPinShape,
+  answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectLaneShape, projectMoveShape, projectOpShape, projectPinShape, recoverShape, revisitCancelShape, revisitNowShape, revisitOf, sessionOf, stuckLookShape, topicArchiveShape, topicPinShape,
 } from './workbench.v4';
 
 interface ProjectRow {
@@ -2029,6 +2029,13 @@ export class WorkbenchQueryService {
       const shape = revisitNowShape(payload, str(req.topic_key), str(req.project_key));
       if ('error' in shape) throw new BadRequestException(shape.error);
       payload.set_at = shape.set_at;
+      return;
+    }
+    if (kind === 'stuck_look') {
+      // B1：只读运行诊断，不杀进程、不改状态；topic_key 可选（省略时查当前全部运行中任务总览）
+      const shape = stuckLookShape(payload, str(req.topic_key), str(req.project_key));
+      if ('error' in shape) throw new BadRequestException(shape.error);
+      if (shape.job_id !== undefined) payload.job_id = shape.job_id;
       return;
     }
     if (kind === 'recover') {

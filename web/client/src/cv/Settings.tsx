@@ -33,6 +33,8 @@ import { setBadgeStyle, setPalette, useUi } from './store';
 import { ago } from './topicText';
 import { ConfirmButton, useTick } from './ui';
 import { CustomSelect, HealthDot, parseOptionHealth } from './CustomSelect';
+import { ProjectMemoryHealthCard } from './ProjectMemoryHealthCard';
+import { RunningDiagCard } from './StuckBanner';
 import './council.css';
 import { sortModels } from './modelSort';
 import { pickKind } from './launch';
@@ -1472,6 +1474,8 @@ const SettingsPage: React.FC = () => {
               ))}
             </ul>
           ) : null}
+          <ProjectMemoryHealthCard health={snap?.data.project_memory_health} showWhenOk />
+          <RunningDiagCard ops={snap?.data.ops} />
           {tab === 'appearance' ? (
             <Appearance />
           ) : snap ? (

@@ -15,6 +15,8 @@ import { Pill } from './ui';
 import { engineText, harnessName, isRunning, isWaiting, toneOf, toneWord, type ToneKey } from './lib';
 import { liveSubagents, onlySubagents } from './subagentWords';
 import { MobileStatus, ProgressRail, TopicOverview } from './TopicOverview';
+import { TopicStuckBanner } from './StuckBanner';
+import { isTopicStuck } from './stuckLook';
 import { RevisitBanner } from './V34Bits';
 import { TopicBadge } from './RoleAvatar';
 import { lastAgent, listTone, stopPressing } from './topicText';
@@ -272,11 +274,17 @@ const TopicPage: React.FC = () => {
               onExpand={() => setOvState('open')}
               onCollapse={() => setOvState('closed')}
             />
+            <TopicStuckBanner key={`stuck:${key}`} topic={t} />
             {t?.revisit ? <RevisitBanner key={`rev:${key}:${t.revisit.set_at ?? ''}`} t={t} /> : null}
           </div>
         ) : (
           <>
             <MobileStatus key={`mstat:${key}`} topicKey={key} />
+            {isTopicStuck(t) ? (
+              <div className="a-ovwrap a-mrev">
+                <TopicStuckBanner key={`mstuck:${key}`} topic={t} />
+              </div>
+            ) : null}
             {t?.revisit ? (
               <div className="a-ovwrap a-mrev">
                 <RevisitBanner key={`rev:${key}:${t.revisit.set_at ?? ''}`} t={t} />

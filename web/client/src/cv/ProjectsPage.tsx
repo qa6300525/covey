@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { ChevronRight, Sparkles } from 'lucide-react';
 import type { SnapshotProject, SnapshotTopic } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { useSnapshot, useTidy } from '@client/src/hooks/use-workbench';
+import { useSettings, useSnapshot, useTidy } from '@client/src/hooks/use-workbench';
 import { Head } from './Head';
 import { Dot, Pill, useTick } from './ui';
 import { STATES, TONE_KEYS } from './look.gen';
@@ -16,6 +16,7 @@ import { topicDragProps, useJoinDrop } from './ProjectJoin';
 import { TopicBadge } from './RoleAvatar';
 import { canDo } from './v34';
 import { useOps } from './V34Bits';
+import { ProjectMemoryHealthCard } from './ProjectMemoryHealthCard';
 import './projects.css';
 
 /** 专项一览（/projects）：手机底部「专项」标签打开的就是这一页（以前是侧栏抽屉，只有屏幕六成宽、和最近话题混在一起）。
@@ -151,6 +152,7 @@ const OldProjectRow: React.FC<{
 
 const ProjectsPage: React.FC = () => {
   const { data: snap } = useSnapshot();
+  const memoryHealth = useSettings().data?.data.project_memory_health;
   const tidyOn: boolean = !!useTidy().data;
   const desktop: boolean = useIsDesktop();
   const ops = useOps();
@@ -206,6 +208,7 @@ const ProjectsPage: React.FC = () => {
       <Head title="专项" sub={sub || undefined} />
       <div className="scroll pl-page" style={{ '--tw': topics.reduce((most: number, t: SnapshotTopic) => Math.max(most, t.number ? String(t.number).length + 1 : 0), 4) } as React.CSSProperties}>
         <div className="pl-col">
+          <ProjectMemoryHealthCard health={memoryHealth} showWhenOk={false} className="pmh-in-projects" />
           {!views.length ? (
             <p className="pl-empty">{tidyOn ? '还没有专项。对管家说一件要做很久的事，它会开成专项；或在看板上点「整理」，Covey 会看看哪些话题该归到一起。' : '还没有专项。对管家说一件要做很久的事，它会开成专项。'}</p>
           ) : null}

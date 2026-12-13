@@ -1209,6 +1209,8 @@ test('T244 复核回归 4：直达新节点会话在快照缺行时兜底使用 
     './lib': { engineText: () => '', harnessName: () => 'Codex', isRunning: () => false, isWaiting: () => false, toneOf: () => 'done', toneWord: () => '做完' },
     './subagentWords': { liveSubagents: () => 0, onlySubagents: () => false },
     './TopicOverview': { MobileStatus: 'MobileStatus', ProgressRail: 'ProgressRail', TopicOverview: 'TopicOverview' },
+    './StuckBanner': { TopicStuckBanner: 'TopicStuckBanner' },
+    './stuckLook': { isTopicStuck: () => false },
     './V34Bits': { RevisitBanner: 'RevisitBanner' },
     './RoleAvatar': { TopicBadge: 'TopicBadge' },
     './topicText': { lastAgent: () => undefined, listTone: () => 'done', stopPressing: () => false },

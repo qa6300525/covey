@@ -18,6 +18,7 @@ import { byNumberDesc, byRecent, fmtTok, hhmm, pref, setPref, staleWords, toneOf
 import { BRAND, STATES } from './look.gen';
 import { TidyPanel } from './Tidy';
 import { etaText, FALLBACK_FAILURE, listTone, progressNote, splitTitle } from './topicText';
+import { formatFailureSummary } from './failureMeta';
 import { UsageBars } from './UsageBars';
 import { cachePct, costText, shownDays, spanOf, weekWord } from './usageData';
 import { askNumbers, asks, askSum, byProjectStart, haltWords, isHalted, isPinnedProject, withProjectPinIntents, type Asks } from './projectData';
@@ -27,6 +28,7 @@ import { canDo } from './v34';
 import { RoleAvatar, TopicBadge } from './RoleAvatar';
 import { LONG_WAIT_MS, useOutboxOp } from './sendOp';
 import { LaterPanel, ProjectOps } from './V34Bits';
+import { BoardStuckLook } from './StuckBanner';
 import { OP_WAIT_MS, opWords } from './opWords';
 import { liveSubagents, liveSubagentsText, onlySubagents } from './subagentWords';
 import { useJoinDrop } from './ProjectJoin';
@@ -59,6 +61,7 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
   const butler: boolean = t.kind === 'butler';
   const quick: boolean = tone === 'waiting' && !!q && quickAnswerable(q) && (item?.options.length ?? 0) <= 3;
   const f = t.latest_failure;
+  const fSummary = f ? formatFailureSummary(f) : null;
   const since: string = waitText(Math.max(60, now - t.updated_at));
   let line: React.ReactNode;
   let meta: string;
@@ -66,7 +69,11 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
     line = <>要你定：{item ? item.question : oneLineText(t.latest, 120) || '在等你的回复'}</>;
     meta = `等了 ${since}`;
   } else if (tone === 'stopped') {
-    line = <>原因：{f ? splitTitle(f.title)[0] : '上一轮没做完'}</>;
+    line = fSummary
+      ? fSummary.isAgyRelogin && fSummary.rest
+        ? <>{fSummary.head}；{fSummary.rest}</>
+        : <>原因：{fSummary.head}</>
+      : <>原因：上一轮没做完</>;
     meta = `${hhmm(t.updated_at)} 停住`;
   } else {
     // 可能卡住：多久没动静从最后动静算（阈值是 Covey 的设置，不写死）
@@ -99,6 +106,11 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
       </div>
       <Link to={where} className="nb-actt" title={t.kind === 'topic' && t.number ? `${tno(t)} ${t.title}` : undefined}><Who t={t} p={p} /></Link>
       <p className="nb-clamp2">{line}</p>
+      {tone === 'stopped' && fSummary?.errorId ? (
+        <div className="nb-errid" data-testid="board-failure-error-id">
+          报错号 <code>{fSummary.errorId}</code>
+        </div>
+      ) : null}
       {quick && q && item && !waitDone ? (
         <div className="nb-opts">
           {item.options.map((o) => (
@@ -126,6 +138,13 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
           // 换个模型：进话题页，输入框下沿的换配置面板直接展开（?switch=1）
           onSwitch={() => { void nav(`${topicPath(t)}?switch=1`); }}
           extra={<button type="button" className="btn sm" onClick={open}>打开话题</button>}
+        />
+      ) : tone === 'stuck' ? (
+        <BoardStuckLook
+          topicKey={t.key}
+          ops={settingsData?.ops}
+          onOpen={open}
+          projLabel={p && t.kind === 'topic' ? p.title : isPeerTopic(t.key) ? (t.workspace ?? '') : ''}
         />
       ) : (
         <div className="nb-btns">

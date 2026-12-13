@@ -14,6 +14,7 @@ import { Sheet } from './Sheet';
 import {
   FALLBACK_FAILURE, ago, askBand, etaText, firstParagraph, firstSentence, groupRounds, isHelperTurn, lastAgent, lastDoneAgent, listTone, progressNote, splitTitle, stopPressing, type Round,
 } from './topicText';
+import { formatFailureSummary } from './failureMeta';
 
 /** 一个话题此刻的进度：v4 的 progress 优先，没有就从 v3 的 plan / steps 和轮次里凑 */
 export interface ProgressView {
@@ -255,15 +256,17 @@ export const TopicOverview: React.FC<{
   let label: React.ReactNode;
   let head: string;
   let rest: string = '';
+  let failureErrorId: string = '';
   if (question) {
     const band = askBand(question);
     label = <>{band.label}</>;
     head = band.head;
   } else if (v.failed && v.last) {
-    const [h, r] = splitTitle((v.last.failure ?? FALLBACK_FAILURE).title);
+    const summary = formatFailureSummary(v.last.failure ?? FALLBACK_FAILURE);
     label = <>{pressing ? '停住了' : '已停止'} · 第 {lastRound?.n ?? t.round} 轮</>;
-    head = h;
-    rest = r;
+    head = summary.head;
+    rest = summary.rest;
+    failureErrorId = summary.errorId;
   } else if (concl && doneT) {
     label = (
       <>最新结论{doneRound ? <> · <a className="a-lnk" role="link" onClick={() => { onAnswer?.(); void nav(`?seq=${doneT.seq}`, { replace: true }); }}>第 {doneRound.n} 轮 ›</a></> : null}</>
@@ -289,6 +292,11 @@ export const TopicOverview: React.FC<{
         </div>
         <h2 className="ov2-head">{head}</h2>
         {rest ? <p className="ov2-rest">{rest}</p> : null}
+        {failureErrorId ? (
+          <p className="ov2-errid" data-testid="overview-failure-error-id">
+            报错号 <code>{failureErrorId}</code>
+          </p>
+        ) : null}
         {question ? (
           <div className="ov2-act">
             <button type="button" className="btn pri sm" onClick={goAnswer}>去回答</button>

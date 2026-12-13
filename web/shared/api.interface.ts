@@ -13,7 +13,7 @@ export const TOPIC_STATES = ['等你', '在做', '做完', '已停止', '失败'
 export type TopicState = (typeof TOPIC_STATES)[number];
 
 /** memory_fix（v31）：三层记忆的纠正（改条件、只限当次、确认长期），见 MemoryFixPayload；topic_pin（v59）：置顶或取消置顶普通话题 */
-export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'revisit_now', 'file_preview', 'file_open', 'semantic_search', 'edit_resend', 'end', 'council', 'council_say', 'council_decide', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'quota_config', 'project_join', 'project_move', 'project_pin', 'project_lane', 'topic_pin', 'topic_archive'] as const;
+export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'revisit_now', 'file_preview', 'file_open', 'semantic_search', 'edit_resend', 'end', 'council', 'council_say', 'council_decide', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'quota_config', 'project_join', 'project_move', 'project_pin', 'project_lane', 'topic_pin', 'topic_archive', 'stuck_look'] as const;
 export type OutboxKind = (typeof OUTBOX_KINDS)[number];
 export const isOutboxKind = (v: string): v is OutboxKind =>
   (OUTBOX_KINDS as readonly string[]).includes(v);
@@ -1562,6 +1562,41 @@ export interface SettingsWorkerHealth {
   last_started_at?: number | null;
 }
 
+export interface SettingsProjectMemoryWaterlineItem {
+  project_id: string;
+  name: string;
+  state: string;
+  active_entries: number;
+  limit: number;
+  bytes: number;
+  updated_at: number;
+  idle_days: number;
+}
+
+export interface SettingsProjectMemoryArchiveItem {
+  project_id: string;
+  name: string;
+  state: string;
+  reason: 'done' | 'long_paused' | string;
+  active_entries: number;
+  bytes: number;
+  updated_at: number;
+  idle_days: number;
+}
+
+export interface SettingsProjectMemoryHealth {
+  thresholds?: {
+    active_entries?: number;
+    paused_days?: number;
+  };
+  scanned: number;
+  over_waterline_count: number;
+  needs_archive_count: number;
+  flagged_count: number;
+  over_waterline: SettingsProjectMemoryWaterlineItem[];
+  needs_archive: SettingsProjectMemoryArchiveItem[];
+}
+
 export interface SettingsData {
   launch?: LaunchData;
   /** v34：要你处理的权威计数 */
@@ -1572,6 +1607,8 @@ export interface SettingsData {
   ops?: string[];
   /** 后台 worker 连续出错退避中的只读诊断态（仅存在异常时携带） */
   worker_health?: SettingsWorkerHealth[];
+  /** B5：专项记忆水位只读诊断（仅扫描到至少 1 个非取消专项时携带） */
+  project_memory_health?: SettingsProjectMemoryHealth;
   config?: SettingsConfigPage | SettingsError;
   workspace?: SettingsWorkspacePage | SettingsError;
   redaction?: SettingsRedactionPage | SettingsError;
@@ -1703,3 +1740,59 @@ export interface MemoryUndoPayload {
   job_id: string;
   entry_id: string;
 }
+
+/** B1：只读运行诊断（app/stuck_check.py diagnostic_view / running_diagnostics，经 outbox kind=stuck_look 回执 JSON 透传） */
+export interface StuckLookProcess {
+  name: string;
+  state: string;
+  depth: number;
+  busy: boolean;
+}
+export interface StuckLookStep {
+  at: number;
+  did: string;
+}
+export interface StuckLookTopicResult {
+  mode: 'topic';
+  topic_key?: string;
+  job_id: number | string | null;
+  status: string;
+  ended?: boolean;
+  verdict: string;
+  lines: string[];
+  progress?: TopicProgress;
+  quiet_seconds?: number | null;
+  runner?: boolean;
+  detached?: boolean;
+  processes?: StuckLookProcess[];
+  process_count?: number;
+  log_quiet?: number | null;
+  steps?: StuckLookStep[];
+  checked_at: number;
+}
+export interface StuckLookOverviewItem {
+  job_id: number | string | null;
+  key: string;
+  topic_id: string;
+  status: string;
+  phase: string;
+  elapsed_seconds: number;
+  quiet_seconds: number | null;
+  last_activity_at?: number | null;
+  last_activity: string;
+  maybe_stuck: boolean;
+  command?: TopicCommand | null;
+  over_24h: boolean;
+  runner_alive: boolean | null;
+}
+export interface StuckLookOverviewResult {
+  mode: 'overview';
+  running_count: number;
+  maybe_stuck_count: number;
+  command_silent_count: number;
+  over_24h_count: number;
+  stuck_after_seconds: number;
+  checked_at: number;
+  items: StuckLookOverviewItem[];
+}
+export type StuckLookResult = StuckLookTopicResult | StuckLookOverviewResult;

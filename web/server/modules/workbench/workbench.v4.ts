@@ -427,6 +427,26 @@ export function topicArchiveShape(
   return { ok: true };
 }
 
+/** B1：只读运行诊断 stuck_look；topic_key 可选（缺省为全局运行中总览），不带 project_key，payload 仅允许可选 job_id */
+export function stuckLookShape(
+  payload: Record<string, unknown>,
+  topicKey: string,
+  projectKey: string,
+): { job_id?: string } | { error: string } {
+  if (projectKey) return { error: 'stuck_look 不带 project_key' };
+  const extra = Object.keys(payload).filter((k: string) => k !== 'job_id' && k !== '_node');
+  if (extra.length) return { error: `stuck_look 不认识 ${extra[0]}` };
+  if (payload.job_id !== undefined && payload.job_id !== null && payload.job_id !== '') {
+    if (!topicKey) return { error: 'stuck_look 指定 job_id 时要带 topic_key' };
+    const raw: string = typeof payload.job_id === 'number' && Number.isInteger(payload.job_id) && payload.job_id > 0
+      ? String(payload.job_id)
+      : typeof payload.job_id === 'string' ? payload.job_id.trim() : '';
+    if (!/^[1-9][0-9]{0,11}$/u.test(raw)) return { error: 'stuck_look 的 job_id 不合法' };
+    return { job_id: raw };
+  }
+  return {};
+}
+
 /** v34：Covey 算好的要你处理 {waiting, stopped, stuck}（settings 类条目 asks）：三个都是非负整数才认 */
 export function asksOf(v: unknown): SettingsAsks | undefined {
   if (!isObj(v)) return undefined;

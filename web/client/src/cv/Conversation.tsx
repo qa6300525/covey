@@ -634,7 +634,7 @@ export const Conversation: React.FC<{
   }, 0);
   const seenOpLines = new Set<string>();
   const recentOps: OutboxView[] = outbox
-    .filter((o: OutboxView) => o.kind !== 'say' && o.kind !== 'seen')
+    .filter((o: OutboxView) => o.kind !== 'say' && o.kind !== 'seen' && o.kind !== 'stuck_look')
     .filter((o: OutboxView) => !dismissedOps.includes(o.op_id))
     .filter((o: OutboxView) => {
       const age: number = ageMs(o.created_at) ?? 0;

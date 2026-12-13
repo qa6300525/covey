@@ -116,11 +116,13 @@ export function progressNote(p: TopicProgress | undefined, now: number): { text:
   // 已请求停止、还没停下（v58，T1130）：别的都不说了，只说在停
   if (p.stopping) return { text: STOPPING_WORD, stuck: false };
   const since = (at: number | null | undefined, secs: number): number => (at ? Math.max(secs, now - at) : secs);
-  if (p.command) return { text: `在等一条命令跑完 · 已 ${waitText(since(p.command.since, p.command.seconds))}`, stuck: false };
+  // B1（1b95e8f5）：运行中命令静默超阈值后 maybe_stuck 为真、同时保留 command 防自动杀进程；橙色提示须优先于 command 显示
   if (p.maybe_stuck) {
     const quiet: string = p.last_activity_at ? `${waitText(now - p.last_activity_at)}没有动静，` : '';
-    return { text: `${quiet}可能卡住了`, stuck: true };
+    const prefix: string = p.command ? '在等命令返回，' : '';
+    return { text: `${prefix}${quiet}可能卡住了`, stuck: true };
   }
+  if (p.command) return { text: `在等一条命令跑完 · 已 ${waitText(since(p.command.since, p.command.seconds))}`, stuck: false };
   if (p.slow_step) {
     const s = p.slow_step;
     const usual: string = s.usual ? `，此前平均每步约 ${waitText(s.usual)}` : '';
