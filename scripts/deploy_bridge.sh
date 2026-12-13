@@ -6,7 +6,7 @@
 #   deploy_bridge.sh --workdir DIR --profile NAME [--app-id ID] [--state-dir DIR] [--harness-config FILE]
 #                    [--check-only] [--repo CHECKOUT] [--commit REV] [--run-dir DIR] [--allow-command-change]
 #                    [--ext-repo CHECKOUT [--ext-commit REV]]... [--allow-core-mismatch] [--allow-rollback]
-#                    [--allow-extension-checks] [-- BRIDGE_OPTION ...]
+#                    [--allow-extension-checks] [--restart-gate DIR] [-- BRIDGE_OPTION ...]
 #
 # Names as in docs/operations.md: COVEY_DATA_HOME (required), APP_ID and STATE_DIR when --app-id and
 # --state-dir are absent (STATE_DIR defaults to $COVEY_DATA_HOME/harness-$APP_ID), the service root from
@@ -31,6 +31,10 @@
 # the checkout does not have (fetch it); --allow-rollback lets it go back on purpose. A live service not run from a
 # release under releases/ is not compared ("pre.live_release" is null).
 # --check-only stops there. Then: git archive REV into releases/<sha>, write its .pyc files (below), bootstrap from it.
+# --restart-gate DIR lets another step run beside the deploy and hold the restart until it is safe (an installer updating
+# the web page, whose database migrations come before the new Bridge): once the pre-checks passed and the release is
+# complete, the script writes DIR/ready ({"release_id", "release"}), and right before bootstrap restarts the service it
+# waits for DIR/restart, up to GATE_SECONDS; "restart_gate" says how long it waited and whether it gave up waiting.
 # Precompiling: the service runs every Python process with -B, so a release without __pycache__ is compiled from source
 # again at each process start. Before bootstrap, scripts/precompile_release.py runs under the python3 bootstrap
 # registers (the one the pre-check compared with the manifest), also for a release that already exists. A compile
@@ -78,6 +82,7 @@ ap.add_argument("--ext-commit", action="append", default=[])
 ap.add_argument("--allow-core-mismatch", action="store_true")
 ap.add_argument("--allow-rollback", action="store_true")
 ap.add_argument("--allow-extension-checks", action="store_true")
+ap.add_argument("--restart-gate")
 ap.add_argument("--app-id", default=os.environ.get("APP_ID"))
 ap.add_argument("--state-dir", default=os.environ.get("STATE_DIR"))
 ap.add_argument("--workdir")
@@ -452,6 +457,13 @@ if not (release / "bin" / "covey_bridge.py").exists():
         what = "git archive"
     if pack.returncode:
         finish(error=f"{what} failed: {pack.stderr[-500:]}")
+GATE_SECONDS = 300
+gate = Path(args.restart_gate) if args.restart_gate else None
+if gate is not None:
+    # Pre-checks passed and the release is complete: the step waiting on the gate may start (written whole, then renamed).
+    gate.mkdir(parents=True, exist_ok=True)
+    (gate / ".ready").write_text(json.dumps({"release_id": release_id, "release": str(release)}))
+    os.replace(gate / ".ready", gate / "ready")
 # The service never writes bytecode itself (-B, PYTHONDONTWRITEBYTECODE=1), so compile once here, with the interpreter
 # bootstrap registers; a failure is a warning only.
 try:
@@ -463,6 +475,11 @@ try:
         result["precompile"] = {"ok": False, "exit": comp.returncode, "failed": [(comp.stderr or comp.stdout)[-200:]]}
 except (OSError, subprocess.TimeoutExpired) as exc:
     result["precompile"] = {"ok": False, "failed": [str(exc)]}
+if gate is not None:
+    held = time.monotonic()
+    while not (gate / "restart").exists() and time.monotonic() - held < GATE_SECONDS:
+        time.sleep(1)
+    result["restart_gate"] = {"waited": round(time.monotonic() - held, 1), "timed_out": not (gate / "restart").exists()}
 boot = sh(["./scripts/bootstrap_harness_bridge.sh", *BOOTSTRAP], cwd=release, timeout=300, log="bootstrap.log")
 result["bootstrap_exit"] = boot.returncode
 if boot.returncode:

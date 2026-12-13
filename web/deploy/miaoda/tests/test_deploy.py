@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import io
 import json
 import os
@@ -14,7 +15,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
@@ -148,6 +151,74 @@ class DeployTest(unittest.TestCase):
         self.assertIn("审批", text)
         state = json.loads((self.out / "miaoda-deploy.json").read_text())
         self.assertEqual(state["release"]["status"], "pending_approval")
+
+    def test_waiting_for_approval_keeps_the_address_the_page_is_still_at(self):
+        code, text = self.run_deploy("--yes")
+        self.assertEqual(code, 0, text)
+        url = json.loads((self.out / "miaoda-deploy.json").read_text())["release"]["online_url"]
+        self.assertTrue(url.startswith("https://"), url)
+        state = json.loads((self.out / "miaoda-deploy.json").read_text())
+        state["release"]["commit"] = "an older push"  # The next push goes up for approval.
+        (self.out / "miaoda-deploy.json").write_text(json.dumps(state))
+        os.environ["FAKE_RELEASE"] = "pending"
+        code, text = self.run_deploy("--yes")
+        self.assertEqual(code, 3, text)
+        release = json.loads((self.out / "miaoda-deploy.json").read_text())["release"]
+        self.assertEqual((release["status"], release.get("online_url")), ("pending_approval", url))
+        os.environ["FAKE_RELEASE"] = "no_url"  # Approved; this time +release-get gives no address: the app's stays.
+        code, text = self.run_deploy("--yes")
+        self.assertEqual(code, 0, text)
+        release = json.loads((self.out / "miaoda-deploy.json").read_text())["release"]
+        self.assertEqual((release["status"], release["online_url"]), ("finished", url))
+
+    def test_the_release_is_polled_every_three_seconds_and_a_rate_limit_backs_off(self):
+        os.environ["FAKE_RELEASE"] = "throttled"
+        slept = []
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf), mock.patch.object(deploy.time, "sleep", slept.append):
+            code = deploy.main(["--out-dir", str(self.out), "--owner-open-id", OWNER, "--yes"])
+        self.assertEqual(code, 0, buf.getvalue())
+        self.assertEqual(slept[0], 3)  # The poll's own wait.
+        self.assertIn("被限流", buf.getvalue())
+        self.assertEqual(json.loads((self.out / "miaoda-deploy.json").read_text())["release"]["status"], "finished")
+
+    def test_the_bridge_is_told_once_the_migrations_are_done_and_not_before(self):
+        signal = self.tmp / "restart"
+        os.environ["FAKE_MULTIENV"] = "1"
+        os.environ["FAKE_FAIL"] = "db_migrate"
+        code, text = self.run_deploy("--yes", "--after-migrations", str(signal))
+        self.assertEqual(code, 1, text)  # The migration did not go through: the Bridge is not told.
+        self.assertFalse(signal.exists())
+        os.environ["FAKE_FAIL"] = "release_create"
+        code, text = self.run_deploy("--yes", "--reapply-schema", "--after-migrations", str(signal))
+        self.assertEqual(code, 1, text)  # Stopped at the release, after the migrations: told by then.
+        self.assertEqual(self.fake()["migrated"], 25)
+        self.assertTrue(signal.exists())
+
+    def test_two_deploys_of_one_out_dir_take_turns_and_never_share_a_temp_file(self):
+        self.out.mkdir(parents=True)
+        holder = open(self.out / "miaoda-deploy.lock", "a+")
+        self.addCleanup(holder.close)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        holder.write("pid 1 开始于 早些时候\n")
+        holder.flush()
+        signal = self.tmp / "restart"
+        code, text = self.run_deploy("--yes", "--release-wait", "1", "--after-migrations", str(signal))
+        self.assertEqual(code, 1, text)
+        self.assertIn("另一个部署正在用", text)
+        self.assertEqual(self.writes(), [])
+        self.assertTrue(signal.exists())  # The installer's Bridge does not wait for the other deploy.
+        holder.close()
+        ctx = deploy.Ctx(args=deploy.argparse.Namespace(dry_run=False), out_dir=self.out, state_path=self.out / "miaoda-deploy.json")
+
+        def write(n):
+            for i in range(20):
+                ctx.state = {"writer": n, "i": i}
+                ctx.save()
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            list(pool.map(write, range(6)))
+        self.assertIn("writer", json.loads(ctx.state_path.read_text()))
+        self.assertEqual(sorted(p.name for p in self.out.iterdir() if p.name.endswith(".tmp")), [])
 
     def test_multi_env_publishes_schema_to_online(self):
         os.environ["FAKE_MULTIENV"] = "1"

@@ -22,6 +22,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import json
 import os
 import re
@@ -46,6 +47,11 @@ FORCED = ("client/src/cv/avatars", ".env")
 # 这几个目录是网页自己的代码，应用仓库里多出来的文件（模板残留）删掉；其余目录只覆盖不删，平台的文件留着
 MIRROR_DIRS = ("client", "server", "shared")
 RELEASE_WAIT_SECONDS = 900
+POLL_SECONDS = 3  # 查发布进度的间隔（--poll-seconds 的默认）
+# 查得太勤时 lark-cli 报的话（含飞书开放平台的频控码 99991400）：退避着再查，不算发布失败
+RATE_LIMITED = ("too many request", "rate limit", "frequency limit", "99991400")
+BACKOFF_MAX = 30
+RUN_LOCK = "miaoda-deploy.lock"  # 进度文件旁边：同一个 --out-dir 一次只跑一个（见 run_lock）
 OWNER_UID_RE = re.compile(r"^\d{6,32}$")
 
 
@@ -66,12 +72,18 @@ class Ctx:
     log: list = field(default_factory=list)
 
     def save(self) -> None:
+        """整份原子写进度文件；临时文件名每次都不一样，两个进程同时写也不会互相挪走对方的临时文件。"""
         if self.args.dry_run:
             return
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        tmp = self.state_path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self.state, ensure_ascii=False, indent=1))
-        os.replace(tmp, self.state_path)
+        fd, tmp = tempfile.mkstemp(dir=self.out_dir, prefix=".miaoda-deploy-", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                out.write(json.dumps(self.state, ensure_ascii=False, indent=1))
+            os.replace(tmp, self.state_path)
+        except BaseException:
+            Path(tmp).unlink(missing_ok=True)
+            raise
 
 
 def say(msg: str) -> None:
@@ -445,6 +457,20 @@ def write_secret(path: Path, secret: str) -> None:
     os.replace(tmp, path)
 
 
+def polled(ctx: Ctx, deadline: float, *argv: str) -> dict:
+    """轮询用的只读 cli()：lark-cli 说查得太勤（RATE_LIMITED）时退避（间隔翻倍，最多 BACKOFF_MAX 秒）再查，到 deadline 为止。"""
+    pause = max(ctx.args.poll_seconds, 1.0)
+    while True:
+        try:
+            return cli(ctx, *argv)
+        except StepFailed as exc:
+            if not any(word in str(exc).lower() for word in RATE_LIMITED) or time.time() + pause > deadline:
+                raise
+            say(f"   查得太勤被限流，{pause:.0f} 秒后再查")
+            time.sleep(pause)
+            pause = min(pause * 2, BACKOFF_MAX)
+
+
 def step_release(ctx: Ctx) -> None:
     app = ctx.state["app_id"]
     done = ctx.state.get("release") or {}
@@ -457,26 +483,28 @@ def step_release(ctx: Ctx) -> None:
         return
     rel = data(env)
     release_id = str(rel.get("release_id") or "")
-    status, info = str(rel.get("status") or ""), rel
+    status, info = str(rel.get("status") or "").lower(), rel
     deadline = time.time() + ctx.args.release_wait
     while status not in ("finished", "failed") and release_id:
         node = (info.get("current_node_info") or {}) if isinstance(info, dict) else {}
         if node.get("current_status") == "PENDING":
             url = ((node.get("result") or {}).get("approval_url") or "")
-            ctx.state["release"] = {"release_id": release_id, "status": "pending_approval", "commit": ctx.state.get("commit")}
+            # 上一版的线上地址留着：等审批期间网页照旧开在那里，交付进度和标签也还用它
+            ctx.state["release"] = {"release_id": release_id, "status": "pending_approval", "commit": ctx.state.get("commit"),
+                                    **({"online_url": done["online_url"]} if done.get("online_url") else {})}
             ctx.save()
             raise StepFailed("7. 发布在等审批负责人处理（这个企业的妙搭发布要审批）。" + (f"审批入口：{url}（点之前核对域名）。" if url.startswith("https://") else "")
                              + "审批通过后重跑本脚本，会接着往下做。", 3)
         if time.time() > deadline:
             raise StepFailed(f"7. 发布 {release_id} 超过 {ctx.args.release_wait} 秒还没完成；稍后重跑本脚本会接着查。")
         time.sleep(ctx.args.poll_seconds)
-        got = data(cli(ctx, "apps", "+release-get", "--app-id", app, "--release-id", release_id))
+        got = data(polled(ctx, deadline, "apps", "+release-get", "--app-id", app, "--release-id", release_id))
         info = got.get("release") if isinstance(got.get("release"), dict) else got
-        status = str(info.get("status") or "")
+        status = str(info.get("status") or "").lower()
     if status != "finished":
         logs = info.get("error_logs") if isinstance(info, dict) else None
         raise StepFailed(f"7. 发布失败（{release_id}）：" + (json.dumps(logs, ensure_ascii=False)[:600] if logs else "服务端没给原因，去妙搭后台看发布记录。"))
-    online_url = str(info.get("online_url") or "")
+    online_url = str(info.get("online_url") or "") or str(done.get("online_url") or "")  # 这次没回地址：应用的地址不变
     ctx.state["release"] = {"release_id": release_id, "status": "finished", "online_url": online_url, "commit": ctx.state.get("commit")}
     ctx.save()
     say(f"7. 发布：完成（{online_url or '地址见妙搭后台'}）")
@@ -534,7 +562,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--key-file", help="开放接口密钥写到哪（默认 <out-dir>/web-openapi.key）")
     ap.add_argument("--web-config", help="Covey 的网页配置写到哪（默认 <out-dir>/web.json）")
     ap.add_argument("--release-wait", type=int, default=RELEASE_WAIT_SECONDS, help="发布最多等多少秒")
-    ap.add_argument("--poll-seconds", type=float, default=10, help="查发布进度的间隔")
+    ap.add_argument("--poll-seconds", type=float, default=POLL_SECONDS, help="查发布进度的间隔（秒）")
+    ap.add_argument("--after-migrations", default="", help="数据库建表和迁移做完（或不用做）时建这个文件：安装器让 Bridge 等它再重启")
     ap.add_argument("--dry-run", action="store_true", help="只列出要做的事和命令，不调用任何会写入的接口")
     ap.add_argument("--yes", action="store_true", help="确认真做（会建应用、改库、建密钥、发布）")
     a = ap.parse_args(argv)
@@ -546,8 +575,52 @@ def main(argv: list[str] | None = None) -> int:
         say("要 --out-dir 或 --covey-state（放 web.json、密钥和进度文件）。")
         return 2
     ctx = Ctx(args=a, out_dir=out_dir, state_path=out_dir / "miaoda-deploy.json")
+    held = None if a.dry_run else run_lock(ctx)  # --dry-run 不写任何东西，不等
+    if held is None and not a.dry_run:
+        return 1
+    try:
+        return run(ctx)
+    finally:
+        if held is not None:
+            held.close()
+
+
+def run_lock(ctx: Ctx):
+    """同一个 --out-dir 一次只跑一个部署（<out-dir>/RUN_LOCK，flock）：两个部署（自动上线的、话题里手动发的）共用进度文件和
+    应用仓库的工作区，同时跑会互相盖掉进度、在同一个工作区里提交。后来的那个等前一个做完再读进度接着做，最多等 --release-wait
+    秒。返回拿着锁的文件（关掉就放开），等不到是 None。"""
+    ctx.out_dir.mkdir(parents=True, exist_ok=True)
+    handle = open(ctx.out_dir / RUN_LOCK, "a+")
+    deadline, said = time.time() + ctx.args.release_wait, False
+    while True:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.time() > deadline:
+                handle.close()
+                say(f"另一个部署占着 {ctx.out_dir / RUN_LOCK} 超过 {ctx.args.release_wait} 秒：它做完后再重跑本脚本。")
+                return None
+            if not said:
+                handle.seek(0)
+                say(f"另一个部署正在用 {ctx.out_dir}（{handle.read().strip() or '不知道是谁'}）：等它做完")
+                said = True
+                if ctx.args.after_migrations:  # The installer's Bridge restart need not wait for that other deploy.
+                    say("   这次的数据库迁移要等它做完：先告诉安装器不用等")
+                    Path(ctx.args.after_migrations).parent.mkdir(parents=True, exist_ok=True)
+                    Path(ctx.args.after_migrations).touch()
+            time.sleep(max(ctx.args.poll_seconds, 1.0))
+    handle.seek(0)
+    handle.truncate()
+    handle.write(f"pid {os.getpid()} 开始于 {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+    handle.flush()
+    return handle
+
+
+def run(ctx: Ctx) -> int:
+    a = ctx.args
     if ctx.state_path.is_file():
-        ctx.state = json.loads(ctx.state_path.read_text())
+        ctx.state = json.loads(ctx.state_path.read_text(encoding="utf-8"))
     say(("【只看不做】" if a.dry_run else "") + f"部署 web/ 到妙搭（进度记在 {ctx.state_path}）")
     try:
         step_preflight(ctx)
@@ -556,6 +629,9 @@ def main(argv: list[str] | None = None) -> int:
         step_code(ctx)
         uid = owner_uid(ctx)
         step_schema(ctx, uid)
+        if a.after_migrations and not a.dry_run:
+            Path(a.after_migrations).parent.mkdir(parents=True, exist_ok=True)
+            Path(a.after_migrations).touch()
         step_env(ctx, uid)
         step_key(ctx)
         step_release(ctx)

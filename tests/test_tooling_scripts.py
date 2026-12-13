@@ -628,6 +628,58 @@ class DeployPrecompileTests(DeployFixture):
         self.assertEqual(out["bootstrap_exit"], 1)
 
 
+class DeployRestartGateTests(DeployFixture):
+    """--restart-gate DIR: once the pre-checks passed and the release is complete, DIR/ready says which release; the
+    restart (bootstrap) waits for DIR/restart, so a step beside the deploy (the web page's database migrations) comes
+    first. The stub bootstrap records whether DIR/restart was there when it started, then fails (nothing registered)."""
+
+    def test_the_release_is_said_ready_and_the_restart_waits_for_the_gate(self):
+        head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True).stdout.strip()
+        spare = exec_tempdir()  # The stub bootstrap is executed; the test temp dir may be noexec.
+        self.addCleanup(spare.cleanup)
+        release = fake_release(Path(spare.name) / "release")
+        (self.data / "releases").mkdir(parents=True)
+        (self.data / "releases" / head).symlink_to(release)
+        gate, seen = self.root / "gate", self.root / "seen"
+        stub = release / "scripts" / "bootstrap_harness_bridge.sh"
+        stub.parent.mkdir(parents=True, exist_ok=True)
+        stub.write_text(f"#!/bin/bash\nif [ -e '{gate}/restart' ]; then echo after > '{seen}'; else echo before > '{seen}'; fi\n"
+                        "exit 1\n")
+        stub.chmod(0o755)
+        said = {}
+        stop = threading.Event()
+
+        def beside():  # What waits on the gate: starts once the release is ready, done a moment later.
+            deadline = time.monotonic() + 120
+            while not stop.is_set() and not (gate / "ready").exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if stop.is_set() or not (gate / "ready").exists():
+                return
+            said["ready"] = json.loads((gate / "ready").read_text())
+            time.sleep(1.5)
+            (gate / "restart").touch()
+        waiter = threading.Thread(target=beside, daemon=True)
+        waiter.start()
+        try:
+            code, out = self.deploy("--workdir", str(self.workdir), "--profile", "bot", "--restart-gate", str(gate),
+                                    "--", "--sandbox", "danger-full-access")
+        finally:
+            stop.set()
+            waiter.join(timeout=120)
+        self.assertEqual((code, out["error"]), (1, "bootstrap failed, see bootstrap.log"), out)
+        self.assertEqual(said["ready"], {"release_id": head, "release": str(self.data / "releases" / head)})
+        self.assertEqual(seen.read_text().strip(), "after")
+        self.assertFalse(out["restart_gate"]["timed_out"])
+        self.assertGreaterEqual(out["restart_gate"]["waited"], 1.0)
+
+    def test_a_check_only_never_says_ready(self):
+        gate = self.root / "gate"
+        code, out = self.deploy("--workdir", str(self.workdir), "--profile", "bot", "--check-only",
+                                "--restart-gate", str(gate), "--", "--sandbox", "danger-full-access")
+        self.assertEqual(code, 0, out)
+        self.assertFalse((gate / "ready").exists())
+
+
 class CardkitCheckTests(unittest.TestCase):
     CARD = {"schema": "2.0", "header": {"title": {"tag": "plain_text", "content": "t"}},
             "body": {"elements": [{"tag": "markdown", "content": "x"}]}}

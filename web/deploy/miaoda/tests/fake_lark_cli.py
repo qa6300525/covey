@@ -4,8 +4,8 @@
 环境变量：
   FAKE_LARK_STATE  状态文件（必需）
   FAKE_OWNER       auth status 里登录用户的 open_id
-  FAKE_FAIL        create：+create 报 feature_not_available
-  FAKE_RELEASE     pending：发布停在审批
+  FAKE_FAIL        create：+create 报 feature_not_available；db_migrate：+db-env-migrate 失败；release_create：+release-create 失败
+  FAKE_RELEASE     pending：发布停在审批；throttled：第一次 +release-get 报查得太勤（too many request）；no_url：+release-get 说发完了但不回线上地址
   FAKE_MULTIENV    1：库是 dev/online 两套，建表后 +db-env-diff 有变更
 """
 import json
@@ -114,6 +114,8 @@ def main():
                 fail("failed_precondition", "应用未开启多环境")
             out({"ok": True, "data": {"changes": [{"type": "DDL", "table": "projects", "statement": "CREATE TABLE …"}] * s.get("pending", 0)}})
         if cmd == "+db-env-migrate":
+            if os.environ.get("FAKE_FAIL") == "db_migrate":
+                fail("internal", "migrate failed")
             s["migrated"] = s.get("pending", 0)
             s["pending"] = 0
             out({"ok": True, "data": {"count": s["migrated"]}})
@@ -126,6 +128,8 @@ def main():
             s["keys"].append({"name": opt(args, "--name"), "key_preview": "****abcd", "scope_all": "--scope-all" in args})
             out({"ok": True, "data": {"api_key": "fake-secret-abcd"}})
         if cmd == "+release-create":
+            if os.environ.get("FAKE_FAIL") == "release_create":
+                fail("internal", "release create failed")
             s["polls"] = 0
             if os.environ.get("FAKE_RELEASE") == "pending":
                 out({"ok": True, "data": {"release_id": "rel1", "status": "pending",
@@ -133,6 +137,12 @@ def main():
             out({"ok": True, "data": {"release_id": "rel1", "status": "publishing", "sync": False}})
         if cmd == "+release-get":
             s["polls"] += 1
+            mode = os.environ.get("FAKE_RELEASE", "")
+            if mode == "throttled" and not s.get("throttled_done"):
+                s["throttled_done"] = True
+                fail("rate_limit", "too many request, code 99991400")
+            if mode == "no_url":
+                out({"ok": True, "data": {"release": {"release_id": "rel1", "status": "finished"}}})
             out({"ok": True, "data": {"release": {"release_id": "rel1", "status": "finished", "online_url": f"https://fake.example.com/app/{APP}"}}})
         if cmd == "+access-scope-set":
             s["scope"] = {"scope": opt(args, "--scope"), "targets": json.loads(opt(args, "--targets", "[]"))}
