@@ -1021,6 +1021,10 @@ class WebSync:
         record = core_projects.read_record(self.env.state_dir, project_id)
         if not record:
             return 0
+        if record.get("expired"):
+            data["expired"] = True
+        else:
+            data.pop("expired", None)
         pat = core_projects.pinned_at(record)
         if pat is None:
             data.pop("pinned_at", None)
@@ -1335,7 +1339,7 @@ class WebSync:
                     self.settings_due = True  # Preselect refresh runs asynchronously so launch ack is not blocked.
                 if kind_name == "tidy_decide":
                     self.tidy_stamps, wanted = None, True  # Pushed below, before the ack, as the settings are.
-                if kind_name in ("project_pin", "project_lane") and state == "done" and row.get("project_key"):
+                if kind_name in ("project_pin", "project_lane", "project_expire") and state == "done" and row.get("project_key"):
                     self.collector.mark("projects")
                     self.patch_project(str(row["project_key"]))
                 if kind_name in ("project_join", "project_move") and state == "done":

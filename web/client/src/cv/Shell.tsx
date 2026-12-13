@@ -25,13 +25,13 @@ import { setBadgeStyle, setCollapsed, setMenu, setPalette, useUi, type UiState }
 import { notePath } from './navBack';
 import { BADGE_STYLES, computeThemePopLayout, PALETTES, paletteMeta, type ThemePopLayout } from './palettes';
 import { listTone } from './topicText';
-import { askNumbers, asks, askSum, byProjectStart, haltWords, isEarlierProject, isHalted, isMainLaneProject, isPinnedProject, QUIET_DAYS, stoppedSet, withProjectLaneIntents, withProjectPinIntents, type Asks, type ProjectLaneIntent, type ProjectPinIntent } from './projectData';
+import { askNumbers, asks, askSum, projectGroups, haltWords, isEarlierProject, isHalted, isMainLaneProject, isPinnedProject, QUIET_DAYS, stoppedSet, withProjectLaneIntents, withProjectPinIntents, type Asks, type ProjectLaneIntent, type ProjectPinIntent } from './projectData';
 import { ProjectMoveConfirm, TopicDragOn, TopicMoveOn, topicDragProps, useJoinDrop } from './ProjectJoin';
 import { isEndedProject, joinable, movable } from './joinPlan';
 import { canDo } from './v34';
 import { RevisitRowBadge } from './V34Bits';
 import { useStaleReload } from './staleReload';
-import { canPinTopic, PinButton, ProjectLaneButton, ProjectPinButton, usePinIntents, useProjectLaneIntents, useProjectPinIntents } from './PinBits';
+import { canPinTopic, PinButton, ProjectExpiry, ProjectLaneButton, ProjectPinButton, usePinIntents, useProjectLaneIntents, useProjectPinIntents } from './PinBits';
 import { useFlip } from './flip';
 import { isPinned, pinnedTopics, pinsShown, withPinIntents, type PinIntent } from '@client/src/data/topicPins';
 import './covey.css';
@@ -467,6 +467,7 @@ const ProjectGroup: React.FC<{
           <MarqueeTitle text={p.title} className="a-gtitle" />
         </Link>
         {canSwitchLane ? <ProjectLaneButton p={p} className="a-laneb" compact /> : null}
+        <ProjectExpiry items={[p]} side />
         {canPinProject || pinned ? <ProjectPinButton p={p} className="a-pinb" /> : null}
         {cnt}
       </div>
@@ -613,6 +614,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
   const launchOn: boolean = !!launchData || peerLaunchEntries.some((e) => !!e.launch);
   const [unOpen, setUnOpen] = useState<boolean>(false);
   const [oldOpen, setOldOpen] = useState<boolean>(() => pref('grp.old', '0') === '1');
+  const [expiredOpen, setExpiredOpen] = useState(false);
   const [oldWas, setOldWas] = useState<string>('');
   const [topicMode, setTopicMode] = useState<'ws' | 'time'>(() => (pref('side.topicMode', 'ws') === 'time' ? 'time' : 'ws'));
   const [emptyWsOpen, setEmptyWsOpen] = useState<boolean>(() => pref('ws.__empty__', '0') === '1');
@@ -728,9 +730,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
     };
   });
   // 专项按开的时间固定排，话题有进展不挪位置（byProjectStart）；专项里的话题照旧按动静排（ProjectGroup）
-  const byStart = (a: SideProject, b: SideProject): number => byProjectStart(a.p, b.p);
-  const live: SideProject[] = groups.filter((x: SideProject) => !x.earlier).sort(byStart);
-  const old: SideProject[] = groups.filter((x: SideProject) => x.earlier).sort(byStart);
+  const { live, old, expired } = projectGroups(groups, (x) => x.earlier);
   const hot = (t: SnapshotTopic): boolean => isWaiting(t) || isRunning(t) || qKeys.has(t.key) || stoppedKeys.has(t.key);
   const loose: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => !t.project_key || !ids.has(t.project_key)).sort(byRecent);
   const archivedTopics: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => !!t.archived).sort(byRecent);
@@ -941,6 +941,16 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
                       ))}
                     </div>
                   ) : null}
+                </section>
+              ) : null}
+              {expired.length ? (
+                <section className={`a-archive${expiredOpen ? ' open' : ''}`} aria-label="已过期">
+                  <button type="button" className="a-archive-toggle" aria-expanded={expiredOpen} onClick={() => setExpiredOpen(!expiredOpen)}>
+                    <span>已过期</span><span className="a-archive-count">{expired.length}</span><ChevronRight aria-hidden="true" />
+                  </button>
+                  {expiredOpen && expired.map((x) => (
+                    <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} canPinFor={canPinFor} canPinProject={canPinProject} canSwitchLane={canSwitchProjectLane} onArchive={handleArchive} onRename={handleRename} />
+                  ))}
                 </section>
               ) : null}
               <div className="sec a-sech" id="side-topics" title={groups.length ? '不属于专项的话题' : undefined}>

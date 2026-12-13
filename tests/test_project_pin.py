@@ -56,6 +56,26 @@ class ProjectPinTest(unittest.TestCase):
         projects.create(self.state, rec)
         return rec
 
+    def test_expire_preserves_group_and_skips_automatic_work(self):
+        from covey.app import tidy_facts
+
+        pid = self._make_project()["id"]
+        before = projects.update(self.state, pid, lambda p: p.update(lane="main", pinned_at=123, threads=["topic1"]))
+        env = _FakeEnv(self.state)
+        ops = web_ops.Ops(env)
+        collector = web_collect.Collector(env)
+        row = {"kind": "project_expire", "project_key": pid}
+        for expired in (True, False):
+            result, msg = ops.run({**row, "payload": {"expired": expired}})
+            self.assertEqual(result, web_ops.DONE, msg)
+            self.assertEqual(projects.read_record(self.state, pid), {**before, "expired": True} if expired else before)
+            item = collector.project_items(self.state, "oc_owner")[0]
+            self.assertEqual(item["data"].get("expired", False), expired)
+            self.assertEqual(projects.active_count(self.state), int(not expired))
+            self.assertEqual(bool(project_loop.quietest(self.state)), not expired)
+            self.assertEqual(bool(tidy_facts.live_projects(self.state, "oc_owner")), not expired)
+        self.assertEqual(ops.run({**row, "payload": {"expired": "false"}})[0], web_ops.FAILED)
+
     def test_core_set_pin_unpin_and_undo(self):
         rec = self._make_project()
         self.assertIsNone(projects.pinned_at(rec))

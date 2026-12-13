@@ -655,7 +655,7 @@ class Digest:
         halted = [] if self.where(chat) else [
             {"id": key, "name": record.get("name") or "", "goal": "", "topics": [], "lead": record.get("lead_topic_id") or "",
              "halted": projects.stop_reason(record) or True}
-            for key, record in board_read.halted_projects(ctx.state_dir, chat).items()]
+            for key, record in board_read.halted_projects(ctx.state_dir, chat).items() if not record.get("expired")]
         pending = self.pending(ctx, chat)
         urls = self.urls(ctx, [(entry["lead"], "") for entry in halted if entry["lead"]]
                          + [(row["topic"], "") for entry in pending for row in entry["rows"]])

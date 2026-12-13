@@ -51,6 +51,8 @@ class Applier:
         from covey.app.project_members import join_topic
 
         state, topic, pid = Path(ctx.state_dir), made["topics"][0], made["project"]
+        if projects.read_record(state, pid).get("expired"):
+            return False
         try:
             record = join_topic(state, pid, topic, why=made.get("why") or "", by=by, log=self.runtime.log)
         except (ValueError, KeyError) as exc:
@@ -171,7 +173,7 @@ class Applier:
     def fold(state, pid) -> None:
         """收起: a project with nothing to do, folded away as the idle fold does it (app/project_loop.py rest)."""
         def change(data):
-            if data.get("state") == projects.ACTIVE:
+            if data.get("state") == projects.ACTIVE and not data.get("expired"):
                 data["state"], data["state_reason"] = projects.PAUSED, projects.IDLE
                 data["idle"] = {"at": time.time(), "days": 0, "by": "tidy"}
                 data.pop("stall", None)

@@ -259,7 +259,7 @@ def quietest(state_dir, now=None) -> list:
     now = time.time() if now is None else now
     found = []
     for record in projects.records(state_dir):
-        if projects.state_of(record) != projects.ACTIVE:
+        if record.get("expired") or projects.state_of(record) != projects.ACTIVE:
             continue
         found.append((now - quiet_since(state_dir, record), record, resting(state_dir, record, unread(state_dir, record["id"]))))
     return sorted(found, key=lambda item: item[0], reverse=True)
@@ -290,7 +290,7 @@ def make_room(state_dir, log=None, now=None) -> Room:
         days, done = max(1, int(quiet // 86400)), []
 
         def change(data):
-            if data.get("state") != projects.ACTIVE or projects.is_pinned(data):
+            if data.get("state") != projects.ACTIVE or data.get("expired") or projects.is_pinned(data):
                 return
             data["state"], data["state_reason"] = projects.PAUSED, projects.IDLE
             data["idle"] = {"at": now, "days": days, "by": "room"}
@@ -1142,14 +1142,14 @@ class ProjectLoop:
         owner spoke, the project was opened or opened again). Pinned projects are kept active and not auto-folded. The pause card is not sent and nothing is asked."""
         pid = record["id"]
         self.unstall(record, state)  # Nothing left to do: a reminder of a stall is over.
-        if projects.is_pinned(record):
+        if record.get("expired") or projects.is_pinned(record):
             return
         if now - quiet_since(state, record) < projects.idle_seconds():
             return
         days = projects.idle_days()
 
         def change(data):
-            if data.get("state") != projects.ACTIVE or projects.is_pinned(data):
+            if data.get("state") != projects.ACTIVE or data.get("expired") or projects.is_pinned(data):
                 return
             data["state"], data["state_reason"] = projects.PAUSED, projects.IDLE
             data["idle"] = {"at": now, "days": days}

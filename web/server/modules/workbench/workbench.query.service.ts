@@ -833,6 +833,7 @@ export class WorkbenchQueryService {
         updated_at: num(p.updated_at),
         ...(typeof d.pinned_at === 'number' && Number.isFinite(d.pinned_at) && d.pinned_at > 0 ? { pinned_at: d.pinned_at } : {}),
         ...(d.lane === 'main' || d.lane === 'side' ? { lane: d.lane } : {}),
+        ...(d.expired === true ? { expired: true } : {}),
         counts: {
           topics: own.length,
           waiting: own.filter((t: SnapshotTopic) => t.state === '等你').length,
@@ -1902,6 +1903,12 @@ export class WorkbenchQueryService {
     if (kind === 'project_pin') {
       const shape = projectPinShape(payload, str(req.topic_key), str(req.project_key));
       if ('error' in shape) throw new BadRequestException(shape.error);
+      return;
+    }
+    if (kind === 'project_expire') {
+      if (!str(req.project_key) || str(req.topic_key) || typeof payload.expired !== 'boolean' || Object.keys(payload).length !== 1) {
+        throw new BadRequestException('专项过期操作需要专项编号和布尔值 expired');
+      }
       return;
     }
     if (kind === 'project_lane') {

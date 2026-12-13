@@ -9,8 +9,8 @@ import { Dot, Pill, useTick } from './ui';
 import { STATES, TONE_KEYS } from './look.gen';
 import { byRecent, fmtDur, isRunningTone, isWaiting, pref, setPref, shortWhen, toneOf, TONE_RANK, type ToneKey } from './lib';
 import { isStopped, listTone } from './topicText';
-import { byProjectStart, isHalted, isMainLaneProject, isPinnedProject, leadOf, projectNote, projectPill, toneCounts, withProjectLaneIntents, withProjectPinIntents } from './projectData';
-import { ProjectLaneButton, ProjectPinButton, useCanPinProject, useCanSwitchProjectLane, useProjectLaneIntents, useProjectPinIntents } from './PinBits';
+import { projectGroups, isHalted, isMainLaneProject, isPinnedProject, leadOf, projectNote, projectPill, toneCounts, withProjectLaneIntents, withProjectPinIntents } from './projectData';
+import { ProjectExpiry, ProjectLaneButton, ProjectPinButton, useCanPinProject, useCanSwitchProjectLane, useProjectLaneIntents, useProjectPinIntents } from './PinBits';
 import { movable } from './joinPlan';
 import { topicDragProps, useJoinDrop } from './ProjectJoin';
 import { TopicBadge } from './RoleAvatar';
@@ -42,6 +42,7 @@ export const ToneBar: React.FC<{ tones: ToneKey[] }> = ({ tones }) => {
 };
 
 interface View {
+  action: React.ReactNode;
   p: SnapshotProject;
   topics: SnapshotTopic[];
   tones: Map<string, ToneKey>;
@@ -77,6 +78,7 @@ const ProjectCard: React.FC<{
       <Link to={base} className="pl-head">
         <div className="pl-l1">
           <b className="pl-name">{p.title}</b>
+          {x.action}
           {canSwitchLane ? <ProjectLaneButton p={p} className="pl-laneb" /> : null}
           {canPin || pinned ? <ProjectPinButton p={p} className="pl-pinb" /> : null}
           <Pill tone={pill.tone} text={pill.text} />
@@ -145,6 +147,7 @@ const OldProjectRow: React.FC<{
         {drop.hint}
       </span>
       {canSwitchLane ? <ProjectLaneButton p={x.p} className="pl-laneb" /> : null}
+      {x.action}
       {canPin ? <ProjectPinButton p={x.p} className="pl-pinb" /> : null}
     </Link>
   );
@@ -163,6 +166,8 @@ const ProjectsPage: React.FC = () => {
   const canSwitchLane: boolean = useCanSwitchProjectLane();
   const now: number = useTick(30000);
   const [oldOpen, setOldOpen] = useState<boolean>(() => pref('grp.old', '0') === '1');
+  const [expiredOpen, setExpiredOpen] = useState(false);
+  const [selection, select] = useState<string[] | null>(null);
   if (!snap) return null;
   const nowMs: number = Date.now();
   const projects: SnapshotProject[] = withProjectLaneIntents(
@@ -175,6 +180,15 @@ const ProjectsPage: React.FC = () => {
   // 和侧栏一样读一个话题的状态：有题在等是等你；停住了跟看板走（点过“不管了”的不算）；其余按列表的颜色
   const toneFor = (t: SnapshotTopic): ToneKey => (qKeys.has(t.key) || isWaiting(t) ? 'waiting' : isStopped(t, now) ? 'stopped' : listTone(t));
   const views: View[] = projects.map((p: SnapshotProject): View => {
+    const action = selection && !p.expired ? (
+      <button type="button" className="pl-laneb" aria-pressed={selection.includes(p.key)}
+        onClick={(e) => {
+          e.preventDefault();
+          select(selection.includes(p.key) ? selection.filter((id) => id !== p.key) : [...selection, p.key]);
+        }}>
+        {selection.includes(p.key) ? '已选' : '选择'}
+      </button>
+    ) : <ProjectExpiry items={[p]} />;
     const own: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key).sort(byRecent);
     const tones = new Map<string, ToneKey>(own.map((t: SnapshotTopic) => [t.key, toneFor(t)]));
     const k = (t: SnapshotTopic): ToneKey => tones.get(t.key) as ToneKey;
@@ -183,6 +197,7 @@ const ProjectsPage: React.FC = () => {
     const leadHot: boolean = !!lead && (isWaiting(lead) || isRunningTone(toneOf(lead)));
     const waitN: number = hot.filter((t: SnapshotTopic) => ['waiting', 'stopped', 'stuck'].includes(k(t))).length + (lead && isWaiting(lead) ? 1 : 0);
     return {
+      action,
       p,
       topics: own,
       tones,
@@ -194,9 +209,8 @@ const ProjectsPage: React.FC = () => {
     };
   });
   const quiet = (x: View): boolean => !isPinnedProject(x.p) && x.rank === 2 && (['做完', '收起', '已取消'].includes(x.p.status) || now - x.last > QUIET_DAYS * 86400);
-  const byStart = (a: View, b: View): number => byProjectStart(a.p, b.p);
-  const live: View[] = views.filter((x: View) => !quiet(x)).sort(byStart);
-  const old: View[] = views.filter(quiet).sort(byStart);
+  const { live, old, expired } = projectGroups(views, quiet);
+  const selected = (oldOpen ? [...live, ...old] : live).filter((x) => selection?.includes(x.p.key)).map((x) => x.p);
   const act: number = live.filter((x: View) => x.rank === 0).length;
   const sub: string = views.length ? `${views.length} 个${act ? ` · ${act} 个要你处理` : ''}` : '';
   const toggleOld = (): void => {
@@ -209,6 +223,14 @@ const ProjectsPage: React.FC = () => {
       <div className="scroll pl-page" style={{ '--tw': topics.reduce((most: number, t: SnapshotTopic) => Math.max(most, t.number ? String(t.number).length + 1 : 0), 4) } as React.CSSProperties}>
         <div className="pl-col">
           <ProjectMemoryHealthCard health={memoryHealth} showWhenOk={false} className="pmh-in-projects" />
+          {(live.length || old.length) && canDo(ops, 'project_expire') ? (
+            <div className="pl-l1">
+              <button type="button" className="pl-laneb" onClick={() => select(selection ? null : [])}>
+                {selection ? '取消多选' : '批量过期'}
+              </button>
+              {selection ? <ProjectExpiry items={selected} batch /> : null}
+            </div>
+          ) : null}
           {!views.length ? (
             <p className="pl-empty">{tidyOn ? '还没有专项。对管家说一件要做很久的事，它会开成专项；或在看板上点「整理」，Covey 会看看哪些话题该归到一起。' : '还没有专项。对管家说一件要做很久的事，它会开成专项。'}</p>
           ) : null}
@@ -258,6 +280,16 @@ const ProjectsPage: React.FC = () => {
                     <OldProjectRow key={x.p.key} x={x} all={projects} now={now} canPin={canPinProject} canSwitchLane={canSwitchLane} />
                   ))
                 : null}
+            </section>
+          ) : null}
+          {expired.length ? (
+            <section className={`pl-old${expiredOpen ? ' open' : ''}`}>
+              <button type="button" className="pl-oldh" onClick={() => setExpiredOpen(!expiredOpen)} aria-expanded={expiredOpen}>
+                <ChevronRight /><span>已过期</span><em>{expired.length}</em>
+              </button>
+              {expiredOpen && expired.map((x) => (
+                <OldProjectRow key={x.p.key} x={x} all={projects} now={now} canPin={canPinProject} canSwitchLane={canSwitchLane} />
+              ))}
             </section>
           ) : null}
         </div>

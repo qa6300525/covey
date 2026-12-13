@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { OUTBOX_KINDS } from '../shared/api.interface.ts';
-import { byProjectStart, isEarlierProject, isPinnedProject, withProjectPinIntents } from '../client/src/cv/projectData.ts';
+import { byProjectStart, isEarlierProject, isPinnedProject, projectGroups, withProjectPinIntents } from '../client/src/cv/projectData.ts';
 import { pullPlan } from '../client/src/cv/opTrack.ts';
 import { projectPinShape } from '../server/modules/workbench/workbench.v4.ts';
 
@@ -26,6 +26,17 @@ const proj = (key, extra = {}) => ({
   updated_at: 1000,
   counts: { topics: 0, waiting: 0, running: 0 },
   ...extra,
+});
+
+test('过期优先于置顶和更早分组，恢复后回原组', () => {
+  const pin = { p: proj('pin', { pinned_at: 100, expired: true }) };
+  const quiet = { p: proj('quiet', { status: '做完', expired: true }) };
+  const live = { p: proj('live') };
+  const groups = () => projectGroups([quiet, live, pin], (x) => x.p.status === '做完');
+  assert.deepEqual(groups(), { live: [live], old: [], expired: [pin, quiet] });
+  delete pin.p.expired;
+  delete quiet.p.expired;
+  assert.deepEqual(groups(), { live: [pin, live], old: [quiet], expired: [] });
 });
 
 test('byProjectStart：置顶专项排在最前（先置顶的在前），未置顶按开专项时间新到旧排', () => {

@@ -92,7 +92,7 @@ def latest(conclusions) -> str:
 def foldable(state, pid) -> bool:
     """Whether project ``pid`` is active, not pinned, and nothing of it runs or waits for the owner (so folding it away loses nothing)."""
     record = projects.read_record(state, pid)
-    if record.get("state") != projects.ACTIVE or projects.is_pinned(record):
+    if record.get("expired") or record.get("state") != projects.ACTIVE or projects.is_pinned(record):
         return False
     topics = [record.get("lead_topic_id"), *(record.get("threads") or ())]
     return not any(job.get("status") in RUNNING or job.get("status") == "waiting_user"
@@ -112,13 +112,16 @@ def judge_tools(env) -> tuple:
 
 
 def live_projects(state, chat) -> list:
-    return [record for record in projects.records(state, chat) if record.get("state") in (projects.ACTIVE, projects.PAUSED)]
+    return [record for record in projects.records(state, chat)
+            if not record.get("expired") and record.get("state") in (projects.ACTIVE, projects.PAUSED)]
 
 
 def recent_topics(state, chat, now, *, scope="", records=()) -> list:
     """The topics a 整理 looks at, the latest first: those with a turn in the last days, and every topic of a live project."""
     window = now - proposals.number("days") * 86400
     members = {topic for record in records for topic in record.get("threads") or ()}
+    excluded = {topic for project in projects.records(state, chat) if project.get("expired")
+                for topic in (project.get("lead_topic_id"), *(project.get("threads") or ()))}
     latest = {}
     for _, record in directory_store(jobs_dir(state)).query(chat_id=chat):
         topic = record.get("topic_id")
@@ -126,7 +129,7 @@ def recent_topics(state, chat, now, *, scope="", records=()) -> list:
             continue
         stamp = epoch_seconds(record.get("updated_at")) or 0
         latest[topic] = max(latest.get(topic, 0), stamp)
-    chosen_ = [topic for topic, stamp in latest.items() if stamp >= window or topic in members]
+    chosen_ = [topic for topic, stamp in latest.items() if topic not in excluded and (stamp >= window or topic in members)]
     if scope:
         chosen_ = [topic for topic in chosen_ if in_scope(state, topic, scope, records)]
     return sorted(chosen_, key=lambda topic: -latest[topic])[:sorter.MAX_TOPICS]

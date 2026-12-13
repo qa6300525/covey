@@ -86,6 +86,7 @@ export const OP_NAME: Record<string, string> = {
   project_join: '收进专项',
   project_move: '移到另一个专项',
   project_pin: '置顶专项',
+  project_expire: '专项过期或恢复',
   quota_refresh: '刷新额度',
   quota_config: '监控配置',
   topic_pin: '置顶',

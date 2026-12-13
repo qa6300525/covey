@@ -89,6 +89,15 @@ export const byProjectStart = (a: ProjectOrd, b: ProjectOrd): number => {
   return (b.started_at ?? 0) - (a.started_at ?? 0) || a.key.localeCompare(b.key);
 };
 
+export function projectGroups<T extends { p: SnapshotProject }>(items: T[], earlier: (x: T) => boolean) {
+  const groups = { live: [] as T[], old: [] as T[], expired: [] as T[] };
+  for (const item of [...items].sort((a, b) => byProjectStart(a.p, b.p))) {
+    const group = item.p.expired ? groups.expired : earlier(item) ? groups.old : groups.live;
+    group.push(item);
+  }
+  return groups;
+}
+
 export const QUIET_DAYS = 3;
 
 /** 侧栏更早的专项：用全体成员判断活跃度，归档只隐藏话题，不改变专项分区；置顶的专项永不自动归入更早的专项。 */

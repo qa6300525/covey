@@ -468,7 +468,7 @@ const Board: React.FC = () => {
   const running: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => toneOf(t) === 'running' && !qBy.has(t.key)).sort(byNumberDesc);
   const unseen: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => toneOf(t) === 'result').sort(byRecent);
   const projectList: SnapshotProject[] = withProjectPinIntents(snap.projects, projectIntents, Date.now());
-  const views: ProjectView[] = projectList.map((p: SnapshotProject): ProjectView => {
+  const views: ProjectView[] = projectList.filter((p) => !p.expired).map((p: SnapshotProject): ProjectView => {
     const own: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key);
     return { p, tones: own.map(listTone), last: Math.max(p.updated_at, ...own.map((t: SnapshotTopic) => t.updated_at)) };
   });

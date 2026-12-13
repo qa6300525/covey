@@ -238,6 +238,33 @@ export function projectLaneNow(p: SnapshotProject, now: ReadonlyMap<string, Proj
   return withProjectLaneIntents([p], now, Date.now())[0].lane === 'main' ? 'main' : 'side';
 }
 
+/** 批量过期沿用单项操作，每个专项独立确认。 */
+export const ProjectExpiry: React.FC<{ items: SnapshotProject[]; batch?: boolean; side?: boolean }> = ({ items, batch, side }) => {
+  const qc = useQueryClient();
+  const ops = useSettings().data?.data?.ops;
+  const [busy, setBusy] = React.useState(false);
+  if (!canDo(ops, 'project_expire')) return null;
+  const expired = !items[0]?.expired;
+  const label = expired ? '过期' : '恢复';
+  return (
+    <button type="button" className={side ? 'a-laneb' : 'pl-laneb'} disabled={busy || !items.length}
+      title={expired ? '标记为过期，不停止任务或关闭待答' : '恢复专项'}
+      onClick={async (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setBusy(true);
+        const results = await Promise.all(items.map((p) =>
+          sendOp({ op_id: newOpId(), kind: 'project_expire', project_key: p.key, payload: { expired } }, qc)));
+        setBusy(false);
+        const pending = items.filter((_, i) => results[i].phase !== 'done');
+        if (pending.length) toast.error('未确认成功：' + pending.map((p) => p.title).join('、'));
+        else toast.success(expired ? '专项已标记为过期' : '专项已恢复');
+      }}>
+      {batch ? `过期所选（${items.length}）` : label}
+    </button>
+  );
+};
+
 /** 后端是否支持切换专项主线/副线（project_lane） */
 export function useCanSwitchProjectLane(): boolean {
   const localOps: readonly string[] | undefined = useSettings().data?.data?.ops;

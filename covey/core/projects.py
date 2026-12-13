@@ -205,10 +205,10 @@ def create(state_dir, record) -> tuple:
         return record, True
 
 
-def update(state_dir, project_id, change) -> dict:
+def update(state_dir, project_id, change, *, touch=True) -> dict:
     """Read the record, let ``change(record)`` edit it in place (no I/O in it: the lock is held), write it, return it.
     KeyError for a record that does not exist. A change of ``state`` must be one ``PROJECT_TRANSITIONS`` allows (ValueError,
-    nothing written); ``updated_at`` is set on every write; nothing is written when ``change`` changed nothing. Unreadable
+    nothing written); ``touch=False`` preserves activity time for grouping. No write for an unchanged record. Unreadable
     (a KeyError too, nothing written) for a record that is there and cannot be read now."""
     path = record_path(state_dir, project_id)
     with _lock(path):
@@ -224,7 +224,8 @@ def update(state_dir, project_id, change) -> dict:
             transition(record, after)
         if record == before:
             return record
-        record["updated_at"] = time.time()
+        if touch:
+            record["updated_at"] = time.time()
         write_json(path, record, ensure_ascii=False, indent=2)
         return record
 
@@ -439,7 +440,7 @@ def active_count(state_dir) -> int:
     it is written. 0 without COVEY_PROJECTS."""
     if not enabled() or not state_dir:
         return 0
-    return sum(1 for record in records(state_dir) if (record.get("state") or ACTIVE) == ACTIVE)
+    return sum(1 for record in records(state_dir) if not record.get("expired") and (record.get("state") or ACTIVE) == ACTIVE)
 
 
 # Continuing runs and their guards (phase 2's P2-6, app/project_loop.py): the switches, the owner's numbers, the id of a

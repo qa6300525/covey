@@ -162,7 +162,7 @@ class Ops:
                        "council": self.council, "council_say": self.council_say, "council_decide": self.council_decide, "council_stop": self.council_stop,
                        "queue_edit": self.queue_edit, "queue_remove": self.queue_remove, "queue_steer": self.queue_steer,
                        "quota_refresh": self.quota_refresh, "quota_config": self.quota_config, "project_join": self.project_join,
-                       "project_move": self.project_move,
+                       "project_move": self.project_move, "project_expire": self.project_expire,
                        "project_pin": self.project_pin, "project_lane": self.project_lane, "topic_pin": self.topic_pin, "topic_archive": self.topic_archive,
                        "stuck_look": self.stuck_look}.get(kind)
             if handler is None:
@@ -724,6 +724,23 @@ class Ops:
         if pinned:
             return "已置顶专项" if changed else "这个专项已经置顶了"
         return "已取消置顶专项" if changed else "这个专项本来就没置顶"
+
+    # -- project_expire ----------------------------------------------------------------------------------------------------
+
+    def project_expire(self, state, chat, row, payload) -> str:
+        record = self.owned_project(state, chat, row, "设置过期或恢复")
+        expired = payload.get("expired")
+        if not isinstance(expired, bool):
+            raise ValueError("过期还是恢复没说清")
+
+        def change(data):
+            if expired:
+                data["expired"] = True
+            else:
+                data.pop("expired", None)
+
+        projects.update(state, record["id"], change, touch=False)
+        return "已标记专项过期" if expired else "已恢复专项"
 
     # -- project_lane ------------------------------------------------------------------------------------------------------
 

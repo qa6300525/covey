@@ -1630,6 +1630,8 @@ class Collector:
                 "lead_topic_key": lead, "topic_keys": members, "checklist_topic_keys": checklist_topics,
                 "memory": memory, "memory_version": version, "library": library,
                 "started_at": web_pairing.moment(record.get("created_at")), "updated_at": web_pairing.moment(record.get("updated_at"))}
+            if record.get("expired"):
+                body["expired"] = True
             pat = projects.pinned_at(record)
             if pat is not None:
                 body["pinned_at"] = pat
