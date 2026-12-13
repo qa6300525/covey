@@ -327,6 +327,8 @@ def lead_stop_and_switch(env, op_id, chat: str, topic_id: str, payload: dict, st
     # Step 3: If settled, run standard binding.switch_topic immediately; else ProjectLoop finishes on settlement.
     if not binding.active_task(env.topics, state, target.topic_id):
         applied = binding.consume_pending_lead_switch(env, state, target.topic_id, chat, expected_op_id=str(op_id or ""))
+        if applied == "redaction":
+            return "已停止本轮并打开脱敏，会话不变" if entry.get("redaction") else "已停止本轮并关闭脱敏，会话不变"
         if applied is not None:
             return f"已停止本轮并切换至 {entry['label']}，负责人下一轮起由新会话接着做"
     env.runtime.log(f"lead pending switch (stop_and_switch) awaiting settlement topic={target.topic_id[:12]} -> {entry['key']}")

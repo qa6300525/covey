@@ -505,6 +505,88 @@ class UiB4FailoverAndLeadSwitchTest(UpCase):
         self.assertFalse(projects.read_record(self.state, self.pid).get("lead_wakes_paused"),
                          "refused pending_switch failed to restore lead_wakes_paused")
 
+    def test_resmoke_edge1_resume_lead_wakes_shares_exact_project_loop_wake_lock(self):
+        """Resmoke §5.1: binding.resume_lead_wakes_if_paused must acquire the exact same resource_lock key
+        as project_loop.wake_lock(state, project_id) so both paths are mutually exclusive."""
+        import threading
+
+        project_loop.pause_lead_wakes(self.state, self.pid)
+        entered = threading.Event()
+        finished = threading.Event()
+
+        def _worker():
+            entered.set()
+            binding.resume_lead_wakes_if_paused(self.state, self.pid)
+            finished.set()
+
+        with project_loop.wake_lock(self.state, self.pid):
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
+            self.assertTrue(entered.wait(timeout=2.0))
+            # While project_loop.wake_lock is held in this thread, resume_lead_wakes_if_paused MUST block.
+            self.assertFalse(
+                finished.wait(timeout=0.15),
+                "resume_lead_wakes_if_paused did not block on project_loop.wake_lock (mismatched lock key)",
+            )
+        self.assertTrue(finished.wait(timeout=2.0))
+        t.join(timeout=2.0)
+        self.assertFalse(projects.read_record(self.state, self.pid).get("lead_wakes_paused"))
+
+    def test_resmoke_edge2_stop_and_switch_redaction_only_returns_redaction_receipt(self):
+        """Resmoke §5.3: When lead_stop_and_switch toggles ONLY redaction and switch_topic returns None
+        (session preserved), the receipt must confirm redaction succeeded instead of saying awaiting settlement."""
+        import dataclasses
+        from covey.app.launch_models import available_models
+        from covey.core.harness import backend_capabilities
+        from covey.core.redaction import TOPIC_KEY as REDACTION_KEY
+
+        # First bind the idle lead to an explicit catalog model so subsequent switches toggle ONLY redaction.
+        web_switch.switch(self.env, "op-red-prep", CHAT, self.lead, self._switch_payload("codex:codex-model"))
+        codex_app = self.app.apps["codex"]
+        base_caps = backend_capabilities(codex_app.backend, codex_app.harness.context)
+        redaction_caps = dataclasses.replace(base_caps, redaction=True)
+        choices = available_models(self.env.topics, codex_app.harness.context)
+
+        cur = web_switch.topic_config(self._lead_topic(), choices)
+        self.assertEqual(cur["redaction"], "off")
+        job = self._register_lead_job(9501, "om_lead_redaction_on", execution_started=True, disk_status="running")
+        payload_on = {**cur, "redaction": "on", "mode": "stop_and_switch", "force": True}
+
+        def _settle_on():
+            self.app.runtime.jobs.unregister(job)
+            upsert_job_record(self.state, job_key(job.message_id, job.job_id), status="cancelled", execution_status="cancelled")
+
+        with mock.patch("covey.app.launch_models.backend_capabilities", return_value=redaction_caps), \
+             mock.patch("covey.app.binding.backend_capabilities", return_value=redaction_caps):
+            p1, p2 = _patch_force_wait(0.2, 0.01)
+            with p1, p2:
+                receipt_on = web_switch.lead_stop_and_switch(self.env, "op-red-on", CHAT, self.lead, payload_on, _settle_on)
+
+        self.assertTrue(self._lead_topic().get(REDACTION_KEY), "redaction should be enabled on topic.json")
+        self.assertNotIn("pending_switch", self._lead_topic())
+        self.assertIn("已停止本轮并打开脱敏", receipt_on)
+        self.assertNotIn("停稳结算后自动切换", receipt_on)
+
+        # Toggle back off -> should confirm closing redaction without saying awaiting settlement.
+        job2 = self._register_lead_job(9502, "om_lead_redaction_off", execution_started=True, disk_status="running")
+        cur2 = web_switch.topic_config(self._lead_topic(), choices)
+        payload_off = {**cur2, "redaction": "off", "mode": "stop_and_switch", "force": True}
+
+        def _settle_off():
+            self.app.runtime.jobs.unregister(job2)
+            upsert_job_record(self.state, job_key(job2.message_id, job2.job_id), status="cancelled", execution_status="cancelled")
+
+        with mock.patch("covey.app.launch_models.backend_capabilities", return_value=redaction_caps), \
+             mock.patch("covey.app.binding.backend_capabilities", return_value=redaction_caps):
+            p1, p2 = _patch_force_wait(0.2, 0.01)
+            with p1, p2:
+                receipt_off = web_switch.lead_stop_and_switch(self.env, "op-red-off", CHAT, self.lead, payload_off, _settle_off)
+
+        self.assertFalse(bool(self._lead_topic().get(REDACTION_KEY)), "redaction should be disabled on topic.json")
+        self.assertNotIn("pending_switch", self._lead_topic())
+        self.assertIn("已停止本轮并关闭脱敏", receipt_off)
+        self.assertNotIn("停稳结算后自动切换", receipt_off)
+
 
 if __name__ == "__main__":
     unittest.main()

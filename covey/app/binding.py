@@ -352,11 +352,11 @@ _TRANSIENT_SWITCH_ERRORS = ("运行", "排队", "worktree", "会话状态正在�
 
 
 def resume_lead_wakes_if_paused(state_dir, project_id: str) -> None:
-    """Clear ``lead_wakes_paused`` on a project record using the exact same lock as ``project_loop.resume_lead_wakes``."""
+    """Clear ``lead_wakes_paused`` on a project record using the exact same lock as ``project_loop.wake_lock``."""
     pid = str(project_id or "")
-    if not pid:
+    if not pid or not projects.valid_id(pid):
         return
-    with resource_lock("project-wake", f"{Path(state_dir).resolve()}:{pid}"):
+    with resource_lock("project-wake", projects.record_path(state_dir, pid)):
         projects.update(state_dir, pid, lambda record: record.pop("lead_wakes_paused", None))
 
 
@@ -436,9 +436,10 @@ def consume_pending_lead_switch(env_or_topics, state_dir, topic_id: str, chat: s
     """Apply a lead's persisted ``pending_switch`` once no task is active, strictly via ``switch_topic``.
 
     Accepts either a ButlerEnv-like object (with ``.topics`` and ``.runtime``) or a ``Topics`` instance directly
-    (with optional ``runtime``). Returns ``(outgoing, incoming)`` when switched, ``"already"`` when already on
-    target, or ``None`` when not ready / no pending switch / expired / refused. On expiry or permanent refusal,
-    clears the stale pending switch and restores ``lead_wakes_paused`` so auto-wakes are never left stranded."""
+    (with optional ``runtime``). Returns ``(outgoing, incoming)`` when switched, ``"redaction"`` when only
+    redaction toggled, ``"already"`` when already on target, or ``None`` when not ready / no pending switch /
+    expired / refused. On expiry or permanent refusal, clears the stale pending switch and restores
+    ``lead_wakes_paused`` so auto-wakes are never left stranded."""
     from covey.app import lead_harness, model_usage
 
     topics = getattr(env_or_topics, "topics", env_or_topics)
@@ -500,6 +501,8 @@ def consume_pending_lead_switch(env_or_topics, state_dir, topic_id: str, chat: s
         return None
     clear_pending_lead_switch(target, expected_op_id=op_id)
     resume_lead_wakes_if_paused(state, pid)
+    if switched is None:
+        return "redaction"
     key = str(raw.get("key") or "")
     if key:
         try:
