@@ -168,10 +168,10 @@ class ViewTest(unittest.TestCase):
 
 class CardTest(unittest.TestCase):
     def test_a_failed_card_has_its_old_words_in_details_and_its_next_steps(self):
-        record = failed(failure_code="root_failed", final_text="本轮任务未全部完成。主任务后续执行失败。")
+        record = failed(failure_code="root_failed", final_text="本轮任务未全部完成。主任务中途出错了。")
         text = json.dumps(auto_retry.failed_controls("topic", 7, record), ensure_ascii=False)
         self.assertIn("技术详情", text)
-        self.assertIn("主任务后续执行失败", text)
+        self.assertIn("主任务中途出错了", text)
         self.assertIn(DIAGNOSE_KIND, text)
         self.assertIn("检查并继续", text)
         limited = json.dumps(auto_retry.failed_controls("topic", 7, failed(failure_code="rate_limited")), ensure_ascii=False)
@@ -242,13 +242,45 @@ class CardTest(unittest.TestCase):
         from covey.app.turn_delivery import TurnDelivery
         turn = SimpleNamespace(status="failed", verified_delivery=None, status_message="本轮执行未全部完成，原生会话不可续接",
                                outcome=SimpleNamespace(error_code="root_failed", policy_event=None), failure_detail="",
-                               final_text="本轮任务未全部完成。主任务后续执行失败。")
-        delivery = SimpleNamespace(job=SimpleNamespace(topic_id="topic", job_id=7, progress=object()), turn=turn, retry=None)
+                               failure_error_id="6105fd4f-a282-440a-954d-0e9139635948-3017",
+                               final_text="本轮任务未全部完成。主任务中途出错了。")
+        job = SimpleNamespace(topic_id="topic", job_id=7, progress=object(), tool_trace=None)
+        delivery = SimpleNamespace(job=job, turn=turn, retry=None)
         delivery.failure_fields = lambda: TurnDelivery.failure_fields(delivery)
         self.assertEqual(TurnDelivery.card_text(delivery, turn.final_text),
                          "**这一轮没做完（主任务中途出错），已做的部分保留着；可以在新会话里接着做，或先看原因**")
+        self.assertEqual(TurnDelivery.failure_fields(delivery)["failure_error_id"],
+                         "6105fd4f-a282-440a-954d-0e9139635948-3017")
+        job.tool_trace = SimpleNamespace(total=6)
+        self.assertEqual(TurnDelivery.card_text(delivery, turn.final_text),
+                         "**这一轮没做完（主任务中途出错），前面做的 6 步保留着；可以在新会话里接着做，或先看原因**")
         turn.outcome = SimpleNamespace(error_code="policy_refusal", policy_event=POLICY)
         self.assertEqual(TurnDelivery.card_text(delivery, "本轮已停止：……"), "本轮已停止：……")
+
+    def test_unfinished_failure_card_shows_completed_steps_and_error_id_while_preserving_agy_relogin(self):
+        from covey.core.result import DETAILS, RECOVERY_DEFAULT, ExecutionOutcome
+
+        view = failure.failure_view(failed(
+            failure_code="root_failed",
+            backend="agy",
+            tool_step_count=6,
+            failure_said="INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+            failure_error_id="6105fd4f-a282-440a-954d-0e9139635948-3017",
+        ))
+        self.assertEqual(failure.split_title(view["title"])[0], "这一轮没做完（主任务中途出错），前面做的 6 步保留着")
+        self.assertTrue(view["detail"].endswith(
+            "Antigravity 原话：INVALID_ARGUMENT (code 400): Request contains an invalid argument.；"
+            "报错号 6105fd4f-a282-440a-954d-0e9139635948-3017"), view["detail"])
+        self.assertIn("已做的部分保留着", failure.failure_view(failed(failure_code="root_failed", tool_step_count=0))["title"])
+        # root_failed wording & RECOVERY_DEFAULT without inner jargon.
+        self.assertEqual(DETAILS["root_failed"], "主任务中途出错了。")
+        self.assertTrue(ExecutionOutcome("failed", "root_failed").failure_reply().startswith("本轮任务未全部完成。主任务中途出错了。"))
+        for inner in ("原生会话", "已验证公开回复", "可交付"):
+            self.assertNotIn(inner, RECOVERY_DEFAULT)
+        # Guardrail: IMP-006 AGY Chinese relogin guidance remains intact.
+        relogin = failure.failure_view(failed(failure_code="authentication_error", backend="agy"))
+        self.assertIn("Antigravity 登录已失效", relogin["title"])
+        self.assertIn("agy", relogin["title"])
 
     def test_a_click_queues_the_follow_up_once_the_topic_is_idle(self):
         from covey.app.submission import Submission

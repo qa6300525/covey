@@ -55,7 +55,8 @@ RECOVERY = {
                           "- 这个模型在当前账号里用不了，重试和“继续”都不会成功，机器人也不会自动重试。\n"
                           "- 点任务卡上的“🔁 换配置”换一个模型接着做。"),
 }
-RECOVERY_DEFAULT = "未取得可交付的已验证公开回复，原生会话不可续接。"
+RECOVERY_DEFAULT = ("这一轮没有可以发出的回复。需要继续时，在本话题再发一条消息（例如“继续”）：会开一个新会话，"
+                    "带上本话题最近的对话接着做。")
 RECOVERY_UNTOUCHED = "本轮在进入原会话前即中止，之前保存的会话仍保留，问题解决后可直接继续或重试。"
 # The line before a saved reply sent despite the failure, where the default wording misleads.
 NOTICE = {
@@ -101,7 +102,7 @@ DETAILS = {
     "child_aborted": "至少一个子任务已中止。",
     "child_unknown": "部分子任务的结束状态无法确认。",
     "settle_timeout": "主任务结束后的等待时间已到，子任务或后续处理未全部结束。",
-    "root_failed": "主任务后续执行失败。",
+    "root_failed": "主任务中途出错了。",  # Whenever in the turn: core/failure.py UNFINISHED says it so on the card.
     "root_incomplete": "主任务的完整结束状态无法确认。",
     "policy_refusal": "模型服务明确拒绝了本轮内容，已停止自动继续。",
     "policy_fallback": "模型服务报告了明确降级，已停止自动继续。",

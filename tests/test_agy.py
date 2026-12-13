@@ -1110,6 +1110,118 @@ class AgyCacheAndSummaryTests(unittest.TestCase):
                 backend.run(request)
             self.assertEqual(seen_turn, [{"BASE": "1", "HOME": str(root)}])
 
+    def test_agy_midway_bare_400_resumes_once_without_rerunning_side_effect_and_stops_on_second_400(self):
+        from types import SimpleNamespace
+        from covey.backends.agy import bridge as agy_bridge
+        from covey.core.harness import BridgeContext
+
+        sid = "6105fd4f-a282-440a-954d-0e9139635948"
+        err_id = f"{sid}-3017"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            calls = root / "agy-400-calls.jsonl"
+            side_effect = root / "side-effect.log"
+            fake_cli = root / "fake_agy_400.py"
+            fake_cli.write_text(
+                "import json, os, sys\n"
+                f"p, se = {str(calls)!r}, {str(side_effect)!r}\n"
+                "mode = os.environ['FAKE_MODE']\n"
+                "n = len(open(p).read().splitlines()) if os.path.exists(p) else 0\n"
+                "open(p, 'a').write(json.dumps({'argv': sys.argv[1:], 'stdin': sys.stdin.read()}) + '\\n')\n"
+                f"conv = sys.argv[sys.argv.index('--conversation') + 1] if '--conversation' in sys.argv else {sid!r}\n"
+                "print(json.dumps({'event': 'init', 'conversation_id': conv, 'init': {'cwd': '.', 'tools': []}}), flush=True)\n"
+                "if n == 0:\n"
+                "    open(se, 'a').write('ran-once\\n')\n"
+                "    print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': conv, 'step_index': 0, 'step_type': 'user_input', 'state': 'DONE'}}), flush=True)\n"
+                "    print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': conv, 'step_index': 1, 'step_type': 'tool', 'tool_name': 'run_command', 'state': 'DONE', 'tool_info': {'name': 'run_command', 'parameters': {'CommandLine': 'echo done'}}}}), flush=True)\n"
+                "    if mode == 'reasoned':\n"
+                "        err = 'INVALID_ARGUMENT (code 400): Unsupported mime_type video/mp4'\n"
+                "        print(json.dumps({'event': 'result', 'result': {'conversation_id': conv, 'status': 'ERROR', 'error': err}}), flush=True)\n"
+                "        sys.stderr.write('error: ' + err + '\\n')\n"
+                "    else:\n"
+                "        err = 'INVALID_ARGUMENT (code 400): Request contains an invalid argument.'\n"
+                "        print(json.dumps({'event': 'result', 'result': {'conversation_id': conv, 'status': 'ERROR', 'error': err}}), flush=True)\n"
+                "        sys.stderr.write('error: ' + err + '\\n')\n"
+                f"        sys.stderr.write('AGY_ERROR {{\"error_id\":\"{err_id}\",\"retryable\":false,\"short_error\":\"INVALID_ARGUMENT (code 400): Request contains an invalid argument.\"}}\\n')\n"
+                "    sys.exit(1)\n"
+                "if mode == 'fail_twice':\n"
+                "    err = 'INVALID_ARGUMENT (code 400): Request contains an invalid argument.'\n"
+                "    print(json.dumps({'event': 'result', 'result': {'conversation_id': conv, 'status': 'ERROR', 'error': err}}), flush=True)\n"
+                "    sys.stderr.write('error: ' + err + '\\n')\n"
+                f"    sys.stderr.write('AGY_ERROR {{\"error_id\":\"{err_id}\",\"retryable\":false,\"short_error\":\"INVALID_ARGUMENT (code 400): Request contains an invalid argument.\"}}\\n')\n"
+                "    sys.exit(1)\n"
+                "print(json.dumps({'event': 'result', 'result': {'conversation_id': conv, 'status': 'SUCCESS', 'response': '续跑成功', 'error': ''}}), flush=True)\n",
+                encoding="utf-8",
+            )
+            ctx = BridgeContext(
+                profile=None, workspace_name="ws", default_workdir=root, workdir=root, state_dir=root,
+                history_path=root / "history.jsonl", session_path=root / "sid", sessions_dir=root / "sessions",
+                model="gemini-4-neon", effort="", timeout=15, backend_cmd=[sys.executable, str(fake_cli)],
+                skip_permissions=True, options={"harness_id": "agy", "harness_label": "Antigravity"},
+            )
+
+            def run_case(mode):
+                calls.unlink(missing_ok=True)
+                side_effect.unlink(missing_ok=True)
+                notes = []
+                request = SimpleNamespace(
+                    context=ctx, prompt="hi", session_id=None, instructions="", publish=lambda *a, **kw: None,
+                    inputs=SimpleNamespace(run_id="00000000-0000-4000-8000-000000000040", attachments=(),
+                                           cancel_event=threading.Event(), progress=lambda *a, **kw: None),
+                    observers=SimpleNamespace(control=lambda c: None, session=lambda s: None, process=lambda p: None,
+                                              verified_reply=lambda r: None),
+                    emit=lambda name, data, cb=None: notes.append((name, data)),
+                )
+                env = {**os.environ, "FAKE_MODE": mode}
+                return agy_bridge.run_stream(request, [sys.executable, str(fake_cli)], "hi\n", env), notes
+
+            # 1) Bare 400 midway -> resumes same conversation once, never re-runs initial side-effect step.
+            res, notes = run_case("recover")
+            self.assertFalse(res.is_error, res.text)
+            self.assertEqual((res.text, res.session_id), ("续跑成功", sid))
+            self.assertEqual(side_effect.read_text(encoding="utf-8").splitlines(), ["ran-once"])
+            first, second = [json.loads(line) for line in calls.read_text(encoding="utf-8").splitlines()]
+            self.assertEqual(second["argv"][second["argv"].index("--conversation") + 1], sid)
+            self.assertIn("已经做完的仍然有效", second["stdin"])
+            self.assertTrue(any(k == "progress_note" and "400" in str(d.get("text")) for k, d in notes))
+
+            # 2) Second bare 400 -> ends as root_failed (never server_fault) with backend_error_id populated.
+            res2, _ = run_case("fail_twice")
+            self.assertTrue(res2.is_error)
+            self.assertEqual(res2.outcome.error_code, "root_failed")
+            self.assertEqual(res2.backend_error_id, err_id)
+            self.assertEqual(len(calls.read_text(encoding="utf-8").splitlines()), 2)
+
+            # 3) Reasoned 400 -> never retried even once.
+            res3, _ = run_case("reasoned")
+            self.assertTrue(res3.is_error)
+            self.assertEqual(res3.outcome.error_code, "root_failed")
+            self.assertEqual(len(calls.read_text(encoding="utf-8").splitlines()), 1)
+
+    def test_fault_re_word_boundary_and_stderr_middle_cut_and_error_id_masking(self):
+        from covey.app.runs import log_backend_failure
+        from covey.backends.agy import bridge as agy_bridge
+
+        # Gateway "Upstream error (400)" must NOT match "\bstream error" as server_fault.
+        self.assertEqual(agy_bridge.error_code("Upstream error (400): Unsupported mime_type 'video/mp4'"), "")
+        self.assertEqual(agy_bridge.error_code("stream error: connection reset"), "server_fault")
+
+        # AGY_ERROR step 401/429 inside error_id must not trigger AUTH_RE or LIMIT_RE, and error_id is extracted.
+        eid = "6105fd4f-a282-440a-954d-0e9139635948-401"
+        long_mid = "x" * 600
+        stderr = f'AGY_ERROR {{"short_error":"{long_mid}","retryable":false,"error_id":"{eid}"}}\n'
+        self.assertFalse(agy_bridge.auth_failure(stderr))
+        self.assertEqual(agy_bridge.error_id(stderr), eid)
+        cut_lines = agy_bridge.stderr_lines(stderr)
+        self.assertEqual(len(cut_lines), 1)
+        self.assertIn("中间省略", cut_lines[0])
+        self.assertIn(eid, cut_lines[0])
+        self.assertIn('"retryable":false', cut_lines[0])
+
+        logged = []
+        log_backend_failure(logged.append, 9, {"status": "failed", "code": "root_failed", "stderr": [stderr.strip()]})
+        self.assertTrue(any("中间省略" in line and eid in line for line in logged), logged)
+
 
 if __name__ == "__main__":
     unittest.main()

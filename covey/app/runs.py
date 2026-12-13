@@ -94,6 +94,7 @@ def log_backend_failure(log, job_id, data) -> None:
     """The ``backend_failure`` event (core/protocol.py) as log lines, in the task runner's log: one line of what failed and
     how the backend ended, then each of its last stderr lines. Only short plain values are written, whatever the event
     holds; never raises."""
+    from covey.core.text import cut_middle
     try:
         if not isinstance(data, dict):
             return
@@ -101,7 +102,7 @@ def log_backend_failure(log, job_id, data) -> None:
             "status", "code", "stage", "exception", "reason", "errno", "process_exit_code", "exit_code", "write_size",
             "write_offset") if type(data.get(name)) in (str, int))
         log(f"backend failure job=#{job_id} {facts}")
-        lines = [str(line)[:400] for line in data.get("stderr") or () if isinstance(line, str)]
+        lines = [cut_middle(line, 480, 120) for line in data.get("stderr") or () if isinstance(line, str)]
         for line in lines:
             log(f"backend stderr job=#{job_id} | {line}")
         if not lines:

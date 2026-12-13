@@ -74,7 +74,7 @@ from covey.core.result import MAX_REPLY_BYTES
 from covey.core.state import read_object, update_json
 from covey.core.steer import SteerRefused, keeps_running, refuse_steer, steer_text
 from covey.core.steps import AnswerNotes, Steps
-from covey.core.text import redact, tool_detail
+from covey.core.text import cut_middle, redact, tool_detail
 from covey.core.usage import TurnTokens
 
 DEFAULT_MODEL = ""  # agy's own default (its saved /model, else the account's).
@@ -116,11 +116,27 @@ WINDOW_RE = re.compile(r"\b(?:reset|refresh)\w*\s+(?:after|in|at|on)\b|\btry aga
 # "internal" in a sentence is none), and the words of an overload or a dropped connection (agy's own "There was a
 # network issue connecting to the server, please try again." among them).
 FAULT_CODES = re.compile(r"\b(?:UNAVAILABLE|INTERNAL|DEADLINE_EXCEEDED)\b|\(code 50[0234]\)")
+# "stream error" as a word of its own: a gateway's "Upstream error (400): … Unsupported mime_type 'video/mp4'" is its
+# upstream refusing the request, which a retry sends again as it was.
 FAULT_RE = re.compile(r"\b50[0234] (?:internal|bad gateway|service unavailable|gateway time-?out)|overloaded|"
                       r"high demand|temporarily unavailable|service unavailable|connection reset|\beconnreset\b|"
                       r"broken pipe|unexpected eof|\bgoaway\b|i/o timeout|tls handshake timeout|deadline exceeded|"
-                      r"stream (?:error|closed|disconnected|ended)|network (?:issue|error)|"
+                      r"\bstream (?:error|closed|disconnected|ended)|network (?:issue|error)|"
                       r"failed to start conversation|empty conversation id", re.I)
+# Google's NOT_FOUND once the conversation is under way: a passing fault of its server, retried once in the same
+# conversation (``lost_midway``). Before the conversation began it stays what the turn said.
+LOST_MIDWAY_RE = re.compile(r"\bNOT_FOUND\b|\(code 404\)")
+# Google's INVALID_ARGUMENT that names no reason, once the conversation is under way: one request lost, resumed once
+# in the same conversation (``lost_midway``); a second one ends as root_failed (never auto-retried). A 400 that names
+# its reason (tool schema, context window, region, unsupported mime_type) stays as it is and is never retried.
+BARE_400_RE = re.compile(r"\bINVALID_ARGUMENT \(code 400\): Request contains an invalid argument\."
+                         r"(?=[ \t]*(?:\(response may be truncated\))?[ \t]*(?:$|\"))", re.M)
+CODE_400_RE = re.compile(r"\(code 400\)")
+NOT_FOUND, BARE_400 = "not_found", "bare_400"
+# agy's AGY_ERROR line names the request that failed ("error_id":"<trajectory>-<step>"): its step number is no status
+# code (e.g. step 401 or 429). Stripped when scanning errors; shown on the failure card as 报错号 (``error_id``).
+ERROR_ID_RE = re.compile(r'"error_id"\s*:\s*"([^"]*)"')
+LINE_CHARS, LINE_TAIL = 400, 120
 INVALID_ARG_RE = re.compile(r"invalid model|not supported|unknown flag|unknown option|invalid argument", re.I)
 STARTUP_DELAYS = (1.5, 3.0, 5.0)
 # A safety block (Gemini's finish reasons and policy words): never a limit or a fault, whatever else the error says.
@@ -1536,7 +1552,7 @@ def stream_outcome(rows, rc, cancel_event, stderr=""):
         return "failed", "protocol_error"
     if status == "ERROR" or (rows.result is None and type(rc) is int and rc != 0):
         code = error_code(error) or (
-            error_code(str(stderr or "")) if rows.sid is None
+            error_code(ERROR_ID_RE.sub("", str(stderr or ""))) if rows.sid is None
             else ("authentication_error" if auth_failure(stderr) else "")
         )
         if code in RETRIED and cancel_event is not None and cancel_event.is_set():
@@ -1560,14 +1576,42 @@ def stream_outcome(rows, rc, cancel_event, stderr=""):
 
 
 def stderr_lines(stderr):
-    """agy's last lines of stderr for the failure log, credentials hidden and its sign-in URL left out."""
+    """agy's last lines of stderr for the failure log, credentials hidden and its sign-in URL left out; a long one cut in
+    its middle (LINE_CHARS), its end kept."""
     lines = [line for line in str(stderr or "").splitlines() if line.strip() and "oauth2" not in line]
-    return [redact(line)[:400] for line in lines[-STDERR_LINES:]]
+    return [cut_middle(redact(line), LINE_CHARS, LINE_TAIL) for line in lines[-STDERR_LINES:]]
 
 
 def auth_failure(stderr):
-    """Whether agy stopped before its turn for want of a login (it prints its sign-in URL on stderr)."""
-    return bool(AUTH_RE.search(stderr or ""))
+    """Whether agy stopped for want of a login (it prints its sign-in URL or auth error on stderr)."""
+    return bool(AUTH_RE.search(ERROR_ID_RE.sub("", stderr or "")))
+
+
+def bare_400(words) -> bool:
+    """Whether ``words`` name a 400 of Google's and every one of them is its INVALID_ARGUMENT with no reason (BARE_400_RE)."""
+    bare = len(BARE_400_RE.findall(words))
+    return bare > 0 and bare == len(CODE_400_RE.findall(words))
+
+
+def lost_midway(rows, stderr) -> str:
+    """Which model request of its conversation under way a failed process lost, '' for none: one answered NOT_FOUND
+    (LOST_MIDWAY_RE) or INVALID_ARGUMENT with no reason (``bare_400``), both of Google's server. The steps before it are
+    done and kept, so run_stream goes on in the same conversation once; a second one ends the turn, a NOT_FOUND as the
+    server fault ``outcome`` says it, a bare 400 as root_failed, not retried later."""
+    if rows.sid is None:
+        return ""
+    words = error_words(rows, stderr)
+    return NOT_FOUND if LOST_MIDWAY_RE.search(words) else BARE_400 if bare_400(words) else ""
+
+
+def error_id(stderr) -> str:
+    """The ``error_id`` agy's last AGY_ERROR line gives the failed request ("<trajectory>-<step>"), '' for none: the
+    failure card's 报错号, what Antigravity's side would look the request up by."""
+    for line in reversed(str(stderr or "").splitlines()):
+        found = ERROR_ID_RE.search(line) if "AGY_ERROR" in line else None
+        if found:
+            return found[1]
+    return ""
 
 
 # The last reply is the turn's whole answer: StreamRows.reply() takes only what the last process wrote.
@@ -1588,6 +1632,14 @@ MAX_MAP_RETRIES = 1
 MAP_RETRY_DELAY = 1.5
 MAP_RESUMED = ("（刚才那次模型请求 Antigravity 偶发没找到模型映射，Bridge 在同一个会话里接着做：已经做完的仍然有效，"
                f"没有命令被打断；上一条回复如果已经写完，把它完整地再写一遍。{WHOLE_REPLY}）")
+# One model request of the conversation answered NOT_FOUND (code 404), or INVALID_ARGUMENT (code 400) with no reason, by
+# Antigravity's server (lost_midway, LOST_WHAT says which): the conversation and its steps are whole, so it goes on once
+# in the same conversation.
+MAX_LOST = 1
+LOST_WHAT = {"not_found": "NOT_FOUND（404）", "bare_400": "INVALID_ARGUMENT（400，没说原因）"}
+LOST_RESUMED = ("（刚才那次模型请求被 Antigravity 的服务端回了 {what}，只丢了这一次请求，Bridge 在同一个会话里接着做："
+                f"已经做完的仍然有效，没有命令被打断；上一条回复如果已经写完，把它完整地再写一遍。{WHOLE_REPLY}）")
+LOST_NOTE = "Antigravity 服务端对一次模型请求回了 {what}，在同一个会话里接着做"
 # StallWatch (T1051): a process that printed nothing this long while none of its steps was under way is stopped, its
 # model request hung.
 STALL_SWITCH = "COVEY_AGY_STALL_MINUTES"
@@ -1920,25 +1972,34 @@ def _holding_agy_quota(state_dir, model: str, now: float | None = None) -> dict 
 
 
 def error_words(rows, stderr) -> str:
-    """What agy said of a failure: its result's ``error`` and the error lines of its stderr (``AGY_ERROR``, ``error:``)."""
-    lines = [line for line in str(stderr or "").splitlines() if re.match(r"\s*(?:AGY_ERROR|error)\b", line, re.I)]
+    """What agy said of a failure: its result's ``error`` and the error lines of its stderr (``AGY_ERROR``, ``error:``),
+    without AGY_ERROR's error_id field (whose step number is not an HTTP status code)."""
+    lines = [ERROR_ID_RE.sub("", line) for line in str(stderr or "").splitlines()
+             if re.match(r"\s*(?:AGY_ERROR|error)\b", line, re.I)]
     return "\n".join([str((rows.result or {}).get("error") or ""), *lines[-STDERR_LINES:]]).strip()
 
 
 def outcome(rows, rc, stderr, cancel_event, listed_model=""):
-    """``stream_outcome``, with a process that ended before its conversation for want of a login said as one, and one
-    that said nothing of its own whose stderr names a safety block or a model the account cannot use said as that."""
+    """``stream_outcome``, with a process that ended for want of a login said as ``authentication_error``, one that said
+    nothing of its own whose stderr names a safety block, region block or unusable model said as that, and, its
+    conversation under way, a NOT_FOUND of Google's (LOST_MIDWAY_RE) as a passing server fault. A bare INVALID_ARGUMENT
+    stays as it was said (``lost_midway``)."""
     status, code = stream_outcome(rows, rc, cancel_event, stderr=stderr)
+    cancelled = cancel_event is not None and cancel_event.is_set()
     if code in ("process_exit", "root_incomplete", "root_failed") and auth_failure(stderr):
         code = "authentication_error"
     elif status == "failed" and code in UNSAID:
-        said = error_code(error_words(rows, stderr))
-        code = said if said in ("policy_refusal", "model_unavailable", "region_blocked", "authentication_error") else code
+        words = error_words(rows, stderr)
+        said = error_code(words)
+        if said in ("policy_refusal", "model_unavailable", "region_blocked", "authentication_error"):
+            code = said
+        elif not said and rows.sid is not None and LOST_MIDWAY_RE.search(words) and not cancelled:
+            code = "server_fault"
     if code == "model_unavailable" and rows.sid is None and listed_model:
         # agy's startup selector can temporarily omit a slug that its own 'models' command supplied.
         miss = f"model {listed_model} is not recognized as a known model or custom model in settings"
         if miss in error_words(rows, stderr):
-            if cancel_event is not None and cancel_event.is_set():
+            if cancelled:
                 return "cancelled", "cancelled"
             code = "server_fault"
     return status, code
@@ -1982,9 +2043,10 @@ def said_words(rows, stderr, rc=None) -> str:
     return said_of(said)
 
 
-def failed_turn(result, ctx, code, words, reset, now, said=""):
-    """``result`` of a failed turn with its words (``failure_words``) and a spent quota's reset (``limit.reset_at``),
-    and that quota held on single-login machines (``accounts.hold``); any other result as it is."""
+def failed_turn(result, ctx, code, words, reset, now, said="", ref=""):
+    """``result`` of a failed turn with its words (``failure_words``), what agy said (``said``) and the failed request's
+    ``error_id`` (``ref``), and a spent quota's reset (``limit.reset_at``), and that quota held on single-login machines
+    (``accounts.hold``); any other result as it is."""
     if not result.is_error:
         return result
     detail = result.failure_detail or failure_words(ctx, code, words, reset, now)
@@ -1992,7 +2054,7 @@ def failed_turn(result, ctx, code, words, reset, now, said=""):
     if (code == "quota_exhausted" and reset and not device_of(ctx)
             and not accounts.configured() and extensions.hook("agy_turn") is None):
         accounts.hold(ctx.state_dir, ctx.model, reset, now)
-    return dataclasses.replace(result, failure_detail=detail, limit=limit, backend_said=said)
+    return dataclasses.replace(result, failure_detail=detail, limit=limit, backend_said=said, backend_error_id=ref)
 
 
 def _can_startup_retry(rows, adapter, status, code, stderr) -> bool:
@@ -2030,6 +2092,7 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model=""):
     switches = 0
     startup_retries = 0
     map_retries = 0
+    lost = 0
     stall, stalls, hung = (0.0 if device_of(ctx) else stall_seconds()), 0, False
     try:
         request.observers.control(control)
@@ -2096,6 +2159,17 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model=""):
                 adapter.stopped(now)
                 adapter.emit("progress_note", {"id": f"agy-model-map-{map_retries}", "received_at": now,
                                                "text": "Antigravity 偶发丢模型映射，正在自动重试一次"})
+                continue
+            what = (lost_midway(rows, stderr) if status == "failed" and (code == "server_fault" or code in UNSAID)
+                    and lost < MAX_LOST and not cancel_event.is_set() and not control.closing else "")
+            if what:
+                lost, said = lost + 1, LOST_WHAT[what]
+                argv, stdin = next_words(rows, argv, stdin, LOST_RESUMED.format(what=said))
+                rows = StreamRows(request, adapter, rows.sid, control, resumed=True)
+                now = time.time()
+                adapter.stopped(now)
+                adapter.emit("progress_note", {"id": f"agy-lost-{lost}", "text": LOST_NOTE.format(what=said),
+                                               "received_at": now})
                 continue
             switched_env = False
             if switch is not None and switches < MAX_SWITCHES and status == "failed" and code in SWITCHED:
@@ -2199,7 +2273,7 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model=""):
     said = ("" if status != "failed" else said_words(rows, stderr, rc) if not (hung and code == "server_fault")
             else STALL_SAID.format(n=stalls + 1, quiet=quiet_words(stall)) if stalls
             else STALL_SAID_ONCE.format(quiet=quiet_words(stall)))
-    return failed_turn(result, ctx, code, words, reset, now, said)
+    return failed_turn(result, ctx, code, words, reset, now, said, error_id(stderr) if status == "failed" else "")
 
 
 HARNESS_REGISTRY.register("agy", AntigravityBackend)
