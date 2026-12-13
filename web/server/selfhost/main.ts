@@ -16,7 +16,9 @@ import { AuthService } from './auth.service';
 import { apiGuard, openapiGuard, publicGuard, securityHeaders, stripPlatformHeaders, type PublicRequest } from './guards';
 import { backupHandler, healthHandler, type HealthState, type PublicHealth } from './routes';
 import { ensureSelfSigned, loadProvided, type TlsMaterial } from './tls';
+import { createStaticCompressMiddleware } from './static-compress';
 import { selfhostAppModule } from './selfhost.module';
+import { apiGzipMiddleware } from '../modules/workbench/workbench.gzip';
 import { loadServedBuild } from '../modules/workbench/workbench.webbuild';
 
 async function bootstrap(): Promise<void> {
@@ -43,8 +45,16 @@ async function bootstrap(): Promise<void> {
   app.useBodyParser('json', { limit: '2mb' });
   app.useBodyParser('urlencoded', { extended: true, limit: '2mb' });
   app.use(apiGuard(app.get(AuthService)));
-  app.useStaticAssets(cfg.staticDir, { index: false, maxAge: '1h', setHeaders: (res, path) => {
-    if (path.includes('/assets/')) res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  // /api/* 自动 Gzip（跳过 SSE、Range、/api/uploads 与 /openapi）
+  app.use('/api', apiGzipMiddleware);
+  // 静态资源优先协商 .br/.gz 伴随文件，缺失时按需压缩，跳过 Range
+  app.use(createStaticCompressMiddleware(cfg.staticDir));
+  app.useStaticAssets(cfg.staticDir, { index: false, maxAge: '1h', setHeaders: (res, filePath) => {
+    if (filePath.includes('/assets/')) res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+    if (filePath.endsWith('.webmanifest')) {
+      res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+      res.setHeader('Cache-Control', 'public, max-age=0, must-revalidate');
+    }
   } });
   if (!keys.current()) log.warn('没有开放接口密钥（COVEY_WEB_KEY_FILE 或 COVEY_WEB_OPENAPI_KEY）：/openapi 会拒绝所有请求');
   await app.init();

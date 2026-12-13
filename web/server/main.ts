@@ -6,17 +6,23 @@ import { __express as hbsExpressEngine } from 'hbs';
 
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import { AppModule } from './app.module';
-import { createManifestMiddleware } from './modules/view/manifest';
+import { createManifestMiddleware, normalizePublicBase } from './modules/view/manifest';
+import { API_GZIP_THRESHOLD, createApiGzipMiddleware } from './modules/workbench/workbench.gzip';
 import { loadServedBuild } from './modules/workbench/workbench.webbuild';
 
 async function bootstrap() {
   const app = await NestFactory.create<NestExpressApplication>(AppModule, {
     abortOnError: process.env.NODE_ENV !== 'development',
   });
+  const basePrefix = normalizePublicBase(process.env.CLIENT_BASE_PATH);
   app.use(createManifestMiddleware(join(process.cwd(), 'dist/client'), process.env.CLIENT_BASE_PATH));
   await configureApp(app, { 
     disableSwagger: true,
   });
+  // /api/* 自动 Gzip（跳过 SSE、Range、/api/uploads、/api/__platform__ 与 /openapi）
+  const apiGzip = createApiGzipMiddleware(API_GZIP_THRESHOLD, basePrefix);
+  app.use(basePrefix ? `${basePrefix}/api` : '/api', apiGzip);
+  if (basePrefix) app.use('/api', apiGzip);
   const logger = new Logger('Bootstrap');
   const host = process.env.SERVER_HOST || 'localhost';
   const port = Number(process.env.SERVER_PORT || '3000');
