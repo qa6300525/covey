@@ -297,24 +297,26 @@ def _lock_for_path(path: Path) -> threading.RLock:
     return resource_lock("record", path.absolute())
 
 
+_MADE_FOLDERS = set()  # The jobs folders this process made sure of (``jobs_dir``).
+_READ_FOLDERS = _MADE_FOLDERS  # Legacy alias kept for callers/tests inspecting the cache.
+
+
 def jobs_dir(state_dir: Path) -> Path:
+    """<state>/jobs, made (private, 0700) the first time this process reads or writes the records, not with a mkdir and a chmod
+    on the network disk every time. Reads did that about a hundred times a second for the web page's quick look (2026-12-01),
+    and each record write did it twice: the chmod waits for the folder's lock, which a listing of its 14,000 records holds for
+    seconds (2026-12-12: marking the answered task continued took 33 s). A record written after the folder was removed makes
+    it again (core/state.py write_private_text ``remake``, the lock's folder in core/locks.py)."""
     path = state_dir / "jobs"
-    ensure_private_dir(path)
+    if path not in _MADE_FOLDERS:
+        ensure_private_dir(path)
+        _MADE_FOLDERS.add(path)
     return path
-
-
-_READ_FOLDERS = set()  # The jobs folders this process made sure of for its reads (``records_dir``).
 
 
 def records_dir(state_dir: Path) -> Path:
-    """<state>/jobs for a read of the records: made (private, 0700) the first time this process reads them, not with a mkdir and
-    a chmod on the network disk for every read (2026-12-01 T1083: about a hundred a second from the web page's quick look, each
-    chmod a write the disk serves after everything else). A writer still goes through ``jobs_dir``."""
-    path = state_dir / "jobs"
-    if path not in _READ_FOLDERS:
-        ensure_private_dir(path)
-        _READ_FOLDERS.add(path)
-    return path
+    """<state>/jobs for a read of the records: ``jobs_dir``, by the name its readers use."""
+    return jobs_dir(state_dir)
 
 
 def job_key(message_id: str, job_id: int | str) -> str:
@@ -560,8 +562,8 @@ def select_job_records(state_dir: Path, where, *, log=None, narrow=None, **filte
     A record ``where`` raises on is left out; ``log`` hears of it once (JsonDirectoryStore.query).
     ``filters`` narrow by indexed fields first (status=RUNNING): only those records are read. ``narrow`` also, by a
     test of the indexed and carried fields (core/store.py CARRIED: ``updated_at``) that ``where`` implies."""
-    records = [record for _, record in directory_store(records_dir(state_dir)).query(where, log=log, narrow=narrow,
-                                                                                    **filters)]
+    records = [record for _, record in directory_store(jobs_dir(state_dir)).query(where, log=log, narrow=narrow,
+                                                                                 **filters)]
     records.sort(key=lambda item: (str(item.get("updated_at") or item.get("created_at") or ""),
                                   int(item.get("job_id") or 0)), reverse=True)
     return records
@@ -575,13 +577,13 @@ def running_job_records(state_dir: Path) -> list[dict[str, Any]]:
 
 def max_job_id(state_dir: Path) -> int:
     """The largest job number of any record, 0 without one; from the index, no record is read."""
-    return directory_store(records_dir(state_dir)).max_field("job_id")
+    return directory_store(jobs_dir(state_dir)).max_field("job_id")
 
 
 def topic_job_records(state_dir: Path, topic_id: str, **filters) -> list[dict[str, Any]]:
     """One topic's job records, narrowed by indexed fields (chat_id, job_id, status). Copies only
     those: a full list copies every record, about 0.3 s for the live 774."""
-    return [record for _, record in directory_store(records_dir(state_dir)).query(topic_id=topic_id, **filters)]
+    return [record for _, record in directory_store(jobs_dir(state_dir)).query(topic_id=topic_id, **filters)]
 
 
 def find_job_record(state_dir: Path, ref: str) -> dict[str, Any] | None:

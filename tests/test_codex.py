@@ -10,6 +10,7 @@ import dataclasses
 import json
 import os
 import queue
+import signal
 import subprocess
 import sys
 import tempfile
@@ -435,10 +436,12 @@ class CodexVerifiedReplyTests(CodexRunCase):
         reader = mock.Mock()
         reader.is_alive.return_value = False
         rpc.readers = [reader]
-        self.assertTrue(rpc.close())
-        self.assertFalse(rpc.accepting_input)
-        reader.is_alive.return_value = True
-        self.assertFalse(rpc.close())
+        with mock.patch("covey.backends.codex.rpc.kill_leftovers") as leftovers:  # A stand-in process: no group.
+            self.assertTrue(rpc.close())
+            self.assertFalse(rpc.accepting_input)
+            reader.is_alive.return_value = True
+            self.assertFalse(rpc.close())
+        leftovers.assert_called_with(rpc.process)  # What the app server's commands left goes with it.
 
     def test_unconfirmed_steer_invalidates_without_replaying(self):
         rpc = FakeRpc([finished()])
@@ -644,6 +647,31 @@ for line in sys.stdin:
                 time.sleep(0.05)
             else:
                 self.fail("the app server's child outlived close()")
+
+    def test_closing_an_app_server_that_exited_still_kills_what_its_commands_left_in_its_group(self):
+        # UP-02 (d63976b2): close() returned without signalling the group once the app server itself had exited,
+        # leaving any daemon or command it started in that process group running.
+        from support.processes import wait_gone
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "left-pid"
+            child_code = (f"import os, pathlib, time; pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
+                          "time.sleep(60)")
+            agent_code = ("import pathlib, subprocess, sys, time\n"
+                          f"subprocess.Popen([sys.executable, '-c', {child_code!r}], stdin=subprocess.DEVNULL, "
+                          "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                          f"f=pathlib.Path({str(pid_file)!r})\n"
+                          "while not (f.exists() and f.read_text()): time.sleep(.01)\n")
+            rpc = AppServer([sys.executable, "-c", agent_code], Path.cwd(), os.environ.copy())
+            try:
+                rpc.process.wait(timeout=10)  # The app server itself is gone; what it started is not.
+                self.assertTrue(rpc.close())
+                self.assertTrue(wait_gone(pid_file, timeout=3))
+            finally:
+                if pid_file.exists():
+                    try:
+                        os.kill(int(pid_file.read_text().strip()), signal.SIGKILL)
+                    except (OSError, ValueError):
+                        pass
 
     def test_transport_exit_unblocks_pending_request_without_replay(self):
         rpc = AppServer([sys.executable, "-c", "import sys;sys.stdin.readline()"], Path.cwd(), os.environ.copy())

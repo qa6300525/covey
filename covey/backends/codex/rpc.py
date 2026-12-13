@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 
-from covey.core.process import device_of, spawn_process, stop_group
+from covey.core.process import device_of, kill_leftovers, spawn_process, stop_group
 from covey.core.text import redact
 from covey.core.reply_state import ReplyError, failure_text
 from covey.core.result import is_identifier
@@ -212,9 +212,10 @@ class AppServer:
             try:
                 self.process.stdin.close()
                 self.process.wait(timeout=self.CLOSE_GRACE)
-            except (OSError, subprocess.TimeoutExpired):
+            except (OSError, ValueError, subprocess.TimeoutExpired):
                 # Commands and MCP servers the app server started share its process group.
                 stop_group(self.process, self.CLOSE_GRACE)
+        kill_leftovers(self.process)
         for reader in self.readers:
             reader.join(timeout=1)
         self.cleanup_confirmed = (type(self.process.poll()) is int

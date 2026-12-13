@@ -64,7 +64,7 @@ class QuestionTest(QuestionFixture, unittest.TestCase):
         self.assertEqual(json.loads(self.path.read_text())["status"], "cancelled")
         self.rpc.answer.assert_not_called()
         self.app.questions.dispatch_question_event(self.ctx_topic, self.job, "cancel_questions", {}, None)
-        self.assertEqual(painted, ["submitting", "cancelled"])
+        self.assertEqual(painted, ["cancelled"])
 
     def test_multiple_selection_and_freeform_are_preserved(self):
         self.record['questions'][0]['multiple'] = True

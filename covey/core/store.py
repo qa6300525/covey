@@ -1,6 +1,7 @@
 """Indexed JSON records with legacy-compatible reads and isolated invalid files."""
 from __future__ import annotations
 
+import atexit
 import copy
 import itertools
 import json
@@ -28,6 +29,20 @@ JOURNAL = ".journal"  # Not *.json: Path.glob('*.json') matches dot files too.
 JOURNAL_MAX_BYTES = 1024 * 1024  # Rotate .journal atomically once it reaches 1 MiB.
 JOURNALED = frozenset({"jobs", "questions", "held-notes"})
 LIST_SECONDS = 60.0  # A full listing still runs this often: for a write the journal missed (a hand edit).
+# Only a process that saves .index (the Bridge) lists for that; the others take a newer .index instead (_swept).
+INDEX_SECONDS = 30.0
+RELIST = "!"
+MARK_MISSES = True
+# The notes are appended by one thread of each process (_Notes), not by the writer, which returns once its record is
+# on the disk: an append opens the journal with O_CREAT, which waits for the folder's lock while another process lists
+# the folder, and with 14,000 job records on NFS that held the answer to a question 76 s (2026-12-11) and 33 s
+# (2026-12-12) before its follow-up was queued. A folder's notes waiting meanwhile go in one append, in the order
+# written. Past PENDING_MAX of them in one folder they are dropped for a RELIST, as a failed append is.
+PENDING_MAX = 10000
+# How long a handoff to another process waits for this one's notes (flush_notes): a task runner's done.json and its
+# exit, any process's exit. A process killed before its notes are written leaves those records to the next listing.
+FLUSH_SECONDS = 5.0
+_missed = set()  # The folders (str) where a note of this process failed or was dropped and no RELIST was written since.
 INDEX = ".index"  # JsonDirectoryStore.save_index; not *.json either.
 INDEXED = ('topic_id', 'chat_id', 'job_id', 'status', 'request_id')  # The fields a query can filter on.
 # Fields kept beside INDEXED (in .index too) for ``narrow``, a query's cheap test on them before any record is read;
@@ -98,30 +113,138 @@ def _rotate_journal(folder: Path, name: str) -> None:
                 pass
 
 
+class _Notes:
+    """This process's journal notes not yet appended, and the one thread that appends them (note_change), there while
+    there are some."""
+
+    def __init__(self):
+        self.cond = threading.Condition()  # Guards what is here, and _missed.
+        self.pending: dict[str, tuple[Path, dict[str, None]]] = {}  # Folder (str) -> (folder, its names in order).
+        self.flying: dict[str, tuple[str, ...]] = {}  # Folder (str) -> the names of the append under way.
+        self.noted = 0  # Notes taken so far.
+        self.written = 0  # The notes up to this one are appended, or left to a RELIST.
+        self.running = False  # A run (_run) is appending; it ends once nothing is left, and the next note starts one.
+
+    def add(self, folder: Path, name: str):
+        key = str(folder.absolute())
+        with self.cond:
+            entry = self.pending.get(key)
+            if entry is None:
+                entry = self.pending[key] = (folder, {})
+            names = entry[1]
+            if len(names) >= PENDING_MAX and name not in names:
+                names.clear()  # Too far behind the disk: the readers list the folder instead.
+                if MARK_MISSES:
+                    _missed.add(key)
+            names[name] = None
+            self.noted += 1
+            if self.running:
+                return
+            self.running = True
+        try:
+            threading.Thread(target=self._run, daemon=True, name="store-journal").start()
+        except RuntimeError:  # No new thread (the interpreter is shutting down): this writer appends, as before.
+            self._run()
+
+    def _run(self):
+        try:
+            while self._round():
+                pass
+        except BaseException:
+            with self.cond:
+                self.running = False  # The next note starts another run.
+            raise
+
+    def _round(self) -> bool:
+        """Append one batch of what is noted; False, with ``running`` cleared in the same hold of ``cond``, when nothing is
+        left: a note after that starts another run."""
+        with self.cond:
+            if not self.pending:
+                self.running = False
+                return False
+            batch, self.pending, upto = self.pending, {}, self.noted
+            self.flying = {key: tuple(names) for key, (_, names) in batch.items()}
+        try:
+            for key, (folder, _) in batch.items():
+                self._append(folder, key, self.flying[key])
+        finally:  # Also when one raised (its folder is marked): a flush never waits on it for ever.
+            with self.cond:
+                self.flying = {}
+                self.written = max(self.written, upto)
+                self.cond.notify_all()
+        return True
+
+    def unwritten(self, folder: Path) -> set:
+        """The names this process noted in ``folder`` that the journal may not have yet: a store of this process reads
+        them again with the journal's new lines, as another process will once they are appended."""
+        key = str(folder.absolute())
+        with self.cond:
+            entry = self.pending.get(key)
+            return set(self.flying.get(key, ())) | (set(entry[1]) if entry is not None else set())
+
+    def _append(self, folder: Path, key: str, names: tuple[str, ...]):
+        with self.cond:  # Taken now: a note dropped while this append runs marks the folder again, for the next one.
+            missed = MARK_MISSES and key in _missed
+            _missed.discard(key)
+        payload = ((RELIST + "\n" if missed else "") + "".join(f"{item}\n" for item in names)).encode()
+        ok = False
+        rotate = False
+        try:
+            # Opened without O_CREAT while it is there: an O_CREAT open takes the folder's lock, which a listing of the
+            # folder on this machine holds for as long as it takes (7-28 s for 14,000 job records on NFS).
+            try:
+                fd = os.open(folder / JOURNAL, os.O_WRONLY | os.O_APPEND)
+            except FileNotFoundError:
+                fd = os.open(folder / JOURNAL, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+            try:
+                os.write(fd, payload)
+                if JOURNAL_MAX_BYTES > 0 and os.fstat(fd).st_size >= JOURNAL_MAX_BYTES:
+                    rotate = True
+            finally:
+                os.close(fd)
+            if rotate and names:
+                _rotate_journal(folder, names[-1])
+            ok = True
+        except OSError:
+            pass  # Marked below: this process's next note of the folder writes RELIST, and readers list it then.
+        finally:
+            if not ok and MARK_MISSES:
+                with self.cond:
+                    _missed.add(key)
+
+    def flush(self, timeout: float) -> bool:
+        """Wait at most ``timeout`` seconds for the notes taken so far; whether they are written."""
+        with self.cond:
+            upto = self.noted
+            if self.written >= upto:
+                return True
+            return self.cond.wait_for(lambda: self.written >= upto, timeout)
+
+
+_notes = _Notes()
+os.register_at_fork(after_in_child=_notes.__init__)  # A forked child has no notes or thread: its parent appends them.
+atexit.register(lambda: _notes.flush(FLUSH_SECONDS))
+
+
 def note_change(folder, name):
-    """A writer's note that it wrote record ``name`` in ``folder``, for the folders that keep a journal.
-    One short append (2-4 ms on NAS); if it fails, readers see the write at their next full listing."""
+    """A writer's note that it wrote record ``name`` in ``folder``, for the folders that keep a journal: appended by this
+    process's journal thread (_Notes), not waited for; the listeners hear of it at once. If an append fails, readers
+    catch up at the next listing or once this process's next note writes RELIST."""
     folder = Path(folder)
     if folder.name not in JOURNALED:
         return
-    rotate = False
-    try:
-        fd = os.open(folder / JOURNAL, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
-        try:
-            os.write(fd, (name + "\n").encode())
-            if JOURNAL_MAX_BYTES > 0 and os.fstat(fd).st_size >= JOURNAL_MAX_BYTES:
-                rotate = True
-        finally:
-            os.close(fd)
-        if rotate:
-            _rotate_journal(folder, name)
-    except OSError:
-        pass
+    _notes.add(folder, name)
     for callback in tuple(_listeners):
         try:
             callback(folder.name, name)
         except Exception:  # noqa: BLE001 - a listener never fails a write
             pass
+
+
+def flush_notes(timeout=FLUSH_SECONDS) -> bool:
+    """Wait at most ``timeout`` seconds until the journal has this process's notes so far: before a handoff after which
+    another process looks for those records by the journal (a task runner's done.json). Whether it has them."""
+    return _notes.flush(timeout)
 
 
 _ORIG_JSON_LOADS = json.loads
@@ -184,6 +307,9 @@ class JsonDirectoryStore:
         self.journal = None  # (inode, offset) of the journal read up to; None: list instead.
         self.listed_at = 0.0
         self.seeded = False  # .index tried (_seed).
+        self.index_at = 0.0  # ``saved_at`` of the .index taken last (_seed, _swept), or saved last (save_index).
+        self.index_file = None  # (inode, mtime_ns) of the .index file read last: _swept reads no other one twice.
+        self.keeps_index = False  # This process saves .index (save_index): it lists the folder itself, never takes one.
         self.version, self.saved, self.saved_at = 0, -1, 0.0
         self.index = {}
         self.invalid = set()
@@ -417,13 +543,16 @@ class JsonDirectoryStore:
             self.known = True
         found = self._from_journal(now, journal, written, listed_at)
         if found is not None:
-            names, position = found
+            names, position, swept = found
 
             def caught_up():
                 self.journal = position
+                if swept is not None:  # As if listed when the .index taken was saved, as _seed takes one.
+                    self.listed_at, self.index_at = now - max(0.0, time.time() - swept), max(self.index_at, swept)
                 settle()
             self._fetch([self.directory / name for name in names], again=True, always=bool(names), settle=caught_up)
-            timing.add("journal", f"{self.directory.name}:{round((time.monotonic() - now) * 1000)}")
+            timing.add("journal" if swept is None else "swept",
+                       f"{self.directory.name}:{round((time.monotonic() - now) * 1000)}")
             return
         # A rescan reads only the files whose inode changed: every writer replaces a record whole
         # (write_private_text renames a new file over it), and this NAS never reuses an inode
@@ -460,11 +589,12 @@ class JsonDirectoryStore:
             if not self.journaled or self.fields or self.invalid:
                 return
         try:
-            saved = fast_json.loads((self.directory / INDEX).read_bytes())
+            saved, self.index_file = self._index_file()
             position = tuple(saved["journal"])
             entries = {name: (int(inode), dict(fields)) for name, (inode, fields) in saved["entries"].items()
                        if _record_name(name)}
-            age = max(0.0, time.time() - float(saved["saved_at"]))
+            saved_at = float(saved["saved_at"])
+            age = max(0.0, time.time() - saved_at)
             position = (int(position[0]), int(position[1]))
         except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
             return
@@ -473,13 +603,14 @@ class JsonDirectoryStore:
                 return
             self.fields = {name: fields for name, (_, fields) in entries.items()}
             self.inodes = {name: inode for name, (inode, _) in entries.items()}
-            self.journal, self.listed_at = position, now - age
+            self.journal, self.listed_at, self.index_at = position, now - age, saved_at
             self._reindex()
 
-    def save_index(self, every=30.0):
+    def save_index(self, every=INDEX_SECONDS):
         """Write .index when something changed since the last one, at most every ``every`` seconds; the
         Bridge does, for the processes it starts (_seed). Whether it wrote one."""
         with self.lock:
+            self.keeps_index = True
             now = time.monotonic()
             if (not self.journaled or self.journal is None or self.written is None or self.version == self.saved
                     or now - self.saved_at < every):
@@ -490,7 +621,7 @@ class JsonDirectoryStore:
                      "entries": {name: [self.inodes[name], fields] for name, fields in self.fields.items()
                                  if name in self.inodes}}
             version = self.version
-            self.saved_at = now
+            self.saved_at, self.index_at = now, saved["saved_at"]
         raw = fast_json.dumps_bytes(saved)
         atomic_write_bytes(self.directory / INDEX, raw, prefix=INDEX + ".", notify=False)
         with self.lock:
@@ -516,13 +647,24 @@ class JsonDirectoryStore:
         return stat.st_ino, stat.st_size
 
     def _from_journal(self, now, position, written, listed_at):
-        """(names, position): the records written since ``position`` (where the journal was read up to), from the
-        journal's new lines and this process's own writes (``written``), and where it is read up to now; None when
-        the directory must be listed instead: no journal (yet), LIST_SECONDS passed, or the journal was replaced
-        or cut. Reads the disk: never under ``lock``."""
-        if position is None or written is None or now - listed_at > LIST_SECONDS:
+        """(names, position, swept): the records written since ``position`` (where the journal was read up to), from the
+        journal's new lines and this process's own writes (``written``), where it is read up to now, and, once
+        LIST_SECONDS passed, the ``saved_at`` of the newer .index whose changes (_swept) are among the names (None
+        before). None when the directory must be listed instead: no journal (yet), LIST_SECONDS passed and no newer
+        .index of this journal to take, or the journal was replaced or cut. Reads the disk: never under ``lock``."""
+        if position is None or written is None:
             return None
+        # Before the journal is read: a note appended meanwhile is either among these or in the lines read.
+        unwritten = _notes.unwritten(self.directory)
         inode, offset = position
+        swept = None
+        if now - listed_at > LIST_SECONDS:
+            swept = self._swept(inode)
+            # One that took .index and keeps none lists only once no newer one came for longer than the Bridge takes to
+            # list and save one (an idle Bridge saves one after each listing alone); one that never took one, as before.
+            borrowed = not self.keeps_index and self.index_at > 0
+            if swept is None and (not borrowed or now - listed_at > LIST_SECONDS + INDEX_SECONDS):
+                return None
         path = self.directory / JOURNAL
         try:
             stat = os.stat(path)
@@ -538,8 +680,45 @@ class JsonDirectoryStore:
         except OSError:
             return None
         end = data.rfind(b"\n") + 1  # A line still being appended is read next time, whole.
-        names = {name for name in data[:end].decode("utf-8", "replace").splitlines() if _record_name(name)}
-        return names | written, (inode, offset + end)
+        lines = data[:end].decode("utf-8", "replace").splitlines()
+        if RELIST in lines:  # A writer's note failed before this line: what it missed is found by a listing.
+            return None
+        names = {name for name in lines if _record_name(name)} | written | unwritten
+        if swept is None:
+            return names, (inode, offset + end), None
+        return names | swept[0], (inode, offset + end), swept[1]
+
+    def _swept(self, inode):
+        """(names, saved_at) from a .index newer than the one this store took last, of the journal ``inode``: the records
+        whose inode there differs from the one known here, or that it has and this store does not know, or that this
+        store knows and it has not; read again by name, they bring this store as far as the listing behind that .index.
+        None when there is none newer, or this process keeps .index itself: then it lists the folder."""
+        with self._held():
+            if self.keeps_index:
+                return None
+            taken, read = self.index_at, self.index_file
+        try:
+            stat = os.stat(self.directory / INDEX)
+            if (stat.st_ino, stat.st_mtime_ns) == read:  # The one read last: a stat, not the whole file, each query meanwhile.
+                return None
+            saved, self.index_file = self._index_file()
+            saved_at = float(saved["saved_at"])
+            if saved_at <= taken or int(saved["journal"][0]) != inode:
+                return None
+            entries = {name: int(entry[0]) for name, entry in saved["entries"].items() if _record_name(name)}
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
+            return None
+        with self._held():
+            names = {name for name, ino in entries.items() if self.inodes.get(name) != ino}
+            names.update(name for name in self.fields if name not in entries)
+            names.update(name for name in self.invalid if name not in entries)
+        return names, saved_at
+
+    def _index_file(self):
+        """(what .index holds, (inode, mtime_ns) of the file read)."""
+        with open(self.directory / INDEX, "rb") as handle:
+            stat = os.fstat(handle.fileno())
+            return fast_json.loads(handle.read()), (stat.st_ino, stat.st_mtime_ns)
 
     def _reread(self, names):
         """Re-read only ``names`` (written since they were read); the rest stays."""

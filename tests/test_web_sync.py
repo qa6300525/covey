@@ -10,6 +10,7 @@ import dataclasses
 import datetime
 import json
 import os
+import re
 import threading
 import time
 import unittest
@@ -3054,3 +3055,58 @@ class RoomTest(WebCase):
             self.assertEqual(len(created[1].calls), 2)
             client.close()
             self.assertTrue(created[1].closed)
+
+
+class AnswerLaneTest(WebCase):
+    def test_an_answers_new_turn_holds_its_topics_lane_no_longer_than_the_ack_and_a_stop_waits_for_it(self):
+        """UP-10② (bdae171f): queuing a web answer's continuation runs on beside:<lane> so later topic ops like seen
+        are not stalled behind it, while stop/switch still wait for the continuation to queue, card repaint runs after
+        continuation, and touch_once logs web op answer seq=1 follow_up=...ms next=...ms."""
+        from covey.app import card_lanes
+
+        def wait_until(pred, timeout=5.0):
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                if pred():
+                    return True
+                time.sleep(0.01)
+            return pred()
+
+        self.topic()
+        self.question()
+        self.sync.push_once(T0)
+        queuing, release, order = threading.Event(), threading.Event(), []
+        self.addCleanup(release.set)
+
+        def submit(ctx, chat, token, fields, event):
+            def queue_turn():
+                queuing.set()
+                release.wait(5)
+                order.append("turn queued")
+
+            card_lanes.after_ack(queue_turn)
+            card_lanes.after_ack(lambda: order.append("card painted"), beside=True)
+
+        self.app.questions.submit_answer = submit
+        self.web.op("answer", 1, "op-ans", TOPIC, token=TOKEN, answers={"q1": "A"})
+        self.web.op("seen", 2, "op-seen", TOPIC)
+        self.sync.inbox_once()
+        self.assertTrue(queuing.wait(5))
+        self.assertTrue(wait_until(lambda: len(self.web.acks) == 2))
+        self.assertEqual(order, [])  # Both acknowledged while the new turn is still being queued.
+
+        stopped = lambda state, chat, row, payload: order.append("stopped") or "已请 #7 停下"  # noqa: E731
+        with mock.patch.object(self.sync.ops, "stop", side_effect=stopped):
+            self.web.op("stop", 3, "op-stop", TOPIC)
+            inbox = threading.Thread(target=self.sync.inbox_once, daemon=True)
+            inbox.start()
+            time.sleep(0.3)
+            self.assertEqual(order, [])  # The stop waits for the turn it is about.
+            release.set()
+            inbox.join(10)
+            self.assertTrue(wait_until(lambda: len(self.web.acks) == 3 and not self.sync.op_lanes.lanes))
+        self.assertLess(order.index("turn queued"), order.index("stopped"))
+        self.assertLess(order.index("turn queued"), order.index("card painted"))
+        self.sync.touch_once(T0 + 1)
+        self.assertTrue(any(re.fullmatch(r"web op answer seq=1 follow_up=\d+ms next=\d+ms", line) for line in self.logs),
+                        [line for line in self.logs if line.startswith("web op")])

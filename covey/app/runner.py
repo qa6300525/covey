@@ -28,7 +28,7 @@ from covey.core.jobs import context_for_job, jobs_dir
 from covey.core.locks import configure_card_locks
 from covey.app.runtime import print_log
 from covey.core.run_dir import HANDOFF, hold_run_lock, mark_done, mark_exit, read_steady, release_run_lock
-from covey.core.store import directory_store
+from covey.core.store import directory_store, flush_notes
 from covey.core.task_processes import TASK_DIR_ENV
 from covey.feishu.transport import configure_receipts
 
@@ -259,6 +259,9 @@ def _finish(setup, directory, inbox, status) -> None:
         status = "interrupted"  # The Bridge's "task runner ended" line says so.
     for step in (
             lambda: _wait_background(before, uploads=False),
+            # The journal has this turn's record writes before the Bridge frees the topic: the next runner of the topic
+            # catches up from it (core/store.py note_change appends them on a thread of its own).
+            flush_notes,
             lambda: mark_done(directory, status),
             lambda: _wait_background(before),
             inbox.stop.set,
@@ -269,6 +272,7 @@ def _finish(setup, directory, inbox, status) -> None:
             # exit.json, so the Bridge's finish_detached queues the butler's.
             lambda: app.steering.settle_held_at_end(context_for_job(app.harness.context, job), job),
             lambda: _wait_background(before),
+            flush_notes,
             lambda: mark_exit(directory, status),
             lambda: timing.end(setup.started),
             timing.flush,

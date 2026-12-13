@@ -177,6 +177,129 @@ class HarnessSubprocessTest(unittest.TestCase):
             self.assertTrue(wait_gone(pid_file))  # Killed with the group, before it could finish.
             self.assertFalse(marker.exists())
 
+    def test_kill_leftovers_and_stream_stop_timeout_reap_leftover_and_detached_grandchildren(self) -> None:
+        # UP-02 (d63976b2): kill_leftovers kills surviving group members after leader exit; stream_subprocess_lines
+        # ends leftover commands holding stdout on stop/timeout AND retains local read_stdout thread for detached grandchildren.
+        from covey.core.process import kill_leftovers
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) Direct kill_leftovers on an exited leader with a leftover child in its process group.
+            direct_pid = Path(tmp) / "direct-pid"
+            child_code = (f"import os, pathlib, time; pathlib.Path({str(direct_pid)!r}).write_text(str(os.getpid())); "
+                          "time.sleep(30)")
+            leader_code = (
+                "import pathlib, subprocess, sys, time\n"
+                f"subprocess.Popen([sys.executable, '-c', {child_code!r}], stdin=subprocess.DEVNULL, "
+                "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                f"f=pathlib.Path({str(direct_pid)!r})\n"
+                "while not (f.exists() and f.read_text()): time.sleep(.01)\n"
+            )
+            proc = subprocess.Popen([sys.executable, "-c", leader_code], start_new_session=True)
+            proc.wait(timeout=10)
+            kill_leftovers(proc)
+            self.assertTrue(wait_gone(direct_pid))
+
+            # 2) stream_subprocess_lines stop & timeout with leader exited and grandchild holding stdout.
+            for case in ("stop", "timeout"):
+                pid_file = Path(tmp) / f"{case}-pid"
+                c_code = (f"import os, pathlib, time; pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); "
+                          "time.sleep(30)")
+                p_code = (
+                    "import pathlib, subprocess, sys, time\n"
+                    f"subprocess.Popen([sys.executable, '-c', {c_code!r}])\n"
+                    f"f=pathlib.Path({str(pid_file)!r})\n"
+                    "while not (f.exists() and f.read_text()): time.sleep(.01)\n"
+                    "print('started', flush=True)"
+                )
+                cancel = threading.Event()
+
+                def on_line(_line: str, c=case, ev=cancel) -> None:
+                    if c == "stop":
+                        threading.Timer(0.3, ev.set).start()
+
+                started = time.monotonic()
+                with self.assertRaises(JobCancelled if case == "stop" else subprocess.TimeoutExpired):
+                    stream_subprocess_lines([sys.executable, "-c", p_code], stdin_text=None,
+                                            timeout=0 if case == "stop" else 2, on_line=on_line, cancel_event=cancel)
+                self.assertLess(time.monotonic() - started, 15, case)
+                self.assertTrue(wait_gone(pid_file), case)
+
+            # 3) Local customization guard: detached grandchild (start_new_session=True) holding stdout still times out promptly.
+            detached_pid = Path(tmp) / "detached-pid"
+            d_child = (f"import os, pathlib, time; pathlib.Path({str(detached_pid)!r}).write_text(str(os.getpid())); "
+                       "time.sleep(15)")
+            d_parent = (
+                "import pathlib, subprocess, sys, time\n"
+                f"subprocess.Popen([sys.executable, '-c', {d_child!r}], start_new_session=True)\n"
+                f"f=pathlib.Path({str(detached_pid)!r})\n"
+                "while not (f.exists() and f.read_text()): time.sleep(.01)\n"
+                "print('started', flush=True)"
+            )
+            started = time.monotonic()
+            try:
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    stream_subprocess_lines([sys.executable, "-c", d_parent], stdin_text=None, timeout=1,
+                                            on_line=lambda _line: None)
+                self.assertLess(time.monotonic() - started, 5)
+            finally:
+                if detached_pid.exists():
+                    try:
+                        os.kill(int(detached_pid.read_text().strip()), signal.SIGKILL)
+                    except (OSError, ValueError):
+                        pass
+
+    def test_open_paths_under_linux_proc_skips_permission_error_and_paths_in_use_keeps_children(self) -> None:
+        # UP-02 Linux /proc PermissionError fix: an unreadable /proc/<pid>/fd or readlink must skip that process
+        # instead of aborting the scan and returning None; paths_in_use returns direct children when root is also open.
+        from covey.core import process as proc_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = (Path(tmp) / "state").resolve()
+            (root / "child").mkdir(parents=True)
+            fake_proc = Path(tmp) / "proc"
+            denied_fd = fake_proc / "100" / "fd"
+            denied_fd.mkdir(parents=True)
+            ok_fd = fake_proc / "101" / "fd"
+            ok_fd.mkdir(parents=True)
+            (ok_fd / "3").touch()
+            (ok_fd / "4").touch()
+            (fake_proc / "101" / "cwd").touch()
+
+            real_path = proc_mod.Path
+            real_isdir = os.path.isdir
+
+            def fake_path_factory(arg, *rest):
+                if arg == "/proc" and not rest:
+                    return fake_proc
+                return real_path(arg, *rest)
+
+            real_iterdir = Path.iterdir
+
+            def guarded_iterdir(self_path):
+                if self_path == denied_fd:
+                    raise PermissionError("Permission denied")
+                return real_iterdir(self_path)
+
+            def fake_readlink(link):
+                link = Path(link)
+                if link == fake_proc / "101" / "cwd":
+                    return str(root)
+                if link == ok_fd / "3":
+                    raise PermissionError("Permission denied")
+                if link == ok_fd / "4":
+                    return str(root / "child" / "data.json")
+                raise FileNotFoundError(link)
+
+            with mock.patch.object(proc_mod.os.path, "isdir",
+                                   side_effect=lambda p: True if p == "/proc" else real_isdir(p)), \
+                    mock.patch.object(proc_mod, "Path", side_effect=fake_path_factory), \
+                    mock.patch.object(Path, "iterdir", guarded_iterdir), \
+                    mock.patch.object(proc_mod.os, "readlink", side_effect=fake_readlink):
+                found = proc_mod.open_paths_under(root)
+                in_use = proc_mod.paths_in_use(root)
+            self.assertEqual(found, {root, root / "child" / "data.json"})
+            self.assertEqual(in_use, {root / "child"})
+
     def test_a_raising_line_handler_stops_the_command_group(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             marker, pid_file = Path(tmp) / "child-finished", Path(tmp) / "child-pid"

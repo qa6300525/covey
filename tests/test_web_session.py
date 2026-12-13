@@ -159,11 +159,24 @@ class Batch2BackendTest(unittest.TestCase):
     def test_records_dir_ensures_private_dir_once_per_path(self):
         calls = []
         real = core_jobs.ensure_private_dir
-        with mock.patch.object(core_jobs, "_READ_FOLDERS", set()), \
+        with mock.patch.object(core_jobs, "_MADE_FOLDERS", set()), \
                 mock.patch.object(core_jobs, "ensure_private_dir", side_effect=lambda p: calls.append(p) or real(p)):
             core_jobs.records_dir(self.state)
             core_jobs.records_dir(self.state)
             self.assertEqual(len(calls), 1)
+
+    def test_reads_and_writes_of_jobs_dir_ensure_private_dir_once_per_path(self):
+        # UP-10② (bdae171f): jobs_dir caches per process for both reads and writes so chmod does not stall on directory locks.
+        state = self.state / "fresh"
+        with mock.patch.object(core_jobs, "ensure_private_dir", wraps=core_jobs.ensure_private_dir) as ensure:
+            for n in range(3):
+                core_jobs.topic_job_records(state, TOPIC)
+                core_jobs.select_job_records(state, None)
+                core_jobs.upsert_job_record(state, f"k{n}", topic_id=TOPIC, chat_id=CHAT, job_id=n + 1, status="waiting_user")
+                self.assertIsNotNone(core_jobs.transition_job_record(state, f"k{n}", {"waiting_user"}, status="continued"))
+            self.assertEqual(ensure.call_count, 1)
+        self.assertEqual((state / "jobs").stat().st_mode & 0o777, 0o700)
+        self.assertEqual(core_jobs.find_job_record(state, "k2")["status"], "continued")
 
     def test_steps_expired_only_after_seven_days(self):
         self.assertFalse(web_collect.steps_expired({"ended_at": 0}, NOW))

@@ -19,7 +19,7 @@ from pathlib import Path
 from covey.core.checkpoint import read_checkpoint, release_user_wait
 from covey.core.harness import backend_capabilities
 from covey.app import butler_reactions, device_files, project_context
-from covey.app.card_lanes import after_ack
+from covey.app.card_lanes import after_ack, deferring, in_collecting
 from covey.core.turn_words import retry_hint
 from covey.app.outbox import AUDIT_REFUSED_NOTE
 from covey.core.jobs import find_job_record, transition_job_record, upsert_job_record, list_job_records
@@ -37,7 +37,7 @@ from covey.app.held_notes import HeldNotes
 from covey.app.native_questions import NativeQuestions, turn_output
 from covey.app.question_display import QuestionDisplay, question_card_lock
 from covey.app.triage import Triage
-from covey.core.state import write_private_text
+from covey.core.state import read_object, write_private_text
 from covey.core.history_storage import append_history
 from covey.core.store import directory_store, transition_question, update_question
 from covey.core.statuses import NOT_ENDED, OPEN_QUESTIONS, QUESTION_TRANSITIONS, TERMINAL
@@ -144,6 +144,21 @@ class Questions:
 
     def paint_question_state(self, ctx, record):
         return self.display.paint(ctx, record)
+
+    def paint_later(self, ctx, path) -> bool:
+        """Repaint the question card from its latest record once the click is acknowledged."""
+        ran = []
+        after_ack(functools.partial(self._paint_now, ctx, path, ran), beside=True)
+        return not ran
+
+    def _paint_now(self, ctx, path, ran=None):
+        """The question's card drawn as its record is now: after the click or page's ack; ``ran`` gets a mark when it runs."""
+        if ran is not None:
+            ran.append(True)
+        with question_card_lock(path):  # After a paint of a click that came first, as every paint of the card.
+            record = read_object(path)
+            if record:
+                self.paint_question_state(ctx, record)
 
     def fold_question(self, ctx, path, newer, job):
         """Fold the pending question at ``path`` under ``newer``, a later question of its topic whose card
@@ -273,10 +288,11 @@ class Questions:
             self._answer_unconfirmed(ctx, path)
             raise
 
-    def _answer_unconfirmed(self, ctx, path):
+    def _answer_unconfirmed(self, ctx, path, paint=True):
         uncertain = transition_question(path, {"submitting"}, status="uncertain")
         if uncertain:
-            self.paint_question_state(ctx, uncertain)
+            if paint:
+                self.paint_question_state(ctx, uncertain)
             try:
                 self.notes.answer_unconfirmed(ctx, uncertain["chat_id"], uncertain["token"])
             except Exception as exc:  # noqa: BLE001 - the question card already says it
@@ -292,18 +308,16 @@ class Questions:
             if feedback:
                 cp["saved_user_answers"].update(response_kind="feedback", feedback=feedback)
             write_private_text(checkpoint, json.dumps(cp, ensure_ascii=False))
-        self.paint_question_state(ctx, record)
         job = self.runtime.jobs.live_job(ctx.topic_id, chat, record["job_id"])
         if record.get("native_live_question") is True and job is None:
             raise ValueError("原生问题已失去原执行上下文，不会新建续答任务")
         if job:
             if job.cancel_event.is_set():
-                # Stopped before its backend closed this question: the card painted 正在发送 above says
-                # cancelled now, as cancel_questions would have (it skips a question no longer pending).
+                # Stopped before its backend closed this question: move straight to cancelled and repaint once.
                 with question_card_lock(path):
                     cancelled = transition_question(path, {"submitting"}, status="cancelled")
-                    if cancelled:
-                        self.paint_question_state(ctx, cancelled)
+                if cancelled:
+                    self.paint_later(ctx, path)
                 raise ValueError("任务已停止，本次回答未发送")
             notes = self.notes.claim_held(ctx, chat, token, "feedback" if feedback else "answer")
             # `shown` is what the user wrote, for cards; `text` adds the attachments' local paths for the model.
@@ -328,6 +342,10 @@ class Questions:
             if record["blocking"]:
                 release_user_wait(Path(job.checkpoint_path))
             append_history(ctx.history_path, "user", text)
+            self._commit_answer(ctx, chat, token, record, path, notes, feedback, paint=False)
+            self.paint_later(ctx, path)
+            self._took(ctx, top)  # The running task has the answer.
+            return
         else:
             from covey.core.model_settings import recorded_work_mode, strict_recorded_model_settings
 
@@ -342,14 +360,19 @@ class Questions:
             retried = original.get("policy_retry") if isinstance(original.get("policy_retry"), dict) else None
             # The answered task goes on as the task of whoever sent its message (app/tool_limits.py READ).
             sender = str(original.get("sender_id") or "")
-            # The answer is saved and its card says so: the click is acknowledged. The new task's card
-            # and the notices take seconds; they follow, in this topic's order.
+            # Persist submitting before ack for concurrency idempotency; the continuation after it.
             self.answering.add(token)
             after_ack(functools.partial(self._queue_continuation, ctx, chat, token, record, path, answers, feedback,
-                                        prior, title, retried, sender, **({"top": top} if top else {})))
+                                        prior, title, retried, sender, **({"top": top} if top else {}),
+                                        paint=not in_collecting()))
+            if deferring():
+                # A click's card says the answer is saved and being sent right after the ack, beside the continuation:
+                # before the new turn is queued the answered task's record turns continued, a write in the jobs folder
+                # that waited 33 s on a busy network disk (2026-12-12), and the card used to stay as clicked all that
+                # time. The continuation then paints what came of it. A web answer's card is painted once, after its
+                # continuation (collecting() runs the follow-ups before the ``beside`` ones).
+                self.paint_later(ctx, path)
             return
-        self._commit_answer(ctx, chat, token, record, path, notes, feedback)
-        self._took(ctx, top)  # The running task has the answer.
 
     def _device_message(self, ctx, chat, job, token, record, text, delivered):
         """(text, delivered) of an answer to a running task on a device with the files they name put there: the answer
@@ -369,7 +392,7 @@ class Questions:
         return text, delivered
 
     def _queue_continuation(self, ctx, chat, token, record, path, answers, feedback, prior, title, policy_retry=None,
-                            sender_id="", *, top=""):
+                            sender_id="", *, top="", paint=True):
         try:
             # The held notes as they are now: one withdrawn or kept for the next round since the click stays out.
             notes = self.notes.claim_held(ctx, chat, token, "feedback" if feedback else "answer",
@@ -388,18 +411,18 @@ class Questions:
                 raise ValueError("回答已保存，但后续任务未能入队；请检查模型配置后再核查提交状态")
             record["continuation_job_id"] = continuation.job_id
             record["delivery_state"] = "queued"
-            self._commit_answer(ctx, chat, token, record, path, notes, feedback)
+            self._commit_answer(ctx, chat, token, record, path, notes, feedback, paint=paint)
         except Exception:
-            self._answer_unconfirmed(ctx, path)  # It may have been queued: never sent again by itself.
+            self._answer_unconfirmed(ctx, path, paint=paint)  # It may have been queued: never sent again by itself.
             raise
         finally:
             self.answering.discard(token)
 
-    def _commit_answer(self, ctx, chat, token, record, path, notes, feedback):
+    def _commit_answer(self, ctx, chat, token, record, path, notes, feedback, paint=True):
         with question_card_lock(path):  # A repeated click repaints from the record after this paint, not before.
             committed = transition_question(path, {"submitting"}, status="answered",
                 delivery_state=record["delivery_state"], **({"continuation_job_id": record["continuation_job_id"]} if "continuation_job_id" in record else {}))
-            if committed:
+            if committed and paint:
                 self.paint_question_state(ctx, committed)
         if committed:
             self.reconcile_checkpoint_questions(ctx, chat)

@@ -49,6 +49,17 @@ def is_collecting() -> bool:
     return getattr(_click, "pending", None) is not None
 
 
+def in_collecting() -> bool:
+    """Whether the current thread is inside ``collecting()`` (a web operation deferring follow-ups past its ack)."""
+    return bool(getattr(_click, "collecting", False))
+
+
+def deferring() -> bool:
+    """Whether ``after_ack`` on this thread keeps its work for after an acknowledgement (a card lane's click, ``collecting``)
+    rather than running it now (a typed answer, a test calling a handler)."""
+    return getattr(_click, "pending", None) is not None
+
+
 def after_ack(work, *, beside=False):
     """Run ``work()`` once the click being handled is acknowledged, in its topic's follow-up lane;
     ``beside``: in a second lane of the topic, so the follow-ups need not wait for it nor it for them
@@ -73,12 +84,15 @@ def collecting():
     [(work, report, beside)], for the caller to run once it has acknowledged what it was doing (app/web_sync.py: an operation
     of the web page, acknowledged at /sync/ack before the new task's card and the notices are sent, as a card click is)."""
     previous = getattr(_click, "pending", None)
+    was_collecting = getattr(_click, "collecting", False)
     pending = []
     _click.pending = pending
+    _click.collecting = True
     try:
         yield pending
     finally:
         _click.pending = previous
+        _click.collecting = was_collecting
 
 
 def run_follow_ups(pending, log):

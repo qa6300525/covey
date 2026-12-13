@@ -3,6 +3,7 @@ what a test or a test module left running (``Leftovers``, ``leftover_check``).""
 from __future__ import annotations
 
 import os
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -59,12 +60,27 @@ def wait_gone(pid_file: Path, timeout: float = 10) -> bool:
         except (OSError, ValueError):
             time.sleep(0.01)
             continue
-        try:
-            state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
-        except (OSError, IndexError):
-            return True
-        if state in {"Z", "X"}:
-            return True
+        if os.path.isdir("/proc"):
+            try:
+                state = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0]
+            except (OSError, IndexError):
+                return True
+            if state in {"Z", "X"}:
+                return True
+        else:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            except PermissionError:
+                pass
+            else:
+                try:
+                    out = subprocess.check_output(["ps", "-o", "stat=", "-p", str(pid)], text=True, timeout=2).strip()
+                    if not out or out.startswith("Z"):
+                        return True
+                except (OSError, subprocess.SubprocessError):
+                    return True
         time.sleep(0.01)
     return False
 

@@ -129,7 +129,7 @@ class AnswerFollowUpTest(AnswerFollowUpFixture, unittest.TestCase):
         try:
             saved = self.record()
             self.assertEqual((saved["status"], saved["answers"]["q"]["answers"]), ("submitting", ["全部"]))
-            self.assertEqual(self.painted, ["submitting"])  # The card said so before the click returned.
+            self.assertNotIn("answered", self.painted)  # Not before its continuation is queued.
             self.click("again")  # Handled while the continuation is still being queued.
             self.wait(lambda: any("正在创建后续任务" in text for text in self.said()))
         finally:
@@ -140,6 +140,59 @@ class AnswerFollowUpTest(AnswerFollowUpFixture, unittest.TestCase):
         self.assertEqual(seen, ["submitting"])
         self.wait(lambda: self.painted[-1] == "answered")
         self.wait(lambda: any(line.startswith("card follow-up kind=bridge_question") for line in self.lane_logs))
+
+    def test_the_card_says_the_answer_is_saved_while_its_continuation_is_still_being_queued(self):
+        """UP-10② (bdae171f): click ack does not block on synchronous card painting; right after ack the beside lane
+        paints submitting while continuation is queuing, then answered once queued; a web collecting() answer paints once."""
+        from covey.app import card_lanes
+        queuing, release = threading.Event(), threading.Event()
+        paint_gate = threading.Event()
+        self.addCleanup(release.set)
+        self.addCleanup(paint_gate.set)
+
+        def gated_paint(ctx, record):
+            paint_gate.wait(5)
+            self.painted.append(record["status"])
+
+        self.app.questions.paint_question_state = gated_paint
+
+        def enqueue(*args, **kwargs):
+            queuing.set()
+            release.wait(5)
+            return SimpleNamespace(job_id=93)
+
+        self.app.questions.enqueue_continuation = mock.Mock(side_effect=enqueue)
+        self.click("first")
+        # Even while paint_gate blocks card painting, click ack returns and continuation starts queuing!
+        self.assertTrue(queuing.wait(5))
+        self.assertEqual(self.painted, [])
+        paint_gate.set()
+        self.wait(lambda: self.painted == ["submitting"])
+        self.assertEqual(self.record()["status"], "submitting")
+        release.set()
+        self.wait(lambda: self.painted == ["submitting", "answered"])
+        self.assertEqual(self.app.questions.enqueue_continuation.call_count, 1)
+
+        # Under web collecting(), primary continuation runs with paint=False, then beside paints answered ONCE.
+        token2 = "d" * 16
+        path2 = self.ctx_topic.state_dir / "questions" / (token2 + ".json")
+        path2.write_text(json.dumps({
+            "token": token2, "job_id": self.record()["job_id"], "topic_id": self.ctx_topic.topic_id, "chat_id": "oc_chat",
+            "status": "pending", "blocking": True, "request_id": "r2", "created_at": 2,
+            "questions": [{"id": "q", "question": "范围？", "header": "范围", "options": []}]}))
+        web_painted = []
+        self.app.questions.paint_question_state = lambda ctx, rec: web_painted.append(rec["status"])
+        self.app.questions.enqueue_continuation = mock.Mock(return_value=SimpleNamespace(job_id=94))
+        with card_lanes.collecting() as later:
+            self.app.questions.submit_answer(self.ctx_topic, "oc_chat", token2, {"answer_0": "方案B"}, "web-op-2")
+        self.assertEqual(web_painted, [])  # Nothing painted before /sync/ack.
+        primary = [item for item in later if not item[2]]
+        beside = [item for item in later if item[2]]
+        self.assertEqual((len(primary), len(beside)), (1, 1))
+        card_lanes.run_follow_ups(primary, self.lane_logs.append)
+        self.assertEqual(web_painted, [])  # Primary skips card repaint for web answers.
+        card_lanes.run_follow_ups(beside, self.lane_logs.append)
+        self.assertEqual(web_painted, ["answered"])  # Painted exactly once as answered.
 
     def test_a_continuation_that_cannot_be_queued_is_unconfirmed_and_told(self):
         self.app.questions.enqueue_continuation = mock.Mock(return_value=None)

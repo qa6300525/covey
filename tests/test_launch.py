@@ -299,6 +299,28 @@ class LaunchTests(LaunchCase):
         abandon.assert_not_called()
         self.assertEqual([c.args[0] for c in log.call_args_list], ['launch worktree recovery failed: JSONDecodeError'])
 
+    def test_a_restart_gives_back_a_checkout_of_a_topic_whose_harness_was_retired(self):
+        # UP-02 (d63976b2): Its form stayed "creating a worktree" (no app for the Harness: KeyError, logged), so every
+        # later deploy and rollback was refused by the pre-check (service/manager.py restart_refusals).
+        from covey.service.manager import restart_refusals
+        repo = self.make_repo()
+        self.receive('task', 'hello')
+        _, event = self.form('task')
+        event['form_value'].update(run_mode='worktree', path=str(repo / 'pkg'))
+        app, ctx = self.route('task')
+        with self.worktree_patches([]):
+            click = self.choose_model(event)
+            self.app.handle_card_action_event(click, self.ctx)
+        token = click['action_name'][len(SUBMIT_PREFIX):]
+        self.assertIn('a launch form is creating its worktree', ' '.join(restart_refusals(self.ctx.state_dir)))
+        topic_json = ctx.history_path.parent / 'topic.json'
+        topic_json.write_text(json.dumps({**read_topic(ctx), 'harness_id': 'retired-engine'}))
+        self.app.notify_stale_jobs(self.ctx)  # What a restarted bridge runs at startup.
+        self.assertEqual(self.launch_form(token)['status'], 'worktree_failed')
+        self.assertNotIn('launching', read_topic(ctx))
+        self.assertIn(RESTART_ABANDONED, '\n'.join(self.said()))
+        self.assertEqual(restart_refusals(self.ctx.state_dir), [])
+
     def test_a_restart_during_the_checkout_gives_the_card_back(self):
         repo = self.make_repo()
         self.receive('task', 'hello')

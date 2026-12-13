@@ -529,7 +529,12 @@ def recover_worktree_launches(topics, ctx):
             if record.get('status') != WORKTREE_STATUS:
                 continue
             topic = load_topic(ctx.state_dir, record['topic_id'])
-            app = topics.apps[topic['harness_id']]
+            app = topics.apps.get(topic['harness_id'])
+            if app is None:
+                # A topic on a Harness since retired has no app of its own: another one carries the form back (as
+                # app/topics.py switch_target does). Left "creating a worktree" for good, it held every later deploy and
+                # rollback back (service/manager.py restart_refusals).
+                app = topics.apps[topics.default] if topics.default in topics.apps else next(iter(topics.apps.values()))
             target = topic_target(app, record['chat_id'], topic)
             plan = record.get('pending') or {}
             left = plan.get('worktree') if Path(plan.get('worktree', {}).get('dest', '/nonexistent')).exists() else None

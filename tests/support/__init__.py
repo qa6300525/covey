@@ -60,6 +60,22 @@ from . import form_transitions  # noqa: E402
 
 form_transitions.install()
 
+# A record's journal note is appended on a thread of its own (covey/core/store.py note_change): a test's temporary directory
+# removed meanwhile got its journal made again and would not go (Directory not empty). A removal waits for the notes first.
+import shutil as _shutil  # noqa: E402
+from covey.core import store as _store  # noqa: E402
+
+_RMTREE, _FLUSH_NOTES = _shutil.rmtree, getattr(_store, "flush_notes", None)  # None: a release before it (prove --base).
+
+
+def _rmtree_after_the_notes(*args, **kwargs):
+    if _FLUSH_NOTES is not None:
+        _FLUSH_NOTES()
+    return _RMTREE(*args, **kwargs)
+
+
+_shutil.rmtree = _rmtree_after_the_notes
+
 
 # The gateway the tests run on is this stand-in, configured the way a deployment would in harnesses.json
 # (core/gateways.py). An enabled extension's own gateways are left out of the tests' view, so the core's tests

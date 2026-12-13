@@ -425,6 +425,28 @@ class RunnerFinishTests(unittest.TestCase):
         self.assertEqual(order, ["done", "inbox", "settle", "exit"])
         app.steering.settle_held_at_end.assert_called_once_with("ctx", job)
 
+    def test_the_journal_has_the_turns_record_notes_before_done_json_and_exit_json(self):
+        # UP-10① (9051e2fe): The record notes are appended on a thread of their own (core/store.py note_change): the
+        # Bridge frees the topic at done.json, and the topic's next runner catches up from the journal, so notes come first.
+        order = []
+        app, job = mock.Mock(), mock.Mock(interrupted=False)
+        setup = task_runner._Setup(mock.Mock(), app, job, mock.Mock(), None, None, None)
+        served = threading.Thread(target=lambda: None)
+        served.start()
+        served.join()
+        inbox = task_runner._Inbox(set(threading.enumerate()), threading.Event(), served, None)
+        with mock.patch.object(task_runner, "flush_notes", side_effect=lambda: order.append("notes")), \
+                mock.patch.object(task_runner, "mark_done", side_effect=lambda *a: order.append("done")), \
+                mock.patch.object(task_runner, "mark_exit", side_effect=lambda *a: order.append("exit")), \
+                mock.patch.object(task_runner.runner_ipc, "take_inbox"), \
+                mock.patch.object(task_runner.runner_ipc, "release_wake"), \
+                mock.patch.object(task_runner, "context_for_job", return_value="ctx"), \
+                mock.patch.object(task_runner, "configure_card_locks"), \
+                mock.patch.object(task_runner.timing, "end"), mock.patch.object(task_runner.timing, "flush"), \
+                mock.patch.object(task_runner.timing, "configure"):
+            task_runner._finish(setup, Path("/nonexistent"), inbox, "finished")
+        self.assertEqual(order, ["notes", "done", "notes", "exit"])
+
 
 class RunnerProcess:
     """A stand-in runner: a live process whose command line names the run directory."""

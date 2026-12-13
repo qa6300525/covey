@@ -87,10 +87,12 @@ class U2SqliteCacheAndJournalTest(unittest.TestCase):
             jobs_dir.mkdir()
             with mock.patch.object(store, "JOURNAL_MAX_BYTES", 96):
                 write_json(jobs_dir / "job-000.json", {"key": "job-000", "job_id": 0, "status": "done"})
+                self.assertTrue(store.flush_notes())
                 first_inode = (jobs_dir / store.JOURNAL).stat().st_ino
                 rotated = False
                 for i in range(1, 25):
                     write_json(jobs_dir / f"job-{i:03d}.json", {"key": f"job-{i:03d}", "job_id": i, "status": "done"})
+                    self.assertTrue(store.flush_notes())
                     st = (jobs_dir / store.JOURNAL).stat()
                     if st.st_ino != first_inode:
                         rotated = True

@@ -99,6 +99,10 @@ PUSH_TRANSIENT_ERRORS = frozenset({
 PUSH_TRANSIENT_LOG_LABELS = frozenset({"push", "pass", "touch"})
 USER_VISIBLE_FAILURES = 3  # Consecutive push-loop failures before emitting an explicit failed log line.
 TRANSIENT_LOG_SECONDS = 300.0  # Aggregation window (s) for transient push retry/failure summary logs.
+# Operations on a topic's tasks that wait for the topic's answer before them to queue its new turn: that turn is
+# queued after the answer's ack, beside the topic's lane, and a stop or a switch is about it too.
+AFTER_ANSWER = ("stop", "switch")
+ANSWER_WAIT = 120  # Seconds they wait at most (a continuation waited 76 s on the network disk, 2026-12-11), then go on.
 
 
 class Pace:
@@ -284,6 +288,10 @@ class WebSync:
         self.asks_failed, self.asks_tried, self.asks_full = 0, None, False  # The 要你处理 item (push_asks): failures in a row, the rev tried last, a pass began.
         self.ledger = None
         self.op_lanes = OpLanes(runtime.log)
+        # topic id -> (kind, seq, monotonic time it was done, seconds its follow-ups took): the touch after them logs ``next=``.
+        self.next_marks = {}
+        # lane -> Event set once the answer handed to its ``beside:`` lane has queued its new turn (AFTER_ANSWER), under _in_flight_lock.
+        self.answer_follow_ups = {}
         self.inbox_waited = False
         self.pace = Pace(runtime.log)
         self.transient_log = TransientLog(runtime.log)  # Aggregated summary for transient push retries & suppressed short failures.
@@ -660,10 +668,20 @@ class WebSync:
             raise
         toucher.touching = set()
         self.pace.note("touch", time.monotonic() - woke)
+        self.touched_log(topics)
         toucher.mark("images")
         self.push_images(toucher, time.time() if now is None else now, only=set(topics))
         toucher.mark("")
         return count
+
+    def touched_log(self, topics) -> None:
+        """A content-free line for each operation whose follow-ups ran (an answer's new turn queued): how long they
+        took and when what they made went up (``web op <kind> seq=N follow_up=…ms next=…ms``)."""
+        clock = time.monotonic()
+        with self.touch_lock:
+            after = {self.next_marks.pop(topic) for topic in topics if topic in self.next_marks}
+        for kind, seq, ran, took in sorted(after, key=lambda mark: mark[1]):
+            self.runtime.log(f"web op {kind} seq={seq} follow_up={took * 1000:.0f}ms next={(clock - ran) * 1000:.0f}ms")
 
     def start_over_touch(self) -> None:
         """After a touch was left behind (a read stuck on the network disk): a new collector for it, the topics it had taken back in
@@ -1087,6 +1105,39 @@ class WebSync:
         if touched:
             self.touch_soon(touched)
 
+    def follow_up(self, primary, touched, mark=None) -> None:
+        """An operation's follow-ups (``card_lanes.collecting``), then the push of what they made (an answer's new turn), which
+        is said with how long they took once it is on the page (``touched_log``). ``mark``: the operation's (kind, seq, done)."""
+        began = time.monotonic()
+        card_lanes.run_follow_ups(primary, self.runtime.log)
+        if touched:
+            if mark is not None:
+                with self.touch_lock:
+                    for topic in touched:
+                        self.next_marks[topic] = (*mark, time.monotonic() - began)
+            self.touch_soon(touched)  # Without waiting for the independent card repaints.
+
+    def answer_follow_up(self, lane, queued_turn, primary, beside, touched, mark) -> None:
+        """An answer's follow-ups in the ``beside:`` lane: its new turn queued (``queued_turn`` set, which a stop or a
+        switch of the topic waits for) and pushed, then its card repainted."""
+        try:
+            self.follow_up(primary, touched, mark)
+        finally:
+            queued_turn.set()
+            with self._in_flight_lock:
+                if self.answer_follow_ups.get(lane) is queued_turn:
+                    del self.answer_follow_ups[lane]
+        if beside:
+            card_lanes.run_follow_ups(beside, self.runtime.log)
+
+    def put_beside(self, row, work) -> None:
+        """``work`` in the ``beside:`` lane of operation ``row``'s lane: waiting for none of its operations nor its touch, but in
+        operation order with the other work there."""
+        try:
+            self.op_lanes.put("beside:" + self.lane_of(row), work)
+        except RuntimeError:
+            work()
+
     def _run_probe_with_timeout(self, row: dict, timeout: float) -> tuple[str, str, list]:
         """Run a read-only probe operation with a hard timeout so a stalled probe never blocks acks or write ops."""
         box: dict[str, object] = {}
@@ -1251,6 +1302,13 @@ class WebSync:
                             pool = self._slow_inbox_pool
                     pool.submit(self._run_slow_inbox_op, ledger, dict(row), op_id, seq, kind_name)
                     continue
+                if kind_name in AFTER_ANSWER:
+                    with self._in_flight_lock:
+                        answering = self.answer_follow_ups.get(self.lane_of(row))
+                    if answering is not None and not answering.wait(ANSWER_WAIT):
+                        self.runtime.log(
+                            f"web op {kind_name} seq={seq} goes on: the answer before it has not queued its turn in {ANSWER_WAIT} s"
+                        )
                 ran = time.monotonic()
                 with card_lanes.collecting() as later:
                     state, message = self.ops.run(row)
@@ -1300,10 +1358,38 @@ class WebSync:
                 if touched:
                     self.touch_soon(touched)  # Built and pushed by web-touch immediately.
                 if later:
-                    if async_slow:
-                        self.op_lanes.put(self.lane_of(row), functools.partial(self._run_follow_ups, later, list(touched)))
+                    primary = [item for item in later if not item[2]]
+                    beside = [item for item in later if item[2]]
+                    if kind_name == "answer" and primary:
+                        # An answer's new turn is queued in the topic's ``beside:`` lane, so the topic's next operation
+                        # need not wait for it. A stop or a switch still waits for it (AFTER_ANSWER). Its card is
+                        # repainted after it, in the same lane.
+                        lane, queued_turn = self.lane_of(row), threading.Event()
+                        with self._in_flight_lock:
+                            self.answer_follow_ups[lane] = queued_turn
+                        self.put_beside(
+                            row,
+                            functools.partial(
+                                self.answer_follow_up,
+                                lane,
+                                queued_turn,
+                                primary,
+                                beside,
+                                list(touched),
+                                (kind_name, seq, ran),
+                            ),
+                        )
                     else:
-                        self._run_follow_ups(later, touched)
+                        if primary:
+                            if async_slow:
+                                self.op_lanes.put(
+                                    self.lane_of(row),
+                                    functools.partial(self.follow_up, primary, list(touched), (kind_name, seq, ran)),
+                                )
+                            else:
+                                self.follow_up(primary, touched, (kind_name, seq, ran))
+                        if beside:
+                            self.put_beside(row, functools.partial(card_lanes.run_follow_ups, beside, self.runtime.log))
         flush()
         if raw_items and fresh == 0 and not results:
             # All returned items were already in-flight: back off instead of tight-looping when long-poll returned immediately.
