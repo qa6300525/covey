@@ -101,29 +101,17 @@ class ScheduledTopics:
         if slot_hint is None:
             return
         try:
-            sched_intent = run_dir.begin_inflight_intent(
+            with run_dir.inflight_intent(
                 ctx.state_dir, kind="scheduled_topic", key=f"{rule_id}-{int(slot_hint)}",
                 detail=f"scheduled topic {rule_id}",
                 shutdown=getattr(self.runtime, "shutdown", None),
-            )
+            ) as sched_intent:
+                if sched_intent is None:
+                    return  # Restart gate active: leave slot unclaimed for the next Bridge.
+                self._run_rule_claimed(ctx, rule, rule_id, now, claim, reserve_slot, sched_intent)
         except run_dir.UncertainIntentError:
             self.runtime.log(f"scheduled topic rule={rule_id} slot={int(slot_hint)} left uncertain; skipped without replay")
             return
-        if sched_intent is None:
-            return  # Restart gate active: leave slot unclaimed for the next Bridge.
-        try:
-            with run_dir.track_intent(sched_intent):
-                self._run_rule_claimed(ctx, rule, rule_id, now, claim, reserve_slot, sched_intent)
-        except BaseException as exc:
-            if not sched_intent.settled:
-                if sched_intent.io_started:
-                    sched_intent.mark_uncertain(reason=type(exc).__name__)
-                else:
-                    sched_intent.abort()
-            raise
-        else:
-            if not sched_intent.settled:
-                sched_intent.commit()
 
     def _run_rule_claimed(self, ctx, rule, rule_id: str, now: float, claim: dict, reserve_slot, sched_intent) -> None:
         from covey.core import run_dir

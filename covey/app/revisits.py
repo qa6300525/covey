@@ -398,61 +398,53 @@ class Revisits:
         set_at, mine = record.get("set_at"), []
 
         try:
-            intent_cm = run_dir.inflight_intent(
+            with run_dir.inflight_intent(
                 state, kind="revisit", key=f"{record['topic_id']}-{set_at}",
                 detail=f"revisit {str(record['topic_id'])[-8:]}",
                 shutdown=getattr(self.runtime, "shutdown", None),
-            )
-            intent = intent_cm.__enter__()
+            ) as intent:
+                if intent is None:
+                    return  # Restart gate active: keep revisit PENDING for the next Bridge.
+
+                def mark(data):
+                    if data.get("set_at") != set_at or data.get("state") != records.PENDING:
+                        return data or None  # Replaced or cancelled meanwhile.
+                    if int(data.get("tries") or 0) >= MAX_TRIES:
+                        mine.append(None)
+                        return None  # Its topic cannot take a turn (its Harness is gone): the watch ends.
+                    data = {**data, "state": records.FIRED, "fired_at": now, "tries": int(data.get("tries") or 0) + 1}
+                    data["message"] = records.message_id(data)
+                    mine.append(data)
+                    return data
+                records.change(state, record["topic_id"], mark)
+                if mine == [None]:
+                    self.runtime.log(f"revisit dropped topic={record['topic_id'][-8:]}: not queued {MAX_TRIES} times")
+                if not mine or mine == [None]:
+                    return
+                marked = mine[0]
+                try:
+                    queued = self.enqueue(state, marked)
+                except run_dir.RestartGateBlockedError:
+                    if not intent.io_started:
+                        records.change(
+                            state, marked["topic_id"],
+                            lambda data: {**data, "state": records.PENDING,
+                                          "tries": max(0, int(data.get("tries") or 1) - 1), "due_at": now}
+                            if data.get("message") == marked["message"] else data or None,
+                        )
+                        intent.abort()
+                    else:
+                        intent.mark_uncertain(reason="RestartGateBlockedError")
+                    return
+                if queued:
+                    self.runtime.log(f"revisit queued topic={marked['topic_id'][-8:]} message={marked['message']}")
+                    return
+                self.runtime.log(f"revisit not queued topic={marked['topic_id'][-8:]} message={marked['message']}")
+                records.change(state, marked["topic_id"], lambda data: {**data, "state": records.PENDING, "due_at": now + RETRY}
+                               if data.get("message") == marked["message"] else data or None)
         except run_dir.UncertainIntentError:
             self.runtime.log(f"revisit skipped topic={record['topic_id'][-8:]}: prior attempt uncertain, never auto-replaying")
             return
-        try:
-            if intent is None:
-                return  # Restart gate active: keep revisit PENDING for the next Bridge.
-
-            def mark(data):
-                if data.get("set_at") != set_at or data.get("state") != records.PENDING:
-                    return data or None  # Replaced or cancelled meanwhile.
-                if int(data.get("tries") or 0) >= MAX_TRIES:
-                    mine.append(None)
-                    return None  # Its topic cannot take a turn (its Harness is gone): the watch ends.
-                data = {**data, "state": records.FIRED, "fired_at": now, "tries": int(data.get("tries") or 0) + 1}
-                data["message"] = records.message_id(data)
-                mine.append(data)
-                return data
-            records.change(state, record["topic_id"], mark)
-            if mine == [None]:
-                self.runtime.log(f"revisit dropped topic={record['topic_id'][-8:]}: not queued {MAX_TRIES} times")
-            if not mine or mine == [None]:
-                return
-            marked = mine[0]
-            try:
-                queued = self.enqueue(state, marked)
-            except run_dir.RestartGateBlockedError:
-                if not intent.io_started:
-                    records.change(
-                        state, marked["topic_id"],
-                        lambda data: {**data, "state": records.PENDING,
-                                      "tries": max(0, int(data.get("tries") or 1) - 1), "due_at": now}
-                        if data.get("message") == marked["message"] else data or None,
-                    )
-                    intent.abort()
-                else:
-                    intent.mark_uncertain(reason="RestartGateBlockedError")
-                return
-            if queued:
-                self.runtime.log(f"revisit queued topic={marked['topic_id'][-8:]} message={marked['message']}")
-                return
-            self.runtime.log(f"revisit not queued topic={marked['topic_id'][-8:]} message={marked['message']}")
-            records.change(state, marked["topic_id"], lambda data: {**data, "state": records.PENDING, "due_at": now + RETRY}
-                           if data.get("message") == marked["message"] else data or None)
-        except BaseException:
-            import sys
-            if not intent_cm.__exit__(*sys.exc_info()):
-                raise
-        else:
-            intent_cm.__exit__(None, None, None)
 
     def enqueue(self, state, record) -> bool:
         """The revisit turn queued as a message of its topic (an alias makes the message the topic's)."""

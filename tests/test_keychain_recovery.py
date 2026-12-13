@@ -2339,6 +2339,85 @@ class InflightWindowRecoveryTests(unittest.TestCase):
         rv.fire(rv_state, rv_rec, 120.0)
         self.assertEqual(read_json(run_dir.pending_intent_path(rv_state, "revisit", "t_rv_1-100.0"), {}).get("status"), "uncertain")
 
+    def test_r7_revisit_normal_enqueue_commits_intent_while_post_io_gate_keeps_uncertain(self):
+        """Regression for T159 round-6 blocker (revisit_receipt.py): normal Revisits.fire enqueue with
+        non-deferred task card MUST commit and delete its revisit intent (no GeneratorExit -> uncertain),
+        while preserving the post-IO RestartGateBlockedError -> uncertain branch."""
+        from covey.app import revisits as revisits_mod, scheduled_topics as sched_mod
+        from covey.core import revisits as revisit_records, scheduled_topics as sched_records
+        from covey.core.state import read_json
+        from support import make_context
+        from test_revisits import MINUTE, RevisitCase
+
+        # Part A: Exact T159 revisit_receipt.py flow — real Revisits.fire -> real enqueue_chat_job -> card path.
+        case = RevisitCase()
+        case.setUp()
+        self.addCleanup(case.doCleanups)
+        case.end(case.first, revisit={"minutes": 30, "look": "r7 normal enqueue check"})
+        saved = case.record()
+        intent_path = run_dir.pending_intent_path(case.state, "revisit", f"{case.topic}-{saved['set_at']}")
+        self.assertFalse(intent_path.exists())
+        case.tick(after=31 * MINUTE)
+        job = case.app.runtime.jobs.queue.get_nowait()
+        self.assertEqual((case.record()["state"], case.record()["message"], case.saved(job)["status"]),
+                         (revisit_records.FIRED, job.message_id, "queued"))
+        self.assertFalse(job.card_deferred, "must exercise non-deferred card submission path where io_started=True")
+        self.assertFalse(intent_path.exists(),
+                         f"confirmed revisit enqueue left stale intent: {read_json(intent_path, None)}")
+        self.assertEqual(run_dir.pending_intent_refusals(case.state), [])
+
+        # Also verify an early-return branch (already not PENDING) commits cleanly without GeneratorExit.
+        case.app.revisits.fire(case.state, saved, saved["due_at"] + 60)
+        self.assertFalse(intent_path.exists())
+
+        # Part B: Preserve post-IO RestartGateBlockedError -> uncertain AND skip subsequent replay cleanly.
+        rv_state = self.root / "r7_rev_post_io"
+        rv_state.mkdir(parents=True, exist_ok=True)
+        rv_rec = {"topic_id": "t_rv_r7", "chat_id": "oc_chat", "state": revisit_records.PENDING,
+                  "set_at": 200.0, "due_at": 200.0, "tries": 0, "look": "check"}
+        revisit_records.change(rv_state, "t_rv_r7", lambda _: dict(rv_rec))
+        rv = revisits_mod.Revisits.__new__(revisits_mod.Revisits)
+        rv.runtime = SimpleNamespace(shutdown=threading.Event(), log=lambda *_: None)
+        enq_calls = []
+
+        def enqueue_post_io(_st, _marked):
+            enq_calls.append(1)
+            stack = run_dir._intent_stack()
+            if stack:
+                stack[-1].mark_io_started()
+            raise run_dir.RestartGateBlockedError("gate")
+
+        rv.enqueue = enqueue_post_io
+        rv.fire(rv_state, rv_rec, 220.0)
+        rv_intent = run_dir.pending_intent_path(rv_state, "revisit", "t_rv_r7-200.0")
+        rec_u = read_json(rv_intent, {})
+        self.assertEqual(rec_u.get("status"), "uncertain")
+        self.assertEqual(rec_u.get("reason"), "RestartGateBlockedError")
+        self.assertIs(rec_u.get("auto_resend"), False)
+        # Re-firing the same uncertain revisit MUST skip cleanly without calling enqueue again or raising.
+        revisit_records.change(rv_state, "t_rv_r7", lambda d: {**d, "state": revisit_records.PENDING})
+        rv.fire(rv_state, rv_rec, 250.0)
+        self.assertEqual(enq_calls, [1])
+
+        # Part C: scheduled_topics._run_rule normal completion commits its intent cleanly.
+        st_ctx = make_context(self.root / "r7_sched_ok", topic_id="t_st_ok")
+        st_state = st_ctx.state_dir
+        st_env = SimpleNamespace(
+            state_dir=st_state,
+            runtime=SimpleNamespace(shutdown=threading.Event(), log=lambda *_: None),
+            topics=SimpleNamespace(apps={"claude": SimpleNamespace()}),
+            chat=lambda: "oc_chat",
+        )
+        now_st = 1796691660.0
+        slot_st = int(sched_records.due([1, 2, 3, 4, 5, 6, 7], 540, now_st, None, catch_up=3600))
+        rule_st = {"id": "r7-ok", "weekdays": [1, 2, 3, 4, 5, 6, 7], "minute": 540, "catch_up": 3600,
+                   "title": "Daily", "prompt": "Go", "enabled": True}
+        sched_feat = sched_mod.ScheduledTopics(st_env.runtime, st_env)
+        with mock.patch("covey.app.butler_topics.topic_start",
+                        return_value={"ok": True, "text": "ok", "data": {"topic_id": "t_new", "label": "T99"}}):
+            sched_feat._run_rule(st_ctx, rule_st, now_st)
+        self.assertFalse(run_dir.pending_intent_path(st_state, "scheduled_topic", f"r7-ok-{slot_st}").exists())
+
 
 if __name__ == "__main__":
     unittest.main()
