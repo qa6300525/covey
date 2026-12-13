@@ -166,6 +166,7 @@ export class WorkbenchOpenApiController {
   }
 
   /** K6（T1082）：skip=<seq,seq,…>（最多 64 个）是 Covey 已经取走、还没回执的，不再返回；带了 skip 的响应有 skipping: true。
+   *  T188：lookback=1/true 且 after>0 时，在 state='new' 中有限回查 (after - 512, after] 之间晚提交的低序号操作（复用 skip 排除在途）。
    *  响应同 upsert 带 contract（T1165）和 v92 的 web_rev、web_build、stale_tabs */
   @Get('inbox')
   inbox(
@@ -174,6 +175,7 @@ export class WorkbenchOpenApiController {
     @Query('limit') limit?: string,
     @Query('wait') wait?: string,
     @Query('skip') skip?: string,
+    @Query('lookback') lookback?: string,
   ): Promise<InboxResponse> {
     const a: number = Number(after ?? 0) || 0;
     const l: number = Math.min(Math.max(Number(limit ?? 100) || 100, 1), 500);
@@ -181,7 +183,8 @@ export class WorkbenchOpenApiController {
     let closed = false;
     res.once('close', () => { closed = true; });
     const skips: number[] | null = skip === undefined ? null : parseSkip(String(skip), INBOX_SKIP_MAX);
-    return timed(res, async () => ({ ...(await this.svc.inbox(a, l, wait === undefined ? null : waitSeconds(wait, INBOX_WAIT_MAX) * 1000, () => closed, skips)), contract: CONTRACT_VERSION, ...pageVersion() }));
+    const useLookback: boolean = lookback === '1' || lookback === 'true';
+    return timed(res, async () => ({ ...(await this.svc.inbox(a, l, wait === undefined ? null : waitSeconds(wait, INBOX_WAIT_MAX) * 1000, () => closed, skips, '', useLookback)), contract: CONTRACT_VERSION, ...pageVersion() }));
   }
 
   /** K5（T1082）：items（可选，≤10 条、≤256 KB）先写进库再记回执 */
@@ -339,6 +342,7 @@ export class WorkbenchNodeOpenApiController {
     @Query('limit') limit?: string,
     @Query('wait') wait?: string,
     @Query('skip') skip?: string,
+    @Query('lookback') lookback?: string,
   ): Promise<InboxResponse> {
     const target: string = mustNode(node);
     const a: number = Number(after ?? 0) || 0;
@@ -346,7 +350,8 @@ export class WorkbenchNodeOpenApiController {
     let closed = false;
     res.once('close', () => { closed = true; });
     const skips: number[] | null = skip === undefined ? null : parseSkip(String(skip), INBOX_SKIP_MAX);
-    return timed(res, async () => ({ ...(await this.svc.inbox(a, l, wait === undefined ? null : waitSeconds(wait, INBOX_WAIT_MAX) * 1000, () => closed, skips, target)), contract: CONTRACT_VERSION, ...pageVersion() }));
+    const useLookback: boolean = lookback === '1' || lookback === 'true';
+    return timed(res, async () => ({ ...(await this.svc.inbox(a, l, wait === undefined ? null : waitSeconds(wait, INBOX_WAIT_MAX) * 1000, () => closed, skips, target, useLookback)), contract: CONTRACT_VERSION, ...pageVersion() }));
   }
 
   @Post('ack')

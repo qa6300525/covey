@@ -1339,10 +1339,14 @@ export class WorkbenchSyncService {
     }
   }
 
+  /** T188：游标以下有限回查窗口（覆盖双连接并发下低序号晚提交事务，同时避免无限回扫历史未清理行） */
+  static readonly INBOX_LOOKBACK_SEQ = 512;
+
   /**
    * 取发件箱。waitMs 不是 null（Covey 带了 wait）：没有新操作就挂着，每 200 毫秒查一次库（同进程里 POST /api/outbox 写入会提前叫醒），
    * 最多等 waitMs 毫秒，有了马上返回；响应里带 waited: true，Covey 靠它认出这个服务端支持 wait。不带 wait 时和以前完全一样。
    * K6（T1082）：skip 不是 null（Covey 带了 skip）：这几个 seq（Covey 已经取走、还没回执的）不再返回，响应带 skipping: true。
+   * T188：lookback 为 true 且 after > 0 时，在 state='new' 中有限回查 (after - INBOX_LOOKBACK_SEQ, after] 之间晚提交的未确认操作，继续复用 skip 排除在途。
    * 每次都带 max_seq（发件表现在最大的 seq，空表是 0）：换过库、恢复过旧备份后 Covey 记着的 after 会比它大，靠它发现并从头取。
    */
   async inbox(
@@ -1352,8 +1356,9 @@ export class WorkbenchSyncService {
     aborted: () => boolean = () => false,
     skip: number[] | null = null,
     node = '',
+    lookback = false,
   ): Promise<InboxResponse> {
-    const { top: rowsTop, ...got } = await this.inboxRows(after, limit, waitMs, aborted, skip ?? [], node);
+    const { top: rowsTop, ...got } = await this.inboxRows(after, limit, waitMs, aborted, skip ?? [], node, lookback);
     // 取完再给最大 seq：它不会比这次给出去的小。Covey 的 after 比它还大说明这个库重建过或从旧备份恢复过，Covey 据此从头取。
     // 取到发件时它跟着那条查询一起回来（rowsTop），不再为每次取件多查一次库；什么也没给出（等满了、没有新操作）才另查
     const top = rowsTop !== undefined
@@ -1371,14 +1376,16 @@ export class WorkbenchSyncService {
     aborted: () => boolean,
     skip: number[],
     node = '',
+    lookback = false,
   ): Promise<InboxResponse & { top?: number }> {
+    const seqFloor: number = lookback && after > 0 ? Math.max(0, after - WorkbenchSyncService.INBOX_LOOKBACK_SEQ) : after;
     const skipped = skip.length ? sql` and seq not in (${sql.join(skip.map((n: number) => sql`${n}`), sql`, `)})` : sql``;
     let top: number | undefined;
     const fetchRows = async (): Promise<OutboxRow[]> => {
       const res = await this.db.execute(
         sql`select seq::int as seq, op_id, kind, topic_key, project_key, (payload - '_node') as payload, _created_at as created_at,
             (select coalesce(max(seq), 0) from outbox where coalesce(payload->>'_node', '') = ${node})::bigint as top
-          from outbox where state = 'new' and coalesce(payload->>'_node', '') = ${node} and seq > ${after}${skipped} order by seq asc limit ${limit}`,
+          from outbox where state = 'new' and coalesce(payload->>'_node', '') = ${node} and seq > ${seqFloor}${skipped} order by seq asc limit ${limit}`,
       );
       const rows = asRows<OutboxRow & { top?: string | number | null }>(res);
       top = rows.length ? Number(rows[0].top) : undefined;
