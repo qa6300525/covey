@@ -8,11 +8,14 @@ from unittest import mock
 
 from covey.app import butler_tools, lane_routing, native_questions, project_end, project_sorter, steward, tidy_apply, tidy_facts
 from covey.app import project_lead, project_loop, project_members
+from covey.backends.codex import appserver
 from covey.core import butler, butler_mcp, project_checklist, project_proposals as proposals, projects
 from covey.core.checkpoint import read_checkpoint
 from covey.core.butler_requests import Request
 from covey.core.jobs import checkpoint_file, upsert_job_record
 from covey.core.state import write_json
+from covey.core.usage import ActiveGenerationClock
+from support.fake_backends import CodexRunCase, FakeRpc, SID, TURN, finished
 from test_main_side_lane import MON_QUIET
 from test_project_lead import CHAT, LEAD, NOW, PID, ToolsCase
 from test_project_loop import Loop
@@ -154,6 +157,28 @@ class CoordinationTest(ToolsCase):
         self.assertEqual(projects.read_record(self.state, second)["state"], projects.DONE)
         self.assertFalse(project_loop.unread(self.state, second))
 
+    def test_mixed_receipts_keep_chronological_order_even_with_a_limit(self):
+        def add(label, at, rid=""):
+            project_lead.add_receipt(self.state, PID, "coordinate" if rid else "note", label, at=at, receipt_id=rid)
+
+        add("first", NOW, "coordinate-ff")
+        add("last", NOW + 2)
+        add("third", NOW + 1, "coordinate-bb")
+        add("second", NOW + 1, "coordinate-aa")
+        expected = ["first", "second", "third", "last"]
+        for read in (project_lead.inbox_items, project_lead.peek_receipts, project_loop.receipts, project_loop.unread):
+            with self.subTest(read=read.__name__):
+                self.assertEqual([r["text"] for r in read(self.state, PID)], expected)
+        oldest, = project_lead.take_receipts(self.state, PID, "lead-job", limit=1)
+        self.assertEqual(oldest["text"], "first")
+        project_lead.take_receipts(self.state, PID, "lead-job")
+        self.assertEqual([r["text"] for r in project_lead.taken_receipts(self.state, PID, "lead-job")], expected)
+
+    def test_receipt_id_must_be_a_single_safe_identifier(self):
+        for rid in ("../other", "nested/path", "bad id", "a.b"):
+            with self.subTest(rid=rid), self.assertRaises(ValueError):
+                project_lead.add_receipt(self.state, PID, "coordinate", "invalid", receipt_id=rid)
+
     def test_protected_decision_is_not_an_instruction_or_a_finished_result(self):
         self.enrol()
         self.assertIn("还不能收尾", self.refused("project_finish", summary="已通知"))
@@ -278,8 +303,10 @@ class CoordinationTest(ToolsCase):
             self.assertEqual(self.reload()["state"], projects.ACTIVE)
             self.assertEqual(self.reload()["name"], group["name"])
 
+    @mock.patch.object(butler, "_state", None)
     def test_native_request_is_refused_before_registration_but_deferred_project_ask_works(self):
-        questions = native_questions.NativeQuestions("codex", runtime=self.env.runtime, cards=None, questions=None)
+        harness = SimpleNamespace(spec=SimpleNamespace(refuses_questions=False))
+        questions = native_questions.NativeQuestions(harness, runtime=self.env.runtime, cards=None, questions=None)
         job = SimpleNamespace(topic_id=LEAD, chat_id=CHAT)
         rpc = mock.Mock()
         with mock.patch.object(questions, "register", return_value=None) as register:
@@ -321,7 +348,35 @@ class CoordinationTest(ToolsCase):
             self.assertIn(line, pack)
 
 
+class LeadQuestionTest(CodexRunCase):
+    def test_rejected_question_does_not_need_a_resolved_event_or_stop_generation_time(self):
+        rpc = FakeRpc([{"id": 7, "method": "item/tool/requestUserInput", "_received_at": 1,
+                        "params": {"threadId": SID, "turnId": TURN, "questions": []}}, finished()])
+        clock = ActiveGenerationClock(start=0)
+
+        def reject(kind, data, control):
+            if kind == "question":
+                control.reject_question(data["request_id"], "project_ask")
+
+        with mock.patch.object(appserver, "ActiveGenerationClock", return_value=clock):
+            result = self.run_rpc(rpc, event_hook=reject)
+        self.assertFalse(result.is_error, result.outcome.error_code)
+        self.assertEqual(rpc.user_requests, set())
+        self.assertEqual(clock.sample(2), 2)
+
+
 class FollowTest(Loop):
+    @mock.patch.dict(os.environ, COVEY_SIDE_QUIET="1")
+    def test_finish_on_pause_keeps_a_main_target_audible_before_patrol(self):
+        self.autowake()
+        ids = pair(self.state, CHAT)
+        self.update(coordinating=steward.assign(self.state, CHAT, ids, WORDS), lane="side",
+                    state=projects.PAUSED, state_reason="stalled", pause_ask={"reason": "stalled"})
+        projects.set_lane(self.state, ids[0], "main")
+        self.assertEqual(project_loop.answer_pause(self.state, PID, "finish"), "ok")
+        self.assertEqual(self.reload()["coordinating"], {})
+        self.assertFalse(lane_routing.should_suppress_project_dm(self.state, self.reload(), now=MON_QUIET))
+
     def test_lane_change_takes_effect_even_before_the_next_patrol(self):
         self.autowake()
         ids = pair(self.state, CHAT)

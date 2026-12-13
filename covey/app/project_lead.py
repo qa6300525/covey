@@ -25,6 +25,7 @@ Rules 1 and 6 (AGENTS.md): the records are written under their own lock and noth
 from __future__ import annotations
 
 import dataclasses
+import re
 import secrets
 import sys
 import time
@@ -340,10 +341,12 @@ def _receipt_fields(relayed=False, outcome="", owner_stopped=False, checklist_af
 
 def add_receipt(state_dir, project_id, kind, text, thread="", at=None, *, receipt_id="", **details) -> dict:
     """One receipt in the inbox (what a member's turn did, a question held, what the owner said in a member topic): a file of
-    its own, named in the order they came, so writers never share one. ``relayed``: the member turn's result went to the
+    its own, with a stable id for replayable requests. ``relayed``: the member turn's result went to the
     owner already (app/project_loop.py after_runner), kept only when true. ``outcome``: optional terminal status of ``thread_end``.
     ``owner_stopped``: true when the owner manually stopped a member turn (never auto-wakes the lead).
     ``checklist_affected``: unmet checklist item ids whose delivering topic moved away (kept only when non-empty)."""
+    if receipt_id and not re.fullmatch(r"[A-Za-z0-9_-]+", receipt_id):
+        raise ValueError("回执编号只能包含英文字母、数字、下划线或连字符")
     stamp = now_of(at)
     item = {"id": receipt_id or f"{int(stamp * 1000):013d}-{secrets.token_hex(2)}",
             "kind": str(kind)[:RECEIPT_TAG_CHARS], "thread": str(thread or ""),
@@ -370,17 +373,24 @@ def took_it(state_dir, taken_by, key) -> bool:
     return status not in GOOD_ENDS and status not in RUNNING
 
 
+def _inbox_rows(state_dir, project_id):
+    """Stable receipt ids do not encode arrival time. Use the filename only to break ties."""
+    try:
+        paths = list(inbox_dir(state_dir, project_id).glob("*.json"))
+    except OSError:
+        return []
+    rows = [(path, item) for path in paths if (item := read_object(path)).get("id")]
+    return sorted(rows, key=lambda row: (row[1].get("at", 0), row[0].name))
+
+
 def take_receipts(state_dir, project_id, key, limit=INBOX_ROWS) -> list:
     """The receipts the lead's turn ``key`` has not read, oldest first, marked as taken by it (a second call of the same
     turn gives them again)."""
     found = []
-    try:
-        paths = sorted(inbox_dir(state_dir, project_id).glob("*.json"))
-    except OSError:
-        return found
-    for path in paths:
+    for path, _ in _inbox_rows(state_dir, project_id):
         if len(found) >= limit:
             break
+        # Another turn may have claimed this receipt since the ordering snapshot.
         with resource_lock("record", path):
             item = read_object(path)
             if not item.get("id") or not took_it(state_dir, item.get("taken_by"), key):
@@ -394,21 +404,13 @@ def take_receipts(state_dir, project_id, key, limit=INBOX_ROWS) -> list:
 
 def taken_receipts(state_dir, project_id, key) -> list:
     """The receipts the lead's turn ``key`` took (``take_receipts``), oldest first; reads only."""
-    try:
-        paths = sorted(inbox_dir(state_dir, project_id).glob("*.json"))
-    except OSError:
-        return []
-    return [item for item in (read_object(path) for path in paths) if key and item.get("taken_by") == key]
+    return [item for item in inbox_items(state_dir, project_id) if key and item.get("taken_by") == key]
 
 
 def inbox_items(state_dir, project_id) -> list:
     """Every receipt of the project's inbox, read or not, oldest first: the 协作 gaps are read from them
     (core/project_checklist.py gaps). Reads only."""
-    try:
-        paths = sorted(inbox_dir(state_dir, project_id).glob("*.json"))
-    except OSError:
-        return []
-    return [item for item in (read_object(path) for path in paths) if item.get("id")]
+    return [item for _, item in _inbox_rows(state_dir, project_id)]
 
 
 # The pack.
@@ -919,12 +921,7 @@ def outcome_line(state_dir, key) -> str:
 def peek_receipts(state_dir, project_id, limit=INBOX_ROWS) -> list:
     """The receipts no turn of the lead has read for good, oldest first, read only: none is marked as taken (the lead's
     own turn takes them, ``take_receipts``)."""
-    try:
-        paths = sorted(inbox_dir(state_dir, project_id).glob("*.json"))
-    except OSError:
-        return []
-    found = [item for item in (read_object(path) for path in paths)
-             if item.get("id") and took_it(state_dir, item.get("taken_by"), "")]
+    found = [item for item in inbox_items(state_dir, project_id) if took_it(state_dir, item.get("taken_by"), "")]
     return found[:limit]
 
 

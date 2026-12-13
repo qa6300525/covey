@@ -202,13 +202,15 @@ def answer_server_request(rpc, row, p, method, generation_clock, event):
             and p.get("turnId") == rpc.turn_id and not getattr(rpc, "no_questions", False)):
         if not request_identifier(row["id"]):
             raise failed("protocol_error")
-        generation_clock.block("question-" + str(row["id"]), row.get("_received_at"))
         rpc.user_requests.add(row["id"])
         rpc._question_request_id = row["id"]
         try:
             event("question", {**p, "request_id": row["id"]}, rpc)
         finally:
             rpc._question_request_id = None
+        # A synchronous refusal needs no serverRequest/resolved event.
+        if row["id"] in rpc.user_requests:
+            generation_clock.block("question-" + str(row["id"]), row.get("_received_at"))
     else:
         rpc.send({"id": row["id"], "error": {"code": -32601,
                  "message": "Unsupported or mismatched server request"}})

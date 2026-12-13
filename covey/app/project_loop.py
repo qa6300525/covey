@@ -52,7 +52,7 @@ from collections import namedtuple
 from pathlib import Path
 
 from covey.app import butler_harness, project_context, project_end, project_lead, revisits, steward, triage as triage_flow
-from covey.core import board_read, collab, collab_records, failure, look, projects, topic_first, triage, turn_source
+from covey.core import board_read, collab, collab_records, failure, lanes, look, projects, topic_first, triage, turn_source
 from covey.core import env as cenv
 from covey.core.checkpoint import SUMMARY_CHARS, read_checkpoint, turn_summary
 from covey.core.history_storage import append_history
@@ -151,16 +151,7 @@ def record_tokens(record) -> int:
 
 def unread(state_dir, project_id) -> list:
     """The inbox's receipts no lead turn has read (or one that did not end well took), oldest first."""
-    found = []
-    try:
-        paths = sorted(project_lead.inbox_dir(state_dir, project_id).glob("*.json"))
-    except OSError:
-        return found
-    for path in paths:
-        item = read_object(path)
-        if item.get("id") and project_lead.took_it(state_dir, item.get("taken_by"), ""):
-            found.append(item)
-    return found
+    return project_lead.peek_receipts(state_dir, project_id, limit=None)
 
 
 def open_turns(state_dir, topics) -> bool:
@@ -225,10 +216,7 @@ def last_activity(state_dir, record, receipts) -> float:
 
 def receipts(state_dir, project_id) -> list:
     """Every receipt of the project's inbox, read or not: a member's end the lead has read is activity all the same."""
-    try:
-        return [read_object(path) for path in project_lead.inbox_dir(state_dir, project_id).glob("*.json")]
-    except OSError:
-        return []
+    return project_lead.inbox_items(state_dir, project_id)
 
 
 def resting(state_dir, record, pending) -> bool:
@@ -560,9 +548,11 @@ def reset_wakes(state_dir, project_id) -> None:
         return
 
 
-def owner_finish(record):
+def owner_finish(state_dir, record):
     owner_spoke(record)
-    if "coordinating" in record:
+    if record.get("coordinating"):
+        if lanes.enabled():
+            record["lane"] = projects.coordination_lane(state_dir, record)
         record["coordinating"] = {}
 
 
@@ -591,7 +581,7 @@ def answer_pause(state_dir, project_id, choice, message="", now=None) -> str:
             if ask.get("reason") == "tokens":
                 record["token_floor"] = int(record.get("tokens_used") or 0)  # Started again later, it has a budget (as ``reopen`` gives).
         elif choice == "finish":
-            owner_finish(record)
+            owner_finish(state_dir, record)
         else:
             owner_spoke(record)  # His click: a project 整理专项 made may be finished from here (project_finish's gate).
         outcome.append("ok")

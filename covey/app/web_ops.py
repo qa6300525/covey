@@ -1280,7 +1280,7 @@ class Ops:
                 raise ValueError(project_clicks.ASK_REFUSED[outcome].format(name=name))
             project_loop.pause_receipt(state, pid, "finish", (projects.read_record(state, pid) or {}).get("pause_ask") or {})
         else:
-            projects.update(state, pid, project_loop.owner_finish)
+            projects.update(state, pid, lambda data: project_loop.owner_finish(state, data))
             project_lead.add_receipt(state, pid, "owner_choice",
                                      WEB_FINISH + (project_loop.CHOICE_CHECKLIST if turn_source.enabled() else ""))
         if record.get("coordinating"):

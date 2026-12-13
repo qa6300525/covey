@@ -148,6 +148,7 @@ class AppServer:
 
     def reject_question(self, request_id, reason):
         self.send({"id": request_id, "error": {"code": -32602, "message": reason}})
+        self.user_requests.discard(request_id)
 
     def wait_for_answer(self, question):
         with self.input_lock:
