@@ -1223,5 +1223,163 @@ class AgyCacheAndSummaryTests(unittest.TestCase):
         self.assertTrue(any("中间省略" in line and eid in line for line in logged), logged)
 
 
+class AgyNoteWatchTests(unittest.TestCase):
+    """NoteWatch (backends/agy/transcript.py): notes held back behind a background command read from transcript."""
+
+    def setUp(self):
+        from covey.backends.agy import transcript as agy_transcript
+        from covey.backends.agy.bridge import StreamRows
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.events = []
+        self.adapter = AntigravityEventAdapter(lambda kind, data: self.events.append((kind, data)))
+        self.adapter.home = temp.name
+        self.rows = StreamRows(None, self.adapter, None)
+        self.rows.sid = SID
+        self.path = Path(temp.name) / agy_transcript.TRANSCRIPT / SID / agy_transcript.LOG
+        self.path.parent.mkdir(parents=True)
+        self.watch = agy_transcript.NoteWatch(self.adapter, self.rows)
+
+    @staticmethod
+    def note(index, text, calls=True, status="DONE"):
+        return {"step_index": index, "type": "PLANNER_RESPONSE", "status": status, "content": text,
+                **({"tool_calls": [{"name": "run_command", "args": {"CommandLine": '"ls"'}}]} if calls else {})}
+
+    def write(self, *rows, tail=""):
+        with open(self.path, "a", encoding="utf-8") as file:
+            file.write("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows) + tail)
+
+    def stream(self, index, kind, state="DONE", **fields):
+        self.adapter.accept({"event": "step_update", "step_update": {
+            "conversation_id": SID, "step_index": index, "step_type": kind, "state": state, **fields}}, 1.0)
+
+    def bash(self, index, state):
+        self.stream(index, "tool", state, tool_name="run_command",
+                    tool_info={"name": "run_command", "parameters": {"CommandLine": "sleep 600"}})
+
+    def published(self):
+        return [(data["id"], data["text"]) for kind, data in self.events if kind == "progress_note"]
+
+    def test_only_notes_after_what_the_stream_printed_go_out_and_the_streams_rows_add_nothing(self):
+        self.stream(1, "agent_response", text_delta="先跑测试")
+        self.bash(2, "ACTIVE")
+        self.assertEqual(self.published(), [("step-1", "先跑测试")])
+        self.write(self.note(1, "先跑测试"), {"step_index": 2, "type": "GENERIC", "status": "RUNNING", "content": "x"},
+                   self.note(3, "测试还在跑，先看日志"), {"step_index": 4, "type": "GENERIC", "status": "DONE"},
+                   self.note(5, "完成", calls=False), self.note(6, "还在写", status="RUNNING"), self.note(7, "  "),
+                   tail='{"step_index": 8, "type": "PLANNER_RESPONSE"')
+        self.watch.look()
+        self.watch.look()
+        self.assertEqual(self.published()[1:], [("step-3", "测试还在跑，先看日志")])
+        self.write(tail=', "status": "DONE", "content": "再看一眼", "tool_calls": [{"name": "view_file"}]}\n')
+        self.watch.look()
+        self.assertEqual(self.published()[1:], [("step-3", "测试还在跑，先看日志"), ("step-8", "再看一眼")])
+        before = len(self.events)
+        self.bash(2, "DONE")
+        self.stream(3, "agent_response", text_delta="测试还在跑，先看日志\n")
+        self.bash(4, "ACTIVE")
+        self.assertEqual(self.published()[1:], [("step-3", "测试还在跑，先看日志"), ("step-8", "再看一眼")])
+        self.assertNotIn("测试还在跑，先看日志\n", [data.get("text") for kind, data in self.events[before:]])
+
+    def test_a_note_held_from_the_stream_goes_first_and_the_next_process_starts_its_own(self):
+        self.stream(1, "agent_response", text_delta="先说一句")
+        self.write(self.note(1, "先说一句"), self.note(3, "后来的"))
+        self.watch.look()
+        self.assertEqual(self.published(), [("step-1", "先说一句"), ("step-3", "后来的")])
+        self.adapter.stopped(2.0)
+        self.write(self.note(5, "新进程里的"))
+        self.watch.look()
+        self.assertEqual(len(self.published()), 2)
+        self.stream(4, "user_input")
+        self.write(self.note(5, "新进程里的"))
+        self.watch.look()
+        self.assertEqual(self.published()[2:], [("step-1-5", "新进程里的")])
+
+    def test_the_first_look_reads_the_end_and_a_line_longer_than_a_read_is_skipped(self):
+        from covey.backends.agy import transcript as agy_transcript
+        self.write(*[self.note(index, "早就说过的话" * 20) for index in range(1, 40)])
+        self.bash(40, "ACTIVE")
+        with mock.patch.object(agy_transcript, "READ_BYTES", 400):
+            self.write(self.note(41, "后台跑着"))
+            self.watch.look()
+            self.assertEqual(self.published(), [("step-41", "后台跑着")])
+            self.write(self.note(42, "很长" * 300), self.note(43, "短的"))
+            for _ in range(8):
+                self.watch.look()
+        self.assertEqual(self.published(), [("step-41", "后台跑着"), ("step-43", "短的")])
+
+    def test_a_file_rewritten_shorter_is_read_again_without_saying_a_note_twice(self):
+        self.bash(2, "ACTIVE")
+        self.write(self.note(3, "第一句"), self.note(4, "第二句"))
+        self.watch.look()
+        self.path.write_text(json.dumps(self.note(3, "第一句"), ensure_ascii=False) + "\n", encoding="utf-8")
+        self.watch.look()
+        self.write(self.note(5, "第三句"))
+        self.watch.look()
+        self.assertEqual(self.published(), [("step-3", "第一句"), ("step-4", "第二句"), ("step-5", "第三句")])
+
+    def test_it_reads_only_while_the_stream_is_quiet_with_a_step_under_way_and_never_on_a_device(self):
+        from covey.backends.agy import transcript as agy_transcript
+        now = time.monotonic()
+        self.rows.last = now - agy_transcript.QUIET - 1
+        self.assertFalse(self.watch.held(now))
+        self.rows.track({"conversation_id": SID, "step_index": 2, "step_type": "tool", "state": "ACTIVE"})
+        self.assertTrue(self.watch.held(now))
+        self.rows.last = now
+        self.assertFalse(self.watch.held(now))
+        self.rows.last, self.rows.result = now - agy_transcript.QUIET - 1, {"status": "SUCCESS"}
+        self.assertFalse(self.watch.held(now))
+        self.adapter.home = None
+        self.assertIsNone(self.watch.start().thread)
+        self.watch.stop()
+
+    def test_background_command_stream_end_to_end_publishes_early_note_before_stream_unblocks(self):
+        from covey.backends.agy import transcript as agy_transcript
+        from covey.backends.agy.bridge import AntigravityBackend
+        from covey.core.harness import BridgeContext, RunCallbacks, RunInputs, RunRequest
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = root / "home"
+            home.mkdir()
+            record_file = root / "record.json"
+            go = Path(str(record_file) + ".go")
+            events = []
+
+            def event(kind, data, control):
+                events.append((kind, data))
+                if kind == "progress_note" and data.get("id") == "step-3":
+                    go.touch()
+
+            ctx = BridgeContext(
+                profile=None, workspace_name="ws", default_workdir=root, workdir=root, state_dir=root / "state",
+                history_path=root / "history.jsonl", session_path=root / "sid", sessions_dir=root / "sessions",
+                model="", effort="", timeout=15,
+                backend_cmd=[sys.executable, str(Path(__file__).parent / "fixtures" / "harness" / "agy_stream.py")],
+                skip_permissions=True, options={},
+            )
+            env_patch = {
+                "HOME": str(home),
+                "FAKE_AGY_RECORD": str(record_file),
+                "FAKE_AGY_SCENARIO": "background",
+                "FAKE_AGY_TEXT": "完成",
+            }
+            with mock.patch.dict(os.environ, env_patch), \
+                    mock.patch.object(agy_transcript, "QUIET", 0.2), \
+                    mock.patch.object(agy_transcript, "LOOK", 0.05):
+                result = AntigravityBackend().run(RunRequest(
+                    ctx, "做个任务",
+                    callbacks=RunCallbacks(event=event, verified_reply=lambda reply: None),
+                    inputs=RunInputs(threading.Event(), run_id="00000000-0000-4000-8000-000000000055"),
+                ))
+            self.assertFalse(result.is_error, result.text)
+            self.assertEqual(result.text, "完成")
+            notes = [(data["id"], data["text"]) for kind, data in events if kind == "progress_note"]
+            self.assertEqual(notes, [("step-1", "先看一下目录"), ("step-3", "后台还在跑，先看日志")])
+            order = [(kind, data["id"], data.get("status")) for kind, data in events if kind in ("progress_note", "tool")]
+            self.assertLess(order.index(("progress_note", "step-3", None)), order.index(("tool", "step-2", "done")))
+            self.assertFalse([t for t in threading.enumerate() if t.name == agy_transcript.NoteWatch.name])
+
+
 if __name__ == "__main__":
     unittest.main()

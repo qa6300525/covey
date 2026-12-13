@@ -118,6 +118,35 @@ if scenario == "steer":
     open(os.environ["FAKE_AGY_RECORD"] + ".child", "w").write(str(child.pid))
 step(2, "ACTIVE", "tool", tool_name="run_command", tool_info={"name": "run_command", "parameters": {
     "CommandLine": "ls", "Cwd": "/x"}})
+if scenario == "background":
+    # agy 1.5.23 and 1.5.24: its command went to the background, so its step stays under way and every
+    # later step's rows wait behind it until it ends, while each step goes to the transcript as it happens.
+    logs = os.path.join(record["home"], ".gemini", "antigravity-cli", "brain", sid, ".system_generated", "logs")
+    os.makedirs(logs, exist_ok=True)
+    call = [{"name": "run_command", "args": {"CommandLine": '"tail -n 5 log"', "toolSummary": '"看日志"'}}]
+    with open(os.path.join(logs, "transcript.jsonl"), "a") as transcript:
+        for row in ({"step_index": 0, "type": "USER_INPUT", "status": "DONE", "content": "做个任务"},
+                    {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "先看一下目录",
+                     "tool_calls": [{"name": "run_command", "args": {"CommandLine": '"ls"'}}]},
+                    {"step_index": 2, "type": "GENERIC", "status": "RUNNING", "content": "Tool is running as a background task"},
+                    {"step_index": 3, "type": "PLANNER_RESPONSE", "status": "DONE", "content": "后台还在跑，先看日志",
+                     "tool_calls": call},
+                    {"step_index": 4, "type": "GENERIC", "status": "DONE", "content": "PRIVATE_OUTPUT"},
+                    {"step_index": 5, "type": "PLANNER_RESPONSE", "status": "DONE", "content": text}):
+            transcript.write(json.dumps(row, ensure_ascii=False) + "\n")
+        transcript.write('{"step_index": 6, "type": "PLANNER_RESPONSE", "status": "DO')  # Still being written.
+    waited = time.monotonic() + 30
+    while not os.path.exists(os.environ["FAKE_AGY_RECORD"] + ".go") and time.monotonic() < waited:
+        time.sleep(0.05)
+    step(2, "DONE", "tool", tool_name="run_command", tool_info={"name": "run_command", "parameters": {"CommandLine": "ls"}})
+    step(3, "DONE", "agent_response", text_delta="后台还在跑，先看日志\n")
+    step(4, "ACTIVE", "tool", tool_name="run_command", tool_info={"name": "run_command", "parameters": {
+        "CommandLine": "tail -n 5 log"}})
+    step(4, "DONE", "tool", tool_name="run_command", tool_info={"name": "run_command", "parameters": {
+        "CommandLine": "tail -n 5 log"}})
+    step(5, "DONE", "agent_response", text_delta=text + "\n")
+    result("SUCCESS", "先看一下目录后台还在跑，先看日志\n" + text + "\n")
+    sys.exit(0)
 if scenario == "slow":
     time.sleep(30)
 if scenario == "steer":

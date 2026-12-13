@@ -59,6 +59,7 @@ import time
 from covey.backends.agy import accounts, trajectory
 from covey.backends.agy.custom_agents import BUILTIN_SUBAGENTS, custom_subagent
 from covey.backends.agy.home import STORES, PrivateHome, store, write_consult_hooks, write_scratch_rules
+from covey.backends.agy.transcript import NoteWatch
 from covey.core.harness import (BackendConfig, BackendRuntime, HARNESS_REGISTRY, HarnessCapabilities, HarnessSpec,
                                 CONSULT, JobCancelled, LEAD, READ, TOOL_LIMIT, UUID_RE, for_device, split_turn)
 from covey.core import env as cenv
@@ -532,6 +533,9 @@ class AntigravityEventAdapter:
         # waits for the running step instead of stopping it (AgyControl.steer).
         self.control = None
         self.open = set()  # The step keys the control was told are running (``step_started``) and not yet ended.
+        self.lock = threading.Lock()  # Serializes stream rows with NoteWatch's early progress notes.
+        self.top = None  # Highest root step_index printed by the running agy process; None until the first step_update.
+        self.early = set()  # Step keys whose progress note NoteWatch already published before stream-json caught up.
         self.subagents = {}  # confirmed subagent conversation_id -> agent_state dict
         self.pending_subagent_steps = {}  # unconfirmed conversation_id -> [(step, now)] until invoke/system_message confirms it
         self.subagent_texts = {}  # subagent conversation_id -> {step_key: accumulated text}
@@ -540,6 +544,23 @@ class AntigravityEventAdapter:
     @property
     def tools(self):
         return self.steps.steps
+
+    def key(self, index):
+        """The step key of step ``index`` of the running process: a supplement's next process starts keys of its own."""
+        return f"step-{index}" if not self.segment else f"step-{self.segment}-{index}"
+
+    def early_note(self, index, text, now):
+        """``text``, what the model wrote before the tool calls of step ``index``, as that step's progress note now,
+        while agy still holds the step's rows back (backends/agy/transcript.py): only for a step after the last one
+        the running process printed, and once. True when it was published. Under ``lock``."""
+        key = self.key(index)
+        if self.top is None or index <= self.top or key in self.early:
+            return False
+        self.early.add(key)
+        if self.notes.held:  # Written before it: its note goes first.
+            self.notes.to_notes(now)
+        self.emit("progress_note", {"id": key, "text": text, "received_at": now})
+        return True
 
     def _subagent_db_path(self, sub_id: str) -> str:
         if not self.home or not UUID_RE.fullmatch(sub_id):
@@ -698,10 +719,12 @@ class AntigravityEventAdapter:
         if row.get("event") != "step_update" or not isinstance(step, dict):
             return
         kind, index = step.get("step_type"), step.get("step_index")
-        key = f"step-{index}" if not self.segment else f"step-{self.segment}-{index}"
+        key = self.key(index)
+        if type(index) is int:
+            self.top = index if self.top is None else max(self.top, index)
         if kind == "agent_response":
             delta = step.get("text_delta")
-            if isinstance(delta, str) and delta:
+            if isinstance(delta, str) and delta and key not in self.early:
                 if not self.first_output:
                     self.first_output = True
                     self.emit("model_output", {"received_at": now})
@@ -789,6 +812,7 @@ class AntigravityEventAdapter:
         self.open.clear()
         self.notes.to_notes(now)
         self.segment += 1
+        self.top = None
 
     def add_usage(self, usage, seconds=None, *, single_request=True):
         counts = usage_counts(usage)
@@ -1508,7 +1532,8 @@ class StreamRows:
                 if self.kinds[index] == "agent_response" and isinstance(step.get("text_delta"), str):
                     self.texts[index] = self.texts.get(index, "") + step["text_delta"]
         try:
-            self.adapter.accept(row, time.time())
+            with self.adapter.lock:
+                self.adapter.accept(row, time.time())
         except Exception:
             pass  # Observability never decides the outcome.
 
@@ -2107,12 +2132,15 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model=""):
             adapter.home = None if device_of(ctx) else (env or {}).get("HOME") or str(Path.home())
             adapter.fresh = rows.expected_session is None  # Not resuming a conversation: its result.usage is the turn's.
             watch = StallWatch(control, rows, stall).start()
+            # What the model says while a background command holds the stream back, read from its transcript.
+            notes = NoteWatch(adapter, rows).start()
             try:
                 rc, stderr = stream_subprocess_lines(argv, stdin_text=stdin, timeout=left, on_line=rows.on_line,
                                                      env=env, cwd=str(ctx.workdir), cancel_event=cancel_event,
                                                      process_observer=rows.observe, ctx=ctx)
             finally:
                 watch.stop()
+                notes.stop()
             message, event_ids = control.take()
             stalled = control.take_stall()
             if cancel_event.is_set() or rows.invalid or control.closing:
