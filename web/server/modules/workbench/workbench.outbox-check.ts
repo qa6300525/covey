@@ -831,6 +831,18 @@ export function checkOutbox(kind: string, payload: Record<string, unknown>, req:
     }
     return;
   }
+  if (kind === 'stuck_look') {
+    if (str(req.project_key)) throw new BadRequestException('stuck_look 不带 project_key');
+    const topicKey: string = str(req.topic_key);
+    if (topicKey && !isId(topicKey)) throw new BadRequestException('stuck_look 的 topic_key 不合法');
+    if (payload.job_id !== undefined && payload.job_id !== null && payload.job_id !== '') {
+      if (typeof payload.job_id !== 'number' && typeof payload.job_id !== 'string') {
+        throw new BadRequestException('stuck_look 的 job_id 要是数字或字符串');
+      }
+      if (String(payload.job_id).length > 64) throw new BadRequestException('stuck_look 的 job_id 太长');
+    }
+    return;
+  }
   if (kind === 'council') {
     if (!str(req.topic_key) || str(req.project_key)) throw new BadRequestException('council 要 topic_key、不带 project_key');
     const text: string = str(payload.text).trim();

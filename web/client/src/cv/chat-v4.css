@@ -2423,6 +2423,25 @@
     box-shadow: var(--ui-shadow-filled);
   }
 
+  /* T205（8fc97f41）：桌面端发送按钮放大为胶囊热区以适配眼动定位 */
+  .cv:not(.m) .d-comp-dock .send {
+    width: auto;
+    min-width: 84px;
+    height: 40px;
+    min-height: 40px;
+    padding: 0 16px;
+    gap: 6px;
+    font-size: 13px;
+    font-weight: 600;
+    line-height: 1;
+  }
+
+  .cv:not(.m) .d-comp-dock .send .send-lbl {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .cv:not(.m) .d-comp-dock .send:hover:not(:disabled),
   .cv:not(.m) .d-comp-dock .stopb.is-solid:hover {
     opacity: 0.9;

@@ -9,8 +9,8 @@ import {
   discoverDataHome, inferFeishuEnabledFromManifests, isLoopback, loginStateOf,
   newLoginCode, newToken, pairFileCandidates, parseCookies, parseUserAgent, safeEqual, sha256Hex,
 } from '../server/selfhost/auth.logic.ts';
-import { isApiPath, isLoginRoute, isOpenapiPath } from '../server/selfhost/guards.ts';
-import { KeySource, databaseUrlOf, loadConfig } from '../server/selfhost/config.ts';
+import { isApiPath, isLoginRoute, isOpenapiPath, openapiGuard, openapiNodeOfPath } from '../server/selfhost/guards.ts';
+import { KeySource, NodeKeySource, databaseUrlOf, loadConfig, parseNodeKeys } from '../server/selfhost/config.ts';
 
 test('对照码：4 位，只用不易混淆的字符', () => {
   assert.equal(CODE_LENGTH, 4);
@@ -238,4 +238,58 @@ test('自托管前端：/pair 登录完成后跳 / 避免白屏，无飞书登�
   assert.match(login, /\/api\/auth\/mode/u);
   assert.match(login, /covey web approve/u);
   assert.match(login, /pair_error/u);
+});
+
+test('主副节点开放接口密钥隔离：NodeKeySource 热重载与 openapiGuard 路径限制', () => {
+  assert.equal(openapiNodeOfPath('/openapi/node/win-pc/sync/inbox'), 'win-pc');
+  assert.equal(openapiNodeOfPath('/OPENAPI/NODE/Win-PC/SYNC/upsert'), 'win-pc');
+  assert.equal(openapiNodeOfPath('/openapi/sync/nodes'), null);
+  assert.equal(openapiNodeOfPath('/openapi/node/win-pc/other'), null);
+
+  const parsed = parseNodeKeys('# comment\nwin-pc = win-secret\nrubrics=rub-secret, bad!=x\n');
+  assert.deepEqual([...parsed.entries()], [['win-pc', 'win-secret'], ['rubrics', 'rub-secret']]);
+
+  const dir = mkdtempSync(join(tmpdir(), 'covey-node-keys-'));
+  try {
+    const f = join(dir, 'node-keys.txt');
+    writeFileSync(f, 'win-pc=win-secret-1\n');
+    const mainKeys = new KeySource({ COVEY_WEB_OPENAPI_KEY: 'main-secret' });
+    const nodeKeys = new NodeKeySource({ COVEY_WEB_NODE_KEYS_FILE: f });
+    const guard = openapiGuard(mainKeys, false, nodeKeys);
+
+    const run = (path, token) => {
+      let status = 200;
+      let passed = false;
+      const req = { path, headers: token ? { authorization: `Bearer ${token}` } : {}, socket: { remoteAddress: '127.0.0.1' } };
+      const res = {
+        status(code) { status = code; return this; },
+        json() { return this; },
+      };
+      guard(req, res, () => { passed = true; });
+      return { status, passed };
+    };
+
+    assert.deepEqual(run('/openapi/sync/nodes', 'main-secret'), { status: 200, passed: true });
+    assert.deepEqual(run('/openapi/sync/peers/topics', 'main-secret'), { status: 200, passed: true });
+    assert.deepEqual(run('/openapi/node/win-pc/sync/inbox', 'main-secret'), { status: 200, passed: true });
+
+    assert.deepEqual(run('/openapi/node/win-pc/sync/inbox', 'win-secret-1'), { status: 200, passed: true });
+    assert.deepEqual(run('/openapi/node/win-pc/sync/upsert', 'win-secret-1'), { status: 200, passed: true });
+
+    assert.deepEqual(run('/openapi/sync/nodes', 'win-secret-1'), { status: 403, passed: false });
+    assert.deepEqual(run('/openapi/sync/peers/topics', 'win-secret-1'), { status: 403, passed: false });
+    assert.deepEqual(run('/openapi/sync/upsert', 'win-secret-1'), { status: 403, passed: false });
+    assert.deepEqual(run('/openapi/node/rubrics/sync/inbox', 'win-secret-1'), { status: 403, passed: false });
+    assert.deepEqual(run('/openapi/selfhost/backup', 'win-secret-1'), { status: 403, passed: false });
+
+    assert.deepEqual(run('/openapi/node/win-pc/sync/inbox', 'wrong-key'), { status: 401, passed: false });
+
+    writeFileSync(f, 'win-pc=win-secret-2\n');
+    const later = new Date(Date.now() + 5000);
+    utimesSync(f, later, later);
+    assert.deepEqual(run('/openapi/node/win-pc/sync/inbox', 'win-secret-1'), { status: 401, passed: false });
+    assert.deepEqual(run('/openapi/node/win-pc/sync/inbox', 'win-secret-2'), { status: 200, passed: true });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

@@ -136,8 +136,8 @@ const PLUGIN_NO_PULL_ACTIONS: ReadonlySet<string> = new Set([
  */
 export function pullPlan(body: Pick<OutboxRequest, 'kind' | 'topic_key' | 'payload'>, turnsActive = true): { all: Pull[]; follow: Pull[]; done?: Pull[] } {
   const kind: string = body.kind;
-  // seen、topic_pin（v59）、topic_rename（v60）、topic_move / project_rename / project_avatar（v66）、steps_fetch（v70）、share_doc（v71）、artifact_fetch（v88）：不用再轮询刷新列表
-  if (kind === 'seen' || kind === 'topic_pin' || kind === 'topic_rename' || kind === 'topic_move' || kind === 'project_rename' || kind === 'project_avatar' || kind === 'steps_fetch' || kind === 'share_doc' || kind === 'artifact_fetch') return { all: [], follow: [] };
+  // seen、topic_pin（v59）、topic_rename（v60）、topic_move / project_rename / project_avatar（v66）、steps_fetch（v70）、share_doc（v71）、artifact_fetch（v88）、stuck_look（W50-B1）：不用再轮询刷新列表
+  if (kind === 'seen' || kind === 'topic_pin' || kind === 'topic_rename' || kind === 'topic_move' || kind === 'project_rename' || kind === 'project_avatar' || kind === 'steps_fetch' || kind === 'share_doc' || kind === 'artifact_fetch' || kind === 'stuck_look') return { all: [], follow: [] };
   if (kind === 'note_op') {
     const action: string = typeof body.payload?.action === 'string' ? body.payload.action : '';
     return (

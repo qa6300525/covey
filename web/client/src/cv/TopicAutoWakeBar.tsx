@@ -9,12 +9,13 @@ import { Link } from 'react-router-dom';
 import { CalendarClock, ChevronDown, ChevronRight, Repeat, Terminal } from 'lucide-react';
 import { Fold } from '@/components/ui/motion';
 import type { SnapshotTopic, TopicBgCommand, TopicBoundSchedule, TopicRevisit, TurnView } from '@shared/api.interface';
+import { peerUrlForTopic } from '@client/src/api/peer';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { newOpId, useWebOps } from '@client/src/hooks/use-workbench';
+import { newOpId, usePeerSettings, useWebOps } from '@client/src/hooks/use-workbench';
 import { putStopped, useStoppedBg } from './BgCommandBits';
 import { bgLogWords, bgMark, bgStatusWords, canStopBg, shortLogPath } from './bgWords';
 import { putCancelled, useCancelled } from './LaterBits';
-import { canCancelRevisit, revisitMark } from './laterWords';
+import { canCancelRevisit, canTriggerRevisitNow, revisitMark } from './laterWords';
 import { useOutboxOp, type OpResult } from './sendOp';
 import { useTick } from './ui';
 import {
@@ -139,17 +140,32 @@ const BgWakeDetailItem: React.FC<{ topicKey: string; cmd: TopicBgCommand; now: n
   );
 };
 
+/** 按话题所属节点选择可用 ops（T242 83f303ff：副节点话题按副节点 settings.ops 门控，防止旧版副节点误显按钮） */
+function useTopicNodeOps(topicKey: string): readonly string[] | undefined {
+  const localOps = useWebOps();
+  const { data: peerSettings } = usePeerSettings();
+  const peerUrl: string | null = topicKey ? peerUrlForTopic(topicKey) : null;
+  if (!peerUrl) return localOps;
+  const peerOps = peerSettings?.[peerUrl]?.data?.ops;
+  return Array.isArray(peerOps) ? peerOps : [];
+}
+
 const RevisitWakeDetailItem: React.FC<{ topicKey: string; revisit: TopicRevisit; now: number }> = ({
   topicKey,
   revisit,
   now,
 }) => {
-  const ops = useWebOps();
-  const op = useOutboxOp();
-  const canCancel: boolean = canCancelRevisit(ops, revisit) && op.phase !== 'done';
+  const ops = useTopicNodeOps(topicKey);
+  const cancelOp = useOutboxOp();
+  const nowOp = useOutboxOp();
+  const busy: boolean = cancelOp.busy || nowOp.busy;
+  const done: boolean = cancelOp.phase === 'done' || nowOp.phase === 'done';
+  const canCancel: boolean = canCancelRevisit(ops, revisit) && !done;
+  const canNow: boolean = canTriggerRevisitNow(ops, revisit) && !done;
   const kindWord: string = revisit.check ? '条件回看' : '到点回来看';
   const scheduleLine: string = revisitScheduleLine(revisit, now);
   const goalText: string = revisitGoalText(revisit);
+  const activeOp = nowOp.line ? nowOp : cancelOp;
 
   return (
     <div className="twk-item" data-testid="twk-revisit-item">
@@ -163,15 +179,34 @@ const RevisitWakeDetailItem: React.FC<{ topicKey: string; revisit: TopicRevisit;
         </span>
         <span className="twk-item-right">
           <span className="twk-item-st">{scheduleLine}</span>
+          {canNow ? (
+            <button
+              type="button"
+              className="twk-act-btn short"
+              disabled={busy}
+              title="不等到点，现在就让 Covey 回看一次"
+              data-testid="twk-revisit-now-btn"
+              onClick={() => {
+                void nowOp.run({
+                  op_id: newOpId(),
+                  kind: 'revisit_now',
+                  topic_key: topicKey,
+                  payload: { set_at: revisit.set_at },
+                });
+              }}
+            >
+              立即回看
+            </button>
+          ) : null}
           {canCancel ? (
             <button
               type="button"
               className="twk-act-btn is-danger short"
-              disabled={op.busy}
+              disabled={busy}
               title="不让 Covey 到点或条件满足时自动回看"
               data-testid="twk-revisit-cancel-btn"
               onClick={() => {
-                void op
+                void cancelOp
                   .run({
                     op_id: newOpId(),
                     kind: 'revisit_cancel',
@@ -206,9 +241,9 @@ const RevisitWakeDetailItem: React.FC<{ topicKey: string; revisit: TopicRevisit;
           <span>检查结果：{revisit.hit.said}</span>
         </div>
       ) : null}
-      {op.line && op.phase !== 'done' ? (
-        <div className={`twk-op${op.phase === 'failed' || op.phase === 'unsent' ? ' is-bad' : ''}`} role="status">
-          {op.line}
+      {activeOp.line && activeOp.phase !== 'done' ? (
+        <div className={`twk-op${activeOp.phase === 'failed' || activeOp.phase === 'unsent' ? ' is-bad' : ''}`} role="status">
+          {activeOp.line}
         </div>
       ) : null}
     </div>
@@ -252,8 +287,9 @@ const ScheduleWakeDetailItem: React.FC<{ schedule: TopicBoundSchedule; now: numb
 /** 话题页输入框上方常驻紧凑提示条：有挂起的长命令、到点/条件回看或最近交给这里的周期任务时展示，无则零占位 */
 export const TopicAutoWakeBar: React.FC<{ topic: SnapshotTopic | undefined }> = ({ topic }) => {
   const desktop: boolean = useIsDesktop();
-  const ops = useWebOps();
+  const ops = useTopicNodeOps(topic?.key ?? '');
   const quickOp = useOutboxOp();
+  const quickNowOp = useOutboxOp();
   const [open, setOpen] = useState<boolean>(false);
   const { state, now } = useTopicWake(topic);
 
@@ -261,8 +297,13 @@ export const TopicAutoWakeBar: React.FC<{ topic: SnapshotTopic | undefined }> = 
 
   const singleRevisit: TopicRevisit | null =
     state.totalCount === 1 && state.revisit ? state.revisit : null;
+  const quickBusy: boolean = quickOp.busy || quickNowOp.busy;
+  const quickDone: boolean = quickOp.phase === 'done' || quickNowOp.phase === 'done';
+  const showQuickNow: boolean =
+    desktop && Boolean(singleRevisit && canTriggerRevisitNow(ops, singleRevisit) && !quickDone);
   const showQuickCancel: boolean =
-    desktop && Boolean(singleRevisit && canCancelRevisit(ops, singleRevisit) && quickOp.phase !== 'done');
+    desktop && Boolean(singleRevisit && canCancelRevisit(ops, singleRevisit) && !quickDone);
+  const activeQuickOp = quickNowOp.line ? quickNowOp : quickOp;
 
   return (
     <div className="twk-dock" data-testid="topic-auto-wake-bar" data-wake-kind={state.primaryKind ?? undefined}>
@@ -290,11 +331,30 @@ export const TopicAutoWakeBar: React.FC<{ topic: SnapshotTopic | undefined }> = 
               {open ? <ChevronDown /> : <ChevronRight />}
             </span>
           </button>
+          {showQuickNow && singleRevisit ? (
+            <button
+              type="button"
+              className="twk-quick-cancel short"
+              disabled={quickBusy}
+              title="不等到点，现在就让 Covey 回看一次"
+              data-testid="twk-quick-now-btn"
+              onClick={() => {
+                void quickNowOp.run({
+                  op_id: newOpId(),
+                  kind: 'revisit_now',
+                  topic_key: topic.key,
+                  payload: { set_at: singleRevisit.set_at },
+                });
+              }}
+            >
+              立即回看
+            </button>
+          ) : null}
           {showQuickCancel && singleRevisit ? (
             <button
               type="button"
               className="twk-quick-cancel short"
-              disabled={quickOp.busy}
+              disabled={quickBusy}
               title="不让 Covey 到点自动回看这个话题"
               data-testid="twk-quick-cancel-btn"
               onClick={() => {
@@ -314,9 +374,9 @@ export const TopicAutoWakeBar: React.FC<{ topic: SnapshotTopic | undefined }> = 
             </button>
           ) : null}
         </div>
-        {!open && quickOp.line && quickOp.phase !== 'done' ? (
-          <div className={`twk-op twk-op-bar${quickOp.phase === 'failed' || quickOp.phase === 'unsent' ? ' is-bad' : ''}`} role="status">
-            {quickOp.line}
+        {!open && activeQuickOp.line && activeQuickOp.phase !== 'done' ? (
+          <div className={`twk-op twk-op-bar${activeQuickOp.phase === 'failed' || activeQuickOp.phase === 'unsent' ? ' is-bad' : ''}`} role="status">
+            {activeQuickOp.line}
           </div>
         ) : null}
         <Fold open={open}>

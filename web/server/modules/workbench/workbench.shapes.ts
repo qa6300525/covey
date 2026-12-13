@@ -81,6 +81,11 @@ import {
   type TurnProgressNote,
   type TurnQuote,
   type TurnWake,
+  type StuckLookOverviewItem,
+  type StuckLookProcess,
+  type StuckLookResult,
+  type StuckLookStep,
+  type SubagentCard,
 } from '@shared/api.interface';
 import { isCanonicalTone, isTopicViewGroup, VIEW_SORT_KEYS } from '@shared/topicView';
 import { finite, isObj, obj, str, unescapeHtml } from './workbench.util';
@@ -245,6 +250,141 @@ export function imAssistResultOf(v: unknown): ImAssistResult | undefined {
     ...((IM_ASSIST_ERROR_CODES as readonly unknown[]).includes(o.error_code) ? { error_code: o.error_code as ImAssistErrorCode } : {}),
     ...(errorText ? { error_text: errorText } : {}),
   };
+}
+
+/** W50 B1：stuck_look 只读运行诊断回执（mode='topic' 或 'overview'）；形状不对返回 undefined */
+export function stuckLookResultOf(v: unknown): StuckLookResult | undefined {
+  if (!isObj(v)) return undefined;
+  const o: Record<string, unknown> = obj(v);
+  const mode: string = str(o.mode);
+  const checkedAt: number = typeof o.checked_at === 'number' && Number.isFinite(o.checked_at) ? Math.floor(o.checked_at) : 0;
+  if (mode === 'topic') {
+    const verdict: string = str(o.verdict).trim();
+    if (!verdict) return undefined;
+    const lines: string[] = Array.isArray(o.lines)
+      ? o.lines.filter((x: unknown): x is string => typeof x === 'string' && x.trim().length > 0).map((x: string) => x.slice(0, 300)).slice(0, 20)
+      : [];
+    const processes: StuckLookProcess[] | undefined = Array.isArray(o.processes)
+      ? o.processes
+        .filter((x: unknown) => isObj(x))
+        .slice(0, 12)
+        .map((x: unknown): StuckLookProcess => {
+          const d = obj(x);
+          return {
+            name: str(d.name).slice(0, 80),
+            state: str(d.state).slice(0, 16),
+            depth: typeof d.depth === 'number' && Number.isFinite(d.depth) ? Math.floor(d.depth) : 0,
+            busy: d.busy === true,
+          };
+        })
+      : undefined;
+    const steps: StuckLookStep[] | undefined = Array.isArray(o.steps)
+      ? o.steps
+        .filter((x: unknown) => isObj(x))
+        .slice(0, 10)
+        .map((x: unknown): StuckLookStep => {
+          const d = obj(x);
+          return {
+            at: typeof d.at === 'number' && Number.isFinite(d.at) ? Math.floor(d.at) : 0,
+            did: str(d.did).slice(0, 200),
+          };
+        })
+      : undefined;
+    const jobId: number | string | null = typeof o.job_id === 'number' || typeof o.job_id === 'string' ? o.job_id : null;
+    const prog = progressOf(o.progress);
+    return {
+      mode: 'topic',
+      job_id: jobId,
+      status: str(o.status).slice(0, 40),
+      ...(o.ended === true ? { ended: true } : {}),
+      verdict: verdict.slice(0, 600),
+      lines,
+      ...(prog ? { progress: prog } : {}),
+      ...(typeof o.quiet_seconds === 'number' && Number.isFinite(o.quiet_seconds) ? { quiet_seconds: Math.max(0, Math.floor(o.quiet_seconds)) } : o.quiet_seconds === null ? { quiet_seconds: null } : {}),
+      ...(typeof o.runner === 'boolean' ? { runner: o.runner } : {}),
+      ...(typeof o.detached === 'boolean' ? { detached: o.detached } : {}),
+      ...(processes ? { processes } : {}),
+      ...(typeof o.process_count === 'number' && Number.isFinite(o.process_count) ? { process_count: Math.max(0, Math.floor(o.process_count)) } : {}),
+      ...(typeof o.log_quiet === 'number' && Number.isFinite(o.log_quiet) ? { log_quiet: Math.max(0, o.log_quiet) } : o.log_quiet === null ? { log_quiet: null } : {}),
+      ...(steps ? { steps } : {}),
+      checked_at: checkedAt,
+    };
+  }
+  if (mode === 'overview') {
+    const rawItems: unknown[] = Array.isArray(o.items) ? o.items : [];
+    const items: StuckLookOverviewItem[] = [];
+    for (const raw of rawItems.slice(0, 100)) {
+      if (!isObj(raw)) continue;
+      const d = obj(raw);
+      const jobId: number | string | null = typeof d.job_id === 'number' || typeof d.job_id === 'string' ? d.job_id : null;
+      const item: StuckLookOverviewItem = {
+        job_id: jobId,
+        key: str(d.key).slice(0, 160),
+        topic_id: str(d.topic_id).slice(0, 128),
+        status: str(d.status).slice(0, 40),
+        phase: str(d.phase).slice(0, 200),
+        elapsed_seconds: typeof d.elapsed_seconds === 'number' && Number.isFinite(d.elapsed_seconds) ? Math.max(0, Math.floor(d.elapsed_seconds)) : 0,
+        quiet_seconds: typeof d.quiet_seconds === 'number' && Number.isFinite(d.quiet_seconds) ? Math.max(0, Math.floor(d.quiet_seconds)) : null,
+        last_activity_at: typeof d.last_activity_at === 'number' && Number.isFinite(d.last_activity_at) ? d.last_activity_at : null,
+        last_activity: str(d.last_activity).slice(0, 200),
+        maybe_stuck: d.maybe_stuck === true,
+        runner_alive: typeof d.runner_alive === 'boolean' ? d.runner_alive : null,
+      };
+      if (isObj(d.command)) {
+        const c = obj(d.command);
+        item.command = {
+          since: typeof c.since === 'number' && Number.isFinite(c.since) ? c.since : null,
+          seconds: typeof c.seconds === 'number' && Number.isFinite(c.seconds) ? Math.max(0, Math.floor(c.seconds)) : 0,
+          long: c.long === true,
+        };
+      }
+      items.push(item);
+    }
+    const nn = (x: unknown): number => (typeof x === 'number' && Number.isFinite(x) ? Math.max(0, Math.floor(x)) : 0);
+    return {
+      mode: 'overview',
+      checked_at: checkedAt,
+      stuck_after: nn(o.stuck_after),
+      running_count: nn(o.running_count),
+      maybe_stuck_count: nn(o.maybe_stuck_count),
+      command_silent_count: nn(o.command_silent_count),
+      over_24h_count: nn(o.over_24h_count),
+      items,
+    };
+  }
+  return undefined;
+}
+
+/** @-model 受邀子 Agent 卡片透传清洗 */
+export function subagentsOf(v: unknown): SubagentCard[] | undefined {
+  if (!Array.isArray(v) || !v.length) return undefined;
+  const out: SubagentCard[] = [];
+  for (const raw of v.slice(0, 20)) {
+    if (!isObj(raw)) continue;
+    const d = obj(raw);
+    const tid: string = str(d.thread_id).trim();
+    if (!tid) continue;
+    const card: SubagentCard = { thread_id: tid.slice(0, 128) };
+    if (typeof d.topic_id === 'string' && d.topic_id) card.topic_id = d.topic_id.slice(0, 128);
+    if (typeof d.parent_topic_id === 'string' && d.parent_topic_id) card.parent_topic_id = d.parent_topic_id.slice(0, 128);
+    if (typeof d.parent_job_id === 'number' || typeof d.parent_job_id === 'string') card.parent_job_id = d.parent_job_id;
+    if (typeof d.model === 'string' && d.model) card.model = d.model.slice(0, 120);
+    if (typeof d.model_name === 'string' && d.model_name) card.model_name = d.model_name.slice(0, 120);
+    if (typeof d.harness === 'string' && d.harness) card.harness = d.harness.slice(0, 40);
+    if (typeof d.role === 'string' && d.role) card.role = d.role.slice(0, 80);
+    if (typeof d.label === 'string' && d.label) card.label = d.label.slice(0, 120);
+    if (typeof d.title === 'string' && d.title) card.title = d.title.slice(0, 200);
+    if (typeof d.status === 'string' && d.status) card.status = d.status.slice(0, 40);
+    if (typeof d.summary === 'string' && d.summary) card.summary = d.summary.slice(0, 400);
+    if (typeof d.prompt === 'string' && d.prompt) card.prompt = d.prompt.slice(0, 300);
+    if (typeof d.steps === 'number' && Number.isFinite(d.steps)) card.steps = Math.max(0, Math.floor(d.steps));
+    if (typeof d.started_at === 'number' && Number.isFinite(d.started_at)) card.started_at = d.started_at;
+    if (typeof d.updated_at === 'number' && Number.isFinite(d.updated_at)) card.updated_at = d.updated_at;
+    if (typeof d.ended_at === 'number' && Number.isFinite(d.ended_at)) card.ended_at = d.ended_at;
+    if (typeof d.source === 'string' && d.source) card.source = d.source.slice(0, 40);
+    out.push(card);
+  }
+  return out.length ? out : undefined;
 }
 
 /** v70：steps_fetch 回执里的完整执行过程 {steps, total_steps, progress_notes?, complete?, window?, notice?}；形状不对返回 undefined */
@@ -532,8 +672,8 @@ export function turnAttachmentsOf(v: unknown): string[] | undefined {
   return out.length ? out : undefined;
 }
 
-/** 按钮的 key：没成功的一轮能做的，加上排着自动重试时的“停止自动重试” */
-const BUTTONS: readonly FailureButton[] = [...FAILURE_ACTIONS, 'stop_auto_retry'];
+/** 按钮的 key：没成功的一轮能做的，加上排着自动重试时的“停止自动重试”与备用池“用备用模型接着做” */
+const BUTTONS: readonly FailureButton[] = [...FAILURE_ACTIONS, 'stop_auto_retry', 'backup'];
 
 export function failureOf(v: unknown): TurnFailure | undefined {
   if (!isObj(v)) return undefined;

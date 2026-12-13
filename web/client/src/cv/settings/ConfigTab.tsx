@@ -3,6 +3,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation } from 'react-router-dom';
 import { ChevronDown } from 'lucide-react';
 import type {
+  LaunchModel,
   SettingsConfigCouncil,
   SettingsConfigPage,
   SettingsExtensionSection,
@@ -92,7 +93,13 @@ const assistNow = (a: NonNullable<SettingsConfigPage['assist']>): string => {
 
 const ASSIST_FOR = '后台分流、整理专项和记记忆';
 
-export const ConfigTab: React.FC<{ p: SettingsConfigPage; hasProxy?: boolean; proxyTarget?: string; ops: Ops }> = ({ p, hasProxy, proxyTarget, ops }) => {
+export const ConfigTab: React.FC<{
+  p: SettingsConfigPage;
+  launchModels?: readonly LaunchModel[];
+  hasProxy?: boolean;
+  proxyTarget?: string;
+  ops: Ops;
+}> = ({ p, launchModels, hasProxy, proxyTarget, ops }) => {
   const { hash } = useLocation();
   const failoverSecRef = useRef<HTMLElement | null>(null);
   const now: number = Math.floor(useTick(30000));
@@ -228,7 +235,7 @@ export const ConfigTab: React.FC<{ p: SettingsConfigPage; hasProxy?: boolean; pr
         </section>
       ) : null}
 
-      {p.council ? <CouncilDefaultsSection council={p.council} ops={ops} /> : null}
+      {p.council ? <CouncilDefaultsSection council={p.council} launchModels={launchModels} ops={ops} /> : null}
       {p.lane_quiet ? <LaneQuietSection lq={p.lane_quiet} ops={ops} /> : null}
       {configExts.map((s: SettingsExtensionSection) => <ExtensionCard key={s.key} s={s} ops={ops} />)}
       {hasProxy || hasProxyExts ? (
@@ -241,12 +248,39 @@ export const ConfigTab: React.FC<{ p: SettingsConfigPage; hasProxy?: boolean; pr
   );
 };
 
-const CouncilDefaultsSection: React.FC<{ council: SettingsConfigCouncil; ops: Ops }> = ({ council, ops }) => {
+const CouncilDefaultsSection: React.FC<{
+  council: SettingsConfigCouncil;
+  launchModels?: readonly LaunchModel[];
+  ops: Ops;
+}> = ({ council, launchModels = [], ops }) => {
   const [mode, setMode] = useState<'chatroom' | 'classic'>(council.mode === 'classic' ? 'classic' : 'chatroom');
   const [preset, setPreset] = useState<'quick' | 'debate' | 'deep'>(
     council.preset === 'quick' || council.preset === 'deep' ? council.preset : 'debate',
   );
   const [timeout, setTimeoutVal] = useState<string>(council.timeout ? String(council.timeout) : '');
+  const [selectedModels, setSelectedModels] = useState<string[]>(() => (Array.isArray(council.models) ? council.models : []));
+  const modelMap = useMemo(() => {
+    const map = new Map<string, LaunchModel>();
+    for (const m of launchModels) map.set(m.key, m);
+    return map;
+  }, [launchModels]);
+  const toggleModel = (key: string): void => {
+    setSelectedModels((prev: string[]) => {
+      if (prev.includes(key)) return prev.filter((x: string) => x !== key);
+      if (prev.length >= 4) return prev;
+      return [...prev, key];
+    });
+  };
+  const moveModel = (idx: number, delta: -1 | 1): void => {
+    setSelectedModels((prev: string[]) => {
+      const nextIdx = idx + delta;
+      if (nextIdx < 0 || nextIdx >= prev.length) return prev;
+      const copy = [...prev];
+      const [item] = copy.splice(idx, 1);
+      copy.splice(nextIdx, 0, item);
+      return copy;
+    });
+  };
   const st = ops.st['council'];
   const save = (): void => {
     const t = Number.parseInt(timeout.trim(), 10);
@@ -254,7 +288,7 @@ const CouncilDefaultsSection: React.FC<{ council: SettingsConfigCouncil; ops: Op
       what: 'council',
       mode,
       preset,
-      models: council.models ?? [],
+      models: selectedModels,
       timeout: Number.isFinite(t) && t >= 60 && t <= 600 ? t : 0,
     });
   };
@@ -278,6 +312,44 @@ const CouncilDefaultsSection: React.FC<{ council: SettingsConfigCouncil; ops: Op
         <Item label="单轮超时（秒）" desc="60–600，留空用默认">
           <input className="st-inp" style={{ width: 96 }} type="number" min={60} max={600} placeholder="默认" value={timeout} onChange={(e) => setTimeoutVal(e.target.value)} />
         </Item>
+        {launchModels.length > 0 ? (
+          <Item label="默认参会模型" desc="留空自动挑选健康异构模型；最多选 4 个，可调先后顺序">
+            <div className="st-council-models" data-testid="settings-council-models">
+              {selectedModels.length > 0 ? (
+                <div className="st-cm-order" data-testid="settings-council-order">
+                  {selectedModels.map((k: string, idx: number) => {
+                    const m = modelMap.get(k);
+                    const label = m ? `${m.harness_title} · ${m.label}` : k;
+                    return (
+                      <div key={k} className="st-cm-row">
+                        <span className="st-cm-lbl">{idx + 1}. {label}</span>
+                        <span className="st-cm-btns">
+                          <button type="button" className="btn sm" disabled={idx === 0} aria-label={`上移 ${label}`} onClick={() => moveModel(idx, -1)}>上移</button>
+                          <button type="button" className="btn sm" disabled={idx === selectedModels.length - 1} aria-label={`下移 ${label}`} onClick={() => moveModel(idx, 1)}>下移</button>
+                          <button type="button" className="btn sm txt" aria-label={`移除 ${label}`} onClick={() => toggleModel(k)}>移除</button>
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="st-note">当前未固定模型（新建讨论室自动挑 3 个异构健康模型）</div>
+              )}
+              <div className="st-cm-picks">
+                {launchModels.map((m: LaunchModel) => {
+                  const checked: boolean = selectedModels.includes(m.key);
+                  const disabled: boolean = !checked && selectedModels.length >= 4;
+                  return (
+                    <label key={m.key} className={`st-cm-chip${checked ? ' is-on' : ''}`}>
+                      <input type="checkbox" checked={checked} disabled={disabled} onChange={() => toggleModel(m.key)} />
+                      <span>{m.harness_title} · {m.label}</span>
+                    </label>
+                  );
+                })}
+              </div>
+            </div>
+          </Item>
+        ) : null}
         <div className="st-r">
           <div className="st-l" />
           <div className="st-c" style={{ display: 'flex', alignItems: 'center', gap: 10 }}>

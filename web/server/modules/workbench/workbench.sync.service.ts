@@ -1560,7 +1560,9 @@ export class WorkbenchSyncService {
       updated = await this.write(sql`update outbox set state = x.state, message = x.message, acked_at = now(), _updated_at = now(),
           payload = (${basePayload})${patchedExpr}${dataExpr}
         from jsonb_to_recordset(${rows}::jsonb) as x(op_id text, state text, message text, data jsonb)
-        where outbox.op_id = x.op_id and outbox.state = 'new' returning 1 as n`);
+        where outbox.op_id = x.op_id and outbox.state = 'new'
+          and coalesce(outbox.payload->>'_node', '') = ${node}
+        returning 1 as n`);
     }
     // 叫醒挂着等这条回执的浏览器请求（GET /api/outbox/:opId?wait=）
     if (updated > 0) {

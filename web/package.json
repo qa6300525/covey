@@ -79,6 +79,7 @@
     "test:settings-search": "node --import ./scripts/alias.mjs --test scripts/settings-search.test.mjs",
     "test:search": "node --import ./scripts/alias.mjs --test scripts/search.test.mjs",
     "test:quick": "node --import ./scripts/alias.mjs --test scripts/quick-switch.test.mjs",
+    "test:w50-b7": "node --import ./scripts/alias.mjs --test scripts/w50-b7-web.test.mjs",
     "test:usage": "node --test scripts/usage.test.mjs",
     "test:usage-report": "node --import ./scripts/alias.mjs --test scripts/usage-report.test.mjs",
     "test:collab": "node --import ./scripts/alias.mjs --test scripts/collab.test.mjs",

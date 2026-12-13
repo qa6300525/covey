@@ -3,11 +3,12 @@ import React, { useSyncExternalStore } from 'react';
 import { Link } from 'react-router-dom';
 import { CalendarClock, Send } from 'lucide-react';
 import type { OwnerSendDraft, SnapshotTopic } from '@shared/api.interface';
-import { newOpId, useSettings, useWebOps } from '@client/src/hooks/use-workbench';
+import { peerUrlForTopic } from '@client/src/api/peer';
+import { newOpId, usePeerSettings, useSettings, useWebOps } from '@client/src/hooks/use-workbench';
 import { TopicBadge } from './RoleAvatar';
 import { useOutboxOp, type OpResult } from './sendOp';
 import { useTick } from './ui';
-import { canCancelRevisit, draftWords, revisitMark, revisitWords } from './laterWords';
+import { canCancelRevisit, canTriggerRevisitNow, draftWords, revisitMark, revisitWords } from './laterWords';
 import './webops.css';
 
 /* 页面上取消办好的定时回看（内存，这一页）：Covey 回执前已推了新数据，但页面的快照下一次取到才换；这之前不画它，免得“取消了”还挂着 */
@@ -44,17 +45,32 @@ export function useHasRevisit(t: LaterTopic | undefined): boolean {
  * 取消的是这一条（带 set_at）：已经回看过、取消过或换了新的，Covey 回明确的话，页面照回执写；办好后这一行消失 */
 export const LaterLine: React.FC<{ t: LaterTopic }> = ({ t }) => {
   const now: number = useTick(30000);
-  const ops = useWebOps();
+  const localOps = useWebOps();
+  const { data: peerSettings } = usePeerSettings();
+  const peerUrl: string | null = t.key ? peerUrlForTopic(t.key) : null;
+  const ops = peerUrl ? (Array.isArray(peerSettings?.[peerUrl]?.data?.ops) ? peerSettings[peerUrl]?.data?.ops : []) : localOps;
   const op = useOutboxOp();
+  const nowOp = useOutboxOp();
   const gone: ReadonlySet<string> = useCancelled();
   if (!stillLater(t, gone) || !t.revisit) return null;
   const r = t.revisit;
+  const busy: boolean = op.busy || nowOp.busy;
+  const done: boolean = op.phase === 'done' || nowOp.phase === 'done';
+  const activeOp = nowOp.line ? nowOp : op;
   return (
     <span className="v34-later">
       <CalendarClock />
       <span className="v34-lt">{revisitWords(r, now)}</span>
-      {canCancelRevisit(ops, r) && op.phase !== 'done' ? (
-        <button type="button" className="btn sm txt v34-cancel" disabled={op.busy} title="不让 Covey 到点自动回看这个话题"
+      {canTriggerRevisitNow(ops, r) && !done ? (
+        <button type="button" className="btn sm txt v34-cancel" data-testid="later-revisit-now-btn" disabled={busy} title="不等到点，现在就让 Covey 回看一次"
+          onClick={() => {
+            void nowOp.run({ op_id: newOpId(), kind: 'revisit_now', topic_key: t.key, payload: { set_at: r.set_at } });
+          }}>
+          立即回看
+        </button>
+      ) : null}
+      {canCancelRevisit(ops, r) && !done ? (
+        <button type="button" className="btn sm txt v34-cancel" disabled={busy} title="不让 Covey 到点自动回看这个话题"
           onClick={() => {
             void op.run({ op_id: newOpId(), kind: 'revisit_cancel', topic_key: t.key, payload: { set_at: r.set_at } }).then((res: OpResult) => {
               if (res.phase === 'done') putCancelled(revisitMark(t.key, r.set_at));
@@ -63,7 +79,7 @@ export const LaterLine: React.FC<{ t: LaterTopic }> = ({ t }) => {
           取消
         </button>
       ) : null}
-      {op.line && op.phase !== 'done' ? <span className={`t3 v34-said${op.phase === 'failed' || op.phase === 'unsent' ? ' bad' : ''}`} role="status">{op.line}</span> : null}
+      {activeOp.line && activeOp.phase !== 'done' ? <span className={`t3 v34-said${activeOp.phase === 'failed' || activeOp.phase === 'unsent' ? ' bad' : ''}`} role="status">{activeOp.line}</span> : null}
     </span>
   );
 };

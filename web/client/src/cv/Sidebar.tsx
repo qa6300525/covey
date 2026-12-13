@@ -67,7 +67,7 @@ import {
 } from './topicSelectors';
 import { getSearchIndex } from './searchIndex';
 import { canDo } from './webOps';
-import { PinButton, useCanPin, usePinTopic } from './PinBits';
+import { PinButton, ProjectPinButton, useCanPin, useCanPinProject, usePinTopic } from './PinBits';
 import { SideMenu, onButlerMenu, onProjectMenu, onRowMenu, stopRename, useRenaming, useSideMenuOn, useSideMenuOpen } from './SideMenu';
 import { projectActionFlags, useActionCaps } from './actions';
 import {
@@ -1372,6 +1372,7 @@ const ProjectGroup = React.memo(function ProjectGroup({
     projectKey: p.key,
     draggable: zoneDraggable,
   }), [p.key, zoneDraggable]);
+  const canPinProj: boolean = useCanPinProject();
   const canDragProj: boolean = dragEnabled && draggableProject && !filtering && !!drag && !editingProj;
   const canAcceptDrop: boolean = dragEnabled && !filtering && !!drag && !editingProj;
   const canNewHere: boolean = canNew && pFlags.newTopic;
@@ -1486,6 +1487,7 @@ const ProjectGroup = React.memo(function ProjectGroup({
         {!editingProj && !isDropInto ? cnt : null}
         {!editingProj && !isDropInto ? (
           <span className="a-gacts">
+            {canPinProj ? <ProjectPinButton p={p} className="a-pinb" /> : null}
             {canNewHere ? (
               <Link
                 to={newTo}

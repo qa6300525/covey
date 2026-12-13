@@ -1153,7 +1153,7 @@ test('保活真冻结、隐藏停轮询、活动房退避与切页首屏拆包�
   assert.doesNotMatch(shell, /syncExternalUrlToSplit|syncRouteToWorkTabs/u, '标签与窗格同一份状态，不再两边各同步一遍');
   assert.match(shell, /isWorkTabPreview\(/u, '滚轮预览监听在非预览态首行短路');
   assert.match(shell, /preloadRoute\(loc\.pathname\)/u, '冷启深链与快照并行预加载目标页分包');
-  assert.match(shell, /React\.lazy\(\(\) => import\('\.\/QuickSwitch'\)/u, 'Shell 懒加载隐藏弹层 QuickSwitch');
+  assert.match(shell, /React\.lazy\(\(\) => import\('\.\/QuickSwitch(?:\.tsx)?'\)/u, 'Shell 懒加载隐藏弹层 QuickSwitch');
   assert.match(shell, /React\.lazy\(\(\) => import\('\.\/AvatarLightbox'\)/u, 'Shell 懒加载隐藏弹层 AvatarLightbox');
   assert.match(shell, /React\.lazy\(\(\) => import\('\.\/ProjectAvatarPicker'\)/u, 'Shell 懒加载隐藏弹层 ProjectAvatarPicker');
   const tabBar = read('cv/PaneTabBar.tsx');
@@ -1195,9 +1195,9 @@ test('保活真冻结、隐藏停轮询、活动房退避与切页首屏拆包�
   assert.ok(warmLine.length > 0 && !warmLine.includes('SettingsPage'), 'WARM 空闲预加载移出 SettingsPage');
   const settings = read('cv/Settings.tsx');
   assert.doesNotMatch(settings, /^import\s+\{[^}]*MemoryPane[^}]*\}\s+from\s+'\.\/MemoryCenter';/mu, 'Settings 不静态引入 MemoryCenter');
-  assert.match(settings, /lazyPage\(\(\) => import\('\.\/MemoryCenter'\)/u, 'Settings 按子标签懒加载 MemoryCenter');
-  assert.match(settings, /lazyPage\(\(\) => import\('\.\/Workspace'\)/u, 'Settings 按子标签懒加载 Workspace');
-  assert.match(settings, /lazyPage\(\(\) => import\('\.\/UsagePage'\)/u, 'Settings 按子标签懒加载 UsagePage');
-  assert.match(settings, /lazyPage\(\(\) => import\('\.\/Upgrade'\)/u, 'Settings 按子标签懒加载 Upgrade');
-  assert.match(settings, /lazyPage\(\(\) => import\('\.\/Quota'\)/u, 'Settings 按子标签懒加载 Quota');
+  assert.match(settings, /lazyPage\(\(\) => import\('\.\/MemoryCenter(?:\.tsx)?'\)/u, 'Settings 按子标签懒加载 MemoryCenter');
+  assert.match(settings, /lazyPage\(\(\) => import\('\.\/Workspace(?:\.tsx)?'\)/u, 'Settings 按子标签懒加载 Workspace');
+  assert.match(settings, /lazyPage\(\(\) => import\('\.\/UsagePage(?:\.tsx)?'\)/u, 'Settings 按子标签懒加载 UsagePage');
+  assert.match(settings, /lazyPage\(\(\) => import\('\.\/Upgrade(?:\.tsx)?'\)/u, 'Settings 按子标签懒加载 Upgrade');
+  assert.match(settings, /lazyPage\(\(\) => import\('\.\/Quota(?:\.tsx)?'\)/u, 'Settings 按子标签懒加载 Quota');
 });

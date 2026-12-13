@@ -46,7 +46,7 @@ import {
 
 const PLUGIN_READ_ACTION_SET = new Set<string>(PLUGIN_READ_ACTIONS);
 /** 结果随回执一起返回、页面要拿着数据用的按需拉取操作 */
-const RECEIPT_DATA_KINDS = new Set<OutboxKind>(['artifact_fetch', 'steps_fetch', 'note_op', 'share_doc']);
+const RECEIPT_DATA_KINDS = new Set<OutboxKind>(['artifact_fetch', 'steps_fetch', 'note_op', 'share_doc', 'stuck_look']);
 
 function isReadPluginOp(body: OutboxRequest): boolean {
   if (body.kind !== 'plugin_op') return false;

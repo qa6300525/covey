@@ -510,7 +510,7 @@ export const ProcessStream: React.FC<ProcessStreamProps> = ({
     );
     fetchingRef.current = false;
     if (goneRef.current) return;
-    const stepsData: StepsFetchResult | null = r.phase === 'done' && r.data && 'steps' in r.data ? r.data : null;
+    const stepsData: StepsFetchResult | null = r.phase === 'done' && r.data && 'steps' in r.data && 'total_steps' in r.data ? r.data : null;
     if (stepsData && (stepsData.steps.length > 0 || (stepsData.progress_notes?.length ?? 0) > 0)) {
       captureViewportAnchor(!opts.silent);
       writeCachedSteps(cacheKey, stepsData, live);

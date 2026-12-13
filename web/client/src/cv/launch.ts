@@ -184,7 +184,10 @@ export function useLaunchBox(projectKey?: string | null): LaunchBox | null {
   }, []);
   const localData: LaunchData | undefined = settings?.data?.launch;
   if (!localData) return null;
-  const activePeerUrl: string | null = st.peerUrl && peers.some((p) => p.url === st.peerUrl) ? st.peerUrl : null;
+  const knownPeer: PeerInfo | undefined = st.peerUrl ? peers.find((p) => p.url === st.peerUrl) : undefined;
+  // d81bdbff 防误投保护：冷启动 /api/me 尚未发现目标副节点前，保留 st.peerUrl 不静默回落为主节点 null
+  const pendingPeerUrl: string | null = st.peerUrl && !knownPeer ? st.peerUrl : null;
+  const activePeerUrl: string | null = knownPeer ? knownPeer.url : null;
   const peerLaunch: LaunchData | undefined = activePeerUrl ? peerSettings?.[activePeerUrl]?.data?.launch : undefined;
   const data: LaunchData = peerLaunch ?? localData;
   const nodes: LaunchNodeOption[] = peers.length
@@ -215,20 +218,25 @@ export function useLaunchBox(projectKey?: string | null): LaunchBox | null {
         }),
       ]
     : [];
-  const selectedNodeKey: string = activePeerUrl ?? 'local';
+  const selectedNodeKey: string = activePeerUrl ?? pendingPeerUrl ?? 'local';
   const selectNode = (peerUrl: string | null): void => {
     if (phase === 'sending') return;
     put({ peerUrl, touched: null });
     setMessage('');
     setPhase('idle');
   };
-  const kept: Sel | null = st.touched && modelOf(data, st.touched.model) ? st.touched : null;
+  const keptBase: Sel | null = st.touched && modelOf(data, st.touched.model) ? st.touched : null;
+  const kept: Sel | null = keptBase && activePeerUrl && peerLaunch && keptBase.workspace && !workspaceOf(peerLaunch, keptBase.workspace)
+    ? { ...keptBase, workspace: peerLaunch.preselect.workspace }
+    : keptBase;
   const rawSel: Sel = kept ?? data.preselect;
   const workspace: LaunchWorkspace | undefined = rawSel.workspace ? workspaceOf(data, rawSel.workspace) : undefined;
   const execNode: string | undefined = !activePeerUrl ? workspace?.exec_node : undefined;
-  const peerBlocked: string | undefined = activePeerUrl && !peerLaunch
-    ? `节点「${peers.find((p) => p.url === activePeerUrl)?.label ?? activePeerUrl}」尚未同步配置，请稍后重试`
-    : undefined;
+  const peerBlocked: string | undefined = pendingPeerUrl
+    ? `节点「${pendingPeerUrl}」尚未完成发现同步，请稍后重试`
+    : activePeerUrl && !peerLaunch
+      ? `节点「${peers.find((p) => p.url === activePeerUrl)?.label ?? activePeerUrl}」尚未同步配置，请稍后重试`
+      : undefined;
   const executionBlocked: string | undefined = peerBlocked ?? (execNode && !workspace?.exec_online
     ? `远端 · ${execNode} ${workspace?.exec_online === false ? '已离线，请启动执行端' : '状态未确认，请稍后重试'}`
     : undefined);
@@ -328,7 +336,7 @@ export function useLaunchBox(projectKey?: string | null): LaunchBox | null {
     edit,
     phase,
     message,
-    peerUrl: activePeerUrl,
+    peerUrl: activePeerUrl ?? pendingPeerUrl,
     nodes,
     selectedNodeKey,
     selectNode,

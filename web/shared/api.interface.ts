@@ -7,7 +7,7 @@
 export const CONTRACT_VERSION = 101;
 
 /** memory_fix（v31）已下线：Covey 早就不认，网页也不再发，服务端按不认识的 kind 拒收；upgrade（v39）：检查更新、全部更新，见 UpgradePayload；quota_refresh（v42）：账号与额度的「刷新」，不带 topic_key、project_key，payload 空；topic_pin（v59）：网页侧栏的「置顶」，见 TopicPinPayload；topic_rename（v60）：给话题改名，见 TopicRenamePayload；topic_move（v66）：跨专项调整话题归属或移出专项，见 TopicMovePayload；project_rename（v66）：给专项改名，见 ProjectRenamePayload；project_avatar（v66）：更换专项负责人头像，见 ProjectAvatarPayload；topic_fetch（v68）：把超过 30 天、网页上已经没有的话题取回网页，要 topic_key、payload 空；steps_fetch（v70）：按需拉取某一轮的完整执行步骤与进展说明（通过回执 data 一次性返回，不膨胀常规同步库）；share_doc（v73）：把勾选的对话正文导出为飞书云文档并通过回执 data 返回文档链接；queue_edit（v75）：原地修改未开始排队任务的正文并保留排序与附件；bg_stop（v77）：停掉话题的受管本机长命令（payload 只有 bg_id），拒绝停外部 watch 进程；owner_send_act（v79）：在网页上直接确认代发草稿（发送/改后发送、不发送、选收件人、先问一句），见 OwnerSendActPayload；plugin_op（v80/v81）：插件中心管理与工作台通用 App/聊天插件读写透传动作，见 PluginOpPayload；note_op（v82）：旁栏精读笔记读写与飞书云文档创建/绑定/追加/覆盖校验，见 NoteOpPayload；artifact_fetch（v88）：按需打开一轮的某个产物（payload 是 job_id、key 或旧轮次的 name、mode），Covey 按任务自己的产物清单反查文件、经回执 data 返回 ArtifactFetchResult，见 ArtifactFetchPayload；im_assist（v93）：聊天区的只读 AI 辅助（群或话题摘要、帮拟回复草稿），payload 是页面手上已有的几条消息正文，Covey 用辅助模型答一次、经回执 data 返回 ImAssistResult，不写任何记录、不调插件写接口，见 ImAssistPayload；browser_op（v94）：网页签对话题页面的操作（看进度续约、接管、交还附言、回答确认、点击按键整段发字），要 topic_key，见 BrowserOpPayload；v43：记忆中心与仓库（`memory:*` 键、MemoryEditPayloadV43、repos_* 设置操作、启动与换配置的 repos），全是可选字段，旧 Covey 不推新键时与 v42 行为相同 */
-export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'revisit_now', 'end', 'council', 'council_say', 'council_decide', 'council_stop', 'bg_stop', 'memory_edit', 'upgrade', 'quota_refresh', 'schedule_save', 'schedule_remove', 'topic_pin', 'topic_rename', 'topic_move', 'project_rename', 'project_avatar', 'project_pin', 'project_lane', 'topic_fetch', 'steps_fetch', 'share_doc', 'queue_edit', 'owner_send_act', 'plugin_op', 'note_op', 'artifact_fetch', 'im_assist', 'browser_op'] as const;
+export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'revisit_now', 'end', 'council', 'council_say', 'council_decide', 'council_stop', 'bg_stop', 'memory_edit', 'upgrade', 'quota_refresh', 'schedule_save', 'schedule_remove', 'topic_pin', 'topic_rename', 'topic_move', 'project_rename', 'project_avatar', 'project_pin', 'project_lane', 'topic_fetch', 'steps_fetch', 'share_doc', 'queue_edit', 'owner_send_act', 'plugin_op', 'note_op', 'artifact_fetch', 'im_assist', 'browser_op', 'stuck_look'] as const;
 export type OutboxKind = (typeof OUTBOX_KINDS)[number];
 export const isOutboxKind = (v: string): v is OutboxKind =>
   (OUTBOX_KINDS as readonly string[]).includes(v);
@@ -1072,7 +1072,7 @@ export interface TopicProgress {
   last_activity?: string;
   /** 估不出来时为 null */
   eta_seconds?: number | null;
-  /** 超过 Covey 设的分钟数（COVEY_PROGRESS_STUCK_MINUTES）没有动静；最新一步是还在跑的命令时不算 */
+  /** 超过 Covey 设的分钟数（COVEY_PROGRESS_STUCK_MINUTES）没有动静；运行中命令静默超阈值也会标记为 true（绝不自动杀进程） */
   maybe_stuck?: boolean;
   /** 当前这步比此前平均每步慢时才有（docs/web.md 进度）：第几步、几时开始、已做几秒、此前平均每步几秒；否则为 null */
   slow_step?: TopicSlowStep | null;
@@ -1437,9 +1437,67 @@ export interface OutboxStatus {
   /** K5（T1082）：Covey 回执时随带写进库的条目（POST /openapi/sync/ack 的 items）。有它就说明这条操作改到的数据回执前已经在库里：
    *  页面按 items 取一次增量（快照 ?since=、那个话题的轮次），不用再等 Covey 下一次推送；旧服务端、回执没带条目时没有这个键 */
   patched?: OutboxPatched;
-  /** v70/v71/v80/v82/v88/v93：按需拉取或导出操作（steps_fetch、share_doc、plugin_op、note_op、artifact_fetch、im_assist）随回执一次性返回的结果数据，常规列表接口不带此字段 */
-  data?: StepsFetchResult | ShareDocResult | PluginOpResultData | NoteOpResult | ArtifactFetchResult | ImAssistResult;
+  /** v70/v71/v80/v82/v88/v93/W50-B1：按需拉取、导出或只读诊断操作（steps_fetch、share_doc、plugin_op、note_op、artifact_fetch、im_assist、stuck_look）随回执一次性返回的结果数据，常规列表接口不带此字段 */
+  data?: StepsFetchResult | ShareDocResult | PluginOpResultData | NoteOpResult | ArtifactFetchResult | ImAssistResult | StuckLookResult;
 }
+
+/** W50 B1：stuck_look 单话题只读诊断的进程摘要 */
+export interface StuckLookProcess {
+  name: string;
+  state: string;
+  depth: number;
+  busy: boolean;
+}
+/** W50 B1：stuck_look 单话题只读诊断的最近步骤 */
+export interface StuckLookStep {
+  at: number;
+  did: string;
+}
+/** W50 B1：stuck_look 单话题诊断回执（mode='topic'） */
+export interface StuckLookTopicResult {
+  mode: 'topic';
+  job_id: number | string | null;
+  status: string;
+  ended?: boolean;
+  verdict: string;
+  lines: string[];
+  progress?: TopicProgress;
+  quiet_seconds?: number | null;
+  runner?: boolean;
+  detached?: boolean;
+  processes?: StuckLookProcess[];
+  process_count?: number;
+  log_quiet?: number | null;
+  steps?: StuckLookStep[];
+  checked_at: number;
+}
+/** W50 B1：stuck_look 全局运行诊断单条任务摘要 */
+export interface StuckLookOverviewItem {
+  job_id: number | string | null;
+  key: string;
+  topic_id: string;
+  status: string;
+  phase: string;
+  elapsed_seconds: number;
+  quiet_seconds: number | null;
+  last_activity_at: number | null;
+  last_activity: string;
+  maybe_stuck: boolean;
+  runner_alive: boolean | null;
+  command?: TopicCommand;
+}
+/** W50 B1：stuck_look 全局运行中任务诊断概览（mode='overview'） */
+export interface StuckLookOverviewResult {
+  mode: 'overview';
+  checked_at: number;
+  stuck_after: number;
+  running_count: number;
+  maybe_stuck_count: number;
+  command_silent_count: number;
+  over_24h_count: number;
+  items: StuckLookOverviewItem[];
+}
+export type StuckLookResult = StuckLookTopicResult | StuckLookOverviewResult;
 /** K5：回执随带的条目只给 type 和 key（正文已经落库，页面按它取增量）；data_rev 是写完这些条目之后的快照版本（见 SnapshotResponse.data_rev） */
 export interface OutboxPatched {
   items: SyncRef[];
@@ -1612,6 +1670,28 @@ export interface TopicWorkerFailover {
   job_id: number | string | null;
 }
 
+/** @-model 受邀子 Agent 卡片摘要（core/subagents.py） */
+export interface SubagentCard {
+  thread_id: string;
+  topic_id?: string;
+  parent_topic_id?: string;
+  parent_job_id?: number | string | null;
+  model?: string;
+  model_name?: string;
+  harness?: string;
+  role?: string;
+  label?: string;
+  title?: string;
+  status?: string;
+  summary?: string;
+  prompt?: string;
+  steps?: number;
+  started_at?: number;
+  updated_at?: number;
+  ended_at?: number;
+  source?: string;
+}
+
 export interface SnapshotTopic {
   /** v43：同 TopicBrief；workspace 保留只读，旧话题显示用 */
   repos?: TopicRepo[];
@@ -1620,8 +1700,12 @@ export interface SnapshotTopic {
   node?: string;
   /** 兼容旧话题与副节点工作区展示名 */
   workspace?: string;
-  /** 兼容旧 @-model 受邀子 Agent 列表 */
-  subagents?: Array<{ thread_id: string }>;
+  /** @-model 受邀子 Agent 卡片列表 */
+  subagents?: SubagentCard[];
+  /** 运行中的受邀子 Agent 数量 */
+  subagents_live?: number;
+  /** 仅受邀子 Agent 活跃而主话题未跑 */
+  subagents_only?: boolean;
   number: number | null;
   title: string;
   kind: TopicKind;
@@ -3459,6 +3543,33 @@ export interface SettingsAbout {
   state_dir: string;
   /** 运行环境托管：重启机器后能不能自己起来，和 covey doctor 说的一样；旧服务端没有 */
   hosting?: SettingsHostingStatus;
+  /** W50 B5（IMP-009）：专项记忆水位只读诊断（仅存在超水位或待归档专项时推送） */
+  project_memory?: ProjectMemoryWaterlineDiag;
+}
+/** W50 B5：专项记忆水位只读诊断项 */
+export interface ProjectMemoryWaterlineItem {
+  project_id: string;
+  name: string;
+  state: string;
+  active_entries: number;
+  limit?: number;
+  reason?: 'done' | 'long_paused' | string;
+  bytes: number;
+  updated_at: number;
+  idle_days: number;
+}
+/** W50 B5：专项记忆水位只读诊断汇总 */
+export interface ProjectMemoryWaterlineDiag {
+  thresholds: {
+    active_entries: number;
+    paused_days: number;
+  };
+  scanned: number;
+  over_waterline_count: number;
+  needs_archive_count: number;
+  flagged_count: number;
+  over_waterline: ProjectMemoryWaterlineItem[];
+  needs_archive: ProjectMemoryWaterlineItem[];
 }
 /** 运行环境托管一行（app/panels/about_panel.py hosting）：ok 正常，warn 要留意，fail 没装好，unknown 没核实 */
 export interface SettingsHostingStatus {

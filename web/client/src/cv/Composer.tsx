@@ -1011,6 +1011,7 @@ export const Composer: React.FC<{
                 style={{ border: 0 }}
               >
                 {sendMode.sendAsQueue ? <ListEnd aria-hidden="true" /> : <ArrowUp aria-hidden="true" />}
+                <span className="send-lbl short">{sendMode.sendAsQueue ? '排队' : sendLabel}</span>
               </button>
             ) : null}
           </div>

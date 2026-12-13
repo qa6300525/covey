@@ -24,7 +24,7 @@ import { parseWorkRoute, useLastWorkPath } from './workTabs';
 import { schedulesOn } from './schedules';
 import { QUOTA_TAB, capsuleOf, quotaOn, quotaSummary } from './quota';
 import { UPGRADE_TAB, upgradeMark, upgradeOn } from './upgrade';
-import { ABOUT_TAB, aboutOf } from './about';
+import { ABOUT_TAB, aboutOf, degradedWorkersOf, workerHealthLine } from './about';
 import { canDo } from './webOps';
 import { Head } from './Shell';
 import * as RP from './reposPage';
@@ -143,7 +143,7 @@ const Body: React.FC<{ data: SettingsData; tab: string; ops: Ops; sessions?: Rea
   if (isErr(page)) return <ErrorPage error={page.error} />;
   if (!page) return <ErrorPage error="这一页还没同步过来，稍后刷新试试" />;
   switch (tab) {
-    case 'config': return <LazyConfigTab p={page as SettingsConfigPage} hasProxy={isProxyPage(data.proxy) || Boolean(proxyTarget)} proxyTarget={proxyTarget} ops={ops} />;
+    case 'config': return <LazyConfigTab p={page as SettingsConfigPage} launchModels={data.launch?.models} hasProxy={isProxyPage(data.proxy) || Boolean(proxyTarget)} proxyTarget={proxyTarget} ops={ops} />;
     case 'topic': return <TopicTab p={page as SettingsTopicPage} ops={ops} />;
     case 'main': return <LazyMainTab p={page as SettingsMainPage} ops={ops} />;
     case 'workspace': return <WorkspaceTab p={page as SettingsWorkspacePage} ops={ops} />;
@@ -345,19 +345,24 @@ const SettingsPage: React.FC = () => {
       : '/settings';
   const sessionsNode: React.ReactNode = SessionsPanel ? <Suspense fallback={null}><SessionsPanel /></Suspense> : undefined;
 
-  const degradedWorkers = useMemo(() => {
-    const wh = snap?.data.worker_health;
-    if (!wh) return [];
-    return Object.entries(wh).filter(([, v]) => v && v.state !== 'ok');
-  }, [snap?.data.worker_health]);
+  const degradedWorkers = useMemo(
+    () => degradedWorkersOf(snap?.data.worker_health),
+    [snap?.data.worker_health],
+  );
 
   const contentNode = q.isLoading ? (showSkel ? <SettingsSkeleton /> : null)
     : snap ? (
       <div className="st-body">
         {degradedWorkers.length > 0 ? (
-          <div className="st-card" role="status" data-testid="worker-health-banner" style={{ padding: '10px 14px', marginBottom: 12, borderColor: 'var(--warn, #d97706)' }}>
-            <strong>后台服务异常：</strong>
-            {degradedWorkers.map(([name, info]) => `${name}(${info.state}${info.last_error ? `: ${info.last_error}` : ''})`).join('、')}
+          <div className="st-card wh-banner" role="status" data-testid="worker-health-banner">
+            <div className="wh-banner-hd">后台服务异常（{degradedWorkers.length} 项退避重试中）</div>
+            <ul className="wh-list">
+              {degradedWorkers.map((w) => (
+                <li key={w.name}>
+                  <span className="wh-name">{w.name}</span>：{workerHealthLine(w)}
+                </li>
+              ))}
+            </ul>
           </div>
         ) : null}
         <ErrorBoundary

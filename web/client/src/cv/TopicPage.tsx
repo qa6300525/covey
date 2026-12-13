@@ -56,6 +56,8 @@ import { OwnerSendTopicBanner } from './OwnerSendCard';
 import { TopicDeliveryCapsule } from './TopicDeliveryCapsule';
 import { TopicAutoWakeBar, TopicWakeHeadChip } from './TopicAutoWakeBar';
 import { WorkerFailoverBar } from './WorkerFailoverBar';
+import { TopicStuckBanner } from './StuckBanner';
+import { SubagentCards } from './SubagentCards';
 import { briefOf } from './memoryCenter';
 import { useTopicOverlayOps } from './sendOp';
 import { TopicHeadMore } from './TopicHeadMore';
@@ -949,6 +951,8 @@ const TopicPage: React.FC = () => {
           onOpenBrowser={browserSession ? openTopicBrowser : undefined}
         />
         <WorkerFailoverBar topicKey={key} topicLabel={t?.number ? `T${t.number}` : undefined} failover={t?.worker_failover} />
+        <TopicStuckBanner topic={t} runningJobId={running ? (t?.latest_job_id ?? null) : null} />
+        <SubagentCards subagents={t?.subagents} />
         <OwnerSendTopicBanner topic={t} />
         {browserSession?.control === 'need_human' ? (
           <div className="bt-chat-echo" role="status" data-testid="chat-handoff-card">

@@ -2,7 +2,8 @@ import React, { useState, useSyncExternalStore } from 'react';
 import { ArrowRightLeft, ChevronDown, RotateCcw } from 'lucide-react';
 import { toast } from 'sonner';
 import type { FailureButton, ModelCatalogHarness, SnapshotTopic, TurnFailure } from '@shared/api.interface';
-import { newOpId, useSettings, useSnapshot } from '@client/src/hooks/use-workbench';
+import { newOpId, useSettings, useSnapshot, useWebOps } from '@client/src/hooks/use-workbench';
+import { canDo } from './webOps';
 import { boardOn } from './lib';
 import { formatBackupTargetLabel } from './workerFailover';
 import { usePaneNavigate } from './PaneContext';
@@ -301,3 +302,33 @@ export function useBoardOn(): boolean {
   const { data } = useSnapshot();
   return boardOn(data?.topics ?? []);
 }
+
+/** 看板「终结」按钮（web_ended）：发 kind='end'，停止在跑任务/讨论室、取消自动重试并彻底撤出看板；旧 Covey 不认 end 时回退 DismissButton */
+export const EndButton: React.FC<{ topicKey: string; className?: string }> = ({ topicKey, className }) => {
+  const ops = useWebOps();
+  const op = useOutboxOp(`end:${topicKey}`);
+  if (!canDo(ops, 'end')) return <DismissButton topicKey={topicKey} className={className} />;
+  const failed: boolean = op.phase === 'failed' || op.phase === 'unsent';
+  const hideBtn: boolean = op.busy || op.phase === 'done' || op.phase === 'timeout';
+  const line: string = op.line;
+  const title: string = op.title;
+  return (
+    <span className="rc-end">
+      {hideBtn ? null : (
+        <button
+          type="button"
+          className={className ?? 'btn sm txt rc-endbtn'}
+          data-testid="board-end-btn"
+          onClick={() => {
+            holdStill(450);
+            void op.run({ op_id: newOpId(), kind: 'end', topic_key: topicKey, payload: {} });
+          }}
+          title="终结此话题（停止任务/重试并从看板移除）"
+        >
+          终结
+        </button>
+      )}
+      {line ? <span className={`rc-said${failed ? ' bad' : ''}`} role={failed ? 'alert' : 'status'} title={title || undefined}>{line}</span> : null}
+    </span>
+  );
+};

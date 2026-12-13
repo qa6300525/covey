@@ -30,6 +30,8 @@ import './projects.css';
 import './brief.css';
 import './m/project-brief.css';
 import { StateIcon } from './StateIcon';
+import { ProjectLaneButton, ProjectPinButton, useCanLaneProject, useCanPinProject } from './PinBits';
+import './stuck-banner.css';
 
 /** 动作的状态胶囊（简报卡每个动作一行用）：图标加字，颜色同简报 */
 const ActPill: React.FC<{ state: ActState }> = ({ state }) => (
@@ -336,17 +338,21 @@ const ProjectCard: React.FC<{ x: View; now: number; snap: SnapshotResponse; canN
             <span className="pl-when short">{shortWhen(x.last, now)}</span>
           </div>
         </Link>
-        {canNewHere ? (
-          <Link
-            to={`/new?project=${encodeURIComponent(p.key)}`}
-            className="pl-add"
-            aria-label={`在专项 ${p.title} 下开新话题`}
-            title={`在「${p.title}」下开新话题`}
-            data-testid="projects-card-new-btn"
-          >
-            <Plus aria-hidden="true" />
-          </Link>
-        ) : null}
+        <div className="pl-card-acts">
+          <ProjectPinButton p={p} className="btn sm" />
+          <ProjectLaneButton p={p} className="btn sm" />
+          {canNewHere ? (
+            <Link
+              to={`/new?project=${encodeURIComponent(p.key)}`}
+              className="pl-add"
+              aria-label={`在专项 ${p.title} 下开新话题`}
+              title={`在「${p.title}」下开新话题`}
+              data-testid="projects-card-new-btn"
+            >
+              <Plus aria-hidden="true" />
+            </Link>
+          ) : null}
+        </div>
       </div>
       {activeOnly ? null : desktop ? <BriefBlock b={brief} base={base} /> : <PhoneBriefBlock b={brief} base={base} />}
       <CardTopicList
@@ -463,7 +469,12 @@ const ProjectsPage: React.FC = () => {
     ? `${views.length} 个${old.length ? `（含历史 ${old.length}）` : ''}${act ? ` · ${act} 个要你处理` : ''}`
     : '';
   const showButlerCard: boolean = !historyOnly && Boolean(snap.butler_key) && (!activeOnly || looseHot.length > 0 || butlerRole.live);
+  const canPinProject: boolean = useCanPinProject();
+  const canSwitchLane: boolean = useCanLaneProject();
+  void canPinProject;
   const visibleLive: View[] = historyOnly ? [] : (activeOnly ? live.filter((x: View) => x.hot.length > 0 || x.rank < 2) : live);
+  const mainLaneProjects: View[] = canSwitchLane ? visibleLive.filter((x: View) => x.p.lane !== 'side') : visibleLive;
+  const sideLaneProjects: View[] = canSwitchLane ? visibleLive.filter((x: View) => x.p.lane === 'side') : [];
   const activeEmpty: boolean = activeOnly && !showButlerCard && visibleLive.length === 0;
   const toggleOld = (): void => {
     setPref('projects.old', oldOpen ? '0' : '1');
@@ -548,7 +559,30 @@ const ProjectsPage: React.FC = () => {
               {!views.length && !activeOnly ? (
                 <p className="pl-empty">{tidyOn ? '还没有专项。向管家交代长期任务会自动建立专项，也可点击右上角「整理」归类现有话题。' : '还没有专项。向管家交代长期任务会自动建立专项。'}</p>
               ) : null}
-              {visibleLive.map((x: View) => <ProjectCard key={x.p.key} x={x} now={now} snap={snap} canNew={canProjectNew} activeOnly={activeOnly} desktop={desktop} />)}
+              {canSwitchLane && (mainLaneProjects.length > 0 || sideLaneProjects.length > 0) ? (
+                <>
+                  {mainLaneProjects.length > 0 ? (
+                    <section className="pl-lane-sec" aria-label="主线专项" data-testid="projects-lane-main">
+                      <h3 className="pl-lane-hd is-main">
+                        <span>主线专项</span>
+                        <em>{mainLaneProjects.length}</em>
+                      </h3>
+                      {mainLaneProjects.map((x: View) => <ProjectCard key={x.p.key} x={x} now={now} snap={snap} canNew={canProjectNew} activeOnly={activeOnly} desktop={desktop} />)}
+                    </section>
+                  ) : null}
+                  {sideLaneProjects.length > 0 ? (
+                    <section className="pl-lane-sec" aria-label="副线专项" data-testid="projects-lane-side">
+                      <h3 className="pl-lane-hd is-side">
+                        <span>副线专项</span>
+                        <em>{sideLaneProjects.length}</em>
+                      </h3>
+                      {sideLaneProjects.map((x: View) => <ProjectCard key={x.p.key} x={x} now={now} snap={snap} canNew={canProjectNew} activeOnly={activeOnly} desktop={desktop} />)}
+                    </section>
+                  ) : null}
+                </>
+              ) : (
+                visibleLive.map((x: View) => <ProjectCard key={x.p.key} x={x} now={now} snap={snap} canNew={canProjectNew} activeOnly={activeOnly} desktop={desktop} />)
+              )}
               {activeEmpty ? (
                 <div className="pl-empty" data-testid="projects-active-empty">
                   <p>当前没有活跃话题</p>

@@ -860,7 +860,7 @@ export const Conversation: React.FC<{
     };
   }, [desktop, paneFocused, paneActive, running, stopping, readonly, isActivityRoom, answering]);
   const leadBusy: boolean = running || queuedNow;
-  const ownConfig: React.ReactNode = mode === 'topic' && !butler && topic?.kind === 'topic'
+  const ownConfig: React.ReactNode = mode === 'topic' && !butler && (topic?.kind === 'topic' || isLeadTopic(topic))
     ? <ConfigBar topic={topic} workspace={data?.topic?.workspace ?? ''} busy={running || queuedNow} onStop={stoppable ? stop : undefined} stopping={stopping} stopLabel={stopLabel} />
     : room?.lead && !butler && isLeadTopic(topic)
       ? <ConfigBar topic={topic} workspace={ownData?.topic?.workspace ?? ''} busy={leadBusy} onStop={stoppable ? stop : undefined} stopping={stopping} stopLabel={stopLabel} />

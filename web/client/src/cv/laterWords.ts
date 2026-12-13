@@ -21,6 +21,10 @@ export function revisitWords(r: TopicRevisit, now: number): string {
 export const canCancelRevisit = (ops: readonly string[] | null | undefined, r: TopicRevisit | undefined): boolean =>
   canDo(ops, 'revisit_cancel') && !!r && typeof r.set_at === 'number' && r.set_at > 0 && !r.running;
 
+/** 这条定时回看页面上能不能立即触发回看（T242）：Covey 认 revisit_now（settings.ops）、带 set_at 且当前未在回看 */
+export const canTriggerRevisitNow = (ops: readonly string[] | null | undefined, r: TopicRevisit | undefined): boolean =>
+  canDo(ops, 'revisit_now') && !!r && typeof r.set_at === 'number' && r.set_at > 0 && !r.running;
+
 /** 页面上刚取消掉的定时回看的标识（话题 + 预约时刻）：Covey 办好后再推新数据之前也不画它 */
 export const revisitMark = (topicKey: string, setAt: number | undefined): string => `${topicKey}@${setAt ?? ''}`;
 

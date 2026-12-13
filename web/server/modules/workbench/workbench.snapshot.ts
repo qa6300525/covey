@@ -62,7 +62,7 @@ import {
 import { autoControlOf } from './workbench.shapes';
 import {
   actionsOf, answersOf, asksOf, autoWakeOf, backgroundOf, bgCommandsOf, boundSchedulesOf, chatOf, checklistOf, configOf, criteriaOf, deliveryOf, failureOf, gapsOf, gistOf, handoverOf, harnessActionsOf, noteMetaOf, opsOf, outsideOf, ownerSendOf, progressOf,
-  projectNotesOf, progressNotesOf, queuedJobsOf, quoteOf, reposOf, revisitOf, sessionOf, starterOf, topicViewOf, turnAttachmentsOf, wakeOf,
+  projectNotesOf, progressNotesOf, queuedJobsOf, quoteOf, reposOf, revisitOf, sessionOf, starterOf, subagentsOf, topicViewOf, turnAttachmentsOf, wakeOf,
   workerFailoverOf,
 } from './workbench.shapes';
 import { arr, asRows, clipBody, jsonRows, missingColumn, missingTable, nodeStateName, num, obj, oneLine, safeJson, setHash, str, unescapeHtml, verOf } from './workbench.util';
@@ -146,6 +146,10 @@ interface SnapTopicRow {
   node?: string | null;
   /** 话题内多模型讨论记录列表 */
   councils?: unknown;
+  /** @-model 受邀子 Agent 列表与活跃标记 */
+  subagents?: unknown;
+  subagents_live?: unknown;
+  subagents_only?: unknown;
 }
 export interface TurnRow {
   key: string;
@@ -271,7 +275,7 @@ function snapTopicsSql(preview: number, compact: boolean, withVer = true, withLa
   ${repos} as repos,
   t.data->'chat' as chat, t.data->'started_by' as started_by, t.data->'ops' as ops, t.data->'outside' as outside,
   t.data->>'harness_title' as harness_title, t.data->>'provider_name' as provider_name, ${actions} as harness_actions, ${queuedJobs} as queued_jobs, ${queuedTotal} as queued_total,
-  t.data->'revisit' as revisit, t.data->'bg_commands' as bg_commands, t.data->'bound_schedules' as bound_schedules, t.data->'owner_send' as owner_send, t.data->'note_meta' as note_meta, t.data->'delivery_state' as delivery_state, t.data->'worker_failover' as worker_failover, t.data->>'node' as node, t.data->'councils' as councils, ${session} as session, r.data as rdata
+  t.data->'revisit' as revisit, t.data->'bg_commands' as bg_commands, t.data->'bound_schedules' as bound_schedules, t.data->'owner_send' as owner_send, t.data->'note_meta' as note_meta, t.data->'delivery_state' as delivery_state, t.data->'worker_failover' as worker_failover, t.data->>'node' as node, t.data->'councils' as councils, t.data->'subagents' as subagents, t.data->'subagents_live' as subagents_live, t.data->'subagents_only' as subagents_only, ${session} as session, r.data as rdata
   from topics t left join lateral (
     ${latestLateral}
   ) l on true
@@ -426,6 +430,11 @@ function topicExtras(r: SnapTopicRow): Partial<SnapshotTopic> {
   if (Array.isArray(r.councils) && r.councils.length) {
     out.councils = r.councils as SnapshotTopic['councils'];
   }
+  const subagents = subagentsOf(r.subagents);
+  if (subagents) out.subagents = subagents;
+  const subLive: number = Number(r.subagents_live);
+  if (Number.isInteger(subLive) && subLive > 0) out.subagents_live = subLive;
+  if (r.subagents_only === true || r.subagents_only === 'true') out.subagents_only = true;
   return out;
 }
 

@@ -4164,3 +4164,125 @@ test('取缩略图（T2048）：传上来的进内存、取时标 img;desc=memor
   // 4) 没有的回 404
   assert.equal((await api('/api/images/e2048000000000000000000000000999?v=thumb', { cookie })).status, 404);
 });
+
+test('W50 B7：stuck_look 按需指令走完入队/拉取/回执携带诊断数据，副节点多机只读与跨节点 ack 隔离', async () => {
+  const lr = await startLogin();
+  const { id: lid } = await lr.json();
+  const loginCookie = cookiePair(cookieOf(lr, 'covey_login'));
+  assert.equal((await decide(lid, 'approved')).status < 300, true);
+  const cookie = cookiePair(cookieOf(await api(`/api/auth/login-requests/${lid}`, { cookie: loginCookie }), 'covey_session'));
+  const openNode = (node, path, { method = 'GET', body, key = SECOND_KEY } = {}) =>
+    fetch(`${base}/openapi/node/${node}/sync/${path}`, {
+      method,
+      headers: { authorization: `Bearer ${key}`, ...(body ? { 'content-type': 'application/json' } : {}) },
+      body: body ? JSON.stringify(body) : undefined,
+    });
+
+  // 1) B1 stuck_look：带 topic_key 和不带 topic_key（全局诊断）都可入队并带回 data
+  const postLook = await api('/api/outbox', {
+    method: 'POST',
+    cookie,
+    body: { op_id: 'b7-stuck-look-1', kind: 'stuck_look', topic_key: 't1', payload: { job_id: 'job-1' } },
+  });
+  assert.equal(postLook.status < 300, true, await postLook.clone().text());
+  const postGlobal = await api('/api/outbox', {
+    method: 'POST',
+    cookie,
+    body: { op_id: 'b7-stuck-look-all', kind: 'stuck_look', payload: {} },
+  });
+  assert.equal(postGlobal.status < 300, true, await postGlobal.clone().text());
+
+  const inbox = await (await open('inbox', { key: SECOND_KEY })).json();
+  assert.ok(inbox.items.some((x) => x.op_id === 'b7-stuck-look-1' && x.kind === 'stuck_look'));
+  assert.ok(inbox.items.some((x) => x.op_id === 'b7-stuck-look-all' && x.kind === 'stuck_look'));
+
+  const ackLook = await open('ack', {
+    method: 'POST',
+    key: SECOND_KEY,
+    body: {
+      results: [
+        {
+          op_id: 'b7-stuck-look-1',
+          state: 'done',
+          message: '进程还在跑，没有明显进展',
+          data: {
+            mode: 'topic',
+            job_id: 'job-1',
+            status: 'running',
+            verdict: '可能在等命令输出',
+            quiet_seconds: 360,
+            checked_at: 1700000000,
+            lines: ['pytest 持续静默 6 分钟'],
+            processes: [{ name: 'pytest', state: 'S', depth: 1, busy: false }],
+            steps: [{ at: 1699999640, did: '执行 pytest -q' }],
+          },
+        },
+        {
+          op_id: 'b7-stuck-look-all',
+          state: 'done',
+          message: '1 个在跑，1 个疑似卡住',
+          data: {
+            mode: 'overview',
+            checked_at: 1700000000,
+            stuck_after: 300,
+            running_count: 1,
+            maybe_stuck_count: 1,
+            command_silent_count: 1,
+            over_24h_count: 0,
+            items: [{ job_id: 'job-1', key: 't1', topic_id: 't1', status: 'running', phase: '跑命令', elapsed_seconds: 400, quiet_seconds: 360, last_activity_at: 1699999640, last_activity: 'pytest', maybe_stuck: true, runner_alive: true }],
+          },
+        },
+      ],
+    },
+  });
+  assert.equal((await ackLook.json()).updated, 2);
+
+  const gotTopic = await (await api('/api/outbox/b7-stuck-look-1', { cookie })).json();
+  assert.equal(gotTopic.state, 'done');
+  assert.equal(gotTopic.data.verdict, '可能在等命令输出');
+  assert.equal(gotTopic.data.processes[0].name, 'pytest');
+  const gotAll = await (await api('/api/outbox/b7-stuck-look-all', { cookie })).json();
+  assert.equal(gotAll.state, 'done');
+  assert.equal(gotAll.data.mode, 'overview');
+  assert.equal(gotAll.data.maybe_stuck_count, 1);
+
+  // 2) 多节点只读查询与跨节点 ack 隔离（4.4 第 2 类 1d 补回）
+  const now = Math.floor(Date.now() / 1000);
+  await open('upsert', {
+    method: 'POST',
+    key: SECOND_KEY,
+    body: { items: [{ type: 'topic', key: 'b7-main-t1', rev: 'm1', data: { number: 800, title: '主节点话题', state: '空闲', kind: 'topic', workspace: 'ws', updated_at: now } }] },
+  });
+  const upPeer = await openNode('rubrics', 'upsert', {
+    method: 'POST',
+    body: {
+      items: [
+        { type: 'topic', key: 'b7-r1', rev: 'r1', data: { number: 801, title: '副节点话题', state: '空闲', kind: 'topic', workspace: 'ws', updated_at: now } },
+        { type: 'turn', key: 'b7-r1:1', rev: 'rt1', data: { topic_key: 'b7-r1', seq: 1, role: 'agent', status: 'done', body: 'hello-b7-rubrics', ended_at: now } },
+      ],
+    },
+  });
+  assert.equal(upPeer.status < 300, true, await upPeer.clone().text());
+
+  const nodesBody = await (await open('nodes', { key: SECOND_KEY })).json();
+  assert.ok(nodesBody.nodes.some((n) => n.node === 'rubrics'));
+  const peerTopics = await (await open('peers/topics?node=rubrics&limit=10', { key: SECOND_KEY })).json();
+  assert.ok(peerTopics.topics.some((t) => t.key === 'b7-r1'));
+  const peerTurns = await (await open('peers/topics/b7-r1/turns?node=rubrics', { key: SECOND_KEY })).json();
+  assert.ok(peerTurns.turns.some((t) => String(t.body).includes('hello-b7-rubrics')));
+  // 禁止通过 peers 接口反读主节点或跨节点越权
+  assert.equal((await open('peers/topics/b7-main-t1/turns', { key: SECOND_KEY })).status, 403);
+  assert.equal((await open('peers/topics/b7-r1/turns?node=win-pc', { key: SECOND_KEY })).status, 403);
+  assert.equal((await openNode('rubrics', 'nodes')).status, 404);
+
+  // 跨节点 ack 隔离：副节点不能回执主节点指令，主节点不能回执副节点指令
+  const launchBody = { text: '发任务', workspace: 'ws', model: 'codex:gpt-5', effort: 'medium', work_mode: '', redaction: 'off', run_mode: 'direct' };
+  const mPost = await api('/api/outbox', { method: 'POST', cookie, body: { op_id: 'b7-node-m', kind: 'launch', payload: launchBody } });
+  assert.equal(mPost.status < 300, true, await mPost.clone().text());
+  const rPost = await api('/api/outbox', { method: 'POST', cookie, headers: { 'x-covey-node': 'rubrics' }, body: { op_id: 'b7-node-r', kind: 'launch', payload: launchBody } });
+  assert.equal(rPost.status < 300, true, await rPost.clone().text());
+  assert.equal((await (await openNode('rubrics', 'ack', { method: 'POST', body: { results: [{ op_id: 'b7-node-m', state: 'done', message: '越权' }] } })).json()).updated, 0);
+  assert.equal((await (await open('ack', { method: 'POST', key: SECOND_KEY, body: { results: [{ op_id: 'b7-node-r', state: 'done', message: '越权' }] } })).json()).updated, 0);
+  assert.equal((await (await api('/api/outbox/b7-node-m', { cookie })).json()).state, 'new');
+  assert.equal((await (await api('/api/outbox/b7-node-r', { cookie })).json()).state, 'new');
+});

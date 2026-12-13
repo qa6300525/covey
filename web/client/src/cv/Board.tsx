@@ -2,7 +2,7 @@ import React, { Suspense, useEffect, useId, useMemo, useRef, useState } from 're
 import { Link } from 'react-router-dom';
 import { usePaneNavigate } from './PaneContext';
 import { useQueryClient } from '@tanstack/react-query';
-import { ChevronDown, ChevronRight, Play, Plus, Settings } from 'lucide-react';
+import { ChevronDown, ChevronRight, Play, Plus, Search, Settings } from 'lucide-react';
 import { StatusBadge, type Status } from '@/components/ui/badge';
 import { Fold } from '@/components/ui/motion';
 import type { QuestionView, SnapshotProject, SnapshotResponse, SnapshotTopic, StatsResponse } from '@shared/api.interface';
@@ -33,7 +33,8 @@ import {
   type SelectedDeliveryView,
 } from './topicSelectors';
 import { byMember, groupTag, isLeftGroup, starterWords, topicAllows } from './groups';
-import { DismissButton, RecoverActions, useBoardOn } from './RecoverBits';
+import { EndButton, RecoverActions, useBoardOn } from './RecoverBits';
+import { BoardStuckActions } from './StuckBanner';
 import { RoleAvatar, TopicBadge } from './RoleAvatar';
 import { sendQuiet, useOutboxOp, useSendOutbox } from './sendOp';
 import { OwnerSendBoardPanel } from './OwnerSendCard';
@@ -155,7 +156,9 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
     line = <>要你定：{item ? item.question : oneLineText(t.latest, 120) || '在等你的回复'}</>;
     meta = `等了 ${since}`;
   } else if (tone === 'stopped') {
-    line = <>原因：{f ? splitTitle(f.title)[0] : '上一轮没做完'}</>;
+    const [head, rest] = f ? splitTitle(f.title) : ['上一轮没做完', ''];
+    const showRelogin: boolean = Boolean(rest && rest.includes('重新登录'));
+    line = <>原因：{head}{showRelogin ? `；${rest}` : ''}</>;
     meta = `${shortWhen(t.updated_at, now)} 停住`;
   } else {
     // 可能卡住：多久没动静从最后动静算（阈值是 Covey 的设置，不写死）
@@ -167,8 +170,8 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
   // 负责人的题在它的话题页答（专项页的负责人对话里没有问题面板）；管家的在大厅看、去飞书答
   const where: string = butler ? '/butler' : topicPath(t);
   const open = (): void => { void nav(where); };
-  // 不管了：告诉 Covey 把话题从看板拿掉（同飞书看板卡），推回来 board 为空就不算要你处理了；不再在本机另记（P1-C3）
-  const dismissBtn: React.ReactNode = board && t.kind === 'topic' ? <DismissButton topicKey={t.key} /> : null;
+  // 终结 / 不管了：Covey 认 end 时用「终结」（停止任务+清重试+撤板），否则退回「不管了」（dismiss）
+  const dismissBtn: React.ReactNode = board && t.kind === 'topic' ? <EndButton topicKey={t.key} /> : null;
   const quickLocked: boolean = quickOp.busy || quickOp.phase === 'done' || quickOp.phase === 'timeout';
   const answer = (label: string): void => {
     if (!q || !item) return;
@@ -288,6 +291,8 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
               看上下文 ›
             </Link>
           </div>
+        ) : tone === 'stuck' ? (
+          <BoardStuckActions topic={t} mobile openHref={where} onOpen={open} />
         ) : (
           <div className="nb-btns nb-macts">
             <button type="button" className="btn pri nb-mmain" {...intentButton(where, open)}>打开查看</button>
@@ -372,6 +377,8 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
             ) : (
               <button type="button" className="btn sm" {...intentButton(where, open)}>打开查看</button>
             )
+          ) : tone === 'stuck' ? (
+            <BoardStuckActions topic={t} openHref={where} onOpen={open} intentProps={intentButton(where, open) as unknown as Record<string, unknown>} />
           ) : (
             <button type="button" className="btn sm pri" {...intentButton(where, open)}>打开话题</button>
           )}
@@ -1190,6 +1197,9 @@ const Board: React.FC = () => {
             </div>
             <div className="m-hdr-right">
               <AutonomyCapsule compact />
+              <Link to="/search" className="m-ico-btn" aria-label="搜索" data-testid="mobile-board-search">
+                <Search aria-hidden="true" />
+              </Link>
               <Link to="/settings" className="m-ico-btn m-settings-btn" aria-label={settingsAria} data-testid="mobile-settings-btn">
                 <Settings aria-hidden="true" />
                 {hasSettingsDot ? (

@@ -232,11 +232,13 @@ export function progressNote(p: TopicProgress | undefined, now: number): { text:
   // 已请求停止、还没停下（v58，T1130）：别的都不说了，只说在停
   if (p.stopping) return { text: STOPPING_WORD, stuck: false };
   const since = (at: number | null | undefined, secs: number): number => (at ? Math.max(secs, now - at) : secs);
-  if (p.command) return { text: `在等一条命令跑完 · 已 ${waitText(since(p.command.since, p.command.seconds))}`, stuck: false };
+  // W50 B1：运行中命令静默超阈值不再永久豁免 maybe_stuck，两者共存时必须标 stuck: true（橙色提示，绝不自动杀进程）
   if (p.maybe_stuck) {
     const quiet: string = p.last_activity_at ? `${waitText(now - p.last_activity_at)}没有动静，` : '';
+    if (p.command) return { text: `在等一条命令跑完，${quiet}可能卡住了`, stuck: true };
     return { text: `${quiet}可能卡住了`, stuck: true };
   }
+  if (p.command) return { text: `在等一条命令跑完 · 已 ${waitText(since(p.command.since, p.command.seconds))}`, stuck: false };
   if (p.slow_step) {
     const s = p.slow_step;
     const usual: string = s.usual ? `，此前平均每步约 ${waitText(s.usual)}` : '';

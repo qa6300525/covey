@@ -6,8 +6,9 @@ import { ChevronDown, ChevronUp } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import type { LaunchData, LaunchModel, SnapshotTopic, SwitchPayload } from '@shared/api.interface';
+import { normalizePeerLaunchData, peerUrlForTopic, rawPeerWorkspace, topicNodeInfo } from '@client/src/api/peer';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { newOpId, useSettings } from '@client/src/hooks/use-workbench';
+import { newOpId, usePeers, usePeerSettings, useSettings } from '@client/src/hooks/use-workbench';
 import { shortModelLabel } from './mobileLobby';
 import { configWhere, isRepoMode, switchPayload } from './launchRepos';
 import { LaunchPanel, type PanelBox } from './LaunchPanel';
@@ -64,9 +65,18 @@ export const ConfigBar: React.FC<{
   const desktop: boolean = useIsDesktop();
   const mobileNoticeSlot: HTMLDivElement | null = useContext(MobileConfigNoticeSlotCtx);
   const { data: settings } = useSettings();
+  const peers = usePeers();
+  const { data: peerSettings } = usePeerSettings();
+  const peerUrl: string | null = topic?.key ? peerUrlForTopic(topic.key) : null;
+  const peerObj = useMemo(() => (peerUrl ? peers.find((p) => p.url === peerUrl) ?? null : null), [peerUrl, peers]);
+  const nodeInfo = topic ? topicNodeInfo({ key: topic.key, node: topic.node }, peers) : null;
   const topicOps: readonly PendingOp[] = useTopicOverlayOps(topic?.key);
   const switchAwaiting: boolean = topicOps.some((op: PendingOp) => op.kind === 'switch' && op.phase === 'awaiting_confirm');
-  const all: LaunchData | undefined = settings?.data?.launch;
+  const peerRawLaunch: LaunchData | undefined = peerUrl ? peerSettings?.[peerUrl]?.data?.launch : undefined;
+  const all: LaunchData | undefined = useMemo(
+    () => (peerUrl ? (peerRawLaunch && peerObj ? normalizePeerLaunchData(peerRawLaunch, peerObj) : peerRawLaunch) : settings?.data?.launch),
+    [peerUrl, peerRawLaunch, peerObj, settings?.data?.launch],
+  );
   const lead: boolean = topic?.kind === 'lead';
   const config = topic?.kind === 'topic' || lead ? topic?.config : undefined;
   // 面板的目录：负责人只列能当负责人的模型（Harness、供应商、模型几行和联动都从它出）；普通话题原样
@@ -256,7 +266,10 @@ export const ConfigBar: React.FC<{
   const submitSwitch = (force?: boolean): void => {
     if (!topic || blocked || !changed.length) return;
     // 旧 Covey 原样；新 Covey 去掉 workspace、run_mode、仓库（不带 repos：话题照旧用 Covey 记下的仓库）
-    const payload: SwitchPayload = switchPayload(all, cur) as unknown as SwitchPayload;
+    const basePayload: SwitchPayload = switchPayload(all, cur) as unknown as SwitchPayload;
+    const payload: SwitchPayload = peerUrl && basePayload.workspace
+      ? { ...basePayload, workspace: rawPeerWorkspace(basePayload.workspace, peerObj) }
+      : basePayload;
     const sendPayload: SwitchPayload = leadBusySubmitPayload(payload, lead, busy, force);
     const nextModel: LaunchModel | undefined = all.models.find((m: LaunchModel) => m.key === payload.model);
     const willWaitPending: boolean = leadBusy && (force === true || !isSameLeadEngine(all, base, cur));
@@ -407,6 +420,7 @@ export const ConfigBar: React.FC<{
       >
         <div className="cfg-head">
           <b>{forModel ? (lead ? '给负责人换个模型' : '换个模型') : lead ? '换负责人的配置' : '换配置'}</b>
+          {nodeInfo?.isPeer ? <span className="cfg-node" data-testid="config-node-badge">{nodeInfo.label}</span> : null}
           <span className="t3">{forModel ? '其余配置不变' : leadBusy ? '运行中可切换' : '下一轮生效'}</span>
         </div>
         {busy || pendingSwitch ? (
@@ -465,6 +479,7 @@ export const ConfigBar: React.FC<{
       >
         {desktop ? (
           <>
+            {nodeInfo?.isPeer ? <span className="cfg-node" data-testid="config-node-badge">{nodeInfo.label}</span> : null}
             {/* 两段：放不下时先截“仓库 a、b / 工作区 x”，Harness 和模型名留全 */}
             <span className="cfg-tx" title={label}>
               {where && engine ? <span className="cfg-where">{where} · </span> : null}
