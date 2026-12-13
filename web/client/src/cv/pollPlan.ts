@@ -88,7 +88,16 @@ export function adaptivePollMs(input: AdaptivePollInput): number | false {
 }
 
 export interface PollBackoffController {
-  /** 记录用户交互：立刻把空闲时钟清零回到最快档；若此前已进入退避且距上次拉取 >= fastMs，返回 true 指示立即唤醒补拉 */
+  /**
+   * 记录用户交互并计算唤醒计划：
+   * - 立刻把空闲时钟清零回到最快档；
+   * - 若此前已进入退避（或尚有未发出的待唤醒标记）：
+   *   - 距上次拉取 >= fastMs -> 返回 0（立刻唤醒补拉）；
+   *   - 距上次拉取 < fastMs -> 返回剩余毫秒数 fastMs - elapsed（排期提前拉取，缩短 15s 定时器），且保留 pendingWake 供后续点击继续唤醒；
+   * - 若已在最快档且无待唤醒 -> 返回 null。
+   */
+  planInteractionWake: (fastMs: number) => number | null;
+  /** 记录用户交互：立刻把空闲时钟清零回到最快档；若此前已进入退避（或待唤醒）且距上次拉取 >= fastMs，返回 true 指示立即唤醒补拉 */
   noteInteraction: (fastMs: number) => boolean;
   /** 记录一次成功拉取 */
   recordFetchAt: (at?: number) => void;
@@ -104,27 +113,41 @@ export interface PollBackoffController {
   interval: (opts: Omit<AdaptivePollInput, 'idleMs' | 'consecutiveFails'>) => number | false;
 }
 
-/** 可测试的自适应退避控制器：跟踪最近交互时刻、最近拉取时刻与连续失败次数 */
+/** 可测试的自适应退避控制器：跟踪最近交互时刻、最近拉取时刻、待唤醒标记与连续失败次数 */
 export function createPollBackoffController(now: () => number = () => Date.now()): PollBackoffController {
   let lastInteractionAt: number = now();
   let lastFetchAt = 0;
   let consecutiveFails = 0;
   let lastComputedMs = 0;
+  let pendingWake = false;
+
+  const planInteractionWake = (fastMs: number): number | null => {
+    const t: number = now();
+    const prevIdle: number = Math.max(0, t - lastInteractionAt);
+    const wasBackedOff: boolean =
+      pendingWake || prevIdle >= POLL_INTERACTION_FAST_MS || lastComputedMs > fastMs || consecutiveFails > 0;
+    lastInteractionAt = t;
+    // 用户主动交互时清掉旧的错误退避计数，确保立刻回到最快档重新尝试
+    consecutiveFails = 0;
+    lastComputedMs = fastMs;
+    if (!wasBackedOff) return null;
+    if (lastFetchAt === 0 || t - lastFetchAt >= fastMs) {
+      pendingWake = false;
+      return 0;
+    }
+    pendingWake = true;
+    return Math.max(1, fastMs - (t - lastFetchAt));
+  };
 
   return {
+    planInteractionWake,
     noteInteraction(fastMs: number): boolean {
-      const t: number = now();
-      const prevIdle: number = Math.max(0, t - lastInteractionAt);
-      const wasBackedOff: boolean = prevIdle >= POLL_INTERACTION_FAST_MS || lastComputedMs > fastMs || consecutiveFails > 0;
-      lastInteractionAt = t;
-      // 用户主动交互时清掉旧的错误退避计数，确保立刻回到最快档重新尝试
-      consecutiveFails = 0;
-      lastComputedMs = fastMs;
-      return wasBackedOff && (lastFetchAt === 0 || t - lastFetchAt >= fastMs);
+      return planInteractionWake(fastMs) === 0;
     },
     recordFetchAt(at?: number): void {
       lastFetchAt = at ?? now();
       consecutiveFails = 0;
+      pendingWake = false;
     },
     recordFailure(): number {
       consecutiveFails += 1;

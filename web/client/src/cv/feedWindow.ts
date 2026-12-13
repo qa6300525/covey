@@ -146,7 +146,70 @@ export function computeMountedIndices(start: number, end: number, pinnedIndices:
   return out;
 }
 
+/**
+ * 判断滚动容器上的 pointerdown 是否落在原生滚动条轨道/滑块上：
+ * - 经典滚动条：offsetWidth > clientWidth，落点在右侧滚动条区域（或 RTL 左侧）；
+ * - macOS 覆盖式滚动条（offsetWidth === clientWidth）：直接点在容器右缘 <= 18px 内。
+ */
+export function isScrollbarPointerDown(opts: {
+  targetIsContainer: boolean;
+  clientX: number;
+  rectLeft: number;
+  rectRight: number;
+  clientWidth: number;
+  offsetWidth: number;
+  scrollHeight: number;
+  clientHeight: number;
+}): boolean {
+  if (opts.scrollHeight <= opts.clientHeight + 1) return false;
+  const barWidth: number = Math.max(0, opts.offsetWidth - opts.clientWidth);
+  if (barWidth > 0) {
+    if (opts.clientX >= opts.rectLeft + opts.clientWidth - 2) return true;
+    if (opts.targetIsContainer && opts.clientX <= opts.rectLeft + barWidth + 2 && opts.clientX < opts.rectLeft + opts.clientWidth / 4) return true;
+    return false;
+  }
+  return opts.targetIsContainer && opts.clientX >= opts.rectRight - 18;
+}
+
+/**
+ * 用户拖动原生滚动条或非滚轮方式滚离当前 JumpRail/URL 锚点时，判定是否应立即释放 anchorIndex，
+ * 避免 computeFeedWindow 持续按旧锚点锁死滑窗而呈现整屏空白占位。
+ */
+export function shouldReleaseAnchorOnScroll(opts: {
+  anchorIndex: number | null;
+  anchorLanded: boolean;
+  candidateStart: number;
+  candidateEnd: number;
+  scrollTop: number;
+  anchorScrollTop: number | null;
+  scrollbarDragging: boolean;
+}): boolean {
+  if (opts.anchorIndex === null || opts.anchorIndex < 0) return false;
+  if (opts.scrollbarDragging) return true;
+  if (!opts.anchorLanded) return false;
+  const anchorInCandidate: boolean = opts.anchorIndex >= opts.candidateStart && opts.anchorIndex < opts.candidateEnd;
+  if (!anchorInCandidate) return true;
+  if (opts.anchorScrollTop !== null && Math.abs(opts.scrollTop - opts.anchorScrollTop) > 48) {
+    return true;
+  }
+  return false;
+}
+
 /* ================= UP-13 展开态跨滑窗保活存储 ================= */
+
+/** UP-13 长回复展开态的稳定消息键：chatTurn 与 Conversation 共享同一键名 */
+export function replyExpandKey(turn: { key?: string; seq?: number }): string {
+  return turn.key || (turn.seq ? `seq:${turn.seq}` : '');
+}
+
+/**
+ * 根据当前展示态（foldedBody）计算点击「展开/收起」后的目标展开态：
+ * - 当前折叠（foldedBody=true）-> 展开（true）；
+ * - 当前展开（foldedBody=false，含 hl=true 临时展开态）-> 收起（false），避免 bodyExpanded 与 store 状态反转。
+ */
+export function resolveReplyToggle(opts: { foldedBody: boolean }): boolean {
+  return opts.foldedBody;
+}
 
 export interface ExpandedReplyStore {
   isExpanded: (topicKey: string, msgId: string) => boolean;
@@ -154,6 +217,7 @@ export interface ExpandedReplyStore {
   toggleExpanded: (topicKey: string, msgId: string) => boolean;
   expandedIdsOf: (topicKey: string) => ReadonlySet<string>;
   clearTopic: (topicKey: string) => void;
+  subscribe: (listener: () => void) => () => void;
 }
 
 const EMPTY_SET: ReadonlySet<string> = new Set<string>();
@@ -161,6 +225,10 @@ const MAX_STORED_TOPICS = 40;
 
 export function createExpandedReplyStore(): ExpandedReplyStore {
   const byTopic = new Map<string, Set<string>>();
+  const listeners = new Set<() => void>();
+  const notify = (): void => {
+    for (const fn of [...listeners]) fn();
+  };
   return {
     isExpanded(topicKey: string, msgId: string): boolean {
       return byTopic.get(topicKey)?.has(msgId) ?? false;
@@ -168,6 +236,7 @@ export function createExpandedReplyStore(): ExpandedReplyStore {
     setExpanded(topicKey: string, msgId: string, expanded: boolean): void {
       if (!topicKey || !msgId) return;
       let set: Set<string> | undefined = byTopic.get(topicKey);
+      let changed = false;
       if (expanded) {
         if (!set) {
           set = new Set<string>();
@@ -177,11 +246,16 @@ export function createExpandedReplyStore(): ExpandedReplyStore {
             if (oldest !== undefined) byTopic.delete(oldest);
           }
         }
-        set.add(msgId);
-      } else if (set) {
+        if (!set.has(msgId)) {
+          set.add(msgId);
+          changed = true;
+        }
+      } else if (set && set.has(msgId)) {
         set.delete(msgId);
+        changed = true;
         if (set.size === 0) byTopic.delete(topicKey);
       }
+      if (changed) notify();
     },
     toggleExpanded(topicKey: string, msgId: string): boolean {
       const next: boolean = !(byTopic.get(topicKey)?.has(msgId) ?? false);
@@ -192,7 +266,13 @@ export function createExpandedReplyStore(): ExpandedReplyStore {
       return byTopic.get(topicKey) ?? EMPTY_SET;
     },
     clearTopic(topicKey: string): void {
-      byTopic.delete(topicKey);
+      if (byTopic.delete(topicKey)) notify();
+    },
+    subscribe(listener: () => void): () => void {
+      listeners.add(listener);
+      return () => {
+        listeners.delete(listener);
+      };
     },
   };
 }

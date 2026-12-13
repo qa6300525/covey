@@ -20,7 +20,16 @@ import {
 } from './composerText';
 import { ConfigBar } from './ConfigBar';
 import { syncTopicStatusIndex } from './AnswerFoot';
-import { computeFeedWindow, computeMountedIndices, expandedReplyStore, observeResize, type FeedWindowResult } from './feedWindow';
+import {
+  computeFeedWindow,
+  computeMountedIndices,
+  expandedReplyStore,
+  isScrollbarPointerDown,
+  observeResize,
+  replyExpandKey,
+  shouldReleaseAnchorOnScroll,
+  type FeedWindowResult,
+} from './feedWindow';
 import { Md } from './Md';
 import { QuestionPanel, useQuestionForm } from './Question';
 import { QuestionAsideBanner, QuestionYieldBar } from './QuestionYieldBar';
@@ -398,13 +407,21 @@ export const Conversation: React.FC<{
   const [feedScrollTop, setFeedScrollTop] = useState<number>(0);
   const [followBottom, setFollowBottom] = useState<boolean>(true);
   const [jumpAnchorGroup, setJumpAnchorGroup] = useState<number | null>(null);
+  const [jumpTick, setJumpTick] = useState<number>(0);
   const [expandedVersion, setExpandedVersion] = useState<number>(0);
   const lastClearedRevealRef = useRef<number | null>(null);
+  const anchorLandedRef = useRef<boolean>(false);
+  const anchorScrollTopRef = useRef<number | null>(null);
+  const scrollbarDragRef = useRef<boolean>(false);
   useEffect(() => {
     setFeedScrollTop(0);
     setFollowBottom(true);
     setJumpAnchorGroup(null);
+    setJumpTick(0);
     lastClearedRevealRef.current = null;
+    anchorLandedRef.current = false;
+    anchorScrollTopRef.current = null;
+    scrollbarDragRef.current = false;
   }, [topicKey]);
   const baseMarks: Mark[] = useMemo(() => (desktop && loaded ? chatMarks(groups) : []), [desktop, loaded, groups]);
   const lastAgentSeq: number | null = [...groups].reverse().find((g: Group) => g.agent && g.agent.role !== 'event')?.agent?.seq ?? null;
@@ -553,6 +570,26 @@ export const Conversation: React.FC<{
   groupKeysRef.current = groupKeys;
   const desktopRef = useRef<boolean>(desktop);
   desktopRef.current = desktop;
+  const revealSeqRef = useRef<number | null>(revealSeq);
+  revealSeqRef.current = revealSeq;
+  const effectiveAnchorRef = useRef<number | null>(effectiveAnchor);
+  effectiveAnchorRef.current = effectiveAnchor;
+
+  // URL ?seq= / ?turn=、浏览器后退恢复或 JumpRail 定位生效时：关闭 followBottom，并在 scrollIntoView 落位后同步锚点 scrollTop
+  useEffect(() => {
+    if (effectiveAnchor === null || !loaded) {
+      anchorLandedRef.current = false;
+      anchorScrollTopRef.current = null;
+      return;
+    }
+    setFollowBottom(false);
+    const el: HTMLDivElement | null = box.current;
+    if (el) {
+      anchorLandedRef.current = true;
+      anchorScrollTopRef.current = el.scrollTop;
+      setFeedScrollTop(el.scrollTop);
+    }
+  }, [effectiveAnchor, revealSeq, loaded, jumpTick, box]);
 
   // 滑窗区间 [start, end) 移动时刷新 marks 数组引用，令 A3 JumpRail 重建当前挂载窗口的 [data-seq] 二分位置表
   const marks: Mark[] = useMemo(
@@ -561,35 +598,27 @@ export const Conversation: React.FC<{
     [baseMarks, windowResult.start, windowResult.end],
   );
 
+  // 订阅 chatTurn 中 mobile-reply-fold-toggle 写入的 expandedReplyStore，单一真源更新跨滑窗保活索引
+  useEffect(() => expandedReplyStore.subscribe(() => setExpandedVersion((v: number) => v + 1)), []);
+
   // 手机端已展开的 UP-13 长回复跨滑窗保活（桌面端不折叠且有 JumpRail，不参与保活）
   const pinnedIndices: number[] = useMemo(() => {
     if (desktop) return [];
     const set: ReadonlySet<string> = expandedReplyStore.expandedIdsOf(topicKey);
     if (!set.size) return [];
     const out: number[] = [];
-    for (let i = 0; i < groupKeys.length; i += 1) {
-      if (set.has(groupKeys[i])) out.push(i);
+    for (let i = 0; i < groups.length; i += 1) {
+      const agKey: string = groups[i].agent ? replyExpandKey(groups[i].agent!) : '';
+      if ((agKey && set.has(agKey)) || set.has(groupKeys[i])) out.push(i);
     }
     return out;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [desktop, topicKey, groupKeys, expandedVersion]);
+  }, [desktop, topicKey, groups, groupKeys, expandedVersion]);
 
   const mountedIndices: number[] = useMemo(
     () => computeMountedIndices(windowResult.start, windowResult.end, pinnedIndices),
     [windowResult.start, windowResult.end, pinnedIndices],
   );
-
-  const onFeedClickCapture = useCallback((e: React.MouseEvent<HTMLDivElement>): void => {
-    const target = e.target as Element | null;
-    const btn = target?.closest<HTMLButtonElement>('[data-testid="mobile-reply-fold-toggle"]');
-    if (!btn) return;
-    const itemEl = btn.closest<HTMLElement>('[data-fw-key]');
-    const itemKey: string | undefined = itemEl?.dataset.fwKey;
-    if (!itemKey) return;
-    const wasExpanded: boolean = btn.getAttribute('aria-expanded') === 'true';
-    expandedReplyStore.setExpanded(topicKey, itemKey, !wasExpanded);
-    setExpandedVersion((v: number) => v + 1);
-  }, [topicKey]);
 
   // 共享单例 ResizeObserver 跟踪滚动容器高度
   useEffect(() => {
@@ -603,12 +632,16 @@ export const Conversation: React.FC<{
     return observeResize(el, syncH);
   }, [box, loaded, topicKey]);
 
-  // 仅当滚动跨过当前滑窗边界时才触发 React 更新，窗口内滚动零重渲染
+  // 仅当滚动跨过当前滑窗边界或需释放跳转锚点时才触发 React 更新，窗口内滚动零重渲染
   const winRafRef = useRef<number>(0);
   const clearJumpAnchor = useCallback((): void => {
-    lastClearedRevealRef.current = revealSeq;
+    lastClearedRevealRef.current = revealSeqRef.current;
+    anchorLandedRef.current = false;
+    anchorScrollTopRef.current = null;
     setJumpAnchorGroup(null);
-  }, [revealSeq]);
+    const el: HTMLDivElement | null = box.current;
+    if (el) setFeedScrollTop(el.scrollTop);
+  }, [box]);
   const syncWindowFromScroll = useCallback((): void => {
     winRafRef.current = 0;
     const el: HTMLDivElement | null = box.current;
@@ -627,23 +660,48 @@ export const Conversation: React.FC<{
       followBottom: nextFollow,
       anchorIndex: null,
     });
+    const releaseAnchor: boolean = shouldReleaseAnchorOnScroll({
+      anchorIndex: effectiveAnchorRef.current,
+      anchorLanded: anchorLandedRef.current,
+      candidateStart: candidate.start,
+      candidateEnd: candidate.end,
+      scrollTop: top,
+      anchorScrollTop: anchorScrollTopRef.current,
+      scrollbarDragging: scrollbarDragRef.current,
+    });
+    if (releaseAnchor) {
+      lastClearedRevealRef.current = revealSeqRef.current;
+      anchorLandedRef.current = false;
+      anchorScrollTopRef.current = null;
+      setJumpAnchorGroup(null);
+    }
     if (
+      releaseAnchor ||
       candidate.start !== cur.start ||
       candidate.end !== cur.end ||
       candidate.windowed !== cur.windowed ||
       nextFollow !== followBottomRef.current
     ) {
-      if (!nextFollow && candidate.start < cur.start) holdPlace();
+      if (!nextFollow && !releaseAnchor && candidate.start < cur.start) holdPlace();
       setFollowBottom(nextFollow);
       setFeedScrollTop(top);
     }
   }, [box, holdPlace]);
 
-  useEffect(() => () => {
-    if (winRafRef.current) {
-      window.cancelAnimationFrame(winRafRef.current);
-      winRafRef.current = 0;
-    }
+  useEffect(() => {
+    const endDrag = (): void => {
+      scrollbarDragRef.current = false;
+    };
+    window.addEventListener('pointerup', endDrag, { passive: true });
+    window.addEventListener('pointercancel', endDrag, { passive: true });
+    return () => {
+      window.removeEventListener('pointerup', endDrag);
+      window.removeEventListener('pointercancel', endDrag);
+      if (winRafRef.current) {
+        window.cancelAnimationFrame(winRafRef.current);
+        winRafRef.current = 0;
+      }
+    };
   }, []);
 
   const onFeedScroll = useCallback((): void => {
@@ -652,6 +710,26 @@ export const Conversation: React.FC<{
       winRafRef.current = window.requestAnimationFrame(syncWindowFromScroll);
     }
   }, [onScroll, syncWindowFromScroll]);
+
+  const onFeedPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>): void => {
+    onPointerDown();
+    const el: HTMLDivElement | null = box.current;
+    if (!el) return;
+    const rect: DOMRect = el.getBoundingClientRect();
+    if (isScrollbarPointerDown({
+      targetIsContainer: e.target === el,
+      clientX: e.clientX,
+      rectLeft: rect.left,
+      rectRight: rect.right,
+      clientWidth: el.clientWidth,
+      offsetWidth: el.offsetWidth,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    })) {
+      scrollbarDragRef.current = true;
+      clearJumpAnchor();
+    }
+  }, [onPointerDown, box, clearJumpAnchor]);
 
   const onWheel = useCallback((e: React.WheelEvent): void => {
     clearJumpAnchor();
@@ -671,9 +749,17 @@ export const Conversation: React.FC<{
   const onJumpMark = useCallback((seq: number): void => {
     const idx: number = groups.findIndex((g: Group) => g.agent?.seq === seq || g.owner.some((o) => o.seq === seq));
     if (idx >= 0) {
+      if (winRafRef.current) {
+        window.cancelAnimationFrame(winRafRef.current);
+        winRafRef.current = 0;
+      }
+      anchorLandedRef.current = false;
+      anchorScrollTopRef.current = null;
+      scrollbarDragRef.current = false;
       lastClearedRevealRef.current = null;
       setFollowBottom(false);
       setJumpAnchorGroup(idx);
+      setJumpTick((n: number) => n + 1);
     }
     jumpToSeq(seq);
   }, [groups, jumpToSeq]);
@@ -1061,8 +1147,7 @@ export const Conversation: React.FC<{
           onTouchStart={onTouchStart}
           onTouchMove={onFeedTouchMove}
           onKeyDown={onFeedKeyDown}
-          onPointerDown={onPointerDown}
-          onClickCapture={onFeedClickCapture}
+          onPointerDown={onFeedPointerDown}
           onMouseUp={room ? onMouseUp : undefined}
           data-testid="turns"
           data-fw-start={windowResult.start}
@@ -1169,7 +1254,7 @@ export const Conversation: React.FC<{
                     onSwitch={goSwitch}
                   />
                 ) : (
-                  <ChatRound owner={g.owner} agent={g.agent} hl={hl} who={who} />
+                  <ChatRound owner={g.owner} agent={g.agent} hl={hl} who={who} topicKey={topicKey} />
                 );
               }
               return (

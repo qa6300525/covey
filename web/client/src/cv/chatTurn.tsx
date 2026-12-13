@@ -7,6 +7,8 @@ import { ArtifactFold } from './ArtifactFold';
 import { Md } from './Md';
 import { QuoteButton } from './RoomBits';
 import { ProcessTimeline } from './ProcessTimeline';
+import { isAutoFoldEligibleStatus } from './processFold';
+import { expandedReplyStore, replyExpandKey, resolveReplyToggle } from './feedWindow';
 import { Waterfall } from './Waterfall';
 import { Pill, useTick } from './ui';
 import { isTouchOnly } from './composerText';
@@ -253,19 +255,37 @@ const AgentTurnInner: React.FC<{
   const hasSteps: boolean = !!turn.steps?.length || !!turn.live_events?.length;
   const hasRealTools: boolean = !!turn.steps?.some((s) => s.kind !== 'content' && s.kind !== 'reasoning');
   // 仿 Codex：执行中被取消/停止的轮次默认保留已执行的过程展开展示，不瞬间消失（仍可手动折叠）
+  // 正常完成轮若运行中曾展开工具批次，则在 2.6s 自动折叠期间保持挂载不闪烁，到点由 onAutoFold 收起
   const [open, setOpen] = useState<boolean>(() => stopped && hasSteps);
+  const [autoFolding, setAutoFolding] = useState<boolean>(false);
   const prevLiveRef = useRef<boolean>(live);
+  const hasOpenProcessRef = useRef<boolean>(false);
+  const settlingStopped: boolean = prevLiveRef.current && !live && stopped && hasSteps;
+  const settlingDone: boolean =
+    prevLiveRef.current && !live && hasSteps && isAutoFoldEligibleStatus(turn.status) && hasOpenProcessRef.current;
   useEffect(() => {
-    if (prevLiveRef.current && !live && stopped && hasSteps) {
-      setOpen(true);
+    if (prevLiveRef.current && !live && hasSteps) {
+      if (stopped) {
+        setOpen(true);
+      } else if (isAutoFoldEligibleStatus(turn.status) && hasOpenProcessRef.current) {
+        setAutoFolding(true);
+      }
+    } else if (live) {
+      setAutoFolding(false);
     }
     prevLiveRef.current = live;
-  }, [live, stopped, hasSteps]);
+  }, [live, stopped, hasSteps, turn.status]);
   const desktop: boolean = useIsDesktop();
-  const [bodyExpanded, setBodyExpanded] = useState<boolean>(false);
+  const storeTopic: string = topicKey || turn.topic_key || '';
+  const replyKey: string = replyExpandKey(turn);
+  const [bodyExpanded, setBodyExpanded] = useState<boolean>(() => Boolean(storeTopic && replyKey && expandedReplyStore.isExpanded(storeTopic, replyKey)));
+  useEffect(() => {
+    setBodyExpanded(Boolean(storeTopic && replyKey && expandedReplyStore.isExpanded(storeTopic, replyKey)));
+  }, [storeTopic, replyKey]);
   const [procView, setProcView] = useState<'flow' | 'gantt'>('flow');
   const chip: boolean = !live && !!(st || hasFigs || hasSteps);
-  const showFall: boolean = (live && (hasSteps || (!!turn.body && !hideBody))) || (open && (hasSteps || hasFigs));
+  const panelOpen: boolean = open || autoFolding || settlingDone || settlingStopped;
+  const showFall: boolean = (live && (hasSteps || (!!turn.body && !hideBody))) || (panelOpen && (hasSteps || hasFigs));
   const foldableBody: boolean = shouldFoldMobileReply(turn.body, { desktop, live, hideBody });
   const foldedBody: boolean = foldableBody && !bodyExpanded && !hl;
   const ring: React.CSSProperties = hl ? { boxShadow: JUMP_RING, borderRadius: 10 } : {};
@@ -278,8 +298,17 @@ const AgentTurnInner: React.FC<{
         {live && turn.ran_with?.actual_model ? <span className="t3">{turn.ran_with.actual_model}</span> : null}
         {live ? <Pill tone="running" text={turn.stopping ? STOPPING_WORD : undefined} /> : turn.failure?.auto_retry?.state === 'pending' ? <Pill tone="running" text="自动重试" /> : null}
         {chip ? (
-          <button type="button" className="fold fold-in" onClick={() => setOpen(!open)} aria-expanded={open} style={{ border: 0, cursor: 'pointer' }}>
-            {open ? <ChevronDown /> : <ChevronRight />}
+          <button
+            type="button"
+            className="fold fold-in"
+            onClick={() => {
+              setAutoFolding(false);
+              setOpen(!panelOpen);
+            }}
+            aria-expanded={panelOpen}
+            style={{ border: 0, cursor: 'pointer' }}
+          >
+            {panelOpen ? <ChevronDown /> : <ChevronRight />}
             {st ? <>工具 {st.tools}{st.thinks ? ` · 思考 ${st.thinks}` : ''}</> : '过程'}
             {elapsed ? ` · ${fmtDur(elapsed)}` : ''}
           </button>
@@ -305,7 +334,18 @@ const AgentTurnInner: React.FC<{
             ) : null}
           </div>
           {procView === 'flow' ? (
-            <ProcessTimeline steps={turn.steps ?? []} liveEvents={turn.live_events} live={live} fallbackBody={live && !hideBody ? turn.body : undefined} />
+            <ProcessTimeline
+              steps={turn.steps ?? []}
+              liveEvents={turn.live_events}
+              live={live}
+              turnStatus={turn.status}
+              onOpenChange={(hasOpen: boolean) => { hasOpenProcessRef.current = hasOpen; }}
+              onAutoFold={() => {
+                setAutoFolding(false);
+                setOpen(false);
+              }}
+              fallbackBody={live && !hideBody ? turn.body : undefined}
+            />
           ) : turn.steps?.length ? (
             <Waterfall steps={turn.steps} live={live} />
           ) : null}
@@ -324,7 +364,13 @@ const AgentTurnInner: React.FC<{
               className="rf-toggle"
               data-testid="mobile-reply-fold-toggle"
               aria-expanded={!foldedBody}
-              onClick={() => setBodyExpanded((v: boolean) => !v)}
+              onClick={() => {
+                const nextExpanded: boolean = resolveReplyToggle({ foldedBody });
+                setBodyExpanded(nextExpanded);
+                if (storeTopic && replyKey) {
+                  expandedReplyStore.setExpanded(storeTopic, replyKey, nextExpanded);
+                }
+              }}
             >
               {foldedBody ? <ChevronDown /> : <ChevronUp />}
               <span>{replyFoldButtonText(!foldedBody, replyStats(turn.body))}</span>

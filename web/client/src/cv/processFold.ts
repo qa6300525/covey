@@ -41,9 +41,9 @@ export function togglePick(picked: ReadonlySet<string>, tools: readonly StepView
   return next;
 }
 
-/** 严格护栏：仅 turn.status === 'completed' 允许 2.6s 自动折叠；手动停止/报错/中断/运行中一律不自动折叠 */
+/** 严格护栏：仅正常完成轮（'done' / 'completed'）允许 2.6s 自动折叠；手动停止/报错/中断/运行中一律不自动折叠 */
 export function isAutoFoldEligibleStatus(status: string | undefined): boolean {
-  return status === 'completed';
+  return status === 'done' || status === 'completed';
 }
 
 export interface AutoFoldCheck {

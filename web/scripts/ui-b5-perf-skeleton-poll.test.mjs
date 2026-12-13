@@ -559,3 +559,240 @@ test('UI-B5 #7 syncMeta.ts 拆元信息与 pollPlan.ts / use-workbench.ts 自适
   const syncSvc = readFileSync(join(ROOT, 'server/modules/workbench/workbench.sync.service.ts'), 'utf8');
   assert.match(syncSvc, /INBOX_LOOKBACK_SEQ\s*=\s*512\b/u, 'T188 INBOX_LOOKBACK_SEQ=512 必须完好');
 });
+
+/* ================= 最终合流冒烟（T334）5 项回归修复：旧红（7e71f43f）新绿 ================= */
+
+test('UI-B5 #8 回归修复（阻断 #1）：JumpRail 跳转后拖原生滚动条释放锚点不白屏、清锚同步 feedScrollTop、?seq=/后退关闭 followBottom', async () => {
+  const fw = await import('../client/src/cv/feedWindow.ts');
+  assert.equal(typeof fw.isScrollbarPointerDown, 'function', 'feedWindow 须导出 isScrollbarPointerDown 识别原生滚动条拖拽');
+  assert.equal(typeof fw.shouldReleaseAnchorOnScroll, 'function', 'feedWindow 须导出 shouldReleaseAnchorOnScroll 在滚离锚点时释放滑窗');
+
+  // 1) 经典滚动条（offsetWidth > clientWidth）与 macOS 覆盖式滚动条识别
+  assert.equal(
+    fw.isScrollbarPointerDown({
+      targetIsContainer: true,
+      clientX: 1008,
+      rectLeft: 0,
+      rectRight: 1015,
+      clientWidth: 1000,
+      offsetWidth: 1015,
+      scrollHeight: 15000,
+      clientHeight: 800,
+    }),
+    true,
+    '点击经典右侧原生滚动条须判定为滚动条拖拽',
+  );
+  assert.equal(
+    fw.isScrollbarPointerDown({
+      targetIsContainer: false,
+      clientX: 480,
+      rectLeft: 0,
+      rectRight: 1015,
+      clientWidth: 1000,
+      offsetWidth: 1015,
+      scrollHeight: 15000,
+      clientHeight: 800,
+    }),
+    false,
+    '点击内容区不得误判为滚动条拖拽',
+  );
+  assert.equal(
+    fw.isScrollbarPointerDown({
+      targetIsContainer: true,
+      clientX: 992,
+      rectLeft: 0,
+      rectRight: 1000,
+      clientWidth: 1000,
+      offsetWidth: 1000,
+      scrollHeight: 15000,
+      clientHeight: 800,
+    }),
+    true,
+    '点击 macOS 覆盖式滚动条右缘须判定为滚动条拖拽',
+  );
+
+  // 2) 模拟 300 条（150 轮）话题点 JumpRail #4 落位后，拖原生滚动条到 50% 必须释放锚点并切到中段滑窗
+  const keys = Array.from({ length: 150 }, (_, i) => `g-${i}`);
+  const heights = new Map(keys.map((k) => [k, 180]));
+  const totalH = 150 * 180;
+  const winAfterJump = fw.computeFeedWindow({
+    keys,
+    heights,
+    scrollTop: 720,
+    viewportHeight: 800,
+    desktop: true,
+    followBottom: false,
+    anchorIndex: 4,
+  });
+  assert.equal(winAfterJump.start, 0);
+  const midScrollTop = Math.round(totalH * 0.5);
+  const candidateMid = fw.computeFeedWindow({
+    keys,
+    heights,
+    scrollTop: midScrollTop,
+    viewportHeight: 800,
+    desktop: true,
+    followBottom: false,
+    anchorIndex: null,
+  });
+  assert.equal(
+    fw.shouldReleaseAnchorOnScroll({
+      anchorIndex: 4,
+      anchorLanded: true,
+      candidateStart: candidateMid.start,
+      candidateEnd: candidateMid.end,
+      scrollTop: midScrollTop,
+      anchorScrollTop: 720,
+      scrollbarDragging: false,
+    }),
+    true,
+    '滚离 JumpRail 锚点到中段时必须释放 anchorIndex，禁止锁死旧区段白屏',
+  );
+  assert.ok(candidateMid.start > 34 && candidateMid.end > candidateMid.start, '释放后滑窗须覆盖 50% 视口区间');
+
+  // 3) Conversation.tsx 接线：滚动条拖拽、滚离锚点自动释放、clearJumpAnchor 同步 feedScrollTop、revealSeq 关 followBottom
+  const convSrc = readCv('Conversation.tsx');
+  assert.match(convSrc, /isScrollbarPointerDown\(/u, 'Conversation 须在 pointerdown 上识别原生滚动条拖拽并清锚');
+  assert.match(convSrc, /shouldReleaseAnchorOnScroll\(/u, 'Conversation 须在 syncWindowFromScroll 中滚离锚点时释放 anchorIndex');
+  assert.match(convSrc, /const clearJumpAnchor = useCallback\([\s\S]*?setFeedScrollTop\(/u, 'clearJumpAnchor 必须同步当前 box.current.scrollTop');
+  assert.match(convSrc, /useEffect\(\(\) => \{[\s\S]*?effectiveAnchor === null[\s\S]*?setFollowBottom\(false\)/u, 'URL ?seq= / 浏览器后退 / JumpRail 定位生效时须关闭 followBottom');
+});
+
+test('UI-B5 #9 回归修复（高危 #2）：selfhost/main.tsx 与 index.tsx 一致调用 dismissBootSkeleton()', () => {
+  const selfhostMain = readClient('src/selfhost/main.tsx');
+  assert.match(selfhostMain, /function dismissBootSkeleton\(/u, 'selfhost/main.tsx 必须定义或接入 dismissBootSkeleton()');
+  assert.match(selfhostMain, /dataset\.bootReady\s*=\s*'1'/u, 'selfhost/main.tsx 必须标记 document.documentElement.dataset.bootReady = "1"');
+  assert.match(selfhostMain, /dismissBootSkeleton\(\);\s*[\r\n]+\s*createRoot\(/u, 'selfhost/main.tsx 必须在 createRoot 渲染前调用 dismissBootSkeleton()');
+
+  // 实际执行 selfhost/main.tsx 导出的 dismissBootSkeleton，验证 DOM 行为与 index.tsx 一致
+  const removed = [];
+  const fakePh = { parentNode: { removeChild: (n) => removed.push(n) } };
+  const fakeDoc = {
+    documentElement: { dataset: {} },
+    getElementById: (id) => (id === 'boot-ph' ? fakePh : { id }),
+  };
+  const prevDoc = globalThis.document;
+  globalThis.document = fakeDoc;
+  try {
+    const mod = transpileExports('selfhost/main.tsx', {
+      'react-dom/client': { createRoot: () => ({ render: () => {} }) },
+      'react-dom': { createPortal: () => null },
+      'react-router-dom': { BrowserRouter: () => null },
+      'react-error-boundary': { ErrorBoundary: () => null },
+      './AppContainer': { AppContainer: () => null },
+      './ErrorRender': { ErrorRender: () => null },
+      '../app.tsx': { default: () => null },
+      '@client/src/components/ui/sonner': { Toaster: () => null },
+      '@client/src/cv/ThemeLayer': { ThemeLayer: () => null },
+    });
+    assert.equal(typeof mod.dismissBootSkeleton, 'function');
+    assert.equal(fakeDoc.documentElement.dataset.bootReady, '1', 'selfhost 启动后须写入 dataset.bootReady = "1"');
+    assert.equal(removed.length, 1, 'selfhost 启动后须主动摘除 #boot-ph');
+  } finally {
+    if (prevDoc === undefined) delete globalThis.document; else globalThis.document = prevDoc;
+  }
+});
+
+test('UI-B5 #10 回归修复（中危 #3）：chatTurn 传 turnStatus、processFold 识别 done 完成态、ProcessTimeline 计时器不被轮询换 steps 引用清掉', async () => {
+  const pf = await import('../client/src/cv/processFold.ts');
+  // 真实 Covey 后端完成轮 status 为 'done'（兼容 'completed'），必须可触发 2.6s 自动折叠；停/报错仍严禁折叠
+  assert.equal(pf.isAutoFoldEligibleStatus('done'), true, '真实后端完成轮 status="done" 必须允许 2.6s 自动折叠');
+  assert.equal(pf.isAutoFoldEligibleStatus('completed'), true);
+  assert.equal(
+    pf.shouldScheduleAutoFold({ prevLive: true, live: false, status: 'done', hasOpenContent: true }),
+    true,
+    'live true->false 且 status="done" 有展开内容时须安排 2.6s 自动折叠',
+  );
+  assert.equal(
+    pf.shouldScheduleAutoFold({ prevLive: true, live: false, status: 'stopped', hasOpenContent: true }),
+    false,
+    '手动停止轮绝不自动折叠',
+  );
+  assert.equal(
+    pf.shouldScheduleAutoFold({ prevLive: true, live: false, status: 'failed', hasOpenContent: true }),
+    false,
+    '报错轮绝不自动折叠',
+  );
+
+  // chatTurn.tsx 必须把 turnStatus={turn.status} 和 onAutoFold 传给 ProcessTimeline
+  const chatTurnSrc = readCv('chatTurn.tsx');
+  assert.match(chatTurnSrc, /<ProcessTimeline[\s\S]*?turnStatus=\{turn\.status\}/u, 'chatTurn.tsx 调用 ProcessTimeline 必须传 turnStatus={turn.status}');
+  assert.match(chatTurnSrc, /<ProcessTimeline[\s\S]*?onAutoFold=/u, 'chatTurn.tsx 须接 onAutoFold 收起已完成的过程面板');
+
+  // ProcessTimeline.tsx 的自动折叠 effect 依赖不得包含 steps 或 onAutoFold（防轮询换引用清掉 2.6s 计时器）
+  const ptSrc = readCv('ProcessTimeline.tsx');
+  const autoFoldBlock = ptSrc.slice(ptSrc.indexOf('shouldScheduleAutoFold'));
+  const depsMatch = autoFoldBlock.match(/\}\s*,\s*\[([^\]]*)\]\s*\)/u);
+  assert.ok(depsMatch, 'ProcessTimeline.tsx 须保留自动折叠 useEffect 依赖数组');
+  assert.doesNotMatch(depsMatch[1], /\bsteps\b/u, '自动折叠 useEffect 依赖不得含 steps，防止轮询换新数组引用清掉 2.6s 计时器');
+  assert.doesNotMatch(depsMatch[1], /\bonAutoFold\b/u, '自动折叠 useEffect 依赖不得含 onAutoFold，防止父组件重渲染清掉 2.6s 计时器');
+});
+
+test('UI-B5 #11 回归修复（中危 #4）：UP-13 展开态接入 chatTurn/expandedReplyStore 跨页返回保活且高亮轮 hl 不反转', async () => {
+  const fw = await import('../client/src/cv/feedWindow.ts');
+  assert.equal(typeof fw.replyExpandKey, 'function', 'feedWindow 须导出 replyExpandKey 对齐 chatTurn 与 Conversation 键名');
+  assert.equal(typeof fw.resolveReplyToggle, 'function', 'feedWindow 须导出 resolveReplyToggle 保证 hl=true 时点击不反转状态');
+
+  // 1) 订阅通知 + 跨页（重新读取同 store）保活
+  const store = fw.createExpandedReplyStore();
+  assert.equal(typeof store.subscribe, 'function', 'ExpandedReplyStore 须支持 subscribe 通知 Conversation 更新保活索引');
+  let notifies = 0;
+  const off = store.subscribe(() => { notifies += 1; });
+  const key = fw.replyExpandKey({ key: 'agent-57', seq: 114 });
+  assert.equal(key, 'agent-57');
+  store.setExpanded('t-up13-win', key, true);
+  assert.equal(notifies, 1);
+  // 模拟切去 /board 再返回重新挂载读取
+  assert.equal(store.isExpanded('t-up13-win', key), true, '切页返回重新挂载须从 store 读回已展开态');
+  off();
+
+  // 2) hl=true 高亮轮状态一致性核对（绝不反转）
+  // 场景：hl=true 且 bodyExpanded=false -> 当前页面展示为展开（foldedBody=false），点击“收起”须得到 nextExpanded=false
+  assert.equal(fw.resolveReplyToggle({ foldedBody: true }), true, '当前折叠点击应变为展开');
+  assert.equal(fw.resolveReplyToggle({ foldedBody: false }), false, '当前展开（含 hl=true 临时展开）点击应变为收起，不得反转成 expanded=true');
+
+  // 3) chatTurn.tsx 与 Conversation.tsx 接线核查（同时守住 UP-13 原有 foldedBody 行）
+  const chatTurnSrc = readCv('chatTurn.tsx');
+  assert.match(chatTurnSrc, /expandedReplyStore\.isExpanded\(/u, 'chatTurn.tsx 须从 expandedReplyStore 初始化/同步展开态以支持跨页返回保活');
+  assert.match(chatTurnSrc, /expandedReplyStore\.setExpanded\(/u, 'chatTurn.tsx 点击切换时须直接写入 expandedReplyStore 保持单一真源');
+  assert.match(chatTurnSrc, /resolveReplyToggle\(/u, 'chatTurn.tsx 须使用 resolveReplyToggle 避免 hl=true 状态反转');
+  assert.match(chatTurnSrc, /const foldedBody: boolean = foldableBody && !bodyExpanded && !hl;/u, '须保留 UP-13 原有 foldedBody 契约');
+
+  const convSrc = readCv('Conversation.tsx');
+  assert.match(convSrc, /expandedReplyStore\.subscribe\(/u, 'Conversation.tsx 须订阅 expandedReplyStore 而非靠 DOM 猜测反转写入');
+  assert.match(convSrc, /replyExpandKey\(/u, 'Conversation.tsx 保活索引须按 replyExpandKey 匹配 agent turn');
+});
+
+test('UI-B5 #12 回归修复（中危 #5）：15s 退避态在距上次拉取 <1s 内交互须按余量提前唤醒，且后续点击仍可唤醒（不加 window.focus）', async () => {
+  const pp = await import('../client/src/cv/pollPlan.ts');
+  let fakeNow = 100_000;
+  const ctrl = pp.createPollBackoffController(() => fakeNow);
+  assert.equal(typeof ctrl.planInteractionWake, 'function', 'PollBackoffController 须导出 planInteractionWake 返回延迟唤醒毫秒数');
+
+  // 1) 静置进入 15s 最大退避档，且刚刚在 t=300_000 完成一次 15s 轮询
+  ctrl.recordFetchAt(fakeNow);
+  fakeNow += 200_000;
+  assert.equal(ctrl.interval({ active: false, fastMs: 1000, baseMs: 2500 }), pp.POLL_IDLE_MAX_MS);
+  ctrl.recordFetchAt(fakeNow); // t=300_000 刚拉完，TanStack Query 已排期 15s 后
+
+  // 2) 400ms 后（< 1s）发生首次用户交互：必须返回剩余等待 600ms（而非放弃唤醒硬等 15s）
+  fakeNow += 400; // t=300_400
+  const wakeDelay = ctrl.planInteractionWake(1000);
+  assert.equal(wakeDelay, 600, '退避态在距上次拉取 400ms 时交互，须排期 600ms 后提前拉取（不能硬等 15s）');
+  assert.equal(ctrl.interval({ active: false, fastMs: 1000, baseMs: 2500 }), 1000, '交互后轮询间隔立即回到最快档');
+
+  // 3) 若定时器尚未拉取，1.1s 后（t=301_500）再次点击：不得被吞掉，必须立即唤醒（返回 0 / noteInteraction=true）
+  fakeNow += 1100; // t=301_500，距上次拉取已 1500ms >= 1000ms
+  assert.equal(ctrl.noteInteraction(1000), true, '上次 <1s 交互被延后后，1s 后的再次点击仍须能立即唤醒');
+
+  // 4) 拉取完成后处于正常最快档，再次点击不再重复触发冗余补拉
+  ctrl.recordFetchAt(fakeNow);
+  fakeNow += 300;
+  assert.equal(ctrl.planInteractionWake(1000), null, '已在最快档且无待唤醒时点击不应触发冗余补拉');
+
+  // 5) use-workbench.ts 接线核查：用 planInteractionWake 排期延迟唤醒，且按范围约定不加 window.focus
+  const wbSrc = readClient('src/hooks/use-workbench.ts');
+  assert.match(wbSrc, /planInteractionWake\(/u, 'use-workbench.ts 须使用 planInteractionWake 支持 <1s 交互延迟唤醒');
+  assert.match(wbSrc, /setTimeout\(/u, 'use-workbench.ts 须在 delay > 0 时排期提前唤醒，缩短已排期的 15s 定时器');
+  assert.doesNotMatch(wbSrc, /addEventListener\(['"]focus['"]/u, '按本轮范围约定，不加 window.focus 监听');
+});

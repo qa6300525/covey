@@ -53,6 +53,21 @@ const isDocHidden = (): boolean => typeof document !== 'undefined' && document.h
 let interactionWatchers = 0;
 let stopInteractionWatch: (() => void) | null = null;
 let watchedQueryClient: QueryClient | null = null;
+let pendingWakeTimer: number | null = null;
+
+function clearPendingWakeTimer(): void {
+  if (pendingWakeTimer !== null && typeof window !== 'undefined') {
+    window.clearTimeout(pendingWakeTimer);
+    pendingWakeTimer = null;
+  }
+}
+
+function refetchActiveQueries(): void {
+  if (!watchedQueryClient || isDocHidden()) return;
+  void watchedQueryClient.refetchQueries({ queryKey: SNAPSHOT_KEY, type: 'active' });
+  void watchedQueryClient.refetchQueries({ queryKey: ['turns'], type: 'active' });
+  void watchedQueryClient.refetchQueries({ queryKey: ROOM_KEY, type: 'active' });
+}
 
 function usePollInteractionWatcher(qc: QueryClient): void {
   useEffect(() => {
@@ -63,23 +78,25 @@ function usePollInteractionWatcher(qc: QueryClient): void {
       const onInteract = (): void => {
         const ctrl = getPollCtrl();
         if (!ctrl) return;
-        const shouldWake: boolean = ctrl.noteInteraction(FAST_SNAPSHOT_MS);
-        if (shouldWake && watchedQueryClient && !isDocHidden()) {
-          void watchedQueryClient.refetchQueries({ queryKey: SNAPSHOT_KEY, type: 'active' });
-          void watchedQueryClient.refetchQueries({ queryKey: ['turns'], type: 'active' });
-          void watchedQueryClient.refetchQueries({ queryKey: ROOM_KEY, type: 'active' });
+        const wakeDelay: number | null = ctrl.planInteractionWake(FAST_SNAPSHOT_MS);
+        if (wakeDelay === null || isDocHidden()) return;
+        if (wakeDelay === 0) {
+          clearPendingWakeTimer();
+          refetchActiveQueries();
+        } else if (pendingWakeTimer === null) {
+          pendingWakeTimer = window.setTimeout(() => {
+            pendingWakeTimer = null;
+            refetchActiveQueries();
+          }, wakeDelay);
         }
       };
       const onResume = (): void => {
         if (isDocHidden()) return;
+        clearPendingWakeTimer();
         const ctrl = getPollCtrl();
         ctrl?.resetFailures();
-        ctrl?.noteInteraction(FAST_SNAPSHOT_MS);
-        if (watchedQueryClient) {
-          void watchedQueryClient.refetchQueries({ queryKey: SNAPSHOT_KEY, type: 'active' });
-          void watchedQueryClient.refetchQueries({ queryKey: ['turns'], type: 'active' });
-          void watchedQueryClient.refetchQueries({ queryKey: ROOM_KEY, type: 'active' });
-        }
+        ctrl?.planInteractionWake(FAST_SNAPSHOT_MS);
+        refetchActiveQueries();
       };
       const passive: AddEventListenerOptions = { passive: true };
       document.addEventListener('pointerdown', onInteract, passive);
@@ -89,6 +106,7 @@ function usePollInteractionWatcher(qc: QueryClient): void {
       document.addEventListener('visibilitychange', onResume);
       window.addEventListener('online', onResume);
       stopInteractionWatch = () => {
+        clearPendingWakeTimer();
         document.removeEventListener('pointerdown', onInteract);
         document.removeEventListener('keydown', onInteract);
         document.removeEventListener('wheel', onInteract);

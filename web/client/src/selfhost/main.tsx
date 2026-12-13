@@ -11,6 +11,14 @@ import './index.css';
 import { Toaster } from '@client/src/components/ui/sonner';
 import { ThemeLayer } from '@client/src/cv/ThemeLayer';
 
+/** React 接管首屏时摘除残留的静态冷启骨架并标记 bootReady（与妙搭入口 index.tsx 保持一致） */
+export function dismissBootSkeleton(): void {
+  if (typeof document === 'undefined') return;
+  document.documentElement.dataset.bootReady = '1';
+  const ph: HTMLElement | null = document.getElementById('boot-ph');
+  if (ph && ph.parentNode) ph.parentNode.removeChild(ph);
+}
+
 const MainApp = () => (
   <BrowserRouter basename="/">
     <AppContainer defaultTheme="light">
@@ -22,4 +30,6 @@ const MainApp = () => (
   </BrowserRouter>
 );
 
-createRoot(document.getElementById('root')!).render(<MainApp />);
+const rootEl: HTMLElement = document.getElementById('root')!;
+dismissBootSkeleton();
+createRoot(rootEl).render(<MainApp />);

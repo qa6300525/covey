@@ -3,7 +3,7 @@ import { Bot, ChevronDown, ChevronRight, Circle, FileText, Globe, Lightbulb, Pen
 import type { LiveProcessEvent, StepView } from '@shared/api.interface';
 import { Md } from './Md';
 import { fmtDur, fmtShort, STEP_VERB } from './lib';
-import { AUTO_FOLD_MS, batchOpen, pickedIn, shouldScheduleAutoFold, stepKey, toggleBatch, togglePick } from './processFold';
+import { AUTO_FOLD_MS, batchOpen, isAutoFoldEligibleStatus, pickedIn, shouldScheduleAutoFold, stepKey, toggleBatch, togglePick } from './processFold';
 import { stepParts } from './Waterfall';
 import { useTick } from './ui';
 
@@ -366,51 +366,72 @@ const ProcessTimelineInner: React.FC<{
   live: boolean;
   fallbackBody?: string;
   turnStatus?: string;
+  onOpenChange?: (hasOpen: boolean) => void;
   onAutoFold?: () => void;
-}> = ({ steps, liveEvents, live, fallbackBody, turnStatus, onAutoFold }) => {
+}> = ({ steps, liveEvents, live, fallbackBody, turnStatus, onOpenChange, onAutoFold }) => {
   const [opened, setOpened] = useState<ReadonlySet<string>>(() => new Set<string>());
   const [picked, setPicked] = useState<ReadonlySet<string>>(() => new Set<string>());
   const groupCacheRef = useRef<Map<string, NarrativeGroup>>(new Map());
   const prevLiveRef = useRef<boolean>(live);
   const userLockedRef = useRef<boolean>(false);
   const autoFoldTimerRef = useRef<number | null>(null);
+  const stepsRef = useRef<StepView[]>(steps);
+  stepsRef.current = steps;
+  const hasOpenRef = useRef<boolean>(opened.size > 0 || picked.size > 0);
+  hasOpenRef.current = opened.size > 0 || picked.size > 0;
+  const onOpenChangeRef = useRef<((hasOpen: boolean) => void) | undefined>(onOpenChange);
+  onOpenChangeRef.current = onOpenChange;
+  const onAutoFoldRef = useRef<(() => void) | undefined>(onAutoFold);
+  onAutoFoldRef.current = onAutoFold;
 
+  const clearAutoFoldTimer = (): void => {
+    if (autoFoldTimerRef.current !== null) {
+      window.clearTimeout(autoFoldTimerRef.current);
+      autoFoldTimerRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    onOpenChangeRef.current?.(opened.size > 0 || picked.size > 0);
+  }, [opened.size, picked.size]);
+
+  useEffect(() => clearAutoFoldTimer, []);
+
+  // 仅监听 live / turnStatus 切换，避免轮询刷新 steps 数组引用或父级回调引用在 2.6s 途中清掉计时器
   useEffect(() => {
     const wasLive: boolean = prevLiveRef.current;
     prevLiveRef.current = live;
     if (live) {
       userLockedRef.current = false;
-      if (autoFoldTimerRef.current !== null) {
-        window.clearTimeout(autoFoldTimerRef.current);
-        autoFoldTimerRef.current = null;
-      }
-      return undefined;
+      clearAutoFoldTimer();
+      return;
     }
-    const hasFailedStep: boolean = steps.some((s: StepView) => s.status === 'failed');
+    if (!isAutoFoldEligibleStatus(turnStatus)) {
+      clearAutoFoldTimer();
+      return;
+    }
+    if (autoFoldTimerRef.current !== null) return;
+    const hasFailedStep: boolean = stepsRef.current.some((s: StepView) => s.status === 'failed');
     const reducedMotion: boolean = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
     const schedule: boolean = shouldScheduleAutoFold({
       prevLive: wasLive,
       live,
       status: turnStatus,
-      hasOpenContent: opened.size > 0 || picked.size > 0,
+      hasOpenContent: hasOpenRef.current,
       userLocked: userLockedRef.current,
       hasFailedStep,
       reducedMotion,
     });
-    if (!schedule) return undefined;
+    if (!schedule) return;
     autoFoldTimerRef.current = window.setTimeout(() => {
       autoFoldTimerRef.current = null;
+      if (userLockedRef.current) return;
+      if (stepsRef.current.some((s: StepView) => s.status === 'failed')) return;
       setOpened(new Set<string>());
       setPicked(new Set<string>());
-      onAutoFold?.();
+      onAutoFoldRef.current?.();
     }, AUTO_FOLD_MS);
-    return () => {
-      if (autoFoldTimerRef.current !== null) {
-        window.clearTimeout(autoFoldTimerRef.current);
-        autoFoldTimerRef.current = null;
-      }
-    };
-  }, [live, turnStatus, steps, opened.size, picked.size, onAutoFold]);
+  }, [live, turnStatus]);
 
   const groups = stabilizeNarrativeGroups(steps, liveEvents, fallbackBody, groupCacheRef.current);
   if (!groups.length) return null;
