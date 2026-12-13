@@ -96,6 +96,15 @@ class ArtifactsTest(WebCase):
         self.assertEqual(read.call_count, 1)
         self.assertEqual(web_turns.artifacts_of(self.state, dict(record, checkpoint_path=str(self.state / "gone.json")), T0), [])
 
+    def test_a_file_up_without_its_own_link_opens_its_task_folder(self):
+        record = self.answered(artifacts=(REPORT,))
+        folder = "https://example.feishu.cn/drive/folder/x"
+        self.ledger(record, status="done", folder_url=folder,
+                    files={artifact_key(REPORT): {"name": "REPORT.md", "size": 3400, "token": "t", "url": ""}}, errors={})
+        self.assertEqual(web_turns.artifacts_of(self.state, record, T0), [{"name": "REPORT.md", "link": folder, "size": 3400}])
+        self.ledger(record, status="done", folder_url=folder, files={}, errors={})
+        self.assertEqual(web_turns.artifacts_of(self.state, record, T0 + web_turns.UPLOAD_WAIT * 10), [{"name": "REPORT.md"}])
+
     def test_a_link_that_is_not_https_is_not_sent(self):
         record = self.answered(artifacts=(REPORT,))
         self.ledger(record, status="done", files={artifact_key(REPORT): {"name": "REPORT.md", "size": 1, "url": "javascript:alert(1)"}})

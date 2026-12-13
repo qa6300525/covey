@@ -29,11 +29,12 @@ from covey.core.app_manifest import artifact_upload
 from covey.core.jobs import find_job_record, job_key, upsert_job_record
 from covey.core.locks import resource_lock, shared_file_lock
 from covey.core.state import private_folder, private_staging, read_json, write_json, write_private_text
-from covey.feishu.drive import DriveError, drive_call, drive_upload, upload_chat_file
+from covey.feishu.drive import DriveError, drive_call, drive_link, drive_upload, upload_chat_file
 from covey.feishu.message_request import reply_in_thread
 from covey.feishu.transport import classify, set_failure
 
 DRIVE_ROOT_FOLDER = "Harness Bridge 产物"
+FOLDER = ("folder_token",)  # What a +create-folder answer must carry (drive_call ``need``).
 DAYS_KEPT = 7  # Day folders root-folder.json remembers; older ones stay on Drive, only their entries go.
 
 
@@ -121,6 +122,19 @@ class Artifacts:
     def drive_record(ctx):
         return ctx.state_dir / "artifact-drive" / "root-folder.json"
 
+    def space_links(self, ctx):
+        """The links lark-cli gave for this space's folders (root-folder.json: the root, the days, the full roots), for
+        drive_link's host; [] when the record cannot be read."""
+        path = self.drive_record(ctx)
+        try:
+            saved = read_json(path) if path.exists() else {}
+        except (OSError, ValueError) as exc:
+            self.runtime.log(f"artifact drive record unreadable: {type(exc).__name__}")
+            return []
+        days = saved.get("days") if isinstance(saved.get("days"), dict) else {}
+        return [saved.get("url"), *(d.get("url") for d in days.values() if isinstance(d, dict)),
+                *(r.get("url") for r in saved.get("roots") or [] if isinstance(r, dict))]
+
     def drive_root_folder(self, ctx):
         """The current root folder: one per bot state until it is full, then "Harness Bridge 产物 2" and on
         (day_folder); the owner manages it and inherits every file in it."""
@@ -137,7 +151,7 @@ class Artifacts:
         day folder or a root, the later write dropping the other."""
         log = self.runtime.log
         if not saved.get("folder_token"):
-            data = drive_call(ctx.profile, "+create-folder", "--name", DRIVE_ROOT_FOLDER, log=log)
+            data = drive_call(ctx.profile, "+create-folder", "--name", DRIVE_ROOT_FOLDER, log=log, need=FOLDER)
             saved.update(folder_token=data["folder_token"], url=data.get("url", ""))
             saved.pop("owner", None)
             write_json(path, saved, ensure_ascii=False)
@@ -156,7 +170,7 @@ class Artifacts:
         roots.append({"folder_token": saved["folder_token"], "url": saved.get("url", ""),
                       "name": saved.get("name") or DRIVE_ROOT_FOLDER})
         name = f"{DRIVE_ROOT_FOLDER} {len(roots) + 1}"
-        data = drive_call(ctx.profile, "+create-folder", "--name", name, log=self.runtime.log)
+        data = drive_call(ctx.profile, "+create-folder", "--name", name, log=self.runtime.log, need=FOLDER)
         saved.update(folder_token=data["folder_token"], url=data.get("url", ""), name=name, roots=roots)
         saved.pop("owner", None)
         write_json(path, saved, ensure_ascii=False)
@@ -181,13 +195,13 @@ class Artifacts:
             name = today if number == 1 else f"{today} ({number})"
             try:
                 data = drive_call(ctx.profile, "+create-folder", "--name", name, "--folder-token", root,
-                                  log=self.runtime.log)
+                                  log=self.runtime.log, need=FOLDER)
             except DriveError as exc:
                 if not exc.full:
                     raise
                 root = self._next_root(ctx, path, saved)
                 data = drive_call(ctx.profile, "+create-folder", "--name", name, "--folder-token", root,
-                                  log=self.runtime.log)
+                                  log=self.runtime.log, need=FOLDER)
             since = time.strftime("%Y-%m-%d", time.localtime(time.time() - DAYS_KEPT * 86400))
             days = {d: v for d, v in days.items() if d >= since and d != today}
             days[today] = {"token": data["folder_token"], "url": data.get("url", ""), "name": name,
@@ -220,8 +234,10 @@ class Artifacts:
                 if not ledger.get("folder_token"):
                     name = time.strftime("%Y-%m-%d %H:%M ", time.localtime()) + f"任务 #{record['job_id']}"
                     data = self.in_day_folder(ctx, lambda day: drive_call(
-                        ctx.profile, "+create-folder", "--name", name, "--folder-token", day, log=self.runtime.log))
-                    ledger.update(folder_token=data["folder_token"], folder_url=data.get("url", ""))
+                        ctx.profile, "+create-folder", "--name", name, "--folder-token", day, log=self.runtime.log,
+                        need=FOLDER))
+                    url = data.get("url") or drive_link("drive/folder", data["folder_token"], *self.space_links(ctx))
+                    ledger.update(folder_token=data["folder_token"], folder_url=url)
                     write_json(path, ledger, ensure_ascii=False)
                 for raw in drive_paths(record):
                     key = artifact_key(raw)
@@ -234,7 +250,10 @@ class Artifacts:
                     write_json(path, ledger, ensure_ascii=False)
                 ledger["status"] = "done"
             except (ValueError, OSError, KeyError, subprocess.TimeoutExpired) as exc:
-                ledger.update(status="failed", error="上传超时" if isinstance(exc, subprocess.TimeoutExpired) else str(exc))
+                # str() of a KeyError is only the quoted key (once "'url'" on the card): say what it is.
+                error = ("上传超时" if isinstance(exc, subprocess.TimeoutExpired)
+                         else f"上传记录缺少 {exc.args[0] if exc.args else '字段'}" if isinstance(exc, KeyError) else str(exc))
+                ledger.update(status="failed", error=error)
                 self.runtime.log(f"artifact upload failed: {type(exc).__name__}")
             write_json(path, ledger, ensure_ascii=False)
             return ledger
@@ -268,8 +287,12 @@ class Artifacts:
             if ledger["files"].get(key, {}).get("sha256") == digest:
                 return
             data = drive_upload(ctx.profile, copy, ledger["folder_token"], log=self.runtime.log)
+            url = data.get("url") or drive_link("file", data["file_token"], ledger.get("folder_url"),
+                                                *self.space_links(ctx))
+            if not data.get("url"):
+                self.runtime.log(f"artifact upload answered without url: {'built' if url else 'none known'}")
             ledger["files"][key] = {"name": data.get("file_name") or name, "size": size, "sha256": digest,
-                                    "token": data["file_token"], "url": data["url"]}
+                                    "token": data["file_token"], "url": url}
 
     def send_result_file(self, ctx, job, text):
         """``text``, a result too long for a card, as a file in reply to ``job``'s message, or, when ``ctx`` replies

@@ -662,6 +662,52 @@ class AwaitedTest(AwaitedCase):
             self.assertIsNone(relay_targets.awaited_target(self.state, self.job()))
 
 
+class AwaitedWakeAndPresenceTest(AwaitedCase):
+    """FEAT-002 (731b4fed): wake-up turns the owner stepped into relay like an owner turn, while pure wake-up turns
+    relay only abnormal stops quoting the project card (never the lead's own report)."""
+
+    def setUp(self):
+        super().setUp()
+        from covey.core import projects
+        projects.create(self.state, projects.new_record(chat_id=CHAT, name="仓库评估", goal="评估", project_id=self.PID,
+                                                        now=time.time()))
+        projects.update_card(self.state, self.PID, card_id="card-p1", message_id="om_project_card")
+
+    def lead_said(self, message_id, **fields):
+        upsert_job_record(self.state, job_key(message_id, 7), job_id=7, message_id=message_id, chat_id=CHAT,
+                          topic_id=self.lead_topic, status="done", user_text="把两个分支跑一遍对比", **fields)
+        self.opened("t1", plan={"start": True}, topic_id=TOPIC, job_key=job_key(message_id, 7))
+
+    def test_a_wake_up_the_owner_stepped_into_relays_its_members_result(self):
+        from covey.app import project_loop
+        from covey.core import projects
+        mid = projects.wake_id(self.PID, 3)
+        self.lead_said(mid)
+        self.assertIsNone(relay_targets.awaited_target(self.state, self.job()))
+        job_obj = SimpleNamespace(message_id=mid, job_id=7, topic_id=self.lead_topic)
+        self.assertTrue(project_loop.owner_steered(self.state, job_obj))
+        self.assertFalse(project_loop.woken(self.state, job_obj))
+        target = relay_targets.awaited_target(self.state, self.job())
+        self.assertEqual("om_project_card", target["reply_to"])
+        send = self.send()
+        self.assertEqual("sent", relay(self.state, self.job(), DONE, send=send, text=REPLY))
+        send.assert_called_once()
+        # Taking back a refused supplement restores wake-up status.
+        project_loop.owner_unsteered(self.state, job_obj)
+        self.assertTrue(project_loop.woken(self.state, job_obj))
+        self.assertIsNone(relay_targets.awaited_target(self.state, self.job()))
+
+    def test_a_wake_up_he_was_not_in_still_relays_only_its_stop_quoting_project_card(self):
+        from covey.core import projects
+        self.lead_said(projects.wake_id(self.PID, 3), answer_message_id="om_lead_report")
+        self.assertIsNone(relay_targets.awaited_target(self.state, self.job()))
+        stopped = relay_targets.awaited_target(self.state, self.job(), outcome=STOPPED)
+        self.assertEqual("om_project_card", stopped["reply_to"])
+        send = self.send()
+        self.assertEqual("sent", relay(self.state, self.job(), STOPPED, send=send, reason="任务失败"))
+        send.assert_called_once()
+
+
 class AwaitedDeliverTest(AwaitedCase):
     """TurnDelivery.deliver relays a member's awaited turn as it does a butler topic's."""
 

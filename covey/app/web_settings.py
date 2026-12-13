@@ -145,10 +145,11 @@ class WebSettings:
             health_stamp = 0
         out.append(health_stamp)
         from covey.app import web_quota
-        from covey.core import lanes, loops, model_pricing
+        from covey.core import lanes, loops, model_pricing, project_memory
         out.append(web_quota.stamp())
         out.append(model_pricing.stamp(state))
         out.append(lanes.stamp(state))
+        out.append(project_memory.waterline_stamp(state))
         out.append(tuple(
             (row["name"], row["consecutive_failures"], row["backoff_seconds"], row["last_error"])
             for row in loops.degraded_workers(self.env.runtime)
@@ -168,14 +169,22 @@ class WebSettings:
         tabs = [*tabs, *([PROXY_TAB] if self.proxy_panel() is not None else [])]
         # ``ops``: the page's operations this Covey does (core/web_sync.py KINDS, data contract v34), so a page shows a button only
         # for what is done (收尾、停止 of a project, 不对 on a memory line) and an older Covey's page stays as it was.
-        from covey.core import lanes, loops
+        from covey.core import lanes, loops, project_memory
         ops = [k for k in web_sync.KINDS if k != "project_lane" or lanes.enabled()]
         degraded = loops.degraded_workers(self.env.runtime)
+        memory_health = None
+        try:
+            diag = project_memory.diagnose_waterline(ctx.state_dir, now=now)
+            if diag.get("scanned"):
+                memory_health = diag
+        except Exception as exc:  # noqa: BLE001 - diagnostics never break settings snapshot
+            self.env.runtime.log(f"web settings project_memory_health unreadable: {type(exc).__name__}")
         data = {
             "tabs": [{"key": tab, "label": labels[tab]} for tab in tabs],
             "feishu": self.feishu(),
             "ops": ops,
             **({"worker_health": degraded} if degraded else {}),
+            **({"project_memory_health": memory_health} if memory_health else {}),
         }
         build = {CONFIG: lambda: self.config(ctx, settings, choices, chat),
                  WORKSPACE: lambda: self.workspaces(ctx, settings), REDACTION: lambda: self.redaction(ctx),

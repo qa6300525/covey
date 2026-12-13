@@ -108,10 +108,11 @@ class ArtifactTest(TopicFixture, unittest.TestCase):
                 stuck.join(5)
         self.assertEqual(len(send.calls), 2)
 
-    def drive(self, *, fail=None, error=None, full=()):
+    def drive(self, *, fail=None, error=None, full=(), drop=None):
         """Fake lark-cli drive calls; records argv and the uploaded bytes and answers like the real CLI.
         ``fail``: the verb refused with ``error`` (the missing Drive scope by default); ``full``: folder tokens a
-        folder cannot be created in, refused as Feishu does (code 1062507, the JSON on stderr)."""
+        folder cannot be created in, refused as Feishu does (code 1062507, the JSON on stderr); ``drop``: verb ->
+        fields its successful answer leaves out (lark-cli omits ``url`` when its lookup of the tenant's link fails)."""
         calls, self.uploaded = [], {}
 
         def run(argv, **kwargs):
@@ -135,6 +136,7 @@ class ArtifactTest(TopicFixture, unittest.TestCase):
                 data = {"file_token": f"box{len(calls)}", "file_name": argv[argv.index("--name") + 1],
                         "url": f"https://drive/file/box{len(calls)}"}
                 self.uploaded[data["file_name"]] = (Path(kwargs["cwd"]) / argv[argv.index("--file") + 1]).read_bytes()
+            data = {k: v for k, v in data.items() if k not in (drop or {}).get(verb, ())}
             return subprocess.CompletedProcess(argv, 0, json.dumps({"ok": True, "data": data}), "")
         return calls, mock.patch("covey.feishu.drive.subprocess.run", side_effect=run)
 
@@ -182,6 +184,55 @@ class ArtifactTest(TopicFixture, unittest.TestCase):
         with patch:
             self.app.artifacts.upload_artifacts(self.ctx_topic, self.record)
         self.assertEqual([argv[argv.index("drive") + 1] for argv, _ in calls[5:]], ["+upload"])
+
+    def test_an_upload_answered_without_its_url_links_the_file_on_its_folders_host(self):
+        calls, patch = self.drive(drop={"+upload": ("url",)})
+        with patch:
+            ledger = self.app.artifacts.upload_artifacts(self.ctx_topic, self.record)
+        self.assertEqual((ledger["status"], ledger["error"]), ("done", ""))
+        uploaded = ledger["files"][artifact_key(str(self.file))]
+        self.assertEqual((uploaded["token"], uploaded["url"]), ("box5", "https://drive/file/box5"))
+        self.assertIn("artifact upload answered without url: built", self.logs)
+        panel = drive_artifact_panel(drive_paths(self.record), self.record, self.ctx_topic.topic_id, ledger)
+        listing = [e["content"] for e in panel["elements"] if e["tag"] == "markdown"][0]
+        self.assertIn("[result.txt](https://drive/file/box5) · 1 KB", listing)
+        self.assertNotIn("没拿到", listing)
+
+    def test_without_any_link_to_build_on_the_file_still_counts_as_up(self):
+        calls, patch = self.drive(drop={"+create-folder": ("url",), "+upload": ("url",)})
+        with patch:
+            ledger = self.app.artifacts.upload_artifacts(self.ctx_topic, self.record)
+        self.assertEqual((ledger["status"], ledger["folder_url"]), ("done", ""))
+        self.assertEqual(ledger["files"][artifact_key(str(self.file))]["url"], "")
+        self.assertIn("artifact upload answered without url: none known", self.logs)
+        panel = drive_artifact_panel(drive_paths(self.record), self.record, self.ctx_topic.topic_id, ledger)
+        listing = [e["content"] for e in panel["elements"] if e["tag"] == "markdown"][0]
+        self.assertEqual(listing, "- result.txt · 1 KB · 已上传，没拿到文件链接")
+        self.assertFalse([e for e in panel["elements"] if e["tag"] == "button"])
+        ledger["folder_url"] = "https://drive/drive/folder/fld4"
+        panel = drive_artifact_panel(drive_paths(self.record), self.record, self.ctx_topic.topic_id, ledger)
+        listing = [e["content"] for e in panel["elements"] if e["tag"] == "markdown"][0]
+        self.assertEqual(listing, "- [result.txt](https://drive/drive/folder/fld4) · 1 KB · 已上传，没拿到文件链接")
+
+    def test_an_answer_missing_the_token_it_must_carry_fails_with_words_not_a_key(self):
+        from covey.feishu.drive import drive_link
+        for n, (drop, said) in enumerate([({"+upload": ("file_token",)}, "云空间接口没有返回文件标识，可重新上传"),
+                                          ({"+create-folder": ("folder_token",)}, "云空间接口没有返回文件夹标识，可重新上传")]):
+            self.logs.clear()
+            calls, patch = self.drive(drop=drop)
+            with patch:
+                ledger = self.app.artifacts.upload_artifacts(self.ctx_topic, {**self.record, "key": f"artifact-{n}"})
+            self.assertEqual((ledger["status"], ledger["error"]), ("failed", said))
+            [line] = [line for line in self.logs if line.startswith("drive call answered without")]
+            self.assertIn("op=+upload" if "+upload" in drop else "op=+create-folder", line)
+            panel = drive_artifact_panel(drive_paths(self.record), self.record, self.ctx_topic.topic_id, ledger)
+            self.assertIn("上传失败：" + said, [e["content"] for e in panel["elements"] if e["tag"] == "markdown"][-1])
+        with mock.patch.object(self.app.artifacts, "in_day_folder", side_effect=KeyError("folder_token")):
+            ledger = self.app.artifacts.upload_artifacts(self.ctx_topic, self.record)
+        self.assertEqual(ledger["error"], "上传记录缺少 folder_token")
+        self.assertEqual(drive_link("file", "box1", "", None, "http://x/a", "https://t.example.com/drive/folder/f"),
+                         "https://t.example.com/file/box1")
+        self.assertEqual(drive_link("file", "box1", "", None), "")
 
     @staticmethod
     def folder_args(argv):

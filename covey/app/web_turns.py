@@ -240,7 +240,8 @@ def artifacts_of(state, record, now=None) -> list:
     for raw in paths:
         key = artifact_key(raw)
         up = files.get(key) if isinstance(files.get(key), dict) else {}
-        link = str(up.get("url") or "")
+        # A file up without its own link (lark-cli found none, app/artifacts.py) opens the task's folder it is in.
+        link = str(up.get("url") or (up and ledger.get("folder_url")) or "")
         item = {"name": str(up.get("name") or Path(raw).name or raw)[:NAME_CHARS]}
         try:
             lp = Path(raw).expanduser().resolve()

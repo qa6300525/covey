@@ -198,5 +198,52 @@ class EntryTest(unittest.TestCase):
             self.assertIn(words, out.getvalue())
 
 
+class ProjectMemoryDoctorTest(unittest.TestCase):
+    """Read-only project memory waterline surfacing in doctor, doctor_words and health.bridge_snapshot."""
+
+    def test_project_memory_waterline_surfaces_as_note_without_degrading_service(self):
+        import threading
+        from types import SimpleNamespace
+        from covey.app.health import bridge_snapshot
+        from covey.core import project_memory as pm, projects
+        now = 1_760_000_000.0
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            projects.create(state, projects.new_record(chat_id="oc_1", name="膨胀专项", project_id="p00010", now=now - 86400))
+            for i in range(51):
+                pm.add(state, "p00010", f"条目 {i}", "fact", now=now - 86400 + i)
+            rec = projects.new_record(chat_id="oc_1", name="已结专项", project_id="p00011", now=now - 3 * 86400)
+            rec["state"] = projects.DONE
+            projects.create(state, rec)
+            pm.add(state, "p00011", "遗留结论", "fact", now=now - 3 * 86400)
+
+            found = doctor.project_memory_row(state, now=now)
+            self.assertIsNotNone(found)
+            self.assertEqual((found["over_waterline_count"], found["needs_archive_count"]), (1, 1))
+            rows = doctor_words.project_memory_rows(found)
+            self.assertEqual([mark for mark, _, _ in rows], [doctor_words.NOTE, doctor_words.NOTE])
+            joined = "\n".join(what for _, what, _ in rows)
+            self.assertIn("膨胀专项（51 条）", joined)
+            self.assertIn("已结专项（1 条）", joined)
+
+            # health.bridge_snapshot exposes project_memory without turning status degraded.
+            rt = SimpleNamespace(
+                state_dir=state,
+                connection_health={"status": "connected"},
+                availability_health="configured",
+                shutdown=threading.Event(),
+                jobs=SimpleNamespace(queue=SimpleNamespace(qsize=lambda: 0)),
+                worker_health={},
+            )
+            fake_consumers = {
+                "im.message.receive_v1": {"ready": True, "handling_seconds": 0},
+                "card.action.trigger": {"ready": True, "handling_seconds": 0},
+            }
+            with mock.patch("covey.app.health.consumers_snapshot", return_value=fake_consumers):
+                snap = bridge_snapshot(rt, {})
+            self.assertEqual(snap["status"], "ready")
+            self.assertEqual(snap["project_memory"]["flagged_count"], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

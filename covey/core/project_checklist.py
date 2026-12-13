@@ -33,6 +33,8 @@ from __future__ import annotations
 
 import hashlib
 import re
+
+from covey.core import lead_only
 import time
 
 from covey.core import collab
@@ -94,7 +96,7 @@ def _item(row) -> dict | None:
 
 
 NO_TITLE = f"新加的条目要写 title（不超过 {SHORT} 字的短标题，网页上就用它叫这一条）"
-ASK_LINE = "[Bridge] 这道题是主人本人答的：要据此把目标检查表的条目标 dropped，evidence 写 ask:{token}。"
+ASK_LINE = lead_only.CHECKLIST_DROP
 PAUSE_REF = "ask:pause-"
 
 

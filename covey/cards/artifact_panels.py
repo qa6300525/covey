@@ -31,7 +31,11 @@ def drive_artifact_panel(paths, record, topic_id, ledger=None, *, element_id="ta
     for raw in paths:
         key, name = artifact_key(raw), safe_text(Path(raw).name or raw, 120)
         if key in files:
-            lines.append(f"- [{safe_text(files[key]['name'], 120)}]({files[key]['url']}) · {_size(files[key]['size'])}")
+            # A file up without its own link (app/artifacts.py: lark-cli found none) links its task's folder.
+            up = files[key]
+            link = up["url"] if up["url"] else ledger.get("folder_url", "")
+            shown = f"[{safe_text(up['name'], 120)}]({link})" if link else safe_text(up["name"], 120)
+            lines.append(f"- {shown} · {_size(up['size'])}" + ("" if up["url"] else " · 已上传，没拿到文件链接"))
         elif key in errors:
             lines.append(f"- {name}：{safe_text(errors[key], 160)}")
         else:

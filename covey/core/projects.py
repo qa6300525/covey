@@ -548,6 +548,38 @@ def is_wake(message_id) -> bool:
     return isinstance(message_id, str) and message_id.startswith(WAKE_PREFIX)
 
 
+# A lead's job record: the owner's words went into this wake-up turn as it ran (a supplement: his message in the lead's
+# topic, the butler's project_send, the web page; app/project_loop.py owner_steered), so the turn is his, not the
+# Bridge's alone. ``woken`` reads it.
+OWNER_PRESENT = "owner_present"
+
+
+def wake_turn(job) -> bool:
+    """Whether ``job`` (a job or its record) is a lead's wake-up turn: its message id is a wake-up's (``is_wake``)
+    or its ``turn_source`` says ``wake``."""
+    from collections.abc import Mapping
+
+    from covey.core import turn_source
+
+    if turn_source.of(job) is not None and turn_source.kind(job) == "wake":
+        return True
+    get = job.get if isinstance(job, Mapping) else lambda name: getattr(job, name, None)
+    return is_wake(get("message_id"))
+
+
+def woken(job) -> bool:
+    """Whether ``job`` (a job or its record) is a wake-up turn the owner was not in: a wake-up (``wake_turn``),
+    none of his words went into it (``OWNER_PRESENT``), and it carries no message of his."""
+    from collections.abc import Mapping
+
+    from covey.core import turn_source
+
+    get = job.get if isinstance(job, Mapping) else lambda name: getattr(job, name, None)
+    if not wake_turn(job) or get(OWNER_PRESENT) is True:
+        return False
+    return not turn_source.origin(job).get("message_id")
+
+
 LEAD_ALIAS_PREFIX = "project-lead-"  # The alias the butler's project_send addresses a lead by (app/butler_projects.py lead_target).
 
 

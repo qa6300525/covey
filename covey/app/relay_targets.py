@@ -141,12 +141,16 @@ def relay_target(state_dir, job):
             "kind": kind, "topic_id": topic_id, "main_key": str(record.get("job_key") or "")}
 
 
-def awaited_target(state_dir, job):
+def awaited_target(state_dir, job, outcome=""):
     """Where a project member's turn the owner waits for relays its conclusion or its stop (docs/projects.md 主人在等的结果):
     the lead handed it on (project_topic_start, project_topic_send or the supplement it gave, main-thread/opened/) in a turn
-    of the lead the owner was in, one that was not a wake-up (``projects.is_wake``); as ``relay_target`` gives it. None for
-    any other turn: a member's row relays nothing of its own (core/placement.py), what a wake-up turn handed out is the
-    lead's to tell (its style)."""
+    of the lead the owner was in, one that was not a wake-up or one his words went into (``projects.woken``); as
+    ``relay_target`` gives it, quoting the lead's card, else what the turn the owner spoke in has (``relay_quote``), else,
+    when he spoke where Feishu has no message of his (the web page, a 找负责人 form, a supplement into a wake-up), the lead's
+    answer to that turn, and before the lead has answered, the project's card: such a turn is his as much as one he spoke in
+    Feishu, and its result is never dropped for want of a message to quote.
+    For an abnormal stop (``outcome == 'stopped'``), a turn handed out by a lead's wake-up also surfaces to the top level
+    quoting the project's card so stalled member topics are never silent."""
     topic_id, chat = str(job_field(job, "topic_id")), str(job_field(job, "chat_id"))
     if not projects.enabled() or not projects.is_member_topic(state_dir, topic_id):
         return None
@@ -158,15 +162,20 @@ def awaited_target(state_dir, job):
     lead_key = str(record.get("job_key") or "")
     lead_job = find_job_record(Path(state_dir), lead_key) or {}
     lead_topic = str(lead_job.get("topic_id") or "")
-    if (not lead_topic or projects.is_wake(lead_job.get("message_id"))
-            or not projects.is_lead_topic(state_dir, lead_topic, str(record.get("chat_id") or chat) or None)):
+    if not lead_topic or not projects.is_lead_topic(state_dir, lead_topic, str(record.get("chat_id") or chat) or None):
+        return None
+    woken = projects.woken(lead_job)
+    if woken and outcome != "stopped":
         return None
     reply_to = relay_quote(state_dir, lead_key)
-    if not reply_to:
-        # Web dispatch has no Feishu owner message or lead task card to quote.
+    if not reply_to and not woken:
+        # The owner was there but Feishu has no message of his to quote: he spoke on the web page (``web-…``), through a
+        # 找负责人 form (``talk-…``) or into a wake-up as a supplement. A lead's turn has no task card of its own, so the
+        # lead's answer to him is where the result comes back.
         answer = str(lead_job.get("answer_message_id") or "")
         reply_to = answer if answer.startswith("om_") else ""
     if not reply_to:
+        # The lead has not answered yet, or a wake-up's turn stopped: the project's card, so the result still gets there.
         project_ref = projects.topic_project(state_dir, lead_topic)
         project = projects.read_record(state_dir, project_ref.id) if project_ref is not None else {}
         reply_to = projects.card_message(project)

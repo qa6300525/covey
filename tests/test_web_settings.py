@@ -644,3 +644,22 @@ class WebSettingsTest(UnifiedCase):
         self.app.runtime.worker_health["scheduled-topics"]["state"] = "ok"
         self.app.runtime.worker_health["scheduled-topics"]["backoff_seconds"] = 0
         self.assertNotIn("worker_health", self.snap())
+
+    def test_settings_snapshot_exposes_project_memory_health_and_updates_stamp(self):
+        from covey.core import project_memory, projects
+        self.assertNotIn("project_memory_health", self.snap())
+        before_stamp = self.web.stamps()
+        now = time.time()
+        rec = projects.new_record(chat_id="dm", name="结项待归档", project_id="p00021", now=now - 3 * 86400)
+        rec["state"] = projects.DONE
+        projects.create(self.ctx.state_dir, rec)
+        project_memory.add(self.ctx.state_dir, "p00021", "待归档事实", "fact", now=now - 3 * 86400)
+        after_stamp = self.web.stamps()
+        self.assertNotEqual(before_stamp, after_stamp)
+        snap = self.web.snapshot("dm", now=now)
+        health = snap.get("project_memory_health")
+        self.assertIsInstance(health, dict)
+        self.assertEqual((health["scanned"], health["over_waterline_count"], health["needs_archive_count"], health["flagged_count"]),
+                         (1, 0, 1, 1))
+        self.assertEqual(health["needs_archive"][0]["project_id"], "p00021")
+        self.assertEqual(health["needs_archive"][0]["reason"], "done")

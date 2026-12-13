@@ -153,6 +153,49 @@ def service_rows(row, state, root_arg) -> list:
     if custom.get("found"):  # service/doctor.py agy_custom_row: agy bills these agents' requests at four times the quota.
         rows.append((NOTE, "Antigravity 有自定义 agent，用到它的对话按 4 倍扣额度：" + "；".join(map(str, custom["found"])),
                      str(custom.get("advice") or "")))
+    rows += project_memory_rows(_dict(row.get("project_memory")))
+    return rows
+
+
+def project_memory_rows(found) -> list:
+    """Project memory waterline diagnostics (service/doctor.py ``project_memory_row``): read-only NOTE lines when
+    active projects exceed the effective-memory waterline or ended/long-paused projects still have unarchived memory."""
+    if not found:
+        return []
+    rows = []
+    over = [one for one in (found.get("over_waterline") or ()) if isinstance(one, dict)]
+    if over:
+        limit = int(_dict(found.get("thresholds")).get("active_entries") or 50)
+        shown = "、".join(
+            f"{one.get('name') or one.get('project_id') or '?'}（{int(one.get('active_entries') or 0)} 条）"
+            for one in over[:3]
+        )
+        more = f" 等 {len(over)} 个" if len(over) > 3 else ""
+        rows.append((
+            NOTE,
+            f"有 {len(over)} 个活跃专项的有效记忆超过 {limit} 条水位：{shown}{more}",
+            "确认后在网页「记忆」或专项页压实清理（只读诊断，不会自动删改）",
+        ))
+    archive = [one for one in (found.get("needs_archive") or ()) if isinstance(one, dict)]
+    if archive:
+        done_n = sum(1 for one in archive if one.get("reason") == "done")
+        paused_n = sum(1 for one in archive if one.get("reason") == "long_paused")
+        parts = []
+        if done_n:
+            parts.append(f"已结项 {done_n} 个")
+        if paused_n:
+            parts.append(f"长期暂停 {paused_n} 个")
+        summary = "、".join(parts) or f"共 {len(archive)} 个"
+        shown = "、".join(
+            f"{one.get('name') or one.get('project_id') or '?'}（{int(one.get('active_entries') or 0)} 条）"
+            for one in archive[:3]
+        )
+        more = f" 等 {len(archive)} 个" if len(archive) > 3 else ""
+        rows.append((
+            NOTE,
+            f"有 {len(archive)} 个待归档专项仍保留未归档有效记忆（{summary}）：{shown}{more}",
+            "确认后在网页「记忆」或专项页压实归档（只读诊断，不会自动删改）",
+        ))
     return rows
 
 

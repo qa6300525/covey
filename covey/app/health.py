@@ -5,11 +5,12 @@ import os
 
 from covey.feishu import ws_intake
 from covey.feishu.events import consumers_snapshot
+from covey.core import project_memory
 from covey.core.loops import degraded_workers
 from covey.core.process import process_identity
 
 
-def bridge_snapshot(runtime, workers):
+def bridge_snapshot(runtime, workers, state_dir=None):
 
     consumers = consumers_snapshot()
     threads = {name: thread.is_alive() for name, thread in tuple(workers.items())}
@@ -21,11 +22,21 @@ def bridge_snapshot(runtime, workers):
         healthy = False
     availability = runtime.availability_health
     degraded = degraded_workers(runtime)
+    resolved_state = state_dir or getattr(runtime, 'state_dir', None)
+    memory_health = None
+    if resolved_state:
+        try:
+            diag = project_memory.diagnose_waterline(resolved_state)
+            if diag.get('flagged_count'):
+                memory_health = diag
+        except (OSError, ValueError, TypeError):
+            memory_health = None
     transport = {'event_transport': 'sdk'} if ws_intake.enabled() else {}  # Only then: the default snapshot is unchanged.
     return {**transport, 'schema_version': 1, 'process': process_identity(os.getpid()),
             'status': 'ready' if healthy and not runtime.shutdown.is_set() else 'degraded',
             'consumers': consumers, 'workers': threads,
             **({'worker_health': degraded} if degraded else {}),
+            **({'project_memory': memory_health} if memory_health else {}),
             'queued_jobs': runtime.jobs.queue.qsize(),
             'remote_connection': connection or {'status': 'starting'},
             'model_access': availability or 'not_probed'}

@@ -149,7 +149,7 @@ def relay(state_dir, job, outcome, *, send, profile=None, log=None, **facts):
         return None
     target = relay_target(state_dir, job)
     if target is None and outcome in AWAITED:
-        target = awaited_target(state_dir, job)
+        target = awaited_target(state_dir, job, outcome=outcome)
     if target is None:
         return None
     key = job_key(str(job_field(job, "message_id")), job_field(job, "job_id"))

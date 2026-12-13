@@ -56,7 +56,7 @@ from covey.core import board_read, collab, collab_records, failure, look, projec
 from covey.core import env as cenv
 from covey.core.checkpoint import SUMMARY_CHARS, read_checkpoint, turn_summary
 from covey.core.history_storage import append_history
-from covey.core.jobs import find_job_record, job_field, job_key, topic_job_records
+from covey.core.jobs import find_job_record, job_field, job_key, topic_job_records, update_job_record_if, upsert_job_record
 from covey.core.locks import resource_lock
 from covey.core.loops import every
 from covey.core.state import epoch_seconds, read_object
@@ -341,12 +341,64 @@ def reported(state_dir, topic_id, key) -> bool:
     return bool(rows)
 
 
+def owner_present(state_dir, job) -> bool:
+    """Whether the owner's words went into ``job`` (a job or its record) as it ran (``projects.OWNER_PRESENT``)."""
+    if job_field(job, projects.OWNER_PRESENT) is True:
+        return True
+    key = job_key(str(job_field(job, "message_id") or ""), job_field(job, "job_id") or "")
+    if not state_dir or not key:
+        return False
+    record = find_job_record(Path(state_dir), key)
+    return isinstance(record, dict) and record.get(projects.OWNER_PRESENT) is True
+
+
+def woken(state_dir, job) -> bool:
+    """Whether ``job`` is a wake-up turn the owner was not in (``projects.woken`` + disk record check)."""
+    return projects.woken(job) and not owner_present(state_dir, job)
+
+
+def owner_steered(state_dir, job, log=None) -> bool:
+    """Mark a running lead wake-up turn ``job`` as having the owner present (``projects.OWNER_PRESENT``), before the
+    supplement is sent, so its reply and any member topic it hands out are treated as turns the owner is in."""
+    try:
+        if not projects.enabled() or not projects.wake_turn(job) or job_field(job, projects.OWNER_PRESENT) is True:
+            return False
+        key = job_key(str(job_field(job, "message_id") or ""), job_field(job, "job_id") or "")
+        if not state_dir or not key:
+            return False
+        upsert_job_record(Path(state_dir), key, **{projects.OWNER_PRESENT: True})
+        if not isinstance(job, dict):
+            setattr(job, projects.OWNER_PRESENT, True)
+        return True
+    except Exception as exc:  # noqa: BLE001 - never blocks a supplement
+        if log is not None:
+            log(f"project owner_steered failed job=#{job_field(job, 'job_id')}: {type(exc).__name__}")
+        return False
+
+
+def owner_unsteered(state_dir, job, log=None) -> None:
+    """Take back the mark ``owner_steered`` wrote for a supplement that surely did not go into ``job``."""
+    try:
+        key = job_key(str(job_field(job, "message_id") or ""), job_field(job, "job_id") or "")
+        if not state_dir or not key:
+            return
+        update_job_record_if(Path(state_dir), key,
+                             lambda current: current.get(projects.OWNER_PRESENT) is True,
+                             **{projects.OWNER_PRESENT: False})
+        if not isinstance(job, dict):
+            setattr(job, projects.OWNER_PRESENT, False)
+    except Exception as exc:  # noqa: BLE001 - never blocks error handling
+        if log is not None:
+            log(f"project owner_unsteered failed job=#{job_field(job, 'job_id')}: {type(exc).__name__}")
+
+
 def silent(delivery) -> bool:
     """Whether the reply of the turn ``delivery`` (app/turn_delivery.py TurnDelivery) is not to be sent: the turn is a wake-up
-    (message id ``lead-…``), done (or waiting on project_ask) with its saved reply, and the lead recorded no report note in it."""
+    (message id ``lead-…``) without the owner stepping in, done (or waiting on project_ask) with its saved reply, and the lead
+    recorded no report note in it."""
     job, turn = delivery.job, delivery.turn
     try:
-        if not projects.enabled() or not projects.is_wake(job_field(job, "message_id")):
+        if not projects.enabled() or not woken(delivery.ctx.state_dir, job):
             return False
         if turn.status not in QUIET_ENDS or getattr(turn, "verified_delivery", None) is None \
                 or getattr(turn.verified_outcome, "status", "") != "completed":

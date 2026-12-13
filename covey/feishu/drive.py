@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from urllib.parse import urlsplit
 
 from covey.core.text import safe_text
 from covey.feishu.transport import cli_result, lark_argv, set_failure
@@ -15,6 +16,8 @@ from covey.feishu.transport import cli_result, lark_argv, set_failure
 # Feishu holds at most 1500 children in a folder and answers this code when one more is created in a full one.
 FOLDER_LIMIT = 1500
 FOLDER_FULL = 1062507
+# What the card calls a field drive_call's ``need`` names, when an answer comes without it.
+FIELD_WORDS = {"file_token": "文件标识", "folder_token": "文件夹标识"}
 
 
 class DriveError(ValueError):
@@ -57,26 +60,46 @@ def drive_error(payload, category):
     return DriveError(text, code=code, detail=detail, log_id=log_id)
 
 
-def drive_call(profile, *args, cwd=None, timeout=120, log=None):
+def drive_call(profile, *args, cwd=None, timeout=120, log=None, need=()):
     """lark-cli drive ``args`` as the bot: its data. A failure raises DriveError, logged first with Feishu's code,
-    message and log_id (``log``, when given)."""
+    message and log_id (``log``, when given); so does data without one of the fields ``need`` names."""
     payload, failure = cli_result(lark_argv(profile, "drive", *args, "--as", "bot", "--format", "json"),
                                   timeout=timeout, cwd=cwd, runner=subprocess.run)
+    op = args[0] if args else "-"
     if failure:
         exc = drive_error(payload, failure.category)
         if log is not None:
-            log(f"drive call failed op={args[0] if args else '-'} code={exc.code if exc.code is not None else '-'} "
+            log(f"drive call failed op={op} code={exc.code if exc.code is not None else '-'} "
                 f"category={failure.category} msg={exc.detail or '-'} log_id={exc.log_id or '-'}")
         raise exc
-    return payload.get("data", payload)
+    data = payload.get("data", payload)
+    missing = [name for name in need if not data.get(name)]
+    if missing:
+        if log is not None:
+            log(f"drive call answered without {','.join(missing)} op={op} fields={','.join(sorted(data)) or '-'}")
+        raise DriveError(f"云空间接口没有返回{FIELD_WORDS.get(missing[0], missing[0])}，可重新上传")
+    return data
 
 
 def drive_upload(profile, path, folder_token, log=None):
-    """``path`` uploaded into ``folder_token`` under its own name, lark-cli run in its folder: drive_call's data.
-    The bigger the file, the longer it may take."""
+    """``path`` uploaded into ``folder_token`` under its own name, lark-cli run in its folder: drive_call's data, its
+    ``file_token`` always there. Its ``url`` may be missing: lark-cli looks up the tenant's own link after the upload
+    and leaves the field out when that lookup fails (drive_link builds it then). The bigger the file, the longer it
+    may take."""
     size = path.stat().st_size
     return drive_call(profile, "+upload", "--file", path.name, "--name", path.name, "--folder-token", folder_token,
-                      cwd=path.parent, timeout=min(1800, 120 + size // (512 * 1024)), log=log)
+                      cwd=path.parent, timeout=min(1800, 120 + size // (512 * 1024)), log=log, need=("file_token",))
+
+
+def drive_link(kind, token, *known):
+    """The link to the Drive item ``token`` of ``kind`` ("file", "drive/folder"), on the host of the first https link
+    in ``known`` (links lark-cli gave for items of the same space, as https://<tenant host>/<kind>/<token>); "" when
+    none of them is one."""
+    for url in known:
+        host = urlsplit(str(url or ""))
+        if host.scheme == "https" and host.netloc:
+            return f"https://{host.netloc}/{kind}/{token}"
+    return ""
 
 
 def upload_chat_file(profile, name, staged):

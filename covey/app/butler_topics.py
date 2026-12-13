@@ -41,7 +41,7 @@ from covey.app.butler_model_choice import resolve
 from covey.app.launch_models import available_models
 from covey.cards.topic_card import topic_card
 from covey.app.relay_targets import butler_job_owner_message
-from covey.core import criteria, devices, butler, butler_settings, dispatch_records, model_health, placement, projects, topic_first
+from covey.core import criteria, devices, butler, butler_settings, dispatch_records, lead_only, model_health, placement, projects, topic_first
 from covey.core.attachments import attachment_block
 from covey.core.card_sequence import file_card, reserve
 from covey.core.harness import backend_capabilities
@@ -220,8 +220,8 @@ def handed(env, request, ctx):
     return owner, butler_handoff.carry(items, media_dir(ctx), owner.roots) if items else []
 
 
-def lead_heard(state_dir, job_key) -> butler_handoff.Asked:
-    """What the owner said in the lead's turn ``job_key`` when he is in it, for its hand-ons to quote (话题优先)."""
+def _lead_heard(state_dir, job_key) -> butler_handoff.Asked:
+    """Raw owner words of the lead's turn ``job_key`` before stripping lead-only Bridge lines."""
     from covey.app import relay_targets
     from covey.core.jobs import job_key as key_of
 
@@ -245,6 +245,23 @@ def lead_heard(state_dir, job_key) -> butler_handoff.Asked:
     if first.startswith(("om_", "web-", placement.CONTINUATION)):
         return _spoken(asked(state_dir, origin_key if record is not lead_record else job_key))
     return Asked()
+
+
+def lead_heard(state_dir, job_key) -> butler_handoff.Asked:
+    """What the owner said in the lead's turn ``job_key`` when he is in it, for its hand-ons to quote (话题优先).
+    Each message is quoted without the Bridge's lines written for the lead alone (core/lead_only.py: an approval to pass,
+    a checklist ref to write after an answer); a message left with nothing is left out."""
+    heard = _lead_heard(state_dir, str(job_key or ""))
+    full = heard.full if len(heard.full) == len(heard.said) else tuple(words for words, _ in heard.said)
+    said, kept = [], []
+    for (words, at), whole in zip(heard.said, full):
+        words, whole = lead_only.without(words), lead_only.without(whole)
+        if words.strip() or whole.strip():
+            said.append((words, at))
+            kept.append(whole)
+    if tuple(said) == heard.said and tuple(kept) == full:
+        return heard
+    return dataclasses.replace(heard, said=tuple(said), full=tuple(kept)) if said else butler_handoff.Asked()
 
 
 def start_words(state_dir, job) -> butler_handoff.Asked:
