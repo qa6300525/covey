@@ -16,6 +16,7 @@ import { engineText, harnessName, isRunning, isWaiting, toneOf, toneWord, type T
 import { liveSubagents, onlySubagents } from './subagentWords';
 import { MobileStatus, ProgressRail, TopicOverview } from './TopicOverview';
 import { TopicStuckBanner } from './StuckBanner';
+import { WorkerFailoverBar } from './WorkerFailoverBar';
 import { isTopicStuck } from './stuckLook';
 import { RevisitBanner } from './V34Bits';
 import { TopicBadge } from './RoleAvatar';
@@ -275,11 +276,17 @@ const TopicPage: React.FC = () => {
               onCollapse={() => setOvState('closed')}
             />
             <TopicStuckBanner key={`stuck:${key}`} topic={t} />
+            <WorkerFailoverBar key={`fb:${key}`} topic={t} />
             {t?.revisit ? <RevisitBanner key={`rev:${key}:${t.revisit.set_at ?? ''}`} t={t} /> : null}
           </div>
         ) : (
           <>
             <MobileStatus key={`mstat:${key}`} topicKey={key} />
+            {t?.config?.fallback?.active ? (
+              <div className="a-ovwrap a-mrev">
+                <WorkerFailoverBar key={`mfb:${key}`} topic={t} />
+              </div>
+            ) : null}
             {isTopicStuck(t) ? (
               <div className="a-ovwrap a-mrev">
                 <TopicStuckBanner key={`mstuck:${key}`} topic={t} />

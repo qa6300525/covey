@@ -633,3 +633,120 @@
   border-top: 1px solid var(--line);
   padding-top: 7px;
 }
+
+/* ConfigBar Portal 固定定位弹层（低于 CustomSelect 下拉 120、高于普通内容与底弹窗 70；
+   选择器权重必须高于 composer.css 的 .cv .cfg-pop (0,2,0)，避免晚加载覆盖 position: fixed） */
+.cv-cfg-portal-root,
+.cv.cv-cfg-portal-root,
+.cv.light.cv-cfg-portal-root {
+  position: fixed;
+  top: 0;
+  left: 0;
+  width: 0;
+  height: 0;
+  overflow: visible;
+  pointer-events: none;
+  z-index: 105;
+}
+
+.cv .cv-cfg-portal-root .cfg-pop.cfg-pop-portal,
+.cv-cfg-portal-root .cfg-pop.cfg-pop-portal {
+  pointer-events: auto;
+  position: fixed;
+  top: auto;
+  right: auto;
+  margin: 0;
+  overflow-y: auto;
+  border: 1px solid var(--line2);
+  border-radius: 14px;
+  background: var(--s1);
+  box-shadow: var(--craft-pop-shadow, 0 12px 36px rgba(0, 0, 0, 0.24));
+  padding: 12px 14px 10px;
+}
+
+.cv-cfg-portal-root .cfg-pop-portal .cfg-head b {
+  white-space: nowrap;
+  flex: none;
+}
+
+/* 手机端 ConfigBar Sheet 内容 */
+.cv .cfg-sheet-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cv .cfg-sheet-sub {
+  font-size: 12px;
+  color: var(--t3);
+  line-height: 1.45;
+}
+
+/* 负责人运行中待切换提示（蓝色 next_turn / 琥珀色 stop_and_switch） */
+.cv .cfg-pend {
+  display: inline-flex;
+  align-items: center;
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 18px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--a1) 14%, transparent);
+  color: var(--accent-t, var(--a1));
+}
+
+.cv .cfg-pend.force {
+  background: color-mix(in srgb, var(--wait) 16%, transparent);
+  color: var(--wait);
+}
+
+.cv .cfg-pend-banner {
+  margin-bottom: 8px;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--a1) 34%, var(--line));
+  background: color-mix(in srgb, var(--a1) 10%, var(--s1));
+  color: var(--t1);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.cv .cfg-pend-banner.force {
+  border-color: color-mix(in srgb, var(--wait) 42%, var(--line));
+  background: color-mix(in srgb, var(--wait) 12%, var(--s1));
+}
+
+.cv .cfg-lead-modes {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  flex-wrap: wrap;
+}
+
+.cv .cfg-force-btn {
+  border-color: color-mix(in srgb, var(--wait) 48%, var(--line2));
+  color: var(--wait);
+  background: color-mix(in srgb, var(--wait) 8%, var(--s1));
+}
+
+@media (hover: hover) {
+  .cv .cfg-force-btn:hover:not(:disabled) {
+    border-color: var(--wait);
+    background: color-mix(in srgb, var(--wait) 16%, var(--s1));
+  }
+}
+
+@media (max-width: 767px) {
+  .cv .cfg-lead-modes {
+    width: 100%;
+    justify-content: flex-end;
+  }
+
+  .cv .cfg-lead-modes .btn {
+    min-height: 36px;
+  }
+}

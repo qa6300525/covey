@@ -1461,10 +1461,36 @@ export interface LaunchPayload extends LaunchPreselect {
 }
 
 /* ---- v20：话题页换配置（outbox kind=switch，payload = SwitchPayload）、输入框附件 ---- */
+/** 自动切备（本地 auto_fallback.py）只读暴露：当前回退态与原模型，供话题顶栏提示条与一键切回使用 */
+export interface TopicAutoFallback {
+  active: true;
+  origin_model: string;
+  origin_effort?: string;
+  origin_work_mode?: string;
+  origin_label: string;
+  current_label?: string;
+  at?: number;
+}
+/** 负责人运行中两态切换（next_turn 下一轮生效 / stop_and_switch 停止本轮并切换） */
+export type SwitchMode = 'next_turn' | 'stop_and_switch';
+export interface TopicPendingSwitch {
+  mode: SwitchMode;
+  force: boolean;
+  model: string;
+  effort?: string;
+  label: string;
+  at: number;
+}
 /** 话题现在的配置：和开新话题同一套键（model 是 launch.models[].key；键不在目录里时网页要你重选模型） */
-export type TopicConfig = LaunchPreselect;
-/** outbox kind=switch 的 payload：同飞书 🔁 换配置的“确认更换” */
-export type SwitchPayload = LaunchPreselect;
+export interface TopicConfig extends LaunchPreselect {
+  fallback?: TopicAutoFallback;
+  pending_switch?: TopicPendingSwitch;
+}
+/** outbox kind=switch 的 payload：同飞书 🔁 换配置的“确认更换”；负责人运行中可带 mode（next_turn / stop_and_switch） */
+export interface SwitchPayload extends LaunchPreselect {
+  mode?: SwitchMode;
+  force?: boolean;
+}
 
 /** say 的 payload 里的一个附件（先经 /api/uploads 传完） */
 export interface SayFile {
@@ -1608,6 +1634,15 @@ export interface SettingsProjectMemoryHealth {
   needs_archive: SettingsProjectMemoryArchiveItem[];
 }
 
+export interface SettingsAutoFallback {
+  enabled: boolean;
+  retries: number;
+  harness: string;
+  model: string;
+  effort: string;
+  target_label: string;
+}
+
 export interface SettingsData {
   launch?: LaunchData;
   /** v34：要你处理的权威计数 */
@@ -1616,6 +1651,8 @@ export interface SettingsData {
   feishu: string;
   /** v34：这个 Covey 认的网页操作；有 project_finish、project_stop、memory_undo 才画收尾、停止和记忆的「不对」，有 revisit_cancel（v35）才画定时回看的「取消」，有 project_join（v38）才能把话题拖进专项、手机上才有「移到专项」 */
   ops?: string[];
+  /** 本地 auto_fallback.py 当前只读配置态（供设置页只读展示） */
+  auto_fallback?: SettingsAutoFallback;
   /** 后台 worker 连续出错退避中的只读诊断态（仅存在异常时携带） */
   worker_health?: SettingsWorkerHealth[];
   /** B5：专项记忆水位只读诊断（仅扫描到至少 1 个非取消专项时携带） */

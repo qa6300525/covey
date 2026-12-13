@@ -174,7 +174,7 @@ export function configOf(v: unknown): TopicConfig | undefined {
   const model: string = str(d.model).trim();
   const workspace: string = str(d.workspace).trim();
   if (!model || !workspace) return undefined;
-  return {
+  const out: TopicConfig = {
     model,
     effort: str(d.effort),
     work_mode: str(d.work_mode),
@@ -182,6 +182,40 @@ export function configOf(v: unknown): TopicConfig | undefined {
     run_mode: d.run_mode === 'worktree' ? 'worktree' : 'direct',
     redaction: d.redaction === 'on' ? 'on' : 'off',
   };
+  if (isObj(d.fallback)) {
+    const fb = obj(d.fallback);
+    const originModel = str(fb.origin_model).trim();
+    const originLabel = str(fb.origin_label).trim();
+    if (fb.active === true && originModel && originLabel) {
+      const fbAt = finite(fb.at);
+      out.fallback = {
+        active: true,
+        origin_model: originModel.slice(0, 200),
+        ...(str(fb.origin_effort).trim() ? { origin_effort: str(fb.origin_effort).trim().slice(0, 80) } : {}),
+        ...(str(fb.origin_work_mode).trim() ? { origin_work_mode: str(fb.origin_work_mode).trim().slice(0, 80) } : {}),
+        origin_label: originLabel.slice(0, 200),
+        ...(str(fb.current_label).trim() ? { current_label: str(fb.current_label).trim().slice(0, 200) } : {}),
+        ...(fbAt !== undefined && fbAt > 0 ? { at: fbAt } : {}),
+      };
+    }
+  }
+  if (isObj(d.pending_switch)) {
+    const ps = obj(d.pending_switch);
+    const psModel = str(ps.model).trim();
+    const psAt = finite(ps.at);
+    if (psModel && psAt !== undefined && psAt > 0) {
+      const mode = ps.mode === 'stop_and_switch' || ps.force === true ? 'stop_and_switch' : 'next_turn';
+      out.pending_switch = {
+        mode,
+        force: mode === 'stop_and_switch',
+        model: psModel.slice(0, 200),
+        ...(str(ps.effort).trim() ? { effort: str(ps.effort).trim().slice(0, 80) } : {}),
+        label: (str(ps.label).trim() || psModel).slice(0, 200),
+        at: psAt,
+      };
+    }
+  }
+  return out;
 }
 
 /** v33：recover 操作的形状（没成功的一轮上的按钮：检查并继续、现在重试、看原因、拆小再试、停止自动重试）：

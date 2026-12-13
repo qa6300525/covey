@@ -1,0 +1,257 @@
+/**
+ * 设置页站内搜索索引与匹配（UI-B4′）：
+ * 基于当前 settings 快照 + 固定本地设置项（6 套主题、T 号风格、讨论室、主副线静默、自动切备只读卡、记忆水位）
+ * 即时构建内存索引，支持中文/英文多词检索并直接跳转到对应分页与锚点。
+ * 纯函数，不碰 DOM，供 node:test 直接测。
+ */
+import type {
+  SettingsConfigPage,
+  SettingsData,
+  SettingsGroupsPage,
+  SettingsNodesPage,
+  SettingsRow,
+  SettingsWorkspacePage,
+} from '@shared/api.interface';
+import type { SettingsNavGroup } from './settingsNav';
+
+export interface SettingsSearchEntry {
+  id: string;
+  tab: string;
+  tabLabel: string;
+  groupLabel: string;
+  sectionId?: string;
+  title: string;
+  sub: string;
+  keywords: string;
+}
+
+export interface SettingsSearchHit extends SettingsSearchEntry {
+  score: number;
+}
+
+const isErr = (p: unknown): boolean => !!p && typeof p === 'object' && typeof (p as { error?: unknown }).error === 'string';
+
+const addRows = (
+  out: SettingsSearchEntry[],
+  rows: readonly SettingsRow[] | undefined,
+  tab: string,
+  tabLabel: string,
+  groupLabel: string,
+  sectionTitle: string,
+  sectionId: string,
+): void => {
+  for (const r of rows ?? []) {
+    out.push({
+      id: `row:${tab}:${sectionId}:${r.key}`,
+      tab,
+      tabLabel,
+      groupLabel,
+      sectionId,
+      title: `${sectionTitle} · ${r.label}`,
+      sub: r.text || `调整${sectionTitle}的${r.label}`,
+      keywords: `${r.label} ${r.key} ${r.text} ${sectionTitle} ${tabLabel}`,
+    });
+  }
+};
+
+/** 从当前设置快照和三组导航构建全量可检索条目。 */
+export function buildSettingsSearchIndex(
+  data: SettingsData | null | undefined,
+  groups: readonly SettingsNavGroup[],
+): SettingsSearchEntry[] {
+  const groupByTab = new Map<string, string>();
+  const labelByTab = new Map<string, string>();
+  const out: SettingsSearchEntry[] = [];
+
+  for (const g of groups) {
+    for (const it of g.items) {
+      groupByTab.set(it.key, g.label);
+      labelByTab.set(it.key, it.label);
+      out.push({
+        id: `tab:${it.key}`,
+        tab: it.key,
+        tabLabel: it.label,
+        groupLabel: g.label,
+        title: it.label,
+        sub: it.desc,
+        keywords: `${it.key} ${it.label} ${g.label} ${it.desc}`,
+      });
+    }
+  }
+
+  // 外观与配色固定项（6 套主题 + T 号风格）
+  const appGroup = groupByTab.get('appearance') ?? '常规与偏好';
+  const appLabel = labelByTab.get('appearance') ?? '外观与配色';
+  out.push(
+    {
+      id: 'appearance:palettes',
+      tab: 'appearance',
+      tabLabel: appLabel,
+      groupLabel: appGroup,
+      sectionId: 'st-sec-appearance',
+      title: '主题配色（6 套主题）',
+      sub: '薄雾 Mist、纸墨 Paper、青瓷 Sage、玫瑰 Rose、黑曜 Obsidian、北欧 Nord',
+      keywords: '主题 配色 浅色 深色 暗色 mist paper sage rose obsidian nord palette theme 外观',
+    },
+    {
+      id: 'appearance:badge',
+      tab: 'appearance',
+      tabLabel: appLabel,
+      groupLabel: appGroup,
+      sectionId: 'st-sec-appearance',
+      title: 'T 号风格',
+      sub: '切换话题编号徽标显示样式',
+      keywords: 't号 编号 样式 徽标 badge',
+    },
+  );
+
+  // 配置页动态分段与本地定制区
+  const cfgGroup = groupByTab.get('config') ?? '常规与偏好';
+  const cfgLabel = labelByTab.get('config') ?? '配置';
+  const cfg = data?.config && !isErr(data.config) ? (data.config as SettingsConfigPage) : null;
+  if (cfg) {
+    if (cfg.topic) addRows(out, cfg.topic.rows, 'config', cfgLabel, cfgGroup, cfg.topic.title || '新话题', 'st-sec-topic');
+    if (cfg.main) addRows(out, cfg.main.rows, 'config', cfgLabel, cfgGroup, cfg.main.title || '管家', 'st-sec-main');
+    if (cfg.review) addRows(out, cfg.review.rows, 'config', cfgLabel, cfgGroup, cfg.review.title || '独立复核', 'st-sec-review');
+    if (cfg.lead) addRows(out, cfg.lead.rows, 'config', cfgLabel, cfgGroup, cfg.lead.title || '专项负责人', 'st-sec-lead');
+    if (cfg.more?.length) addRows(out, cfg.more, 'config', cfgLabel, cfgGroup, '更多', 'st-sec-more');
+    if (cfg.council) {
+      out.push({
+        id: 'config:council',
+        tab: 'config',
+        tabLabel: cfgLabel,
+        groupLabel: cfgGroup,
+        sectionId: 'st-sec-council',
+        title: cfg.council.title || '多模型讨论室默认配置',
+        sub: '默认讨论形式、模式、单轮超时与优先加入模型',
+        keywords: '讨论室 council 模型 超时 辩论 主持 互评 默认',
+      });
+    }
+    if (cfg.lane_quiet) {
+      out.push({
+        id: 'config:lane_quiet',
+        tab: 'config',
+        tabLabel: cfgLabel,
+        groupLabel: cfgGroup,
+        sectionId: 'st-sec-lane-quiet',
+        title: '主副线静默免打扰',
+        sub: '仅需我回应才弹飞书、副线静默时段与生效星期',
+        keywords: '主副线 主线 副线 静默 免打扰 飞书 提醒 时段 lane quiet',
+      });
+    }
+  }
+  if (data?.auto_fallback) {
+    out.push({
+      id: 'config:auto_fallback',
+      tab: 'config',
+      tabLabel: cfgLabel,
+      groupLabel: cfgGroup,
+      sectionId: 'st-sec-failover',
+      title: '自动切备（只读）',
+      sub: data.auto_fallback.enabled
+        ? `已启用 · 目标 ${data.auto_fallback.target_label || '未配置'}（重试 ${data.auto_fallback.retries} 次后切备）`
+        : '当前未启用（只读展示本地 auto_fallback 配置）',
+      keywords: '自动切备 备用 回退 兜底 限流 额度 auto_fallback failover',
+    });
+  }
+
+  // 工作区 / 群聊 / 设备动态项
+  const ws = data?.workspace && !isErr(data.workspace) ? (data.workspace as SettingsWorkspacePage) : null;
+  if (ws) {
+    const gLabel = groupByTab.get('workspace') ?? '环境与记忆';
+    const tLabel = labelByTab.get('workspace') ?? '工作区';
+    for (const it of ws.items ?? []) {
+      out.push({
+        id: `ws:${it.name}`,
+        tab: 'workspace',
+        tabLabel: tLabel,
+        groupLabel: gLabel,
+        title: `工作区 · ${it.name}`,
+        sub: it.note ? `${it.note} · ${it.path}` : it.path,
+        keywords: `${it.name} ${it.path} ${it.note ?? ''} 工作区 目录 workspace`,
+      });
+    }
+  }
+
+  const grp = data?.groups && !isErr(data.groups) ? (data.groups as SettingsGroupsPage) : null;
+  if (grp) {
+    const gLabel = groupByTab.get('groups') ?? '运行与系统';
+    const tLabel = labelByTab.get('groups') ?? '群聊';
+    for (const g of grp.items ?? []) {
+      out.push({
+        id: `group:${g.key}`,
+        tab: 'groups',
+        tabLabel: tLabel,
+        groupLabel: gLabel,
+        title: `群聊 · ${g.name}`,
+        sub: g.free || g.space || '群聊权限与免@',
+        keywords: `${g.name} ${g.space ?? ''} ${g.free ?? ''} 群聊 免@ group`,
+      });
+    }
+  }
+
+  const nodes = data?.nodes && !isErr(data.nodes) ? (data.nodes as SettingsNodesPage) : null;
+  if (nodes) {
+    const gLabel = groupByTab.get('nodes') ?? '运行与系统';
+    const tLabel = labelByTab.get('nodes') ?? '设备';
+    for (const n of nodes.items ?? []) {
+      out.push({
+        id: `node:${n.alias}`,
+        tab: 'nodes',
+        tabLabel: tLabel,
+        groupLabel: gLabel,
+        title: `设备 · ${n.title}`,
+        sub: n.line || n.alias,
+        keywords: `${n.title} ${n.alias} ${n.line} 设备 节点 ssh node`,
+      });
+    }
+  }
+
+  // 专项记忆水位与运行诊断（顶部诊断区）
+  if (data?.project_memory_health) {
+    out.push({
+      id: 'diag:memory_health',
+      tab: 'config',
+      tabLabel: cfgLabel,
+      groupLabel: cfgGroup,
+      sectionId: 'st-sec-diag',
+      title: '专项记忆水位诊断',
+      sub: `已查 ${data.project_memory_health.scanned} 个专项的只读水位健康状态`,
+      keywords: '记忆 水位 专项 诊断 归档 memory health',
+    });
+  }
+
+  return out;
+}
+
+/** 按关键词过滤设置条目：支持空格分词 AND 匹配，标题精确/前缀命中排前。 */
+export function searchSettings(
+  index: readonly SettingsSearchEntry[],
+  rawQuery: string,
+  limit = 24,
+): SettingsSearchHit[] {
+  const q: string = rawQuery.trim().toLowerCase();
+  if (!q) return [];
+  const terms: string[] = q.split(/\s+/u).filter(Boolean);
+  const hits: SettingsSearchHit[] = [];
+  for (const item of index) {
+    const titleLow = item.title.toLowerCase();
+    const subLow = item.sub.toLowerCase();
+    const kwLow = item.keywords.toLowerCase();
+    const hay = `${titleLow} ${subLow} ${kwLow}`;
+    if (!terms.every((t) => hay.includes(t))) continue;
+    let score = 0;
+    if (titleLow === q) score += 100;
+    else if (titleLow.startsWith(q)) score += 60;
+    else if (titleLow.includes(q)) score += 40;
+    for (const t of terms) {
+      if (titleLow.includes(t)) score += 20;
+      else if (subLow.includes(t)) score += 10;
+      else score += 5;
+    }
+    if (item.id.startsWith('tab:')) score += 8;
+    hits.push({ ...item, score });
+  }
+  hits.sort((a, b) => b.score - a.score || a.title.localeCompare(b.title, 'zh-CN'));
+  return hits.slice(0, limit);
+}

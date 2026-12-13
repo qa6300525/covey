@@ -1092,6 +1092,19 @@ class ProjectLoop:
 
     def look(self, record, now) -> None:
         state, pid, lead = Path(self.env.state_dir), record["id"], str(record.get("lead_topic_id") or "")
+        if lead:
+            from covey.app import harness_switch
+            try:
+                lead_data = load_topic(state, lead)
+            except (OSError, ValueError):
+                lead_data = {}
+            ps = harness_switch.pending_switch_view(lead_data, now=now)
+            if ps is not None:
+                if lead_busy(state, lead):
+                    return  # Wait for running turn to settle before applying pending switch or waking lead.
+                chat_id = str(record.get("chat_id") or lead_data.get("chat_id") or "")
+                harness_switch.consume_pending_lead_switch(self.env, state, lead, chat_id)
+                record = projects.read_record(state, pid) or record
         if hold(record, now) == "tokens":
             return self.pause(record, "tokens", now)
         if record.get(RETRY_HELD):

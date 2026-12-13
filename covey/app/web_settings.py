@@ -169,6 +169,7 @@ class WebSettings:
         tabs = [*tabs, *([PROXY_TAB] if self.proxy_panel() is not None else [])]
         # ``ops``: the page's operations this Covey does (core/web_sync.py KINDS, data contract v34), so a page shows a button only
         # for what is done (收尾、停止 of a project, 不对 on a memory line) and an older Covey's page stays as it was.
+        from covey.app import auto_fallback
         from covey.core import lanes, loops, project_memory
         ops = [k for k in web_sync.KINDS if k != "project_lane" or lanes.enabled()]
         degraded = loops.degraded_workers(self.env.runtime)
@@ -179,10 +180,12 @@ class WebSettings:
                 memory_health = diag
         except Exception as exc:  # noqa: BLE001 - diagnostics never break settings snapshot
             self.env.runtime.log(f"web settings project_memory_health unreadable: {type(exc).__name__}")
+        fallback_status = auto_fallback.settings_status()
         data = {
             "tabs": [{"key": tab, "label": labels[tab]} for tab in tabs],
             "feishu": self.feishu(),
             "ops": ops,
+            "auto_fallback": fallback_status,
             **({"worker_health": degraded} if degraded else {}),
             **({"project_memory_health": memory_health} if memory_health else {}),
         }

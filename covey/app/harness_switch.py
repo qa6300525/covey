@@ -608,3 +608,283 @@ def lead_of(record) -> str:
     """The project whose lead a switch record changes ('' for an ordinary topic's)."""
     lead = record.get("lead") if isinstance(record, dict) else None
     return str(lead.get("project_id") or "") if isinstance(lead, dict) else ""
+
+
+# -- Project lead running two-mode switch (UI-B4′: next_turn / stop_and_switch) -------------------------------------------
+PENDING_SWITCH_KEY = "pending_switch"
+PENDING_SWITCH_TTL = 1800.0  # Seconds before an unapplied pending lead switch expires.
+FORCE_SWITCH_WAIT = 2.5      # Brief wait for existing stop -> settle state machine before returning pending.
+FORCE_SWITCH_POLL = 0.05
+LEAD_SWITCH_MODES = frozenset({"next_turn", "stop_and_switch"})
+
+
+def pending_switch_view(topic: dict | None, *, now: float | None = None) -> dict | None:
+    """Read-only projection of an unexpired ``pending_switch`` on a lead's ``topic.json``, else None."""
+    import time
+
+    if not isinstance(topic, dict):
+        return None
+    raw = topic.get(PENDING_SWITCH_KEY)
+    if not isinstance(raw, dict):
+        return None
+    at = raw.get("at")
+    if not isinstance(at, (int, float)) or isinstance(at, bool):
+        return None
+    now = time.time() if now is None else now
+    if now - float(at) > PENDING_SWITCH_TTL:
+        return None
+    mode = "stop_and_switch" if raw.get("force") is True or raw.get("mode") == "stop_and_switch" else "next_turn"
+    model_key = str(raw.get("key") or "").strip()
+    if not model_key:
+        harness = str(raw.get("harness_id") or "").strip()
+        model = str(raw.get("model") or "").strip()
+        model_key = f"{harness}:{model}" if harness else model
+    if not model_key:
+        return None
+    return {
+        "mode": mode,
+        "force": mode == "stop_and_switch",
+        "model": model_key,
+        "effort": str(raw.get("budget") or raw.get("effort") or ""),
+        "label": str(raw.get("label") or model_key),
+        "at": float(at),
+    }
+
+
+def _rewrite_topic_pending(ctx, mutator) -> bool:
+    """Atomically mutate ``topic.json`` under ``topic_lock`` + ``LOCK``."""
+    from covey.core.locks import LOCK, topic_lock
+    from covey.core.topics import topic_file
+
+    path = topic_file(ctx.state_dir, ctx.topic_id)
+    with topic_lock(ctx):
+        with LOCK:
+            try:
+                data = read_json(path)
+            except (OSError, ValueError):
+                return False
+            if not isinstance(data, dict):
+                return False
+            if mutator(data) is False:
+                return False
+            write_json(path, data, ensure_ascii=False, indent=2)
+            return True
+
+
+def save_pending_lead_switch(ctx, entry: dict) -> bool:
+    """Persist ``pending_switch`` onto a lead's ``topic.json`` without disturbing the running turn."""
+    def _put(data: dict) -> bool:
+        data[PENDING_SWITCH_KEY] = dict(entry)
+        return True
+    return _rewrite_topic_pending(ctx, _put)
+
+
+def clear_pending_lead_switch(ctx, *, expected_op_id: str = "") -> bool:
+    """Remove ``pending_switch`` from ``topic.json`` (only when ``expected_op_id`` matches if provided)."""
+    def _drop(data: dict) -> bool:
+        raw = data.get(PENDING_SWITCH_KEY)
+        if not isinstance(raw, dict):
+            return False
+        if expected_op_id and str(raw.get("op_id") or "") != str(expected_op_id):
+            return False
+        data.pop(PENDING_SWITCH_KEY, None)
+        return True
+    return _rewrite_topic_pending(ctx, _drop)
+
+
+def _prepare_lead_switch(env, op_id, chat: str, topic_id: str, payload: dict, *, mode: str):
+    """Validate and resolve a running-lead switch payload through the exact same checks as ``web_switch.switch``."""
+    import time
+    from types import SimpleNamespace
+    from covey.app import web_launch, web_switch
+
+    state = Path(env.state_dir)
+    lead = lead_harness.target(env.topics, state, str(topic_id or ""), chat, allow_alias=True)
+    if lead is None:
+        raise ValueError("这个话题不是专项负责人，不能使用运行中切换")
+    app, target, topic, project = lead
+    _, base = web_launch.base_app(env)
+    ctx = SimpleNamespace(state_dir=state, profile=env.profile, default_workdir=base.default_workdir)
+    choices = available_models(env.topics, ctx)
+    current = web_switch.topic_config(topic, choices)
+    if current is None:
+        raise ValueError("负责人当前配置读不到")
+    harness, key, choice, budget, work_mode_raw, redaction = web_launch.model_choice(env, ctx, payload)
+    workspace = str(payload.get("workspace") or current["workspace"])
+    req_run_mode = str(payload.get("run_mode") or current["run_mode"])
+    if (workspace, req_run_mode) != (current["workspace"], current["run_mode"]):
+        raise ValueError(web_switch.LEAD_PLACE)
+    if not lead_harness.can_lead(choice):
+        raise ValueError(lead_harness.CANNOT_LEAD)
+    where = str(topic.get("workdir") or "")
+    if devices.is_device_value(where):
+        refused = devices.undeclared_refusal(where.split(":", 1)[0], harness, choice.get("title") or harness)
+        if refused:
+            raise ValueError(refused.replace("任务尚未启动", "话题配置没有改变"))
+    if key == current["model"] and budget == current["effort"]:
+        model, effort = str(topic.get("model") or ""), str(topic.get("effort") or "")
+    else:
+        model, effort = run_choice(choice, budget)
+    work_mode = chosen_work_mode(choice, work_mode_raw)
+    unchanged = (key, budget, work_mode_raw, redaction) == (
+        current["model"], current["effort"], current["work_mode"], current["redaction"] == "on"
+    )
+    existing = pending_switch_view(topic)
+    if unchanged:
+        if existing is not None:
+            clear_pending_lead_switch(target)
+            return ("cleared", app, target, topic, project, None)
+        raise ValueError("配置没有变化")
+    label = str(choice.get("label") or f"{harness} · {model or '默认模型'}")
+    entry = {
+        "mode": mode,
+        "force": mode == "stop_and_switch",
+        "harness_id": harness,
+        "model": model,
+        "effort": effort,
+        "work_mode": work_mode,
+        "key": key,
+        "budget": budget,
+        "redaction": bool(redaction),
+        "label": label,
+        "at": time.time(),
+        "op_id": str(op_id or ""),
+        "chat_id": str(chat or ""),
+        "project_id": str(project.get("id") or ""),
+    }
+    return ("ready", app, target, topic, project, entry)
+
+
+def consume_pending_lead_switch(env, state_dir, topic_id: str, chat: str, *, expected_op_id: str = ""):
+    """Apply a lead's persisted ``pending_switch`` once no task is active, strictly via ``binding.switch_topic``.
+
+    Returns ``(outgoing, incoming)`` when switched, ``"already"`` when already on target, or ``None`` when
+    not ready / no pending switch / expired."""
+    import time
+    from covey.app import project_loop
+    from covey.app.binding import OPEN_FOR_THE_OWNER
+    from covey.cards.switch_form import UNCHANGED
+    from covey.core.store import directory_store
+
+    state = Path(state_dir)
+    lead = lead_harness.target(env.topics, state, str(topic_id or ""), chat, allow_alias=True)
+    if lead is None:
+        return None
+    _, target, topic, project = lead
+    raw = topic.get(PENDING_SWITCH_KEY)
+    if not isinstance(raw, dict):
+        return None
+    at = raw.get("at")
+    if not isinstance(at, (int, float)) or isinstance(at, bool) or time.time() - float(at) > PENDING_SWITCH_TTL:
+        clear_pending_lead_switch(target)
+        return None
+    op_id = str(raw.get("op_id") or "")
+    if expected_op_id and op_id != str(expected_op_id):
+        return None
+    if active_task(env.topics, state, target.topic_id):
+        return None
+    force = raw.get("force") is True or raw.get("mode") == "stop_and_switch"
+    # Non-force next_turn switch waits for any open owner question on the lead so it never voids a live question card.
+    if not force:
+        has_open_q = any(
+            row.get("status") in OPEN_FOR_THE_OWNER
+            for _, row in directory_store(state / "questions").query(topic_id=target.topic_id, chat_id=chat)
+        )
+        if has_open_q:
+            return None
+    harness = str(raw.get("harness_id") or "")
+    if not lead_harness.runs_lead(env.topics.apps.get(harness)):
+        clear_pending_lead_switch(target, expected_op_id=op_id)
+        return None
+    form = {"harness_id": topic["harness_id"], "binding_revision": topic.get("binding_revision", 1), "job_id": None}
+    try:
+        switched = switch_topic(
+            env.topics, target, chat, form, harness,
+            str(raw.get("model") or ""), str(raw.get("effort") or ""), str(raw.get("work_mode") or ""),
+            place=None, redaction=bool(raw.get("redaction")),
+        )
+    except ValueError as exc:
+        if str(exc) == UNCHANGED:
+            clear_pending_lead_switch(target, expected_op_id=op_id)
+            if project.get("id"):
+                project_loop.resume_lead_wakes(state, project["id"])
+            return "already"
+        # Still busy or racing with another switch: leave pending for the next look unless stale.
+        env.runtime.log(f"pending lead switch deferred topic={target.topic_id[:12]}: {exc}")
+        return None
+    clear_pending_lead_switch(target, expected_op_id=op_id)
+    if project.get("id"):
+        project_loop.resume_lead_wakes(state, project["id"])
+    key = str(raw.get("key") or "")
+    if key:
+        try:
+            model_usage.record(state, chat, key, str(raw.get("budget") or ""), str(raw.get("work_mode") or ""),
+                               "switch", form="web-" + op_id)
+        except OSError as exc:
+            env.runtime.log(f"model usage save failed: {type(exc).__name__}; the switch is done")
+    return switched
+
+
+def lead_switch_next_turn(env, op_id, chat: str, topic_id: str, payload: dict) -> str:
+    """Lead running switch mode 1 (下一轮生效): record ``pending_switch`` without interrupting the active turn;
+    if the lead is already idle, switch immediately through ``web_switch.switch``."""
+    from covey.app import web_switch
+
+    status, _, target, _, _, entry = _prepare_lead_switch(env, op_id, chat, topic_id, payload, mode="next_turn")
+    if status == "cleared":
+        return "已取消待切换，负责人继续使用当前配置"
+    state = Path(env.state_dir)
+    if not active_task(env.topics, state, target.topic_id):
+        clear_pending_lead_switch(target)
+        return web_switch.switch(env, op_id, chat, topic_id, payload)
+    if not save_pending_lead_switch(target, entry):
+        raise ValueError("负责人配置暂时无法保存待切换，请稍后重试")
+    env.runtime.log(f"lead pending switch (next_turn) topic={target.topic_id[:12]} -> {entry['key']}")
+    return f"已预约下一轮切换至 {entry['label']}（当前轮继续执行，结束后自动生效）"
+
+
+def lead_stop_and_switch(env, op_id, chat: str, topic_id: str, payload: dict, stop_fn) -> str:
+    """Lead running switch mode 2 (停止本轮并切换): strictly Stop (existing ``stop_fn``) -> Settle -> Switch
+    (existing ``binding.switch_topic``). Never kills subprocesses directly."""
+    import time
+    from covey.app import web_switch
+
+    status, app, target, _, _, entry = _prepare_lead_switch(env, op_id, chat, topic_id, payload, mode="stop_and_switch")
+    if status == "cleared":
+        return "已取消待切换，负责人继续使用当前配置"
+    state = Path(env.state_dir)
+    if not active_task(env.topics, state, target.topic_id):
+        clear_pending_lead_switch(target)
+        return web_switch.switch(env, op_id, chat, topic_id, payload)
+    # Persist pending intent first so ProjectLoop does not re-wake the lead while stopping.
+    if not save_pending_lead_switch(target, entry):
+        raise ValueError("负责人配置暂时无法保存待切换，请稍后重试")
+    # Step 1: Delegate to the existing stop flow (runner_ipc / cancel_reply_job_from_card + pause_lead_wakes).
+    try:
+        stop_fn()
+    except ValueError as exc:
+        # Turn may have already settled between active_task check and stop_fn; verify below.
+        env.runtime.log(f"lead stop_and_switch stop_fn note topic={target.topic_id[:12]}: {exc}")
+    # Also cancel any queued turns behind the running one via the existing card-cancel path (no direct process kill).
+    from covey.core.jobs import JOB_STOP_ACTION_KIND
+    for queued_job in list(env.runtime.jobs.topic_jobs(target.topic_id, chat)):
+        if getattr(queued_job, "cancelled_before_start", False):
+            continue
+        if not queued_job.cancel_event.is_set():
+            action = {"kind": JOB_STOP_ACTION_KIND, "job_id": str(queued_job.job_id),
+                      "message_id": queued_job.message_id, "by": "web"}
+            try:
+                app.controls.cancel_reply_job_from_card(target, action, chat, f"web-switch-{op_id}")
+            except Exception as exc:  # noqa: BLE001
+                env.runtime.log(f"lead stop_and_switch queued cancel note job=#{queued_job.job_id}: {type(exc).__name__}")
+    # Step 2: Wait briefly for the existing stop -> settle state machine to settle the turn.
+    deadline = time.monotonic() + FORCE_SWITCH_WAIT
+    while active_task(env.topics, state, target.topic_id) and time.monotonic() < deadline:
+        time.sleep(FORCE_SWITCH_POLL)
+    # Step 3: If settled, run standard binding.switch_topic immediately; else ProjectLoop finishes on settlement.
+    if not active_task(env.topics, state, target.topic_id):
+        applied = consume_pending_lead_switch(env, state, target.topic_id, chat, expected_op_id=str(op_id or ""))
+        if applied is not None:
+            return f"已停止本轮并切换至 {entry['label']}，负责人下一轮起由新会话接着做"
+    env.runtime.log(f"lead pending switch (stop_and_switch) awaiting settlement topic={target.topic_id[:12]} -> {entry['key']}")
+    return f"已请求停止当前轮，停稳结算后自动切换至 {entry['label']}"

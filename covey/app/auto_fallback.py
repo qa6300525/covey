@@ -201,3 +201,71 @@ def switch_to_fallback(gateway, target, chat_id, topic, record, cfg: FallbackCon
         "to": {"harness_id": incoming["harness_id"], "model": incoming["model"], "effort": incoming["effort"]},
         "label": label,
     }
+
+
+def _side_label(side: dict, choices: dict | None = None) -> tuple[str, str, str]:
+    """Read-only formatting of a switch ``from``/``to`` side -> ``(menu_key, effort, readable_label)``."""
+    from covey.core.menu_choice import preset_choice
+    from covey.core.model_names import model_name
+
+    harness = str(side.get("harness_id") or "").strip()
+    model = str(side.get("model") or "").strip()
+    effort = str(side.get("effort") or "").strip()
+    menu_key, menu_effort = preset_choice(choices or {}, harness, model) or (f"{harness}:{model}" if harness else model, effort)
+    entry = (choices or {}).get(menu_key) if isinstance(choices, dict) else None
+    if isinstance(entry, dict) and entry.get("label"):
+        label = str(entry["label"])
+    else:
+        title = str(side.get("title") or harness or "").strip()
+        nice = model_name(model) or model or "默认模型"
+        label = f"{title} · {nice}" if title else nice
+    return menu_key, menu_effort, label
+
+
+def settings_status() -> dict:
+    """Read-only summary of current local auto-fallback configuration for Settings display."""
+    cfg = config()
+    return {
+        "enabled": cfg.enabled,
+        "retries": cfg.retries,
+        "harness": cfg.harness,
+        "model": cfg.model,
+        "effort": cfg.effort,
+        "target_label": cfg.target_label,
+    }
+
+
+def topic_fallback_status(topic: dict | None, choices: dict | None = None) -> dict | None:
+    """Read-only auto-fallback visibility for a topic: exposes only whether the topic is currently on an
+    auto-fallback binding and the original model before fallback (for UI banner + one-click revert via switch)."""
+    if not isinstance(topic, dict):
+        return None
+    switches = topic.get("switches")
+    if not isinstance(switches, list) or not switches:
+        return None
+    last = switches[-1]
+    if not isinstance(last, dict) or last.get("reason") != "auto_fallback":
+        return None
+    origin = last.get("from")
+    target = last.get("to")
+    if not isinstance(origin, dict) or not isinstance(target, dict):
+        return None
+    if str(topic.get("harness_id") or "") != str(target.get("harness_id") or ""):
+        return None
+    if str(topic.get("model") or "") != str(target.get("model") or ""):
+        return None
+    origin_model, origin_effort, origin_label = _side_label(origin, choices)
+    _, _, current_label = _side_label(target, choices)
+    if not origin_model:
+        return None
+    out = {
+        "active": True,
+        "origin_model": origin_model,
+        "origin_effort": origin_effort,
+        "origin_work_mode": str(origin.get("work_mode") or ""),
+        "origin_label": origin_label,
+        "current_label": current_label,
+    }
+    if isinstance(last.get("at"), (int, float)) and not isinstance(last.get("at"), bool):
+        out["at"] = float(last["at"])
+    return out

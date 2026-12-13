@@ -57,3 +57,19 @@ export function switchBlock(d: LaunchData, base: SwitchSel, sel: SwitchSel, runn
   }
   return '';
 }
+
+/** 负责人运行中两态切换（next_turn / stop_and_switch）的校验：忽略运行态阻塞，仅校验模型目录与 bridge_tools 能力。 */
+export function leadRunningBlock(d: LaunchData, base: SwitchSel, sel: SwitchSel): string {
+  const m: LaunchModel | undefined = d.models.find((x: LaunchModel) => x.key === sel.model);
+  if (!m) return '这个模型已不在可选目录里，请重选模型';
+  if (m.bridge_tools !== true) return LEAD_ONLY;
+  if (!changedFields(base, sel).length) return '';
+  return '';
+}
+
+/** 负责人运行中是否可触发「下一轮生效 / 停止本轮并切换」两态提交。 */
+export function canLeadRunningSwitch(d: LaunchData, base: SwitchSel, sel: SwitchSel, busy: boolean, lead: boolean): boolean {
+  if (!lead || !busy) return false;
+  if (!changedFields(base, sel).length) return false;
+  return leadRunningBlock(d, base, sel) === '';
+}

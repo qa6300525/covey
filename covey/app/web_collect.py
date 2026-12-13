@@ -915,8 +915,17 @@ class Collector:
         # What it runs with, for 换配置 on the page (data contract v21, app/web_switch.py; a project's lead's too, v36); none while
         # it waits for 开始, its launch card's to choose (a switch now would bind it to what the card is about to replace).
         if not (butler or starts):
-            config = web_switch.topic_config(data, self.menu())
+            choices = self.menu()
+            config = web_switch.topic_config(data, choices)
             if config:
+                from covey.app import auto_fallback, harness_switch
+                fb = auto_fallback.topic_fallback_status(data, choices)
+                if fb:
+                    config["fallback"] = fb
+                if project:
+                    ps = harness_switch.pending_switch_view(data, now=now)
+                    if ps:
+                        config["pending_switch"] = ps
                 body["config"] = config
         gist = self.kept_gist(state, topic) if not (butler or project) else None
         if gist:

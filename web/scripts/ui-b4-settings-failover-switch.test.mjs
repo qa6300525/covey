@@ -1,0 +1,213 @@
+// W50 UI-B4′：设置页 3 组导航/搜索/手机首页、自动回退条与只读卡、ConfigBar Portal/Sheet 与负责人两态强切测试
+// 在基线 d3cda3b7 上失败，在 UI-B4′ 代码上全部通过。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const CV = join(ROOT, 'client', 'src', 'cv');
+const readWeb = (rel) => readFileSync(join(ROOT, rel), 'utf8');
+
+test('UI-B4′ #1：settingsNav 将分页稳定组织为 3 组并生成手机首页摘要', async () => {
+  const nav = await import('../client/src/cv/settingsNav.ts');
+  const data = {
+    tabs: [
+      { key: 'config', label: '配置' },
+      { key: 'workspace', label: '工作区' },
+      { key: 'redaction', label: '脱敏' },
+      { key: 'nodes', label: '设备' },
+      { key: 'groups', label: '群聊' },
+      { key: 'proxy', label: '代答' },
+    ],
+    feishu: '',
+    config: { summary: '新话题：Claude Opus 5.5', topic: { title: '新话题', rows: [] }, more: [] },
+  };
+  const tabs = nav.resolveSettingsTabs(data);
+  assert.ok(tabs.some((t) => t.key === 'appearance'), '应自动补齐本地外观与配色分页');
+  const groups = nav.buildSettingsNavGroups(tabs);
+  assert.deepEqual(groups.map((g) => g.label), ['常规与偏好', '环境与记忆', '运行与系统']);
+  assert.deepEqual(groups[0].items.map((i) => i.key), ['config', 'appearance']);
+  assert.deepEqual(groups[1].items.map((i) => i.key), ['workspace', 'redaction']);
+  assert.deepEqual(groups[2].items.map((i) => i.key), ['nodes', 'groups', 'proxy']);
+  assert.equal(nav.tabSummary(data, 'config', '默认'), '新话题：Claude Opus 5.5');
+  assert.equal(nav.findNavGroupLabel(groups, 'redaction'), '环境与记忆');
+});
+
+test('UI-B4′ #2：settingsSearch 支持中英文多词实时过滤并命中本地定制项与自动切备卡', async () => {
+  const nav = await import('../client/src/cv/settingsNav.ts');
+  const search = await import('../client/src/cv/settingsSearch.ts');
+  const data = {
+    tabs: [
+      { key: 'config', label: '配置' },
+      { key: 'workspace', label: '工作区' },
+      { key: 'redaction', label: '脱敏' },
+      { key: 'nodes', label: '设备' },
+    ],
+    feishu: '',
+    auto_fallback: { enabled: true, retries: 3, harness: 'agy', model: 'gpt-6.3-astra', effort: 'high', target_label: 'agy · gpt-6.3-astra · high' },
+    config: {
+      summary: '配置摘要',
+      topic: { title: '新话题', rows: [{ key: 't_model', kind: 't_model', label: '模型', current: 'claude:opus', text: 'Opus 5.5', options: [], editable: true }] },
+      council: { title: '多模型讨论室', preset: 'debate', mode: 'chatroom', models: [] },
+      lane_quiet: { enabled: true, start: '09:30', end: '18:30', days: [1, 2, 3, 4, 5], tz: 'Asia/Shanghai' },
+      more: [],
+    },
+    workspace: { summary: '2 个工作区', items: [{ name: 'covey', path: '/repo/covey', tags: [], note: '主仓库', used: 1 }], notes: true, note_length: 100 },
+    nodes: { summary: '2 台设备', items: [{ alias: 'rubrics', title: '数据机 rubrics', line: '在线', local: false }] },
+  };
+  const tabs = nav.resolveSettingsTabs(data);
+  const groups = nav.buildSettingsNavGroups(tabs);
+  const idx = search.buildSettingsSearchIndex(data, groups);
+  assert.equal(search.searchSettings(idx, '').length, 0);
+
+  const quietHits = search.searchSettings(idx, '静默 副线');
+  assert.ok(quietHits.length >= 1 && quietHits[0].sectionId === 'st-sec-lane-quiet');
+
+  const themeHits = search.searchSettings(idx, 'obsidian');
+  assert.ok(themeHits.some((h) => h.tab === 'appearance'));
+
+  const fbHits = search.searchSettings(idx, '自动切备');
+  assert.ok(fbHits.some((h) => h.sectionId === 'st-sec-failover'));
+
+  const wsHits = search.searchSettings(idx, 'covey');
+  assert.ok(wsHits.some((h) => h.tab === 'workspace'));
+
+  // 回归：精简 config 快照缺少 topic 字段时不得抛 TypeError
+  const partialIdx = search.buildSettingsSearchIndex(
+    { tabs: [{ key: 'config', label: '配置' }], feishu: '', config: { summary: '', more: [], more_note: '', locked: '' } },
+    groups,
+  );
+  assert.ok(Array.isArray(partialIdx) && partialIdx.length > 0);
+});
+
+test('UI-B4′ #3：popPlace 与 anchorPop 严格夹紧视口边界，避免贴边与溢出裁切', async () => {
+  const P = await import('../client/src/cv/popPlace.ts');
+  const placed = P.popPlace({ top: 760, left: 1180, width: 320 }, 900, 8, 8, 1440, 380);
+  assert.equal(placed.width, 380);
+  assert.equal(placed.left, 1440 - 8 - 380);
+  assert.equal(placed.bottom, 900 - 760 + 8);
+  assert.equal(placed.room, 760 - 8 - 8);
+
+  const narrow = P.popPlace({ top: 200, left: -20, width: 500 }, 800, 8, 8, 360, 380);
+  assert.ok(narrow.left >= 8 && narrow.left + narrow.width <= 352);
+
+  const flipped = P.anchorPop({
+    trigger: { left: 900, right: 980, top: 820, bottom: 860 },
+    width: 320,
+    height: 260,
+    viewport: { width: 1000, height: 900 },
+  });
+  assert.equal(flipped.side, 'above');
+  assert.ok(flipped.left >= 8 && flipped.left + flipped.width <= 992);
+});
+
+test('UI-B4′ #4：switchConfig 保留原 switchBlock 并提供负责人运行中两态切换纯函数校验', async () => {
+  const S = await import('../client/src/cv/switchConfig.ts');
+  const m = (key, extra = {}) => ({
+    key, harness: key.split(':')[0], harness_title: key.split(':')[0], provider: '', provider_title: '自带', label: key,
+    budgets: [{ value: 'high', text: '高' }, { value: 'low', text: '低' }], default_budget: 'high', start_budget: 'high',
+    redaction: true, work_modes: [], ...extra,
+  });
+  const L = {
+    models: [m('claude:opus', { bridge_tools: true }), m('codex:gpt', { bridge_tools: true }), m('pi:gpt')],
+    workspaces: [{ name: 'covey', device: '', harnesses: [] }],
+    run_modes: [{ value: 'direct', text: '原目录' }],
+    preselect: { model: 'claude:opus', effort: 'high', work_mode: '', redaction: 'off', workspace: 'covey', run_mode: 'direct' },
+  };
+  const base = S.fromConfig(L, L.preselect);
+  assert.equal(S.canLeadRunningSwitch(L, base, { ...base, model: 'codex:gpt' }, true, true), true);
+  assert.equal(S.canLeadRunningSwitch(L, base, { ...base, model: 'codex:gpt' }, false, true), false);
+  assert.equal(S.canLeadRunningSwitch(L, base, { ...base, model: 'codex:gpt' }, true, false), false);
+  assert.equal(S.canLeadRunningSwitch(L, base, { ...base, model: 'pi:gpt' }, true, true), false);
+  assert.equal(S.leadRunningBlock(L, base, { ...base, model: 'pi:gpt' }), S.LEAD_ONLY);
+  // 既有契约不变
+  assert.equal(S.switchBlock(L, base, { ...base, effort: 'low' }, true, true), '负责人在做时不能换，请先停止');
+});
+
+test('UI-B4′ #5：workbench.v4 configOf 透传只读 fallback 与 pending_switch（零 SQL 迁移）', async () => {
+  const { createRequire } = await import('node:module');
+  const req = createRequire(import.meta.url);
+  const ts = req('typescript');
+  const transpile = (rel) => ts.transpileModule(readWeb(rel), {
+    fileName: rel,
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
+  }).outputText;
+  const utilMod = {};
+  new Function('exports', 'require', transpile('server/modules/workbench/workbench.util.ts'))(utilMod, req);
+  const sharedMod = {};
+  new Function('exports', 'require', transpile('shared/api.interface.ts'))(sharedMod, req);
+  const V4 = {};
+  new Function('exports', 'require', transpile('server/modules/workbench/workbench.v4.ts'))(V4, (id) => {
+    if (id === './workbench.util') return utilMod;
+    if (id === '@shared/api.interface') return sharedMod;
+    return req(id);
+  });
+  const parsed = V4.configOf({
+    model: 'agy:gpt-6.3-astra',
+    effort: 'high',
+    work_mode: '',
+    workspace: 'covey',
+    run_mode: 'direct',
+    redaction: 'off',
+    fallback: {
+      active: true,
+      origin_model: 'claude:opus-5-5',
+      origin_effort: 'high',
+      origin_label: 'Claude Code · Opus 5.5',
+      current_label: 'Antigravity · GPT-6.3 Astra',
+      at: 1790000000,
+    },
+    pending_switch: {
+      mode: 'stop_and_switch',
+      force: true,
+      model: 'codex:gpt-6.3-astra',
+      effort: 'medium',
+      label: 'Codex · GPT-6.3 Astra',
+      at: 1790000100,
+    },
+  });
+  assert.ok(parsed?.fallback?.active === true);
+  assert.equal(parsed?.fallback?.origin_model, 'claude:opus-5-5');
+  assert.equal(parsed?.pending_switch?.mode, 'stop_and_switch');
+  assert.equal(parsed?.pending_switch?.force, true);
+
+  // 非法或未激活字段自动丢弃
+  const clean = V4.configOf({
+    model: 'claude:opus',
+    workspace: 'covey',
+    fallback: { active: false, origin_model: 'x', origin_label: 'x' },
+    pending_switch: { mode: 'next_turn', model: '', at: -1 },
+  });
+  assert.equal(clean?.fallback, undefined);
+  assert.equal(clean?.pending_switch, undefined);
+});
+
+test('UI-B4′ #6：组件接线与文件护栏（WorkerFailoverBar 仅挂 TopicPage、ConfigBar 用 Portal+Sheet、绝不碰 Conversation/Sheet/Composer）', () => {
+  const topicPage = readWeb('client/src/cv/TopicPage.tsx');
+  const conv = readWeb('client/src/cv/Conversation.tsx');
+  const cfgBar = readWeb('client/src/cv/ConfigBar.tsx');
+  const settings = readWeb('client/src/cv/Settings.tsx');
+  const fbBar = readWeb('client/src/cv/WorkerFailoverBar.tsx');
+  const fbCard = readWeb('client/src/cv/WorkerFailoverCard.tsx');
+
+  assert.match(topicPage, /<WorkerFailoverBar\b/u);
+  assert.doesNotMatch(conv, /WorkerFailoverBar/u);
+  assert.match(fbBar, /kind:\s*'switch'/u);
+  assert.doesNotMatch(fbCard, /postOutbox|sendOp|useOutboxOp/u);
+  assert.match(cfgBar, /createPortal\(/u);
+  assert.match(cfgBar, /popPlace\(/u);
+  assert.match(cfgBar, /<Sheet\b/u);
+  assert.match(cfgBar, /position:\s*'fixed'/u);
+  assert.match(cfgBar, /cfg-lead-next-turn/u);
+  assert.match(cfgBar, /cfg-lead-stop-switch/u);
+  assert.match(cfgBar, /onOpenSwitch\(/u);
+  assert.match(cfgBar, /config-node-badge/u);
+  const pickerCss = readWeb('client/src/cv/picker.css');
+  assert.match(pickerCss, /\.cv\s+\.cv-cfg-portal-root\s+\.cfg-pop\.cfg-pop-portal/u);
+  assert.match(settings, /<SettingsHome\b/u);
+  assert.match(settings, /<WorkerFailoverCard\b/u);
+  assert.match(settings, /<ProjectMemoryHealthCard health=\{snap\?\.data\.project_memory_health\} showWhenOk \/>/u);
+  assert.match(settings, /useSettings\(true\)/u);
+});

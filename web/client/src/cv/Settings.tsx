@@ -1,11 +1,13 @@
-import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
-import { Navigate, NavLink, useParams } from 'react-router-dom';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Navigate, NavLink, useNavigate, useParams } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { ArrowDown, ArrowUp, Check, ExternalLink, Sparkles, X } from 'lucide-react';
+import { ArrowDown, ArrowUp, Check, ExternalLink, Search, Sparkles, X } from 'lucide-react';
 import { SELFHOST } from '@client/src/selfhost/flag';
+import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import type {
   CouncilPreset,
   LaunchModel,
+  SettingsAutoFallback,
   SettingsConfigCouncil,
   SettingsConfigPage,
   SettingsData,
@@ -35,6 +37,10 @@ import { ConfirmButton, useTick } from './ui';
 import { CustomSelect, HealthDot, parseOptionHealth } from './CustomSelect';
 import { ProjectMemoryHealthCard } from './ProjectMemoryHealthCard';
 import { RunningDiagCard } from './StuckBanner';
+import { SettingsHome } from './SettingsHome';
+import { WorkerFailoverCard } from './WorkerFailoverCard';
+import { buildSettingsNavGroups, findNavGroupLabel, resolveSettingsTabs } from './settingsNav';
+import { buildSettingsSearchIndex, searchSettings } from './settingsSearch';
 import './council.css';
 import { sortModels } from './modelSort';
 import { pickKind } from './launch';
@@ -429,7 +435,7 @@ const CouncilDefaultsSection: React.FC<{
   ];
 
   return (
-    <section className="st-sec" data-testid="settings-council-section">
+    <section className="st-sec" id="st-sec-council" data-testid="settings-council-section">
       <h3 className="st-h">{cfg.title}</h3>
       <div className="mc-opts-row">
         <span className="mc-opts-label">默认形式</span>
@@ -700,7 +706,7 @@ const LaneQuietSection: React.FC<{ cfg: SettingsLaneQuiet; ops: Ops }> = ({ cfg,
   };
 
   return (
-    <section className="st-sec" data-testid="settings-lane-quiet-section">
+    <section className="st-sec" id="st-sec-lane-quiet" data-testid="settings-lane-quiet-section">
       <h3 className="st-h">主副线静默免打扰</h3>
       <div className="mc-opts-row" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
         <span className="mc-opts-label">仅需我回应才弹飞书</span>
@@ -822,16 +828,23 @@ const LaneQuietSection: React.FC<{ cfg: SettingsLaneQuiet; ops: Ops }> = ({ cfg,
 };
 
 /** 配置（v22）：和飞书设置卡的「配置」同一页同几段；卡片一次只展开一段（放不下），网页没有这个限制，各段都展开 */
-const ConfigTab: React.FC<{ p: SettingsConfigPage; ops: Ops; feishu: string; launchModels: LaunchModel[] }> = ({
+const ConfigTab: React.FC<{
+  p: SettingsConfigPage;
+  ops: Ops;
+  feishu: string;
+  launchModels: LaunchModel[];
+  autoFallback?: SettingsAutoFallback;
+}> = ({
   p,
   ops,
   feishu,
   launchModels,
+  autoFallback,
 }) => (
   <>
     <Top summary={p.summary} feishu={feishu} />
     <Note text={p.locked} />
-    <section className="st-sec">
+    <section className="st-sec" id="st-sec-topic">
       <h3 className="st-h">{p.topic.title}</h3>
       <Grid rows={p.topic.rows} layout={TOPIC_LAYOUT} ops={ops} feishu={feishu} />
       <Note text={p.topic.note} />
@@ -839,21 +852,21 @@ const ConfigTab: React.FC<{ p: SettingsConfigPage; ops: Ops; feishu: string; lau
       {p.topic.trusted ? <Trusted items={p.topic.trusted} ops={ops} /> : null}
     </section>
     {p.main ? (
-      <section className="st-sec">
+      <section className="st-sec" id="st-sec-main">
         <h3 className="st-h">{p.main.title}</h3>
         <Grid rows={p.main.rows} layout={MAIN_LAYOUT} ops={ops} feishu={feishu} />
         <Note text={p.main.note} />
       </section>
     ) : null}
     {p.review ? (
-      <section className="st-sec">
+      <section className="st-sec" id="st-sec-review">
         <h3 className="st-h">{p.review.title}</h3>
         <Grid rows={p.review.rows} layout={REVIEW_LAYOUT} ops={ops} feishu={feishu} />
         <Note text={p.review.note} />
       </section>
     ) : null}
     {p.lead ? (
-      <section className="st-sec">
+      <section className="st-sec" id="st-sec-lead">
         <h3 className="st-h">{p.lead.title}</h3>
         <Grid rows={p.lead.rows} layout={LEAD_LAYOUT} ops={ops} feishu={feishu} />
         <Note text={p.lead.note} />
@@ -861,8 +874,9 @@ const ConfigTab: React.FC<{ p: SettingsConfigPage; ops: Ops; feishu: string; lau
     ) : null}
     {p.council ? <CouncilDefaultsSection cfg={p.council} launchModels={launchModels} ops={ops} /> : null}
     {p.lane_quiet ? <LaneQuietSection cfg={p.lane_quiet} ops={ops} /> : null}
+    <WorkerFailoverCard status={autoFallback} />
     {p.more.length ? (
-      <section className="st-sec">
+      <section className="st-sec" id="st-sec-more">
         <h3 className="st-h">更多</h3>
         <Grid rows={p.more} layout={MORE_LAYOUT} ops={ops} feishu={feishu} />
         <Note text={p.more_note} />
@@ -1372,7 +1386,7 @@ const SessionsPanel = lazy(() => import('@client/src/selfhost/SessionsPanel'));
 const Appearance: React.FC = () => {
   const ui = useUi();
   return (
-    <>
+    <section id="st-sec-appearance">
       <h3 className="st-h">外观与配色</h3>
       <div className="st-list">
         <div className="st-pal-grid" role="radiogroup" aria-label="主题配色">
@@ -1430,7 +1444,7 @@ const Appearance: React.FC = () => {
           </div>
         </div>
       </div>
-    </>
+    </section>
   );
 };
 
@@ -1440,7 +1454,7 @@ const Body: React.FC<{ data: SettingsData; tab: string; ops: Ops }> = ({ data, t
   if (isErr(page)) return <ErrorPage error={page.error} feishu={f} />;
   if (!page) return <ErrorPage error="这一页 Covey 还没推过来" feishu={f} />;
   switch (tab) {
-    case 'config': return <ConfigTab p={page as SettingsConfigPage} ops={ops} feishu={f} launchModels={data.launch?.models ?? []} />;
+    case 'config': return <ConfigTab p={page as SettingsConfigPage} ops={ops} feishu={f} launchModels={data.launch?.models ?? []} autoFallback={data.auto_fallback} />;
     case 'workspace': return <WorkspaceTab p={page as SettingsWorkspacePage} ops={ops} feishu={f} />;
     case 'redaction': return <RedactionTab p={page as SettingsRedactionPage} ops={ops} feishu={f} />;
     case 'groups': return <GroupsTab p={page as SettingsGroupsPage} ops={ops} feishu={f} />;
@@ -1452,49 +1466,191 @@ const Body: React.FC<{ data: SettingsData; tab: string; ops: Ops }> = ({ data, t
 
 const SettingsPage: React.FC = () => {
   const { tab } = useParams<{ tab: string }>();
+  const nav = useNavigate();
+  const desktop: boolean = useIsDesktop();
   const q = useSettings(true);
   const ops: Ops = useOps();
   const snap = q.data ?? null;
-  const tabs = [...(snap?.data.tabs ?? []), { key: 'appearance', label: '外观与配色' }];
-  if (snap && !tabs.some((t) => t.key === tab)) return <Navigate to={`/settings/${tabs[0].key}`} replace />;
+  const [query, setQuery] = useState<string>('');
+  const [pendingSection, setPendingSection] = useState<string>('');
+
+  const tabs = useMemo(() => resolveSettingsTabs(snap?.data), [snap?.data]);
+  const groups = useMemo(() => buildSettingsNavGroups(tabs), [tabs]);
+  const searchIndex = useMemo(() => buildSettingsSearchIndex(snap?.data, groups), [snap?.data, groups]);
+  const hits = useMemo(() => searchSettings(searchIndex, query), [searchIndex, query]);
+
+  const jumpTo = useCallback((nextTab: string, sectionId?: string): void => {
+    setQuery('');
+    setPendingSection(sectionId ?? '');
+    void nav(`/settings/${nextTab}`);
+  }, [nav]);
+
+  useEffect(() => {
+    if (!pendingSection) return undefined;
+    const targetId = pendingSection;
+    const timer = window.setTimeout(() => {
+      const el = document.getElementById(targetId);
+      if (el) {
+        el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        el.classList.add('st-jump-flash');
+        window.setTimeout(() => el.classList.remove('st-jump-flash'), 1200);
+      }
+      setPendingSection('');
+    }, 60);
+    return () => window.clearTimeout(timer);
+  }, [pendingSection, tab]);
+
+  if (desktop && snap && !tabs.some((t) => t.key === tab)) {
+    return <Navigate to={`/settings/${tabs[0].key}`} replace />;
+  }
+  if (!desktop && tab && snap && !tabs.some((t) => t.key === tab)) {
+    return <Navigate to="/settings" replace />;
+  }
+
+  const diagBlock = (
+    <div id="st-sec-diag">
+      {snap?.data.worker_health?.length ? (
+        <ul className="st-problems" role="status" aria-label="后台部件退避状态">
+          {snap.data.worker_health.map((w) => (
+            <li key={w.name}>
+              后台部件 {w.name} 连续出错 {w.consecutive_failures} 次（{w.last_error || '异常'}），当前退避 {w.backoff_seconds}s 自动重试中，详情见 bridge.log
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      <ProjectMemoryHealthCard health={snap?.data.project_memory_health} showWhenOk />
+      <RunningDiagCard ops={snap?.data.ops} />
+    </div>
+  );
+
+  const tabBody = tab === 'appearance' ? (
+    <Appearance />
+  ) : snap ? (
+    <Body data={snap.data} tab={tab ?? ''} ops={ops} />
+  ) : q.isError ? (
+    <div className="st-empty">
+      <p role="alert">设置没读到：{errorText(q.error)}</p>
+      <button type="button" className="btn" onClick={() => void q.refetch()}>重试</button>
+    </div>
+  ) : q.data === undefined ? (
+    <p className="st-faint">读取中…</p>
+  ) : (
+    <div className="st-empty">
+      <p>Covey 还没推送设置（需要部署新版 Covey）</p>
+      <FeishuBtn feishu="" />
+    </div>
+  );
+
+  // 手机端：/settings 展示 3 组设置首页，/settings/:tab 展示二级详情页带返回
+  if (!desktop) {
+    if (!tab) {
+      return (
+        <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+          <Head title="设置" />
+          <div className="st-wrap">
+            <div className="st-in">
+              <SettingsHome
+                groups={groups}
+                data={snap?.data}
+                query={query}
+                hits={hits}
+                onQueryChange={setQuery}
+                onSelectTab={jumpTo}
+                extra={diagBlock}
+              />
+              {SELFHOST ? <Suspense fallback={null}><SessionsPanel /></Suspense> : null}
+            </div>
+          </div>
+        </div>
+      );
+    }
+    const currentTab = tabs.find((t) => t.key === tab);
+    const groupLabel = findNavGroupLabel(groups, tab);
+    return (
+      <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+        <Head title={currentTab?.label ?? '设置'} sub={groupLabel} back="/settings" />
+        <div className="st-wrap">
+          <div className="st-in">
+            {tabBody}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const hasQuery: boolean = query.trim().length > 0;
   return (
     <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
       <Head title="设置" />
       <div className="st-wrap">
-        <div className={`st-in${tab === 'config' ? ' wide' : ''}`}>
-          <nav className="st-tabs" aria-label="设置分页">
-            {tabs.map((t) => <NavLink key={t.key} to={`/settings/${t.key}`} className={({ isActive }) => (isActive ? 'on' : '')}>{t.label}</NavLink>)}
-          </nav>
-          {snap?.data.worker_health?.length ? (
-            <ul className="st-problems" role="status" aria-label="后台部件退避状态">
-              {snap.data.worker_health.map((w) => (
-                <li key={w.name}>
-                  后台部件 {w.name} 连续出错 {w.consecutive_failures} 次（{w.last_error || '异常'}），当前退避 {w.backoff_seconds}s 自动重试中，详情见 bridge.log
-                </li>
-              ))}
-            </ul>
-          ) : null}
-          <ProjectMemoryHealthCard health={snap?.data.project_memory_health} showWhenOk />
-          <RunningDiagCard ops={snap?.data.ops} />
-          {tab === 'appearance' ? (
-            <Appearance />
-          ) : snap ? (
-            <Body data={snap.data} tab={tab ?? ''} ops={ops} />
-          ) : q.isError ? (
-            // 没读到（网络、服务器）：照实说原因，给重试。不是“需要部署新版 Covey”
-            <div className="st-empty">
-              <p role="alert">设置没读到：{errorText(q.error)}</p>
-              <button type="button" className="btn" onClick={() => void q.refetch()}>重试</button>
+        <div className="st-shell" data-testid="settings-desktop-shell">
+          <aside className="st-aside" aria-label="设置分组导航" data-testid="settings-nav">
+            <div className="st-search-box">
+              <Search className="st-search-ico" aria-hidden="true" />
+              <input
+                type="search"
+                className="st-search-inp"
+                value={query}
+                placeholder="搜索设置项…"
+                aria-label="搜索设置项"
+                data-testid="settings-search-input"
+                onChange={(e: React.ChangeEvent<HTMLInputElement>) => setQuery(e.target.value)}
+              />
+              {hasQuery ? (
+                <button
+                  type="button"
+                  className="st-search-clr"
+                  aria-label="清空搜索"
+                  onClick={() => setQuery('')}
+                >
+                  <X size={13} />
+                </button>
+              ) : null}
             </div>
-          ) : q.data === undefined ? (
-            <p className="st-faint">读取中…</p>
-          ) : (
-            <div className="st-empty">
-              <p>Covey 还没推送设置（需要部署新版 Covey）</p>
-              <FeishuBtn feishu="" />
-            </div>
-          )}
-          {SELFHOST ? <Suspense fallback={null}><SessionsPanel /></Suspense> : null}
+            {hasQuery ? (
+              <div className="st-sr-list compact" role="list" data-testid="settings-search-results">
+                {hits.length ? hits.map((h) => (
+                  <button
+                    key={h.id}
+                    type="button"
+                    className="st-sr-item"
+                    data-testid={`settings-hit-${h.tab}`}
+                    onClick={() => jumpTo(h.tab, h.sectionId)}
+                  >
+                    <div className="st-sr-main">
+                      <div className="st-sr-title">{h.title}</div>
+                      <div className="st-sr-sub">{h.groupLabel} · {h.tabLabel}</div>
+                    </div>
+                  </button>
+                )) : (
+                  <div className="st-sr-empty">没有匹配项</div>
+                )}
+              </div>
+            ) : (
+              <nav className="st-nav" aria-label="设置分页">
+                {groups.map((g) => (
+                  <div key={g.key} className="st-nav-group" data-testid={`settings-group-${g.key}`}>
+                    <div className="st-nav-gh">{g.label}</div>
+                    {g.items.map((it) => (
+                      <NavLink
+                        key={it.key}
+                        to={`/settings/${it.key}`}
+                        className={({ isActive }) => `st-nav-item${isActive ? ' on' : ''}`}
+                        data-testid={`settings-nav-${it.key}`}
+                      >
+                        {it.label}
+                      </NavLink>
+                    ))}
+                  </div>
+                ))}
+              </nav>
+            )}
+          </aside>
+          <div className={`st-main${tab === 'config' ? ' wide' : ''}`}>
+            {diagBlock}
+            {tabBody}
+            {SELFHOST ? <Suspense fallback={null}><SessionsPanel /></Suspense> : null}
+          </div>
         </div>
       </div>
     </div>

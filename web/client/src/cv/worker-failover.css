@@ -1,0 +1,202 @@
+/* 话题顶栏自动切备琥珀色提示条 + 设置页自动切备只读卡片（UI-B4′）
+ * 全部颜色走 Covey 6 套主题 token，不修改 covey.css / themes.css，不使用短标签保留后缀。 */
+
+.cv .wf-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 40px;
+  padding: 7px 14px;
+  margin-top: 6px;
+  border: 1px solid color-mix(in srgb, var(--wait) 38%, var(--line));
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--wait) 11%, var(--s1));
+  color: var(--t1);
+  flex: none;
+}
+
+.cv .wf-bar-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex: none;
+}
+
+.cv .wf-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--wait);
+  flex: none;
+}
+
+.cv .wf-lead {
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  color: var(--wait);
+}
+
+.cv .wf-text {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.cv .wf-to {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+  color: var(--t1);
+}
+
+.cv .wf-sep {
+  flex: none;
+  color: var(--t3);
+}
+
+.cv .wf-origin {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--t2);
+}
+
+.cv .wf-restore-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  flex: none;
+  white-space: nowrap;
+  border-color: color-mix(in srgb, var(--wait) 45%, var(--line2));
+  color: var(--t1);
+  background: var(--s1);
+}
+
+@media (hover: hover) {
+  .cv .wf-restore-btn:hover:not(:disabled) {
+    border-color: var(--wait);
+    background: color-mix(in srgb, var(--wait) 14%, var(--s1));
+  }
+}
+
+.cv .wf-restore-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+/* 设置页自动切备只读卡片 */
+.cv .wf-card {
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--s1);
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cv .wf-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cv .wf-card-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--t1);
+}
+
+.cv .wf-card-state {
+  font-size: 12px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line2);
+  color: var(--t3);
+  background: var(--s2);
+}
+
+.cv .wf-card-state.on {
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 40%, var(--line));
+  background: color-mix(in srgb, var(--ok) 11%, var(--s1));
+}
+
+.cv .wf-card-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px 16px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+
+.cv .wf-card-kv {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.cv .wf-card-k {
+  font-size: 11.5px;
+  color: var(--t3);
+}
+
+.cv .wf-card-v {
+  font-size: 13px;
+  color: var(--t1);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cv .wf-card-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--t3);
+}
+
+@media (max-width: 767px) {
+  .cv .wf-bar {
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    padding: 8px 12px;
+  }
+
+  .cv .wf-text {
+    flex-basis: 100%;
+    order: 2;
+    flex-wrap: wrap;
+    gap: 2px 6px;
+  }
+
+  .cv .wf-restore-btn {
+    margin-left: auto;
+    min-height: 34px;
+    padding: 0 10px;
+  }
+
+  .cv .wf-card-grid {
+    grid-template-columns: 1fr;
+  }
+}
