@@ -192,7 +192,7 @@ class Steering(SteerForms, SteerReceiptFlow, SteerInterrupt):
         except run_dir.UncertainIntentError as exc:
             raise ValueError(str(exc)) from None
         if sq_intent is None:
-            raise ValueError("服务正在自动重启恢复，请几秒后重试")
+            raise run_dir.RestartGateBlockedValueError("服务正在自动重启恢复，请几秒后重试")
         try:
             with queued.execution_lock:
                 if queued.execution_started or queued.cancelled_before_start or queued.cancel_event.is_set():
@@ -382,13 +382,18 @@ class Steering(SteerForms, SteerReceiptFlow, SteerInterrupt):
                 raise SteerUncertain(str(exc)) from None
             if intent is None:
                 raise SteerRefused("服务正在自动重启恢复，请几秒后重试")
-            saved = {"status": "submitting", "text": text, "topic_id": job.topic_id, "chat_id": job.chat_id,
-                     "job_id": job.job_id, "job_key": job.message_id, "token": delivery_token(job.topic_id, mid),
-                     "mid": mid, "saved_at": time.time(), **({"receipt": receipt} if receipt else {}),
-                     **({"requeue": requeue} if requeue else {}), **({"reads": True} if self.reports_reads(ctx) else {}),
-                     **({"stops": True} if self.stops_commands(ctx) else {}),
-                     **({"shown": shown} if shown else {})}
-            save_delivery(path, saved)
+            try:
+                saved = {"status": "submitting", "text": text, "topic_id": job.topic_id, "chat_id": job.chat_id,
+                         "job_id": job.job_id, "job_key": job.message_id, "token": delivery_token(job.topic_id, mid),
+                         "mid": mid, "saved_at": time.time(), **({"receipt": receipt} if receipt else {}),
+                         **({"requeue": requeue} if requeue else {}), **({"reads": True} if self.reports_reads(ctx) else {}),
+                         **({"stops": True} if self.stops_commands(ctx) else {}),
+                         **({"shown": shown} if shown else {})}
+                save_delivery(path, saved)
+            except BaseException:
+                if not intent.settled:
+                    intent.abort()
+                raise
         try:
             merged = self.merge_before_start(ctx, job, text, mid, path, asked=asked)
             if merged is not None:

@@ -2418,6 +2418,229 @@ class InflightWindowRecoveryTests(unittest.TestCase):
             sched_feat._run_rule(st_ctx, rule_st, now_st)
         self.assertFalse(run_dir.pending_intent_path(st_state, "scheduled_topic", f"r7-ok-{slot_st}").exists())
 
+    def test_r8_scheduled_topic_interrupted_settles_record_to_uncertain_without_replay(self):
+        """Regression for T159 round-7 blocker (scheduled_receipt.py): crash/BaseException after
+        external send and before receipt MUST settle scheduled-topics.json on the next tick to
+        pending.status='uncertain', last_status='uncertain', last_slot=slot, with zero replay.
+        Fails on ab03d37f (leaves pending='submitting', last_status=None, last_slot=None)."""
+        from covey.app import scheduled_topics as sched_mod
+        from covey.core import scheduled_topics as sched_records
+        from covey.core.state import read_json
+        from support import make_context
+
+        st_ctx = make_context(self.root / "r8_sched_crash", topic_id="t_r8_sched")
+        st_state = st_ctx.state_dir
+        st_env = SimpleNamespace(
+            state_dir=st_state,
+            runtime=SimpleNamespace(shutdown=threading.Event(), log=lambda *_: None),
+            topics=SimpleNamespace(apps={"claude": SimpleNamespace()}),
+            chat=lambda: "oc_chat",
+        )
+        now_st = 1796691660.0  # Tue 2026-12-08 09:01 CST
+        slot = sched_records.due([1, 2, 3, 4, 5, 6, 7], 540, now_st, None, catch_up=3600)
+        self.assertIsNotNone(slot)
+        rule = {
+            "id": "r8-crash",
+            "weekdays": [1, 2, 3, 4, 5, 6, 7],
+            "minute": 540,
+            "catch_up": 3600,
+            "title": "Daily {date}",
+            "prompt": "Go",
+            "enabled": True,
+        }
+        sched_feat = sched_mod.ScheduledTopics(st_env.runtime, st_env)
+
+        calls = []
+
+        def crash_after_io(_env, _req):
+            calls.append("first")
+            stack = run_dir._intent_stack()
+            if stack:
+                stack[-1].mark_io_started()
+            raise SystemExit("simulated crash after external send before receipt")
+
+        with mock.patch("covey.app.butler_topics.topic_start", side_effect=crash_after_io):
+            with self.assertRaises(SystemExit):
+                sched_feat._run_rule(st_ctx, rule, now_st)
+
+        intent_path = run_dir.pending_intent_path(st_state, "scheduled_topic", f"r8-crash-{int(slot)}")
+        intent_rec = read_json(intent_path, {})
+        self.assertEqual(intent_rec.get("status"), "uncertain")
+        self.assertIs(intent_rec.get("auto_resend"), False)
+
+        # Next tick MUST settle scheduled-topics.json to uncertain (parity with baseline) and never replay.
+        replayed = []
+        with mock.patch("covey.app.butler_topics.topic_start",
+                        side_effect=lambda *_a, **_k: (replayed.append(1), {"ok": True, "data": {"topic_id": "t_bad"}})[1]):
+            sched_feat._run_rule(st_ctx, rule, now_st + 60)
+            sched_feat._run_rule(st_ctx, rule, now_st + 120)
+
+        self.assertEqual(replayed, [], "scheduled_topics replayed an uncertain slot!")
+        entry = (sched_records.read_state(st_state).get("rules") or {}).get("r8-crash") or {}
+        self.assertEqual((entry.get("pending") or {}).get("status"), "uncertain")
+        self.assertEqual(entry.get("last_status"), "uncertain")
+        self.assertEqual(entry.get("last_slot"), slot)
+
+    def test_r8_intent_parity_proxy_revisit_answer_recovery_auto_retry_held_note_and_checkpoint(self):
+        """Regression for round-8 4-path baseline parity audit fixes across proxy, revisits,
+        manual answer recovery, auto_retry, held_notes, and multi-question checkpoint delivery."""
+        import hashlib
+        from covey.app import (
+            auto_retry as auto_retry_mod,
+            held_notes,
+            proxy as proxy_mod,
+            revisits as revisits_mod,
+        )
+        from covey.core import proxy as proxy_records, revisits as revisit_records
+        from covey.core.jobs import upsert_job_record
+        from covey.core.state import read_json, write_private_text
+        from covey.feishu.transport import Failure, last_failure, set_failure
+        from support import make_context, make_job
+        from support.world import build_claude_app
+
+        # 1. Proxy.submit: received batch transitions to 'skipped' on ambiguous mirror timeout AND
+        #    on UncertainIntentError so subsequent contact messages are not trapped in a poisoned batch.
+        px_ctx = make_context(self.root / "r8_proxy", topic_id="t_r8_px")
+        px_state = px_ctx.state_dir
+        px = proxy_mod.Proxy.__new__(proxy_mod.Proxy)
+        px.lock = threading.Lock()
+        px.web = SimpleNamespace(owner_replied=lambda *_a, **_k: False)
+        px.recent_chat = lambda *_a, **_k: []
+        px.owner_quiet_until = lambda *_a, **_k: 0.0
+        px.runtime = SimpleNamespace(shutdown=threading.Event(), log=lambda *_: None, owner_open_id="ou_1")
+        px.voice = SimpleNamespace(key=lambda *a: "-".join(map(str, a)))
+        px.messenger = SimpleNamespace(
+            create_and_send_card=lambda *_a, **_k: (set_failure(Failure("network_timeout", True, True)), ("", ""))[1]
+        )
+        contact = {"key": "p2p:ou_r8", "name": "Dana", "kind": "p2p", "topic_id": "t_r8_c1", "root_id": "om_r8_r", "added_at": 100}
+        px.contact_topics = SimpleNamespace(ensure_topic=lambda *_a, **_k: contact)
+        settings = {"group_chat_id": "oc_group", "harness": "claude", "workspace": "w", "workdir": str(px_state)}
+        b1 = proxy_records.new_batch(contact, [{"id": "om_px_1", "sender_name": "Dana", "content": "hello", "time": "2026-12-08 09:00"}])
+        proxy_records.write_batch(px_state, b1)
+        px.submit(px_ctx, settings, contact, b1)
+        self.assertEqual(proxy_records.read_batch(px_state, b1["id"])["status"], "skipped")
+
+        # Pre-existing uncertain intent on a fresh received batch also moves it to 'skipped'.
+        b2 = proxy_records.new_batch(contact, [{"id": "om_px_2", "sender_name": "Dana", "content": "hello2", "time": "2026-12-08 09:01"}])
+        proxy_records.write_batch(px_state, b2)
+        u_path = run_dir.pending_intent_path(px_state, "proxy_submit", b2["id"])
+        write_private_text(u_path, json.dumps({"kind": "proxy_submit", "key": b2["id"], "status": "uncertain",
+                                               "auto_resend": False, "updated_at": time.time()}))
+        px.submit(px_ctx, settings, contact, b2)
+        self.assertEqual(proxy_records.read_batch(px_state, b2["id"])["status"], "skipped")
+
+        # 2. Revisits.fire: UncertainIntentError drops the revisit record so look() stops looping forever.
+        rv_state = self.root / "r8_revisit"
+        rv_state.mkdir(parents=True, exist_ok=True)
+        rv_rec = {"topic_id": "t_r8_rv", "chat_id": "oc_chat", "state": revisit_records.PENDING,
+                  "set_at": 300.0, "due_at": 300.0, "tries": 0, "look": "check"}
+        revisit_records.change(rv_state, "t_r8_rv", lambda _: dict(rv_rec))
+        rv_u = run_dir.pending_intent_path(rv_state, "revisit", "t_r8_rv-300.0")
+        write_private_text(rv_u, json.dumps({"kind": "revisit", "key": "t_r8_rv-300.0", "status": "uncertain",
+                                             "auto_resend": False, "updated_at": time.time()}))
+        rv = revisits_mod.Revisits.__new__(revisits_mod.Revisits)
+        rv.runtime = SimpleNamespace(shutdown=threading.Event(), log=lambda *_: None)
+        rv.enqueue = lambda *_a, **_k: self.fail("must not enqueue uncertain revisit")
+        rv.fire(rv_state, rv_rec, 310.0)
+        self.assertEqual(revisit_records.read(rv_state, "t_r8_rv"), {})
+
+        # 3. Manual answer recovery (resume_saved_answer) passes allow_uncertain=True through to submission.
+        app_ans = build_claude_app()
+        self.addCleanup(app_ans.runtime.shutdown.set)
+        ans_ctx = make_context(self.root / "r8_ans", topic_id="t_r8_ans")
+        tok = "a" * 16
+        # Pre-seed BOTH answer and submission intents as uncertain (simulating crash mid-submission).
+        for kind, key in (("answer", tok), ("submission", "answer-" + tok)):
+            p = run_dir.pending_intent_path(ans_ctx.state_dir, kind, key)
+            write_private_text(p, json.dumps({"kind": kind, "key": key, "status": "uncertain",
+                                              "auto_resend": False, "updated_at": time.time()}))
+        captured_allow = []
+        orig_enqueue = app_ans.questions.enqueue_chat_job
+
+        def spy_enqueue(*args, **kwargs):
+            captured_allow.append(bool(kwargs.get("allow_uncertain")))
+            return orig_enqueue(*args, **kwargs)
+
+        app_ans.questions.enqueue_chat_job = spy_enqueue
+        # Call enqueue_continuation directly with allow_uncertain=True to verify threading into submission.
+        app_ans.submission.publish_submission = lambda _c, _j, _p, **kw: captured_allow.append(f"pub:{kw.get('allow_uncertain')}")
+        app_ans.submission.models.prepare_submission_context = lambda c: c
+        app_ans.submission.reserve_submission = lambda _c, _j, **_k: {"ahead": 0, "capacity_full": False}
+        app_ans.questions.enqueue_continuation(ans_ctx, "ans", "oc_chat", "answer-" + tok, None, allow_uncertain=True)
+        self.assertEqual(captured_allow, [True, "pub:True"])
+
+        # 4. auto_retry.fire: pre-I/O RestartGateBlockedError rolls back submitting -> pending & aborts intent;
+        #    pre-existing uncertain intent settles pending -> uncertain without raising out of tick().
+        ar_ctx = make_context(self.root / "r8_ar", topic_id="t_r8_ar")
+        ar_key = "om_ar_1"
+        upsert_job_record(ar_ctx.state_dir, ar_key, job_id=501, chat_id="oc_chat", topic_id="t_r8_ar",
+                          status="failed", auto_retry_state="pending", auto_retry_kind=auto_retry_mod.RATE_LIMITED,
+                          auto_retry_attempt=1, auto_retry_at=1.0)
+        ar_rec = read_json(ar_ctx.state_dir / "jobs" / f"{ar_key}.json", {})
+        ar_app = SimpleNamespace(
+            runtime=SimpleNamespace(shutdown=threading.Event(), log=lambda *_: None),
+            controls=SimpleNamespace(retry_topic=mock.Mock(side_effect=run_dir.RestartGateBlockedError("gate"))),
+        )
+        auto_retry_mod.fire(ar_app, ar_ctx, ar_ctx, ar_rec)
+        after_gate = read_json(ar_ctx.state_dir / "jobs" / f"{ar_key}.json", {})
+        self.assertEqual(after_gate.get("auto_retry_state"), "pending")
+        self.assertFalse(run_dir.pending_intent_path(ar_ctx.state_dir, "auto_retry", f"{ar_key}-1").exists())
+
+        # Uncertain intent caught cleanly without throwing out of fire()/tick().
+        ar_u = run_dir.pending_intent_path(ar_ctx.state_dir, "auto_retry", f"{ar_key}-1")
+        write_private_text(ar_u, json.dumps({"kind": "auto_retry", "key": f"{ar_key}-1", "status": "uncertain",
+                                             "auto_resend": False, "updated_at": time.time()}))
+        with mock.patch.object(auto_retry_mod, "show"):
+            auto_retry_mod.fire(ar_app, ar_ctx, ar_ctx, after_gate)
+        after_uncertain = read_json(ar_ctx.state_dir / "jobs" / f"{ar_key}.json", {})
+        self.assertEqual(after_uncertain.get("auto_retry_state"), "uncertain")
+
+        # 5. HeldNotes.hold_note: redelivered event with existing note file silently returns even when intent is uncertain.
+        hn_ctx = make_context(self.root / "r8_hn", topic_id="t_r8_hn")
+        hn = held_notes.HeldNotes.__new__(held_notes.HeldNotes)
+        hn.voice = SimpleNamespace(key=lambda *a: "-".join(map(str, a)))
+        hn.questions = SimpleNamespace(runtime=SimpleNamespace(shutdown=threading.Event(), log=lambda *_: None))
+        hn._log = lambda *_: None
+        hn.top_of = lambda *_: False
+        hn.messenger = SimpleNamespace(
+            publish_card=lambda *_a, **_k: (set_failure(Failure("network_timeout", True, True)), False)[1],
+            reply=lambda *_a, **_k: self.fail("must not send duplicate reply"),
+        )
+        pending_q = [{"token": "qtok_r8", "job_id": 1, "created_at": 1.0, "questions": [{"id": "q0", "question": "?"}]}]
+        hn.hold_note(hn_ctx, "oc_chat", "note", "om_hn_r8", pending_q)
+        hn_tok = hashlib.sha256(f"{hn_ctx.topic_id}-om_hn_r8".encode()).hexdigest()[:32]
+        self.assertEqual(read_json(run_dir.pending_intent_path(hn_ctx.state_dir, "held_note", hn_tok), {}).get("status"), "uncertain")
+        # Redelivery MUST silently dedup (no UncertainIntentError).
+        hn.hold_note(hn_ctx, "oc_chat", "note", "om_hn_r8", pending_q)
+
+        # 6. checkpoint_questions.deliver: preserves reconciliation_required when Q1 fails ambiguously and Q2 succeeds.
+        app_cp = build_claude_app()
+        self.addCleanup(app_cp.runtime.shutdown.set)
+        cp_ctx = make_context(self.root / "r8_cp", topic_id="t_r8_cp")
+        cp_job = make_job(job_id=601, message_id="om_cp_601", chat_id="oc_chat", topic_id="t_r8_cp")
+        for idx, tok_cp in enumerate(("f" * 16, "0" * 16)):
+            q_p = cp_ctx.state_dir / "questions" / f"{tok_cp}.json"
+            write_private_text(q_p, json.dumps({
+                "token": tok_cp, "job_id": 601, "topic_id": "t_r8_cp", "chat_id": "oc_chat",
+                "status": "pending", "display_pending": True, "body_delivery_required": True,
+                "questions": [{"id": f"q{idx}", "question": f"Q{idx}?"}],
+            }))
+        app_cp.questions.checkpoints.result_delivered = lambda *_a, **_k: True
+        app_cp.questions.triage.route = lambda *_a, **_k: "owner"
+        app_cp.questions.display.commit_display = lambda *_a, **_k: {}
+        pub_seq = iter([False, True])
+
+        def fake_pub_cp(*_a, **_k):
+            res = next(pub_seq)
+            if not res:
+                set_failure(Failure("network_timeout", True, True))
+            return res
+
+        app_cp.questions.publish_question_card = fake_pub_cp
+        ok_cp = app_cp.questions.checkpoints.deliver(cp_ctx, cp_job, use_result_card=False)
+        self.assertFalse(ok_cp)
+        self.assertEqual(getattr(last_failure(), "category", ""), "reconciliation_required")
+
 
 if __name__ == "__main__":
     unittest.main()

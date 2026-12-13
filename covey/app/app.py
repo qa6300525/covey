@@ -209,11 +209,16 @@ class BridgeApp:
             self.runtime.log(f"Export controls unavailable: {type(exc).__name__}")
 
     def process_reply_job(self, job: ReplyJob, ctx: BridgeContext) -> None:
+        from covey.core import run_dir
+        deferred = False
         try:
             process_bridge_reply_job(job, ctx, harness=self.harness, runtime=self.runtime, messenger=self.messenger,
                                      cards=self.cards, sessions=self.sessions, runs=self.runs, artifacts=self.artifacts,
                                      questions=self.questions, steering=self.steering,
                                      record_job_state=self.record_job_state)
+        except run_dir.RestartGateBlockedError:
+            deferred = True
+            return False
         except Exception as exc:  # noqa: BLE001 - surface unexpected worker failures to the originating topic.
             target = context_for_job(ctx, job)
             message = f"任务 #{job.job_id} 发生异常（{type(exc).__name__}）；未满足结果发布条件。"
@@ -221,14 +226,15 @@ class BridgeApp:
             self.messenger.reply(target, job.chat_id, message,
                                  self.key("unexpected",job.message_id), voice=self.voice)
         finally:
-            # The process panel's updater too: only a successful final card write closes it, and
-            # a task runner waits for every leftover updater thread before it exits.
-            for updates in (job.card_updates, job.trace_card_updates):
-                if updates is not None:
-                    updates.close()
-            self.runtime.unregister_reply_job(job)
-            # Out of the registry, a supplement is refused, not held: those still held are settled now.
-            self.steering.settle_held_at_end(context_for_job(ctx, job), job)
+            if not deferred:
+                # The process panel's updater too: only a successful final card write closes it, and
+                # a task runner waits for every leftover updater thread before it exits.
+                for updates in (job.card_updates, job.trace_card_updates):
+                    if updates is not None:
+                        updates.close()
+                self.runtime.unregister_reply_job(job)
+                # Out of the registry, a supplement is refused, not held: those still held are settled now.
+                self.steering.settle_held_at_end(context_for_job(ctx, job), job)
 
     def handle_event(self, event: dict[str, Any], ctx: BridgeContext, *, fetch_message_details: bool = True,
                      supplement=None, hold=0, routed=False) -> None:

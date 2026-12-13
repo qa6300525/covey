@@ -108,13 +108,24 @@ class SteerReceiptFlow:
                     raise ValueError(REQUEUE_UNCONFIRMED) from None
                 if requeue_intent is None:
                     raise run_dir.RestartGateBlockedValueError("服务正在自动重启恢复，请几秒后再试")
-                # The intent is saved under the lock; queuing sends cards and notices, so it runs outside (rule 1).
-                record = update_delivery(path, requeue_state="submitting", requeue_at=time.time()) or record
-                self.requeuing.add(token)
+                try:
+                    # The intent is saved under the lock; queuing sends cards and notices, so it runs outside (rule 1).
+                    record = update_delivery(path, requeue_state="submitting", requeue_at=time.time()) or record
+                    self.requeuing.add(token)
+                except BaseException:
+                    if not requeue_intent.settled and not requeue_intent.handed_off:
+                        requeue_intent.abort()
+                    raise
         if kind == REQUEUE_KIND:
             # The new task's card and the receipt took 2.9 s in the click: after the acknowledgement.
-            carried = requeue_intent.handoff() if requeue_intent is not None else None
-            after_ack(lambda: self._requeue_and_show(ctx, chat, path, record, mid, intent=carried))
+            try:
+                carried = requeue_intent.handoff() if requeue_intent is not None else None
+                after_ack(lambda: self._requeue_and_show(ctx, chat, path, record, mid, intent=carried))
+            except BaseException:
+                if requeue_intent is not None and not requeue_intent.settled:
+                    requeue_intent.abort()
+                self.requeuing.discard(token)
+                raise
             return
         if kind == INTERRUPT_KIND:
             self._interrupt_click(ctx, chat, path, record, mid)
@@ -144,7 +155,7 @@ class SteerReceiptFlow:
         from covey.core import run_dir
         try:
             with run_dir.track_intent(intent):
-                record = self._requeue(ctx, chat, path, record)
+                record = self._requeue(ctx, chat, path, record, intent=intent)
             if intent is not None:
                 intent.commit()
         except BaseException as exc:
@@ -163,10 +174,11 @@ class SteerReceiptFlow:
             self.messenger.reply(ctx, chat, f"补充任务 #{record.get('job_id')}：{stage_line(record)}。",
                                  self.voice.key("steer-status", mid), voice=self.voice)
 
-    def _requeue(self, ctx, chat, path, record, *, message_id=""):
+    def _requeue(self, ctx, chat, path, record, *, message_id="", intent=None):
         """Queue the supplement's message as a task of its own, then record the job. An error may
         have queued it: it is unconfirmed and never queued again by itself. ``message_id``: the new task's, the
         owner's message itself for a butler one (app/steering.py queue_lost); else its own requeue key."""
+        from covey.core import run_dir
         again, token = record["requeue"], record["token"]
         top = butler_reactions.steered_top(record)  # A message quoted from outside the topic's thread.
         try:
@@ -174,6 +186,17 @@ class SteerReceiptFlow:
                                         prompt_content=again.get("prompt") or again["text"],
                                         **({"sender_id": again["sender_id"]} if again.get("sender_id") else {}),
                                         **({"top": top} if top else {}))
+        except run_dir.RestartGateBlockedError:
+            if intent is None or not intent.io_started:
+                update_delivery(path, requeue_state="")
+                raise
+            unconfirmed = update_delivery(path, requeue_state="uncertain")
+            if unconfirmed:
+                try:
+                    self.show_steer_receipt(ctx, unconfirmed)  # Its button goes: a second click is refused.
+                except Exception as exc:  # noqa: BLE001 - the refusal still holds
+                    self.runtime.log(f"steer receipt not repainted: {type(exc).__name__}")
+            raise
         except Exception:
             unconfirmed = update_delivery(path, requeue_state="uncertain")
             if unconfirmed:

@@ -89,7 +89,8 @@ class JobDispatch:
             with run_dir.enter_unprotected(ctx.state_dir, shutdown=getattr(self.runtime, 'shutdown', None)) as allowed:
                 if not allowed:
                     return
-        app.process_reply_job(job, app.harness.context)
+        if app.process_reply_job(job, app.harness.context) is False:
+            return
         # The Bridge's end of a turn run here, as a runner's exit has it (finish_detached). A task runner comes here
         # too (its runtime.detached() is False), and after_job does nothing there: its Bridge does it once it exits.
         detached.after_job(self, app, job, ctx)

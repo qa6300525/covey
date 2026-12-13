@@ -96,8 +96,37 @@ class ScheduledTopics:
             rules_state[rule_id] = entry
             return {**state, "rules": rules_state}
 
+        def settle_uncertain(state):
+            rules_state = dict(state.get("rules") or {})
+            entry = dict(rules_state.get(rule_id) or {})
+            slot = records.due(rule["weekdays"], rule["minute"], now, entry.get("last_slot"),
+                               catch_up=rule["catch_up"])
+            if slot is None:
+                return None
+            pending = entry.get("pending") if isinstance(entry.get("pending"), dict) else None
+            claim["uncertain"] = True
+            claim["slot"] = slot
+            if pending and pending.get("slot") == slot:
+                entry["pending"] = {**pending, "status": "uncertain", "updated_at": now}
+            else:
+                entry["pending"] = {
+                    "slot": slot,
+                    "status": "uncertain",
+                    "request_id": records.request_id_for(rule_id, slot),
+                    "updated_at": now,
+                }
+            entry["last_slot"] = slot
+            entry["last_status"] = "uncertain"
+            entry["last_at"] = now
+            rules_state[rule_id] = entry
+            return {**state, "rules": rules_state}
+
         from covey.core import run_dir
-        slot_hint = records.due(rule["weekdays"], rule["minute"], now, None, catch_up=rule["catch_up"])
+        current_entry = (records.read_state(ctx.state_dir).get("rules") or {}).get(rule_id) or {}
+        slot_hint = records.due(
+            rule["weekdays"], rule["minute"], now, current_entry.get("last_slot"),
+            catch_up=rule["catch_up"],
+        )
         if slot_hint is None:
             return
         try:
@@ -110,7 +139,9 @@ class ScheduledTopics:
                     return  # Restart gate active: leave slot unclaimed for the next Bridge.
                 self._run_rule_claimed(ctx, rule, rule_id, now, claim, reserve_slot, sched_intent)
         except run_dir.UncertainIntentError:
-            self.runtime.log(f"scheduled topic rule={rule_id} slot={int(slot_hint)} left uncertain; skipped without replay")
+            records.update_state(ctx.state_dir, settle_uncertain)
+            stamp = datetime.datetime.fromtimestamp(claim["slot"] or slot_hint, records.ZONE).strftime("%Y-%m-%d %H:%M")
+            self.runtime.log(f"scheduled topic rule={rule_id} slot={stamp} left uncertain; skipped without replay")
             return
 
     def _run_rule_claimed(self, ctx, rule, rule_id: str, now: float, claim: dict, reserve_slot, sched_intent) -> None:
@@ -212,6 +243,7 @@ class ScheduledTopics:
             if not topic_id and (err_text == butler_topics.NO_CHAT or ("自动重启恢复" in err_text and not sched_intent.io_started)):
                 # Transient: private chat not known yet or deferred before I/O; clear pending without advancing last_slot.
                 self._clear_pending(ctx.state_dir, rule_id, slot)
+                sched_intent.abort()
                 return
             if isinstance(answer, dict) and (data.get("uncertain") or answer.get("uncertain")):
                 self._settle(ctx.state_dir, rule_id, slot, status="uncertain", request_id=req_id,

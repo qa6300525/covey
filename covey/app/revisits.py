@@ -435,14 +435,29 @@ class Revisits:
                         intent.abort()
                     else:
                         intent.mark_uncertain(reason="RestartGateBlockedError")
+                        if find_job_record(state, marked["message"]) is None:
+                            records.change(state, marked["topic_id"],
+                                           lambda data: None if data.get("message") == marked["message"] else data or None)
                     return
                 if queued:
                     self.runtime.log(f"revisit queued topic={marked['topic_id'][-8:]} message={marked['message']}")
                     return
+                if intent.io_started:
+                    intent.mark_uncertain(reason="not_queued_after_io")
+                    records.change(state, marked["topic_id"],
+                                   lambda data: None if data.get("message") == marked["message"] else data or None)
+                    self.runtime.log(
+                        f"revisit uncertain topic={marked['topic_id'][-8:]} message={marked['message']}: "
+                        "not queued after I/O, dropped without replay"
+                    )
+                    return
                 self.runtime.log(f"revisit not queued topic={marked['topic_id'][-8:]} message={marked['message']}")
                 records.change(state, marked["topic_id"], lambda data: {**data, "state": records.PENDING, "due_at": now + RETRY}
                                if data.get("message") == marked["message"] else data or None)
+                intent.abort()
         except run_dir.UncertainIntentError:
+            records.change(state, record["topic_id"],
+                           lambda data: None if data.get("set_at") == set_at else data or None)
             self.runtime.log(f"revisit skipped topic={record['topic_id'][-8:]}: prior attempt uncertain, never auto-replaying")
             return
 

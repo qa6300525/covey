@@ -312,10 +312,29 @@ class OwnerSend:
                                             str(event.get("event_id") or event.get("message_id") or "")))
                 return "owner_send_ask" if words else "owner_send_ask_empty"
             view, outcome, record = self.decide(ctx, record, value, event, shown)
-            self.publish(ctx, record, {**view, **({"hide": True} if shown.get("hide") else {})})
+            try:
+                self.publish(ctx, record, {**view, **({"hide": True} if shown.get("hide") else {})})
+            except BaseException:
+                if outcome == "owner_send":
+                    from covey.core import run_dir
+                    attempts = int(record.get("attempts") or 1)
+                    try:
+                        run_dir.pending_intent_path(ctx.state_dir, "owner_send", f"{draft_id}:{attempts}").unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
         if outcome == "owner_send":
             self.proxy.runtime.log(f"owner send confirmed draft={draft_id[:8]} edited={bool(record.get('edited'))}")
-            after_ack(functools.partial(self.send, ctx, draft_id))
+            try:
+                after_ack(functools.partial(self.send, ctx, draft_id))
+            except BaseException:
+                from covey.core import run_dir
+                attempts = int(record.get("attempts") or 1)
+                try:
+                    run_dir.pending_intent_path(ctx.state_dir, "owner_send", f"{draft_id}:{attempts}").unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
         return outcome
 
     def decide(self, ctx, record, value, event, shown):
@@ -366,10 +385,15 @@ class OwnerSend:
             return {"state": state, "notice": "上次发送结果未确认，请先核查聊天记录，不会重复发送"}, "owner_send_refused", record
         if send_intent is None:
             return {"state": state, "notice": "服务正在自动重启恢复，请几秒后再点发送"}, "owner_send_refused", record
-        moved = records.move(ctx.state_dir, record, "sending", text=text,
-                             edited=bool(record.get("edited")) or text != record.get("text"),
-                             confirmed_by=str(event.get("operator_id") or ""), attempts=next_attempts,
-                             send_started_at=time.time(), reason="")
+        try:
+            moved = records.move(ctx.state_dir, record, "sending", text=text,
+                                 edited=bool(record.get("edited")) or text != record.get("text"),
+                                 confirmed_by=str(event.get("operator_id") or ""), attempts=next_attempts,
+                                 send_started_at=time.time(), reason="")
+        except BaseException:
+            if not send_intent.settled:
+                send_intent.abort()
+            raise
         if moved:
             send_intent.handoff()
             return {"state": "sending"}, "owner_send", moved
@@ -427,14 +451,14 @@ class OwnerSend:
             )
             if send_intent is None:
                 return
-        settings = proxy.settings(ctx)
-        recipient = record.get("recipient") or {}
-        text = record["text"]
-        contact = {"key": f"owner-send:{draft_id}", "kind": "p2p", "target": recipient.get("open_id") or "",
-                   "chat_id": recipient.get("chat_id") or "", "name": recipient.get("name") or ""}
-        batch = {"id": draft_id, "messages": [{"chat_id": recipient.get("chat_id") or ""}],
-                 "send_started_at": record.get("send_started_at") or time.time(), "reply": text}
         try:
+            settings = proxy.settings(ctx)
+            recipient = record.get("recipient") or {}
+            text = record["text"]
+            contact = {"key": f"owner-send:{draft_id}", "kind": "p2p", "target": recipient.get("open_id") or "",
+                       "chat_id": recipient.get("chat_id") or "", "name": recipient.get("name") or ""}
+            batch = {"id": draft_id, "messages": [{"chat_id": recipient.get("chat_id") or ""}],
+                     "send_started_at": record.get("send_started_at") or time.time(), "reply": text}
             if not proxy.web_lock.acquire(timeout=WEB_WAIT):
                 result = {"ok": False, "submitted": False, "type": "busy",
                           "error": "发送工具一直被占用（代答在发或在扫码登录）"}

@@ -200,7 +200,7 @@ def process_bridge_reply_job(job: Any, ctx: Any, *, harness, runtime, messenger,
         from covey.core import run_dir
         with run_dir.enter_unprotected(ctx.state_dir, shutdown=getattr(runtime, "shutdown", None)) as allowed:
             if not allowed:
-                return
+                raise run_dir.RestartGateBlockedError("服务正在自动重启恢复，请几秒后重试")
             with job.execution_lock:
                 if job.cancelled_before_start:
                     return

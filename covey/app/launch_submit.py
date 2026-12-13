@@ -439,9 +439,14 @@ def _start_topic(app, ctx, path, record, plan, directory, branch, *, intent=None
                 )
                 if carried_intent is not None:
                     carried_intent.commit()
-            except Exception as exc:  # noqa: BLE001 - launch binding succeeded; surface council failure cleanly
-                if carried_intent is not None:
-                    carried_intent.mark_uncertain(reason=type(exc).__name__)
+            except BaseException as exc:  # noqa: BLE001 - launch binding succeeded; surface council failure cleanly
+                if carried_intent is not None and not carried_intent.settled:
+                    if carried_intent.io_started:
+                        carried_intent.mark_uncertain(reason=type(exc).__name__)
+                    else:
+                        carried_intent.abort()
+                if not isinstance(exc, Exception):
+                    raise
                 app.runtime.log(f'deferred council start failed topic={ctx.topic_id[-8:]}: {type(exc).__name__}: {exc}')
                 try:
                     app.messenger.reply(
@@ -454,7 +459,12 @@ def _start_topic(app, ctx, path, record, plan, directory, branch, *, intent=None
                 except Exception:  # noqa: BLE001
                     pass
 
-        after_ack(_start_deferred_council)
+        try:
+            after_ack(_start_deferred_council)
+        except BaseException:
+            if carried_intent is not None and not carried_intent.settled:
+                carried_intent.abort()
+            raise
     remember_launch(ctx.state_dir, chat_id, {**plan, 'workdir': plan['source']}, form=path.stem, log=app.runtime.log)
 
 
@@ -499,20 +509,24 @@ def finish_worktree_launch(app, ctx, path):
         directory, branch = add_topic_worktree(plan['worktree'])
         created = plan['worktree']
         from covey.core import run_dir
-        with run_dir.inflight_intent(
-            ctx.state_dir, kind='launch_worktree_finish', key=path.stem,
-            detail=f'finish worktree launch {path.stem[:12]}',
-            shutdown=getattr(app.runtime, 'shutdown', None),
-        ) as wt_intent:
-            if wt_intent is None:
-                app.runtime.log(f'launch worktree finish deferred by restart gate form={path.stem[:12]}')
-                return
-            with resource_lock(LAUNCH_FORM_LOCK, path), topic_lock(ctx):
-                record = read_json(path)
-                if record.get('status') != WORKTREE_STATUS:
-                    app.runtime.log(f'launch worktree created after its form closed status={record.get("status")}')
+        try:
+            with run_dir.inflight_intent(
+                ctx.state_dir, kind='launch_worktree_finish', key=path.stem,
+                detail=f'finish worktree launch {path.stem[:12]}',
+                shutdown=getattr(app.runtime, 'shutdown', None),
+            ) as wt_intent:
+                if wt_intent is None:
+                    app.runtime.log(f'launch worktree finish deferred by restart gate form={path.stem[:12]}')
                     return
-                _start_topic(app, ctx, path, record, plan, directory, branch, intent=wt_intent)
+                with resource_lock(LAUNCH_FORM_LOCK, path), topic_lock(ctx):
+                    record = read_json(path)
+                    if record.get('status') != WORKTREE_STATUS:
+                        app.runtime.log(f'launch worktree created after its form closed status={record.get("status")}')
+                        return
+                    _start_topic(app, ctx, path, record, plan, directory, branch, intent=wt_intent)
+        except run_dir.UncertainIntentError:
+            app.runtime.log(f'launch worktree finish uncertain form={path.stem[:12]}; skipped without resending card')
+            return
     except Exception as exc:  # noqa: BLE001 - every failure must give the card back
         app.runtime.log(f'launch worktree failed: {type(exc).__name__} elapsed_ms={(time.monotonic() - started) * 1000:.0f}')
         abandon_worktree_launch(app, ctx, path, str(exc) if isinstance(exc, ValueError) else

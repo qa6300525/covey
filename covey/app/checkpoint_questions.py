@@ -170,6 +170,7 @@ class CheckpointQuestions:
         if job.checkpoint_question_error:
             return False
         ok = True
+        ambiguous_seen = False
 
         def confirmed(record):
             nonlocal ok
@@ -210,6 +211,7 @@ class CheckpointQuestions:
                             if not on_result_card and is_ambiguous_failure(last_failure()):
                                 failure = last_failure()
                                 intent.mark_uncertain(reason=getattr(failure, "category", "") or "ambiguous_task_element")
+                                ambiguous_seen = True
                                 set_failure(Failure("reconciliation_required"))
                                 ok = False
                                 continue
@@ -226,13 +228,17 @@ class CheckpointQuestions:
                             ok = False
                             if is_ambiguous_failure(failure):
                                 intent.mark_uncertain(reason=getattr(failure, "category", "") or "ambiguous_question_card")
+                                ambiguous_seen = True
                                 set_failure(Failure("reconciliation_required"))
                             else:
                                 intent.abort()
                 except run_dir.UncertainIntentError:
+                    ambiguous_seen = True
                     set_failure(Failure("reconciliation_required"))
                     ok = False
                     continue
+        if ambiguous_seen:
+            set_failure(Failure("reconciliation_required"))
         return ok
 
     def undelivered_jobs(self, ctx, chat):

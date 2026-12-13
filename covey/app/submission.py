@@ -247,7 +247,7 @@ class Submission:
                                     sender_id=str(record.get("sender_id") or ""))
         return "", (getattr(job, "job_id", None) if job is not None else None)
 
-    def submit_topic_job(self, ctx, job, *, steer=False, defer_card=False):
+    def submit_topic_job(self, ctx, job, *, steer=False, defer_card=False, allow_uncertain=False):
         """Decide and register under LOCK; the cards and notices after it, in this topic's order. ``steer``: a
         topic's message, which goes into the task before it when it runs (``steers_on_arrival``). The plan."""
         with topic_lock(ctx):
@@ -256,7 +256,7 @@ class Submission:
             with LOCK:
                 plan = self.reserve_submission(ctx, job, steer=steer)
             timing.mark("reserve")
-            self.publish_submission(ctx, job, plan, defer_card=defer_card)
+            self.publish_submission(ctx, job, plan, defer_card=defer_card, allow_uncertain=allow_uncertain)
         return plan
 
     def release_waiting(self, ctx, chat_id):
@@ -315,7 +315,7 @@ class Submission:
                 "steer": steer and self.steering is not None and steers_on_arrival(job, ahead),
                 "follow_up": steer}
 
-    def publish_submission(self, ctx, job, plan, *, defer_card=False):
+    def publish_submission(self, ctx, job, plan, *, defer_card=False, allow_uncertain=False):
         if plan.get("wait") == "launching":
             timing.outcome("launch_waiting")
             # The launch already submitted is creating the worktree; it starts this message too.
@@ -348,6 +348,7 @@ class Submission:
                 detail=f"job #{job.job_id} submission",
                 meta={"job_id": job.job_id, "topic_id": getattr(job, "topic_id", ""), "chat_id": getattr(job, "chat_id", "")},
                 shutdown=getattr(self.runtime, "shutdown", None),
+                allow_uncertain=bool(allow_uncertain),
             )
             if intent is None:
                 raise run_dir.RestartGateBlockedError("服务正在自动重启恢复，请几秒后重试")
@@ -403,17 +404,19 @@ class Submission:
         except BaseException as exc:
             self.runtime.unregister_reply_job(job)  # Never queued: it must not keep the topic busy.
             settled_card = False
-            if (recorded or job.progress is not None) and isinstance(exc, Exception):
-                self.controls.not_queued(ctx, job, exc)  # Never leave a dangling queued record or "已入队" card.
-                settled_card = True
-            if intent is not None and not intent.settled:
-                from covey.feishu.transport import last_failure
-                failure = last_failure()
-                ambiguous = not isinstance(exc, Exception) or bool(failure and failure.ambiguous)
-                if intent.io_started and not settled_card and ambiguous:
-                    intent.mark_uncertain(reason=type(exc).__name__)
-                else:
-                    intent.abort()
+            try:
+                if (recorded or job.progress is not None) and isinstance(exc, Exception):
+                    self.controls.not_queued(ctx, job, exc)  # Never leave a dangling queued record or "已入队" card.
+                    settled_card = True
+            finally:
+                if intent is not None and not intent.settled:
+                    from covey.feishu.transport import last_failure
+                    failure = last_failure()
+                    ambiguous = not isinstance(exc, Exception) or bool(failure and failure.ambiguous)
+                    if intent.io_started and not settled_card and ambiguous:
+                        intent.mark_uncertain(reason=type(exc).__name__)
+                    else:
+                        intent.abort()
             raise
         answered = None
         if custom_ack:
@@ -569,6 +572,7 @@ class Submission:
         *, prompt_content: str | None = None, recovery_context: dict | None = None, received_at=None, title: str = "",
         sender_id: str = "", hold: float = 0, policy_retry: dict | None = None, steer: bool = False,
         read_only: bool = False, source: dict | None = None, top: str = "", defer_card: bool = False,
+        allow_uncertain: bool = False,
     ) -> BridgeReplyJob | None:
         """Submit one message of ctx's topic as a new job of this Harness; ``sender_id`` is who sent it.
         ``hold``: seconds it waits before it starts (the butler's, app/butler.py). ``policy_retry``: an
@@ -610,7 +614,7 @@ class Submission:
                             prompt_content=prompt_content, recovery_context=recovery_context,
                             received_at=received_at, title=title, sender_id=sender_id, hold=hold,
                             policy_retry=policy_retry, steer=steer, read_only=read_only, source=source,
-                            top=top, defer_card=defer_card,
+                            top=top, defer_card=defer_card, allow_uncertain=allow_uncertain,
                         )
                     ctx = rebuilt
         try:
@@ -659,7 +663,8 @@ class Submission:
         acts = turn_source.behavior(job)
         if acts.owner_words:
             project_loop.owner_turn(ctx.state_dir, job.topic_id, chat_id, message_id)  # The owner's turn in a lead's topic.
-        plan = self.submit_topic_job(ctx, job, steer=steer and acts.steers, defer_card=defer_card)
+        plan = self.submit_topic_job(ctx, job, steer=steer and acts.steers, defer_card=defer_card,
+                                     allow_uncertain=allow_uncertain)
         if plan.get("steer") and not self.steering.steer_on_arrival(ctx, chat_id, job, message_id) and job.top_message:
             # Not taken: it stays queued behind the task it was bound to (or starts, that task having ended).
             butler_reactions.top_queued(self.messenger, ctx.profile, job, self.runtime.log, waits=True)

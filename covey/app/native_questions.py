@@ -235,27 +235,28 @@ class NativeQuestions:
                 detail=f"question card {str(record.get('token') or path.stem)[:12]}",
                 shutdown=getattr(getattr(self.questions, "runtime", None), "shutdown", None),
             ) as intent:
-                if intent is not None:
-                    intent.mark_io_started()
+                if intent is None:
+                    return
+                intent.mark_io_started()
+                set_failure(None)
+                on_task = bool(self.cards.set_task_element(ctx, job, question_element(record)))
+                if on_task:
+                    intent.commit()
+                elif is_ambiguous_failure(last_failure()):
+                    failure = last_failure()
+                    intent.mark_uncertain(reason=getattr(failure, "category", "") or "ambiguous_task_element")
+                    set_failure(Failure("reconciliation_required"))
+                else:
                     set_failure(None)
-                    on_task = bool(self.cards.set_task_element(ctx, job, question_element(record)))
-                    if on_task:
+                    shown = bool(self.questions.publish_question_card(ctx, record))
+                    if shown:
                         intent.commit()
                     elif is_ambiguous_failure(last_failure()):
                         failure = last_failure()
-                        intent.mark_uncertain(reason=getattr(failure, "category", "") or "ambiguous_task_element")
+                        intent.mark_uncertain(reason=getattr(failure, "category", "") or "ambiguous_question_card")
                         set_failure(Failure("reconciliation_required"))
                     else:
-                        set_failure(None)
-                        shown = bool(self.questions.publish_question_card(ctx, record))
-                        if shown:
-                            intent.commit()
-                        elif is_ambiguous_failure(last_failure()):
-                            failure = last_failure()
-                            intent.mark_uncertain(reason=getattr(failure, "category", "") or "ambiguous_question_card")
-                            set_failure(Failure("reconciliation_required"))
-                        else:
-                            intent.abort()
+                        intent.abort()
         except run_dir.UncertainIntentError:
             set_failure(Failure("reconciliation_required"))
         if record["blocking"] and rpc is not None and not getattr(rpc, "native_blocking_questions", False):

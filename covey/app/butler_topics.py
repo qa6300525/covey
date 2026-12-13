@@ -1088,7 +1088,8 @@ def topic_fork(env, request):
         if not fork_intent.settled:
             if fork_intent.io_started:
                 failure = last_failure()
-                if isinstance(exc, ValueError) and failure is not None and not is_ambiguous_failure(failure):
+                if (isinstance(exc, ValueError) and (failure is None or not is_ambiguous_failure(failure))
+                        and not record.get("fork_topic_id")):
                     fork_intent.abort()
                 else:
                     fork_intent.mark_uncertain(reason=getattr(failure, "category", "") or type(exc).__name__)

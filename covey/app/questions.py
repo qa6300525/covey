@@ -302,11 +302,16 @@ class Questions:
                 raise ValueError("上次回答已保存，但送达状态未确认；请先核查任务，不会重复发送") from None
             if intent is None:
                 raise run_dir.RestartGateBlockedValueError("服务正在自动重启恢复，请几秒后再提交回答")
-            # Persist intent first. Never retry an ambiguous write as another task.
-            record = transition_question(path, {"pending"}, status="submitting", answers=answers, answer_event=event_id,
-                                         **response)
-        project_context.remember_answer(ctx.state_dir, ctx.topic_id, record, self.runtime.log)  # A project's topic: a decision noted.
+            try:
+                # Persist intent first. Never retry an ambiguous write as another task.
+                record = transition_question(path, {"pending"}, status="submitting", answers=answers, answer_event=event_id,
+                                             **response)
+            except BaseException:
+                if not intent.settled and not intent.handed_off:
+                    intent.abort()
+                raise
         try:
+            project_context.remember_answer(ctx.state_dir, ctx.topic_id, record, self.runtime.log)  # A project's topic: a decision noted.
             return self._deliver_answer(ctx, chat, token, record, answers, event_id, path,
                                         intent=intent, **({"top": top} if top else {}))
         except BaseException as exc:
@@ -431,6 +436,7 @@ class Questions:
 
     def _queue_continuation(self, ctx, chat, token, record, path, answers, feedback, prior, title, policy_retry=None,
                             sender_id="", *, top="", paint=True, intent=None):
+        from covey.core import run_dir
         try:
             # The held notes as they are now: one withdrawn or kept for the next round since the click stays out.
             notes = self.notes.claim_held(ctx, chat, token, "feedback" if feedback else "answer",
@@ -442,11 +448,13 @@ class Questions:
             append_history(ctx.history_path, "user", text)
             if record.get('reconcile_saved'):
                 text = '上次回答送达状态未确认。先核查后端会话、已有产物和外部操作是否已完成，避免重复执行。\n' + text
-            if intent is not None:
-                intent.mark_io_started()
-            continuation = self.enqueue_continuation(ctx, text, chat, "answer-" + token, prior, title=title,
-                                                     display=shown, policy_retry=policy_retry, sender_id=sender_id,
-                                                     **({"top": top} if top else {}))
+            with run_dir.track_intent(intent):
+                continuation = self.enqueue_continuation(
+                    ctx, text, chat, "answer-" + token, prior, title=title,
+                    display=shown, policy_retry=policy_retry, sender_id=sender_id,
+                    **({"top": top} if top else {}),
+                    **({"allow_uncertain": True} if record.get("reconcile_saved") else {}),
+                )
             if continuation is None:
                 raise ValueError("回答已保存，但后续任务未能入队；请检查模型配置后再核查提交状态")
             record["continuation_job_id"] = continuation.job_id
@@ -454,6 +462,19 @@ class Questions:
             self._commit_answer(ctx, chat, token, record, path, notes, feedback, paint=paint)
             if intent is not None:
                 intent.commit()
+        except run_dir.RestartGateBlockedError:
+            if intent is None or not intent.io_started:
+                with question_card_lock(path):
+                    reverted = transition_question(path, {"submitting"}, status="pending")
+                    if reverted and paint:
+                        self.paint_question_state(ctx, reverted)
+                if intent is not None and not intent.settled:
+                    intent.abort()
+            else:
+                self._answer_unconfirmed(ctx, path, paint=paint)
+                if not intent.settled:
+                    intent.mark_uncertain(reason="RestartGateBlockedError")
+            raise
         except BaseException as exc:
             if isinstance(exc, Exception):
                 self._answer_unconfirmed(ctx, path, paint=paint)  # It may have been queued: never sent again by itself.
@@ -617,7 +638,7 @@ class Questions:
             self.runtime.log(f"held notes not settled: {type(exc).__name__}")
 
     def enqueue_continuation(self, ctx, text, chat, message_id, recovery_context, title="", display="",
-                             policy_retry=None, sender_id="", top=""):
+                             policy_retry=None, sender_id="", top="", allow_uncertain=False):
         """Queue the job that carries an answer on; a task runner asks its bridge to do this.
 
         `display` is the request its card shows when `text` carries lines meant only for the model; `policy_retry`
@@ -630,7 +651,8 @@ class Questions:
                                                sender_id=sender_id)
         return self.enqueue_chat_job(ctx, display or text, chat, message_id, prompt_content=text,
                                      recovery_context=recovery_context, title=title, policy_retry=policy_retry,
-                                     sender_id=sender_id, **({"top": top} if top else {}))
+                                     sender_id=sender_id, **({"top": top} if top else {}),
+                                     **({"allow_uncertain": True} if allow_uncertain else {}))
 
     def retire_orphaned_live_questions(self, ctx, chat):
         """The topic's pending live questions (``native_live_question``) whose task is gone: no task runner or job of this

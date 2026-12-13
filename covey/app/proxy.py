@@ -355,6 +355,11 @@ class Proxy:
                 shutdown=getattr(self.runtime, "shutdown", None),
             )
         except run_dir.UncertainIntentError:
+            if batch.get("status") == "received":
+                try:
+                    records.move_batch(ctx.state_dir, batch, "skipped", reason="镜像卡或提交结果未确认，已暂停自动重发")
+                except (OSError, ValueError):
+                    pass
             self.runtime.log(f"proxy submit batch={batch['id'][:8]} skipped: prior send uncertain, never auto-resending")
             return
         if submit_intent is None:
@@ -372,6 +377,11 @@ class Proxy:
                     failure = last_failure()
                     if is_ambiguous_failure(failure):
                         submit_intent.mark_uncertain(reason=getattr(failure, "category", "") or "ambiguous_proxy_mirror")
+                        if batch.get("status") == "received":
+                            try:
+                                records.move_batch(ctx.state_dir, batch, "skipped", reason="镜像卡发送结果未确认，已暂停自动重发")
+                            except (OSError, ValueError):
+                                pass
                         self.runtime.log(
                             f"proxy mirror uncertain batch={batch['id'][:8]}: "
                             f"{getattr(failure, 'category', 'unknown')}; never auto-resending"
@@ -396,10 +406,10 @@ class Proxy:
                 named = [n for n in records.project_names(context) if records.mentions(n, heard)]
                 append_history(target.history_path, "user", prompt, {**event, "display_content": shown})
                 last = batch["messages"][-1]
-                submit_intent.mark_io_started()
-                job = app.submission.enqueue_chat_job(target, f"{last['sender_name']}：{last['content'][:200]}",
-                                                      settings["group_chat_id"], mirror, prompt_content=prompt,
-                                                      sender_id=self.runtime.owner_open_id or "")
+                with run_dir.track_intent(submit_intent):
+                    job = app.submission.enqueue_chat_job(target, f"{last['sender_name']}：{last['content'][:200]}",
+                                                          settings["group_chat_id"], mirror, prompt_content=prompt,
+                                                          sender_id=self.runtime.owner_open_id or "")
                 if job is None:
                     # Not submitted (its model could not be confirmed, said in the topic): not again every poll.
                     records.move_batch(ctx.state_dir, batch, "skipped", reason="任务未提交")
@@ -415,6 +425,11 @@ class Proxy:
             if not submit_intent.settled:
                 if submit_intent.io_started:
                     submit_intent.mark_uncertain(reason=type(exc).__name__)
+                    if isinstance(exc, Exception) and batch.get("status") == "received":
+                        try:
+                            records.move_batch(ctx.state_dir, batch, "skipped", reason="提交结果未确认，已暂停自动重发")
+                        except (OSError, ValueError):
+                            pass
                 else:
                     submit_intent.abort()
             raise

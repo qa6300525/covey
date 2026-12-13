@@ -93,6 +93,8 @@ class HeldNotes:
         from covey.core import run_dir
         token = hashlib.sha256(f"{ctx.topic_id}-{mid}".encode()).hexdigest()[:32]
         path = self.note_path(ctx, token)
+        if path.exists():
+            return  # A redelivered event: silently deduped even if a prior card send was uncertain.
         with run_dir.inflight_intent(
             ctx.state_dir, kind="held_note", key=token, detail=f"hold note {token[:12]}",
             shutdown=getattr(getattr(self.questions, "runtime", None), "shutdown", None),
@@ -180,24 +182,32 @@ class HeldNotes:
             next_intent = None
             if run_now:
                 from covey.core import run_dir
-                next_intent = run_dir.begin_inflight_intent(
-                    ctx.state_dir, kind="held_note_queue", key=token, detail=f"queue held note {token[:12]}",
-                    shutdown=getattr(getattr(self.questions, "runtime", None), "shutdown", None),
-                )
+                try:
+                    next_intent = run_dir.begin_inflight_intent(
+                        ctx.state_dir, kind="held_note_queue", key=token, detail=f"queue held note {token[:12]}",
+                        shutdown=getattr(getattr(self.questions, "runtime", None), "shutdown", None),
+                    )
+                except run_dir.UncertainIntentError:
+                    raise ValueError("上次提交状态未确认，请先核查任务，不会重复发送") from None
                 if next_intent is None:
                     raise run_dir.RestartGateBlockedValueError("服务正在自动重启恢复，请几秒后再试")
-            changed = self.change_note(ctx, token, {"held"}, status="next_round")
-            if changed is not None and not (self.questions.pending_questions(ctx, chat)
-                                            or self.questions.answer_in_flight(ctx, chat)):
-                # Nothing left to answer: it runs now, in order; its task card follows the acknowledgement.
-                carried = next_intent.handoff() if next_intent is not None else None
-                after_ack(functools.partial(self.queue_notes, ctx, chat, [changed], intent=carried))
-            else:
-                if next_intent is not None:
+            try:
+                changed = self.change_note(ctx, token, {"held"}, status="next_round")
+                if changed is not None and not (self.questions.pending_questions(ctx, chat)
+                                                or self.questions.answer_in_flight(ctx, chat)):
+                    # Nothing left to answer: it runs now, in order; its task card follows the acknowledgement.
+                    carried = next_intent.handoff() if next_intent is not None else None
+                    after_ack(functools.partial(self.queue_notes, ctx, chat, [changed], intent=carried))
+                else:
+                    if next_intent is not None:
+                        next_intent.abort()
+                    if changed is not None:
+                        # An answer being sent queues it once it is through (settle_notes), behind that answer.
+                        self.repaint_note(ctx, changed)
+            except BaseException:
+                if next_intent is not None and not next_intent.settled:
                     next_intent.abort()
-                if changed is not None:
-                    # An answer being sent queues it once it is through (settle_notes), behind that answer.
-                    self.repaint_note(ctx, changed)
+                raise
         elif verb == "feedback":
             if self.questions.answer_in_flight(ctx, chat):
                 # The answer being sent may take this note with it; it cannot also become feedback.

@@ -711,23 +711,25 @@ class TaskControls(Redelivery):
                                       **{name: count for name, count in counts.items() if count})
                 recorded = True
                 self.runtime.enqueue_reply_job(job, self.harness.name)
-            upsert_job_record(ctx.state_dir, record["key"], retried_by=job.message_id)
             intent.commit()
         except BaseException as exc:
             self.runtime.unregister_reply_job(job)
             settled_card = False
-            if (recorded or job.progress is not None) and isinstance(exc, Exception):
-                self.not_queued(ctx, job, exc)  # Never leave a dangling queued record or "已入队" card.
-                settled_card = True
-            if intent is not None and not intent.settled:
-                from covey.feishu.transport import last_failure
-                failure = last_failure()
-                ambiguous = not isinstance(exc, Exception) or bool(failure and failure.ambiguous)
-                if intent.io_started and not settled_card and ambiguous:
-                    intent.mark_uncertain(reason=type(exc).__name__)
-                else:
-                    intent.abort()
+            try:
+                if (recorded or job.progress is not None) and isinstance(exc, Exception):
+                    self.not_queued(ctx, job, exc)  # Never leave a dangling queued record or "已入队" card.
+                    settled_card = True
+            finally:
+                if intent is not None and not intent.settled:
+                    from covey.feishu.transport import last_failure
+                    failure = last_failure()
+                    ambiguous = not isinstance(exc, Exception) or bool(failure and failure.ambiguous)
+                    if intent.io_started and not settled_card and ambiguous:
+                        intent.mark_uncertain(reason=type(exc).__name__)
+                    else:
+                        intent.abort()
             raise
+        upsert_job_record(ctx.state_dir, record["key"], retried_by=job.message_id)
         if quiet:
             butler_reactions.start(self.messenger, ctx.state_dir, ctx.profile, job, self.runtime.log, again=True)
         elif job.top_message:
