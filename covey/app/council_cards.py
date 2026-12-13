@@ -9,7 +9,7 @@ from typing import Any
 from covey.app.card_lanes import after_ack
 from covey.app.card_publish import digest_of
 from covey.cards import council_card as view
-from covey.core import model_council as store_mc, web_sync
+from covey.core import model_council as store_mc, projects, web_sync
 from covey.core.card_sequence import CardHandle, reserve
 from covey.core.locks import resource_lock
 from covey.core.state import read_json, read_object, write_json
@@ -76,8 +76,9 @@ class CouncilCards:
         if not chat or not root_id.startswith("om_"):
             # Strict anti-spam & quiet-topic guard: never post a chatroom live card without a real Feishu om_ thread root.
             return False
-        base = web_sync.page_url()
-        wurl = f"{base.rstrip('/')}/topics/{topic_id}" if base else ""
+        place = projects.topic_project(state, topic_id) if projects.enabled() else None
+        pid = place.id if (place is not None and place.role == projects.MEMBER) else ""
+        wurl = web_sync.topic_url(topic_id, project_id=pid)
         card_view = {**store_mc.web_view(record), "topic_key": topic_id}
         built = view.council_card(card_view, web_url=wurl)
         digest = digest_of(built)

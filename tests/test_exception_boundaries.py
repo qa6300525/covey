@@ -7,9 +7,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from covey.app import model_council
-from covey.app.launch import launch_submit
-from covey.app.turns import runner, runner_spawn
+from covey.app import launch_submit, model_council, runner, runner_spawn
 
 
 class FailureBoundaryTests(unittest.TestCase):
@@ -35,7 +33,7 @@ class FailureBoundaryTests(unittest.TestCase):
                 runner_spawn._abandon(SimpleNamespace(wait=lambda: None))
 
     def test_failed_record_warmup_names_the_operation_without_the_record_contents(self):
-        log = 'covey.app.turns.runner'
+        log = 'covey.app.runner'
         with tempfile.TemporaryDirectory() as folder, mock.patch.object(runner, 'directory_store', side_effect=TypeError('synthetic private contents')):
             with self.assertLogs(log, level='WARNING') as lines:
                 thread = runner.warm_records(Path(folder))

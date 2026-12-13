@@ -1,4 +1,4 @@
-"""A topic turn the butler started or handed on, back at the top level (app/butler/butler_relay.py, docs/butler.md
+"""A topic turn the butler started or handed on, back at the top level (app/butler_relay.py, docs/butler.md
 结论回到顶层): which turns, the card, sent once, and the board that leaves a relayed result out."""
 from __future__ import annotations
 
@@ -11,13 +11,11 @@ from unittest import mock
 
 from support import make_job
 from support.butler import CHAT, BUTLER, ButlerCase
-from covey.app.panels import pins
-from covey.app.turns import auto_retry
-from covey.app.butler import butler_relay, relay_send, relay_stops, relay_targets
-from covey.app.butler.butler_relay import relay
-from covey.app.butler.relay_targets import relay_target
+from covey.app import auto_retry, butler_relay, pins, relay_send, relay_stops, relay_targets
+from covey.app.butler_relay import relay
+from covey.app.relay_targets import relay_target
 from covey.cards.relay_card import CARD_TEXT_BYTES, DONE, STOPPED, WAITING, relay_card
-from covey.app.turns.turn_delivery import TurnDelivery
+from covey.app.turn_delivery import TurnDelivery
 from covey.core.jobs import find_job_record, job_file, job_key, topic_job_records, upsert_job_record
 from covey.core.state import read_object, write_json
 from covey.core.topics import message_topic
@@ -107,88 +105,9 @@ class TargetTest(Case):
         upsert_job_record(self.state, job_key("main-t1", 9), auto_retry_state="cancelled")
         self.assertIsNone(relay_target(self.state, self.job(message_id="om_retry", job_id=12)))
 
-    def test_without_the_owners_message_it_still_relays_at_top_level(self):
-        # Top-level relays and question copies send with reply_to="", so a missing quote never drops delivery.
+    def test_without_the_owners_message_there_is_nowhere_to_quote(self):
         self.opened("t1", plan={"start": True}, job_key="gone")
-        target = relay_target(self.state, self.job())
-        self.assertIsNotNone(target)
-        self.assertEqual((CHAT, "", "start", "t1"), (target["chat_id"], target["reply_to"], target["kind"], target["token"]))
-        # A quiet butler turn from the web room has no card_message_id and no Feishu owner message: initial turn and
-        # follow-up turns both still resolve to a top-level target.
-        web_key = job_key("web-butler-1", 50)
-        upsert_job_record(self.state, web_key, job_id=50, message_id="web-butler-1", chat_id=CHAT, topic_id=BUTLER,
-                          card_message_id="", answer_message_id="om_butler_ans", status="done")
-        self.opened("w1", at=5.0, plan={"start": True}, topic_id=TOPIC, job_key=web_key,
-                    answer={"ok": True, "data": {"topic_id": TOPIC}})
-        first = relay_target(self.state, self.job(message_id="main-w1", job_id=51))
-        self.assertEqual((CHAT, "", "start", "w1"), (first["chat_id"], first["reply_to"], first["kind"], first["token"]))
-        follow = relay_targets.area_target(self.state, TOPIC, CHAT)
-        self.assertEqual((CHAT, "", "follow", "w1"), (follow["chat_id"], follow["reply_to"], follow["kind"], follow["token"]))
-
-    def test_moved_out_topic_without_ledger_or_quote_still_relays(self):
-        # A topic moved out of a project keeps origin.kind="main" pointing at a wake-up lead job with no quote; once the
-        # 7-day opened ledger is gone, area_target still resolves it so follow-ups and question copies reach top level.
-        moved = "ef" * 16
-        self.topic(moved, topic_id=moved, topic_number=415, chat_id=CHAT,
-                   origin={"kind": "main", "request": "req-moved", "job_key": "lead-a1b2c3d4e5f6-3"})
-        target = relay_targets.area_target(self.state, moved, CHAT)
-        self.assertIsNotNone(target)
-        self.assertEqual((CHAT, "", "follow", "T415"), (target["chat_id"], target["reply_to"], target["kind"], target["label"]))
-
-    def test_a_topic_the_owner_opened_on_the_web_page_relays_every_turn_quoting_its_topic_card(self):
-        """T762 (the owner, 2026-11-25: T753回复的内容没发到私聊区): a topic opened on the web page has its topic card
-        at the top level, as one the butler opens at once (app/web/web_launch.py), but no request of the butler, so none of
-        T753's five turns relayed and none of its three questions was copied up."""
-        self.topic(TOPIC, topic_id=TOPIC, topic_number=410, chat_id=CHAT, root_id="om_web_root",
-                   origin={"kind": "web", "request": "web-op1", "title": "看看视觉"})
-        for job_id, message_id in ((9, "web-op1"), (10, "answer-tok"), (11, "om_typed_in_topic")):
-            self.assertEqual({"chat_id": CHAT, "reply_to": "om_web_root", "label": "T410", "token": "web-op1",
-                              "kind": "follow", "topic_id": TOPIC, "main_key": ""},
-                             relay_target(self.state, self.job(message_id=message_id, job_id=job_id)), message_id)
-        send = self.send()
-        self.assertEqual("sent", relay(self.state, self.job(message_id="answer-tok", job_id=10), DONE, send=send,
-                                       text=REPLY))
-        chat, _, key, reply_to, _, _ = send.call_args.args
-        self.assertEqual((CHAT, job_key("answer-tok", 10), ""), (chat, key, reply_to))  # Its own, at the top level.
-        # Once the butler hands it work, its turns relay through that request, as any 话题区's do.
-        self.opened("t2", topic_id=TOPIC, answer={"ok": True, "data": {"topic_id": TOPIC, "steered": False}})
-        self.assertEqual(("follow", "t2", OWNER),
-                         tuple(relay_target(self.state, self.job(message_id="om_later", job_id=12))[k]
-                               for k in ("kind", "token", "reply_to")))
-
-    def test_a_topic_from_the_web_page_of_another_chat_or_without_its_card_is_not(self):
-        self.topic(TOPIC, topic_id=TOPIC, topic_number=410, chat_id="oc_other", root_id="om_web_root",
-                   origin={"kind": "web", "request": "web-op1"})
-        self.assertIsNone(relay_target(self.state, self.job(message_id="web-op1")))
-        self.topic(TOPIC, topic_id=TOPIC, topic_number=410, chat_id=CHAT, root_id="web-op1",
-                   origin={"kind": "web", "request": "web-op1"})
-        self.assertIsNone(relay_target(self.state, self.job(message_id="web-op1")))
-        self.topic(TOPIC, topic_id=TOPIC, topic_number=410, chat_id=CHAT, root_id="om_root",
-                   origin={"kind": "launch"})
-        self.assertIsNone(relay_target(self.state, self.job(message_id="om_typed_in_topic")))
-
-    def test_a_requeued_unread_handed_supplement_still_relays(self):
-        from covey.core import butler_opened
-        from covey.core.deliveries import delivery_path
-
-        self.opened("send1", topic_id=TOPIC, answer={"ok": True, "data": {"topic_id": TOPIC, "steered": True}})
-        requeue_mid = "requeue-abc12345"
-        self.assertTrue(butler_opened.record_requeued(self.state, "main-send1", 19, requeue_mid))
-        target = relay_target(self.state, self.job(message_id=requeue_mid, job_id=19))
-        self.assertEqual(("send", "send1", OWNER), (target["kind"], target["token"], target["reply_to"]))
-        self.opened("send2", topic_id=TOPIC, answer={"ok": True, "data": {"topic_id": TOPIC, "steered": True}})
-        dpath = delivery_path(self.state, TOPIC, "main-send2")
-        write_json(dpath, {"mid": "main-send2", "topic_id": TOPIC})
-        legacy_mid = f"requeue-{dpath.stem[:24]}"
-        legacy = relay_target(self.state, self.job(message_id=legacy_mid, job_id=20))
-        self.assertEqual(("send", "send2", OWNER), (legacy["kind"], legacy["token"], legacy["reply_to"]))
-        self.assertIsNone(butler_opened.resolve_requeued(self.state, "requeue-*", TOPIC))
-        other_topic = "cd" * 16
-        other_path = delivery_path(self.state, other_topic, "om_direct")
-        write_json(other_path, {"mid": "om_direct", "topic_id": other_topic})
-        other_mid = f"requeue-{other_path.stem[:24]}"
-        self.assertIsNone(butler_opened.resolve_requeued(self.state, other_mid, other_topic))
-        self.assertIsNone(relay_target(self.state, self.job(message_id=other_mid, job_id=21, topic=other_topic)))
+        self.assertIsNone(relay_target(self.state, self.job()))
 
 
 class CardTest(unittest.TestCase):
@@ -222,19 +141,18 @@ class CardTest(unittest.TestCase):
         self.assertEqual(REPLY, text)
 
     def test_what_the_owner_must_see_is_out_on_the_card_and_the_rest_in_one_fold(self):
-        # T647 P1-A2: 没满足 and 提交号对不上 sat folded in grey small print and went unseen.
-        from covey.cards.answer_card import criteria_element
-        from covey.cards.topic_actions import alone, relay_switch
+        # T647 P1-A2: 没满足, 提交号对不上 and 独立复核 sat folded in grey small print and went unseen.
+        from covey.cards.answer_card import criteria_element, review_element
         from support.cards import walk_elements
         change = {"commit": "951327a", "deployed": "", "verified": "全量过", "not_found": ["951327a"]}
         files = {"tag": "collapsible_panel", "element_id": "answer_artifacts", "elements": [],
                  "header": {"title": {"tag": "markdown", "content": "产物 2 个 · a.md 等"}}}
         card, _ = relay_card("T410", DONE, text=REPLY, inputs=["Claude Code"], outputs=["用时 1分"], files=files,
                              change=change, notes=[criteria_element([("没满足", "全量测试过")])],
-                             buttons=alone(relay_switch("t" * 64, 7, "codex", 1)))
+                             buttons=[review_element("t" * 64, 7)])
         ids = [element.get("element_id") for element in card["body"]["elements"]]
         self.assertEqual(ids[2:], ["answer_change_check", "answer_criteria", "answer_artifacts", "answer_facts",
-                                   "relay_switch_row", "relay_hint"])
+                                   "answer_review", "relay_hint"])
         self.assertNotIn("relay_details", ids)  # 产物 alone left to look up: no fold around it.
         folded = [e.get("element_id") for e in walk_elements(card["body"]["elements"]) if e.get("tag") == "collapsible_panel"]
         self.assertNotIn("answer_criteria", folded)
@@ -320,43 +238,6 @@ class SendTest(Case):
                                    r"message= error=TimeoutError$")
         self.assertFalse(butler_relay.relayed(self.state, {"key": job_key("main-t1", 9)}))
 
-    def refused(self):
-        """A send Feishu refused outright (feishu/messenger.py last_outcome NOT_SENT), as messenger_send makes it."""
-        send = mock.Mock(return_value=False)
-        send.outcome = lambda: relay_send.NOT_SENT
-        return send
-
-    def test_a_send_feishu_refused_goes_again_at_the_next_relay_under_its_key_at_most_three_more_times(self):
-        """WAVE12 C10 (T904): surely not sent is ``failed``, which a later relay of the job sends again; uncertain never."""
-        send, log = self.refused(), mock.Mock()
-        path = relay_send.relay_path(self.state, job_key("main-t1", 9))
-        self.assertEqual("failed", relay(self.state, self.job(), DONE, send=send, log=log, text=REPLY))
-        saved = read_object(path)
-        self.assertEqual((saved["state"], saved["tries"], saved["error"]), ("failed", 1, "not sent"))
-        self.assertRegex(log.call_args.args[0], r"^main relay state=failed outcome=done job=\S+ kind=\w+ message= "
-                                                r"error=not sent$")
-        for _ in range(relay_send.RETRIES + 2):
-            self.assertEqual("failed", relay(self.state, self.job(), DONE, send=send, text=REPLY))
-        self.assertEqual(send.call_count, 1 + relay_send.RETRIES)
-        self.assertEqual({call.args[2] for call in send.call_args_list}, {job_key("main-t1", 9)})  # Its own key.
-        self.assertFalse(butler_relay.relayed(self.state, {"key": job_key("main-t1", 9)}))
-
-    def test_a_refused_relay_that_goes_the_next_time_is_sent_once(self):
-        self.assertEqual("failed", relay(self.state, self.job(), STOPPED, send=self.refused(), reason="超时"))
-        send = self.send()
-        self.assertEqual("sent", relay(self.state, self.job(), STOPPED, send=send, reason="超时"))
-        self.assertEqual("sent", relay(self.state, self.job(), STOPPED, send=send, reason="超时"))
-        send.assert_called_once()
-        saved = read_object(relay_send.relay_path(self.state, job_key("main-t1", 9)))
-        self.assertEqual((saved["state"], saved["message_id"]), ("sent", "om_relay"))
-
-    def test_a_send_that_may_have_gone_is_uncertain_even_when_it_returned(self):
-        send = mock.Mock(return_value=False)
-        send.outcome = lambda: "uncertain"
-        self.assertEqual("uncertain", relay(self.state, self.job(), DONE, send=send, text=REPLY))
-        self.assertEqual("uncertain", relay(self.state, self.job(), DONE, send=self.send(), text=REPLY))
-        send.assert_called_once()
-
     def test_a_reply_too_large_for_one_card_goes_on_several_each_with_its_row(self):
         # T663 (the owner, 2026-11-22): it went as Markdown with no row (no T badge, title, 有结果, way into the topic),
         # its 产物 and 输入/输出 on a small card after it.
@@ -389,48 +270,6 @@ class SendTest(Case):
         for n in range(1, len(sent) + 1):
             self.assertEqual(TOPIC, message_topic(self.state, CHAT, f"om_page{n}"))  # Each the topic's.
 
-    def test_a_long_relay_s_reports_go_folded_on_cards_that_close_on_their_text(self):
-        # T758 (the owner, 2026-11-25): T732's relay was on several cards and its 这一轮中途的汇报 open on the last.
-        from covey.app import kept_cards
-        from covey.app.clicks import fold_close
-        from covey.cards.pages import Paged
-        from covey.core.trace import STAGE_HEADING, with_stage_notes
-        reply = "## 结论\n先说结论。\n\n" + "\n\n".join(f"### 第{n}节\n" + "细节很长，" * 300 for n in range(1, 7))
-        text = with_stage_notes(reply, [(None, f"第{n}次汇报：" + "进展" * 400) for n in range(1, 20)])
-        sent, ids = [], iter(f"om_page{n}" for n in range(1, 30))
-
-        def one(chat, text, key, reply_to, card, on_sent):
-            sent.append((key, text, card))
-            on_sent(next(ids))
-            return True
-        self.assertEqual("sent", relay(self.state, self.job(), DONE, send=mock.Mock(side_effect=one), text=text,
-                                       inputs=["Claude Code"], outputs=[]))
-        self.assertTrue(all(STAGE_HEADING not in words for _, words, _ in sent))
-        folded = [n for n, (_, _, card) in enumerate(sent, 1) if kept_cards.has_fold(card)]
-        self.assertGreater(len(folded), 1)
-        for n in folded:  # Each kept, so a click on its text closes it.
-            self.assertTrue(fold_close.path_of(self.state, f"om_page{n}").exists())
-        self.assertFalse(fold_close.path_of(self.state, "om_page1").exists())  # The reply's first card has none.
-        # The cards left the reports to the small card of the parts: it carries them, folded first.
-        for path in list((self.state / "main-thread" / "relays").glob("*.json")):
-            path.unlink()
-        sent.clear()
-        fold = {"tag": "collapsible_panel", "element_id": "relay_reply_s0", "expanded": False,
-                "elements": [{"tag": "interactive_container", "elements": [],
-                              "behaviors": [{"type": "callback", "value": {"kind": "bridge_fold_close", "fold": "relay_reply_s0"}}]}]}
-        real = relay_send.relay_pages
-
-        def alone(*args, **kwargs):
-            return Paged(real(*args, **kwargs).pages, True, (fold,))
-        ids = iter(f"om_next{n}" for n in range(1, 30))
-        with mock.patch("covey.app.butler.relay_send.relay_pages", side_effect=alone):
-            self.assertEqual("sent", relay(self.state, self.job(), DONE, send=mock.Mock(side_effect=one), text=reply,
-                                           inputs=["Claude Code"], outputs=[]))
-        key, _, card = sent[-1]
-        self.assertTrue(key.endswith("-tail"))
-        self.assertIn("relay_reply_s0", [element.get("element_id") for element in card["body"]["elements"]])
-        self.assertTrue(fold_close.path_of(self.state, f"om_next{len(sent)}").exists())
-
     def test_a_sent_relay_is_a_log_line(self):
         log = mock.Mock()
         self.assertEqual("sent", relay(self.state, self.job(), DONE, send=self.send(), log=log, text=REPLY))
@@ -446,9 +285,8 @@ class SendTest(Case):
 
 
     def test_a_card_that_cannot_be_made_is_unsent_and_never_submitting(self):
-        # A card build failure leaves the record unsent (never submitting), and a later retry can send it once
-        # card building succeeds, bounded by RETRIES attempts when failures persist.
-        from covey.app.butler import relay_send
+        # T441 #3270 (11-08): a part of the card raised before the send, and the relay was lost with no record.
+        from covey.app import relay_send
         path = relay_send.relay_path(self.state, job_key("main-t1", 9))
         for name in ("relay_card", "linked"):
             path.unlink(missing_ok=True)
@@ -458,23 +296,12 @@ class SendTest(Case):
             send.assert_not_called()
             saved = read_object(path)
             self.assertEqual(("unsent", "AttributeError", DONE), (saved["state"], saved["error"], saved["outcome"]))
-            self.assertEqual(saved["tries"], 1)
             self.assertRegex(log.call_args.args[0], r"^main relay state=unsent outcome=done job=\S+ kind=start "
                                                     r"error=AttributeError$")
+            # Kept as it is: nothing sends it later, the next call included.
+            self.assertEqual("unsent", relay(self.state, self.job(), DONE, send=send, text=REPLY))
+            send.assert_not_called()
             self.assertFalse(butler_relay.relayed(self.state, {"key": job_key("main-t1", 9)}))
-            # Once card building recovers, an unsent relay is redelivered cleanly.
-            self.assertEqual("sent", relay(self.state, self.job(), DONE, send=send, text=REPLY))
-            self.assertEqual(send.call_count, 1)
-            self.assertTrue(butler_relay.relayed(self.state, {"key": job_key("main-t1", 9)}))
-        # Repeated card-building failures stop retrying once tries exceeds RETRIES.
-        path.unlink(missing_ok=True)
-        send = self.send()
-        with mock.patch.object(relay_send, "relay_card", side_effect=AttributeError("x")):
-            for _ in range(relay_send.RETRIES + 2):
-                self.assertEqual("unsent", relay(self.state, self.job(), DONE, send=send, text=REPLY))
-        self.assertFalse(relay_send.again(read_object(path)))
-        self.assertEqual("unsent", relay(self.state, self.job(), DONE, send=send, text=REPLY))
-        send.assert_not_called()
 
 
     def test_a_stop_the_owner_pressed_is_recorded_not_sent(self):
@@ -503,48 +330,8 @@ class SendTest(Case):
         again.assert_not_called()
 
 
-class OriginTest(Case):
-    """T911: a topic's own ``origin`` names the request that opened it, so the relay needs no main-thread/opened/ record
-    (daily maintenance clears the folder after 7 days)."""
-
-    def origin(self, **fields):
-        return {"kind": "main", "request": "t1", "job_key": job_key(OWNER, 5), "title": "查日志", "at": 1.0, **fields}
-
-    def test_without_the_ledger_the_origin_still_relays(self):
-        self.topic(TOPIC, topic_id=TOPIC, topic_number=410, chat_id=CHAT, origin=self.origin())
-        token = relay_targets._token_of("t1")
-        job = self.job(message_id="main-" + token)
-        target = relay_target(self.state, job)  # No opened/ record exists.
-        self.assertEqual(("start", OWNER, token), (target["kind"], target["reply_to"], target["token"]))
-        send = self.send()
-        self.assertEqual("sent", relay(self.state, job, DONE, send=send, text=REPLY))
-        self.assertEqual(OWNER, send.call_args.args[3] or OWNER)
-        # A later turn of the topic (its own words in the thread) follows the same origin.
-        follow = relay_target(self.state, self.job(message_id="om_in_topic", job_id=12))
-        self.assertEqual(("follow", OWNER), (follow["kind"], follow["reply_to"]))
-
-    def test_the_origin_keeps_the_owners_message_when_the_butlers_job_is_gone(self):
-        self.topic(TOPIC, topic_id=TOPIC, topic_number=410, chat_id=CHAT,
-                   origin=self.origin(job_key="gone", message_id="om_kept"))
-        job = self.job(message_id="main-" + relay_targets._token_of("t1"))
-        self.assertEqual("om_kept", relay_target(self.state, job)["reply_to"])
-
-    def test_an_origin_of_another_request_or_an_old_one_falls_back_to_the_ledger(self):
-        self.topic(TOPIC, topic_id=TOPIC, topic_number=410, chat_id=CHAT, origin=self.origin(request="other"))
-        self.opened("t1", plan={"start": True}, topic_id=TOPIC)
-        self.assertEqual("t1", relay_target(self.state, self.job())["token"])
-        self.topic(TOPIC, topic_id=TOPIC, topic_number=410, chat_id=CHAT, origin={"title": "老话题"})
-        self.assertEqual("t1", relay_target(self.state, self.job())["token"])  # No request in it.
-
-    def test_a_single_topic_relay_card_is_routed_to_its_topic(self):
-        from covey.core.topics import routed_topic
-        self.opened("t1", plan={"start": True}, topic_id=TOPIC)
-        self.assertEqual("sent", relay(self.state, self.job(), DONE, send=self.send(), text=REPLY))
-        self.assertEqual(TOPIC, routed_topic(self.state, CHAT, "om_relay"))
-
-
 class AskedTest(Case):
-    """A question asked while the turn runs (relay_question, app/questions/native_questions.py): at the top level once."""
+    """A question asked while the turn runs (relay_question, app/native_questions.py): at the top level once."""
 
     def setUp(self):
         super().setUp()
@@ -575,14 +362,6 @@ class AskedTest(Case):
         butler_relay.relay_question(self.state, self.job(), self.question, send=again)
         again.assert_not_called()
 
-    def test_refused_goes_again_with_the_next_try_of_the_question(self):
-        refused = mock.Mock(return_value=False)
-        refused.outcome = lambda: relay_send.NOT_SENT
-        self.assertEqual("failed", butler_relay.relay_question(self.state, self.job(), self.question, send=refused))
-        send = self.send()
-        self.assertEqual("sent", butler_relay.relay_question(self.state, self.job(), self.question, send=send))
-        self.assertEqual(send.call_args.args[2], job_key("main-t1", 9) + "--q1")
-
     def test_not_for_a_turn_the_owner_started(self):
         send = self.send()
         self.assertIsNone(butler_relay.relay_question(self.state, self.job(message_id="om_own"), self.question, send=send))
@@ -602,7 +381,7 @@ class QuestionTest(Case):
 
 
 class SwitchOffTest(Case):
-    switch = "0"
+    switch = ""
 
     def test_nothing_is_sent(self):
         self.opened("t1", plan={"start": True}, topic_id=TOPIC)
@@ -618,31 +397,29 @@ class DeliverTest(Case):
         super().setUp()
         self.opened("t1", plan={"start": True}, topic_id=TOPIC)
 
-    def deliver(self, job, *, status="done", retry=None, sent=True, artifacts=None, saved=""):
-        """``saved``: the error code of a failed run whose saved reply had been authorized (it goes out all the same)."""
+    def deliver(self, job, *, status="done", retry=None, sent=True, authorized=True):
         cards = mock.Mock()
         cards.render_stream_final = lambda job, text, **kwargs: text
         cards.exceeds_stream_card_limit = lambda text: False
         cards.body_cut.return_value = False
         cards.update_job_streaming_reply.return_value = True
-        verified = SimpleNamespace(text=REPLY, fingerprint="f1") if status == "done" or saved else None
-        ended = (SimpleNamespace(status="failed", notice=lambda: "", error_code=saved, policy_event=None) if saved else
-                 SimpleNamespace(status="completed", notice=lambda: "", error_code=""))
+        verified = SimpleNamespace(text=REPLY, fingerprint="f1") if status == "done" and authorized else None
         turn = SimpleNamespace(status=status, status_message="用户停止了任务" if status == "cancelled" else "任务完成",
-                               final_text=REPLY, verified_delivery=verified, verified_outcome=ended,
+                               final_text=REPLY, verified_delivery=verified,
+                               verified_outcome=SimpleNamespace(status="completed", notice=lambda: "", error_code=""),
                                outcome=None, allow_resume=True)
         messenger = mock.Mock()
         messenger.send_message.side_effect = lambda *args, on_sent=None, **kwargs: (on_sent("om_relay"), True)[1]
         voice = SimpleNamespace(key=lambda tag, mid: f"bot-{tag}-{mid}")
         delivery = TurnDelivery(job, self.ctx, turn, prefix="p", cards=cards, runtime=mock.Mock(),
-                                artifacts=artifacts or mock.Mock(), questions=mock.Mock(), steering=mock.Mock(),
+                                artifacts=mock.Mock(), questions=mock.Mock(), steering=mock.Mock(),
                                 record_job_state=mock.Mock(), send_text=mock.Mock(return_value=True), retry=retry,
                                 relay=lambda *args: butler_relay.after_turn(*args, messenger=messenger, profile="unit",
                                                                           voice=voice))
         with mock.patch.object(TurnDelivery, "texts", return_value=(REPLY, REPLY, False)), \
                 mock.patch.object(TurnDelivery, "send", return_value=(sent, True)), \
-                mock.patch("covey.app.turns.turn_delivery.record_attempt"), \
-                mock.patch("covey.app.turns.turn_delivery.close_streaming_reply_async"):
+                mock.patch("covey.app.turn_delivery.record_attempt"), \
+                mock.patch("covey.app.turn_delivery.close_streaming_reply_async"):
             delivery.deliver(None)
         return messenger.send_message
 
@@ -659,7 +436,7 @@ class DeliverTest(Case):
         elements = kwargs["card"]["body"]["elements"]
         self.assertEqual("<font color='white'>**T410**</font>", badge_words(elements[0]))  # Its badge, no picture.
         row = row_line(elements[0])
-        self.assertIn("问的事有结果了", row)
+        self.assertIn("做完了你", row)
         self.assertNotIn("· 你问", row)
         self.assertIn("<text_tag color='green'>有结果</text_tag>", row)
         self.assertNotIn("answer_ask", str(elements[1]))
@@ -671,30 +448,6 @@ class DeliverTest(Case):
         self.assertNotIn("background_style", json.dumps(elements[-2]))
         self.assertNotIn("](", elements[-1]["content"])  # Its T number is not a link: a quiet grey line.
 
-    def test_a_done_turns_files_are_refreshed_now_and_once_more_when_its_relay_waits_for_a_window(self):
-        # T1046: a relay that waits for others of its chat goes a window later; its refresh then is the window's.
-        artifacts = mock.Mock()
-        panel = {"tag": "collapsible_panel", "element_id": "answer_artifacts", "elements": []}
-        upsert_job_record(self.state, job_key("main-t1", 9), job_id=9, message_id="main-t1", chat_id=CHAT)
-        with mock.patch.object(butler_relay, "answer_files", return_value=panel), \
-                mock.patch.object(butler_relay, "relay", return_value=relay_send.PENDING) as relayed:
-            self.deliver(self.job(progress=SimpleNamespace()), artifacts=artifacts)
-        artifacts.refresh_answer_cards.assert_called_once()  # As before: the upload may have ended meanwhile.
-        relayed.call_args.kwargs["refresh"]()  # What the window calls once it sent the relay.
-        self.assertEqual(artifacts.refresh_answer_cards.call_count, 2)
-        with mock.patch.object(butler_relay.answer_cards, "ledger_of", return_value={"status": "done"}), \
-                mock.patch.object(butler_relay, "answer_files", return_value=panel):
-            self.assertEqual(relayed.call_args.kwargs["files_now"](), (panel, "done"))  # What the window draws with.
-        self.assertEqual(artifacts.refresh_answer_cards.call_args.args[1]["key"], job_key("main-t1", 9))
-
-    def test_a_done_turn_without_files_has_nothing_to_refresh(self):
-        artifacts = mock.Mock()
-        with mock.patch.object(butler_relay, "relay", return_value="sent") as relayed:
-            self.deliver(self.job(progress=SimpleNamespace()), artifacts=artifacts)
-        self.assertIsNone(relayed.call_args.kwargs["refresh"])
-        self.assertIsNone(relayed.call_args.kwargs["files_now"])
-        artifacts.refresh_answer_cards.assert_not_called()
-
     def test_a_done_turn_brings_its_longer_progress_notes_after_the_answer(self):
         """The owner, 2026-11-21 (T620): 13:51's "基线组已经补跑起来了……" stayed in 执行过程; the relay had the last words only."""
         from covey.core.trace import STAGE_HEADING, task_trace
@@ -704,9 +457,7 @@ class DeliverTest(Case):
         send = self.deliver(self.job(progress=SimpleNamespace(), tool_trace=trace))
         body = json.dumps(send.call_args.kwargs["card"]["body"], ensure_ascii=False)
         self.assertIn("基线组已经补跑起来了", body)
-        self.assertIn("这一轮中途的汇报", body)  # In a closed fold under the answer, not open on the card.
-        self.assertNotIn(STAGE_HEADING, body)
-        self.assertIn('"expanded": false', body)
+        self.assertIn(STAGE_HEADING, body)
         self.assertNotIn("我先看下文件", body)
         self.assertLess(body.index("两种做法都行"), body.index("基线组已经补跑起来了"))  # The answer first.
         self.assertIn("两种做法都行，先用第一种", str(send.call_args.kwargs["card"]["body"]["elements"][1]))
@@ -728,24 +479,33 @@ class DeliverTest(Case):
         send = self.deliver(self.job(progress=SimpleNamespace(), checkpoint_path=str(point)))
         self.assertNotIn("改动", str(send.call_args.kwargs["card"]["body"]["elements"]))
 
-    def test_a_done_turn_offers_its_switch_opening_at_the_top_level(self):
-        """T669 E1 (skipped by T658): 换配置 on a 做完了 relay, a small bordered button in a row of its own under the
-        输入/输出 lines; its value is the task card's with ``relay``, so its card opens at the top level
-        (app/launch/harness_switch.py). A turn with no Harness has none (test_a_done_turn_sends_its_conclusion). 独立复核, which it
-        stood beside, was taken out (T937): a turn that changed code gets the same row."""
+    def test_a_done_turn_offers_its_switch_beside_its_review_opening_at_the_top_level(self):
+        """T669 E1 (skipped by T658): 换配置 on a 做完了 relay, a small bordered button in the row of 独立复核 (one row of small
+        buttons, not two), else in a row of its own; its value is the task card's with ``relay``, so its card opens at the top
+        level (app/harness_switch.py). A turn with no Harness has none (test_a_done_turn_sends_its_conclusion)."""
+        from covey.app import review
+        from covey.cards.answer_card import review_element
         job = self.job(progress=SimpleNamespace(), harness_id="codex", binding_revision=3)
         elements = self.deliver(job).call_args.kwargs["card"]["body"]["elements"]
         self.assertEqual(["answer_facts", "relay_switch_row", "relay_hint"], [e.get("element_id") for e in elements[-3:]])
         value = {"kind": "bridge_switch_open", "topic_id": TOPIC, "job_id": 9, "harness_id": "codex", "binding_revision": 3,
                  "relay": True}
         self.assertEqual(switches_of(elements[-2]), [("换配置", value)])
-        self.assertNotIn("bridge_review_open", json.dumps(elements))
+        relay_send.relay_path(self.state, job_key("main-t1", 9)).unlink()
+        with mock.patch.object(review, "buttons", return_value=[review_element(TOPIC, 9)]):
+            elements = self.deliver(job).call_args.kwargs["card"]["body"]["elements"]
+        self.assertEqual(["answer_facts", "answer_review", "relay_hint"], [e.get("element_id") for e in elements[-3:]])
+        self.assertEqual([label for label, _ in switches_of(elements[-2])], ["独立复核", "换配置"])
+        self.assertEqual(switches_of(elements[-2])[1], ("换配置", value))
 
     def test_the_butlers_own_turn_and_a_turn_with_no_harness_offer_no_switch(self):
-        self.assertEqual(butler_relay.switch_row(self.job(topic=BUTLER, harness_id="claude")), [])
-        self.assertEqual(butler_relay.switch_row(self.job()), [])
-        mine = butler_relay.switch_row(self.job(harness_id="codex"))
-        self.assertEqual([row.get("element_id") for row in mine], ["relay_switch_row"])
+        from covey.cards.answer_card import review_element
+        rows = [review_element(TOPIC, 9)]
+        self.assertEqual(butler_relay.with_switch(rows, self.job(topic=BUTLER, harness_id="claude")), rows)
+        self.assertEqual(butler_relay.with_switch((), self.job()), [])
+        mine = butler_relay.with_switch(rows, self.job(harness_id="codex"))
+        self.assertEqual(len(mine), 1)
+        self.assertEqual(len(rows[0]["columns"]), 1)  # The rows given are not changed.
 
     def test_a_stopped_turn_with_a_retry_planned_sends_nothing(self):
         send = self.deliver(self.job(progress=SimpleNamespace()), status="failed", retry=auto_retry.Planned(time.time() + 60, 1, auto_retry.RATE_LIMITED))
@@ -760,39 +520,6 @@ class DeliverTest(Case):
         self.assertIn("这一轮停了", str(card["body"]["elements"][1]))
         self.assertNotIn("用户停止了任务", json.dumps(card, ensure_ascii=False))
         self.assertNotIn("relay_actions", json.dumps(card))
-
-    def test_a_failed_turn_whose_saved_reply_went_out_relays_that_reply_not_an_empty_stop(self):
-        """A review that wrote its whole verdict (不放行) and then lost its connection to Claude was relayed as a red 停住了
-        saying only 这一轮停了 (core/failure.py has no failure to tell once its saved reply is in its topic): the top level
-        gets that reply, 有结果, with a line saying the run did not end cleanly, on a card of its own."""
-        send = self.deliver(self.job(progress=SimpleNamespace()), status="failed", saved="transport_error")
-        send.assert_called_once()
-        card = send.call_args.kwargs["card"]
-        body = json.dumps(card, ensure_ascii=False)
-        self.assertIn("<text_tag color='green'>有结果</text_tag>", row_line(card["body"]["elements"][0]))
-        self.assertNotIn("停住了", body)
-        self.assertNotIn(relay_stops.FALLBACK, body)
-        self.assertIn("两种做法都行，先用第一种", body)  # The saved reply, whole.
-        self.assertIn("answer_unfinished", body)
-        self.assertIn("没正常收尾", body)
-        self.assertIn("和模型工具的连接断了", body)
-
-    def test_a_turn_the_lead_stopped_is_grey_with_the_why_it_gave(self):
-        """Stopped by a project's lead on purpose (project_topic_stop, its why kept as ``cancel_why``): 已停止 in grey with
-        that why and the phase it stopped at, never 停住了 in red nor 这一轮停了, and nothing to click."""
-        upsert_job_record(self.state, job_key("main-t1", 9), job_id=9, message_id="main-t1", chat_id=CHAT, topic_id=TOPIC,
-                          status="cancelled", execution_status="cancelled", cancel_requested_by="lead",
-                          cancel_why="和群里的 T88 重了，交给那边一起修", status_message="负责人停下了这一轮", phase="定位根因中")
-        send = self.deliver(self.job(progress=SimpleNamespace(), cancel_requested_by="lead"), status="cancelled")
-        card = send.call_args.kwargs["card"]
-        body = json.dumps(card, ensure_ascii=False)
-        self.assertIn("<text_tag color='neutral'>已停止</text_tag>", row_line(card["body"]["elements"][0]))
-        self.assertNotIn("停住了", body)
-        self.assertNotIn("这一轮停了", body)
-        self.assertIn("负责人停下了它：和群里的 T88 重了，交给那边一起修", str(card["body"]["elements"][1]))
-        self.assertIn("停在：定位根因中", str(card["body"]["elements"][1]))
-        self.assertIn("已停止", card["config"]["summary"]["content"])
-        self.assertNotIn("relay_actions", body)
 
     def test_a_failed_turn_says_why_in_the_task_cards_words_with_its_buttons(self):
         """T650 (P0-4): the relay said the record's status line ("本轮执行未全部完成，原生会话不可续接", "任务异常（RuntimeError）")
@@ -818,7 +545,7 @@ class DeliverTest(Case):
 
 
     def test_an_answer_part_that_raises_is_left_out_and_the_relay_goes(self):
-        from covey.app.turns import answer_cards
+        from covey.app import answer_cards
         for name in ("inputs", "outputs"):
             relay_send.relay_path(self.state, job_key("main-t1", 9)).unlink(missing_ok=True)
             with mock.patch.object(answer_cards, name, side_effect=AttributeError("x")):
@@ -876,7 +603,7 @@ if __name__ == "__main__":
 
 class AwaitedCase(Case):
     """A project's member topic (COVEY_PROJECTS=1): its turn relays only when its lead handed it on while the owner was there
-    (relay_targets.awaited_target, docs/projects.md 用户在等的结果). T601, 2026-11-20: the lead told the owner "T601 出结果后，我把
+    (relay_targets.awaited_target, docs/projects.md 主人在等的结果). T601, 2026-11-20: the lead told the owner "T601 出结果后，我把
     精简版和报告路径发给你", T601 ended, the lead's wake-up turn reported a ``thread`` note its style (milestones) held back,
     and the owner had to ask "写完了么？"."""
 
@@ -935,588 +662,63 @@ class AwaitedTest(AwaitedCase):
             self.assertIsNone(relay_targets.awaited_target(self.state, self.job()))
 
 
-class AwaitedWithoutFeishuMessageTest(AwaitedCase):
-    """The owner spoke to the lead where Feishu has no message of his: on the web page (``web-…``), through a 找负责人 form
-    (``talk-…``), or into a wake-up as a supplement. A lead's turn has no task card, so the member's result had nothing to
-    quote and was dropped; it now comes back under the lead's answer to him, or the project's card before the lead
-    answered."""
-
-    def setUp(self):
-        super().setUp()
-        from covey.core import projects
-        projects.create(self.state, projects.new_record(chat_id=CHAT, name="仓库评估", goal="评估", project_id=self.PID,
-                                                        now=time.time()))
-        projects.update_card(self.state, self.PID, card_id="card-p1", message_id="om_project_card")
-
-    def lead_said(self, message_id, **fields):
-        """The lead's turn ``message_id`` that ran project_topic_start, with no task card of its own."""
-        upsert_job_record(self.state, job_key(message_id, 7), job_id=7, message_id=message_id, chat_id=CHAT,
-                          topic_id=self.lead_topic, status="done", user_text="把两个分支跑一遍对比", **fields)
-        self.opened("t1", plan={"start": True}, topic_id=TOPIC, job_key=job_key(message_id, 7))
-
-    def test_a_turn_from_the_web_page_relays_under_the_leads_answer(self):
-        self.lead_said("web-op1", answer_message_id="om_lead_answer")
-        target = relay_targets.awaited_target(self.state, self.job())
-        self.assertEqual(("om_lead_answer", job_key("web-op1", 7)), (target["reply_to"], target["main_key"]))
-        send = self.send()
-        self.assertEqual("sent", relay(self.state, self.job(), DONE, send=send, text=REPLY))
-        send.assert_called_once()
-
-    def test_before_the_lead_answered_it_relays_under_the_project_card(self):
-        self.lead_said("talk-form1")
-        self.assertEqual("om_project_card", relay_targets.awaited_target(self.state, self.job())["reply_to"])
-
-    def test_a_wake_up_the_owner_stepped_into_relays_too(self):
-        from covey.core import projects
-        self.lead_said(projects.wake_id(self.PID, 3), **{projects.OWNER_PRESENT: True})
-        self.assertEqual("om_project_card", relay_targets.awaited_target(self.state, self.job())["reply_to"])
-
-    def test_a_wake_up_he_was_not_in_still_relays_only_its_stop(self):
-        from covey.core import projects
-        self.lead_said(projects.wake_id(self.PID, 3), answer_message_id="om_lead_report")
-        self.assertIsNone(relay_targets.awaited_target(self.state, self.job()))
-        stopped = relay_targets.awaited_target(self.state, self.job(), outcome="stopped")
-        self.assertEqual("om_project_card", stopped["reply_to"])
-        # Even before the project card is sent, an abnormal stop on a wake-up member turn still surfaces to top level.
-        projects.update_card(self.state, self.PID, card_id="", message_id="")
-        self.assertIsNone(relay_targets.awaited_target(self.state, self.job()))
-        stopped_no_card = relay_targets.awaited_target(self.state, self.job(), outcome="stopped")
-        self.assertIsNotNone(stopped_no_card)
-        self.assertEqual((CHAT, ""), (stopped_no_card["chat_id"], stopped_no_card["reply_to"]))
-
-    def test_paused_project_wake_up_relays_only_for_guard_reasons(self):
-        from covey.core import projects
-        self.lead_said(projects.wake_id(self.PID, 4))
-        for reason in projects.GUARD_REASONS:
-            with self.subTest(guard_reason=reason):
-                projects.update(self.state, self.PID, lambda r: r.update(state=projects.PAUSED, state_reason=reason))
-                target = relay_targets.awaited_target(self.state, self.job())
-                self.assertIsNotNone(target)
-                self.assertEqual("om_project_card", target["reply_to"])
-        for reason in (projects.OWNER_STOP, projects.IDLE, "unknown", ""):
-            with self.subTest(excluded_reason=reason):
-                projects.update(self.state, self.PID, lambda r: r.update(state=projects.PAUSED, state_reason=reason))
-                self.assertIsNone(relay_targets.awaited_target(self.state, self.job()))
-
-
-OWNER_WORDS = "刚发的这个仓库能不能帮上产线？仓库评估的负责人来看吧"
-HANDED_WORDS = "管家整理的说明：评估仓库对产线的用处"
-
-
-class HandedLeadCase(AwaitedCase):
-    """T812, 2026-11-26: the owner asked the butler at the top level, its project_send handed his words to the lead (a turn
-    of message id "main-<token>", no card of its own and no Feishu message), whose project_topic_start opened T806; T806
-    ended and nothing came back to the top level, as the one hop up from it (the lead's turn) named nothing to quote."""
-
-    def setUp(self):
-        super().setUp()
-        # The butler's turn that took the owner's message, its card at the top level.
-        upsert_job_record(self.state, job_key(OWNER, 5), card_message_id="om_butler_card", user_text=OWNER_WORDS)
-
-    def handed_lead_turn(self, token="ps1", job_id=7, butler_key=None, chat=CHAT):
-        """The lead's turn ``token`` project_send started (app/butler/butler_projects.py): its record and the request's; its key."""
-        mid = "main-" + token
-        upsert_job_record(self.state, job_key(mid, job_id), job_id=job_id, message_id=mid, chat_id=chat,
-                          topic_id=self.lead_topic, card_message_id="", reply_to_message_id="", status="done",
-                          user_text=HANDED_WORDS)
-        self.opened(token, job_key=job_key(OWNER, 5) if butler_key is None else butler_key, lead_topic_id=self.lead_topic,
-                    project_id=self.PID, answer={"ok": True, "data": {"project_id": self.PID, "steered": False}})
-        return job_key(mid, job_id)
-
-    def member_turn(self, lead_key, token="t1"):
-        """The member's turn ``token`` the lead's turn ``lead_key`` opened (project_topic_start)."""
-        self.opened(token, plan={"start": True}, topic_id=TOPIC, job_key=lead_key)
-
-
-class HandedLeadTest(HandedLeadCase):
-    def test_a_turn_handed_on_in_a_lead_turn_the_butler_handed_on_relays_quoting_the_butlers_card(self):
-        lead = self.handed_lead_turn()
-        self.member_turn(lead)
-        target = relay_targets.awaited_target(self.state, self.job())
-        self.assertEqual(("om_butler_card", "T410", "start", "t1", TOPIC, lead),
-                         tuple(target[k] for k in ("reply_to", "label", "kind", "token", "topic_id", "main_key")))
-        # The lead's turn answers no message of the owner's itself: the topics it opens hang under none.
-        self.assertEqual("", relay_targets.butler_job_owner_message(self.state, lead))
-        send = self.send()
-        self.assertEqual("sent", relay(self.state, self.job(), DONE, send=send, text=REPLY))
-        card = json.dumps(send.call_args.args[4], ensure_ascii=False)
-        self.assertIn(OWNER_WORDS[:12], card)  # "你问" is what he said to the butler,
-        self.assertNotIn("管家整理的说明", card)  # not what the butler handed the lead.
-        # Its stop relays too; a second turn of it once.
-        self.member_turn(lead, "t2")
-        self.assertEqual("sent", relay(self.state, self.job("main-t2", 10), STOPPED, send=send, reason="任务失败"))
-        self.assertEqual("sent", relay(self.state, self.job("main-t2", 10), STOPPED, send=send, reason="任务失败"))
-        self.assertEqual(2, send.call_count)
-
-    def test_without_the_butlers_card_it_quotes_the_owners_message(self):
-        upsert_job_record(self.state, job_key(OWNER, 5), card_message_id="")
-        self.member_turn(self.handed_lead_turn())
-        self.assertEqual(OWNER, relay_targets.awaited_target(self.state, self.job())["reply_to"])
-
-    def test_an_automatic_retry_of_the_leads_turn_follows_the_turn_it_continues(self):
-        lead = self.handed_lead_turn()
-        upsert_job_record(self.state, lead, auto_retry_state="queued")
-        # Its message id as app/turns/auto_retry.py gives it (task_controls retry_topic), no card (a lead's never has one).
-        upsert_job_record(self.state, job_key("auto-retry-7-1", 12), job_id=12, message_id="auto-retry-7-1", chat_id=CHAT,
-                          topic_id=self.lead_topic, status="done", retry_of=lead)
-        self.member_turn(job_key("auto-retry-7-1", 12))
-        self.assertEqual("om_butler_card", relay_targets.awaited_target(self.state, self.job())["reply_to"])
-
-    def test_the_ask_block_is_of_the_turn_the_owner_spoke_in(self):
-        lead = self.handed_lead_turn()
-        self.member_turn(lead)
-        target = relay_targets.awaited_target(self.state, self.job())
-        with mock.patch.object(relay_targets.answer_cards, "asked", return_value={"tag": "ask"}) as asked:
-            self.assertEqual({"tag": "ask"}, relay_targets.ask_for(self.state, self.job(), target, at="om_card"))
-        record = asked.call_args.args[1]
-        self.assertEqual((5, OWNER_WORDS), (record["job_id"], record["user_text"]))
-        self.assertEqual((TOPIC, "om_card"), (asked.call_args.kwargs["topic_id"], asked.call_args.kwargs["at"][0]))
-        # A lead's turn the owner started himself (a reply to the project's card, its message id his): its own words.
-        upsert_job_record(self.state, job_key("om_to_card", 8), job_id=8, message_id="om_to_card", chat_id=CHAT,
-                          topic_id=self.lead_topic, status="done", user_text="直接对负责人说的")
-        with mock.patch.object(relay_targets.answer_cards, "asked", return_value={"tag": "ask"}) as asked:
-            relay_targets.ask_for(self.state, self.job(), {**target, "main_key": job_key("om_to_card", 8)})
-        self.assertEqual(8, asked.call_args.args[1]["job_id"])
-        # An ordinary topic the butler opened: its own turn's words, as before.
-        with mock.patch.object(relay_targets.answer_cards, "asked", return_value={"tag": "ask"}) as asked:
-            relay_targets.ask_for(self.state, self.job(), {**target, "main_key": job_key(OWNER, 5)})
-        self.assertEqual(5, asked.call_args.args[1]["job_id"])
-
-    def test_a_wake_up_turn_still_hands_on_nothing_to_relay(self):
-        wake = f"lead-{self.PID}-3"
-        upsert_job_record(self.state, job_key(wake, 7), job_id=7, message_id=wake, chat_id=CHAT, topic_id=self.lead_topic,
-                          card_message_id="", status="done")
-        self.member_turn(job_key(wake, 7))
-        self.assertIsNone(relay_targets.awaited_target(self.state, self.job()))
-        self.assertEqual("", relay_targets.relay_quote(self.state, job_key(wake, 7)))
-        send = self.send()
-        self.assertIsNone(relay(self.state, self.job(), DONE, send=send, text=REPLY))
-        send.assert_not_called()
-
-    def test_a_requeued_project_send_lead_turn_relays_its_member_turn(self):
-        from covey.core import butler_opened
-
-        self.opened("ps_req", job_key=job_key(OWNER, 5), lead_topic_id=self.lead_topic, project_id=self.PID,
-                    answer={"ok": True, "data": {"project_id": self.PID, "steered": True}})
-        requeue_mid = "requeue-leadreq01"
-        lead_key = job_key(requeue_mid, 14)
-        upsert_job_record(self.state, lead_key, job_id=14, message_id=requeue_mid, chat_id=CHAT,
-                          topic_id=self.lead_topic, card_message_id="", reply_to_message_id="", status="done",
-                          user_text=HANDED_WORDS)
-        self.assertTrue(butler_opened.record_requeued(self.state, "main-ps_req", 14, requeue_mid))
-        self.member_turn(lead_key, "t_req")
-        target = relay_targets.awaited_target(self.state, self.job("main-t_req", 15))
-        self.assertEqual("om_butler_card", target["reply_to"])
-        self.assertEqual(OWNER_WORDS, relay_targets._asker(self.state, lead_key)["user_text"])
-        orphan_key = job_key("requeue-orphan01", 16)
-        upsert_job_record(self.state, orphan_key, job_id=16, message_id="requeue-orphan01", chat_id=CHAT,
-                          topic_id=self.lead_topic, card_message_id="", reply_to_message_id="", status="done")
-        self.member_turn(orphan_key, "t_orphan")
-        self.assertIsNone(relay_targets.awaited_target(self.state, self.job("main-t_orphan", 17)))
-
-    def test_a_loop_of_records_ends_with_nothing_to_quote(self):
-        first = self.handed_lead_turn("ps1", 7, butler_key=job_key("main-ps2", 8))
-        self.handed_lead_turn("ps2", 8, butler_key=first)
-        self.member_turn(first)
-        self.assertEqual("", relay_targets.relay_quote(self.state, first))
-        self.assertIsNone(relay_targets.awaited_target(self.state, self.job()))
-        self.assertEqual(8, relay_targets._asker(self.state, first)["job_id"])  # The loop ends at the last one read.
-
-    def test_a_chain_longer_than_its_hops_is_not_followed_to_its_end(self):
-        hops = relay_targets.HAND_HOPS
-        above = job_key(OWNER, 5)
-        for n in range(hops - 1, 0, -1):  # Jobs 1 .. HAND_HOPS - 1, each handed on by the one above it.
-            above = self.handed_lead_turn(f"h{n}", 100 + n, butler_key=above)
-        self.assertEqual("om_butler_card", relay_targets.relay_quote(self.state, above))  # HAND_HOPS jobs: within.
-        longer = self.handed_lead_turn("h0", 100, butler_key=above)
-        self.assertEqual("", relay_targets.relay_quote(self.state, longer))  # One more: not followed.
-
-    def test_a_record_of_another_chat_up_the_chain_is_not_quoted(self):
-        upsert_job_record(self.state, job_key(OWNER, 5), chat_id="oc_elsewhere")
-        lead = self.handed_lead_turn()
-        self.member_turn(lead)
-        self.assertEqual("", relay_targets.relay_quote(self.state, lead))
-        self.assertIsNone(relay_targets.awaited_target(self.state, self.job()))
-
-    def test_a_topic_moved_out_of_the_project_relays_through_the_same_chain(self):
-        # Its turns relay as an ordinary topic's (relay_target), quoting what the turn the owner spoke in has.
-        self.topic(TOPIC, topic_id=TOPIC, topic_number=410, chat_id=CHAT)
-        self.member_turn(self.handed_lead_turn())
-        target = relay_target(self.state, self.job())
-        self.assertEqual(("om_butler_card", "start"), (target["reply_to"], target["kind"]))
-        self.assertIsNone(relay_targets.awaited_target(self.state, self.job()))  # No member any more.
-
-    def test_the_leads_receipt_says_it_was_sent_so_a_wake_up_that_retells_it_stays_quiet(self):
-        from covey.app.project import project_lead, project_loop
-        from covey.core import projects
-
-        projects.create(self.state, projects.new_record(chat_id=CHAT, name="仓库评估", goal="评估", project_id=self.PID,
-                                                        now=time.time()))
-        projects.add_member(self.state, self.PID, TOPIC)
-        self.member_turn(self.handed_lead_turn())
-        upsert_job_record(self.state, job_key("main-t1", 9), job_id=9, message_id="main-t1", chat_id=CHAT, topic_id=TOPIC,
-                          status="done", final_text="评估完了：有帮助")
-        self.assertEqual("sent", relay(self.state, self.job(), DONE, send=self.send(), text=REPLY))
-        logs = []
-        project_loop.after_runner(logs.append, self.state, self.job())
-        [item] = project_loop.unread(self.state, self.PID)
-        self.assertEqual(("thread_end", True), (item["kind"], item.get("relayed")))
-        self.assertIn(project_lead.RELAYED_NOTE, project_lead.receipt_line(item))
-        wake = f"lead-{self.PID}-1"
-        project_lead.take_receipts(self.state, self.PID, wake)
-        note = {"id": "n1", "at": time.time(), "text": "T410 出结果了", "report": True, "kind": "thread", "job": wake}
-        projects.update(self.state, self.PID, lambda record: record.update(style={"report": "each_thread"}, notes=[note]))
-        self.assertTrue(project_loop.told_already(self.state, self.PID, wake))
-        self.assertFalse(project_loop.reported(self.state, self.lead_topic, wake))
-
-    def test_retry_hops_aligned_with_chain_retries(self):
-        from covey.core import failure
-
-        self.assertEqual(relay_targets.RETRY_HOPS, failure.CHAIN_RETRIES + 2)
-        self.opened("r_deep", plan={"start": True}, topic_id=TOPIC, job_key=job_key(OWNER, 5))
-        prev_key = job_key("main-r_deep", 1)
-        upsert_job_record(self.state, prev_key, job_id=1, message_id="main-r_deep", chat_id=CHAT, topic_id=TOPIC,
-                          status="failed", auto_retry_state="queued")
-        for step in range(2, failure.CHAIN_RETRIES + 2):
-            mid = f"auto-retry-1-{step}"
-            cur_key = job_key(mid, step)
-            upsert_job_record(self.state, cur_key, job_id=step, message_id=mid, chat_id=CHAT, topic_id=TOPIC,
-                              status="failed" if step < failure.CHAIN_RETRIES + 1 else "done",
-                              auto_retry_state="queued" if step < failure.CHAIN_RETRIES + 1 else "",
-                              retry_of=prev_key)
-            prev_key = cur_key
-        final_mid = f"auto-retry-1-{failure.CHAIN_RETRIES + 1}"
-        self.assertEqual("main-r_deep", relay_targets.origin_message(self.state, self.job(final_mid, failure.CHAIN_RETRIES + 1)))
-
-    def test_relay_quote_top_message_and_answer_continuation_fallbacks(self):
-        from covey.core import projects, turn_source
-
-        # top_message fallback (real Feishu id only).
-        top_key = job_key("talk-top1", 20)
-        upsert_job_record(self.state, top_key, job_id=20, message_id="talk-top1", chat_id=CHAT, topic_id=self.lead_topic,
-                          status="done", top_message="om_top_anchor")
-        self.assertEqual("om_top_anchor", relay_targets.relay_quote(self.state, top_key))
-        bad_top = job_key("talk-top2", 21)
-        upsert_job_record(self.state, bad_top, job_id=21, message_id="talk-top2", chat_id=CHAT, topic_id=self.lead_topic,
-                          status="done", top_message="web-not-feishu")
-        self.assertEqual("", relay_targets.relay_quote(self.state, bad_top))
-
-        # Owner answer continuation walks back through _handed_up to asking turn's card.
-        write_json(self.state / "questions" / "qwalk.json", {
-            "token": "qwalk", "job_key": job_key(OWNER, 5), "status": "answered",
-            "question_message_id": "om_qwalk_card",
-        })
-        ans_key = job_key("answer-qwalk", 22)
-        upsert_job_record(self.state, ans_key, job_id=22, message_id="answer-qwalk", chat_id=CHAT, topic_id=self.lead_topic,
-                          status="done", turn_source=turn_source.stamp(turn_source.ANSWER, origin={"question": "qwalk"}))
-        self.assertEqual("om_butler_card", relay_targets.relay_quote(self.state, ans_key))
-
-        # Stops before a quiet wake-up and falls back to the question card (mirror first, then question_message_id).
-        wake_mid = projects.wake_id(self.PID, 9)
-        wake_key = job_key(wake_mid, 23)
-        upsert_job_record(self.state, wake_key, job_id=23, message_id=wake_mid, chat_id=CHAT, topic_id=self.lead_topic,
-                          status="waiting_user", turn_source=turn_source.stamp(turn_source.WAKE))
-        write_json(self.state / "questions" / "qwake.json", {
-            "token": "qwake", "job_key": wake_key, "status": "answered",
-            "question_message_id": "om_qwake_card", "mirror_message_id": "om_qwake_mirror",
-        })
-        wake_ans = job_key("answer-qwake", 24)
-        upsert_job_record(self.state, wake_ans, job_id=24, message_id="answer-qwake", chat_id=CHAT, topic_id=self.lead_topic,
-                          status="done", turn_source=turn_source.stamp(turn_source.ANSWER, origin={"question": "qwake"}))
-        self.assertEqual("om_qwake_mirror", relay_targets.relay_quote(self.state, wake_ans))
-        self.assertEqual(24, relay_targets._asker(self.state, wake_ans)["job_id"])
-
-        # Path traversal tokens are rejected and cyclic answer chains terminate cleanly.
-        (self.state / "escape.json").write_text('{"job_key": "om_escape", "question_message_id": "om_evil"}', encoding="utf-8")
-        for bad_mid in ("answer-../escape", "answer-.hidden", "answer-sub/q", "answer-sub\\q"):
-            self.assertEqual({}, relay_targets._question_by_answer_id(self.state, bad_mid))
-
-        cyc1, cyc2 = job_key("answer-qcyc1", 25), job_key("answer-qcyc2", 26)
-        write_json(self.state / "questions" / "qcyc1.json", {"token": "qcyc1", "job_key": cyc2, "status": "answered"})
-        write_json(self.state / "questions" / "qcyc2.json", {"token": "qcyc2", "job_key": cyc1, "status": "answered"})
-        upsert_job_record(self.state, cyc1, job_id=25, message_id="answer-qcyc1", chat_id=CHAT, topic_id=self.lead_topic,
-                          status="done", turn_source=turn_source.stamp(turn_source.ANSWER, origin={"question": "qcyc1"}))
-        upsert_job_record(self.state, cyc2, job_id=26, message_id="answer-qcyc2", chat_id=CHAT, topic_id=self.lead_topic,
-                          status="done", turn_source=turn_source.stamp(turn_source.ANSWER, origin={"question": "qcyc2"}))
-        self.assertEqual("", relay_targets.relay_quote(self.state, cyc1))
-
-    def test_member_answer_continuation_relays_owner_answer_with_lead_quote_but_blocks_lead_proxy_answer(self):
-        from covey.core import triage, turn_source
-
-        lead = self.handed_lead_turn()
-        self.member_turn(lead, "t_ask")
-        asking_key = job_key("main-t_ask", 9)
-        upsert_job_record(self.state, asking_key, job_id=9, message_id="main-t_ask", chat_id=CHAT, topic_id=TOPIC,
-                          status="waiting_user")
-
-        # Owner self-answered continuation walks back via _answer_opened and preserves lead's quote anchor.
-        write_json(self.state / "questions" / "qmem_owner.json", {
-            "token": "qmem_owner", "job_key": asking_key, "status": "answered", "answer_event": "ev-owner",
-        })
-        owner_ans = job_key("answer-qmem_owner", 30)
-        upsert_job_record(self.state, owner_ans, job_id=30, message_id="answer-qmem_owner", chat_id=CHAT, topic_id=TOPIC,
-                          status="done", turn_source=turn_source.stamp(turn_source.ANSWER, origin={"question": "qmem_owner"}))
-        target = relay_targets.awaited_target(self.state, self.job("answer-qmem_owner", 30))
-        self.assertIsNotNone(target)
-        self.assertEqual(("om_butler_card", "follow", lead), (target["reply_to"], target["kind"], target["main_key"]))
-
-        # Stamped lead proxy answer (ANSWER_FOR) does NOT walk back and does NOT relay.
-        write_json(self.state / "questions" / "qmem_lead1.json", {
-            "token": "qmem_lead1", "job_key": asking_key, "status": "answered", "answer_event": "lead-tool-1",
-        })
-        lead_ans1 = job_key("answer-qmem_lead1", 31)
-        upsert_job_record(self.state, lead_ans1, job_id=31, message_id="answer-qmem_lead1", chat_id=CHAT, topic_id=TOPIC,
-                          status="done", turn_source=turn_source.stamp(turn_source.ANSWER_FOR, origin={"question": "qmem_lead1"}))
-        self.assertIsNone(relay_targets.awaited_target(self.state, self.job("answer-qmem_lead1", 31)))
-
-        # Legacy unstamped lead proxy answer (triage.ANSWERED or lead- answer_event) also does NOT walk back.
-        write_json(self.state / "questions" / "qmem_lead2.json", {
-            "token": "qmem_lead2", "job_key": asking_key, "status": "answered",
-            "triage": {"state": triage.ANSWERED, "by": "lead"},
-        })
-        lead_ans2 = job_key("answer-qmem_lead2", 32)
-        upsert_job_record(self.state, lead_ans2, job_id=32, message_id="answer-qmem_lead2", chat_id=CHAT, topic_id=TOPIC,
-                          status="done")
-        self.assertIsNone(relay_targets.awaited_target(self.state, self.job("answer-qmem_lead2", 32)))
-
-
-class HandedLeadDeliverTest(HandedLeadCase):
-    """TurnDelivery.deliver relays such a turn from its task runner."""
-
-    deliver = DeliverTest.deliver
-
-    def test_a_done_member_turn_sends_its_conclusion(self):
-        self.member_turn(self.handed_lead_turn())
-        send = self.deliver(self.job(progress=SimpleNamespace()))
-        send.assert_called_once()
-        self.assertIn("两种做法都行", json.dumps(send.call_args.kwargs["card"]["body"], ensure_ascii=False))
-        self.assertEqual("sent", read_object(relay_send.relay_path(self.state, job_key("main-t1", 9))).get("state"))
-
-
-ASKED_AGAIN = "上一轮说的两个数差这么多，原因能再讲讲吗？"
-
-
-class AskedOutsideCase(AwaitedCase):
-    """T812, 2026-11-26: the owner quoted the relay of a member topic's turn at the top level and asked again (引用直达);
-    the turn it started (#7397, its ``top_message`` his message) answered in the topic's thread, his message got DONE,
-    and the top level heard nothing: the member's row relays nothing of its own, and no lead handed that turn on."""
-
-    def quoted(self, message_id="om_quoted", job_id=12, **fields):
-        """The turn the owner's message ``message_id``, quoting a card of the topic at the top level, started."""
-        upsert_job_record(self.state, job_key(message_id, job_id), job_id=job_id, message_id=message_id, chat_id=CHAT,
-                          topic_id=TOPIC, status="done", top_message=message_id, user_text=ASKED_AGAIN,
-                          **fields)
-        return self.job(message_id, job_id, top_message=message_id, user_text=ASKED_AGAIN)
-
-    def steered(self, into, message_id="om_quoted2", job_id=15, status="read", **delivery):
-        """The owner's message ``message_id`` quoting a card at the top level, gone into the running task ``into`` as a
-        supplement (app/steer/steering.py steer_queued_job): its own turn cancelled, merged into it; its delivery ``status``."""
-        from covey.core.deliveries import QUEUED_STEER, delivery_path, save_delivery
-
-        upsert_job_record(self.state, job_key(message_id, job_id), job_id=job_id, message_id=message_id, chat_id=CHAT,
-                          topic_id=TOPIC, status="cancelled", merged_into_job_id=into, top_message=message_id,
-                          user_text="顺便问下现在到哪一步了")
-        save_delivery(delivery_path(self.state, TOPIC, QUEUED_STEER + message_id),
-                      {"status": status, "topic_id": TOPIC, "chat_id": CHAT, "job_id": into,
-                       "requeue": {"text": "顺便问下现在到哪一步了", "top": message_id}, **delivery})
-        return job_key(message_id, job_id)
-
-
-class AskedOutsideTest(AskedOutsideCase):
-    def test_a_turn_he_asked_quoting_its_card_at_the_top_level_relays_its_conclusion_and_its_stop(self):
-        job = self.quoted()
-        self.assertEqual({"chat_id": CHAT, "reply_to": "om_quoted", "label": "T410", "token": "", "kind": "follow",
-                          "topic_id": TOPIC, "main_key": ""}, relay_targets.awaited_target(self.state, job))
-        send = self.send()
-        self.assertEqual("sent", relay(self.state, job, DONE, send=send, text=REPLY))
-        self.assertIn(ASKED_AGAIN[:10], json.dumps(send.call_args.args[4], ensure_ascii=False))  # "你问": his words.
-        again = self.quoted("om_quoted_again", 13)
-        self.assertEqual("sent", relay(self.state, again, STOPPED, send=send, reason="任务失败"))
-        self.assertEqual(2, send.call_count)
-        # Its question stays the question flow's.
-        self.assertIsNone(relay(self.state, self.quoted("om_quoted_3", 14), WAITING, send=send, question="选哪个？"))
-        self.assertEqual(2, send.call_count)
-
-    def test_one_he_started_in_the_topics_own_thread_is_answered_there(self):
-        upsert_job_record(self.state, job_key("om_in_thread", 13), job_id=13, message_id="om_in_thread", chat_id=CHAT,
-                          topic_id=TOPIC, status="done")
-        job = self.job("om_in_thread", 13)
-        self.assertIsNone(relay_targets.awaited_target(self.state, job))
-        send = self.send()
-        self.assertIsNone(relay(self.state, job, DONE, send=send, text=REPLY))
-        send.assert_not_called()
-
-    def test_with_projects_off_or_in_an_ordinary_topic_this_is_not_the_way(self):
-        from covey.core import projects
-
-        job = self.quoted()
-        with mock.patch.dict("os.environ", {projects.ENV: "0"}):
-            self.assertIsNone(relay_targets.awaited_target(self.state, job))
-        self.topic(TOPIC, topic_id=TOPIC, topic_number=410, chat_id=CHAT)  # No member: relay_target's, as before.
-        self.assertIsNone(relay_targets.awaited_target(self.state, job))
-
-    def test_an_automatic_retry_of_it_relays_for_the_turn_it_continues(self):
-        self.quoted(auto_retry_state="queued")
-        upsert_job_record(self.state, job_key("auto-retry-12-1", 16), job_id=16, message_id="auto-retry-12-1", chat_id=CHAT,
-                          topic_id=TOPIC, status="done", retry_of=job_key("om_quoted", 12))
-        target = relay_targets.awaited_target(self.state, self.job("auto-retry-12-1", 16))
-        self.assertEqual(("om_quoted", "follow"), (target["reply_to"], target["kind"]))
-        # A retry that is no automatic one, without a top_message of its own, is not followed back (one the owner clicks
-        # keeps the top_message, app/clicks/task_controls.py requeue).
-        upsert_job_record(self.state, job_key("om_quoted", 12), auto_retry_state="cancelled")
-        self.assertIsNone(relay_targets.awaited_target(self.state, self.job("auto-retry-12-1", 16)))
-
-    def test_a_quote_that_went_into_the_running_turn_as_a_supplement_relays_that_turn(self):
-        upsert_job_record(self.state, job_key("om_in_thread", 13), job_id=13, message_id="om_in_thread", chat_id=CHAT,
-                          topic_id=TOPIC, status="done")
-        running = self.job("om_in_thread", 13)
-        key = self.steered(13)
-        target = relay_targets.awaited_target(self.state, running)
-        self.assertEqual(("om_quoted2", "steer", key), (target["reply_to"], target["kind"], target["main_key"]))
-        with mock.patch.object(relay_targets.answer_cards, "asked", return_value={"tag": "ask"}) as asked:
-            relay_targets.ask_for(self.state, running, target)
-        self.assertEqual(15, asked.call_args.args[1]["job_id"])  # "你问": the supplement he sent.
-        send = self.send()
-        self.assertEqual("sent", relay(self.state, running, DONE, send=send, text=REPLY))
-        self.assertIn("顺便问下现在到哪一步了", json.dumps(send.call_args.args[4], ensure_ascii=False))
-
-    def test_a_supplement_the_task_did_not_take_or_one_in_the_thread_is_not(self):
-        upsert_job_record(self.state, job_key("om_in_thread", 13), job_id=13, message_id="om_in_thread", chat_id=CHAT,
-                          topic_id=TOPIC, status="done")
-        running = self.job("om_in_thread", 13)
-        # Sent and never read on a Harness that reports reads, ended unread, held, refused: it becomes (or stays) a
-        # turn of its own, with its own top_message, which relays itself.
-        for n, (status, extra) in enumerate((("sent", {"reads": True}), ("sent", {"target_ended": True}), ("held", {}),
-                                             ("refused", {}), ("uncertain", {}))):
-            self.steered(13, f"om_q{n}", 20 + n, status, **extra)
-        self.assertIsNone(relay_targets.awaited_target(self.state, running))
-        # Into another task, or a supplement from the thread (no top_message).
-        self.steered(99, "om_other", 30)
-        upsert_job_record(self.state, job_key("om_thread_steer", 31), job_id=31, message_id="om_thread_steer", chat_id=CHAT,
-                          topic_id=TOPIC, status="cancelled", merged_into_job_id=13)
-        self.assertIsNone(relay_targets.awaited_target(self.state, running))
-        # Sent on a Harness that reports no reads: taken.
-        self.steered(13, "om_codex", 32, "sent")
-        self.assertEqual("om_codex", relay_targets.awaited_target(self.state, running)["reply_to"])
-
-    def test_member_owner_answer_and_web_followup_relay_while_lead_answer_does_not(self):
-        from covey.core import triage, turn_source
-
-        # Stamped owner answer (card / web / butler carrying owner message) relays to top level.
-        owner_ans = turn_source.stamp(turn_source.ANSWER, origin={"question": "q1"})
-        upsert_job_record(self.state, job_key("answer-q1", 40), job_id=40, message_id="answer-q1", chat_id=CHAT,
-                          topic_id=TOPIC, status="done", turn_source=owner_ans, user_text="选方案 A")
-        target = relay_targets.awaited_target(self.state, self.job("answer-q1", 40))
-        self.assertEqual((CHAT, "", "follow"), (target["chat_id"], target["reply_to"], target["kind"]))
-
-        # Stamped lead answer_for (level=agent) does not relay.
-        lead_ans = turn_source.stamp(turn_source.ANSWER_FOR, origin={"question": "q2"})
-        upsert_job_record(self.state, job_key("answer-q2", 41), job_id=41, message_id="answer-q2", chat_id=CHAT,
-                          topic_id=TOPIC, status="done", turn_source=lead_ans)
-        self.assertIsNone(relay_targets.awaited_target(self.state, self.job("answer-q2", 41)))
-
-        # Legacy unstamped answer: owner and butler main- answer relay; lead- / triage.ANSWERED do not.
-        write_json(self.state / "questions" / "qleg.json", {"token": "qleg", "status": "answered", "answer_event": "main-r1"})
-        upsert_job_record(self.state, job_key("answer-qleg", 42), job_id=42, message_id="answer-qleg", chat_id=CHAT,
-                          topic_id=TOPIC, status="done")
-        self.assertIsNotNone(relay_targets.awaited_target(self.state, self.job("answer-qleg", 42)))
-        write_json(self.state / "questions" / "qlead.json",
-                   {"token": "qlead", "status": "answered", "triage": {"state": triage.ANSWERED, "by": "lead"}})
-        upsert_job_record(self.state, job_key("answer-qlead", 43), job_id=43, message_id="answer-qlead", chat_id=CHAT,
-                          topic_id=TOPIC, status="done")
-        self.assertIsNone(relay_targets.awaited_target(self.state, self.job("answer-qlead", 43)))
-
-        # Web follow-up directly on a member topic relays, and an auto-retry restores the original record for ask_for.
-        upsert_job_record(self.state, job_key("web-op77", 44), job_id=44, message_id="web-op77", chat_id=CHAT,
-                          topic_id=TOPIC, status="done", user_text="网页追问一下进度", auto_retry_state="queued")
-        self.assertIsNotNone(relay_targets.awaited_target(self.state, self.job("web-op77", 44)))
-        upsert_job_record(self.state, job_key("auto-retry-44-1", 45), job_id=45, message_id="auto-retry-44-1",
-                          chat_id=CHAT, topic_id=TOPIC, status="done", retry_of=job_key("web-op77", 44))
-        retry_job = self.job("auto-retry-44-1", 45)
-        retry_target = relay_targets.awaited_target(self.state, retry_job)
-        self.assertIsNotNone(retry_target)
-        with mock.patch.object(relay_targets.answer_cards, "asked", return_value={"tag": "ask"}) as asked:
-            relay_targets.ask_for(self.state, retry_job, retry_target)
-        self.assertEqual(44, asked.call_args.args[1]["job_id"])
-
-    def test_member_web_supplement_and_revisit_stop(self):
-        from covey.core.deliveries import QUEUED_STEER, delivery_path, save_delivery
-
-        # Web supplement merged into a running member turn sets reply_to="" (never "None").
-        upsert_job_record(self.state, job_key("om_in_thread", 50), job_id=50, message_id="om_in_thread", chat_id=CHAT,
-                          topic_id=TOPIC, status="done")
-        upsert_job_record(self.state, job_key("web-steer1", 51), job_id=51, message_id="web-steer1", chat_id=CHAT,
-                          topic_id=TOPIC, status="cancelled", merged_into_job_id=50, user_text="网页补充要求")
-        save_delivery(delivery_path(self.state, TOPIC, QUEUED_STEER + "web-steer1"),
-                      {"status": "read", "topic_id": TOPIC, "chat_id": CHAT, "job_id": 50})
-        target = relay_targets.awaited_target(self.state, self.job("om_in_thread", 50))
-        self.assertEqual(("", "steer", job_key("web-steer1", 51)), (target["reply_to"], target["kind"], target["main_key"]))
-
-        # Revisit on a member topic relays only on abnormal stop, never on normal completion (legacy unstamped & BRIDGE_WAKE).
-        revisit_mid = "revisit-abababababab-1700000000-0"
-        upsert_job_record(self.state, job_key(revisit_mid, 52), job_id=52, message_id=revisit_mid, chat_id=CHAT,
-                          topic_id=TOPIC, status="failed")
-        self.assertIsNone(relay_targets.awaited_target(self.state, self.job(revisit_mid, 52)))
-        stopped = relay_targets.awaited_target(self.state, self.job(revisit_mid, 52), outcome="stopped")
-        self.assertEqual((CHAT, "", "follow"), (stopped["chat_id"], stopped["reply_to"], stopped["kind"]))
-
-        from covey.core import turn_source
-
-        bg_mid = "bg-3f9a2c-1"
-        bg_source = turn_source.make(turn_source.BRIDGE_WAKE, asserted_by=turn_source.PARTY_BRIDGE,
-                                     origin={"chat": CHAT, "topic": TOPIC})
-        upsert_job_record(self.state, job_key(bg_mid, 53), job_id=53, message_id=bg_mid, chat_id=CHAT,
-                          topic_id=TOPIC, status="failed", turn_source=bg_source)
-        self.assertIsNone(relay_targets.awaited_target(self.state, self.job(bg_mid, 53)))
-        stopped_bg = relay_targets.awaited_target(self.state, self.job(bg_mid, 53), outcome="stopped")
-        self.assertEqual((CHAT, "", "follow"), (stopped_bg["chat_id"], stopped_bg["reply_to"], stopped_bg["kind"]))
-
-    def test_a_turn_the_lead_handed_on_still_relays_as_it_did(self):
-        self.lead_turn("main-lead1")
-        target = relay_targets.awaited_target(self.state, self.job(top_message="om_quoted"))
-        self.assertEqual(("start", "om_lead_card"), (target["kind"], target["reply_to"]))
-
-    def test_the_leads_receipt_says_it_was_sent_so_a_wake_up_that_retells_it_stays_quiet(self):
-        from covey.app.project import project_lead, project_loop
-        from covey.core import projects
-
-        projects.create(self.state, projects.new_record(chat_id=CHAT, name="仓库评估", goal="评估", project_id=self.PID,
-                                                        now=time.time()))
-        projects.add_member(self.state, self.PID, TOPIC)
-        job = self.quoted(final_text="两个数差在统计口径上")
-        self.assertEqual("sent", relay(self.state, job, DONE, send=self.send(), text=REPLY))
-        project_loop.after_runner([].append, self.state, job)
-        [item] = project_loop.unread(self.state, self.PID)
-        self.assertEqual(("thread_end", True), (item["kind"], item.get("relayed")))
-        self.assertIn(project_lead.RELAYED_NOTE, project_lead.receipt_line(item))
-        wake = f"lead-{self.PID}-1"
-        project_lead.take_receipts(self.state, self.PID, wake)
-        note = {"id": "n1", "at": time.time(), "text": "T410 答了", "report": True, "kind": "thread", "job": wake}
-        projects.update(self.state, self.PID, lambda record: record.update(style={"report": "each_thread"}, notes=[note]))
-        self.assertTrue(project_loop.told_already(self.state, self.PID, wake))
-        self.assertFalse(project_loop.reported(self.state, self.lead_topic, wake))
-
-
-class AskedOutsideDeliverTest(AskedOutsideCase):
-    """TurnDelivery.deliver relays such a turn from its task runner."""
-
-    deliver = DeliverTest.deliver
-
-    def test_a_done_turn_he_asked_at_the_top_level_sends_its_conclusion(self):
-        job = self.quoted()
-        job.progress = SimpleNamespace()
-        send = self.deliver(job)
-        send.assert_called_once()
-        self.assertIn("两种做法都行", json.dumps(send.call_args.kwargs["card"]["body"], ensure_ascii=False))
-
-    def test_one_in_the_thread_sends_nothing(self):
-        self.deliver(self.job("om_in_thread", 13, progress=SimpleNamespace())).assert_not_called()
-
-
 class AwaitedDeliverTest(AwaitedCase):
     """TurnDelivery.deliver relays a member's awaited turn as it does a butler topic's."""
 
     deliver = DeliverTest.deliver
+
+    def web_lead_turn(self, answer="", *, card="om_project"):
+        self.lead_turn("web-lead1")
+        upsert_job_record(self.state, job_key("web-lead1", 7), card_message_id="", answer_message_id=answer)
+        from covey.core import projects
+        write_json(projects.record_path(self.state, self.PID),
+                   {"id": self.PID, "chat_id": CHAT, "card": {"message_id": card}})
+
+    def test_a_web_dispatched_result_without_a_feishu_reference_is_sent_once(self):
+        self.web_lead_turn(card="")
+        job = self.job(progress=SimpleNamespace())
+        send = self.deliver(job)
+        send.assert_called_once()
+        self.assertEqual(send.call_args.args[1], CHAT)
+        self.assertEqual(send.call_args.kwargs["reply_to_message_id"], "")
+        saved = read_object(butler_relay.relay_path(self.state, job_key("main-t1", 9)))
+        self.assertEqual((saved["state"], saved["reply_to"], saved["message_id"]), ("sent", "", "om_relay"))
+        self.deliver(job).assert_not_called()
+
+    def test_a_web_dispatched_result_without_a_reference_still_needs_authorization(self):
+        self.web_lead_turn(card="")
+        self.deliver(self.job(progress=SimpleNamespace()), authorized=False).assert_not_called()
+        self.assertFalse(butler_relay.relay_path(self.state, job_key("main-t1", 9)).exists())
+
+    def test_a_web_dispatched_result_without_a_reference_does_not_retry_an_uncertain_send(self):
+        self.web_lead_turn(card="")
+        send = self.send(result=False)
+        self.assertEqual("uncertain", relay(self.state, self.job(), DONE, send=send, text=REPLY))
+        self.assertEqual("uncertain", relay(self.state, self.job(), DONE, send=send, text=REPLY))
+        send.assert_called_once()
+
+    def test_a_web_dispatched_result_quotes_the_leads_answer_once(self):
+        self.web_lead_turn("om_lead_answer")
+        job = self.job(progress=SimpleNamespace())
+        send = self.deliver(job)
+        send.assert_called_once()
+        saved = read_object(butler_relay.relay_path(self.state, job_key("main-t1", 9)))
+        self.assertEqual(saved["reply_to"], "om_lead_answer")
+        self.assertEqual(send.call_args.kwargs["reply_to_message_id"], "")
+        self.assertIn("两种做法都行", json.dumps(send.call_args.kwargs["card"], ensure_ascii=False))
+        self.deliver(job).assert_not_called()
+
+    def test_a_web_dispatched_result_before_the_leads_answer_quotes_the_project_card(self):
+        self.web_lead_turn()
+        send = self.deliver(self.job(progress=SimpleNamespace()))
+        send.assert_called_once()
+        saved = read_object(butler_relay.relay_path(self.state, job_key("main-t1", 9)))
+        self.assertEqual(saved["reply_to"], "om_project")
+        self.assertEqual(send.call_args.kwargs["reply_to_message_id"], "")
+
+    def test_a_web_dispatched_answer_not_delivered_is_not_relayed(self):
+        self.web_lead_turn("om_lead_answer")
+        self.deliver(self.job(progress=SimpleNamespace()), sent=False).assert_not_called()
 
     def test_a_done_member_turn_the_owner_waits_for_sends_its_conclusion(self):
         self.lead_turn("main-lead1")
@@ -1530,7 +732,7 @@ class AwaitedDeliverTest(AwaitedCase):
 
 
 def area_of(card):
-    """The element under a stopped relay's reason (app/butler/relay_stops.py AREA_ID), None without one."""
+    """The element under a stopped relay's reason (app/relay_stops.py AREA_ID), None without one."""
     from covey.cards.elements import find_element
     return find_element(card, relay_stops.AREA_ID)
 
@@ -1572,7 +774,7 @@ def switches_of(element):
 
 
 class StopButtonsTest(Case):
-    """停住了 at the top level (app/butler/relay_stops.py, T650): why and what next in core/failure.py's words, never the status line;
+    """停住了 at the top level (app/relay_stops.py, T650): why and what next in core/failure.py's words, never the status line;
     the task card's 检查并继续 and 看原因 under them, each its own kind marked as the relay's; a click redraws the card in place
     from the records, so a second click, a topic that moved on or a stale card starts nothing."""
 
@@ -1625,36 +827,6 @@ class StopButtonsTest(Case):
         self.assertTrue(card["config"]["update_multi"])  # Redrawn in place once clicked.
         self.assertEqual(saved["card"], card)  # Kept for that.
 
-    def test_a_stop_with_no_failure_to_tell_says_what_the_board_says(self):
-        """No failure in core/failure.py's words: who stopped it, the why they gave and where it stopped (core/board_read.py
-        ended_line), not 这一轮停了; the lead's stop in grey (``tone``), a guard's still 停住了."""
-        job_file(self.state, self.KEY).unlink(missing_ok=True)
-        self.record(status="cancelled", cancel_requested_by="lead", cancel_why="先不做了", phase="写测试")
-        said = relay_stops.facts(self.state, self.job())
-        self.assertEqual(said, {"reason": "负责人停下了它：先不做了；停在：写测试", "buttons": [], "tone": "chosen"})
-        job_file(self.state, self.KEY).unlink(missing_ok=True)
-        self.record(status="cancelled", cancel_requested_by="guard")
-        said = relay_stops.facts(self.state, self.job())
-        self.assertEqual((said["reason"], said.get("tone")), ("专项停住了，一起停下了它", None))
-        job_file(self.state, self.KEY).unlink(missing_ok=True)
-        self.assertEqual(relay_stops.facts(self.state, self.job())["reason"], relay_stops.FALLBACK)  # No record to read.
-
-    def test_a_redelivered_reply_of_a_failed_run_is_relayed_as_done(self):
-        """A failed run whose saved reply reached its topic by a redelivery: 做完了 with that reply and the 没正常收尾 line,
-        as the task runner's own relay sends it (butler_relay.ended_outcome, settle_missing)."""
-        record = self.record(result_retry_policy="saved_delivery_only", verified_reply_authorized=True,
-                             verified_reply_state="authorized", delivery_ok=True,
-                             verified_outcome={"status": "failed", "error_code": "transport_error"})
-        self.assertEqual(butler_relay.ended_outcome(record), DONE)
-        self.assertEqual(butler_relay.ended_outcome({**record, "policy_stop": {"kind": "refusal"}}), STOPPED)
-        self.assertEqual(butler_relay.ended_outcome({**record, "delivery_ok": False}), STOPPED)
-        send = self.send()
-        self.assertEqual("sent", butler_relay.settle_missing(self.state, record, DONE, send=send, profile="unit",
-                                                             log=mock.Mock(), text=REPLY))
-        body = json.dumps(send.call_args.args[4], ensure_ascii=False)
-        self.assertIn("没正常收尾", body)
-        self.assertIn("和模型工具的连接断了", body)
-
     def test_each_stop_offers_what_its_task_card_offers(self):
         """T669: 换个模型 too (T650 left it out, its card opening in the topic's thread): for a record with a binding, the 换配置
         card's own click with ``relay``, opening at the top level."""
@@ -1690,11 +862,11 @@ class StopButtonsTest(Case):
         card, _ = self.relayed(failure_code="quota_exhausted", harness_id="codex", binding_revision=2)
         self.assertEqual(labels_of(area_of(card)), [("换个模型", "primary", {
             "kind": "bridge_switch_open", "topic_id": TOPIC, "job_id": 9, "harness_id": "codex", "binding_revision": 2,
-            "relay": True, "prefer_other": True, "go_on": True})])
+            "relay": True, "prefer_other": True})])
 
     def test_a_switch_from_it_redraws_it_as_one_line_a_reply_goes_on_with(self):
-        """Once the owner confirmed the 换配置 its 换个模型 opened (app/launch/harness_switch.py finish): the buttons become one line, the
-        new model named; a reply to the card goes to the topic (app/butler/relay_send.py remember_sent), on the new model."""
+        """Once the owner confirmed the 换配置 its 换个模型 opened (app/harness_switch.py finish): the buttons become one line, the
+        new model named; a reply to the card goes to the topic (app/relay_send.py remember_sent), on the new model."""
         from covey.cards.elements import find_element
         from covey.cards.relay_card import NOTE_ID
         self.relayed(failure_code="quota_exhausted", harness_id="codex", binding_revision=1)
@@ -1714,17 +886,6 @@ class StopButtonsTest(Case):
         self.assertEqual((saved["clicked"]["action"], saved["clicked"]["to"]), ("switch_model", "Claude · Opus 5.5"))
         self.assertEqual(area_of(saved["card"]), area_of(built))
         self.assertEqual(message_topic(self.state, CHAT, "om_relay"), TOPIC)  # A reply to it is the topic's.
-
-    def test_a_switch_that_went_on_names_the_task_that_did(self):
-        """T1056: the stopped turn went on at once on the new binding (app/launch/harness_switch.py go_on): its line names that task."""
-        self.relayed(failure_code="quota_exhausted", harness_id="codex", binding_revision=1)
-        part = self.part()
-        self.topic(TOPIC, topic_id=TOPIC, topic_number=410, binding_revision=2, switches=[{"revision": 2, "at": 1.0}])
-        form = {"topic_id": TOPIC, "chat_id": CHAT, "job_id": 9, "top_level": True}
-        self.assertTrue(relay_stops.switched(self.state, part.messenger, "unit", form, "Claude · Opus 5.5", 12))
-        self.assertEqual(area_of(part.messenger.patch_card.call_args.args[2])["content"],
-                         "<font color='grey'>↪ 已换配置：Claude · Opus 5.5，按新配置接着做 · 任务 #12</font>")
-        self.assertEqual(read_object(relay_send.relay_path(self.state, self.KEY))["clicked"]["job_id"], 12)
 
     def test_only_a_stopped_relay_with_its_card_is_redrawn(self):
         part = self.part()
@@ -1814,10 +975,10 @@ class StopButtonsTest(Case):
                          f"<font color='grey'>{relay_stops.STALE}</font>")
 
     def test_a_retry_from_before_a_switch_is_refused_on_its_own_card(self):
-        """app/clicks/card_routing.py job_route refuses 检查并继续 on a task from before the topic's latest 换配置: a stopped relay's
+        """app/card_routing.py job_route refuses 检查并继续 on a task from before the topic's latest 换配置: a stopped relay's
         click says so on the relay card, redrawn; a task card's still gets the reply in the topic's thread."""
         import dataclasses
-        from covey.app.clicks.card_routing import CardRouting
+        from covey.app.card_routing import CardRouting
         self.relayed(failure_code="root_failed", binding_revision=1)
         self.topic(TOPIC, topic_id=TOPIC, topic_number=410, binding_revision=2, switches=[{"revision": 2, "at": 1.0}])
         target = dataclasses.replace(self.ctx, topic_id=TOPIC, history_path=self.state / "topics" / TOPIC / "history.jsonl")
@@ -1842,12 +1003,12 @@ class StopButtonsTest(Case):
 
     def test_the_task_cards_clicks_hand_a_relays_to_it(self):
         from covey.app.submission import Submission
-        from covey.app.clicks.task_controls import TaskControls
+        from covey.app.task_controls import TaskControls
         event = {"chat_id": CHAT, "event_id": "ev-9", "message_id": "om_relay",
                  "action_value": {"kind": "bridge_job_retry", "topic_id": TOPIC, "job_id": 9, "relay": True}}
         ctx = SimpleNamespace(topic_id=TOPIC)
         controls = SimpleNamespace(retry_topic=mock.Mock(return_value="已重新入队"), messenger=mock.Mock())
-        with mock.patch("covey.app.clicks.task_controls.after_ack", lambda run: run()), \
+        with mock.patch("covey.app.task_controls.after_ack", lambda run: run()), \
                 mock.patch.object(relay_stops, "clicked") as clicked:
             TaskControls.task_action(controls, ctx, event)
             self.assertEqual(clicked.call_args.args[4](), ("已重新入队", None))

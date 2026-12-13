@@ -9,14 +9,13 @@ import re
 import subprocess
 import time
 
-from covey.backends.codex.rpc import MODEL_STEP_ITEMS, RpcError, failed, request_identifier
+from covey.backends.codex.rpc import RpcError, failed, request_identifier
 from covey.core.harness import JobCancelled
-from covey.core import gateways, quota_hold
+from covey.core import gateways, model_health
+from covey.core.failure import said_of
 from covey.core.limit_reset import FAULT_STATUSES, account_fault
 from covey.core.protocol import retry_note, retry_reason
 from covey.core.result import MAX_REPLY_BYTES, is_identifier
-from covey.core.failure import said_of
-from covey.core.failure_rules import Rules, rule
 from covey.core.text import safe_text
 from covey.core.ttft import FirstToken
 
@@ -32,24 +31,30 @@ CONNECTION = frozenset({"httpconnectionfailed", "responsestreamconnectionfailed"
 # your plan and billing details.") and UsageNotIncluded ("… upgrade to Plus …") come as usageLimitExceeded too.
 SPENT = re.compile(r"quota exceeded|billing details|insufficient_quota|upgrade to plus", re.I)
 # A request the model service's safety review refused: codexErrorInfo cyberPolicy, bioPolicy or
-# misalignmentPolicyViolation, or OpenAI's fixed sentence ("Invalid
-# prompt: your prompt was flagged as potentially violating our usage policy.", said as "other" on codex-cli 0.167; its
-# rollout's codex_error_info invalid_prompt). The same words are refused again: never retried (T872, 2026-11-27: four
-# turns of one account, each card saying only 主任务中途出错).
+# misalignmentPolicyViolation, or OpenAI's fixed sentence ("Invalid prompt: your prompt was flagged as potentially
+# violating our usage policy.", said as "other" on codex-cli 0.167; its rollout's codex_error_info invalid_prompt).
 POLICY = frozenset({"cyberpolicy", "biopolicy", "misalignmentpolicyviolation", "invalidprompt"})
 REFUSED = re.compile(r"\binvalid prompt\b|flagged as potentially violating", re.I)
 MISSING_MODEL = frozenset({"modelnotfound"})  # The model is not this account's (or no longer anyone's).
-# What an error's variant (its name as ``codex_failure_code`` has it), its HTTP status or its words say, the first row that
-# matches: a refused login, a policy block, a missing model, a limit, a passing fault, a connection that failed or dropped.
-CODES = Rules((
-    rule("authentication_error", typed=("unauthorized", 401, 403)),
-    rule("policy_refusal", REFUSED, typed=POLICY),
-    rule("model_unavailable", typed=MISSING_MODEL),
-    rule("rate_limited", typed=(*LIMITED, 429)),
-    rule("server_fault", typed=FAULTED),
-    rule("transport_error", typed=CONNECTION),
-))
 LOGGED_CHARS = 400  # Of the error's own words, for the run's log (``backend_failure``) only.
+REGION_RE = re.compile(
+    r"location is not supported|region.{0,24}not supported|country.{0,24}not supported|unsupported_country_region",
+    re.I,
+)
+RATE_RE = re.compile(r"\b429\b|rate.?limit|too many requests|resource.?exhausted", re.I)
+FAULT_MSG_RE = re.compile(
+    r"\b50[0234]\b|\b529\b|service unavailable|temporarily unavailable|overloaded|bad gateway|gateway time-?out|"
+    r"internal server error|high demand|upstream.{0,30}(?:unavailable|error|timeout)|connection reset|broken pipe|"
+    r"unexpected eof|stream disconnected|error sending request",
+    re.I,
+)
+AUTH_MSG_RE = re.compile(r"\b401\b|unauthorized|invalid api key|authentication[_ ]?(?:error|failed)", re.I)
+
+# Fast-fail bounds for Codex internal willRetry loops so dead/rate-limited routes cannot hang a turn for 10+ minutes.
+PRE_PROGRESS_MAX_RETRIES = 2
+PRE_PROGRESS_RETRY_SECONDS = 45.0
+MID_TURN_RETRY_SECONDS = 120.0
+FAST_FAIL_IMMEDIATE = frozenset({"quota_exhausted", "authentication_error", "region_blocked", "policy_refusal", "model_unavailable"})
 
 
 def context_of(usage):
@@ -63,17 +68,17 @@ def context_of(usage):
     tokens = last.get("totalTokens") if isinstance(last, dict) else None
     if type(tokens) is not int or tokens <= 0:
         return {}
-    return {"context_tokens": tokens, **({"context_window": window} if type(window) is int and window >= tokens else {})}
+    return {"context_tokens": tokens, **({"context_window": window} if type(window) is int and window > 0 else {})}
 
 
-def codex_failure_code(error):
+def codex_failure_code(error, *, last_retry_code=""):
     """Classify known failures without publishing backend text or request data. A limit (``rate_limited``) and a
     passing server fault (``server_fault``: overloaded, a 500/502/503/504/529, a connection that failed or dropped with
-    no status) are what app/turns/auto_retry.py retries; a refused login, a spent quota, a missing model, a bad request, a
-    policy block and every other variant never are. A connection that failed with another status stays
+    no status) are what app/auto_retry.py retries; a refused login, a spent quota, a region block, a missing model,
+    a bad request, a policy block and every other variant never are. A connection that failed with another status stays
     ``transport_error``, as before."""
     if not isinstance(error, dict):
-        return "root_failed"
+        return last_retry_code if last_retry_code in model_health.FAILOVER_CODES else "root_failed"
     if error.get("message") == "workspace routing discovery timed out":
         return "workspace_routing_timeout"
     info = error.get("codexErrorInfo")
@@ -83,18 +88,35 @@ def codex_failure_code(error):
     status = details.get("httpStatusCode") if isinstance(details, dict) else None
     status = status if type(status) is int else None
     message = str(error.get("message") or "")
+    if REGION_RE.search(message):
+        return "region_blocked"
     if status == 403 and gateways.quota_text(message):
         # A gateway's spent daily quota.
         return "quota_exhausted"
-    code = CODES.first(message, name, status)
-    if code == "rate_limited":
-        return "quota_exhausted" if SPENT.search(message) else code
-    if code == "transport_error" and (status is None or status in FAULT_STATUSES):
-        code = "server_fault"  # A connection that failed or dropped with no status, or with a fault's.
-    if code == "server_fault":
+    if name == "unauthorized" or status in {401, 403}:
+        return "authentication_error"
+    if name in POLICY or REFUSED.search(message):
+        return "policy_refusal"
+    if name in MISSING_MODEL:
+        return "model_unavailable"
+    if name in LIMITED or status == 429:
+        return "quota_exhausted" if SPENT.search(message) else "rate_limited"
+    if name in FAULTED or (name in CONNECTION and (status is None or status in FAULT_STATUSES)):
         # A gateway's lost sign-in or spent quota said with a 5xx is the account's, not a passing fault (T784).
-        return account_fault(message) or code
-    return code or "root_failed"
+        return account_fault(message) or "server_fault"
+    if name in CONNECTION:
+        return "transport_error"
+    if SPENT.search(message):
+        return "quota_exhausted"
+    if AUTH_MSG_RE.search(message):
+        return "authentication_error"
+    if RATE_RE.search(message):
+        return "rate_limited"
+    if FAULT_MSG_RE.search(message):
+        return "server_fault"
+    if last_retry_code in model_health.FAILOVER_CODES:
+        return last_retry_code
+    return "root_failed"
 
 
 def error_kind(error) -> str:
@@ -114,24 +136,11 @@ def said_words(error) -> str:
 
 
 def logged_words(error) -> list:
-    """``error`` for the run's log alone (app/turns/runs.py log_backend_failure): its kind and its words, secrets hidden."""
+    """``error`` for the run's log alone (app/runs.py log_backend_failure): its kind and its words, secrets hidden."""
     if not isinstance(error, dict):
         return []
     kind = error_kind(error)
     return [safe_text(f"{kind + ': ' if kind else ''}{error.get('message') or ''}", LOGGED_CHARS)]
-
-
-def note_spent(ctx, error):
-    """Hold the gateway quota a failed turn found spent (core/quota_hold.py): Codex's message carries the gateway's
-    words, also on a route that shares its quota without going through its relay."""
-    state_dir = getattr(ctx, "state_dir", None)
-    if state_dir is None or not isinstance(error, dict):
-        return
-    try:
-        quota_hold.note_failure(state_dir, "codex", getattr(ctx, "model", ""), error.get("message"),
-                                (getattr(ctx, "options", None) or {}).get("model_provider", ""))
-    except (OSError, ValueError):
-        pass  # The hold only saves the next turns' time; it never decides this one.
 
 
 def _matches_question_pause(rpc, state, turn_id):
@@ -182,7 +191,7 @@ def completed_turn_reply(rpc, turn):
     text = "\n\n".join(t for _, t in selected).strip()
     if not text or len(text.encode("utf-8")) > MAX_REPLY_BYTES:
         raise failed("output_missing")
-    return text, tuple(mid for mid, _ in selected), turn["items"]
+    return text, tuple(mid for mid, _ in selected)
 
 
 def answer_server_request(rpc, row, p, method, generation_clock, event):
@@ -205,45 +214,35 @@ def answer_server_request(rpc, row, p, method, generation_clock, event):
                  "message": "Unsupported or mismatched server request"}})
 
 
-def end_turn(rpc, state, turn, ctx, started, cancel, text, event=None):
+def end_turn(rpc, state, turn, ctx, started, cancel, text, *, last_retry_code=""):
     """The root turn's turn/completed: (status, code, text, native_question, paused_turn_id, finished).
     A turn that paused for a question or failed ends the loop without turn_finished (``finished``
     False). Raises when the turn cannot be trusted, was stopped or ran out of time."""
-    confirmed = []
-    status = turn.get("status")
-    turn_error = turn.get("error")
     with rpc.input_lock:
         if rpc.control_error:
             raise failed("identity_mismatch")
-        if status == "interrupted" and rpc.pause_for_question:
-            if turn_error is not None or not _matches_question_pause(rpc, state, rpc.turn_id):
+        if turn.get("status") == "interrupted" and rpc.pause_for_question:
+            if turn.get("error") is not None or not _matches_question_pause(rpc, state, rpc.turn_id):
                 raise failed("root_incomplete")
             rpc.accepting_input = False
             return "completed", "", rpc.pause_for_question, True, rpc.turn_id, False
-        if status == "interrupted":
+        if turn.get("status") == "interrupted":
             raise JobCancelled("任务已停止")
-        if status != "completed":
-            rpc.turn_error = turn_error  # Its words: the card's kind of error and the run's log (appserver.py).
-            code = codex_failure_code(turn_error)
-            if code == "quota_exhausted":
-                note_spent(ctx, turn_error)
-            return "failed", code, text, False, "", False
+        if turn.get("status") != "completed":
+            rpc.turn_error = turn.get("error")  # Its words: the card's 技术详情 and the run's log (appserver.py).
+            return "failed", codex_failure_code(turn.get("error"), last_retry_code=last_retry_code), text, False, "", False
         if rpc.user_requests:
             raise failed("root_incomplete")
-        text, mids, items = completed_turn_reply(rpc, turn)
+        text, mids = completed_turn_reply(rpc, turn)
         if cancel is not None and cancel.is_set():
             raise JobCancelled("任务已停止")
         if ctx.timeout > 0 and time.monotonic() - started > ctx.timeout:
             raise subprocess.TimeoutExpired("codex app-server", ctx.timeout)
         rpc.accepting_input = False
-        confirmed = rpc.confirm_steers_from_items(items)
         boundary = ("app-server", rpc.thread_id, rpc.turn_id, *rpc.input_ids)
         state.preserve(rpc.thread_id, boundary, mids, text)
         rpc.turn_id = ""
-    if event is not None:
-        for mid in confirmed:
-            event("steer_read", {"event_id": mid}, rpc)
-    return "completed", "", text, False, "", True
+        return "completed", "", text, False, "", True
 
 
 def output_item_started(method, p):
@@ -269,14 +268,7 @@ def on_item(method, p, row, adapter, generation_clock, event, rpc):
     item = p.get("item")
     if not isinstance(item, dict):
         return
-    item_type = item.get("type")
-    if item_type == "userMessage":
-        rpc.note_steer_item(item.get("clientId"))
-        return
-    if method == "item/started" and item_type in MODEL_STEP_ITEMS:
-        for mid in rpc.take_read_steers():
-            event("steer_read", {"event_id": mid}, rpc)
-    if method == "item/started" and item_type == "reasoning":
+    if method == "item/started" and item.get("type") == "reasoning":
         # Reasoning that streams no text gives no first token; its start alone says the model is at
         # work (not "等待模型开始输出" for 29 s). Only the type is read, never its fields.
         event("model_reasoning", {}, rpc)
@@ -298,9 +290,7 @@ def on_item(method, p, row, adapter, generation_clock, event, rpc):
 
 
 def close_turn(rpc, control, event, status, code):
-    """End the turn's controls and trace, close the app server; (status, code, cleanup, protection). A completed turn
-    fails on the app server's exit code only when it left by itself with one: one that did not leave within the close's
-    grace was stopped by us (``stopped``), and the signal it died of says nothing of the turn."""
+    """End the turn's controls and trace, close the app server; (status, code, cleanup, protection)."""
     with rpc.input_lock:
         rpc.accepting_input = False
     try:
@@ -314,7 +304,7 @@ def close_turn(rpc, control, event, status, code):
     try:
         cleanup = rpc.close() is True and type(rpc.process.poll()) is int
         protection = cleanup and not rpc.accepting_input
-        if status == "completed" and rpc.process.poll() != 0 and not rpc.stopped:
+        if status == "completed" and rpc.process.poll() != 0:
             status, code = "failed", "process_exit"
     except Exception:
         cleanup = protection = False
@@ -382,16 +372,45 @@ class MeasuredOutput:
         return {"measured_output_tokens": self.tokens, "generation_seconds": self.seconds}
 
 
+def _record_codex_health(ctx, status, code, *, retries=0, cooldown=None):
+    state_dir = getattr(ctx, "state_dir", None)
+    model = str(getattr(ctx, "model", "") or "")
+    if not state_dir or not model:
+        return
+    try:
+        model_health.observe(state_dir, "codex", model, status=status, error=code, retries=retries, cooldown=cooldown)
+    except OSError:
+        pass
+
+
+def _interrupt_stuck_retry(rpc):
+    if rpc.thread_id and rpc.turn_id:
+        try:
+            rpc.request("turn/interrupt", {"threadId": rpc.thread_id, "turnId": rpc.turn_id}, timeout=3)
+        except Exception:
+            pass
+
+
 def read_turn(rpc, request, ctx, state, adapter, generation_clock, first_token_start, event, started, turn_usage, text):
     """Read the app server's events until the root turn completes: end_turn's result. Raises
     when stopped, out of time or the transport closes."""
     retries = 0
+    retry_started_at = None
+    last_retry_code = ""
+    has_progress = False
     first_token = FirstToken(lambda kind, data: event(kind, data, rpc), "codex_item")
     output_seen = False
     measured = MeasuredOutput()
     while True:
         cancel = request.inputs.cancel_event
         check_stop(rpc, cancel, ctx, started)
+        if retry_started_at is not None:
+            retry_limit = MID_TURN_RETRY_SECONDS if has_progress else PRE_PROGRESS_RETRY_SECONDS
+            if time.monotonic() - retry_started_at >= retry_limit:
+                fail_code = last_retry_code or "server_fault"
+                _record_codex_health(ctx, "failed", fail_code, retries=retries, cooldown=True)
+                _interrupt_stuck_retry(rpc)
+                return "failed", fail_code, text, False, "", False
         try:
             row = rpc.events.get(timeout=0.25)
         except queue.Empty:
@@ -420,7 +439,17 @@ def read_turn(rpc, request, ctx, state, adapter, generation_clock, first_token_s
             code = codex_failure_code(p.get("error"))
             if code != "quota_exhausted" and "429" in message:
                 code = "rate_limited"
+            if code == "root_failed":
+                code = "server_fault"
+            last_retry_code = code
+            if retry_started_at is None:
+                retry_started_at = time.monotonic()
             event("progress_note", retry_note(retries, retry_reason(code, message)), rpc)
+            _record_codex_health(ctx, "degraded", code, retries=retries)
+            if code in FAST_FAIL_IMMEDIATE or (not has_progress and retries > PRE_PROGRESS_MAX_RETRIES):
+                _record_codex_health(ctx, "failed", code, retries=retries, cooldown=True)
+                _interrupt_stuck_retry(rpc)
+                return "failed", code, text, False, "", False
             continue
         if method == "thread/tokenUsage/updated":
             counts = turn_usage.update(p.get("tokenUsage") or {}, p.get("turnId") == rpc.turn_id)
@@ -433,21 +462,33 @@ def read_turn(rpc, request, ctx, state, adapter, generation_clock, first_token_s
             turn = p.get("turn")
             if not isinstance(turn, dict) or turn.get("id") != rpc.turn_id:
                 continue
-            return end_turn(rpc, state, turn, ctx, started, cancel, text, event=event)
+            return end_turn(rpc, state, turn, ctx, started, cancel, text, last_retry_code=last_retry_code)
         # Root message bodies and tool progress both require the current turn.
         if p.get("turnId") != rpc.turn_id:
             continue
         if method == "item/agentMessage/delta":
             continue  # Deltas lack phase/completeness proof; do not retain or publish.
         if method == "turn/plan/updated":
+            has_progress = True
+            retry_started_at = None
+            retries = 0
+            last_retry_code = ""
             event("progress_note", {"id": "plan-" + rpc.turn_id,
                   "text": "Codex 正在更新任务计划", "title": "任务计划"}, rpc)
         if method in {"item/started", "item/completed"}:
+            has_progress = True
+            retry_started_at = None
+            retries = 0
+            last_retry_code = ""
             on_item(method, p, row, adapter, generation_clock, event, rpc)
         if tool_call_started(method, p):
             first_token.skip()  # No TTFT for this turn (执行指标口径: 测不到时不写).
         # After on_item: the status line hears of a reasoning start before the TTFT it gives.
         if method == "bridge/modelToken" or output_item_started(method, p):
+            has_progress = True
+            retry_started_at = None
+            retries = 0
+            last_retry_code = ""
             first_token.output(first_token_start, row.get("_received_at"),
                                "codex_delta" if method == "bridge/modelToken" else "codex_item")
         if method == "bridge/modelToken" and not output_seen:

@@ -38,12 +38,12 @@ from support.fake_backends import (
 )
 
 from covey.app.unified import UnifiedBridgeApp
+from covey.backends.codex import appserver
 from covey.backends.codex.appserver import CodexReplyState
 from covey.backends.codex.rpc import AppServer, RpcError
 from covey.backends.codex.bridge import CodexBackend
 from covey.backends.codex.workspace_reader import WorkspaceReader
-from covey.core.harness import RunRequest, RunResult
-from covey.core.steer import SteerRefused
+from covey.core.harness import RunInputs, RunRequest, RunResult
 
 
 class CodexVerifiedReplyTests(CodexRunCase):
@@ -79,26 +79,19 @@ class CodexVerifiedReplyTests(CodexRunCase):
             ({"message": SECRET, "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 502}}}, "server_fault"),
             ({"message": SECRET, "codexErrorInfo": {"responseTooManyFailedAttempts": {"httpStatusCode": 529}}},
              "server_fault"),
-            # A 5xx whose words are the account's is not a passing fault (T784).
-            ({"message": "502: could not authenticate this account; sign in again",
-              "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 502}}}, "authentication_error"),
-            ({"message": "insufficient_quota", "codexErrorInfo": "internalServerError"}, "quota_exhausted"),
             # Any other status is the request refused: never retried.
             ({"message": SECRET, "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 400}}}, "transport_error"),
             ({"message": SECRET, "codexErrorInfo": {"responseStreamConnectionFailed": {"httpStatusCode": 404}}},
              "transport_error"),
             ({"message": SECRET, "codexErrorInfo": "other"}, "root_failed"),
             ({"message": "workspace routing discovery timed out " + SECRET}, "root_failed"),
-            # The safety review's refusal, by name or by OpenAI's fixed sentence ("other" on codex-cli 0.167, T872).
-            ({"message": "Invalid prompt: your prompt was flagged as potentially violating our usage policy. Please try "
-                         "again with a different prompt: https://platform.openai.com/docs/guides/reasoning",
-              "codexErrorInfo": "other"}, "policy_refusal"),
             ({"message": SECRET, "codexErrorInfo": "modelNotFound"}, "model_unavailable"),
         ] + [({"message": SECRET, "codexErrorInfo": name}, "policy_refusal") for name in (
-            "cyberPolicy", "bioPolicy", "misalignmentPolicyViolation")] + [
-            ({"message": SECRET, "codexErrorInfo": name}, "root_failed") for name in (
-                "badRequest", "contextWindowExceeded", "sessionBudgetExceeded", "policyCapacityUnavailable",
-                "tooManyDenials", "inferenceHookDenied", "sandboxError", "threadRollbackFailed")]
+            "cyberPolicy", "bioPolicy", "misalignmentPolicyViolation",
+        )] + [({"message": SECRET, "codexErrorInfo": name}, "root_failed") for name in (
+            "badRequest", "contextWindowExceeded", "sessionBudgetExceeded",
+            "policyCapacityUnavailable", "tooManyDenials", "inferenceHookDenied",
+            "sandboxError", "threadRollbackFailed")]
         for error, code in cases:
             with self.subTest(code=code, error=error.get("codexErrorInfo")):
                 result = self.run_rpc(FakeRpc([finished(turn(status="failed", error=error, items=[]))]))
@@ -106,28 +99,7 @@ class CodexVerifiedReplyTests(CodexRunCase):
                 self.assertEqual(result.outcome.error_code, code)
                 self.assertFalse(result.outcome.resume_allowed)
                 self.assertIsNone(result.public_reply)
-                self.assertNotIn(SECRET, result.text + result.outcome.summary() + result.failure_detail)
-                # What Codex said goes to the card's 技术详情 as it said it, kind first (T872: whatever the error).
-                kind = error.get("codexErrorInfo")
-                if isinstance(kind, str):
-                    self.assertTrue(result.backend_said.startswith(f"{kind}: "), result.backend_said)
-                self.assertIn(error["message"].split(" ")[0], result.backend_said)
-        # A secret in Codex's words is hidden on the card, the rest of them kept.
-        result = self.run_rpc(FakeRpc([finished(turn(status="failed", items=[], error={
-            "codexErrorInfo": "badRequest", "message": "bad request: token=abc123SECRET at /absolute/someone/.codex/auth.json"}))]))
-        self.assertIn("badRequest: bad request: token=", result.backend_said)
-        self.assertNotIn("abc123SECRET", result.backend_said)
-        self.assertNotIn("/absolute/someone", result.backend_said)
-        # The app server's stderr: only its error lines are kept, for a failure no turn error explains (T872).
-        import collections
-        from types import SimpleNamespace
-        from covey.backends.codex.rpc import AppServer
-        server = SimpleNamespace(process=SimpleNamespace(stderr=iter([
-            "user prompt: PRIVATE words\n", "2026-11-27T05:00:00Z ERROR codex_core::client: stream disconnected\n",
-            "reasoning PRIVATE\n", "thread 'main' panicked at src/x.rs\n"])), error_lines=collections.deque(maxlen=5))
-        AppServer._stderr(server)
-        self.assertEqual([line.split(" ")[-1] for line in server.error_lines], ["disconnected", "src/x.rs"])
-        self.assertNotIn("PRIVATE", " ".join(server.error_lines))
+                self.assertNotIn(SECRET, result.text + result.outcome.summary())
         # The fault's own words, not transport_error's 通信失败 they fell back to.
         result = self.run_rpc(FakeRpc([finished(turn(status="failed", error={"codexErrorInfo": "serverOverloaded"},
                                                      items=[]))]))
@@ -257,6 +229,21 @@ class CodexVerifiedReplyTests(CodexRunCase):
         self.assertEqual(context_of({"last": {"totalTokens": 87300}, "modelContextWindow": None}), {"context_tokens": 87300})
         self.assertEqual(context_of({"total": {}}), {})
 
+    def test_context_window_is_preserved_when_tokens_exceed_window_on_codex_and_agy(self):
+        from covey.backends.codex.turn import context_of
+        from covey.backends.agy.bridge import AntigravityEventAdapter
+
+        self.assertEqual(context_of({"last": {"totalTokens": 265_000}, "modelContextWindow": 258_400}),
+                         {"context_tokens": 265_000, "context_window": 258_400})
+        emitted = []
+        adapter = AntigravityEventAdapter(lambda k, d: emitted.append((k, d)), model="gemini-4-neon")
+        adapter.add_usage({"input_tokens": 1_010_000, "output_tokens": 5_000, "context_window": 1_000_000},
+                          single_request=True)
+        usages = [d for k, d in emitted if k == "token_usage"]
+        self.assertTrue(usages)
+        self.assertEqual(usages[-1].get("context_window"), 1_000_000)
+        self.assertEqual(usages[-1].get("context_tokens"), 1_015_000)
+
     def test_streamed_text_before_any_item_start_is_still_the_ttft(self):
         now = time.time()
         rows = [{"method": "bridge/modelToken", "_received_at": now + 3, "params": {"threadId": SID, "turnId": TURN}}]
@@ -325,101 +312,6 @@ class CodexVerifiedReplyTests(CodexRunCase):
         with self.assertRaises(Exception):
             rpc.steer("too late", "late")
 
-    def test_codex_steer_read_and_tail_unread_contract(self):
-        """Codex declares steer_reads=True, emits steer_read once a new model step starts after a steered
-        userMessage, and leaves tail-end unread steers unacknowledged so worker.py can mark and requeue them."""
-        self.assertTrue(CodexBackend().capabilities(codex_context(self.root, "app-server")).steer_reads)
-        rows = [
-            {"method": "item/started", "params": {"threadId": SID, "turnId": TURN,
-                "item": {"type": "userMessage", "id": "u-live", "clientId": "steer-live", "content": []}}},
-            {"method": "item/started", "params": {"threadId": SID, "turnId": TURN,
-                "item": {"type": "reasoning", "id": "r1", "summary": [], "content": []}}},
-            finished(turn([
-                {"type": "userMessage", "id": "u-live", "clientId": "steer-live", "content": []},
-                {"type": "userMessage", "id": "u-mid", "clientId": "steer-mid", "content": []},
-                agent("a1", "Updated answer", "final_answer"),
-                {"type": "userMessage", "id": "u-tail", "clientId": "steer-tail", "content": []},
-            ])),
-        ]
-        rpc = FakeRpc(rows)
-
-        def control(owner):
-            if owner is not None:
-                owner.steer("live steer", "steer-live")
-                owner.steer("mid steer", "steer-mid")
-                owner.steer("tail steer", "steer-tail")
-                owner.steer("missing steer", "steer-missing")
-
-        result = self.run_rpc(rpc, control_hook=control)
-        self.assertFalse(result.is_error)
-        read_ids = [data["event_id"] for kind, data in self.events if kind == "steer_read"]
-        self.assertEqual(read_ids, ["steer-live", "steer-mid"])
-        self.assertNotIn("steer-tail", read_ids)
-        self.assertNotIn("steer-missing", read_ids)
-
-    def test_old_tool_completion_and_model_token_delta_do_not_falsely_mark_steer_read(self):
-        """A pre-steer tool item/completed or streaming bridge/modelToken from an earlier message must not mark
-        a tail-window steered userMessage as read when no new model step follows it."""
-        rows = [
-            {"method": "item/started", "params": {"threadId": SID, "turnId": TURN,
-                "item": {"type": "commandExecution", "id": "cmd-old", "command": "pytest"}}},
-            {"method": "item/started", "params": {"threadId": SID, "turnId": TURN,
-                "item": {"type": "userMessage", "id": "u-tail", "clientId": "steer-tail", "content": []}}},
-            {"method": "item/completed", "params": {"threadId": SID, "turnId": TURN,
-                "item": {"type": "commandExecution", "id": "cmd-old", "command": "pytest"}}},
-            {"method": "bridge/modelToken", "params": {"threadId": SID, "turnId": TURN}},
-            finished(turn([
-                agent("a1", "Previous answer", "final_answer"),
-                {"type": "userMessage", "id": "u-tail", "clientId": "steer-tail", "content": []},
-            ])),
-        ]
-        rpc = FakeRpc(rows)
-
-        def control(owner):
-            if owner is not None:
-                owner.steer("tail steer", "steer-tail")
-
-        result = self.run_rpc(rpc, control_hook=control)
-        self.assertFalse(result.is_error)
-        read_ids = [data["event_id"] for kind, data in self.events if kind == "steer_read"]
-        self.assertEqual(read_ids, [])
-
-    def test_tail_turn_steer_refusal_raises_steer_refused_without_failing_turn(self):
-        """When Codex refuses a tail-window turn/steer before injecting it, AppServer raises SteerRefused
-        without poisoning control_error so the completing turn still delivers normally."""
-        for rpc_err in (
-            {"code": -32600, "message": "no active turn to steer"},
-            {"code": -32602, "message": "expected active turn id mismatch"},
-            {"code": -32600, "message": "cannot steer", "data": {"activeTurnNotSteerable": "compact"}},
-            {"code": -32600, "message": "rpc failed", "codexErrorInfo": {"activeTurnNotSteerable": "review"}},
-            {"code": -32600, "message": "rpc failed", "data": {"codexErrorInfo": "activeTurnNotSteerable"}},
-            {"code": -32600, "message": "active turn uses a different output schema"},
-        ):
-            with self.subTest(rpc_err=rpc_err):
-                rpc = FakeRpc([finished()])
-                original = rpc.request
-
-                def request(method, params, timeout=30, _orig=original, _err=rpc_err):
-                    if method == "turn/steer":
-                        raise RpcError("Codex RPC 请求失败", rpc_error=_err)
-                    return _orig(method, params, timeout)
-
-                rpc.request = request
-                raised = []
-
-                def control(owner):
-                    if owner is not None:
-                        try:
-                            owner.steer("tail note", "steer-late")
-                        except SteerRefused as exc:
-                            raised.append(exc)
-
-                result = self.run_rpc(rpc, control_hook=control)
-                self.assertEqual(len(raised), 1)
-                self.assertFalse(rpc.control_error)
-                self.assertFalse(result.is_error)
-                self.assertEqual(result.text, "Verified answer")
-
     def test_resume_identity_mismatch_does_not_submit_turn(self):
         rpc = FakeRpc([], start_sid=OTHER)
         result = self.run_rpc(rpc, session=SID)
@@ -451,19 +343,6 @@ class CodexVerifiedReplyTests(CodexRunCase):
         self.assertEqual(result.outcome.error_code, "process_exit")
         self.assertIsNotNone(result.public_reply)
         self.assertFalse(result.outcome.resume_allowed)
-
-    def test_a_completed_turn_stays_completed_when_close_had_to_stop_the_app_server(self):
-        rpc = FakeRpc([finished()], exit_code=-15)  # SIGTERM: our close's, past its grace.
-        close = rpc.close
-
-        def stopping_close():
-            rpc.stopped = True
-            return close()
-        rpc.close = stopping_close
-        result = self.run_rpc(rpc)
-        self.assertEqual((result.outcome.status, result.outcome.error_code), ("completed", ""))
-        self.assertTrue(result.outcome.cleanup_confirmed)
-        self.assertTrue(result.outcome.delivery_authorized)
 
     def test_cancel_after_verified_reply_keeps_stopped_fact(self):
         def save(reply):
@@ -556,12 +435,10 @@ class CodexVerifiedReplyTests(CodexRunCase):
         reader = mock.Mock()
         reader.is_alive.return_value = False
         rpc.readers = [reader]
-        with mock.patch("covey.core.stdio_process.kill_leftovers") as leftovers:  # A stand-in process: no group.
-            self.assertTrue(rpc.close())
-            self.assertFalse(rpc.accepting_input)
-            reader.is_alive.return_value = True
-            self.assertFalse(rpc.close())
-        leftovers.assert_called_with(rpc.process)  # What the app server's commands left goes with it.
+        self.assertTrue(rpc.close())
+        self.assertFalse(rpc.accepting_input)
+        reader.is_alive.return_value = True
+        self.assertFalse(rpc.close())
 
     def test_unconfirmed_steer_invalidates_without_replaying(self):
         rpc = FakeRpc([finished()])
@@ -691,6 +568,39 @@ class CodexVerifiedReplyTests(CodexRunCase):
         self.assertNotIn(SECRET, result.text)
 
 
+class CodexSystemRulesTests(CodexRunCase):
+    def run_turn(self, session, **rules):
+        rpc = FakeRpc([finished()])
+        ctx = codex_context(self.root, "app-server")
+        with codex_server(rpc):
+            result = CodexBackend().run(RunRequest(ctx, "本轮上下文：检查点文件 /x.json\n\n主人的原话", session,
+                                                   inputs=RunInputs(self.cancel, run_id=RUN), **rules))
+        self.assertFalse(result.is_error, result.text)
+        requests = dict(rpc.requests)
+        opened = requests["thread/resume" if session else "thread/start"]
+        return opened["developerInstructions"], requests["turn/start"]["input"][0]["text"], ctx
+
+    def test_a_rules_session_gets_them_as_developer_instructions_and_the_owners_words_as_the_message(self):
+        # app/runs.py: an ordinary topic's session with the rules at system level. Codex keeps the developer instructions
+        # its thread started with (a later thread/resume's are ignored), so they are sent on every turn all the same.
+        for session in (None, SID):
+            with self.subTest(resumed=bool(session)):
+                instructions, message, ctx = self.run_turn(session, instructions="RULES", user_message="主人的原话")
+                context_file = ctx.session_path.parent / appserver.CONTEXT_FILE
+                self.assertTrue(instructions.startswith("RULES\n\n"))
+                self.assertIn(str(context_file), instructions)
+                self.assertTrue(instructions.endswith(appserver.CODEX_INSTRUCTIONS))
+                self.assertEqual(message, "主人的原话")
+                self.assertEqual(context_file.read_text(), "本轮上下文：检查点文件 /x.json\n\n主人的原话")
+        self.assertTrue(CodexBackend().capabilities(codex_context(self.root, "app-server")).system_instructions)
+
+    def test_without_rules_at_system_level_the_whole_prompt_is_the_message(self):
+        instructions, message, ctx = self.run_turn(SID)
+        self.assertEqual(instructions, appserver.CODEX_INSTRUCTIONS)
+        self.assertEqual(message, "本轮上下文：检查点文件 /x.json\n\n主人的原话")
+        self.assertFalse((ctx.session_path.parent / appserver.CONTEXT_FILE).exists())
+
+
 class AppServerTransportTests(unittest.TestCase):
     def test_reader_delivers_requests_while_rpc_is_waiting_and_preserves_ids(self):
         code = """import sys,json
@@ -734,17 +644,6 @@ for line in sys.stdin:
                 time.sleep(0.05)
             else:
                 self.fail("the app server's child outlived close()")
-
-    def test_close_says_whether_it_had_to_stop_the_app_server(self):
-        lingering = AppServer([sys.executable, "-c", "import time;time.sleep(60)"], Path.cwd(), os.environ.copy())
-        lingering.CLOSE_GRACE = 0.3
-        self.assertTrue(lingering.close())
-        self.assertTrue(lingering.stopped)
-        self.assertLess(lingering.process.returncode, 0)
-        failing = AppServer([sys.executable, "-c", "import sys;sys.stdin.read();sys.exit(3)"], Path.cwd(), os.environ.copy())
-        self.assertTrue(failing.close())
-        self.assertFalse(failing.stopped)  # It left by itself, with an error of its own.
-        self.assertEqual(failing.process.returncode, 3)
 
     def test_transport_exit_unblocks_pending_request_without_replay(self):
         rpc = AppServer([sys.executable, "-c", "import sys;sys.stdin.readline()"], Path.cwd(), os.environ.copy())
@@ -933,19 +832,6 @@ class WorkspaceReaderTests(unittest.TestCase):
    self.assertNotIn('bridge_workspace',params['developerInstructions'])
 
 
- def test_the_reader_also_reads_the_folder_of_another_topics_file_the_turn_names(self):
-  # T1186: a hand-on names the butler's files by their paths; the reader takes that folder too, nothing else outside.
-  ctx=codex_context(self.root,'app-server');rpc=FakeRpc([finished()])
-  other=ctx.state_dir/'topics'/'butler'/'incoming_media';other.mkdir(parents=True)
-  note=other/'a.txt';note.write_text('x')
-  stray=ctx.state_dir/'x.txt';stray.write_text('x')
-  with codex_server(rpc):
-   CodexBackend().run(RunRequest(ctx, f'read `{note}` and `{stray}`', None))
-  params=next(p for name,p in rpc.requests if name=='thread/start')
-  args=params['config']['mcp_servers.bridge_workspace.args']
-  self.assertEqual(args[-2:],['--extra-root',str(other.resolve())])
-  self.assertNotIn(str(stray),' '.join(args))
-
  def test_the_butlers_bridge_tools_are_a_server_of_new_and_resumed_threads(self):
   # T614: the butler's turn (options["mcp_config"]) on Codex: its Bridge server beside the workspace reader, with a
   # tool wait above the server's own 120 seconds; every other turn has none of it.
@@ -1007,6 +893,125 @@ class CodexSubtaskStateTests(unittest.TestCase):
         self.assertEqual(states[3]["started_at"], states[2]["started_at"])
 
 
+class CodexTurnExportTests(unittest.TestCase):
+    """A turn's requests rebuilt from Codex 0.164.0's rollouts (backends/codex/export.py)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.day = self.root / "codex-home" / "sessions" / "2026" / "11" / "01"
+        self.day.mkdir(parents=True)
+
+    @staticmethod
+    def at(second):
+        return f"2026-11-01T12:00:{second:02d}.000Z"
+
+    def epoch(self, second):
+        from datetime import datetime
+        return datetime.fromisoformat(self.at(second).replace("Z", "+00:00")).timestamp()
+
+    def item(self, second, payload, turn="turn-b", **row):
+        meta = {"internal_chat_message_metadata_passthrough": {"turn_id": turn, "create_time": 1.0}}
+        return {"timestamp": self.at(second), "type": "response_item", "payload": {**payload, **meta}, **row}
+
+    def usage(self, second, rid, thread=SID):
+        return {"timestamp": self.at(second), "type": "token_usage_record",
+                "payload": {"thread_id": thread, "response_id": rid, "usage": {"input_tokens": 9, "output_tokens": 2}}}
+
+    def write(self, thread, rows):
+        path = self.day / f"rollout-2026-11-01T20-00-00-{thread}.jsonl"
+        path.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows))
+        return path
+
+    def test_requests_in_the_window_are_the_items_codex_sent(self):
+        tools = {"type": "additional_tools", "id": "at_1", "role": "developer", "tools": [{"type": "namespace"}]}
+        rules = {"type": "message", "id": "msg_d", "role": "developer", "content": [{"type": "input_text", "text": "规则"}]}
+        image = {"type": "input_image", "image_url": "data:image/png;base64,AAAA", "detail": "high"}
+        ask = {"type": "message", "id": "msg_u", "role": "user", "content": [{"type": "input_text", "text": "看图"}, image]}
+        call = {"type": "function_call", "id": "fc_1", "call_id": "call_1", "name": "sleep", "namespace": "clock",
+                "arguments": "{}"}
+        said = {"type": "message", "id": "msg_a", "role": "assistant", "content": [{"type": "output_text", "text": "好"}]}
+        summary = {"type": "message", "id": "msg_s", "role": "user", "content": [{"type": "input_text", "text": "摘要"}]}
+        mail = {"type": "agent_message", "id": "amsg_1", "author": "/root/helper", "recipient": "/root", "content": []}
+        rows = [
+            {"timestamp": self.at(0), "type": "session_meta", "payload": {"id": SID, "session_id": SID,
+                                                                          "base_instructions": {"text": "You are Codex"}}},
+            {"timestamp": self.at(0), "type": "turn_context", "payload": {"turn_id": "turn-a", "model": "gpt-6-astra"}},
+            self.item(0, tools, "turn-a"), self.item(0, rules, "turn-a"),
+            self.item(1, {**said, "id": "msg_old"}, "turn-a"), self.usage(1, "resp_0"),
+            {"timestamp": self.at(10), "type": "turn_context", "payload": {"turn_id": "turn-b", "model": "gpt-6-astra"}},
+            self.item(10, ask),
+            self.item(11, {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "e1"}),
+            self.item(11, call), self.usage(11, "resp_1"),
+            self.item(12, {"type": "function_call_output", "id": "fco_1", "call_id": "call_1", "output": "ok"}),
+            self.item(13, {"type": "reasoning", "id": "rs_2", "summary": [], "encrypted_content": "e2"}),  # Cut off:
+            self.item(13, mail),  # a sub-agent's message came in, and Codex asked again.
+            self.item(14, said), self.usage(14, "resp_3"),
+            self.item(15, {**said, "id": "msg_c"}), self.usage(15, "resp_c"),  # A local compaction's summary.
+            {"timestamp": self.at(15), "type": "compacted", "payload": {
+                "compaction_response_id": "resp_c", "replacement_history": [tools, summary]}},
+            {"timestamp": self.at(16), "type": "compacted", "payload": {  # A remote one: no output rows.
+                "compaction_response_id": "resp_r", "replacement_history": [tools, {**summary, "id": "msg_s2"}]}},
+            self.item(17, {**said, "id": "msg_5"}), self.usage(17, "resp_5"),
+        ]
+        self.write(SID, rows)
+        parent = self.item(0, call, "turn-a", metadata={"inherited_user_message": True})
+        child = self.write(OTHER, [
+            {"timestamp": self.at(12), "type": "session_meta", "payload": {"id": OTHER, "session_id": SID,
+                                                                           "agent_path": "/root/helper"}},
+            {"timestamp": self.at(12), "type": "session_meta", "payload": {"id": SID, "session_id": SID}},
+            {"timestamp": self.at(12), "type": "compacted", "payload": {"compaction_response_id": "resp_p",
+                                                                        "replacement_history": [tools]}},
+            parent, self.item(12, mail), self.item(13, {**said, "id": "msg_h"}), self.usage(13, "resp_h", OTHER)])
+        stale = self.write(RUN, [{"timestamp": self.at(0), "type": "session_meta",
+                                  "payload": {"id": RUN, "session_id": SID}}])
+        os.utime(stale, (self.epoch(0) - 60,) * 2)  # A sub-agent of an earlier turn.
+        ctx = codex_context(self.root, "app-server")
+        self.assertTrue(CodexBackend().capabilities(ctx).turn_export)
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.root / "codex-home")}):
+            data = CodexBackend().export_turn(ctx, SID, self.epoch(10), self.epoch(17))
+            with self.assertRaisesRegex(ValueError, "找不到"):
+                CodexBackend().export_turn(ctx, TURN, self.epoch(10), self.epoch(17))
+        sent = lambda request: [item.get("id") for item in request["request"]["input"]]  # noqa: E731
+        first, cut, third, local, remote, last = data["main"]["requests"]
+        self.assertEqual(sent(first), ["at_1", "msg_d", "msg_old", "msg_u"])
+        self.assertNotIn("detail", first["request"]["input"][3]["content"][1])  # Responses Lite sends no detail,
+        self.assertEqual(rows[7]["payload"]["content"][1]["detail"], "high")  # which the rollout keeps.
+        self.assertTrue(all("internal_chat_message_metadata_passthrough" not in i for i in first["request"]["input"]))
+        self.assertEqual((first["response"]["id"], [o["id"] for o in first["response"]["output"]]),
+                         ("resp_1", ["rs_1", "fc_1"]))
+        self.assertEqual((first["turn_id"], first["turn_context"]["turn_id"], first["response"]["usage"]["output_tokens"]),
+                         ("turn-b", "turn-b", 2))
+        self.assertEqual((cut["response"]["id"], sent(cut)[-3:]), (None, ["rs_1", "fc_1", "fco_1"]))
+        self.assertEqual((third["response"]["id"], sent(third)[-2:]), ("resp_3", ["rs_2", "amsg_1"]))
+        self.assertEqual((local["compaction"], local["response"]["id"], len(local["not_recorded"])), ("local", "resp_c", 1))
+        self.assertEqual((remote["compaction"], sent(remote), [o["id"] for o in remote["response"]["output"]]),
+                         ("remote", ["at_1", "msg_s"], ["at_1", "msg_s2"]))
+        self.assertEqual((sent(last), last["response"]["id"]), (["at_1", "msg_s2"], "resp_5"))
+        self.assertTrue(all("not_recorded" not in r for r in (first, cut, third, last)))
+        self.assertEqual(data["main"]["rows"], rows[6:])  # The window's rows as written.
+        self.assertEqual(data["main"]["meta"]["base_instructions"], {"text": "You are Codex"})
+        [helper] = data["subagents"]
+        self.assertEqual((helper["file"], helper["meta"]["agent_path"]), (str(child), "/root/helper"))
+        [asked] = helper["requests"]  # The parent's call it inherited is history, not its request.
+        self.assertEqual((sent(asked), asked["response"]["id"]), (["at_1", "fc_1", "amsg_1"], "resp_h"))
+        self.assertIn("call_1", asked["not_recorded"][0])  # Codex sends the forked call an "aborted" output.
+
+    def test_a_model_outside_the_catalog_keeps_its_tools_out_of_the_items(self):
+        image = {"type": "input_image", "image_url": "data:image/png;base64,AAAA", "detail": "high"}
+        self.write(SID, [
+            {"timestamp": self.at(10), "type": "session_meta", "payload": {"id": SID, "session_id": SID}},
+            self.item(10, {"type": "message", "id": "msg_u", "role": "user", "content": [image]}),
+            self.item(11, {"type": "message", "id": "msg_a", "role": "assistant", "content": []}),
+            self.usage(11, "resp_1")])
+        with mock.patch.dict(os.environ, {"CODEX_HOME": str(self.root / "codex-home")}):
+            [request] = CodexBackend().export_turn(codex_context(self.root, "app-server"), SID, self.epoch(10),
+                                                   self.epoch(11))["main"]["requests"]
+        self.assertEqual(request["request"]["input"][0]["content"], [image])  # Sent with its detail.
+        self.assertIn("工具定义", request["not_recorded"][0])
+
+
 FORK = "44444444-4444-4444-8444-444444444444"
 
 
@@ -1063,7 +1068,7 @@ class CodexHandoffSummaryTests(unittest.TestCase):
                 with handoff.HandoffHome(self.ctx.state_dir, dict(os.environ)) as env:
                     result = handoff.summarize(self.ctx, SID, "写交接摘要", env, **kwargs)
             else:
-                result = CodexBackend().handoff_summary(self.ctx, SID, "写交接摘要", **kwargs)
+                result = CodexBackend().handoff_summary(self.ctx, SID, "写交接摘要", redact=False, **kwargs)
         return result, rpc
 
     def test_the_summary_is_an_ephemeral_read_only_fork_with_no_tool(self):
@@ -1128,113 +1133,14 @@ class CodexHandoffSummaryTests(unittest.TestCase):
         self.assertTrue(rpc.closed)
         self.assertEqual(list((self.ctx.state_dir / "tmp").glob("codex-handoff-*")), [])
 
-    def test_a_gateway_that_is_down_gives_up_at_the_handshake_or_the_first_sign_not_the_whole_limit(self):
-        """T884 A12: a model that shows no output within FIRST_SECONDS of turn/start (Codex retrying a lost connection says
-        so with willRetry errors), or an app server whose own answer takes past HANDSHAKE_SECONDS, gives the summary up at
-        once; the new turn does not wait SUMMARY_SECONDS."""
+    def test_a_redacted_topic_or_a_session_that_is_no_thread_sends_nothing(self):
         from covey.backends.codex import handoff
-        from covey.backends.codex.rpc import RpcError
-        self.assertEqual((handoff.FIRST_SECONDS, handoff.HANDSHAKE_SECONDS), (30, 30))
-        retrying = {"method": "error", "params": {"threadId": FORK, "turnId": TURN, "willRetry": True,
-                                                  "error": {"message": "stream disconnected", "codexErrorInfo": {
-                                                      "responseStreamConnectionFailed": {"httpStatusCode": None}}}}}
-        rpc = ForkRpc([retrying], start_sid=FORK)
-        rpc.events = queue.Queue()
-        rpc.events.put(retrying)  # Then nothing: no bridge/closed either.
-        with mock.patch.object(handoff, "AppServer", return_value=rpc):
-            started = time.monotonic()
-            self.assertEqual(handoff.summarize(self.ctx, SID, "写", dict(os.environ), seconds=20, first_seconds=0.3),
-                             ("", "原模型 0.3 秒没有回应（网关可能断开）"))
-            self.assertLess(time.monotonic() - started, 5)
-        self.assertTrue(rpc.closed)
-        # A reasoning item started in time: the model answers, the summary is read to its end.
-        reasoning = {"method": "item/started", "params": {"threadId": FORK, "turnId": TURN,
-                                                          "item": {"id": "r", "type": "reasoning"}}}
-        (text, outcome), _ = self.summarize([reasoning, fork_item("f", "摘要"), fork_done()], direct=True,
-                                            first_seconds=5)
-        self.assertEqual((text, outcome), ("摘要", "写好了"))
-
-        class SlowServer(ForkRpc):
-            timeouts = []
-
-            def request(self, method, params, timeout=30):
-                SlowServer.timeouts.append((method, timeout))
-                if method == "initialize":
-                    raise RpcError(f"{method} response timed out; delivery is unknown")
-                return super().request(method, params, timeout)
-        slow = SlowServer([], start_sid=FORK)
-        with mock.patch.object(handoff, "AppServer", return_value=slow):
-            self.assertEqual(handoff.summarize(self.ctx, SID, "写", dict(os.environ)), ("", "Codex 30 秒没有回应"))
-        self.assertEqual(SlowServer.timeouts[0][0], "initialize")
-        self.assertLessEqual(SlowServer.timeouts[0][1], handoff.HANDSHAKE_SECONDS)
-        self.assertTrue(slow.closed)
-
-    def test_a_session_that_is_no_thread_sends_nothing(self):
-        from covey.backends.codex import handoff
+        from covey.backends.codex.bridge import NOT_REDACTED
         with mock.patch.object(handoff, "AppServer") as server:
-            self.assertEqual(CodexBackend().handoff_summary(self.ctx, "not-a-thread", "写"), ("", "原会话标识不对"))
+            self.assertEqual(CodexBackend().handoff_summary(self.ctx, SID, "写", redact=True), ("", NOT_REDACTED))
+            self.assertEqual(CodexBackend().handoff_summary(self.ctx, "not-a-thread", "写", redact=False),
+                             ("", "原会话标识不对"))
         server.assert_not_called()
-
-    def test_prompt_notes_align_bg_boundary_with_sandbox_and_topic_gate(self):
-        from covey.core.harness import CONSULT, LEAD, PROXY, READ, TOOL_LIMIT
-
-        backend = CodexBackend()
-        # Codex's own tools only: which way to run a long command is the rules' wait line, said once (app/prompts.py
-        # long_wait), and a turn in a sandbox of its own is never told of covey bg at all (app/turns/runs.py _bg_allowed).
-        for sandbox in ("danger-full-access", "workspace-write", "read-only"):
-            note, = backend.prompt_notes(dataclasses.replace(self.ctx, options={"sandbox": sandbox}))
-            self.assertIn("sleep_tool", note, sandbox)
-            for words in ("covey bg", "revisit", "几分钟以上"):
-                self.assertNotIn(words, note, sandbox)
-        ws_note, = backend.prompt_notes(dataclasses.replace(self.ctx, options={"sandbox": "workspace-write"}))
-        self.assertIn("子进程也会被结束", ws_note)
-        for limit in (CONSULT, LEAD, READ, PROXY):
-            self.assertEqual(backend.prompt_notes(dataclasses.replace(self.ctx, options={TOOL_LIMIT: limit})), (), limit)
-        self.assertEqual(backend.prompt_notes(dataclasses.replace(self.ctx, device="gpu1")), ())
-
-    def test_local_turns_disable_login_shell_and_snapshot_to_preserve_covey_bin_path(self):
-        from covey.backends.codex import appserver
-        from covey.core import home as covey_home
-        from covey.core.harness import CONSULT, EXTERNAL, LEAD, PROXY, READ, TOOL_LIMIT
-
-        cases = [
-            {},
-            {"sandbox": "danger-full-access"},
-            {"sandbox": "workspace-write"},
-            {"sandbox": "read-only"},
-            {TOOL_LIMIT: CONSULT},
-            {TOOL_LIMIT: READ},
-            {TOOL_LIMIT: LEAD},
-            {TOOL_LIMIT: PROXY},
-            {"model_provider": "gw"},
-            {EXTERNAL: {"dir": "/out", "home": "/h"}},
-        ]
-        for options in cases:
-            with self.subTest(options=options):
-                flags = appserver.server_flags(dataclasses.replace(self.ctx, options=options))
-                for flag in appserver.LOCAL_SHELL_FLAGS:
-                    self.assertIn(flag, flags)
-                    self.assertEqual(flags[flags.index(flag) - 1], "-c")
-
-        # Remote device turns do not inject hub <COVEY_DATA_HOME>/bin and keep remote login-shell settings intact.
-        remote_flags = appserver.server_flags(dataclasses.replace(self.ctx, device="gpu1", remote_workdir="/remote"))
-        for flag in appserver.LOCAL_SHELL_FLAGS:
-            self.assertNotIn(flag, remote_flags)
-
-        # End-to-end argv + env handoff through CodexBackend.run keeps <COVEY_DATA_HOME>/bin first on PATH.
-        seen = []
-        rpc = FakeRpc([finished()])
-
-        def factory(argv, cwd, env, **kwargs):
-            seen.append((argv, env))
-            return rpc
-
-        with mock.patch("covey.backends.codex.appserver.AppServer", side_effect=factory):
-            CodexBackend().run(RunRequest(dataclasses.replace(self.ctx, options={"sandbox": "workspace-write"}), "probe"))
-        argv, env = seen[0]
-        self.assertEqual(env["PATH"].split(os.pathsep)[0], str(covey_home.bin_dir()))
-        for flag in appserver.LOCAL_SHELL_FLAGS:
-            self.assertIn(flag, argv)
 
     def test_failed_run_without_turn_error_emits_redacted_stderr_to_backend_failure(self):
         from covey.backends.codex import appserver
@@ -1275,4 +1181,3 @@ class CodexHandoffSummaryTests(unittest.TestCase):
         self.assertEqual(failures[0]["code"], "transport_error")
         self.assertEqual(failures[0]["exit_code"], 1)
         self.assertIn("ERROR upstream gateway 502", failures[0]["stderr"])
-        self.assertIn("upstream detail token=sk-secret123456", failures[0]["stderr"])

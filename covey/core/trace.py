@@ -3,27 +3,26 @@ snapshot a task record keeps and restores, and the turn's token usage (turn_usag
 or reasoning bodies. cards/trace_view.py draws it."""
 import copy
 import time
-from covey.core import card_limits
-from covey.core.protocol import AGENT_ENDED, AGENT_LIVE, COMPACT_STEP, STEP_ENDED, STEP_TITLES
+from covey.core.protocol import AGENT_ENDED, AGENT_LIVE, STEP_ENDED, STEP_TITLES
 from covey.core.text import only_names, safe_text
 from covey.core.ttft import SOURCES
 from covey.core.usage import non_negative_int, number, rate
 
 
-TRACE_BYTES = card_limits.TRACE_BYTES  # The process panel's size in bytes of JSON, which a trace's snapshot carries.
+TRACE_BYTES = 24000  # The process panel's size in bytes of JSON, which a trace's snapshot carries.
 # A step that writes this task's checkpoint file (outside the workspace; the bridge rules require it).
 # Codex's python heredoc doing so read as an opaque file edit under "不要修改任何文件".
 CHECKPOINT_STEP = "更新检查点"
 CHECKPOINT_TOOLS = {"bash", "edit", "write", "multiedit"}  # Codex commands and file changes; Claude's tools.
 USAGE_FIELDS = ("input_tokens", "cache_read_tokens", "cache_write_tokens", "output_tokens")
 # The main task's latest request (its input and output) and its model's window: the context the next
-# turn resumes with (the 上下文 tile; the butler's compaction threshold reads it, app/butler/butler.py).
+# turn resumes with (the 上下文 tile; the butler's compaction threshold reads it, app/butler.py).
 CONTEXT_FIELDS = ("context_tokens", "context_window")
 SUBTASK_ROWS = 5  # Up to this many subtasks are listed one by one; more are summed per level.
 SUBTASK_LEVELS = 10  # Deeper levels are summed into the last one.
 STAGE_NOTE_CHARS = 300  # A 进展说明 at least this long is a report of the turn (stage_notes), not a passing line.
 STAGE_HEADING = "**这一轮中途的汇报**"
-# The note a task runner writes when a Bridge that restarted adopts it (app/turns/detached.py adopt_runners, app/runner_ipc.py):
+# The note a task runner writes when a Bridge that restarted adopts it (app/detached.py adopt_runners, app/runner_ipc.py):
 # its id is this and the time of the restart in whole epoch seconds ("bridge-restart-1793790000"), its title the
 # Bridge's (cards/trace_view.py BRIDGE_NOTE). Every release writes it so.
 RESTART_NOTE = "bridge-restart-"
@@ -38,7 +37,7 @@ def reduce_subtask_usage(data):
     agents = data.get("agents")
     if not isinstance(agents, dict):
         return None
-    levels, rows = {}, []
+    levels, rows, by_model = {}, [], {}
     for agent in agents.values():
         if not isinstance(agent, dict):
             return None
@@ -52,9 +51,18 @@ def reduce_subtask_usage(data):
         bucket["count"] += 1
         for key in USAGE_FIELDS:
             bucket[key] = None if bucket[key] is None or counts[key] is None else bucket[key] + counts[key]
+        raw_model = agent.get("model")
+        if isinstance(raw_model, str) and raw_model.strip() and counts["output_tokens"] is not None:
+            m_key = raw_model.strip()[:200]
+            if m_key in by_model or len(by_model) < 16:
+                m_bucket = by_model.setdefault(m_key, {key: 0 for key in USAGE_FIELDS})
+                for key in USAGE_FIELDS:
+                    m_bucket[key] += counts[key] or 0
         rows.append({"name": str(agent.get("name") or "子任务")[:80], "level": level, **counts})
     report = {"count": len(rows), "levels": [levels[level] for level in sorted(levels)],
               "unreported": non_negative_int(data.get("unreported")) or 0, "pending": non_negative_int(data.get("pending")) or 0}
+    if by_model:
+        report["models"] = by_model
     if len(rows) <= SUBTASK_ROWS:
         report["agents"] = sorted(rows, key=lambda row: row["level"])
     return report
@@ -131,6 +139,8 @@ class ToolTrace:
         self.checkpoint = ""
         # The root's subtask usage report (reduce_subtask_usage); None in a child or an older snapshot.
         self.subtask_usage = None
+        # A redacted topic's turn: {terms, hits, requests} from its ``redaction`` event; None otherwise.
+        self.redaction = None
         # The id of the model the main task ran, when its backend says (token_usage ``model``: Claude's).
         self.model = None
 
@@ -147,6 +157,8 @@ class ToolTrace:
                     "agents": copy.deepcopy(self.agents), "children": {sid: c.snapshot() for sid, c in self.children.items()}}
         if self.subtask_usage is not None:
             snapshot["subtask_usage"] = copy.deepcopy(self.subtask_usage)
+        if self.redaction is not None:
+            snapshot["redaction"] = dict(self.redaction)
         for key in CONTEXT_FIELDS:
             if getattr(self, key, None):
                 snapshot[key] = getattr(self, key)
@@ -187,13 +199,8 @@ class ToolTrace:
         trace.stopped = data.get("stopped") is True
         usage = data.get("subtask_usage")
         trace.subtask_usage = copy.deepcopy(usage) if isinstance(usage, dict) else None
+        trace.accept("redaction", data.get("redaction") or {})
         return trace
-
-    def compactions(self) -> int:
-        """How many times the main task's context was compacted in this turn (its ``context_compaction`` steps that ended
-        well: before the turn when the Bridge asked, or within it); a subtask's own do not count. The job record's
-        ``compactions`` (app/clicks/interaction.py): the next turn sends its rules whole after one (app/memory/rules_sent.py)."""
-        return sum(1 for step in self.steps.values() if step.get("title") == COMPACT_STEP and step.get("status") == "done")
 
     def tree(self):
         """This trace and each subtask below it, at any depth, once (a nested subtask is also the root's child)."""
@@ -252,12 +259,14 @@ class ToolTrace:
             self.ttft_seconds, self.ttft_source = seconds, source
             return True
         if kind == "token_usage":
-            if isinstance(data.get("model"), str) and data["model"]:
+            model_changed = False
+            if isinstance(data.get("model"), str) and data["model"] and data["model"][:200] != self.model:
                 self.model = data["model"][:200]
+                model_changed = True
             total = data.get("output_tokens")
             if type(total) is int and total >= 0:
                 if total < (getattr(self, "output_tokens", None) or 0):
-                    return False
+                    return model_changed
                 self.output_tokens = total
                 if "input_tokens" in data:
                     incoming = data["input_tokens"]
@@ -280,11 +289,19 @@ class ToolTrace:
                     if type(value) is int and value > 0:
                         setattr(self, key, value)
                 return True
+            return model_changed
         if kind == "subtask_usage":
             report = reduce_subtask_usage(data)
             if report is None or report == self.subtask_usage:
                 return False
             self.subtask_usage = report
+            return True
+        if kind == "redaction":
+            # Counts only: the terms themselves never reach a card.
+            counts = {key: non_negative_int(data.get(key)) for key in ("terms", "hits", "requests")}
+            if None in counts.values() or counts == self.redaction:
+                return False
+            self.redaction = counts
             return True
         if kind == "trace_finished":
             self.finish()

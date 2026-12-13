@@ -23,7 +23,7 @@ AGY_BUILTIN_COMMANDS: tuple[tuple[str, str], ...] = (
     ("teamwork", "组建多 Agent 团队协作完成大型项目"),
     ("grill-me", "通过交互式提问对齐方案与设计细节"),
     ("compact", "压缩并总结当前对话上下文，释放上下文窗口"),
-    ("schedule", "设置一次性定时器或周期任务"),
+    ("schedule", "设置一次性定时器或周期性定时任务"),
     ("browser", "打开内置浏览器访问网页或交互操作 Web 应用"),
     ("learn", "总结本次经验与偏好，沉淀为长期规则"),
 )

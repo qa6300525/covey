@@ -12,32 +12,26 @@ import sys
 import tempfile
 from pathlib import Path
 
-from covey.backends.claude import subagents, tool_guard, upstream
+from covey.backends.claude import redaction, subagents, tool_guard
 from covey.backends.claude.sessions import ClaudeSessionStore, claude_projects_root
-from covey.core.harness import CONSULT, EXTERNAL, LEAD, PROXY, READ, TOOL_LIMIT, TOOL_NOTES
-from covey.core import device_tools, exec_targets, plugin_inject
-from covey.core.browser_client import MCP_SERVER as BROWSER_SERVER
-from covey.core import home as homes
+from covey.core import exec_targets
+from covey.core.harness import CONSULT, LEAD, LOOK, PROXY, READ, TOOL_LIMIT, TOOL_NOTES
 from covey.core.process import device_of
-from covey.core.tool_limits_map import DEVICE_TOOLS, bridge_tools, limit as tool_limit
 
 # No MCP server at all: the catalog's probe, and a turn held to READ, PROXY or CONSULT (none of the owner's MCP servers).
 NO_MCP = ["--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}']
-# A READ, CONSULT or LEAD turn's tools (core/tool_limits_map.py READING): a project lead's (app/project/project_lead.py) keeps
-# its Bridge tools. Those without a shell (READ_TOOLS alone, core/tool_limits_map.py DEVICE_TOOLS), so without covey device,
-# have the device channel's reading tools from their ``bridge_workspace`` server (core/device_tools.py). A CONSULT one gets
-# no MCP server at all.
+# A READ, CONSULT or LEAD turn's tools (core/harness.py): a project lead's (app/project_lead.py) keeps its Bridge tools.
 READ_TOOLS = ("Read", "Grep", "Glob")
 REMOTE_TOOLS = ("Read", "Write", "AskUserQuestion")
 REMOTE_READ_ONLY_TOOLS = ("Read",)
+FILE_TOOLS = ("Edit", "Write", "NotebookEdit")  # What a LOOK turn goes without: Claude Code's tools that change files.
 NO_AUTO_MEMORY = "CLAUDE_CODE_DISABLE_AUTO_MEMORY"  # Claude Code's auto memory off for the one process (turn_env).
 MCP_TOOL_TIMEOUT = "MCP_TOOL_TIMEOUT"  # Per-call MCP timeout in milliseconds for remote-execution turns (turn_env).
 # Claude Code's own scheduled tasks (CronCreate) off for every turn (turn_env): a durable one goes into the working
 # directory's .claude/scheduled_tasks.json under that directory's one scheduler lock, which the next Claude Code started in
 # the directory takes over once its holder is gone (2.1.331: "recovering stale scheduler lock"); a turn's process is gone
 # when the turn ends, and the topics, the butler and the leads share their directories: another turn would run a task one
-# made, with its own tools and limits (as agy took over the conversations of the turns beside it, T1167). Covey has its own
-# (到点回来看, 周期任务).
+# made, with its own tools and limits (T1167). Covey has its own (到点回来看, 周期任务).
 NO_CRON = "CLAUDE_CODE_DISABLE_CRON"
 CONTEXT_FILE = "claude-turn.md"
 REMOTE_MCP_BRIDGE = Path(exec_targets.__file__).with_name("remote_mcp_bridge.py")
@@ -57,7 +51,7 @@ REMOTE_RULES_TEMPLATE = """# 远端执行模式（大脑在本机 · 执行环�
 
 REMOTE_RULES_READ_ONLY_TEMPLATE = """# 远端只读执行模式（大脑在本机 · 只读访问 {node}）
 
-当前话题运行在 **远端只读模式（READ / LEAD）**：
+当前话题运行在 **远端只读模式（READ / LEAD / LOOK）**：
 - 推理运行在本机，**远端节点 `{node}`**{root_hint} 仅开放只读 MCP 工具（`mcp__win_exec__win_info` / `win_list` / `win_read` / `win_grep` / `win_pull_file`）。
 - **严禁**任何远端或本机写入、编辑或命令执行（`win_write`、`win_edit`、`win_exec` 与本机写/命令工具均已被移除并硬拦截）。
 """
@@ -67,14 +61,11 @@ def remote_resolution(ctx):
     """Resolve ``(target, config_error)`` for ``ctx.workdir``; skips devices, CONSULT and PROXY turns."""
     if ctx is None:
         return None, ""
-    workdir = getattr(ctx, "workdir", None)
-    if not workdir:
-        return None, ""
     options = getattr(ctx, "options", None) or {}
     limit = options.get(TOOL_LIMIT)
     if device_of(ctx) or limit in (CONSULT, PROXY):
         return None, ""
-    return exec_targets.resolve(workdir)
+    return exec_targets.resolve(getattr(ctx, "workdir", None))
 
 
 def remote_target(ctx):
@@ -86,7 +77,7 @@ def remote_target(ctx):
 def remote_read_only(ctx) -> bool:
     """Whether a remote-execution Claude Code turn is restricted to read-only tools."""
     options = getattr(ctx, "options", None) or {}
-    return options.get(TOOL_LIMIT) in (READ, LEAD)
+    return options.get(TOOL_LIMIT) in (READ, LEAD, LOOK)
 
 
 def _write_mode_0600(path: Path, text: str) -> None:
@@ -211,74 +202,6 @@ def remote_turn_files(ctx, *, checkpoint_path: str = "", read_only: bool | None 
         return
     with RemoteTurnFiles(ctx, target, checkpoint_path=checkpoint_path, read_only=read_only) as files:
         yield target, files
-# The instruction files of a topic that keeps off this machine's files (``options[EXTERNAL]``) that its turn's
-# ``claudeMdExcludes`` leaves out (``md_excludes``): these in the home, the top-level ones in each directory above it. Never a
-# ``.claude/`` above the home: under the user's HOME that is ~/.claude/CLAUDE.md, the user's own (its
-# CLAUDE_CODE_DISABLE_CLAUDE_MDS would drop that too: T923 VERIFY-P1 V2).
-HOME_MDS = ("AGENTS.md", "CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md", ".claude/rules/**")
-ABOVE_MDS = ("AGENTS.md", "CLAUDE.md", "CLAUDE.local.md")
-# Claude Code hooks an extension's ``claude_turn`` (core/extensions.py) gives the turn: event name -> matcher groups, as
-# Claude Code's settings write them. Each package puts its own here; backends/claude/bridge.py merges every package's by
-# event (merge_hooks) and they go into the turn's one --settings, never on a 代答 turn (its hooks are its tool guard's alone)
-# or a CONSULT one (it keeps nothing it was given). A hook's command runs where that Claude Code runs: on the device, for a
-# device's turn. After Wyu981011/covey 50fc367e (its second half).
-TURN_HOOKS = "claude_turn_hooks"
-
-
-def merge_hooks(*given) -> dict:
-    """The hooks tables of ``given`` (each {event: [matcher group, ...]} or empty) merged by event: an event's groups in the
-    order given, none replacing another's. ValueError for a table of another shape."""
-    merged = {}
-    for hooks in given:
-        if not hooks:
-            continue
-        if not isinstance(hooks, dict) or not all(isinstance(event, str) and isinstance(groups, (list, tuple))
-                                                  for event, groups in hooks.items()):
-            raise ValueError(f"{TURN_HOOKS} must map a Claude Code hook event to a list of matcher groups, got {hooks!r}")
-        for event, groups in hooks.items():
-            merged.setdefault(event, []).extend(groups)
-    return merged
-
-
-def home_hooks(ctx) -> dict:
-    """The home-search hook (backends/claude/tool_guard.py) of a turn started from the home its topic works from
-    (core/home.py ``of``: the one a topic that started in the home started in, so a service moved to another home keeps
-    it; the service's --workdir for any other): no Bash, Grep or Glob call of it walks the whole home unbounded. Empty
-    for a turn in another directory, or on a device (the hook would run there, where this machine's script is not)."""
-    if getattr(ctx, "device", "") or not getattr(ctx, "default_workdir", None) or not getattr(ctx, "workdir", None):
-        return {}
-    home = homes.of(ctx)
-    try:
-        started_there = Path(ctx.workdir).resolve() == Path(home).resolve()
-    except (OSError, RuntimeError):
-        return {}
-    return tool_guard.home_search_settings(home) if started_there else {}
-
-
-def md_excludes(ctx) -> list:
-    """The ``claudeMdExcludes`` of a turn of a topic that keeps off this machine's files (``options[EXTERNAL]``): the home's
-    own instruction files (``HOME_MDS``) and the top-level ones of every directory above it (``ABOVE_MDS``), by its path as
-    given and its real path; [] for any other turn. A home that is the user's own HOME keeps its ``.claude/`` (the user's
-    CLAUDE.md, ``user_claude``). A repository's own files are elsewhere and load as before."""
-    found = ctx.options.get(EXTERNAL) or {}
-    if not isinstance(found, dict) or not found.get("home"):
-        return []
-    users = user_claude()
-    out = []
-    for form in dict.fromkeys((os.path.normpath(str(found["home"])), os.path.realpath(str(found["home"])))):
-        home = Path(form)
-        out += [str(home / name) for name in HOME_MDS
-                if not (name.startswith(".claude/") and os.path.realpath(home / ".claude") in users)]
-        out += [str(folder / name) for folder in home.parents for name in ABOVE_MDS]
-    return list(dict.fromkeys(out))
-
-
-def user_claude() -> set:
-    """The real paths of the user's own Claude Code directory (``CLAUDE_CONFIG_DIR``, ``~/.claude``)."""
-    found = {os.path.realpath(os.path.join(os.path.expanduser("~"), ".claude"))}
-    if os.environ.get("CLAUDE_CONFIG_DIR"):
-        found.add(os.path.realpath(os.environ["CLAUDE_CONFIG_DIR"]))
-    return found
 
 
 def stream_argv(backend, ctx, session_id=None, *, catalog=False, instructions="", remote_files=None):
@@ -306,6 +229,14 @@ def stream_argv(backend, ctx, session_id=None, *, catalog=False, instructions=""
             "",
         ]
     else:
+        if remote_files is None:
+            target, config_error = remote_resolution(ctx)
+            if config_error:
+                raise RemoteConfigError(config_error)
+            if target is not None:
+                raise RemoteConfigError(
+                    f"远端执行目标 {target.node} 未注入安全配置，这一轮没有开始；不会回退到本机执行。"
+                )
         if session_id:
             argv += ["--resume", session_id]
             if ctx.options.get("resume_at"):
@@ -319,26 +250,18 @@ def stream_argv(backend, ctx, session_id=None, *, catalog=False, instructions=""
                 argv += ["--resume-session-at", ctx.options["fork_at"]]
             argv += ["--fork-session"]
         if instructions:
-            # On every invocation; a resumed session keeps its first one's (app/turns/sessions.py marks those).
+            # On every invocation; a resumed session keeps its first one's (app/sessions.py marks those).
             argv += ["--append-system-prompt", instructions]
-        resolver = getattr(backend, "resolve_argv_settings", None)
-        model, effort = resolver(ctx) if callable(resolver) else (ctx.model, ctx.effort)
-        if effort in ("none", "minimal") and ctx.options.get("claude_provider_handled"):
-            effort = ""
-        if model:
-            argv += ["--model", model]
-        if effort:
-            argv += ["--effort", effort]
+        if ctx.model:
+            argv += ["--model", ctx.model]
+        if ctx.effort:
+            argv += ["--effort", ctx.effort]
         if ctx.skip_permissions:
             argv += ["--dangerously-skip-permissions"]
-        if remote_files is None:
-            _, cfg_err = remote_resolution(ctx)
-            if cfg_err:
-                raise RemoteConfigError(cfg_err)
-        limit = tool_limit(ctx)
+        limit = ctx.options.get(TOOL_LIMIT)
         if remote_files is not None:
             # Remote-execution turn: mount only win_exec (+ optional Bridge MCP) strictly, strip local shell/file/agent
-            # built-ins, skip Explore/Bash subagents, and enforce fail-closed PreToolUse guard hook alongside upstream relay.
+            # built-ins, skip Explore/Bash subagents, and enforce fail-closed PreToolUse guard hook alongside redaction.
             config = remote_files.mcp_config()
             argv += [
                 "--strict-mcp-config",
@@ -346,23 +269,16 @@ def stream_argv(backend, ctx, session_id=None, *, catalog=False, instructions=""
                 "--allowedTools", ",".join("mcp__" + name for name in config.get("mcpServers", {})),
                 "--tools", ",".join(REMOTE_READ_ONLY_TOOLS if remote_files.read_only else REMOTE_TOOLS),
             ]
-            settings = upstream.settings(ctx)
+            settings = redaction.settings(ctx)
             # Explicitly keep hooks enabled so host ~/.claude/settings.json cannot disable PreToolUse guard.
             settings["disableAllHooks"] = False
             settings["hooks"] = remote_files.hooks_settings()
             argv += ["--settings", json.dumps(settings, ensure_ascii=False)]
         else:
-            # A lead's or read turn that may use the devices: their reading tools (core/device_tools.py), after its Bridge tools.
-            devices = device_tools.server(ctx, DEVICE_TOOLS)
-            effective_mcp = plugin_inject.effective_mcp_config(ctx)
-            if effective_mcp and bridge_tools(ctx):
-                # Core Bridge tools and allowed plugin MCP servers beside the user's own MCP servers, each allowed without
-                # asking; plugin MCPs are already stripped on CONSULT/PROXY/READ and ordered after bridge/bridge_workspace.
-                servers = dict(effective_mcp.get("mcpServers") or {})
-                if devices:
-                    servers["bridge_workspace"] = devices
-                meta = ctx.options.get(plugin_inject.MCP_META_OPTION)
-                config = {**effective_mcp, "mcpServers": plugin_inject.ordered_mcp_servers(servers, meta if isinstance(meta, dict) else {})}
+            if ctx.options.get("mcp_config") and limit != CONSULT:
+                # The butler's turn (the app sets it): its Bridge tools beside the user's own MCP servers, each
+                # allowed without asking. Every other run has none of this.
+                config = ctx.options["mcp_config"]
                 argv += ["--mcp-config", json.dumps(config, ensure_ascii=False, separators=(",", ":")),
                          "--allowedTools", ",".join("mcp__" + name for name in config.get("mcpServers", {}))]
             if limit == CONSULT:
@@ -371,37 +287,25 @@ def stream_argv(backend, ctx, session_id=None, *, catalog=False, instructions=""
                 # here, the last word before the CLI starts. No shell, so no write and no network; no AskUserQuestion either.
                 argv += ["--tools", ",".join(READ_TOOLS), *NO_MCP]
             elif limit in (READ, PROXY):
-                # Its tools narrowed (core/harness.py TOOL_LIMIT), with none of the owner's MCP servers; plugin MCPs are
-                # stripped in effective_mcp so PROXY/READ never bypass --strict-mcp-config.
+                # Its tools narrowed (core/harness.py TOOL_LIMIT), with none of the owner's MCP servers; a turn with Bridge
+                # tools of its own (the butler's, a lead's) is never one of these.
                 argv += ["--tools", ",".join(READ_TOOLS if limit == READ else tool_guard.TOOLS)]
-                if devices and not effective_mcp:
-                    argv += ["--strict-mcp-config", "--mcp-config",
-                             json.dumps({"mcpServers": {"bridge_workspace": devices}}, ensure_ascii=False, separators=(",", ":")),
-                             "--allowedTools", "mcp__bridge_workspace"]
-                else:
-                    argv += [] if effective_mcp else NO_MCP
+                argv += [] if ctx.options.get("mcp_config") else NO_MCP
+            elif limit == LOOK:
+                # No tool that changes files, in its subagents too; its shell stays for read-only commands.
+                argv += ["--disallowedTools", ",".join(FILE_TOOLS)]
             elif limit == LEAD:
-                # A project's lead (core/harness.py LEAD, app/project/project_lead.py): Claude Code's own tools narrowed to reading; the
+                # A project's lead (core/harness.py LEAD, app/project_lead.py): Claude Code's own tools narrowed to reading; the
                 # MCP tools above (its Bridge tools) are not among the built-in ones --tools names, so they stay.
                 argv += ["--tools", ",".join(READ_TOOLS)]
             # Its subagents' read-only Explore on Haiku (backends/claude/subagents.py), unless the setting says "same" or
             # the app sets the subagents' model (a retry after a refusal).
             argv += subagents.argv(ctx)
-            # One --settings: a turn an extension's hook gave a relay (backends/claude/upstream.py), its compaction included,
-            # talks to the model through it;
-            # a 代答 turn's shell and edit tools go through its PreToolUse hook (backends/claude/tool_guard.py); a turn started
-            # from the home has the home-search hook (home_hooks), ahead of the extensions' (TURN_HOOKS), in any but a CONSULT one; a topic that keeps off this machine's files leaves the home's
-            # instruction files out (``md_excludes``).
-            settings = upstream.settings(ctx)
-            excluded = md_excludes(ctx)
-            if excluded:
-                settings["claudeMdExcludes"] = excluded
+            # One --settings: a redacted topic's turn, its compaction included, talks to the model through the term relay;
+            # a 代答 turn's shell and edit tools go through its PreToolUse hook (backends/claude/tool_guard.py).
+            settings = redaction.settings(ctx)
             if limit == PROXY:
                 settings["hooks"] = tool_guard.settings(ctx.options.get(TOOL_NOTES, ""))
-            elif limit != CONSULT:
-                hooks = merge_hooks(home_hooks(ctx), ctx.options.get(TURN_HOOKS))
-                if hooks:
-                    settings["hooks"] = hooks
             argv += ["--settings", json.dumps(settings, ensure_ascii=False)] if settings else []
     return backend.wrap_argv(argv, ctx)
 
@@ -424,27 +328,12 @@ def turn_env(ctx, env, *, remote_target=None):
     (its Bridge tools in ``ctx.options["mcp_config"]``) loads every tool with the session instead of finding them
     through tool search, as Persona's assistant does: a Bridge tool called beside that search went out with no
     arguments and was refused (the first call of topic_start and of topic_send). Its subagents' model as
-    backends/claude/subagents.py says. A 代答 turn neither reads nor writes Claude Code's own memory (``NO_AUTO_MEMORY``):
-    the repository's MEMORY.md is every topic's of that workspace, and what such a turn said must reach none of them, nor
-    what they noted reach it (docs/proxy.md). Nor does a turn an extension's hook put behind a relay
-    (backends/claude/upstream.py ``settings``), as before 敏感词脱敏 was taken out, when its relay and the term relay
-    shared the one setting. Claude Code's own scheduled tasks are off for every turn (``NO_CRON``)."""
+    backends/claude/subagents.py says."""
     child = {**subagents.turn_env(ctx, env), "CLAUDE_CODE_EMIT_SESSION_STATE_EVENTS": "1",
              "CLAUDE_CODE_SDK_READS_SESSION_STATE": "1", NO_CRON: "1"}
-    effective_mcp = plugin_inject.effective_mcp_config(ctx)
-    if (effective_mcp and bridge_tools(ctx)) or remote_target is not None:
-        meta = ctx.options.get(plugin_inject.MCP_META_OPTION)
-        plugin_meta = meta if isinstance(meta, dict) else {}
-        servers = (effective_mcp or {}).get("mcpServers") or {}
-        # The browser tools are found through tool search like a lazy plugin's; the Bridge's own tools load with the session.
-        needs_eager = remote_target is not None or any(
-            (name not in plugin_meta and name != BROWSER_SERVER)
-            or (isinstance(plugin_meta.get(name), dict) and plugin_meta[name].get("eager_hint") == "eager")
-            for name in servers
-        )
-        if needs_eager:
-            child["ENABLE_TOOL_SEARCH"] = "false"
-    if tool_limit(ctx) == PROXY or upstream.settings(ctx) or remote_target is not None:
+    if (ctx.options.get("mcp_config") and ctx.options.get(TOOL_LIMIT) != CONSULT) or remote_target is not None:
+        child["ENABLE_TOOL_SEARCH"] = "false"
+    if ctx.options.get(TOOL_LIMIT) == PROXY or remote_target is not None:
         child[NO_AUTO_MEMORY] = "1"
     if remote_target is not None:
         child[MCP_TOOL_TIMEOUT] = str(int(remote_target.timeout_seconds) * 1000)

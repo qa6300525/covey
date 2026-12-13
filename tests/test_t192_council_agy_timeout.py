@@ -129,7 +129,7 @@ class CouncilAgyTimeoutHardeningTests(unittest.TestCase):
                 patch.object(app_mc.agy_home, "signed_in", return_value=True),
                 patch.object(app_mc.agy_home, "ScratchHome", _FakeScratch),
                 patch.object(app_mc, "run_lines", side_effect=fake_run_lines),
-                patch.object(app_mc, "_agy_answer_of", return_value="观点一"),
+                patch.object(app_mc.agy_judge, "answer_of", return_value="观点一"),
                 patch.object(app_mc, "AGY_LAUNCH_STAGGER_SECS", 0.0),
             ):
                 ok1, txt1, code1 = app_mc.ask_council_model(
@@ -319,7 +319,7 @@ class CouncilAgyTimeoutHardeningTests(unittest.TestCase):
                 patch.object(app_mc.agy_home, "ScratchHome", return_value=contextlib.nullcontext(root)),
                 patch.object(app_mc.model_probe, "_executable", return_value=("/usr/bin/agy", root)),
                 patch.object(app_mc, "run_lines", side_effect=_forbidden_spawn),
-                patch.object(app_mc, "_agy_answer_of", return_value="unexpected"),
+                patch.object(app_mc.agy_judge, "answer_of", return_value="unexpected"),
                 ThreadPoolExecutor(max_workers=1) as pool,
             ):
                 fut = pool.submit(

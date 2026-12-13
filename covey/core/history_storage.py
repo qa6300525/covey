@@ -6,54 +6,15 @@ from __future__ import annotations
 import datetime as _dt
 import functools
 import gzip
-import hashlib
-import json
-import logging
-import re
 import threading
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-from covey.core import file_cache
-from covey.core.locks import resource_lock
+from covey.core import fast_json
+from covey.core.locks import resource_lock, shared_file_lock
 from covey.core.logs import append_private_text
-from covey.core.state import write_private_text
-
-_log = logging.getLogger(__name__)
-_SAFE_MESSAGE_ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
-FULL_TEXT_DIR = "messages"
-
-
-def save_full_text(history_path: Path, key: str, full_text: str) -> str:
-    """Persist lossless full text beside ``history_path`` under ``messages/<key>.md``; '' on empty text or write error."""
-    cleaned = str(full_text or "").strip()
-    if not cleaned:
-        return ""
-    raw_key = str(key or "").strip()
-    if raw_key and _SAFE_MESSAGE_ID.fullmatch(raw_key) and raw_key not in (".", ".."):
-        stem = raw_key
-    else:
-        stem = "msg-" + hashlib.sha256((raw_key or cleaned).encode("utf-8")).hexdigest()[:16]
-    target = Path(history_path).parent / FULL_TEXT_DIR / f"{stem}.md"
-    try:
-        if not target.exists():
-            write_private_text(target, cleaned + "\n")
-        return str(target)
-    except OSError as exc:
-        _log.warning("full message text not saved path=%s: %s", target, type(exc).__name__)
-        return ""
-
-
-def maybe_save_full_text(history_path: Path, key: str, shown: str, full_text: str) -> str:
-    """Save ``full_text`` beside ``history_path`` only when it carries meaningful content omitted from ``shown``."""
-    shown_norm = " ".join(str(shown or "").split())
-    full_norm = " ".join(str(full_text or "").split())
-    if not full_norm or full_norm == shown_norm:
-        return ""
-    if not (len(full_norm) > len(shown_norm) + 40 or shown_norm.endswith("…")):
-        return ""
-    return save_full_text(history_path, key, full_text)
+from covey.core.state import atomic_write_bytes, write_private_text
 
 
 class MaintenanceGate:
@@ -95,7 +56,7 @@ HISTORY_LOCK = MaintenanceGate()
 def history_locked(fn):
     @functools.wraps(fn)
     def wrapped(path, *args, **kwargs):
-        with HISTORY_LOCK.shared(), resource_lock('history', Path(path).absolute()):
+        with HISTORY_LOCK.shared(), resource_lock('history', Path(path).absolute()), shared_file_lock(path):
             return fn(path, *args, **kwargs)
     return wrapped
 
@@ -153,6 +114,64 @@ def history_lines(path: Path, newest_first=False):
         yield from chunk
 
 
+CHAT_ROLES = ("user", "assistant")
+
+
+def _chat_row(line: str | bytes) -> dict[str, Any] | None:
+    try:
+        row = fast_json.loads(line)
+    except ValueError:
+        return None
+    return row if isinstance(row, dict) and row.get("role") in CHAT_ROLES else None
+
+
+class NotThatRole(ValueError):
+    """``cut_history``'s row is not of the role it was asked for: nothing was cut."""
+
+
+def cut_history(path: Path, seq: int, *, role: str = "") -> tuple[list[dict[str, Any]], dict[str, Any], int]:
+    """Cut the history ``path`` before its ``seq``-th user or assistant row (from 1, the archived ones first, as
+    ``history_lines`` reads them), under the history's lock: the main file keeps every row before it, of every kind,
+    as it was written; the archive (``<file>.archive/``) is not touched. (the user and assistant rows before it, the
+    row at ``seq``, how many user and assistant rows went from it on). ValueError when there is no such row, or it is
+    in the archive; NotThatRole, nothing cut, when ``role`` is given and the row is not of it.
+
+    Before (app/web_local_ops.py edit_resend, T86 体检第 3 条) the cut read the archive and the main file without the lock,
+    wrote both back into the main file with the archive left in place (its rows read twice from then on), dropped the
+    rows of other kinds and put an empty line between every two."""
+    with HISTORY_LOCK.shared(), resource_lock('history', path.absolute()), shared_file_lock(path):
+        kept: list[dict[str, Any]] = []
+        for part in history_files(path)[:-1]:
+            opener = gzip.open if part.suffix == '.gz' else open
+            with opener(part, 'rt', encoding='utf-8', errors='replace') as handle:
+                kept.extend(row for row in map(_chat_row, handle) if row is not None)
+        if seq <= len(kept):
+            raise ValueError("要改的消息已经归档，不能回退到那里")
+        try:
+            with path.open('rb') as handle:
+                lines = handle.readlines()
+        except FileNotFoundError:
+            lines = []
+        count, cut, target, after = len(kept), None, None, 0
+        for index, line in enumerate(lines):
+            row = _chat_row(line)
+            if row is None:
+                continue
+            count += 1
+            if cut is None and count == seq:
+                cut, target = index, row
+            if cut is None:
+                kept.append(row)
+            else:
+                after += 1
+        if cut is None:
+            raise ValueError("找不到要修改的历史消息（可能已被更新或回退）")
+        if role and target.get("role") != role:
+            raise NotThatRole(f"the row is {target.get('role')}'s, not {role}'s")
+        atomic_write_bytes(path, b''.join(lines[:cut]))
+        return kept, target, after
+
+
 @history_locked
 def append_history(path: Path, role: str, content: str, event: dict[str, Any] | None = None) -> None:
     record: dict[str, Any] = {
@@ -181,20 +200,11 @@ def append_history(path: Path, role: str, content: str, event: dict[str, Any] | 
             "sender",
             "user_agent",
             "job_id",
-            "source_op",
-            "handoff_ref",
-            "full_text_path",
-            "plain_body",
         ):
             value = event.get(key)
             if value not in (None, "", [], {}):
                 record[key] = value
-    if role == "user" and not record.get("source_op"):
-        mid = str(record.get("message_id") or "")
-        if mid.startswith("web-") and len(mid) > 4:
-            record["source_op"] = mid[4:]
-    append_private_text(path, json.dumps(record, ensure_ascii=False) + "\n")
-    file_cache.drop(path)
+    append_private_text(path, fast_json.dumps_str(record) + "\n")
 
 
 def recent_history(path: Path, limit: int = 12) -> list[dict[str, Any]]:
@@ -205,7 +215,7 @@ def recent_history(path: Path, limit: int = 12) -> list[dict[str, Any]]:
         with closing(history_lines(path, newest_first=True)) as lines:
             for line in lines:
                 try:
-                    item = json.loads(line)
+                    item = fast_json.loads(line)
                 except ValueError:
                     continue
                 if not isinstance(item, dict):
@@ -228,11 +238,13 @@ def recent_rounds(path: Path, rounds: int) -> list[dict[str, Any]]:
         with closing(history_lines(path, newest_first=True)) as lines:
             for line in lines:
                 try:
-                    item = json.loads(line)
+                    item = fast_json.loads(line)
                 except ValueError:
                     continue
                 if not isinstance(item, dict):
                     continue
+                if item.get("type") in {"session_reset", "session_resume"}:
+                    break
                 if item.get("role") == "assistant":
                     if replies == rounds:
                         break
@@ -253,18 +265,31 @@ def drop_last_round(path: Path) -> list[str]:
     except OSError:
         return []
 
-    def role(line):
+    def kind(line):
         try:
-            item = json.loads(line)
+            item = fast_json.loads(line)
         except ValueError:
-            return None
-        if not isinstance(item, dict) or item.get("type") in {"session_reset", "session_resume"}:
-            return None
-        return item.get("role")
-    cut = len(lines)
-    while cut and role(lines[cut - 1]) == "assistant":
+            return "skip"
+        if not isinstance(item, dict):
+            return "skip"
+        if item.get("type") in {"session_reset", "session_resume"}:
+            return "boundary"
+        r = item.get("role")
+        return r if r in ("user", "assistant") else "skip"
+    scan = len(lines)
+    while scan and kind(lines[scan - 1]) == "skip":
+        scan -= 1
+    if not scan or kind(lines[scan - 1]) == "boundary":
+        return []
+    cut = scan
+    while cut and kind(lines[cut - 1]) == "assistant":
         cut -= 1
-    while cut and role(lines[cut - 1]) == "user":
+    peek = cut
+    while peek and kind(lines[peek - 1]) == "skip":
+        peek -= 1
+    if peek and kind(lines[peek - 1]) == "user":
+        cut = peek
+    while cut and kind(lines[cut - 1]) == "user":
         cut -= 1
     dropped = lines[cut:]
     if dropped:
@@ -277,29 +302,3 @@ def restore_rounds(path: Path, lines: list[str]) -> None:
     """Put back what drop_last_round took (撤销回退)."""
     if lines:
         append_private_text(path, "".join(lines))
-        file_cache.drop(path)
-
-
-@history_locked
-def update_history_message(path: Path, message_id: str, content: str) -> bool:
-    """Replace the newest user row matching ``message_id`` in place, for editing an unstarted queued message."""
-    if not message_id:
-        return False
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-    except OSError:
-        return False
-    for index in range(len(lines) - 1, -1, -1):
-        try:
-            item = json.loads(lines[index])
-        except ValueError:
-            continue
-        if not isinstance(item, dict) or item.get("role") != "user" or item.get("message_id") != message_id:
-            continue
-        item["content"] = content
-        item.pop("display_content", None)
-        lines[index] = json.dumps(item, ensure_ascii=False) + "\n"
-        write_private_text(path, "".join(lines))
-        file_cache.drop(path)
-        return True
-    return False

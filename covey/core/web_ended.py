@@ -2,7 +2,7 @@
 
 An ended topic leaves 要你处理 and shows as 已停止 (tone ``cancelled``) while its latest task is still the one it was ended at
 (``job``): a new turn (the owner's word, a retry) brings it back by itself. Kept apart from the pinned board's record
-(app/panels/pins.py ``dismissed``), so it works with the board off; nothing about a job or a question changes here.
+(app/pins.py ``dismissed``), so it works with the board off; nothing about a job or a question changes here.
 """
 from __future__ import annotations
 

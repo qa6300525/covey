@@ -5,7 +5,8 @@
     "paths": {
       "@client/*": ["client/*"],
       "@shared/*": ["shared/*"],
-      "@/*": ["./client/src/*"]
+      "@/*": ["./client/src/*"],
+      "@lark-apaas/client-toolkit/tools/*": ["node_modules/@lark-apaas/client-toolkit/lib/apis/tools/*"]
     },
     "incremental": true,
   },
@@ -15,6 +16,9 @@
   ],
   "exclude": [
     "node_modules",
-    "dist"
+    "dist",
+    "public",
+    "source_package",
+    "client/src/api/gen"
   ]
 }

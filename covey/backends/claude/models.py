@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import re
 import subprocess
 import threading
 import time
@@ -11,23 +12,97 @@ from pathlib import Path
 
 from covey.backends.claude.argv import stream_argv
 from covey.backends.claude.process import ClaudeProcess
-from covey.backends.gateway import connection
-from covey.core import extensions, gateways
+from covey.backends.claude.sessions import claude_projects_root
 from covey.core.defaults import ULTRACODE, ULTRACODE_RUNS_AS
 from covey.core.state import read_json, write_json
 
+LOG = logging.getLogger(__name__)
 _LOCK = threading.RLock()
 _CACHE = {}
 EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max", ULTRACODE})
-GATEWAY_ONLY_EFFORTS = frozenset({"none", "minimal"})
-GATEWAY_EFFORTS = EFFORTS | GATEWAY_ONLY_EFFORTS
-STANDARD_EFFORTS = ("low", "medium", "high", "xhigh", "max")
+_CONTEXT_TAG_RE = re.compile(r"\[[^\]]*\]$")
+
+
+def _strip_context_tag(slug: str) -> str:
+    return _CONTEXT_TAG_RE.sub("", str(slug or "").strip())
+
+
+def _parse_capability_efforts(raw_caps: str) -> dict[str, list[str]]:
+    """Parse ``CLAUDE_CODE_MODEL_CAPABILITIES`` (``slug=effort,xhigh_effort,max_effort;...``) into effort lists."""
+    parsed: dict[str, list[str]] = {}
+    for entry in str(raw_caps or "").split(";"):
+        slug, sep, flags_raw = entry.strip().partition("=")
+        slug = slug.strip()
+        if not sep or not slug:
+            continue
+        flags = {f.strip() for f in flags_raw.split(",") if f.strip()}
+        if "effort" not in flags:
+            continue
+        levels = ["low", "medium", "high"]
+        if "xhigh_effort" in flags:
+            levels.append("xhigh")
+        if "max_effort" in flags:
+            levels.append("max")
+        parsed[slug] = levels_with_ultracode(levels)
+        parsed[_strip_context_tag(slug)] = parsed[slug]
+    return parsed
+
+
+def merge_picker_settings(catalog: dict, env: dict | None = None) -> dict:
+    """Enrich ``catalog`` with channel labels and missing models from ``~/.claude/settings.json``'s ``modelPicker``."""
+    settings_file = claude_projects_root(env).parent / "settings.json"
+    try:
+        settings = read_json(settings_file)
+    except (OSError, ValueError):
+        return catalog
+    if not isinstance(settings, dict):
+        return catalog
+    picker = settings.get("modelPicker")
+    options = picker.get("options") if isinstance(picker, dict) else None
+    if not isinstance(options, list) or not options:
+        return catalog
+    settings_env = settings.get("env") if isinstance(settings.get("env"), dict) else {}
+    cap_efforts = _parse_capability_efforts(settings_env.get("CLAUDE_CODE_MODEL_CAPABILITIES", ""))
+    updated = dict(catalog)
+    ordered_keys: list[str] = []
+    for opt in options:
+        if not isinstance(opt, dict):
+            continue
+        raw_slug = str(opt.get("model") or "").strip()
+        if not raw_slug:
+            continue
+        bare_slug = _strip_context_tag(raw_slug)
+        label = str(opt.get("label") or "").strip()
+        desc = str(opt.get("description") or "").strip()
+        target_slug = bare_slug if bare_slug in updated else (raw_slug if raw_slug in updated else bare_slug)
+        existing = updated.get(target_slug)
+        if existing is not None:
+            updated[target_slug] = {
+                **existing,
+                "display_name": label or existing.get("display_name") or target_slug,
+                **({"description": desc} if desc else {}),
+            }
+        else:
+            levels = cap_efforts.get(raw_slug) or cap_efforts.get(bare_slug) or []
+            updated[target_slug] = catalog_row(target_slug, label or target_slug, desc, levels, "")
+        if target_slug not in ordered_keys:
+            ordered_keys.append(target_slug)
+    # Place non-picker entries first/after cleanly while keeping picker options in their configured order.
+    result: dict = {}
+    for k, v in updated.items():
+        if "/" not in k and k not in ordered_keys:
+            result[k] = v
+    for k in ordered_keys:
+        if k in updated:
+            result[k] = updated[k]
+    for k, v in updated.items():
+        if k not in result:
+            result[k] = v
+    return result
 
 
 def levels_with_ultracode(efforts):
-    """``efforts`` with ``ultracode`` added where ``xhigh`` is offered, as on Claude Code's own models. A model
-    gateway's or an extension's model gets it too: ultracode is Claude Code's own orchestration on top of xhigh, so
-    any model that takes xhigh runs it (the request upstream carries xhigh)."""
+    """``efforts`` with ``ultracode`` added where ``xhigh`` is offered, as on Claude Code's own models."""
     efforts = list(efforts)
     return efforts + [ULTRACODE] if ULTRACODE_RUNS_AS in efforts and ULTRACODE not in efforts else efforts
 
@@ -41,8 +116,8 @@ def catalog_row(slug, display_name, description, efforts, default):
 
 # Claude Code lists a gateway's models (claude-opus-5, …) from one cache filed under the base URL it was
 # fetched from, refreshed in the background, so a probe after another Claude Code fetched it from another base URL
-# comes back without any of them (Opus 5 left the launch and 换配置 menus for minutes; turns behind a relay did that
-# until they stopped fetching it). The last list that had
+# comes back without any of them (Opus 5 left the launch and 换配置 menus for minutes; redacted turns did that
+# through their relay until they stopped fetching it). The last list that had
 # them stands in for this long.
 GATEWAY_KEEP = 24 * 3600
 
@@ -78,37 +153,18 @@ def normalize_catalog(info):
         slug = row["value"]
         if slug in catalog:
             raise ValueError("Claude 模型目录包含重复标识")
-        # A level this release does not know (a newer Claude Code's) is left off that model, never the whole list: one
-        # unknown value used to take every Claude model off the launch card of a new install, which has no older list.
         raw = row.get("supportedEffortLevels", [])
-        known = [x for x in raw if isinstance(x, str) and x in EFFORTS] if isinstance(raw, list) else []
-        levels = list(dict.fromkeys(known)) if row.get("supportsEffort") is True else []
+        if not isinstance(raw, list) or any(not isinstance(x, str) or x not in EFFORTS for x in raw):
+            raise ValueError("Claude 推理档位格式无效")
+        levels = list(dict.fromkeys(raw)) if row.get("supportsEffort") is True else []
         catalog[slug] = catalog_row(slug, str(row.get("displayName") or slug), str(row.get("description") or ""),
                                     levels, "")  # Do not invent a model's default effort.
     return catalog
 
 
-def cached_catalog(ctx):
-    """Return a copy of the warm in-memory Claude catalog for ``ctx`` without spawning a CLI probe, or {}."""
-    state_dir = getattr(ctx, "state_dir", None)
-    workdir = getattr(ctx, "workdir", None)
-    backend_cmd = getattr(ctx, "backend_cmd", None)
-    if state_dir is None or workdir is None or not backend_cmd:
-        return {}
-    key = (str(state_dir), str(workdir), tuple(backend_cmd))
-    with _LOCK:
-        cached = _CACHE.get(key)
-        if not cached or time.monotonic() - cached[0] >= 60:
-            return {}
-        return {
-            k: {**v, "supported_reasoning_levels": [dict(x) for x in v["supported_reasoning_levels"]]}
-            for k, v in cached[1].items()
-        }
-
-
 def saved_native_models(ctx):
-    """Claude Code's own models (its tier aliases: no "/" or "-", see keep_gateway_models) in the launch list last
-    written (app/launch_models.py refresh_catalog), as catalog rows; {} when there is none."""
+    """Claude Code's own native models (its tier aliases without '/' or '-', complementary to ``keep_gateway_models``)
+    from the launch list last written (``launch-models/claude.json``), as catalog rows; {} when unavailable."""
     state_dir = getattr(ctx, "state_dir", None)
     if not state_dir:
         return {}
@@ -118,8 +174,11 @@ def saved_native_models(ctx):
         return {}
     if not isinstance(saved, dict):
         return {}
-    return {slug: catalog_row(slug, row.get("display_name") or slug, "", row.get("levels") or (), row.get("default") or "")
-            for slug, row in saved.items() if isinstance(row, dict) and "/" not in slug and "-" not in slug}
+    return {
+        slug: catalog_row(slug, row.get("display_name") or slug, "", row.get("levels") or (), row.get("default") or "")
+        for slug, row in saved.items()
+        if isinstance(row, dict) and "/" not in slug and "-" not in slug
+    }
 
 
 def model_catalog(backend, ctx, env, *, refresh=False):
@@ -141,9 +200,13 @@ def model_catalog(backend, ctx, env, *, refresh=False):
                                     options={"login_shell": True} if ctx.options.get("login_shell") else {})
         process = ClaudeProcess(stream_argv(backend, probe, catalog=True), probe, env)
         try:
-            catalog = keep_gateway_models(probe, normalize_catalog(process.initialize()))
+            catalog = keep_gateway_models(probe, merge_picker_settings(normalize_catalog(process.initialize()), env))
         except subprocess.TimeoutExpired as exc:
-            raise RuntimeError("Claude 模型目录查询超时，请稍后刷新") from exc
+            saved_native = saved_native_models(probe)
+            if not saved_native:
+                raise RuntimeError("Claude 模型目录查询超时，请稍后刷新") from exc
+            LOG.warning("Claude model catalog probe timed out; keeping %d saved native model(s)", len(saved_native))
+            catalog = keep_gateway_models(probe, merge_picker_settings(saved_native, env))
         finally:
             if not process.close():
                 raise RuntimeError("Claude 模型目录进程清理未确认")
@@ -152,94 +215,3 @@ def model_catalog(backend, ctx, env, *, refresh=False):
             k: {**v, "supported_reasoning_levels": [dict(x) for x in v["supported_reasoning_levels"]]}
             for k, v in catalog.items()
         }
-
-
-LOG = logging.getLogger(__name__)
-_REPORTED = set()  # What was logged already, so a bad row or a failing hook is one line, not one per refresh.
-EXTENSION_MODELS_TIMEOUT = 5.0
-
-
-def _report(key, message):
-    if key not in _REPORTED:
-        _REPORTED.add(key)
-        LOG.warning("%s", message)
-
-
-def extension_models():
-    """The rows of the enabled packages' ``claude_models`` hooks (``models() -> list of catalog_row``). A row is kept
-    only when its slug starts with a prefix the same package's PROVIDERS declare for the Claude Harness, so
-    core/providers.py can label it; the rest is dropped with one log line. A hook that raises or takes longer than
-    EXTENSION_MODELS_TIMEOUT adds nothing."""
-    rows = {}
-    for extension in extensions.manifests():
-        if "claude_models" not in extension.hooks:
-            continue
-        prefixes = [p["prefix"] for p in extension.providers if p.get("harness") == "claude" and p.get("prefix")]
-        found, failed = [], []
-
-        def ask(package=extension.package):
-            try:
-                found.extend(dict(row) for row in extensions.hook_module(package, "claude_models").models())
-            except Exception as error:  # noqa: BLE001: an extension's failure must not touch the native catalog.
-                failed.append(error)
-
-        worker = threading.Thread(target=ask, daemon=True)
-        worker.start()
-        worker.join(EXTENSION_MODELS_TIMEOUT)
-        if worker.is_alive() or failed:
-            why = "timed out" if worker.is_alive() else f"{type(failed[0]).__name__}: {failed[0]}"
-            _report((extension.package, "hook"), f"extension {extension.package!r} claude_models gave no models ({why})")
-            continue
-        for row in found:
-            slug = row.get("slug") if isinstance(row, dict) else None
-            levels = row.get("supported_reasoning_levels") if isinstance(row, dict) else None
-            if (not isinstance(slug, str) or not isinstance(levels, list)
-                    or not any(slug.startswith(prefix) for prefix in prefixes)):
-                _report((extension.package, str(slug)), f"extension {extension.package!r} claude_models row {slug!r} "
-                        "dropped: its slug must start with a prefix its PROVIDERS declare for claude")
-            elif slug not in rows:
-                rows[slug] = row
-    return rows
-
-
-def gateway_models(ctx, refresh: bool = False) -> dict:
-    """Unified model gateways (core/gateways.py) matching ``claude``, formatted as Claude catalog rows."""
-    state_dir = getattr(ctx, "state_dir", None)
-    if not state_dir:
-        return {}
-    rows = {}
-    for gateway in gateways.for_harness("claude"):
-        if not gateway.prefix:
-            continue
-        try:
-            fetched = connection.catalog_for_harness(gateway, state_dir, "claude", refresh=refresh)
-        except ValueError:
-            continue
-        _proto, bridged = gateway.wire_for("claude")
-        for model, row in fetched.items():
-            slug = gateway.prefix + model
-            if slug in rows:
-                continue
-            raw_levels = [
-                item["effort"] for item in row.get("supported_reasoning_levels") or []
-                if isinstance(item, dict) and item.get("effort") in GATEWAY_EFFORTS
-            ]
-            # A row that lists no levels gets the standard ones when bridged or when the directory names no protocols;
-            # one whose list is empty is a model without reasoning (connection.parse_catalog) and gets none.
-            standard = (bridged or gateway.protocol_mode == "default") and not row.get("no_reasoning")
-            levels = raw_levels or (list(STANDARD_EFFORTS) if standard else [])
-            display = str(row.get("display_name") or model) + f" ({gateway.display})"
-            desc = str(row.get("description") or gateway.display)
-            default = str(row.get("default_reasoning_level") or "")
-            rows[slug] = catalog_row(slug, display, desc, levels, default if default in levels else "")
-    return rows
-
-
-def with_extension_models(catalog):
-    """``catalog`` with the extensions' models added after its own; a slug the catalog has stays as it is."""
-    try:
-        extra = extension_models()
-    except Exception as error:  # noqa: BLE001: the manifests failing to load is reported where they are used.
-        _report(("manifests", type(error).__name__), f"claude_models skipped: {error}")
-        return catalog
-    return {**catalog, **{slug: row for slug, row in extra.items() if slug not in catalog}} if extra else catalog

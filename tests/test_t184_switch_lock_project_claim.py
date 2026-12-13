@@ -1,4 +1,4 @@
-"""Regression and concurrency tests for T184: S4, S5, D3, S6.
+"""Regression and concurrency tests for T184 (T179 batch 2): S4, S5, D3, S6.
 
 - S4: Same-harness rebind (effort or workdir) and cross-harness rebind between snapshot and
   registration must never admit a stale snapshot under the new binding_revision.
@@ -11,6 +11,7 @@
   emitting receipts only for actual ownership changes across concurrent claim, duplicate claim,
   and stale leave interleavings.
 """
+
 from __future__ import annotations
 
 import json
@@ -27,11 +28,11 @@ from support.records import write_topic
 from support.sessions import write_session_id
 from support.world import UnifiedCase
 
-from covey.app import binding
-from covey.app.project import project_lead, project_members
+from covey.app import binding, project_lead, project_members
 from covey.app.submission import HarnessChanged
-from covey.app.web.web_ops import Ops
+from covey.app.web_ops import Ops
 from covey.backends.codex.bridge import CodexBackend
+from covey.backends.pi.bridge import PiBackend
 from covey.core import projects
 from covey.core.jobs import context_for_job, find_job_record, job_path, list_job_records, upsert_job_record
 from covey.core.locks import LOCK, resource_lock
@@ -59,9 +60,10 @@ class SwitchRaceAndLockTests(UnifiedCase):
         patcher = mock.patch.dict(os.environ, {"CODEX_HOME": str(self.root / "codex-home")})
         patcher.start()
         self.addCleanup(patcher.stop)
-        p = mock.patch.object(CodexBackend, "handoff_summary", autospec=True, return_value=("", "测试不写"))
-        p.start()
-        self.addCleanup(p.stop)
+        for backend in (CodexBackend, PiBackend):
+            p = mock.patch.object(backend, "handoff_summary", autospec=True, return_value=("", "测试不写"))
+            p.start()
+            self.addCleanup(p.stop)
         self.receive("src", "first question")
         _, self.source = self.route("src")
         data = read_topic(self.source)
@@ -105,6 +107,7 @@ class SwitchRaceAndLockTests(UnifiedCase):
     # --- S4: same-harness effort change, workdir change, and cross-harness switch ---
 
     def test_s4_same_harness_effort_change_rejects_stale_snapshot_and_reroutes(self):
+        # 1) Internal direct enqueue_chat_job with stale v1/high snapshot after switching to v2/low must fail.
         codex_app, stale_ctx = self.route("src")
         self.assertEqual((stale_ctx.effort, stale_ctx.options.get("binding_revision")), ("high", 1))
         binding.switch_topic(
@@ -120,6 +123,7 @@ class SwitchRaceAndLockTests(UnifiedCase):
             codex_app.submission.enqueue_chat_job(stale_ctx, "internal msg", "chat", "m-int-effort")
         self.assertEqual(self.app.runtime.jobs.topic_jobs(self.source.topic_id, "chat"), [])
 
+        # 2) Feishu handle_message_event reroutes cleanly when same-harness effort switches between snapshot & reserve.
         codex_app, v2_ctx = self.route("src")
         self.assertEqual((v2_ctx.effort, v2_ctx.options.get("binding_revision")), ("low", 2))
         switched_once = False
@@ -152,6 +156,7 @@ class SwitchRaceAndLockTests(UnifiedCase):
         dir_b.mkdir(parents=True, exist_ok=True)
         place_b = {"workspace": "ws-b", "workdir": str(dir_b), "run_mode": "direct"}
 
+        # 1) Direct submission with stale workdir snapshot must raise HarnessChanged.
         codex_app, stale_ctx = self.route("src")
         old_workdir = str(stale_ctx.workdir)
         binding.switch_topic(
@@ -168,6 +173,7 @@ class SwitchRaceAndLockTests(UnifiedCase):
             codex_app.submission.enqueue_chat_job(stale_ctx, "stale dir", "chat", "m-int-dir")
         self.assertEqual(self.app.runtime.jobs.topic_jobs(self.source.topic_id, "chat"), [])
 
+        # 2) Web say rebuilds under new binding when workdir switches between event_context and reserve.
         dir_c = self.root / "workspace-c"
         dir_c.mkdir(parents=True, exist_ok=True)
         place_c = {"workspace": "ws-c", "workdir": str(dir_c), "run_mode": "direct"}
@@ -205,6 +211,7 @@ class SwitchRaceAndLockTests(UnifiedCase):
         self.assertNotEqual(str(run_ctx.workdir), old_workdir)
         self.assertEqual((jobs[0].binding_revision, str(run_ctx.workdir)), (3, str(dir_c)))
 
+        # 3) If binding keeps changing on retry, web say explicitly refuses without queueing.
         self.app.runtime.jobs.by_id.clear()
         with mock.patch.object(codex_app.submission, "reserve_submission", side_effect=HarnessChanged("still changing")):
             with self.assertRaises(ValueError) as err:
@@ -218,7 +225,7 @@ class SwitchRaceAndLockTests(UnifiedCase):
         self.assertEqual(self.app.runtime.jobs.topic_jobs(self.source.topic_id, "chat"), [])
 
     def test_s4_cross_harness_switch_reroutes_feishu_and_rebuilds_web(self):
-        codex_app, _ = self.route("src")
+        codex_app, v1_ctx = self.route("src")
         switched_once = False
         orig_reserve = codex_app.submission.reserve_submission
 
@@ -243,6 +250,7 @@ class SwitchRaceAndLockTests(UnifiedCase):
         self.assertEqual(len(jobs), 1)
         self.assertEqual((jobs[0].harness_id, jobs[0].binding_revision), ("claude", 2))
 
+        # Web say when switching claude -> codex mid-flight must rebuild on codex v3.
         upsert_job_record(self.ctx.state_dir, "m-cross-feishu", status="done")
         self.app.runtime.jobs.by_id.clear()
         claude_app = self.app.apps["claude"]
@@ -311,6 +319,7 @@ class SwitchRaceAndLockTests(UnifiedCase):
         q2_holder: dict[str, Path] = {}
 
         def inject_v2_before_retire(*args, **kwargs):
+            # Simulate v2 running right after switch_topic released topic_lock and before retirement runs.
             q2_holder["path"] = _write_question(
                 self.ctx.state_dir,
                 "tok_v2_q",
@@ -428,6 +437,7 @@ class SwitchRaceAndLockTests(UnifiedCase):
         self.assertEqual(json.loads(after_q_holder["path"].read_text())["status"], "pending")
         self.assertEqual(find_job_record(self.ctx.state_dir, "job-after-no-rev")["status"], "waiting_user")
 
+        # Non-switch caller (e.g. project_end / default retire_open_questions) still retires all open questions.
         binding.retire_open_questions(self.app.topics, self.codex, self.source, "chat", reason="project_done")
         self.assertEqual(json.loads(after_q_holder["path"].read_text())["status"], "cancelled")
         self.assertEqual(find_job_record(self.ctx.state_dir, "job-after-no-rev")["status"], "continued")
@@ -435,6 +445,7 @@ class SwitchRaceAndLockTests(UnifiedCase):
     # --- D3: slow per-topic directory queries do not hold global LOCK ---
 
     def test_d3_slow_switch_query_does_not_block_other_topic_registration_and_protects_topic_a(self):
+        # Create a second independent topic B.
         self.receive("src_b", "topic B first")
         _, topic_b_ctx = self.route("src_b")
         data_b = read_topic(topic_b_ctx)
@@ -486,6 +497,7 @@ class SwitchRaceAndLockTests(UnifiedCase):
             t_switch.start()
             self.assertTrue(entered_query.wait(timeout=3.0), "switch_topic did not reach jobs query")
             try:
+                # While topic A is paused inside jobs directory query, LOCK must be free for topic B.
                 acquired = LOCK.acquire(blocking=False)
                 if acquired:
                     LOCK.release()
@@ -519,6 +531,7 @@ class SwitchRaceAndLockTests(UnifiedCase):
 
         def mark_submitting_after_busy(topics, ctx, chat, action="确认更换"):
             res = orig_busy(topics, ctx, chat, action=action)
+            # Independent question answer write under its own question lock right after busy_reason returns.
             with resource_lock("question", q_path):
                 rec = json.loads(q_path.read_text())
                 rec["status"] = "submitting"
@@ -666,9 +679,11 @@ class ProjectClaimConcurrencyTests(unittest.TestCase):
         self.assertEqual(len(self._receipts(self.pid1)), 1)
 
     def test_s6_stale_leave_from_old_project_cannot_clear_new_owner(self):
+        # Topic starts in pid1.
         project_members.join_topic(self.state, self.pid1, self.topic_id, why="初始归入", by="owner")
         before_receipts_p1 = len(self._receipts(self.pid1))
 
+        # Interleave: stale leave from pid1 reads pid1 before topic moves to pid2, then tries to release.
         orig_release = project_members.project_clicks.release
         moved = False
 
@@ -676,6 +691,7 @@ class ProjectClaimConcurrencyTests(unittest.TestCase):
             nonlocal moved
             if not moved and pid == self.pid1:
                 moved = True
+                # Simulate legitimate move from pid1 -> pid2 happening before stale leave finishes.
                 orig_release(state, topic, self.pid1)
                 projects.remove_member(state, self.pid1, topic)
                 project_members.join_topic(state, self.pid2, topic, why="已转入专项二", by="owner")

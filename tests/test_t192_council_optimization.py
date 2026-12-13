@@ -8,8 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from covey.app import model_council as app_mc, prompts
-from covey.app.butler import butler_handoff, butler_topics
+from covey.app import butler_handoff, butler_topics, model_council as app_mc, prompts, track_judge
 from covey.core.attachments import ListedAttachment, parse_attachment_block
 from covey.core import butler_tool_specs, checkpoint as core_cp, model_council as core_mc, model_health
 from covey.core.state import write_json
@@ -93,7 +92,7 @@ class CouncilOptimizationTests(unittest.TestCase):
         self.assertIn("council：", core_cp.CHECKPOINT_RULES)
         self.assertIn("不要转交管家", core_cp.CHECKPOINT_RULES)
         self.assertIn("topic_start", prompts.butler_rules())
-        self.assertIn("council", prompts.COUNCIL_RULE)
+        self.assertIn("council", prompts.butler_rules())
         topic_start_spec = next(t for t in butler_tool_specs.TOOLS if t["name"] == "topic_start")
         self.assertIn("council", topic_start_spec["input_schema"]["properties"])
 
@@ -125,7 +124,7 @@ class CouncilOptimizationTests(unittest.TestCase):
 
         with (
             patch("covey.app.launch_models.available_models", return_value=_fake_catalog()),
-            patch("covey.app.web.web_launch.base_app", return_value=(host_app, host_app.harness.context)),
+            patch("covey.app.web_launch.base_app", return_value=(host_app, host_app.harness.context)),
             patch.object(app_mc, "_run_council_bg", return_value=None),
         ):
             app_mc.after_runner(gateway, job, ctx)
@@ -174,7 +173,7 @@ class CouncilOptimizationTests(unittest.TestCase):
                 job = SimpleNamespace(message_id=mid, job_id=jid, topic_id=topic_id, chat_id=chat_id)
                 with (
                     patch("covey.app.launch_models.available_models", return_value=_fake_catalog()),
-                    patch("covey.app.web.web_launch.base_app", return_value=(host_app, host_app.harness.context)),
+                    patch("covey.app.web_launch.base_app", return_value=(host_app, host_app.harness.context)),
                     patch.object(app_mc, "_run_council_bg"),
                 ):
                     app_mc.after_runner(gateway, job, ctx)
@@ -269,7 +268,7 @@ class CouncilOptimizationTests(unittest.TestCase):
         self.assertNotIn("[Bridge 说明]", handoff_ctx)
         carried = parse_attachment_block(handoff_ctx)
         self.assertEqual(len(carried), 1)
-        self.assertTrue(Path(carried[0].path).is_file())
+        self.assertEqual(Path(carried[0].path).parent, state / "topics" / topic_id / "incoming_media")
         self.assertEqual(Path(carried[0].path).read_text(encoding="utf-8"), "附件里的验收条件")
         self.assertIn("直接拉起讨论室", res["text"])
 
@@ -295,11 +294,13 @@ class CouncilOptimizationTests(unittest.TestCase):
         core_mc.save_council(state, topic_id, rec)
 
         high_verdict = {"consensus": "high", "unresolved_focus": "", "needs_owner": False, "reason": "双方均推荐方案A"}
-        from covey.app import assist
+        backend = SimpleNamespace(ask_once=lambda *_a, **_kw: json.dumps(high_verdict))
         with (
             patch.object(app_mc, "_run_moderator_framing", side_effect=AssertionError("focus_points should skip framing")),
             patch.object(app_mc, "run_council_guest_turn", return_value=(True, "推荐方案A，简单稳妥。", "", "sid1")),
-            patch.object(assist, "ask", return_value=json.dumps({"result": json.dumps(high_verdict)})),
+            patch.object(track_judge, "available", return_value=True),
+            patch.object(track_judge, "tools", return_value=(backend, host_app.harness.context)),
+            patch.object(track_judge, "ask", side_effect=track_judge.ask_native),
         ):
             app_mc._run_council_bg(env, host_app, state, chat_id, topic_id, "共识跳轮", state, "ou_owner", rec, app_mc.threading.Event(), None)
 

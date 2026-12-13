@@ -1,4 +1,4 @@
-"""The verified reply and the outcome of one turn of Codex or dsh.
+"""The verified reply and the outcome of one turn of Codex, Pi or dsh.
 
 A callback saves evidence; only the final outcome can authorize delivery (rule 5). Each failure
 code has one text (core/result.py FAILURES), the Harness that failed named by ``{label}``; a route
@@ -23,18 +23,6 @@ class ReplyError(RuntimeError):
         self.code = code
 
 
-# ctx.options key: the saved-result store's generation a run of a job starts at (``start_generation``). A job's first run
-# starts at 1, as the store does; a second run of the same job (app/turns/runs.py, a question card sent back) starts at the
-# store's current one, so the two count their None notifications from the same place.
-START_GENERATION = "reply_generation"
-
-
-def start_generation(options) -> int:
-    """The generation a run starts at: ``START_GENERATION`` of ``options`` when it is a whole number of at least 1, else 1."""
-    value = options.get(START_GENERATION) if isinstance(options, dict) else None
-    return value if type(value) is int and value >= 1 else 1
-
-
 class ReplyState:
     """A callback saves evidence; only the final outcome can authorize delivery."""
     error = ReplyError  # What a failed save raises.
@@ -46,9 +34,9 @@ class ReplyState:
         self.texts = options.get("error_texts", {})  # A route's own wording for some failure codes.
         self.callback = publish
         self.enabled = bool(self.run_id) and callable(self.callback)
-        # The shared saved-result store starts at generation 1 (a job's later run: where it is). Every None
+        # The shared saved-result store starts at generation 1. Every None
         # notification advances both sides, including the initial revocation.
-        self.generation = start_generation(options)
+        self.generation = 1
         self.reply = None
         self.storage_failed = False
 
@@ -60,7 +48,7 @@ class ReplyState:
                 self.callback(None)
             except Exception:
                 self.storage_failed = True
-                raise self.error(failure_text("storage_failed", self.label), "storage_failed") from None
+                raise self.error(failure_text("storage_failed"), "storage_failed") from None
 
     def preserve(self, session_id, boundary, message_ids, text):
         if not self.enabled:
@@ -71,7 +59,7 @@ class ReplyState:
             self.callback(self.reply)
         except Exception:
             self.storage_failed = True
-            raise self.error(failure_text("storage_failed", self.label), "storage_failed") from None
+            raise self.error(failure_text("storage_failed"), "storage_failed") from None
 
     def result(self, text, session_id, *, status="completed", code="", identity=False,
                cleanup=False, protection=False, session_untouched=False):

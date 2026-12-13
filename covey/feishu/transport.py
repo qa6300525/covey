@@ -8,7 +8,6 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, asdict, replace
-from enum import Enum
 import hashlib
 import json
 from pathlib import Path
@@ -17,7 +16,7 @@ import subprocess
 import threading
 import time
 
-from covey.core import card_limits, timing
+from covey.core import timing
 from covey.core.locks import resource_lock
 from covey.core.state import write_durable_json, read_json
 
@@ -51,29 +50,6 @@ def operation(argv):
 _local = threading.local()
 _root = None
 
-class CardErrorCode(str, Enum):
-    """Structured Feishu refusal codes for card writes and message actions."""
-
-    def __str__(self) -> str:
-        return self.value
-
-    NODES_OVER = card_limits.NODES_OVER  # >200 tagged nodes
-    SIZE_OVER = card_limits.SIZE_OVER  # >30 KB (IM) or rendered size limit (CardKit)
-    CARD_EXPIRED = "230031"  # >14 days: card can no longer be updated
-    RECALL_EXPIRED = "230009"  # past recall window: message can no longer be recalled
-    SEQUENCE_CONFLICT = "300317"  # CardKit concurrent sequence number mismatch
-    DUPLICATE_ID = "300315"  # CardKit element ID already exists
-    SERVER_ERROR = "300308"  # CardKit server internal error (may have landed)
-    INTERNAL_ERROR = "2200"  # Feishu OpenAPI generic internal/gateway error (may have landed)
-    UUID_CONSUMED = "200770"  # CardKit idempotency uuid already consumed
-    AUDIT_REJECTED = "230028"  # Feishu DLP rejected plaintext email or phone
-    INVALID_CARD = "230001"  # invalid card_id
-    MESSAGE_RECALLED = "230011"  # message was already recalled
-    RATE_LIMITED = "99991400"  # general API rate limit
-    PATCH_TOO_FREQUENT = "230020"  # IM message patch rate limit
-    CARD_TOO_FREQUENT = "230429"  # card update rate limit
-
-
 # A write to a card that exists (its JSON, settings, elements, batch_update) carries its sequence and uuid, so
 # another try of it changes nothing once one landed (repo review E5). On such a write only, never a message's:
 # CardKit's 300308 Server Internal Error may or may not have applied it, and is tried again like a 5xx; and
@@ -81,68 +57,14 @@ class CardErrorCode(str, Enum):
 # try's 200770 is someone else's write with this uuid, and stays a failure. Adding elements (POST .../elements)
 # answers such a later try with 300315 Duplicate ID instead: the elements the earlier try added are there.
 CARD_WRITE = re.compile(r"(PUT|PATCH|POST|DELETE) /open-apis/cardkit/v1/cards/[^/?\s]+")
-CARD_SERVER_ERROR = CardErrorCode.SERVER_ERROR
-CARD_UUID_CONSUMED = CardErrorCode.UUID_CONSUMED
-CARD_DUPLICATE_ID = CardErrorCode.DUPLICATE_ID
+CARD_SERVER_ERROR, CARD_UUID_CONSUMED, CARD_DUPLICATE_ID = "300308", "200770", "300315"
 ADD_ELEMENTS = re.compile(r"POST /open-apis/cardkit/v1/cards/[^/?\s]+/elements$")
 # Feishu's DLP audit refused the message: it carries a plaintext email address or phone number, named in
 # the error's message ("contain sensitive data: EMAIL_ADDRESS"). The same text is refused every time.
-AUDIT_REJECTED = CardErrorCode.AUDIT_REJECTED
-
-
-# What a refusal is, in the owner's words, for the line that goes when a card could not be shown (feishu/messenger.py
-# publish_card): by Feishu's code first, else by the failure's category. Feishu's own message (``detail``) follows only an
-# unknown code, cut short; it never carries the request's content.
-CARD_NODES_OVER = CardErrorCode.NODES_OVER
-CARD_SIZE_OVER = CardErrorCode.SIZE_OVER
-CARD_EXPIRED = CardErrorCode.CARD_EXPIRED
-RECALL_EXPIRED = CardErrorCode.RECALL_EXPIRED
-CARD_SEQUENCE_CONFLICT = CardErrorCode.SEQUENCE_CONFLICT
-RATE_LIMIT_CODES = frozenset({
-    CardErrorCode.RATE_LIMITED,
-    CardErrorCode.PATCH_TOO_FREQUENT,
-    CardErrorCode.CARD_TOO_FREQUENT,
-})
-# Feishu generic server/gateway internal errors that may return after the write has already landed
-# (e.g. code 2200 "Something went wrong" / "Gateway timeout", whose HTTP 5xx status is dropped by CLI
-# error payloads). They must stay ambiguous and retry under the same idempotency key rather than
-# falling back to a different format or key.
-INTERNAL_SERVER_CODES = frozenset({
-    CardErrorCode.INTERNAL_ERROR,
-})
-
-
-def card_error_code(value) -> CardErrorCode | None:
-    """Resolve a Failure, CardWriteError, CardWriteResult, or code string to a known CardErrorCode, or None."""
-    raw = getattr(value, "code", value)
-    if isinstance(raw, CardErrorCode):
-        return raw
-    text = str(raw or "").strip()
-    if not text:
-        return None
-    try:
-        return CardErrorCode(text)
-    except ValueError:
-        return None
-
-
-class CardWriteError(ValueError):
-    """A card write refusal carrying Feishu's structured error code."""
-
-    def __init__(self, message: str, code: str | CardErrorCode = "") -> None:
-        super().__init__(message)
-        self.code = code.value if isinstance(code, CardErrorCode) else str(code or "")
-        self.error_code = card_error_code(self.code)
-
-
-CODE_REASONS = {
-    CardErrorCode.NODES_OVER: "卡片超过飞书一张卡 200 个组件的上限",
-    CardErrorCode.SIZE_OVER: "卡片超过飞书一张卡的大小上限",
-    CardErrorCode.CARD_EXPIRED: "卡片已超过 14 天无法更新",
-    CardErrorCode.RECALL_EXPIRED: "消息已超过撤回时限，无法撤回",
-    CardErrorCode.SEQUENCE_CONFLICT: "卡片同时被另一处更新，序号冲突",
-    CardErrorCode.AUDIT_REJECTED: "内容里有邮箱或手机号，被飞书的安全审核拦下",
-}
+AUDIT_REJECTED = "230028"
+CARD_NODES_OVER, CARD_SIZE_OVER = "300305", "200860"
+CODE_REASONS = {CARD_NODES_OVER: "卡片超过飞书一张卡 200 个组件的上限", CARD_SIZE_OVER: "卡片超过飞书一张卡的大小上限",
+                AUDIT_REJECTED: "内容里有邮箱或手机号，被飞书的安全审核拦下"}
 CATEGORY_REASONS = {"rate_limited": "飞书限流，暂时不收", "network": "网络出错，飞书没有确认",
                     "network_timeout": "飞书超时没有回应", "authentication": "机器人的飞书鉴权没过",
                     "invalid_card": "飞书认为这张卡无效", "content": "飞书不收这段内容", "validation": "飞书说请求参数不对",
@@ -163,22 +85,6 @@ def reason(failure) -> str:
         return words + (f"（{code}）" if code else "")
     detail = " ".join(str(getattr(failure, "detail", "") or "").split())[:REASON_DETAIL].strip()
     return "飞书拒绝" + (f"（{code}" + (f"：{detail}" if detail else "") + "）" if code else "")
-
-
-# What became of one send, for its caller's record (WAVE12 C10): SENT confirmed; NOT_SENT surely did not go (Feishu refused it,
-# the CLI did not run, no card was made), so the same key may be sent again; UNCERTAIN may have gone (a timeout, an unconfirmed
-# answer, an earlier try still unknown): never sent again by itself (AGENTS.md rule 1).
-SENT, NOT_SENT, UNCERTAIN = "sent", "not_sent", "uncertain"
-
-
-def outcome(ok: bool, failure) -> str:
-    """SENT when ``ok``; UNCERTAIN without a failure, for an ambiguous one, or for ``reconciliation_required`` (an earlier try of
-    the key is still unknown); else NOT_SENT."""
-    if ok:
-        return SENT
-    if failure is None or getattr(failure, "ambiguous", False) or getattr(failure, "category", "") == "reconciliation_required":
-        return UNCERTAIN
-    return NOT_SENT
 
 
 def card_write(argv):
@@ -233,11 +139,11 @@ def _classify(payload=None, *, returncode=1, exception=None):
         delay = min(3600, max(0, float(error.get('retry_after') or payload.get('retry_after') or 0)))
     except (ValueError, TypeError):
         delay = 0
-    if kind == 'rate_limit' or subtype in {'rate_limit', 'rate_limited'} or status == '429' or code in RATE_LIMIT_CODES:
+    if kind == 'rate_limit' or subtype in {'rate_limit', 'rate_limited'} or status == '429' or code == '99991400':
         return Failure('rate_limited', True, False, delay)
     if kind in {'auth', 'authentication', 'authorization', 'permission'} or status in {'401', '403'} or returncode == 3:
         return Failure('authentication')
-    if kind == 'network' or status in {'500', '502', '503', '504'} or code in INTERNAL_SERVER_CODES:
+    if kind == 'network' or status in {'500', '502', '503', '504'}:
         return Failure('network', True, True, delay)
     if subtype == 'invalid_card' or (code == '230001' and 'cardid is invalid' in str(error.get('message', '')).lower()):
         return Failure('invalid_card')
@@ -277,30 +183,10 @@ def _receipt_path(uuid):
     return _root / (hashlib.sha256(uuid.encode()).hexdigest() + '.json') if _root and uuid else None
 
 
-def _invalid_reply_target_receipt(saved) -> bool:
-    """Whether ``saved`` only records a definite pre-send validation refusal for an invalid message ID.
-    Nothing was delivered to or consumed by Feishu, so retrying with a repaired reply target may reuse the key."""
-    if not isinstance(saved, dict) or saved.get('delivered'):
-        return False
-    if saved.get('uncertain_since'):
-        return False
-    failure = saved.get('failure')
-    if not isinstance(failure, dict) or failure.get('ambiguous'):
-        return False
-    detail = str(failure.get('detail') or '').lower()
-    return failure.get('category') == 'validation' and 'invalid message id' in detail
-
-
 def tried(uuid):
-    """Whether a write under ``uuid`` was ever tried here (its receipt exists), whatever came of it.
-    A receipt that only recorded a definite pre-send invalid-message-ID refusal does not count as tried."""
+    """Whether a write under ``uuid`` was ever tried here (its receipt exists), whatever came of it."""
     path = _receipt_path(uuid)
-    if path is None or not path.exists():
-        return False
-    try:
-        return not _invalid_reply_target_receipt(read_json(path))
-    except (OSError, ValueError):
-        return True
+    return path is not None and path.exists()
 
 
 @contextmanager
@@ -312,12 +198,9 @@ def receipt(argv, uuid):
     with resource_lock('delivery-receipt', path or fingerprint):
         saved = read_json(path) if path and path.exists() else {}
         if saved and saved.get('fingerprint') != fingerprint:
-            if _invalid_reply_target_receipt(saved):
-                saved = {}
-            else:
-                set_failure(Failure('idempotency_conflict'))
-                yield None, None
-                return
+            set_failure(Failure('idempotency_conflict'))
+            yield None, None
+            return
         saved.setdefault('fingerprint', fingerprint)
         yield path, saved
 
@@ -389,16 +272,11 @@ def cli_json(argv, *, timeout, runner=None, cwd=None, empty=None, expect=None):
     return payload
 
 
-def cli_result(argv, *, timeout, cwd=None, runner=None, input=None, env=None):
+def cli_result(argv, *, timeout, cwd=None, runner=None):
     """An unkeyed lark-cli call's result as ``decode`` reads it, timed like every call (run_cli): (its JSON,
     None), or (the JSON object it printed on stdout, on stderr when stdout is empty, else None; its Failure).
     OSError and TimeoutExpired are the caller's."""
-    extra = {}
-    if input is not None:
-        extra["input"] = input
-    if env is not None:
-        extra["env"] = env
-    proc = run_cli(argv, runner=runner, capture_output=True, text=True, timeout=timeout, check=False, cwd=cwd, **extra)
+    proc = run_cli(argv, runner=runner, capture_output=True, text=True, timeout=timeout, check=False, cwd=cwd)
     payload, failure = decode(proc)
     if failure is None:
         return payload, None
@@ -458,10 +336,6 @@ def _call(argv, *, timeout, log, uuid, retry_safe, runner, clock):
                 log(f'delivery confirmed code={failure.code} op={operation(argv)} attempt={attempt + 1}: '
                     'an earlier try landed')
                 result = {'code': 0, 'data': {}}
-            elif result is None and prior_uncertain is not None:
-                # An earlier try of this key may have landed, and a refusal of this one does not say it did not: the
-                # write stays unknown, so no caller falls back to another format or key (module docstring).
-                failure = replace(failure, ambiguous=True)
             if result is not None:
                 data = result.get('data', result)
                 saved.update(delivered=True, response={'ok': True, 'data': {

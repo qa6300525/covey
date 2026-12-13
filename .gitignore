@@ -7,9 +7,10 @@ __pycache__/
 
 # Local bridge/review runtime state is private and must not be committed.
 .local-state/
-# Resources a Feishu doc fetch leaves in the checkout.
-doc-fetch-resources/
+reports/
+unused-test-state/
 node_modules/
+*.tsbuildinfo
 *.orig
 *.rej
 
@@ -37,8 +38,3 @@ dist-selfhost/
 .vscode/
 *.swp
 Thumbs.db
-
-# Local reports and build artifacts
-reports/
-unused-test-state/
-*.tsbuildinfo

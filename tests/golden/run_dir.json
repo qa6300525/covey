@@ -228,15 +228,6 @@
     "ok",
     false
    ]
-  ],
-  [
-   {
-    "ok": true
-   },
-   [
-    "ok",
-    true
-   ]
   ]
  ],
  "answer_inbox": [
@@ -285,21 +276,6 @@
    "event_id": "ev-a4",
    "fields": {
     "q": "a4"
-   },
-   "id": "<OP>",
-   "kind": "answer",
-   "token": "00112233445566ff"
-  },
-  {
-   "answer_by": {
-    "channel": "card",
-    "party": "owner"
-   },
-   "by": "ou_owner",
-   "chat_id": "oc_chat",
-   "event_id": "ev-by",
-   "fields": {
-    "q": "by"
    },
    "id": "<OP>",
    "kind": "answer",
@@ -420,18 +396,6 @@
      "job_id": 10
     }
    ]
-  ],
-  [
-   {
-    "job_id": 11,
-    "ok": true
-   },
-   [
-    "ok",
-    {
-     "job_id": 11
-    }
-   ]
   ]
  ],
  "enqueue_requests": [
@@ -517,33 +481,6 @@
    "text": "t",
    "title": "",
    "topic_id": "t1",
-   "work_mode": "focus"
-  },
-  {
-   "chat_id": "oc_chat",
-   "deadline": "<DEADLINE>",
-   "display": "",
-   "effort": "high",
-   "harness": "codex",
-   "id": "<OP>",
-   "kind": "enqueue_answer",
-   "message_id": "answer-00112233445566ff",
-   "model": "m",
-   "recovery_context": null,
-   "text": "t",
-   "title": "",
-   "topic_id": "t1",
-   "turn_source": {
-    "asserted_by": "owner",
-    "kind": "answer",
-    "level": "owner",
-    "origin": {
-     "question": "00112233445566ff"
-    },
-    "recorded_by": "bridge",
-    "v": 1,
-    "via": "card"
-   },
    "work_mode": "focus"
   }
  ],
@@ -754,8 +691,6 @@
  ],
  "names": {
   "ACKS": "acks",
-  "DEVICES": "devices.jsonl",
-  "DEVICE_TURN": "device-turn.json",
   "DONE": "done.json",
   "EXIT": "exit.json",
   "HANDOFF": "handoff.json",
@@ -764,7 +699,6 @@
   "OP": "[0-9]+-[0-9a-f]+",
   "QUEUED": "queued",
   "REPLIES": "replies",
-  "REPOS": "repos.json",
   "REQUESTS": "requests",
   "RUNNER": "runner.json",
   "RUNS": "runs",
@@ -893,7 +827,7 @@
     "ok",
     "<S>/abs-state/runs/job"
    ],
-   false,
+   true,
    [
     "ok",
     "<S>/abs-state/queued/job.json"
@@ -906,7 +840,7 @@
     "ok",
     "<S>/abs-state/runs/a.b"
    ],
-   false,
+   true,
    [
     "ok",
     "<S>/abs-state/queued/a.b.json"
@@ -919,7 +853,7 @@
     "ok",
     "<S>/abs-state/runs/x"
    ],
-   false,
+   true,
    [
     "ok",
     "<S>/abs-state/queued/x.json"
@@ -932,7 +866,7 @@
     "ok",
     "<S>/abs-state/runs/key"
    ],
-   false,
+   true,
    [
     "ok",
     "<S>/abs-state/queued/key.json"
@@ -945,7 +879,7 @@
     "ok",
     "<S>/abs-state/runs/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
    ],
-   false,
+   true,
    [
     "ok",
     "<S>/abs-state/queued/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.json"
@@ -958,7 +892,7 @@
     "ok",
     "<S>/abs-state/runs/hidden"
    ],
-   false,
+   true,
    [
     "ok",
     "<S>/abs-state/queued/hidden.json"
@@ -971,7 +905,7 @@
     "ok",
     "<S>/abs-state/runs/a-b"
    ],
-   false,
+   true,
    [
     "ok",
     "<S>/abs-state/queued/a-b.json"
@@ -984,7 +918,7 @@
     "ok",
     "<S>/abs-state/runs/job"
    ],
-   false,
+   true,
    [
     "ok",
     "<S>/abs-state/queued/job.json"
@@ -997,7 +931,7 @@
     "ok",
     "<S>/abs-state/runs/job.json"
    ],
-   false,
+   true,
    [
     "ok",
     "<S>/abs-state/queued/job.json.json"
@@ -1023,7 +957,7 @@
     "ok",
     "<S>/rel-state/runs/job"
    ],
-   false,
+   true,
    [
     "ok",
     "rel-state/queued/job.json"
@@ -1036,7 +970,7 @@
     "ok",
     "<S>/rel-state/runs/a.b"
    ],
-   false,
+   true,
    [
     "ok",
     "rel-state/queued/a.b.json"
@@ -1049,7 +983,7 @@
     "ok",
     "<S>/rel-state/runs/x"
    ],
-   false,
+   true,
    [
     "ok",
     "rel-state/queued/x.json"
@@ -1062,7 +996,7 @@
     "ok",
     "<S>/rel-state/runs/key"
    ],
-   false,
+   true,
    [
     "ok",
     "rel-state/queued/key.json"
@@ -1075,7 +1009,7 @@
     "ok",
     "<S>/rel-state/runs/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
    ],
-   false,
+   true,
    [
     "ok",
     "rel-state/queued/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.json"
@@ -1088,7 +1022,7 @@
     "ok",
     "<S>/rel-state/runs/hidden"
    ],
-   false,
+   true,
    [
     "ok",
     "rel-state/queued/hidden.json"
@@ -1101,7 +1035,7 @@
     "ok",
     "<S>/rel-state/runs/a-b"
    ],
-   false,
+   true,
    [
     "ok",
     "rel-state/queued/a-b.json"
@@ -1114,7 +1048,7 @@
     "ok",
     "<S>/rel-state/runs/job"
    ],
-   false,
+   true,
    [
     "ok",
     "rel-state/queued/job.json"
@@ -1127,7 +1061,7 @@
     "ok",
     "<S>/rel-state/runs/job.json"
    ],
-   false,
+   true,
    [
     "ok",
     "rel-state/queued/job.json.json"
@@ -1422,47 +1356,6 @@
    ],
    "left": []
   },
-  "answer_by": {
-   "acks": [
-    {
-     "error": "",
-     "ok": true
-    },
-    {
-     "error": "",
-     "ok": true
-    }
-   ],
-   "calls": [
-    [
-     "answer",
-     "oc_chat",
-     "tttttttttttttttt",
-     {
-      "q": "a"
-     },
-     "ev-o",
-     {
-      "channel": "card",
-      "open_id": "ou_owner",
-      "party": "owner"
-     }
-    ],
-    [
-     "answer",
-     "oc_chat",
-     "tttttttttttttttt",
-     {
-      "q": "a"
-     },
-     "ev-s",
-     {
-      "open_id": "ou_owner"
-     }
-    ]
-   ],
-   "left": []
-  },
   "click": {
    "acks": [
     null,
@@ -1733,7 +1626,7 @@
    },
    [
     "raised",
-    "SteerUncertain",
+    "SteerRefused",
     "旧版拒绝"
    ]
   ],
@@ -1754,7 +1647,7 @@
    },
    [
     "raised",
-    "SteerUncertain",
+    "SteerRefused",
     "补充未送达当前任务"
    ]
   ],

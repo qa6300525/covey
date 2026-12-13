@@ -345,24 +345,10 @@ class SelectionTest(unittest.TestCase):
         present = {(rev, path): "x = 1\n" for path in paths for rev in (None, "HEAD")}
         picked, full, _ = selected(MAPPED, dict.fromkeys(paths), present)
         self.assertEqual((picked, full), ({"test_a", "test_b", "test_c", "test_test_map"}, []))
-        unknown = ["tests/support/world.py", "covey/new.py", "tests/fixtures/new.json", "Makefile", "web/new.ts"]
+        unknown = ["tests/support/world.py", "covey/new.py", "tests/fixtures/new.json"]
         present = {(rev, path): "x = 1\n" for path in unknown for rev in (None, "HEAD")}
         _, full, _ = selected(MAPPED, dict.fromkeys(unknown), present)
-        self.assertEqual(full, ["Makefile", "web/new.ts"])  # No folder of theirs has files in the map.
-
-    def test_a_path_the_map_does_not_know_takes_what_ran_files_of_its_nearest_mapped_folder(self):
-        data = a_map({"web/client/src/a.ts": {"": ["test_a"]}, "web/client/b.css": {"": ["test_b"]},
-                      "formal/Model.lean": {"": ["test_c"]}, "covey/app/x.py": {"helper": ["test_c"]}})
-        cases = (("web/client/src/lib/new.ts", {"test_a"}, "web/client/src/"),
-                 ("web/client/other/new.mjs", {"test_a", "test_b"}, "web/client/"),
-                 ("formal/Other.lean", {"test_c"}, "formal/"))
-        for path, wanted, folder in cases:
-            with self.subTest(path=path):
-                present = {(rev, path): "x\n" for rev in (None, "HEAD")}
-                picked, full, err = selected(data, {path: None}, present)
-                self.assertEqual((picked, full), (wanted, []))
-                self.assertIn(f"ran or read files under {folder}", err)
-        self.assertEqual(selected(data, {"README.txt": None}, {(None, "README.txt"): "x\n"})[1], ["README.txt"])
+        self.assertEqual(full, ["covey/new.py", "tests/fixtures/new.json", "tests/support/world.py"])
 
     def test_a_support_file_maps_by_function_and_its_whole_file_reaches_through_support(self):
         data = a_map({"tests/support/world.py": {"helper": ["test_a"], "Card.render": ["test_b"]}})
@@ -398,7 +384,7 @@ class SelectionTest(unittest.TestCase):
         added = {(None, path): text}
         self.assertEqual(selected(data, {path: None}, added, tested)[:2], ({"test_c"}, []))  # Through support.
         self.assertEqual(selected(data, {path: None}, added, importer)[:2], ({"test_b"}, []))
-        self.assertEqual(selected(data, {path: None}, added, {path: text})[:2], ({"test_b"}, []))  # Its folder's.
+        self.assertEqual(selected(data, {path: None}, added, {path: text})[:2], (set(), [path]))
         kept = {**added, ("HEAD", path): text}  # Not new (an import-only module): both.
         self.assertEqual(selected(data, {path: None}, kept, tested)[:2], ({"test_b", "test_c"}, []))
 
@@ -451,14 +437,14 @@ class RunTest(unittest.TestCase):
         state = {"modules": {"test_a": 1}, "tests": "t", "sources": []}
         with tempfile.TemporaryDirectory() as root:
             args = SimpleNamespace(full=True, force=False, ledger=None, why="w", map=Path(root) / "map.json",
-                                   test_tmpdir=None, core_only=False)
+                                   test_tmpdir=None)
             for data, force, refused in ((None, False, True), (a_map({}, modules=("test_b",)), False, True),
                                          (a_map({}, modules=("test_b",)), True, False),
                                          (a_map({}, modules=("test_a",)), False, False)):
                 if data:
                     args.map.write_text(json.dumps(data))
                 args.force = force
-                with mock.patch.object(test_map, "prepare"), mock.patch.object(test_map, "compiled_cache"), \
+                with mock.patch.object(test_map, "prepare"), \
                         mock.patch.object(test_map, "suite_state", return_value=({}, state)), \
                         mock.patch.object(test_map, "ledger_entry", side_effect=LookupError("ran")), \
                         redirect_stderr(io.StringIO()) as err:
@@ -501,17 +487,9 @@ class StaleTest(unittest.TestCase):
         self.assertEqual(test_map.stale(data, dict(state, broken={})), ["test ids (16 recorded, 1 now)"])
 
     def test_modules_that_skip_whole_without_the_extension_are_not_compared(self):
-        # A map built with an extension on lists their cases, CI without it none (T570): a module that calls
-        # require_hook() or require_extension() at its top level, not one that marks a case with requires_hook.
-        with tempfile.TemporaryDirectory() as folder:
-            Path(folder, "test_gated.py").write_text('from support import require_hook\nrequire_hook("proxy_sender")\n')
-            Path(folder, "test_one_case.py").write_text(
-                'from support import requires_hook\n\n\n@requires_hook("proxy_sender")\ndef test_x():\n    pass\n')
-            with mock.patch.object(test_map, "TESTS", Path(folder)):
-                self.assertEqual(test_map.gated_modules(), ["test_gated"])
-        # test_steer's MASO case went to the extension, and 代答's tests run on a faked sender: they run anywhere.
-        for name in ("test_steer", "test_web_sync", "test_proxy", "test_owner_send"):
-            self.assertNotIn(name, test_map.gated_modules())
+        # A map built with the company extension on lists their cases, CI without it none (T570).
+        self.assertTrue({"test_proxy", "test_steer", "test_ttft"} <= set(test_map.gated_modules()))
+        self.assertNotIn("test_web_sync", test_map.gated_modules())
 
         def state(gated_cases):
             class Case(unittest.TestCase):
@@ -558,11 +536,10 @@ class LedgerTest(unittest.TestCase):
             entry = {"why": "w", "command": "run", "scope": "full", "slow": False, "head": "h", "tree": "t1",
                      "ledger": ledger}
             test_map.append(entry, dict(self.entry(), why="earlier"))
-            args = SimpleNamespace(full=True, force=False, ledger=str(ledger), why="again", map=Path(root) / "map.json",
-                                   core_only=False)
+            args = SimpleNamespace(full=True, force=False, ledger=str(ledger), why="again", map=Path(root) / "map.json")
             args.map.write_text(json.dumps(a_map({}, modules=())))
             state = {"modules": {}, "tests": "t", "sources": []}
-            with mock.patch.object(test_map, "prepare"), mock.patch.object(test_map, "compiled_cache"), \
+            with mock.patch.object(test_map, "prepare"), \
                     mock.patch.object(test_map, "suite_state", return_value=({}, state)), \
                     mock.patch.object(test_map, "ledger_entry", return_value=entry), \
                     redirect_stderr(io.StringIO()), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
@@ -618,9 +595,7 @@ class LedgerTest(unittest.TestCase):
                      {"start": "t2", "head": "aaa", "result": "pass"},
                      {"start": "t3", "head": "aaa", "result": "fail", "failed": ["test_b.B.test_y", "test_a.A.test_x"]},
                      {"start": "t4", "head": "bbb", "result": "skipped", "covered_by": "t2"},
-                     {"start": "t5", "head": "bbb", "result": "fail", "failed": ["test_a.A.test_x"]},
-                     # Passed on its retry: the tests that failed the first time count too.
-                     {"start": "t6", "head": "ccc", "result": "pass", "flaky": ["test_c.C.test_z"]}]
+                     {"start": "t5", "head": "bbb", "result": "fail", "failed": ["test_a.A.test_x"]}]
             ledger.write_text("".join(json.dumps(line) + "\n" for line in lines) + "not json\n")
             argv = ["test_map.py", "flaky", "--ledger", str(ledger)]
             with mock.patch.object(test_map, "FORBIDDEN", ()):  # Test temp files may be on /dev/shm, a ledger never.
@@ -629,9 +604,8 @@ class LedgerTest(unittest.TestCase):
                 with redirect_stderr(io.StringIO()) as err:
                     self.assertEqual(test_map.flaky(SimpleNamespace(ledger=str(Path(root) / "none.jsonl"))), 2)
         self.assertEqual(out.getvalue().splitlines(), [
-            f"{ledger}: 4 failed runs (1 logged before the ledger named tests), 3 tests named",
+            f"{ledger}: 3 failed runs (1 logged before the ledger named tests), 2 tests named",
             "   2  last t5  test_a.A.test_x  (at aaa bbb)",
-            "   1  last t6  test_c.C.test_z  (at ccc)",
             "   1  last t3  test_b.B.test_y  (at aaa)"])
         self.assertIn("no ledger at", err.getvalue())
 
@@ -674,6 +648,89 @@ class TestTempTest(unittest.TestCase):
                 self.assertIsNone(path)
 
 
+class HeavyLockTest(unittest.TestCase):
+    """Host-wide flock serializes concurrent heavy runs across checkouts and auto-releases on crash."""
+
+    def test_second_heavy_run_waits_for_first_and_logs_holder(self):
+        with tempfile.TemporaryDirectory() as root:
+            lock_file = Path(root) / "heavy.lock"
+            ready = Path(root) / "ready"
+            release = Path(root) / "release"
+            holder_code = textwrap.dedent(f"""\
+                import fcntl, json, os, time
+                from pathlib import Path
+                fd = os.open({str(lock_file)!r}, os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                os.write(fd, json.dumps({{"pid": os.getpid(), "command": "run", "why": "first-baseline"}}).encode())
+                Path({str(ready)!r}).write_text("1")
+                while not Path({str(release)!r}).exists():
+                    time.sleep(0.05)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                os.close(fd)
+            """)
+            holder = subprocess.Popen([sys.executable, "-c", holder_code])
+            try:
+                deadline = time.monotonic() + 10
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(ready.exists())
+                entered = threading.Event()
+                err = io.StringIO()
+
+                def waiter():
+                    with mock.patch.dict(os.environ, {"TEST_MAP_LOCK": str(lock_file)}), redirect_stderr(err):
+                        with test_map.heavy_run_lock(True, {"command": "run", "why": "second-after"}):
+                            entered.set()
+
+                thread = threading.Thread(target=waiter, daemon=True)
+                thread.start()
+                self.assertFalse(entered.wait(0.4), "second heavy run must wait while first holds the lock")
+                release.write_text("1")
+                self.assertTrue(entered.wait(10), "second heavy run proceeds once first releases")
+                thread.join(timeout=5)
+            finally:
+                release.write_text("1")
+                holder.wait(timeout=10)
+            stderr_text = err.getvalue()
+            self.assertIn("waiting for another heavy test_map run", stderr_text)
+            self.assertIn("first-baseline", stderr_text)
+            self.assertIn("acquired heavy test_map lock", stderr_text)
+
+    def test_small_run_bypass_and_crashed_holder_do_not_block(self):
+        with tempfile.TemporaryDirectory() as root:
+            lock_file = Path(root) / "heavy.lock"
+            ready = Path(root) / "ready"
+            crash_code = textwrap.dedent(f"""\
+                import fcntl, os, time
+                from pathlib import Path
+                fd = os.open({str(lock_file)!r}, os.O_CREAT | os.O_RDWR, 0o600)
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                Path({str(ready)!r}).write_text("1")
+                time.sleep(0.3)
+                os._exit(9)
+            """)
+            holder = subprocess.Popen([sys.executable, "-c", crash_code])
+            try:
+                deadline = time.monotonic() + 10
+                while not ready.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(ready.exists())
+                # Small run (enabled=False) and explicit bypass do not block while held.
+                with mock.patch.dict(os.environ, {"TEST_MAP_LOCK": str(lock_file)}):
+                    with test_map.heavy_run_lock(False, {"command": "run"}):
+                        pass
+                with mock.patch.dict(os.environ, {"TEST_MAP_LOCK": "none"}):
+                    with test_map.heavy_run_lock(True, {"command": "run"}):
+                        pass
+            finally:
+                holder.wait(timeout=10)
+            # Once holder crashed with os._exit, kernel released flock immediately.
+            with mock.patch.dict(os.environ, {"TEST_MAP_LOCK": str(lock_file)}), redirect_stderr(io.StringIO()) as err:
+                with test_map.heavy_run_lock(True, {"command": "run"}):
+                    pass
+            self.assertNotIn("waiting for another", err.getvalue())
+
+
 class ChildHookTest(unittest.TestCase):
     @unittest.skipUnless(hasattr(sys, "monitoring"), "recording which functions ran uses sys.monitoring, Python 3.12+")
     def test_a_child_reports_the_functions_it_ran_and_prints_nothing(self):
@@ -691,19 +748,6 @@ class ChildHookTest(unittest.TestCase):
 
 
 JOBS_MODULES = {
-    "jobs_flaky": '''\
-        import os
-        import unittest
-        from pathlib import Path
-
-
-        class F(unittest.TestCase):
-            def test_once(self):
-                marker = Path(os.environ["JOBS_PID"]).with_name("flaky-ran")
-                first = not marker.exists()
-                marker.write_text("ran")
-                self.assertFalse(first, "fails the first time only")
-        ''',
     "jobs_pass": '''\
         import unittest
 
@@ -757,6 +801,38 @@ JOBS_MODULES = {
                     f.write(str(sleeper.pid))
                 os.replace(os.environ["JOBS_PID"] + ".new", os.environ["JOBS_PID"])
                 time.sleep(300)
+        ''',
+    "jobs_detached_hang": '''\
+        import os
+        import subprocess
+        import sys
+        import time
+        import unittest
+
+
+        class D(unittest.TestCase):
+            def test_detached_hang(self):
+                code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)"
+                detached = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
+                with open(os.environ["JOBS_PID"] + ".new", "w") as f:
+                    f.write(str(detached.pid))
+                os.replace(os.environ["JOBS_PID"] + ".new", os.environ["JOBS_PID"])
+                time.sleep(300)
+        ''',
+    "jobs_detached_leak": '''\
+        import os
+        import subprocess
+        import sys
+        import unittest
+
+
+        class L(unittest.TestCase):
+            def test_detached_leak(self):
+                code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(300)"
+                detached = subprocess.Popen([sys.executable, "-c", code], start_new_session=True)
+                with open(os.environ["JOBS_PID"] + ".new", "w") as f:
+                    f.write(str(detached.pid))
+                os.replace(os.environ["JOBS_PID"] + ".new", os.environ["JOBS_PID"])
         ''',
     "jobs_record": '''\
         import subprocess
@@ -813,35 +889,6 @@ class ParallelRunTest(unittest.TestCase):
         self.assertIsNotNone(reports["jobs_pass"]["seconds"])
         self.assertIsNone(reports["jobs_crash"]["seconds"])
 
-    def retrying(self, names, root):
-        env = {"PYTHONPATH": str(root), "JOBS_PID": str(root / "pid")}
-        entry = {"ledger": None}
-        with mock.patch.dict(os.environ, env), redirect_stderr(io.StringIO()) as err:
-            result, _ = test_map.run_retrying(names, 4, entry, None)
-        return result, entry, err.getvalue()
-
-    def test_failed_modules_run_once_more_and_one_that_passes_then_is_named_flaky(self):
-        with tempfile.TemporaryDirectory() as root:
-            root = Path(root)
-            self.write_modules(root)
-            result, entry, err = self.retrying(["jobs_flaky", "jobs_pass"], root)
-        self.assertIn("retrying the failed modules once: jobs_flaky jobs_pass\n", err)
-        self.assertEqual(entry["flaky"], ["jobs_flaky.F.test_once"])
-        # jobs_pass fails the same way twice: its second report is the one kept, once.
-        self.assertEqual(test_map.failed_ids(result), ["jobs_pass.P.test_sub", "setUpClass (jobs_pass.Q)"])
-        self.assertEqual(result.testsRun, 4)  # jobs_flaky's one test and jobs_pass's three, each counted once.
-
-    def test_no_retry_when_more_modules_failed_than_retry_allows(self):
-        with tempfile.TemporaryDirectory() as root:
-            root = Path(root)
-            self.write_modules(root)
-            with mock.patch.object(test_map, "RETRY", 1):
-                result, entry, err = self.retrying(["jobs_flaky", "jobs_pass"], root)
-        self.assertNotIn("retrying", err)
-        self.assertNotIn("flaky", entry)
-        self.assertEqual(test_map.failed_ids(result), ["jobs_flaky.F.test_once", "jobs_pass.P.test_sub",
-                                                       "setUpClass (jobs_pass.Q)"])
-
     def test_a_module_past_its_timeout_is_an_error_and_its_process_group_goes(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
@@ -874,11 +921,34 @@ class ParallelRunTest(unittest.TestCase):
             self.assertIs(signal.getsignal(signal.SIGTERM), before)
             self.assertGone(int((root / "pid").read_text()))
 
+    def test_a_detached_stray_is_reaped_on_timeout_and_normal_exit(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            self.write_modules(root)
+            result, _, _ = self.run_jobs(["jobs_detached_hang"], root, timeout=5)
+            timed_out_pid = int((root / "pid").read_text()) if (root / "pid").exists() else None
+            self.assertEqual([str(test) for test, _ in result.errors], ["jobs_detached_hang (timed out after 5 s)"])
+            if timed_out_pid:
+                self.assertGone(timed_out_pid)
+            (root / "pid").unlink(missing_ok=True)
+            result, _, err = self.run_jobs(["jobs_detached_leak"], root)
+            leaked_pid = int((root / "pid").read_text())
+            self.assertEqual((result.testsRun, result.failures, result.errors), (1, [], []))
+            self.assertGone(leaked_pid)
+            self.assertIn("reaped", err)
+
     def assertGone(self, pid):
         def alive():
+            if Path("/proc").is_dir():
+                try:
+                    return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] not in "ZX"
+                except OSError:
+                    return False
             try:
-                return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
-            except OSError:
+                out = subprocess.run(["ps", "-o", "state=", "-p", str(pid)], stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL, text=True, timeout=5).stdout.strip()
+                return bool(out) and not out.startswith(("Z", "X"))
+            except (OSError, subprocess.SubprocessError):
                 return False
         deadline = time.monotonic() + 10  # Orphaned by the kill: init reaps it.
         while time.monotonic() < deadline and alive():
@@ -899,46 +969,6 @@ class ParallelRunTest(unittest.TestCase):
         self.assertIn("covey/core/state.py\tread_json", coverage)
         self.assertIn("tests/test_map.json\t", coverage)  # Opened; build() leaves out what no test reads.
         self.assertIn(str(REPO / "covey" / "core" / "state.py") + "\tread_json", grandchild)
-
-
-class ShardTest(unittest.TestCase):
-    """A module that took longer than SHARD_SECONDS last time runs as shards, one child each, reported as one."""
-
-    def test_how_many_shards(self):
-        self.assertEqual([test_map.shards(seconds) for seconds in (0, 90, 91, 200, 1000)], [1, 1, 2, 3, 4])
-
-    def test_a_slow_module_runs_in_parts_and_reports_as_one(self):
-        module = textwrap.dedent('''\
-            import os
-            import unittest
-
-
-            class S(unittest.TestCase):
-                def setUp(self):
-                    with open(os.environ["JOBS_PID"], "a") as f:
-                        f.write(f"{os.getpid()} {self.id()}\\n")
-            ''') + "".join(f"\n    def test_{n}(self):\n        self.assertNotEqual({n}, 4)\n" for n in range(6))
-        with tempfile.TemporaryDirectory() as root:
-            root = Path(root)
-            (root / "jobs_slow.py").write_text(module)
-            (root / test_map.TIMES).write_text(json.dumps({"jobs_slow": 200}))
-            env = {"PYTHONPATH": str(root), "JOBS_PID": str(root / "ran")}
-            with mock.patch.dict(os.environ, env), redirect_stderr(io.StringIO()):
-                result, reports = test_map.run_modules(["jobs_slow"], 4, {"ledger": root / "ledger.jsonl"}, None)
-            ran = [line.split() for line in (root / "ran").read_text().splitlines()]
-            times = json.loads((root / test_map.TIMES).read_text())
-        self.assertEqual(sorted(test for _, test in ran), [f"jobs_slow.S.test_{n}" for n in range(6)])
-        self.assertEqual(len({pid for pid, _ in ran}), 3)  # Three shards, each in a child of its own.
-        self.assertEqual((result.testsRun, [test.id() for test, _ in result.failures]), (6, ["jobs_slow.S.test_4"]))
-        self.assertEqual(set(reports), {"jobs_slow"})
-        self.assertLess(times["jobs_slow"], 200)  # The shards' time added up, start and imports included.
-        self.assertGreater(times["jobs_slow"], 0)
-
-    def test_core_only_leaves_the_modules_of_extensions_and_plugins_out(self):
-        with redirect_stderr(io.StringIO()) as err:
-            kept = test_map.core_only(["test_test_map", "test_from_a_plugin_xyz", "test_structure"])
-        self.assertEqual(kept, ["test_structure", "test_test_map"])
-        self.assertIn("1 of extensions and plugins left out", err.getvalue())
 
 
 class FingerprintTest(unittest.TestCase):
@@ -980,90 +1010,6 @@ class FingerprintTest(unittest.TestCase):
         self.assertNotEqual(unread, untracked)
         self.assertNotEqual(untracked, doc)
         self.assertNotEqual(doc, agents)
-
-
-class GuardsTest(unittest.TestCase):
-    """test_structure and test_glossary come with what the branch touches, against where it left origin/main (T1174)."""
-
-    X = '"""The x module."""\nimport os\n\n\ndef f():\n    return 1\n'
-
-    def setUp(self):
-        self.root = Path(tempfile.mkdtemp(prefix="guards-"))
-        self.addCleanup(subprocess.run, ["rm", "-rf", str(self.root)])
-        self.repo = self.root / "clone"
-        self.git("init", "-q", "--bare", "-b", "main", str(self.root / "origin.git"), cwd=self.root)
-        self.git("init", "-q", "-b", "main", str(self.repo), cwd=self.root)
-        self.write("covey/app/x.py", self.X)
-        self.write("covey/app/listed.py", "A = 1\n")
-        self.write("tests/test_structure.py", 'NAMED = ("app/listed.py",)\n')
-        self.write("docs/usage.md", "u\n")
-        self.git("add", "-A")
-        self.git("commit", "-q", "--no-verify", "-m", "one")
-        self.git("remote", "add", "origin", str(self.root / "origin.git"))
-        self.git("push", "-q", "origin", "main")
-        self.git("fetch", "-q", "origin")
-        self.enterContext(mock.patch.object(test_map, "REPO", self.repo))
-
-    def git(self, *args, cwd=None):
-        options = ["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
-        subprocess.run(["git", *options, *args], cwd=cwd or self.repo, check=True, capture_output=True)
-
-    def write(self, path, text):
-        (self.repo / path).parent.mkdir(parents=True, exist_ok=True)
-        (self.repo / path).write_text(text)
-
-    def guards(self):
-        with redirect_stderr(io.StringIO()) as err:
-            found = test_map.guards()
-        return found, err.getvalue()
-
-    def test_a_function_body_alone_leaves_them_out(self):
-        self.write("covey/app/x.py", self.X.replace("return 1", "return 2"))
-        self.git("commit", "-q", "--no-verify", "-am", "body")  # Committed or not, the branch counts.
-        found, err = self.guards()
-        self.assertEqual(found, set())
-        self.assertIn("left out", err)
-
-    def test_what_it_reads_brings_test_structure_and_markdown_the_glossary_too(self):
-        cases = (("covey/app/x.py", self.X.replace("import os", "import os\nimport json"), {"test_structure"}),
-                 ("covey/app/x.py", self.X.replace("The x module", "The new x module"), {"test_structure"}),
-                 ("covey/app/listed.py", "A = 2\n", {"test_structure"}),
-                 ("covey/app/new.py", "B = 1\n", {"test_structure"}),
-                 ("docs/usage.md", "v\n", {"test_structure", "test_glossary"}))
-        for path, text, wanted in cases:
-            with self.subTest(path=path, text=text):
-                self.git("checkout", "-q", "--", ".")
-                self.git("clean", "-qfd")
-                self.write(path, text)
-                self.assertEqual(self.guards()[0], wanted)
-
-    def test_without_origin_main_it_runs_every_time(self):
-        self.git("remote", "remove", "origin")
-        self.assertEqual(self.guards()[0], set(test_map.ALWAYS))
-
-    def test_test_files_bring_the_modules_that_read_them(self):
-        """test_test_map reads every test module; a module naming a test module or a support file reads that one."""
-        self.write("tests/test_matrix.py", 'CELLS = {"x": "test_cells.T.test_a"}\n')
-        self.write("tests/test_old_paths.py", 'SOURCE = REPO / "tests" / "support" / "proxy.py"\n')
-        self.write("tests/test_cells.py", "a = 1\n")
-        self.write("tests/support/proxy.py", "b = 1\n")
-        self.git("add", "-A")
-        self.git("commit", "-q", "--no-verify", "-m", "tests")
-        self.git("push", "-q", "origin", "main")
-        self.git("fetch", "-q", "origin")
-        cases = (("tests/test_cells.py", "a = 2\n", {"test_matrix"}),
-                 ("tests/test_new.py", "a = 1\n", {"test_test_map", "test_structure"}),
-                 ("tests/support/proxy.py", "b = 2\n", {"test_test_map", "test_old_paths"}))
-        for path, text, wanted in cases:
-            with self.subTest(path=path):
-                self.git("checkout", "-q", "--", ".")
-                self.git("clean", "-qfd")
-                self.write(path, text)
-                found, err = self.guards()
-                self.assertEqual(found, wanted)
-        self.git("checkout", "-q", "--", ".")
-        self.git("rm", "-q", "tests/test_cells.py")  # Removed: test_test_map, and what named it.
-        self.assertEqual(self.guards()[0], {"test_test_map", "test_matrix", "test_structure"})
 
 
 class SourceTest(unittest.TestCase):
@@ -1131,42 +1077,42 @@ PROVE_NEW = textwrap.dedent('''\
 
 
 class PatchesTest(unittest.TestCase):
-    MODULES = {"covey", "covey.app", "covey.app.turns", "covey.app.turns.detached", "covey.app.app"}
+    MODULES = {"covey", "covey.app", "covey.app.detached", "covey.app.app"}
     SOURCE = textwrap.dedent('''\
         import importlib
         import unittest
         from unittest import mock
 
-        import covey.app.turns.detached
-        from covey.app.turns import detached
-        from covey.app.turns import detached as other
-        from covey.app.turns.detached import Runner
+        import covey.app.detached
+        from covey.app import detached
+        from covey.app import detached as other
+        from covey.app.detached import Runner
 
-        TARGET = "covey.app.turns.detached.later"
-        loaded = importlib.import_module("covey.app.turns.detached")
+        TARGET = "covey.app.detached.later"
+        loaded = importlib.import_module("covey.app.detached")
 
 
         class T(unittest.TestCase):
-            @mock.patch("covey.app.turns.detached.alive")
+            @mock.patch("covey.app.detached.alive")
             def test_a(self, alive):
                 with mock.patch("covey.app.app.alive"), mock.patch.object(detached, "live_keys"), \\
                         mock.patch.object(Runner, "start"):
                     mock.patch.multiple(other, ACK=1, WAIT=2)
-                    mock.patch.dict("covey.app.turns.detached.TABLE", {})
-                    setattr(covey.app.turns.detached, "x", 1)
+                    mock.patch.dict("covey.app.detached.TABLE", {})
+                    setattr(covey.app.detached, "x", 1)
                     loaded.y = 2
                     mock.patch(TARGET)
                 for name in ("a", "b"):
                     mock.patch.object(detached, name)
                     setattr(detached, name, 1)
                     mock.patch(f"covey.app.{name}.alive")
-                    mock.patch("covey.app.turns.detached." + name)
+                    mock.patch("covey.app.detached." + name)
                     mock.patch.multiple(detached, **{name: 1})
                     mock.patch("covey.core." + name)
         ''')
 
     def test_each_way_of_patching_a_modules_name_is_listed_and_a_class_attribute_or_another_module_is_not(self):
-        sites = test_map.patch_sites("covey.app.turns.detached", {"tests/test_x.py": self.SOURCE}, self.MODULES)
+        sites = test_map.patch_sites("covey.app.detached", {"tests/test_x.py": self.SOURCE}, self.MODULES)
         self.assertEqual([(line, kind, name, where) for _, line, kind, name, where in sites], [
             (10, "string", "later", "<module>"),
             (15, "patch", "alive", "T.test_a"),
@@ -1179,7 +1125,7 @@ class PatchesTest(unittest.TestCase):
             (25, "dynamic", "name", "T.test_a"),  # Names known at run time only: listed, to be read.
             (26, "dynamic", "name", "T.test_a"),
             (27, "dynamic", "f'covey.app.{name}.alive'", "T.test_a"),
-            (28, "dynamic", "'covey.app.turns.detached.' + name", "T.test_a"),
+            (28, "dynamic", "'covey.app.detached.' + name", "T.test_a"),
             (29, "dynamic", "**{name: 1}", "T.test_a"),
         ])
         self.assertEqual({path for path, *_ in sites}, {"tests/test_x.py"})
@@ -1275,38 +1221,6 @@ class ProveTest(unittest.TestCase):
         self.assertEqual(len(outputs[2][1].splitlines()), 4)
         self.assertEqual(outputs[1][0], 2)
         self.assertIn("no test added or changed", outputs[1][1])
-
-
-class SupportEnvironmentTest(unittest.TestCase):
-    """What tests/support sets up for every test module: the system's tools, not a Harness shell's shims, and a git call
-    that cannot hold a module past its timeout."""
-
-    def test_a_harness_shims_directory_leaves_the_path_and_other_directories_stay(self):
-        import support
-        from covey.core import home
-        with tempfile.TemporaryDirectory() as tmp:
-            shims, search, tools = Path(tmp) / "data" / "bin", Path(tmp) / "older" / "bin", Path(tmp) / "tools"
-            for folder in (shims, search, tools):
-                folder.mkdir(parents=True)
-            (shims / "git").write_text(home.git_shim_text())
-            (search / "rg").write_text(home.search_shim_text())
-            (tools / "git").write_text("#!/bin/sh\nexec /usr/bin/git \"$@\"\n")  # Somebody's own wrapper stays.
-            (tools / "covey").write_text("#!/bin/sh\n")
-            path = os.pathsep.join([str(shims), str(tools), "", str(search), "/usr/bin"])
-            # An empty entry (the current directory) is the shell's own and stays.
-            self.assertEqual(support.without_covey_shims(path), os.pathsep.join([str(tools), "", "/usr/bin"]))
-        for entry in filter(None, os.environ["PATH"].split(os.pathsep)):
-            git = Path(entry) / home.GIT_SHIM
-            if git.is_file():
-                self.assertNotIn(home.GIT_SHIM_MARK, git.read_text(errors="replace")[:400], entry)
-
-    def test_a_git_call_of_a_throwaway_repository_has_a_time_limit(self):
-        from support import git as support_git
-        done = subprocess.CompletedProcess(["git"], 0, stdout="ok\n", stderr="")
-        with mock.patch.object(support_git.subprocess, "run", return_value=done) as run:
-            self.assertEqual(support_git.run_git(Path("."), "status"), "ok\n")
-        self.assertEqual(run.call_args.kwargs["timeout"], support_git.GIT_SECONDS)
-        self.assertLess(support_git.GIT_SECONDS, 600)
 
 
 if __name__ == "__main__":

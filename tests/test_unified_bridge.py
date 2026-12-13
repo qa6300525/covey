@@ -6,17 +6,17 @@ import inspect
 import json
 import os
 import unittest
-from pathlib import Path
 from unittest import mock
 
 from support.cards import stream_runtime
 from support.sessions import write_session_id
 from support.world import UnifiedCase
 from support.records import write_topic
+from support import requires_extension
 from covey.app.app import BridgeApp
 from covey.app.harnesses import components
 from covey.core.ignored_env import IGNORED_ENV
-from covey.core.roster import HARNESSES, RETIRED
+from covey.core.roster import HARNESSES
 from covey.core.jobs import BridgeReplyJob, find_job_record, upsert_job_record
 from covey.core.model_settings import settings_path
 from covey.core.topics import read_topic, remember_topic_message
@@ -25,7 +25,7 @@ from types import SimpleNamespace
 
 
 class UnifiedTests(UnifiedCase):
-    def test_topics_get_short_numbers_in_creation_order_and_a_read_never_gives_one(self):
+    def test_topics_get_short_numbers_in_creation_order_and_old_topics_on_first_show(self):
         from types import SimpleNamespace
         from covey.cards.streaming import build_stream_card
         from covey.core.topics import topic_label
@@ -33,15 +33,13 @@ class UnifiedTests(UnifiedCase):
         _, second = self.route('second')
         self.assertEqual((read_topic(first)['topic_number'], read_topic(second)['topic_number']), (1, 2))
         self.assertEqual(topic_label(self.ctx.state_dir, first.topic_id), 'T1')
-        # A topic from before numbering stays without one: a read neither numbers it nor moves the counter.
+        # A topic from before numbering is numbered when first shown, then keeps it.
         _, old = self.route('old')
         data = read_topic(old)
         data.pop('topic_number')
         write_topic(old, data)
-        counter = (Path(self.ctx.state_dir) / 'topics' / 'counter.json').read_text()
-        self.assertEqual(topic_label(self.ctx.state_dir, old.topic_id), '')
-        self.assertNotIn('topic_number', read_topic(old))
-        self.assertEqual((Path(self.ctx.state_dir) / 'topics' / 'counter.json').read_text(), counter)
+        self.assertEqual(topic_label(self.ctx.state_dir, old.topic_id), 'T4')
+        self.assertEqual(topic_label(self.ctx.state_dir, old.topic_id), 'T4')
         self.assertEqual(topic_label(self.ctx.state_dir, ''), '')
         runtime = stream_runtime()
         job = SimpleNamespace(job_id=196, user_text='看下这个转发', topic_label='T1', model='m', effort='', timeout=0)
@@ -127,8 +125,7 @@ class UnifiedTests(UnifiedCase):
         jobs = []
         for index, name in enumerate(self.app.apps):
             mid = f'topic-{index}'
-            with mock.patch('covey.app.submission.start_at_once', return_value=False):
-                self.receive(mid, 'initial')
+            self.receive(mid, 'initial')
             _, ctx = self.route(mid)
             self.app.topics.select_harness(ctx, 'chat', name)
             app, ctx = self.route(mid)
@@ -139,7 +136,7 @@ class UnifiedTests(UnifiedCase):
             self.assertEqual(job.workdir, self.work)
             self.assertEqual(find_job_record(self.ctx.state_dir, mid)['backend'], name)
             # This verifies routing; backend installation/auth belongs to preflight tests.
-            with mock.patch('covey.app.turns.job_dispatch.check_or_raise'), \
+            with mock.patch('covey.app.job_dispatch.check_or_raise'), \
                  mock.patch.object(BridgeApp, 'process_reply_job', autospec=True) as process:
                 self.app.process_reply_job(job, self.ctx)
                 self.assertIs(process.call_args.args[0], app)
@@ -149,10 +146,15 @@ class UnifiedTests(UnifiedCase):
         self.assertEqual(self.app.harnesses['codex'].backend.__class__.__name__, 'CodexBackend')
 
     def test_a_job_stopped_in_the_queue_gets_no_unavailable_notice_at_dequeue(self):
-        app, ctx, job = self.queued_job('stopped')
+        self.receive('stopped', 'initial')
+        _, ctx = self.route('stopped')
+        self.app.topics.select_harness(ctx, 'chat', 'claude')
+        app, ctx = self.route('stopped')
+        app.submission.start_workspace(ctx, 'chat', ctx.workspace_name)
+        job = self.app.runtime.jobs.queue.get_nowait()
         app.controls.cancel_reply_job_from_card(ctx, {'job_id': str(job.job_id)}, 'chat', 'stop-click')
         said = len(self.said())
-        with mock.patch('covey.app.turns.job_dispatch.check_or_raise', side_effect=RuntimeError('down')) as check, \
+        with mock.patch('covey.app.job_dispatch.check_or_raise', side_effect=RuntimeError('down')) as check, \
              mock.patch.object(app.controls, 'show_recovery_card') as recovery:
             self.app.process_reply_job(job, self.ctx)
         check.assert_not_called()
@@ -161,57 +163,24 @@ class UnifiedTests(UnifiedCase):
         self.assertEqual(find_job_record(self.ctx.state_dir, 'stopped')['status'], 'cancelled')
         self.assertNotIn(job.job_id, self.app.runtime.jobs.by_id)
 
-    def test_a_failed_backend_start_says_what_the_error_said_in_the_log_and_on_the_record(self):
-        """T784: "模型工具没启动起来：ValueError" was all the card and the log had, 40 times."""
-        app, _, job = self.queued_job('unstarted')
-        logs = []
-        self.app.runtime.log_sink = logs.append
-        with mock.patch('covey.app.turns.job_dispatch.check_or_raise',
-                        side_effect=ValueError('模型后端尚未登录 token=synthetic-secret')), \
-             mock.patch.object(app.controls, 'show_recovery_card'):
-            self.app.process_reply_job(job, self.ctx)
-        record = find_job_record(self.ctx.state_dir, 'unstarted')
-        self.assertEqual(record['status'], 'failed')
-        self.assertIn('模型工具没启动起来：ValueError: 模型后端尚未登录 token=[已隐藏]', json.dumps(record, ensure_ascii=False))
-        line = next(line for line in logs if line.startswith('backend startup failed'))
-        self.assertIn('harness=claude: ValueError: 模型后端尚未登录 token=[已隐藏]', line)
-        self.assertNotIn('synthetic-secret', ''.join(logs) + json.dumps(record, ensure_ascii=False))
-
-    def test_a_lead_wake_up_that_does_not_start_after_one_that_did_not_either_tells_the_owner_nothing(self):
-        """T99: a lead woken every 10 s, its login check failing each time, told the owner 后端暂不可用 with a recovery
-        card each time. The first is told (above); the loop's tries after it (app/project/project_loop.py failure_held) are not."""
-        app, _, job = self.queued_job('again')
-        logs, said = [], len(self.said())
-        self.app.runtime.log_sink = logs.append
-        with mock.patch('covey.app.turns.job_dispatch.check_or_raise', side_effect=ValueError('模型后端尚未登录')), \
-             mock.patch('covey.app.project.project_loop.failure_held', return_value=True) as quiet, \
-             mock.patch.object(app.controls, 'show_recovery_card') as recovery:
-            self.app.process_reply_job(job, self.ctx)
-        # Asked of the turn's record as it ended: failed, the Harness not started.
-        self.assertEqual((quiet.call_args.args[2]['job_id'], quiet.call_args.args[2]['status']), (job.job_id, 'failed'))
-        recovery.assert_not_called()
-        self.assertEqual(self.said()[said:], [])
-        self.assertEqual(find_job_record(self.ctx.state_dir, 'again')['status'], 'failed')
-        self.assertNotIn(job.job_id, self.app.runtime.jobs.by_id)
-        self.assertTrue(any(line.startswith(f'backend startup notice held job=#{job.job_id}') for line in logs))
-
-    def test_a_task_runner_does_not_repeat_its_bridges_checks(self):
-        # The Bridge checks the backend and the topic's binding; its task runner then runs the job unchecked. A runner
-        # that read topic.json again once waited 441 s on the network disk before its job started.
-        _, _, job = self.queued_job('checked')
-        for runner, checks in ((None, 1), (object(), 0)):
+    def test_a_task_runner_does_not_repeat_its_bridges_backend_check(self):
+        self.receive('checked', 'initial')
+        _, ctx = self.route('checked')
+        self.app.topics.select_harness(ctx, 'chat', 'claude')
+        app, ctx = self.route('checked')
+        app.submission.start_workspace(ctx, 'chat', ctx.workspace_name)
+        job = self.app.runtime.jobs.queue.get_nowait()
+        for runner, checks in ((None, 1), (object(), 0)):  # The Bridge checks it; its task runner then runs it unchecked.
             self.app.runtime.runner = runner
-            with mock.patch('covey.app.turns.job_dispatch.check_or_raise') as check, \
-                 mock.patch('covey.app.turns.job_dispatch.read_topic', wraps=read_topic) as topic, \
+            with mock.patch('covey.app.job_dispatch.check_or_raise') as check, \
                  mock.patch.object(BridgeApp, 'process_reply_job', autospec=True) as process:
                 self.app.process_reply_job(job, self.ctx)
-            self.assertEqual((check.call_count, topic.call_count, process.call_count), (checks, checks, 1))
+            self.assertEqual((check.call_count, process.call_count), (checks, 1))
         self.app.runtime.runner = None
 
     def queued_job(self, mid):
         """The claude topic of message ``mid`` started: its queued job, taken off the scheduler's queue."""
-        with mock.patch('covey.app.submission.start_at_once', return_value=False):
-            self.receive(mid, 'initial')
+        self.receive(mid, 'initial')
         _, ctx = self.route(mid)
         self.app.topics.select_harness(ctx, 'chat', 'claude')
         app, ctx = self.route(mid)
@@ -223,15 +192,15 @@ class UnifiedTests(UnifiedCase):
         # Bridge's end of a turn (knowledge, memory, 代发草稿, 转交管家, 协作, the relay's receipts) ran there before its
         # Bridge ran it again in finish_detached. Run in the Bridge's own process the turn still ends with each once.
         _, _, job = self.queued_job('ended')
-        hooks = ('covey.app.memory.knowledge_collect.collect', 'covey.app.memory.memory_collect.collect',
-                 'covey.app.proxy.owner_send.collect', 'covey.app.butler.butler_asks.collect', 'covey.app.turns.detached.collab_after',
-                 'covey.app.butler.butler_relay.after_runner')
+        hooks = ('covey.app.knowledge_collect.collect', 'covey.app.memory_collect.collect',
+                 'covey.app.owner_send.collect', 'covey.app.butler_asks.collect', 'covey.app.detached.collab_after',
+                 'covey.app.butler_relay.after_runner')
         for runner, calls in ((object(), 0), (None, 1)):
             self.app.runtime.runner = runner
             try:
                 with contextlib.ExitStack() as stack:
                     patched = [stack.enter_context(mock.patch(name)) for name in hooks]
-                    stack.enter_context(mock.patch('covey.app.turns.job_dispatch.check_or_raise'))
+                    stack.enter_context(mock.patch('covey.app.job_dispatch.check_or_raise'))
                     process = stack.enter_context(mock.patch.object(BridgeApp, 'process_reply_job', autospec=True))
                     self.app.process_reply_job(job, self.ctx)
             finally:
@@ -243,7 +212,7 @@ class UnifiedTests(UnifiedCase):
     def test_a_task_runner_submits_no_job_and_leaves_no_record_or_message(self):
         # T688: a hand-on to the butler from a runner wrote its job #1 queued, then enqueue_reply_job refused it; the
         # record waited for ever and the next deploy with it (core/run_dir.py restart_blockers).
-        from covey.app.turns.detached import restart_blockers
+        from covey.app.detached import restart_blockers
 
         app, ctx, _ = self.queued_job('first')
         self.app.runtime.jobs.unregister(_)
@@ -270,7 +239,7 @@ class UnifiedTests(UnifiedCase):
     def test_a_job_whose_enqueue_raised_is_not_left_queued(self):
         # Its record written queued, enqueue_reply_job raised (here a disk error saving queued/<key>.json): no queue
         # holds it, so it ends failed, says so on its card, and holds up no restart; the error still reaches the caller.
-        from covey.app.turns.detached import restart_blockers
+        from covey.app.detached import restart_blockers
 
         app, ctx, first = self.queued_job('first')
         self.app.runtime.jobs.unregister(first)
@@ -290,7 +259,7 @@ class UnifiedTests(UnifiedCase):
         self.assertTrue(any('not queued: OSError' in line for line in self.logs))
 
     def test_a_retry_whose_enqueue_raised_is_not_left_queued(self):
-        from covey.app.turns.detached import restart_blockers
+        from covey.app.detached import restart_blockers
 
         app, ctx, first = self.queued_job('first')
         self.app.runtime.jobs.unregister(first)
@@ -316,6 +285,8 @@ class UnifiedTests(UnifiedCase):
     def test_only_a_job_that_runs_next_has_its_task_runner_started_before_its_card(self):
         with mock.patch('covey.app.submission.prestart_runner') as prestart:
             self.receive('next', 'task')
+            app, ctx = self.route('next')
+            app.submission.start_workspace(ctx, 'chat', ctx.workspace_name)
             self.receive('next-2', '再补一句', root='next')  # Queued behind the first: no runner yet.
         self.assertEqual([call.args[1].message_id for call in prestart.call_args_list], ['next'])
 
@@ -331,16 +302,10 @@ class UnifiedTests(UnifiedCase):
         self.assertEqual(ctx.session_path.read_text().strip(), '11111111-1111-1111-1111-111111111111')
 
     def test_harness_settings_never_read_codex_defaults(self):
-        from covey.core import model_settings as ms_mod
-        ms_mod._IGNORED_LOGGED.clear()
         (self.ctx.state_dir / 'model-settings').mkdir(exist_ok=True)
         (self.ctx.state_dir / 'model-settings' / 'codex.json').write_text(json.dumps({'model': 'codex-only', 'effort': 'high'}))
         (self.ctx.state_dir / 'model-settings.json').write_text(json.dumps({'model': 'old-file', 'effort': 'high'}))
-        with self.assertLogs('covey.core.model_settings', level='WARNING') as captured:
-            codex_ctx = self.app.apps['codex'].models.configured_context(self.ctx)
-        self.assertEqual(codex_ctx.model, self.ctx.model)
-        self.assertNotIn(codex_ctx.model, ('codex-only', 'old-file'))
-        self.assertTrue(any('legacy model settings file ignored' in msg for msg in captured.output))
+        self.assertEqual(self.app.apps['codex'].models.configured_context(self.ctx).model, 'codex-only')
         for name in set(self.app.apps) - {'codex'}:
             app = self.app.apps[name]
             ctx = app.models.configured_context(self.app.harnesses[name].context)
@@ -349,13 +314,14 @@ class UnifiedTests(UnifiedCase):
 
     def test_queued_task_cannot_switch_in_place(self):
         self.receive('queued', 'task')
-        _, ctx = self.route('queued')
+        app, ctx = self.route('queued')
+        app.submission.start_workspace(ctx, 'chat', ctx.workspace_name)
         job = self.app.runtime.jobs.queue.get_nowait()
         original = read_topic(ctx)
         with self.assertRaisesRegex(ValueError, '本话题已开始'):
             self.app.topics.select_harness(ctx, 'chat', 'dsh')
         self.app.apps['dsh'].submission.selection_card.assert_not_called()
-        self.assertEqual(job.harness_id, original['harness_id'])
+        self.assertEqual(job.harness_id, 'codex')
         self.assertEqual(read_topic(ctx), original)
 
     def test_task_card_controls_reach_the_topic_app(self):
@@ -390,21 +356,20 @@ class UnifiedTests(UnifiedCase):
         with mock.patch('covey.app.app.enrich_incoming_event') as enrich:
             restarted.handle_event(self.event('twice'), self.ctx)
             enrich.assert_not_called()
-        app.submission.selection_card.assert_not_called()
-        self.assertEqual(self.app.runtime.jobs.queue.qsize(), 1)
+        app.submission.selection_card.assert_called_once()
         self.assertEqual(sum('duplicate message id=twice' in line for line in self.logs), 2)
 
     def test_a_message_that_starts_with_a_path_is_a_task_not_a_command(self):
         # 2026-10-26: "/mnt/.../ 这个数据有多少条" was dropped as a retired command, with no topic.
         self.receive('path', '/mnt/data/run/\n这个数据有多少条')
         app, ctx = self.route('path')
-        app.submission.selection_card.assert_not_called()
-        self.assertEqual(find_job_record(self.ctx.state_dir, 'path')['status'], 'queued')
+        app.submission.selection_card.assert_called_once()
         self.receive('path-reply', '/mnt/data/run/b.jsonl 也看看', root='path')
         self.assertNotIn('命令入口已关闭', '\n'.join(self.said()))
         self.assertIn('/mnt/data/run/b.jsonl 也看看', ctx.history_path.read_text())
-        self.receive('slash', '/new')  # No slash command is recognised any more: a new topic that starts at once.
-        self.assertEqual(find_job_record(self.ctx.state_dir, 'slash')['status'], 'queued')
+        cards = app.submission.selection_card.call_count  # Each message before 开始任务 gets its card.
+        self.receive('slash', '/new')  # No slash command is recognised any more: a new topic.
+        self.assertEqual(app.submission.selection_card.call_count, cards + 1)
 
     def test_legacy_topic_gets_original_backend_and_session(self):
         app, ctx = self.route('legacy')
@@ -453,14 +418,14 @@ class UnifiedTests(UnifiedCase):
         with self.assertRaisesRegex(ValueError, 'already has an owner'):
             issue(self.ctx.state_dir, 'new-app')
 
+    @requires_extension()
     def test_different_workspaces_and_stop_are_scoped_to_topic(self):
         jobs = []
         contexts = []
-        for name in ('codex', 'claude', 'dsh', 'agy'):
+        for name in ('codex', 'claude', 'dsh', 'maso'):
             project = self.root / name
             project.mkdir()
-            with mock.patch('covey.app.submission.start_at_once', return_value=False):
-                self.receive(name, 'task')
+            self.receive(name, 'task')
             _, ctx = self.route(name)
             self.app.topics.select_harness(ctx, 'chat', name)
             app, ctx = self.route(name)
@@ -478,10 +443,11 @@ class UnifiedTests(UnifiedCase):
         self.assertTrue(jobs[1].cancel_event.is_set())
         self.assertFalse(any(j.cancel_event.is_set() for j in (jobs[0], jobs[2], jobs[3])))
 
+    @requires_extension()
     def test_unversioned_card_cannot_change_rebound_topic(self):
         _, ctx = self.route('fresh')
         remember_topic_message(ctx.state_dir, ctx.topic_id, 'chat', 'legacy-card')
-        self.app.topics.select_harness(ctx, 'chat', 'dsh')
+        self.app.topics.select_harness(ctx, 'chat', 'maso')
         with mock.patch.object(BridgeApp, 'handle_card_action_event', autospec=True) as dispatch:
             self.app.handle_card_action_event({'chat_id': 'chat', 'operator_id': 'owner', 'message_id': 'legacy-card',
                 'action_value': {'kind': 'bridge_workspace', 'topic_id': ctx.topic_id}}, self.ctx)
@@ -490,8 +456,7 @@ class UnifiedTests(UnifiedCase):
     def test_a_harness_picked_on_the_launch_card_keeps_the_expanded_message(self):
         # A forward, attachment or quote shows short on the cards; the model gets it expanded.
         expanded = '合并转发消息，共 2 条记录。\n\n[1] 我改不了\n\n[2] 居然提示我没权限'
-        with mock.patch('covey.app.submission.start_at_once', return_value=False):
-            self.receive('forward', expanded, display='[合并转发 2 条]')
+        self.receive('forward', expanded, display='[合并转发 2 条]')
         _, ctx = self.route('forward')
         self.app.topics.select_harness(ctx, 'chat', 'claude')
         app, ctx = self.route('forward')
@@ -515,23 +480,23 @@ class IgnoredEnvTests(UnifiedCase):
 
     ENV = {"LARK_CLAUDE_BRIDGE_MODEL": "claude-x", "LARK_BRIDGE_CODEX_CMD": "codex",
            "LARK_CLAUDE_BRIDGE_SKIP_PERMISSIONS": "1", "LARK_CLAUDE_BRIDGE_LOGIN_SHELL": "1",
-           "LARK_DSH_BRIDGE_CMD": "dsh", "LARK_PI_BRIDGE_CMD": "pi", "LARK_MASO_BRIDGE_PYTHON": "/absolute/python"}
+           "LARK_DSH_BRIDGE_CMD": "dsh", "LARK_MASO_BRIDGE_PYTHON": "/absolute/python"}
 
     def startup_lines(self, env):
         self.logs.clear()
         with mock.patch.dict(os.environ, env), mock.patch("covey.app.launch_models.start_catalog_refresh"), \
-                mock.patch("covey.app.launch.model_usage.start"):
+                mock.patch("covey.app.model_usage.start"):
             self.app.log_startup(self.ctx)
         return [line for line in self.logs if line.startswith("env ")]
 
     def test_the_start_names_the_extensions_it_runs_with(self):
         self.logs.clear()
-        with mock.patch("covey.app.launch_models.start_catalog_refresh"), mock.patch("covey.app.launch.model_usage.start"), \
+        with mock.patch("covey.app.launch_models.start_catalog_refresh"), mock.patch("covey.app.model_usage.start"), \
                 mock.patch("covey.core.extensions.manifests", return_value=(SimpleNamespace(package="pkg_a"),)):
             self.app.log_startup(self.ctx)
         self.assertIn("extensions loaded=pkg_a", self.logs)
         self.logs.clear()
-        with mock.patch("covey.app.launch_models.start_catalog_refresh"), mock.patch("covey.app.launch.model_usage.start"), \
+        with mock.patch("covey.app.launch_models.start_catalog_refresh"), mock.patch("covey.app.model_usage.start"), \
                 mock.patch("covey.core.extensions.manifests", return_value=()):
             self.app.log_startup(self.ctx)
         self.assertIn("extensions loaded=none", self.logs)
@@ -542,9 +507,8 @@ class IgnoredEnvTests(UnifiedCase):
             "env LARK_CLAUDE_BRIDGE_MODEL is no longer read; put --model in harnesses.json",
             "env LARK_CLAUDE_BRIDGE_SKIP_PERMISSIONS is no longer read; unset it: its value is the default",
             "env LARK_CLAUDE_BRIDGE_LOGIN_SHELL is no longer read; put --claude-login-shell in harnesses.json",
-            "env LARK_DSH_BRIDGE_CMD is no longer read; put --dsh-cmd in harnesses.json",
-            "env LARK_PI_BRIDGE_CMD is no longer read; unset it: Pi is retired"])
-        # LARK_MASO_BRIDGE_PYTHON stays (an older setup script set it); the sandbox at its default only has to go.
+            "env LARK_DSH_BRIDGE_CMD is no longer read; put --dsh-cmd in harnesses.json"])
+        # LARK_MASO_BRIDGE_PYTHON stays (setup_harness_bridge.sh sets it); the sandbox at its default only has to go.
         self.assertEqual(self.startup_lines({"LARK_BRIDGE_CODEX_SANDBOX": "danger-full-access"}), [
             "env LARK_BRIDGE_CODEX_SANDBOX is no longer read; put --sandbox in the service command line"])
         clean = {k: v for k, v in os.environ.items() if k not in IGNORED_ENV}
@@ -561,7 +525,7 @@ class IgnoredEnvTests(UnifiedCase):
             "prompts; unset it and put --no-skip-permissions in harnesses.json (covey_doctor fails until then)"])
 
     def test_a_task_runner_rebuilding_the_bridge_says_nothing(self):
-        # The runner builds the Bridge's context from the handoff argv (app/turns/runner.py) and never logs the startup.
+        # The runner builds the Bridge's context from the handoff argv (app/runner.py) and never logs the startup.
         with mock.patch.dict(os.environ, self.ENV), \
                 mock.patch("covey.core.ignored_env.ignored_env") as ignored:
             self.bridge()
@@ -569,9 +533,6 @@ class IgnoredEnvTests(UnifiedCase):
 
     def test_no_variable_is_read_and_its_option_is_its_harness_s(self):
         for name, (harness, option) in IGNORED_ENV.items():
-            if harness in RETIRED:  # Its module is gone, and so is any option for it.
-                self.assertIsNone(option, name)
-                continue
             with self.subTest(name=name):
                 spec = components(harness)[0]
                 self.assertNotIn(f'"{name}"', inspect.getsource(importlib.import_module(HARNESSES[harness].module)))
@@ -584,14 +545,14 @@ class IgnoredEnvTests(UnifiedCase):
 class TaskRunnerPartsTests(UnifiedCase):
     """A task runner builds the Bridge without the parts only the Bridge uses (UnifiedBridgeApp.PARTS), built on first use."""
 
-    # What a runner's start must not import: the bot menu, the settings and other panels, 代答,
+    # What a runner's start must not import: the bot menu, the settings and other panels (脱敏 too), 代答,
     # the digest, the maintenance and service parts of the Bridge's main().
-    BRIDGE_ONLY = ('covey.app.panels.bot_menu', 'covey.app.proxy.proxy', 'covey.app.panels.digest',
-                   'covey.app.panels.overview', 'covey.app.panels.group_menu',
-                   'covey.app.panels.group_boards', 'covey.app.panels.weekly_usage', 'covey.app.launch.workspace_manager',
-                   'covey.app.butler.butler_tools', 'covey.app.panels.app_setup', 'covey.app.panels.topic_seen', 'covey.app.health',
-                   'covey.app.stale', 'covey.app.plugins.manager', 'covey.core.maintenance', 'covey.core.migrate',
-                   'covey.service.manager', 'covey.service.boot', 'covey.feishu.connections', 'covey.core.serving', 'urllib.request')
+    BRIDGE_ONLY = ('covey.app.bot_menu', 'covey.app.proxy', 'covey.app.redaction_panel', 'covey.app.digest',
+                   'covey.app.settings_hub', 'covey.app.overview', 'covey.app.group_manager', 'covey.app.group_menu',
+                   'covey.app.group_boards', 'covey.app.weekly_usage', 'covey.app.workspace_manager',
+                   'covey.app.butler_tools', 'covey.app.app_setup', 'covey.app.topic_seen', 'covey.app.health',
+                   'covey.app.stale', 'covey.core.maintenance', 'covey.core.migrate', 'covey.service.manager',
+                   'covey.service.boot', 'covey.feishu.connections', 'covey.core.serving', 'urllib.request')
 
     def runner_bridge(self):
         from covey.app.unified import UnifiedBridgeApp
@@ -612,7 +573,7 @@ class TaskRunnerPartsTests(UnifiedCase):
         script = (
             "import sys\n"
             "from pathlib import Path\n"
-            "import covey.app.turns.runner\n"
+            "import covey.app.runner\n"
             "from covey.app.unified import UnifiedBridgeApp\n"
             "app = UnifiedBridgeApp(script_path=Path(sys.argv[1]) / 'bin/covey_bridge.py', task_runner=True)\n"
             "ctx = app.build_context(app.build_parser().parse_args(['--workdir', sys.argv[2], '--state-dir', sys.argv[3],\n"
@@ -635,11 +596,8 @@ class TaskRunnerPartsTests(UnifiedCase):
         menu = runner.menu  # One use builds them all, in the Bridge's order.
         self.assertEqual(set(runner.__dict__) - before - {'extension_features'}, set(runner.PARTS) - {'extension_features'},
                          'PARTS names exactly what _build_parts sets')
-        self.assertEqual(runner.extension_features, ())
-        core_features = [f for f in self.app.features if f not in self.app.extension_features]
-        self.assertEqual([type(f).__name__ for f in runner.features], [type(f).__name__ for f in core_features])
-        ext_menu = {k for f in self.app.extension_features for k in getattr(f, 'menu_items', lambda: {})()}
-        self.assertEqual(sorted(runner.menu.actions), sorted(k for k in self.app.menu.actions if k not in ext_menu))
+        self.assertEqual([type(f).__name__ for f in runner.features], [type(f).__name__ for f in self.app.features])
+        self.assertEqual(sorted(menu.actions), sorted(self.app.menu.actions))
         self.assertEqual((runner.butler_env.state_dir, runner.butler_env.profile), (ctx.state_dir, ctx.profile or ''))
         self.assertIs(runner.menu, menu)  # Built once.
         # What build_context set before a part exists reaches it; after, it reaches the part itself.
@@ -657,7 +615,7 @@ class TaskRunnerPartsTests(UnifiedCase):
 
     def test_a_runner_builds_the_parts_once_the_job_is_under_way_unless_it_ends_first(self):
         import threading
-        from covey.app.turns.runner import warm_parts
+        from covey.app.runner import warm_parts
 
         runner, _ = self.runner_bridge()
         stopped = threading.Event()
@@ -667,23 +625,6 @@ class TaskRunnerPartsTests(UnifiedCase):
         warm_parts(runner, threading.Event(), delay=0)
         self.assertIn('features', runner.__dict__)
         warm_parts(object(), threading.Event(), delay=0)  # A failure is only a missed head start.
-
-    def test_task_runner_skips_extension_features_and_uses_static_plugin_view(self):
-        from covey.core.plugin_inject import PluginStaticView
-        from covey.app.unified import UnifiedBridgeApp
-        from support import REPO
-
-        with mock.patch('covey.core.extensions.features', side_effect=AssertionError('must not load extensions')) as ext:
-            runner, _ = self.runner_bridge()
-            self.assertEqual(runner.extension_features, ())
-            _ = runner.features
-        ext.assert_not_called()
-        self.assertIsNone(runner.plugin_manager)
-        self.assertIsInstance(runner.runtime.plugins, PluginStaticView)
-        with mock.patch('covey.core.extensions.features', return_value=()) as ext_main:
-            bridge = UnifiedBridgeApp(script_path=REPO / 'bin/covey_bridge.py', task_runner=False)
-            self.built.append(bridge)
-        ext_main.assert_called_once_with(bridge)
 
 
 if __name__ == '__main__':

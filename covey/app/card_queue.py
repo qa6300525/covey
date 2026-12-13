@@ -26,14 +26,6 @@ class CardActionQueue:
     so one a stop left queued runs at the next start.
     """
     LIMIT = 32
-    # A controller of app/unified.py EARLY (app/clicks/card_routing.py ``first_claim``): the outcome of a click it takes (``claim``),
-    # and whether a click by anyone but the owner is taken as 'owner_only' instead (its processing refuses it on the card).
-    CLAIMED, OWNER_ONLY = '', False
-
-    def __init_subclass__(cls, **kwargs):
-        super().__init_subclass__(**kwargs)
-        if not cls.CLAIMED:  # A controller that took a click and said None would have it routed on and done twice.
-            raise TypeError(f"{cls.__name__} sets no CLAIMED")
 
     def __init__(self, topics, *, name, workers, label):
         self.topics = topics
@@ -43,13 +35,6 @@ class CardActionQueue:
         self.running = 0  # Workers not yet gone; the last one to leave at a stop clears ``started``.
         self.name, self.workers, self.label = name, workers, label
         topics.runtime.card_queues.append(self)
-
-    def claim(self, ctx, event, raw, owner):
-        """The click's outcome when it is this controller's (its ``matches``), queued (its ``dispatch``); else None."""
-        if not self.matches(event):
-            return None
-        self.dispatch(ctx, event)
-        return self.CLAIMED if owner or not self.OWNER_ONLY else 'owner_only'
 
     def submit(self, busy, handler, *args):
         """Run handler(*args) on a worker; False, with `<label> busy; <busy>` logged, when the queue is full."""

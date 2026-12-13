@@ -1,11 +1,12 @@
 """整理专项 across projects (T574, the owner, 2026-11-20: 会不会把 A 专项的某些话题、B 专项的某些话题和不在专项里的话题组合到一个新
-专项里去？): which suggestions of the small model get through (app/project/project_sorter.py parse), what a split does to the project
-it takes topics from and to the new one (app/project/tidy_apply.py apply, app/project/projects.py gather, app/project/project_members.py leave_topic), and what two proposals
+专项里去？): which suggestions of the small model get through (app/project_sorter.py parse), what a split does to the project
+it takes topics from and to the new one (app/tidy_apply.py apply, app/projects.py gather, app/project_members.py leave_topic), and what two proposals
 about the same topic do one after the other; the gaps found then are closed (a split takes only what is still the project's,
 two at least, an open one follows its topics, a project left empty folds, the leads hear where the topics went)."""
 from __future__ import annotations
 
 import json
+import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -13,14 +14,13 @@ from unittest import mock
 from test_dispatch_cards import CHAT
 from test_project_tidy import TidyCase
 
-from covey.app import topic_links
-from covey.app.project import project_lead, project_tools, tidy_facts as facts
+from covey.app import project_lead, project_tools, tidy_facts as facts, topic_links
 from covey.cards import project_proposal as cards
 from covey.core.state import read_object, write_json
-from covey.app.project import project_members as members, projects as upgrades
+from covey.app import project_members as members, projects as upgrades
 from covey.core import projects
 from covey.core import project_proposals as proposals
-from covey.app.project import project_sorter as sorter
+from covey.app import project_sorter as sorter
 
 
 def item(topic, project=""):
@@ -127,25 +127,6 @@ class SplitTest(TidyCase):
         self.assertEqual(self.apply(self.split(self.a, self.t[:2])), (False, "这个专项已经结束了"))
         self.assertEqual(self.record(self.b)["threads"], [*self.t[3:], *self.t[:3]])  # Nothing moved twice.
 
-    def test_a_project_merged_away_puts_away_what_its_lead_asked_the_owner(self):
-        """T1043: the merge ends the project merged away (app/project/project_end.py); its lead's card leaves the owner's 等你."""
-        import time
-
-        from covey.core import board_read
-
-        lead, token = self.record(self.a)["lead_topic_id"], "d" * 16
-        write_json(self.state / "questions" / f"{token}.json", {
-            "token": token, "topic_id": lead, "chat_id": CHAT, "job_id": 7, "job_key": "lead-merge-7", "status": "pending",
-            "origin": "project_ask", "request_id": "checkpoint-lead-merge-7", "created_at": time.time(), "blocking": True,
-            "question_message_id": "om_merge_q", "questions": [{"id": "q1", "question": "范围要扩吗？", "kind": "other"}]},
-            ensure_ascii=False)
-        self.assertEqual([w.record["token"] for w in board_read.waits(self.state, CHAT, time.time()).all], [token])
-        merge = proposals.new_proposal(proposals.MERGE, topics=[*self.t], project=self.b, projects_=[self.b, self.a], name="")
-        self.assertTrue(self.apply(merge)[0])
-        saved = read_object(self.state / "questions" / f"{token}.json")
-        self.assertEqual((saved["status"], saved["cancel_reason"]), ("cancelled", "project_merged"))
-        self.assertEqual(board_read.waits(self.state, CHAT, time.time()).all, [])
-
     def test_the_lead_a_split_took_topics_from_hears_where_they_went_not_that_the_owner_took_them_out(self):
         self.apply(self.split(self.a, self.t[:2]))
         left = [row for row in project_lead.take_receipts(self.state, self.a, "k") if row["kind"] == members.LEFT]
@@ -215,8 +196,9 @@ class TypedNumberTest(TidyCase):
         other = self.topic("别的专项的话题")
         self.project("别的专项", [other])
         self.see(lambda: list(pair))
-        self.tidy.proposal_cards.propose(self.ctx, CHAT, proposals.new_proposal(  # What a whole 整理 proposes.
-            proposals.CREATE, topics=pair, name="网关稳定", goal="不失联", confidence=0.9, run="r1"))
+        self.verdicts.append({"suggestions": [{"kind": "create", "topics": [1, 2], "name": "网关稳定", "goal": "不失联",
+                                               "why": "", "confidence": 0.9}]})
+        self.tidy.realtime.handle(self.ctx, CHAT, pair[0], "new", time.time())
         record = proposals.proposals(self.state, None)[-1]
         number = read_object(self.state / "topics" / other / "topic.json")["topic_number"]
         with mock.patch.object(topic_links, "topic_numbers", return_value={number: other}):
@@ -232,8 +214,9 @@ class TypedNumberTest(TidyCase):
         self.filler()
         pair = [self.topic("网关失联"), self.topic("网关扩容")]
         self.see(lambda: list(pair))
-        self.tidy.proposal_cards.propose(self.ctx, CHAT, proposals.new_proposal(  # What a whole 整理 proposes.
-            proposals.CREATE, topics=pair, name="网关稳定", goal="不失联", confidence=0.9, run="r1"))
+        self.verdicts.append({"suggestions": [{"kind": "create", "topics": [1, 2], "name": "网关稳定", "goal": "不失联",
+                                               "why": "", "confidence": 0.9}]})
+        self.tidy.realtime.handle(self.ctx, CHAT, pair[0], "new", time.time())
         record = proposals.proposals(self.state, None)[-1]
         self.project("抢先的专项", pair)
         self.assertEqual(self.click({"kind": cards.CREATE_KIND, "proposal": record["id"]}, record["card"]["message_id"]),

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The Feishu app check and the console run from a terminal (bin/covey_app_setup.py), for the install and deploy
-scripts and by hand; the Bridge does the same from the owner's private chat (app/panels/app_setup.py).
+scripts and by hand; the Bridge does the same from the owner's private chat (app/app_setup.py).
 
     covey_app_setup.py check --profile P [--app-id ID] [--json]
         what the online app lacks (core/app_manifest.py, this shell's switches); exit 0 nothing to add,
@@ -24,9 +24,7 @@ from pathlib import Path
 
 from covey.core import app_manifest
 from covey.core.paths import data_home
-from covey.feishu import slash_commands
-from covey.core.browser_env import playwright_python
-from covey.feishu.app_config import remove, survey
+from covey.feishu.app_config import playwright_python, remove, survey
 from covey.feishu.transport import cli_json, lark_argv
 
 NOTHING, SOMETHING, UNREADABLE = 0, 3, 1
@@ -70,55 +68,38 @@ def draw(matrix, out=sys.stdout):
 def check(args):
     online, lacking, full = survey(args.profile, args.app_id)
     offer = app_manifest.offered(lacking, full, review=getattr(args, "review", False))
-    slash_missing, slash_error = slash_commands.missing(args.profile)
     report = {"version": online.get("version", ""), "error": online.get("error", ""),
               "detail": online.get("detail", ""), "offer": [n.id for n in offer],
-              "review": [n.id for n in lacking if n.review], "full": [n.id for n in full],
-              "slash_missing": [s.command for s in slash_missing], "slash_error": slash_error}
+              "review": [n.id for n in lacking if n.review], "full": [n.id for n in full]}
     if getattr(args, "json", False):
         print(json.dumps(report, ensure_ascii=False))
     else:
         if online.get("error") and online.get("error") != "no_self_manage":
             print(f"读不到飞书应用的线上配置：{online.get('detail') or online['error']}")
-        elif not offer and not slash_missing:
+        elif not offer:
             print(f"飞书应用（线上版本 {online.get('version') or '-'}）不缺 Bridge 要用的配置。")
         else:
-            if offer:
-                print(f"飞书应用（线上版本 {online.get('version') or '-'}）缺 {len(offer)} 项：")
-                for need in offer:
-                    print(f"  - {need.words}（{need.name}）")
-            if slash_missing:
-                print(f"斜杠命令缺 {len(slash_missing)} 项（可直接通过官方接口自动注册，无需浏览器）：")
-                for spec in slash_missing:
-                    print(f"  - /{spec.command}（{spec.label}）")
-        if slash_error:
-            print(f"  斜杠命令读取失败（{slash_error}）")
+            print(f"飞书应用（线上版本 {online.get('version') or '-'}）缺 {len(offer)} 项：")
+            for need in offer:
+                print(f"  - {need.words}（{need.name}）")
         for need in [n for n in lacking if n.review]:
             print(f"  需要管理员审核、默认不申请：{need.words}（{need.name}），加 --review 才申请")
         for need in full:
             print(f"  菜单已满放不下：{need.words}")
     if online.get("error") and online.get("error") != "no_self_manage":
         return UNREADABLE
-    return SOMETHING if (offer or slash_missing) else NOTHING
+    return SOMETHING if offer else NOTHING
 
 
 def apply(args):
-    slash = slash_commands.sync(args.profile)
-    if slash.get("synced"):
-        print("斜杠命令已注册：" + "、".join(f"/{name}" for name in slash["synced"]))
-    if slash.get("deleted"):
-        print("斜杠命令已移除：" + "、".join(f"/{name}" for name in slash["deleted"]))
-    if not slash.get("ok") and slash.get("error"):
-        print(f"斜杠命令未同步（{slash['error']}）：{slash.get('detail') or ''}")
     online, lacking, full = survey(args.profile, args.app_id)
     if online.get("error") and online.get("error") != "no_self_manage":
         print(f"读不到飞书应用的线上配置：{online.get('detail') or online['error']}")
         return UNREADABLE
     offer = app_manifest.offered(lacking, full, review=args.review)
     if not offer:
-        if not slash.get("synced") and not slash.get("deleted"):
-            print("没有要补的。")
-        return NOTHING if slash.get("ok") else SOMETHING
+        print("没有要补的。")
+        return NOTHING
     python = args.python or playwright_python()
     if not python:
         print("没有装了 Playwright 的 Python：先运行 scripts/install_console_browser.sh，或用 --python 指定。")

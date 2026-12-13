@@ -1,4 +1,4 @@
-"""记忆合并 (core/track_ledger.py, app/butler/track_digest.py, docs/butler.md 同时做几件事): a track's delivered answer is saved
+"""记忆合并 (core/track_ledger.py, app/track_digest.py, docs/butler.md 同时做几件事): a track's delivered answer is saved
 to the ledger, the butler's next turn is given what it has not read, and the tracks' session files are
 maintained away. The butler's compaction does not change what is given."""
 from __future__ import annotations
@@ -14,9 +14,9 @@ from unittest import mock
 from support import make_job
 from support.butler import CHAT, BUTLER, ButlerCase, switch_on
 from support.records import state_dir
-from covey.app.butler import butler as session
-from covey.app.butler import track_digest
-from covey.app.turns.turn_delivery import TurnDelivery
+from covey.app import butler as session
+from covey.app import track_digest
+from covey.app.turn_delivery import TurnDelivery
 from covey.core import butler_tracks
 from covey.core import track_ledger as ledger
 from covey.core.jobs import job_key, upsert_job_record
@@ -52,10 +52,9 @@ class Switched(unittest.TestCase):
 
 class LedgerTest(Switched):
     def test_a_record_keeps_the_text_cut_to_what_a_record_keeps(self):
-        record = ledger.make("k", CHAT, 2, "om_1", "问 " * 400, "答" * 1500, "done", NOW, SESSION, ["T12"])
+        record = ledger.make("k", CHAT, 2, "om_1", "问 " * 300, "答" * 900, "done", NOW, SESSION, ["T12"])
         self.assertEqual(set(record), {"key", "chat_id", "track", "owner_message", "request", "answer", "status",
-                                       "ended_at", "session_id", "opened", "number", "digested_by"})
-        self.assertEqual(record["number"], 0)  # Not given: a record of before it was kept reads the same.
+                                       "ended_at", "session_id", "opened", "digested_by"})
         self.assertEqual((len(record["request"]), len(record["answer"])), (ledger.REQUEST_CHARS, ledger.ANSWER_CHARS))
         self.assertTrue(record["answer"].endswith("…"))
         self.assertEqual((record["digested_by"], record["opened"]), ("", ["T12"]))
@@ -97,7 +96,7 @@ class LedgerTest(Switched):
         self.assertEqual(read_object(ledger.path(self.state, "a"))["digested_by"], "t2")
 
     def test_the_block_is_one_line_a_row_request_answer_and_topics(self):
-        rows = [entry("a", opened=["T12", "T13"], request="查一下上周的部署记录", answer="上周共部署 3 次。" + "细" * 600),
+        rows = [entry("a", opened=["T12", "T13"], request="查一下上周的部署记录", answer="上周共部署 3 次。" + "细" * 400),
                 entry("b", status="failed", answer=""), entry("c", status="cancelled")]
         text = ledger.render(rows, more=2)
         lines = text.splitlines()
@@ -109,26 +108,6 @@ class LedgerTest(Switched):
         self.assertIn("（已停止）", lines[3])
         self.assertEqual(lines[4], "（更早的还有 2 条没列）")
         self.assertEqual(ledger.render([]), "")
-
-    def test_a_row_names_its_turn_so_topic_read_gives_the_whole_answer(self):
-        text = ledger.render([entry("a", number=8773, opened=["T1037"]), entry("b")])
-        lines = text.splitlines()
-        self.assertIn("topic 写“管家”、job 写后面的编号", lines[0])
-        self.assertTrue(lines[1].endswith("→ T1037 · #8773"))
-        self.assertNotIn("#", lines[2])  # A record of before the number was kept: as it was.
-        self.assertEqual(ledger.make("k", CHAT, 1, "om", "q", "a", "done", NOW, "", (), number="12")["number"], 0)
-
-    def test_everything_gives_the_rows_the_butler_read_too_but_never_the_turns_own(self):
-        for key, by in (("a", "m1"), ("b", ""), ("own", "")):
-            ledger.write(self.state, entry(key, digested_by=by))
-        given = settled({"m1": "done"})
-        rows, _ = ledger.pending(self.state, CHAT, "own", NOW, given)
-        self.assertEqual([row["key"] for row in rows], ["b"])
-        rows, _ = ledger.pending(self.state, CHAT, "own", NOW, given, everything=True)
-        self.assertEqual(sorted(row["key"] for row in rows), ["a", "b"])
-        ledger.write(self.state, entry("old", ended=NOW - ledger.WINDOW - 5))
-        rows, _ = ledger.pending(self.state, CHAT, "own", NOW, given, everything=True)
-        self.assertNotIn("old", [row["key"] for row in rows])
 
     def test_a_concurrent_pair_of_claims_leaves_one_name_and_a_whole_file(self):
         ledger.write(self.state, entry("a"))
@@ -142,7 +121,7 @@ class LedgerTest(Switched):
 
 
 class Delivered(Switched):
-    """app/butler/track_digest.py record: TurnDelivery.deliver's hook."""
+    """app/track_digest.py record: TurnDelivery.deliver's hook."""
 
     def job(self, topic=SLOT1, mid="om_t1", job_id=7, **fields):
         return make_job(job_id=job_id, chat_id=CHAT, message_id=mid, topic_id=topic, user_text="查一下部署", **fields)
@@ -172,7 +151,6 @@ class Delivered(Switched):
                          {"key": key, "chat_id": CHAT, "track": 1, "owner_message": "om_t1", "request": "查一下部署",
                           "answer": "答案正文", "status": "done", "ended_at": NOW, "session_id": SESSION,
                           "opened": ["T21"], "digested_by": ""})
-        self.assertEqual(record["number"], 7)  # The turn's number: topic_read 管家 #7 reads its whole answer.
 
     def test_an_answer_that_was_not_delivered_is_not_kept(self):
         job = self.job()
@@ -190,7 +168,7 @@ class Delivered(Switched):
 
     def test_with_the_switch_off_nothing_is_written(self):
         job = self.job()
-        with mock.patch.dict(os.environ, {butler_tracks.ENV: "0"}):
+        with mock.patch.dict(os.environ, {butler_tracks.ENV: ""}):
             track_digest.record(self.delivery(job), True, "done", now=NOW)
         self.assertFalse((self.state / "main-thread" / "tracks").exists())
 
@@ -220,8 +198,8 @@ class Delivered(Switched):
                                 ledger=lambda *args: calls.append(("ledger", args[1:])))
         with mock.patch.object(TurnDelivery, "texts", return_value=("答案正文", "答案正文", False)), \
                 mock.patch.object(TurnDelivery, "send", return_value=(True, True)), \
-                mock.patch("covey.app.turns.turn_delivery.record_attempt"), mock.patch("covey.app.turns.turn_delivery.close_streaming_reply_async"), \
-                mock.patch("covey.app.turns.turn_delivery.append_history"):
+                mock.patch("covey.app.turn_delivery.record_attempt"), mock.patch("covey.app.turn_delivery.close_streaming_reply_async"), \
+                mock.patch("covey.app.turn_delivery.append_history"):
             delivery.deliver(None)
         self.assertEqual(calls, [("relay", (True, "done")), ("ledger", (True, "done"))])
 
@@ -236,7 +214,7 @@ class Handed(ButlerCase):
         self.addCleanup(patch.stop)
         self.logs = []
 
-    def turn(self, topic=BUTLER, mid="om_m2", job_id=11, request=None, session_id=None, fork=None):
+    def turn(self, topic=BUTLER, mid="om_m2", job_id=11, request=None, session_id=None):
         job = SimpleNamespace(topic_id=topic, chat_id=CHAT, message_id=mid, job_id=job_id, kind="chat",
                               prompt_text=None, user_text="新问题", cancel_event=threading.Event())
         compaction = SimpleNamespace(request=mock.Mock(return_value=request), supported=lambda ctx: True)
@@ -244,7 +222,7 @@ class Handed(ButlerCase):
         harness = None if topic == BUTLER else SimpleNamespace(backend=None, spec=SimpleNamespace(session_filename="s"))
         with mock.patch.object(session.contract, "traits_of",
                                return_value=session.contract.BUTLER), \
-                mock.patch.object(session.tracks_module, "fork_options", return_value=fork), \
+                mock.patch.object(session.tracks_module, "fork_options", return_value=None), \
                 mock.patch.object(session.tracks_module, "context_pack", return_value=[]):
             return session.butler_turn(ctx, job, "RAW", session_id, compaction, self.logs.append, harness)[1], compaction
 
@@ -282,46 +260,6 @@ class Handed(ButlerCase):
         self.assertLess(prompt.index("此刻另外几件事在做"), prompt.index(ledger.HEADER))
         self.assertEqual(read_object(ledger.path(self.state, "k1"))["digested_by"], "")
 
-    def test_a_track_on_a_new_session_gets_what_the_butler_read_too_a_fork_does_not(self):
-        # The butler read k1 in a turn that ended well: it is in the butler's session, so in a fork of it, and in no
-        # new session (agy, DeepSeek Harness: no fork), which gets it again.
-        ledger.write(self.state, ledger.make("k1", CHAT, 2, "om_a", "查失败原因", "有三类", "done", time.time() - 5, "", (),
-                                             number=31))
-        self.turn(mid="om_m2", job_id=11)
-        self.given(job_key("om_m2", 11), "done")
-        alone, _ = self.turn(topic=SLOT1, mid="om_t1", job_id=9)
-        self.assertIn("请求「查失败原因」→ 有三类 · #31", alone)
-        forked, _ = self.turn(topic=SLOT1, mid="om_t2", job_id=10, fork={"fork_session": SESSION})
-        self.assertNotIn("请求「查失败原因」", forked)
-        resumed, _ = self.turn(topic=SLOT1, mid="om_t3", job_id=12, session_id=SESSION)
-        self.assertNotIn("请求「查失败原因」", resumed)  # Its own session, a fork that went on: as a fork.
-        self.assertEqual(read_object(ledger.path(self.state, "k1"))["digested_by"], job_key("om_m2", 11))
-
-    def test_a_turn_notes_what_else_of_the_butlers_is_under_way_for_its_answer_card(self):
-        from covey.app.turns import answer_cards
-        from covey.cards.ui import ASK_META
-        upsert_job_record(self.state, "om_run", status="running", topic_id=BUTLER, chat_id=CHAT, job_id=3,
-                          user_text="现在这个记忆的触发时机是多久？我看别人用的是做梦的方式")
-        upsert_job_record(self.state, "om_done", status="done", topic_id=SLOT2, chat_id=CHAT, job_id=4, user_text="早就做完")
-        job = SimpleNamespace(topic_id=SLOT1, chat_id=CHAT, message_id="om_t1", job_id=9, kind="chat", prompt_text=None,
-                              user_text="新问题", cancel_event=threading.Event())
-        compaction = SimpleNamespace(request=mock.Mock(return_value=None), supported=lambda ctx: True)
-        harness = SimpleNamespace(backend=None, spec=SimpleNamespace(session_filename="s"))
-        with mock.patch.object(session.contract, "traits_of", return_value=session.contract.BUTLER), \
-                mock.patch.object(session.tracks_module, "fork_options", return_value=None), \
-                mock.patch.object(session.tracks_module, "context_pack", return_value=[]):
-            session.butler_turn(dataclasses.replace(self.ctx, state_dir=self.state), job, "RAW", None, compaction,
-                                self.logs.append, harness)
-        rows = [[3, "现在这个记忆的触发时机是多久？我看别人用的是做梦"]]
-        self.assertEqual(job.parallel_with, rows)
-        record = read_object(self.state / "jobs" / "om_t1.json")
-        self.assertEqual(record["parallel_with"], rows)
-        block = answer_cards.asked(self.state, {**record, "user_text": "新问题", "chat_id": CHAT, "topic_id": SLOT1})
-        self.assertEqual(block[ASK_META]["alongside"], "#3「现在这个记忆的触发时机是多久？我看别人用的是做梦…」")
-        upsert_job_record(self.state, "om_run", status="done")  # Nothing else under way: nothing noted.
-        self.turn(mid="om_m9", job_id=10)
-        self.assertNotIn("parallel_with", read_object(self.state / "jobs" / "om_m9.json"))
-
     def test_the_tracks_own_record_is_not_given_back_to_it(self):
         ledger.write(self.state, ledger.make(job_key("om_t1", 9), CHAT, 1, "om_t1", "自己", "自己的答案", "done", time.time() - 5, "", ()))
         prompt, _ = self.turn(topic=SLOT1, mid="om_t1", job_id=9)
@@ -329,7 +267,7 @@ class Handed(ButlerCase):
 
     def test_with_the_switch_off_the_message_is_what_it_was(self):
         ledger.write(self.state, ledger.make("k1", CHAT, 1, "om_a", "查失败原因", "有三类", "done", time.time() - 5, "", ()))
-        with mock.patch.dict(os.environ, {butler_tracks.ENV: "0"}):
+        with mock.patch.dict(os.environ, {butler_tracks.ENV: ""}):
             prompt, _ = self.turn()
         self.assertNotIn(ledger.HEADER, prompt)
         self.assertEqual(read_object(ledger.path(self.state, "k1"))["digested_by"], "")

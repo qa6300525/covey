@@ -1,4 +1,4 @@
-"""The welcome card (app/panels/welcome.py, cards/welcome.py, core/welcome.py): once per new deployment and never for one in use
+"""The welcome card (app/welcome.py, cards/welcome.py, core/welcome.py): once per new deployment and never for one in use
 before; sent to the owner's open_id or his private chat, a refused send tried again and one that may have landed
 never; and its examples, each clicked once, posted to the chat and taken as the owner's own message through the real
 Bridge (the butler's turn, or a new topic waiting on its launch card)."""
@@ -14,11 +14,11 @@ from unittest import mock
 
 from support.butler import switch_on
 from support.world import UnifiedCase
-from covey.app.panels import welcome as feature
+from covey.app import welcome as feature
 from covey.app.card_actions import ACTIONS, BOT_ONLY
 from covey.app.unified import UnifiedBridgeApp
 from covey.cards import welcome as cards
-from covey.core import butler, home, welcome
+from covey.core import butler, welcome
 from covey.core.jobs import job_path, read_job_record, upsert_job_record
 from covey.core.state import write_json
 from covey.core.text import literal
@@ -78,7 +78,7 @@ class RecordTest(unittest.TestCase):
 
     def test_a_new_deployment_is_pending_and_one_used_before_is_skipped(self):
         (self.state / "topics" / "aliases").mkdir(parents=True)  # Aliases alone are no topic.
-        write_json(self.state / "main-thread.json", {"harness": "codex"})  # The settings: no history.
+        write_json(self.state / "main-thread.json", {"mode": "agent"})  # Written at every start: no history.
         self.assertEqual(welcome.settle(self.state), welcome.PENDING)
         for used in ("job", "topic", "chat"):
             with self.subTest(used=used), tempfile.TemporaryDirectory() as other:
@@ -125,8 +125,8 @@ class RecordTest(unittest.TestCase):
 
 
 class WorkspaceGuideTest(unittest.TestCase):
-    """D1 (T647): ./install's new default workspace gets the guide while empty (core/home.py seed_home), and it counts as
-    holding no project while that is all it holds (bare_workspace)."""
+    """D1 (T647): ./install's new default workspace gets the guide while empty (core/welcome.py seed_workspace), and it
+    counts as holding no project while that is all it holds (bare_workspace)."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -134,70 +134,55 @@ class WorkspaceGuideTest(unittest.TestCase):
         self.folder = Path(tmp.name) / "workspace"
         self.folder.mkdir()
 
-    def test_an_empty_workspace_is_seeded_as_a_home_once_and_stays_bare(self):
+    def test_an_empty_workspace_gets_the_guide_once_and_stays_bare(self):
         self.assertTrue(welcome.bare_workspace(self.folder))
-        self.assertTrue(home.seed_home(self.folder))
-        self.assertTrue(home.seeded(self.folder))
-        self.assertTrue({"AGENTS.md", "CLAUDE.md", ".ignore"} <= {p.name for p in self.folder.iterdir()})
+        self.assertTrue(welcome.seed_workspace(self.folder))
+        self.assertEqual([p.name for p in self.folder.iterdir()], [welcome.GUIDE])
+        text = (self.folder / welcome.GUIDE).read_text()
+        self.assertTrue(text.startswith(welcome.GUIDE_TITLE + "\n"))
+        for words in ("「设置」→「工作区」", "＋ 添加工作区…", "./install --workdir", "可以随意改、删"):
+            self.assertIn(words, text)
         self.assertTrue(welcome.bare_workspace(self.folder))
-        (self.folder / "main.py").write_text("print(1)\n")
-        self.assertFalse(welcome.bare_workspace(self.folder))
-
-    def test_the_guide_an_older_install_wrote_still_counts_as_bare(self):
-        (self.folder / welcome.GUIDE).write_text(welcome.GUIDE_TEXT)
-        self.assertTrue(welcome.bare_workspace(self.folder))
+        self.assertFalse(welcome.seed_workspace(self.folder))  # Not empty any more: never written again.
 
     def test_anything_else_in_it_is_a_project(self):
         (self.folder / welcome.GUIDE).write_text("# my project\n")  # A README of the owner's own.
         self.assertFalse(welcome.bare_workspace(self.folder))
+        self.assertFalse(welcome.seed_workspace(self.folder))
         self.assertEqual((self.folder / welcome.GUIDE).read_text(), "# my project\n")
         (self.folder / welcome.GUIDE).write_text(welcome.GUIDE_TEXT)
         (self.folder / "main.py").write_text("print(1)\n")
         self.assertFalse(welcome.bare_workspace(self.folder))
         self.assertFalse(welcome.bare_workspace(self.folder / "missing"))
+        self.assertFalse(welcome.seed_workspace(self.folder / "missing"))
 
 
 class CardTest(unittest.TestCase):
     def test_with_the_butler_it_says_how_a_message_is_answered_and_offers_three_examples(self):
-        card = cards.welcome_card({**VIEW, "down": [["Antigravity", "没登录"]]})
+        card = cards.welcome_card({**VIEW, "down": [["Pi", "没登录"]]})
         words = texts(card)
         for part in ("欢迎使用 Covey", "装在 devbox", "有事直接在这里说", "管家先接住每句话", "出现表情，就是收到了",
-                     "Harness：Codex、Claude Code", "现在用不了：Antigravity（没登录）", "主目录：/absolute/work"):
+                     "Harness：Codex、Claude Code", "现在用不了：Pi（没登录）", "默认工作区：work", "/absolute/work"):
             self.assertIn(part, words)
         self.assertNotIn("启动卡", words)
-        self.assertNotIn("默认工作区：", words)  # The machine's line names the home, not a workspace.
         self.assertEqual(buttons(card), [(cards.TRY, {"kind": cards.KIND, "example": n}, False) for n in range(3)])
         self.assertEqual(card["config"]["summary"]["content"], "欢迎使用 Covey · 有事直接在这里说")
 
-    def test_without_the_butler_it_says_why_how_to_get_it_and_that_topics_start_at_once(self):
-        for why in (cards.NO_CLAUDE, cards.OFF, cards.DOWN):
+    def test_without_the_butler_it_says_why_how_to_get_it_and_that_a_launch_card_comes(self):
+        for why in (cards.NO_CLAUDE, cards.OFF, cards.TOPICS, cards.DOWN):
             with self.subTest(why=why):
                 words = texts(cards.welcome_card({**VIEW, "butler": why}))
                 reason, how = cards.BUTLER_WORDS[why]
-                for part in ("每条消息开一个话题", "按默认配置直接开工", "「换配置」", "要管家", literal(reason), literal(how)):
+                for part in ("每条消息开一个话题", "「开始任务」", "要管家", literal(reason), literal(how)):
                     self.assertIn(part, words)
-                self.assertNotIn("启动卡", words)
                 self.assertNotIn("表情", words)
-        self.assertIn("安装并登录 Claude Code", texts(cards.welcome_card({**VIEW, "butler": cards.NO_CLAUDE})))
+        self.assertIn("装好并登录 Claude Code", texts(cards.welcome_card({**VIEW, "butler": cards.NO_CLAUDE})))
 
-    def test_settings_are_on_the_web_page_and_no_retired_feishu_entry_is_named(self):
-        # The Feishu settings card and its menu item are gone (docs/legacy.md 飞书设置卡).
-        for view in (VIEW, *({**VIEW, "butler": why} for why in (cards.NO_CLAUDE, cards.OFF, cards.DOWN))):
-            with self.subTest(butler=view.get("butler", "")):
-                words = texts(cards.welcome_card(view))
-                for gone in ("「设置」", "「设置 → 模型」"):
-                    self.assertNotIn(gone, words)
-                self.assertIn("网页工作台的设置页", words)
-        self.assertIn("网页工作台设置的「模型」页", texts(cards.welcome_card({**VIEW, "butler": cards.NO_CLAUDE})))
-
-    def test_a_home_with_no_project_yet_says_how_to_add_one(self):
+    def test_a_default_workspace_with_no_project_yet_says_how_to_add_one(self):
         words = texts(cards.welcome_card({**VIEW, "bare_workspace": True}))
         self.assertIn(cards.BARE_WORKSPACE, words)
         self.assertLess(words.index("/absolute/work"), words.index(cards.BARE_WORKSPACE))
-        for part in ("把项目路径发给我", "常用路径", "「工作空间」"):  # T984: send the path; B1: 工作空间 is where the web page keeps them.
-            self.assertIn(part, cards.BARE_WORKSPACE)
-        for gone in ("工作区", "设置的「常用路径」页", "路径与设备", "用过就记"):
-            self.assertNotIn(gone, cards.BARE_WORKSPACE)
+        self.assertIn("「设置」→「工作区」→「＋ 添加工作区…」", cards.BARE_WORKSPACE)
         self.assertNotIn(cards.BARE_WORKSPACE, texts(cards.welcome_card(VIEW)))
 
     def test_an_example_tried_is_off_and_one_that_failed_is_offered_again(self):
@@ -280,7 +265,7 @@ class SendTest(WelcomeCase):
         if any(workdir.iterdir()):
             self.skipTest("the test world's workspace holds directories")
         self.assertTrue(self.welcome.view(self.ctx).get("bare_workspace"))
-        home.seed_home(workdir)
+        welcome.seed_workspace(workdir)
         self.assertTrue(self.welcome.view(self.ctx).get("bare_workspace"))
         (workdir / "app.py").write_text("print(1)\n")
         self.assertNotIn("bare_workspace", self.welcome.view(self.ctx))
@@ -324,7 +309,7 @@ class SendTest(WelcomeCase):
         self.app.messenger.create_card.assert_not_called()
 
     def test_off_writes_and_sends_nothing(self):
-        with mock.patch.object(feature, "enabled", return_value=False):
+        with mock.patch.dict(os.environ, {feature.SWITCH: "0"}):
             self.welcome.settle(self.ctx)
             self.assertFalse(welcome.path(self.state).exists())
             self.assertEqual(self.welcome.threads(), ())
@@ -356,8 +341,8 @@ class SendTest(WelcomeCase):
 
 
 class ClickTest(WelcomeCase):
-    def test_a_click_posts_the_example_and_it_opens_a_topic_that_starts_at_once(self):
-        with mock.patch.dict(os.environ, {butler.ENV: "0"}):  # No butler: every message opens a topic and starts at once.
+    def test_a_click_posts_the_example_and_it_opens_a_topic_with_its_launch_card(self):
+        with mock.patch.dict(os.environ, {butler.ENV: "0"}):  # No butler: every message opens a topic.
             self.sent()
             self.assertEqual(self.record()["view"]["butler"], cards.OFF)
             self.assertEqual(self.click(1), "welcome_try")
@@ -365,11 +350,11 @@ class ClickTest(WelcomeCase):
         profile, chat, words, key = self.app.messenger.send_text.call_args.args
         self.assertEqual((chat, words), (CHAT, text))
         record = read_job_record(job_path(self.state, "om_ex1"))  # The posted message is the owner's message.
-        self.assertEqual((record["status"], record["user_text"], record["sender_id"]), ("queued", text, "owner"))
+        self.assertEqual((record["status"], record["user_text"], record["sender_id"]), ("waiting_workspace", text, "owner"))
         topic = message_topic(self.state, CHAT, "om_ex1")
         self.assertTrue(topic)
-        self.assertEqual(sum(app.submission.selection_card.call_count for app in self.app.apps.values()), 0)
-        self.assertEqual(self.app.runtime.jobs.queue.get_nowait().message_id, "om_ex1")
+        launch = next(app for app in self.app.apps.values() if app.submission.selection_card.called)
+        self.assertEqual(launch.submission.selection_card.call_args.args[2], "om_ex1")
         self.assertEqual(self.record()["tried"]["1"]["state"], cards.SENT)
         redrawn = self.app.messenger.put_card.call_args
         self.assertEqual(redrawn.kwargs["sequence"], 1)
@@ -380,7 +365,7 @@ class ClickTest(WelcomeCase):
         self.assertEqual(self.app.messenger.send_text.call_count, 1)
 
     def test_with_the_butler_the_example_is_the_butlers_turn_with_reactions_on_it(self):
-        switch_on(self)  # The butler (COVEY_BUTLER not 0, core/butler.py enabled).
+        switch_on(self)  # The mode 管家 (no mode written: on with COVEY_BUTLER=1, core/butler.py agent_mode).
         self.addCleanup(configure_top_level, None)
         self.sent()
         self.assertEqual(self.record()["view"]["butler"], "")

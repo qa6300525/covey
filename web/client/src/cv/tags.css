@@ -1,58 +1,22 @@
 /* 短标签（covey docs/ui.md 4.1）：状态胶囊、徽标（推荐、你说的）、序号、T 号、计数、时间、头像字。
    规则只有一条：不折行、不被 flex 压缩。旁边的长文字再长，被挤的也只能是长文字自己。
    新写的短标签加 class="short"，或者用下面列着的类；scripts/short-tags.test.mjs 核对这张表和这条规则。
-   对话里的「引用」「查看详情」这类小动作（.rm-act，发言人名字再长也不能被挤成竖排两行）、工作区模板里的 {这一轮} 这类变量（.ws-var，不从中间断开）也算。
    :where() 不加权重，各处原来的颜色、尺寸照旧。 */
-@layer ui {
-  .cv :where(
-    .short,
-    .tag, .pill, .kbd, .avc, .logo, .a-tbadge,
-    .opt > .n, .sh > .n, .gn .n,
-    .a-tn, .a-tno, .nb-tno, .a-cnt, .a-badge, .a-secn, .a-byo, .a-tm, .a-mat, .a-step,
-    .nb-frac, .nb-eta, .td-tag, .td-more, .td-open, .td-state, .td-cnt, .td-rn, .td-out, .td-go, .td-act, .td-x,
-    .elb, .rpt-flag, .rtl-ok, .pva-tno, .lbx-n,
-    .st-tag, .st-cnt, .st-when, .lx-tag, .rm-tno, .mm2-tag, .fm-pill, .ws-rr-cnt,
-    .g-tag, .a-tby, .a-drop-pill,
-    .sr-tag, .sr-fetch, .qs-fetch,
-    .ps-fail-tag, .ps-slow-tag, .ps-st-badge, .q-flag, .qcap-w,
-    .wt-sbadge, .wt-kbd-hint, .wt-kind-pill, .a-loose-pill, .side-scope-cnt, .bg-watch-tag,
-    .rm-act, .ws-var, .sw-badge, .sw-tag, .sw-sec-cnt,
-    .m-tab-badge, .m-tcode, .m-unread, .m-st-word, .m-settings-dot, .m-flt-n, .sp-more-cnt,
-    .plg-pill, .plg-step-pill, .plg-char-cnt, .plg-chip, .plg-countdown, .plg-log-src, .plg-tag-item, .plg-seg-btn, .plg-filter-btn,
-    .side-app-badge, .m-app-badge, .m-app-chip,
-    .im-ro-pill, .im-time-tag, .im-mini-tag, .im-unread-cnt, .im-sec-cnt, .im-m-pill, .im-tpl-tag, .im-card-tag,
-    .im-covey-topic-badge, .im-collab-pill, .im-fwd-new-tag, .im-filter-pill, .im-res-tag,
-    .cv-flow-tag, .cv-tbl-badge, .cv-tbl-flt-pill,
-    .aut-cap-pill, .aut-pop-tag, .q-auto-tag, .q-auto-st-tag, .aut-state-tag, .aut-mode-tag, .aut-st-tag,
-    .bt-conn-pill, .bt-kbd,
-    .nb-dlv-tag, .nb-subh-alert, .m-del-tag, .m-layer-cnt, .tl-del-tag,
-    .mc-b-tag, .mc-target-pill,
-    .nb-lg-badge, .nb-lg-sub-tag, .nb-lg-row-name, .nb-lg-num, .nb-lg-link, .nb-lg-close, .nb-lg-retry, .nb-lg-old-num,
-    .twk-tag, .twk-cnt, .twk-meta-tag, .twk-head-badge, .twk-turn-tag
-  ) {
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
+.cv :where(
+  .short,
+  .tag, .pill, .kbd, .avc, .logo, .a-tbadge,
+  .opt > .n, .sh > .n, .gn .n,
+  .a-tn, .a-tno, .nb-tno, .a-cnt, .a-badge, .a-secn, .a-byo, .a-tm, .a-mat, .a-step,
+  .nb-frac, .nb-pc, .nb-eta, .td-tag, .td-more, .td-open, .td-state, .td-cnt, .td-rn, .td-out, .td-go, .td-act, .td-x,
+  .rt, .elb, .rpt-flag, .rtl-ok, .lbx-n,
+  .st-tag, .st-cnt, .st-when, .lx-tag, .rm-tno,
+  .cp-slash-tag, .sa-tag, .sa-pill, .sa-cnt, .mh-pill
+){white-space:nowrap;flex-shrink:0}
 
-  /* 问题卡的选项：序号一列、文字一列、徽标一列。徽标在自己的列里，有没有它，序号和文字的左边都不动 */
-  .cv .opt {
-    display: grid;
-    grid-template-columns: 18px minmax(0, 1fr) auto;
-    column-gap: 10px;
-    align-items: start;
-  }
+/* 问题卡的选项：序号一列、文字一列、徽标一列。徽标在自己的列里，有没有它，序号和文字的左边都不动 */
+.cv .opt{display:grid;grid-template-columns:18px minmax(0,1fr) auto;column-gap:10px;align-items:start}
+.cv .opt > .n{margin-top:1px}
+.cv .opt > .tag{grid-column:3;margin-top:1px}
 
-  .cv .opt > .n {
-    margin-top: 1px;
-  }
-
-  .cv .opt > .tag {
-    grid-column: 3;
-    margin-top: 1px;
-  }
-
-  /* 分段标签（专项页的 对话/简报/记忆）：各占一份宽，字不折行 */
-  .cv .tabs a {
-    white-space: nowrap;
-  }
-}
+/* 分段标签（专项页的 对话/全图/报告/记忆与文件）：各占一份宽，字不折行 */
+.cv .mseg a,.cv .tabs a{white-space:nowrap}

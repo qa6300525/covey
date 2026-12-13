@@ -1,4 +1,4 @@
-"""The 手上的事 card (app/panels/overview.py), pinned in the owner's private chat with the bot and redrawn whole as its
+"""The 手上的事 card (app/overview.py), pinned in the owner's private chat with the bot and redrawn whole as its
 tasks change, in the 看板's 夜航 look (cards/board.py, docs/ui.md 5.2): the conclusion band (要你处理 N 件事, the most
 pressing topic, a segment bar of each state's count; 都在掌握中 when nothing asks), then what asks for the owner (the
 questions waiting for him, what stopped, what may be stuck), the tasks running and the ones that ended in the last few
@@ -13,13 +13,13 @@ long ago, a project a guard paused) and 可能卡住, listed in that order (docs
 已停止, background (core/look.py record_tone). Every row opens what it is about (``url``: a question's card, a task's
 task card, a result's card in its thread), the whole row. ``web``: the web page's address, 打开 Covey on the last line.
 
-``view`` is plain data from app/panels/overview.py: ``waiting`` rows (label, title, ask, since, url), newest first, ``stopped``
+``view`` is plain data from app/overview.py: ``waiting`` rows (label, title, ask, since, url), newest first, ``stopped``
 rows (label, title, status, at, line: why it stopped, url: its task card or its project's card), ``running`` rows (label,
 title, harness, workspace, status, started, phase, progress: its estimate as a time of day, ``stuck``: 可能卡住) and
 ``ended`` rows (label, title, status, at, line: why it stopped or the first line of its result, ``tone``); times are epoch
 seconds, ``started`` None while the task waits in the queue.
 
-With the pinned board on (app/panels/pins.py) ``view`` also has ``board``: ``counts`` (state key -> how many: 要你处理 as Asks
+With the pinned board on (app/pins.py) ``view`` also has ``board``: ``counts`` (state key -> how many: 要你处理 as Asks
 counts it, 有结果 the results on it not seen yet, 在做 the rest that run), ``pinned`` (how many of them have their pin),
 the rows without a pin under ``waiting``, ``stopped``, ``running`` (``stuck`` marked), ``result`` (as ``ended`` rows,
 ``seen`` marked 已看) and ``cancelled`` (已停止), and ``stale``, the questions waiting too long to be on it. The card is
@@ -34,8 +34,7 @@ import time
 
 from covey.cards import ui
 from covey.cards.elements import CARD_BYTES, CARD_NODES, fits, item, note, notice_card, plain, styled_panel, text_button
-from covey.cards.steer_form import TALK_KIND, TALK_LABEL
-from covey.core import board_read, delivery_state, look
+from covey.core import board_read, look
 from covey.core.text import cut, literal as literal_text
 
 TITLE = "手上的事"
@@ -46,9 +45,9 @@ NODES, BYTES = CARD_NODES - 10, CARD_BYTES - 1500  # Room left under CardKit's l
 TITLE_CHARS, DETAIL_CHARS = 30, 80
 STALE = 86400  # A question waiting this long is listed by its topic number only.
 LABELS = 10  # Topic numbers that line names.
-DISMISS = "bridge_overview_dismiss"  # 不管了 (这些都不用回答了 in older releases) (app/panels/overview.py claim).
+DISMISS = "bridge_overview_dismiss"  # 不管了 (这些都不用回答了 in older releases) (app/overview.py claim).
 DISMISS_MAX = 50  # Topics its value names at most.
-UNDO = "bridge_overview_undismiss"  # 撤销 on the line 不管了 leaves (app/panels/overview.py claim): puts back what that click took off.
+UNDO = "bridge_overview_undismiss"  # 撤销 on the line 不管了 leaves (app/overview.py claim): puts back what that click took off.
 
 
 def when(seconds, now):
@@ -109,8 +108,8 @@ def running_kind(row) -> str:
 def running_row(row, now):
     """A running (or queued) task as a 看板 row: its phase, then since when, its estimate, what it runs with."""
     queued = row.get("status") == "queued" or not row.get("started")
-    time_part = "排队" if queued else f"{when(row['started'], now)} 开始"
-    line = "正在停…" if row.get("status") == "cancel_requested" else row.get("phase") or ""
+    time_part = "排队中" if queued else f"{when(row['started'], now)} 开始"
+    line = "正在停止" if row.get("status") == "cancel_requested" else row.get("phase") or ""
     meta = [time_part, *(part for part in row.get("progress") or () if part != STUCK_WORDS), row.get("harness") or "",
             row.get("workspace") or ""]
     return named_row(row, url=row.get("url") or "", line=line, meta=meta)
@@ -122,43 +121,17 @@ def ended_kind(row) -> str:
     return "done" if kind == "result" and row.get("seen") else kind
 
 
-def delivery_tag(row):
-    """A result's tag of where the commits of its topic's newest delivery are (``delivery``, app/panels/overview.py tagged;
-    core/delivery_state.py): (its phase, its colour) — 已生效 green, on its way blue, its release stopped red (a stop, as
-    停住了; orange says 等你 and 可能卡住 alone, docs/ui.md 2.2), commits nothing here can follow (已提交待部署) grey; None
-    without one."""
-    found = row.get("delivery")
-    if not found:
-        return None
-    if found.get("held"):
-        return found["phase"], "red"
-    if found["layer"] == delivery_state.LIVE:
-        return found["phase"], "green"
-    return found["phase"], "neutral" if found.get("stage") == delivery_state.COMMITTED else "blue"
-
-
 def ended_row(row, now):
     """A task that ended a moment ago as a 看板 row: its line (``line``, core/board_read.py ended_line: why it stopped,
-    the first line of a result), when, and 已看 for a board result seen within its KEEP_SEEN; a result with commits is
-    tagged with where they are (``delivery_tag``)."""
-    return named_row(row, url=row.get("url") or "", line=row.get("line") or "", tag=delivery_tag(row),
+    the first line of a result), when, and 已看 for a board result seen within its KEEP_SEEN."""
+    return named_row(row, url=row.get("url") or "", line=row.get("line") or "",
                      meta=[when(row["at"], now) if row.get("at") else "", "已看" if row.get("seen") else ""])
 
 
-def heading(word, count, icon, color="grey"):
-    """A group's heading as the 看板 draws one (cards/board.py heading): its word, how many, its icon (``color``: what
-    asks for the owner has its state's, ``part``)."""
+def heading(word, count, icon):
+    """A group's heading as the 看板 draws one (cards/board.py heading): its word, how many, its icon."""
     return {"tag": "markdown", "content": f"**{word}**  <font color='grey'>{count}</font>", "text_size": "normal_v2",
-            "icon": {"tag": "standard_icon", "token": icon, "color": color}}
-
-
-HR = {"tag": "hr"}
-
-
-def apart(decide, error) -> list:
-    """待拍板 (等你 and the proposals) and 报错停住 (停住了, 可能卡住), a line between them when there are both: what waits for
-    a decision is not read as what broke (docs/ui.md 5.2 置顶「手上的事」)."""
-    return [*decide, *([HR] if decide and error else []), *error]
+            "icon": {"tag": "standard_icon", "token": icon, "color": "grey"}}
 
 
 def head_of(row) -> str:
@@ -171,28 +144,6 @@ def answer_button(url):
             "behaviors": [{"type": "open_url", "default_url": url}]}
 
 
-def talk_button(project_id):
-    """找负责人: 1-click direct conversation button to a project's lead (app/project/project_talk.py)."""
-    return ui.row_button(TALK_LABEL, tone="primary", value={"kind": TALK_KIND, "project_id": project_id})
-
-
-def project_part(rows, shown=SHOWN):
-    """Active projects on 手上的事: clickable row opening 专项卡 plus 1-click 找负责人 button."""
-    if not rows:
-        return []
-    elements = [heading("专项", len(rows), "folder_outlined")]
-    for row in rows[:shown]:
-        state = row.get("state") if row.get("state") in look.STATES else "running"
-        pid = str(row.get("id") or "")
-        elements.append(ui.topic_row(state, cut(row.get("name") or "专项", TITLE_CHARS),
-                                     cut(row.get("line") or "", DETAIL_CHARS),
-                                     url=row.get("url") or "",
-                                     buttons=[talk_button(pid)] if pid else []))
-    if len(rows) > shown:
-        elements.append(note(f"还有 {len(rows) - shown} 个专项没列出"))
-    return elements
-
-
 def rows_part(rows, draw, now, kind, shown=SHOWN):
     """The rows of a group as topic rows (cards/ui.py topic_row, as cards/board.py block draws them), ``shown`` of
     them, the rest one line; ``kind``: each row's state key."""
@@ -200,15 +151,8 @@ def rows_part(rows, draw, now, kind, shown=SHOWN):
     for row in rows[:shown]:
         drawn = draw(row, now)
         url = drawn.get("url") or ""
-        row_kind = kind(row)
-        if row_kind == "waiting" and url:
-            btns = [answer_button(url)]
-        elif row_kind == "stopped" and row.get("project"):
-            btns = [talk_button(str(row["project"]))]
-        else:
-            btns = []
-        elements.append(ui.topic_row(row_kind, head_of(drawn), drawn.get("line") or "", drawn.get("meta") or (),
-                                     url=url, buttons=btns, tag=drawn.get("tag")))
+        elements.append(ui.topic_row(kind(row), head_of(drawn), drawn.get("line") or "", drawn.get("meta") or (),
+                                     url=url, buttons=[answer_button(url)] if kind(row) == "waiting" and url else []))
     if len(rows) > shown:
         elements.append(note(f"还有 {len(rows) - shown} 件没列出"))
     return elements
@@ -218,7 +162,7 @@ def part(rows, draw, now, key, shown=SHOWN, word=None, kind=None):
     """A heading of state ``key`` (``word`` in place of its word) and its rows (``rows_part``), [] for none."""
     if not rows:
         return []
-    return [heading(word or look.group_word(key), len(rows), look.STATES[key].icon, ui.ink(key) if key in ACT else "grey"),
+    return [heading(word or look.group_word(key), len(rows), look.STATES[key].icon),
             *rows_part(rows, draw, now, kind or (lambda row: key), shown)]
 
 
@@ -239,7 +183,7 @@ def _waiting_part(rows, now, count=None, word=None, shown=SHOWN, proposals=()):
     recent = [row for row in rows if not row.get("since") or now - row["since"] < STALE]
     old = [row for row in rows if row not in recent]
     elements = [heading(word or look.group_word("waiting"), len(rows) + len(proposals) if count is None else count,
-                        look.STATES["waiting"].icon, ui.ink("waiting"))]
+                        look.STATES["waiting"].icon)]
     elements += rows_part(recent, waiting_row, now, lambda row: "waiting", shown)
     elements += proposal_part(list(proposals), shown)
     if old:
@@ -264,8 +208,7 @@ def sizes(found):
     kinds = [ended_kind(row) for row in found["ended"]]
     return {"waiting": len(found["waiting"]) + len(found.get("proposals") or ()), "stopped": len(found["stopped"]),
             "stuck": len(found["stuck"]),
-            "result": kinds.count("result"),
-            "running": len(found["running"]) + sum(bool(row.get("lead")) for row in found["waiting"])}
+            "result": kinds.count("result"), "running": len(found["running"])}
 
 
 def band(found, now, empty=None):
@@ -286,7 +229,7 @@ def band(found, now, empty=None):
     if row is not None and first in ACT:
         words = f"{look.word(first)} · {head_of(row)}"
         line = literal_text("先看：" + (words if len(words) <= LEAD else words[:LEAD - 1] + "…"))
-    headline = ui.number(asked, "件事") if asked else empty[0] if empty else "**暂无待处理**"
+    headline = ui.number(asked, "件事") if asked else empty[0] if empty else "**都在掌握中**"
     if empty and not asked:
         line = empty[1]
     return ui.conclusion_band("要你处理", headline, line, below=ui.seg_bar(counts),
@@ -297,7 +240,7 @@ def tags(counts, empty=None):
     """The title bar's tags: (text, colour) of the states that have someone, most pressing first (cards/board.py counts)."""
     found = [(f"{counts[key]} {look.word(key)}", look.STATES[key].color) for key in ("waiting", "stopped", "stuck", "running")
              if counts.get(key)]
-    return found or [(empty[2], "neutral") if empty else ("暂无待处理", "green")]
+    return found or [(empty[2], "neutral") if empty else ("都在掌握中", "green")]
 
 
 def head(subtitle, found):
@@ -309,9 +252,9 @@ def head(subtitle, found):
 
 def preview(counts, empty=None) -> str:
     """The chat list's preview: how many of the states the title bar counts there are (``tags``), most pressing first;
-    else what the title bar says (还没有话题, 暂无待处理)."""
+    else what the title bar says (还没有话题, 都在掌握中)."""
     parts = [f"{look.word(key)} {counts[key]}" for key in (*ACT, "running") if counts.get(key)]
-    return " · ".join(parts) or (empty[2] if empty else "暂无待处理")
+    return " · ".join(parts) or (empty[2] if empty else "都在掌握中")
 
 
 def counts_words(view, empty=None):
@@ -332,7 +275,7 @@ def named(labels):
 def stale_line(rows, button=False, origin=""):
     """The questions waiting over STALE as one line, here and on the 早晚汇总 card (cards/digest.py); ``button``:
     with 不管了, which names these topics; ``origin``, the card it is on when not this one (its value's
-    ``from``: app/panels/overview.py claim hands the click on, app/panels/digest.py redraws that card)."""
+    ``from``: app/overview.py claim hands the click on, app/digest.py redraws that card)."""
     line = note(f"另有 {len(rows)} 个等了一天以上：{named([linked(row) for row in rows])}")
     topics = list(dict.fromkeys(row["topic"] for row in rows if row.get("topic")))[:DISMISS_MAX]
     if not button or not topics:
@@ -342,7 +285,7 @@ def stale_line(rows, button=False, origin=""):
 
 
 def undo_button(taken, label="撤销", origin=""):
-    """撤销 for a 不管了: its value ``taken``, {topic: the ``at`` it was taken off at} (app/panels/pins.py undismiss puts back
+    """撤销 for a 不管了: its value ``taken``, {topic: the ``at`` it was taken off at} (app/pins.py undismiss puts back
     those whose entry is still that one), ``origin`` as for stale_line."""
     return text_button(label, {"kind": UNDO, "taken": dict(list(taken.items())[:DISMISS_MAX]), **({"from": origin} if origin else {})})
 
@@ -355,14 +298,14 @@ def dismissed_line(labels, taken=None, origin=""):
     return item(line, undo_button(taken, origin=origin)) if taken else line
 
 
-BOARD_LISTS = ("waiting", "stopped", "running", "result", "cancelled", "stale", "dismissed", "proposals", "projects")  # A board view's row lists.
+BOARD_LISTS = ("waiting", "stopped", "running", "result", "cancelled", "stale", "dismissed", "proposals")  # A board view's row lists.
 
 
 def lists(view) -> bool:
     """Whether ``view`` lists anything: its own rows, or the board's (rows, pins, old questions, the topics taken off).
-    A card that lists nothing tells a first use (还没有话题) from a clear board by it (app/panels/overview.py)."""
+    A card that lists nothing tells a first use (还没有话题) from a clear board by it (app/overview.py)."""
     board = view.get("board") or {}
-    return bool(any(view.get(key) for key in ("waiting", "stopped", "running", "ended", "proposals", "projects")) or board.get("pinned")
+    return bool(any(view.get(key) for key in ("waiting", "stopped", "running", "ended", "proposals")) or board.get("pinned")
                 or any(board.get(key) for key in BOARD_LISTS))
 
 
@@ -377,17 +320,16 @@ def _board(board, now, shown=SHOWN, empty=None):
             else "现在没有在等你的事" if not asked else "")
     if empty and not asked:
         line = empty[1]
-    elements = [ui.conclusion_band("要你处理", ui.number(asked, "件事") if asked else empty[0] if empty else "**暂无待处理**", line,
+    elements = [ui.conclusion_band("要你处理", ui.number(asked, "件事") if asked else empty[0] if empty else "**都在掌握中**", line,
                                    below=ui.seg_bar(sized))]
     unpinned = " · 未 Pin"
-    decide = (_waiting_part(board["waiting"], now, word=f"{look.group_word('waiting')}{unpinned}", shown=shown,
-                            proposals=board.get("proposals") or ()) if board["waiting"] or board.get("proposals") else [])
+    if board["waiting"] or board.get("proposals"):
+        elements += _waiting_part(board["waiting"], now, word=f"{look.group_word('waiting')}{unpinned}", shown=shown,
+                                  proposals=board.get("proposals") or ())
     running = board.get("running") or []
-    error = [*part(board.get("stopped") or [], ended_row, now, "stopped", shown, f"{look.word('stopped')}{unpinned}"),
-             *part([row for row in running if running_kind(row) == "stuck"], running_row, now, "stuck", shown,
-                   f"{look.word('stuck')}{unpinned}")]
-    elements += apart(decide, error)
-    elements += project_part(board.get("projects") or [], shown)
+    elements += part(board.get("stopped") or [], ended_row, now, "stopped", shown, f"{look.word('stopped')}{unpinned}")
+    elements += part([row for row in running if running_kind(row) == "stuck"], running_row, now, "stuck", shown,
+                     f"{look.word('stuck')}{unpinned}")
     elements += part([row for row in running if running_kind(row) != "stuck"], running_row, now, "running", shown,
                      f"{look.word('running')}{unpinned}")
     elements += part(board.get("result") or [], ended_row, now, "result", shown, f"{look.word('result')}{unpinned}",
@@ -398,14 +340,14 @@ def _board(board, now, shown=SHOWN, empty=None):
     if board.get("dismissed"):
         line = note(f"你撤下的 {len(board['dismissed'])} 个：{named(board['dismissed'])}")
         # 撤销最近一次: the line lists everything taken off, hand unpins and the butler's too; the button puts back
-        # only the owner's latest 不管了 (app/panels/pins.py last_click).
+        # only the owner's latest 不管了 (app/pins.py last_click).
         elements.append(item(line, undo_button(board["undo"], "撤销最近一次")) if board.get("undo") else line)
     return elements, tags(sized, empty)
 
 
 def overview_card(view, now, stamp="", where="私聊"):
-    """The card for ``view`` at ``now``; ``stamp``, the 更新于 time ('' leaves the line out: what app/panels/overview.py
-    compares to tell whether the card changed); ``where``, the chat's word (私聊, or 群 for a personal group's, app/panels/group_boards.py).
+    """The card for ``view`` at ``now``; ``stamp``, the 更新于 time ('' leaves the line out: what app/overview.py
+    compares to tell whether the card changed); ``where``, the chat's word (私聊, or 群 for a personal group's, app/group_boards.py).
     A topic row costs more than the line it was: fewer rows a group (FIT_SHOWN) until the card is within what CardKit
     takes (cards/elements.py CARD_NODES, CARD_BYTES), the rest one line each."""
     for shown in FIT_SHOWN:
@@ -427,11 +369,10 @@ def _drawn(view, now, stamp, where, shown):
         rows = split(view)
         top, counts = band(rows, now, empty)
         elements, found = [top], tags(counts, empty)
-        decide = (_waiting_part(rows["waiting"], now, shown=shown, proposals=rows["proposals"])
-                  if rows["waiting"] or rows["proposals"] else [])
-        elements += apart(decide, [*part(rows["stopped"], ended_row, now, "stopped", shown),
-                                   *part(rows["stuck"], running_row, now, "stuck", shown)])
-        elements += project_part(view.get("projects") or [], shown)
+        if rows["waiting"] or rows["proposals"]:
+            elements += _waiting_part(rows["waiting"], now, shown=shown, proposals=rows["proposals"])
+        elements += part(rows["stopped"], ended_row, now, "stopped", shown)
+        elements += part(rows["stuck"], running_row, now, "stuck", shown)
         elements += part(rows["running"], running_row, now, "running", shown)
         if rows["ended"]:
             elements.append(heading("刚结束", len(rows["ended"]), "yes_outlined"))

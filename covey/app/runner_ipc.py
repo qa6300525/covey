@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as _dt
 import os
+import re
 import select
 import signal
 import threading
@@ -16,9 +17,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from covey.core import timing, turn_source
-from covey.app.turns import live
-from covey.app.answers import from_fields
+from covey.core import timing
 from covey.core.state import read_json, write_json
 from covey.app.card_actions import BOT_ONLY, click_kind
 from covey.core.jobs import context_for_job
@@ -27,7 +26,7 @@ from covey.core.run_dir import (ACKS, INBOX, REPLIES, REQUESTS, WAKE, ack, await
                                          runner_alive as alive, runner_here as here, take)
 from covey.core.steer import SteerNotReady, SteerRefused, SteerUncertain
 from covey.cards.launch_config import SUBMIT_PREFIX
-from covey.app.turns.policy_guard import requested
+from covey.app.policy_guard import requested
 from covey.app.topics import topic_target
 from covey.core.store import directory_store
 from covey.core.trace import RESTART_NOTE
@@ -36,7 +35,7 @@ from covey.core.topics import load_topic
 ACK_TIMEOUT = 8.0
 ANSWER_TIMEOUT = 45.0  # Covers a continuation the runner asks the bridge to enqueue.
 ENQUEUE_TIMEOUT = 30.0
-SHOW_QUESTION = "show_question"  # Inbox: show a held live question the lead handed on (app/project/triage.py show_here).
+SHOW_QUESTION = "show_question"  # Inbox: show a held live question the lead handed on (app/triage.py show_here).
 SHOW_TIMEOUT = 20.0  # The runner acknowledges once the card and its top-level copy are out.
 # The bridge's signal that a runner's inbox has something (wake_runner): read now, not at the next look.
 WAKE_SIGNAL = signal.SIGUSR1
@@ -158,7 +157,10 @@ class RemoteControl:
             return "held"  # The runner sends it once its task can take it.
         if not result.get("ok"):
             error = result.get("error") or "补充未送达当前任务"
-            raise SteerRefused(error) if result.get("refused") is True else SteerUncertain(error)
+            # compat(b20cfed): runners from before "refused" existed reported a refusal as its message, a failure as
+            # its type; retire when no task runner before b20cfed runs (compat_report: steer-refused)
+            refused = result.get("refused", not re.fullmatch(r"[A-Z]\w*(Error|Exception)", error))
+            raise SteerRefused(error) if refused else SteerUncertain(error)
 
     def _card_only(self, *args, **kwargs):
         raise ValueError("该任务在独立进程中运行，请在任务卡上操作")
@@ -172,10 +174,9 @@ class RemoteControl:
 def remote_control(app, ctx, directory: Path, caps=None) -> RemoteControl:
     """The bridge's handle on the job of the runner in ``directory``; it steers when the job's Harness
     does (``caps``, else its backend's capabilities in ``ctx``)."""
-    from covey.core import gates
     from covey.core.harness import backend_capabilities
     caps = caps or backend_capabilities(app.backend, ctx)
-    return RemoteControl(directory, gates.allows(caps, gates.STEER))
+    return RemoteControl(directory, bool(getattr(caps, "steering", False)))
 
 
 def _question_job_id(state_dir: Path, token) -> int | None:
@@ -250,10 +251,8 @@ def forward_card_action(runtime, target, event: dict, raw: dict) -> bool:
         narrow = {} if job_id is None else {"job_id": int(job_id)}
     except (TypeError, ValueError):
         narrow = {}
-    store = directory_store(target.state_dir / "jobs")
-    # That one read by its name when the index in memory has it (JsonDirectoryStore.lookup), not after a listing of jobs/.
-    found = store.lookup if narrow else store.query
-    records = [r for _, r in found(topic_id=target.topic_id, chat_id=event.get("chat_id", ""), **narrow)]
+    records = [r for _, r in directory_store(target.state_dir / "jobs").query(
+        topic_id=target.topic_id, chat_id=event.get("chat_id", ""), **narrow)]
     timing.mark("fwd_records")
     if job_id is not None:
         matches = [r for r in records if str(r.get("job_id")) == str(job_id)]
@@ -271,7 +270,7 @@ def forward_card_action(runtime, target, event: dict, raw: dict) -> bool:
 
 
 def show_in_runner(runtime, state_dir: Path, record: dict) -> bool | None:
-    """A held live question the project's lead handed on to the owner (app/project/triage.py show), shown by the task runner whose
+    """A held live question the project's lead handed on to the owner (app/triage.py show), shown by the task runner whose
     turn waits on it: whether its card went out, or None when no live runner of a job has it (it runs here). A runner of a
     release before SHOW_QUESTION never acknowledges it: False after SHOW_TIMEOUT, the question left for 重新投递."""
     if runtime.in_runner:
@@ -284,22 +283,8 @@ def show_in_runner(runtime, state_dir: Path, record: dict) -> bool | None:
     return bool(result and result.get("ok"))
 
 
-def answer_runner(runtime, ctx, token) -> Path | None:
-    """The live task runner directory of the job that asked question ``token``, which ``forward_answer`` hands its answer to
-    and waits on (up to ANSWER_TIMEOUT); None when the Bridge answers it (in a runner, no such job, no live runner). Reads
-    the question's record and the run directory only: no wait."""
-    if runtime.in_runner:
-        return None
-    job_id = _question_job_id(ctx.state_dir, token)
-    if job_id is None:
-        return None
-    return runner_for(runtime, ctx.state_dir, job_id=job_id)
-
-
-def forward_answer(runtime, ctx, chat, token, fields, event_id, *, by=None, answer_by=None) -> bool:
-    """Hand a typed answer to the runner that asked the question; False when the bridge answers it. ``by``: the open_id of
-    who gave it (the key a runner of every release reads); ``answer_by``: app/answers.py by_fields of its AnswerBy, a key
-    a runner of an older release ignores."""
+def forward_answer(runtime, ctx, chat, token, fields, event_id) -> bool:
+    """Hand a typed answer to the runner that asked the question; False when the bridge answers it."""
     if runtime.in_runner:
         return False
     job_id = _question_job_id(ctx.state_dir, token)
@@ -310,8 +295,7 @@ def forward_answer(runtime, ctx, chat, token, fields, event_id, *, by=None, answ
     if directory is None:
         return False
     op = write_inbox(directory, {"kind": "answer", "chat_id": chat, "token": token, "fields": fields,
-                                  "event_id": event_id, **({"by": by} if by else {}),
-                                  **({"answer_by": dict(answer_by)} if answer_by else {})})
+                                  "event_id": event_id})
     timing.mark("forward")
     result = await_reply(directory / ACKS / (op + ".json"), time.monotonic() + ANSWER_TIMEOUT)
     timing.mark("acked")
@@ -322,21 +306,6 @@ def forward_answer(runtime, ctx, chat, token, fields, event_id, *, by=None, answ
     if not result.get("ok"):
         raise ValueError(result.get("error") or "回答未送达当前任务")
     return True
-
-
-def continuation_source(payload) -> dict | None:
-    """The 轮次来源 a runner's ``enqueue_answer`` asks its continuation to carry (``turn_source``, app/answers.py
-    continuation_source made it): only an answer's (``answer``, ``answer_for``) of this release's version, of the question its
-    message id names; None (LEGACY, as before) for none (a runner of an older release sends none) or anything else."""
-    source = payload.get("turn_source")
-    if not isinstance(source, dict) or source.get("kind") not in (turn_source.ANSWER, turn_source.ANSWER_FOR):
-        return None
-    if turn_source.refusal({turn_source.FIELD: source}):
-        return None
-    token = str(payload.get("message_id") or "").removeprefix("answer-")
-    if turn_source.origin({turn_source.FIELD: source}).get("question") != token:
-        return None
-    return dict(source)
 
 
 def serve_requests(gateway, app, job, ctx, directory: Path) -> None:
@@ -356,9 +325,8 @@ def serve_requests(gateway, app, job, ctx, directory: Path) -> None:
             # modes (1bb6a08) always did.
             target = dataclasses.replace(target, model=payload["model"], effort=payload["effort"],
                                          work_mode=str(payload.get("work_mode") or ""))
-            # A retry's continuation keeps its mark (app/turns/policy_retry.py); a runner from before it sends none.
+            # A retry's continuation keeps its mark (app/policy_retry.py); a runner from before it sends none.
             retried = payload.get("policy_retry") if isinstance(payload.get("policy_retry"), dict) else None
-            source = continuation_source(payload)
             continuation = owner.submission.enqueue_chat_job(target, payload.get("display") or payload["text"],
                                                              payload["chat_id"], payload["message_id"],
                                                              prompt_content=payload["text"],
@@ -366,9 +334,8 @@ def serve_requests(gateway, app, job, ctx, directory: Path) -> None:
                                                              title=str(payload.get("title") or ""),
                                                              policy_retry=retried,
                                                              # Who sent the answered task's message; a runner from
-                                                             # before it sends none (app/access.py owner_turn).
-                                                             sender_id=str(payload.get("sender_id") or ""),
-                                                             **({"source": source} if source else {}))
+                                                             # before it sends none (app/tool_limits.py READ).
+                                                             sender_id=str(payload.get("sender_id") or ""))
             if continuation is None:
                 raise ValueError("后续任务未能入队")
             ack(directory, payload["id"], True, folder=REPLIES, job_id=continuation.job_id)
@@ -390,7 +357,7 @@ class RunnerLink:
         self.directory = Path(directory)
 
     def enqueue(self, harness, ctx, text, chat, message_id, recovery_context, title="", display="", policy_retry=None,
-                sender_id="", source=None):
+                sender_id=""):
         deadline = time.time() + ENQUEUE_TIMEOUT
         op = post(self.directory / REQUESTS, {
             "kind": "enqueue_answer", "harness": harness, "chat_id": chat, "topic_id": ctx.topic_id,
@@ -400,10 +367,7 @@ class RunnerLink:
             **({"policy_retry": dict(policy_retry)} if policy_retry else {}),
             # Only when the answered job kept who sent it; a Bridge from before it ignores it too.
             **({"sender_id": sender_id} if sender_id else {}),
-            # Whose answer it carries on (app/answers.py continuation_source); a Bridge from before W1-B ignores it.
-            **({"turn_source": dict(source)} if source else {}),
             "recovery_context": recovery_context, "deadline": deadline, "title": title, "display": display})
-        live.signal(self.directory.name, "request")  # The Bridge serves it now, not at its next look (0.5 s), when on.
         result = await_reply(self.directory / REPLIES / (op + ".json"), time.monotonic() + ENQUEUE_TIMEOUT + 3)
         if result is None:
             raise RuntimeError("后续任务入队未确认")
@@ -441,10 +405,7 @@ def take_inbox(gateway, app, job, ctx, directory: Path) -> None:
                 if app.runtime.jobs.find(job.job_id) is not job:
                     raise SteerRefused("当前任务已结束，补充没有发出")
                 control = job.backend_control
-                stage = app.steering.steer_stage(job)
-                if stage == "ended":
-                    raise SteerRefused("当前任务正在停止或已结束，补充没有发出")
-                if stage == "paused":
+                if app.steering.steer_stage(job) == "paused":
                     raise SteerRefused("当前任务正在等待回答问题，请先回答")
                 try:
                     if control is None:
@@ -461,15 +422,12 @@ def take_inbox(gateway, app, job, ctx, directory: Path) -> None:
                 except Exception as exc:  # noqa: BLE001 - the supplement is delivered; only the card note failed
                     gateway.runtime.log(f"latest supplement not shown: {type(exc).__name__}")
                 # Its record says "sent" once the Bridge reads this ack: the watch starts from the record it finds.
-                # It never raises (app/steer/steer_interrupt.py): the acknowledgement above stands.
+                # It never raises (app/steer_interrupt.py): the acknowledgement above stands.
                 watch = getattr(app.steering, "watch_unread_safely", None)
                 if callable(watch):
                     watch(job_ctx, job, payload["event_id"])
             elif kind == "answer":
-                # Who gave it: the Bridge's AnswerBy (``answer_by``, W1-B) with its open_id (``by``); a Bridge of before W1-B
-                # sends the open_id alone, and one of before W0-1 neither.
-                app.questions.submit_answer(job_ctx, payload["chat_id"], payload["token"], payload["fields"], payload["event_id"],
-                                            by=from_fields(payload.get("answer_by"), payload.get("by") or None))
+                app.questions.submit_answer(job_ctx, payload["chat_id"], payload["token"], payload["fields"], payload["event_id"])
                 ack(directory, payload["id"], True)
             elif kind == SHOW_QUESTION:
                 record = read_json(Path(job_ctx.state_dir) / "questions" / (str(payload["token"]) + ".json"))
@@ -477,9 +435,8 @@ def take_inbox(gateway, app, job, ctx, directory: Path) -> None:
                     raise ValueError("问题不是这个任务的")
                 shown = app.questions.show_handed_on(job_ctx, job, record)
                 ack(directory, payload["id"], shown, "" if shown else "问题控件没有送到")
-            elif kind == "bridge_restarted":
-                live.resync(Path(directory).name)  # Its memory as new as this runner's writes (app/turns/live.py), when on.
-                if job.tool_trace is not None and app.runtime.jobs.find(job.job_id) is job:
+            elif kind == "bridge_restarted" and job.tool_trace is not None:
+                if app.runtime.jobs.find(job.job_id) is job:
                     at = _dt.datetime.fromtimestamp(payload["at"]).astimezone().strftime("%H:%M")
                     app.interaction.structured_harness_event(job_ctx, job, "progress_note", {
                         "id": f"{RESTART_NOTE}{int(payload['at'])}", "title": "机器人",

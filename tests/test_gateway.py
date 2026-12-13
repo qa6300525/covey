@@ -16,12 +16,11 @@ from unittest import mock
 from support.fake_backends import codex_server
 from covey.app.launch_models import available_models, refresh_catalog
 from covey.app.unified import UnifiedBridgeApp
-from support import ACME_TEST_GATEWAY, acme as acme_gateway
+from support import acme as acme_gateway
 from covey.backends.codex import gateway as codex_gateway
 from covey.backends.gateway import connection
 from covey.backends.gateway.catalog import launch_catalog
 from covey.core.menu_choice import effort_options
-from covey.core import gateways
 from covey.core.defaults import RECOMMENDED
 from covey.core.harness import RunCallbacks, RunInputs, RunRequest
 from covey.core.serving import serve_thread
@@ -83,22 +82,6 @@ class GatewayTests(AcmeTestCase):
                          ["low", "high", "max"])
         self.assertEqual(messages["ali-deepseek-v4.1-flash"]["default_reasoning_level"], "high")
 
-    def test_a_model_listing_supported_protocols_is_offered_on_each(self):
-        both = [
-            # One row per model, ``protocol`` naming one of them and ``supported_protocols`` all.
-            {"id": "seed-evolving", "protocol": "anthropic",
-             "supported_protocols": ["anthropic-messages", "openai-responses"]},
-            {"id": "responses-only", "supported_protocols": ["responses", "unknown-wire"]},
-            {"id": "nothing-known", "supported_protocols": ["unknown-wire"]},
-            {"id": "not-a-list", "protocol": "anthropic-messages", "supported_protocols": "openai-responses"},
-        ]
-        self.assertEqual(set(connection.parse_catalog(both, connection.RESPONSES)), {"seed-evolving", "responses-only"})
-        self.assertEqual(set(connection.parse_catalog(both, connection.MESSAGES)), {"seed-evolving", "not-a-list"})
-        # A named protocol is what counts even where unnamed rows would be taken by default.
-        default = connection.parse_catalog(both + [{"id": "unnamed"}], connection.GENAI, protocol_mode="default",
-                                           default_protocols=(connection.GENAI,))
-        self.assertEqual(set(default), {"unnamed"})
-
     def test_request_carries_key_and_source_and_the_cache_expires(self):
         with self.fetch() as urlopen:
             connection.refresh_catalog(acme_gateway(), self.state, connection.RESPONSES)
@@ -150,83 +133,6 @@ class GatewayTests(AcmeTestCase):
             connection.refresh_catalog(acme_gateway(), self.state, connection.RESPONSES)
         self.assertEqual(seen, [(upstream_server.server_address[1], "/v1/models", "Bearer " + KEY)])  # Never the other address.
 
-    def test_failures_say_which_and_only_a_refused_key_loses_the_last_directory(self):
-        def http(code):
-            return urllib.error.HTTPError("https://acme", code, "x", {}, io.BytesIO(b"PRIVATE_BODY"))
-
-        cases = [
-            (http(401), True, "不认这个个人密钥（HTTP 401）"), (http(403), True, "拒绝访问（HTTP 403）"),
-            (urllib.error.URLError(TimeoutError()), False, "模型目录请求超时"), (TimeoutError(), False, "模型目录请求超时"),
-            (urllib.error.URLError(ConnectionRefusedError()), False, "连不上模型目录（ConnectionRefusedError）"),
-            (http(502), False, "模型目录暂时不可用（HTTP 502）"), (http(404), False, "模型目录不可用（HTTP 404）"),
-        ]
-        for error, auth, words in cases:
-            with mock.patch("covey.backends.gateway.connection.NO_REDIRECT.open", side_effect=error):
-                with self.assertRaises(connection.CatalogError) as caught:  # No directory read yet: nothing stands in.
-                    connection.refresh_catalog(acme_gateway(), self.state, connection.RESPONSES)
-            self.assertEqual(caught.exception.auth, auth, words)
-            self.assertIn(words, str(caught.exception))
-            self.assertNotIn("PRIVATE_BODY", str(caught.exception))
-        with self.fetch():
-            connection.refresh_catalog(acme_gateway(), self.state, connection.RESPONSES)
-        saved = json.loads(connection.cache_path(acme_gateway(), self.state).read_text())
-        saved["updated_at"] -= 7 * 86400  # Long past CACHE_SECONDS.
-        connection.cache_path(acme_gateway(), self.state).write_text(json.dumps(saved))
-        for error, auth, words in cases:
-            with mock.patch("covey.backends.gateway.connection.NO_REDIRECT.open", side_effect=error):
-                if auth:
-                    with self.assertRaises(connection.CatalogError):
-                        connection.refresh_catalog(acme_gateway(), self.state, connection.RESPONSES)
-                    continue
-                catalog = connection.refresh_catalog(acme_gateway(), self.state, connection.RESPONSES)
-            self.assertEqual(set(catalog), {"gpt-6-astra", "gpt-6.1-sol"}, words)  # The last directory read stands in.
-        # The cache keeps its time (the next refresh asks the gateway again) and each stand-in is in the relay log.
-        self.assertEqual(json.loads(connection.cache_path(acme_gateway(), self.state).read_text())["updated_at"],
-                         saved["updated_at"])
-        log = (self.state / "acme" / "relay.log").read_text()
-        self.assertEqual(log.count("acme catalog unavailable, the last one read stands in: "), 5)
-        self.assertIn("模型目录暂时不可用（HTTP 502）", log)
-        del os.environ["ACME_API_KEY"]  # No key is a refused key too.
-        with self.assertRaisesRegex(connection.CatalogError, "个人密钥未配置"):
-            connection.refresh_catalog(acme_gateway(), self.state, connection.RESPONSES)
-
-    def test_the_directory_names_a_window_its_own_way_and_its_notes_join_the_description(self):
-        listed = connection.parse_catalog([
-            {"id": "a", "protocol": "openai-responses", "context_window": 1048576, "max_output_tokens": 65536,
-             "description": "Fast", "display_factor": "0.25x", "realtime_content": {"text": "🟢 99.5%  · 192 req/5m"}},
-            {"id": "b", "protocol": "openai-responses", "max_context_tokens": 272000, "display_factor": 0.1},
-            {"id": "c", "protocol": "openai-responses", "max_tokens": 400000, "context_window": 128000,
-             "realtime_content": "not an object", "max_output_tokens": True},
-            {"id": "d", "protocol": "openai-responses", "context_window": "big", "description": "x" * 300},
-        ], connection.RESPONSES)
-        self.assertEqual({m: (r.get("max_tokens"), r.get("max_output_tokens")) for m, r in listed.items()},
-                         {"a": (1048576, 65536), "b": (272000, None), "c": (400000, None), "d": (None, None)})
-        self.assertEqual(listed["a"]["description"], "Fast · 倍率 0.25x · 🟢 99.5% · 192 req/5m")
-        self.assertEqual(listed["b"]["description"], "倍率 0.1x")
-        self.assertNotIn("description", listed["c"])
-        self.assertEqual((len(listed["d"]["description"]), listed["d"]["description"][-1]), (200, "…"))
-
-    def test_parse_catalog_reads_context_length_and_gateway_accepts_none_and_minimal(self):
-        from covey.backends.gateway.catalog import agy_auto_compact_override, model_specs
-
-        listed = connection.parse_catalog([
-            {"id": "ctx-1m", "protocol": "openai-responses", "context_length": 1000000, "max_output_tokens": 100000,
-             "supported_reasoning_levels": [{"effort": "none"}, {"effort": "minimal"}, {"effort": "high"}],
-             "default_reasoning_level": "high"},
-        ], connection.RESPONSES)
-        self.assertEqual(listed["ctx-1m"]["max_tokens"], 1000000)
-        self.assertEqual([r["effort"] for r in listed["ctx-1m"]["supported_reasoning_levels"]], ["none", "minimal", "high"])
-        gw = gateways.parse("ctx", {
-            "display": "Ctx", "prefix": "ctx/", "base_url": "https://ctx.example.com",
-            "key_env": "CTX_KEY", "protocols": ["openai-responses"],
-            "reasoning_levels": ["none", "minimal", "low", "medium", "high"],
-        }, "")
-        self.assertEqual(gw.reasoning_levels, ("none", "minimal", "low", "medium", "high"))
-        specs = model_specs(gw, listed, default_model="ctx-1m", default_effort="none")
-        self.assertEqual(specs[0].max_tokens, 1000000)
-        self.assertEqual(specs[0].efforts, ("none", "minimal", "high"))
-        self.assertEqual(agy_auto_compact_override(specs, "ctx-1m"), "512K")
-
     def test_key_comes_from_the_environment_or_an_owner_only_file(self):
         self.assertEqual(connection.api_key(acme_gateway()), KEY)
         del os.environ["ACME_API_KEY"]
@@ -241,20 +147,6 @@ class GatewayTests(AcmeTestCase):
             connection.api_key(acme_gateway())
         path.chmod(0o600)
         self.assertEqual(connection.child_env(acme_gateway(), {"A": "1"}), {"A": "1", "ACME_API_KEY": "sk-from-file"})
-
-    def test_levels_the_gateway_declares_are_added_to_the_directorys(self):
-        five = ["low", "medium", "high", "xhigh", "max"]
-        listed = connection.parse_catalog(rows() + [{"id": "with-none", "protocol": "anthropic", "efforts": ["none", "high"]}],
-                                          connection.MESSAGES, reasoning_levels=tuple(five))
-        # None written (seed-evolving), some written (low/high/max): every declared level, low to max; the row's own
-        # default stays, and a level below low the row has comes first.
-        self.assertEqual([r["effort"] for r in listed["seed-evolving"]["supported_reasoning_levels"]], five)
-        self.assertEqual([r["effort"] for r in listed["ali-deepseek-v4.1-flash"]["supported_reasoning_levels"]], five)
-        self.assertEqual(listed["ali-deepseek-v4.1-flash"]["default_reasoning_level"], "high")
-        self.assertEqual([r["effort"] for r in listed["with-none"]["supported_reasoning_levels"]], ["none", *five])
-        # Without a declaration the directory is taken as it is.
-        plain = connection.parse_catalog(rows(), connection.MESSAGES)
-        self.assertEqual(plain["seed-evolving"]["supported_reasoning_levels"], [])
 
     def test_task_model_and_effort_are_checked_against_the_directory(self):
         with self.fetch():
@@ -305,62 +197,12 @@ class CodexAcmeTests(AcmeTestCase):
                           "codex:acme/auto", "codex:acme/seed-evolving"} & set(choices))
         self.assertIn("dsh:seed-evolving", choices)
 
-    def test_a_level_the_gateway_declares_is_offered_and_runs_where_the_directory_omits_it(self):
-        # A directory that writes no levels for a model, or only some, would leave the cards without them and
-        # refuse a topic that chose one before; the gateway's declared levels keep them.
-        gateways.configure({"acme": {**ACME_TEST_GATEWAY, "reasoning_levels": ["low", "medium", "high", "xhigh", "max"]}})
-        self.addCleanup(gateways.configure, None)
-        self.refresh("dsh")
-        choices = available_models(self.app.topics, self.ctx)
-        self.assertEqual(choices["dsh:seed-evolving"]["levels"], ["low", "medium", "high", "xhigh", "max"])
-        self.assertEqual(choices["dsh:ali-deepseek-v4.1-flash"]["levels"], ["low", "medium", "high", "xhigh", "max"])
-        with self.fetch():
-            connection.check_model(acme_gateway(), self.state, connection.MESSAGES, "seed-evolving", "max")
-            connection.check_model(acme_gateway(), self.state, connection.MESSAGES, "ali-deepseek-v4.1-flash", "xhigh")
-            with self.assertRaisesRegex(ValueError, "不支持.*ultra"):
-                connection.check_model(acme_gateway(), self.state, connection.MESSAGES, "seed-evolving", "ultra")
-
     def test_unreachable_acme_keeps_the_account_models(self):
         with mock.patch("covey.backends.gateway.connection.NO_REDIRECT.open", side_effect=OSError):
             catalog = refresh_catalog(self.codex, self.app.harnesses["codex"].context)
         self.assertEqual(set(catalog), {"gpt-6-astra"})
         del os.environ["ACME_API_KEY"]
         self.assertEqual(set(self.codex.backend.refresh_model_catalog(self.app.harnesses["codex"].context)), {"gpt-6-astra"})
-
-    def test_launch_models_clears_stale_entries_after_gateway_empties_all_models(self):
-        # 1) Gateway-only Codex: refresh returning {} writes empty models and removes the stale launch-card entry.
-        with mock.patch("covey.core.model_settings.model_catalog", return_value={}):
-            self.refresh("codex")
-            self.assertIn("codex:acme/gpt-6-astra", available_models(self.app.topics, self.ctx))
-            with mock.patch.object(connection, "fetch_models", return_value=[]):
-                cleaned = refresh_catalog(self.codex, self.app.harnesses["codex"].context)
-            self.assertEqual(cleaned, {})
-            self.assertFalse([k for k in available_models(self.app.topics, self.ctx) if k.startswith("codex:")])
-
-        # 2) Gateway-only dsh: emptying the gateway clears stale launch-models/dsh.json on ValueError.
-        self.refresh("dsh")
-        self.assertTrue([k for k in available_models(self.app.topics, self.ctx) if k.startswith("dsh:")])
-        with mock.patch.object(connection, "fetch_models", return_value=[]):
-            with self.assertRaises(ValueError):
-                refresh_catalog(self.app.apps["dsh"], self.app.harnesses["dsh"].context)
-        self.assertFalse([k for k in available_models(self.app.topics, self.ctx) if k.startswith("dsh:")])
-
-        # 3) Gateway-only Claude/Agy: native probe raises ValueError after last gateway model is removed -> prunes only gateway entries.
-        gateways.configure({"solo": {
-            "display": "Solo", "prefix": "solo/", "base_url": "https://solo.example.com",
-            "key_env": "ACME_API_KEY", "protocols": ["openai-responses"], "protocol_mode": "default", "allow_bridge": True,
-        }})
-        self.addCleanup(gateways.configure, None)
-        claude_app = self.app.apps["claude"]
-        claude_ctx = self.app.harnesses["claude"].context
-        with mock.patch("covey.backends.claude.bridge.model_catalog", side_effect=ValueError("not logged in")):
-            with mock.patch.object(connection, "fetch_models", return_value=[{"id": "m1", "display_name": "M1"}]):
-                refresh_catalog(claude_app, claude_ctx)
-            self.assertIn("claude:solo/m1", available_models(self.app.topics, self.ctx))
-            with mock.patch.object(connection, "fetch_models", return_value=[]):
-                with self.assertRaises(ValueError):
-                    refresh_catalog(claude_app, claude_ctx)
-            self.assertNotIn("claude:solo/m1", available_models(self.app.topics, self.ctx))
 
     def run_codex(self, model, session=None, effort="high"):
         from support.fake_backends import FakeRpc, RUN, finished
@@ -465,7 +307,7 @@ class CodexAcmeTests(AcmeTestCase):
         self.assertEqual([note["retry"] for note in notes], [{"attempt": 1, "reason": "上游限流（429）"},
                                                              {"attempt": 2, "reason": "上游限流（429）"},
                                                              {"attempt": 3, "reason": "模型服务暂时不可用"},
-                                                             {"attempt": 4, "reason": "模型服务额度已用完，" + back + " 恢复，重试也没用，可以点“停止”"}])
+                                                             {"attempt": 4, "reason": "模型服务额度已用完，" + back + " 恢复，重试不会成功，可点停止"}])
         config = dict(rpc.requests)["thread/start"]["config"]
         self.assertEqual(config["model_providers.acme.stream_max_retries"], 10)
         base = config["model_providers.acme.base_url"]

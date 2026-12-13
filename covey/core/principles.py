@@ -1,7 +1,8 @@
-"""The owner's principles (docs/butler.md 用户的原则): long-standing rules and preferences the owner stated once,
+"""The owner's principles (docs/butler.md 主人的原则): long-standing rules and preferences the owner stated once,
 so that every topic's turn and the butler's read them again (app/prompts.py principles_block) and the owner
-need not repeat "按照之前的设计理念". The butler records them with its tools (app/butler/butler_tools.py principle_save,
-principle_delete, principles_list); ``delete`` takes one out.
+need not repeat "按照之前的设计理念". The butler records them with its tools (app/butler_tools.py principle_save,
+principle_delete, principles_list); the 设置 card's 记忆 tab (app/memory_panel.py, COVEY_MEMORY=1) shows them,
+deletes them (``delete``) and marks them 常驻 (``pin``).
 
 <state>/principles.json::
 
@@ -10,12 +11,11 @@ principle_delete, principles_list); ``delete`` takes one out.
      "workspaces": {"<workspace name>": [principle, ...]}}  # a topic in that workspace, the butler in its own
 
     principle: {"id": "p1a2b3c", "text": "≤200 字，一行", "at": "2026-11-08T12:00:00Z",
-                "source": {"job_key": "<管家任务键>", "job_id": 12}, "pinned": true, "edited": "2026-11-24T14:00:00Z"}
+                "source": {"job_key": "<管家任务键>", "job_id": 12}, "pinned": true}
 
-Each group keeps at most GROUP_LIMIT, oldest first. ``pinned`` (常驻, absent: not) is the mark the 设置 card's older 记忆 tab
-set (gone, nothing sets it now): a pinned principle an older release marked is never left out of a turn for want of room
-(core/memory.py select, app/prompts.py principles_block); at most PINNED_LIMIT in a group were marked. ``edited`` (absent: never) is when the
-owner last changed its words on the web page (``edit``, app/web/web_memory.py); ``at`` stays when it was first noted.
+Each group keeps at most GROUP_LIMIT, oldest first. ``pinned`` (常驻, absent: not) is the owner's mark from the 设置
+card's 记忆 tab (``pin``, app/memory_panel.py): a pinned principle is never left out of a turn for want of room
+(core/memory.py select, app/prompts.py principles_block); at most PINNED_LIMIT in a group.
 
 A write reads, changes and replaces the whole file (core/state.py write_json) under its shared file lock (core/locks.py,
 across processes): the Bridge's butler tools and the 设置 card. Nothing inside the lock sends to Feishu. Readers take no lock: a replace is
@@ -30,7 +30,6 @@ import secrets
 import time
 from pathlib import Path
 
-from covey.core import memory_rev
 from covey.core.locks import shared_file_lock
 from covey.core.state import Unreadable, read_json, utc_now_iso, write_json
 
@@ -70,8 +69,6 @@ def _item(value):
     item = {"id": pid, "text": text[:TEXT_LIMIT], "at": str(value.get("at") or ""), "source": dict(source)}
     if value.get("pinned") is True:
         item["pinned"] = True
-    if isinstance(value.get("edited"), str) and value["edited"]:
-        item["edited"] = value["edited"]
     return item
 
 
@@ -118,7 +115,7 @@ def for_turn(state_dir, workspace_name) -> tuple[list, list]:
 
 def entries(state_dir) -> list[dict]:
     """Every principle with its group, 通用 first then each workspace by name: {"scope", "workspace", "id", "text",
-    "at", "source"}. For principles_list."""
+    "at", "source"}. For principles_list and the settings card."""
     data = load(state_dir)
     rows = [{"scope": OWNER, "workspace": "", **item} for item in data["owner"]]
     for name in sorted(data["workspaces"]):
@@ -131,7 +128,6 @@ def _write(state_dir, data, bad, now):
     if bad and file.exists():
         os.replace(file, file.with_name(f"{FILE}.bad-{int(now)}"))
     write_json(file, data, ensure_ascii=False, indent=1)
-    memory_rev.touch(state_dir, now, create=False)
 
 
 def _new_id(data):
@@ -165,11 +161,35 @@ def save(state_dir, scope, text, *, workspace="", source=None, now=None) -> tupl
                 return dict(item), False
         if len(group) >= GROUP_LIMIT:
             where = "通用" if scope == OWNER else f"工作区 {workspace} "
-            raise ValueError(f"{where}的原则已有 {GROUP_LIMIT} 条：先问用户删掉哪条（principle_delete），再记新的")
+            raise ValueError(f"{where}的原则已有 {GROUP_LIMIT} 条：先问主人删掉哪条（principle_delete），再记新的")
         item = {"id": _new_id(data), "text": text, "at": utc_now_iso(), "source": dict(source or {})}
         group.append(item)
         _write(state_dir, data, bad, now)
     return dict(item), True
+
+
+def pin(state_dir, pid, on, *, now=None) -> dict | None:
+    """Mark the principle ``pid`` 常驻 (``on``) or not: it, with its "scope" and "workspace", as it is now; None when
+    there is none. ValueError says why nothing was written (PINNED_LIMIT in its group already)."""
+    pid = str(pid or "").strip()
+    with shared_file_lock(path(state_dir)):
+        data, bad = _read(state_dir, writing=True)
+        groups = [(OWNER, "", data["owner"]), *((WORKSPACE, name, group) for name, group in data["workspaces"].items())]
+        for scope, name, group in groups:
+            for item in group:
+                if item["id"] != pid:
+                    continue
+                if bool(item.get("pinned")) != bool(on):
+                    if on and sum(1 for other in group if other.get("pinned")) >= PINNED_LIMIT:
+                        where = "通用" if scope == OWNER else f"工作区 {name} "
+                        raise ValueError(f"{where}的常驻已有 {PINNED_LIMIT} 条：先取消一条再标")
+                    if on:
+                        item["pinned"] = True
+                    else:
+                        item.pop("pinned", None)
+                    _write(state_dir, data, bad, time.time() if now is None else now)
+                return {"scope": scope, "workspace": name, **item}
+    return None
 
 
 def delete(state_dir, pid, *, now=None) -> dict | None:

@@ -42,7 +42,7 @@ _spec.loader.exec_module(reader)
 REAL_RUN = subprocess.run
 TASK_TEXT = "请把报表里的密钥 sk-用户文本 整理一下"  # User text: never in a timing line.
 CLICK_TOKEN = "c-0123456789abcdef-token"  # A card callback's token: never in a timing line.
-# The steps of a message's look for an answer or a held note (app/clicks/interaction.py), before "command".
+# The steps of a message's look for an answer or a held note (app/interaction.py), before "command".
 COMMAND = ["cmd_reconcile", "cmd_questions", "cmd_undelivered", "cmd_capabilities", "cmd_pending"]
 # The steps of a queued job's records (app/submission.py), before "recorded": the topic's task waiting for
 # an answer looked up (none here), the card's alias, the job's record.
@@ -164,11 +164,10 @@ class LiveFlowsTest(unittest.TestCase):
         return found()[-1]
 
     def launch(self):
-        """A fallback launch card (when start_at_once cannot run), then 开始任务 on it: the started topic's first job."""
+        """A new message's launch card, then 开始任务 on it: the started topic's first job."""
         from covey.cards.launch_config import SUBMIT_PREFIX
 
-        with mock.patch("covey.app.submission.start_at_once", return_value=False):
-            self.receive(self.message("om_task", TASK_TEXT))
+        self.receive(self.message("om_task", TASK_TEXT))
         path = next((self.ctx.state_dir / "launch-forms").glob("*.json"))
         record = json.loads(path.read_text())
         self.click({"operator_id": "owner", "chat_id": "chat", "message_id": record["message_id"],
@@ -178,8 +177,7 @@ class LiveFlowsTest(unittest.TestCase):
         return self.flow_line("click", kind="bridge_launch_submit")
 
     def test_a_new_message_reads_off_one_line_to_its_launch_card(self):
-        with mock.patch("covey.app.submission.start_at_once", return_value=False):
-            self.receive(self.message("om_task", TASK_TEXT))
+        self.receive(self.message("om_task", TASK_TEXT))
         [line] = self.sink.flows("message")
         values = fields(line)
         self.assertEqual((values["outcome"], values["chat"], values["message"], values["calls"]),
@@ -215,9 +213,8 @@ class LiveFlowsTest(unittest.TestCase):
         names = phase_names(line)
         self.assertEqual(names[:7], ["lane", "access", "route", "job_route", "checked", "bound", "ack"])
         receipt = {"beside", "card_put"}
-        # The task card's facts before it is created: the model menu (``model_label``) is what it waited on before.
         self.assertEqual([n for n in names[7:] if n not in receipt],
-                         ["followup", "model_label", "facts", "card_create", "msg_reply", *RECORDED, "queued"])
+                         ["followup", "card_create", "msg_reply", *RECORDED, "queued"])
         # The receipt, then its retry, which finds it written.
         self.assertEqual([n for n in names[7:] if n in receipt], ["beside", "card_put", "beside"])
 
@@ -237,8 +234,7 @@ class LiveFlowsTest(unittest.TestCase):
         values = fields(line)
         self.assertEqual((values["outcome"], values["parent"]), ("queued_card", "fetched"))
         self.assertEqual(phase_names(line), ["access", "dedup", "route", "msg_get", "enrich", "context", *COMMAND,
-                                             "command", "history", "prepare", "records", "reserve",
-                                             "model_label", "facts", "card_create", "msg_reply",
+                                             "command", "history", "prepare", "records", "reserve", "card_create", "msg_reply",
                                              *RECORDED, "queued"])
         self.assertEqual(self.app.runtime.jobs.by_id[int(values["jobs"].lstrip("#"))].message_id, "om_more")
 

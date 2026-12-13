@@ -1,0 +1,745 @@
+/* 全局资源额度悬浮球与悬停详情浮窗（QuotaOrb.tsx） */
+.cv .qo-anchor {
+  position: fixed;
+  z-index: 65;
+  user-select: none;
+  touch-action: none;
+}
+
+.cv.kb-open .qo-anchor {
+  display: none;
+}
+
+/* 悬浮球本体：精巧圆球 + SVG 余量进度环 + 百分比微字 */
+.cv .qo-orb {
+  position: relative;
+  width: 42px;
+  height: 42px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb, var(--line2) 85%, transparent);
+  background: color-mix(in srgb, var(--s2) 88%, var(--bg));
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  box-shadow: 0 6px 20px -4px rgba(0, 0, 0, 0.42), 0 1px 3px rgba(0, 0, 0, 0.22);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  cursor: pointer;
+  color: var(--t1);
+  transition: transform 0.16s cubic-bezier(0.2, 0.8, 0.2, 1), box-shadow 0.16s ease, border-color 0.16s ease;
+}
+
+.cv.light .qo-orb {
+  background: rgba(255, 255, 255, 0.94);
+  border-color: rgba(15, 23, 42, 0.11);
+  box-shadow: 0 8px 24px -6px rgba(15, 23, 42, 0.18), 0 2px 6px rgba(15, 23, 42, 0.08);
+}
+
+@media (hover: hover) {
+  .cv .qo-orb:hover,
+  .cv .qo-orb.open {
+    transform: scale(1.06);
+    border-color: color-mix(in srgb, var(--a1) 55%, var(--line2));
+    box-shadow: 0 10px 26px -5px rgba(0, 0, 0, 0.5);
+  }
+  .cv.light .qo-orb:hover,
+  .cv.light .qo-orb.open {
+    box-shadow: 0 12px 28px -6px rgba(15, 23, 42, 0.24);
+  }
+}
+
+.cv .qo-orb.dragging {
+  cursor: grabbing;
+  transform: scale(1.08);
+}
+
+.cv .qo-ring {
+  position: absolute;
+  inset: 3px;
+  width: 34px;
+  height: 34px;
+  transform: rotate(-90deg);
+  pointer-events: none;
+}
+
+.cv .qo-ring-bg {
+  fill: none;
+  stroke: color-mix(in srgb, var(--t3) 20%, transparent);
+  stroke-width: 2.8;
+}
+
+.cv .qo-ring-fg {
+  fill: none;
+  stroke-width: 2.8;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 0.35s ease, stroke 0.25s ease;
+}
+
+.cv .qo-ring-fg.ok {
+  stroke: #3b6df6;
+}
+.cv .qo-ring-fg.warn {
+  stroke: #e59324;
+}
+.cv .qo-ring-fg.low {
+  stroke: #e05252;
+}
+.cv .qo-ring-fg.idle {
+  stroke: var(--t3);
+}
+
+.cv .qo-orb-val {
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+  color: var(--t1);
+}
+
+.cv .qo-orb-val small {
+  font-size: 8.5px;
+  font-weight: 600;
+  opacity: 0.72;
+  margin-left: 0.5px;
+}
+
+.cv .qo-orb-dot {
+  position: absolute;
+  top: 1px;
+  right: 1px;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #e05252;
+  border: 1.5px solid var(--bg);
+}
+
+/* 透明鼠标过渡热区：鼠标从球滑向浮窗时不掉焦 */
+.cv .qo-pop-wrap {
+  position: absolute;
+  top: -6px;
+  padding-top: 6px;
+  z-index: 66;
+  user-select: text;
+}
+
+.cv .qo-pop-wrap.side-right {
+  right: 0;
+  top: 42px;
+  padding-top: 10px;
+}
+
+.cv .qo-pop-wrap.side-left {
+  left: 0;
+  top: 42px;
+  padding-top: 10px;
+}
+
+.cv .qo-pop-wrap.up {
+  top: auto;
+  bottom: 42px;
+  padding-top: 0;
+  padding-bottom: 10px;
+}
+
+/* 详情浮窗主体：对齐参考截图的干净浅灰底 + 纯白圆角分组卡，深色模式自适应层次 */
+.cv .qo-pop {
+  position: relative;
+  width: min(382px, calc(100vw - 24px));
+  border-radius: 16px;
+  border: 1px solid color-mix(in srgb, var(--line2) 90%, transparent);
+  background: var(--s1);
+  color: var(--t1);
+  box-shadow: 0 20px 48px -12px rgba(0, 0, 0, 0.58), 0 4px 14px rgba(0, 0, 0, 0.25);
+  display: flex;
+  flex-direction: column;
+  max-height: min(80dvh, 700px);
+  animation: qoPopIn 0.14s cubic-bezier(0.2, 0.85, 0.25, 1);
+}
+
+.cv.light .qo-pop {
+  background: #f2f3f5;
+  border-color: rgba(15, 23, 42, 0.1);
+  box-shadow: 0 22px 50px -12px rgba(15, 23, 42, 0.24), 0 4px 14px rgba(15, 23, 42, 0.08);
+}
+
+@keyframes qoPopIn {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+/* 顶部指向悬浮球的小尖角 */
+.cv .qo-caret {
+  position: absolute;
+  width: 11px;
+  height: 11px;
+  background: inherit;
+  transform: rotate(45deg);
+  pointer-events: none;
+}
+
+.cv .qo-pop-wrap:not(.up) .qo-caret {
+  top: 5px;
+  border-top: 1px solid color-mix(in srgb, var(--line2) 90%, transparent);
+  border-left: 1px solid color-mix(in srgb, var(--line2) 90%, transparent);
+}
+
+.cv .qo-pop-wrap.up .qo-caret {
+  bottom: 5px;
+  border-bottom: 1px solid color-mix(in srgb, var(--line2) 90%, transparent);
+  border-right: 1px solid color-mix(in srgb, var(--line2) 90%, transparent);
+}
+
+.cv.light .qo-pop-wrap:not(.up) .qo-caret,
+.cv.light .qo-pop-wrap.up .qo-caret {
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+.cv .qo-pop-wrap.side-right .qo-caret {
+  right: 15px;
+}
+
+.cv .qo-pop-wrap.side-left .qo-caret {
+  left: 15px;
+}
+
+/* 浮窗头 */
+.cv .qo-hd {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 14px 16px 10px;
+  flex: none;
+}
+
+.cv .qo-hd-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cv .qo-hd h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 700;
+  line-height: 1.25;
+  color: var(--t1);
+}
+
+.cv .qo-sub {
+  margin: 3px 0 0;
+  font-size: 12px;
+  color: var(--t3);
+  line-height: 1.35;
+}
+
+.cv .qo-manage-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--t2);
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.cv .qo-manage-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+.cv .qo-manage-btn.on {
+  border-color: color-mix(in srgb, var(--a1) 55%, var(--line2));
+  background: color-mix(in srgb, var(--a1) 14%, transparent);
+  color: var(--t1);
+  font-weight: 500;
+}
+
+@media (hover: hover) {
+  .cv .qo-manage-btn:hover {
+    background: color-mix(in srgb, var(--t3) 14%, transparent);
+    color: var(--t1);
+  }
+}
+
+.cv .qo-close {
+  border: 0;
+  background: transparent;
+  color: var(--t3);
+  padding: 3px;
+  border-radius: 6px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+@media (hover: hover) {
+  .cv .qo-close:hover {
+    background: var(--s3);
+    color: var(--t1);
+  }
+}
+
+/* 卡片列表区（同时供浮窗与用量页复用） */
+.cv .qo-scroll {
+  overflow-y: auto;
+  padding: 2px 12px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overscroll-behavior: contain;
+}
+
+.cv .qo-grid-page {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 12px;
+  margin-top: 10px;
+}
+
+/* 单张资源额度卡片 */
+.cv .qo-card {
+  border-radius: 12px;
+  background: var(--s2);
+  border: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
+  padding: 12px 14px 11px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  transition: opacity 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+}
+
+.cv.light .qo-card {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.06);
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
+}
+
+.cv .qo-card.drag-over {
+  border-color: var(--a1);
+  transform: translateY(-1px);
+}
+
+.cv .qo-card-hd {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cv .qo-bar-pill {
+  width: 5px;
+  height: 19px;
+  border-radius: 999px;
+  flex: none;
+}
+
+.cv .qo-card-title {
+  margin: 0;
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--t1);
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cv .qo-status {
+  font-size: 11.5px;
+  color: var(--t3);
+  white-space: nowrap;
+}
+
+.cv .qo-status.warn {
+  color: #e05252;
+  font-weight: 500;
+}
+
+.cv .qo-icon-btn {
+  border: 0;
+  background: transparent;
+  color: var(--t3);
+  padding: 3px;
+  border-radius: 5px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  line-height: 1;
+}
+
+.cv .qo-icon-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+.cv .qo-icon-btn.danger:hover {
+  color: #e05252;
+}
+
+.cv .qo-icon-btn.grip {
+  cursor: grab;
+}
+
+.cv .qo-icon-btn.grip:active {
+  cursor: grabbing;
+}
+
+@media (hover: hover) {
+  .cv .qo-icon-btn:hover {
+    color: var(--t1);
+    background: color-mix(in srgb, var(--t3) 14%, transparent);
+  }
+}
+
+.cv .qo-confirm-del {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.cv .qo-del-yes {
+  border: 0;
+  border-radius: 5px;
+  background: #e05252;
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 500;
+  padding: 2px 7px;
+  cursor: pointer;
+}
+
+.cv .qo-del-no {
+  border: 1px solid var(--line2);
+  border-radius: 5px;
+  background: transparent;
+  color: var(--t2);
+  font-size: 11.5px;
+  padding: 2px 6px;
+  cursor: pointer;
+}
+
+/* 原地编辑面板 */
+.cv .qo-edit-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 9px 10px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--bg) 55%, var(--s2));
+  border: 1px solid var(--line2);
+}
+
+.cv.light .qo-edit-form {
+  background: #f8fafc;
+  border-color: rgba(15, 23, 42, 0.1);
+}
+
+.cv .qo-field {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.cv .qo-field label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--t2);
+}
+
+.cv .qo-field input {
+  width: 100%;
+  box-sizing: border-box;
+  border-radius: 6px;
+  border: 1px solid var(--line2);
+  background: var(--s1);
+  color: var(--t1);
+  font-size: 12px;
+  padding: 5px 8px;
+  outline: none;
+}
+
+.cv.light .qo-field input {
+  background: #ffffff;
+  border-color: rgba(15, 23, 42, 0.15);
+}
+
+.cv .qo-field input:focus {
+  border-color: var(--a1);
+}
+
+.cv .qo-edit-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.cv .qo-btn-save {
+  border: 0;
+  border-radius: 6px;
+  background: var(--a1);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 500;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+
+.cv .qo-btn-save:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+.cv .qo-btn-cancel {
+  border: 1px solid var(--line2);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--t2);
+  font-size: 12px;
+  padding: 4px 9px;
+  cursor: pointer;
+}
+
+/* 可重新添加的已删监控源 */
+.cv .qo-add-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px dashed var(--line2);
+}
+
+.cv .qo-add-title {
+  font-size: 11.5px;
+  color: var(--t3);
+  font-weight: 500;
+}
+
+/* 单个计量窗口 */
+.cv .qo-win {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cv .qo-win-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cv .qo-win-label {
+  font-size: 12.5px;
+  color: var(--t2);
+}
+
+.cv .qo-win-pct {
+  font-size: 15.5px;
+  font-weight: 700;
+  color: var(--t1);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.cv .qo-win-pct small {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--t3);
+  margin-left: 3px;
+}
+
+.cv .qo-track {
+  width: 100%;
+  height: 4.5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--t3) 18%, transparent);
+  overflow: hidden;
+}
+
+.cv.light .qo-track {
+  background: #e5e7eb;
+}
+
+.cv .qo-fill {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.35s ease;
+}
+
+.cv .qo-reset {
+  font-size: 11.5px;
+  color: var(--t3);
+  line-height: 1.3;
+  font-variant-numeric: tabular-nums;
+}
+
+.cv .qo-balance {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 1px;
+}
+
+.cv .qo-balance-val {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--t1);
+  font-variant-numeric: tabular-nums;
+}
+
+.cv .qo-stamp {
+  font-size: 11px;
+  color: var(--t4, var(--t3));
+  margin-top: 1px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 浮窗底栏 */
+.cv .qo-ft {
+  padding: 9px 14px 12px;
+  border-top: 1px solid color-mix(in srgb, var(--line) 80%, transparent);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  flex: none;
+}
+
+.cv.light .qo-ft {
+  border-top-color: rgba(15, 23, 42, 0.08);
+}
+
+.cv .qo-ft-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cv .qo-refresh-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 11px;
+  border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--line2) 90%, transparent);
+  background: var(--s2);
+  color: var(--t1);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.cv.light .qo-refresh-btn {
+  background: #e5e7eb;
+  border-color: rgba(15, 23, 42, 0.1);
+  color: #1f2937;
+}
+
+.cv .qo-refresh-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
+@media (hover: hover) {
+  .cv .qo-refresh-btn:not(:disabled):hover {
+    border-color: var(--a1);
+  }
+}
+
+.cv .qo-refresh-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+.cv .qo-spin {
+  animation: qoSpin 0.9s linear infinite;
+}
+
+@keyframes qoSpin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.cv .qo-hidden-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: 0;
+  background: transparent;
+  color: var(--t2);
+  font-size: 12px;
+  cursor: pointer;
+  padding: 3px 6px;
+  border-radius: 6px;
+}
+
+.cv .qo-hidden-toggle svg {
+  width: 13px;
+  height: 13px;
+}
+
+@media (hover: hover) {
+  .cv .qo-hidden-toggle:hover {
+    background: color-mix(in srgb, var(--t3) 14%, transparent);
+    color: var(--t1);
+  }
+}
+
+.cv .qo-hidden-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cv .qo-hidden-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--line2);
+  background: var(--s2);
+  color: var(--t2);
+  font-size: 11.5px;
+  cursor: pointer;
+}
+
+.cv.light .qo-hidden-chip {
+  background: #ffffff;
+}
+
+@media (hover: hover) {
+  .cv .qo-hidden-chip:hover {
+    border-color: var(--a1);
+    color: var(--t1);
+  }
+}
+
+.cv .qo-ft-note {
+  margin: 0;
+  font-size: 11px;
+  color: var(--t4, var(--t3));
+  line-height: 1.4;
+}

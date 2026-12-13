@@ -1,4 +1,4 @@
-"""The 协作卡 (app/collab/collab_cards.py, COVEY_COLLAB=1): one card in the integrator's thread that says how a collaboration stands,
+"""The 协作卡 (app/collab_cards.py, COVEY_COLLAB=1): one card in the integrator's thread that says how a collaboration stands,
 drawn whole from ``core/collab_records.py view`` and redrawn as the record changes. It is a projection: the record is the
 truth (the web page reads the same one), and the one button, 停止这次协作, carries the collaboration's id and acts on it
 only through ``Collaboration.stop``, whichever side clicked first.
@@ -113,16 +113,16 @@ def collab_card(view, names=None) -> dict:
     if view.get("state") == collab.CANCELLED and view.get("hand_back"):
         elements.append(note(HAND_BACK_ENDED))
     elif view.get("state") == collab.CANCELLED:
-        elements.append(note("你已停止本次协作：排队或执行中的咨询已取消，协助方原有话题不受影响。"))
+        elements.append(note("主人停了这次协作：还在排队或在跑的咨询已取消，协助方自己的话题没有动。"))
     elif view.get("state") == collab.DONE:
         elements.append(note("答复已交给汇总方，它做完了。"))
     elif failed_replies:
         reason = str(failed_replies[-1].get("reason") or "汇总方的续接没能排上")
-        elements.append(note(f"汇总方的续接没有排上：{literal(cut(reason, REASON_CHARS))}；以上咨询答复已保留。"))
+        elements.append(note(f"⚠️ 汇总方的续接没有排上：{literal(cut(reason, REASON_CHARS))}；以上咨询答复已保留。"))
     if stoppable(view):
         elements.append(button_row([{"tag": "button", "type": "danger", "size": "medium", "text": plain(STOP_LABEL),
                                      "behaviors": callback({"kind": KIND, "collab": str(view.get("id") or "")})}]))
-    head = panel_header(ICON, f"协作 · 由 {boss} 汇总", "", [(state_word, tone)],
+    head = panel_header(ICON, f"🤝 协作 · 由 {boss} 汇总", "", [(state_word, tone)],
                         color="blue" if tone == "blue" else "grey")
     return card(elements, f"协作 · 由 {boss} 汇总 · {state_word}", default_width=True, update_multi=True,
                 padding="6px 12px 12px 12px", spacing="6px", header=head)

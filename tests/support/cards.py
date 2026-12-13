@@ -44,66 +44,6 @@ def walk_dicts(value):
             yield from walk_dicts(child)
 
 
-FORM_CONTROLS = frozenset({
-    "input", "select_static", "multi_select_static", "select_person", "multi_select_person",
-    "date_picker", "picker_time", "picker_datetime", "checker",
-})
-
-
-def form_structure_problems(card) -> list[str]:
-    """CardKit form container structural violations in ``card``: every form has a non-empty name, is not nested,
-    contains at least one submit button (CardKit 300123), keeps unique non-empty names on its controls and form
-    buttons, and no input or form_action_type button stands outside a form."""
-    problems = []
-
-    def scan_form(node, form_name, names, submits, *, root=False):
-        if isinstance(node, dict):
-            tag = node.get("tag")
-            if not root and tag == "form":
-                problems.append(f"nested form inside {form_name!r}")
-                return
-            if tag == "button" and node.get("form_action_type") == "submit":
-                submits.append(node)
-            if tag in FORM_CONTROLS or (tag == "button" and node.get("form_action_type")):
-                name = node.get("name")
-                if not isinstance(name, str) or not name.strip():
-                    problems.append(f"form {form_name!r} {tag} missing name")
-                elif name in names:
-                    problems.append(f"form {form_name!r} duplicate name {name!r}")
-                else:
-                    names.add(name)
-            for child in node.values():
-                scan_form(child, form_name, names, submits)
-        elif isinstance(node, list):
-            for child in node:
-                scan_form(child, form_name, names, submits)
-
-    def walk(node):
-        if isinstance(node, dict):
-            tag = node.get("tag")
-            if tag == "form":
-                fname = node.get("name")
-                if not isinstance(fname, str) or not fname.strip():
-                    problems.append("form missing name")
-                submits, names = [], set()
-                scan_form(node, fname, names, submits, root=True)
-                if not submits:
-                    problems.append(f"form {fname!r} has no submit button (CardKit 300123)")
-                return
-            if tag == "input":
-                problems.append(f"input {node.get('name')!r} outside form")
-            if tag == "button" and node.get("form_action_type"):
-                problems.append(f"button with form_action_type={node.get('form_action_type')!r} outside form")
-            for child in node.values():
-                walk(child)
-        elif isinstance(node, list):
-            for child in node:
-                walk(child)
-
-    walk(card)
-    return problems
-
-
 def walk_elements(elements):
     """Card elements in order, descending into ``elements`` and column ``elements``."""
     for element in elements:
@@ -179,7 +119,7 @@ def current_token(state_dir, token):
 
 def stream_runtime():
     """A StreamingCard with inert callbacks, for building stream cards directly."""
-    from covey.app.clicks.task_card import StreamingCard
+    from covey.app.task_card import StreamingCard
     return StreamingCard("t", "t", "answer", lambda **kw: kw, lambda _: None, lambda s: s, lambda *a: True,
                          lambda s, n: s[:n], lambda *a, **k: None, lambda *a, **k: (None, False),
                          update_interval=0, replacement_limit=0)
@@ -192,7 +132,7 @@ def sample_job(**fields):
                   message_id="om_task", chat_id="chat", reply_to_message_id="om_root", harness_id="codex",
                   binding_revision=2, model="gpt-6-astra", effort="xhigh", timeout=0, kind="chat", title="",
                   harness_capabilities=HarnessCapabilities(steering=True),
-                  # The 输入/输出 box's 输入 (app/clicks/cards.py card_facts, app/turns/answer_cards.py inputs).
+                  # The 输入/输出 box's 输入 (app/cards.py card_facts, app/answer_cards.py inputs).
                   input_parts=["Codex", "Codex 自带", "GPT-6-Astra", "思考 xhigh", "脱敏关", "demo-app"])
     values.update(fields)
     return SimpleNamespace(**values)
@@ -236,7 +176,9 @@ def split_panel(panel):
     from covey.cards.trace_updates import _split
 
     result = copy.deepcopy(panel)
-    return _split(result, result.pop("metrics", ""), result.pop("no_records", False))
+    notice = next((e for e in result["elements"] if e.get("element_id") == "trace_page_notice"), None)
+    result["elements"] = [e for e in result["elements"] if e is not notice]
+    return _split(result, result.pop("metrics", ""), notice, result.pop("no_records", False))
 
 
 def figures_line(snapshot):
@@ -278,3 +220,17 @@ def status_block(content, figures):
             "columns": [{**status, "elements": [activity_element(status_rows(content)[0])]},
                         {"tag": "column", "width": "weighted", "weight": 3, "vertical_align": "top",
                          "elements": [figures]}]}
+
+
+def redaction_facts(rows=3, upstream=""):
+    """What app/redaction_panel.py ``facts`` gives the 脱敏 tab: no term, rows by masked name and a fake key."""
+    labels = ["机··（4 字）", "P··（11 字）", "张··（3 字）"]
+    made = [{"key": "abcdef"[i % 6] * 12, "label": labels[i % 3], "anywhere": i % 2 == 0, "restore": "还原" if i % 3 else "不还原",
+             "hits": i * 3, "week": i} for i in range(rows)]
+    return {"error": "", "default_on": True,
+            "config": {"default_on": True, "ignore_case": True, "restore": False, "upstream": upstream},
+            "rows": made, "count": rows, "week": 4, "updated": "11-04 18:30",
+            "topics": [{"number": 12, "title": "迁移脚本", "turns": 3, "hits": 8, "last": "11-04 18:40"},
+                       {"number": None, "title": "", "turns": 1, "hits": 0, "last": "11-04 18:50"}],
+            "turns": [{"time": "11-04 18:50", "number": 12, "model": "opus", "requests": 4, "replaced": 2},
+                      {"time": "11-04 18:40", "number": None, "model": "", "requests": 1, "replaced": 0}]}

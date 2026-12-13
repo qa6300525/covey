@@ -1,4 +1,4 @@
-"""./install 用的浏览器会话：一个无头 Chromium 扫一次码，从头到尾替用户点完建应用、授权和开发者后台补配置。
+"""./install 用的浏览器会话：一个无头 Chromium 扫一次码，从头到尾替主人点完建应用、授权和开发者后台补配置。
 在装了 Playwright 的 Python 下作为独立进程运行（service/installer.py 起它，bin/covey_install_browser.py 是入口）：
 
     covey_install_browser.py --home DIR [--shots DIR]
@@ -13,7 +13,7 @@
                                                                       （feishu/app_console.py 的 Console.apply）
     {"cmd": "quit"}
 
-浏览器登录态在 DIR/profile（0700），由调用方在安装结束时整个删掉，不保留用户的网页登录。只用标准库和 Playwright。
+浏览器登录态在 DIR/profile（0700），由调用方在安装结束时整个删掉，不保留主人的网页登录。只用标准库和 Playwright。
 """
 from __future__ import annotations
 
@@ -108,8 +108,7 @@ def serve(console, lines, shots=None):
             emit("result", cmd=name, ok=True, detail=action(console, command))
         except Stop as stop:
             shot(console, shots, name)
-            emit("result", cmd=name, ok=False, detail=f"{stop.step}: {stop.detail}",
-                 **({"code": stop.code} if stop.code else {}))
+            emit("result", cmd=name, ok=False, detail=f"{stop.step}: {stop.detail}")
         except Exception as exc:  # noqa: BLE001 - said in one line, the installer decides
             shot(console, shots, name)
             emit("result", cmd=name, ok=False, detail=f"{type(exc).__name__}: {' '.join(str(exc).split())[:300]}")

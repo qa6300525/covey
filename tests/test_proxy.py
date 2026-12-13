@@ -17,15 +17,18 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from support import require_extension  # noqa: E402
+require_extension()  # The tests run the company's sender (core/extensions.py hook proxy_sender); test_proxy_nosender is the core's.
 from support.fake_lark import FakeCardKit  # noqa: E402
 from support.proxy import (  # noqa: E402
-    GROUP, OWNER, PERSON, SENT, ProxyCase, controls, item, owner_cli)
+    GROUP, OWNER, PERSON, RECEIPT, SENT, ProxyCase, controls, failure, item, owner_cli)
 from support.records import write_topic
-from covey.app.proxy import proxy as proxy_module  # noqa: E402
-from covey.app.proxy import proxy_intake as intake_module  # noqa: E402
+from covey.app import proxy as proxy_module  # noqa: E402
+from covey.app import proxy_intake as intake_module  # noqa: E402
 from covey.core import proxy as records  # noqa: E402
 from covey.core.jobs import find_job_record, upsert_job_record  # noqa: E402
-from covey.core.topics import read_topic, topic_file, topic_key  # noqa: E402
+from covey.core.topics import read_topic  # noqa: E402
+from covey_internal import proxy_sender as proxy_send  # noqa: E402
 
 
 class RecordTests(unittest.TestCase):
@@ -33,7 +36,7 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(records.suggested_reply('他问预算，要你定。\n建议回复：“我看下预算再回你”'), '我看下预算再回你')
         self.assertEqual(records.suggested_reply('原因\n建议回： 好的\n明天给你'), '好的\n明天给你')  # How it wrote one before.
         self.assertEqual(records.suggested_reply('建议回复：先别回\n理由\n建议的回复：好'), '好')  # The last one.
-        self.assertEqual(records.suggested_reply('涉及审批，留给用户'), '')
+        self.assertEqual(records.suggested_reply('涉及审批，留给主人'), '')
         batch = {'messages': [{'time': '2026-10-28 10:00', 'content': '能批吗', 'sender_name': '张三', 'chat_id': 'oc_p2p',
                                'id': 'm1'}]}
         for prompt in (records.batch_prompt(PERSON, batch, {}), records.NO_QUESTION):
@@ -66,18 +69,6 @@ class RecordTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     records.move_batch(Path('/unused'), sent, status)
 
-    def test_a_contact_without_a_notes_directory_is_given_none_to_make(self):
-        """A contact added before notes directories, on a deployment that has them: the prompt said
-        "本联系人的笔记目录：（不存在就建）", a directory with no path. It names none now."""
-        batch = records.new_batch(PERSON, [records.incoming(item('m1', '接口文档在哪'))])
-        with mock.patch.object(records.extensions, 'setting',
-                               side_effect=lambda key, default=None: 'notes/{task}' if key == 'contact_notes_dir' else default):
-            bare = records.batch_prompt({**PERSON, 'session_dir': ''}, batch, {})
-            kept = records.batch_prompt(PERSON, batch, {})
-        self.assertNotIn('笔记目录', bare)
-        self.assertNotIn('（不存在就建）', bare)
-        self.assertIn(f"本联系人的笔记目录：{PERSON['session_dir']}（", kept)
-
     def test_prompt_names_the_sender_and_how_to_decline(self):
         batch = records.new_batch(PERSON, [records.incoming(item('m1', '接口文档在哪'))])
         prompt = records.batch_prompt(PERSON, batch, {'owner_name': '王小明', 'user_profile': 'me'})
@@ -87,17 +78,17 @@ class RecordTests(unittest.TestCase):
         self.assertIn(records.NO_REPLY_MARK, prompt)  # Wrap-ups need no reply (2026-10-27).
         self.assertIn('lark-cli --profile me', prompt)
         self.assertIn('不出问题卡', prompt)  # Never waits for the owner (2026-10-27).
-        self.assertTrue(records.batch_prompt(PERSON, batch, {}, '用户风格：很短').endswith('用户风格：很短'))
+        self.assertTrue(records.batch_prompt(PERSON, batch, {}, '主人风格：很短').endswith('主人风格：很短'))
         # T571: no "a noncommittal line when nothing is found"; asked about the owner's work, it looks it up and says
         # what it found. Then (11-20 22:09) no "the owner is the expert, say something concrete" for small talk: that
         # is left alone, and no plans, stands or projects of the owner's said unasked.
         self.assertNotIn('不表态', prompt)
-        self.assertNotIn('用户就是行家', prompt)
-        self.assertIn('对方直接问用户的事：先查', prompt)
+        self.assertNotIn('主人就是行家', prompt)
+        self.assertIn('对方直接问主人的事：先查', prompt)
         self.assertIn('外行式的反问', prompt)
-        self.assertIn('没问用户事：默认不接', prompt)
-        self.assertIn('不替用户说计划、时间和打算', prompt)
-        self.assertIn('不主动提用户的项目', prompt)
+        self.assertIn('没问主人事：默认不接', prompt)
+        self.assertIn('不替主人说计划、时间和打算', prompt)
+        self.assertIn('不主动提主人的项目', prompt)
         self.assertNotIn(records.RECENT_HEAD, prompt)  # No recent chat read: the model reads the chat itself.
         self.assertIn('先检索再答', prompt)
         # 5.9 row 11: no paths, internal ids or unfilled placeholders; an unsure time or number is left to the owner.
@@ -110,14 +101,14 @@ class RecordTests(unittest.TestCase):
                   records.incoming(item('m2', '下周\n最近在疯狂炼化', sender=OWNER)),
                   records.incoming(item('m3', '开始蒸馏自己了'))]
         settings = {'owner_name': '王小明', 'owner_user_id': OWNER, 'user_profile': 'me'}
-        prompt = records.batch_prompt(PERSON, batch, settings, '用户风格：很短', context='炼化：把人沉淀进 Agent', recent=recent)
+        prompt = records.batch_prompt(PERSON, batch, settings, '主人风格：很短', context='炼化：把人沉淀进 Agent', recent=recent)
         chat = prompt[prompt.index(records.RECENT_HEAD):prompt.index(records.RULES_HEAD)]
         self.assertIn('张三：啥时候开源', chat)
-        self.assertIn('王小明（本人）：下周 / 最近在疯狂炼化', chat)  # The owner's own, on one line.
+        self.assertIn('王小明（主人）：下周 / 最近在疯狂炼化', chat)  # The owner's own, on one line.
         self.assertIn('要更早的聊天', prompt)
         self.assertNotIn('先检索再答', prompt)
-        self.assertLess(prompt.index('炼化：把人沉淀进 Agent'), prompt.index('用户风格：很短'))
-        self.assertTrue(prompt.endswith('用户风格：很短'))
+        self.assertLess(prompt.index('炼化：把人沉淀进 Agent'), prompt.index('主人风格：很短'))
+        self.assertTrue(prompt.endswith('主人风格：很短'))
         long = records.incoming(item('m4', '长' * 400))
         self.assertEqual(len(records.recent_lines([long], settings)[0].split('：', 1)[1]), records.RECENT_CHARS + 1)
         # A new session's earlier batches: their messages, not their rules again (each batch's prompt has them).
@@ -130,11 +121,11 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(brief[1:], rows[1:])
 
     def test_search_times_carry_a_colon_offset_and_cli_errors_are_one_line(self):
-        from covey.app.proxy import proxy_send as proxy
+        from covey.app import proxy_send as proxy
         self.assertRegex(proxy.iso(1793076000), r'^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$')
         failed = mock.Mock(returncode=1, stderr='', stdout='{\n  "ok": false,\n  "error": {\n    "message": "--start: cannot parse"\n  }\n}\n')
         # Through transport.cli_json (repo review R7): its subprocess.run, which user_cli passes on.
-        with mock.patch('covey.app.proxy.proxy_send.subprocess.run', return_value=failed) as run:
+        with mock.patch('covey.app.proxy_send.subprocess.run', return_value=failed) as run:
             with self.assertRaisesRegex(RuntimeError, '^--start: cannot parse$'):
                 proxy.user_cli('me', 'im', '+messages-search')
         run.assert_called_once()
@@ -179,14 +170,16 @@ class TextTests(ProxyCase):
         with owner_cli() as cli:
             self.receive('m-add', '代答 添加 李四')
         cli.assert_not_called()
-        self.assertEqual(find_job_record(self.state, 'm-add')['status'], 'queued')
+        app, _ = self.route('m-add')
+        app.submission.selection_card.assert_called_once()  # A new topic's launch card: a task, not a command.
         self.assertEqual([c['target'] for c in records.read_contacts(self.state)], ['ou_zhang'])
 
     def test_the_old_commands_are_tasks(self):
         for index, text in enumerate(('代答', '代答 暂停 张三', '代答 删除 1', '代答 关闭')):
             self.receive(f'm-old{index}', text)
-            self.assertEqual(find_job_record(self.state, f'm-old{index}')['status'], 'queued')
-        self.assertEqual(self.notices(), [])
+            app, _ = self.route(f'm-old{index}')
+            app.submission.selection_card.assert_called()
+        self.app.messenger.send_message.assert_not_called()
         self.assertEqual([c.get('paused') for c in records.read_contacts(self.state)], [False])
         self.assertTrue(records.read_settings(self.state).get('enabled'))
 
@@ -196,7 +189,7 @@ class TextTests(ProxyCase):
         me = {'data': {'users': [{'open_id': OWNER, 'localized_name': '王小明'}]}}
         created = mock.Mock(returncode=0, stdout='{\n  "ok": true,\n  "data": {\n    "chat_id": "oc_new"\n  }\n}\n')
         with owner_cli(return_value=me), \
-             mock.patch('covey.app.proxy.proxy_commands.run_cli', return_value=created):
+             mock.patch('covey.app.proxy_commands.run_cli', return_value=created):
             reply = self.proxy.commands.cmd_enable(self.ctx, '', '', '')
         self.assertIn('代答已开启', reply)
         settings = records.read_settings(self.state)
@@ -211,7 +204,7 @@ class TextTests(ProxyCase):
             return {'data': {'chats': chats}} if '+chat-search' in args else me
         create = (mock.Mock(side_effect=created) if isinstance(created, BaseException)
                   else mock.Mock(return_value=created))
-        with owner_cli(side_effect=cli), mock.patch('covey.app.proxy.proxy_commands.run_cli', create):
+        with owner_cli(side_effect=cli), mock.patch('covey.app.proxy_commands.run_cli', create):
             try:
                 return self.proxy.commands.cmd_enable(self.ctx, '', '', ''), create
             except RuntimeError as exc:
@@ -289,7 +282,8 @@ class TextTests(ProxyCase):
 
     def test_other_messages_still_start_tasks(self):
         self.receive('m-task', '代答功能有个 bug')
-        self.assertEqual(find_job_record(self.state, 'm-task')['status'], 'queued')
+        app, _ = self.route('m-task')
+        app.submission.selection_card.assert_called_once()  # A new topic's launch card: a task, not a command.
 
 
 class FlowTests(ProxyCase):
@@ -339,12 +333,12 @@ class FlowTests(ProxyCase):
         self.app.apps['codex'].submission.selection_card.assert_not_called()
 
     def test_a_job_carries_the_owners_style(self):
-        (records.proxy_dir(self.state) / records.STYLE_FILE).write_text('用户风格：很短，不寒暄\n', encoding='utf-8')
+        (records.proxy_dir(self.state) / records.STYLE_FILE).write_text('主人风格：很短，不寒暄\n', encoding='utf-8')
         self.take_in(item('m1', '接口文档在哪'))
         [batch] = self.batches()
         self.proxy.submit(self.ctx, self.settings(), records.read_contacts(self.state)[0], batch)
         [batch] = self.batches()
-        self.assertTrue(self.app.runtime.jobs.by_id[batch['job_id']].prompt_text.endswith('用户风格：很短，不寒暄'))
+        self.assertTrue(self.app.runtime.jobs.by_id[batch['job_id']].prompt_text.endswith('主人风格：很短，不寒暄'))
 
     def test_a_proxy_topics_checkpoint_question_is_dropped_not_asked(self):
         # T185/T186: the model asked the owner whether to send its draft and the reply waited for them.
@@ -362,7 +356,7 @@ class FlowTests(ProxyCase):
         defer.assert_not_called()
         saved = json.loads(checkpoint.read_text())
         self.assertEqual((saved['requires_user'], saved['question'], 'questions' in saved), (False, '', False))
-        from covey.app.turns.runs import proxy_topic
+        from covey.app.runs import proxy_topic
         self.assertEqual((proxy_topic(target), proxy_topic(self.route('m-plain')[1])), (True, False))
 
     def test_a_proxy_tasks_artifacts_leave_out_its_contacts_notes(self):
@@ -394,7 +388,7 @@ class FlowTests(ProxyCase):
     def test_a_proxy_topic_s_cards_offer_the_model_switch_before_its_group_was_ever_activated(self):
         # #1060 (2026-10-27 16:4x) had 🔀 分叉 and 💬 侧聊 (off every card since 2026-11-08): the proxy group got its
         # group record only at 17:15.
-        from covey.app.clicks.cards import Cards
+        from covey.app.cards import Cards
         from covey.core.jobs import BridgeReplyJob
         self.take_in(item('m1', '接口文档在哪'))
         [batch] = self.batches()
@@ -504,7 +498,7 @@ class FlowTests(ProxyCase):
         [create] = [call for call in self.lark.calls if call.method == 'POST']
         text = json.dumps(create.created, ensure_ascii=False)
         for said in ('代答没有发出', '没发出：网页端未登录（试了 3 次），张三没收到。', '好的', '重新发送',
-                     '在本话题 @机器人 说“重新回复”', '在代答卡上点“去登录”'):
+                     '在本话题 @机器人 说“重新回复”', '在代答卡上点“网页端登录”'):
             self.assertIn(said, text)
         self.assertEqual(self.lark.send.call_args.kwargs['reply_to_message_id'], 'om_mirror')
         self.assertEqual(held['resend_card'], {'card_id': 'rcid', 'message_id': 'om_resend'})
@@ -519,7 +513,7 @@ class FlowTests(ProxyCase):
         # The owner's turn sent it: said in the topic as always, and the card no longer offers its button.
         self.assertIn('✅ 已代你回复', self.notes()[-1])
         put = [call for call in self.lark.calls if call.method == 'PUT'][-1]
-        self.assertIn('已发出', json.dumps(put.card, ensure_ascii=False))
+        self.assertIn('✅ 已发出', json.dumps(put.card, ensure_ascii=False))
         self.assertEqual(controls(put.card), [])
 
     def test_a_model_chosen_on_the_card_moves_idle_contact_topics_over(self):
@@ -595,7 +589,7 @@ class FlowTests(ProxyCase):
                          [('held', '代答已关闭'), ('skipped', '代答已关闭')])
         self.assertIn('开启代答后在本话题', self.notes()[-1])
         # Off, the worker still polls while a batch is open; with none open it does nothing.
-        with mock.patch('covey.app.proxy.proxy.POLL_SECONDS', 0), \
+        with mock.patch('covey.app.proxy.POLL_SECONDS', 0), \
              mock.patch.object(self.proxy, 'tick', side_effect=lambda *a: self.app.runtime.shutdown.set()) as tick:
             self.proxy.run(self.ctx)
         tick.assert_called_once()
@@ -753,6 +747,52 @@ class FlowTests(ProxyCase):
         enqueue.assert_called_once()
         self.assertEqual([(b['status'], b['reason']) for b in self.batches(statuses=None)], [('skipped', '任务未提交')])
 
+    def test_a_private_reply_goes_to_the_chat_a_groups_quotes_its_message_and_a_threads_stays_in_it(self):
+        # STATE3 (2026-10-28): sent by the sender tool; a group's @ inside a thread is answered inside it.
+        self.take_in(item('m1', '在吗', position='7'))
+        [batch] = self.batches()
+        group = {**batch, 'messages': [records.incoming(item('m3', '@王小明 看下', chat='oc_g', position='12', mentions=[OWNER]))]}
+        thread = {**batch, 'messages': [records.incoming(item('m4', '@王小明 看下', chat='oc_g', position='-3', thread='omt_1',
+                                                              mentions=[OWNER]))]}
+        unknown = {**batch, 'messages': [{**batch['messages'][0], 'chat_id': ''}]}
+        patch, runs = self.tool_runs(*[RECEIPT] * 4)
+        with patch:
+            result = self.proxy.web.web_send(self.ctx, self.settings(), dict(PERSON), batch, ' 收到 \n')
+            self.proxy.web.web_send(self.ctx, self.settings(), {**PERSON, 'chat_id': ''}, unknown, '收到')
+            self.proxy.web.web_send(self.ctx, self.settings(), GROUP, group, '我看看')
+            self.proxy.web.web_send(self.ctx, self.settings(), GROUP, thread, '我看看')
+        self.assertEqual((result['ok'], result['message_id']), (True, 'om_tool'))
+        key = proxy_send.idempotency_key(batch, '收到')
+        self.assertEqual(runs[0].args, ['+messages-send', '--chat-id', 'oc_p2p', '--text', '@reply.txt',
+                                        '--idempotency-key', key, '--no-login'])
+        # The text from a file of its own: "-" or "@a.txt" as an argument would be read as one.
+        self.assertEqual((runs[0].text, runs[0].timeout), ('收到', proxy_send.SEND_TIMEOUT))
+        self.assertEqual(runs[1].args[:3], ['+messages-send', '--user-id', 'ou_zhang'])  # Its chat not known yet.
+        self.assertEqual(runs[2].args[:3], ['+messages-reply', '--message-id', 'm3'])
+        self.assertNotIn('--reply-in-thread', runs[2].args)
+        self.assertEqual(runs[3].args[:4], ['+messages-reply', '--message-id', 'm4', '--reply-in-thread'])
+        self.assertFalse(any(Path(run.cwd).exists() for run in runs))
+        self.assertIn(f"proxy send batch={batch['id'][:8]} ok=True type=None submitted=True message_id=om_tool", self.logs)
+
+    def test_an_at_tag_in_a_reply_goes_out_as_plain_text(self):
+        # Repo review F1: the tool turns <at user_id="all">所有人</at> into a real @所有人, as the owner.
+        cases = {'<at user_id="all">所有人</at> 请看': '@所有人 请看',
+                 '找 <at user_id="ou_3a6b">张三</at>！': '找 @张三！',
+                 '<at user_id="7012345678">李四</at>': '@李四',
+                 "<AT User_Id = '123' >@王五</At >": '@王五',
+                 '< at\nuser_id="all" >\n所有人\n< / at >': '@所有人',
+                 '<at user_id="all"/>和<at user_id="ou_x" />': '@all和@ou_x',
+                 '<at user_id="1"><at user_id="all">所有人</at></at>': '@@所有人',
+                 'a < b > c，<atom>x</atom>，user_id="all"': 'a < b > c，<atom>x</atom>，user_id="all"'}
+        for text, plain in cases.items():
+            self.assertEqual(proxy_send.plain_mentions(text), plain, text)
+        self.take_in(item('m1', '在吗', position='7'))
+        [batch] = self.batches()
+        patch, runs = self.tool_runs(RECEIPT)
+        with patch:
+            self.proxy.web.web_send(self.ctx, self.settings(), dict(PERSON), batch, '<at user_id="all">所有人</at> 收到')
+        self.assertEqual(runs[0].text, '@所有人 收到')
+
     def test_a_reply_is_saved_and_sent_with_its_at_tags_as_plain_text(self):
         # Read back and the owner's own replies are told apart by the saved text: it is the text that went out.
         batch = self.submitted()
@@ -760,6 +800,14 @@ class FlowTests(ProxyCase):
         self.assertEqual(sent.call_args.args[4], '@所有人 文档在 wiki 首页')
         done = records.read_batch(self.state, batch['id'])
         self.assertEqual((done['status'], done['reply']), ('sent', '@所有人 文档在 wiki 首页'))
+
+    def test_the_key_is_the_batch_and_its_reply(self):
+        batch = {'id': 'f' * 64}
+        key = proxy_send.idempotency_key(batch, '好的')
+        self.assertLessEqual(len(key), 50)
+        self.assertEqual(key, proxy_send.idempotency_key(batch, ' 好的\n'))  # Tried again: the tool's record decides.
+        self.assertNotEqual(key, proxy_send.idempotency_key(batch, '好的，明天给你'))  # The owner's new reply: another send.
+        self.assertNotEqual(key, proxy_send.idempotency_key({'id': 'e' * 64}, '好的'))
 
     def test_an_at_inside_a_groups_thread_is_answered_in_the_thread(self):
         # It was left to the owner (Feishu web quoted only the main list); the tool replies inside the thread.
@@ -868,7 +916,7 @@ class FlowTests(ProxyCase):
             job = mock.Mock(kind='chat', prompt_text='为什么这么回', user_text='为什么这么回', message_id=message_id)
             return app.runs._turn_message(target, job, 'session-1')[1]
         self.run_tick('[不回复]\n涉及排期', {'ok': True})  # Held: the owner's next turn answers it.
-        self.assertIn('这一轮的最终回复会原样以用户本人的身份发给张三', prompt('om_owner'))
+        self.assertIn('这一轮的最终回复会原样以主人的身份发给张三', prompt('om_owner'))
         self.assertIn('第一行只写 [不回复]', prompt('om_owner'))
         self.assertNotIn('（代答：', prompt(batch['mirror_id']))  # A batch's own job has the rules in its prompt.
         self.take_in(item('m2', '算了', position='9'))
@@ -879,7 +927,7 @@ class FlowTests(ProxyCase):
         self.assertNotIn('（代答：', prompt('om_owner'))  # Nothing waits: the turn's reply goes nowhere.
 
     def test_a_native_question_in_a_proxy_topic_is_refused_at_once_except_where_refusing_ends_the_run(self):
-        from covey.app.questions.native_questions import NativeQuestions
+        from covey.app.native_questions import NativeQuestions
         self.submitted()
         contact = records.read_contacts(self.state)[0]
         app, _, target = self.proxy.contact_topics.topic_context(self.ctx, self.settings(), contact, 'om_mirror')
@@ -920,7 +968,7 @@ class FlowTests(ProxyCase):
         contact = records.read_contacts(self.state)[0]
         app, _, target = self.proxy.contact_topics.topic_context(self.ctx, self.settings(), contact, 'om_owner1')
         job = mock.Mock(kind='chat', prompt_text='回他：明天下午给你', user_text='回他：明天下午给你', message_id='om_owner1')
-        self.assertIn('这一轮的最终回复会原样以用户本人的身份发给张三', app.runs._turn_message(target, job, 'session-1')[1])
+        self.assertIn('这一轮的最终回复会原样以主人的身份发给张三', app.runs._turn_message(target, job, 'session-1')[1])
         self.turn(batch, 1, 'queued')
         upsert_job_record(self.state, batch['job_key'], status='done')  # Its own reply saved: “好的我看下”.
         replies = {0: '好的我看下', 1: '明天下午给你'}
@@ -1254,49 +1302,6 @@ class FlowTests(ProxyCase):
         self.assertEqual(sorted(count for count, _ in self.proxy.intake.failures.values()), [3])
         self.assertEqual(sum('proxy take-in failed' in line for line in self.logs), 1)
 
-    def test_secret_chat_231203_backs_off_2m_to_15m_evicts_hot_slot_and_skips_search(self):
-        secret_group = {**GROUP, 'key': 'group:oc_secret', 'target': 'oc_secret', 'chat_id': 'oc_secret'}
-        normal_group = {**GROUP, 'key': 'group:oc_ok', 'target': 'oc_ok', 'chat_id': 'oc_ok'}
-        records.write_contact(self.state, secret_group)
-        records.write_contact(self.state, normal_group)
-        intake = self.proxy.intake
-        src = intake_module.list_source(secret_group)
-        now = [1000.0]
-        fake_time = SimpleNamespace(time=lambda: now[0], monotonic=lambda: now[0])
-        err_231203 = RuntimeError('lark-cli rc=1 {"code": 231203, "msg": "secret chat not supported"}')
-
-        # Pre-seed hot slot for the secret group.
-        intake.active[secret_group['key']] = now[0]
-        expected_waits = [120, 240, 480, 900, 900]
-        with mock.patch.object(intake_module, 'time', fake_time):
-            for idx, wait in enumerate(expected_waits, 1):
-                got = intake.guarded(src, mock.Mock(side_effect=err_231203), [], contact_key=secret_group['key'])
-                self.assertEqual(got, [])
-                count, until = intake.failures[src]
-                self.assertEqual(count, idx)
-                self.assertAlmostEqual(until - now[0], wait, places=1)
-                self.assertNotIn(secret_group['key'], intake.active)
-                # Hot-slot re-entry is suppressed while cooling down.
-                intake.mark_active(secret_group['key'], now[0])
-                self.assertNotIn(secret_group['key'], intake.active)
-                self.assertFalse(intake.due(secret_group, now[0] + wait - 1))
-                # Search skips the cooling secret group so healthy groups are not dragged down.
-                search_args = []
-                with mock.patch.object(intake, 'messages', side_effect=lambda profile, *args: search_args.append(args) or []):
-                    intake.search(self.settings(), [secret_group, normal_group])
-                group_calls = [args for args in search_args if '--chat-id' in args]
-                self.assertEqual(len(group_calls), 1)
-                self.assertEqual(group_calls[0][group_calls[0].index('--chat-id') + 1], 'oc_ok')
-                now[0] += wait + 1
-
-            # Only logged once on the first failure (no spam across retries).
-            self.assertEqual(sum('231203' in line or 'proxy take-in failed' in line for line in self.logs), 1)
-            # Recovery clears cooldown and allows hot-slot re-entry again.
-            intake.guarded(src, lambda: [], [], contact_key=secret_group['key'])
-            self.assertNotIn(src, intake.failures)
-            intake.mark_active(secret_group['key'], now[0])
-            self.assertIn(secret_group['key'], intake.active)
-
     def test_a_job_of_a_proxy_topic_that_ends_wakes_the_poll_at_once(self):
         # T2 B: check_job ran only on the next poll, 0–30 s after the job ended.
         self.app.runtime.unregister_reply_job(SimpleNamespace(job_id=9, message_id='', chat_id='oc_other'))
@@ -1351,20 +1356,51 @@ class FlowTests(ProxyCase):
         self.assertIn(f"proxy batch={self.batches()[0]['id'][:8]} waits: the send tool's login is under way", self.logs)
         self.run_tick('好的', {'ok': True, 'submitted': True}).assert_called_once()
 
-    def test_the_sender_s_answer_is_taken_as_given_and_certainly_not_sent_is_tried_again(self):
-        # How a sender tells sent, may have been sent and certainly not sent is the sender's own (its extension's or
-        # plugin's tests); the core hands it the send and keeps its answer as it gave it.
+    def test_each_answer_of_the_tool_is_sent_may_have_been_or_certainly_not(self):
         batch = self.submitted()
         contact = records.read_contacts(self.state)[0]
-        refused = {'ok': False, 'submitted': False, 'type': 'failed', 'error': '当前用户无发言权限'}
-        self.proxy.web.sender.web_send.return_value = refused
-        self.assertEqual(self.proxy.web.web_send(self.ctx, self.settings(), contact, batch, '好的'), refused)
-        self.proxy.web.sender.web_send.assert_called_once_with(self.ctx, mock.ANY, contact, batch, '好的')
+
+        def send(*answers, run=None):
+            patch, runs = self.tool_runs(*answers)
+            with (mock.patch.object(self.proxy.web, 'run_tool', **run) if run else patch):
+                return self.proxy.web.web_send(self.ctx, self.settings(), contact, records.read_batch(self.state, batch['id']), '好的'), runs
+        for kind in ('validation', 'unsupported', 'auth', 'failed'):
+            result, _ = send(failure(kind))
+            self.assertEqual((result['ok'], result['submitted'], result['type'], result['error']), (False, False, kind, '原因'))
+        for kind in ('unknown_result', 'a_type_of_later'):
+            self.assertTrue(send(failure(kind))[0]['submitted'])
+        # No answer at all (repo review F6: killed after sending, or uv could not fetch its packages): the same
+        # command with the same key once more, the tool's own record answers; no answer again may have been sent.
+        silent = ('', ['Traceback (most recent call last):\n', 'MemoryError\n'])
+        replayed = (RECEIPT[0].replace('"om_tool"', '"om_tool", "replayed": true'), [])
+        result, runs = send(silent, replayed)
+        self.assertEqual((result['ok'], result['message_id'], result['replayed'], runs[0].args), (True, 'om_tool', True, runs[1].args))
+        result, runs = send(silent, failure('unknown_result'))
+        self.assertEqual((result['submitted'], result['type'], len(runs)), (True, 'unknown_result', 2))
+        result, runs = send(silent, failure('validation'))  # Its record has no send of the key: certainly not.
+        self.assertEqual((result['submitted'], result['type']), (False, 'validation'))
+        result, runs = send(silent, ('', ['error: Failed to download `requests==2.32.5`\n']))
+        self.assertEqual((result['submitted'], result['type'], len(runs)), (True, 'no_result', 2))
+        self.assertIn('Failed to download', result['error'])
+        # Sent, not read back: the same command with the same key only reads back; still not, sent all the same.
+        result, runs = send(failure('readback_failed', '消息已发出，回读核验未完成'), RECEIPT)
+        self.assertEqual((result['ok'], result['message_id'], runs[0].args), (True, 'om_tool', runs[1].args))
+        result, _ = send(failure('readback_failed', '消息已发出，回读核验未完成'), failure('readback_failed'))
+        self.assertEqual((result['ok'], result['message_id'], result['note']), (True, '', '消息已发出，回读核验未完成'))
+        timed, _ = send(run={'side_effect': TimeoutError('发送工具 300 秒没有结果')})
+        self.assertEqual((timed['submitted'], timed['type']), (True, 'timeout'))
+        self.assertFalse(send(run={'side_effect': FileNotFoundError(2, 'No such file', 'uv')})[0]['submitted'])
         # The whole way: certainly not sent is held and tried again on the next poll.
-        self.run_tick('好的', refused)
+        self.run_tick('好的', {'ok': False, 'submitted': False, 'type': 'failed', 'error': '当前用户无发言权限'})
         held = records.read_batch(self.state, batch['id'])
         self.assertEqual((held['status'], held['send_failed'], held['attempts']), ('held', True, 1))
         self.assertEqual(self.run_tick('好的', {'ok': True, 'submitted': True}).call_count, 1)
+        # A tool file changed since it was installed: not run at all.
+        (Path(self.settings()['send_tool']) / 'scripts' / 'send-as-user.py').write_text('# changed\n')
+        with mock.patch.object(self.proxy.web, 'run_tool') as run:
+            result = self.proxy.web.web_send(self.ctx, self.settings(), contact, held, '好的')
+        run.assert_not_called()
+        self.assertEqual((result['submitted'], result['error']), (False, '代答发送工具的文件和安装时不同：./scripts/send-as-user.py'))
 
     def test_every_reason_a_batch_was_given_stays_in_its_history(self):
         # Repo review E3: 钱七's d40626116d was held three times by a failed send, and kept only the reason of
@@ -1492,7 +1528,7 @@ class FlowTests(ProxyCase):
         self.assertTrue(args and args[0][args[0].index('--order') + 1] == 'desc')
         prompt = enqueue.call_args.kwargs['prompt_content']
         chat = prompt[prompt.index(records.RECENT_HEAD):prompt.index(records.RULES_HEAD)]
-        self.assertLess(chat.index('王小明（本人）：最近在疯狂炼化'), chat.index('张三：接口文档在哪'))  # Oldest first.
+        self.assertLess(chat.index('王小明（主人）：最近在疯狂炼化'), chat.index('张三：接口文档在哪'))  # Oldest first.
         self.assertIn('炼化：把人沉淀进 Agent', prompt)
 
     def test_a_round_that_ended_but_was_not_yet_decided_is_not_sent(self):
@@ -1608,109 +1644,6 @@ class FlowTests(ProxyCase):
         self.assertIn('outcome=handled', next(line for line in self.logs if 'card action kind=bridge_job_stop' in line))
         self.assertEqual(find_job_record(self.state, first['job_key'])['status'], 'cancelled')  # Queued: never runs.
 
-    def _seed_retired_proxy_topic(self, contact, root_id, *, harness_id='pi', retired='harness', model=''):
-        tid = topic_key('oc_proxy', root_id)
-        data = {
-            'topic_id': tid, 'chat_id': 'oc_proxy', 'root_id': root_id,
-            'harness_id': harness_id, 'model': model, 'effort': '',
-            'workspace_name': 'project', 'workdir': str(self.work), 'binding_revision': 1,
-            'workspace_locked': True, 'harness_locked': True, 'retired': retired,
-            'proxy': {'contact': contact['key'], 'chat_id': 'oc_proxy', 'root_id': root_id},
-        }
-        path = topic_file(self.state, tid)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
-        records.write_contact(self.state, {**contact, 'topic_id': tid, 'root_id': root_id})
-        return tid, data
-
-    def test_sync_topics_isolates_retired_harness_and_frozen_topic_without_blocking_others(self):
-        # Contact 1: retired harness (topic_context raises RetiredHarness); Contact 2: frozen provider topic;
-        # Contact 3: healthy active topic that must still sync to the new model.
-        retired_tid, retired_before = self._seed_retired_proxy_topic(PERSON, 'om_old_pi', harness_id='pi', retired='harness')
-        wang = {**PERSON, 'key': 'p2p:ou_wang', 'target': 'ou_wang', 'name': '王五', 'chat_id': 'oc_wang', 'added_at': 2}
-        frozen_tid, frozen_before = self._seed_retired_proxy_topic(
-            wang, 'om_old_prov', harness_id='codex', retired='provider', model='magpie/gpt-x')
-        li = {**PERSON, 'key': 'p2p:ou_li', 'target': 'ou_li', 'name': '李四', 'chat_id': 'oc_li', 'added_at': 3}
-        records.write_contact(self.state, li)
-        self.cards = iter(['om_live_root'])
-        li_bound = self.proxy.contact_topics.ensure_topic(self.ctx, self.settings(), li)
-
-        self.proxy.commands.set_model(self.ctx, 'claude', 'claude-model', 'high')
-        self.proxy.contact_topics.sync_topics(self.ctx, self.settings())
-
-        live_after = json.loads(topic_file(self.state, li_bound['topic_id']).read_text(encoding='utf-8'))
-        self.assertEqual((live_after['harness_id'], live_after['model'], live_after['effort']),
-                         ('claude', 'claude-model', 'high'))
-        by_key = {c['key']: c for c in records.read_contacts(self.state)}
-        self.assertTrue(by_key['p2p:ou_li'].get('model_synced_at'))
-        self.assertEqual(json.loads(topic_file(self.state, retired_tid).read_text(encoding='utf-8')), retired_before)
-        self.assertEqual(json.loads(topic_file(self.state, frozen_tid).read_text(encoding='utf-8')), frozen_before)
-        self.assertTrue(any('model sync skipped' in line and 'RetiredHarness' in line for line in self.logs))
-        self.assertTrue(any('model sync skipped' in line and 'retired topic' in line for line in self.logs))
-
-    def test_ensure_topic_and_earlier_root_skip_retired_topic_and_reopen_on_active_settings(self):
-        old_tid, old_before = self._seed_retired_proxy_topic(PERSON, 'om_old_pi', harness_id='pi', retired='harness')
-        self.proxy.commands.set_model(self.ctx, 'claude', 'claude-model', 'high')
-
-        # earlier_root skips frozen/retired topics even if the contact is removed and re-added
-        self.assertEqual(self.proxy.contact_topics.earlier_root(self.ctx, 'oc_proxy', PERSON['key']), '')
-
-        self.cards = iter(['om_new_root', 'om_new_mirror'])
-        self.take_in(item('m1', '在吗'))
-        [batch] = self.batches(statuses=('received',))
-        self.proxy.submit(self.ctx, self.settings(), records.read_contacts(self.state)[0], batch)
-
-        updated = records.read_contacts(self.state)[0]
-        self.assertEqual(updated['root_id'], 'om_new_root')
-        self.assertNotEqual(updated['topic_id'], old_tid)
-        # Reopening uses a fresh proxy-root idempotency key so Feishu transport never collides with the frozen root
-        root_call = self.app.messenger.create_and_send_card.call_args_list[0]
-        root_key = root_call.kwargs.get('idempotency_key') or root_call.args[3]
-        self.assertIn('-r1', root_key)
-
-        new_topic = json.loads(topic_file(self.state, updated['topic_id']).read_text(encoding='utf-8'))
-        self.assertEqual((new_topic['harness_id'], new_topic['model'], new_topic['effort']),
-                         ('claude', 'claude-model', 'high'))
-        self.assertEqual(json.loads(topic_file(self.state, old_tid).read_text(encoding='utf-8')), old_before)
-        [submitted] = self.batches(statuses=('submitted',))
-        self.assertEqual(submitted['topic_id'], updated['topic_id'])
-
-        # Removing and re-adding the contact finds only the active topic, never the frozen one
-        self.proxy.commands.cmd_remove(self.ctx, '张三', '', '')
-        self.assertEqual(self.proxy.contact_topics.earlier_root(self.ctx, 'oc_proxy', PERSON['key']), 'om_new_root')
-
-    def test_submit_recovers_received_batch_with_stale_mirror_from_retired_topic(self):
-        old_tid, _ = self._seed_retired_proxy_topic(PERSON, 'om_old_pi', harness_id='pi', retired='harness')
-        self.proxy.commands.set_model(self.ctx, 'claude', 'claude-model', 'high')
-        self.take_in(item('m1', '进度如何'))
-        [batch] = self.batches(statuses=('received',))
-        # Simulate a batch stuck in received after posting mirror_id into the old frozen topic
-        alias = self.state / 'topics' / 'aliases' / f"{topic_key('oc_proxy', 'om_old_mirror')}.json"
-        alias.parent.mkdir(parents=True, exist_ok=True)
-        alias.write_text(json.dumps({'topic_id': old_tid}), encoding='utf-8')
-        batch = {**batch, 'mirror_id': 'om_old_mirror'}
-        records.write_batch(self.state, batch)
-
-        self.cards = iter(['om_new_root', 'om_new_mirror'])
-        self.proxy.submit(self.ctx, self.settings(), records.read_contacts(self.state)[0], batch)
-
-        updated = records.read_contacts(self.state)[0]
-        self.assertEqual(updated['root_id'], 'om_new_root')
-        self.assertNotEqual(updated['topic_id'], old_tid)
-        [submitted] = self.batches(statuses=('submitted',))
-        self.assertEqual(submitted['mirror_id'], 'om_new_mirror')
-        self.assertEqual(submitted['topic_id'], updated['topic_id'])
-
-    def test_check_held_handles_unbound_contact_after_migration(self):
-        self.submitted()
-        self.run_tick('[不回复]\n涉及审批', {'ok': True})
-        [held] = self.batches(statuses=('held',))
-        contact = records.read_contacts(self.state)[0]
-        unbound = {k: v for k, v in contact.items() if k not in ('topic_id', 'root_id', 'model_synced_at')}
-        records.write_contact(self.state, unbound)
-        self.proxy.check_held(self.ctx, self.settings(), unbound, held)
-        self.assertEqual(records.read_batch(self.state, held['id'])['status'], 'held')
-
 
 if __name__ == '__main__':
     unittest.main()
@@ -1769,8 +1702,8 @@ class OwnerFirstTests(ProxyCase):
         chat = prompt[prompt.index(records.RECENT_HEAD):prompt.index(records.RULES_HEAD)]
         self.assertIn('王小明（代答）：那就是最好的训练数据了', chat)
         self.assertIn('王小明（代答）：在的', chat)
-        self.assertIn('王小明（本人）：等11月底忙完 搞一波', chat)
-        self.assertIn('不算用户说过的话', chat)
+        self.assertIn('王小明（主人）：等11月底忙完 搞一波', chat)
+        self.assertIn('不算主人说过的话', chat)
 
     def test_the_owners_projects_are_named_by_the_context_and_found_case_and_spaces_aside(self):
         context = ('项目：\n- Covey（以前叫 HarnessBridge、Bridge）：个人 Agent\n- 个人 Agent（Personal Agent）：方向\n'
@@ -1814,46 +1747,3 @@ class OwnerFirstTests(ProxyCase):
         sent.assert_not_called()
         after = records.read_batch(self.state, batch['id'])
         self.assertEqual((after['status'], after['reason']), ('skipped', '这批消息里有你自己发的，不代答'))
-
-    def test_proxy_readonly_reads_skip_deepcopy_and_tick_avoids_duplicate_batch_reads_and_resync(self):
-        import copy as copy_mod
-        done_batch = {**records.new_batch(PERSON, [records.incoming(item('m0', '旧消息'))]), 'status': 'sent'}
-        records.write_batch(self.state, done_batch)
-        # Prime folder caches.
-        self.assertEqual(len(records.read_contacts(self.state, readonly=True)), 1)
-        self.assertEqual(records.read_batches(self.state, readonly=True), [])
-        with mock.patch.object(copy_mod, 'deepcopy', wraps=copy_mod.deepcopy) as deep:
-            self.assertEqual(len(records._records(records.proxy_dir(self.state) / 'contacts', readonly=True)), 1)
-            self.assertEqual(len(records.read_contacts(self.state, readonly=True)), 1)
-            self.assertEqual(len(records.read_batches(self.state, statuses=None, readonly=True)), 1)
-            # Even default read_batches(statuses=OPEN, readonly=False) avoids copying historical closed batches.
-            self.assertEqual(records.read_batches(self.state), [])
-            deep.assert_not_called()
-        # Default readonly=False on contacts still returns independent copies.
-        mutated = records.read_contacts(self.state)[0]
-        mutated['name'] = 'MUTATED'
-        self.assertNotEqual(records.read_contacts(self.state, readonly=True)[0]['name'], 'MUTATED')
-        # Proxy.tick calls read_batches once when no batch has stop_job, and skips sync_topics once model_changed_at is synced.
-        settings = self.settings()
-        settings['model_changed_at'] = 12345.0
-        records.write_settings(self.state, settings)
-        with mock.patch.object(self.proxy.contact_topics, 'sync_topics', wraps=self.proxy.contact_topics.sync_topics) as sync, \
-                mock.patch.object(records, 'read_batches', wraps=records.read_batches) as read_b:
-            self.proxy.tick(self.ctx, self.settings())
-            self.assertEqual(sync.call_count, 1)
-            read_b.reset_mock()
-            self.proxy.tick(self.ctx, self.settings())
-            self.assertEqual(sync.call_count, 1)  # Already synced for model_changed_at=12345.0.
-            self.assertEqual(read_b.call_count, 1)
-            self.assertTrue(read_b.call_args.kwargs.get('readonly'))
-        # Disabled Proxy.run does not deep-copy historical batches every poll.
-        self.proxy.commands.cmd_disable(self.ctx, '', '', '')
-        with mock.patch.object(self.proxy, 'rest', side_effect=[False, True]), \
-                mock.patch.object(copy_mod, 'deepcopy', wraps=copy_mod.deepcopy) as deep, \
-                mock.patch.object(records, 'read_batches', wraps=records.read_batches) as read_b:
-            self.proxy.run(self.ctx)
-            self.assertEqual(read_b.call_count, 1)
-            self.assertTrue(read_b.call_args.kwargs.get('readonly'))
-            # Only tiny settings.json may be copied, never historical batches.
-            copied_batches = [call.args[0] for call in deep.call_args_list if isinstance(call.args[0], list)]
-            self.assertEqual(copied_batches, [])

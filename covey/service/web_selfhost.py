@@ -1,6 +1,6 @@
-"""自托管网页工作台的准备和托管参数 (docs/web.md 自托管, docs/operations.md 服务托管): what configuring ``COVEY_WEB_SELFHOST_DIR`` asks of the Manager
+"""自托管网页工作台的准备和托管参数 (docs/web.md 自托管, docs/operations.md 服务托管): what ``COVEY_WEB_SELFHOST=1`` asks of the Manager
 (``wanted``, ``spec``: the command and environment of the page's own Node process) and the one-time preparation a person or
-./install runs (``prepare``): the open-interface key file, ``web.json`` and the deployment settings to set in the service manifest.
+./install runs (``prepare``): the open-interface key file, ``web.json`` and the switches to set in the service manifest.
 
 With ``COVEY_WEB_SELFHOST_PUBLIC`` (addresses) the page process also listens for HTTPS on a public port, with a self-signed certificate it
 makes itself or the owner's own (``spec``'s ``public``, ``ensure_cert``); ``check`` is the doctor's look at it all (service/doctor.py) and
@@ -36,10 +36,9 @@ from urllib.parse import urlsplit
 
 from covey.core import env as cenv
 from covey.core import paths, web_backup, web_sync
-from covey.core.locks import resource_lock
-from covey.core.state import read_json, read_object, update_json, write_json
-from covey.service import pairing
+from covey.core.state import read_json, read_object, write_json
 
+ENV = "COVEY_WEB_SELFHOST"  # ``1``: the Manager runs the page's Node process; anything else, unset too: it does not.
 DIR_ENV = "COVEY_WEB_SELFHOST_DIR"  # The built page (web/dist-selfhost, node_modules beside it): server/selfhost/main.js in it is what runs.
 PORT_ENV = "COVEY_WEB_SELFHOST_PORT"
 DEFAULT_PORT = 18650
@@ -67,8 +66,7 @@ ENTRY = Path("server") / "selfhost" / "main.js"  # Not server/main.js beside it:
 
 
 def enabled(environ=None) -> bool:
-    folder = str(cenv.get(DIR_ENV, "", environ) or "").strip()
-    return bool(folder) and Path(folder).is_absolute()
+    return str(cenv.get(ENV, "", environ)).strip() == "1"
 
 
 def port_of(environ=None) -> int:
@@ -492,7 +490,7 @@ def prepare(data_home, port=DEFAULT_PORT, folder="", page_url="", *, public=(), 
     write_json(config, {**old, "base_url": f"http://127.0.0.1:{port}/openapi", "key_file": str(key), "push_seconds": 1, "poll_seconds": 1,
                         "page_url": page}, ensure_ascii=False, indent=2)
     os.chmod(config, 0o600)
-    switches = [f"COVEY_WEB_CONFIG={config}"]
+    switches = ["COVEY_WEB=1", f"COVEY_WEB_CONFIG={config}", f"{ENV}=1"]
     if folder:
         switches.append(f"{DIR_ENV}={folder}")
     if port != DEFAULT_PORT:
@@ -514,9 +512,9 @@ def prepare(data_home, port=DEFAULT_PORT, folder="", page_url="", *, public=(), 
             "public": block, "open_ports": [block["port"]] if block else [], "fingerprint": fingerprint}
 
 
-def public_lines(result, feishu_enabled: bool = True) -> list:
+def public_lines(result) -> list:
     """What a person is told once the page is reachable from outside: the port to open, the address, the certificate's fingerprint and
-    how a browser trusts it the first time, and how browser login is approved. [] without ``public``."""
+    how a browser trusts it the first time, and the three steps of 用飞书登录. [] without ``public``."""
     block = result.get("public")
     if not block:
         return []
@@ -528,224 +526,21 @@ def public_lines(result, feishu_enabled: bool = True) -> list:
                      else "网页进程起来后在 /healthz（本机）里看证书指纹，") + "一致就点“高级”→“继续访问”（不同的话别继续）；有域名的话换成自己的证书（--tls-cert、--tls-key）就不会警告")
     else:
         lines.append("  3. 用的是你自己的证书" + (f"，指纹 {result['fingerprint']}" if result.get("fingerprint") else "") + "：证书到期前自己换新")
-    if feishu_enabled:
-        lines += ["用飞书确认登录：",
-                  "  1. 在浏览器打开上面的网页地址，点“用飞书登录”，页面上会显示 4 位对照码",
-                  "  2. 在飞书和机器人的私聊里会收到「网页登录确认」卡，核对对照码、浏览器和来源地址",
-                  "  3. 对得上就点「允许」，网页随即进入；不是你发起的点「不是我」"]
-    else:
-        lines += ["本机终端确认登录（无飞书模式）：",
-                  "  1. 在浏览器打开上面的网页地址发起登录，记下页面上的对照码",
-                  "  2. 在服务器终端运行 covey web approve <对照码> 批准（或 covey web deny <对照码> 拒绝）",
-                  "  3. 也可以运行 covey web login-link 生成 24 小时一次性 /pair 登录链接"]
+    lines += ["用飞书确认登录：",
+              "  1. 在浏览器打开上面的网页地址，点“用飞书登录”，页面上会显示 4 位对照码",
+              "  2. 在飞书和机器人的私聊里会收到「网页登录确认」卡，核对对照码、浏览器和来源地址",
+              "  3. 对得上就点「允许」，网页随即进入；不是你发起的点「不是我」"]
     return lines
-
-
-LOGIN_VALID_SECONDS = 300
-
-
-def discover_state_dir(data_home: Path, state_dir: Path | None = None) -> Path:
-    """Resolve the active Bridge state directory from explicit ``state_dir`` or registered service manifests."""
-    if state_dir is not None:
-        return Path(state_dir).expanduser().resolve()
-    services = Path(data_home) / "bridge-services" / "services"
-    running: list[Path] = []
-    any_found: list[Path] = []
-    if services.is_dir():
-        for path in sorted(services.glob("*.json")):
-            manifest = read_json(path, None)
-            if not isinstance(manifest, dict) or not manifest.get("state_dir"):
-                continue
-            cand = Path(str(manifest["state_dir"]))
-            any_found.append(cand)
-            if manifest.get("desired_state") == "running":
-                running.append(cand)
-    if running:
-        return running[0]
-    if any_found:
-        return any_found[0]
-    local = Path(data_home) / "harness-local"
-    if local.is_dir():
-        return local
-    matches = sorted(p for p in Path(data_home).glob("harness-*") if p.is_dir())
-    if matches:
-        return matches[0]
-    return local
-
-
-def _openapi_request(config_data: dict, method: str, path: str, body=None, *, timeout: float = 10.0) -> dict:
-    base_url = str(config_data.get("base_url") or "").strip().rstrip("/")
-    key_file = str(config_data.get("key_file") or "").strip()
-    if not base_url or not key_file:
-        raise ValueError("web.json 缺少 base_url 或 key_file")
-    try:
-        key = Path(key_file).read_text(encoding="utf-8").strip()
-    except OSError as exc:
-        raise ValueError(f"读不到网页开放接口密钥文件：{key_file}") from exc
-    if not key:
-        raise ValueError(f"网页开放接口密钥文件为空：{key_file}")
-    url = base_url + path
-    payload = json.dumps(body, ensure_ascii=False).encode("utf-8") if body is not None else None
-    headers = {"Authorization": f"Bearer {key}", "Accept": "application/json"}
-    if payload is not None:
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=payload, headers=headers, method=method)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(req, timeout=timeout) as resp:
-        raw = resp.read(1 << 20).decode("utf-8", errors="replace")
-    parsed = json.loads(raw) if raw.strip() else {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
-def pending_logins(state_dir: Path, now: float | None = None) -> list[dict]:
-    """Return unexpired pending login requests recorded in ``<state>/web/logins.json``, newest first."""
-    now_ts = time.time() if now is None else float(now)
-    rows = read_object(Path(state_dir) / web_sync.FOLDER / "logins.json")
-    out: list[dict] = []
-    for request_id, entry in rows.items():
-        if not isinstance(entry, dict) or entry.get("state") not in ("pending", "sending"):
-            continue
-        view = entry.get("view") if isinstance(entry.get("view"), dict) else {}
-        at = float(view.get("at") or 0)
-        if at and now_ts - at > LOGIN_VALID_SECONDS:
-            continue
-        out.append({
-            "request_id": str(view.get("request_id") or request_id),
-            "code": str(view.get("code") or ""),
-            "browser": str(view.get("browser") or ""),
-            "os": str(view.get("os") or ""),
-            "ip": str(view.get("ip") or ""),
-            "at": at,
-            "state": str(entry.get("state") or "pending"),
-        })
-    return sorted(out, key=lambda item: item["at"], reverse=True)
-
-
-def approve_login(
-    code_or_id: str,
-    *,
-    data_home: Path | None = None,
-    state_dir: Path | None = None,
-    approved: bool = True,
-    now: float | None = None,
-    timeout: float = 10.0,
-) -> dict:
-    """Approve or deny a pending self-hosted web login request by its verification code or request_id via ``/sync/upsert``."""
-    target = str(code_or_id or "").strip()
-    if not target:
-        raise ValueError("请提供网页上显示的对照码或 request_id")
-    root = Path(data_home).expanduser().resolve() if data_home is not None else paths.data_home()
-    state = discover_state_dir(root, state_dir)
-    now_ts = time.time() if now is None else float(now)
-    config_data = read_object(web_home(root) / CONFIG_FILE)
-    if not config_data:
-        raise ValueError(f"找不到网页配置文件：{web_home(root) / CONFIG_FILE}")
-    candidates = pending_logins(state, now=now_ts)
-    folded = target.upper()
-    matches = [item for item in candidates if item["code"].upper() == folded or item["request_id"] == target]
-    if not matches:
-        # Fallback: inspect the selfhost inbox directly if Bridge has not yet polled the login operation.
-        try:
-            inbox = _openapi_request(config_data, "GET", "/sync/inbox?limit=50", timeout=timeout)
-        except Exception:  # noqa: BLE001 - fall through to clear not-found error
-            inbox = {}
-        for row in inbox.get("items") or ():
-            if not isinstance(row, dict) or row.get("kind") != "login":
-                continue
-            payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
-            rid = str(payload.get("request_id") or "")
-            code = str(payload.get("code") or "").strip()
-            at = float(payload.get("at") or 0)
-            if not rid or (at and now_ts - at > LOGIN_VALID_SECONDS):
-                continue
-            if code.upper() == folded or rid == target:
-                matches.append({
-                    "request_id": rid,
-                    "code": code,
-                    "browser": str(payload.get("browser") or ""),
-                    "os": str(payload.get("os") or ""),
-                    "ip": str(payload.get("ip") or ""),
-                    "at": at,
-                    "state": "pending",
-                })
-    if not matches:
-        raise ValueError(f"找不到未过期的待确认登录请求：{target}（请在网页重新发起登录）")
-    if len(matches) > 1:
-        raise ValueError(f"对照码 {target} 命中多条待确认请求，请改用完整的 request_id")
-    chosen = matches[0]
-    request_id = chosen["request_id"]
-    decided = int(now_ts)
-    decision = "approved" if approved else "denied"
-    item = {
-        "type": "login",
-        "key": request_id,
-        "rev": f"{request_id}-{int(now_ts * 1000)}",
-        "data": {"decision": decision, "decided_at": decided},
-    }
-    answer = _openapi_request(config_data, "POST", "/sync/upsert", {"items": [item], "deleted": []}, timeout=timeout)
-    took = answer.get("upserted") if isinstance(answer, dict) else None
-    new_state = "void" if isinstance(took, int) and not isinstance(took, bool) and took < 1 else decision
-    logins_path = Path(state) / web_sync.FOLDER / "logins.json"
-    with resource_lock("web-logins", str(logins_path)):
-        def _mark(rows):
-            existing = rows.get(request_id) if isinstance(rows.get(request_id), dict) else {}
-            view = existing.get("view") if isinstance(existing.get("view"), dict) else chosen
-            return {
-                **rows,
-                request_id: {
-                    **existing,
-                    "view": view,
-                    "state": new_state,
-                    "approved": bool(approved),
-                    "decided_at": decided,
-                    "touched": now_ts,
-                },
-            }
-
-        update_json(logins_path, _mark, ensure_ascii=False)
-    return {
-        "ok": new_state == decision,
-        "request_id": request_id,
-        "code": chosen["code"],
-        "decision": decision,
-        "state": new_state,
-        "decided_at": decided,
-    }
-
-
-def issue_login_link(
-    *,
-    data_home: Path | None = None,
-    state_dir: Path | None = None,
-    page_url: str = "",
-    now: float | None = None,
-) -> dict:
-    """Generate a 24-hour one-time ``/pair`` login link for a self-hosted web workbench."""
-    root = Path(data_home).expanduser().resolve() if data_home is not None else paths.data_home()
-    state = discover_state_dir(root, state_dir)
-    url = str(page_url or "").strip()
-    if not url:
-        config_data = read_object(web_home(root) / CONFIG_FILE)
-        url = str(config_data.get("page_url") or "").strip()
-    if not url:
-        url = f"http://127.0.0.1:{port_of_config(web_home(root))}/"
-    link, _token, record_path = pairing.issue_web_pair(state, url, now=now)
-    return {
-        "url": link,
-        "expires_in_hours": 24,
-        "state_dir": str(state),
-        "record": str(record_path),
-    }
 
 
 def main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="python3 -B -m covey.service.web_selfhost",
-                                     description="准备自托管网页工作台：开放接口密钥文件、web.json，并打印要在服务清单里配置的部署参数")
+                                     description="准备自托管网页工作台：开放接口密钥文件、web.json，并打印要在服务清单里设的开关")
     parser.add_argument("--data-root", help="数据根（默认 COVEY_DATA_HOME，没设时按代码目录推算）")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"网页进程监听的本机端口（默认 {DEFAULT_PORT}）")
     parser.add_argument("--page-url", default="", help="你在浏览器里打开网页的地址（写进 web.json 的 page_url，飞书卡片的「打开网页」按钮用它）；"
                         "默认 http://127.0.0.1:<端口>/，公网直连时是第一个公网地址，已有的 page_url 不给这个参数时保留")
-    parser.add_argument("--dir", default="", help="自托管构建产物目录（web/dist-selfhost，里面有 server/selfhost/main.js）；给了就写进要配的部署参数")
+    parser.add_argument("--dir", default="", help="自托管构建产物目录（web/dist-selfhost，里面有 server/selfhost/main.js）；给了就写进要设的开关")
     parser.add_argument("--public", default="", metavar="ADDR[,ADDR]", help="公网直连：网页另开 HTTPS 监听，用这些地址（IPv4、IPv6、域名，逗号分隔）访问；"
                         "auto 在终端里用本机的公网地址问一次确认")
     parser.add_argument("--public-port", type=int, default=DEFAULT_PUBLIC_PORT, help=f"公网 HTTPS 端口（默认 {DEFAULT_PUBLIC_PORT}）")
@@ -798,7 +593,7 @@ def main(argv=None) -> int:
     print(("已生成新的开放接口密钥文件：" if result["created_key"] else "密钥文件已存在，没有覆盖：") + result["key_file"])
     print("已写网页配置：" + result["config"])
     print("网页地址 page_url：" + result["page_url"] + "（飞书看板、手上的事、早晚汇总卡片上的「打开网页」按钮打开它；从别的设备访问时用 --page-url 改成那边能打开的地址）")
-    print("在服务清单里配上这些部署参数，然后重新注册服务（见 docs/configuration.md）：")
+    print("在服务清单里设这些开关，然后重新注册服务（docs/configuration.md「改开关三步」）：")
     for line in result["switches"]:
         print("  " + line)
     if not args.dir:

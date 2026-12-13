@@ -18,11 +18,11 @@ from support import make_context, make_job
 from support.fake_device import FakeDevice
 from support.world import TopicFixture
 
-from covey.app.memory import knowledge_turn
+from covey.app import knowledge_turn
 from covey.app.access import Access
 from covey.app.prompts import workspace_block
-from covey.app.turns.runner_spawn import dump_job, load_job
-from covey.app.turns.turn_delivery import outgoing_markdown
+from covey.app.runner_spawn import dump_job, load_job
+from covey.app.turn_delivery import outgoing_markdown
 from covey.core import devices, process_env, spaces
 from covey.core.checkpoint import audit_recovery
 from covey.core.jobs import (carry_device, context_for_job, context_for_record, job_key, record_bridge_job_state,
@@ -48,11 +48,15 @@ class DeviceCase(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
         (self.root / "devices.json").write_text(json.dumps(DOC))
-        env = {"COVEY_DEVICES_FILE": str(self.root / "devices.json"), "COVEY_DATA_HOME": str(self.root / "data"),
-               "COVEY_DEVICES": "1" if self.on else "0"}
+        env = {"COVEY_DEVICES_FILE": str(self.root / "devices.json"), "COVEY_DATA_HOME": str(self.root / "data")}
+        if self.on:
+            env["COVEY_DEVICES"] = "1"
         patch = mock.patch.dict(os.environ, env)
         patch.start()
         self.addCleanup(patch.stop)
+        if not self.on:
+            os.environ.pop("COVEY_DEVICES", None)
+            os.environ.pop("LARK_BRIDGE_DEVICES", None)
         self.ctx = make_context(self.root, options={"harness_id": "claude"})
         self.state = self.ctx.state_dir
 
@@ -100,21 +104,6 @@ class DecodeTest(DeviceCase):
         for source in (ctx, job, {"device": "gpu1", "remote_workdir": "/a/b", "workdir": "/stand"}):
             self.assertEqual(devices.stored_value(source), "gpu1:/a/b")
         self.assertEqual(devices.stored_value(self.ctx), str(self.ctx.workdir))
-
-
-class LegacyDeviceTopicTest(DeviceCase):
-    def test_a_topic_on_a_device_from_before_d2y4t_still_continues_there(self):
-        """用户 D2Y4T retired the entries that start a topic on a device, not what runs one there: a topic bound to a device
-        before keeps its device on its next message, the default workspace back on this machine or not."""
-        configured(self, "gpu1:/home/me/proj")
-        first = topic_context(self.ctx, {"chat_id": "oc_c", "message_id": "om_1"}, lambda _: self.root)
-        self.assertEqual((first.device, first.remote_workdir), ("gpu1", "/home/me/proj"))
-        config = load_config(self.state, self.root)
-        config["default"] = next(name for name, value in config["workspaces"].items() if not value.startswith("gpu1:"))
-        (self.state / "workspace-config.json").write_text(json.dumps(config))
-        again = context_for_topic(self.ctx, {"chat_id": "oc_c", "message_id": "om_1"}, lambda _: self.root)
-        self.assertEqual((again.device, again.remote_workdir, again.workdir), ("gpu1", "/home/me/proj", first.workdir))
-        self.assertEqual(read_topic(again)["workdir"], "gpu1:/home/me/proj")
 
 
 class OffDecodeTest(DeviceCase):
@@ -381,7 +370,7 @@ class PromptTest(DeviceCase):
     def test_a_device_replys_local_image_paths_are_left_as_written(self):
         ctx = devices.with_binding(self.ctx, devices.bind_workdir(self.ctx, "gpu1:/p"))
         text = "![plot](/home/me/proj/plot.png)"
-        with mock.patch("covey.app.turns.turn_delivery.prepare_outgoing_markdown_images", return_value="UPLOADED") as prepare:
+        with mock.patch("covey.app.turn_delivery.prepare_outgoing_markdown_images", return_value="UPLOADED") as prepare:
             self.assertEqual(outgoing_markdown(text, ctx), text)
             prepare.assert_not_called()
             self.assertEqual(outgoing_markdown(text, self.ctx), "UPLOADED")
@@ -424,7 +413,7 @@ class RefusalTest(TopicFixture, DeviceCase):
 
     def test_the_stand_in_is_never_looked_at_here(self):
         with mock.patch.object(devices, "check_dir", return_value=("ok", "")), \
-                mock.patch("covey.app.turns.runs.Path.is_dir", side_effect=AssertionError("hub path looked at")):
+                mock.patch("covey.app.runs.Path.is_dir", side_effect=AssertionError("hub path looked at")):
             self.assertIsNone(self.refusal())
 
     def test_off_a_missing_local_directory_is_refused_as_before_and_an_existing_one_is_not(self):

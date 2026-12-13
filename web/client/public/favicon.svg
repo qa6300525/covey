@@ -1,1 +1,39 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="Covey"><defs><linearGradient id="cv-front" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#a06a45"/><stop offset="1" stop-color="#6f4329"/></linearGradient><linearGradient id="cv-back" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e2bf96"/><stop offset="1" stop-color="#c9996b"/></linearGradient><clipPath id="cv-disc"><circle cx="256" cy="256" r="256"/></clipPath></defs><circle cx="256" cy="256" r="256" fill="#f4ecdf"/><g clip-path="url(#cv-disc)"><g transform="translate(164 52) scale(1.45)"><path d="M76 38C96 36 110 46 114 58C118 66 128 67 138 69C160 75 176 92 182 116L198 132L184 140C172 172 140 190 102 190C60 190 30 166 30 130C30 106 40 90 50 80C46 76 45 72 46 69L30 64L47 57C51 46 62 39 76 38Z" fill="url(#cv-back)"/><path d="M80 39C80 28 76 19 68 13" fill="none" stroke="#d9b088" stroke-width="5" stroke-linecap="round"/><path d="M68 13C59 5 45 9 47 19C49 28 63 27 68 13Z" fill="#d9b088"/></g><g transform="translate(10 96) scale(1.92)"><path d="M76 38C96 36 110 46 114 58C118 66 128 67 138 69C160 75 176 92 182 116L198 132L184 140C172 172 140 190 102 190C60 190 30 166 30 130C30 106 40 90 50 80C46 76 45 72 46 69L30 64L47 57C51 46 62 39 76 38Z" fill="#f4ecdf" stroke="#f4ecdf" stroke-width="7.0" stroke-linejoin="round"/><path d="M80 39C80 28 76 19 68 13" fill="none" stroke="#f4ecdf" stroke-width="11.0" stroke-linecap="round"/><path d="M68 13C59 5 45 9 47 19C49 28 63 27 68 13Z" fill="#f4ecdf" stroke="#f4ecdf" stroke-width="6.0" stroke-linejoin="round"/><path d="M76 38C96 36 110 46 114 58C118 66 128 67 138 69C160 75 176 92 182 116L198 132L184 140C172 172 140 190 102 190C60 190 30 166 30 130C30 106 40 90 50 80C46 76 45 72 46 69L30 64L47 57C51 46 62 39 76 38Z" fill="url(#cv-front)"/><path d="M80 39C80 28 76 19 68 13" fill="none" stroke="#8a5a3b" stroke-width="5" stroke-linecap="round"/><path d="M68 13C59 5 45 9 47 19C49 28 63 27 68 13Z" fill="#8a5a3b"/><path d="M96 112C122 100 154 110 166 134C142 150 112 146 96 112Z" fill="#b07d54"/><circle cx="68" cy="62" r="4.5" fill="#2b1b12"/></g></g></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="Covey">
+  <defs>
+    <clipPath id="sq">
+      <path d="M 154 0 L 358 0 C 422 0 456 0 484 28 C 512 56 512 90 512 154 L 512 358 C 512 422 512 456 484 484 C 456 512 422 512 358 512 L 154 512 C 90 512 56 512 28 484 C 0 456 0 422 0 358 L 0 154 C 0 90 0 56 28 28 C 56 0 90 0 154 0 Z"/>
+    </clipPath>
+    <linearGradient id="bg" x1="0.1" y1="0" x2="0.9" y2="1">
+      <stop offset="0%" stop-color="#6E77FF"/>
+      <stop offset="46%" stop-color="#4B52E6"/>
+      <stop offset="100%" stop-color="#312E9C"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.28" cy="0.16" r="0.68">
+      <stop offset="0%" stop-color="#B4C0FF" stop-opacity="0.54"/>
+      <stop offset="55%" stop-color="#6366F1" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#312E9C" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.48"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="100%" stop-color="#0F0E3D" stop-opacity="0.26"/>
+    </linearGradient>
+    <linearGradient id="mark" x1="0.2" y1="0.1" x2="0.8" y2="0.9">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#E8ECFF"/>
+    </linearGradient>
+    <filter id="sh" x="-20%" y="-20%" width="140%" height="140%">
+      <feDropShadow dx="0" dy="12" stdDeviation="14" flood-color="#1A1666" flood-opacity="0.38"/>
+    </filter>
+  </defs>
+  <g clip-path="url(#sq)">
+    <rect width="512" height="512" fill="url(#bg)"/>
+    <rect width="512" height="512" fill="url(#glow)"/>
+    <g filter="url(#sh)">
+      <path d="M342 170 A 122 122 0 1 0 342 342" fill="none" stroke="url(#mark)" stroke-width="52" stroke-linecap="round"/>
+      <circle cx="250" cy="256" r="37" fill="url(#mark)"/>
+      <circle cx="335" cy="256" r="22" fill="#FFFFFF" fill-opacity="0.8"/>
+    </g>
+    <path d="M 154 0 L 358 0 C 422 0 456 0 484 28 C 512 56 512 90 512 154 L 512 358 C 512 422 512 456 484 484 C 456 512 422 512 358 512 L 154 512 C 90 512 56 512 28 484 C 0 456 0 422 0 358 L 0 154 C 0 90 0 56 28 28 C 56 0 90 0 154 0 Z" fill="none" stroke="url(#rim)" stroke-width="10"/>
+  </g>
+</svg>

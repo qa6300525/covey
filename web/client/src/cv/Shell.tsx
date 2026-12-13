@@ -1,970 +1,1605 @@
-/// <reference types="vite/client" />
-// 样式的层序和设计令牌最先引入（手机端重构第 1 批，docs/ui.md 样式分层与设计令牌）：先定死各层先后，后面的样式表再往层里放
-import './layers.css';
-import './tokens.css';
-// 手机布局原语与暖石两标签外壳样式：均带 @layer 声明，引入先后不影响层序
-import './m/primitives.css';
-import './m/shell.css';
-import React, { Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Outlet, useLocation, useNavigate, useNavigationType, useMatch, type Location, type NavigateOptions, type To } from 'react-router-dom';
-import { Button } from '@/components/ui/button';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
+import { Link, Outlet, useLocation, useNavigate, useMatch } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
+import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, FolderOpen, LayoutDashboard, ListTree, Palette, PanelLeft, Pencil, Plus, Search, Settings, Share2, Sparkles } from 'lucide-react';
+import { toast } from 'sonner';
 import { Skeleton } from '@/components/ui/skeleton';
-import { Toaster } from '@/components/ui/sonner';
-import { useIsDesktop, useIsWide } from '@client/src/hooks/use-breakpoint';
-import { useSnapshotCache } from '@client/src/hooks/use-snapshot-cache';
-import { abortPrefetch, setPollPages, setPollPath, topicOfPath, useSettings, useSnapshot, useSnapshotTier, useWarmup, type SnapshotTier } from '@client/src/hooks/use-workbench';
-import { readCachedPluginsIndex, usePluginsIndex } from '@client/src/hooks/use-plugins';
-import { useBrowser, useBrowserTopicKeysSig } from '@client/src/hooks/use-browser';
-import { cancelPendingGo, clearIntent, setNavigator, settleIntent, useNavIntentStore, type NavIntent, type NavOpts } from '@client/src/lib/navIntent';
-import { KeepAlivePool, type KeepDynamicSpec, type KeepSpec, type KeepStageProps, type VisiblePaneSlot } from '@client/src/lib/keepAlive';
-import Board from './Board';
-import { ActivityPage, BrowserTabPage, ButlerPage, DocTabPage, MobileLobbyPage, NewTopicPage, preloadPages, preloadRoute, ProjectPage, TopicPage, WorkbenchAppPage } from './pages';
-import { loadErrorText } from './format';
-import { OfflineBar } from './OfflineBar';
-import { applyChrome, getUi, useCollapsed } from './store';
-import { bootQuietLeft, endBootQuiet } from '@client/src/lib/bootQuiet';
-import { flushRoomReadKeepalive, putRoomRead } from '@client/src/api/workbench';
-import * as U from './unread';
-
-// 尽早注册跨端已读水位上报传输层，避免手机端冷启停在 /lobby 等非对话页时「全部标已读」拿不到传输实现
-U.registerRoomReadTransport({ send: putRoomRead, sendKeepalive: flushRoomReadKeepalive });
-
-import { hidePhoneTabs, isKeyboardOpen, useKeyboardFit, useNoZoom, usePageMotion } from './pageMotion';
-import { showSavedPanes } from './panes';
+import type { SnapshotProject, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
+import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
+import { newOpId, prefetchRoom, prefetchTurns, useAllPeerSettings, useArchiveTopic, usePeers, useRenameTopic, useSettings, useSnapshot, useWarmup } from '@client/src/hooks/use-workbench';
+import { sendOp } from './sendOp';
+import { mergeLaunchWorkspacesMulti, peerUrlForTopic } from '@client/src/api/peer';
+import { errorText } from '@client/src/lib/workbench-format';
+import { byRecent, hhmm, isRunning, isWaiting, pref, setPref, staleWords, toneOf, toneWord, type ToneKey } from './lib';
+import { Avatar, Dot, useTick } from './ui';
+import { RoleAvatar, TopicBadge } from './RoleAvatar';
+import { MarqueeTitle } from './MarqueeTitle';
+import { FilePreviewDrawer } from './FilePreviewDrawer';
+import SearchDialog from './SearchDialog';
+import { QuotaOrb } from './QuotaOrb';
+// 页面头 Head 在 ./Head（T86 体检 #21a：各页引它不再拖上整个外壳）
+import { SyncDot } from './Head';
+import { ThemeLayer, themeClass } from './ThemeLayer';
+import { setBadgeStyle, setCollapsed, setMenu, setPalette, useUi, type UiState } from './store';
+import { notePath } from './navBack';
+import { BADGE_STYLES, computeThemePopLayout, PALETTES, paletteMeta, type ThemePopLayout } from './palettes';
+import { listTone } from './topicText';
+import { askNumbers, asks, askSum, byProjectStart, haltWords, isEarlierProject, isHalted, isMainLaneProject, isPinnedProject, QUIET_DAYS, stoppedSet, withProjectLaneIntents, withProjectPinIntents, type Asks, type ProjectLaneIntent, type ProjectPinIntent } from './projectData';
+import { ProjectMoveConfirm, TopicDragOn, TopicMoveOn, topicDragProps, useJoinDrop } from './ProjectJoin';
+import { isEndedProject, joinable, movable } from './joinPlan';
+import { canDo } from './v34';
+import { RevisitRowBadge } from './V34Bits';
 import { useStaleReload } from './staleReload';
-import { warmupDelay } from '../data/warmup';
-// 方案 A v2 分层样式表：全部带 @layer 声明，取代 7 代旧样式与 .cv.cv 覆盖
-import './base-shell.css';
+import { canPinTopic, PinButton, ProjectLaneButton, ProjectPinButton, usePinIntents, useProjectLaneIntents, useProjectPinIntents } from './PinBits';
+import { useFlip } from './flip';
+import { isPinned, pinnedTopics, pinsShown, withPinIntents, type PinIntent } from '@client/src/data/topicPins';
+import './covey.css';
 import './tags.css';
-import './desktop-v4.css';
-import './board-v4.css';
-import './chat-v4.css';
-import './m/mobile-v4.css';
-import './secondary-compat.css';
-import './upgrade.css';
-import './quota.css';
-import './split-pane.css';
-import './browser-tab.css';
-import './imChat.css';
-import './room-split.css';
-import { pluginsSupported } from './plugins';
-import { collectWorkbenchApps } from './workbenchApps';
-import { SideArea } from './Sidebar';
-import { TabBar } from './TabBar';
-import { useBadgeInset, useBadgeOn } from './platformBadge';
-import { PaneShortcuts, PaneTabBar } from './PaneTabBar';
-import { fetchWanted, getFetchingTopicKeys, getPreservedUnsyncedTopicKeys } from './ArchiveFetch';
-import { collectPreservedTopicKeys, formatUnsyncedTabTitle, parseTopicHintFromDataset, readTopicHint, rememberTopicHint } from './archiveFetchState';
-import { keyDir } from './scrollFollow';
-import { createPreviewScrollTracker, isEditableElement, isSettingsPath, makeWorkTab, parseWorkRoute, readSavedWorkPath, resolvePhoneBootRoute, tabId, type WorkTab } from './workTabs';
-import { diffNewBackgroundSessions, hasBrowserTabQuery, stripBrowserTabQuery } from './browserModel';
-import {
-  collectFetchingTopicKeys,
-  cornerOfGroup,
-  dragHoverAt,
-  dropOnPaneGroup,
-  dropOnTabBar,
-  focusedLeafOf,
-  focusedPaneOf,
-  focusPaneGroup,
-  getPaneLayout,
-  getPendingHtmlDrag,
-  getWorkTabs,
-  isSplittableRoute,
-  isWorkTabPreview,
-  MIN_SPLIT_VIEWPORT_W,
-  openBackgroundBrowserPreview,
-  openBrowserTabBeside,
-  openTargetBeside,
-  openTargetInGroup,
-  openWorkTabPermanent,
-  paneGeometry,
-  paneSlotKey,
-  paneTargetHash,
-  paneTargetId,
-  paneTargetPath,
-  paneTargetPathname,
-  paneViewOf,
-  parsePaneTarget,
-  parseTargetObj,
-  promoteActivePreview,
-  prunePaneTabs,
-  resolvePaneLocation,
-  setPendingHtmlDrag,
-  setSplitDrag,
-  setSplitViewport,
-  splitRatioVar,
-  syncRouteToPanes,
-  targetToWorkTab,
-  useClosedWorkTabs,
-  usePaneLayout,
-  useSplitViewport,
-  useWorkTabs,
-  visibleGroupsOf,
-  visiblePanesOf,
-  type PaneBoxCss,
-  type PaneLayoutStateV2,
-  type PaneLeaf,
-  type PaneSlot,
-  type PaneTarget,
-} from './splitLayout';
-import { notifyEvictedTabs, SplitDragGhost, SplitDropOverlay, SplitSashes } from './SplitChrome';
-import { GlobalNoteRail } from './GlobalNoteRail';
-// 插件中心、详情页和登录弹窗的样式（原来跟着只读收件箱抽屉一起进来，抽屉下线后在这里引入，载入顺序不变）
-import './plugins.css';
-import { usePhoneActionTarget } from './actions';
-import { whenIdle } from '@client/src/lib/idle';
+import './unify.css';
+import './craft.css';
+import './themes.css';
+import './mobile-native.css';
+// 侧栏底下的设置链接（.sidelink）的样式在 settings.css：以前设置页、换配置面板顺带引进来；按路由拆包后落在看板时它没到，外壳自己引
+import './settings.css';
 
-const LazyProjectAvatarPicker = React.lazy(() => import('./ProjectAvatarPicker').then((m) => ({ default: m.ProjectAvatarPicker })));
-const LazyAvatarLightbox = React.lazy(() => import('./AvatarLightbox').then((m) => ({ default: m.AvatarLightbox })));
-const LazyQuickSwitch = React.lazy(() => import('./QuickSwitch.tsx').then((m) => ({ default: m.QuickSwitch })));
 
-const ProjectAvatarPicker: React.FC = () => (
-  <Suspense fallback={null}>
-    <LazyProjectAvatarPicker />
-  </Suspense>
+/** 侧栏话题行右下角画状态点的状态：要你处理、告诉你一声和在做的；做完、空闲、排队、已停止不画（灰点不带信息） */
+const LOUD: ReadonlySet<ToneKey> = new Set<ToneKey>(['waiting', 'stopped', 'stuck', 'result', 'running']);
+
+/** 话题的头像（T645，和飞书私聊区、大厅一样）：自己颜色上的 T 号；状态是右下角一个点，同专项头像上负责人的状态点 */
+const TopicLogo: React.FC<{ n: number | null; tone: ToneKey }> = ({ n, tone }) => (
+  <span className="a-tlogo">
+    <TopicBadge number={n} />
+    {LOUD.has(tone) ? <Dot tone={tone} /> : null}
+  </span>
 );
 
-const AvatarLightbox: React.FC = () => (
-  <Suspense fallback={null}>
-    <LazyAvatarLightbox />
-  </Suspense>
-);
+/** 和话题头像一样宽的空位：「其余 N 个话题」「还有 N 个」的字和上面的标题对齐 */
+const LogoSpace: React.FC = () => <span className="a-tlogo a-tspace" aria-hidden="true"><span className="a-tbadge" /></span>;
 
-const QuickSwitch: React.FC = () => (
-  <Suspense fallback={null}>
-    <LazyQuickSwitch />
-  </Suspense>
-);
-
-const dynamicSlotOf = (pathname: string): string | null => {
-  const parsed: WorkTab | null = parseWorkRoute(pathname);
-  return parsed && parsed.type !== 'board' && parsed.type !== 'butler' && parsed.type !== 'activity' ? tabId(parsed) : null;
-};
-
-const renderDynamicSlot = (slotKey: string): React.ReactNode => {
-  if (slotKey.startsWith('project:')) return <ProjectPage />;
-  if (slotKey.startsWith('app:')) return <WorkbenchAppPage />;
-  if (slotKey.startsWith('doc:')) return <DocTabPage />;
-  if (slotKey === 'new:new') return <NewTopicPage />;
-  if (slotKey.startsWith('browser:')) return <BrowserTabPage />;
-  return <TopicPage />;
-};
-
-const loadPhoneAction = () => import('./m/PhoneActionSheet').then((m) => ({ default: m.PhoneActionSheet }));
-const LazyPhoneActionSheet = React.lazy(loadPhoneAction);
-
-const PhoneActionSheet: React.FC = () => {
-  const target = usePhoneActionTarget();
-  const [mounted, setMounted] = useState<boolean>(false);
+/** 侧栏里一个话题：一行一条。最近话题能有几百行、快照两秒一刷：没变的话题（快照里同一个对象）不重画 */
+/** pin：行尾悬停（或键盘停到）露出图钉，置顶、取消置顶（v59，PinBits.tsx）；bright：置顶区里的行，静着、做完的也不发灰（长期话题静着是常态） */
+const TopicRow = React.memo(function TopicRow({
+  t, active, stopped, mini, pin, bright, dragMove = true, onArchive, onRename,
+}: {
+  t: SnapshotTopic; active: boolean; stopped?: boolean; mini?: boolean; pin?: boolean; bright?: boolean; dragMove?: boolean;
+  onArchive?: (t: SnapshotTopic, archived: boolean) => void;
+  onRename?: (t: SnapshotTopic, title: string) => void;
+}) {
+  const qc = useQueryClient();
+  const loc = useLocation();
+  const dragOn: boolean = React.useContext(TopicDragOn);
+  const moveOn: boolean = React.useContext(TopicMoveOn);
+  const tn: ToneKey = stopped ? 'stopped' : listTone(t);
+  const name: string = `${t.number ? `T${t.number} ` : ''}${t.title}`;
+  const subs = t.subagents ?? [];
+  const activeSubId: string = subs.find((s) => loc.pathname === `/subagents/${encodeURIComponent(s.thread_id)}`)?.thread_id ?? '';
+  const [subOpen, setSubOpen] = useState<boolean>(!!activeSubId);
+  const [subWas, setSubWas] = useState<string>(activeSubId);
+  const [editing, setEditing] = useState<boolean>(false);
+  const [draft, setDraft] = useState<string>(t.title);
+  const editRef = React.useRef<HTMLInputElement>(null);
+  if (activeSubId !== subWas) {
+    setSubWas(activeSubId);
+    if (activeSubId && !subOpen) setSubOpen(true);
+  }
   useEffect(() => {
-    if (target && !mounted) setMounted(true);
-  }, [target, mounted]);
-  if (!mounted && !target) return null;
+    if (editing) {
+      const inp = editRef.current;
+      if (inp) {
+        inp.focus();
+        inp.select();
+      }
+    }
+  }, [editing]);
+  const beginRename = (): void => {
+    setDraft(t.title);
+    setEditing(true);
+  };
+  const commitRename = (): void => {
+    setEditing(false);
+    const next: string = draft.replace(/\s+/gu, ' ').trim();
+    if (!next || next === t.title) return;
+    onRename?.(t, next);
+  };
+  if (mini) {
+    return (
+      <Link to={`/topics/${encodeURIComponent(t.key)}`} className={`row ${active ? 'on' : ''}`} title={name} aria-label={name}>
+        <TopicLogo n={t.number} tone={tn} />
+      </Link>
+    );
+  }
+  const archived: boolean = !!t.archived;
+  const subLive: number = subs.filter((s) => s.status === 'preparing' || s.status === 'running' || s.status === 'waiting').length;
   return (
-    <Suspense fallback={null}>
-      <LazyPhoneActionSheet />
-    </Suspense>
+    <div className={`a-tpwrap a-tpw${isPinned(t) ? ' pinned' : ''}`}>
+      <div className={`a-tprow${active ? ' on' : ''}`}>
+        {editing ? (
+          <div className={`a-tp a-tp-edit${active ? ' on' : ''}`}>
+            <TopicLogo n={t.number} tone={tn} />
+            <input
+              ref={editRef}
+              className="a-tp-inp"
+              value={draft}
+              maxLength={120}
+              aria-label="重命名会话"
+              onChange={(e: React.ChangeEvent<HTMLInputElement>) => setDraft(e.target.value)}
+              onBlur={commitRename}
+              onKeyDown={(e: React.KeyboardEvent<HTMLInputElement>) => {
+                if (e.nativeEvent.isComposing) return;
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  commitRename();
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  setEditing(false);
+                }
+              }}
+            />
+          </div>
+        ) : (
+          <>
+            <Link
+              to={`/topics/${encodeURIComponent(t.key)}`}
+              className={`a-tp${active ? ' on' : ''}${t.unseen ? ' unseen' : ''}${(!bright && (tn === 'cancelled' || tn === 'idle')) || archived ? ' dim' : ''}`}
+              title={archived && t.gist?.essence ? `${name}\n要点：${t.gist.essence}` : name}
+              aria-label={t.unseen ? `${name}（做完还没看）` : name}
+              onMouseEnter={() => prefetchTurns(qc, t.key)}
+              onTouchStart={() => prefetchTurns(qc, t.key)}
+              {...((dragOn && joinable(t)) || (moveOn && dragMove && movable(t)) ? topicDragProps(t) : {})}
+            >
+              {/* 夜航 v2：一行一条不折行；T645：行首是话题头像（彩色 T 号，状态点在它右下角），标题左对齐成一条线，行尾不再写 T 号 */}
+              <TopicLogo n={t.number} tone={tn} />
+              <MarqueeTitle text={t.title} className="a-tt" />
+              {t.revisit ? <RevisitRowBadge t={t} /> : null}
+              {t.unseen ? <i className="a-blue" aria-label="做完还没看" /> : null}
+            </Link>
+            {subs.length ? (
+              <button
+                type="button"
+                className={`a-tpsub${subOpen ? ' open' : ''}${subLive ? ' live' : ''}`}
+                aria-expanded={subOpen}
+                title={subOpen ? '收起子 Agent' : `展开 ${subs.length} 个子 Agent`}
+                onClick={() => setSubOpen(!subOpen)}
+              >
+                <Bot />
+                <span>{subs.length}</span>
+              </button>
+            ) : null}
+            {onRename ? (
+              <button
+                type="button"
+                className="a-tparch a-tpedit"
+                title="重命名会话"
+                aria-label={`重命名 ${name}`}
+                onClick={beginRename}
+              >
+                <Pencil />
+              </button>
+            ) : null}
+            {onArchive ? (
+              <button
+                type="button"
+                className={`a-tparch${archived ? ' show' : ''}`}
+                title={archived ? '取消归档，恢复到原位置' : '归档会话'}
+                aria-label={archived ? `取消归档 ${name}` : `归档 ${name}`}
+                onClick={() => onArchive(t, !archived)}
+              >
+                {archived ? <ArchiveRestore /> : <Archive />}
+              </button>
+            ) : null}
+            {pin && t.kind === 'topic' && !archived ? <PinButton t={t} className="a-pinb" /> : null}
+          </>
+        )}
+      </div>
+      {subOpen && subs.length ? (
+        <div className="a-sublist">
+          {subs.map((s) => {
+            const onSub: boolean = loc.pathname === `/subagents/${encodeURIComponent(s.thread_id)}`;
+            const isLive: boolean = s.status === 'preparing' || s.status === 'running' || s.status === 'waiting';
+            return (
+              <Link
+                key={s.thread_id}
+                to={`/subagents/${encodeURIComponent(s.thread_id)}`}
+                className={`a-subitem${onSub ? ' on' : ''}${isLive ? ' live' : ''}`}
+                title={`${s.name} · ${s.task || s.thread_id}`}
+              >
+                <i className={`a-subdot st-${s.status}`} />
+                <MarqueeTitle text={s.name} className="a-subnm" />
+                {s.model_name ? <span className="a-submd">{s.model_name}</span> : null}
+              </Link>
+            );
+          })}
+        </div>
+      ) : null}
+    </div>
+  );
+});
+
+/** 侧栏最上面的「置顶」（v59，T1173；主人定的：在要你处理/专项上面，一行一条）：按置顶先后，超过 PIN_SHOWN 个时其余折成“其余 N 个置顶”，
+ *  展开与否记在这台浏览器上。没有置顶的话题时整块不画 */
+const PinnedGroup: React.FC<{
+  pins: SnapshotTopic[];
+  isOn: (t: SnapshotTopic) => boolean;
+  stoppedKeys: ReadonlySet<string>;
+  canPinFor: (t: SnapshotTopic) => boolean;
+  endedProjects: ReadonlySet<string>;
+}> = ({ pins, isOn, stoppedKeys, canPinFor, endedProjects }) => {
+  const [open, setOpen] = useState<boolean>(() => pref('grp.pinned', '0') === '1');
+  const n: number = pinsShown(pins.length, open);
+  const toggle = (): void => {
+    setPref('grp.pinned', open ? '0' : '1');
+    setOpen(!open);
+  };
+  return (
+    <div className="a-pins" aria-label="置顶">
+      <div className="sec ss-h">
+        <span>置顶</span>
+        <b>{pins.length}</b>
+      </div>
+      {pins.slice(0, n).map((t: SnapshotTopic) => (
+        <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} pin={canPinFor(t) || isPinned(t)} bright dragMove={!t.project_key || !endedProjects.has(t.project_key)} />
+      ))}
+      {pins.length > n ? (
+        <button type="button" className="ss-more" aria-expanded={false} onClick={toggle}>
+          <span>其余 {pins.length - n} 个置顶</span>
+          <span className="ss-ids">{pins.slice(n).map((t: SnapshotTopic) => (t.number ? `T${t.number}` : t.title)).join('、')}</span>
+          <ChevronRight aria-hidden="true" />
+        </button>
+      ) : open && pinsShown(pins.length, false) < pins.length ? (
+        <button type="button" className="ss-more" aria-expanded onClick={toggle}>收起</button>
+      ) : null}
+    </div>
   );
 };
 
-/** 手机冷启动首开落页与上次路由恢复：同一次 SPA 会话只触发一次，点面板回看板不再跳转 */
-let phoneBootDone = false;
-
-// 两侧栏拖过的宽度（T741）：模块载入时就放上，首屏按记下的宽度画
-try {
-  showSavedPanes();
-} catch {
-  /* 没有 DOM */
-}
-
-/** 浏览器顶栏、状态栏和页面外沿跟着主题（T1002）：挂上时照当前主题设一次；之后换主题由 store.ts 的 setLight 在两帧后设（不挤在点击那一帧） */
-function useChromeColor(): void {
-  useEffect(() => applyChrome(getUi().light), []);
-}
-
-/** 返回时回到原来的位置：按窗格与历史条目分别记下主栏滚动区滚到哪，后退/前进时只在对应窗格内还原，避免多窗格互相覆写。
- *  对话区（.feed）自己按话题记（Conversation 的 getScroll），这里不管 */
-function useScrollMemory(focusedPaneId: string): void {
-  const loc = useLocation();
-  const how = useNavigationType();
-  const at = useRef<string>(loc.key);
-  const focusRef = useRef<string>(focusedPaneId);
-  focusRef.current = focusedPaneId;
-  const mem = useRef<Map<string, { cls: string; top: number }>>(new Map());
-  useEffect(() => {
-    const metaCache = new WeakMap<HTMLElement, { skip: boolean; pid: string }>();
-    const on = (e: Event): void => {
-      const t: EventTarget | null = e.target;
-      if (!(t instanceof HTMLElement) || !t.className || typeof t.className !== 'string') return;
-      let meta = metaCache.get(t);
-      if (!meta) {
-        const skip: boolean = !t.closest('.cv .main') || Boolean(t.closest('.feed'));
-        const pid: string = skip ? 'main' : (t.closest<HTMLElement>('[data-pane-id]')?.dataset.paneId ?? 'main');
-        meta = { skip, pid };
-        metaCache.set(t, meta);
-      }
-      if (meta.skip) return;
-      mem.current.set(`${meta.pid}:${at.current}`, { cls: t.className, top: t.scrollTop });
-    };
-    document.addEventListener('scroll', on, { capture: true, passive: true });
-    return () => document.removeEventListener('scroll', on, true);
-  }, []);
-  useLayoutEffect(() => {
-    at.current = loc.key;
-    const pid: string = focusRef.current || 'main';
-    const want = how === 'POP' ? (mem.current.get(`${pid}:${loc.key}`) ?? mem.current.get(`main:${loc.key}`)) : undefined;
-    if (!want) return undefined;
-    const escapedCls: string = want.cls.trim().split(/\s+/u).map((c: string) => CSS.escape(c)).join('.');
-    const scopedSel: string = `.cv .main [data-pane-id="${CSS.escape(pid)}"] .${escapedCls}`;
-    const fallbackSel: string = `.cv .main .${escapedCls}`;
-    let tries = 0;
-    let id = 0;
-    // 列表可能下一帧才画全：最多等 30 帧，够高了就放回去
-    const put = (): void => {
-      const scoped: HTMLElement | null = [...document.querySelectorAll<HTMLElement>(scopedSel)].find((x: HTMLElement) => x.getClientRects().length > 0) ?? null;
-      const el: HTMLElement | null = scoped ?? ([...document.querySelectorAll<HTMLElement>(fallbackSel)].find((x: HTMLElement) => x.getClientRects().length > 0) ?? null);
-      if (el && (el.scrollHeight - el.clientHeight >= want.top || tries >= 30)) {
-        el.scrollTop = want.top;
-        return;
-      }
-      tries += 1;
-      if (tries <= 30) id = window.requestAnimationFrame(put);
-    };
-    put();
-    return () => window.cancelAnimationFrame(id);
-  }, [loc.key, how]);
-}
-
-/** 从站内 <a> 链接提取路由 pathname、search 与 hash，兼容根路径和托管子路径前缀 */
-function appPathFromAnchor(a: HTMLAnchorElement): { pathname: string; search: string; hash: string } | null {
-  try {
-    const u = new URL(a.href, window.location.href);
-    if (u.origin !== window.location.origin) return null;
-    const m = /(\/(?:topics\/[^/]+|projects\/[^/]+(?:\/.*)?|apps\/[^/]+\/[^/]+(?:\/.*)?|docs\/(?:note\/(?:topic|project)\/[^/]+|artifact\/[^/]+\/[^/]+\/[^/]+)|browser\/[^/]+|butler|activity|new))$/u.exec(u.pathname);
-    if (m) return { pathname: m[1], search: u.search, hash: u.hash };
-    const raw: string = a.getAttribute('href') ?? '';
-    if (raw === '/' || raw === './' || u.pathname === '/') return { pathname: '/', search: u.search, hash: u.hash };
-    const basePrefix: string = (window.location.pathname.split(/\/(?:topics|projects|apps|docs|browser|butler|activity|settings|search|memory|schedules|usage|new)\b/u)[0] || '').replace(/\/+$/u, '');
-    if (basePrefix && u.pathname.replace(/\/+$/u, '') === basePrefix) return { pathname: '/', search: u.search, hash: u.hash };
-    return { pathname: u.pathname, search: u.search, hash: u.hash };
-  } catch {
-    return null;
-  }
-}
-
-/** 点了导航、新页面还没出来时主栏顶上那条细进度条（lib/navIntent.ts）：按下就挂上，CSS 里延迟 120 毫秒才显出来（快的导航不闪）；
- *  动画只动 transform，主线程忙着画新页面时由合成线程接着动 */
-const NavProgress: React.FC = () => {
-  // 点了以后 150 毫秒还没到才挂（navIntent.ts SLOW_MS）：快的切页不插拔这个节点（T1081 三期）
-  const on: boolean = useNavIntentStore((st: NavIntent) => st.slow && st.to !== null);
-  return on ? <div className="nav-prog" role="progressbar" aria-label="正在打开" /> : null;
+/** 收起的窄条侧栏：先是等你、在做这些（最多 12 个），一条细线，再是其余置顶的话题（置顶区本身最多 10 个，已在上面的不重画） */
+const MiniTopics: React.FC<{
+  hotOnes: SnapshotTopic[];
+  pins: SnapshotTopic[];
+  isOn: (t: SnapshotTopic) => boolean;
+  stoppedKeys: ReadonlySet<string>;
+}> = ({ hotOnes, pins, isOn, stoppedKeys }) => {
+  const hotKeys = new Set<string>(hotOnes.map((t: SnapshotTopic) => t.key));
+  const rest: SnapshotTopic[] = pins.filter((t: SnapshotTopic) => !hotKeys.has(t.key));
+  return (
+    <>
+      {hotOnes.map((t: SnapshotTopic) => <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} mini />)}
+      {rest.length && hotOnes.length ? <i className="a-minisep" aria-hidden="true" /> : null}
+      {rest.map((t: SnapshotTopic) => <TopicRow key={`pin-${t.key}`} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} mini />)}
+    </>
+  );
 };
 
-/** 保活池（lib/keepAlive.tsx）：常来回切的一级页切走只藏起来，切回来瞬切；藏着的页不重画、不轮询、不跑计时。
- *  电脑留看板、大厅两页，手机再加话题列表（底栏常点；专项一览很轻，不占着）。
- *  T1081 三期试过再留最近一个话题页（只一个槽）：手机“再次去回答”就绪反而从约 200 慢到约 300 毫秒（露出藏着的整页要重算 1700 多个节点的样式，
- *  比第 0 帧只画问题卡还慢），还多占约 1000 个 DOM 节点，没留。话题页从路径取 key（topicSlot.ts），以后要再试只需把槽加回这里 */
-const KEEP_DESKTOP: readonly KeepSpec[] = [
-  { path: '/', match: (p: string) => p === '/', render: () => <Board /> },
-  { path: '/butler', match: (p: string) => p === '/butler', render: () => <ButlerPage /> },
-  { path: '/activity', match: (p: string) => p === '/activity', render: () => <ActivityPage /> },
-];
-/** 临时最大化时那一格铺满舞台 */
-const FULL_BOX: PaneBoxCss = { left: '0%', top: '0%', width: '100%', height: '100%' };
+/** 快照叠上还作数的置顶/主副线点击（PinBits.tsx）：抽屉关着或刚点完时，自己刚点的也马上画出来 */
+function withPins(
+  snap: SnapshotResponse | undefined,
+  intents: ReadonlyMap<string, PinIntent>,
+  projectIntents: ReadonlyMap<string, ProjectPinIntent>,
+  projectLaneIntents: ReadonlyMap<string, ProjectLaneIntent>,
+): SnapshotResponse | undefined {
+  if (!snap || (!intents.size && !projectIntents.size && !projectLaneIntents.size)) return snap;
+  const nowMs: number = Date.now();
+  const topics = withPinIntents(snap.topics, intents, nowMs);
+  const pinnedProjects = withProjectPinIntents(snap.projects, projectIntents, nowMs);
+  const projects = withProjectLaneIntents(pinnedProjects, projectLaneIntents, nowMs);
+  if (topics === snap.topics && projects === snap.projects) return snap;
+  return { ...snap, topics: topics as SnapshotTopic[], projects: projects as SnapshotProject[] };
+}
 
-const KEEP_PHONE: readonly KeepSpec[] = [
-  { path: '/lobby', match: (p: string) => p === '/lobby', render: () => <MobileLobbyPage /> },
-  { path: '/', match: (p: string) => p === '/', render: () => <Board /> },
-];
+interface SideProject {
+  p: SnapshotProject;
+  topics: SnapshotTopic[];
+  waiting: number;
+  stopped: number;
+  running: number;
+  earlier: boolean;
+}
 
-/** 零 DOM 网页签后台同步器：独立承载 /api/browser 轮询、按当前可见页绑定的后台新会话预览签与 ?tab=browser 直达，避免缩略帧每 2 秒触发整个 Shell 重画 */
-const BrowserShellSync: React.FC<{
-  desktop: boolean;
-  viewportWidth: number;
-  snapRef: { readonly current: { readonly projects?: readonly { readonly key: string; readonly lead_topic_key?: string | null }[] } | undefined };
-}> = React.memo(function BrowserShellSync({
-  desktop,
-  viewportWidth,
-  snapRef,
-}) {
+/** 组里先列要紧的（等你、停住、在做），再补最近的，凑到 SHOW_IN_GROUP 个；其余收成“其余 N 个话题” */
+const SHOW_IN_GROUP = 3;
+/** 工作区分组里默认先展开的活跃会话条数（超过 QUIET_DAYS 天未动且无未看结果的闲置会话默认收起） */
+const WS_SHOW = 6;
+
+interface SideWorkspace {
+  name: string;
+  topics: SnapshotTopic[];
+  waiting: number;
+  stopped: number;
+  running: number;
+  last: number;
+}
+
+const WorkspaceGroup: React.FC<{
+  x: SideWorkspace;
+  now: number;
+  defaultOpen: boolean;
+  stoppedKeys: ReadonlySet<string>;
+  launchOn: boolean;
+  canPinFor: (t: SnapshotTopic) => boolean;
+  onArchive: (t: SnapshotTopic, archived: boolean) => void;
+  onRename: (t: SnapshotTopic, title: string) => void;
+}> = ({ x, now, defaultOpen, stoppedKeys, launchOn, canPinFor, onArchive, onRename }) => {
   const loc = useLocation();
-  const navigate = useNavigate();
-  const browserQuery = useBrowser();
-  const browserSessions = browserQuery.data?.data?.sessions;
-  const knownBrowserKeysRef = useRef<Set<string> | null>(null);
+  const activeTopic: SnapshotTopic | undefined = x.topics.find((t: SnapshotTopic) => loc.pathname === `/topics/${encodeURIComponent(t.key)}`);
+  const attention: boolean = x.waiting > 0 || x.stopped > 0 || x.running > 0;
+  const saved: string = pref(`ws.${x.name}`, '');
+  const [open, setOpen] = useState<boolean>(saved ? saved === '1' : (attention || defaultOpen));
+  const [all, setAll] = useState<boolean>(false);
+  const here: string = activeTopic ? activeTopic.key : '';
+  const [was, setWas] = useState<string>('');
+  if (here !== was) {
+    setWas(here);
+    if (here && !open) setOpen(true);
+  }
+  const hot = (t: SnapshotTopic): boolean => isWaiting(t) || isRunning(t) || stoppedKeys.has(t.key);
+  const idle = (t: SnapshotTopic): boolean => !hot(t) && !t.unseen && now - t.updated_at > QUIET_DAYS * 86400;
+  const activeList: SnapshotTopic[] = x.topics.filter((t: SnapshotTopic) => !idle(t));
+  const idleList: SnapshotTopic[] = x.topics.filter(idle);
+  const ordered: SnapshotTopic[] = [...x.topics.filter(hot), ...activeList.filter((t: SnapshotTopic) => !hot(t)), ...idleList];
+  const n: number = activeList.length
+    ? Math.min(activeList.length, Math.max(WS_SHOW, x.topics.filter(hot).length))
+    : Math.min(ordered.length, 3);
+  let list: SnapshotTopic[] = all ? ordered : ordered.slice(0, n);
+  if (activeTopic && !list.includes(activeTopic)) list = [...list, activeTopic];
+  const hiddenCount: number = Math.max(0, ordered.length - list.length);
+  const allHiddenIdle: boolean = hiddenCount > 0 && ordered.filter((t: SnapshotTopic) => !list.includes(t)).every(idle);
+  const cnt: React.ReactNode = x.waiting || x.stopped
+    ? <em className="a-cnt wait" title={`${x.waiting} 等你 · ${x.stopped} 停住了`}>{x.waiting + x.stopped}</em>
+    : x.running ? <em className="a-cnt run" title={`${x.running} 在做`}>{x.running}</em>
+    : <em className="a-cnt">{x.topics.length}</em>;
+  const toggle = (): void => {
+    setPref(`ws.${x.name}`, open ? '0' : '1');
+    setOpen(!open);
+  };
+  return (
+    <div className={`a-grp a-wsgrp${open ? ' open' : ''}`}>
+      <div className="a-grph">
+        <button type="button" className="a-chev" aria-label={open ? `收起 ${x.name}` : `展开 ${x.name}`} aria-expanded={open} onClick={toggle}>
+          <ChevronRight />
+        </button>
+        <button type="button" className="a-gname a-wsname" onClick={toggle} title={x.name}>
+          <FolderOpen className="a-wsic" aria-hidden="true" />
+          <MarqueeTitle text={x.name} className="a-gtitle" />
+        </button>
+        {launchOn && x.name !== '未分组' ? (
+          <Link
+            to={`/new?workspace=${encodeURIComponent(x.name)}`}
+            className="a-wsadd"
+            title={`在 ${x.name} 新建会话`}
+            aria-label={`在 ${x.name} 新建会话`}
+          >
+            <Plus />
+          </Link>
+        ) : null}
+        {cnt}
+      </div>
+      {open ? (
+        <div className="a-grpb a-wsb">
+          {list.map((t: SnapshotTopic) => (
+            <TopicRow key={t.key} t={t} active={t === activeTopic} stopped={stoppedKeys.has(t.key)} pin={canPinFor(t) || isPinned(t)} onArchive={onArchive} onRename={onRename} />
+          ))}
+          {hiddenCount > 0 || all ? (
+            <button type="button" className="a-more" onClick={() => setAll(!all)}>
+              <LogoSpace />
+              {all ? '收起' : allHiddenIdle ? `闲置会话 · ${hiddenCount}` : `其余 ${hiddenCount} 个会话`}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+};
 
-  useEffect(() => {
-    if (!browserSessions) return;
-    if (knownBrowserKeysRef.current === null) {
-      knownBrowserKeysRef.current = new Set(browserSessions.map((s) => s.topic_key).filter(Boolean));
-      return;
-    }
-    const fresh = diffNewBackgroundSessions(knownBrowserKeysRef.current, browserSessions);
-    for (const s of browserSessions) {
-      if (s.topic_key) knownBrowserKeysRef.current.add(s.topic_key);
-    }
-    if (!desktop || !fresh.length) return;
-    const projects = snapRef.current?.projects;
-    for (const s of fresh) {
-      openBackgroundBrowserPreview(
-        makeWorkTab('browser', s.topic_key, {
-          preview: true,
-          title: s.title || undefined,
-          browser: {
-            url: s.url,
-            controlMode: s.control === 'agent' ? 'cua' : 'human',
-            boundTopicKey: s.topic_key,
-            control: s.control,
-          },
-        }),
-        { viewportWidth, pathname: loc.pathname, projects },
-      );
-    }
-  }, [desktop, browserSessions, viewportWidth, loc.pathname, snapRef]);
+const ProjectGroup: React.FC<{
+  x: SideProject;
+  snap: SnapshotResponse;
+  stoppedKeys: ReadonlySet<string>;
+  canPinFor: (t: SnapshotTopic) => boolean;
+  canPinProject: boolean;
+  canSwitchLane: boolean;
+  onArchive: (t: SnapshotTopic, archived: boolean) => void;
+  onRename: (t: SnapshotTopic, title: string) => void;
+}> = ({ x, snap, stoppedKeys, canPinFor, canPinProject, canSwitchLane, onArchive, onRename }) => {
+  const loc = useLocation();
+  const { p } = x;
+  const base: string = `/projects/${encodeURIComponent(p.key)}`;
+  const activeTopic: SnapshotTopic | undefined = x.topics.find((t: SnapshotTopic) => loc.pathname === `/topics/${encodeURIComponent(t.key)}`);
+  const onProject: boolean = loc.pathname === base || loc.pathname.startsWith(`${base}/`);
+  // 有等你、停住或在做的话题（或专项自己被护栏停住）时默认展开；手动收起过的照手动的
+  const attention: boolean = x.waiting > 0 || x.stopped > 0 || x.running > 0 || isHalted(p);
+  const saved: string = pref(`grp.${p.key}`, '');
+  const [open, setOpen] = useState<boolean>(saved ? saved === '1' : attention);
+  const [all, setAll] = useState<boolean>(false);
+  // 走进这个专项（点了专项名，或打开了它的一个话题）就展开，看得到它的话题；不记成偏好，箭头照样能收起
+  const here: string = onProject ? base : activeTopic ? activeTopic.key : '';
+  const [was, setWas] = useState<string>('');
+  if (here !== was) {
+    setWas(here);
+    if (here && !open) setOpen(true);
+  }
+  const show: boolean = open;
+  const nowSec: number = Math.floor(Date.now() / 1000);
+  const checklistSet = new Set<string>(p.checklist_topic_keys ?? []);
+  const isCold = (t: SnapshotTopic): boolean => {
+    if (isWaiting(t) || isRunning(t) || t.unseen || checklistSet.has(t.key)) return false;
+    const anchor = Math.max(t.updated_at || 0, t.joined_at ?? 0);
+    return anchor > 0 && (nowSec - anchor) >= 48 * 3600;
+  };
+  const hot = (t: SnapshotTopic): boolean => isWaiting(t) || isRunning(t) || (stoppedKeys.has(t.key) && !isCold(t)) || checklistSet.has(t.key);
+  const activePool: SnapshotTopic[] = x.topics.filter((t: SnapshotTopic) => !isCold(t));
+  const coldPool: SnapshotTopic[] = x.topics.filter(isCold);
+  const ordered: SnapshotTopic[] = [
+    ...activePool.filter(hot),
+    ...activePool.filter((t: SnapshotTopic) => !hot(t)),
+    ...coldPool,
+  ];
+  const n: number = Math.min(activePool.length, Math.max(SHOW_IN_GROUP, activePool.filter(hot).length));
+  let list: SnapshotTopic[] = all ? ordered : ordered.slice(0, n);
+  if (activeTopic && !list.includes(activeTopic)) list = [...list, activeTopic];
+  const lead: SnapshotTopic | undefined = snap.topics.find((t: SnapshotTopic) => t.key === p.lead_topic_key);
+  // 护栏停住的专项自己也算一件停住了（和看板、飞书一个数），名字后面的数是红的
+  const halted: boolean = isHalted(p);
+  const cnt: React.ReactNode = x.waiting || x.stopped || halted
+    ? <em className={`a-cnt wait${halted ? ' halt' : ''}`} title={`${x.waiting} 等你 · ${x.stopped + (halted ? 1 : 0)} 停住了${halted ? `（专项${haltWords(p)}）` : ''}`}>{x.waiting + x.stopped + (halted ? 1 : 0)}</em>
+    : x.running ? <em className="a-cnt run" title={`${x.running} 在做`}>{x.running}</em> : <em className="a-cnt">{x.topics.length}</em>;
+  const toggle = (): void => {
+    setPref(`grp.${p.key}`, show ? '0' : '1');
+    setOpen(!show);
+  };
+  // 头像和专项名共用一个入口；状态点仍表示负责人在做或等你。
+  const leadBusy: boolean = !!lead && (isRunning(lead) || isWaiting(lead));
+  // 从侧栏拖来的话题放在这一组上就收进这个专项（v38 project_join）；收进了就展开，看得到它（不记成偏好）
+  const drop = useJoinDrop(p, snap.projects, () => setOpen(true));
+  const pinned: boolean = isPinnedProject(p);
+  return (
+    <div className={`a-grp${show ? ' open' : ''}${drop.cls}`} {...drop.props}>
+      <div className={`a-grph${onProject ? ' on' : ''}${pinned ? ' pinned' : ''}`}>
+        <button type="button" className="a-chev" aria-label={show ? `收起 ${p.title}` : `展开 ${p.title}`} aria-expanded={show} onClick={toggle}>
+          <ChevronRight />
+        </button>
+        <Link to={base} className={`a-gname${onProject ? ' on' : ''}`} title={p.goal ? `${p.title}\n${p.goal}` : p.title}>
+          <span className="a-project-avatar" title={leadBusy && lead ? `负责人 · ${toneWord(toneOf(lead))}` : '负责人'}>
+            <RoleAvatar name={p.avatar} />
+            {leadBusy && lead ? <i className={`tone-${toneOf(lead)}`} /> : null}
+          </span>
+          <MarqueeTitle text={p.title} className="a-gtitle" />
+        </Link>
+        {canSwitchLane ? <ProjectLaneButton p={p} className="a-laneb" compact /> : null}
+        {canPinProject || pinned ? <ProjectPinButton p={p} className="a-pinb" /> : null}
+        {cnt}
+      </div>
+      {drop.hint}
+      {show ? (
+        <div className="a-grpb">
+          {list.map((t: SnapshotTopic) => (
+            <TopicRow key={t.key} t={t} active={t === activeTopic} stopped={stoppedKeys.has(t.key)} pin={canPinFor(t) || isPinned(t)} dragMove={!isEndedProject(p)} onArchive={onArchive} onRename={onRename} />
+          ))}
+          {ordered.length > list.length || all ? (
+            <button type="button" className="a-more" onClick={() => setAll(!all)}>
+              <LogoSpace />
+              {all ? '收起' : coldPool.length > 0 && list.length === activePool.length ? `已收起 ${coldPool.length} 个闲置话题` : `其余 ${ordered.length - list.length} 个话题`}
+            </button>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+};
 
+/** 最近话题先画 LOOSE_PAGE 个，滚到离底部不到 LOOSE_AHEAD 像素时再画 LOOSE_PAGE 个（数据都在快照里，只是少画些行） */
+const LOOSE_PAGE = 50;
+const LOOSE_AHEAD = 320;
+
+/** 最近话题的底部：滚到附近自动接着往下画；也是个按钮（键盘、或浏览器没有 IntersectionObserver 时点它） */
+const LoadMore: React.FC<{ root: React.RefObject<HTMLDivElement>; at: number; left: number; onMore: () => void }> = ({ root, at, left, onMore }) => {
+  const ref = React.useRef<HTMLButtonElement>(null);
+  const more = React.useRef<() => void>(onMore);
+  more.current = onMore;
   useEffect(() => {
-    if (!hasBrowserTabQuery(loc.search)) return;
-    const topicMatch: RegExpMatchArray | null = /^\/topics\/([^/]+)$/u.exec(loc.pathname);
-    if (!topicMatch) return;
-    let topicKey = '';
-    try {
-      topicKey = decodeURIComponent(topicMatch[1]);
-    } catch {
-      return;
-    }
-    if (!topicKey) return;
-    const cleanedSearch: string = stripBrowserTabQuery(loc.search);
-    if (!desktop) {
-      void navigate(`/browser/${encodeURIComponent(topicKey)}`, { replace: true });
-      return;
-    }
-    openTargetInGroup({ kind: 'topic', key: topicKey, ...(cleanedSearch ? { search: cleanedSearch } : {}), ...(loc.hash ? { hash: loc.hash } : {}) });
-    const matchedSession = browserSessions?.find((s) => s.topic_key === topicKey);
-    const next: PaneLayoutStateV2 = openBrowserTabBeside(
-      makeWorkTab('browser', topicKey, {
-        title: matchedSession?.title || undefined,
-        browser: {
-          url: matchedSession?.url ?? '',
-          controlMode: matchedSession?.control === 'agent' ? 'cua' : 'human',
-          boundTopicKey: topicKey,
-          ...(matchedSession ? { control: matchedSession.control } : {}),
-        },
-      }),
-      viewportWidth,
+    const el: HTMLButtonElement | null = ref.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return undefined;
+    // 每画完一页换一个观察者：刚开始观察时会先回调一次，画完它还在视野里（屏幕高、行少）就接着画，直到填满
+    const io = new IntersectionObserver(
+      (es: IntersectionObserverEntry[]) => {
+        if (es.some((e: IntersectionObserverEntry) => e.isIntersecting)) more.current();
+      },
+      { root: root.current, rootMargin: `0px 0px ${LOOSE_AHEAD}px 0px` },
     );
-    const focusedUrl: string = paneTargetPath(focusedPaneOf(next).target);
-    void navigate(focusedUrl, { replace: true });
-  }, [desktop, loc.pathname, loc.search, loc.hash, browserSessions, viewportWidth, navigate]);
+    io.observe(el);
+    return () => io.disconnect();
+  }, [root, at]);
+  return (
+    <button ref={ref} type="button" className="a-more a-loadmore" onClick={onMore}>
+      <LogoSpace />
+      还有 {left} 个
+    </button>
+  );
+};
 
-  return null;
+const SideSearch: React.FC<{ mini: boolean; onOpen: () => void }> = ({ mini, onOpen }) => (
+  <button type="button" className="search" aria-label="搜索" aria-haspopup="dialog" onClick={onOpen} style={mini ? { justifyContent: 'center', padding: 0 } : { textAlign: 'left' }}>
+    <Search />
+    {!mini ? <><span>搜索话题、对话或 T 号</span><span className="kbd">⌘K</span></> : null}
+  </button>
+);
+
+const SIDE_MIN = 196;
+const SIDE_MAX = 480;
+const SIDE_DEF = 240;
+const clampSide = (w: number): number => Math.max(SIDE_MIN, Math.min(SIDE_MAX, Math.round(w)));
+/** 侧栏宽度：主人拖过就是拖到的宽度，没拖过是 SIDE_DEF。真侧栏和冷启动骨架都用它（T86 体检 S-5：骨架以前没写宽度，
+ * 落到样式表里的 248px，真侧栏一出来是 240px，首屏跳 8px） */
+const savedSideW = (): number => {
+  const raw: number = Number(pref('side_width', String(SIDE_DEF)));
+  return Number.isFinite(raw) && raw >= SIDE_MIN ? clampSide(raw) : SIDE_DEF;
+};
+
+/** 侧栏本体。快照从外面给：手机抽屉关着时外面一直给同一份，这里整块不重画 */
+const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open = true, onSearch }: { data: SnapshotResponse; mini: boolean; drawer?: boolean; open?: boolean; onSearch: () => void }) {
+  const ui = useUi();
+  const loc = useLocation();
+  const now: number = useTick(60000);
+  const [shown, setShown] = useState<number>(LOOSE_PAGE);
+  const scroller = React.useRef<HTMLDivElement>(null);
+  const flipRef = useFlip<HTMLDivElement>('.a-tpwrap, .a-grp, .sec, .ss-more', !mini);
+  const setScrollRef = useCallback((el: HTMLDivElement | null) => {
+    (scroller as React.MutableRefObject<HTMLDivElement | null>).current = el;
+    flipRef(el);
+  }, [flipRef]);
+  const [sideW, setSideW] = useState<number>(savedSideW);
+  const [resizing, setResizing] = useState<boolean>(false);
+  const startResize = (e: React.PointerEvent<HTMLDivElement>): void => {
+    if (mini || drawer) return;
+    e.preventDefault();
+    const startX: number = e.clientX;
+    const startW: number = sideW;
+    let latestW: number = startW;
+    setResizing(true);
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    const onMove = (ev: PointerEvent): void => {
+      latestW = clampSide(startW + (ev.clientX - startX));
+      setSideW(latestW);
+    };
+    const onUp = (): void => {
+      setResizing(false);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      setPref('side_width', String(latestW));
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  };
+  const resetSideWidth = (): void => {
+    setSideW(SIDE_DEF);
+    setPref('side_width', String(SIDE_DEF));
+  };
+  const qc = useQueryClient();
+  const settingsQuery = useSettings();
+  const allPeerSettingsQuery = useAllPeerSettings();
+  const peers = usePeers();
+  const localOps: readonly string[] | undefined = settingsQuery.data?.data?.ops;
+  const peerSettingsMap = allPeerSettingsQuery.data;
+  const canPinFor = useCallback(
+    (t: SnapshotTopic): boolean => {
+      const peerUrl = peerUrlForTopic(t.key) ?? (t.node ? `node:${t.node}` : undefined);
+      const ops = peerUrl ? peerSettingsMap?.[peerUrl]?.data?.ops : undefined;
+      return canPinTopic(t, localOps, ops);
+    },
+    [localOps, peerSettingsMap],
+  );
+  const canPinProject: boolean = canDo(localOps, 'project_pin');
+  const canSwitchProjectLane: boolean = canDo(localOps, 'project_lane');
+  const canAutoArchive: boolean = canDo(localOps, 'topic_archive');
+  const [scanningArch, setScanningArch] = useState<boolean>(false);
+  // 桌面上展开的侧栏里，普通话题能拖进专项（v38 project_join），专项下话题能跨专项拖动（project_move）；手机抽屉不开，不和滑动、侧栏手势抢
+  const dragOn: boolean = !mini && !drawer && canDo(settingsQuery.data?.data?.ops, 'project_join');
+  const moveOn: boolean = !mini && !drawer && canDo(settingsQuery.data?.data?.ops, 'project_move');
+  const endedProjects: ReadonlySet<string> = useMemo(
+    () => new Set<string>(data.projects.filter(isEndedProject).map((p: SnapshotProject) => p.key)),
+    [data.projects],
+  );
+  const launchData = settingsQuery.data?.data?.launch;
+  const peerLaunchEntries = useMemo(
+    () => peers.map((peer) => ({ peer, launch: peerSettingsMap?.[peer.url]?.data?.launch })),
+    [peers, peerSettingsMap],
+  );
+  const launchOn: boolean = !!launchData || peerLaunchEntries.some((e) => !!e.launch);
+  const [unOpen, setUnOpen] = useState<boolean>(false);
+  const [oldOpen, setOldOpen] = useState<boolean>(() => pref('grp.old', '0') === '1');
+  const [oldWas, setOldWas] = useState<string>('');
+  const [topicMode, setTopicMode] = useState<'ws' | 'time'>(() => (pref('side.topicMode', 'ws') === 'time' ? 'time' : 'ws'));
+  const [emptyWsOpen, setEmptyWsOpen] = useState<boolean>(() => pref('ws.__empty__', '0') === '1');
+  const [archOpen, setArchOpen] = useState<boolean>(() => pref('ws.__archived__', '0') === '1');
+  const [archWas, setArchWas] = useState<string>('');
+  const [idleOpen, setIdleOpen] = useState<boolean>(() => pref('ws.__idle__', '0') === '1');
+  const [idleWas, setIdleWas] = useState<string>('');
+  // 这两个回调要一直是同一个函数：话题行按入参判断要不要重画（TopicRow 的 React.memo），每次都给新函数就等于每行每次都重画
+  const { mutate: renameTopic } = useRenameTopic();
+  const { mutate: archiveTopic } = useArchiveTopic();
+  const handleRename = useCallback((t: SnapshotTopic, title: string): void => {
+    renameTopic(
+      { key: t.key, title },
+      {
+        onSuccess: () => toast.message(`已重命名为「${title}」`),
+        onError: (err: Error) => toast.error(errorText(err)),
+      },
+    );
+  }, [renameTopic]);
+  const handleArchive = useCallback((t: SnapshotTopic, archived: boolean): void => {
+    const label: string = `${t.number ? `T${t.number} ` : ''}${t.title}`;
+    archiveTopic(
+      { key: t.key, archived },
+      {
+        onSuccess: () => {
+          toast.message(archived ? `已归档「${label}」` : `已恢复「${label}」（后续不再自动归档）`, {
+            action: {
+              label: '撤销',
+              onClick: () => archiveTopic({ key: t.key, archived: !archived }),
+            },
+          });
+        },
+        onError: (err: Error) => toast.error(errorText(err)),
+      },
+    );
+  }, [archiveTopic]);
+  const toggleTopicMode = (): void => {
+    const next: 'ws' | 'time' = topicMode === 'ws' ? 'time' : 'ws';
+    setPref('side.topicMode', next);
+    setTopicMode(next);
+  };
+  const toggleEmptyWs = (): void => {
+    setPref('ws.__empty__', emptyWsOpen ? '0' : '1');
+    setEmptyWsOpen(!emptyWsOpen);
+  };
+  const toggleArch = (): void => {
+    setPref('ws.__archived__', archOpen ? '0' : '1');
+    setArchOpen(!archOpen);
+  };
+  const runArchiveScan = (): void => {
+    if (scanningArch) return;
+    setScanningArch(true);
+    void sendOp({ op_id: newOpId(), kind: 'topic_archive', payload: { scan: true } }, qc).then((r) => {
+      setScanningArch(false);
+      if (r.phase === 'done') {
+        const m = /批次\s+(a[0-9a-f]{8})/u.exec(r.message || '');
+        const batchId: string = m?.[1] ?? '';
+        toast.message(r.message || '闲置话题整理好了', batchId ? {
+          action: {
+            label: '撤销',
+            onClick: () => {
+              void sendOp({ op_id: newOpId(), kind: 'topic_archive', payload: { undo_batch: batchId } }, qc).then((u) => {
+                if (u.phase === 'done') toast.message(u.message || '已撤销本次归档');
+                else toast.error(u.message || '撤销没办成');
+              });
+            },
+          },
+        } : undefined);
+      } else if (r.phase === 'timeout') {
+        toast.message('整理请求还在处理中，稍后自动刷新');
+      } else {
+        toast.error(r.message || '闲置话题整理没办成');
+      }
+    });
+  };
+  const toggleIdle = (): void => {
+    setPref('ws.__idle__', idleOpen ? '0' : '1');
+    setIdleOpen(!idleOpen);
+  };
+  const touchRef = React.useRef<{ x: number; y: number; t0: number; active: boolean; locked: boolean }>({ x: 0, y: 0, t0: 0, active: false, locked: false });
+  useEffect(() => {
+    if (!drawer || !open) return;
+    // 手机端点击底栏「话题」或菜单打开抽屉时，应从抽屉顶部展示（不跳到中段的 #side-topics）；
+    // 仅在显式聚焦专项区域时定位到 #side-projects，其余打开抽屉统一回到顶部。
+    if (ui.focus === 'projects') {
+      document.getElementById('side-projects')?.scrollIntoView({ block: 'start' });
+      return;
+    }
+    if (scroller.current) scroller.current.scrollTop = 0;
+  }, [drawer, open, ui.focus]);
+  const topics: SnapshotTopic[] = data.topics.filter((t: SnapshotTopic) => t.kind === 'topic');
+  const pins: SnapshotTopic[] = pinnedTopics(topics.filter((t: SnapshotTopic) => !t.archived));
+  // 话题头像一样宽（按最长的号码，至少 T 加三位）：一列标题对成一条线，T7 和 T645 不会让标题错开
+  const logoChars: number = topics.reduce((most: number, t: SnapshotTopic) => Math.max(most, t.number ? String(t.number).length + 1 : 0), 4);
+  const qKeys = new Set<string>(data.questions.map((q) => q.topic_key));
+  // 要你处理：和看板、手机标签栏同一个数（projectData.ts asks）：管家、负责人的题，可能卡住，护栏停住的专项都算
+  const a: Asks = asks(data, now);
+  const act: number = askSum(askNumbers(a, data.asks));
+  const stoppedKeys: Set<string> = stoppedSet(a);
+  // “N 在做”同看板结论带：可能卡住的算在要你处理里，不再数一遍
+  const running: number = topics.filter((t: SnapshotTopic) => toneOf(t) === 'running').length;
+  const ids = new Set<string>(data.projects.map((p: SnapshotProject) => p.key));
+  const groups: SideProject[] = data.projects.map((p: SnapshotProject): SideProject => {
+    const members: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key);
+    const own: SnapshotTopic[] = members.filter((t: SnapshotTopic) => !t.archived).sort(byRecent);
+    return {
+      p,
+      topics: own,
+      waiting: own.filter((t: SnapshotTopic) => isWaiting(t) || qKeys.has(t.key)).length,
+      stopped: own.filter((t: SnapshotTopic) => stoppedKeys.has(t.key)).length,
+      running: own.filter(isRunning).length,
+      earlier: isEarlierProject(p, members, qKeys, now),
+    };
+  });
+  // 专项按开的时间固定排，话题有进展不挪位置（byProjectStart）；专项里的话题照旧按动静排（ProjectGroup）
+  const byStart = (a: SideProject, b: SideProject): number => byProjectStart(a.p, b.p);
+  const live: SideProject[] = groups.filter((x: SideProject) => !x.earlier).sort(byStart);
+  const old: SideProject[] = groups.filter((x: SideProject) => x.earlier).sort(byStart);
+  const hot = (t: SnapshotTopic): boolean => isWaiting(t) || isRunning(t) || qKeys.has(t.key) || stoppedKeys.has(t.key);
+  const loose: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => !t.project_key || !ids.has(t.project_key)).sort(byRecent);
+  const archivedTopics: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => !!t.archived).sort(byRecent);
+  const activeLoose: SnapshotTopic[] = loose.filter((t: SnapshotTopic) => !t.archived);
+  const looseHot: SnapshotTopic[] = activeLoose.filter(hot);
+  const numbered: SnapshotTopic[] = [...looseHot, ...activeLoose.filter((t: SnapshotTopic) => !hot(t) && !!t.number)];
+  const unnumbered: SnapshotTopic[] = activeLoose.filter((t: SnapshotTopic) => !hot(t) && !t.number);
+  const isIdleTopic = (t: SnapshotTopic): boolean => !hot(t) && !t.unseen && now - t.updated_at > QUIET_DAYS * 86400;
+  const freshNumbered: SnapshotTopic[] = numbered.filter((t: SnapshotTopic) => !isIdleTopic(t));
+  const recentNumbered: SnapshotTopic[] = freshNumbered.length ? freshNumbered : numbered.slice(0, 5);
+  const idleNumbered: SnapshotTopic[] = numbered.filter((t: SnapshotTopic) => !recentNumbered.includes(t));
+  const shownN: number = Math.max(shown, looseHot.length);
+  const isOn = (t: SnapshotTopic): boolean => loc.pathname === `/topics/${encodeURIComponent(t.key)}`;
+  const idleHere: string = idleNumbered.find(isOn)?.key ?? '';
+  if (idleHere !== idleWas) {
+    setIdleWas(idleHere);
+    if (idleHere && !idleOpen) setIdleOpen(true);
+  }
+  const archHere: string = archivedTopics.find(isOn)?.key ?? '';
+  if (archHere !== archWas) {
+    setArchWas(archHere);
+    if (archHere && !archOpen) setArchOpen(true);
+  }
+  // 走进一个更早的专项（它的页或它的话题）时把“更早的专项”打开，侧栏里看得到自己在哪；不记成偏好
+  const inProject = (x: SideProject): boolean => {
+    const base: string = `/projects/${encodeURIComponent(x.p.key)}`;
+    return loc.pathname === base || loc.pathname.startsWith(`${base}/`) || x.topics.some(isOn);
+  };
+  const oldHere: string = old.find(inProject)?.p.key ?? '';
+  if (oldHere !== oldWas) {
+    setOldWas(oldHere);
+    if (oldHere && !oldOpen) setOldOpen(true);
+  }
+  const toggleOld = (): void => {
+    setPref('grp.old', oldOpen ? '0' : '1');
+    setOldOpen(!oldOpen);
+  };
+  // 按工作区把未归入专项的会话分组（类似 Codex 桌面端的「工作区 + 会话」视图）
+  const wsMap = new Map<string, SnapshotTopic[]>();
+  for (const t of numbered) {
+    const key: string = (t.workspace || t.config?.workspace || '').trim() || '未分组';
+    const arr: SnapshotTopic[] = wsMap.get(key) ?? [];
+    arr.push(t);
+    wsMap.set(key, arr);
+  }
+  const wsGroups: SideWorkspace[] = [...wsMap.entries()].map(([name, list]: [string, SnapshotTopic[]]): SideWorkspace => ({
+    name,
+    topics: [...list].sort(byRecent),
+    waiting: list.filter((t: SnapshotTopic) => isWaiting(t) || qKeys.has(t.key)).length,
+    stopped: list.filter((t: SnapshotTopic) => stoppedKeys.has(t.key)).length,
+    running: list.filter(isRunning).length,
+    last: Math.max(0, ...list.map((t: SnapshotTopic) => t.updated_at)),
+  })).sort((x: SideWorkspace, y: SideWorkspace) => {
+    const rx: number = x.waiting || x.stopped ? 0 : x.running ? 1 : 2;
+    const ry: number = y.waiting || y.stopped ? 0 : y.running ? 1 : 2;
+    return rx - ry || y.last - x.last || x.name.localeCompare(y.name);
+  });
+  const configuredWs: string[] = mergeLaunchWorkspacesMulti(launchData, peerLaunchEntries)
+    .map((w) => w.name)
+    .filter((name: string) => !!name && !wsMap.has(name));
+  // 手机抽屉：点了链接才收起（换页本来也会收）；展开收起专项、点“还有 N 个”、点搜索框都不收
+  const go = (e: React.MouseEvent): void => {
+    if (drawer && e.target instanceof Element && e.target.closest('a')) setMenu(false);
+  };
+  // 手机抽屉左滑关闭手势：拖够 72px 或快速轻扫都收起
+  const onDrawerTouchStart = (e: React.TouchEvent<HTMLElement>): void => {
+    if (!drawer || e.touches.length !== 1) return;
+    touchRef.current = { x: e.touches[0].clientX, y: e.touches[0].clientY, t0: performance.now(), active: true, locked: false };
+  };
+  const onDrawerTouchMove = (e: React.TouchEvent<HTMLElement>): void => {
+    const st = touchRef.current;
+    if (!drawer || !st.active || e.touches.length !== 1) return;
+    const dx: number = e.touches[0].clientX - st.x;
+    const dy: number = e.touches[0].clientY - st.y;
+    if (!st.locked) {
+      if (Math.abs(dy) > Math.abs(dx) && Math.abs(dy) > 8) {
+        st.active = false;
+        return;
+      }
+      if (dx < -10 && Math.abs(dx) > Math.abs(dy)) st.locked = true;
+    }
+    // 跟手位移直接写到 DOM：走 state 的话每次 touchmove 都要把整个侧栏的分组排序重算一遍
+    if (st.locked) {
+      e.currentTarget.classList.add('dragging');
+      e.currentTarget.style.transform = `translate3d(${Math.min(0, dx)}px, 0, 0)`;
+    }
+  };
+  const onDrawerTouchEnd = (e: React.TouchEvent<HTMLElement>): void => {
+    const st = touchRef.current;
+    if (!drawer) return;
+    const dx: number = e.type === 'touchend' ? e.changedTouches[0].clientX - st.x : 0;
+    const vx: number = dx / Math.max(1, performance.now() - st.t0);
+    const shouldClose: boolean = st.locked && (dx < -72 || (dx < -24 && vx < -0.4));
+    touchRef.current = { x: 0, y: 0, t0: 0, active: false, locked: false };
+    e.currentTarget.classList.remove('dragging');
+    e.currentTarget.style.removeProperty('transform');
+    if (shouldClose) setMenu(false);
+  };
+  return (
+    <TopicDragOn.Provider value={dragOn}>
+    <TopicMoveOn.Provider value={moveOn}>
+    <aside
+      className={`side a-side${mini ? ' mini' : ''}${drawer ? ` drawer-side${open ? ' open' : ''}` : ''}${resizing ? ' resizing' : ''}`}
+      aria-hidden={drawer && !open ? true : undefined}
+      onClick={go}
+      onTouchStart={drawer ? onDrawerTouchStart : undefined}
+      onTouchMove={drawer ? onDrawerTouchMove : undefined}
+      onTouchEnd={drawer ? onDrawerTouchEnd : undefined}
+      onTouchCancel={drawer ? onDrawerTouchEnd : undefined}
+      style={{
+        '--tw': logoChars,
+        ...(mini || drawer ? {} : { width: sideW }),
+      } as React.CSSProperties}
+    >
+      <div className="brand">
+        <div className="logo">C</div>
+        {mini ? null : (
+          <>
+            <span className="name">Covey</span>
+            <SyncDot at={data.synced_at} />
+            <span className="sp" />
+          </>
+        )}
+        {drawer ? null : (
+          <button type="button" aria-label={mini ? '展开侧栏' : '收起侧栏'} onClick={() => setCollapsed(!ui.collapsed)} style={{ background: 'none', border: 0, cursor: 'pointer', color: 'var(--t3)' }}>
+            <PanelLeft />
+          </button>
+        )}
+      </div>
+      <SideSearch mini={mini} onOpen={onSearch} />
+      <div ref={setScrollRef} className="side-scroll" style={{ overflowY: 'auto', flex: 1, minHeight: 0 }} onClick={(e: React.MouseEvent) => e.stopPropagation()}>
+        <div onClick={go}>
+          {launchOn ? (
+            <Link to="/new" className={`row a-nav ${loc.pathname === '/new' ? 'on' : ''}`} title="新话题">
+              <Plus className="ic" />
+              {mini ? null : <span className="t">新话题</span>}
+            </Link>
+          ) : null}
+          <Link to="/butler" className={`row a-nav ${loc.pathname === '/butler' ? 'on' : ''}`} title="大厅：你、管家和各专项的负责人">
+            <RoleAvatar name="butler" />
+            {mini ? null : <span className="t">大厅</span>}
+          </Link>
+          <Link to="/board" className={`row a-nav ${loc.pathname === '/' || loc.pathname === '/board' ? 'on' : ''}`} title="看板">
+            <LayoutDashboard className="ic" />
+            {mini ? null : (
+              <>
+                <span className="t">看板</span>
+                <span className="r">
+                  {act ? <em className="a-badge wait" title="要你处理（等你、停住了、可能卡住）">{act} 件</em> : null}
+                  {running ? <em className="a-badge run">{running} 在做</em> : null}
+                </span>
+              </>
+            )}
+          </Link>
+          {mini ? (
+            <MiniTopics hotOnes={topics.filter((t: SnapshotTopic) => !t.archived && hot(t)).slice(0, 12)} pins={pins} isOn={isOn} stoppedKeys={stoppedKeys} />
+          ) : (
+            <>
+              {pins.length ? <PinnedGroup pins={pins} isOn={isOn} stoppedKeys={stoppedKeys} canPinFor={canPinFor} endedProjects={endedProjects} /> : null}
+              {groups.length ? (
+                <div className="sec" id="side-projects">
+                  <span>专项</span>
+                  <span>{groups.length}</span>
+                </div>
+              ) : null}
+              {live.length && canSwitchProjectLane ? (
+                <>
+                  <div className="a-lane-head is-main" data-testid="side-lane-main">
+                    <span>主线</span>
+                    <em>{live.filter((x: SideProject) => isMainLaneProject(x.p)).length}</em>
+                  </div>
+                  {live.filter((x: SideProject) => isMainLaneProject(x.p)).length ? (
+                    live.filter((x: SideProject) => isMainLaneProject(x.p)).map((x: SideProject) => (
+                      <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} canPinFor={canPinFor} canPinProject={canPinProject} canSwitchLane={canSwitchProjectLane} onArchive={handleArchive} onRename={handleRename} />
+                    ))
+                  ) : (
+                    <div className="a-lane-empty">暂无主线专项</div>
+                  )}
+                  <div className="a-lane-head is-side" data-testid="side-lane-side">
+                    <span>副线</span>
+                    <em>{live.filter((x: SideProject) => !isMainLaneProject(x.p)).length}</em>
+                  </div>
+                  {live.filter((x: SideProject) => !isMainLaneProject(x.p)).length ? (
+                    live.filter((x: SideProject) => !isMainLaneProject(x.p)).map((x: SideProject) => (
+                      <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} canPinFor={canPinFor} canPinProject={canPinProject} canSwitchLane={canSwitchProjectLane} onArchive={handleArchive} onRename={handleRename} />
+                    ))
+                  ) : (
+                    <div className="a-lane-empty">暂无副线专项</div>
+                  )}
+                </>
+              ) : (
+                live.map((x: SideProject) => (
+                  <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} canPinFor={canPinFor} canPinProject={canPinProject} canSwitchLane={canSwitchProjectLane} onArchive={handleArchive} onRename={handleRename} />
+                ))
+              )}
+              {old.length ? (
+                <section className={`a-archive${oldOpen ? ' open' : ''}`} aria-label="更早的专项">
+                  <button type="button" className="a-archive-toggle" aria-expanded={oldOpen} aria-controls={`${drawer ? 'drawer' : 'side'}-earlier-projects`} onClick={toggleOld}>
+                    <span>更早的专项</span>
+                    <span className="a-archive-count">{old.length}</span>
+                    <ChevronRight aria-hidden="true" />
+                  </button>
+                  {/* 分组只负责收放；里面仍是同一级专项，不套用子话题的缩进和竖线。 */}
+                  {oldOpen ? (
+                    <div className="a-archive-list" id={`${drawer ? 'drawer' : 'side'}-earlier-projects`}>
+                      {old.map((x: SideProject) => (
+                        <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} canPinFor={canPinFor} canPinProject={canPinProject} canSwitchLane={canSwitchProjectLane} onArchive={handleArchive} onRename={handleRename} />
+                      ))}
+                    </div>
+                  ) : null}
+                </section>
+              ) : null}
+              <div className="sec a-sech" id="side-topics" title={groups.length ? '不属于专项的话题' : undefined}>
+                <span>{topicMode === 'ws' ? '工作区与会话' : '最近话题'} <b className="a-secn">{numbered.length}</b></span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  {canAutoArchive && idleNumbered.length > 0 ? (
+                    <button
+                      type="button"
+                      className="a-modebtn"
+                      disabled={scanningArch}
+                      onClick={runArchiveScan}
+                      title="扫描并归档闲置话题（自动补齐要点，随时可恢复）"
+                    >
+                      {scanningArch ? '整理中…' : '整理归档'}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="a-modebtn"
+                    onClick={toggleTopicMode}
+                    title={topicMode === 'ws' ? '切换为按最近时间平铺' : '切换为按工作区分组'}
+                  >
+                    {topicMode === 'ws' ? '按时间' : '按工作区'}
+                  </button>
+                </span>
+              </div>
+              {topicMode === 'ws' ? (
+                <>
+                  {wsGroups.map((x: SideWorkspace, idx: number) => (
+                    <WorkspaceGroup key={x.name} x={x} now={now} defaultOpen={idx < 5} stoppedKeys={stoppedKeys} launchOn={launchOn} canPinFor={canPinFor} onArchive={handleArchive} onRename={handleRename} />
+                  ))}
+                  {configuredWs.length ? (
+                    <section className={`a-archive a-ws-empty${emptyWsOpen ? ' open' : ''}`} aria-label="其他工作区">
+                      <button type="button" className="a-archive-toggle" aria-expanded={emptyWsOpen} onClick={toggleEmptyWs}>
+                        <span>其他工作区（暂无会话）</span>
+                        <span className="a-archive-count">{configuredWs.length}</span>
+                        <ChevronRight aria-hidden="true" />
+                      </button>
+                      {emptyWsOpen ? (
+                        <div className="a-archive-list">
+                          {configuredWs.map((wsName: string) => (
+                            <div key={wsName} className="a-ws-idle">
+                              <FolderOpen className="a-wsic" aria-hidden="true" />
+                              <span className="a-gtitle" title={wsName}>{wsName}</span>
+                              {launchOn ? (
+                                <Link
+                                  to={`/new?workspace=${encodeURIComponent(wsName)}`}
+                                  className="a-wsadd show"
+                                  title={`在 ${wsName} 新建会话`}
+                                  aria-label={`在 ${wsName} 新建会话`}
+                                >
+                                  <Plus />
+                                </Link>
+                              ) : null}
+                            </div>
+                          ))}
+                        </div>
+                      ) : null}
+                    </section>
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  {recentNumbered.slice(0, shownN).map((t: SnapshotTopic) => (
+                    <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} pin={canPinFor(t) || isPinned(t)} onArchive={handleArchive} onRename={handleRename} />
+                  ))}
+                  {recentNumbered.length > shownN ? (
+                    <LoadMore root={scroller} at={shownN} left={recentNumbered.length - shownN} onMore={() => setShown(shownN + LOOSE_PAGE)} />
+                  ) : null}
+                  {idleNumbered.length ? (
+                    <section className={`a-archive a-tp-idle${idleOpen ? ' open' : ''}`} aria-label="闲置会话">
+                      <button type="button" className="a-archive-toggle" aria-expanded={idleOpen} onClick={toggleIdle}>
+                        <span>闲置会话</span>
+                        <span className="a-archive-count">{idleNumbered.length}</span>
+                        <ChevronRight aria-hidden="true" />
+                      </button>
+                      {idleOpen ? (
+                        <div className="a-archive-list">
+                          {idleNumbered.map((t: SnapshotTopic) => (
+                            <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} pin={canPinFor(t) || isPinned(t)} onArchive={handleArchive} onRename={handleRename} />
+                          ))}
+                        </div>
+                      ) : null}
+                    </section>
+                  ) : null}
+                </>
+              )}
+              {archivedTopics.length ? (
+                <section className={`a-archive a-tp-archived${archOpen ? ' open' : ''}`} aria-label="已归档会话">
+                  <button type="button" className="a-archive-toggle" aria-expanded={archOpen} onClick={toggleArch}>
+                    <span>已归档会话</span>
+                    <span className="a-archive-count">{archivedTopics.length}</span>
+                    <ChevronRight aria-hidden="true" />
+                  </button>
+                  {archOpen ? (
+                    <div className="a-archive-list">
+                      {archivedTopics.map((t: SnapshotTopic) => (
+                        <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} onArchive={handleArchive} onRename={handleRename} />
+                      ))}
+                    </div>
+                  ) : null}
+                </section>
+              ) : null}
+              {unnumbered.length ? (
+                <>
+                  <div className={`a-grp a-old${unOpen ? ' open' : ''}`}>
+                    <div className="a-grph">
+                      <button type="button" className="a-chev" aria-expanded={unOpen} aria-label={unOpen ? '收起未编号的话题' : '展开未编号的话题'} onClick={() => setUnOpen(!unOpen)}>
+                        <ChevronRight />
+                      </button>
+                      <button type="button" className="a-gname" onClick={() => setUnOpen(!unOpen)}>未编号</button>
+                      <em className="a-cnt">{unnumbered.length}</em>
+                    </div>
+                    {unOpen ? (
+                      <div className="a-grpb">
+                        {unnumbered.map((t: SnapshotTopic) => <TopicRow key={t.key} t={t} active={isOn(t)} pin={canPinFor(t) || isPinned(t)} onRename={handleRename} />)}
+                      </div>
+                    ) : null}
+                  </div>
+                </>
+              ) : null}
+            </>
+          )}
+        </div>
+      </div>
+      <div className="sidefoot">
+        <Link to="/settings" className={`sidelink${loc.pathname.startsWith('/settings') ? ' on' : ''}`} title="设置" aria-label="设置">
+          <Settings />
+          {mini ? null : <span>设置</span>}
+        </Link>
+        {mini ? null : <QuickThemePicker active={!drawer || open} />}
+        {mini ? null : <Avatar />}
+      </div>
+      {!mini && !drawer ? (
+        <div
+          className="a-sresizer"
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="拖动调整侧边栏宽度"
+          title="拖动调整宽度 · 双击重置"
+          onPointerDown={startResize}
+          onDoubleClick={resetSideWidth}
+        />
+      ) : null}
+    </aside>
+    </TopicMoveOn.Provider>
+    </TopicDragOn.Provider>
+  );
 });
+
+/** 侧栏：电脑上常驻，跟着快照走；手机上是抽屉，关着时留着关上那一刻的快照（不跟着每秒的刷新重排分组），打开时换成最新的 */
+const Sidebar: React.FC<{ mini: boolean; drawer?: boolean; open?: boolean; onSearch: () => void }> = ({ mini, drawer, open = true, onSearch }) => {
+  const { data } = useSnapshot();
+  const intents = usePinIntents();
+  const projectIntents = useProjectPinIntents();
+  const projectLaneIntents = useProjectLaneIntents();
+  const [held, setHeld] = useState<SnapshotResponse | undefined>(data);
+  // 只有抽屉用得着留一份：开着时跟着换，关着时不动（还没有留过就先留下第一份）
+  if (drawer && (open || !held) && held !== data) setHeld(data);
+  const raw: SnapshotResponse | undefined = !drawer || open ? data : held ?? data;
+  const shown: SnapshotResponse | undefined = useMemo(() => withPins(raw, intents, projectIntents, projectLaneIntents), [raw, intents, projectIntents, projectLaneIntents]);
+  if (!shown) return null;
+  return <SidebarBody data={shown} mini={mini} drawer={drawer} open={open} onSearch={onSearch} />;
+};
+
+/** 妙搭平台在右下角悬浮的“妙搭生成”（@lark-apaas/client-toolkit 的 Watermark，挂在 #root 下、不在 .cv 里）。
+ * 底栏给它留出右侧宽度；键盘弹起时让配置行占用这段高度，发送键留在上一行。 */
+function badgeGap(): { right: number; bottom: number } {
+  const w: number = window.innerWidth;
+  const vv = window.visualViewport;
+  const h: number = vv ? vv.offsetTop + vv.height : window.innerHeight;
+  const els: Element[] = [...document.querySelectorAll('[data-custom-element$="-watermark-mobile"]')];
+  for (const [x, y] of [[w - 24, h - 30], [w - 40, h - 40]]) {
+    for (const el of document.elementsFromPoint(x, y)) {
+      if (el !== document.body && el !== document.documentElement && el.id !== 'root' && !el.closest('.cv')) els.push(el);
+    }
+  }
+  let right = 0;
+  let bottom = 0;
+  for (const el of els) {
+    const r: DOMRect = el.getBoundingClientRect();
+    if (r.width > 0 && r.width < w * 0.6 && r.bottom > h - 70 && r.top < h) {
+      right = Math.max(right, Math.ceil(w - r.left + 6));
+      bottom = Math.max(bottom, Math.ceil(h - r.top));
+    }
+  }
+  return { right, bottom };
+}
+
+function usePlatformBadgeGap(desktop: boolean) {
+  const [gap, setGap] = useState({ right: 0, bottom: 0 });
+  useEffect(() => {
+    if (desktop) return;
+    const measure = (): void => {
+      const next = badgeGap();
+      setGap(prev => prev.right === next.right && prev.bottom === next.bottom ? prev : next);
+    };
+    measure();
+    // 它是页面载入、问过平台以后才挂上的，主人点“不再显示”又会拿掉：盯着 #root 的直接子节点
+    const root: HTMLElement | null = document.getElementById('root');
+    const mo = new MutationObserver(() => window.requestAnimationFrame(measure));
+    if (root) mo.observe(root, { childList: true });
+    window.addEventListener('resize', measure);
+    window.visualViewport?.addEventListener('resize', measure);
+    window.visualViewport?.addEventListener('scroll', measure);
+    return () => {
+      mo.disconnect();
+      window.removeEventListener('resize', measure);
+      window.visualViewport?.removeEventListener('resize', measure);
+      window.visualViewport?.removeEventListener('scroll', measure);
+    };
+  }, [desktop]);
+  return gap;
+}
+
+/** 手机（<768px）底部标签栏：话题（左侧，从左往右呼出抽屉）、看板、大厅、专项、设置。直接切换路由并配合后台预热实现「先切再加载」 */
+const TabBar: React.FC = () => {
+  const qc = useQueryClient();
+  const loc = useLocation();
+  const nav = useNavigate();
+  const ui = useUi();
+  const { data } = useSnapshot();
+  const now: number = useTick(60000);
+  // 和看板、侧栏同一个数（projectData.ts asks）
+  const act: number = data ? askSum(askNumbers(asks(data, now), data.asks)) : 0;
+  const goTab = (to: string): void => {
+    if (ui.menu) setMenu(false);
+    if (loc.pathname === to) return;
+    nav(to);
+  };
+  const onTopics: boolean = (ui.menu && ui.focus === 'topics') || (loc.pathname.startsWith('/topics/') && !ui.menu);
+  return (
+    <nav className="nb-tabs" aria-label="主导航">
+      <button
+        type="button"
+        className={onTopics ? 'on' : ''}
+        onClick={() => setMenu(!ui.menu, 'topics')}
+      >
+        <ListTree />
+        <span>话题</span>
+      </button>
+      <button type="button" className={(loc.pathname === '/' || loc.pathname === '/board') && !ui.menu ? 'on' : ''} onClick={() => goTab('/board')}>
+        <LayoutDashboard />
+        <span>看板</span>
+        {act ? <em>{act}</em> : null}
+      </button>
+      <button
+        type="button"
+        className={loc.pathname === '/butler' && !ui.menu ? 'on' : ''}
+        onTouchStart={() => prefetchRoom(qc)}
+        onClick={() => goTab('/butler')}
+      >
+        <Sparkles />
+        <span>大厅</span>
+      </button>
+      <button type="button" className={(loc.pathname === '/projects' || loc.pathname.startsWith('/projects/')) && !ui.menu ? 'on' : ''} onClick={() => goTab('/projects')}>
+        <FolderOpen />
+        <span>专项</span>
+      </button>
+      <button type="button" className={loc.pathname.startsWith('/settings') && !ui.menu ? 'on' : ''} onClick={() => goTab('/settings')}>
+        <Settings />
+        <span>设置</span>
+      </button>
+    </nav>
+  );
+};
+
+/** 侧栏底栏快捷配色按钮：不跳页即可实时切换 6 套精选配色与 3 种 T 号风格。
+ * 浮层经 Portal 挂到 body 的 ThemeLayer 上并做 fixed 防溢出定位，避免被 .side { overflow: hidden } 裁切。 */
+const QuickThemePicker: React.FC<{ active?: boolean }> = ({ active = true }) => {
+  const ui = useUi();
+  const [open, setOpen] = useState<boolean>(false);
+  const [layout, setLayout] = useState<ThemePopLayout | null>(null);
+  const wrapRef = React.useRef<HTMLSpanElement>(null);
+  const btnRef = React.useRef<HTMLButtonElement>(null);
+  const popRef = React.useRef<HTMLDivElement>(null);
+
+  const updateLayout = useCallback((): void => {
+    const btn: HTMLButtonElement | null = btnRef.current;
+    if (!btn) return;
+    const rect: DOMRect = btn.getBoundingClientRect();
+    setLayout(
+      computeThemePopLayout(
+        { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom },
+        { width: window.innerWidth, height: window.innerHeight },
+      ),
+    );
+  }, []);
+
+  // 移动端抽屉收起时自动关闭浮层，避免抽屉关闭后浮层悬空残留
+  useEffect(() => {
+    if (!active && open) setOpen(false);
+  }, [active, open]);
+
+  useLayoutEffect(() => {
+    if (!open) {
+      setLayout(null);
+      return undefined;
+    }
+    updateLayout();
+    const onViewportChange = (): void => updateLayout();
+    window.addEventListener('resize', onViewportChange);
+    window.addEventListener('scroll', onViewportChange, true);
+    const sideEl: Element | null = btnRef.current?.closest('.side') ?? null;
+    const ro: ResizeObserver | null = typeof ResizeObserver === 'function' ? new ResizeObserver(onViewportChange) : null;
+    if (ro && sideEl) ro.observe(sideEl);
+    return () => {
+      window.removeEventListener('resize', onViewportChange);
+      window.removeEventListener('scroll', onViewportChange, true);
+      ro?.disconnect();
+    };
+  }, [open, updateLayout]);
+
+  useEffect(() => {
+    if (!open) return undefined;
+    const onDown = (e: PointerEvent): void => {
+      const target = e.target as Node | null;
+      if (!target) return;
+      if (wrapRef.current?.contains(target) || popRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === 'Escape') setOpen(false);
+    };
+    document.addEventListener('pointerdown', onDown);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [open]);
+
+  const cur = paletteMeta(ui.palette);
+  const popover = open && layout && typeof document !== 'undefined'
+    ? createPortal(
+        <ThemeLayer>
+          <div
+            ref={popRef}
+            className="sf-theme-pop"
+            role="dialog"
+            aria-label="快捷切换外观配色"
+            style={{
+              left: layout.left,
+              width: layout.width,
+              ...(layout.top !== undefined ? { top: layout.top } : {}),
+              ...(layout.bottom !== undefined ? { bottom: layout.bottom } : {}),
+              maxHeight: layout.maxHeight,
+            }}
+          >
+            <div className="sf-theme-hd">主题配色</div>
+            <div className="sf-swatches">
+              {PALETTES.map((p) => (
+                <button
+                  key={p.key}
+                  type="button"
+                  className={`sf-swatch${ui.palette === p.key ? ' on' : ''}`}
+                  onClick={() => setPalette(p.key)}
+                  title={p.desc}
+                >
+                  <span className="sf-ring" style={{ background: `linear-gradient(135deg, ${p.swatches.bg} 45%, ${p.swatches.accent} 45%)` }} />
+                  <span>{p.name}</span>
+                </button>
+              ))}
+            </div>
+            <div className="sf-theme-hd" style={{ marginTop: 2 }}>T 号风格</div>
+            <div className="mc-seg" role="group" aria-label="T 号风格" style={{ width: '100%' }}>
+              {BADGE_STYLES.map((b) => (
+                <button
+                  key={b.key}
+                  type="button"
+                  style={{ flex: 1 }}
+                  className={ui.badgeStyle === b.key ? 'on' : undefined}
+                  title={b.desc}
+                  onClick={() => setBadgeStyle(b.key)}
+                >
+                  {b.name === '低饱和微彩' ? '微彩' : b.name === '极简单色' ? '单色' : '醒目'}
+                </button>
+              ))}
+            </div>
+          </div>
+        </ThemeLayer>,
+        document.body,
+      )
+    : null;
+
+  return (
+    <span className="sf-theme-wrap" ref={wrapRef}>
+      <button
+        ref={btnRef}
+        type="button"
+        className={`sf-theme-btn${open ? ' on' : ''}`}
+        onClick={() => setOpen((v) => !v)}
+        title={`切换配色（当前：${cur.name}）`}
+        aria-label="切换配色"
+        aria-haspopup="dialog"
+        aria-expanded={open}
+      >
+        <Palette />
+        <span>配色</span>
+      </button>
+      {popover}
+    </span>
+  );
+};
+
+function isEditableEl(el: EventTarget | null): boolean {
+  if (!(el instanceof HTMLElement)) return false;
+  if (el.isContentEditable) return true;
+  const tag: string = el.tagName;
+  if (tag === 'TEXTAREA') return true;
+  if (tag === 'INPUT') {
+    const type: string = (el as HTMLInputElement).type;
+    return !['button', 'checkbox', 'radio', 'submit', 'reset', 'file', 'range', 'color'].includes(type);
+  }
+  return false;
+}
+
+/** 同步 Chrome/PWA theme-color、底色，并在移动端检测飞书容器与软键盘状态 */
+function useMobileNativeShell(desktop: boolean, palette: UiState['palette'], light: boolean): { inFeishu: boolean; kbOpen: boolean } {
+  const [inFeishu] = useState<boolean>(() => typeof navigator !== 'undefined' && /Lark|Feishu/i.test(navigator.userAgent));
+  const [kbOpen, setKbOpen] = useState<boolean>(false);
+
+  useEffect(() => {
+    const bg: string = paletteMeta(palette).swatches.bg;
+    document.documentElement.style.backgroundColor = bg;
+    document.body.style.backgroundColor = bg;
+    let themeMeta: HTMLMetaElement | null = document.querySelector('meta[name="theme-color"]');
+    if (!themeMeta) {
+      themeMeta = document.createElement('meta');
+      themeMeta.name = 'theme-color';
+      document.head.appendChild(themeMeta);
+    }
+    themeMeta.content = bg;
+    const statusMeta: HTMLMetaElement | null = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+    if (statusMeta) statusMeta.content = light ? 'default' : 'black-translucent';
+  }, [palette, light]);
+
+  useEffect(() => {
+    const standalone: boolean =
+      !desktop &&
+      ((typeof window.matchMedia === 'function' &&
+        (window.matchMedia('(display-mode: standalone)').matches || window.matchMedia('(display-mode: fullscreen)').matches)) ||
+        (navigator as Navigator & { standalone?: boolean }).standalone === true);
+    document.documentElement.classList.toggle('covey-standalone', standalone);
+    if (desktop) {
+      setKbOpen(false);
+      document.documentElement.style.removeProperty('--vvh');
+      document.documentElement.style.removeProperty('--vvt');
+      return () => {
+        document.documentElement.classList.remove('covey-standalone');
+      };
+    }
+    let maxH: number = window.visualViewport?.height ?? window.innerHeight;
+    let lastOrient: boolean = window.innerWidth > window.innerHeight;
+    let focusOn = false;
+    let blurTimer = 0;
+    // 焦点还在输入框、键盘却已经收了（Android 按返回键收键盘不会让输入框失焦）：
+    // 这次聚焦期间量到过可视区变矮、现在又回来了，就算键盘收了，标签栏回来。再点输入框键盘弹出，可视区又变矮，照常收起
+    let sawShrunk = false;
+    let folded = false;
+
+    const sync = (): void => {
+      const vv: VisualViewport | null = window.visualViewport;
+      const curH: number = vv ? vv.height : window.innerHeight;
+      const orient: boolean = window.innerWidth > window.innerHeight;
+      const turned: boolean = orient !== lastOrient;
+      if (turned) {
+        lastOrient = orient;
+        maxH = curH;
+      } else if (curH > maxH) {
+        maxH = curH;
+      }
+      const shrunk: boolean = maxH - curH > 130;
+      if (shrunk) {
+        sawShrunk = true;
+        folded = false;
+      } else if (focusOn && sawShrunk && !turned) {
+        folded = true;
+      }
+      setKbOpen(shrunk || (focusOn && !folded));
+      if (vv && shrunk) {
+        document.documentElement.style.setProperty('--vvh', `${Math.round(curH)}px`);
+        document.documentElement.style.setProperty('--vvt', `${Math.max(0, Math.round(vv.offsetTop))}px`);
+      } else {
+        document.documentElement.style.removeProperty('--vvh');
+        document.documentElement.style.removeProperty('--vvt');
+      }
+    };
+    const onFocusIn = (e: FocusEvent): void => {
+      if (!isEditableEl(e.target)) return;
+      window.clearTimeout(blurTimer);
+      focusOn = true;
+      sawShrunk = false;
+      folded = false;
+      sync();
+    };
+    const onFocusOut = (): void => {
+      window.clearTimeout(blurTimer);
+      blurTimer = window.setTimeout(() => {
+        focusOn = isEditableEl(document.activeElement);
+        sync();
+      }, 120);
+    };
+    const vv: VisualViewport | null = window.visualViewport;
+    // iOS 弹出键盘后会再把可视区往下平移（只发 scroll、不发 resize），不跟着更新的话整页框停在原处，输入框被顶到屏幕最上面
+    vv?.addEventListener('resize', sync);
+    vv?.addEventListener('scroll', sync);
+    window.addEventListener('resize', sync);
+    document.addEventListener('focusin', onFocusIn);
+    document.addEventListener('focusout', onFocusOut);
+    sync();
+    return () => {
+      window.clearTimeout(blurTimer);
+      vv?.removeEventListener('resize', sync);
+      vv?.removeEventListener('scroll', sync);
+      window.removeEventListener('resize', sync);
+      document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('focusout', onFocusOut);
+      document.documentElement.style.removeProperty('--vvh');
+      document.documentElement.style.removeProperty('--vvt');
+      document.documentElement.classList.remove('covey-standalone');
+    };
+  }, [desktop]);
+
+  return { inFeishu, kbOpen };
+}
+
+/**
+ * 同步停了（超过 3 分钟没收到 Covey 的推送）或连不上服务器时，每一页顶上都说一句：现在看到的是旧数据。
+ * 以前只有侧栏的小点（手机上在抽屉里）和看板页头说，别的页看不出来。灰字，不用橙色（docs/ui.md 第 7 节）
+ */
+const StaleBar: React.FC<{ words: string; onRetry: () => void }> = ({ words, onRetry }) => (
+  <div className="stale-bar" role="status">
+    <span>{words}</span>
+    <button type="button" onClick={onRetry}>刷新</button>
+  </div>
+);
 
 const Shell: React.FC = () => {
   const desktop: boolean = useIsDesktop();
-  const wide: boolean = useIsWide();
-  const loc = useLocation();
-  const how = useNavigationType();
-  const isDirectApp: boolean = loc.pathname.startsWith('/apps/');
-  // 首屏骨架的侧栏和成品一样宽：收起的、768–1023 的窄电脑外壳是图标宽，不先画 256px 再缩回去（整个主栏左右挪一下）
-  const sideMini: boolean = useCollapsed() || !wide;
-  const { isLoading, isError, error, refetch, data } = useSnapshot({ defer: isDirectApp });
-  const snapDataRef = useRef(data);
-  snapDataRef.current = data;
-  const ops = useSettings().data?.data?.ops;
-  const pluginsReady: boolean = ops !== undefined ? pluginsSupported(ops) : (isDirectApp || Boolean(readCachedPluginsIndex()));
-  const pluginsIdx = usePluginsIndex(pluginsReady, false);
-  const browserKeysSig: string | null = useBrowserTopicKeysSig();
-  const browserTopicKeys: ReadonlySet<string> | undefined = useMemo(() => {
-    if (browserKeysSig === null) return undefined;
-    return new Set<string>(browserKeysSig ? browserKeysSig.split('\u001e') : []);
-  }, [browserKeysSig]);
-  const appKeys: ReadonlySet<string> | undefined = useMemo(() => {
-    const idxData = pluginsIdx.data?.data;
-    if (!idxData) return undefined;
-    return new Set<string>(collectWorkbenchApps(idxData, { includeInboxSource: true }).map((a) => a.key));
-  }, [pluginsIdx.data?.data]);
-  useSnapshotCache();
-  // 发版之前打开、没刷新的旧页面：切走时自动刷新（旧页面按旧规则算话交给谁，修过的串台会再出现）
+  const ui = useUi();
   useStaleReload();
-  // 两阶段导航（lib/navIntent.ts）：链接、看板按钮点了先画高亮，下一帧再用这个 navigate 切页
-  const navigate = useNavigate();
-  const paneState: PaneLayoutStateV2 = usePaneLayout();
-  const { viewportWidth } = useSplitViewport();
-  const stageRef = useRef<HTMLDivElement | null>(null);
-  const paneLocCache = useRef<Map<string, Location>>(new Map());
+  const { inFeishu, kbOpen } = useMobileNativeShell(desktop, ui.palette, ui.light);
+  const gap = usePlatformBadgeGap(desktop);
+  const { isLoading, isError, error, refetch, data, fetchStatus } = useSnapshot();
+  const loc = useLocation();
+  const staleNow: number = useTick(15000);
+  // 没网时请求是挂起的（不算出错）；有旧数据就接着显示，顶上说明
+  const down: boolean = !!data && (isError || fetchStatus === 'paused');
+  const behind: string = data?.synced_at ? staleWords(data.synced_at, staleNow * 1000) : '';
+  const shownAt: string = data?.synced_at ? hhmm(Date.parse(data.synced_at) / 1000) : '';
+  // 看板页头自己写着“N 分钟没同步”，那一页只在连不上时出这一条
+  const staleWordsLine: string = down
+    ? `连不上服务器，显示的是${shownAt ? ` ${shownAt} 的` : '旧'}数据`
+    : behind && loc.pathname !== '/' && loc.pathname !== '/board' ? `Covey ${behind}，显示的是${shownAt ? ` ${shownAt} 的` : '旧'}数据` : '';
+  const [drawerReady, setDrawerReady] = useState<boolean>(false);
+  const [searchOpen, setSearchOpen] = useState<boolean>(false);
+  const openSearch = useCallback(() => setSearchOpen(true), []);
   useEffect(() => {
-    setNavigator((to: string, o?: NavOpts) => navigate(to, o));
-    return () => setNavigator(null);
-  }, [navigate]);
-  // 冷启深链与导航瞬间即刻并行预加载目标路由分包，不再干等首屏快照落地
-  useEffect(() => {
-    preloadRoute(loc.pathname);
-  }, [loc.pathname]);
-  // 外部路由、深链或浏览器前进后退在 layout 阶段一次同步进聚焦分组（标签与窗格同一份状态，不再两边各同步一遍）
-  useLayoutEffect(() => {
-    if (!desktop || isSettingsPath(loc.pathname)) return;
-    syncRouteToPanes(loc.pathname, loc.search, loc.hash);
-  }, [desktop, loc.pathname, loc.search, loc.hash]);
-  // 外层不滚、不回弹、不缩放（feel.css）只在工作台在时生效：给 <html> 挂 cv-on，卸下时摘掉（登录页没有它，照常能滚）。
-  useLayoutEffect(() => {
-    const root: HTMLElement = document.documentElement;
-    root.classList.add('cv-on');
-    return () => root.classList.remove('cv-on');
+    const onKey = (e: KeyboardEvent): void => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setSearchOpen(true);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
   }, []);
-  // 到了要去的地方（每次导航都换 key，点了当前这一页也算）：导航的高亮、进度条收起；排着的预取取消（只留正打开的话题）
-  useLayoutEffect(() => {
-    if (how === 'POP') cancelPendingGo();
-    settleIntent(loc.pathname);
-    abortPrefetch(topicOfPath(loc.pathname));
-    if (!desktop || isSettingsPath(loc.pathname) || !isSplittableRoute(loc.pathname)) {
-      setPollPath(loc.pathname);
-    }
-  }, [desktop, loc.key, loc.pathname, how]);
-  // 多窗格在屏时按全部可见窗格的最紧急节拍驱动快照轮询
-  const visibleSplitPanes: PaneSlot[] = useMemo(
-    () => (desktop && !isSettingsPath(loc.pathname) && isSplittableRoute(loc.pathname) ? visiblePanesOf(paneState, viewportWidth) : []),
-    [desktop, loc.pathname, paneState, viewportWidth],
-  );
-  useLayoutEffect(() => {
-    if (!desktop || !visibleSplitPanes.length) return;
-    setPollPages(visibleSplitPanes.map((p: PaneSlot) => paneTargetPathname(p.target)));
-  }, [desktop, visibleSplitPanes]);
-  // 首屏画出来以后，空闲时先取常去的几页与手机操作面板代码，不和首屏数据抢
-  const ready: boolean = !!data;
+  useWarmup();
+  useEffect(() => setMenu(false), [loc.pathname]);
+  useEffect(() => notePath(loc.pathname), [loc.pathname]);
   useEffect(() => {
-    if (!ready) return;
-    preloadPages();
-    if (!desktop) {
-      whenIdle(() => {
-        void loadPhoneAction().catch(() => undefined);
-      }, 2000);
+    if (desktop) return undefined;
+    if (ui.menu) {
+      setDrawerReady(true);
+      return undefined;
     }
-  }, [ready, desktop]);
-  // 只看打开网页时的首屏：之后在页面间切换不再重排一轮预热（T870 Wave 3.5 复核）
-  const [warmDelay] = useState<number>(() => warmupDelay(loc.pathname));
-  useWarmup(warmDelay);
+    const id: number = window.setTimeout(() => setDrawerReady(true), 400);
+    return () => window.clearTimeout(id);
+  }, [desktop, ui.menu]);
   useMatch('/');
-  useChromeColor();
-  // 冷启静默期：首份线上快照落地后再过 600 毫秒才放开动画、过渡和 FLIP（lib/bootQuiet.ts）；
-  // 最多 3 秒：离线冷启（只有本地缓存、线上快照一直取不到）时不让动画一直关着
-  const [booting, setBooting] = useState<boolean>(true);
-  const snapTier: SnapshotTier = useSnapshotTier();
-  const fetched: boolean = !!data && snapTier === 'live';
-  const bootAt = useRef<number>(0);
-  useEffect(() => {
-    if (!booting) return undefined;
-    if (!bootAt.current) bootAt.current = Date.now();
-    const end = (): void => {
-      endBootQuiet();
-      setBooting(false);
-    };
-    const t: number = window.setTimeout(end, bootQuietLeft(fetched, bootAt.current, Date.now()));
-    return () => window.clearTimeout(t);
-  }, [booting, fetched]);
-  useScrollMemory(paneState.focusedGroupId);
-  // 手机冷启动：新设备首次打开根路径 `/` 默认进入消息大厅 `/lobby`（上次明确停在看板 `/` 则留在 `/`）；
-  // 须用 useEffect（晚于父级 BrowserRouter 的 useLayoutEffect 注册 history.listen），避免地址变 `/lobby` 而路由状态滞留 `/`
-  const initDesktop = useRef<boolean>(desktop);
-  const bootRedirecting = useRef<boolean>(false);
-  useEffect(() => {
-    if (desktop || initDesktop.current || phoneBootDone) return;
-    phoneBootDone = true;
-    const target: string | null = resolvePhoneBootRoute(loc.pathname, loc.search, loc.hash, readSavedWorkPath());
-    if (target) {
-      bootRedirecting.current = true;
-      void navigate(target, { replace: true });
-    }
-  }, [desktop, loc.pathname, loc.search, loc.hash, navigate]);
-  // 线上快照落地后双端统一清理已删除的话题/专项标签与失效的冷启恢复路径（全部分组里正在取回的 ?fetch=1 归档话题豁免）；拿空的分组照常合拢
-  useEffect(() => {
-    if (!fetched || !data || (!data.topics.length && !data.projects.length)) return;
-    const before: PaneLayoutStateV2 = getPaneLayout();
-    const preserved: ReadonlySet<string> = collectPreservedTopicKeys(
-      loc.pathname,
-      getPreservedUnsyncedTopicKeys(),
-      getFetchingTopicKeys(),
-    );
-    const keep: ReadonlySet<string> | undefined = collectFetchingTopicKeys(
-      loc.pathname,
-      loc.search,
-      getWorkTabs(),
-      preserved,
-    );
-    const topicKeys = new Set<string>(data.topics.map((t) => t.key));
-    const projectKeys = new Set<string>(data.projects.map((p) => p.key));
-    const after: PaneLayoutStateV2 = prunePaneTabs(topicKeys, projectKeys, keep, Boolean(data.butler_key), appKeys, browserTopicKeys);
-    if (desktop && after !== before && isSplittableRoute(loc.pathname)) {
-      const nextUrl: string = paneTargetPath(focusedPaneOf(after).target);
-      if (nextUrl !== `${loc.pathname}${loc.search}`) {
-        void navigate(nextUrl, { replace: true });
-      }
-    }
-  }, [desktop, fetched, data, appKeys, browserTopicKeys, loc.pathname, loc.search, navigate]);
-
-  // 手机端同步写入最近打开（workTabs.ts）与上次停留路由；已确认不存在的失效话题不写回，避免下次冷启陷入死循环
-  useEffect(() => {
-    if (desktop) return;
-    if (bootRedirecting.current && loc.pathname === '/') return;
-    bootRedirecting.current = false;
-    const parsed: WorkTab | null = parseWorkRoute(loc.pathname);
-    if (fetched && data && parsed?.type === 'topic' && !fetchWanted(loc.search) && !data.topics.some((t) => t.key === parsed.key)) {
-      return;
-    }
-    syncRouteToPanes(loc.pathname, loc.search, loc.hash);
-  }, [desktop, fetched, data, loc.pathname, loc.search, loc.hash]);
-  // 切页按方向动一下（手机进出二级页左右推、一级页之间淡入；电脑轻轻淡入），手机键盘开着时工作台对齐可视区（pageMotion.ts）
-  const pageRef = usePageMotion<HTMLElement>(!desktop);
-  // 监听桌面视口与主区舞台净宽（供 1024 自动 52px 图标轨与 <880 软退单屏使用，不增违规 matchMedia 断点）
-  useEffect(() => {
-    if (!desktop || typeof window === 'undefined') return undefined;
-    const sync = (): void => {
-      const vw: number = window.innerWidth;
-      const sw: number = pageRef.current?.clientWidth || Math.max(0, vw - 260);
-      setSplitViewport(vw, sw);
-    };
-    sync();
-    window.addEventListener('resize', sync);
-    const ro: ResizeObserver | null = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(sync);
-    if (pageRef.current) ro?.observe(pageRef.current);
-    return () => {
-      window.removeEventListener('resize', sync);
-      ro?.disconnect();
-    };
-  }, [desktop, pageRef]);
-  const workTabs: readonly WorkTab[] = useWorkTabs();
-  const closedWorkTabs = useClosedWorkTabs();
-  const activeWorkTab: WorkTab | null = parseWorkRoute(loc.pathname);
-  const activeTabId: string = activeWorkTab ? tabId(activeWorkTab) : '';
-  const isCurrentPreview: boolean = desktop && Boolean(activeTabId) && workTabs.some((t: WorkTab) => tabId(t) === activeTabId && Boolean(t.preview));
-  // 电脑临时预览标签自动转正：仅在当前页确为预览签时挂监听，且每类事件首行按实时预览态短路，日常滚动零 DOM 遍历
-  useEffect(() => {
-    if (!desktop || !isCurrentPreview) return undefined;
-    const mainEl: HTMLElement | null = pageRef.current;
-    if (!mainEl) return undefined;
-    const tracker = createPreviewScrollTracker(40, 800);
-    const inTabBar = (target: EventTarget | null): boolean =>
-      target instanceof Element && Boolean(target.closest('.ptb, .sp-div, .gnr-rail, [data-preview-stay="1"]'));
-    const inUnfocusedPane = (target: EventTarget | null): boolean => {
-      if (!(target instanceof Element)) return false;
-      const paneEl: HTMLElement | null = target.closest<HTMLElement>('.sp-stage.is-split > .kp[data-pane-id]');
-      return Boolean(paneEl && paneEl.dataset.paneFocused !== '1');
-    };
-    const findScrollHost = (target: EventTarget | null): HTMLElement | null => {
-      let cur: HTMLElement | null = target instanceof HTMLElement ? target : null;
-      while (cur && cur !== mainEl) {
-        if (cur.scrollHeight > cur.clientHeight + 4) return cur;
-        cur = cur.parentElement;
-      }
-      return null;
-    };
-    const markScrollInput = (target: EventTarget | null): void => {
-      if (!isWorkTabPreview(activeTabId)) return;
-      if (inTabBar(target) || inUnfocusedPane(target)) return;
-      const host: HTMLElement | null = findScrollHost(target);
-      tracker.markUserInput(Date.now(), host, host?.scrollTop);
-    };
-    const onWheel = (e: Event): void => markScrollInput(e.target);
-    const onTouch = (e: Event): void => markScrollInput(e.target);
-    const onScroll = (e: Event): void => {
-      if (!isWorkTabPreview(activeTabId)) return;
-      const t: EventTarget | null = e.target;
-      if (!(t instanceof HTMLElement) || inTabBar(t) || inUnfocusedPane(t)) return;
-      if (tracker.onScroll(t, t.scrollTop, Date.now())) {
-        promoteActivePreview(loc.pathname);
-      }
-    };
-    const onPointerDown = (e: Event): void => {
-      if (!isWorkTabPreview(activeTabId)) return;
-      if (inTabBar(e.target) || inUnfocusedPane(e.target)) return;
-      promoteActivePreview(loc.pathname);
-    };
-    const onInput = (e: Event): void => {
-      if (!isWorkTabPreview(activeTabId)) return;
-      if (inTabBar(e.target) || inUnfocusedPane(e.target)) return;
-      promoteActivePreview(loc.pathname);
-    };
-    const onKeyDown = (e: KeyboardEvent): void => {
-      if (!isWorkTabPreview(activeTabId)) return;
-      if (inTabBar(e.target) || inUnfocusedPane(e.target) || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (isEditableElement(e.target)) {
-        if (e.key.length === 1) promoteActivePreview(loc.pathname);
-        return;
-      }
-      if (e.key === 'Enter' && e.target instanceof Element && e.target.closest('a[href], [role="link"]')) {
-        promoteActivePreview(loc.pathname);
-        return;
-      }
-      if (keyDir(e.key, e.shiftKey)) markScrollInput(e.target);
-    };
-    mainEl.addEventListener('wheel', onWheel, { capture: true, passive: true });
-    mainEl.addEventListener('touchstart', onTouch, { capture: true, passive: true });
-    mainEl.addEventListener('touchmove', onTouch, { capture: true, passive: true });
-    mainEl.addEventListener('scroll', onScroll, { capture: true, passive: true });
-    mainEl.addEventListener('pointerdown', onPointerDown, { capture: true, passive: true });
-    mainEl.addEventListener('input', onInput, true);
-    mainEl.addEventListener('keydown', onKeyDown, true);
-    return () => {
-      mainEl.removeEventListener('wheel', onWheel, true);
-      mainEl.removeEventListener('touchstart', onTouch, true);
-      mainEl.removeEventListener('touchmove', onTouch, true);
-      mainEl.removeEventListener('scroll', onScroll, true);
-      mainEl.removeEventListener('pointerdown', onPointerDown, true);
-      mainEl.removeEventListener('input', onInput, true);
-      mainEl.removeEventListener('keydown', onKeyDown, true);
-    };
-  }, [desktop, isCurrentPreview, activeTabId, pageRef, loc.pathname]);
-  useKeyboardFit(!desktop);
-  // 不让整页捏合、双击放大（pageMotion.ts）
-  useNoZoom();
-  // 手机端仅一级主屏（消息大厅 /lobby 与看板 /）显示底栏两标签；进入二级纯净全屏会话与设置等页后隐藏底栏
-  const hideTabs: boolean = desktop || hidePhoneTabs(loc.pathname);
-  const inSettings: boolean = isSettingsPath(loc.pathname);
-  const showSide: boolean = desktop && !inSettings;
-  // 页面在后台时常驻动画停下（.bg）。深浅色不在这里订阅（换主题由 store.ts 直接切 .cv 的 class，外壳不重画），画 className 时现读一次
-  const [bg, setBg] = useState<boolean>(() => typeof document !== 'undefined' && document.visibilityState === 'hidden');
-  useEffect(() => {
-    const on = (): void => setBg(document.visibilityState === 'hidden');
-    document.addEventListener('visibilitychange', on);
-    return () => document.removeEventListener('visibilitychange', on);
-  }, []);
-  // 平台浮标在页面右下角时挂 has-plat-badge 并同步实测占底高度 --wm-inset（platformBadge.ts）；点掉浮标后立即回收
-  const badgeOn: boolean = useBadgeOn();
-  const badgeInset: number = useBadgeInset();
-  const shellStyle: React.CSSProperties | undefined = badgeOn && badgeInset > 0
-    ? ({ '--wm-inset': `${badgeInset}px` } as React.CSSProperties)
-    : undefined;
-  const cls: string = `cv${getUi().light ? ' light' : ''}${desktop ? '' : ' m'}${desktop && !wide ? ' narrow' : ''}${hideTabs ? ' notabs' : ''}${badgeOn ? ' has-plat-badge' : ''}${booting ? ' cv-boot' : ''}${bg ? ' bg' : ''}${isKeyboardOpen() ? ' kb-open' : ''}`;
-  const dynamicKeep = useMemo<KeepDynamicSpec | undefined>(() => {
-    if (!desktop) return undefined;
-    return {
-      slot: dynamicSlotOf,
-      max: 6,
-      evict: closedWorkTabs,
-      render: renderDynamicSlot,
-    };
-  }, [desktop, closedWorkTabs]);
-
-  const syncUrlFromSplit = useCallback((next: PaneLayoutStateV2, replace = false): void => {
-    const focusedTarget: PaneTarget = focusedPaneOf(next).target;
-    const nextUrl: string = paneTargetPath(focusedTarget);
-    const curUrl: string = paneTargetHash(focusedTarget)
-      ? `${loc.pathname}${loc.search}${loc.hash}`
-      : `${loc.pathname}${loc.search}`;
-    if (nextUrl !== curUrl) {
-      void navigate(nextUrl, replace ? { replace: true } : undefined);
-    }
-  }, [loc.pathname, loc.search, loc.hash, navigate]);
-
-  const onOpenInSplit = useCallback((target: PaneTarget): boolean => {
-    const beforeFocusedId: string = getPaneLayout().focusedGroupId;
-    const wt: WorkTab | null = targetToWorkTab(target);
-    if (wt) {
-      const hint = wt.type === 'topic' ? readTopicHint(wt.key) : null;
-      openWorkTabPermanent(hint ? { ...wt, title: formatUnsyncedTabTitle(hint) } : wt);
-    }
-    if (viewportWidth > 0 && viewportWidth < MIN_SPLIT_VIEWPORT_W) {
-      const res = openTargetInGroup(target);
-      syncUrlFromSplit(res.state);
-      return false;
-    }
-    const next: PaneLayoutStateV2 = openTargetBeside(target);
-    syncUrlFromSplit(next);
-    return paneViewOf(next, viewportWidth) === 'split' && next.focusedGroupId !== beforeFocusedId;
-  }, [syncUrlFromSplit, viewportWidth]);
-
-  // 全局 Option/Alt + 点击任何站内工作链接直接分屏打开（侧栏、看板、问题卡上下文、对话内 T 号链接通用）
-  const onShellClickCapture = useCallback((e: React.MouseEvent<HTMLDivElement>): void => {
-    if (!desktop || !e.altKey || e.metaKey || e.ctrlKey || e.shiftKey || e.button !== 0) return;
-    const a: HTMLAnchorElement | null = (e.target as Element | null)?.closest<HTMLAnchorElement>('a[href]') ?? null;
-    if (!a) return;
-    const parsedPath = appPathFromAnchor(a);
-    if (!parsedPath) return;
-    const target: PaneTarget | null = parsePaneTarget(parsedPath.pathname, parsedPath.search, parsedPath.hash);
-    if (!target) return;
-    if (target.kind === 'topic') {
-      const hint = parseTopicHintFromDataset(a.dataset);
-      if (hint) rememberTopicHint(target.key, hint);
-    }
-    e.preventDefault();
-    e.stopPropagation();
-    cancelPendingGo();
-    clearIntent();
-    onOpenInSplit(target);
-  }, [desktop, onOpenInSplit]);
-
-  // 为桌面端构造可见分组的槽位列表与平铺舞台（每个分组按二叉树几何绝对定位，切换布局只换位置不换父节点）；手机端完全传 undefined 保持零改动
-  const splitStageBundle = useMemo<{ visibleSlots?: VisiblePaneSlot[]; stage?: KeepStageProps }>(() => {
-    if (!desktop) return {};
-    const useSplitStage: boolean = !inSettings && isSplittableRoute(loc.pathname);
-    const view = useSplitStage ? paneViewOf(paneState, viewportWidth) : 'single';
-    const inSplitVisual: boolean = view !== 'single';
-    const visGroups: PaneLeaf[] = useSplitStage ? visibleGroupsOf(paneState, viewportWidth) : [];
-    const visPanes: PaneSlot[] = useSplitStage ? visiblePanesOf(paneState, viewportWidth) : [];
-    const geometry = view === 'split' ? paneGeometry(paneState.root) : null;
-    const boxOf = new Map<string, PaneBoxCss>(geometry ? geometry.leaves.map((l) => [l.id, l.css]) : []);
-
-    const makePaneNav = (pane: PaneSlot) => (to: To | number, options?: NavigateOptions): void => {
-      if (typeof to === 'number') {
-        void navigate(to);
-        return;
-      }
-      const rawPath: string = typeof to === 'string'
-        ? to
-        : `${to.pathname ?? paneTargetPathname(pane.target)}${to.search ?? ''}${to.hash ?? ''}`;
-      const resolved: string = rawPath.startsWith('?')
-        ? `${paneTargetPathname(pane.target)}${rawPath}`
-        : rawPath;
-      const target: PaneTarget | null = parsePaneTarget(resolved);
-      if (!target) {
-        void navigate(to, options);
-        return;
-      }
-      const wt: WorkTab | null = targetToWorkTab(target);
-      const samePaneTarget: boolean = paneTargetId(target) === paneTargetId(pane.target);
-      if (wt && !(samePaneTarget && options?.replace)) openWorkTabPermanent(wt);
-      const silentUnfocused: boolean = pane.id !== paneState.focusedGroupId && Boolean(options?.replace);
-      const res = openTargetInGroup(target, {
-        groupId: pane.id,
-        flash: !silentUnfocused,
-        preserveFocus: silentUnfocused,
-      });
-      if (!silentUnfocused) {
-        syncUrlFromSplit(res.state, Boolean(options?.replace));
-      }
-    };
-
-    const navByGroupId = new Map<string, (to: To | number, options?: NavigateOptions) => void>();
-    const paneByGroupId = new Map<string, PaneSlot>();
-    for (const pane of visPanes) {
-      paneByGroupId.set(pane.id, pane);
-      navByGroupId.set(pane.id, makePaneNav(pane));
-    }
-
-    const slots: VisiblePaneSlot[] | undefined = useSplitStage
-      ? visPanes.map((pane: PaneSlot, idx: number): VisiblePaneSlot => {
-          const isFocused: boolean = pane.id === paneState.focusedGroupId;
-          const onFocusPane = (): void => {
-            if (!inSplitVisual || pane.id === paneState.focusedGroupId) return;
-            syncUrlFromSplit(focusPaneGroup(pane.id), true);
-          };
-          return {
-            slotKey: paneSlotKey(pane.target),
-            paneId: pane.id,
-            paneIndex: idx + 1,
-            inSplit: inSplitVisual,
-            focused: isFocused,
-            corner: cornerOfGroup(paneState, pane.id, viewportWidth),
-            flashSeq: paneState.flashGroupId === pane.id ? paneState.flashSeq : undefined,
-            location: resolvePaneLocation(pane, paneState.focusedGroupId, loc, paneLocCache.current),
-            how,
-            style: view === 'split' ? boxOf.get(pane.id) : view === 'maximized' ? FULL_BOX : undefined,
-            onFocus: onFocusPane,
-            navigateInPane: navByGroupId.get(pane.id),
-            openInSplit: onOpenInSplit,
-            overlay: <SplitDropOverlay paneId={pane.id} />,
-          };
-        })
-      : undefined;
-
-    // 每窗格独立 38px 标签栏：单屏（含 /new、/search 等非分屏页）在舞台顶占 38px，多屏按二叉树几何与各自窗格同变量绝对定位
-    const stageTabs: React.ReactNode = inSettings
-      ? null
-      : useSplitStage
-        ? visGroups.map((leaf: PaneLeaf) => {
-            const box: PaneBoxCss | undefined = view === 'split' ? boxOf.get(leaf.id) : view === 'maximized' ? FULL_BOX : undefined;
-            const barStyle: React.CSSProperties | undefined = box
-              ? { left: box.left, top: box.top, width: box.width }
-              : undefined;
-            const pane: PaneSlot | undefined = paneByGroupId.get(leaf.id);
-            return (
-              <PaneTabBar
-                key={leaf.id}
-                leaf={leaf}
-                focused={leaf.id === paneState.focusedGroupId}
-                multiGroup={inSplitVisual}
-                maximized={view === 'maximized'}
-                flashSeq={paneState.flashGroupId === leaf.id ? paneState.flashSeq : undefined}
-                style={barStyle}
-                paneNav={navByGroupId.get(leaf.id)}
-                onSwitchProjectSub={pane?.target.kind === 'project' ? (sub: string) => {
-                  if (pane.target.kind !== 'project') return;
-                  const updated: PaneTarget = sub ? { kind: 'project', key: pane.target.key, sub } : { kind: 'project', key: pane.target.key };
-                  const res = openTargetInGroup(updated, { groupId: pane.id, flash: false });
-                  syncUrlFromSplit(res.state);
-                } : undefined}
-              />
-            );
-          })
-        : (
-          <PaneTabBar
-            key={focusedLeafOf(paneState).id}
-            leaf={focusedLeafOf(paneState)}
-            focused
-            multiGroup={false}
-            maximized={false}
-            nonSplitPage
-          />
-        );
-
-    // 每次劈分的比例挂成舞台上的 CSS 变量，各分组的位置用它们算；拖分割线时只改变量，不重画
-    const stageStyle: React.CSSProperties | undefined = geometry
-      ? (Object.fromEntries(geometry.sashes.map((sh) => [splitRatioVar(sh.id), String(sh.ratio)])) as React.CSSProperties)
-      : undefined;
-
-    const stageClass: string = view === 'split'
-      ? 'sp-stage is-split'
-      : view === 'maximized'
-        ? 'sp-stage is-split is-max'
-        : 'sp-stage is-single';
-
-    const onStageDragOver: React.DragEventHandler<HTMLDivElement> = (e) => {
-      const pending = getPendingHtmlDrag();
-      if (!pending) return;
-      e.preventDefault();
-      e.dataTransfer.dropEffect = 'copy';
-      setSplitDrag({
-        target: pending.target,
-        label: pending.label,
-        ...dragHoverAt(pending.target, e.clientX, e.clientY),
-        clientX: e.clientX,
-        clientY: e.clientY,
-      });
-    };
-
-    const onStageDragLeave: React.DragEventHandler<HTMLDivElement> = (e) => {
-      if (!getPendingHtmlDrag()) return;
-      const rel = e.relatedTarget as Node | null;
-      if (rel && stageRef.current?.contains(rel)) return;
-      setSplitDrag(null);
-    };
-
-    const onStageDrop: React.DragEventHandler<HTMLDivElement> = (e) => {
-      const pending = getPendingHtmlDrag();
-      let target: PaneTarget | null = pending?.target ?? null;
-      if (!target) {
-        const raw: string = e.dataTransfer.getData('application/x-covey-pane');
-        if (raw) {
-          try {
-            target = parseTargetObj(JSON.parse(raw));
-          } catch {
-            target = null;
-          }
-        }
-      }
-      setPendingHtmlDrag(null);
-      setSplitDrag(null);
-      if (!target) return;
-      e.preventDefault();
-      e.stopPropagation();
-      const hover = dragHoverAt(target, e.clientX, e.clientY);
-      if (hover.tabInsert) {
-        const before = getPaneLayout();
-        const next = dropOnTabBar(target, hover.tabInsert.groupId, hover.tabInsert.index);
-        notifyEvictedTabs(before, next, snapDataRef.current);
-        syncUrlFromSplit(next);
-        return;
-      }
-      if (!hover.hoverGroupId || !hover.hoverZone || !hover.plan) return;
-      const before = getPaneLayout();
-      const next = dropOnPaneGroup(target, hover.hoverGroupId, hover.hoverZone);
-      notifyEvictedTabs(before, next, snapDataRef.current);
-      syncUrlFromSplit(next);
-    };
-
-    return {
-      visibleSlots: slots,
-      stage: {
-        className: stageClass,
-        style: stageStyle,
-        stageRef,
-        tabs: stageTabs,
-        extras: view === 'split' ? <SplitSashes root={paneState.root} stageRef={stageRef} /> : null,
-        onDragOver: onStageDragOver,
-        onDragLeave: onStageDragLeave,
-        onDrop: onStageDrop,
-      },
-    };
-  }, [desktop, inSettings, loc, how, paneState, viewportWidth, navigate, syncUrlFromSplit, onOpenInSplit]);
-  if (isLoading && !isDirectApp) {
-    // 首屏骨架按设备与页面结构画（设置页不画侧栏、工作区留出 40px 标签栏占位），避免加载完后主区跳动
+  const cls: string = `${themeClass(ui)}${desktop ? '' : ' m'}${inFeishu ? ' in-feishu' : ''}${kbOpen ? ' kb-open' : ''}${staleWordsLine ? ' has-stale' : ''}`;
+  // 数据还没到：在取，或没网时请求挂着（这时不算“在载入”，以前会落到各页自己的空白上）
+  if (isLoading || (!data && !isError)) {
     return (
-      <div className={cls} style={shellStyle} data-testid="first-load">
+      <div className={cls} data-testid="first-load">
         <div className="app">
-          {showSide ? (
-            <div className={`side${sideMini ? ' mini' : ''}`} style={{ gap: 12, paddingTop: 16 }}>
-              <Skeleton className="h-6 w-24 animate-none" />
-              <Skeleton className="h-8 w-full animate-none" />
-              <Skeleton className="h-7 w-full animate-none" />
-              <Skeleton className="h-7 w-3/4 animate-none" />
+          {desktop ? (
+            <>
+              {ui.collapsed ? (
+                <div className="side mini" style={{ gap: 12, paddingTop: 16 }}>
+                  <Skeleton className="h-8 w-8" />
+                </div>
+              ) : (
+                <div className="side" style={{ gap: 12, paddingTop: 16, width: savedSideW() }}>
+                  <Skeleton className="h-6 w-24" />
+                  <Skeleton className="h-8 w-full" />
+                  <Skeleton className="h-7 w-full" />
+                  <Skeleton className="h-7 w-3/4" />
+                </div>
+              )}
+              <div className="main" />
+            </>
+          ) : (
+            // 手机没有侧栏：骨架也是单栏（顶栏一行、几行内容），载入后不整页换版式
+            <div className="main" style={{ padding: '14px 14px 0', display: 'flex', flexDirection: 'column', gap: 12 }}>
+              <Skeleton className="h-7 w-32" />
+              <Skeleton className="h-24 w-full" />
+              <Skeleton className="h-10 w-full" />
+              <Skeleton className="h-10 w-full" />
+              <Skeleton className="h-10 w-3/4" />
             </div>
-          ) : null}
-          <main className="main">
-            {showSide ? <div className="ptb" aria-hidden="true" /> : null}
-            <div className={desktop ? 'hd' : 'mtop'}>
-              <Skeleton className="h-5 w-24 animate-none" />
-            </div>
-            <div className="boot">
-              <Skeleton className="h-32 w-full animate-none" />
-              <Skeleton className="h-20 w-full animate-none" />
-              <Skeleton className="h-20 w-full animate-none" />
-            </div>
-          </main>
+          )}
+          {fetchStatus === 'paused' ? <p className="first-note" role="status">没有网络，连上后会自动载入。</p> : null}
         </div>
-        <Toaster />
       </div>
     );
   }
-  if (isError && !data && !isDirectApp) {
+  if (isError && !data) {
     return (
-      <div className={cls} style={shellStyle}>
-        <div role="alert" style={{ display: 'grid', placeContent: 'center', justifyItems: 'center', height: '100dvh', gap: 10, padding: 24, textAlign: 'center' }}>
-          <b style={{ fontSize: 16, color: 'var(--t1)' }}>工作台的数据没读到</b>
-          <p style={{ color: 'var(--t2)', maxWidth: 420, margin: 0 }}>{loadErrorText(error)}。看板和话题暂时出不来；飞书里的话题照常，不受影响。</p>
-          <p style={{ color: 'var(--t3)', maxWidth: 420, margin: 0 }}>点“重试”再读一次；一直不行，检查一下本机 Covey 服务是否在运行，或稍后刷新重试。</p>
-          <Button variant="secondary" size="sm" onClick={() => refetch()}>
+      <div className={cls}>
+        <div style={{ display: 'grid', placeItems: 'center', height: '100dvh', gap: 12, textAlign: 'center' }}>
+          <p style={{ color: 'var(--fail)' }}>{errorText(error)}</p>
+          {/* 原生按钮加站里的 .btn：全站只有这一处用 ui/button，它把 radix 的 Slot 和 cva 带进了首屏包（T86 体检第 13 条） */}
+          <button type="button" className="btn sm" onClick={() => void refetch()}>
             重试
-          </Button>
+          </button>
         </div>
-        <Toaster />
       </div>
     );
   }
   return (
-    <div className={cls} style={shellStyle} onClickCapture={onShellClickCapture}>
-      <div className="app">
-        {showSide ? <SideArea /> : null}
-        <main className="main" ref={pageRef}>
-          {showSide ? <PaneShortcuts /> : null}
-          <NavProgress />
-          <OfflineBar />
-          <div className={`ws-body${inSettings ? ' is-settings' : ''}`} data-testid="workspace-body">
-            <KeepAlivePool
-              specs={desktop ? KEEP_DESKTOP : KEEP_PHONE}
-              dynamic={dynamicKeep}
-              location={loc}
-              how={how}
-              fallback={<Outlet />}
-              visibleSlots={splitStageBundle.visibleSlots}
-              stage={splitStageBundle.stage}
-            />
-            {desktop ? <GlobalNoteRail hidden={inSettings} /> : null}
-          </div>
+    <div className={cls}>
+      <div
+        className="app"
+        data-platform-badge={(!desktop && gap.right > 0) || undefined}
+        style={{ '--badge-right': `${gap.right}px`, '--badge-bottom': `${gap.bottom}px` } as React.CSSProperties}
+      >
+        {desktop ? <Sidebar mini={ui.collapsed} onSearch={openSearch} /> : null}
+        <main className="main">
+          {staleWordsLine ? <StaleBar words={staleWordsLine} onRetry={() => void refetch()} /> : null}
+          <Outlet />
         </main>
-        {!desktop && !hideTabs ? <TabBar /> : null}
+        {!desktop && (drawerReady || ui.menu) ? (
+          <>
+            <div className={`scrim${ui.menu ? ' open' : ''}`} onClick={() => setMenu(false)} />
+            <Sidebar mini={false} drawer open={ui.menu} onSearch={openSearch} />
+          </>
+        ) : null}
+        {desktop ? null : <TabBar />}
       </div>
-      <ProjectAvatarPicker />
-      <AvatarLightbox />
-      <QuickSwitch />
-      <BrowserShellSync desktop={desktop} viewportWidth={viewportWidth} snapRef={snapDataRef} />
-      {desktop ? <SplitDragGhost /> : null}
-      {desktop ? null : <PhoneActionSheet />}
-      <Toaster />
+      <QuotaOrb />
+      <FilePreviewDrawer />
+      <ProjectMoveConfirm />
+      {searchOpen ? <SearchDialog onClose={() => setSearchOpen(false)} /> : null}
     </div>
   );
 };
 
 export default Shell;
-// 页头和同步点搬进了 Head.tsx、Sidebar.tsx（T1171）：页面照旧从这里取，它们留在外壳这一包里
-export { Head } from './Head';
-export { SyncDot } from './Sidebar';
+export { Plus };
+

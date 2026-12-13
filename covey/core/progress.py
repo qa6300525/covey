@@ -1,7 +1,7 @@
 """A running turn's progress worked out in one place (``progress``), for every reader that says how a turn is going: the
 task card's status line and 任务详情 (core/longtask.py, core/status_line.py, cards/streaming.py), the pinned board's
-status cards (app/panels/status_cards.py), 手上的事 (app/panels/overview.py), 早晚汇总 (app/panels/digest.py), the butler's snapshot
-(app/butler/butler.py) and the web page (app/web/web_sync.py, topic.data ``progress``).
+status cards (app/status_cards.py), 手上的事 (app/overview.py), 早晚汇总 (app/digest.py), the butler's snapshot
+(app/butler.py) and the web page (app/web_sync.py, topic.data ``progress``).
 
 ``progress(record, checkpoint=..., trace=..., history=..., now=...)`` is a pure function of a job record, the turn's
 checkpoint and its execution trace (a core/trace.py ToolTrace or its snapshot), and the 用时 of the topic's earlier
@@ -12,7 +12,7 @@ slow_step, maybe_stuck, command}:
 - ``plan_done``, ``plan_total``: the checkpoint's steps done and listed (core/checkpoint.py checkpoint_steps), None
   without steps;
 - ``last_activity_at``, ``last_activity``: when the turn last moved (epoch seconds) and what it did then in a few words
-  (``activity_words``: 在跑测试, 在读 app/turns/runs.py, 改了 cards.py; never a command line): the trace's newest step, or
+  (``activity_words``: 在跑测试, 在读 app/runs.py, 改了 cards.py; never a command line): the trace's newest step, or
   what the task monitor kept on the record (``last_activity_at``, ``last_activity``, written by core/longtask.py with
   streamed text and the model's requests counted too); a record of an older task runner has neither, and its last
   progress is its last health check less ``last_progress_age_seconds``. None and '' when nothing is known;
@@ -29,13 +29,10 @@ slow_step, maybe_stuck, command}:
   steps, from 1), since (epoch seconds: when the step before it ended), seconds (it has taken so far), usual (the
   average step)}, seconds to the minute; else None. The readers say it instead of an estimate (``slow_words``);
 - ``maybe_stuck``: a turn running (not queued, stopping or waiting for an answer) whose last activity is known and
-  ``stuck_seconds`` ago or more (COVEY_PROGRESS_STUCK_MINUTES, 30 by default). A running command does not exempt the
-  turn indefinitely: while it produces new output or activity within ``stuck_seconds`` it stays not stuck, and once
-  silent for ``stuck_seconds`` or more it is marked ``maybe_stuck`` (never auto-killed);
+  ``stuck_seconds`` ago or more (COVEY_PROGRESS_STUCK_MINUTES, 30 by default), unless it waits for a command;
 - ``command``: {since, seconds (to the minute), long (it has run ``stuck_seconds`` or more)} while the newest step is a
   command still running (``running_command``; from the trace, else from the record's ``command_since`` that the task
-  monitor keeps): kept alongside ``maybe_stuck`` so readers say it waits for the command (``command_words``) and auto-unstick
-  never kills a running command. Not held
+  monitor keeps): that turn is never ``maybe_stuck``, the readers say it waits for the command (``command_words``). Not held
   once the Bridge knows the backend process has exited (the record's ``process_alive`` False: a command whose end was never
   recorded would else hold the turn for ever), nor when the record's last health check is older than COMMAND_FRESH (the task
   runner is gone), nor for a turn waiting for an answer or not running; the key is left out otherwise (a result without it is as before: the web page's progress).
@@ -50,6 +47,7 @@ import re
 import statistics
 import time
 
+from covey.core import env as cenv
 from covey.core.trace import BRIDGE_NOTE
 from covey.core.checkpoint import checkpoint_steps, current_step
 from covey.core.metrics import run_seconds, run_start, timings_of
@@ -57,7 +55,9 @@ from covey.core.state import epoch_seconds
 from covey.core.text import command_kind
 from covey.core.turn_words import UNSET_PHASES
 
+STUCK_ENV = "COVEY_PROGRESS_STUCK_MINUTES"
 STUCK_MINUTES = 30
+STUCK_RANGE = (1, 1440)
 MIN_HISTORY = 3  # Earlier turns of the topic the estimate is put towards (``estimate``).
 MIN_DONE = 2  # Steps done for an estimate without that history.
 MIN_ELAPSED = 60  # No estimate in a turn's first minute.
@@ -78,13 +78,20 @@ TITLE_KINDS = {"读取文件": "查看代码", "查找文件": "查看代码", "
 COMMAND_TITLES = {"执行命令", "后台命令", "启动后台命令"}
 FILE_TITLES = {"读取文件": "读", "修改文件": "改", "写入文件": "写", "edit": "改"}
 AGENT_WORDS = {"running": "开始了", "pendingInit": "开始了", "completed": "做完了", "errored": "出错了",
-               "interrupted": "停了", "cancelled": "停了"}
+               "interrupted": "中断了", "cancelled": "中断了"}
 RUNNING_STATUSES = ("running",)  # A record's status that can be stuck: not queued, stopping or waiting.
 
 
 def stuck_seconds(environ=None) -> int:
-    """How long a running turn may go without activity before it is marked maybe_stuck, in seconds."""
-    return STUCK_MINUTES * 60
+    """COVEY_PROGRESS_STUCK_MINUTES (STUCK_MINUTES when unset or not a whole number in STUCK_RANGE) in seconds."""
+    raw = str(cenv.get(STUCK_ENV, "", environ) or "").strip()
+    try:
+        minutes = int(raw)
+    except ValueError:
+        minutes = STUCK_MINUTES
+    if not STUCK_RANGE[0] <= minutes <= STUCK_RANGE[1]:
+        minutes = STUCK_MINUTES
+    return minutes * 60
 
 
 def _number(value):
@@ -101,13 +108,13 @@ def _cut(text, limit) -> str:
 
 
 def _short_path(path) -> str:
-    """A path's last two parts (app/turns/runs.py), its first file of a list of several."""
+    """A path's last two parts (app/runs.py), its first file of a list of several."""
     path = _plain(path).split(", ")[0].rstrip("/")
     return "/".join(path.split("/")[-2:]) if path else ""
 
 
 def activity_words(step) -> str:
-    """What a trace ``step`` did in a few words: 在跑测试 while it runs, 跑了测试 once it ended, 读 app/turns/runs.py with the file a
+    """What a trace ``step`` did in a few words: 在跑测试 while it runs, 跑了测试 once it ended, 读 app/runs.py with the file a
     file tool named, the model's own purpose for a command whose kind says no more (在跑命令：装依赖); never the command.
     A note is 更新了进展说明 (its title)."""
     if not isinstance(step, dict):
@@ -149,7 +156,7 @@ def newest_activity(trace, now=None):
     """(epoch seconds, words) of the trace's newest step anywhere in it, a sub-task's start or end too: a step's start or,
     once it ended, its end; (None, '') without one. A sub-task's own step names it (子任务「标注」在跑测试). The Bridge's
     own lines (BRIDGE_NOTE: "机器人 09:32 重启过", a reminder it sent) are none: a restart made a turn silent for 13 hours
-    read 100 minutes, and put off what waits for its silence (app/butler/unstick.py), T1167."""
+    read 100 minutes, and put off what waits for its silence (app/unstick.py), T1167."""
     stamp, words, _ = _newest(trace, now)
     return stamp, words
 
@@ -352,11 +359,8 @@ def progress(record, *, checkpoint=None, trace=None, history=(), now=None, stuck
     status = str(record.get("status") or "")
     stuck_after = stuck_seconds() if stuck_after is None else stuck_after
     command = _command(record, trace, now, stuck_after) if status in RUNNING_STATUSES and not waiting else None
-    # Only from a known last activity: a record the task monitor never wrote says nothing of it.
-    # A running command no longer holds a permanent exemption: with recent output/activity (now - at < stuck_after)
-    # it stays not stuck; once silent for stuck_after or more, maybe_stuck turns True (command stays set so auto-unstick
-    # never kills a running command).
-    stuck = bool(status in RUNNING_STATUSES and not waiting and at is not None
+    # Only from a known last activity: a record the task monitor never wrote says nothing of it. Never while a command runs.
+    stuck = bool(status in RUNNING_STATUSES and not waiting and command is None and at is not None
                  and now - at >= stuck_after)
     eta, slow = (estimate(elapsed, steps, record.get("step_times"), now, history) if status in RUNNING_STATUSES
                  else (None, None))

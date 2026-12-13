@@ -1,13 +1,12 @@
 // 自托管的纯逻辑：对照码、UA 解析、频控、cookie、令牌哈希、密钥比较（server/selfhost/auth.logic.ts、config.ts）
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, utimesSync, rmSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, utimesSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  CODE_ALPHABET, CODE_LENGTH, LoginLimiter, agentLabel, bearerOk, buildCookie, clearCookie, consumePairToken,
-  discoverDataHome, inferFeishuEnabledFromManifests, isLoopback, loginStateOf,
-  newLoginCode, newToken, pairFileCandidates, parseCookies, parseUserAgent, safeEqual, sha256Hex,
+  CODE_ALPHABET, CODE_LENGTH, LoginLimiter, agentLabel, bearerOk, buildCookie, clearCookie, isLoopback, loginStateOf,
+  newLoginCode, newToken, parseCookies, parseUserAgent, safeEqual, sha256Hex,
 } from '../server/selfhost/auth.logic.ts';
 import { isApiPath, isLoginRoute, isOpenapiPath, openapiGuard, openapiNodeOfPath } from '../server/selfhost/guards.ts';
 import { KeySource, NodeKeySource, databaseUrlOf, loadConfig, parseNodeKeys } from '../server/selfhost/config.ts';
@@ -98,10 +97,7 @@ test('回环判断', () => {
   for (const a of ['198.51.100.1', '203.0.113.2', '::ffff:198.51.100.1', '', undefined, '128.0.0.1']) assert.equal(isLoopback(a), false, String(a));
 });
 
-test('不需登录的只有查询登录模式、发起和轮询登录', () => {
-  assert.equal(isLoginRoute('GET', '/api/auth/mode'), true);
-  assert.equal(isLoginRoute('GET', '/API/AUTH/mode/'), true);
-  assert.equal(isLoginRoute('POST', '/api/auth/mode'), false);
+test('不需登录的只有发起和轮询登录', () => {
   assert.equal(isLoginRoute('POST', '/api/auth/login-requests'), true);
   assert.equal(isLoginRoute('GET', '/api/auth/login-requests/abc'), true);
   assert.equal(isLoginRoute('GET', '/api/auth/sessions'), false);
@@ -159,85 +155,40 @@ test('外部库：DATABASE_URL 优先，没设时读连接串文件（文件没�
   }
 });
 
-test('自托管设备列表支持退出当前设备：调用 POST /api/auth/logout 并清空本地引导与缓存', () => {
-  const panel = readFileSync(new URL('../client/src/selfhost/SessionsPanel.tsx', import.meta.url), 'utf8');
-  assert.match(panel, /退出当前设备/u);
-  assert.match(panel, /\/api\/auth\/logout/u);
-  assert.match(panel, /dropBoot\(\)/u);
-  assert.match(panel, /clearStored\(\)/u);
-  assert.match(panel, /feishu_enabled === false/u);
-  assert.match(panel, /需重新在终端确认登录/u);
-});
+test('WakeHub：发件长轮询与回执等待在同进程 0ms 唤醒，支持超时与取消', async () => {
+  const { WakeHub } = await import('../server/modules/workbench/workbench.wake.logic.ts');
+  const wake = new WakeHub();
+  const g0 = wake.generation();
+  assert.equal(g0, 0);
 
-test('纯网页一次性 /pair 令牌发现、原子消费与清单飞书模式推断', () => {
-  const root = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'sh-pair-'));
-  try {
-    const dbDir = join(root, 'web', 'db');
-    const keyFile = join(root, 'web', 'web-openapi.key');
-    const stateDir = join(root, 'harness-custom');
-    mkdirSync(dbDir, { recursive: true });
-    mkdirSync(join(stateDir, 'web'), { recursive: true });
-    mkdirSync(join(root, 'bridge-services', 'services'), { recursive: true });
+  // 1) notifyInbox 立即唤醒 waitForInboxSince
+  const t0 = Date.now();
+  const waitInbox = wake.waitForInboxSince(g0, 3000);
+  setTimeout(() => wake.notifyInbox(), 15);
+  const g1 = await waitInbox;
+  assert.equal(g1, 1);
+  assert.ok(Date.now() - t0 < 500, 'inbox waiter woke immediately');
 
-    assert.equal(discoverDataHome(dbDir, keyFile), root);
-    assert.equal(inferFeishuEnabledFromManifests(dbDir, keyFile), null);
+  // 已落后于最新代次时立即返回，不会死循环或空等
+  const gFast = await wake.waitForInboxSince(g0, 3000);
+  assert.equal(gFast, 1);
 
-    // 写入纯网页服务清单（profile 为空且命令无飞书参数）
-    writeFileSync(join(root, 'bridge-services', 'services', 's1.json'), JSON.stringify({
-      id: 's1',
-      desired_state: 'running',
-      state_dir: stateDir,
-      profile: '',
-      command: ['/usr/bin/python3', '-B', '/repo/bin/covey_bridge.py', '--harness', 'unified'],
-    }));
-    assert.equal(inferFeishuEnabledFromManifests(dbDir, keyFile), false);
+  // 2) notifyAck 立即唤醒 waitForAck 并缓存最近结果
+  const tAck = Date.now();
+  const waitAck = wake.waitForAck('op-fp-1', 3000);
+  setTimeout(() => wake.notifyAck('op-fp-1', { state: 'done', message: '{"kind":"text"}' }), 15);
+  const snap = await waitAck;
+  assert.deepEqual(snap, { state: 'done', message: '{"kind":"text"}' });
+  assert.ok(Date.now() - tAck < 500, 'ack waiter woke immediately');
+  assert.deepEqual(await wake.waitForAck('op-fp-1', 3000), { state: 'done', message: '{"kind":"text"}' });
 
-    const candidates = pairFileCandidates(dbDir, keyFile);
-    const pairFile = join(stateDir, 'web', 'pair-login.json');
-    assert.equal(candidates[0], pairFile);
-
-    const nowMs = 1_796_800_000_000;
-    const token = 'pair-one-time-token-test-12345';
-    writeFileSync(pairFile, JSON.stringify({
-      schema_version: 1,
-      kind: 'web_pair',
-      sha256: sha256Hex(token),
-      issued_at: nowMs / 1000,
-      expires_at: nowMs / 1000 + 3600,
-      used_at: null,
-    }));
-
-    assert.deepEqual(consumePairToken(candidates, '   ', nowMs), { ok: false, reason: 'missing' });
-    assert.deepEqual(consumePairToken(candidates, 'wrong-token', nowMs), { ok: false, reason: 'invalid' });
-    assert.deepEqual(consumePairToken(candidates, token, nowMs + 3601 * 1000), { ok: false, reason: 'expired' });
-    assert.deepEqual(consumePairToken(candidates, token, nowMs + 10_000), { ok: true, path: pairFile });
-    // 原子落盘 used_at 后不可重放
-    assert.deepEqual(consumePairToken(candidates, token, nowMs + 11_000), { ok: false, reason: 'used' });
-    const saved = JSON.parse(readFileSync(pairFile, 'utf8'));
-    assert.equal(typeof saved.used_at, 'number');
-
-    // 清单切为启用飞书机器人后推断返回 true
-    writeFileSync(join(root, 'bridge-services', 'services', 's1.json'), JSON.stringify({
-      id: 's1',
-      desired_state: 'running',
-      state_dir: stateDir,
-      profile: 'bot-main',
-      command: ['/usr/bin/python3', '-B', '/repo/bin/covey_bridge.py', '--profile', 'bot-main', '--app-id', 'cli_demo'],
-    }));
-    assert.equal(inferFeishuEnabledFromManifests(dbDir, keyFile), true);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test('自托管前端：/pair 登录完成后跳 / 避免白屏，无飞书登录页展示终端 4 位对照码命令', () => {
-  const container = readFileSync(new URL('../client/src/selfhost/AppContainer.tsx', import.meta.url), 'utf8');
-  assert.match(container, /window\.location\.replace\('\/'\)/u);
-  assert.match(container, /shouldReplaceToRoot/u);
-  const login = readFileSync(new URL('../client/src/selfhost/LoginPage.tsx', import.meta.url), 'utf8');
-  assert.match(login, /\/api\/auth\/mode/u);
-  assert.match(login, /covey web approve/u);
-  assert.match(login, /pair_error/u);
+  // 3) AbortSignal 提前取消等待
+  const ctrl = new AbortController();
+  const tAbort = Date.now();
+  const waitAborted = wake.waitForAck('op-never', 5000, ctrl.signal);
+  setTimeout(() => ctrl.abort(), 15);
+  assert.equal(await waitAborted, null);
+  assert.ok(Date.now() - tAbort < 500, 'abort cancelled wait immediately');
 });
 
 test('主副节点开放接口密钥隔离：NodeKeySource 热重载与 openapiGuard 路径限制', () => {
@@ -269,21 +220,26 @@ test('主副节点开放接口密钥隔离：NodeKeySource 热重载与 openapiG
       return { status, passed };
     };
 
+    // 主密钥：主节点只读接口和副节点同步接口全通
     assert.deepEqual(run('/openapi/sync/nodes', 'main-secret'), { status: 200, passed: true });
     assert.deepEqual(run('/openapi/sync/peers/topics', 'main-secret'), { status: 200, passed: true });
     assert.deepEqual(run('/openapi/node/win-pc/sync/inbox', 'main-secret'), { status: 200, passed: true });
 
+    // 副节点密钥：仅允许访问自己的 /openapi/node/win-pc/sync/*
     assert.deepEqual(run('/openapi/node/win-pc/sync/inbox', 'win-secret-1'), { status: 200, passed: true });
     assert.deepEqual(run('/openapi/node/win-pc/sync/upsert', 'win-secret-1'), { status: 200, passed: true });
 
+    // 副节点密钥反读主节点或越权读其他副节点 -> 403
     assert.deepEqual(run('/openapi/sync/nodes', 'win-secret-1'), { status: 403, passed: false });
     assert.deepEqual(run('/openapi/sync/peers/topics', 'win-secret-1'), { status: 403, passed: false });
     assert.deepEqual(run('/openapi/sync/upsert', 'win-secret-1'), { status: 403, passed: false });
     assert.deepEqual(run('/openapi/node/rubrics/sync/inbox', 'win-secret-1'), { status: 403, passed: false });
     assert.deepEqual(run('/openapi/selfhost/backup', 'win-secret-1'), { status: 403, passed: false });
 
+    // 错误密钥 -> 401
     assert.deepEqual(run('/openapi/node/win-pc/sync/inbox', 'wrong-key'), { status: 401, passed: false });
 
+    // 热重载副节点密钥文件
     writeFileSync(f, 'win-pc=win-secret-2\n');
     const later = new Date(Date.now() + 5000);
     utimesSync(f, later, later);

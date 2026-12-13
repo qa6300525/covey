@@ -12,9 +12,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from covey.app.butler import butler as session
+from covey.app import butler as session
 from covey.app import prompts
-from covey.core import butler_tool_specs, projects, schedules
+from covey.core import butler_tool_specs, projects
 
 CHAT = "oc_owner_dm"
 GROUP = ("waiting", "result", "running", "opened")
@@ -48,22 +48,10 @@ class AttachTest(unittest.TestCase):
         rows = self.groups()["projects"]
         # The ones on first, then stopped, folded away and finished (the order a long list is cut in).
         self.assertEqual(list(rows), ["aaa111", "ccc333", "bbb222", "ddd555"])
-        self.assertIn("做完，用户再说话会重开", rows["ddd555"])  # The owner's words for it still reach its lead (T574).
-        self.assertEqual(rows["aaa111"], "aaa111 · 迁移订单库 · 在做 · 目标：把订单库迁到新集群，周末前要有结果 第二行不要")
+        self.assertIn("做完，主人再说话会重开", rows["ddd555"])  # The owner's words for it still reach its lead (T574).
+        self.assertEqual(rows["aaa111"], "aaa111 · 迁移订单库 · 在做 · 目标：把订单库迁到新集群，周末前要有结果")
         self.assertIn("收起", rows["bbb222"])
         self.assertIn("停住", rows["ccc333"])
-
-    def test_a_project_row_reads_the_goal_the_lead_wrote_before_the_old_field(self):
-        self.make("aaa111", "迁移订单库", "老目标", lead_goal={"text": "负责人定的目标\n第二行", "at": 1.0})
-        self.make("bbb222", "整理周报", "每周一出周报")
-        rows = self.groups()["projects"]
-        self.assertTrue(rows["aaa111"].endswith("目标：负责人定的目标 第二行"), rows["aaa111"])
-        self.assertTrue(rows["bbb222"].endswith("目标：每周一出周报"), rows["bbb222"])
-
-    def test_the_rule_names_the_days_a_finished_project_stays_from_the_constant(self):
-        self.assertIn(f"{projects.DONE_SHOWN // 86400} 天内的专项还在快照里", prompts.PROJECT_RULE)
-        self.assertIs(session.DONE_SHOWN, projects.DONE_SHOWN)
-        self.assertEqual(projects.DONE_SHOWN, 14 * 86400)
 
     def test_a_long_list_shows_the_newest_on_first_and_points_to_projects_list_for_the_rest(self):
         for number in range(session.PROJECT_ROWS + 2):
@@ -95,29 +83,28 @@ class AttachTest(unittest.TestCase):
 
     def test_off_the_snapshot_has_no_projects_group_and_reads_as_before(self):
         self.make("aaa111", "迁移订单库", "迁库")
-        with mock.patch.dict(os.environ, {projects.ENV: "0"}):
+        with mock.patch.dict(os.environ, {projects.ENV: ""}):
             groups = self.groups()
             self.assertEqual(set(groups), set(GROUP))
             self.assertNotIn("专项", session.render_snapshot(groups, {}, full=True, at="t", receipts=True))
 
     def test_the_rule_is_there_only_with_the_projects_and_the_rules_around_it_do_not_change(self):
         on = prompts.butler_rules()
-        with mock.patch.dict(os.environ, {projects.ENV: "0"}):
+        with mock.patch.dict(os.environ, {projects.ENV: ""}):
             off = prompts.butler_rules()
             self.assertEqual(prompts.project_rules(), ())
         self.assertNotIn(prompts.PROJECT_RULE, off)
         self.assertNotIn(prompts.ASKED_RULE, off)
-        asked = prompts.ASKED_RULE + (prompts.ASKED_SCHEDULE if schedules.enabled() else "")
-        self.assertEqual(on.split("\n"), [*off.split("\n")[:-1], prompts.PROJECT_RULE, asked, off.split("\n")[-1]])
+        self.assertEqual(on.split("\n"), [*off.split("\n")[:-1], prompts.PROJECT_RULE, prompts.ASKED_RULE, off.split("\n")[-1]])
 
     def test_the_rule_and_the_tool_words_say_what_the_owner_decided_and_use_the_terms_list(self):
         rule = prompts.PROJECT_RULE
-        for word in ("project_send", "同一件事", "收起的会重开", "拿不准", "普通话题"):
+        for word in ("project_send", "同一件事", "重新展开", "拿不准", "普通话题", "这是 X 的事"):
             self.assertIn(word, rule)
         self.assertEqual(rule.count("\n"), 0)
         tools = {tool["name"]: tool for tool in butler_tool_specs.BUTLER_PROJECT_TOOLS}
-        self.assertIn("收起的会重开", tools["project_send"]["description"])
-        self.assertIn("专项里的话题只能经它转话", tools["project_send"]["description"])  # 拿不准 is the rule's.
+        self.assertIn("重新展开", tools["project_send"]["description"])
+        self.assertIn("拿不准", tools["project_send"]["description"])
         self.assertIn("收起", tools["projects_list"]["description"])
         for text in (rule, *(tool["description"] for tool in tools.values())):
             for old in ("方向", "专员", "长活", "快事", "线程"):
@@ -142,7 +129,7 @@ class BoardTest(AttachTest):
     a block each for the first SHOWN on, the rest and the folded ones a line each in one fold."""
 
     def view(self):
-        from covey.app.panels.digest import Digest
+        from covey.app.digest import Digest
 
         fake = SimpleNamespace(where=lambda chat: "", urls=lambda ctx, pairs: {}, pending=lambda ctx, chat: [])
         return Digest.projects_view(fake, SimpleNamespace(state_dir=self.state), CHAT,

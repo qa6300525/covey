@@ -12,12 +12,10 @@ from unittest import mock
 from support.cards import text_of, walk_dicts
 from support.world import TopicFixture
 
-from covey.app.answers import (ATTACHMENTS, NOTE_EMPTY, SKIPPED, UNANSWERED_NOTE, AnswerIncomplete, answer_fields,
-                               answer_message, given, skip_all_fields, submitted_answer, with_note)
+from covey.app.answers import NOTE_EMPTY, SKIPPED, UNANSWERED_NOTE, given, with_note
 from covey.app.card_actions import ACTIONS, moved_card_text
 from covey.cards.question_cards import (ASK_KIND, DRAFT, SET_ASIDE_KIND, SET_ASIDE_LABEL, SKIP_ALL_KIND, SUBMIT_LABEL, how_to_answer,
                                         question_card, question_element)
-from covey.core.attachments import ATTACHMENTS_HEADER, ATTACHMENTS_HINT, attachment_line
 from covey.core.jobs import find_job_record, upsert_job_record
 
 WORDS = "B 是什么意思？会动线上吗"
@@ -33,25 +31,9 @@ def checkpoint_question(**fields):
                           {"id": "note", "header": "补充", "question": "还有别的要求吗？"}], **fields}
 
 
-def files_block(*items):
-    """The attachments block the web page's files become (app/web/web_files.py with_files): (kind, path, name) each."""
-    counts = {"image": 0, "file": 0}
-    lines = [ATTACHMENTS_HEADER]
-    for kind, path, name in items:
-        counts[kind] += 1
-        lines.append(attachment_line(kind, counts[kind], path, name))
-    return "\n".join([*lines, ATTACHMENTS_HINT])
-
-
-SHOT = "/absolute/state/topics/t1/incoming_media/web-aaaaaaaaaaaaaaaa-shot.png"
-NOTES = "/absolute/state/topics/t1/incoming_media/web-bbbbbbbbbbbbbbbb-notes.md"
-
-
 def send_row(form):
-    """The form's send-row buttons (cards/question_cards.py _send_row): 提交回答, then 不处理 when offered (excluding option
-    buttons and the optional lightweight 交给你定 button above the answer box)."""
-    return [e for e in walk_dicts(form) if e.get("tag") == "button"
-            and not str(e.get("name") or "").startswith("pick_") and e.get("name") != "delegate"]
+    """The form's buttons that are no option (cards/question_cards.py _send_row): 提交回答, then 不处理 when offered."""
+    return [e for e in walk_dicts(form) if e.get("tag") == "button" and not str(e.get("name") or "").startswith("pick_")]
 
 
 class SendRowTest(unittest.TestCase):
@@ -129,66 +111,6 @@ class WithNoteTest(unittest.TestCase):
                 self.assertFalse(given(fields, 0))
 
 
-class AttachmentFieldsTest(unittest.TestCase):
-    """Files sent with an answer on the web page (data contract v100): kept apart from the words (ATTACHMENTS) so no card or
-    decision records a local path, and enough on their own to answer one question or to be the 补充说明 of a skip."""
-
-    FREE = {"questions": [{"id": "q1", "question": "哪里不对？"}]}
-    PICK = {"questions": [{"id": "q1", "question": "用哪种排版？", "options": [{"label": "表格"}, {"label": "列表"}]}]}
-    TWO = {"questions": checkpoint_question()["questions"]}
-
-    def test_files_alone_answer_a_single_question_with_their_line_never_a_path(self):
-        image = files_block(("image", SHOT, ""))
-        for record in (self.FREE, self.PICK):  # A written answer, or 都不合适，自己写 left empty on a question with options.
-            for answers in (None, {}):
-                with self.subTest(record=record["questions"][0]["question"], answers=answers):
-                    fields = answer_fields(record, answers, "", owner=True, attachments=image)
-                    self.assertEqual(fields, {"answer_0": "附件：图片 1 张", "supplement": "", ATTACHMENTS: image})
-        both = files_block(("image", SHOT, ""), ("file", NOTES, "notes.md"))
-        fields = answer_fields(self.FREE, {}, "", owner=True, attachments=both)
-        self.assertEqual(fields["answer_0"], "附件：图片 1 张、文件 1 个")
-        answers, response = submitted_answer(self.FREE, fields)
-        self.assertEqual(answers, {"q1": {"answers": ["附件：图片 1 张、文件 1 个"]}})
-        self.assertEqual(response, {"attachments": both})
-        shown, text, _ = answer_message({**self.FREE, **response}, answers, "", [])
-        self.assertNotIn("incoming_media", shown)  # What cards show: the line.
-        self.assertIn(f"`{SHOT}`", text)  # What the model reads: the paths too.
-        self.assertIn(f"`{NOTES}`", text)
-
-    def test_files_ride_with_what_was_written_or_picked(self):
-        both = files_block(("image", SHOT, ""), ("file", NOTES, "notes.md"))
-        self.assertEqual(answer_fields(self.FREE, {"q1": "标题错位了"}, "", owner=True, attachments=both),
-                         {"answer_0": "标题错位了", "supplement": "", ATTACHMENTS: both})
-        self.assertEqual(answer_fields(self.TWO, {"fmt": "表格", "note": "加一列"}, "", owner=True, attachments=both),
-                         {"option_0": "0", "answer_1": "加一列", "supplement": "", ATTACHMENTS: both})
-        self.assertEqual(answer_fields(self.TWO, {}, "看图", owner=True, attachments=both),
-                         {"skip_0": True, "skip_1": True, "supplement": "看图", ATTACHMENTS: both})
-
-    def test_several_questions_still_want_each_answered_or_a_note(self):
-        image = files_block(("image", SHOT, ""))
-        for answers in (None, {}, {"fmt": "表格"}):
-            with self.subTest(answers=answers), self.assertRaises(ValueError) as caught:
-                answer_fields(self.TWO, answers, "", owner=True, attachments=image)
-            self.assertIn("每题都要答", str(caught.exception))
-
-    def test_without_files_nothing_changes(self):
-        for attachments in ("", "  ", "只是一句话，不是附件块"):
-            with self.subTest(attachments=attachments), self.assertRaises(ValueError):
-                answer_fields(self.FREE, {}, "", owner=True, attachments=attachments)
-        self.assertEqual(answer_fields(self.FREE, {"q1": "好"}, "", owner=True, attachments=""), {"answer_0": "好", "supplement": ""})
-        with self.assertRaises(ValueError):  # The butler's proxy answer never takes files: as before.
-            answer_fields(self.FREE, {"q1": "好"}, "")
-
-    def test_skip_with_files_alone_makes_their_line_the_note(self):
-        image = files_block(("image", SHOT, ""))
-        fields = skip_all_fields(self.TWO["questions"], {"supplement": "", ATTACHMENTS: image})
-        self.assertEqual(fields, {"skip_0": True, "skip_1": True, "supplement": "附件：图片 1 张", ATTACHMENTS: image})
-        self.assertEqual(skip_all_fields(self.TWO["questions"], {"supplement": "看图", ATTACHMENTS: image})["supplement"], "看图")
-        for empty in ({"supplement": ""}, {"supplement": " ", ATTACHMENTS: ""}, {ATTACHMENTS: "不是附件块"}):
-            with self.subTest(empty), self.assertRaises(AnswerIncomplete):
-                skip_all_fields(self.TWO["questions"], empty)
-
-
 class SubmitTest(TopicFixture, unittest.TestCase):
     """A checkpoint's question whose turn ended (task #N waiting_user), answered from its card."""
 
@@ -251,32 +173,9 @@ class SubmitTest(TopicFixture, unittest.TestCase):
             with self.subTest(form):
                 self.click(form)
                 card = self.app.cards.repaint_browse_card.call_args.args[4]
-                self.assertIn("<font color='red'>●</font> 回答还没提交：" + words, text_of(card))
+                self.assertIn("⚠️ 回答还没提交：" + words, text_of(card))
                 self.assertEqual((self.saved()["status"], self.follow_up()), ("pending", []))
         self.app.questions.show_answer_notice.assert_not_called()
-
-    def test_files_sent_with_the_answer_reach_the_model_by_path_and_the_record_by_their_line(self):
-        shot = self.ctx_topic.history_path.parent / "incoming_media" / "web-aaaaaaaaaaaaaaaa-shot.png"
-        block = files_block(("image", str(shot), ""), ("file", str(shot.with_name("web-b-notes.md")), "notes.md"))
-        fields = answer_fields(self.record, {"fmt": "表格", "note": "加一列"}, "", owner=True, attachments=block)
-        self.app.questions.submit_answer(self.ctx_topic, "oc_chat", self.record["token"], fields, "web-op-1")
-        [job] = self.follow_up()
-        saved = self.saved()
-        self.assertEqual(saved["answers"], {"fmt": {"answers": ["表格"]}, "note": {"answers": ["加一列"]}})
-        self.assertEqual(saved["attachments"], block)
-        self.assertIn(block, job.prompt_text)  # The model reads the files where they were saved.
-        self.assertNotIn("incoming_media", json.dumps(saved["answers"], ensure_ascii=False))
-
-    def test_files_alone_answer_with_their_line_and_skip_the_questions_they_cannot_answer(self):
-        shot = self.ctx_topic.history_path.parent / "incoming_media" / "web-aaaaaaaaaaaaaaaa-shot.png"
-        block = files_block(("image", str(shot), ""))
-        fields = skip_all_fields(self.record["questions"], {"supplement": "", ATTACHMENTS: block})
-        self.app.questions.submit_answer(self.ctx_topic, "oc_chat", self.record["token"], fields, "web-op-2")
-        [job] = self.follow_up()
-        saved = self.saved()
-        self.assertEqual((saved["status"], saved["supplement"], saved["attachments"]), ("answered", "附件：图片 1 张", block))
-        self.assertIn("用户" + UNANSWERED_NOTE + "\n附件：图片 1 张", job.prompt_text)
-        self.assertIn(f"`{shot}`", job.prompt_text)
 
     def test_a_refusal_is_on_the_card_clicked_with_what_was_typed(self):
         """2026-11-22: a refusal went to a small card in the topic's thread, which the owner answering the copy at the top
@@ -307,7 +206,7 @@ class SubmitTest(TopicFixture, unittest.TestCase):
         # Empty: refused on the card, redrawn with 提交回答 alone; nothing saved.
         self.click({"supplement": ""}, kind=ASK_KIND)
         card = self.app.cards.repaint_browse_card.call_args.args[4]
-        self.assertIn("<font color='red'>●</font> " + NOTE_EMPTY, text_of(card))
+        self.assertIn("⚠️ " + NOTE_EMPTY, text_of(card))
         self.assertNotIn("先问一句", text_of(card).replace(NOTE_EMPTY, ""))
         self.assertEqual(self.saved()["status"], "pending")
         # What was picked does not count: the owner meant to ask, not to answer.
@@ -315,68 +214,6 @@ class SubmitTest(TopicFixture, unittest.TestCase):
         [job] = self.follow_up()
         self.assertEqual(self.saved()["answers"], {"fmt": {"answers": [SKIPPED]}, "note": {"answers": [SKIPPED]}})
         self.assertIn(UNANSWERED_NOTE, job.prompt_text)
-
-    def test_submit_answer_ignores_stale_remote_control_and_queues_continuation(self):
-        from covey.app.runner_ipc import RemoteControl
-
-        dead_dir = self.root / "runs" / self.asking.message_id
-        (dead_dir / "inbox").mkdir(parents=True, exist_ok=True)
-        self.asking.detached_run_dir = dead_dir
-        self.asking.backend_control = RemoteControl(dead_dir, True)
-        self.app.runtime.jobs.register(self.asking)
-
-        with mock.patch.object(RemoteControl, "steer", side_effect=AssertionError("must not steer dead runner")):
-            self.click({"option_0": "0", "answer_1": "纯文本即可"})
-
-        [job] = self.follow_up()
-        saved = self.saved()
-        self.assertEqual((saved["status"], saved["delivery_state"]), ("answered", "queued"))
-        self.assertEqual(saved["continuation_job_id"], job.job_id)
-        self.assertEqual(list((dead_dir / "inbox").glob("*.json")), [])
-
-    def test_native_live_question_refuses_stale_remote_control_without_transition(self):
-        from covey.app.runner_ipc import RemoteControl
-
-        dead_dir = self.root / "runs" / self.asking.message_id
-        dead_dir.mkdir(parents=True, exist_ok=True)
-        self.asking.detached_run_dir = dead_dir
-        self.asking.backend_control = RemoteControl(dead_dir, True)
-        self.app.runtime.jobs.register(self.asking)
-        self.path.write_text(json.dumps({**self.record, "native_live_question": True}, ensure_ascii=False))
-
-        with self.assertRaisesRegex(ValueError, "原生问题已失去原执行上下文"):
-            self.click({"option_0": "0", "answer_1": "纯文本即可"})
-        self.assertEqual(self.saved()["status"], "pending")
-        self.assertEqual(self.follow_up(), [])
-
-    def test_resume_saved_answer_ignores_dead_remote_runner_and_blocks_live_remote_runner(self):
-        from covey.app.runner_ipc import RemoteControl
-
-        run_dir = self.root / "runs" / self.asking.message_id
-        run_dir.mkdir(parents=True, exist_ok=True)
-        self.asking.detached_run_dir = run_dir
-        self.asking.backend_control = RemoteControl(run_dir, True)
-        self.app.runtime.jobs.register(self.asking)
-        self.path.write_text(json.dumps({
-            **self.record,
-            "status": "uncertain",
-            "answers": {"fmt": {"answers": ["表格"]}, "note": {"answers": ["没有"]}},
-            "answer_by": {"party": "owner", "channel": "card"},
-        }, ensure_ascii=False))
-
-        with mock.patch("covey.app.runner_ipc.here", return_value=True), \
-                mock.patch("covey.app.runner_ipc.alive", return_value=True):
-            with self.assertRaisesRegex(ValueError, "本话题仍有任务运行"):
-                self.app.questions.resume_saved_answer(self.ctx_topic, "oc_chat", self.record["token"], "ev-resume-live")
-        self.assertEqual(self.saved()["status"], "uncertain")
-
-        with mock.patch("covey.app.runner_ipc.here", return_value=False), \
-                mock.patch("covey.app.runner_ipc.alive", return_value=False):
-            self.app.questions.resume_saved_answer(self.ctx_topic, "oc_chat", self.record["token"], "ev-resume-dead")
-        [job] = self.follow_up()
-        saved = self.saved()
-        self.assertEqual((saved["status"], saved["delivery_state"]), ("answered", "queued"))
-        self.assertEqual(saved["continuation_job_id"], job.job_id)
 
 
 class DraftTest(unittest.TestCase):

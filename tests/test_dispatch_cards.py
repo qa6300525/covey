@@ -1,4 +1,4 @@
-"""The 派发卡 (app/project/dispatch_cards.py, cards/dispatch_card.py, core/dispatch_records.py): sent when the butler's
+"""The 派发卡 (app/dispatch_cards.py, cards/dispatch_card.py, core/dispatch_records.py): sent when the butler's
 topic_send hands work to a topic that was there, in the thread of the owner's question (none for a topic topic_start or
 topic_fork opens), kept up to date by one thread (throttled, a new sequence for every write, a failed write backed off),
 one line once the conclusion went out, and none of it with COVEY_DISPATCH_CARD off."""
@@ -16,15 +16,13 @@ from unittest import mock
 from support.fake_lark import FakeCardKit
 from support.world import UnifiedCase
 
-from covey.app import runner_ipc
-from covey.app.butler import butler_topics, relay_send
-from covey.app.project import dispatch_cards
+from covey.app import dispatch_cards, butler_topics, relay_send, runner_ipc
 from covey.app.card_actions import ACTIONS
-from covey.app.butler.butler_env import ButlerEnv
+from covey.app.butler_env import ButlerEnv
 from covey.cards import dispatch_card as view
 from covey.cards.elements import find_element
 from covey.core import dispatch_records as records
-from covey.core import butler_opened
+from covey.core import butler_opened, butler_settings
 from covey.core.jobs import BridgeReplyJob, upsert_job_record
 from covey.core.butler_requests import Request
 from covey.core.state import read_object, write_json
@@ -114,19 +112,19 @@ class CardTest(UnifiedCase):
 
     def test_the_single_line_says_what_ended_and_opens_the_conclusion_only_for_a_finished_job(self):
         done = view.settled_card(view.DONE, ASK, url=URL, label="T453")
-        self.assertIn("做完 · 结论在下方", json.dumps(done, ensure_ascii=False))
+        self.assertIn("✅ 做完 · 结论在下方", json.dumps(done, ensure_ascii=False))
         # In the question's thread the conclusion is not below it: 看结论, and the topic's title in place of his words.
         threaded = json.dumps(view.settled_card(view.DONE, ASK, url=URL, label="T453", threaded=True, title="比对快照"),
                               ensure_ascii=False)
-        self.assertIn("做完 · 看结论", threaded)
+        self.assertIn("✅ 做完 · 看结论", threaded)
         self.assertIn("T453 · 比对快照", threaded)
         self.assertNotIn("结论在下方", threaded)
         self.assertEqual(find_element(done, "dp_line")["behaviors"], [{"type": "open_url", "default_url": URL}])
         self.assertEqual(done["config"]["width_mode"], "compact")
         failed = view.settled_card(view.FAILED, ASK, reason="后端退出", label="T453")
-        self.assertIn("停住了 · 后端退出", json.dumps(failed, ensure_ascii=False))
+        self.assertIn("⚠️ 停住了 · 后端退出", json.dumps(failed, ensure_ascii=False))
         self.assertNotIn("behaviors", find_element(failed, "dp_line"))
-        self.assertIn("已停止", json.dumps(view.settled_card(view.STOPPED, ASK), ensure_ascii=False))
+        self.assertIn("⏹ 已停止", json.dumps(view.settled_card(view.STOPPED, ASK), ensure_ascii=False))
         for built in (done, failed):
             self.assertNotIn("dp_thread", ids(built))
             self.assertNotIn("dp_btns", ids(built))
@@ -186,7 +184,7 @@ class DispatchCase(UnifiedCase):
         link = mock.patch("covey.app.topic_links.topic_thread_link", return_value=(URL, "thread"))
         link.start()
         self.addCleanup(link.stop)
-        asked = mock.patch("covey.app.turns.answer_cards.ask_url", return_value=ASK_URL)
+        asked = mock.patch("covey.app.answer_cards.ask_url", return_value=ASK_URL)
         self.ask_url = asked.start()
         self.addCleanup(asked.stop)
         self.cards = dispatch_cards.DispatchCards(self.app.runtime, self.app.messenger, self.app.voice, {"claude": "Claude Code"})
@@ -215,23 +213,13 @@ class DispatchCase(UnifiedCase):
         """The 派发卡 of ``request_id``: a topic an earlier butler turn opened on an earlier question (topic_start "open-" +
         ``request_id``, no card) whose first turn ended, and the work the owner's question now hands to it again
         (topic_send ``request_id``, a turn of its own, its key ``job_key``). topic_send's answer."""
-        opened = self.start("open-" + request_id, job=self.earlier_turn(request_id), **args)
+        opened = self.start("open-" + request_id, job="open-job", **args)
         self.assertTrue(opened["ok"], opened)
         first = self.app.runtime.jobs.find(0, self.job_key("open-" + request_id))
         if first is not None:
             self.app.runtime.unregister_reply_job(first)
         self.set_job("open-" + request_id, status="done")
         return self.send(request_id, opened["data"]["topic_id"], "再看看前天的")
-
-    def earlier_turn(self, request_id):
-        """The butler job of the earlier turn that opened ``dispatched``'s topic: "open-job" for the first, a turn of its own
-        on the same earlier question for each other (the same call in one turn opens one topic, W2-B)."""
-        if request_id == "r1":
-            return "open-job"
-        key = "open-job-" + request_id
-        upsert_job_record(self.ctx.state_dir, key, message_id=EARLIER, reply_to_message_id=EARLIER, chat_id=CHAT,
-                          user_text="先看看昨晚的失败", job_id=2, status="done", topic_id="main")
-        return key
 
     def token(self, request_id="r1"):
         return butler_opened.request_token(SimpleNamespace(id=request_id))
@@ -310,7 +298,7 @@ class CreatedTest(DispatchCase):
         # Who speaks (样卡 B): the topic, doing what the owner asked; not "你问 · 时间", which read as its own question.
         speaker = json.dumps(ask, ensure_ascii=False)
         self.assertRegex(speaker, r"\*\*T\d+")
-        self.assertRegex(speaker, "在处理你|问的事，要你定")
+        self.assertRegex(speaker, "在办你|办你.*要你定")
         self.assertNotIn("你问 ·", speaker)
         self.assertEqual((self.record()["in_thread"], self.record()["upgrade_hint"]), (False, {"project": True}))
 
@@ -329,7 +317,7 @@ class CreatedTest(DispatchCase):
 
     def test_a_topic_opened_after_the_card_takes_no_root_in_the_questions_thread(self):
         # topic_send before topic_start in one turn: the card hangs in the question's thread, the new topic gets its own
-        # card at the top level (app/butler/butler_topics.py place).
+        # card at the top level (app/butler_topics.py place).
         request = Request("o2", "topic_start", {}, "main-job", 0.0)
         with mock.patch.object(butler_topics.butler, "enabled", return_value=True):
             self.assertEqual(butler_topics.place(self.env, request, CHAT), (OWNER, False))
@@ -344,7 +332,7 @@ class CreatedTest(DispatchCase):
         self.assertEqual(len(self.dispatch_sends()), 1)
 
     def test_with_the_switch_off_nothing_is_called_and_no_record_is_made(self):
-        with mock.patch.dict(os.environ, {dispatch_cards.ENV: "0"}):
+        with mock.patch.dict(os.environ, {dispatch_cards.ENV: ""}):
             self.assertTrue(self.dispatched("off")["ok"])
             self.assertEqual(self.cards.threads(), ())
         self.assertEqual(self.dispatch_sends(), [])
@@ -389,10 +377,8 @@ class CreatedTest(DispatchCase):
     def test_an_older_card_of_a_topic_waiting_on_its_launch_card_still_says_it_waits_for_the_owner(self):
         # Rule 10: the 派发卡 a release before left when topic_start opened a topic (kind start), here one waiting on its
         # launch card, is still drawn as it was.
-        plan_start = butler_topics.plan_start  # An older release's plan that waits for 开始 (no new topic waits any more).
-        with mock.patch.object(butler_topics, "plan_start",
-                               side_effect=lambda *a, **k: {**plan_start(*a, **k), "run_mode": "worktree"}):
-            topic = self.start("old", harness="codex")["data"]["topic_id"]
+        butler_settings.update(self.ctx.state_dir, topic_defaults=butler_settings.TopicDefaults(run_mode="worktree"))
+        topic = self.start("old", harness="codex")["data"]["topic_id"]
         self.assertEqual(self.dispatch_sends(), [])
         token = self.token("old")
         record = records.new_record(token=token, chat_id=CHAT, topic_id=topic, job_key="main-job", mid=self.job_key("old"),
@@ -504,12 +490,12 @@ class RefreshTest(DispatchCase):
         # T525 #4664 (2026-11-18): the task runner's write of cancel_requested waited minutes on a stalled disk, and the
         # card the owner clicked went on saying the job worked.
         self.tick(self.base + 3)
-        self.assertNotIn("正在停…", json.dumps(self.last_card(), ensure_ascii=False))
+        self.assertNotIn("正在停止", json.dumps(self.last_card(), ensure_ascii=False))
         number = dispatch_cards.current_job(self.ctx.state_dir, self.record())["job_id"]
         dispatch_cards.stop_clicked(self.record()["topic_id"], str(number), now=self.base + 4)
         self.tick(self.base + 6)
-        self.assertIn("正在停…", find_element(self.last_card(), "dp_body")["content"])
-        self.set_job(status="cancelled", status_message="你停下了这一轮", cancel_requested_by="card")
+        self.assertIn("正在停止", find_element(self.last_card(), "dp_body")["content"])
+        self.set_job(status="cancelled", status_message="用户停止了任务", cancel_requested_by="card")
         self.tick(self.base + 9)
         self.assertEqual(self.last_card()["header"]["text_tag_list"][0]["text"]["content"], "已停止")
         self.assertFalse(dispatch_cards.stopping(self.record()["topic_id"], {"job_id": number},
@@ -537,13 +523,13 @@ class RefreshTest(DispatchCase):
         self.assertIn(path.stem, self.cards.done)
 
     def test_the_thread_reads_no_lock_and_the_job_records_only(self):
-        with mock.patch("covey.app.project.dispatch_cards.find_job_record", wraps=dispatch_cards.find_job_record) as found:
+        with mock.patch("covey.app.dispatch_cards.find_job_record", wraps=dispatch_cards.find_job_record) as found:
             self.tick(self.base + 3)
         self.assertTrue(found.called)
 
     def test_threads_exist_only_with_the_switch_on(self):
         self.assertEqual([name for name, _ in self.cards.threads()], ["dispatch_cards"])
-        with mock.patch.dict(os.environ, {dispatch_cards.ENV: "0"}):
+        with mock.patch.dict(os.environ, {dispatch_cards.ENV: ""}):
             self.assertEqual(self.cards.threads(), ())
 
 
@@ -570,7 +556,7 @@ class SettleTest(DispatchCase):
         self.settle()
         card = self.last_card()
         self.assertEqual(ids(card), ["dp_line"])
-        self.assertIn("做完 · 看结论", json.dumps(card, ensure_ascii=False))  # The card is in his question's thread.
+        self.assertIn("✅ 做完 · 看结论", json.dumps(card, ensure_ascii=False))  # The card is in his question's thread.
         self.assertIn("applink.feishu.cn/client/chat/open?openChatId=oc_owner_dm&position=88",
                       find_element(card, "dp_line")["behaviors"][0]["default_url"])
         record = self.record()
@@ -584,13 +570,13 @@ class SettleTest(DispatchCase):
         self.set_job(status="failed", status_message="后端退出")
         self.settle(outcome="stopped")
         text = json.dumps(self.last_card(), ensure_ascii=False)
-        self.assertIn("停住了 · 后端退出", text)
+        self.assertIn("⚠️ 停住了 · 后端退出", text)
         self.assertNotIn("behaviors", find_element(self.last_card(), "dp_line"))
 
     def test_a_job_the_owner_stopped_himself_settles_as_stopped(self):
         self.set_job(status="cancelled")
         self.settle(outcome="stopped", state="skipped", reason="owner_stop")
-        self.assertIn("已停止", json.dumps(self.last_card(), ensure_ascii=False))
+        self.assertIn("⏹ 已停止", json.dumps(self.last_card(), ensure_ascii=False))
         self.assertEqual(self.record()["state"], "settled")
 
     def test_a_relay_that_did_not_go_out_leaves_the_card_as_it_is(self):
@@ -624,7 +610,7 @@ class SettleTest(DispatchCase):
         self.assertEqual((self.record()["state"], self.record()["settled_by"]), ("settled", "ended"))
 
     def test_the_note_is_not_left_without_a_card_or_with_the_switch_off(self):
-        with mock.patch.dict(os.environ, {dispatch_cards.ENV: "0"}):
+        with mock.patch.dict(os.environ, {dispatch_cards.ENV: ""}):
             relay_send.dispatch_note(self.ctx.state_dir, self.target, "done", "sent", "om_x")
         self.assertFalse(records.relay_note(self.ctx.state_dir, self.token()))
         dispatch_cards.relayed(self.ctx.state_dir, {"token": "nothing"}, "done", "sent", "om_x")
@@ -652,9 +638,8 @@ class ButtonTest(DispatchCase):
         with mock.patch.object(codex.controls, "cancel_reply_job_from_card", return_value=True) as cancel:
             self.assertTrue(codex.controls.dispatch_stop(
                 ctx, {"action_value": {"kind": "bridge_dispatch_stop", "topic_id": "topic1", "job_id": "7"},
-                      "chat_id": CHAT, "event_id": "ev1", "operator_id": "ou_member"}))
-        # Who clicked goes with it, as with the job's own button: the record says whose stop it was (A2).
-        cancel.assert_called_once_with(ctx, {"job_id": "7", "message_id": ""}, CHAT, "ev1", operator="ou_member")
+                      "chat_id": CHAT, "event_id": "ev1"}))
+        cancel.assert_called_once_with(ctx, {"job_id": "7", "message_id": ""}, CHAT, "ev1")
 
     def test_supplement_opens_the_jobs_own_form_card(self):
         codex = self.app.apps["codex"]
@@ -756,7 +741,7 @@ class ClickTest(DispatchCase):
 
 class StatusWordsTest(unittest.TestCase):
     """B8 (T647): the card says the words of core/look.py STATES, as every card does (docs/glossary.md 状态词): no 失败, 已停,
-    已完成, 执行失败, 任务中断 or 等你回答; a stop the owner did not make himself is 停住了 (docs/ui.md 10.6)."""
+    已完成, 执行失败, 任务中断 or 等你回答; owner/lead stops are ended, other stops need attention (docs/ui.md 10.6)."""
 
     def test_each_state_says_the_words_every_card_says(self):
         from support.records import state_dir
@@ -772,8 +757,6 @@ class StatusWordsTest(unittest.TestCase):
             self.assertEqual(word, "停住了", job)
             self.assertTrue(why and why != "停住了", job)  # Why, as the 看板 says it (core/board_read.py ended_line).
         self.assertEqual(status(status="cancelled", cancel_requested_by="card")[0], "已停止")
-        # The lead stopped it on purpose (core/look.py CHOSEN_STOPS): 已停止, with the why it gave.
-        self.assertEqual(status(status="cancelled", cancel_requested_by="lead", cancel_why="和 T12 重了"),
-                         ("已停止", "负责人停下了它：和 T12 重了"))
+        self.assertEqual(status(status="cancelled", cancel_requested_by="lead")[0], "已停止")
         self.assertEqual(status(status="failed", status_message="后端退出"), ("停住了", "后端退出"))
         self.assertEqual((view.FAILED, view.STOPPED), ("停住了", "已停止"))

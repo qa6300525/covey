@@ -1,7 +1,5 @@
 """Workspace/storage boundaries and upgrade compatibility, without real services."""
 
-import contextlib
-import io
 import json
 import os
 from pathlib import Path
@@ -14,6 +12,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from support.world import harness_app
+from support import requires_extension
 from covey.core.paths import component_dir, data_home, service_root
 
 
@@ -29,7 +28,7 @@ class StoragePathsTest(unittest.TestCase):
         self.addCleanup(patch.stop)
 
     def test_new_install_uses_sibling_storage_without_creating_it(self):
-        for name in ("codex-lark-bridge", "claude-lark-bridge", "acme-lark-bridge"):
+        for name in ("codex-lark-bridge", "claude-lark-bridge", "maso-lark-bridge"):
             target = component_dir(name, repo_root=self.repo)
             self.assertEqual(target, self.root / "tool checkout-data" / name)
             self.assertFalse(target.exists())
@@ -39,52 +38,42 @@ class StoragePathsTest(unittest.TestCase):
         target = self.root / "persistent data"
         with mock.patch.dict(os.environ, {"COVEY_DATA_HOME": str(target)}):
             self.assertEqual(data_home(self.repo), target)
-            self.assertEqual(component_dir("acme-lark-bridge", repo_root=self.repo), target / "acme-lark-bridge")
+            self.assertEqual(component_dir("maso-lark-bridge", repo_root=self.repo), target / "maso-lark-bridge")
         self.assertFalse(target.exists())
 
-    def test_release_layout_resolves_to_parent_data_home(self):
-        data_root = self.root / "covey-data"
-        release_dir = data_root / "releases" / "20261210-a5b61cbb"
-        release_dir.mkdir(parents=True)
-        (release_dir / "RELEASE_MANIFEST").write_text("core a5b61cbb\n", encoding="utf-8")
-        self.assertEqual(data_home(release_dir), data_root.resolve())
-        self.assertEqual(component_dir("plugins", repo_root=release_dir), data_root.resolve() / "plugins")
-
-        # Even without RELEASE_MANIFEST yet, a non-git release directory under releases/ resolves to its parent data home.
-        bare_release = data_root / "releases" / "20261210-bare"
-        bare_release.mkdir(parents=True)
-        self.assertEqual(data_home(bare_release), data_root.resolve())
-
-        # A real git checkout sitting under a folder named releases/ keeps the sibling <repo>-data layout.
-        git_checkout = self.root / "releases" / "covey"
-        (git_checkout / ".git").mkdir(parents=True)
-        self.assertEqual(data_home(git_checkout), (self.root / "releases" / "covey-data").resolve())
-
-        # Explicit COVEY_DATA_HOME always wins over release-layout detection.
-        override = self.root / "explicit-data"
-        with mock.patch.dict(os.environ, {"COVEY_DATA_HOME": str(override)}):
-            self.assertEqual(data_home(release_dir), override.resolve())
-
-    def test_a_checkout_s_local_state_is_not_read(self):
-        # The data a checkout kept in <code>/.local-state went after 0.2.0 (CHANGELOG): the data home is the one place.
-        old = self.repo / ".local-state" / "acme-lark-bridge"
+    def test_explicit_data_home_and_an_old_folder_resolve_to_the_data_home(self):
+        old = self.repo / ".local-state" / "maso-lark-bridge"
         old.mkdir(parents=True)
-        (self.repo / ".local-state" / "codex-lark-bridge").symlink_to(self.root / "unavailable persistent store")
-        with contextlib.redirect_stderr(io.StringIO()) as err:
-            self.assertEqual(component_dir("acme-lark-bridge", repo_root=self.repo),
-                             self.root / "tool checkout-data" / "acme-lark-bridge")
-            self.assertEqual(component_dir("codex-lark-bridge", repo_root=self.repo),
-                             self.root / "tool checkout-data" / "codex-lark-bridge")
-        self.assertEqual(err.getvalue(), "")
+        session = old / "maso_session_id"
+        session.write_text("existing-session")
+        with mock.patch.dict(os.environ, {"COVEY_DATA_HOME": str(self.root / "new data")}):
+            self.assertEqual(component_dir("maso-lark-bridge", repo_root=self.repo), self.root / "new data/maso-lark-bridge")
+        self.assertEqual(session.read_text(), "existing-session")
+        self.assertFalse((self.root / "new data").exists())
+
+    def test_review_new_root_does_not_reuse_tool_repository(self):
+        old = self.repo / ".local-state" / "example-component"
+        old.mkdir(parents=True)
+        self.assertEqual(component_dir("example-component", repo_root=self.repo),
+                         self.root / "tool checkout-data" / "example-component")
         self.assertTrue(old.exists())
-        self.assertFalse((self.root / "unavailable persistent store").exists())
 
     def test_component_cannot_escape_data_home(self):
         for name in ("", ".", "..", "../escape", "/absolute"):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 component_dir(name, repo_root=self.repo)
 
-    def test_service_root_is_the_managers(self):
+    def test_dangling_legacy_link_cannot_redirect_the_component(self):
+        legacy = self.repo / ".local-state/codex-lark-bridge"
+        legacy.parent.mkdir()
+        legacy.symlink_to(self.root / "unavailable persistent store")
+        self.assertEqual(component_dir("codex-lark-bridge", repo_root=self.repo),
+                         data_home(self.repo) / "codex-lark-bridge")
+        self.assertFalse((self.root / "unavailable persistent store").exists())
+        self.assertFalse(data_home(self.repo).exists())
+
+    def test_service_root_is_the_managers_and_skips_legacy_state(self):
+        (self.repo / ".local-state" / "bridge-services").mkdir(parents=True)
         self.assertEqual(service_root(self.repo), self.root / "tool checkout-data" / "bridge-services")
         with mock.patch.dict(os.environ, {"COVEY_SERVICE_ROOT": str(self.root / "services")}):
             self.assertEqual(service_root(self.repo), self.root / "services")
@@ -135,13 +124,27 @@ class StoragePathsTest(unittest.TestCase):
             self.assertEqual(rollout_root(), self.root / "home/.codex/sessions")
             self.assertEqual(claude_projects_root(), self.root / "home/.claude/projects")
 
+    @requires_extension()
+    def test_maso_context_uses_explicit_state_for_session_store(self):
+        from covey_internal.maso.bridge import MASO_SPEC, MasoBackend
+        from covey_internal.maso.sessions import MasoSessionStore
+
+        store = MasoSessionStore()
+        app = harness_app(MASO_SPEC, MasoBackend(), store)
+        state = self.root / "personal maso state"
+        args = app.harness.build_parser().parse_args(["--workdir", str(self.repo), "--state-dir", str(state)])
+        ctx = app.harness.build_context(args)
+        self.assertEqual(ctx.sessions_dir, state / "maso-sessions")
+        self.assertEqual(store.sessions_dir(self.root / "another workspace"), state / "maso-sessions")
+
+    @requires_extension()
     def test_only_the_default_harness_reads_its_state_dir_variable(self):
         # The others always get the Bridge's --state-dir (app/unified.py), so their variable is not read.
         from covey.backends.codex.bridge import CODEX_SPEC
         from covey.backends.claude.bridge import CLAUDE_SPEC
-        from covey.backends.dsh.bridge import DSH_SPEC
+        from covey_internal.maso.bridge import MASO_SPEC
 
-        for spec in (CODEX_SPEC, CLAUDE_SPEC, DSH_SPEC):
+        for spec in (CODEX_SPEC, CLAUDE_SPEC, MASO_SPEC):
             with self.subTest(backend=spec.name):
                 app = harness_app(spec, object(), object())
                 state = self.root / (spec.name + " explicit")

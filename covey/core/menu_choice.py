@@ -8,8 +8,9 @@ entry from before the field, named 自带), ``display_name``, budgets (``levels`
 """
 from __future__ import annotations
 
-from covey.core import budgets
-from covey.core.defaults import RECOMMENDED, WORK_MODES, stored_work_mode
+from covey.core import model_health
+from covey.core.defaults import (EFFORT_ORDER, ORCHESTRATION_MODES, RECOMMENDED, WORK_MODES, recommended_effort,
+                                 stored_work_mode)
 from covey.core.providers import provider_of
 
 AUTO_EFFORT_LABEL = '模型自动管理（无可选预算）'
@@ -30,7 +31,8 @@ def tiers(choices, harness, provider=None):
     harnesses = {harness_of(key, entry): entry.get('title') or harness_of(key, entry) for key, entry in choices.items()}
     providers = {entry.get('provider', ''): entry.get('provider_title') or entry.get('provider') or '自带'
                  for key, entry in choices.items() if harness_of(key, entry) == harness}
-    models = {key: entry.get('display_name') or entry.get('label') or key for key, entry in choices.items()
+    models = {key: (entry.get('display_name') or entry.get('label') or key) + model_health.tag_suffix(entry.get('health'))
+              for key, entry in choices.items()
               if harness_of(key, entry) == harness and (provider is None or entry.get('provider', '') == provider)}
     return harnesses, providers, models
 
@@ -52,8 +54,6 @@ def tier_pick(choices, selected, harness=None, provider=None, prefer=None):
     pool = [key for key, entry in choices.items()
             if harness_of(key, entry) == (current if harness is None else harness)
             and (provider is None or entry.get('provider', '') == provider)]
-    # Never Claude Code's "Default (recommended)" while the pool has a model that names itself (explicit).
-    pool = [key for key in pool if key.partition(':')[2] != NATIVE] or pool
     if not pool:
         return None
     if prefer is None:
@@ -74,17 +74,23 @@ def parse_budget(option, revision, choice):
 
 
 def effort_options(choice):
-    """Every 思考预算 option a card or the page may send for the menu entry ``choice``, and the one a choice nobody made
-    takes: 推荐 (core/budgets.py's default, for a card sent before), the levels from the lowest up, 模型原生默认 for a
-    budget-preset model with a plain preset; a model without levels only 模型自动管理. The levels and the default are
-    core/budgets.py's: no card or page lists, orders or defaults them its own way."""
-    registered = budgets.of(choice)
-    if not registered.levels:
+    levels = choice.get('levels', [])
+    if not levels:
         return [('default', AUTO_EFFORT_LABEL)], 'default'
-    options = [(RECOMMENDED, '推荐 · ' + registered.default), *((level, level) for level in registered.levels)]
+    try:
+        recommended = choice.get('recommended') or recommended_effort(levels)
+    except ValueError:
+        recommended = ''
+    options = [(RECOMMENDED, '推荐 · ' + recommended)] if recommended else []
+    ordered = sorted(levels, key=lambda level: EFFORT_ORDER.index(level) if level in EFFORT_ORDER else -1,
+                     reverse=True)
+    options += [(level, level) for level in ordered]
     # A budget-preset model's native default is its plain preset; a model with budget presets only has none.
     options += [('default', '模型原生默认（不指定）')] if '' in choice.get('presets', {'': ''}) else []
-    return options, RECOMMENDED
+    if recommended:
+        return options, RECOMMENDED
+    # A model with a single budget (a budget preset runs only its own) needs no choice.
+    return options, levels[0] if len(levels) == 1 else ''
 
 
 def budget_options(choice):
@@ -94,20 +100,29 @@ def budget_options(choice):
 
 
 def plain_budgets(choice):
-    """The 思考预算 options of ``choice`` on every card (设置, 代答, the launch card, 换配置) and the web page: its levels
-    from the lowest up (core/budgets.py), each by its name; not 推荐 or 模型原生默认, which do not say what they run (the
-    owner asked them off the 设置 card, T615, then off the launch and 换配置 cards too). A model without levels keeps its
-    one 模型自动管理. effort_options keeps the whole list: a card sent before may still send one of them."""
-    return [(level, level) for level in budgets.of(choice).levels] or [('default', AUTO_EFFORT_LABEL)]
+    """The 设置 card's 思考预算 options of ``choice``: its levels from the highest, each by its name; not 推荐 or
+    模型原生默认, which do not say what they run (the owner asked them off, T615). A model without levels keeps its one
+    模型自动管理."""
+    options = budget_options(choice)[0]
+    return [option for option in options if option[0] not in (RECOMMENDED, 'default')] or options
 
 
 def plain_budget(choice, effort=''):
-    """The level a 思考预算 row draws chosen for the saved ``effort`` on ``choice``, on every card and page alike: that
-    level where the model offers it, else the one it runs (core/budgets.py ``runs``: 推荐 or 模型原生默认 of a card sent
-    before its default, a level the model lacks the nearest one below); the default for none saved; 'default'
-    (模型自动管理) for a model without levels."""
-    registered = budgets.of(choice)
-    return registered.runs(effort) if registered.levels else 'default'
+    """The budget a 设置 row saves for ``choice`` when the model changes under it: ``effort`` where plain_budgets
+    offers it, else the level 推荐 names now, else the highest one that is no orchestration mode; 'default' (模型自动管理)
+    for a model without levels."""
+    levels = [value for value, _ in plain_budgets(choice)]
+    if effort in levels:
+        return effort
+    if not choice.get('levels'):
+        return 'default'
+    try:
+        recommended = choice.get('recommended') or recommended_effort(choice['levels'])
+    except ValueError:
+        recommended = ''
+    if recommended in levels:
+        return recommended
+    return next((level for level in levels if level not in ORCHESTRATION_MODES), levels[0])
 
 
 def explicit(choices):
@@ -116,22 +131,13 @@ def explicit(choices):
     return {key: entry for key, entry in choices.items() if key.partition(':')[2] != NATIVE}
 
 
-def offered_models(choices, keep=''):
-    """The models a launch or 换配置 card lists: ``choices`` without Claude Code's "Default (recommended)" (explicit, as
-    the 设置 card lists them, T615), but ``keep`` (the card's selected one: a topic bound to it, a card sent before) and
-    the entry of a Harness that has no other."""
-    named = explicit(choices)
-    covered = {harness_of(key, entry) for key, entry in named.items()}
-    return {key: entry for key, entry in choices.items()
-            if key in named or key == keep or harness_of(key, entry) not in covered}
-
-
 def effort_text(choice, selected):
-    """How the summary names the budget ``selected`` (an effort_options value): by the level it runs (plain_budget), as
-    the 思考预算 row draws it."""
-    if not budgets.of(choice).levels:
+    """How the summary names the budget ``selected`` (an effort_options value)."""
+    if not choice.get('levels'):
         return '模型自动管理'
-    return plain_budget(choice, selected)
+    options, default = budget_options(choice)
+    labels = dict(options)
+    return labels.get(selected if selected in labels else default, '未选')
 
 
 def work_modes(choice, selected, *, known=True):
@@ -154,9 +160,10 @@ def chosen_work_mode(choice, selected):
 
 
 def budget_effort(choice, option):
-    """The effort a budget option of the launch card's menu runs with: the level core/budgets.py runs it at ('' for
-    模型原生默认: the model's own default)."""
-    return '' if option == 'default' else budgets.of(choice).runs(option)
+    """The effort a budget option of the launch card's menu runs with ('' the model's own default)."""
+    if option == RECOMMENDED:
+        return choice.get('recommended') or recommended_effort(choice['levels'])
+    return '' if option == 'default' else option
 
 
 def preset_choice(choices, harness, model):
@@ -215,11 +222,18 @@ def model_provider(harness, model, choices):
     return next(iter(providers)) if len(providers) == 1 else ''
 
 
-def butler_harnesses(choices):
+def redacts(choices, harness):
+    """Whether a model of ``harness`` offers 敏感词脱敏 (app/launch_models.py: a Harness that can redact)."""
+    return any(entry.get('redaction') for key, entry in choices.items() if harness_of(key, entry) == harness)
+
+
+def butler_harnesses(choices, *, redacting=False):
     """{name: title} of the Harnesses on the menu that can run the butler (their entries say ``bridge_tools``,
-    app/launch_models.py), in menu order."""
+    app/launch_models.py), in menu order; with ``redacting``, only those that can redact too (the butler's 脱敏 is on:
+    a Harness without it is not offered until 脱敏 is off)."""
     return {name: title for name, title in tiers(choices, '')[0].items()
-            if any(entry.get('bridge_tools') for key, entry in choices.items() if harness_of(key, entry) == name)}
+            if any(entry.get('bridge_tools') and (entry.get('redaction') or not redacting)
+                   for key, entry in choices.items() if harness_of(key, entry) == name)}
 
 
 def models_of(choices, harness, provider=None):

@@ -1,7 +1,7 @@
 """话题要点 (docs/projects.md 整理专项, COVEY_PROJECT_TIDY): a few lines each topic keeps of what it is about at heart, written by
 the topic's own model at the end of a turn that found it missing or moved its goal or scope (the checkpoint's ``topic_gist``,
 core/checkpoint.py checkpoint_gist; a turn without one leaves the last) or, for a topic that never wrote one, once by a
-read-only call when 整理专项 first meets it (app/project/project_sorter.py backfill).
+read-only call when 整理专项 first meets it (app/project_sorter.py backfill).
 
 The record, <state>/topics/<topic_id>/gist.json: {schema_version, topic_id, essence (本质), goal (现在的目标), involves (涉及),
 related (相关话题: T numbers), changed (和上次比变了什么), updated_at, source (``turn`` or ``backfill``), job (the job key it came
@@ -9,7 +9,7 @@ from), essence_at (when the essence last changed), essences (the last ESSENCES_K
 backfill could not read keeps ``unreadable`` {reason, at, job} instead and is tried again only after a newer turn.
 
 ``save`` says whether the essence changed (``moved``): an essence that reads differently enough from the one before
-(``same_essence``: the same words, or close) is kept in ``essences``. The first essence
+(``same_essence``: the same words, or close) is the moment of a real-time 整理专项 (app/project_tidy.py). The first essence
 a topic has is not a change. Standard library and core only; no model, no Feishu call."""
 from __future__ import annotations
 

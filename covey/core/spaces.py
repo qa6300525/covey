@@ -3,9 +3,9 @@ app/access.py (rule 11), which reads these settings.
 
 - ``personal``: only the owner (and the owner's other accounts). A private chat with the bot, and each group listed
   in ``personal_groups`` (a project group of the owner's own).
-- ``team``: a group that is open (app/access.py ``active``): colleagues @ the bot and its topic starts at once.
-- ``proxy``: the group the proxy made (or a whitelisted one) for the contacts' topics (app/proxy/proxy.py).
-- ``''``: not bound to anything (a group the bot is in that no @ opened: the owner is not in it, or never @-ed it there).
+- ``team``: a group that is active (app/access.py): colleagues @ the bot to start topics.
+- ``proxy``: the group the proxy made (or a whitelisted one) for the contacts' topics (app/proxy.py).
+- ``''``: not bound to anything (a group the bot is in that the owner never @-ed it in).
 
 Settings come from the ``spaces`` section of harnesses.json (docs/configuration.md); a file without it is read as the
 defaults, which behave as before spaces existed. The NAS profile's older keys are read as aliases (``ALIASES``) and
@@ -13,26 +13,26 @@ each is noted once at startup; the keys of its features that need the personal-s
 boards (``LATER``) are read and noted: personal groups have them without a switch.
 
 Records (``<state>/spaces/<sha256(chat_id)>.json``): each bound group's ``kind`` and ``title``, written where the Bridge
-learns them (app/panels/group_menu.py; the 设置 card's 群聊 tab, taken out by T987, wrote and showed them too), and what the web
-page shows of a group (``note_group``: its name when Feishu gave it, its starters' names, whether the bot left it; docs/web.md
-数据约定 v61). Decisions never read them.
+learns them (app/group_menu.py, app/group_manager.py) and shown on the 设置 card's 群聊 tab. Decisions never read them.
 """
 from __future__ import annotations
 
 import dataclasses
 import hashlib
+import re
 
-from covey.core.channel_ids import ACTOR_ID, CHAT_ID, FEISHU_OPEN_ID
 from covey.core.locks import resource_lock
-from covey.core.state import read_for_write, read_object, utc_now_iso, write_json
+from covey.core.state import read_object, utc_now_iso, write_json
 
 PERSONAL, TEAM, PROXY = 'personal', 'team', 'proxy'
-OPEN_ID = FEISHU_OPEN_ID
+KINDS = (PERSONAL, TEAM, PROXY)
+CHAT_ID = re.compile(r'[A-Za-z0-9_-]{1,128}')
+OPEN_ID = re.compile(r'ou_[A-Za-z0-9_-]{1,120}')
 # old key -> the ``spaces`` field it stands for.
 ALIASES = {'owner_only': 'allow_team_spaces', 'owner_aliases': 'owner_accounts', 'home_chat': 'notify_space',
            'agent_groups': 'personal_groups'}
 # Read and noted, with no effect of their own: a personal group has its menu card, its boards and the status-line
-# heads on answer cards, the butler's besides (app/panels/group_menu.py, app/panels/group_boards.py, app/turns/saved_send.py).
+# heads on answer cards, the butler's besides (app/group_menu.py, app/group_boards.py, app/saved_send.py).
 LATER = ('group_menu', 'group_boards', 'owner_headed')
 
 
@@ -49,8 +49,7 @@ DEFAULT = Settings()
 
 def _list(value, pattern, what):
     if not isinstance(value, list) or not all(isinstance(v, str) and pattern.fullmatch(v) for v in value):
-        kind = 'actor_ids' if pattern is ACTOR_ID else 'open_ids' if pattern is FEISHU_OPEN_ID else 'chat_ids'
-        raise ValueError(f'{what} must be a list of {kind}')
+        raise ValueError(f'{what} must be a list of {"open_ids" if pattern is OPEN_ID else "chat_ids"}')
     return frozenset(value)
 
 
@@ -83,7 +82,7 @@ def parse(config) -> tuple[Settings, list[str]]:
     notify = found.get('notify_space', '')
     if not isinstance(notify, str) or notify and not CHAT_ID.fullmatch(notify):
         raise ValueError('notify_space must be a chat_id')
-    return Settings(owner_accounts=_list(found.get('owner_accounts', []), ACTOR_ID, 'owner_accounts'),
+    return Settings(owner_accounts=_list(found.get('owner_accounts', []), OPEN_ID, 'owner_accounts'),
                     notify_space=notify, allow_team_spaces=allow,
                     personal_groups=_list(found.get('personal_groups', []), CHAT_ID, 'personal_groups')), notes
 
@@ -122,8 +121,7 @@ def save_space(state_dir, chat_id, kind, title='') -> dict:
     path = space_path(state_dir, chat_id)
     with resource_lock('space', str(path)):
         record = read_space(state_dir, chat_id)
-        # The fields ``note_group`` keeps (the web page's) stay as they are.
-        new = {**record, 'chat_id': chat_id, 'kind': kind, 'title': title or record.get('title', ''),
+        new = {'chat_id': chat_id, 'kind': kind, 'title': title or record.get('title', ''),
                'noted_at': record.get('noted_at') or utc_now_iso()}
         if (new['kind'], new['title']) != (record.get('kind'), record.get('title')):
             write_json(path, new, ensure_ascii=False, indent=2)
@@ -131,48 +129,13 @@ def save_space(state_dir, chat_id, kind, title='') -> dict:
         return record
 
 
-NAMES_KEPT = 200  # The people whose names a group's record keeps (``note_group``): the newest.
-
-
-def note_group(state_dir, chat_id, *, kind='', title=None, names=None, roster=False, left=None, dismissed=None) -> dict:
-    """What the web page shows of group ``chat_id`` (docs/web.md 数据约定 v61), noted where the Bridge learns it: its
-    ``title`` (Feishu's name for it; ``title_at`` when Feishu last said it), ``names`` (open_id -> name of the people who
-    speak or start topics there, merged in, the newest NAMES_KEPT kept; ``roster``: they are Feishu's member list of it,
-    and ``names_at`` notes when, for app/access.py learn_name to read it again after a while) and ``left`` (Feishu says the bot is not in it; False takes
-    it off) and ``dismissed`` (topic id -> {group, at, by}: the owner's 不管了 on the web page for a topic of the group, merged
-    in, the newest NAMES_KEPT kept; a group keeps no board record of its own). None leaves a field as it is; ``kind`` '' keeps
-    the noted one (a new record is ``team``). Written only when
-    something changed, under the record's lock; no decision reads it. The record as it is now; a file there that cannot be
-    read is left as it is (core/state.py Unreadable, raised)."""
-    path = space_path(state_dir, chat_id)
-    with resource_lock('space', str(path)):
-        record = read_for_write(path)
-        record = record if record.get('chat_id') == chat_id else {}
-        new = {**record, 'chat_id': chat_id, 'kind': kind or record.get('kind') or TEAM,
-               'title': record.get('title', ''), 'noted_at': record.get('noted_at') or utc_now_iso()}
-        if title is not None and str(title).strip():
-            new.update(title=str(title).strip()[:100], title_at=utc_now_iso())
-        if names:
-            kept = dict(record.get('names')) if isinstance(record.get('names'), dict) else {}
-            for who, name in names.items():
-                if ACTOR_ID.fullmatch(str(who or '')) and str(name or '').strip():
-                    kept.pop(who, None)
-                    kept[who] = str(name).strip()[:40]
-            new['names'] = dict(list(kept.items())[-NAMES_KEPT:])
-            if roster:
-                new['names_at'] = utc_now_iso()
-        if dismissed:
-            kept = dict(record.get('dismissed')) if isinstance(record.get('dismissed'), dict) else {}
-            for topic, value in dismissed.items():
-                if isinstance(value, dict) and str(topic or '').strip():
-                    kept.pop(topic, None)
-                    kept[str(topic)] = dict(value)
-            new['dismissed'] = dict(list(kept.items())[-NAMES_KEPT:])
-        if left is True:
-            new['left'] = True
-        elif left is False:
-            new.pop('left', None)
-        if new != record:
-            write_json(path, new, ensure_ascii=False, indent=2)
-            return new
-        return record
+def list_spaces(state_dir) -> list[dict]:
+    """Every record, as ``read_space`` reads it."""
+    if state_dir is None:
+        return []
+    found = []
+    for path in sorted((state_dir / SPACES_DIR).glob('*.json')):
+        record = read_object(path)
+        if isinstance(record.get('chat_id'), str) and path == space_path(state_dir, record['chat_id']):
+            found.append(record)
+    return found

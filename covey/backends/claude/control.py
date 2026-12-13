@@ -6,15 +6,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import logging
 import threading
 import time
 import uuid
 
 from covey.backends.claude import command_stop
 from covey.core.steer import SteerNotReady, keeps_running, refuse_steer, steer_text
-
-LOG = logging.getLogger(__name__)
 
 
 def normalized_questions(raw):
@@ -66,7 +63,7 @@ class ClaudeControl:
         self.answered = {}
         self.calls = {}
         self.accepting_steer = False
-        self.closing = False  # Input is closed or about to be: the CLI's requests go unanswered (accept).
+        self.closing = False
         self.steers = {}  # input uuid -> the bridge's event id, until Claude replays it
         self.prompt_id = ""  # The turn's own prompt, until Claude replays it (prompt_read).
         self.control_error = False
@@ -112,12 +109,11 @@ class ClaudeControl:
             self.send_user(steer_text(text), input_id)
             self.steers[input_id] = event_id
 
-    def stop_command(self, note="", only=None):
+    def stop_command(self, note=""):
         """Stop the shell commands the main task waits on, so the supplements sent to it are read now
-        (app/steer/steer_interrupt.py); ``note`` goes in first, as a supplement of its own, saying why the command ended.
-        ``only``: stop them only when it holds for each (core/steer.py ``waits_only``). Returns {"stopped": [commands]},
-        {"kept": command} for one never stopped (core/steer.py ``keeps_running``), or {"reason": why nothing was
-        stopped}."""
+        (app/steer_interrupt.py); ``note`` goes in first, as a supplement of its own, saying why the command ended.
+        Returns {"stopped": [commands]}, {"kept": command} for one never stopped (core/steer.py ``keeps_running``),
+        or {"reason": why nothing was stopped}."""
         with self.control_lock:
             if getattr(self.transport, "device", False) is True:
                 return {"reason": "任务在设备上运行，不能从这里停命令"}
@@ -131,8 +127,6 @@ class ClaudeControl:
             kept = next((command for command in commands if keeps_running(command)), None)
             if kept is not None:
                 return {"kept": kept}
-            if only is not None and not all(only(command) for command in commands):
-                return {"reason": "正在跑的命令不只是在等测试或等待"}
             found = command_stop.shells(self.transport.process.pid, commands)
             if not found:
                 return {"reason": "没找到这条命令的进程"}
@@ -201,7 +195,7 @@ class ClaudeControl:
                 # Claude replays a queued input when it takes it into the conversation.
                 self.emit("steer_read", {"event_id": self.steers.pop(row["uuid"])})
             elif row.get("type") == "user" and self.prompt_id and row.get("uuid") == self.prompt_id:
-                # The prompt is in the session now: the turn a ↩️ 回退 would drop starts here (app/launch/rewind.py).
+                # The prompt is in the session now: the turn a ↩️ 回退 would drop starts here (app/rewind.py).
                 self.emit("prompt_read", {"uuid": self.prompt_id, "session_id": row.get("session_id") or self.session_id})
                 self.prompt_id = ""
             message = row.get("message")
@@ -226,17 +220,6 @@ class ClaudeControl:
             if row.get("type") != "control_request":
                 return
             rid, request = row.get("request_id"), row.get("request")
-            if self.closing:
-                # The Bridge has closed the CLI's input (the turn settled, or is being stopped): no answer reaches the
-                # CLI any more, and writing one into the closed pipe would turn the settled reply into a
-                # transport_error. Claude Code asks this way right after the result when a notification queued in
-                # the turn wakes a background subagent (its SubagentStart hook). A write that fails while input is
-                # open still ends the turn.
-                facts = request if isinstance(request, dict) else {}
-                hook = facts.get("input") if isinstance(facts.get("input"), dict) else {}
-                what = hook.get("hook_event_name") if facts.get("subtype") == "hook_callback" else facts.get("tool_name")
-                LOG.warning("claude %s %s after its input was closed: not answered", facts.get("subtype"), what)
-                return
             if not isinstance(request, dict):
                 raise ValueError("Invalid Claude control request payload")
             if not isinstance(rid, str) or not rid or rid in self.questions:

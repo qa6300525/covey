@@ -6,16 +6,19 @@
  * 代码块和行内代码里的记号不认（只当字）。
  */
 
-import { LEAD_ROLE } from './room';
+export const SCHEME = 'covey-mention:';
+export const MODEL_MENTION_PREFIX = 'model:';
 
-const SCHEME = 'covey-mention:';
+export const isModelMention = (key: string): boolean => key.startsWith(MODEL_MENTION_PREFIX);
+export const modelKeyFromMention = (key: string): string => (isModelMention(key) ? key.slice(MODEL_MENTION_PREFIX.length) : '');
+export const modelMentionKey = (modelKey: string): string => `${MODEL_MENTION_PREFIX}${modelKey}`;
 
 /** 一枚记号：label 里转义过 \ [ ]；key 是 encodeURIComponent 之后再把括号编掉的，好让 `[^)\s]` 能找到它的结尾 */
 const TOKEN_SRC = String.raw`\[@((?:\\.|[^\]\\\n])*)\]\(covey-mention:([^)\s]*)\)`;
 /** 代码块（围栏到围栏、没收尾就到末尾）和行内代码：里面的记号只当字 */
 const CODE_RE = /(^|\n)(```|~~~)[\s\S]*?(?:\n\2[^\n]*|$)|`[^`\n]*`/gu;
 
-interface MentionRef {
+export interface MentionRef {
   key: string;
   label: string;
 }
@@ -73,28 +76,6 @@ export function participants(prev: readonly string[], md: string): string[] {
   return [...prev.filter((k: string) => now.includes(k)), ...now.filter((k: string) => !prev.includes(k))];
 }
 
-/** 轻输入框（原生文本框，T1081 LiteComposer）里显示的字：同发出去的样子，记号换成 @名字（plainMentions） */
-export const liteText = (md: string): string => plainMentions(md);
-
-const escRe = (s: string): string => s.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
-
-/**
- * 轻输入框里改过的字换回草稿（Markdown）：认得的几位（known：草稿里原有的胶囊，加刚插入的）的“@名字”换回记号；
- * 名字长的先认（@T58 不会吃掉 @T586 的前半），后面紧跟英文字母数字的不算（@T5867 不是 @T586）；代码里的不动。
- * 删掉“@名字”里的一个字它就不再是胶囊（同在编辑器里删掉胶囊：移出这一位）
- */
-export function fromLite(text: string, known: readonly MentionRef[]): string {
-  const byLabel = new Map<string, MentionRef>();
-  for (const m of known) if (m.label && !byLabel.has(m.label)) byLabel.set(m.label, m);
-  if (!byLabel.size) return text;
-  const labels: string[] = [...byLabel.keys()].sort((a: string, b: string) => b.length - a.length);
-  const re = new RegExp(`@(?:${labels.map(escRe).join('|')})(?![A-Za-z0-9_])`, 'gu');
-  return outsideCode(text, (plain: string) => plain.replace(re, (m: string) => {
-    const ref: MentionRef | undefined = byLabel.get(m.slice(1));
-    return ref ? mentionToken(ref.key, ref.label) : m;
-  }));
-}
-
 /** 发出去的正文：记号换成纯文字 @T586、@管家、@习题专项 负责人 */
 export const plainMentions = (md: string): string => outsideCode(
   md,
@@ -112,28 +93,17 @@ export const dropMention = (md: string, key: string): string => outsideCode(
   }),
 );
 
-/** 胶囊的属性：key 是话题（管家、负责人）的 key，kind 和 label 是插入时的样子，avatar、number 画头像用；刷新后从草稿读回时只有 key 和 label，样子由 env 补上 */
+/** 去掉所有 @ 胶囊后的纯任务正文（用于校验除了 @模型 外是否写了具体问题） */
+export const stripMentionsText = (md: string): string => outsideCode(
+  md,
+  (plain: string) => plain.replace(new RegExp(TOKEN_SRC, 'gu'), ''),
+).trim();
+
+/** 胶囊的属性：key 是话题（管家、负责人）的 key 或 model:<catalogKey>，kind 和 label 是插入时的样子，avatar、number 画头像用；刷新后从草稿读回时只有 key 和 label，样子由 env 补上 */
 export interface MentionAttrs {
   key: string;
   kind: 'butler' | 'lead' | 'topic' | 'model';
   label: string;
   avatar?: string;
   number?: number | null;
-}
-
-/**
- * 胶囊上写什么（T720）：name 放不下时截断，role 一直在，full 是悬停看到的全名。
- * 话题的 T 号画在头像上，名字写标题（没有标题、又不是“T586”这样的号码时写 label）；负责人拆成专项名和“负责人”，
- * 专项名太长只截专项名；管家和别的写 label。
- */
-export function pillText(m: { kind: MentionAttrs['kind']; label: string; title?: string }): { name: string; role: string; full: string } {
-  if (m.kind === 'topic') {
-    const name: string = m.title || (/^T\d+$/u.test(m.label) ? '' : m.label);
-    return { name, role: '', full: m.title && m.title !== m.label ? `${m.label} ${m.title}` : m.label };
-  }
-  const tail = ` ${LEAD_ROLE}`;
-  if (m.kind === 'lead' && m.label.length > tail.length && m.label.endsWith(tail)) {
-    return { name: m.label.slice(0, -tail.length), role: LEAD_ROLE, full: m.label };
-  }
-  return { name: m.label, role: '', full: m.label };
 }

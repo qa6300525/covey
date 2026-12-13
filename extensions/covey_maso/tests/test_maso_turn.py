@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from covey.core.harness import CONSULT, LEAD, PROXY, READ, TOOL_LIMIT, RunCallbacks, RunInputs, RunRequest
+from covey.core.harness import CONSULT, LEAD, LOOK, PROXY, READ, TOOL_LIMIT, RunCallbacks, RunInputs, RunRequest
 from covey.core.steer import SteerNotReady, SteerRefused
 
 
@@ -20,6 +20,7 @@ class MasoTurnTest(unittest.TestCase):
             ctx = SimpleNamespace(options={"maso_port": 19009}, workdir=Path(directory), model="default",
                                   timeout=5, session_path=Path(directory) / "maso_session")
             requests = []
+            contexts = []
             events = queue.Queue()
 
             @contextmanager
@@ -32,6 +33,7 @@ class MasoTurnTest(unittest.TestCase):
                     return {"session_id": "session", "agent_id": "root"}
                 if method == "PUT":
                     return body
+                contexts.append((ctx.session_path.parent / "maso-turn-session.txt").read_text())
                 input_id = body["message_id"]
                 for kind, data in [
                     ("message_injected", {"injected": [{"id": input_id}]}),
@@ -45,21 +47,26 @@ class MasoTurnTest(unittest.TestCase):
             backend = bridge.MasoBackend()
             caps = backend.capabilities(ctx)
             self.assertTrue(caps.system_instructions)
+            self.assertTrue(caps.resume_interrupted)
             self.assertTrue(caps.steering)
             self.assertTrue(caps.steer_reads)
             self.assertTrue(caps.read_only)
             self.assertTrue(caps.collab)
             self.assertFalse(caps.command_stop)
             with patch.object(bridge, "subscribe", subscribe), patch.object(bridge, "send_json", send):
-                first = backend.run(RunRequest(ctx, "first context", instructions="Bridge rules"))
+                first = backend.run(RunRequest(ctx, "first context", instructions="Bridge rules", user_message="first"))
                 resumed = backend.run(RunRequest(ctx, "next context", first.session_id,
-                                                 instructions="Bridge rules"))
+                                                 instructions="Bridge rules", user_message="second"))
 
             session = "/api/sessions/session"
             self.assertEqual([(method, path) for method, path, _ in requests],
-                             [("POST", "/api/sessions"), ("POST", session + "/messages"),
-                              ("POST", session + "/messages")])
-            self.assertEqual([body["content"] for _, _, body in requests[1:]], ["first context", "next context"])
+                             [("POST", "/api/sessions"), ("PUT", session + "/extra-system-prompt"),
+                              ("POST", session + "/messages"), ("POST", session + "/messages")])
+            system_prompt = requests[1][2]["extra_system_prompt"]
+            self.assertIn("Bridge rules", system_prompt)
+            self.assertIn(str(ctx.session_path.parent / "maso-turn-session.txt"), system_prompt)
+            self.assertEqual([body["content"] for _, _, body in requests[2:]], ["first", "second"])
+            self.assertEqual(contexts, ["first context", "next context"])
             self.assertEqual((first.text, resumed.text), ("answer", "answer"))
 
     def test_root_usage_counts_each_request_once_and_excludes_workers(self):
@@ -254,6 +261,19 @@ class MasoTurnTest(unittest.TestCase):
             self.assertEqual(reported_sessions, ["writable:main"])
             self.assertEqual(res_read.session_id, "writable:main")
 
+            # 3) LOOK also enforces strict CoveyReadOnly agent.
+            calls.clear()
+            look_ctx = SimpleNamespace(
+                options={"maso_port": 19009, TOOL_LIMIT: LOOK},
+                workdir=Path(directory), model="default", timeout=5,
+                sessions_dir=maso_home, session_path=topic_dir / "maso_session",
+            )
+            with patch.object(bridge, "subscribe", subscribe), patch.object(bridge, "send_json", send):
+                res_look = bridge.MasoBackend().run(RunRequest(look_ctx, "look progress"))
+            self.assertEqual(res_look.text, "readonly answer")
+            look_create = next(b for m, p, b in calls if m == "POST" and p == "/api/sessions")
+            self.assertEqual(look_create["agent_name"], bridge.READ_ONLY_AGENT)
+
     def test_session_digest_formats_maso_history_read_only(self):
         from covey_maso import bridge
 
@@ -261,7 +281,7 @@ class MasoTurnTest(unittest.TestCase):
             "messages": [
                 {"role": "user", "content": "排查 web_sync 的卡顿原因"},
                 {"role": "assistant", "content": "", "tool_calls": [
-                    {"function": {"name": "Read", "arguments": json.dumps({"file_path": "covey/app/web/web_sync.py"})}}
+                    {"function": {"name": "Read", "arguments": json.dumps({"file_path": "covey/app/web_sync.py"})}}
                 ]},
                 {"role": "assistant", "content": "已确认 state_dir 在本地 APFS 上。"},
             ]
@@ -271,7 +291,7 @@ class MasoTurnTest(unittest.TestCase):
             digest = bridge.MasoBackend().session_digest(ctx, "sess-1:agent-1")
         mocked_get.assert_called_once_with(19009, "/api/sessions/sess-1/history?limit=80&agent_id=agent-1")
         self.assertIn("[收到] 排查 web_sync 的卡顿原因", digest)
-        self.assertIn("[工具] read: covey/app/web/web_sync.py", digest)
+        self.assertIn("[工具] read: covey/app/web_sync.py", digest)
         self.assertIn("[回复] 已确认 state_dir 在本地 APFS 上。", digest)
         self.assertEqual(bridge.MasoBackend().session_digest(ctx, "bad-pointer"), "")
 
@@ -296,7 +316,7 @@ class MasoTurnTest(unittest.TestCase):
         turn.receive("agent_start", {"agent_id": "worker-1", "agent_name": "代码检索员", "ts": 103.2})
         turn.receive("tool_use", {
             "agent_id": "worker-1", "tool_call_id": "tc-w1", "tool": "Read",
-            "args": {"file_path": "/repo/app/turns/runs.py"}, "ts": 103.5,
+            "args": {"file_path": "/repo/app/runs.py"}, "ts": 103.5,
         })
         turn.receive("tool_result", {
             "agent_id": "worker-1", "tool_call_id": "tc-w1", "tool": "Read",
@@ -348,7 +368,7 @@ class MasoTurnTest(unittest.TestCase):
         child_start = next(d for d in tool_events if d["id"] == "tc-w1" and d["status"] == "running")
         self.assertEqual(child_start["child_id"], "worker-1")
         self.assertEqual(child_start["name"], "read")
-        self.assertEqual(child_start["detail"], "/repo/app/turns/runs.py")
+        self.assertEqual(child_start["detail"], "/repo/app/runs.py")
 
         # Verify subagent lifecycle events
         agent_events = [d for k, d in emitted if k == "agent_state"]

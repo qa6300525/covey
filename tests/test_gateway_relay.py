@@ -5,11 +5,9 @@ import time
 import unittest
 import urllib.error
 import urllib.request
-from unittest import mock
 
 from covey.backends.gateway.relay import (BOTH, GAVE_UP, LIMITED, OPENING_BYTES, REASON, RECOVERED,
-                                                  RETRYING, Busy, BusyRelay, blocked_response, busy_detail, limit_wait,
-                                                  stream_failure)
+                                                  RETRYING, Busy, BusyRelay, busy_detail, limit_wait)
 from covey.core.serving import LoopbackServer
 
 SUB = {"thread-id": "child-thread-1", "x-openai-subagent": "collab_spawn"}  # A Codex sub-agent's request.
@@ -17,19 +15,13 @@ SUB = {"thread-id": "child-thread-1", "x-openai-subagent": "collab_spawn"}  # A 
 BUSY = json.dumps({"error": {"message": "业务申请资源不足，平台申请扩容", "code": "-2004"}}, ensure_ascii=False).encode()
 SSE = {"Content-Type": "text/event-stream"}
 CREATED = b'event: response.created\ndata: {"type":"response.created","response":{"id":"resp_1","error":null}}\n\n'
-# What a turn on gpt-6.1-sol (of a Harness since retired) got on 2026-11-04 00:49: a 200 stream whose first event past the opening is an error.
+# What a Pi turn on gpt-6.1-sol got on 2026-11-04 00:49: a 200 stream whose first event past the opening is an error.
 THROUGHPUT = CREATED + (b'data: {"error":{"code":"429","message":"Requests have exceeded the throughput limit on your '
                         b'Provisioned-Managed deployment. If you continue to exceed your limit, consider increasing the '
                         b'number of provisioned throughput units deployed."}}\n\n')
 ANSWER = (CREATED + b'event: response.in_progress\ndata: {"type":"response.in_progress"}\n\n'
           b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"ok"}\n\n'
           b'event: response.completed\ndata: {"type":"response.completed"}\n\n')
-# A Gemini model behind a gateway refusing the content: a 500 whose error says so, or the same in a stream's error event.
-PROHIBITED = "Request blocked due to prohibited content guidelines"
-BLOCKED_500 = json.dumps({"error": {"code": 500, "message": PROHIBITED, "status": "INTERNAL"}}).encode()
-BLOCKED_EVENT = (b'event: response.failed\ndata: {"type":"response.failed","response":{"error":'
-                 b'{"code":"PROHIBITED_CONTENT","message":"' + PROHIBITED.encode() + b'"}}}\n\n')
-NO_WAIT = mock.patch("covey.backends.gateway.relay.FIRST_BYTE_WAITS", (0.0, 0.0))
 
 
 def relay_for(*args, **kwargs):
@@ -199,7 +191,7 @@ class RelayTests(unittest.TestCase):
         limit = {"Retry-After": "0.3", "x-ratelimit-limit": "120", "x-ratelimit-remaining": "0"}
         ok = (200, {}, b"data: x\n\n")
         upstream = self.upstream([(429, limit, b"{}"), (429, {}, BUSY), (429, limit, b"{}"), ok,
-                                  (400, {}, b"boom"), (403, {}, b"quota exceeded")])
+                                  (500, {}, b"boom"), (403, {}, b"quota exceeded")])
         notes, logs = [], []
         started = time.monotonic()
         with relay_for(upstream.url, show_after=0, notify=notes.append, log=logs.append) as relay:
@@ -213,8 +205,8 @@ class RelayTests(unittest.TestCase):
         self.assertEqual((notes[-1].retries, notes[-1].limited, notes[-1].reason), (3, 2, BOTH.format("Acme")))
         self.assertEqual(logs[0], "acme busy began body={} retry_after=0.3 limit=120 remaining=0")
         self.assertRegex(logs[1], r"^acme busy ended status=200 retries=3 limited=2 seconds=\d+$")
-        # Errors other than 429 and a passing 5xx, a spent daily quota's 403 among them, go to Codex as they came.
-        self.assertEqual([(failed[0], failed[2]), (quota[0], quota[2])], [(400, b"boom"), (403, b"quota exceeded")])
+        # Errors other than 429, a spent daily quota's 403 among them, go to Codex as they came.
+        self.assertEqual([(failed[0], failed[2]), (quota[0], quota[2])], [(500, b"boom"), (403, b"quota exceeded")])
         self.assertEqual(len(upstream.seen), 6)
 
     def test_a_redirect_goes_back_as_it_came_and_the_sk_never_follows_it(self):
@@ -268,7 +260,8 @@ class RelayTests(unittest.TestCase):
         late = ANSWER[:-1] + THROUGHPUT[len(CREATED):]  # A capacity error once the output began goes to the client.
         big = CREATED + b": " + b"x" * OPENING_BYTES + b"\n\n" + ANSWER[len(CREATED):]
         json_reply = (200, {"Content-Type": "application/json"}, b'{"error":{"message":"throughput limit"}}')
-        for reply in [(200, SSE, crlf), (200, SSE, other), (200, SSE, late), (200, SSE, big), json_reply]:
+        for reply in [(200, SSE, crlf), (200, SSE, other), (200, SSE, late), (200, SSE, big), json_reply,
+                      (200, SSE, CREATED), (200, SSE, b"")]:
             upstream = self.upstream([reply])
             with relay_for(upstream.url) as relay:
                 status, _, body = post(relay.base_url)
@@ -298,102 +291,6 @@ class RelayTests(unittest.TestCase):
             relay.forward(handler, b"{}")  # Raised BrokenPipeError before.
         response.__exit__.assert_called_once()
         self.assertTrue(handler.close_connection)
-
-
-    @NO_WAIT
-    def test_a_passing_fault_before_the_first_byte_goes_up_again_at_most_twice(self):
-        # A 502, then a stream that ends after its opening events: both sent again; the third answer reaches Codex.
-        upstream = self.upstream([(502, {}, b"bad gateway"), (200, SSE, CREATED), (200, SSE, ANSWER)])
-        logs = []
-        with relay_for(upstream.url, log=logs.append) as relay:
-            status, _, body = post(relay.base_url)
-        self.assertEqual((status, body, len(upstream.seen)), (200, ANSWER, 3))
-        self.assertEqual([line.split(" (")[0] for line in logs], ["acme passing fault, sent again in 0s"] * 2)
-        self.assertIn("(1/2) status=502 body=bad gateway", logs[0])
-        self.assertIn("(2/2) empty stream", logs[1])
-        # Still failing after two more tries: the last answer goes on as it came, and nothing is sent a fourth time.
-        for last in [(503, {}, b"still down"), (200, SSE, b"")]:
-            upstream = self.upstream([last, last, last])
-            with relay_for(upstream.url) as relay:
-                status, _, body = post(relay.base_url)
-            self.assertEqual((status, body, len(upstream.seen)), (last[0], last[2], 3))
-        # Not a passing fault: a 501 and a 400 go on at once.
-        for other in [(501, {}, b"no"), (400, {}, b"bad")]:
-            upstream = self.upstream([other])
-            with relay_for(upstream.url) as relay:
-                self.assertEqual(post(relay.base_url)[0], other[0])
-            self.assertEqual(len(upstream.seen), 1)
-
-    @NO_WAIT
-    def test_a_compressed_stream_is_asked_for_as_it_is_and_never_sent_again_for_looking_empty(self):
-        # The client asks for gzip; the relay asks the upstream for the answer as it is. An upstream that compresses
-        # a short stream anyway has its answer passed on once, not read as an empty stream and sent three times.
-        import gzip
-        packed = gzip.compress(ANSWER)
-        upstream = self.upstream([(200, {**SSE, "Content-Encoding": "gzip"}, packed)],
-                                 then=(200, {**SSE, "Content-Encoding": "gzip"}, packed))
-        logs = []
-        with relay_for(upstream.url, log=logs.append) as relay:
-            status, headers, body = post(relay.base_url, headers={"Accept-Encoding": "gzip, br"})
-        self.assertEqual((status, headers["Content-Encoding"], gzip.decompress(body)), (200, "gzip", ANSWER))
-        self.assertEqual(len(upstream.seen), 1, logs)
-        self.assertEqual(upstream.seen[0][1]["Accept-Encoding"], "identity")
-        self.assertEqual(logs, [])
-
-    def test_a_content_block_before_the_first_byte_is_an_invalid_request_sent_once(self):
-        logs = []
-        for reply in [(500, {}, BLOCKED_500), (200, SSE, CREATED + BLOCKED_EVENT)]:
-            upstream = self.upstream([reply])
-            with relay_for(upstream.url, log=logs.append) as relay:
-                status, _, body = post(relay.base_url)
-            self.assertEqual(len(upstream.seen), 1)  # Never sent again: the same request gets the same block.
-            self.assertEqual((status, json.loads(body)), (400, {"error": {
-                "type": "invalid_request_error", "code": "invalid_prompt", "message": PROHIBITED}}))
-        self.assertEqual(logs, ["acme content blocked, answered as an invalid request status=500",
-                                "acme content blocked, answered as an invalid request status=200"])
-        # Claude Code's and agy's wires.
-        self.assertEqual(blocked_response("anthropic", "x"),
-                         (400, {"type": "error", "error": {"type": "invalid_request_error", "message": "x"}}))
-        self.assertEqual(blocked_response("gemini", "x"),
-                         (400, {"error": {"code": 400, "message": "x", "status": "INVALID_ARGUMENT"}}))
-
-    def test_once_the_client_has_bytes_a_block_is_an_in_stream_invalid_request(self):
-        delta = b'event: response.output_text.delta\ndata: {"type":"response.output_text.delta","delta":"prohibited content is"}\n\n'
-        stream = CREATED + delta + BLOCKED_EVENT.replace(b"\n", b"\r\n")
-        upstream = self.upstream([(200, SSE, stream)])
-        with relay_for(upstream.url) as relay:
-            status, _, body = post(relay.base_url)
-        self.assertEqual(len(upstream.seen), 1)
-        # Everything before passes byte for byte (a delta that only mentions the words too); the error event becomes an
-        # invalid_prompt, which Codex does not retry.
-        self.assertEqual((status, body), (200, CREATED + delta + stream_failure("openai", PROHIBITED, blocked=True)))
-        self.assertIn(b'"code": "invalid_prompt"', body)
-
-    def test_an_upstream_that_breaks_off_mid_stream_ends_it_with_an_error_event(self):
-        delta = b'data: {"type":"response.output_text.delta","delta":"o"}\n\n'
-        chunks = iter([CREATED, delta + b'data: {"type":"response.output_text.delta","delta":"k', ConnectionResetError()])
-
-        def read1(size):
-            chunk = next(chunks, b"")
-            if isinstance(chunk, Exception):
-                raise chunk
-            return chunk
-
-        response = mock.MagicMock(status=200, headers={"Content-Type": "text/event-stream"})
-        response.__enter__.return_value = response
-        response.read1.side_effect = read1
-        handler = mock.Mock(headers={}, path="/v1/responses", command="POST")
-        handler.close_connection = False
-        logs = []
-        relay = relay_for("http://127.0.0.1:1", log=logs.append)
-        self.addCleanup(relay.server.server_close)
-        with mock.patch("covey.backends.gateway.relay.NO_REDIRECT.open", return_value=response):
-            relay.forward(handler, b"{}")
-        written = b"".join(call.args[0] for call in handler.wfile.write.call_args_list)
-        # The half event is dropped; a server_error the client may retry ends the stream.
-        self.assertEqual(written, CREATED + delta + stream_failure("openai", "upstream stream ended early", blocked=False))
-        self.assertTrue(handler.close_connection)
-        self.assertEqual(logs, ["acme upstream dropped mid-answer: ConnectionResetError"])
 
 
 if __name__ == "__main__":

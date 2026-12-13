@@ -3,34 +3,20 @@
 
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-  <meta name="theme-color" content="#17181A">
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
-  <link rel="icon" type="image/png" sizes="64x64" href="/favicon.png">
-  <!-- 加到手机主屏幕后像 App 一样全屏打开（没有浏览器地址栏）：iPhone 认下面几个 apple- 标签，安卓认 manifest -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <meta name="theme-color" content="#f6f8fb">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="Covey">
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png">
-  <link rel="preload" href="../src/cv/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
-  <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black">
-  <meta name="apple-mobile-web-app-title" content="Covey">
-  <title>Covey</title>
-  <!-- 冷启动的静态骨架（T1253）：脚本还没跑起来、接口还没回来时不白屏；200ms 后才出，快的时候不闪一下。React 挂上就换掉它 -->
-  <style>
-    .boot-ph{position:fixed;inset:0;opacity:0;animation:boot-ph-in 0s linear .2s forwards;background:#17181A;display:flex;flex-direction:column;gap:12px;padding:64px max(24px,calc(50% - 380px)) 24px}
-    .boot-ph.light{background:#FAFAFB}
-    .boot-ph i{display:block;height:20px;border-radius:8px;background:rgba(128,128,128,.16)}
-    .boot-ph i:nth-child(1){width:28%;height:28px}
-    .boot-ph i:nth-child(2){height:120px}
-    .boot-ph i:nth-child(3),.boot-ph i:nth-child(4){height:64px}
-    @keyframes boot-ph-in{to{opacity:1}}
-  </style>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png">
+  <title>Covey · 我的 AI 团队</title>
 </head>
 
 <body>
-  <div id="root"><div class="boot-ph" id="boot-ph" aria-busy="true" aria-label="正在打开工作台"><i></i><i></i><i></i><i></i></div></div>
-  <script>try { var lt = localStorage.getItem('covey.theme') === 'light'; var bg = lt ? '#FAFAFB' : '#17181A'; document.documentElement.dataset.theme = lt ? 'light' : 'dark'; document.documentElement.style.colorScheme = lt ? 'light' : 'dark'; document.documentElement.style.backgroundColor = bg; document.body.style.backgroundColor = bg; var mc = document.querySelector('meta[name="theme-color"]'); if (mc) mc.content = bg; if (lt) document.getElementById('boot-ph').className += ' light'; } catch (e) {}</script>
+  <div id="root"></div>
   <script type="module" src="../src/selfhost/main.tsx"></script>
 </body>
 

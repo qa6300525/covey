@@ -1,8 +1,7 @@
-"""The bot's four events over one lark_oapi WebSocket instead of four lark-cli consumers.
+"""The bot's four events over one lark_oapi WebSocket (``COVEY_EVENT_TRANSPORT=sdk``) instead of four lark-cli consumers.
 
-Enabled automatically when ``lark_oapi`` is installed and the Feishu profile credentials can be loaded
-(feishu/events.py ``consume`` asks ``enabled()`` and only then comes here, and nothing in this module
-imports ``lark_oapi`` before the connection thread starts). One app has one event connection, so when active
+Off by default: feishu/events.py ``consume`` asks ``enabled()`` and only then comes here, and nothing in this module
+imports ``lark_oapi`` before the connection thread starts. One app has one event connection, so with the switch on
 no lark-cli consumer runs at all (lark-cli refuses to start while this one is connected).
 
 The SDK hands each event over as the raw v2 envelope; the converters below turn it into the dict lark-cli's ``--jq``
@@ -26,11 +25,13 @@ import time
 from collections import OrderedDict
 from typing import Any
 
+from covey.core import env as cenv
 from covey.core import timing
-from covey.feishu import event_spool, events, sdk
+from covey.feishu import event_spool, events
 from covey.feishu.events import (CARD_ACTION_EVENT_KEY, MENU_EVENT_KEY, MESSAGE_EVENT_KEY, READ_EVENT_KEY,
                                  REPLY_CONTEXT, SUBSCRIPTIONS, consumer, format_event_stderr)
 
+TRANSPORT_SWITCH = 'COVEY_EVENT_TRANSPORT'  # ``sdk``; empty or ``cli``: lark-cli's event consumers.
 TOAST_TEXT = '收到'
 TOAST = {'toast': {'type': 'info', 'content': TOAST_TEXT}}  # What the click's callback answers.
 # What it answers while the Bridge is still starting (``start`` came before the click consumer): the click waits in its
@@ -43,13 +44,8 @@ CONNECT_RETRY_SECONDS = 20  # Ceiling of the wait before the connection thread s
 POLL_SECONDS = .25  # How often the watcher reads whether the client is connected (an attribute read).
 
 
-def enabled(profile=None) -> bool:
-    return sdk.available(profile)
-
-
-def active() -> bool:
-    """Whether this process has started an SDK WebSocket intake."""
-    return _intake is not None
+def enabled() -> bool:
+    return (cenv.get(TRANSPORT_SWITCH) or '').strip().lower() == 'sdk'
 
 
 # ---- the converters: v2 envelope in, the dict of the key's JQ out ----
@@ -299,13 +295,6 @@ class Intake:
                 self.seen.popitem(last=False)
         return True
 
-    def forget(self, event_id: str | None) -> None:
-        """Drop ``event_id`` from the in-memory dedup table when an unspooled or overflowed event had to be rejected."""
-        if not event_id:
-            return
-        with self.lock:
-            self.seen.pop(event_id, None)
-
     def on_payload(self, payload: bytes) -> dict[str, Any] | None:
         """What the SDK calls (on its loop thread) for an event frame: queue the event, answer a click with its
         toast. Quick on purpose: the callback's answer is due within 3 s, and this thread also runs the pings."""
@@ -324,14 +313,10 @@ class Intake:
             try:
                 self.queues[key].put_nowait((event, name))
             except queue.Full:
-                if name and self.spool is not None and self.spool.defer(key, event, name):
-                    self.log(f'event websocket: {key} queue full; event deferred via spool')
-                else:
-                    if name and self.spool is not None:
-                        self.spool.done(name)
-                    self.forget(event.get('event_id'))
-                    self.log(f'event websocket: {key} queue full; event dropped')
-                    return None
+                if name:
+                    self.spool.done(name)
+                self.log(f'event websocket: {key} queue full; event dropped')
+                return None
         if key != CARD_ACTION_EVENT_KEY:
             return None
         with self.lock:
@@ -367,8 +352,7 @@ class Intake:
             health.begin()
             timing.arrived()  # A message's or click's flow counts from here (core/timing.py).
             try:
-                on_error = functools.partial(spool.fail, key, name, event) if (spool is not None and name) else None
-                with event_spool.settling(functools.partial(spool.done, name) if name else None, on_error=on_error):
+                with event_spool.settling(functools.partial(spool.done, name) if name else None):
                     handle({**event, **marker}, self.ctx)
             except Exception as exc:  # noqa: BLE001
                 self.log(f'{sub.handler} error: {exc}')

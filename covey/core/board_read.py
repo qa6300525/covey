@@ -1,26 +1,24 @@
 """What the owner's private chat's topics are doing, as the records say it: one read of the indexes of questions/ and
 jobs/ (no record lock, no Feishu call) and the topic-seen and board-priority files (``read``), and the pure
-functions its readers judge the records with. Its readers: the pinned board (app/panels/pins.py board, look), 手上的事
-(app/panels/overview.py view), 早晚汇总 (app/panels/digest.py collect), the butler's snapshot (app/butler/butler.py
-snapshot_groups) and its tool topics_list (app/butler/butler_tools.py topic_row, from ``topic_jobs`` and ``topic_questions``:
+functions its readers judge the records with. Its readers: the pinned board (app/pins.py board, look), 手上的事
+(app/overview.py view), 早晚汇总 (app/digest.py collect), the butler's snapshot (app/butler.py
+snapshot_groups) and its tool topics_list (app/butler_tools.py topic_row, from ``topic_jobs`` and ``topic_questions``:
 every job of the chat, not a window).
 
-What waits for the owner (等我) is one count too, ``waits``: every reader above, the 看板 (app/panels/digest.py board_view),
-the project card (``asks``) and the web page (app/web/web_sync.py) take it, and each 等我 carries the card it is acted on
+What waits for the owner (等我) is one count too, ``waits``: every reader above, the 看板 (app/digest.py board_view),
+the project card (``asks``) and the web page (app/web_sync.py) take it, and each 等我 carries the card it is acted on
 (the question card, the launch card), so whatever lists it can open it, and every reader counts the same.
 
 要你处理 (docs/ui.md 1.2: 等你, 停住了, 可能卡住, ``ACT``) is one count over it, ``Asks`` (``asking``): 等我 as ``waits``
 has it, the topics whose result as the board keeps one (``groups``, read topic by topic, and however long before the
-board was on it ended: app/panels/pins.py PinnedTopics.look) stopped (core/look.py record_tone 停住了: failed, interrupted,
-timed out, refused, or stopped by someone other than the owner; not a project's member while its stop wakes its lead,
-``lead_handled``), the topics running that may be stuck (core/progress.py maybe_stuck), the projects a guard paused
-(core/projects.py halted) and, in the owner's private chat with 整理专项 on, its proposals waiting for his 好
-(``waiting_proposals``: 等你定 is 等你, docs/ui.md 2.2). The 看板 and 手上的事 (the pinned one too) take it from the same
-read with the same rules (app/panels/pins.py PinnedTopics.asks), list what it names under those words, and count with
-``act_count``: the same number on every card at the same time; the web page counts it too and lists by each topic's
-``board``, which says 停住了 for exactly the topics it counts (app/web/web_collect.py board_groups).
+board was on it ended: app/pins.py PinnedTopics.look) stopped (core/look.py record_tone 停住了: failed, interrupted,
+timed out, refused, or stopped by someone other than the owner), the topics running that may be stuck
+(core/progress.py maybe_stuck), the projects a guard paused (core/projects.py halted) and, in the owner's private chat
+with 整理专项 on, its proposals waiting for his 好 (``waiting_proposals``: 等你定 is 等你, docs/ui.md 2.2). The 看板 and
+手上的事 (the pinned one too) take it from the same read with the same rules (app/pins.py PinnedTopics.asks), list what
+it names under those words, and count with ``act_count``: the same number on every card at the same time.
 
-A reader that also needs the board's ``taken off`` reads once with the board record's ``keep`` (app/panels/pins.py kept)
+A reader that also needs the board's ``taken off`` reads once with the board record's ``keep`` (app/pins.py kept)
 and hands the read to the board's look; the jobs it judges itself are those ``fresh`` picks, as read without it. So
 a butler turn reads jobs/ once (not three times, 手上的事's running ones, the board's, and its own
 results), as do 手上的事 with the board on and 早晚汇总 (each twice before).
@@ -36,7 +34,7 @@ it was there (``seen_at``, ``top_read``), and once seen it stays seen (the board
 stays however old (the board record keeps its topic in the read: ``keep``), one seen stays KEEP_SEEN from when it
 was first seen; one that ended before the board's rules (keep_since) as before them: within RESULT_AGE, not seen in
 its topic, not done at the top level. ``unseen``: the results not seen yet, without the topics the owner took off
-the board. The board's record gives the rules (``rules``, app/panels/pins.py board_rules); without the board
+the board. The board's record gives the rules (``rules``, app/pins.py board_rules); without the board
 (COVEY_PINNED_TOPICS unset) there is no record and no read receipt: every result ``read`` reaches (RESULT_AGE)
 is unseen. The group is named ``result`` everywhere (the butler's snapshot and topics_list: 有结果未看, only
 the unseen ones; the board and 手上的事: 有结果, with the ones seen within KEEP_SEEN). The windows of RESULT_AGE and
@@ -45,17 +43,12 @@ before), never for what is unseen.
 """
 from __future__ import annotations
 
-import copy
 import dataclasses
-import functools
 import re
-import types
-from collections.abc import Mapping
-from itertools import islice
 from pathlib import Path
 
-from covey.core.jobs import find_job_record, records_dir, select_job_records, topic_job_records, topic_turns
-from covey.core import avatars, file_cache, look, projects, turn_words, waiting
+from covey.core.jobs import jobs_dir, select_job_records, topic_job_records
+from covey.core import avatars, look, projects, topic_gist, turn_words, web_sync
 from covey.core import progress as turn_progress
 from covey.core.butler import is_butler_topic, traits
 from covey.core.collab import is_channel
@@ -65,7 +58,7 @@ from covey.core.state import epoch_seconds, read_object
 from covey.core.statuses import OPEN_FORMS, RUNNING
 from covey.core.store import directory_store
 from covey.core.topic_seen import read_seen, record_reads
-from covey.core.topics import label_title
+from covey.core.topics import label_title, load_topic
 
 PRIORITY = "board-priority.json"
 RESULT_AGE = 3 * 86400  # What ``read`` reaches back; a board result that ended before keep_since: on it this long.
@@ -82,8 +75,7 @@ START = "waiting_workspace"  # A job waiting for the owner to press 开始 on it
 class Read:
     """One ``read`` of a chat: ``questions`` its pending questions shown (not display_pending), in the index's
     order; ``jobs`` its jobs running, written within RESULT_AGE or of a topic in ``keep``, newest first
-    (core/jobs.py select_job_records), the store's own records (``readonly``: every reader only reads them); both
-    without the butler's topic (Traits.listed). ``seen``
+    (core/jobs.py select_job_records); both without the butler's topic (Traits.listed). ``seen``
     topic-seen.json, ``priority`` board-priority.json. ``cells``: a project's thread topic -> its lead's topic id
     (core/projects.py cells), {} without COVEY_PROJECTS; ``groups`` takes it, so a project is one cell. ``starts``:
     topic -> its Wait for 开始 on a launch card (``starts``), which ``groups`` puts under waiting."""
@@ -107,38 +99,75 @@ def fresh(record, now) -> bool:
     return record.get("status") in RUNNING or (epoch_seconds(record.get("updated_at")) or now) >= now - RESULT_AGE
 
 
-def may_be_read(fields, now, keep, shown) -> bool:
+def may_be_read(fields, now, keep, chat) -> bool:
     """Whether a job record with these indexed and carried ``fields`` (core/store.py) can be one ``read`` takes: false
-    only when they show it is not (``fresh``, or its topic in ``keep``, and ``shown(topic)``: ``listed`` in the chat), so
-    ``read`` leaves such a record unread. True when a field it needs is not there: it is not indexed, or the .index is
-    from a release before ``updated_at`` was carried; the record then decides."""
+    only when they show it is not (``fresh``, or its topic in ``keep``, and ``listed``), so ``read`` leaves such a
+    record unread. True when a field it needs is not there: it is not indexed, or the .index is from a release
+    before ``updated_at`` was carried; the record then decides."""
     status, updated, topic = fields.get("status"), fields.get("updated_at"), fields.get("topic_id")
     if topic is None:
         return True
     if status is not None and updated is not None and not (fresh(fields, now) or topic in keep):
         return False
-    return shown(topic)
-
-
-def question_state(state, row) -> waiting.QuestionState:
-    """Classify one question record against its owning job when it is a native live question."""
-    if row.get("native_live_question") is True:
-        q_key = str(row.get("job_key") or "")
-        owner_job = find_job_record(Path(state), q_key) if q_key else None
-        return waiting.classify_question(row, job=owner_job, job_checked=True)
-    return waiting.classify_question(row)
+    return listed(topic, chat)
 
 
 def pending_questions(state, chat) -> list:
     """``chat``'s pending questions shown, of the topics ``listed``, in the index's order."""
     return [row for _, row in directory_store(Path(state) / "questions").query(chat_id=chat, status="pending")
-            if not row.get("display_pending") and listed(row.get("topic_id"), chat)
-            and not question_state(state, row).orphaned_live]
+            if not row.get("display_pending") and listed(row.get("topic_id"), chat)]
+
+
+def top_questions(state, chat) -> list:
+    """``chat``'s pending questions shown of the topics not ``listed``: the butler's and the project leads', which ask
+    at the chat's top level. 要你定的事 waits under 等你 whoever asks (docs/ui.md 5.3), so 手上的事 and the 看板 list
+    these too, under their speaker (``speaker_of``)."""
+    return [row for _, row in directory_store(Path(state) / "questions").query(chat_id=chat, status="pending")
+            if row.get("topic_id") and not row.get("display_pending") and not listed(row.get("topic_id"), chat)]
+
+
+def topic_origin(state, topic_id) -> dict:
+    """Where ``topic_id`` belongs and what it is about: {scope (project name or workspace), project_id, essence, web_url,
+    web_label}. Reads local records only; never raises."""
+    empty = {"scope": "", "project_id": "", "essence": "", "web_url": "", "web_label": ""}
+    if not topic_id:
+        return empty
+    root = Path(state)
+    scope = project_id = web_label = ""
+    is_lead = False
+    try:
+        found = projects.topic_project(root, topic_id) if projects.enabled() else None
+        if found is not None and found.role == projects.LEAD:
+            is_lead = True
+            pname = " ".join(str(projects.read_record(root, found.id).get("name") or "").split())
+            scope, project_id, web_label = pname, found.id, "打开网页"
+        elif found is not None and found.role == projects.MEMBER:
+            pname = " ".join(str(projects.read_record(root, found.id).get("name") or "").split())
+            if pname:
+                scope, project_id, web_label = pname, found.id, "在全图里看 ↗"
+            else:
+                project_id, web_label = found.id, "在全图里看 ↗"
+        if not scope and not is_lead:
+            ws = " ".join(str(load_topic(root, topic_id).get("workspace_name") or "").split())
+            if ws:
+                scope = ws
+                web_label = web_label or "在网页看 ↗"
+    except (OSError, ValueError, TypeError):
+        pass
+    try:
+        essence = " ".join(str(topic_gist.read(root, topic_id).get("essence") or "").split())
+    except (OSError, ValueError, TypeError):
+        essence = ""
+    url = web_sync.project_url(project_id) if is_lead else web_sync.topic_url(topic_id, project_id=project_id)
+    if url and not web_label:
+        web_label = "打开网页" if is_lead else ("在全图里看 ↗" if project_id else "在网页看 ↗")
+    return {"scope": scope, "project_id": project_id, "essence": essence, "web_url": url, "web_label": web_label}
 
 
 def speaker_of(state, topic_id, chat) -> str:
     """Who speaks for ``topic_id`` at ``chat``'s top level (core/look.py ``speaker``): 管家, 专项「名」· 负责人, or the
-    topic's T number and title; '' for the butler's topic with the butler off (its answers are a topic's then)."""
+    topic's T number and title (prefixed with its project name and using its 话题要点 essence when available); '' for the
+    butler's topic with the butler off (its answers are a topic's then)."""
     role = traits(topic_id, chat).name
     if role == "butler":
         return look.speaker("butler")
@@ -147,7 +176,11 @@ def speaker_of(state, topic_id, chat) -> str:
     if role in {"butler_off", "lead_off"}:
         return ""
     label, title = label_title(state, topic_id)
-    return look.speaker("topic", label=label, title=title)
+    origin = topic_origin(state, topic_id)
+    shown = origin["essence"] or title
+    if origin["project_id"] and origin["scope"]:
+        shown = f"{origin['scope']} › {shown}" if shown else origin["scope"]
+    return look.speaker("topic", label=label, title=shown)
 
 
 def avatar_of(state, topic_id, chat) -> str:
@@ -163,49 +196,72 @@ def avatar_of(state, topic_id, chat) -> str:
 
 
 def running_jobs(state, chat) -> list:
-    """``chat``'s jobs in RUNNING of the topics ``listed``, newest first; only those records are read. The store's own
-    records, not copies (core/store.py JsonDirectoryStore.query ``readonly``): the caller changes nothing in them."""
-    return [record for record in select_job_records(state, None, chat_id=chat, status=frozenset(RUNNING), readonly=True)
+    """``chat``'s jobs in RUNNING of the topics ``listed``, newest first; only those records are read."""
+    return [record for record in select_job_records(state, None, chat_id=chat, status=frozenset(RUNNING))
             if listed(record.get("topic_id"), chat)]
 
 
-def read(state, chat, now, keep=frozenset()) -> Read:
+# Fields used by groups, pins.rows_of / aimed and the board's relay lookup for topics_list.
+# Other readers of Read use the whole job (for example to explain a failed turn).
+BOARD_COLUMNS = ('chat_id', 'topic_id', 'job_id', 'key', 'message_id', 'created_at', 'updated_at',
+                 'status', 'timings', 'merged_into_job_id', 'never_started', 'card_message_id', 'answer_message_id')
+
+
+def read(state, chat, now, keep=frozenset(), *, summary=False) -> Read:
     """``chat`` now, one query of each index: ``Read``. ``keep``: topics whose older jobs are wanted too (the board
     record's ``results``: one on the board may have ended before RESULT_AGE). A job record whose indexed and carried
     fields (core/store.py) show it is none of those is not read (``may_be_read``): in a new process, a few hundred
-    of the thousands. Nor copied: three days of a chat's jobs, 1600 records copied each look of the web page and 手上的事,
-    took 0.3 s of the interpreter lock a time, and no reader changes them (``Read``)."""
+    of the thousands."""
     keep = frozenset(keep)
     cells = projects.cells(state, chat)
     # A project's cell is its lead's id (``groups``): the board record keeps results by cell, the older jobs wanted are its threads'.
     wanted = keep | frozenset(topic for topic, lead in cells.items() if lead in keep) if cells else keep
     questions = pending_questions(state, chat)
-    # ``listed`` once a topic, not twice a record: it looks at the topic's topic.json (a stamp under the file cache's lock),
-    # and three days of a chat's jobs are 1600 records of 300 topics.
-    shown = functools.cache(lambda topic: listed(topic, chat))
-    jobs = select_job_records(state, lambda record: shown(record.get("topic_id")) and (
+    jobs = select_job_records(state, lambda record: listed(record.get("topic_id"), chat) and (
         fresh(record, now) or record.get("topic_id") in wanted), chat_id=chat,
-        narrow=lambda fields: may_be_read(fields, now, wanted, shown), readonly=True)
-    return Read(questions, jobs, read_seen(state), times(Path(state) / PRIORITY), keep, cells, starts(state, chat))
+        narrow=lambda fields: may_be_read(fields, now, wanted, chat), **({'columns': BOARD_COLUMNS} if summary else {}))
+    running_topics = {r.get("topic_id") for r in jobs if r.get("status") in RUNNING and r.get("topic_id")}
+    latest_read = {}
+    for record in jobs:
+        topic_id = record.get("topic_id") or ""
+        if (topic_id and topic_id not in wanted and topic_id not in running_topics
+                and not unrun(record) and job_number(record) > job_number(latest_read.get(topic_id) or {})):
+            latest_read[topic_id] = record
+    stale_topics = [topic_id for topic_id, record in latest_read.items() if ended_at(record) < now - RESULT_AGE]
+    if stale_topics:
+        jobs = list(jobs)
+        for topic_id in stale_topics:
+            seen_num = job_number(latest_read[topic_id])
+            newer = [r for r in topic_job_records(state, topic_id, chat_id=chat)
+                     if not unrun(r) and job_number(r) > seen_num]
+            if newer:
+                jobs.append(max(newer, key=job_number))
+    return Read(questions, jobs, read_seen(state), times(Path(state) / PRIORITY), keep, cells, starts(state, chat, summary=summary))
 
 
 def asks(record) -> bool:
     """Whether question ``record`` waits for the owner (等我): pending; shown (not ``display_pending``, so not one held
-    for a project's lead, app/project/triage.py, nor one whose result must come first and has not); its card sent (the card
+    for a project's lead, app/triage.py, nor one whose result must come first and has not); its card sent (the card
     every reader opens). The one test of a question every reader of 等我 takes (``waits``, and the web page's word)."""
-    return waiting.classify_question(record).asks_owner
+    return (record.get("status", "pending") == "pending" and not record.get("display_pending")
+            and (not record.get("body_delivery_required") or record.get("body_delivery_confirmed") is True)
+            and bool(record.get("question_message_id")) and bool(record.get("topic_id")))
 
 
 def set_aside(record, questions) -> bool:
     """Whether job ``record`` waits for an answer (waiting_user) only on questions the owner set aside (不处理, T604 #15,
-    app/questions/questions.py set_aside): one of ``questions`` (its topic's records) is set aside and none of its own ``asks``.
+    app/questions.py set_aside): one of ``questions`` (its topic's records) is set aside and none of its own ``asks``.
     It is no 等我 then, and its turn reads as one that ended (the web page's word, tone and turns)."""
-    return waiting.job_set_aside(record, questions)
+    if record.get("status") != "waiting_user":
+        return False
+    key, number = record.get("key"), record.get("job_id")
+    mine = [q for q in questions if (q.get("job_key") == key if key and q.get("job_key") else q.get("job_id") == number)]
+    return any(q.get("status") == "set_aside" for q in mine) and not any(asks(q) for q in mine)
 
 
 def launch_form(state, topic_id, chat) -> dict:
     """The record of ``topic_id``'s newest launch card that can still start it (OPEN_FORMS, its card sent), {} when
-    none: what 开始 would run with (app/launch/launch.py: ``selected_model`` of its ``models``, ``selected_effort``,
+    none: what 开始 would run with (app/launch.py: ``selected_model`` of its ``models``, ``selected_effort``,
     ``form_defaults``) and the card (``message_id``)."""
     rows = directory_store(Path(state) / "launch-forms").query(topic_id=topic_id, chat_id=chat)
     forms = [row for _, row in rows if row.get("status") in OPEN_FORMS and row.get("message_id")]
@@ -220,9 +276,9 @@ def launch_card(state, topic_id, chat) -> str:
 @dataclasses.dataclass(frozen=True)
 class Wait:
     """One thing that waits for the owner: ``kind`` "question" (``record`` the question's, ``card`` its question card's
-    copy at the private chat's top level, else the card), "start" (``record`` the job's, waiting for 开始 on its topic's
-    launch card, ``card`` that card), or "plain_wait" (``record`` a waiting_user job with no question record yet,
-    aligned with ``core/waiting.py``); ``since`` when it began to wait, epoch seconds."""
+    copy at the private chat's top level, else the card)
+    or "start" (``record`` the job's, waiting for 开始 on its topic's launch card, ``card`` that card); ``since`` when
+    it began to wait, epoch seconds."""
     topic: str
     kind: str
     record: dict
@@ -253,51 +309,33 @@ def waits(state, chat, now, off=()) -> Waits:
     waits under 等你 whoever asks), else its newest job waiting for 开始 (START) whose topic has a launch card that can
     still start it (``launch_card``). Each has the card the owner acts on (``Wait.card``), so a reader links right to
     it; one without such a card is not his to act on and not counted (a launch card that never reached Feishu: the
-    stale closer's, core/stale.py). ``off``: topics the owner took off the board (app/panels/pins.py dismissed), not counted.
+    stale closer's, core/stale.py). ``off``: topics the owner took off the board (app/pins.py dismissed), not counted.
     One that has waited over QUESTION_AGE is ``stale``: listed apart as one line, still counted. Index queries only (the
     pending questions, the jobs in START, and the launch forms of those topics): no record lock, no Feishu call."""
     found = {}
     for _, row in directory_store(Path(state) / "questions").query(chat_id=chat, status="pending"):
         topic, at = row.get("topic_id") or "", row.get("created_at")
-        asks_owner = question_state(state, row).asks_owner
-        if (asks_owner and topic not in off and isinstance(at, (int, float))
+        if (asks(row) and topic not in off and isinstance(at, (int, float))
                 and at > (found[topic].since if topic in found else -1)):
-            # Its copy at the private chat's top level when it has one (app/questions/question_display.py mirror), else its card.
+            # Its copy at the private chat's top level when it has one (app/question_display.py mirror), else its card.
             found[topic] = Wait(topic, "question", row, float(at),
                                 str(row.get("mirror_message_id") or row["question_message_id"]))
     for topic, wait in starts(state, chat).items():
         if topic not in found and topic not in off:
             found[topic] = wait
-    waiting_topics: set[str] = set()
-    for record in select_job_records(state, None, chat_id=chat, status=frozenset({"waiting_user"}), readonly=True):
-        topic = str(record.get("topic_id") or "")
-        if topic and topic not in found and topic not in off and not is_channel(topic):
-            waiting_topics.add(topic)
-    for topic in waiting_topics:
-        # Read, not copied: a project's lead has a thousand jobs, and the one that waits is copied once it is the Wait's.
-        records = sorted(topic_job_records(state, topic, readonly=True, chat_id=chat), key=job_number)
-        if any(r.get("status") in RUNNING for r in records):
-            continue
-        latest = next((r for r in reversed(records) if not unrun(r)), None)
-        if latest is None or latest.get("status") != "waiting_user":
-            continue
-        topic_qs = [row for _, row in directory_store(Path(state) / "questions").query(chat_id=chat, topic_id=topic)]
-        res = waiting.waiting_on((latest,), topic_qs)
-        if res.kind == waiting.KIND_PLAIN_WAIT:
-            since = res.since or started_at(latest) or now
-            found[topic] = Wait(topic, waiting.KIND_PLAIN_WAIT, copy.deepcopy(latest), since, res.card)
     rows = sorted(found.values(), key=lambda wait: wait.since, reverse=True)
     return Waits([wait for wait in rows if now - wait.since <= QUESTION_AGE],
                  [wait for wait in rows if now - wait.since > QUESTION_AGE])
 
 
-def starts(state, chat) -> dict:
+def starts(state, chat, *, summary=False) -> dict:
     """topic -> its Wait for 开始 (``kind`` "start") of ``chat``'s topics ``listed``: its newest job waiting for 开始
     (START), when the topic has a launch card that can still start it (``launch_card``, the Wait's ``card``); a
     topic without such a card waits for nothing the owner can act on. Index queries only: the jobs in START and the
     launch forms of their topics. ``waits`` counts them under 等我; ``read`` hands them to the board (``groups``)."""
     newest = {}
-    for record in select_job_records(state, None, chat_id=chat, status=frozenset({START})):
+    for record in select_job_records(state, None, chat_id=chat, status=frozenset({START}),
+                                     **({'columns': BOARD_COLUMNS} if summary else {})):
         topic = record.get("topic_id") or ""
         if topic and listed(topic, chat):
             at = started_at(record)
@@ -311,12 +349,11 @@ def starts(state, chat) -> dict:
     return found
 
 
-def topic_jobs(state, chat) -> dict:
+def topic_jobs(state, chat, *, columns=None) -> dict:
     """Every job record of ``chat``'s topics by topic id, each topic's oldest first; not the butler's, no 咨询通道's
-    (core/collab.py is_channel: no topic of the owner's). The store's own records, not copies: every one of the chat's
-    (11000 on a busy machine) at each start of the web page's full pass, which only reads them; nor must its caller change them."""
+    (core/collab.py is_channel: no topic of the owner's)."""
     topics = {}
-    for _, record in directory_store(records_dir(state)).query(chat_id=chat, readonly=True):
+    for _, record in directory_store(jobs_dir(state)).query(chat_id=chat, columns=columns):
         topic_id = record.get("topic_id")
         if isinstance(topic_id, str) and topic_id and not is_butler_topic(topic_id, chat) and not is_channel(topic_id):
             topics.setdefault(topic_id, []).append(record)
@@ -328,9 +365,8 @@ def topic_jobs(state, chat) -> dict:
 def has_topics(state, chat) -> bool:
     """Whether ``chat`` ever had a topic: a job record of a topic that is not the butler's. The card that has nothing
     to list tells a first use from a clear board with it (cards/ui.py empty_words)."""
-    return any(isinstance(topic_id, str) and topic_id and not is_butler_topic(topic_id, chat)
-               and not is_channel(topic_id)
-               for topic_id in directory_store(records_dir(state)).field_values("topic_id", chat_id=chat))
+    return any(isinstance(row.get("topic_id"), str) and row["topic_id"] and not is_butler_topic(row["topic_id"], chat)
+               and not is_channel(row["topic_id"]) for _, row in directory_store(jobs_dir(state)).query(chat_id=chat))
 
 
 def job_number(record):
@@ -340,20 +376,19 @@ def job_number(record):
         return 0
 
 
-def topic_questions(state, chat, include_held=False) -> dict:
-    """topic_id -> its pending question records that wait for the owner (``asks``), plus held triage questions
-    when ``include_held`` is True, oldest first."""
+def topic_questions(state, chat, *, topic=None) -> dict:
+    """topic_id -> its pending question records that wait for the owner (``asks``), oldest first."""
     found = {}
-    rows = directory_store(Path(state) / "questions").query(chat_id=chat, status="pending")
+    rows = directory_store(Path(state) / "questions").query(chat_id=chat, status="pending",
+                                                            **({'topic_id': topic} if topic is not None else {}))
     for _, row in sorted(rows, key=lambda item: item[1].get("created_at") or 0):
-        qstate = question_state(state, row)
-        if qstate.asks_owner or (include_held and qstate.triage_held):  # As 等我 counts a question (``waits``).
+        if asks(row):  # As 等我 counts a question (``waits``).
             found.setdefault(row["topic_id"], []).append(row)
     return found
 
 
 def topic_label(state, topic_id):
-    """(T number, title) of ``topic_id`` as 手上的事 (app/panels/overview.py Overview.topic) and the butler's snapshot
+    """(T number, title) of ``topic_id`` as 手上的事 (app/overview.py Overview.topic) and the butler's snapshot
     write it: "" without a number yet, and then （话题未知） for no title (core/topics.py label_title)."""
     label, title = label_title(state, topic_id)
     return (label, title) if label else ("", title or "（话题未知）")
@@ -372,22 +407,15 @@ def first_line(text) -> str:
 
 
 def ended_line(record, now=None) -> str:
-    """The one line an ended job's row says on the 看板, on 手上的事's 刚结束 and on a 停住了 relay with no failure to tell
-    (app/butler/relay_stops.py facts): why it stopped (core/failure.py; else who stopped it and the why they gave, or that
-    its saved reply went out though its run did not end cleanly) and where, the first line of a result that is done,
-    else ''. ``now`` only for a pending retry's wait."""
+    """The one line an ended job's row says on the 看板 and on 手上的事's 刚结束: why it stopped (core/failure.py, or who
+    stopped it) and where, the first line of a result that is done, else ''. ``now`` only for a pending retry's wait."""
     status = record.get("status")
     if status == "done":
         return first_line(record.get("final_text"))
     if status not in ("failed", "cancelled", "interrupted"):
         return ""
     failed = failure_view(record, now)
-    if failed:
-        why = failed["title"]
-    elif status != "cancelled" and record.get("delivery_ok") is True:
-        why = turn_words.SENT_UNFINISHED  # Its saved reply went out (core/failure.py: no failure to tell); nobody stopped it.
-    else:
-        why = turn_words.stopped_by(record)
+    why = failed["title"] if failed else turn_words.STOPPED_BY.get(str(record.get("cancel_requested_by") or ""), "被停止了")
     phase = " ".join(str(record.get("phase") or "").split())
     return why + (f"；停在：{phase}" if phase and phase not in turn_words.UNSET_PHASES else "")
 
@@ -405,21 +433,19 @@ def ended_at(record):
 
 def mark_seen(state, chat, topic, now) -> bool:
     """记为看过: ``topic``'s results in ``chat`` read as seen at ``now`` (or its last end, if later), as a read receipt
-    would (core/topic_seen.py); False when they were seen already. The 看板's button and the web page's. A project's lead
-    stands for its project's cell (``seen_at``): its threads' results that ended by ``now`` are seen with it, so its read
-    moves to ``now`` whenever it is before, not only when the lead's own turns ended after it."""
-    ended = max((ended_at(record) for record in topic_job_records(state, topic, readonly=True, chat_id=chat)
+    would (core/topic_seen.py); False when they were seen already. The 看板's button and the web page's."""
+    ended = max((ended_at(record) for record in topic_job_records(state, topic, chat_id=chat)
                  if record.get("status") not in RUNNING and not unrun(record)), default=0.0)
     read = read_seen(state)
-    lead = projects.is_lead_topic(state, topic, chat)
-    if topic in read and read[topic] >= (now if lead else ended):
+    if topic in read and read[topic] >= ended:
         return False
-    return bool(record_reads(state, {topic: max(now, ended)}))
+    record_reads(state, {topic: max(now, ended)})
+    return True
 
 
 def unrun(record):
     """Whether ``record`` is a job cancelled before it ran: one taken out of the queue, merged into the task
-    running (its message a supplement there, app/steer/steering.py), or never started. No turn of its topic: the topic's
+    running (its message a supplement there, app/steering.py), or never started. No turn of its topic: the topic's
     latest is the one before it."""
     if record.get("status") != STOPPED:
         return False
@@ -447,19 +473,18 @@ def previous_start(state, topic_id, job_id):
     except (TypeError, ValueError):
         return None
     try:
-        records = topic_job_records(Path(state), str(topic_id), readonly=True) if topic_id and current else []
+        records = topic_job_records(Path(state), str(topic_id)) if topic_id and current else []
     except (OSError, ValueError):  # The records cannot be read: no previous turn to say changes since.
         return None
-    def begun_before(record):
+    starts = []
+    for record in records:
         try:
             number = int(record.get("job_id") or 0)
         except (TypeError, ValueError):
-            return None
-        return run_start(timings_of(record)) if number < current else None
-    starts = [begun for begun in map(begun_before, records) if begun is not None]
-    if not starts and topic_id and current:
-        # Quiet a month: the topic's earlier turns are all in the archive (core/jobs.py topic_turns); its latest one says.
-        starts = [begun for begun in islice(filter(None, map(begun_before, topic_turns(Path(state), str(topic_id)))), 1)]
+            continue
+        begun = run_start(timings_of(record))
+        if number < current and begun is not None:
+            starts.append(begun)
     return max(starts, default=None)
 
 
@@ -480,17 +505,14 @@ def top_read(seen, chat):
     return max((value for topic, value in seen.items() if traits(topic, chat).top_level), default=0.0)
 
 
-def seen_at(record, seen, read_top=0.0, inline=None, cell=""):
+def seen_at(record, seen, read_top=0.0, inline=None):
     """When the owner has seen the result of ``record`` (a job record that ended), None when not yet: its topic read
-    at or after its end (``seen``), or its ``cell``'s (a project's thread: its lead's topic id, ``groups``): reading the
-    lead's messages, opening the project's page on the web or 记为看过 on its row there sees the project's results that
-    ended by then. Else, for an answer written on a top-level card (a conclusion an older release
+    at or after its end (``seen``), or, for an answer written on a top-level card (a conclusion an older release
     wrote on the butler's card: ``inline``, a job record -> when, or None), the top
     level read (``read_top``) once it was there, never before its end."""
     topic, at = record.get("topic_id") or "", ended_at(record)
-    for key in (topic, cell):
-        if key in seen and seen[key] >= at:
-            return seen[key]
+    if topic in seen and seen[topic] >= at:
+        return seen[topic]
     if not read_top:
         return None
     if traits(topic, record.get("chat_id")).top_level:
@@ -504,7 +526,7 @@ def seen_at(record, seen, read_top=0.0, inline=None, cell=""):
 
 def board_result(topic, record, seen, now, *, since, relayed, read_top, keep_since, results, stopped_since,
                  inline=None):
-    """The board's rule (app/panels/pins.py board, its arguments): whether ``record``, ``topic``'s latest job that ran, is
+    """The board's rule (app/pins.py board, its arguments): whether ``record``, ``topic``'s latest job that ran, is
     a result on the board, as (when it ended, when the owner first saw it, None: not yet), else None."""
     at = ended_at(record)
     if (record.get("status") not in BOARD_RESULTS or not record.get("card_message_id") or at < since
@@ -519,7 +541,7 @@ def board_result(topic, record, seen, now, *, since, relayed, read_top, keep_sin
     kept = kept if isinstance(kept, dict) and kept.get("at") == at else {}
     first = kept.get("seen")
     if not isinstance(first, (int, float)) or isinstance(first, bool):
-        first = seen_at(record, seen, read_top, inline, cell=topic)
+        first = seen_at(record, seen, read_top, inline)
     if first is not None and now - first >= KEEP_SEEN:
         return None
     return at, first
@@ -527,7 +549,7 @@ def board_result(topic, record, seen, now, *, since, relayed, read_top, keep_sin
 
 @dataclasses.dataclass(frozen=True)
 class Rules:
-    """The board's rules for its results, as its record (<state>/pinned-topics.json, app/panels/pins.py) has them:
+    """The board's rules for its results, as its record (<state>/pinned-topics.json, app/pins.py) has them:
     ``board_result``'s arguments. The defaults are a deployment without the board: every result read, none seen
     but by ``seen``."""
     since: float = 0.0
@@ -535,7 +557,7 @@ class Rules:
     stopped_since: float | None = None
     results: dict = dataclasses.field(default_factory=dict)
     read_top: float = 0.0
-    relayed: object = None  # A job record -> whether its done conclusion went to the top level (app/butler/butler_relay.py).
+    relayed: object = None  # A job record -> whether its done conclusion went to the top level (app/butler_relay.py).
     inline: object = None  # A job record -> when its conclusion was written on a top-level card, or None.
 
 
@@ -551,22 +573,16 @@ def rules(record, chat, now, seen, *, board=True, relayed=None, inline=None) -> 
                  relayed, inline)
 
 
-NOTHING_BEHIND: Mapping = types.MappingProxyType({})  # ``Groups.behind`` of a read with no project's result behind its work.
-
-
 @dataclasses.dataclass(frozen=True)
 class Groups:
     """A read split as the board splits it, topic -> record: ``waiting`` the newest question, ``running`` the job
     its pin shows (``order``), ``results`` (record, when it ended, when the owner first saw it or None);
     ``starting`` topic -> its Wait for 开始 (``starts``), the rest of the waiting group: a topic with no question
-    waiting that waits for the owner to press 开始 on its launch card. ``behind``: a project's cell in waiting or
-    running -> its result not seen yet, as ``results`` has one: the cell's pin is its question or its work, and its
-    threads' results the owner has not seen are still 有结果未看 (``unseen``)."""
+    waiting that waits for the owner to press 开始 on its launch card."""
     waiting: dict
     running: dict
     results: dict
     starting: dict = dataclasses.field(default_factory=dict)
-    behind: Mapping = NOTHING_BEHIND
 
 
 def order(record):
@@ -585,12 +601,10 @@ def groups(questions, jobs, seen, now, rules=Rules(), cells=None, starts=None) -
     are one topic here, the lead's, so the board has a cell for the project and not one for each thread. In a cell the
     newest question waits, the running job the board shows is the one running before one queued and then the latest
     (``order``; job ids are the Bridge's one count, so they order jobs of different topics too), and the result is the
-    one of the cell's threads' latest jobs (as each would be a topic's) that the owner has not seen, a done one before
-    one that stopped (停住了 is counted thread by thread, ``asking``), the one that ended last of them, else the one that
-    ended last: an older result not seen is not lost behind a newer one seen, but only one is pinned. A project's cell
-    that waits or runs keeps its result not seen in ``behind``: a project's threads run one after another all day, and
-    one that is done must not be hidden behind the next one at work or the lead's question. With ``cells`` empty or none
-    of a topic's, a topic is its own cell and every rule is as it was before cells."""
+    one of the cell's threads' latest jobs (as each would be a topic's) that the owner has not seen, the one that
+    ended last of them, else the one that ended last: an older result not seen is not lost behind a newer one seen,
+    but only one is pinned. With ``cells`` empty or none of a topic's, a topic is its own cell and every rule is as it
+    was before cells."""
     cell = (lambda topic: cells.get(topic, topic)) if cells else (lambda topic: topic)
     waiting, running, results = {}, {}, {}
     for record in questions:
@@ -617,11 +631,8 @@ def groups(questions, jobs, seen, now, rules=Rules(), cells=None, starts=None) -
     members = {}
     for member, record in latest.items():
         members.setdefault(cell(member), []).append(record)
-    behind = {}
     for topic, records in members.items():
-        busy = topic in waiting or topic in starting or topic in running
-        project = any(record.get("topic_id") != topic for record in records)
-        if busy and not project:
+        if topic in waiting or topic in starting or topic in running:
             continue
         found = []
         for record in records:
@@ -630,24 +641,15 @@ def groups(questions, jobs, seen, now, rules=Rules(), cells=None, starts=None) -
                                   stopped_since=rules.stopped_since, inline=rules.inline)
             if result is not None:
                 found.append((record, *result))
-        if not found:
-            continue
-        best = max(found, key=lambda item: (item[2] is None, item[0].get("status") == "done", item[1],
-                                            int(item[0].get("job_id") or 0)))
-        if not busy:
-            results[topic] = best
-        elif best[2] is None:
-            behind[topic] = best
-    return Groups(waiting, running, results, starting, behind)
+        if found:
+            results[topic] = max(found, key=lambda item: (item[2] is None, item[1], int(item[0].get("job_id") or 0)))
+    return Groups(waiting, running, results, starting)
 
 
 def unseen(found: Groups, off=()) -> dict:
     """有结果未看: topic -> the job record of its result the owner has not seen (``found``'s results first seen
-    never, and a project's behind its question or work, ``behind``), not a topic in ``off`` (taken off the board:
-    app/panels/pins.py dismissed). The one rule of all its readers: a project is one entry, its lead's topic id, whose
-    record is its thread's."""
-    return {topic: record for topic, (record, _, first) in (*found.results.items(), *found.behind.items())
-            if first is None and topic not in off}
+    never), not a topic in ``off`` (taken off the board: app/pins.py dismissed). The one rule of all its readers."""
+    return {topic: record for topic, (record, _, first) in found.results.items() if first is None and topic not in off}
 
 
 ACT = look.ACT_KEYS  # 要你处理: 等你, 停住了, 可能卡住 (core/look.py), the states every card counts as asking for the owner.
@@ -682,22 +684,12 @@ class Asks:
         return act_count(self.counts())
 
 
-def stopped_results(found: Groups, off=(), handled=()) -> dict:
+def stopped_results(found: Groups, off=()) -> dict:
     """停住了 among ``found``'s results: topic -> the job record of a result that stopped (core/look.py record_tone: failed,
-    interrupted, or stopped by someone other than the owner), seen or not, not a topic in ``off`` nor one its project's lead
-    handles (``handled``, ``lead_handled``). The owner's own stop is 已停止, background: not in it."""
+    interrupted, or stopped by neither the owner nor the lead), seen or not, not a topic in ``off``. Their explicit stop is
+    已停止, background: not in it."""
     return {topic: record for topic, (record, _, _) in found.results.items()
-            if topic not in off and topic not in handled and look.record_tone(record) == "stopped"}
-
-
-def lead_handled(cells) -> frozenset:
-    """The topics whose stop is their project's lead's to deal with, not the owner's: the members of a project (``cells``, a
-    ``read``'s) when a member's ended turn wakes its lead (COVEY_PROJECT_AUTOWAKE=1: its ``thread_end`` receipt, and the lead
-    decides what to tell the owner, app/project/project_loop.py). Without it nothing wakes the lead, the receipt waits for the
-    owner's next word to it, and the stop stays his: none. 2026-11-24 T734: nine members of one project stopped in a day
-    (eight by an official refusal, several of them taken over by topics the lead opened, one stopped by the lead), and
-    要你处理 said 9 停住了 for what the lead had in hand."""
-    return frozenset(cells or ()) if cells and projects.autowake_enabled() else frozenset()
+            if topic not in off and look.record_tone(record) == "stopped"}
 
 
 def stuck_running(found: Groups, now, off=()) -> dict:
@@ -709,11 +701,10 @@ def stuck_running(found: Groups, now, off=()) -> dict:
 
 
 def halted_projects(state, chat) -> dict:
-    """project id -> the record of each of ``chat``'s projects a guard paused (core/projects.py halted), {} with 专项 off. Every
-    record is looked at as cached and only the paused ones (seldom any) are copied: 手上的事 and the web page ask every second."""
+    """project id -> the record of each of ``chat``'s projects a guard paused (core/projects.py halted), {} with 专项 off."""
     if not projects.enabled():
         return {}
-    return {str(record.get("id")): copy.deepcopy(record) for record in projects.records(state, chat, readonly=True) if projects.halted(record)}
+    return {str(record.get("id")): record for record in projects.records(state, chat) if projects.halted(record)}
 
 
 PROPOSALS_AGE = 60.0  # Seconds ``waiting_proposals`` keeps what it read while the proposals' folder is unchanged.
@@ -733,10 +724,8 @@ def waiting_proposals(state) -> dict:
     if not project_proposals.enabled():
         return {}
     try:
-        stamp = file_cache.stamp(project_proposals.proposals_dir(state))  # Kept on the page's threads (core/file_cache.py).
+        stamp = project_proposals.proposals_dir(state).stat().st_mtime_ns
     except OSError:
-        return {}
-    if stamp is None:
         return {}
     key, now = str(Path(state).absolute()), time.monotonic()
     kept = _proposals_read.get(key)
@@ -747,33 +736,10 @@ def waiting_proposals(state) -> dict:
     return dict(found)
 
 
-def waiting_leads(state, chat, found_waits: Waits) -> frozenset[str]:
-    """Active project lead topics waiting for the owner (``found_waits``): counted in both 等你 and 在做."""
-    if not projects.enabled() or not found_waits.all:
-        return frozenset()
-    inactive: set[str] = set()
-    active_leads: set[str] = set()
-    for record in projects.records(state, chat):
-        lead = str(record.get("lead_topic_id") or "")
-        if not lead:
-            continue
-        if record.get("state") == projects.ACTIVE and not projects.folded(record):
-            active_leads.add(lead)
-        else:
-            inactive.add(lead)
-    return frozenset(
-        wait.topic for wait in found_waits.all
-        if wait.topic and wait.topic not in inactive
-        and (wait.topic in active_leads or projects.is_lead_topic(state, wait.topic, chat))
-    )
-
-
-def asking(found_waits: Waits, found: Groups, now, off=(), halted=None, proposals=None, handled=()) -> Asks:
+def asking(found_waits: Waits, found: Groups, now, off=(), halted=None, proposals=None) -> Asks:
     """要你处理 now: 等我 (``found_waits``, the topics ``waits`` found), the results that stopped and the running that may be
     stuck of ``found`` (``groups`` of a ``read``, topic by topic: no ``cells``, a project's topics counted each), the
     topics in ``off`` (taken off the board) left out, the projects ``halted`` names (``halted_projects``) and the
-    proposals ``proposals`` names (``waiting_proposals``, the private chat's alone). A stop of a topic in ``handled``
-    (``lead_handled``: a project's member, its lead woken for it) is not his; one that may be stuck still is, as it wakes no
-    one."""
-    return Asks(tuple(wait.topic for wait in found_waits.all), stopped_results(found, off, handled),
-                stuck_running(found, now, off), dict(halted or {}), dict(proposals or {}))
+    proposals ``proposals`` names (``waiting_proposals``, the private chat's alone)."""
+    return Asks(tuple(wait.topic for wait in found_waits.all), stopped_results(found, off), stuck_running(found, now, off),
+                dict(halted or {}), dict(proposals or {}))

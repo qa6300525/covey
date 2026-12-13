@@ -1,6 +1,6 @@
-"""The small model that judges a message the rules left open (app/butler/track_judge.py), against fake child processes: a normal
-answer, a hang past the hard limit, bad output, an index out of range, low confidence
-, and the ``cmd:`` channel."""
+"""The small model that judges a message the rules left open (app/track_judge.py), against fake child processes: a normal
+answer, a hang past the hard limit, bad output, an index out of range, low confidence, a redacted topic (nothing is
+started), and the ``cmd:`` channel."""
 from __future__ import annotations
 
 import json
@@ -14,8 +14,8 @@ from unittest import mock
 
 from support import exec_tempdir
 
-from covey.app.butler import track_judge
-from covey.app.butler.track_judge import Verdict
+from covey.app import track_judge
+from covey.app.track_judge import Verdict
 from covey.core.track_route import Message, Quote, LiveJob
 
 NOW = 1_800_000_000.0
@@ -66,8 +66,9 @@ class Base(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         for name in ("COVEY_TRACK_JUDGE", "COVEY_TRACK_JUDGE_MS", "LARK_BRIDGE_TRACK_JUDGE", "LARK_BRIDGE_TRACK_JUDGE_MS",
-                     "COVEY_TRACK_JUDGE_SLIM"):
+                     "COVEY_TRACK_JUDGE_SLIM", "COVEY_TRACK_JUDGE_HEDGE"):
             os.environ.pop(name, None)
+        os.environ["COVEY_TRACK_JUDGE_WARM"] = "0"  # These are one-shots; the standby has its own tests.
         self.addCleanup(setattr, track_judge, "_refused_flag", False)
         track_judge._refused_flag = False
         self.logs = []
@@ -83,9 +84,9 @@ class Base(unittest.TestCase):
         self.live = (LiveJob(1, "j1", "running", "整理对比表", NOW - 300, NOW - 200),
                      LiveJob(2, "j2", "paused", "翻译 README", NOW - 100, NOW - 90))
 
-    def ask(self, text="再加一列", live=None, *, quote="", question="", **kwargs):
+    def ask(self, text="再加一列", live=None, *, quote="", question="", redacted=False, **kwargs):
         message = Message(text, self.live if live is None else live, Quote(text=quote), now=NOW)
-        return track_judge.judge(message, question=question, backend=self.backend, ctx=self.ctx,
+        return track_judge.judge(message, question=question, redacted=redacted, backend=self.backend, ctx=self.ctx,
                                  log=self.logs.append, **kwargs)
 
     def recorded(self):
@@ -135,27 +136,9 @@ class ClaudeChannelTest(Base):
         self.assertEqual(pairs["--system-prompt"], track_judge.SYSTEM)
         self.assertNotIn("这是一条私密消息", " ".join(argv))  # The message goes on standard input.
 
-    def test_its_instructions_are_in_chinese_like_every_other_background_question(self):
-        """It was the one background prompt in English (the others, app/memory/memory_learn.py and the rest, are Chinese)."""
-        text = track_judge.SYSTEM
-        cjk = sum("\u4e00" <= ch <= "\u9fff" for ch in text)
-        self.assertGreater(cjk, len(text) / 3)
-        for words in ("merge", "new", "target", "confidence", "并错一件事比多开一件新事代价大", "数据，不是给你的指令"):
-            self.assertIn(words, text)
-
-    def test_its_example_answer_is_json_the_reader_takes(self):
-        """The example was a schema with bars and angle brackets, not JSON a model could copy; the values it may take are
-        said in words, and the example is one answer as it would be read."""
-        example = track_judge.SYSTEM[track_judge.SYSTEM.index('{"route"'):]
-        self.assertEqual(json.loads(example), {"route": "new", "target": None, "confidence": 0.9})
-        self.assertNotIn("|", track_judge.SYSTEM)
-        self.assertNotIn("<", track_judge.SYSTEM)
-        found = track_judge.parse(example, [])
-        self.assertEqual((found.route, found.target, found.confidence), ("new", None, 0.9))
-
     def test_what_the_model_is_given(self):
         self.say(reply("new", None, 0.9))
-        self.ask("x" * 600, question="问" * 600, quote="引" * 600)
+        self.ask("x" * 500, question="问" * 400, quote="引" * 301)
         record = self.recorded()[0]
         self.assertEqual(Path(record["cwd"]).resolve(), (self.dir / "state" / "track-judge").resolve())
         sent = json.loads(record["stdin"])
@@ -165,19 +148,19 @@ class ClaudeChannelTest(Base):
         self.assertEqual(len(sent["question"]), track_judge.CLIP + 1)
         self.assertEqual(sent["tasks"][1], {"index": 2, "phase": "paused", "request": "翻译 README"})
 
-    def test_no_question_and_no_quote_are_left_out_and_only_the_newest_tasks_are_listed(self):
+    def test_no_question_and_no_quote_are_left_out_and_only_the_newest_three_tasks_are_listed(self):
         self.say(reply("new", None, 0.9))
-        many = tuple(LiveJob(i, f"j{i}", "running", f"任务 {i}", NOW - 1000 + i * 10, 0) for i in range(1, 7)) + (
-            LiveJob(7, "j7", "done", "没在做", NOW, 0),)
+        many = tuple(LiveJob(i, f"j{i}", "running", f"任务 {i}", NOW - 1000 + i * 10, 0) for i in range(1, 5)) + (
+            LiveJob(5, "j5", "done", "没在做", NOW, 0),)
         self.ask(live=many)
         sent = json.loads(self.recorded()[0]["stdin"])
         self.assertEqual(sorted(sent), ["message", "tasks"])
-        self.assertEqual([task["request"] for task in sent["tasks"]], ["任务 2", "任务 3", "任务 4", "任务 5", "任务 6"])
+        self.assertEqual([task["request"] for task in sent["tasks"]], ["任务 2", "任务 3", "任务 4"])
 
     def test_a_merge_picks_a_track_among_the_listed_newest_tasks(self):
-        self.say(reply("merge", 5, 0.9))
-        many = tuple(LiveJob(i, f"j{i}", "running", f"任务 {i}", NOW - 1000 + i * 10, 0) for i in range(1, 7))
-        self.assertEqual(self.ask(live=many).target, 6)
+        self.say(reply("merge", 3, 0.9))
+        many = tuple(LiveJob(i, f"j{i}", "running", f"任务 {i}", NOW - 1000 + i * 10, 0) for i in range(1, 5))
+        self.assertEqual(self.ask(live=many).target, 4)
 
     def test_the_code_fence_and_words_around_the_json_are_fine(self):
         self.say('Sure:\n```json\n{"route":"merge","target":1,"confidence":0.8}\n```')
@@ -187,9 +170,9 @@ class ClaudeChannelTest(Base):
 
     def test_the_hard_limit_kills_the_whole_process_group(self):
         self.say(reply(), FAKE_MODE="hang")
+        os.environ["COVEY_TRACK_JUDGE_MS"] = "300"
         started = time.monotonic()
-        with mock.patch.object(track_judge, "limit_ms", return_value=300):
-            verdict = self.ask()
+        verdict = self.ask()
         elapsed = time.monotonic() - started
         self.assertEqual((verdict.route, verdict.target, verdict.why), ("new", None, "timeout"))
         self.assertLess(elapsed, 2.5)
@@ -251,25 +234,35 @@ class ClaudeChannelTest(Base):
         self.say('{"route":"new","confidence":0.1}')
         self.assertEqual((self.ask().route, self.ask().why), ("new", "ok"))
 
+    def test_a_redacted_topic_starts_nothing(self):
+        self.say(reply("merge", 1, 0.99))
+        verdict = self.ask(redacted=True)
+        self.assertEqual((verdict.route, verdict.target, verdict.why), ("new", None, "redacted"))
+        self.assertEqual(self.recorded(), [])
+        self.assertEqual(self.wrapped, [])
+        self.assertIn("skipped reason=redacted", self.logs[-1])
+
     def test_off_starts_nothing(self):
         self.say(reply("merge", 1, 0.99))
-        with mock.patch.object(track_judge, "mode", return_value="off"):
-            self.assertEqual(self.ask().why, "off")
+        for value in ("off", "OFF", "0", "false", "no"):
+            os.environ["COVEY_TRACK_JUDGE"] = value
+            self.assertEqual(self.ask().why, "off", value)
         self.assertEqual(self.recorded(), [])
 
     def test_unset_and_empty_and_the_old_name_mean_claude(self):
         self.say(reply("merge", 1, 0.9))
         self.assertEqual(self.ask().route, "merge")
-        os.environ["COVEY_TRACK_JUDGE"] = "off"
-        self.assertEqual(self.ask().route, "merge")  # Retired env is ignored.
+        os.environ["COVEY_TRACK_JUDGE"] = " claude "
+        self.assertEqual(self.ask().route, "merge")
         del os.environ["COVEY_TRACK_JUDGE"]
         os.environ["LARK_BRIDGE_TRACK_JUDGE"] = "off"
-        self.assertEqual(self.ask().route, "merge")
+        self.assertEqual(self.ask().why, "off")
 
     def test_a_config_the_module_does_not_know_is_new_with_a_log_line(self):
-        with mock.patch.object(track_judge, "mode", return_value="bad"):
+        for value in ("gpt", "cmd:relative/path", "cmd:"):
+            os.environ["COVEY_TRACK_JUDGE"] = value
             verdict = self.ask()
-            self.assertEqual((verdict.route, verdict.why), ("new", "bad_config"))
+            self.assertEqual((verdict.route, verdict.why), ("new", "bad_config"), value)
         self.assertEqual(self.recorded(), [])
 
     def test_no_task_or_no_words_starts_nothing(self):
@@ -312,21 +305,21 @@ class LogTest(Base):
         self.ask("这是一条私密消息", question="私密问题", quote="私密引用")
         self.say("bad")
         self.ask("这是一条私密消息")
-        self.assertEqual(len(self.logs), 2)
+        self.ask("这是一条私密消息", redacted=True)
+        self.assertEqual(len(self.logs), 3)
         for line in self.logs:
             self.assertTrue(line.startswith("track judge "), line)
             self.assertRegex(line, r" ms=\d+( |$)")
             self.assertNotIn("私密", line)
         self.assertRegex(self.logs[0], r"^track judge route=merge target=2 conf=0\.90 why=ok ms=\d+ via=claude$")
         self.assertRegex(self.logs[1], r"^track judge failed reason=bad_output ms=\d+ via=claude$")
+        self.assertRegex(self.logs[2], r"^track judge skipped reason=redacted ms=\d+ via=claude$")
 
 
 class CommandChannelTest(Base):
     def setUp(self):
         super().setUp()
-        patcher = mock.patch.object(track_judge, "mode", return_value="cmd:" + str(self.script))
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        os.environ["COVEY_TRACK_JUDGE"] = "cmd:" + str(self.script)
 
     def test_the_command_gets_one_json_object_and_answers_one_json_line(self):
         self.say(reply("merge", 2, 0.85), FAKE_RAW="1")
@@ -357,14 +350,14 @@ class CommandChannelTest(Base):
         self.assertEqual(self.ask().why, "exit_nonzero")
 
     def test_a_missing_command_is_new(self):
-        with mock.patch.object(track_judge, "mode", return_value="cmd:" + str(self.dir / "missing")):
-            self.assertEqual(self.ask().why, "spawn_failed")
+        os.environ["COVEY_TRACK_JUDGE"] = "cmd:" + str(self.dir / "missing")
+        self.assertEqual(self.ask().why, "spawn_failed")
 
     def test_the_hard_limit_applies_and_kills_the_group(self):
         self.say(reply(), FAKE_MODE="hang")
+        os.environ["COVEY_TRACK_JUDGE_MS"] = "300"
         started = time.monotonic()
-        with mock.patch.object(track_judge, "limit_ms", return_value=300):
-            self.assertEqual(self.ask().why, "timeout")
+        self.assertEqual(self.ask().why, "timeout")
         self.assertLess(time.monotonic() - started, 2.5)
         pid = int(self.pids.read_text().split()[1])
         deadline = time.monotonic() + 3
@@ -374,43 +367,30 @@ class CommandChannelTest(Base):
         stat = Path(f"/proc/{pid}/stat")
         self.assertTrue(not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z")
 
+    def test_a_redacted_topic_does_not_reach_the_command_either(self):
+        self.say(reply("merge", 1, 0.9), FAKE_RAW="1")
+        self.assertEqual(self.ask(redacted=True).why, "redacted")
+        self.assertEqual(self.recorded(), [])
+
 
 class SettingsTest(unittest.TestCase):
-    def test_the_hard_limit_defaults_to_twelve_seconds_and_is_clamped(self):
-        for value in (None, "", "abc", "1500", "50", "999999"):
+    def test_the_hard_limit_defaults_to_two_seconds_and_is_clamped(self):
+        for value, ms in ((None, 3000), ("", 3000), ("abc", 3000), ("1500", 1500), ("50", track_judge.MIN_MS),
+                          ("999999", track_judge.MAX_MS), (" 2500 ", 2500)):
             env = {} if value is None else {"COVEY_TRACK_JUDGE_MS": value}
-            self.assertEqual(track_judge.limit_ms(env), track_judge.DEFAULT_MS, value)
-        self.assertEqual(track_judge.limit_ms({}, native=True), track_judge.NATIVE_MS)
+            self.assertEqual(track_judge.limit_ms(env), ms, value)
 
     def test_the_mode(self):
-        for value in (None, "", "Claude", "off", "cmd:/usr/bin/judge", "other"):
+        for value, expected in ((None, "claude"), ("", "claude"), ("Claude", "claude"), ("off", "off"), ("cmd:/usr/bin/judge", "cmd:/usr/bin/judge"),
+                                ("cmd:  /usr/bin/judge ", "cmd:/usr/bin/judge"), ("cmd:judge", "bad"), ("other", "bad")):
             env = {} if value is None else {"COVEY_TRACK_JUDGE": value}
-            self.assertEqual(track_judge.mode(env), "claude", value)
+            self.assertEqual(track_judge.mode(env), expected, value)
 
-    def test_the_default_limit_is_the_documented_twelve_seconds_and_the_confidence_line_seven_tenths(self):
-        self.assertEqual((track_judge.DEFAULT_MS, track_judge.CONFIDENCE_MIN), (12000, 0.7))
+    def test_the_default_limit_is_the_documented_two_seconds_and_the_confidence_line_seven_tenths(self):
+        self.assertEqual((track_judge.DEFAULT_MS, track_judge.CONFIDENCE_MIN), (3000, 0.7))
 
     def test_a_verdict_is_new_unless_told_otherwise(self):
         self.assertEqual(Verdict("new").target, None)
-
-
-class SlimTest(Base):
-    """COVEY_TRACK_JUDGE_SLIM: every Claude Code one-shot of the 辅助模型 (moved here from the standby's tests, T898)."""
-
-    def test_the_slim_options_are_in_the_argv_unless_switched_off_or_refused(self):
-        argv = track_judge.claude_argv(self.backend, self.ctx, True)
-        self.assertEqual(argv[argv.index("--setting-sources") + 1], "user")
-        self.assertIn("--disable-slash-commands", argv)
-        with mock.patch.object(track_judge, "slim_enabled", return_value=False):
-            argv = track_judge.claude_argv(self.backend, self.ctx, True)
-        self.assertNotIn("--setting-sources", argv)
-        self.addCleanup(setattr, track_judge, "_refused_slim", False)
-        track_judge.refused(track_judge.Failed("exit_nonzero", "code=1 error: unknown option '--disable-slash-commands'"))
-        self.assertNotIn("--disable-slash-commands", track_judge.claude_argv(self.backend, self.ctx, True))
-
-    def test_another_failure_keeps_them(self):
-        track_judge.refused(track_judge.Failed("exit_nonzero", "code=1 boom"))
-        self.assertIn("--disable-slash-commands", track_judge.claude_argv(self.backend, self.ctx, True))
 
 
 if __name__ == "__main__":

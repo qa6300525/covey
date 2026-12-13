@@ -1,7 +1,7 @@
 """What a task's commands leave running once its Harness has closed, found by the marker its runner puts
 in its environment. Standard library only.
 
-The task runner sets ``COVEY_TASK_DIR`` to its run directory (app/turns/runner.py). The Harness and every
+The task runner sets ``COVEY_TASK_DIR`` to its run directory (app/runner.py). The Harness and every
 command it starts inherit it: also the commands in sessions of their own (Claude Code's) or process groups
 of their own (Codex's), which stopping the Harness's group does not reach, and those adopted by PID 1 once
 their parent is gone. When a turn's backend has closed, ``stop_leftovers`` ends the search tools still
@@ -11,7 +11,6 @@ signalled: it may be work the user asked to keep running, a server or a training
 """
 from __future__ import annotations
 
-from collections.abc import Collection
 from dataclasses import dataclass, replace
 import os
 from pathlib import Path
@@ -55,10 +54,9 @@ class Leftover:
 
 
 def _stat(pid: int):
-    """(name, state, ppid, start ticks, rss bytes, session) of ``pid``, or None."""
+    """(name, state, ppid, start ticks, rss bytes) of ``pid``, or None."""
     stat = procfs.stat(pid)
-    return None if stat is None else (stat.name, stat.state, stat.ppid, stat.start_ticks, stat.rss_pages * PAGE,
-                                      stat.session)
+    return None if stat is None else (stat.name, stat.state, stat.ppid, stat.start_ticks, stat.rss_pages * PAGE)
 
 
 def _read_bounded(path: str, slow: list) -> bytes | None:
@@ -99,28 +97,23 @@ def short_command(argv: list[str], limit: int = 160) -> str:
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
-def find_leftovers(run_dir: Path, *, root: int | None = None, search=SEARCH_TOOLS,
-                   skip_sessions: Collection[int] = (), skip_pids: Collection[int] = ()) -> list[Leftover]:
+def find_leftovers(run_dir: Path, *, root: int | None = None, search=SEARCH_TOOLS) -> list[Leftover]:
     """This user's live processes whose environment names ``run_dir``, started after ``root`` (this process by default)
-    and not under it: those under it are its own work (card writes, uploads) or a Harness that has not closed.
-    Sessions in ``skip_sessions`` (registered live 长命令 wrapper sessions) and PIDs in ``skip_pids`` (registered live
-    ``bg watch`` targets) are skipped so tracked commands survive without noisy leftover notices."""
+    and not under it: those under it are its own work (card writes, uploads) or a Harness that has not closed."""
     root = os.getpid() if root is None else root
     if not os.path.isdir("/proc"):
         return []
     own = _stat(root)
     if own is None:
         return []
-    skipped: frozenset[int] = frozenset(skip_sessions)
-    skipped_pids: frozenset[int] = frozenset(skip_pids)
     markers = {f"{name}={Path(run_dir).absolute()}".encode() for name in (TASK_DIR_ENV, OLD_TASK_DIR_ENV)}
     table = {}
     for entry in os.scandir("/proc"):
         if entry.name.isdigit() and (row := _stat(int(entry.name))) is not None:
             table[int(entry.name)] = row
     uid, found, slow = os.getuid(), [], []
-    for pid, (name, state, _, start, rss, session) in sorted(table.items()):
-        if state == "Z" or start <= own[3] or pid in skipped_pids or session in skipped or _under(pid, root, table):
+    for pid, (name, state, _, start, rss) in sorted(table.items()):
+        if state == "Z" or start <= own[3] or _under(pid, root, table):
             continue
         try:
             if os.stat(f"/proc/{pid}").st_uid != uid:
@@ -174,12 +167,11 @@ def _wait_exit(fds: dict[int, Leftover], seconds: float) -> None:
 
 
 def stop_leftovers(run_dir: Path, *, root: int | None = None, search=SEARCH_TOOLS,
-                   grace: float = 2.0, skip_sessions: Collection[int] = (),
-                   skip_pids: Collection[int] = ()) -> tuple[list[Leftover], list[Leftover]]:
+                   grace: float = 2.0) -> tuple[list[Leftover], list[Leftover]]:
     """End the leftover search tools of ``run_dir``: SIGTERM, then SIGKILL after ``grace`` seconds, through pidfds
     so a recycled PID is never signalled. (search tools signalled, with their outcome; the other leftovers still
     running, not signalled)."""
-    leftovers = find_leftovers(run_dir, root=root, search=search, skip_sessions=skip_sessions, skip_pids=skip_pids)
+    leftovers = find_leftovers(run_dir, root=root, search=search)
     pending: dict[int, Leftover] = {}
     for item in leftovers:
         if item.search and (fd := _pidfd(item)) is not None:

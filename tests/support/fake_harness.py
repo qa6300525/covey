@@ -82,12 +82,8 @@ def main():
             if isinstance(command, dict) and "exit" in command:
                 return int(command["exit"])
             if isinstance(command, dict) and "cp" in command and args.checkpoint:
-                # Whole or not at all, as an agent is told to write it: a reader between "w"'s truncation and the
-                # write would see an empty checkpoint (the device shim's poll did, on a loaded machine).
-                partial = args.checkpoint + ".partial"
-                with open(partial, "w") as handle:
+                with open(args.checkpoint, "w") as handle:
                     handle.write(command["cp"])
-                os.replace(partial, args.checkpoint)
                 emit({"cp_written": len(command["cp"])})
                 continue
             emit({"echo": text})

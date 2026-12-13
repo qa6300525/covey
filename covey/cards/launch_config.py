@@ -5,7 +5,7 @@ with the 换配置 card (cards/switch_form.py); the 设置 card's 私聊默认, 
 The look: the chosen model large with its Harness and
 provider as tags and the rest of the choice in one grey line; the settings folded under 调整模型、预算和工作区
 as a list, a grey label left of the choice; then 其他目录… and 开始任务. Each choice redraws the card
-(app/launch/model_picker.py) unfolded, so the summary says what 开始任务 would start.
+(app/model_picker.py) unfolded, so the summary says what 开始任务 would start.
 
 No select: on iOS Feishu a select opens a full-screen picker
 whose 取消 lies under the status bar, so the only way out was the option already ticked, and the options fill
@@ -18,11 +18,10 @@ from __future__ import annotations
 
 from typing import NamedTuple
 
-from covey.cards.elements import fits, fold, grey, md, note, panel_header, styled_panel
-from covey.core.card_limits import TARGET_BYTES, TARGET_NODES
+from covey.cards.elements import CARD_BYTES, CARD_NODES, fits, fold, grey, md, note, panel_header, plain, styled_panel
 from covey.core.defaults import WORK_MODES
-from covey.core.menu_choice import (effort_text, explicit, model_provider, model_tiers, models_of, offered_models,
-                                    plain_budget, plain_budgets, tiers, work_modes)
+from covey.core.menu_choice import (budget_options, effort_text, explicit, model_provider, model_tiers, models_of,
+                                    plain_budgets, tiers, work_modes)
 from covey.core.workspaces import RUN_MODES
 
 MODEL_ACTION = 'bridge_launch_model'
@@ -32,8 +31,18 @@ PROVIDER_ACTION = 'bridge_launch_provider'
 BUDGET_ACTION = 'bridge_launch_budget'
 WORKSPACE_ACTION = 'bridge_launch_workspace'
 MODE_ACTION = 'bridge_launch_mode'
-DEVICE_ACTION = 'bridge_launch_device'  # The 执行设备 row (COVEY_DEVICES=1 with devices): an alias, '' for 本机.
 WORK_MODE_ACTION = 'bridge_launch_work_mode'
+REDACTION_ACTION = 'bridge_launch_redaction'
+REDACTION_LABELS = {'off': '关', 'on': '开'}
+# 敏感词脱敏 on (the 新话题 page's default, or the card's choice) with a model that cannot redact (T647 P0-8, the owner: 先问):
+# the card says so above its buttons and 开始任务 becomes UNREDACTED_START, confirmed once more in the client, as
+# 换配置's 确认更换 is when it turns 脱敏 off (cards/switch_form.py OFF_TITLE). app/launch_submit.py starts such a topic only
+# from a card that asked (its record's ``redaction_asked``).
+UNREDACTED_START = '不脱敏开始'
+UNREDACTED_NOTE = '**这个话题不会脱敏**：所选模型不能脱敏，开始后原文会发给模型服务。'
+UNREDACTED_WAY = '要脱敏，换 {} 的模型。'
+UNREDACTED_TITLE = '不脱敏开始？'
+UNREDACTED_TEXT = '所选模型不能脱敏：这个话题的每一轮都会把原文发给模型服务。'
 # The last workspace-menu entry opens the workspace manager instead of choosing one.
 MANAGE_OPTION = '__bridge_manage_workspaces__'
 SUBMIT_PREFIX = 'bridge_launch_'
@@ -43,9 +52,7 @@ DEFAULT = '默认'  # An empty choice of tier_rows' rows without a ``follows`` t
 # A row's tap on a card sent with options pages (an older release, before the fold rows): its ``page``, or
 # "" from a page's ‹ 返回. Now a redraw with that row open, or none open; the rows open in the client.
 PAGE_ACTION = 'bridge_launch_page'
-PAGES = frozenset({'', 'harness', 'provider', 'model', 'effort', 'work_mode', 'workspace', 'run_mode', 'device'})
-LOCAL = '本机'  # The 执行设备 row's own option (its value is '').
-HOME_ADJUST_TITLE = '调整模型和预算'
+PAGES = frozenset({'', 'harness', 'provider', 'model', 'effort', 'work_mode', 'redaction', 'workspace', 'run_mode'})
 
 
 class Setting(NamedTuple):
@@ -61,6 +68,24 @@ class Setting(NamedTuple):
     @property
     def text(self):
         return dict(self.options).get(self.current, '未选')
+
+
+def unredacted(choice, redaction) -> bool:
+    """Whether 开始任务 would start without the 脱敏 the card has on (``redaction`` 'on'): its model ``choice`` cannot redact."""
+    return redaction == 'on' and bool(choice) and not choice.get('redaction')
+
+
+def unredacted_note(choices):
+    """UNREDACTED_NOTE, with the Harnesses of ``choices`` that can redact named as the way to keep it."""
+    able = list(dict.fromkeys(entry.get('title') or entry.get('harness') or '' for entry in choices.values()
+                              if entry.get('redaction')))
+    able = [title for title in able if title]
+    return UNREDACTED_NOTE + (UNREDACTED_WAY.format('、'.join(able)) if able else '')
+
+
+def redaction_setting(key, kind, current):
+    """A 脱敏 row: ``current`` 'on' (开) or 'off' (关)."""
+    return Setting(key, '脱敏', kind, current, list(REDACTION_LABELS.items()))
 
 
 def run_mode_setting(key, kind, current):
@@ -111,8 +136,8 @@ def setting_row(setting, *, token, open_key='', changed=False, stamp='', value=N
 # A line of settings (setting_line): at most two tiles (setting_row ``cell``) side by side, the label then the choice on one line, each
 # still a fold whose options open under its tile. 'stretch': two columns of equal width where the card is wide, one
 # under the other where it is narrow (the 话题侧栏, a phone), so a choice is never cut into "Claude 自 / 带" and the tiles'
-# edges and chevrons line up from one line to the next; a setting whose words are long
-# is a line of its own (``full``), as wide as the card. ('bisect' kept two columns at any width; 'flow' with auto widths left the
+# edges and chevrons line up from one line to the next; a setting whose words are long (``wide`` in cards/butler_panel.py)
+# is a line of its own, as wide as the card. ('bisect' kept two columns at any width; 'flow' with auto widths left the
 # tiles ragged.)
 LINE_FLEX = 'stretch'
 TILE_BORDER = {'color': 'grey', 'corner_radius': '8px'}
@@ -136,11 +161,10 @@ def model_settings(choices, model, *, kinds, revision, effort, work_mode='', lim
     select's, ``revision``:value) and, for a model with work modes, 工作模式; ``kinds`` the five callback
     kinds. ``limit``: the most models the 模型 row lists (fitted), ``model`` and those of ``keep`` among them all
     the same; None, every one."""
-    # Only what says what it runs (docs/ui.md 13 U5): no "Default (recommended)" (but the selected one), no 推荐 or
-    # 模型原生默认; a saved budget the model does not list (one of them, a level it lacks) is drawn as the level it runs.
-    harness, provider, harnesses, providers, models = model_tiers(offered_models(choices, model), model)
+    harness, provider, harnesses, providers, models = model_tiers(choices, model)
     choice = choices.get(model, {})
-    options, effort = plain_budgets(choice), plain_budget(choice, effort)
+    options, default = budget_options(choice)
+    effort = effort if effort in dict(options) else default
     settings = [Setting('harness', 'Harness', kinds[0], harness, list(harnesses.items())),
                 Setting('provider', '供应商', kinds[1], provider, list(providers.items())),
                 Setting('model', '模型', kinds[2], model, shortened(list(models.items()), limit, {model, *keep})),
@@ -167,10 +191,6 @@ def listed(options, current, limit):
     return shown
 
 
-# The launch and 换配置 cards' 模型 row lists every model of the chosen provider, two card nodes each (setting_row). A
-# catalog too long for one card (a model gateway that serves dozens of routes as Codex's own: 62 of them took the 换配置
-# card to 204 nodes, CardKit refused every redraw with 300305 and Codex could not be chosen at all) is cut from its end
-# to what fits, the chosen model and the topic's own kept; the row's last line says so (SHORTENED_NOTE).
 SHORTENED_NOTE = '模型太多，一张卡放不下：这里列了 {shown} 个（共 {total} 个，最近用过的在前），其余的在网页工作台里选。'
 
 
@@ -183,7 +203,7 @@ def shortened(options, limit, keep):
 
 def model_count(choices, model):
     """How many models the 模型 row around ``model`` would list uncut (model_settings)."""
-    return len(model_tiers(offered_models(choices, model), model)[4])
+    return len(model_tiers(choices, model)[4])
 
 
 def cut_rows(settings, rows, total):
@@ -196,11 +216,11 @@ def cut_rows(settings, rows, total):
 
 
 def fitted(draw, total):
-    """The card ``draw(limit)`` draws, its 模型 row listing the most of its ``total`` models that one card holds under the
-    targets (core/card_limits.py TARGET_NODES, TARGET_BYTES: drawn at the hard limits, a card of 50 models was 99.6% of them):
-    ``draw(None)`` where they all fit, else ``limit`` down one at a time, to a single model at the least."""
+    """The card ``draw(limit)`` draws, its 模型 row listing the most of its ``total`` models that one card holds
+    (cards/elements.py CARD_NODES, CARD_BYTES): ``draw(None)`` where they all fit, else ``limit`` down one at a time,
+    to a single model at the least."""
     card, limit = draw(None), total
-    while limit > 1 and not fits(card, TARGET_NODES, TARGET_BYTES):
+    while limit > 1 and not fits(card, CARD_NODES, CARD_BYTES):
         limit -= 1
         card = draw(limit)
     return card
@@ -224,12 +244,12 @@ def tier_rows(choices, harness, model, effort, entry, *, keys, kinds, limit, fol
     budget: the 设置 card's 私聊默认, 新话题默认 and 代答 (``keys`` and ``kinds`` theirs, in that order). Each as the
     launch card's (core/menu_choice.py tiers), with an empty choice first where ``empty``, named by ``follows`` (row
     key -> text) or 默认. Every other choice names what it runs (T615): the 模型 row has no "Default (recommended)"
-    (explicit) and the 思考预算 row no 推荐 or 模型原生默认 (effort_choices); a saved one of them, or a level the model
-    does not list, is drawn as the level it runs (core/budgets.py). A Harness of several providers (Codex: its own, Acme) chooses a
+    (explicit) and the 思考预算 row no 推荐 or 模型原生默认 (effort_choices); a saved one of them is still drawn, chosen,
+    by its old name until another replaces it. A Harness of several providers (Codex: its own, Acme) chooses a
     provider before a model, and its 模型 row lists that provider's models only (at most ``limit``). The 思考预算 row
     offers the budgets of ``entry`` (the model's menu entry, or what an empty 模型 runs; no row without either).
     Without ``empty`` (管家, 代答: always a model, as the launch card) a row has no empty choice, and an empty
-    current choice is drawn as the model's default (未选 only without a model)."""
+    current choice is drawn 未选."""
     follows = follows or {}
 
     def blank(key):
@@ -252,13 +272,10 @@ def tier_rows(choices, harness, model, effort, entry, *, keys, kinds, limit, fol
             model, models_of(choices, harness, shown)), model, limit)))
     if model or entry:
         budgets = effort_choices(entry, follows.get(keys[2]) or DEFAULT, empty=empty)
-        # Every saved budget is drawn as the level it runs (core/budgets.py), as the launch and 换配置 cards draw it: none
-        # saved on a row without an empty choice the model's default (模型自动管理 for a model without levels), one the
-        # model does not list the level below it. The empty choice stays where the row has one; a model the menu does
-        # not have (nothing to say what it runs) keeps the saved one by its name.
-        if entry and (effort or not empty):
-            effort = plain_budget(entry, effort)
-        rows.append(Setting(keys[2], '思考预算', kinds[2], effort, kept(budgets, effort, {})))
+        # A model without levels runs 模型自动管理 with none saved ('').
+        effort = effort or ('default' if not empty and entry and not entry.get('levels') else '')
+        rows.append(Setting(keys[2], '思考预算', kinds[2], effort,
+                            kept(budgets, effort, dict(budget_options(entry)[0]) if entry else {})))
     return rows
 
 
@@ -282,29 +299,21 @@ def summary_block(choice, lines):
              md(f'**{name}**　{tags}'.rstrip(), size='heading'), md(grey(' · '.join(lines)), size='notation')]}]}
 
 
-def device_setting(key, kind, current, options):
-    """A 执行设备 row: 本机, then each device (alias, title) of ``options``."""
-    return Setting(key, '设备', kind, current, [('', LOCAL), *options])
-
-
-def launch_form_card(token, *, model, choices, effort, workspace=None, names=(), run_mode='direct', topic_tag='', notice='',
-                     work_mode='', expanded=False, page='', devices=None, device='', device_options=(), remote=None):
+def launch_form_card(token, *, model, choices, effort, workspace, names, run_mode, topic_tag='', notice='',
+                     work_mode='', redaction='off', expanded=False, page='', devices=None, remote=None):
     """The launch card under the panels' title bar: the summary (summary_block), the settings list folded under
     ADJUST_TITLE (``expanded`` after a choice on it; ``page``, a row drawn open), then 其他目录… and 开始任务 in the
     form. Its token routes every callback to the record build_launch_card saved. ``devices``: the title of the device
-    each of the ``names`` that is a device's workspace is on; the summary and the 工作区 row name it.
-
-    A topic starts in the home (docs/configuration.md 主目录与常用路径): the card has no 工作区 or 运行方式 row and no 其他目录…, and
-    ``device_options`` ((alias, title) of each device the chat may use; COVEY_DEVICES=1 with devices only) draws one 执行设备
-    row, ``device`` its choice. A card with a ``workspace`` is one rebuilt from an older card's choices (a butler's
-    worktree launch, a card sent before): it draws the 工作区 and 运行方式 rows and 其他目录… as before."""
+    each of the ``names`` that is a device's workspace is on; the summary and the 工作区 row name it."""
     devices = devices or {}
     remote = remote or {}
     labels = {name: f'{name} · {title}' for name, title in devices.items()}
     labels.update({name: f'远端执行 {node}' + (f' / {name}' if name != node else '') for name, node in remote.items()})
-    legacy = workspace is not None
+    location = labels[workspace] if workspace in remote else (
+        f'工作区 {workspace}' + (f' · 设备 {devices[workspace]}' if workspace in devices else ''))
     title = '开始任务'
     choice = choices.get(model, {})
+    lost = unredacted(choice, redaction)  # 脱敏 on, a model that cannot: said, and asked once more.
     mode = work_modes(choice, work_mode)[1]
     total = model_count(choices, model) if choice else 0
 
@@ -312,44 +321,40 @@ def launch_form_card(token, *, model, choices, effort, workspace=None, names=(),
         settings = model_settings(choices, model, kinds=(HARNESS_ACTION, PROVIDER_ACTION, MODEL_ACTION, BUDGET_ACTION,
                                                          WORK_MODE_ACTION), revision=1, effort=effort, work_mode=mode,
                                   limit=limit) if choice else []
-        if legacy:
-            settings.append(workspace_setting('workspace', WORKSPACE_ACTION, workspace, names,
-                                              last=[(MANAGE_OPTION, '添加或管理工作区…')],
-                                              labels=labels))
-            if workspace not in remote:
-                settings.append(run_mode_setting('run_mode', MODE_ACTION, run_mode))
-        elif device_options:
-            settings.append(device_setting('device', DEVICE_ACTION, device, device_options))
+        if choice.get('redaction'):
+            settings.append(redaction_setting('redaction', REDACTION_ACTION, 'on' if redaction == 'on' else 'off'))
+        settings.append(workspace_setting('workspace', WORKSPACE_ACTION, workspace, names,
+                                          last=[(MANAGE_OPTION, '⚙️ 添加或管理工作区…')], labels=labels))
+        if workspace not in remote:
+            settings.append(run_mode_setting('run_mode', MODE_ACTION, run_mode))
         rows = cut_rows(settings, [setting_row(setting, token=token, open_key=page) for setting in settings], total)
-        location = (labels[workspace] if workspace in remote else
-                    f'工作区 {workspace}' + (f' · 设备 {devices[workspace]}' if workspace in devices else '')) if legacy else ''
+        remote_claude = workspace in remote and (choice.get('harness') == 'claude' or str(model).startswith('claude:'))
         facts = [f'思考预算 {effort_text(choice, effort)}', *(['工作模式 {}（{}）'.format(*WORK_MODES[mode])] if mode else []),
-                 *([location,
-                    RUN_MODES['direct'] + '运行' if run_mode == 'direct' else RUN_MODES['worktree']] if legacy else
-                   [f'设备 {dict(device_options).get(device, device)}'] if device else [])]
+                 *([f"敏感词脱敏 {REDACTION_LABELS.get(redaction, '关')}"] if choice.get('redaction') else []),
+                 *(['不脱敏'] if lost else []),
+                 location, RUN_MODES['direct'] + '运行' if run_mode == 'direct' else RUN_MODES['worktree'],
+                 *(['不支持回退一步（文件快照仅追踪本机改动）'] if remote_claude else [])]
         summary = summary_block(choice, facts) if choice else md('模型目录准备中，请稍后重新打开配置。')
-        adjust = fold('launch_adjust', md(grey(ADJUST_TITLE if legacy else HOME_ADJUST_TITLE)), rows, expanded=bool(expanded or page), background='grey-50',
+        adjust = fold('launch_adjust', md(grey(ADJUST_TITLE)), rows, expanded=bool(expanded or page), background='grey-50',
                       padding='0px 12px 0px 12px', spacing='0px')
         buttons = [{'tag': 'button', 'name': prefix + token, 'form_action_type': 'submit', 'type': style, 'width': 'fill',
                     'text': {'tag': 'plain_text', 'content': label}}
-                   for prefix, label, style in [*([(PICKER_PREFIX, '其他目录…', 'default')] if legacy else []),
-                                                (SUBMIT_PREFIX, title, 'primary_filled')]]
+                   for prefix, label, style in [(PICKER_PREFIX, '其他目录…', 'default'),
+                                                (SUBMIT_PREFIX, UNREDACTED_START if lost else title, 'primary_filled')]]
+        if lost:
+            buttons[-1]['confirm'] = {'title': plain(UNREDACTED_TITLE), 'text': plain(UNREDACTED_TEXT)}
         head = panel_header('launch', title, f'话题 {topic_tag}' if topic_tag else '')
-        remote_note = (
-            '远端执行话题使用 Claude Code 时不支持回退一步（文件快照仅追踪本机改动）'
-            if legacy and workspace in remote and (choice.get('harness') or model.partition(':')[0]) == 'claude' else ''
-        )
         return styled_panel(head, [
             *([md(notice)] if notice else []),
             summary,
-            *([note(remote_note)] if remote_note else []),
             adjust,
+            *([md(unredacted_note(choices))] if lost else []),
             # The form holds the buttons only: each choice is recorded as made, and a directory not in the
             # list is pasted into 其他目录…'s browser (the path input went).
             {'tag': 'form', 'name': 'launch_form', 'elements': [
                 {'tag': 'column_set', 'horizontal_spacing': '8px', 'columns': [
                     {'tag': 'column', 'width': 'weighted', 'weight': 1, 'elements': [button]} for button in buttons]},
             ]},
-        ], title + (' · 模型、思考预算、工作区、运行方式' if legacy else ' · 模型、思考预算'))
+        ], title + ' · 模型、思考预算、工作区、运行方式')
 
     return fitted(draw, total)

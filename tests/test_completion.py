@@ -19,7 +19,7 @@ from covey.feishu.connections import BusUnresponsive, tcp_receive_age, watch
 from covey.feishu.delivery import send_message_with_fallback
 from covey.core.jobs import find_job_record, upsert_job_record
 from covey.core.metrics import durations
-from covey.app.turns.outbox import REDELIVER_LABEL, record_attempt, retry_label
+from covey.app.outbox import REDELIVER_LABEL, record_attempt, retry_label
 
 
 class DeliveryTests(unittest.TestCase):
@@ -54,36 +54,6 @@ class DeliveryTests(unittest.TestCase):
         self.assertEqual(len(logs), 1)
         self.assertTrue(logs[0].startswith('delivery failed category=idempotency_conflict code=- op=lark-cli'), logs)
         self.assertNotIn('BODY_SENTINEL', logs[0])
-
-    def test_invalid_message_id_validation_receipt_allows_repaired_resend_without_weakening_conflicts(self):
-        bad_argv = ['lark-cli', 'im', '+messages-reply', '--message-id', 'edit-om_1-2000', '--idempotency-key', 'k-edit']
-        good_argv = ['lark-cli', 'im', '+messages-reply', '--message-id', 'om_1', '--idempotency-key', 'k-edit']
-        refused = subprocess.CompletedProcess(
-            bad_argv, 1, '',
-            json.dumps({'ok': False, 'error': {'type': 'validation',
-                                               'message': 'invalid message ID "edit-om_1-2000": must start with om_'}}),
-        )
-        with mock.patch.object(transport.subprocess, 'run', return_value=refused):
-            self.assertIsNone(transport.call(bad_argv, uuid='k-edit'))
-        self.assertEqual(transport.last_failure().category, 'validation')
-        self.assertFalse(transport.tried('k-edit'))
-        with mock.patch.object(transport.subprocess, 'run', return_value=self.success()) as send:
-            self.assertIsNotNone(transport.call(good_argv, uuid='k-edit'))
-            self.assertEqual(send.call_count, 1)
-        self.assertTrue(transport.tried('k-edit'))
-        # Once delivered, any different argv still fails closed with idempotency_conflict.
-        self.assertIsNone(transport.call(good_argv + ['extra'], uuid='k-edit'))
-        self.assertEqual(transport.last_failure().category, 'idempotency_conflict')
-        # Non-message-ID validation failures still fail closed on argv change.
-        other_refused = subprocess.CompletedProcess(
-            ['lark-cli', 'im', '+messages-send'], 1, '',
-            json.dumps({'ok': False, 'error': {'type': 'validation', 'message': 'invalid content'}}),
-        )
-        with mock.patch.object(transport.subprocess, 'run', return_value=other_refused):
-            self.assertIsNone(transport.call(['lark-cli', 'im', '+messages-send', 'a'], uuid='k-other'))
-        self.assertTrue(transport.tried('k-other'))
-        self.assertIsNone(transport.call(['lark-cli', 'im', '+messages-send', 'b'], uuid='k-other'))
-        self.assertEqual(transport.last_failure().category, 'idempotency_conflict')
 
     def test_expired_ambiguous_write_requires_reconciliation_without_sending(self):
         with mock.patch.object(transport.subprocess, 'run', side_effect=subprocess.TimeoutExpired('cli', 1)), \
@@ -123,40 +93,6 @@ class DeliveryTests(unittest.TestCase):
         self.assertTrue(all(c.args == send.call_args.args for c in send.call_args_list))
         self.assertIn('--markdown', send.call_args.args[0])
 
-    def test_a_refusal_after_a_try_that_may_have_landed_keeps_the_card_on_its_key(self):
-        # The card's first try timed out (it may have landed); Feishu refuses the next try of the same key with a code
-        # that says nothing of the first. Markdown under another key would be a second copy of the answer.
-        refused = subprocess.CompletedProcess([], 1, '', json.dumps(
-            {'ok': False, 'error': {'type': 'api', 'code': 1000040, 'message': 'internal'}}))
-        with mock.patch.object(transport.subprocess, 'run', side_effect=[
-                subprocess.TimeoutExpired('cli', 30), refused, self.success()]) as send, \
-             mock.patch.object(transport.time, 'sleep'):
-            sent = send_message_with_fallback(profile=None, chat_id='oc_x', text='answer', idempotency_key='k1',
-                message_format='markdown', chunk_limit=1000, fallback_chunk_limit=500, log=lambda _: None,
-                fallback_key_prefix='t', card={'schema': '2.0', 'body': {'elements': []}})
-        self.assertFalse(sent)
-        self.assertEqual(send.call_count, 2)
-        self.assertTrue(all('--content' in c.args[0] for c in send.call_args_list))  # Never --markdown.
-        self.assertTrue(transport.last_failure().ambiguous)
-        self.assertEqual(transport.outcome(False, transport.last_failure()), transport.UNCERTAIN)
-
-    def test_a_chunk_refused_on_a_later_send_after_an_unknown_one_is_not_sent_again_as_text(self):
-        # The first send's three tries timed out; a redelivery's try of the same key is refused for its content.
-        # The earlier try may have landed: neither plain text (-text) nor smaller pieces go under other keys.
-        route = dict(profile=None, chat_id='oc_x', text='x' * 100, idempotency_key='k2', message_format='markdown',
-                     chunk_limit=1000, fallback_chunk_limit=10, log=lambda _: None, fallback_key_prefix='t')
-        with mock.patch.object(transport.subprocess, 'run', side_effect=subprocess.TimeoutExpired('cli', 30)), \
-             mock.patch.object(transport.time, 'sleep'):
-            self.assertFalse(send_message_with_fallback(**route))
-        refused = subprocess.CompletedProcess([], 1, '', json.dumps(
-            {'ok': False, 'error': {'type': 'api', 'subtype': 'invalid_markdown'}}))
-        with mock.patch.object(transport.subprocess, 'run', side_effect=[refused, self.success()]) as send, \
-             mock.patch.object(transport.time, 'sleep'):
-            self.assertFalse(send_message_with_fallback(**route))
-        self.assertEqual(send.call_count, 1)
-        self.assertEqual(transport.last_failure().category, 'content')  # Why stays in the log and the record.
-        self.assertTrue(transport.last_failure().ambiguous)
-
     def test_unverified_and_delivered_records_offer_no_replay_button(self):
         # Withdrawn after it was authorized: nothing to send, and the turn is not run again either.
         record = {'result_retry_policy': 'saved_delivery_only', 'verified_reply_state': 'invalidated',
@@ -175,12 +111,12 @@ class DeliveryTests(unittest.TestCase):
 
     def test_an_undelivered_saved_reply_is_offered_as_redelivery(self):
         # retry_topic resends final_text for these without running the task; the button says so.
-        from covey.app.turns.recovery_cards import recovery_card
+        from covey.app.recovery_cards import recovery_card
         record = {'job_id': 5, 'topic_id': 't', 'status': 'failed', 'delivery_ok': False, 'final_text': '答案'}
         self.assertEqual(retry_label(record), REDELIVER_LABEL)
         card = json.dumps(recovery_card(record), ensure_ascii=False)
         self.assertIn(REDELIVER_LABEL, card)
-        self.assertIn('不重新做', card)
+        self.assertIn('不重新执行任务', card)
         self.assertNotIn('新开一个任务', card)
         self.assertEqual(retry_label({**record, 'delivery_ok': True}), '检查并继续')
         stopped = {**record, 'checkpoint_question_deferred': True, 'checkpoint_question_stopped': True}
@@ -192,7 +128,7 @@ class HealthAndMetricsTests(unittest.TestCase):
         from covey.feishu.cardkit import cardkit_api
         failure = subprocess.CompletedProcess([], 1, '', '{"ok":false,"error":{"type":"network"}}')
         sdk = mock.Mock(return_value=failure)
-        with mock.patch('covey.feishu.sdk.available', return_value=True), \
+        with mock.patch.dict(os.environ, {'COVEY_CARD_TRANSPORT': 'sdk'}), \
              mock.patch('covey.feishu.sdk.runner', return_value=sdk), \
              mock.patch('covey.feishu.transport.subprocess.run') as cli, \
              mock.patch('covey.feishu.transport.time.sleep'):
@@ -203,7 +139,7 @@ class HealthAndMetricsTests(unittest.TestCase):
 
     def test_sdk_local_unavailable_falls_back_before_any_request(self):
         from covey.feishu.cardkit import cardkit_api
-        with mock.patch('covey.feishu.sdk.available', return_value=True), \
+        with mock.patch.dict(os.environ, {'COVEY_CARD_TRANSPORT': 'sdk'}), \
              mock.patch('covey.feishu.sdk.runner', side_effect=ValueError('unsupported provider')), \
              mock.patch('covey.feishu.transport.subprocess.run', return_value=
                         subprocess.CompletedProcess([], 0, '{"ok":true}', '')) as cli:
@@ -341,7 +277,7 @@ class TurnFromExceptionTest(unittest.TestCase):
     """worker._turn_from_exception: what the turn an exception ended becomes."""
 
     def test_each_exception_maps_to_its_status(self):
-        from covey.app.turns.worker import _turn_from_exception
+        from covey.app.worker import _turn_from_exception
         from covey.core.process import JobCancelled
         job = SimpleNamespace(job_id=7, interrupted=False, topic_id="", chat_id="")
         timeout = subprocess.TimeoutExpired("x", 1)
@@ -357,10 +293,10 @@ class TurnFromExceptionTest(unittest.TestCase):
         self.assertEqual(_turn_from_exception(timeout, job, False)["status"], "failed")
 
     def test_a_backend_that_fails_as_a_stop_ends_it_is_stopped(self):
-        # A 停止 SIGTERMs a backend whose turn's thread is held (app/clicks/task_controls.py hard_stop_later): whatever it
+        # A 停止 SIGTERMs a backend whose turn's thread is held (app/task_controls.py hard_stop_later): whatever it
         # raises as it goes, the turn is stopped, not failed; once it finished (settling), a failure is still one.
         import threading
-        from covey.app.turns.worker import _turn_from_exception
+        from covey.app.worker import _turn_from_exception
         job = SimpleNamespace(job_id=7, interrupted=False, topic_id="", chat_id="", cancel_event=threading.Event())
         self.assertEqual(_turn_from_exception(RuntimeError("closed"), job, False)["status"], "failed")
         job.cancel_event.set()

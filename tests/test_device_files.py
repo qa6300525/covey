@@ -1,4 +1,4 @@
-"""Files between the hub and a device topic (app/nodes/device_files.py): the attachments of a message put on the device before
+"""Files between the hub and a device topic (app/device_files.py): the attachments of a message put on the device before
 the turn, and the artifacts and shown images copied back, all through the real device program on a fake device
 (tests/support/fake_device.py: the real shim under a temporary HOME). The hub never opens a path of the device
 (tests/support/device_guard.py), and a path the hub would refuse is refused for the device's file too.
@@ -9,7 +9,6 @@ import contextlib
 import json
 import os
 import tempfile
-import time
 import unittest
 from pathlib import Path, PurePosixPath
 from unittest import mock
@@ -18,9 +17,7 @@ from support import make_context, make_job
 from support.device_guard import DeviceGuard
 from support.fake_device import FakeDevice
 
-from covey.app import artifact_policy, artifacts
-from covey.app.turns import turn_images
-from covey.app.nodes import device_files
+from covey.app import artifact_policy, artifacts, device_files, turn_images
 from covey.core.checkpoint import artifact_paths
 from covey.app.artifact_policy import SENSITIVE_NAMES, artifact_key, config_path, drive_paths, resolve_artifact
 from covey.backends.codex.appserver import image_paths
@@ -121,21 +118,6 @@ class StageTest(Fixture):
                          [directory + "/report.pdf", directory + "/shot.png"])
         self.assertEqual(oct((Path(directory) / "report.pdf").stat().st_mode & 0o777), "0o600")
 
-    def test_a_file_another_topic_got_and_handed_on_by_its_path_is_put_too(self):
-        # T1186: the butler hands a topic its files by their paths (its own incoming_media), never a copy on the hub.
-        other = self.state / "topics" / "butler" / "incoming_media"
-        other.mkdir(parents=True)
-        pic = other / "fwd.png"
-        pic.write_bytes(PNG)
-        prompt = "看图\n> [图片: %s]\n" % pic + self.message(pic)
-        with self.guard() as guard:
-            staged = device_files.stage(self.ctx, self.job, prompt, [{"path": str(pic), "mime": "image/png"}])
-        guard.assert_untouched(self)
-        directory = "%s/.covey/incoming/%s/%s" % (self.device.home, devices.hub_id(self.state), self.key)
-        self.assertEqual((Path(directory) / "fwd.png").read_bytes(), PNG)
-        self.assertNotIn(str(other), staged.prompt)
-        self.assertEqual(staged.attachments[0]["device_path"], directory + "/fwd.png")
-
     def test_a_prompt_that_names_nothing_of_the_topics_media_is_left_as_it_is_and_the_device_is_not_asked(self):
         elsewhere = self.root / "elsewhere.txt"
         elsewhere.write_text("x")
@@ -227,70 +209,6 @@ class StageTest(Fixture):
                  {"path": "/hub/b.png", "mime": "image/png", "shown": device_files.NOT_PUT}]
         self.assertEqual(image_paths(ctx, items), ["/dev/a.png"])
         self.assertEqual(image_paths(make_context(self.root), items), ["/hub/a.png", "/hub/b.png"])
-
-    def test_source_text_scans_only_current_turn_and_sweeps_cross_topic_paths_when_empty(self):
-        own_old = self.media_file("old-own.png", PNG)
-        other_media = self.state / "topics" / "other-topic" / "incoming_media"
-        other_media.mkdir(parents=True)
-        cross_old = other_media / "cross.png"
-        cross_old.write_bytes(PNG)
-        cross_paren = other_media / "shot(1).png"
-        cross_paren.write_bytes(PNG)
-        shared_media = self.state / "incoming_media"
-        shared_media.mkdir(parents=True)
-        shared_old = shared_media / "shared.png"
-        shared_old.write_bytes(PNG)
-        non_media = self.state / "topics" / "other-topic" / "notes.md"
-        non_media.write_text("keep")
-
-        # Empty found branch: pure-text current turn uploads nothing, yet sweeps own, shared and cross-topic media paths.
-        full_prompt = (
-            f"历史：`{own_old}`、`{cross_old}`、`{cross_paren}`、{shared_old}\n"
-            f"保留普通路径：`{non_media}`\n\n本轮：纯文字"
-        )
-        staged = device_files.stage(self.ctx, self.job, full_prompt, (), source_text="纯文字")
-        self.assertEqual(self.calls, [])
-        self.assertEqual(self.device.transport.log, [])
-        self.assertEqual((staged.put, staged.skipped, staged.directory), ([], [], ""))
-        self.assertNotIn("incoming_media", staged.prompt)
-        self.assertNotIn("shot(1).png", staged.prompt)
-        self.assertIn(device_files.NOT_PUT, staged.prompt)
-        self.assertIn(str(non_media), staged.prompt)
-
-        # Non-empty found branch: only current turn's file is uploaded; historical cross-topic path is swept without upload.
-        fresh = self.media_file("fresh.png", PNG + b" new")
-        turn_source = self.message(fresh)
-        mixed_prompt = f"历史：`{cross_old}`\n\n{turn_source}"
-        staged2 = device_files.stage(self.ctx, self.job, mixed_prompt, [{"path": str(fresh), "mime": "image/png"}],
-                                     source_text=turn_source)
-        self.assertEqual([name for name, _, _ in staged2.put], ["fresh.png"])
-        self.assertEqual(len(self.calls), 1)
-        self.assertNotIn("incoming_media", staged2.prompt)
-        self.assertIn(f"历史：`{device_files.NOT_PUT}`", staged2.prompt)
-        self.assertIn(staged2.put[0][2], staged2.prompt)
-
-    def test_stage_messages_uploads_once_and_keeps_skipped_note_out_of_extras(self):
-        small = self.media_file("small.txt", b"1234")
-        big = self.media_file("big.bin", b"x" * 20)
-        text = "主回答\n" + self.message(small, big)
-        extras = ["A", "附言：\n" + self.message(small, big)]
-        logs, said = [], []
-        with mock.patch.object(device_files, "MAX_FILE", 10):
-            staged_text, staged_extras = device_files.stage_messages(
-                self.ctx, self.job, text, extras, log=logs.append, say=said.append)
-        self.assertEqual(len(self.calls), 1, "shared file across text and extras must be uploaded once")
-        dev_small = self.calls[0][1]
-        self.assertIn(dev_small, staged_text)
-        self.assertIn(dev_small, staged_extras[1])
-        self.assertIn("这些附件没有传到设备 gpu1", staged_text)
-        self.assertIn("big.bin", staged_text)
-        self.assertEqual(staged_extras[0], "A")
-        for extra in staged_extras:
-            self.assertNotIn("这些附件没有传到设备", extra)
-            self.assertNotIn("incoming_media", extra)
-        self.assertIn(device_files.NOT_PUT, staged_extras[1])
-        self.assertEqual(len(logs), 1)
-        self.assertEqual(len(said), 1)
 
 
 class ArtifactTest(Fixture):
@@ -542,25 +460,6 @@ class ImageTest(Fixture):
         self.assertEqual(path.parent.parent, self.state / "runs" / self.key / "device-files")
         self.assertEqual(path.name, "shot.png")
 
-    def test_an_unchanged_checkpoint_looks_at_the_device_every_few_seconds_and_a_rewritten_file_goes(self):
-        """T1124: a QR code refreshed into the same file on the device, the checkpoint as it was."""
-        messenger = mock.Mock()
-        messenger.send_image.return_value = "om_image_1"
-        now = [time.time() + 60]
-        image = turn_images.TurnImages(self.ctx, self.job, messenger=messenger, voice=mock.Mock(),
-                                       log=lambda text: None, wall=lambda: now[0])
-        checkpoint = {"show_images": [str(self.proj / "shot.png")]}
-        with mock.patch.object(turn_images.background, "start", side_effect=lambda kind, fn, *args: fn(*args)):
-            image(checkpoint)
-            (self.proj / "shot.png").write_bytes(PNG + b" refreshed")
-            image(dict(checkpoint))  # Read again at once: the device is not asked again yet.
-            self.assertEqual((len(self.stat_calls()), messenger.send_image.call_count), (1, 1))
-            now[0] += turn_images.DEVICE_EVERY
-            image(dict(checkpoint))
-            self.assertEqual((len(self.stat_calls()), messenger.send_image.call_count), (2, 2))
-            image({**checkpoint, "phase": "等扫码"})  # A changed checkpoint is looked at at once.
-            self.assertEqual((len(self.stat_calls()), messenger.send_image.call_count), (3, 2))
-
     def test_a_device_that_does_not_answer_sends_nothing_and_does_not_raise(self):
         logs = []
         messenger = mock.Mock()
@@ -573,7 +472,7 @@ class ImageTest(Fixture):
 
 class TheBoxTest(Fixture):
     def test_the_input_output_box_of_a_device_job_has_no_file_of_the_device_in_it(self):
-        from covey.app.turns import answer_cards
+        from covey.app import answer_cards
 
         job = make_job(job_id=7, message_id="om_job", workspace_label="gpu1-proj", model="m", effort="high",
                        checkpoint_path=str(self.root / "cp.json"))

@@ -1,6 +1,5 @@
 """When a model limit resets, and what a passing server fault looks like, read off Claude Code's own output
-(app/turns/auto_retry.py plans a retry from it; backends/claude/completion.py reads the rows). Standard library and
-core/failure_rules.py only.
+(app/auto_retry.py plans a retry from it; backends/claude/completion.py reads the rows). Standard library only.
 
 - ``row_reset``: the reset of a limit a row says: an assistant row's ``quotaLimits.resetsAt`` (epoch seconds, a
   rejected subscription limit) or a ``rate_limit_event``'s ``rate_limit_info.resetsAt`` when its ``status`` is
@@ -12,82 +11,25 @@ core/failure_rules.py only.
 - ``evidence``: the few fields of a row worth keeping to see the real format, no more than ``EVIDENCE_CHARS``.
 - ``fault_in``: whether an API error's status or words name a passing server fault: 529/overloaded, 500, 502, 503,
   504, a connection reset, a stream idle timeout.
-- ``account_fault``: what such an error is when its words are about the account, not the server (``ACCOUNT``, a table of
-  core/failure_rules.py): a gateway in front of the model can answer a lost sign-in or a spent quota with a 5xx, which
-  Claude Code calls "a server-side issue, usually temporary"; no retry helps until someone signs in again or the quota
-  is back.
-- ``quota_spent``: whether a 429's words say a spent quota, not a passing limit: a gateway in front of the model whose
-  accounts are all spent says so on a 429 ("upstream account quota usage limit has been reached; an account becomes
-  available again at 17:02 UTC (in 9h50m)", T831); ``relative_reset`` reads such a "(in 9h50m)" off it.
-- ``reset_after``: when a quota is back after a while, as Antigravity words it ("Resets in 157h33m41s", "reset after
-  4h12m"; backends/agy/errors.py).
-- ``remaining_words`` / ``cooldown_words``: how long remains until a reset time, for quota and failure notices.
-- ``is_region_400``: proxy-drift HTTP 400 region/location rejections eligible for one short silent fast retry.
-- ``is_session_unresumable``: high-confidence errors meaning a resumed native session no longer exists or cannot be loaded.
+- ``account_fault``: what such an error is when its words are about the account, not the server: a gateway in front of
+  the model can answer a lost sign-in or a spent quota with a 5xx, which Claude Code calls "a server-side issue, usually
+  temporary"; no retry helps until someone signs in again or the quota is back.
 """
 from __future__ import annotations
 
 import datetime as _dt
 import json
-import math
 import re
 from zoneinfo import ZoneInfo
-
-from covey.core.failure_rules import Rules, rule
 
 FAULT_STATUSES = frozenset({500, 502, 503, 504, 529})
 FAULT_WORDS = re.compile(r"overloaded_error|\bECONNRESET\b|stream idle timeout|connection reset"
                          r"|API Error: (?:500|502|503|504|529)\b", re.I)
-# Proxy-drift regional HTTP 400 rejection (never 401/403/429/5xx, never safety refusal).
-REGION_400_DELAY = 2.5
-REGION_400_STATUS = re.compile(
-    r"(?:\bHTTP\s*400\b|\bcode\s*400\b|API Error:\s*400\b|status[=:\s]+400\b|\"status\"\s*:\s*400\b|"
-    r"\"httpStatusCode\"\s*:\s*400\b|\binvalid_request_error\b|\bINVALID_ARGUMENT\b)",
-    re.I,
-)
-REGION_400_NON_400 = re.compile(r"(?:\bHTTP\s*|code\s*|API Error:\s*|status[=:\s]+)(?:401|403|404|429|5\d\d)\b", re.I)
-REGION_400_WORDS = re.compile(
-    r"unsupported_country_region_territory|country,\s*region,\s*or\s*territory\s+not\s+supported|"
-    r"user\s+location\s+is\s+not\s+supported|location\s+is\s+not\s+(?:supported|eligible)|"
-    r"region\s+is\s+not\s+(?:supported|allowed|available)|not\s+available\s+in\s+your\s+(?:country|region|location)|"
-    r"request\s+not\s+allowed\b[^.\n]{0,60}(?:region|country|location|territory|geo)",
-    re.I,
-)
-# High-confidence errors saying a native session cannot be resumed and must reopen fresh with a summary.
-# Strictly excludes auth/login session-expiry/token errors and transient AGY model-map misses.
-SESSION_UNRESUMABLE_RE = re.compile(
-    r"no conversation found(?: with session id)?|"
-    r"(?:session|conversation|thread)\s+(?:id\s+)?(?:[\w.:-]{1,80}\s+)?(?:not found|does not exist|missing|corrupt(?:ed)?)|"
-    r"(?:unknown|invalid|corrupt(?:ed)?)\s+(?:session|conversation|thread)(?!\s*(?:token|cookie|key|credential|secret|auth|header))\b|"
-    r"no such (?:session|conversation|thread)|"
-    r"failed to (?:load|open|resume)\s+(?:session|conversation|thread)|"
-    r"cannot resume\s+(?:session|conversation|thread)",
-    re.I,
-)
-SESSION_AUTH_EXCLUSION_RE = re.compile(
-    r"\b(?:session|auth(?:entication)?|access|refresh|id|bearer)\s+(?:token|cookie|key|credential|secret)s?\b|"
-    r"\b(?:sign|log)\s*in\s+again\b|"
-    r"\b(?:re-?authenticat\w*|authentication_error|unauthori[sz]ed|invalid[ _-]?credentials?)\b|"
-    r"\b(?:http\s*|status[=:\s]+|code\s*)?(?:401|403)\b",
-    re.I,
-)
 # The account's words in a server fault (``account_fault``): a sign-in the upstream no longer takes, then a spent quota.
 SIGN_IN_WORDS = re.compile(r"could not authenticate|sign in again|log ?in again|re-?authenticate|authentication_error"
                            r"|invalid (?:x-)?api[ _-]?key|unauthori[sz]ed", re.I)
 SPENT_WORDS = re.compile(r"insufficient_quota|quota (?:exceeded|exhausted|used up)|exceeded your (?:current )?quota"
                          r"|credit balance is too low|out of credits|额度(?:已)?用(?:完|尽)|余额不足", re.I)
-# A 429 that is a spent quota (``quota_spent``): a gateway's own words for its accounts all spent, and the generic ones.
-QUOTA_SPENT_WORDS = re.compile(r"\bquota_exhausted\b|quota usage limit (?:has been |was )?reached|wait for (?:the )?quota"
-                               r" to reset|account with available quota|becomes available again", re.I)
-# "(in 9h50m)", "in 2d 3h": how long until the quota is back, after the words that say when.
-RELATIVE_WORDS = re.compile(r"(?:available again|reset\w*|back)\b[^()\n]{0,60}?\(?\bin\s+((?:\d+\s*[dhms]\s*){1,4})\)?",
-                            re.I)
-# "Resets in 157h33m41s", "reset after 4h12m": Antigravity's words of when a quota is back (``reset_after``).
-AFTER_WORDS = re.compile(r"\b(?:reset|refresh)\w*\s+(?:after|in)\s+((?:\d+\s*[dhms]\s*)+)", re.I)
-UNITS = {"d": 86400, "h": 3600, "m": 60, "s": 1}
-# What an account's words in a server fault make of it (``account_fault``): a sign-in the upstream no longer takes, then
-# a spent quota.
-ACCOUNT = Rules((rule("authentication_error", SIGN_IN_WORDS), rule("quota_exhausted", SPENT_WORDS)))
 EVIDENCE_KEYS = ("type", "subtype", "error", "isApiErrorMessage", "quotaLimits", "rate_limit_info", "api_error_status",
                  "terminal_reason", "is_error")
 EVIDENCE_CHARS = 2000
@@ -193,90 +135,10 @@ def fault_in(status, text):
 
 def account_fault(text):
     """``authentication_error`` or ``quota_exhausted`` when an API error that came as a server fault says in ``text`` that
-    it is the account's (a sign-in the upstream no longer takes, a spent quota: ``ACCOUNT``); "" otherwise."""
-    return ACCOUNT.first(text)
-
-
-def quota_spent(text) -> bool:
-    """Whether a rate limit's words say a spent quota (QUOTA_SPENT_WORDS, SPENT_WORDS), not a passing limit."""
+    it is the account's (a sign-in the upstream no longer takes, a spent quota); "" otherwise."""
     text = str(text or "")
-    return bool(QUOTA_SPENT_WORDS.search(text) or SPENT_WORDS.search(text))
-
-
-def relative_reset(text, now):
-    """``now`` plus the "(in 9h50m)" ``text`` says the quota is back in, in epoch seconds; None when it says none."""
-    found = RELATIVE_WORDS.search(str(text or ""))
-    if found is None:
-        return None
-    seconds = _seconds(found.group(1))
-    return float(now) + seconds if seconds > 0 else None
-
-
-def reset_after(words, now):
-    """``now`` plus the while the quota ``words`` say is back after ("Resets in 157h33m41s", "reset after 4h12m":
-    AFTER_WORDS), in epoch seconds; None when they say none."""
-    found = AFTER_WORDS.search(str(words or ""))
-    seconds = _seconds(found.group(1)) if found else 0
-    return now + seconds if seconds > 0 else None
-
-
-def _seconds(span) -> int:
-    """The seconds of a span of days, hours, minutes and seconds ("9h50m", "2d 3h")."""
-    return sum(int(n) * UNITS[u.lower()] for n, u in re.findall(r"(\d+)\s*([dhms])", span, re.I))
-
-
-def remaining_words(reset_at, now) -> str:
-    """Concise remaining cooldown duration until ``reset_at`` ("约 18 分钟", "约 2 小时 15 分", "约 1 天 3 小时"); '' if past."""
-    try:
-        delta = float(reset_at) - float(now)
-    except (TypeError, ValueError):
-        return ""
-    if delta <= 0 or delta != delta:
-        return ""
-    total_minutes = max(1, math.ceil(delta / 60))
-    if total_minutes < 60:
-        return f"约 {total_minutes} 分钟"
-    hours, minutes = divmod(total_minutes, 60)
-    if hours < 24:
-        return f"约 {hours} 小时 {minutes} 分" if minutes else f"约 {hours} 小时"
-    days, rem_hours = divmod(hours, 24)
-    return f"约 {days} 天 {rem_hours} 小时" if rem_hours else f"约 {days} 天"
-
-
-def reset_clock(reset_at, now, tz=None) -> str:
-    """Absolute recovery time in ``tz`` (or local timezone): "16:20" today, "12月1日 03:02" on another day."""
-    try:
-        moment = _dt.datetime.fromtimestamp(float(reset_at), tz).astimezone() if tz is None else _dt.datetime.fromtimestamp(float(reset_at), tz)
-        base = _dt.datetime.fromtimestamp(float(now), tz).astimezone() if tz is None else _dt.datetime.fromtimestamp(float(now), tz)
-    except (TypeError, ValueError, OverflowError, OSError):
-        return ""
-    return f"{moment:%H:%M}" if moment.date() == base.date() else f"{moment.month}月{moment.day}日 {moment:%H:%M}"
-
-
-def cooldown_words(reset_at, now, tz=None) -> str:
-    """Remaining duration plus recovery clock ("剩约 18 分钟，16:20 恢复"); '' when ``reset_at`` is not in the future."""
-    left = remaining_words(reset_at, now)
-    if not left:
-        return ""
-    when = reset_clock(reset_at, now, tz=tz)
-    return f"剩{left}（{when} 恢复）" if when else f"剩{left}"
-
-
-def is_region_400(text, status=None) -> bool:
-    """Whether an error is a proxy-drift regional HTTP 400 rejection (eligible for one short silent fast retry)."""
-    raw = str(text or "")
-    if not raw or not REGION_400_WORDS.search(raw):
-        return False
-    if status is not None:
-        return status == 400
-    if REGION_400_NON_400.search(raw) and not REGION_400_STATUS.search(raw):
-        return False
-    return bool(REGION_400_STATUS.search(raw)) or ("unsupported_country_region_territory" in raw.lower())
-
-
-def is_session_unresumable(text) -> bool:
-    """Whether ``text`` carries a high-confidence error that a resumed native session cannot be loaded."""
-    raw = str(text or "")
-    if not raw or SESSION_AUTH_EXCLUSION_RE.search(raw) or SIGN_IN_WORDS.search(raw):
-        return False
-    return bool(SESSION_UNRESUMABLE_RE.search(raw))
+    if SIGN_IN_WORDS.search(text):
+        return "authentication_error"
+    if SPENT_WORDS.search(text):
+        return "quota_exhausted"
+    return ""

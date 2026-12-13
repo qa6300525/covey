@@ -1,8 +1,5 @@
 """Which processes belong to whom: identities that survive PID reuse, owned process groups,
 and the per-user instance lock; a command's stdout read line by line (stream_subprocess_lines).
-Stopping one the same way everywhere: a group (``stop_group``, ``kill_group``) or processes by pidfd
-(``stop_pidfds``) with the graces here (``GRACE``, ``COMMAND_GRACE``, ``KILL_WAIT``); a turn's time limit
-(``deadline``, ``seconds_left``, ``expired``) and its watch for a process gone quiet (``IdleWatch``).
 Standard library only; the Manager, the Bridge, task runners and the event-bus watchdog all use it."""
 from __future__ import annotations
 
@@ -13,7 +10,6 @@ import json
 import os
 from pathlib import Path
 import queue
-import select
 import signal
 import socket
 import subprocess
@@ -227,22 +223,24 @@ def open_paths_under(root: Path) -> set[Path] | None:
         paths = (os.fsdecode(field[1:]) for field in result.stdout.split(b'\0') if field.startswith(b'n/'))
         return {Path(name) for name in paths if name == str(root) or name.startswith(prefix)}
     used = set()
-    for proc in Path('/proc').iterdir():
-        if not proc.name.isdigit():
-            continue
-        try:
-            if proc.stat().st_uid != os.getuid():
+    try:
+        for proc in Path('/proc').iterdir():
+            if not proc.name.isdigit():
                 continue
-            links = [proc / 'cwd', *(proc / 'fd').iterdir()]
-        except OSError:
-            continue  # Exited, or not ours to read.
-        for link in links:
             try:
-                name = os.readlink(link)
-            except OSError:
-                continue
-            if name == str(root) or name.startswith(prefix):
-                used.add(Path(name))
+                if proc.stat().st_uid != os.getuid():
+                    continue
+                for link in [proc / 'cwd', *(proc / 'fd').iterdir()]:
+                    try:
+                        name = os.readlink(link)
+                    except (FileNotFoundError, ProcessLookupError):
+                        continue
+                    if name == str(root) or name.startswith(prefix):
+                        used.add(Path(name))
+            except (FileNotFoundError, ProcessLookupError):
+                continue  # A process or descriptor can exit during the scan.
+    except OSError:
+        return None
     return used
 
 
@@ -250,50 +248,9 @@ def paths_in_use(root: Path) -> set[Path]:
     """Direct entries used under root. An uninspectable tree counts as occupied."""
     root = Path(root).resolve()
     paths = open_paths_under(root)
-    if paths is None:
+    if paths is None or root in paths:
         return {root}
-    used = {root / p.relative_to(root).parts[0] for p in paths if p != root}
-    if root in paths and not used:
-        return {root}
-    return used
-
-
-def paths_in_commands(candidates) -> set[Path]:
-    """The ``candidates`` (absolute paths) a running process of this user names on its command line, the path itself or one
-    under it (``--flag=/path`` too; a relative one against the process's working directory). ``paths_in_use`` misses a
-    script whose interpreter read it and closed it, and a wrapper that ``exec``ed its interpreter: a copy still running
-    would look unused and be moved away."""
-    wanted = {Path(os.path.normpath(str(c))) for c in candidates}
-    found: set[Path] = set()
-    if not wanted:
-        return found
-    if not os.path.isdir("/proc"):
-        for line in procfs.user_argvs() or ():
-            for text in line.split():
-                for part in (text, text.partition("=")[2]):
-                    if "/" not in part or not part.startswith(("/", "~")):
-                        continue
-                    named = Path(os.path.normpath(os.path.expanduser(part)))
-                    found.update(c for c in wanted if named == c or named.is_relative_to(c))
-        return found
-    for proc in Path("/proc").iterdir():
-        if not proc.name.isdigit():
-            continue
-        try:
-            if proc.stat().st_uid != os.getuid():
-                continue
-            raw = (proc / "cmdline").read_bytes()
-            cwd = os.readlink(proc / "cwd")
-        except OSError:
-            continue  # Exited, or not ours to read.
-        for arg in raw.split(b"\0"):
-            text = arg.decode("utf-8", "surrogateescape")
-            for part in (text, text.partition("=")[2]):
-                if "/" not in part:
-                    continue
-                named = Path(os.path.normpath(os.path.join(cwd, os.path.expanduser(part))))
-                found.update(c for c in wanted if named == c or named.is_relative_to(c))
-    return found
+    return {root / p.relative_to(root).parts[0] for p in paths}
 
 
 def device_of(ctx):
@@ -336,17 +293,7 @@ def signal_group(process, signum):
             process.send_signal(signum)
 
 
-# How long a stopped process and its group get after SIGTERM, and again after SIGKILL (``stop_group``): a Harness's
-# process a turn stops or leaves running (the backends' run, a closed App Server or ACP agent, a stopped agy), a
-# command stream_subprocess_lines was told to stop.
-GRACE = 5
-# A command stopped inside a running turn, by pidfd (``stop_pidfds``: backends/claude/command_stop.py, a task's leftover
-# search tools in core/task_processes.py): SIGTERM, SIGKILL after COMMAND_GRACE, then KILL_WAIT for it to go.
-COMMAND_GRACE = 2.0
-KILL_WAIT = 1.0
-
-
-def stop_group(process, grace=GRACE):
+def stop_group(process, grace):
     """Stop the private process group ``process`` leads: SIGTERM, wait ``grace`` seconds,
     then SIGKILL and wait ``grace`` again. Whether the process has exited; one that outlives
     both waits is reported, never raised."""
@@ -362,22 +309,6 @@ def stop_group(process, grace=GRACE):
     return False
 
 
-def kill_group(pid):
-    """SIGKILL to the process group ``pid`` leads, or led while it is unreaped (its id is still the group's): what its
-    members started goes too, whether the leader is gone or not. Nothing when the group is gone or cannot be signalled."""
-    with contextlib.suppress(OSError):
-        os.killpg(pid, signal.SIGKILL)
-
-
-def kill_leftovers(process):
-    """SIGKILL to what is left of the group ``process`` led, its leader gone or not: a command it started (a build, a
-    daemon) keeps the group, often with the output pipe a reader waits on, for as long as it runs, while signal_group and
-    stop_group do nothing once the leader has exited. The group's id stays the leader's pid while a member lives, so it
-    names no other group. A device's process (its class has its own signal_group) is the device's to clean up."""
-    if getattr(type(process), "signal_group", None) is None:
-        kill_group(process.pid)
-
-
 def terminate_owned(identity, timeout=15):
     if not is_owned(identity):
         return
@@ -387,10 +318,12 @@ def terminate_owned(identity, timeout=15):
         raise RuntimeError("service no longer owns its process group")
     os.killpg(pid, signal.SIGTERM)
     deadline = time.monotonic() + timeout
-    while is_owned(identity) and time.monotonic() < deadline:
+    while owned_state(identity) is not False and time.monotonic() < deadline:
         time.sleep(0.1)
-    if is_owned(identity):
-        os.killpg(pid, signal.SIGKILL)
+    state = owned_state(identity)
+    if state is True or (state is None and _owns_pgroup(pid)):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(pid, signal.SIGKILL)
 
 
 def _owns_pgroup(pid: int) -> bool:
@@ -454,127 +387,6 @@ def descendant(pid, ancestor):
     return False
 
 
-def descendants(root):
-    """The identities of this user's processes under ``root`` now (a Harness's commands and helpers)."""
-    parents = {}
-    if not os.path.isdir("/proc"):
-        parents = procfs.all_ppids()
-    else:
-        for entry in os.scandir("/proc"):
-            if entry.name.isdigit():
-                row = procfs.stat(entry.name)
-                if row is not None:
-                    parents[int(entry.name)] = row.ppid
-    found, frontier = [], [root]
-    while frontier:
-        parent = frontier.pop()
-        for pid, ppid in parents.items():
-            if ppid == parent:
-                identity = process_identity(pid)
-                if identity is not None:
-                    found.append(identity)
-                    frontier.append(pid)
-    return found
-
-
-def stop_left(identities, grace):
-    """Stop the processes of ``identities`` still alive, each checked against its identity first (never a
-    recycled PID): TERM, ``grace`` seconds, then KILL."""
-    alive = [identity for identity in identities if is_owned(identity)]
-    for signum in (signal.SIGTERM, signal.SIGKILL):
-        for identity in alive:
-            if is_owned(identity):
-                try:
-                    os.kill(int(identity["pid"]), signum)
-                except OSError:
-                    pass
-        deadline = time.monotonic() + grace
-        while signum == signal.SIGTERM and time.monotonic() < deadline and any(map(is_owned, alive)):
-            time.sleep(0.1)
-
-
-def pidfd_of(pid, start_ticks):
-    """A pidfd for ``pid`` while it is still the process that started at ``start_ticks`` (procfs), never a recycled PID or
-    a zombie; None once it is gone."""
-    try:
-        fd = os.pidfd_open(pid)
-    except OSError:
-        return None
-    row = procfs.stat(pid)
-    if row is None or row.start_ticks != start_ticks or row.state == "Z":
-        os.close(fd)
-        return None
-    return fd
-
-
-def wait_exit(fds, seconds):
-    """Drop from ``fds`` (pidfd -> anything) each process that exits within ``seconds`` (its pidfd turns readable),
-    its pidfd closed."""
-    deadline = time.monotonic() + seconds
-    while fds and (left := deadline - time.monotonic()) > 0:
-        ready, _, _ = select.select(list(fds), [], [], left)
-        for fd in ready:
-            fds.pop(fd)
-            os.close(fd)
-
-
-def stop_pidfds(fds, send, *, grace=COMMAND_GRACE, kill_wait=KILL_WAIT):
-    """Stop the processes of ``fds`` (pidfd -> what ``send`` takes besides it): ``send(fd, item, SIGTERM)`` to each, up to
-    ``grace`` seconds for them to exit, then ``send(fd, item, SIGKILL)`` to the rest and ``kill_wait`` more (``wait_exit``).
-    Those that exited are dropped from ``fds`` with their pidfds closed; the caller closes the pidfds left."""
-    for signum, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, kill_wait)):
-        for fd, item in list(fds.items()):
-            send(fd, item, signum)
-        wait_exit(fds, wait)
-
-
-def deadline(seconds):
-    """When a turn limited to ``seconds`` from now ends (time.monotonic()); None when it has no limit (0 or less)."""
-    return time.monotonic() + seconds if seconds > 0 else None
-
-
-def expired(deadline, now=None):
-    """Whether ``deadline`` (None: no limit) has come."""
-    return deadline is not None and (time.monotonic() if now is None else now) >= deadline
-
-
-def seconds_left(deadline):
-    """The whole seconds a next process of a turn gets before ``deadline``, at least 1; 0 (no limit, as
-    stream_subprocess_lines takes it) when there is none."""
-    return 0 if deadline is None else max(1, int(deadline - time.monotonic()))
-
-
-class IdleWatch:
-    """The watch on a process that may go quiet and hang (a model request left open): every ``look`` seconds until
-    ``stop``, ``idle(now)`` (time.monotonic()) says whether it has been quiet too long, and ``on_idle()`` then acts; the
-    watch ends once that says it did (true). ``seconds`` (how long quiet is too long) 0 or less: no watch is started. A
-    subclass gives ``idle`` and ``on_idle``, and its thread's ``name``."""
-    name = "idle-watch"
-
-    def __init__(self, seconds, look):
-        self.seconds, self.look = seconds, look
-        self.done = threading.Event()
-
-    def start(self):
-        if self.seconds > 0:
-            threading.Thread(target=self.run, name=self.name, daemon=True).start()
-        return self
-
-    def idle(self, now) -> bool:
-        raise NotImplementedError
-
-    def on_idle(self) -> bool:
-        raise NotImplementedError
-
-    def run(self):
-        while not self.done.wait(self.look):
-            if self.idle(time.monotonic()) and not self.done.is_set() and self.on_idle():
-                return
-
-    def stop(self):
-        self.done.set()
-
-
 # Stopping the Bridge's event consumer processes.
 def stop_process(proc: subprocess.Popen[str] | None, label: str, log: Callable[[str], None]) -> None:
     if not proc or proc.poll() is not None:
@@ -602,6 +414,26 @@ class JobCancelled(Exception):
     """Raised when a user cancels a running bridge job."""
 
 
+def _signal_process_group(process, signum) -> None:
+    """Signal ``process``'s session/process group even after the group leader has exited (surviving grandchildren)."""
+    own = getattr(type(process), "signal_group", None)
+    if own is not None:
+        own(process, signum)
+        return
+    pid = getattr(process, "pid", None)
+    if isinstance(pid, int) and not isinstance(pid, bool) and pid > 0:
+        try:
+            os.killpg(pid, signum)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+    if process.poll() is None:
+        with contextlib.suppress(OSError):
+            process.send_signal(signum)
+
+
 def stream_subprocess_lines(
     argv: list[str],
     *,
@@ -625,7 +457,6 @@ def stream_subprocess_lines(
     timed_out = threading.Event()
     cancelled = threading.Event()
     finished = threading.Event()
-    drained = threading.Event()  # Its output ended: what a timeout comes too late for.
     if device_of(ctx):
         # On a device the input is always the link's (its end is said, never inherited), and the stderr pipe ends empty
         # when the process does.
@@ -647,7 +478,7 @@ def stream_subprocess_lines(
     error_sentinel = object()
     stdout_thread: threading.Thread | None = None
     stderr_thread, timer, cancel_thread = _watch_process(proc, stderr_parts, timeout, timed_out, cancel_event,
-                                                         cancelled, finished, drained)
+                                                         cancelled, finished)
     try:
         if process_observer is not None:
             process_observer(proc)
@@ -675,23 +506,20 @@ def stream_subprocess_lines(
 
         stdout_thread = threading.Thread(target=read_stdout, daemon=True)
         stdout_thread.start()
-        limit = (time.monotonic() + timeout) if timeout > 0 else None
+        deadline = (time.monotonic() + timeout) if timeout > 0 else None
         while True:
             if cancelled.is_set():
-                stop_group(proc)
-                kill_leftovers(proc)
+                _signal_process_group(proc, signal.SIGKILL)
                 break
             if timed_out.is_set():
-                signal_group(proc, signal.SIGKILL)
-                kill_leftovers(proc)
+                _signal_process_group(proc, signal.SIGKILL)
                 break
             wait_s = 0.2
-            if limit is not None:
-                remaining = limit - time.monotonic()
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
                 if remaining <= 0:
                     timed_out.set()
-                    signal_group(proc, signal.SIGKILL)
-                    kill_leftovers(proc)
+                    _signal_process_group(proc, signal.SIGKILL)
                     break
                 wait_s = min(wait_s, remaining)
             try:
@@ -699,7 +527,6 @@ def stream_subprocess_lines(
             except queue.Empty:
                 continue
             if item is eof_sentinel:
-                drained.set()
                 break
             if isinstance(item, tuple) and len(item) == 2 and item[0] is error_sentinel:
                 if cancelled.is_set():
@@ -735,26 +562,31 @@ def stream_subprocess_lines(
         )
 
 
-def _watch_process(proc, stderr_parts, timeout, timed_out, cancel_event, cancelled, finished, drained):
+def _watch_process(proc, stderr_parts, timeout, timed_out, cancel_event, cancelled, finished):
     """Start the stderr reader, the timeout killer (``timeout`` > 0) and the cancel watcher
-    (with ``cancel_event``); return (stderr_thread, timer, cancel_thread). Both end the command's whole group, its
-    leader gone or not (kill_leftovers): a CLI that exited while a command it started holds its output open
-    (agy's, dsh's) was neither stopped nor timed out until that command ended."""
+    (with ``cancel_event``); return (stderr_thread, timer, cancel_thread)."""
     def collect_stderr() -> None:
         assert proc.stderr is not None
-        for line in proc.stderr:
-            stderr_parts.append(line)
+        try:
+            for line in proc.stderr:
+                stderr_parts.append(line)
+        except (OSError, ValueError) as exc:
+            if isinstance(exc, UnicodeDecodeError) or not (finished.is_set() or timed_out.is_set() or cancelled.is_set()):
+                raise
+        finally:
+            if finished.is_set():
+                with contextlib.suppress(OSError):
+                    proc.stderr.close()
 
     stderr_thread = threading.Thread(target=collect_stderr, daemon=True)
     stderr_thread.start()
     timer: threading.Timer | None = None
     if timeout > 0:
         def kill_for_timeout() -> None:
-            if drained.is_set() and proc.poll() is not None:
-                return  # Ended in time.
+            if finished.is_set():
+                return
             timed_out.set()
-            signal_group(proc, signal.SIGKILL)
-            kill_leftovers(proc)
+            _signal_process_group(proc, signal.SIGKILL)
 
         timer = threading.Timer(timeout, kill_for_timeout)
         timer.daemon = True
@@ -766,8 +598,8 @@ def _watch_process(proc, stderr_parts, timeout, timed_out, cancel_event, cancell
                 if not cancel_event.is_set():
                     continue
                 cancelled.set()
-                stop_group(proc)
-                kill_leftovers(proc)
+                stop_group(proc, 5)
+                _signal_process_group(proc, signal.SIGKILL)
                 return
 
         cancel_thread = threading.Thread(target=terminate_for_cancel, daemon=True)
@@ -775,28 +607,25 @@ def _watch_process(proc, stderr_parts, timeout, timed_out, cancel_event, cancell
     return stderr_thread, timer, cancel_thread
 
 
-def _reap_process(proc, finished, timer, cancel_thread, stderr_thread, stdout_thread=None, *, fast_exit=False):
+def _reap_process(proc, finished, timer, cancel_thread, stderr_thread, stdout_thread=None, *, fast_exit: bool = False):
     """Stop the watchers, kill and reap the command group, and close our pipe ends."""
     finished.set()
     if timer is not None:
         timer.cancel()
-    # A raising handler or observer must not leave the command group running.
-    signal_group(proc, signal.SIGKILL)
-    kill_leftovers(proc)
+    # A raising handler or observer must not leave the command group running (including grandchildren).
+    _signal_process_group(proc, signal.SIGKILL)
     with contextlib.suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=0.5 if fast_exit else 3)
+        proc.wait(timeout=3)
     if cancel_thread is not None:
-        cancel_thread.join(timeout=0.2 if fast_exit else 1)
-    # Close our pipe ends; only close stdout/stderr once their reader threads are done, never under them.
-    join_wait = 0.05 if fast_exit else 1
-    if stdout_thread is not None:
-        stdout_thread.join(timeout=join_wait)
-    stderr_thread.join(timeout=join_wait)
-    for stream in (
-        proc.stdin,
-        None if (stdout_thread is not None and stdout_thread.is_alive()) else proc.stdout,
-        None if stderr_thread.is_alive() else proc.stderr,
-    ):
+        cancel_thread.join(timeout=0.3 if fast_exit else 1.0)
+    # Close our pipe ends; stdout/stderr only once their reader thread is done, never under it.
+    join_deadline = time.monotonic() + (0.25 if fast_exit else 1.0)
+    for reader in (stdout_thread, stderr_thread):
+        if reader is not None and reader.is_alive():
+            reader.join(timeout=max(0.0, join_deadline - time.monotonic()))
+    stdout_stream = None if (stdout_thread is not None and stdout_thread.is_alive()) else proc.stdout
+    stderr_stream = None if stderr_thread.is_alive() else proc.stderr
+    for stream in (proc.stdin, stdout_stream, stderr_stream):
         if stream is not None:
             with contextlib.suppress(OSError):
                 stream.close()

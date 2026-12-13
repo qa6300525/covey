@@ -1,6 +1,6 @@
 """等我 is one count (the owner, 2026-11-19: 汇总说 6 个“等我”、看板只有 3 个、管家说 4 个，在私聊里也找不到): the
-same records give the same things waiting for the owner to the 早晚汇总 and the 看板 (app/panels/digest.py collect, cards/board.py),
-手上的事 (app/panels/overview.py), the butler's snapshot (app/butler/butler.py) and the web page (app/web/web_sync.py), the ones
+same records give the same things waiting for the owner to the 早晚汇总 and the 看板 (app/digest.py collect, cards/board.py),
+手上的事 (app/overview.py), the butler's snapshot (app/butler.py) and the web page (app/web_sync.py), the ones
 core/board_read.py waits finds, and each opens the card it is acted on."""
 from __future__ import annotations
 
@@ -13,9 +13,8 @@ from unittest import mock
 
 from support.records import state_dir, write_job, write_topic
 
-from covey.app.panels import digest, overview, pins
-from covey.app.butler import butler
-from covey.app.web.web_collect import Collector
+from covey.app import butler, digest, overview, pins
+from covey.app.web_collect import Collector
 from covey.cards import board as board_card
 from covey.core import board_read
 from covey.core.butler import butler_topic_id
@@ -38,7 +37,7 @@ class OneCountTest(unittest.TestCase):
         self.question(0, "q-butler", now - 60, topic=butler_topic_id(CHAT))  # The butler asks at the top level.
         # Residue, counted nowhere:
         self.question(4, "q4-held", now - 120, display_pending=True,
-                      triage={"state": "held", "at": now - 120})  # Held for a project's lead (app/project/triage.py).
+                      triage={"state": "held", "at": now - 120})  # Held for a project's lead (app/triage.py).
         self.question(5, "q5-nocard", now - 120, question_message_id="")  # Its card never went out.
         self.question(6, "q6-answered", now - 120, status="answered")
         self.start(7, now - HOUR, launch=None)  # No launch card that can start it: nothing to act on.
@@ -82,7 +81,7 @@ class OneCountTest(unittest.TestCase):
         self.assertEqual(board_read.waits(self.state, CHAT, self.now, off={self.topics[2]: {}}).count(), 3)
 
     def test_a_question_with_a_copy_at_the_top_level_opens_the_copy(self):
-        """A project's question is in its topic's thread and copied to the private chat's top level (app/questions/question_display.py
+        """A project's question is in its topic's thread and copied to the private chat's top level (app/question_display.py
         mirror): 等我 opens the copy, where the owner looks (2026-11-19)."""
         self.question(1, "q1", self.now - 200, mirror_message_id="om_q1-top")
         found = board_read.waits(self.state, CHAT, self.now)

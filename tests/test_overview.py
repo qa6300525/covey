@@ -1,4 +1,4 @@
-"""手上的事 (app/panels/overview.py, cards/overview.py): the card pinned in the owner's private chat, off unless
+"""手上的事 (app/overview.py, cards/overview.py): the card pinned in the owner's private chat, off unless
 COVEY_PINNED_OVERVIEW=1; what it lists, when it is redrawn, pinned, replaced."""
 from __future__ import annotations
 
@@ -13,8 +13,8 @@ from unittest import mock
 
 from support.world import UnifiedCase
 from support.records import write_topic
-from covey.app.panels import overview
-from covey.app.panels.overview import ENV, RECORD
+from covey.app import overview
+from covey.app.overview import ENV, RECORD
 from covey.cards.overview import SHOWN, overview_card, retired_card, when
 from covey.core.jobs import upsert_job_record
 from covey.core.state import write_private_text
@@ -89,7 +89,7 @@ class CardTests(unittest.TestCase):
             "等你 1", f"等你 T396 你为啥没有pin？ › / 置顶汇总卡 / {hm(NOW - 180)} 问的",  # › : it opens its card.
             "在做 2", f"在做 T395 为啥这么多重复的 / 删除分支在补文档 / {hm(NOW - 39 * 60)} 开始 ｜ Claude Code ｜ "
                     "demo-app",
-            "在做 T391 logid / 排队 ｜ Codex ｜ DataLab",
+            "在做 T391 logid / 排队中 ｜ Codex ｜ DataLab",
             "刚结束 1", f"有结果 T394 群晖公钥 / {hm(NOW - 60)}",
             "更新于 14:40 · 只列这个私聊里的任务"])
         head = card["header"]
@@ -114,17 +114,17 @@ class CardTests(unittest.TestCase):
 
     def test_nothing_to_show_and_no_stamp(self):
         card = overview_card(view(), NOW)
-        self.assertEqual(texts(card), ["要你处理 / 暂无待处理 / 现在没有在做的任务，也没有在等你的事"])
-        self.assertEqual([tag["text"]["content"] for tag in card["header"]["text_tag_list"]], ["暂无待处理"])
+        self.assertEqual(texts(card), ["要你处理 / 都在掌握中 / 现在没有在做的任务，也没有在等你的事"])
+        self.assertEqual([tag["text"]["content"] for tag in card["header"]["text_tag_list"]], ["都在掌握中"])
 
     def test_a_first_use_says_what_to_do_first_and_not_that_all_is_in_hand(self):
-        """T604 #53: the card of a chat that never had a topic; ``first_use`` is app/panels/overview.py's."""
+        """T604 #53: the card of a chat that never had a topic; ``first_use`` is app/overview.py's."""
         for shown in (view(), {**view(), "board": {"counts": {"waiting": 0, "running": 0, "result": 0, "unseen": 0},
                                                    "pinned": 0, "waiting": [], "running": [], "result": [], "stale": []}}):
             card = overview_card({**shown, "first_use": True}, NOW)
             lines = texts(card)
             self.assertEqual(lines[0], "要你处理 / 还没有话题 / 在私聊里发一句要做的事，第一个话题从这里开始")
-            self.assertNotIn("暂无待处理", json.dumps(card, ensure_ascii=False))
+            self.assertNotIn("都在掌握中", json.dumps(card, ensure_ascii=False))
             self.assertEqual([tag["text"]["content"] for tag in card["header"]["text_tag_list"]], ["还没有话题"])
         # With something asking, the flag changes nothing.
         asking = {"label": "T1", "title": "问", "ask": "？", "since": NOW - 60, "url": "https://x/q"}
@@ -156,9 +156,9 @@ class CardTests(unittest.TestCase):
         """P0-10 (T647): its grey line said 现在没有在做的任务 above the rows of what ran."""
         running = {"label": "T396", "title": "写文档", "status": "running", "started": NOW - 60, "phase": "改"}
         band = texts(overview_card(view(running=[running]), NOW))[0]
-        self.assertTrue(band.startswith("要你处理 / 暂无待处理 / 现在没有在等你的事 / "), band)
-        self.assertEqual(texts(overview_card(view(), NOW))[0], "要你处理 / 暂无待处理 / 现在没有在做的任务，也没有在等你的事")
-        # A first use that lists something is none (app/panels/overview.py sets it only when nothing is listed).
+        self.assertTrue(band.startswith("要你处理 / 都在掌握中 / 现在没有在等你的事 / "), band)
+        self.assertEqual(texts(overview_card(view(), NOW))[0], "要你处理 / 都在掌握中 / 现在没有在做的任务，也没有在等你的事")
+        # A first use that lists something is none (app/overview.py sets it only when nothing is listed).
         self.assertNotIn("还没有话题", json.dumps(overview_card({**view(running=[running]), "first_use": True}, NOW),
                                               ensure_ascii=False))
 
@@ -167,7 +167,7 @@ class CardTests(unittest.TestCase):
                  "status": "cancel_requested", "started": NOW - 10, "phase": ""} for n in range(SHOWN + 3)]
         card = overview_card(view(running=rows), NOW)
         lines = texts(card)
-        self.assertEqual(lines[2], "在做 T0 a*b_<x>" + "长" * 22 + "… / 正在停… / " + hm(NOW - 10) + " 开始")
+        self.assertEqual(lines[2], "在做 T0 a*b_<x>" + "长" * 22 + "… / 正在停止 / " + hm(NOW - 10) + " 开始")
         self.assertNotIn("<x>", json.dumps(card, ensure_ascii=False))  # Escaped: no tag of the topic's takes effect.
         self.assertEqual(len(lines), 2 + SHOWN + 1)
         self.assertEqual(lines[-1], "还有 3 件没列出")
@@ -250,13 +250,12 @@ class OverviewCase(UnifiedCase):
 
 
 class OverviewTests(OverviewCase):
-    def test_off_at_0(self):
-        with mock.patch.dict(os.environ, {ENV: "0"}):
-            self.assertNotIn("overview", dict(self.app.worker_targets()))
+    def test_off_unless_the_switch_is_set(self):
+        self.assertNotIn("overview", dict(self.app.worker_targets()))
         with mock.patch.dict(os.environ, {ENV: "1"}):
             self.assertIn("overview", dict(self.app.worker_targets()))
         with mock.patch.dict(os.environ, {ENV: "yes"}):
-            self.assertIn("overview", dict(self.app.worker_targets()))
+            self.assertNotIn("overview", dict(self.app.worker_targets()))
 
     def test_the_card_says_group_when_the_notify_space_is_a_personal_group(self):
         import dataclasses
@@ -375,7 +374,7 @@ class OverviewTests(OverviewCase):
 
     def test_an_ended_row_says_why_it_stopped_or_what_the_result_was_as_the_board_does(self):
         """刚结束 rows carry the 看板's line (core/board_read.py ended_line), cut to a row's length, with no clock in it."""
-        from covey.app.panels.digest import collect
+        from covey.app.digest import collect
         self.topic("t2", 396, "测试")
         self.job("om_a", 1, timings={"backend_started": NOW})
         self.job("om_b", 2, topic="t2", timings={"backend_started": NOW})
@@ -391,7 +390,7 @@ class OverviewTests(OverviewCase):
         self.assertEqual(result, f"有结果 T396 测试 / 已经改好了，测试都过。 / {hm(NOW + 30)}")
         self.assertEqual(stopped.count(" / "), 2, stopped)  # head / reason / time: not the time alone.
         self.assertIn("停在：跑全量", stopped)
-        # The same words the 看板's rows have (app/panels/digest.py collect), from the same function.
+        # The same words the 看板's rows have (app/digest.py collect), from the same function.
         done = {row["topic"]: row for row in collect(self.state, "oc_dm", NOW + 60, NOW - 60, NOW + 60)["done"]}
         self.assertEqual(done["t1"]["line"], stopped.split(" / ")[1])
         self.assertEqual(done["t2"]["line"], "已经改好了，测试都过。")
@@ -411,7 +410,7 @@ class OverviewTests(OverviewCase):
                 and "badge" not in json.dumps(element) and "T395" in json.dumps(element)]
         self.assertEqual(rows[0]["behaviors"], [{"type": "open_url", "default_url": "https://applink.example/om_task1"}])
         self.assertIn(f"在做 T395 为啥这么多重复的 › / {hm(NOW)} 开始 ｜ Claude Code ｜ demo-app", texts(card))
-        self.assertIn("在做 T396 排着队的 / 排队 ｜ Claude Code ｜ demo-app", texts(card))  # No card yet: no ›.
+        self.assertIn("在做 T396 排着队的 / 排队中 ｜ Claude Code ｜ demo-app", texts(card))  # No card yet: no ›.
         self.job("om_a", 1, status="done")
         self.overview.tick(self.ctx, NOW + 30)
         card = self.card(self.app.messenger.put_card.call_args)
@@ -440,10 +439,10 @@ class OverviewTests(OverviewCase):
         self.job("om_a", 1, timings={"backend_started": NOW})
         plain_view = self.overview.view(self.ctx, "oc_dm", NOW)
         self.assertNotIn("web", plain_view)
-        with mock.patch.dict(os.environ, {web_sync.CONFIG_ENV: ""}):
-            self.assertNotIn("web", self.overview.view(self.ctx, "oc_dm", NOW))
         with mock.patch.dict(os.environ, {web_sync.CONFIG_ENV: str(config)}):
-            shown = self.overview.view(self.ctx, "oc_dm", NOW)
+            self.assertNotIn("web", self.overview.view(self.ctx, "oc_dm", NOW))  # The switch off.
+            with mock.patch.dict(os.environ, {web_sync.ENV: "1"}):
+                shown = self.overview.view(self.ctx, "oc_dm", NOW)
         self.assertEqual(shown["web"], "https://example.invalid/app/x")
         drawn = json.dumps(overview_card(shown, NOW, "14:40"), ensure_ascii=False)
         self.assertIn('"content": "打开 Covey"', drawn)
@@ -459,7 +458,7 @@ class OverviewTests(OverviewCase):
         self.assertEqual(texts(card)[1:3], ["刚结束 1", f"有结果 T395 为啥这么多重复的 / {hm(NOW + 30)}"])
         self.overview.tick(self.ctx, NOW + 30 + overview.RECENT)
         card = self.card(self.app.messenger.put_card.call_args)
-        self.assertEqual(texts(card)[0], "要你处理 / 暂无待处理 / 现在没有在做的任务，也没有在等你的事")
+        self.assertEqual(texts(card)[0], "要你处理 / 都在掌握中 / 现在没有在做的任务，也没有在等你的事")
 
     def test_an_empty_card_is_a_first_use_only_until_the_chat_has_had_a_topic(self):
         self.overview.tick(self.ctx, NOW)
@@ -471,7 +470,7 @@ class OverviewTests(OverviewCase):
         self.overview.tick(self.ctx, NOW + 60)
         self.overview.tick(self.ctx, NOW + 60 + overview.RECENT)
         card = self.card(self.app.messenger.put_card.call_args)
-        self.assertEqual(texts(card)[0], "要你处理 / 暂无待处理 / 现在没有在做的任务，也没有在等你的事")
+        self.assertEqual(texts(card)[0], "要你处理 / 都在掌握中 / 现在没有在做的任务，也没有在等你的事")
         self.assertIs(self.overview.never_had, False)  # For good: not asked again.
 
     def test_an_ended_task_whose_topic_runs_again_is_not_listed_as_ended(self):
@@ -481,7 +480,7 @@ class OverviewTests(OverviewCase):
         self.job("om_b", 2, phase="第二轮")  # The topic's next turn.
         self.overview.tick(self.ctx, NOW + 30)
         lines = texts(self.card(self.app.messenger.put_card.call_args))
-        self.assertEqual(lines[1:3], ["在做 1", "在做 T395 为啥这么多重复的 / 第二轮 / 排队 ｜ Claude Code ｜ "
+        self.assertEqual(lines[1:3], ["在做 1", "在做 T395 为啥这么多重复的 / 第二轮 / 排队中 ｜ Claude Code ｜ "
                                                 "demo-app"])
         self.assertNotIn("刚结束 1", lines)
 
@@ -609,107 +608,10 @@ class TopLevelQuestionsTest(OverviewCase):
         self.assertEqual([row["label"] for row in view["waiting"]], ["管家", "T395"])  # The latest first.
         self.assertEqual(view["waiting"][0]["title"], "")
         self.assertEqual([row["topic_id"] for row in board_read.pending_questions(self.state, "oc_dm")], ["t1"])
-        from covey.app.panels.digest import collect
+        self.assertEqual([row["topic_id"] for row in board_read.top_questions(self.state, "oc_dm")], [top])
+        from covey.app.digest import collect
         rows = collect(self.state, "oc_dm", NOW, NOW - 3600, NOW)["waiting"]
         self.assertEqual([row["label"] for row in rows], ["管家", "T395"])
-
-    def test_waiting_project_lead_counts_in_running_on_feishu_board_and_overview(self):
-        import os
-        from covey.app.panels import digest, pins
-        from covey.cards.overview import overview_card, sizes, split
-        from covey.core import butler, projects, topic_seen
-        from covey.core.state import write_json
-        from support.records import write_topic
-
-        prev = butler.configure_state(self.state)
-        self.addCleanup(butler.configure_state, prev)
-        pid = "a1b2c3d4e5f6"
-        lead = projects.lead_topic_id("oc_dm", pid)
-        member = "m1" * 16
-        cancelled_pid = "f6e5d4c3b2a1"
-        cancelled_lead = projects.lead_topic_id("oc_dm", cancelled_pid)
-        paused_pid = "112233445566"
-        paused_lead = projects.lead_topic_id("oc_dm", paused_pid)
-        with mock.patch.dict(os.environ, {butler.ENV: "1", projects.ENV: "1", topic_seen.PINNED_TOPICS_ENV: "1"}):
-            projects.create(self.state, {
-                **projects.new_record(chat_id="oc_dm", name="核心收口", project_id=pid),
-                "threads": [member],
-            })
-            projects.create(self.state, {
-                **projects.new_record(chat_id="oc_dm", name="已取消专项", project_id=cancelled_pid),
-                "state": projects.CANCELLED,
-            })
-            projects.create(self.state, {
-                **projects.new_record(chat_id="oc_dm", name="已暂停专项", project_id=paused_pid),
-                "state": projects.PAUSED,
-            })
-            write_topic(self.state, topic_id=lead, chat_id="oc_dm", harness_id="claude",
-                        project=projects.project_field(pid, projects.LEAD))
-            write_topic(self.state, topic_id=member, chat_id="oc_dm", harness_id="claude", topic_number=401,
-                        root_id="om_root_m", project=projects.project_field(pid, projects.MEMBER))
-            write_topic(self.state, topic_id=cancelled_lead, chat_id="oc_dm", harness_id="claude",
-                        project=projects.project_field(cancelled_pid, projects.LEAD))
-            write_topic(self.state, topic_id=paused_lead, chat_id="oc_dm", harness_id="claude",
-                        project=projects.project_field(paused_pid, projects.LEAD))
-            write_json(self.state / pins.RECORD, {
-                "schema_version": 1, "chat_id": "oc_dm", "since": NOW - 86400,
-                "keep_since": NOW - 86400, "stopped_since": NOW - 86400, "pins": [], "dismissed": {}, "results": {},
-            })
-            # Waiting active lead + ordinary waiting topic + waiting butler + cancelled/paused leads:
-            # only the active project's waiting lead increments 在做.
-            self.question("1" * 16, topic=lead, created_at=NOW - 30,
-                          questions=[{"id": "q", "header": "拍板", "question": "合入吗？"}])
-            self.question("2" * 16, topic="t1", created_at=NOW - 60)
-            self.question("3" * 16, topic=butler.butler_topic_id("oc_dm"), created_at=NOW - 45)
-            self.question("4" * 16, topic=cancelled_lead, created_at=NOW - 50)
-            self.question("5" * 16, topic=paused_lead, created_at=NOW - 40)
-
-            view = self.overview.view(self.ctx, "oc_dm", NOW)
-            self.assertEqual(view["board"]["counts"]["waiting"], 5)
-            self.assertEqual(view["board"]["counts"]["running"], 1)
-            # Non-board sizes() agrees: only the active lead row carries lead=True and increments running.
-            self.assertEqual(sizes(split(view))["waiting"], 5)
-            self.assertEqual(sizes(split(view))["running"], 1)
-            card_text = json.dumps(overview_card({k: v for k, v in view.items() if k != "board"}, NOW), ensure_ascii=False)
-            self.assertIn("5 等你", card_text)
-            self.assertIn("1 在做", card_text)
-
-            # With a running member topic in the same project, both the member and the waiting lead count as 在做.
-            self.job("om_mem", 2, topic=member, card_message_id="om_card_mem", timings={"backend_started": NOW - 60})
-            view_with_member = self.overview.view(self.ctx, "oc_dm", NOW)
-            self.assertEqual(view_with_member["board"]["counts"]["running"], 2)
-            self.assertEqual(sizes(split(view_with_member))["running"], 2)
-
-            # Feishu menu 看板 project block counts only active waiting lead in running, never paused ones.
-            collected = digest.collect(self.state, "oc_dm", NOW, NOW - 3600, NOW)
-            pview = self.app.digest.projects_view(self.ctx, "oc_dm", collected)
-            proj_row = next(item for item in pview["projects"] if item["id"] == pid)
-            paused_row = next(item for item in pview["projects"] if item["id"] == paused_pid)
-            self.assertEqual((proj_row["waiting"], proj_row["running"]), (1, 2))
-            self.assertEqual((paused_row["waiting"], paused_row["running"]), (1, 0))
-
-    def test_step_wraps_settle_and_pins_tick_in_file_cache_reading(self):
-        from covey.core import file_cache, topic_seen
-
-        file_cache.enable()
-        self.addCleanup(file_cache.reset)
-        seen = {}
-        real_settle = self.overview.settle
-        real_pins = self.overview.pins.tick
-
-        def spy_settle(*args, **kwargs):
-            seen["settle"] = file_cache.active() is not None
-            return real_settle(*args, **kwargs)
-
-        def spy_pins(*args, **kwargs):
-            seen["pins"] = file_cache.active() is not None
-            return real_pins(*args, **kwargs)
-
-        with mock.patch.dict(os.environ, {ENV: "1", topic_seen.PINNED_TOPICS_ENV: "1"}), \
-                mock.patch.object(self.overview, "settle", side_effect=spy_settle), \
-                mock.patch.object(self.overview.pins, "tick", side_effect=spy_pins):
-            self.overview.step(self.ctx, NOW)
-        self.assertEqual(seen, {"settle": True, "pins": True})
 
 
 class SpeakerTest(unittest.TestCase):
@@ -728,8 +630,8 @@ class SpeakerSentenceTest(unittest.TestCase):
         from covey.cards.answer_card import says
 
         self.assertEqual(says("你问", "answer", "12:31"), "答复你 12:31 的问题")
-        self.assertEqual(says("你问", "done", ""), "你问的事有结果了")
+        self.assertEqual(says("你问", "done", ""), "做完了你交代的事")
         self.assertEqual(says("你答", "waiting", "09:12"), "按你 09:12 的回答接着办，要你定")
         self.assertEqual(says("你问", "unknown", "09:12"), "答复你 09:12 的问题")
-        self.assertEqual(says("你问", "report", "09:40"), "同步进展 · 09:40")
+        self.assertEqual(says("你问", "report", "09:40"), "主动来汇报 · 09:40")
 

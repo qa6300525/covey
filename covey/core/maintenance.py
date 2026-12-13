@@ -1,9 +1,8 @@
 """Daily maintenance of a state directory: a verifiable backup, archival and bounded storage.
 
-The Bridge backs up and cleans up once a day, jobs running or not (``maintenance_loop``): only the steps under LOCK
-(history archives, checkpoint compressions) wait for a moment with no job registered, and the Bridge tries them again
-at each hourly look until one comes; with the service stopped, ``covey_maintenance.py --apply`` runs it all by hand.
-Without ``apply``,
+The Bridge backs up once a day, jobs running or not, and runs the rest once a day while no job
+is registered (``maintenance_loop``); with the service stopped, ``covey_maintenance.py
+--apply`` runs it all by hand. Without ``apply``,
 ``maintain`` only plans: it reads the state and changes nothing, so it is safe on a live one;
 ``--dry-run`` prints that plan item by item (``dry_run_report``). Each kind of stored data the plan bounds is
 one rule of RULES (core/maintenance_rules.py): what it selects and how old, what the cleanup does with it, how its
@@ -24,7 +23,6 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import sys
 import time
 from datetime import datetime
 from pathlib import Path
@@ -33,8 +31,8 @@ from covey.core.backup import (BACKUP_KEEP, back_up, create_backup, last_backup,
                                         restore_backup, verify_backup)
 from covey.core.loops import every
 from covey.core.maintenance_report import Report, mib, tree_bytes
-from covey.core.maintenance_rules import DRY_RUN, FREE, LOCKED, REMOVALS, RULES, Run
-from covey.core.migrate import describe, migrate, pending
+from covey.core.maintenance_rules import CLEANUP, DRY_RUN, REMOVALS, RULES, Run
+from covey.core.migrate import migrate, pending
 from covey.core.state import DAY, read_object, write_json
 from covey.core.web_profile import WEB_CACHE_BYTES, web_caches, web_profile
 
@@ -53,14 +51,10 @@ def plan_maintenance(state, *, days=30, history_bytes=1024 * 1024, now=None):
 
 
 def _cleanup(state, plan, idle, now, days=30):
-    """Carry out the plan's archive, compression and removal steps (CLEANUP): the locked ones (LOCKED) while no job is
-    registered, the rest (FREE, each item checked again) whatever runs. False when a job kept a locked step from
-    running: the locked steps left wait for the Bridge's next look with no job registered (``maintenance_loop``)."""
+    """Carry out the plan's archive, compression and removal steps (CLEANUP); False when a job started
+    meanwhile (the rest then waits for the next day)."""
     run = Run(state, now, days, idle=idle)
-    locked = all(rule.apply(run, plan) is not False for rule in LOCKED)
-    for rule in FREE:
-        rule.apply(run, plan)
-    return locked
+    return all(rule.apply(run, plan) is not False for rule in CLEANUP)
 
 
 def maintain(state, *, apply=False, days=30, history_bytes=1024 * 1024, backup_keep=BACKUP_KEEP,
@@ -68,11 +62,10 @@ def maintain(state, *, apply=False, days=30, history_bytes=1024 * 1024, backup_k
     """The maintenance plan for ``state`` (``plan_maintenance``); with ``apply``, carry it out.
 
     ``idle`` says whether no job is registered (the Bridge's registry; None offline): a step
-    that must not overlap a job checks it under LOCK, and once it is False the locked steps left
-    wait (``plan["deferred"]``); the other steps are carried out all the same. ``close_stale(plan)``
-    closes the stale records with a note on their cards and returns what it closed (not while locked
-    steps wait); offline they are only listed. ``backup``: False when today's was made already
-    (``back_up``, while jobs ran)."""
+    that must not overlap a job checks it under LOCK, and once it is False the rest of the
+    cleanup waits for the next day. ``close_stale(plan)`` closes the stale records with a note
+    on their cards and returns what it closed; offline they are only listed. ``backup``: False
+    when today's was made already (``back_up``, while jobs ran)."""
     state = state.resolve()
     now = time.time() if now is None else now
     plan = plan_maintenance(state, days=days, history_bytes=history_bytes, now=now)
@@ -116,7 +109,7 @@ def dry_run_report(state, *, now=None):
              + (when(backed + DAY) if backed and backed + DAY > now else "Bridge 下一次检查时（每小时）")
              + "；有任务运行也照做（只读）。",
              "上次清理 " + (when(last) if last else "无")
-             + "；Bridge 在距上次满一天时执行，有任务也做；只有历史归档和检查点压缩等没有任务时再做（每小时看一次）。"]
+             + "；Bridge 在距上次满一天且没有任务时执行，有任务开始时其余清理顺延。"]
     profile = web_profile(state)
     caches = web_caches(profile)
     if caches:
@@ -129,40 +122,37 @@ def dry_run_report(state, *, now=None):
         lines += rule.report(out, plan)
     todo = pending(state)
     lines.append("旧记录迁移（core/migrate.py，--apply 和 Bridge 启动时先做）："
-                 + ("，".join(f"{name} 还没做完，{describe(state, name, count)}" for name, count in todo.items()) or "已做完"))
+                 + ("，".join(f"{name} 还没做完，有 {count} 条待迁移记录"
+                             for name, count in todo.items()) or "已做完"))
     return "\n".join(lines) + "\n"
 
 
 def maintenance_loop(runtime, ctx, close_stale=None, prune_web=None):
-    """Once a day back up and clean up the state directory, jobs running or not: the backup only reads (repo review E6:
-    it waited for no job, and a day of long tasks went without one), and the cleanup's steps outside LOCK check each item
-    again (T1138: waiting for no job, the cleanup went undone from 11-25 to 12-01). The steps under LOCK (history
-    archives, checkpoint compressions) a busy day left are tried again at each hourly look with no job registered.
-    ``close_stale(plan)`` closes the records that waited longer than STALE_DAYS; ``prune_web()``, each hour, bounds the
-    代答 web login's caches (app/proxy/proxy_send.py, WEB_CACHES)."""
+    """Once a day back up the state directory, jobs running or not: the backup only reads (repo review E6: it
+    waited for no job, and a day of long tasks went without one). Once a day while no job is registered,
+    archive and clean it too. ``close_stale(plan)`` closes the records that waited longer than STALE_DAYS;
+    ``prune_web()``, each hour, bounds the 代答 web login's caches (app/proxy_send.py, WEB_CACHES)."""
     def maintain_once():
         try:
             status = read_object(ctx.state_dir / "maintenance-status.json")
             now = time.time()
             backup_due = now - last_backup(status) >= DAY
             busy = runtime.jobs.busy()
-            last = status.get("plan")
-            locked_left = isinstance(last, dict) and bool(last.get("deferred"))
-            if now - float(status.get("last_completed") or 0) >= DAY or (locked_left and not busy):
+            if not busy and now - float(status.get("last_completed") or 0) >= DAY:
                 plan = maintain(ctx.state_dir, apply=True, idle=lambda: not runtime.jobs.busy(),
                                 close_stale=close_stale, backup=backup_due)
-                runtime.log(("maintenance backup/cleanup completed" if backup_due
-                             else "maintenance cleanup completed (today's backup was made already)")
-                            + ("; jobs are running, the history archives and checkpoint compressions wait until none is"
-                               if plan["deferred"] else ""))
+                runtime.log(("idle maintenance backup/archive completed" if backup_due
+                             else "idle maintenance archive completed (today's backup was made already)")
+                            + (" (cleanup deferred: a job started)" if plan["deferred"] else ""))
                 runtime.log("maintenance removed " + " ".join(
                     f"{name.removeprefix('remove_')}={len(plan[name])}" for name in REMOVALS)
                     + f" traces_gzipped={len(plan['compress_traces'])}"
-                    + f" records_slimmed={len(plan['slim_records'])} archived={plan.get('archived', 0)}"
+                    + f" records_slimmed={len(plan['slim_records'])}"
                     + f" closed={len(plan['closed'])}")
             elif backup_due:
                 backup = back_up(ctx.state_dir)
-                runtime.log(f"maintenance backup completed: {backup.name}")
+                runtime.log(f"maintenance backup completed: {backup.name}"
+                            + ("; jobs are running, the cleanup waits until none is" if busy else ""))
         except Exception as exc:  # noqa: BLE001 - isolate background/event failures
             runtime.log(f"maintenance deferred after error: {exc}")
 
@@ -179,8 +169,6 @@ def main():
     p.add_argument("--state-dir", type=Path)
     p.add_argument("--apply", action="store_true")
     p.add_argument("--dry-run", action="store_true", help="逐项列出一次维护会做什么，只读")
-    p.add_argument("--unarchive", action="store_true",
-                   help="把 jobs/archive/ 里按月归档的任务记录全部挪回 jobs/（换回不认归档的版本前先跑）")
     p.add_argument("--verify", type=Path)
     p.add_argument("--restore", type=Path)
     p.add_argument("--destination", type=Path)
@@ -196,19 +184,6 @@ def main():
         return
     if not a.state_dir:
         p.error("--state-dir required")
-    if a.unarchive:
-        from covey.core import job_archive
-        from covey.core.lock_root import adopt_for_command
-        adopt_for_command()  # Lock where the services do (COVEY_LOCK_ROOT): each record moves under its writers' lock.
-        say = lambda line: print(line, file=sys.stderr)
-        moved = job_archive.unarchive_all(a.state_dir, say=say)
-        print(json.dumps({"unarchived": moved, "left": job_archive.archived_count(a.state_dir)}, ensure_ascii=False))
-        return
-    from covey.core.lock_root import adopt_for_command
-    try:  # From a terminal: plan and lock as the services do (COVEY_LOCK_ROOT: the lock rule has nothing to do then).
-        adopt_for_command()
-    except ValueError as exc:
-        p.error(str(exc))
     if a.dry_run:
         if a.apply:
             p.error("--dry-run 与 --apply 不能同时使用")

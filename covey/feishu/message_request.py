@@ -12,8 +12,6 @@ from __future__ import annotations
 import json
 import re
 
-from covey.core.message_ref import feishu_reply_id, is_feishu_message_id
-from covey.core.text import local_links, unlinked_file_names
 from covey.feishu import sdk
 from covey.feishu.transport import lark_argv
 
@@ -30,10 +28,11 @@ _IMAGE = re.compile(r"!\[[^\]]*\]\(([^)\t\n\f\r ]+)\)")
 _REMOTE_IMAGE = re.compile(r"!\[[^\]]*\]\((https?://[^)\t\n\f\r ]+)\)")
 _SURROGATE = re.compile("[\ud800-\udfff]")
 _CHAT_ID = re.compile(r"oc_[A-Za-z0-9_-]+")
+_MESSAGE_ID = re.compile(r"om_[A-Za-z0-9_-]+")
 _VALUE_FLAGS = {"--as", "--chat-id", "--message-id", "--msg-type", "--content", "--text", "--markdown",
                 "--idempotency-key", "--format"}
 # (chat_id, message_id) -> whether a reply to that message stays at the chat's top level, quoting it, instead of
-# opening or joining its thread: the butler's (app/butler/butler.py). None, as without COVEY_BUTLER:
+# opening or joining its thread: the butler's (app/butler.py). None, as without COVEY_BUTLER:
 # every reply is in its thread.
 _top_level = None
 
@@ -55,14 +54,13 @@ def message_argv(profile, *, chat_id="", user_id="", reply_to="", in_thread=True
     ``value`` its content (``--markdown`` or ``--text`` and the text; ``--content`` and a card's JSON, an
     interactive message), sent to ``chat_id`` or in reply to ``reply_to``, in its thread (a quote at the chat's
     top level instead when ``in_thread`` is False or configure_top_level's predicate says so: the butler's
-    replies). ``user_id``: to that user, the owner's first private message (app/panels/bot_menu.py), with its flags in
+    replies). ``user_id``: to that user, the owner's first private message (app/bot_menu.py), with its flags in
     the order it always had.
     The argv is the write's receipt fingerprint, shared with task runners of older releases: never reorder."""
     content = ["--msg-type", "interactive", flag, value] if flag == "--content" else [flag, value]
     tail = ["--idempotency-key", key, "--format", "json"]
     if user_id:
         return lark_argv(profile, "im", "+messages-send", "--user-id", user_id, *content, "--as", "bot", *tail)
-    reply_to = feishu_reply_id(reply_to)
     thread = ["--reply-in-thread"] if in_thread and reply_in_thread(chat_id, reply_to) else []
     target = ["--message-id", reply_to, *thread] if reply_to else ["--chat-id", chat_id]
     return lark_argv(profile, "im", "+messages-reply" if reply_to else "+messages-send", "--as", "bot", *target,
@@ -81,11 +79,8 @@ def go_json(value: str) -> str:
 
 def optimize_markdown(text: str, *, step_headings: bool = True) -> str:
     """lark-cli's optimizeMarkdownStyle: headings stepped down, spacing around headings and
-    tables, code blocks untouched, image references other than ``img_`` keys removed; and a link to a file of this
-    machine as its words (core/text.py local_links: Feishu cannot open it), a file name it would link to http://<name> as
-    words too (unlinked_file_names).
+    tables, code blocks untouched, image references other than ``img_`` keys removed.
     ``step_headings=False``: headings as they are (an answer card, whose # and ## show bold)."""
-    text = unlinked_file_names(local_links(text))
     blocks: list[str] = []
 
     def hold(match):
@@ -159,7 +154,7 @@ def from_argv(argv):
         path, params = "/open-apis/im/v1/messages", {"receive_id_type": "chat_id"}
         body["receive_id"] = flags["--chat-id"]
     elif shortcut == "+messages-reply" and "--chat-id" not in flags:
-        if not is_feishu_message_id(flags.get("--message-id", "")):
+        if not _MESSAGE_ID.fullmatch(flags.get("--message-id", "")):
             return None
         path, params = f"/open-apis/im/v1/messages/{flags['--message-id']}/reply", None
         if flags.get("--reply-in-thread"):
@@ -172,15 +167,13 @@ def from_argv(argv):
 
 def runner(argv, log):
     """The in-process request for this lark-cli message ``argv``; None to spawn lark-cli."""
-    request = from_argv(argv)
-    if not request or not sdk.enabled(request[0]):
-        return None
-    return sdk.runner_or_none(*request, log=log, label="Message", cli_errors=True)
+    request = from_argv(argv) if sdk.enabled() else None
+    return request and sdk.runner_or_none(*request, log=log, label="Message", cli_errors=True)
 
 
 def read_runner(profile, message_id, params):
     """The in-process ``GET /open-apis/im/v1/messages/<id>``; None to spawn lark-cli."""
-    if not is_feishu_message_id(message_id) or not sdk.enabled(profile):
+    if not sdk.enabled() or not _MESSAGE_ID.fullmatch(message_id):
         return None
     return sdk.runner_or_none(profile, "GET", f"/open-apis/im/v1/messages/{message_id}", None, params,
                               label="Message", cli_errors=True)

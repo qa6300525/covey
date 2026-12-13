@@ -14,7 +14,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from covey.backends.agy import bridge as agy_bridge, home as agy_home
+from covey.backends.agy import bridge as agy_bridge
 from covey.backends.agy import home as agy_home_mod
 from covey.backends.agy import remote_guard_hook
 from covey.core import exec_targets, remote_mcp_bridge
@@ -288,8 +288,7 @@ class RemoteStartRefusalAndHomesTest(unittest.TestCase):
 
         # Ordinary agy_servers must keep TOOL_SECONDS (150) even if caller passes timeoutSeconds=32.
         ordinary = agy_home_mod.agy_servers({"mcpServers": {"ordinary": {"command": "echo", "timeoutSeconds": 32}}})
-        ordinary_map = ordinary[0] if isinstance(ordinary, tuple) else ordinary
-        self.assertEqual(ordinary_map["ordinary"]["timeoutSeconds"], agy_home_mod.TOOL_SECONDS)
+        self.assertEqual(ordinary["ordinary"]["timeoutSeconds"], agy_home_mod.TOOL_SECONDS)
 
         with mock.patch.dict(os.environ, {"COVEY_EXEC_TARGETS": str(cfg_file)}, clear=False), \
              mock.patch.object(Path, "home", return_value=self.real_home):
@@ -330,7 +329,7 @@ class RemoteStartRefusalAndHomesTest(unittest.TestCase):
                 self.assertEqual(guard_cfg["node"], "rubrics")
                 self.assertFalse(guard_cfg["read_only"])
                 self.assertIn(cp_path, guard_cfg["allow_write_files"])
-                self.assertIn(str(self.state_dir / "topics" / "t289" / agy_home.CONTEXT_FILE),
+                self.assertIn(str(self.state_dir / "topics" / "t289" / agy_bridge.CONTEXT_FILE),
                               guard_cfg["allow_read_files"])
 
                 rules_text = (priv / ".gemini" / "GEMINI.md").read_text(encoding="utf-8")

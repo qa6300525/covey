@@ -10,8 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from covey.app.butler import butler_topics
-from covey.app.project import project_loop
+from covey.app import butler_topics, project_loop
 from covey.app.runtime import Runtime
 from covey.app.scheduled_topics import ScheduledTopics
 from covey.core import projects

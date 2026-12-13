@@ -1,7 +1,7 @@
-"""点一下弹出，再点一下收回 (app/panels/bot_menu.py, app/menu_panel.py toggle): a menu item clicked again
+"""点一下弹出，再点一下收回 (app/bot_menu.py, app/menu_panel.py toggle, app/settings_hub.py): a menu item clicked again
 while its card is the newest top-level message in the private chat folds that card in place, the next click unfolds
 it; anything newer (the owner's message, another item's card, a restart) or a card without a record gets a new card as
-before. Every write takes the record's next sequence."""
+before. The 设置 card's tab shown folds and unfolds it too; every write takes the record's next sequence."""
 from __future__ import annotations
 
 import json
@@ -10,15 +10,33 @@ import time
 from unittest import mock
 
 from support.proxy import ProxyCase
-from support import requires_hook
-from covey.app.panels import bot_menu
+from support import requires_extension
+from covey.app import bot_menu
 from covey.app.menu_panel import FOLDED
-from covey.app.panels.weekly_usage import FOLDER as USAGE_FOLDER
+from covey.app.settings_hub import MENU_KEY
+from covey.app.weekly_usage import FOLDER as USAGE_FOLDER
+from covey.cards.settings_hub import TAB
 from covey.core.groups import group_path
 from covey.core.state import read_json, write_json
 
 # Each item: its title on the card unfolded, the menu word its folded line names.
-ITEMS = {'weekly_usage': ('本周用量', '用量'), 'proxy_settings': ('代答', '代答')}
+ITEMS = {'weekly_usage': ('本周用量', '用量'), 'proxy_settings': ('代答', '代答'), 'manage_groups': ('群聊', '群聊'),
+         MENU_KEY: ('配置', '设置')}  # 设置 opens on its first tab, 配置 (T619; 新话题 since T546).
+
+
+def tab_values(card):
+    found = []
+
+    def walk(value):
+        if isinstance(value, dict):
+            found.extend(b['value'] for b in value.get('behaviors') or () if b['value'].get('kind') == TAB)
+            for child in value.values():
+                walk(child)
+        elif isinstance(value, list):
+            for child in value:
+                walk(child)
+    walk(card)
+    return found
 
 
 class MenuFoldTests(ProxyCase):
@@ -64,7 +82,7 @@ class MenuFoldTests(ProxyCase):
 
     # The rule: when the card is the newest -------------------------------------------------------
 
-    @requires_hook("proxy_sender")
+    @requires_extension()
     def test_each_items_newest_card_folds_and_unfolds_in_place_with_increasing_sequences(self):
         for n, (key, (title, word)) in enumerate(ITEMS.items()):
             with self.subTest(key=key):
@@ -77,8 +95,9 @@ class MenuFoldTests(ProxyCase):
                 card_id, folded, sequence = self.puts[-1]
                 self.assertEqual((card_id, sequence, folded['header']['title']['content']), (cid, 1, title))
                 lines = folded['body']['elements']
-                self.assertEqual(lines[-1]['content'], f"<font color='grey'>已收起 · 再点菜单「{word}」展开</font>")
-                self.assertEqual(len(lines), 1)
+                self.assertEqual(lines[-1]['content'], f"<font color='grey'>已收起 · 再点"
+                                 f"{'「配置」或' if key == MENU_KEY else ''}菜单「{word}」展开</font>")
+                self.assertEqual(len(lines), 2 if key == MENU_KEY else 1)  # 设置: the tab row above the line.
                 self.assertEqual(self.click(key, f'{key}-3'), (key, 'unfold'))
                 card_id, whole, sequence = self.puts[-1]
                 self.assertEqual((card_id, sequence, whole['header']['title']['content']), (cid, 2, title))
@@ -128,15 +147,14 @@ class MenuFoldTests(ProxyCase):
         self.assertEqual(self.click('weekly_usage', 'ev4'), ('weekly_usage', 'fold'))  # The new one is the newest.
         self.assertEqual(self.puts[-1][0], 'cid2')
 
-    @requires_hook("proxy_sender")
     def test_another_items_card_after_it_means_a_new_card(self):
         self.click('weekly_usage', 'ev1')
-        self.click('proxy_settings', 'ev2')
+        self.click('manage_groups', 'ev2')
         self.assertEqual(self.click('weekly_usage', 'ev3'), ('weekly_usage', 'new'))
         self.app.messenger.recall.assert_called_once_with(self.ctx.profile, 'om_1')
-        self.assertEqual(self.click('proxy_settings', 'ev4'), ('proxy_settings', 'new'))  # 用量's is newer now.
+        self.assertEqual(self.click('manage_groups', 'ev4'), ('manage_groups', 'new'))  # 用量's is newer now.
         # Folding one does not move it: the other stays older.
-        self.assertEqual(self.click('proxy_settings', 'ev5'), ('proxy_settings', 'fold'))
+        self.assertEqual(self.click('manage_groups', 'ev5'), ('manage_groups', 'fold'))
         self.assertEqual(self.click('weekly_usage', 'ev6'), ('weekly_usage', 'new'))
 
     def test_a_card_sent_before_this_process_started_means_a_new_card(self):
@@ -171,14 +189,14 @@ class MenuFoldTests(ProxyCase):
         self.assertEqual(self.click('weekly_usage', 'ev3'), ('weekly_usage', 'fold'))
 
     def test_a_panels_own_redraw_leaves_it_unfolded(self):
-        self.click('weekly_usage', 'ev1')
-        self.click('weekly_usage', 'ev2')
-        path = next((self.ctx.state_dir / USAGE_FOLDER).glob('*.json'))
+        self.click('manage_groups', 'ev1')
+        self.click('manage_groups', 'ev2')
+        path = next((self.ctx.state_dir / 'group-managers').glob('*.json'))
         self.assertTrue(read_json(path)[FOLDED])
         record = read_json(path)
-        self.app.weekly_usage.menu.publish(self.ctx, path, record, {**record['view'], 'revision': 9}, {'body': {}})
+        self.app.group_manager.menu.publish(self.ctx, path, record, {**record['view'], 'revision': 9}, {'body': {}})
         self.assertNotIn(FOLDED, read_json(path))
-        self.assertEqual(self.click('weekly_usage', 'ev3'), ('weekly_usage', 'fold'))
+        self.assertEqual(self.click('manage_groups', 'ev3'), ('manage_groups', 'fold'))
 
     # The record 用量 has now ---------------------------------------------------------
 
@@ -202,3 +220,50 @@ class MenuFoldTests(ProxyCase):
         self.click('weekly_usage', 'ev1')
         self.assertIn('本周用量', self.app.messenger.send_message.call_args.args[2])
         self.app.messenger.recall.assert_not_called()
+
+    # The 设置 card's tabs ----------------------------------------------------------------------------
+
+    @requires_extension()
+    def test_the_tab_shown_folds_and_unfolds_another_tab_turns_unfolded(self):
+        self.click(MENU_KEY, 'ev1')
+        tabs = tab_values(self.card())
+        main = next(v for v in tabs if v['tab'] == 'config')  # The tab shown (T619: the first, 配置).
+        path = self.app.settings_hub.path(self.ctx, main['token'])
+        self.assertEqual(self.press(main, 'ev-t1', 'om_1'), 'settings_fold')
+        card_id, folded, sequence = self.puts[-1]
+        self.assertEqual((card_id, sequence, folded['header']['title']['content']), ('cid1', 1, '配置'))
+        self.assertEqual([v['tab'] for v in tab_values(folded)],
+                         ['config', 'workspace', 'redaction', 'groups', 'about', 'doctor'])  # 能做什么, 诊断: always.
+        self.assertEqual(len(folded['body']['elements']), 2)  # The tab row and the line, none of the panel.
+        record = read_json(path)
+        self.assertEqual((record[FOLDED], record['tab'], record['turned']), (True, 'config', ['ev-t1']))
+        self.assertEqual(self.press(main, 'ev-t1', 'om_1'), 'settings_unfold')  # Delivered again: nothing more.
+        self.assertEqual(len(self.puts), 2)
+        self.assertEqual(self.press(main, 'ev-t2', 'om_1'), 'settings_unfold')
+        self.assertEqual((self.puts[-1][0], self.puts[-1][2]), ('cid1', 2))
+        self.assertNotIn('已收起', self.text())
+        self.assertNotIn(FOLDED, read_json(path))
+        self.assertEqual(self.press(main, 'ev-t3', 'om_1'), 'settings_fold')
+        # Another tab, from the folded card: that tab, unfolded.
+        groups = next(v for v in tab_values(self.card()) if v['tab'] == 'groups')
+        self.assertEqual(self.press(groups, 'ev-t4', 'om_1'), 'settings_tab')
+        self.assertEqual((self.puts[-1][0], self.puts[-1][2], self.card()['header']['title']['content']),
+                         ('cid1', 4, '群聊'))
+        self.assertNotIn('已收起', self.text())
+        record = read_json(path)
+        self.assertEqual((FOLDED in record, record['tab'], record['sequence']), (False, 'groups', 4))
+        # The menu's 设置 folds it on the tab it shows; the tab unfolds it.
+        self.assertEqual(self.click(MENU_KEY, 'ev2'), (MENU_KEY, 'fold'))
+        self.assertEqual((self.card()['header']['title']['content'], self.puts[-1][2]), ('群聊', 5))
+        self.assertIn('再点「群聊」或菜单「设置」展开', self.text())
+        self.assertEqual(self.press(groups, 'ev-t5', 'om_1'), 'settings_unfold')
+        self.assertEqual(self.puts[-1][2], 6)
+        self.assertEqual(self.count, 1)
+        self.app.messenger.recall.assert_not_called()
+
+    def test_only_the_owner_folds_by_the_tab(self):
+        self.click(MENU_KEY, 'ev1')
+        main = next(v for v in tab_values(self.card()) if v['tab'] == 'config')
+        self.assertEqual(self.press(main, 'ev-t1', 'om_1', operator='ou_member0012345678'), 'not_owner')
+        self.assertNotIn(FOLDED, read_json(self.app.settings_hub.path(self.ctx, main['token'])))
+        self.assertNotIn('已收起', self.text())

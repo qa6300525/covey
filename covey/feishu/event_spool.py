@@ -12,8 +12,8 @@ never on the SDK's: that one answers a click within 3 s and runs the pings, and 
 minutes. So what a stop or a kill finds unhandled is on disk already, unless the disk held the write up as well: a stop
 waits for the writes still queued at most FLUSH_SECONDS (none queued, not at all), and says how many it left.
 
-Handling one again is safe: a message is claimed once (``claim_once`` in app/clicks/card_routing.py), a menu click too
-(app/panels/bot_menu.py), and a card click again is what a second click of the owner is, which its handler checks against
+Handling one again is safe: a message is claimed once (``claim_once`` in app/card_routing.py), a menu click too
+(app/bot_menu.py), and a card click again is what a second click of the owner is, which its handler checks against
 the card's state. Read receipts are not kept. One taken in longer ago than its kind's REPLAY_SECONDS is dropped by
 the next start, not handled; daily maintenance removes what no start took (core/maintenance_rules.py Temporary)."""
 from __future__ import annotations
@@ -41,39 +41,23 @@ REPLAY_SECONDS = {MESSAGE_EVENT_KEY: 24 * 3600, CARD_ACTION_EVENT_KEY: 10 * 60, 
 LEFT_OUT = ('token',)  # A click's callback token: never written (no handler reads it).
 FLUSH_SECONDS = 2.0  # What a stop waits at most for the writes still queued; within the Manager's 15 s to SIGKILL.
 LOAD_SECONDS = 5.0  # What a consumer waits at most for what the last run left before it takes a new event.
-MAX_ATTEMPTS = 3  # Maximum handler failures before dropping a poison-pill event from the spool.
-RETRY_BACKOFF = (2.0, 10.0)  # Delays (seconds) before retrying a failed event in-process.
-MAX_DEFERRED = 1024  # Cap on queue-full events deferred in memory per event key.
 
 _local = threading.local()
 
 
 @contextlib.contextmanager
-def settling(settle, on_error=None):
+def settling(settle):
     """Run the block with ``settle`` as the event this thread is handling: called when the block ends, unless ``hold``
-    took it over inside it (the event's work went on to another thread, which settles it once that is done). When
-    ``on_error`` is provided and the block raises an Exception before ``hold`` took over, ``on_error`` runs instead of
-    ``settle``; non-Exception exits (such as KeyboardInterrupt) leave the spooled file untouched for the next start."""
+    took it over inside it (the event's work went on to another thread, which settles it once that is done)."""
     previous = getattr(_local, 'settle', None)
     _local.settle = settle
-    succeeded = failed = False
     try:
         yield
-        succeeded = True
-    except Exception:
-        failed = True
-        raise
     finally:
         left = getattr(_local, 'settle', None)
         _local.settle = previous
         if left is not None:
-            if succeeded:
-                left()
-            elif failed:
-                if on_error is not None:
-                    on_error()
-                else:
-                    left()
+            left()
 
 
 def hold():
@@ -99,9 +83,6 @@ class Spool:
         self.queued = 0  # Writes and removals not done yet.
         self.kept: set[str] = set()  # Names of this process's events not handled yet.
         self.leftovers = {key: collections.deque() for key in KINDS}
-        self.retries: dict[str, list[tuple[float, dict, str]]] = {key: [] for key in KINDS}
-        self.attempts: dict[str, int] = {}
-        self.received_at: dict[str, float] = {}
         self.loaded = threading.Event()
         self.serial = itertools.count()
         self.thread: threading.Thread | None = None
@@ -135,54 +116,12 @@ class Spool:
                 f'{hashlib.sha256(ident.encode()).hexdigest()[:16]}.json')
         record = {'v': 1, 'key': key, 'received_at': now,
                   'event': {field: value for field, value in event.items() if field not in LEFT_OUT}}
-        with self.lock:
-            self.received_at[name] = now
         self._queue(('keep', name, record), self.kept.add)
         return name
-
-    def defer(self, key: str, event: dict, name: str) -> bool:
-        """Keep a queue-full event in the spool's overflow deque up to MAX_DEFERRED so the consumer drains it without
-        dropping or deleting it; returns False once the cap is reached."""
-        if key not in self.leftovers:
-            return False
-        with self.lock:
-            if len(self.leftovers[key]) >= MAX_DEFERRED:
-                return False
-            self.leftovers[key].append((event, name))
-        return True
-
-    def fail(self, key: str, name: str, event: dict) -> bool:
-        """Record a handler error on ``name``: keep on disk with bounded backoff retries, or drop after MAX_ATTEMPTS."""
-        if not name or key not in KINDS:
-            return False
-        with self.lock:
-            count = self.attempts.get(name, 0) + 1
-            received = self.received_at.get(name, time.time())
-            if count >= MAX_ATTEMPTS:
-                self.attempts.pop(name, None)
-                self.received_at.pop(name, None)
-                drop = True
-            else:
-                self.attempts[name] = count
-                delay = RETRY_BACKOFF[min(count - 1, len(RETRY_BACKOFF) - 1)]
-                self.retries[key].append((time.monotonic() + delay, event, name))
-                drop = False
-        if drop:
-            self.done(name)
-            self.log(f'event spool: dropped {key} after {count} handler errors')
-            return False
-        record = {'v': 1, 'key': key, 'received_at': received, 'attempts': count,
-                  'event': {field: value for field, value in event.items() if field not in LEFT_OUT}}
-        self._queue(('retry', name, record), self.kept.add)
-        self.log(f'event spool: kept {key} after handler error (attempt {count}/{MAX_ATTEMPTS})')
-        return True
 
     def done(self, name: str) -> None:
         """The event kept under ``name`` was handled: its file goes (and is never written when it was not yet)."""
         if name:
-            with self.lock:
-                self.attempts.pop(name, None)
-                self.received_at.pop(name, None)
             self._queue(('done', name, None), self.kept.discard)
 
     def _queue(self, op, note) -> None:
@@ -197,20 +136,11 @@ class Spool:
         return self.loaded.wait(seconds)
 
     def left(self, key: str):
-        """The oldest event of ``key`` the last run left (or deferred / due for retry) and this one has not handed out
-        yet, as (event, name); None."""
-        if key not in self.leftovers:
+        """The oldest event of ``key`` the last run left and this one has not handed out yet, as (event, name); None."""
+        try:
+            return self.leftovers[key].popleft() if key in self.leftovers else None
+        except IndexError:
             return None
-        now = time.monotonic()
-        with self.lock:
-            if self.leftovers[key]:
-                return self.leftovers[key].popleft()
-            pending = self.retries[key]
-            for index, (ready_at, event, name) in enumerate(pending):
-                if ready_at <= now:
-                    pending.pop(index)
-                    return event, name
-        return None
 
     # -- the writer thread --
 
@@ -235,7 +165,7 @@ class Spool:
             try:
                 for kind, name, record in ops:
                     try:
-                        if kind in ('keep', 'retry') and name not in done_now:  # Handled before it was written: never written.
+                        if kind == 'keep' and name not in done_now:  # Handled before it was written: never written.
                             self._write(name, record)
                         elif kind == 'done' and name not in kept_now:
                             self._remove(name)
@@ -290,28 +220,20 @@ class Spool:
             try:
                 record = json.loads(path.read_text())
                 key, event, received = record['key'], record['event'], float(record['received_at'])
-                attempts = int(record.get('attempts') or 0)
                 if key not in KINDS or not isinstance(event, dict):
                     raise ValueError(key)
             except (OSError, ValueError, KeyError, TypeError):
                 dropped['unreadable'] += 1
                 self._remove(name)
                 continue
-            if attempts >= MAX_ATTEMPTS:
-                dropped[f'{key} failed too many times'] += 1
-                self._remove(name)
-            elif now - received > REPLAY_SECONDS[key]:
+            if now - received > REPLAY_SECONDS[key]:
                 dropped[f'{key} taken in too long ago'] += 1
                 self._remove(name)
             elif not self.remember(event.get('event_id')):
                 dropped[f'{key} taken in again since'] += 1
                 self._remove(name)
             else:
-                with self.lock:
-                    self.received_at[name] = received
-                    if attempts:
-                        self.attempts[name] = attempts
-                    self.leftovers[key].append((event, name))
+                self.leftovers[key].append((event, name))
                 taken[key] += 1
         if taken:
             self.log('event spool: what the last run took in and did not handle goes first: '
@@ -326,9 +248,6 @@ class Spool:
         queued, not at all), then say how many events the next start will hand over, or how many writes the disk
         held up."""
         deadline = time.monotonic() + seconds
-        with self.lock:
-            pending_names = {name for items in self.leftovers.values() for _, name in items}
-            pending_names.update(name for items in self.retries.values() for _, _, name in items)
         with self.changed:
             if self.thread is None or not self.thread.is_alive():
                 waiting = self.queued
@@ -336,7 +255,7 @@ class Spool:
                 while self.queued and deadline > time.monotonic():
                     self.changed.wait(deadline - time.monotonic())
                 waiting = self.queued
-            kept = len(self.kept | pending_names)  # Left by the last run or deferred, not yet handled.
+            kept = len(self.kept) + sum(map(len, self.leftovers.values()))  # Left by the last run, not handed out.
         if waiting:
             self.log(f'event spool: {waiting} writes still queued at stop (the disk held them up); '
                      f'what they would keep is lost if this process ends now')

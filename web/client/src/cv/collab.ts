@@ -6,14 +6,13 @@
  *   后面再加人不偷偷改掉已经写出来的汇总方，移除人时重算。
  * - 协作往返和协助方的回执：协作条目放进对话的哪里、每次咨询怎么说。
  */
-import type { CollabAsk, CollabView, SayDelivery, SayFile, SayQuote, SnapshotProject, SnapshotResponse, SnapshotTopic, TurnView } from '@shared/api.interface';
+import type { CollabAsk, CollabView, SayFile, SayQuote, SnapshotProject, SnapshotResponse, SnapshotTopic, TurnView } from '@shared/api.interface';
 import {
   ASK_LIVE, ASK_WORDS, BUTLER, COLLAB, COLLAB_WORDS, DESK, DIRECT, IN_TOPIC, LEAD, REFUSED, ROOM, ROUTER, TOPIC, route,
   type Participant, type QuoteOf, type Route,
 } from '@shared/collab';
-import { leadName, members, type Member, type MentionTrigger, type RoomTurn } from './room';
+import { leadName, members, type Member, type RoomTurn } from './room';
 import { mentionKeys } from './mention';
-import { asSystemEvent, isSystemOwner } from './systemTurn';
 
 /** 点名框里的一位：参与者 + 界面上的名字 */
 export interface Candidate extends Participant {
@@ -118,14 +117,6 @@ export function searchCandidates(list: Candidate[], query: string, max = 8): Can
   return [...exact, ...hit].slice(0, max);
 }
 
-/** 按当前触发状态筛候选：组字态下若原始拼音尚未命中汉字，暂保默认候选避免闪出“未找到”；落字或非组字态按精确结果展示 */
-export function matchMentionCandidates(list: Candidate[], trigger: MentionTrigger | null, max = 8): Candidate[] | null {
-  if (!trigger) return null;
-  const hits: Candidate[] = searchCandidates(list, trigger.query, max);
-  if (hits.length > 0 || !trigger.composing) return hits;
-  return searchCandidates(list, '', max);
-}
-
 /** 结构化引用（payload.quote），另带输入框上显示的几个字 */
 export interface QuoteRef extends SayQuote {
   /** 引用块里写谁说的：“T12 标题”“管家”“这次协作” */
@@ -143,7 +134,7 @@ export interface PlanInput {
   here: string | null;
   /** 点到的人，按点的顺序 */
   picks: string[];
-  /** 用户选的汇总方（点了[更换]，或后来加了人时留住的那位）；没有是 null */
+  /** 主人选的汇总方（点了[更换]，或后来加了人时留住的那位）；没有是 null */
   integrator: string | null;
   quote: QuoteRef | null;
   snap: SnapshotResponse | undefined;
@@ -172,8 +163,8 @@ export interface Plan {
   integrator: string | null;
   /** 发送钮的 title：完整的去向，“由 T586 汇总，请 T505、T601 协助”；单人、没点人时空 */
   title: string;
-  /** 底栏那颗小胶囊：collab 多人协作“由 T586 汇总”、router“由管家归口”、relay 纯管家页“由管家转达”、bad 协助方太多、reply 回复这次协作（写在引用条上，底栏不画）；没有就空 */
-  chip: '' | 'collab' | 'router' | 'relay' | 'bad' | 'reply';
+  /** 底栏那颗小胶囊：collab 多人协作“由 T586 汇总”、router“由管家归口”、bad 协助方太多、reply 回复这次协作（写在引用条上，底栏不画）；没有就空 */
+  chip: '' | 'collab' | 'router' | 'bad' | 'reply';
 }
 
 /** 输入框挂在哪：有 room 是大厅那一路（room.lead 是负责人对话：专项页的对话页签、席位台选中的负责人），没有是话题页 */
@@ -209,8 +200,8 @@ export function boxInput(
 }
 
 /**
- * 发出前最后一道：输入框认定了对谁说（fixedTo），算出来的发件行却交给别人，又不是协作（回复或发起协作时交给汇总方，是用户点的），
- * 就拦下不发，返回写给用户的原因；放行是空串。宁可让用户看到“没发出”，也不把对负责人说的话悄悄交给管家（T1122）。
+ * 发出前最后一道：输入框认定了对谁说（fixedTo），算出来的发件行却交给别人，又不是协作（回复或发起协作时交给汇总方，是主人点的），
+ * 就拦下不发，返回写给主人的原因；放行是空串。宁可让主人看到“没发出”，也不把对负责人说的话悄悄交给管家（T1122）。
  */
 export function strayed(fixed: string | null, p: Plan, snap: SnapshotResponse | undefined, butler: string | null): string {
   if (!fixed || p.route?.to === COLLAB || p.topicKey === fixed) return '';
@@ -264,15 +255,15 @@ export function plan(input: PlanInput): Plan {
     change = true;
     choices = [...(input.here ? [input.here] : []), ...input.picks].filter((k: string, i: number, all: string[]) => k !== r.owner && all.indexOf(k) === i);
   } else if (r.to === ROUTER) {
-    line = '由管家分派给对应负责人';
+    line = '由管家归口：只点了负责人，管家先找出这件事归谁';
     change = true;
     choices = [...input.picks];
   } else if (r.to === DIRECT && named && !(input.where === 'topic' && r.owner === input.here)) {
-    line = `交给 ${name(r.owner)}${input.quote && input.picks.length ? '，并附带引用内容' : ''}`;
+    line = `交给 ${name(r.owner)}${input.quote && input.picks.length ? '，引用的那段一起带上' : ''}`;
   } else if (r.to === DESK && named) {
     line = '交给管家';
   }
-  // payload.integrator：用户选了、而且和不选时 route 给的不一样才带（回复协作时由那次协作的汇总方接，不带）
+  // payload.integrator：主人选了、而且和不选时 route 给的不一样才带（回复协作时由那次协作的汇总方接，不带）
   let integrator: string | null = null;
   if (input.integrator && !r.collab) {
     const plain: Route | null = routeOf(input, null);
@@ -281,64 +272,11 @@ export function plan(input: PlanInput): Plan {
   const helped: string = r.helpers.map(name).join('、');
   const title: string = r.to === COLLAB
     ? `${r.collab ? '回复这次协作，' : ''}由 ${name(r.owner)} 汇总${helped ? `，${r.collab ? '再问' : '请'} ${helped}${r.collab ? '' : ' 协助'}` : ''}`
-    : r.to === ROUTER ? `由管家在 ${helped} 中分派`
+    : r.to === ROUTER ? `由管家归口：先找出这件事归 ${helped} 里的谁`
       : r.to === DIRECT && named ? `交给 ${name(r.owner)}`
         : '';
   const chip: Plan['chip'] = r.to === COLLAB ? (r.collab ? 'reply' : 'collab') : r.to === ROUTER ? 'router' : '';
   return { route: r, topicKey, owner: r.owner, helpers: r.helpers, collab: r.collab, line, change, choices, blocked: '', integrator, title, chip };
-}
-
-/** 判断一个目标话题是否会在纯管家房间（scope=butler）长期回显：管家自身或直管独立话题返回 true，专项负责人/专项子话题/群聊返回 false */
-export function isPureButlerVisibleTarget(
-  topicKey: string | null | undefined,
-  butlerKey: string | null,
-  snap: SnapshotResponse | undefined,
-): boolean {
-  if (!topicKey) return false;
-  if (butlerKey && topicKey === butlerKey) return true;
-  const topic: SnapshotTopic | undefined = snap?.topics.find((t: SnapshotTopic) => t.key === topicKey);
-  if (!topic) return false;
-  if (topic.kind === 'butler') return true;
-  return topic.kind === 'topic' && !topic.project_key && !topic.chat;
-}
-
-/**
- * 纯管家页（scope=butler）路由收口：只看这句话的参与者（直达的那一位，协作的汇总方和协助方）。
- * - 都是本页看得到的（管家、直管的独立话题）：照原路由走，直达、发起协作、回复协作都不变，回话也落在本页；
- * - 有专项负责人、专项子话题（或群里的话题）：它们的回话不在纯管家页，改由管家接住并转达，
- *   这句话落在管家自己的历史里，刷新、换设备都还在本页。
- */
-export function resolvePureButlerPlan(
-  p: Plan,
-  input: Pick<PlanInput, 'picks' | 'quote' | 'snap' | 'butler'>,
-): { plan: Plan; relayViaButler: boolean } {
-  if (!input.butler || p.blocked || !p.topicKey) return { plan: p, relayViaButler: false };
-  if (p.topicKey === input.butler) return { plan: p, relayViaButler: false };
-  const involved: string[] = p.route ? [p.route.owner, ...p.route.helpers].filter(Boolean) : [p.topicKey];
-  if (involved.length && involved.every((k: string) => isPureButlerVisibleTarget(k, input.butler, input.snap))) {
-    return { plan: p, relayViaButler: false };
-  }
-  const names: string[] = (input.picks.length ? input.picks : [p.topicKey])
-    .map((k: string) => nameOf(k, input.snap, input.butler))
-    .filter(Boolean);
-  const targetWords: string = names.length ? names.join('、') : nameOf(p.topicKey, input.snap, input.butler);
-  const line = `由管家转达给 ${targetWords}`;
-  return {
-    relayViaButler: true,
-    plan: {
-      ...p,
-      topicKey: input.butler,
-      owner: '',
-      helpers: [],
-      collab: '',
-      line,
-      change: false,
-      choices: [],
-      integrator: null,
-      title: line,
-      chip: 'relay',
-    },
-  };
 }
 
 /**
@@ -383,33 +321,21 @@ export function quoted(text: string, quote: QuoteRef | null): string {
   return `> 引用 ${quote.who}：\n${clipped.split('\n').map((l: string) => `> ${l}`).join('\n')}\n\n${body}`;
 }
 
-/** say 的 payload：话（带引用块）、附件与复用历史图；点了人才带 to（按点的顺序），选了不同的汇总方才带 integrator，引用了才带 quote，排队发带 delivery，发补充带 target_job_id */
-export function sayPayload(
-  text: string,
-  files: SayFile[],
-  input: PlanInput,
-  p: Plan,
-  delivery?: SayDelivery,
-  targetJobId?: string,
-  reuseImages: readonly string[] = [],
-): Record<string, unknown> {
+/** say 的 payload：话（带引用块）、附件；点了人才带 to（按点的顺序），选了不同的汇总方才带 integrator，引用了才带 quote */
+export function sayPayload(text: string, files: SayFile[], input: PlanInput, p: Plan): Record<string, unknown> {
   const q: QuoteRef | null = input.quote;
-  const target: string = delivery === 'queue' ? '' : (targetJobId ?? '').trim();
   return {
     text: quoted(text, q),
     ...(input.where === 'room' ? { room: true } : {}),
     ...(files.length ? { files } : {}),
-    ...(reuseImages.length ? { reuse_images: [...reuseImages] } : {}),
     ...(input.picks.length ? { to: [...input.picks] } : {}),
     ...(p.integrator ? { integrator: p.integrator } : {}),
     ...(q ? { quote: { topic_key: q.topic_key, ...(q.seq ? { seq: q.seq } : {}), ...(q.collab && p.collab ? { collab: q.collab } : {}) } } : {}),
-    ...(delivery === 'queue' ? { delivery: 'queue' } : {}),
-    ...(target ? { target_job_id: target } : {}),
   };
 }
 
 /** 发出去的话在大厅里写交给了谁：“→ T5 汇总 · 协助 T7、夜航改版 负责人” */
-function collabRoute(integrator: string, helpers: readonly string[], snap: SnapshotResponse | undefined, butler: string | null): string {
+export function collabRoute(integrator: string, helpers: readonly string[], snap: SnapshotResponse | undefined, butler: string | null): string {
   const name = (k: string): string => nameOf(k, snap, butler);
   return `→ ${name(integrator)} 汇总${helpers.length ? ` · 协助 ${helpers.map(name).join('、')}` : ''}`;
 }
@@ -455,6 +381,14 @@ export function collabHead(c: CollabView, snap: SnapshotResponse | undefined, bu
     replied: c.asks.filter((a: CollabAsk) => !!a.reply).length,
     live: c.asks.filter((a: CollabAsk) => ASK_LIVE.has(a.state)).length,
   };
+}
+
+/** 按 key 合并两份协作（后来的覆盖先来的），最近动过的在前 */
+export function mergeCollabs(prev: readonly CollabView[] | undefined, next: readonly CollabView[] | undefined): CollabView[] {
+  const by = new Map<string, CollabView>();
+  for (const c of prev ?? []) by.set(c.key, c);
+  for (const c of next ?? []) by.set(c.key, c);
+  return [...by.values()].sort((a: CollabView, b: CollabView) => b.updated_at - a.updated_at);
 }
 
 /* ---- 大厅、话题页：协作往返、协助方的回执放进对话的哪里 ---- */
@@ -560,57 +494,28 @@ export interface Group {
   n: number;
 }
 
-/** 大厅里这句话该配给的回答（buildRoom 算好的 answer_key）；话题页的行没有这个字段，照旧和紧跟着的回答配 */
-const answerOf = (t: TurnView): string | undefined => (t as RoomTurn).answer_key;
-
 export function groupTurns(rows: TurnView[]): Group[] {
   const out: Group[] = [];
   let owner: TurnView[] = [];
   let n = 0;
-  const flush = (): void => {
-    if (owner.length) out.push({ owner, agent: null, n: 0 });
-    owner = [];
-  };
   for (const t of rows) {
     const synth: string | undefined = (t as RoomTurn).synth;
-    // v19：用户编辑的那一行已经并进原消息那一行，不再单画
+    // v19：主人编辑的那一行已经并进原消息那一行，不再单画
     if (t.role === 'owner') {
-      if (t.merged) continue;
-      // v78：Covey 自己起的这一轮（周期任务、叫醒、转给管家）不是你说的话，画成一行事件，不画成你的气泡
-      if (isSystemOwner(t)) {
-        flush();
-        out.push({ owner: [], agent: asSystemEvent(t), n: 0 });
-        continue;
-      }
-      owner.push(t);
+      if (!t.merged) owner.push(t);
     } else if (t.role === 'event') {
-      if (owner.length) {
-        if (synth === 'collab' || synth === 'receipt') {
-          flush();
-        } else {
-          // 房间里不认领后续回答的发件行（answer_key === ''，如 @ 子话题追问或未配对消息）不能被后面的事件/调度跨过，
-          // 否则后续调度会倒挂到用户气泡上方，并与更早的动态误并成组。
-          const unlinked: TurnView[] = owner.filter((o: TurnView) => answerOf(o) === '');
-          if (unlinked.length) {
-            out.push({ owner: unlinked, agent: null, n: 0 });
-            owner = owner.filter((o: TurnView) => answerOf(o) !== '');
-          }
-        }
+      if ((synth === 'collab' || synth === 'receipt') && owner.length) {
+        out.push({ owner, agent: null, n: 0 });
+        owner = [];
       }
       out.push({ owner: [], agent: t, n: 0 });
     } else {
-      // 大厅：管家还没答完时插进来别人的回答或话题结论，不认领你刚说的话；那几句先单独成组，排在它前面
-      const others: TurnView[] = owner.filter((o: TurnView) => answerOf(o) !== undefined && answerOf(o) !== t.key);
-      if (others.length) {
-        out.push({ owner: others, agent: null, n: 0 });
-        owner = owner.filter((o: TurnView) => !others.includes(o));
-      }
       n += 1;
       out.push({ owner, agent: t, n });
       owner = [];
     }
   }
-  flush();
+  if (owner.length) out.push({ owner, agent: null, n: 0 });
   return out;
 }
 

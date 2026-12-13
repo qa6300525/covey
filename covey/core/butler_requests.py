@@ -1,7 +1,7 @@
 """The butler's tool channel (docs/butler.md). Standard library only.
 
 The MCP server in the butler's session (core/butler_mcp.py through bin/covey_butler_mcp.py) writes each tool
-call as <state>/main-thread/requests/<id>.json and waits. The Bridge's ButlerTools loop (app/butler/butler_tools.py) claims it
+call as <state>/main-thread/requests/<id>.json and waits. The Bridge's ButlerTools loop (app/butler_tools.py) claims it
 (<id>.taken), runs it in the Bridge's own process (a task process changes only its own task's cards and records,
 AGENTS.md rule 8) and writes <id>.answer.json; the server reads the answer and removes the three files.
 
@@ -139,62 +139,27 @@ def submit(state_dir, tool: str, args: dict, *, job_key: str, timeout: float = 1
         return {"ok": False, "text": f"Bridge 已开始执行 {tool}，{int(timeout)} 秒内没有结果：先用 topics_list 或 topic_read 核对，别直接重做。",
                 "data": {"uncertain": True}}
     _remove(request)
-    running = busy(state_dir)
-    if running:  # Not a restart: the Bridge's workers were on other calls (app/butler/butler_tools.py WORKERS, one a turn).
-        return {"ok": False, "text": f"Bridge 在 {int(timeout)} 秒内没排上这次调用（它正在执行另外 {running} 个还没做完的调用），"
-                                     "没有执行；稍后再试。", "data": {"busy": running}}
     return {"ok": False, "text": f"Bridge 在 {int(timeout)} 秒内没有接这次调用（可能在重启），没有执行；稍后再试。", "data": {}}
-
-
-def busy(state_dir) -> int:
-    """How many requests are claimed and not answered yet: the calls the Bridge is running now."""
-    base = Path(state_dir) / DIR
-    try:
-        with os.scandir(base) as entries:
-            names = [entry.name for entry in entries]
-    except FileNotFoundError:
-        return 0
-    answered = {name[:-len(".answer.json")] for name in names if name.endswith(".answer.json")}
-    return sum(1 for name in names if name.endswith(".taken") and name[:-len(".taken")] not in answered)
 
 
 def pending(state_dir, *, now: float | None = None) -> list[Request]:
     """The Bridge's side: requests neither claimed nor answered, oldest first. Removes those older than STALE
     that nobody claimed, and answers older than STALE that nobody read."""
     now = time.time() if now is None else now
-    base = Path(state_dir) / DIR
-    try:
-        with os.scandir(base) as it:
-            entries = list(it)
-    except FileNotFoundError:
-        return []
-    if not entries:
-        return []
-    taken: set[str] = set()
-    answered: set[str] = set()
-    request_entries = []
-    for entry in entries:
-        name = entry.name
-        if name.endswith(".answer.json"):
-            req_id = name[:-len(".answer.json")]
-            answered.add(req_id)
-            try:
-                if now - entry.stat().st_mtime > STALE:
-                    _remove(Path(entry.path), base / f"{req_id}.json", base / f"{req_id}.taken")
-            except FileNotFoundError:
-                continue
-        elif name.endswith(".taken"):
-            taken.add(name[:-len(".taken")])
-        elif name.endswith(".json"):
-            request_entries.append((name[:-len(".json")], Path(entry.path)))
-    found = []
-    for stem, path in request_entries:
-        if stem in taken or stem in answered:
+    base, found = folder(state_dir), []
+    for path in base.glob("*.answer.json"):
+        try:
+            if now - path.stat().st_mtime > STALE:
+                _remove(path, base / path.name.replace(".answer.json", ".json"), base / path.name.replace(".answer.json", ".taken"))
+        except FileNotFoundError:
+            continue
+    for path in base.glob("*.json"):
+        if path.name.endswith(".answer.json"):
             continue
         request = _request(path)
         if request is None:
             continue
-        if request.id != stem and (request.id in taken or request.id in answered):
+        if (base / f"{request.id}.taken").exists() or (base / f"{request.id}.answer.json").exists():
             continue
         if now - request.created_at > STALE:
             _remove(path)
@@ -214,25 +179,16 @@ def claim(state_dir, request_id: str) -> bool:
 
 def orphans(state_dir) -> list[Request]:
     """Requests claimed and never answered: at the Bridge's start, those a previous process was running."""
-    base = Path(state_dir) / DIR
-    try:
-        with os.scandir(base) as entries:
-            names = [entry.name for entry in entries]
-    except FileNotFoundError:
-        return []
-    answered = {name[:-len(".answer.json")] for name in names if name.endswith(".answer.json")}
-    found = []
-    for name in names:
-        if not name.endswith(".taken"):
-            continue
-        request_id = name[:-len(".taken")]
-        if request_id in answered:
+    base, found = folder(state_dir), []
+    for taken in base.glob("*.taken"):
+        request_id = taken.name[:-len(".taken")]
+        if (base / f"{request_id}.answer.json").exists():
             continue
         request = _request(base / f"{request_id}.json")
         if request is not None:
             found.append(request)
         else:
-            _remove(base / name)
+            _remove(taken)
     return found
 
 

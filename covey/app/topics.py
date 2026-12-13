@@ -3,9 +3,8 @@
 A topic is bound to one Harness (``harness_id`` and ``binding_revision`` in its
 topic.json). A new topic is bound to the default Harness until its launch card
 selects another; once it has run, its binding changes only by a model switch.
-A frozen topic (core/topics.py retired_topic: a front-desk one, or one on a removed Harness or provider, which
-core/migrate.py froze) is refused: its messages and clicks get its notice (``refuse_retired``). So is one bound to a
-Harness this Bridge has no app for (one it does not enable, or does not know), never rerouted (``RetiredHarness``).
+A topic bound to a Harness this release does not have is refused, never rerouted; so is a frozen front-desk
+topic (core/topics.py retired_topic): its messages and clicks get its notice (``refuse_retired``).
 """
 from __future__ import annotations
 
@@ -14,7 +13,7 @@ import re
 
 from covey.core.jobs import topic_job_records, upsert_job_record
 from covey.core.butler import traits
-from covey.core.roster import NAMES
+from covey.core.roster import NAMES, RETIRED
 from covey.core.state import write_json
 from covey.core.topics import load_topic, read_topic, retired_topic
 from covey.core.locks import LOCK, topic_lock
@@ -26,17 +25,17 @@ DEFAULT = NAMES[0]
 
 
 def retired_notice(name):
-    """What a topic or a job bound to Harness ``name``, which this Bridge has no app for, is told. A removed Harness's
-    topic is frozen (core/migrate.py retired-topics) and told so by its own notice before this."""
     if name in NAMES:
         return (f'本机器人未启用 {name}，本话题不能继续。'
                 '会话仍保留；请启用原后端后续接，或在主聊天新建话题。')
-    return (f'本机器人没有本话题用的 Harness（{name}），不能继续。'
+    return (f'本话题使用的 {RETIRED.get(name, "Harness")} 已下架，不能继续。'
             '请在主聊天发送新消息，选择其他模型开始新话题。')
 
 
+# compat(d3aaeb6): a topic bound to a Harness since removed (core/roster.py RETIRED) gets only its notice;
+# retire when no topic.json names one (compat_report: retired-harness)
 class RetiredHarness(ValueError):
-    """The topic is bound to a Harness this Bridge has no app for; nothing may run there."""
+    """The topic is bound to a Harness this release does not have; nothing may run there."""
     def __init__(self, name, topic):
         super().__init__(retired_notice(name))
         self.name, self.topic = name, topic
@@ -59,10 +58,6 @@ def route_locked(ctx):
                        for r in topic_job_records(ctx.state_dir, ctx.topic_id)))
 
 
-# Retired reasons that can be migrated to another active Harness via 换配置 (front-desk topics stay permanently frozen).
-SWITCHABLE_RETIRED = frozenset({"", "harness", "provider"})
-
-
 class Topics:
     """The Bridge's Harnesses and their apps by name, and the routes of its topics.
 
@@ -80,9 +75,9 @@ class Topics:
         self.default = DEFAULT
 
     def refuse_retired(self, ctx, event, topic_id) -> bool:
-        """Whether ``topic_id`` is a frozen topic (core/topics.py retired_topic); then ``event`` (a message or a click in
-        it) got its notice (app/clicks/task_controls.py retired_action) and nothing else happens: no history, no job, no card
-        write."""
+        """Whether ``topic_id`` is a frozen front-desk topic (core/topics.py retired_topic); then ``event`` (a message
+        or a click in it) got its notice (app/task_controls.py retired_action) and nothing else happens: no history,
+        no job, no card write."""
         if not retired_topic(ctx.state_dir, topic_id):
             return False
         app = self.apps.get(self.default) or next(iter(self.apps.values()), None)
@@ -104,8 +99,8 @@ class Topics:
 
     def target(self, state_dir, topic_id, chat_id):
         """(app, context, topic.json) of the topic a card names, or None when the id is not a topic's, its
-        topic.json cannot be read, its Harness has no app, the topic is another chat's, a frozen one
-        (core/topics.py retired_topic) or it is the butler's (app/butler/butler.py: no root message to address it
+        topic.json cannot be read, its Harness has no app, the topic is another chat's, a frozen front-desk one
+        (core/topics.py retired_topic) or it is the butler's (app/butler.py: no root message to address it
         by)."""
         if not isinstance(topic_id, str) or not re.fullmatch("[0-9a-f]{16,128}", topic_id):
             return None
@@ -119,38 +114,13 @@ class Topics:
             return None
         return app, topic_target(app, chat_id, topic), topic
 
-    def switch_target(self, state_dir, topic_id, chat_id):
-        """(app_or_none, context, topic.json) of a topic eligible for Harness/model switching, or None.
-
-        Allows topics frozen by a retired Harness or provider (or bound to a currently disabled Harness) to switch
-        onto an active Harness while still refusing retired front-desk topics and other chats.
-        """
-        if not isinstance(topic_id, str) or not re.fullmatch("[0-9a-f]{16,128}", topic_id):
-            return None
-        try:
-            topic = load_topic(state_dir, topic_id)
-        except (OSError, ValueError):
-            return None
-        retired = str(topic.get("retired") or "")
-        if (topic.get("chat_id") != chat_id or not traits(topic_id, chat_id).card_target
-                or retired not in SWITCHABLE_RETIRED):
-            return None
-        app = self.apps.get(topic.get("harness_id"))
-        carrier = app or self.apps.get(self.default) or next(iter(self.apps.values()), None)
-        if carrier is None:
-            return None
-        return app, topic_target(carrier, chat_id, topic), topic
-
     def route_or_refuse(self, ctx, event):
-        """route(), or None once a message or click in a frozen topic, or in one bound to a Harness this Bridge has no
-        app for, got its notice: neither history nor a job is written, and that topic's session can never run here. A
-        frozen topic's notice comes first: one on a removed Harness has no app either."""
+        """route(), or None once a message or click in a removed Harness's topic, or a frozen front-desk topic, got
+        its notice: neither history nor a job is written, and that topic's session can never run again."""
         try:
             routed = self.route(ctx, event)
             return None if self.refuse_retired(ctx, event, routed[1].topic_id) else routed
         except RetiredHarness as exc:
-            if self.refuse_retired(ctx, event, getattr(exc.topic, 'topic_id', '')):
-                return None
             self.runtime.log(f"message refused harness={exc.name} message={str(event.get('message_id') or '')[-10:]} "
                      "outcome=retired_harness")
             # Keyed on the click or message: a redelivered event gets no second notice.

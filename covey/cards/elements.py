@@ -5,16 +5,12 @@ were first sent with: config (width_mode, update_multi, summary), then body (pad
 vertical_spacing, elements)."""
 from __future__ import annotations
 
-from covey.core import card_limits
-from covey.core.text import literal, local_links
+import json
 
 
-def card(elements, summary=None, *, default_width=False, update_multi=False, padding="", spacing="", header=None,
-         forward=True):
+def card(elements, summary=None, *, default_width=False, update_multi=False, padding="", spacing="", header=None):
     """A schema 2.0 card around ``elements``; ``summary`` is the chat-list preview; ``header``, a (template,
-    title) title bar, or a whole header as panel_header draws it. ``forward=False`` writes ``enable_forward: false`` (the
-    client offers no forwarding of the card: the ones that carry a login, a draft or a reply meant for the owner alone);
-    the key is left out otherwise, so every other card is as it was."""
+    title) title bar, or a whole header as panel_header draws it."""
     config = {}
     if default_width:
         config["width_mode"] = "default"
@@ -22,8 +18,6 @@ def card(elements, summary=None, *, default_width=False, update_multi=False, pad
         config["update_multi"] = True
     if summary is not None:
         config["summary"] = {"content": summary}
-    if not forward:
-        config["enable_forward"] = False
     body = {}
     if padding:
         body["padding"] = padding
@@ -37,17 +31,17 @@ def card(elements, summary=None, *, default_width=False, update_multi=False, pad
     return {"schema": "2.0", **({"config": config} if config else {}), **bar, "body": body}
 
 
-def panel_card(elements, summary, *, spacing="", forward=True):
+def panel_card(elements, summary, *, spacing=""):
     """A padded default-width card: the look of the launch, picker, switch and notice cards."""
-    return card(elements, summary, default_width=True, padding="12px", spacing=spacing, forward=forward)
+    return card(elements, summary, default_width=True, padding="12px", spacing=spacing)
 
 
-# The bot menu's panels (用量, 工作区, 代答, 群聊): a white title bar with the
+# The bot menu's panels (用量, 工作区, 代答, 脱敏, 群聊): a white title bar with the
 # panel's blue line icon, a grey subtitle and up to three state tags; grey tiles for the figures; rows of
 # a line and text buttons as wide as their labels; small grey print last. Icons are Feishu's standard
 # icon tokens (open.feishu.cn 卡片图标库).
 PANEL_ICONS = {"usage": "insert-chart_outlined", "workspaces": "folder_outlined", "proxy": "chat_outlined",
-               "groups": "group_outlined",
+               "redaction": "safe_outlined", "groups": "group_outlined",
                # The launch card, the cards it becomes and the directory browser shown in its place.
                "launch": "start_outlined", "submitted": "yes_outlined", "preparing": "waiting_outlined",
                "directory": "folder_outlined",
@@ -68,19 +62,18 @@ def panel_header(icon, title, subtitle="", tags=(), *, color="blue"):
     return head
 
 
-def styled_panel(head, elements, summary, *, spacing="6px", forward=True):
+def styled_panel(head, elements, summary, *, spacing="6px"):
     """A menu panel: ``head`` from panel_header over ``elements``. Tight:
     6px between elements, 12px at the sides."""
     return card(elements, summary, default_width=True, update_multi=True, padding="6px 12px 12px 12px",
-                spacing=spacing, header=head, forward=forward)
+                spacing=spacing, header=head)
 
 
-def folded_panel(icon, title, item, top=(), *, forward=True):
+def folded_panel(icon, title, item, top=()):
     """A menu panel folded in place to its title bar and one grey line (点一下弹出，再点一下
     收回): ``top`` (the 设置 card's tab row) above the line, which says what unfolds it, ``item`` the menu's word for
     it (a quoted 「…」 label, or several)."""
-    return styled_panel(panel_header(icon, title), [*top, note(f"已收起 · 再点{item}展开")], f"{title} · 已收起",
-                        forward=forward)
+    return styled_panel(panel_header(icon, title), [*top, note(f"已收起 · 再点{item}展开")], f"{title} · 已收起")
 
 
 def menu_item(label):
@@ -137,11 +130,6 @@ def button_look(tone=""):
     return {"type": BUTTON_TYPES[tone], "size": "small"}
 
 
-def shown_width(text):
-    """``text``'s display width, what a card guesses of how wide it is drawn: a CJK character two, any other one."""
-    return sum(2 if ord(char) > 0x2e7f else 1 for char in str(text))
-
-
 def text_button(label, value, *, tone="", disabled=None):
     """A small borderless button for a row: ``tone`` "primary" (blue), "danger" (red) or plain."""
     return callback_button(label, value, style=f"{tone}_text" if tone else "text", disabled=disabled, size="small")
@@ -160,13 +148,9 @@ def item(line, *buttons):
     return {"tag": "column_set", "flex_mode": "none", "horizontal_spacing": "4px", "columns": columns}
 
 
-def notice_card(text, summary, by=""):
-    """One padded markdown block: a closed form, or a stand-in where a richer card cannot go. ``by``: in a group,
-    who did it and when (core/by_line.py), one grey line under it."""
-    elements = [{"tag": "markdown", "content": text}]
-    if by:
-        elements.append(note(literal(by)))
-    return panel_card(elements, summary)
+def notice_card(text, summary):
+    """One padded markdown block: a closed form, or a stand-in where a richer card cannot go."""
+    return panel_card([{"tag": "markdown", "content": text}], summary)
 
 
 def form_button(name, label, *, primary=False, disabled=False):
@@ -186,14 +170,13 @@ def plain(text):
 
 
 def md(content, *, element_id=None, size=None):
-    """A markdown element; ``size`` is its text_size (notation for the grey small print). A link to a file of this machine
-    is its words, the file named in code (core/text.py local_links): no card opens it, whatever wrote it."""
+    """A markdown element; ``size`` is its text_size (notation for the grey small print)."""
     element = {"tag": "markdown"}
     if element_id:
         element["element_id"] = element_id
     if size:
         element["text_size"] = size
-    element["content"] = local_links(content) if isinstance(content, str) else content
+    element["content"] = content
     return element
 
 
@@ -224,6 +207,12 @@ def row(*cells, flex="stretch", align=None):
         columns.append(column)
     return {"tag": "column_set", **({"flex_mode": flex, "horizontal_spacing": "8px"} if flex else {}),
             "columns": columns}
+
+
+def redaction_tags(redaction):
+    """The 敏感词脱敏 tag of a title bar (panel_header's ``tags``): 开 or 关 for a topic whose model can redact
+    (``redaction`` True or False), none for another (None). With only 开 shown, an unshown 关 read as not knowing."""
+    return [("敏感词脱敏：开", "green")] if redaction is True else [("敏感词脱敏：关", "neutral")] if redaction is False else []
 
 
 # Folds: a collapsible_panel the client opens and closes itself, keeping it open or closed across a redraw of the
@@ -307,10 +296,26 @@ def markdown_blocks(lines, limit=3000):
     return [md("\n".join(block), size="notation") for block in blocks]
 
 
-# What CardKit takes in a card: 200 tagged nodes, every plain_text included (300305), and about 30 KB of JSON. Measured by
-# core/card_limits.py (the sending side checks every card with it too); the names stay here as before.
-CARD_NODES, CARD_BYTES = card_limits.CARD_NODES, card_limits.CARD_BYTES
-element_count, json_size, fits = card_limits.element_count, card_limits.json_size, card_limits.fits
+# What CardKit takes in a card: 200 tagged nodes, every plain_text included (300305), and about 30 KB of JSON.
+CARD_NODES, CARD_BYTES = 200, 30000
+
+
+def element_count(value):
+    """The CardKit nodes in ``value``: every dict with a tag, at any depth."""
+    if isinstance(value, dict):
+        return int("tag" in value) + sum(element_count(v) for v in value.values())
+    if isinstance(value, list):
+        return sum(element_count(v) for v in value)
+    return 0
+
+
+def json_size(value):
+    return len(json.dumps(value, ensure_ascii=False).encode())
+
+
+def fits(elements, nodes, size):
+    """Whether ``elements`` keeps within ``nodes`` CardKit nodes and ``size`` bytes of JSON."""
+    return element_count(elements) <= nodes and json_size(elements) <= size
 
 
 # Walking a card's body: the elements at any depth, an element's ``elements`` before its ``columns`` and theirs (a
@@ -352,7 +357,7 @@ def replace_element(built, element_id, element) -> bool:
 
 
 # The topic cards' buttons (``button_look``) and the row they sit in, each with the key order its cards were sent
-# with: a card's JSON is compared as a string before a write (app/clicks/cards.py), so a reordered key writes again.
+# with: a card's JSON is compared as a string before a write (app/cards.py), so a reordered key writes again.
 def topic_button(label, *, element_id="", tone="", value=None, behaviors=None):
     """A bordered small button (``button_look``): ``label``, ``element_id`` when given, and what a click carries:
     ``value`` (the task card's 补充 and 停止 always did) or ``behaviors`` (a callback, an open_url)."""

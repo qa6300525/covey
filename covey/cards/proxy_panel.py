@@ -1,4 +1,4 @@
-"""The 代答 card (app/proxy/proxy_panel.py), the bot menu's 代答 panel: on or off and the group in its title
+"""The 代答 card (app/proxy_panel.py), the bot menu's 代答 panel: on or off and the group in its title
 bar; a status line (开着/关着 ｜ 白名单 ｜ 在处理); 开启 (primary) or 关闭 (a text button), 去登录 only when the
 web login is gone or unknown (else a grey 网页登录正常) and refresh; 最近, only when the last day had one of its three
 kinds (a reply written and not sent, a send whose result is not known, one the owner answered himself: core/proxy.py
@@ -9,26 +9,18 @@ panel); a search for several names at once whose result lists each name (全部�
 match, each candidate of an ambiguous one has its own button, a group can also be added with all its
 members after a confirmation; gone from the card once something is added); last, the model as the launch
 card's settings rows (Harness, 供应商, 模型, 思考预算; no select) under a heading that names it. Every control's value
-carries its kind, the panel's token and the revision drawn.
-
-With the web page's address (``web``, cards/web_links.py settings_url, U39) the card keeps what is done in a hurry: the status line,
-关闭代答, 去登录 and 刷新, 最近 and the last RECENT_ROWS of the whitelist with 暂停 and 删除; adding, searching, a group's members
-and the model rows are the web page's 代答 (a grey line says so and a button goes there). A delete asks in place in either look
-(``view['confirm']``: {kind, key} of the one asked, drawn in the row by ``asking``): the row becomes a question with 确认删除 (red
-border, not the main button) and 取消; a click on an older card's 删除 asks too, only a click on 确认删除 deletes."""
+carries its kind, the panel's token and the revision drawn."""
 from __future__ import annotations
 
 import time
 from collections import Counter
 
-from covey.cards.ui import link_button, receipt, strip_problem_mark
-from covey.core import card_limits
+from covey.cards.ui import receipt
 from covey.core.text import literal
 from covey.cards.elements import (CARD_BYTES, CARD_NODES, callback_button, collapsible, element_count, fits,
                                             folded_panel, grey, item, json_size, md, menu_item, note, panel_header, plain, row, section,
                                             styled_panel, tag)
 from covey.cards.launch_config import harness_setting, setting_row, settings_block, tier_rows
-from covey.cards.web_links import WEB_GO
 from covey.core.menu_choice import harness_of
 from covey.core.proxy import ANSWERED, DRAFTED, GROUP_NAME, NAMES, UNSURE, source_of
 
@@ -65,34 +57,30 @@ QUERY_LIMIT = 1000  # Characters of the search box: the most a card input takes.
 # the title bar's, the whitelist page takes up to PAGE_NODES, a search's groups and candidates up to RESULT_NODES
 # first and then what is left.
 NODE_LIMIT = CARD_NODES - 10
-PAGE_NODES = card_limits.PROXY_PAGE_NODES
-RESULT_NODES = card_limits.PROXY_RESULT_NODES
+PAGE_NODES = 72
+RESULT_NODES = 45
 SIZE_LIMIT = CARD_BYTES - 2000
 MEMBER_NAMES = 20  # Names a group's confirmation shows.
 FOLD_ROWS = 5  # A longer whitelist is a folded panel, open after a click on one of its rows.
-# The most models the 模型 row lists (the chosen one kept), fewer while a
+# The most models the 模型 row lists (the chosen one kept): as the 设置 card's other tabs (OPTIONS), fewer while a
 # search's result does not fit beside them.
 MODEL_ROWS = (12, 6, 3)
 FIRST_CHOICES = 2  # Candidates each name gets before any gets more, when not all fit.
 # Nodes a whitelist page keeps however many names a search lists: two rows and their rule. Three before the
 # title bar and the tiles, when five names' first candidates no longer fit beside them.
-PAGE_FLOOR = card_limits.PROXY_PAGE_FLOOR
+PAGE_FLOOR = 20
 TITLE = '代答'
-RECENT_ROWS = 3  # Whitelist entries the card shows with the web page: the last added.
-CONFIRM_LABEL, CANCEL_LABEL = '确认删除', '取消'
-WEB_NOTE = '添加、查找、批量加群成员和代答话题的模型，在网页里改。'
-WEB_EMPTY = '暂无白名单成员，请到网页里添加。'
 QUERY_PLACEHOLDER = '人名、邮箱、群名或 ou_/oc_ ID，可写多个'
-MODEL_NOTE = '所有联系人共用：新联系人立即生效，已有对话空闲时切换。'
+MODEL_NOTE = '所有联系人话题共用：新话题直接用，已有话题空闲时换过去。'
 ADD_NOTE = ('可写多个（空格、逗号、顿号或换行分开，也可粘贴“@张三 @李四”）；'
             '“全部添加”加入唯一匹配，多个匹配的在候选里点“添加”。')
-EMPTY = '暂无白名单成员，请在下方「添加」中查找加入。'
+EMPTY = '还没有人：在下面「添加」里查找后加入。'
 ICONS = {'model': 'robot_outlined', 'whitelist': 'member_outlined', 'add': 'member-add_outlined',
          'recent': 'waiting_outlined'}
 # 最近's three kinds (core/proxy.py recent): the words and the tag colour each, neutral: orange says 等你 and 可能卡住
 # alone (docs/ui.md 2.2), and a held reply waits on its 没有代你回复 card, not here.
-RECENT_WORDS = {DRAFTED: ('已起草未发', 'neutral'), UNSURE: ('发送待确认', 'neutral'), ANSWERED: ('你已自行回复', 'neutral')}
-RECENT_NOTE = '原文与原因见各联系人话题；待确认消息不会自动重发，请前往会话核实。'
+RECENT_WORDS = {DRAFTED: ('拟好没发', 'neutral'), UNSURE: ('发送结果待核', 'neutral'), ANSWERED: ('你自己回了', 'neutral')}
+RECENT_NOTE = '原文和原因在各联系人的话题里；待核的不会自动重发，到会话里看一眼。'
 KIND_COLORS = {'p2p': 'wathet', 'group': 'violet'}
 
 
@@ -172,15 +160,6 @@ class Controls:
             element.update(name='find', form_action_type='submit')
         return element
 
-    def confirm(self, kind, **value):
-        """The button that does what a delete asked: red border, small, never the main button (docs/ui.md 6)."""
-        return callback_button(CONFIRM_LABEL, {'kind': kind, 'token': self.token, 'revision': self.revision, 'confirm': True,
-                                               **value}, style='danger', disabled=bool(self.busy), size='small')
-
-    def cancel(self):
-        """取消 of a delete asked: the card drawn again (刷新's click), the question gone."""
-        return self.button(REFRESH, CANCEL_LABEL, fit=True, small=True)
-
     def rows(self, settings):
         """Settings rows (cards/launch_config.py setting_row) whose taps carry the revision too; their fold IDs take
         it, so a redraw closes the row."""
@@ -192,65 +171,31 @@ def columns(*cells):
     return row(*cells, align='center')
 
 
-def asking(view, kind, key) -> bool:
-    """Whether the delete of ``key`` (a contact's key, or a group's chat id for SOURCE_REMOVE) waits for its 确认 in ``view``."""
-    asked = view.get('confirm')
-    return isinstance(asked, dict) and asked.get('kind') == kind and asked.get('key') == key
-
-
-def proxy_panel_card(token, view, *, settings, contacts, batches, choices, current, busy='', recent=(), web=''):
+def proxy_panel_card(token, view, *, settings, contacts, batches, choices, current, busy='', top=(), recent=()):
     """The whole card. ``current`` is (model key, budget option) of the settings' model on the menu,
     None when it is not there; while ``busy`` (what a click is still doing) every control except
-    刷新 is disabled. ``recent``:
-    core/proxy.py ``recent``, 最近's rows. ``web``: the web page's 代答 address (``web_part``'s card), '' as it was."""
+    刷新 is disabled. ``top``: elements above the body (the 设置 card's tab row), counted in the budget. ``recent``:
+    core/proxy.py ``recent``, 最近's rows."""
     ui = Controls(token, view['revision'], busy)
     pending = Counter(b.get('contact') for b in batches)
-    if web:
-        return web_card(ui, view, settings, contacts, pending, choices, current, recent, web)
     rows = []
     for entry in entries(contacts):
         if not isinstance(entry, list):
-            rows.append(contact_row(ui, entry, pending, view))
+            rows.append(contact_row(ui, entry, pending))
             continue
         opened = source_of(entry[0]) == view.get('source_open')
-        rows.append(source_row(ui, entry, pending, opened, view))
-        rows += [member_row(ui, contact, pending, view) for contact in entry] if opened else []
+        rows.append(source_row(ui, entry, pending, opened))
+        rows += [member_row(ui, contact, pending) for contact in entry] if opened else []
     add, group_rows, candidate_rows = add_part(ui, view, {c['key'] for c in contacts})
     head = title_bar(settings)
-    above = top_part(ui, view, settings, contacts, pending) + recent_part(recent, contacts)
+    above = list(top) + top_part(ui, view, settings, contacts, pending) + recent_part(recent, contacts)
     # A search's candidates first: the 模型 row lists fewer models (the chosen one kept) when they would not all fit.
     for limit in MODEL_ROWS:
         elements, whole = fitted(ui, view, contacts, head, above, rows, add, group_rows, candidate_rows,
                                  model_part(ui, settings, choices, current, limit))
         if whole:
             break
-    return styled_panel(head, elements, f"{TITLE} · {'已开启' if settings.get('enabled') else '已关闭'}",
-                        forward=False)
-
-
-def web_card(ui, view, settings, contacts, pending, choices, current, recent, web):
-    """The card with the web page (the module's docstring): the status and its buttons, 最近, the last RECENT_ROWS entries of
-    the whitelist with 暂停 and 删除, the model's heading, the grey line and the button to the web page."""
-    shown = []
-    for entry in entries(contacts)[-RECENT_ROWS:]:
-        if not isinstance(entry, list):
-            shown.append(contact_row(ui, entry, pending, view))
-            continue
-        opened = source_of(entry[0]) == view.get('source_open')
-        shown.append(source_row(ui, entry, pending, opened, view))
-        shown += [member_row(ui, contact, pending, view) for contact in entry] if opened else []
-    drawn = [e for row in shown for e in row]
-    drawn = drawn[1:] if drawn[:1] == [RULE] else drawn
-    head = title_bar(settings)
-    name, budget = model_name(settings, choices, current) if choices else (literal(settings.get('model') or '默认模型'),
-                                                                          literal(settings.get('effort') or '模型默认'))
-    older = len(entries(contacts)) - RECENT_ROWS
-    elements = [*top_part(ui, view, settings, contacts, pending), *recent_part(recent, contacts),
-                *whitelist_part(view, contacts, False, drawn, empty=WEB_EMPTY),
-                *([note(f'只列最近加的 {RECENT_ROWS} 个，还有 {older} 个在网页里。')] if older > 0 else []),
-                heading('model', f'代答话题的模型 · {name} · 思考 {budget}'), note(WEB_NOTE), link_button(WEB_GO, web)]
-    return styled_panel(head, elements, f"{TITLE} · {'已开启' if settings.get('enabled') else '已关闭'}",
-                        forward=False)
+    return styled_panel(head, elements, f"{TITLE} · {'已开启' if settings.get('enabled') else '已关闭'}")
 
 
 def title_bar(settings):
@@ -292,8 +237,8 @@ def top_part(ui, view, settings, contacts, pending):
     warnings = []
     if not settings.get('user_profile'):
         words, name = ENV_NOTE['user_profile']
-        warnings.append(f'{words}（{name}）')
-    warnings += [strip_problem_mark(problem)[1] for problem in settings.get('send_problems') or ()]
+        warnings.append(f'⚠️ {words}（{name}）')
+    warnings += ['⚠️ ' + problem for problem in settings.get('send_problems') or ()]
     if warnings:
         top.append(note('\n'.join(warnings)))
     top.append(status_line(settings, contacts, pending))
@@ -361,16 +306,8 @@ def model_part(ui, settings, choices, current, limit=MODEL_ROWS[0]):
 RULE = {'tag': 'hr'}
 
 
-def question_row(ui, words, kind, **value):
-    """A delete asking in place: the question (``words``) with 确认删除 and 取消 where the row's buttons were."""
-    return item(md(words), ui.confirm(kind, **value), ui.cancel())
-
-
-def contact_row(ui, contact, pending, view=None):
+def contact_row(ui, contact, pending):
     paused = bool(contact.get('paused'))
-    if asking(view or {}, REMOVE, contact['key']):
-        return [dict(RULE), question_row(ui, f"删除「{literal(contact['name'] or contact['target'])}」？移出白名单，话题保留。",
-                                         REMOVE, contact=contact['key'])]
     line = (f"**{literal(contact['name'] or contact['target'])}** {kind_tag(contact)} "
             + state_tags(not paused, paused, pending.get(contact['key'], 0)))
     toggle = (ui.button(RESUME, '恢复', tone='primary', contact=contact['key']) if paused
@@ -378,33 +315,24 @@ def contact_row(ui, contact, pending, view=None):
     return [dict(RULE), item(md(line), toggle, ui.button(REMOVE, '删除', tone='danger', contact=contact['key']))]
 
 
-def source_row(ui, members, pending, opened=False, view=None):
-    """A group's members added together: a line with 逐个管理 or 收起, then the buttons for all of them: 同步成员 (the main one),
-    暂停全部 and 恢复全部 as they apply, and 删除全部 as a text button of a line of its own. 删除全部 asks in place."""
+def source_row(ui, members, pending, opened=False):
+    """A group's members added together: a line with 逐个管理 or 收起, then the buttons for all of them."""
     chat_id, name = source_of(members[0]), members[0]['source'].get('name') or source_of(members[0])
     paused = sum(1 for c in members if c.get('paused'))
     waiting = sum(pending.get(c['key'], 0) for c in members)
     line = (f"**群「{literal(name)}」的成员** {tag(f'{len(members)} 人', 'violet')} "
             + state_tags(len(members) - paused, paused, waiting, counted=True))
+    buttons = [ui.button(SOURCE_PAUSE, '暂停全部', tone='primary', source=chat_id)] if paused < len(members) else []
+    buttons += [ui.button(SOURCE_RESUME, '恢复全部', tone='primary', source=chat_id)] if paused else []
+    buttons += [ui.button(SOURCE_REMOVE, '删除全部', tone='danger', source=chat_id),
+                ui.button(MEMBERS, '同步成员', tone='primary', group=chat_id, name=name)]
     toggle = ui.button(SOURCE_OPEN, '收起' if opened else '逐个管理', tone='', source=chat_id)
-    if asking(view or {}, SOURCE_REMOVE, chat_id):
-        return [dict(RULE), item(md(line), toggle),
-                question_row(ui, f"删除群「{literal(name)}」的 {len(members)} 位成员？移出白名单，话题保留。", SOURCE_REMOVE,
-                             source=chat_id)]
-    # One main button a block (docs/ui.md 6): 同步成员; pausing and resuming are plain ones; the delete is off the row of three.
-    buttons = [ui.button(MEMBERS, '同步成员', tone='primary', group=chat_id, name=name)]
-    buttons += [ui.button(SOURCE_PAUSE, '暂停全部', tone='', source=chat_id)] if paused < len(members) else []
-    buttons += [ui.button(SOURCE_RESUME, '恢复全部', tone='', source=chat_id)] if paused else []
-    return [dict(RULE), item(md(line), toggle), flow(*buttons), flow(ui.button(SOURCE_REMOVE, '删除全部', tone='danger', source=chat_id))]
+    return [dict(RULE), item(md(line), toggle), flow(*buttons)]
 
 
-def member_row(ui, contact, pending, view=None):
-    """One member of an opened group's row, set in under it: its state and 删除 (which asks in place)."""
+def member_row(ui, contact, pending):
+    """One member of an opened group's row, set in under it: its state and 删除."""
     paused = bool(contact.get('paused'))
-    if asking(view or {}, REMOVE, contact['key']):
-        shown = question_row(ui, f"删除「{literal(contact['name'] or contact['target'])}」？", REMOVE, contact=contact['key'])
-        shown['columns'][0]['padding'] = '0px 0px 0px 16px'
-        return [shown]
     line = (f"{literal(contact['name'] or contact['target'])} "
             + state_tags(not paused, paused, pending.get(contact['key'], 0)))
     shown = item(md(line), ui.button(REMOVE, '删除', tone='danger', contact=contact['key']))
@@ -412,11 +340,11 @@ def member_row(ui, contact, pending, view=None):
     return [shown]
 
 
-def whitelist_part(view, contacts, folded, shown, empty=EMPTY):
+def whitelist_part(view, contacts, folded, shown):
     """The whitelist's rows (and pager) drawn under its heading: in a folded panel when long."""
     part = [heading('whitelist', f'白名单（{len(contacts)}）' if contacts else '白名单')]
     if not contacts:
-        return part + [note(empty)]
+        return part + [note(EMPTY)]
     if not folded:
         return part + shown
     paused = sum(1 for c in contacts if c.get('paused'))
@@ -440,7 +368,7 @@ def group_buttons(ui, candidate, listed, lookup):
     count = candidate.get('members')
     return [ui.button(ADD, '已添加' if known else '群里@我', tone='primary', disabled=known,
                       candidate=candidate['key'], lookup=lookup['id']),
-            ui.button(MEMBERS, f'全员 {count} 人' if count is not None else '全员', tone='',
+            ui.button(MEMBERS, f'全员 {count} 人' if count is not None else '全员', tone='primary',
                       group=candidate['target'], name=candidate['name'])]
 
 
@@ -462,7 +390,7 @@ def add_part(ui, view, listed):
             f"共 {members['total']} 人" + (f"（另有机器人 {members['bots']} 个）" if members.get('bots') else '')
             + f"；不加你自己和已在白名单的 {members['skipped']} 人。将以私聊代答加入 **{len(members['add'])} 人**，每人一个话题：\n"
             + named + (f' 等 {len(members["add"])} 人' if more > 0 else '')
-            + ('\n飞书只返回了部分成员（群的安全设置），只能加这些人。' if members.get('partial') else '')
+            + ('\n⚠️ 飞书只返回了部分成员（群的安全设置），只能加这些人。' if members.get('partial') else '')
             + '\n之后进群的人不会自动加入，可在白名单这个群的一行点“同步成员”补加。'))
         part.append(flow(ui.button(MEMBERS_ADD, f"确认添加 {len(members['add'])} 人", primary=True, fit=True,
                                    pending=members['id']),
@@ -582,12 +510,12 @@ def fitted(ui, view, contacts, head, top, rows, add, group_rows, candidate_rows,
 
 
 def folded_card():
-    """The menu's own 代答 card folded in place (app/proxy/proxy_panel.py, a second click on the menu's 代答)."""
-    return folded_panel('proxy', TITLE, menu_item(TITLE), forward=False)
+    """The menu's own 代答 card folded in place (app/proxy_panel.py, a second click on the menu's 代答)."""
+    return folded_panel('proxy', TITLE, menu_item(TITLE))
 
 
-def expired_card():
-    """An older 代答 card once a newer one is out: nothing on it to click."""
+def expired_card(top=()):
+    """``top``: the 设置 card's tab row, which stays usable on it."""
     head = panel_header('proxy', TITLE, '这张卡已过期', [('已过期', 'neutral')])
-    return styled_panel(head, [md('只有最新的一张代答卡能操作：请用最新的一张，或点机器人菜单「代答」重新打开。')],
-                        f'{TITLE} · 已过期', forward=False)
+    return styled_panel(head, [*top, md('只有最新的一张代答卡能操作：请用最新的一张，或点机器人菜单「代答」重新打开。')],
+                        f'{TITLE} · 已过期')

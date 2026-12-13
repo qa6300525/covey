@@ -1,4 +1,4 @@
-"""网页登录确认 (app/web/web_login.py, cards/web_login.py, app/web/web_ops.py ``login``): the page's ``login`` operation sends one card, once, to
+"""网页登录确认 (app/web_login.py, cards/web_login.py, app/web_ops.py ``login``): the page's ``login`` operation sends one card, once, to
 the owner's private chat; 允许 / 不是我 is the owner's alone, once per event, answered before anything goes over the network, told to the
 page as a ``login`` item (no lock held); the card becomes the result, says the login is void when the page took nothing, or says why
 the page did not take it and can be clicked again; a request past five minutes is expired and sends nothing; once decided the page
@@ -14,9 +14,8 @@ from types import SimpleNamespace
 from covey.app import card_lanes
 from covey.app.card_actions import ACTIONS
 from covey.app.unified import UnifiedBridgeApp
-from covey.app.web import web_login
-from covey.app.web.web_login import WebLogin
-from covey.app.web.web_ops import Ops
+from covey.app.web_login import WebLogin
+from covey.app.web_ops import Ops
 from covey.cards import web_login as cards
 from covey.core import web_sync
 from covey.core.state import read_object
@@ -38,9 +37,6 @@ class Messenger:
     def patch_card(self, profile, message_id, card):
         self.patched.append((message_id, card))
         return True
-
-    def patch_or_tell(self, profile, message_id, card, **kwargs):  # feishu/messenger.py: patch_card, a line when it fails.
-        return self.patch_card(profile, message_id, card)
 
 
 class Case(unittest.TestCase):
@@ -195,8 +191,6 @@ class ClickTests(Case):
         self.assertEqual(outcome, "web_login_allow")
         self.assertEqual((self.requests, self.messenger.patched), ([], []))  # Feishu wants the answer within 3 s.
         self.assertEqual(self.click(event="ev2"), "web_login_busy")  # Its follow-up has not run: a second click waits for it.
-        # A17: said under the card (it was a log line only), and the page is still told once.
-        self.assertEqual([(text, key) for _, text, key, _ in self.messenger.sent[1:]], [(web_login.BUSY, "web-login-busy-ev2")])
         for work, _, _ in follow_ups:
             work()
         self.assertEqual(len(self.requests), 1)
@@ -223,15 +217,8 @@ class WiringTests(Case):
         self.assertIn("login", web_sync.KINDS)
 
     def test_the_operation_sends_the_card_and_says_so(self):
-        env = SimpleNamespace(
-            runtime=SimpleNamespace(
-                access=SimpleNamespace(owner_chat=lambda: "oc_dm", owner_space=lambda: "oc_dm",
-                                       feishu_owner_chat=lambda: "oc_dm", feishu_deliverable=lambda c: True,
-                                       owner_id=lambda: "ou_owner"),
-                log=self.logs.append,
-            ),
-            state_dir=self.state, profile="p",
-        )
+        env = SimpleNamespace(runtime=SimpleNamespace(access=SimpleNamespace(owner_chat=lambda: "oc_dm"), log=self.logs.append),
+                              state_dir=self.state, profile="p")
         ops = Ops(env, login=self.login)
         state, message = ops.run({"kind": "login", "op_id": "login-" + PAYLOAD["request_id"], "payload": PAYLOAD})
         self.assertEqual(state, "done")

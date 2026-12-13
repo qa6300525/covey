@@ -1,6 +1,6 @@
 """Personal spaces (core/spaces.py, app/access.py ``agent_chat``): a butler of its own in each personal group and in
-each private chat of the owner's other accounts, the menu card pinned in a personal group (app/panels/group_menu.py), a board
-and 早晚汇总 of its own there (app/panels/group_boards.py), the space records, and the 群聊 tab's space types."""
+each private chat of the owner's other accounts, the menu card pinned in a personal group (app/group_menu.py), a board
+and 早晚汇总 of its own there (app/group_boards.py), the space records, and the 群聊 tab's space types."""
 from __future__ import annotations
 
 import dataclasses
@@ -18,9 +18,8 @@ from test_group_chat import MEMBER, GroupFixture, group_event
 from test_butler import ButlerUnifiedCase
 from test_pins import NOW, ON, FakePins
 from support.records import write_topic
-from covey.app.panels import bot_menu, digest, group_menu, pins
-from covey.app.turns import saved_send
-from covey.app.panels.overview import RECORD as OVERVIEW_RECORD
+from covey.app import digest, group_menu, pins, saved_send
+from covey.app.overview import RECORD as OVERVIEW_RECORD
 from covey.cards.overview import DISMISS
 from covey.core import butler, placement, spaces
 from covey.core.jobs import upsert_job_record
@@ -70,7 +69,7 @@ class AgentChatTests(ButlerUnifiedCase):
 
 
 class GroupMenuTests(GroupFixture, UnifiedCase):
-    """app/panels/group_menu.py: the menu card pinned in a personal group, whose buttons run the menu's items there."""
+    """app/group_menu.py: the menu card pinned in a personal group, whose buttons run the menu's items there."""
 
     def setUp(self):
         super().setUp()
@@ -97,10 +96,9 @@ class GroupMenuTests(GroupFixture, UnifiedCase):
         self.assertEqual(len(self.sent()), 1)
         self.assertEqual(self.sent()[0].args[1], 'oc_room')
         card = json.dumps(self.sent()[0].args[2], ensure_ascii=False)
-        self.assertEqual([label for _, label in group_menu.ITEMS if f'"{label}"' in card], ['用量', '看板'])
-        self.assertNotIn('"设置"', card)  # 设置 went with the Feishu 设置 card.
+        self.assertEqual([label for _, label in group_menu.ITEMS if f'"{label}"' in card], ['用量', '看板', '设置'])
         self.messenger.pin.assert_called_once_with(self.ctx.profile, 'om_menu1')
-        with mock.patch.object(group_menu, 'VERSION', group_menu.VERSION + 1):
+        with mock.patch.object(group_menu, 'VERSION', 2):
             menu.tick(self.ctx)
         self.messenger.unpin.assert_called_once_with(self.ctx.profile, 'om_menu1')
         self.assertEqual(len(self.sent()), 2)
@@ -120,15 +118,14 @@ class GroupMenuTests(GroupFixture, UnifiedCase):
         self.click('e2', operator=MEMBER)
         self.click('e3', chat='oc_other')
         self.click('e4', key='nope')
-        self.click('e5', key='bridge_settings')  # 设置 of a card pinned before it went: where settings are now, in that group.
-        self.assertEqual(self.opened, [('digest_board', 'oc_room')])
-        self.assertEqual(self.app.messenger.send_text.call_args.args[1:3], ('oc_room', bot_menu.SETTINGS_GONE))
+        self.click('e5', key='bridge_settings')
+        self.assertEqual(self.opened, [('digest_board', 'oc_room'), ('bridge_settings', 'oc_room')])
         self.assertEqual(self.outcomes(), ['group_menu', 'duplicate', 'not_owner', 'group_menu_ignored',
                                            'group_menu_ignored', 'group_menu'])
 
 
 class GroupBoardTests(GroupFixture, UnifiedCase):
-    """app/panels/group_boards.py: each personal group has its own 手上的事 and pinned board, in records of their own, beside the
+    """app/group_boards.py: each personal group has its own 手上的事 and pinned board, in records of their own, beside the
     private chat's; the owner's message there reads it."""
 
     def setUp(self):
@@ -171,7 +168,7 @@ class GroupBoardTests(GroupFixture, UnifiedCase):
                          'pinned-overview.oc_room.json')
 
     def test_the_group_has_its_own_index_and_board_and_the_private_chat_keeps_its_own(self):
-        self.assertEqual([name for name, _ in self.app.group_boards.threads()], ['overview-oc_room', 'digest-oc_room'])
+        self.assertEqual([name for name, _ in self.app.group_boards.threads()], ['overview-oc_room'])
         self.job('room_run', 1, 'oc_room', 't1', timings={'backend_started': NOW - 60})
         self.job('dm_res', 2, 'oc_dm', 't2', status='done', timings={'delivered': NOW - 30})
         self.tick(NOW)
@@ -188,8 +185,8 @@ class GroupBoardTests(GroupFixture, UnifiedCase):
         self.assertIn('只列这个私聊里的任务', cards['oc_dm'])
 
     def test_without_personal_groups_or_the_overview_no_thread(self):
-        with mock.patch.dict(os.environ, {'COVEY_PINNED_OVERVIEW': '0'}):
-            self.assertEqual([name for name, _ in self.app.group_boards.threads()], ['digest-oc_room'])
+        with mock.patch.dict(os.environ, {'COVEY_PINNED_OVERVIEW': ''}):
+            self.assertEqual(self.app.group_boards.threads(), ())
         setspaces(self.access, personal_groups=frozenset())
         self.assertEqual(self.app.group_boards.threads(), ())
 
@@ -204,7 +201,7 @@ class GroupBoardTests(GroupFixture, UnifiedCase):
         self.tick(NOW + pins.GAP)
         self.assertEqual(self.record('oc_room')['pins'], [])
         self.assertEqual([pin['message_id'] for pin in self.record('oc_dm')['pins']], ['om_dm_res'])
-        with mock.patch.dict(os.environ, {'COVEY_PINNED_TOPICS': '0'}):
+        with mock.patch.dict(os.environ, {'COVEY_PINNED_TOPICS': ''}):
             self.assertEqual(self.app.group_boards.owner_active(self.ctx, 'oc_room', NOW + 1), {})
 
     def test_a_group_message_of_the_owner_reaches_owner_active(self):
@@ -218,7 +215,7 @@ class GroupBoardTests(GroupFixture, UnifiedCase):
         self.app.group_boards.threads()
         self.job('room_q', 1, 'oc_room', 't1', status='done', timings={'delivered': NOW - 30})
         self.tick(NOW)
-        with mock.patch('covey.app.panels.overview.time', SimpleNamespace(time=lambda: NOW + 10)):
+        with mock.patch('covey.app.overview.time', SimpleNamespace(time=lambda: NOW + 10)):
             outcome = self.app.overview.claim(self.ctx, {'chat_id': 'oc_room', 'message_id': 'om_index_oc_room'},
                                               {'kind': DISMISS, 'topics': ['t1']}, True)
         self.assertEqual(outcome, 'overview_dismiss')
@@ -245,7 +242,7 @@ class AgentChatAnswerHeadTests(UnifiedCase):
 
 
 class GroupDigestTests(unittest.TestCase):
-    """app/panels/group_boards.py's Digest: 早晚汇总 of a personal group's topics, sent there, in a record of its own; the
+    """app/group_boards.py's Digest: 早晚汇总 of a personal group's topics, sent there, in a record of its own; the
     private chat's goes on as before."""
 
     def setUp(self):
@@ -300,9 +297,7 @@ class GroupBoardsDigestThreadTests(GroupFixture, UnifiedCase):
     def test_a_digest_thread_for_each_agent_group_handed_its_dismissals(self):
         self.group_setup()
         setspaces(self.access, personal_groups=frozenset({'oc_room'}))
-        from covey.core import butler_settings
-        butler_settings.update(self.ctx.state_dir, digest_times='09:30,23:30')
-        with mock.patch.dict(os.environ, {'COVEY_PINNED_OVERVIEW': '1'}):
+        with mock.patch.dict(os.environ, {digest.ENV: '09:30,23:30', 'COVEY_PINNED_OVERVIEW': '1'}):
             names = [name for name, _ in self.app.group_boards.threads()]
         self.assertEqual(names, ['overview-oc_room', 'digest-oc_room'])
         room = self.app.group_boards.boards['oc_room']
@@ -310,14 +305,16 @@ class GroupBoardsDigestThreadTests(GroupFixture, UnifiedCase):
         self.assertEqual(room.unhanded[digest.Digest.origin], self.app.group_boards.digests['oc_room'].undismissed)  # 撤销 too.
 
 
-class SettingsRulesChatTests(UnifiedCase):
-    """The 新话题 defaults the web page's 设置 shows follow the last launch of the chat named, the owner's private chat by
-    default."""
+class SettingsCardChatTests(UnifiedCase):
+    """The 设置 card's 新话题 defaults follow the last launch of the chat the card is in."""
 
-    def test_the_rules_resolve_with_the_chat_given(self):
-        panel = self.app.butler_env.settings.rules
+    def test_the_card_resolves_with_its_own_chat(self):
+        panel = self.app.butler_panel
+        with mock.patch.object(panel, 'card', return_value={}) as card:
+            panel.tab_card(self.ctx, 'tok', {'view': {'token': 'tok'}, 'tab': 'topic', 'chat_id': 'oc_room'})
+        self.assertEqual(card.call_args.args[3], 'oc_room')
         seen = []
-        with mock.patch('covey.app.web.web_rules.resolve',
+        with mock.patch('covey.app.butler_panel.resolve',
                         side_effect=lambda topics, state, chat, defaults, **kw: (seen.append(chat), 'no')[1]):
             from covey.core.butler_settings import load
             panel.follows(self.ctx, load(self.ctx.state_dir).topic_defaults, {}, 'oc_room')
@@ -334,10 +331,6 @@ class SpaceRecordTests(GroupFixture, UnifiedCase):
         self.group_setup()
         self.state = self.ctx.state_dir
 
-    def saved(self):
-        """The chats with a record under <state>/spaces/."""
-        return sorted(json.loads(path.read_text())['chat_id'] for path in (self.state / spaces.SPACES_DIR).glob('*.json'))
-
     def test_a_record_keeps_its_title_and_is_written_only_when_it_changes(self):
         first = spaces.save_space(self.state, 'oc_room', spaces.PERSONAL, '项目群')
         self.assertEqual((first['kind'], first['title']), ('personal', '项目群'))
@@ -347,22 +340,40 @@ class SpaceRecordTests(GroupFixture, UnifiedCase):
         self.assertEqual(path.stat().st_mtime_ns, stamp)
         spaces.save_space(self.state, 'oc_room', spaces.TEAM)
         self.assertEqual(spaces.read_space(self.state, 'oc_room')['kind'], 'team')
-        self.assertEqual(self.saved(), ['oc_room'])
+        self.assertEqual([r['chat_id'] for r in spaces.list_spaces(self.state)], ['oc_room'])
         self.assertEqual(spaces.read_space(self.state, 'oc_none'), {})
 
     def test_the_menu_thread_notes_each_personal_group_with_its_title_and_none_by_default(self):
         self.access.lookup = mock.Mock(return_value={'name': '项目群'})
         self.app.group_menu.tick(self.ctx)
-        self.assertEqual(self.saved(), [])
+        self.assertEqual(spaces.list_spaces(self.state), [])
         setspaces(self.access, personal_groups=frozenset({'oc_room'}))
         self.app.messenger.create_and_send_card = mock.Mock(return_value=('c', 'om_menu'))
         self.app.messenger.pin = mock.Mock(return_value=True)
         self.app.group_menu.tick(self.ctx)
         self.app.group_menu.tick(self.ctx)
-        self.assertEqual(self.saved(), ['oc_room'])
-        self.assertEqual({k: spaces.read_space(self.state, 'oc_room')[k] for k in ('kind', 'title')},
-                         {'kind': 'personal', 'title': '项目群'})
+        self.assertEqual([(r['chat_id'], r['kind'], r['title']) for r in spaces.list_spaces(self.state)],
+                         [('oc_room', 'personal', '项目群')])
         self.assertEqual(self.access.lookup.call_count, 1)
+
+    def test_the_group_tab_says_each_groups_space_type_only_with_a_spaces_section(self):
+        manager = self.app.group_manager
+        self.activate('group')  # A team space: the owner's @ there, then his word (app/group_manager.py ask).
+        plain = json.dumps(manager.card({'token': 't' * 24, 'revision': 1, 'page': 0}, {}), ensure_ascii=False)
+        self.assertNotIn('空间', plain)
+        self.assertEqual(manager.listed()[1], None)
+        setspaces(self.access, personal_groups=frozenset({'oc_room'}))
+        groups, kinds = manager.listed()
+        self.assertEqual(kinds, {'group': 'team', 'oc_room': 'personal'})
+        card = json.dumps(manager.card({'token': 't' * 24, 'revision': 1, 'page': 0}, {'oc_room': '项目群'}),
+                          ensure_ascii=False)
+        self.assertIn('个人空间', card)
+        self.assertIn('团队空间', card)
+        self.assertIn('项目群', card)
+        names = manager.lookup(self.ctx)['names']
+        self.assertTrue(all(isinstance(v, str) for v in names.values()))
+        self.assertEqual({r['chat_id']: r['kind'] for r in spaces.list_spaces(self.state)},
+                         {'group': 'team', 'oc_room': 'personal'}) if names else None
 
 
 class PersonalGroupAccessTests(GroupFixture, UnifiedCase):
@@ -371,19 +382,14 @@ class PersonalGroupAccessTests(GroupFixture, UnifiedCase):
         self.group_setup()
         setspaces(self.access, personal_groups=frozenset({'group'}))
 
-    def unmentioned(self, sender, chat='group', **event):
-        """Why a message without the bot's @ is not served (app/access.py unmentioned); '' when it is."""
-        return self.access.unmentioned({'chat_id': chat, 'content': '继续', **event}, chat, sender)
-
-    def test_the_owner_talks_without_the_at_in_a_personal_group_and_a_member_is_not_served(self):
-        self.assertEqual(self.unmentioned('owner'), '')
-        self.assertEqual(self.unmentioned(MEMBER), 'not_mentioned')
-        self.assertEqual(self.unmentioned('owner', 'oc_other'), 'not_mentioned')
-        self.assertEqual(self.unmentioned('owner', mentions=[{'id': MEMBER}]), 'for_others')  # Said to someone else.
+    def test_the_owner_talks_freely_in_a_personal_group_and_a_member_is_not_served(self):
+        self.assertTrue(self.access.talks_freely('owner', 'group'))
+        self.assertFalse(self.access.talks_freely(MEMBER, 'group'))
+        self.assertFalse(self.access.talks_freely('owner', 'oc_other'))
 
     def test_without_the_section_the_owner_needs_the_at_as_before(self):
         setspaces(self.access, personal_groups=frozenset())
-        self.assertEqual(self.unmentioned('owner'), 'not_mentioned')
+        self.assertFalse(self.access.talks_freely('owner', 'group'))
 
     def test_a_notify_space_group_has_no_board_of_its_own(self):
         setspaces(self.access, personal_groups=frozenset({'group', 'oc_room'}), notify_space='oc_room')

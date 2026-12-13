@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import importlib.util
 import os
-import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -13,6 +12,9 @@ from support import REPO
 SPEC = importlib.util.spec_from_file_location("privacy_check", REPO / "scripts" / "privacy_check.py")
 check = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(check)
+
+DENYLIST = REPO / "extensions" / "covey_internal" / "privacy-denylist.txt"
+
 
 def rules(text, denylist=(), rel=""):
     return [rule for _, rule in check.scan_text(text, denylist, rel)]
@@ -39,36 +41,11 @@ class RuleTest(unittest.TestCase):
                 self.assertIn(rule, rules(text))
 
     def test_placeholders_and_ordinary_text_pass(self):
-        for text in ("ou_xxx and oc_test", "bob@example.com", "git@github.com:me/repo.git",
-                     "${REPO:-git@code.acme.invalid:org/tool.git}", "${REPO:+hg@code.acme.invalid:org/tool}",
-                     "/home/user/x /home/tiger/y",
+        for text in ("ou_xxx and oc_test", "bob@example.com", "git@github.com:me/repo.git", "/home/user/x /home/tiger/y",
                      "pkg@1.5.2 and @scope/name@0.15.0", "http://127.0.0.1:8080", "8.8.8.8", "192.0.2.5",
                      "[2001:db8::14]:443", "fe80::1%eth0", "::1", "fcde and fd12", "a:fd00:b"):
             with self.subTest(text=text):
                 self.assertEqual(rules(text), [])
-
-    def test_ssh_repo_exception_does_not_hide_real_emails_and_allowed_ips_are_scoped(self):
-        self.assertEqual(rules("${EMAIL:-alice@corp.io}"), ["真实邮箱"])
-        self.assertEqual(rules("foo-git@corp.io:note"), ["真实邮箱"])
-        self.assertEqual(rules("-git@corp.io"), ["真实邮箱"])
-
-        declared_v4 = "10." + "20.30.40"
-        other_v4 = "10." + "99.88.77"
-        declared_v6 = "fd12:3456:789a::1"
-        other_v6 = "fd12:3456:789a::2"
-        self.assertEqual(check.scan_text(f"endpoint http://{declared_v4}:8080", allowed_ips=(declared_v4,)), [])
-        self.assertEqual(
-            check.scan_text(f"a={declared_v4} b={other_v4}", allowed_ips=(declared_v4,)),
-            [(1, "私网 IP")],
-        )
-        self.assertEqual(
-            check.scan_text(f"addr {declared_v6}", allowed_ips=("FD12:3456:789A:0:0:0:0:1",)),
-            [],
-        )
-        self.assertEqual(
-            check.scan_text(f"addr {other_v6}", allowed_ips=(declared_v6,)),
-            [(1, "内网 IPv6")],
-        )
 
     def test_a_line_exemption_needs_a_reason(self):
         self.assertEqual(rules("/mnt/bn/x  # privacy: allow 测试里的挂载点"), [])
@@ -117,48 +94,13 @@ class DenylistTest(unittest.TestCase):
             self.assertEqual(check.run(["a.md"], None, Path(root)), [])
 
 
-class SinceTest(unittest.TestCase):
-    """--since: the files a branch changed, so a hand-in is checked in seconds and main's old hits do not hold it."""
-
-    def test_only_the_core_files_changed_since_the_fork_point_are_checked(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-
-            def git(*args):
-                subprocess.run(["git", *args], cwd=root, check=True, capture_output=True, text=True)
-
-            git("init", "-q", "-b", "main")
-            git("config", "user.name", "t")
-            git("config", "user.email", "t@example.com")
-            for rel, text in (("docs/old.md", "acmecorp on main already\n"), ("docs/kept.md", "ok\n"),
-                              ("tests/gone.py", "x = 1\n")):
-                (root / rel).parent.mkdir(parents=True, exist_ok=True)
-                (root / rel).write_text(text)
-            git("add", "-A")
-            git("commit", "-q", "-m", "base")
-            git("checkout", "-q", "-b", "topic")
-            (root / "docs/kept.md").write_text("ok\nsee acmecorp\n")
-            (root / "docs/history").mkdir()
-            (root / "docs/history/h.md").write_text("acmecorp\n")
-            (root / "formal").mkdir()
-            (root / "formal/f.lean").write_text("acmecorp\n")
-            (root / "tests/gone.py").unlink()
-            git("add", "-A")
-            git("commit", "-q", "-m", "change")
-            (root / "tests/new_sample.py").write_text("SAMPLE = 'acmecorp'\n")  # Not committed yet: still checked.
-
-            changed = check.changed_since("main", root)
-            self.assertEqual(sorted(changed), ["docs/history/h.md", "docs/kept.md", "tests/new_sample.py"])
-            deny = Path(tmp) / ".git" / "words.txt"
-            deny.write_text("acmecorp\n")
-            self.assertEqual(sorted(check.run(changed, str(deny), root)),
-                             ["docs/kept.md:2: 内部名词 acmecorp", "tests/new_sample.py:1: 内部名词 acmecorp"])
-
-
 class CoreTest(unittest.TestCase):
     def test_the_core_set_is_clean_by_the_general_rules(self):
         self.assertEqual(check.run(check.CORE, None), [])
-    # With an extension's denylist: that extension's test (it keeps the list).
+
+    @unittest.skipUnless(DENYLIST.is_file(), "the company extension's denylist is not in this tree")
+    def test_the_core_set_is_clean_with_the_extensions_denylist(self):
+        self.assertEqual(check.run(check.CORE, str(DENYLIST)), [])
 
 
 if __name__ == "__main__":

@@ -7,8 +7,8 @@ from support.world import UnifiedCase
 from covey.core.topics import read_topic, remember_topic_message
 
 
-# Commands that retired single-harness bots registered; all must stay inert (/settings is now a Feishu official slash command).
-COMMANDS = ('menu', 'workspace', 'status', 'history', 'stop', 'retry', 'cancel', 'steer', 'start', 'help')
+# Commands that retired single-harness bots registered; all must stay inert.
+COMMANDS = ('menu', 'workspace', 'settings', 'status', 'history', 'stop', 'retry', 'cancel', 'steer', 'start', 'help')
 
 
 class RetiredShortcutTests(UnifiedCase):
@@ -19,8 +19,7 @@ class RetiredShortcutTests(UnifiedCase):
         for name in (*COMMANDS, 'harness'):
             self.receive('cmd-' + name, '/' + name)
         app, _ = self.route('cmd-help')
-        app.submission.selection_card.assert_not_called()
-        self.assertEqual(self.app.runtime.jobs.queue.qsize(), len(COMMANDS) + 1)
+        self.assertEqual(app.submission.selection_card.call_count, len(COMMANDS) + 1)
 
     def test_old_cards_and_native_menus_cannot_change_settings_or_create_topics(self):
         app, ctx = self.route('old')
@@ -50,7 +49,8 @@ class RetiredShortcutTests(UnifiedCase):
     def test_stop_callback_is_scoped_to_source_topic(self):
         for root in ('one', 'two'):
             self.receive(root, 'work')
-            _, ctx = self.route(root)
+            app, ctx = self.route(root)
+            app.submission.start_workspace(ctx, 'chat', self.work.name)
             remember_topic_message(ctx.state_dir, ctx.topic_id, 'chat', root + '-card')
         first, second = [self.app.runtime.jobs.queue.get_nowait() for _ in range(2)]
         click = {'operator_id': 'owner', 'chat_id': 'chat', 'message_id': 'one-card', 'event_id': 'stop',

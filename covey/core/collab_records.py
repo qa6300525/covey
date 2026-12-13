@@ -1,5 +1,5 @@
 """协作记录 (docs/architecture.md 多参与者协作 · 协作记录与状态机, COVEY_COLLAB): one file a collaboration,
-<state>/collab/<id>.json, written by the Bridge alone (app/collab/collab_flow.py), under its lock and never across a network call
+<state>/collab/<id>.json, written by the Bridge alone (app/collab_flow.py), under its lock and never across a network call
 (rule 1). A state changes only by core/collab.py's tables (``move_ask``, ``move_collab``: ``collab.moved``), so an ended
 ask or collaboration never runs again, and a late answer is kept without waking anybody.
 
@@ -24,6 +24,7 @@ import time
 from pathlib import Path
 
 from covey.core import collab
+from covey.core import env as cenv
 from covey.core.locks import resource_lock
 from covey.core.state import read_object, write_json
 
@@ -34,14 +35,22 @@ REPLY_CHARS = 12000  # Of an answer's words kept and handed to the integrator.
 WORDS_CHARS = 600  # Of the owner's words of the root kept.
 
 
+def _seconds(raw, default) -> int:
+    try:
+        value = int(str(raw or "").strip() or default)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
 def queue_seconds() -> int:
-    """How long an ask waits for its helper's turn to end."""
-    return collab.QUEUE_SECONDS
+    """How long an ask waits for its helper's turn to end: COVEY_COLLAB_QUEUE_SECONDS, else core/collab.py QUEUE_SECONDS."""
+    return _seconds(cenv.get("COVEY_COLLAB_QUEUE_SECONDS", ""), collab.QUEUE_SECONDS)
 
 
 def window_seconds() -> int:
-    """A whole collaboration's window."""
-    return collab.WINDOW_SECONDS
+    """A whole collaboration's window: COVEY_COLLAB_WINDOW_SECONDS, else core/collab.py WINDOW_SECONDS."""
+    return _seconds(cenv.get("COVEY_COLLAB_WINDOW_SECONDS", ""), collab.WINDOW_SECONDS)
 
 
 def path(state_dir, collab_id) -> Path:

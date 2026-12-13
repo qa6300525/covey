@@ -1,4 +1,4 @@
-"""The bot menu (app/panels/bot_menu.py): who is served, each key's feature, duplicates, the owner's private
+"""The bot menu (app/bot_menu.py): who is served, each key's feature, duplicates, the owner's private
 chat it answers in, and the menu subscription staying optional for health."""
 from __future__ import annotations
 
@@ -7,21 +7,16 @@ import unittest
 from unittest import mock
 
 from support.world import UnifiedCase
-from support import requires_hook
-from support.butler import switch_on
-from covey.app.panels import bot_menu
+from support import requires_extension
+from covey.app import bot_menu
 from covey.app.access import OWNER_CHAT
-from covey.app.panels.bot_menu import FIRST_TEXT, open_owner_chat
+from covey.app.bot_menu import FIRST_TEXT, open_owner_chat
 from covey.app.health import bridge_snapshot
 from covey.feishu import events, messenger, transport
 
 # The menu keys every deployment wires (app/unified.py ``menu``): the butler's own key comes with its switch, 看板
 # with the digest's times.
-KEYS = ('weekly_usage', 'proxy_settings')
-# The older 仓库, 脱敏 and 群聊 items (core/app_manifest.py STALE_MENU_KEYS) are off the app's menu; a cached copy is told where they went.
-STALE = ('manage_workspaces', 'redaction_dashboard', 'manage_groups')
-# The Feishu 设置 card's keys (app/panels/bot_menu.py RETIRED_KEYS): a click says settings are the web page's now.
-RETIRED = ('bridge_settings', 'main_thread_settings')
+KEYS = ('weekly_usage', 'manage_workspaces', 'proxy_settings', 'redaction_dashboard', 'manage_groups', 'bridge_settings')
 
 
 class MenuTests(UnifiedCase):
@@ -49,45 +44,29 @@ class MenuTests(UnifiedCase):
         self.assertEqual(self.calls, [(key, 'oc_dm', 'ev-' + key) for key in KEYS])
         self.assertEqual(self.opened, [])
 
-    @requires_hook("proxy_sender")
+    @requires_extension()
     def test_the_real_features_are_wired_to_the_keys(self):
-        switch_on(self)  # The butler's old key too, unless COVEY_BUTLER=0 (docs/butler.md 开不开管家).
         fresh = type(self.app)(script_path=self.app.runtime.script_path)
-        self.assertEqual(set(fresh.menu.actions), set(KEYS) | set(STALE) | set(RETIRED) | {'digest_board', 'project_talk_picker'})
-        self.assertEqual({key: getattr(action, '__func__', None) or action.func.__func__
-                          for key, action in fresh.menu.actions.items()}, {
-            'digest_board': type(fresh.digest).board,
-            'project_talk_picker': type(fresh.project_slash).open_picker,
-            'weekly_usage': type(fresh.weekly_usage).send,
-            'proxy_settings': type(fresh.proxy.panel).open,
-            **{key: type(fresh.menu).moved for key in (*STALE, *RETIRED)}})
+        # The butler's old key too, unless COVEY_BUTLER=0 (docs/butler.md 私聊模式).
+        self.assertEqual(set(fresh.menu.actions), set(KEYS) | {'main_thread_settings'})
+        self.assertEqual({key: action.__func__ for key, action in fresh.menu.actions.items()}, {
+            'weekly_usage': type(fresh.weekly_usage).send, 'manage_workspaces': type(fresh.settings_hub).open_workspaces,
+            'proxy_settings': type(fresh.proxy.panel).open, 'redaction_dashboard': type(fresh.settings_hub).open_redaction,
+            'manage_groups': type(fresh.group_manager).open, 'bridge_settings': type(fresh.settings_hub).open,
+            'main_thread_settings': type(fresh.settings_hub).open_main})
         with mock.patch.dict('os.environ', {'COVEY_BUTLER': '0'}):
             ruled_out = type(self.app)(script_path=self.app.runtime.script_path)
-        self.assertEqual(set(ruled_out.menu.actions), set(KEYS) | set(STALE) | set(RETIRED) | {'digest_board', 'project_talk_picker'})
-        # Each folds its newest card in place (app/panels/bot_menu.py).
+        self.assertEqual(set(ruled_out.menu.actions), set(KEYS))
+        # Each folds its newest card in place (app/bot_menu.py); the old 工作区 and 脱敏 keys send a 设置 card.
         self.assertEqual({key: fold.__func__ for key, fold in fresh.menu.folds.items()}, {
             'weekly_usage': type(fresh.weekly_usage).fold, 'proxy_settings': type(fresh.proxy.panel).fold,
-            'digest_board': type(fresh.digest).fold_board,
-            'project_talk_picker': type(fresh.project_slash).fold_picker})  # 看板 & /p in every deployment.
-
-    def test_a_cached_copy_of_a_removed_item_is_told_where_its_page_went_or_that_it_went(self):
-        menu = bot_menu.BotMenu(self.app.runtime, 'inbound', {}, bot_menu.Panels(self.app.runtime, self.app.messenger))
-        self.assertEqual(set(menu.actions), set(STALE) | set(RETIRED))
-        menu.actions['manage_workspaces'](self.ctx, 'oc_dm', 'src-w', shown=lambda message_id: None)
-        self.assertEqual(self.app.messenger.send_text.call_args.args[1:3],
-                         ('oc_dm', '「仓库」已移到网页工作台设置页的「工作空间」，菜单里的这一项没有用了。'))
-        # The Feishu 设置 card was taken out: the menu's 设置 and the butler's older key say settings are the web page's.
-        for key in RETIRED:
-            menu.actions[key](self.ctx, 'oc_dm', 'src-' + key, shown=lambda message_id: None)
-            self.assertEqual(self.app.messenger.send_text.call_args.args[1:3], ('oc_dm', bot_menu.SETTINGS_GONE))
-        # 群聊设置 was taken out with its tab (T987): its item only says so.
-        menu.actions['manage_groups'](self.ctx, 'oc_dm', 'src-g', shown=lambda message_id: None)
-        self.assertEqual(self.app.messenger.send_text.call_args.args[1:3],
-                         ('oc_dm', '群聊设置已下线，菜单里的「群聊」没有用了：把机器人拉进你在的群，群里的人 @ 它就直接开工。'))
-        # 敏感词脱敏 was taken out with its tab (T947): its item only says so.
-        menu.actions['redaction_dashboard'](self.ctx, 'oc_dm', 'src-r', shown=lambda message_id: None)
-        self.assertEqual(self.app.messenger.send_text.call_args.args[1:3], ('oc_dm', '敏感词脱敏已下线，菜单里的「脱敏」没有用了。'))
-        self.assertEqual(self.click('manage_groups', 'ev-moved'), 'unknown_key')  # setUp's table has none of them.
+            'manage_groups': type(fresh.group_manager).fold, 'bridge_settings': type(fresh.settings_hub).fold})
+        # 看板 only with the digest's times set (app/digest.py).
+        self.assertNotIn('digest_board', fresh.menu.actions)
+        with mock.patch.dict('os.environ', {'COVEY_DIGEST_TIMES': '09:30,23:30'}):
+            timed = type(self.app)(script_path=self.app.runtime.script_path)
+        self.assertEqual((timed.menu.actions['digest_board'].__func__, timed.menu.folds['digest_board'].__func__),
+                         (type(timed.digest).board, type(timed.digest).fold_board))
 
     def test_others_unknown_keys_and_a_second_delivery_are_logged_and_ignored(self):
         self.dm('m1')
@@ -141,7 +120,7 @@ class MenuTests(UnifiedCase):
         self.app.menu.actions = {key: (lambda ctx, chat, source, shown: shown(next(sent))) for key in KEYS}
         recall = self.app.messenger.recall
         self.click('weekly_usage', 'ev1')
-        self.click('proxy_settings', 'ev2')  # Another item: its own card, nothing recalled.
+        self.click('manage_groups', 'ev2')  # Another item: its own card, nothing recalled.
         recall.assert_not_called()
         self.click('weekly_usage', 'ev3')
         recall.assert_called_once_with(self.ctx.profile, 'om_1')
@@ -153,7 +132,7 @@ class MenuTests(UnifiedCase):
         self.assertEqual(recall.call_count, 2)
         record = json.loads((self.ctx.state_dir / bot_menu.PANELS).read_text())
         self.assertEqual({key: value['message_id'] for key, value in record.items()},
-                         {'weekly_usage': 'om_4', 'proxy_settings': 'om_2'})
+                         {'weekly_usage': 'om_4', 'manage_groups': 'om_2'})
 
     def test_a_card_in_another_chat_or_a_broken_record_is_not_recalled(self):
         panels = bot_menu.Panels(self.app.runtime, self.app.messenger)

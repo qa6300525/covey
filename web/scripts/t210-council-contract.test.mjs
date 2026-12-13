@@ -56,7 +56,7 @@ async function resetTables() {
 }
 
 test('C4-1: SETTINGS_WHATS 与 Bridge web_settings.py CHANGES 枚举完全对齐且包含 model_pricing', () => {
-  const pySrc = readFileSync(join(REPO, 'covey/app/web/web_settings.py'), 'utf8');
+  const pySrc = readFileSync(join(REPO, 'covey/app/web_settings.py'), 'utf8');
   const m = pySrc.match(/CHANGES\s*=\s*\(([\s\S]*?)\)/u);
   assert.ok(m, '未在 web_settings.py 找到 CHANGES 定义');
   const pyChanges = [...m[1].matchAll(/"([a-z0-9_]+)"/gu)].map((x) => x[1]);

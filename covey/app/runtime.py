@@ -10,11 +10,11 @@ import queue
 import threading
 from pathlib import Path
 
-from covey.app.turns import detached
+from covey.app import detached
 from covey.app.access import Access
 from covey.core import butler_tracks, timing
 from covey.core.jobs import job_key
-from covey.core.scheduler import is_answer_continuation, topic_key
+from covey.core.scheduler import topic_key
 from covey.core.source_book import SourceBook
 
 NO_NEW_JOBS = "任务进程不新建任务"  # Runtime.refuse_new_job's error, in a task runner.
@@ -29,7 +29,7 @@ def print_log(message: str) -> None:
 def job_stage(job) -> str:
     """Where a task is for a supplement: queued (registered, not started), starting (taken by a worker, no backend
     control yet), running, paused (waiting for an answer) or ended. Reads the task's own fields only (no lock, no
-    file, no call): app/steer/steering.py steer_stage says it, and ``JobRegistry.family_live`` counts by it."""
+    file, no call): app/steering.py steer_stage says it, and ``JobRegistry.family_live`` counts by it."""
     if job.cancel_event.is_set() or job.answer_finalized:
         return "ended"
     control = job.backend_control
@@ -62,6 +62,7 @@ class JobRegistry:
         self.finishing: set = set()
         self.queue: queue.Queue = queue.Queue()
         self.counter = 0
+        self.state_dir = None
 
     def settling(self, message_id) -> bool:
         """``message_id``'s job is registered here, or has ended with its task runner still finishing."""
@@ -70,6 +71,9 @@ class JobRegistry:
 
     def next_id(self) -> int:
         with self.lock:
+            if self.state_dir is not None:
+                from covey.core.jobs import max_job_id
+                self.counter = max(self.counter, max_job_id(self.state_dir))
             self.counter += 1
             return self.counter
 
@@ -115,22 +119,14 @@ class JobRegistry:
                 None,
             )
 
-    def ahead_of(self, job, after_job_id: int = 0):
-        """This topic's jobs before ``job`` that are still to run or running.
-
-        An answer continuation jumps ahead of unstarted ordinary queued follow-ups queued after its asking job, so
-        only already started tasks, earlier answer continuations, and jobs up to ``after_job_id`` (its asking task, if
-        still registered) count as ahead of it.
-        """
-        answer = is_answer_continuation(job)
+    def ahead_of(self, job):
+        """This topic's jobs before ``job`` that are still to run or running."""
         with self.lock:
             return sorted((j for j in self.by_id.values()
                            if j is not job and j.topic_id == job.topic_id
                            and j.chat_id == job.chat_id and int(j.job_id) < int(job.job_id)
                            and not j.cancelled_before_start
-                           and not (j.cancel_event and j.cancel_event.is_set())
-                           and (not answer or j.execution_started or is_answer_continuation(j)
-                                or (after_job_id > 0 and int(j.job_id) <= after_job_id))),
+                           and not (j.cancel_event and j.cancel_event.is_set())),
                           key=lambda j: int(j.job_id))
 
     def topic_jobs(self, topic_id, chat_id) -> list:
@@ -181,11 +177,6 @@ class JobRegistry:
         with self.lock:
             return len({topic_key(j) for j in self.by_id.values() if where is None or where(j)})
 
-    def topics_holding(self, where=None) -> list:
-        """The topics ``topic_count`` counts, as (chat_id, topic_id), the first registered first: who holds the slots."""
-        with self.lock:
-            return list(dict.fromkeys(topic_key(j) for j in self.by_id.values() if where is None or where(j)))
-
     def busy(self) -> bool:
         with self.lock:
             return bool(self.by_id or self.finishing)
@@ -206,16 +197,16 @@ class Runtime:
       decides who else is served: members of the groups the owner activated.
     - ``state_dir``: the Bridge's state directory, once its context is built (None in a bare app).
     - ``job_ended``: callables told each job that leaves the registry (``unregister_reply_job``): how
-      代答 learns at once that a job of one of its topics ended (app/proxy/proxy.py ``job_ended``).
+      代答 learns at once that a job of one of its topics ended (app/proxy.py ``job_ended``).
     - ``card_queues``: every controller's CardActionQueue (app/card_queue.py), so a clean stop
       runs the clicks they accepted (CardLanes.drain).
     - ``script_path`` / ``cli_argv``: how this process was started; a task runner rebuilds
       the Bridge from them. ``runner``: inside a task runner, its link to the Bridge
       (app.detached.RunnerLink); ``in_runner`` says whether there is one.
     - ``adopted_keys``: jobs whose live task runner survived a restart.
-    - ``connection_health`` / ``availability_health`` / ``web_sync_health``: the latest samples of the
-      connection, model-access and web-sync watchers, reported by the health endpoint.
-    - ``sources``: the owner's messages read back for a recall or an edit (core/source_book.py, app/steer/source_watch.py).
+    - ``connection_health`` / ``availability_health``: the latest samples of the
+      connection and model-access watchers, reported by the health endpoint.
+    - ``sources``: the owner's messages read back for a recall or an edit (core/source_book.py, app/source_watch.py).
     """
 
     def __init__(self, *, script_path: str | Path, log_sink=print_log) -> None:
@@ -228,17 +219,11 @@ class Runtime:
         self.session_lock = threading.Lock()
         self.log_sink = log_sink
         self.owner_open_id: str | None = None
-        self.feishu_enabled: bool = True
-        self.channels = None
-        self.plain_presenter = None
-        self.text_router = None
-        self.plugins = None
         self.access = Access(self)
         self.adopted_keys: frozenset | set = frozenset()
         self.connection_health: dict = {}
         self.availability_health: dict = {}
         self.worker_health: dict = {}
-        self.web_sync_health: dict = {}
         self.job_ended: list = []
         self.card_queues: list = []
         self.sources = SourceBook()

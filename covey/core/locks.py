@@ -1,21 +1,17 @@
 """Resource-scoped locks. The registry never holds a lock during I/O."""
 import fcntl
-import logging
 import os
 import re
 import threading
 import weakref
 from pathlib import Path
 
-from covey.core import storage_watch
 from covey.core.file_lock import open_lock, runtime_locks_enabled
 
-_LOG = logging.getLogger(__name__)
 _guard = threading.Lock()
 _locks = weakref.WeakValueDictionary()
-_shared_tls = threading.local()  # Per-thread SharedFileLock depth and callbacks deferred until outermost release.
 # Records the bridge and its task runners both rewrite: held across processes too. "answer-cards"
-# (app/turns/answer_cards.py, app/turns/saved_send.py keep): a task runner keeps its answer's Outgoing and lists its cards while the
+# (app/answer_cards.py, app/saved_send.py keep): a task runner keeps its answer's Outgoing and lists its cards while the
 # Bridge writes back an upload's 产物 (refresh); held only around reading and writing that file, never another lock.
 SHARED = {"record", "question", "answer-cards"}
 # A card's lock orders its writes: each takes its sequence (core/card_sequence.reserve) and goes out under it.
@@ -35,23 +31,6 @@ def configure_card_locks(state_dir):
     return previous
 
 
-def defer_after_shared_lock(callback) -> bool:
-    """Queue ``callback`` to run right after this thread releases its outermost SharedFileLock; False when none is held."""
-    if getattr(_shared_tls, "depth", 0) <= 0:
-        return False
-    deferred = getattr(_shared_tls, "deferred", None)
-    if deferred is None:
-        deferred = []
-        _shared_tls.deferred = deferred
-    deferred.append(callback)
-    return True
-
-
-def holding_shared_file_lock() -> bool:
-    """Whether the current thread currently holds at least one SharedFileLock."""
-    return getattr(_shared_tls, "depth", 0) > 0
-
-
 class SharedFileLock:
     """A reentrant thread lock that also holds a lock file, so other processes wait as well.
 
@@ -64,21 +43,16 @@ class SharedFileLock:
         self.local = threading.RLock()
         self.depth = 0
         self.fd = None
-        self.held = None  # While held: the hold as core/storage_watch.py watches it.
 
     def __enter__(self):
-        with storage_watch.watched("等锁 " + self.path.name):
-            self.local.acquire()
-            if self.depth == 0:
-                try:
-                    self.fd = self._open_locked()
-                except BaseException:
-                    self.local.release()
-                    raise
+        self.local.acquire()
         if self.depth == 0:
-            self.held = storage_watch.watched("持锁 " + self.path.name).enter()
+            try:
+                self.fd = self._open_locked()
+            except BaseException:
+                self.local.release()
+                raise
         self.depth += 1
-        _shared_tls.depth = getattr(_shared_tls, "depth", 0) + 1
         return self
 
     def _open_locked(self):
@@ -108,27 +82,12 @@ class SharedFileLock:
             self.depth -= 1
             if self.depth == 0:
                 fd, self.fd = self.fd, None
-                held, self.held = self.held, None
                 try:
                     fcntl.flock(fd, fcntl.LOCK_UN)
                 finally:
                     os.close(fd)
-                    if held is not None:
-                        held.leave()
         finally:
             self.local.release()
-            remaining = max(0, getattr(_shared_tls, "depth", 1) - 1)
-            _shared_tls.depth = remaining
-            if remaining == 0:
-                deferred = getattr(_shared_tls, "deferred", None)
-                if deferred:
-                    pending = list(deferred)
-                    deferred.clear()
-                    for callback in pending:
-                        try:
-                            callback()
-                        except Exception as callback_exc:  # noqa: BLE001 - post-release hooks never mask lock exit
-                            _LOG.warning("deferred post-lock callback failed: %s", type(callback_exc).__name__)
         return False
 
 
@@ -208,42 +167,9 @@ def card_lock(progress):
     return resource_lock('card', getattr(progress, 'card_id', '') or id(progress))
 
 
-class WatchedRLock(type(threading.RLock())):
-    """A reentrant lock (threading.RLock's own type, so it is one) whose waits and holds core/storage_watch.py watches
-    (``LOCK``): one past its SLOW_SECONDS has the stack of the thread that waits or holds it logged and kept for the
-    diagnostics."""
-
-    def __init__(self, name):
-        super().__init__()
-        self.name = name
-        self.held = None  # The outermost hold, as storage_watch watches it; set and cleared by its owner only.
-
-    def acquire(self, blocking=True, timeout=-1):
-        if self._is_owned():
-            return super().acquire(blocking, timeout)
-        with storage_watch.watched("等锁 " + self.name):
-            got = super().acquire(blocking, timeout)
-        if got:
-            self.held = storage_watch.watched("持锁 " + self.name).enter()
-        return got
-
-    def release(self):
-        held = self.held
-        super().release()
-        if held is not None and not self._is_owned():
-            held.leave()  # The outermost release; the next owner sets its own.
-
-    def __enter__(self):
-        return self.acquire()
-
-    def __exit__(self, *exc):
-        self.release()
-        return False
-
-
 # Workspace config and topic.json rewrites, and the checks that must see every topic at once
 # (a submission registering its job, idle maintenance). Held briefly: never across a Feishu call.
-LOCK = WatchedRLock("LOCK")
+LOCK = threading.RLock()
 
 
 class _TopicLock:

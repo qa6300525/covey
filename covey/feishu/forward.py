@@ -4,19 +4,15 @@
 from __future__ import annotations
 
 import json
-import logging
 from pathlib import Path
 from typing import Any
 
 from covey.feishu import message_read
 from covey.feishu.mentions import quote_label_lines, with_mention_names
-from covey.feishu.message_parts import (CARD_NO_TEXT, collect_message_parts_named, content_field,
-                                        is_card_fallback_content, is_card_fallback_image_file, resource_specs,
-                                        text_message_texts)
+from covey.feishu.message_parts import (collect_message_parts_named, content_field, resource_specs,
+                                                 text_message_texts)
 from covey.feishu.message_read import (IncomingMedia, download_resource, fetch_detail_or_error,
                                                 fetch_resources, item_type, message_item, message_items)
-
-_log = logging.getLogger(__name__)
 
 
 MERGE_FORWARD_TYPE = "merge_forward"
@@ -35,31 +31,9 @@ def _body_content(item: dict[str, Any]) -> str:
     return content if isinstance(content, str) else ""
 
 
-def _collect_mention_names(items: list[dict[str, Any]], names: dict[str, str]) -> None:
-    """Harvest ``open_id/user_id -> display_name`` hints from mentions inside forwarded messages."""
-    for item in items:
-        mentions = item.get("mentions")
-        if not isinstance(mentions, list):
-            continue
-        for mention in mentions:
-            if not isinstance(mention, dict):
-                continue
-            name = str(mention.get("name") or "").strip()
-            if not name:
-                continue
-            raw_id = mention.get("id")
-            if isinstance(raw_id, str) and raw_id:
-                names.setdefault(raw_id, name)
-            elif isinstance(raw_id, dict):
-                for key in ("open_id", "user_id", "union_id"):
-                    val = raw_id.get(key)
-                    if isinstance(val, str) and val:
-                        names.setdefault(val, name)
-
-
-def _sender_label(item: dict[str, Any], owner: str = "", names: dict[str, str] | None = None) -> str:
-    """Who sent ``item``; with ``owner`` known (a group topic), the owner is 用户 and anyone else
-    is marked 非用户本人. Known display names from ``names`` are shown when available."""
+def _sender_label(item: dict[str, Any], owner: str = "") -> str:
+    """Who sent ``item``; with ``owner`` known (a group topic), the owner is 主人 and anyone else
+    is marked 非主人."""
     sender = item.get("sender")
     if not isinstance(sender, dict):
         return "unknown"
@@ -76,18 +50,11 @@ def _sender_label(item: dict[str, Any], owner: str = "", names: dict[str, str] |
                 sender_id = value
                 break
     if owner and sender_id == owner:
-        return "用户"
-    known_name = (names or {}).get(sender_id, "") if sender_id else ""
+        return "主人"
     if sender_type == "app":
-        if known_name:
-            return f"机器人 {known_name}"
         return f"机器人 ({sender_id[-8:]})" if sender_id else "机器人"
     if owner and sender_id:
-        if known_name:
-            return f"{known_name} ({sender_id[-8:]}，非用户本人)"
-        return f"{sender_type} ({sender_id[-8:]}，非用户本人)"
-    if known_name:
-        return f"{known_name} ({sender_id[-8:]})"
+        return f"{sender_type} ({sender_id[-8:]}，非主人)"
     return f"{sender_type} ({sender_id[-8:]})" if sender_id else sender_type
 
 
@@ -124,7 +91,7 @@ def _merge_child_parts(item: dict[str, Any]) -> tuple[str, list[tuple[str, str]]
 
 def message_text(item: dict[str, Any]) -> str:
     """The words of a message as Feishu returns it read back (its images and files only named by their keys' absence):
-    what app/steer/source_watch.py gives a task once the owner edited the message."""
+    what app/source_watch.py gives a task once the owner edited the message."""
     return _merge_child_parts(item)[0]
 
 
@@ -155,7 +122,7 @@ def _child_parts(item: dict[str, Any]) -> tuple[str, list[tuple[str, str]]]:
         texts, image_keys, file_keys, names = collect_message_parts_named(raw_content)
         text = "\n".join(texts).strip()
         if not text and not image_keys and not file_keys:
-            text = CARD_NO_TEXT
+            text = "[卡片消息，无可提取文本]"
         return text, resource_specs(image_keys, file_keys, names)
     if msg_type == MERGE_FORWARD_TYPE:
         return "[嵌套合并转发，未展开]", []
@@ -171,10 +138,8 @@ def render_replied_message_context(
     downloader: Any = download_resource,
     message_detail_fetcher: Any = None,
     owner_id: str = "",
-    names: dict[str, str] | None = None,
 ) -> str:
-    """The message ``event`` replies to, as prompt context; ``owner_id`` labels its sender (a group topic), by the name
-    ``names`` gives him where it does."""
+    """The message ``event`` replies to, as prompt context; ``owner_id`` labels its sender (a group topic)."""
     parent_id = str(event.get("parent_id") or "").strip()
     if not parent_id:
         return ""
@@ -201,7 +166,7 @@ def render_replied_message_context(
         lines.append("- 被回复消息获取失败：响应里没有对应消息。")
         return "\n".join(lines)
 
-    sender = _sender_label(item, owner_id, names)
+    sender = _sender_label(item, owner_id)
     msg_type = item_type(item) or "unknown"
     created = _message_time(item)
     header = f"{'话题起始消息' if topic_root else '被回复消息'}：发送者 {sender}，类型 `{msg_type}`"
@@ -214,31 +179,18 @@ def render_replied_message_context(
 
     if msg_type == MERGE_FORWARD_TYPE:
         lines.append(render_merge_forward_detail(parent_detail, parent_message_id=parent_id,
-            media_dir=media_dir, profile=profile, downloader=(None if topic_root else downloader),
+            media_dir=media_dir, profile=profile, downloader=downloader,
             message_detail_fetcher=message_detail_fetcher, owner_id=owner_id))
         return "\n".join(lines)
     body_text, specs = _merge_child_parts(item)
-    resource_lines: list[str] = []
-    if topic_root:
-        for kind, _key, name in specs:
-            label = "被回复图片" if kind == "image" else "被回复文件"
-            named = f"（{name}）" if name else ""
-            resource_lines.append(f"[{label}{named}]")
-    else:
-        for kind, key, name, downloaded in fetch_resources(specs, [parent_id], media_dir=media_dir, profile=profile,
-                                                           downloader=downloader):
-            if kind == "image" and downloaded.local_path and is_card_fallback_image_file(downloaded.local_path):
-                try:
-                    downloaded.local_path.unlink(missing_ok=True)
-                except OSError as exc:
-                    _log.warning("card fallback image cleanup failed path=%s error=%s", downloaded.local_path, exc)
-                continue
-            resource_lines.append(_resource_line("被回复", kind, name, downloaded, key))
     if body_text:
         lines.append(body_text)
-    elif not resource_lines:
+    elif not specs:
         lines.append("[被回复消息无可提取文本]")
-    lines.extend(resource_lines)
+
+    for kind, key, name, downloaded in fetch_resources(specs, [parent_id], media_dir=media_dir, profile=profile,
+                                                       downloader=downloader):
+        lines.append(_resource_line("被回复", kind, name, downloaded, key))
 
     return "\n".join(lines)
 
@@ -259,8 +211,8 @@ def _forward_failure(detail: Any, state: dict) -> str | None:
 
 
 def _is_forward_child(item: dict[str, Any], parent_message_id: str, tree: bool) -> bool:
-    msg_type = item_type(item).lower()
-    item_id = str(item.get("message_id") or "")
+    msg_type = str(item.get("msg_type") or item.get("message_type") or "").lower()
+    item_id = str(item.get("message_id") or item.get("id") or "")
     if item_id == parent_message_id and msg_type == MERGE_FORWARD_TYPE:
         return False
     return not (tree and item.get("upper_message_id") != parent_message_id)
@@ -302,12 +254,6 @@ def _forward_resource_lines(
     owners = list(dict.fromkeys(x for x in (item_id, parent_message_id) if x))
     for kind, key, name, downloaded in fetch_resources(specs, owners, media_dir=media_dir, profile=profile,
                                                        downloader=downloader, start=state["media_index"]):
-        if kind == "image" and downloaded.local_path and is_card_fallback_image_file(downloaded.local_path):
-            try:
-                downloaded.local_path.unlink(missing_ok=True)
-            except OSError:
-                pass
-            continue
         state["media_index"] += 1
         state[("images" if kind == "image" else "files") if downloaded.local_path else "failed"] += 1
         lines.append(_resource_line("", kind, name, downloaded, key))
@@ -322,33 +268,16 @@ def _forward_message_lines(
     media_dir: Path,
     profile: str | None,
     downloader: Any,
-    fetcher: Any = None,
 ) -> list[str]:
-    """One forwarded message that is not itself a forward: its text, then its downloaded resources (or pathless
-    placeholders when ``downloader`` is None, e.g. a topic root background quote)."""
-    msg_type = item_type(item).lower()
-    item_id = str(item.get("message_id") or "")
-    if msg_type == "interactive" and item_id and fetcher is not None and is_card_fallback_content(_body_content(item)):
-        refreshed = fetch_detail_or_error(fetcher, item_id, profile)
-        if isinstance(refreshed, dict) and refreshed.get("ok") is not False:
-            fetched = message_item(refreshed, item_id)
-            if fetched and _body_content(fetched).strip() and not is_card_fallback_content(_body_content(fetched)):
-                item = fetched
+    """One forwarded message that is not itself a forward: its text, then its downloaded resources."""
     lines: list[str] = []
     body_text, specs = _merge_child_parts(item)
-    if downloader is not None:
-        resource_lines = _forward_resource_lines(item, specs, parent_message_id, state,
-                                                 media_dir=media_dir, profile=profile, downloader=downloader)
-    else:
-        resource_lines = [f"[{'图片' if kind == 'image' else '文件'}{f'（{name}）' if name else ''}]"
-                          for kind, _key, name in specs]
     if body_text:
         lines.append(body_text)
         if FEISHU_HIDDEN_FORWARD in body_text:
             state["omitted"].append("飞书隐藏了过深的转发层")
-    elif msg_type == "interactive" and not resource_lines:
-        lines.append(CARD_NO_TEXT)
-    lines.extend(resource_lines)
+    lines.extend(_forward_resource_lines(item, specs, parent_message_id, state,
+                                         media_dir=media_dir, profile=profile, downloader=downloader))
     lines.append("")
     return lines
 
@@ -411,7 +340,6 @@ def render_merge_forward_detail(
         return failure
 
     items = message_items(detail)
-    _collect_mention_names(items, state.setdefault("names", {}))
     # The API returns every nested level at once, each item naming its forward in
     # upper_message_id. Rendering them all at the top and again per nested fetch
     # repeated content (14 messages were counted as 47).
@@ -435,7 +363,7 @@ def render_merge_forward_detail(
             break
         state["remaining"] -= 1
         state["messages"] += 1
-        header = f"[{idx}] 发送者：{_sender_label(item, state.get('owner', ''), state.get('names'))}"
+        header = f"[{idx}] 发送者：{_sender_label(item, state.get('owner', ''))}"
         created = _message_time(item)
         if created:
             header += f"　时间戳：{created}"
@@ -446,12 +374,11 @@ def render_merge_forward_detail(
                 max_items=max_items, downloader=downloader, fetcher=fetcher, max_depth=max_depth, depth=_depth))
         else:
             lines.extend(_forward_message_lines(item, parent_message_id, state,
-                                                media_dir=media_dir, profile=profile, downloader=downloader,
-                                                fetcher=fetcher))
+                                                media_dir=media_dir, profile=profile, downloader=downloader))
 
     return "\n".join(lines).strip()
 
 
 def new_forward_state(max_items: int = MAX_MERGE_FORWARD_ITEMS, owner: str = "") -> dict:
     return {"remaining": max_items, "seen": set(), "media_index": 0, "messages": 0,
-            "images": 0, "files": 0, "failed": 0, "omitted": [], "owner": owner, "names": {}}
+            "images": 0, "files": 0, "failed": 0, "omitted": [], "owner": owner}

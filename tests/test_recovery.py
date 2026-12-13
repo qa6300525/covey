@@ -8,7 +8,7 @@ import types
 import unittest
 from pathlib import Path
 
-from covey.app.clicks.task_controls import TaskControls
+from covey.app.task_controls import TaskControls
 from covey.core import recovery
 from covey.core.recovery import classify
 
@@ -80,8 +80,8 @@ class ClassifyTests(unittest.TestCase):
             (state / "real").mkdir()
             os.symlink(state / "real", state / "verified-results")
             ctx = types.SimpleNamespace(topic_id="topic", state_dir=state)
-            for extra, text in (({"policy_guard_requested": True}, "停住的通知我会补发"),
-                                ({"policy_stop": True}, "不会重跑原来的请求")):
+            for extra, text in (({"policy_guard_requested": True}, "停止通知由后台重投"),
+                                ({"policy_stop": True}, "不会重跑原请求")):
                 record = {"status": "failed", "job_id": 7, "key": "k7", **extra}
                 controls = types.SimpleNamespace(
                     runtime=types.SimpleNamespace(jobs=types.SimpleNamespace(topic_jobs=lambda topic, chat: [])),

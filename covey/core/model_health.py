@@ -222,12 +222,6 @@ def model_state(state_dir, backend: str, model: str, now: float | None = None) -
     if row and "checked_at" in row:
         info = evaluate(row, now=now)
         if info.get("health_state") == "cooldown":
-            if info.get("error") in BACKEND_WIDE_ERRORS:
-                wide = _backend_wide_cooldown(state_dir, backend, now)
-                if wide is None:
-                    return {**info, "cooldown_remaining": 0, "health_state": "half_open"}
-                if float(wide.get("cooldown_until") or 0) > float(info.get("cooldown_until") or 0):
-                    return {**wide, "model": str(model or "")}
             return info
         # A newer healthy observation on this model itself supersedes an older backend-wide cooldown.
         if info.get("status") == "responded":

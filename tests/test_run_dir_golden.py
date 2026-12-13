@@ -2,8 +2,8 @@
 
 Every release's Bridge reads what every other release's runner writes, and back (AGENTS.md rule 10), so
 the file names, JSON keys, file modes, op ids, message formats and ack semantics of core/run_dir.py,
-and of the handoff, runner, wake and queued files app/turns/runner_spawn.py, app/runner_ipc.py and
-app/turns/detached.py write through it, never change by accident. ``record`` drives them on fixed inputs with time and randomness pinned; the test compares the
+and of the handoff, runner, wake and queued files app/runner_spawn.py, app/runner_ipc.py and
+app/detached.py write through it, never change by accident. ``record`` drives them on fixed inputs with time and randomness pinned; the test compares the
 result with the golden file. A deliberate protocol change: regenerate it with
 ``GOLDEN_RUN_DIR=update python3 -B -m unittest discover -s tests -p test_run_dir_golden.py``, review the diff, and run
 scripts/cross_release.py against the live release (docs/testing.md).
@@ -25,8 +25,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from support import REPO, make_context, make_job
-from covey.app import runner_ipc
-from covey.app.turns import detached, runner_spawn
+from covey.app import detached, runner_ipc, runner_spawn
 from covey.core import deliveries, run_dir as rd
 from covey.core.state import write_json
 from covey.core.steer import SteerNotReady, SteerRefused
@@ -147,8 +146,7 @@ def record(scratch: Path) -> dict:
 
     # Names: every release looks for exactly these.
     out["names"] = {name: getattr(rd, name) for name in ("RUNS", "QUEUED", "HANDOFF", "RUNNER", "WAKE", "DONE", "EXIT",
-                                                         "LOG", "INBOX", "ACKS", "REQUESTS", "REPLIES", "RUN_LOCK", "REPOS",
-                                                         "DEVICE_TURN", "DEVICES")}
+                                                         "LOG", "INBOX", "ACKS", "REQUESTS", "REPLIES")}
     out["names"]["OP"] = rd.OP.pattern
     out["names"]["WAKE_SIGNAL"] = runner_ipc.WAKE_SIGNAL.name
 
@@ -428,14 +426,6 @@ def record_bridge_side(r: Recorder, scratch: Path) -> dict:
                 results.append([reply, r.outcome(runner_ipc.forward_answer, runtime, ctx, "oc_chat", token,
                                                   {"q": f"a{number}"}, f"ev-a{number}")])
         results.append(["bad token", r.outcome(runner_ipc.forward_answer, runtime, ctx, "oc_chat", "xyz", {}, "e")])
-    # Who answered (W1-B, WAVE12 C2): ``by`` the open_id a runner of every release reads, ``answer_by`` beside it.
-    thread.join(5)
-    thread = answer(directory / rd.INBOX, directory / rd.ACKS, [{"ok": True}], seen)
-    with mock.patch.object(runner_ipc, "runner_for", lambda *a, **k: directory), \
-            mock.patch.object(runner_ipc, "wake_runner", lambda d: False), \
-            mock.patch.object(runner_ipc, "ANSWER_TIMEOUT", 20.0):
-        results.append([{"ok": True}, r.outcome(runner_ipc.forward_answer, runtime, ctx, "oc_chat", token, {"q": "by"},
-                                                "ev-by", by="ou_owner", answer_by={"party": "owner", "channel": "card"})])
     thread.join(5)
     out["answer_acks"] = results
     out["answer_inbox"] = [{k: ("<OP>" if k == "id" else v) for k, v in p.items()} for p in seen]
@@ -473,14 +463,6 @@ def record_bridge_side(r: Recorder, scratch: Path) -> dict:
         with mock.patch.object(runner_ipc, "ENQUEUE_TIMEOUT", 20.0):
             results.append([replies_mode[0], r.outcome(lambda: vars(link.enqueue("codex", task_ctx, "t", "oc_chat",
                                                                                  "om_c9", None)))])
-        # The continuation of an answer whose party is known carries its 轮次来源 (W1-B): a Bridge of before ignores it.
-        thread.join(5)
-        stamped = {"v": 1, "kind": "answer", "asserted_by": "owner", "recorded_by": "bridge",
-                   "origin": {"question": "00112233445566ff"}, "level": "owner", "via": "card"}
-        thread = answer(directory / rd.REQUESTS, directory / rd.REPLIES, [{"ok": True, "job_id": 11}], seen)
-        with mock.patch.object(runner_ipc, "ENQUEUE_TIMEOUT", 20.0):
-            results.append([{"ok": True, "job_id": 11}, r.outcome(lambda: vars(link.enqueue(
-                "codex", task_ctx, "t", "oc_chat", "answer-00112233445566ff", None, source=stamped)))])
     thread.join(5)
     out["enqueue_replies"] = results
     out["enqueue_requests"] = [{k: ("<OP>" if k == "id" else ("<DEADLINE>" if k == "deadline" else v))
@@ -525,13 +507,10 @@ def record_runner_side(r: Recorder, scratch: Path) -> dict:
             if text == "later":
                 raise SteerNotReady("还没准备好")
 
-    def submit_answer(ctx, chat, token, fields, event_id, *, by=None):
+    def submit_answer(ctx, chat, token, fields, event_id):
         if fields.get("q") == "bad":
             raise ValueError("问题已结束")
-        from covey.app.answers import by_fields, open_id_of
-
-        calls.append(["answer", chat, token, fields, event_id,
-                      *([{"open_id": open_id_of(by), **by_fields(by)}] if by is not None else [])])
+        calls.append(["answer", chat, token, fields, event_id])
 
     stage = {"value": "running"}
     app = SimpleNamespace(
@@ -575,15 +554,11 @@ def record_runner_side(r: Recorder, scratch: Path) -> dict:
     deliver("answer", {"kind": "answer", "chat_id": "oc_chat", "token": "t" * 16, "fields": {"q": "a"}, "event_id": "ev-a"},
             {"kind": "answer", "chat_id": "oc_chat", "token": "t" * 16, "fields": {"q": "bad"}, "event_id": "ev-b"},
             {"kind": "answer", "token": "t" * 16})
-    # Who answered: a Bridge of W1-B sends ``answer_by`` with the open_id (``by``), one of before the open_id alone.
-    deliver("answer_by", {"kind": "answer", "chat_id": "oc_chat", "token": "t" * 16, "fields": {"q": "a"}, "event_id": "ev-o",
-                          "by": "ou_owner", "answer_by": {"party": "owner", "channel": "card"}},
-            {"kind": "answer", "chat_id": "oc_chat", "token": "t" * 16, "fields": {"q": "a"}, "event_id": "ev-s", "by": "ou_owner"})
     deliver("click", {"kind": "card_event", "event": {"event_id": "ev-c", "message_id": "om_card"}}, {"kind": "card_event"})
     deliver("restart_no_trace", {"kind": "bridge_restarted", "at": NOW}, {"kind": "unknown"})
     job.tool_trace = {}
     deliver("restart", {"kind": "bridge_restarted", "at": NOW})
-    # A held live question the lead handed on, shown by this runner (app/project/triage.py show_here): its own job's question only.
+    # A held live question the lead handed on, shown by this runner (app/triage.py show_here): its own job's question only.
     questions = app.harness.context.state_dir / "questions"
     questions.mkdir(parents=True, exist_ok=True)
     (questions / ("q" * 16 + ".json")).write_text(json.dumps({"token": "q" * 16, "job_id": 7}))

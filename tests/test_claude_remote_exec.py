@@ -14,8 +14,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from covey.app.launch import launch as app_launch
-from covey.app.launch import rewind as app_rewind
+from covey.app import launch as app_launch
+from covey.app import rewind as app_rewind
 from covey.backends.agy import remote_mcp_bridge as agy_remote_bridge
 from covey.backends.claude import argv as claude_argv
 from covey.backends.claude import bridge as claude_bridge
@@ -26,6 +26,7 @@ from covey.core.harness import (
     BridgeContext,
     CONSULT,
     LEAD,
+    LOOK,
     PROXY,
     READ,
     RunInputs,
@@ -169,7 +170,7 @@ class ClaudeRemoteExecCoreTest(unittest.TestCase):
         )
         fake_redaction = {"env": {"ANTHROPIC_BASE_URL": "http://127.0.0.1:9999"}}
         with mock.patch.dict(os.environ, {"COVEY_EXEC_TARGETS": str(self.cfg_file)}, clear=False), \
-             mock.patch.object(claude_argv.upstream, "settings", return_value=dict(fake_redaction)):
+             mock.patch.object(claude_argv.redaction, "settings", return_value=dict(fake_redaction)):
             with claude_argv.remote_turn_files(ctx, checkpoint_path=checkpoint) as (target, remote_files):
                 self.assertIsNotNone(target)
                 self.assertIsNotNone(remote_files)
@@ -222,7 +223,7 @@ class ClaudeRemoteExecCoreTest(unittest.TestCase):
         backend = claude_bridge.ClaudeBackend()
         checkpoint = str(self.state_dir / "checkpoints" / "ro.json")
         with mock.patch.dict(os.environ, {"COVEY_EXEC_TARGETS": str(self.cfg_file)}, clear=False):
-            for limit in (READ, LEAD):
+            for limit in (READ, LEAD, LOOK):
                 ctx = _make_ctx(self.state_dir, self.workdir, options={TOOL_LIMIT: limit})
                 with claude_argv.remote_turn_files(ctx, checkpoint_path=checkpoint) as (target, remote_files):
                     self.assertIsNotNone(target)
@@ -437,7 +438,7 @@ class ClaudeRemoteExecCoreTest(unittest.TestCase):
             self.assertIn("--strict-mcp-config", seen_argvs[1])
 
     def test_launch_model_picker_fit_device_keeps_claude_on_remote_workspace(self) -> None:
-        from covey.app.launch.model_picker import LaunchModelPicker
+        from covey.app.model_picker import LaunchModelPicker
         from covey.core.state import write_json
         from covey.core.workspaces import config_path
 
@@ -662,7 +663,7 @@ class ReworkRegressionTests(unittest.TestCase):
                 homes.remote_env({"HOME": str(self.root)}, target)
 
     def test_p1_model_picker_fit_device_does_not_fall_through_on_empty_exec_harnesses(self) -> None:
-        from covey.app.launch.model_picker import LaunchModelPicker
+        from covey.app.model_picker import LaunchModelPicker
 
         record = {
             "models": {
@@ -673,9 +674,9 @@ class ReworkRegressionTests(unittest.TestCase):
             "selected_effort": "high",
         }
         ctx = self._ctx()
-        with mock.patch("covey.app.launch.model_picker.load_config", return_value={"workspaces": {"demo": str(self.placeholder)}}), \
-             mock.patch("covey.app.launch.launch.execution_harnesses", return_value={"demo": ()}), \
-             mock.patch("covey.app.launch.model_picker.device_harnesses", return_value={"demo": ("claude",)}):
+        with mock.patch("covey.app.model_picker.load_config", return_value={"workspaces": {"demo": str(self.placeholder)}}), \
+             mock.patch("covey.app.model_picker.execution_harnesses", return_value={"demo": ()}), \
+             mock.patch("covey.app.model_picker.device_harnesses", return_value={"demo": ("claude",)}):
             LaunchModelPicker.fit_device(ctx, record, "demo")
         # Empty execution_harnesses must NOT fall through to device_harnesses
         self.assertEqual(record["selected_model"], "codex:gpt")
@@ -782,7 +783,7 @@ class ReworkRegressionTests(unittest.TestCase):
 
     def test_p2_feishu_switch_filters_remote_harnesses_and_notes_no_rewind(self) -> None:
         from types import SimpleNamespace
-        from covey.app.launch.harness_switch import HarnessSwitch, other_harness_key
+        from covey.app.harness_switch import HarnessSwitch, other_harness_key
         from covey.cards import switch_form
 
         choices = {
@@ -856,7 +857,7 @@ class ReworkRegressionTests(unittest.TestCase):
 
     def test_p2_butler_plan_start_enforces_execution_target_gate(self) -> None:
         from types import SimpleNamespace
-        from covey.app.butler import butler_topics
+        from covey.app import butler_topics
         from covey.core.butler_settings import TopicDefaults
 
         env = self._write_cfg({"harnesses": ["agy", "claude"]})
@@ -881,17 +882,25 @@ class ReworkRegressionTests(unittest.TestCase):
             }
 
         with mock.patch.dict(os.environ, env, clear=False), \
-             mock.patch.object(butler_topics, "load_config", return_value=ws_cfg):
+             mock.patch.object(butler_topics, "load_config", return_value=ws_cfg), \
+             mock.patch.object(butler_topics, "backend_capabilities", return_value=SimpleNamespace(redaction=False)):
             # Codex on remote workspace -> rejected with Chinese reason string
             settings = SimpleNamespace(topic_defaults=TopicDefaults(workspace="demo", run_mode="direct"))
             with mock.patch.object(butler_topics, "resolve", return_value=fake_resolve("codex")):
-                res = butler_topics.plan_start(fake_env, {"workspace": "demo", "_scheduled": True}, settings)
+                res = butler_topics.plan_start(fake_env, {"workspace": "demo"}, settings)
             self.assertIsInstance(res, str)
             self.assertIn("demo-node", res)
 
+            # Claude + worktree on remote workspace -> rejected
+            settings_wt = SimpleNamespace(topic_defaults=TopicDefaults(workspace="demo", run_mode="worktree"))
+            with mock.patch.object(butler_topics, "resolve", return_value=fake_resolve("claude")):
+                res_wt = butler_topics.plan_start(fake_env, {"workspace": "demo"}, settings_wt)
+            self.assertIsInstance(res_wt, str)
+            self.assertIn("原目录", res_wt)
+
             # Claude + direct on remote workspace -> allowed
             with mock.patch.object(butler_topics, "resolve", return_value=fake_resolve("claude")):
-                res_ok = butler_topics.plan_start(fake_env, {"workspace": "demo", "_scheduled": True}, settings)
+                res_ok = butler_topics.plan_start(fake_env, {"workspace": "demo"}, settings)
             self.assertIsInstance(res_ok, dict)
             self.assertEqual(res_ok["harness"], "claude")
             self.assertEqual(res_ok["run_mode"], "direct")

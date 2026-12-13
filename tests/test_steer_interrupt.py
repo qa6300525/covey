@@ -15,7 +15,7 @@ from unittest import mock
 from support.processes import leftover_check
 from support.world import TopicFixture, wait_for
 
-from covey.app.steer import steer_interrupt
+from covey.app import steer_interrupt
 from covey.backends.claude import command_stop
 from covey.backends.claude.control import ClaudeControl
 from covey.backends.claude.events import ClaudeEventAdapter
@@ -23,7 +23,7 @@ from covey.cards.steer_receipts import INTERRUPT_KIND, receipt_card, stage_line
 from covey.core.deliveries import INTERRUPT, delivery_path, offers, read_delivery
 from covey.core import procfs
 from covey.core.harness import HarnessCapabilities, for_device
-from covey.core.steer import is_urgent, keeps_running, waits_only
+from covey.core.steer import is_urgent, keeps_running
 
 setUpModule, tearDownModule = leftover_check()
 
@@ -46,16 +46,6 @@ class UrgentWordsTest(unittest.TestCase):
                         "python3 perm.py"):
             self.assertFalse(keeps_running(command), command)
 
-    def test_tests_a_merge_queue_wait_and_sleeps_only_wait(self):
-        for command in ("python3 -B scripts/test_map.py run --why x tests/test_a.py", "bash dev/test.sh ext",
-                        "python3 -m unittest tests.test_x", "pytest -q", "cd /w && python3 -B scripts/land.py submit",
-                        "python3 -B scripts/land.py wait", "sleep 30; tail -5 run.log",
-                        "# 等测试\nuntil grep -q Ran log; do sleep 5; done"):
-            self.assertTrue(waits_only(command), command)
-        for command in ("python3 perm.py", "rg -n foo covey", "git push origin main", "mv a b && sleep 5",
-                        "python3 -B scripts/land.py submit && git push origin main", "echo sleep 5", ""):
-            self.assertFalse(waits_only(command), command)
-
 
 class CommandStopTest(unittest.TestCase):
     """The shells are found among a process's children by their command line, as Claude Code runs them."""
@@ -69,6 +59,10 @@ class CommandStopTest(unittest.TestCase):
     @staticmethod
     def group_alive(pgid):
         """Whether a process of group ``pgid`` still runs (a zombie not reaped yet does not)."""
+        if not os.path.isdir("/proc"):  # macOS: one ps for every process's group and state.
+            out = subprocess.run(["ps", "-axo", "pgid=,stat="], capture_output=True, text=True, check=True).stdout
+            rows = (line.split() for line in out.splitlines())
+            return any(len(row) == 2 and row[0] == str(pgid) and not row[1].startswith("Z") for row in rows)
         for entry in os.listdir("/proc"):
             if entry.isdigit():
                 row = procfs.stat(int(entry))
@@ -136,16 +130,6 @@ class StopCommandTest(unittest.TestCase):
         self.assertEqual(order, [("stop", 1)])
         self.assertIn("为什么停", sent[0]["message"]["content"])
 
-    def test_only_stops_when_every_command_only_waits(self):
-        with mock.patch.object(command_stop, "stop") as stop:
-            control, sent = self.control(["python3 perm.py"])
-            self.assertIn("不只是", control.stop_command("n", only=waits_only)["reason"])
-        stop.assert_not_called()
-        self.assertEqual(sent, [])
-        control, sent = self.control(["sleep 600"])
-        with mock.patch.object(command_stop, "shells", return_value=[(7, 1)]), mock.patch.object(command_stop, "stop"):
-            self.assertEqual(control.stop_command("n", only=waits_only), {"stopped": ["sleep 600"]})
-
     def test_nothing_is_stopped_for_a_push_no_command_or_a_question(self):
         with mock.patch.object(command_stop, "stop") as stop:
             control, sent = self.control(["sleep 5", "git push origin main"])
@@ -194,7 +178,6 @@ class WatchTest(TopicFixture, unittest.TestCase):
         self.app.steering.note_latest_request = mock.Mock()
         self.stops = []
         self.stopped = threading.Event()
-        self.waiting_on = "sleep 600"
         self.control = SimpleNamespace(supports_steer=True, steer=lambda text, mid: None,
                                        stop_command=self.stop_command)
         self.receive("om_run", "task")
@@ -204,15 +187,13 @@ class WatchTest(TopicFixture, unittest.TestCase):
         self.app.runtime.jobs.register(self.job)
         self.ctx = self.topic("om_run")  # The task's topic.
         self.assertEqual(self.ctx.topic_id, self.job.topic_id)
-        self.enterContext(mock.patch.object(steer_interrupt, "urgent_seconds", return_value=0.3))
+        self.enterContext(mock.patch.dict(os.environ, {steer_interrupt.SWITCH: "0.3"}))
         self.enterContext(mock.patch.object(steer_interrupt, "REPAINT_AT", (0.6,)))
 
-    def stop_command(self, note, only=None):
-        if only is not None and not only(self.waiting_on):
-            return {"reason": "正在跑的命令不只是在等测试或等待"}
+    def stop_command(self, note):
         self.stops.append(note)
         self.stopped.set()
-        return {"stopped": [self.waiting_on]}
+        return {"stopped": ["sleep 600"]}
 
     def send(self, text, mid="steer-1", **fields):
         with mock.patch.object(self.app.steering, "steer_stage", return_value="running"):
@@ -235,22 +216,10 @@ class WatchTest(TopicFixture, unittest.TestCase):
                                                                  after="已停掉正在跑的命令，马上读到")
 
     def test_another_one_is_only_said_unread_on_its_receipt(self):
-        self.waiting_on = "python3 perm.py"
         path = self.send("顺便把文档也看一下")
         wait_for(self, lambda: self.app.steering.show_steer_receipt.call_count >= 2)
         self.assertEqual(self.stops, [])
-        record = read_delivery(path)
-        self.assertIn(INTERRUPT, offers(record))
-        self.assertNotIn("interrupt", record)  # Not tried: the button stays as it was.
-
-    def test_any_one_stops_a_command_that_only_waits_on_tests(self):
-        self.waiting_on = "python3 -B scripts/test_map.py run --why x"
-        path = self.send("顺便把文档也看一下")
-        self.assertTrue(self.stopped.wait(5))
-        wait_for(self, lambda: read_delivery(path).get("interrupted") == self.waiting_on)
-        self.assertEqual(read_delivery(path)["interrupt_by"], "wait")
-        time.sleep(0.8)
-        self.assertEqual(len(self.stops), 1)
+        self.assertIn(INTERRUPT, offers(read_delivery(path)))
 
     def test_one_read_in_time_is_left_alone(self):
         path = self.send("马上看")
@@ -260,7 +229,7 @@ class WatchTest(TopicFixture, unittest.TestCase):
         self.assertEqual(read_delivery(path)["status"], "read")
 
     def test_zero_turns_the_automatic_stop_off(self):
-        with mock.patch.object(steer_interrupt, "urgent_seconds", return_value=0.0), \
+        with mock.patch.dict(os.environ, {steer_interrupt.SWITCH: "0"}), \
                 mock.patch.object(steer_interrupt, "URGENT_SECONDS", 0.3):
             self.send("马上重发")
             wait_for(self, lambda: self.app.steering.show_steer_receipt.called)
@@ -269,8 +238,7 @@ class WatchTest(TopicFixture, unittest.TestCase):
     def test_the_button_stops_it_and_nothing_to_stop_lets_it_be_tried_again(self):
         path = self.send("顺便看看")
         outcomes = [{"reason": "模型现在没有在等命令"}, {"stopped": ["make test"]}]
-        self.control.stop_command = lambda note, only=None: (  # noqa: E731 - the watch's own try stops nothing
-            {"reason": "正在跑的命令不只是在等测试或等待"} if only else outcomes.pop(0))
+        self.control.stop_command = lambda note: outcomes.pop(0)
         press = lambda: self.app.interaction.interaction_action(self.ctx, {  # noqa: E731
             "chat_id": self.job.chat_id, "event_id": f"e-{len(outcomes)}", "action_value": {
                 "kind": INTERRUPT_KIND, "topic_id": self.ctx.topic_id, "token": path.stem, "job_id": self.job.job_id}})
@@ -288,6 +256,69 @@ class WatchTest(TopicFixture, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "打断不了"):
             self.app.steering.steer_receipt_action(self.ctx, self.job.chat_id, INTERRUPT_KIND,
                                                    {"token": path.stem, "job_id": self.job.job_id}, "e-1")
+
+
+class ReceiptlessRequeueTest(TopicFixture, unittest.TestCase):
+    """T136 P1-9: receipt-less topic/lead supplements with ``requeue`` (web say, @model handover, butler
+    topic_send/project_send) must requeue on held->refused and end_unread instead of dropping silently, and
+    queue_stranded must route them to the topic's Harness rather than the butler."""
+
+    def setUp(self):
+        super().setUp()
+        self.backend.declare(steering=True, steer_reads=True)
+        self.receive("om_run", "先做主任务")
+        self.running = self.app.runtime.jobs.queue.get_nowait()
+        self.running.execution_started = True
+        self.running.timings["backend_requested"] = 0
+        self.running.backend_control = SimpleNamespace(steer=mock.Mock(return_value=None), supports_steer=True)
+        self.ctx_topic = self.topic("om_run")
+        self.app.harness.context = self.ctx
+
+    def test_receiptless_topic_steer_requeues_on_refused_and_end_unread_and_routes_by_topic_harness(self):
+        from covey.core.deliveries import lost
+        from covey.core.state import read_object, write_json
+        from covey.core.topics import remember_topic_message, topic_file
+
+        tfile = topic_file(self.ctx.state_dir, self.running.topic_id)
+        write_json(tfile, {**read_object(tfile), "harness_id": self.app.harness.spec.name})
+        remember_topic_message(self.ctx.state_dir, self.running.topic_id, self.running.chat_id, "web-s1")
+        remember_topic_message(self.ctx.state_dir, self.running.topic_id, self.running.chat_id, "web-s2")
+        self.app.steering.deliver_steer(
+            self.ctx_topic, self.running, "网页补一句", "web-s1",
+            requeue={"text": "网页补一句", "prompt": "网页补一句"},
+        )
+        # Case 1: sent but unread when target turn ends -> marked requeue_auto and queued as its own turn.
+        with mock.patch("covey.app.steering.background.start", side_effect=lambda _, fn, *a: fn(*a)):
+            self.app.steering.end_unread_steers(self.ctx_topic, self.running)
+        rec1 = read_delivery(delivery_path(self.ctx.state_dir, self.running.topic_id, "web-s1"))
+        self.assertTrue(rec1.get("requeue_auto"))
+        self.assertTrue(rec1.get("requeued_job_id"))
+
+        # Case 2: held then refused in runner -> marked requeue_auto, and queue_stranded routes by topic's harness.
+        self.running.backend_control = SimpleNamespace(steer=mock.Mock(return_value="held"), supports_steer=True)
+        self.app.steering.deliver_steer(
+            self.ctx_topic, self.running, "第二条补充", "web-s2",
+            requeue={"text": "第二条补充", "prompt": "第二条补充"},
+        )
+        with mock.patch.object(type(self.app.runtime), "in_runner", new_callable=mock.PropertyMock, return_value=True):
+            self.app.steering.settle_steer(self.ctx_topic, self.running, "web-s2", status="refused", error="任务已结束")
+        rec2 = read_delivery(delivery_path(self.ctx.state_dir, self.running.topic_id, "web-s2"))
+        self.assertTrue(rec2.get("requeue_auto"))
+        # Simulate job #1 ended before restart: unregister it so queue_stranded sees it as no longer settling.
+        self.app.runtime.unregister_reply_job(self.running)
+        # Even when butler=False (this Harness is NOT the butler), it owns the topic's stranded delivery!
+        stranded = lost(self.ctx.state_dir)
+        self.assertEqual([r["mid"] for _, r in stranded], ["web-s2"])
+        queued = self.app.steering.queue_stranded(self.ctx, set(), found=stranded, butler=False)
+        self.assertEqual(len(queued), 1)
+        # Another Harness (not the topic's) with butler=True must NOT steal it.
+        other_steering = SimpleNamespace(
+            harness=SimpleNamespace(spec=SimpleNamespace(name="codex")),
+            topic_harness=self.app.steering.topic_harness,
+        )
+        self.assertFalse(self.app.steering._owns_stranded.__func__(
+            other_steering, self.ctx, {"topic_id": self.running.topic_id, "chat_id": self.running.chat_id}, butler=True,
+        ))
 
 
 if __name__ == "__main__":

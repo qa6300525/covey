@@ -11,8 +11,8 @@ from types import SimpleNamespace
 
 from test_butler_topics import ButlerTopicsCase
 
-from covey.app.turns import answer_cards
-from covey.app.turns.runs import Runs
+from covey.app import answer_cards
+from covey.app.runs import Runs
 from covey.cards.answer_card import CRITERIA_ID, tail
 from covey.cards.relay_card import DONE, relay_card
 from covey.core import criteria
@@ -50,37 +50,6 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(criteria.unmet(ITEMS, {}), [("没查", item) for item in ITEMS])
         self.assertEqual(criteria.unmet(ITEMS, {"criteria": [{"item": item, "state": "满足"} for item in ITEMS]}), [])
         self.assertEqual(criteria.marks({"criteria": "不是列表"}), [])
-
-    def test_a_clipped_item_is_named_by_its_beginning(self):
-        """An item kept clipped (ITEM_CHARS, "…") and its mark written whole, clipped elsewhere, without the "…" or with
-        a list marker: all name it. A topic's first item clipped as "…，零…" read 没查 though the turn marked it 满足
-        (T1128); one mark in other words, the rest by theirs, takes the place it is in."""
-        whole = ("把 covey repo use --write 在不支持 flock 的云盘上跑通，新话题建 worktree 不再报 Errno 38，统计里当场报错的"
-                 "比例降到零，回归测试覆盖这条路径，全量测试通过")
-        items = criteria.clean([whole, "合进 main 并推送"])
-        self.assertTrue(items[0].endswith("…"))
-        for written in (whole, items[0], items[0][:-1], "1. " + whole, whole[:40] + " " + whole[40:]):
-            cp = {"criteria": [{"item": written, "state": "满足"}, {"item": "合进 main 并推送", "state": "满足"}]}
-            self.assertEqual(criteria.unmet(items, cp), [], written)
-        cp = {"criteria": [{"item": "合进 main 并推送", "state": "满足"}, {"item": whole[:20], "state": "没满足"}]}
-        self.assertEqual(criteria.unmet(items, cp), [("没满足", items[0])])
-        cp = {"criteria": [{"item": "云盘上 covey repo 跑通", "state": "满足"}, {"item": "合进 main 并推送", "state": "没满足"}]}
-        self.assertEqual(criteria.unmet(items, cp), [("没满足", "合进 main 并推送")])
-        # Too short a beginning names nothing: "合进" is not "合进 main 并推送".
-        self.assertEqual(criteria.unmet(items, {"criteria": [{"item": "合进", "state": "满足"}]}),
-                         [("没查", item) for item in items])
-        # Two marks of one item: the later one counts.
-        cp = {"criteria": [{"item": "合进 main 并推送", "state": "没满足"}, {"item": "合进 main 并推送", "state": "满足"}]}
-        self.assertEqual(criteria.unmet(ITEMS, cp), [("没查", "全量测试通过"), ("没查", "在手机上点开看过")])
-        # As many marks as items, one item marked twice and the other not at all: the first mark is the twice-marked one's
-        # older word, not the other's (Neon's review of 20c1da1c).
-        two = ["全量测试通过并且合进主干", "在手机上点开看过卡片"]
-        cp = {"criteria": [{"item": two[1], "state": "没满足"}, {"item": two[1], "state": "满足"}]}
-        self.assertEqual(criteria.unmet(two, cp), [("没查", two[0])])
-        # By beginnings the closest pair first: a short item that begins a longer one does not take its mark.
-        pair = ["合进 main 并推送", "合进 main 并推送到 GitHub 上的仓库"]
-        cp = {"criteria": [{"item": pair[1] + "并打标签", "state": "满足"}]}
-        self.assertEqual(criteria.unmet(pair, cp), [("没查", pair[0])])
 
     def test_the_turns_note(self):
         note = criteria.note(ITEMS[:2])
@@ -145,20 +114,6 @@ class ButlerToolTest(ButlerTopicsCase):
         self.assertNotIn("criteria", load_topic(self.ctx.state_dir, topic))
         self.call("topic_send", "c5", topic=label, text="接着做")  # None given: left as it is.
         self.assertNotIn("criteria", load_topic(self.ctx.state_dir, topic))
-
-
-class TruncatedCriteriaMatchTest(unittest.TestCase):
-    def test_truncated_criterion_with_ellipsis_matches_trimmed_checkpoint_mark(self):
-        from covey.core import criteria
-        items = [
-            "只读全量盘点 Covey 全部用户级记忆（全局/待审核/管家话题/专项/资料）、AGENTS.md 个人约定、周期任务、Wiki Hook 与近期交互体验，零…",
-            "完成去重、冲突、老化诊断，给出主方案",
-        ]
-        cp = {"criteria": [
-            {"item": "只读全量盘点 Covey 全部用户级记忆（全局/待审核/管家话题/专项/资料）、AGENTS.md 个人约定、周期任务、Wiki Hook 与近期交互体验", "state": "满足"},
-            {"item": "完成去重、冲突、老化诊断，给出主方案", "state": "满足"},
-        ]}
-        self.assertEqual(criteria.unmet(items, cp), [])
 
 
 if __name__ == "__main__":

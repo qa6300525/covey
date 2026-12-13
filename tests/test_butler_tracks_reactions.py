@@ -1,4 +1,4 @@
-"""多路并行's reactions on the owner's message (app/butler_reactions.py, app/butler/butler_tracks.py ``Tracks.noted``): 排队中
+"""多路并行's reactions on the owner's message (app/butler_reactions.py, app/butler_tracks.py ``Tracks.noted``): 排队中
 (OneSecond) on a message that queues behind a track, taken off and OnIt put on when its turn starts; 并进 (THUMBSUP) on a
 message that joined a task, off again when the owner quotes it with 单独答; the stop's reply says how many tracks are
 still going. Each is a Feishu call outside any lock, a failure only a log line, and with the switch off none is made."""
@@ -12,8 +12,7 @@ from unittest import mock
 from support.butler import switch_on
 from support.world import UnifiedCase
 from test_butler_tracks_runtime import CHAT, LONG, TracksCase
-from covey.app import butler_reactions
-from covey.app.butler import track_judge
+from covey.app import butler_reactions, track_judge
 from covey.core import butler_tracks
 from covey.core.locks import LOCK
 
@@ -56,8 +55,6 @@ class HelpersTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         butler_reactions.HELD.clear()
-        getattr(butler_reactions, "EARLY", {}).clear()
-        getattr(butler_reactions, "_INFLIGHT", {}).clear()
 
     def test_begin_takes_queued_off_before_onit_goes_on(self):
         fake = Fake({("om_1", butler_reactions.QUEUED): ["r-q"]})
@@ -123,8 +120,6 @@ class ReactionsCase(TracksCase):
     def setUp(self):
         super().setUp()
         butler_reactions.HELD.clear()
-        getattr(butler_reactions, "EARLY", {}).clear()
-        getattr(butler_reactions, "_INFLIGHT", {}).clear()
         self.fake = Fake()
         self.fake.log = self.app.runtime.log
         for name in ("react", "unreact", "reaction_ids"):
@@ -141,15 +136,12 @@ class ReactionsCase(TracksCase):
         self.replies = []
 
     def marks(self, message=None):
-        wait_inflight = getattr(butler_reactions, "wait_inflight", None)
-        if message is not None and wait_inflight is not None:
-            wait_inflight(message)
         return [done for done in self.fake.done if message in (None, done[1])]
 
 
 class QueuedTest(ReactionsCase):
     def test_a_message_that_queues_gets_queued_and_no_onit_until_its_turn_starts(self):
-        with mock.patch.object(butler_tracks, "limit", return_value=2):
+        with mock.patch.dict(os.environ, {butler_tracks.MAX_ENV: "2"}):
             self.send("om_1", LONG)
             self.run_job("om_1")
             self.send("om_2", SECOND)
@@ -165,50 +157,12 @@ class QueuedTest(ReactionsCase):
         butler_reactions.begin(self.fake, self.state, "p", self.job_of("om_3"), self.app.runtime.log)
         self.assertEqual(self.marks("om_3"), [("list", "om_3", "OneSecond"), ("unreact", "om_3", "r-q"), ("react", "om_3", "OnIt")])
 
-    def test_a_queued_message_gets_one_line_naming_the_task_it_waits_behind_and_none_when_its_turn_starts(self):
-        # docs/ui.md U28: the line under the owner's message is the only words; the reaction does the rest.
-        with mock.patch.object(butler_tracks, "limit", return_value=2):
-            self.send("om_1", LONG)
-            self.run_job("om_1")
-            self.send("om_2", SECOND)
-            self.run_job("om_2")
-            self.app.messenger.send_message.reset_mock()
-            self.send("om_3", THIRD)
-        said = [str(c.args[2]) for c in self.app.messenger.send_message.call_args_list if "排在" in str(c.args[2])]
-        first = self.job_of("om_1")
-        self.assertEqual(said, [f"排在 #{first.job_id}「{LONG[:24]}…」 后面"])
-        self.app.messenger.send_message.reset_mock()
-        self.fake.listed[("om_3", "OneSecond")] = ["r-q"]
-        butler_reactions.begin(self.fake, self.state, "p", self.job_of("om_3"), self.app.runtime.log)
-        self.app.messenger.send_message.assert_not_called()  # Its turn starts: reactions only.
-
     def test_a_message_that_starts_at_once_is_onit_alone(self):
         self.send("om_1", LONG)
         self.assertEqual(self.marks("om_1"), [("react", "om_1", "OnIt")])
 
-    def test_direct_start_turn_skips_reaction_listing_while_queued_turn_still_clears_it(self):
-        import json
-        from covey.app.turns.runner_spawn import dump_job, load_job
-
-        with mock.patch.object(butler_tracks, "limit", return_value=2):
-            self.send("om_1", LONG)
-            direct = load_job(json.loads(json.dumps(dump_job(self.job_of("om_1")), ensure_ascii=False)))
-            self.fake.done.clear()
-            self.assertFalse(butler_reactions.begin(self.fake, self.state, "p", direct, self.app.runtime.log))
-            self.assertEqual(self.fake.done, [])
-
-            self.run_job("om_1")
-            self.send("om_2", SECOND)
-            self.run_job("om_2")
-            self.send("om_3", THIRD)  # Both slots busy: receives QUEUED (OneSecond).
-            queued = load_job(json.loads(json.dumps(dump_job(self.job_of("om_3")), ensure_ascii=False)))
-        self.fake.listed[("om_3", "OneSecond")] = ["r-q"]
-        self.fake.done.clear()
-        self.assertTrue(butler_reactions.begin(self.fake, self.state, "p", queued, self.app.runtime.log))
-        self.assertEqual(self.fake.done, [("list", "om_3", "OneSecond"), ("unreact", "om_3", "r-q"), ("react", "om_3", "OnIt")])
-
     def test_a_queued_message_cancelled_before_it_starts_loses_the_mark(self):
-        with mock.patch.object(butler_tracks, "limit", return_value=2):
+        with mock.patch.dict(os.environ, {butler_tracks.MAX_ENV: "2"}):
             self.send("om_1", LONG)
             self.run_job("om_1")
             self.send("om_2", SECOND)
@@ -222,7 +176,7 @@ class QueuedTest(ReactionsCase):
 
     def test_a_reaction_that_fails_does_not_stop_the_message_from_queueing(self):
         self.fake.fail.add("react")
-        with mock.patch.object(butler_tracks, "limit", return_value=2):
+        with mock.patch.dict(os.environ, {butler_tracks.MAX_ENV: "2"}):
             self.send("om_1", LONG)
             self.run_job("om_1")
             self.send("om_2", SECOND)

@@ -1,8 +1,8 @@
-"""The run directory of a job handed to a task runner, ``<state>/runs/<job>/`` (app/turns/detached.py).
+"""The run directory of a job handed to a task runner, ``<state>/runs/<job>/`` (app/detached.py).
 
 Every release's Bridge and task runner read and write these names, so they are defined here once and
 never change. The Bridge writes handoff.json (the job and its arguments), runner.json (the runner's
-process identity; a runner writes it itself only when it does not name it) and inbox/ (clicks, supplements and answers it
+process identity, written again by the runner) and inbox/ (clicks, supplements and answers it
 forwards); the runner writes wake.json (where to signal an inbox write), acks/ (its answers to the
 inbox), requests/ (continuations it asks for), done.json (its job has ended, uploads may remain) and
 exit.json, and the Bridge answers its requests in replies/. Each message is one JSON file named by its
@@ -37,11 +37,6 @@ INBOX = "inbox"
 ACKS = "acks"
 REQUESTS = "requests"
 REPLIES = "replies"
-REPOS = "repos.json"  # A task's ``covey repo use`` requests (core/topic_repos.py); a Bridge that does not know it leaves it.
-# The device channel (core/device_access.py): what the turn's start wrote for ``covey device`` (its limit and its chat's
-# space), and one line per call of it. A Bridge or runner that does not know them leaves them.
-DEVICE_TURN = "device-turn.json"
-DEVICES = "devices.jsonl"
 OP = re.compile(r"[0-9]+-[0-9a-f]+")
 # A read of a run directory's file that fails (OSError, or JSON cut short: ValueError) while the directory is there is
 # made again after each of these pauses (read_steady): on ByteFuse a read of runner.json that met another process
@@ -154,7 +149,7 @@ def runner_here(directory: Path, *, patient: bool = True) -> bool:
     """A live task runner holds ``directory``: the one its runner.json names (runner_alive), else the one its wake.json does
     (a runner writes its identity there once it serves its inbox, app/runner_ipc.py accept_wake), read once, else one
     holds its run lock (run_lock_held). Asked where a wrong no starts a second runner of a job or settles a live one's
-    (app/turns/detached.py, app/turns/runner_spawn.py start_runner, app/runner_ipc.py runner_for): two files and a lock, so a read of
+    (app/detached.py, app/runner_spawn.py start_runner, app/runner_ipc.py runner_for): two files and a lock, so a read of
     the files that fails still leaves the lock, which no file read decides. ``patient`` False: runner.json is read once
     too, for a directory where its absence is the rule (a prestarted runner's, before its handoff)."""
     info = runner_info(directory) if patient else _read_once(Path(directory) / RUNNER)

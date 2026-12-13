@@ -1,4 +1,4 @@
-"""网页工作台同步的全量补扫跳过没变的话题 (app/web/web_collect.py Collector.inputs, unchanged; T678, 2026-11-23). After T673 the pass had a
+"""网页工作台同步的全量补扫跳过没变的话题 (app/web_collect.py Collector.inputs, unchanged; T678, 2026-11-23). After T673 the pass had a
 thread of its own, but each pass still built every topic of the last 30 days again: on the live state directory 598 topics, 44-83 s and
 53-277 thousand file calls a warm pass, on the network disk whose opens of files other processes rewrite hang for minutes. Most of those
 topics had not changed since the pass before.
@@ -19,12 +19,11 @@ from unittest import mock
 
 from support.records import write_job, write_topic
 
-from covey.app.web import web_collect as app_collect, web_sync as app_web, web_turns
-from covey.app.butler.relay_send import RELAYS
-from covey.app.web.web_collect import Collector
-from covey.app.web.web_sync import WebSync
+from covey.app import web_collect as app_collect, web_sync as app_web, web_turns
+from covey.app.relay_send import RELAYS
+from covey.app.web_collect import Collector
+from covey.app.web_sync import WebSync
 from covey.core import collab_records, http_upstream, owner_send as owner_send_records, project_proposals, projects, revisits, topic_gist
-from covey.core.store import JsonDirectoryStore
 from covey.core.history_storage import append_history
 from covey.core.jobs import job_key, topic_job_records
 from covey.core.state import write_json
@@ -143,7 +142,7 @@ class ChangeTest(SkipCase):
             self.change_builds(draft)
 
     def test_its_board_group_and_whether_its_result_was_seen(self):
-        """What the board's reading says of it (read once a pass, app/panels/pins.py; the board's own times are its record's)."""
+        """What the board's reading says of it (read once a pass, app/pins.py; the board's own times are its record's)."""
         self.topic()
         collector = Collector(self.env, None, self.logs.append)
         collector.look_begins(CHAT, T0)
@@ -254,61 +253,6 @@ class VolatileTest(SkipCase):
         self.assertEqual((built.count(BUTLER), built.count(LEAD)), (1, 1))
         self.assertEqual(self.deleted(), [])
         self.assertIn(("topic", LEAD), self.sync.shared.pushed_topics)
-
-    def test_a_cancelled_large_project_lead_is_skipped_when_unchanged_and_rebuilt_when_changed(self):
-        from covey.core import projects
-        from covey.app.project import project_lead
-
-        pid = "c0ffee123456"
-        lead = projects.lead_topic_id(CHAT, pid)
-        members = [f"m{i:031x}" for i in range(12)]
-        record = projects.new_record(chat_id=CHAT, name="已取消大专项", project_id=pid, now=T0)
-        record["state"] = projects.CANCELLED
-        record["threads"] = members
-        write_json(projects.record_path(self.state, pid), record)
-        for member in members:
-            write_json(self.state / "topics" / member / "topic.json",
-                       {"chat_id": CHAT, "label": "T1", "title": "子话题", "project": {"id": pid, "role": projects.MEMBER}})
-        write_job(self.state, "k-c-lead", topic_id=lead, status="done", message_id="m-cl", updated_at=T0)
-        append_history(self.state / "topics" / lead / "history.jsonl", "user", "结束", {"message_id": "m-cl"})
-
-        first = self.full_pass(T0)
-        self.assertIn(lead, first)
-        self.assertIn(("topic", lead), self.sync.shared.pushed_topics)
-
-        # Unchanged second pass skips the cancelled lead entirely without reading member topic.json files.
-        with mock.patch.object(app_collect, "read_object", wraps=app_collect.read_object) as reads:
-            second = self.full_pass(T0 + STEP)
-        self.assertNotIn(lead, second)
-        # The first pass of a process counts every topic folder as pushed (pass_once's sweep): the members the page never had
-        # are deleted (nothing changes there), never the lead.
-        self.assertEqual({row["key"] for row in self.deleted()}, set(members))
-        self.assertIn(("topic", lead), self.sync.shared.pushed_topics)
-        member_reads = [str(call.args[0]) for call in reads.call_args_list if any(m in str(call.args[0]) for m in members)]
-        self.assertEqual(member_reads, [])
-
-        # A new receipt in the project's inbox still invalidates inputs() and rebuilds the lead.
-        project_lead.add_receipt(self.state, pid, "thread_end", "T1 完成", thread=members[0], at=T0 + STEP + 1)
-        third = self.full_pass(T0 + 2 * STEP)
-        self.assertIn(lead, third)
-
-        # A DONE project's lead is skipped when unchanged, and rebuilds immediately when a member's in-memory state moves.
-        done_pid = "d0ne12345678"
-        done_lead = projects.lead_topic_id(CHAT, done_pid)
-        done_member = "e" * 32
-        done_rec = projects.new_record(chat_id=CHAT, name="已完成专项", project_id=done_pid, now=T0)
-        done_rec["state"] = projects.DONE
-        done_rec["threads"] = [done_member]
-        write_json(projects.record_path(self.state, done_pid), done_rec)
-        write_json(self.state / "topics" / done_member / "topic.json",
-                   {"chat_id": CHAT, "label": "T2", "title": "收尾成员", "project": {"id": done_pid, "role": projects.MEMBER}})
-        write_job(self.state, "k-d-lead", topic_id=done_lead, status="done", message_id="m-dl", updated_at=T0)
-        append_history(self.state / "topics" / done_lead / "history.jsonl", "user", "做完了", {"message_id": "m-dl"})
-        self.sync.shared.states[done_member] = "在做"
-        self.assertIn(done_lead, self.full_pass(T0 + 3 * STEP))
-        self.assertNotIn(done_lead, self.full_pass(T0 + 4 * STEP))
-        self.sync.shared.states[done_member] = "做完"
-        self.assertIn(done_lead, self.full_pass(T0 + 5 * STEP))
 
     def test_artifacts_going_up_are_read_again_at_the_next_pass_and_those_that_failed_or_went_up_are_not(self):
         self.topic()
@@ -429,8 +373,9 @@ class GuardTest(SkipCase):
     ``inputs`` reads, or one that does not change once the turn it belongs to has ended."""
 
     INPUTS = ("jobs(/.*)?", "questions(/.*)?",  # The records, as the stores hold them.
-              "topics/{t}/(history\\.jsonl|topic\\.json|gist\\.json|note\\.md|codex_session_id|councils(/.*)?)",  # Stats of its own files.
-              "revisits(/{t}\\.json)?", "bg(/{t}\\.json)?", "owner-send(/[^/]+\\.json)?", "subagents(/.*)?")  # The folders the look reads whole.
+              "topics/{t}/(history\\.jsonl|topic\\.json|gist\\.json|codex_session_id|queued-inputs\\.json)",  # Stats of its own files.
+              "topics/{t}/councils(/.*)?", "subagents(/.*)?", "web/ended\\.json",  # Subagents, councils, and web-ended state tracked by inputs.
+              "revisits(/{t}\\.json)?", "owner-send(/[^/]+\\.json)?")  # The folders the look reads whole.
     SETTLED = ("", "topics", "topics/{t}",  # The folders on the way.
                "checkpoints(/.*)?",  # A job's own checkpoint, its 产物 beside it: written by its task, which has ended.
                "traces(/.*)?",  # A job's process record: read keyed by the job's record (ended_extras).
@@ -499,61 +444,3 @@ class GuardTest(SkipCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class QuickLookCostTest(SkipCase):
-    """What a quick look does every second costs no copy and no hash it can do without: a topic's build reads its job records as the
-    store keeps them (the tests' guard, support/readonly_records.py, fails a build that changes one), and a project's record is
-    hashed again only once the file it was read from changed (Shared.project_revs: the same object, the same hash)."""
-
-    def test_a_build_reads_its_job_records_as_the_store_keeps_them(self):
-        self.topic(status="running", lines=(("user", "做一下"),))
-        real, asked = JsonDirectoryStore.query, []
-
-        def query(store, *args, **kwargs):
-            asked.append(kwargs)
-            return real(store, *args, **kwargs)
-        with mock.patch.object(JsonDirectoryStore, "query", query):
-            self.sync.push_once(T0)
-        mine = [kwargs for kwargs in asked if kwargs.get("topic_id") == TOPIC]
-        self.assertTrue(mine)
-        self.assertTrue(all(kwargs.get("readonly") is True for kwargs in mine))
-        self.assertIn(TOPIC, [item["key"] for item in self.web.items("topic")])
-
-    def test_a_project_record_is_hashed_again_only_once_its_file_changed(self):
-        name = projects.read_record(self.state, PID)["name"]
-        hashed = []
-        real = app_collect.web_sync.rev
-
-        def rev(data):
-            if isinstance(data, dict) and data.get("id") == PID and "threads" in data:
-                hashed.append(data.get("name"))
-            return real(data)
-        with mock.patch.object(app_collect.web_sync, "rev", side_effect=rev):
-            for step in range(4):
-                self.sync.push_once(T0 + step)
-            self.assertEqual(hashed, [name])
-            projects.update(self.state, PID, lambda record: record.update(name="改了名"))
-            self.sync.push_once(T0 + 2 * app_collect.PROJECTS_SECONDS)
-        self.assertEqual(hashed, [name, "改了名"])
-
-
-class OwnerLineTextTest(unittest.TestCase):
-    """An owner line's words are cleaned for the page the same way each time (web_images.scrub, clean_card_fallback; web_said's
-    quote): kept by the words, so a running lead's history of hundreds of lines built every second is not cleaned again."""
-
-    def test_the_same_words_are_cleaned_once(self):
-        from covey.app.web import web_images, web_said
-
-        words = "看一下这个\n收到的附件：\n- 图片：/absolute/state/incoming_media/a.png\n"
-        with mock.patch.object(web_images, "strip_card_fallback_lines", wraps=web_images.strip_card_fallback_lines) as strip:
-            first = [web_images.clean_card_fallback(web_images.scrub(words), 0) for _ in range(3)]
-        self.assertEqual(len(set(first)), 1)
-        self.assertNotIn("/absolute/state", first[0])
-        self.assertLessEqual(strip.call_count, 1)
-        self.assertEqual(web_images.scrub(None), web_images.scrub(""))
-        quoted = "回复上下文：\n> 原来那句话\n"
-        with mock.patch.object(web_said, "clean_card_markup", wraps=web_said.clean_card_markup) as clean:
-            again = [web_said._clean_quote_text(quoted) for _ in range(3)]
-        self.assertEqual(len(set(again)), 1)
-        self.assertLessEqual(clean.call_count, 1)

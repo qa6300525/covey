@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""How well the message router sends messages (core/track_route.py, app/butler/track_judge.py) against a labelled corpus.
+"""How well the message router sends messages (core/track_route.py, app/track_judge.py) against a labelled corpus.
 
     python3 -B scripts/track_route_eval.py [--corpus FILE] [--judge new|merge|model] [--json] [--check] [--show N]
                                           [--claude-cmd CMD] [--state-dir DIR]
@@ -67,7 +67,7 @@ def message_of(case: dict, *, judge: bool = True) -> Message:
     live = tuple(LiveJob(i, f"j{i}", phase, request, NOW - started, NOW - owner)
                  for i, (phase, request, started, owner) in enumerate(case["live"], 1))
     return Message(case["text"], live, quote_of(case.get("quote")), case.get("enabled", True), NOW,
-                   bool(case.get("bare")), judge, bool(case.get("forward")))
+                   bool(case.get("bare")), judge)
 
 
 def outcome(case: dict, decision, judge: str, ask) -> str:
@@ -115,8 +115,8 @@ def evaluate(cases, judge="new", ask=None) -> dict:
 
 
 def model_asker(claude_cmd: str, state_dir: str):
-    """``ask(case)`` that calls the real judge (app/butler/track_judge.py) with a bare Claude backend."""
-    from covey.app.butler import track_judge
+    """``ask(case)`` that calls the real judge (app/track_judge.py) with a bare Claude backend."""
+    from covey.app import track_judge
     backend = SimpleNamespace(wrap_argv=lambda argv, ctx: argv)
     ctx = SimpleNamespace(backend_cmd=claude_cmd.split(), state_dir=state_dir)
 

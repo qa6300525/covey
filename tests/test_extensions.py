@@ -107,17 +107,6 @@ class EnabledTest(ExtensionCase):
         both = os.pathsep.join(["/one", "/two"])
         self.assertEqual(extensions.search_path({"COVEY_EXTENSION_PATH": both}, self.root), ["/one", "/two"])
 
-    def test_search_path_prefers_nested_extensions_dir_and_falls_back_to_root(self):
-        nested_repo = self.root / "nested-repo"
-        make_package(nested_repo / "extensions", name="nested_pkg")
-        (nested_repo / "nested_pkg").mkdir(parents=True, exist_ok=True)  # Empty stale root dir must not shadow manifest.py.
-        env_map = {"COVEY_EXTENSION_PATH": str(nested_repo), "COVEY_EXTENSIONS": "nested_pkg"}
-        self.assertEqual(
-            extensions.search_path(env_map, self.root),
-            [str(nested_repo / "extensions"), str(nested_repo)],
-        )
-        self.assertEqual(extensions.package_dirs(env_map, self.root), [nested_repo / "extensions" / "nested_pkg"])
-
     def test_the_path_goes_in_front_of_sys_path_once(self):
         extensions.prepare_path(["/one", "/two"])
         extensions.prepare_path(["/one", "/two"])
@@ -167,20 +156,6 @@ class ChoiceTest(ExtensionCase):
         self.assertEqual(extensions.choice_path({}, self.root),
                          self.root.resolve().with_name(self.root.name + "-data") / "extensions" / "enabled")
 
-    def test_release_layout_resolves_to_parent_data_home(self):
-        from covey.core import plugin_store
-
-        data_root = self.root / "deploy-data"
-        release_dir = data_root / "releases" / "20261210-abcd1234"
-        release_dir.mkdir(parents=True)
-        (release_dir / "RELEASE_MANIFEST").write_text("core abcd1234\n", encoding="utf-8")
-        self.assertEqual(extensions.data_home({}, release_dir), data_root.resolve())
-        self.assertEqual(extensions.choice_path({}, release_dir), data_root.resolve() / "extensions" / "enabled")
-        self.assertEqual(plugin_store.resolve_paths(environ={}, repo_root=release_dir).data_home, data_root.resolve())
-        # Explicit COVEY_DATA_HOME still overrides release-layout detection.
-        override = self.root / "other-data"
-        self.assertEqual(extensions.data_home({"COVEY_DATA_HOME": str(override)}, release_dir), override.resolve())
-
 
 class PluginsCommandTest(ExtensionCase):
     """bin/covey_plugins.py (covey/service/plugins.py): list, enable, disable, doctor."""
@@ -227,46 +202,21 @@ class PluginsCommandTest(ExtensionCase):
         self.assertIn("already used by " + PACKAGE, result["message"])
         self.assertEqual(extensions.enabled(self.environ, self.root), [PACKAGE])
 
-    def checked(self, *packages, config=None):
-        return self.plugins.deploy_check(config, {**self.environ, "COVEY_EXTENSIONS": ",".join(packages)}, self.root)
-
     def test_deploy_check_asks_every_package_and_a_check_that_fails_is_a_problem(self):
-        hooked = "HOOKS = {'deploy_check': '%s.check'}\n"
-        for name, body in (("pkg_a", "def check(config):\n    return {'problems': [], 'notes': [f'read {config}']}\n"),
-                           ("pkg_b", "def check(config):\n    return {'problems': ['interpreter at another revision']}\n"),
-                           ("pkg_c", "def check(config):\n    raise OSError('no such file')\n")):
-            make_package(self.root / "extensions", name=name, manifest=hooked % name, features=None)
-            (self.root / "extensions" / name / "check.py").write_text(body)
-        self.assertEqual(self.checked("pkg_a", "pkg_b", "pkg_c", config=Path("/x/harnesses.json")),
-                         {"ok": False, "notes": ["pkg_a: read /x/harnesses.json"], "packages": ["pkg_b", "pkg_c"],
-                          "problems": ["pkg_b: interpreter at another revision", "pkg_c: check failed: OSError: no such file"]})
-        self.assertEqual(self.checked(), {"ok": True, "problems": [], "notes": [], "packages": []})
+        from types import SimpleNamespace
 
-    def test_deploy_check_imports_every_hook_and_features_module_and_names_the_package(self):
-        """A hook is imported only when the core first asks for it: without this a broken one passed the check before a
-        deploy and failed the first turn that used it (T820 W3)."""
-        make_package(self.root / "extensions", name="good_pkg", features=None,
-                     manifest="HOOKS = {'claude_turn': 'good_pkg.turn'}\n")
-        (self.root / "extensions" / "good_pkg" / "turn.py").write_text("import json\n")
-        make_package(self.root / "extensions", name="bad_hook_pkg", features=None,
-                     manifest="HOOKS = {'claude_turn': 'bad_hook_pkg.turn', 'deploy_check': 'bad_hook_pkg.turn'}\n")
-        (self.root / "extensions" / "bad_hook_pkg" / "turn.py").write_text("from covey.core.extensions import moved_away\n")
-        make_package(self.root / "extensions", name="bad_features_pkg", manifest="", features="raise RuntimeError('boom')\n")
-        result = self.checked("good_pkg", "bad_hook_pkg", "bad_features_pkg")
-        self.assertFalse(result["ok"])
-        self.assertEqual(result["packages"], ["bad_hook_pkg", "bad_features_pkg"])
-        self.assertEqual(len(result["problems"]), 3, result)
-        self.assertTrue(result["problems"][0].startswith("bad_hook_pkg: cannot import hook claude_turn (bad_hook_pkg.turn): "
-                                                         "ImportError"), result)
-        self.assertTrue(result["problems"][2].startswith("bad_features_pkg: cannot import bad_features_pkg.features: "
-                                                         "RuntimeError: boom"), result)
-        # Only imported: a package without a features module, and the core's own commands, are fine.
-        self.assertEqual(self.checked("good_pkg")["ok"], True)
-        # A manifest that does not load names its package too.
-        make_package(self.root / "extensions", name="broken_pkg", manifest="HARNESSES = 1\n", features=None)
-        result = self.checked("good_pkg", "broken_pkg")
-        self.assertEqual((result["ok"], result["packages"]), (False, ["broken_pkg"]))
-        self.assertIn("manifest HARNESSES must be a dict", result["problems"][0])
+        def broken(config):
+            raise OSError("no such file")
+        fine = SimpleNamespace(check=lambda config: {"problems": [], "notes": [f"read {config}"]})
+        wrong = SimpleNamespace(check=lambda config: {"problems": ["interpreter at another revision"]})
+        with mock.patch.object(extensions, "hooks", return_value=[("a", fine), ("b", wrong),
+                                                                  ("c", SimpleNamespace(check=broken))]):
+            result = self.plugins.deploy_check(Path("/x/harnesses.json"))
+        self.assertEqual(result, {"ok": False, "notes": ["a: read /x/harnesses.json"],
+                                  "problems": ["b: interpreter at another revision",
+                                               "c: check failed: OSError: no such file"]})
+        with mock.patch.object(extensions, "hooks", return_value=[]):
+            self.assertEqual(self.plugins.deploy_check(None), {"ok": True, "problems": [], "notes": []})
 
     def test_the_variable_overriding_the_choice_is_said(self):
         result = self.plugins.turn(PACKAGE, True, {**self.environ, "COVEY_EXTENSIONS": ""}, self.root)
@@ -428,7 +378,7 @@ class MergeTest(ExtensionCase):
         harnesses, _ = roster.merged(roster.CORE_HARNESSES, roster.CORE_RETIRED,
                                      (self.other("late", harnesses={"later": dict(entry)}),
                                       self.other("missing", harnesses={"nowhere": {**entry, "after": "absent"}})))
-        self.assertEqual(list(harnesses), ["codex", "claude", "later", "dsh", "agy", "acp", "nowhere"])
+        self.assertEqual(list(harnesses), ["codex", "claude", "later", "dsh", "pi", "agy", "nowhere"])
 
     def test_a_harness_name_of_the_core_is_refused_with_the_package_name(self):
         clash = self.other("clash_ext", harnesses={"claude": {"module": "m", "store": "S"}})
@@ -463,115 +413,6 @@ class MergeTest(ExtensionCase):
             self.assertEqual(providers.provider_of("codex", "gpt").key, "openai")
             self.assertEqual(providers.provider_of("fakeh", "m").key, "fakeprov")
             self.assertEqual(providers.retired_provider("gone/x"), "Gone")
-
-
-class PackageCompatTest(ExtensionCase):
-    """PACKAGE_ALIASES and RETIRED_PACKAGES: smooth upgrades across package renames and removals."""
-
-    def setUp(self):
-        super().setUp()
-        from covey.service import plugins
-        self.plugins = plugins
-        self.home = self.root / "data"
-        self.environ = {"COVEY_DATA_HOME": str(self.home)}
-
-    def choose(self, text):
-        (self.home / "extensions").mkdir(parents=True, exist_ok=True)
-        (self.home / "extensions" / "enabled").write_text(text, encoding="utf-8")
-
-    def test_manifest_aliases_and_retired_packages_work_without_importing_or_mutating_sys_path(self):
-        make_package(
-            self.root / "extensions",
-            name="base_ext",
-            manifest="""
-                PACKAGE_ALIASES = {"old_alias": "new_ext", "chain_a": "old_alias"}
-                RETIRED_PACKAGES = {"gone_ext": "replaced by v1 plugin", "still_here": "transition"}
-            """,
-            features=None,
-        )
-        make_package(self.root / "extensions", name="new_ext", manifest="HARNESSES = {}\n", features=None)
-        make_package(self.root / "extensions", name="still_here", manifest="HARNESSES = {}\n", features=None)
-        self.enable_file("base_ext\n")
-        self.choose("+old_alias\n+gone_ext\n+still_here\n-gone_ext\n+chain_a\n")
-
-        before_path = list(sys.path)
-        with self.assertLogs(extensions.LOG.name, level="INFO") as logs:
-            on_list = extensions.enabled(self.environ, self.root)
-        self.assertEqual(sys.path, before_path)
-        # Later '+chain_a' maps to 'new_ext' and moves it to the end per choice-file last-line-wins order.
-        self.assertEqual(on_list, ["base_ext", "still_here", "new_ext"])
-        self.assertTrue(any("mapped to" in line for line in logs.output), logs.output)
-        self.assertTrue(any("skipping retired extension" in line for line in logs.output), logs.output)
-
-        # Load and deploy_check succeed without blocking upgrade, and emit migration notes.
-        loaded = extensions.load(self.environ, self.root)
-        self.assertEqual([ext.package for ext in loaded], ["base_ext", "still_here", "new_ext"])
-        dep = self.plugins.deploy_check(None, self.environ, self.root)
-        self.assertTrue(dep["ok"], dep)
-        self.assertTrue(any("自动映射旧包名" in n for n in dep["notes"]), dep["notes"])
-        self.assertTrue(any("自动跳过已退役包" in n for n in dep["notes"]), dep["notes"])
-
-    def test_core_level_aliases_and_retired_sets_apply_to_choices_and_env(self):
-        make_package(self.root / "extensions", name="renamed_pkg", manifest="HARNESSES = {}\n", features=None)
-        self.enable_file("renamed_pkg\n")
-        self.choose("-legacy_pkg\n+retired_pkg\n")
-        with mock.patch.object(extensions, "PACKAGE_ALIASES", {"legacy_pkg": "renamed_pkg"}), \
-                mock.patch.object(extensions, "RETIRED_PACKAGES", frozenset({"retired_pkg"})):
-            self.assertEqual(extensions.choices(self.environ, self.root), ([], ["renamed_pkg"]))
-            self.assertEqual(extensions.enabled(self.environ, self.root), [])
-            env_enabled = extensions.enabled(
-                {**self.environ, "COVEY_EXTENSIONS": "legacy_pkg,retired_pkg"},
-                self.root,
-            )
-            self.assertEqual(env_enabled, ["renamed_pkg"])
-
-    def test_unretired_missing_package_still_raises_extension_error(self):
-        self.choose("+unknown_missing\n")
-        self.assertEqual(extensions.enabled(self.environ, self.root), ["unknown_missing"])
-        with self.assertRaisesRegex(extensions.ExtensionError, "unknown_missing"):
-            extensions.load(self.environ, self.root)
-
-    def test_invalid_manifest_compat_fields_are_refused(self):
-        for idx, bad in enumerate((
-            'PACKAGE_ALIASES = {"same": "same"}\n',
-            'PACKAGE_ALIASES = {"bad-name": "ok"}\n',
-            'RETIRED_PACKAGES = 123\n',
-            'RETIRED_PACKAGES = ["bad-name"]\n',
-        )):
-            pkg = f"bad_compat_{idx}"
-            make_package(self.root / "extensions", name=pkg, manifest=bad, features=None)
-            with self.assertRaises(extensions.ExtensionError):
-                self.load(COVEY_EXTENSIONS=pkg)
-
-    def test_doctor_fix_rewrites_choice_file_and_turn_maps_alias(self):
-        make_package(
-            self.root / "extensions",
-            name="base_ext",
-            manifest='PACKAGE_ALIASES = {"old_ext": "new_ext"}\nRETIRED_PACKAGES = ["old_gone"]\n',
-            features=None,
-        )
-        make_package(self.root / "extensions", name="new_ext", manifest="HARNESSES = {}\n", features=None)
-        self.enable_file("base_ext\n")
-        self.choose("# keep comment\n+old_ext\n+old_gone\n")
-
-        doc = self.plugins.doctor(self.environ, self.root)
-        self.assertTrue(doc["ok"], doc)
-        self.assertTrue(doc["choice_migrations"])
-        self.assertFalse(doc["fixed_choices"])
-
-        fixed = self.plugins.doctor(self.environ, self.root, fix=True)
-        self.assertTrue(fixed["ok"], fixed)
-        self.assertTrue(fixed["fixed_choices"])
-        rewritten = (self.home / "extensions" / "enabled").read_text(encoding="utf-8")
-        self.assertIn("+new_ext", rewritten)
-        self.assertNotIn("old_ext", rewritten)
-        self.assertNotIn("old_gone", rewritten)
-
-        # Turning by old alias name resolves to canonical package name.
-        turned = self.plugins.turn("old_ext", False, self.environ, self.root)
-        self.assertTrue(turned["ok"], turned)
-        self.assertIn("已由旧包名 old_ext 映射", turned["message"])
-        self.assertEqual(extensions.enabled(self.environ, self.root), ["base_ext"])
 
 
 class UnifiedFeaturesTest(UnifiedCase):

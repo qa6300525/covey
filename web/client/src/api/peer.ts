@@ -1,5 +1,5 @@
 import type {
-  DeliveryItem,
+  FeedItem,
   LaunchData,
   LaunchWorkspace,
   SearchHit,
@@ -306,43 +306,18 @@ export function mergeSnapshots(
   };
 }
 
-/** 合并两台机器的最近统计（合并 deliveries；兼容测试里传入的旧 feed/activity 字段） */
+/** 合并两台机器的最近动态（只合 feed / activity，周用量保留本机口径） */
 export function mergeStats(local: StatsResponse, peerStats: StatsResponse | null | undefined): StatsResponse {
   if (!peerStats) return local;
-  const localDel = local.deliveries;
-  const peerDel = peerStats.deliveries;
-  let deliveries = localDel;
-  if (localDel || peerDel) {
-    const map = new Map<string, DeliveryItem>();
-    for (const item of [...(localDel?.items ?? []), ...(peerDel?.items ?? [])]) {
-      const prev = map.get(item.topic_key);
-      if (!prev || item.at > prev.at) map.set(item.topic_key, item);
-    }
-    const items = [...map.values()].sort((a, b) => b.at - a.at).slice(0, 20);
-    deliveries = {
-      items,
-      topics: (localDel?.topics ?? 0) + (peerDel?.topics ?? 0),
-      live: (localDel?.live ?? 0) + (peerDel?.live ?? 0),
-    };
+  const feedMap = new Map<string, FeedItem>();
+  for (const f of [...(local.feed ?? []), ...(peerStats.feed ?? [])]) {
+    const prev = feedMap.get(f.topic_key);
+    if (!prev || f.at > prev.at) feedMap.set(f.topic_key, f);
   }
-  const extra: Record<string, unknown> = {};
-  const lAny = local as unknown as Record<string, unknown>;
-  const pAny = peerStats as unknown as Record<string, unknown>;
-  if (Array.isArray(lAny.feed) || Array.isArray(pAny.feed)) {
-    const feedMap = new Map<string, { topic_key: string; at: number }>();
-    for (const f of [...((lAny.feed as Array<{ topic_key: string; at: number }>) ?? []), ...((pAny.feed as Array<{ topic_key: string; at: number }>) ?? [])]) {
-      const prev = feedMap.get(f.topic_key);
-      if (!prev || f.at > prev.at) feedMap.set(f.topic_key, f);
-    }
-    extra.feed = [...feedMap.values()].sort((a, b) => b.at - a.at).slice(0, 20);
-  }
-  if (Array.isArray(lAny.activity) || Array.isArray(pAny.activity)) {
-    extra.activity = [
-      ...((lAny.activity as Array<{ at: number }>) ?? []),
-      ...((pAny.activity as Array<{ at: number }>) ?? []),
-    ].sort((a, b) => b.at - a.at).slice(0, 40);
-  }
-  return { ...local, ...(deliveries ? { deliveries } : {}), ...extra };
+  const feed: FeedItem[] | undefined =
+    local.feed || peerStats.feed ? [...feedMap.values()].sort((a, b) => b.at - a.at).slice(0, 20) : undefined;
+  const activity = [...local.activity, ...peerStats.activity].sort((a, b) => b.at - a.at).slice(0, 40);
+  return { ...local, activity, ...(feed ? { feed } : {}) };
 }
 
 /** 合并两台机器的搜索结果（按时间倒序去重） */

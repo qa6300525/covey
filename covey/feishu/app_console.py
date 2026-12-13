@@ -1,5 +1,5 @@
 """The Feishu developer console, driven by a headless Chromium logged in as the owner: what adds the scopes, events,
-callback and bot menu items core/app_manifest.py plans, then publishes a version. Run by app/panels/app_setup.py (and
+callback and bot menu items core/app_manifest.py plans, then publishes a version. Run by app/app_setup.py (and
 bin/covey_app_setup.py) as its own process under an interpreter that has Playwright:
 
     covey_app_console.py --app-id ID --home DIR --plan PLAN.json [--login-from PROFILE] [--console URL]
@@ -47,11 +47,6 @@ SCHEMA = "0.0.2"
 LOGIN_SECONDS = 300
 PUBLISH_SECONDS = 120
 REMARK_PREFIX = "Harness Bridge 自动补齐"
-CONDITIONAL_ACCESS_CODE = "conditional_access"
-CONDITIONAL_ACCESS_URLS = ("/conditionalaccess/deny", "/conditionalaccess/")
-CONDITIONAL_ACCESS_WORDS = ("设备信息授权", "条件访问", "未登记的设备", "受信任的设备")
-CONDITIONAL_ACCESS_DETAIL = ("租户条件访问拦下了这台机器的网页登录（需在受信任设备的客户端完成设备信息授权）；"
-                             "请改用手机扫码（不加 --browser 或使用 ./install --no-browser）")
 # Not copied from the login: caches, and the lock files of a browser that has it open.
 SKIPPED = ("Cache", "Code Cache", "Service Worker", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache",
            "GrShaderCache", "GraphiteDawnCache", "ShaderCache", "IndexedDB", "Singleton*")
@@ -100,17 +95,9 @@ VISIBLE_TEXT = ("Array.from(document.querySelectorAll('body *'))"
                 ".map(e => (e.innerText || '').trim()).filter(Boolean).join(' ').slice(0, 300)")
 
 
-def conditional_access(url: str, text: str = "") -> bool:
-    """Whether the browser landed on a Feishu conditional-access block page (e.g. DevBox lacking trusted-device auth)."""
-    low = (url or "").lower()
-    if any(part in low for part in CONDITIONAL_ACCESS_URLS):
-        return True
-    return bool(text) and any(word in text for word in CONDITIONAL_ACCESS_WORDS)
-
-
 class Stop(Exception):
-    def __init__(self, step, detail, *, code=""):
-        self.step, self.detail, self.code = step, detail, code
+    def __init__(self, step, detail):
+        self.step, self.detail = step, detail
         super().__init__(f"{step}: {detail}")
 
 
@@ -202,10 +189,7 @@ def desired_menu(before, after, plan):
     ids_now = {item_name(item): item.get("botMenuID") for item in after.get("botMenuConfig") or []}
     fresh = iter(str(number) for number in range(1, 100))
     items = []
-    gone = set(plan.get("menu_remove") or ())
     for item in before.get("botMenuConfig") or []:
-        if item.get("eventKey") in gone:  # A stale item core/app_manifest.py STALE_MENU_KEYS names.
-            continue
         items.append(menu_item({**item, "botMenuID": ids_now.get(item_name(item)) or next(fresh)}))
     limit = int(before.get("maxFloatingMenuCount") or 5)
     have = {item.get("eventKey") for item in items}
@@ -277,12 +261,6 @@ class Console:
             if ready() if ready else (self.on_console() and self.has_token() and self.logged_in()):
                 emit("logged_in")
                 return
-            if not self.on_console():
-                url = str(getattr(self.page, "url", "") or "")
-                if conditional_access(url):
-                    text = self.visible_text()
-                    emit("login_page", text=text or "条件访问拦截", reason=CONDITIONAL_ACCESS_CODE)
-                    raise Stop("login", CONDITIONAL_ACCESS_DETAIL, code=CONDITIONAL_ACCESS_CODE)
             data = self.qr_data() if not self.on_console() else ""
             if data and data != shown:
                 number += 1
@@ -296,9 +274,6 @@ class Console:
                 emit("qr", path=str(path), number=number, matrix=matrix)
             elif not data and not self.on_console():
                 text = self.visible_text()
-                if conditional_access(str(getattr(self.page, "url", "") or ""), text):
-                    emit("login_page", text=text or "条件访问拦截", reason=CONDITIONAL_ACCESS_CODE)
-                    raise Stop("login", CONDITIONAL_ACCESS_DETAIL, code=CONDITIONAL_ACCESS_CODE)
                 if text and text != said:
                     said = text
                     emit("login_page", text=text)
@@ -404,7 +379,7 @@ class Console:
         # The plan holds only what the online version lacks: it needs a version even when an earlier run already
         # wrote it to the console (nothing changed here).
         emit("step", name="version", state="doing")
-        wanted = any(plan.get(key) for key in ("scopes", "events", "callbacks", "bot", "menu", "menu_remove"))
+        wanted = any(plan.get(key) for key in ("scopes", "events", "callbacks", "bot", "menu"))
         if not self.changed and not wanted and not pending:
             emit("step", name="version", state="skipped")
             emit("done", version="", status="unchanged", changed=[])
@@ -473,7 +448,7 @@ def run(args, playwright):
         except Exception:  # noqa: BLE001
             shot = None
         emit("failed", step=stop.step, words=STEPS.get(stop.step, stop.step), detail=stop.detail,
-             shot=str(shot) if shot else "", changed=console.changed, **({"code": stop.code} if stop.code else {}))
+             shot=str(shot) if shot else "", changed=console.changed)
         return 1
     except Exception as exc:  # noqa: BLE001 - reported as the step it happened in
         emit("failed", step=step, words=STEPS.get(step, step), detail=f"{type(exc).__name__}: {str(exc)[:200]}",

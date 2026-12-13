@@ -4,10 +4,6 @@ one minimal real request per declared Harness on the device, with the profile's 
 core/harness_probe.py ``command_for``, is only looked for). Its outcome, in words
 (``CheckResult.explain``), is kept in ``profile.json`` (core/devices.py ``build_profile``) and read back by
 ``status_text`` (the workspace card's device line, ``service/doctor.py``). The command line is service/device_check.py.
-``checkup`` is the settings page's 体检: the first three steps only (ssh, the shim, hello), no Harness asked for. Both end
-with ``exec-server`` on a device that is ``access: write`` (core/device_native.py ``handshake``: one ``initialize`` to the
-device's ``codex exec-server``, kept in ``profile.json`` ``exec_server``): it never fails a check, a device without the
-hub's codex is only not one a Codex turn uses as its environment (Codex 原生快路).
 
 Standard library plus core/devices and what it imports."""
 from __future__ import annotations
@@ -16,7 +12,7 @@ import dataclasses
 import time
 from pathlib import Path
 
-from covey.core import device_native, devices, harness_probe
+from covey.core import devices, harness_probe
 from covey.core.device_transport import LinkError, ShimError
 from covey.core.state import read_object, write_json
 
@@ -98,8 +94,6 @@ class CheckResult:
     hello: dict | None = None
     profile: dict | None = None
     env: dict = dataclasses.field(default_factory=dict)  # What the minimal requests ran with: for the words.
-    checkup: bool = False  # ``checkup``'s three steps only: ssh, the shim, hello.
-    exec_server: dict | None = None  # The ``exec-server`` step's record (core/device_native.py ``handshake``), None: not asked.
 
     @property
     def ok(self):
@@ -117,11 +111,6 @@ class CheckResult:
     def explain(self):
         """The outcome in words: one line when it passed (what was found, and that the minimal requests passed), else
         what failed first and what to do about it, a line each for every failed step."""
-        if self.ok and self.checkup:
-            python = ".".join(map(str, (self.hello or {}).get("python") or [])) or "?"
-            return "%s 连接检测通过（%s %s，Python %s）%s" % (
-                self.alias, (self.hello or {}).get("os") or "?", (self.hello or {}).get("machine") or "?", python,
-                self.native_words())
         if self.ok:
             tools = ((self.profile or {}).get("tools") or {})
             found = " · ".join("%s %s" % (name, short_version(name, info)) for name, info in tools.items()
@@ -135,35 +124,25 @@ class CheckResult:
             words = ["%s 的最小请求都通过了" % "、".join(probed)] if probed else []
             words += ["%s 没有最小请求，查了程序和登录" % "、".join(signed)] if signed else []
             words += ["%s 没有最小请求，只查了程序" % "、".join(bare)] if bare else []
-            return "%s 自检通过：%s%s%s" % (self.alias, found, "；" + "，".join(words) if words else "（没有真跑最小请求）",
-                                           self.native_words())
+            return "%s 自检通过：%s%s" % (self.alias, found, "；" + "，".join(words) if words else "（没有真跑最小请求）")
         return "\n".join(self._failure(step) for step in self.steps if not (step.ok or step.skipped))
-
-    def native_words(self) -> str:
-        """The ``exec-server`` step in words, after a passed check: '' when it was not asked."""
-        record = self.exec_server
-        if not record:
-            return ""
-        if not record.get("why"):
-            return "；Codex 原生快路可用（codex %s，和 Hub 一致）" % record.get("executor")
-        return "；Codex 原生快路不可用（%s），Codex 话题照常用 covey device" % record["why"]
 
     def _failure(self, step):
         name, detail, alias = step.name, step.detail, self.alias
         if name == "connect":
-            return ("无法连接 %s：%s。检测使用免密 SSH（BatchMode），请确认已配置免密登录且服务端已信任该主机密钥。"
-                    % (alias, detail))
+            return ("连不上 %s：%s。自检用 ssh BatchMode（从不问密码）：设备要能免密登录，known_hosts 里要有它的主机密钥"
+                    "（先在 Bridge 所在机器上手动 ssh 一次）。" % (alias, detail))
         if name == "shim":
-            return "%s 无法部署连接组件：%s" % (alias, detail)
+            return "%s 上放不下设备端程序：%s" % (alias, detail)
         if name == "hello":
-            return "%s 连接组件无响应：%s。请确认设备已安装 Python 3.9 及以上版本。" % (alias, detail)
+            return "%s 上的设备端程序没有正常答复：%s。设备上要有 Python 3.9 以上（devices.json 的 ssh.python）。" % (alias, detail)
         if name == "profile":
-            return "%s 环境信息读取失败：%s" % (alias, detail)
+            return "%s 的环境档案没取成：%s" % (alias, detail)
         if name == "tools":
-            return "%s 上未安装 %s。" % (alias, detail.rpartition(":")[2].strip())
+            return "%s 上没装 %s。" % (alias, detail.rpartition(":")[2].strip())
         harness = name.split(":", 1)[1]
         answer = (self.profile or {}).get("probe", {}).get(harness)
-        return explain_probe(alias, harness, answer, self.env) if answer else "%s 上的 %s 最小请求失败：%s" % (
+        return explain_probe(alias, harness, answer, self.env) if answer else "%s 上的 %s 最小请求没做成：%s" % (
             alias, harness, detail)
 
 
@@ -199,50 +178,7 @@ def self_check(config, alias, *, state_dir=None, transport=None, probe=None, now
     return result
 
 
-def checkup(config, alias, *, state_dir, transport=None, now=time.time, data=None):
-    """The settings page's 体检 of ``alias`` (in ``config``: a device about to be added is given in a config of its own):
-    ``connect`` (ssh BatchMode, ``connect_seconds``), ``shim`` (pushed unless there) and ``hello``, stopping at the first that
-    fails; no Harness is looked for or asked (a device here needs none). ``hello.json`` and ``profile.json`` record it: the
-    profile there gets ``check`` (``steps`` 3) and keeps everything else it had (the environment a turn there runs with); a
-    device without one gets a first profile from the hello. ``transport`` defaults to ``devices.open_transport``."""
-    device = config.device(alias)
-    data = devices.shim_bytes() if data is None else data
-    result = CheckResult(alias, [], checkup=True)
-    try:
-        if transport is None:
-            transport = devices.open_transport(config, alias, state_dir)
-        _run_check(config, device, transport, data, None, now, None, result, through="hello")
-        if result.ok and state_dir is not None:
-            devices.write_hello(state_dir, alias, result.hello, now=now())
-            path = devices.device_dir(state_dir, alias) / "profile.json"
-            result.profile = read_object(path) or devices.build_profile(device, result.hello, login_env={}, now=now())
-        if result.ok:
-            native_step(transport, device, result.profile, result, now)
-    except (LinkError, ShimError, OSError) as exc:
-        result.steps.append(Step("connect", False, str(exc)[:300]))
-    finally:
-        _record_check(state_dir, alias, result, now)
-    return result
-
-
-def native_step(transport, device, profile, result, now) -> None:
-    """The ``exec-server`` step (core/device_native.py ``handshake``) of a device that is ``access: write``: ``ok`` when its
-    codex answered and is the hub's version, else skipped with why (never a failed check). Nothing for any other device."""
-    if device.access != "write":
-        return
-    started = time.monotonic()
-    try:
-        record = device_native.handshake(transport, device, profile or {}, now=now)
-    except (LinkError, ShimError, OSError) as exc:
-        record = {"at": now(), "ok": False, "same": False, "why": "exec-server 体检没做成：%s" % str(exc)[:200]}
-    result.exec_server = record
-    why = record.get("why") or ""
-    result.steps.append(Step("exec-server", not why, why or "codex %s（%s），和 Hub 一致" % (record.get("executor"),
-                                                                                       record.get("os") or "?"),
-                             time.monotonic() - started, skipped=bool(why)))
-
-
-def _run_check(config, device, transport, data, probe, now, state_dir, result, *, through=""):
+def _run_check(config, device, transport, data, probe, now, state_dir, result):
     alias = device.alias
 
     def step(name, action):
@@ -298,8 +234,6 @@ def _run_check(config, device, transport, data, probe, now, state_dir, result, *
     if not step("connect", connect) or not step("shim", push) or not step("hello", say_hello):
         return
     result.hello = dict(hello)
-    if through == "hello":
-        return
     if not step("profile", make_profile):
         return
     step("tools", tools)
@@ -318,7 +252,6 @@ def _run_check(config, device, transport, data, probe, now, state_dir, result, *
             return "found, no minimal request" if answer.get("probed") is False else "ok"
 
         step("probe:" + name, run_probe)
-    native_step(transport, device, result.profile, result, now)
 
 
 def _record_check(state_dir, alias, result, now):
@@ -331,10 +264,7 @@ def _record_check(state_dir, alias, result, now):
     if not profile:
         return
     failed = result.failed
-    profile["check"] = {"at": now(), "ok": result.ok, "failed": failed.name if failed else "", "text": result.explain(),
-                        **({"steps": 3} if result.checkup else {})}
-    if result.exec_server is not None:
-        profile["exec_server"] = result.exec_server
+    profile["check"] = {"at": now(), "ok": result.ok, "failed": failed.name if failed else "", "text": result.explain()}
     write_json(path, profile, ensure_ascii=False)
 
 
@@ -362,14 +292,10 @@ def status_text(state_dir, alias, *, now=None):
     if not check:
         return "还没自检：在 Bridge 所在机器上运行 covey_devices.py check %s" % alias
     when = age_text((now if now is not None else time.time()) - float(check.get("at") or 0))
-    native = profile.get("exec_server") if isinstance(profile.get("exec_server"), dict) else {}
-    native = " · Codex 原生快路可用（codex %s）" % native.get("executor") if native and not native.get("why") else ""
-    if check.get("ok") and check.get("steps") == 3:
-        return "连接检测通过（%s）：SSH 连接正常（未检测 Harness）%s" % (when, native)
     if check.get("ok"):
         tools = (profile.get("tools") or {})
         found = " · ".join("%s %s" % (name, short_version(name, info)) for name, info in tools.items() if info.get("found"))
-        return "自检通过（%s）%s%s" % (when, " · " + found if found else "", native)
+        return "自检通过（%s）%s" % (when, " · " + found if found else "")
     return "自检未通过（%s）：%s" % (when, str(check.get("text") or "").replace("\n", " ")[:160])
 
 

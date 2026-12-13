@@ -4,66 +4,23 @@ requests answered, supplements steered in; a failed exchange is an RpcError and 
 from __future__ import annotations
 
 import collections
+import json
 import queue
 import re
+import subprocess
 import threading
 import time
 
-from covey.core.process import GRACE
+from covey.core.process import device_of, spawn_process, stop_group
+from covey.core.text import redact
 from covey.core.reply_state import ReplyError, failure_text
 from covey.core.result import is_identifier
-from covey.core.stdio_process import JsonRpcProcess
 from covey.core.steer import SteerNotReady, SteerRefused
-from covey.core.text import redact
 from covey.core.ttft import codex_marker
 
 
 class RpcError(ReplyError):
     """A failed exchange with the app server, or a failure the turn ends with (``code``)."""
-
-    def __init__(self, message, code="transport_error", rpc_error=None):
-        super().__init__(message, code)
-        self.rpc_error = rpc_error
-
-
-# JSON-RPC error payloads proving ``turn/steer`` was refused before the server injected the input.
-STEER_REFUSED_RE = re.compile(
-    r"no active turn|expected active turn|not steerable|cannot steer|"
-    r"active.?turn.?not.?steerable|turn .*not active|turn .*already completed|"
-    r"active turn uses a different output schema",
-    re.I,
-)
-# Root turn items produced by the model after taking input; seeing a new item start after a steered userMessage proves consumption.
-MODEL_STEP_ITEMS = frozenset({
-    "reasoning",
-    "agentMessage",
-    "commandExecution",
-    "fileChange",
-    "webSearch",
-    "mcpToolCall",
-    "dynamicToolCall",
-    "collabAgentToolCall",
-})
-
-
-def is_steer_refusal(error) -> bool:
-    """Whether a ``turn/steer`` JSON-RPC error proves the server rejected the steer before injecting it."""
-    if not isinstance(error, dict):
-        return False
-    for field in (error.get("message"), error.get("codexErrorInfo")):
-        if isinstance(field, dict) and "activeTurnNotSteerable" in field:
-            return True
-        if isinstance(field, str) and STEER_REFUSED_RE.search(field):
-            return True
-    data = error.get("data")
-    if isinstance(data, dict):
-        if "activeTurnNotSteerable" in data or STEER_REFUSED_RE.search(str(data.get("message") or "")):
-            return True
-        info = data.get("codexErrorInfo")
-        if isinstance(info, dict):
-            return "activeTurnNotSteerable" in info
-        return isinstance(info, str) and bool(STEER_REFUSED_RE.search(info))
-    return isinstance(data, str) and bool(STEER_REFUSED_RE.search(data))
 
 
 def failed(code):
@@ -79,31 +36,33 @@ STDERR_TAIL = 20
 ERROR_CHARS = 400
 
 
-def error_line(line):
-    """What is kept of a line of the app server's stderr: an error line (ERROR_LINE), stripped and cut; None for any
-    other."""
-    return line.strip()[:ERROR_CHARS] if ERROR_LINE.search(line) else None
-
-
-class AppServer(JsonRpcProcess):
-    """The app server's process (core/stdio_process.py JsonRpcProcess, rows without the ``jsonrpc`` member): its
-    notifications and requests queued in ``events`` for the turn's reader, the answers to our requests handed to the
-    request waiting on each (``pending``); ``lock`` guards both and the writes."""
-    VERSION = None
-    STDERR_KEPT = STDERR_TAIL
+class AppServer:
+    device = False  # True for an app server on a device (ctx.device), see __init__.
 
     def __init__(self, argv, cwd, env, ctx=None):
         # On a device the process is a DeviceProcess (core/device_link.py): no pid, no group of ours.
-        self.open(argv, cwd=cwd, env=env, ctx=ctx)
+        self.device = bool(device_of(ctx))
+        self.process = spawn_process(
+            argv,
+            ctx=ctx,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            bufsize=1,
+        )
         self.error_lines = collections.deque(maxlen=ERROR_KEPT)
+        self.stderr_tail = collections.deque(maxlen=STDERR_TAIL)
         self.events = queue.Queue()
         self.pending = {}
+        self.lock = threading.RLock()
+        self.counter = 0
         self.input_lock = threading.RLock()
         self.accepting_input = True
         self.reply_state = None
         self.input_ids = []
-        self.steers_pending = []
-        self.steers_seen = []
         self.control_error = False
         self.cleanup_confirmed = False
         self.thread_id = ""
@@ -116,76 +75,79 @@ class AppServer(JsonRpcProcess):
         self._paused_question = None
         if self.device:  # While the link is down, the longer patience counts if a question waits for the user.
             self.process.set_hold(lambda: bool(self.user_requests) or bool(self.pause_for_question))
-        self.start()
+        self.readers = [threading.Thread(target=self._read, daemon=True),
+                        threading.Thread(target=self._stderr, daemon=True)]
+        for reader in self.readers:
+            reader.start()
 
     def _stderr(self):
         # Human stderr may contain prompts, tool output or reasoning: only its error lines are kept (ERROR_LINE) for
         # card details (T872), while a redacted tail is retained for failure diagnostics in runner.log.
-        tail = getattr(self, "stderr_tail", None)
         for line in self.process.stderr:
             text = line.strip()
             if not text:
                 continue
-            if tail is not None:
-                tail.append(redact(text)[:ERROR_CHARS])
+            self.stderr_tail.append(redact(text)[:ERROR_CHARS])
             if ERROR_LINE.search(line):
                 self.error_lines.append(text[:ERROR_CHARS])
 
-    def received(self, row):
-        if "method" in row:
-            row = codex_marker(row) or row
-            method = row["method"]
-            if (method.endswith(("Delta", "/delta")) and method != "item/agentMessage/delta") or "reasoning" in method.lower():
-                return
-            row["_received_at"] = time.time()
-            self.events.put(row)
-        elif "id" in row:
+    def _read(self):
+        try:
+            for line in self.process.stdout:
+                try:
+                    row = json.loads(line)
+                except ValueError:
+                    continue
+                if "method" in row:
+                    row = codex_marker(row) or row
+                    method = row["method"]
+                    if (method.endswith(("Delta", "/delta")) and method != "item/agentMessage/delta") or "reasoning" in method.lower():
+                        continue
+                    row["_received_at"] = time.time()
+                    self.events.put(row)
+                elif "id" in row:
+                    with self.lock:
+                        waiter = self.pending.get(row["id"])
+                    if waiter:
+                        waiter.put(row)
+        finally:
+            self.closed = True
             with self.lock:
-                waiter = self.pending.get(row["id"])
-            if waiter:
-                waiter.put(row)
-
-    def ended(self):
-        self.closed = True
-        with self.lock:
-            for waiter in self.pending.values():
-                waiter.put({"error": {"message": "App Server connection closed"}})
-        self.events.put({"method": "bridge/closed"})
-
-    def write_failed(self):
-        return RpcError("App Server write failed")
+                for waiter in self.pending.values():
+                    waiter.put({"error": {"message": "App Server connection closed"}})
+            self.events.put({"method": "bridge/closed"})
 
     def send(self, row):
         with self.lock:
             if self.closed:
                 raise RpcError("App Server connection closed")
-            super().send(row)
+            try:
+                self.process.stdin.write(json.dumps(row, ensure_ascii=False) + "\n")
+                self.process.stdin.flush()
+            except (OSError, ValueError) as exc:
+                raise RpcError("App Server write failed") from exc
 
     def request(self, method, params, timeout=30):
         with self.lock:
-            rid = self.next_id()
+            self.counter += 1
+            rid = self.counter
             waiter = queue.Queue()
             self.pending[rid] = waiter
         try:
-            self.send(self.row(id=rid, method=method, params=params))
+            self.send({"id": rid, "method": method, "params": params})
             try:
                 row = waiter.get(timeout=timeout)
             except queue.Empty as exc:
                 raise RpcError(f"{method} response timed out; delivery is unknown") from exc
             if "error" in row:
-                raise RpcError("Codex RPC 请求失败", rpc_error=row.get("error"))
+                raise RpcError("Codex RPC 请求失败")
             return row.get("result", {})
         finally:
             with self.lock:
                 self.pending.pop(rid, None)
 
-    def post(self, method, params):
-        """A request whose answer nobody waits for (``_read`` drops an answer no one is pending on): for what the turn
-        goes on without, whatever the server says."""
-        self.send(self.row(id=self.next_id(), method=method, params=params))
-
     def reject_question(self, request_id, reason):
-        self.reply(request_id, error=(-32602, reason))
+        self.send({"id": request_id, "error": {"code": -32602, "message": reason}})
 
     def wait_for_answer(self, question):
         with self.input_lock:
@@ -213,7 +175,7 @@ class AppServer(JsonRpcProcess):
             if self.reply_state:
                 self.reply_state.invalidate()
             try:
-                self.reply(rid, {"answers": answers})
+                self.send({"id": rid, "result": {"answers": answers}})
                 self.input_ids.append("answer:" + str(rid))
             except Exception:
                 self.control_error = True
@@ -235,73 +197,24 @@ class AppServer(JsonRpcProcess):
                 if not isinstance(result, dict) or result.get("turnId") != self.turn_id:
                     raise RpcError("Codex 补充输入的归属未确认")
                 self.input_ids.append("steer:" + message_id)
-                if message_id not in self.steers_pending:
-                    self.steers_pending.append(message_id)
                 return result
-            except RpcError as exc:
-                if is_steer_refusal(exc.rpc_error):
-                    raise SteerRefused("当前轮次已结束或不可补充，补充没有发出") from exc
-                self.control_error = True
-                raise
             except Exception:
                 self.control_error = True
                 raise
 
-    def note_steer_item(self, client_id) -> None:
-        """Record that Codex emitted a ``userMessage`` item matching a steered ``clientUserMessageId``."""
-        if not isinstance(client_id, str) or not client_id:
-            return
-        with self.input_lock:
-            pending = getattr(self, "steers_pending", None)
-            seen = getattr(self, "steers_seen", None)
-            if pending and seen is not None and client_id in pending and client_id not in seen:
-                seen.append(client_id)
-
-    def take_read_steers(self) -> list[str]:
-        """Pop steered ids that appeared as ``userMessage`` before a newly started model step item."""
-        with self.input_lock:
-            seen = getattr(self, "steers_seen", None)
-            pending = getattr(self, "steers_pending", None)
-            if not seen or not pending:
-                return []
-            ready = [mid for mid in seen if mid in pending]
-            self.steers_pending = [mid for mid in pending if mid not in ready]
-            seen.clear()
-            return ready
-
-    def confirm_steers_from_items(self, items) -> list[str]:
-        """Confirm pending steers that precede a model step item in the authoritative completed turn items."""
-        with self.input_lock:
-            pending = getattr(self, "steers_pending", None)
-            if not pending or not isinstance(items, list):
-                return []
-            seen, confirmed = [], []
-            for item in items:
-                if not isinstance(item, dict):
-                    continue
-                kind = item.get("type")
-                if kind == "userMessage":
-                    cid = item.get("clientId")
-                    if isinstance(cid, str) and cid in pending and cid not in seen and cid not in confirmed:
-                        seen.append(cid)
-                elif kind in MODEL_STEP_ITEMS and seen:
-                    confirmed.extend(seen)
-                    seen.clear()
-            if confirmed:
-                done = set(confirmed)
-                self.steers_pending = [mid for mid in pending if mid not in done]
-                if getattr(self, "steers_seen", None):
-                    self.steers_seen = [mid for mid in self.steers_seen if mid not in done]
-            return confirmed
-
-    CLOSE_GRACE = GRACE
+    CLOSE_GRACE = 5
 
     def close(self):
         with self.input_lock:
             self.accepting_input = False
             self.turn_id = ""
-        # Commands and MCP servers the app server started share its process group: stopped with it if it does not leave.
-        self.end(self.CLOSE_GRACE, self.CLOSE_GRACE)
+        if self.process.poll() is None:
+            try:
+                self.process.stdin.close()
+                self.process.wait(timeout=self.CLOSE_GRACE)
+            except (OSError, subprocess.TimeoutExpired):
+                # Commands and MCP servers the app server started share its process group.
+                stop_group(self.process, self.CLOSE_GRACE)
         for reader in self.readers:
             reader.join(timeout=1)
         self.cleanup_confirmed = (type(self.process.poll()) is int

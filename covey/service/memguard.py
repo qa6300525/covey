@@ -9,16 +9,15 @@ they scale with the container's memory limit):
 
   search_rss   search tool (rg, grep, find, ...) above the kill threshold: capture evidence, then SIGKILL
   orphan       search tool adopted by PID 1 whose stdout pipe has no reader: capture, then SIGKILL
-  group_rss    process swarm (same comm or pgrp, >= group_min_procs) above group threshold: capture, protect whitelist, SIGKILL targets (or any non-protected swarm above 85% container anon)
   big_process  any other process crossing an alert level: capture and alert, never signalled
-  container    container anonymous memory above container_alert_ratio: alert with the top processes and groups
+  container    container anonymous memory above container_alert_ratio: alert with the top processes
   long_search  search tool running longer than search_long_run_seconds: alert, never signalled
 
-The rules that kill only capture and alert unless ``kill_enabled`` (off by default, ``enable --kill on``).
+The two rules that kill only capture and alert unless ``kill_enabled`` (off by default, ``enable --kill on``).
 With ``rg_guard`` on it keeps an address-space wrapper in front of Codex's vendored rg and puts it back after a
 Codex reinstall restores the plain binary. Alerts are files in <data_dir>/outbox/ that the Bridge sends: to the
 topic of the task whose marker (COVEY_TASK_DIR, core/task_processes.py) the process carries, otherwise to
-the owner's private chat (app/panels/memguard_alerts.py). Of a process's environment only that marker is read.
+the owner's private chat (app/memguard_alerts.py). Of a process's environment only that marker is read.
 
 Subcommands: status | enable | disable | uninstall | daemon | run | rg-guard {status,install,uninstall}
 """
@@ -29,7 +28,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import pwd
 import queue
 import re
 import resource
@@ -45,33 +43,7 @@ import threading
 import time
 
 OWNER = 'lark-bridge-memguard'
-
-try:
-    from covey.core.private_home import SANDBOX_HOME_PREFIXES, is_sandbox_home, real_home
-except ImportError:  # Installed standalone copy (INSTALLED) runs outside the package tree.
-    SANDBOX_HOME_PREFIXES = ('agy-home-', 'agy-scratch-', 'agy-account-')
-
-    def is_sandbox_home(home):
-        """Whether ``home`` is empty or points inside an isolated agy sandbox HOME."""
-        if not home or not str(home).strip():
-            return True
-        return any(part.startswith(SANDBOX_HOME_PREFIXES) for part in Path(str(home)).parts)
-
-    def real_home(home=None):
-        """Return the user's real home, falling back to passwd when ``home`` (or $HOME) is a sandbox dir."""
-        candidate = os.environ.get('HOME') if home is None else str(home)
-        if not is_sandbox_home(candidate):
-            return Path(candidate)
-        try:
-            pw_dir = pwd.getpwuid(os.getuid()).pw_dir
-            if pw_dir:
-                return Path(pw_dir)
-        except (KeyError, OSError):
-            pass
-        return Path.home()
-
-
-HOME = real_home()
+HOME = Path.home()
 INSTALLED = HOME / '.local/libexec/lark-bridge/memguard.py'
 CONFIG = HOME / '.config/lark-bridge-service/memguard.json'
 GUIDE = 'harness-bridge docs/operations.md 内存看门狗'
@@ -86,11 +58,6 @@ HZ = os.sysconf('SC_CLK_TCK')
 
 SEARCH_NAMES = ['rg', 'grep', 'egrep', 'fgrep', 'zgrep', 'find', 'fd', 'fdfind', 'ag', 'ack',
                 'ugrep', 'tree', 'du', 'locate']
-GROUP_TARGET_COMMS = ['git', 'git-upload-pack', 'git-pack-objects', 'git-receive-pack', 'pytest',
-                      'rg', 'grep', 'egrep', 'fgrep', 'find', 'fd', 'du', 'tree']
-GROUP_PROTECTED_COMMS = ['init', 'systemd', 'sshd', 'tmux', 'tmux: server', 'dockerd', 'containerd',
-                         'bash', 'zsh', 'fish', 'login']
-GROUP_PROTECTED_CMD_PATTERNS = ['covey_bridge.py', 'covey_service.py', 'memguard.py']
 FIND_ACTIONS = {'-exec', '-execdir', '-ok', '-okdir', '-delete', '-fprint', '-fprint0', '-fprintf', '-fls'}
 STATUS_KEYS = {'State', 'PPid', 'Threads', 'VmPeak', 'VmSize', 'VmHWM', 'VmRSS', 'RssAnon', 'RssFile',
                'RssShmem', 'VmSwap', 'voluntary_ctxt_switches', 'nonvoluntary_ctxt_switches'}
@@ -109,14 +76,6 @@ DEFAULTS = {
     # Thresholds in MiB; None: these shares of the container's memory limit, or the fixed values without a limit.
     'search_kill_mib': None,
     'search_kill_ratio': 0.035,
-    'group_kill_mib': None,
-    'group_kill_ratio': 0.28,
-    'group_min_procs': 8,
-    'group_target_comms': GROUP_TARGET_COMMS,
-    'group_emergency_container_ratio': 0.85,
-    'group_protected_comms': GROUP_PROTECTED_COMMS,
-    'group_protected_cmd_patterns': GROUP_PROTECTED_CMD_PATTERNS,
-    'group_cooldown_seconds': 60,
     'alert_levels_mib': None,
     'alert_ratios': [0.14, 0.28, 0.56],
     'orphan_min_age_seconds': 120,
@@ -131,7 +90,7 @@ DEFAULTS = {
     'rg_guard': {'enabled': False, 'target': None, 'as_mib': 4096, 'check_seconds': 60,
                  'settle_seconds': 120, 'max_reinstalls_per_hour': 3},
 }
-FIXED_KILL_MIB, FIXED_LEVELS_MIB, FIXED_GROUP_KILL_MIB = 8192, [32768, 65536, 131072], 65536
+FIXED_KILL_MIB, FIXED_LEVELS_MIB = 8192, [32768, 65536, 131072]
 
 
 def thresholds(cfg, limit):
@@ -142,13 +101,6 @@ def thresholds(cfg, limit):
     levels = cfg['alert_levels_mib'] or ([int(limit * r) // MIB for r in cfg['alert_ratios']] if known
                                          else FIXED_LEVELS_MIB)
     return kill, sorted(levels)
-
-
-def group_threshold_mib(cfg, limit):
-    """Aggregated group RSS threshold in MiB: the config's, else ``group_kill_ratio`` of ``limit``, else 64 GiB."""
-    known = bool(limit) and limit < 1 << 60
-    return cfg['group_kill_mib'] or (max(4096, int(limit * cfg['group_kill_ratio']) // MIB) if known
-                                     else FIXED_GROUP_KILL_MIB)
 
 
 # ---------- /proc and cgroup helpers ----------
@@ -391,7 +343,7 @@ class Writer(threading.Thread):
             with os.fdopen(fd, 'a') as f:
                 f.write(json.dumps(payload, ensure_ascii=False) + '\n')
         elif kind == 'alert':
-            # One file each, for the Bridge to send and delete (app/panels/memguard_alerts.py); written whole, then renamed.
+            # One file each, for the Bridge to send and delete (app/memguard_alerts.py); written whole, then renamed.
             d = self.dir / 'outbox'
             d.mkdir(parents=True, exist_ok=True)
             if len([e for e in os.scandir(d) if e.name.endswith('.json')]) >= self.outbox_max:
@@ -545,25 +497,16 @@ class Guard:
         self.find_names = set(cfg['find_names'])
         # Tests restrict the per-process rules to their own throwaway command names.
         self.only = set(cfg['only_comms']) if cfg.get('only_comms') is not None else None
-        limit = read_cgroup().get('limit')
-        self.kill_mib, levels = thresholds(cfg, limit)
+        self.kill_mib, levels = thresholds(cfg, read_cgroup().get('limit'))
         self.kill_bytes = self.kill_mib * MIB
-        self.group_kill_mib = group_threshold_mib(cfg, limit)
-        self.group_kill_bytes = self.group_kill_mib * MIB
-        self.group_min_procs = max(2, int(cfg.get('group_min_procs') or 8))
-        self.group_targets = set(cfg.get('group_target_comms') or ())
-        self.group_protected_comms = set(cfg.get('group_protected_comms') or ())
-        self.group_protected_patterns = [p for p in (cfg.get('group_protected_cmd_patterns') or ()) if p]
         self.levels = [level * MIB for level in levels]
         self.protected = {1, os.getpid(), os.getppid()}
-        self.own_pgrp = os.getpgrp()
         self.reapers = set(cfg['orphan_reaper_pids'])
         self.reader = Reader()
         self.writer = Writer(cfg['data_dir'], cfg['capture_max_files'], cfg['capture_max_mib'], cfg.get('data_mount'),
                              cfg['outbox_max_files'])
         self.writer.start()
         self.seen = {}
-        self.group_cooldown = {}
         self.seq = 0
         self.container_armed = True
         self.events = collections.deque(maxlen=20)
@@ -739,7 +682,6 @@ class Guard:
                 self.check_big(st, memo)
         if orphans:
             self.reap_orphans(orphans, procs, cg)
-        self.check_groups(procs, cg)
         for key in [k for k in self.seen if k not in live]:
             del self.seen[key]
         self.check_container(cg, procs)
@@ -836,147 +778,6 @@ class Guard:
                    + self.describe(st, cap, path) + (f'\n超过 {nxt[0]} GiB 时再次提醒。' if nxt else ''), st,
                    cap['task_dir'])
 
-    def is_group_protected(self, st, memo):
-        """Whether ``st`` must never be touched by ``group_rss`` (built-in comms or configured command-line whitelist)."""
-        if st['pid'] in self.protected or st['comm'] in self.group_protected_comms:
-            return True
-        if not self.group_protected_patterns:
-            return False
-        if 'group_protected' not in memo:
-            argv = self.cmdline(st['pid'])
-            cmd = ' '.join(argv) if argv else ''
-            memo['group_protected'] = any(pat in cmd for pat in self.group_protected_patterns)
-        return memo['group_protected']
-
-    def check_groups(self, procs, cg):
-        """Aggregate RSS by process name (``comm``) and process group (``pgrp``) so thousands of small processes
-        (such as runaway ``git``/test swarms) are stopped before container OOM while whitelisted daemons stay untouched."""
-        by_comm, by_pgrp = {}, {}
-        for st in procs:
-            if st['pid'] in self.protected or (self.only is not None and st['comm'] not in self.only):
-                continue
-            if st['comm'] in self.group_protected_comms:
-                continue
-            memo = self.seen.setdefault((st['pid'], st['starttime']), {})
-            if memo.get('killed'):
-                continue
-            by_comm.setdefault(st['comm'], []).append(st)
-            if st['pgrp'] > 1 and st['pgrp'] != self.own_pgrp:
-                by_pgrp.setdefault(st['pgrp'], []).append(st)
-
-        candidates = []
-        for group_by, buckets in (('comm', by_comm), ('pgrp', by_pgrp)):
-            for key, members in buckets.items():
-                if len(members) < self.group_min_procs:
-                    continue
-                total = sum(m['rss'] for m in members)
-                if total >= self.group_kill_bytes:
-                    candidates.append((total, group_by, key, members))
-        if not candidates:
-            return
-        candidates.sort(key=lambda item: -item[0])
-
-        now = time.monotonic()
-        cooldown = float(self.cfg.get('group_cooldown_seconds') or 60)
-        ratio = cg_ratio(cg)
-        emergency = ratio is not None and ratio >= float(self.cfg.get('group_emergency_container_ratio') or 0.85)
-
-        for _, group_by, key, members in candidates:
-            ckey = (group_by, key)
-            if now - self.group_cooldown.get(ckey, -1e9) < cooldown:
-                continue
-            eligible, skipped_protected = [], 0
-            for st in members:
-                memo = self.seen.setdefault((st['pid'], st['starttime']), {})
-                if memo.get('killed'):
-                    continue
-                if self.is_group_protected(st, memo):
-                    skipped_protected += 1
-                    continue
-                eligible.append((st, memo))
-            if len(eligible) < self.group_min_procs:
-                continue
-            total_rss = sum(st['rss'] for st, _ in eligible)
-            if total_rss < self.group_kill_bytes:
-                continue
-
-            is_target = ((group_by == 'comm' and key in self.group_targets)
-                         or (group_by == 'pgrp' and any(st['comm'] in self.group_targets for st, _ in eligible)))
-            actionable = is_target or emergency
-            should_kill = bool(self.cfg['kill_enabled']) and actionable
-
-            top_members = sorted(eligible, key=lambda pair: -pair[0]['rss'])[:20]
-            sample = []
-            task_dir = None
-            for st, _ in top_members:
-                argv = self.cmdline(st['pid'])
-                if task_dir is None:
-                    task_dir = self.task_dir(st['pid'])
-                sample.append({'pid': st['pid'], 'comm': st['comm'], 'ppid': st['ppid'], 'pgrp': st['pgrp'],
-                               'rss': st['rss'], 'age': st.get('age'),
-                               'cmd': short_cmd(argv, 300) if argv is not None else None})
-
-            killed_n = exited_n = denied_n = 0
-            if should_kill:
-                for st, memo in eligible:
-                    cur = proc_stat(st['pid'])
-                    if not cur or cur['starttime'] != st['starttime'] or cur['state'] == 'Z':
-                        exited_n += 1
-                        memo['killed'] = True
-                        continue
-                    try:
-                        os.kill(st['pid'], signal.SIGKILL)
-                        killed_n += 1
-                    except ProcessLookupError:
-                        exited_n += 1
-                    except PermissionError:
-                        denied_n += 1
-                    memo['killed'] = True
-                result = 'killed' if killed_n else ('exited_before_kill' if exited_n else 'permission_denied')
-            elif actionable:
-                result = 'not_enabled'
-            else:
-                result = 'alert_only'
-
-            self.group_cooldown[ckey] = now
-            label = f'{group_by}-{key}'
-            comm_counts = collections.Counter(st['comm'] for st, _ in eligible).most_common(5)
-            cap = {
-                'schema': 1, 'time': now_iso(), 'host': socket.gethostname(), 'rule': 'group_rss',
-                'group': {'by': group_by, 'key': key, 'count': len(eligible), 'total_rss': total_rss,
-                          'threshold_mib': self.group_kill_mib, 'is_target': is_target, 'emergency': emergency,
-                          'skipped_protected': skipped_protected, 'top_comms': comm_counts},
-                'kill': {'result': result, 'killed': killed_n, 'exited_before_kill': exited_n,
-                         'permission_denied': denied_n},
-                'sample': sample, 'task_dir': task_dir, 'container': cg,
-                'pressure': {k: (read_text(f'/proc/pressure/{k}', 512) or '').strip() for k in ('memory', 'io', 'cpu')},
-            }
-            path = self.save_capture(cap, label)
-            rec_kind = 'kill' if actionable else 'alert'
-            self.record(rec_kind, 'group_rss', None, {
-                'group_by': group_by, 'group_key': str(key), 'count': len(eligible),
-                'rss_mib': total_rss // MIB, 'killed': killed_n, 'skipped_protected': skipped_protected,
-                'result': result, 'capture': path,
-            })
-            if result == 'killed':
-                title = f'【内存看门狗】已按进程群终止失控小进程群（{result}，终止 {killed_n}/{len(eligible)} 个）'
-            elif result == 'not_enabled':
-                title = '【内存看门狗】发现失控进程群，没有终止（本机没有开启终止）'
-            elif result == 'alert_only':
-                title = '【内存看门狗】进程群内存超过聚合告警线（非目标群且容器未达紧急线，未终止）'
-            else:
-                title = f'【内存看门狗】尝试按进程群终止失控进程群（{result}）'
-            group_desc = f'{group_by}={key}，共 {len(eligible)} 个进程，合计 RSS {gib(total_rss)}（阈值 {self.group_kill_mib / 1024:.1f} GiB）'
-            if skipped_protected:
-                group_desc += f'，已保护跳过 {skipped_protected} 个白名单进程'
-            lines = [title, f'进程群：{group_desc}']
-            if sample and sample[0].get('cmd'):
-                lines.append(f'样例命令：{sample[0]["cmd"]}')
-            if ratio is not None:
-                lines.append(f'容器匿名内存：{gib(cg["anon"])} / {gib(cg["limit"])}（{ratio:.0%}）')
-            lines.append(f'现场：{path}')
-            self.alert('group_rss', '\n'.join(lines), None, task_dir)
-
     def check_container(self, cg, procs):
         ratio = cg_ratio(cg)
         if ratio is None:
@@ -987,27 +788,14 @@ class Guard:
             return
         self.container_armed = False
         top = sorted(procs, key=lambda p: -p['rss'])[:10]
-        by_comm = {}
-        for p in procs:
-            by_comm.setdefault(p['comm'], []).append(p['rss'])
-        top_groups = sorted(
-            [{'comm': c, 'count': len(vs), 'rss': sum(vs)} for c, vs in by_comm.items() if len(vs) >= 2],
-            key=lambda g: -g['rss'],
-        )[:5]
         cap = {'schema': 1, 'time': now_iso(), 'rule': 'container', 'container': cg,
                'pressure': {k: (read_text(f'/proc/pressure/{k}', 512) or '').strip() for k in ('memory', 'io', 'cpu')},
-               'top': [{k: p.get(k) for k in ('pid', 'comm', 'ppid', 'state', 'rss', 'threads', 'age')} for p in top],
-               'top_groups': top_groups}
+               'top': [{k: p.get(k) for k in ('pid', 'comm', 'ppid', 'state', 'rss', 'threads', 'age')} for p in top]}
         path = self.save_capture(cap, 'all')
         self.record('alert', 'container', None, {'ratio': round(ratio, 4), 'capture': path})
         lines = [f'{p["comm"]} PID {p["pid"]} {gib(p["rss"])}' for p in top[:5]]
-        msg = (f'【内存看门狗】容器匿名内存已达 {ratio:.0%}（{gib(cg["anon"])} / {gib(cg["limit"])}）\n'
-               f'占用最多：' + '；'.join(lines))
-        if top_groups:
-            gline = '；'.join(f'{g["comm"]}×{g["count"]} {gib(g["rss"])}' for g in top_groups[:3])
-            msg += f'\n进程群汇总：{gline}'
-        msg += f'\n现场：{path}'
-        self.alert('container', msg)
+        self.alert('container', f'【内存看门狗】容器匿名内存已达 {ratio:.0%}（{gib(cg["anon"])} / {gib(cg["limit"])}）\n'
+                   f'占用最多：' + '；'.join(lines) + f'\n现场：{path}')
 
     def maintain_rg(self):
         rc = self.cfg['rg_guard']
@@ -1048,8 +836,7 @@ class Guard:
         hb = {'time': now_iso(), 'pid': os.getpid(), 'scans': self.scans, 'last_scan': self.last_scan,
               'counters': dict(self.counters), 'recent': list(self.events)[-8:], 'rg_guard': self.rg['state'],
               'writer': dict(self.writer.stats), 'kill_enabled': self.cfg['kill_enabled'],
-              'thresholds_mib': {'search_kill': self.kill_mib, 'group_kill': self.group_kill_mib,
-                                 'alert_levels': [lv // MIB for lv in self.levels]},
+              'thresholds_mib': {'search_kill': self.kill_mib, 'alert_levels': [lv // MIB for lv in self.levels]},
               'errors': self.errors, 'last_error': self.last_error}
         if fd is not None:
             try:
@@ -1117,61 +904,8 @@ def load_config(path):
 
 
 def socket_name(config_path):
-    digest = hashlib.sha1(str(Path(config_path).resolve()).encode()).hexdigest()[:12]
+    digest = hashlib.sha1(str(Path(config_path).absolute()).encode()).hexdigest()[:12]
     return f'\0memory-guard-{os.getuid()}-{digest}'
-
-
-def daemon_entry(argv):
-    """If ``argv`` is a ``memguard.py daemon`` supervisor command, return its ``--config`` path (or ''); else None."""
-    cmd_idx = None
-    for i, arg in enumerate(argv):
-        if Path(arg).name in ('memguard.py', 'covey_memguard.py'):
-            cmd_idx = i + 1
-            break
-        if arg == '-m' and i + 1 < len(argv) and argv[i + 1] == 'covey.service.memguard':
-            cmd_idx = i + 2
-            break
-    if cmd_idx is None or cmd_idx >= len(argv) or argv[cmd_idx] != 'daemon':
-        return None
-    rest = argv[cmd_idx + 1:]
-    for i, arg in enumerate(rest):
-        if arg == '--config' and i + 1 < len(rest):
-            return rest[i + 1]
-        if arg.startswith('--config='):
-            return arg.split('=', 1)[1]
-    return ''
-
-
-def list_daemons(proc_root='/proc'):
-    """Live ``memguard.py daemon`` processes of the current user, read from ``proc_root``."""
-    uid = os.getuid()
-    found = []
-    try:
-        names = os.listdir(proc_root)
-    except OSError:
-        return found
-    for name in names:
-        if not name.isdigit():
-            continue
-        pid = int(name)
-        pdir = f'{proc_root}/{pid}'
-        try:
-            if os.stat(pdir).st_uid != uid:
-                continue
-        except OSError:
-            continue
-        st = parse_stat(f'{pdir}/stat', pid)
-        if not st or st['state'] == 'Z':
-            continue
-        raw = read_bytes(f'{pdir}/cmdline', 8192)
-        if not raw:
-            continue
-        argv = [part.decode('utf-8', 'replace') for part in raw.split(b'\0') if part]
-        config = daemon_entry(argv)
-        if config is not None:
-            found.append({'pid': pid, 'config': config})
-    found.sort(key=lambda item: item['pid'])
-    return found
 
 
 def query(config_path, request=b'status', timeout=5):
@@ -1234,30 +968,27 @@ def serve(sock, state):
 
 
 def cmd_daemon(args):
-    config_path = Path(args.config).resolve()
-    cfg = load_config(config_path)
+    cfg = load_config(args.config)
     if not cfg.get('enabled'):
         return 0
     sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        sock.bind(socket_name(config_path))
+        sock.bind(socket_name(args.config))
     except OSError:
         return 0  # another supervisor for this config already runs in this container
     sock.listen(4)
     limit_self(256)
     me = Path(__file__).resolve()
-    state = {'owner': OWNER, 'pid': os.getpid(), 'started_at': now_iso(), 'config': str(config_path),
+    state = {'owner': OWNER, 'pid': os.getpid(), 'started_at': now_iso(), 'config': str(args.config),
              'version': hashlib.sha256(me.read_bytes()).hexdigest()[:16], 'worker': None, 'restarts': 0,
              'stalls': 0, 'stopping': False, 'heartbeat': None, 'beat_mono': time.monotonic()}
     threading.Thread(target=serve, args=(sock, state), name='control', daemon=True).start()
     signal.signal(signal.SIGTERM, lambda *_: state.update(stopping=True))
     env = dict(os.environ, MALLOC_ARENA_MAX='2')
-    if is_sandbox_home(env.get('HOME')):
-        env['HOME'] = str(real_home(env.get('HOME')))
     backoff = 5
     while not state['stopping']:
         started = time.monotonic()
-        p = subprocess.Popen([sys.executable, '-B', str(me), 'run', '--config', str(config_path),
+        p = subprocess.Popen([sys.executable, '-B', str(me), 'run', '--config', str(args.config),
                               '--parent-pid', str(os.getpid())],
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              close_fds=True, env=env)
@@ -1305,7 +1036,7 @@ def cmd_daemon(args):
 
 
 def cmd_run(args):
-    cfg = load_config(Path(args.config).resolve())
+    cfg = load_config(args.config)
     if args.parent_pid:
         set_pdeathsig()
         if os.getppid() != args.parent_pid:
@@ -1383,11 +1114,7 @@ def spawn_daemon(python=None):
     """Start the installed copy's supervisor in a session of its own: it outlives whoever started it. Without a
     task's marker: started from a task's shell, it would be counted among what that task left running."""
     env = {k: v for k, v in os.environ.items() if k not in TASK_DIR_ENVS}
-    if is_sandbox_home(env.get('HOME')):
-        env['HOME'] = str(real_home(env.get('HOME')))
-    installed = Path(INSTALLED).resolve()
-    config = Path(CONFIG).resolve()
-    return subprocess.Popen([python or sys.executable, '-B', str(installed), 'daemon', '--config', str(config)],
+    return subprocess.Popen([python or sys.executable, '-B', str(INSTALLED), 'daemon', '--config', str(CONFIG)],
                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             start_new_session=True, close_fds=True, env=env)
 
@@ -1448,11 +1175,6 @@ def cmd_enable(args):
         cfg['kill_enabled'] = args.kill == 'on'
     if args.search_kill_mib is not None:
         cfg['search_kill_mib'] = args.search_kill_mib or None
-    if args.group_kill_mib is not None:
-        cfg['group_kill_mib'] = args.group_kill_mib or None
-    if args.group_protect is not None:
-        extra = [v.strip() for v in args.group_protect.split(',') if v.strip()]
-        cfg['group_protected_cmd_patterns'] = list(dict.fromkeys([*GROUP_PROTECTED_CMD_PATTERNS, *extra]))
     if args.alert_levels_mib is not None:
         cfg['alert_levels_mib'] = [int(v) for v in args.alert_levels_mib.split(',') if v.strip()] or None
     if args.rg_guard is not None:
@@ -1514,20 +1236,13 @@ def rg_target(config_path=CONFIG):
 
 
 def cmd_status(args):
-    target = Path(args.config).resolve() if args.config else CONFIG.resolve()
+    target = args.config or CONFIG
     live = query(target)
-    daemons = list_daemons()
-    primary_pid = live.get('pid') if isinstance(live, dict) else None
-    extra_pids = [item['pid'] for item in daemons if item['pid'] != primary_pid]
     files = {str(p): p.exists() for p in (INSTALLED, CONFIG)}
     rg = rg_target(target)
-    out = {'running': live is not None, 'daemon': live, 'daemons': daemons,
-           'extra_daemon_pids': extra_pids, 'files': files,
-           'rg_guard': {'target': str(rg) if rg else None, 'state': rg_state(rg) if rg else 'missing'}}
-    if extra_pids:
-        kind = 'multiple memguard daemons detected' if len(daemons) > 1 else 'unexpected memguard daemon detected'
-        out['warning'] = f"{kind}; extra pids: {', '.join(str(pid) for pid in extra_pids)}"
-    print(json.dumps(out, ensure_ascii=False, indent=1, default=str))
+    print(json.dumps({'running': live is not None, 'daemon': live, 'files': files,
+                      'rg_guard': {'target': str(rg) if rg else None, 'state': rg_state(rg) if rg else 'missing'}},
+                     ensure_ascii=False, indent=1, default=str))
     return 0
 
 
@@ -1558,8 +1273,6 @@ def main(argv=None, default_data_dir=None):
     p.add_argument('--kill', choices=['on', 'off'], help='end runaway search tools (off: capture and alert only)')
     p.add_argument('--rg-guard', choices=['on', 'off'], help="wrap Codex's vendored rg with an address-space cap")
     p.add_argument('--search-kill-mib', type=int, help='0: a share of the container limit (the default)')
-    p.add_argument('--group-kill-mib', type=int, help='0: a share of the container limit (default 28%% / 64 GiB)')
-    p.add_argument('--group-protect', help='comma-separated cmdline substrings whitelisted from group_rss kills')
     p.add_argument('--alert-levels-mib', help='comma-separated; empty: shares of the container limit')
     p.add_argument('--dry-run', action='store_true')
     sub.add_parser('disable')

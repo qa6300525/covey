@@ -1,62 +1,36 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
-import { Check, ChevronDown, ChevronRight, ChevronUp } from 'lucide-react';
+import React, { useMemo, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { ChevronDown, ChevronRight, Clock3, Database, Diamond, HelpCircle, Undo2, Zap } from 'lucide-react';
 import type { ReportResponse, SnapshotProject, SnapshotTopic } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { usePaneNavigate } from './PaneContext';
-import { metrics, type ProjectMetrics } from './projectData';
-import { buildReport, ticks, type Lane, type ReportModel, type Round } from './reportData';
-import { DONE_SHOWN, PLAN_EXPLAIN, PLAN_PREVIEW, TIMELINE_ID, WAIT_LABEL, defaultWindow, doneMarks, groupLanes, lastAt, laneTip, phoneDefault, phoneWindows, planDeltaText, planMins, planSummary, segments, selectPlanList, tickLabels, timelineFoldLabel, windows, type DoneMark, type Overrun, type PhoneWindows, type PlanFilter, type PlanSummary, type Seg, type Window } from './reportView';
-import { dayKey, fmtDur, fmtTok, hhmm, shortWhen } from './format';
-import { retroOf, waited, type Retro } from './briefOne';
-import { selectTopicView } from './topicSelectors';
-import { Sheet } from './m/Sheet';
+import { DurValue, Tile, useTick } from './ui';
+import type { ProjectMetrics } from './projectData';
+import { buildReport, ticks, type Lane, type Plan, type ReportModel, type Round } from './reportData';
+import { DONE_SHOWN, WAIT_LABEL, groupLanes, lastAt, planSummary, segments, windows, type Overrun, type PlanSummary, type Seg, type Window } from './reportView';
+import { fmtDur, fmtTok, hhmm, isWaiting as topicWaits } from './lib';
 
-const GREY = 'var(--bar-actual)';
+const GREY = '#6f7a99';
 const mins = (sec: number): string => `${Math.max(0, Math.round(sec / 60))} 分`;
 /** 短时长：“47分”“4时06分”，放在时间轴右边一列 */
 const short = (sec: number): string => {
   const m: number = Math.max(0, Math.round(sec / 60));
   return m < 60 ? `${m}分` : `${Math.floor(m / 60)}时${String(m % 60).padStart(2, '0')}分`;
 };
-/** 时间轴上的时刻：今天只写钟点，别的日子带日期（按上海算，和别处同一个写法） */
-const when = (v: number, now: number): string => shortWhen(v, now);
-/** 一段的结束：和开始同一天只写钟点，跨了天照 when 写 */
-const until = (s: number, e: number, now: number): string => (dayKey(s) === dayKey(e) ? hhmm(e) : when(e, now));
-
-/** 等你那段上面的“等你 N 小时”：一律收在这一行的轨道里，放不下的截成省略号。从左半边开始的贴着起点往右写，
- *  从右半边开始的（“还在等”的那段终点就是现在，总在最右）贴着终点往左写；以前一律从起点往右写、不换行，
- *  手机上轨道只有两三百像素，字画出卡片，把简报整页撑得能左右拖 */
-const waitLabelBox = (a: number, b: number): React.CSSProperties =>
-  a > 50 ? { right: `calc(${100 - b}% + 2px)`, maxWidth: `calc(${b}% - 2px)` } : { left: `calc(${a}% + 2px)`, maxWidth: `calc(${100 - a}% - 2px)` };
+/** 时间轴上的时刻：今天只写钟点，别的日子带日期 */
+const when = (v: number, now: number): string => {
+  const a = new Date(v * 1000);
+  const b = new Date(now * 1000);
+  return a.toDateString() === b.toDateString() ? hhmm(v) : `${a.getMonth() + 1}/${a.getDate()} ${hhmm(v)}`;
+};
 
 /** 一行：话题名 | 段、等你的细线、做完的勾 | 几轮 · 用时 · 等你 */
-/** 手机上点了一行（轨道）弹出的小卡：写什么、贴在哪一行下面 */
-type OnTip = (text: string, row: HTMLElement) => void;
-/** 手机的轨道整条是一个按钮（一行 44px 高）：点哪里就看离那里最近的一处（一段轮次、等你的一段、做完、预计做完）的起止时刻，
- *  不靠悬停才出来的 title，也不用去点几像素宽的细条 */
-const trackProps = (l: Lane, w: Window, now: number, onTip: OnTip | undefined, label: string) => (onTip ? {
-  role: 'button' as const,
-  tabIndex: 0,
-  'aria-label': label,
-  onClick: (e: React.MouseEvent<HTMLDivElement>) => {
-    const r: DOMRect = e.currentTarget.getBoundingClientRect();
-    onTip(laneTip(l, w, ((e.clientX - r.left) / Math.max(1, r.width)) * 100, now), e.currentTarget);
-  },
-  onKeyDown: (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (e.key !== 'Enter' && e.key !== ' ') return;
-    e.preventDefault();
-    onTip(laneTip(l, w, 100, now), e.currentTarget);
-  },
-} : {});
-
-const LaneRow: React.FC<{ l: Lane; w: Window; now: number; desktop: boolean; onOpen: (key: string) => void; onTip?: OnTip }> = ({ l, w, now, desktop, onOpen, onTip }) => {
+const LaneRow: React.FC<{ l: Lane; w: Window; now: number; desktop: boolean; onOpen: (key: string) => void }> = ({ l, w, now, desktop, onOpen }) => {
   const span: number = Math.max(w.w1 - w.w0, 60);
   const pct = (v: number): number => Math.min(100, Math.max(0, ((v - w.w0) / span) * 100));
   const segs: Seg[] = segments(l.rounds).filter((g: Seg) => g.e >= w.w0 && g.s <= w.w1);
   const waits = l.waits.filter((x) => x.e >= w.w0 && x.s <= w.w1);
   const longest = waits.reduce<(typeof waits)[number] | undefined>((a, x) => (!a || x.e - x.s > a.e - a.s ? x : a), undefined);
-  const doneAt: number | null = selectTopicView({ tone: l.tone, state: l.state }).finished && l.rounds.length ? lastAt(l) : null;
+  const doneAt: number | null = l.state === '做完' && l.rounds.length ? lastAt(l) : null;
   const wait: number = l.waits.reduce((s: number, x) => s + (x.e - x.s), 0);
   const work: number = l.rounds.reduce((s: number, r: Round) => s + r.seconds, 0);
   const name: string = l.title ? `${l.label} ${l.title}` : l.label;
@@ -66,12 +40,12 @@ const LaneRow: React.FC<{ l: Lane; w: Window; now: number; desktop: boolean; onO
         <span className="n">{l.label}</span>
         {desktop ? <span>{l.title}</span> : null}
       </a>
-      <div className="rtl-tr" {...trackProps(l, w, now, desktop ? undefined : onTip, `${name}：${l.rounds.length} 轮，点一下看这一处的时间`)}>
+      <div className="rtl-tr">
         {segs.map((g: Seg, i: number) => {
           const a: number = pct(g.s);
           const b: number = pct(g.e);
           return (
-            <i key={i} className={`rtl-bar${g.live ? ' live' : g.failed ? ' fail' : ''}`} style={{ left: `${a}%`, width: `${Math.max(b - a, 0.5)}%` }} title={desktop ? `${g.k} 轮 · ${when(g.s, now)}–${g.live ? '现在' : until(g.s, g.e, now)}${g.failed ? ' · 停住了' : ''}` : undefined}>
+            <i key={i} className={`rtl-bar${g.live ? ' live' : g.failed ? ' fail' : ''}`} style={{ left: `${a}%`, width: `${Math.max(b - a, 0.5)}%` }} title={`${g.k} 轮 · ${when(g.s, now)}–${g.live ? '现在' : hhmm(g.e)}${g.failed ? ' · 没做成' : ''}`}>
               {desktop && g.k >= 3 && b - a > 2.5 ? <span className="k">{g.k} 轮</span> : null}
             </i>
           );
@@ -82,14 +56,13 @@ const LaneRow: React.FC<{ l: Lane; w: Window; now: number; desktop: boolean; onO
           if (b - a < 0.3) return null;
           return (
             <React.Fragment key={`w${i}`}>
-              <i className="rtl-wait" style={{ left: `${a}%`, width: `${b - a}%` }} title={desktop ? `${x.open ? '还在等你' : '等过你'} ${fmtDur(x.e - x.s, false)}（${when(x.s, now)} 起）` : undefined} />
-              {x === longest && x.e - x.s >= WAIT_LABEL ? <span className="rtl-wt" style={waitLabelBox(a, b)}>等你 {fmtDur(x.e - x.s, false)}{x.open ? '（还在等）' : ''}</span> : null}
+              <i className="rtl-wait" style={{ left: `${a}%`, width: `${b - a}%` }} title={`${x.open ? '还在等你' : '等过你'} ${fmtDur(x.e - x.s, false)}（${when(x.s, now)} 起）`} />
+              {x === longest && x.e - x.s >= WAIT_LABEL ? <span className="rtl-wt" style={{ left: `calc(${a}% + 2px)` }}>等你 {fmtDur(x.e - x.s, false)}{x.open ? '（还在等）' : ''}</span> : null}
             </React.Fragment>
           );
         })}
-        {/* 手机上做完的勾不画在每一行里：按时刻聚在「做完」那一行（DoneRow），同一刻做完的几个合成一个 ✓×N */}
-        {desktop && doneAt && doneAt >= w.w0 && doneAt <= w.w1 ? <i className="rtl-ok" style={{ left: `${pct(doneAt)}%` }} title={`${when(doneAt, now)} 做完`}><Check size={9} strokeWidth={3} aria-hidden="true" /></i> : null}
-        {l.due && l.due <= w.w1 + 3600 ? <i className="rtl-due" style={desktop ? { left: `${pct(Math.min(l.due, w.w1))}%` } : { left: edge(pct(Math.min(l.due, w.w1))) }} title={desktop ? `预计 ${shortWhen(l.due, now)} 做完` : undefined} /> : null}
+        {doneAt && doneAt >= w.w0 && doneAt <= w.w1 ? <i className="rtl-ok" style={{ left: `${pct(doneAt)}%` }} title={`${when(doneAt, now)} 做完`}>✓</i> : null}
+        {l.due && l.due <= w.w1 + 3600 ? <i className="rtl-due" style={{ left: `${pct(Math.min(l.due, w.w1))}%` }} title={`预计 ${hhmm(l.due)} 做完`} /> : null}
       </div>
       {desktop ? (
         <div className="rtl-sm">
@@ -101,142 +74,26 @@ const LaneRow: React.FC<{ l: Lane; w: Window; now: number; desktop: boolean; onO
   );
 };
 
-/** 手机上轨道两头的标记（做完的勾、预计做完）不伸出轨道：位置夹在离两头 7px（勾的半宽）以内 */
-const edge = (pct: number): string => `clamp(7px, ${pct}%, calc(100% - 7px))`;
-
-/** 手机「做完 N」那一行：这一组做完的勾按时刻聚在轨道上（同一刻的几个合成一个 ✓×N），点这一行看离点的位置最近的那一刻是谁做完的 */
-const DoneRow: React.FC<{ lanes: Lane[]; label: string; w: Window; now: number; onTip: OnTip }> = ({ lanes, label, w, now, onTip }) => {
-  const marks: DoneMark[] = doneMarks(lanes, w);
-  const tipOf = (pct: number): string => {
-    if (!marks.length) return `${label} · 这段时间里没有做完的`;
-    const m: DoneMark = marks.reduce((a, b) => (Math.abs(b.pct - pct) < Math.abs(a.pct - pct) ? b : a));
-    return `${shortWhen(m.at, now)} 做完：${m.lanes.map((l: Lane) => (l.title ? `${l.label} ${l.title}` : l.label)).join('、')}`;
-  };
-  return (
-    <div className="rtl-row rtl-donerow">
-      <span className="rtl-grp">{label}</span>
-      <div
-        className="rtl-tr"
-        role="button"
-        tabIndex={0}
-        aria-label={`${label}：${marks.length ? marks.map((m: DoneMark) => `${shortWhen(m.at, now)} ${m.lanes.length} 个`).join('，') : '这段时间里没有做完的'}`}
-        onClick={(e: React.MouseEvent<HTMLDivElement>) => {
-          const r: DOMRect = e.currentTarget.getBoundingClientRect();
-          onTip(tipOf(((e.clientX - r.left) / Math.max(1, r.width)) * 100), e.currentTarget);
-        }}
-        onKeyDown={(e: React.KeyboardEvent<HTMLDivElement>) => {
-          if (e.key !== 'Enter' && e.key !== ' ') return;
-          e.preventDefault();
-          onTip(tipOf(100), e.currentTarget);
-        }}
-      >
-        {marks.map((m: DoneMark) => (
-          // 几个同一刻做完的画成「✓×N」小胶囊：在右半边往左长、左半边往右长，整个留在轨道里
-          <i key={m.at} className={`rtl-ok${m.lanes.length > 1 ? ` n${m.pct > 50 ? ' r' : ''}` : ''}`} style={{ left: edge(m.pct) }}>
-            <Check size={9} strokeWidth={3} aria-hidden="true" />
-            {m.lanes.length > 1 ? <b>×{m.lanes.length}</b> : null}
-          </i>
-        ))}
-      </div>
-    </div>
-  );
-};
-
-/** 手机的时间范围：「今天」「7 天」「全部」三个按钮，其余每一天收进「日期」底部面板（以前一天一项排成一长条，十几天的专项撑到近 1000px、右边硬切） */
-const PhoneRange: React.FC<{ o: PhoneWindows; cur: string; lanes: Lane[]; onPick: (key: string) => void }> = ({ o, cur, lanes, onPick }) => {
-  const [open, setOpen] = useState<boolean>(false);
-  // 专项还不到一天：只有「今天」一个可选，不画这一排
-  if (o.quick.length < 2 && !o.days.length) return null;
-  const day: Window | undefined = o.days.find((d: Window) => d.key === cur);
-  return (
-    <div className="rtl-range" role="group" aria-label="时间范围">
-      {o.quick.map((w: Window) => (
-        <button key={w.key} type="button" className={w.key === cur ? 'on' : ''} aria-pressed={w.key === cur} onClick={() => onPick(w.key)}>{w.label}</button>
-      ))}
-      {o.days.length ? (
-        <button type="button" className={`rtl-day${day ? ' on' : ''}`} aria-haspopup="dialog" aria-expanded={open} onClick={() => setOpen(true)}>
-          {day ? day.label : '日期'}<ChevronDown aria-hidden="true" />
-        </button>
-      ) : null}
-      <Sheet open={open} onClose={() => setOpen(false)} title="看哪一天" className="rtl-days">
-        {o.days.map((d: Window) => {
-          const g = groupLanes(lanes, d);
-          const n: number = g.live.length + g.done.length;
-          const date = new Date(d.w0 * 1000);
-          return (
-            <button
-              key={d.key}
-              type="button"
-              className={`rtl-dayrow${d.key === cur ? ' on' : ''}`}
-              aria-current={d.key === cur ? 'date' : undefined}
-              onClick={() => {
-                onPick(d.key);
-                setOpen(false);
-              }}
-            >
-              <span>{date.getMonth() + 1} 月 {date.getDate()} 日 · 周{'日一二三四五六'[date.getDay()]}</span>
-              <small>{n ? `${n} 个话题有动静` : '没有动静'}</small>
-            </button>
-          );
-        })}
-      </Sheet>
-    </div>
-  );
-};
-
-const Fold: React.FC<{
-  open: boolean;
-  title: string;
-  countText?: string;
-  up?: boolean;
-  testId?: string;
-  onToggle: () => void;
-}> = ({ open, title, countText, up, testId, onToggle }) => (
-  <button
-    type="button"
-    className={`rtl-fold${open ? ' is-open' : ''}`}
-    aria-expanded={open}
-    data-testid={testId}
-    onClick={onToggle}
-  >
-    {up && open ? (
-      <ChevronUp className="rtl-fold-ic" aria-hidden="true" />
-    ) : (
-      <ChevronRight className={`rtl-fold-ic${open ? ' is-rot' : ''}`} aria-hidden="true" />
-    )}
-    <span className="lbl">{title}</span>
-    {countText ? <span className="rtl-fold-n short">{countText}</span> : null}
-  </button>
+const Fold: React.FC<{ open: boolean; label: string; names: string; desktop: boolean; onToggle: () => void }> = ({ open, label, names, desktop, onToggle }) => (
+  <a className="rtl-fold" role="button" onClick={onToggle}>
+    {open ? <ChevronDown /> : <ChevronRight />}
+    <span>{label}</span>
+    {desktop && !open ? <span className="t3 names">{names}</span> : null}
+    <span className="more">{open ? '收起' : '展开'}</span>
+  </a>
 );
 
 /** 时间轴（方案 A，精简泳道）：默认最近 24 小时；在做的排最上，做完的显示最近 DONE_SHOWN 个，其余、更早做完的、停掉的各折一行；
- * 连着的几轮合成一段，等你画细线，负责人一行只画刻度。
- * 手机（手机端重构第 3 批）：时间范围是「今天 / 7 天 / 全部」加「日期」面板；一行 44px，点轨道弹小卡写那一处的起止时刻（不靠悬停的 title）；
- * 做完的勾聚在「做完 N」那一行、同一刻的合成 ✓×N，勾和预计做完的标记都夹在轨道里、不伸出“现在”那条线 */
+ * 连着的几轮合成一段，等你画细线，负责人一行只画刻度 */
+/** 手机上时间范围的字短一点，五六个选项排得下一行：“最近 24 小时”写“24 小时”，“全部 69 小时”写“全部” */
+const shortWindow = (o: Window): string => (o.key === '24h' ? '24 小时' : o.key === 'all' ? '全部' : o.label);
+
 const Timeline: React.FC<{ model: ReportModel; lead: Lane | undefined; now: number; desktop: boolean }> = ({ model, lead, now, desktop }) => {
-  const nav = usePaneNavigate();
+  const nav = useNavigate();
   const opts: Window[] = useMemo(() => windows(model.t0, now), [model.t0, now]);
-  const popts: PhoneWindows = useMemo(() => phoneWindows(model.t0, now), [model.t0, now]);
-  const [key, setKey] = useState<string>(() => (desktop ? defaultWindow(model.lanes, opts) : phoneDefault(model.lanes, popts)));
+  const [key, setKey] = useState<string>('24h');
   const [open, setOpen] = useState<Record<string, boolean>>({});
-  // 手机：点一行弹的小卡（贴在那一行下面），点别处、换时间范围收起
-  const [tip, setTip] = useState<{ text: string; top: number } | null>(null);
-  const body = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!tip) return undefined;
-    const away = (e: PointerEvent): void => {
-      if (!(e.target as Element | null)?.closest?.('.rtl-tr, .rtl-tip')) setTip(null);
-    };
-    document.addEventListener('pointerdown', away, true);
-    return () => document.removeEventListener('pointerdown', away, true);
-  }, [tip]);
-  const onTip: OnTip = (text: string, row: HTMLElement): void => {
-    const b: DOMRect | undefined = body.current?.getBoundingClientRect();
-    const r: DOMRect = row.getBoundingClientRect();
-    setTip({ text, top: b ? r.bottom - b.top + 2 : 0 });
-  };
-  const phoneAll: Window[] = [...popts.quick, ...popts.days];
-  const w: Window = desktop ? (opts.find((o: Window) => o.key === key) ?? opts[0]) : (phoneAll.find((o: Window) => o.key === key) ?? popts.quick[0]);
+  const w: Window = opts.find((o: Window) => o.key === key) ?? opts[0];
   const g = groupLanes(model.lanes, w);
   const shownDone: Lane[] = open.done ? g.done : g.done.slice(0, DONE_SHOWN);
   const moreDone: Lane[] = g.done.slice(DONE_SHOWN);
@@ -248,99 +105,56 @@ const Timeline: React.FC<{ model: ReportModel; lead: Lane | undefined; now: numb
   };
   const toggle = (k: string): void => setOpen((o) => ({ ...o, [k]: !o[k] }));
   const nowIn: boolean = now >= w.w0 && now <= w.w1 + 60;
-  // 手机端宽度较窄，限制刻度数防止日期标签重叠
-  const axis: number[] = ticks(w.w0, w.w1, desktop ? 6 : 4);
-  const axisText: string[] = tickLabels(axis, now);
-  const row = (l: Lane) => <LaneRow key={l.key} l={l} w={w} now={now} desktop={desktop} onOpen={onOpen} onTip={onTip} />;
-  const hasMainTracks: boolean = Boolean(lead || g.live.length || g.done.length);
-  const hasFolds: boolean = Boolean(moreDone.length || g.older.length || g.idle.length);
-  const doneFold = timelineFoldLabel('done', moreDone.length, w.key, !!open.done);
-  const olderFold = timelineFoldLabel('older', g.older.length, w.key, !!open.older);
-  const idleFold = timelineFoldLabel('idle', g.idle.length, w.key, !!open.idle);
+  const row = (l: Lane) => <LaneRow key={l.key} l={l} w={w} now={now} desktop={desktop} onOpen={onOpen} />;
+  const tn = (ls: Lane[]): string => ls.map((l: Lane) => l.label).join('、');
   return (
     <div className="rtl">
       <div className="rtl-head">
         <span className="rlg">
           <span><i className="sw" style={{ background: 'var(--run)' }} />在做</span>
-          <span><i className="sw" style={{ background: GREY }} />已做轮次</span>
-          <span><i className="sw" style={{ background: 'var(--fail)' }} />停住了</span>
+          <span><i className="sw" style={{ background: GREY }} />做完的轮次</span>
+          <span><i className="sw" style={{ background: 'var(--fail)' }} />没做成</span>
           <span><i className="sw" style={{ background: 'var(--wait)', height: 2 }} />等你</span>
           <span><span style={{ color: 'var(--done)' }}>●</span>&nbsp;话题做完</span>
         </span>
-        {desktop ? (
-          <span className="rtl-seg">
-            {opts.map((o: Window) => (
-              <a key={o.key} role="button" className={o.key === w.key ? 'on' : ''} onClick={() => setKey(o.key)}>{o.label}</a>
-            ))}
-          </span>
-        ) : <PhoneRange o={popts} cur={w.key} lanes={model.lanes} onPick={(k: string) => { setKey(k); setTip(null); }} />}
+        <span className="rtl-seg">
+          {opts.map((o: Window) => (
+            <a key={o.key} role="button" className={o.key === w.key ? 'on' : ''} onClick={() => setKey(o.key)}>{desktop ? o.label : shortWindow(o)}</a>
+          ))}
+        </span>
       </div>
-      <div className="rtl-body" ref={body}>
+      <div className="rtl-body">
         <div className="rtl-ax">
-          {axis.map((v: number, i: number) => (
-            <span key={v} style={{ left: `${pct(v)}%`, transform: pct(v) > 85 ? 'translateX(-100%)' : undefined }}>{axisText[i]}</span>
+          {ticks(w.w0, w.w1).map((v: number) => (
+            <span key={v} style={{ left: `${pct(v)}%` }}>{hhmm(v)}</span>
           ))}
           {nowIn ? <span className="nowt" style={{ left: `${pct(now)}%`, transform: pct(now) > 85 ? 'translateX(-100%)' : undefined }}>现在 {hhmm(now)}</span> : null}
         </div>
-        {hasMainTracks ? (
-          <div className="rtl-tracks" data-testid="timeline-tracks">
-            {lead ? (
-              <div className="rtl-row lead">
-                <span className="rtl-nm" style={{ color: 'var(--accent-t)' }}><span>负责人</span></span>
-                <div className="rtl-tr" {...trackProps(lead, w, now, desktop ? undefined : onTip, `负责人：${leadRounds.length} 轮，点一下看这一处的时间`)}>
-                  {leadRounds.map((r: Round) => (
-                    <i key={r.turn.seq} className={`rtl-tick${r.live ? ' live' : ''}`} style={{ left: `${pct(r.e)}%` }} title={desktop ? `负责人第 ${r.n} 轮 · ${when(r.e, now)}` : undefined} />
-                  ))}
-                </div>
-                {desktop ? <div className="rtl-sm">运行 {leadRounds.length} 轮</div> : null}
-              </div>
-            ) : null}
-            {g.live.length ? <div className="rtl-grp">在做 {g.live.length}</div> : null}
-            {g.live.map(row)}
-            {g.done.length ? (desktop
-              ? <div className="rtl-grp">做完 {g.done.length}{moreDone.length && !open.done ? `（显示最近 ${DONE_SHOWN} 个）` : ''}</div>
-              : <DoneRow lanes={g.done} label={`做完 ${g.done.length}`} w={w} now={now} onTip={onTip} />) : null}
-            {shownDone.map(row)}
-            {nowIn ? <div className="rtl-nowbox" data-testid="timeline-nowline"><i style={{ left: `min(${pct(now)}%, calc(100% - 1px))` }} /></div> : null}
+        {lead ? (
+          <div className="rtl-row lead">
+            <span className="rtl-nm" style={{ color: 'var(--accent-t)' }}><span>负责人</span></span>
+            <div className="rtl-tr">
+              {leadRounds.map((r: Round) => (
+                <i key={r.turn.seq} className={`rtl-tick${r.live ? ' live' : ''}`} style={{ left: `${pct(r.e)}%` }} title={`负责人第 ${r.n} 轮 · ${when(r.e, now)}`} />
+              ))}
+            </div>
+            {desktop ? <div className="rtl-sm">醒了 {leadRounds.length} 次</div> : null}
           </div>
         ) : null}
-        {hasFolds ? (
-          <div className="rtl-folds" data-testid="timeline-folds">
-            {moreDone.length ? (
-              <div className="rtl-fold-grp">
-                <Fold open={!!open.done} title={doneFold.title} countText={doneFold.countText} up testId="timeline-fold-done" onToggle={() => toggle('done')} />
-              </div>
-            ) : null}
-            {g.older.length ? (
-              <div className="rtl-fold-grp">
-                <Fold open={!!open.older} title={olderFold.title} countText={olderFold.countText} testId="timeline-fold-older" onToggle={() => toggle('older')} />
-                {open.older ? <div className="rtl-fold-rows" data-testid="timeline-rows-older">{g.older.map(row)}</div> : null}
-              </div>
-            ) : null}
-            {g.idle.length ? (
-              <div className="rtl-fold-grp">
-                <Fold open={!!open.idle} title={idleFold.title} countText={idleFold.countText} testId="timeline-fold-idle" onToggle={() => toggle('idle')} />
-                {open.idle ? <div className="rtl-fold-rows" data-testid="timeline-rows-idle">{g.idle.map(row)}</div> : null}
-              </div>
-            ) : null}
-          </div>
-        ) : null}
-        {tip ? <div className="rtl-tip" role="status" style={{ top: tip.top }}>{tip.text}</div> : null}
+        {g.live.length ? <div className="rtl-grp">在做 {g.live.length}</div> : null}
+        {g.live.map(row)}
+        {g.done.length ? <div className="rtl-grp">做完 {g.done.length}{moreDone.length && !open.done ? `（显示最近 ${DONE_SHOWN} 个）` : ''}</div> : null}
+        {shownDone.map(row)}
+        {moreDone.length ? <Fold open={!!open.done} label={`这段时间还做完 ${moreDone.length} 个`} names={tn(moreDone)} desktop={desktop} onToggle={() => toggle('done')} /> : null}
+        {g.older.length ? <Fold open={!!open.older} label={`更早做完 ${g.older.length} 个`} names={tn(g.older)} desktop={desktop} onToggle={() => toggle('older')} /> : null}
+        {open.older ? g.older.map(row) : null}
+        {g.idle.length ? <Fold open={!!open.idle} label={`停掉或专项里没跑过 ${g.idle.length} 个`} names={g.idle.map((l: Lane) => `${l.label} ${l.title}`).join('、')} desktop={desktop} onToggle={() => toggle('idle')} /> : null}
+        {open.idle ? g.idle.map(row) : null}
+        {nowIn ? <div className="rtl-nowbox"><i style={{ left: `${pct(now)}%` }} /></div> : null}
       </div>
     </div>
   );
 };
-
-/** 明细块标题行右边的切换：电脑是那排小字（rtl-seg），手机是 44px 高的两颗按钮 */
-const Switch: React.FC<{ desktop: boolean; items: [string, string][]; cur: string; onPick: (k: string) => void }> = ({ desktop, items, cur, onPick }) => (desktop ? (
-  <span className="rtl-seg">
-    {items.map(([k, label]) => <a key={k} role="button" className={cur === k ? 'on' : ''} onClick={() => onPick(k)}>{label}</a>)}
-  </span>
-) : (
-  <span className="rpt-sw" role="group">
-    {items.map(([k, label]) => <button key={k} type="button" className={cur === k ? 'on' : ''} aria-pressed={cur === k} onClick={() => onPick(k)}>{label}</button>)}
-  </span>
-));
 
 interface TokenGroup {
   lane: Lane;
@@ -410,7 +224,10 @@ const TokenTable: React.FC<{ model: ReportModel; desktop: boolean; overs: Set<st
     <div className="card rt-card rpt-tok" style={{ minWidth: 0 }}>
       <div className="rpt-h">
         <b>token 花在哪</b>
-        <Switch desktop={desktop} items={[['tok', '按 token'], ['time', '按用时']]} cur={by} onPick={(k: string) => setBy(k === 'time' ? 'time' : 'tok')} />
+        <span className="rtl-seg">
+          <a role="button" className={by === 'tok' ? 'on' : ''} onClick={() => setBy('tok')}>按 token</a>
+          <a role="button" className={by === 'time' ? 'on' : ''} onClick={() => setBy('time')}>按用时</a>
+        </span>
       </div>
       {total ? (
         <p className="rpt-big">
@@ -424,43 +241,7 @@ const TokenTable: React.FC<{ model: ReportModel; desktop: boolean; overs: Set<st
           {cachePct !== null ? <span className="t3">其中 {cachePct}% 是缓存读（按缓存价算），新读入 {fmtTok(Math.max(0, input - cache))}、输出 {fmtTok(output)}。</span> : null}
         </p>
       ) : null}
-      {desktop ? null : (
-        // 手机：一个话题两行，上一行是完整的名字和 token，下一行是通栏的条和几轮、用时（不再是 96px 一列把名字切成四个字）
-        <div className="rpt-ls">
-          {shown.map((g: TokenGroup) => {
-            const unfolded: boolean = open.has(g.lane.key);
-            const c: string = colour(g.lane, g.live, g.failed && !g.live);
-            return (
-              <div key={g.lane.key} className={`rpt-li${unfolded ? ' open' : ''}`}>
-                <button type="button" className="rpt-lh" aria-expanded={unfolded} onClick={() => toggle(g.lane.key)}>
-                  <span className="rpt-l1">
-                    <i className="dot" style={{ background: c }} aria-hidden="true" />
-                    <span className="tt">{nameOf(g.lane)}</span>
-                    <span className="v mono">{g.tokens ? fmtTok(g.tokens) : '—'}</span>
-                  </span>
-                  <span className="rpt-l2">
-                    <span className="rpt-bar"><i style={{ width: `${(g.tokens / max) * 100}%`, background: c }} /></span>
-                    <span className="m">{g.rounds.length} 轮 · {g.seconds ? mins(g.seconds) : g.live ? '在跑' : '—'}{overs.has(g.lane.key) ? <span className="rpt-flag">超时</span> : null}</span>
-                  </span>
-                </button>
-                {unfolded ? g.rounds.map((r: Round) => (
-                  <div key={`${g.lane.key}:${r.turn.seq}`} className="rpt-lsub">
-                    <span>第 {r.n} 轮 · {shortWhen(r.s)}</span>
-                    <span>输入 {r.turn.usage?.input ? fmtTok(r.turn.usage.input) : '—'} · 输出 {r.turn.usage?.output ? fmtTok(r.turn.usage.output) : '—'}</span>
-                    <span className="mono">{roundTok(r) ? fmtTok(roundTok(r)) : r.seconds ? mins(r.seconds) : '—'}</span>
-                  </div>
-                )) : null}
-              </div>
-            );
-          })}
-          {rest.length ? (
-            <button type="button" className="rtl-fold rpt-lmore" onClick={() => setAll(!all_)}>
-              {all_ ? '收起' : `其余 ${rest.length} 个 · 共 ${fmtTok(rest.reduce((n: number, g: TokenGroup) => n + g.tokens, 0))} · 展开`}
-            </button>
-          ) : null}
-        </div>
-      )}
-      {desktop ? <div style={{ overflowX: 'auto' }}>
+      <div style={{ overflowX: 'auto' }}>
         <table className="rpt-tb">
           <thead>
             <tr>
@@ -508,7 +289,7 @@ const TokenTable: React.FC<{ model: ReportModel; desktop: boolean; overs: Set<st
                         const u = r.turn.usage;
                         return (
                           <tr key={`${lane.key}:${r.turn.seq}`} className="sub">
-                            <td><div className="nm"><span className="t3">第 {r.n} 轮 · {shortWhen(r.s)}</span><span className="t3 io">输入 {u?.input ? fmtTok(u.input) : '—'} · 输出 {u?.output ? fmtTok(u.output) : '—'}</span></div></td>
+                            <td><div className="nm"><span className="t3">第 {r.n} 轮 · {hhmm(r.s)}</span><span className="t3 io">输入 {u?.input ? fmtTok(u.input) : '—'} · 输出 {u?.output ? fmtTok(u.output) : '—'}</span></div></td>
                             <td className="r mono t2">{r.seconds ? mins(r.seconds) : r.live ? '在跑' : '—'}</td>
                             <td className="r mono">{roundTok(r) ? fmtTok(roundTok(r)) : '—'}</td>
                             {desktop ? <td /> : null}
@@ -528,277 +309,179 @@ const TokenTable: React.FC<{ model: ReportModel; desktop: boolean; overs: Set<st
             ) : null}
           </tbody>
         </table>
-      </div> : null}
+      </div>
       <p className="rpt-note">合计 {fmtTok(total)} · 话题共 {mins(work)}{bare ? ` · 另有 ${bare} 轮没有用量记录` : ''}</p>
     </div>
   );
 };
 
-/** 预计 vs 实际用时：通纸无框可点击排行，顶部一行统计摘要加预估来源白话说明，默认展示前 6 条，其余与无预估话题按需折叠展开 */
-const PlanVsActual: React.FC<{ model: ReportModel; sum: PlanSummary; desktop: boolean }> = ({ model, sum, desktop }) => {
-  const [filter, setFilter] = useState<PlanFilter | undefined>(undefined);
-  const [expanded, setExpanded] = useState<boolean>(false);
-  const [neverOpen, setNeverOpen] = useState<boolean>(false);
-  const view = useMemo(
-    () => selectPlanList(sum, { filter, expanded, preview: PLAN_PREVIEW }),
-    [sum, filter, expanded],
-  );
-  if (!sum.rows.length && !sum.never.length && !sum.inProgress.length) return null;
-
-  const summaryParts: React.ReactNode[] = [];
-  if (sum.over.length) {
-    summaryParts.push(
-      <React.Fragment key="over">
-        <b className="is-over">{sum.over.length} 个超出预计</b>（多花 {fmtDur(sum.overSec, false)}）
-      </React.Fragment>,
-    );
-  }
-  if (sum.within.length) {
-    summaryParts.push(<b key="within">{sum.within.length} 个在预计内</b>);
-  }
-  if (sum.under.length) {
-    summaryParts.push(
-      <React.Fragment key="under">
-        <b className="is-under">{sum.under.length} 个提前</b>（省 {fmtDur(sum.underSec, false)}）
-      </React.Fragment>,
-    );
-  }
-
-  const head: React.ReactNode = !sum.rows.length ? (
-    sum.inProgress.length > 0 && !sum.never.length ? (
-      <>{sum.inProgress.length} 个话题还在跑或等你，结束后再对比预计用时。</>
-    ) : sum.inProgress.length > 0 ? (
-      <>当前 {sum.inProgress.length} 个话题还在跑或等你（暂不比较），另有 {sum.never.length} 个已结束话题无耗时预估。</>
-    ) : (
-      <>这 {sum.never.length || model.plans.length} 个话题还没有耗时预估。</>
-    )
+/** 预计 vs 实际：先一句总体，再按超出从大到小列前 3 个（预计→实际、百分比、超得最多那一轮回答的第一句）；
+ * 差 OVER_SEC 或 OVER_PCT 以内的折叠不点名；条形默认按偏差，可切回按 T 号 */
+const PlanVsActual: React.FC<{ model: ReportModel; sum: PlanSummary }> = ({ model, sum }) => {
+  const [by, setBy] = useState<'dev' | 'num'>('dev');
+  const [showAll, setShowAll] = useState<boolean>(false);
+  const rows: Overrun[] = sum.rows;
+  const plans: Plan[] = model.plans.filter((p: Plan) => p.plan > 0);
+  if (!model.plans.length) return null;
+  const head = !plans.length ? (
+    <>Covey 在一轮做到一半、步骤清单走过几步后才估得出还要多久；这 {model.plans.length} 个话题还没估出来过。</>
   ) : (
     <>
-      共预估 {sum.rows.length} 个话题：
-      {summaryParts.map((part: React.ReactNode, idx: number) => (
-        <React.Fragment key={idx}>
-          {idx > 0 ? '、' : null}
-          {part}
-        </React.Fragment>
-      ))}
-      {sum.inProgress.length ? `，${sum.inProgress.length} 个还在跑或等你暂不比较` : ''}
-      {sum.never.length ? `，另有 ${sum.never.length} 个无预估` : ''}。
+      估过 {rows.length} 个话题：<b>{sum.within.length} 个在预计内</b>
+      {sum.under.length ? `，${sum.under.length} 个提前（共省 ${fmtDur(sum.underSec, false)}）` : ''}
+      {sum.over.length ? (
+        <>
+          ，<b className="f">{sum.over.length} 个明显超出，合计多花 {fmtDur(sum.overSec, false)}</b>
+          {sum.over.length > 3 ? '，大头是这 3 个：' : '：'}
+        </>
+      ) : '，没有明显超出的。'}
     </>
   );
-
-  const rowTitle = (r: Overrun): string => {
-    const base = `${r.lane.label} ${r.lane.title || '未命名话题'}：预计 ${planMins(r.plan.plan)} → 实际 ${planMins(r.plan.act)}（${planDeltaText(r.d)}）`;
-    if (!r.over || !r.worst) return base;
-    return `${base}；第 ${r.worst.n} 轮超得最多${r.why ? `：${r.why}` : ''}`;
-  };
-
+  const rest: Overrun[] = sum.over.slice(3);
+  const tail: string =
+    (rest.length ? `还有 ${rest.map((r) => `${r.lane.label} 多 ${mins(r.d)}`).join('、')}。` : '') +
+    (sum.never.length ? `没估出来的 ${sum.never.length} 个：${sum.never.map((l: Lane) => l.label).join('、')}（一轮太短或步骤太少，估不出来）。` : '');
+  const listed: Overrun[] =
+    by === 'dev' ? (showAll ? [...rows].sort((a, b) => b.d - a.d) : [...sum.over, ...sum.under]) : [...rows].sort((a, b) => a.lane.label.localeCompare(b.lane.label, 'zh', { numeric: true }));
+  const scale: number = Math.max(1, ...rows.map((r) => Math.max(r.plan.plan, r.plan.act)));
   return (
-    <div className="card rpt-pva" data-testid="plan-vs-actual" style={{ minWidth: 0 }}>
+    <div className="card rpt-pva" style={{ minWidth: 0 }}>
       <div className="rpt-h">
         <b>预计 vs 实际用时</b>
-        {view.filters.length > 1 ? (
-          <Switch
-            desktop={desktop}
-            items={view.filters.map((f): [string, string] => [f.key, f.label])}
-            cur={view.activeFilter}
-            onPick={(k: string) => {
-              setFilter(k as PlanFilter);
-              setExpanded(false);
-            }}
-          />
-        ) : null}
+        <span className="rtl-seg">
+          <a role="button" className={by === 'dev' ? 'on' : ''} onClick={() => setBy('dev')}>按偏差</a>
+          <a role="button" className={by === 'num' ? 'on' : ''} onClick={() => setBy('num')}>按 T 号</a>
+        </span>
       </div>
-      <p className="pva-sum" data-testid="pva-summary">{head}</p>
-      <p className="pva-explain" data-testid="pva-explain">{PLAN_EXPLAIN}</p>
-      {view.rows.length ? (
-        <>
-          <div className="pva-lg" aria-hidden="true">
-            <span><i className="pva-lg-p" />预计</span>
-            <span><i className="pva-lg-o" />超出</span>
-            <span><i className="pva-lg-u" />提前</span>
-            <span><i className="pva-lg-w" />在预计内</span>
+      <p className="rpt-big">{head}</p>
+      {sum.over.slice(0, 3).map((r) => (
+        <div className="rpt-it" key={r.lane.key}>
+          <div className="h">
+            <span className="mono t3 short">{r.lane.label}</span>
+            <b>{r.lane.title}</b>
+            <span className="d">+{mins(r.d)}（+{Math.round(r.pct * 100)}%）</span>
           </div>
-          <div className="pva-list" data-testid="pva-list">
-            {view.shown.map((r: Overrun) => (
-              <Link
-                key={r.lane.key}
-                to={`/topics/${encodeURIComponent(r.lane.key)}`}
-                className="pva-row"
-                data-testid="pva-row"
-                data-topic-key={r.lane.key}
-                title={rowTitle(r)}
-              >
-                <div className="pva-r1">
-                  <span className="pva-tno">{r.lane.label}</span>
-                  <span className="pva-ttl">{r.lane.title || '未命名话题'}</span>
-                  <span className={`pva-delta short${r.over ? ' is-over' : r.under ? ' is-under' : ''}`}>
-                    {planDeltaText(r.d)}
-                  </span>
-                </div>
-                <div className="pva-r2">
-                  <span className="pva-tr" aria-hidden="true">
-                    <i className="p" style={{ width: `${(r.plan.plan / view.scale) * 100}%` }} />
-                    <i
-                      className={`a${r.over ? ' o' : r.under ? ' u' : ''}`}
-                      style={{ width: `${Math.max((r.plan.act / view.scale) * 100, 1)}%` }}
-                    />
-                  </span>
-                  <span className="pva-dur short">
-                    预计 {planMins(r.plan.plan)} → 实际 {planMins(r.plan.act)}
-                  </span>
-                </div>
-              </Link>
-            ))}
-          </div>
-        </>
-      ) : null}
-      {view.restCount > 0 || sum.never.length > 0 ? (
-        <div className="pva-folds">
-          {view.restCount > 0 ? (
-            <Fold
-              open={expanded}
-              title={expanded ? `收起其余 ${view.restCount} 个` : view.foldTitle}
-              countText={expanded ? '' : `${view.restCount} 个`}
-              up
-              testId="pva-fold-more"
-              onToggle={() => setExpanded((v: boolean) => !v)}
-            />
-          ) : null}
-          {sum.never.length > 0 ? (
-            <div className="pva-never-grp">
-              <Fold
-                open={neverOpen}
-                title="无预估话题"
-                countText={`${sum.never.length} 个`}
-                testId="pva-fold-never"
-                onToggle={() => setNeverOpen((v: boolean) => !v)}
-              />
-              {neverOpen ? (
-                <div className="pva-never-list" data-testid="pva-never-list">
-                  {sum.never.map((l: Lane) => {
-                    const work: number = l.rounds.reduce((s: number, r: Round) => s + r.seconds, 0);
-                    return (
-                      <Link
-                        key={l.key}
-                        to={`/topics/${encodeURIComponent(l.key)}`}
-                        className="pva-never-row"
-                        data-testid="pva-never-row"
-                        data-topic-key={l.key}
-                      >
-                        <span className="pva-tno">{l.label}</span>
-                        <span className="pva-ttl">{l.title || '未命名话题'}</span>
-                        <span className="pva-never-meta short">
-                          {l.rounds.length} 轮{work ? ` · ${planMins(work)}` : ''}
-                        </span>
-                      </Link>
-                    );
-                  })}
-                </div>
-              ) : null}
+          <div className="m">预计 {fmtDur(r.plan.plan, false)} → 实际 {fmtDur(r.plan.act, false)}</div>
+          {r.worst ? (
+            <div className="why">
+              第 {r.worst.n} 轮超得最多（预计 {fmtDur(r.worst.turn.estimate_seconds ?? 0, false)}，用了 {fmtDur(r.worst.seconds, false)}）{r.why ? `：${r.why}` : '。'}
             </div>
           ) : null}
         </div>
+      ))}
+      {tail ? <p className="rpt-note">{tail}</p> : null}
+      {rows.length ? (
+        <>
+          <div className="rpt-lg">
+            <span><i style={{ background: 'var(--s3)', boxShadow: 'inset 0 0 0 1px var(--line2)' }} />预计</span>
+            <span><i style={{ background: 'var(--fail)' }} />超出</span>
+            <span><i style={{ background: 'var(--done)' }} />提前</span>
+            <span><i style={{ background: GREY }} />在预计内</span>
+          </div>
+          {listed.map((r) => (
+            <div className="rpt-pv" key={r.lane.key} title={`${r.lane.label} ${r.lane.title}：预计 ${mins(r.plan.plan)}，实际 ${mins(r.plan.act)}`}>
+              <span className="nm"><span className="mono t3 short">{r.lane.label}</span> {r.lane.title}</span>
+              <div className="tr">
+                <i className="p" style={{ width: `${(r.plan.plan / scale) * 100}%` }} />
+                <i className={`a${r.over ? ' o' : r.under ? ' u' : ''}`} style={{ width: `${Math.max((r.plan.act / scale) * 100, 1)}%` }} />
+              </div>
+              <span className={`dd${r.over ? ' f' : r.under ? ' dn' : ' t3'}`}>{r.d >= 0 ? '+' : '−'}{mins(Math.abs(r.d))}</span>
+            </div>
+          ))}
+          {by === 'dev' && sum.within.length ? (
+            <a className="rtl-fold" role="button" onClick={() => setShowAll(!showAll)}>
+              {showAll ? <ChevronDown /> : <ChevronRight />}
+              <span>{showAll ? '只看明显超出和提前的' : `其余 ${sum.within.length} 个在预计内（差 10 分钟或 20% 以内）`}</span>
+              <span className="more">{showAll ? '收起' : '展开'}</span>
+            </a>
+          ) : null}
+        </>
       ) : null}
     </div>
   );
 };
 
-/** 简报里的「进展报告与时间轴」：
- * - 默认收成一行真实统计摘要（历时、话题数、token、找你次数、返工与最长等待），不把首屏拉长；
- * - 点开原地展示平铺暖石风时间轴及「token 花在哪」「预计 vs 实际用时」两块明细；
- * - 从旧 /report 链接（/brief#bo-timeline）进入时自动展开。 */
-export { TIMELINE_ID };
-
-export const ProjectTimeline: React.FC<{
-  p: SnapshotProject;
-  topics: SnapshotTopic[];
-  lead: SnapshotTopic | undefined;
-  rep: ReportResponse | undefined;
-  now: number;
-  defaultOpen?: boolean;
-}> = ({ p, topics, lead, rep, now, defaultOpen }) => {
+const ProjectReport: React.FC<{ p: SnapshotProject; topics: SnapshotTopic[]; lead: SnapshotTopic | undefined; m: ProjectMetrics; rep: ReportResponse | undefined }> = ({ p, topics, lead, m, rep }) => {
   const desktop: boolean = useIsDesktop();
+  const now: number = useTick(5000);
   const model: ReportModel = useMemo(() => buildReport(rep, topics, lead, now, p.started_at), [rep, topics, lead, now, p.started_at]);
-  const [open, setOpen] = useState<boolean>(Boolean(defaultOpen));
-  const [top, setTop] = useState<boolean>(false);
-  useEffect(() => {
-    if (defaultOpen) setOpen(true);
-  }, [defaultOpen]);
-  const m: ProjectMetrics = useMemo(() => metrics(rep, p, topics), [rep, p, topics]);
+  if (!rep) return <div className="page" />;
   const start: number | null = m.startedAt ?? (model.rounds.length ? model.t0 : null);
-  const retro: Retro | null = rep ? retroOf(model) : null;
-  const totalTok: number = useMemo(
-    () => model.rounds.reduce((s: number, r: Round) => s + (r.turn.usage?.total ?? 0), 0),
-    [model.rounds],
-  );
+  // 还在等你的题：只有 state open 的（和看板的“等你”同一个来源）；关掉、代答、过期的不算
+  const openQ = model.waiting;
+  const longest = openQ.reduce<(typeof openQ)[number] | undefined>((a, q) => (!a || (q.asked_at ?? 0) < (a.asked_at ?? 0) ? q : a), undefined);
+  const waits: number[] = model.answeredWaits;
+  const avgWait: number | null = waits.length ? waits.reduce((s: number, w: number) => s + w, 0) / waits.length : null;
+  const openTopics: string[] = [...new Set(openQ.map((q) => `T${q.number ?? ''}`))];
+  // 等你的话题和专项头部、看板同一个读法（话题的 tone）：有题在等的，也有等你点开始的
+  const waitingTopics: SnapshotTopic[] = topics.filter(topicWaits);
+  const lastRework: Round | undefined = model.reworks[model.reworks.length - 1];
+  const reworkLane: Lane | undefined = lastRework ? model.lanes.find((l: Lane) => l.rounds.includes(lastRework)) : undefined;
   const noTopics: boolean = !topics.length;
   const leadLane: Lane | undefined = model.lanes.find((l: Lane) => l.lead);
   const sum: PlanSummary = planSummary(model);
   const overs = new Set<string>(sum.over.map((r: Overrun) => r.lane.key));
   return (
-    <section className="bo-tl" id={TIMELINE_ID} aria-label="进展报告与时间轴">
-      <div className="rpt-sum bo-tl-head">
-        <span className="rpt-sum-t bo-tl-title short">进展报告与时间轴</span>
-        <span className="bo-tl-stats">
-          {start ? <span>历时 <b>{waited(Math.max(60, now - start))}</b></span> : null}
-          <span>{topics.length} 个话题</span>
-          {totalTok > 0 ? <span>共 <b>{fmtTok(totalTok)}</b> token</span> : null}
-          {retro ? (
-            <>
-              <span>找你 <b>{retro.asked}</b> 次{retro.byLead ? `（代答 ${retro.byLead}）` : ''}</span>
-              {retro.rework ? <span>返工 <b>{retro.rework}</b></span> : null}
-              {retro.longest[0] ? <span>最长等你 <b>{waited(retro.longest[0].sec)}</b>（{retro.longest[0].who}）</span> : null}
-            </>
-          ) : null}
-        </span>
-        <button
-          type="button"
-          className="bo-tl-toggle short"
-          aria-expanded={open}
-          data-testid="brief-retro-toggle"
-          onClick={() => setOpen((v: boolean) => !v)}
-        >
-          {open ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}
-          <span>{open ? '收起明细' : '展开时间轴与明细'}</span>
-        </button>
+    <div className="page scroll rpt-page" style={{ overflowY: 'auto', paddingTop: 12 }}>
+      <div className="card rt-card">
+        <div className="rpt-h">
+          <b>时间轴</b>
+          <span className="t3" style={{ fontSize: 12 }}>一行一个话题 · 连着的几轮合成一段 · 点话题名打开</span>
+        </div>
+        {model.lanes.length ? <Timeline model={model} lead={leadLane} now={now} desktop={desktop} /> : null}
+        {noTopics ? (
+          <div className="rempty">
+            <b>这个专项还没有话题</b>
+            <span>负责人派出话题，或者把已有话题挂进这个专项以后，这里按话题一行，画出每一轮的起止、等你的时间和做完的时刻。{lead ? '现在只有负责人这一行。' : ''}</span>
+          </div>
+        ) : null}
       </div>
-      {open ? (
-        <div className="bo-tl-body" data-testid="brief-retro-body">
-          {retro?.longest.length ? (
-            <div className="bo-tl-top">
-              <button type="button" className="bo-more" onClick={() => setTop(!top)}>
-                {top ? '收起最长等待' : '等你最久的几次 ›'}
-              </button>
-              {top ? (
-                <div className="bo-top3">
-                  {retro.longest.map((x, i: number) => (
-                    <span key={i}>第 {i + 1} 长：{x.who} 等你 {waited(x.sec)}</span>
-                  ))}
-                </div>
-              ) : null}
-            </div>
-          ) : null}
-          {!rep ? (
-            <p className="bo-muted bo-tl-empty">加载中…</p>
-          ) : noTopics ? (
-            <p className="bo-muted bo-tl-empty">还没有话题。话题开始做以后，时间轴会画在这里。</p>
-          ) : (
-            <div className="bo-tl-pane rt-card">
-              <div className="rpt-h">
-                <b>时间轴</b>
-              </div>
-              {model.lanes.length ? <Timeline model={model} lead={leadLane} now={now} desktop={desktop} /> : null}
-            </div>
-          )}
-          {rep && model.rounds.length ? (
-            <div className="rgrid bo-tl-more">
-              <TokenTable model={model} desktop={desktop} overs={overs} />
-              {noTopics ? null : <PlanVsActual model={model} sum={sum} desktop={desktop} />}
-            </div>
-          ) : null}
-          {p.status_reason ? <p className="t3 bo-tl-reason">{p.status_reason}</p> : null}
+      <div className="rtiles" style={{ gridTemplateColumns: desktop ? 'repeat(6,1fr)' : 'repeat(2,1fr)', marginTop: 10 }}>
+        <Tile label={<><Clock3 />用时</>} value={start ? <DurValue sec={Math.max(60, now - start)} /> : '—'} sub={start ? `${hhmm(start)} – ${hhmm(now)}` : ''} series={model.series.span} color="var(--run)" />
+        <Tile label={<><Zap />话题共工作</>} value={model.work ? <DurValue sec={model.work} /> : '—'} sub={topics.length ? `${topics.length} 个话题${model.parallel > 1 ? ` · 最多 ${model.parallel} 个并行` : ''}` : '还没有话题'} series={model.series.work} color="var(--a1)" />
+        <Tile
+          label={<><HelpCircle />等你</>}
+          value={
+            longest ? <DurValue sec={now - (longest.asked_at ?? now)} /> : waitingTopics.length ? `${waitingTopics.length} 个话题` : avgWait !== null ? <DurValue sec={avgWait} /> : '—'
+          }
+          sub={
+            longest
+              ? `T${longest.number ?? ''} 还在等${waitingTopics.length > 1 ? ` · 共 ${waitingTopics.length} 个话题` : ''}`
+              : waitingTopics.length
+                ? `${waitingTopics.slice(0, 2).map((t: SnapshotTopic) => `T${t.number ?? ''}`).join('、')} 等你`
+                : avgWait !== null
+                  ? '平均 · 现在没在等'
+                  : '没等过你'
+          }
+          cls={longest || waitingTopics.length ? 'c-wait' : ''}
+          series={model.series.wait}
+          color="var(--wait)"
+        />
+        <Tile label={<><Database />token</>} value={model.tokens ? fmtTok(model.tokens) : '—'} sub={model.cachePct !== null ? `缓存命中 ${model.cachePct}%` : ''} series={model.series.tokens} color="var(--a1)" />
+        <Tile label={<><Undo2 />返工</>} value={model.reworks.length} sub={lastRework && reworkLane ? `${reworkLane.label} 第 ${lastRework.n} 轮` : '没有返工'} series={model.series.rework} color="var(--fail)" />
+        <Tile
+          label={<><Diamond />问题</>}
+          value={model.questions.length}
+          sub={
+            !model.questions.length
+              ? '没问过你'
+              : openQ.length
+                ? `等你答 ${openQ.length}（${openTopics.slice(0, 2).join('、')}）`
+                : `都答了${model.leadAnswered ? ` · 负责人答 ${model.leadAnswered}` : ''}`
+          }
+          cls={openQ.length ? 'c-wait' : ''}
+          series={model.series.questions}
+          color="var(--wait)"
+        />
+      </div>
+      {model.rounds.length ? (
+        <div className="rgrid" style={{ display: 'grid', gridTemplateColumns: desktop ? 'minmax(0,1.1fr) minmax(0,1fr)' : 'minmax(0,1fr)', gap: 10, marginTop: 10, alignItems: 'start' }}>
+          <TokenTable model={model} desktop={desktop} overs={overs} />
+          {noTopics ? null : <PlanVsActual model={model} sum={sum} />}
         </div>
       ) : null}
-    </section>
+      {p.status_reason ? <p className="t3" style={{ fontSize: 12, marginTop: 10 }}>{p.status_reason}</p> : null}
+    </div>
   );
 };
+export default ProjectReport;

@@ -1,28 +1,39 @@
 /**
  * 这次构建的时刻写进页面：`<meta name="covey-web-build" content="<毫秒>">`（shared/webBuild.ts）。服务端从它带的 index.html 读同一个数，
  * 页面拿自己的和它比，认出发版之前打开、没刷新的旧页面。妙搭和自托管两份构建配置都用它。
- * 部署脚本在构建前写了 shared/build-meta.json 时，再写一个 `<meta name="covey-web-rev" content="<核心提交>">`（v91，web_rev）。
+ *
+ * `coveyBrandHead` 只用于妙搭构建：妙搭预设的 `ogMetaPlugin` 会在构建期删掉模板里的 `<link rel="icon">` 并改成 `{{appAvatar}}`，
+ * 也会把 `<title>` 改成 `{{appName}}`；这里在 `order: 'post'` 阶段把 Covey 自己的蓝紫圆角图标与全名还原回首屏 HTML。
  */
-import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import type { Plugin } from 'vite';
-import { WEB_BUILD_META, WEB_REV_FILE, WEB_REV_META, revOf } from './shared/webBuild';
+import { APP_FULL_NAME } from './shared/brand';
+import { WEB_BUILD_META } from './shared/webBuild';
 
-/** 部署脚本写的构建提交（web/deploy/miaoda/deploy.py、web/deploy/selfhost/build.sh）；没有这个文件或写得不对是空串 */
-export function buildRev(dir: string = process.cwd()): string {
-  try {
-    const meta: unknown = JSON.parse(readFileSync(join(dir, WEB_REV_FILE), 'utf8'));
-    return meta && typeof meta === 'object' ? revOf((meta as Record<string, unknown>).web_rev) : '';
-  } catch {
-    return '';
+const COVEY_FAVICON_TAGS =
+  '  <link rel="icon" type="image/svg+xml" href="{{publicBase}}/favicon.svg">\n' +
+  '  <link rel="icon" type="image/png" sizes="192x192" href="{{publicBase}}/icon-192.png">\n';
+
+export function restoreCoveyHeadHtml(html: string): string {
+  let result = html.replace(/<link\s+[^>]*rel=["']?(?:icon|shortcut icon)["']?[^>]*>\s*/giu, '');
+  if (/<title>[^<]*<\/title>/iu.test(result)) {
+    result = result.replace(/<title>[^<]*<\/title>/giu, `<title>${APP_FULL_NAME}</title>`);
   }
+  return result.replace(/<\/head>/iu, `${COVEY_FAVICON_TAGS}</head>`);
 }
 
-export function webBuildMeta(at: number = Date.now(), rev: string = buildRev()): Plugin {
-  const tags = [{ tag: 'meta', attrs: { name: WEB_BUILD_META, content: String(at) }, injectTo: 'head' as const }];
-  if (rev) tags.push({ tag: 'meta', attrs: { name: WEB_REV_META, content: rev }, injectTo: 'head' as const });
+export function webBuildMeta(at: number = Date.now()): Plugin {
   return {
     name: 'covey-web-build',
-    transformIndexHtml: () => tags,
+    transformIndexHtml: () => [{ tag: 'meta', attrs: { name: WEB_BUILD_META, content: String(at) }, injectTo: 'head' }],
+  };
+}
+
+export function coveyBrandHead(): Plugin {
+  return {
+    name: 'covey-brand-head',
+    transformIndexHtml: {
+      order: 'post',
+      handler: restoreCoveyHeadHtml,
+    },
   };
 }

@@ -41,10 +41,10 @@ ASK = "给 demo-app 加个登录页，邮箱加密码就行"
 TITLE = "给 demo-app 加登录页"
 LABEL = "T7"
 CAPTION = "卡片示意 · 演示数据，由卡片 JSON 渲染，非真实客户端截图"
-INPUTS = ("Claude Code", "Claude 自带", "Opus 5.5", "high", "demo-app")
+INPUTS = ("Claude Code", "Claude 自带", "Opus 5.5", "high", False, "demo-app")
 CHOICES = {
     "claude:opus": {"harness": "claude", "title": "Claude Code", "provider": "anthropic", "provider_title": "Claude 自带",
-                    "display_name": "Opus 5.5", "label": "Claude Code · Opus 5.5",
+                    "display_name": "Opus 5.5", "redaction": True, "label": "Claude Code · Opus 5.5",
                     "levels": ["low", "high", "xhigh", "max"]},
     "codex:gpt": {"harness": "codex", "title": "Codex", "provider": "openai", "provider_title": "Codex 自带",
                   "display_name": "GPT-6", "label": "Codex · GPT-6", "levels": ["low", "high", "xhigh"]},
@@ -68,7 +68,7 @@ def demo_job(**fields):
 
 
 def runtime():
-    from covey.app.clicks.task_card import StreamingCard
+    from covey.app.task_card import StreamingCard
     return StreamingCard("t", "t", "answer", lambda **kw: kw, lambda _: None, lambda s: s, lambda *a: True,
                          lambda s, n: s[:n], lambda *a, **k: None, lambda *a, **k: (None, False),
                          update_interval=0, replacement_limit=0)
@@ -169,13 +169,14 @@ def by_id(node, replaced):
 
 
 def answer_sketch():
-    """The answer card in the topic as app/turns/answer_delivery.py makes it: the topic's row (app/turns/saved_send.py status_head),
-    the answer whole, 产物, the 改动 of a turn that changed code and 输入/输出."""
-    from covey.cards.answer_card import input_parts, tail, topic_head
+    """The answer card in the topic as app/answer_delivery.py makes it: the topic's row (app/saved_send.py status_head),
+    the answer whole, 产物, the 改动 of a turn that changed code, 输入/输出 and 独立复核 (app/review.py)."""
+    from covey.cards.answer_card import input_parts, review_element, tail, topic_head
     from covey.cards.review import answer_card
     change = {"commit": "3f9c2a7e41d08b6c5a12", "deployed": "", "verified": "npm test 全过（新增 3 个组件测试）；本地起页面点过登录"}
     card = answer_card(answer_text(), f"{LABEL} 有结果 · 结论",
-                       tail(artifacts(), input_parts(*INPUTS), outputs(242), change=change),
+                       tail(artifacts(), input_parts(*INPUTS), outputs(242), change=change,
+                            buttons=[review_element("t" * 64, 12)]),
                        [topic_head(LABEL, TITLE, "done")])
     return [("card", card)]
 
@@ -186,6 +187,26 @@ def launch_sketch():
     card = launch_form_card("d" * 24, model="claude:opus", choices=CHOICES, effort="high", workspace="demo-app",
                             names=["demo-app", "docs-site"], run_mode="worktree", topic_tag=LABEL, expanded=True)
     return [("user", ASK), ("card", card)]
+
+
+def redaction_sketch():
+    """The 设置 card's 脱敏 tab: terms shown by their first character and length, the topics that use them."""
+    from covey.cards.redaction_panel import redaction_card
+    from covey.cards.settings_hub import tab_row
+    token = "d" * 24
+    facts = {"error": "", "config": {"default_on": False, "ignore_case": True, "restore": True, "upstream": ""},
+             "rows": [{"key": "a" * 12, "label": "星··（4 字）", "anywhere": True, "restore": "还原", "hits": 14, "week": 9},
+                      {"key": "b" * 12, "label": "金··（5 字）", "anywhere": False, "restore": "还原", "hits": 7, "week": 5},
+                      {"key": "c" * 12, "label": "D··（8 字）", "anywhere": True, "restore": "不还原", "hits": 3, "week": 0}],
+             "count": 3, "week": 14, "updated": "11-20 13:40",
+             "topics": [{"number": 7, "title": TITLE, "turns": 2, "hits": 9, "last": "11-20 14:05"},
+                        {"number": 5, "title": "修登录接口的报错", "turns": 3, "hits": 5, "last": "11-19 17:12"}],
+             "turns": [{"time": "11-20 14:05", "number": 7, "model": "opus", "requests": 6, "replaced": 4},
+                       {"time": "11-20 14:02", "number": 7, "model": "opus", "requests": 3, "replaced": 5}]}
+    card = redaction_card(token, {"revision": 1, "hub": True}, facts,
+                          top=[tab_row("redaction", token, ["config", "workspace", "redaction", "groups", "memory", "about",
+                                                            "doctor"])])
+    return [("card", card)]
 
 
 OPTIONS = ({"label": "首页（推荐）", "description": "和现在注册成功后一样；选另一个要多记一个跳转参数"},
@@ -243,9 +264,9 @@ def question_sketch():
 
 
 def stopped_sketch():
-    """A 停住了 relay at the top level (app/butler/relay_stops.py): the reason in plain words from core/failure.py and the
+    """A 停住了 relay at the top level (app/relay_stops.py): the reason in plain words from core/failure.py and the
     buttons it allows, here 换个模型 for a quota that ran out."""
-    from covey.app.butler import relay_stops
+    from covey.app import relay_stops
     from covey.cards.answer_card import ask_block
     from covey.cards.relay_card import STOPPED, relay_card
     from covey.core.failure import failure_view
@@ -265,9 +286,10 @@ def switch_sketch():
     from covey.cards.switch_form import build_switch_card
     form = {"token": "s" * 24, "topic": LABEL, "workspace": "demo-app", "config_revision": 1,
             "current": {"label": CHOICES["claude:opus"]["label"], "effort": "high", "key": "claude:opus",
-                        "budget": "high", "workspace": "demo-app", "run_mode": "worktree"},
+                        "budget": "high", "workspace": "demo-app", "run_mode": "worktree", "redaction": False},
             "models": dict(CHOICES), "selected_model": "codex:gpt", "selected_effort": "high",
-            "workspaces": ["demo-app", "docs-site"], "selected_workspace": "demo-app", "selected_run_mode": "worktree"}
+            "workspaces": ["demo-app", "docs-site"], "selected_workspace": "demo-app", "selected_run_mode": "worktree",
+            "selected_redaction": "off"}
     return [("card", build_switch_card(form))]
 
 
@@ -293,7 +315,7 @@ def board_sketch():
 
 
 SKETCHES = {"01-butler": butler_sketch, "02-task-card": task_sketch, "03-answer-card": answer_sketch,
-            "04-launch-card": launch_sketch, "06-question-card": question_sketch,
+            "04-launch-card": launch_sketch, "05-settings-redaction": redaction_sketch, "06-question-card": question_sketch,
             "07-stopped-card": stopped_sketch, "08-switch-card": switch_sketch, "09-board": board_sketch}
 
 
@@ -574,39 +596,9 @@ class Page:
             elif kind == "thread":
                 out.append(f'<div class="under"><span class="thread">话题　{escape(value)} ›</span></div>')
             else:
-                out.append(f'<div class="msg"><div class="av">{AVATAR_SVG}</div><div><div class="who">Covey</div>'
+                out.append('<div class="msg"><div class="av">C</div><div><div class="who">Covey</div>'
                            + self.card(value) + "</div></div>")
         return "".join(out)
-
-
-AVATAR_SVG = (
-    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="36" height="36" aria-hidden="true">'
-    '<defs><linearGradient id="avf" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#a06a45"/>'
-    '<stop offset="1" stop-color="#6f4329"/></linearGradient>'
-    '<linearGradient id="avb" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#e2bf96"/>'
-    '<stop offset="1" stop-color="#c9996b"/></linearGradient>'
-    '<clipPath id="avc"><circle cx="256" cy="256" r="256"/></clipPath></defs>'
-    '<circle cx="256" cy="256" r="256" fill="#f4ecdf"/><g clip-path="url(#avc)">'
-    '<g transform="translate(164 52) scale(1.45)">'
-    '<path d="M76 38C96 36 110 46 114 58C118 66 128 67 138 69C160 75 176 92 182 116L198 132L184 140'
-    'C172 172 140 190 102 190C60 190 30 166 30 130C30 106 40 90 50 80C46 76 45 72 46 69L30 64L47 57'
-    'C51 46 62 39 76 38Z" fill="url(#avb)"/>'
-    '<path d="M80 39C80 28 76 19 68 13" fill="none" stroke="#d9b088" stroke-width="5" stroke-linecap="round"/>'
-    '<path d="M68 13C59 5 45 9 47 19C49 28 63 27 68 13Z" fill="#d9b088"/></g>'
-    '<g transform="translate(10 96) scale(1.92)">'
-    '<path d="M76 38C96 36 110 46 114 58C118 66 128 67 138 69C160 75 176 92 182 116L198 132L184 140'
-    'C172 172 140 190 102 190C60 190 30 166 30 130C30 106 40 90 50 80C46 76 45 72 46 69L30 64L47 57'
-    'C51 46 62 39 76 38Z" fill="#f4ecdf" stroke="#f4ecdf" stroke-width="7" stroke-linejoin="round"/>'
-    '<path d="M80 39C80 28 76 19 68 13" fill="none" stroke="#f4ecdf" stroke-width="11" stroke-linecap="round"/>'
-    '<path d="M68 13C59 5 45 9 47 19C49 28 63 27 68 13Z" fill="#f4ecdf" stroke="#f4ecdf" stroke-width="6" stroke-linejoin="round"/>'
-    '<path d="M76 38C96 36 110 46 114 58C118 66 128 67 138 69C160 75 176 92 182 116L198 132L184 140'
-    'C172 172 140 190 102 190C60 190 30 166 30 130C30 106 40 90 50 80C46 76 45 72 46 69L30 64L47 57'
-    'C51 46 62 39 76 38Z" fill="url(#avf)"/>'
-    '<path d="M80 39C80 28 76 19 68 13" fill="none" stroke="#8a5a3b" stroke-width="5" stroke-linecap="round"/>'
-    '<path d="M68 13C59 5 45 9 47 19C49 28 63 27 68 13Z" fill="#8a5a3b"/>'
-    '<path d="M96 112C122 100 154 110 166 134C142 150 112 146 96 112Z" fill="#b07d54"/>'
-    '<circle cx="68" cy="62" r="4.5" fill="#2b1b12"/></g></g></svg>'
-)
 
 
 def demo_page():
@@ -720,8 +712,8 @@ color:#1f2329;-webkit-font-smoothing:antialiased}
 .page{width:620px;padding:22px 20px 14px}
 .time{text-align:center;color:#8f959e;font-size:12px;margin:2px 0 14px}
 .msg{display:flex;gap:10px;margin-bottom:14px;align-items:flex-start}
-.av{flex:none;width:36px;height:36px;border-radius:50%;overflow:hidden;display:flex;align-items:center;justify-content:center}
-.av svg{width:36px;height:36px;display:block}
+.av{flex:none;width:36px;height:36px;border-radius:10px;background:linear-gradient(135deg,#4b52e0,#7c83ff);color:#fff;
+font-weight:700;font-size:19px;display:flex;align-items:center;justify-content:center}
 .who{font-size:12px;color:#646a73;margin:0 0 4px 1px}
 .card{width:500px;background:#fff;border:1px solid #dee0e3;border-radius:10px;overflow:hidden}
 .chead .t{font-weight:600;font-size:16px}.chead .sub{color:#8f959e;font-size:12px;margin-top:2px}

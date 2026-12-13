@@ -11,9 +11,9 @@ import time
 from typing import Any
 import uuid
 
-from covey.app import council_shared
-from covey.app.project import project_loop
+from covey.app import council_shared, project_loop
 from covey.app.runtime import supplement_target_of
+from covey.backends.claude.sessions import ClaudeSessionStore
 from covey.core import model_council as store_mc, model_health, queued_inputs, subagents as core_subagents
 from covey.core.attachments import message_words
 from covey.core.harness import JobCancelled, RunCallbacks, RunInputs, RunRequest, TOOL_LIMIT, normalize_run_result
@@ -110,7 +110,7 @@ def _subagent_prompt(
         others = [x for x in peer_labels if x != label]
         if others:
             peer_note = (
-                f"\n- 注意：用户本次同时 @ 了多个子 Agent（另含：{'、'.join(others)}）。"
+                f"\n- 注意：主人本次同时 @ 了多个子 Agent（另含：{'、'.join(others)}）。"
                 "如需改动文件请保持最小精确改动，避免无关大面积格式化或破坏性操作。"
             )
     limit_note = ""
@@ -123,20 +123,20 @@ def _subagent_prompt(
     header = (
         f"你现在受邀作为本话题的**完整子 Agent**（`@{label}` · {harness_title}）在工作区 `{wdir_str}` 中直接干活。\n"
         "执行准则：\n"
-        "- 你可以读取文件、搜索代码、修改文件和执行终端命令（以本机 Harness 的权限设置为准），请直接针对用户的任务展开调查、编码或测试验证。\n"
+        "- 你可以读取文件、搜索代码、修改文件和执行终端命令（以本机 Harness 的权限设置为准），请直接针对主人的任务展开调查、编码或测试验证。\n"
         "- 当前处于后台非交互子 Agent 模式，**严禁调用提问工具向用户弹窗提问**；遇到细节分支请结合代码做最稳妥的工程判断并在结论中说明。\n"
-        "- 未经用户明确要求，不要执行 `git push`、`git reset --hard` 或删除未跟踪的重要数据。\n"
+        "- 未经主人明确要求，不要执行 `git push`、`git reset --hard` 或删除未跟踪的重要数据。\n"
         "- 操作被本机的 hook 或权限规则拦截时：不要换写法绕过，也不要自己写授权；在结论里单列“被拦的操作”，"
-        "原样写出操作内容、拦截原因和它要求的授权码，由主模型找用户授权后代为执行。"
+        "原样写出操作内容、拦截原因和它要求的授权码，由主模型找主人授权后代为执行。"
         f"{peer_note}{limit_note}\n"
-        "- 完成后请输出清晰结构化的中文结论：做了哪些排查/修改、涉及的文件路径与关键命令验证结果、剩余注意事项（供本话题主模型与用户直接衔接）。"
+        "- 完成后请输出清晰结构化的中文结论：做了哪些排查/修改、涉及的文件路径与关键命令验证结果、剩余注意事项（供本话题主模型与主人直接衔接）。"
     )
     parts = [header, f"# 所属话题：{topic_title or '当前话题'}"]
     if local_facts:
         parts.append(f"## 话题与工作区已知状态\n{local_facts}")
     if history_excerpt:
         parts.append(f"## 话题近期对话上下文\n{history_excerpt}")
-    parts.append(f"## 用户本次交给你的任务\n{user_prompt}")
+    parts.append(f"## 主人本次交给你的任务\n{user_prompt}")
     return "\n\n".join(parts)
 
 
@@ -186,7 +186,7 @@ def _session_record(harness: str, workdir: Path | None, session_id: str) -> str:
         if harness == "codex":
             path = core_subagents.find_codex_rollout(sid)
         elif harness == "claude" and workdir is not None:
-            path = core_subagents.locate_claude_transcript(workdir, sid)
+            path = ClaudeSessionStore().locate(workdir, sid)
         else:
             path = None
     except OSError:  # a record that cannot be found is no record
@@ -212,7 +212,7 @@ def _subagent_handoff_prompt(
         arts = item.get("artifacts") or []
         touched = [str(p) for p in (item.get("touched_files") or ()) if p]
         rpath = str(item.get("rollout_path") or "")
-        st_word = {"completed": "做完", "failed": "执行出错", "interrupted": "停住了"}.get(st, st)
+        st_word = {"completed": "已完成", "failed": "执行出错", "interrupted": "已中断"}.get(st, st)
         head = f"### 子 Agent `@{label}`（{htitle} · {st_word}）"
         body = conc[:6000] if conc else f"（未返回正文结论，状态：{st_word}）"
         meta_lines: list[str] = []
@@ -232,19 +232,19 @@ def _subagent_handoff_prompt(
         running_note = (
             f"仍在运行的子 Agent：{'、'.join(f'`@{name}`' for name in still_running)}。它们可能还在改同一个工作区："
             "现在只核对上面已交回的部分，不要提交、还原或覆盖它们可能正在改的文件；"
-            "它们结束后（完成或出错）会再交接一次，被用户手动停止的不会。\n\n"
+            "它们结束后（完成或出错）会再交接一次，被主人手动停止的不会。\n\n"
         )
     else:
         opening = "其余受邀子 Agent 也已结束，汇报如下：" if later else "受邀子 Agent 已结束，汇报如下："
         running_note = ""
     return (
-        "用户在本话题通过 `@模型` 派发了完整子 Agent 任务，原话如下：\n\n"
+        "主人在本话题通过 `@模型` 派发了完整子 Agent 任务，原话如下：\n\n"
         f"> {user_prompt}\n\n"
         f"{opening}\n\n{joined}\n\n{running_note}"
         "请你作为本话题的主模型，结合工作区当前实际状态（若子 Agent 修改了代码，可先用 `git status` / `git diff` 快速核对）"
-        "向用户给出清晰简明的跟进回复或完成后续收尾，不必大段重复粘贴子 Agent 原文。"
+        "向主人给出清晰简明的跟进回复或完成后续收尾，不必大段重复粘贴子 Agent 原文。"
         "出错或超时的子 Agent 可能把改动停在一半：先核对它动过的文件，再决定保留还是撤回。"
-        "结论里如有“被拦的操作”，向用户说明并在拿到授权后由你执行，不要绕过拦截。"
+        "结论里如有“被拦的操作”，向主人说明并在拿到授权后由你执行，不要绕过拦截。"
     )
 
 
@@ -684,7 +684,7 @@ def _run_one_invited_subagent(
                 # what the Bridge saw it do, so the main model is not left to guess from the worktree.
                 record["status"] = "failed"
                 record["end_reason"] = end_reason(fail_code, str(getattr(outcome, "status", "") or ""))
-                detail = str(res.failure_detail or final_text or council_shared.human_error(fail_code)).strip() or "子 Agent 没做成"
+                detail = str(res.failure_detail or final_text or council_shared.human_error(fail_code)).strip() or "子 Agent 执行失败"
                 wrote = "" if not streamed_body or streamed_body == detail else "结束前它写到这里：\n" + streamed_body[-1000:]
                 record["conclusion"] = "\n\n".join(x for x in (detail[:1200], work_note, wrote) if x)[:3000]
                 agent_turn["status"] = "failed"
@@ -847,7 +847,7 @@ def _run_subagents_batch_bg(
         env.runtime.log(f"model subagent batch {batch_id} handoff failed: {type(exc).__name__}")
     finally:
         # Its handovers are made (a turn of their own, or into one that runs): what the owner queued meanwhile may go
-        # now, behind them (app/web/web_ops.py drain_queued_inputs). Also when all were stopped and there was none.
+        # now, behind them (app/web_ops.py drain_queued_inputs). Also when all were stopped and there was none.
         _batch_ended(topic_id)
         council_shared.notify_sync(on_update)
 
@@ -905,7 +905,7 @@ def _hand_over(
         except SteerRefused:
             pass
     if any(steering.steer_stage(j) != "ended" for j in topic_jobs):
-        # At the head: what the owner queued while the subagents ran goes after their handover (app/web/web_ops.py say).
+        # At the head: what the owner queued while the subagents ran goes after their handover (app/web_ops.py say).
         ts = time.time()
         queued_inputs.put_back(state, topic_id, {"id": f"q-{handoff_msg_id}", "text": handoff_prompt, "created_at": ts,
                                                  "updated_at": ts}, 0)
@@ -945,7 +945,7 @@ def start_model_subagents(
 ) -> str:
     """Validate and launch 1–6 @-mentioned models as full read-write subagents in ``topic_id``."""
     from covey.app.launch_models import available_models
-    from covey.app.web.web_launch import base_app
+    from covey.app.web_launch import base_app
     from covey.core.menu_choice import tiers
 
     clean_text = str(text or "").strip()

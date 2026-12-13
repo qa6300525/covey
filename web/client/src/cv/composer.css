@@ -1,57 +1,37 @@
 /* 输入框（T616）：长高、放大、预览、附件小卡、配置栏的换配置面板。颜色只用 token */
-
-/* 长高由 Composer 按内容算（上限按对话区的高），这里放开旧的 160px。
-   兜底：输入框是一列，最高到对话区的高，编辑区先缩、按钮栏和附件卡不缩，所以按钮栏总在看得见的地方（T616 17:30） */
 .cv div.composer{display:flex;flex-direction:column;flex:0 1 auto;min-height:0;max-height:calc(100% - 44px)}
 .cv div.composer>textarea,.cv div.composer>.cp-richbox{flex:1 1 auto;min-height:24px}
-.cv div.composer>.bar,.cv div.composer>.cp-atts,.cv div.composer>.lx-line,.cv div.composer>.lx-hint,.cv div.composer>.rm-top,.cv div.composer>.rm-ref{flex:none}
+.cv div.composer>.bar,.cv div.composer>.cp-atts,.cv div.composer>.lx-line,.cv div.composer>.lx-hint{flex:none}
 .cv div.composer textarea{max-height:none;min-height:24px;color:var(--t1)}
 .cv div.composer textarea.big{resize:none}
 .cv div.mcomp textarea{max-height:none}
 .cv .composer.drag{outline:2px dashed color-mix(in srgb,var(--a1) 70%,transparent);outline-offset:2px}
 .cv .mcomp.drag .in{outline:2px dashed color-mix(in srgb,var(--a1) 70%,transparent)}
 .cv .cp-drop{position:absolute;inset:0;border-radius:14px;display:grid;place-items:center;background:color-mix(in srgb,var(--s1) 82%,transparent);color:var(--t1);font-size:13px;pointer-events:none}
-
-/* 底栏左右分栏：右侧操作区永不收缩换行，左侧信息区按空间优先级省略 */
-.cv .composer .bar{min-width:0;justify-content:space-between;container-type:inline-size;container-name:composer-bar}
-.cv .composer .bar .cp-left{display:flex;align-items:center;gap:6px;flex:1 1 0;min-width:0}
-.cv .composer .bar .cp-right{display:flex;align-items:center;gap:6px;flex:none}
+.cv .composer .bar{min-width:0}
 .cv .cp-ic{width:28px;height:28px;flex:none;display:grid;place-items:center;border-radius:8px;border:0;background:transparent;color:var(--t2);cursor:pointer}
 .cv .cp-ic svg{width:16px;height:16px}
-.cv .cp-ic:hover:not(:disabled){background:var(--s3);color:var(--t1)}
+@media (hover:hover){.cv .cp-ic:hover:not(:disabled){background:var(--s3);color:var(--t1)}}
 .cv .cp-ic.on{background:color-mix(in srgb,var(--a1) 18%,transparent);color:var(--t1)}
 .cv .cp-ic:disabled{opacity:.4;cursor:not-allowed}
+.cv .stopb{flex:none;white-space:nowrap}
+.cv .stopb svg{flex:none}
+.cv .stopb:disabled,.cv .stopb.stopping{opacity:.65;cursor:wait}
 .cv .mcomp .pl:disabled{opacity:.4}
 .cv .cp-extra{flex:none;white-space:nowrap}
-.cv .cp-extra-solo{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.cv .cp-chip:empty{display:none}
-/* 上下文用量（T753）：字前面一条 32px 的细条，过八成变橙（快满了，下一轮可能先压缩） */
-.cv .cp-ctx{display:inline-flex;align-items:center;gap:6px}
-.cv .cp-ctxbar{width:32px;height:4px;border-radius:2px;background:rgba(255,255,255,.16);overflow:hidden;flex:none}
-.cv.light .cp-ctxbar{background:rgba(20,25,45,.12)}
-.cv .cp-ctxbar i{display:block;height:100%;border-radius:inherit;background:var(--a1)}
-.cv .cp-ctxbar.full i{background:var(--wait)}
-
-/* 预览：和编辑区同样的位置，按你说的话的样子画 */
-/* 边写边渲染的编辑区（RichText）：和原来的文字框一样大小、行高；里面按“你说的话”的样子画 */
 .cv .cp-richbox{min-height:24px;overflow-y:auto;cursor:text;color:var(--t1)}
 .cv .mcomp .cp-richbox{width:100%;max-height:30vh}
-/* 手机那一行（+、输入框、发送）：输入框可以比里面最长的一段字窄。@ 胶囊不折行，按百分比截断的宽度在算“最窄能多窄”时不算数，
-   不加这两个 min-width，长胶囊会把输入框连同整页撑出屏幕（T720） */
-.cv .mcomp .in,.cv .mcomp .cp-richbox{min-width:0}
-/* 编辑区挂着 .prose（排版插件默认 max-width:65ch）：放开宽度，正文铺满输入框（普通、放大、手机都一样） */
 .cv .cp-rich{max-width:none;outline:0;min-height:24px;padding:2px;line-height:1.6;font-size:inherit;color:var(--t1);white-space:pre-wrap;overflow-wrap:anywhere;caret-color:var(--a1)}
 .cv .mcomp .cp-rich{padding:0;line-height:1.5}
 .cv .cp-rich>*{margin:0}
 .cv .cp-rich p{margin:0}
 .cv .cp-rich p+p,.cv .cp-rich p+ul,.cv .cp-rich p+ol,.cv .cp-rich ul+p,.cv .cp-rich ol+p{margin-top:4px}
-.cv .cp-rich ul,.cv .cp-rich ol{margin:2px 0;padding-left:20px}
+.cv .cp-rich ul,.cv .cp-rich ol{margin:2px 0;padding-left:22px}
 .cv .cp-rich ul{list-style:disc}
 .cv .cp-rich ol{list-style:decimal}
 .cv .cp-rich li{margin:1px 0}
 .cv .cp-rich li>p{margin:0}
-/* 标题要一眼看得出是标题，不只是加粗：字号逐级放大 */
-.cv .cp-rich h1,.cv .cp-rich h2,.cv .cp-rich h3,.cv .cp-rich h4{font-weight:600;line-height:1.4;margin:6px 0 2px}
+.cv .cp-rich h1,.cv .cp-rich h2,.cv .cp-rich h3,.cv .cp-rich h4{font-weight:650;line-height:1.4;margin:6px 0 2px}
 .cv .cp-rich h1{font-size:1.35em}
 .cv .cp-rich h2{font-size:1.2em}
 .cv .cp-rich h3{font-size:1.08em}
@@ -63,15 +43,13 @@
 .cv .cp-rich hr{border:0;border-top:1px solid var(--line2);margin:8px 0}
 .cv .cp-rich ul[data-type="taskList"]{list-style:none;padding-left:2px}
 .cv .cp-rich ul[data-type="taskList"] li{display:flex;align-items:flex-start;gap:6px}
-.cv .cp-rich ul[data-type="taskList"] li>label{flex:none;margin-top:4px}
+.cv .cp-rich ul[data-type="taskList"] li>label{flex:none;margin-top:3px}
 .cv .cp-rich ul[data-type="taskList"] li>div{flex:1;min-width:0}
 .cv .cp-rich p.is-editor-empty:first-child::before{content:attr(data-placeholder);float:left;height:0;color:var(--t3);pointer-events:none}
-
-/* 附件小卡 */
 .cv .cp-atts{display:flex;flex-wrap:wrap;gap:8px;padding:2px 0 8px}
 .cv .mcatts{margin:0 10px 6px}
 .cv .mcatts .cp-atts{padding:0}
-.cv .cp-att{position:relative;display:flex;align-items:center;gap:8px;max-width:240px;padding:4px 6px 4px 4px;border-radius:10px;border:1px solid var(--line2);background:var(--s2);overflow:hidden}
+.cv .cp-att{position:relative;display:flex;align-items:center;gap:8px;max-width:240px;padding:5px 6px 5px 5px;border-radius:10px;border:1px solid var(--line2);background:var(--s2);overflow:hidden}
 .cv .cp-att.bad{border-color:color-mix(in srgb,var(--fail) 55%,transparent)}
 .cv .cp-open{flex:none;padding:0;border:0;background:transparent;border-radius:7px;cursor:zoom-in;line-height:0}
 .cv .cp-open:focus-visible{outline:2px solid var(--a1);outline-offset:1px}
@@ -82,13 +60,10 @@
 .cv .cp-name{font-size:12px;color:var(--t1);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .cv .cp-size{font-size:11px;color:var(--t3);white-space:nowrap}
 .cv .cp-att.bad .cp-size{color:var(--fail)}
-.cv .cp-x{width:24px;height:24px;flex:none;display:grid;place-items:center;border:0;border-radius:6px;background:transparent;color:var(--t3);cursor:pointer}
-@media (max-width:767px),(pointer:coarse){.cv .cp-x{width:44px;height:44px}}
-.cv .cp-x:hover{background:var(--s3);color:var(--t1)}
+.cv .cp-x{width:22px;height:22px;flex:none;display:grid;place-items:center;border:0;border-radius:6px;background:transparent;color:var(--t3);cursor:pointer}
+@media (hover:hover){.cv .cp-x:hover{background:var(--s3);color:var(--t1)}}
 .cv .cp-x svg{width:13px;height:13px}
-.cv .cp-bar{position:absolute;left:0;bottom:0;height:2px;background:var(--a1)}
-
-/* 你说的话：Markdown，换行照写的保留，留白收紧 */
+.cv .cp-bar{position:absolute;left:0;bottom:0;height:2px;background:var(--a1);transition:width .2s}
 .cv .mdans.mdsaid{margin:0;padding:0;max-width:none}
 .cv .mdsaid .prose{font-size:inherit;line-height:1.6;color:inherit}
 .cv .mdsaid p{margin:0 0 6px;line-height:1.6;color:inherit}
@@ -97,96 +72,54 @@
 .cv .mdsaid h1,.cv .mdsaid h2,.cv .mdsaid h3,.cv .mdsaid h4{font-size:inherit;margin:4px 0}
 .cv .mdsaid pre{margin:4px 0 6px}
 .cv .mdsaid .prose>:last-child{margin-bottom:0}
-/* 气泡正文按内容宽度排：一行放得下时和时间同一行，放不下就占满整行、时间换到下一行靠右（见 covey.css .um） */
 .cv .um-tx{flex:1 1 auto;min-width:0;overflow-wrap:anywhere}
 .cv .um-files{display:flex;flex-wrap:wrap;gap:6px;margin-top:4px}
 .cv .um-file{display:inline-flex;align-items:center;gap:4px;font-size:12px;color:var(--t2);padding:1px 8px;border-radius:999px;border:1px solid var(--line2)}
 .cv .um-file svg{width:12px;height:12px}
-
-/* 配置栏：点开换配置。面板浮在输入框上面，和输入框一样宽 */
-.cv .cfg{flex:0 1 auto;min-width:0;display:inline-flex}
-.cv .cfg-ro{flex:0 1 auto;min-width:0;max-width:100%;display:inline-flex;align-items:center;overflow:hidden;white-space:nowrap}
-.cv .cfg-btn{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:100%;padding:4px 8px;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--t3);font-size:12px;cursor:pointer}
-.cv .cfg-btn:hover,.cv .cfg-btn.on{border-color:var(--line2);background:var(--s2);color:var(--t1)}
+.cv .cfg{flex:0 1 auto;min-width:0;max-width:100%;display:inline-flex}
+.cv .cfg-ro{display:inline-flex;align-items:center;gap:6px;min-width:0;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cv .cfg-node{display:inline-flex;align-items:center;gap:3px;flex:none;padding:1px 6px;border-radius:999px;border:1px solid var(--line2);background:var(--s2);color:var(--t2);font-size:11px;font-weight:500;line-height:1.4;white-space:nowrap}
+.cv .cfg-node svg{width:11px;height:11px;flex:none;opacity:.8}
+.cv .cfg-node.peer{border-color:color-mix(in srgb,var(--a1) 38%,var(--line2));background:color-mix(in srgb,var(--a1) 10%,var(--s2));color:var(--a1)}
+.cv .cfg-btn{display:inline-flex;align-items:center;gap:4px;min-width:0;max-width:100%;padding:3px 8px;border-radius:8px;border:1px solid transparent;background:transparent;color:var(--t3);font-size:12px;cursor:pointer}
+.cv .cfg-btn.on{border-color:var(--line2);background:var(--s2);color:var(--t1)}
+@media (hover:hover){.cv .cfg-btn:hover{border-color:var(--line2);background:var(--s2);color:var(--t1)}}
 .cv .cfg-btn svg{width:14px;height:14px;flex:none}
-.cv .cfg-tx{display:flex;flex:0 1 auto;min-width:0;overflow:hidden;white-space:nowrap}
-/* 放不下时先截前一段（主目录 x / 仓库 a、b），Harness 和模型名那段留全；只有它自己都放不下才截它 */
-.cv .cfg-where{flex:0 1 auto;min-width:0;overflow:hidden;text-overflow:ellipsis}
-.cv .cfg-eng{flex:0 0 auto;max-width:100%;overflow:hidden;text-overflow:ellipsis}
-.cv .cfg-pop{position:absolute;left:0;right:0;bottom:calc(100% + 8px);z-index:30;max-height:min(70vh,620px);overflow-y:auto;border-radius:12px;border:1px solid var(--line2);background:var(--s1);box-shadow:0 18px 48px -12px rgba(0,0,0,.55);padding:10px 12px 0}
+.cv .cfg-tx{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cv .cfg-pop{position:absolute;left:0;right:0;bottom:calc(100% + 8px);z-index:30;max-height:min(70vh,620px);overflow-y:auto;border-radius:12px;border:1px solid var(--line2);background:var(--s1);box-shadow:0 18px 48px -12px rgba(0,0,0,.55);padding:10px 14px 8px}
 .cv .cfg-head{display:flex;align-items:baseline;gap:10px;padding:0 0 6px;font-size:13px;color:var(--t1)}
 .cv .cfg-head .t3{font-size:12px}
 .cv .cfg-pop .lx-panel{padding:0;border:0;background:transparent}
-/* 放不下时中间那几行滚动，「取消」「确认更换」那一行贴在面板底上：矮屏上选了模型、说明变长也看得见确认（T833，照 fork Wyu981011/covey 的 1ca78f3） */
-.cv .cfg-foot{position:sticky;bottom:0;z-index:1;display:flex;align-items:center;gap:8px;padding:10px 0;border-top:1px solid var(--line);background:var(--s1)}
+.cv .cfg-foot{display:flex;align-items:center;gap:8px;padding:10px 0 2px;border-top:1px solid var(--line)}
 .cv .cfg-note{flex:1;min-width:0;font-size:12px;line-height:1.5;color:var(--t3)}
 .cv .cfg-note .bad{color:var(--fail)}
 .cv .cfg-note .warn{color:var(--wait)}
 .cv .mcfg{position:relative;margin:0 10px 4px}
 .cv .mcfg .cfg-pop{bottom:calc(100% + 6px);max-height:60vh}
-/* 打开后由 ConfigBar 按输入框的框固定定位（T789）：对话区是 overflow:hidden，放大编辑、输入框长高时上面放不下，absolute 会被裁掉上半截。
-   left、width、bottom 和 --room（输入框上沿到视口顶）写在 style 上 */
-.cv .cfg-pop.fixed{position:fixed;right:auto;max-height:min(70vh,620px,var(--room,100vh))}
-.cv .mcfg .cfg-pop.fixed{max-height:min(60vh,var(--room,100vh))}
-
 @media (max-width:767px){
   .cv .cfg-foot{flex-wrap:wrap}
   .cv .cfg-note{flex:1 1 100%}
 }
-/* 手机（输入区底座里）：换配置是贴底的整宽抽屉，后面一层遮罩，和设置里选模型的弹层（.st-popx）同一个样子（T1156）。
-   原来按配置栏那一格的框定位，只有屏宽的 2/3，选项被截成“A…”“Antigr…”；格子一行一项见 settings.css 的窄容器那条 */
-.cv .cfg-scrim{position:fixed;inset:0;z-index:60;background:rgba(0,0,0,.45);animation:cv-fade-in .18s ease both}
-.cv.light .cfg-scrim{background:rgba(15,18,30,.28)}
-@keyframes cfg-sheet-in{from{transform:translateY(24px);opacity:0}to{transform:none;opacity:1}}
-.cv .cfg-pop.sheet{position:fixed;left:0;right:0;bottom:0;z-index:61;width:auto;max-width:560px;margin:0 auto;max-height:86vh;max-height:86dvh;overscroll-behavior:contain;
-  border-width:1px 0 0;border-radius:16px 16px 0 0;padding:16px 16px 0;box-shadow:0 -18px 48px -12px rgba(0,0,0,.5);animation:cfg-sheet-in .2s var(--ease) both}
-.cv.light .cfg-pop.sheet{box-shadow:0 -12px 40px -12px rgba(20,25,45,.28)}
-@media (min-width:768px){.cv .cfg-pop.sheet{border-width:1px 1px 0}}
-.cv .cfg-pop.sheet .cfg-head{padding:0 2px 12px;font-size:16px}
-.cv .cfg-pop.sheet .cfg-head .t3{font-size:12px}
-.cv .cfg-pop.sheet .st-gr.cfg{gap:8px;padding-top:0}
-.cv .cfg-pop.sheet .st-gr.cfg>.st-cell{min-height:46px;padding:0 4px 0 12px;border-radius:10px}
-.cv .cfg-pop.sheet .st-gr.cfg>.st-cell .lx-l{font-size:13px}
-.cv .cfg-pop.sheet .st-gr.cfg>.st-cell .st-sel,.cv .cfg-pop.sheet .st-gr.cfg>.st-cell .st-one{height:44px;line-height:44px;font-size:16px}
-.cv .cfg-pop.sheet .cfg-foot{margin-top:4px;padding:10px 0 calc(12px + var(--sa-b));gap:10px}
-.cv .cfg-pop.sheet .cfg-note{font-size:12px}
-.cv .cfg-pop.sheet .cfg-foot .btn{flex:1 1 0;justify-content:center;height:42px;font-size:14px;border-radius:10px}
-
-/* 勾选清单：只画勾选框，不再画圆点 */
 .cv .mdsaid li.task-list-item{list-style:none}
 .cv .mdsaid li.task-list-item::before{display:none}
 .cv .mdsaid ul.contains-task-list{padding-left:4px}
 .cv .mdsaid li.task-list-item input{margin:0 6px 0 0;vertical-align:-2px}
-/* 输入框 = 主框 + 底座（T753，学 Copilot、Kimi）：下沿那一行（工作区、模型、上下文、按钮）铺浅灰底，像从主框下面长出来；圆角放大 */
-/* 输入框不裁里面的东西（不写 overflow:hidden）：换配置面板（.cfg-pop）、由谁汇总的菜单（.rc-menu）都从底座往上浮出输入框，
-   裁了就是点开箭头翻上、面板看不见（T789）。底座按外框圆角自己收边（外框 18px 减 1px 边框） */
-.cv:not(.m) .composer{border-radius:18px}
-.cv:not(.m) .composer .bar{background:var(--s2);border-top:1px solid var(--line);margin:8px -12px -8px;padding:6px 12px;border-radius:0 0 17px 17px}
-.cv:not(.m) .composer .cp-drop{border-radius:17px}
-.cv:not(.m) .composer .send{border-radius:50%}
-
-/* 运行中排队发送钮（v72）：克制的次要按钮，放在主发送钮左侧，不抢主按钮视觉重点 */
-.cv .cp-qbtn{height:30px;padding:0 10px;border-radius:9px;border:1px solid var(--line2);background:var(--s1);color:var(--t2);font-size:12px;font-weight:500;display:inline-flex;align-items:center;gap:6px;cursor:pointer;flex:none;white-space:nowrap}
-.cv .cp-qbtn svg{width:13px;height:13px;flex:none;opacity:.85}
-.cv .cp-qbtn:hover:not(:disabled){background:var(--s3);color:var(--t1);border-color:color-mix(in srgb,var(--a1) 45%,var(--line2))}
-.cv .cp-qbtn:disabled{opacity:.42;cursor:not-allowed}
-.cv .cp-qkbd{flex:none;font-family:var(--mono,monospace);font-size:11px;line-height:1;padding:2px 4px;border-radius:4px;background:var(--s2);color:var(--t3);border:1px solid var(--line)}
-.cv .cp-qbtn:hover:not(:disabled) .cp-qkbd{color:var(--t2)}
-.cv .cp-qbtn.m{height:36px;padding:0 10px;gap:4px;border-radius:999px;font-size:13px}
-/* 桌面运行中底栏渐进降级：优先保住右侧操作按钮与模型名，空间不足时依次收起次要提示 */
-.cv .composer .bar:has(.cp-chip .rc) .cfg-busy-note{display:none}
-.cv .composer .bar:has(.stopb):has(.cp-qbtn) .cfg-where{display:none}
-@container composer-bar (max-width:720px){
-  .cv .composer .bar .cfg-busy-note{display:none}
+.cv .cp-qmode{display:inline-flex;align-items:center;padding:2px;border-radius:8px;border:1px solid var(--line2);background:var(--s2);gap:2px;flex:none}
+.cv .cp-qmode button{border:0;border-radius:6px;background:transparent;color:var(--t3);font-size:11.5px;line-height:20px;padding:0 8px;cursor:pointer;white-space:nowrap}
+@media (hover:hover){.cv .cp-qmode button:hover{color:var(--t1)}}
+.cv .cp-qmode button.on{background:var(--s1);color:var(--t1);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.18)}
+.cv .mcqmode{display:flex;justify-content:flex-end;margin:0 12px 4px}
+.cv .cp-slash{position:absolute;left:0;right:0;bottom:calc(100% + 6px);z-index:35;border:1px solid var(--line2);border-radius:10px;background:var(--s1);box-shadow:0 14px 40px -10px rgba(0,0,0,.45);overflow:hidden}
+.cv .lx-newbox .cp-slash{top:calc(100% + 6px);bottom:auto}
+.cv .cp-slash-h{display:flex;align-items:center;justify-content:space-between;padding:6px 10px;border-bottom:1px solid var(--line);font-size:11px;color:var(--t2)}
+.cv .cp-slash-list{max-height:260px;overflow-y:auto;padding:4px}
+.cv .cp-slash-item{display:flex;align-items:center;gap:8px;width:100%;padding:6px 8px;border:0;border-radius:7px;background:transparent;color:var(--t1);font-size:12.5px;text-align:left;cursor:pointer;min-width:0}
+.cv .cp-slash-item.on{background:var(--hover)}
+@media (hover:hover){.cv .cp-slash-item:hover{background:var(--hover)}}
+.cv .cp-slash-lbl{flex:none;font-family:var(--mono,monospace);font-weight:600;color:var(--accent-t)}
+.cv .cp-slash-tag{flex:none;font-size:10.5px;padding:0 6px;border-radius:999px;background:var(--s2);color:var(--t3);line-height:18px}
+.cv .cp-slash-tag.command{color:var(--st-running)}
+.cv .cp-slash-desc{min-width:0;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:12px;color:var(--t2)}
+@media (max-width:767px){
+  .cv .cp-slash,.cv .lx-newbox .cp-slash{position:relative;top:auto;bottom:auto;margin:0 10px 6px}
 }
-@container composer-bar (max-width:660px){
-  .cv .composer .bar .cp-qkbd{display:none}
-  .cv .composer .bar .cp-ctxbar{display:none}
-}
-@container composer-bar (max-width:560px){
-  .cv .composer .bar :is(.cfg,.cfg-ro)~.cp-extra{display:none}
-}
-@container composer-bar (max-width:440px){
-  .cv .composer .bar .cp-right .cp-ic{display:none}
-}
-

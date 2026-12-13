@@ -1,5 +1,5 @@
-"""Backend doubles: generic fake backends, the Codex App Server RPC and synthetic
-Claude CLI rows (an extension's Harness keeps its own doubles in its tests).
+"""Backend doubles: generic fake backends, the Codex App Server RPC, synthetic
+Claude CLI rows and MASO SDK messages.
 
 Every double replaces the model process only; the adapters and the shared
 worker that consume them are the production code.
@@ -44,12 +44,13 @@ class FakeBackend(BackendRuntime):
 
 
 class InstructedBackend(FakeBackend):
-    """A FakeBackend with a system channel: also records each turn's ``request.instructions``
+    """A FakeBackend with a system channel: also records each turn's ``request.instructions`` and ``user_message``
     and, given ``sid``, reports that native session as the turn's."""
 
     def __init__(self, note: str = "", sid: str | None = None) -> None:
         super().__init__(note)
         self.instructions: list[str] = []
+        self.user_messages: list[str | None] = []
         self.sid = sid
 
     def capabilities(self, ctx):
@@ -57,6 +58,7 @@ class InstructedBackend(FakeBackend):
 
     def run(self, request):
         self.instructions.append(request.instructions)
+        self.user_messages.append(request.user_message)
         if self.sid:
             request.observers.session(self.sid)
         self.prompts.append(request.prompt)
@@ -135,8 +137,6 @@ class FakeRpc(AppServer):
         self.accepting_input = True
         self.reply_state = None
         self.input_ids = []
-        self.steers_pending = []
-        self.steers_seen = []
         self.control_error = False
         self.cleanup_confirmed = False
         self.thread_id = self.turn_id = ""
@@ -240,9 +240,7 @@ class ScriptedClaudeProcess:
     - ``*-hang``: the CLI never exits after its input closes (Claude Code's settle wait runs out):
       ``settled-hang`` after ``success``; ``late-turn-hang`` after ``success`` and one more turn that
       replies "Late reply" once input closed; ``unfinished-hang`` after ``success`` and a turn that
-      never ends; ``rate-limited-hang`` after a turn that ends on an API 429; ``woken-subagent-hang`` as
-      task #15262 ran: the turn's background subagent ended before the result, and once input closed a
-      notification queued in the turn wakes it (its SubagentStart hook, its rows, its task's progress).
+      never ends; ``rate-limited-hang`` after a turn that ends on an API 429.
     - ``queued-after-failure``: as task #1556 ran on a gateway: the turn shows "First part", fails with
       an API 502 5 s later, and only then does the CLI take up a supplement sent meanwhile; that
       turn replies "Final after supplement" 30 s later. ``queue-lost-after-failure``: the same, but the
@@ -271,9 +269,8 @@ class ScriptedClaudeProcess:
         self.rows = []  # (due, row), in order
         self.rows_sent = False
         self.ended = False
-        self.input_closed = False
 
-    def initialize(self, hooks=None, on_queue=None):
+    def initialize(self, hooks=None):
         self.hooks = hooks  # backends/claude/hooks.py registration, as the real process sends it.
         return {}
 
@@ -289,9 +286,6 @@ class ScriptedClaudeProcess:
             raise subprocess.TimeoutExpired("claude", 0)
 
     def send(self, row):
-        from covey.backends.claude.process import transport_error
-        if self.input_closed:  # As the real one: nothing is written once its input is closed.
-            raise transport_error("process_closed")
         if row.get("type") != "user":
             return
         now = self.clock.monotonic()
@@ -320,14 +314,6 @@ class ScriptedClaudeProcess:
                 result(uuid="result-1", is_error=True, terminal_reason="api_error", stop_reason="stop_sequence",
                        api_error_status=429, result="API Error: 429"), idle)]
             return
-        if self.scenario == "woken-subagent-hang":
-            self.rows += [(now, row) for row in (
-                running, {"type": "assistant", "session_id": SID, "uuid": "spawn", "message": {"id": "spawn", "content": [
-                    {"type": "tool_use", "id": "agent-1-call", "name": "Agent", "input": {"run_in_background": True}}]}},
-                {"type": "system", "subtype": "task_started", "session_id": SID, "task_id": "agent-1",
-                 "tool_use_id": "agent-1-call"},
-                {"type": "system", "subtype": "task_notification", "session_id": SID, "task_id": "agent-1",
-                 "tool_use_id": "agent-1-call", "status": "completed"})]
         if not self.scenario.startswith("background-"):
             self.rows += [(now, row) for row in (running, assistant("Complete answer", "answer-1"),
                                                  result(uuid="result-1"), idle)]
@@ -369,16 +355,6 @@ class ScriptedClaudeProcess:
         return None
 
     def end_input(self):
-        self.input_closed = True
-        if self.scenario == "woken-subagent-hang":
-            now = self.clock.monotonic()
-            self.rows += [(now, row) for row in (
-                {"type": "control_request", "request_id": "hook-late", "request": {
-                    "subtype": "hook_callback", "callback_id": "covey_subagent_start",
-                    "input": {"hook_event_name": "SubagentStart", "agent_type": "opus55-analyst"}}},
-                {"type": "system", "subtype": "task_progress", "session_id": SID, "task_id": "agent-1",
-                 "tool_use_id": "agent-1-call"},
-                {**assistant("Nothing left to do", "woken"), "parent_tool_use_id": "agent-1-call"})]
         late = {"late-turn-hang": [assistant("Late reply", "late"), result(uuid="result-late", result="Late reply")],
                 "unfinished-hang": []}.get(self.scenario)
         if late is not None:
@@ -394,3 +370,16 @@ class ScriptedClaudeProcess:
     def close(self):
         self.ended = True
         return True
+
+
+# MASO SDK.
+
+class Unreadable:
+    def __getattribute__(self, name):
+        raise AssertionError("non-public data was accessed")
+
+
+def maso_message(message_id, text, *, tools=False, role="assistant", finish_reason="end_turn"):
+    return SimpleNamespace(id=message_id, role=role, content=text,
+                           tool_calls=[Unreadable()] if tools else [],
+                           extra={"finish_reason": finish_reason, "reasoning_content": Unreadable()})

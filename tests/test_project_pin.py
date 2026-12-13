@@ -7,8 +7,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from covey.app.project import project_loop
-from covey.app.web import web_collect, web_ops
+from covey.app import project_loop, web_collect, web_ops
 from covey.core import projects, web_sync
 
 
@@ -20,13 +19,7 @@ class _FakeAccess:
     def is_owner(self, open_id):
         return self._owner
 
-    def owner_id(self):
-        return "ou_owner"
-
     def owner_chat(self):
-        return self._chat
-
-    def owner_space(self):
         return self._chat
 
 

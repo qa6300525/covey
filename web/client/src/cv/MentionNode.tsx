@@ -1,33 +1,63 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import { Node } from '@tiptap/core';
 import { NodeViewWrapper, ReactNodeViewRenderer, type ReactNodeViewProps } from '@tiptap/react';
 import { Check, Crown, X } from 'lucide-react';
 import type { MentionInfo } from './collab';
-import { mentionToken, pillText, tokenAtStart, type MentionAttrs } from './mention';
+import { mentionToken, tokenAtStart, type MentionAttrs } from './mention';
 import { Who } from './RoomBits';
 import './collab.css';
 
 /* 正文里的 @ 胶囊：TipTap 的行内原子节点（整块选中、整块删除），Markdown 里存成 [@T586](covey-mention:<key>)（cv/mention.ts） */
 
-import { clearMentionEnv, onMentionRequest, requestMention, setMentionEnv, useEnv, type Env } from './mentionEnv';
-import { usePaneFocused, usePaneId } from './PaneContext';
+/** 输入框外面告诉胶囊的：每位现在是什么样、谁是汇总方、点胶囊菜单能做什么 */
+interface Env {
+  info: ReadonlyMap<string, MentionInfo>;
+  /** 多人协作时当前的汇总方（带“汇总”角标）；没有就是 null */
+  summarizer: string | null;
+  /** 胶囊菜单里能不能“设为汇总方”（多人协作或管家归口时才有意义） */
+  canSet: boolean;
+  setIntegrator: (key: string) => void;
+  remove: (key: string) => void;
+}
 
-/* 环境和请求在 mentionEnv.ts（不依赖 TipTap）；这里转一下，老的引用照旧 */
-export { clearMentionEnv, onMentionRequest, requestMention, setMentionEnv };
+const NONE: Env = { info: new Map(), summarizer: null, canSet: false, setIntegrator: () => undefined, remove: () => undefined };
+let env: Env = NONE;
+const subs = new Set<() => void>();
+const subscribe = (fn: () => void): (() => void) => {
+  subs.add(fn);
+  return () => subs.delete(fn);
+};
 
+/** 换一份环境（只在有变化时通知，免得每次重画都重画所有胶囊） */
+export function setMentionEnv(next: Env): void {
+  if (env.info === next.info && env.summarizer === next.summarizer && env.canSet === next.canSet
+    && env.setIntegrator === next.setIntegrator && env.remove === next.remove) return;
+  env = next;
+  subs.forEach((f: () => void) => f());
+}
+export const clearMentionEnv = (): void => setMentionEnv(NONE);
+const useEnv = (): Env => useSyncExternalStore(subscribe, () => env, () => NONE);
+
+/** 顶栏「成员」和别处要往输入框插胶囊时，用这个递过去（输入框是唯一的接收方） */
+type Request = (attrs: MentionAttrs) => void;
+const requests = new Set<Request>();
+export const onMentionRequest = (fn: Request): (() => void) => {
+  requests.add(fn);
+  return () => requests.delete(fn);
+};
+export const requestMention = (attrs: MentionAttrs): void => requests.forEach((f: Request) => f(attrs));
 
 /** 点正文里的胶囊弹出的小菜单：设为汇总方、移出这次（删掉正文里它的所有 @） */
-const MentionMenu: React.FC<{ at: DOMRect; info: MentionInfo; summarizer: boolean; canSet: boolean; paneId: string; onClose: () => void }> = ({ at, info, summarizer, canSet, paneId, onClose }) => {
-  const e: Env = useEnv(paneId);
-  const paneFocused: boolean = usePaneFocused();
+const MentionMenu: React.FC<{ at: DOMRect; info: MentionInfo; summarizer: boolean; canSet: boolean; onClose: () => void }> = ({ at, info, summarizer, canSet, onClose }) => {
+  const e: Env = useEnv();
   const box = useRef<HTMLDivElement>(null);
   useEffect(() => {
     const away = (ev: MouseEvent): void => {
       if (!box.current?.contains(ev.target as globalThis.Node)) onClose();
     };
     const esc = (ev: KeyboardEvent): void => {
-      if (ev.key === 'Escape' && paneFocused) onClose();
+      if (ev.key === 'Escape') onClose();
     };
     document.addEventListener('mousedown', away);
     document.addEventListener('keydown', esc);
@@ -35,7 +65,7 @@ const MentionMenu: React.FC<{ at: DOMRect; info: MentionInfo; summarizer: boolea
       document.removeEventListener('mousedown', away);
       document.removeEventListener('keydown', esc);
     };
-  }, [onClose, paneFocused]);
+  }, [onClose]);
   const width = 220;
   const left: number = Math.max(8, Math.min(at.left, window.innerWidth - width - 8));
   const below: boolean = at.top < 150;
@@ -63,23 +93,19 @@ const MentionMenu: React.FC<{ at: DOMRect; info: MentionInfo; summarizer: boolea
 };
 
 const MentionView: React.FC<ReactNodeViewProps> = ({ node, selected }) => {
-  const paneId: string = usePaneId();
-  const e: Env = useEnv(paneId);
+  const e: Env = useEnv();
   const a = node.attrs as MentionAttrs;
   const known: MentionInfo | undefined = e.info.get(a.key);
   const info: MentionInfo = known ?? { key: a.key, kind: a.kind, label: a.label, ...(a.avatar ? { avatar: a.avatar } : {}), number: a.number ?? null };
   const sum: boolean = e.summarizer === a.key;
-  // 话题的 T 号已经在头像上，名字写标题；负责人是专项名加“负责人”（太长只截专项名）；管家写名字。悬停看全名
-  const { name, role, full } = pillText(info);
+  // 话题的 T 号已经在头像上，名字写标题；管家、负责人写名字
+  const shownName: string = info.kind === 'topic' ? info.title ?? '' : info.label;
   const [at, setAt] = useState<DOMRect | null>(null);
   const close = React.useCallback(() => setAt(null), []);
   return (
     <NodeViewWrapper
       as="span"
       className={`mn ${info.kind}${selected ? ' sel' : ''}${sum ? ' sum' : ''}`}
-      // TipTap 给这层写了行内 white-space:normal，样式表里的 nowrap 盖不过它，长名字就折成几行（T720）
-      style={{ whiteSpace: 'nowrap' }}
-      title={sum ? `${full} · 汇总方` : full}
       data-mention={a.key}
       data-testid="mention-pill"
       contentEditable={false}
@@ -89,10 +115,9 @@ const MentionView: React.FC<ReactNodeViewProps> = ({ node, selected }) => {
       onClick={(ev: React.MouseEvent<HTMLElement>) => setAt(at ? null : ev.currentTarget.getBoundingClientRect())}
     >
       <Who info={info} bare />
-      {name ? <span className="mn-n">{name}</span> : null}
-      {role ? <span className="mn-r">{role}</span> : null}
+      {shownName ? <span className="mn-n">{shownName}</span> : null}
       {sum ? <span className="mn-sum">汇总</span> : null}
-      {at ? <MentionMenu at={at} info={info} summarizer={sum} canSet={e.canSet} paneId={paneId} onClose={close} /> : null}
+      {at ? <MentionMenu at={at} info={info} summarizer={sum} canSet={e.canSet} onClose={close} /> : null}
     </NodeViewWrapper>
   );
 };

@@ -1,0 +1,28 @@
+/* 把话题收进专项与跨专项移动（cv/ProjectJoin.tsx）：拖着话题时，能放的专项虚线框，悬在上面实线高亮；不能放的变淡，悬在上面写原因 */
+.cv .join-can{outline:1px dashed color-mix(in srgb,var(--a1) 55%,transparent);outline-offset:-1px;border-radius:7px}
+.cv .join-ok{outline:2px solid var(--a1);outline-offset:-2px;border-radius:7px;background:color-mix(in srgb,var(--a1) 12%,transparent)}
+.cv .join-dim{opacity:.55}
+.cv .join-no{outline:1px dashed var(--fail);outline-offset:-1px;border-radius:7px;cursor:not-allowed}
+.cv .join-hint{display:block;margin:2px 6px 4px 26px;font-size:12px;line-height:1.4;color:var(--a1);pointer-events:none}
+.cv .join-hint.no{color:var(--fail)}
+/* 手机「移到专项」的面板 */
+.cv .mj-list{display:flex;flex-direction:column;gap:2px;padding:2px 0 8px}
+.cv .mj-what{font-size:13px;color:var(--t2);padding:2px 4px 8px}
+.cv .mj-row{display:flex;align-items:center;gap:10px;min-height:48px;padding:6px 8px;border:0;border-radius:10px;background:none;color:var(--t1);text-align:left;font:inherit;cursor:pointer}
+.cv .mj-row:active:not(:disabled){background:var(--hover)}
+.cv .mj-row:disabled{opacity:.5;cursor:default}
+.cv .mj-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:15px}
+.cv .mj-why{flex:none;max-width:52%;font-size:12px;color:var(--t3);text-align:right}
+.cv .nb-proj-card .join-hint{margin:4px 0 0}
+.cv .pl-card .join-hint{margin:0 14px 10px}
+.cv .pl-orow .join-hint{margin:4px 0 0}
+/* 跨专项移动一句确认弹窗 */
+.cv .mj-confirm-wrap{position:fixed;inset:0;z-index:120;display:grid;place-items:center;padding:16px}
+.cv .mj-confirm-scrim{position:absolute;inset:0;background:color-mix(in srgb,var(--bg) 60%,black 40%);backdrop-filter:blur(2px)}
+.cv .mj-confirm{position:relative;z-index:1;width:min(420px,100%);padding:16px 18px;border-radius:12px;background:var(--s1);border:1px solid var(--line);box-shadow:0 12px 36px rgba(0,0,0,.28);display:flex;flex-direction:column;gap:10px}
+.cv .mj-confirm-hd{font-size:14px;font-weight:600;color:var(--t1)}
+.cv .mj-confirm-msg{font-size:13.5px;line-height:1.55;color:var(--t1);overflow-wrap:anywhere}
+.cv .mj-confirm-note{font-size:12px;line-height:1.5;color:var(--t3)}
+.cv .mj-confirm-note.warn{color:var(--warn,var(--fail))}
+.cv .mj-confirm-act{display:flex;justify-content:flex-end;gap:8px;margin-top:4px}
+.cv .mj-sheet-confirm{display:flex;flex-direction:column;gap:10px;padding:4px 2px 8px}

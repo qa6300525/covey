@@ -30,9 +30,7 @@ from support.fake_lark import MemoryTransport, install_card_transport
 from support.world import build_claude_app, harness_app
 from support.worker_seams import leave_out_side_work
 
-from covey.app.turns import turn_delivery, worker
-from covey.app.butler import compact_runner, idle_compaction
-from covey.app.nodes import device_files
+from covey.app import compact_runner, device_files, idle_compaction, turn_delivery, worker
 from covey.backends.claude import compaction as claude_compaction
 from covey.backends.claude import runtime as claude_runtime
 from covey.backends.claude.bridge import ClaudeBackend
@@ -40,13 +38,13 @@ from covey.backends.codex import rpc as codex_rpc
 from covey.backends.codex.bridge import CODEX_SPEC, CodexBackend
 from covey.backends.codex.sessions import CodexSessionStore
 from covey.core import device_link as dl
-from covey.core import devices, gates, spaces
+from covey.core import devices, spaces
 from covey.core.harness import (DEVICE_OFF, HarnessCapabilities, RunCallbacks, RunInputs, RunRequest,
                                 backend_capabilities)
 from covey.core.jobs import BridgeReplyJob, carry_device, find_job_record, job_key
 from covey.core.task_processes import TASK_DIR_ENV
 from covey.core.workspaces import directory_status, load_config, main as workspaces_main, missing_workspaces
-from covey.app.clicks.task_card import StreamingReply
+from covey.app.task_card import StreamingReply
 
 APP_SERVER = REPO / "tests" / "support" / "fake_app_server.py"
 DEVICE_PYTHON = "/opt/device/bin/python3"  # The device's interpreter as its profile names it: nothing of the hub's.
@@ -55,11 +53,8 @@ HUB_ENV = {"LARK_APP_SECRET": "hub-secret-lark", "LARK_BRIDGE_TOKEN": "hub-token
 DOC = {"schema": 1, "control_dir": "/dev/shm/covey-ssh-gates",
        "devices": {"gpu1": {"ssh": {"host": "gpu1.example"}, "harnesses": ["claude", "codex"],
                             "spaces": ["owner_private"]}}}
-REMOVED = {"native_fork", "compaction", "session_files", "rewind", "bridge_tools", "consult",
+REMOVED = {"native_fork", "compaction", "turn_export", "redaction", "rewind", "command_stop", "bridge_tools", "collab",
            "ask_once"}  # ask_once: Codex's and agy's one question runs in a home and a directory of this machine.
-# Its run handle stops none of the device's commands from here, and its session's files are the device's; the quota
-# source reads this machine's sign-in.
-REMOVED_PROVIDES = {"stop_command", "subagent_report", "fork_at", "session_digest", "compact_session", "quota_source"}
 
 
 def checkpoint_text(**fields):
@@ -71,38 +66,29 @@ class Capabilities(unittest.TestCase):
     def ctx(self, **fields):
         return make_context(Path("/nonexistent-root"), **fields)
 
-    def test_a_device_turns_off_exactly_the_eight_that_need_the_hubs_files_or_its_processes(self):
+    def test_a_device_turns_off_exactly_the_nine_that_need_the_hubs_files_or_its_processes(self):
         self.assertEqual(set(DEVICE_OFF), REMOVED)
-        self.assertEqual(set(gates.DEVICE_OFF_PROVIDES), REMOVED_PROVIDES)
         for backend in (ClaudeBackend(), CodexBackend()):
             local = backend_capabilities(backend, self.ctx())
             remote = backend_capabilities(backend, self.ctx(device="gpu1", remote_workdir="/p"))
             for name in REMOVED:
                 self.assertFalse(getattr(remote, name), (type(backend).__name__, name))
-            self.assertEqual(remote.provides, local.provides - REMOVED_PROVIDES)
-            self.assertFalse(remote.command_stop)  # The name before the mode fields reads it the same.
             # Everything else is what it is on this machine: steering, questions, images, retries.
-            self.assertEqual({k: v for k, v in dataclasses.asdict(remote).items() if k not in REMOVED | {"provides"}},
-                             {k: v for k, v in dataclasses.asdict(local).items() if k not in REMOVED | {"provides"}})
+            self.assertEqual({k: v for k, v in dataclasses.asdict(remote).items() if k not in REMOVED},
+                             {k: v for k, v in dataclasses.asdict(local).items() if k not in REMOVED})
 
     def test_the_local_twin_still_has_them(self):
         claude = backend_capabilities(ClaudeBackend(), self.ctx())
-        self.assertTrue(all(getattr(claude, name) for name in REMOVED - {"ask_once"}))  # Its one-shot is app/butler/track_judge.py's.
+        self.assertTrue(all(getattr(claude, name) for name in REMOVED - {"ask_once"}))  # Its one-shot is app/track_judge.py's.
         codex = backend_capabilities(CodexBackend(), self.ctx())
-        self.assertTrue(codex.native_fork and codex.ask_once)
+        self.assertTrue(codex.native_fork and codex.turn_export and codex.ask_once)
         self.assertEqual(backend_capabilities(ClaudeBackend(), self.ctx(device="")), claude)  # "" is this machine.
 
     def test_a_context_without_the_device_fields_is_local(self):
-        # The capabilities before the mode fields, written with their old names (core/harness.py OLD_CAPABILITIES), are
-        # the same; ``provides`` names the optional methods it has.
         self.assertEqual(backend_capabilities(ClaudeBackend(), object()), HarnessCapabilities(
             questions=True, image_bytes=claude_caps().image_bytes, image_frame=claude_caps().image_frame, steering=True,
             native_fork=True, rate_limit_retry=True, incomplete_retry=True, fault_retry=True, steer_reads=True, compaction=True,
-            command_stop=True, session_files=True, rewind=True, bridge_tools=True, read_only=True, collab=True,
-            question_tool="AskUserQuestion", nudges=True, tool_budget=True, system_instructions=True,
-            system_refresh="compaction", provides=frozenset({"stop_command", "handoff_summary", "subagent_report",
-                                                             "fork_at", "compact_session", "policy_signals",
-                                                             "quota_refine", "one_shot"})))
+            command_stop=True, turn_export=True, redaction=True, rewind=True, bridge_tools=True, read_only=True, collab=True))
 
 
 def claude_caps():
@@ -329,7 +315,7 @@ class DeviceTurn:
         """Run ``job`` through ``app.process_reply_job`` under a guard. Kept: ``guard``, ``prompts``, ``requests`` (the
         Codex app server's requests), ``elements`` (what was put on the task card) and the device processes."""
         ctx = ctx or self.ctx
-        self.elements, self.prompts, self.requests, self.rules = [], [], [], []
+        self.elements, self.prompts, self.requests = [], [], []
         guard = self.guard = DeviceGuard(self.standin, device_root=self.device.home)
         tx = MemoryTransport()
         stack = contextlib.ExitStack()
@@ -358,7 +344,6 @@ class DeviceTurn:
             def prompt(live, job, session_id):
                 result = original_prompt(live, job, session_id)
                 self.prompts.append(result[0])
-                self.rules.append(result[1] if result[2] else "")  # The rules at the system level (app/memory/rules_sent.py).
                 return result
 
             def request(this, method, params, *args, **kwargs):
@@ -437,12 +422,11 @@ class DeviceTurn:
         prompt = self.prompts[0]
         self.assertIn("本任务检查点文件：" + mirror["path"], prompt)
         self.assertNotIn(job.checkpoint_path, prompt)
-        self.assertIn("（在设备 gpu1 上", self.rules[0] + prompt)  # The rules (at the system level) name the device.
+        self.assertIn("（在设备 gpu1 上", prompt)
         history = knowledge_history()
         for hub in (str(self.state), str(self.root), "incoming_media", "history.py", "standin", history):
             if hub:
                 self.assertNotIn(hub, prompt, hub)
-                self.assertNotIn(hub, self.rules[0], hub)
 
     # ---- attachments (A-SPEC 5.2): a message's files are put on the device, the prompt names the copies
     def attachments(self):
@@ -515,27 +499,6 @@ class DeviceTurn:
         self.assertFalse((Path(directory) / "spec.pdf").exists())
         self.assertEqual([key for key, _ in self.notes], ["bridge-device-files"])
         self.assertIn("1 个附件没有传到设备 gpu1：spec.pdf", self.notes[0][1])
-        self.guard.assert_untouched(self)
-
-    def test_historical_images_in_earlier_history_are_not_uploaded_to_device_and_paths_are_swept(self):
-        from covey.core.history_storage import append_history
-
-        pic, _doc, text = self.attachments()
-        other_media = self.state / "topics" / "other-topic" / "incoming_media"
-        other_media.mkdir(parents=True, exist_ok=True)
-        cross = other_media / "cross.png"
-        cross.write_bytes(pic.read_bytes())
-        append_history(self.ctx.history_path, "user", f"{text}\n另见 `{cross}`", {"message_id": "om_hist_1"})
-        append_history(self.ctx.history_path, "assistant", "看过了", {"message_id": "om_hist_a"})
-
-        record = self.play_with_attachments("本轮纯文字追问")
-        self.ran_on_the_device(record)
-        self.assertEqual(self.puts, [], "historical images in earlier_history must not be re-uploaded")
-        self.assertEqual([item for batch in self.read_images_seen for item in batch], [])
-        self.assertIn("看过了", self.prompts[0])
-        self.assertNotIn("incoming_media", self.prompts[0])
-        self.assertNotIn(str(pic), self.prompts[0])
-        self.assertNotIn(str(cross), self.prompts[0])
         self.guard.assert_untouched(self)
 
     def test_the_image_the_hub_reads_for_claude_has_its_device_path_for_codex(self):
@@ -644,52 +607,6 @@ class DeviceTurn:
         self.assertEqual(staged["q1"]["answers"][0], "A")
         self.assertEqual(self.said, [])
 
-    def test_native_answer_with_skipped_attachment_keeps_notice_out_of_last_answer_and_uploads_once(self):
-        from covey.app.answers import answer_message
-
-        pic, doc, text = self.attachments()
-        files = text.split("\n", 1)[1]
-        record = {"questions": [{"id": "q1", "question": "Which?"}], "attachments": files, "supplement": "see " + files}
-        answers = {"q1": {"answers": ["A"]}}
-        notes = [{"text": "another note\n" + files, "display": "another note"}]
-        _shown, said, delivered = answer_message(record, answers, "", notes)
-        job = self.running()
-
-        puts = []
-        real_put = self.device.transport.put
-
-        def tracked_put(path, *args, **kwargs):
-            puts.append(path)
-            return real_put(path, *args, **kwargs)
-
-        with (mock.patch.object(device_files, "MAX_FILE", pic.stat().st_size),
-              mock.patch.object(self.device.transport, "put", tracked_put)):
-            sent, staged = self.app.questions._device_message(self.ctx, "oc_dm", job, "tok", record, said, delivered)
-        self.assertEqual(len(puts), 1, "matching attachment across text and riders must upload once")
-        self.assertIn("这些附件没有传到设备 gpu1", sent)
-        self.assertIn(doc.name, sent)
-        self.assertNotIn("incoming_media", sent + json.dumps(staged))
-        self.assertEqual(staged["q1"]["answers"][0], "A")
-        for item in staged["q1"]["answers"]:
-            self.assertNotIn("这些附件没有传到设备", item)
-        self.assertIn(device_files.NOT_PUT, staged["q1"]["answers"][-1])
-        self.assertEqual(len(self.said), 1)
-        self.assertIn("1 个附件没有传到设备 gpu1：spec.pdf", self.said[0])
-
-        # Even when the last native answer is a plain choice and only text carries the oversized file,
-        # the skipped-file notice stays on text and never contaminates delivered[last]["answers"][-1].
-        self.said.clear()
-        puts.clear()
-        plain_delivered = {"q1": {"answers": ["A"]}}
-        with (mock.patch.object(device_files, "MAX_FILE", pic.stat().st_size),
-              mock.patch.object(self.device.transport, "put", tracked_put)):
-            sent2, staged2 = self.app.questions._device_message(
-                self.ctx, "oc_dm", job, "tok2", {"questions": [{"id": "q1"}]}, said, plain_delivered)
-        self.assertEqual(len(puts), 1)
-        self.assertIn("这些附件没有传到设备 gpu1", sent2)
-        self.assertEqual(staged2["q1"]["answers"], ["A"])
-        self.assertEqual(len(self.said), 1)
-
     def test_the_seed_and_the_mirror_go_into_the_spawn_request(self):
         job = self.job(self.ctx)
         seen = []
@@ -705,20 +622,33 @@ class DeviceTurn:
         self.assertEqual(self.spec(self.watched[0])["files"], [{"path": mirror["path"]}])  # The shim stores no seed text.
         self.assertTrue(Path(mirror["path"]).is_file(), "the device has the seed where the prompt says")
 
+    @mock.patch.dict(os.environ, {"COVEY_TURN_EXPORT": "1"})  # 下载请求与结果 drawn at all (off unset).
     def test_the_buttons_that_need_the_hubs_files_are_not_on_the_card(self):
         self.ran_on_the_device(self.play(self.job(self.ctx)))
-        self.assertNotIn("rewind_action", self.element_ids())
+        self.assertFalse(self.element_ids() & {"rewind_action", "export_action"}, self.element_ids())
         self.assertIn("switch_action", self.element_ids())  # What a device topic keeps: 换配置.
 
+    @mock.patch.dict(os.environ, {"COVEY_TURN_EXPORT": "1"})
     def test_the_local_twin_has_the_buttons_so_the_check_can_fail(self):
         (self.root / "work").mkdir()
         local = dataclasses.replace(self.local, workdir=self.root / "work")
         record = self.play(self.job(local), local)
         self.assertEqual(record["status"], "done", record.get("status_message"))
         self.assertEqual(self.watched, [])
-        self.assertIn("switch_action", self.element_ids())
+        self.assertIn("export_action", self.element_ids())
         if self.harness == "claude":
             self.assertIn("rewind_action", self.element_ids())
+
+    def test_redaction_is_refused_on_a_device_not_sent_unredacted(self):
+        with mock.patch("covey.app.runs.topic_redaction", return_value=True):
+            refused = self.app.runs._refusal(self.ctx, None, self.job(self.ctx))
+            self.assertEqual(refused.outcome.error_code, "redaction_failed")
+            self.assertIn("设备 gpu1", refused.failure_detail)
+            local = self.app.runs._refusal(dataclasses.replace(self.local, workdir=self.root), None, self.job(self.local))
+            if self.harness == "claude":  # Its twin on this machine runs through the term relay.
+                self.assertIsNone(local)
+            else:
+                self.assertNotIn("设备", local.failure_detail)
 
     def test_directory_status_and_prune_leave_the_device_workspace_alone(self):
         value = "gpu1:%s" % self.device.home

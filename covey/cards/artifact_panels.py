@@ -22,7 +22,7 @@ def drive_artifact_panel(paths, record, topic_id, ledger=None, *, element_id="ta
     when the 重新上传 button is drawn). Without a finished ledger it shows the upload in progress.
     Folded once every file is up, its title naming what is in it (产物 3 个 · REPORT.md 等): open, it
     was the tallest block of a finished card. Open while uploading or when something
-    failed, where 重新上传 is; ``fold_uploading`` (an answer card's, app/turns/answer_cards.py, ``element_id``
+    failed, where 重新上传 is; ``fold_uploading`` (an answer card's, app/answer_cards.py, ``element_id``
     ARTIFACTS_ID): folded while uploading too, open only when something failed."""
     ledger = ledger or {}
     status = ledger.get("status")
@@ -31,11 +31,7 @@ def drive_artifact_panel(paths, record, topic_id, ledger=None, *, element_id="ta
     for raw in paths:
         key, name = artifact_key(raw), safe_text(Path(raw).name or raw, 120)
         if key in files:
-            # A file up without its own link (app/artifacts.py: lark-cli found none) links its task's folder.
-            up = files[key]
-            link = up["url"] if up["url"] else ledger.get("folder_url", "")
-            shown = f"[{safe_text(up['name'], 120)}]({link})" if link else safe_text(up["name"], 120)
-            lines.append(f"- {shown} · {_size(up['size'])}" + ("" if up["url"] else " · 已上传，没拿到文件链接"))
+            lines.append(f"- [{safe_text(files[key]['name'], 120)}]({files[key]['url']}) · {_size(files[key]['size'])}")
         elif key in errors:
             lines.append(f"- {name}：{safe_text(errors[key], 160)}")
         else:
@@ -46,7 +42,7 @@ def drive_artifact_panel(paths, record, topic_id, ledger=None, *, element_id="ta
     uploading = status is None or (fold_uploading and status == "uploading")
     if uploading:
         title = f"产物 {len(paths)} 个 · 上传中" if fold_uploading else f"产物 · {len(paths)} 个 · 正在上传到云空间"
-        note = "上传结束后将显示下载链接；若长时间无变化，可点「重新上传」。"
+        note = "上传完成后这里会换成可点击的下载链接；长时间没有变化可点“重新上传”。"
     elif status == "failed":
         title, note = f"产物 · {len(paths)} 个 · 云空间上传失败", "上传失败：" + safe_text(ledger.get("error") or "未知原因", 300)
     else:

@@ -1,6 +1,6 @@
 """Feishu web, driven by a headless Chromium logged in as the owner, for the acceptance page of the browser
 service (feishu/web_service.py): what opens the chat list and a chat by its title. 代答 no longer sends
-through it (app/proxy/proxy_send.py runs the sender tool; its send, check, status and login here are gone). Started by path as bin/covey_feishu_web.py under an interpreter that has Playwright:
+through it (app/proxy_send.py runs the sender tool; its send, check, status and login here are gone). Started by path as bin/covey_feishu_web.py under an interpreter that has Playwright:
 
     serve --home DIR [--idle S]                     the browser service on DIR (feishu/web_service.py)
     accept ACTION --home DIR [--title …] [--text …] [--at NAME] [--placeholder P] [--out PNG] [--start PYTHON]
@@ -245,12 +245,6 @@ def emit(payload):
 
 
 def main(argv=None):
-    from covey.core.lock_root import adopt_for_command
-    try:  # From a terminal: lock where the services do (core/lock_root.py).
-        adopt_for_command()
-    except ValueError as exc:
-        print(exc, file=sys.stderr)
-        return 2
     parser = argparse.ArgumentParser(prog="covey_feishu_web.py", description=__doc__.split("\n\n")[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
     serve_args = sub.add_parser("serve")

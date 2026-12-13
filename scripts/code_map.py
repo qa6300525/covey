@@ -1,19 +1,16 @@
 #!/usr/bin/env python3
-"""The module table (docs/code-map.md), generated from each covey module's docstring.
+"""docs/code-map.md's module table, generated from each covey module's docstring.
 
     python3 -B scripts/code_map.py            # print the table
     python3 -B scripts/code_map.py --write    # rewrite it in docs/code-map.md between BEGIN and END
     python3 -B scripts/code_map.py --check    # exit 1 when docs/code-map.md's table differs from the generated one
 
-One table per package (app, cards, core, feishu, service, each of their subpackages such as app/proxy, and each
-backends/<name>), one row per module: its path under covey/ and the first sentence of its docstring, shortened
-(``summary``).
+One table per package (app, cards, core, feishu, service, and each backends/<name>), one row per
+module: its path under covey/ and the first sentence of its docstring, shortened (``summary``).
 Each extension under extensions/<package>/ (core/extensions.py) has its tables too: the package, each of its
 subpackages and its scripts, with paths under the repository root.
 bin/ is one line listing its entry points. tests/test_structure.py runs ``--check``'s comparison, so a
 module added, moved or deleted without ``--write`` fails there. To change a row, change the docstring.
-The table has a file of its own: in AGENTS.md, a Harness that reads a repository's rules file whole read some
-70 KB of it before the rules.
 """
 from __future__ import annotations
 
@@ -25,15 +22,14 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
 PACKAGE = REPO / "covey"
-MAP = REPO / "docs" / "code-map.md"
+CODE_MAP = REPO / "docs" / "code-map.md"
 BEGIN = "<!-- code-map:begin (scripts/code_map.py --write) -->"
 END = "<!-- code-map:end -->"
 PACKAGES = ("app", "cards", "core", "feishu", "service")
 LIMIT = 110  # Characters of a summary before it is cut.
 SENTENCE_END = re.compile(r"(?<!\be\.g)(?<!\bi\.e)[.;](?=\s|$)")
-# A parenthetical naming a path, a doc, a date or the topic a change came from says where or when, not what: dropped
-# from the summary, one the first sentence cuts short too (docs/code-map.md is a public doc: no topic numbers there).
-WHERE = re.compile(r"\s*\((?:[^()]*?(?:/|\.py|\.md|\d{4}-\d\d-\d\d|(?<![A-Za-z0-9])T\d{3,}(?![0-9]))[^()]*)(?:\)|$)")
+# A parenthetical naming a path, a doc or a date says where, not what: dropped from the summary.
+WHERE = re.compile(r"\s*\((?:[^()]*?(?:/|\.py|\.md|\d{4}-\d\d-\d\d)[^()]*)\)")
 
 
 def summary(docstring: str) -> str:
@@ -69,10 +65,7 @@ def table(paths) -> list[str]:
 
 def generate() -> str:
     lines = []
-    groups = []
-    for name in PACKAGES:  # A package, then each of its subpackages (app/proxy, ...).
-        groups += [(name, PACKAGE / name)]
-        groups += [(f"{name}/{d.name}", d) for d in sorted((PACKAGE / name).iterdir()) if d.is_dir() and modules(d)]
+    groups = [(name, PACKAGE / name) for name in PACKAGES]
     groups += [(f"backends/{d.name}", d) for d in sorted((PACKAGE / "backends").iterdir())
                if d.is_dir() and modules(d)]
     extensions = REPO / "extensions"
@@ -87,9 +80,8 @@ def generate() -> str:
     forwards = [p for p in shells if "runpy.run_path(" in p.read_text() and "with_name(" in p.read_text()]  # The old names: two-line forwarders.
     entries = "、".join(f"`{p.name}`" for p in shells if p not in forwards)
     old = "、".join(f"`{p.name}`" for p in forwards)
-    lines += ["### bin", "", f"入口壳，只解析参数后调 `covey` 里的函数：{entries}。", ""]
-    if forwards:
-        lines += [f"转发壳（`runpy.run_path` 另一个入口）：{old}。", ""]
+    lines += ["### bin", "", f"入口壳，只解析参数后调 `covey` 里的函数：{entries}。", "",
+              f"改名前的入口名留作转发壳，服务清单、开机钩子和各部署的脚本还在用：{old}。", ""]
     return "\n".join(lines)
 
 
@@ -108,7 +100,7 @@ def main(argv=None) -> int:
     if not (args.write or args.check):
         sys.stdout.write(generated)
         return 0
-    text = MAP.read_text()
+    text = CODE_MAP.read_text()
     if BEGIN not in text or END not in text:
         print(f"docs/code-map.md lacks the markers {BEGIN!r} … {END!r}", file=sys.stderr)
         return 1
@@ -118,7 +110,7 @@ def main(argv=None) -> int:
         print("docs/code-map.md is stale: python3 -B scripts/code_map.py --write", file=sys.stderr)
         return 1
     start, end = text.index(BEGIN) + len(BEGIN), text.index(END)
-    MAP.write_text(text[:start] + "\n" + generated + text[end:])
+    CODE_MAP.write_text(text[:start] + "\n" + generated + text[end:])
     return 0
 
 

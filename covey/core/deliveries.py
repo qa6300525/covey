@@ -9,12 +9,12 @@ means it may have arrived, so it is never sent again automatically. A ``sent``
 record whose task ended unread, on a harness that reports reads, stays ``sent``
 and gains ``target_ended`` (``end_unread``); ``reads`` on a record says its task
 reports reads, so a 检查送达状态 click on one still "sent" after its task ended
-marks it the same way (``app/steer/steering.py``). A butler supplement (no receipt) that its turn
+marks it the same way (``app/steering.py``). A butler supplement (no receipt) that its turn
 certainly never took, refused or ended unread, gains ``requeue_auto``: the Bridge queues it as a
-turn of its own once (``lost``, app/steer/steering.py ``queue_lost``; at the Bridge's start, those whose turn ended
+turn of its own once (``lost``, app/steering.py ``queue_lost``; at the Bridge's start, those whose turn ended
 while no Bridge watched it, ``queue_stranded``), through the same ``requeue_state``
 and ``requeued_job_id`` as a 重新排队执行 click. A topic's message that went into its task on arrival
-(COVEY_TOPIC_STEER, app/steer/steering.py steer_on_arrival; ``on_arrival``: its receipt, the queued card's, says ``auto``)
+(COVEY_TOPIC_STEER, app/steering.py steer_on_arrival; ``on_arrival``: its receipt, the queued card's, says ``auto``)
 gains ``requeue_next`` the same way (``marked``) and is queued as 重新排队 queues it. Every change
 after the record is created goes through ``update_delivery``. The receipt card
 that shows a record is rendered by ``cards/steer_receipts.py``, with the buttons ``offers`` names.
@@ -28,15 +28,18 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from covey.core.locks import resource_lock
+from covey.core.process_env import env_flag
 from covey.core.run_dir import ACKS, EXIT, INBOX, OP
 from covey.core.state import keyed_json_path, read_each, read_json, write_json
 
-# A queued message's delivery id: this prefix and its message id (app/steer/steering.py steer_queued_job; app/butler/relay_targets.py
-# and app/steer/source_watch.py read it back by the message).
-QUEUED_STEER = "queued-steer-"
+# A topic's message sent while the topic's task runs goes into that task as a supplement (app/submission.py
+# steers_on_arrival), unless 0: then it is queued as the next round, as before (docs/configuration.md).
+TOPIC_STEER = "COVEY_TOPIC_STEER"
+
+
 def topic_steer() -> bool:
-    """话题运行中收到的新消息默认作为补充送进当前任务。"""
-    return True
+    """Whether a topic's message goes into the task running there (TOPIC_STEER, on unless 0)."""
+    return env_flag(TOPIC_STEER, True)
 
 
 def delivery_token(topic_id, mid):
@@ -94,7 +97,7 @@ STAT_THREADS = 8  # As core/store.py's SCAN_THREADS: one stat on the network dis
 
 def written_since(state_dir, since) -> list[Path]:
     """The records of interaction-deliveries/ last written at ``since`` or after (mtime), in name order: their stats side by side
-    (STAT_THREADS), as a turn's end reads them (``end_unread``, app/butler/butler_reply.py ``supplements``). One gone meanwhile is left out."""
+    (STAT_THREADS), as a turn's end reads them (``end_unread``, app/butler_reply.py ``supplements``). One gone meanwhile is left out."""
     paths = sorted((Path(state_dir) / "interaction-deliveries").glob("*.json"))
 
     def fresh(path):
@@ -132,25 +135,11 @@ def end_unread(state_dir, job_key, since=0.0):
     return ended
 
 
-def unread_of(state_dir, job_key, since=0.0):
-    """The supplements of the running task ``job_key`` sent and not read yet (read only; ``end_unread`` is its end's):
-    files last written before ``since`` (the turn's start, less CLOCK_SLACK) are not read."""
-    found = []
-    since = float(since or 0) - CLOCK_SLACK
-    for path in written_since(state_dir, since):
-        record = read_delivery(path)
-        if (isinstance(record, dict) and record.get("job_key") == job_key and record.get("status") == "sent"
-                and not record.get("merged") and not record.get("target_ended")):
-            found.append(record)
-    return found
-
-
 def marked(record) -> bool:
     """Whether ``record`` waits to be queued as a turn of its own: a butler supplement's ``requeue_auto``, or a topic's
     message's that went in as it arrived, ``requeue_next`` (``on_arrival``; its own name, so a release before it, which
-    reads every ``requeue_auto`` as the butler's, leaves it to its receipt's 重新排队), and so words handed to a topic's
-    turn (``handed``: queued in that topic, ``in_topic``)."""
-    return bool(record.get("requeue_next") if in_topic(record) else record.get("requeue_auto"))
+    reads every ``requeue_auto`` as the butler's, leaves it to its receipt's 重新排队)."""
+    return bool(record.get("requeue_next") if on_arrival(record) else record.get("requeue_auto"))
 
 
 def lost(state_dir, job_key=None, since=0.0):
@@ -207,37 +196,15 @@ def reconcile(path, record):
     return update_delivery(path, **change) or read_delivery(path) or record
 
 
-# What a receipt offers: its buttons (cards/steer_receipts.py), and the 重新排队执行 clicks app/steer/steering.py takes.
+# What a receipt offers: its buttons (cards/steer_receipts.py), and the 重新排队执行 clicks app/steering.py takes.
 WITHDRAW, CHECK, REQUEUE, INTERRUPT = "withdraw", "check", "requeue", "interrupt"
 
 
 def on_arrival(record) -> bool:
     """Whether ``record`` is of a topic's message that went into the task before it as it arrived (COVEY_TOPIC_STEER,
-    app/steer/steering.py steer_on_arrival), not by a click: its receipt, the message's queued card, is marked ``auto``."""
+    app/steering.py steer_on_arrival), not by a click: its receipt, the message's queued card, is marked ``auto``."""
     receipt = record.get("receipt") if isinstance(record, dict) else None
     return isinstance(receipt, dict) and receipt.get("kind") == "job" and receipt.get("auto") is True
-
-
-def handed(record) -> bool:
-    """Whether ``record`` is of words handed to a topic's running turn, not written in it by the owner: the butler's
-    topic_send and project_send, a project's lead's project_topic_send, an edit of the owner's message passed on
-    (app/steer/source_watch.py). Its ``requeue`` says ``topic`` (WAVE12 W2-B) and it has no receipt card: should the turn
-    never take it, it is queued as that topic's next turn (``in_topic``), with the 轮次来源 it was handed with."""
-    again = record.get("requeue") if isinstance(record, dict) else None
-    return isinstance(again, dict) and again.get("topic") is True and not record.get("receipt")
-
-
-def in_topic(record) -> bool:
-    """Whether ``record``, should its turn never take it, is queued again in its own topic (as 重新排队 queues it: a
-    message id of its own, the topic's context): a topic's message that went in as it arrived (``on_arrival``), or words
-    handed to the topic (``handed``). Else it is the butler's, queued as the owner's message itself."""
-    return on_arrival(record) or handed(record)
-
-
-def internal(record) -> bool:
-    """Whether ``record`` is a supplement the Bridge sent on its own (``internal``: a reminder to the model, not anyone's
-    words): never queued again and never said when its turn does not read it."""
-    return isinstance(record, dict) and record.get("internal") is True
 
 
 def unread(record) -> bool:
@@ -252,7 +219,7 @@ def offers(record):
     runner lost, a Harness retired, a restart) marks it unread, so it can be queued again. REQUEUE once
     refused, withdrawn or its task ended, when it can be queued and no requeue was tried. INTERRUPT (打断它，马上读) while
     ``unread`` in a task whose command can be stopped (``stops``), until a stop was tried (``interrupt_at``: one that
-    found nothing to stop clears it, app/steer/steer_interrupt.py)."""
+    found nothing to stop clears it, app/steer_interrupt.py)."""
     status = record.get("status", "submitting")
     offered = set()
     if status == "held":
@@ -269,7 +236,7 @@ def offers(record):
 
 def shown_text(record):
     """What the user wrote. A queued message is sent with its topic background, the butler's hand-on with the
-    Bridge's note (``shown``, app/butler/butler_handoff.py); cards show only this."""
+    Bridge's note (``shown``, app/butler_handoff.py); cards show only this."""
     return (record.get("receipt") or {}).get("text") or record.get("shown") or record.get("text") or ""
 
 

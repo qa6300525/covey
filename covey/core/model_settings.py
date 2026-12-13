@@ -3,67 +3,37 @@
 from __future__ import annotations
 
 import dataclasses
-import logging
 import os
-import shutil
-import threading
 from pathlib import Path
 
-from covey.core import budgets
+from covey.core.providers import retired_provider, retired_provider_notice
 from covey.core.topics import read_topic, workspace_locked
 from covey.core.state import read_json
 
-LOG = logging.getLogger(__name__)
-_IGNORED_LOCK = threading.Lock()
-_IGNORED_LOGGED: set[str] = set()
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    from covey.core import toml_compat as tomllib
 
 
-def binary_fingerprint(command: str):
-    """Stat-only fingerprint of a CLI binary resolved on PATH; changes when the binary is upgraded."""
-    if not command:
-        return None
-    found = shutil.which(command)
-    if not found:
-        return None
+def _catalog_file(root: Path) -> Path | None:
+    """Resolve ``model_catalog_json`` from ``<root>/config.toml`` when configured (e.g. Magpie)."""
+    cfg = root / "config.toml"
     try:
-        real = os.path.realpath(found)
-        st = os.stat(real)
-    except OSError:
+        data = tomllib.loads(cfg.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ValueError):
         return None
-    return real, st.st_mtime_ns, st.st_size
-
-
-def codex_home(root=None) -> Path:
-    if root is not None:
-        return Path(root)
-    home = os.environ.get("CODEX_HOME", "").strip()
-    return Path(home).expanduser() if home else Path.home() / ".codex"
-
-
-def codex_cache_version(root=None) -> str:
-    """``client_version`` recorded inside ``models_cache.json``, or '' when absent/unreadable."""
-    try:
-        cache = read_json(codex_home(root) / "models_cache.json")
-    except (ValueError, OSError):
-        return ""
-    ver = cache.get("client_version", "") if isinstance(cache, dict) else ""
-    return ver.strip() if isinstance(ver, str) else ""
-
-
-def codex_cache_fingerprint(root=None):
-    """Stat-only fingerprint of Codex's ``models_cache.json``."""
-    try:
-        st = os.stat(codex_home(root) / "models_cache.json")
-    except OSError:
+    raw = data.get("model_catalog_json")
+    if not isinstance(raw, str) or not raw.strip():
         return None
-    return st.st_mtime_ns, st.st_size
+    path = Path(raw.strip()).expanduser()
+    return path if path.is_absolute() else (root / path)
 
 
-def model_catalog(root=None):
-    """Codex's visible models by slug, from ``models_cache.json`` under ``root`` (default ``$CODEX_HOME``, else
-    ``~/.codex``; a device's turn passes the copy of the device's own, core/devices.py ``codex_root``)."""
+def _read_catalog_rows(path: Path) -> dict:
     try:
-        cache = read_json(codex_home(root) / "models_cache.json")
+        cache = read_json(path)
     except (ValueError, OSError):
         return {}
     rows = cache.get("models", []) if isinstance(cache, dict) else []
@@ -73,31 +43,39 @@ def model_catalog(root=None):
             and isinstance(row.get("slug"), str) and row["slug"]}
 
 
+def model_catalog(root=None):
+    """Codex's visible models by slug, from ``model_catalog_json`` in ``config.toml`` (when set, e.g. Magpie)
+    and ``models_cache.json`` under ``root`` (default ``$CODEX_HOME``, else ``~/.codex``; a device's turn passes
+    the copy of the device's own, core/devices.py ``codex_root``)."""
+    if root is None:
+        home = os.environ.get("CODEX_HOME", "").strip()
+        root = Path(home).expanduser() if home else Path.home() / ".codex"
+    found = _read_catalog_rows(root / "models_cache.json")
+    extra_path = _catalog_file(root)
+    if extra_path is not None:
+        extra = _read_catalog_rows(extra_path)
+        if extra:
+            found = {**extra, **{k: v for k, v in found.items() if k not in extra}}
+    return found
+
+
 def settings_path(ctx):
     return Path(ctx.options.get("model_settings_path") or ctx.state_dir / "model-settings.json")
 
 
-def _note_ignored_legacy(path: Path) -> None:
-    """Log once per process when a retired on-disk model-settings file is still present."""
-    key = str(path)
-    with _IGNORED_LOCK:
-        if key in _IGNORED_LOGGED:
-            return
+def _saved_settings(ctx):
     try:
-        if not path.exists():
-            return
-    except OSError:
-        return
-    with _IGNORED_LOCK:
-        if key in _IGNORED_LOGGED:
-            return
-        _IGNORED_LOGGED.add(key)
-    LOG.warning("legacy model settings file ignored: %s (using runtime defaults and topic snapshot)", path)
+        data = read_json(settings_path(ctx))
+        if isinstance(data["model"], str) and isinstance(data["effort"], str):
+            return data["model"], data["effort"]
+    except (ValueError, OSError, KeyError, TypeError):
+        pass
+    return None
 
 
 def settings(ctx):
-    _note_ignored_legacy(settings_path(ctx))
-    return ctx.model, ctx.effort
+    saved = _saved_settings(ctx)
+    return saved if saved is not None else (ctx.model, ctx.effort)
 
 
 def recorded_work_mode(record):
@@ -144,12 +122,14 @@ class ModelSettings:
         return model_catalog() if self.harness.spec.name == "codex" else {}
 
     def configured_context(self, ctx):
-        """The model and effort a job here runs with. Legacy on-disk model-settings files are
-        ignored (with a one-time warning when present); a topic's snapshot overrides the Harness's
-        configured defaults. A topic without a snapshot runs on the Harness's current defaults."""
-        legacy = self.harness.model_settings_path(ctx.state_dir)
-        ctx = dataclasses.replace(ctx, options={**ctx.options, "model_settings_path": str(legacy)})
-        _note_ignored_legacy(legacy)
+        """The model and effort a job here runs with. Each Harness keeps its own defaults
+        (model-settings/<harness>.json); a topic's snapshot overrides them. A topic without
+        one (from before snapshots) runs on its Harness's current defaults."""
+        ctx = dataclasses.replace(ctx, options={**ctx.options, "model_settings_path": str(
+            self.harness.model_settings_path(ctx.state_dir))})
+        if self.harness.spec.name == "codex" or callable(getattr(self.harness.backend, "model_catalog", None)):
+            model, effort = settings(ctx)
+            ctx = dataclasses.replace(ctx, model=model, effort=effort)
         if not ctx.topic_id:
             return ctx
         # Without LOCK: topic.json is replaced whole, so this reads one version, and every route of a message or a click
@@ -168,29 +148,15 @@ class ModelSettings:
         refuses the job here, before it is queued."""
         if not workspace_locked(ctx):
             return ctx  # Initial messages wait for all three selections.
-        # A topic on a removed provider's model is frozen (core/migrate.py retired-topics): its message never comes here.
+        removed = retired_provider(ctx.model)
+        if removed:
+            raise ValueError(retired_provider_notice(removed))
         self.harness.refuse_while_unavailable()
-        saved = "" if ctx.effort == "default" else ctx.effort
-        # A saved budget the model no longer lists (a topic bound before its catalog changed) runs at the level every card
-        # draws for it (core/budgets.py), so an older topic goes on instead of being refused by its backend below.
-        effort = budgets.lookup(ctx.state_dir, self.harness.spec.name, ctx.model).runs(saved)
-        # A level the model no longer lists says so in bridge.log (none saved taking the default is the usual case).
-        if saved and saved not in budgets.RETIRED_OPTIONS and effort != saved:
-            LOG.warning("model settings budget %s/%s: saved %r runs as %r", self.harness.spec.name, ctx.model, saved, effort)
-        if effort != ctx.effort:
-            ctx = dataclasses.replace(ctx, effort=effort)
         normalizer = getattr(self.harness.backend, "normalize_model_settings", None)
-        missing_model = not ctx.model or ctx.model == "default"
-        missing_effort = not ctx.effort and getattr(self.harness.backend, "resolve_empty_effort_on_submit", False)
-        if (missing_model or missing_effort) and callable(normalizer):
+        if not ctx.model and callable(normalizer):
             model, effort = normalizer(ctx, ctx.model, ctx.effort)
             return dataclasses.replace(ctx, model=model, effort=effort)
         model, effort = self.effort_preset(ctx, ctx.model, ctx.effort)
-        if callable(normalizer) and getattr(self.harness.backend, "normalize_non_empty_on_submit", True):
-            try:
-                model, effort = normalizer(ctx, model, effort)
-            except (RuntimeError, OSError) as exc:
-                LOG.warning("model settings normalize skipped for %s/%s: %s", self.harness.spec.name, model, type(exc).__name__)
         if (model, effort) != (ctx.model, ctx.effort):
             return dataclasses.replace(ctx, model=model, effort=effort)
         return ctx

@@ -1,5 +1,5 @@
 """The owner's principles (core/principles.py): the store, the block every turn reads (app/prompts.py
-principles_block, app/turns/runs.py), and the butler's three tools (app/butler/butler_tools.py)."""
+principles_block, app/runs.py), and the butler's three tools (app/butler_tools.py)."""
 from __future__ import annotations
 
 import json
@@ -12,9 +12,9 @@ from support import make_context, quiet
 from support.fake_backends import FakeBackend
 from support.records import write_job, write_topic
 from support.world import harness_app
-from covey.app.butler import butler_tools
+from covey.app import butler_tools
 from covey.app.harnesses import components
-from covey.app.butler.butler_env import ButlerEnv
+from covey.app.butler_env import ButlerEnv
 from covey.app.prompts import (BUTLER_RULES_TEXT, PRINCIPLES_HEAD, bridge_rules, constraints,
                                         butler_rules, principles_block, workspace_block)
 from covey.backends.claude.bridge import CLAUDE_SPEC
@@ -105,21 +105,6 @@ class StoreTest(unittest.TestCase):
         self.assertEqual((self.state / "principles.json.bad-1234").read_text(), "{not json")
         self.assertEqual([item["text"] for item in principles.load(self.state)["owner"]], ["新的一条"])
 
-    def test_a_file_that_cannot_be_read_now_is_left_as_it_is(self):
-        """W1-F (C10): a network disk's passing error was read as a bad file, moved aside and the principles started over."""
-        from unittest import mock
-        from covey.core.state import Unreadable
-        first, _ = principles.save(self.state, "owner", "回复用中文", now=1)
-        file = principles.path(self.state)
-        before = file.read_bytes()
-        for write in (lambda: principles.save(self.state, "owner", "新的一条", now=2),
-                      lambda: principles.delete(self.state, first["id"], now=2)):
-            with mock.patch.object(principles, "read_json", side_effect=OSError(5, "Input/output error")):
-                with self.assertRaises(Unreadable):
-                    write()
-            self.assertEqual(file.read_bytes(), before)
-            self.assertEqual(sorted(p.name for p in self.state.iterdir() if p.name.startswith("principles.json")), ["principles.json"])
-
     def test_bad_entries_are_skipped(self):
         principles.path(self.state).write_text(json.dumps({"owner": [
             {"id": "p000001", "text": "好的"}, {"id": "bad", "text": "id 不对"}, {"id": "p000002", "text": ""}, "x"],
@@ -163,7 +148,7 @@ class BlockTest(unittest.TestCase):
 
     def test_the_butler_is_told_when_to_save_and_delete(self):
         for rules in (BUTLER_RULES_TEXT, butler_rules()):
-            for words in ("memory_save", "“以后……”", "一句话说记了什么", "不记", "memory_revise", "memory_search"):
+            for words in ("principle_save", "“以后……”", "已记下：……", "不记", "principle_delete", "principles_list"):
                 self.assertIn(words, rules)
 
 
@@ -267,29 +252,26 @@ class TurnTest(unittest.TestCase):
                 self.assertNotIn("适合飞书的 Markdown", prompt)
                 self.assertNotIn("本任务检查点文件", prompt)
                 if sid is None:
-                    self.assertIn("通过飞书桥接器替用户回复别人（代答）", prompt)
+                    self.assertIn("通过飞书桥接器替主人回复别人（代答）", prompt)
         # Any other topic keeps them.
         write_topic(self.ctx, proxy=None)
         self.assertIn(CHECKPOINT_RULES, self.app().runs.bridge_rules(self.ctx, self.job()))
 
     def test_every_harness_has_it_in_its_rules_and_its_message(self):
-        """Every core backend takes the rules at the system level (the owner's call of 11-28, app/memory/rules_sent.py), the
-        principles with them, the system level's text and the message's alike."""
-        from covey.core.roster import CORE_HARNESSES
-
+        """Every Harness takes the rules at system level (owner 2026-12-01, Antigravity 2026-12-02) and reads the
+        principles in the turn's context with the rest of what changes."""
         self.save()
         for name in NAMES:
             with self.subTest(harness=name):
                 spec, backend, store = components(name)
-                # ACP has no system-level channel (its session/new takes no system prompt): its rules stay in the message.
-                # An extension's Harness declares its own (MASO has one since T1050); without one its rules stay in the
-                # message. The principles are in the rules either way.
-                if name in CORE_HARNESSES:
-                    self.assertEqual(backend_capabilities(backend, self.ctx).system_instructions, name != "acp")
+                system = backend_capabilities(backend, self.ctx).system_instructions
+                self.assertTrue(system)
                 runs = self.app(backend, spec, store).runs
-                self.assertIn(PRINCIPLES_HEAD + "\n" + BOTH, runs.bridge_rules(self.ctx, self.job(), system=True))
                 self.assertIn(PRINCIPLES_HEAD + "\n" + BOTH, runs.bridge_rules(self.ctx, self.job()))
                 self.assertIn(WORKSPACE_ONLY, runs.bridge_rules(self.ctx, self.job(sender=OTHER)))
+                if system:
+                    self.assertNotIn(PRINCIPLES_HEAD, runs.fixed_rules(self.ctx, self.job()))
+                    self.assertIn(PRINCIPLES_HEAD + "\n" + BOTH, runs._changing_rules(self.ctx, self.job(), fresh=True))
 
     def test_a_turn_reads_its_own_workspaces_group(self):
         self.save()
@@ -309,11 +291,8 @@ class ToolTest(unittest.TestCase):
         (self.state / "workspace-config.json").write_text(json.dumps({"workspaces": {"bridge": "/x", "kb": "/y"}}))
         write_job(self.state, "main-1", chat_id=self.CHAT, topic_id=butler.butler_topic_id(self.CHAT), job_id=12,
                   status="running")
-        runtime = type("R", (), {
-            "log": staticmethod(lambda line: None),
-            "access": type("A", (), {"owner_chat": staticmethod(lambda: self.CHAT),
-                                     "owner_space": staticmethod(lambda: self.CHAT)})(),
-        })()
+        runtime = type("R", (), {"log": staticmethod(lambda line: None),
+                                 "access": type("A", (), {"owner_chat": staticmethod(lambda: self.CHAT)})()})()
         self.env = ButlerEnv(runtime, None, None, None, state_dir=self.state, profile="unit")
 
     def call(self, name, **args):
@@ -363,31 +342,12 @@ class ToolTest(unittest.TestCase):
         self.assertEqual(answer["text"], "principle_save 没有完成：原则的正文是空的")
 
     def test_the_specs_name_every_handler(self):
-        """The principle tools are no longer listed (docs/butler.md 记忆): an older session's call is run as the memory tool
-        that took its place (core/butler_tool_specs.py RENAMED_TOOLS), and a request an older server wrote still has its handler."""
-        from covey.app.butler import butler_memory
-        from covey.core.butler_tool_specs import current_name
         specs = {tool["name"]: tool for tool in TOOLS}
         for name in ("principle_save", "principle_delete", "principles_list"):
             self.assertIn(name, butler_tools.TOOLS)
-            self.assertNotIn(name, specs)
-            self.assertIn(current_name(name), specs)
-            self.assertIn(current_name(name), butler_memory.TOOLS)
-        self.assertEqual(specs["memory_save"]["input_schema"]["required"], ["text", "kind", "scope", "quote"])
-        self.assertIn("只管这一次的", butler_rules())  # When not to save is the rules' (SHARED_RULES), said once.
-
-
-class PinTests(unittest.TestCase):
-    def test_principles_block_keeps_the_pinned_ones_past_its_limit(self):
-        old = {'text': '最早的', 'at': '2026-01-01T00:00:00Z'}
-        rows = [old, *({'text': f'第 {i} 条' + '庚' * 40, 'at': f'2026-02-{i + 1:02d}T00:00:00Z'} for i in range(5))]
-        self.assertNotIn('- 最早的', principles_block(rows, limit=120))
-        block = principles_block([{**old, 'pinned': True}, *rows[1:]], limit=120)
-        self.assertTrue(block.startswith(PRINCIPLES_HEAD))
-        self.assertIn('- 最早的', block)
-        self.assertIn('条较早的原则未列出', block)
-        # Nothing pinned: the block as it was.
-        self.assertEqual(principles_block(rows, limit=4000), principles_block([dict(row) for row in rows], limit=4000))
+            self.assertIn(name, specs)
+        self.assertEqual(specs["principle_save"]["input_schema"]["required"], ["scope", "text"])
+        self.assertIn("一次性的要求", specs["principle_save"]["description"])
 
 
 if __name__ == "__main__":

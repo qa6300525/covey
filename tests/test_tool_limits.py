@@ -1,5 +1,5 @@
-"""What a turn may do (app/turns/tool_limits.py): none for a group member's turn (群成员只读 was taken out), a 代答 topic's turn
-(PROXY), a READ turn kept off a Harness that cannot hold it, and how Claude Code and Codex
+"""What a turn may do (app/tool_limits.py): 群成员只读 (app/access.py read_only and member_mode, the 群聊 card and the
+confirmation card), the butler's read-only first turn (LOOK), a 代答 topic's turn (PROXY), and how Claude Code and Codex
 are held to them (backends/claude/argv.py, backends/codex/appserver.py); the 代答 turn's PreToolUse hook
 (backends/claude/tool_guard.py); who sent a task, carried through its waits, retries and continuations."""
 from __future__ import annotations
@@ -17,14 +17,15 @@ from unittest import mock
 
 from support import make_context, make_job
 from support.world import UnifiedCase
-from covey.app.turns import tool_limits
-from covey.app.access import Access
+from covey.app import tool_limits
+from covey.app.access import MEMBERS_ENV, Access
 from covey.backends.claude import argv as claude_argv
-from covey.backends.claude import tool_guard, upstream
+from covey.backends.claude import redaction, tool_guard
 from covey.backends.claude.bridge import ClaudeBackend
 from covey.backends.codex import appserver
-from covey.core.harness import (CONSULT, PROXY, READ, TOOL_LIMIT, TOOL_NOTES, HarnessCapabilities,
-                                JobCancelled, backend_capabilities)
+from covey.cards.group_manager import ask_card, ask_text, group_manager_card
+from covey.core.harness import (LOOK, PROXY, READ, TOOL_LIMIT, TOOL_NOTES, HarnessCapabilities, JobCancelled,
+                                backend_capabilities)
 from covey.core.groups import save_group
 from covey.core.jobs import find_job_record, upsert_job_record
 from covey.core.proxy import write_contact
@@ -37,21 +38,52 @@ def active(record):
     return {**record, 'active': True, 'external': False}
 
 
-class NoMemberHoldTests(unittest.TestCase):
-    """群成员只读 was taken out (T987): a member's turn is held to nothing, whatever COVEY_GROUP_MEMBERS or a record an older
-    release's 群聊 card wrote says."""
-
-    def test_a_members_turn_has_no_limit_whatever_the_switch_or_an_older_record_says(self):
+class AccessReadOnlyTests(unittest.TestCase):
+    def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        ctx = make_context(Path(tmp.name))
-        ctx.state_dir.mkdir()
-        access = Access(SimpleNamespace(state_dir=ctx.state_dir, owner_open_id=OWNER, log=lambda _: None))
-        save_group(ctx.state_dir, 'oc_g', lambda r: {**active(r), 'member_mode': 'read'})
-        with mock.patch.dict(os.environ, {'COVEY_GROUP_MEMBERS': 'read'}):
-            for sender in (MEMBER, OWNER, ''):
-                self.assertEqual(tool_limits.limit(access, ctx, make_job(chat_id='oc_g', sender_id=sender)), '')
-        self.assertFalse(hasattr(access, 'read_only'))
+        self.state = Path(tmp.name)
+        self.logs = []
+        self.access = Access(SimpleNamespace(state_dir=self.state, owner_open_id=OWNER, log=self.logs.append))
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=False))
+        os.environ.pop(MEMBERS_ENV, None)
+        os.environ.pop('LARK_BRIDGE_GROUP_MEMBERS', None)
+
+    def test_a_members_turn_is_read_only_where_the_owner_set_the_group_so(self):
+        save_group(self.state, 'oc_g', active)
+        self.assertEqual(self.access.member_mode('oc_g'), 'full')  # Unset: as before.
+        self.assertFalse(self.access.read_only('oc_g', MEMBER))
+        record = self.access.set_member_mode('oc_g', 'read')
+        self.assertEqual((record['member_mode'], record['member_mode_by']), ('read', OWNER))
+        self.assertIn('group chat=oc_g member_mode=read', self.logs[-1])
+        self.assertTrue(self.access.read_only('oc_g', MEMBER))
+        self.assertFalse(self.access.read_only('oc_g', OWNER))  # His own message.
+        self.assertTrue(self.access.read_only('oc_g', ''))  # Kept no sender in an active group: a member's.
+        save_group(self.state, 'oc_g', lambda r: {**r, 'active': False})
+        self.assertFalse(self.access.read_only('oc_g', ''))  # Only the owner is served there: his.
+        self.assertTrue(self.access.read_only('oc_g', MEMBER))  # Queued while it was open: still a member's.
+        self.access.set_member_mode('oc_g', 'full')
+        self.assertFalse(self.access.read_only('oc_g', MEMBER))
+
+    def test_never_in_a_direct_chat_a_personal_group_or_a_chat_without_a_record(self):
+        os.environ[MEMBERS_ENV] = 'read'
+        self.assertFalse(self.access.read_only('oc_dm', ''))
+        self.assertFalse(self.access.read_only('oc_unknown', MEMBER))
+        save_group(self.state, 'oc_mine', active)
+        from covey.core import spaces
+        self.access.spaces = dataclasses.replace(spaces.DEFAULT, personal_groups=frozenset({'oc_mine'}))
+        self.assertFalse(self.access.read_only('oc_mine', ''))
+
+    def test_the_deployments_default_holds_for_groups_never_chosen_for(self):
+        save_group(self.state, 'oc_g', active)
+        save_group(self.state, 'oc_h', active)
+        os.environ[MEMBERS_ENV] = 'read'
+        self.assertEqual(self.access.member_mode('oc_g'), 'read')
+        self.assertTrue(self.access.read_only('oc_g', MEMBER))
+        self.access.set_member_mode('oc_h', 'full')  # Chosen on the card: the card wins.
+        self.assertFalse(self.access.read_only('oc_h', MEMBER))
+        os.environ[MEMBERS_ENV] = 'yes'
+        self.assertEqual(self.access.member_mode('oc_g'), 'full')
 
 
 class LimitTests(unittest.TestCase):
@@ -64,14 +96,15 @@ class LimitTests(unittest.TestCase):
         self.access = Access(SimpleNamespace(state_dir=self.ctx.state_dir, owner_open_id=OWNER, log=lambda _: None))
         save_group(self.ctx.state_dir, 'oc_g', lambda r: {**active(r), 'member_mode': 'read'})
 
-    def test_a_members_turn_is_held_to_nothing_and_a_proxy_topic_is(self):
+    def test_a_member_in_a_read_only_group_a_read_only_start_and_a_proxy_topic(self):
         member = make_job(chat_id='oc_g', sender_id=MEMBER)
-        self.assertEqual(tool_limits.limit(self.access, self.ctx, member), '')  # 群成员只读 is gone (T987).
+        self.assertEqual(tool_limits.limit(self.access, self.ctx, member), READ)
         self.assertEqual(tool_limits.limit(self.access, self.ctx, make_job(chat_id='oc_g', sender_id=OWNER)), '')
-        # A job an older release marked read-only (the butler's read-only first turn, gone since T956): as any other.
-        self.assertEqual(tool_limits.limit(self.access, self.ctx, make_job(chat_id='oc_dm', read_only=True)), '')
+        self.assertEqual(tool_limits.limit(self.access, self.ctx, make_job(chat_id='oc_dm', read_only=True)), LOOK)
         self.assertEqual(tool_limits.limit(self.access, self.ctx, None), '')
-        self.assertIs(tool_limits.limited(self.access, self.ctx, member), self.ctx)
+        limited = tool_limits.limited(self.access, self.ctx, member)
+        self.assertEqual(limited.options[TOOL_LIMIT], READ)
+        self.assertTrue(tool_limits.note(limited).endswith(tool_limits.MEMBER_NOTE))
         self.assertIs(tool_limits.limited(self.access, self.ctx, make_job(chat_id='oc_dm')), self.ctx)
         self.assertEqual(tool_limits.note(self.ctx), '')
         # A 代答 topic, whoever speaks: its contact's notes go with it.
@@ -84,17 +117,17 @@ class LimitTests(unittest.TestCase):
 
     def test_only_a_read_turn_on_a_harness_that_cannot_hold_it_is_refused(self):
         read = dataclasses.replace(self.ctx, options={TOOL_LIMIT: READ})
-        self.assertIn('这一轮没有启动', tool_limits.refusal(read, HarnessCapabilities(), 'Later'))
-        self.assertIn('Later 做不到只读', tool_limits.refusal(read, HarnessCapabilities(), 'Later'))
+        self.assertIn('这一轮没有启动', tool_limits.refusal(read, HarnessCapabilities(), 'Pi'))
+        self.assertIn('Pi 做不到只读', tool_limits.refusal(read, HarnessCapabilities(), 'Pi'))
         self.assertEqual(tool_limits.refusal(read, HarnessCapabilities(read_only=True), 'Codex'), '')
+        look = dataclasses.replace(self.ctx, options={TOOL_LIMIT: LOOK})
+        self.assertEqual(tool_limits.refusal(look, HarnessCapabilities(), 'Pi'), '')  # The words alone.
         self.assertTrue(backend_capabilities(ClaudeBackend(), self.ctx).read_only)
 
 
 class ClaudeArgvTests(unittest.TestCase):
     def argv(self, **options):
-        # A turn in a repository under the home (/x): the home-search hook of a turn started from the home itself is
-        # tests/test_home_search.py's.
-        ctx = make_context(Path('/x'), workdir=Path('/x/repo'), backend_cmd=['claude'], options=options)
+        ctx = make_context(Path('/x'), backend_cmd=['claude'], options=options)
         return claude_argv.stream_argv(ClaudeBackend(), ctx)
 
     @staticmethod
@@ -109,35 +142,14 @@ class ClaudeArgvTests(unittest.TestCase):
         self.assertNotIn('--disallowedTools', argv)
         self.assertNotIn('--settings', argv)
 
-    def test_the_extensions_hooks_go_into_the_one_settings_but_not_a_proxy_or_consult_turn(self):
-        """backends/claude/argv.py TURN_HOOKS, after Wyu981011/covey 50fc367e: an extension adds Claude Code hooks to a
-        topic's turns without touching the user's or the project's settings."""
-        hooks = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [{'type': 'command', 'command': '/abs/hook'}]}],
-                 'SessionStart': [{'hooks': [{'type': 'command', 'command': '/abs/start'}]}]}
-        for options in ({}, {TOOL_LIMIT: READ}):
-            argv = self.argv(**options, **{claude_argv.TURN_HOOKS: hooks, upstream.SETTINGS_ENV: {'A': 'b'}})
-            self.assertEqual(argv.count('--settings'), 1)
-            self.assertEqual(json.loads(self.value(argv, '--settings')), {'env': {'A': 'b'}, 'hooks': hooks})
-        settings = json.loads(self.value(self.argv(**{TOOL_LIMIT: PROXY, claude_argv.TURN_HOOKS: hooks}), '--settings'))
-        self.assertEqual(list(settings['hooks']), ['PreToolUse'])  # Its tool guard's alone.
-        self.assertIn('covey_tool_guard.py', settings['hooks']['PreToolUse'][0]['hooks'][0]['command'])
-        self.assertNotIn('--settings', self.argv(**{TOOL_LIMIT: CONSULT, claude_argv.TURN_HOOKS: hooks}))
-        self.assertNotIn('--settings', self.argv(**{claude_argv.TURN_HOOKS: {}}))
-
-    def test_hooks_merge_by_event_and_a_table_of_another_shape_is_refused(self):
-        first = {'PreToolUse': [{'matcher': 'Bash', 'hooks': [{'type': 'command', 'command': '/a'}]}]}
-        second = {'PreToolUse': [{'matcher': 'Edit', 'hooks': [{'type': 'command', 'command': '/b'}]}],
-                  'Stop': [{'hooks': [{'type': 'command', 'command': '/c'}]}]}
-        self.assertEqual(claude_argv.merge_hooks(first, None, second, {}),
-                         {'PreToolUse': first['PreToolUse'] + second['PreToolUse'], 'Stop': second['Stop']})
-        self.assertEqual(first['PreToolUse'][0]['matcher'], 'Bash')  # The tables given are not changed.
-        self.assertEqual(len(first['PreToolUse']), 1)
-        for bad in (['PreToolUse'], {'PreToolUse': {'matcher': 'Bash'}}, {1: []}):
-            with self.subTest(bad=bad), self.assertRaises(ValueError):
-                claude_argv.merge_hooks(bad)
+    def test_a_look_turn_goes_without_the_tools_that_change_files(self):
+        argv = self.argv(**{TOOL_LIMIT: LOOK})
+        self.assertEqual(self.value(argv, '--disallowedTools'), 'Edit,Write,NotebookEdit')
+        self.assertNotIn('--tools', argv)
+        self.assertNotIn('--strict-mcp-config', argv)
 
     def test_a_proxy_turn_has_its_hook_beside_the_relay_in_one_settings(self):
-        argv = self.argv(**{TOOL_LIMIT: PROXY, TOOL_NOTES: '/abs/notes', upstream.SETTINGS_ENV: {'A': 'b'}})
+        argv = self.argv(**{TOOL_LIMIT: PROXY, TOOL_NOTES: '/abs/notes', redaction.SETTINGS_ENV: {'A': 'b'}})
         self.assertEqual(self.value(argv, '--tools'), 'Read,Grep,Glob,Bash,Edit,Write')
         self.assertIn('--strict-mcp-config', argv)
         self.assertEqual(argv.count('--settings'), 1)
@@ -154,7 +166,7 @@ class ClaudeArgvTests(unittest.TestCase):
         argv = self.argv()
         for flag in ('--tools', '--disallowedTools', '--strict-mcp-config', '--settings'):
             self.assertNotIn(flag, argv)
-        self.assertEqual(json.loads(self.value(self.argv(**{upstream.SETTINGS_ENV: {'A': 'b'}}), '--settings')),
+        self.assertEqual(json.loads(self.value(self.argv(**{redaction.SETTINGS_ENV: {'A': 'b'}}), '--settings')),
                          {'env': {'A': 'b'}})
         self.assertNotIn('--tools', self.argv(tools=('Read',)))  # A lead's list of old: LEAD holds it now (ArgvTest).
 
@@ -163,8 +175,8 @@ class CodexSandboxTests(unittest.TestCase):
     def ctx(self, **options):
         return make_context(Path('/x'), options=options)
 
-    def test_a_read_turn_runs_in_the_read_only_sandbox_for_the_thread_and_the_turn(self):
-        for limit in (READ,):
+    def test_a_read_or_look_turn_runs_in_the_read_only_sandbox_for_the_thread_and_the_turn(self):
+        for limit in (READ, LOOK):
             params, _ = appserver.thread_params(self.ctx(**{TOOL_LIMIT: limit}), None)
             self.assertEqual(params['sandbox'], 'read-only')
             self.assertEqual(self.turn(**{TOOL_LIMIT: limit})['sandboxPolicy'], {'type': 'readOnly'})
@@ -241,8 +253,8 @@ class GuardTests(unittest.TestCase):
 
 
 class RunsLimitTests(UnifiedCase):
-    """A turn's limit reaches its backend before anything of the turn runs; a member's turn, whatever an older release's
-    群成员只读 record says, has none (T987)."""
+    """A turn's limit reaches its backend before anything of the turn runs; a member's turn of a read-only group never
+    runs on a Harness that cannot hold it."""
 
     def setUp(self):
         super().setUp()
@@ -259,7 +271,7 @@ class RunsLimitTests(UnifiedCase):
         def run(request):
             seen.append(request)
             raise JobCancelled('stop here')
-        caps = (mock.patch('covey.app.turns.runs.backend_capabilities', return_value=backend_caps) if backend_caps
+        caps = (mock.patch('covey.app.runs.backend_capabilities', return_value=backend_caps) if backend_caps
                 else contextlib.nullcontext())
         with caps, mock.patch.object(self.codex.backend, 'run', side_effect=run):
             try:
@@ -268,16 +280,21 @@ class RunsLimitTests(UnifiedCase):
                 result = None
         return seen, result
 
-    def test_a_members_turn_runs_as_the_owners_own(self):
-        for sender in (MEMBER, 'owner'):
-            [request], _ = self.turn(sender)
-            self.assertNotIn(TOOL_LIMIT, request.context.options)
-            self.assertNotIn('这一轮只读', request.prompt)
-        self.assertNotIn('limit=read', ' '.join(self.logs))
+    def test_a_members_turn_runs_read_only_and_says_so(self):
+        [request], _ = self.turn(MEMBER)
+        self.assertEqual(request.context.options[TOOL_LIMIT], READ)
+        self.assertTrue(request.prompt.endswith(tool_limits.MEMBER_NOTE))
+        self.assertIn('limit=read', ' '.join(self.logs))
+        [request], _ = self.turn('owner')  # The owner's own: as before.
+        self.assertNotIn(TOOL_LIMIT, request.context.options)
+        self.assertNotIn('这一轮只读', request.prompt)
 
-    def test_a_members_turn_runs_on_a_harness_that_cannot_hold_reading(self):
+    def test_a_harness_that_cannot_hold_it_does_not_run_it(self):
         seen, result = self.turn(MEMBER, HarnessCapabilities())
-        self.assertEqual(len(seen), 1)
+        self.assertEqual(seen, [])
+        self.assertTrue(result.is_error)
+        self.assertEqual(result.outcome.error_code, 'read_only_refused')
+        self.assertIn('做不到只读', result.failure_detail)
 
 
 class SenderCarriedTests(UnifiedCase):
@@ -288,8 +305,7 @@ class SenderCarriedTests(UnifiedCase):
         upsert_job_record(self.ctx.state_dir, 'm1', job_id=3, message_id='m1', chat_id='oc_g', user_text='看下日志',
                           sender_id=MEMBER, read_only=True, status='waiting_workspace')
         restored = codex.submission.job_from_record(target, find_job_record(self.ctx.state_dir, 'm1'))
-        self.assertEqual(restored.sender_id, MEMBER)
-        self.assertFalse(getattr(restored, 'read_only', False))  # An older record's mark: read as nothing (T956).
+        self.assertEqual((restored.sender_id, restored.read_only), (MEMBER, True))
         from covey.app.runner_ipc import RunnerLink
         posted = []
         with mock.patch('covey.app.runner_ipc.post', side_effect=lambda folder, payload: posted.append(payload) or 'op'), \
@@ -298,6 +314,49 @@ class SenderCarriedTests(UnifiedCase):
             RunnerLink(self.root).enqueue('codex', target, 'answer', 'oc_g', 'answer-y', None)
         self.assertEqual(posted[0]['sender_id'], MEMBER)
         self.assertNotIn('sender_id', posted[1])  # None known: none sent, as before.
+
+
+class GroupCardTests(unittest.TestCase):
+    """The 群聊 card's 设为只读 / 取消只读 and the confirmation card's words."""
+
+    def buttons(self, card):
+        found = []
+
+        def walk(value):
+            if isinstance(value, dict):
+                if value.get('tag') == 'button':
+                    found.append((value['text']['content'], value['behaviors'][0]['value']))
+                for child in value.values():
+                    walk(child)
+            elif isinstance(value, list):
+                for child in value:
+                    walk(child)
+        walk(card)
+        return found
+
+    def test_an_active_rows_button_names_the_mode_it_sets_and_its_tag_the_mode_it_has(self):
+        groups = [{'chat_id': 'oc_a1', 'active': True, 'external': False},
+                  {'chat_id': 'oc_a2', 'active': True, 'external': False, 'member_mode': 'read'},
+                  {'chat_id': 'oc_a3', 'active': False, 'external': False}]
+        card = group_manager_card('t' * 24, {'revision': 1, 'page': 0}, groups, {})
+        labels = [(label, value.get('chat'), value.get('mode')) for label, value in self.buttons(card)]
+        self.assertIn(('设为只读', 'oc_a1', 'read'), labels)
+        self.assertIn(('取消只读', 'oc_a2', 'full'), labels)
+        self.assertNotIn('oc_a3', [chat for label, chat, mode in labels if mode])  # Not active: nothing to set.
+        text = json.dumps(card, ensure_ascii=False)
+        self.assertEqual(text.count('群成员只读</text_tag>'), 1)
+        # The deployment's default read: a group never chosen for is read-only on the card too.
+        card = group_manager_card('t' * 24, {'revision': 1, 'page': 0}, groups[:1], {}, members='read')
+        self.assertEqual([label for label, _ in self.buttons(card)][0], '取消只读')
+
+    def test_the_confirmation_card_says_what_members_could_do(self):
+        full = json.dumps(ask_card({'chat': 'oc_g', 'name': '项目群'}), ensure_ascii=False)
+        self.assertIn('用你的全部权限和凭据', full)
+        self.assertIn('设为只读', full)
+        read = json.dumps(ask_card({'chat': 'oc_g', 'name': '项目群', 'members': 'read'}), ensure_ascii=False)
+        self.assertNotIn('用你的全部权限和凭据', read)
+        self.assertIn('只能读文件和搜索', read)
+        self.assertIn('读得到你机器上的文件', ask_text({'chat': 'oc_g', 'members': 'read'}))
 
 
 if __name__ == '__main__':

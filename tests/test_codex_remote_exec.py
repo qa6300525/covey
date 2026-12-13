@@ -13,8 +13,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from covey.app.butler import butler_topics
-from covey.app.launch import launch as app_launch
+from covey.app import butler_topics
+from covey.app import launch as app_launch
 from covey.backends.codex import appserver as codex_appserver
 from covey.backends.codex import bridge as codex_bridge
 from covey.backends.codex import events as codex_events
@@ -26,6 +26,7 @@ from covey.core.harness import (
     BridgeContext,
     CONSULT,
     LEAD,
+    LOOK,
     PROXY,
     READ,
     RunInputs,
@@ -95,7 +96,7 @@ class CodexRemoteExecTest(unittest.TestCase):
 
     def test_switch_off_regression_leaves_codex_behavior_unchanged(self) -> None:
         backend = codex_bridge.CodexBackend()
-        for mode in (None, READ, LEAD, CONSULT, PROXY):
+        for mode in (None, READ, LEAD, LOOK, CONSULT, PROXY):
             opts = {TOOL_LIMIT: mode} if mode else {}
             ctx = _make_ctx(self.state_dir, self.workdir, options=opts)
             with mock.patch.dict(os.environ, {}, clear=False):
@@ -327,7 +328,7 @@ class CodexRemoteExecTest(unittest.TestCase):
                 self.assertIn("bridge_turn_files", params["developerInstructions"])
 
                 # Verify READ/LEAD/LOOK turns write read_only=True and drop checkpoint_path.
-                for ro_limit in (READ, LEAD):
+                for ro_limit in (READ, LEAD, LOOK):
                     ctx_ro = _make_ctx(self.state_dir, self.workdir, options={TOOL_LIMIT: ro_limit})
                     self.assertTrue(remote_exec.remote_read_only(ctx_ro))
                     with remote_exec.RemoteTurnFiles(ctx_ro, target, checkpoint_path=str(cp_path), read_only=True) as rf_ro:
@@ -395,7 +396,8 @@ class CodexRemoteExecTest(unittest.TestCase):
             }
 
         with mock.patch.dict(os.environ, env, clear=False), \
-             mock.patch.object(butler_topics, "load_config", return_value=ws_cfg):
+             mock.patch.object(butler_topics, "load_config", return_value=ws_cfg), \
+             mock.patch.object(butler_topics, "backend_capabilities", return_value=SimpleNamespace(redaction=False)):
             app_launch.check_execution_target(str(self.workdir), "codex", "direct")
             with self.assertRaises(ValueError):
                 app_launch.check_execution_target(str(self.workdir), "codex", "worktree")
@@ -576,10 +578,7 @@ class CodexRemoteExecTest(unittest.TestCase):
         self.assertIn("features.unified_exec=false", argv)
         self.assertIn('web_search="disabled"', argv)
         # Explicit remote=False ignores disk config completely
-        local_flags = codex_appserver.server_flags(ctx, remote=False)
-        self.assertIn(codex_appserver.QUESTION_FLAG, local_flags)
-        for disabled in remote_exec.DISABLED_FEATURES:
-            self.assertNotIn(disabled, local_flags)
+        self.assertEqual(codex_appserver.server_flags(ctx, remote=False), ["-c", codex_appserver.QUESTION_FLAG])
 
     def test_p1_remote_home_no_writeback_concurrency_and_real_eq_home(self) -> None:
         # 1) real == home must fail closed BEFORE scrubbing or overwriting config.toml
@@ -678,15 +677,18 @@ class CodexRemoteExecTest(unittest.TestCase):
         missing = self.root / "missing.json"
         with mock.patch.dict(os.environ, {"COVEY_EXEC_TARGETS": str(missing)}, clear=False), \
              mock.patch("covey.backends.codex.handoff.summarize", side_effect=AssertionError("must not summarize")):
-            text, outcome = backend.handoff_summary(ctx, sid, "summarize")
+            text, outcome = backend.handoff_summary(ctx, sid, "summarize", redact=False)
             self.assertEqual(text, "")
             self.assertIn("配置异常", outcome)
+        with mock.patch.dict(os.environ, {"COVEY_EXEC_TARGETS": str(missing)}, clear=False), \
+             mock.patch("covey.backends.codex.export.export_turn", side_effect=AssertionError("must not export")):
+            self.assertIsNone(backend.export_turn(ctx, sid, 0.0, 1.0))
 
-        # 2) Valid remote target: handoff checks CLI gate and merges DISABLED_FEATURES
+        # 2) Valid remote target: handoff checks CLI gate and merges DISABLED_FEATURES; export never falls back to owner's rollout_dir
         env = self._write_cfg()
         with mock.patch.dict(os.environ, env, clear=False), \
              mock.patch.object(remote_exec, "check_cli_gate", return_value="CLI gate failed"):
-            text, outcome = backend.handoff_summary(ctx, sid, "summarize")
+            text, outcome = backend.handoff_summary(ctx, sid, "summarize", redact=False)
             self.assertEqual(text, "")
             self.assertIn("门禁", outcome)
 
@@ -699,11 +701,22 @@ class CodexRemoteExecTest(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=False), \
              mock.patch.object(remote_exec, "check_cli_gate", return_value=""), \
              mock.patch("covey.backends.codex.handoff.summarize", side_effect=fake_summarize):
-            text, outcome = backend.handoff_summary(ctx, sid, "summarize")
+            text, outcome = backend.handoff_summary(ctx, sid, "summarize", redact=False)
             self.assertEqual((text, outcome), ("summary", "写好了"))
         self.assertEqual(len(seen_extra), 1)
         self.assertIn("features.shell_tool=false", seen_extra[0])
         self.assertIn("features.multi_agent_v2=false", seen_extra[0])
+
+        seen_dirs: list[Path] = []
+
+        def spy_export(_ctx, _sid, _since, _until, root_dir):
+            seen_dirs.append(Path(root_dir))
+            return None
+
+        with mock.patch.dict(os.environ, env, clear=False), \
+             mock.patch("covey.backends.codex.export.export_turn", side_effect=spy_export):
+            self.assertIsNone(backend.export_turn(ctx, sid, 0.0, 1.0))
+        self.assertEqual(seen_dirs, [self.state_dir / "codex-remote-home" / "sessions"])
 
         # 3) pull_dir sanitizes traversal topic_id into <state>/tmp/remote-pull/<safe>
         with mock.patch.dict(os.environ, env, clear=False):

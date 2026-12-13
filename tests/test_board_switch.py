@@ -1,44 +1,46 @@
-"""菜单「看板」 in every deployment, 早晚汇总 off too (T813: COVEY_BOARD, which T604 added for a board without the
-digest, is retired; a manifest that still sets it changes nothing). Before T604 看板 came only with COVEY_DIGEST_TIMES."""
+"""菜单「看板」 on its own (COVEY_BOARD=1, core/app_manifest.py board_switch; ./install writes it): the board without
+早晚汇总, which stays its own switch, and a deployment that has 看板 through the digest keeps it. Before T604 看板 came
+only with COVEY_DIGEST_TIMES, so a new install had none."""
 from __future__ import annotations
 
 import json
+import os
 import time
 import unittest
 from unittest import mock
 
 from support.world import UnifiedCase
-from covey.app.panels import digest as digest_panel
-from covey.app.panels.digest import RECORD, Digest
-from covey.core import app_manifest as manifest, butler_settings
+from covey.app.digest import RECORD, Digest
+from covey.core import app_manifest as manifest
+from covey.service import installer
 
 CHAT = "oc_dm"
 
 
 def menu(env):
-    return [need.name for need in manifest.required(env, bottom_menu=True) if need.kind == "menu"]
-
-
-def slash(env):
-    return [item.key for item in manifest.slash_commands(env)]
+    return [need.name for need in manifest.required(env) if need.kind == "menu"]
 
 
 class ManifestTest(unittest.TestCase):
-    def test_the_app_always_needs_the_item(self):
-        board = ["weekly_usage", "digest_board"]
+    def test_the_app_needs_the_item_with_the_switch_or_the_digest_as_before(self):
+        board = ["weekly_usage", "digest_board", "bridge_settings"]
         with mock.patch.object(manifest, "proxy_sender", return_value=False):
-            for reader, expected in ((slash, ["project_talk_picker", "usage_report"]), (menu, board)):
-                for env in ({}, {"COVEY_BOARD": "0"}):
-                    with self.subTest(reader=reader.__name__, env=env):
-                        self.assertEqual(reader(env), expected)
+            self.assertEqual(menu({}), ["weekly_usage", "bridge_settings"])
+            self.assertEqual(menu({"COVEY_BOARD": "0"}), ["weekly_usage", "bridge_settings"])
+            self.assertEqual(menu({"COVEY_BOARD": "1"}), board)
+            self.assertEqual(menu({"COVEY_DIGEST_TIMES": "09:30"}), board)  # Through the digest, as before.
+            self.assertEqual(menu({"COVEY_BOARD": "0", "COVEY_DIGEST_TIMES": "09:30"}), board)
+
+    def test_a_new_install_has_it(self):
+        self.assertEqual(installer.INSTALL_SWITCHES["COVEY_BOARD"], "1")
 
 
 class BoardMenuTest(UnifiedCase):
-    def test_with_the_digest_off_the_menu_has_the_board_and_no_digest_runs(self):
-        self.assertIn("digest_board", self.app.menu.actions)
-        butler_settings.update(self.ctx.state_dir, digest_times="off")
-        app = type(self.app)(script_path=self.app.runtime.script_path)
-        self.assertEqual(digest_panel.configured(state_dir=self.ctx.state_dir), [])
+    def test_with_the_switch_the_menu_has_the_board_and_no_digest_runs(self):
+        self.assertNotIn("digest_board", self.app.menu.actions)  # Neither set: as before.
+        with mock.patch.dict(os.environ, {"COVEY_BOARD": "1"}):
+            app = type(self.app)(script_path=self.app.runtime.script_path)
+            self.assertEqual(app.digest.threads(), ())  # No 早晚汇总: no thread, nothing sent at any time.
         self.assertEqual((app.menu.actions["digest_board"].__func__, app.menu.folds["digest_board"].__func__),
                          (Digest.board, Digest.fold_board))
 
@@ -50,10 +52,12 @@ class BoardMenuTest(UnifiedCase):
         self.app.runtime.access.remember_owner_chat(CHAT)
         self.app.digest.link = lambda ctx, chat, text, cards=None: text  # No T links to look up.
         now = time.time()
-        butler_settings.update(self.ctx.state_dir, digest_times="off")
-        self.assertEqual(self.app.digest.board_view(self.ctx, CHAT, now=now)["since"], now - 86400)
-        self.app.handle_menu_event({"event_id": "ev1", "event_key": "digest_board", "operator_open_id": "owner"},
-                                   self.ctx)
+        with mock.patch.dict(os.environ, {"COVEY_BOARD": "1"}):
+            self.app.menu.actions.update(self.app.digest.menu_items())  # As a Bridge launched with the switch.
+            self.app.menu.folds.update(self.app.digest.menu_folds())
+            self.assertEqual(self.app.digest.board_view(self.ctx, CHAT, now=now)["since"], now - 86400)
+            self.app.handle_menu_event({"event_id": "ev1", "event_key": "digest_board", "operator_open_id": "owner"},
+                                       self.ctx)
         outcomes = [line.split("outcome=")[1] for line in self.logs if line.startswith("bot menu key=")]
         self.assertEqual((outcomes, len(puts)), (["digest_board"], 1))
         self.assertIn("还没有话题", json.dumps(puts[0], ensure_ascii=False))  # A chat that never had a topic (cards/board.py empty_state).

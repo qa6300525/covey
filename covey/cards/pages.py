@@ -9,8 +9,8 @@ words that open (cards/answer_card.py words_fold) under the first one's row; wha
 (``Paged.alone``: the caller sends that one, cards/answer_card.py tail_card). A card with no row says which it is on a
 grey line first ("分 3 张发 · 1/3").
 
-``fits``: a card one message can carry: at most ANSWER_CARD_BYTES of once-serialized JSON (aligned with
-core/card_limits.py ``check``, which measures ``json_size``); a CardKit card (``cardkit``) also within what CardKit
+``fits``: a card one message can carry: at most ANSWER_CARD_BYTES of JSON and at most SENT_BYTES once that JSON is
+escaped again, as the request carries it (Feishu takes 30 KB); a CardKit card (``cardkit``) also within what CardKit
 renders (cards/card_cost.py). ``split`` cuts after a paragraph, else after a line, else in a line after a sentence's
 end, else where the room ends, never inside inline code, a link or a tag; a code block cut in two is closed on one card
 and opened again on the next, a table goes on under its header row again. ``answer_pages``: cards/review.py
@@ -22,24 +22,18 @@ import dataclasses
 import json
 import re
 
-from covey.cards.elements import card, json_size, md, note
-from covey.cards import review
-from covey.cards.review import ANSWER_CARD_BYTES, one_card
-from covey.cards.ui import BODY_PADDING, BODY_SPACING, alongside_line, banded, labelled, role_of, speaker_row, split_ask
-from covey.core import card_limits
+from covey.cards.elements import CARD_NODES, card, element_count, json_size, md, note
+from covey.cards.review import ANSWER_CARD_BYTES
+from covey.cards.ui import BODY_PADDING, BODY_SPACING, banded, labelled, role_of, speaker_row, split_ask
 
-# Drawn to in cards/review.py one_card (an answer card falls back to one text by it); read here by name too.
-SENT_BYTES, PAGE_NODES = review.SENT_BYTES, review.PAGE_NODES
-
-MARGIN = card_limits.PAGE_MARGIN  # Kept free on each card for what ``finish`` adds (its other parts' links) and a longer page mark.
+SENT_BYTES = 29_000  # A card's JSON escaped once more, as a message request carries it, under Feishu's 30 KB.
+PAGE_NODES = CARD_NODES - 10  # Tagged nodes a card may have, a few kept free (CardKit refuses one over 200: 300305).
+MARGIN = 600  # Kept free on each card for what ``finish`` adds (its other parts' links) and a longer page mark.
 PARAGRAPH = 0.6  # A card is cut after its last paragraph when that leaves it at least this full, else after a line.
 SENTENCE = 0.6  # A line is cut after its last sentence end when that leaves the room at least this full.
-MIN_ROOM = card_limits.PAGE_MIN_ROOM  # Bytes of text a card takes whatever else it carries, so a text always ends.
+MIN_ROOM = 2000  # Bytes of text a card takes whatever else it carries, so a text always ends.
 TRIES, SHRINK = 4, 0.85  # Cards that do not fit once finished: cut again, each card's room this much smaller.
 MANY = 99  # The page mark measured before the count is known: "1/99" is as long as most.
-# A reply that takes more cards than this is not sent on them all (B12): its card keeps the conclusion and says the whole of it
-# is the file the topic's own answer went as (app/butler/relay_send.py ``_made``). 300 KB of answer was 16 cards in a row.
-MAX_PAGES = card_limits.MAX_PAGES
 
 
 @dataclasses.dataclass(frozen=True)
@@ -52,16 +46,19 @@ class Page:
 class Paged:
     pages: tuple
     alone: bool = False  # What follows the text did not fit under the last card: the caller sends it on its own.
-    after: tuple = ()  # When ``alone``: what goes atop the caller's card of it (a relay's 这一轮中途的汇报, relay_pages).
 
 
-sent_size = card_limits.sent_size  # The bytes of a card as a message request carries it (core/card_limits.py).
+def sent_size(built) -> int:
+    """The bytes of ``built`` as a message request carries it: its JSON, escaped again as a string."""
+    return len(json.dumps(json.dumps(built, ensure_ascii=False), ensure_ascii=False).encode("utf-8"))
 
 
 def fits(built, *, cardkit=False) -> bool:
-    """Whether one card message can carry ``built``: ANSWER_CARD_BYTES of once-serialized JSON and PAGE_NODES tagged
-    nodes; ``cardkit``: a card CardKit creates (a question's copy), within its rendered size too (cards/card_cost.py)."""
-    if not one_card(built):
+    """Whether one card message can carry ``built``: ANSWER_CARD_BYTES of JSON and SENT_BYTES as the request carries
+    it, PAGE_NODES tagged nodes; ``cardkit``: a card CardKit creates (a question's copy), within its rendered size too
+    (cards/card_cost.py)."""
+    if (not isinstance(built, dict) or json_size(built) > ANSWER_CARD_BYTES or sent_size(built) > SENT_BYTES
+            or element_count(built) > PAGE_NODES):
         return False
     if cardkit:
         from covey.cards.card_cost import CARD_COST_BUDGET, card_cost
@@ -220,9 +217,7 @@ def paged(text, draw, *, finish=None, reserve=False) -> Paged:
 
         def room(n, scale=scale):
             used = first if n == 1 else other
-            once = int((ANSWER_CARD_BYTES - used[0] - MARGIN) * scale)
-            # Only once-serialized JSON bytes bound a card message (core/card_limits.py); keep the pair shape for split().
-            return (once, max(once * 4, MIN_ROOM))
+            return (int((ANSWER_CARD_BYTES - used[0] - MARGIN) * scale), int((SENT_BYTES - used[1] - MARGIN) * scale))
         parts = split(text, room)
         total = len(parts)
         cards = [finish(draw(part, n, total, reserve and n == total)) for n, part in enumerate(parts, 1)]
@@ -237,44 +232,19 @@ def paged(text, draw, *, finish=None, reserve=False) -> Paged:
     return result
 
 
-def tail_apart(result, draw, text="") -> Paged:
-    """``result`` (``paged`` without ``reserve``) with what follows the text on a card of its own after the others when
-    the last could not hold it (``alone``), numbered with them: ``draw("", n, n, True)``; ``text``, that card's Markdown
-    when Feishu refuses it."""
-    if not result.alone:
-        return result
-    total = len(result.pages) + 1
-    pages = [Page(draw(page.text, n, total, False), page.text) for n, page in enumerate(result.pages, 1)]
-    return Paged((*pages, Page(draw("", total, total, True), text)))
-
-
-def paged_after(text, draw, more, draw_more, *, reserve=False) -> Paged:
-    """``text`` over cards as ``paged`` cuts it with ``draw``, then ``more`` over cards of its own as ``draw_more`` draws
-    them (a relay's 这一轮中途的汇报, each card's part of them in a fold: cards/relay_card.py), all numbered together; what
-    follows goes under the last of ``more``'s (``reserve`` as ``paged`` takes it; ``alone`` when it did not fit there)."""
-    first, rest = paged(text, draw), paged(more, draw_more, reserve=reserve)
-    total = len(first.pages) + len(rest.pages)
-    cards = [Page(draw(page.text, n, total, False), page.text) for n, page in enumerate(first.pages, 1)]
-    for k, page in enumerate(rest.pages, 1):
-        last = k == len(rest.pages) and not rest.alone
-        cards.append(Page(draw_more(page.text, len(first.pages) + k, total, last), page.text))
-    return Paged(tuple(cards), rest.alone)
-
-
-def drawer(summary, *, row=None, words=(), label="", element_id=None, tail=(), update_multi=False, part_element=None):
+def drawer(summary, *, row=None, words=(), label="", element_id=None, tail=(), update_multi=False):
     """``draw`` for ``paged``: each part in a speaker's card's look (docs/ui.md 5.3): ``row(page)`` (the speaker's row
     with ``page``, "2/3", in it; None: a card with no row, which says which it is on a grey line first), ``words``
     under the first card's row (the owner's words that open, its head's other blocks), the part (``label`` grey
-    before it on the first, as cards/review.py reply_shown; ``element_id`` its ID on each; ``part_element`` (text ->
-    element): drawn so instead of as Markdown), ``tail`` under the last; ``summary``, the chat list's preview, with the
-    page after it."""
+    before it on the first, as cards/review.py reply_shown; ``element_id`` its ID on each), ``tail`` under the last;
+    ``summary``, the chat list's preview, with the page after it."""
     from covey.cards.answer_card import with_facts_rule
 
     def draw(part, n, total, last):
         page = f"{n}/{total}" if total > 1 else ""
         head = [row(page)] if row else ([note(f"分 {total} 张发 · {page}")] if page else [])
         text = labelled(part, label) if n == 1 and label else part
-        body = ([part_element(text)] if part_element else [md(text, element_id=element_id)]) if part else []
+        body = [md(text, element_id=element_id)] if part else []
         ending = with_facts_rule(body, tail) if last else ()
         elements = copy.deepcopy([*head, *(words if n == 1 else ()), *body, *ending])
         look = dict(padding=BODY_PADDING, spacing=BODY_SPACING) if row else {}
@@ -303,12 +273,9 @@ def answer_pages(text, summary, tail=(), head=(), *, link=None, finish=None) -> 
     from covey.cards.review import ANSWER_ID, drop_part_heading, reply_body
 
     meta, rest = split_ask(head)
-    from covey.core.rich_md import card_markdown
-
-    body = card_markdown(drop_part_heading(reply_body(text)))  # Pages are markdown: 富文本块 in words.
+    body = drop_part_heading(reply_body(text))
     body = link(body) if link else body
     quoted = not meta or role_of(meta.get("who")) == "butler"  # The butler's row quotes his words itself.
-    beside = [part for part in (alongside_line(meta),) if part] if meta else []  # 同时在做：… under the first row (U28).
-    words, tail = finished(finish, [*beside, *([] if quoted else [part for part in (words_fold(meta),) if part]), *rest], tail)
+    words, tail = finished(finish, [*([] if quoted else [part for part in (words_fold(meta),) if part]), *rest], tail)
     row = (lambda page: speaker_row(meta, page=page)) if meta else None
     return paged(body, drawer(summary, row=row, words=words, element_id=ANSWER_ID, tail=tail, update_multi=bool(tail)))

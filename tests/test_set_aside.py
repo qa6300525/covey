@@ -1,9 +1,10 @@
 """不处理 (T604 #15) on a question card: every question 不回答此题 with nothing added, nothing sent now, the question off
 the 等你 lists (手上的事, 看板, the web page); 撤销 opens the form again until the topic's next turn takes it as its
-answer (app/questions/questions.py set_aside, restore, take_set_aside)."""
+answer (app/questions.py set_aside, restore, take_set_aside)."""
 from __future__ import annotations
 
 import json
+import os
 import time
 import unittest
 from types import SimpleNamespace
@@ -12,10 +13,10 @@ from unittest import mock
 from support.cards import text_of, walk_dicts
 from support.world import TopicFixture
 
-from covey.app import binding
-from covey.app.web import web_pairing
+from covey.app import binding, web_pairing
 from covey.app.answers import SET_ASIDE_START, SKIPPED
-from covey.app.web.web_collect import Collector
+from covey.app.digest import ENV as DIGEST_ENV
+from covey.app.web_collect import Collector
 from covey.cards.board import OPEN_KIND, groups, waiting_count
 from covey.cards.question_cards import (OTHERS, RESTORE_KIND, RESTORE_LABEL, SET_ASIDE, SET_ASIDE_ANSWER, SET_ASIDE_HELD,
                                         SET_ASIDE_KIND, SET_ASIDE_LABEL, SET_ASIDE_SETTLED, how_to_answer, question_card,
@@ -83,7 +84,7 @@ class SetAsideFixture(TopicFixture):
         self.path.write_text(json.dumps(self.record, ensure_ascii=False))
         self.painted = []
         self.app.questions.paint_question_state = lambda ctx, record: self.painted.append(record["status"])
-        self.enterContext(mock.patch("covey.app.questions.questions.background.start", side_effect=lambda _, fn, *a: fn(*a)))
+        self.enterContext(mock.patch("covey.app.questions.background.start", side_effect=lambda _, fn, *a: fn(*a)))
 
     def click(self, kind=SET_ASIDE_KIND, event="ev-aside"):
         return self.app.interaction.interaction_action(self.ctx_topic, {
@@ -205,7 +206,7 @@ if __name__ == "__main__":
 
 class OthersWaitingTest(SetAsideFixture, unittest.TestCase):
     """After the owner settles a question, the card says what else waits for him, as many as the 看板's 等你 (cards/
-    question_cards.py others_row, app/questions/question_display.py with_others)."""
+    question_cards.py others_row, app/question_display.py with_others)."""
 
     def setUp(self):
         super().setUp()
@@ -213,6 +214,7 @@ class OthersWaitingTest(SetAsideFixture, unittest.TestCase):
         self.drawn = []
         self.app.questions.paint_standalone_question = lambda ctx, record: self.drawn.append(record)
         self.enterContext(mock.patch.object(self.app.runtime.access, "notify_chat", return_value="oc_chat"))
+        self.env = self.enterContext(mock.patch.dict(os.environ, {"COVEY_BOARD": ""}))
 
     def other(self, token="other", chat="oc_chat", status="pending"):
         """Another topic's question, asked a moment ago."""
@@ -225,6 +227,7 @@ class OthersWaitingTest(SetAsideFixture, unittest.TestCase):
     def test_a_question_set_aside_says_how_many_others_wait_and_offers_the_board(self):
         self.other("a")
         self.other("b")
+        self.env["COVEY_BOARD"] = "1"
         self.click()
         self.assertEqual(self.drawn[-1][OTHERS], {"n": 2, "board": True})
         self.assertEqual(self.drawn[-1][OTHERS]["n"], self.waiting())  # The very count 手上的事 and the 看板 say.
@@ -234,12 +237,12 @@ class OthersWaitingTest(SetAsideFixture, unittest.TestCase):
         self.assertEqual([e["text"]["content"] for e in opener], ["去看板"])
         self.assertNotIn(OTHERS, self.saved())  # Never saved: a later paint counts again.
 
-    def test_the_line_always_has_the_board_button_and_with_nothing_else_waiting_there_is_no_line(self):
+    def test_without_the_board_the_line_has_no_button_and_with_nothing_else_waiting_there_is_no_line(self):
         self.other("a")
         self.click()
         card = json.dumps(question_card(self.drawn[-1], "T70"), ensure_ascii=False)
         self.assertIn("还有 1 件等你", card)
-        self.assertIn(OPEN_KIND, card)  # 看板 is always in the bot.
+        self.assertNotIn(OPEN_KIND, card)
         self.click(RESTORE_KIND, "ev-undo")  # Open again: no line on a form.
         self.assertNotIn("件等你", json.dumps(question_card(self.drawn[-1], "T70"), ensure_ascii=False))
         self.other("a", status="answered")  # Answered meanwhile.
@@ -253,8 +256,9 @@ class OthersWaitingTest(SetAsideFixture, unittest.TestCase):
         self.say("om_next", "先做别的：把报告发我")
         self.assertEqual([record["status"] for record in self.drawn], [SET_ASIDE, "answered"])
         self.assertEqual(self.drawn[-1][OTHERS]["n"], 1)
-        from covey.app.panels import digest
-        view = digest.collect(self.ctx_topic.state_dir, "oc_chat", "slot", 0, time.time())
+        from covey.app import digest
+        with mock.patch.dict(os.environ, {DIGEST_ENV: "09:30"}):
+            view = digest.collect(self.ctx_topic.state_dir, "oc_chat", "slot", 0, time.time())
         self.assertEqual(waiting_count(groups(view)), self.drawn[-1][OTHERS]["n"])
 
     def test_a_feedback_a_cancel_and_another_chat_get_no_line(self):

@@ -1,7 +1,7 @@
-"""Where a task runs: workspaces, the retired workspace manager (and the 仓库 tab in its place) and the directory picker.
+"""Where a task runs: workspaces, the workspace manager and the directory picker.
 
 - A topic's workspace is chosen once and kept; the scheduler runs one task per workspace.
-- 管理工作区 (the old card, retired in v43) only says it is offline; the 设置 card's 仓库 tab shows the home and the repositories.
+- 管理工作区 (from the launch card or the main chat) lists, keeps and forgets workspaces.
 - The directory picker on a launch card browses, caches and picks a directory; stale
   views and old cards cannot apply.
 """
@@ -9,9 +9,11 @@
 from __future__ import annotations
 
 import dataclasses
+import html
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import tempfile
@@ -23,28 +25,46 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from support.cards import selects, walk_dicts, walk_elements, walk_elements as walk
+from support.cards import page_options, selects, walk_dicts, walk_elements, walk_elements as walk
+from support.fake_lark import FakeCardKit
 from support.sessions import write_session_id
-from support.world import PickerCase, TopicFixture, UnifiedCase, build_claude_app
+from support.world import LaunchCardCase, PickerCase, TopicFixture, build_claude_app
 
-from covey.app.launch import directory_picker
-from covey.app.launch.directory_picker import DirectoryCache, DirectoryPicker, scan_directory, search_directories
-from covey.app.launch.launch import card_token
-from covey.app.launch.launch_submit import submit_launch_form
+from support import requires_extension
+from covey.app import directory_picker
+from covey.app.directory_picker import DirectoryCache, DirectoryPicker, scan_directory, search_directories
+from covey.app.launch import card_token
+from covey.app.launch_submit import submit_launch_form
 from covey.cards.launch_config import SUBMIT_PREFIX
 from covey.cards.launch_config import PICKER_PREFIX
-from covey.app.launch import workspace_manager
+from covey.app import workspace_manager
+from covey.app.workspace_manager import END_STATUS, MANAGING
 from covey.cards.directory import LAUNCH, SEARCH_PLACEHOLDER, directory_card
 from covey.core.text import literal
 from covey.cards.launch_config import MANAGE_OPTION
-from covey.cards.workspace_manager import MANAGER_PREFIX, row_key
+from covey.cards import workspace_manager as manager_cards
+from covey.cards.workspace_manager import (BROWSE_HOST, BUSY_NOTE, MANAGER_PREFIX, PAGE_SIZE, QUERY_PLACEHOLDER,
+                                                   REMOVED_TITLE, manager_card, row_key)
 from covey.core import locks, topics, workspaces
+from covey.core.jobs import list_job_records
 from covey.core.scheduler import WorkspaceScheduler
-from covey.core.state import write_json as write_json_file, write_private_text
+from covey.core.state import write_private_text
 from covey.core.topics import read_topic, remember_topic_message
-from covey.core.workspaces import config_path, load_config, resolve_selection
+from covey.core.workspaces import config_path, load_config, remove_workspaces, resolve_selection
 
 
+
+def open_standalone(manager, ctx, chat_id, source):
+    """Queue what the bot menu's 工作区 did before 2026-11-09 (its key opens the 设置 card now): a manager card of its own
+    in ``chat_id``, keyed by the click ``source``, with no topic, job or launch card."""
+    def draw(token, record):
+        config = load_config(ctx.state_dir, ctx.default_workdir)
+        return manager_card(token, record['manager'], config, manager.status(config), standalone=True)
+
+    def start(ctx, event):
+        manager.menu.open(ctx, chat_id, source, draw, '工作区卡未能发送，请稍后再点机器人菜单「工作区」。')
+
+    manager.dispatch(ctx, {'chat_id': chat_id, 'source': source}, start)
 
 class WorkspaceSelectionTest(TopicFixture, unittest.TestCase):
     def setUp(self):
@@ -114,37 +134,6 @@ class WorkspaceSelectionTest(TopicFixture, unittest.TestCase):
         self.assertEqual(job.workdir, directory)
         saved = load_config(self.ctx.state_dir, self.ctx.default_workdir)
         self.assertIn(str(directory), saved["workspaces"].values())
-
-    def test_a_workspace_directory_is_resolved_and_checked_outside_lock(self):
-        """Rule 2: every message takes LOCK as it is submitted. A workspace whose network disk hangs in resolve() or
-        is_dir() must hold up only the choice that names it, never LOCK."""
-        typed, added = self.root / "nas" / "typed", self.root / "nas" / "added"
-        typed.mkdir(parents=True)
-        added.mkdir()
-        workspace_dirs = (str(typed), str(added), str(self.other))
-        real_resolve, real_is_dir, looks = Path.resolve, Path.is_dir, []
-
-        def resolve(path, *args, **kwargs):
-            if str(path).startswith(workspace_dirs):
-                looks.append(("resolve", str(path), locks.LOCK._is_owned()))
-            return real_resolve(path, *args, **kwargs)
-
-        def is_dir(path):
-            if str(path).startswith(workspace_dirs):
-                looks.append(("is_dir", str(path), locks.LOCK._is_owned()))
-            return real_is_dir(path)
-
-        self.receive("om_nas", "task")
-        with mock.patch.object(Path, "resolve", resolve), mock.patch.object(Path, "is_dir", is_dir):
-            resolve_selection(self.ctx.state_dir, self.ctx.default_workdir, "另一个仓库")  # A listed name.
-            workspaces.add_workspace(self.ctx.state_dir, self.ctx.default_workdir, str(added))
-            self.app.submission.start_workspace(self.topic("om_nas"), "oc_chat", str(typed))  # A typed path.
-        self.assertTrue(looks)
-        self.assertEqual([look for look in looks if look[2]], [])
-        self.assertEqual(self.app.runtime.jobs.queue.get_nowait().workdir, typed)
-        saved = load_config(self.ctx.state_dir, self.ctx.default_workdir)["workspaces"]
-        self.assertIn(str(typed), saved.values())
-        self.assertIn(str(added), saved.values())
 
     def test_path_alias_collision_and_invalid_directory(self):
         first = self.root / "one" / "repo"
@@ -271,69 +260,44 @@ class WorkspaceSchedulerTest(unittest.TestCase):
             thread.join(3)
         self.assertFalse(thread.is_alive())
 
-    def test_the_limit_is_its_setting_and_two_slots_wait_for_the_butler_and_the_leads(self):
-        """T744 (2026-11-24): the limit was 10, written in, and a new topic waited "排队中 · 并发已满（最多 10 个任务）". It is
-        COVEY_MAX_WORKERS now; ordinary topics take all but RESERVED slots, which a turn of the butler or of a lead may take."""
-        from covey.core import scheduler as sched
+    def test_ten_task_limit_and_eleventh_waits(self):
         shutdown, release = threading.Event(), threading.Event()
-        incoming, started, lock = queue.Queue(), [], threading.Lock()
-        changed = threading.Condition(lock)
+        ten, eleven = threading.Event(), threading.Event()
+        incoming, started = queue.Queue(), []
+        lock = threading.Lock()
 
         def process(job):
-            with changed:
+            with lock:
                 started.append(job.message_id)
-                changed.notify_all()
+                if len(started) == 10:
+                    ten.set()
+                if len(started) == 11:
+                    eleven.set()
             release.wait(5)
 
-        def wait_for(count):
-            with changed:
-                return changed.wait_for(lambda: len(started) >= count, timeout=3)
-
-        for i in range(9):
-            incoming.put(SimpleNamespace(message_id=str(i), chat_id="chat", topic_id=str(i), workdir=Path("/tmp/same"),
-                                         cancel_event=threading.Event()))
-        incoming.put(SimpleNamespace(message_id="lead", chat_id="chat", topic_id="lead-topic", workdir=Path("/tmp/same"),
-                                     cancel_event=threading.Event()))
-        with mock.patch.dict(os.environ, {sched.WORKERS_ENV: "10"}), \
-                mock.patch.object(sched, "keeps_slot", lambda job: job.topic_id == "lead-topic"):
+        for i in range(11):
+            incoming.put(
+                SimpleNamespace(
+                    message_id=str(i),
+                    chat_id="chat",
+                    topic_id=str(i),
+                    workdir=Path("/tmp/same"),
+                    cancel_event=threading.Event(),
+                )
+            )
+        with mock.patch.dict(os.environ, {"COVEY_MAX_WORKERS": "12"}):
             scheduler = WorkspaceScheduler(shutdown, incoming, process, lambda _: None)
-            self.assertEqual((scheduler.max_workers, sched.topic_limit(scheduler.max_workers)), (10, 8))
             thread = threading.Thread(target=scheduler.run, daemon=True)
             thread.start()
             try:
-                self.assertTrue(wait_for(9))  # Eight topics and the lead, in a slot kept for it.
-                time.sleep(0.3)
-                with lock:
-                    self.assertEqual((len(started), "lead" in started, "8" in started), (9, True, False))
+                self.assertTrue(ten.wait(3))
+                self.assertFalse(eleven.wait(0.3))
                 release.set()
-                self.assertTrue(wait_for(10))  # The ninth topic once a slot is free.
+                self.assertTrue(eleven.wait(2))
             finally:
                 release.set()
                 shutdown.set()
                 thread.join(3)
-
-    def test_the_limit_reads_its_setting(self):
-        from covey.core import scheduler as sched
-        for raw, limit in (("", 32), ("64", 64), ("0", 32), ("-3", 32), ("abc", 32), ("99999", sched.WORKERS_CEILING)):
-            with self.subTest(raw=raw), mock.patch.dict(os.environ, {sched.WORKERS_ENV: raw}):
-                self.assertEqual(sched.worker_limit(), limit)
-        self.assertEqual([sched.topic_limit(n) for n in (1, 2, 3, 32)], [1, 1, 1, 30])
-        job = SimpleNamespace(topic_id="t", chat_id="c")
-        with mock.patch.object(sched, "keeps_slot", lambda job: False):
-            self.assertEqual([sched.room_for(job, n, 10) for n in ((7, 7), (8, 8), (9, 7), (10, 7))], [True, False, True, False])
-        with mock.patch.object(sched, "keeps_slot", lambda job: True):
-            self.assertEqual([sched.room_for(job, n, 10) for n in ((8, 8), (9, 8), (10, 8))], [True, True, False])
-
-    def test_a_queued_task_says_the_limit_its_kind_has(self):
-        from covey.app.submission import capacity_words
-        from covey.core import scheduler as sched
-        job = SimpleNamespace(topic_id="t", chat_id="c")
-        with mock.patch.dict(os.environ, {sched.WORKERS_ENV: "40"}):
-            with mock.patch.object(sched, "keeps_slot", lambda job: False):
-                with mock.patch("covey.app.submission.keeps_slot", lambda job: False):
-                    self.assertEqual(capacity_words(job), 38)
-            with mock.patch("covey.app.submission.keeps_slot", lambda job: True):
-                self.assertEqual(capacity_words(job), 40)
 
     def test_overlapping_directories_do_not_block_different_topics(self):
         scheduler = WorkspaceScheduler(None, None, None, None)
@@ -354,6 +318,19 @@ def values(element):
     return [o['value'] for o in element['options']]
 
 
+def listed(card):
+    """The names of the manager's list rows, top to bottom: a row's first column holds its name and its path."""
+    return [html.unescape(re.match(r'\*\*(.+?)\*\*', line['columns'][0]['elements'][0]['content'])[1])
+            for line in find(card, 'form')['elements']
+            if line.get('tag') == 'column_set' and len(line['columns'][0]['elements']) == 2]
+
+
+def entry_buttons(card, name):
+    """The verbs of the list row of ``name``: remove and default, without the key."""
+    key = row_key(name)
+    return {verb.split('-')[0] for verb in buttons(card) if verb.endswith('-' + key)}
+
+
 def row_buttons(card, name):
     """The buttons of the browser row whose text names the directory ``name`` (进入, then 使用/添加)."""
     for line in walk(card['body']['elements']):
@@ -363,64 +340,709 @@ def row_buttons(card, name):
     return []
 
 
-class RetiredWorkspaceManagerTests(UnifiedCase):
-    """v43: the 工作区 manager card is retired. No entry sends it; a click on one already sent (its own buttons, or the launch card's
-    ⚙️ 添加或管理工作区… option) gets one line, changes nothing and does not crash. The 设置 card's 仓库 tab (app/launch/workspace_manager.py)
-    is read only: the home, the repositories, the web page's link."""
+class WorkspaceManagerTests(LaunchCardCase):
 
-    def setUp(self):
-        super().setUp()
+    def workspaces(self):
+        self.dirs = {}
+        for label in ('kept', 'stale', 'gone'):
+            directory = self.root / label
+            directory.mkdir()
+            self.dirs[label] = resolve_selection(self.ctx.state_dir, self.work, str(directory))[0]
         self.manager = self.app.workspace_manager
         self.manager.started = True  # The tests run each queued request themselves.
-        self.app.runtime.access.remember_owner_chat('dm')
-        self.said = self.app.messenger.send_message = mock.Mock()
-        (self.root / '.git').mkdir(exist_ok=True)  # docs is a checkout: the 仓库 tab lists no plain directory (T870 Wave 3.5).
-        write_json_file(config_path(self.ctx.state_dir), {'default': 'project', 'workspaces': {
-            'project': str(self.work), 'docs': str(self.root), 'dev': 'gpu1:/srv/x'}, 'recent': {'docs': 1700000000}})
+        self.lark = FakeCardKit().start(self)
+        self.api = self.lark.api
 
-    def click(self, event_id, operator='owner', **more):
-        return self.app._handle_card_action_event({'event_id': event_id, 'operator_id': operator, 'chat_id': 'dm',
-                                                   'message_id': 'om_old', **more}, self.ctx)
+    def prepare(self):
+        self.prepare_card()
+        self.workspaces()
+        self.message = 'mid'
 
-    def run_queued(self):
+    def menu(self, event_id='wsm'):
+        """A standalone manager card, as the bot menu's 工作区 sent before 2026-11-09 (its key opens the 设置 card on
+        its 工作区 tab now: test_settings_hub), in the main chat as the owner's private chat."""
+        self.app.runtime.access.remember_owner_chat('chat')
+        open_standalone(self.manager, self.ctx, 'chat', event_id)
+
+    def standalone(self):
+        """Open the manager from the bot menu and run the queued request."""
+        self.menu()
         handler, ctx, event = self.manager.queue.get_nowait()
-        handler(ctx, event)
+        with FakeCardKit({'data': {'card_id': 'scid'}}, sent=('smid', False)) as post:
+            handler(ctx, event)
+        self.path = next((self.ctx.state_dir / 'workspace-managers').glob('*.json'))
+        self.message = 'smid'
+        self.sent = post.last.created
+        return post, post.send
 
-    def test_a_click_on_the_old_manager_card_says_it_is_offline_and_changes_nothing(self):
-        before = (self.ctx.state_dir / 'workspace-config.json').read_text()
-        names = (f'{MANAGER_PREFIX}{"a" * 24}:3:{verb}' for verb in ('refresh', 'add', 'prune', 'remove-' + row_key('docs'),
-                                                                     'done', 'back', 'dir-open0', 'notes', 'filter', 'page2'))
-        for n, name in enumerate(names):
-            self.assertEqual(self.click(f'ev-{n}', action_name=name, form_value={'names': ['docs'], 'add_path': str(self.work)}),
-                             'workspace_manager')
-            self.run_queued()
-            self.assertEqual(self.said.call_args.args[2], workspace_manager.RETIRED_TEXT)
-        self.assertEqual(self.said.call_count, 10)
-        self.assertEqual((self.ctx.state_dir / 'workspace-config.json').read_text(), before)  # The list is as it was.
-        self.assertFalse((self.ctx.state_dir / 'workspace-managers').exists())  # No record or card made.
+    def config(self):
+        return load_config(self.ctx.state_dir, self.work)
 
-    def test_the_launch_cards_manage_option_says_it_is_offline_to_the_owner_only(self):
-        event = {'action_value': {'kind': 'bridge_launch_workspace', 'token': 'a' * 24}, 'option': MANAGE_OPTION}
+    def updates(self):
+        return [call.card for call in self.lark.calls if call.method == 'PUT']
+
+    def shown(self):
+        """The card as the chat shows it: the last update, else the card sent."""
+        updates = self.updates()
+        return updates[-1] if updates else self.sent
+
+    def act(self, verb, name, **fields):
+        """A click of 移除 (remove) on the row of ``name``, drawn on the card shown, or of 设为默认 (default), which only
+        an older card has (T546: the 设置 card's 新话题 page names a new topic's workspace)."""
+        if verb == 'default':
+            self.assertNotIn(verb, entry_buttons(self.shown(), name))
+        else:
+            self.assertIn(verb, entry_buttons(self.shown(), name))
+        self.click(f'{verb}-{row_key(name)}', **fields)
+
+    def text(self):
+        return json.dumps(self.shown(), ensure_ascii=False)
+
+    def open(self):
+        event = {**self.callback, 'action_value': {'kind': 'bridge_launch_workspace', 'token': self.path.stem},
+                 'option': MANAGE_OPTION}
         self.assertTrue(self.manager.matches(event))
-        self.assertEqual(self.click('ev-m1', **event), 'workspace_manager')
-        self.run_queued()
-        self.assertEqual(self.said.call_args.args[2], workspace_manager.RETIRED_TEXT)
-        self.assertEqual(self.click('ev-m2', operator='ou_member', **event), 'not_owner')  # Not even asked: the chat is the owner's.
-        self.assertTrue(self.manager.queue.empty())
-        self.assertEqual(self.said.call_count, 1)
+        self.assertEqual(self.app._handle_card_action_event(event, self.ctx), 'workspace_manager')
+        self.manager.queue.get_nowait()
+        self.manager.process(self.ctx, event)
 
-    def test_the_home_and_the_old_list_make_the_repositories_the_tab_shows_until_repos_json_exists(self):
-        home = self.work
-        repos, stored = workspace_manager.repo_entries(self.ctx.state_dir, home)
-        self.assertEqual((stored, [(r.name, r.path, r.status, r.added_by) for r in repos]),
-                         (False, [('docs', str(self.root), 'active', 'migrate')]))  # The home and a device's workspace are no repository.
-        self.assertEqual(repos[0].last_used, 1700000000.0)
-        self.assertFalse((self.ctx.state_dir / 'repos.json').exists())  # Reading makes no file.
-        write_json_file(self.ctx.state_dir / 'repos.json', {'version': 1, 'repos': [{'name': 'covey', 'path': '/srv/covey'}]})
-        repos, stored = workspace_manager.repo_entries(self.ctx.state_dir, home)
-        self.assertEqual((stored, [r.name for r in repos]), (True, ['covey']))
-        (self.ctx.state_dir / 'repos.json').write_text('{broken')
-        self.assertEqual(workspace_manager.repo_entries(self.ctx.state_dir, home), ([], True))  # Unreadable: none, never the old list.
+    def choose(self, kind, option, token=None):
+        """As LaunchCardCase.choose; the manager then opens from the card shown now (each choice redraws it)."""
+        token = super().choose(kind, option, token)
+        self.path = self.path.parent / (token + '.json')
+        return token
+
+    def click(self, verb, *names, revision=None, **fields):
+        revision = revision or self.record()['manager']['revision']
+        event = {'operator_id': 'owner', 'chat_id': 'chat', 'message_id': self.message,
+                 'action_name': f'{MANAGER_PREFIX}{self.path.stem}:{revision}:{verb}',
+                 'form_value': {'names': list(names), **fields}}
+        self.assertEqual(self.app._handle_card_action_event(event, self.ctx), 'workspace_manager')
+        self.manager.queue.get_nowait()
+        self.manager.process(self.ctx, event)
+
+    def record(self, token=None):
+        folder = 'workspace-managers' if self.path.parent.name == 'workspace-managers' and not token else 'launch-forms'
+        return json.loads((self.ctx.state_dir / folder / ((token or self.path.stem) + '.json')).read_text())
+
+    def use(self, **days):
+        config = self.config()
+        config['recent'] = {self.dirs[label]: time.time() - ago * 86400 for label, ago in days.items()}
+        write_private_text(self.ctx.state_dir / 'workspace-config.json', json.dumps(config))
+
+    def test_menu_entry_opens_one_list_merged_with_the_selection(self):
+        self.prepare()
+        workspace = selects(self.card)['workspace']
+        self.assertEqual(page_options(self.card, 'workspace')[-1][0], MANAGE_OPTION)  # The workspace row ends with it.
+        self.assertNotEqual(workspace['initial_option'], MANAGE_OPTION)
+        (self.root / 'gone').rmdir()
+        self.open()
+        self.assertEqual((self.lark.last.method, self.lark.last.path), ('PUT', '/open-apis/cardkit/v1/cards/cid'))
+        self.assertEqual(self.record()['status'], MANAGING)
+        card = self.shown()
+        elements = card['body']['elements']
+        # In the launch card's place too, under the title bar the launch card and the browser have.
+        head = card['header']
+        self.assertEqual((head['title']['content'], head['subtitle']['content'], head['text_tag_list'][0]['text']['content']),
+                         ('工作区', '共 4 个', '1 个目录不存在'))
+        self.assertEqual([e['tag'] for e in elements], ['form'])
+        # A row a workspace, the default first: its name and tags, its path and last use below.
+        self.assertEqual(listed(card)[0], 'project')
+        self.assertEqual(set(listed(card)), set(self.config()['workspaces']))
+        gone = next(r for r in find(card, 'form')['elements'] if f"**{self.dirs['gone']}**" in json.dumps(r))
+        self.assertEqual([e['content'] for e in gone['columns'][0]['elements']],
+                         ["**gone** <text_tag color='red'>目录不存在</text_tag>",
+                          f"<font color='grey'>{literal(self.root / 'gone')} · 未用于任务</font>"])
+        self.assertIn("**project** <text_tag color='neutral'>兜底</text_tag>", self.text())
+        # The default has no buttons; a missing directory can be removed, not made the default.
+        self.assertEqual(entry_buttons(card, 'project'), set())
+        self.assertEqual(entry_buttons(card, self.dirs['gone']), {'remove'})
+        self.assertEqual(entry_buttons(card, self.dirs['kept']), {'remove'})
+        kept = buttons(card)['remove-' + row_key(self.dirs['kept'])]
+        self.assertEqual((kept['text']['content'], kept['type'], kept['form_action_type']), ('移除', 'danger_text', 'submit'))
+        # A page or less (T546): no search box, no filter; 设为默认 is gone (the 新话题 page names the workspace).
+        self.assertNotIn('default-' + row_key(self.dirs['kept']), buttons(card))
+        self.assertNotIn('select_static', json.dumps(card))
+        labels = {verb: b['text']['content'] for verb, b in buttons(card).items() if '-' not in verb}
+        self.assertEqual(labels, {'browse': '＋ 添加工作区…', 'prune': '移除不存在的（1）',
+                                  'refresh': '刷新', 'back': '返回启动卡', 'end': '结束，不启动任务'})
+        self.assertNotIn('第 1/', self.text())  # One page.
+        text = self.text()
+        self.assertIn('不删除目录', text)
+        self.assertNotIn('失效', text)
+        # 开始任务 on the replaced view cannot start, and the menu choice was not recorded as a workspace.
+        self.assertNotEqual(self.record()['form_defaults']['workspace'], MANAGE_OPTION)
+        with self.assertRaisesRegex(ValueError, '最新选择表单'):
+            submit_launch_form(self.child, self.target, self.submit)
+        self.assertTrue(self.app.runtime.jobs.queue.empty())
+
+    def test_standalone_entry_leaves_no_topic_job_or_launch_card(self):
+        self.workspaces()
+        self.receive('thread-reply', '管理工作区', root='elsewhere')  # Inside a thread it is an ordinary message.
+        self.assertTrue(self.manager.queue.empty())
+        topics = set((self.ctx.state_dir / 'topics').iterdir())
+        jobs = list_job_records(self.ctx.state_dir, limit=0)
+        post, send = self.standalone()
+        self.assertEqual(set((self.ctx.state_dir / 'topics').iterdir()), topics)
+        self.assertEqual(list_job_records(self.ctx.state_dir, limit=0), jobs)
+        self.assertFalse((self.ctx.state_dir / 'launch-forms').exists())
+        self.assertEqual((post.last.method, post.last.path), ('POST', '/open-apis/cardkit/v1/cards'))
+        self.assertEqual(send.call_args.args[2], 'scid')
+        self.assertEqual(send.call_args.args[1], 'chat')
+        self.assertEqual(send.call_args.kwargs.get('reply_to_message_id', ''), '')  # A new message in the chat.
+        record = self.record()
+        self.assertEqual((record['status'], record['card_id'], record['message_id'], record['source_event_id']),
+                         ('open', 'scid', 'smid', 'wsm'))
+        card = post.last.created
+        self.assertEqual({v: b['text']['content'] for v, b in buttons(card).items() if v in ('refresh', 'done')},
+                         {'refresh': '刷新', 'done': '完成管理'})
+        self.assertNotIn('back', buttons(card))
+        # The bot menu's panels' look: a white title bar with the blue folder icon and the count.
+        self.assertEqual((card['header']['title']['content'], card['header']['subtitle']['content'],
+                          card['header']['icon']['token'], card['config']['summary']['content']),
+                         ('工作区', '共 4 个', 'folder_outlined', '工作区'))
+        self.assertNotIn('text_tag_list', card['header'])  # Nothing is missing.
+        # The same click again reaches the manager, which sends no second card. The old text is an ordinary message.
+        open_standalone(self.manager, self.ctx, 'chat', 'wsm')
+        handler, ctx, event = self.manager.queue.get_nowait()
+        with FakeCardKit() as again:
+            handler(ctx, event)
+        self.assertEqual(again.calls, [])
+        self.app.handle_event(self.event('wsm2', '管理工作区'), self.ctx)
+        self.assertTrue(self.manager.queue.empty())
+        # Clicks work without a topic.
+        self.act('remove', self.dirs['stale'])
+        self.assertNotIn(self.dirs['stale'], self.config()['workspaces'])
+        self.assertEqual(self.lark.last.path, '/open-apis/cardkit/v1/cards/scid')
+
+    def test_buttons_keep_their_width_and_wrap_on_narrow_screens(self):
+        # On a phone, 筛选 / 返回启动卡 / 结束，不启动任务 were cut to "…" in weighted columns; stacked, the card was
+        # 14 controls tall in the topic side panel, and two to a line cut 结束，不启动任务 again (2026-11-02 review).
+        for standalone in (True, False):
+            card = manager_card("a" * 24, {"revision": 1}, self.config(), {}, standalone=standalone)
+            rows = [e for e in walk_dicts(card) if e.get("tag") == "column_set"]
+            self.assertEqual({e.get("flex_mode") for e in rows}, {"flow", "none"})
+            for column in (c for r in rows for c in r["columns"]):
+                if column["elements"][0].get("tag") == "button":
+                    self.assertEqual(column["width"], "auto")
+            ends = next(r for r in rows if "refresh" in json.dumps(r))
+            self.assertEqual(ends["flex_mode"], "flow")
+
+    def test_standalone_failed_delivery_says_so(self):
+        self.workspaces()
+        self.menu()
+        handler, ctx, event = self.manager.queue.get_nowait()
+        with FakeCardKit(None):
+            handler(ctx, event)
+        self.assertIn('未能发送', self.app.messenger.send_message.call_args.args[2])
+        self.assertEqual(self.app.messenger.send_message.call_args.kwargs.get('reply_to_message_id', ''), '')  # The main chat.
+
+    def test_done_replaces_the_standalone_card_with_a_closed_summary(self):
+        self.workspaces()
+        self.standalone()
+        self.click('remove', self.dirs['stale'])
+        self.click('done')
+        card = self.shown()
+        self.assertEqual(card['body']['elements'],
+                         [{'tag': 'markdown', 'content': '**工作区管理结束** · 本次移除 1 项 · 默认工作区：project'}])
+        self.assertEqual(self.record()['status'], 'closed')
+        calls = self.api.call_count
+        self.click('remove', self.dirs['kept'], revision=self.record()['manager']['revision'] - 1)
+        self.assertEqual(self.api.call_count, calls)
+        self.assertIn(self.dirs['kept'], self.config()['workspaces'])
+        # A card left open (its update failed) shows the closed state again on 刷新.
+        self.click('refresh', revision=1)
+        self.assertEqual(self.shown(), card)
+
+    @requires_extension()
+    def test_end_cancels_the_waiting_message_and_its_launch_form_never_starts(self):
+        self.prepare()
+        old = self.path.stem
+        _, token = self.change_model()  # The first card was replaced by a model switch.
+        self.path = self.path.parent / (token + '.json')
+        self.open()
+        self.click('remove', self.dirs['gone'])
+        self.click('end')
+        jobs = [r for r in list_job_records(self.ctx.state_dir, limit=0) if r.get('topic_id') == self.target.topic_id]
+        self.assertTrue(jobs)
+        self.assertEqual({(r['status'], r['status_message'], r.get('never_started')) for r in jobs},
+                         {('cancelled', END_STATUS, True)})
+        self.assertEqual(self.record()['status'], 'closed')
+        self.assertEqual(self.shown()['body']['elements'][0]['content'],
+                         '**已结束** · 本话题未启动任务；之后在主聊天发送新消息开始任务\n本次移除 1 项 · 默认工作区：project')
+        self.assertEqual(buttons(self.shown()), {})
+        for start in (token, old):
+            with self.assertRaisesRegex(ValueError, '已结束'):
+                submit_launch_form(self.child, self.target, {**self.submit, 'action_name': SUBMIT_PREFIX + start})
+        self.assertTrue(self.app.runtime.jobs.queue.empty())
+        calls = self.api.call_count
+        self.click('back', revision=self.record()['manager']['revision'])  # Same view: shows the end again.
+        self.assertEqual(self.api.call_count, calls + 1)
+        self.assertEqual(self.record()['status'], 'closed')
+
+    def test_search_and_every_filter(self):
+        self.workspaces()
+        self.use(kept=1, stale=40)
+        (self.root / 'gone').rmdir()
+        self.standalone()
+
+        def drawn():
+            return set(listed(self.shown()))
+
+        self.click('filter', query='KEP')
+        self.assertEqual(drawn(), {self.dirs['kept']})
+        self.assertEqual(find(self.shown(), 'input', 'query')['default_value'], 'KEP')
+        self.assertEqual(find(self.shown(), 'input', 'query')['placeholder']['content'], QUERY_PLACEHOLDER)
+        self.assertIn('搜索“KEP” · 全部 1 个', self.text())
+        self.click('filter', query=str(self.root / 'STA')[-8:])  # Part of the full path, any case.
+        self.assertEqual(drawn(), {self.dirs['stale']})
+        expected = {'missing': {self.dirs['gone']}, 'stale': {self.dirs['stale']}, 'unused': {self.dirs['gone'], 'project'},
+                    'all': {self.dirs['kept'], self.dirs['stale'], self.dirs['gone'], 'project'}}
+        for kind, names in expected.items():
+            self.click('filter', query='', filter=kind)
+            self.assertEqual(drawn(), names, kind)
+            if kind != 'all':  # A list of a page or less shows the search only while one is in use.
+                self.assertEqual(find(self.shown(), 'select_static', 'filter')['initial_option'], kind)
+        self.assertNotIn('select_static', self.text())
+        self.click('filter', filter='unused')
+        self.assertEqual(listed(self.shown()), ['project', self.dirs['gone']])  # The default first, without buttons.
+        self.assertEqual(entry_buttons(self.shown(), 'project'), set())
+        self.click('filter', query='nothing-matches', filter='all')
+        self.assertIn('没有符合条件的工作区', self.text())
+        self.assertEqual(listed(self.shown()), [])
+        # A row's small print shows where it is and its last use.
+        self.click('filter', query='', filter='all')
+        kept = next(r for r in find(self.shown(), 'form')['elements'] if f"**{self.dirs['kept']}**" in json.dumps(r))
+        self.assertRegex(kept['columns'][0]['elements'][1]['content'], r' · 最近 \d\d-\d\d</font>$')
+
+    def test_removal_shows_a_short_result_with_details(self):
+        self.prepare()
+        self.open()
+        # A card sent before the rows (2026-11-03) removes what its multi-select names.
+        self.click('remove', self.dirs['stale'], self.dirs['kept'])
+        self.assertNotIn(self.dirs['stale'], self.config()['workspaces'])
+        self.assertTrue((self.root / 'stale').is_dir())
+        card = self.shown()
+        elements = card['body']['elements']
+        self.assertEqual(elements[0]['content'], "<font color='grey'>已从列表移除 2 项，磁盘目录未删除</font>")
+        self.assertEqual(elements[1]['header']['title']['content'], REMOVED_TITLE)
+        self.assertFalse(elements[1]['expanded'])
+        self.assertIn(literal(self.root / 'stale'), elements[1]['elements'][0]['content'])
+        self.assertEqual(listed(card), ['project', self.dirs['gone']])
+        size = len(elements)
+        self.click('default', default=self.dirs['gone'])
+        self.assertEqual(self.config()['default'], self.dirs['gone'])
+        text = self.text()
+        self.assertIn('已把 gone 设为默认工作区', text)
+        self.assertNotIn('已从列表移除', text)  # Each notice replaces the previous one.
+        self.assertEqual(len(self.shown()['body']['elements']), size - 1)
+        self.assertEqual(self.record()['manager']['removed'], 2)
+
+    def test_a_change_shows_a_processing_card_before_it_is_applied(self):
+        self.prepare()
+        self.open()
+        seen = []
+        self.api.side_effect = lambda *a, **k: seen.append(self.dirs['kept'] in self.config()['workspaces']) or {'code': 0}
+        self.act('remove', self.dirs['kept'], revision=1)
+        processing, result = self.updates()[-2:]
+        self.assertEqual(seen[-2:], [True, False])
+        self.assertIn(BUSY_NOTE, json.dumps(processing, ensure_ascii=False))
+        self.assertEqual({v for v, b in buttons(processing).items() if not b['disabled']}, {'refresh'})
+        self.assertTrue(all(b['name'].split(':')[1] == '2' for b in buttons(processing).values()))
+        self.assertTrue(all(b['name'].split(':')[1] == '3' for b in buttons(result).values()))
+        self.assertNotIn('正在处理', json.dumps(result, ensure_ascii=False))
+        self.assertNotIn(self.dirs['kept'], listed(result))
+        # A click that changes nothing gets no processing step: a row already gone, an old card's empty selection.
+        calls = self.api.call_count
+        self.click('remove-' + row_key(self.dirs['kept']))
+        self.assertEqual(self.api.call_count, calls + 1)
+        self.assertIn('该工作区已不在列表中', self.text())
+        self.click('remove')
+        self.assertEqual(self.api.call_count, calls + 2)
+        self.assertIn('请先在下拉框中选择', self.text())
+
+    def test_a_failed_final_update_reports_success_and_refresh_recovers(self):
+        self.workspaces()
+        self.standalone()
+        self.api.side_effect = [{'code': 0}, None, None]
+        self.act('remove', self.dirs['stale'], revision=1)
+        self.assertNotIn(self.dirs['stale'], self.config()['workspaces'])
+        text, key = self.app.messenger.send_message.call_args.args[2:4]
+        self.assertEqual(text, '已从列表移除 1 项，磁盘目录未删除。卡片没能刷新，点卡片上的“刷新”再看。')
+        self.assertEqual(self.app.messenger.send_message.call_args.kwargs['reply_to_message_id'], '')  # The main chat, like the card.
+        self.assertEqual(self.record()['manager']['revision'], 3)
+        # The card still shows the processing view (revision 2): only 刷新 is accepted from it.
+        self.api.side_effect = None
+        calls = self.api.call_count
+        self.click('remove-' + row_key(self.dirs['kept']), revision=2)
+        self.assertEqual(self.api.call_count, calls)
+        self.click('refresh', revision=2)
+        self.assertIn('已从列表移除 1 项', self.text())
+        self.assertFalse(buttons(self.shown())['remove-' + row_key(self.dirs['kept'])]['disabled'])
+        self.assertEqual(self.record()['manager']['revision'], 4)
+
+    def test_a_failed_update_in_a_topic_replies_there(self):
+        self.prepare()
+        self.open()
+        self.api.side_effect = [{'code': 0}, None, None]
+        self.act('default', self.dirs['kept'])
+        self.assertEqual(self.config()['default'], self.dirs['kept'])
+        self.assertIn('已把 kept 设为默认工作区。卡片没能刷新', self.app.messenger.send_message.call_args.args[2])
+        self.assertEqual(self.app.messenger.send_message.call_args.kwargs['reply_to_message_id'], 'task')
+
+    def test_stale_and_repeated_clicks_are_ignored(self):
+        self.prepare()
+        self.open()
+        self.act('remove', self.dirs['stale'])
+        self.assertEqual(self.record()['manager']['revision'], 3)
+        calls = self.api.call_count
+        gone = 'remove-' + row_key(self.dirs['gone'])
+        self.click(gone, revision=1)  # A repeated click from the first view.
+        self.click(gone, revision=2)  # From the processing view.
+        self.click('remove', self.dirs['gone'], revision=1)  # An old card's.
+        self.click('page1', revision=1)
+        self.assertEqual(self.api.call_count, calls)
+        self.assertIn(self.dirs['gone'], self.config()['workspaces'])
+
+    def test_prune_removes_only_confirmed_missing_directories(self):
+        self.prepare()
+        (self.root / 'gone').rmdir()
+        self.open()
+        unanswered = str(self.root / 'stale')
+        real = workspaces.directory_status
+
+        def status(paths):
+            return {**real(paths), unanswered: None}
+        # The manager's card and the prune it runs each look the status up in their own module.
+        with mock.patch.object(workspaces, 'directory_status', status), \
+                mock.patch.object(workspace_manager, 'directory_status', status):
+            self.click('prune')
+        listed = self.config()['workspaces']
+        self.assertNotIn(self.dirs['gone'], listed)
+        self.assertIn(self.dirs['stale'], listed)
+        self.assertIn(self.dirs['kept'], listed)
+        self.assertIn('已从列表移除 1 项', self.text())
+        self.assertNotIn('prune', buttons(self.shown()))  # Shown only while some are missing.
+        self.click('prune')
+        self.assertIn('没有目录不存在的工作区', self.text())
+
+    def test_the_default_row_has_no_buttons_and_cannot_be_removed(self):
+        self.prepare()
+        self.open()
+        self.assertEqual(entry_buttons(self.shown(), 'project'), set())
+        calls = self.api.call_count
+        self.click('default-' + row_key('project'))  # Not offered; forged ones are refused.
+        self.assertEqual(self.api.call_count, calls + 1)
+        self.assertIn('已是默认工作区', self.text())
+        self.click('default', default='project')  # An old card's select.
+        self.assertIn('已是默认工作区', self.text())
+        (self.root / 'gone').rmdir()
+        self.click('refresh')
+        self.assertEqual(entry_buttons(self.shown(), self.dirs['gone']), {'remove'})
+        self.click('default-' + row_key(self.dirs['gone']))
+        self.assertEqual(self.config()['default'], self.work.name)
+        self.assertIn('⚠️ 工作区目录不存在', self.text())
+        for forged in (('remove-' + row_key(self.work.name),), ('remove', self.work.name)):
+            self.click(*forged)
+            self.assertIn(self.work.name, self.config()['workspaces'])
+            self.assertIn('不能移除', self.text())
+        self.act('default', self.dirs['kept'])
+        self.assertEqual(self.config()['default'], self.dirs['kept'])
+        self.assertEqual(listed(self.shown())[0], self.dirs['kept'])
+        self.assertEqual(entry_buttons(self.shown(), 'project'), {'remove'})
+        self.act('remove', self.work.name)
+        self.assertNotIn(self.work.name, self.config()['workspaces'])
+
+    def test_back_rebuilds_the_launch_card_with_its_choices_and_starts_once(self):
+        self.prepare()
+        self.choose('bridge_launch_workspace', self.dirs['stale'])
+        self.choose('bridge_launch_mode', 'worktree')
+        self.choose('bridge_launch_budget', '1:low')
+        self.open()
+        self.click('remove', self.dirs['gone'])
+        self.click('back')
+        card = self.shown()
+        token = card_token(card)
+        self.assertEqual(self.record()['status'], 'replaced')
+        self.assertEqual(self.record()['replaced_by'], token)
+        options = selects(card)
+        self.assertEqual(options['workspace']['initial_option'], self.dirs['stale'])
+        self.assertEqual(options['run_mode']['initial_option'], 'worktree')
+        self.assertEqual(options['effort']['initial_option'], '1:low')
+        self.assertNotIn(self.dirs['gone'], dict(page_options(card, 'workspace')))
+        self.assertEqual(self.record(token)['card_id'], 'cid')
+        self.choose('bridge_launch_mode', 'direct', token)
+        submit = {**self.submit, 'action_name': SUBMIT_PREFIX + token}
+        with FakeCardKit():
+            submit_launch_form(self.child, self.target, submit)
+            submit_launch_form(self.child, self.target, submit)
+        self.assertEqual(self.app.runtime.jobs.queue.qsize(), 1)
+        self.assertEqual(self.app.runtime.jobs.queue.get_nowait().workdir, self.root / 'stale')
+
+    def row(self, name, verb='pick'):
+        """The browser's button of the row named ``name``: (its verb with the row index, the button)."""
+        for found in row_buttons(self.shown(), name):
+            if found['name'].rsplit(':', 1)[1].startswith(f'dir-{verb}'):
+                return found['name'].rsplit(':', 1)[1], found
+        raise AssertionError(f'no row {name}')
+
+    def test_add_browses_down_from_the_shared_parent_and_back_chooses_the_last(self):
+        self.prepare()
+        self.open()
+        (self.root / 'fresh').mkdir()
+        (self.root / 'outer' / 'inner').mkdir(parents=True)
+        self.click('browse', query='kept')  # The list's search is not the browser's.
+        card = self.shown()
+        self.assertEqual(card['header']['title']['content'], '添加工作区')
+        form = card['body']['elements'][0]['elements']
+        self.assertEqual(form[0]['content'], f'📂 **{literal(self.root.name)}**')
+        self.assertEqual(form[1]['content'], literal(self.root))  # Where project, kept, stale and gone are.
+        self.assertEqual(find(card, 'input', 'query')['placeholder']['content'], SEARCH_PLACEHOLDER)
+        self.assertEqual(find(card, 'input', 'query')['default_value'], '')
+        verb, kept = self.row('kept')
+        self.assertEqual((kept['text']['content'], kept['disabled']), ('已添加', True))
+        verb, fresh = self.row('fresh')
+        self.assertEqual((fresh['text']['content'], fresh['disabled']), ('添加', False))
+        self.assertEqual({b['text']['content'] for b in buttons(card).values()} >= {
+            '上一级', '刷新', '搜索', '返回管理页', '添加此目录'}, True)
+        self.click(verb)
+        self.assertEqual(self.config()['workspaces']['fresh'], str((self.root / 'fresh').resolve()))
+        self.assertEqual(self.shown()['header']['title']['content'], '添加工作区')  # Stays to add more.
+        self.assertIn('✓ 已添加 fresh', self.text())
+        self.assertEqual(self.row('fresh')[1]['text']['content'], '已添加')
+        self.click(self.row('outer', 'enter')[0])
+        self.click(self.row('inner')[0])
+        self.assertIn('inner', self.config()['workspaces'])
+        self.click('dir-use')  # 添加此目录: outer itself.
+        self.assertIn('✓ 已添加 outer', self.text())
+        use = buttons(self.shown())['dir-use']
+        self.assertEqual((use['text']['content'], use['disabled']), ('此目录已在列表', True))
+        self.assertEqual(self.shown()['body']['elements'][0]['elements'][0]['content'],
+                         "📂 **outer** <font color='grey'>· 已在列表</font>")  # Listed under its own name.
+        self.click('dir-back')
+        self.assertIn('本次添加 3 项', self.text())
+        self.assertEqual(self.shown()['header']['title']['content'], '工作区')
+        self.assertEqual(find(self.shown(), 'input', 'query')['default_value'], 'kept')
+        self.click('back')
+        self.assertEqual(selects(self.shown())['workspace']['initial_option'], 'outer')
+        self.assertIn('已选择工作区：outer', self.text())
+
+    def test_a_card_sent_with_the_path_row_still_adds(self):
+        self.prepare()
+        self.open()
+        fresh = self.root / 'fresh'
+        fresh.mkdir()
+        self.click('add', add_path=f'  {fresh}  ')
+        self.assertEqual(self.config()['workspaces']['fresh'], str(fresh.resolve()))
+        self.assertIn('已添加工作区 fresh', self.text())
+        self.click('add', add_path=f'{fresh}/')
+        self.assertIn('该目录已在列表中：fresh', self.text())
+        for typed, reason in (('fresh', '绝对路径'), (str(self.root / 'nowhere'), '目录不存在'), (' ', '请先填写')):
+            before = self.config()
+            self.click('add', add_path=typed)
+            self.assertIn(reason, self.text())
+            self.assertEqual(self.config(), before)
+        self.assertNotIn('add_path', self.text())  # Today's card has no path row.
+
+    def test_browser_search_paste_paging_and_a_missing_directory(self):
+        self.workspaces()
+        self.standalone()
+        for i in range(25):
+            (self.root / 'many' / f'sub-{i:02}').mkdir(parents=True)
+        (self.root / 'many' / 'sub-03' / 'deep-sub').mkdir()
+        self.click('browse')
+        self.click('dir-search', query=str(self.root / 'many'))
+        self.assertEqual(self.record()['manager']['browse']['path'], str(self.root / 'many'))
+        self.assertIn('共 25 个子目录', self.text())
+        self.assertIn('第 1/2 页', self.text())
+        self.assertNotIn(literal('sub-20'), self.text())
+        self.click('dir-page1')
+        self.assertIn(literal('sub-24'), self.text())
+        self.assertIn('第 2/2 页', self.text())
+        self.click('dir-search', query='DEEP')
+        self.assertIn('搜索“DEEP”：1 个结果', self.text())
+        self.assertEqual([e['name'] for e in self.record()['manager']['browse']['entries']], ['sub-03/deep-sub'])
+        self.assertIn('清除搜索', self.text())
+        self.click(self.row('deep-sub')[0])
+        self.assertIn('deep-sub', self.config()['workspaces'])
+        self.click('dir-clear')
+        self.assertNotIn('清除搜索', self.text())
+        self.click('dir-search', query=str(self.root / 'nowhere'))
+        self.assertIn('路径不存在', self.text())
+        self.assertTrue(buttons(self.shown())['dir-use']['disabled'])
+        self.assertFalse(buttons(self.shown())['dir-up']['disabled'])
+        self.click('dir-search', query='~no-such-user-here')
+        self.assertIn('请输入绝对路径', self.text())
+        self.click('dir-up')
+        self.assertEqual(self.record()['manager']['browse']['path'], str(self.root))
+        self.click('dir-back')
+        self.click('done')
+        self.assertIn('本次添加 1 项', self.text())
+
+    def test_browser_stale_clicks_group_members_and_old_verbs_change_nothing(self):
+        self.workspaces()
+        self.standalone()
+        (self.root / 'fresh').mkdir()
+        self.click('browse')
+        revision = self.record()['manager']['revision']
+        verb = self.row('fresh')[0]
+        before = self.config()
+        self.click('dir-refresh')
+        self.click(verb, revision=revision)  # Sent before the refresh.
+        self.click('remove', self.dirs['stale'])  # The list's buttons wait for 返回管理页.
+        self.click('dir-pick9999')
+        self.assertEqual(self.config(), before)
+        event = {'operator_id': 'other', 'chat_id': 'chat', 'message_id': self.message,
+                 'action_name': f"{MANAGER_PREFIX}{self.path.stem}:{self.record()['manager']['revision']}:{verb}",
+                 'form_value': {}}
+        puts = len(self.updates())
+        self.manager.process(self.ctx, event)  # Someone else in the owner's private chat: not served.
+        self.assertEqual((self.config(), len(self.updates())), (before, puts))
+        # Digits only follow the browser's verbs and page, a key only remove and default.
+        key = row_key(self.dirs['kept'])
+        for verb in ('remove3', 'page', 'page-' + key, 'filter-' + key, 'dir-remove-' + key, 'remove-' + key[:-1],
+                     'remove3-' + key):
+            self.assertIsNone(self.manager._click({**event, 'action_name': f'{MANAGER_PREFIX}{self.path.stem}:1:{verb}'}))
+        self.assertEqual(self.manager._click({**event, 'action_name': f'{MANAGER_PREFIX}{self.path.stem}:1:default-{key}'}),
+                         (self.path.stem, 1, 'default', key))
+        self.assertEqual(self.manager._click({**event, 'action_name': f'{MANAGER_PREFIX}{self.path.stem}:1:page12'}),
+                         (self.path.stem, 1, 'page', 12))
+
+    def test_browser_starts_at_the_parent_most_workspaces_share(self):
+        start = workspace_manager.start_directory
+        self.assertEqual(start({'default': 'a', 'workspaces': {'a': '/x/a', 'b': '/y/b', 'c': '/y/c'}}), '/y')
+        self.assertEqual(start({'default': 'a', 'workspaces': {'a': '/x/a', 'b': '/y/b'}}), '/x')
+        self.assertEqual(start({'default': 'a', 'workspaces': {'a': '/x/a', 'b': '/x/b', 'c': '/y/c', 'd': '/y/d'}}), '/x')
+        self.assertEqual(start({'default': 'a', 'workspaces': {'a': '/'}}), '/')
+
+    def test_standalone_add_is_counted_when_done(self):
+        self.workspaces()
+        self.standalone()
+        (self.root / 'extra').mkdir()
+        self.click('browse')
+        self.click(self.row('extra')[0])
+        self.assertIn('extra', self.config()['workspaces'])
+        self.click('dir-back')
+        self.click('done')
+        self.assertEqual(self.shown()['body']['elements'][0]['content'],
+                         '**工作区管理结束** · 本次添加 1 项、移除 0 项 · 默认工作区：project')
+
+    def test_back_after_removing_the_chosen_workspace_says_so(self):
+        self.prepare()
+        self.choose('bridge_launch_workspace', self.dirs['stale'])
+        self.open()
+        self.click('remove', self.dirs['stale'])
+        self.click('back')
+        self.assertIn('原先选择的工作区已移除', self.text())
+        self.assertIn(selects(self.shown())['workspace']['initial_option'], self.config()['workspaces'])
+
+    def test_a_card_sent_before_a_removal_cannot_start_in_another_workspace(self):
+        self.prepare()
+        self.open()
+        self.click('remove', self.dirs['stale'])
+        self.click('back')
+        token = card_token(self.shown())
+        # A second card still lists the removed entry.
+        self.choose('bridge_launch_workspace', self.dirs['stale'], token)
+        with self.assertRaisesRegex(ValueError, '已从列表移除'):
+            submit_launch_form(self.child, self.target, {**self.submit, 'action_name': SUBMIT_PREFIX + token})
+        self.assertTrue(self.app.runtime.jobs.queue.empty())
+
+    def test_removal_leaves_started_topics_in_their_directory(self):
+        self.prepare()
+        self.choose('bridge_launch_workspace', self.dirs['stale'])
+        with FakeCardKit():
+            submit_launch_form(self.child, self.target, self.submit)
+        self.app.runtime.jobs.queue.get_nowait()
+        remove_workspaces(self.ctx.state_dir, self.work, [self.dirs['stale']])
+        self.assertEqual(read_topic(self.target)['workdir'], str(self.root / 'stale'))
+        _, again = self.route('task')
+        self.assertEqual(again.workdir, self.root / 'stale')
+        # Its launch card is done; the manager no longer opens from it.
+        self.api.reset_mock()
+        self.manager.process(self.ctx, {**self.callback, 'action_value': {
+            'kind': 'bridge_launch_workspace', 'token': self.path.stem}, 'option': MANAGE_OPTION})
+        self.api.assert_not_called()
+
+    def test_wrong_owner_message_or_failed_open_change_nothing(self):
+        self.prepare()
+        event = {**self.callback, 'action_value': {'kind': 'bridge_launch_workspace', 'token': self.path.stem},
+                 'option': MANAGE_OPTION}
+        for change in ({'operator_id': 'other'}, {'message_id': 'other'}, {'chat_id': 'other'},
+                       {'action_value': {'kind': 'bridge_launch_workspace', 'token': '../x'}}):
+            self.manager.process(self.ctx, {**event, **change})
+        self.manager.process(self.ctx, {**event, 'action_name': f'{MANAGER_PREFIX}{self.path.stem}:1:open'})
+        self.api.assert_not_called()
+        self.api.return_value = None
+        self.manager.process(self.ctx, event)
+        self.assertEqual(self.record()['status'], 'ready')
+        self.assertIn('未能打开', self.app.messenger.send_message.call_args.args[2])
+        self.api.return_value = {'code': 0}
+        self.manager.process(self.ctx, event)
+        self.assertEqual(self.record()['status'], MANAGING)
+        self.assertEqual(self.lark.calls[-1].data['sequence'], self.lark.calls[-2].data['sequence'] + 1)
+
+    def test_a_long_list_is_paged_within_the_card_limits(self):
+        root = '/mnt/a-rather-long-network-share/with/several/levels/of/project-directories' * 3
+        config = {'default': 'w0', 'workspaces': {f'w{i}-' + '名' * 80: f'{root}/项目-{i}' for i in range(150)},
+                  'recent': {}}
+        config['workspaces']['w0'] = root + '/default'
+        status = {path: i % 3 != 0 for i, path in enumerate(config['workspaces'].values())}
+        view = {'revision': 7, 'notice': '✓ 已从列表移除 2 项，磁盘目录未删除', 'details': '**a** · <font color=\'grey\'>/x</font>'}
+        for standalone in (True, False):
+            card = manager_card('0' * 24, view, config, status, standalone=standalone)
+            data = json.dumps(card, ensure_ascii=False)
+            self.assertLess(len(data.encode('utf-8')), 30000)
+            self.assertLess(data.count('"tag"'), 200)
+            self.assertEqual(len(listed(card)), PAGE_SIZE)
+            self.assertIn(f'第 1/{-(-151 // PAGE_SIZE)} 页', data)
+            self.assertIn("<font color='grey'>…" + literal((root + '/default')[-119:]) + ' · ', data)  # A long path keeps its end.
+            self.assertIn('移除不存在的（50）', data)
+            self.assertNotIn('本页只列出', data)
+        # Were a page too large for a card, its last rows are left out and the card says so.
+        with mock.patch.object(manager_cards, 'PAGE_SIZE', 40):
+            card = manager_card('0' * 24, view, config, status, standalone=True)
+        data = json.dumps(card, ensure_ascii=False)
+        self.assertLess(data.count('"tag"'), 200)
+        self.assertIn(f'本页只列出前 {len(listed(card))} 个', data)
+        self.assertLess(len(listed(card)), 40)
+
+    def test_rows_page_and_a_click_acts_on_its_own_workspace(self):
+        self.workspaces()
+        for i in range(20):
+            (self.root / f'ws-{i:02}').mkdir()
+            resolve_selection(self.ctx.state_dir, self.work, str(self.root / f'ws-{i:02}'))
+        self.standalone()
+        first = listed(self.shown())
+        self.assertEqual(len(first), PAGE_SIZE)
+        pages = -(-24 // PAGE_SIZE)
+        self.assertIn(f'第 1/{pages} 页', self.text())
+        self.assertTrue(buttons(self.shown())['page0']['disabled'])  # 上一页 on the first page.
+        self.click('page1')
+        second = listed(self.shown())
+        self.assertIn(f'第 2/{pages} 页', self.text())
+        self.assertFalse(set(first) & set(second))
+        self.assertEqual(self.record()['manager']['page'], 1)
+        # The list moves (a task starts in another workspace) before the click: the row's key still names it.
+        target = second[0]
+        self.use(kept=0)
+        self.act('remove', target)
+        self.assertNotIn(target, self.config()['workspaces'])
+        self.assertEqual(len(self.config()['workspaces']), 23)
+        self.assertIn(f'第 2/{pages} 页', self.text())  # The page is kept.
+        # A new search starts at its first page, also when it comes with a page button.
+        self.click(f'page{pages - 1}', query='ws-1')
+        self.assertEqual(self.record()['manager']['page'], 0)
+        self.assertEqual(listed(self.shown()), [f'ws-{i}' for i in range(10, 18)])
+        self.click('page1', query='ws-1')
+        self.assertEqual(self.record()['manager']['page'], 1)
+        self.assertEqual(listed(self.shown()), ['ws-18', 'ws-19'])
+        self.click('filter', query='ws-1')
+        self.assertEqual(self.record()['manager']['page'], 0)
+        # Past the last page (rows removed meanwhile) the card shows the last one.
+        self.click('page99', query='ws-1')
+        self.assertIn('第 2/2 页', self.text())
+
 
 class WorkspaceCliTests(unittest.TestCase):
     def test_remove_and_prune(self):
@@ -482,9 +1104,9 @@ class DirectoryReadTests(unittest.TestCase):
             self.assertFalse(result['error'])
             self.assertTrue(scan_directory(root / 'link')['error'])
             self.assertTrue(scan_directory(root / 'file')['error'])
-            with mock.patch('covey.app.launch.directory_picker.SCAN_LIMIT', 1):
+            with mock.patch('covey.app.directory_picker.SCAN_LIMIT', 1):
                 self.assertTrue(scan_directory(root)['truncated'])
-            with mock.patch('covey.app.launch.directory_picker.os.scandir', side_effect=PermissionError):
+            with mock.patch('covey.app.directory_picker.os.scandir', side_effect=PermissionError):
                 self.assertIn('权限', scan_directory(root)['error'])
 
     def test_search_reads_within_its_directory_and_time_budgets(self):
@@ -516,7 +1138,7 @@ class DirectoryReadTests(unittest.TestCase):
 
     def test_cache_refresh_expiry_and_capacity(self):
         cache = DirectoryCache(ttl=10, capacity=2, stale_ttl=0)
-        with mock.patch('covey.app.launch.directory_picker.scan_directory', return_value={'entries': []}) as scan:
+        with mock.patch('covey.app.directory_picker.scan_directory', return_value={'entries': []}) as scan:
             first = cache.request('/a').result(2)
             self.assertIs(cache.request('/a').result(), first)
             self.assertEqual(scan.call_count, 1)
@@ -539,7 +1161,7 @@ class DirectoryReadTests(unittest.TestCase):
             entered.set()
             release.wait(3)
             return {'entries': [{'name': 'new', 'link': False}], 'error': ''}
-        with mock.patch('covey.app.launch.directory_picker.scan_directory', side_effect=scan) as read:
+        with mock.patch('covey.app.directory_picker.scan_directory', side_effect=scan) as read:
             try:
                 result = cache.request('/a').result(.05)
                 self.assertTrue(result['stale'])
@@ -560,7 +1182,7 @@ class DirectoryReadTests(unittest.TestCase):
         for value, age in [({'entries': [], 'error': ''}, 121),
                            ({'entries': [], 'error': 'permission denied'}, 21)]:
             cache.cache['/a'] = (time.monotonic() - age, value)
-            with mock.patch('covey.app.launch.directory_picker.scan_directory', return_value={'entries': [], 'error': 'fresh'}) as read:
+            with mock.patch('covey.app.directory_picker.scan_directory', return_value={'entries': [], 'error': 'fresh'}) as read:
                 result = cache.request('/a').result(2)
                 self.assertEqual(result['error'], 'fresh')
                 self.assertFalse(result['stale'])
@@ -572,7 +1194,7 @@ class DirectoryReadTests(unittest.TestCase):
         def stalled(path):
             release.wait(3)
             return {'entries': [], 'error': ''}
-        with mock.patch('covey.app.launch.directory_picker.scan_directory', side_effect=stalled) as scan:
+        with mock.patch('covey.app.directory_picker.scan_directory', side_effect=stalled) as scan:
             try:
                 first = cache.request('/a')
                 second = cache.request('/b')
@@ -613,15 +1235,14 @@ class PickerTests(PickerCase):
         card = self.current_card()
         self.assertEqual(card['header']['title']['content'], '选择工作区目录')
         form = card['body']['elements'][0]['elements']
-        self.assertEqual(form[0]['content'], "**project** <font color='grey'>· 已在列表</font>")  # Listed as project.
-        self.assertEqual(form[0]['icon'], {'tag': 'standard_icon', 'token': 'folder_outlined', 'color': 'blue'})
+        self.assertEqual(form[0]['content'], "📂 **project** <font color='grey'>· 已在列表</font>")  # Listed as project.
         self.assertEqual(form[1]['content'], literal(self.work))
         self.assertEqual(find(card, 'input', 'query')['placeholder']['content'], SEARCH_PLACEHOLDER)
         labels = [b['text']['content'] for b in walk(form) if b.get('tag') == 'button']
         self.assertEqual(labels[:3], ['上一级', '刷新', '搜索'])
         self.assertEqual(labels[3:5], ['进入', '使用'])
         self.assertEqual([b['name'].rsplit(':', 1)[1] for b in row_buttons(card, 'child-00')], ['enter0', 'pick0'])
-        self.assertEqual(labels[-4:], ['上一页', '下一页', '使用此目录', '返回'])  # The main button first.
+        self.assertEqual(labels[-4:], ['上一页', '下一页', '返回', '使用此目录'])
         self.assertEqual(labels.count('使用'), 15)
         self.assertIn('共 45 个子目录', self.text())
         self.assertIn('第 1/3 页', self.text())
@@ -654,8 +1275,8 @@ class PickerTests(PickerCase):
                          ['Alpha', 'alpha-link', 'x/alpha-deep', 'x/y/alpha3'])
         self.assertIn('搜索“ALPHA”：4 个结果', self.text())
         self.assertEqual(find(self.current_card(), 'input', 'query')['default_value'], 'ALPHA')
-        self.assertIn(f"**{literal('alpha-link')}** <font color='grey'>· 链接</font>", self.text())
-        self.assertIn("**alpha3**\\n<font color='grey'>x/y</font>", self.text())  # Where a deeper result is.
+        self.assertIn(f'🔗 **{literal("alpha-link")}**', self.text())
+        self.assertIn("📁 **alpha3**\\n<font color='grey'>x/y</font>", self.text())  # Where a deeper result is.
         self.assertIn('清除搜索', self.text())
         self.press('search', query='.hid')
         self.assertEqual([e['name'] for e in self.record()['picker']['entries']], ['.hid'])
@@ -756,17 +1377,18 @@ class PickerTests(PickerCase):
     def test_card_is_bounded_for_long_unicode_directory_names(self):
         view = {'path': '/' + '😀' * 999, 'revision': 1, 'entries': [
             {'name': str(i) + '😀中文' * 90, 'link': False} for i in range(4000)]}
-        for listed in ({}, {'/' + '😀' * 999: 'x' * 32}):
-            card = directory_card('a' * 24, view, LAUNCH, listed)
+        for host, listed in ((LAUNCH, {}), (BROWSE_HOST, {'/' + '😀' * 999: 'x' * 32})):
+            card = directory_card('a' * 24, view, host, listed)
             self.assertLess(len(json.dumps(card, ensure_ascii=False).encode()), 30000)
             self.assertLessEqual(json.dumps(card).count('"tag"'), 200)
             self.assertIn('第 1/267 页', json.dumps(card, ensure_ascii=False))  # 4000 directories, 15 a page.
         many = {**view, 'path': '/' + 'p' * 900, 'entries': [{'name': '名' * 255, 'link': True}] * 20,
                 'notice': '✓ 已添加 ' + 'n' * 32}
-        card = json.dumps(directory_card('a' * 24, many, LAUNCH), ensure_ascii=False)
+        card = json.dumps(directory_card('a' * 24, many, BROWSE_HOST), ensure_ascii=False)
         self.assertLess(len(card.encode()), 30000)
         self.assertLessEqual(card.count('"tag"'), 200)
 
+    @requires_extension()
     def test_select_registers_path_preserves_draft_without_binding(self):
         self.prepare()
         selected = self.root / 'another project'
@@ -780,7 +1402,7 @@ class PickerTests(PickerCase):
         fields = list(walk_elements(self.current_card()['body']['elements']))
         shown = selects(self.current_card())
         self.assertEqual([shown['effort']['initial_option'], shown['workspace']['initial_option']], ['1:high', selected.name])
-        self.assertEqual(shown['model']['initial_option'], 'dsh:dsh-model')
+        self.assertEqual(shown['model']['initial_option'], 'maso:maso-model')
         self.assertNotIn('path', [e.get('name') for e in fields])  # No path input since 2026-11-03.
         config = load_config(self.ctx.state_dir, self.work)
         self.assertEqual(config['workspaces'][selected.name], str(selected))
@@ -792,6 +1414,7 @@ class PickerTests(PickerCase):
         self.assertEqual(record['sequence'], self.record()['sequence'])
         self.assertFalse(record['new_topic'])
 
+    @requires_extension()
     def test_cancel_restores_all_draft_fields_without_adding_workspace(self):
         self.prepare()
         self.open_event['form_value'] = json.dumps(self.open_event['form_value'])
@@ -801,9 +1424,10 @@ class PickerTests(PickerCase):
         fields = list(walk_elements(self.current_card()['body']['elements']))
         self.assertNotIn('path', [e.get('name') for e in fields])  # No path input since 2026-11-03.
         self.assertEqual(self.record()['draft']['path'], 'draft path')  # A path an older card sent is kept.
-        self.assertEqual(selects(self.current_card())['model']['initial_option'], 'dsh:dsh-model')
+        self.assertEqual(selects(self.current_card())['model']['initial_option'], 'maso:maso-model')
         self.assertEqual(load_config(self.ctx.state_dir, self.work), before)
 
+    @requires_extension()
     def test_returned_form_starts_waiting_task_in_selected_harness_and_directory_once(self):
         self.prepare()
         self.receive('source', 'queued request')
@@ -816,13 +1440,13 @@ class PickerTests(PickerCase):
         self.click('select')
         self.assertTrue(self.app.runtime.jobs.queue.empty())
         event = {**self.open_event, 'action_name': SUBMIT_PREFIX + card_token(self.current_card()), 'form_value': {
-            'model': 'dsh:dsh-model', 'effort': '1:high', 'workspace': selected.name, 'path': '',
+            'model': 'maso:maso-model', 'effort': '1:high', 'workspace': selected.name, 'path': '',
             'run_mode': 'direct'}}
         self.app.handle_card_action_event(event, self.ctx)
         self.app.handle_card_action_event(event, self.ctx)
         self.assertEqual(self.app.runtime.jobs.queue.qsize(), 1)
         job = self.app.runtime.jobs.queue.get_nowait()
-        self.assertEqual((job.harness_id, job.workdir, job.user_text), ('dsh', selected, 'queued request'))
+        self.assertEqual((job.harness_id, job.workdir, job.user_text), ('maso', selected, 'queued request'))
 
     def test_wrong_owner_chat_source_and_changed_binding_are_rejected(self):
         self.prepare()

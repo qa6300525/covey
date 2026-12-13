@@ -19,18 +19,10 @@ One supervisor per task (double fork, setsid) holds the Harness's stdin and stdo
 ``state.json`` (pid, pgid, boot id, proto, shim path, spec_sha; the pgid is the supervisor's own getpgrp, never
 its pid), ``journal`` (append only), ``inbox/<seq>.json``, ``seq`` (the last input delivered), ``ctl/``,
 ``checkpoint.json``, ``incoming/``, ``err.log`` and, once the Agent has ended, ``exit.json``.
-
-An ``exec`` may carry a ``mark`` (the hub's turn, core/device_access.py): while its command runs, its process group is
-kept in ``~/.covey/marks/<hub>/<mark>/<pid>.json`` (pid, start, boot) and the command's environment has
-``COVEY_DEVICE_MARK=<hub>/<mark>``, so ``reap`` with that ``mark`` stops what is still running of it after the hub's ssh
-went away (the command outlives its connection: an ``exec`` ends only when its command does, or at its timeout). The
-record goes when its command ends, and the mark's folder with its last one; ``gc`` drops the folders and the records of
-gone groups a killed ``exec`` left behind (``gc_marks``).
 """
 from __future__ import annotations
 
 import base64
-import errno
 import fnmatch
 import hashlib
 import json
@@ -155,42 +147,16 @@ def write_json(path, value):
 
 
 def create_exclusive(path, data):
-    """Create ``path`` with ``data`` whole, or return False when it exists.
-
-    Uses an atomic hard link when supported and falls back to ``O_CREAT | O_EXCL`` on filesystems
-    where ``os.link`` fails with EPERM/ENOTSUP/EOPNOTSUPP/EXDEV.
-    """
-    tmp = "%s.new%d.%s" % (path, os.getpid(), os.urandom(4).hex())
+    """Create ``path`` with ``data`` whole, or return False when it exists (a hard link is atomic)."""
+    tmp = "%s.new%d" % (path, os.getpid())
     write_file(tmp, data)
     try:
         os.link(tmp, path)
         return True
     except FileExistsError:
         return False
-    except OSError as exc:
-        if exc.errno not in (errno.EPERM, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EXDEV):
-            raise
     finally:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        return False
-    try:
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(data)
-            handle.flush()
-            os.fsync(handle.fileno())
-        return True
-    except BaseException:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
-        raise
+        os.unlink(tmp)
 
 
 def read_json(path):
@@ -1107,11 +1073,9 @@ def cmd_reap(req, wire):
     grace = number(req.get("grace"), 5.0, 0.0, 600.0)
     if req.get("task") is not None:
         return reap_task(request_task(req), grace)
-    if req.get("mark") is not None:
-        return reap_mark(name_of(req.get("hub"), "hub"), name_of(req.get("mark"), "mark"), grace)
     pgid = req.get("pgid")
     if isinstance(pgid, bool) or not isinstance(pgid, int) or pgid <= 1:
-        raise Fail("bad_request", "reap needs task (with hub), mark (with hub) or pgid")
+        raise Fail("bad_request", "reap needs task (with hub) or pgid")
     tasks = os.path.join(covey_root(), "tasks")
     hubs = [name_of(req["hub"], "hub")] if req.get("hub") else sorted(os.listdir(tasks)) if os.path.isdir(tasks) else []
     for hub in hubs:
@@ -1364,16 +1328,7 @@ def cmd_put(req, wire):
         raise Fail("sha_mismatch", "the segment's sha256 differs from the header's")
     if offset == 0 and whole and os.path.isfile(path) and os.path.getsize(path) == total and sha256_of(path) == whole:
         return {"same": True, "written": 0}
-    done = offset + count >= total
-    single = offset == 0 and done
-    if single:
-        part = "%s.covey-part.%d.%s" % (path, os.getpid(), os.urandom(4).hex())
-    else:
-        tid = req.get("transfer_id")
-        if isinstance(tid, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,64}", tid):
-            part = "%s.covey-part.%s" % (path, tid)
-        else:
-            part = path + ".covey-part"
+    part = path + ".covey-part"
     if offset == 0:
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
@@ -1385,22 +1340,15 @@ def cmd_put(req, wire):
         if have != offset:
             raise Fail("bad_offset", "the partial file holds %d bytes, not %d" % (have, offset))
         fd = os.open(part, os.O_WRONLY | os.O_APPEND)
-    try:
-        with os.fdopen(fd, "ab") as handle:
-            handle.write(data)
-        if done:
-            if whole and sha256_of(part) != whole:
-                os.unlink(part)
-                raise Fail("sha_mismatch", "the assembled file's sha256 differs from total_sha256")
-            os.chmod(part, mode)
-            os.replace(part, path)
-    except BaseException:
-        if single:
-            try:
-                os.unlink(part)
-            except OSError:
-                pass
-        raise
+    with os.fdopen(fd, "ab") as handle:
+        handle.write(data)
+    done = offset + count >= total
+    if done:
+        if whole and sha256_of(part) != whole:
+            os.unlink(part)
+            raise Fail("sha_mismatch", "the assembled file's sha256 differs from total_sha256")
+        os.chmod(part, mode)
+        os.replace(part, path)
     return {"same": False, "written": count, "done": done}
 
 
@@ -1420,134 +1368,11 @@ def cmd_exec(req, wire):
     given = req.get("input")
     if given is not None and len(str(given).encode("utf-8")) > 60000:
         raise Fail("too_large", "input is at most 60000 bytes")
-    marks = None
-    if req.get("mark") is not None:
-        marks = mark_dir(name_of(req.get("hub"), "hub"), name_of(req.get("mark"), "mark"))
-        merged[MARK_ENV] = "%s/%s" % (req["hub"], req["mark"])
     try:
         child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, cwd=cwd,
                                  env=merged, bufsize=0, start_new_session=True)
     except OSError as exc:
         raise Fail("spawn_failed", "%s: %s" % (type(exc).__name__, exc))
-    record = note_mark(marks, child.pid) if marks else None
-    try:
-        return run_exec(child, given, timeout, cap)
-    finally:
-        if record:
-            try:
-                os.unlink(record)
-            except OSError:
-                pass
-            drop_empty(marks)  # The mark's folder too, once its last command ended (another of the turn may still run).
-
-
-MARK_ENV = "COVEY_DEVICE_MARK"
-
-
-def mark_dir(hub, mark):
-    return os.path.join(covey_root(), "marks", hub, mark)
-
-
-def note_mark(folder, pid):
-    """Keep ``pid``'s group (it leads its own session) under ``folder``: the path written, None when it could not be. The
-    folder made again when another command of the mark ended and took it away in between (``drop_empty``)."""
-    info = proc_info(pid)
-    path = os.path.join(folder, "%d.json" % pid)
-    for _ in range(3):
-        try:
-            os.makedirs(folder, mode=0o700, exist_ok=True)
-            write_json(path, {"pid": pid, "pgid": pid, "start": info[2] if info else None, "boot": boot_id(), "at": now()})
-            return path
-        except FileNotFoundError:
-            continue
-        except OSError:
-            return None
-    return None
-
-
-def drop_empty(folder):
-    """Remove ``folder`` (a mark's) and its hub's folder when nothing is left in them."""
-    for each in (folder, os.path.dirname(folder)):
-        try:
-            os.rmdir(each)
-        except OSError:
-            return
-
-
-def owns_marked(record, members, marker):
-    """Whether the live ``members`` of a marked group are still the command's: same boot, and its leader by pid and start
-    time, or (Linux) a member whose environment carries the mark, so a recycled group id is never killed."""
-    if record.get("boot") != boot_id():
-        return False
-    pid = record.get("pid")
-    if pid in members and record.get("start") and process_alive(pid, record["start"]):
-        return True
-    marker_str = MARK_ENV + "=" + marker
-    if os.path.isdir("/proc/self"):
-        needle = marker_str.encode("utf-8", "surrogateescape")
-        for member in members:
-            try:
-                with open("/proc/%d/environ" % member, "rb") as handle:
-                    if needle in handle.read().split(b"\0"):
-                        return True
-            except OSError:
-                continue
-        return False
-    pattern = re.compile(r"(?:^|\s)" + re.escape(marker_str) + r"(?:\s|$)")
-    for member in members:
-        try:
-            out = subprocess.run(["ps", "eww", "-p", str(member), "-o", "command="], stdout=subprocess.PIPE,
-                                 stderr=subprocess.DEVNULL, timeout=5).stdout.decode("utf-8", "replace")
-        except (OSError, subprocess.SubprocessError):
-            continue
-        if pattern.search(out):
-            return True
-    return False
-
-
-def reap_mark(hub, mark, grace):
-    """Stop every group kept under ``mark`` that is still the command's (TERM, then KILL after ``grace``); a record whose
-    group is gone is dropped. ``{"mark", "groups", "after", "refused"}``: ``after`` the pids still there."""
-    folder, marker = mark_dir(hub, mark), "%s/%s" % (hub, mark)
-    try:
-        names = sorted(name for name in os.listdir(folder) if name.endswith(".json"))
-    except OSError:
-        names = []
-    groups, after, refused = [], [], []
-    for name in names:
-        path = os.path.join(folder, name)
-        record = read_json(path) or {}
-        pgid = record.get("pgid")
-        if isinstance(pgid, bool) or not isinstance(pgid, int) or pgid <= 1:
-            continue
-        members = group_members(pgid)
-        if members and not owns_marked(record, members, marker):
-            refused.append(pgid)  # Not killed: the id may be another program's by now.
-            continue
-        if members:
-            groups.append(pgid)
-            for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, 3.0)):
-                try:
-                    os.killpg(pgid, sig)
-                except OSError:
-                    pass
-                if wait_for(lambda: not group_members(pgid), wait, 0.2):
-                    break
-        left = group_members(pgid)
-        after += left
-        if not left:
-            try:
-                os.unlink(path)
-            except OSError:
-                pass
-    try:
-        os.rmdir(folder)
-    except OSError:
-        pass
-    return {"mark": mark, "groups": groups, "after": after, "refused": refused}
-
-
-def run_exec(child, given, timeout, cap):
     chunks = {child.stdout.fileno(): bytearray(), child.stderr.fileno(): bytearray()}
     names = {child.stdout.fileno(): "out", child.stderr.fileno(): "stderr"}
     truncated, timed_out = False, False
@@ -1690,55 +1515,6 @@ def gc_mirrors(tasks, keep):
     return removed["checkpoints"], removed["incoming"]
 
 
-MARK_STALE = 3600.0  # Seconds before gc drops a mark's record whose group is gone (one just written is left alone).
-
-
-def gc_marks(min_age=MARK_STALE):
-    """Tidy ``~/.covey/marks/<hub>/<mark>/``: a record whose group is gone (or of an earlier boot) and older than
-    ``min_age`` is dropped, as ``reap`` would drop it, and a mark's folder left empty goes, and so does a hub's. A record
-    whose group still runs stays for ``reap``. The marks removed, as ``<hub>/<mark>``."""
-    root = os.path.join(covey_root(), "marks")
-    removed = []
-    for hub in sorted(os.listdir(root)) if os.path.isdir(root) else []:
-        folder = os.path.join(root, hub)
-        if os.path.islink(folder) or not os.path.isdir(folder):
-            continue
-        for mark in sorted(os.listdir(folder)):
-            path = os.path.join(folder, mark)
-            if os.path.islink(path) or not os.path.isdir(path):
-                continue
-            try:
-                names = os.listdir(path)
-            except OSError:
-                continue
-            for name in names:
-                entry = os.path.join(path, name)
-                try:
-                    if os.path.islink(entry) or not name.endswith(".json") or time.time() - os.path.getmtime(entry) <= min_age:
-                        continue
-                except OSError:
-                    continue
-                record = read_json(entry) or {}
-                pgid = record.get("pgid")
-                running = (record.get("boot") == boot_id() and isinstance(pgid, int) and not isinstance(pgid, bool)
-                           and pgid > 1 and group_members(pgid))
-                if not running:
-                    try:
-                        os.unlink(entry)
-                    except OSError:
-                        pass
-            try:
-                os.rmdir(path)  # Only when it is empty.
-                removed.append("%s/%s" % (hub, mark))
-            except OSError:
-                pass
-        try:
-            os.rmdir(folder)
-        except OSError:
-            pass
-    return removed
-
-
 def cmd_gc(req, wire):
     keep = number(req.get("keep_days"), 7.0, 0.0, 3650.0) * 86400
     min_age = number(req.get("shim_min_age"), 3600.0, 0.0, 86400.0 * 365)
@@ -1769,7 +1545,7 @@ def cmd_gc(req, wire):
             shims_removed.append(entry)
     checkpoints, incoming = gc_mirrors(tasks, keep)
     return {"removed_tasks": removed, "removed_shims": shims_removed, "kept_shims": shims_kept,
-            "removed_checkpoints": checkpoints, "removed_incoming": incoming, "removed_marks": gc_marks()}
+            "removed_checkpoints": checkpoints, "removed_incoming": incoming}
 
 
 COMMANDS = {"hello": cmd_hello, "spawn": cmd_spawn, "attach": cmd_attach, "send": cmd_send, "status": cmd_status,

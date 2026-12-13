@@ -1,4 +1,4 @@
-"""The topic's status card (话题状态卡, app/panels/status_cards.py): what the pinned board pins for a topic with a thread, so
+"""The topic's status card (话题状态卡, app/status_cards.py): what the pinned board pins for a topic with a thread, so
 the Pin panel, which shows a card's top alone and lets nothing on it be clicked, says what the topic is, where it is
 and what came of it. Three lines and no title bar (sample A): the topic's
 number and title in bold, its state as a coloured tag with when and which round, then one small line (this round's
@@ -13,7 +13,7 @@ from covey.core import look
 from covey.core.text import literal
 from covey.cards.elements import card, md
 
-# A card's record from an older release keeps the words it showed (app/panels/status_cards.py ``shown``, app/project/tidy_apply.py draws
+# A card's record from an older release keeps the words it showed (app/status_cards.py ``shown``, app/tidy_apply.py draws
 # it again until the board's next round writes the key): read as the key each was. 做完 was every result's word there,
 # in green: 有结果. A word older still is shown as it is, grey.
 LEGACY = {"在做": "running", "排队": "queued", "等你": "waiting", "可能卡住": "stuck", "做完": "result", "停住了": "stopped",
@@ -45,14 +45,13 @@ def status_card(title, state, facts, line, joined=None):
     ("13:01 · 2 轮 · 用时 5 分 49 秒"); ``line`` the small last line, '' for none. Plain text in each: no Markdown of
     theirs takes effect. ``joined``: [project name, topic id, project id] of a topic 整理专项 put into a project:
     已归进「X」 · 移出 last (cards/project_proposal.py joined_element; clickable in the thread, not in the Pin panel)."""
-    elements = [md(f"**{_shown(title) or '话题'}**"), md(" ".join(part for part in (status_tag(state), _shown(facts)) if part))]
+    elements = [md(f"**{_shown(title)}**"), md(" ".join(part for part in (status_tag(state), _shown(facts)) if part))]
     if line:
         elements.append(md(_shown(line), size="notation"))
     if joined:
         from covey.cards.project_proposal import joined_element
         elements.append(joined_element(*joined))
-    shown = " · ".join(part for part in (_one_line(title) or "话题", status_word(state)) if part)
-    return card(elements, shown, default_width=True, update_multi=True,
+    return card(elements, f"{_one_line(title)} · {status_word(state)}", default_width=True, update_multi=True,
                 padding="8px 12px 8px 12px", spacing="4px")
 
 

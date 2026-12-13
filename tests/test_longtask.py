@@ -43,20 +43,6 @@ class LongTaskTest(unittest.TestCase):
             self.assertNotIn("%", updates[-1])
             self.assertTrue(records[-1]["process_alive"])
 
-    def test_a_run_ends_its_card_s_streaming_once_when_it_passes_long_after(self):
-        # docs/cards.md 停止与结束: 180 s on, the card leaves streaming (app/clicks/cards.py Cards.end_streaming), and
-        # its status line is written every minute or when it changes.
-        with tempfile.TemporaryDirectory() as directory:
-            now, ended, updates = [0.0], [], []
-            monitor = TaskMonitor(make_job(backend_process=SimpleNamespace(poll=lambda: None)),
-                                  Path(directory) / "checkpoint.json", updates.append, lambda **r: None, lambda *a: True,
-                                  lambda _: None, lambda: ended.append(now[0]), clock=lambda: now[0])
-            for seconds in (0, 2, 179, 180, 182, 240, 300):
-                now[0] = seconds
-                monitor.tick()
-            self.assertEqual(ended, [180])
-            self.assertEqual(monitor.long_after, 180)
-
     def test_checkpoint_question_uses_card_without_notice_and_heartbeat_is_not_progress(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "cp.json"
@@ -87,52 +73,6 @@ class LongTaskTest(unittest.TestCase):
             self.assertEqual(len(notices), 0)
             self.assertEqual(records[-1]["last_progress_age_seconds"], 100)
             self.assertIsNone(records[-1]["process_alive"])
-
-    def test_tick_skips_unchanged_persist_and_writes_on_change_or_heartbeat(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "cp.json"
-            now = [0.0]
-            wall = [1_800_000_000.0]
-            updates = []
-            records = []
-            returncode = [None]
-            job = make_job(backend_process=SimpleNamespace(poll=lambda: returncode[0]))
-            monitor = TaskMonitor(
-                job,
-                path,
-                updates.append,
-                lambda **r: records.append(r),
-                lambda *a: True,
-                lambda _: None,
-                lambda: None,
-                clock=lambda: now[0],
-                wall=lambda: wall[0],
-            )
-            monitor.tick()
-            self.assertEqual(len(records), 1)
-            for seconds in (2.0, 4.0, 6.0, 10.0, 30.0):
-                now[0] = seconds
-                wall[0] = 1_800_000_000.0 + seconds
-                monitor.output()  # First output transitions activity -> 1 write; continuous output must not rewrite every 2 s.
-                monitor.tick()
-            self.assertEqual(len(records), 2)
-            self.assertEqual(len(updates), 6)  # UI cadence stays at 2 s.
-            # Substantive checkpoint phase change persists immediately.
-            now[0], wall[0] = 32.0, 1_800_000_032.0
-            path.write_text(json.dumps({"phase": "运行测试"}, ensure_ascii=False))
-            monitor.tick()
-            self.assertEqual(len(records), 3)
-            self.assertEqual(records[-1]["phase"], "运行测试")
-            # Process liveness change persists immediately.
-            now[0], wall[0] = 34.0, 1_800_000_034.0
-            returncode[0] = 0
-            monitor.tick()
-            self.assertEqual(len(records), 4)
-            self.assertFalse(records[-1]["process_alive"])
-            # Periodic heartbeat persists once PERSIST_HEARTBEAT elapses.
-            now[0], wall[0] = 95.0, 1_800_000_095.0
-            monitor.tick()
-            self.assertEqual(len(records), 5)
 
     def test_recovery_audits_artifacts_without_relaunching_external_jobs(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -189,18 +129,6 @@ class RunningStatusTest(unittest.TestCase):
         self.assertEqual(len(updates), written)
         self.assertNotIn("", updates)
 
-    def test_a_stopping_turn_s_monitor_writes_no_running_over_its_stop(self):
-        # A tick under way, or one a retry note asked for, after the stop wrote the record "running" over its
-        # cancel_requested (refused as an illegal transition) and 执行中 over the card's 正在停.
-        updates, persisted = [], []
-        job = make_job(backend_process=None)
-        monitor = TaskMonitor(job, Path(tempfile.mkdtemp()) / "cp.json", updates.append, lambda **r: persisted.append(r),
-                              lambda *a: True, lambda _: None, lambda: None, clock=lambda: 125.0)
-        monitor.tick()
-        job.cancel_event.set()
-        monitor.tick()
-        self.assertEqual((len(updates), len(persisted)), (1, 1))
-
     def test_status_shows_the_current_step_and_last_progress_not_process_liveness(self):
         import time
         from covey.core.trace import ToolTrace
@@ -221,10 +149,10 @@ class RunningStatusTest(unittest.TestCase):
         job.backend_process = SimpleNamespace(poll=lambda: 1)
         monitor.last_ui = float("-inf")  # The card refreshes at most every 2 s.
         monitor.tick()
-        self.assertIn("在收尾", updates[-1])
+        self.assertIn("后端进程已退出", updates[-1])
 
     def test_a_backend_that_exited_normally_reads_as_collecting_the_result(self):
-        # S27 #843 (MASO): "现在：等待模型开始输出 · 最近进展 13 秒前 / 已经退出了，正在收尾。" just before ✅ 已完成.
+        # S27 #843 (MASO): "现在：等待模型开始输出 · 最近进展 13 秒前 / 后端进程已退出，正在收尾。" just before ✅ 已完成.
         from covey.core.trace import ToolTrace
         trace = ToolTrace()
         trace.accept("first_token", {"ttft_seconds": 1.68, "ttft_source": "maso_native"})
@@ -265,7 +193,7 @@ class RunningStatusTest(unittest.TestCase):
 
     def test_a_reasoning_start_says_the_model_is_thinking(self):
         # S28 #850 (Codex · GPT-6.1-Sol, max) reasoned for 29 s without streaming any text.
-        from covey.app.clicks.interaction import Interaction
+        from covey.app.interaction import Interaction
         from covey.core.trace import ToolTrace
         job = make_job(tool_trace=ToolTrace(), backend_process=SimpleNamespace(poll=lambda: None))
         updates, wall = [], [1000.0]
@@ -449,24 +377,23 @@ class SubtaskProgressTest(unittest.TestCase):
         monitor, updates = self.monitor(trace, wall, records)
         monitor.tick()
         # The model's purpose without the command (2026-11-02 review); the kind still comes from the command.
-        # Silent > 30m without new output: shows command wait AND maybe_stuck (no permanent exemption).
+        # The command still runs: the turn waits for it, however long (blue 在做, no 可能卡住, no 看看).
         self.assertIn("现在：执行命令 · 运行全量测试 · 在等一条命令跑完 · 已 1 小时 1 分钟", updates[-1])
-        self.assertIn("可能卡住", updates[-1])
+        self.assertNotIn("可能卡住", updates[-1])
         self.assertNotIn("进程仍在运行", updates[-1])
         self.assertEqual(records[-1]["command_since"], int(self.T0))
         self.assertEqual(records[-1]["last_activity"], "在跑测试")
         self.assertEqual(records[-1]["last_activity_at"], int(self.T0))
         self.assertEqual(records[-1]["last_progress_age_seconds"], 3700)
-        monitor.output()  # Streamed answer text is progress too, clearing maybe_stuck.
+        monitor.output()  # Streamed answer text is progress too.
         monitor.last_ui = float("-inf")
         monitor.tick()
-        self.assertNotIn("可能卡住", updates[-1])
         self.assertNotIn("最近进展", updates[-1])  # Under 10 s.
         self.assertNotIn("进程仍在运行", updates[-1])
         exited, exited_updates = self.monitor(trace, wall, alive=False)  # An exited process is not "alive".
         exited.tick()
         self.assertNotIn("进程仍在运行", exited_updates[-1])
-        self.assertIn("在收尾", exited_updates[-1])
+        self.assertIn("后端进程已退出", exited_updates[-1])
 
     def test_nested_and_legacy_subtask_records_still_describe_their_progress(self):
         from covey.core.trace import ToolTrace
@@ -527,10 +454,10 @@ class StatusTextTest(unittest.TestCase):
     def test_a_short_task_without_a_trace_shows_its_last_event_or_an_ellipsis(self):
         self.assertEqual(status_text(self.facts()), "正在处理本轮消息 ·")
         self.assertEqual(status_text(self.facts(frame=4)), "正在处理本轮消息 · ·")
-        self.assertEqual(status_text(self.facts(last_event="现在：读代码")), "现在：读代码")
+        self.assertEqual(status_text(self.facts(last_event="阶段记录已更新：读代码")), "阶段记录已更新：读代码")
         # Its record has the full summary all the same; a long task's line is that summary.
         plain = ("在做 · 已运行 1分05秒\n阶段：处理本轮请求\n最近进展：0 分钟前 · 尚无阶段进展\n"
-                 + BACKEND_ALIVE + "（01-02 03:04:05 看过）")
+                 "最近检查：01-02 03:04:05 · " + BACKEND_ALIVE)
         self.assertEqual(status_summary(self.facts()), plain)
         self.assertEqual(status_text(self.facts(long_mode=True)), plain)
 
@@ -539,14 +466,13 @@ class StatusTextTest(unittest.TestCase):
         self.assertEqual(status_text(self.facts(**traced)), "在做 · 已运行 1分05秒\n现在：" + THINKING)
         retry = {"attempt": 2, "next": 1_030_000, "reason": "429"}
         self.assertEqual(status_text(self.facts(retry=retry, **traced)),
-                         "在做 · 已运行 1分05秒 · 模型请求重试第 2 次\n这次模型请求还没通，约 30 秒后再次尝试。\n"
-                         "上游返回：429\n不想等就点“停止”。")
+                         "在做 · 已运行 1分05秒 · 模型请求重试第 2 次\n本次模型请求尚未成功，约 30 秒后再次尝试。\n"
+                         "上游返回：429\n可使用停止按钮结束等待。")
         asked = dict(waiting=True, question="用哪个数据集？")
         self.assertEqual(status_text(self.facts(retry=retry, native_question_active=True, **asked, **traced)),
                          "等你\n要你定：用哪个数据集？")
-        # The state first, as every running line (T995: the sentence alone took the state's place beside the title).
         self.assertEqual(status_text(self.facts(retry=retry, **asked, **traced)),
-                         "在做 · 已运行 1分05秒\n现在：正在整理本轮结果，完成后将展示需要确认的内容。")
+                         "正在整理本轮结果，完成后将展示需要确认的内容。")
 
     def test_the_same_facts_give_the_same_line(self):
         facts = self.facts(traced=True, activity=("运行命令", 990.0, "子任务运行命令结束"), quiet=12, stirred=True)

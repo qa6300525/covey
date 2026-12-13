@@ -1,14 +1,17 @@
-"""代答's check of each reply before it goes out (app/proxy/proxy.py check_reply, core/proxy.py reply_hits and
-proxy/settings.json reply_check: count only by default) and the 代答 card's 最近 (core/proxy.py recent, cards/proxy_panel.py)."""
+"""代答's check of each reply before it goes out (app/proxy.py check_reply, core/proxy.py reply_hits and
+COVEY_PROXY_REPLY_CHECK: count only by default) and the 代答 card's 最近 (core/proxy.py recent, cards/proxy_panel.py)."""
 import json
+import os
 import time
 import unittest
 from unittest import mock
 
+from support import require_extension
 from support.proxy import PERSON, ProxyCase
 from covey.cards import proxy_panel as panel
 from covey.core import proxy as records
 
+require_extension()  # ProxyCase runs the company's sender (core/extensions.py hook proxy_sender).
 
 SENT = {'ok': True, 'submitted': True}
 # Obviously fake values in the shapes the check looks for, made up here so no real-looking one is in the source.
@@ -32,19 +35,20 @@ class ReplyHitsTests(unittest.TestCase):
                      'commit a1b2c3d 修了', 'Todo list 不算', '在 harness_bridge/app 下', ''):
             self.assertEqual(records.reply_hits(text), [], text)
 
-    def test_reply_check_mode_reads_settings_and_defaults_to_count(self):
-        import tempfile
-        from pathlib import Path
-        with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp)
-            self.assertEqual(records.reply_check_mode(state), records.CHECK_COUNT)
-            for value, mode in (('', records.CHECK_COUNT), ('hold', records.CHECK_HOLD), ('HOLD', records.CHECK_HOLD),
-                                ('off', records.CHECK_OFF), ('0', records.CHECK_OFF), ('maybe', records.CHECK_COUNT)):
-                records.write_settings(state, {'reply_check': value})
-                self.assertEqual(records.reply_check_mode(state), mode, value)
+    def test_the_switch_counts_unless_it_says_hold_or_off(self):
+        for value, mode in (('', records.CHECK_COUNT), ('hold', records.CHECK_HOLD), ('HOLD', records.CHECK_HOLD),
+                            ('off', records.CHECK_OFF), ('0', records.CHECK_OFF), ('maybe', records.CHECK_COUNT)):
+            with mock.patch.dict(os.environ, {records.CHECK_ENV: value}):
+                self.assertEqual(records.reply_check_mode(), mode, value)
 
 
 class ReplyCheckTests(ProxyCase):
+    def setUp(self):
+        super().setUp()
+        self.enterContext(mock.patch.dict(os.environ, {}, clear=False))
+        for name in (records.CHECK_ENV, 'LARK_BRIDGE_PROXY_REPLY_CHECK'):
+            os.environ.pop(name, None)
+
     def counts(self):
         path = records.proxy_dir(self.state) / records.CHECKS_FILE
         return json.loads(path.read_text()) if path.exists() else None
@@ -76,7 +80,7 @@ class ReplyCheckTests(ProxyCase):
         self.assertFalse([line for line in self.logs if line.startswith('proxy reply check')])
 
     def test_held_on_a_hit_the_reply_waits_for_the_owner_on_its_card(self):
-        records.write_settings(self.state, {**records.read_settings(self.state), 'reply_check': 'hold'})
+        os.environ[records.CHECK_ENV] = 'hold'
         batch = self.submitted()
         reply = f'问 {OPEN_ID} 吧，【时间】再约'
         self.run_tick(reply, SENT).assert_not_called()
@@ -97,7 +101,7 @@ class ReplyCheckTests(ProxyCase):
                          ('held', 'TODO 回头说', '回复里有没填的占位符，先给你看'))
 
     def test_off_checks_nothing(self):
-        records.write_settings(self.state, {**records.read_settings(self.state), 'reply_check': 'off'})
+        os.environ[records.CHECK_ENV] = 'off'
         self.submitted()
         self.run_tick('在 /mnt/data/docs/api.md 里', SENT).assert_called_once()
         self.assertIsNone(self.counts())
@@ -130,15 +134,15 @@ class RecentTests(ProxyCase):
         part = panel.recent_part(rows, [PERSON])
         text = json.dumps(part, ensure_ascii=False)
         self.assertIn('最近', text)
-        self.assertIn("**张三** <text_tag color='neutral'>已起草未发</text_tag>", text)
-        self.assertIn('**已移出的联系人** <text_tag color=\'neutral\'>发送待确认</text_tag>', text)
+        self.assertIn("**张三** <text_tag color='neutral'>拟好没发</text_tag>", text)
+        self.assertIn('**已移出的联系人** <text_tag color=\'neutral\'>发送结果待核</text_tag>', text)
         self.assertRegex(text, r'\d\d-\d\d \d\d:\d\d')  # Not today: with the date.
         self.assertEqual(panel.recent_part([], [PERSON]), [])
         card = self.proxy.panel.card(self.ctx, 'tok', {'revision': 1, 'token': 'tok'})
-        self.assertNotIn('已起草未发', json.dumps(card, ensure_ascii=False))
+        self.assertNotIn('拟好没发', json.dumps(card, ensure_ascii=False))
         self.batch('m1', 'held', 60, reply='明天给你')
         card = self.proxy.panel.card(self.ctx, 'tok', {'revision': 1, 'token': 'tok'})
-        self.assertIn('已起草未发', json.dumps(card, ensure_ascii=False))
+        self.assertIn('拟好没发', json.dumps(card, ensure_ascii=False))
 
 
 if __name__ == '__main__':

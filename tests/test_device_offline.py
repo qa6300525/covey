@@ -18,12 +18,11 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from covey.app import availability
-from covey.app.turns import detached
-from covey.app.nodes import devices as device_turns
-from covey.app.turns import policy_guard, worker
+from covey.app import availability, detached
+from covey.app import devices as device_turns
+from covey.app import policy_guard, worker
 from covey.app.app import BridgeApp
-from covey.app.turns.recovery_cards import recovery_card, recovery_text
+from covey.app.recovery_cards import recovery_card, recovery_text
 from covey.core import device_link as dl
 from covey.core import device_transport as dt
 from covey.core import device_probe, device_reap, devices, turn_words
@@ -69,12 +68,12 @@ class WordsTest(unittest.TestCase):
 
     def test_the_words_of_the_table(self):
         self.assertEqual(turn_words.device_unreachable("gpu1", "ssh 连不上"), "gpu1 连不上（ssh 连不上）。这一轮没有开始，也不会改到本机跑。")
-        self.assertEqual(turn_words.device_lost_notice("gpu1", 900), "gpu1 失联超过 15 分钟，这一轮停住了；设备上的进程连上后会停掉。")
+        self.assertEqual(turn_words.device_lost_notice("gpu1", 900), "gpu1 失联超过 15 分钟，这一轮按中断处理；设备上的进程连上后会停掉。")
         self.assertIn("失联超过 6 小时", turn_words.device_lost_notice("gpu1", 6 * 3600))
         self.assertEqual(turn_words.device_stop_pending("gpu1"), "已请求停止，gpu1 连上后生效")
-        self.assertEqual(turn_words.device_restarted("gpu1"), "gpu1 重启过，这一轮停住了；会话还在设备上，点“检查并继续”会接着做。")
+        self.assertEqual(turn_words.device_restarted("gpu1"), "gpu1 重启过，这一轮按失败处理；会话还在设备上，检查并继续会接着做。")
         self.assertEqual(turn_words.device_hub_restarted("gpu1"),
-                         "上一轮的任务进程断过（Covey 重启或任务进程退出），gpu1 上这一轮可能还在跑；点“检查并继续”会先停掉它再接着做。")
+                         "上一轮的任务进程中断过（机器人重启或任务进程退出），gpu1 上这一轮可能还在跑；点检查并继续会先停掉它再接着做。")
         self.assertEqual(turn_words.device_reconnected({"alias": "gpu1"}), "gpu1 已重新连上")
 
     def test_the_recovery_card_of_an_interrupted_device_turn_leads_with_where_the_agent_is(self):
@@ -82,7 +81,7 @@ class WordsTest(unittest.TestCase):
         lost = {**base, "interrupted_by": "device_lost", "device_state": {"limit_seconds": 900}}
         restarted = {**base, "interrupted_by": "restart"}
         local = {"status": "interrupted", "job_id": 5, "interrupted_by": "restart"}
-        for record, words in ((lost, "gpu1 失联超过 15 分钟，这一轮停住了"), (restarted, "上一轮的任务进程断过（Covey 重启或任务进程退出）")):
+        for record, words in ((lost, "gpu1 失联超过 15 分钟，这一轮按中断处理"), (restarted, "上一轮的任务进程中断过（机器人重启或任务进程退出），gpu1 上这一轮可能还在跑")):
             decided = core_recovery.classify(record)
             self.assertEqual((decided.card, decided.label), (core_recovery.INTERRUPTED, "检查并继续"))
             text = recovery_text(record, decided.card, decided.label, {}, continued=False, state_dir=None)
@@ -97,7 +96,7 @@ class WordsTest(unittest.TestCase):
     def test_an_old_record_without_the_new_fields_reads_as_before(self):
         self.assertEqual(turn_words.device_interrupted({"status": "interrupted", "job_id": 1}), "")
         self.assertEqual(turn_words.device_interrupted({"device": "gpu1", "status": "interrupted", "interrupted_by": "device_lost"}),
-                         "gpu1 失联超过设定的耐心值，这一轮停住了；设备上的进程连上后会停掉。")
+                         "gpu1 失联超过设定的耐心值，这一轮按中断处理；设备上的进程连上后会停掉。")
         self.assertEqual(device_turns.lost_notice({}), "")
         self.assertEqual(make_job().device_state, {})
         self.assertFalse(device_reap.needs_reap({}))
@@ -299,7 +298,7 @@ class OfflineTest(LinkCase):
             device_turns.verdict(job)
         turn = worker._turn_from_exception(device_turns.DeviceGone("gpu1"), job, False)
         self.assertEqual(turn["status"], "failed")
-        self.assertIn("gpu1 重启过，这一轮停住了；会话还在设备上，点“检查并继续”会接着做。", turn["final_text"])
+        self.assertIn("gpu1 重启过，这一轮按失败处理；会话还在设备上，检查并继续会接着做。", turn["final_text"])
         self.assertTrue(core_recovery.classify({"status": "failed"}).label)  # 检查并继续 is offered.
 
     def test_a_stop_by_the_user_is_not_a_lost_device(self):
@@ -423,7 +422,7 @@ class HooksTest(unittest.TestCase):
                          ("runner_lost", 4242, "topic-1", self.key))
         self.assertEqual(find_job_record(self.state, self.key)["status"], "interrupted")
         notice = controls.report_unfinished.call_args.args[2]
-        self.assertTrue(notice.startswith("上一轮的任务进程断过（Covey 重启或任务进程退出）"), notice)
+        self.assertTrue(notice.startswith("上一轮的任务进程中断过（机器人重启或任务进程退出），gpu1 上这一轮可能还在跑"), notice)
         self.assertTrue(any("device reap registered" in line for line in self.logs))
 
     def test_a_turn_the_device_lost_is_interrupted_by_device_lost_and_not_continued_by_itself(self):
@@ -443,7 +442,7 @@ class HooksTest(unittest.TestCase):
         self.assertEqual((record["status"], record["interrupted_by"]), ("interrupted", "device_lost"))
         self.assertEqual(controls.report_unfinished.call_args.kwargs["restart"], False)
         self.assertEqual(controls.report_unfinished.call_args.args[2],
-                         "gpu1 失联超过 15 分钟，这一轮停住了；设备上的进程连上后会停掉。")
+                         "gpu1 失联超过 15 分钟，这一轮按中断处理；设备上的进程连上后会停掉。")
         self.assertEqual(self.entries()["dev-job-1-ab12"]["reason"], "device_lost")
 
     def test_a_task_that_ended_cleanly_registers_nothing(self):
@@ -464,7 +463,7 @@ class HooksTest(unittest.TestCase):
         self.assertEqual(list(self.entries()), ["dev-job-1-ab12"])
         self.assertEqual(self.entries()["dev-job-1-ab12"]["reason"], "restart")
         notices = {call.args[1]["key"]: call.args[2] for call in fake.controls.report_unfinished.call_args_list}
-        self.assertTrue(notices[self.key].startswith("上一轮的任务进程断过（Covey 重启或任务进程退出），gpu1"))
+        self.assertTrue(notices[self.key].startswith("上一轮的任务进程中断过（机器人重启或任务进程退出），gpu1"))
         self.assertIn("停住了", notices[local["key"]])
         # Registering twice leaves one entry with the first reason.
         BridgeApp.notify_stale_jobs(fake, SimpleNamespace(state_dir=self.state))
@@ -546,7 +545,7 @@ class ThreadTest(unittest.TestCase):
             self.addCleanup(patch.stop)
 
     def test_no_thread_while_the_switch_is_off(self):
-        with mock.patch.dict(os.environ, {"COVEY_DEVICES": "0", "LARK_BRIDGE_DEVICES": "0"}):
+        with mock.patch.dict(os.environ, {"COVEY_DEVICES": "", "LARK_BRIDGE_DEVICES": ""}):
             self.assertEqual(device_turns.Devices(self.runtime).threads(), ())
         with mock.patch.dict(os.environ, {"COVEY_DEVICES": "1"}):
             [(name, target)] = device_turns.Devices(self.runtime).threads()

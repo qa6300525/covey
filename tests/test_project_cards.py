@@ -1,4 +1,4 @@
-"""The 专项卡 (cards/project_card.py, app/project/project_cards.py): the card drawn from a project, its single writer (one whole-card
+"""The 专项卡 (cards/project_card.py, app/project_cards.py): the card drawn from a project, its single writer (one whole-card
 write a tick that changed, a new sequence for each, a failed write backed off), the 14 days, the line it shrinks to, the
 buttons (in the table, with a handler, refused on another topic), the board's pin of a project and none of it with
 COVEY_PROJECTS unset."""
@@ -10,7 +10,6 @@ import itertools
 import json
 import os
 import re
-import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -19,14 +18,13 @@ from support.fake_lark import FakeCardKit
 from support.world import UnifiedCase
 from test_projects import Case as ProjectsCase
 
-from covey.app.panels import pins
-from covey.app.project import project_cards, project_facts
-from covey.app.card_actions import ACTIONS, RETIRED_TEXT
+from covey.app import pins, project_cards, project_clicks, project_facts
+from covey.app.card_actions import ACTIONS
 from covey.cards import project_card as view
 from covey.cards.elements import CARD_BYTES, CARD_NODES, element_count, find_element, json_size
 from covey.core import board_read, look, projects
 from covey.core.jobs import upsert_job_record
-from covey.core.state import write_json, write_private_text
+from covey.core.state import write_json
 from covey.core.topics import label_title, routed_topic, topic_file
 
 CHAT = "oc_owner_dm"
@@ -98,7 +96,7 @@ class CardTest(UnifiedCase):
         asked = view.project_card(project(ask_text="迁库", ask_at="09:10", ask_url=URL))
         row = find_element(asked, "speaker_row")
         self.assertEqual(row["behaviors"][0]["default_url"], URL)  # The row opens the owner's message.
-        self.assertIn("在处理你 09:10 问的事", text(row))
+        self.assertIn("在办你 09:10 交代的事", text(row))
         self.assertIn("answer_words", ids(asked))  # His words, one line that opens.
 
     def test_a_guards_pause_is_停住了_in_red_with_why_and_the_owners_stop_is_已停止(self):
@@ -118,8 +116,8 @@ class CardTest(UnifiedCase):
                    thread("e5f6a7" + "0" * 10, view.STUCK, label="T505"))
         card = view.project_card(project(members=members))
         # What asks first, a row each as the 看板 draws a topic (T657 B6); the ones done or stopped by the owner one shut fold.
-        self.assertEqual(rows(card), ["pt_d4e5f6000000_w", "pt_b2c3d4000000_s", "pt_e5f6a7000000_k"])
-        stopped = text(find_element(card, "pt_b2c3d4000000_s"))
+        self.assertEqual(rows(card), ["pt_d4e5f6_w", "pt_b2c3d4_s", "pt_e5f6a7_k"])
+        stopped = text(find_element(card, "pt_b2c3d4_s"))
         self.assertIn("<font color='red'>**停住了**</font>", stopped)
         self.assertIn("这一轮没有成功", stopped)
         self.assertIn("<font color='white'>**T502**</font>", stopped)  # Its T number's badge.
@@ -134,9 +132,9 @@ class CardTest(UnifiedCase):
                                          lead_note="先迁小表", triage=("答了 一条",), memory=(("m1", "窗口在周六"),),
                                          library=(("方案.md",),), ask_text="迁库", ask_at="09:10", ask_url=URL))
         found = ids(card["body"]["elements"])
-        self.assertEqual(found, ["speaker_row", "answer_words", "pj_need", "pj_meta", "pj_lead", "pj_btns", "pj_steer",
-                                 "pj_switch", "pj_stop", "pj_btns_more", "pj_down", "pj_hint", "pt_a1b2c3000000_r",
-                                 "pj_triage", "pj_mem", "pj_lib", "pj_io"])
+        self.assertEqual(found, ["speaker_row", "answer_words", "pj_need", "pj_meta", "pj_lead", "pt_a1b2c3_r", "pj_triage",
+                                 "pj_mem", "pj_lib", "pj_io", "pj_btns", "pj_steer", "pj_switch", "pj_stop",
+                                 "pj_btns_more", "pj_down"])
         self.assertEqual(len(found), len(set(found)))
         self.assertTrue(all(ELEMENT_ID.match(name) for name in found), found)
         self.assertNotIn('"tag": "input"', text(card))
@@ -154,20 +152,20 @@ class CardTest(UnifiedCase):
         for name in ("pj_need", "answer_ask", "answer_words", "pj_triage", "pj_mem", "pj_lib", "pj_more", "pj_ended"):
             self.assertNotIn(name, found)
         self.assertEqual(find_element(card, "pj_meta")["content"], "<font color='grey'>话题 0 · 用时 3分00秒</font>")
-        self.assertIn("空闲", find_element(card, "pj_lead")["content"])
+        self.assertIn("待命", find_element(card, "pj_lead")["content"])
 
     def test_threads_at_work_or_waiting_are_rows_those_done_one_shut_fold_and_a_change_of_state_is_a_new_element(self):
         threads = (thread(T1, view.RUNNING), thread(T2, view.DONE, label="T502"), thread(T3, view.WAITING, label="T503"))
         card = view.project_card(project(members=threads))
-        self.assertEqual(rows(card), ["pt_c3d4e5000000_w", "pt_a1b2c3000000_r"])  # Waiting first.
-        row = find_element(card, "pt_a1b2c3000000_r")
+        self.assertEqual(rows(card), ["pt_c3d4e5_w", "pt_a1b2c3_r"])  # Waiting first.
+        row = find_element(card, "pt_a1b2c3_r")
         self.assertEqual(row["behaviors"][0]["default_url"], URL)  # The whole row opens its thread.
         self.assertIn("第 2/5 步", text(row))
         fold = find_element(card, "pj_ended")
         self.assertFalse(fold["expanded"])
         self.assertIn(f"[T502]({URL})", text(fold))  # Done last, its T number a link.
         waiting = view.project_card(project(members=(thread(T1, view.WAITING),)))
-        self.assertEqual(rows(waiting), ["pt_a1b2c3000000_w"])  # The same thread, another state: another id.
+        self.assertEqual(rows(waiting), ["pt_a1b2c3_w"])  # The same thread, another state: another id.
         ended = view.project_card(project(members=(thread(T1, view.DONE),)))
         self.assertEqual(rows(ended), [])
         self.assertIn("pj_ended", ids(ended))
@@ -183,29 +181,19 @@ class CardTest(UnifiedCase):
         self.assertEqual(len(rows(card)), 4)
         self.assertEqual(find_element(card, "pj_ended")["header"]["title"]["content"], "做完 7 个")
 
-    def test_the_library_rows_carry_their_delete_button_the_triage_none_and_the_memory_is_one_line_of_counts(self):
+    def test_memory_and_library_rows_carry_their_delete_button_the_triage_none(self):
         card = view.project_card(project(triage=("答了 一条", "转给你 一条"), memory=(("m1", "窗口在周六"), ("m2", "只读到周日")),
-                                         memory_counts=(3, 4), library=(("方案.md",), ("表清单.csv",))))
-        for name, count in (("pj_triage", 2), ("pj_lib", 2)):
+                                         library=(("方案.md",), ("表清单.csv",))))
+        for name, count in (("pj_triage", 2), ("pj_mem", 2), ("pj_lib", 2)):
             fold = find_element(card, name)
             self.assertFalse(fold["expanded"])
             self.assertIn(f"· {count}", fold["header"]["title"]["content"])
-        line = find_element(card, "pj_mem")  # No fold, no rows, no 删除: the rules, 待审核 when some wait; no 决定, 资料.
-        self.assertEqual(line["content"], "<font color='grey'>记忆 · 规矩 3（待审核 4）</font>")
-        self.assertNotIn("bridge_project_mem_del", text(card))
         dels = [button for button in iter_buttons(card) if button.get("text", {}).get("content") == "删除"]
         values = [button["behaviors"][0]["value"] for button in dels]
-        self.assertEqual([(value["kind"], value.get("name")) for value in values],
-                         [("bridge_project_lib_del", "方案.md"), ("bridge_project_lib_del", "表清单.csv")])
+        self.assertEqual([(value["kind"], value.get("entry") or value.get("name")) for value in values],
+                         [("bridge_project_mem_del", "m1"), ("bridge_project_mem_del", "m2"),
+                          ("bridge_project_lib_del", "方案.md"), ("bridge_project_lib_del", "表清单.csv")])
         self.assertTrue(all(value["project_id"] == PID and value["topic_id"] == LEAD for value in values))
-
-    def test_the_memory_line_links_to_the_memory_center_only_with_the_web_page_and_is_left_out_empty(self):
-        url = f"https://covey.example.test/memory?scope=p%3A{PID}"
-        linked = view.project_card(project(memory_counts=(1, 0), memory_url=url))
-        self.assertEqual(find_element(linked, "pj_mem")["content"], f"[记忆 · 规矩 1 ↗]({url})")  # This project's group.
-        self.assertNotIn("memory?scope", text(view.project_card(project(memory_counts=(1, 0)))))
-        self.assertIsNone(find_element(view.project_card(project(memory_counts=(0, 0))), "pj_mem"))
-        self.assertIsNotNone(find_element(view.project_card(project(memory_counts=(0, 2))), "pj_mem"))  # Only waiting: shown.
 
     def test_buttons_follow_the_state(self):
         def names(status):
@@ -219,20 +207,19 @@ class CardTest(UnifiedCase):
         self.assertEqual(names(view.DONE), [])
         card = view.project_card(project())
         self.assertEqual(find_element(card, "pj_stop")["value"], {"kind": "bridge_project_stop", "project_id": PID, "topic_id": LEAD})
-        # 换配置 is the 换配置 card's own kind (app/launch/harness_switch.py, matched before the card table), the project named.
+        # 换配置 is the 换配置 card's own kind (app/harness_switch.py, matched before the card table), the project named.
         self.assertEqual(find_element(card, "pj_switch")["value"],
                          {"kind": "bridge_switch_open", "topic_id": LEAD, "project_id": PID})
         self.assertEqual(find_element(card, "pj_switch")["text"]["content"], "换配置")
 
     def test_the_lines_a_card_shrinks_to(self):
         done = view.settled_card("迁库", url=URL)
-        self.assertIn("做完 · 结论在下方　›", text(done))
+        self.assertIn("✅ 做完 · 结论在下方　›", text(done))
         self.assertEqual(find_element(done, "pj_line")["behaviors"], [{"type": "open_url", "default_url": URL}])
         self.assertEqual(done["config"]["width_mode"], "compact")
         self.assertNotIn("behaviors", find_element(view.settled_card("迁库"), "pj_line"))
         stopped = view.settled_card("迁库", reason="专项已降为普通话题", url=URL)
-        self.assertIn("专项已降为普通话题", text(stopped))
-        self.assertNotIn("⏹", text(stopped))
+        self.assertIn("⏹ 专项已降为普通话题", text(stopped))
         self.assertNotIn("behaviors", find_element(stopped, "pj_line"))
         moved = view.moved_card("迁库", URL)
         self.assertIn("已移到新卡　›", text(moved))
@@ -314,14 +301,13 @@ class BudgetTest(unittest.TestCase):
         self.assertLessEqual(element_count(built), CARD_NODES)
         self.assertLessEqual(json_size(built), CARD_BYTES)
         self.assertIsNotNone(find_element(built, "pj_more"))  # Topics left out are still said.
-        shown = [find_element(built, name) for name in ("pj_triage", "pj_lib")]
+        shown = [find_element(built, name) for name in ("pj_triage", "pj_mem", "pj_lib")]
         self.assertTrue(all(shown))
-        self.assertIsNotNone(find_element(built, "pj_mem"))
         self.assertTrue(all(any("另有" in json.dumps(each, ensure_ascii=False) for each in fold["elements"]) for fold in shown))
 
     def test_a_card_that_fits_is_drawn_whole_as_before(self):
         built = self.card(3, 3)
-        self.assertEqual(len(find_element(built, "pj_lib")["elements"]), 3)
+        self.assertEqual(len(find_element(built, "pj_mem")["elements"]), 3)
         self.assertIsNone(find_element(built, "pj_more"))
 
     def test_the_longest_list_the_folds_take_still_leaves_every_button_of_the_card(self):
@@ -345,7 +331,7 @@ class HarnessLabelTest(CardCase):
         shown = self.facts()
         self.assertEqual(shown.members[0].harness, "Codex")
         self.assertEqual(shown.inputs[0], "Claude Code")  # The box is the lead's.
-        self.assertIn("Codex", text(find_element(view.project_card(shown), "pt_a1b2c3000000_r")))  # On its row's figures.
+        self.assertIn("Codex", text(find_element(view.project_card(shown), "pt_a1b2c3_r")))  # On its row's figures.
 
     def test_a_thread_with_no_job_yet_is_named_by_its_binding(self):
         self.bind(T1, "codex")
@@ -396,11 +382,11 @@ class RefreshTest(CardCase):
         self.tick(1020.0)
         self.assertEqual([call.kwargs["sequence"] for call in self.put.call_args_list], [41, 42])
         self.assertIn("pj_ended", ids(self.put.call_args.args[2]))  # Done: a line of the shut fold, no row.
-        self.assertNotIn("pt_a1b2c3000000_r", ids(self.put.call_args.args[2]))
+        self.assertNotIn("pt_a1b2c3_r", ids(self.put.call_args.args[2]))
         self.assertEqual(len({call.kwargs["key"] for call in self.put.call_args_list}), 2)
 
     def test_the_lead_s_picture_is_had_once_and_is_on_its_speaker_row(self):
-        """B2 (T657): the lead's picture (app/turns/answer_cards.py avatar: uploaded the first time, then kept) on the card's speaker
+        """B2 (T657): the lead's picture (app/answer_cards.py avatar: uploaded the first time, then kept) on the card's speaker
         row, asked for once a project; one not to be had is asked again LINK_RETRY later, the card going with the name alone."""
         calls = []
 
@@ -429,59 +415,6 @@ class RefreshTest(CardCase):
         self.assertEqual([call.kwargs["sequence"] for call in self.put.call_args_list], [41, 42, 43])
         self.assertEqual(self.record()["card"]["sequence"], 43)
 
-    def looks(self):
-        """The times ``facts`` was asked for the card at, from now on."""
-        seen, real = [], project_cards.facts
-        patch = mock.patch.object(project_cards, "facts", side_effect=lambda *a, **k: seen.append(a[2]) or real(*a, **k))
-        patch.start()
-        self.addCleanup(patch.stop)
-        return seen
-
-    def question(self, topic, token="q1"):
-        write_private_text(self.state / "questions" / f"{token}.json", json.dumps({
-            "token": token, "topic_id": topic, "chat_id": CHAT, "job_id": 1, "status": "pending", "created_at": 1000.0,
-            "questions": [{"id": "q", "header": "分区", "question": "按日期还是按租户分区？"}],
-            "question_message_id": f"om_{token}"}))
-
-    def test_a_card_whose_records_did_not_change_is_not_looked_at_again_until_redraw(self):
-        # Each second every card read its lead's and threads' records and files again: about 0.1 s of the interpreter lock
-        # a project, the whole second's worth with a few of them on a busy machine.
-        self.tick(1010.0)
-        looks = self.looks()
-        for now in (1011.0, 1012.0, 1015.0):
-            self.tick(now)
-        upsert_job_record(self.state, "elsewhere", topic_id=T3, chat_id=CHAT, job_id=7, status="running")  # Not its topic.
-        self.tick(1016.0)
-        self.assertEqual(looks, [])
-        self.tick(1010.0 + project_cards.REDRAW)  # The time it says, and the files it reads, are looked at again by then.
-        self.assertEqual(looks, [1010.0 + project_cards.REDRAW])
-        self.assertEqual(self.put.call_count, 2)  # Its 已运行 went from 10 to 20 seconds, as it would have then.
-
-    def test_a_change_of_a_thread_s_job_its_question_the_lead_s_job_or_the_record_is_drawn_at_the_next_tick(self):
-        self.tick(1010.0)
-        looks = self.looks()
-        self.job(T1, 1, "running")
-        self.tick(1013.0)
-        self.question(T1)
-        self.tick(1016.0)
-        self.job(LEAD, 2, "running")
-        self.tick(1019.0)
-        projects.update(self.state, PID, lambda record: record.update(lead_note={"text": "先迁小表"}))
-        self.tick(1022.0)
-        self.assertEqual(looks, [1013.0, 1016.0, 1019.0, 1022.0])
-        self.assertEqual(self.put.call_count, 5)
-        self.assertIn("先迁小表", find_element(self.put.call_args.args[2], "pj_lead")["content"])
-
-    def test_a_change_drawn_inside_the_gap_is_written_once_it_is_over_with_nothing_else_changed(self):
-        self.tick(1010.0)
-        self.job(T1, 1, "running")
-        self.tick(1011.0)  # Drawn, not written: inside MIN_GAP.
-        self.assertEqual(self.put.call_count, 1)
-        self.tick(1013.0)
-        self.assertEqual(self.put.call_count, 2)
-        self.tick(1014.0)
-        self.assertEqual(self.put.call_count, 2)
-
     def test_the_digest_is_kept_so_a_restart_does_not_write_the_same_card_again(self):
         self.tick(1010.0)
         self.writer = project_cards.ProjectCards(self.app.runtime, self.app.messenger, self.app.voice, {"claude": "Claude Code"})
@@ -499,16 +432,16 @@ class RefreshTest(CardCase):
         self.assertEqual(state_tag(self.put.call_args.args[2])[0], "已停止")
         self.assertIsNone(find_element(self.put.call_args.args[2], "pj_stop"))
         projects.set_state(self.state, PID, projects.ACTIVE)
-        projects.set_state(self.state, PID, projects.PAUSED, "wake_idle")  # A guard's: 停住了 and why, in red.
+        projects.set_state(self.state, PID, projects.PAUSED, "wakes")  # A guard's: 停住了 and why, in red.
         self.tick(1030.0)
-        self.assertEqual(state_tag(self.put.call_args.args[2]), ("停住了 · 负责人连续空转", "red"))
+        self.assertEqual(state_tag(self.put.call_args.args[2]), ("停住了 · 连续唤醒次数到上限", "red"))
 
     def test_a_thread_that_failed_or_was_stopped_by_the_lead_is_停住了_on_the_card(self):
         self.job(T1, 1, "failed", status_message="任务异常（transport_error）")
         self.tick(1010.0)
         card = self.put.call_args.args[2]
-        self.assertIsNotNone(find_element(card, "pt_a1b2c3000000_s"))
-        self.assertIn("<font color='red'>**停住了**</font>", text(find_element(card, "pt_a1b2c3000000_s")))
+        self.assertIsNotNone(find_element(card, "pt_a1b2c3_s"))
+        self.assertIn("<font color='red'>**停住了**</font>", text(find_element(card, "pt_a1b2c3_s")))
         self.assertIn("停住了 1", find_element(card, "pj_meta")["content"])
         self.job(T1, 2, "cancelled", cancel_requested_by="card")  # The owner's own stop.
         self.tick(1020.0)
@@ -521,8 +454,7 @@ class RefreshTest(CardCase):
         folder = projects.folder(self.state) / PID
         (folder / "library").mkdir(parents=True)
         (folder / "library" / "方案.md").write_text("x")
-        (folder / "memory.json").write_text(json.dumps({"entries": [{"id": "m1", "text": "窗口在周六", "kind": "constraint",
-                                                                   "source": "owner"}]}))  # A rule: the card's 记忆 line counts rules.
+        (folder / "memory.json").write_text(json.dumps({"entries": [{"id": "m1", "text": "窗口在周六"}]}))
         self.tick(1010.0)
         card = self.put.call_args.args[2]
         self.assertEqual(state_tag(card), ("在做", "blue"))
@@ -532,7 +464,7 @@ class RefreshTest(CardCase):
 
     def test_no_thread_without_the_switch_and_no_write(self):
         self.assertEqual([name for name, _ in self.writer.threads()], ["project_cards"])
-        with mock.patch.dict(os.environ, {projects.ENV: "0"}):
+        with mock.patch.dict(os.environ, {projects.ENV: ""}):
             self.assertEqual(self.writer.threads(), ())
             self.tick(1010.0)
         self.assertFalse(self.put.called)
@@ -540,7 +472,7 @@ class RefreshTest(CardCase):
 
 class SendTest(CardCase):
     def env(self):
-        from covey.app.butler.butler_env import ButlerEnv
+        from covey.app.butler_env import ButlerEnv
         return ButlerEnv(runtime=self.app.runtime, topics=self.app.topics, messenger=self.app.messenger, voice=self.app.voice,
                        state_dir=self.state, profile="test-bot")
 
@@ -559,7 +491,7 @@ class SendTest(CardCase):
         self.assertEqual(self.sent.call_count, 1)
 
     def test_nothing_is_sent_without_the_switch(self):
-        with mock.patch.dict(os.environ, {projects.ENV: "0"}):
+        with mock.patch.dict(os.environ, {projects.ENV: ""}):
             self.assertEqual(project_cards.created(self.env(), self.record()), "")
         self.assertFalse(self.sent.called)
 
@@ -589,7 +521,7 @@ class FlipTest(CardCase):
         record = self.record()
         self.assertEqual((record["card"]["card_id"], record["card"]["message_id"], record["card"]["generation"]),
                          ("card-1", "om_card1", 1))
-        self.assertEqual(projects.card_message(record), "om_card1")  # The board's pin follows it (app/panels/pins.py aimed).
+        self.assertEqual(projects.card_message(record), "om_card1")  # The board's pin follows it (app/pins.py aimed).
         self.assertEqual(routed_topic(self.state, CHAT, "om_card1"), LEAD)  # A click and a quote go to the lead.
         self.assertEqual(record["card"]["old"]["card_id"], "card-0")
         self.tick(self.age(12) + 2)  # The next look shrinks the old one, on its own sequence.
@@ -644,7 +576,7 @@ class SettleTest(CardCase):
         self.assertEqual(self.put.call_count, 1)  # Never refreshed again.
 
     def test_a_finished_project_the_owner_speaks_in_again_gets_its_whole_card_back_in_place(self):
-        from covey.app.project import project_loop
+        from covey.app import project_loop
         projects.update(self.state, PID, lambda record: record.update(conclusion_message_id="om_conclusion"))
         projects.set_state(self.state, PID, projects.DONE)
         self.tick(1010.0)
@@ -669,7 +601,7 @@ class SettleTest(CardCase):
         self.assertNotIn("default_url", text(self.put.call_args.args[2]))
 
     def finished_by(self, status, **answer):
-        # The lead's turn that called project_finish (app/project/project_tools.py writes state_job with the state).
+        # The lead's turn that called project_finish (app/project_tools.py writes state_job with the state).
         upsert_job_record(self.state, "k-fin", topic_id=LEAD, chat_id=CHAT, job_id=9, status=status,
                           message_id=f"lead-{PID}-2", **answer)
         projects.update(self.state, PID, lambda record: record.update(state_job="k-fin"))
@@ -709,8 +641,7 @@ class SettleTest(CardCase):
     def test_a_project_that_was_cancelled_says_so(self):
         projects.set_state(self.state, PID, projects.CANCELLED, "降级")
         self.tick(1010.0)
-        self.assertIn("专项已降为普通话题", text(self.put.call_args.args[2]))
-        self.assertNotIn("⏹", text(self.put.call_args.args[2]))
+        self.assertIn("⏹ 专项已降为普通话题", text(self.put.call_args.args[2]))
         self.assertTrue(self.record()["card"]["closed"])
 
 
@@ -731,20 +662,18 @@ class ButtonTest(CardCase):
     def test_the_kinds_are_in_the_table_with_a_handler_and_start_no_task(self):
         for kind, handler in (("bridge_project_steer", "steering.project_steer"), ("bridge_project_stop", "controls.project_stop"),
                               ("bridge_project_downgrade", "controls.project_downgrade"),
-                              ("bridge_project_lib_del", "controls.project_lib_del")):
+                              ("bridge_project_mem_del", "controls.project_mem_del"),
+                              ("bridge_project_lib_del", "controls.project_lib_del"),
+                              ("bridge_project_triage_wrong", "controls.project_triage_wrong")):
             self.assertEqual((ACTIONS[kind].handler, ACTIONS[kind].bot_only), (handler, False), kind)
-        # The 分流记录's 不对 and its form's submit were taken off the cards (T898): kept in the table, answered in words.
-        retired = ("bridge_project_triage_wrong", "bridge_project_triage_fix")
-        for kind in retired:
-            self.assertEqual((ACTIONS[kind].handler, ACTIONS[kind].bot_only), ("controls.retired_action", True), kind)
-            self.assertIn(kind, RETIRED_TEXT)
-        from covey.cards import project_slash as slash_view
-        self.assertEqual(view.KINDS | slash_view.KINDS | set(retired),
-                         {kind for kind in ACTIONS if kind.startswith("bridge_project_")})
+        # The correction's submit queues a message in a member topic: bot_only, as a button that starts a task is.
+        self.assertEqual((ACTIONS["bridge_project_triage_fix"].handler, ACTIONS["bridge_project_triage_fix"].bot_only),
+                         ("controls.project_triage_fix", True))
+        self.assertEqual(view.KINDS, {kind for kind in ACTIONS if kind.startswith("bridge_project_")})
 
     def test_a_click_for_another_topic_or_a_project_not_there_is_refused(self):
         handlers = (self.claude.controls.project_stop, self.claude.controls.project_downgrade, self.claude.steering.project_steer,
-                    self.claude.controls.project_lib_del)
+                    self.claude.controls.project_mem_del, self.claude.controls.project_lib_del)
         for handler in handlers:
             with self.assertRaises(ValueError):
                 handler(self.lead_ctx, self.event("x", topic_id="other"))
@@ -765,103 +694,13 @@ class ButtonTest(CardCase):
             jobs.append(job)
         with mock.patch.object(self.claude.controls, "cancel_reply_job_from_card", return_value=True) as cancel:
             self.assertTrue(self.claude.controls.project_stop(self.lead_ctx, self.event("bridge_project_stop")))
-        # The owner's own stop, by the one word the resume, the 看板 and the web page's projectData.ts OWNER_STOP know it by.
-        self.assertEqual((self.record()["state"], self.record()["state_reason"]), ("paused", projects.OWNER_STOP))
-        self.assertEqual(projects.pause_tone(self.record()), "cancelled")
+        self.assertEqual(self.record()["state"], "paused")
         self.assertEqual(sorted((call.args[0].topic_id, call.args[1]["job_id"]) for call in cancel.call_args_list),
                          [(LEAD, "5"), (T1, "6")])
-        self.assertIn("2 个任务正在停", self.said())
+        self.assertIn("已请 2 个任务停下", self.said())
         self.assertTrue(self.claude.controls.project_stop(self.lead_ctx, self.event("bridge_project_stop")))
         self.assertIn("已经是停住的", self.said())  # A second click changes nothing.
         self.assertEqual(cancel.call_count, 2)
-
-    def test_stop_this_turn_stops_only_the_leads_running_turn(self):
-        """停这一轮 (F-B6): the lead's turn that runs stops as the owner's stop; a queued one, the threads and the project go on."""
-        from covey.core.jobs import BridgeReplyJob
-
-        for number, topic, started in ((5, LEAD, True), (7, LEAD, False), (6, T1, True)):
-            job = BridgeReplyJob(job_id=number, user_text="x", chat_id=CHAT, message_id=f"om_job{number}", timeout=0, topic_id=topic)
-            job.execution_started = started
-            self.app.runtime.jobs.register(job)
-        with mock.patch.object(self.claude.controls, "cancel_reply_job_from_card", return_value=True) as cancel:
-            self.assertTrue(self.claude.controls.project_stop_turn(self.lead_ctx, self.event("bridge_project_stop_turn")))
-        self.assertEqual([(call.args[0].topic_id, call.args[1]["job_id"], call.args[1]["by"]) for call in cancel.call_args_list],
-                         [(LEAD, "5", "project")])
-        self.assertEqual(self.record()["state"], projects.ACTIVE)
-        self.assertIn("已请负责人这一轮停下", self.said())
-
-    def test_stop_this_turn_cancels_queued_lead_and_avoids_duplicate_receipts_or_internal_prefix(self):
-        """When only a queued lead turn exists, lead_running is True and 停这一轮 cancels it; when a quiet wake-up
-        turn is running (no task card), 停这一轮 sends exactly one clean receipt with no [Bridge 唤醒] leak."""
-        import time
-        from support.records import write_job
-        from covey.app.butler.quiet_delivery import SAID_STOPS
-        from covey.app.project import project_facts
-        from covey.core.jobs import BridgeReplyJob
-
-        # Case 1: queued lead turn only -> lead_running is True and click cancels it cleanly.
-        write_job(self.state, "lead-q1", topic_id=LEAD, chat_id=CHAT, job_id=11, message_id="lead-p1-q1",
-                  status="queued", user_text="[Bridge 唤醒] 专项有新回执")
-        self.assertTrue(project_facts.lead_running(self.state, self.record(), time.time()))
-        queued = BridgeReplyJob(job_id=11, user_text="[Bridge 唤醒] 专项有新回执", chat_id=CHAT,
-                                message_id="lead-p1-q1", timeout=0, topic_id=LEAD)
-        queued.execution_started = False
-        self.app.runtime.jobs.register(queued)
-        before = len(self.claude.messenger.reply.call_args_list)
-        self.assertTrue(self.claude.controls.project_stop_turn(self.lead_ctx, self.event("bridge_project_stop_turn")))
-        self.assertTrue(queued.cancel_event.is_set())
-        sent_queued = [call.args[2] for call in self.claude.messenger.reply.call_args_list[before:]]
-        self.assertEqual(len(sent_queued), 1)
-        self.assertIn("已取消负责人排队中的这一轮", sent_queued[0])
-        self.assertNotIn("[Bridge 唤醒]", sent_queued[0])
-
-        # Case 2: running quiet wake-up lead turn (no card) -> single receipt, no [Bridge 唤醒] leak, quiet fallback silent.
-        running = BridgeReplyJob(job_id=12, user_text="[Bridge 唤醒] 专项有新回执，请处理", chat_id=CHAT,
-                                 message_id="lead-p1-r1", timeout=0, topic_id=LEAD)
-        running.execution_started = True
-        self.app.runtime.jobs.register(running)
-        before = len(self.claude.messenger.reply.call_args_list)
-        self.assertTrue(self.claude.controls.project_stop_turn(self.lead_ctx, self.event("bridge_project_stop_turn")))
-        self.assertTrue(running.cancel_event.is_set())
-        self.assertEqual(running.cancel_requested_by, "project")
-        self.assertIn("project", SAID_STOPS)
-        sent_running = [call.args[2] for call in self.claude.messenger.reply.call_args_list[before:]]
-        self.assertEqual(len(sent_running), 1)
-        self.assertIn("已请负责人这一轮停下", sent_running[0])
-        self.assertNotIn("[Bridge 唤醒]", sent_running[0])
-
-    def test_stop_this_turn_is_on_the_card_only_while_the_lead_runs_a_turn(self):
-        card = view.Project(project_id="p1", lead_topic=LEAD, name="迁移", status="running", lead_running=True)
-        labels = re.findall(r"'content': '([^']+)'", str(view.buttons(card)))
-        # Three bordered buttons at most: 换配置 goes down with 不要专项 (cards/project_card.py MAIN_BUTTONS).
-        self.assertEqual(labels, ["发消息", "停这一轮", "停止专项", "换配置", "不要专项"])
-        self.assertIn("bridge_project_stop_turn", str(view.buttons(card)))
-        idle = view.Project(project_id="p1", lead_topic=LEAD, name="迁移", status="running")
-        self.assertNotIn("停这一轮", str(view.buttons(idle)))
-
-    def test_stop_is_acknowledged_once_the_project_is_paused_and_stops_its_tasks_after(self):
-        """Feishu wants a click answered within 3 s: 停止专项 decides under the record's lock, then the stops (one a task, each a
-        forward or a card write) and the reply run as the click's follow-ups (app/card_lanes.py after_ack)."""
-        from covey.app.card_lanes import collecting
-        from covey.core.jobs import BridgeReplyJob
-
-        for number, topic in ((5, LEAD), (6, T1)):
-            job = BridgeReplyJob(job_id=number, user_text="x", chat_id=CHAT, message_id=f"om_job{number}", timeout=0, topic_id=topic)
-            job.execution_started = True
-            self.app.runtime.jobs.register(job)
-        with mock.patch.object(self.claude.controls, "cancel_reply_job_from_card", return_value=True) as cancel:
-            with collecting() as follow_ups:
-                self.assertTrue(self.claude.controls.project_stop(self.lead_ctx, self.event("bridge_project_stop")))
-                self.assertTrue(self.claude.controls.project_stop(self.lead_ctx, self.event("bridge_project_stop")))
-            self.assertEqual((self.record()["state"], self.record()["state_reason"]), ("paused", projects.OWNER_STOP))
-            self.assertEqual((cancel.call_count, self.claude.messenger.reply.call_count), (0, 0))  # Nothing before the ack.
-            for work, _, _ in follow_ups:
-                work()
-        self.assertEqual(cancel.call_count, 2)
-        said = [call.args[2] for call in self.claude.messenger.reply.call_args_list]
-        self.assertEqual(len(said), 2)
-        self.assertIn("2 个任务正在停", said[0])  # In the order of the clicks.
-        self.assertIn("已经是停住的", said[1])
 
     def test_stop_reaches_a_task_in_its_task_runner_as_a_click_on_its_card(self):
         # accept8 (2026-11-16): the stop was set only in the Bridge's copy of the runners' jobs, and their commands ran on.
@@ -883,24 +722,20 @@ class ButtonTest(CardCase):
         # The runner routes the click by its message: an alias of T1's own, whatever card the job has.
         self.assertEqual(message_topic(self.state, CHAT, click["message_id"]), T1)
         self.assertEqual([call.args[1]["job_id"] for call in cancel.call_args_list], ["5"])  # The lead's, in this Bridge.
-        self.assertIn("2 个任务正在停", self.said())
+        self.assertIn("已请 2 个任务停下", self.said())
 
     def test_supplement_opens_the_leads_running_turns_form_and_says_so_when_it_has_none(self):
-        sent = []
-        self.app.messenger.create_and_send_card = mock.Mock(
-            side_effect=lambda profile, chat, card, key, **kw: (sent.append(card), ("cid", f"om_talk{len(sent)}"))[1])
         self.assertTrue(self.claude.steering.project_steer(self.lead_ctx, self.event("bridge_project_steer")))
-        self.assertEqual(len(sent), 1)
-        self.assertIn("发给负责人", json.dumps(sent[-1], ensure_ascii=False))
-        self.assertIn("发出会直接交给负责人", json.dumps(sent[-1], ensure_ascii=False))
+        self.assertEqual(self.said(), project_clicks.NO_LEAD_JOB)
         from covey.core.jobs import BridgeReplyJob
 
         job = BridgeReplyJob(job_id=8, user_text="x", chat_id=CHAT, message_id="om_job8", timeout=0, topic_id=LEAD)
         job.execution_started, job.backend_control = True, SimpleNamespace(remote=False, supports_steer=True)
         self.app.runtime.jobs.register(job)
-        self.assertTrue(self.claude.steering.project_steer(self.lead_ctx, self.event("bridge_project_steer")))
-        self.assertEqual(len(sent), 2)
-        self.assertIn("正在做这一轮，发出会直接补充进去", json.dumps(sent[-1], ensure_ascii=False))
+        with mock.patch.object(self.claude.steering, "steer_action") as steer:
+            self.assertTrue(self.claude.steering.project_steer(self.lead_ctx, self.event("bridge_project_steer")))
+        args = steer.call_args.args
+        self.assertEqual((args[1], args[3], args[5]), (CHAT, {"kind": "bridge_steer", "topic_id": LEAD, "job_id": 8}, "ev1"))
 
     def test_downgrade_cancels_the_project_and_says_so(self):
         # The whole of it (threads, aliases, the lead's tasks) is tests/test_project_upgrade.py's.
@@ -908,90 +743,26 @@ class ButtonTest(CardCase):
         self.assertIn("降回普通话题", self.said())
         self.assertEqual((self.record()["state"], self.record()["state_reason"]), ("cancelled", "downgraded"))
 
-    def test_a_library_file_is_deleted_by_its_own_row_alone(self):
+    def test_a_memory_entry_and_a_library_file_are_deleted_by_their_own_row_alone(self):
         folder = projects.folder(self.state) / PID
         (folder / "library").mkdir(parents=True)
         for name in ("方案.md", "表清单.csv"):
             (folder / "library" / name).write_text("x")
         (folder / "outside.txt").write_text("keep")
+        (folder / "memory.json").write_text(json.dumps({"entries": [{"id": "m1", "text": "窗口在周六"}, {"id": "m2", "text": "只读到周日"}]}))
+        self.assertTrue(self.claude.controls.project_mem_del(self.lead_ctx, self.event("bridge_project_mem_del", entry="m1")))
+        rows = json.loads((folder / "memory.json").read_text())["entries"]  # Struck out, not removed: a tombstone.
+        self.assertEqual([(row["id"], bool(row["deleted"])) for row in rows], [("m1", True), ("m2", False)])
+        self.assertTrue(self.claude.controls.project_mem_del(self.lead_ctx, self.event("bridge_project_mem_del", entry="m1")))
+        self.assertIn("已经不在了", self.said())
+        self.assertTrue(self.claude.controls.project_mem_del(self.lead_ctx, self.event("bridge_project_mem_del", entry="9")))
+        self.assertIn("已经不在了", self.said())
         self.assertTrue(self.claude.controls.project_lib_del(self.lead_ctx, self.event("bridge_project_lib_del", name="方案.md")))
-        self.assertEqual(len(list((folder / "library").iterdir())), 2)  # 删除 asks first (LibraryConfirmTest).
-        self.assertTrue(self.claude.controls.project_lib_del(self.lead_ctx, self.event("bridge_project_lib_del", name="方案.md", step="yes")))
         self.assertEqual(sorted(path.name for path in (folder / "library").iterdir()), ["表清单.csv"])
         for name in ("../outside.txt", "/etc/passwd", ".hidden", "不在.md"):
             self.assertTrue(self.claude.controls.project_lib_del(self.lead_ctx, self.event("bridge_project_lib_del", name=name)))
             self.assertIn("已经不在了", self.said())
         self.assertTrue((folder / "outside.txt").exists())
-
-
-class LibraryConfirmTest(CardCase):
-    """删除 on a 资料库 row asks first (docs/ui.md 6): the row turns into a question with 确认删除 (red border) and 取消; only 确认删除 deletes."""
-
-    def setUp(self):
-        super().setUp()
-        self.claude = self.app.apps["claude"]
-        self.lead_ctx = dataclasses.replace(self.ctx, topic_id=LEAD)
-        self.claude.messenger.reply = mock.Mock(return_value=True)
-        self.folder = projects.folder(self.state) / PID
-        (self.folder / "library").mkdir(parents=True)
-        for name in ("方案.md", "表清单.csv"):
-            (self.folder / "library" / name).write_text("x")
-
-    def event(self, kind, **value):
-        return {"operator_id": "ou_owner", "chat_id": CHAT, "message_id": "om_card0", "event_id": "ev1",
-                "action_value": {"kind": kind, "project_id": PID, "topic_id": LEAD, **value}}
-
-    def said(self):
-        return self.claude.messenger.reply.call_args.args[2]
-
-    def files(self):
-        return sorted(path.name for path in (self.folder / "library").iterdir())
-
-    def click(self, name="方案.md", **value):
-        return self.claude.controls.project_lib_del(self.lead_ctx, self.event("bridge_project_lib_del", name=name, **value))
-
-    def library_card(self):
-        view_ = project_facts.facts(self.state, self.record(), 2000.0, {})
-        return view.project_card(view_)
-
-    def test_the_first_click_only_asks_and_the_card_draws_the_question_in_the_rows_place(self):
-        self.assertTrue(self.click())  # Also what a button of a card sent before sends: no ``step``.
-        self.assertEqual(self.files(), ["方案.md", "表清单.csv"])
-        self.assertEqual(self.record()["lib_confirm"]["name"], "方案.md")
-        self.claude.messenger.reply.assert_not_called()
-        card = self.library_card()
-        shown = html.unescape(text(find_element(card, "pj_lib")))
-        self.assertIn("删除「方案.md」？", shown)
-        buttons = {button["text"]["content"]: button for button in iter_buttons(find_element(card, "pj_lib"))}
-        self.assertEqual(sorted(buttons), ["删除", "取消", "确认删除"])  # The other row keeps its 删除.
-        self.assertEqual(buttons["确认删除"]["type"], "danger")
-        self.assertEqual(buttons["确认删除"]["value"]["step"], "yes")
-        self.assertEqual(buttons["取消"]["value"]["step"], "no")
-        self.assertEqual(buttons["删除"]["behaviors"][0]["value"]["step"], "ask")
-        self.assertNotIn("confirm", shown)  # No Feishu pop-up.
-
-    def test_cancel_puts_the_row_back_and_nothing_is_deleted(self):
-        self.click()
-        self.assertTrue(self.click(step="no"))
-        self.assertNotIn("lib_confirm", self.record())
-        self.assertEqual(self.files(), ["方案.md", "表清单.csv"])
-        self.assertNotIn("确认删除", text(self.library_card()))
-
-    def test_only_the_confirm_deletes_and_it_deletes_the_row_asked_about(self):
-        self.click()
-        self.click(name="表清单.csv", step="yes")  # Not the row asked about: it asks about that one instead.
-        self.assertEqual(self.files(), ["方案.md", "表清单.csv"])
-        self.assertEqual(self.record()["lib_confirm"]["name"], "表清单.csv")
-        self.assertTrue(self.click(name="表清单.csv", step="yes"))
-        self.assertEqual(self.files(), ["方案.md"])
-        self.assertNotIn("lib_confirm", self.record())
-        self.assertIn("已删掉资料", self.said())
-
-    def test_a_confirm_without_a_question_asks_and_a_row_that_is_gone_says_so(self):
-        self.click(step="yes")
-        self.assertEqual(self.files(), ["方案.md", "表清单.csv"])
-        self.click(name="不在.md")
-        self.assertIn("已经不在了", self.said())
 
 
 class AskCardTest(CardCase):
@@ -1077,8 +848,7 @@ class AskCardTest(CardCase):
     def test_the_tokens_card_says_what_became_of_the_topics_and_the_wakes_card_that_they_go_on(self):
         self.assertEqual(project_cards.ask_note({"reason": "tokens", "halted": 2}), "在做的 2 个话题已请它们停下。")
         self.assertEqual(project_cards.ask_note({"reason": "tokens", "halted": 0}), "")
-        for reason in projects.WAKE_REASONS:
-            self.assertIn("还在继续做", project_cards.ask_note({"reason": reason}))
+        self.assertIn("还在继续做", project_cards.ask_note({"reason": "wakes"}))
         self.assertEqual(project_cards.ask_note({"reason": "stalled"}), "")
 
     def test_after_the_choice_the_card_is_written_as_one_line_saying_what_was_chosen_and_once(self):
@@ -1136,26 +906,7 @@ class AskCardTest(CardCase):
         self.assertEqual(sorted((call.args[0].topic_id, call.args[1]["job_id"]) for call in cancel.call_args_list),
                          [(LEAD, "5"), (T1, "6")])
         self.assertEqual((self.record()["state"], self.record()["state_reason"]), ("paused", projects.OWNER_STOP))
-        self.assertIn("2 个任务正在停", self.said())
-
-    def test_stop_on_the_pause_card_stops_the_tasks_after_the_acknowledgement(self):
-        from covey.app.card_lanes import collecting
-        from covey.core.jobs import BridgeReplyJob
-
-        self.pause("wakes")
-        self.tick(1010.0)
-        job = BridgeReplyJob(job_id=5, user_text="x", chat_id=CHAT, message_id="om_job5", timeout=0, topic_id=LEAD)
-        job.execution_started = True
-        self.app.runtime.jobs.register(job)
-        with mock.patch.object(self.claude.controls, "cancel_reply_job_from_card", return_value=True) as cancel:
-            with collecting() as follow_ups:
-                self.assertTrue(self.claude.controls.project_ask(self.lead_ctx, self.event("stop")))
-            self.assertEqual(self.record()["state_reason"], projects.OWNER_STOP)  # Decided in the click.
-            self.assertEqual((cancel.call_count, self.claude.messenger.reply.call_count), (0, 0))
-            for work, _, _ in follow_ups:
-                work()
-        self.assertEqual(cancel.call_count, 1)
-        self.assertIn("1 个任务正在停", self.said())
+        self.assertIn("已请 2 个任务停下", self.said())
 
     def test_a_second_click_and_a_click_on_a_card_of_an_earlier_pause_change_nothing_and_say_so(self):
         self.pause()
@@ -1165,7 +916,7 @@ class AskCardTest(CardCase):
         self.assertEqual(self.record()["state"], "paused")
         self.assertTrue(self.claude.controls.project_ask(self.lead_ctx, self.event("continue")))
         self.assertTrue(self.claude.controls.project_ask(self.lead_ctx, self.event("stop")))
-        self.assertIn("已处理", self.said())
+        self.assertIn("已经做过了", self.said())
         self.assertEqual(self.record()["state"], "active")
 
     def test_a_click_for_another_topic_or_a_project_not_there_is_refused(self):
@@ -1182,7 +933,7 @@ class AskCardTest(CardCase):
 
 
 class PinTest(ProjectsCase):
-    """A project is one cell of the board (core/board_read.py groups) and its pin follows the state (app/panels/pins.py aimed)."""
+    """A project is one cell of the board (core/board_read.py groups) and its pin follows the state (app/pins.py aimed)."""
 
     def setUp(self):
         super().setUp()
@@ -1218,7 +969,7 @@ class PinTest(ProjectsCase):
     def test_the_cell_is_named_by_the_project_and_with_the_switch_off_by_nothing_new(self):
         self.assertEqual(label_title(self.state, self.lead_id, "（话题未知）"), ("专项", "迁库"))
         self.assertEqual(board_read.topic_label(self.state, self.lead_id), ("专项", "迁库"))
-        with mock.patch.dict(os.environ, {projects.ENV: "0"}):
+        with mock.patch.dict(os.environ, {projects.ENV: ""}):
             self.assertEqual(label_title(self.state, self.lead_id, "（话题未知）"), ("", "（话题未知）"))
             row = self.row("running")
             self.assertEqual(pins.aimed(self.state, "oc_dm", row), row)
@@ -1265,251 +1016,6 @@ class FoldedCardTest(CardCase):
 
     def test_an_old_record_without_the_days_uses_the_setting(self):
         projects.update(self.state, PID, lambda record: record.update(state="paused", state_reason="idle"))
-        with mock.patch.object(projects, "idle_days", return_value=3):
+        with mock.patch.dict(os.environ, {projects.IDLE_ENV: "3"}):
             self.tick(1010.0)
         self.assertIn("收起 · 3 天没有新的事", text(self.put.call_args.args[2]))
-
-
-class IndexReadTest(CardCase):
-    """The cards ask each second for the lead's and the members' newest job and whether the lead runs a turn: picked and
-    counted in the job store's index, read readonly without copying records."""
-
-    def spy(self):
-        from covey.core.store import JsonDirectoryStore
-
-        real, seen = JsonDirectoryStore.query, []
-
-        def query(store, *args, readonly=False, **filters):
-            rows = real(store, *args, readonly=readonly, **filters)
-            if store.directory.name == "jobs":
-                seen.append((filters, len(rows), readonly))
-            return rows
-        return mock.patch.object(JsonDirectoryStore, "query", query), seen
-
-    def test_newest_job_reads_only_the_one_with_the_largest_number_readonly(self):
-        for number in (3, 12, 7):
-            self.job(LEAD, number, "done")
-        patch, seen = self.spy()
-        with patch:
-            found = project_facts.newest_job(self.state, LEAD)
-        self.assertEqual(found["job_id"], 12)
-        self.assertEqual(seen, [({"topic_id": LEAD, "job_id": 12}, 1, True)])
-
-    def test_newest_job_reads_them_all_without_a_whole_number(self):
-        for key in ("draft-b", "draft-a"):
-            upsert_job_record(self.state, key, topic_id=LEAD, chat_id=CHAT, job_id=key, status="done")
-        patch, seen = self.spy()
-        with patch:
-            found = project_facts.newest_job(self.state, LEAD)
-        self.assertEqual(found["job_id"], "draft-a")  # As before: none has a number, the first by file name.
-        self.assertEqual(seen, [({"topic_id": LEAD}, 2, True)])
-        self.assertIsNone(project_facts.newest_job(self.state, T2))
-
-    def test_pending_question_reads_readonly_without_copying(self):
-        import copy
-        from covey.core.store import JsonDirectoryStore
-
-        write_json(self.state / "questions" / "q1.json", {
-            "token": "q1", "topic_id": LEAD, "chat_id": CHAT, "status": "pending", "created_at": 1000.0,
-            "question_message_id": "om_q1", "questions": [{"header": "确认", "question": "继续吗？"}],
-        })
-        copied = []
-        real_deepcopy = copy.deepcopy
-        fake_copy = SimpleNamespace(deepcopy=lambda value: copied.append(value) or real_deepcopy(value))
-        seen = []
-        real_query = JsonDirectoryStore.query
-
-        def spy_query(store, *args, readonly=False, **filters):
-            if store.directory.name == "questions":
-                seen.append(readonly)
-            return real_query(store, *args, readonly=readonly, **filters)
-
-        with mock.patch.object(JsonDirectoryStore, "query", spy_query), \
-                mock.patch("covey.core.store.copy", fake_copy):
-            got = project_facts.pending_question(self.state, [LEAD])
-        self.assertEqual(got, (LEAD, "om_q1"))
-        self.assertEqual(seen, [True])
-        self.assertEqual(copied, [])
-
-    def test_newest_job_reads_them_all_when_the_picked_one_went_in_between(self):
-        for number in (3, 5):
-            self.job(LEAD, number, "done")
-        from covey.core.store import JsonDirectoryStore
-
-        with mock.patch.object(JsonDirectoryStore, "field_values", return_value={99}):
-            self.assertEqual(project_facts.newest_job(self.state, LEAD)["job_id"], 5)
-
-    def test_lead_running_counts_in_the_index(self):
-        self.job(LEAD, 1, "done")
-        patch, seen = self.spy()
-        with patch:
-            self.assertFalse(project_facts.lead_running(self.state, self.record(), 1100.0))
-            self.job(LEAD, 2, "queued")
-            self.assertTrue(project_facts.lead_running(self.state, self.record(), 1100.0))
-        self.assertEqual(seen, [])  # Counted, nothing copied.
-
-    def test_one_facts_reads_the_leads_newest_job_once(self):
-        self.job(LEAD, 4, "running")
-        self.job(T1, 5, "done")
-        with mock.patch.object(project_facts, "newest_job", wraps=project_facts.newest_job) as newest:
-            shown = project_facts.facts(self.state, self.record(), 1100.0, {})
-        self.assertEqual([call.args[1] for call in newest.call_args_list].count(LEAD), 1)
-        self.assertTrue(shown.lead_running)
-
-
-class MemberKeptTest(CardCase):
-    """A member whose newest task has ended is drawn once and kept while its job and question records and its topic.json stay
-    (project_facts.member_view): a card with a hundred members was drawn whole every second while one of them ran. A member that
-    runs is drawn every time; a change of one member draws that one alone; MEMBER_SECONDS after, all are drawn again."""
-
-    def setUp(self):
-        super().setUp()  # Its state directory is its own: nothing another test kept is drawn from it.
-        for topic in (T2, T3):
-            projects.add_member(self.state, PID, topic)
-        self.job(T1, 1, "done", status_message="改完了")
-        self.job(T2, 2, "failed", status_message="跑挂了")
-        self.job(T3, 3, "running")
-
-    def drawn(self, now):
-        with mock.patch.object(project_facts, "newest_job", wraps=project_facts.newest_job) as newest:
-            shown = project_facts.facts(self.state, self.record(), now, {})
-        return shown, sorted(call.args[1] for call in newest.call_args_list if call.args[1] != LEAD)
-
-    def test_only_a_member_that_runs_or_changed_is_drawn_again(self):
-        first, read = self.drawn(1100.0)
-        self.assertEqual(read, sorted([T1, T2, T3]))
-        again, read = self.drawn(1101.0)
-        self.assertEqual(read, [T3])  # The one that runs: its 用时 moves on its own.
-        self.assertEqual([(m.topic_id, m.status, m.body) for m in again.members], [(m.topic_id, m.status, m.body) for m in first.members])
-        self.job(T2, 4, "done", status_message="重跑好了")
-        changed, read = self.drawn(1102.0)
-        self.assertEqual(read, sorted([T2, T3]))
-        self.assertEqual(next(m.body for m in changed.members if m.topic_id == T2), "重跑好了")
-        topic_file(self.state, T1).parent.mkdir(parents=True, exist_ok=True)
-        write_json(topic_file(self.state, T1), {"topic_id": T1, "chat_id": CHAT, "custom_title": "新名字"})
-        renamed, read = self.drawn(1103.0)
-        self.assertEqual(read, sorted([T1, T3]))
-        self.assertEqual(next(m.title for m in renamed.members if m.topic_id == T1), "新名字")
-        _, read = self.drawn(1103.0 + project_facts.MEMBER_SECONDS)
-        self.assertEqual(read, sorted([T1, T2, T3]))  # Drawn again all the same once that long has passed.
-
-    def test_a_question_of_a_member_draws_it_again(self):
-        self.drawn(1100.0)
-        upsert_job_record(self.state, "q-job", topic_id=T1, chat_id=CHAT, job_id=5, status="waiting_user")
-        shown, read = self.drawn(1101.0)
-        self.assertIn(T1, read)
-        self.assertEqual(next(m.status for m in shown.members if m.topic_id == T1), project_facts.WAITING)
-
-
-class FactsCacheTest(CardCase):
-    """Repeated project-card reads of memory_url, memory_listing, library_rows, lead topic.json and avatar reuse
-    file-stamped caches while files stay unchanged, and refresh immediately once a file changes."""
-
-    def test_memory_url_caches_web_config_until_ttl_expires(self):
-        from covey.core import web_sync
-
-        cfg = self.state / "web-config.json"
-        write_json(cfg, {"base_url": "http://127.0.0.1:8080", "page_url": "https://covey.example.com"})
-        if hasattr(project_facts, "_memory_urls"):
-            project_facts._memory_urls.clear()
-        with mock.patch.dict(os.environ, {web_sync.CONFIG_ENV: str(cfg)}):
-            first = project_facts.memory_url(PID)
-            self.assertEqual(first, f"https://covey.example.com/projects/{PID}/memory")
-            with mock.patch.object(web_sync, "page_url", side_effect=AssertionError("re-read web config")):
-                self.assertEqual(project_facts.memory_url(PID), first)
-            write_json(cfg, {"base_url": "http://127.0.0.1:8080", "page_url": "https://new.example.com"})
-            with mock.patch.object(project_facts, "MEMORY_URL_SECONDS", 0.0):
-                self.assertEqual(project_facts.memory_url(PID), f"https://new.example.com/projects/{PID}/memory")
-        with mock.patch.dict(os.environ, {web_sync.CONFIG_ENV: ""}):
-            self.assertEqual(project_facts.memory_url(PID), "")
-
-    def test_memory_listing_and_library_rows_cache_by_file_stamp(self):
-        from covey.core import project_library, project_memory
-
-        project_memory.add(self.state, PID, "提交前跑测试", "constraint", "owner", now=1000.0)
-        project_library.add_ref(self.state, PID, "link", "https://example.com/doc", name="设计文档", now=1000.0)
-        lib_dir = projects.folder(self.state) / PID / "library"
-        lib_dir.mkdir(parents=True, exist_ok=True)
-        (lib_dir / "note.txt").write_text("hello")
-        old_time = time.time() - 10.0
-        os.utime(lib_dir, (old_time, old_time))
-        if hasattr(project_facts, "_memory_listings"):
-            project_facts._memory_listings.clear()
-        if hasattr(project_facts, "_library_rows_cache"):
-            project_facts._library_rows_cache.clear()
-        rec = self.record()
-        first_mem = project_facts.memory_listing(self.state, rec)
-        first_lib = project_facts.library_rows(self.state, PID)
-        with mock.patch.object(project_memory, "live", side_effect=AssertionError("re-read project memory")), \
-                mock.patch.object(project_library, "entries", side_effect=AssertionError("re-read library index")):
-            self.assertEqual(project_facts.memory_listing(self.state, rec), first_mem)
-            self.assertEqual(project_facts.library_rows(self.state, PID), first_lib)
-        project_memory.add(self.state, PID, "第二条规矩", "constraint", "owner", now=1001.0)
-        self.assertEqual(project_facts.memory_listing(self.state, rec)[1], first_mem[1] + 1)
-        project_library.add_ref(self.state, PID, "link", "https://example.com/doc2", name="文档二", now=1001.0)
-        self.assertEqual(len(project_facts.library_rows(self.state, PID)), len(first_lib) + 1)
-
-    def test_project_cards_avatar_skips_lead_name_while_avatars_file_stays_unchanged(self):
-        from covey.core import avatars
-
-        cards = project_cards.ProjectCards(SimpleNamespace(log=lambda *a, **k: None), None, None)
-        ctx = SimpleNamespace(state_dir=self.state, profile=None)
-        seen = {"digest": "", "wrote": 0.0, "next": 0.0, "failures": 0, "links": {}, "link_at": 0.0,
-                "done_seen": 0.0, "old_next": 0.0, "looked_at": 0.0}
-        rec = self.record()
-        with mock.patch.object(project_cards, "avatar_of", return_value="img_v3_first"):
-            first = cards.avatar(ctx, rec, seen, 1000.0)
-        self.assertEqual(first, "img_v3_first")
-        with mock.patch.object(avatars, "lead_name", side_effect=AssertionError("re-read avatars.json")):
-            self.assertEqual(cards.avatar(ctx, rec, seen, 1010.0), "img_v3_first")
-        # Updating avatars.json invalidates immediately even within AVATAR_RECHECK.
-        new_pic = next(name for name in avatars.POOL if name != seen["avatar_name"])
-        avatars.set_lead_name(self.state, CHAT, PID, new_pic)
-        with mock.patch.object(project_cards, "avatar_of", return_value="img_v3_second"):
-            self.assertEqual(cards.avatar(ctx, rec, seen, 1011.0), "img_v3_second")
-        self.assertEqual(seen["avatar_name"], new_pic)
-
-    def test_refresh_skips_facts_and_render_during_min_gap_cooldown(self):
-        self.job(LEAD, 1, "running")
-        self.tick(1000.0)
-        self.assertEqual(self.put.call_count, 1)
-        # Inputs change inside MIN_GAP cooldown: before the fix, refresh() ran full facts() + project_card() and threw them away.
-        self.job(LEAD, 2, "running", status_message="继续推进")
-        with mock.patch.object(project_cards, "facts", wraps=project_cards.facts) as facts_spy, \
-                mock.patch.object(project_cards, "project_card", wraps=project_cards.project_card) as card_spy:
-            self.tick(1000.0 + project_cards.MIN_GAP / 2)
-        self.assertEqual((facts_spy.call_count, card_spy.call_count), (0, 0))
-        self.assertEqual(self.put.call_count, 1)
-        self.job(LEAD, 3, "done")
-        self.tick(1000.0 + project_cards.MIN_GAP + 1.0)
-        self.assertEqual(self.put.call_count, 2)
-
-    def test_tick_runs_inside_file_cache_reading_and_staggers_member_cache(self):
-        from covey.core import file_cache
-
-        self.assertGreater(project_facts.MEMBER_SECONDS, project_cards.REDRAW)
-        self.assertNotEqual(project_facts.MEMBER_SECONDS % project_cards.REDRAW, 0)
-        file_cache.enable()
-        self.addCleanup(file_cache.reset)
-        observed = []
-        real_facts = project_cards.facts
-
-        def spy_facts(*args, **kwargs):
-            observed.append(file_cache.active() is not None)
-            return real_facts(*args, **kwargs)
-
-        with mock.patch.object(project_cards, "facts", side_effect=spy_facts):
-            self.tick(1000.0)
-        self.assertEqual(observed, [True])
-
-    def test_facts_skips_memory_listing_when_memory_counts_is_available(self):
-        with mock.patch.object(project_facts, "memory_counts", return_value=(3, 2)), \
-                mock.patch.object(project_facts, "memory_listing",
-                                  side_effect=AssertionError("memory_listing computed despite memory_counts")):
-            shown = project_facts.facts(self.state, self.record(), 1100.0, {})
-        self.assertEqual((shown.memory_counts, shown.memory, shown.memory_total), ((3, 2), (), 0))
-        with mock.patch.object(project_facts, "memory_counts", return_value=()), \
-                mock.patch.object(project_facts, "memory_listing", return_value=((("reg", "内容"),), 1)) as listed:
-            fallback = project_facts.facts(self.state, self.record(), 1100.0, {})
-        listed.assert_called_once()
-        self.assertEqual((fallback.memory_counts, fallback.memory_total), ((), 1))

@@ -75,8 +75,7 @@ class ArchiveTest(unittest.TestCase):
             # Ended a month ago (write_job stamps now).
             path.write_text(json.dumps({**json.loads(path.read_text()), "updated_at": "2026-10-29T14:32:29Z",
                                         "revision": 7}))
-            with mock.patch("covey.core.job_archive.days", return_value=None):
-                maintain(state, apply=True)
+            maintain(state, apply=True)
             record = json.loads(path.read_text())
             self.assertTrue(record["checkpoint_path"].endswith(".json.gz"))
             self.assertFalse(checkpoint.exists())
@@ -170,25 +169,14 @@ class StorageMaintenanceTest(unittest.TestCase):
         restore_backup(archive, restored)
         self.assertEqual((restored / "topics/t/history.jsonl").read_text(), '{"role": "user", "content": "a"}\n')
 
-    def test_a_job_registered_meanwhile_leaves_only_the_locked_steps(self):
-        # T1138: the whole cleanup waited for a moment with no job, which busy days never had (11-25 to 12-01), and
-        # runs/ grew to 5,000 directories. Only the steps under LOCK wait now; the rest check each item again.
-        import time
+    def test_a_job_registered_meanwhile_leaves_the_rest_for_the_next_day(self):
         history = self.write("topics/t/history.jsonl", '{"role": "user", "content": "a"}\n')
-        stale = time.time() - 8 * DAY
-        ended = self.write("runs/old/exit.json", "{}").parent
-        recent = self.write("runs/recent/exit.json", "{}").parent
-        self.write("runs/recent/inbox/1-aa.json", "{}")  # A message newer than the runner's own files keeps it.
-        os.utime(ended / "exit.json", (stale, stale))
-        os.utime(recent / "exit.json", (stale, stale))
         plan = maintain(self.state, apply=True, history_bytes=1, idle=lambda: False, close_stale=mock.Mock())
         self.assertTrue(plan["deferred"] and plan["backup"])
         self.assertTrue(history.exists())  # Not archived while a job may append to it.
         self.assertEqual(plan["closed"], [])
-        self.assertEqual((ended.exists(), recent.exists()), (False, True))  # Removed whatever runs.
         status = json.loads((self.state / "maintenance-status.json").read_text())
         self.assertTrue(status["last_completed"])  # Today's backup is not repeated every hour.
-        self.assertTrue(status["plan"]["deferred"])  # The Bridge tries the locked steps again once no job is registered.
 
     def test_proxy_backs_up_only_its_settings_and_ages_out_shots_and_ended_batches(self):
         # 2026-10-27, the owner: back up 代答's settings, whitelist and style note, never its web login;
@@ -205,7 +193,8 @@ class StorageMaintenanceTest(unittest.TestCase):
         new_sent = self.write("proxy/batches/new-sent.json", json.dumps({"id": "new-sent", "status": "sent"}))
         later = time.time() + 31 * DAY
         os.utime(new_sent, (later, later))
-        plan = maintain(self.state, apply=True, now=later)
+        with mock.patch('covey.core.maintenance_rules.open_paths_under', return_value=set()):
+            plan = maintain(self.state, apply=True, now=later)
         self.assertEqual(plan["remove_proxy_batches"], [str(old_sent)])
         self.assertIn(str(shot), plan["remove_temporary"])
         self.assertFalse(old_sent.exists() or shot.exists())
@@ -219,7 +208,7 @@ class StorageMaintenanceTest(unittest.TestCase):
         held = self.write("tmp/held/file", "x")
         fresh = self.write("tmp/fresh/file", "x")
         seen = self.write("inbound-messages/om_seen", "")
-        told = self.write("stranger-replies/2026-11-21-ab12", "")  # app/panels/strangers.py: a day's mark.
+        told = self.write("stranger-replies/2026-11-21-ab12", "")  # app/strangers.py: a day's mark.
         # feishu/event_spool.py: an event no SDK-mode start handed over (switched back to lark-cli, an older release).
         spooled = self.write("event-spool/1795419554915-000001-message-0123456789abcdef.json", "{}")
         later = __import__("time").time() + 8 * DAY
@@ -232,12 +221,66 @@ class StorageMaintenanceTest(unittest.TestCase):
         self.assertFalse(old.parent.parent.exists() or seen.exists() or told.exists() or spooled.exists())
         self.assertTrue(held.exists() and fresh.exists())
 
-    def test_job_diffs_stay_bounded(self):
+    def test_node_cache_leaves_subagent_scratch_and_index_writers_age_separately(self):
+        import time
+        from covey.core import maintenance_rules as rules
+        old = self.write('tmp/node-compile-cache/v22.16.0-arm64-9e3ad1fa-501/abcde001', 'cache')
+        fresh = self.write(str(old.parent.relative_to(self.state) / 'abcde002'), 'fresh')
+        later = time.time() + 8 * DAY
+        os.utime(fresh, (later, later))
+        scratch = self.write('subagents/runs/at-ended/history.jsonl', 'scratch').parent
+        self.write('subagents/at-ended.json', json.dumps(dict(thread_id='at-ended', status='completed',
+                                                             source='invited', ended_at=later - 8 * DAY)))
+        self.write('subagents/runs/at-live/file', 'x')
+        self.write('subagents/at-live.json', json.dumps(dict(thread_id='at-live', status='running', source='invited')))
+        index_tmp = self.write('jobs/.index.ab12cd34.tmp', 'x')
+        keep = [self.write(f, '{}') for f in ('jobs/.index', 'jobs/.other.ab12cd34.tmp',
+                'delivery-receipts/one.json', 'native-session-guards/one.json')]
+        run = rules.Run(self.state, later, 30)
+        with mock.patch.object(rules, 'open_paths_under', return_value=set()):
+            plan = rules.TEMPORARY.select(run)
+        self.assertEqual(set(plan), set(map(str, (old, scratch, index_tmp))))
+        # A task resumed since the preview. Its directory stays along with the durable records.
+        self.write('subagents/at-ended.json', json.dumps(dict(thread_id='at-ended', status='running', source='invited')))
+        os.utime(index_tmp, (later, later))
+        with mock.patch.object(rules, 'open_paths_under', return_value=set()):
+            rules.TEMPORARY.apply(run, {'remove_temporary': plan})
+        self.assertFalse(old.exists())
+        self.assertTrue(all(p.exists() for p in (fresh, scratch, index_tmp, *keep)))
+
+    def test_run_selection_uses_exit_evidence_and_rechecks_when_applying(self):
+        import time
+        from covey.core import maintenance_rules as rules
+        later = time.time() + 8 * DAY
+        ended = self.write('runs/ended/exit.json', json.dumps(dict(status='finished', finished_at=later - 8 * DAY)))
+        self.write('runs/incomplete/runner.json', '{}')
+        run = rules.Run(self.state, later, 30)
+        with mock.patch.object(rules, 'open_paths_under', return_value=set()), \
+                mock.patch.object(Path, 'rglob', side_effect=AssertionError('recursive runner scan')):
+            planned = rules.RUNS_DIRS.select(run)
+        self.assertEqual(planned, [str(ended.parent)])
+        os.utime(ended, (later, later))
+        with mock.patch.object(rules, 'open_paths_under', return_value=set()):
+            rules.RUNS_DIRS.apply(run, {'remove_runs': planned})
+        self.assertTrue(ended.exists())
+
+    def test_unknown_process_usage_keeps_expired_scratch(self):
+        import subprocess
+        import time
+        from covey.core import maintenance_rules as rules, process
+        path = self.write('tmp/old/file', 'x').parent
+        run = rules.Run(self.state, time.time() + 8 * DAY, 30)
+        real_isdir = os.path.isdir
+        with mock.patch.object(process.os.path, 'isdir', side_effect=lambda p: str(p) != '/proc' and real_isdir(p)), \
+                mock.patch.object(subprocess, 'run', side_effect=OSError('occupancy check unavailable')):
+            self.assertEqual(rules.TEMPORARY.select(run), [])
+            rules.TEMPORARY.apply(run, {'remove_temporary': [str(path)]})
+        self.assertTrue(path.exists())
+
+    def test_each_diff_is_kept_once_and_job_diffs_stay_bounded(self):
         from covey.core import maintenance_rules
-        # An older diff.json that repeats its diff text is left as it is (slimming it went after 0.2.0).
-        fat = {"files": [{"path": "a.py", "status": "M", "diff_text": "+x" * 100, "additions": 1, "deletions": 0,
-                          "inline_text": ""}], "summary": {"file_count": 1}}
-        index = self.write("job-diffs/new/diff.json", json.dumps(fat, indent=2))
+        data = {"files": [{"path": "a.py", "status": "M", "additions": 1, "deletions": 0}]}
+        index = self.write("job-diffs/new/diff.json", json.dumps(data))
         self.write("job-diffs/new/diff.md", "+x" * 100)
         gone = self.write("job-diffs/old/diff.md", "+y")
         now = __import__("time").time()
@@ -246,7 +289,8 @@ class StorageMaintenanceTest(unittest.TestCase):
         self.assertEqual(plan["remove_diffs"], [str(gone.parent)])
         self.assertNotIn("slim_diffs", plan)
         self.assertFalse(gone.parent.exists())
-        self.assertEqual(json.loads(index.read_text()), fat)
+        self.assertEqual(json.loads(index.read_text())["files"],
+                         [{"path": "a.py", "status": "M", "additions": 1, "deletions": 0}])
         # Over the total size the oldest uploaded ones go first, but never one written in the last day.
         week = self.write("job-diffs/week/diff.md", "+z" * 100)
         os.utime(week, (now - 3 * DAY, now - 3 * DAY))
@@ -264,67 +308,12 @@ class StorageMaintenanceTest(unittest.TestCase):
         orphan = self.write("interaction-deliveries/.locks/gone.json.lock", "")
         with shared_file_lock(held):
             plan = maintain(self.state, apply=True, now=now)
-        self.assertEqual(len(plan["remove_locks"]), 2)  # The ones removed: the held one stays out (T1136).
+        self.assertEqual(len(plan["remove_locks"]), 3)
         self.assertFalse((record.parent / ".locks" / "old.json.lock").exists())
         self.assertFalse(orphan.exists())
         self.assertTrue((held.parent / ".locks" / "held.json.lock").exists())  # Its holder keeps it.
         with shared_file_lock(record):  # Created again on demand.
             self.assertTrue((record.parent / ".locks" / "old.json.lock").exists())
-
-    def test_with_runtime_locks_the_lock_rule_lists_nothing_and_says_why(self):
-        """With COVEY_LOCK_ROOT the locks are in that directory: the rule listed the ~17,000 .locks/ files left from
-        before every day, removed none (remove_unused_lock) and the log said locks=7607 (T1136). Nothing is listed or
-        removed now, and the dry run says why; without it, as before."""
-        from covey.core import maintenance, maintenance_rules
-        now = __import__("time").time() + 8 * DAY
-        self.write("jobs/old.json", json.dumps({"key": "old", "status": "done"}))
-        left = [self.write("jobs/.locks/old.json.lock", ""), self.write("cards/.locks/c1.lock", "")]
-        self.assertEqual(len(maintain(self.state, now=now)["remove_locks"]), 2)  # Without it: listed, as before.
-        with mock.patch.dict(os.environ, {"COVEY_LOCK_ROOT": str(self.state.parent / "runtime")}), \
-                mock.patch.object(maintenance_rules, "remove_unused_lock", side_effect=AssertionError("removed")):
-            plan = maintain(self.state, now=now)
-            self.assertEqual(plan["remove_locks"], [])
-            report = maintenance.dry_run_report(self.state, now=now)
-            listed = {"remove_locks": [str(self.state / "jobs" / "old.json")]}
-            with mock.patch.object(maintenance_rules, "remove_unused_lock", return_value=False):
-                maintenance_rules.LOCKS.apply(None, listed)
-        self.assertIn("删除锁文件：不扫（开着本机运行锁", report)
-        self.assertEqual(listed["remove_locks"], [])  # Planned before it was set: none went, none is said to.
-        self.assertTrue(all(path.exists() for path in left))
-        self.assertFalse((self.state.parent / "runtime").exists())  # Dry-run scan must not create missing lock root.
-
-    def test_a_runtime_lock_opened_just_before_maintenance_still_excludes_the_next_taker(self):
-        """flock leaves a lock file's mtime alone, so a lock taken every minute looks untouched a week after it was
-        made. A process that opened it after maintenance looked at /proc, and locks it after the unlink, holds the
-        removed file while the next one makes a new file and locks that: both hold the same lock."""
-        import fcntl
-        import time
-        from covey.core import maintenance_rules
-        from covey.core.file_lock import open_lock
-
-        runtime_dir = self.state.parent / "runtime-locks"
-        runtime_dir.mkdir(mode=0o700)
-        record_lock = self.state / "jobs" / ".locks" / "task-7.json.lock"
-        with mock.patch.dict(os.environ, {"COVEY_LOCK_ROOT": str(runtime_dir)}):
-            waiting = open_lock(record_lock)  # Opened, not locked yet: SharedFileLock._open_locked between the two.
-            self.addCleanup(os.close, waiting)
-            # Its look at /proc was made before the file was opened.
-            with mock.patch.object(maintenance_rules, "paths_in_use", return_value=set()):
-                maintain(self.state, apply=True, now=time.time() + 10 * DAY)
-            fcntl.flock(waiting, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            next_taker = open_lock(record_lock)
-            self.addCleanup(os.close, next_taker)
-            with self.assertRaises(BlockingIOError):
-                fcntl.flock(next_taker, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-    def test_the_plan_after_apply_names_only_the_lock_files_removed(self):
-        """The log's locks= and maintenance-status.json said how many were planned, held ones too (T1136)."""
-        from covey.core import maintenance_rules
-        plan = {"remove_locks": ["/s/jobs/a.json", "/s/jobs/b.json", "/s/cards/c"]}
-        with mock.patch.object(maintenance_rules, "remove_unused_lock", side_effect=[True, False, True]) as remove:
-            maintenance_rules.LOCKS.apply(None, plan)
-        self.assertEqual(remove.call_count, 3)
-        self.assertEqual(plan["remove_locks"], ["/s/jobs/a.json", "/s/cards/c"])
 
     def test_lock_files_of_cards_go_unless_held(self):
         # Repo review E4: cards/ holds only card lock files, one per card written; none stays once unheld.
@@ -335,45 +324,8 @@ class StorageMaintenanceTest(unittest.TestCase):
         with locks.resource_lock("card", "c2"):
             plan = maintain(self.state, apply=True)
         folder = self.state / "cards" / ".locks"
-        self.assertEqual(sorted(Path(name).name for name in plan["remove_locks"]), ["c1"])  # Removed ones only.
+        self.assertEqual(sorted(Path(name).name for name in plan["remove_locks"]), ["c1", "c2"])
         self.assertEqual(sorted(p.name for p in folder.iterdir()), ["c2.lock"])  # Its holder keeps it.
-
-    def test_saved_results_lock_files_go_with_their_jobs_index(self):
-        # T769: a job's saved results have a lock of their own beside its index, one file a job; it goes a week
-        # after the index last changed, unless held, as a record's would.
-        from covey.core.locks import shared_file_lock
-        now = __import__("time").time() + 8 * DAY
-        old = self.write("verified-results/index-" + "a" * 64 + ".json", "{}")
-        fresh = self.write("verified-results/index-" + "b" * 64 + ".json", "{}")
-        for index in (old, fresh):
-            with shared_file_lock(index):
-                pass
-        os.utime(fresh, (now, now))
-        maintain(self.state, apply=True, now=now)
-        self.assertEqual(sorted(p.name for p in (self.state / "verified-results" / ".locks").iterdir()),
-                         [fresh.name + ".lock"])
-
-    def test_inbound_messages_lock_files_are_reclaimed_unless_held(self):
-        from covey.core import maintenance_rules
-        from covey.core.locks import shared_file_lock
-
-        self.assertIn("inbound-messages", maintenance_rules.LOCK_DIRS)
-        now = __import__("time").time() + 8 * DAY
-        old = self.write("inbound-messages/old_hash", "{}")
-        fresh = self.write("inbound-messages/fresh_hash", "{}")
-        held = self.write("inbound-messages/held_hash", "{}")
-        for marker in (old, fresh, held):
-            with shared_file_lock(marker):
-                pass
-        orphan = self.write("inbound-messages/.locks/gone_hash.lock", "")
-        os.utime(fresh, (now, now))
-        with shared_file_lock(held):
-            plan = maintain(self.state, apply=True, now=now)
-        self.assertEqual(sorted(Path(name).name for name in plan["remove_locks"]), ["gone_hash", "old_hash"])
-        self.assertFalse((self.state / "inbound-messages" / ".locks" / "old_hash.lock").exists())
-        self.assertFalse(orphan.exists())
-        self.assertEqual(sorted(p.name for p in (self.state / "inbound-messages" / ".locks").iterdir()),
-                         ["fresh_hash.lock", "held_hash.lock"])
 
     def test_a_lock_file_removed_while_waiting_for_it_is_not_taken_as_held(self):
         from covey.core import locks
@@ -406,45 +358,38 @@ class StorageMaintenanceTest(unittest.TestCase):
     def status(self):
         return json.loads((self.state / "maintenance-status.json").read_text())
 
-    def test_the_daily_backup_and_cleanup_run_while_jobs_run_and_the_locked_steps_wait_for_none(self):
+    def test_the_daily_backup_is_made_while_jobs_run_and_the_cleanup_waits_for_none(self):
         # Repo review E6: maintenance waited for no job, backups included; #1051's 6 hours and the like left
-        # 10-26 without one. The backup only reads. T1138: so does the cleanup's every step outside LOCK.
+        # 10-26 without one. The backup only reads.
         import time
         history = self.write("topics/t/history.jsonl", '{"role": "user", "content": "a"}\n')
         os.utime(history, (time.time() - 31 * DAY, time.time() - 31 * DAY))  # Due for its archive.
-        ended = self.write("runs/old/exit.json", "{}").parent
-        os.utime(ended / "exit.json", (time.time() - 8 * DAY, time.time() - 8 * DAY))
         before = time.time()
         prune = mock.Mock()
         logs = self.loop_once(busy=True, prune_web=prune)
         prune.assert_called_once_with()  # The web login's caches are looked at each pass, jobs or not.
         [backup] = list((self.state / "backups").glob("*.tar.gz"))
         verify_backup(backup)
-        self.assertEqual(logs[0], "maintenance backup/cleanup completed; jobs are running, the history archives and "
-                                  "checkpoint compressions wait until none is")
-        self.assertTrue(logs[1].startswith("maintenance removed ") and " runs=1 " in logs[1])
+        self.assertEqual(logs, [f"maintenance backup completed: {backup.name}; jobs are running, the cleanup waits "
+                                "until none is"])
         self.assertGreaterEqual(self.status()["last_backup"], before)
-        self.assertGreaterEqual(self.status()["last_completed"], before)
+        self.assertNotIn("last_completed", self.status())
         self.assertTrue(history.exists())  # Not archived while a job may append to it.
-        self.assertFalse(ended.exists())  # Not kept waiting for a day with no job.
         # Busy again within the day: nothing more.
         self.assertEqual(self.loop_once(busy=True), [])
-        # Idle: the locked steps left, without a second backup today.
+        # Idle: the cleanup, without a second backup today.
         logs = self.loop_once(busy=False)
-        self.assertEqual(logs[0], "maintenance cleanup completed (today's backup was made already)")
+        self.assertEqual(logs[0], "idle maintenance archive completed (today's backup was made already)")
         self.assertEqual(len(list((self.state / "backups").glob("*.tar.gz"))), 1)
         self.assertFalse(history.exists())
         status = self.status()
         self.assertGreaterEqual(status["last_completed"], status["last_backup"])
         self.assertIsNone(status["plan"]["backup"])
-        self.assertFalse(status["plan"]["deferred"])
-        # Idle again within the day: nothing is left, nothing runs.
-        self.assertEqual(self.loop_once(busy=False), [])
         # A day later, idle: both again in one run, as before.
         later = status["last_completed"] + DAY + 1
         with mock.patch("covey.core.maintenance.time.time", return_value=later):
             logs = self.loop_once(busy=False)
-        self.assertEqual(logs[0], "maintenance backup/cleanup completed")
+        self.assertEqual(logs[0], "idle maintenance backup/archive completed")
         self.assertEqual((self.status()["last_backup"], self.status()["last_completed"]), (later, later))
 
     def test_an_older_status_without_a_backup_time_counts_its_maintenance_as_the_backup(self):
@@ -452,8 +397,7 @@ class StorageMaintenanceTest(unittest.TestCase):
         self.write("maintenance-status.json", json.dumps({"last_completed": time.time() - 3600, "plan": {}}))
         self.assertEqual(self.loop_once(busy=True), [])
         self.write("maintenance-status.json", json.dumps({"last_completed": time.time() - DAY - 1, "plan": {}}))
-        self.assertEqual(self.loop_once(busy=True)[0], "maintenance backup/cleanup completed")
-        self.assertEqual(len(list((self.state / "backups").glob("bridge-*.tar.gz"))), 1)
+        self.assertTrue(self.loop_once(busy=True)[0].startswith("maintenance backup completed: bridge-"))
 
     def test_the_web_logins_caches_go_past_their_cap_and_nothing_else_does(self):
         # Repo review E6: proxy/web/profile, the owner's only kept web login, grew to 780 MB in a day.
@@ -486,8 +430,8 @@ class StorageMaintenanceTest(unittest.TestCase):
             report = dry_run_report(self.state, now=now).splitlines()
         when = lambda at: __import__("datetime").datetime.fromtimestamp(at).isoformat(timespec="seconds")
         self.assertEqual(report[2], f"上次备份 {when(now - 3600)}，下次 {when(now - 3600 + DAY)}；有任务运行也照做（只读）。")
-        self.assertEqual(report[3], f"上次清理 {when(now - 2 * DAY)}；Bridge 在距上次满一天时执行，有任务也做；"
-                                    "只有历史归档和检查点压缩等没有任务时再做（每小时看一次）。")
+        self.assertEqual(report[3], f"上次清理 {when(now - 2 * DAY)}；Bridge 在距上次满一天且没有任务时执行，"
+                                    "有任务开始时其余清理顺延。")
         self.assertEqual(report[4], "代答网页端登录 proxy/web/profile：缓存类目录共 2.0 KiB（上限 1.0 KiB，超过，Bridge 在"
                                     "没有 sending 批次、浏览器不在用时删除）：Default/Cache 2.0 KiB；其余（cookie、"
                                     "Local Storage、IndexedDB 等）4.0 KiB 不动。")
@@ -530,19 +474,16 @@ class StorageMaintenanceTest(unittest.TestCase):
                    {"key": "running", "status": "running", "updated_at": old},
                    {"key": "done", "status": "continued", "updated_at": old},
                    {"key": "fresh", "status": "waiting_workspace", "updated_at": recent}]
-        records.append({"key": "unsure-fresh", "status": "waiting_user", "updated_at": old})
-        records.append({"key": "unsure-old", "status": "waiting_user", "updated_at": old})
+        records.append({"key": "unsure", "status": "waiting_user", "updated_at": old})
         for token, key, status, created in (("q1", "asked", "pending", 1), ("q2", "recent-q", "pending", now - 60),
                                             ("q3", "running", "pending", 1), ("q4", "done", "uncertain", 1),
-                                            ("q5", "done", "answered", 1), ("q6", "unsure-fresh", "uncertain", now - 60),
-                                            ("q7", "unsure-old", "uncertain", 1)):
+                                            ("q5", "done", "answered", 1), ("q6", "unsure", "uncertain", 1)):
             self.write(f"questions/{token}.json", json.dumps({"token": token, "job_key": key, "status": status,
                                                               "created_at": created}))
         stale = stale_records(self.state, records, {"live"}, now)
-        # Fresh uncertain answers protect their waiting job; abandoned uncertain questions past STALE_DAYS are surfaced too.
-        self.assertEqual((stale["jobs"], sorted(stale["questions"])),
-                         (["launch", "asked", "unsure-old"], ["q1", "q4", "q7"]))
-        self.assertEqual(sorted(stale["since"]["questions"]), ["q1", "q4", "q7"])
+        # An answer whose delivery is unconfirmed is never closed as 未处理, nor the job it answers.
+        self.assertEqual((stale["jobs"], stale["questions"]), (["launch", "asked"], ["q1"]))
+        self.assertEqual(list(stale["since"]["questions"]), ["q1"])
         self.assertLess(stale["since"]["jobs"]["asked"], now - 7 * DAY)
 
     def test_a_waiting_message_whose_launch_card_never_arrived_is_stale_after_a_day(self):
@@ -704,6 +645,7 @@ class StorageMaintenanceTest(unittest.TestCase):
         self.write("traces/done.jsonl", '{"v": 1, "set": [], "full": true}\n')
         self.write("tmp/cache/file", "x" * 10)
         self.write("runs/ended/runner.log", "log")
+        self.write("runs/ended/exit.json", json.dumps({"finished_at": later - 31 * DAY, "status": "finished"}))
         self.write("job-diffs/gone/diff.md", "+x")
         for n in range(8):
             self.write(f"backups/bridge-{n + 10}.tar.gz", "x" * 3)
@@ -742,74 +684,6 @@ class StorageMaintenanceTest(unittest.TestCase):
         self.assertIn(f"任务卡顶部状态行改为“{stale.STALE_NOTE}”", report)
         self.assertEqual((len(plan["archive"]), plan["stale_jobs"]), (1, ["asked"]))
         self.assertTrue(old.exists())
-
-    def test_runs_with_running_bg_command_are_skipped_in_select_and_apply(self):
-        import time
-        from covey.core import bg, maintenance_rules
-
-        stale = time.time() - 8 * DAY
-        active_run = self.write("runs/with_bg/exit.json", "{}").parent
-        ended_bg_run = self.write("runs/ended_bg/exit.json", "{}").parent
-        plain_run = self.write("runs/plain_old/exit.json", "{}").parent
-        for folder in (active_run, ended_bg_run, plain_run):
-            os.utime(folder / "exit.json", (stale, stale))
-            os.utime(folder, (stale, stale))
-
-        running_item = bg.BgCommand(
-            id="bg-aaa111",
-            kind=bg.KIND_MANAGED,
-            label="train",
-            command=("python3", "train.py"),
-            command_text="python3 train.py",
-            cwd="/tmp",
-            log_path=str(active_run / "bg" / "bg-aaa111" / "out.log"),
-            task_dir=str(active_run),
-            pid=99991,
-            start_ticks="1234",
-            boot_id="boot-1",
-            pgid=99992,
-            started_at=stale,
-            state=bg.STATE_RUNNING,
-        )
-        ended_item = bg.BgCommand(
-            id="bg-bbb222",
-            kind=bg.KIND_MANAGED,
-            label="done-job",
-            command=("python3", "eval.py"),
-            command_text="python3 eval.py",
-            cwd="/tmp",
-            log_path=str(ended_bg_run / "bg" / "bg-bbb222" / "out.log"),
-            task_dir=str(ended_bg_run),
-            pid=99993,
-            start_ticks="1235",
-            boot_id="boot-1",
-            pgid=99994,
-            started_at=stale,
-            state=bg.STATE_EXITED,
-            rc=0,
-            ended_at=stale + 10,
-            end_reason=bg.END_OK,
-        )
-        bg.change_topic_record(
-            self.state,
-            "topic_bg",
-            lambda _cur: bg.TopicBgRecord(topic_id="topic_bg", chat_id="oc_owner", items=(running_item, ended_item)),
-        )
-
-        plan = maintain(self.state)
-        self.assertNotIn(str(active_run), plan["remove_runs"])
-        self.assertIn(str(ended_bg_run), plan["remove_runs"])
-        self.assertIn(str(plain_run), plan["remove_runs"])
-
-        # apply() also re-checks bg records even if an older plan still lists active_run.
-        run_obj = maintenance_rules.Run(self.state, time.time(), 30)
-        maintenance_rules.RUNS_DIRS.apply(
-            run_obj,
-            {"remove_runs": [str(active_run), str(ended_bg_run), str(plain_run)]},
-        )
-        self.assertTrue(active_run.exists())
-        self.assertFalse(ended_bg_run.exists())
-        self.assertFalse(plain_run.exists())
 
 
 def listed_entries():
@@ -871,20 +745,97 @@ class BackupListTest(unittest.TestCase):
                    if name not in ELSEWHERE and not any(fnmatch.fnmatch(name, entry) for entry in listed)}
         self.assertEqual(missing, {}, "name it in docs/operations.md 状态目录 and decide its backup (core/backup.py)")
 
+    def test_a_name_kept_in_a_constant_is_listed_too(self):
+        # The search index's file name is a module constant (core/search_index.py DB_FILENAME): the scan of
+        # ``state / "name"`` never saw it, so it was in no list (T86 体检第 7 条).
+        from covey.core import backup, search_index
+        listed = listed_entries()
+        for name in (search_index.DB_FILENAME,):
+            self.assertTrue(any(fnmatch.fnmatch(name, entry) for entry in listed), name)
+            self.assertTrue(self.decided(name) or any(fnmatch.fnmatch(name, entry) for entry in backup.NOT_BACKED_UP), name)
+
+    def test_a_backup_holds_no_key_no_deploy_mirror_and_no_live_database_files(self):
+        # T86 体检第 1 条: web/repo/ (the 妙搭 deploy's checkout, node_modules and all: 92% of a backup), the page's key
+        # web/web-openapi.key and the record caches' SQLite file, WAL and shared memory, read one after the other, were
+        # in every backup; 7 days of backups no longer fitted in BACKUP_BYTES.
+        import sqlite3
+        from covey.core import backup
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            kept = ["web/inbox.json", "web/launches/op1/a.txt", "subagents/at-op-1.json", "subagents/at-op-1.turns.json",
+                    "jobs/k-1.json"]
+            left = ["web/repo/app_x/node_modules/react/index.js", "web/repo/app_x/package.json", "web/web-openapi.key",
+                    "subagents/runs/at-op-1/history.jsonl", "jobs/.store.sqlite3", "jobs/.store.sqlite3-wal",
+                    "jobs/.store.sqlite3-shm", "questions/.store.sqlite3", "knowledge/notes.sqlite3-wal",
+                    "knowledge/notes.sqlite3-shm", "proxy/contacts/tls.pem"]
+            for name in kept + left:
+                (state / name).parent.mkdir(parents=True, exist_ok=True)
+                (state / name).write_text("{}", encoding="utf-8")
+            # A database in a backed-up directory, its last rows still in the WAL (a writer holds it open).
+            for name in ("knowledge/notes.sqlite3-wal", "knowledge/notes.sqlite3-shm"):
+                (state / name).unlink()
+            writer = sqlite3.connect(state / "knowledge" / "notes.sqlite3")
+            self.addCleanup(writer.close)
+            writer.execute("PRAGMA journal_mode=WAL")
+            writer.execute("PRAGMA wal_autocheckpoint=0")
+            writer.execute("CREATE TABLE notes (text TEXT)")
+            writer.executemany("INSERT INTO notes VALUES (?)", [(f"n{i}",) for i in range(50)])
+            writer.commit()
+            self.assertGreater((state / "knowledge" / "notes.sqlite3-wal").stat().st_size, 0)
+            archive = backup.create_backup(state)
+            held = set(verify_backup(archive))
+            self.assertEqual(sorted(set(kept) - held), [])
+            self.assertEqual(sorted(name for name in held if name.startswith("web/repo/") or name.endswith((".key", ".pem"))
+                                    or ".store.sqlite3" in name or name.endswith(("-wal", "-shm"))), [])
+            restore_backup(archive, state / "restored")
+            restored = sqlite3.connect(state / "restored" / "knowledge" / "notes.sqlite3")
+            self.addCleanup(restored.close)
+            self.assertEqual(restored.execute("SELECT count(*) FROM notes").fetchone()[0], 50)
+
+    def test_bad_database_aborts_backup_without_rotating_the_last_good_copy(self):
+        import sqlite3
+        from covey.core import backup
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder)
+            (state / 'knowledge').mkdir()
+            good = backup.back_up(state, keep=1, now=1)
+            (state / 'knowledge' / 'notes.sqlite3').write_bytes(b'SQLite format 3\0' + b'X' * 512)
+            with self.assertRaises(sqlite3.DatabaseError):
+                backup.back_up(state, keep=1, now=2)
+            self.assertEqual(list(good.parent.glob('*.tar.gz')), [good])
+            self.assertEqual(backup.last_backup(json.loads((state / 'maintenance-status.json').read_text())), 1)
+
+    def test_extensionless_database_and_uri_characters_use_the_committed_wal(self):
+        import sqlite3
+        from contextlib import closing
+        from covey.core import backup
+        with tempfile.TemporaryDirectory() as folder:
+            state = Path(folder) / 'state'
+            (state / 'knowledge').mkdir(parents=True)
+            (state / 'knowledge' / 'travel-journal').write_text('note')
+            db = state / 'knowledge' / 'notes?#1'
+            with closing(sqlite3.connect(db)) as writer:
+                writer.execute('PRAGMA journal_mode=WAL')
+                writer.execute('CREATE TABLE records(n)')
+                writer.execute('INSERT INTO records VALUES (42)')
+                writer.commit()
+                archive = backup.create_backup(state)
+            self.assertEqual(set(backup.verify_backup(archive)), {'knowledge/notes?#1', 'knowledge/travel-journal'})
+            restored = Path(folder) / 'restore'
+            backup.restore_backup(archive, restored)
+            with closing(sqlite3.connect(restored / 'knowledge' / db.name)) as reader:
+                self.assertEqual(reader.execute('SELECT n FROM records').fetchall(), [(42,)])
+
     def test_the_owners_records_go_into_a_backup_and_a_projects_library_files_do_not(self):
         from covey.core import backup
         with tempfile.TemporaryDirectory() as tmp:
             state = Path(tmp)
-            kept = ["principles.json", "main-thread.json", "knowledge/owner.jsonl",
+            kept = ["principles.json", "main-thread.json", "redaction/config.json", "knowledge/owner.jsonl",
                     "knowledge/workspaces/app.jsonl", "projects/abc123def456.json", "projects/abc123def456/memory.json",
                     "projects/abc123def456/library.json", "projects/tidy/state.json", "owner-chat.json",
-                    "pinned-topics.json", "topic-pins.json", "status-cards/x.json", "held-notes/y.json", "web/inbox.json", "digest.json",
-                    "memory/global.json", "memory/review.json", "memory/log.jsonl", "memory/codes.json",
-                    "projects/abc123def456/memory-v2.json", "projects/abc123def456/decisions.jsonl",
-                    "topics/t1/memory-v2.json", "topics/t1/decisions.jsonl", "repos.json", "home.json"]
-            left = ["projects/abc123def456/library/f/report.pdf", "redaction/config.json", "redaction/card-key",
-                    "redaction/turns.jsonl", "claude-upstream.json",
-                    "projects/.locks/abc123def456.lock", "tmp/x", "bridge.log", "repos.md", "memory/.locks/global.json.lock"]
+                    "pinned-topics.json", "status-cards/x.json", "held-notes/y.json", "web/inbox.json", "digest.json"]
+            left = ["projects/abc123def456/library/f/report.pdf", "redaction/card-key", "redaction/turns.jsonl",
+                    "projects/.locks/abc123def456.lock", "tmp/x", "bridge.log"]
             for name in kept + left:
                 (state / name).parent.mkdir(parents=True, exist_ok=True)
                 (state / name).write_text("{}", encoding="utf-8")
@@ -894,390 +845,3 @@ class BackupListTest(unittest.TestCase):
             archive = backup.create_backup(state)
             restore_backup(archive, state / "restored")
             self.assertEqual((state / "restored" / "principles.json").read_text(encoding="utf-8"), "{}")
-
-
-class StorageGuardAndExtendedMaintenanceTest(unittest.TestCase):
-    """COVEY_WORKTREE_ROOT, COVEY_TMPDIR and automatic cleanup of idle worktrees, releases and deploy-runs."""
-
-    def _init_repo(self, repo: Path) -> None:
-        import subprocess
-        repo.mkdir(parents=True, exist_ok=True)
-        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
-        subprocess.run(["git", "-C", str(repo), "config", "user.email", "test@example.com"], check=True)
-        subprocess.run(["git", "-C", str(repo), "config", "user.name", "Test"], check=True)
-        (repo / "a.txt").write_text("hello\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(repo), "add", "a.txt"], check=True)
-        subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
-        subprocess.run(["git", "-C", str(repo), "branch", "-M", "main"], check=True)
-
-    def _stamp_job(self, state: Path, key: str, tid: str, *, status: str = "done",
-                   updated_at: str = "2026-10-01T00:00:00Z") -> None:
-        (state / "topics" / tid).mkdir(parents=True, exist_ok=True)
-        write_job(state, key, job_id=1, topic_id=tid, status=status)
-        jf = state / "jobs" / f"{key}.json"
-        data = json.loads(jf.read_text(encoding="utf-8"))
-        data["updated_at"] = updated_at
-        jf.write_text(json.dumps(data), encoding="utf-8")
-
-    def test_worktree_root_and_tmpdir_default_and_override_behavior(self):
-        import contextlib
-        import io
-        from types import SimpleNamespace
-        from covey.core import env as cenv, home, paths, topic_repos, workspaces
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            data = root / "data"
-            state = data / "state"
-            home_dir = root / "home"
-            home_dir.mkdir(parents=True)
-            ctx = SimpleNamespace(device="", default_workdir=str(home_dir), workdir=str(home_dir),
-                                  topic_id="abcdef01", state_dir=state)
-            # Unset: identical to default data_home/worktrees, state/tmp, and home.env leaves TMPDIR unset.
-            with mock.patch.dict(os.environ, {"COVEY_DATA_HOME": str(data)}, clear=True):
-                self.assertEqual(paths.worktree_root(), data / "worktrees")
-                self.assertEqual(workspaces.worktree_root(), data / "worktrees")
-                self.assertEqual(topic_repos.topic_worktrees(954, "abcdef012345"),
-                                 data / "worktrees" / "T954-abcdef01")
-                self.assertEqual(topic_repos.read_worktrees(), data / "worktrees" / "_read")
-                self.assertEqual(paths.tmpdir(state), state / "tmp")
-                default_env = home.env(ctx)
-                self.assertEqual(default_env["GIT_PAGER"], "cat")
-                for var in ("TMPDIR", "TMP", "TEMP"):
-                    self.assertNotIn(var, default_env)
-
-            # Set via COVEY_* overrides all worktree and tmpdir callers, including home.env().
-            wt_override = root / "ext-worktrees"
-            tmp_override = root / "ext-tmp"
-            with mock.patch.dict(os.environ, {"COVEY_DATA_HOME": str(data),
-                                              "COVEY_WORKTREE_ROOT": str(wt_override),
-                                              "COVEY_TMPDIR": str(tmp_override)}, clear=True):
-                self.assertEqual(paths.worktree_root(), wt_override)
-                self.assertEqual(workspaces.worktree_root(), wt_override)
-                self.assertEqual(topic_repos.topic_worktrees(954, "abcdef012345"), wt_override / "T954-abcdef01")
-                self.assertEqual(topic_repos.read_worktrees(), wt_override / "_read")
-                self.assertEqual(paths.tmpdir(state), tmp_override)
-                env_out = home.env(ctx)
-                self.assertEqual(env_out["GIT_PAGER"], "cat")
-                self.assertEqual(env_out["TMPDIR"], str(tmp_override))
-                self.assertEqual(env_out["TMP"], str(tmp_override))
-                self.assertEqual(env_out["TEMP"], str(tmp_override))
-                self.assertTrue(tmp_override.is_dir())
-                # Device turns never receive hub paths or TMPDIR.
-                device_ctx = SimpleNamespace(device="gpu1", default_workdir=str(home_dir), workdir=str(home_dir),
-                                             topic_id="abcdef01", state_dir=state)
-                self.assertEqual(home.env(device_ctx), {})
-
-            # Canonical LARK_BRIDGE_* spelling works without deprecation warning (BORN_NEW).
-            stderr = io.StringIO()
-            with mock.patch.dict(os.environ, {"LARK_BRIDGE_WORKTREE_ROOT": str(wt_override),
-                                              "LARK_BRIDGE_TMPDIR": str(tmp_override)}, clear=True), \
-                    contextlib.redirect_stderr(stderr):
-                self.assertEqual(paths.worktree_root(), wt_override)
-                self.assertEqual(paths.tmpdir(state), tmp_override)
-            self.assertEqual(stderr.getvalue(), "")
-            self.assertIn("WORKTREE_ROOT", cenv.BORN_NEW)
-            self.assertIn("TMPDIR", cenv.BORN_NEW)
-
-            # Uncreatable COVEY_TMPDIR leaves home.env() usable without setting TMPDIR.
-            blocking_file = root / "not-a-dir"
-            blocking_file.write_text("x", encoding="utf-8")
-            with mock.patch.dict(os.environ, {"COVEY_TMPDIR": str(blocking_file / "sub")}, clear=True):
-                fallback_env = home.env(ctx)
-                for var in ("TMPDIR", "TMP", "TEMP"):
-                    self.assertNotIn(var, fallback_env)
-
-    def test_manager_start_uses_covey_tmpdir_from_manifest(self):
-        from covey.service.manager import Manager, persistable, runtime_environment
-
-        self.assertTrue(persistable("COVEY_WORKTREE_ROOT"))
-        self.assertTrue(persistable("COVEY_TMPDIR"))
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            svc_root = root / "bridge-services"
-            state = root / "state"
-            custom_tmp = root / "local-cache" / "covey-tmp"
-            persisted = runtime_environment({"COVEY_TMPDIR": str(custom_tmp),
-                                             "COVEY_WORKTREE_ROOT": str(root / "wt")})
-            self.assertEqual(persisted["LARK_BRIDGE_TMPDIR"], str(custom_tmp))
-            self.assertEqual(persisted["LARK_BRIDGE_WORKTREE_ROOT"], str(root / "wt"))
-
-            seen_env = {}
-
-            class FakeChild:
-                pid = os.getpid()
-
-            def fake_popen(cmd, **kwargs):
-                seen_env.update(kwargs["env"])
-                return FakeChild()
-
-            mgr = Manager(svc_root)
-            manifest = {
-                "id": "svc-1",
-                "generation": 1,
-                "state_dir": str(state),
-                "workdir": str(root),
-                "log": str(state / "bridge-console.log"),
-                "command": ["python3", "-B", "/rel/bin/covey_bridge.py"],
-                "environment": persisted,
-            }
-            with mock.patch("covey.service.manager.subprocess.Popen", side_effect=fake_popen), \
-                    mock.patch("covey.service.manager.process_identity", return_value={"pid": 1, "start_ticks": "1", "boot_id": "b"}):
-                mgr._start(manifest, "svc-1", svc_root / "status" / "svc-1.json", {}, 100.0)
-            self.assertEqual(seen_env["TMPDIR"], str(custom_tmp))
-            self.assertEqual(seen_env["TMP"], str(custom_tmp))
-            self.assertEqual(seen_env["TEMP"], str(custom_tmp))
-            self.assertTrue(custom_tmp.is_dir())
-
-    def test_releases_protects_live_boot_manifest_lock_and_recent_rollbacks(self):
-        import time
-        from covey.core import maintenance_rules
-        from covey.core.state import DAY
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            data = root / "covey-data"
-            # Nested state layout (e.g. <data>/claude-console/state) must still find <data>/releases.
-            state = data / "claude-console" / "state"
-            (state / "jobs").mkdir(parents=True)
-            svc = data / "bridge-services"
-            (svc / "services").mkdir(parents=True)
-            fake_home = root / "home"
-            boot_cfg = fake_home / ".config" / "lark-bridge-service" / "boot.json"
-            boot_cfg.parent.mkdir(parents=True)
-            boot_cfg.write_text(json.dumps({
-                "enabled": True,
-                "root": str(svc),
-                "command": ["/usr/bin/python3", "-B", str(data / "releases" / "rel-boot" / "bin" / "covey_service.py")],
-            }), encoding="utf-8")
-            alt_boot = root / "custom-boot.json"
-            alt_boot.write_text(json.dumps({
-                "enabled": True,
-                "command": ["/usr/bin/python3", "-B", str(data / "releases" / "rel-receipt" / "bin" / "covey_service.py")],
-            }), encoding="utf-8")
-            (svc / "boot-installation.json").write_text(json.dumps({"config": str(alt_boot)}), encoding="utf-8")
-            (svc / "services" / "bot.json").write_text(json.dumps({
-                "command": ["/usr/bin/python3", "-B", str(data / "releases" / "rel-manifest" / "bin" / "covey_bridge.py")],
-            }), encoding="utf-8")
-            (svc / "deploy.lock").write_text(json.dumps({"release_id": "rel-deploying"}), encoding="utf-8")
-            (data / "install.json").write_text(json.dumps({"repo": str(data / "releases" / "rel-live")}), encoding="utf-8")
-
-            releases = data / "releases"
-            releases.mkdir()
-            names = ("rel-old-1", "rel-old-2", "rel-boot", "rel-receipt", "rel-manifest", "rel-deploying",
-                     "rel-keep-1", "rel-keep-2", "rel-live")
-            for idx, name in enumerate(names):
-                d = releases / name
-                d.mkdir()
-                (d / "marker.txt").write_text(name, encoding="utf-8")
-                os.utime(d, (1000 + idx * 100, 1000 + idx * 100))
-            later = time.time() + 15 * DAY
-            fresh_rel = releases / "rel-just-built"
-            fresh_rel.mkdir()
-            os.utime(fresh_rel, (later - 60, later - 60))
-
-            with mock.patch.dict(os.environ, {"COVEY_DATA_HOME": str(data)}), \
-                    mock.patch("pathlib.Path.home", return_value=fake_home):
-                plan = maintain(state, apply=True, backup=False, now=later)
-
-            self.assertEqual(sorted(Path(p).name for p in plan["remove_releases"]), ["rel-old-1", "rel-old-2"])
-            self.assertFalse((releases / "rel-old-1").exists())
-            self.assertFalse((releases / "rel-old-2").exists())
-            for kept in ("rel-live", "rel-boot", "rel-receipt", "rel-manifest", "rel-deploying",
-                         "rel-keep-1", "rel-keep-2", "rel-just-built"):
-                self.assertTrue((releases / kept).is_dir(), f"{kept} must be protected")
-
-            # Apply re-checks boot.json even if an older plan listed a release that boot.json now references.
-            rel_extra = releases / "rel-switch-boot"
-            rel_extra.mkdir()
-            os.utime(rel_extra, (500, 500))
-            boot_cfg.write_text(json.dumps({
-                "enabled": True,
-                "root": str(svc),
-                "command": ["/usr/bin/python3", "-B", str(rel_extra / "bin" / "covey_service.py")],
-            }), encoding="utf-8")
-            stale_plan = {"remove_releases": [str(rel_extra)]}
-            with mock.patch.dict(os.environ, {"COVEY_DATA_HOME": str(data)}), \
-                    mock.patch("pathlib.Path.home", return_value=fake_home):
-                maintenance_rules.RELEASES.apply(maintenance_rules.Run(state, later, 30), stale_plan)
-            self.assertTrue(rel_extra.is_dir())
-            self.assertEqual(stale_plan["remove_releases"], [])
-
-            # Without any anchored live release in releases/, Releases refuses to delete anything.
-            unanchored = root / "unanchored-data"
-            unanchored_state = unanchored / "state"
-            (unanchored_state / "jobs").mkdir(parents=True)
-            unanchored_releases = unanchored / "releases"
-            unanchored_releases.mkdir()
-            for idx, name in enumerate(("r1", "r2", "r3", "r4")):
-                d = unanchored_releases / name
-                d.mkdir()
-                os.utime(d, (1000 + idx * 100, 1000 + idx * 100))
-            with mock.patch.dict(os.environ, {"COVEY_DATA_HOME": str(unanchored)}), \
-                    mock.patch("pathlib.Path.home", return_value=fake_home):
-                safe_plan = maintain(unanchored_state, apply=True, backup=False, now=later)
-            self.assertEqual(safe_plan["remove_releases"], [])
-            for name in ("r1", "r2", "r3", "r4"):
-                self.assertTrue((unanchored_releases / name).is_dir())
-
-    def test_deploy_runs_and_extra_tmpdir_maintenance(self):
-        import time
-        from covey.core import maintenance_rules
-        from covey.core.state import DAY
-
-        with tempfile.TemporaryDirectory() as tmp:
-            data = Path(tmp).resolve()
-            state = data / "state"
-            (state / "jobs").mkdir(parents=True)
-            svc = data / "bridge-services"
-            svc.mkdir()
-            deploy_runs = data / "deploy-runs"
-            deploy_runs.mkdir()
-
-            old_deploy = deploy_runs / "20261101-old"
-            locked_deploy = deploy_runs / "20261102-locked"
-            open_deploy = deploy_runs / "20261103-open"
-            fresh_deploy = deploy_runs / "20261207-fresh"
-            for folder in (old_deploy, locked_deploy, open_deploy, fresh_deploy):
-                folder.mkdir()
-                (folder / "log.txt").write_text(folder.name, encoding="utf-8")
-                os.utime(folder / "log.txt", (1, 1))
-                os.utime(folder, (1, 1))
-
-            later = time.time() + 15 * DAY
-            os.utime(fresh_deploy / "log.txt", (later, later))
-            os.utime(fresh_deploy, (later, later))
-            (svc / "deploy.lock").write_text(json.dumps({"run_dir": str(locked_deploy)}), encoding="utf-8")
-
-            extra_tmp = data / "local-tmp"
-            extra_tmp.mkdir()
-            stale_cache = extra_tmp / "node-compile-cache"
-            stale_cache.mkdir()
-            (stale_cache / "a").write_text("x", encoding="utf-8")
-
-            with (open_deploy / "log.txt").open("r", encoding="utf-8"), \
-                    mock.patch.dict(os.environ, {"COVEY_DATA_HOME": str(data), "COVEY_TMPDIR": str(extra_tmp)}):
-                plan = maintain(state, apply=True, backup=False, now=later)
-
-            self.assertEqual([Path(p).name for p in plan["remove_deploy_runs"]], ["20261101-old"])
-            self.assertFalse(old_deploy.exists())
-            self.assertTrue(locked_deploy.is_dir())
-            self.assertTrue(open_deploy.is_dir())
-            self.assertTrue(fresh_deploy.is_dir())
-            self.assertFalse(stale_cache.exists())
-
-            # apply() also re-checks deploy.lock even when a stale plan listed the locked run dir.
-            stale_plan = {"remove_deploy_runs": [str(locked_deploy)]}
-            with mock.patch.dict(os.environ, {"COVEY_DATA_HOME": str(data)}):
-                maintenance_rules.DEPLOY_RUNS.apply(maintenance_rules.Run(state, later, 30), stale_plan)
-            self.assertTrue(locked_deploy.is_dir())
-            self.assertEqual(stale_plan["remove_deploy_runs"], [])
-
-            # Shared system roots (like /tmp) are never scanned by Temporary even if misconfigured.
-            with mock.patch.dict(os.environ, {"COVEY_TMPDIR": "/tmp"}):
-                tmp_plan = maintain(state, apply=False, backup=False, now=later)
-            self.assertFalse(any(Path(p).parent == Path("/tmp").resolve() for p in tmp_plan["remove_temporary"]))
-
-    # The guards are what this checks, not git's speed: under a full parallel run on a loaded machine one git check
-    # took over the rule's 5 seconds, its worktree was kept as the rule intends, and the test failed.
-    @mock.patch("covey.core.maintenance_rules._WORKTREE_GIT_TIMEOUT", 120)
-    def test_worktrees_maintenance_guards_active_dirty_unmerged_locked_and_revisit(self):
-        import subprocess
-        import time
-        from covey.core import bg, maintenance_rules
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp).resolve()
-            state = root / "state"
-            wt_root = root / "worktrees"
-            repo = root / "repo"
-            self._init_repo(repo)
-
-            clean_id = "11111111aaaa"
-            old_layout_id = "22222222bbbb"
-            dirty_id = "33333333cccc"
-            unmerged_id = "44444444dddd"
-            running_id = "55555555eeee"
-            recent_id = "66666666ffff"
-            locked_id = "777777770000"
-            revisit_id = "888888881111"
-            bg_id = "999999992222"
-
-            # clean_id uses a 3-day-old hot record; old_layout_id uses a >30-day record that ArchiveJobs archives
-            # before Worktrees.apply() runs, verifying both hot and archived ended topics are reclaimed cleanly.
-            three_days_ago = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 3 * 86400))
-            self._stamp_job(state, f"job-{clean_id}", clean_id, status="done", updated_at=three_days_ago)
-            for tid in (old_layout_id, dirty_id, unmerged_id, locked_id, revisit_id, bg_id):
-                self._stamp_job(state, f"job-{tid}", tid, status="done", updated_at="2026-10-01T00:00:00Z")
-            self._stamp_job(state, f"job-{running_id}", running_id, status="running", updated_at="2026-10-01T00:00:00Z")
-            now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            self._stamp_job(state, f"job-{recent_id}", recent_id, status="done", updated_at=now_iso)
-
-            # Pending revisit and active bg command keep otherwise ended topics' worktrees.
-            (state / "revisits").mkdir(parents=True)
-            (state / "revisits" / f"{revisit_id}.json").write_text(
-                json.dumps({"topic_id": revisit_id, "state": "pending"}), encoding="utf-8")
-            bg.change_topic_record(
-                state, bg_id,
-                lambda _cur: bg.TopicBgRecord(
-                    topic_id=bg_id, chat_id="oc_owner",
-                    items=(bg.BgCommand(
-                        id="bg-dead01", kind=bg.KIND_MANAGED, label="eval", command=("python3", "eval.py"),
-                        command_text="python3 eval.py", cwd=str(root), log_path=str(root / "out.log"),
-                        task_dir=str(state / "runs" / "r1"), pid=99991, start_ticks="1", boot_id="b",
-                        pgid=99991, started_at=1.0, state=bg.STATE_RUNNING,
-                    ),),
-                ),
-            )
-
-            clean_wt = wt_root / f"T101-{clean_id[:8]}" / "repo"
-            old_wt = wt_root / f"repo-20261001-{old_layout_id[:8]}"
-            dirty_wt = wt_root / f"T103-{dirty_id[:8]}" / "repo"
-            unmerged_wt = wt_root / f"T104-{unmerged_id[:8]}" / "repo"
-            running_wt = wt_root / f"T105-{running_id[:8]}" / "repo"
-            recent_wt = wt_root / f"T106-{recent_id[:8]}" / "repo"
-            locked_wt = wt_root / f"T107-{locked_id[:8]}" / "repo"
-            revisit_wt = wt_root / f"T108-{revisit_id[:8]}" / "repo"
-            bg_wt = wt_root / f"T109-{bg_id[:8]}" / "repo"
-            read_wt = wt_root / "_read" / "repo" / "abcdef123456"
-
-            for idx, wt in enumerate((clean_wt, old_wt, dirty_wt, unmerged_wt, running_wt, recent_wt,
-                                      locked_wt, revisit_wt, bg_wt), start=1):
-                wt.parent.mkdir(parents=True, exist_ok=True)
-                subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "-b", f"topic/t{idx}", str(wt)],
-                               check=True)
-            read_wt.parent.mkdir(parents=True, exist_ok=True)
-            subprocess.run(["git", "-C", str(repo), "worktree", "add", "-q", "--detach", str(read_wt), "HEAD"],
-                           check=True)
-
-            # Dirty uncommitted file.
-            (dirty_wt / "uncommitted.txt").write_text("keep me", encoding="utf-8")
-            # Clean working tree but unmerged commit ahead of main.
-            (unmerged_wt / "feature.txt").write_text("not merged yet\n", encoding="utf-8")
-            subprocess.run(["git", "-C", str(unmerged_wt), "add", "feature.txt"], check=True)
-            subprocess.run(["git", "-C", str(unmerged_wt), "commit", "-q", "-m", "unmerged work"], check=True)
-            # Locked worktree.
-            subprocess.run(["git", "-C", str(repo), "worktree", "lock", str(locked_wt)], check=True)
-
-            with mock.patch.dict(os.environ, {"COVEY_WORKTREE_ROOT": str(wt_root)}):
-                plan = maintain(state, apply=True, backup=False)
-
-            self.assertEqual(sorted(Path(p).resolve() for p in plan["remove_worktrees"]),
-                             sorted([clean_wt.resolve(), old_wt.resolve()]))
-            self.assertFalse(clean_wt.exists())
-            self.assertFalse(clean_wt.parent.exists())
-            self.assertFalse(old_wt.exists())
-            for kept in (dirty_wt, unmerged_wt, running_wt, recent_wt, locked_wt, revisit_wt, bg_wt, read_wt):
-                self.assertTrue(kept.is_dir(), f"{kept.name} must not be removed")
-
-            # Once unmerged commit IS merged into main, apply() removes it; if topic restarts first, apply() skips it.
-            subprocess.run(["git", "-C", str(repo), "merge", "-q", "--ff-only", "topic/t4"], check=True)
-            with mock.patch.dict(os.environ, {"COVEY_WORKTREE_ROOT": str(wt_root)}):
-                preview = maintain(state, apply=False, backup=False)
-            self.assertEqual([Path(p).resolve() for p in preview["remove_worktrees"]], [unmerged_wt.resolve()])
-            # Topic gets a new running job before apply(): apply() must abort removal.
-            self._stamp_job(state, f"job-{unmerged_id}-2", unmerged_id, status="running", updated_at=now_iso)
-            with mock.patch.dict(os.environ, {"COVEY_WORKTREE_ROOT": str(wt_root)}):
-                maintenance_rules.WORKTREES.apply(maintenance_rules.Run(state, time.time(), 30), preview)
-            self.assertTrue(unmerged_wt.is_dir())
-            self.assertEqual(preview["remove_worktrees"], [])

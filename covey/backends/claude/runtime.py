@@ -11,27 +11,26 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-
 import subprocess
 import time
 import uuid
 
-from covey.backends.claude.argv import RemoteConfigError, remote_turn_files, stream_argv, subagents_dir, turn_env
+from covey.backends.claude import redaction
+from covey.backends.claude.argv import (CONTEXT_FILE, RemoteConfigError, remote_turn_files, stream_argv,
+                                        subagents_dir, turn_env)
 from covey.backends.claude.compaction import compact_before_turn
 from covey.backends.claude.completion import ClaudeReplyState, result_failure
 from covey.backends.claude.control import ClaudeControl
 from covey.backends.claude.events import ClaudeEventAdapter
 from covey.backends.claude.hooks import TurnHooks
-from covey.backends.claude.policy import tail_safety_signal
-from covey.backends.claude.process import (ClaudeProcess, IMAGE_FRAME, QueueNotes, failure_event, said_words,
-                                           save_transport_details, transport_error, transport_failure_details)
-from covey.backends.claude.sessions import ClaudeSessionStore, claude_projects_root
+from covey.backends.claude.process import (ClaudeProcess, IMAGE_FRAME, failure_event, said_words,
+                                            save_transport_details, transport_error, transport_failure_details)
 from covey.core.attachments import MAX_IMAGE_BYTES, read_images
-from covey.core.failure import said_of
 from covey.core.completion import CompletionBudget
-from covey.core.harness import JobCancelled
+from covey.core.failure import said_of
+from covey.core.harness import JobCancelled, turn_context_note
+from covey.core.state import write_private_text
 from covey.core.model_policy import policy_where, stop_detail, tolerated_line
-from covey.core.process import device_of
 
 # Seconds the CLI has to exit once its output ends; still running then, the run failed (process_exit).
 EXIT_AFTER_EOF = 3
@@ -181,6 +180,16 @@ def settle_subtasks(adapter, ctx, session_id, env):
         return
 
 
+def system_prompt(request, *, remote_rules: str = "") -> str:
+    """What ``--append-system-prompt`` adds: the rules and the line naming the turn's context file; '' without rules."""
+    base = ""
+    if request.instructions:
+        base = request.instructions + "\n\n" + turn_context_note(request.context.session_path.parent / CONTEXT_FILE)
+    if remote_rules:
+        return (base.rstrip("\n") + "\n\n" + remote_rules) if base else remote_rules
+    return base
+
+
 class _Uncounted:
     """No turn's usage: an idle compaction's request is counted nowhere."""
 
@@ -189,17 +198,10 @@ class _Uncounted:
         return None
 
 
-def _with_remote_rules(instructions: str, remote_rules: str) -> str:
-    base = str(instructions or "")
-    if remote_rules:
-        return (base.rstrip("\n") + "\n\n" + remote_rules) if base else remote_rules
-    return base
-
-
 def compact_only(backend, request, env):
-    """``compact_before_turn`` with no turn after it (the butler's idle compaction, app/butler/idle_compaction.py): the
-    claude process the turn would start (its argv, environment and, in ``request.context``, the relay an extension's
-    hook gave it), its step and events dropped. Whether the session was compacted; ``request.inputs.cancel_event``
+    """``compact_before_turn`` with no turn after it (the butler's idle compaction, app/idle_compaction.py): the
+    claude process the turn would start (its argv, environment and, in ``request.context``, the term relay of a
+    redacted topic), its step and events dropped. Whether the session was compacted; ``request.inputs.cancel_event``
     stops it (JobCancelled), as the task's deadline does."""
     ctx = request.context
     with remote_turn_files(ctx, read_only=True) as (target, remote_files):
@@ -208,7 +210,7 @@ def compact_only(backend, request, env):
 
         def spawn():
             return ClaudeProcess(
-                stream_argv(backend, ctx, request.session_id, instructions=_with_remote_rules(request.instructions, rules),
+                stream_argv(backend, ctx, request.session_id, instructions=system_prompt(request, remote_rules=rules),
                             remote_files=remote_files),
                 ctx, child, cancel=request.inputs.cancel_event, observe=request.observers.process,
             )
@@ -247,14 +249,11 @@ def run_stream(backend, request, env):
         return False
 
     adapter = ClaudeEventAdapter(emit)
-    compact_window = ctx.options.get("auto_compact_window")
-    if type(compact_window) is int and compact_window > 0:
-        adapter.usage.compact_window = compact_window
     tolerated = []  # Where the subagent's refusal let through was (core/model_policy.py policy_where).
 
     def on_policy(signal, let_through):
         """A refusal as it comes (ClaudeReplyState.accept): a subagent's first is a 执行过程 line and the record's
-        (``policy_tolerated``, app/clicks/interaction.py); one that stops the turn gets its words for the stop."""
+        (``policy_tolerated``, app/interaction.py); one that stops the turn gets its words for the stop."""
         try:
             where = adapter.policy_where(signal)
         except Exception:  # noqa: BLE001 - words only: the stop or the let-through stands without them
@@ -272,45 +271,44 @@ def run_stream(backend, request, env):
     remote_rules = ""
     remote_error = ""
     remote_stack = contextlib.ExitStack()
-    pre_turn_offset = 0
-    turn_started_at = time.time()
+
+    session_touched = False
 
     def spawn():
         return ClaudeProcess(
-            stream_argv(backend, ctx, session_id, instructions=_with_remote_rules(request.instructions, remote_rules),
+            stream_argv(backend, ctx, session_id, instructions=system_prompt(request, remote_rules=remote_rules),
                         remote_files=remote_files),
             ctx, child_env, cancel=request.inputs.cancel_event, observe=request.observers.process,
         )
+
+    def spawn_for_compact():
+        nonlocal session_touched
+        session_touched = True
+        return spawn()
+
     try:
         checkpoint_path = request.inputs.checkpoint_path if request.inputs else ""
         target, remote_files = remote_stack.enter_context(remote_turn_files(ctx, checkpoint_path=checkpoint_path))
         if target is not None:
             child_env = turn_env(ctx, env, remote_target=target)
             remote_rules = remote_files.rules_text()
-        compact_before_turn(request, env, spawn, emit, flush_events, adapter.usage)
-        if session_id and not device_of(ctx):
-            existing = ClaudeSessionStore(claude_projects_root(child_env)).locate(ctx.workdir, session_id)
-            if existing is not None:
-                try:
-                    pre_turn_offset = existing.stat().st_size
-                except OSError:
-                    pre_turn_offset = 0
+        compact_before_turn(request, env, spawn_for_compact, emit, flush_events, adapter.usage)
         process = spawn()
         stage = "initialize"
         hooks = TurnHooks(ctx)  # The subagents' rules, the Bridge's tools refused to them, the butler's one reminder.
-        queue = QueueNotes(emit, flush_events)
-        process.initialize(hooks.registration(), on_queue=queue)
-        queue.end()
+        process.initialize(hooks.registration())
         control = ClaudeControl(process, state, emit, hooks)
         control.foreground = adapter.foreground_commands
         for row in process.prelude:
             state.accept(row)
         request.observers.control(control)
         stage = "build_input"
-        content = image_content(request.inputs.attachments, prompt)
-        turn_started_at = time.time()
-        adapter.usage.arm(turn_started_at)
+        if request.user_message is not None:
+            write_private_text(ctx.session_path.parent / CONTEXT_FILE, prompt)
+        content = image_content(request.inputs.attachments, prompt if request.user_message is None else request.user_message)
+        adapter.usage.arm(time.time())
         stage = "send_input"
+        session_touched = True
         control.prompt_id = str(uuid.uuid4())
         control.send_user(content, control.prompt_id)
         stage = "receive_events"
@@ -335,24 +333,7 @@ def run_stream(backend, request, env):
     finally:
         failure, cleanup, rc = close_stream(request, process, control, emit, flush_events, failure, rc)
         remote_stack.close()
-    # On mid-stream drop or failed run without a verified reply, inspect the bounded tail of the current turn's JSONL
-    # (<=128 KB / <=64 lines, never crossing into earlier turns) to short-circuit implicit safety-filter drops.
-    if (not device_of(ctx) and state.session_id and state.policy_event is None and state.candidate is None
-            and not request.inputs.cancel_event.is_set()
-            and (failure is not None or state.result is None or result_failure(state.result)[0] != "completed")):
-        transcript = ClaudeSessionStore(claude_projects_root(child_env)).locate(ctx.workdir, state.session_id)
-        if transcript is not None:
-            signal, token = tail_safety_signal(
-                transcript,
-                min_offset=pre_turn_offset,
-                turn_inputs=state.inputs,
-                started_at=turn_started_at,
-            )
-            if signal is not None:
-                state.policy_event = signal
-                state.policy_detail = f"回答中途被上游内容安全审查拦下（{token}），已立即停止重试"
-                failure = ("cancelled", "policy_" + signal["kind"])
-    result = state.finish(rc, cleanup=cleanup, failure=failure, stopped=stopped)
+    result = state.finish(rc, cleanup=cleanup, failure=failure, stopped=stopped, session_untouched=not session_touched)
     if remote_error and result.is_error and not result.backend_said:
         result = dataclasses.replace(result, backend_said=remote_error)
     if result.is_error and not result.backend_said and result.outcome is not None and result.outcome.status == "failed":
@@ -366,6 +347,9 @@ def run_stream(backend, request, env):
     if diagnosis is not None:
         emit("backend_failure", diagnosis)
     settle_subtasks(adapter, ctx, state.session_id, env)
+    redacted = redaction.turn_event(ctx)
+    if redacted is not None:
+        emit("redaction", redacted)
     emit("trace_finished", {})
     flush_events()
     return result

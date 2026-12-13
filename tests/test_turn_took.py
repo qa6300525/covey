@@ -14,10 +14,10 @@ from unittest import mock
 from support.fake_backends import RecordingBackend
 from support.world import TopicFixture
 
-from covey.app.turns import answer_cards
-from covey.app.clicks.cards import Cards
-from covey.app.clicks.task_card import StreamingReply
-from covey.app.turns.recovery_cards import asked_took
+from covey.app import answer_cards
+from covey.app.cards import Cards
+from covey.app.task_card import StreamingReply
+from covey.app.recovery_cards import asked_took
 from covey.cards.answer_card import output_parts
 from covey.cards.task_figures import figure_cells
 from covey.core import butler, metrics
@@ -62,7 +62,7 @@ class EveryCardTest(unittest.TestCase):
         self.assertEqual(figure_cells(SNAPSHOT, Cards._took(job, SNAPSHOT))[0], ("用时", "1分30秒", ""))
 
     def test_the_status_card_reads_the_record_s_timings(self):
-        from covey.app.panels import status_cards
+        from covey.app import status_cards
 
         record = {"timings": dict(TIMINGS)}
         self.assertEqual(status_cards.ended(record), FINISHED)
@@ -85,7 +85,7 @@ class EveryCardTest(unittest.TestCase):
 
     def test_running_it_counts_from_the_backend_request(self):
         job = types.SimpleNamespace(timings={"backend_requested": REQUESTED}, backend_process=None, tool_trace=None,
-                                    backend_retry={}, backend_queue={}, native_question_active=False)
+                                    backend_retry={}, native_question_active=False)
         monitor = TaskMonitor(job, Path("/nonexistent/checkpoint.json"), None, None, None, None, None,
                               clock=lambda: 5.0, wall=lambda: REQUESTED + 125)
         facts, _ = monitor.facts(7.0)
@@ -99,8 +99,7 @@ class WordsTest(unittest.TestCase):
     """The state words are defined once (core/turn_words.py, C10) and read as before."""
 
     def test_every_reader_takes_the_one_table(self):
-        from covey.app.panels import overview, status_cards
-        from covey.app.butler import butler as butler_app, butler_tools
+        from covey.app import butler as butler_app, butler_tools, overview, status_cards
         from covey.cards import overview as overview_card, question_cards, review
         from covey.core import longtask, turn_words
 

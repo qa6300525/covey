@@ -12,7 +12,7 @@ from unittest import mock
 
 from support.world import TopicFixture, wait_for
 from covey.core import run_dir as rd
-from covey.app.turns import policy_guard, runner_spawn
+from covey.app import policy_guard, runner_spawn
 from covey.backends.claude.policy import policy_signal
 from covey.core.jobs import find_job_record, upsert_job_record
 from covey.core.policy_feed import digest, match_task
@@ -20,7 +20,7 @@ from covey.core.policy_process import stop_tree
 from covey.core.process import process_identity
 from covey.core.state import write_json, read_json
 from covey.core.session_guard import session_is_blocked, claim_native_session, finish_native_session
-from covey.app.turns.outbox import retry_label
+from covey.app.outbox import retry_label
 from covey.feishu.transport import Failure, set_failure
 
 # A policy source is any read-only adapter named in policy-source.json: given the cursor on stdin, it prints one
@@ -93,13 +93,7 @@ class PolicySourceTests(unittest.TestCase):
             self.assertEqual(read_json(root / 'policy-source-state.json')['cursor'], {'offset': 7})
 
     def test_source_killed_by_signal_or_at_shutdown_is_not_a_failure(self):
-        import signal
         import threading
-        # An ignored signal stays ignored across exec: run under nohup (the deploy's test run started by a merge hook in
-        # the background) the stand-in source's `kill -HUP $$` would not end it. Its signals as a service gives them.
-        for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM):
-            if signal.getsignal(number) == signal.SIG_IGN:
-                self.addCleanup(signal.signal, number, signal.signal(number, signal.SIG_DFL))
         for command, stopping, failed in ((['/bin/sh', '-c', 'kill -TERM $$'], False, False),
                                           (['/bin/sh', '-c', 'kill -INT $$'], False, False),
                                           (['/bin/sh', '-c', 'kill -HUP $$'], False, False),
@@ -132,7 +126,7 @@ class ToleratedRefusalLineTests(unittest.TestCase):
             job = make_job(progress=SimpleNamespace(card_id='card_test'))
             key = job.message_id
             upsert_job_record(Path(tmp), key, job_id=job.job_id, backend='claude', status='running')
-            text = '子代理「标注第 1 块」在读 chunk01.txt 第 1201–1600 行时被拦（前沿模型类），主任务继续'
+            text = '子代理「标注第 1 块」在读 chunk01.txt 第 1201–1600 行时被拦（frontier_llm），主任务继续'
             app.interaction.structured_harness_event(ctx, job, 'policy_tolerated', {
                 'event': event('refusal', 'frontier_llm', 'toolu_1', evidence='refusal_stop'),
                 'where': '子代理「标注第 1 块」在读 chunk01.txt 第 1201–1600 行时', 'text': text}, None)
@@ -202,8 +196,8 @@ time.sleep(300)
         self.assertEqual(record['status'], 'cancelled')
         self.assertTrue(record['delivery_ok'])
         self.assertEqual(retry_label(record), '')
-        self.assertIn('前沿模型类', record['final_text'])
-        self.assertIn('本轮已停止：主任务被拦（前沿模型类）。这是本任务第 2 次被拦（之前一个子代理被拦过一次）',
+        self.assertIn('frontier_llm', record['final_text'])
+        self.assertIn('本轮已停止：主任务被拦（frontier_llm）。这是本任务第 2 次被拦（之前一个子代理被拦过一次）',
                       record['final_text'])
         self.assertEqual(self.app.messenger.send_message.call_count, 1)
         self.assertEqual(policy_guard.claim(self.ctx.state_dir, row, record), 'already_stopped')
@@ -284,7 +278,7 @@ time.sleep(300)
         self.replay_feed(True)
 
     def test_one_subagent_refusal_seen_by_the_stream_and_the_source_is_let_through_once(self):
-        """C1: the task's stream let a subagent's refusal through (app/clicks/interaction.py records it); the policy source's
+        """C1: the task's stream let a subagent's refusal through (app/interaction.py records it); the policy source's
         report of the same refusal is that one, in either order. A second refusal stops the task."""
         state = self.ctx.state_dir
         refused = event('refusal', 'frontier_llm', 'toolu_child', evidence='refusal_stop')

@@ -1,7 +1,6 @@
 """Local launch choices; slow native catalog probes never run on card clicks."""
 from __future__ import annotations
 
-import logging
 import re
 import threading
 import time
@@ -9,11 +8,12 @@ from pathlib import Path
 from typing import NamedTuple
 
 from covey.core.harness import backend_capabilities
+from covey.core.loops import every
 from covey.core.model_names import readable_model
-from covey.core import budgets, gateways, plugin_cache
-from covey.core.providers import RETIRED_PREFIXES, menu_name, missing_gateway, own_account, provider_of, providers
+from covey.core import gateways, model_health
+from covey.core.providers import RETIRED_PREFIXES, menu_name, provider_of
 from covey.core.roster import NAMES
-from covey.core.state import Unreadable, read_for_write, read_json, read_object, write_json
+from covey.core.state import read_json, read_object, write_json
 
 def spelled(text):
     return re.sub('[-_ ]+', ' ', text.lower())
@@ -30,37 +30,45 @@ def readable_names(models):
             for model, row in models.items()}
 
 
-def gateway_names(harness, models):
-    """Strip `` (<gateway.display>)`` from unified gateway entries for ``harness`` and humanize bare id names."""
+def codex_names(models):
+    """Codex's models read like the others: its gateways' ones ("gpt-6-astra (Acme)") and its own ones that only spell
+    out their id ("GPT-6-Luna", which reads oddly next to the same model from another gateway) as "GPT-6 Astra", "GPT-6 Luna"."""
     rows = {}
-    among = gateways.for_harness(harness)
     for model, row in models.items():
-        gateway = gateways.for_model(harness, model, among)
+        gateway = gateways.for_model('codex', model)
         bare = model.removeprefix(gateway.prefix) if gateway else model
         name = str(row.get('display_name') or bare)
         if gateway:
             name = name.removesuffix(f' ({gateway.display})')
-        rows[model] = {**row, 'display_name': readable_name(bare, name) if (gateway or harness == 'codex') else name}
+        rows[model] = {**row, 'display_name': readable_name(bare, name)}
     return rows
 
 
-def codex_names(models):
-    """Codex's models read like the others: its gateways' ones ("gpt-6-astra (Acme)") and its own ones that only spell
-    out their id ("GPT-6-Luna", which reads oddly next to the same model from another gateway) as "GPT-6 Astra", "GPT-6 Luna"."""
-    return gateway_names('codex', models)
+CLAUDE_TIER_ALIASES = frozenset({'default', 'opus', 'sonnet', 'haiku', 'fable'})
 
 
 def claude_names(models):
-    """Claude Code names a gateway's models "Claude Opus 5"; they read "Opus 5" like its own entries
-    (Claude · Opus 5 next to Claude · Opus 5.5, not Claude · Claude Opus 5)."""
-    rows = gateway_names('claude', models)
-    return {model: {**row, 'display_name': str(row.get('display_name') or model).removeprefix('Claude ')}
-            for model, row in rows.items()}
-
-
-def agy_names(models):
-    """Antigravity gateway models strip their `` (<gateway.display>)`` suffix and humanize raw ids; native rows stay as-is."""
-    return gateway_names('agy', models)
+    """Format Claude Code's catalog entries:
+    - When multi-route ``modelPicker`` entries (``Model · Route``) are present, hide duplicate built-in tier aliases
+      (``default``, ``opus``, ``sonnet``, ``haiku``, ``fable``) and keep full model + route names aligned with Codex/AGY
+      (normalizing bare hyphenated model prefixes like ``GPT-6.2-Sol · Codex`` → ``GPT-6.2 Sol · Codex``).
+    - For plain single-gateway catalogs without ``·`` route labels, keep ``Claude Opus 5`` → ``Opus 5`` while never
+      truncating compound brand names such as ``Claude Share ...`` or ``Claude Code ...``."""
+    has_routed = any(' · ' in str(row.get('display_name') or '') for row in models.values())
+    rows = {}
+    for model, row in models.items():
+        if has_routed and model in CLAUDE_TIER_ALIASES:
+            continue
+        name = str(row.get('display_name') or model)
+        bare = re.sub(r'\[[^\]]*\]$', '', model.rsplit('/', 1)[-1])
+        if ' · ' in name:
+            head, sep, tail = name.partition(' · ')
+            rows[model] = {**row, 'display_name': readable_name(bare, head) + sep + tail}
+        elif not has_routed and name.startswith('Claude ') and not name.startswith(('Claude Share ', 'Claude Code ')):
+            rows[model] = {**row, 'display_name': name.removeprefix('Claude ')}
+        else:
+            rows[model] = {**row, 'display_name': readable_name(bare, name)}
+    return rows
 
 
 def catalog_changed(choice, live):
@@ -80,7 +88,7 @@ def run_choice(choice, effort):
 
 
 # The model selects' Harness blocks, the owner's most used first; a Harness not
-# listed follows in roster order (an extension's Harness where its manifest puts it). The models a chat chose lately come before these blocks (app/launch/model_usage.py).
+# listed follows in roster order (an extension's Harness where its manifest puts it). The models a chat chose lately come before these blocks (app/model_usage.py).
 MENU_ORDER = ('claude',)
 
 
@@ -90,13 +98,15 @@ def harness_rank(name):
 
 def first_models(models, first):
     """``models`` with those ``first`` names (harnesses.json's ``models_first`` for the Harness) first, in that
-    order, the rest as they were. A name is an entry's model id or one of its presets."""
+    order, the rest as they were. A name is an entry's model id (with or without ``[1m]``) or one of its presets."""
     if not first:
         return models
     def rank(item):
         model, row = item
-        names = {model, *(row.get('presets') or {}).values()}
-        return next((i for i, name in enumerate(first) if name in names), len(first))
+        bare = re.sub(r'\[[^\]]*\]$', '', model)
+        names = {model, bare, *(row.get('presets') or {}).values()}
+        return next((i for i, name in enumerate(first) if name in names or re.sub(r'\[[^\]]*\]$', '', name) in names),
+                    len(first))
     return dict(sorted(models.items(), key=rank))
 
 
@@ -122,7 +132,7 @@ CATALOG_FILTERS = {
                             view=claude_names),
     'dsh': CatalogFilter(view=readable_names),
     'codex': CatalogFilter(view=codex_names),
-    'agy': CatalogFilter(view=agy_names),
+    'pi': CatalogFilter(view=codex_names),
 }
 
 
@@ -148,82 +158,10 @@ FRESH = 900  # Seconds a catalog its Harness last answered with is offered.
 KEEP_UNANSWERED = 3600
 
 
-def _cached_gateway_model_ids(state_dir, gw, harness_name: str) -> set[str]:
-    """Model ids a ready gateway's saved native-models cache currently offers to ``harness_name``."""
-    if not gw or not gateways.ready(gw):
-        return set()
-    proto, _bridged = gw.wire_for(harness_name)
-    if not proto:
-        return set()
-    saved = read_object(state_dir / 'native-models' / (gw.name + '.json'))
-    rows = saved.get('rows')
-    if not isinstance(rows, list):
-        return set()
-    ids: set[str] = set()
-    for row in rows:
-        if not isinstance(row, dict) or row.get('hidden') or row.get('status') in ('deprecated', 'removed'):
-            continue
-        raw_id = row.get('id')
-        if isinstance(raw_id, str) and raw_id.strip():
-            mid = raw_id.strip()
-        else:
-            raw_slug = row.get('slug')
-            mid = raw_slug.strip() if isinstance(raw_slug, str) and raw_slug.strip() else ''
-        if not mid:
-            continue
-        listed = row.get('supported_protocols')
-        named = [raw for raw in [row.get('protocol'), *(listed if isinstance(listed, list) else ())]
-                 if isinstance(raw, str) and raw.strip()]
-        if named:
-            if proto not in {gateways.normalize_protocol(raw) for raw in named}:
-                continue
-        elif gw.protocol_mode == 'default':
-            if gw.protocols and proto not in gw.protocols:
-                continue
-        else:
-            continue
-        ids.add(mid)
-    return ids
-
-
-def _prune_gateway_models(ctx, harness_name: str) -> None:
-    """Drop stale entries of emptied, unready or removed gateways from ``launch-models/<harness>.json``."""
-    path = ctx.state_dir / 'launch-models' / (harness_name + '.json')
-    try:
-        saved = read_for_write(path)
-    except Unreadable:
-        return
-    models = saved.get('models')
-    if not isinstance(models, dict) or not models:
-        return
-    if harness_name == 'dsh':
-        live = _cached_gateway_model_ids(ctx.state_dir, gateways.dsh_gateway(), 'dsh')
-        kept = {m: row for m, row in models.items() if m in live}
-    else:
-        live_by_gw: dict[str, set[str]] = {}
-        kept = {}
-        for model, row in models.items():
-            gw = gateways.for_model(harness_name, model)
-            if gw is not None:
-                if gw.name not in live_by_gw:
-                    live_by_gw[gw.name] = _cached_gateway_model_ids(ctx.state_dir, gw, harness_name)
-                if model[len(gw.prefix):] not in live_by_gw[gw.name]:
-                    continue
-            elif '/' in model and missing_gateway(harness_name, model):
-                continue
-            kept[model] = row
-    if kept != models:
-        write_json(path, {'updated_at': time.time(), 'models': kept}, ensure_ascii=False)
-
-
 def refresh_catalog(app, ctx):
     refresh = getattr(app.backend, 'refresh_model_catalog', None)
-    try:
-        catalog = refresh(ctx) if callable(refresh) else app.models.backend_model_catalog(ctx)
-    except ValueError:
-        _prune_gateway_models(ctx, app.spec.name)
-        raise
-    if not isinstance(catalog, dict):
+    catalog = refresh(ctx) if callable(refresh) else app.models.backend_model_catalog(ctx)
+    if not isinstance(catalog, dict) or not catalog:
         raise ValueError('模型目录暂不可用')
     clean = {}
     for model, row in catalog.items():
@@ -238,47 +176,27 @@ def refresh_catalog(app, ctx):
                   if isinstance(r.get('effort'), str) and r['effort'] and isinstance(r.get('provider'), str)}
         recommend = getattr(app.backend, 'recommended_reasoning_effort', None)
         recommendation = recommend(ctx, model, levels) if callable(recommend) else ''
-        # Registered as core/budgets.py keeps them: ``levels`` from the lowest up, ``recommended`` the level a choice nobody
-        # made starts at on every card, page and background call; ``default`` is the catalog's own, as it reported it.
-        clean[model] = {'display_name': row.get('display_name') or model, **budgets.register(levels, recommendation),
-                        'default': row.get('default_reasoning_level') or '', **({'family': family} if family else {})}
+        clean[model] = {'display_name': row.get('display_name') or model,
+                        'levels': levels, 'default': row.get('default_reasoning_level') or '', 'recommended': recommendation,
+                        **({'family': family} if family else {})}
     write_json(ctx.state_dir / 'launch-models' / (app.spec.name + '.json'), {'updated_at': time.time(), 'models': clean},
                ensure_ascii=False)
     return clean
 
 
-SLOW_MENU = 0.2  # Seconds past which a model menu's build says where its time went, one line.
-
-
 def available_models(topics, ctx):
-    """Launchable models by route key in a fixed order: a block per Harness in MENU_ORDER, each in its
-    catalog's order but the Harness's ``models_first`` (harnesses.json) ahead. The launch and 换配置 cards list
-    them by the chat's recent use first (app/model_usage.ranked); models nobody chose lately keep this order.
-
-    A task card, the web page's settings and every model select build it. ``providers()`` is worked out once for it, not
-    for each entry: each asks the plugin cache for the gateways and the ACP agents (core/plugin_cache.py), and a menu of
-    eighty-odd entries asked it hundreds of times. A build past SLOW_MENU logs how many Harnesses and entries it went
-    through and what it asked of the plugin cache."""
-    started = time.monotonic()
-    with plugin_cache.tallied() as tally:
-        result = _menu(topics, ctx, providers())
-    spent = time.monotonic() - started
-    if spent >= SLOW_MENU:
-        topics.runtime.log(f'model menu built in {spent * 1000:.0f}ms: harnesses={len(topics.apps)} entries={len(result)} '
-                           f'plugin_uses={tally.uses} stats={tally.stats} reused={tally.reused}')
-    return result
-
-
-def _menu(topics, ctx, table):
+    """Launchable models by route key in a fixed order: in ``enabled_harnesses`` order when explicitly configured in
+    harnesses.json, else MENU_ORDER, each in its catalog's order with ``models_first`` ahead."""
     result = {}
-    for name in sorted(list(topics.apps), key=harness_rank):
-        app = topics.apps.get(name)
-        if app is None:
-            continue
+    order = list(topics.apps) if getattr(topics, 'explicit_order', False) else sorted(topics.apps, key=harness_rank)
+    for name in order:
+        app = topics.apps[name]
         # A Harness with work modes offers them with each model, its default first.
         modes = {'work_modes': list(app.backend.work_modes)} if getattr(app.backend, 'work_modes', ()) else {}
+        # A Harness that can redact offers the 敏感词脱敏 choice with each model (core/redaction.py).
         capabilities = backend_capabilities(app.backend, ctx)
-        # A Harness that can run the butler (its Bridge tools): the settings' 管家 rows offer it (cards/settings_rows.py).
+        modes = {**modes, 'redaction': True} if capabilities.redaction else modes
+        # A Harness that can run the butler (its Bridge tools), on the 设置 card's 管家 tab (cards/butler_panel.py).
         modes = {**modes, 'bridge_tools': True} if capabilities.bridge_tools else modes
         # One the Bridge compacts: the 管家 tab's 压缩阈值 counts only there.
         modes = {**modes, 'compaction': True} if capabilities.compaction else modes
@@ -295,43 +213,15 @@ def _menu(topics, ctx, table):
             continue  # Only freshly verified native catalogs are launchable.
         for model, row in models.items():
             # The route is part of the model choice, never inferred from a name.
-            provider = provider_of(name, model, table)
+            provider = provider_of(name, model)
             source = {'source': provider.name} if provider and provider.name else {}
             # The 换配置 card's Harness and provider selects group the entries by these (cards/switch_form.py).
             route = {'title': app.spec.title, 'provider': provider.key if provider else '',
-                     'provider_title': menu_name(provider, app.spec.title, table)}
+                     'provider_title': menu_name(provider, app.spec.title)}
+            health = model_health.badge(ctx.state_dir, name, model) if getattr(ctx, 'state_dir', None) else None
+            extra = {'health': health} if isinstance(health, dict) and health.get('state') != 'unknown' else {}
             result[name + ':' + model] = {**row, **source, 'harness': name, 'model': model,
-                                          'label': model_label(app.spec.title, {**row, **source}), **route, **modes}
-    return fold_same_account(result, table)
-
-
-def fold_same_account(result, table=None):
-    """``result`` with each Harness's own login shown once when another provider of it is the same account
-    (core/providers.py ``own_account``, T786): the own login's entries a folded gateway offers too (by name) leave the menu, the others are listed
-    under the gateway, so the provider select has one entry for the account. Their ids are unchanged: they still run on the
-    Harness's own login, which is that account; a topic on one runs as before. ``table``: core/providers.py ``providers()``
-    as the menu worked it out."""
-    table = providers() if table is None else table
-    for name in {entry['harness'] for entry in result.values()}:
-        names = own_account(name, table=table)
-        if not names:
-            continue
-        theirs = [entry for entry in result.values() if entry['harness'] == name and entry.get('provider') in names]
-        if not theirs:
-            continue
-        among = gateways.all_gateways()
-        offered = {gateway_free(str(entry.get('display_name') or ''), among) for entry in theirs}
-        first = theirs[0]
-        for key, entry in list(result.items()):
-            provider = provider_of(name, entry['model'], table)
-            if entry['harness'] != name or provider is None or provider.prefix:
-                continue  # Another Harness's, or a gateway's.
-            if gateway_free(str(entry.get('display_name') or ''), among) in offered:
-                del result[key]
-                continue
-            moved = {**entry, 'provider': first['provider'], 'provider_title': first['provider_title'],
-                     'source': first.get('source') or first['provider_title']}
-            result[key] = {**moved, 'label': model_label(str(entry.get('title') or name), moved)}
+                                          'label': model_label(app.spec.title, {**row, **source}), **route, **modes, **extra}
     return result
 
 
@@ -343,22 +233,10 @@ def model_label(title, row):
     return ' · '.join([title, *([str(row['source'])] if row.get('source') else []), str(row['display_name'])])
 
 
-def provider_name(choices, harness, model):
-    """The provider as ``model_label`` names it between the Harness and the model (Codex · Acme · GPT-6 Astra's Acme), so the
-    web page names a topic's model the way the selects do: its menu entry's ``source``, else, for a model the menu does not
-    list (a catalog not read yet, a budget preset's id), the provider its prefix names. '' for the Harness's own provider."""
-    entry = choices.get(f'{harness}:{model}')
-    if entry is not None:
-        return str(entry.get('source') or '')
-    provider = provider_of(harness, model)
-    return provider.name if provider else ''
-
-
-def gateway_free(name, among=None):
-    """``name`` without a gateway's " (display name)" suffix; ``among``: ``gateways.all_gateways()`` looked up once by a
-    caller freeing many names."""
-    return next((name.removesuffix(f' ({g.display})') for g in (gateways.all_gateways() if among is None else among)
-                 if name.endswith(f' ({g.display})')), name)
+def gateway_free(name):
+    """``name`` without a gateway's " (display name)" suffix."""
+    return next((name.removesuffix(f' ({g.display})') for g in gateways.all_gateways() if name.endswith(f' ({g.display})')),
+                name)
 
 
 def shown_model(state_dir, harness, model):
@@ -374,7 +252,10 @@ def shown_model(state_dir, harness, model):
     for key in (model, bare):
         row = rows.get(key)
         if isinstance(row, dict) and row.get('display_name'):
-            return gateway_free(str(row['display_name']).removeprefix('Claude '))
+            disp = gateway_free(str(row['display_name']))
+            if ' · ' not in disp and disp.startswith('Claude ') and not disp.startswith(('Claude Share ', 'Claude Code ')):
+                disp = disp.removeprefix('Claude ')
+            return disp
     family = re.fullmatch(r"claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?(?:-\d{8})?", bare)
     if family:
         return f"{family[1].capitalize()} {family[2]}" + (f".{family[3]}" if family[3] else "")
@@ -389,6 +270,15 @@ def note_unanswered(ctx, name):
         write_json(path, {**cached, 'unanswered_at': time.time()}, ensure_ascii=False)
 
 
+def end_unanswered(ctx, name):
+    """A definite refusal or an empty catalog ends the grace from an earlier unanswered probe."""
+    path = ctx.state_dir / 'launch-models' / (name + '.json')
+    cached = read_object(path)
+    if 'unanswered_at' in cached:
+        del cached['unanswered_at']
+        write_json(path, cached, ensure_ascii=False)
+
+
 def refresh_once(topics, app, ctx):
     """One background refresh of ``app``'s catalog; a failure is logged with its reason, none while the Bridge
     stops (its helper dies with it: <Backend>Catalog_helper_failed). An unexpected one is
@@ -400,101 +290,31 @@ def refresh_once(topics, app, ctx):
             return
         if isinstance(exc, RuntimeError):
             note_unanswered(ctx, app.spec.name)
+        elif isinstance(exc, ValueError):
+            end_unanswered(ctx, app.spec.name)
         topics.runtime.log(f'launch catalog unavailable harness={app.spec.name} error={type(exc).__name__} '
                            f'detail={" ".join(str(exc).split())[:80]}')
 
 
-CATALOG_REFRESH_SECONDS = 300
-FINGERPRINT_POLL_SECONDS = 5
-FINGERPRINT_MIN_GAP = 10.0
-SELF_HEAL_COOLDOWN = 60.0
+STARTUP_STAGGER = 35  # Delay initial CLI catalog probe on multi-harness startup when a fresh cache already exists.
 
 
-def _safe_fingerprint(app, ctx):
-    probe = getattr(app.backend, 'catalog_fingerprint', None)
-    if not callable(probe):
-        return None
+def _has_fresh_catalog(ctx, name: str) -> bool:
     try:
-        return probe(ctx)
-    except Exception as exc:  # noqa: BLE001 - fingerprint failure falls back to timed polling
-        logging.getLogger(__name__).warning('catalog fingerprint check failed harness=%s: %s', app.spec.name, exc)
-        return None
-
-
-def _wait_for_next_refresh(topics, name, app, ctx, last_fp, last_at: float) -> bool:
-    """Wait up to CATALOG_REFRESH_SECONDS; wake early when ``catalog_fingerprint`` changes. Returns True on stop."""
-    probe = getattr(app.backend, 'catalog_fingerprint', None)
-    if not callable(probe):
-        return topics.runtime.shutdown.wait(CATALOG_REFRESH_SECONDS)
-    deadline = time.monotonic() + CATALOG_REFRESH_SECONDS
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        if topics.runtime.shutdown.wait(min(FINGERPRINT_POLL_SECONDS, remaining)):
-            return True
-        if topics.apps.get(name) is not app:
-            return True
-        if time.monotonic() - last_at < FINGERPRINT_MIN_GAP:
-            continue
-        current = _safe_fingerprint(app, ctx)
-        if current is not None and current != last_fp:
-            topics.runtime.log(f'launch catalog fingerprint changed harness={name}; refreshing early')
-            return False
-
-
-def ensure_catalog_refresh(topics, name, app, trigger_now=True):
-    """Ensure a background refresh loop runs for ``app`` and optionally trigger an immediate refresh."""
-    ctx = app.harness.context
-    if ctx is None:
-        return
-    if getattr(app, '_catalog_refresh_topics', None) is not topics:
-        app._catalog_refresh_topics = topics
-
-        def refresh():
-            while not topics.runtime.shutdown.is_set() and topics.apps.get(name) is app:
-                refresh_once(topics, app, ctx)
-                last_at = time.monotonic()
-                last_fp = _safe_fingerprint(app, ctx)
-                if _wait_for_next_refresh(topics, name, app, ctx, last_fp, last_at):
-                    break
-
-        threading.Thread(target=refresh, daemon=True).start()
-        return
-    if trigger_now:
-        threading.Thread(target=refresh_once, args=(topics, app, ctx), daemon=True).start()
-
-
-def refresh_if_missing(topics, name: str, model: str) -> bool:
-    """Trigger an immediate background refresh when a turn succeeds on a model missing from the saved cache."""
-    model = str(model or '').strip()
-    if not name or not model or topics.runtime.shutdown.is_set():
+        cached = read_json(ctx.state_dir / 'launch-models' / (name + '.json'))
+        return bool(cached.get('models')) and 0 <= time.time() - cached['updated_at'] <= FRESH - 60
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return False
-    app = topics.apps.get(name)
-    if app is None or getattr(app, '_catalog_refresh_topics', None) is not topics:
-        return False
-    ctx = getattr(getattr(app, 'harness', None), 'context', None)
-    if ctx is None or not getattr(ctx, 'state_dir', None):
-        return False
-    saved = read_object(Path(ctx.state_dir) / 'launch-models' / f'{name}.json').get('models')
-    bare = re.sub(r'\[[^\]]*\]$', '', model)
-    if isinstance(saved, dict) and (
-        model in saved
-        or bare in saved
-        or any(isinstance(row, dict) and isinstance(row.get('family'), dict) and model in row['family'].values()
-               for row in saved.values())
-    ):
-        return False
-    now = time.monotonic()
-    last = float(getattr(app, '_catalog_self_heal_at', 0.0) or 0.0)
-    if last and now - last < SELF_HEAL_COOLDOWN:
-        return False
-    app._catalog_self_heal_at = now
-    ensure_catalog_refresh(topics, name, app, trigger_now=True)
-    topics.runtime.log(f'launch catalog missing working model harness={name} model={model}; refreshing')
-    return True
 
 
 def start_catalog_refresh(topics):
-    for name, app in list(topics.apps.items()):
-        ensure_catalog_refresh(topics, name, app, trigger_now=False)
+    stagger = len(topics.apps) > 1
+
+    def refresh(app, ctx, wait):
+        if wait > 0 and topics.runtime.shutdown.wait(wait):
+            return
+        every(topics.runtime, 300, refresh_once, args=(topics, app, ctx))
+    for idx, (name, app) in enumerate(topics.apps.items()):
+        ctx = app.harness.context
+        wait = (STARTUP_STAGGER + idx * 5) if (stagger and _has_fresh_catalog(ctx, name)) else 0
+        threading.Thread(target=refresh, args=(app, ctx, wait), daemon=True).start()

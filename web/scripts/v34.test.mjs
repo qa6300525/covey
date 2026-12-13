@@ -5,17 +5,10 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-// v34.ts 按功能拆成 webOps.ts、laterWords.ts、deliveryWords.ts，V34Bits.tsx 拆成 ProjectOps.tsx、LaterBits.tsx、MemoryWrong.tsx（T1171）
-import * as W from '../client/src/cv/webOps.ts';
-import * as L from '../client/src/cv/laterWords.ts';
-import * as D from '../client/src/cv/deliveryWords.ts';
+import * as V from '../client/src/cv/v34.ts';
 import * as P from '../client/src/cv/projectData.ts';
-import * as S from '../server/modules/workbench/workbench.shapes.ts';
-import * as C from '../server/modules/workbench/workbench.outbox-check.ts';
+import * as S from '../server/modules/workbench/workbench.v4.ts';
 import { OUTBOX_KINDS, SETTINGS_KEYS } from '../shared/api.interface.ts';
-
-const V = { ...W, ...L, ...D };
-const readBits = () => ['ProjectOps.tsx', 'LaterBits.tsx', 'MemoryWrong.tsx'].map((f) => readFileSync(join(CV, f), 'utf8')).join('\n');
 
 const CV = join(dirname(fileURLToPath(import.meta.url)), '..', 'client', 'src', 'cv');
 const NOW = Date.parse('2026-11-23T10:00:00+08:00') / 1000;
@@ -29,7 +22,7 @@ test('只在 Covey 认这个操作时画新按钮（settings.ops）：旧 Covey 
   assert.equal(V.canDo(undefined, 'project_finish'), false);
   assert.equal(V.canDo(['say', 'recover'], 'memory_undo'), false);
   assert.equal(V.canDo(['say', 'memory_undo'], 'memory_undo'), true);
-  const bits = readBits();
+  const bits = readFileSync(join(CV, 'V34Bits.tsx'), 'utf8');
   for (const k of ['project_finish', 'project_stop', 'memory_undo']) assert.match(bits, new RegExp(`canDo\\(ops, '${k}'\\)`, 'u'), k);
   // 停止先问一句（确认停止），不是一点就停；你停住的专项原地有「继续」（reopen 是老操作，旧 Covey 也认，不看 ops）
   assert.match(bits, /确认停止/u);
@@ -41,18 +34,13 @@ test('收尾、停止给哪些专项：收尾给在做、等你和停住、收�
   assert.deepEqual(['在做', '等你', '停住', '收起', '做完', '已取消'].map((status) => P.canStop({ status })), [true, true, false, false, false, false]);
 });
 
-test('要你处理的数只从列出的条目数，Covey 另推的 snap.asks 不再盖掉它（T978：顶上 1 件、下面一件都没有）', () => {
-  const local = { waiting: [{}, {}], stopped: [{}], stuck: [], projects: [{}], proposals: [{}] };
-  assert.deepEqual(P.askCounts(local), { waiting: 3, stopped: 2, stuck: 0 });
+test('要你处理以 Covey 算好的为准，没推或形状不对时自己数', () => {
+  const local = { waiting: [{}, {}], stopped: [{}], stuck: [], projects: [{}] };
+  assert.deepEqual(P.askNumbers(local, undefined), { waiting: 2, stopped: 2, stuck: 0 });
+  assert.deepEqual(P.askNumbers(local, { waiting: 3, stopped: 0, stuck: 1 }), { waiting: 3, stopped: 0, stuck: 1 });
+  assert.deepEqual(P.askNumbers(local, { waiting: -1, stopped: 0, stuck: 0 }), { waiting: 2, stopped: 2, stuck: 0 });
   assert.equal(P.askSum({ waiting: 3, stopped: 0, stuck: 1 }), 4);
-  assert.equal(P.askNumbers, undefined);
-  // 外壳拆成 Shell + Sidebar + TabBar + Head + shellNav（T1171）：'Shell.tsx' 读整组
-  const read = (f) => (f === 'Shell.tsx' ? ['Shell.tsx', 'Sidebar.tsx', 'TabBar.tsx', 'Head.tsx', 'shellNav.tsx'] : [f]).map((x) => readFileSync(join(CV, x), 'utf8')).join('\n');
-  for (const f of ['Board.tsx', 'Shell.tsx']) {
-    const src = read(f);
-    assert.match(src, /askCounts\(/u, f);
-    assert.doesNotMatch(src, /(snap|data)\.asks\b/u, `${f} 还在用 Covey 另推的数`);
-  }
+  for (const f of ['Board.tsx', 'Shell.tsx']) assert.match(readFileSync(join(CV, f), 'utf8'), /askNumbers\(/u, f);
 });
 
 test('Covey 定时回看：主语是 Covey，今天的只写时刻，过了时间说已到点，正在回看单独一句', () => {
@@ -75,13 +63,13 @@ test('定时回看的「取消」：Covey 认 revisit_cancel、带 set_at、还�
   assert.equal(V.canCancelRevisit(['revisit_cancel'], { ...r, running: true }), false); // 正在回看，取消不了这一次
   assert.equal(V.canCancelRevisit(['revisit_cancel'], undefined), false);
   assert.notEqual(V.revisitMark('t1', 1.5), V.revisitMark('t1', 2.5)); // 换了新的预约，不跟着隐藏
-  const bits = readBits();
+  const bits = readFileSync(join(CV, 'V34Bits.tsx'), 'utf8');
   const later = bits.slice(bits.indexOf('export const LaterLine'), bits.indexOf('export const DraftLines'));
   assert.match(later, /canCancelRevisit\(ops, r\)/u);
   assert.match(later, /kind: 'revisit_cancel'.*payload: \{ set_at: r\.set_at \}/u);
   assert.match(later, /useOutboxOp\(\)/u); // 点击有反馈（发送中 / 回执）
   assert.match(later, /putCancelled\(/u); // 办好后这一条消失
-  assert.match(bits, /<b>Covey 定时回看<\/b>/u);
+  assert.match(bits, /Covey 定时回看<em>/u);
   assert.doesNotMatch(bits.slice(bits.indexOf('export const LaterPanel')), /<Link className="nb-row[^>]*>[^]*?<LaterLine/u); // 按钮不放在链接里
 });
 
@@ -90,9 +78,9 @@ test('后端推的定时回看：认 set_at 和 running，形状不对就当没�
   assert.deepEqual(S.revisitOf({ at: 1800000000, what: '看 CI' }), { at: 1800000000, what: '看 CI' });
   assert.deepEqual(S.revisitOf({ at: 1800000000, what: '', set_at: -1, running: 'yes' }), { at: 1800000000, what: '' });
   assert.equal(S.revisitOf({ at: 0, what: 'x' }), undefined);
-  assert.deepEqual(C.revisitCancelShape({ set_at: 1799999000.25 }, 'topic1', ''), { set_at: 1799999000.25 });
+  assert.deepEqual(S.revisitCancelShape({ set_at: 1799999000.25 }, 'topic1', ''), { set_at: 1799999000.25 });
   for (const [payload, topic, project] of [[{}, 'topic1', ''], [{ set_at: 'x' }, 'topic1', ''], [{ set_at: 5, extra: 1 }, 'topic1', ''], [{ set_at: 5 }, '', ''], [{ set_at: 5 }, 'topic1', 'p1'], [{ set_at: -3 }, 'topic1', '']]) {
-    assert.ok('error' in C.revisitCancelShape(payload, topic, project), JSON.stringify([payload, topic, project]));
+    assert.ok('error' in S.revisitCancelShape(payload, topic, project), JSON.stringify([payload, topic, project]));
   }
 });
 
@@ -100,10 +88,8 @@ test('代发草稿只读：一句话说给谁、写了什么，没发出去的�
   assert.equal(V.draftWords({ id: 'd1', to: '张三', state: 'waiting', preview: '周报已更新', created_at: null }), '→ 张三：周报已更新');
   assert.equal(V.draftWords({ id: 'd2', to: '', state: 'failed', preview: '', created_at: null }), '→ 收件人待定（没发出去，要在卡上再点一次）');
   // 网页不发任何消息：草稿那几行只有去飞书的链接，没有发件操作
-  const bits = readBits();
-  // 草稿那几行和看板主栏的代发一组（DraftPanel，T973 从原来的 LaterPanel 拆出来）；定时回看的「取消」在 RevisitPanel，不算
-  const drafts = bits.slice(bits.indexOf('export const DraftLines'), bits.indexOf('export const RevisitPanel'));
-  assert.ok(drafts.includes('export const DraftPanel'));
+  const bits = readFileSync(join(CV, 'V34Bits.tsx'), 'utf8');
+  const drafts = bits.slice(bits.indexOf('export const DraftLines'), bits.indexOf('export const LaterPanel'));
   assert.doesNotMatch(drafts, /\.run\(|postOutbox|kind:/u);
 });
 
@@ -135,54 +121,13 @@ test('服务端：到点回来看、代发草稿、完成标准、交付、要�
 });
 
 test('服务端：收尾、停止要 project_key、payload 空；不对要 topic_key、任务号和记忆编号', () => {
-  assert.equal(C.projectOpShape('project_stop', {}, '', 'p1'), null);
-  assert.match(C.projectOpShape('project_stop', {}, 't1', 'p1'), /project_key/u);
-  assert.match(C.projectOpShape('project_finish', { text: '收' }, '', 'p1'), /空的/u);
-  assert.deepEqual(C.memoryUndoShape({ job_id: 7, entry_id: 'e1' }, 't1', ''), { job_id: '7', entry_id: 'e1' });
-  assert.match(C.memoryUndoShape({ job_id: 'x', entry_id: 'e1' }, 't1', '').error, /job_id/u);
-  assert.match(C.memoryUndoShape({ job_id: '7', entry_id: 'a b' }, 't1', '').error, /entry_id/u);
-  assert.match(C.memoryUndoShape({ job_id: '7', entry_id: 'e1' }, '', 'p1').error, /topic_key/u);
-});
-
-test('服务端：switch 认布尔 force，topic_config 透传有效的 pending_switch', () => {
-  const base = { model: 'codex:gpt', effort: 'high', work_mode: '' };
-  assert.doesNotThrow(() => C.checkOutbox('switch', { ...base, force: true }, { topic_key: 't1', project_key: '' }));
-  assert.doesNotThrow(() => C.checkOutbox('switch', { ...base, force: false }, { topic_key: 't1', project_key: '' }));
-  assert.throws(() => C.checkOutbox('switch', { ...base, force: '1' }, { topic_key: 't1', project_key: '' }), /force 要是布尔值/u);
-  const cfg = S.configOf({
-    model: 'codex:gpt',
-    effort: 'high',
-    work_mode: '',
-    workspace: 'covey',
-    pending_switch: { label: 'Claude · Opus', at: 1800000000 },
-  });
-  assert.deepEqual(cfg?.pending_switch, { label: 'Claude · Opus', at: 1800000000 });
-  const cfgForce = S.configOf({
-    model: 'codex:gpt',
-    effort: 'high',
-    work_mode: '',
-    workspace: 'covey',
-    pending_switch: { label: 'Claude · Opus', at: 1800000001, force: true },
-  });
-  assert.deepEqual(cfgForce?.pending_switch, { label: 'Claude · Opus', at: 1800000001, force: true });
-  const cfgDefer = S.configOf({
-    model: 'codex:gpt',
-    effort: 'high',
-    work_mode: '',
-    workspace: 'covey',
-    pending_switch: { label: 'Codex · gpt-6', at: 1800000002, force: false },
-  });
-  assert.deepEqual(cfgDefer?.pending_switch, { label: 'Codex · gpt-6', at: 1800000002, force: false });
-  const cfgBadForce = S.configOf({
-    model: 'codex:gpt',
-    effort: 'high',
-    work_mode: '',
-    workspace: 'covey',
-    pending_switch: { label: 'Codex · gpt-6', at: 1800000003, force: '1' },
-  });
-  assert.deepEqual(cfgBadForce?.pending_switch, { label: 'Codex · gpt-6', at: 1800000003 });
-  const bad = S.configOf({ model: 'codex:gpt', effort: 'high', work_mode: '', workspace: 'covey', pending_switch: { label: '' } });
-  assert.equal(bad?.pending_switch, undefined);
+  assert.equal(S.projectOpShape('project_stop', {}, '', 'p1'), null);
+  assert.match(S.projectOpShape('project_stop', {}, 't1', 'p1'), /project_key/u);
+  assert.match(S.projectOpShape('project_finish', { text: '收' }, '', 'p1'), /空的/u);
+  assert.deepEqual(S.memoryUndoShape({ job_id: 7, entry_id: 'e1' }, 't1', ''), { job_id: '7', entry_id: 'e1' });
+  assert.match(S.memoryUndoShape({ job_id: 'x', entry_id: 'e1' }, 't1', '').error, /job_id/u);
+  assert.match(S.memoryUndoShape({ job_id: '7', entry_id: 'a b' }, 't1', '').error, /entry_id/u);
+  assert.match(S.memoryUndoShape({ job_id: '7', entry_id: 'e1' }, '', 'p1').error, /topic_key/u);
 });
 
 test('自动回看绑定会话：revisit_now 门控、侧栏紧凑徽标、两层进度条与服务端进度清洗', () => {

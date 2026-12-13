@@ -74,7 +74,7 @@ class ChatroomCouncilTests(unittest.TestCase):
                     request.observers.session(new_sid)
                     if sid_in is None:
                         return RunResult(f"{model} 首轮独立立论：推荐双删加版本号兜底。", new_sid, False)
-                    if "用户刚刚的插话追问" in request.prompt:
+                    if "主人刚刚的插话追问" in request.prompt:
                         return RunResult(f"[回应: 你] {model} 追问回应：Redis 宕机时降级走本地短期 TTL。", new_sid, False)
                     other = "GPT-6" if "claude" in model else "Claude"
                     return RunResult(f"[回应: {other}] {model} 交锋意见：赞同版本号，但需防并发写乱序。", new_sid, False)
@@ -398,7 +398,7 @@ class ChatroomCouncilTests(unittest.TestCase):
 
             with (
                 patch("covey.app.launch_models.available_models", return_value=catalog),
-                patch("covey.app.web.web_launch.base_app", return_value=(host_app, base_ctx)),
+                patch("covey.app.web_launch.base_app", return_value=(host_app, base_ctx)),
                 patch.object(app_mc.gateways, "for_model", return_value=None),
                 patch.object(app_mc, "ask_council_model", side_effect=fake_framing),
             ):
@@ -672,7 +672,7 @@ class CheckpointCouncilAndTiebreakerTests(unittest.TestCase):
             self.assertIn("分歧仲裁", card_json)
 
     def test_after_runner_checkpoint_handoff_is_idempotent_and_tolerates_cooldown_or_missing_models(self) -> None:
-        from covey.app.turns import detached
+        from covey.app import detached
         from covey.core import model_health
         from covey.core.jobs import job_key, upsert_job_record
 
@@ -809,7 +809,7 @@ class CheckpointCouncilAndTiebreakerTests(unittest.TestCase):
 
             with (
                 patch("covey.app.launch_models.available_models", return_value=fake_catalog),
-                patch("covey.app.web.web_launch.base_app", return_value=(codex_app, base_ctx)),
+                patch("covey.app.web_launch.base_app", return_value=(codex_app, base_ctx)),
                 patch.object(app_mc.threading, "Thread", DummyThread),
             ):
                 detached.council_after(gateway, job_obj, base_ctx)
@@ -851,12 +851,11 @@ class CheckpointCouncilAndTiebreakerTests(unittest.TestCase):
         fake_req = SimpleNamespace(
             context=fake_ctx,
             session_id=None,
-            instructions="inst",
             observers=SimpleNamespace(session=MagicMock()),
         )
         fake_state = SimpleNamespace(invalidate=MagicMock())
         with patch.object(appserver, "thread_params", return_value=({}, None)):
-            appserver.open_thread(fake_rpc, fake_req, fake_state, None)
+            appserver.open_thread(fake_rpc, fake_req, fake_state, None, "inst")
         fake_req.observers.session.assert_called_once_with("thr_abc123")
 
         # 2) run_council_guest_turn passes callable process callback, avoids inheriting global max, and surfaces backend_said

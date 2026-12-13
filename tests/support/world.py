@@ -186,7 +186,7 @@ class UnifiedCase(unittest.TestCase):
                 'updated_at': time.time(), 'models': {name + '-model': {'display_name': name + ' model',
                            'levels': ['low', 'high', 'xhigh', 'max'], 'default': 'high'}}}))
         self.app.messenger.send_message = mock.Mock(return_value=True)
-        # The one line a person who is not the owner gets in private (app/panels/strangers.py): never a real send.
+        # The one line a person who is not the owner gets in private (app/strangers.py): never a real send.
         self.app.messenger.send_text = mock.Mock(return_value='')
         self.app.messenger.recall = mock.Mock(return_value=True)  # The bot menu's Panels: never a real recall.
         # A quiet butler turn's reactions (app/butler_reactions.py): never a real one.
@@ -250,10 +250,9 @@ class UnifiedCase(unittest.TestCase):
         """A message waiting for its launch card, and that card remembered as sent (card
         ``cid``, message ``mid``) without CardKit. Sets ``child`` and ``target``; returns
         the card, its token and its record path."""
-        from covey.app.launch.launch import build_launch_card, card_token, remember_launch_card
+        from covey.app.launch import build_launch_card, card_token, remember_launch_card
 
-        with mock.patch('covey.app.submission.start_at_once', return_value=False):
-            self.receive(mid, 'pending')
+        self.receive(mid, 'pending')
         self.child, self.target = self.route(mid)
         card = build_launch_card(self.child.topics, self.target)
         remember_launch_card(self.target, card, 'cid', 'mid', **remember)
@@ -267,24 +266,21 @@ class LaunchCase(UnifiedCase):
     def setUp(self):
         super().setUp()
         FakeCardKit().start(self)
-        patcher = mock.patch('covey.app.submission.start_at_once', return_value=False)
-        patcher.start()
-        self.addCleanup(patcher.stop)
 
-    def form(self, mid, *, new_topic=False, draft=None):
-        from covey.app.launch.launch import build_launch_card, card_token, remember_launch_card
+    def form(self, mid, *, new_topic=False):
+        from covey.app.launch import build_launch_card, card_token, remember_launch_card
         from covey.cards.launch_config import SUBMIT_PREFIX
         from covey.core.topics import remember_topic_message
 
         app, ctx = self.route(mid)
-        card = build_launch_card(app.topics, ctx, new_topic=new_topic, draft=draft)
+        card = build_launch_card(app.topics, ctx, new_topic=new_topic)
         action = SUBMIT_PREFIX + card_token(card)
         remember_topic_message(ctx.state_dir, ctx.topic_id, 'chat', 'card-' + mid)
         remember_launch_card(ctx, card, 'card-id-' + mid, 'card-' + mid)
         return card, {'operator_id': 'owner', 'chat_id': 'chat', 'message_id': 'card-' + mid,
                       'event_id': 'click-' + mid, 'action_tag': 'button', 'action_name': action,
-                      # A card of the home start names no workspace or run mode (a test that wants an older card's puts them in).
-                      'form_value': {'model': 'dsh:dsh-model', 'effort': 'high', 'path': ''}}
+                      'form_value': {'model': 'maso:maso-model', 'effort': 'high', 'workspace': ctx.workspace_name, 'path': '',
+                                     'run_mode': 'direct'}}
 
     def submit(self, event):
         self.app.handle_card_action_event(self.choose_model(event), self.ctx)
@@ -310,10 +306,6 @@ class LaunchCase(UnifiedCase):
             record = self.launch_form(token)
             if fields.get('effort'):
                 choose('bridge_launch_budget', str(record['config_revision']) + ':' + fields['effort'])
-            if fields.get('run_mode') and not fields.get('workspace'):
-                # A run mode is an older card's choice (the home start has none), which came with its workspace row.
-                from covey.core.workspaces import load_config
-                fields = {**fields, 'workspace': load_config(self.ctx.state_dir, self.work)['default']}
             for kind, name in (('bridge_launch_workspace', 'workspace'), ('bridge_launch_mode', 'run_mode')):
                 if fields.get(name):
                     choose(kind, fields[name])
@@ -324,14 +316,8 @@ class LaunchCase(UnifiedCase):
 class LaunchCardCase(UnifiedCase):
     """A launch card published through the real publisher, with its model picker."""
 
-    def setUp(self):
-        super().setUp()
-        patcher = mock.patch('covey.app.submission.start_at_once', return_value=False)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
     def prepare_card(self):
-        from covey.app.launch.launch import publish_launch_cards
+        from covey.app.launch import publish_launch_cards
         from covey.cards.launch_config import SUBMIT_PREFIX
 
         self.receive('task', 'pending')
@@ -344,7 +330,7 @@ class LaunchCardCase(UnifiedCase):
         self.picker = self.app.launch_model_picker
         self.picker.started = True
         self.callback = {'operator_id': 'owner', 'chat_id': 'chat', 'message_id': 'mid',
-                         'action_value': {'kind': 'bridge_launch_model', 'token': self.path.stem}, 'option': 'dsh:dsh-model'}
+                         'action_value': {'kind': 'bridge_launch_model', 'token': self.path.stem}, 'option': 'maso:maso-model'}
         self.submit = {'operator_id': 'owner', 'chat_id': 'chat', 'message_id': 'mid', 'action_name': SUBMIT_PREFIX + self.path.stem,
                        'form_value': fill(self.card)}
 
@@ -375,24 +361,18 @@ class LaunchCardCase(UnifiedCase):
 class PickerCase(UnifiedCase):
     """A remembered launch card with its directory picker open."""
 
-    def setUp(self):
-        super().setUp()
-        patcher = mock.patch('covey.app.submission.start_at_once', return_value=False)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
     def prepare(self, *, new_topic=False):
-        from covey.app.launch.launch import build_launch_card, card_token, remember_launch_card
+        from covey.app.launch import build_launch_card, card_token, remember_launch_card
         from covey.cards.launch_config import PICKER_PREFIX
 
         self.child, self.target = self.route('source')
-        self.form = build_launch_card(self.child.topics, self.target, new_topic=new_topic, draft={'model': 'dsh:dsh-model', 'effort': 'high'})
+        self.form = build_launch_card(self.child.topics, self.target, new_topic=new_topic, draft={'model': 'maso:maso-model', 'effort': 'high'})
         remember_launch_card(self.target, self.form, 'existing-card', 'card-message', sequence=4)
         self.token = card_token(self.form)
         self.record_path = self.ctx.state_dir / 'launch-forms' / (self.token + '.json')
         self.open_event = {'operator_id': 'owner', 'chat_id': 'chat', 'message_id': 'card-message',
                            'action_name': PICKER_PREFIX + self.token,
-                           'form_value': {'model': 'dsh:dsh-model', 'effort': '1:high', 'workspace': self.work.name, 'path': 'draft path',
+                           'form_value': {'model': 'maso:maso-model', 'effort': '1:high', 'workspace': self.work.name, 'path': 'draft path',
                                           'run_mode': 'direct'}}
         self.picker = self.app.directory_picker
         self.api = mock.Mock(return_value={'code': 0})

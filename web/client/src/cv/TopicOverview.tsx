@@ -1,35 +1,22 @@
-import React, { useEffect, useMemo, useState } from 'react';
-import { Link, useNavigate, useSearchParams } from 'react-router-dom';
-import { AlertTriangle, Check, Columns2, ExternalLink, Loader2 } from 'lucide-react';
-import type { PlanItem, SnapshotProject, SnapshotTopic, TopicProgress, TurnView } from '@shared/api.interface';
-import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { useSnapshot, useSnapshotLive, useTurns, useWebOps } from '@client/src/hooks/use-workbench';
-import { canPreviewArtifact } from './artifactModel';
-import { ArtifactFileIcon } from './ArtifactIcon';
-import { openArtifactInSplit, openArtifactPreview } from './artifactStore';
-import { registerArtifactMeta } from './docCache';
-import { artifactDocPath, artifactRefKey } from './docRoute';
-import { useSplitViewport } from './splitLayout';
-import './artifacts.css';
-import { DraftLines } from './LaterBits';
-import { useTick } from './ui';
-import {
-  isFailedTurn,
-  isRunningTurn,
-  isWaitingTurn,
-  openQuestionKeys,
-  selectStopPressing,
-  selectTopicView,
-} from './topicSelectors';
-import { fmtDur, shortWhen } from './format';
+import React, { useCallback, useEffect, useState } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { AlertTriangle, Check, ChevronDown, ChevronUp, Clock, Loader2 } from 'lucide-react';
+import type { PlanItem, SnapshotProject, SnapshotTopic, StepView, TopicProgress, TurnFailure, TurnView } from '@shared/api.interface';
+import { useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
+import { DismissButton, RecoverActions, useBoardOn } from './RecoverBits';
+import { DraftLines } from './V34Bits';
+import { Dot, useTick } from './ui';
+import { STOPPING_WORD } from './opWords';
+import { fmtDur, hhmm, isFinished, isRunning, isWaiting, shortWhen, toneOf, toneWord, type ToneKey } from './lib';
 import { TopicMemory } from './MemoryPanel';
-import { RAIL_TABS, RAIL_TAB_KEY, changes, deliverables, readTab, tabCount, type ChangeRow, type Deliverable, type FileVersion, type RailTab } from './railTabs';
-import { MemoryList, useV43TopicEntries } from './MemoryList';
-import { briefOf } from './memoryCenter';
-import { etaText, isHelperTurn, lastAgent, liveProgressNote, topicGoal } from './topicText';
+import { liveSubagents, liveSubagentsText, onlySubagents } from './subagentWords';
+import { Sheet } from './Sheet';
+import {
+  FALLBACK_FAILURE, ago, askBand, etaText, firstParagraph, firstSentence, groupRounds, isHelperTurn, lastAgent, lastDoneAgent, listTone, progressNote, splitTitle, stopPressing, type Round,
+} from './topicText';
 
 /** 一个话题此刻的进度：v4 的 progress 优先，没有就从 v3 的 plan / steps 和轮次里凑 */
-interface ProgressView {
+export interface ProgressView {
   topic: SnapshotTopic | undefined;
   progress: TopicProgress | undefined;
   plan: PlanItem[];
@@ -42,39 +29,39 @@ interface ProgressView {
   waiting: boolean;
   /** 停住的还在看板上（要你处理）；看板不列了就是“已停止”，灰着 */
   pressing: boolean;
+  rounds: Round[];
   turns: TurnView[];
 }
 
-function useProgressView(topicKey: string): ProgressView {
+export function useProgressView(topicKey: string): ProgressView {
   const { data } = useTurns(topicKey);
   const { data: snap } = useSnapshot();
-  const qKeys: Set<string> = openQuestionKeys(snap);
   const topic: SnapshotTopic | undefined = snap?.topics.find((t: SnapshotTopic) => t.key === topicKey) ?? (data?.topic as SnapshotTopic | undefined);
-  const topicView = topic ? selectTopicView(topic, { qKeys }) : null;
   // v31：协助方答咨询的那几行不算这个话题自己的进度和结论（它自己的“有结果”和最近交付不变）
   const turns: TurnView[] = (data?.turns ?? []).filter((t: TurnView) => !isHelperTurn(t));
   const agents: TurnView[] = turns.filter((t: TurnView) => t.role !== 'owner' && t.role !== 'event');
-  const live: TurnView | undefined = agents.find(isRunningTurn);
+  const live: TurnView | undefined = [...agents].reverse().find((t: TurnView) => t.status === 'running');
   const last: TurnView | undefined = lastAgent(turns);
-  const withPlan: TurnView | undefined = live ? (live.plan?.length ? live : undefined) : (last?.plan?.length ? last : undefined);
-  const plan: PlanItem[] = withPlan?.plan ?? [];
+  // 顶部状态、步骤与展开详情严格取当前会话最新一条任务，不跨轮回退借用更早历史任务的步骤
+  const latestTurn: TurnView | undefined = live ?? last;
+  const plan: PlanItem[] = latestTurn?.plan ?? [];
   const progress: TopicProgress | undefined = topic?.progress ?? (data?.topic as SnapshotTopic | undefined)?.progress;
   const total: number = progress?.plan_total ?? plan.length;
   const done: number = progress?.plan_total ? (progress.plan_done ?? 0) : plan.filter((p: PlanItem) => p.state === 'done').length;
-  const failed: boolean = !live && isFailedTurn(last?.status);
-  const waiting: boolean = !live && (isWaitingTurn(last?.status) || Boolean(topicView?.waiting));
-  const pressing: boolean = !topic || selectStopPressing(topic);
-  return { topic, progress, plan, done, total, live, last, failed, waiting, pressing, turns };
+  const failed: boolean = !live && last?.status === 'failed';
+  const waiting: boolean = !live && (last?.status === 'waiting' || (!!topic && isWaiting(topic)));
+  const pressing: boolean = !topic || stopPressing(topic);
+  return { topic, progress, plan, done, total, live, last, failed, waiting, pressing, rounds: groupRounds(turns, topic?.round ?? 0), turns };
 }
 
 /** 进度条的样子：在跑的画当前一段，停住的画红，结束了的没做的一律灰 */
-type SegState = 'live' | 'failed' | 'ended';
-function segState(v: Pick<ProgressView, 'live' | 'failed' | 'pressing'>): SegState {
+export type SegState = 'live' | 'failed' | 'ended';
+export function segState(v: Pick<ProgressView, 'live' | 'failed' | 'pressing'>): SegState {
   return v.live ? 'live' : v.failed && v.pressing ? 'failed' : 'ended';
 }
 
 /** 右栏的大字：在跑、做满了写“步骤 5 / 8”；没做满就结束了要说清，免得以为还在跑 */
-function stepsHeadline(v: Pick<ProgressView, 'live' | 'failed' | 'waiting' | 'pressing' | 'done' | 'total'>): string {
+export function stepsHeadline(v: Pick<ProgressView, 'live' | 'failed' | 'waiting' | 'pressing' | 'done' | 'total'>): string {
   if (v.live || v.waiting || v.done >= v.total) return `步骤 ${v.done} / ${v.total}`;
   if (v.failed) return `做到 ${v.done}/${v.total} 步${v.pressing ? '停住了' : '已停止'}`;
   return `做到 ${v.done}/${v.total} 步就结束了`;
@@ -95,249 +82,287 @@ export const SegBar: React.FC<{ done: number; total: number; state: SegState; cl
   );
 };
 
-/** 话题页顶部轻提示带：活跃长命令与定时/条件回看已迁至输入框上方常驻守候条（TopicAutoWakeBar），
- *  顶部仅在显式开启旧版只读代发草稿时露一条轻巧无框提示带，其余话题保持零占位直进对话流。 */
-export const TopicOverview: React.FC<{ topicKey: string; mobile?: boolean; showDrafts?: boolean }> = ({ topicKey, mobile, showDrafts = false }) => {
+/** 话题页顶上的总览：目标、现在到哪、最新结论、等你的事（拿不到的那行不画）。
+ * compact：主人往下滚时收成一行（状态 + 现在到哪），点开再展开。
+ * onAnswer：点了「去回答」之后（手机上总览在底部弹层里，要先把弹层收起来） */
+export const TopicOverview: React.FC<{
+  topicKey: string; mobile?: boolean; compact?: boolean; onExpand?: () => void; onCollapse?: () => void; onAnswer?: () => void;
+}> = ({
+  topicKey,
+  mobile,
+  compact,
+  onExpand,
+  onCollapse,
+  onAnswer,
+}) => {
+  const v: ProgressView = useProgressView(topicKey);
   const { data } = useTurns(topicKey);
-  const { data: snap } = useSnapshot();
-  const t: SnapshotTopic | undefined = snap?.topics.find((x: SnapshotTopic) => x.key === topicKey) ?? (data?.topic as SnapshotTopic | undefined);
-  const hasDrafts: boolean = Boolean(showDrafts && t?.owner_send?.length);
-  if (!t || !hasDrafts) return null;
+  const nav = useNavigate();
+  const now: number = useTick(30000);
+  const board: boolean = useBoardOn();
+  const t: SnapshotTopic | undefined = v.topic;
+  if (!t) return null;
+  const goAnswer = (): void => {
+    onAnswer?.();
+    const panel = document.getElementById('a-question');
+    if (!panel) return;
+    panel.querySelector<HTMLButtonElement>('[data-expand-question]')?.click();
+    // 只滚动对话区。手机键盘打开时，scrollIntoView 还会带动外层视口。
+    window.requestAnimationFrame(() => {
+      const feed = panel.closest('.feed');
+      if (feed) feed.scrollBy({ top: panel.getBoundingClientRect().top - feed.getBoundingClientRect().top, behavior: 'smooth' });
+    });
+  };
+  const p: TopicProgress | undefined = v.progress;
+  // 目标用“本质”（对象 + 要达成的事，做完也不变）；旧要点的“现在的目标”常写成了状态（T542：“已全部上线…”）
+  const goal: string = t.gist?.essence || t.gist?.goal || t.title;
+  const doneT: TurnView | undefined = lastDoneAgent(v.turns);
+  const doneRound: Round | undefined = doneT ? v.rounds.find((r: Round) => r.agent === doneT) : undefined;
+  const concl: string = doneT ? firstParagraph(doneT.body, 220) : '';
+  const question = data?.question ?? null;
+  const lastRound: Round | undefined = v.rounds.filter((r: Round) => !r.event).slice(-1)[0];
+  // 停住的还在看板上（要你处理）才是“等你的事”；看板不列了，就只说原因和能做什么（T550 P1-4）
+  const pressing: boolean = v.pressing;
+
+  // 现在到哪
+  let where: React.ReactNode = null;
+  const stepPill: React.ReactNode = v.total > 0 ? <span className="a-step">步骤 {v.done}/{v.total}</span> : null;
+  const eta: string = etaText(p?.eta_seconds);
+  // 在等命令、这步比平均慢、可能卡住（slow_step、command，同飞书任务卡的状态行）
+  const note = v.live ? progressNote(p, now) : { text: '', stuck: false };
+  // 只有子 Agent 在做（v37）：主模型这一轮已结束、还没接手，先说子 Agent，不拿上一轮的进度说事
+  const subOnly: boolean = onlySubagents(t, !!v.live);
+  const subLine: string = subOnly ? liveSubagentsText(liveSubagents(t)) : '';
+  if (subOnly) {
+    where = (
+      <>
+        <b>{subLine}</b>
+        <span className="a-sub"><span>主模型这一轮已结束，等子 Agent 交回后接着做</span></span>
+      </>
+    );
+  } else if (p?.phase || p?.last_activity || note.text) {
+    where = (
+      <>
+        {p?.phase ? <b>{p.phase}</b> : null}
+        <span className="a-sub">
+          {stepPill}
+          {eta ? <span>预计{v.failed ? ' 继续后' : '还要'} {eta}</span> : null}
+          {p?.last_activity ? (
+            <span><Clock />{p.last_activity_at ? `${ago(p.last_activity_at, now)}：` : ''}{p.last_activity}</span>
+          ) : null}
+          {note.text ? <span className={note.stuck ? 'a-stuck' : 'a-slow'}>{note.text}</span> : null}
+        </span>
+      </>
+    );
+  } else if (v.live) {
+    const doing: string = v.plan.find((x: PlanItem) => x.state === 'doing')?.title ?? '';
+    where = (
+      <>
+        <b>在做第 {lastRound?.n ?? t.round} 轮{doing ? `：${doing}` : ''}</b>
+        <span className="a-sub">
+          {stepPill}
+          {v.live.started_at ? <span><Clock />本轮 {fmtDur(now - v.live.started_at, false)}</span> : null}
+        </span>
+      </>
+    );
+  } else if (v.failed) {
+    const at: number | null = v.last?.ended_at ?? v.last?.started_at ?? null;
+    where = (
+      <>
+        <b>第 {lastRound?.n ?? t.round} 轮{pressing ? '停住了' : '已停止'}</b>
+        <span className="a-sub">
+          {stepPill}
+          {at ? <span><Clock />{shortWhen(at, now)}</span> : null}
+        </span>
+      </>
+    );
+  } else if (question || isWaiting(t)) {
+    where = <b>等你</b>;
+  } else if (v.last) {
+    where = (
+      <b className="a-plain">
+        {isFinished(t) ? `第 ${lastRound?.n ?? t.round} 轮做完了` : `${toneWord(listTone(t))} · 第 ${lastRound?.n ?? t.round} 轮`}
+        <span className="a-mute"> · {hhmm(v.last.ended_at ?? v.last.started_at)}</span>
+      </b>
+    );
+  }
+
+  if (compact) {
+    if (question?.state === 'open' && question.questions.length) {
+      const first = question.questions[0].question;
+      const expand = mobile ? '看总览和步骤' : '展开总览';
+      return (
+        <section className="a-ov a-ovc a-pending" aria-label="话题总览（已收起）">
+          <button type="button" className="a-ovmini" onClick={goAnswer} title={first} aria-controls="a-question">
+            <Dot tone="waiting" />
+            <span className="a-ol">等你{question.questions.length > 1 ? ` · ${question.questions.length} 题` : ''}</span>
+            <span className="a-om">{first}</span>
+            <span className="btn pri sm">去回答</span>
+          </button>
+          <button type="button" className="a-expand" onClick={onExpand} aria-label={expand} title={expand} aria-expanded="false">
+            <ChevronDown />
+          </button>
+        </section>
+      );
+    }
+    const tn: ToneKey = v.failed && !isRunning(t) && !question ? (pressing ? 'stopped' : 'cancelled') : question ? 'waiting' : toneOf(t);
+    const line: string = subLine || (p?.stopping ? STOPPING_WORD : p?.phase)
+      || (v.live ? `在做第 ${lastRound?.n ?? t.round} 轮` : v.failed ? `第 ${lastRound?.n ?? t.round} 轮${pressing ? '停住了' : '已停止'}：${splitTitle((v.last?.failure ?? FALLBACK_FAILURE).title)[0]}` : question || isWaiting(t) ? '等你' : concl ? `最新结论：${concl}` : '');
+    return (
+      <section className="a-ov a-ovc" aria-label="话题总览（已收起）">
+        <button type="button" className="a-ovmini" onClick={onExpand} aria-expanded="false" title={mobile ? '看总览和步骤' : '展开总览'}>
+          <Dot tone={tn} />
+          <span className="a-ol">{toneWord(tn)}</span>
+          <span className="a-om">{line}</span>
+          {stepPill}
+          <ChevronDown />
+        </button>
+      </section>
+    );
+  }
+
+  // 等你的事
+  let wait: React.ReactNode = null;
+  if (question) {
+    const first: string = question.questions[0]?.question ?? '';
+    wait = (
+      <>
+        <span>{question.questions.length} 件：{first}{question.questions.length > 1 ? ` 等 ${question.questions.length} 题` : ''}</span>
+        <button type="button" className="btn pri sm" onClick={goAnswer}>
+          去回答
+        </button>
+      </>
+    );
+  } else if (v.failed && v.last) {
+    // v33：按钮照 failure 的 labels、how、auto_retry 画，点了发 recover（同飞书任务卡上的同名按钮），点完原地写 Covey 的回执；
+    // 「不管了」告诉 Covey 从看板拿掉（P1-C3，以前的“先放着”只记在本机）
+    const f: TurnFailure = v.last.failure ?? FALLBACK_FAILURE;
+    wait = (
+      <RecoverActions
+        className="a-wb"
+        failure={f}
+        topicKey={topicKey}
+        jobId={v.last.job_id}
+        canSwitch={t.kind === 'topic'}
+        extra={pressing && board && t.kind === 'topic' ? <DismissButton topicKey={topicKey} className="btn sm a-ghost" /> : null}
+      />
+    );
+  }
+
+  // 夜航 v2：顶部不再是三行表，而是一条结论带——一句大字（要你定的题、停住的原因或最新结论的第一句），
+  // 两行补充，要你做的事带主按钮；“现在”收成带子底下一行；目标降成带子上方一行灰字。结论只在这里说一遍
+  const nowTone: ToneKey = question ? 'waiting' : v.failed ? (pressing ? 'stopped' : 'cancelled') : toneOf(t);
+  let label: React.ReactNode;
+  let head: string;
+  let rest: string = '';
+  if (question) {
+    const band = askBand(question);
+    label = <>{band.label}</>;
+    head = band.head;
+  } else if (v.failed && v.last) {
+    const [h, r] = splitTitle((v.last.failure ?? FALLBACK_FAILURE).title);
+    label = <>{pressing ? '停住了' : '已停止'} · 第 {lastRound?.n ?? t.round} 轮</>;
+    head = h;
+    rest = r;
+  } else if (concl && doneT) {
+    label = (
+      <>最新结论{doneRound ? <> · <a className="a-lnk" role="link" onClick={() => { onAnswer?.(); void nav(`?seq=${doneT.seq}`, { replace: true }); }}>第 {doneRound.n} 轮 ›</a></> : null}</>
+    );
+    head = firstSentence(concl, 80);
+    rest = head.endsWith('…') ? '' : concl.slice(head.length).trim();
+  } else {
+    label = <>现在</>;
+    head = p?.phase || (v.live ? `在做第 ${lastRound?.n ?? t.round} 轮` : t.title);
+  }
   return (
-    <section
-      className={`topic-wait-strip${mobile ? ' m' : ''}`}
-      aria-label="代发草稿"
-      data-testid="topic-wait-strip"
-    >
-      <DraftLines drafts={t.owner_send} />
+    <section className={`a-ov ov2${mobile ? ' m' : ''}`} aria-label="话题总览">
+      {!mobile ? <p className="ov2-goal" title={goal}><span>目标</span>{goal}</p> : null}
+      <div className="ov2-band">
+        <div className="ov2-l1">
+          <span>{label}</span>
+          {!mobile && onCollapse ? (
+            <button type="button" className="ov2-fold" onClick={onCollapse} title="收起总览为单行">
+              <span>收起</span>
+              <ChevronUp />
+            </button>
+          ) : null}
+        </div>
+        <h2 className="ov2-head">{head}</h2>
+        {rest ? <p className="ov2-rest">{rest}</p> : null}
+        {question ? (
+          <div className="ov2-act">
+            <button type="button" className="btn pri sm" onClick={goAnswer}>去回答</button>
+          </div>
+        ) : wait && v.failed ? <div className="ov2-act">{wait}</div> : null}
+        {t.owner_send?.length ? (
+          <div className="ov2-later">
+            <DraftLines drafts={t.owner_send} />
+          </div>
+        ) : null}
+        {where && !(question && !v.live) ? (
+          <div className="ov2-now">
+            <Dot tone={nowTone} />
+            <span className="ov2-nowl">现在</span>
+            <span className="ov2-nowt">{where}</span>
+          </div>
+        ) : null}
+      </div>
     </section>
   );
 };
 
-/** 手机：右栏变成总览下面的一条分段线（同步来自快照，避免异步记忆回填把对话整块顶下去导致首屏位移） */
-export const MobileProgress: React.FC<{ topicKey: string }> = ({ topicKey }) => {
-  const v: ProgressView = useProgressView(topicKey);
-  if (v.total <= 0) return null;
-  return <SegBar done={v.done} total={v.total} state={segState(v)} className="a-mprog" />;
-};
-
-/** 手机与窄屏的话题记忆块：放在对话流末尾渲染，异步加载完成时不会推动上方已绘制的消息产生布局位移 */
-export const MobileTopicMemory: React.FC<{ topicKey: string }> = ({ topicKey }) => {
-  const { data } = useTurns(topicKey);
-  const [later, setLater] = useState<boolean>(false);
-  useEffect(() => {
-    const id: number = window.requestAnimationFrame(() => setLater(true));
-    return () => window.cancelAnimationFrame(id);
-  }, []);
-  const v43 = useV43TopicEntries(topicKey, later);
-  if (Array.isArray(v43)) {
-    return briefOf(v43).total > 0 ? <div className="a-mobmem"><MemoryList entries={v43} scope="topics" /></div> : null;
-  }
-  return data?.memory?.length ? <div className="a-mobmem"><TopicMemory topicKey={topicKey} items={data.memory} /></div> : null;
-};
-
-/** 右栏只放进度：步骤清单、预计还要多久，加所在专项（“最近动静”和时间线重复，夜航 v2 去掉） */
-
-/** 右栏的「交付物」：各轮的产物按文件归在一起，标第几版和时间；支持 artifact_fetch 时最新版本走页内预览，历史旧版本有飞书链接时保持云空间原链查看历史快照 */
-const FilesPanel: React.FC<{ files: Deliverable[]; topicKey: string }> = ({ files, topicKey }) => {
-  const desktop: boolean = useIsDesktop();
-  const topNav = useNavigate();
-  const ops: readonly string[] | undefined = useWebOps();
-  const { viewportWidth } = useSplitViewport();
-
-  if (!files.length) return <p className="a-note">这个话题还没有登记产物。</p>;
-
-  const openVersion = (
-    e: React.MouseEvent,
-    name: string,
-    ver: FileVersion,
-    forceSplit = false,
-  ): void => {
-    const jobId: string = ver.job_id !== null && ver.job_id !== undefined ? String(ver.job_id) : '';
-    if (!topicKey || !jobId) return;
-    const item = { name, key: ver.key, link: ver.link, size: ver.size };
-    if (forceSplit || (desktop && e.altKey)) {
-      e.preventDefault();
-      e.stopPropagation();
-      openArtifactInSplit({ topicKey, jobId, item, desktop, viewportWidth, navigate: topNav });
-      return;
-    }
-    e.preventDefault();
-    e.stopPropagation();
-    openArtifactPreview({ topicKey, jobId, item, desktop, viewportWidth, navigate: topNav });
-  };
-
+/** 手机：顶栏下固定的一行（状态、现在到哪、第几步），不跟着对话滚走；点开从底部弹出完整的总览、步骤清单和这个话题的记忆。
+ * 进话题总是停在最新一轮，总览放在对话最上面的话等于看不到 */
+export const MobileStatus: React.FC<{ topicKey: string }> = ({ topicKey }) => {
+  const [open, setOpen] = useState<boolean>(false);
+  const loc = useLocation();
+  const close = useCallback((): void => setOpen(false), []);
+  // 换了话题、点了弹层里的链接去了别的页：收起
+  useEffect(() => setOpen(false), [topicKey, loc.pathname]);
   return (
-    <ul className="a-rfiles">
-      {files.map((f: Deliverable) => {
-        const v: FileVersion = f.versions[0];
-        const ver: string = `v${f.versions.length} · 第 ${v.round} 轮${v.at ? ` · ${shortWhen(v.at)}` : ''}`;
-        const jobId: string = v.job_id !== null && v.job_id !== undefined ? String(v.job_id) : '';
-        const previewable: boolean = Boolean(topicKey) && canPreviewArtifact({ name: f.name, key: v.key }, jobId, ops);
-        const refKey: string = previewable ? artifactRefKey({ name: f.name, key: v.key }) : '';
-        const previewPath: string = previewable && refKey ? artifactDocPath(topicKey, jobId, refKey) : '';
-
-        return (
-          <li key={f.name}>
-            {previewable && previewPath ? (
-              <div className="a-rf-top">
-                <a
-                  href={previewPath}
-                  className="a-rf-main"
-                  data-testid="rail-artifact-preview-link"
-                  title={desktop ? `页内预览 ${f.name}（Alt + 点击右侧分屏）` : `页内预览 ${f.name}`}
-                  onPointerDown={() => {
-                    registerArtifactMeta(topicKey, jobId, refKey, {
-                      name: f.name,
-                      link: v.link,
-                      size: v.size,
-                    });
-                  }}
-                  onClick={(e: React.MouseEvent<HTMLAnchorElement>) => {
-                    if (e.button !== 0 || e.ctrlKey || e.shiftKey || e.metaKey) return;
-                    openVersion(e, f.name, v);
-                  }}
-                >
-                  <ArtifactFileIcon name={f.name} className="a-rf-fi" />
-                  <b>{f.name}</b>
-                </a>
-                <span className="afiles-acts">
-                  {desktop ? (
-                    <button
-                      type="button"
-                      className="afiles-ibtn"
-                      data-testid="rail-artifact-split-btn"
-                      aria-label={`在右侧分屏打开 ${f.name}`}
-                      title="在右侧分屏打开（Alt + 点击）"
-                      onClick={(e: React.MouseEvent<HTMLButtonElement>) => openVersion(e, f.name, v, true)}
-                    >
-                      <Columns2 strokeWidth={1.6} aria-hidden="true" />
-                    </button>
-                  ) : null}
-                  {v.link ? (
-                    <a
-                      href={v.link}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="afiles-ibtn"
-                      aria-label={`在飞书云空间打开 ${f.name}`}
-                      title={`在飞书云空间打开 ${f.name}`}
-                    >
-                      <ExternalLink strokeWidth={1.6} aria-hidden="true" />
-                    </a>
-                  ) : null}
-                </span>
-              </div>
-            ) : (
-              v.link ? <a href={v.link} target="_blank" rel="noreferrer"><b>{f.name}</b></a> : <b>{f.name}</b>
-            )}
-            <span>{v.uploading ? `${ver} · 上传中` : v.error ? `${ver} · 没传上` : ver}</span>
-            {f.versions.length > 1 ? (
-              <span className="a-rolder">
-                {f.versions.slice(1, 4).map((o: FileVersion, i: number) => {
-                  const verNum: number = f.versions.length - 1 - i;
-                  return o.link
-                    ? (
-                      <a
-                        key={i}
-                        href={o.link}
-                        target="_blank"
-                        rel="noreferrer"
-                        title={`在飞书云空间查看 ${f.name} v${verNum} 历史快照`}
-                      >
-                        v{verNum}
-                      </a>
-                    )
-                    : <em key={i}>v{verNum}</em>;
-                })}
-              </span>
-            ) : null}
-          </li>
-        );
-      })}
-    </ul>
+    <>
+      <div className="a-ovwrap a-mstat">
+        <TopicOverview topicKey={topicKey} mobile compact onExpand={() => setOpen(true)} />
+      </div>
+      {open ? (
+        <Sheet title="总览和进度" onClose={close}>
+          <TopicOverview topicKey={topicKey} mobile onAnswer={close} />
+          <ProgressRail topicKey={topicKey} />
+        </Sheet>
+      ) : null}
+    </>
   );
 };
 
-/** 右栏的「改动」：写了交付的那几轮（提交、部署、自检），新的在前（U33） */
-const ChangesPanel: React.FC<{ rows: ChangeRow[] }> = ({ rows }) =>
-  rows.length ? (
-    <ul className="a-rfiles">
-      {rows.map((r: ChangeRow) => (
-        <li key={r.round}>
-          <b>第 {r.round} 轮{r.at ? ` · ${shortWhen(r.at)}` : ''}</b>
-          <span>{r.bits.join(' · ')}</span>
-        </li>
-      ))}
-    </ul>
-  ) : <p className="a-note">这个话题还没有提交或部署。</p>;
-
+/** 右栏只放进度：步骤清单、预计还要多久，加所在专项（“最近动静”和时间线重复，夜航 v2 去掉） */
 export const ProgressRail: React.FC<{ topicKey: string }> = ({ topicKey }) => {
   const v: ProgressView = useProgressView(topicKey);
   const { data: snap } = useSnapshot();
-  const snapLive: boolean = useSnapshotLive();
   const { data } = useTurns(topicKey);
-  const v43 = useV43TopicEntries(topicKey);
   const now: number = useTick(v.live ? 1000 : 30000);
   const t: SnapshotTopic | undefined = v.topic;
   const p: TopicProgress | undefined = v.progress;
-  const goal: string = t ? topicGoal(t, v.turns) : '';
   const project: SnapshotProject | undefined = snap?.projects.find((x: SnapshotProject) => x.key === t?.project_key);
   const eta: string = etaText(p?.eta_seconds);
-  // 进度说明：可能卡住、在等命令、这步比平均慢只在 live 态计算，boot 缓存态不亮假警报
-  const note = v.live ? liveProgressNote(p, now, snapLive) : { text: '', stuck: false };
+  // 进度说明：可能卡住时说它多久没动静（阈值是 Covey 的设置，不写死 30 分钟）；在等命令、这步比平均慢也说一句
+  const note = v.live ? progressNote(p, now) : { text: '', stuck: false };
   const stuck: boolean = note.stuck;
-  const turns: TurnView[] = useMemo(() => data?.turns ?? [], [data?.turns]);
-  const files: Deliverable[] = useMemo(() => deliverables(turns), [turns]);
-  const changed: ChangeRow[] = useMemo(() => changes(turns), [turns]);
-  // 页签写进链接（?rail=，T1253）：刷新、分享、卡片直达回到同一个页签；链接里没写时用这台浏览器上次看的
-  const [params, setParams] = useSearchParams();
-  const [saved, setSaved] = useState<RailTab>(() => {
-    try { return readTab(window.localStorage.getItem(RAIL_TAB_KEY)); } catch { return 'progress'; }
-  });
-  const linked: string | null = params.get('rail');
-  const tab: RailTab = linked ? readTab(linked) : saved;
-  const pick = (k: RailTab): void => {
-    setSaved(k);
-    try { window.localStorage.setItem(RAIL_TAB_KEY, k); } catch { /* 存不了就只记在这一页 */ }
-    const next: URLSearchParams = new URLSearchParams(params);
-    next.set('rail', k);
-    setParams(next, { replace: true });
-  };
   return (
     <aside className="a-rail" aria-label="进度">
-      {goal ? (
-        <div className="a-rgoal" data-testid="topic-drawer-goal">
-          <span className="a-rgoal-l">目标</span>
-          <p className="a-rgoal-t">{goal}</p>
-        </div>
-      ) : null}
-      <div className="a-rtabs" role="tablist" aria-label="右栏">
-        {RAIL_TABS.map((x) => {
-          const n: string = tabCount(x.key, files.length, changed.length);
-          return (
-            <button key={x.key} type="button" role="tab" aria-selected={tab === x.key} className={tab === x.key ? 'on' : ''} onClick={() => pick(x.key)}>
-              {x.label}{n ? <i>{n}</i> : null}
-            </button>
-          );
-        })}
-      </div>
-      {tab === 'files' ? <FilesPanel files={files} topicKey={topicKey} /> : tab === 'changes' ? <ChangesPanel rows={changed} /> : (
-      <>
+      <h3>进度</h3>
       {v.total > 0 ? (
         <>
           <div className="a-rbig">
             <b>{stepsHeadline(v)}</b>
-            {eta ? <span>预计{v.failed ? '继续后' : ''}{eta}</span> : v.live?.started_at ? <span>本轮已跑 {fmtDur(now - v.live.started_at, false)}</span> : null}
+            {eta ? <span>预计{v.failed ? '继续后' : '还要'}{eta}</span> : v.live?.started_at ? <span>本轮已跑 {fmtDur(now - v.live.started_at, false)}</span> : null}
           </div>
           <SegBar done={v.done} total={v.total} state={segState(v)} />
         </>
       ) : (
         <div className="a-rbig">
           {/* 停住的跟看板走：点过不管了、看板不列了是灰的已停止，和页头、结论带一个说法 */}
-          {/* 在做时不再写“在做”两个字（页头胶囊和输入框上沿的运行胶囊已经说了，T1253）：大字写这一轮跑了多久 */}
-          <b>{v.live ? (v.live.started_at ? `本轮已跑 ${fmtDur(now - v.live.started_at, false)}` : '刚开始') : t ? selectTopicView(t, { qKeys: openQuestionKeys(snap), live: snapLive }).word : ''}</b>
-          {!v.live && eta ? <span>预计{eta}</span> : null}
+          <b>{v.live ? '在做' : t ? toneWord(listTone(t)) : ''}</b>
+          {v.live?.started_at ? <span>本轮已跑 {fmtDur(now - v.live.started_at, false)}</span> : eta ? <span>预计还要{eta}</span> : null}
         </div>
       )}
       {note.text ? <p className={note.stuck ? 'a-stuck' : 'a-slow'}>{note.text}</p> : null}
@@ -374,9 +399,7 @@ export const ProgressRail: React.FC<{ topicKey: string }> = ({ topicKey }) => {
         </>
       ) : null}
       {!v.total && !project ? <p className="a-note">这个话题还没有进度数据。</p> : null}
-      {Array.isArray(v43) ? (v43.length ? <MemoryList entries={v43} scope="topics" /> : null) : <TopicMemory topicKey={topicKey} items={data?.memory} />}
-      </>
-      )}
+      <TopicMemory topicKey={topicKey} items={data?.memory} />
     </aside>
   );
 };

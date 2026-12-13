@@ -1,7 +1,7 @@
 """知识条目 (core/knowledge.py, docs/butler.md 知识库) and the history search's Bridge side
-(app/butler/butler_knowledge.py history_search, COVEY_HISTORY_CMD): the store (replay, same text once, rewrite and drop,
+(app/butler_knowledge.py history_search, COVEY_HISTORY_CMD): the store (replay, same text once, rewrite and drop,
 a bad file, a torn line, two processes writing), the block every new session reads and what a resumed one is told
-(app/memory/knowledge_turn.py, app/prompts.py), a topic's 记一下 collected by the Bridge (app/memory/knowledge_collect.py: each of
+(app/knowledge_turn.py, app/prompts.py), a topic's 记一下 collected by the Bridge (app/knowledge_collect.py: each of
 the five conditions, once per turn, a failure harmless), the butler's tools and its MCP server's list, the
 digest's part, and that with both variables unset every prompt, tool list, view and MCP config is what it was."""
 from __future__ import annotations
@@ -21,10 +21,8 @@ from support.fake_backends import FakeBackend
 from support.records import write_job, write_topic
 from support.world import UnifiedCase, harness_app
 from covey.core import env as cenv
-from covey.app.panels import digest
-from covey.app.butler import butler_knowledge, butler_tools
-from covey.app.memory import knowledge_collect
-from covey.app.butler.butler_env import ButlerEnv
+from covey.app import digest, knowledge_collect, knowledge_turn, butler_knowledge, butler_tools
+from covey.app.butler_env import ButlerEnv
 from covey.app.prompts import (AREA_OPENING, area_rule, KNOWLEDGE_HEAD, KNOWLEDGE_NEW_HEAD, REMEMBER_RULE,
                                         SHARED_RULES, USAGE_RULE, constraints, history_line, resume_reminders,
                                         knowledge_block, butler_rules, workspace_block)
@@ -167,22 +165,14 @@ class StoreTest(StateCase):
         self.assertEqual([e["id"] for e in knowledge.entries(self.state)], [entry["id"]])
 
     def test_two_processes_writing_at_once_lose_nothing(self):
-        # Where a writer hangs shows in its stack (faulthandler, well before the wait below gives up), not only "timed
-        # out"; -B: three fresh interpreters writing the same .pyc files into a checkout on network storage is not what
-        # this checks.
-        code = ("import faulthandler, sys; faulthandler.dump_traceback_later(150, exit=True)\n"
-                "from covey.core import knowledge\n"
+        code = ("import sys; from covey.core import knowledge\n"
                 "for i in range(15): knowledge.save(sys.argv[2], 'owner', 'fact', f'{sys.argv[1]}-{i}')\n")
         env = {**os.environ, "PYTHONPATH": str(REPO)}
-        procs = [subprocess.Popen([sys.executable, "-B", "-c", code, tag, str(self.state)], env=env, cwd=str(REPO),
-                                  stderr=subprocess.PIPE, text=True) for tag in ("a", "b", "c")]
+        procs = [subprocess.Popen([sys.executable, "-c", code, tag, str(self.state)], env=env, cwd=str(REPO))
+                 for tag in ("a", "b", "c")]
         for proc in procs:
-            self.addCleanup(proc.kill)
-        for proc in procs:
-            # 60 s ran out once with the machine's load near 440 (2026-11-16), 180 s once with a whole test run stalled
-            # on its network storage (2026-12-03); an idle machine needs well under a second.
-            _, err = proc.communicate(timeout=180)
-            self.assertEqual(proc.returncode, 0, err[-3000:])
+            # 60 s ran out once with the machine's load near 440 (2026-11-16); an idle machine needs a few seconds.
+            self.assertEqual(proc.wait(timeout=180), 0)
         texts = sorted(e["text"] for e in knowledge.entries(self.state))
         self.assertEqual(texts, sorted(f"{t}-{i}" for t in "abc" for i in range(15)))
         self.assertEqual(len((self.state / "knowledge" / "owner.jsonl").read_text().splitlines()), 45)
@@ -240,15 +230,13 @@ class StoreTest(StateCase):
         self.assertEqual(([e["id"] for e in owner], space), ([new["id"]], []))  # b was dropped.
 
     def test_the_switches(self):
-        self.assertTrue(knowledge.enabled({}))
+        self.assertFalse(knowledge.enabled({}))
         self.assertTrue(knowledge.enabled({knowledge.ENV: " 1 "}))
-        self.assertTrue(knowledge.enabled({knowledge.ENV: ""}))
-        self.assertFalse(knowledge.enabled({knowledge.ENV: "0"}))
-        self.assertFalse(knowledge.enabled({knowledge.ENV: "off"}))
+        self.assertFalse(knowledge.enabled({knowledge.ENV: "true"}))
         self.assertEqual(knowledge.history_cmd({knowledge.HISTORY_ENV: " /a/kb-history "}), "/a/kb-history")
         self.assertEqual(knowledge.history_cmd({knowledge.HISTORY_ENV: "kb-history"}), "")
         self.assertEqual(knowledge.history_cmd({}), "")
-        self.assertEqual(butler_tool_specs.HISTORY_ENV, knowledge.HISTORY_ENV)
+        self.assertEqual((butler_tool_specs.KNOWLEDGE_ENV, butler_tool_specs.HISTORY_ENV), (knowledge.ENV, knowledge.HISTORY_ENV))
 
 
 def entry(text, at, **fields):
@@ -295,7 +283,7 @@ class BlockTest(StateCase):
 
 
 class TurnTest(StateCase):
-    """What a turn's rules and a resumed turn's reminder carry (app/turns/runs.py), and that without the variables they are
+    """What a turn's rules and a resumed turn's reminder carry (app/runs.py), and that without the variables they are
     exactly what they were."""
 
     def setUp(self):
@@ -328,21 +316,20 @@ class TurnTest(StateCase):
         knowledge.save(self.ctx.state_dir, "workspace", "fact", "别处的事实", workspace="other")
 
     def test_with_both_variables_unset_the_rules_and_the_resumed_reminder_are_word_for_word_what_they_were(self):
-        self.env(**{knowledge.ENV: "0", knowledge.HISTORY_ENV: ""})
+        self.env(**{knowledge.ENV: "", knowledge.HISTORY_ENV: ""})
         self.save()  # Entries on disk change nothing while the switch is off.
         runs = self.app().runs
         job = self.job()
         self.assertEqual(runs.bridge_rules(self.ctx, job), self.old_rules(runs, job))
         self.assertEqual(runs.bridge_rules(self.ctx), self.old_rules(runs, None))
         rules = runs.bridge_rules(self.ctx, job)
-        resumed = runs._with_rules(self.ctx, job, "MSG", rules, system=False, fresh=False, rules_session=False)
-        # The resumed contract is all of it but the image rule (WAVE12 C9: one text every turn, so its version holds).
+        resumed = runs._with_rules(self.ctx, job, "MSG", rules, fresh=False, rules_session=False)
         self.assertEqual(resumed, "MSG\n\n" + resume_reminders() + "\n\n" + workspace_block(self.ctx.workspace_name, self.ctx.workdir)
-                         + "\n\n" + checkpoint_rules(images=False))
-        fresh = runs._with_rules(self.ctx, job, "MSG", rules, system=False, fresh=True, rules_session=False)
+                         + "\n\n" + CHECKPOINT_RULES)
+        fresh = runs._with_rules(self.ctx, job, "MSG", rules, fresh=True, rules_session=False)
         self.assertEqual(fresh, rules + "\n\nMSG")
         self.assertEqual(butler_rules(), "\n".join(("[管家规则]", *AREA_OPENING, *SHARED_RULES, USAGE_RULE, area_rule())))
-        self.assertEqual(butler_tool_specs.listed({"COVEY_KNOWLEDGE": "0", "COVEY_PROJECTS": "0", "COVEY_BUTLER_RULES": "0"}), butler_tool_specs.TOOLS)
+        self.assertEqual(butler_tool_specs.listed({}), butler_tool_specs.TOOLS)
         self.assertFalse(Path(self.ctx.state_dir, "knowledge", "x").exists())
 
     def test_a_new_session_reads_the_entries_before_the_checkpoint_rules_with_the_remember_rule_after_them(self):
@@ -377,18 +364,24 @@ class TurnTest(StateCase):
                 self.assertEqual(REMEMBER_RULE in rules, owner)
 
     def test_the_history_command_is_there_without_any_entry_and_without_the_other_switch(self):
-        self.env(**{knowledge.ENV: "0", knowledge.HISTORY_ENV: "/absolute/kb-history"})
+        self.env(**{knowledge.ENV: "", knowledge.HISTORY_ENV: "/absolute/kb-history"})
         rules = self.app().runs.bridge_rules(self.ctx, self.job())
         self.assertIn(history_line("/absolute/kb-history"), rules)
         self.assertNotIn(REMEMBER_RULE, rules)
 
-    def test_a_proxy_topic_and_the_butler_get_no_remember_rule_and_a_proxy_topic_nothing(self):
+    def test_a_proxy_topic_a_redacted_topic_and_the_butler_get_no_remember_rule_and_a_proxy_topic_nothing(self):
         self.env(**ON, **{knowledge.HISTORY_ENV: "/absolute/kb-history"})
         self.save()
         runs = self.app().runs
         main = self.job(chat=DM, sender="", topic=butler.butler_topic_id(DM))
         self.assertNotIn(REMEMBER_RULE, runs.bridge_rules(self.ctx, main))
         self.assertIn(KNOWLEDGE_HEAD, runs.bridge_rules(self.ctx, main))
+        write_topic(self.ctx, redaction=True)
+        job = self.job(topic="t1")
+        with mock.patch.object(knowledge_turn, "topic_redaction", return_value=True):
+            self.assertNotIn(REMEMBER_RULE, runs.bridge_rules(self.ctx, job))
+        with mock.patch.object(knowledge_turn, "topic_redaction", side_effect=ValueError("unreadable")):
+            self.assertNotIn(REMEMBER_RULE, runs.bridge_rules(self.ctx, job))
         write_topic(self.ctx, proxy={"contact": "ou_x"})
         rules = runs.bridge_rules(self.ctx, self.job(chat=DM, sender=OWNER))
         self.assertNotIn(KNOWLEDGE_HEAD, rules)
@@ -411,7 +404,7 @@ class TurnTest(StateCase):
         knowledge_path.write_text(json.dumps(event, ensure_ascii=False) + "\n")
         job = self.job(topic="t1", job_id=5)
         rules = runs.bridge_rules(self.ctx, job)
-        text = lambda: runs._with_rules(self.ctx, job, "MSG", rules, system=False, fresh=False, rules_session=False)  # noqa: E731
+        text = lambda: runs._with_rules(self.ctx, job, "MSG", rules, fresh=False, rules_session=False)  # noqa: E731
         self.assertIn("早就有的", rules)  # A new session has everything.
         self.assertNotIn("早就有的", text())
         self.assertNotIn(KNOWLEDGE_NEW_HEAD, text())
@@ -431,12 +424,12 @@ class TurnTest(StateCase):
         runs = self.app().runs
         knowledge.save(self.ctx.state_dir, "owner", "fact", "有的")
         job = self.job(topic="t9")
-        text = runs._with_rules(self.ctx, job, "MSG", "RULES", system=False, fresh=False, rules_session=False)
+        text = runs._with_rules(self.ctx, job, "MSG", "RULES", fresh=False, rules_session=False)
         self.assertNotIn("有的", text)
         self.assertIn(history_line("/absolute/kb-history"), text)  # The command line is every turn's.
 
     def test_a_turn_the_butler_or_a_lead_handed_on_gets_no_remember_rule_and_the_owners_own_message_does(self):
-        """app/memory/knowledge_collect.py drops a hand-on's remember (the butler took the owner's 记一下 with its own tool), so its
+        """app/knowledge_collect.py drops a hand-on's remember (the butler took the owner's 记一下 with its own tool), so its
         model is never told to write one and to tell the owner 已记下 (2026-11-22, T651). Its message id says it, not its
         prompt_text: the owner's own message has one too."""
         self.env(**ON)
@@ -448,86 +441,108 @@ class TurnTest(StateCase):
         for job, carried in ((handed, False), (own, True)):
             with self.subTest(job.message_id):
                 self.assertEqual(REMEMBER_RULE in runs.bridge_rules(self.ctx, job), carried)
-                resumed = runs._with_rules(self.ctx, job, "MSG", "RULES", system=False, fresh=False, rules_session=False)
+                resumed = runs._with_rules(self.ctx, job, "MSG", "RULES", fresh=False, rules_session=False)
                 self.assertEqual(REMEMBER_RULE in resumed, carried)
 
-    def test_the_session_that_has_the_rules_at_system_level_gets_no_reminder(self):
+    def test_the_session_that_has_the_rules_at_system_level_gets_no_rules_again(self):
         self.env(**ON)
         runs = self.app().runs
         knowledge.save(self.ctx.state_dir, "owner", "fact", "有的")
-        self.assertEqual(runs._with_rules(self.ctx, self.job(), "MSG", "RULES", system=True, fresh=False, rules_session=True),
-                         "MSG")
+        resumed = runs._with_rules(self.ctx, self.job(), "MSG", "RULES", fresh=False, rules_session=True)
+        # Only what changes follows the message (core/harness.py turn_context_note): the rules are at system level.
+        self.assertTrue(resumed.startswith("MSG\n\n"))
+        self.assertNotIn("RULES", resumed)
+
+    def test_knowledge_cursor_catches_mid_turn_entries_ignores_failed_turns_and_resends_after_compaction(self):
+        from covey.core.trace_store import save_trace
+
+        self.env(**ON)
+        runs = self.app().runs
+        t0 = time.time() - 200
+        # Turn 4 started at t0 and ended at t0+100; Turn 5 failed later without touching the session.
+        write_job(self.ctx.state_dir, "om4", job_id=4, topic_id="t1", chat_id=GROUP, status="done", session_id="s1",
+                  timings={"backend_requested": t0, "execution_finished": t0 + 100})
+        write_job(self.ctx.state_dir, "om5", job_id=5, topic_id="t1", chat_id=GROUP, status="failed", session_id="s1",
+                  timings={"backend_requested": t0 + 120, "execution_finished": t0 + 130})
+        # Save an older entry and a mid-turn entry through knowledge.save, then adjust their timestamps.
+        old, _ = knowledge.save(self.ctx.state_dir, "owner", "fact", "更早的老知识")
+        mid, _ = knowledge.save(self.ctx.state_dir, "owner", "fact", "轮中由别的话题写入的事实")
+        kpath = Path(self.ctx.state_dir) / "knowledge" / "owner.jsonl"
+        rows = [json.loads(line) for line in kpath.read_text().splitlines() if line.strip()]
+        rows[0]["at"] = "2020-01-01T00:00:00+08:00"
+        rows[1]["at"] = time.strftime("%Y-%m-%dT%H:%M:%S+08:00", time.localtime(t0 + 50))
+        kpath.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in rows) + "\n")
+        job6 = self.job(topic="t1", job_id=6, session_id="s1")
+        text6 = runs._with_rules(self.ctx, job6, "MSG", "RULES", fresh=False, rules_session=True)
+        self.assertIn("轮中由别的话题写入的事实", text6)
+        self.assertNotIn("更早的老知识", text6)
+        self.assertTrue(old["id"] and mid["id"])
+        # After compaction on Turn 6, Turn 7 receives full knowledge including older entries.
+        write_job(self.ctx.state_dir, "om6", job_id=6, topic_id="t1", chat_id=GROUP, status="done", session_id="s1",
+                  timings={"backend_requested": t0 + 150, "execution_finished": t0 + 160})
+        save_trace(self.ctx.state_dir, "om6", {"steps": {"c1": {"title": "压缩上下文", "status": "done", "started": t0 + 155}}})
+        job7 = self.job(topic="t1", job_id=7, session_id="s1")
+        text7 = runs._with_rules(self.ctx, job7, "MSG", "RULES", fresh=False, rules_session=True)
+        self.assertIn("更早的老知识", text7)
 
 
 class SpecsTest(StateCase):
     def test_the_tools_are_listed_only_where_the_variables_say_so(self):
-        quiet = {"COVEY_PROJECTS": "0"}
-        names = lambda env: [t["name"] for t in butler_tool_specs.listed({**quiet, **env})]  # noqa: E731
+        names = lambda env: [t["name"] for t in butler_tool_specs.listed(env)]  # noqa: E731
         base = [t["name"] for t in butler_tool_specs.TOOLS]
-        # The knowledge tools gave way to the memory tools, in TOOLS whatever the switch says (docs/butler.md 记忆).
-        self.assertEqual(names({knowledge.ENV: "0"}), base)
         self.assertEqual(names({}), base)
-        self.assertNotIn("knowledge_save", [t["name"] for t in butler_tool_specs.listed({})])
-        self.assertIn("memory_save", base)
-        self.assertEqual(names({knowledge.ENV: "1"}), base)
-        self.assertEqual(names({knowledge.ENV: "0", knowledge.HISTORY_ENV: "/a/kb-history"}), base + ["history_search"])
-        self.assertEqual(names({knowledge.ENV: "0", knowledge.HISTORY_ENV: "kb-history"}), base)
-        self.assertEqual(len(names({knowledge.ENV: "1", knowledge.HISTORY_ENV: "/a"})), len(base) + 1)
-        for tool in butler_tool_specs.MEMORY_TOOLS + butler_tool_specs.HISTORY_TOOLS:
+        self.assertEqual(names({knowledge.ENV: "0"}), base)
+        self.assertEqual(names({knowledge.ENV: "1"}), base + ["knowledge_save", "knowledge_update", "knowledge_drop",
+                                                             "knowledge_search"])
+        self.assertEqual(names({knowledge.HISTORY_ENV: "/a/kb-history"}), base + ["history_search"])
+        self.assertEqual(names({knowledge.HISTORY_ENV: "kb-history"}), base)
+        self.assertEqual(len(names({knowledge.ENV: "1", knowledge.HISTORY_ENV: "/a"})), len(base) + 5)
+        for tool in butler_tool_specs.KNOWLEDGE_TOOLS + butler_tool_specs.HISTORY_TOOLS:
             self.assertEqual(set(tool), {"name", "description", "input_schema"})
             for required in tool["input_schema"].get("required", ()):
                 self.assertIn(required, tool["input_schema"]["properties"], tool["name"])
-        self.assertEqual(set(butler_tool_specs.ALL_NAMES) - set(butler_tool_specs.NAMES), {"history_search"})
-        self.assertLessEqual(set(butler_knowledge.TOOLS) - {"history_search"},  # An older session's names, run as the new.
-                             set(butler_tool_specs.RENAMED_TOOLS))
+        self.assertEqual(set(butler_tool_specs.ALL_NAMES) - set(butler_tool_specs.NAMES), set(butler_knowledge.TOOLS))
 
     def test_the_mcp_server_lists_and_accepts_what_its_environment_says(self):
         seen = []
         submit = lambda state, name, args, job_key: seen.append(name) or {"ok": True, "text": "ok", "data": {}}  # noqa: E731
-        quiet = {"COVEY_PROJECTS": "0"}
-        plain = butler_mcp.Server({butler.STATE_ENV: str(self.state), butler.JOB_ENV: "j", knowledge.ENV: "0", **quiet},
-                                  submit=submit)
-        on = butler_mcp.Server({butler.STATE_ENV: str(self.state), butler.JOB_ENV: "j", **quiet, **ON,
+        plain = butler_mcp.Server({butler.STATE_ENV: str(self.state), butler.JOB_ENV: "j"}, submit=submit)
+        on = butler_mcp.Server({butler.STATE_ENV: str(self.state), butler.JOB_ENV: "j", **ON,
                               knowledge.HISTORY_ENV: "/absolute/kb-history"}, submit=submit)
         self.assertEqual(len(butler_mcp.tool_list(plain.environ)), len(butler_tool_specs.TOOLS))
-        self.assertEqual(len(butler_mcp.tool_list(on.environ)), len(butler_tool_specs.TOOLS) + 1)
-        renamed = plain.call({"name": "knowledge_save", "arguments": {}})  # An older session's: run as memory_save.
-        self.assertFalse(renamed["isError"])
-        self.assertEqual(seen.pop(), "memory_save")
+        self.assertEqual(len(butler_mcp.tool_list(on.environ)), len(butler_tool_specs.TOOLS) + 5)
+        refused = plain.call({"name": "knowledge_save", "arguments": {}})
+        self.assertTrue(refused["isError"])
+        self.assertIn("没有开 knowledge_save", refused["content"][0]["text"])
         self.assertEqual(plain.call({"name": "rm_rf", "arguments": {}})["content"][0]["text"], "没有这个工具：rm_rf")
         self.assertFalse(on.call({"name": "history_search", "arguments": {"query": "x"}})["isError"])
         self.assertEqual(seen, ["history_search"])
 
     def test_the_mcp_config_hands_the_variables_on_only_when_the_bridge_has_them(self):
-        mine = {butler.STATE_ENV, butler.JOB_ENV, knowledge.ENV, knowledge.HISTORY_ENV}
-        mine |= {name for key in mine for name in cenv.spellings(key)}
-        handed = lambda: {k: v for k, v in butler.mcp_config(Path("/r"), Path("/s"), "job-1", "/usr/bin/python3")  # noqa: E731
-                          ["mcpServers"]["bridge"]["env"].items() if k in mine}
-        # COVEY_KNOWLEDGE lists no tool in the MCP server any more (core/butler_tool_specs.py listed): it is not handed on.
-        self.env(**{knowledge.ENV: "0", knowledge.HISTORY_ENV: ""})
-        self.assertEqual(handed(), cenv.mirrored({butler.STATE_ENV: "/s", butler.JOB_ENV: "job-1"}))
+        self.env(**{knowledge.ENV: "", knowledge.HISTORY_ENV: ""})
+        plain = butler.mcp_config(Path("/r"), Path("/s"), "job-1", "/usr/bin/python3")
+        self.assertEqual(plain["mcpServers"]["bridge"]["env"],
+                         cenv.mirrored({butler.STATE_ENV: "/s", butler.JOB_ENV: "job-1"}))
         self.env(**ON, **{knowledge.HISTORY_ENV: " /absolute/kb-history "})
-        self.assertEqual(handed(), cenv.mirrored({butler.STATE_ENV: "/s", butler.JOB_ENV: "job-1",
-                                                  knowledge.HISTORY_ENV: "/absolute/kb-history"}))
+        env = butler.mcp_config(Path("/r"), Path("/s"), "job-1", "/usr/bin/python3")["mcpServers"]["bridge"]["env"]
+        self.assertEqual(env, cenv.mirrored({butler.STATE_ENV: "/s", butler.JOB_ENV: "job-1", knowledge.ENV: "1",
+                                             knowledge.HISTORY_ENV: "/absolute/kb-history"}))
 
     def test_the_butlers_rules_name_the_order_of_looking_things_up(self):
-        self.env(**{knowledge.ENV: "0", knowledge.HISTORY_ENV: ""})
-        self.assertNotIn("“记一下”", butler_rules())
+        self.env(**{knowledge.ENV: "", knowledge.HISTORY_ENV: ""})
+        self.assertNotIn("knowledge_search", butler_rules())
         self.assertNotIn("history_search", butler_rules())
         self.env(**ON)
         rules = butler_rules()
-        # The memory tools the butler is listed: memory_*, never the older names it cannot call.
-        for words in ("memory_save", "“记一下”", "topic_read", "不写短码", "memory_revise", "retire",
-                      "memory_search → topics_search，"):
+        for words in ("knowledge_save", "“记一下……”", "topic_read", "列出 id 和正文", "knowledge_update", "knowledge_drop",
+                      "principle_save", "knowledge_search → topics_search，"):
             self.assertIn(words, rules)
-        for words in ("knowledge_save", "knowledge_update", "knowledge_drop", "knowledge_search", "principle_save", "principles_list"):
-            self.assertNotIn(words, rules)
         self.assertNotIn("history_search", rules)
         self.env(**{knowledge.HISTORY_ENV: "/absolute/kb-history"})
-        self.assertIn("memory_search → topics_search → history_search", butler_rules())
-        self.env(**{knowledge.ENV: "0"})
+        self.assertIn("knowledge_search → topics_search → history_search", butler_rules())
+        self.env(**{knowledge.ENV: ""})
         self.assertIn("topics_search → history_search", butler_rules())
-        self.assertNotIn("“记一下”", butler_rules())
+        self.assertNotIn("knowledge_save", butler_rules())
 
 
 class ToolTest(StateCase):
@@ -538,18 +553,15 @@ class ToolTest(StateCase):
         (self.state / "workspace-config.json").write_text(json.dumps({"workspaces": {"bridge": "/x", "kb": "/y"}}))
         write_job(self.state, "main-1", chat_id=self.CHAT, topic_id=butler.butler_topic_id(self.CHAT), job_id=12,
                   status="running")
-        runtime = type("R", (), {
-            "log": staticmethod(lambda line: None),
-            "access": type("A", (), {"owner_chat": staticmethod(lambda: self.CHAT),
-                                     "owner_space": staticmethod(lambda: self.CHAT)})(),
-        })()
+        runtime = type("R", (), {"log": staticmethod(lambda line: None),
+                                 "access": type("A", (), {"owner_chat": staticmethod(lambda: self.CHAT)})()})()
         self.env_ = ButlerEnv(runtime, None, None, None, state_dir=self.state, profile="unit")
 
     def call(self, name, **args):
         return butler_knowledge.TOOLS[name](self.env_, butler_requests.Request("r1", name, args, "main-1", time.time()))
 
     def test_every_tool_says_so_when_the_switch_is_off(self):
-        self.env(**{knowledge.ENV: "0"})
+        self.env(**{knowledge.ENV: ""})
         for name, args in (("knowledge_save", {"scope": "owner", "kind": "fact", "text": "x"}),
                            ("knowledge_update", {"id": "k000000", "text": "x", "reason": "r"}),
                            ("knowledge_drop", {"id": "k000000", "reason": "r"}), ("knowledge_search", {"query": "x"})):
@@ -703,7 +715,7 @@ class HistoryTest(StateCase):
 
 
 class CollectTest(StateCase):
-    """app/memory/knowledge_collect.py: a topic's remember written once, by the Bridge, under five conditions."""
+    """app/knowledge_collect.py: a topic's remember written once, by the Bridge, under five conditions."""
 
     REMEMBER = [{"kind": "pitfall", "text": "rg 会扫 NAS", "why": "爆过内存", "scope": "workspace"},
                 {"kind": "decision", "text": "发版前先跑全量", "scope": "owner"}]
@@ -750,18 +762,6 @@ class CollectTest(StateCase):
         self.assertEqual(space["source"], {"job_key": "om5", "job_id": 5, "topic": "T483"})
         self.assertIn("knowledge remember written=2 job=#5", self.logs)
 
-    def test_with_the_memory_on_a_remember_is_dropped_the_memorys_one_rule_takes_it(self):
-        # T908 M3a: with COVEY_MEMORY=1 the remember rule is never told (app/memory/knowledge_turn.py remembers); one a session still
-        # writes from older rules carries no quote of his words to prove it by, and is dropped.
-        from covey.core import memstore
-        self.env(COVEY_MEMORY="1")
-        job = self.turn(remember=[*self.REMEMBER, {"kind": "fact", "text": "目前是第 3 代", "scope": "owner"}])
-        self.collect(job)
-        self.assertEqual(memstore.entries(self.state), [])
-        self.assertEqual(self.written(), [])  # Nor the old store.
-        self.assertNotIn("knowledge_remembered", find_job_record(self.state, job.message_id))
-        self.assertEqual(self.logs, [f"knowledge remember ignored reason=memory job=#{job.job_id}"])
-
     def test_a_turn_waiting_for_the_owners_answer_counts_as_ended_normally(self):
         self.collect(self.turn(status="waiting_user"))
         self.assertEqual(len(self.written()), 2)
@@ -799,13 +799,19 @@ class CollectTest(StateCase):
                 self.assertEqual(self.logs, [f"knowledge remember written=1 job=#{job.job_id}"])
         self.assertEqual(sorted(e["text"] for e in self.written()), [f"坑 {n}" for n in range(len(cases))])
 
-    def test_a_proxy_topic_writes_nothing(self):
-        for topic_data in ({"proxy": {"contact": "ou_x"}},):
+    def test_a_proxy_topic_and_a_redacted_topic_or_one_whose_setting_cannot_be_read_write_nothing(self):
+        for topic_data in ({"proxy": {"contact": "ou_x"}}, {"redaction": True}):
             write_topic(self.state, topic_id="t1", topic_number=483, **topic_data)
             self.ctx.history_path = self.state / "topics" / "t1" / "history.jsonl"
             with self.subTest(topic_data):
                 self.collect(self.turn())
                 self.assertEqual(self.written(), [])
+        (self.state / "topics" / "t1" / "topic.json").write_text("{broken")
+        self.logs.clear()
+        job = self.turn()
+        self.collect(job)
+        self.assertEqual(self.written(), [])
+        self.assertIn(f"knowledge remember ignored reason=redaction-unreadable job=#{job.job_id}", self.logs)
 
     def test_the_same_turn_collected_twice_writes_once(self):
         job = self.turn()
@@ -823,14 +829,14 @@ class CollectTest(StateCase):
         self.assertEqual(self.logs, [f"knowledge remember ignored reason=no-trigger job=#{job.job_id}"])
 
     def test_off_it_does_not_even_read_the_checkpoint(self):
-        self.env(**{knowledge.ENV: "0"})
+        self.env(**{knowledge.ENV: ""})
         with mock.patch.object(knowledge_collect, "read_checkpoint", side_effect=AssertionError("read")):
             self.collect(self.turn())
         self.assertEqual((self.written(), self.logs), ([], []))
 
     def test_a_failure_to_write_is_a_log_line_not_an_error(self):
         job = self.turn()
-        with mock.patch.object(knowledge, "_append", side_effect=OSError("NAS gone")):
+        with mock.patch.object(knowledge.os, "open", side_effect=OSError("NAS gone")):
             self.collect(job)
         self.assertEqual(self.written(), [])
         self.assertEqual(self.logs, ["knowledge remember failed job=#5: OSError"])
@@ -886,7 +892,7 @@ class DigestTest(StateCase):
     def test_the_part_lists_new_rewritten_and_dropped_entries_and_is_left_out_when_off_or_empty(self):
         a, _ = knowledge.save(self.state, "owner", "fact", "旧的")
         now = time.time()
-        self.env(**{knowledge.ENV: "0"})
+        self.env(**{knowledge.ENV: ""})
         self.assertEqual(digest.knowledge_view(self.state, now - 60, now + 60), {})
         self.env(**ON)
         view = digest.knowledge_view(self.state, now - 60, now + 60)
@@ -930,7 +936,7 @@ class DigestTest(StateCase):
         knowledge.save(self.state, "owner", "fact", "新的")
         view = digest.collect(self.state, DM, now + 60, now - 3600, now + 60)
         self.assertEqual(view["knowledge"]["rows"][0]["text"], "新的")
-        self.env(**{knowledge.ENV: "0"})
+        self.env(**{knowledge.ENV: ""})
         self.assertNotIn("knowledge", digest.collect(self.state, DM, now + 60, now - 3600, now + 60))
 
 

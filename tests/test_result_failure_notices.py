@@ -6,6 +6,7 @@ import unittest
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
+from support import requires_extension
 from covey.core.result import (DETAILS, ERROR_CODES, FAILURES, NOTICE, RECOVERY_DEFAULT, ExecutionOutcome,
                                         VerifiedRootReply)
 from covey.core.saved_results import display_saved_reply
@@ -19,19 +20,20 @@ class FixedFailureNoticeTests(unittest.TestCase):
         self.assertLessEqual(set(FAILURES), ERROR_CODES)
         self.assertTrue(all("{label}" in text for text in FAILURES.values()))
 
+    @requires_extension()
     def test_each_fixed_error_code_has_a_specific_safe_detail_without_rewriting_root(self):
         details = {
-            "child_error": ("子任务", "停住了"),
+            "child_error": ("子任务", "失败"),
             "child_aborted": ("子任务", "中止"),
             "child_unknown": ("子任务", "无法确认"),
             "settle_timeout": ("等待时间", "未全部结束"),
-            "root_failed": ("主任务", "出错"),
+            "root_failed": ("主任务", "失败"),
             "root_incomplete": ("主任务", "无法确认"),
             "policy_refusal": ("明确拒绝", "停止自动继续"),
             "policy_fallback": ("明确降级", "停止自动继续"),
             "cancelled": ("执行已取消",),
             "timeout": ("任务执行时间", "已到"),
-            "transport_error": ("连接", "断了"),
+            "transport_error": ("连接", "异常"),
             "cleanup_unconfirmed": ("清理", "尚未确认"),
             "protocol_error": ("返回的信息", "未通过核对"),
             "session_guard": ("原生会话", "安全续接条件"),
@@ -50,13 +52,10 @@ class FixedFailureNoticeTests(unittest.TestCase):
             "quota_exhausted": ("额度", "已用完"),
             "model_blocked": ("安全拒绝", "不是限流"),
             "redaction_failed": ("敏感词脱敏", "没有发给模型服务"),
-            "read_only_refused": ("只能只读", "后端没有启动"),
-            "request_hung": ("长时间没有回应", "停下了这一轮"),
-            "model_unavailable": ("当前账号里用不了", "下线"),
-            "runaway_loop": ("防死循环保护", "自动停下"),
+            "read_only_refused": ("群成员只读", "后端没有启动"),
         }
         self.assertEqual(set(details), set(ERROR_CODES) - {""})
-        reply = VerifiedRootReply("claude", "11111111-2222-4333-8444-555555555555",
+        reply = VerifiedRootReply("maso", "11111111-2222-4333-8444-555555555555",
             "synthetic-session", ("synthetic-user",), ("synthetic-root",), "  Exact root body\nfinal line  ")
         generic = ExecutionOutcome("failed").notice()
         for code, tokens in details.items():
@@ -79,12 +78,12 @@ class FixedFailureNoticeTests(unittest.TestCase):
     def test_a_rate_limit_failure_says_why_and_how_to_go_on_in_plain_words(self):
         reply = ExecutionOutcome("failed", "rate_limited").failure_reply()
         self.assertTrue(reply.startswith("本轮任务未全部完成。模型服务限流：请求或 token 速率超过了上游限制"))
-        for token in ("怎么继续", "几分钟", "在本话题直接发一条消息", "新会话", "“换配置”"):
+        for token in ("怎么继续", "几分钟", "在本话题直接发一条消息", "新会话", "🔁 换配置"):
             self.assertIn(token, reply)
         self.assertNotIn("原生会话不可续接", reply)
         # Other failures keep their wording.
         self.assertEqual(ExecutionOutcome("failed", "root_failed").failure_reply(),
-                         "本轮任务未全部完成。主任务中途出错了。" + RECOVERY_DEFAULT)
+                         "本轮任务未全部完成。主任务后续执行失败。未取得可交付的已验证公开回复，原生会话不可续接。")
         self.assertEqual(ExecutionOutcome("completed").failure_reply(), RECOVERY_DEFAULT)
 
     def test_a_background_wait_limit_says_what_was_stopped_and_how_to_go_on(self):

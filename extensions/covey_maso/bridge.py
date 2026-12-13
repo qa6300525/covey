@@ -14,8 +14,8 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
-from covey.core.harness import (CONSULT, READ, TOOL_LIMIT, BackendConfig, BackendRuntime, HARNESS_REGISTRY,
-                                HarnessCapabilities, HarnessSpec)
+from covey.core.harness import (CONSULT, LOOK, READ, TOOL_LIMIT, BackendConfig, BackendRuntime, HARNESS_REGISTRY,
+                                HarnessCapabilities, HarnessSpec, turn_context_note)
 from covey.core.reply_state import ReplyError, ReplyState
 from covey.core.state import read_object, write_json, write_private_text
 from covey.core.steer import SteerRefused, refuse_steer, steer_text
@@ -27,7 +27,7 @@ from covey.core.ttft import FirstToken
 MASO_SPEC = HarnessSpec("maso", "MASO Cowork", "MASO Cowork", "maso-lark", "COVEY_MASO",
                         "maso-lark-bridge", "maso_session", re.compile(r"[\w-]+:[\w-]+", re.ASCII), None)
 
-READ_LIMITS = frozenset({READ, CONSULT})
+READ_LIMITS = frozenset({READ, LOOK, CONSULT})
 READ_ONLY_AGENT = "CoveyReadOnly"
 READ_ONLY_TOOLS = ("Read", "Glob", "Grep")
 READ_ONLY_DESCRIPTION = "Covey strict read-only agent (Read, Glob, Grep only)"
@@ -55,13 +55,6 @@ READ_ONLY_SESSIONS_FILE = "maso-readonly-sessions.json"
 DIGEST_LIMIT = 24000
 DIGEST_HISTORY_ITEMS = 80
 DIGEST_ENTRY_CHARS = 600
-
-
-def _turn_context_note(path) -> str:
-    return (f"Covey 每轮的上下文文件：{path}\n"
-            "用户消息里只有主人这一轮发来的原话。每轮开始先读这个文件：里面有当前时间、最近的对话、本任务检查点文件、"
-            "上次任务状态、附件和引用，以及新给的或有变化的记忆、原则、专项记忆和知识条目，照着办。"
-            "主人的原话以当前用户消息为准。当前用户消息自己带着 Covey 的规定和检查点文件时，以消息为准，不读这个文件。")
 
 
 class MasoSessionStore:
@@ -773,7 +766,8 @@ class MasoBackend(BackendRuntime):
         # read_only / collab: strict ``CoveyReadOnly`` agent (``only_allowed_tools: true`` -> Read, Glob, Grep only)
         # plus read-only ``session_digest`` over ``/api/sessions/<id>/history``.
         return HarnessCapabilities(steering=True, steer_reads=True, collab=True, read_only=True,
-                                   system_instructions=True, model_requests=True)
+                                   system_instructions=True, managed_system_instructions=True,
+                                   resume_interrupted=True, model_requests=True)
 
     def local_preflight(self, ctx):
         try:
@@ -925,13 +919,12 @@ class MasoBackend(BackendRuntime):
             raise ValueError("无效的 MASO 会话和主 Agent 标识")
         session, root = pointer.split(":")
         path = f"/api/sessions/{session}"
-        user_message = getattr(request, "user_message", None)
-        if user_message is not None:
+        if request.user_message is not None:
             context_file = ctx.session_path.parent / f"maso-turn-{session}.txt"
             if not context_file.exists():
                 endpoint = path + "/extra-system-prompt"
                 existing = get(port, endpoint)["extra_system_prompt"] if incoming_pointer == pointer and incoming_pointer else ""
-                rules = request.instructions + "\n\n" + _turn_context_note(context_file)
+                rules = request.instructions + "\n\n" + turn_context_note(context_file)
                 extra = f"{existing}\n\n{rules}" if existing else rules
                 send_json(port, "PUT", endpoint, {"extra_system_prompt": extra})
             write_private_text(context_file, request.prompt)
@@ -946,7 +939,7 @@ class MasoBackend(BackendRuntime):
             request.check_cancelled()
             sent = True
             try:
-                content = request.prompt if user_message is None else user_message
+                content = request.prompt if request.user_message is None else request.user_message
                 receipt = post(port, path + "/messages",
                                {"agent_id": root, "message_id": input_id, "content": content})
                 if receipt["message"]["id"] != input_id or receipt["message"]["agent_id"] != root:

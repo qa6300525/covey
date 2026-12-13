@@ -1,14 +1,13 @@
 """Resolve service storage independently of the execution workspace.
 
-Path resolution is read-only. A component's store is under the data home unless an operator explicitly
-supplies --state-dir or the backend STATE_DIR.
+Defaults live under the data home. An explicit --state-dir or backend STATE_DIR takes precedence.
 """
 
 from __future__ import annotations
 
 import argparse
 import os
-import subprocess
+import sys
 from pathlib import Path
 import covey.core.env as cenv
 
@@ -44,118 +43,53 @@ def entry_script(name: str) -> Path:
     return path
 
 
-def configured_data_home(environ=None) -> Path | None:
-    """Explicit COVEY_DATA_HOME path, or None when unset or invalid."""
-    override = cenv.get("COVEY_DATA_HOME", "", environ).strip()
-    if not override:
-        return None
-    expanded = expand_user(override)
-    return expanded.resolve() if expanded is not None else None
-
-
 def data_home(repo_root: Path | None = None) -> Path:
-    configured = configured_data_home()
-    if configured is not None:
-        return configured
     root = (repo_root or tool_root()).resolve()
-    # A deployed release lives at <data_home>/releases/<rel>; walk up two levels instead of inventing releases/<rel>-data.
-    if (root.parent.name == "releases" and len(root.parents) >= 3
-            and ((root / "RELEASE_MANIFEST").is_file() or not (root / ".git").exists())):
-        return root.parents[1]
+    override = cenv.get("COVEY_DATA_HOME", "").strip()
+    if override:
+        return Path(override).expanduser().resolve()
     # Stay on the same storage volume as the tool checkout, outside its source.
     return root.with_name(root.name + "-data")
 
 
-def data_home_for(state_dir: Path, repo_root: Path | None = None) -> Path | None:
-    """The data home ``state_dir`` belongs to: COVEY_DATA_HOME when set, the default sibling data home when
-    ``state_dir`` lives under it, or an ancestor within two levels holding a data-home marker (install.json,
-    harnesses.json or bridge-services/). None for an isolated temporary directory outside any data home."""
-    configured = configured_data_home()
-    if configured is not None:
-        return configured
-    resolved = Path(state_dir).expanduser().resolve()
-    default_home = data_home(repo_root=repo_root)
-    if resolved.is_relative_to(default_home):
-        return default_home
-    for ancestor in resolved.parents[:2]:
-        if ((ancestor / "install.json").is_file() or (ancestor / "harnesses.json").is_file()
-                or (ancestor / "bridge-services").is_dir()):
-            return ancestor
-    return None
+def warn_legacy(path: Path, home: Path | None = None) -> None:
+    """Report an outgoing image resolved from legacy media storage."""
+    print(f"warning: legacy .local-state path resolved: {path}; move it under the data home "
+          f"({home or data_home()}); a later release no longer reads it", file=sys.stderr, flush=True)
 
 
-def main_checkout(path) -> Path:
-    """The main checkout of the git checkout at ``path``: ``path`` itself, or for a linked worktree (``git worktree add``, a
-    topic's, gone with its topic and on a branch with no upstream) the checkout it was added from. What upgrades follow
-    (``<data home>/upgrade.json``); ``path`` when git cannot say."""
-    path = Path(path).resolve()
-    try:
-        done = subprocess.run(["git", "-C", str(path), "rev-parse", "--git-common-dir"], capture_output=True, text=True,
-                              timeout=30)
-    except (OSError, subprocess.TimeoutExpired):
-        return path
-    common = (path / done.stdout.strip()).resolve() if done.returncode == 0 and done.stdout.strip() else None
-    return common.parent if common is not None and common.name == ".git" else path
-
-
-def component_dir(name: str, *, repo_root: Path | None = None) -> Path:
+def component_dir(name: str, *, repo_root: Path | None = None, preserve_legacy: bool = True,
+                  legacy_root: Path | None = None) -> Path:
+    """The external component directory. Installed extensions may still supply the retired discovery keywords."""
     if not name or Path(name).name != name or name in {".", ".."}:
         raise ValueError("storage component must be a directory name")
-    return data_home((repo_root or tool_root()).resolve()) / name
+    root = (repo_root or tool_root()).resolve()
+    return data_home(root) / name
 
 
 def service_root(repo_root: Path | None = None) -> Path:
     """The Manager's root (manifests, manager.json): COVEY_SERVICE_ROOT, else
-    <data-home>/bridge-services."""
+    <data-home>/bridge-services. Never a legacy .local-state copy."""
     override = cenv.get("COVEY_SERVICE_ROOT")
     return Path(override) if override else component_dir("bridge-services", repo_root=repo_root)
-
-
-def worktree_root_override(environ=None) -> Path | None:
-    """Explicit COVEY_WORKTREE_ROOT path, or None when unset or invalid."""
-    override = cenv.get("COVEY_WORKTREE_ROOT", "", environ).strip()
-    if not override:
-        return None
-    expanded = expand_user(override)
-    return expanded.resolve() if expanded is not None else None
-
-
-def worktree_root(repo_root: Path | None = None) -> Path:
-    """Topic worktrees root: COVEY_WORKTREE_ROOT, else <data-home>/worktrees."""
-    override = worktree_root_override()
-    if override is not None:
-        return override
-    return component_dir("worktrees", repo_root=repo_root)
-
-
-def tmpdir_override(environ=None) -> Path | None:
-    """Explicit COVEY_TMPDIR path, or None when unset or invalid."""
-    override = cenv.get("COVEY_TMPDIR", "", environ).strip()
-    if not override:
-        return None
-    expanded = expand_user(override)
-    return expanded.resolve() if expanded is not None else None
-
-
-def tmpdir(state_dir: Path, environ=None) -> Path:
-    """Service and task scratch root: COVEY_TMPDIR, else <state-dir>/tmp."""
-    override = tmpdir_override(environ)
-    return override if override is not None else Path(state_dir) / "tmp"
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(prog="covey_paths.py", description=__doc__)
     parser.add_argument("component", nargs="?",
                         help="e.g. codex-lark-bridge or <name>-runtime; service-root is the Manager's root")
+    parser.add_argument("--new", action="store_true", help=argparse.SUPPRESS)  # Called by installed bootstraps.
     args = parser.parse_args()
     if args.component == "service-root":
         print(service_root())
         return
-    print(component_dir(args.component) if args.component else data_home())
+    print(component_dir(args.component)
+          if args.component else data_home())
 
 
 def codex_home() -> Path:
-    """Codex's home: CODEX_HOME, else ~/.codex. Its rollouts (backends/codex/sessions.py) are under it."""
+    """Codex's home: CODEX_HOME, else ~/.codex. Its rollouts (backends/codex/sessions.py) and the login Pi
+    borrows (backends/pi/home.py) are under it."""
     home = os.environ.get("CODEX_HOME", "").strip()
     return Path(home).expanduser() if home else Path.home() / ".codex"
 

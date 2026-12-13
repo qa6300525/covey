@@ -1,70 +1,15 @@
-import { usePaneActive } from '@client/src/lib/keepAlive';
 import React, { useEffect, useId, useRef, useState } from 'react';
-import { AlertTriangle, Check, CheckCircle2, Clock, Loader2, User } from 'lucide-react';
+import { AlertTriangle, Asterisk, Check, CheckCircle2, Clock, Code2, Loader2, Sparkles, User } from 'lucide-react';
 import { useMe } from '@client/src/hooks/use-workbench';
+import { harnessKind } from './lib';
 import { STATES, type ToneKey } from './look.gen';
+import { ticker } from './tick';
 import './look.gen.css';
 
-interface TickBucket {
-  timer: number;
-  now: number;
-  listeners: Set<(now: number) => void>;
-}
-
-const tickBuckets = new Map<number, TickBucket>();
-
-/** 当前活跃的共享时钟分桶数（按间隔去重） */
-export function activeTickBucketCount(): number {
-  return tickBuckets.size;
-}
-
-/** 订阅指定毫秒间隔的全局共享时钟桶：同间隔组件共用同一 timer，全部退订后自动释放 */
-export function subscribeTickBucket(ms: number, listener: (now: number) => void): () => void {
-  if (!Number.isFinite(ms) || ms <= 0 || typeof window === 'undefined') {
-    return () => undefined;
-  }
-  let bucket: TickBucket | undefined = tickBuckets.get(ms);
-  if (!bucket) {
-    const listeners = new Set<(now: number) => void>();
-    const created: TickBucket = {
-      timer: 0,
-      now: Date.now() / 1000,
-      listeners,
-    };
-    created.timer = window.setInterval(() => {
-      const now: number = Date.now() / 1000;
-      created.now = now;
-      for (const fn of created.listeners) fn(now);
-    }, ms);
-    tickBuckets.set(ms, created);
-    bucket = created;
-  }
-  bucket.listeners.add(listener);
-  return () => {
-    const cur: TickBucket | undefined = tickBuckets.get(ms);
-    if (!cur) return;
-    cur.listeners.delete(listener);
-    if (cur.listeners.size === 0) {
-      window.clearInterval(cur.timer);
-      tickBuckets.delete(ms);
-    }
-  };
-}
-
-/** 按间隔订阅全局共享时钟返回“现在”（秒）；ms<=0 停用定时；保活隐藏时不跑，切回可见再补一次当前时刻 */
+/** 每 ms 重算一次“现在”（秒）；reduced-motion 也照走，只是数字。全站共用一个计时器，页面隐藏时停（cv/tick.ts） */
 export function useTick(ms = 1000): number {
   const [n, setN] = useState<number>(() => Date.now() / 1000);
-  // 保活池里藏着的页不跑计时（lib/keepAlive.tsx）；仅从隐藏切回可见时补一下现在的时刻，首次挂载不触发二次渲染
-  const live: boolean = usePaneActive();
-  const wasLiveRef = useRef<boolean>(live);
-  useEffect(() => {
-    const wasLive: boolean = wasLiveRef.current;
-    wasLiveRef.current = live;
-    if (!live) return undefined;
-    if (!Number.isFinite(ms) || ms <= 0) return undefined;
-    if (!wasLive) setN(Date.now() / 1000);
-    return subscribeTickBucket(ms, setN);
-  }, [ms, live]);
+  useEffect(() => ticker.subscribe(ms, (now: number) => setN(now / 1000)), [ms]);
   return n;
 }
 
@@ -75,7 +20,7 @@ const PILL_ICON: Partial<Record<ToneKey, React.FC<{ className?: string }>>> = {
   waiting: Clock, stopped: AlertTriangle, stuck: AlertTriangle, result: CheckCircle2, running: Loader2, done: Check,
 };
 /** 状态胶囊 state_pill：图标加状态词，状态色 12% 底 */
-export const Pill: React.FC<{ tone: ToneKey; text?: React.ReactNode; big?: boolean }> = ({ tone, text, big }) => {
+export const Pill: React.FC<{ tone: ToneKey; text?: string; big?: boolean }> = ({ tone, text, big }) => {
   const Icon = PILL_ICON[tone];
   return (
     <span className={`pill tone-${tone}${big ? ' big' : ''}`}>
@@ -116,8 +61,6 @@ export const RollNum: React.FC<{ value: number }> = ({ value }) => {
 /** 结论带 conclusion_band：小标签、大字（数字等宽）、灰色补充，最后是要你做条或分段状态条。背后一块上亮下暗的真渐变，1px 细边 */
 export const ConclusionBand: React.FC<{
   label: React.ReactNode;
-  /** 首行右侧轻插槽（如看板准数与编号总账触发胶囊） */
-  labelRight?: React.ReactNode;
   n?: number | null;
   words: React.ReactNode;
   breathe?: ToneKey | null;
@@ -126,16 +69,9 @@ export const ConclusionBand: React.FC<{
   counts?: [ToneKey, number][];
   action?: React.ReactNode;
   children?: React.ReactNode;
-}> = ({ label, labelRight, n, words, breathe, sub, counts, action, children }) => (
+}> = ({ label, n, words, breathe, sub, counts, action, children }) => (
   <section className="nb-band" aria-live="polite">
-    {labelRight ? (
-      <div className="nb-l1-row">
-        <div className="nb-l1">{label}</div>
-        <div className="nb-l1-right" aria-live="off">{labelRight}</div>
-      </div>
-    ) : (
-      <div className="nb-l1">{label}</div>
-    )}
+    <div className="nb-l1">{label}</div>
     <div className="nb-main">
       <div className="nb-left">
         <div className="nb-l2">
@@ -195,6 +131,18 @@ export const StateBar: React.FC<{ parts: [ToneKey, number][]; legend?: boolean }
   );
 };
 
+export const Hx: React.FC<{ harness: string; lead?: boolean }> = ({ harness, lead }) => {
+  if (lead) {
+    return (
+      <span className="hxi lead">
+        <Sparkles />
+      </span>
+    );
+  }
+  const k: 'cx' | 'cl' = harnessKind(harness);
+  return <span className={`hxi ${k}`}>{k === 'cx' ? <Code2 /> : <Asterisk />}</span>;
+};
+
 /** 迷你折线（磁贴底部）；series 全 0 时不画 */
 export const Spark: React.FC<{ series: number[]; color: string; className?: string; h?: number }> = ({ series, color, className, h = 26 }) => {
   const id: string = useId().replace(/:/gu, '');
@@ -216,6 +164,33 @@ export const Spark: React.FC<{ series: number[]; color: string; className?: stri
   );
 };
 
+export const Tile: React.FC<{
+  label: React.ReactNode;
+  value: React.ReactNode;
+  sub?: React.ReactNode;
+  cls?: string;
+  series?: number[];
+  color?: string;
+}> = ({ label, value, sub, cls, series, color }) => (
+  <div className={`tile ${cls ?? ''}`}>
+    <div className="k">{label}</div>
+    <div className="v">{value}</div>
+    <div className="sub">{sub}</div>
+    {series ? <Spark series={series} color={color ?? 'var(--accent-t)'} /> : null}
+  </div>
+);
+
+/** “18 分 52 秒”拆成数字加小字单位 */
+export const DurValue: React.FC<{ sec: number | null }> = ({ sec }) => {
+  if (sec === null || !Number.isFinite(sec)) return <>—</>;
+  const s: number = Math.round(sec);
+  const h: number = Math.floor(s / 3600);
+  const m: number = Math.floor((s % 3600) / 60);
+  if (h > 0) return <>{h}<small>小时</small>{m}<small>分</small></>;
+  if (m > 0) return <>{m}<small>分钟</small></>;
+  return <>{s}<small>秒</small></>;
+};
+
 /** 当前登录用户的头像：名字第一个字；取不到时是中性图标，不编名字 */
 export const Avatar: React.FC<{ size?: number }> = ({ size }) => {
   const { data } = useMe();
@@ -228,5 +203,49 @@ export const Avatar: React.FC<{ size?: number }> = ({ size }) => {
   );
 };
 
-/** 字数计数：超了变红（记忆中心和周期任务的表单共用，T1171 合并） */
-export const Counter: React.FC<{ n: number; max: number }> = ({ n, max }) => <span className={`mc-count${n > max ? ' over' : ''}`}>{n}/{max}</span>;
+/**
+ * 会丢东西、收不回来的操作（停止、删除、移除、作废）：点第一下只把字换成 confirm，再点一下才执行；
+ * 4 秒没点、焦点离开就恢复原样。能撤销的操作不用它，给“撤销”。
+ */
+export const ConfirmButton: React.FC<{
+  className?: string;
+  children: React.ReactNode;
+  /** 点了第一下后换成的字，如“确认停止” */
+  confirm: string;
+  onConfirm: () => void;
+  disabled?: boolean;
+  title?: string;
+  label?: string;
+}> = ({ className = 'btn sm', children, confirm, onConfirm, disabled, title, label }) => {
+  const [armed, setArmed] = useState<boolean>(false);
+  const armedAt = useRef<number>(0);
+  useEffect(() => {
+    if (!armed) return undefined;
+    const id: number = window.setTimeout(() => setArmed(false), 4000);
+    return () => window.clearTimeout(id);
+  }, [armed]);
+  return (
+    <button
+      type="button"
+      className={`${className}${armed ? ' cf-armed' : ''}`}
+      disabled={disabled}
+      title={armed ? '再点一下才执行' : title}
+      aria-label={armed ? confirm : label}
+      onBlur={() => setArmed(false)}
+      onClick={(e: React.MouseEvent) => {
+        e.stopPropagation();
+        if (!armed) {
+          armedAt.current = Date.now();
+          setArmed(true);
+          return;
+        }
+        // 连着点的两下（手抖、双击）不算确认
+        if (Date.now() - armedAt.current < 350) return;
+        setArmed(false);
+        onConfirm();
+      }}
+    >
+      {armed ? confirm : children}
+    </button>
+  );
+};

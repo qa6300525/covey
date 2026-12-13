@@ -1,4 +1,4 @@
-"""topics_search (app/butler/butler_search.py, docs/butler.md 按线索找话题): which topic and which turn a link, token, path
+"""topics_search (app/butler_search.py, docs/butler.md 按线索找话题): which topic and which turn a link, token, path
 or keyword came from, on records written into a temporary state directory; topic_read given a turn (``job``)."""
 from __future__ import annotations
 
@@ -10,8 +10,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 from support.records import write_job, state_dir, write_topic
-from covey.app.butler import butler_search, butler_tools
-from covey.app.butler.butler_env import ButlerEnv
+from covey.app import butler_search, butler_tools
+from covey.app.butler_env import ButlerEnv
 from covey.core import butler_requests, butler
 from covey.core.history_storage import append_history
 
@@ -25,12 +25,8 @@ class Fixture:
     def setUp(self):
         self.state = state_dir(self)
         self.logs = []
-        self.runtime = SimpleNamespace(
-            log=self.logs.append, shutdown=threading.Event(),
-            access=SimpleNamespace(owner_chat=lambda: CHAT, owner_space=lambda: CHAT,
-                                   feishu_owner_chat=lambda: CHAT, feishu_deliverable=lambda c: True,
-                                   owner_id=lambda: "ou_owner"),
-        )
+        self.runtime = SimpleNamespace(log=self.logs.append, shutdown=threading.Event(),
+                                       access=SimpleNamespace(owner_chat=lambda: CHAT))
         self.env = ButlerEnv(self.runtime, SimpleNamespace(harnesses={}, default="claude", target=lambda *a: None),
                            None, None, state_dir=self.state, profile="unit")
         self.addCleanup(butler_search._checkpoints.clear)
@@ -85,7 +81,7 @@ class SearchTest(Fixture, unittest.TestCase):
         self.assertRegex(text, r"#4 · [^\n]* · 结果里也有 · 结果：文档写好了：")
         # Written shortened: a partial match, in a later turn of a topic that had it.
         self.assertRegex(text, r"#5 · [^\n]* · 后续沿用（部分匹配） · 结果：流程文档（wiki WikiToke…）")
-        self.assertRegex(text, r"#6 · [^\n]* · 只是提到 · 用户的话：这是之前话题给的")
+        self.assertRegex(text, r"#6 · [^\n]* · 只是提到 · 主人的话：这是之前话题给的")
         self.assertNotIn("没找到", text)  # The butler's turn.
         self.assertNotIn("d4" * 16, text)
         # Ranked: #1 and #4 score alike, the older first; then T3's mention, then #5 (listed with T2).
@@ -138,7 +134,6 @@ class SearchTest(Fixture, unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "最多 5 条"):
             self.call("topics_search", clues=[f"词{i}" for i in range(6)])
         self.env.runtime.access.owner_chat = lambda: None
-        self.env.runtime.access.owner_space = lambda: None
         self.assertFalse(self.call("topics_search", clues=["清单"])["ok"])
 
     def test_clues(self):
@@ -169,7 +164,7 @@ class SearchTest(Fixture, unittest.TestCase):
 
     def test_the_answers_a_checkpoint_keeps_are_the_owners_words(self):
         self.topic("a1" * 16, 1, "t", ("x", "y", {"saved_user_answers": {"answers": {"a": [LINK]}}}, "done"))
-        self.assertRegex(self.call("topics_search", clues=[LINK])["text"], r"#1 · [^\n]* · 只是提到 · 检查点用户的回答：")
+        self.assertRegex(self.call("topics_search", clues=[LINK])["text"], r"#1 · [^\n]* · 只是提到 · 检查点主人的回答：")
 
 
 class WarmTest(Fixture, unittest.TestCase):
@@ -180,6 +175,22 @@ class WarmTest(Fixture, unittest.TestCase):
         for value in ("1", ""):
             with mock.patch.dict(os.environ, {butler.ENV: value}):
                 self.assertEqual([name for name, _ in search.threads()], ["main-search"])
+
+    def test_in_the_mode_topics_it_waits_for_personal_agent_before_it_reads(self):
+        self.topic("a1" * 16, 1, "t", ("x", "y", {"phase": "一"}, "done"))
+        modes = iter((False, False, True))
+        waited = []
+        self.runtime.shutdown.wait = lambda *a: waited.append(a)
+        with mock.patch.object(butler, "enabled", side_effect=lambda: next(modes)):
+            butler_search.ButlerSearch(self.env).run(SimpleNamespace())
+        self.assertEqual(waited, [(butler_search.MODE_POLL,), (butler_search.MODE_POLL,), ()])
+        self.assertEqual(list(butler_search._checkpoints), [str(self.state / "checkpoints" / "k1.json")])
+
+    def test_a_shutdown_while_it_waits_reads_nothing(self):
+        self.runtime.shutdown.set()
+        with mock.patch.object(butler, "enabled", return_value=False):
+            butler_search.ButlerSearch(self.env).run(SimpleNamespace())
+        self.assertEqual((list(butler_search._checkpoints), self.logs), ([], []))
 
     def test_it_reads_the_ended_turns_checkpoints_once_then_waits(self):
         self.topic("a1" * 16, 1, "t", ("x", "y", {"phase": "一"}, "done"), ("x", "y", {"phase": "二"}, "running"))
@@ -208,14 +219,14 @@ class TopicReadJobTest(Fixture, unittest.TestCase):
                    ("第二轮", "长" * 2000, {"artifacts": [f"/absolute/{i}.md" for i in range(7)], "phase": "写完"}, "done"),
                    ("第三轮", "新", None, "done"))
         text = self.call("topic_read", topic="T2", job="#2")["text"]
-        self.assertIn("用户：第二轮", text)
+        self.assertIn("主人：第二轮", text)
         self.assertNotIn("第一轮", text)
         self.assertNotIn("第三轮", text)
         self.assertIn("长" * 2000, text)  # More of the result than the last turns get.
         self.assertIn("检查点产物（共 7 个）：/absolute/0.md；/absolute/1.md；/absolute/2.md；/absolute/3.md；/absolute/4.md\n",
                       text + "\n")
         both = self.call("topic_read", topic="T2", job="2", turns=2)["text"]
-        self.assertIn("用户：第一轮", both)
+        self.assertIn("主人：第一轮", both)
         self.assertNotIn("第三轮", both)
         self.assertIn("长" * 500 + "…", self.call("topic_read", topic="T2", turns=2)["text"])
         with self.assertRaisesRegex(ValueError, "没有 #9 这一轮；它的轮次是 #1 到 #3"):

@@ -5,9 +5,10 @@ from __future__ import annotations
 
 import time
 
-from covey.core import avatars
+from covey.core import avatars, env as cenv
 from covey.feishu.outgoing_images import upload_image
 
+SWITCH = "COVEY_AVATARS"  # "0": no pictures on the cards, nothing uploaded (the test suite's default, tests/support).
 RETRY_SECONDS = 600  # After a failed upload, the same picture is not tried again for this long (an upload waits up to 60 s).
 _failed: dict = {}
 
@@ -18,7 +19,7 @@ def image_key(state_dir, profile, name, log=None, *, upload=None) -> str:
     raises."""
     try:
         path = avatars.asset(name)
-        if not name or path is None or not state_dir:
+        if not name or path is None or not state_dir or cenv.get(SWITCH, "1").strip() == "0":
             return ""
         key = avatars.cached_key(state_dir, profile, name)
         if key:

@@ -17,7 +17,7 @@ for sub in client server shared scripts; do
   fi
 done
 
-for cfg in tsconfig.json tsconfig.app.json tsconfig.node.json tsconfig.selfhost.json nest-cli.selfhost.json vite.config.ts vite.selfhost.config.ts vite-layer-order.ts vite-pwa-manifest.ts vite-vendor-chunks.ts vite-web-build.ts tailwind.config.ts tailwind.selfhost.config.ts; do
+for cfg in tsconfig.json tsconfig.app.json tsconfig.node.json vite.config.ts vite.selfhost.config.ts tailwind.config.ts tailwind.selfhost.config.ts; do
   if [[ -f "$SRC_DIR/$cfg" ]]; then
     cp "$SRC_DIR/$cfg" "$DEST_DIR/$cfg"
   fi

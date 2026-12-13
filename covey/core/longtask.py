@@ -18,11 +18,9 @@ from covey.core.status_line import (REASONING, THINKING, WAITING_FOR_MODEL, Fact
                                              status_text, step_text, trace_progress)
 
 
-# The phase of the checkpoint a turn starts with (app/turns/worker.py): until the model writes its own, the status line
+# The phase of the checkpoint a turn starts with (app/worker.py): until the model writes its own, the status line
 # names no phase (core/turn_words.py UNSET_PHASES).
 SEED_PHASE = turn_words.SEED_PHASE
-# Periodic job-record heartbeat refresh when no substantive field changed (well below progress.COMMAND_FRESH = 600 s).
-PERSIST_HEARTBEAT = 60.0
 
 
 class TaskMonitor:
@@ -44,16 +42,13 @@ class TaskMonitor:
         images=None,
         history=(),
         stuck=None,
-        watch=None,
     ):
         """``state``: told (phase, asking) when the checkpoint's phase ("" before one) or a model's question
-        waiting for its answer changes, for the card's chat-list preview. ``images``: told the checkpoint at each
-        reading, changed or not (a QR code refreshed into the same file changes no word of it), and once more as the
-        monitor stops, with ``final=True`` (app/turns/turn_images.py: the images it lists to show at once).
+        waiting for its answer changes, for the card's chat-list preview. ``images``: told the checkpoint each time
+        it changes and once more as the monitor stops (app/turn_images.py: the images it lists to show at once).
         ``history``: the 用时 of the topic's earlier turns (core/progress.py turn_seconds), for the estimate;
         ``stuck``: told True when the turn may be stuck (core/progress.py maybe_stuck) and False when it moves again,
-        each time that changes (the task card's 看看 button); ``watch``: told the Facts at each tick while the turn runs
-        (app/butler/unstick.py: a butler's hung model request), its failure logged, never the tick's."""
+        each time that changes (the task card's 看看 button)."""
         self.job, self.checkpoint = job, checkpoint
         self.state, self.last_state = state, None
         self.images = images
@@ -75,12 +70,9 @@ class TaskMonitor:
         self.thread = threading.Thread(target=self.run, daemon=True, name="task-monitor")
         self.frame = 0
         self.last_ui = float("-inf")
-        self.last_persist = float("-inf")
-        self.last_persisted = None
         self.last_checkpoint = None
         self.long_mode = False
         self.last_retry = None
-        self.last_queue = None
         self.reconnects = 0  # How many returns of the device's link were written to the trace.
         # The checkpoint's steps and delivery (core/checkpoint.py), and when the Bridge saw each step start and end,
         # kept on the job's record once the checkpoint had them (``step_fields``).
@@ -88,9 +80,8 @@ class TaskMonitor:
         # The turn's progress (core/progress.py): the earlier turns' 用时, the stuck threshold, what it last did and
         # when (the trace's newest step, ``trace_activity``; the checkpoint's change), and whether ``stuck`` was told.
         self.history, self.stuck, self.shown_stuck = list(history or ()), stuck, False
-        self.watch = watch
         # The turn's first estimate of its whole 用时 (run so far + eta), kept on the record as ``estimate_seconds``
-        # for the web page's 预计 vs 实际 (app/web/web_sync.py): the first, since the later ones close in on the actual.
+        # for the web page's 预计 vs 实际 (app/web_sync.py): the first, since the later ones close in on the actual.
         self.estimate = None
         self.stuck_after = turn_progress.stuck_seconds()
         self.newest, self.checkpoint_at = (None, ""), None
@@ -117,11 +108,6 @@ class TaskMonitor:
         with self.lock:
             if self.stopped.is_set():
                 return  # A progress event or retry note after the run: the line has its last words.
-            if self.job.cancel_event.is_set():
-                # Stopping (``run`` ticks no more either): a tick under way or a retry note's would write the record
-                # "running" over its cancel_requested, which nothing goes back from (core/statuses.py), and 执行中
-                # over the card's 正在停.
-                return
             now = self.clock()
             facts, changed = self.facts(now)
             summary = status_summary(facts)
@@ -138,53 +124,24 @@ class TaskMonitor:
             if self.stuck is not None and found is not None and found["maybe_stuck"] != self.shown_stuck:
                 self.shown_stuck = found["maybe_stuck"]  # Not retried when the write fails: the card shows the line.
                 self.stuck(self.shown_stuck)
-            if self.watch is not None and found is not None:
-                try:
-                    self.watch(facts)
-                except Exception as exc:  # noqa: BLE001 - the status line goes on
-                    self.log(f"task monitor watch failed: {type(exc).__name__}")
             retry = facts.retry
-            retry_changed = retry != self.last_retry or facts.queue != self.last_queue
-            self.last_retry, self.last_queue = dict(retry), dict(facts.queue or {})
-            activity_words = found["last_activity"] if found is not None and found["last_activity_at"] is not None else None
-            device_key = (
-                (facts.device.get("alias"), facts.device.get("state"), facts.device.get("reconnects"),
-                 facts.device.get("lost"), facts.device.get("gone"), facts.device.get("reason"),
-                 facts.device.get("checkpoint_over"), facts.device.get("stop_requested"))
-                if isinstance(facts.device, dict) else None
+            retry_changed = retry != self.last_retry
+            self.last_retry = dict(retry)
+            self.persist(
+                elapsed_seconds=int(facts.elapsed),
+                last_progress_age_seconds=int(facts.quiet),
+                process_alive=facts.alive,
+                health_checked_at=utc_now_iso(),
+                phase=self.phase,
+                long_task_summary=summary,
+                checkpoint_path=str(self.checkpoint),
+                **({"last_activity_at": found["last_activity_at"], "last_activity": found["last_activity"]}
+                   if found is not None and found["last_activity_at"] is not None else {}),
+                **self.step_fields(),
+                **self.command_fields(),
+                **({"estimate_seconds": self.estimate} if self.estimate is not None else {}),
+                **({"device_state": facts.device} if facts.device else {}),
             )
-            persist_key = (
-                facts.alive,
-                self.phase,
-                activity_words,
-                tuple((step["title"], step["state"]) for step in self.steps) if self.stepped else None,
-                dict(self.delivery),
-                self.command,
-                self.estimate,
-                device_key,
-                bool(found and found.get("maybe_stuck")),
-                facts.waiting,
-                facts.native_question_active,
-            )
-            if (changed or retry_changed or persist_key != self.last_persisted
-                    or now - self.last_persist >= PERSIST_HEARTBEAT):
-                self.persist(
-                    elapsed_seconds=int(facts.elapsed),
-                    last_progress_age_seconds=int(facts.quiet),
-                    process_alive=facts.alive,
-                    health_checked_at=utc_now_iso(),
-                    phase=self.phase,
-                    long_task_summary=summary,
-                    checkpoint_path=str(self.checkpoint),
-                    **({"last_activity_at": found["last_activity_at"], "last_activity": found["last_activity"]}
-                       if found is not None and found["last_activity_at"] is not None else {}),
-                    **self.step_fields(),
-                    **self.command_fields(),
-                    **({"estimate_seconds": self.estimate} if self.estimate is not None else {}),
-                    **({"device_state": facts.device} if facts.device else {}),
-                )
-                self.last_persist = now
-                self.last_persisted = persist_key
             if facts.elapsed >= self.long_after and not self.long_mode:
                 self.end_stream()
                 self.long_mode = True
@@ -229,11 +186,12 @@ class TaskMonitor:
                     if stamp is not None]
             quiet = max(0, min(ages + [quiet] if self.progress_seen or not ages else ages))
         question = str(cp.get("question") or "").strip()
-        retry, queue = self.job.backend_retry, self.job.backend_queue
+        retry = self.job.backend_retry
         device = self.device_facts()
         steps, step_doing = step_text(self.steps, self.step_times, wall)
         waiting = cp.get("requires_user") is True and bool(question)
-        found = self.progress(wall, quiet, elapsed, waiting or bool(retry) or bool(queue), alive)
+        retry_stalled = bool(retry) and quiet >= 120
+        found = self.progress(wall, quiet, elapsed, waiting or (bool(retry) and not retry_stalled), alive)
         return Facts(
             elapsed=elapsed, quiet=quiet, alive=alive, finished=alive is False and returncode == 0,
             phase=self.phase, last_event=self.last_event,
@@ -243,7 +201,7 @@ class TaskMonitor:
             traced=self.job.tool_trace is not None, wall=wall,
             stirred=(self.progress_seen or self.output_at is not None or self.reasoning_at is not None
                      or self.requested_at is not None),
-            retry=retry, queue=queue, epoch=time.time(), long_mode=self.long_mode or elapsed >= self.long_after,
+            retry=retry, epoch=time.time(), long_mode=self.long_mode or elapsed >= self.long_after,
             frame=self.frame, steps=steps, step_doing=step_doing, device=device, progress=found,
             stuck_after=self.stuck_after, background=self.background,
         ), changed
@@ -291,7 +249,7 @@ class TaskMonitor:
         if changed:
             self.last_checkpoint = material
             self.phase = str(cp.get("phase") or self.phase)[:300]
-            self.last_event = "现在：" + self.phase
+            self.last_event = "阶段记录已更新：" + self.phase
             self.last_progress = now
             self.checkpoint_at = self.wall()
             self.progress_seen = True
@@ -338,7 +296,7 @@ class TaskMonitor:
 
     def stop(self):
         """No more ticks, including one under way on another thread. The status line keeps its text
-        until the worker writes the run's outcome over it (app/turns/worker.py), so it is never blank."""
+        until the worker writes the run's outcome over it (app/worker.py), so it is never blank."""
         self.stopped.set()
         self.thread.join()
         with self.lock:

@@ -9,9 +9,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 from support import make_context
-from covey.app import model_council
-from covey.app.turns import runner
-from covey.app.project.tidy_apply import Applier
+from covey.app import model_council, runner
+from covey.app.tidy_apply import Applier
 from covey.core import project_proposals as proposals
 from covey.core import projects
 from covey.core.harness import READ, TOOL_LIMIT, RunResult
@@ -101,7 +100,7 @@ class T161MinimalP0Test(unittest.TestCase):
                 "id": "prop1", "kind": proposals.SPLIT, "project": pid,
                 "name": "新子专项", "goal": "sub", "topics": [t1, t2],
             }
-            with mock.patch("covey.app.project.project_loop.make_room", return_value=SimpleNamespace(ok=True, words="")):
+            with mock.patch("covey.app.project_loop.make_room", return_value=SimpleNamespace(ok=True, words="")):
                 ok, msg = applier.apply(ctx, "oc_1", proposal)
 
             self.assertFalse(ok)

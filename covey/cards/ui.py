@@ -11,7 +11,7 @@ no card here is sent by itself, the cards that move to this look use these parts
   It takes what the "你问" block (cards/answer_card.py ask_block, ``ASK_META``) carried, so the card does not have the
   block as well (``split_ask``); the block's link (back to the owner's message, or into a topic's thread) is the row
   itself: a click anywhere on it opens it, and no "看你那句 ›" or "进话题 ›" ends the card. The picture is an image key the caller made
-  (app/turns/answer_cards.py ``avatar``): cards make no network calls. A topic has no picture: its T number is its
+  (app/answer_cards.py ``avatar``): cards make no network calls. A topic has no picture: its T number is its
   badge (``topic_badge``), white on the topic's own colour, and its title follows alone.
 - ``peek``: a settled question's opening in view and the rest one click away, a fold whose title is that opening
   (cards/review.py ``opening`` cuts it) and whose body goes on from there. Answers and a turn's output are not folded:
@@ -77,10 +77,10 @@ def state_pill(key) -> str:
 
 
 def empty_words(*, first=False, when=""):
-    """What a card with nothing asking for the owner says when "暂无待处理" would mislead (docs/ui.md 7 空状态):
+    """What a card with nothing asking for the owner says when "都在掌握中" would mislead (docs/ui.md 7 空状态):
     (headline in Markdown, grey line, the title bar's tag) for ``first`` (he has had no topic yet: say what to do) or
     a record as of ``when`` (a time as the 看板 says it: what it lists is not now); None for a clear board, which
-    keeps its own words (暂无待处理, 现在没有在等你的事)."""
+    keeps its own words (都在掌握中, 现在没有在等你的事)."""
     if first:
         return "**还没有话题**", "在私聊里发一句要做的事，第一个话题从这里开始", "还没有话题"
     if when:
@@ -315,19 +315,17 @@ def seg_bar(counts) -> list:
     return [md(bar, size="notation"), md(legend, size="notation")]
 
 
-def topic_row(key, head, line="", figures=(), *, url="", buttons=(), element_id="", tag=None) -> dict:
+def topic_row(key, head, line="", figures=(), *, url="", buttons=(), element_id="") -> dict:
     """One topic (docs/ui.md 4 话题行): ``head`` ("T31 title") with its T number as the topic's badge (``topic_badge``,
-    opening ``url`` too) and the title after ``key``'s dot and word, bold, ``tag`` ((text, colour): a result's delivery
-    stage on 手上的事) after it, › when it opens ``url``; a head without a T number (管家, 专项「名」· 负责人) has no badge
-    and is bold whole. Then ``line`` in words and ``figures`` grey;
+    opening ``url`` too) and the title after ``key``'s dot and word, bold, › when it opens ``url``; a head without a T
+    number (管家, 专项「名」· 负责人) has no badge and is bold whole. Then ``line`` in words and ``figures`` grey;
     ``buttons`` (elements) at the right (under the words when the screen is narrow). The state's word comes before the title (docs/ui.md 8): a long title is what is
     cut. ``element_id``: the row's, for a card that names its elements (the 专项卡)."""
     number, title = split_number(head)
     badge = topic_badge(number, url=url) if number else None
     name = title if badge else " ".join(str(head or "").split())
     # The head and the line in one element (one node less a row: a crowded card keeps more rows, cards/board.py FIT_SHOWN).
-    words = (state_word(key) + (f" **{literal(name)}**" if name else "") + (f" {_tag(*tag)}" if tag else "")
-             + (f"　{grey('›')}" if url else ""))
+    words = state_word(key) + (f" **{literal(name)}**" if name else "") + (f"　{grey('›')}" if url else "")
     left = [md(words + (f"\n{literal(line)}" if line else ""), size="normal_v2")]
     shown = " ｜ ".join(literal(part) for part in figures if part)
     if shown:
@@ -335,7 +333,7 @@ def topic_row(key, head, line="", figures=(), *, url="", buttons=(), element_id=
     row = side_by_side(left, [], align="center")
     if badge:  # The badge first, at the top of the row: as tall as the first line and the dot beside it.
         row["columns"].insert(0, {"tag": "column", "width": "auto", "vertical_align": "top", "elements": [badge]})
-    if buttons:  # The badge and the words are one column: on a narrow screen the buttons go under both, not beside them.
+    if buttons:  # Stacked outside badge + words: on a narrow screen the buttons go under both, the badge stays beside the title.
         row = stacked(row, list(buttons))
     box = container([row], padding="6px 4px 6px 4px", radius="8px", url=url)
     if element_id:
@@ -372,41 +370,24 @@ def link_button(label, url) -> dict:
 
 
 def covey_home_button(url: str) -> dict:
-    """A small text button that opens the Covey web home inside the installed app's ./ scope."""
+    """Resolve the home page at render time so old saved views get the same link."""
     return link_button(OPEN_COVEY, web_sync.page_link(url))
 
 
 DONE_MARK = "✓"  # The mark the setting cards' notices started with before docs/ui.md 5.2.
-# Legacy callers still prefix problem notices with a warning sign (also parsed by app/web/web_panels.py);
-# cards strip it and render the notice with a red dot at body size (docs/ui.md 5.2).
-PROBLEM_PREFIX = ("\u26a0\ufe0f", "\u26a0")
-
-
-def strip_problem_mark(text) -> tuple[bool, str]:
-    """(whether ``text`` began with a legacy warning sign, the text with that prefix stripped)."""
-    cleaned = str(text or "").strip()
-    for prefix in PROBLEM_PREFIX:
-        if cleaned.startswith(prefix):
-            return True, cleaned[len(prefix):].lstrip()
-    return False, cleaned
-
-
-def problem_line(text) -> dict:
-    """One body-size problem line leading with a red dot (no warning emoji)."""
-    _, body = strip_problem_mark(text)
-    return md(f"{dot('stopped')} {body}" if body else "")
+PROBLEM_MARK = "⚠️"  # A notice of a change that did not happen, or of something to fix first.
 
 
 def receipt(text) -> dict:
     """What a setting card says after a change (docs/ui.md 5.2: 保存后用一句灰字回执): one grey line in small print, the
-    ✓ it used to start with left off. A problem notice (legacy warning prefix) loses the emoji and renders at body size
-    with a red dot."""
-    is_problem, cleaned = strip_problem_mark(text)
-    if is_problem:
-        return md(f"{dot('stopped')} {cleaned}" if cleaned else "")
-    if cleaned.startswith(DONE_MARK):
-        cleaned = cleaned[len(DONE_MARK):].lstrip()
-    return md(grey(cleaned), size="notation")
+    ✓ it used to start with left off. One that starts with ⚠️ (the change did not happen, or something comes first)
+    says so in the body's size and colour."""
+    text = str(text or "").strip()
+    if text.startswith(PROBLEM_MARK):
+        return md(text)
+    if text.startswith(DONE_MARK):
+        text = text[len(DONE_MARK):].lstrip()
+    return md(grey(text), size="notation")
 
 
 ASK_META = "_ask"  # The key of the "你问" block (cards/answer_card.py ask_block) that holds what a title bar says; never sent.
@@ -472,10 +453,7 @@ def speaker_row(meta, *, outcome="", label="", tag=None, avatar="", url=None, pa
         quote = words if len(words) <= SUBTITLE_WORDS else words[:SUBTITLE_WORDS - 1] + "…"
         says = f"回你{' ' + at if at else ''}" + (f"「{quote}」" if quote else "")
     if role == "lead":
-        if doing == "done" and meta.get("verb", "你问") == "你问":
-            says = f"汇报你{' ' + at + ' ' if at else ''}问的事"
-        else:
-            says = says.replace("做完了你", "汇报你", 1)
+        says = says.replace("做完了你", "汇报你", 1)
     asks = key in ("waiting", "stopped", "stuck")
     found = look.STATES.get(key)
     tags = [_tag(*tag)] if tag else [_tag(found.word, found.color)] if found and (asks or role == "topic") else []
@@ -507,34 +485,6 @@ def speaker_row(meta, *, outcome="", label="", tag=None, avatar="", url=None, pa
     return {"tag": "interactive_container", "element_id": ROW_ID, "width": "fill", "padding": "0px",
             "corner_radius": "6px", "has_border": False, "elements": [row],
             "behaviors": [{"type": "open_url", "default_url": link}]}
-
-
-ALONGSIDE_ID = "answer_alongside"
-ALONGSIDE_SHOWN = 2  # Other tasks the line names; the rest it counts.
-
-
-def alongside_words(rows) -> str:
-    """The line's words for ``rows`` ([[number, request], ...], app/butler/butler_tracks.py alongside): "#8772「…」、#8780「…」
-    等 3 件"; '' for none that reads."""
-    shown = []
-    for row in rows or ():
-        if isinstance(row, (list, tuple)) and len(row) == 2 and type(row[0]) is int and row[0] > 0:
-            request = " ".join(str(row[1] or "").split())
-            shown.append(f"#{row[0]}" + (f"「{request}…」" if request else ""))
-    if not shown:
-        return ""
-    more = len(shown) - ALONGSIDE_SHOWN
-    return "、".join(shown[:ALONGSIDE_SHOWN]) + (f"等 {len(shown)} 件" if more > 0 else "")
-
-
-def alongside_line(meta):
-    """同时做几件事 (docs/ui.md U28): under the row of a butler's answer that ran while other tasks of its were under way,
-    one small grey line naming them, "同时在做：#8772「…」" (``meta``'s ``alongside``, cards/answer_card.py ask_block).
-    None for every other card."""
-    words = str((meta or {}).get("alongside") or "")
-    if not words or role_of((meta or {}).get("who")) != "butler":
-        return None
-    return {**md(grey(literal("同时在做：" + words)), size="notation"), "element_id": ALONGSIDE_ID}
 
 
 BODY_SPACING, BODY_PADDING = "6px", "10px 12px 10px 12px"  # The body of a card that opens with a speaker's row.

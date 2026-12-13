@@ -1,21 +1,29 @@
-"""会话体检 on the web page (app/web/web_session.py, data contract v47): the butler's and a lead's session, how often it was
-compacted, why it is new and what the next turn does to it."""
+"""会话体检与第二批 WebSync 快速通道单测 (app/web_session.py, core/jobs.py, app/web_collect.py, app/web_ops.py, app/web_images.py, app/web_sync.py)."""
 from __future__ import annotations
 
 import dataclasses
+import os
+import threading
+import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 from support.records import state_dir, write_job, write_topic
 
-from covey.app.web import web_session
-from covey.app.butler import compaction, idle_compaction
-from covey.app.project import project_lead
-from covey.core import butler_settings
+from covey.app import card_lanes, compaction, idle_compaction, project_lead, web_collect, web_images, web_ops, web_session
+from covey.app.web_sync import OpLanes, WebSync
+from covey.core import butler_settings, http_upstream, jobs as core_jobs, projects, web_sync
+from covey.core.butler import butler_topic_id
+from covey.core.history_storage import append_history
+from covey.core.serving import LoopbackServer
 from covey.core.state import write_json
 
 BUTLER = "b" * 32
 LEAD = "c" * 32
+TOPIC = "d" * 32
+CHAT = "oc_test_b2"
 NOW = 1_800_000_000.0
 
 
@@ -35,31 +43,29 @@ class RunTest(unittest.TestCase):
     def test_the_session_is_the_newest_and_the_turns_before_it_on_the_same_one(self):
         records = [turn(1, "s0"), turn(2, "s1"), {"job_id": 3, "status": "failed"}, turn(4, "s1"), turn(5, "s1")]
         run, before = web_session.run_of(records)
-        self.assertEqual([record["job_id"] for record in run], [2, 4, 5])  # One that never started neither breaks nor adds.
+        self.assertEqual([record["job_id"] for record in run], [2, 4, 5])
         self.assertEqual(before["job_id"], 1)
         self.assertEqual(web_session.run_of([{"job_id": 1, "status": "queued"}]), ([], None))
 
     def test_why_a_session_is_new(self):
         first = turn(2, "s1", harness_id="agy", binding_revision=2)
-        self.assertEqual(web_session.started_why(first, None), "")  # The topic's first.
+        self.assertEqual(web_session.started_why(first, None), "")
         self.assertEqual(web_session.started_why(first, turn(1, "s0", harness_id="claude", binding_revision=1)), "binding")
         self.assertEqual(web_session.started_why(first, turn(1, "s0", status="failed", harness_id="agy", binding_revision=2)), "prev_failed")
         self.assertEqual(web_session.started_why(first, turn(1, "s0", harness_id="agy", binding_revision=2)), "")
-        # A lead's turn says why itself (app/project/project_lead.py settle_session).
         self.assertEqual(web_session.started_why(turn(2, "s1", session_rebuild_reason="tokens"), turn(1, "s0")), "tokens")
 
     def test_compactions_are_counted_from_the_turns_and_the_idle_one_after_the_last(self):
-        run = [turn(1, tokens=100_000), turn(2, tokens=190_000), turn(3, tokens=60_000),  # Fell by 30% or more: one between.
+        run = [turn(1, tokens=100_000), turn(2, tokens=190_000), turn(3, tokens=60_000),
                turn(4, tokens=90_000, compactions=2), turn(5, tokens=80_000, compaction_requested={"at": 1})]
         count, at = web_session.compactions(run, {})
         self.assertEqual(count, 1 + 2 + 1)
         self.assertEqual(at, run[-1]["timings"]["backend_started"])
-        # The idle compaction between turns 2 and 3 gives that one its own time; one after the last adds itself.
         between = run[1]["timings"]["execution_finished"] + 5
         self.assertEqual(web_session.compactions(run[:3], {"at": between, "session_id": "s1"}), (1, between))
         after = run[-1]["timings"]["execution_finished"] + 90
         self.assertEqual(web_session.compactions(run, {"at": after, "session_id": "s1"}), (5, after))
-        self.assertEqual(web_session.compactions(run, {"at": after, "session_id": "other"})[0], 4)  # Another session's.
+        self.assertEqual(web_session.compactions(run, {"at": after, "session_id": "other"})[0], 4)
         self.assertEqual(web_session.compactions(run[:2], {}), (0, None))
 
 
@@ -85,7 +91,7 @@ class ButlerTest(unittest.TestCase):
 
     def test_its_compaction_requests_and_the_compaction_under_way(self):
         records = [turn(1, tokens=160_000)]
-        self.assertEqual(self.health(records)["next"]["code"], "over")  # Past the line, nothing asked: not between turns here.
+        self.assertEqual(self.health(records)["next"]["code"], "over")
         request = self.folder / compaction.FLAG
         write_json(request, {"at": NOW, "tokens": 160_000, "threshold": 150_000, "idle": True})
         self.assertEqual(self.health(records)["next"], {"code": "idle", "what": "compact", "when": "idle"})
@@ -119,101 +125,195 @@ class LeadTest(unittest.TestCase):
     def health(self, records, model="claude-opus-5", now=NOW, running=False):
         return web_session.health(self.state, LEAD, records, butler=False, model=model, running=running, now=now)
 
-    def test_lead_uses_window_mode_and_reports_idle_model_or_window_high(self):
+    def test_its_line_is_a_new_session_and_the_next_turn_says_why(self):
         records = [turn(1, "s0", tokens=310_000, model="claude-opus-5"),
-                   turn(2, tokens=240_000, context_window=1_000_000, model="claude-opus-5",
-                        session_rebuild_reason="tokens"),
-                   turn(3, tokens=480_000, context_window=1_000_000, model="claude-opus-5")]
+                   turn(2, tokens=240_000, model="claude-opus-5", session_rebuild_reason="tokens"),
+                   turn(3, tokens=288_000, model="claude-opus-5")]
         found = self.health(records)
-        self.assertEqual((found["mode"], found["threshold"], found["idle_reset"], found["window"]),
-                         ("window", 0, project_lead.RESET_IDLE, 1_000_000))
-        self.assertEqual((found["turns"], found["started_why"], found["tokens"]), (2, "tokens", 480_000))
+        self.assertEqual((found["mode"], found["threshold"], found["idle_reset"]), ("rebuild", project_lead.RESET_TOKENS, project_lead.RESET_IDLE))
+        self.assertEqual((found["turns"], found["started_why"], found["tokens"]), (2, "tokens", 288_000))
         self.assertEqual(found["next"], {"code": "below", "what": "none", "when": ""})
         self.assertEqual(found["ended_at"], records[-1]["timings"]["execution_finished"])
-
-        # High context near model window reports window_high (aligned with ordinary topics), not token rebuild.
-        high = records + [turn(4, tokens=750_000, context_window=1_000_000, model="claude-opus-5")]
-        self.assertEqual(self.health(high)["next"], {"code": "window_high", "what": "none", "when": ""})
-
-        # Idle over 24h and model change still trigger rebuild and take precedence over window_high.
-        self.assertEqual(self.health(high, now=NOW + 25 * 3600)["next"]["code"], "idle_day")
-        moved = self.health(high, model="claude-sonnet-5")["next"]
+        over = records + [turn(4, tokens=300_001, model="claude-opus-5")]
+        self.assertEqual(self.health(over)["next"], {"code": "tokens", "what": "rebuild", "when": "before_turn"})
+        self.assertEqual(self.health(records, now=NOW + 25 * 3600)["next"]["code"], "idle_day")
+        moved = self.health(records, model="claude-sonnet-5")["next"]
         self.assertEqual((moved["code"], moved["what"]), ("model", "rebuild"))
         self.assertTrue(moved["before"] and moved["after"] and moved["before"] != moved["after"])
-
-        # Manual pre-turn compaction flag still shows pending when not rebuilding.
-        flag = self.state / "topics" / LEAD / compaction.FLAG
-        write_json(flag, {"at": NOW})
-        self.assertEqual(self.health(records)["next"], {"code": "pending", "what": "compact", "when": "before_turn"})
-        flag.unlink()
-
         running = self.health(records + [turn(4, status="running", model="claude-opus-5")], running=True)
-        self.assertEqual((running["next"]["code"], running["ended_at"], running["tokens"]), ("running", None, 480_000))
+        self.assertEqual((running["next"]["code"], running["ended_at"], running["tokens"]), ("running", None, 288_000))
 
     def test_rebuild_reads_the_records_it_is_given_as_it_reads_its_own(self):
-        # app/project/project_lead.py rebuild with ``records`` (the page's) says what it says reading them from the state.
         write_job(self.state, "lead-1", topic_id=LEAD, chat_id="oc_x", job_id=1, status="done", model="claude-opus-5",
-                  context_tokens=600_000, session_id="s1", timings={"execution_finished": NOW - 25 * 3600})
-        from covey.core.jobs import topic_job_records
-
-        records = topic_job_records(self.state, LEAD)
+                  context_tokens=300_001, session_id="s1", timings={"execution_finished": NOW - 60})
+        records = core_jobs.topic_job_records(self.state, LEAD)
         self.assertEqual(project_lead.rebuild(self.state, LEAD, "", "claude-opus-5", NOW, "s1", records=records),
                          project_lead.rebuild(self.state, LEAD, "", "claude-opus-5", NOW, "s1"))
-        self.assertEqual(project_lead.rebuild(self.state, LEAD, "", "claude-opus-5", NOW, "s1", records=records)[0], "idle")
         self.assertEqual(project_lead.rebuild(self.state, LEAD, "", "claude-opus-5", NOW, "s1", records=[]), ("", ""))
 
 
-class TopicTest(unittest.TestCase):
+class Batch2BackendTest(unittest.TestCase):
     def setUp(self):
         self.state = state_dir(self)
-        self.topic = "d" * 32
 
-    def health(self, records, running=False):
-        return web_session.health(self.state, self.topic, records, butler=False, lead=False, running=running, now=NOW)
+    def test_records_dir_ensures_private_dir_once_per_path(self):
+        calls = []
+        real = core_jobs.ensure_private_dir
+        with mock.patch.object(core_jobs, "_READ_FOLDERS", set()), \
+                mock.patch.object(core_jobs, "ensure_private_dir", side_effect=lambda p: calls.append(p) or real(p)):
+            core_jobs.records_dir(self.state)
+            core_jobs.records_dir(self.state)
+            self.assertEqual(len(calls), 1)
 
-    def test_ordinary_topic_uses_window_mode_metrics_and_breakdown(self):
-        bd = {"estimated": True, "total": 520_000, "items": [
-            {"key": "tools", "tokens": 312_000, "pct": 60},
-            {"key": "chat", "tokens": 130_000, "pct": 25},
-            {"key": "system", "tokens": 52_000, "pct": 10, "residual": True},
-            {"key": "rules", "tokens": 26_000, "pct": 5},
-        ]}
-        records = [
-            turn(1, tokens=480_000, context_window=1_000_000, input_tokens=500_000, output_tokens=5_000, cache_read_tokens=400_000),
-            turn(2, tokens=520_000, context_window=1_000_000, input_tokens=600_000, output_tokens=8_000, cache_read_tokens=510_000,
-                 memory_ids=[{"n": "R1"}, {"n": "R2"}], context_breakdown=bd),
-        ]
-        found = self.health(records)
-        self.assertEqual((found["mode"], found["threshold"], found["turns"], found["window"]), ("window", 0, 2, 1_000_000))
-        self.assertNotIn("idle_reset", found)
-        self.assertEqual(found["next"], {"code": "below", "what": "none", "when": ""})
-        self.assertEqual(found["metrics"], {"cache_hit": 85.0, "delta": 40_000, "session_total": 1_113_000, "memory_count": 2})
-        self.assertEqual(found["breakdown"], bd)
+    def test_steps_expired_only_after_seven_days(self):
+        self.assertFalse(web_collect.steps_expired({"ended_at": 0}, NOW))
+        self.assertFalse(web_collect.steps_expired({"ended_at": NOW - 6 * 86400}, NOW))
+        self.assertTrue(web_collect.steps_expired({"ended_at": NOW - 8 * 86400}, NOW))
 
-    def test_ordinary_topic_window_high_and_manual_compaction(self):
-        high = [turn(1, tokens=720_000, context_window=1_000_000)]
-        self.assertEqual(self.health(high)["next"], {"code": "window_high", "what": "none", "when": ""})
-        folder = Path(self.state) / "topics" / self.topic
-        write_json(folder / compaction.FLAG, {"at": NOW, "job_id": 1})
-        self.assertEqual(self.health(high)["next"], {"code": "pending", "what": "compact", "when": "before_turn"})
-        self.assertEqual(self.health(high, running=True)["next"]["code"], "running")
+    def test_aimed_routes_single_room_pick_to_target_instead_of_butler(self):
+        logs = []
+        ops = web_ops.Ops(SimpleNamespace(runtime=SimpleNamespace(log=logs.append), state_dir=self.state))
+        butler = butler_topic_id(CHAT)
+        self.assertEqual(ops.aimed(butler, {"room": True, "to": [LEAD]}), LEAD)
+        self.assertEqual(ops.aimed(butler, {"room": True, "to": [LEAD], "integrator": TOPIC}), butler)
+        self.assertEqual(ops.aimed(butler, {"room": True, "to": [LEAD], "quote": {"collab": "c1"}}), butler)
+        self.assertEqual(ops.aimed(TOPIC, {"to": [LEAD]}), TOPIC)
 
-    def test_delta_skips_stale_turns_and_breakdown_deduplicates_keys(self):
-        records = [
-            turn(1, tokens=100_000),
-            turn(2, tokens=150_000),
-            turn(3, status="failed"),  # Latest ended turn has no context_tokens: delta must not report turn 2 - turn 1.
-        ]
-        found = self.health(records)
-        self.assertNotIn("delta", found.get("metrics", {}))
+    def test_lead_say_while_asking_starts_new_turn_and_leaves_question_open(self):
+        with mock.patch.dict(os.environ, {"COVEY_PROJECTS": "1"}):
+            pid = "p" * 24
+            rec = projects.new_record(chat_id=CHAT, name="专项A", project_id=pid)
+            lead_id = rec["lead_topic_id"]
+            write_json(projects.record_path(self.state, pid), rec)
+            write_topic(self.state, topic_id=lead_id, chat_id=CHAT, harness_id="claude", project={"id": pid, "role": "lead"})
+            write_json(self.state / "questions" / "qlead123.json", {
+                "token": "qlead123", "chat_id": CHAT, "topic_id": lead_id, "status": "pending", "created_at": NOW,
+                "questions": [{"id": "q1", "question": "要继续吗？", "options": []}],
+            })
+            queued = []
+            app = SimpleNamespace(
+                harness=SimpleNamespace(context=SimpleNamespace(state_dir=self.state, default_workdir=self.state)),
+                submission=SimpleNamespace(
+                    event_context=lambda base, ev: SimpleNamespace(state_dir=self.state, topic_id=lead_id, history_path=self.state / "topics" / lead_id / "history.jsonl"),
+                    enqueue_chat_job=lambda ctx, text, chat, msg, **kw: queued.append((ctx.topic_id, msg, text)) or SimpleNamespace(job_id=1),
+                ),
+                steering=SimpleNamespace(steer_stage=lambda j: "ended"),
+                controls=SimpleNamespace(),
+            )
+            env = SimpleNamespace(
+                state_dir=self.state,
+                runtime=SimpleNamespace(
+                    log=lambda _: None,
+                    owner_open_id="ou_owner",
+                    access=SimpleNamespace(owner_chat=lambda: CHAT, is_owner=lambda _: True),
+                    jobs=SimpleNamespace(topic_jobs=lambda t, c: []),
+                ),
+                topics=SimpleNamespace(target=lambda s, t, c: None, apps={"claude": app}),
+            )
+            ops = web_ops.Ops(env)
+            with mock.patch("covey.app.butler_projects.lead_target", return_value=(app, SimpleNamespace(topic_id=lead_id, state_dir=self.state))):
+                found_app, found_ctx = ops.topic(self.state, CHAT, lead_id)
+                self.assertIs(found_app, app)
+                self.assertEqual(found_ctx.topic_id, lead_id)
+                state, msg = ops.run({"op_id": "op-lead-1", "seq": 1, "kind": "say", "topic_key": butler_topic_id(CHAT),
+                                      "payload": {"text": "先汇报一下", "room": True, "to": [lead_id]}})
+                self.assertEqual(state, "done", msg)
+                self.assertIn("已开下一轮", msg)
+                self.assertEqual(queued, [(lead_id, "web-op-lead-1", "先汇报一下")])
 
-        dup_bd = {"estimated": True, "total": 100_000, "items": [
-            {"key": "tools", "tokens": 60_000, "pct": 60},
-            {"key": "tools", "tokens": 20_000, "pct": 20},
-            {"key": "chat", "tokens": 40_000, "pct": 40},
-        ]}
-        deduped = self.health([turn(1, tokens=100_000, context_breakdown=dup_bd)])
-        self.assertEqual([it["key"] for it in deduped["breakdown"]["items"]], ["tools", "chat"])
+    def test_web_images_upload_only_filters_topics(self):
+        img_dir = self.state / "topics" / TOPIC / "incoming_media"
+        other_dir = self.state / "topics" / LEAD / "incoming_media"
+        img_dir.mkdir(parents=True)
+        other_dir.mkdir(parents=True)
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+        f1 = img_dir / "a.png"
+        f2 = other_dir / "b.png"
+        f1.write_bytes(png)
+        f2.write_bytes(png + b"1")
+        wi = web_images.WebImages(self.state)
+        wi.refs([(f1, "")], "sent", TOPIC, NOW, NOW, stable=True)
+        wi.refs([(f2, "")], "sent", LEAD, NOW, NOW, stable=True)
+        seen = []
+
+        class FakeClient:
+            def request(self, method, path, body=None):
+                seen.append((path, body.get("id") if isinstance(body, dict) else None))
+                return {"have": []}
+
+        with mock.patch.object(web_images, "encode", return_value=(10, 10, png, png, "image/png")):
+            touched = wi.upload(FakeClient(), NOW, only={TOPIC})
+        self.assertEqual(touched, {TOPIC})
+        self.assertIn(str(f2), wi.pending)
+        self.assertNotIn(str(f1), wi.pending)
+
+    def test_op_lanes_and_after_ack_follow_up_runs_after_ack(self):
+        events = []
+        lanes = OpLanes(events.append)
+        done1 = lanes.put("topic:a", lambda: events.append("a1"))
+        done2 = lanes.put("topic:a", lambda: events.append("a2"))
+        self.assertTrue(done1.wait(2.0))
+        self.assertTrue(done2.wait(2.0))
+        self.assertEqual(events, ["a1", "a2"])
+
+        order = []
+        upserts = []
+
+        def handle(handler, body):
+            if handler.path.startswith("/sync/inbox"):
+                ans = {"items": [{"seq": 1, "op_id": "op1", "kind": "say", "topic_key": TOPIC, "payload": {"text": "hi"}}]}
+            elif handler.path.startswith("/sync/ack"):
+                order.append("ack")
+                ans = {"ok": True}
+            elif handler.path.startswith("/sync/upsert"):
+                upserts.append(body)
+                ans = {"ok": True}
+            else:
+                ans = {"ok": True}
+            raw = str.encode(__import__("json").dumps(ans))
+            handler.send_response(200)
+            handler.send_header("Content-Length", str(len(raw)))
+            handler.end_headers()
+            handler.wfile.write(raw)
+
+            with LoopbackServer(handle, "b2-web") as server:
+                key = self.state / "k.txt"
+                key.write_text("k123\n")
+                cfg = self.state / "w.json"
+                write_json(cfg, {"base_url": server.base_url, "key_file": str(key)})
+                write_topic(self.state, topic_id=TOPIC, chat_id=CHAT, harness_id="claude", topic_number=1, origin={"title": "T1"})
+                write_job(self.state, "j1", topic_id=TOPIC, chat_id=CHAT, job_id=1, status="done")
+
+                def enqueue(ctx, content, chat, message, **kw):
+                    card_lanes.after_ack(lambda: order.append("card"))
+                    return SimpleNamespace(job_id=2)
+
+                app = SimpleNamespace(
+                    harness=SimpleNamespace(context=object()),
+                    submission=SimpleNamespace(
+                        event_context=lambda base, ev: SimpleNamespace(state_dir=self.state, topic_id=TOPIC, history_path=self.state / "topics" / TOPIC / "history.jsonl"),
+                        enqueue_chat_job=enqueue,
+                    ),
+                    steering=SimpleNamespace(steer_stage=lambda j: "ended"),
+                )
+                runtime = SimpleNamespace(
+                    log=lambda _: None, shutdown=threading.Event(), owner_open_id="ou_owner",
+                    access=SimpleNamespace(owner_chat=lambda: CHAT),
+                    jobs=SimpleNamespace(topic_jobs=lambda t, c: []),
+                )
+                env = SimpleNamespace(state_dir=self.state, runtime=runtime, topics=SimpleNamespace(
+                    target=lambda s, t, c: (app, SimpleNamespace(topic_id=TOPIC, state_dir=s), {}) if t == TOPIC else None,
+                    apps={"claude": app},
+                ))
+                with mock.patch.dict(os.environ, {web_sync.ENV: "1", web_sync.CONFIG_ENV: str(cfg)}):
+                    sync = WebSync(runtime, env)
+                    sync.client.opener = http_upstream.opener(direct=True)
+                    sync.sent_loaded = True
+                    sync.inbox_once()
+                    self.assertEqual(sync.ledger.get("op1")["state"], "done", sync.ledger.get("op1"))
+                    self.assertEqual(order, ["ack", "card"])
+                    pushed = sync.touch_once(NOW)
+                    self.assertGreater(pushed, 0)
 
 
 if __name__ == "__main__":

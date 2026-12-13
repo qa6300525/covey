@@ -3,10 +3,11 @@ import json
 import unittest
 from unittest import mock
 
-from covey.app.launch.launch import remember_launch_card
+from support import requires_extension
+from covey.app.launch import remember_launch_card
 from covey.cards.launch_config import SUBMIT_PREFIX
 from covey.core.jobs import find_job_record
-from covey.app.clicks.task_card import StreamingReply
+from covey.app.task_card import StreamingReply
 from covey.core.trace import ToolTrace
 from support.cards import current_token, trace_panel
 from support.codex_questions import CodexNativeQuestionCase
@@ -28,6 +29,7 @@ class SubmittedFormTests(LaunchCase):
         """The form the card shows now; choosing the model replaced the first one."""
         return json.loads((self.forms / (current_token(self.forms.parent, token) + '.json')).read_text())
 
+    @requires_extension()
     def test_submit_replaces_form_once_and_does_not_reenqueue(self):
         event, token = self.ready()
         with FakeCardKit({'ok': True}) as lark:
@@ -38,12 +40,13 @@ class SubmittedFormTests(LaunchCase):
         card = json.loads(payload['card']['data'])
         self.assertEqual(payload['sequence'], 7)  # 4, then the model's and the budget's redraws, then this receipt.
         self.assertIn('已提交', str(card))
-        self.assertIn('DeepSeek Harness · Dsh Model', str(card))
+        self.assertIn('maso model', str(card))
         self.assertNotIn('select_static', str(card))
         self.assertNotIn('form_action_type', str(card))
         self.assertTrue(self.record(token)['receipt_published'])
         self.assertEqual(self.app.runtime.jobs.queue.qsize(), 1)
 
+    @requires_extension()
     def test_failed_receipt_retries_with_new_sequence_without_model_rerun(self):
         event, token = self.ready()
         with FakeCardKit(side_effect=[None, {'ok': True}]) as lark:
@@ -95,7 +98,7 @@ class DeliveryStatusTests(CodexNativeQuestionCase):
         # update helper must still persist the sent label before this runs.
         def close(ctx, progress, ops):
             progress.disabled = True
-        with mock.patch('covey.app.turns.turn_delivery.close_streaming_reply_async', side_effect=close) as closer:
+        with mock.patch('covey.app.turn_delivery.close_streaming_reply_async', side_effect=close) as closer:
             c.app.process_reply_job(c.job, c.ctx)
         self.assertEqual(c.job.progress.last_content, '**↓ Codex verified report**')
         # The chat list's preview of the closed card names the outcome and time: the answer card sent beside it has the
@@ -149,7 +152,7 @@ class DeliveryStatusTests(CodexNativeQuestionCase):
         sent = [call for call in update.call_args_list
                 if call.kwargs.get('idempotency_prefix', '').endswith('-result-delivered')]
         self.assertEqual(len(sent), 1)
-        self.assertIn('本轮没做完', sent[0].args[2])
+        self.assertIn('本轮未全部完成', sent[0].args[2])
         self.assertNotIn('✅', sent[0].args[2])
         self.assertEqual(find_job_record(c.ctx.state_dir, c.job.message_id)['execution_status'], 'failed')
 

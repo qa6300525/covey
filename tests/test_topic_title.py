@@ -9,9 +9,8 @@ import types
 import unittest
 from pathlib import Path
 
-from covey.app.panels import status_cards
-from covey.app.butler import butler_reply, butler_tools
-from covey.app.panels.overview import Overview
+from covey.app import butler_reply, butler_tools, status_cards
+from covey.app.overview import Overview
 from covey.core.topics import shown_title, topic_title
 from support.records import write_topic
 
@@ -47,15 +46,6 @@ class TopicTitleTest(unittest.TestCase):
                      {"role": "user", "content": "用户补充回答：\n  看一下   日志:为什么\n第二行"})
         self.assertEqual(set(self.every_title("t7").values()), {"看一下 日志：为什么"})
 
-    def test_a_code_fence_line_is_not_the_title(self):
-        # T272 (2026-11-29): the owner pasted the request inside ```PLAIN_TEXT and the title read "```PLAIN_TEXT"
-        write_topic(self.state, {"topic_number": 272, "chat_id": "oc_dm"}, topic_id="t272")
-        self.history("t272", {"role": "user", "content": "```PLAIN_TEXT\n在 /absolute/repo 接着做扩缩容\n```"})
-        self.assertEqual(set(self.every_title("t272").values()), {"在 /absolute/repo 接着做扩缩容"})
-        write_topic(self.state, {"topic_number": 273, "chat_id": "oc_dm"}, topic_id="t273")
-        self.history("t273", {"role": "user", "content": "~~~\n\n``` python\nprint(1)\n```"})
-        self.assertEqual(topic_title(self.state, "t273"), "print(1)")
-
     def test_kept_until_topic_json_changes(self):
         path = write_topic(self.state, {"topic_number": 8, "chat_id": "oc_dm", "origin": {"title": "旧标题"}},
                            topic_id="t8")
@@ -88,33 +78,6 @@ class TopicTitleTest(unittest.TestCase):
     def test_punctuation_only_beside_chinese(self):
         self.assertEqual([shown_title(text) for text in ("13:15 a,b", "https://x.y/z", "好, 那就", "T419: 修正")],
                          ["13:15 a,b", "https://x.y/z", "好，那就", "T419：修正"])
-
-    def test_fallback_to_job_user_text_and_gist_and_clean_markup(self):
-        from support.records import write_job
-
-        write_topic(self.state, {"topic_number": 901, "chat_id": "oc_dm"}, topic_id="t901")
-        write_job(
-            self.state, "edit-om_1-99", topic_id="t901", chat_id="oc_dm", job_id=1, status="running",
-            user_text=(
-                "【用户编辑了刚才的消息】修改后的全文如下，以它为准；按原文已经做了的部分，需要时调整：\n\n"
-                "**专项 · 负责人** <font color='grey'>回你 16:07</font>「排查问题」"
-            ),
-        )
-        self.assertEqual(topic_title(self.state, "t901"), "专项 · 负责人 回你 16:07「排查问题」")
-
-        write_topic(self.state, {"topic_number": 902, "chat_id": "oc_dm"}, topic_id="t902")
-        self.history("t902", {"role": "user", "content": "请升级至最新版本客户端，以查看内容\n附件：图片 1 张\n帮我排查右侧空白"})
-        self.assertEqual(topic_title(self.state, "t902"), "帮我排查右侧空白")
-
-        write_topic(self.state, {"topic_number": 903, "chat_id": "oc_dm"}, topic_id="t903")
-        self.history("t903", {"role": "user", "content": "请升级至最新版本客户端，以查看内容\n附件：图片 1 张"})
-        self.assertEqual(topic_title(self.state, "t903"), "附件：图片 1 张")
-
-        write_topic(self.state, {"topic_number": 904, "chat_id": "oc_dm"}, topic_id="t904")
-        (self.state / "topics" / "t904" / "gist.json").write_text(
-            json.dumps({"essence": "排查右侧空白问题"}, ensure_ascii=False)
-        )
-        self.assertEqual(topic_title(self.state, "t904"), "排查右侧空白问题")
 
 
 if __name__ == "__main__":

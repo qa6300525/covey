@@ -112,7 +112,7 @@ def stop_bus(identity):
 
 def watch(runtime, ctx):
     from covey.feishu import ws_intake
-    if ws_intake.enabled(ctx.profile):  # SDK WebSocket: no lark-cli bus to look at; the SDK client's own state.
+    if ws_intake.enabled():  # COVEY_EVENT_TRANSPORT=sdk: no lark-cli bus to look at; the SDK client's own state.
         return ws_intake.watch_status(runtime)
     failures = 0
     identity = None

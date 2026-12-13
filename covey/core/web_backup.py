@@ -20,7 +20,8 @@ from urllib.parse import urlsplit
 from covey.core import env as cenv
 from covey.core import web_sync
 
-SELFHOST_DIR_ENV = "COVEY_WEB_SELFHOST_DIR"  # The built self-hosted page folder (service/web_selfhost.py DIR_ENV).
+WEB_ENV = "COVEY_WEB"
+SELFHOST_ENV = "COVEY_WEB_SELFHOST"  # The switch of service/web_selfhost.py (a service may not import it from core).
 PREFIX = "selfhost-web/"  # Members of a backup that restore_backup (core/backup.py) leaves to ``unpack``.
 MEMBER = PREFIX + "pglite.tar.gz"
 WEB_DB_BYTES = 256 * 1024 * 1024  # The most of a database a backup takes (the page answers 413 over its own limit alike).
@@ -30,17 +31,18 @@ CHUNK = 1 << 20
 
 
 def selfhost_on(environ=None) -> bool:
-    folder = str(cenv.get(SELFHOST_DIR_ENV, "", environ) or "").strip()
-    return bool(folder) and Path(folder).is_absolute()
+    return str(cenv.get(SELFHOST_ENV, "", environ)).strip() == "1"
 
 
 def snapshot(environ=None, *, timeout=120, limit=WEB_DB_BYTES):
-    """(MEMBER, bytes, info) of the page's database now; (None, None, info) when not applicable or it failed. ``info`` is {}
-    without COVEY_WEB_SELFHOST_DIR (nothing asked, nothing recorded), else {"skipped": reason} or {"error": reason} or
-    {"bytes": n}. Takes no lock and reads no config but COVEY_WEB_CONFIG's; never raises."""
+    """(MEMBER, bytes, info) of the page's database now; (None, None, info) when not applicable or it failed. ``info`` is {} with
+    COVEY_WEB_SELFHOST off (nothing asked, nothing recorded), else {"skipped": reason} or {"error": reason} or {"bytes": n}. Takes no
+    lock and reads no config but COVEY_WEB_CONFIG's; never raises."""
     if not selfhost_on(environ):
         return None, None, {}
     try:
+        if str(cenv.get(WEB_ENV, "", environ)).strip() != "1":
+            return None, None, {"skipped": "COVEY_WEB 没开"}
         path = str(cenv.get(web_sync.CONFIG_ENV, "", environ) or "").strip()
         if not path:
             return None, None, {"skipped": "COVEY_WEB_CONFIG 没设"}

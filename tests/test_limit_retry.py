@@ -1,6 +1,6 @@
 """The long rate-limit ladder, the server-fault kind, a limit's reset time, progress and the anti-spin stop
-(app/turns/auto_retry.py plan; core/limit_reset.py; backends/claude/completion.py) and a revisit turn that is retried
-(app/panels/revisits.py lineage)."""
+(app/auto_retry.py plan; core/limit_reset.py; backends/claude/completion.py) and a revisit turn that is retried
+(app/revisits.py lineage)."""
 from __future__ import annotations
 
 import datetime as dt
@@ -13,8 +13,7 @@ from unittest import mock
 
 from support.fake_backends import RUN, SID, assistant, codex_context, result
 
-from covey.app.panels import revisits
-from covey.app.turns import auto_retry
+from covey.app import auto_retry, revisits
 from covey.backends.claude.completion import ClaudeReplyState, result_failure
 from covey.core import limit_reset
 from covey.core.harness import HarnessCapabilities
@@ -74,18 +73,6 @@ class Reading(unittest.TestCase):
         self.assertFalse(limit_reset.fault_in(400, "invalid request"))
         self.assertFalse(limit_reset.fault_in(None, ""))
 
-    def test_a_fault_whose_words_are_the_accounts_is_not_a_passing_one(self):
-        """T784: a gateway's lost sign-in came as a 502 "server-side issue, usually temporary", 77 times in a day."""
-        said = ("API Error: 502 Claude Code could not authenticate this account; sign in again in the-gateway. "
-                "This is a server-side issue, usually temporary — try again in a moment.")
-        self.assertEqual(limit_reset.account_fault(said), "authentication_error")
-        self.assertEqual(limit_reset.account_fault('API Error: 503 {"error":{"type":"insufficient_quota"}}'),
-                         "quota_exhausted")
-        self.assertEqual(limit_reset.account_fault("网关返回 500：今日额度已用完"), "quota_exhausted")
-        for passing in ("API Error: 500", "Request timed out. If the API is slow to answer, set API_TIMEOUT_MS",
-                        'API Error: 529 {"type":"overloaded_error"}', ""):
-            self.assertEqual(limit_reset.account_fault(passing), "")
-
 
 class Stream(unittest.TestCase):
     def setUp(self):
@@ -132,17 +119,6 @@ class Stream(unittest.TestCase):
         answer = self.finish([INIT, error], rc=1)
         self.assertEqual((answer.outcome.status, answer.outcome.error_code), ("failed", "server_fault"))
         self.assertEqual(answer.limit["evidence"][0]["error"], "server_error")
-        # A fault whose words are the account's: no retry helps (T784).
-        signed_out = {**error, "uuid": "s", "message": {"id": "s", "content": [{"type": "text", "text":
-                      "API Error: 502 Claude Code could not authenticate this account; sign in again in the-gateway."}]}}
-        answer = self.finish([INIT, signed_out], rc=1)
-        self.assertEqual((answer.outcome.status, answer.outcome.error_code), ("failed", "authentication_error"))
-        self.assertEqual(answer.limit["evidence"][0]["error"], "server_error")  # Its row is kept all the same.
-        self.assertEqual(result_failure(result(is_error=True, api_error_status=502,
-                                               result="API Error: 502 Claude Code could not authenticate this account")),
-                         ("failed", "authentication_error"))
-        self.assertEqual(result_failure(result(is_error=True, api_error_status=503, result="insufficient_quota")),
-                         ("failed", "quota_exhausted"))
         # A rate limit wins over a fault; a 400 is neither.
         self.assertEqual(self.finish([INIT, error, limited_row()], rc=1).outcome.error_code, "rate_limited")
         self.assertEqual(result_failure(result(is_error=True, api_error_status=400)), ("failed", "root_failed"))
@@ -238,7 +214,7 @@ class Planning(unittest.TestCase):
         self.assertEqual(auto_retry.chain_counts(auto_retry.schedule_fields(second), 3)[auto_retry.IDLE], 2)
 
     def test_the_switch_off_is_the_old_ladder_with_no_fault_kind_no_reset_and_no_jitter(self):
-        with mock.patch.object(auto_retry, "long_ladder", return_value=False):
+        with mock.patch.dict("os.environ", {"COVEY_AUTO_RETRY_LONG": "0"}):
             planned = auto_retry.plan(self.harness, self.ctx, self.job(), self.turn(limit={"reset_at": NOW + 600}), NOW)
             self.assertEqual((planned.due_at - NOW, planned.reset_at), (60, 0.0))
             self.assertEqual(auto_retry.plan(self.harness, self.ctx, self.job(auto_retry=1), self.turn(), NOW).due_at - NOW, 180)
@@ -252,15 +228,8 @@ class Planning(unittest.TestCase):
         self.assertEqual(auto_retry.status_line(NOW + 100, 2, "rate_limited"), f"模型服务限流，将于 {at(NOW + 100)} 自动重试")
         self.assertEqual(auto_retry.status_line(NOW + 100, 2, "rate_limited", NOW + 40),
                          f"模型服务限流，预计 {at(NOW + 40)} 恢复，将于 {at(NOW + 100)} 自动重试")
-        # A record from before the chain's limit has no count along the chain: its own kind's count, as before.
         self.assertEqual(auto_retry.status_line(NOW + 100, 2, "server_fault"), f"模型服务临时故障，将于 {at(NOW + 100)} 自动重试（第 2/3 次）")
-        # Its count along the whole chain (core/failure.py chain_words), which no retry that made progress starts over.
-        self.assertEqual(auto_retry.status_line(NOW + 100, 2, "server_fault", total=3),
-                         f"模型服务临时故障，将于 {at(NOW + 100)} 自动重试（已自动重试 2 次，这次是第 3 次，最多 10 次）")
-        self.assertEqual(auto_retry.status_line(NOW + 100, 1, "incomplete", total=3), f"本轮未全部完成，将于 {at(NOW + 100)} 自动检查并继续（第 1/1 次）")
         self.assertEqual(auto_retry.queued_line("rate_limited", 2), "自动重试已入队")
-        self.assertEqual(auto_retry.queued_line("server_fault", 2), "自动重试已入队")
-        self.assertEqual(auto_retry.queued_line("incomplete", 1), "自动检查并继续已入队（第 1/1 次）")
 
 
 class RevisitRetries(unittest.TestCase):

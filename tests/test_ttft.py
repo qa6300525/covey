@@ -11,8 +11,13 @@ from support.records import saved, state_dir
 from support.cards import figures_line, panel_title, trace_panel
 from covey.core.trace import ToolTrace
 from covey.core.ttft import elapsed, codex_marker
-from covey.app.clicks.interaction import Interaction
+from covey.app.interaction import Interaction
 from covey.backends.codex.rpc import AppServer
+from support import require_extension
+
+require_extension()  # Imports the company extension below.
+from covey_internal.maso.progress import ProgressReporter, CAPABILITY
+from covey_internal.maso.bridge import MasoEvents, MasoProtocolError
 
 
 class TTFTTests(unittest.TestCase):
@@ -71,8 +76,78 @@ class TTFTTests(unittest.TestCase):
         self.assertNotIn('PRIVATE_CONTENT',json.dumps(events))
         self.assertEqual(events[0]['params'],{'threadId':'root','turnId':'turn'})
 
-    def test_an_impossible_first_response_timing_is_no_figure(self):
-        # A backend's own half (MASO's: a missing first timing is not replaced by a later turn's) is its extension's test.
+    def test_maso_native_numeric_timing_root_only_and_protocol_gates(self):
+        events=[]
+        reporter=ProgressReporter('run','root','.',lambda kind,**data:events.append((kind,data)))
+        response=NS(role='assistant',extra={'_llm_timing':{'llm_request_ts':100,'llm_first_token_ts':101.2,'llm_response_ts':110}})
+        reporter.first_token(NS(agent_id='child'),response)
+        self.assertEqual(events,[])
+        reporter.first_token(NS(agent_id='root'),response)
+        reporter.first_token(NS(agent_id='root'),response)
+        self.assertEqual(len(events),1)
+        self.assertAlmostEqual(events[0][1]['ttft_seconds'],1.2)
+        delivered=[]
+        consumer=MasoEvents('run','root',NS(event=lambda *a:delivered.append(a)),capabilities=[CAPABILITY])
+        consumer.accept(json.dumps({'version':1,'run_id':'run','type':'session','session_id':'root',
+                                    'capabilities':[CAPABILITY],'progress_sequence':True}))
+        envelope={'version':1,'run_id':'run','type':events[0][0],**events[0][1]}
+        consumer.accept(json.dumps(envelope));consumer.accept(json.dumps(envelope))
+        self.assertEqual(len(delivered),1)
+        with self.assertRaises(MasoProtocolError):
+            consumer.accept(json.dumps({**envelope,'sequence':2,'id':'child'}))
+
+    def test_maso_streamed_output_is_reported_early_without_content(self):
+        # S28 #849: TTFT 2.11 s, but first_token came with the whole response 13 s later.
+        events,now=[],[100.0]
+        reporter=ProgressReporter('run','root','.',lambda kind,**data:events.append((kind,data)),clock=lambda:now[0])
+        reporter.stream('child')
+        for now[0] in (100.0,101.5,102.0):
+            reporter.observe('stream','root')
+        self.assertEqual(events,[('model_output',{'sequence':1,'id':'root','received_at':100.0}),
+                                 ('model_output',{'sequence':2,'id':'root','received_at':102.0})])
+        delivered=[]
+        consumer=MasoEvents('run','root',NS(event=lambda *a:delivered.append(a)),capabilities=[CAPABILITY])
+        consumer.accept(json.dumps({'version':1,'run_id':'run','type':'session','session_id':'root',
+                                    'capabilities':[CAPABILITY],'progress_sequence':True}))
+        envelope={'version':1,'run_id':'run','type':events[0][0],**events[0][1]}
+        consumer.accept(json.dumps(envelope))
+        self.assertEqual(delivered,[('model_output',{'id':'root','received_at':100.0},None)])
+        for bad in ({'id':'child'},{'received_at':'soon'}):
+            with self.assertRaises(MasoProtocolError):
+                consumer.accept(json.dumps({**envelope,'sequence':2,**bad}))
+        job=make_job(tool_trace=ToolTrace(),activity_monitor=NS(output=lambda:events.append('output')))
+        Interaction._dispatch_structured_event(NS(),NS(),job,*delivered[0])
+        self.assertEqual(events[-1],'output')
+        self.assertEqual(job.tool_trace.snapshot()['ttft_seconds'],None)  # TTFT stays MASO's own figure.
+
+    def test_maso_reports_its_first_model_request_once_root_only(self):
+        # S29 #863: the SDK set up for about 8 s before its first model call; the status line said 已提交给模型.
+        events,now=[],[100.0]
+        reporter=ProgressReporter('run','root','.',lambda kind,**data:events.append((kind,data)),clock=lambda:now[0])
+        reporter.request(NS(agent_id='child'))
+        reporter.request(NS(agent_id='root'))
+        now[0]=104.0
+        reporter.request(NS(agent_id='root'))  # The next call: generation time only, no event.
+        self.assertEqual(events,[('model_request',{'sequence':1,'id':'root','received_at':100.0})])
+        self.assertEqual(reporter.request_started,104.0)
+        delivered=[]
+        consumer=MasoEvents('run','root',NS(event=lambda *a:delivered.append(a)),capabilities=[CAPABILITY])
+        consumer.accept(json.dumps({'version':1,'run_id':'run','type':'session','session_id':'root',
+                                    'capabilities':[CAPABILITY],'progress_sequence':True}))
+        envelope={'version':1,'run_id':'run','type':events[0][0],**events[0][1]}
+        consumer.accept(json.dumps(envelope))
+        self.assertEqual(delivered,[('model_request',{'id':'root','received_at':100.0},None)])
+        for bad in ({'id':'child'},{'received_at':-1}):
+            with self.assertRaises(MasoProtocolError):
+                consumer.accept(json.dumps({**envelope,'sequence':2,**bad}))
+
+    def test_missing_first_response_timing_cannot_be_replaced_by_later_turn(self):
+        events=[]
+        reporter=ProgressReporter('run','root','.',lambda *a,**k:events.append((a,k)))
+        reporter.first_token(NS(agent_id='root'),NS(role='assistant',extra={}))
+        reporter.first_token(NS(agent_id='root'),NS(role='assistant',extra={'_llm_timing':{
+            'llm_request_ts':100,'llm_first_token_ts':101,'llm_response_ts':110}}))
+        self.assertEqual(events,[])
         for a,b,c in [(2,1,3),(1,4,3),(None,3,4),(1,float('nan'),4)]:
             self.assertIsNone(elapsed(a,b,c))
 

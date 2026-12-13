@@ -1,57 +1,76 @@
-import React from 'react';
-import { Route, Routes } from 'react-router-dom';
+import React, { useEffect } from 'react';
+import { Navigate, Route, Routes, useParams } from 'react-router-dom';
 
 import Shell from './cv/Shell';
 import Board from './cv/Board';
-// 除外壳和看板（首屏）外，各页按需加载（T1081，cv/pages.tsx：每页自带 Suspense，首屏以后空闲时再先取常去的几页）
-import {
-  ActivityPage, BrowserTabPage, ButlerPage, DocTabPage, MemoryMoved, MobileLobbyPage, NewTopicPage, ProjectPage, ProjectsPage, SchedulesPage, SearchPage, SettingsPage, TopicPage, TopicsPage, UsageMoved, WorkbenchAppPage,
-} from './cv/pages';
-import NotFound from './pages/NotFound/NotFound';
+import { lazyRoute, type RoutePage } from './cv/lazyRoute';
+import { useMe } from './hooks/use-workbench';
 
-const DESKTOP_MEDIA = '(min-width: 768px)';
+// 按路由拆包（T86 体检 #21a）：看板（首页）跟着外壳一起到；别的页各自一块，打开时才下，首屏画完空闲时先预取，切页不用等。
+// 各页的页头 Head 已从 Shell 挪到 cv/Head，拆出去的块不会再把外壳带上一份。为什么不用 React.lazy 见 cv/lazyRoute.tsx
+const NewTopicPage = lazyRoute(() => import('./cv/NewTopic'));
+const ButlerPage = lazyRoute(() => import('./cv/ButlerPage'));
+const ProjectsPage = lazyRoute(() => import('./cv/ProjectsPage'));
+const ProjectPage = lazyRoute(() => import('./cv/ProjectPage'));
+const TopicPage = lazyRoute(() => import('./cv/TopicPage'));
+const SubagentPage = lazyRoute(() => import('./cv/SubagentPage'));
+const SettingsPage = lazyRoute(() => import('./cv/Settings'));
+const SearchPage = lazyRoute(() => import('./cv/Search'));
+const UsagePage = lazyRoute(() => import('./cv/UsagePage'));
+const NotFound = lazyRoute(() => import('./pages/NotFound/NotFound'));
+const PAGES: RoutePage[] = [TopicPage, ButlerPage, ProjectPage, ProjectsPage, NewTopicPage, SubagentPage, SettingsPage, SearchPage, UsagePage, NotFound];
 
-/** 手机屏宽（< 768px）下在入口模块加载阶段即并行预加载 /lobby，与首屏数据请求和冷启重定向重叠 */
-function preloadMobileLobbyIfNeeded(): void {
-  if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
-  if (!window.matchMedia(DESKTOP_MEDIA).matches) {
-    void MobileLobbyPage.preload().catch(() => undefined);
-  }
-}
+/** 直接打开某一页时，它的块在这里就开始取，和快照请求一起走；不等外壳画完、页面挂上才取（那样是串行的） */
+const LANDING: [RegExp, RoutePage][] = [
+  [/^\/topics\/[^/]+/u, TopicPage], [/^\/butler\b/u, ButlerPage], [/^\/projects\/[^/]+/u, ProjectPage], [/^\/projects\/?$/u, ProjectsPage],
+  [/^\/new\b/u, NewTopicPage], [/^\/subagents\//u, SubagentPage], [/^\/settings\b/u, SettingsPage], [/^\/search\b/u, SearchPage], [/^\/usage\b/u, UsagePage],
+];
+if (typeof window !== 'undefined') void LANDING.find(([re]) => re.test(window.location.pathname))?.[1].preload();
 
-preloadMobileLobbyIfNeeded();
+const MachineTopicRedirect: React.FC = () => {
+  const { key = '' } = useParams();
+  return <Navigate to={key ? `/topics/${encodeURIComponent(key)}` : '/board'} replace />;
+};
+
+const MachineNewRedirect: React.FC = () => {
+  const { data } = useMe();
+  const ws: string = data?.peers?.[0]?.label ?? data?.peer?.label ?? '';
+  return <Navigate to={ws ? `/new?workspace=${encodeURIComponent(ws)}` : '/new'} replace />;
+};
 
 const RoutesComponent = () => {
+  // 首屏画完、浏览器空下来以后，把别的页的块都取回来（常去的话题、大厅排前面）
+  useEffect(() => {
+    const warm = (): void => {
+      for (const p of PAGES) void p.preload();
+    };
+    const w = window as Window & { requestIdleCallback?: (fn: () => void, o?: { timeout: number }) => number; cancelIdleCallback?: (id: number) => void };
+    if (w.requestIdleCallback) {
+      const id: number = w.requestIdleCallback(warm, { timeout: 4000 });
+      return () => w.cancelIdleCallback?.(id);
+    }
+    const id: number = window.setTimeout(warm, 1500);
+    return () => window.clearTimeout(id);
+  }, []);
   return (
     <Routes>
       <Route element={<Shell />}>
-        <Route index element={<Board />} />
-        <Route path="lobby" element={<MobileLobbyPage />} />
+        <Route path="machine" element={<Navigate to="/board" replace />} />
+        <Route path="machine/new" element={<MachineNewRedirect />} />
+        <Route path="machine/topics/:key" element={<MachineTopicRedirect />} />
+        <Route index element={<Navigate to="/board" replace />} />
+        <Route path="board" element={<Board />} />
         <Route path="new" element={<NewTopicPage />} />
         <Route path="butler" element={<ButlerPage />} />
-        <Route path="activity" element={<ActivityPage />} />
         <Route path="projects" element={<ProjectsPage />} />
         <Route path="projects/:key/*" element={<ProjectPage />} />
-        <Route path="topics" element={<TopicsPage />} />
+        <Route path="topics" element={<Navigate to="/board" replace />} />
         <Route path="topics/:key" element={<TopicPage />} />
-        <Route path="apps/:pluginId/:entryId" element={<WorkbenchAppPage />} />
-        <Route path="apps/:pluginId/:entryId/*" element={<WorkbenchAppPage />} />
-        <Route path="docs/note/:scope/:targetKey" element={<DocTabPage />} />
-        <Route path="docs/artifact/:topicKey/:jobId/:artifactKey" element={<DocTabPage />} />
-        <Route path="docs/canvas/:topicKey/:turnKey/:canvasIdx" element={<DocTabPage />} />
-        <Route path="docs/*" element={<DocTabPage />} />
-        <Route path="browser/:key" element={<BrowserTabPage />} />
+        <Route path="subagents/:tid" element={<SubagentPage />} />
         <Route path="settings" element={<SettingsPage />} />
         <Route path="settings/:tab" element={<SettingsPage />} />
-        {/* 「工作空间」「记忆」在设置左侧目录里：/settings/workspace、/settings/memory[/review|log]；以前的 /memory、/settings/memory/paths（和旧页签名）带着参数跳过去 */}
-        <Route path="settings/:tab/:sub" element={<SettingsPage />} />
-        <Route path="settings/:tab/:sub/pages/:pageId" element={<SettingsPage />} />
-        {/* compat(旧地址跳转，L8)：旧书签和已发出的飞书卡片、文档里的旧链接跳到新地址；retire when 不再有旧链接在流通（不看 Covey 版本：现版 Covey 生成的都是新地址），目前保留 */}
-        <Route path="memory" element={<MemoryMoved />} />
-        <Route path="memory/:tab" element={<MemoryMoved />} />
         <Route path="search" element={<SearchPage />} />
-        <Route path="usage" element={<UsageMoved />} />
-        <Route path="schedules" element={<SchedulesPage />} />
+        <Route path="usage" element={<UsagePage />} />
       </Route>
       <Route path="*" element={<NotFound />} />
     </Routes>

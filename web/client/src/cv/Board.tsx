@@ -1,154 +1,64 @@
-import React, { Suspense, useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Link } from 'react-router-dom';
-import { usePaneNavigate } from './PaneContext';
-import { useQueryClient } from '@tanstack/react-query';
-import { ChevronDown, ChevronRight, Play, Plus, Search, Settings } from 'lucide-react';
-import { StatusBadge, type Status } from '@/components/ui/badge';
-import { Fold } from '@/components/ui/motion';
-import type { QuestionView, SnapshotProject, SnapshotResponse, SnapshotTopic, StatsResponse } from '@shared/api.interface';
+import React, { useState } from 'react';
+import { Link, useNavigate } from 'react-router-dom';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { Play, Sparkles } from 'lucide-react';
+import type {
+  ActivityItem, FeedItem, OutboxStatus, QuestionView, SnapshotProject, SnapshotResponse, SnapshotTopic, StatsResponse, UsageDay,
+} from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { hoverPrefetch, newOpId, useLedger, useSettings, useSnapshot, useSnapshotLive, useStats, useTidy, useTurns } from '@client/src/hooks/use-workbench';
-import { usePaneActive } from '@client/src/lib/keepAlive';
-import { useSyncedAt } from '@client/src/lib/syncMeta';
-import { intentButton } from '@client/src/lib/navIntent';
-import { oneLineText, shortWhen, staleWords, waitText } from './format';
+import { newOpId, prefetchTurns, useSendOutbox, useSettings, useSnapshot, useStats, useTidy, useUsage } from '@client/src/hooks/use-workbench';
+import { fetchOutboxStatus, postOutbox } from '@client/src/api/workbench';
+import { isPeerTopic } from '@client/src/api/peer';
+import { toast } from 'sonner';
+import { errorText, oneLineText } from '@client/src/lib/workbench-format';
 import { cleanLabel, isRec, quickAnswerable } from './Question';
-import { Head, SyncDot } from './Shell';
-import { ConclusionBand, Dot, RollNum, StateBar, StepCells, TodoBar, useTick } from './ui';
-import { type ToneKey } from './lib';
-import { STATES } from './look.gen';
-import { FALLBACK_FAILURE, liveEtaDisplay, mobileRunMeta, progressNote, splitTitle } from './topicText';
-import { askCounts, asks, askSum, BOARD_SWITCH_GATE_MS, boardLayoutSignature, groupShare, haltWords, projectResultTopic, type Asks } from './projectData';
-import {
-  isLeadTopic,
-  isRunningTurn,
-  openQuestionKeys,
-  openQuestionMap,
-  partitionResultTopics,
-  selectRunningTopics,
-  selectTopicDelivery,
-  selectTopicView,
-  selectUnreadResults,
-  sliceBoardResults,
-  type SelectedDeliveryView,
-} from './topicSelectors';
-import { byMember, groupTag, isLeftGroup, starterWords, topicAllows } from './groups';
-import { EndButton, RecoverActions, useBoardOn } from './RecoverBits';
-import { BoardStuckActions } from './StuckBanner';
-import { RoleAvatar, TopicBadge } from './RoleAvatar';
-import { sendQuiet, useOutboxOp, useSendOutbox } from './sendOp';
-import { OwnerSendBoardPanel } from './OwnerSendCard';
-import { AutonomyCapsule } from './AutonomyCapsule';
-import { questionAutoAdvance } from './autonomy';
+import { Head, SyncDot } from './Head';
+import { ConclusionBand, ConfirmButton, Dot, Pill, RollNum, Spark, StateBar, StepCells, TodoBar, useTick } from './ui';
+import { byNumberDesc, byRecent, fmtTok, hhmm, pref, setPref, staleWords, toneOf, waitText, type ToneKey } from './lib';
+import { BRAND, STATES } from './look.gen';
 import { TidyPanel } from './Tidy';
-import { ProjectOps, reopenProject } from './ProjectOps';
-import { BoardRail } from './BoardRail';
-import { BoardLedgerDrawer, BoardLedgerMobileBlock, BoardLedgerTrigger } from './BoardLedger.tsx';
-import { deriveBoardLedgerView } from './boardLedger';
-import { holdStill, useFlip } from './flip';
-import { computeMobileBoardCounts } from './mobileLobby';
-import { pendingWords, usePending, useUpgradeMark } from './shellNav';
-import { topicPath } from './topicsList';
-import './m/board-settings.css';
-import './autonomy.css';
+import { etaText, FALLBACK_FAILURE, listTone, progressNote, splitTitle } from './topicText';
+import { UsageBars } from './UsageBars';
+import { cachePct, costText, shownDays, spanOf, weekWord } from './usageData';
+import { askNumbers, asks, askSum, byProjectStart, haltWords, isHalted, isPinnedProject, withProjectPinIntents, type Asks } from './projectData';
+import { useProjectPinIntents } from './PinBits';
+import { DismissButton, EndButton, RecoverActions, useBoardOn } from './RecoverBits';
+import { canDo } from './v34';
+import { RoleAvatar, TopicBadge } from './RoleAvatar';
+import { LONG_WAIT_MS, useOutboxOp } from './sendOp';
+import { LaterPanel, ProjectOps } from './V34Bits';
+import { OP_WAIT_MS, opWords } from './opWords';
+import { liveSubagents, liveSubagentsText, onlySubagents } from './subagentWords';
+import { useJoinDrop } from './ProjectJoin';
 
-const LazyProcessStream = React.lazy(() => import('./Waterfall').then((m) => ({ default: m.ProcessStream })));
-
-/** 看板 300 ms 切换门闸：首帧即出；运行中若分组结构抖动，在门闸窗口内吸收瞬态翻转，满 300 ms 稳定后一次性落定 */
-function useBoardSwitchGate<T>(value: T, sig: string, gateMs: number = BOARD_SWITCH_GATE_MS): T {
-  const [shown, setShown] = useState<{ sig: string; value: T }>(() => ({ sig, value }));
-  const timer = useRef<number | null>(null);
-  const shownSigRef = useRef<string>(shown.sig);
-  shownSigRef.current = shown.sig;
-  useEffect(() => {
-    if (sig === shownSigRef.current) {
-      if (timer.current !== null) {
-        window.clearTimeout(timer.current);
-        timer.current = null;
-      }
-      setShown((prev) => (prev.value === value ? prev : { sig, value }));
-      return undefined;
-    }
-    if (timer.current !== null) window.clearTimeout(timer.current);
-    timer.current = window.setTimeout(() => {
-      timer.current = null;
-      setShown({ sig, value });
-    }, gateMs);
-    return () => {
-      if (timer.current !== null) {
-        window.clearTimeout(timer.current);
-        timer.current = null;
-      }
-    };
-  }, [sig, value, gateMs]);
-  return shown.sig === sig ? value : shown.value;
-}
-
+const topicPath = (t: SnapshotTopic): string => `/topics/${encodeURIComponent(t.key)}`;
 const tno = (t: SnapshotTopic): string => (t.number ? `T${t.number}` : '');
-const toneToStatus = (tone: ToneKey): Status => (
-  tone === 'waiting' ? 'waiting'
-    : tone === 'stopped' || tone === 'stuck' ? 'failed'
-      : tone === 'result' || tone === 'done' ? 'done'
-        : tone === 'running' || tone === 'queued' ? 'running'
-          : 'idle'
-);
 /** 卡上写谁：话题是 T 号头像加标题，负责人是专项头像加“专项名 · 负责人”，管家是管家头像（和侧栏、大厅一套） */
 const whoName = (t: SnapshotTopic, p: SnapshotProject | undefined): string =>
-  t.kind === 'butler' ? '管家' : isLeadTopic(t) ? `${p?.title ?? '专项'} · 负责人` : t.title;
+  t.kind === 'butler' ? '管家' : t.kind === 'lead' ? `${p?.title ?? '专项'} · 负责人` : t.title;
 const Who: React.FC<{ t: SnapshotTopic; p: SnapshotProject | undefined }> = ({ t, p }) => (
   <>
-    {t.kind === 'butler' ? <RoleAvatar name="butler" size={22} /> : isLeadTopic(t) ? <RoleAvatar name={p?.avatar} size={22} /> : <TopicBadge number={t.number} />}
+    {t.kind === 'butler' ? <RoleAvatar name="butler" size={20} /> : t.kind === 'lead' ? <RoleAvatar name={p?.avatar} size={20} /> : <TopicBadge number={t.number} />}
     <span className="nb-who">{whoName(t, p)}</span>
-    <GroupTag t={t} />
   </>
 );
 
-/** v61：群里的话题标题后面的小标签“# 群名”（同事开的再写是谁，退群标明已退群） */
-const GroupTag: React.FC<{ t: SnapshotTopic }> = ({ t }) =>
-  t.chat ? <span className="g-tag">{[groupTag(t), byMember(t) ? starterWords(t) : '', isLeftGroup(t) ? '已退群' : ''].filter(Boolean).join(' · ')}</span> : null;
-
-/** 交付阶段短标签：已生效用绿、排队在途用蓝、外仓待部署用灰、自动上线停住用红；非本机实测加虚线边并在提示说明 */
-const DeliveryPhaseTag: React.FC<{ dv: SelectedDeliveryView }> = ({ dv }) => {
-  if (!dv.phase) return null;
-  return (
-    <span
-      className={`nb-dlv-tag short tone-${dv.phaseTone}${dv.held ? ' is-held' : ''}${dv.measured === false ? ' is-unmeasured' : ''}`}
-      title={dv.tip || undefined}
-      aria-label={dv.tip || dv.phase}
-      data-testid="delivery-phase-tag"
-      data-tone={dv.phaseTone}
-      data-held={dv.held ? '1' : undefined}
-      data-measured={dv.measured === false ? '0' : undefined}
-    >
-      {dv.phase}
-    </span>
-  );
-};
-
 /** 话题、管家、负责人的“要你处理”卡：等你、停住了、可能卡住。一张卡最多一个主按钮。
- * 等你：管家的题只能在飞书里答（Covey 不收网页替管家答），负责人的题在它的话题页答；停住了：按钮照 v33 的 failure 画，点了发 recover */
+ * 等你：话题、管家、负责人都支持在卡片上点快捷选项或点「不处理」直接收掉；停住了：按钮照 v33 的 failure 画，点了发 recover */
 const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotResponse; q?: QuestionView }> = ({ t, tone, snap, q }) => {
-  const nav = usePaneNavigate();
+  const nav = useNavigate();
   const qc = useQueryClient();
-  const desktop: boolean = useIsDesktop();
-  // 手机上快速答题先选后交：点选项只是选中，选中后卡底出来「提交所选」，点它才发出去（单手上下滑看板时误碰一下不会直接替你答了）
-  const [picked, setPicked] = useState<string | null>(null);
-  const [heldToken, setHeldToken] = useState<string>('');
   const now: number = useTick(30000);
-  // 看板上的快速答题（T765 F2）：点了就锁，写“已发出，等 Covey 处理…”，到回执才放开；办好了按钮一直锁着，等快照里这张卡消失
-  const quickOp = useOutboxOp();
-  const holdMut = useSendOutbox();
+  const waitOp = useOutboxOp();
   const board: boolean = useBoardOn();
-  const feishu: string = useSettings().data?.data?.feishu ?? '';
+  const settingsData = useSettings().data?.data;
+  // 终结（Covey 认 end 时）：停掉、取消自动重试、不再算进要你处理；旧 Covey 退回「不管了」（要开着 Pin 看板）
+  const endable: boolean = canDo(settingsData?.ops, 'end');
   const p: SnapshotProject | undefined = snap.projects.find((x: SnapshotProject) => x.key === t.project_key);
   const item = q?.questions[0];
   const butler: boolean = t.kind === 'butler';
-  const canAnswer: boolean = topicAllows(t, 'answer');
-  const canRecover: boolean = topicAllows(t, 'recover');
-  const canSwitch: boolean = t.kind === 'topic' && topicAllows(t, 'switch');
-  const quick: boolean = tone === 'waiting' && !butler && canAnswer && !!q && quickAnswerable(q) && (item?.options.length ?? 0) <= 3;
+  const quick: boolean = tone === 'waiting' && !!q && quickAnswerable(q) && (item?.options.length ?? 0) <= 3;
   const f = t.latest_failure;
-  const actDelivery: SelectedDeliveryView = selectTopicDelivery(t, { tone });
   const since: string = waitText(Math.max(60, now - t.updated_at));
   let line: React.ReactNode;
   let meta: string;
@@ -156,10 +66,8 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
     line = <>要你定：{item ? item.question : oneLineText(t.latest, 120) || '在等你的回复'}</>;
     meta = `等了 ${since}`;
   } else if (tone === 'stopped') {
-    const [head, rest] = f ? splitTitle(f.title) : ['上一轮没做完', ''];
-    const showRelogin: boolean = Boolean(rest && rest.includes('重新登录'));
-    line = <>原因：{head}{showRelogin ? `；${rest}` : ''}</>;
-    meta = `${shortWhen(t.updated_at, now)} 停住`;
+    line = <>原因：{f ? splitTitle(f.title)[0] : '上一轮没做完'}</>;
+    meta = `${hhmm(t.updated_at)} 停住`;
   } else {
     // 可能卡住：多久没动静从最后动静算（阈值是 Covey 的设置，不写死）
     const note = progressNote(t.progress, now);
@@ -167,254 +75,109 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
     line = <>{t.progress?.last_activity ? `${t.progress.last_activity}，` : ''}{quiet}</>;
     meta = t.progress?.plan_total ? `${t.progress.plan_done ?? 0}/${t.progress.plan_total} 步` : '';
   }
-  // 负责人的题在它的话题页答（专项页的负责人对话里没有问题面板）；管家的在大厅看、去飞书答
   const where: string = butler ? '/butler' : topicPath(t);
   const open = (): void => { void nav(where); };
-  // 终结 / 不管了：Covey 认 end 时用「终结」（停止任务+清重试+撤板），否则退回「不管了」（dismiss）
-  const dismissBtn: React.ReactNode = board && t.kind === 'topic' ? <EndButton topicKey={t.key} /> : null;
-  const quickLocked: boolean = quickOp.busy || quickOp.phase === 'done' || quickOp.phase === 'timeout';
-  const answer = (label: string): void => {
-    if (!q || !item) return;
-    holdStill(450);
-    void quickOp.run({ op_id: newOpId(), kind: 'answer', topic_key: t.key, payload: { token: q.token, answers: { [item.id]: label }, note: '' } });
+  // 不管了：告诉 Covey 把话题从看板拿掉（同飞书看板卡），推回来 board 为空就不算要你处理了；不再在本机另记（P1-C3）
+  const dismissBtn: React.ReactNode =
+    t.kind !== 'topic' ? null : endable ? <EndButton topicKey={t.key} /> : board ? <DismissButton topicKey={t.key} /> : null;
+  const dismissWaiting = (): void => {
+    if (q) {
+      void waitOp.run({ op_id: newOpId(), kind: 'answer', topic_key: t.key, payload: { token: q.token, aside: true } });
+    } else {
+      void waitOp.run({ op_id: newOpId(), kind: 'stop', topic_key: t.key, payload: {} });
+    }
   };
-  const said: React.ReactNode = quickOp.line ? <span className={`rc-said${quickOp.phase === 'failed' || quickOp.phase === 'unsent' ? ' bad' : ''}`} role={quickOp.phase === 'failed' || quickOp.phase === 'unsent' ? 'alert' : 'status'} title={quickOp.title || undefined}>{quickOp.line}</span> : null;
-  const heldHere: boolean = !!q && heldToken === q.token;
-  const auto = tone === 'waiting' && q ? questionAutoAdvance(q, now, heldHere) : null;
-  const autoStrip: React.ReactNode = auto && q ? (
-    <div
-      className={`nb-auto-row${auto.kind === 'paused' ? '' : ` is-${auto.mode}`}`}
-      data-testid="board-question-auto-bar"
-      data-mode={auto.mode}
-    >
-      <span className={`q-auto-tag short${auto.kind === 'paused' ? '' : ` is-${auto.mode}`}`}>
-        {auto.kind === 'paused' ? '已暂停' : auto.modeLabel}
-      </span>
-      <span className="nb-auto-txt">{auto.boardText}</span>
-      {auto.kind === 'countdown' && q.auto_advance_holdable && !heldHere && !butler && canAnswer ? (
-        <button
-          type="button"
-          className="btn sm nb-auto-hold"
-          data-testid="board-hold-auto"
-          disabled={quickLocked || holdMut.isPending}
-          onClick={() => {
-            setHeldToken(q.token);
-            holdMut.mutate(
-              { op_id: newOpId(), kind: 'answer', topic_key: t.key, payload: { token: q.token, hold_auto: true } },
-              { onError: () => setHeldToken('') },
-            );
-          }}
-        >
-          先等我
-        </button>
-      ) : null}
-    </div>
-  ) : null;
-  if (!desktop) {
-    // 手机暖石无框扁平条目：清晰展示专项与 12 色无框 T 号、推荐项/操作与「看上下文 ›」直达
-    const pickedOpt = item?.options.find((o) => o.label === picked);
-    const recOpt = quick && q && item ? item.options.find(isRec) : undefined;
-    const headProj: string = p && t.kind === 'topic' ? p.title : t.kind === 'butler' ? '管家' : '';
-    return (
-      <article className={`nb-act nb-mact tone-${tone}`} data-testid={`board-mobile-act-${tone}`}>
-        <div className="nb-acth">
-          <span className={`m-st-word short tone-${tone}`}>{STATES[tone].word}</span>
-          {t.kind === 'topic' && t.number ? <TopicBadge number={t.number} /> : null}
-          {headProj ? <span className="nb-mproj">{headProj}</span> : null}
-          <DeliveryPhaseTag dv={actDelivery} />
-          <span className="nb-meta short">{meta}</span>
-        </div>
-        <div className="nb-actt">
-          <span className="nb-mtitle">{whoName(t, p)}</span>
-          <GroupTag t={t} />
-        </div>
-        <p className="nb-clamp2">{line}</p>
-        {autoStrip}
-        {quick && q && item ? (
-          <>
-            <div className="nb-mopts" role="radiogroup" aria-label="选一个">
-              {item.options.map((o) => (
-                <button type="button" key={o.label} role="radio" aria-checked={picked === o.label} className={`nb-mopt${picked === o.label ? ' on' : ''}`} disabled={quickLocked} onClick={() => setPicked(o.label)}>
-                  <span className="nb-mol">{cleanLabel(o)}</span>
-                  {isRec(o) ? <em className="nb-rec short">推荐</em> : null}
-                </button>
-              ))}
-            </div>
-            <div className="nb-btns nb-macts">
-              {pickedOpt ? (
-                <button type="button" className="btn pri nb-msub" disabled={quickLocked} onClick={() => answer(pickedOpt.label)}>
-                  提交所选：{cleanLabel(pickedOpt)}
-                </button>
-              ) : recOpt ? (
-                <button
-                  type="button"
-                  className="btn pri nb-mmain"
-                  data-testid="board-rec-confirm"
-                  disabled={quickLocked}
-                  onClick={() => answer(recOpt.label)}
-                >
-                  按推荐确认
-                </button>
-              ) : null}
-              <Link to={where} className="nb-ctx-link" data-testid="board-ask-context">
-                看上下文 ›
-              </Link>
-            </div>
-            {said}
-          </>
-        ) : tone === 'stopped' && canRecover ? (
-          <RecoverActions
-            className="nb-btns"
-            fold
-            failure={f ?? FALLBACK_FAILURE}
-            topicKey={t.key}
-            jobId={t.latest_job_id}
-            canSwitch={canSwitch}
-            isButler={butler}
-            noJob={open}
-            onSwitch={() => { void nav(`${topicPath(t)}?switch=1`); }}
-            extra={<>{dismissBtn}<Link to={where} className="nb-ctx-link" data-testid="board-ask-context">看上下文 ›</Link></>}
-          />
-        ) : tone === 'stopped' ? (
-          <div className="nb-btns">
-            {dismissBtn}
-            <Link to={where} className="nb-ctx-link" data-testid="board-ask-context">看上下文 ›</Link>
-          </div>
-        ) : tone === 'waiting' ? (
-          <div className="nb-btns nb-macts">
-            {butler ? (
-              feishu ? <a className="btn pri nb-mmain" href={feishu} target="_blank" rel="noopener noreferrer">去飞书回答</a> : null
-            ) : canAnswer ? (
-              <button type="button" className="btn pri nb-mmain" {...intentButton(where, open)}>去回答</button>
-            ) : null}
-            <Link to={where} className="nb-ctx-link" data-testid="board-ask-context">
-              看上下文 ›
-            </Link>
-          </div>
-        ) : tone === 'stuck' ? (
-          <BoardStuckActions topic={t} mobile openHref={where} onOpen={open} />
-        ) : (
-          <div className="nb-btns nb-macts">
-            <button type="button" className="btn pri nb-mmain" {...intentButton(where, open)}>打开查看</button>
-            <Link to={where} className="nb-ctx-link" data-testid="board-ask-context">
-              看上下文 ›
-            </Link>
-          </div>
-        )}
-      </article>
-    );
-  }
-  const recOpt = quick && q && item ? item.options.find(isRec) : undefined;
+  const waitDone: boolean = tone === 'waiting' && waitOp.phase === 'done';
   return (
-    <article className={`nb-act tone-${tone}`} {...hoverPrefetch(qc, t.key)}>
+    <article className={`nb-act tone-${tone}`} onMouseEnter={() => prefetchTurns(qc, t.key)} onTouchStart={() => prefetchTurns(qc, t.key)}>
       <div className="nb-acth">
-        <StatusBadge status={toneToStatus(tone)} label={STATES[tone].word} />
-        <span className={`nb-act-state tone-${tone}`}>{STATES[tone].word}</span>
-        <DeliveryPhaseTag dv={actDelivery} />
-        <span className="nb-meta">{meta}</span>
-        {tone === 'waiting' ? (
-          <Link to={where} className="nb-ctx-link" data-testid="board-ask-context">
-            看上下文 ›
-          </Link>
-        ) : null}
+        <Pill tone={tone} />
+        <span className="nb-acth-right">
+          <span className="nb-meta">{meta}</span>
+          {(tone === 'stopped' || tone === 'stuck') && dismissBtn ? <span className="nb-end-slot">{dismissBtn}</span> : null}
+        </span>
       </div>
       <Link to={where} className="nb-actt" title={t.kind === 'topic' && t.number ? `${tno(t)} ${t.title}` : undefined}><Who t={t} p={p} /></Link>
       <p className="nb-clamp2">{line}</p>
-      {autoStrip}
-      {quick && q && item ? (
+      {quick && q && item && !waitDone ? (
         <div className="nb-opts">
-          {recOpt ? (
+          {item.options.map((o) => (
             <button
               type="button"
-              className="btn sm pri"
-              data-testid="board-rec-confirm"
-              disabled={quickLocked}
-              onClick={() => answer(recOpt.label)}
+              key={o.label}
+              className={`btn sm${isRec(o) ? ' pri' : ''}`}
+              disabled={waitOp.busy}
+              onClick={() => void waitOp.run({ op_id: newOpId(), kind: 'answer', topic_key: t.key, payload: { token: q.token, answers: { [item.id]: o.label }, note: '' } })}
+              title="点一下就写入回答"
             >
-              按推荐确认：{cleanLabel(recOpt)}
+              {cleanLabel(o)}
             </button>
-          ) : null}
-          {item.options
-            .filter((o) => !recOpt || o.label !== recOpt.label)
-            .map((o) => (
-              <button type="button" key={o.label} className="btn sm" disabled={quickLocked} onClick={() => answer(o.label)}>
-                {cleanLabel(o)}
-              </button>
-            ))}
-          {said}
+          ))}
         </div>
       ) : null}
-      {tone === 'stopped' && canRecover ? (
+      {tone === 'stopped' ? (
         <RecoverActions
           className="nb-btns"
           failure={f ?? FALLBACK_FAILURE}
           topicKey={t.key}
           jobId={t.latest_job_id}
-          canSwitch={canSwitch}
-          isButler={butler}
+          canSwitch={t.kind === 'topic'}
           noJob={open}
           // 换个模型：进话题页，输入框下沿的换配置面板直接展开（?switch=1）
           onSwitch={() => { void nav(`${topicPath(t)}?switch=1`); }}
-          extra={<>{dismissBtn}<button type="button" className="btn sm" {...intentButton(where, open)}>打开话题</button></>}
+          extra={<button type="button" className="btn sm" onClick={open}>打开话题</button>}
         />
       ) : (
         <div className="nb-btns">
-          {tone === 'stopped' ? (
-            <>
-              {dismissBtn}
-              <button type="button" className="btn sm" {...intentButton(where, open)}>打开查看</button>
-            </>
-          ) : tone === 'waiting' ? (
-            butler ? (
+          {tone === 'waiting' ? (
+            waitDone ? null : (
               <>
-                {feishu ? <a className="btn sm pri" href={feishu} target="_blank" rel="noopener noreferrer">去飞书回答</a> : null}
-                <button type="button" className={`btn sm${feishu ? '' : ' pri'}`} {...intentButton(where, open)}>打开大厅</button>
+                {quick ? null : <button type="button" className="btn sm pri" onClick={open}>{butler ? '打开大厅回答' : '去回答'}</button>}
+                {q ? (
+                  <button type="button" className="btn sm" disabled={waitOp.busy} onClick={dismissWaiting} title="不需要处理这道题：从要你处理里撤下">
+                    不处理
+                  </button>
+                ) : (
+                  // 没带题目的“等你”：能做的只有停掉这个话题，照实叫停止，并且要再点一下
+                  <ConfirmButton className="btn sm" confirm="确认停止" disabled={waitOp.busy} onConfirm={dismissWaiting} title="这个话题在等你，但没有带题目：停掉它，从要你处理里撤下">
+                    停止
+                  </ConfirmButton>
+                )}
+                {quick ? <button type="button" className="btn sm" onClick={open}>{butler ? '打开大厅' : '打开话题'}</button> : null}
               </>
-            ) : canAnswer ? (
-              <>
-                {quick ? null : <button type="button" className="btn sm pri" {...intentButton(where, open)}>去回答</button>}
-              </>
-            ) : (
-              <button type="button" className="btn sm" {...intentButton(where, open)}>打开查看</button>
             )
-          ) : tone === 'stuck' ? (
-            <BoardStuckActions topic={t} openHref={where} onOpen={open} intentProps={intentButton(where, open) as unknown as Record<string, unknown>} />
           ) : (
-            <button type="button" className="btn sm pri" {...intentButton(where, open)}>打开话题</button>
+            <button type="button" className="btn sm pri" onClick={open}>打开话题</button>
           )}
-          {p && t.kind === 'topic' ? (
-            <Link to={`/projects/${encodeURIComponent(p.key)}`} className="nb-meta nb-proj nb-proj-link" title={`和「${p.title}」负责人对话`}>{p.title}</Link>
-          ) : (
-            <span className="nb-meta nb-proj" />
-          )}
+          <span className="nb-meta nb-proj">{p && t.kind === 'topic' ? p.title : isPeerTopic(t.key) ? (t.workspace ?? '') : ''}</span>
         </div>
       )}
+      {waitOp.line ? <div role={waitOp.phase === 'failed' || waitOp.phase === 'unsent' ? 'alert' : 'status'} className={`nb-meta${waitOp.phase === 'failed' || waitOp.phase === 'unsent' ? ' a-errt' : ''}`}>{waitOp.line}</div> : null}
     </article>
   );
 };
 
 /** 护栏停住的专项（T647 P0-3，docs/ui.md 2.2）：红色“停住了 · 原因”和「继续」（发 reopen，同飞书停住卡的继续），算进要你处理 */
 const HaltCard: React.FC<{ p: SnapshotProject }> = ({ p }) => {
-  const nav = usePaneNavigate();
+  const nav = useNavigate();
   const op = useOutboxOp();
   const base: string = `/projects/${encodeURIComponent(p.key)}`;
   return (
     <article className="nb-act tone-stopped">
       <div className="nb-acth">
-        <StatusBadge status="failed" label="停住了" />
-        <span className="nb-act-state tone-stopped">停住了</span>
-        <span className="nb-meta">{shortWhen(p.updated_at)} 停住</span>
+        <Pill tone="stopped" />
+        <span className="nb-meta">{hhmm(p.updated_at)} 停住</span>
       </div>
-      <Link to={base} className="nb-actt"><RoleAvatar name={p.avatar} size={22} /><span className="nb-who">{p.title}</span></Link>
-      <p className="nb-clamp2">原因：{p.status_reason || '已自动暂停'}</p>
+      <Link to={base} className="nb-actt"><RoleAvatar name={p.avatar} size={20} /><span className="nb-who">{p.title}</span></Link>
+      <p className="nb-clamp2">原因：{p.status_reason || '护栏停住了'}；点「继续」接着做</p>
       <div className="nb-btns">
         {op.phase === 'done' ? null : (
-          <button type="button" className="btn sm pri" disabled={op.busy} onClick={() => void reopenProject(op, p.key)}>
+          <button type="button" className="btn sm pri" disabled={op.busy} onClick={() => void op.run({ op_id: newOpId(), kind: 'reopen', project_key: p.key, payload: {} })}>
             <Play /> 继续
           </button>
         )}
         {op.phase === 'done' ? null : <ProjectOps p={p} finishOnly toastDone />}
-        <button type="button" className="btn sm" onClick={() => void nav(base)}>和负责人说</button>
+        <button type="button" className="btn sm" onClick={() => void nav(base)}>打开专项</button>
         <span className="nb-meta nb-proj">专项</span>
       </div>
       {op.line ? <div className={`nb-meta${op.phase === 'failed' || op.phase === 'unsent' ? ' a-errt' : ''}`}>{op.line}</div> : null}
@@ -422,239 +185,81 @@ const HaltCard: React.FC<{ p: SnapshotProject }> = ({ p }) => {
   );
 };
 
-/** 看板原地展开的负责人实时过程面板：首次点开后常驻挂载，收起仅切换 hidden，不重建 DOM */
-const BoardLeadLivePanel: React.FC<{ topic: SnapshotTopic; open: boolean }> = ({ topic, open }) => {
-  const { data } = useTurns(topic.key);
-  const live: boolean = useSnapshotLive();
-  const runningTurn = useMemo(
-    () => [...(data?.turns ?? [])].reverse().find(isRunningTurn),
-    [data?.turns],
-  );
-  const leadEta = liveEtaDisplay(topic.progress, { live, running: true, stopping: Boolean(runningTurn?.stopping) });
-  return (
-    <Fold open={open} className="nb-lead-live-fold">
-      <div
-        className="nb-lead-live"
-        data-open={open ? '1' : '0'}
-        data-testid="board-lead-live-panel"
-        data-topic-key={topic.key}
-        onClick={(e: React.MouseEvent) => e.stopPropagation()}
-      >
-        <Suspense fallback={<div className="wf-wait" aria-busy="true">正在载入实时过程…</div>}>
-          <LazyProcessStream
-            topicKey={topic.key}
-            jobId={runningTurn?.job_id ?? topic.latest_job_id}
-            steps={runningTurn?.steps}
-            totalSteps={runningTurn?.total_steps}
-            progressNotes={runningTurn?.progress_notes}
-            liveBody={runningTurn?.body}
-            live
-            brief
-            startedAt={runningTurn?.started_at ?? topic.running?.started_at}
-            elapsed={runningTurn?.seconds ?? null}
-            liveEta={leadEta.label || undefined}
-            liveEtaTip={leadEta.tip || undefined}
-            collapsible={false}
-          />
-        </Suspense>
-      </div>
-    </Fold>
-  );
-};
-
-/** 话题行 topic_row（在做，含排队与在跑、排队或等你的专项负责人）：状态点、头像、标题和一行“现在”，右边预计、步骤格和步数 */
-const RunRow: React.FC<{ t: SnapshotTopic; p?: SnapshotProject; qKeys: ReadonlySet<string> }> = ({ t, p, qKeys }) => {
-  const nav = usePaneNavigate();
+/** 话题行 topic_row（在做，夜航 v2 的表格行）：状态点、T 号头像、标题和一行“现在”，右边预计、步骤格和步数；只有一条发丝线。
+ * “现在”那行后面跟进度说明：在等一条命令跑完、这步比平均慢（slow_step、command，同飞书任务卡） */
+const RunRow: React.FC<{ t: SnapshotTopic }> = ({ t }) => {
+  const nav = useNavigate();
   const qc = useQueryClient();
-  const desktop: boolean = useIsDesktop();
   const now: number = useTick(30000);
-  const live: boolean = useSnapshotLive();
-  const [procOpen, setProcOpen] = useState<boolean>(false);
-  const [everOpen, setEverOpen] = useState<boolean>(false);
-  const v = selectTopicView(t, { qKeys, live });
   const r = t.running;
-  const prog = t.progress;
-  const total: number = prog?.plan_total ?? r?.plan_total ?? 0;
-  const done: number = prog?.plan_total ? (prog.plan_done ?? 0) : (r?.plan_done ?? 0);
-  // 等你的负责人也排在在做里（专项照样在推进），这一行照实写“等你”
-  const phase: string = v.waiting ? STATES.waiting.word : prog?.phase || r?.plan_doing || (v.queued ? STATES.queued.word : STATES.running.word);
-  // 本地缓存里的“多久没有动静，可能卡住了”是按上次关页时的数据对比当前时钟算出来的，线上快照到达前不提示卡住
-  const pn = progressNote(prog, now);
-  const note: string = live || !pn.stuck ? pn.text : '';
-  const runEta = liveEtaDisplay(prog, { live, running: !v.waiting && !v.queued });
-  const eta: string = runEta.short;
-  const isLead: boolean = isLeadTopic(t);
-  const where: string = topicPath(t);
-  // 正在停（v58）时没有阶段就只写“正在停…”，不拼成“在做 · 正在停…”
-  const step: string = v.waiting || !note ? phase : prog?.stopping && !(prog?.phase || r?.plan_doing) ? note : `${phase} · ${note}`;
-  const toggleLeadProc = (e: React.MouseEvent): void => {
-    e.stopPropagation();
-    setEverOpen(true);
-    setProcOpen((cur: boolean) => !cur);
-  };
-  if (!desktop) {
-    // 手机两行：第一行状态点、T 号和完整标题（最多两行）；第二行这一步在做什么，右边几步里第几步和剩余预估或已跑时长。
-    // 步骤格和预计时长不挤在标题那一行，430 宽的屏上标题也不被截。
-    // 不带电脑上那行的 nb-trow：它是横排网格，align-items:center 会把这里竖排的两行整块居中、长的第二行顶出屏幕
-    const took: string = r?.started_at ? waitText(Math.max(60, now - r.started_at)) : '';
-    const rightText: string = mobileRunMeta({ done, total, etaShort: runEta.short, took });
-    return (
-      <div
-        className="nb-mrun tone-running"
-        role="link"
-        tabIndex={0}
-        onClick={() => nav(where)}
-        onKeyDown={(e: React.KeyboardEvent) => { if (e.key === 'Enter') nav(where); }}
-      >
-        <span className="nb-mr1">
-          <Dot tone={v.queued ? 'queued' : 'running'} />
-          {isLead ? <RoleAvatar name={p?.avatar} size={22} /> : t.number ? <TopicBadge number={t.number} /> : null}
-          <b className="nb-mrt">{isLead ? whoName(t, p) : t.title}<GroupTag t={t} /></b>
-        </span>
-        <span className="nb-mr2">
-          <span className="nb-mrs">{step}</span>
-          {rightText ? (
-            <span
-              className="nb-mrp"
-              title={runEta.short ? runEta.tip : undefined}
-              data-testid={runEta.short ? 'board-mobile-eta' : undefined}
-            >
-              {rightText}
-            </span>
-          ) : null}
-        </span>
-        {isLead ? (
-          <>
-            <button
-              type="button"
-              className="nb-lead-toggle"
-              aria-expanded={procOpen}
-              data-testid="board-lead-process-toggle"
-              onClick={toggleLeadProc}
-            >
-              {procOpen ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}
-              <span>{procOpen ? '收起实时过程' : '展开实时过程'}</span>
-            </button>
-            {everOpen ? <BoardLeadLivePanel topic={t} open={procOpen} /> : null}
-          </>
-        ) : null}
-      </div>
-    );
-  }
-  return (
-    <div className={`nb-run-wrap${isLead ? ' is-lead' : ''}`}>
-      <div
-        className="nb-trow tone-running"
-        role="link"
-        tabIndex={0}
-        onClick={() => nav(where)}
-        onKeyDown={(e: React.KeyboardEvent) => { if (e.key === 'Enter') nav(where); }}
-        {...(isLead ? {} : hoverPrefetch(qc, t.key))}
-      >
-        <StatusBadge status={v.queued ? 'idle' : 'running'} label={v.queued ? '排队' : '在做'} />
-        {isLead ? <RoleAvatar name={p?.avatar} size={22} /> : <TopicBadge number={t.number} />}
-        <span className="nb-tt">
-          <b>{isLead ? whoName(t, p) : t.title}<GroupTag t={t} /></b>
-          <small>{step}</small>
-        </span>
-        <span className="nb-eta" title={runEta.tip || undefined}>{eta}</span>
-        {total ? <StepCells done={done} total={total} /> : <span />}
-        <span className="nb-frac">{total ? `${done}/${total}` : ''}</span>
-        {isLead ? (
-          <button
-            type="button"
-            className="nb-lead-toggle"
-            aria-expanded={procOpen}
-            data-testid="board-lead-process-toggle"
-            onClick={toggleLeadProc}
-          >
-            {procOpen ? <ChevronDown aria-hidden="true" /> : <ChevronRight aria-hidden="true" />}
-            <span>{procOpen ? '收起过程' : '实时过程'}</span>
-          </button>
-        ) : null}
-      </div>
-      {isLead && everOpen ? <BoardLeadLivePanel topic={t} open={procOpen} /> : null}
-    </div>
-  );
-};
-
-/** 有结果没看：一行，右边「记为看过」。点了先乐观记为看过（sendOp.sendQuiet），这一行跟着从“有结果没看”里拿掉，Covey 没办成再回来。
- *  专项合并成负责人这一条：写专项名和做完的是哪个话题，点开进专项页（进去就记为看过），「记为看过」记的是整个专项 */
-const ResultRow: React.FC<{ t: SnapshotTopic; snap: SnapshotResponse; delivery: SelectedDeliveryView }> = ({ t, snap, delivery }) => {
-  const nav = usePaneNavigate();
-  const qc = useQueryClient();
-  const desktop: boolean = useIsDesktop();
-  const [seen, setSeen] = useState<boolean>(false);
-  const project: SnapshotProject | undefined = isLeadTopic(t) && t.project_key
-    ? snap.projects.find((p: SnapshotProject) => p.key === t.project_key)
-    : undefined;
-  const done: SnapshotTopic | undefined = project ? projectResultTopic(snap, project) : undefined;
-  const title: string = project ? project.title : t.title;
-  const line: string = project
-    ? (done ? `${done.number ? `T${done.number} ` : ''}${done.title}` : '专项里有话题做完了')
-    : t.latest_role !== 'owner' ? oneLineText(t.latest, 90) : '';
-  // 专项这一条用专项头像，不用 T 号徽标：T 号属于做完的那个话题，写在后面
-  const badge: React.ReactNode = project ? <RoleAvatar name={project.avatar} size={22} /> : <TopicBadge number={t.number} />;
-  if (!desktop) {
-    return (
-      <div
-        className={`nb-row nb-res nb-mres${delivery.held ? ' is-held' : ''}`}
-        role="link"
-        tabIndex={0}
-        onClick={() => nav(topicPath(t))}
-        onKeyDown={(e: React.KeyboardEvent) => { if (e.key === 'Enter') nav(topicPath(t)); }}
-      >
-        <div className="nb-mres-head">
-          <div className="nb-mres-top">
-            {project || t.number ? badge : null}
-            <b className="nb-rowt">{title}</b>
-            <GroupTag t={t} />
-          </div>
-          {seen ? (
-            <span className="nb-meta nb-right short">已看过</span>
-          ) : (
-            <button
-              type="button"
-              className="btn sm nb-right nb-mseen-btn"
-              data-testid="board-mark-seen"
-              onClick={(e: React.MouseEvent) => { e.stopPropagation(); holdStill(450); setSeen(true); sendQuiet(qc, { op_id: newOpId(), kind: 'seen', topic_key: t.key, payload: {} }); }}
-            >
-              记为看过
-            </button>
-          )}
-        </div>
-        {delivery.phase || line ? (
-          <div className="nb-mres-meta">
-            <DeliveryPhaseTag dv={delivery} />
-            {line ? <div className="nb-mres-sub">{line}</div> : null}
-          </div>
-        ) : null}
-      </div>
-    );
-  }
+  const p = t.progress;
+  const total: number = p?.plan_total ?? r?.plan_total ?? 0;
+  const done: number = p?.plan_total ? (p.plan_done ?? 0) : (r?.plan_done ?? 0);
+  // 只有子 Agent 在做（v37）：主模型这一轮已结束，写几个子 Agent 在做，不拿上一轮的阶段和结论
+  const phase: string = onlySubagents(t)
+    ? liveSubagentsText(liveSubagents(t))
+    : p?.phase || r?.plan_doing || (t.latest_role !== 'owner' ? oneLineText(t.latest, 80) : '') || '在做';
+  const note: string = progressNote(p, now).text;
+  const eta: string = etaText(p?.eta_seconds);
+  const wherePrefix: string = isPeerTopic(t.key) && t.workspace ? `${t.workspace} · ` : '';
   return (
     <div
-      className={`nb-row nb-res${delivery.held ? ' is-held' : ''}`}
+      className="nb-trow tone-running"
       role="link"
       tabIndex={0}
       onClick={() => nav(topicPath(t))}
       onKeyDown={(e: React.KeyboardEvent) => { if (e.key === 'Enter') nav(topicPath(t)); }}
+      onMouseEnter={() => prefetchTurns(qc, t.key)}
+      onTouchStart={() => prefetchTurns(qc, t.key)}
     >
+      <Dot tone="running" />
+      <TopicBadge number={t.number} />
+      <span className="nb-tt">
+        <b>{t.title}</b>
+        {/* 正在停（v58）时没有阶段就只写“正在停…”，不拼成“在做 · 正在停…” */}
+        <small>{wherePrefix}{note ? (p?.stopping && !(p?.phase || r?.plan_doing) ? note : `${phase} · ${note}`) : phase}</small>
+      </span>
+      <span className="nb-eta">{eta}</span>
+      {total ? <StepCells done={done} total={total} /> : <span />}
+      <span className="nb-frac">{total ? `${done}/${total}` : ''}</span>
+    </div>
+  );
+};
+
+/** 有结果没看：一行，右边「记为看过」 */
+const ResultRow: React.FC<{ t: SnapshotTopic }> = ({ t }) => {
+  const nav = useNavigate();
+  const [seen, setSeen] = useState<boolean>(false);
+  const line: string = t.latest_role !== 'owner' ? oneLineText(t.latest, 90) : '';
+  const wherePrefix: string = isPeerTopic(t.key) && t.workspace ? `${t.workspace} · ` : '';
+  return (
+    <div className="nb-row nb-res" role="link" tabIndex={0} onClick={() => nav(topicPath(t))} onKeyDown={(e: React.KeyboardEvent) => { if (e.key === 'Enter') nav(topicPath(t)); }}>
       <div className="nb-rowh">
-        <StatusBadge status="done" label={delivery.phase || '有结果'} />
-        {badge}
-        <b className="nb-rowt">{title}</b>
-        <GroupTag t={t} />
-        <DeliveryPhaseTag dv={delivery} />
-        <span className="nb-rowl nb-inl">{line}</span>
+        <Pill tone="result" />
+        <TopicBadge number={t.number} />
+        <b className="nb-rowt">{t.title}</b>
+        <span className="nb-rowl nb-inl">{wherePrefix}{line}</span>
         {seen ? (
           <span className="nb-meta nb-right">已记为看过</span>
         ) : (
           <button
             type="button"
             className="btn sm nb-right"
-            data-testid="board-mark-seen"
-            onClick={(e: React.MouseEvent) => { e.stopPropagation(); holdStill(450); setSeen(true); sendQuiet(qc, { op_id: newOpId(), kind: 'seen', topic_key: t.key, payload: {} }); }}
+            onClick={(e: React.MouseEvent) => {
+              e.stopPropagation();
+              setSeen(true);
+              const seenAt: number = t.updated_at || 0;
+              // 没记上就改回来并说一声（以前失败了也显示已记为看过）；携带卡片当前显示的 seen_at 防误清新一轮
+              postOutbox({
+                op_id: newOpId(),
+                kind: 'seen',
+                topic_key: t.key,
+                payload: seenAt > 0 ? { seen_at: seenAt } : {},
+              }).catch((err: unknown) => {
+                setSeen(false);
+                toast.error(`没记上：${errorText(err)}`);
+              });
+            }}
           >
             记为看过
           </button>
@@ -664,131 +269,154 @@ const ResultRow: React.FC<{ t: SnapshotTopic; snap: SnapshotResponse; delivery: 
   );
 };
 
-/** 线上快照到达前替代同步时刻显示：避免拿上次关页时的旧缓存算“几小时没同步” */
-const SYNCING = '正在同步最新状态…';
-/** 有结果没看最多列几条，多出来的写明还有几条、去话题页的「有结果」看全 */
-const UNREAD_SHOWN = 12;
-
-/** 最后同步的时刻；仅保活页可见时订阅同步时刻与时钟，藏在保活池里完全停订 */
-const UpdatedLive: React.FC<{ live: boolean; quiet: boolean }> = ({ live, quiet }) => {
-  const at: string | null = useSyncedAt();
-  const now: number = useTick(15000);
-  if (!live) return quiet ? null : <p className="nb-updated" role="status">{SYNCING}</p>;
-  const stale: string = staleWords(at, now * 1000);
-  const t: string = at ? shortWhen(Date.parse(at) / 1000, now) : '';
-  return <p className={`nb-updated${stale && at ? ' stale' : ''}`}>{t ? `更新于 ${t}${stale ? ` · ${stale}` : ''}` : '还没同步'}</p>;
-};
-
-const BoardUpdated: React.FC<{ live: boolean; quiet: boolean }> = ({ live, quiet }) => {
-  const paneActive: boolean = usePaneActive();
-  return paneActive ? <UpdatedLive live={live} quiet={quiet} /> : null;
-};
-
-/** 桌面页头同步徽章：独立订阅同步时刻，看板主体不随每秒推送整页重绘；保活隐藏时卸载停订 */
-const BoardDesktopSyncLive: React.FC<{ live: boolean; desktop: boolean }> = ({ live, desktop }) => {
-  const syncedAtIso: string | null = useSyncedAt();
-  const now: number = useTick(30000);
-  const stale: string = live ? staleWords(syncedAtIso, now * 1000) : '';
-  return live
-    ? <span className={`nb-synced${stale ? ' stale' : ''}`}><SyncDot at={syncedAtIso} />{stale || (desktop ? '已同步' : '')}</span>
-    : <span className="nb-synced" role="status">{SYNCING}</span>;
-};
-
-const BoardDesktopSync: React.FC<{ live: boolean; desktop: boolean }> = ({ live, desktop }) => {
-  const paneActive: boolean = usePaneActive();
-  return paneActive ? <BoardDesktopSyncLive live={live} desktop={desktop} /> : <span className="nb-synced" aria-hidden="true" />;
-};
-
-/** 手机页头同步副文案：独立订阅同步时刻，保活隐藏时卸载停订 */
-const BoardMobileSyncLive: React.FC<{ live: boolean }> = ({ live }) => {
-  const syncedAtIso: string | null = useSyncedAt();
-  const now: number = useTick(30000);
-  const stale: string = live ? staleWords(syncedAtIso, now * 1000) : '';
-  const syncedAt: number | null = syncedAtIso ? Date.parse(syncedAtIso) / 1000 : null;
-  const text: string = live
-    ? stale || (syncedAt ? `已同步 ${shortWhen(syncedAt, now)}` : '已同步')
-    : SYNCING;
-  return <span className={`m-hdr-sub${stale ? ' is-stale' : ''}`}>{text}</span>;
-};
-
-const BoardMobileSync: React.FC<{ live: boolean }> = ({ live }) => {
-  const paneActive: boolean = usePaneActive();
-  return paneActive ? <BoardMobileSyncLive live={live} /> : <span className="m-hdr-sub" aria-hidden="true" />;
-};
-
-interface BoardConclusionProps {
-  live: boolean;
-  desktop: boolean;
-  labelRight?: React.ReactNode;
-  ledgerDrawer?: React.ReactNode;
-  n: number | null;
-  baseWords: string;
-  wordsNode: React.ReactNode;
-  breathe: ToneKey | null;
-  baseSub: readonly string[];
-  counts: [ToneKey, number][];
-  act: number;
-  firstLine: string;
-  stateParts: [ToneKey, number][];
+interface ProjectView {
+  p: SnapshotProject;
+  tones: ToneKey[];
+  last: number;
 }
 
-const BoardConclusionRender: React.FC<BoardConclusionProps & { syncedAtIso: string | null; now: number }> = ({
-  live,
-  desktop,
-  labelRight,
-  ledgerDrawer,
-  n,
-  baseWords,
-  wordsNode,
-  breathe,
-  baseSub,
-  counts,
-  act,
-  firstLine,
-  stateParts,
-  syncedAtIso,
-  now,
-}) => {
-  // Covey 停推超过 3 分钟时在结论带如实提示；缓存态不按旧时间戳报停推
-  const stale: string = live ? staleWords(syncedAtIso, now * 1000) : '';
-  const syncedAt: number | null = syncedAtIso ? Date.parse(syncedAtIso) / 1000 : null;
-  let words: string = baseWords;
-  const sub: string[] = [...baseSub];
-  if (!n) {
-    if (stale) words = syncedAt ? `${shortWhen(syncedAt)} 时没有事要你处理` : '还没同步';
-    else if (live) sub.push('现在没有在等你的事');
-    else if (desktop) sub.push(SYNCING);
-  }
-  const staleLine: string = stale && syncedAt ? `Covey ${stale}，数据停留在 ${shortWhen(syncedAt)}` : '';
+/** 专项（右栏是索引）：名字和一行计数；护栏停住的写红色“停住了 · 原因”（「继续」在上面要你处理的卡上）。描述和进度条在专项页，不在这里重复 */
+const ProjectCard: React.FC<{ x: ProjectView; all: readonly SnapshotProject[] }> = ({ x, all }) => {
+  const { p } = x;
+  const parts: [ToneKey, number][] = (['waiting', 'stopped', 'stuck', 'result', 'running', 'done'] as ToneKey[]).map((k: ToneKey): [ToneKey, number] => [k, x.tones.filter((v: ToneKey) => v === k).length]);
+  // 从侧栏拖来的话题放在这张卡上就收进这个专项（v38 project_join）
+  const drop = useJoinDrop(p, all);
   return (
-    <ConclusionBand
-      label={<span className="nb-l1t">{stale && syncedAt ? `${shortWhen(syncedAt)} 时` : '现在'}</span>}
-      labelRight={labelRight}
-      n={n}
-      words={wordsNode ?? words}
-      breathe={breathe}
-      sub={staleLine ? <><span className="nb-stale">{staleLine}</span>{sub.length ? <><br />{sub.join('，')}</> : null}</> : sub.join('，')}
-      counts={counts}
-    >
-      {ledgerDrawer}
-      {/* 只有 1 件时下面的卡就是它，结论带不再重复 */}
-      {act > 1 && firstLine ? <TodoBar>{oneLineText(firstLine, 60)}</TodoBar> : null}
-      <StateBar legend={false} parts={stateParts} />
-    </ConclusionBand>
+    <Link to={`/projects/${encodeURIComponent(p.key)}`} className={`nb-proj-card${drop.cls}`} {...drop.props}>
+      <b className="nb-clamp1" title={p.goal || p.title}>{p.title}</b>
+      {isHalted(p) ? <span className="nb-pc tone-stopped nb-halt">{haltWords(p)}</span> : null}
+      <span className="nb-meta">
+        {p.counts.topics} 个话题
+        {parts.filter(([, n]) => n > 0).map(([k, n]) => <span key={k} className={`nb-pc tone-${k}`}> · {n} {STATES[k].word}</span>)}
+      </span>
+      {drop.hint}
+    </Link>
   );
 };
 
-const BoardConclusionLive: React.FC<BoardConclusionProps> = (props) => {
-  const syncedAtIso: string | null = useSyncedAt();
-  const now: number = useTick(30000);
-  return <BoardConclusionRender {...props} syncedAtIso={syncedAtIso} now={now} />;
+const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
+/** 本周用量：近 7 天（含今天）的 token，下面一行任务、话题和缓存命中，底部每天一根柱子，停上去看那天的数；「明细」去用量页。
+ *  Covey 推了按天的用量（v26）才这样画，旧 Covey 照原来的趋势线 */
+const WeekUsage: React.FC<{ st: StatsResponse | undefined }> = ({ st }) => {
+  const { data: u } = useUsage();
+  if (u) {
+    const span = spanOf(u, 7);
+    const pct: number | null = cachePct(span);
+    const today: string = u.days[u.days.length - 1]?.date ?? '';
+    return (
+      <section className="nb-panel nb-usage">
+        <h3 className="nb-ph">本周用量<em>近 7 天</em><Link className="nb-more" to="/usage">明细 ›</Link></h3>
+        <div className="nb-big">{fmtTok(span.tokens)} <small>token</small></div>
+        <div className="nb-meta">{span.tasks} 个任务{span.exact ? ` · ${span.topics} 个话题` : ''}{pct === null ? '' : ` · 缓存命中 ${pct}%`}{span.cost_usd && span.cost_usd > 0 ? ` · ${costText(span.cost_usd, true, span.unpriced ?? 0)}` : ''}</div>
+        <UsageBars
+          days={shownDays(u, 7)}
+          today={today}
+          height={44}
+          label={(d: UsageDay) => (d.date === today ? '今天' : weekWord(d.date))}
+          asOf={hhmm(u.at)}
+          name="近 7 天每天的 token，左右键看每一天"
+        />
+      </section>
+    );
+  }
+  if (!st || st.week_tokens === undefined) return null;
+  const days: string[] = Array.from({ length: 7 }, (_, i: number) => WEEKDAYS[new Date(Date.now() - (6 - i) * 86400000).getDay()]);
+  return (
+    <section className="nb-panel">
+      <h3 className="nb-ph">本周用量<em>近 7 天</em></h3>
+      <div className="nb-big">{fmtTok(st.week_tokens)} <small>token</small></div>
+      <div className="nb-meta">{st.week_turns ?? 0} 个任务{typeof st.week_topics === 'number' ? ` · ${st.week_topics} 个话题` : ''}{typeof st.week_cache_pct === 'number' ? ` · 缓存命中 ${st.week_cache_pct}%` : ''}</div>
+      {st.week_series ? <Spark series={st.week_series} color={BRAND} className="nb-spark" h={40} /> : null}
+      <div className="nb-days">{days.map((d: string, i: number) => <span key={i}>{d}</span>)}</div>
+    </section>
+  );
 };
 
-const BoardConclusionBand: React.FC<BoardConclusionProps> = (props) => {
-  const paneActive: boolean = usePaneActive();
-  return paneActive
-    ? <BoardConclusionLive {...props} />
-    : <BoardConclusionRender {...props} syncedAtIso={null} now={0} />;
+const TIDY_KEY = 'tidy.op';
+const TIDY_SHOW_MS = 30 * 60 * 1000;
+
+/** 「整理」：发件箱写一条 tidy，按钮旁边原地显示 Covey 回的结果（说法同 opWords：等满一分钟没回音不算失败）。只在开了整理专项时出现 */
+const TidyButton: React.FC = () => {
+  const send = useSendOutbox();
+  const [op, setOp] = useState<{ id: string; at: number } | null>(() => {
+    try {
+      const v = JSON.parse(pref(TIDY_KEY, 'null')) as { id: string; at: number } | null;
+      return v && Date.now() - v.at < TIDY_SHOW_MS ? v : null;
+    } catch {
+      return null;
+    }
+  });
+  const [err, setErr] = useState<string>('');
+  const now: number = useTick(5000);
+  const st = useQuery<OutboxStatus>({
+    queryKey: ['outbox', op?.id],
+    // 长轮询（T86 体检 S-4）：挂着等回执，到了立刻回来；还没回就接着挂（间隔只是挂下一次前的空档，不会并发）
+    queryFn: ({ signal }) => fetchOutboxStatus(op?.id ?? '', { waitMs: LONG_WAIT_MS, signal }),
+    enabled: !!op && !send.isPending,
+    refetchInterval: (q) => (q.state.data && q.state.data.state !== 'new' ? false : 500),
+    retry: 2,
+  });
+  const go = (): void => {
+    const id: string = newOpId();
+    setErr('');
+    send.mutate(
+      { op_id: id, kind: 'tidy', payload: { scope: '' } },
+      {
+        onSuccess: () => {
+          const v = { id, at: Date.now() };
+          setPref(TIDY_KEY, JSON.stringify(v));
+          setOp(v);
+        },
+        onError: (e: Error) => setErr(errorText(e)),
+      },
+    );
+  };
+  const s: OutboxStatus | undefined = st.data;
+  const waiting: boolean = !!op && (!s || s.state === 'new');
+  const late: boolean = waiting && !!op && now * 1000 - op.at > OP_WAIT_MS;
+  const busy: boolean = send.isPending || (waiting && !late);
+  let note: React.ReactNode = null;
+  if (err) note = <span className="a-errt">{opWords('unsent', err)}</span>;
+  else if (send.isPending) note = <span className="a-faint">{opWords('sending')}</span>;
+  else if (waiting) note = <span className="a-faint">{opWords(late ? 'timeout' : 'waiting')}</span>;
+  else if (s?.state === 'done') note = <span className="a-okt">{opWords('done', s.message || '已开始整理，结果发到私聊')}</span>;
+  else if (s?.state === 'failed') note = <span className="a-errt">{opWords('failed', s.message)}</span>;
+  return (
+    <span className="a-tidy">
+      {note}
+      <button type="button" className="btn sm" onClick={go} disabled={busy} title="把现有专项和最近 7 天的话题重新看一遍，给出归进、新建、合并等建议">
+        <Sparkles /> 整理
+      </button>
+    </span>
+  );
+};
+
+/** 最近动态按话题合并：“T518 · 做完 5 轮 · 问过 2 次”。服务端没给 feed（旧版）时从 activity 凑 */
+function mergedFeed(st: StatsResponse | undefined): FeedItem[] {
+  if (!st) return [];
+  if (st.feed) return st.feed;
+  const m = new Map<string, FeedItem>();
+  for (const a of st.activity as ActivityItem[]) {
+    const f: FeedItem = m.get(a.topic_key) ?? { topic_key: a.topic_key, number: a.number, title: a.title, done: 0, failed: 0, asked: 0, at: 0 };
+    if (a.kind === 'done') f.done += 1;
+    if (a.kind === 'failed') f.failed += 1;
+    if (a.kind === 'asked') f.asked += 1;
+    f.at = Math.max(f.at, a.at);
+    m.set(a.topic_key, f);
+  }
+  return [...m.values()].filter((f: FeedItem) => f.done || f.failed || f.asked).sort((a: FeedItem, b: FeedItem) => b.at - a.at);
+}
+
+const feedText = (f: FeedItem): string =>
+  [f.done ? `做完 ${f.done} 轮` : '', f.failed ? `没做完 ${f.failed} 轮` : '', f.asked ? `问过 ${f.asked} 次` : ''].filter(Boolean).join(' · ');
+
+/** 最后同步的时刻；超过 3 分钟后面跟一句灰字“N 分钟没同步”（docs/ui.md 第 7 节，不用橙色） */
+const Updated: React.FC<{ at: string | null | undefined }> = ({ at }) => {
+  const now: number = useTick(15000);
+  const stale: string = staleWords(at, now * 1000);
+  const t: string = at ? hhmm(Date.parse(at) / 1000) : '';
+  return <p className={`nb-updated${stale && at ? ' stale' : ''}`}>{t ? `更新于 ${t}${stale ? ` · ${stale}` : ''}` : '还没同步'}</p>;
 };
 
 /** 结论带下面那条“要你做”：最急的那一件是谁、什么事 */
@@ -796,7 +424,6 @@ function firstAsk(a: Asks, qBy: Map<string, QuestionView>, snap: SnapshotRespons
   const proj = (t: SnapshotTopic): SnapshotProject | undefined => snap.projects.find((x: SnapshotProject) => x.key === t.project_key);
   const name = (t: SnapshotTopic): string => (t.kind === 'topic' ? tno(t) || t.title : whoName(t, proj(t)));
   if (a.waiting[0]) return `${name(a.waiting[0])}：${qBy.get(a.waiting[0].key)?.questions[0]?.question ?? a.waiting[0].title}`;
-  if (a.proposals[0]) return `整理专项：${a.proposals[0].headline}`;
   if (a.stopped[0]) return `${name(a.stopped[0])}：${a.stopped[0].latest_failure ? splitTitle(a.stopped[0].latest_failure.title)[0] : '上一轮没做完'}`;
   if (a.projects[0]) return `${a.projects[0].title}：${haltWords(a.projects[0])}`;
   if (a.stuck[0]) return `${name(a.stuck[0])}：可能卡住了`;
@@ -805,421 +432,149 @@ function firstAsk(a: Asks, qBy: Map<string, QuestionView>, snap: SnapshotRespons
 
 const Board: React.FC = () => {
   const desktop: boolean = useIsDesktop();
-  const paneActive: boolean = usePaneActive();
   const { data: snap } = useSnapshot();
-  // 线上快照到达前画的是本地缓存：正常渲染卡片和列表，但不按时间触发“多久没同步”“可能卡住”类告警
-  const live: boolean = useSnapshotLive();
   const { data: st } = useStats();
-  const { data: tidy } = useTidy();
-  // 首屏快照就绪后再按需拉取编号总账，不抢占首屏快照渲染
-  const ledgerQuery = useLedger(Boolean(snap));
-  const [ledgerOpen, setLedgerOpen] = useState<boolean>(false);
-  const ledgerDrawerId: string = useId();
-  const pend = usePending();
-  const upMark: string = useUpgradeMark();
+  const tidyOn: boolean = !!useTidy().data;
   const now: number = useTick(30000);
-  // 新来一件事、一个话题做完时，卡和行滑到新位置，不是一下跳过去（flip.ts）
-  // 手机与保活隐藏态不做 FLIP，避免后台切走后仍全量测量布局；
-  // 右栏（.nb-col-side）桌面端是 position: sticky，由 flipRail 单独管，不能塞进滚动容器 flipMain，否则滚下后点击会按 scrollTop 误算位移把右栏甩飞
-  const flipMain = useFlip<HTMLDivElement>('.nb-act, .nb-rows > *, .nb-sh', desktop && paneActive);
-  const flipRail = useFlip<HTMLElement>('.br-card, .br-drow', desktop && paneActive);
-  const computed = useMemo(() => {
-    if (!snap) return null;
-    const topics: SnapshotTopic[] = snap.topics.filter((t: SnapshotTopic) => t.kind === 'topic');
-    const qKeys: Set<string> = openQuestionKeys(snap);
-    const qBy: Map<string, QuestionView> = openQuestionMap(snap);
-    const projectMap = new Map<string, SnapshotProject>(snap.projects.map((p: SnapshotProject) => [p.key, p]));
-    // 与消息大厅和底部两标签共用同一套去重与计数口径（mobileLobby.ts），整理专项待定提议计入等你
-    const mc = computeMobileBoardCounts(snap, now, live, tidy);
-    const a: Asks = mc.asks;
-    const unread: SnapshotTopic[] = mc.unread;
-    const running: SnapshotTopic[] = mc.running;
-    const queuedCount: number = running.filter((t: SnapshotTopic) => selectTopicView(t, { qKeys, live }).queued).length;
-    const doneCount: number = topics.filter((t: SnapshotTopic) => {
-      const sv = selectTopicView(t, { qKeys, live });
-      return sv.finished && !sv.unreadResult;
-    }).length;
-    const cancelledCount: number = topics.filter((t: SnapshotTopic) => selectTopicView(t, { qKeys, live }).cancelled).length;
-    const idleCount: number = topics.filter((t: SnapshotTopic) => {
-      const sv = selectTopicView(t, { qKeys, live });
-      return !sv.live && !sv.finished && !sv.cancelled && !sv.unreadResult;
-    }).length;
-    return {
-      snap,
-      topics,
-      qKeys,
-      qBy,
-      projectMap,
-      a,
-      running,
-      unread,
-      queuedCount,
-      doneCount,
-      cancelledCount,
-      idleCount,
-      sig: boardLayoutSignature(a, unread, running),
-    };
-  }, [snap, now, live, tidy]);
-  const gated = useBoardSwitchGate(computed, computed?.sig ?? '');
-  if (!gated) return null;
-  const { snap: viewSnap, topics, qKeys, qBy, projectMap, a, running, unread, queuedCount, doneCount, cancelledCount, idleCount } = gated;
+  const projectIntents = useProjectPinIntents();
+  if (!snap) return null;
+  const topics: SnapshotTopic[] = snap.topics.filter((t: SnapshotTopic) => t.kind === 'topic');
+  const qBy = new Map<string, QuestionView>(snap.questions.map((q: QuestionView) => [q.topic_key, q]));
+  // 要你处理：和侧栏角标、手机标签栏同一个算法（projectData.ts asks，口径同 covey board_read）：管家、负责人的题也算，护栏停住的专项算停住了
+  const a: Asks = asks(snap, now);
   const { waiting, stopped, stuck, projects: halted } = a;
-  const c = askCounts(a);
+  // 数以 Covey 算好的为准（v34 snap.asks），没有时自己数；卡片照本地的话题画
+  const c = askNumbers(a, snap.asks);
   const act: number = askSum(c);
-  // 结论带：按 PRESSING 说最急的；等你、停住了时数字旁的点慢慢呼吸
+  const running: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => toneOf(t) === 'running' && !qBy.has(t.key)).sort(byNumberDesc);
+  const unseen: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => toneOf(t) === 'result').sort(byRecent);
+  const projectList: SnapshotProject[] = withProjectPinIntents(snap.projects, projectIntents, Date.now());
+  const views: ProjectView[] = projectList.map((p: SnapshotProject): ProjectView => {
+    const own: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key);
+    return { p, tones: own.map(listTone), last: Math.max(p.updated_at, ...own.map((t: SnapshotTopic) => t.updated_at)) };
+  });
+  // 专项按置顶优先、再按开的时间固定排（同侧栏、专项页，byProjectStart），话题有进展不挪位置；未置顶的做完、收起、取消放到后面
+  const ended = (x: ProjectView): number => (!isPinnedProject(x.p) && ['做完', '收起', '已取消'].includes(x.p.status) ? 1 : 0);
+  views.sort((x: ProjectView, y: ProjectView) => ended(x) - ended(y) || byProjectStart(x.p, y.p));
+  const feed: FeedItem[] = mergedFeed(st);
+  // Covey 停推了（超过 3 分钟没同步）：右上和结论带都照实说，不再写“已同步”“都在掌握中”（T647 P1-C1）
+  const stale: string = staleWords(snap.synced_at, now * 1000);
+  const syncedAt: number | null = snap.synced_at ? Date.parse(snap.synced_at) / 1000 : null;
+  // 结论带：按 look 的 PRESSING 说最急的；等你、停住了时数字旁的点慢慢呼吸
   const breathe: ToneKey | null = c.waiting ? 'waiting' : c.stopped ? 'stopped' : null;
   const sub: string[] = [];
   let n: number | null = null;
-  let words = '暂无待处理';
-  // 其中几件是群里的话题，结论带写“N 件事要你处理（群里 M）”
-  const share: number = groupShare(a);
-  let wordsNode: React.ReactNode = null;
+  let words = '都在掌握中';
   if (act) {
     n = act;
     words = '件事要你处理';
-    if (share) wordsNode = <>件事要你处理<span className="nb-wg">（群里 {share}）</span></>;
-  } else if (unread.length) {
-    n = unread.length;
+  } else if (unseen.length) {
+    n = unseen.length;
     words = '个结果没看';
   } else if (running.length) {
     n = running.length;
     words = '件在做';
   }
   if (running.length && words !== '件在做') sub.push(`${running.length} 件在做`);
-  if (unread.length && words !== '个结果没看') sub.push(`${unread.length} 个结果没看`);
-  if (!act && n) sub.unshift('暂无待处理');
-  const firstLine: string = firstAsk(a, qBy, viewSnap);
-  const runningOnlyCount: number = Math.max(0, running.length - queuedCount);
-  const ledgerView = deriveBoardLedgerView({
-    ledger: ledgerQuery.data,
-    loading: ledgerQuery.isLoading,
-    error: ledgerQuery.isError,
-    snapshotBoardTotal: topics.length,
-  });
-  const toggleLedger = (): void => {
-    holdStill(400);
-    setLedgerOpen((was: boolean) => !was);
-  };
-  const closeLedger = (): void => {
-    holdStill(400);
-    setLedgerOpen(false);
-  };
-  const retryLedger = (): void => {
-    void ledgerQuery.refetch();
-  };
+  if (unseen.length && words !== '个结果没看') sub.push(`${unseen.length} 个结果没看`);
+  if (!n) {
+    if (stale) words = syncedAt ? `${hhmm(syncedAt)} 时没有事要你处理` : '还没同步';
+    else sub.push('现在没有在等你的事');
+  }
+  if (!act && n) sub.unshift(stale ? '没有事等你' : '没有事等你，都在掌握中');
+  // 停推的那句单独一行在最前（灰字），不和件数挤在一句里折行
+  const staleLine: string = stale && syncedAt ? `Covey ${stale}，这里是 ${hhmm(syncedAt)} 的样子` : '';
+  const firstLine: string = firstAsk(a, qBy, snap);
   const band = (
-    <BoardConclusionBand
-      live={live}
-      desktop={desktop}
-      labelRight={(
-        <BoardLedgerTrigger
-          view={ledgerView}
-          open={ledgerOpen}
-          controlsId={ledgerDrawerId}
-          onToggle={toggleLedger}
-        />
-      )}
-      ledgerDrawer={(
-        <BoardLedgerDrawer
-          view={ledgerView}
-          open={ledgerOpen}
-          drawerId={ledgerDrawerId}
-          retrying={ledgerQuery.isFetching}
-          onClose={closeLedger}
-          onRetry={retryLedger}
-        />
-      )}
+    <ConclusionBand
+      label={<span className="nb-l1t">{stale && syncedAt ? `${hhmm(syncedAt)} 时` : '现在'}</span>}
       n={n}
-      baseWords={words}
-      wordsNode={wordsNode}
+      words={words}
       breathe={breathe}
-      baseSub={sub}
-      counts={[
-        ['waiting', c.waiting],
-        ['stopped', c.stopped],
-        ...(c.stuck ? [['stuck', c.stuck] as [ToneKey, number]] : []),
-        ['result', unread.length],
-        ['running', runningOnlyCount],
-        ...(queuedCount ? [['queued', queuedCount] as [ToneKey, number]] : []),
-        ...(doneCount ? [['done', doneCount] as [ToneKey, number]] : []),
-        ...(cancelledCount ? [['cancelled', cancelledCount] as [ToneKey, number]] : []),
-        ...(idleCount ? [['idle', idleCount] as [ToneKey, number]] : []),
-      ]}
-      act={act}
-      firstLine={firstLine}
-      stateParts={[['waiting', c.waiting], ['stopped', c.stopped], ['stuck', c.stuck], ['result', unread.length], ['running', runningOnlyCount], ['queued', queuedCount]]}
-    />
+      sub={staleLine ? <><span className="nb-stale">{staleLine}</span>{sub.length ? <><br />{sub.join('，')}</> : null}</> : sub.join('，')}
+      counts={[['waiting', c.waiting], ['stopped', c.stopped], ...(c.stuck ? [['stuck', c.stuck] as [ToneKey, number]] : []), ['result', unseen.length], ['running', running.length]]}
+    >
+      {/* 只有 1 件时下面的卡就是它，结论带不再重复 */}
+      {act > 1 && firstLine ? <TodoBar>{oneLineText(firstLine, 60)}</TodoBar> : null}
+      <StateBar legend={false} parts={[['waiting', c.waiting], ['stopped', c.stopped], ['stuck', c.stuck], ['result', unseen.length], ['running', running.length]]} />
+    </ConclusionBand>
   );
-  // 右栏顺序：最近交付 → 本机长命令 → 定时回看 → 机器 → 用量一行 → 额度；块的内容和样式在 BoardRail.tsx
-  const rail = <BoardRail st={st} topics={topics} />;
+  const projects = views.length ? (
+    <section className="nb-panel">
+      <h3 className="nb-ph">专项<em>{views.length}</em>{tidyOn ? <TidyButton /> : null}</h3>
+      <div className="nb-plist">{views.slice(0, 8).map((x: ProjectView) => <ProjectCard key={x.p.key} x={x} all={snap.projects} />)}</div>
+    </section>
+  ) : (
+    <section className="nb-panel">
+      <h3 className="nb-ph">专项{tidyOn ? <TidyButton /> : null}</h3>
+      {/* 空状态照 docs/ui.md 第 7 节：说的是真的、下一步做什么；没开整理专项时不让你去点「整理」 */}
+      <p className="nb-note">{tidyOn ? '还没有专项。点「整理」让 Covey 看看哪些话题该归成专项。' : '还没有专项。对管家说一件要做很久的事，它会开成专项。'}</p>
+    </section>
+  );
+  const rail = (
+    <>
+      {projects}
+      <WeekUsage st={st} />
+      {feed.length ? (
+        <section className="nb-panel">
+          <h3 className="nb-ph">最近动态<em>同一话题合并</em></h3>
+          <ul className="a-feed">
+            {feed.slice(0, 8).map((f: FeedItem) => (
+              <li key={f.topic_key}>
+                <span className="a-tmc">{hhmm(f.at)}</span>
+                <Link to={`/topics/${encodeURIComponent(f.topic_key)}`} title={f.title}>
+                  <span className="a-fl1">{f.number ? <TopicBadge number={f.number} /> : <b>话题</b>} {feedText(f)}</span>
+                  <span className="a-ft2">{f.title}</span>
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+    </>
+  );
   // 卡和行里的 T 号头像一样宽（按最长的号码，至少 T 加三位），标题对成一条线（同侧栏 --tw）
   const logoChars: number = topics.reduce((most: number, t: SnapshotTopic) => Math.max(most, t.number ? String(t.number).length + 1 : 0), 4);
-  const stoppedAndStuckCount: number = c.stopped + c.stuck;
-  const proposalCount: number = a.proposals.length;
-  const decideHint: string = proposalCount > 0
-    ? `等你确认或回答（含整理建议 ${proposalCount}）`
-    : '等你确认或回答';
-  const resultEntries = unread.map((t: SnapshotTopic) => {
-    const project: SnapshotProject | undefined = isLeadTopic(t) && t.project_key
-      ? projectMap.get(t.project_key)
-      : undefined;
-    const done: SnapshotTopic | undefined = project ? projectResultTopic(viewSnap, project) : undefined;
-    return { topic: t, delivery: selectTopicDelivery(t, { fallbackTopic: done, tone: 'result' }) };
-  });
-  const resultBuckets = partitionResultTopics(resultEntries, (entry) => entry.delivery);
-  const shownResults = sliceBoardResults(resultBuckets.live, resultBuckets.shipping, UNREAD_SHOWN, resultBuckets.other);
-  const renderResultGroups = (): React.ReactNode => (
-    <>
-      {!resultBuckets.hasAnyDeliveryState ? (
-        <div className="nb-rows">
-          {shownResults.other.map(({ topic, delivery }) => (
-            <ResultRow key={topic.key} t={topic} snap={viewSnap} delivery={delivery} />
-          ))}
-        </div>
-      ) : (
-        <>
-          {shownResults.live.length > 0 ? (
-            <div className="nb-res-group" data-testid="board-result-live">
-              <h3 className="nb-subh tone-live">
-                <span className="nb-subh-dot" aria-hidden="true" />
-                <span>已生效可用</span>
-                <em>{resultBuckets.live.length}</em>
-                <span className="nb-subh-hint">可直接查看或验收</span>
-              </h3>
-              <div className="nb-rows">
-                {shownResults.live.map(({ topic, delivery }) => (
-                  <ResultRow key={`${topic.key}:${topic.updated_at}`} t={topic} snap={viewSnap} delivery={delivery} />
-                ))}
-              </div>
-            </div>
-          ) : null}
-          {shownResults.shipping.length > 0 ? (
-            <div className={`nb-res-group${resultBuckets.heldCount > 0 ? ' has-held' : ''}`} data-testid="board-result-shipping">
-              <h3 className="nb-subh tone-shipping">
-                <span className="nb-subh-dot" aria-hidden="true" />
-                <span>排队上线中</span>
-                <em>{resultBuckets.shipping.length}</em>
-                {resultBuckets.heldCount > 0 ? (
-                  <span className="nb-subh-alert short" data-testid="board-result-held-cnt">
-                    {resultBuckets.heldCount} 项停住
-                  </span>
-                ) : (
-                  <span className="nb-subh-hint">在合入、测试或发布路上</span>
-                )}
-              </h3>
-              <div className="nb-rows">
-                {shownResults.shipping.map(({ topic, delivery }) => (
-                  <ResultRow key={`${topic.key}:${topic.updated_at}`} t={topic} snap={viewSnap} delivery={delivery} />
-                ))}
-              </div>
-            </div>
-          ) : null}
-          {shownResults.other.length > 0 ? (
-            <div className="nb-res-group" data-testid="board-result-other">
-              <h3 className="nb-subh tone-other">
-                <span className="nb-subh-dot" aria-hidden="true" />
-                <span>其余结果</span>
-                <em>{resultBuckets.other.length}</em>
-                <span className="nb-subh-hint">未附交付阶段</span>
-              </h3>
-              <div className="nb-rows">
-                {shownResults.other.map(({ topic, delivery }) => (
-                  <ResultRow key={`${topic.key}:${topic.updated_at}`} t={topic} snap={viewSnap} delivery={delivery} />
-                ))}
-              </div>
-            </div>
-          ) : null}
-        </>
-      )}
-      {shownResults.hidden > 0 ? <Link className="nb-more" to="/topics?f=result">还有 {shownResults.hidden} 条，去话题页看全部 ›</Link> : null}
-    </>
-  );
-  const hasSettingsDot: boolean = pend.total > 0 || Boolean(upMark);
-  const settingsAria: string = hasSettingsDot
-    ? `设置（${[pendingWords(pend), upMark].filter(Boolean).join('，')}）`
-    : '设置';
-  const mobileBody = (
-    <div className="m-board-body" data-testid="mobile-board-body">
-      <div className="m-kpi-strip" aria-label="状态总览" data-testid="mobile-board-kpi">
-        <div className={`m-kpi${c.waiting === 0 ? ' is-zero' : ''}`}>
-          <span className={`m-kpi-num tone-waiting${c.waiting === 0 ? ' is-zero' : ''}`} data-testid="kpi-wait">{c.waiting}</span>
-          <span className="m-kpi-lbl">等你</span>
-        </div>
-        <div className={`m-kpi${stoppedAndStuckCount === 0 ? ' is-zero' : ''}`}>
-          <span className={`m-kpi-num tone-stopped${stoppedAndStuckCount === 0 ? ' is-zero' : ''}`} data-testid="kpi-stop">{stoppedAndStuckCount}</span>
-          <span className="m-kpi-lbl">停住了</span>
-        </div>
-        <div className={`m-kpi${unread.length === 0 ? ' is-zero' : ''}`}>
-          <span className={`m-kpi-num tone-result${unread.length === 0 ? ' is-zero' : ''}`} data-testid="kpi-res">{unread.length}</span>
-          <span className="m-kpi-lbl">有结果</span>
-        </div>
-        <div className={`m-kpi${running.length === 0 ? ' is-zero' : ''}`}>
-          <span className={`m-kpi-num tone-running${running.length === 0 ? ' is-zero' : ''}`} data-testid="kpi-run">{running.length}</span>
-          <span className="m-kpi-lbl">在做</span>
-        </div>
-      </div>
-      <BoardLedgerMobileBlock
-        view={ledgerView}
-        open={ledgerOpen}
-        retrying={ledgerQuery.isFetching}
-        onToggle={toggleLedger}
-        onClose={closeLedger}
-        onRetry={retryLedger}
-      />
-      {waiting.length > 0 ? (
-        <section className="m-bsec nb-sec nb-sec-decide" aria-label="待拍板" data-testid="board-decide-section">
-          <h2 className="nb-sh nb-sh-layer tone-decide">
-            <span className="nb-sh-dot" aria-hidden="true" />
-            <span>待拍板</span>
-            <em data-testid="board-decide-cnt">{c.waiting}</em>
-            <span className="nb-sh-hint">{decideHint}</span>
-          </h2>
-          <div className="nb-actgrid">
-            {waiting.map((t: SnapshotTopic) => <ActCard key={t.key} t={t} tone="waiting" q={qBy.get(t.key)} snap={viewSnap} />)}
-          </div>
-        </section>
-      ) : null}
-      <TidyPanel />
-      <OwnerSendBoardPanel topics={topics} />
-      {stoppedAndStuckCount > 0 ? (
-        <section className="m-bsec nb-sec nb-sec-error" aria-label="报错停住" data-testid="board-stopped-section">
-          <h2 className="nb-sh nb-sh-layer tone-error">
-            <span className="nb-sh-dot" aria-hidden="true" />
-            <span>报错停住</span>
-            <em data-testid="board-error-cnt">{stoppedAndStuckCount}</em>
-            <span className="nb-sh-hint">停住了或可能卡住</span>
-          </h2>
-          <div className="nb-actgrid">
-            {stopped.map((t: SnapshotTopic) => <ActCard key={t.key} t={t} tone="stopped" snap={viewSnap} />)}
-            {halted.map((p: SnapshotProject) => <HaltCard key={p.key} p={p} />)}
-            {stuck.map((t: SnapshotTopic) => <ActCard key={t.key} t={t} tone="stuck" snap={viewSnap} />)}
-          </div>
-        </section>
-      ) : null}
-      {unread.length > 0 ? (
-        <section className="m-bsec nb-sec nb-sec-result" aria-label="有结果没看" data-testid="board-result-section">
-          <h2 className="nb-sh">{STATES.result.heading}<em data-testid="board-res-cnt">{unread.length}</em></h2>
-          {renderResultGroups()}
-        </section>
-      ) : null}
-      {running.length > 0 ? (
-        <section className="m-bsec" aria-label="在做" data-testid="board-running-section">
-          <h2 className="nb-sh">{STATES.running.heading}<em><RollNum value={running.length} /></em></h2>
-          <div className="nb-rows">{running.map((t: SnapshotTopic) => <RunRow key={t.key} t={t} p={t.project_key ? projectMap.get(t.project_key) : undefined} qKeys={qKeys} />)}</div>
-        </section>
-      ) : null}
-      <div className="nb-mrail">{rail}</div>
-      {!topics.length ? (
-        <div className="nb-empty">
-          <b>还没有话题</b>
-          <span>在飞书发一条任务，或点消息大厅右上角「+」新建话题。</span>
-        </div>
-      ) : null}
-      <BoardUpdated live={live} quiet />
-    </div>
-  );
-  const mainBody = (
-    <>
-      {band}
-      {waiting.length > 0 ? (
-        <section className="nb-sec nb-sec-decide" aria-label="待拍板" data-testid="board-decide-section">
-          <h2 className="nb-sh nb-sh-layer tone-decide">
-            <span className="nb-sh-dot" aria-hidden="true" />
-            <span>待拍板</span>
-            <em data-testid="board-decide-cnt">{c.waiting}</em>
-            <span className="nb-sh-hint">{decideHint}</span>
-          </h2>
-          <div className="nb-actgrid">
-            {waiting.map((t: SnapshotTopic) => <ActCard key={t.key} t={t} tone="waiting" q={qBy.get(t.key)} snap={viewSnap} />)}
-          </div>
-        </section>
-      ) : null}
-      <TidyPanel />
-      <OwnerSendBoardPanel topics={topics} />
-      {stoppedAndStuckCount > 0 ? (
-        <section className="nb-sec nb-sec-error" aria-label="报错停住" data-testid="board-stopped-section">
-          <h2 className="nb-sh nb-sh-layer tone-error">
-            <span className="nb-sh-dot" aria-hidden="true" />
-            <span>报错停住</span>
-            <em data-testid="board-error-cnt">{stoppedAndStuckCount}</em>
-            <span className="nb-sh-hint">停住了或可能卡住</span>
-          </h2>
-          <div className="nb-actgrid">
-            {stopped.map((t: SnapshotTopic) => <ActCard key={t.key} t={t} tone="stopped" snap={viewSnap} />)}
-            {halted.map((p: SnapshotProject) => <HaltCard key={p.key} p={p} />)}
-            {stuck.map((t: SnapshotTopic) => <ActCard key={t.key} t={t} tone="stuck" snap={viewSnap} />)}
-          </div>
-        </section>
-      ) : null}
-      {unread.length ? (
-        <section className="nb-sec nb-sec-result" aria-label="有结果没看" data-testid="board-result-section">
-          <h2 className="nb-sh">{STATES.result.heading}<em data-testid="board-res-cnt">{unread.length}</em></h2>
-          {renderResultGroups()}
-        </section>
-      ) : null}
-      {running.length ? (
-        <>
-          <h2 className="nb-sh">{STATES.running.heading}<em><RollNum value={running.length} /></em></h2>
-          <div className="nb-rows">{running.map((t: SnapshotTopic) => <RunRow key={t.key} t={t} p={t.project_key ? projectMap.get(t.project_key) : undefined} qKeys={qKeys} />)}</div>
-        </>
-      ) : null}
-      {!topics.length ? (
-        <div className="nb-empty">
-          <b>还没有话题</b>
-          <span>在飞书发一条任务，或点左侧新建话题。</span>
-        </div>
-      ) : null}
-      <BoardUpdated live={live} quiet={false} />
-    </>
-  );
   return (
     <div className="a-board nb-board" style={{ '--tw': logoChars } as React.CSSProperties}>
       <div className="a-center">
-        {desktop ? (
-          <Head
-            title="看板"
-            right={(
-              <>
-                <BoardDesktopSync live={live} desktop={desktop} />
-                <AutonomyCapsule />
-                <Link to="/new" className="btn sm pri nb-new-btn" data-testid="board-new-topic-btn">
-                  <Plus aria-hidden="true" />
-                  <span>新话题</span>
-                </Link>
-              </>
-            )}
-          />
-        ) : (
-          <header className="m-hdr" data-testid="mobile-board-header">
-            <div className="m-hdr-left">
-              <h1 className="m-hdr-title">看板</h1>
-              <BoardMobileSync live={live} />
+        <Head title="看板" right={<span className={`nb-synced${stale ? ' stale' : ''}`}><SyncDot at={snap.synced_at} />{stale || (desktop ? '已同步' : '')}</span>} />
+        <div className="a-scroll nb-scroll">
+          {band}
+          {act ? (
+            <div className="nb-actgrid">
+              {waiting.map((t: SnapshotTopic) => <ActCard key={t.key} t={t} tone="waiting" q={qBy.get(t.key)} snap={snap} />)}
+              {stopped.map((t: SnapshotTopic) => <ActCard key={t.key} t={t} tone="stopped" snap={snap} />)}
+              {halted.map((p: SnapshotProject) => <HaltCard key={p.key} p={p} />)}
+              {stuck.map((t: SnapshotTopic) => <ActCard key={t.key} t={t} tone="stuck" snap={snap} />)}
             </div>
-            <div className="m-hdr-right">
-              <AutonomyCapsule compact />
-              <Link to="/search" className="m-ico-btn" aria-label="搜索" data-testid="mobile-board-search">
-                <Search aria-hidden="true" />
-              </Link>
-              <Link to="/settings" className="m-ico-btn m-settings-btn" aria-label={settingsAria} data-testid="mobile-settings-btn">
-                <Settings aria-hidden="true" />
-                {hasSettingsDot ? (
-                  <span className="m-settings-dot" data-testid="mobile-settings-dot" aria-hidden="true">
-                    {pend.total > 0 ? (pend.total > 99 ? '99+' : pend.total) : ''}
-                  </span>
-                ) : null}
-              </Link>
+          ) : null}
+          <TidyPanel />
+          {running.length ? (
+            <>
+              <h2 className="nb-sh">{STATES.running.heading}<em><RollNum value={running.length} /></em></h2>
+              <div className="nb-rows">{running.map((t: SnapshotTopic) => <RunRow key={t.key} t={t} />)}</div>
+            </>
+          ) : null}
+          {unseen.length ? (
+            <>
+              <h2 className="nb-sh">{STATES.result.heading}<em>{unseen.length}</em></h2>
+              <div className="nb-rows">{unseen.slice(0, 12).map((t: SnapshotTopic) => <ResultRow key={`${t.key}:${t.updated_at}`} t={t} />)}</div>
+            </>
+          ) : null}
+          {/* v34：Covey 定时回看的话题、等你在飞书确认的代发草稿 */}
+          <LaterPanel topics={topics} />
+          {!desktop ? <div className="nb-mrail">{rail}</div> : null}
+          {!topics.length ? (
+            <div className="nb-empty">
+              <b>还没有话题</b>
+              <span>在飞书里给 Covey 发一句要做的事，开出话题后这里就会列出来。</span>
             </div>
-          </header>
-        )}
-        <div className={`a-scroll nb-scroll${desktop ? '' : ' m-scroll-with-tabs'}`} ref={flipMain}>
-          {desktop ? (
-            <div className="nb-grid" data-testid="board-grid">
-              <div className="nb-col-main">{mainBody}</div>
-              <aside className="nb-col-side" ref={flipRail}>{rail}</aside>
-            </div>
-          ) : mobileBody}
+          ) : null}
+          <Updated at={snap.synced_at} />
         </div>
       </div>
+      {desktop ? <aside className="nb-rail">{rail}</aside> : null}
     </div>
   );
 };

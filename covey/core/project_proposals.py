@@ -1,8 +1,8 @@
 """整理专项's records and switches (docs/projects.md 整理专项, COVEY_PROJECT_TIDY): what was proposed, what the owner decided and what
-整理专项 must not do again. app/project/project_tidy.py writes them, app/project/project_sorter.py reads them; no model, no Feishu call.
+整理专项 must not do again. app/project_tidy.py writes them, app/project_sorter.py reads them; no model, no Feishu call.
 
-- ``COVEY_PROJECT_TIDY``: ``suggest`` (unset or empty too: 整理 runs, joins into an existing project are done, a new project is
-  only proposed) or ``auto`` (a new project is made too, with 撤回 left); anything else is off, and so is every value without
+- ``COVEY_PROJECT_TIDY``: ``suggest`` (整理 runs, joins into an existing project are done, a new project is only proposed) or
+  ``auto`` (a new project is made too, with 撤回 left); anything else, unset too, is off, and so is every value without
   COVEY_PROJECTS=1. ./install writes ``suggest`` (and COVEY_PROJECTS=1) into a new service's manifest.
 - <state>/projects/tidy/state.json (``load``/``change``): the cursor of ended turns looked at (``cursor``, ``seen``), the last
   scheduled time done (``last_slot``), the owner's preferences (``prefs``: ``no_proposals`` 以后别提议, ``auto_create`` 以后直接建,
@@ -11,7 +11,7 @@
 - <state>/projects/tidy/proposals/<id>.json: one proposal (``new_proposal``): its ``kind`` (KINDS), the topics and project it is
   about, the name and goal, the judge's one line, its ``state`` (PROPOSAL_TRANSITIONS) and the card it went out on.
 - <state>/projects/tidy/topics/<topic_id>.json (``topic_flags``): ``never_auto`` (移出: never joined by itself again), what it
-  joined (records from before T898 also carry the moments of the real-time 整理, ``fired`` and ``judged_*``: unread).
+  joined, the moments that already started a real-time 整理 (``fired``) and when it was last judged.
 
 A proposal the owner turned down (``declined``) is not made again until there is new evidence (``declined_like``: EVIDENCE more
 topics than the declined one had). A name the owner chose or changed (``name_by`` "owner" in the project's record) is never
@@ -36,44 +36,55 @@ SCHEMA = 1
 
 CREATE, JOIN, LEAVE, MERGE, SPLIT, RENAME, FOLD = "create", "join", "leave", "merge", "split", "rename", "fold"
 KINDS = (CREATE, JOIN, LEAVE, MERGE, SPLIT, RENAME, FOLD)
+DIRECT = (JOIN, FOLD)  # Done at once by a tidy, the owner only told (a join only when the judge is sure: JOIN_SURE).
+ASKED = (CREATE, MERGE, SPLIT, RENAME, LEAVE)  # Done only once the owner says 好.
 OPEN, ACCEPTED, DECLINED, NEVER, DONE, FAILED, EXPIRED = "open", "accepted", "declined", "never", "done", "failed", "expired"
 PROPOSAL_TRANSITIONS = {OPEN: {ACCEPTED, DECLINED, NEVER, EXPIRED, DONE, FAILED}, ACCEPTED: {DONE, FAILED},
                         DECLINED: set(), NEVER: set(), DONE: set(), FAILED: {ACCEPTED}, EXPIRED: set()}
 
 EVIDENCE = 2  # A declined proposal is made again once it would take in this many more topics.
-MIN_CREATE = 2  # Topics a new project is made of at least (app/project/project_sorter.py, the 看板 and the proposal cards).
+MIN_CREATE = 2  # Topics a new project is made of at least (app/project_sorter.py, the 看板 and the proposal cards).
 ACCEPTS_TO_ASK = 5  # 建专项 clicked as proposed this many times in a row: the card asks 以后直接建？
 LESSONS_KEPT = 30
 SEEN_KEPT = 400
 NAME_CHARS = 12  # 对象 + 要达成的事, at most this many characters (a CJK one or an ASCII word's letter alike).
 JOIN_SURE = 0.85
-STARTED_WORDS = "已开始整理，结果发到私聊"  # What whoever asked for a 整理 hears (app/project/project_tidy.py start).
-WEB_STARTED_WORDS = "已开始整理，进度和结果显示在整理面板上"  # ... from the web page, whose 整理专项 panel follows it (app/project/tidy_web.py).
+STARTED_WORDS = "已开始整理，结果发到私聊"  # What whoever asked for a 整理 hears (app/project_tidy.py start).
 BUSY_PREFIX = "正在整理"  # ... and while one runs: 正在整理（12/40）.
 DATED = re.compile(r"(?:T\d{2,}|\d{4}[-/年.]\d{1,2}(?:[-/月.]\d{1,2}[日号]?)?|\d{1,2}[-/月.]\d{1,2}[日号]?|#\d+|第\s*\d+\s*[期轮次])")
 
-# The limits are a guard against a call that hangs, not a deadline for a slow model: a heavy question runs on the budget
-# of the setting the 辅助模型 follows (app/assist.py), and Antigravity's gemini-4-neon judged 40 topics in 3 minutes at its
-# default budget and in 12 at xhigh, and read one topic's gist in up to 2 minutes at xhigh (T924, 2026-11-28).
-DEFAULTS = {"days": 7, "min_topics": 5, "judge_seconds": 1200, "read_seconds": 300}
+DEFAULTS = {"days": 7, "age_days": 3, "words": 15, "min_topics": 5, "judge_seconds": 90, "read_seconds": 60}
 
 
 def raw(name, environ=None) -> str:
-    """Empty text kept for callers; tuning constants live in DEFAULTS."""
-    _ = DEFAULTS[name]
-    return ""
+    """The text of the variable behind ``name`` (DEFAULTS)."""
+    return {
+        "days": cenv.get("COVEY_PROJECT_TIDY_DAYS", "", environ),
+        "age_days": cenv.get("COVEY_PROJECT_TIDY_AGE_DAYS", "", environ),
+        "words": cenv.get("COVEY_PROJECT_TIDY_WORDS", "", environ),
+        "min_topics": cenv.get("COVEY_PROJECT_TIDY_MIN_TOPICS", "", environ),
+        "judge_seconds": cenv.get("COVEY_PROJECT_TIDY_JUDGE_SECONDS", "", environ),
+        "read_seconds": cenv.get("COVEY_PROJECT_TIDY_READ_SECONDS", "", environ),
+    }[name]
+
+
+MODEL_ENV = "COVEY_PROJECT_TIDY_MODEL"
+DEFAULT_MODEL = "sonnet"
+MODEL_RE = re.compile(r"[A-Za-z0-9._:\[\]-]{1,80}")
 
 
 def model(environ=None) -> str:
-    """No environment model override; the assist model setting picks the model (app/assist.py claude_model)."""
-    return ""
+    """The Claude Code model that writes a 话题要点 from a whole topic and judges a 整理: COVEY_PROJECT_TIDY_MODEL, else
+    DEFAULT_MODEL (more than the small one: both read whole conversations and name what a matter really is)."""
+    value = str(cenv.get(MODEL_ENV, "", environ) or "").strip()
+    return value if MODEL_RE.fullmatch(value) else DEFAULT_MODEL
 
 
 def mode(environ=None) -> str:
-    """``suggest`` (unset or empty), ``auto``, or ``off`` for anything else (read on every call; off with 专项 off)."""
-    if not projects.enabled(environ):
+    """``suggest``, ``auto`` or ``off`` (read on every call; off without COVEY_PROJECTS=1)."""
+    if str(cenv.get(projects.ENV, "", environ)).strip() != "1":
         return OFF
-    value = str(cenv.get(ENV, "", environ) or "").strip().lower() or SUGGEST
+    value = str(cenv.get(ENV, "", environ)).strip().lower()
     return value if value in (SUGGEST, AUTO) else OFF
 
 
@@ -82,8 +93,14 @@ def enabled(environ=None) -> bool:
 
 
 def number(name, environ=None):
-    """One of DEFAULTS."""
-    return DEFAULTS[name]
+    """One of DEFAULTS from its variable (``raw``), the default when unset or not a positive number."""
+    try:
+        value = float(str(raw(name, environ) or "").strip())
+    except ValueError:
+        return DEFAULTS[name]
+    if not 0 < value < 1e7:
+        return DEFAULTS[name]
+    return int(value) if value == int(value) else value
 
 
 def folder(state_dir) -> Path:
@@ -243,6 +260,20 @@ def declined_like(state_dir, kind, topics, project="", projects_=()) -> bool:
     return False
 
 
+QUEUE_MAX = 20  # The real-time 整理 waiting in state.json's ``queue`` (app/project_tidy.py drain).
+
+
+def queue_sweep(state_dir, project, now=None) -> None:
+    """A look over the recent topics for ones that belong in ``project`` (just made), for app/project_tidy.py to take next."""
+    item = {"project": project, "reason": "project", "at": time.time() if now is None else now}
+    change(state_dir, lambda data: data.update(queue=[*(data.get("queue") or []), item][-QUEUE_MAX:]))
+
+
+def open_with(state_dir, topic) -> list:
+    """The open proposals that are about ``topic``."""
+    return [record for record in proposals(state_dir, (OPEN,)) if topic in (record.get("topics") or ())]
+
+
 def free(state_dir, topics) -> list:
     """``topics`` without the ones already in a project (core/projects.py topic_project), each once, in order."""
     return [topic for topic in dict.fromkeys(topics or ()) if projects.topic_project(state_dir, topic) is None]
@@ -250,8 +281,8 @@ def free(state_dir, topics) -> list:
 
 def waiting(state_dir) -> list:
     """The proposals waiting for the owner, the newest first: the open 新建 ones on a proposal card of their own (or whose
-    card waits for the morning, ``held``: app/project/tidy_proposals.py) with at least MIN_CREATE topics, the same topics (or some
-    of them) once. The 看板 (app/panels/digest.py), the butler's projects_list (app/project/projects.py) and 整理专项's 还在等你定 say
+    card waits for the morning, ``held``: app/tidy_proposals.py) with at least MIN_CREATE topics, the same topics (or some
+    of them) once. The 看板 (app/digest.py), the butler's projects_list (app/projects.py) and 整理专项's 还在等你定 say
     these, so all three say the same."""
     found, seen = [], []
     for record in sorted(proposals(state_dir, (OPEN,)), key=lambda record: record.get("created_at") or 0, reverse=True):

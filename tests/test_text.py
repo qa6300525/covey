@@ -4,9 +4,8 @@ import sys
 import unittest
 from pathlib import Path
 
-from covey.core.text import (command_core, command_purpose, error_reason, kept_lines, redact, safe_text, short_count,
-                             shown_command, step_label, tool_detail)
-from covey.core.text import cut as one_line
+from covey.core.text import (command_core, command_purpose, only_names, redact, safe_text, short_count, shown_command,
+                             step_label, tool_detail, zi_count)
 
 
 class RedactTests(unittest.TestCase):
@@ -69,37 +68,6 @@ class RedactTests(unittest.TestCase):
         value = "开始 token=" + "中A🙂" * 10000 + "; 完成"
         self.assertEqual(redact(value), "开始 token=[已隐藏]; 完成")
         self.assertEqual(redact(redact(value)), redact(value))
-
-
-class KeptLinesTests(unittest.TestCase):
-    """T1101 (2026-12-01): a lead's report note pressed on one line read as one lump in the owner's chat."""
-
-    def test_lines_and_a_nested_list_stay_and_the_blanks_around_them_go(self):
-        written = "  第一批迁完，对账一致。  \r\n\r\n\r\n1. 导入\t去掉旧字段\n   - 空值  224→135\n2. 已派 T153 做第二批   \n\n"
-        self.assertEqual(kept_lines(written), "第一批迁完，对账一致。\n\n1. 导入 去掉旧字段\n   - 空值 224→135\n2. 已派 T153 做第二批")
-        self.assertEqual(one_line(kept_lines(written), 200), "第一批迁完，对账一致。 1. 导入 去掉旧字段 - 空值 224→135 2. 已派 T153 做第二批")
-
-    def test_the_indent_every_line_shares_goes(self):
-        self.assertEqual(kept_lines("    结论\n    - 一\n      - 一点一\n\n\n    - 二"), "结论\n- 一\n  - 一点一\n\n- 二")
-
-    def test_one_line_and_nothing(self):
-        for written, kept in (("单行  两个 空格", "单行 两个 空格"), ("\u3000\u3000段首", "段首"), ("  \n\t\n", ""), (None, "")):
-            with self.subTest(written=written):
-                self.assertEqual(kept_lines(written), kept)
-
-
-class ErrorReasonTests(unittest.TestCase):
-    """What an exception said, for the log and the card (T784: 40 failures read only "ValueError")."""
-
-    def test_its_kind_and_its_words_with_secrets_hidden_and_cut(self):
-        self.assertEqual(error_reason(ValueError("模型后端尚未登录")), "ValueError: 模型后端尚未登录")
-        self.assertEqual(error_reason(RuntimeError("bad\n  token=synthetic-x  end")), "RuntimeError: bad token=[已隐藏] end")
-        long = error_reason(OSError("x" * 500), limit=20)
-        self.assertEqual(long, "OSError: " + "x" * 19 + "…")
-
-    def test_its_kind_alone_when_it_said_nothing(self):
-        self.assertEqual(error_reason(ValueError()), "ValueError")
-        self.assertEqual(error_reason(RuntimeError("  ")), "RuntimeError")
 
 
 class SafeTextTests(unittest.TestCase):
@@ -227,71 +195,6 @@ assert shown_command(command + ' | tail -1') == command
                 self.assertEqual(shown_command(safe_text(command, None)), safe_text(expected, None))
 
 
-# The shapes of the commands Antigravity and Codex ran on 2026-11-24 (T738), their names and paths made up: 执行过程 read
-# "set -euo pipefail for v in http_proxy https_proxy…" under one another.
-PROXIES = "for v in http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY; do unset \"$v\"; done"
-SAMPLES = (
-    # (command, what it runs)
-    ("set -euo pipefail\n" + PROXIES + "\nS=state/serving/pool-a\n.venv/bin/python tools/check.py --pool a --watch 10m",
-     ".venv/bin/python tools/check.py --pool a --watch 10m"),
-    ("set -e\nfor v in http_proxy https_proxy all_proxy; do\n  unset \"$v\"\ndone\nsvc-cli log search --since 10m | tail -n 20",
-     "svc-cli log search --since 10m | tail -n 20"),
-    ("/bin/bash -lc \"timeout --kill-after=2s 10s rg -n -i 'alpha|beta' /absolute/ws-root/notes.md\"",
-     "rg -n -i 'alpha|beta' /absolute/ws-root/notes.md"),
-    ("timeout --kill-after=2s 15s bash -c '\nset -euo pipefail\nBASE=/absolute/ws-root\ngit -C \"$BASE\" status --short\n'",
-     'git -C "$BASE" status --short'),
-    ("set -euo pipefail\nROOT=/absolute/ws-root\nPY=\"$ROOT/.venv/bin/python\"\n\necho \"=== NOW ===\"\ndate -u\n\"$PY\" scripts/status.py",
-     'date -u\n"$PY" scripts/status.py'),
-    ("cd /absolute/ws-root && timeout 60s python3 -m pytest -q tests/test_a.py", "python3 -m pytest -q tests/test_a.py"),
-    ("timeout --kill-after=2s 30s python3 - <<'PY'\nimport json\n# 这不是说明\nprint(1)\nPY",
-     "python3 - <<'PY'\nimport json\n# 这不是说明\nprint(1)\nPY"),
-    ("bash -euo pipefail -c 'git fetch origin && git log -1'", "git fetch origin && git log -1"),
-    ("pwd && sleep 10", "pwd && sleep 10"),  # Every command that does something stays.
-    ("env -u HTTPS_PROXY LANG=C nice -n 10 make -j8 all", "make -j8 all"),
-    ("for f in a.md b.md; do cat \"$f\"; done", 'for f in a.md b.md; do cat "$f"; done'),
-    ("(cd sub && make test)", "(cd sub && make test)"),
-    ("echo hello", "echo hello"),  # Nothing but setup: as it is.
-    ("R=/a/b/c/d/报告.txt", "R=/a/b/c/d/报告.txt"),
-)
-
-
-class CommandWordsTests(unittest.TestCase):
-    """T738 (2026-11-24): a command its model said nothing of in a field reads as what it runs, or as the comment it began with."""
-
-    def test_what_a_command_runs_is_past_its_wrappers_and_setup_lines(self):
-        for command, core in SAMPLES:
-            with self.subTest(command=command[:40]):
-                self.assertEqual(command_core(command), core)
-                self.assertEqual(command_purpose(command), "")
-
-    def test_a_comment_it_begins_with_is_what_it_is_for(self):
-        cases = (("# 看 7 台机器的在线状态\nset -euo pipefail\n" + PROXIES + "\npython3 tools/x.py", "看 7 台机器的在线状态"),
-                 ("set -euo pipefail\n# 搜 foo 的调用\nrg -n foo src", "搜 foo 的调用"),
-                 ("set -euo pipefail  # 严格模式\nrg -n foo src  # 搜 foo 的调用", "搜 foo 的调用"),
-                 ("/bin/bash -lc '# 跑单测\ntimeout 60s python3 -m pytest -q'", "跑单测"),
-                 ("#!/bin/bash\n# 重启服务\nsystemctl --user restart x", "重启服务"),
-                 ("rg -n '#notacomment' src", ""),
-                 ("echo a # not a purpose of anything that runs", ""))  # Nothing runs: the comment is the echo's.
-        for command, said in cases:
-            with self.subTest(command=command[:40]):
-                self.assertEqual(command_purpose(command), said)
-
-    def test_a_card_shows_the_purpose_else_what_runs(self):
-        boiler = SAMPLES[0][0]
-        self.assertEqual(shown_command(safe_text(boiler, None)), safe_text(".venv/bin/python tools/check.py --pool a --watch 10m", None))
-        self.assertEqual(shown_command(safe_text(SAMPLES[1][0], None)), "svc-cli log search --since 10m")  # Its tail trimmed.
-        self.assertEqual(shown_command(safe_text("# 看状态 [a] & b\n" + boiler, None)), safe_text("看状态 [a] & b", None))
-        self.assertNotIn("pipefail", shown_command(safe_text(boiler, None)))
-        step = {"title": "执行命令", "detail": safe_text(boiler, None)}
-        self.assertEqual(step_label(step), "执行命令 · " + safe_text(".venv/bin/python tools/check.py --pool a --watch 10m", None))
-
-    def test_a_long_or_cut_command_still_reads(self):
-        cut = "timeout 15s bash -c 'set -e\n" + PROXIES + "\npython3 run.py --step " + "x" * 600  # Cut before its quote ends.
-        self.assertEqual(command_core(cut), "python3 run.py --step " + "x" * 600)
-        self.assertEqual(command_core(""), "")
-        self.assertEqual(command_purpose(None), "")
-
-
 class ToolDetailTests(unittest.TestCase):
     CLAUDE = ("command", "file_path", "pattern", "url", "query")
     DSH = ("command", "path", "file_path", "pattern", "query", "url")
@@ -311,16 +214,6 @@ class ToolDetailTests(unittest.TestCase):
                 self.assertEqual(tool_detail(inputs, keys), "List files · ls -la")
                 self.assertEqual(tool_detail({"command": "ls"}, keys), "ls")
         self.assertEqual(tool_detail({"path": "a.py", "description": "Read it"}, self.DSH), "a.py")
-
-    def test_a_command_or_a_call_leads_with_what_the_model_said(self):
-        """T738: Antigravity's toolSummary (``said``) and a comment a command began with lead its detail as Claude's description does."""
-        self.assertEqual(tool_detail({"command": "# 看状态\nls"}, self.DSH), "看状态 · # 看状态\nls")
-        self.assertEqual(tool_detail({"command": "ls"}, self.DSH, said="列目录"), "列目录 · ls")
-        self.assertEqual(tool_detail({"command": "ls", "description": "List"}, self.CLAUDE, said="列目录"), "列目录 · ls")
-        self.assertEqual(tool_detail({"path": "a.py"}, self.DSH, said="读配置"), "读配置 · a.py")
-        self.assertEqual(tool_detail({"url": "https://example.invalid/a?token=x"}, self.DSH, said="看文档"),
-                         "看文档 · https://example.invalid/a")
-        self.assertEqual(tool_detail({}, self.DSH, "转给 T12", said="转给 T12"), "转给 T12")
 
     def test_a_url_loses_its_query_and_fragment(self):
         for keys in (self.CLAUDE, self.DSH):
@@ -356,103 +249,26 @@ class ShortCountTests(unittest.TestCase):
                 self.assertEqual(short_count(value), expected)
 
 
-class LocalLinksTests(unittest.TestCase):
-    """A link to a file of the machine the task ran on, as its words (T1046): a card and the page drew it blue and
-    neither opened it."""
+class CommandAndCheckpointWordsTests(unittest.TestCase):
+    PROXIES = "for v in http_proxy https_proxy all_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY; do unset \"$v\"; done"
+    CP = "/state/checkpoints/om_1.json"
 
-    def test_a_link_to_a_local_file_is_its_words_with_the_file_named(self):
-        from covey.core.text import local_links
+    def test_command_core_and_purpose(self):
+        boiler = "set -euo pipefail\n" + self.PROXIES + "\nS=state/serving/pool-a\n.venv/bin/python tools/check.py --pool a"
+        self.assertEqual(command_core(boiler), ".venv/bin/python tools/check.py --pool a")
+        self.assertEqual(command_purpose("# 看 7 台机器的在线状态\n" + boiler), "看 7 台机器的在线状态")
+        self.assertEqual(step_label({"title": "执行命令", "detail": safe_text(boiler, None)}),
+                         "执行命令 · " + safe_text(".venv/bin/python tools/check.py --pool a", None))
 
-        self.assertEqual(local_links("见 [报告](file:///absolute/out/report.md) 和 [x.py](/absolute/x.py:12)"),
-                         "见 报告（`report.md`） 和 `x.py`")
-        self.assertEqual(local_links("[`a.md`](/absolute/a.md) [](file:///absolute/b.md) [out/c.md](out/c.md)"),
-                         "`a.md` `b.md` `out/c.md`")
-        self.assertEqual(local_links("[完整报告](./out/full.md) [看 full.md](~/out/full.md)"),
-                         "完整报告（`full.md`） 看 full.md")
-        self.assertEqual(local_links('[t](/absolute/t.md "说明")'), "t（`t.md`）")
-
-    def test_pages_anchors_images_and_code_stay(self):
-        from covey.core.text import local_links
-
-        kept = ("[飞书](https://example.invalid/x) [电话](tel:10000) [锚](#a) [主机](//example.invalid/x)"
-                " ![图](/absolute/i.png) `[a](/absolute/b)`\n```\n[c](/absolute/d)\n```\n~~~\n[e](/absolute/f)\n~~~\n不是 ](链接")
-        self.assertEqual(local_links(kept), kept)
-        self.assertEqual(local_links("```\n[c](/absolute/d)\n```\n后面 [e](/absolute/f.md)"),
-                         "```\n[c](/absolute/d)\n```\n后面 e（`f.md`）")
-        self.assertEqual(local_links("```\n没有收尾的代码块 [c](/absolute/d)"), "```\n没有收尾的代码块 [c](/absolute/d)")
-        self.assertEqual(local_links(None), "")
-
-
-class CompactCardTokensTests(unittest.TestCase):
-    """Display-only shortening of overlong local paths and 40-char commit hashes on cards."""
-
-    def test_shortens_overlong_paths_and_standalone_git_hashes(self):
-        from covey.core.text import compact_card_tokens
-
-        sha = "d7b8355352062ae8df3b66f042a5facd7d97d325"
-        path = "/data/workspace/project/runs/20261204-demo-9532bac7/r1-ff-precheck/"
-        file_line = "/data/workspace/project/covey/covey/cards/review.py:42"
-        self.assertEqual(compact_card_tokens(f"快进到 {sha}，见 `{path}` 和 `{file_line}`"),
-                         "快进到 d7b83553，见 `…/20261204-demo-9532bac7/r1-ff-precheck/` 和 `…/cards/review.py:42`")
-        self.assertEqual(compact_card_tokens(f"提交 `{sha}`，裸路径 {path} 完毕"),
-                         "提交 `d7b83553`，裸路径 …/20261204-demo-9532bac7/r1-ff-precheck/ 完毕")
-
-    def test_keeps_code_fences_urls_links_commands_and_non_git_tokens(self):
-        from covey.core.text import compact_card_tokens
-
-        sha = "d7b8355352062ae8df3b66f042a5facd7d97d325"
-        kept = (
-            f"https://example.invalid/repo/commit/{sha}\n"
-            f"[提交](https://example.invalid/a/b/c/d/e/{sha})\n"
-            f"`git revert -m 1 {sha}`\n"
-            "/var/log/a.log\n"
-            "0000000000000000000000000000000000000000\n"
-            f"```\n{sha}\n/data/workspace/project/runs/20261204-demo-9532bac7/r1-ff-precheck/\n```"
-        )
-        self.assertEqual(compact_card_tokens(kept), kept)
-
-
-class UnlinkedFileNamesTests(unittest.TestCase):
-    """Feishu's client took `raw-reply.md` for an address and linked it to http://raw-reply.md, and reply_polish.py inside a
-    path in code to http://polish.py (.md and .py are top-level domains): such a name keeps a word joiner before its dot."""
-
-    def test_a_name_whose_extension_is_a_domain_is_kept_from_linking_in_code_and_words(self):
-        from covey.core.text import WORD_JOINER as J, unlinked_file_names
-
-        self.assertEqual(unlinked_file_names("完整原稿在产物 `raw-reply.md` 里"), f"完整原稿在产物 `raw-reply{J}.md` 里")
-        self.assertEqual(unlinked_file_names("改了 `covey/app/turns/reply_polish.py` 和 deploy.sh。"),
-                         f"改了 `covey/app/turns/reply_polish{J}.py` 和 deploy{J}.sh。")
-        self.assertEqual(unlinked_file_names("**README.MD**、libcuda.so、model.pt"),
-                         f"**README{J}.MD**、libcuda{J}.so、model{J}.pt")
-        once = unlinked_file_names("见 `raw-reply.md`")
-        self.assertEqual(unlinked_file_names(once), once)  # Twice is once: a card's text passes more than one of its callers.
-
-    def test_addresses_links_fenced_code_and_other_extensions_stay_as_written(self):
-        from covey.core.text import unlinked_file_names
-
-        kept = ("看 https://example.invalid/covey/blob/main/README.md 和 [说明](https://example.invalid/a.py)、"
-                "![图](img_v3_x.png)、<https://example.invalid/b.md>、<font color='grey'>灰字</font>\n"
-                "a.json b.ts c.txt d.mdx e.pyc，单写 .md 后缀不算名字\n"
-                "```bash\npython3 -B scripts/land.py submit --why x\ncat raw-reply.md\n```")
-        self.assertEqual(unlinked_file_names(kept), kept)
-        self.assertEqual(unlinked_file_names(None), "")
-
-    def test_a_reply_on_a_card_in_a_markdown_message_and_on_the_task_card_takes_it(self):
-        from covey.cards.review import render_stream_final, reply_body
-        from covey.core.text import WORD_JOINER as J
-        from covey.feishu.message_request import optimize_markdown
-
-        self.assertEqual(reply_body("见 `raw-reply.md`"), f"见 `raw-reply{J}.md`")
-        self.assertEqual(optimize_markdown("见 [报告](file:///absolute/out/report.md)", step_headings=False),
-                         f"见 报告（`report{J}.md`）")  # A local link becomes the name in code (local_links), then kept a name.
-        self.assertIn(f"reply_polish{J}.py", render_stream_final(None, "改了 `reply_polish.py`", bare=True))
+    def test_only_names_and_zi_count(self):
+        cp = self.CP
+        self.assertTrue(only_names(f"# 写检查点\ncat > {cp}.tmp <<'EOF'\n{{}}\nEOF\nmv {cp}.tmp {cp}", cp))
+        self.assertFalse(only_names(f"cat > {cp} <<'EOF'\n{{}}\nEOF\npytest -q tests", cp))
+        for text, size in (("测" * 600, 600), ("abcd", 2), ("a", 1), ("第一批 迁完\n- T153 (1a2b3c4d)", 14), ("⚠️", 1)):
+            self.assertEqual(zi_count(text), size, repr(text))
 
 
 class OnlyNamesTests(unittest.TestCase):
-    """T1129: a checkpoint write rides along with the next command. A step is 更新检查点 only when the command does nothing
-    else (core/text.py only_names); what it cannot read counts as doing more, since a long command read as 更新检查点 would
-    hide what runs and read as stuck."""
-
     CP = "/state/checkpoints/om_1.json"
 
     @staticmethod
@@ -461,7 +277,6 @@ class OnlyNamesTests(unittest.TestCase):
         return "/bin/bash -lc " + shlex.quote(script)
 
     def test_a_command_that_only_writes_it(self):
-        from covey.core.text import only_names
         cp = self.CP
         for case in (f"# 写检查点\nmkdir -p /r\ncat > {cp}.tmp <<'EOF'\n{{\"phase\":\"x\"}}\nEOF\nmv {cp}.tmp {cp}",
                      f"CP={cp}\ncat > \"$CP\" <<'EOF'\n{{}}\nEOF\necho ok",
@@ -480,7 +295,6 @@ class OnlyNamesTests(unittest.TestCase):
             self.assertTrue(only_names(case, cp), case)
 
     def test_a_command_that_does_more_or_cannot_be_read(self):
-        from covey.core.text import only_names
         cp = self.CP
         for case in (f"cat > {cp} <<'EOF'\n{{}}\nEOF\npytest -q tests",
                      self.wrapped(f"cat > {cp} <<'EOF'\n{{}}\nEOF\nrg foo src"),
@@ -503,14 +317,3 @@ class OnlyNamesTests(unittest.TestCase):
                      f"printf '{{\n\"phase\": 1 > {cp}",  # A quote never closed.
                      "echo ok"):  # It never names the checkpoint.
             self.assertFalse(only_names(case, cp), case)
-
-
-class ZiCountTests(unittest.TestCase):
-    def test_zi_as_a_reader_counts_them(self):
-        """T1129: a lead counted its note in 汉字 while the limit counted every character; two half-width characters are
-        one 字, a line break, a combining mark, a variation selector or a zero-width joiner none."""
-        from covey.core.text import zi_count
-        for text, size in (("测" * 600, 600), ("abcd", 2), ("a", 1), ("第一批 迁完\n- T153 (1a2b3c4d)", 14), ("“→…”", 4),
-                           ("⚠️", 1), ("e\u0301", 1), ("测\r\n测", 2), ("", 0)):
-            self.assertEqual(zi_count(text), size, repr(text))
-

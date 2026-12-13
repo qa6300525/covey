@@ -3,15 +3,12 @@
  * 只用 node 内置模块、不用装饰器和枚举，scripts/selfhost-*.test.mjs 直接导入它做单测。
  */
 import { createHash, randomBytes, randomInt, timingSafeEqual } from 'node:crypto';
-import { chmodSync, existsSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
-import { basename, dirname, join, resolve } from 'node:path';
 
 /** 对照码：4 位，去掉容易看混的 0/O、1/I/L、2/Z、5/S、8/B */
 export const CODE_ALPHABET = 'ACDEFGHJKMNPQRTUVWXY3467';
 export const CODE_LENGTH = 4;
 export const LOGIN_TTL_MS = 5 * 60 * 1000;
 export const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-export const SESSION_CACHE_TTL_MS = 30 * 1000;
 export const IP_WINDOW_MS = 30 * 1000;
 export const MAX_PENDING = 5;
 export const LOGIN_COOKIE = 'covey_login';
@@ -108,69 +105,6 @@ export class LoginLimiter {
   }
 }
 
-export interface CachedSession {
-  id: string;
-  expiresAt: number;
-  lastUsedAt: number;
-}
-
-interface SessionCacheEntry extends CachedSession {
-  cachedUntil: number;
-}
-
-/** 自托管会话令牌 30 秒进程内缓存：避免每个 API 请求反复查 web_sessions，登出时按 id 立即失效 */
-export class SessionCache {
-  private readonly entries = new Map<string, SessionCacheEntry>();
-  private readonly ttlMs: number;
-  private readonly maxEntries: number;
-
-  constructor(ttlMs: number = SESSION_CACHE_TTL_MS, maxEntries = 256) {
-    this.ttlMs = ttlMs;
-    this.maxEntries = maxEntries;
-  }
-
-  get(tokenHash: string, now: number = Date.now()): CachedSession | null {
-    const e: SessionCacheEntry | undefined = this.entries.get(tokenHash);
-    if (!e) return null;
-    if (now >= e.cachedUntil || now >= e.expiresAt) {
-      this.entries.delete(tokenHash);
-      return null;
-    }
-    return { id: e.id, expiresAt: e.expiresAt, lastUsedAt: e.lastUsedAt };
-  }
-
-  set(tokenHash: string, session: CachedSession, now: number = Date.now()): void {
-    const cachedUntil: number = Math.min(now + this.ttlMs, session.expiresAt);
-    if (cachedUntil <= now) return;
-    this.entries.set(tokenHash, { ...session, cachedUntil });
-    if (this.entries.size > this.maxEntries) {
-      for (const [k, v] of this.entries) {
-        if (now >= v.cachedUntil || now >= v.expiresAt) this.entries.delete(k);
-      }
-      while (this.entries.size > this.maxEntries) {
-        const oldest: string | undefined = this.entries.keys().next().value;
-        if (oldest === undefined) break;
-        this.entries.delete(oldest);
-      }
-    }
-  }
-
-  touchLastUsed(tokenHash: string, at: number): void {
-    const e: SessionCacheEntry | undefined = this.entries.get(tokenHash);
-    if (e && at > e.lastUsedAt) e.lastUsedAt = at;
-  }
-
-  deleteById(id: string): void {
-    for (const [k, v] of this.entries) {
-      if (v.id === id) this.entries.delete(k);
-    }
-  }
-
-  clear(): void {
-    this.entries.clear();
-  }
-}
-
 export interface CookieOptions {
   maxAgeSec?: number;
   secure?: boolean;
@@ -224,7 +158,7 @@ export function isSecureRequest(req: { secure?: boolean; coveyPublic?: boolean }
   return Boolean(req.secure || req.coveyPublic);
 }
 
-/** 存库和给用户看的来源 IP：去掉 IPv4 映射前缀（::ffff:127.0.0.1 → 127.0.0.1），最长 64 字 */
+/** 存库和给主人看的来源 IP：去掉 IPv4 映射前缀（::ffff:127.0.0.1 → 127.0.0.1），最长 64 字 */
 export function plainIp(addr: string | undefined): string {
   return String(addr ?? '').replace(/^::ffff:(?=\d+\.\d+\.\d+\.\d+$)/iu, '').slice(0, 64);
 }
@@ -234,151 +168,4 @@ export function bearerOk(header: string | undefined, key: string): boolean {
   if (!key) return false;
   const m: RegExpExecArray | null = /^Bearer[ \t]+(\S+)[ \t]*$/iu.exec(String(header ?? ''));
   return m ? safeEqual(m[1], key) : false;
-}
-
-export type PairErrorReason = 'missing' | 'invalid' | 'expired' | 'used';
-export type PairConsumeResult = { ok: true; path: string } | { ok: false; reason: PairErrorReason };
-
-const WEB_PAIR_FILE = 'pair-login.json';
-
-interface ServiceManifestLite {
-  desired_state?: unknown;
-  state_dir?: unknown;
-  profile?: unknown;
-  command?: unknown;
-}
-
-/** 按自托管数据目录推算 Covey 数据根（`<data_home>/web/db` → `<data_home>`；独立测试目录退回父目录） */
-export function discoverDataHome(dbDir: string, keyFile = ''): string {
-  const resolvedDb: string = resolve(dbDir || './data/db');
-  const dbParent: string = dirname(resolvedDb);
-  if (basename(resolvedDb) === 'db' && basename(dbParent) === 'web') return dirname(dbParent);
-  if (keyFile) {
-    const keyDir: string = dirname(resolve(keyFile));
-    if (basename(keyDir) === 'web') return dirname(keyDir);
-  }
-  return dbParent;
-}
-
-function readServiceManifests(dataHome: string): ServiceManifestLite[] {
-  const dir: string = join(dataHome, 'bridge-services', 'services');
-  if (!existsSync(dir)) return [];
-  let names: string[];
-  try {
-    names = readdirSync(dir).filter((name: string) => name.endsWith('.json')).sort();
-  } catch {
-    return [];
-  }
-  const running: ServiceManifestLite[] = [];
-  const other: ServiceManifestLite[] = [];
-  for (const name of names) {
-    try {
-      const parsed: unknown = JSON.parse(readFileSync(join(dir, name), 'utf8'));
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
-      const row = parsed as ServiceManifestLite;
-      if (row.desired_state === 'running') running.push(row);
-      else other.push(row);
-    } catch {
-      /* 忽略损坏或写入中的单个清单 */
-    }
-  }
-  return [...running, ...other];
-}
-
-function manifestUsesFeishu(manifest: ServiceManifestLite): boolean {
-  if (typeof manifest.profile === 'string' && manifest.profile.trim().length > 0) return true;
-  if (!Array.isArray(manifest.command)) return false;
-  const argv: string[] = manifest.command.map((item: unknown) => String(item ?? ''));
-  for (let i = 0; i < argv.length; i += 1) {
-    const arg: string = argv[i];
-    if (arg === '--profile' || arg === '--app-id' || arg === '--pairing-file') {
-      if ((argv[i + 1] ?? '').trim().length > 0) return true;
-      continue;
-    }
-    const eq: number = arg.indexOf('=');
-    if (eq > 0) {
-      const flag: string = arg.slice(0, eq);
-      const val: string = arg.slice(eq + 1).trim();
-      if ((flag === '--profile' || flag === '--app-id' || flag === '--pairing-file') && val.length > 0) return true;
-    }
-  }
-  return false;
-}
-
-/** 从本机服务清单推断是否启用飞书官方机器人（供 Bridge 首次同步前冷启动兜底）；无清单时返回 null */
-export function inferFeishuEnabledFromManifests(dbDir: string, keyFile = ''): boolean | null {
-  const manifests: ServiceManifestLite[] = readServiceManifests(discoverDataHome(dbDir, keyFile));
-  if (!manifests.length) return null;
-  const running: ServiceManifestLite[] = manifests.filter((m: ServiceManifestLite) => m.desired_state === 'running');
-  const active: ServiceManifestLite[] = running.length ? running : manifests;
-  return active.some(manifestUsesFeishu);
-}
-
-/** 按服务清单 state_dir → 数据根 harness-* → web 根目录顺序收集可能存在的 `pair-login.json` 候选路径 */
-export function pairFileCandidates(dbDir: string, keyFile = ''): string[] {
-  const dataHome: string = discoverDataHome(dbDir, keyFile);
-  const ordered: string[] = [];
-  const seen = new Set<string>();
-  const add = (candidate: string): void => {
-    const full: string = resolve(candidate);
-    if (!seen.has(full)) {
-      seen.add(full);
-      ordered.push(full);
-    }
-  };
-  for (const manifest of readServiceManifests(dataHome)) {
-    if (typeof manifest.state_dir === 'string' && manifest.state_dir.trim()) {
-      add(join(manifest.state_dir.trim(), 'web', WEB_PAIR_FILE));
-    }
-  }
-  add(join(dataHome, 'harness-local', 'web', WEB_PAIR_FILE));
-  try {
-    const entries: string[] = readdirSync(dataHome).filter((name: string) => name.startsWith('harness-')).sort();
-    for (const name of entries) add(join(dataHome, name, 'web', WEB_PAIR_FILE));
-  } catch {
-    /* 数据根不可列举时跳过 */
-  }
-  add(join(dirname(resolve(dbDir || './data/db')), WEB_PAIR_FILE));
-  add(join(dataHome, 'web', WEB_PAIR_FILE));
-  return ordered;
-}
-
-/** 校验并原子消费 pairing.py 写出的 `pair-login.json` 一次性登录令牌（同步执行，避免并发重放） */
-export function consumePairToken(candidates: readonly string[], rawToken: string, nowMs: number = Date.now()): PairConsumeResult {
-  const token: string = String(rawToken ?? '').trim();
-  if (!token) return { ok: false, reason: 'missing' };
-  const digest: string = sha256Hex(token);
-  const nowSec: number = nowMs / 1000;
-  for (const filePath of candidates) {
-    if (!existsSync(filePath)) continue;
-    let parsed: Record<string, unknown>;
-    try {
-      const raw: unknown = JSON.parse(readFileSync(filePath, 'utf8'));
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
-      parsed = raw as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-    if (parsed.kind !== 'web_pair' || typeof parsed.sha256 !== 'string' || !parsed.sha256) continue;
-    if (!safeEqual(parsed.sha256, digest)) continue;
-    if (parsed.used_at !== null && parsed.used_at !== undefined) return { ok: false, reason: 'used' };
-    const expiresAt: number = Number(parsed.expires_at ?? 0);
-    if (!Number.isFinite(expiresAt) || expiresAt <= nowSec) return { ok: false, reason: 'expired' };
-    const updated: Record<string, unknown> = { ...parsed, used_at: nowSec };
-    const tmpPath = `${filePath}.${process.pid}.${randomBytes(6).toString('hex')}.tmp`;
-    try {
-      writeFileSync(tmpPath, `${JSON.stringify(updated, null, 2)}\n`, { mode: 0o600 });
-      chmodSync(tmpPath, 0o600);
-      renameSync(tmpPath, filePath);
-      return { ok: true, path: filePath };
-    } catch {
-      try {
-        unlinkSync(tmpPath);
-      } catch {
-        /* 清理临时文件失败忽略 */
-      }
-      return { ok: false, reason: 'invalid' };
-    }
-  }
-  return { ok: false, reason: 'invalid' };
 }
