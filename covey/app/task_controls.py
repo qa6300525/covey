@@ -685,11 +685,13 @@ class TaskControls(Redelivery):
             self.runtime.jobs.register(job)  # Idle maintenance sees it before its card is sent.
         recorded = False
         try:
+            from covey.core import run_dir
+            if not run_dir.await_restart_gate(ctx.state_dir, shutdown=getattr(self.runtime, "shutdown", None)):
+                raise RuntimeError("服务正在自动重启恢复，请几秒后重试")
             job.progress = None if quiet else self.cards.create_streaming_reply(
                 ctx, job, self.cards.render_stream_status(job, queued))
             # Read now: later calls on this thread replace the failure (app/submission.py says it the same way).
             card_notice = card_failure_notice(job) if not quiet and not job.progress and self.cards.streaming else ""
-            from covey.core import run_dir
             with run_dir.enter_unprotected(ctx.state_dir, shutdown=getattr(self.runtime, "shutdown", None)) as allowed:
                 if not allowed:
                     raise RuntimeError("服务正在自动重启恢复，请几秒后重试")
@@ -700,8 +702,8 @@ class TaskControls(Redelivery):
                 self.runtime.enqueue_reply_job(job, self.harness.name)
         except BaseException as exc:
             self.runtime.unregister_reply_job(job)
-            if recorded and isinstance(exc, Exception):
-                self.not_queued(ctx, job, exc)  # Its record does not stay queued with nothing to run it.
+            if (recorded or job.progress is not None) and isinstance(exc, Exception):
+                self.not_queued(ctx, job, exc)  # Never leave a dangling queued record or "已入队" card.
             raise
         upsert_job_record(ctx.state_dir, record["key"], retried_by=job.message_id)
         if quiet:

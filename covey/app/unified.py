@@ -67,7 +67,11 @@ def run_json(argv: list[str], timeout: int = 30) -> dict[str, Any]:
     try:
         return cli_json(argv, timeout=timeout, runner=subprocess.run)
     except CliFailed as exc:
-        raise RuntimeError(f"{argv[0]} failed: {exc.proc.stderr or exc.proc.stdout}") from None
+        err = RuntimeError(f"{argv[0]} failed: {exc.proc.stderr or exc.proc.stdout}")
+        # Preserve structured returncode, stdout and stderr so startup probes can tell local keychain errors
+        # apart from remote permission/auth failures even when stderr is non-empty.
+        err.cli_proc = exc.proc
+        raise err from None
 
 
 def remove_pid(path):
@@ -532,10 +536,20 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             from covey.core import keychain
             from covey.feishu.transport import last_json
             if sys.platform == 'darwin':
-                raw = str(exc)
-                body = raw.split('failed:', 1)[1].strip() if 'failed:' in raw else raw
-                payload = last_json(body) or None
-                is_kc = keychain.is_local_cli_keychain_error(payload, text=body, local_cli=True)
+                proc = getattr(exc, 'cli_proc', None)
+                if proc is not None:
+                    stdout = proc.stdout or ''
+                    stderr = proc.stderr or ''
+                    combined = f'{stderr}\n{stdout}'
+                    payload = last_json(stdout) or last_json(stderr) or None
+                    is_kc = keychain.is_local_cli_keychain_error(
+                        payload, text=combined, returncode=proc.returncode, local_cli=True,
+                    )
+                else:
+                    raw = str(exc)
+                    body = raw.split('failed:', 1)[1].strip() if 'failed:' in raw else raw
+                    payload = last_json(body) or None
+                    is_kc = keychain.is_local_cli_keychain_error(payload, text=body, local_cli=True)
             else:
                 is_kc = 'keychain get failed: keychain access blocked' in str(exc).lower()
             transient = isinstance(exc, subprocess.TimeoutExpired) or is_kc

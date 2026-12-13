@@ -327,6 +327,63 @@ class TransportAndAgyClassificationTests(unittest.TestCase):
                     with self.assertRaises(RuntimeError):
                         make_app().init_target(ctx)
 
+    def test_init_target_preserves_cli_exit_code_and_stdout_json_on_macos(self):
+        """Regression for Blocker 4: run_json must preserve returncode and both stdout+stderr so macOS
+        init_target rejects remote permission/auth errors even when stderr mentions keychain."""
+        from covey.app import unified
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            (state / "bot-identity.json").write_text(json.dumps({
+                "app_id": "cli_app", "owner": "ou_owner1", "profile": "covey", "bot_open_id": "ou_bot1",
+            }))
+
+            def make_app():
+                app = unified.UnifiedBridgeApp.__new__(unified.UnifiedBridgeApp)
+                app.expected_app_id = "cli_app"
+                app.owner = ""
+                app.pairing_file = None
+                app.runtime = mock.MagicMock()
+                app.runtime.access = mock.MagicMock()
+                app.bot_open_id = mock.MagicMock(return_value="")
+                return app
+
+            ctx = SimpleNamespace(state_dir=state, profile="covey")
+            with mock.patch.object(unified.sys, "platform", "darwin"), \
+                 mock.patch.object(keychain.sys, "platform", "darwin"):
+                # 1. Exit code 3 (remote permission/auth) with keychain text on stderr must NOT use saved binding.
+                rc3 = subprocess.CompletedProcess(
+                    ["lark-cli"], 3, stdout="", stderr="keychain Get failed: keychain not initialized\n",
+                )
+                with mock.patch("covey.app.unified.subprocess.run", return_value=rc3):
+                    with self.assertRaises(RuntimeError):
+                        make_app().init_target(ctx)
+
+                # 2. Structured authorization JSON on stdout + non-empty keychain stderr must NOT use saved binding.
+                both = subprocess.CompletedProcess(
+                    ["lark-cli"], 1,
+                    stdout=json.dumps({"ok": False, "error": {
+                        "type": "authorization", "code": 99991672, "message": "keychain not initialized",
+                    }}),
+                    stderr="keychain Get failed: keychain not initialized\n",
+                )
+                with mock.patch("covey.app.unified.subprocess.run", return_value=both):
+                    with self.assertRaises(RuntimeError):
+                        make_app().init_target(ctx)
+
+                # 3. Real local CLI storage keychain failure (rc=1, no remote code/type) still falls back safely.
+                local = subprocess.CompletedProcess(
+                    ["lark-cli"], 1,
+                    stdout=json.dumps({"ok": False, "error": {
+                        "type": "internal", "subtype": "storage",
+                        "message": "keychain Get failed: keychain not initialized",
+                    }}),
+                    stderr="",
+                )
+                app = make_app()
+                with mock.patch("covey.app.unified.subprocess.run", return_value=local):
+                    app.init_target(ctx)
+                self.assertEqual(app.runtime.owner_open_id, "ou_owner1")
+
 
 class LaunchdAndEnsureManagerTests(unittest.TestCase):
     def setUp(self):
@@ -685,6 +742,203 @@ class ManagerAutoRecoveryTests(unittest.TestCase):
         self.assertFalse(run_dir.restart_gate_active(self.state))
         with run_dir.enter_unprotected(self.state, wait=0.05) as allowed:
             self.assertTrue(allowed)
+
+    def test_restart_gate_stays_sealed_when_owned_state_is_indeterminate_until_exit_or_expiry(self):
+        """Regression for Blocker 1: transient identity-lookup unavailability (owned_state -> None while
+        same-UID PID still exists) must keep the gate sealed until confirmed exit (False) or TTL expiry."""
+        manifest = self.register()
+        self.manager.reconcile(manifest)
+        first = self.status()["process"]
+        mgr_kc = {"ok": True, "has_graphic_access": True, "session_id": 200, "reason": "ok"}
+        stale_health = {"process": first, "status": "ready",
+                        "keychain": {"ok": False, "has_graphic_access": True, "session_id": 100, "reason": "locked"}}
+        real_terminate = manager.terminate_owned
+        probe = {}
+
+        def check_during_stop(ident, *args, **kwargs):
+            # Simulate transient macOS ps timeout (process_identity=None, is_zombie_or_gone=None, PID alive -> owned_state=None).
+            with mock.patch("covey.core.process.process_identity", return_value=None), \
+                 mock.patch("covey.core.process.procfs.is_zombie_or_gone", return_value=None), \
+                 mock.patch("covey.core.process.os.path.isdir", return_value=False):
+                probe["active"] = run_dir.restart_gate_active(self.state)
+                probe["exists_after"] = run_dir.restart_gate_path(self.state).exists()
+                with run_dir.enter_unprotected(self.state, wait=0.05) as allowed:
+                    probe["allowed"] = allowed
+            return real_terminate(ident, *args, **kwargs)
+
+        with mock.patch("covey.service.manager.query", return_value=stale_health), \
+             mock.patch("covey.service.manager.keychain.session_info", return_value=mgr_kc), \
+             mock.patch("covey.service.manager.terminate_owned", side_effect=check_during_stop):
+            self.manager.reconcile(manifest)
+
+        self.assertEqual(probe, {"active": True, "exists_after": True, "allowed": False})
+
+        # Also verify TTL expiry releases an indeterminate gate, and confirmed exit (False) releases it early.
+        with run_dir.restart_gate(self.state, reason="ttl-test", ttl=5.0):
+            expires = read_json(run_dir.restart_gate_path(self.state))["expires_at"]
+            with mock.patch("covey.core.process.process_identity", return_value=None), \
+                 mock.patch("covey.core.process.procfs.is_zombie_or_gone", return_value=None), \
+                 mock.patch("covey.core.process.os.path.isdir", return_value=False):
+                self.assertTrue(run_dir.restart_gate_active(self.state, now=expires - 1.0))
+                self.assertTrue(run_dir.restart_gate_path(self.state).exists())
+                self.assertFalse(run_dir.restart_gate_active(self.state, now=expires + 1.0))
+                self.assertFalse(run_dir.restart_gate_path(self.state).exists())
+
+    def test_restart_gate_lock_coordinates_across_processes_with_different_lock_roots(self):
+        """Regression for Blocker 2: Manager (no COVEY_LOCK_ROOT) and Bridge (with COVEY_LOCK_ROOT)
+        must lock the exact same inode so their restart gate and admission checks serialize properly."""
+        repo = str(Path(__file__).resolve().parents[1])
+        bridge_lock_root = self.root / "bridge-lock-root"
+        bridge_lock_root.mkdir(mode=0o700)
+        held_flag = self.root / "held.txt"
+        release_flag = self.root / "release.txt"
+        acquired_flag = self.root / "acquired.txt"
+        waiter_ready = self.root / "waiter_ready.txt"
+
+        holder_code = (
+            "import sys, time\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {repo!r})\n"
+            "from covey.core import run_dir\n"
+            f"state = Path({str(self.state)!r})\n"
+            f"held = Path({str(held_flag)!r})\n"
+            f"rel = Path({str(release_flag)!r})\n"
+            "with run_dir.restart_gate_lock(state):\n"
+            "    held.write_text('1')\n"
+            "    deadline = time.monotonic() + 10.0\n"
+            "    while not rel.exists() and time.monotonic() < deadline:\n"
+            "        time.sleep(0.02)\n"
+        )
+        waiter_code = (
+            "import sys\n"
+            "from pathlib import Path\n"
+            f"sys.path.insert(0, {repo!r})\n"
+            "from covey.core import run_dir\n"
+            f"state = Path({str(self.state)!r})\n"
+            f"ready = Path({str(waiter_ready)!r})\n"
+            f"acq = Path({str(acquired_flag)!r})\n"
+            "ready.write_text('1')\n"
+            "with run_dir.restart_gate_lock(state):\n"
+            "    acq.write_text('1')\n"
+        )
+        bridge_env = {**os.environ, "COVEY_LOCK_ROOT": str(bridge_lock_root)}
+        manager_env = {k: v for k, v in os.environ.items() if k != "COVEY_LOCK_ROOT"}
+
+        holder = subprocess.Popen([sys.executable, "-B", "-c", holder_code], env=bridge_env)
+        waiter = None
+        try:
+            deadline = time.monotonic() + 5.0
+            while not held_flag.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(held_flag.exists(), "holder failed to acquire restart_gate_lock")
+
+            waiter = subprocess.Popen([sys.executable, "-B", "-c", waiter_code], env=manager_env)
+            deadline = time.monotonic() + 5.0
+            while not waiter_ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertTrue(waiter_ready.exists(), "waiter failed to start")
+            time.sleep(0.4)
+            # Manager MUST still be waiting while Bridge holds the lock (same inode despite different COVEY_LOCK_ROOT).
+            self.assertIsNone(waiter.poll(), "Manager bypassed Bridge's lock across different COVEY_LOCK_ROOT!")
+            self.assertFalse(acquired_flag.exists())
+
+            release_flag.write_text("go")
+            self.assertEqual(holder.wait(timeout=5), 0)
+            self.assertEqual(waiter.wait(timeout=5), 0)
+            self.assertTrue(acquired_flag.exists())
+        finally:
+            release_flag.write_text("go")
+            for proc in (holder, waiter):
+                if proc is not None and proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=3)
+
+    def test_submission_gate_rejection_never_leaves_dangling_queued_card(self):
+        """Regression for Blocker 3: active restart gate must reject submission BEFORE prestart_runner and
+        BEFORE sending an '已入队' streaming card; if the gate opens mid-card-send, not_queued must settle it."""
+        from covey.app.submission import Submission
+
+        def make_submission(create_card_side_effect=None):
+            runtime = SimpleNamespace(
+                shutdown=threading.Event(),
+                log=lambda *_: None,
+                unregister_reply_job=mock.MagicMock(),
+                enqueue_reply_job=mock.MagicMock(),
+            )
+            cards = SimpleNamespace(
+                streaming=True,
+                create_streaming_reply=mock.MagicMock(side_effect=create_card_side_effect),
+                card_facts=mock.MagicMock(),
+            )
+            controls = SimpleNamespace(
+                prepare_waiting_answer=mock.MagicMock(return_value=None),
+                not_queued=mock.MagicMock(),
+            )
+            harness = SimpleNamespace(name="codex", voice=mock.MagicMock())
+            record_job_state = mock.MagicMock()
+            sub = Submission(
+                harness,
+                runtime=runtime,
+                messenger=mock.MagicMock(),
+                cards=cards,
+                models=mock.MagicMock(),
+                controls=controls,
+                record_job_state=record_job_state,
+                topics=mock.MagicMock(),
+            )
+            job = SimpleNamespace(
+                job_id=55, message_id="om_gate_55", chat_id="oc_chat", topic_id="t_55",
+                progress=None, card_deferred=False, card_after=0, top_message="",
+                source=None, start_held_until=0, workspace_name="", workdir="",
+                model="gpt-5.4", effort="high", harness_capabilities=SimpleNamespace(steering=False),
+                user_text="hi", steer_target_job_id=0,
+            )
+            ctx = SimpleNamespace(state_dir=self.state, profile="covey", topic_id="t_55")
+            plan = {"ahead": 0, "jobs_ahead": [], "capacity_full": False, "steer": False, "follow_up": False}
+            return sub, runtime, cards, controls, record_job_state, job, ctx, plan
+
+        # Path A: Gate already active before publish_submission -> NO prestart_runner, NO card sent, NO record written.
+        sub, runtime, cards, controls, record_job_state, job, ctx, plan = make_submission(
+            create_card_side_effect=lambda *a, **k: SimpleNamespace(card_id="c_should_not_exist"),
+        )
+        with mock.patch.object(run_dir, "RESTART_GATE_WAIT", 0.05), \
+             mock.patch("covey.app.submission.prestart_runner") as prestart, \
+             mock.patch("covey.app.submission.placement.quiet", return_value=False), \
+             run_dir.restart_gate(self.state, reason="keychain:session_mismatch"):
+            with self.assertRaises(RuntimeError):
+                sub.publish_submission(ctx, job, plan)
+        prestart.assert_not_called()
+        cards.create_streaming_reply.assert_not_called()
+        record_job_state.assert_not_called()
+        runtime.enqueue_reply_job.assert_not_called()
+        runtime.unregister_reply_job.assert_called_once_with(job)
+
+        # Path B: Gate opens DURING create_streaming_reply -> card was sent, enter_unprotected rejects,
+        # and controls.not_queued MUST be called to transition the card/record to explicit failure.
+        gate_holder = []
+
+        def open_gate_while_sending(*a, **k):
+            cm = run_dir.restart_gate(self.state, reason="keychain:session_mismatch")
+            cm.__enter__()
+            gate_holder.append(cm)
+            return SimpleNamespace(card_id="c_sent_before_gate")
+
+        sub2, runtime2, cards2, controls2, record_job_state2, job2, ctx2, plan2 = make_submission(
+            create_card_side_effect=open_gate_while_sending,
+        )
+        try:
+            with mock.patch.object(run_dir, "RESTART_GATE_WAIT", 0.05), \
+                 mock.patch("covey.app.submission.prestart_runner"), \
+                 mock.patch("covey.app.submission.placement.quiet", return_value=False):
+                with self.assertRaises(RuntimeError):
+                    sub2.publish_submission(ctx2, job2, plan2)
+        finally:
+            for cm in gate_holder:
+                cm.__exit__(None, None, None)
+        cards2.create_streaming_reply.assert_called_once()
+        runtime2.enqueue_reply_job.assert_not_called()
+        runtime2.unregister_reply_job.assert_called_once_with(job2)
+        controls2.not_queued.assert_called_once()
 
     def test_healthy_keychain_never_triggers_restart_even_on_external_auth_or_proxy_errors(self):
         manifest = self.register()

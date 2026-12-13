@@ -334,12 +334,17 @@ class Submission:
                   else HOLD_STATUS if held else "已入队")
         # The status line, the card's first: where the message goes (the butler's slim card takes its own from the body).
         line = (steering_line(job) if steering else queued_line(job)) if ahead and not traits_of(job).slim_card else ""
-        # A held one may wait longer than a prestarted runner waits for its handoff.
-        if not ahead and not capacity_full and not held:
-            # It runs next: its task runner starts while its card and record are written (S35).
-            prestart_runner(self.runtime, job, ctx)
         recorded = False
         try:
+            # Check the restart gate BEFORE prestarting a runner or sending an "已入队" card so a rejected
+            # submission never leaves a dangling queued card without a record.
+            from covey.core import run_dir
+            if not run_dir.await_restart_gate(ctx.state_dir, shutdown=getattr(self.runtime, "shutdown", None)):
+                raise RuntimeError("服务正在自动重启恢复，请几秒后重试")
+            # A held one may wait longer than a prestarted runner waits for its handoff.
+            if not ahead and not capacity_full and not held:
+                # It runs next: its task runner starts while its card and record are written (S35).
+                prestart_runner(self.runtime, job, ctx)
             # A butler turn of the 话题区 layout (core/placement.py Row.quiet): none yet either; its task runner
             # sends it once the turn has run CARD_AFTER seconds (Cards.reveal), the owner's message gets OnIt below.
             # A 协作 ask's (core/turn_source.py own_delivery): never one; its outcome is its collaboration record's.
@@ -371,7 +376,6 @@ class Submission:
             pending_fields = ({"pending_continuation": prepared_answer["record_meta"]}
                               if prepared_answer and prepared_answer.get("record_meta") else {})
             # Not its history_snapshot: a restart rebuilds a queued job from queued/<key>.json (S41).
-            from covey.core import run_dir
             with run_dir.enter_unprotected(ctx.state_dir, shutdown=getattr(self.runtime, "shutdown", None)) as allowed:
                 if not allowed:
                     raise RuntimeError("服务正在自动重启恢复，请几秒后重试")
@@ -385,8 +389,8 @@ class Submission:
             timing.outcome("queued_card" if carded else "queued_text")
         except BaseException as exc:
             self.runtime.unregister_reply_job(job)  # Never queued: it must not keep the topic busy.
-            if recorded and isinstance(exc, Exception):
-                self.controls.not_queued(ctx, job, exc)  # Nor may its record stay queued with nothing to run it.
+            if (recorded or job.progress is not None) and isinstance(exc, Exception):
+                self.controls.not_queued(ctx, job, exc)  # Never leave a dangling queued record or "已入队" card.
             raise
         answered = None
         if custom_ack:

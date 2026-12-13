@@ -38,8 +38,9 @@ class SharedFileLock:
     descriptor, so a second descriptor here would neither wait nor keep it held.
     """
 
-    def __init__(self, path):
+    def __init__(self, path, *, direct=False):
         self.path = path
+        self.direct = bool(direct)
         self.local = threading.RLock()
         self.depth = 0
         self.fd = None
@@ -56,7 +57,7 @@ class SharedFileLock:
         return self
 
     def _open_locked(self):
-        if runtime_locks_enabled():
+        if not self.direct and runtime_locks_enabled():
             fd = open_lock(self.path)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
@@ -66,7 +67,7 @@ class SharedFileLock:
                 raise
         self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         while True:
-            fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+            fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX)
                 # Maintenance may have removed the file while this waited: then lock the current one.
@@ -111,6 +112,21 @@ def shared_file_lock(path):
         lock = _locks.get(identity)
         if lock is None:
             lock = SharedFileLock(lockfile)
+            _locks[identity] = lock
+        return lock
+
+
+def direct_file_lock(path):
+    """Lock a sidecar file directly next to ``path`` (always ``<resolved_dir>/.locks/<name>.lock``),
+    ignoring COVEY_LOCK_ROOT so processes with different environments (e.g. launchd Manager vs Bridge)
+    always coordinate on the exact same lock inode."""
+    resolved = Path(path).resolve()
+    lockfile = resolved.parent / ".locks" / (resolved.name + ".lock")
+    identity = ("direct-file", str(lockfile))
+    with _guard:
+        lock = _locks.get(identity)
+        if lock is None:
+            lock = SharedFileLock(lockfile, direct=True)
             _locks[identity] = lock
         return lock
 

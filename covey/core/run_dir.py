@@ -22,9 +22,9 @@ from pathlib import Path
 
 from covey.core.file_lock import open_lock
 from covey.core.jobs import job_path, running_job_records
-from covey.core.locks import shared_file_lock
+from covey.core.locks import direct_file_lock
 from covey.core.statuses import RUNNING
-from covey.core.process import is_owned, process_identity
+from covey.core.process import owned_state, process_identity
 from covey.core.state import read_json, write_json
 
 RUNS = "runs"
@@ -322,12 +322,21 @@ def restart_gate_path(state_dir: Path) -> Path:
 
 
 def restart_gate_lock(state_dir: Path):
-    """Cross-process lock ordering Manager's restart-gate open/recheck against Bridge's unprotected transitions."""
-    return shared_file_lock(restart_gate_path(state_dir))
+    """Cross-process lock ordering Manager's restart-gate open/recheck against Bridge's unprotected transitions.
+
+    Uses ``direct_file_lock`` directly inside ``state_dir`` (ignoring COVEY_LOCK_ROOT) so Manager and Bridge
+    always lock the exact same inode even when their environments differ (e.g. launchd vs service manifest).
+    """
+    return direct_file_lock(restart_gate_path(state_dir))
 
 
 def restart_gate_active(state_dir: Path, *, now: float | None = None) -> bool:
-    """Whether a live Manager has sealed ``state_dir`` against new unprotected work for an imminent restart."""
+    """Whether a live Manager has sealed ``state_dir`` against new unprotected work for an imminent restart.
+
+    Uses tri-state ``owned_state``: keeps the gate sealed when Manager is confirmed alive (True) OR when
+    process-identity lookup is transiently unavailable while the same-UID PID still exists (None). Only
+    removes the gate early when the Manager is confirmed gone/recycled (False) or after ``expires_at``.
+    """
     path = restart_gate_path(state_dir)
     record = read_json(path, None)
     if not isinstance(record, dict):
@@ -338,9 +347,9 @@ def restart_gate_active(state_dir: Path, *, now: float | None = None) -> bool:
     except (TypeError, ValueError):
         expires_at = 0.0
     proc = record.get("process")
-    if stamp < expires_at and isinstance(proc, dict) and is_owned(proc):
+    if stamp < expires_at and isinstance(proc, dict) and owned_state(proc) is not False:
         return True
-    # Stale or crashed Manager: remove abandoned gate so Bridge never deadlocks.
+    # Confirmed dead/recycled Manager or expired TTL: remove abandoned gate so Bridge never deadlocks.
     try:
         path.unlink(missing_ok=True)
     except OSError:
@@ -372,6 +381,52 @@ def restart_gate(state_dir: Path, *, reason: str = "", ttl: float = RESTART_GATE
                 pass
 
 
+def _acquire_gate_lock(state_dir: Path):
+    """Acquire ``restart_gate_lock(state_dir)``; returns the held lock, or None only when ``state_dir``
+    itself does not exist and cannot be created (e.g. unwritable placeholder paths in isolated unit tests,
+    where no Manager restart gate can exist either)."""
+    base = Path(state_dir)
+    existed = base.exists()
+    lock = restart_gate_lock(base)
+    try:
+        lock.__enter__()
+    except OSError:
+        if not existed and not base.exists():
+            return None
+        raise
+    return lock
+
+
+def await_restart_gate(state_dir: Path, *, shutdown=None, wait: float | None = None) -> bool:
+    """Wait until no restart gate is active before performing user-visible side effects (like sending a task card).
+
+    Returns True once the gate is clear, or False if ``shutdown`` is set or ``wait`` seconds elapse while still
+    sealed. Does not keep the lock held after returning; callers still guard their disk write with ``enter_unprotected``.
+    """
+    timeout = RESTART_GATE_WAIT if wait is None else float(wait)
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        lock = _acquire_gate_lock(state_dir)
+        if lock is None:
+            return True
+        try:
+            if not restart_gate_active(state_dir):
+                return True
+        finally:
+            lock.__exit__(None, None, None)
+        if shutdown is not None and shutdown.is_set():
+            return False
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        pause = min(0.05, remaining)
+        if shutdown is not None:
+            if shutdown.wait(pause):
+                return False
+        else:
+            time.sleep(pause)
+
+
 @contextlib.contextmanager
 def enter_unprotected(state_dir: Path, *, shutdown=None, wait: float | None = None):
     """Serialize an unprotected Bridge state transition against Manager's restart gate.
@@ -383,9 +438,11 @@ def enter_unprotected(state_dir: Path, *, shutdown=None, wait: float | None = No
     """
     timeout = RESTART_GATE_WAIT if wait is None else float(wait)
     deadline = time.monotonic() + max(0.0, timeout)
+    lock = None
     while True:
-        lock = restart_gate_lock(state_dir)
-        lock.__enter__()
+        lock = _acquire_gate_lock(state_dir)
+        if lock is None:
+            break
         try:
             if not restart_gate_active(state_dir):
                 break
@@ -410,7 +467,8 @@ def enter_unprotected(state_dir: Path, *, shutdown=None, wait: float | None = No
     try:
         yield True
     finally:
-        lock.__exit__(None, None, None)
+        if lock is not None:
+            lock.__exit__(None, None, None)
 
 
 def new_op() -> str:
