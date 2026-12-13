@@ -168,10 +168,10 @@ class ViewTest(unittest.TestCase):
 
 class CardTest(unittest.TestCase):
     def test_a_failed_card_has_its_old_words_in_details_and_its_next_steps(self):
-        record = failed(failure_code="root_failed", final_text="本轮任务未全部完成。主任务中途出错了。")
+        record = failed(failure_code="root_failed", final_text="本轮任务未全部完成。主任务后续执行失败。")
         text = json.dumps(auto_retry.failed_controls("topic", 7, record), ensure_ascii=False)
         self.assertIn("技术详情", text)
-        self.assertIn("主任务中途出错了", text)
+        self.assertIn("主任务后续执行失败", text)
         self.assertIn(DIAGNOSE_KIND, text)
         self.assertIn("检查并继续", text)
         limited = json.dumps(auto_retry.failed_controls("topic", 7, failed(failure_code="rate_limited")), ensure_ascii=False)

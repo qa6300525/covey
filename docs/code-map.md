@@ -506,6 +506,7 @@
 | `backends/agy/remote_guard_hook.py` | agy PreToolUse guard hook for remote-execution workspaces (fail-closed, stdlib only) |
 | `backends/agy/remote_mcp_bridge.py` | Compatibility re-export of `covey.core.remote_mcp_bridge` for Antigravity remote execution |
 | `backends/agy/trajectory.py` | What an Antigravity (agy) conversation did, read from its local database for a 协作 ask |
+| `backends/agy/transcript.py` | What the model says while agy holds its stream-json rows back behind a background command, read from the … |
 
 ### backends/claude
 

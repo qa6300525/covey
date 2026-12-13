@@ -991,7 +991,6 @@ class AgyCacheAndSummaryTests(unittest.TestCase):
     def test_authentication_error_recognized_with_or_without_sid_and_gives_relogin_words(self):
         from types import SimpleNamespace
         from covey.backends.agy import bridge as agy_bridge
-        from covey.core.harness import BridgeContext
 
         stderr = "Error: authentication required. Run 'agy' to log in, then retry.\n"
         stopped = threading.Event()

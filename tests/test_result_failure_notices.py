@@ -27,7 +27,7 @@ class FixedFailureNoticeTests(unittest.TestCase):
             "child_aborted": ("子任务", "中止"),
             "child_unknown": ("子任务", "无法确认"),
             "settle_timeout": ("等待时间", "未全部结束"),
-            "root_failed": ("主任务", "出错"),
+            "root_failed": ("主任务", "失败"),
             "root_incomplete": ("主任务", "无法确认"),
             "policy_refusal": ("明确拒绝", "停止自动继续"),
             "policy_fallback": ("明确降级", "停止自动继续"),
