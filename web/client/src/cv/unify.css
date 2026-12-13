@@ -48,10 +48,83 @@
 .cv .cf-armed,.cv .btn.cf-armed{color:var(--fail);border-color:color-mix(in srgb,var(--fail) 55%,transparent)}
 .cv .qt-act.cf-armed,.cv .st-x.cf-armed{width:auto;padding:0 8px;font-size:11.5px;white-space:nowrap}
 /* 同步停了或连不上：每页顶上一条灰字（Shell.tsx StaleBar），不用橙色 */
-.cv .stale-bar{flex:none;display:flex;align-items:center;justify-content:center;gap:10px;padding:5px 12px;font-size:12px;line-height:1.5;color:var(--t3);background:var(--s2);border-bottom:1px solid var(--line);position:relative;z-index:11}
+.cv .stale-bar{flex:none;display:flex;align-items:center;justify-content:center;gap:10px;padding:5px 12px;font-size:12px;line-height:1.5;color:var(--t3);background:var(--s2);border-bottom:1px solid var(--line);position:relative;z-index:calc(var(--z-sticky, 10) + 1)}
 .cv .stale-bar button{background:none;border:0;padding:2px 6px;font-size:12px;color:var(--accent-t);cursor:pointer}
 .cv .first-note{position:absolute;left:0;right:0;bottom:20%;margin:0;text-align:center;font-size:13px;color:var(--t3)}
 /* 系统设了“减少动态效果”：动画和过渡一律关掉，只留状态本身（docs/ui.md 第 9 节）。写在这一处，各样式文件不用各写一遍 */
 @media (prefers-reduced-motion:reduce){
   .cv *,.cv *::before,.cv *::after{animation-duration:.01ms!important;animation-iteration-count:1!important;transition-duration:.01ms!important;scroll-behavior:auto!important}
 }
+
+/* ==========================================================================
+   W50 UI-A2：中文引号字体（Covey Quote）+ 6 套主题 WCAG AA 对比度校准（不修改 themes.css / table.css）
+   ========================================================================== */
+
+/* 中文全角引号优先走中文字体渲染，避免西文字体弯引号与中文粘连 */
+@font-face{
+  font-family:"Covey Quote";
+  src:local("PingFang SC Regular"),local("PingFangSC-Regular"),local("Microsoft YaHei"),local("MicrosoftYaHei"),local("Noto Sans SC"),local("Noto Sans SC Regular"),local("NotoSansSC-Regular"),local("Noto Sans CJK SC Regular"),local("NotoSansCJKsc-Regular"),local("Source Han Sans SC Regular"),local("SourceHanSansSC-Regular");
+  unicode-range:U+2018-2019,U+201C-201D;
+  font-weight:100 900;
+}
+
+/* html .cv 权重 (0,1,1) 压过 craft.css 的 .cv (0,1,0)，确保 Covey Quote 生效且不碰 themes.css */
+html .cv{
+  --font:"Covey Quote",-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI Variable Text","Segoe UI","Inter","PingFang SC","Hiragino Sans GB","Microsoft YaHei UI","Microsoft YaHei","Noto Sans SC","Noto Sans CJK SC","Source Han Sans SC",sans-serif,"Apple Color Emoji","Segoe UI Emoji";
+  --mono:ui-monospace,"SF Mono",SFMono-Regular,"JetBrains Mono","Cascadia Mono",Menlo,Monaco,Consolas,monospace;
+}
+
+/* 正文行内代码去粗边框并允许长路径折行；仅调 border-color/overflow-wrap，不干预 table.css 的 T292 display/line-height/white-space 规则 */
+html .cv .mdans code{border-color:transparent;overflow-wrap:anywhere}
+html .cv .mdans pre code{overflow-wrap:normal}
+@media (max-width:767px){
+  html .cv .mdans .prose{font-size:15px;line-height:25px}
+}
+
+/* 浅色 / 深色状态色 WCAG AA（>= 4.5:1 across bg / s1 / s2 / side） */
+html .cv.light{
+  --wait:#9a4406;
+  --run:#1d4ed8;
+  --done:#146c36;
+  --fail:#c41e22;
+  --stop:#525868;
+  --st-waiting:#9a4406;
+  --st-stuck:#9a4406;
+  --st-running:#1d4ed8;
+  --st-result:#146c36;
+  --st-stopped:#c41e22;
+  --st-queued:#525868;
+  --st-done:#525868;
+  --st-cancelled:#525868;
+  --st-idle:#525868;
+  --hl-com:#59636e;
+}
+
+html .cv:not(.light){
+  --wait:#F5A524;
+  --run:#5CA5FF;
+  --done:#3DD68C;
+  --fail:#FF6B70;
+  --stop:#8B94A7;
+  --st-waiting:#F5A524;
+  --st-stuck:#F5A524;
+  --st-running:#5CA5FF;
+  --st-result:#3DD68C;
+  --st-stopped:#FF6B70;
+  --st-queued:#8B94A7;
+  --st-done:#8B94A7;
+  --st-cancelled:#8B94A7;
+  --st-idle:#8B94A7;
+  --hl-com:#949ea8;
+}
+
+/* 6 套主题按各自色相校准 --t3，保留每套主题色板个性，全部四层表面（bg/s1/s2/side）满足 WCAG AA >= 4.5:1 */
+html .cv.pal-mist{--t3:#5c6577}
+html .cv.pal-paper{--t3:#686055}
+html .cv.pal-sage{--t3:#53675d}
+html .cv.pal-rose{--t3:#6c5964}
+html .cv.pal-obsidian{--t3:#8f98a8}
+html .cv.pal-nord{--t3:#91a4bc}
+
+/* 手机底栏待答角标：深色琥珀底配深墨字（>9:1），浅色深琥珀底配纯白字（>6.5:1） */
+html .cv.light .nb-tabs em{color:#ffffff}

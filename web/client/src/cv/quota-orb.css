@@ -1,7 +1,7 @@
 /* 全局资源额度悬浮球与悬停详情浮窗（QuotaOrb.tsx） */
 .cv .qo-anchor {
   position: fixed;
-  z-index: 65;
+  z-index: var(--z-orb, 65);
   user-select: none;
   touch-action: none;
 }
@@ -121,7 +121,7 @@
   position: absolute;
   top: -6px;
   padding-top: 6px;
-  z-index: 66;
+  z-index: calc(var(--z-orb, 65) + 1);
   user-select: text;
 }
 
@@ -673,7 +673,8 @@
 }
 
 .cv .qo-spin {
-  animation: qoSpin 0.9s linear infinite;
+  animation: spin-l 90s linear infinite;
+  will-change: transform;
 }
 
 @keyframes qoSpin {

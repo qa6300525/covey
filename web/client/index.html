@@ -13,15 +13,45 @@
   <meta name="format-detection" content="telephone=no">
   <link rel="manifest" href="{{publicBase}}/manifest.webmanifest" crossorigin="use-credentials">
   <link rel="apple-touch-icon" sizes="180x180" href="{{publicBase}}/apple-touch-icon.png">
+  <link rel="preload" href="/client/src/cv/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="icon" type="image/svg+xml" href="{{publicBase}}/favicon.svg">
   <link rel="icon" type="image/png" sizes="192x192" href="{{publicBase}}/icon-192.png">
   <title>Covey · 我的 AI 团队</title>
+  <style>
+    html, body { background-color: var(--cv-root-bg, #f6f8fb); }
+  </style>
   <script>
     try {
       window.__platform__ = JSON.parse('{{{__platform__}}}');
     } catch (e) {
       console.error('Failed to parse __platform__', e);
     }
+    try {
+      var bgs = {
+        mist: '#f6f8fb',
+        paper: '#faf8f3',
+        sage: '#f4f8f5',
+        rose: '#faf6f8',
+        obsidian: '#0c0e13',
+        nord: '#101620'
+      };
+      var darks = { obsidian: 1, nord: 1 };
+      var saved = localStorage.getItem('covey.palette') || '';
+      var pal = bgs[saved] ? saved : (localStorage.getItem('covey.theme') === 'dark' ? 'obsidian' : 'mist');
+      var dark = !!darks[pal];
+      var bg = bgs[pal];
+      var root = document.documentElement;
+      root.dataset.palette = pal;
+      root.dataset.theme = dark ? 'dark' : 'light';
+      root.classList.toggle('light', !dark);
+      root.style.colorScheme = dark ? 'dark' : 'light';
+      root.style.setProperty('--cv-root-bg', bg);
+      root.style.backgroundColor = bg;
+      var mc = document.querySelector('meta[name="theme-color"]');
+      if (mc) mc.content = bg;
+      var sb = document.querySelector('meta[name="apple-mobile-web-app-status-bar-style"]');
+      if (sb) sb.content = dark ? 'black' : 'default';
+    } catch (e) {}
   </script>
 </head>
 
