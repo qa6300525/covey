@@ -238,15 +238,16 @@
   z-index: var(--z-modal, 60);
   display: flex;
   flex-direction: column;
+  box-sizing: border-box;
   background: var(--s1);
   color: var(--t1);
   padding-top: env(safe-area-inset-top, 0px);
   padding-bottom: env(safe-area-inset-bottom, 0px);
 }
 
-.cv.kb-open .qt-fs-wrap {
-  top: var(--app-top, 0px);
-  height: var(--app-h, 100dvh);
+html[data-kb="1"] .cv .qt-fs-wrap {
+  top: var(--vvt, 0px);
+  height: var(--vvh, 100dvh);
   bottom: auto;
   padding-bottom: 0;
 }

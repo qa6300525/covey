@@ -500,3 +500,43 @@ export function annotatedFileName(originalName: string, mime: string): string {
   const stem: string = base.endsWith('-标注') ? base : `${base}-标注`;
   return `${stem}.${ext}`;
 }
+
+/* ---------- UI-B2′：带文件归属校验的分片上传执行器（防原图上传与标注 replace 竞态） ---------- */
+
+export interface OwnedUploadOps<TFile> {
+  isCurrent: () => boolean;
+  onStart: () => void;
+  start: () => Promise<{ id: string; parts: number }>;
+  readPart: (n: number) => Promise<string>;
+  sendPart: (id: string, n: number, data: string) => Promise<unknown>;
+  onProgress: (progress: number) => void;
+  finish: (id: string) => Promise<TFile>;
+  onDone: (file: TFile) => void;
+  onFail: (error: unknown) => void;
+}
+
+/** 每次异步边界与 catch 前均确认当前文件仍占着该附件槽位，避免旧上传晚到覆盖标注图或误标失败 */
+export async function runOwnedUpload<TFile>(ops: OwnedUploadOps<TFile>): Promise<boolean> {
+  if (!ops.isCurrent()) return false;
+  ops.onStart();
+  try {
+    const { id, parts } = await ops.start();
+    if (!ops.isCurrent()) return false;
+    for (let n = 0; n < parts; n += 1) {
+      if (!ops.isCurrent()) return false;
+      const data: string = await ops.readPart(n);
+      if (!ops.isCurrent()) return false;
+      await ops.sendPart(id, n, data);
+      if (!ops.isCurrent()) return false;
+      ops.onProgress((n + 1) / parts);
+    }
+    const file: TFile = await ops.finish(id);
+    if (!ops.isCurrent()) return false;
+    ops.onDone(file);
+    return true;
+  } catch (e) {
+    if (!ops.isCurrent()) return false;
+    ops.onFail(e);
+    return false;
+  }
+}

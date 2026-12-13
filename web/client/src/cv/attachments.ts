@@ -3,6 +3,7 @@ import { UPLOAD_MAX_BYTES, UPLOAD_MAX_FILES, UPLOAD_PART_BYTES, type SayFile } f
 import { uploadDone, uploadPart, uploadStart } from '@client/src/api/workbench';
 import { peerUrlForTopic } from '@client/src/api/peer';
 import { errorText } from '@client/src/lib/workbench-format';
+import { runOwnedUpload } from './composerText';
 import { retryable } from './retryable';
 
 /** 输入框的一个附件（v20）：选好就开始传，传完才有 file（say 里带的编号） */
@@ -157,23 +158,23 @@ function thumbOf(f: File): Promise<string | undefined> {
 }
 
 async function upload(conv: string, key: string, f: File, name: string, peer?: string): Promise<void> {
-  patch(conv, key, { phase: 'uploading', progress: 0, error: undefined });
-  try {
-    const mime: string = f.type || 'application/octet-stream';
-    const targetPeer: string | undefined = peer ?? peerUrlForTopic(conv);
-    const { id, parts } = await withRetry(() => uploadStart({ name, mime, size: f.size }, targetPeer ? { peer: targetPeer } : undefined));
-    for (let n = 0; n < parts; n += 1) {
-      if (!blobs.has(key)) return; // 删掉了
-      const data: string = await base64Of(f.slice(n * UPLOAD_PART_BYTES, (n + 1) * UPLOAD_PART_BYTES));
-      await withRetry(() => uploadPart(id, { n, data }));
-      patch(conv, key, { progress: (n + 1) / parts });
-    }
-    const file: SayFile = await withRetry(() => uploadDone(id));
-    if (mime.startsWith('image/')) sentById.set(file.id, f);
-    if (blobs.has(key)) patch(conv, key, { phase: 'done', progress: 1, file });
-  } catch (e) {
-    patch(conv, key, { phase: 'failed', error: errorText(e) });
-  }
+  const isCurrent = (): boolean => blobs.get(key) === f;
+  const mime: string = f.type || 'application/octet-stream';
+  const targetPeer: string | undefined = peer ?? peerUrlForTopic(conv);
+  await runOwnedUpload<SayFile>({
+    isCurrent,
+    onStart: () => patch(conv, key, { phase: 'uploading', progress: 0, error: undefined }),
+    start: () => withRetry(() => uploadStart({ name, mime, size: f.size }, targetPeer ? { peer: targetPeer } : undefined)),
+    readPart: (n: number) => base64Of(f.slice(n * UPLOAD_PART_BYTES, (n + 1) * UPLOAD_PART_BYTES)),
+    sendPart: (id: string, n: number, data: string) => withRetry(() => uploadPart(id, { n, data })),
+    onProgress: (progress: number) => patch(conv, key, { progress }),
+    finish: (id: string) => withRetry(() => uploadDone(id)),
+    onDone: (file: SayFile) => {
+      if (mime.startsWith('image/')) sentById.set(file.id, f);
+      patch(conv, key, { phase: 'done', progress: 1, file });
+    },
+    onFail: (e: unknown) => patch(conv, key, { phase: 'failed', error: errorText(e) }),
+  });
 }
 
 /** 附件的原文件（这次打开页面以来加的才有） */
@@ -223,7 +224,7 @@ export function useAttachments(conv: string, peerUrl?: string): {
     for (const a of next) {
       const f: File | undefined = blobs.get(a.key);
       if (!f) continue;
-      if (a.image) void thumbOf(f).then((thumb?: string) => thumb && blobs.has(a.key) && patch(conv, a.key, { thumb }));
+      if (a.image) void thumbOf(f).then((thumb?: string) => thumb && blobs.get(a.key) === f && patch(conv, a.key, { thumb }));
       void upload(conv, a.key, f, a.name, peerUrl);
     }
     return notes.join('；');
