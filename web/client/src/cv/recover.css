@@ -1,4 +1,4 @@
-/* 没成功的一轮的按钮（RecoverBits.tsx，T647 P0-5）：按钮一行，排着自动重试时前面一句倒计时，点完后面一句回执 */
+/* 没成功的一轮的按钮（RecoverBits.tsx，T647 P0-5）与看板拆栏/手机收折样式（W50 UI-A3） */
 .cv .rc-acts{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;min-width:0}
 .cv .rc-btns{display:flex;flex-wrap:wrap;align-items:center;gap:6px}
 .cv .rc-auto{font-size:12px;color:var(--t2);font-variant-numeric:tabular-nums}
@@ -22,12 +22,46 @@
 .cv .pj-halt .pj-hw{color:var(--fail);font-weight:600;font-size:13px}
 .cv .pj-halt .pj-hn{font-size:12px;color:var(--t2);flex:1;min-width:0}
 .cv.m .pj-halt{margin:6px 12px 0}
-/* 看板卡：按钮行贴卡底（同一排卡片的按钮对齐），按钮不换行时「终结」靠右，弱化成文字按钮，悬停才显红 */
-.cv .nb-act>.nb-btns{margin-top:auto;padding-top:4px}
-.cv .nb-act .rc-btns{flex:1 1 auto;min-width:0;flex-wrap:nowrap}
+
+/* 看板拆栏（W50 UI-A3）：待拍板 vs 报错停住清晰视觉分区，兼容全部 6 套主题，不碰 covey.css */
+.cv .nb-sec{margin-bottom:22px}
+.cv .nb-sec .nb-actgrid{margin-bottom:0}
+.cv .nb-sh-layer{display:flex;align-items:center;gap:7px;margin:0 0 10px;font-size:13.5px;font-weight:600;color:var(--t1);min-width:0}
+.cv .nb-sh-dot{width:8px;height:8px;border-radius:50%;flex:none}
+.cv .nb-sh-layer.tone-decide .nb-sh-dot{background:var(--st-waiting)}
+.cv .nb-sh-layer.tone-error .nb-sh-dot{background:var(--fail)}
+.cv .nb-sh-hint{font-size:12px;font-weight:400;color:var(--t3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+
+/* 待拍板卡片：左侧琥珀色引导线 */
+.cv .nb-sec-decide .nb-act.tone-waiting{border:1px solid var(--line);border-left:3px solid var(--st-waiting)}
+
+/* 报错停住区：柔和红色警示容器 + 报错红边/卡住橙边，桌面与手机一眼区分“拍板”与“救火” */
+.cv .nb-sec-error{padding:12px 14px 14px;border-radius:14px;border:1px solid color-mix(in srgb,var(--fail) 28%,var(--line));background:color-mix(in srgb,var(--fail) 4%,transparent)}
+.cv .nb-sec-error .nb-act.tone-stopped{border:1px solid color-mix(in srgb,var(--fail) 34%,var(--line));border-left:3px solid var(--fail)}
+.cv .nb-sec-error .nb-act.tone-stuck{border:1px solid color-mix(in srgb,var(--st-stuck) 38%,var(--line));border-left:3px solid var(--st-stuck)}
+
+/* 看板卡：按钮行贴卡底，允许安全折行消除桌面右侧按钮裁切；终结按钮弱化悬停显红 */
+.cv .nb-act>.nb-btns{margin-top:auto;padding-top:6px}
+.cv .nb-act .rc-btns{flex:1 1 auto;min-width:0;flex-wrap:wrap}
+.cv .nb-acth-right{display:inline-flex;align-items:center;gap:6px;margin-left:auto;flex:none}
+.cv .nb-end-slot{display:inline-flex;align-items:center;gap:4px}
 .cv .rc-end{display:inline-flex;align-items:center;gap:6px;margin-left:auto;flex:none}
 .cv .btn.txt.rc-endbtn{padding:0 6px;color:var(--t3)}
 @media (hover:hover){.cv .btn.txt.rc-endbtn:hover{color:var(--fail)}}
+
+/* 手机端按钮收折（W50 UI-A3）：一行仅留主按钮 + 「更多 ▾」，其余动作进底部 Sheet */
+.cv .rc-fold .rc-btns{flex-wrap:nowrap;width:100%}
+.cv .rc-fold .rc-main{flex:1 1 auto;min-width:0;justify-content:center;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.cv .rc-fold .rc-more{flex:none;gap:3px;white-space:nowrap}
+.cv .rc-fold .rc-more svg{width:14px;height:14px}
+.cv .rc-sheet{display:flex;flex-direction:column;gap:8px;padding:4px 0 10px}
+.cv .rc-sheet .btn,.cv .rc-sheet .rc-srow{width:100%;min-height:44px;height:auto;padding:10px 14px;justify-content:center;font-size:14px;border-radius:10px}
+
 @media (max-width:767px){
+  .cv .nb-sec-error{padding:10px 10px 12px;border-radius:12px}
+  .cv .nb-sh-layer{font-size:13px}
+  .cv .nb-actgrid{grid-template-columns:minmax(0,1fr)}
   .cv .nb-act .rc-btns{flex-wrap:wrap}
+  .cv .nb-act .rc-fold .rc-btns{flex-wrap:nowrap}
+  .cv .nb-act .nb-opts .btn{max-width:100%;white-space:normal;height:auto;min-height:40px;padding:6px 12px;text-align:left}
 }

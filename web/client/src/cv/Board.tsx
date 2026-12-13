@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Link, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Play, Sparkles } from 'lucide-react';
+import { ChevronDown, Play, Sparkles } from 'lucide-react';
 import type {
   ActivityItem, FeedItem, OutboxStatus, QuestionView, SnapshotProject, SnapshotResponse, SnapshotTopic, StatsResponse, UsageDay,
 } from '@shared/api.interface';
@@ -24,6 +25,8 @@ import { cachePct, costText, shownDays, spanOf, weekWord } from './usageData';
 import { askNumbers, asks, askSum, byProjectStart, haltWords, isHalted, isPinnedProject, withProjectPinIntents, type Asks } from './projectData';
 import { useProjectPinIntents } from './PinBits';
 import { DismissButton, EndButton, RecoverActions, useBoardOn } from './RecoverBits';
+import { partitionBoardAsks } from './statusGroups';
+import { Sheet } from './Sheet';
 import { canDo } from './v34';
 import { RoleAvatar, TopicBadge } from './RoleAvatar';
 import { LONG_WAIT_MS, useOutboxOp } from './sendOp';
@@ -32,6 +35,7 @@ import { BoardStuckLook } from './StuckBanner';
 import { OP_WAIT_MS, opWords } from './opWords';
 import { liveSubagents, liveSubagentsText, onlySubagents } from './subagentWords';
 import { useJoinDrop } from './ProjectJoin';
+import './recover.css';
 
 const topicPath = (t: SnapshotTopic): string => `/topics/${encodeURIComponent(t.key)}`;
 const tno = (t: SnapshotTopic): string => (t.number ? `T${t.number}` : '');
@@ -46,12 +50,13 @@ const Who: React.FC<{ t: SnapshotTopic; p: SnapshotProject | undefined }> = ({ t
 );
 
 /** 话题、管家、负责人的“要你处理”卡：等你、停住了、可能卡住。一张卡最多一个主按钮。
- * 等你：话题、管家、负责人都支持在卡片上点快捷选项或点「不处理」直接收掉；停住了：按钮照 v33 的 failure 画，点了发 recover */
-const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotResponse; q?: QuestionView }> = ({ t, tone, snap, q }) => {
+ * 等你：话题、管家、负责人都支持在卡片上点快捷选项或点「不处理」直接收掉；停住了：按钮照 v33 的 failure 画，点了发 recover；
+ * 手机端停住卡自动折叠次要按钮到「更多」底弹窗，防单行挤爆。 */
+const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotResponse; q?: QuestionView; desktop: boolean }> = ({ t, tone, snap, q, desktop }) => {
   const nav = useNavigate();
   const qc = useQueryClient();
   const now: number = useTick(30000);
-  const waitOp = useOutboxOp();
+  const waitOp = useOutboxOp(`wait:${t.key}`);
   const board: boolean = useBoardOn();
   const settingsData = useSettings().data?.data;
   // 终结（Covey 认 end 时）：停掉、取消自动重试、不再算进要你处理；旧 Covey 退回「不管了」（要开着 Pin 看板）
@@ -130,6 +135,7 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
       {tone === 'stopped' ? (
         <RecoverActions
           className="nb-btns"
+          fold={!desktop}
           failure={f ?? FALLBACK_FAILURE}
           topicKey={t.key}
           jobId={t.latest_job_id}
@@ -176,11 +182,15 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
   );
 };
 
-/** 护栏停住的专项（T647 P0-3，docs/ui.md 2.2）：红色“停住了 · 原因”和「继续」（发 reopen，同飞书停住卡的继续），算进要你处理 */
-const HaltCard: React.FC<{ p: SnapshotProject }> = ({ p }) => {
+/** 护栏停住的专项（T647 P0-3，docs/ui.md 2.2）：红色“停住了 · 原因”和「继续」（发 reopen，同飞书停住卡的继续），算进报错停住 */
+const HaltCard: React.FC<{ p: SnapshotProject; desktop: boolean }> = ({ p, desktop }) => {
   const nav = useNavigate();
-  const op = useOutboxOp();
+  const op = useOutboxOp(`reopen:${p.key}`);
+  const [more, setMore] = useState<boolean>(false);
   const base: string = `/projects/${encodeURIComponent(p.key)}`;
+  const reopen = (): void => {
+    void op.run({ op_id: newOpId(), kind: 'reopen', project_key: p.key, payload: {} });
+  };
   return (
     <article className="nb-act tone-stopped">
       <div className="nb-acth">
@@ -189,16 +199,40 @@ const HaltCard: React.FC<{ p: SnapshotProject }> = ({ p }) => {
       </div>
       <Link to={base} className="nb-actt"><RoleAvatar name={p.avatar} size={20} /><span className="nb-who">{p.title}</span></Link>
       <p className="nb-clamp2">原因：{p.status_reason || '护栏停住了'}；点「继续」接着做</p>
-      <div className="nb-btns">
-        {op.phase === 'done' ? null : (
-          <button type="button" className="btn sm pri" disabled={op.busy} onClick={() => void op.run({ op_id: newOpId(), kind: 'reopen', project_key: p.key, payload: {} })}>
-            <Play /> 继续
-          </button>
-        )}
-        {op.phase === 'done' ? null : <ProjectOps p={p} finishOnly toastDone />}
-        <button type="button" className="btn sm" onClick={() => void nav(base)}>打开专项</button>
-        <span className="nb-meta nb-proj">专项</span>
-      </div>
+      {!desktop ? (
+        <div className="rc-acts rc-fold nb-btns">
+          <span className="rc-btns">
+            {op.phase === 'done' ? null : (
+              <button type="button" className="btn sm pri rc-main" disabled={op.busy} onClick={reopen}>
+                <Play /> 继续
+              </button>
+            )}
+            <button type="button" className="btn sm rc-more" aria-haspopup="dialog" disabled={op.busy} onClick={() => setMore(true)}>
+              更多<ChevronDown aria-hidden="true" />
+            </button>
+          </span>
+          {more ? createPortal(
+            <Sheet title="还能怎么处理" onClose={() => setMore(false)}>
+              <div className="rc-sheet">
+                {op.phase === 'done' ? null : <ProjectOps p={p} finishOnly toastDone />}
+                <button type="button" className="btn rc-srow" onClick={() => { setMore(false); void nav(base); }}>打开专项</button>
+              </div>
+            </Sheet>,
+            document.querySelector('.cv') ?? document.body,
+          ) : null}
+        </div>
+      ) : (
+        <div className="nb-btns">
+          {op.phase === 'done' ? null : (
+            <button type="button" className="btn sm pri" disabled={op.busy} onClick={reopen}>
+              <Play /> 继续
+            </button>
+          )}
+          {op.phase === 'done' ? null : <ProjectOps p={p} finishOnly toastDone />}
+          <button type="button" className="btn sm" onClick={() => void nav(base)}>打开专项</button>
+          <span className="nb-meta nb-proj">专项</span>
+        </div>
+      )}
       {op.line ? <div className={`nb-meta${op.phase === 'failed' || op.phase === 'unsent' ? ' a-errt' : ''}`}>{op.line}</div> : null}
     </article>
   );
@@ -461,10 +495,10 @@ const Board: React.FC = () => {
   const qBy = new Map<string, QuestionView>(snap.questions.map((q: QuestionView) => [q.topic_key, q]));
   // 要你处理：和侧栏角标、手机标签栏同一个算法（projectData.ts asks，口径同 covey board_read）：管家、负责人的题也算，护栏停住的专项算停住了
   const a: Asks = asks(snap, now);
-  const { waiting, stopped, stuck, projects: halted } = a;
-  // 数以 Covey 算好的为准（v34 snap.asks），没有时自己数；卡片照本地的话题画
+  // 数以 Covey 算好的为准（v34 snap.asks），没有时自己数；拆成「待拍板」与「报错停住」两栏
   const c = askNumbers(a, snap.asks);
   const act: number = askSum(c);
+  const split = partitionBoardAsks(a, c);
   const running: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => toneOf(t) === 'running' && !qBy.has(t.key)).sort(byNumberDesc);
   const unseen: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => toneOf(t) === 'result').sort(byRecent);
   const projectList: SnapshotProject[] = withProjectPinIntents(snap.projects, projectIntents, Date.now());
@@ -560,15 +594,35 @@ const Board: React.FC = () => {
         <Head title="看板" right={<span className={`nb-synced${stale ? ' stale' : ''}`}><SyncDot at={snap.synced_at} />{stale || (desktop ? '已同步' : '')}</span>} />
         <div className="a-scroll nb-scroll">
           {band}
-          {act ? (
-            <div className="nb-actgrid">
-              {waiting.map((t: SnapshotTopic) => <ActCard key={t.key} t={t} tone="waiting" q={qBy.get(t.key)} snap={snap} />)}
-              {stopped.map((t: SnapshotTopic) => <ActCard key={t.key} t={t} tone="stopped" snap={snap} />)}
-              {halted.map((p: SnapshotProject) => <HaltCard key={p.key} p={p} />)}
-              {stuck.map((t: SnapshotTopic) => <ActCard key={t.key} t={t} tone="stuck" snap={snap} />)}
-            </div>
+          {split.hasDecide ? (
+            <section className="nb-sec nb-sec-decide" aria-label="待拍板" data-testid="board-decide-section">
+              <h2 className="nb-sh nb-sh-layer tone-decide">
+                <span className="nb-sh-dot" aria-hidden="true" />
+                <span>待拍板</span>
+                <em data-testid="board-decide-cnt">{split.decideCount}</em>
+                <span className="nb-sh-hint">等你确认或回答</span>
+              </h2>
+              <div className="nb-actgrid">
+                {split.decide.map((t: SnapshotTopic) => <ActCard key={t.key} t={t} tone="waiting" q={qBy.get(t.key)} snap={snap} desktop={desktop} />)}
+              </div>
+            </section>
           ) : null}
           <TidyPanel />
+          {split.hasError ? (
+            <section className="nb-sec nb-sec-error" aria-label="报错停住" data-testid="board-stopped-section">
+              <h2 className="nb-sh nb-sh-layer tone-error">
+                <span className="nb-sh-dot" aria-hidden="true" />
+                <span>报错停住</span>
+                <em data-testid="board-error-cnt">{split.errorCount}</em>
+                <span className="nb-sh-hint">停住了或可能卡住</span>
+              </h2>
+              <div className="nb-actgrid nb-actgrid-error">
+                {split.errorStopped.map((t: SnapshotTopic) => <ActCard key={t.key} t={t} tone="stopped" snap={snap} desktop={desktop} />)}
+                {split.errorHalted.map((p: SnapshotProject) => <HaltCard key={p.key} p={p} desktop={desktop} />)}
+                {split.errorStuck.map((t: SnapshotTopic) => <ActCard key={t.key} t={t} tone="stuck" snap={snap} desktop={desktop} />)}
+              </div>
+            </section>
+          ) : null}
           {running.length ? (
             <>
               <h2 className="nb-sh">{STATES.running.heading}<em><RollNum value={running.length} /></em></h2>

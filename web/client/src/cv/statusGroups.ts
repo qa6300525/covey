@@ -1,4 +1,4 @@
-/** 侧栏的状态分组（T753）：「要你处理」和「在做」两组，纯函数 */
+/** 侧栏与看板的状态分组（T753 / W50 UI-A3）：「待拍板」「报错停住」「在做」纯函数 */
 import type { QuestionView, SnapshotProject, SnapshotResponse, SnapshotTopic, TidyProposal } from '@shared/api.interface';
 import type { Asks } from './projectData';
 import { byNumberDesc } from './lib';
@@ -22,7 +22,70 @@ export interface StatusRow {
 
 export interface StatusGroups {
   act: StatusRow[];
+  /** 待拍板（等你答题 + 整理专项建议） */
+  decide: StatusRow[];
+  /** 报错停住（停住话题/管家/负责人 + 护栏停住专项 + B1 可能卡住） */
+  error: StatusRow[];
   running: StatusRow[];
+}
+
+export interface BoardAskCounts {
+  waiting: number;
+  stopped: number;
+  stuck: number;
+}
+
+export interface BoardAskBuckets {
+  /** 待拍板：需要动脑确认或回答的条目 */
+  decide: SnapshotTopic[];
+  /** 报错停住：执行报错停住的话题/管家/负责人 */
+  errorStopped: SnapshotTopic[];
+  /** 报错停住：护栏停住的专项 */
+  errorHalted: SnapshotProject[];
+  /** 报错停住：B1 疑似卡住的话题 */
+  errorStuck: SnapshotTopic[];
+  decideCount: number;
+  errorCount: number;
+  hasDecide: boolean;
+  hasError: boolean;
+}
+
+/**
+ * 看板「要你处理」拆成两栏：
+ * - 待拍板（waiting）：等你确认或回答
+ * - 报错停住（stopped + 护栏停住专项 halted + B1 可能卡住 stuck）
+ * 若传入 Covey 权威计数 counts（askNumbers 结果），标题计数严格与总账对齐。
+ */
+export function partitionBoardAsks(a: Asks, counts?: BoardAskCounts): BoardAskBuckets {
+  const decide: SnapshotTopic[] = a.waiting;
+  const errorStopped: SnapshotTopic[] = a.stopped;
+  const errorHalted: SnapshotProject[] = a.projects;
+  const errorStuck: SnapshotTopic[] = a.stuck;
+  const decideCount: number = counts ? counts.waiting : decide.length;
+  const errorCount: number = counts
+    ? counts.stopped + counts.stuck
+    : errorStopped.length + errorHalted.length + errorStuck.length;
+  return {
+    decide,
+    errorStopped,
+    errorHalted,
+    errorStuck,
+    decideCount,
+    errorCount,
+    hasDecide: decide.length > 0,
+    hasError: errorStopped.length > 0 || errorHalted.length > 0 || errorStuck.length > 0,
+  };
+}
+
+/** 手机端按钮收折：保留唯一主按钮（优先 primary，否则首颗），其余收进「更多」底部弹层 */
+export function foldRecoverButtons<T extends { primary: boolean }>(
+  buttons: readonly T[],
+): { main: T | null; rest: T[] } {
+  const main: T | null = buttons.find((b: T) => b.primary) ?? buttons[0] ?? null;
+  return {
+    main,
+    rest: main ? buttons.filter((b: T) => b !== main) : [],
+  };
 }
 
 type Snap = Pick<SnapshotResponse, 'topics' | 'projects' | 'questions'>;
@@ -65,14 +128,19 @@ export function statusGroups(a: Asks & { proposals?: TidyProposal[] }, snap: Sna
     key: `tidy:${p.id}`, to: '/board', kind: 'tidy', tone: 'waiting', title: '整理专项',
     sub: `要你定：${p.headline || p.verb || '一条建议'}`, number: null, since: p.at || undefined,
   }));
+  const decide: StatusRow[] = [
+    ...a.waiting.map((t: SnapshotTopic) => row(t, 'waiting', snap, qBy)),
+    ...proposals,
+  ];
+  const error: StatusRow[] = [
+    ...a.stopped.map((t: SnapshotTopic) => row(t, 'stopped', snap, qBy)),
+    ...halted,
+    ...a.stuck.map((t: SnapshotTopic) => row(t, 'stuck', snap, qBy)),
+  ];
   return {
-    act: [
-      ...a.waiting.map((t: SnapshotTopic) => row(t, 'waiting', snap, qBy)),
-      ...proposals,
-      ...a.stopped.map((t: SnapshotTopic) => row(t, 'stopped', snap, qBy)),
-      ...halted,
-      ...a.stuck.map((t: SnapshotTopic) => row(t, 'stuck', snap, qBy)),
-    ],
+    act: [...decide, ...error],
+    decide,
+    error,
     running: running.filter((t: SnapshotTopic) => !qBy.has(t.key)).sort(byNumberDesc).map((t: SnapshotTopic) => row(t, 'running', snap, qBy)),
   };
 }
