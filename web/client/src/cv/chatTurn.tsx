@@ -1,6 +1,7 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { ChevronDown, ChevronRight, Pencil, RotateCcw } from 'lucide-react';
+import { ChevronDown, ChevronRight, ChevronUp, Pencil, RotateCcw } from 'lucide-react';
 import type { SnapshotTopic, TurnAnswer, TurnView } from '@shared/api.interface';
+import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { AnswerFoot } from './AnswerFoot';
 import { ArtifactFold } from './ArtifactFold';
 import { Md } from './Md';
@@ -10,6 +11,7 @@ import { Waterfall } from './Waterfall';
 import { Pill, useTick } from './ui';
 import { isTouchOnly } from './composerText';
 import { ctxLimitOk, fmtDur, fmtTok, fmtWindow, hhmm, turnStats } from './lib';
+import { replyFoldButtonText, replyStats, shouldFoldMobileReply } from './replyFold';
 import { isAnswerBody, saidLabel, shownText } from './topicText';
 import { Notes, StartedChips } from './turnBits';
 import { STOPPING_WORD } from './opWords';
@@ -259,9 +261,13 @@ const AgentTurnInner: React.FC<{
     }
     prevLiveRef.current = live;
   }, [live, stopped, hasSteps]);
+  const desktop: boolean = useIsDesktop();
+  const [bodyExpanded, setBodyExpanded] = useState<boolean>(false);
   const [procView, setProcView] = useState<'flow' | 'gantt'>('flow');
   const chip: boolean = !live && !!(st || hasFigs || hasSteps);
   const showFall: boolean = (live && (hasSteps || (!!turn.body && !hideBody))) || (open && (hasSteps || hasFigs));
+  const foldableBody: boolean = shouldFoldMobileReply(turn.body, { desktop, live, hideBody });
+  const foldedBody: boolean = foldableBody && !bodyExpanded && !hl;
   const ring: React.CSSProperties = hl ? { boxShadow: JUMP_RING, borderRadius: 10 } : {};
   return (
     <div className="msg" data-seq={turn.seq} data-room-key={roomKey} style={ring}>
@@ -306,7 +312,28 @@ const AgentTurnInner: React.FC<{
           {live ? null : <Figures turn={turn} />}
         </div>
       ) : null}
-      {turn.body && !live && !hideBody ? <Md body={turn.body} dim={false} /> : null}
+      {turn.body && !live && !hideBody ? (
+        foldableBody ? (
+          <div className={`rf-wrap${foldedBody ? ' is-folded' : ' is-expanded'}`} data-testid="mobile-reply-fold">
+            <div className="rf-body" data-folded={foldedBody ? '1' : '0'}>
+              <Md body={turn.body} dim={false} />
+              {foldedBody ? <div className="rf-fade" aria-hidden="true" /> : null}
+            </div>
+            <button
+              type="button"
+              className="rf-toggle"
+              data-testid="mobile-reply-fold-toggle"
+              aria-expanded={!foldedBody}
+              onClick={() => setBodyExpanded((v: boolean) => !v)}
+            >
+              {foldedBody ? <ChevronDown /> : <ChevronUp />}
+              <span>{replyFoldButtonText(!foldedBody, replyStats(turn.body))}</span>
+            </button>
+          </div>
+        ) : (
+          <Md body={turn.body} dim={false} />
+        )
+      ) : null}
       {live ? null : <ArtifactFold items={turn.artifacts} />}
       {/* 停住的那一轮也有底栏（输入、输出两行，T647 P2）：正文是停下时的原话不画时，复制的是原因和技术详情 */}
       {!live && turn.body && !hideBody ? <AnswerFoot turn={turn} /> : null}

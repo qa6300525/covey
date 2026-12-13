@@ -6,6 +6,8 @@ import { newOpId, useSendOutbox } from '@client/src/hooks/use-workbench';
 import { errorText } from '@client/src/lib/workbench-format';
 import { NEWLINE_KEY, SEND_KEY } from './composerText';
 import { opWords } from './opWords';
+import { formatAnswerWaitLine, formatQuestionPending } from './questionWait';
+import { useTick } from './ui';
 
 const REC = /[（(]?推荐[）)]?/u;
 export const isRec = (o: QuestionOption): boolean => REC.test(o.label);
@@ -30,16 +32,19 @@ export function useAnswer(topicKey: string): {
   error: string;
   opId: string;
   act: QuestionAct | '';
+  sentAt: number;
 } {
   const m = useSendOutbox();
   const [error, setError] = useState<string>('');
   const [opId, setOpId] = useState<string>('');
   const [act, setAct] = useState<QuestionAct | ''>('');
+  const [sentAt, setSentAt] = useState<number>(0);
   const fire = (what: QuestionAct, payload: Record<string, unknown>): void => {
     setError('');
     const id: string = newOpId();
     setOpId(id);
     setAct(what);
+    setSentAt(Date.now());
     m.mutate({ op_id: id, kind: what === 'stop' ? 'stop' : 'answer', topic_key: topicKey, payload }, { onError: (e: Error) => setError(errorText(e)) });
   };
   return {
@@ -47,6 +52,7 @@ export function useAnswer(topicKey: string): {
     error,
     opId,
     act,
+    sentAt,
     send: (q: QuestionView, answers: Record<string, AnswerValue>, note = ''): void =>
       fire('answer', { token: q.token, answers, note: note.trim() }),
     aside: (q: QuestionView): void => fire('aside', { token: q.token, aside: true }),
@@ -97,6 +103,8 @@ export interface QuestionForm {
   /** 最近这次动作是哪一种 */
   act: QuestionAct | '';
   phase: 'idle' | 'sent' | 'done' | 'failed';
+  /** 动作发出的毫秒时间戳（用于 phase='sent' 时逐秒显示等待时长） */
+  sentAt: number;
   failedMsg: string;
   /** 没办成是因为请求本身没发出去（网络、校验），不是 Covey 说不行 */
   unsent: boolean;
@@ -118,6 +126,8 @@ export function useQuestionForm(topicKey: string, question: QuestionView | null,
   const [askedFor, setAskedFor] = useState<string>('');
   const opId: string = askedFor === token ? ans.opId : '';
   const row: OutboxView | undefined = opId ? ops.find((o: OutboxView) => o.op_id === opId) : undefined;
+  const rowCreatedMs: number = row?.created_at ? Date.parse(row.created_at) : 0;
+  const sentAt: number = askedFor === token ? (ans.sentAt || (Number.isFinite(rowCreatedMs) ? rowCreatedMs : 0)) : 0;
   const unsent: boolean = !!opId && !!ans.error;
   const failedMsg: string = unsent ? ans.error : row?.state === 'failed' ? row.message || '' : '';
   const phase: QuestionForm['phase'] = !opId ? 'idle' : unsent || row?.state === 'failed' ? 'failed' : row?.state === 'done' ? 'done' : 'sent';
@@ -206,6 +216,7 @@ export function useQuestionForm(topicKey: string, question: QuestionView | null,
     },
     act: askedFor === token ? ans.act : '',
     phase,
+    sentAt,
     failedMsg,
     unsent,
     locked,
@@ -264,6 +275,14 @@ const Lesser: React.FC<{ on: boolean; label: string; disabled: boolean; onClick:
   </button>
 );
 
+/** 题面标题栏里的已等时长（每 30 秒随全站计时器更新，缺 asked_at 时不渲染） */
+const QuestionWaitBadge: React.FC<{ askedAt?: number | null }> = ({ askedAt }) => {
+  const nowSec: number = useTick(30000);
+  const label: string = formatQuestionPending(askedAt, nowSec);
+  if (!label) return null;
+  return <span className="t3 qc-wait" data-testid="question-wait-duration">· {label}</span>;
+};
+
 /** 话题页与大厅里的问题面板：编号选项、推荐标、背景，每题可以自己写或不回答；底下是提交回答、不处理和停止这个话题。 */
 export const QuestionPanel: React.FC<{ form: QuestionForm; text: string; onWrite: () => void; butler?: boolean }> = ({ form, text, onWrite, butler = false }) => {
   const desktop: boolean = useIsDesktop();
@@ -280,6 +299,7 @@ export const QuestionPanel: React.FC<{ form: QuestionForm; text: string; onWrite
       <button type="button" className="qc" data-expand-question aria-expanded="false" onClick={() => setFolded(false)} style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%', cursor: 'pointer', color: 'var(--wait)', fontSize: 12, textAlign: 'left' }}>
         <CircleHelp style={{ width: 14, height: 14 }} />
         <span>等你 · 要你定 · 展开</span>
+        {question.asked_at ? <QuestionWaitBadge askedAt={question.asked_at} /> : null}
         <span className="t3" style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{question.questions[0]?.question ?? ''}</span>
         <ChevronRight style={{ width: 14, height: 14 }} />
       </button>
@@ -302,6 +322,7 @@ export const QuestionPanel: React.FC<{ form: QuestionForm; text: string; onWrite
         <CircleHelp />
         等你 · 要你定
         {question.questions.length > 1 ? <span className="t3">· {question.questions.length} 道题</span> : null}
+        {question.asked_at ? <QuestionWaitBadge askedAt={question.asked_at} /> : null}
         <span style={{ flex: 1 }} />
         <button type="button" className="qc-fold" aria-expanded="true" aria-label="收起问题" onClick={() => setFolded(true)} style={{ display: 'inline-flex', alignItems: 'center', gap: 2, background: 'none', border: 0, cursor: 'pointer', color: 'inherit', fontSize: 12 }}>
           收起 <ChevronDown style={{ width: 13, height: 13 }} />
@@ -420,10 +441,21 @@ export const QuestionPanel: React.FC<{ form: QuestionForm; text: string; onWrite
   );
 };
 
-/** 动作发出后的一行（说法同 opWords，P1-C2）：没办成的原因、已发出等 Covey、已执行 */
+/** 动作发出后等待 Covey 处理的状态行：超过 3 秒后逐秒附已等时长（仅在 phase='sent' 时订阅 1 秒计时器） */
+const WaitingPhaseLine: React.FC<{ sentAt: number }> = ({ sentAt }) => {
+  const nowSec: number = useTick(1000);
+  const elapsedSec: number = sentAt > 0 ? Math.max(0, nowSec - sentAt / 1000) : 0;
+  return (
+    <div role="status" className="t3" data-testid="question-phase-waiting" style={{ fontSize: 12, marginTop: 6 }}>
+      {formatAnswerWaitLine(elapsedSec)}
+    </div>
+  );
+};
+
+/** 动作发出后的一行（说法同 opWords，P1-C2）：没办成的原因、已发出等 Covey（超 3 秒附已等时长）、已执行 */
 const PhaseLine: React.FC<{ form: QuestionForm }> = ({ form }) => {
   if (form.phase === 'failed') return <div role="alert" style={{ color: 'var(--fail)', fontSize: 12, marginTop: 6 }}>{opWords(form.unsent ? 'unsent' : 'failed', form.failedMsg)}，可以再试一次</div>;
-  if (form.phase === 'sent') return <div role="status" className="t3" style={{ fontSize: 12, marginTop: 6 }}>{opWords('waiting')}</div>;
+  if (form.phase === 'sent') return <WaitingPhaseLine sentAt={form.sentAt} />;
   if (form.phase !== 'done') return null;
   const words: string = form.act === 'aside' ? '已先不管，等页面更新' : form.act === 'restore' ? '已撤销，等页面更新'
     : form.act === 'stop' ? '已请求停止，题一并收掉' : '已执行，等页面更新';

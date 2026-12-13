@@ -1192,3 +1192,13 @@ a.rtl-nm:hover span:last-child{color:var(--accent-t)}
 .cv .a-side .a-laneb.on{color:var(--a1);border-color:color-mix(in srgb,var(--a1) 42%,transparent);background:color-mix(in srgb,var(--a1) 10%,transparent);font-weight:600}
 @media (hover:hover){.cv .a-side .a-laneb:hover{background:var(--hover);color:var(--t1)}.cv .a-side .a-laneb.on:hover{background:color-mix(in srgb,var(--a1) 16%,transparent);color:var(--a1)}}
 .cv .a-side :is(.a-nav,.a-tp,.a-gname,.a-chev,.a-more,.a-archive-toggle,.sidelink,.ss-h,.ss-more,.a-pinb,.a-laneb):focus-visible{outline:2px solid var(--a1);outline-offset:-2px;border-radius:6px}
+/* UP-13：手机端长回复默认折叠与一键展开无损原稿；UP-14：问题卡等待时长徽标 */
+.cv .rf-wrap{position:relative}
+.cv .rf-body{position:relative}
+.cv .rf-wrap.is-folded .rf-body{max-height:320px;overflow:hidden}
+.cv .rf-fade{position:absolute;left:0;right:0;bottom:0;height:68px;pointer-events:none;background:linear-gradient(180deg,transparent,color-mix(in srgb,var(--bg) 88%,transparent) 62%,var(--bg))}
+.cv .rf-toggle{display:inline-flex;align-items:center;justify-content:center;gap:6px;width:100%;min-height:40px;margin-top:6px;padding:6px 12px;border:1px solid var(--line2);border-radius:9px;background:var(--s2);color:var(--a1);font-size:13px;font-weight:500;cursor:pointer;transition:background .15s var(--ease),border-color .15s}
+.cv .rf-toggle svg{width:15px;height:15px}
+.cv .rf-wrap.is-expanded .rf-toggle{color:var(--t2);background:transparent}
+.cv .rf-toggle:focus-visible{outline:2px solid var(--a1);outline-offset:1px}
+.cv .qc-wait{white-space:nowrap;font-variant-numeric:tabular-nums}
