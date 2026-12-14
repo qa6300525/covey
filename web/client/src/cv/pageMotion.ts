@@ -25,7 +25,7 @@ function pageOf(path: string): string {
 }
 
 function phoneDepth(path: string): number {
-  if (path === '/' || path === '/board' || path === '/butler' || path === '/projects' || path === '/settings' || path === '/new' || path === '/search') {
+  if (path === '/' || path === '/board' || path === '/butler' || path === '/steward' || path === '/projects' || path === '/settings' || path === '/new' || path === '/search') {
     return 0;
   }
   return SECOND.test(path) ? 1 : 0;

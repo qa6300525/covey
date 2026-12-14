@@ -60,6 +60,7 @@ const isErr = (p: unknown): boolean => !!p && typeof p === 'object' && typeof (p
 /** 将旧版独立子页路径（groups/nodes/proxy）归一化到合并后的 channels 分页及对应分节锚点。 */
 export function canonicalSettingsTab(tab: string | undefined): { tab: string; sectionId?: string } {
   const key = (tab ?? '').trim();
+  if (key === 'steward') return { tab: 'config', sectionId: 'st-sec-steward' };
   if (key in CHANNEL_ALIAS_SECTIONS) {
     return { tab: 'channels', sectionId: CHANNEL_ALIAS_SECTIONS[key] };
   }

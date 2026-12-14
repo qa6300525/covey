@@ -1,5 +1,5 @@
 import React from 'react';
-import { Link, useLocation, useParams } from 'react-router-dom';
+import { Link, Navigate, useLocation, useParams } from 'react-router-dom';
 import { PanelRight, Play } from 'lucide-react';
 import type { SnapshotProject, SnapshotTopic } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
@@ -143,6 +143,11 @@ const ProjectPage: React.FC = () => {
   const rawP: SnapshotProject | undefined = snap?.projects.find((x: SnapshotProject) => x.key === key);
   const p: SnapshotProject | undefined = rawP ? withProjectPinIntents([rawP], projectIntents, Date.now())[0] : undefined;
   if (!snap) return null;
+  if (p?.is_steward) {
+    const params = new URLSearchParams(loc.search);
+    params.set('id', p.key);
+    return <Navigate to={`/steward?${params}${loc.hash}`} replace />;
+  }
   if (!p) {
     return (
       <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>

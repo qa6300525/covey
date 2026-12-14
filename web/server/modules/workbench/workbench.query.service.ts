@@ -7,6 +7,7 @@ import {
   PROXY_OPS,
   LAUNCH_RUN_MODES,
   ROOM_LIMIT_MAX,
+  SAY_TO_MAX,
   UPLOAD_MAX_BYTES,
   UPLOAD_MAX_FILES,
   type SayFile,
@@ -179,8 +180,6 @@ const UPLOAD_ID = /^[0-9a-f]{32}$/u;
 /** 话题、协作、记忆条目的 key：Covey 给的 id（十六进制哈希、web-<op_id> 之类），不含空白和斜杠 */
 const ID = /^[A-Za-z0-9_.:-]{1,128}$/u;
 const isId = (v: unknown): v is string => typeof v === 'string' && ID.test(v);
-/** v31：一句话最多点几位（汇总方 + 3 位协助方，再留一位给“在话题里”）；多了由 Covey 按 route 拒，这里只挡离谱的 */
-const SAY_TO_MAX = 8;
 
 /** v31：say 的 to、integrator、quote、room。形状不对抛 400；旧网页发的 to（一个 key）、quote（{key, text}，Covey 从来不读）
  * 换成新形状或去掉，免得开着旧页面的人发不出去 */
@@ -203,6 +202,8 @@ function sayRouting(payload: Record<string, unknown>, topicKey: string): void {
     const to: unknown = payload.to;
     if (!Array.isArray(to) || !to.length || to.length > SAY_TO_MAX || !to.every(isId)) throw new BadRequestException(`to 要是 1–${SAY_TO_MAX} 个参与者的 key`);
     if (new Set(to).size !== to.length) throw new BadRequestException('to 里有重复的参与者');
+    // 旧版引用会在下方兼容处理中被移除，不能把它变成无引用的委托。
+    if (to.includes('steward:new') && payload.quote !== undefined) throw new BadRequestException('交办幕僚长不能带引用');
   }
   if (payload.integrator !== undefined) {
     const to: string[] = arr<string>(payload.to);
@@ -826,6 +827,7 @@ export class WorkbenchQueryService {
         status_reason: str(d.status_reason),
         lead_topic_key: str(d.lead_topic_key) || null,
         ...(d.is_steward === true ? { is_steward: true, coordinating_count: num(d.coordinating_count) } : {}),
+        ...(d.is_steward === true && Array.isArray(d.coordinating) ? { coordinating: d.coordinating.filter(isId) } : {}),
         started_at: typeof d.started_at === 'number' ? d.started_at : null,
         topic_keys: arr<string>(d.topic_keys),
         memory: arr<MemoryItem>(d.memory),

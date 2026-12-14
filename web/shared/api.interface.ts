@@ -5,6 +5,8 @@ export const CONTRACT_VERSION = 61;
 
 /** 大厅分页单次上限（K3，T1082） */
 export const ROOM_LIMIT_MAX = 200;
+/** 大厅一句话最多点名的参与者数，包含幕僚长入口。 */
+export const SAY_TO_MAX = 8;
 
 export const PROJECT_STATUSES = ['在做', '等你', '停住', '收起', '做完', '已取消'] as const;
 export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
@@ -472,6 +474,8 @@ export interface SnapshotProject {
   lead_topic_key: string | null;
   is_steward?: boolean;
   coordinating_count?: number;
+  /** 跟进的专项键。旧快照只有数量；空数组表示委托已解除。 */
+  coordinating?: string[];
   started_at: number | null;
   topic_keys: string[];
   /** 当前未完成目标检查表条目关联的主线话题 key 列表 */

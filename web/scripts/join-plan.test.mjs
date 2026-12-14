@@ -6,6 +6,8 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as J from '../client/src/cv/joinPlan.ts';
+import { ordinaryProject } from '../client/src/cv/projectData.ts';
+import { activeSteward, followedCount, openSteward, stewardChoices } from '../client/src/cv/room.ts';
 import * as S from '../server/modules/workbench/workbench.v4.ts';
 import { OUTBOX_KINDS } from '../shared/api.interface.ts';
 
@@ -15,6 +17,34 @@ const src = (name) => readFileSync(join(CV, name), 'utf8');
 const topic = (key, more = {}) => ({ key, number: 7, title: '整理账单', kind: 'topic', project_key: null, state: '做完', unseen: false, updated_at: 1, ...more });
 const project = (key, more = {}) => ({ key, title: `专项${key}`, status: '在做', status_reason: '', lead_topic_key: `lead-${key}`, topic_keys: [], counts: { topics: 0, waiting: 0, running: 0 }, ...more });
 const snap = (topics, projects) => ({ topics, projects, questions: [], butler_key: 'butler' });
+
+test('侧栏只统计普通专项，幕僚长角标不算历史，跟进委托不是话题归入目标', () => {
+  const real = project('p', { title: '幕僚长' });
+  const active = project('s', { title: '排期', is_steward: true, coordinating: ['p', 'p2'] });
+  const paused = { ...active, key: 'paused', status: '收起' };
+  const closed = ['做完', '已取消'].map((status) => ({ ...active, status }));
+  const all = [real, active, paused, ...closed, { ...active, expired: true }, { ...active, coordinating: [], coordinating_count: 2 }];
+  assert.deepEqual(all.filter(ordinaryProject), [real]);
+  assert.deepEqual(all.filter(openSteward), [active, paused]);
+  assert.deepEqual(all.filter(activeSteward), [active]);
+  for (const item of all.slice(1)) assert.match(J.joinBlock(topic('t'), item), /不接收/u);
+});
+
+test('管理页只列在做和等你的普通专项；占用、暂停、缺负责人均不可选，兼容只有数量的快照', () => {
+  const old = project('old', { is_steward: true, coordinating_count: 2 });
+  const items = [project('a'), project('b', { status: '等你' }), project('c'), project('d', { lead_topic_key: null }),
+    project('e', { expired: true }), project('f', { status: '停住' }), old];
+  assert.ok(openSteward(old));
+  assert.equal(followedCount(old), 2);
+  assert.deepEqual(stewardChoices(items).filter((x) => !x.reason).map((x) => x.project.key), ['a', 'b', 'c']);
+  const choices = stewardChoices([...items, { ...old, coordinating: ['a'] }, { ...old, status: '停住', coordinating: ['b'] },
+    { ...old, expired: true, coordinating: ['c'] }]);
+  assert.deepEqual(choices.map((x) => x.project.key), ['a', 'b', 'c', 'd']);
+  assert.match(choices[0].reason, /跟进/u);
+  assert.match(choices[1].reason, /暂停/u);
+  assert.equal(choices[2].reason, '');
+  assert.match(choices[3].reason, /负责人/u);
+});
 
 test('能拖进专项的只有没归专项、没归档、非副节点的普通话题', () => {
   assert.equal(J.joinable(topic('t1'), 'butler'), true);

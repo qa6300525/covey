@@ -5,7 +5,7 @@ import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import type { SnapshotProject, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
 import { newOpId, SNAPSHOT_KEY, useSnapshot } from '@client/src/hooks/use-workbench';
 import { opWords } from './opWords';
-import { byProjectStart } from './projectData';
+import { byProjectStart, ordinaryProject } from './projectData';
 import { addPendingJoin, applyPendingJoins, joinable, joinBlock, movable, TOPIC_DRAG_TYPE } from './joinPlan';
 import { RoleAvatar } from './RoleAvatar';
 import { refreshAfter, sendOp, type OpResult } from './sendOp';
@@ -250,7 +250,7 @@ export function useJoinDrop(p: SnapshotProject, projects: readonly SnapshotProje
 export const MoveToProjectButton: React.FC<{ t: SnapshotTopic; onOpen: () => void }> = ({ t, onOpen }) => {
   const ops = useOps();
   const { data: snap } = useSnapshot();
-  if (!snap?.projects.length) return null;
+  if (!snap?.projects.some(ordinaryProject)) return null;
   const okJoin: boolean = canDo(ops, 'project_join') && joinable(t, snap.butler_key);
   const okMove: boolean = canDo(ops, 'project_move') && movable(t, snap.butler_key, snap.projects);
   if (!okJoin && !okMove) return null;
@@ -275,7 +275,7 @@ export const MoveToProjectSheet: React.FC<{ t: SnapshotTopic; onClose: () => voi
   const srcProject: SnapshotProject | undefined = t.project_key
     ? projects.find((x: SnapshotProject) => x.key === t.project_key)
     : undefined;
-  const list: SnapshotProject[] = [...projects].sort(byProjectStart);
+  const list: SnapshotProject[] = projects.filter(ordinaryProject).sort(byProjectStart);
   const pick = async (p: SnapshotProject): Promise<void> => {
     if (t.project_key) {
       setArmed(p);

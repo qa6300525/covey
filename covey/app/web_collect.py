@@ -1648,6 +1648,7 @@ class Collector:
                 "started_at": web_pairing.moment(record.get("created_at")), "updated_at": web_pairing.moment(record.get("updated_at"))}
             if "coordinating" in record:
                 body["is_steward"] = True
+                body["coordinating"] = list(record["coordinating"])
                 body["coordinating_count"] = len(record["coordinating"])
             if record.get("expired"):
                 body["expired"] = True

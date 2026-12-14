@@ -10,6 +10,7 @@ import { useMe } from './hooks/use-workbench';
 // 各页的页头 Head 已从 Shell 挪到 cv/Head，拆出去的块不会再把外壳带上一份。为什么不用 React.lazy 见 cv/lazyRoute.tsx
 const NewTopicPage = lazyRoute(() => import('./cv/NewTopic'));
 const ButlerPage = lazyRoute(() => import('./cv/ButlerPage'));
+const StewardPage = lazyRoute(() => import('./cv/StewardPage'));
 const ProjectsPage = lazyRoute(() => import('./cv/ProjectsPage'));
 const ProjectPage = lazyRoute(() => import('./cv/ProjectPage'));
 const TopicPage = lazyRoute(() => import('./cv/TopicPage'));
@@ -18,10 +19,11 @@ const SettingsPage = lazyRoute(() => import('./cv/Settings'));
 const SearchPage = lazyRoute(() => import('./cv/Search'));
 const UsagePage = lazyRoute(() => import('./cv/UsagePage'));
 const NotFound = lazyRoute(() => import('./pages/NotFound/NotFound'));
-const PAGES: RoutePage[] = [TopicPage, ButlerPage, ProjectPage, ProjectsPage, NewTopicPage, SubagentPage, SettingsPage, SearchPage, UsagePage, NotFound];
+const PAGES: RoutePage[] = [TopicPage, ButlerPage, StewardPage, ProjectPage, ProjectsPage, NewTopicPage, SubagentPage, SettingsPage, SearchPage, UsagePage, NotFound];
 
 /** 直接打开某一页时，它的块在这里就开始取，和快照请求一起走；不等外壳画完、页面挂上才取（那样是串行的） */
 const LANDING: [RegExp, RoutePage][] = [
+  [/^\/steward\b/u, StewardPage],
   [/^\/topics\/[^/]+/u, TopicPage], [/^\/butler\b/u, ButlerPage], [/^\/projects\/[^/]+/u, ProjectPage], [/^\/projects\/?$/u, ProjectsPage],
   [/^\/new\b/u, NewTopicPage], [/^\/subagents\//u, SubagentPage], [/^\/settings\b/u, SettingsPage], [/^\/search\b/u, SearchPage], [/^\/usage\b/u, UsagePage],
 ];
@@ -62,6 +64,7 @@ const RoutesComponent = () => {
         <Route path="board" element={<Board />} />
         <Route path="new" element={<NewTopicPage />} />
         <Route path="butler" element={<ButlerPage />} />
+        <Route path="steward" element={<StewardPage />} />
         <Route path="projects" element={<ProjectsPage />} />
         <Route path="projects/:key/*" element={<ProjectPage />} />
         <Route path="topics" element={<Navigate to="/board" replace />} />

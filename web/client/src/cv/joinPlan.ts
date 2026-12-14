@@ -41,6 +41,7 @@ export function joinBlock(
   projects: readonly SnapshotProject[] = [],
   allowMove = false,
 ): string {
+  if (p.is_steward) return '跟进委托不接收话题';
   if (isRemoteTopic(t)) return '数据机的话题不能收进本机专项';
   if (t.kind === 'lead') return '负责人话题不能收进专项';
   if (t.kind !== 'topic') return '管家的对话不能收进专项';

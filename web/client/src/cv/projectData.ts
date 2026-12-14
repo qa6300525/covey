@@ -8,6 +8,7 @@ import { isStopped } from './topicText';
  * Covey 推的专项 status 是中文：停住、收起、做完、已取消、等你、在做；停住时 status_reason 是护栏的原因
  * （token 用完了、连续唤醒次数到上限、很久没有动静），你自己停的是“主人停止”。 */
 const OWNER_STOP = '主人停止';
+export const ordinaryProject = (p: SnapshotProject): boolean => !p.is_steward;
 /** 护栏停住的专项（停住了，要你处理，能「继续」）：停住、不是你自己停的；认不得的原因也算（和 Covey 一样，不当成你停的） */
 export const isHalted = (p: Pick<SnapshotProject, 'status' | 'status_reason'>): boolean => p.status === '停住' && p.status_reason !== OWNER_STOP;
 /** 胶囊和卡上的字：护栏停住的“停住了 · token 用完了”，你停的“已停止” */

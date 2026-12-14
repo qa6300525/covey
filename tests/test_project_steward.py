@@ -87,6 +87,21 @@ class EnrolTest(UpCase):
         projects.set_state(self.state, group["id"], projects.PAUSED)
         self.assertFalse(self.start("duplicate", **args)["ok"])
 
+    def test_room_pills_are_rechecked_before_creating_the_steward(self):
+        chat = self.env.chat()
+        ids = pair(self.state, chat)
+        topics = [projects.lead_topic_id(chat, pid) for pid in ids]
+        for pid, topic in zip(ids, topics):
+            write_topic(self.state, topic_id=topic, chat_id=chat, harness_id="claude",
+                        project=projects.project_field(pid, projects.LEAD))
+        words = steward.room_instruction(self.state, chat, topics, "来跟进 和 正常推进")
+        upsert_job_record(self.state, "main-job", user_text=words, prompt_text=words + "\n\n交办说明：正常推进")
+        args = dict(project=True, title="本周收口", prompt="正常推进", coordinate=ids)
+        self.assertTrue(self.start("pills", **args)["ok"])
+        with self.assertRaises(ValueError):
+            steward.room_instruction(self.state, chat, topics, "帮忙跟进、本周内收口")
+        self.assertFalse(self.start("again", **args)["ok"])
+
     def test_mention_in_exclusion_is_not_a_grant(self):
         ids = pair(self.state, self.env.chat())
         extra = projects.create(self.state, projects.new_record(chat_id=self.env.chat(), name="训练"))[0]

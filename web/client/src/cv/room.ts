@@ -75,7 +75,22 @@ export function leadName(title: string, steward = false, snap?: SnapshotResponse
 }
 
 export const activeProject = (p: SnapshotProject): boolean => !p.expired && (p.status === '在做' || p.status === '等你');
-export const activeSteward = (p: SnapshotProject): boolean => !!p.is_steward && activeProject(p) && !!p.coordinating_count;
+export const followedCount = (p: SnapshotProject): number => p.coordinating?.length ?? p.coordinating_count ?? 0;
+/** 停住、收起仍保留委托；用户结束跟进后，负责人总结期间名单已空。 */
+export const openSteward = (p: SnapshotProject): boolean =>
+  !!p.is_steward && !p.expired && LIVE_PROJECT.has(p.status) && followedCount(p) > 0;
+export const activeSteward = (p: SnapshotProject): boolean => openSteward(p) && activeProject(p);
+
+export function stewardChoices(projects: SnapshotProject[]): { project: SnapshotProject; reason: string }[] {
+  const taken = new Map<string, string>();
+  for (const p of projects.filter(openSteward)) {
+    for (const key of p.coordinating ?? []) taken.set(key, activeProject(p) ? '已有委托跟进' : '委托已暂停，仍在跟进名单中');
+  }
+  return projects.filter((p) => !p.is_steward && activeProject(p)).map((project) => ({
+    project,
+    reason: taken.get(project.key) ?? (project.lead_topic_key ? '' : '暂无负责人'),
+  }));
+}
 
 export function members(snap: SnapshotResponse | undefined): Member[] {
   if (!snap) return [];
@@ -85,7 +100,7 @@ export function members(snap: SnapshotResponse | undefined): Member[] {
   for (const p of projects) {
     if (p.lead_topic_key && activeSteward(p)) {
       out.push({ key: p.lead_topic_key, kind: 'lead', name: leadName(p.title, true, snap), project: p.key, dim: false,
-        stewardHint: `跟进 ${p.coordinating_count} 个专项` });
+        stewardHint: `跟进 ${followedCount(p)} 个专项` });
     }
   }
   if (snap.butler_key && out.length === 1) {
@@ -205,10 +220,12 @@ export function buildRoom({ turns, outbox, snap, butler }: Build): RoomTurn[] {
   }
   for (const p of snap?.projects ?? []) {
     if (!p.lead_topic_key || !p.started_at) continue;
-    out.push(synth(`pj-in-${p.key}`, p.lead_topic_key, p.started_at, 'project', `专项「${p.title}」建好了，${leadName(p.title, p.is_steward, snap)}加入`));
+    const joined = p.is_steward ? `${stewardName(snap)}开始跟进「${p.title}」` : `专项「${p.title}」建好了，${leadName(p.title)}加入`;
+    out.push(synth(`pj-in-${p.key}`, p.lead_topic_key, p.started_at, 'project', joined));
     const gone: string | undefined = GONE_PROJECT[p.status];
     if (gone && p.updated_at > p.started_at) {
-      out.push(synth(`pj-out-${p.key}`, p.lead_topic_key, p.updated_at, 'project', `专项「${p.title}」${gone}，${leadName(p.title, p.is_steward, snap)}离开`));
+      const left = p.is_steward ? `${stewardName(snap)}已结束跟进「${p.title}」` : `专项「${p.title}」${gone}，${leadName(p.title)}离开`;
+      out.push(synth(`pj-out-${p.key}`, p.lead_topic_key, p.updated_at, 'project', left));
     }
   }
   for (const q of snap?.questions ?? []) {

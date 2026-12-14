@@ -75,11 +75,12 @@ export const ProjectOps: React.FC<{ p: SnapshotProject; finishOnly?: boolean; cl
   const ops = useOps();
   const recent: ProjectSaid | null = useProjectSaid(p.key);
   const each: Record<ProjectKind, OutboxOp> = { finish: useOutboxOp(), stop: useOutboxOp(), again: useOutboxOp() };
-  const [asking, setAsking] = useState<boolean>(false);
+  const [asking, setAsking] = useState<'stop' | 'finish' | null>(null);
   const [last, setLast] = useState<ProjectKind | ''>('');
   const mayFinish: boolean = canDo(ops, 'project_finish') && canFinish(p);
   const mayStop: boolean = !finishOnly && canDo(ops, 'project_stop') && canStop(p);
-  const mayAgain: boolean = !finishOnly && p.status === '停住' && !isHalted(p);
+  const mayAgain: boolean = !finishOnly && (p.is_steward ? ['停住', '收起'].includes(p.status) : p.status === '停住' && !isHalted(p));
+  const confirmAction = !p.is_steward ? '停止' : asking === 'finish' ? '结束' : '暂停';
   const mine: OutboxOp | null = last ? each[last] : null;
   // 这一行自己点的在等或刚回来就写它；否则写这一页 10 分钟内在这个专项上点过的（停住条换成按钮行后接着写）
   const said: { line: string; bad: boolean } | null = mine?.line
@@ -92,7 +93,7 @@ export const ProjectOps: React.FC<{ p: SnapshotProject; finishOnly?: boolean; cl
   // 办成了的那颗先收起来，等 Covey 推回新状态；点了别的（停了又继续）就回来
   const shown = (k: ProjectKind): boolean => (last ? !(last === k && each[k].phase === 'done') : !(recent?.kind === k && recent.ok));
   const act = async (k: ProjectKind): Promise<void> => {
-    setAsking(false);
+    setAsking(null);
     setLast(k);
     // keep：停住条、专项卡办成后会换掉或离开，回执照样等到并记下
     const r: OpResult = await each[k].run({ op_id: newOpId(), kind: KIND_OP[k], project_key: p.key, payload: {} }, true);
@@ -103,26 +104,29 @@ export const ProjectOps: React.FC<{ p: SnapshotProject; finishOnly?: boolean; cl
   const body = (
     <span className={`pj-ops${className ? ` ${className}` : ''}`}>
       {asking ? (
-        <span className="pj-confirm" role="group" aria-label="确认停止专项">
-          <span className="pj-cq">停止专项「{p.title}」？负责人和话题在跑的任务会被请停</span>
-          <button type="button" className="btn sm" disabled={busy} onClick={() => void act('stop')}>确认停止</button>
-          <button type="button" className="btn sm txt" onClick={() => setAsking(false)}>取消</button>
+        <span className="pj-confirm" role="group" aria-label={p.is_steward ? `确认${confirmAction}跟进` : '确认停止专项'}>
+          <span className="pj-cq">{p.is_steward
+            ? `${confirmAction}本次跟进？${asking === 'finish' ? '将解除委托并总结' : '仍保留跟进名单'}，原专项照常进行。`
+            : `停止专项「${p.title}」？负责人和话题在跑的任务会被请停`}</span>
+          <button type="button" className="btn sm" disabled={busy} onClick={() => void act(asking)}>确认{confirmAction}</button>
+          <button type="button" className="btn sm txt" onClick={() => setAsking(null)}>取消</button>
         </span>
       ) : (
         <>
           {mayAgain && shown('again') ? (
-            <button type="button" className="btn sm pri" disabled={busy} title="让专项接着做：负责人重新被叫醒" onClick={() => void act('again')}>
+            <button type="button" className="btn sm pri" disabled={busy} title={p.is_steward ? '继续跟进' : '让专项接着做：负责人重新被叫醒'} onClick={() => void act('again')}>
               <Play /> 继续
             </button>
           ) : null}
           {mayFinish && shown('finish') ? (
-            <button type="button" className="btn sm" disabled={busy} title="叫负责人总结做完了什么、还有什么没做完，再结束这个专项" onClick={() => void act('finish')}>
-              收尾
+            <button type="button" className="btn sm" disabled={busy} title={p.is_steward ? '解除委托并总结' : '叫负责人总结做完了什么、还有什么没做完，再结束这个专项'}
+              onClick={() => p.is_steward ? setAsking('finish') : void act('finish')}>
+              {p.is_steward ? '结束本次跟进' : '收尾'}
             </button>
           ) : null}
           {mayStop && shown('stop') ? (
-            <button type="button" className="btn sm txt" disabled={busy} title="停住这个专项，负责人和话题在跑的任务会被请停" onClick={() => setAsking(true)}>
-              停止
+            <button type="button" className="btn sm txt" disabled={busy} title={p.is_steward ? '暂停跟进，保留名单' : '停住这个专项，负责人和话题在跑的任务会被请停'} onClick={() => setAsking('stop')}>
+              {p.is_steward ? '暂停' : '停止'}
             </button>
           ) : null}
         </>

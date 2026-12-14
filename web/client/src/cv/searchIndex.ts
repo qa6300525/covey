@@ -18,7 +18,7 @@ import {
 } from '@client/src/api/peer';
 import { isPinned } from '@client/src/data/topicPins';
 import { byNumberDesc, TONE_RANK, toneWord, type ToneKey } from './lib';
-import { byProjectStart, isHalted } from './projectData';
+import { byProjectStart, isHalted, ordinaryProject } from './projectData';
 import { listTone } from './topicText';
 
 /** 检索作用域：all 全部负责人，butler 管家直管话题，其余为专项 project.key */
@@ -290,7 +290,7 @@ export function getSearchIndex(
     if (q.topic_key) qKeys.add(q.topic_key);
   }
 
-  const sortedProjects: SnapshotProject[] = [...projects].sort(byProjectStart);
+  const sortedProjects: SnapshotProject[] = projects.filter(ordinaryProject).sort(byProjectStart);
   const projectMap = new Map<string, SnapshotProject>();
   const projectIds = new Set<string>();
   const indexedProjects: IndexedProject[] = [];

@@ -173,7 +173,7 @@ test('开放接口：推数据、取发件箱', async () => {
     body: {
       items: [
         { type: 'project', key: 'p1', rev: 'r1', data: { title: '专项一', status: '在做', updated_at: now } },
-        { type: 'project', key: 'ps', rev: 'r1', data: { title: '排期', status: '在做', is_steward: true, coordinating_count: 2, lead_topic_key: 'ls', updated_at: now } },
+        { type: 'project', key: 'ps', rev: 'r1', data: { title: '排期', status: '在做', is_steward: true, coordinating_count: 2, coordinating: ['p1', 'p2'], lead_topic_key: 'ls', updated_at: now } },
         { type: 'topic', key: 't1', rev: 'r1', data: { title: '话题一', state: '在做', number: 1, project_key: 'p1', updated_at: now } },
         { type: 'turn', key: 't1:1', rev: 'r1', data: { topic_key: 't1', seq: 1, role: 'owner', status: 'done', body: '你好' } },
       ],
@@ -264,6 +264,7 @@ test('登录后：读看板、话题、发一句', async () => {
   assert.ok(snap.projects.some((p) => p.key === 'p1'));
   const steward = snap.projects.find((p) => p.key === 'ps');
   assert.deepEqual([steward.is_steward, steward.coordinating_count, steward.lead_topic_key], [true, 2, 'ls']);
+  assert.deepEqual(steward.coordinating, ['p1', 'p2']);
   assert.ok(snap.topics.some((t) => t.key === 't1'));
   const turns = await api('/api/topics/t1/turns', { cookie });
   assert.equal(turns.status, 200);
@@ -272,6 +273,12 @@ test('登录后：读看板、话题、发一句', async () => {
   assert.equal(say.status < 300, true, await say.clone().text());
   const inbox = await (await open('inbox', { key: SECOND_KEY })).json();
   assert.ok(inbox.items.some((i) => i.op_id === 'say-1' && i.kind === 'say'));
+  for (const [i, quote] of [{ key: 't1', text: '暂缓' }, { topic_key: 't1', seq: 1 }].entries()) {
+    const payload = { room: true, to: ['steward:new', 'lead1', 'lead2'], text: '来跟进和正常推进', quote };
+    const reply = await api('/api/outbox', { method: 'POST', cookie, body: { op_id: `mixed-${i}`, kind: 'say', topic_key: 't1', payload } });
+    assert.equal(reply.status, 400);
+    assert.match(await reply.text(), /不能带引用/u);
+  }
   // 页面不能自己发 login 操作
   const forged = await api('/api/outbox', { method: 'POST', cookie, body: { op_id: 'login-x', kind: 'login', payload: {} } });
   assert.equal(forged.status, 400);

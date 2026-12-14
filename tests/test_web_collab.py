@@ -139,6 +139,23 @@ class StewardTest(CollabCase):
                 self.assertEqual(list(steward.assign(self.state, CHAT, [PID, self.pid], sent)), [PID, self.pid])
 
     def test_pills_keep_only_whitelisted_instructions(self):
+        ids = [PID, self.pid]
+        for i, (phrase, note) in enumerate((("来跟进 和 ，正常推进", "正常推进"), ("请跟进 与 本周内收口", "本周内收口"),
+                                           ("正常推进、本周内收口", "正常推进、本周内收口"),
+                                           ("帮忙跟进及", ""), ("请幕僚长来跟进、", ""), ("本周内收口", "本周内收口"))):
+            with self.subTest(phrase=phrase):
+                self.assertEqual(self.say(f"pills{i}", BUTLER, room=True, text=phrase, to=self.picks)[0], "done")
+                event = self.heard[-1]
+                self.assertEqual(event.get("steward_note", ""), note)
+                sent = json.loads(event["content"])["text"]
+                self.assertEqual(list(steward.assign(self.state, CHAT, ids, sent)), ids)
+                with self.assertRaises(ValueError):
+                    steward.assign(self.state, CHAT, [PID, "extra"], sent)
+        for name in ("迁移账单", PID):
+            with self.assertRaises(ValueError):
+                steward.assign(self.state, CHAT, ids, f"幕僚长跟进「{name}」「{self.pid}」，正常推进")
+        with self.assertRaises(ValueError):
+            steward.room_instruction(self.state, CHAT, [], "来跟进「迁移账单」和「看板」，正常推进")
         for i, words in enumerate(("保留原验收标准", "跟进，保留原验收标准", "幕僚长跟进，保留原验收标准",
                                    "请让幕僚长跟进：保留原验收标准", "跟进。")):
             self.assertEqual(self.say(f"keep{i}", BUTLER, room=True, text=words, to=self.picks)[0], "done", words)
@@ -152,18 +169,29 @@ class StewardTest(CollabCase):
             self.assertEqual(self.say(f"more{i}", BUTLER, room=True, text="幕僚长跟进", to=to),
                              ("failed", "请再 @ 至少 2 个在做的专项负责人（或写明「专项A」「专项B」）来交办"))
         for i, text in enumerate(("先别开", "跟进，先别开", "保留原验收标准但先别开", "可以吗？", "跟进？",
+                                  "来跟进和正常推进？", "请跟进与正常推进?", "帮忙跟进吗", "来跟进和暂缓", "先不跟进",
+                                  "请跟进和别推进", "不要正常推进", "试试跟进", "和正常推进顺带周报", "来跟进「其他」和正常推进",
                                   "跟进吗", "暂缓", "只是问问方案", "幕僚长跟进「迁移账单」「看板」？",
                                   "幕僚长跟进「迁移账单」「看板」，先别做", "幕僚长跟进「迁移账单」「其他」")):
             self.assertEqual(self.say(f"discussion{i}", BUTLER, room=True, text=text, to=self.picks)[0], "failed", text)
         for i, extra in enumerate(({"room": False}, {"quote": {"topic_key": OTHER}}, {"integrator": self.first},
+                                   {"files": [{"id": "a" * 32}]}, {"collab": "c1"},
                                    {"models": ["test"]}, {"to": [*self.picks, TOPIC]}, {"to": [*self.picks, self.first]})):
             payload = {"room": True, "to": self.picks, "text": "跟进", **extra}
             self.assertEqual(self.say(f"mix{i}", BUTLER, **payload)[0], "failed", extra)
         self.runtime.access.is_owner = lambda _: False
-        self.assertEqual(self.say("no-owner", BUTLER, room=True, text="跟进", to=self.picks)[0], "failed")
+        self.assertEqual(self.say("no-owner", BUTLER, room=True, text="来跟进 和 正常推进", to=self.picks)[0], "failed")
         self.assertEqual((self.heard, self.gateway.calls, self.app.queued), ([], [], []))
 
     def test_unavailable_or_delegated_target_blocks_the_whole_request(self):
+        phrase = "来跟进「迁移账单」和「看板」，正常推进"
+        words = steward.room_instruction(self.state, CHAT, self.picks[1:], phrase)
+        other = projects.create(self.state, projects.new_record(chat_id=CHAT, name="看板"))[0]
+        self.assertEqual(self.say("same-name", BUTLER, room=True, text=phrase, to=self.picks)[0], "failed")
+        projects.update(self.state, self.pid, lambda r: r.update(name="新版看板"))
+        with self.assertRaises(ValueError):
+            steward.assign(self.state, CHAT, [PID, other["id"]], words)
+        self.assertEqual(list(steward.assign(self.state, CHAT, [PID, self.pid], words)), [PID, self.pid])
         for i, fields in enumerate(({"expired": True}, {"state": projects.PAUSED}, {"state": projects.DONE})):
             projects.update(self.state, self.pid, lambda r: r.update({"state": projects.ACTIVE, "expired": False, **fields}))
             self.assertEqual(self.say(f"gone{i}", BUTLER, room=True, text="跟进", to=self.picks)[0], "failed", fields)
@@ -195,7 +223,12 @@ class StewardTest(CollabCase):
         self.sync.push_once()
         data = next(item["data"] for item in self.web.items("project") if item["key"] == PID)
         self.assertEqual((data["is_steward"], data["coordinating_count"]), (True, 2))
-        self.assertNotIn("coordinating", data)
+        self.assertCountEqual(data["coordinating"], [self.pid, "other"])
+        row = {"project_key": PID}
+        with self.assertRaisesRegex(ValueError, "幕僚长"):
+            self.sync.ops.project_pin(self.state, CHAT, row, {"pinned": True})
+        with mock.patch.dict(os.environ, COVEY_SIDE_QUIET="1"), self.assertRaisesRegex(ValueError, "幕僚长"):
+            self.sync.ops.project_lane(self.state, CHAT, row, {"lane": "main"})
         self.assertEqual(self.say("direct", BUTLER, room=True, text="进展如何？", to=[self.first])[0], "done")
         self.assertEqual(self.say("nested", BUTLER, room=True, text="跟进", to=self.picks)[0], "failed")
         for i, args in enumerate(({"to": [self.first, OTHER]}, {"to": [self.first, OTHER], "integrator": self.first},
@@ -204,8 +237,17 @@ class StewardTest(CollabCase):
         for i, fields in enumerate(({"state": projects.PAUSED}, {"state": projects.DONE},
                                     {"state": projects.ACTIVE, "expired": True}, {"expired": False, "coordinating": {}})):
             projects.update(self.state, PID, lambda r: r.update(fields))
+            self.assertEqual(self.say(f"stale{i}", self.first, text="继续")[0], "failed")
             self.assertEqual(self.say(f"old{i}", self.first, room=True, text="继续", to=[self.first])[0], "failed")
             self.assertEqual(self.say(f"old-quote{i}", self.first, text="继续", quote={"topic_key": self.first})[0], "failed")
+        for op in (self.sync.ops.reopen, self.sync.ops.project_stop, self.sync.ops.project_finish):
+            with self.assertRaisesRegex(ValueError, "只供回顾"):
+                op(self.state, CHAT, row, {})
+        projects.update(self.state, PID, lambda r: r.update(coordinating={self.pid: "sig"}, state=projects.PAUSED,
+                                                           state_reason=projects.OWNER_STOP))
+        self.runtime.access.is_owner = lambda _: False
+        with self.assertRaisesRegex(ValueError, "主人"):
+            self.sync.ops.reopen(self.state, CHAT, row, {})
         self.assertEqual((self.heard, self.gateway.calls, self.app.queued), ([], [], [(self.first, "web-direct", "进展如何？")]))
 
 

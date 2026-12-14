@@ -248,11 +248,13 @@ class Ops:
         if steward.ENTRY in picked:
             if not self.runtime.access.is_owner(self.runtime.owner_open_id):
                 raise ValueError("只有主人能交办幕僚长")
-            if (payload.get("room") is not True or not is_butler_root(topic, chat) or files or payload.get("models")
-                    or integrator or quote or picked != payload["to"]):
+            if (payload.get("room") is not True or not is_butler_root(topic, chat) or files or picked != payload["to"]
+                    or any(payload.get(field) for field in ("models", "integrator", "quote", "collab"))):
                 raise ValueError("请在大厅单独交办幕僚长，不带引用、附件或协作汇总方")
             targets = [key for key in picked if key != steward.ENTRY]
-            return self.tell_butler(chat, row, steward.room_instruction(state, chat, targets, text))
+            command = steward.room_instruction(state, chat, targets, text)
+            note = steward.ROOM_NOTE.search(text) if targets else None
+            return self.tell_butler(chat, row, command, steward_note=note.group() if note else "")
         if not text and not files:
             raise ValueError("话是空的")
         self_quote = (quote.get("topic_key") == topic and topic != steward.ENTRY and payload.get("room") is not True
@@ -270,9 +272,11 @@ class Ops:
         if is_butler_root(topic, chat):
             return self.tell_butler(chat, row, self.attach(state, topic, text, files))
         lead = projects.lead_record(state, topic, chat)
-        if (picked or self_quote) and "coordinating" in lead and (
-                not lead["coordinating"] or lead.get("expired") or lead["state"] != projects.ACTIVE):
-            raise ValueError("这位幕僚长已不在跟进，请刷新后重新点名")
+        if "coordinating" in lead:
+            if not self.runtime.access.is_owner(self.runtime.owner_open_id):
+                raise ValueError("只有主人能联系幕僚长")
+            if not lead["coordinating"] or lead.get("expired") or lead["state"] != projects.ACTIVE:
+                raise ValueError("这位幕僚长已不在跟进，请刷新后重新点名")
         app = self.lead_app(state, lead) if lead else self.topic(state, chat, topic)[0]
         text = self.attach(state, topic, text, files)
         # A topic's words while its question waits answer it (``answer_with_words``). A lead's are a turn of its own and its question
@@ -515,7 +519,7 @@ class Ops:
             raise ValueError("这个专项的负责人话题读不到，话没有发出")
         return found[0]
 
-    def tell_butler(self, chat, row, text) -> str:
+    def tell_butler(self, chat, row, text, *, steward_note="") -> str:
         """``text`` as the owner's message at the top level of the private chat (``hear``); the butler's route is the one a Feishu
         message takes. ValueError (said to the page) when the butler is off or cannot take it."""
         owner = self.runtime.owner_open_id or ""
@@ -525,6 +529,8 @@ class Ops:
         event = {"message_id": message, "chat_id": chat, "chat_type": "p2p", "sender_id": owner, "sender_type": "user",
                  "message_type": "text", "content": json.dumps({"text": text}, ensure_ascii=False),
                  REPLY_CONTEXT: True, "create_time": str(int(time.time() * 1000))}
+        if steward_note:
+            event["steward_note"] = steward_note
         why = self.hear(event)
         if why:
             raise ValueError(why)
@@ -846,6 +852,8 @@ class Ops:
         """置顶专项 on the page: ``payload.pinned`` pins or unpins the owner's project, ``payload.at`` (an unpin's 撤销) puts
         it back where it was. Pinned projects stay at the top and are exempted from 更早的专项 and automatic idle folding."""
         record = self.owned_project(state, chat, row, "置顶")
+        if "coordinating" in record:
+            raise ValueError("幕僚长不参与专项置顶")
         pinned = payload.get("pinned")
         if not isinstance(pinned, bool):
             raise ValueError("置顶还是取消置顶没说清")
@@ -882,6 +890,8 @@ class Ops:
         if not lanes.enabled():
             raise ValueError("主线/副线白天免打扰未开启（COVEY_SIDE_QUIET）")
         record = self.owned_project(state, chat, row, "切换主线/副线")
+        if "coordinating" in record:
+            raise ValueError("幕僚长跟随所协调专项的主副线")
         wanted = lanes.normalize(payload.get("lane"))
         if not wanted:
             raise ValueError("主线还是副线没说清（仅支持 main 或 side）")
@@ -1263,14 +1273,23 @@ class Ops:
 
     # -- 专项的收尾、停止 (data contract v34) -------------------------------------------------------------------------------
 
-    def owned_project(self, state, chat, row, what) -> dict:
-        """The record of the row's project, the owner's (app/access.py is_owner) and in his chat; ValueError says why not."""
+    def project_in_chat(self, state, chat, row) -> dict:
         pid = str(row.get("project_key") or "")
         if not projects.valid_id(pid):
             raise ValueError("没有专项编号")
         record = projects.read_record(state, pid)
         if not record or record.get("chat_id") != chat:
             raise ValueError("这个专项不认识，或不在你的私聊里")
+        return record
+
+    @staticmethod
+    def check_delegation(record):
+        if "coordinating" in record and (not record["coordinating"] or record.get("expired")):
+            raise ValueError("历史幕僚长委托只供回顾，请重新点名交办")
+
+    def owned_project(self, state, chat, row, what) -> dict:
+        """The record of the row's project, the owner's (app/access.py is_owner) and in his chat; ValueError says why not."""
+        record = self.project_in_chat(state, chat, row)
         if self.runtime.access.is_owner(self.runtime.owner_open_id or "") is not True:
             raise ValueError(f"只有主人能{what}专项")
         return record
@@ -1281,6 +1300,7 @@ class Ops:
         停住 as the owner's stop, the lead's and the member topics' queued and running tasks asked to stop (stop source ``web``, the
         owner's own). Any other state, or the pause card's choice made already, says why and does nothing."""
         record = self.owned_project(state, chat, row, "停止")
+        self.check_delegation(record)
         pid, name = str(record["id"]), str(record.get("name") or "专项")[:30]
         ask = record.get("pause_ask") if isinstance(record.get("pause_ask"), dict) else None
         if record.get("state") == projects.ACTIVE:
@@ -1310,6 +1330,7 @@ class Ops:
         and refuse with their reason, nothing done: a member topic running or waiting for the owner (app/project_lead.py
         live_members), the 目标检查表 or 协作 gaps not dealt with (app/project_tools.py checklist_gate)."""
         record = self.owned_project(state, chat, row, "收尾")
+        self.check_delegation(record)
         pid, name = str(record["id"]), str(record.get("name") or "专项")[:30]
         if record.get("state") not in (projects.ACTIVE, projects.PAUSED):
             raise ValueError(f"专项「{name}」已经{'做完' if record.get('state') == projects.DONE else '取消'}了，不用再收尾")
@@ -1514,12 +1535,11 @@ class Ops:
         return "已安排立即回看"
 
     def reopen(self, state, chat, row, payload) -> str:
-        pid = str(row.get("project_key") or "")
-        if not projects.valid_id(pid):
-            raise ValueError("没有专项编号")
-        record = projects.read_record(state, pid)
-        if not record or record.get("chat_id") != chat:
-            raise ValueError("这个专项不认识，或不在你的私聊里")
+        record = self.project_in_chat(state, chat, row)
+        if "coordinating" in record and not self.runtime.access.is_owner(self.runtime.owner_open_id):
+            raise ValueError("只有主人能继续跟进")
+        self.check_delegation(record)
+        pid = record["id"]
         if record.get("state") == projects.CANCELLED:
             raise ValueError("这个专项已经取消，不能重开")
         if record.get("state") == projects.ACTIVE:

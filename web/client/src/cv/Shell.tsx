@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useState } fro
 import { createPortal } from 'react-dom';
 import { Link, Outlet, useLocation, useNavigate, useMatch } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, FolderOpen, LayoutDashboard, ListTree, Palette, PanelLeft, Pencil, Plus, Search, Settings, Share2, Sparkles } from 'lucide-react';
+import { Archive, ArchiveRestore, Bot, ChevronDown, ChevronRight, Compass, FolderOpen, LayoutDashboard, ListTree, Palette, PanelLeft, Pencil, Plus, Search, Settings, Share2, Sparkles } from 'lucide-react';
 import { toast } from 'sonner';
 import { Skeleton } from '@/components/ui/skeleton';
 import type { SnapshotProject, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
@@ -26,9 +26,10 @@ import { notePath } from './navBack';
 import { useKeyboardFit, useNoZoom, usePageMotion } from './pageMotion';
 import { BADGE_STYLES, computeThemePopLayout, PALETTES, paletteMeta, type ThemePopLayout } from './palettes';
 import { listTone } from './topicText';
-import { askNumbers, asks, askSum, projectGroups, haltWords, isEarlierProject, isHalted, isMainLaneProject, isPinnedProject, QUIET_DAYS, stoppedSet, withProjectLaneIntents, withProjectPinIntents, type Asks, type ProjectLaneIntent, type ProjectPinIntent } from './projectData';
+import { askNumbers, asks, askSum, projectGroups, haltWords, isEarlierProject, isHalted, isMainLaneProject, isPinnedProject, ordinaryProject, QUIET_DAYS, stoppedSet, withProjectLaneIntents, withProjectPinIntents, type Asks, type ProjectLaneIntent, type ProjectPinIntent } from './projectData';
 import { ProjectMoveConfirm, TopicDragOn, TopicMoveOn, topicDragProps, useJoinDrop } from './ProjectJoin';
 import { isEndedProject, joinable, movable } from './joinPlan';
+import { openSteward, stewardName } from './room';
 import { canDo } from './v34';
 import { RevisitRowBadge } from './V34Bits';
 import { useStaleReload } from './staleReload';
@@ -718,7 +719,9 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
   // “N 在做”同看板结论带：可能卡住的算在要你处理里，不再数一遍
   const running: number = topics.filter((t: SnapshotTopic) => toneOf(t) === 'running').length;
   const ids = new Set<string>(data.projects.map((p: SnapshotProject) => p.key));
-  const groups: SideProject[] = data.projects.map((p: SnapshotProject): SideProject => {
+  const role = stewardName(data);
+  const commissions = data.projects.filter(openSteward).length;
+  const groups: SideProject[] = data.projects.filter(ordinaryProject).map((p: SnapshotProject): SideProject => {
     const members: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key);
     const own: SnapshotTopic[] = members.filter((t: SnapshotTopic) => !t.archived).sort(byRecent);
     return {
@@ -885,6 +888,12 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
                 </span>
               </>
             )}
+          </Link>
+          <Link to="/steward" className={`row a-nav ${loc.pathname === '/steward' ? 'on' : ''}`} aria-label={role}
+            title={commissions ? `${role} · ${commissions} 份委托` : role}>
+            <Compass className="ic" />
+            {mini ? null : <span className="t">{role}</span>}
+            {!mini && commissions > 0 ? <span className="r"><em className="a-badge run">{commissions} 份委托</em></span> : null}
           </Link>
           {mini ? (
             <MiniTopics hotOnes={topics.filter((t: SnapshotTopic) => !t.archived && hot(t)).slice(0, 12)} pins={pins} isOn={isOn} stoppedKeys={stoppedKeys} />

@@ -9,7 +9,7 @@ import { Dot, Pill, useTick } from './ui';
 import { STATES, TONE_KEYS } from './look.gen';
 import { byRecent, fmtDur, isRunningTone, isWaiting, pref, setPref, shortWhen, toneOf, TONE_RANK, type ToneKey } from './lib';
 import { isStopped, listTone } from './topicText';
-import { projectGroups, isHalted, isMainLaneProject, isPinnedProject, leadOf, projectNote, projectPill, toneCounts, withProjectLaneIntents, withProjectPinIntents } from './projectData';
+import { projectGroups, isHalted, isMainLaneProject, isPinnedProject, leadOf, ordinaryProject, projectNote, projectPill, toneCounts, withProjectLaneIntents, withProjectPinIntents } from './projectData';
 import { ProjectExpiry, ProjectLaneButton, ProjectPinButton, useCanPinProject, useCanSwitchProjectLane, useProjectLaneIntents, useProjectPinIntents } from './PinBits';
 import { movable } from './joinPlan';
 import { topicDragProps, useJoinDrop } from './ProjectJoin';
@@ -171,7 +171,7 @@ const ProjectsPage: React.FC = () => {
   if (!snap) return null;
   const nowMs: number = Date.now();
   const projects: SnapshotProject[] = withProjectLaneIntents(
-    withProjectPinIntents(snap.projects, projectIntents, nowMs),
+    withProjectPinIntents(snap.projects.filter(ordinaryProject), projectIntents, nowMs),
     projectLaneIntents,
     nowMs,
   );

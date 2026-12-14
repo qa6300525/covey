@@ -26,6 +26,10 @@ RULES = f"""你是用户的幕僚长，负责跟进用户点名的专项，直�
 
 ENTRY = "steward:new"
 MORE = "请再 @ 至少 2 个在做的专项负责人（或写明「专项A」「专项B」）来交办"
+ROOM_PROGRESS = (
+    r"(?:(?:正常|按计划|如期|稳步|持续)推进|(?:本周内?|这周内?|本月内?|今天|周五前)(?:收口|完成|交付)|"
+    r"盯紧进度|及时反馈进展|有风险及时提醒)")
+ROOM_NOTE = re.compile(rf"请?{ROOM_PROGRESS}(?:[、，,]\s*{ROOM_PROGRESS})?(?=[。.]?\s*$)")
 
 
 def rules(state):
@@ -99,17 +103,26 @@ def room_instruction(state, chat, topics, text):
         ids.append(lead["id"])
     if len(ids) == 1:
         raise ValueError(MORE)
-    if "「" not in text:
-        if not ids:
-            raise ValueError(MORE)
+    if ids:
+        # 胶囊已从正文移除。只消化名单间的连词和确定的进度说明，其余文字仍须整句通过原口令。
         profile = butler_settings.load(state).steward_profile
-        prefix = re.match(rf"^(?:请)?(?:让)?(?P<role>{role_pattern(profile.name)})?跟进", text.strip())
-        rest = (text.strip()[prefix.end():] if prefix else text).lstrip(" ，,：:；;、。.")
-        # 只对手写称呼检查重名，胶囊已明确选中角色。
+        prefix = re.match(rf"^(?:请|麻烦)?(?:让)?(?P<role>{role_pattern(profile.name)})?\s*(?:来|请|帮忙|帮我)?跟进", text)
         role = prefix["role"] if prefix and prefix["role"] else "幕僚长"
-        text = role + "跟进" + "".join(f"「{pid}」" for pid in ids)
-        if rest:
-            text += "，" + rest
+        rest = text[prefix.end():] if prefix else text
+        note = ROOM_NOTE.search(rest)
+        if note:
+            rest = rest[:note.start()]
+        rest = rest.strip(" ，,：:；;、。.")
+        selected = "".join(f"「{pid}」" for pid in ids)
+        if "「" in rest:
+            rest = re.sub(r"」\s*(?:和|与|及)\s*「", "」「", rest)
+            # 手写名单先按原文核对；入队后即使专项改名，也不能把授权转给同名的新专项。
+            named_targets(state, chat, role + "跟进" + rest, ids)
+            return role + "跟进" + selected + rest.rpartition("」")[2]
+        rest = rest.lstrip("和与及、 ，,")
+        text = role + "跟进" + selected + ("，" + rest if rest else "")
+    elif "「" not in text:
+        raise ValueError(MORE)
     elif text.startswith("「"):
         text = "幕僚长跟进" + text
     elif text.startswith("跟进"):

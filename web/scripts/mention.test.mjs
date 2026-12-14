@@ -52,6 +52,19 @@ test('胶囊交办走管家，保留否定和疑问原文，不能把普通话�
   assert.ok(C.plan({ ...input, integrator: L1 }).blocked);
 });
 
+test('显式交办保留胶囊间连词和说明，暂停占用后不可再交办', () => {
+  const [entry, one, two] = [R.STEWARD_ENTRY, L1, L2].map((key) => M.mentionToken(key, C.nameOf(key, snap, B)));
+  for (const [verb, join, note] of [['来跟进', '和', '正常推进'], ['请跟进', '与', '本周内收口'], ['帮忙跟进', '及', '暂缓？']]) {
+    const raw = `${entry}${verb}${one}${join}${two}，${note}`;
+    const input = base(C.syncPicks(base(), raw));
+    const plan = C.plan(input);
+    assert.equal(plan.blocked, '');
+    assert.deepEqual(C.sayPayload(raw, [], input, plan), { room: true, to: [R.STEWARD_ENTRY, L1, L2], text: `${verb}${join}，${note}` });
+    const pending = { is_steward: true, status: '停住', coordinating: ['p1', 'p2'] };
+    assert.match(C.plan({ ...input, snap: { ...snap, projects: [...snap.projects, pending] } }).blocked, /暂停/u);
+  }
+});
+
 test('大厅改名不改身份，旧称和新称都能搜，旧胶囊仍按同一个键交办', () => {
   const entry = R.STEWARD_ENTRY;
   const renamed = { ...snap, steward_name: '子房' };

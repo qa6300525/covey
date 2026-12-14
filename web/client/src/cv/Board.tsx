@@ -22,7 +22,7 @@ import { etaText, FALLBACK_FAILURE, listTone, progressNote, splitTitle } from '.
 import { formatFailureSummary } from './failureMeta';
 import { UsageBars } from './UsageBars';
 import { cachePct, costText, shownDays, spanOf, weekWord } from './usageData';
-import { askNumbers, asks, askSum, byProjectStart, haltWords, isHalted, isPinnedProject, withProjectPinIntents, type Asks } from './projectData';
+import { askNumbers, asks, askSum, byProjectStart, haltWords, isHalted, isPinnedProject, ordinaryProject, withProjectPinIntents, type Asks } from './projectData';
 import { useProjectPinIntents } from './PinBits';
 import { DismissButton, EndButton, RecoverActions, useBoardOn } from './RecoverBits';
 import { partitionBoardAsks } from './statusGroups';
@@ -501,7 +501,7 @@ const Board: React.FC = () => {
   const split = partitionBoardAsks(a, c);
   const running: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => toneOf(t) === 'running' && !qBy.has(t.key)).sort(byNumberDesc);
   const unseen: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => toneOf(t) === 'result').sort(byRecent);
-  const projectList: SnapshotProject[] = withProjectPinIntents(snap.projects, projectIntents, Date.now());
+  const projectList: SnapshotProject[] = withProjectPinIntents(snap.projects.filter(ordinaryProject), projectIntents, Date.now());
   const views: ProjectView[] = projectList.filter((p) => !p.expired).map((p: SnapshotProject): ProjectView => {
     const own: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key);
     return { p, tones: own.map(listTone), last: Math.max(p.updated_at, ...own.map((t: SnapshotTopic) => t.updated_at)) };

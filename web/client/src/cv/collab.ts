@@ -11,7 +11,7 @@ import {
   ASK_LIVE, ASK_WORDS, BUTLER, COLLAB, COLLAB_WORDS, DESK, DIRECT, IN_TOPIC, LEAD, REFUSED, ROOM, ROUTER, TOPIC, route,
   type Participant, type QuoteOf, type Route,
 } from '@shared/collab';
-import { activeProject, activeSteward, leadName, members, STEWARD_ENTRY, stewardName, type Member, type RoomTurn } from './room';
+import { activeSteward, leadName, members, STEWARD_ENTRY, stewardChoices, stewardName, type Member, type RoomTurn } from './room';
 import { mentionKeys, plainMentions, stripMentionsText } from './mention';
 
 /** 点名框里的一位：参与者 + 界面上的名字 */
@@ -260,8 +260,12 @@ export function plan(input: PlanInput): Plan {
   const { picks, quote, integrator: chosen } = input;
   if (picks.includes(STEWARD_ENTRY)) {
     if (input.where !== 'room' || quote || chosen || !input.butler) return refuse(`请在大厅单独交办${stewardName(input.snap)}，不带引用或汇总方`);
-    const targets = picks.filter((k: string) => k !== STEWARD_ENTRY).map(lead);
-    if (targets.some((p) => !p || p.is_steward || !activeProject(p))) return refuse('只能交办在做的普通专项负责人');
+    const choices = stewardChoices(input.snap?.projects ?? []);
+    const targets = picks.filter((k) => k !== STEWARD_ENTRY).map((key) => choices.find(({ project }) => project.lead_topic_key === key));
+    for (const target of targets) {
+      if (!target) return refuse('只能交办在做的普通专项负责人');
+      if (target.reason) return refuse(`「${target.project.title}」${target.reason}`);
+    }
     const line = targets.length >= 2 ? `交给管家核对名单，创建${stewardName(input.snap)}` : moreProjects(input.snap);
     return { ...empty, route: route({ where: ROOM }), topicKey: input.butler, line, title: line };
   }
@@ -354,13 +358,15 @@ export function quoted(text: string, quote: QuoteRef | null): string {
   return `> 引用 ${quote.who}：\n${clipped.split('\n').map((l: string) => `> ${l}`).join('\n')}\n\n${body}`;
 }
 
+export const stewardText = (text: string): string => text.trim() || '幕僚长跟进';
+
 /** say 的 payload：话（带引用块）、附件；点了人才带 to（按点的顺序），选了不同的汇总方才带 integrator，引用了才带 quote */
 export function sayPayload(raw: string, files: SayFile[], input: PlanInput, p: Plan): Record<string, unknown> {
   const q: QuoteRef | null = input.quote;
   const entry = input.picks.includes(STEWARD_ENTRY);
   const direct = input.picks.length === 1 && input.snap?.projects.some((x) => x.lead_topic_key === input.picks[0] && x.is_steward);
   let text = entry || direct ? stripMentionsText(raw) : plainMentions(raw);
-  if (entry && !text && !p.blocked && input.picks.length >= 3) text = '幕僚长跟进';
+  if (entry && !p.blocked && input.picks.length >= 3) text = stewardText(text);
   return {
     text: quoted(text, q),
     ...(input.where === 'room' ? { room: true } : {}),
