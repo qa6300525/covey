@@ -92,16 +92,17 @@ ALWAYS = (STRUCTURE,)  # Fallback when no branch base is available to evaluate g
 STRUCTURE_PATHS = re.compile(
     r"^bin/|(?:^|/)__init__\.py$|^covey/core/(?:paths|roster|harness|providers|gateways|butler_tool_specs|extensions)\.py$"
     r"|^covey/app/(?:\w+/)?(?:card_actions|app|unified|assist|track_judge|prompts|project_lead|project_loop|old_paths)\.py$"
+    r"|^covey/app/project/(?:tidy_\w+|project_tidy)\.py$"
     r"|^scripts/(?:code_map|concepts|test_host)\.py$"
     r"|^tests/golden/(?:concepts|midstates|state_writes)\.json$|^tests/(?:test_matrix|test_structure)\.py$"
     r"|^tests/support/source_cache\.py$")
 # Added or removed Python lines test_structure checks across the package.
 STRUCTURE_LINES = re.compile(
     r"^\s*(?:import|from)\s|environ|getenv|env_flag|\bcenv\b|add_argument\(|\benv\.get\("
-    r"|\"kind\"\s*:\s*\"bridge_|\"tag\"\s*:|questions\._[a-z]|sequence\s*\+=|read_object|memstore|principles\.|memory_gate"
+    r"|\"kind\"\s*:\s*\"bridge_|[\"']tag[\"']\s*:|questions\._[a-z]|sequence\s*\+=|read_object|memstore|principles\.|memory_gate"
     r"|Proven|submit_answer|submit_question_feedback|turn_source|patch_card|put_card|track_judge|ask_once|standby"
     r"|claude_once|\"(?:sending|creating|running|submitting|uncertain)\"|[0-9a-f]{8}-[0-9a-f]{4}|\b[RDN][0-9][0-9A-Z]{2,6}\b"
-    r"|^[A-Z_][A-Z0-9_]*\s*[:=]|\bf\"[^\"\n]*\{[^}\n]*\"|\bf'[^'\n]*\{[^}\n]*'")
+    r"|^[A-Z_][A-Z0-9_]*\s*[:=]|\b(?:[rRbBuU]?[fF]|[fF][rRbBuU]?)\"[^\"\n]*\{[^}\n]*\"|\b(?:[rRbBuU]?[fF]|[fF][rRbBuU]?)'[^'\n]*\{[^}\n]*'")
 UNREAD = ("tests/test_map.json",)  # Changes that no test reads.
 # The build machinery runs inside every module, so the map leaves this script out; its tests are:
 SELF, SELF_TESTS = "scripts/test_map.py", "test_test_map"
@@ -110,7 +111,15 @@ FAILED = 20  # Test ids a ledger line names at most, see failed_ids().
 SHM = Path("/dev/shm")  # Default base for test temp files, see test_temp().
 # Loaded by child Python processes during build (it is first on their PYTHONPATH).
 CHILD_HOOK = """\
-import atexit, os, sys
+import atexit, importlib.util, os, sys
+_here = os.path.realpath(os.path.dirname(__file__))
+for _p in list(sys.path):
+    _cand = os.path.join(_p, "sitecustomize.py")
+    if os.path.realpath(_p) != _here and os.path.isfile(_cand):
+        _spec = importlib.util.spec_from_file_location("_orig_sitecustomize", _cand)
+        if _spec and _spec.loader:
+            _spec.loader.exec_module(importlib.util.module_from_spec(_spec))
+        break
 out = os.environ.get("TEST_MAP_CHILD")
 if out and hasattr(sys, "monitoring"):
     mon, ran = sys.monitoring, set()
@@ -382,11 +391,6 @@ def _support_signature() -> str:
     return digest(parts)
 
 
-def _loader_is_unmocked() -> bool:
-    fn = getattr(unittest.TestLoader, "loadTestsFromName", None)
-    return getattr(fn, "__qualname__", "") == "TestLoader.loadTestsFromName"
-
-
 def suite_state(exact: bool = False):
     """The loaded test modules, and what a map built now would record about the suite.
 
@@ -394,7 +398,8 @@ def suite_state(exact: bool = False):
     when ``exact`` is False and ``TestLoader.loadTestsFromName`` is unmocked, cutting discovery from ~13 s
     to <0.05 s across runs and across worktrees while staying 100% identical to real TestLoader output.
     """
-    use_cache = (not exact) and _loader_is_unmocked() and os.environ.get("BRIDGE_TESTS_SLOW") != "1"
+    unmocked = getattr(getattr(unittest.TestLoader, "loadTestsFromName", None), "__qualname__", "") == "TestLoader.loadTestsFromName"
+    use_cache = (not exact) and unmocked and os.environ.get("BRIDGE_TESTS_SLOW") != "1"
     cache_path = _suite_cache_path() if use_cache else None
     cache_ver = f"v1:{sys.version_info[:2]}:{os.environ.get('COVEY_EXTENSIONS', '')}:{os.environ.get('LARK_BRIDGE_EXTENSIONS', '')}"
     by_sha: dict[str, list[str]] = {}
@@ -425,7 +430,7 @@ def suite_state(exact: bool = False):
                     raw = path.read_bytes()
                     text = raw.decode("utf-8", errors="replace")
                     if not DYNAMIC_SUITE_MARKERS.search(text):
-                        content_sha = hashlib.sha256(raw).hexdigest()[:24]
+                        content_sha = hashlib.sha256(raw).hexdigest()
                         stat_idx[skey] = content_sha
                         dirty = True
                 if content_sha and content_sha in by_sha:
@@ -1254,10 +1259,19 @@ def branch_base() -> str | None:
     return best[1] if best else None
 
 
-def guards(diff_spec: str | None = None) -> set[str]:
-    """Whole-tree guard modules selected only when the branch (or explicit ``diff_spec``) touches what they check."""
+def guards(diff_spec: str | None = None, explicit_paths=None) -> set[str]:
+    """Whole-tree guard modules selected only when the branch, ``diff_spec``, or ``explicit_paths`` touches what they check."""
+    explicit = [Path(p).relative_to(REPO).as_posix() if Path(p).is_relative_to(REPO) else str(p)
+                for p in (explicit_paths or ())]
+    base = None
+    new_rev = None
+    kinds: dict[str, str] = {}
+    lines: dict[str, tuple[dict[int, str], dict[int, str]]] = {}
     try:
-        if diff_spec:
+        if explicit:
+            for path in explicit:
+                kinds[path] = "M" if (REPO / path).exists() else "D"
+        elif diff_spec:
             old, _, new = diff_spec.partition("..")
             base = old
             args_end = [new] if new else []
@@ -1265,6 +1279,9 @@ def guards(diff_spec: str | None = None) -> set[str]:
             diff = git("diff", "-U0", "--no-color", "--no-renames", "--no-ext-diff", base, *args_end)
             others = [] if new else git("ls-files", "--others", "--exclude-standard").splitlines()
             new_rev = new or None
+            kinds = {path: kind for kind, path in (line.split("\t", 1) for line in status.splitlines() if "\t" in line)}
+            kinds.update((path, "A") for path in others)
+            lines = parse_diff(diff)
         else:
             base = branch_base()
             if not base:
@@ -1274,13 +1291,13 @@ def guards(diff_spec: str | None = None) -> set[str]:
             diff = git("diff", "-U0", "--no-color", "--no-renames", "--no-ext-diff", base)
             others = git("ls-files", "--others", "--exclude-standard").splitlines()
             new_rev = None
+            kinds = {path: kind for kind, path in (line.split("\t", 1) for line in status.splitlines() if "\t" in line)}
+            kinds.update((path, "A") for path in others)
+            lines = parse_diff(diff)
         named = (REPO / "tests" / "test_structure.py").read_text(errors="replace")
     except (subprocess.CalledProcessError, OSError):
         note(f"no mainline ref to tell this branch's changes by: {', '.join(ALWAYS)} runs")
         return set(ALWAYS)
-    kinds = {path: kind for kind, path in (line.split("\t", 1) for line in status.splitlines() if "\t" in line)}
-    kinds.update((path, "A") for path in others)
-    lines = parse_diff(diff)
     out, why = set(), {}
     for path, kind in sorted(kinds.items()):
         if (is_test(path) and path.endswith(".py") and kind in ("A", "D")) or is_support(path):
@@ -1289,7 +1306,12 @@ def guards(diff_spec: str | None = None) -> set[str]:
         if path.endswith(".md"):
             out |= {STRUCTURE, GLOSSARY}
             why.setdefault(STRUCTURE, f"{path}: Markdown")
+            why.setdefault(GLOSSARY, f"{path}: Markdown")
             continue
+        if path.startswith("covey/") and path.endswith(".py"):
+            # test_glossary checks every string literal under covey/ (even unmapped or brand-new modules).
+            out.add(GLOSSARY)
+            why.setdefault(GLOSSARY, f"{path}: covey Python")
         if not path.startswith(tuple(f"{root}/" for root in DIRS)):
             continue
         relative = path.split("/", 1)[1] if path.startswith("covey/") else path
@@ -1299,14 +1321,29 @@ def guards(diff_spec: str | None = None) -> set[str]:
         elif STRUCTURE_PATHS.search(path) or f"{relative}" in named or (dotted and f"{dotted}" in named):
             reason = "read as a whole or named in its tables"
         elif path.endswith(".py"):
-            removed, added = lines.get(path, ({}, {}))
-            hit = next((text for text in (*removed.values(), *added.values()) if STRUCTURE_LINES.search(text)), None)
-            reason = f"a line it checks: {hit.strip()[:60]}" if hit is not None else None
-            if reason is None and min([*removed, *added] or [10 ** 9]) <= 60:
-                old_end = docstring_end(source(base, path)) if removed else 0
-                new_end = docstring_end(source(new_rev, path)) if added else 0
-                if any(n <= old_end for n in removed) or any(n <= new_end for n in added):
-                    reason = "its module docstring"
+            if explicit and path not in lines:
+                text = source(None, path)
+                hit = next((ln for ln in text.splitlines() if STRUCTURE_LINES.search(ln)), None)
+                if hit is not None:
+                    stripped = hit.strip()
+                    snippet = stripped if len(stripped) <= 60 else stripped[:57] + "..."
+                    reason = f"a line it checks: {snippet}"
+                else:
+                    reason = None
+            else:
+                removed, added = lines.get(path, ({}, {}))
+                hit = next((text for text in (*removed.values(), *added.values()) if STRUCTURE_LINES.search(text)), None)
+                if hit is not None:
+                    stripped = hit.strip()
+                    snippet = stripped if len(stripped) <= 60 else stripped[:57] + "..."
+                    reason = f"a line it checks: {snippet}"
+                else:
+                    reason = None
+                if reason is None and min([*removed, *added] or [10 ** 9]) <= 60:
+                    old_end = docstring_end(source(base, path)) if removed and base else 0
+                    new_end = docstring_end(source(new_rev, path)) if added else 0
+                    if any(n <= old_end for n in removed) or any(n <= new_end for n in added):
+                        reason = "its module docstring"
         else:
             reason = None
         if reason:
@@ -1316,8 +1353,7 @@ def guards(diff_spec: str | None = None) -> set[str]:
         out.add(module)
         why.setdefault(module, f"{path}: named in its source")
     note(f"{STRUCTURE}: " + (why[STRUCTURE] if STRUCTURE in why else "this branch touches nothing it reads, left out")
-         + "".join(f"; {name}: {why[name]}" for name in sorted(why) if name != STRUCTURE)
-         + (f"; {GLOSSARY}: Markdown changed" if GLOSSARY in out else ""))
+         + "".join(f"; {name}: {why[name]}" for name in sorted(why) if name != STRUCTURE))
     return out
 
 
@@ -1353,8 +1389,9 @@ def choose(args, data, state) -> list[str] | None:
     if full:
         note("full suite, no test module maps to: " + " ".join(full))
         return None
-    diff_spec = getattr(args, "diff", None) if not getattr(args, "paths", None) else None
-    picked = sorted((picked | new | guards(diff_spec)) & set(state["modules"]))
+    explicit = getattr(args, "paths", None) or None
+    diff_spec = getattr(args, "diff", None) if not explicit else None
+    picked = sorted((picked | new | guards(diff_spec, explicit_paths=explicit)) & set(state["modules"]))
     note(f"{len(picked)} of {len(state['modules'])} modules, {sum(state['modules'][n] for n in picked)} of "
          f"{sum(state['modules'].values())} tests (map built at {data['built_at']})")
     return picked
@@ -1459,10 +1496,12 @@ def failing(report) -> list[str]:
 
 def start_parent_guard() -> None:
     """Watch inherited parent-liveness pipe fd; if the parent exits/crashes (EOF), kill our own process group."""
-    raw = os.environ.get(PARENT_GUARD_ENV, "")
+    raw = os.environ.pop(PARENT_GUARD_ENV, "")
     if not raw.isdigit():
         return
     fd = int(raw)
+    with contextlib.suppress(OSError):
+        os.set_inheritable(fd, False)
 
     def watch():
         try:
@@ -2031,76 +2070,107 @@ def worker(_args) -> int:
     start_parent_guard()
     test_host.cache_writes(checkouts())
     prepare()
-    # Keep private protocol handles separate from sys.stdout/sys.stderr so test prints never corrupt JSONL framing.
+    # Keep private protocol handles separate from fd 1/2 and sys.stdout/sys.stderr so test prints or
+    # child subprocesses writing to fd 1 can never corrupt JSONL protocol framing.
     proto_in = sys.stdin
-    proto_out = os.fdopen(os.dup(sys.stdout.fileno()), "w", buffering=1)
+    proto_fd = os.dup(1)
+    os.set_inheritable(proto_fd, False)
+    proto_out = os.fdopen(proto_fd, "w", buffering=1)
+    devnull_fd = os.open(os.devnull, os.O_WRONLY)
+    os.set_inheritable(devnull_fd, False)
+    os.dup2(devnull_fd, 1)
+    os.dup2(devnull_fd, 2)
     base_env = os.environ.copy()
     base_sys_path = list(sys.path)
     base_threads = {t.ident for t in threading.enumerate()}
+    base_tombstones = {k for k, v in sys.modules.items() if v is None}
     import logging
     base_log_level = logging.getLogger().level
 
-    for raw in proto_in:
-        raw = raw.strip()
-        if not raw:
-            continue
-        try:
-            req = json.loads(raw)
-        except ValueError:
-            break
-        if req.get("cmd") == "quit":
-            break
-        if req.get("cmd") != "run":
-            continue
-        module_name = req["module"]
-        shard_spec = tuple(req["shard"]) if req.get("shard") else None
-        out_path = req["out"]
-        log_path = req["log"]
-        mod_dir = req["tmpdir"]
-        scope_token = req["scope"]
+    try:
+        for raw in proto_in:
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                req = json.loads(raw)
+            except ValueError:
+                break
+            if req.get("cmd") == "quit":
+                break
+            if req.get("cmd") != "run":
+                continue
+            module_name = req["module"]
+            shard_spec = tuple(req["shard"]) if req.get("shard") else None
+            out_path = req["out"]
+            log_path = req["log"]
+            mod_dir = req["tmpdir"]
+            scope_token = req["scope"]
+            slot_number = req.get("slot")
 
-        tainted = False
-        error_msg = None
-        saved_out, saved_err = sys.stdout, sys.stderr
-        try:
-            os.chdir(REPO)
-            os.environ["TMPDIR"] = tempfile.tempdir = mod_dir
-            os.environ[TEST_SCOPE_ENV] = scope_token
-            with open(log_path, "w") as sink:
-                sys.stdout = sink
-                sys.stderr = sink
-                _execute_module(module_name, out_path, shard_spec=shard_spec, hooks_dir=None)
-        except BaseException as exc:
-            error_msg = f"{type(exc).__name__}: {exc}"
-            tainted = True
-        finally:
-            sys.stdout, sys.stderr = saved_out, saved_err
-            # Reset process state to clean snapshot between modules.
-            with contextlib.suppress(OSError):
+            tainted = False
+            error_msg = None
+            saved_out, saved_err = sys.stdout, sys.stderr
+            try:
                 os.chdir(REPO)
-            os.environ.clear()
-            os.environ.update(base_env)
-            sys.path[:] = base_sys_path
-            tempfile.tempdir = None
-            logging.getLogger().setLevel(base_log_level)
-            # Clear cached form_transitions warnings if any leaked.
-            ft = sys.modules.get("support.form_transitions")
-            if ft is not None and hasattr(ft, "found"):
-                with contextlib.suppress(Exception):
-                    if ft.found:
-                        tainted = True
-                        ft.found.clear()
-            # If the module left behind any non-daemon thread, taint this worker so parent recycles it.
-            lingering = [t for t in threading.enumerate()
-                         if t.ident not in base_threads and t.is_alive() and not t.daemon]
-            if lingering:
+                os.environ["TMPDIR"] = tempfile.tempdir = mod_dir
+                os.environ[TEST_SCOPE_ENV] = scope_token
+                if slot_number is not None:
+                    os.environ[test_host.SLOT_ENV] = str(slot_number)
+                with open(log_path, "w") as sink:
+                    os.dup2(sink.fileno(), 1)
+                    os.dup2(sink.fileno(), 2)
+                    sys.stdout = sink
+                    sys.stderr = sink
+                    try:
+                        _execute_module(module_name, out_path, shard_spec=shard_spec, hooks_dir=None)
+                    finally:
+                        with contextlib.suppress(OSError, ValueError):
+                            sys.stdout.flush()
+                            sys.stderr.flush()
+                        os.dup2(devnull_fd, 1)
+                        os.dup2(devnull_fd, 2)
+            except BaseException as exc:
+                error_msg = f"{type(exc).__name__}: {exc}"
                 tainted = True
-        proto_out.write(json.dumps({"done": True, "tainted": tainted, "error": error_msg}) + "\n")
-        proto_out.flush()
-        if tainted:
-            break
-    with contextlib.suppress(OSError):
-        proto_out.close()
+            finally:
+                sys.stdout, sys.stderr = saved_out, saved_err
+                # Reset process state to clean snapshot between modules.
+                with contextlib.suppress(OSError):
+                    os.chdir(REPO)
+                os.environ.clear()
+                os.environ.update(base_env)
+                sys.path[:] = base_sys_path
+                tempfile.tempdir = None
+                logging.getLogger().setLevel(base_log_level)
+                # Detect leaked sys.modules None tombstones or fast_json global mutations.
+                leaked_tombstones = {k for k, v in sys.modules.items() if v is None} - base_tombstones
+                if leaked_tombstones:
+                    tainted = True
+                fj = sys.modules.get("covey.core.fast_json")
+                if fj is not None and getattr(fj, "HAS_ORJSON", False) and getattr(fj, "_orjson", None) is None:
+                    tainted = True
+                # Clear cached form_transitions warnings if any leaked.
+                ft = sys.modules.get("support.form_transitions")
+                if ft is not None and hasattr(ft, "found"):
+                    with contextlib.suppress(Exception):
+                        if ft.found:
+                            tainted = True
+                            ft.found.clear()
+                # If the module left behind any non-daemon thread, taint this worker so parent recycles it.
+                lingering = [t for t in threading.enumerate()
+                             if t.ident not in base_threads and t.is_alive() and not t.daemon]
+                if lingering:
+                    tainted = True
+            proto_out.write(json.dumps({"done": True, "tainted": tainted, "error": error_msg}) + "\n")
+            proto_out.flush()
+            if tainted:
+                break
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(devnull_fd)
+        with contextlib.suppress(OSError):
+            proto_out.close()
     return 0
 
 

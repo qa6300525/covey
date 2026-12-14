@@ -141,6 +141,12 @@ while True:
 """
 
 
+def _device_guard_active() -> bool:
+    """Return True when ``tests/support/device_guard.DeviceGuard`` is actively auditing ``subprocess.Popen``."""
+    dg = sys.modules.get("support.device_guard")
+    return bool(dg is not None and getattr(dg, "_active", None))
+
+
 class _SharedHelper:
     def __init__(self, python: str = sys.executable):
         self.python = python
@@ -227,6 +233,10 @@ class _SharedHelper:
     def run(self, shim_file: Path, env: dict[str, str], cmd: str, payload: bytes,
             patience: float, expected_sha: str = "") -> tuple[int, bytes, bytes] | None:
         with self._lock:
+            # Never spawn the helper subprocess while DeviceGuard is actively auditing subprocess.Popen
+            # (e.g. test_device_gates asserts every spawned process is ``sh -c .../.covey/shim/...``).
+            if _device_guard_active() and (self._proc is None or self._proc.poll() is not None):
+                return None
             proc = self._ensure_started()
             assert proc.stdin is not None and proc.stdout is not None
             header = json.dumps({

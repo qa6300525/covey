@@ -1342,6 +1342,76 @@ class PersistentWorkerAndHostTest(unittest.TestCase):
             self.assertEqual(warm["tests"], exact["tests"])
             self.assertTrue(cache.exists())
 
+    def test_guards_covers_explicit_paths_glossary_and_structure_patterns(self):
+        # Single-quoted 'tag':, rf f-strings, and tidy_*.py must trigger test_structure;
+        # any covey/**/*.py (even unmapped) must trigger test_glossary; explicit paths must not bypass guards().
+        self.assertIsNotNone(test_map.STRUCTURE_LINES.search("{'tag': 'div'}"))
+        self.assertIsNotNone(test_map.STRUCTURE_LINES.search('rf"a {d[\"k\"]} b"'))
+        self.assertIsNotNone(test_map.STRUCTURE_LINES.search("fr'a {d['k']} b'"))
+        self.assertIsNotNone(test_map.STRUCTURE_PATHS.search("covey/app/project/tidy_facts.py"))
+        with redirect_stderr(io.StringIO()):
+            doc_guards = test_map.guards(explicit_paths=["docs/usage.md"])
+            self.assertIn(test_map.STRUCTURE, doc_guards)
+            self.assertIn(test_map.GLOSSARY, doc_guards)
+            py_guards = test_map.guards(explicit_paths=["covey/core/brand_new_unmapped.py"])
+            self.assertIn(test_map.GLOSSARY, py_guards)
+            tidy_guards = test_map.guards(explicit_paths=["covey/app/project/tidy_facts.py"])
+            self.assertIn(test_map.STRUCTURE, tidy_guards)
+
+    def test_start_parent_guard_clears_env_and_marks_fd_non_inheritable(self):
+        r_fd, w_fd = os.pipe()
+        try:
+            os.set_inheritable(r_fd, True)
+            with mock.patch.dict(os.environ, {test_map.PARENT_GUARD_ENV: str(r_fd)}), \
+                    mock.patch.object(test_map.threading, "Thread") as fake_thread:
+                test_map.start_parent_guard()
+                self.assertNotIn(test_map.PARENT_GUARD_ENV, os.environ)
+                self.assertFalse(os.get_inheritable(r_fd))
+                fake_thread.assert_called_once()
+        finally:
+            os.close(r_fd)
+            os.close(w_fd)
+
+    def test_worker_redirects_os_fd1_and_injects_bridge_test_slot(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            slot_out = root / "slot.txt"
+            (root / "test_worker_fd1.py").write_text(textwrap.dedent(f"""\
+                import os, unittest
+                class T(unittest.TestCase):
+                    def test_fd1_and_slot(self):
+                        os.write(1, b"RAW_FD1_NOISE\\n")
+                        with open({str(slot_out)!r}, "w") as f:
+                            f.write(os.environ.get("BRIDGE_TEST_SLOT", ""))
+            """))
+            out_path = root / "out.jsonl"
+            log_path = root / "out.log"
+            tmpdir = root / "tmp"
+            tmpdir.mkdir()
+            env = dict(os.environ, PYTHONPATH=str(root))
+            proc = subprocess.Popen(
+                [sys.executable, "-B", str(REPO / "scripts" / "test_map.py"), "worker"],
+                cwd=REPO, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            try:
+                req = {"cmd": "run", "module": "test_worker_fd1", "shard": None, "out": str(out_path),
+                       "log": str(log_path), "tmpdir": str(tmpdir), "scope": "s1", "slot": 5}
+                assert proc.stdin is not None and proc.stdout is not None
+                proc.stdin.write(json.dumps(req) + "\n")
+                proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
+                proc.stdin.flush()
+                line = proc.stdout.readline()
+                proc.wait(timeout=15)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+            ack = json.loads(line)
+            self.assertTrue(ack["done"])
+            self.assertFalse(ack["tainted"])
+            self.assertEqual(slot_out.read_text(), "5")
+            self.assertIn("RAW_FD1_NOISE", log_path.read_text())
+
 
 if __name__ == "__main__":
     unittest.main()

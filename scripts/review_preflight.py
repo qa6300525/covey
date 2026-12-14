@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -22,6 +23,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 REPO = Path(__file__).resolve().parents[1]
@@ -42,6 +44,23 @@ CROSS_RELEASE_PATHS = (
     "covey/app/runner_spawn.py",
     "tests/golden/run_dir.json",
 )
+MAX_SHOWN_FILES = 50
+
+
+@dataclass(frozen=True)
+class PreflightOptions:
+    """Configuration for ``preflight()``."""
+
+    base: str | None = None
+    candidate_ref: str | None = None
+    full: bool = False
+    jobs: int | None = None
+    isolated: bool = False
+    cache_dir: Path | None = None
+    web_build: tuple[str, ...] = ()
+    force_web: bool = False
+    live_release: str | Path | None = None
+    verify_baseline_on_miss: bool = False
 
 
 def default_cache_dir() -> Path:
@@ -81,10 +100,12 @@ def changed_files(repo: Path, base_sha: str, head_ref: str | None = None) -> lis
 
 
 def scope_digest(full: bool, modules: list[str] | None = None) -> str:
-    if full or not modules:
+    if full:
         return "full"
-    raw = "\n".join(sorted(set(modules))).encode("utf-8")
-    return "sel-" + hashlib.sha256(raw).hexdigest()[:12]
+    if modules:
+        raw = "\n".join(sorted(set(modules))).encode("utf-8")
+        return "sel-" + hashlib.sha256(raw).hexdigest()[:12]
+    return "diff"
 
 
 def cache_path(cache_dir: Path, base_sha: str, scope_key: str) -> Path:
@@ -93,7 +114,8 @@ def cache_path(cache_dir: Path, base_sha: str, scope_key: str) -> Path:
 
 
 def load_baseline_cache(cache_dir: Path, base_sha: str, scope_key: str) -> dict | None:
-    for key in (scope_key, "full"):
+    keys = ("full",) if scope_key == "full" else (scope_key, "full")
+    for key in keys:
         path = cache_path(cache_dir, base_sha, key)
         if not path.is_file():
             continue
@@ -109,7 +131,7 @@ def load_baseline_cache(cache_dir: Path, base_sha: str, scope_key: str) -> dict 
 def save_baseline_cache(cache_dir: Path, base_sha: str, scope_key: str, payload: dict) -> Path:
     cache_dir.mkdir(parents=True, exist_ok=True)
     path = cache_path(cache_dir, base_sha, scope_key)
-    tmp = path.with_suffix(".tmp")
+    tmp = path.with_suffix(f".tmp.{os.getpid()}.{threading.get_ident()}")
     record = {
         "schema": 1,
         "base_sha": base_sha,
@@ -118,13 +140,18 @@ def save_baseline_cache(cache_dir: Path, base_sha: str, scope_key: str, payload:
         "recorded_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
         **payload,
     }
-    tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        tmp.write_text(json.dumps(record, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    finally:
+        with contextlib.suppress(OSError):
+            if tmp.exists():
+                tmp.unlink()
     return path
 
 
 @contextlib.contextmanager
-def temp_worktree(repo: Path, ref: str, *, link_node_modules: bool = True):
+def temp_worktree(repo: Path, ref: str, link_node_modules: bool = True):
     """Create a detached temporary git worktree for ``ref`` and remove it cleanly on exit."""
     root = Path(tempfile.mkdtemp(prefix="covey-preflight-wt-"))
     wt = root / "tree"
@@ -144,6 +171,24 @@ def temp_worktree(repo: Path, ref: str, *, link_node_modules: bool = True):
             subprocess.run(["git", "-C", str(repo), "worktree", "remove", "--force", str(wt)],
                            capture_output=True, text=True, timeout=60)
         shutil.rmtree(root, ignore_errors=True)
+
+
+def select_modules_for_diff(tree: Path, base_sha: str) -> list[str] | None:
+    """Ask ``scripts/test_map.py select --diff <base_sha>`` which modules apply. None means full suite."""
+    env = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+    cmd = [sys.executable, "-B", str(tree / "scripts" / "test_map.py"), "select", "--diff", base_sha]
+    proc = subprocess.run(cmd, cwd=tree, env=env, capture_output=True, text=True, timeout=120)
+    if proc.returncode != 0:
+        return None
+    line = proc.stdout.strip()
+    if "-k '" not in line:
+        return None
+    modules: list[str] = []
+    for chunk in line.split("-k '")[1:]:
+        token = chunk.split("'", 1)[0]
+        if token.endswith(".*"):
+            modules.append(token[:-2])
+    return sorted(set(modules))
 
 
 def run_python_tests(tree: Path, *, base_sha: str | None = None, full: bool = False,
@@ -184,7 +229,7 @@ def run_python_tests(tree: Path, *, base_sha: str | None = None, full: bool = Fa
     }
 
 
-def run_web_checks(tree: Path, *, build_targets: tuple[str, ...] = ()) -> dict:
+def run_web_checks(tree: Path, build_targets: tuple[str, ...] = ()) -> dict:
     t0 = time.perf_counter()
     scripts_dir = tree / "web" / "scripts"
     test_files = sorted(str(p) for p in scripts_dir.glob("*.test.mjs")) if scripts_dir.is_dir() else []
@@ -209,18 +254,74 @@ def run_web_checks(tree: Path, *, build_targets: tuple[str, ...] = ()) -> dict:
     return {"ok": ok, "wall_seconds": round(time.perf_counter() - t0, 2), "steps": steps}
 
 
-def run_cross_release(tree: Path, live_release: Path) -> dict:
+def _resolve_cross_release_ref(tree: Path, live_release: str | Path) -> str:
+    """Resolve ``live_release`` (git ref, release directory named by SHA, or git checkout) to a git ref."""
+    raw = str(live_release).strip()
+    path = Path(raw)
+    if path.exists():
+        if (path / ".git").exists():
+            with contextlib.suppress(subprocess.SubprocessError):
+                return git_out(path, "rev-parse", "HEAD")
+        candidate = path.name
+        proc = subprocess.run(["git", "-C", str(tree), "rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}"],
+                              capture_output=True, text=True, timeout=30)
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    return raw
+
+
+def _cross_release_out_dir(tree: Path) -> Path:
+    """Pick a temporary output directory outside checkout, $HOME and /tmp as required by cross_release.py."""
+    home = Path.home().resolve()
+    tree_resolved = tree.resolve()
+    tmp_resolved = Path("/tmp").resolve()
+    candidates = []
+    for env_key in ("COVEY_DATA_HOME", "LARK_BRIDGE_DATA_HOME"):
+        val = os.environ.get(env_key)
+        if val:
+            candidates.append(Path(val).resolve() / "tmp")
+    candidates.append(Path(tempfile.gettempdir()).resolve())
+    for base in candidates:
+        if any(base == bad or base.is_relative_to(bad) for bad in (home, tree_resolved, tmp_resolved)):
+            continue
+        base.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix=f"covey-xrel-{os.getpid()}-", dir=str(base)))
+    return Path(tempfile.mkdtemp(prefix=f"covey-xrel-{os.getpid()}-"))
+
+
+def run_cross_release(tree: Path, live_release: str | Path, jobs: int | None = None) -> dict:
     t0 = time.perf_counter()
     script = tree / "scripts" / "cross_release.py"
     if not script.is_file():
         return {"ok": True, "skipped": True, "reason": "scripts/cross_release.py absent", "wall_seconds": 0.0}
-    p = subprocess.run([sys.executable, "-B", str(script), str(live_release)], cwd=tree,
-                       capture_output=True, text=True, timeout=300)
-    return {
-        "ok": p.returncode == 0,
-        "wall_seconds": round(time.perf_counter() - t0, 2),
-        "tail": "\n".join((p.stdout + "\n" + p.stderr).strip().splitlines()[-15:]),
-    }
+    if not Path("/proc").is_dir():
+        return {"ok": True, "skipped": True, "reason": "cross_release.py requires Linux /proc", "wall_seconds": 0.0}
+    old_ref = _resolve_cross_release_ref(tree, live_release)
+    out_dir = _cross_release_out_dir(tree)
+    try:
+        run_cmd = [sys.executable, "-B", str(script), "run", "--old", old_ref, "--out", str(out_dir)]
+        if jobs:
+            run_cmd.extend(["--jobs", str(jobs)])
+        p_run = subprocess.run(run_cmd, cwd=tree, capture_output=True, text=True, timeout=600)
+        if p_run.returncode != 0:
+            return {
+                "ok": False,
+                "stage": "run",
+                "old_ref": old_ref,
+                "wall_seconds": round(time.perf_counter() - t0, 2),
+                "tail": "\n".join((p_run.stdout + "\n" + p_run.stderr).strip().splitlines()[-15:]),
+            }
+        cmp_cmd = [sys.executable, "-B", str(script), "compare", str(out_dir)]
+        p_cmp = subprocess.run(cmp_cmd, cwd=tree, capture_output=True, text=True, timeout=120)
+        return {
+            "ok": p_cmp.returncode == 0,
+            "stage": "compare",
+            "old_ref": old_ref,
+            "wall_seconds": round(time.perf_counter() - t0, 2),
+            "tail": "\n".join((p_cmp.stdout + "\n" + p_cmp.stderr).strip().splitlines()[-15:]),
+        }
+    finally:
+        shutil.rmtree(out_dir, ignore_errors=True)
 
 
 def needs_web(files: list[str]) -> bool:
@@ -231,28 +332,38 @@ def needs_cross_release(files: list[str]) -> bool:
     return any(f in CROSS_RELEASE_PATHS for f in files)
 
 
-def preflight(repo: Path, *, base: str | None = None, candidate_ref: str | None = None,
-              full: bool = False, jobs: int | None = None, isolated: bool = False,
-              cache_dir: Path | None = None, web_build: tuple[str, ...] = (),
-              force_web: bool = False, live_release: Path | None = None,
-              verify_baseline_on_miss: bool = False) -> dict:
+def _format_changed_files(files: list[str]) -> tuple[list[str], bool]:
+    if len(files) <= MAX_SHOWN_FILES:
+        return list(files), False
+    omitted = len(files) - MAX_SHOWN_FILES
+    return [*files[:MAX_SHOWN_FILES], f"... (+{omitted} more files truncated)"], True
+
+
+def preflight(repo: Path, options: PreflightOptions | None = None) -> dict:
+    opts = options or PreflightOptions()
     t0 = time.perf_counter()
-    cache_root = cache_dir or default_cache_dir()
-    base_sha = resolve_base(repo, base)
-    files = changed_files(repo, base_sha, candidate_ref)
-    scope_key = scope_digest(full)
-    cached_base = load_baseline_cache(cache_root, base_sha, scope_key)
+    cache_root = opts.cache_dir or default_cache_dir()
+    base_sha = resolve_base(repo, opts.base)
+    files = changed_files(repo, base_sha, opts.candidate_ref)
 
-    run_web = force_web or needs_web(files)
-    run_xrel = bool(live_release) and needs_cross_release(files)
+    run_web = opts.force_web or needs_web(files)
+    run_xrel = bool(opts.live_release) and needs_cross_release(files)
 
-    ctx_mgr = temp_worktree(repo, candidate_ref) if candidate_ref else contextlib.nullcontext(repo)
+    selected_modules: list[str] | None = None
+    ctx_mgr = temp_worktree(repo, opts.candidate_ref) if opts.candidate_ref else contextlib.nullcontext(repo)
     with ctx_mgr as target_tree:
+        if not opts.full:
+            selected_modules = select_modules_for_diff(target_tree, base_sha)
+        effective_full = opts.full or (selected_modules is None)
+        scope_key = scope_digest(effective_full, selected_modules)
+        cached_base = load_baseline_cache(cache_root, base_sha, scope_key)
+
         with ThreadPoolExecutor(max_workers=3) as pool:
-            f_py = pool.submit(run_python_tests, target_tree, base_sha=base_sha if not full else None,
-                               full=full, jobs=jobs, isolated=isolated)
-            f_web = pool.submit(run_web_checks, target_tree, build_targets=web_build) if run_web else None
-            f_xrel = pool.submit(run_cross_release, target_tree, live_release) if run_xrel else None
+            f_py = pool.submit(run_python_tests, target_tree, base_sha=base_sha if not effective_full else None,
+                               full=effective_full, modules=selected_modules if not effective_full else None,
+                               jobs=opts.jobs, isolated=opts.isolated)
+            f_web = pool.submit(run_web_checks, target_tree, opts.web_build) if run_web else None
+            f_xrel = pool.submit(run_cross_release, target_tree, opts.live_release, opts.jobs) if run_xrel else None
 
             py_res = f_py.result()
             web_res = f_web.result() if f_web else {"ok": True, "skipped": True, "reason": "no web/ changes", "wall_seconds": 0.0}
@@ -264,27 +375,38 @@ def preflight(repo: Path, *, base: str | None = None, candidate_ref: str | None 
                         "cache_file": cached_base["cache_file"], "matched_scope": cached_base["matched_scope"]}
     elif not py_res["ok"] and py_res["failing_modules"]:
         # Targeted baseline verification ONLY on the candidate's failing modules.
-        with temp_worktree(repo, base_sha, link_node_modules=False) as base_tree:
-            targeted = run_python_tests(base_tree, modules=py_res["failing_modules"], jobs=jobs, isolated=isolated)
+        with temp_worktree(repo, base_sha, False) as base_tree:
+            targeted = run_python_tests(base_tree, modules=py_res["failing_modules"], jobs=opts.jobs, isolated=opts.isolated)
         baseline_res = {"source": "targeted_diff", "modules": py_res["failing_modules"], **targeted}
-    elif verify_baseline_on_miss:
-        with temp_worktree(repo, base_sha, link_node_modules=False) as base_tree:
-            base_run = run_python_tests(base_tree, full=full, jobs=jobs, isolated=isolated)
-        if base_run["ok"]:
-            saved = save_baseline_cache(cache_root, base_sha, scope_key,
-                                        {"ok": True, "wall_seconds": base_run["wall_seconds"]})
-            base_run["cache_file"] = str(saved)
-        baseline_res = {"source": "fresh_run", **base_run}
+    elif opts.verify_baseline_on_miss:
+        if not effective_full and not selected_modules:
+            baseline_res = {"source": "skipped_empty_scope", "ok": True, "wall_seconds": 0.0}
+        else:
+            with temp_worktree(repo, base_sha, False) as base_tree:
+                base_run = run_python_tests(
+                    base_tree,
+                    full=effective_full,
+                    modules=None if effective_full else selected_modules,
+                    jobs=opts.jobs,
+                    isolated=opts.isolated,
+                )
+            if base_run["ok"] and (effective_full or selected_modules):
+                saved = save_baseline_cache(cache_root, base_sha, scope_key,
+                                            {"ok": True, "wall_seconds": base_run["wall_seconds"]})
+                base_run["cache_file"] = str(saved)
+            baseline_res = {"source": "fresh_run", **base_run}
     else:
         baseline_res = {"source": "skipped_candidate_green", "ok": True, "wall_seconds": 0.0}
 
     overall_ok = bool(py_res["ok"] and web_res["ok"] and xrel_res["ok"])
+    shown_files, files_truncated = _format_changed_files(files)
     return {
         "ok": overall_ok,
         "base_sha": base_sha,
-        "candidate_ref": candidate_ref or "WORKTREE",
+        "candidate_ref": opts.candidate_ref or "WORKTREE",
         "changed_files_count": len(files),
-        "changed_files": files[:50],
+        "changed_files_truncated": files_truncated,
+        "changed_files": shown_files,
         "wall_seconds": round(time.perf_counter() - t0, 2),
         "python": py_res,
         "web": web_res,
@@ -297,7 +419,7 @@ def cmd_baseline_record(args) -> int:
     repo = Path(args.repo).resolve()
     sha = git_out(repo, "rev-parse", "--verify", f"{args.ref}^{{commit}}")
     cache_root = Path(args.cache_dir) if args.cache_dir else default_cache_dir()
-    with temp_worktree(repo, sha, link_node_modules=False) as tree:
+    with temp_worktree(repo, sha, False) as tree:
         res = run_python_tests(tree, full=True, jobs=args.jobs, isolated=args.isolated)
     if res["ok"]:
         saved = save_baseline_cache(cache_root, sha, "full", {"ok": True, "wall_seconds": res["wall_seconds"]})
@@ -309,8 +431,7 @@ def cmd_baseline_record(args) -> int:
 def cmd_run(args) -> int:
     repo = Path(args.repo).resolve()
     web_build = tuple(t.strip() for t in (args.web_build or "").split(",") if t.strip())
-    report = preflight(
-        repo,
+    options = PreflightOptions(
         base=args.base,
         candidate_ref=args.candidate,
         full=args.full,
@@ -319,9 +440,10 @@ def cmd_run(args) -> int:
         cache_dir=Path(args.cache_dir) if args.cache_dir else None,
         web_build=web_build,
         force_web=args.force_web,
-        live_release=Path(args.live_release) if args.live_release else None,
+        live_release=args.live_release,
         verify_baseline_on_miss=args.verify_baseline,
     )
+    report = preflight(repo, options)
     print(json.dumps(report, ensure_ascii=False, indent=2))
     return 0 if report["ok"] else 1
 
@@ -338,15 +460,15 @@ def main(argv: list[str] | None = None) -> int:
     run_p.add_argument("--jobs", type=int, default=test_host.JOBS, help="parallel test workers")
     run_p.add_argument("--isolated", action="store_true", help="disable persistent worker pool")
     run_p.add_argument("--cache-dir", help="baseline snapshot cache directory")
-    run_p.add_argument("--web-build", default="", help="comma-separated npm build scripts under web/client when web/ changed")
+    run_p.add_argument("--web-build", default="", help="comma-separated npm run targets under web/client (e.g. build)")
     run_p.add_argument("--force-web", action="store_true", help="run web checks even if web/ did not change")
-    run_p.add_argument("--live-release", help="live release directory for conditional scripts/cross_release.py")
-    run_p.add_argument("--verify-baseline", action="store_true", help="run and cache base_sha on cache miss even when candidate is green")
+    run_p.add_argument("--live-release", help="live release ref or checkout path for conditional cross_release.py")
+    run_p.add_argument("--verify-baseline", action="store_true", help="run baseline check on cache miss even if candidate passes")
     run_p.set_defaults(func=cmd_run)
 
-    rec_p = sub.add_parser("baseline-record", help="run full suite on a baseline commit and cache green proof")
+    rec_p = sub.add_parser("record-baseline", help="run full suite on a commit and save green baseline snapshot cache")
+    rec_p.add_argument("ref", help="commit/ref to verify and cache")
     rec_p.add_argument("--repo", default=str(REPO), help="repository checkout path")
-    rec_p.add_argument("--ref", default="HEAD", help="baseline commit/ref to verify and cache")
     rec_p.add_argument("--jobs", type=int, default=test_host.JOBS, help="parallel test workers")
     rec_p.add_argument("--isolated", action="store_true", help="disable persistent worker pool")
     rec_p.add_argument("--cache-dir", help="baseline snapshot cache directory")

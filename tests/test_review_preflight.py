@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import importlib.util
-import json
 import os
 from pathlib import Path
 import shutil
@@ -16,6 +15,7 @@ from support import REPO
 
 _spec = importlib.util.spec_from_file_location("review_preflight_script", REPO / "scripts" / "review_preflight.py")
 rp = importlib.util.module_from_spec(_spec)
+sys.modules[_spec.name] = rp
 _spec.loader.exec_module(rp)
 
 
@@ -34,6 +34,76 @@ class CacheAndGatingTests(unittest.TestCase):
         self.assertEqual(hit["matched_scope"], "full")
         self.assertEqual(hit["wall_seconds"], 42.5)
 
+    def test_scope_digest_never_returns_full_for_non_full_run(self):
+        self.assertEqual(rp.scope_digest(True), "full")
+        self.assertEqual(rp.scope_digest(True, ["test_a"]), "full")
+        self.assertEqual(rp.scope_digest(False, None), "diff")
+        self.assertEqual(rp.scope_digest(False, []), "diff")
+        sel = rp.scope_digest(False, ["test_b", "test_a"])
+        self.assertTrue(sel.startswith("sel-"))
+        self.assertEqual(sel, rp.scope_digest(False, ["test_a", "test_b"]))
+
+    def test_verify_baseline_without_full_never_pollutes_full_cache(self):
+        sha = "d" * 40
+        calls = []
+
+        def fake_py(tree, **kw):
+            calls.append(kw)
+            return {"ok": True, "wall_seconds": 1.0, "failing_modules": []}
+
+        @rp.contextlib.contextmanager
+        def fake_wt(repo, ref, link_node_modules=True):
+            yield repo
+
+        # Empty diff-selected modules: must NOT write a "full" cache file.
+        with (
+            mock.patch.object(rp, "resolve_base", return_value=sha),
+            mock.patch.object(rp, "changed_files", return_value=[]),
+            mock.patch.object(rp, "select_modules_for_diff", return_value=[]),
+            mock.patch.object(rp, "run_python_tests", side_effect=fake_py),
+            mock.patch.object(rp, "temp_worktree", side_effect=fake_wt),
+        ):
+            report = rp.preflight(REPO, rp.PreflightOptions(base=sha, cache_dir=self.root, verify_baseline_on_miss=True))
+        self.assertEqual(report["baseline"]["source"], "skipped_empty_scope")
+        self.assertIsNone(rp.load_baseline_cache(self.root, sha, "full"))
+        self.assertEqual(list(self.root.glob("*.json")), [])
+
+        # Non-empty selected subset: writes sel-<hash> cache only, never "full".
+        calls.clear()
+        with (
+            mock.patch.object(rp, "resolve_base", return_value=sha),
+            mock.patch.object(rp, "changed_files", return_value=["covey/app/steward.py"]),
+            mock.patch.object(rp, "select_modules_for_diff", return_value=["test_alpha"]),
+            mock.patch.object(rp, "run_python_tests", side_effect=fake_py),
+            mock.patch.object(rp, "temp_worktree", side_effect=fake_wt),
+        ):
+            report = rp.preflight(REPO, rp.PreflightOptions(base=sha, cache_dir=self.root, verify_baseline_on_miss=True))
+        self.assertEqual(report["baseline"]["source"], "fresh_run")
+        self.assertIsNone(rp.load_baseline_cache(self.root, sha, "full"))
+        self.assertIsNotNone(rp.load_baseline_cache(self.root, sha, rp.scope_digest(False, ["test_alpha"])))
+        self.assertEqual(calls[1]["modules"], ["test_alpha"])
+        self.assertFalse(calls[1]["full"])
+
+    def test_run_cross_release_invokes_run_and_compare_subcommands(self):
+        seen_cmds = []
+
+        def fake_run(cmd, **kw):
+            seen_cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="all equal\n", stderr="")
+
+        with (
+            mock.patch.object(rp.Path, "is_dir", return_value=True),
+            mock.patch.object(rp, "_cross_release_out_dir", return_value=self.root / "xrel-out"),
+            mock.patch.object(rp.subprocess, "run", side_effect=fake_run),
+        ):
+            res = rp.run_cross_release(REPO, "origin/cmy/main", jobs=4)
+        self.assertTrue(res["ok"])
+        self.assertEqual(len(seen_cmds), 2)
+        self.assertEqual(seen_cmds[0][3:6], ["run", "--old", "origin/cmy/main"])
+        self.assertIn("--out", seen_cmds[0])
+        self.assertIn("--jobs", seen_cmds[0])
+        self.assertEqual(seen_cmds[1][3], "compare")
+
     def test_conditional_web_and_cross_release_gates(self):
         self.assertFalse(rp.needs_web(["covey/core/state.py", "tests/test_state.py"]))
         self.assertTrue(rp.needs_web(["web/client/src/cv/room.ts"]))
@@ -44,18 +114,22 @@ class CacheAndGatingTests(unittest.TestCase):
     def test_preflight_uses_cache_and_skips_unrelated_stages(self):
         sha = "b" * 40
         rp.save_baseline_cache(self.root, sha, "full", {"ok": True, "wall_seconds": 30.0})
+        many_files = [f"covey/app/m{i}.py" for i in range(60)]
         with (
             mock.patch.object(rp, "resolve_base", return_value=sha),
-            mock.patch.object(rp, "changed_files", return_value=["covey/app/steward.py"]),
+            mock.patch.object(rp, "changed_files", return_value=many_files),
+            mock.patch.object(rp, "select_modules_for_diff", return_value=["test_steward"]),
             mock.patch.object(rp, "run_python_tests", return_value={"ok": True, "wall_seconds": 4.2, "failing_modules": []}) as py_run,
             mock.patch.object(rp, "run_web_checks") as web_run,
             mock.patch.object(rp, "run_cross_release") as xrel_run,
         ):
-            report = rp.preflight(REPO, base=sha, cache_dir=self.root, live_release=self.root)
+            report = rp.preflight(REPO, rp.PreflightOptions(base=sha, cache_dir=self.root, live_release=self.root))
         self.assertTrue(report["ok"])
         self.assertEqual(report["baseline"]["source"], "cache")
         self.assertTrue(report["web"]["skipped"])
         self.assertTrue(report["cross_release"]["skipped"])
+        self.assertTrue(report["changed_files_truncated"])
+        self.assertIn("+10 more files truncated", report["changed_files"][-1])
         py_run.assert_called_once()
         web_run.assert_not_called()
         xrel_run.assert_not_called()
@@ -66,22 +140,21 @@ class CacheAndGatingTests(unittest.TestCase):
 
         def fake_py(tree, **kw):
             calls.append(kw)
-            if kw.get("modules"):
-                return {"ok": False, "wall_seconds": 1.1, "failing_modules": ["test_alpha"]}
-            return {"ok": False, "wall_seconds": 3.2, "failing_modules": ["test_alpha"]}
+            return {"ok": False, "wall_seconds": 1.1, "failing_modules": ["test_alpha"]}
 
         @rp.contextlib.contextmanager
-        def fake_wt(repo, ref, **kw):
+        def fake_wt(repo, ref, link_node_modules=True):
             yield repo
 
         with (
             mock.patch.object(rp, "resolve_base", return_value=sha),
             mock.patch.object(rp, "changed_files", return_value=["covey/app/steward.py", "web/scripts/a.test.mjs"]),
+            mock.patch.object(rp, "select_modules_for_diff", return_value=["test_alpha"]),
             mock.patch.object(rp, "run_python_tests", side_effect=fake_py),
             mock.patch.object(rp, "run_web_checks", return_value={"ok": True, "wall_seconds": 0.8, "steps": []}) as web_run,
             mock.patch.object(rp, "temp_worktree", side_effect=fake_wt),
         ):
-            report = rp.preflight(REPO, base=sha, cache_dir=self.root)
+            report = rp.preflight(REPO, rp.PreflightOptions(base=sha, cache_dir=self.root))
         self.assertFalse(report["ok"])
         self.assertEqual(report["baseline"]["source"], "targeted_diff")
         self.assertEqual(report["baseline"]["modules"], ["test_alpha"])

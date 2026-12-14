@@ -30,6 +30,16 @@ def loads(data: bytes | bytearray | memoryview | str) -> Any:
     return json.loads(data)
 
 
+def _stringify_keys(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(k): _stringify_keys(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_stringify_keys(item) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_stringify_keys(item) for item in value)
+    return value
+
+
 def dumps_bytes(
     value: Any,
     *,
@@ -49,14 +59,26 @@ def dumps_bytes(
         except TypeError:
             # Fallback for >64-bit integers or custom types handled differently by stdlib json.
             pass
-    text = json.dumps(
-        value,
-        ensure_ascii=False,
-        indent=2 if indent else None,
-        sort_keys=sort_keys,
-        separators=None if indent else (",", ":"),
-        default=default,
-    )
+    try:
+        text = json.dumps(
+            value,
+            ensure_ascii=False,
+            indent=2 if indent else None,
+            sort_keys=sort_keys,
+            separators=None if indent else (",", ":"),
+            default=default,
+        )
+    except TypeError:
+        if not sort_keys:
+            raise
+        text = json.dumps(
+            _stringify_keys(value),
+            ensure_ascii=False,
+            indent=2 if indent else None,
+            sort_keys=True,
+            separators=None if indent else (",", ":"),
+            default=default,
+        )
     return text.encode("utf-8")
 
 
