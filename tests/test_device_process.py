@@ -534,6 +534,7 @@ class PatienceTest(DeviceCase):
         began = time.monotonic()
         self.lose_the_device(process)
         self.assertEqual(process.wait(15), dl.LOST)
+        self.assertEqual(process.lost_after, 2.5)
         self.assertGreaterEqual(time.monotonic() - began, 2.0)
         self.device.faults.fail_count = 0
 

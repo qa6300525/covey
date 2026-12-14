@@ -290,7 +290,7 @@ class DeviceProcess:
         self._eof = False
         self._stdin_closed = False
         self._down_total = 0.0
-        self._down_at = time.monotonic()
+        self._down_at = None
         self._up_at = None
         self.lost = False
         self.gone = ""
@@ -401,6 +401,7 @@ class DeviceProcess:
             raise DeviceSpawnError("device %s: %s" % (self.alias, exc)) from exc
         except (dt.DeviceError, OSError) as exc:
             log.info("device %s: first attach failed: %s", self.alias, exc)
+            self._mark_down()
             return
         self._mark_up(attachment)
         self._first = attachment
@@ -874,10 +875,10 @@ class DeviceProcess:
         with self._cond:
             now = time.monotonic()
             if self._down_at is not None:
-                self._down_total += now - self._down_at
-                self._down_at = None
                 if self._up_at is not None:
+                    self._down_total += now - self._down_at
                     self.reconnects += 1
+                self._down_at = None
             self._up_at = now
             self._att = attachment
             self._state = "up"

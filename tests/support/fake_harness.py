@@ -60,6 +60,7 @@ def main():
     emit({"ready": os.getpid(), "cwd": os.getcwd(), "task_dir": os.environ.get("COVEY_TASK_DIR", ""),
           "var": os.environ.get("FAKE_VAR"), "home": os.environ.get("HOME")})
     number, next_at, reading = 0, time.time(), True
+    inbuf = bytearray()
     while True:
         if deadline is not None and time.monotonic() >= deadline:
             return 0
@@ -67,13 +68,28 @@ def main():
         if args.count and not counting and not args.stay:
             return 0  # The count is done: end like an Agent that finished its turn.
         timeout = max(0.0, next_at - time.time()) if counting else 0.2
-        if reading and select.select([0], [], [], timeout)[0]:
-            line = sys.stdin.buffer.readline()
-            if not line:
-                reading = False
-                if not args.count and not args.stay:
-                    return 0
-                continue
+        if reading and (b"\n" in inbuf or select.select([0], [], [], timeout)[0]):
+            if b"\n" not in inbuf:
+                chunk = os.read(0, 65536)
+                if not chunk:
+                    reading = False
+                    if not inbuf:
+                        if not args.count and not args.stay:
+                            return 0
+                        continue
+                    line = bytes(inbuf)
+                    inbuf.clear()
+                else:
+                    inbuf.extend(chunk)
+                    if b"\n" not in inbuf:
+                        continue
+                    idx = inbuf.index(b"\n")
+                    line = bytes(inbuf[:idx + 1])
+                    del inbuf[:idx + 1]
+            else:
+                idx = inbuf.index(b"\n")
+                line = bytes(inbuf[:idx + 1])
+                del inbuf[:idx + 1]
             text = line.decode("utf-8", "replace").rstrip("\n")
             try:
                 command = json.loads(text)

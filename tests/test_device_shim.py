@@ -206,7 +206,11 @@ class SpawnTest(ShimCase):
 
     @staticmethod
     def pid_parent(pid):
-        return int(Path("/proc/%d/stat" % pid).read_text().rsplit(")", 1)[1].split()[1])
+        if Path("/proc").is_dir():
+            return int(Path("/proc/%d/stat" % pid).read_text().rsplit(")", 1)[1].split()[1])
+        out = subprocess.run(["ps", "-o", "ppid=", "-p", str(pid)], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True, timeout=5).stdout.strip()
+        return int(out)
 
     def test_the_agent_gets_cwd_env_and_the_task_dir_marker(self):
         work = self.home / "work"

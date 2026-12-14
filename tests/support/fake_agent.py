@@ -28,6 +28,7 @@ def main():
 
     emit({"ready": os.getpid()})
     number, next_at, reading = 0, time.time(), True
+    inbuf = bytearray()
     while True:
         if deadline is not None and time.monotonic() >= deadline:
             return 0
@@ -36,11 +37,26 @@ def main():
         if not reading and not args.count:
             return 0
         wait = max(0.0, next_at - time.time()) if args.count else 0.2
-        if reading and select.select([0], [], [], wait)[0]:
-            line = sys.stdin.buffer.readline()
-            if not line:
-                reading = False
-                continue
+        if reading and (b"\n" in inbuf or select.select([0], [], [], wait)[0]):
+            if b"\n" not in inbuf:
+                chunk = os.read(0, 65536)
+                if not chunk:
+                    reading = False
+                    if not inbuf:
+                        continue
+                    line = bytes(inbuf)
+                    inbuf.clear()
+                else:
+                    inbuf.extend(chunk)
+                    if b"\n" not in inbuf:
+                        continue
+                    idx = inbuf.index(b"\n")
+                    line = bytes(inbuf[:idx + 1])
+                    del inbuf[:idx + 1]
+            else:
+                idx = inbuf.index(b"\n")
+                line = bytes(inbuf[:idx + 1])
+                del inbuf[:idx + 1]
             text = line.decode("utf-8", "replace").rstrip("\n")
             try:
                 command = json.loads(text)
