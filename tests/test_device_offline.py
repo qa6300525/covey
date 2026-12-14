@@ -163,8 +163,14 @@ class MonitorTest(unittest.TestCase):
 
 
 class LinkCase(DeviceCase):
-    """A topic's turn on the fake device; the backoff is short and the patience a second and a half."""
-    patience, waiting = 1.5, 6.0
+    """A topic's turn on the fake device; the backoff is short and the patience half a second."""
+    patience, waiting = 0.5, 2.5
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.object(dl, "BACKOFF", (0.03, 0.05, 0.08))
+        p.start()
+        self.addCleanup(p.stop)
 
     def topic_ctx(self, topic="topic-1"):
         return self.ctx(topic_id=topic)
@@ -211,7 +217,7 @@ class OfflineTest(LinkCase):
         process = self.agent("--count", "400", "--delay", "0.05", ctx=self.topic_ctx())
         process.set_hold(waiting.is_set)
         self.lose(process)
-        time.sleep(self.patience + 1.0)  # Past the 1.5 s of an ordinary turn.
+        time.sleep(self.patience + 0.35)  # Past the 0.5 s of an ordinary turn.
         self.assertFalse(process.lost)
         self.assertTrue(process.details()["holding"])
         text = status_summary(TaskMonitor(self.job_of(process), self.root / "cp.json", lambda _: None, lambda **r: None,
@@ -252,12 +258,12 @@ class OfflineTest(LinkCase):
         self.assertEqual(device_reap.previous_task(self.state, "gpu1", "topic-1"), {})
 
     def test_the_longer_patience_runs_out_too_and_is_the_one_the_card_names(self):
-        self.link.waiting_patience = 2.5
+        self.link.waiting_patience = 2.05
         process = self.agent("--count", "4000", "--delay", "0.05", ctx=self.topic_ctx())
         process.set_hold(lambda: True)
         self.lose(process)
         self.assertTrue(wait_for(lambda: process.lost, timeout=15))
-        self.assertEqual(process.details()["limit_seconds"], 2.5)
+        self.assertEqual(process.details()["limit_seconds"], 2.05)
         record = {"device": "gpu1", "status": "interrupted", "interrupted_by": "device_lost",
                   "device_state": process.details()}
         self.assertIn("失联超过 2 秒", turn_words.device_interrupted(record))

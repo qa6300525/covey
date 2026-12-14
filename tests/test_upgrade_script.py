@@ -6,6 +6,9 @@ after a deploy that went through. One test runs the real deploy_bridge.sh --chec
 one short-lived bash, Python and git child under TMPDIR; nothing touches the network."""
 from __future__ import annotations
 
+import contextlib
+import importlib.util
+import io
 import json
 import os
 import shutil
@@ -17,6 +20,10 @@ from pathlib import Path
 from support import REPO
 
 from covey.service.manager import runtime_environment
+
+_spec = importlib.util.spec_from_file_location("upgrade_script", REPO / "scripts" / "upgrade.py")
+upgrade_script = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(upgrade_script)
 
 UPGRADE = REPO / "scripts" / "upgrade.sh"
 APP = "cli_up"
@@ -48,28 +55,62 @@ def git(cwd, *argv):
     return done.stdout.strip()
 
 
+def _in_process_fake_deploy(deploy_args, deploy_env):
+    check = "--check-only" in deploy_args
+    with open(deploy_env["FAKE_DEPLOY_LOG"], "a") as log:
+        log.write(json.dumps({"argv": list(deploy_args), "env": dict(deploy_env)}) + "\n")
+    ans_path = deploy_env.get("FAKE_DEPLOY_ANSWER")
+    answers = json.loads(Path(ans_path).read_text()) if ans_path else {}
+    code, result = answers.get("check" if check else "deploy", [0, {"ok": True}])
+    if not check and code == 0:
+        result = {"release": "/absolute/releases/" + deploy_args[deploy_args.index("--commit") + 1],
+                  "post": {"generation": 8}, **result}
+    return code, result
+
+
 class UpgradeCase(unittest.TestCase):
     deploy_script = FAKE_DEPLOY
+    use_subprocess = False
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._tmpl = Path(tempfile.mkdtemp(prefix="upgrade-tmpl-"))
+        cls.addClassCleanup(shutil.rmtree, cls._tmpl, ignore_errors=True)
+        origin = cls._tmpl / "origin.git"
+        checkout = cls._tmpl / "covey"
+        other = cls._tmpl / "other"
+        git(cls._tmpl, "init", "-q", "--bare", "-b", "main", str(origin))
+        checkout.mkdir()
+        cls._lay_out_template(checkout)
+        git(checkout, "init", "-q", "-b", "main")
+        git(checkout, "add", "-A")
+        git(checkout, "commit", "-q", "-m", "first")
+        git(checkout, "remote", "add", "origin", str(origin))
+        git(checkout, "push", "-q", "-u", "origin", "main")
+        cls._tmpl_first = git(checkout, "rev-parse", "HEAD")
+        git(cls._tmpl, "clone", "-q", str(origin), str(other))
+        (other / "NEWS.md").write_text("a newer commit\n")
+        git(other, "add", "-A")
+        git(other, "commit", "-q", "-m", "newer")
+        git(other, "push", "-q", "origin", "main")
+        cls._tmpl_newer = git(other, "rev-parse", "HEAD")
+
+    @classmethod
+    def _lay_out_template(cls, checkout: Path):
+        (checkout / "README.md").write_text("covey\n")
+        (checkout / "scripts").mkdir()
+        (checkout / "scripts" / "deploy_bridge.sh").write_text(cls.deploy_script)
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        self.origin, self.checkout, self.other = self.tmp / "origin.git", self.tmp / "covey", self.tmp / "other"
-        git(self.tmp, "init", "-q", "--bare", "-b", "main", str(self.origin))
-        self.checkout.mkdir()
-        self.lay_out()
-        git(self.checkout, "init", "-q", "-b", "main")
-        git(self.checkout, "add", "-A")
-        git(self.checkout, "commit", "-q", "-m", "first")
-        git(self.checkout, "remote", "add", "origin", str(self.origin))
-        git(self.checkout, "push", "-q", "-u", "origin", "main")
-        self.first = git(self.checkout, "rev-parse", "HEAD")
-        git(self.tmp, "clone", "-q", str(self.origin), str(self.other))
-        (self.other / "NEWS.md").write_text("a newer commit\n")
-        git(self.other, "add", "-A")
-        git(self.other, "commit", "-q", "-m", "newer")
-        git(self.other, "push", "-q", "origin", "main")
-        self.newer = git(self.other, "rev-parse", "HEAD")
+        self.origin, self.checkout = self.tmp / "origin.git", self.tmp / "covey"
+        shutil.copytree(self._tmpl / "origin.git", self.origin, symlinks=True)
+        shutil.copytree(self._tmpl / "covey", self.checkout, symlinks=True)
+        cfg = self.checkout / ".git" / "config"
+        cfg.write_text(cfg.read_text().replace(str(self._tmpl / "origin.git"), str(self.origin)))
+        self.first, self.newer = self._tmpl_first, self._tmpl_newer
         self.data = self.tmp / "data"
         self.state, self.work = (self.data / f"harness-{APP}").resolve(), self.tmp / "work"
         for path in (self.state, self.data / "bridge-services" / "services", self.work):
@@ -80,11 +121,6 @@ class UpgradeCase(unittest.TestCase):
         self.saved = {**runtime_environment(self.base), "LARK_BRIDGE_REVIEW": "1",
                       "https_proxy": "http://proxy.example.invalid:3128"}
         self.manifest()
-
-    def lay_out(self):
-        (self.checkout / "README.md").write_text("covey\n")
-        (self.checkout / "scripts").mkdir()
-        (self.checkout / "scripts" / "deploy_bridge.sh").write_text(self.deploy_script)
 
     def args(self):
         return ["--harness", "unified", "--state-dir", str(self.state), "--workdir", str(self.work), "--profile", "covey",
@@ -98,10 +134,26 @@ class UpgradeCase(unittest.TestCase):
                               str(entry or self.checkout / "bin" / "covey_bridge.py"), *self.args()], **fields}
         (self.data / "bridge-services" / "services" / f"{name}.json").write_text(json.dumps(record))
 
-    def upgrade(self, *argv, **env):
+    def upgrade_subprocess(self, *argv, **env):
         done = subprocess.run(["bash", str(UPGRADE), "--repo", str(self.checkout), *argv], env={**self.base, **env},
                               capture_output=True, text=True, timeout=300)
         return done.returncode, done.stdout + done.stderr
+
+    def upgrade(self, *argv, **env):
+        if self.use_subprocess:
+            return self.upgrade_subprocess(*argv, **env)
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                code = upgrade_script.main(
+                    ["--repo", str(self.checkout), *argv],
+                    root=REPO,
+                    env={**self.base, **env},
+                    deploy_runner=_in_process_fake_deploy,
+                )
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 1
+        return code, buf.getvalue()
 
     def calls(self):
         return [json.loads(line) for line in self.log.read_text().splitlines()] if self.log.exists() else []
@@ -133,7 +185,8 @@ class UpgradeTests(UpgradeCase):
         self.assertEqual(self.head(), self.first)
 
     def test_an_upgrade_deploys_after_the_check_then_fast_forwards_and_a_second_run_is_up_to_date(self):
-        code, out = self.upgrade()
+        # End-to-end real bash scripts/upgrade.sh subprocess smoke test.
+        code, out = self.upgrade_subprocess()
         self.assertEqual(code, 0, out)
         self.assertEqual([("--check-only" in call["argv"]) for call in self.calls()], [True, False])
         self.assertIn("部署中：机器人会重启，几秒内收不到消息和卡片点击", out)  # Not tens of seconds since the restart is quick.
@@ -141,7 +194,7 @@ class UpgradeTests(UpgradeCase):
         self.assertIn("不要再用 ./install 改", out)  # It ran from the checkout until now.
         self.assertIn(f"检出已快进到 {self.newer[:8]}", out)
         self.assertEqual(self.head(), self.newer)
-        code, out = self.upgrade()
+        code, out = self.upgrade_subprocess()
         self.assertEqual(code, 0, out)
         self.assertIn(f"已经是最新（{self.newer[:8]}）", out)
         self.assertEqual(len(self.calls()), 2)
@@ -240,11 +293,14 @@ class RealCheckTests(UpgradeCase):
     """The real scripts/deploy_bridge.sh --check-only, run by upgrade.sh in a checkout whose bin/ and covey/ are this
     repository's: with the manifest loaded its environment and command checks pass, whatever this shell sets."""
     deploy_script = (REPO / "scripts" / "deploy_bridge.sh").read_text()
+    use_subprocess = True
 
-    def lay_out(self):
-        super().lay_out()
+    @classmethod
+    def _lay_out_template(cls, checkout: Path):
+        super()._lay_out_template(checkout)
+        (checkout / "scripts" / "deploy_bridge.py").symlink_to(REPO / "scripts" / "deploy_bridge.py")
         for name in ("bin", "covey"):
-            (self.checkout / name).symlink_to(REPO / name)
+            (checkout / name).symlink_to(REPO / name)
 
     def test_the_pre_check_passes_with_the_service_s_environment(self):
         code, out = self.upgrade("--dry-run", COVEY_PINNED_TOPICS="1", LARK_BRIDGE_REVIEW="0")

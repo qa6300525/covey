@@ -9,7 +9,8 @@ import unittest
 from pathlib import Path
 from types import SimpleNamespace
 
-from support.fake_backends import CLAUDE_JSONL, RUN, SID, OTHER, assistant, codex_context, result
+from support.fake_backends import (CLAUDE_JSONL, OTHER, RUN, SID, assistant, codex_context,
+                                   in_process_claude_process, result)
 from covey.backends.claude.bridge import ClaudeBackend
 from covey.backends.claude.completion import ClaudeReplyState
 from covey.backends.claude.policy import policy_signal
@@ -99,9 +100,10 @@ class PolicyTests(unittest.TestCase):
         def run(scenario):
             events = []
             ctx = dataclasses.replace(self.ctx, timeout=5, backend_cmd=[sys.executable, str(CLAUDE_JSONL), scenario])
-            answer = ClaudeBackend().run(RunRequest(ctx, "synthetic", callbacks=RunCallbacks(
-                event=lambda kind, data, control: events.append((kind, data))),
-                inputs=RunInputs(threading.Event(), run_id=RUN)))
+            with in_process_claude_process():
+                answer = ClaudeBackend().run(RunRequest(ctx, "synthetic", callbacks=RunCallbacks(
+                    event=lambda kind, data, control: events.append((kind, data))),
+                    inputs=RunInputs(threading.Event(), run_id=RUN)))
             return answer, [data for kind, data in events if kind == "policy_tolerated"]
         answer, tolerated = run("policy-child-once")
         self.assertEqual(answer.outcome.status, "completed")
@@ -154,8 +156,9 @@ class PolicyTests(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 processes, saved = [], []
                 ctx = dataclasses.replace(self.ctx, timeout=5, backend_cmd=[sys.executable, str(CLAUDE_JSONL), scenario])
-                answer = ClaudeBackend().run(RunRequest(ctx, "synthetic", callbacks=RunCallbacks(
-                    process=processes.append, verified_reply=saved.append), inputs=RunInputs(threading.Event(), run_id=RUN)))
+                with in_process_claude_process():
+                    answer = ClaudeBackend().run(RunRequest(ctx, "synthetic", callbacks=RunCallbacks(
+                        process=processes.append, verified_reply=saved.append), inputs=RunInputs(threading.Event(), run_id=RUN)))
                 self.assertEqual(answer.outcome.status, "cancelled")
                 self.assertEqual(answer.outcome.error_code, "policy_" + ("fallback" if "fallback" in scenario else "refusal"))
                 self.assertIsNone(answer.public_reply)

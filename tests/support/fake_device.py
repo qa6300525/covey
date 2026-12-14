@@ -81,6 +81,7 @@ class FaultyTransport(LocalTransport):
         self.faults = faults
         self.attachments = []
         self.log = []  # (command, fields) of every ``call``: what the hub asked the device.
+        self.spawned_any = False
 
     def _shim_file(self) -> Path:
         return self.home / ".covey" / "shim" / self.shim / "shim.py"
@@ -117,6 +118,8 @@ class FaultyTransport(LocalTransport):
             if res is not None:
                 code, out, err = res
                 return parse_answer(out, err, code).head
+        if cmd == "spawn" or not self._can_use_helper(cmd, shim_path):
+            self.spawned_any = True
         return super().call(cmd, patience=patience, shim_path=shim_path, **fields)
 
     def get(self, path, *, offset=0, limit=None, patience=120.0, shim_path=None):
@@ -220,10 +223,15 @@ class FakeDevice:
                 pass
         self.transport.close()
         self.shim.close_helper()
-        deadline = time.time() + 3
-        while self.shim.stray_processes() and time.time() < deadline:
-            time.sleep(0.1)
-        left = self.shim.stray_processes()
+        had_spawn = bool(self.tasks or self.transport.attachments or self.transport.spawned_any
+                         or self.shim.tasks or self.shim.attaches)
+        left = []
+        if had_spawn:
+            deadline = time.time() + 3
+            left = self.shim.stray_processes()
+            while left and time.time() < deadline:
+                time.sleep(0.1)
+                left = self.shim.stray_processes()
         for pid in left:
             try:
                 os.kill(pid, signal.SIGKILL)

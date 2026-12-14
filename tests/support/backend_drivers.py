@@ -32,7 +32,8 @@ from types import SimpleNamespace
 from unittest import mock
 
 from support import FIXTURES, make_context
-from support.fake_backends import CLAUDE_JSONL, OTHER, SID, TURN, FakeRpc, agent, codex_context, finished, turn, codex_server
+from support.fake_backends import (CLAUDE_JSONL, OTHER, SID, TURN, FakeRpc, agent, codex_context, codex_server,
+                                   finished, in_process_claude_process, turn)
 from support.worker_seams import leave_out_side_work
 from support.fake_lark import OutboundTransport, install_card_transport
 from support.sessions import write_session_id
@@ -216,6 +217,7 @@ class ClaudeDriver(Driver):
                                    backend_cmd=[sys.executable, str(CLAUDE_JSONL), self.SCRIPTS[run.scenario]])
 
     def install(self, run):
+        run.stack.enter_context(in_process_claude_process())
         run.app.cards.streaming = False
         run.body = "Complete answer"
         if run.scenario == "failed":  # The answer stops at the output limit.
@@ -309,6 +311,8 @@ class DshDriver(Driver):
                             options={"harness_id": self.name})
 
     def install(self, run):
+        from covey.backends.dsh import bridge as dsh_bridge
+
         clean = {k: v for k, v in os.environ.items() if not k.startswith(("ACME_", "DSH_"))}
         run.stack.enter_context(mock.patch.dict(os.environ, {
             **clean, "HOME": str(run.root), "ACME_API_KEY": "sk-unit-private-key",
@@ -319,6 +323,37 @@ class DshDriver(Driver):
         path.write_text(json.dumps({"updated_at": time.time(), "rows": [
             {"id": "ali-deepseek-v4.1-flash", "protocol": "anthropic-messages",
              "supported_reasoning_levels": ["low", "high", "max"], "default_reasoning_level": "high"}]}))
+
+        def fake_stream(argv, *, stdin_text="", timeout=None, on_line=None, env=None, cwd=None,
+                        process_observer=None, cancel_event=None, **_kwargs):
+            args = list(argv[3:])
+            sid = args[args.index("--session-id") + 1] if "--session-id" in args else self.sid
+            rc = 3 if self.SCRIPTS[run.scenario] == "exit-after-final" else 0
+            if process_observer:
+                process_observer(SimpleNamespace(poll=lambda: rc, returncode=rc))
+            for row in (
+                {"type": "session", "sessionId": sid, "cwd": str(cwd or run.root)},
+                {"type": "status", "phase": "turn_start", "turn": 1},
+                {"type": "status", "phase": "step_start", "turn": 1, "step": 1},
+                {"type": "text", "text": "先看一下目录"},
+                {"type": "thinking", "text": "PRIVATE_REASONING"},
+                {"type": "tool_call", "callId": "toolu_1", "tool": "bash",
+                 "input": {"command": "ls", "description": "List files"}},
+                {"type": "tool_result", "callId": "toolu_1", "status": "completed", "result": "PRIVATE_OUTPUT"},
+                {"type": "status", "phase": "step_end", "turn": 1, "step": 1,
+                 "usage": {"inputTokens": 100, "outputTokens": 7}},
+                {"type": "status", "phase": "step_start", "turn": 1, "step": 2},
+                {"type": "text", "text": self.BODY},
+                {"type": "status", "phase": "step_end", "turn": 1, "step": 2,
+                 "usage": {"inputTokens": 20, "outputTokens": 3, "cacheReadTokens": 90}},
+                {"type": "status", "phase": "turn_end", "turn": 1, "reason": {"kind": "completed"}},
+                {"type": "final", "text": self.BODY},
+            ):
+                if on_line:
+                    on_line(json.dumps(row, ensure_ascii=False))
+            return rc, ""
+
+        run.stack.enter_context(mock.patch.object(dsh_bridge, "stream_subprocess_lines", fake_stream))
         run.app.cards.streaming = False
         run.body = self.BODY
         if run.scenario == "failed":  # The final row arrives, then the process exits 3.
@@ -348,6 +383,9 @@ class PiDriver(Driver):
         super().seed_session(run)
 
     def install(self, run):
+        import queue as _queue
+        from covey.backends.pi import rpc as pi_rpc
+
         clean = {k: v for k, v in os.environ.items() if not k.startswith(("ACME_", "PI_", "CODEX_", "FAKE_PI"))}
         run.stack.enter_context(mock.patch.dict(os.environ, {
             **clean, "HOME": str(run.root), "FAKE_PI_RECORD": str(run.root / "pi-record.json"),
@@ -360,6 +398,113 @@ class PiDriver(Driver):
         (codex / "models_cache.json").write_text(json.dumps({"models": [
             {"slug": "gpt-6-astra", "display_name": "GPT-6-Astra", "visibility": "list",
              "supported_reasoning_levels": [{"effort": "high"}]}]}))
+        scenario = self.SCRIPTS[run.scenario]
+        body = self.BODY
+
+        class _InProcessPi:
+            def __init__(self, argv, **_kwargs):
+                args = list(argv[3:])
+                def flag(name):
+                    return args[args.index(name) + 1] if name in args else None
+                if flag("--session"):
+                    self._path = flag("--session")
+                    self._sid = os.path.basename(self._path).split("_", 1)[1][:-len(".jsonl")]
+                else:
+                    self._sid = "01a1a217-4147-747b-a08f-83323257ddf3" if flag("--fork") is None else "01a1a21e-5b23-7308-9dd0-f72c93ca797c"
+                    folder = flag("--session-dir")
+                    os.makedirs(folder, exist_ok=True)
+                    self._path = os.path.join(folder, "2026-11-04T00-00-00-000Z_" + self._sid + ".jsonl")
+                    open(self._path, "a").close()
+                self._out = _queue.Queue()
+                self.returncode = None
+                self.pid = os.getpid()
+                self.stdin = _PiStdin(self)
+                self.stdout = _PiStdout(self._out)
+
+            def _emit(self, row):
+                self._out.put((json.dumps(row) + "\n").encode())
+
+            def _handle(self, cmd):
+                kind, rid = cmd.get("type"), cmd.get("id")
+                if kind == "get_state":
+                    self._emit({"id": rid, "type": "response", "command": "get_state", "success": True, "data": {
+                        "sessionId": self._sid, "sessionFile": self._path, "isStreaming": False, "isCompacting": False}})
+                elif kind == "prompt":
+                    sig = json.dumps({"v": 1, "id": "msg_1", "phase": "final_answer"}, separators=(",", ":"))
+                    usage = {"input": 100, "output": 7, "cacheRead": 50, "cacheWrite": 0, "totalTokens": 157}
+                    final = {"role": "assistant", "content": [{"type": "thinking", "thinking": ""},
+                             {"type": "text", "text": body, "textSignature": sig}],
+                             "api": "openai-codex-responses", "provider": "openai-codex",
+                             "model": "gpt-6-astra", "usage": usage, "stopReason": "stop"}
+                    self._emit({"id": rid, "type": "response", "command": "prompt", "success": True})
+                    self._emit({"type": "agent_start"})
+                    self._emit({"type": "turn_start"})
+                    self._emit({"type": "message_start", "message": {"role": "assistant", "content": [], "stopReason": "stop"}})
+                    self._emit({"type": "message_end", "message": final})
+                    self._emit({"type": "turn_end", "message": final})
+                    self._emit({"type": "agent_end", "messages": [final]})
+                    if scenario == "exit-after-end":
+                        self.returncode = 3
+                        self._out.put(b"")
+
+            def _close_stdin(self):
+                if self.returncode is None:
+                    self.returncode = 0
+                self._out.put(b"")
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                if self.returncode is None:
+                    self.returncode = 0
+                return self.returncode
+
+        class _PiStdin:
+            def __init__(self, owner):
+                self._owner = owner
+                self._buf = b""
+                self.closed = False
+
+            def write(self, data):
+                if self.closed:
+                    raise BrokenPipeError()
+                self._buf += data if isinstance(data, bytes) else data.encode()
+                while b"\n" in self._buf:
+                    line, self._buf = self._buf.split(b"\n", 1)
+                    if line.strip():
+                        self._owner._handle(json.loads(line))
+                return len(data)
+
+            def flush(self):
+                pass
+
+            def close(self):
+                self.closed = True
+                self._owner._close_stdin()
+
+        class _PiStdout:
+            def __init__(self, q):
+                self._q = q
+                self.closed = False
+
+            def readline(self, _limit=-1):
+                if self.closed:
+                    return b""
+                return self._q.get()
+
+            def __iter__(self):
+                while True:
+                    line = self.readline()
+                    if not line:
+                        return
+                    yield line
+
+            def close(self):
+                self.closed = True
+                self._q.put(b"")
+
+        run.stack.enter_context(mock.patch.object(pi_rpc.subprocess, "Popen", _InProcessPi))
         run.app.cards.streaming = False
         run.body = self.BODY
         if run.scenario == "failed":  # The reply streams and its turn ends, then pi exits 3 before the end is confirmed.
@@ -382,10 +527,57 @@ class AgyDriver(Driver):
                             options={"harness_id": self.name})
 
     def install(self, run):
+        from covey.backends.agy import bridge as agy_bridge
+
         clean = {k: v for k, v in os.environ.items() if not k.startswith("FAKE_AGY")}
         run.stack.enter_context(mock.patch.dict(os.environ, {
             **clean, "HOME": str(run.root), "FAKE_AGY_RECORD": str(run.root / "agy-record.json"),
             "FAKE_AGY_SCENARIO": self.SCRIPTS[run.scenario], "FAKE_AGY_TEXT": self.BODY}, clear=True))
+
+        def fake_stream(argv, *, stdin_text="", timeout=None, on_line=None, env=None, cwd=None,
+                        process_observer=None, cancel_event=None, **_kwargs):
+            args = list(argv)
+            sid = args[args.index("--conversation") + 1] if "--conversation" in args else self.sid
+            rc = 3 if self.SCRIPTS[run.scenario] == "exit-after-result" else 0
+            if process_observer:
+                process_observer(SimpleNamespace(poll=lambda: rc, returncode=rc))
+            usage = {"input_tokens": 15436, "output_tokens": 132, "thinking_tokens": 65,
+                     "cache_read_tokens": 11130, "total_tokens": 15568}
+            for row in (
+                {"event": "init", "conversation_id": sid,
+                 "init": {"cwd": str(cwd or run.root), "tools": ["run_command", "view_file"],
+                          "permission_mode": "always-proceed"}},
+                {"event": "step_update", "step_update": {"conversation_id": sid, "step_index": 0, "state": "DONE",
+                                                         "step_type": "user_input"}},
+                {"event": "step_update", "step_update": {"conversation_id": sid, "step_index": 1, "state": "ACTIVE",
+                                                         "step_type": "agent_response", "text_delta": "先看一下目录"}},
+                {"event": "step_update", "step_update": {"conversation_id": sid, "step_index": 1, "state": "DONE",
+                                                         "step_type": "agent_response", "duration_seconds": 4.0,
+                                                         "usage": usage}},
+                {"event": "step_update", "step_update": {"conversation_id": sid, "step_index": 2, "state": "ACTIVE",
+                                                         "step_type": "tool", "tool_name": "run_command",
+                                                         "tool_info": {"name": "run_command",
+                                                                       "parameters": {"CommandLine": "ls", "Cwd": "/x"}}}},
+                {"event": "step_update", "step_update": {"conversation_id": sid, "step_index": 2, "state": "DONE",
+                                                         "step_type": "tool", "tool_name": "run_command",
+                                                         "duration_seconds": 0.07,
+                                                         "tool_info": {"name": "run_command",
+                                                                       "parameters": {"CommandLine": "ls"},
+                                                                       "output": "PRIVATE_OUTPUT\r\n"}}},
+                {"event": "step_update", "step_update": {"conversation_id": sid, "step_index": 3, "state": "ACTIVE",
+                                                         "step_type": "agent_response", "text_delta": self.BODY}},
+                {"event": "step_update", "step_update": {"conversation_id": sid, "step_index": 3, "state": "DONE",
+                                                         "step_type": "agent_response", "text_delta": "\n",
+                                                         "duration_seconds": 1.0, "usage": usage}},
+                {"event": "result", "result": {"conversation_id": sid, "status": "SUCCESS",
+                                               "response": "先看一下目录" + self.BODY + "\n",
+                                               "duration_seconds": 7.1, "num_turns": 1, "usage": usage}},
+            ):
+                if on_line:
+                    on_line(json.dumps(row, ensure_ascii=False))
+            return rc, ""
+
+        run.stack.enter_context(mock.patch.object(agy_bridge, "stream_subprocess_lines", fake_stream))
         run.app.cards.streaming = False
         run.body = self.BODY
         if run.scenario == "failed":  # The result arrives, then agy exits 3.

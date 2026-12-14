@@ -250,6 +250,48 @@ class DeviceTurn:
 
     harness = "claude"
     previous = {"checkpoint": {"phase": "earlier", "artifacts": ["out/result.txt", "~/notes/n.md"]}}
+    _shared_baseline = None
+    _shared_attachments = None
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._shared_baseline = None
+        cls._shared_attachments = None
+
+    @classmethod
+    def tearDownClass(cls):
+        for attr in ("_shared_baseline", "_shared_attachments"):
+            entry = getattr(cls, attr, None)
+            setattr(cls, attr, None)
+            if entry is not None:
+                entry[0].doCleanups()
+        super().tearDownClass()
+
+    @classmethod
+    def _baseline_fixture(cls):
+        if cls._shared_baseline is None:
+            holder = cls(methodName="test_a_whole_turn_leaves_the_hubs_stand_in_alone_and_asks_the_device_instead")
+            holder.setUp()
+            seen = []
+            real = devices.spawn_extras
+            with mock.patch.dict(os.environ, {"COVEY_TURN_EXPORT": "1"}), \
+                    mock.patch.object(devices, "spawn_extras",
+                                      lambda ctx, path: seen.append(real(ctx, path)) or seen[-1]):
+                job = holder.job(holder.ctx, recovery_context=holder.previous)
+                record = holder.play(job)
+            cls._shared_baseline = (holder, job, record, seen)
+        return cls._shared_baseline
+
+    @classmethod
+    def _attachment_fixture(cls):
+        if cls._shared_attachments is None:
+            holder = cls(methodName="test_the_attachments_are_put_on_the_device_and_the_prompt_never_names_the_hubs_copy")
+            holder.setUp()
+            pic, doc, text = holder.attachments()
+            record = holder.play_with_attachments(text)
+            cls._shared_attachments = (holder, pic, doc, record)
+        return cls._shared_attachments
 
     def setUp(self):
         self.device = FakeDevice()
@@ -384,48 +426,47 @@ class DeviceTurn:
 
     # ---- the whole turn
     def test_a_whole_turn_leaves_the_hubs_stand_in_alone_and_asks_the_device_instead(self):
-        job = self.job(self.ctx, recovery_context=self.previous)
-        record = self.play(job)
-        self.ran_on_the_device(record)
-        self.guard.assert_untouched(self)
-        self.assertEqual(self.guard.git_runs(), [], "a turn on a device starts no git here")
-        self.assertEqual(self.guard.calls, {"capture_job_diff_snapshot": 0, "finalize_job_diff": 0})
+        h, job, record, _ = self._baseline_fixture()
+        h.ran_on_the_device(record)
+        h.guard.assert_untouched(self)
+        self.assertEqual(h.guard.git_runs(), [], "a turn on a device starts no git here")
+        self.assertEqual(h.guard.calls, {"capture_job_diff_snapshot": 0, "finalize_job_diff": 0})
         self.assertFalse(record.get("diff_json_path"), "no diff snapshot of a directory the hub cannot see")
-        stats = [fields for command, fields in self.device.transport.log if command == "stat"]
+        stats = [fields for command, fields in h.device.transport.log if command == "stat"]
         recovery = [fields for fields in stats if fields.get("paths") == ["out/result.txt", "~/notes/n.md"]]
         self.assertEqual(len(recovery), 1, "audit_recovery looks at the artifacts through the device")
-        self.assertEqual(recovery[0]["base"], str(self.device.home))
-        self.assertEqual(recovery[0]["root"], str(self.device.home))
-        self.assertEqual([command for command, _ in self.device.transport.log].count("spawn"), 1)
+        self.assertEqual(recovery[0]["base"], str(h.device.home))
+        self.assertEqual(recovery[0]["root"], str(h.device.home))
+        self.assertEqual([command for command, _ in h.device.transport.log].count("spawn"), 1)
         # Every process the hub started for the turn is the device's program (here through ``sh -c``, over ssh ``ssh``).
-        self.assertTrue(self.guard.spawned)
-        for item in self.guard.spawned:
+        self.assertTrue(h.guard.spawned)
+        for item in h.guard.spawned:
             self.assertEqual(item["argv"][:2], ["sh", "-c"], item)
             self.assertIn("/.covey/shim/", item["argv"][2])
         self.assertTrue(record["recovery_audit"], "the audit is on the record")
         self.assertNotIn("device_not_inspected", json.dumps(record["recovery_audit"]))
 
     def test_the_spawn_request_has_nothing_of_the_hub(self):
-        record = self.play(self.job(self.ctx))
-        spec = self.spec(self.ran_on_the_device(record))
+        h, _, record, _ = self._baseline_fixture()
+        spec = h.spec(h.ran_on_the_device(record))
         self.assertEqual([name for name in spec["env"] if name.startswith(("LARK_", "FEISHU_", "COVEY_"))], [])
         text = json.dumps(spec)
         for name, value in HUB_ENV.items():
             self.assertNotIn(value, text, name)
-        for hub in (str(self.state), str(self.root), str(self.standin)):
+        for hub in (str(h.state), str(h.root), str(h.standin)):
             self.assertNotIn(hub, text.replace(str(CLAUDE_JSONL), "").replace(str(APP_SERVER), ""), hub)
-        self.assertEqual(spec["cwd"], str(self.device.home))
+        self.assertEqual(spec["cwd"], str(h.device.home))
 
     def test_the_prompt_names_the_devices_checkpoint_and_nothing_of_the_hub(self):
-        job = self.job(self.ctx, recovery_context=self.previous)
-        self.ran_on_the_device(self.play(job))
-        mirror = devices.checkpoint_mirror(self.state, "gpu1", job.checkpoint_path)
-        prompt = self.prompts[0]
+        h, job, record, _ = self._baseline_fixture()
+        h.ran_on_the_device(record)
+        mirror = devices.checkpoint_mirror(h.state, "gpu1", job.checkpoint_path)
+        prompt = h.prompts[0]
         self.assertIn("本任务检查点文件：" + mirror["path"], prompt)
         self.assertNotIn(job.checkpoint_path, prompt)
         self.assertIn("（在设备 gpu1 上", prompt)
         history = knowledge_history()
-        for hub in (str(self.state), str(self.root), "incoming_media", "history.py", "standin", history):
+        for hub in (str(h.state), str(h.root), "incoming_media", "history.py", "standin", history):
             if hub:
                 self.assertNotIn(hub, prompt, hub)
 
@@ -468,22 +509,21 @@ class DeviceTurn:
         return "%s/.covey/incoming/%s/%s" % (self.device.home, devices.hub_id(self.state), record["key"])
 
     def test_the_attachments_are_put_on_the_device_and_the_prompt_never_names_the_hubs_copy(self):
-        pic, doc, text = self.attachments()
-        record = self.play_with_attachments(text)
-        self.ran_on_the_device(record)
-        directory = self.staged_dir(record)
-        prompt = self.prompts[0]
+        h, pic, doc, record = self._attachment_fixture()
+        h.ran_on_the_device(record)
+        directory = h.staged_dir(record)
+        prompt = h.prompts[0]
         self.assertIn("`%s/shot.png`" % directory, prompt)
         self.assertIn("`%s/spec.pdf`" % directory, prompt)
-        for hub in ("incoming_media", str(self.root), str(pic), str(doc)):
+        for hub in ("incoming_media", str(h.root), str(pic), str(doc)):
             self.assertNotIn(hub, prompt, hub)
         self.assertEqual((Path(directory) / "spec.pdf").read_bytes(), doc.read_bytes())
         self.assertEqual((Path(directory) / "shot.png").read_bytes(), pic.read_bytes())
-        self.assertEqual(sorted(self.puts), sorted(["%s/shot.png" % directory, "%s/spec.pdf" % directory]),
+        self.assertEqual(sorted(h.puts), sorted(["%s/shot.png" % directory, "%s/spec.pdf" % directory]),
                          "the files went through the shim")
         # The hub used no file of the device itself, and none of its stand-in; only the shim did (guard.device_root).
-        self.guard.assert_untouched(self)
-        self.assertEqual(self.notes, [], "nothing was left out: no line on the card")
+        h.guard.assert_untouched(self)
+        self.assertEqual(h.notes, [], "nothing was left out: no line on the card")
 
     def test_a_file_over_the_limit_is_left_out_with_a_line_on_the_card_and_never_a_hub_path_in_the_prompt(self):
         pic, doc, text = self.attachments()
@@ -503,19 +543,18 @@ class DeviceTurn:
         self.guard.assert_untouched(self)
 
     def test_the_image_the_hub_reads_for_claude_has_its_device_path_for_codex(self):
-        pic, doc, text = self.attachments()
-        record = self.play_with_attachments(text)
-        self.ran_on_the_device(record)
-        directory = self.staged_dir(record)
+        h, pic, doc, record = self._attachment_fixture()
+        h.ran_on_the_device(record)
+        directory = h.staged_dir(record)
         if self.harness == "claude":  # Claude's image is the hub's file as base64; the device path rides along unused.
-            self.assertEqual([[(item["path"], item["device_path"]) for item in items] for items in self.read_images_seen],
+            self.assertEqual([[(item["path"], item["device_path"]) for item in items] for items in h.read_images_seen],
                              [[(str(pic), directory + "/shot.png")]])
         else:
-            starts = [params for method, params in self.requests if method == "turn/start"]
+            starts = [params for method, params in h.requests if method == "turn/start"]
             self.assertEqual([item for item in starts[0]["input"] if item["type"] == "localImage"],
                              [{"type": "localImage", "path": directory + "/shot.png"}])
-            self.assertEqual(self.read_images_seen, [])
-            config = [params for method, params in self.requests if method == "thread/start"][0]["config"]
+            self.assertEqual(h.read_images_seen, [])
+            config = [params for method, params in h.requests if method == "thread/start"][0]["config"]
             args = config["mcp_servers.bridge_workspace.args"]
             self.assertIn(directory, [args[i + 1] for i, arg in enumerate(args[:-1]) if arg == "--extra-root"])
 
@@ -609,25 +648,22 @@ class DeviceTurn:
         self.assertEqual(self.said, [])
 
     def test_the_seed_and_the_mirror_go_into_the_spawn_request(self):
-        job = self.job(self.ctx)
-        seen = []
-        real = devices.spawn_extras
-        self.stack.enter_context(mock.patch.object(devices, "spawn_extras",
-                                                   lambda ctx, path: seen.append(real(ctx, path)) or seen[-1]))
-        self.ran_on_the_device(self.play(job))
+        h, job, record, seen = self._baseline_fixture()
+        h.ran_on_the_device(record)
         extra = seen[0].options["device_spawn"]
-        mirror = devices.checkpoint_mirror(self.state, "gpu1", job.checkpoint_path)
+        mirror = devices.checkpoint_mirror(h.state, "gpu1", job.checkpoint_path)
         self.assertEqual(extra["checkpoint"], mirror)
         self.assertEqual(json.loads(extra["files"][0]["text"])["phase"], worker.SEED_PHASE)
-        self.assertEqual(self.spec(self.watched[0])["checkpoint"], {"path": mirror["path"], "poll": 1.0})
-        self.assertEqual(self.spec(self.watched[0])["files"], [{"path": mirror["path"]}])  # The shim stores no seed text.
+        self.assertEqual(h.spec(h.watched[0])["checkpoint"], {"path": mirror["path"], "poll": 1.0})
+        self.assertEqual(h.spec(h.watched[0])["files"], [{"path": mirror["path"]}])  # The shim stores no seed text.
         self.assertTrue(Path(mirror["path"]).is_file(), "the device has the seed where the prompt says")
 
     @mock.patch.dict(os.environ, {"COVEY_TURN_EXPORT": "1"})  # 下载请求与结果 drawn at all (off unset).
     def test_the_buttons_that_need_the_hubs_files_are_not_on_the_card(self):
-        self.ran_on_the_device(self.play(self.job(self.ctx)))
-        self.assertFalse(self.element_ids() & {"rewind_action", "export_action"}, self.element_ids())
-        self.assertIn("switch_action", self.element_ids())  # What a device topic keeps: 换配置.
+        h, _, record, _ = self._baseline_fixture()
+        h.ran_on_the_device(record)
+        self.assertFalse(h.element_ids() & {"rewind_action", "export_action"}, h.element_ids())
+        self.assertIn("switch_action", h.element_ids())  # What a device topic keeps: 换配置.
 
     @mock.patch.dict(os.environ, {"COVEY_TURN_EXPORT": "1"})
     def test_the_local_twin_has_the_buttons_so_the_check_can_fail(self):
@@ -725,16 +761,16 @@ class CodexTurn(DeviceTurn, unittest.TestCase):
     harness = "codex"
 
     def test_the_thread_parameters_have_the_devices_paths_only(self):
-        job = self.job(self.ctx)
-        process = self.ran_on_the_device(self.play(job))
-        starts = [params for method, params in self.requests if method in ("thread/start", "thread/resume")]
+        h, job, record, _ = self._baseline_fixture()
+        process = h.ran_on_the_device(record)
+        starts = [params for method, params in h.requests if method in ("thread/start", "thread/resume")]
         self.assertEqual(len(starts), 1)
         text = json.dumps(starts[0])
-        for hub in (str(self.state), str(self.root), sys.executable, str(REPO), "incoming_media", "handoff", "standin"):
-            self.assertNotIn(hub, text.replace(str(self.device.home), ""), hub)
+        for hub in (str(h.state), str(h.root), sys.executable, str(REPO), "incoming_media", "handoff", "standin"):
+            self.assertNotIn(hub, text.replace(str(h.device.home), ""), hub)
         config = starts[0]["config"]
-        self.assertEqual(starts[0]["cwd"], str(self.device.home))
-        mirror = devices.checkpoint_mirror(self.state, "gpu1", job.checkpoint_path)
+        self.assertEqual(starts[0]["cwd"], str(h.device.home))
+        mirror = devices.checkpoint_mirror(h.state, "gpu1", job.checkpoint_path)
         roots = config["sandbox_workspace_write.writable_roots"]
         self.assertEqual(roots, [str(process.task_dir), mirror["path"].rpartition("/")[0]])
         self.assertEqual(config["mcp_servers.bridge_workspace.command"], DEVICE_PYTHON)

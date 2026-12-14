@@ -187,8 +187,8 @@ class WatchTest(TopicFixture, unittest.TestCase):
         self.app.runtime.jobs.register(self.job)
         self.ctx = self.topic("om_run")  # The task's topic.
         self.assertEqual(self.ctx.topic_id, self.job.topic_id)
-        self.enterContext(mock.patch.dict(os.environ, {steer_interrupt.SWITCH: "0.3"}))
-        self.enterContext(mock.patch.object(steer_interrupt, "REPAINT_AT", (0.6,)))
+        self.enterContext(mock.patch.dict(os.environ, {steer_interrupt.SWITCH: "0.1"}))
+        self.enterContext(mock.patch.object(steer_interrupt, "REPAINT_AT", (0.2,)))
 
     def stop_command(self, note):
         self.stops.append(note)
@@ -210,7 +210,7 @@ class WatchTest(TopicFixture, unittest.TestCase):
         self.assertEqual((record["interrupt_by"], record["status"]), ("auto", "sent"))
         self.assertNotIn(INTERRUPT, offers(record))
         self.assertIn("它不是自己失败的", self.stops[0])
-        time.sleep(0.8)
+        time.sleep(0.28)
         self.assertEqual(len(self.stops), 1)
         self.app.steering.note_latest_request.assert_called_with(self.ctx, self.job, "二维码过期，马上重发", "steer-1",
                                                                  after="已停掉正在跑的命令，马上读到")
@@ -224,7 +224,7 @@ class WatchTest(TopicFixture, unittest.TestCase):
     def test_one_read_in_time_is_left_alone(self):
         path = self.send("马上看")
         self.app.steering.mark_steer_read(self.ctx, self.job, "steer-1")
-        time.sleep(0.9)
+        time.sleep(0.28)
         self.assertEqual(self.stops, [])
         self.assertEqual(read_delivery(path)["status"], "read")
 

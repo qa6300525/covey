@@ -907,12 +907,12 @@ class ParallelRunTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
             self.write_modules(root)
-            result, reports, _ = self.run_jobs(["jobs_hang"], root, timeout=5)
+            result, reports, _ = self.run_jobs(["jobs_hang"], root, timeout=2)
             sleeper = int((root / "pid").read_text()) if (root / "pid").exists() else None
-        # On a loaded machine the child may still be starting after 5 s: then it was outside a test.
-        self.assertEqual([str(test) for test, _ in result.errors], ["jobs_hang (timed out after 5 s)"])
+        # On a loaded machine the child may still be starting after 2 s: then it was outside a test.
+        self.assertEqual([str(test) for test, _ in result.errors], ["jobs_hang (timed out after 2 s)"])
         self.assertIn(result.errors[0][0].id(), ("jobs_hang.H.test_hang", "jobs_hang"))
-        self.assertRegex(result.errors[0][1], r"\(timed out after 5 s (in jobs_hang\.H\.test_hang|outside a test)")
+        self.assertRegex(result.errors[0][1], r"\(timed out after 2 s (in jobs_hang\.H\.test_hang|outside a test)")
         self.assertIsNone(reports["jobs_hang"]["seconds"])
         if sleeper:
             self.assertGone(sleeper)
@@ -939,9 +939,9 @@ class ParallelRunTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)
             self.write_modules(root)
-            result, _, _ = self.run_jobs(["jobs_detached_hang"], root, timeout=5)
+            result, _, _ = self.run_jobs(["jobs_detached_hang"], root, timeout=2)
             timed_out_pid = int((root / "pid").read_text()) if (root / "pid").exists() else None
-            self.assertEqual([str(test) for test, _ in result.errors], ["jobs_detached_hang (timed out after 5 s)"])
+            self.assertEqual([str(test) for test, _ in result.errors], ["jobs_detached_hang (timed out after 2 s)"])
             if timed_out_pid:
                 self.assertGone(timed_out_pid)
             (root / "pid").unlink(missing_ok=True)
@@ -1151,11 +1151,23 @@ class PatchesTest(unittest.TestCase):
             [(17, "patch", "alive"), (27, "dynamic", "f'covey.app.{name}.alive'")])
 
     def test_the_command_takes_a_dotted_name_or_a_path_and_refuses_an_unknown_module(self):
-        for given in ("covey.core.state", "core.state", str(REPO / "covey" / "core" / "state.py")):
-            with self.subTest(given=given), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
-                self.assertEqual(test_map.patches(SimpleNamespace(module=given)), 0)
-                self.assertRegex(out.getvalue().splitlines()[-1],
-                                 r"^\d+ places in \d+ files patch names of covey.core.state$")
+        with tempfile.TemporaryDirectory() as root:
+            tmp_root = Path(root)
+            tmp_tests = tmp_root / "tests"
+            tmp_tests.mkdir()
+            (tmp_root / "covey" / "core").mkdir(parents=True)
+            (tmp_root / "covey" / "core" / "state.py").write_text("def read_json():\n    return {}\n")
+            (tmp_tests / "test_sample.py").write_text(
+                'from unittest import mock\n'
+                'def f():\n'
+                '    mock.patch("covey.core.state.read_json")\n'
+            )
+            with mock.patch.object(test_map, "REPO", tmp_root), mock.patch.object(test_map, "TESTS", tmp_tests):
+                for given in ("covey.core.state", "core.state", str(tmp_root / "covey" / "core" / "state.py")):
+                    with self.subTest(given=given), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                        self.assertEqual(test_map.patches(SimpleNamespace(module=given)), 0)
+                        self.assertRegex(out.getvalue().splitlines()[-1],
+                                         r"^1 places in 1 files patch names of covey.core.state$")
         with redirect_stderr(io.StringIO()) as err:
             self.assertEqual(test_map.patches(SimpleNamespace(module="no.such.module")), 2)
         self.assertIn("not a module", err.getvalue())
@@ -1329,13 +1341,26 @@ class PersistentWorkerAndHostTest(unittest.TestCase):
 
     def test_suite_state_cache_matches_exact_discovery(self):
         with tempfile.TemporaryDirectory() as root:
-            cache = Path(root) / "suite-cache.json"
-            with mock.patch.object(test_map, "_suite_cache_path", return_value=cache), \
-                    mock.patch.object(test_map, "test_modules", return_value=["test_privacy_check", "test_glossary"]), \
-                    mock.patch.dict(os.environ, {"BRIDGE_TESTS_SLOW": ""}):
-                _, exact = test_map.suite_state(exact=True)
-                _, cold = test_map.suite_state(exact=False)
-                _, warm = test_map.suite_state(exact=False)
+            root_path = Path(root)
+            cache = root_path / "suite-cache.json"
+            (root_path / "test_cache_a.py").write_text(
+                "import unittest\nclass A(unittest.TestCase):\n    def test_one(self): pass\n"
+            )
+            (root_path / "test_cache_b.py").write_text(
+                "import unittest\nclass B(unittest.TestCase):\n    def test_two(self): pass\n"
+            )
+            sys.path.insert(0, str(root_path))
+            try:
+                with mock.patch.object(test_map, "_suite_cache_path", return_value=cache), \
+                        mock.patch.object(test_map, "TESTS", root_path), \
+                        mock.patch.object(test_map, "test_modules", return_value=["test_cache_a", "test_cache_b"]), \
+                        mock.patch.object(test_map, "gated_modules", return_value=[]), \
+                        mock.patch.dict(os.environ, {"BRIDGE_TESTS_SLOW": ""}):
+                    _, exact = test_map.suite_state(exact=True)
+                    _, cold = test_map.suite_state(exact=False)
+                    _, warm = test_map.suite_state(exact=False)
+            finally:
+                sys.path.remove(str(root_path))
             self.assertEqual(cold["modules"], exact["modules"])
             self.assertEqual(warm["modules"], exact["modules"])
             self.assertEqual(cold["tests"], exact["tests"])

@@ -690,26 +690,32 @@ class CodexSandboxTests(unittest.TestCase):
 
     def test_direct_unified_entrypoint_default_and_explicit_restrictions(self):
         # A fresh interpreter: LARK_BRIDGE_CODEX_SANDBOX no longer sets the default (core/ignored_env.py).
-        for env_mode, explicit, expected in (
+        cases = [
             (None, [], "danger-full-access"),
             ("workspace-write", [], "danger-full-access"),
             ("workspace-write", ["--sandbox", "read-only"], "read-only"),
-        ):
+        ]
+        env = dict(os.environ, PYTHONPATH=str(ROOT))
+        env.pop("LARK_BRIDGE_CODEX_SANDBOX", None)
+        code = (
+            "import json, os, sys\nfrom pathlib import Path\n"
+            "from covey.app.unified import UnifiedBridgeApp\n"
+            "root = sys.argv[1]\ncases = json.loads(sys.argv[2])\nout = []\n"
+            "app = UnifiedBridgeApp(script_path=Path('bin/covey_bridge.py'))\n"
+            "parser = app.build_parser()\n"
+            "for env_mode, explicit, _ in cases:\n"
+            "    os.environ.pop('LARK_BRIDGE_CODEX_SANDBOX', None)\n"
+            "    if env_mode: os.environ['LARK_BRIDGE_CODEX_SANDBOX'] = env_mode\n"
+            "    args = parser.parse_args(['--workdir', root, *explicit])\n"
+            "    out.append(app.harnesses['codex'].backend.build_config(args).options['sandbox'])\n"
+            "print(json.dumps(out))\n"
+        )
+        probe = subprocess.run([sys.executable, "-B", "-c", code, str(self.root), json.dumps(cases)],
+                               env=env, capture_output=True, text=True, check=True)
+        got = json.loads(probe.stdout.strip())
+        for (env_mode, explicit, expected), actual in zip(cases, got):
             with self.subTest(env_mode=env_mode, explicit=explicit):
-                env = dict(os.environ, PYTHONPATH=str(ROOT))
-                env.pop("LARK_BRIDGE_CODEX_SANDBOX", None)
-                if env_mode:
-                    env["LARK_BRIDGE_CODEX_SANDBOX"] = env_mode
-                code = (
-                    "from pathlib import Path; import sys; "
-                    "from covey.app.unified import UnifiedBridgeApp; "
-                    "app=UnifiedBridgeApp(script_path=Path('bin/covey_bridge.py')); "
-                    "args=app.build_parser().parse_args(sys.argv[1:]); "
-                    "print(app.harnesses['codex'].backend.build_config(args).options['sandbox'])"
-                )
-                probe = subprocess.run([sys.executable, "-B", "-c", code,
-                    "--workdir", str(self.root), *explicit], env=env, capture_output=True, text=True, check=True)
-                self.assertEqual(probe.stdout.strip(), expected)
+                self.assertEqual(actual, expected)
 
     def test_bootstrap_persists_permissions_and_refuses_a_restricting_variable(self):
         bin_dir = self.root / "bin"

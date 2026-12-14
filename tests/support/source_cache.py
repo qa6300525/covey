@@ -14,11 +14,13 @@ _TEXT_CACHE: dict[tuple[str, int, int], str] = {}
 _AST_CACHE: dict[tuple[str, int, int], ast.Module] = {}
 _LITERALS_CACHE: dict[tuple[str, int, int], tuple[tuple[int, str], ...]] = {}
 _FSTRING_NESTED_CACHE: dict[tuple[str, int, int], bool] = {}
+_PY_FILES_CACHE: dict[str, list[Path]] = {}
 
 
 def _stat_key(path: Path) -> tuple[str, int, int]:
     st = path.stat()
-    return (str(path.resolve()), st.st_mtime_ns, st.st_size)
+    key_path = str(path) if path.is_absolute() else str(path.resolve())
+    return (key_path, st.st_mtime_ns, st.st_size)
 
 
 def clear() -> None:
@@ -26,10 +28,17 @@ def clear() -> None:
     _AST_CACHE.clear()
     _LITERALS_CACHE.clear()
     _FSTRING_NESTED_CACHE.clear()
+    _PY_FILES_CACHE.clear()
 
 
 def py_files(root: Path) -> list[Path]:
-    return sorted(p for p in root.rglob("*.py") if "__pycache__" not in p.parts)
+    key = str(root) if root.is_absolute() else str(root.resolve())
+    cached = _PY_FILES_CACHE.get(key)
+    if cached is not None:
+        return list(cached)
+    found = sorted(p for p in root.rglob("*.py") if "__pycache__" not in p.parts)
+    _PY_FILES_CACHE[key] = found
+    return list(found)
 
 
 def read_text(path: Path, *, encoding: str = "utf-8", errors: str = "strict") -> str:
@@ -42,6 +51,10 @@ def read_text(path: Path, *, encoding: str = "utf-8", errors: str = "strict") ->
     text = path.read_text(encoding=encoding)
     _TEXT_CACHE[key] = text
     return text
+
+
+def cached_ast(path: Path) -> ast.Module | None:
+    return _AST_CACHE.get(_stat_key(path))
 
 
 def parse_ast(path: Path) -> ast.Module:

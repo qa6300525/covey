@@ -37,8 +37,12 @@ class ServiceTests(unittest.TestCase):
                 terminate_owned(identity, timeout=1)
             child.wait(timeout=5)
 
-    def register(self, code='import time; time.sleep(60)', profile='one', health_timeout=None):
-        return register(self.manager_root, self.state, [sys.executable, '-B', '-c', code],
+    def register(self, code=None, profile='one', health_timeout=None):
+        if code is None and Path('/bin/sleep').is_file():
+            cmd = ['/bin/sleep', '60']
+        else:
+            cmd = [sys.executable, '-B', '-c', code or 'import time; time.sleep(60)']
+        return register(self.manager_root, self.state, cmd,
                         workdir=self.root, profile=profile, health_timeout=health_timeout)
 
     def status(self):

@@ -133,10 +133,27 @@ FORM_PREFIXES = {MANAGER_PREFIX: None, launch_config.PICKER_PREFIX: None, DIRECT
                  launch_config.SUBMIT_PREFIX: "launch.submit_launch_form"}
 
 
-class ClickControllerTest(UnifiedCase):
+class ClickControllerTest(unittest.TestCase):
     """Rule 8: a click the Bridge knows has exactly one taker. app/unified.py walks EARLY (by the
     event), then the closed set of kinds, then PANELS (by the value); what none claims goes on to its
     topic's BridgeApp, which takes it by the method ACTIONS names (or a launch form's 开始任务)."""
+
+    @classmethod
+    def setUpClass(cls):
+        from covey.app.unified import UnifiedBridgeApp
+        from support import quiet
+
+        cls._tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls._tmp.cleanup)
+        root = Path(cls._tmp.name).resolve()
+        work = root / "project"
+        work.mkdir()
+        app = UnifiedBridgeApp(script_path=REPO / "bin/covey_bridge.py")
+        args = app.build_parser().parse_args(["--workdir", str(work), "--state-dir", str(root / "state"),
+                                              "--profile", "test-bot"])
+        app.build_context(args)
+        quiet(app, [])
+        cls.app = app
 
     def takers(self, event, form_handler=None):
         raw = card_object(event, "action_value")
@@ -163,6 +180,8 @@ class ClickControllerTest(UnifiedCase):
         # carry a kind in their value, which test_every_emitted_kind_is_accepted reads.
         emitted = set()
         for path in source_cache.py_files(PACKAGE):
+            if "bridge_" not in source_cache.read_text(path):
+                continue
             for node in ast.walk(source_cache.parse_ast(path)):
                 head = node.values[0] if isinstance(node, ast.JoinedStr) and node.values else node
                 if isinstance(head, ast.Constant) and isinstance(head.value, str):
@@ -391,11 +410,15 @@ class EntrypointTests(unittest.TestCase):
             decoy.mkdir()
             (decoy / "__init__.py").write_text("raise SystemExit('imported the cwd package')\n")
             env = {"PATH": os.environ.get("PATH", ""), "HOME": cwd, "PYTHONPATH": ":"}
-            for name, args in (("covey_paths.py", ["--help"]),
-                               ("covey_bridge.py", ["--harness", "unified", "--help"])):
-                result = subprocess.run([sys.executable, "-B", str(BIN / name), *args], cwd=cwd, env=env,
-                                        capture_output=True, text=True, timeout=60)
-                self.assertEqual(result.returncode, 0, name + ": " + result.stderr[-500:])
+            procs = [
+                (name, subprocess.Popen([sys.executable, "-B", str(BIN / name), *args], cwd=cwd, env=env,
+                                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True))
+                for name, args in (("covey_paths.py", ["--help"]),
+                                   ("covey_bridge.py", ["--harness", "unified", "--help"]))
+            ]
+            for name, proc in procs:
+                _, stderr = proc.communicate(timeout=60)
+                self.assertEqual(proc.returncode, 0, name + ": " + stderr[-500:])
 
     def test_launchers_resolve_entry_paths(self):
         self.assertEqual(BIN_DIR, BIN.resolve())
@@ -649,7 +672,11 @@ def read_inventory():
                     and len(arg.args) == 1 and isinstance(arg.args[0], ast.Constant)):
                 return [f"{prefix}_{arg.args[0].value}" for prefix in prefixes]
             if (isinstance(arg, ast.JoinedStr) and len(arg.values) == 2 and isinstance(arg.values[1], ast.Constant)
-                    and isinstance(arg.values[0], ast.FormattedValue) and ast.unparse(arg.values[0].value) == "self.env_prefix"):
+                    and isinstance(arg.values[0], ast.FormattedValue)
+                    and isinstance(arg.values[0].value, ast.Attribute)
+                    and isinstance(arg.values[0].value.value, ast.Name)
+                    and arg.values[0].value.value.id == "self"
+                    and arg.values[0].value.attr == "env_prefix"):
                 return [prefix + arg.values[1].value for prefix in prefixes]
             return None
 
@@ -819,6 +846,7 @@ def heading_anchor(heading):
     return re.sub(r"[^\w\- ]", "", heading.strip().lower()).replace(" ", "-")
 
 
+@lru_cache(maxsize=None)
 def doc_anchors(path):
     anchors, seen = set(), {}
     for _, line in doc_lines(str(path.relative_to(REPO))):
@@ -826,7 +854,13 @@ def doc_anchors(path):
             anchor = heading_anchor(heading.group(1))
             anchors.add(f"{anchor}-{seen[anchor]}" if anchor in seen else anchor)
             seen[anchor] = seen.get(anchor, 0) + 1
-    return anchors
+    return frozenset(anchors)
+
+
+@lru_cache(maxsize=1)
+def _tracked_repo_files():
+    return tuple(p for sub in ("covey", "bin", "scripts", "tests") for p in (REPO / sub).rglob("*")
+                 if p.is_file() and "__pycache__" not in p.parts)
 
 
 class DocReferenceTest(unittest.TestCase):
@@ -835,9 +869,7 @@ class DocReferenceTest(unittest.TestCase):
     is only printed: about half of such hits are words from outside (DOC_EXTERNAL_NAMES)."""
 
     def test_every_path_the_docs_name_exists(self):
-        tracked = [p for sub in ("covey", "bin", "scripts", "tests") for p in (REPO / sub).rglob("*")
-                   if p.is_file() and "__pycache__" not in p.parts]
-        basenames = {p.name for p in tracked}
+        basenames = {p.name for p in _tracked_repo_files()}
         missing, checked = [], 0
         for doc in DOC_FILES:
             for number, line in doc_lines(doc):
@@ -861,26 +893,49 @@ class DocReferenceTest(unittest.TestCase):
         self.assertGreater(checked, 500)  # The docs' paths were found at all (2026-11-05: 872).
 
     def test_names_the_docs_give_are_reported_when_the_code_lacks_them(self):
-        tracked = [p for sub in ("covey", "bin", "scripts", "tests") for p in (REPO / sub).rglob("*")
-                   if p.is_file() and p.suffix in (".py", ".sh", ".json", ".js", ".html", ".css", "")
-                   and "__pycache__" not in p.parts]
-        words = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", "\n".join(p.read_text(errors="replace") for p in tracked)))
-
         def checked(part):  # snake_case of five or more characters, or CamelCase: an identifier, not prose.
             return ("_" in part and len(part) >= 5) or re.match(r"[A-Z][a-z]+[A-Z]", part)
 
-        unknown = []
+        # Collect candidate doc identifiers first, then scan tracked files dropping matches early.
+        entries = []
+        exact_needed = set()
+        prefix_needed = set()
         for doc in DOC_FILES:
             for number, line in doc_lines(doc):
                 for span in CODE_SPAN.finditer(line):
                     name = span.group(2).strip()
                     if not IDENTIFIER.fullmatch(name):
                         continue
-                    parts = name.removesuffix("()").split(".")
-                    lacking = [p for p in parts if checked(p) and p not in DOC_EXTERNAL_NAMES and p not in words
-                               and not (p.endswith("_") and any(w.startswith(p) for w in words))]
-                    if lacking:
-                        unknown.append(f"{doc}:{number} {name}")
+                    parts = [p for p in name.removesuffix("()").split(".") if checked(p) and p not in DOC_EXTERNAL_NAMES]
+                    if not parts:
+                        continue
+                    entries.append((doc, number, name, parts))
+                    for p in parts:
+                        if p.endswith("_"):
+                            prefix_needed.add(p)
+                        else:
+                            exact_needed.add(p)
+
+        tracked = [p for p in _tracked_repo_files() if p.suffix in (".py", ".sh", ".json", ".js", ".html", ".css", "")]
+        remaining_exact = set(exact_needed)
+        remaining_prefix = set(prefix_needed)
+        word_re = re.compile(r"[A-Za-z_][A-Za-z0-9_]{3,}")
+        for p in tracked:
+            if not remaining_exact and not remaining_prefix:
+                break
+            text = source_cache.read_text(p) if p.suffix == ".py" else p.read_text(errors="replace")
+            words = set(word_re.findall(text))
+            remaining_exact -= words
+            if remaining_prefix:
+                for pref in list(remaining_prefix):
+                    if any(w.startswith(pref) for w in words):
+                        remaining_prefix.discard(pref)
+
+        unknown = []
+        for doc, number, name, parts in entries:
+            lacking = [p for p in parts if (p in remaining_prefix if p.endswith("_") else p in remaining_exact)]
+            if lacking:
+                unknown.append(f"{doc}:{number} {name}")
         if unknown:
             print("\nnames in the docs the code does not have (not a failure):\n  " + "\n  ".join(unknown))
 
@@ -966,12 +1021,28 @@ class OldestPythonTest(unittest.TestCase):
         if not hasattr(tokenize, "FSTRING_START"):
             self.skipTest("this Python's own parser rejects them")
         prefix = "rRbBuUfF"
+        # Sound prefilter: a PEP 701 quote-reusing f-string must have an f-string start whose enclosing quote
+        # reappears inside a {...} expression (avoiding false triggers on unrelated dict literals like {"k": 1}).
+        fdouble_re = re.compile(r'(?i)(?<![A-Za-z0-9_])[rbuf]*f[rbuf]*"[^"\n]*\{[^}\n]*"')
+        fsingle_re = re.compile(r"(?i)(?<![A-Za-z0-9_])[rbuf]*f[rbuf]*'[^'\n]*\{[^}\n]*'")
+        fmulti_re = re.compile(r"""(?i)(?<![A-Za-z0-9_])[rbuf]*f[rbuf]*(\"\"\"|''')""")
+        # Also catch single-quoted f-strings that contain a newline inside {...} (Python 3.12+ multiline f-expr).
+        fmulti_expr_re = re.compile(r"""(?i)(?<![A-Za-z0-9_])[rbuf]*f[rbuf]*["'][^"'\n]*\{[^}\n]*\n""")
         found = []
         for path in sorted(p for root in (PACKAGE, BIN, REPO / "scripts", REPO / "tests") for p in source_cache.py_files(root)):
-            if not source_cache.has_string_inside_fstring_expr(path):
+            text = source_cache.read_text(path)
+            if "{" not in text:
+                continue
+            needs_tok = bool(fdouble_re.search(text) or fsingle_re.search(text) or fmulti_expr_re.search(text))
+            if not needs_tok:
+                for m in fmulti_re.finditer(text):
+                    if text.count(m.group(1)) >= 3:
+                        needs_tok = True
+                        break
+            if not needs_tok:
                 continue
             enclosing = []
-            for token in tokenize.generate_tokens(io.StringIO(source_cache.read_text(path)).readline):
+            for token in tokenize.generate_tokens(io.StringIO(text).readline):
                 if token.type == tokenize.FSTRING_END:
                     enclosing.pop()
                     continue

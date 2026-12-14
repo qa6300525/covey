@@ -88,7 +88,26 @@ def _run_git(workdir: Path, args: list[str], *, max_chars: int | None = None) ->
     return proc
 
 
+def _has_git_ancestor(workdir: Path) -> bool:
+    """Fast filesystem check: ``git rev-parse --show-toplevel`` only succeeds if an ancestor has ``.git``."""
+    try:
+        cur = workdir.resolve()
+    except OSError:
+        return True
+    if not cur.exists():
+        return False
+    while True:
+        if (cur / ".git").exists():
+            return True
+        parent = cur.parent
+        if parent == cur:
+            return False
+        cur = parent
+
+
 def _git_root(workdir: Path) -> Path | None:
+    if not _has_git_ancestor(workdir):
+        return None
     proc = _run_git(workdir, ["rev-parse", "--show-toplevel"])
     if proc.returncode != 0:
         return None

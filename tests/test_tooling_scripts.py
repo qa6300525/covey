@@ -42,8 +42,21 @@ _spec = importlib.util.spec_from_file_location("check_doc_links_script", REPO / 
 check_doc_links = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(check_doc_links)
 
+_spec = importlib.util.spec_from_file_location("deploy_bridge_script", REPO / "scripts" / "deploy_bridge.py")
+deploy_bridge = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(deploy_bridge)
+
+_spec = importlib.util.spec_from_file_location("assemble_release_script", REPO / "scripts" / "assemble_release.py")
+assemble_release = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(assemble_release)
+
+_spec = importlib.util.spec_from_file_location("precompile_release_script", REPO / "scripts" / "precompile_release.py")
+precompile_release = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(precompile_release)
+
 DEPLOY = REPO / "scripts" / "deploy_bridge.sh"
 APP = "cli_test"
+_REPO_HEAD = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True).stdout.strip()
 
 
 class DeployFixture(unittest.TestCase):
@@ -69,25 +82,37 @@ class DeployFixture(unittest.TestCase):
             "state_dir": str(self.state.resolve()), "environment": environment,
             "command": [python, "-B", "/releases/old/bin/covey_bridge.py", *args]}))
 
-    def deploy(self, *args, env=None):
+    def deploy_subprocess(self, *args, env=None):
         child = subprocess.run(["bash", str(DEPLOY), *args], env=env or self.env, capture_output=True, text=True,
                                timeout=120)
         lines = child.stdout.splitlines()
         self.assertEqual(len(lines), 1, child.stdout + child.stderr)
         return child.returncode, json.loads(lines[0])
 
+    def deploy(self, *args, env=None, gate_poll=1.0, helpers_in_process=None):
+        buf, err = io.StringIO(), io.StringIO()
+        try:
+            with redirect_stdout(buf), redirect_stderr(err):
+                code = deploy_bridge.main(list(args), root=REPO, env=env or self.env,
+                                          gate_poll=gate_poll, helpers_in_process=helpers_in_process)
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 1
+        lines = buf.getvalue().splitlines()
+        self.assertEqual(len(lines), 1, buf.getvalue() + err.getvalue())
+        return code, json.loads(lines[0])
+
 
 class DeployScriptTests(DeployFixture):
     def test_check_only_takes_the_names_of_the_operations_guide_and_deploys_nothing(self):
-        code, out = self.deploy("--check-only", "--workdir", str(self.workdir), "--profile", "bot", "--",
-                                "--sandbox", "danger-full-access")
+        # End-to-end real bash scripts/deploy_bridge.sh subprocess smoke test.
+        code, out = self.deploy_subprocess("--check-only", "--workdir", str(self.workdir), "--profile", "bot", "--",
+                                           "--sandbox", "danger-full-access")
         self.assertEqual(code, 0, out)
         self.assertEqual((out["ok"], out["note"], out["state_dir"]), (True, "check only, nothing deployed", str(self.state)))
         self.assertEqual(out["bootstrap"], ["--workdir", str(self.workdir), "--profile", "bot", "--app-id", APP,
                                             "--state-dir", str(self.state), "--harness-config",
                                             str(self.data / "harnesses.json"), "--sandbox", "danger-full-access"])
-        self.assertEqual(out["commit"], subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True,
-                                                       text=True).stdout.strip())
+        self.assertEqual(out["commit"], _REPO_HEAD)
         self.assertEqual({key: value for key, value in out["pre"].items() if value},
                          {"env_names": len(runtime_environment(self.env))})
         self.assertTrue(out["run_dir"].startswith(str(self.root / "bridge-deploy-")))
@@ -220,7 +245,7 @@ class DeployQueueTests(DeployFixture):
         holder = {"pid": 4242, "commit": "f" * 40, "task": "/absolute/runs/x"}
         fd = self.hold_lock(holder)
         try:
-            code, out = self.deploy("--workdir", str(self.workdir), "--profile", "bot", "--", "--sandbox", "danger-full-access")
+            code, out = self.deploy_subprocess("--workdir", str(self.workdir), "--profile", "bot", "--", "--sandbox", "danger-full-access")
             self.assertEqual((code, out["ok"], out["deploy_running"]), (3, False, holder), out)
             self.assertIn("another deploy is running", out["error"])
             self.assertNotIn("pre", out)  # Nothing was checked, packed or bootstrapped.
@@ -254,7 +279,7 @@ class DeployQueueTests(DeployFixture):
         stub.parent.mkdir(parents=True, exist_ok=True)
         stub.write_text(f"#!/bin/bash\n'{sys.executable}' -I '{probe}' '{self.services / 'deploy.lock'}' '{seen_file}'\nexit 1\n")
         stub.chmod(0o755)
-        code, out = self.deploy("--workdir", str(self.workdir), "--profile", "bot", "--", "--sandbox", "danger-full-access")
+        code, out = self.deploy_subprocess("--workdir", str(self.workdir), "--profile", "bot", "--", "--sandbox", "danger-full-access")
         self.assertEqual((code, out["error"]), (1, "bootstrap failed, see bootstrap.log"), out)
         seen = json.loads(seen_file.read_text())
         self.assertTrue(seen["held"])  # The bootstrap (and the Bridge it starts) does not inherit the lock.
@@ -354,23 +379,40 @@ def tree(root):
 class AssembleReleaseTests(unittest.TestCase):
     """scripts/assemble_release.py on small fake repositories: the release has the shape of the old single repository."""
 
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._shared = Path(tempfile.mkdtemp(prefix="assemble-shared-"))
+        cls.addClassCleanup(shutil.rmtree, cls._shared, ignore_errors=True)
+        cls.core = cls._shared / "core"
+        cls.core_sha = make_repo(cls.core, CORE_FILES)
+        cls.ext = cls._shared / "ext"
+        cls.ext_sha = make_repo(cls.ext, {**EXT_FILES, "core.lock": f"# c\n{cls.core_sha[:8]}\n"})
+        cls.second = cls._shared / "second"
+        cls.second_sha = make_repo(cls.second, SECOND_FILES)
+
     def setUp(self):
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
-        self.core = self.root / "core"
-        self.core_sha = make_repo(self.core, CORE_FILES)
-        self.ext = self.root / "ext"
-        self.ext_sha = make_repo(self.ext, {**EXT_FILES, "core.lock": f"# c\n{self.core_sha[:8]}\n"})
-        self.second = self.root / "second"
-        self.second_sha = make_repo(self.second, SECOND_FILES)
 
-    def assemble(self, out, *args):
+    def assemble_subprocess(self, out, *args):
         child = subprocess.run([sys.executable, "-B", "-I", str(ASSEMBLE), "--core", str(self.core), "--out", str(out),
                                 *args], capture_output=True, text=True, timeout=60)
         return child.returncode, child.stdout, child.stderr
 
+    def assemble(self, out, *args, core=None):
+        buf, err = io.StringIO(), io.StringIO()
+        argv = ["--core", str(core or self.core), "--out", str(out), *args]
+        try:
+            with redirect_stdout(buf), redirect_stderr(err):
+                code = assemble_release.main(argv)
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 1
+        return code, buf.getvalue(), err.getvalue()
+
     def test_without_extensions_the_release_is_the_cores_git_archive(self):
-        code, out, err = self.assemble(self.root / "r0")
+        # End-to-end real python3 -B -I assemble_release.py subprocess smoke test.
+        code, out, err = self.assemble_subprocess(self.root / "r0")
         self.assertEqual(code, 0, err)
         self.assertEqual(tree(self.root / "r0"), CORE_FILES)
         self.assertEqual(json.loads(out)["extensions"], [])
@@ -398,10 +440,9 @@ class AssembleReleaseTests(unittest.TestCase):
         sha = make_repo(core2, {**CORE_FILES, "extensions/covey_internal/manifest.py": "OLD = 1\n",
                                 "extensions/covey_internal/old_only.py": "", "extensions/enabled": "covey_internal\n"})
         out = self.root / "r2"
-        child = subprocess.run([sys.executable, "-B", "-I", str(ASSEMBLE), "--core", str(core2), "--out", str(out),
-                                "--ext", str(self.second), "--ext", str(self.ext), "--ext-ref", self.second_sha],
-                               capture_output=True, text=True, timeout=60)
-        self.assertEqual(child.returncode, 0, child.stderr)
+        code, _, err = self.assemble(out, "--ext", str(self.second), "--ext", str(self.ext),
+                                     "--ext-ref", self.second_sha, core=core2)
+        self.assertEqual(code, 0, err)
         got = tree(out)
         self.assertNotIn("extensions/covey_internal/old_only.py", got)
         self.assertEqual(got["extensions/covey_internal/manifest.py"], "HARNESSES = {}\n")
@@ -435,20 +476,66 @@ class AssembleReleaseTests(unittest.TestCase):
         self.assertIn("no extension package", err)
 
 
+_MINI_PLUGINS_ENTRY = """#!/usr/bin/env python3
+import argparse, importlib, json, sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if "--help" in sys.argv[1:]:
+    print("usage: covey_plugins.py {deploy-check}")
+    sys.exit(0)
+ap = argparse.ArgumentParser()
+sub = ap.add_subparsers(dest="cmd", required=True)
+dc = sub.add_parser("deploy-check")
+dc.add_argument("--harness-config", default="")
+args = ap.parse_args()
+problems, notes = [], []
+ext_root = ROOT / "extensions"
+enabled_file = ext_root / "enabled"
+pkgs = [ln.strip() for ln in enabled_file.read_text().splitlines() if ln.strip() and not ln.lstrip().startswith("#")] if enabled_file.is_file() else []
+sys.path.insert(0, str(ext_root))
+for pkg in pkgs:
+    manifest = importlib.import_module(f"{pkg}.manifest")
+    hook = (getattr(manifest, "HOOKS", None) or {}).get("deploy_check")
+    if not hook:
+        continue
+    mod = importlib.import_module(hook)
+    res = mod.check(args.harness_config) or {}
+    problems.extend(f"{pkg}: {p}" for p in (res.get("problems") or []))
+    notes.extend(f"{pkg}: {n}" for n in (res.get("notes") or []))
+print(json.dumps({"problems": problems, "notes": notes}, ensure_ascii=False))
+sys.exit(1 if problems else 0)
+"""
+
+
 class DeployExtensionTests(DeployFixture):
     """deploy_bridge.sh --ext-repo: release id, commits in the result, core.lock and environment pre-checks
-    (--check-only on the fake state directory of DeployScriptTests; the core is this checkout)."""
+    (--check-only on the fake state directory of DeployScriptTests; uses a tiny fake core checkout so
+    assemble_release.py + covey_plugins.py deploy-check run end-to-end without archiving 1,400+ repo files 9x)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls._shared = Path(tempfile.mkdtemp(prefix="deploy-ext-shared-"))
+        cls.addClassCleanup(shutil.rmtree, cls._shared, ignore_errors=True)
+        cls._core = cls._shared / "core"
+        cls._head = make_repo(cls._core, {
+            **CORE_FILES,
+            "bin/covey_plugins.py": _MINI_PLUGINS_ENTRY,
+        })
+        cls._ext = cls._shared / "ext"
+        cls._ext_sha = make_repo(cls._ext, {**EXT_FILES, "core.lock": f"# c\n{cls._head[:8]}\n"})
 
     def setUp(self):
         super().setUp()
-        self.head = subprocess.run(["git", "rev-parse", "HEAD"], cwd=REPO, capture_output=True, text=True).stdout.strip()
-        self.ext = self.root / "ext"
-        self.ext_sha = make_repo(self.ext, {**EXT_FILES, "core.lock": f"# c\n{self.head[:8]}\n"})
-        self.base = ["--check-only", "--workdir", str(self.workdir), "--profile", "bot", "--"]
+        self.head = self._head
+        self.ext = self._ext
+        self.ext_sha = self._ext_sha
+        self.base = ["--check-only", "--repo", str(self._core), "--workdir", str(self.workdir), "--profile", "bot", "--"]
         self.tail = ["--sandbox", "danger-full-access"]
 
     def check(self, *extra, env=None):
-        return self.deploy(*self.base[:-1], *extra, "--", *self.tail, env=env)
+        return self.deploy(*self.base[:-1], *extra, "--", *self.tail, env=env, helpers_in_process=True)
 
     def test_without_an_extension_the_result_has_no_extension_fields(self):
         code, out = self.check()
@@ -551,14 +638,25 @@ class PrecompileReleaseTests(unittest.TestCase):
         self.root = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.root, ignore_errors=True)
 
-    def run_script(self, release):
+    def run_script_subprocess(self, release):
         child = subprocess.run([sys.executable, "-B", "-I", str(PRECOMPILE), str(release)], capture_output=True,
                                text=True, timeout=60)
         return child.returncode, child.stderr, json.loads(child.stdout.strip().splitlines()[-1]) if child.stdout else None
 
+    def run_script(self, release):
+        buf, err = io.StringIO(), io.StringIO()
+        try:
+            with redirect_stdout(buf), redirect_stderr(err):
+                code = precompile_release.main([str(release)])
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 1
+        out = buf.getvalue()
+        return code, err.getvalue(), json.loads(out.strip().splitlines()[-1]) if out.strip() else None
+
     def test_code_is_compiled_tests_and_entry_scripts_are_not_and_a_second_run_leaves_the_files_alone(self):
+        # End-to-end real python3 -B -I precompile_release.py subprocess smoke test.
         release = fake_release(self.root / "r")
-        code, err, info = self.run_script(release)
+        code, err, info = self.run_script_subprocess(release)
         self.assertEqual((code, err, info["ok"], info["failed"]), (0, "", True, []))
         self.assertEqual(pyc_names(release), ["__pycache__/harness_bridge.TAG.pyc", "covey/__pycache__/__init__.TAG.pyc",
                                               "covey/app/__pycache__/x.TAG.pyc",
@@ -574,14 +672,20 @@ class PrecompileReleaseTests(unittest.TestCase):
         self.assertEqual((code, info["ok"], info["failed"]), (0, False, ["covey"]))
         self.assertIn("warning", err)
         self.assertIn("covey/app/__pycache__/x.TAG.pyc", pyc_names(release))
-        self.assertEqual(subprocess.run([sys.executable, "-B", "-I", str(PRECOMPILE), str(self.root / "nowhere")],
-                                        capture_output=True, text=True, timeout=60).returncode, 2)
+        self.assertEqual(self.run_script(self.root / "nowhere")[0], 2)
 
     def test_assemble_writes_pyc_only_when_asked_and_a_wrong_interpreter_only_warns(self):
         core = self.root / "core"
         make_repo(core, {"covey/__init__.py": "", "covey/a.py": "A = 1\n", "bin/covey_bridge.py": "# b\n"})
-        run = lambda out, *a: subprocess.run([sys.executable, "-B", "-I", str(ASSEMBLE), "--core", str(core), "--out",
-                                              str(self.root / out), *a], capture_output=True, text=True, timeout=60)
+
+        def run(out, *a):
+            buf, err = io.StringIO(), io.StringIO()
+            try:
+                with redirect_stdout(buf), redirect_stderr(err):
+                    code = assemble_release.main(["--core", str(core), "--out", str(self.root / out), *a])
+            except SystemExit as exc:
+                code = exc.code if isinstance(exc.code, int) else 1
+            return subprocess.CompletedProcess([], code, buf.getvalue(), err.getvalue())
         plain = run("plain")
         self.assertEqual(plain.returncode, 0, plain.stderr)
         self.assertEqual((pyc_names(self.root / "plain"), "precompile" in json.loads(plain.stdout)), ([], False))
@@ -612,7 +716,7 @@ class DeployPrecompileTests(DeployFixture):
         stub.parent.mkdir(parents=True, exist_ok=True)
         stub.write_text("#!/bin/bash\nexit 1\n")
         stub.chmod(0o755)
-        code, out = self.deploy("--workdir", str(self.workdir), "--profile", "bot", "--", "--sandbox", "danger-full-access")
+        code, out = self.deploy_subprocess("--workdir", str(self.workdir), "--profile", "bot", "--", "--sandbox", "danger-full-access")
         self.assertEqual((code, out["error"]), (1, "bootstrap failed, see bootstrap.log"), out)
         return release, out
 
@@ -658,13 +762,13 @@ class DeployRestartGateTests(DeployFixture):
             if stop.is_set() or not (gate / "ready").exists():
                 return
             said["ready"] = json.loads((gate / "ready").read_text())
-            time.sleep(1.5)
+            time.sleep(1.1)
             (gate / "restart").touch()
         waiter = threading.Thread(target=beside, daemon=True)
         waiter.start()
         try:
             code, out = self.deploy("--workdir", str(self.workdir), "--profile", "bot", "--restart-gate", str(gate),
-                                    "--", "--sandbox", "danger-full-access")
+                                    "--", "--sandbox", "danger-full-access", gate_poll=0.05)
         finally:
             stop.set()
             waiter.join(timeout=120)
@@ -693,8 +797,17 @@ class CardkitCheckTests(unittest.TestCase):
         return code, [json.loads(line) for line in lines[:-1]], (lines[-1] if lines else err.getvalue())
 
     def test_a_dry_run_measures_samples_and_files_and_calls_nothing(self):
+        built_cache = {}
+        real_samples = cardkit_check.samples
+
+        def cached_samples(work):
+            if "v" not in built_cache:
+                built_cache["v"] = real_samples(work)
+            return built_cache["v"]
+
         with tempfile.TemporaryDirectory() as root, \
-                mock.patch.object(cardkit_check, "create", side_effect=AssertionError("called")):
+                mock.patch.object(cardkit_check, "create", side_effect=AssertionError("called")), \
+                mock.patch.object(cardkit_check, "samples", side_effect=cached_samples):
             one, many, out = Path(root) / "one.json", Path(root) / "many.json", Path(root) / "out"
             one.write_text(json.dumps(self.CARD))
             many.write_text(json.dumps({"a": self.CARD, "b": {**self.CARD, "body": {"elements": [

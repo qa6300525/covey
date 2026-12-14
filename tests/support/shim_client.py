@@ -226,10 +226,13 @@ class DeviceShim:
             except (subprocess.SubprocessError, ValueError):
                 pass
         self.close_helper()
-        deadline = time.time() + 3
-        while self.stray_processes() and time.time() < deadline:
-            time.sleep(0.1)
-        left = self.stray_processes()
+        left = []
+        if self.tasks or self.attaches:
+            deadline = time.time() + 3
+            left = self.stray_processes()
+            while left and time.time() < deadline:
+                time.sleep(0.1)
+                left = self.stray_processes()
         for pid in left:
             try:
                 os.kill(pid, signal.SIGKILL)

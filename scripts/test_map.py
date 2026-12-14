@@ -180,35 +180,38 @@ with open(out, "w") as f:
 PROVE_TIMEOUT = 900  # Seconds per test module.
 JOBS = test_host.JOBS
 SHARD_SECONDS, MAX_SHARDS = 25, 6
+# Modules whose cold-start/AST-scan fixture cost dominates: sharding multiplies redundant work across processes.
+NO_SHARD_MODULES = frozenset({"test_structure", "test_upgrade_script"})
 # Cold-start duration hints (seconds) for known heavy modules so even a first run without test-map-times.json
 # shards and schedules slowest-first. Overridden by measured timings in test-map-times.json once recorded.
 DEFAULT_SECONDS = {
-    "test_tooling_scripts": 135,
-    "test_claude": 110,
-    "test_agy_accounts": 110,
-    "test_installer": 100,
-    "test_device_gates": 90,
-    "test_device_offline": 80,
+    "test_device_process": 120,
+    "test_device_shim": 75,
     "test_agy": 75,
-    "test_devices": 70,
-    "test_device_browse": 60,
-    "test_device_files": 50,
-    "test_upgrade_script": 60,
-    "test_project_upgrade": 60,
-    "test_launch": 60,
-    "test_butler": 60,
-    "test_diff": 50,
-    "test_detached_runs": 50,
-    "test_backend_contract": 48,
-    "test_project_tidy": 48,
-    "test_harness_switch": 45,
-    "test_test_map": 55,
-    "test_device_process": 50,
-    "test_device_shim": 50,
-    "test_service": 40,
-    "test_track_standby": 30,
-    "test_reply_preservation": 30,
-    "test_web_sync": 30,
+    "test_device_gates": 60,
+    "test_tooling_scripts": 55,
+    "test_project_upgrade": 55,
+    "test_device_offline": 50,
+    "test_web_sync": 50,
+    "test_devices": 46,
+    "test_detached_runs": 42,
+    "test_test_map": 38,
+    "test_launch": 38,
+    "test_harness_switch": 35,
+    "test_butler": 34,
+    "test_project_tidy": 34,
+    "test_collab_flow": 31,
+    "test_questions": 31,
+    "test_device_browse": 28,
+    "test_health": 30,
+    "test_structure": 22,
+    "test_upgrade_script": 25,
+    "test_agy_accounts": 20,
+    "test_claude": 15,
+    "test_installer": 15,
+    "test_service": 15,
+    "test_track_standby": 20,
+    "test_auto_retry": 18,
 }
 MODULE_TIMEOUT = 600  # Seconds per test module in run and build.
 RETRY = 4  # Retry up to this many failing modules once (always isolated) to eliminate flakiness / worker bleed.
@@ -330,9 +333,29 @@ def test_modules() -> list[str]:
 GATED = re.compile(r"^require_(?:extension|hook)\(", re.MULTILINE)
 
 
+_GATED_CACHE: dict[tuple[str, int], list[str]] = {}
+
+
 def gated_modules() -> list[str]:
     """The core test modules that skip whole without an extension (a top-level require_hook(), or require_extension())."""
-    return sorted(path.stem for path in TESTS.glob("test*.py") if GATED.search(path.read_text(encoding="utf-8")))
+    try:
+        key = (str(TESTS.resolve()), TESTS.stat().st_mtime_ns)
+    except OSError:
+        key = None
+    if key is not None and key in _GATED_CACHE:
+        return list(_GATED_CACHE[key])
+    found = []
+    for path in sorted(TESTS.glob("test*.py")):
+        try:
+            with path.open("r", encoding="utf-8", errors="ignore") as f:
+                head = f.read(4096)
+            if GATED.search(head) or (len(head) == 4096 and GATED.search(path.read_text(encoding="utf-8"))):
+                found.append(path.stem)
+        except OSError:
+            continue
+    if key is not None:
+        _GATED_CACHE[key] = found
+    return list(found)
 
 
 TEST_PATH = re.compile(r"(?:tests|(?:extensions|plugins)/[^/]+/tests)/test")
@@ -1727,7 +1750,7 @@ def run_modules(names, jobs, entry, temp, hooks=None, cache=None, isolated=False
         times = {}
     counts = {name: index for index, name in enumerate(test_modules())}
     est = {name: times.get(name, DEFAULT_SECONDS.get(name, 0)) for name in names}
-    split = {name: 1 if jobs <= 1 else shards(est[name]) for name in names}
+    split = {name: 1 if (jobs <= 1 or name in NO_SHARD_MODULES) else shards(est[name]) for name in names}
     order = sorted(((name, index) for name in names for index in range(split[name])),
                    key=lambda part: (-est[part[0]] / split[part[0]], -est[part[0]], counts.get(part[0], 0), part[1]))
     work = Path(tempfile.mkdtemp(prefix="test_map-jobs-"))

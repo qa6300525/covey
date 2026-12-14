@@ -372,6 +372,448 @@ class ScriptedClaudeProcess:
         return True
 
 
+class _InProcessHandle:
+    """Minimal Popen-like handle for InProcessClaudeProcess."""
+
+    def __init__(self, *, slow_exit=False):
+        self.returncode = None
+        self.pid = 0
+        self._slow_exit = slow_exit
+        self._done = threading.Event()
+
+    def finish(self, rc):
+        if self.returncode is None:
+            self.returncode = rc
+        self._done.set()
+
+    def poll(self):
+        return self.returncode
+
+    def wait(self, timeout=None):
+        import subprocess
+        if self.returncode is not None:
+            return self.returncode
+        if self._slow_exit:
+            if not self._done.wait(timeout=timeout):
+                raise subprocess.TimeoutExpired("claude", timeout)
+            return self.returncode
+        if self._done.wait(timeout=timeout):
+            return self.returncode
+        raise subprocess.TimeoutExpired("claude", timeout)
+
+
+class InProcessClaudeProcess:
+    """In-process equivalent of ``tests/fixtures/harness/claude_jsonl.py`` over ``ClaudeProcess``'s API.
+
+    Preserves every wire row, file artifact, error code, control handshake and lifecycle hook without paying
+    per-turn macOS subprocess spawn overhead. Real subprocess smoke tests bypass this patch.
+    """
+
+    QUESTION_INPUT = {
+        "questions": [
+            {
+                "question": "Select inputs",
+                "header": "Inputs",
+                "multiSelect": True,
+                "options": [{"label": "A", "description": "first"}, {"label": "B", "description": "second"}],
+            }
+        ]
+    }
+
+    def __init__(self, argv, ctx, env, *, cancel=None, observe=None):
+        import collections
+        import os
+
+        self.argv = list(argv)
+        self.ctx = ctx
+        self.env = dict(env or {})
+        self.workdir = Path(ctx.workdir)
+        if not self.workdir.is_dir():
+            raise FileNotFoundError(str(self.workdir))
+        idx = self.argv.index(str(CLAUDE_JSONL))
+        raw_scenario = self.argv[idx + 1] if idx + 1 < len(self.argv) else "success"
+        self.scenario, _, self.pause = raw_scenario.partition(":")
+        self.cancel = cancel or threading.Event()
+        self.deadline = None
+        if ctx.timeout > 0:
+            import time
+            self.deadline = time.monotonic() + ctx.timeout
+        self.events = queue.Queue()
+        self.stop = threading.Event()
+        self.prelude = []
+        self.stderr_tail = collections.deque(maxlen=40)
+        self.policy_stop = False
+        self.device = False
+        self.write_size = 0
+        self.write_offset = 0
+        self.turn = 0
+        self._timers = []
+        self._awaiting_handoff_tool = False
+        self._eof_emitted = False
+        self._input_closed = False
+        self.process = _InProcessHandle(slow_exit=(self.scenario == "slow-exit"))
+        self.process.pid = os.getpid()
+        try:
+            (observe or (lambda _: None))(self.process)
+        except BaseException:
+            self.close()
+            raise
+
+    def _emit(self, row):
+        import time
+        if not self.stop.is_set():
+            self.events.put({**row, "_bridge_received_at": time.time()})
+
+    def _emit_eof(self):
+        if not self._eof_emitted:
+            self._eof_emitted = True
+            self.events.put({"type": "bridge_eof"})
+
+    def _assistant(self, text, key, **extra):
+        self._emit({
+            "type": "assistant", "session_id": SID, "uuid": key,
+            "message": {"id": key, "content": [{"type": "text", "text": text}]}, **extra,
+        })
+
+    def _finish(self, text="Complete answer", **extra):
+        self._assistant(text, f"answer-{self.turn}")
+        self._emit({
+            "type": "result", "session_id": SID, "uuid": f"result-{self.turn}",
+            "subtype": "success", "is_error": False, "result": text,
+            "terminal_reason": "completed", **extra,
+        })
+        self._emit({"type": "system", "subtype": "session_state_changed", "session_id": SID, "state": "idle"})
+
+    def _task_event(self, subtype, task, **extra):
+        self._emit({"type": "system", "subtype": subtype, "session_id": SID, "task_id": task,
+                    "tool_use_id": task + "-call", **extra})
+
+    def _schedule(self, delay, fn):
+        def run():
+            if not self.stop.is_set():
+                fn()
+        timer = threading.Timer(delay, run)
+        timer.daemon = True
+        self._timers.append(timer)
+        timer.start()
+
+    def check(self):
+        import subprocess
+        import time
+        from covey.core.harness import JobCancelled
+
+        if self.cancel.is_set():
+            raise JobCancelled("Claude task cancelled")
+        if self.deadline is not None and time.monotonic() >= self.deadline:
+            raise subprocess.TimeoutExpired("claude", 0)
+
+    def initialize(self, hooks=None):
+        self.check()
+        self.hooks = hooks
+        return {
+            "claude_code_version": "2.1.300",
+            "models": [{
+                "value": "fixture-model", "displayName": "Fixture",
+                "supportsEffort": True, "supportedEffortLevels": ["high", "max"],
+            }],
+        }
+
+    def send(self, row):
+        import datetime
+        import json
+        import os
+        import re
+        from covey.backends.claude.process import transport_error
+
+        self.check()
+        if self.stop.is_set() or self.process.poll() is not None or self._input_closed:
+            raise transport_error("process_closed")
+        data = (json.dumps(row, ensure_ascii=False) + "\n").encode()
+        self.write_size = self.write_offset = len(data)
+        kind = row.get("type")
+        if kind == "user":
+            content = (row.get("message") or {}).get("content")
+            first_text = str(content[0].get("text", "")) if isinstance(content, list) and content and isinstance(content[0], dict) else ""
+            if isinstance(content, list) and len(content) == 1 and first_text.split(" ", 1)[0] == "/compact":
+                self._handle_compact(row, first_text)
+                return
+            if first_text.startswith("[Bridge 交接请求]"):
+                self._handle_handoff(first_text)
+                return
+            self._handle_user(row, content, datetime, json, os, re)
+        elif kind == "control_response":
+            import json as _json
+            answer = row["response"]["response"]
+            if self._awaiting_handoff_tool:
+                self._awaiting_handoff_tool = False
+                (self.workdir / "handoff-permission.json").write_text(_json.dumps(answer))
+                self._finish_handoff()
+            else:
+                assert answer["updatedInput"]["answers"] == {"Select inputs": "A, B"}
+                self._emit({
+                    "type": "user", "session_id": SID,
+                    "message": {"content": [{"type": "tool_result", "tool_use_id": "ask-call",
+                                             "content": "PRIVATE_TOOL_RESULT"}]},
+                })
+                self._finish("Answered correctly")
+
+    def _handle_compact(self, row, text):
+        import json
+        # Match sys.argv inside claude_jsonl.py: strip leading python executable so argv[0] is script path.
+        cli_argv = self.argv[1:] if len(self.argv) > 1 and str(self.argv[1]) == str(CLAUDE_JSONL) else list(self.argv)
+        (self.workdir / "compact-argv.json").write_text(json.dumps(cli_argv))
+        (self.workdir / "compact-command.txt").write_text(text)
+        with (self.workdir / "compact-attempts.txt").open("a") as handle:
+            handle.write("1\n")
+        self._emit({"type": "system", "subtype": "init", "session_id": SID, "model": "fixture-model"})
+        self._emit({"type": "system", "subtype": "status", "status": "compacting", "session_id": SID})
+        marker = self.workdir / "compact-failed-once"
+        once = self.scenario in {"compact-error-once", "compact-exit-once"} and not marker.exists()
+        if once:
+            marker.write_text("")
+        if once and self.scenario == "compact-exit-once":
+            self.process.finish(1)
+            self._emit_eof()
+            return
+        if self.scenario == "compact-error" or (once and self.scenario == "compact-error-once"):
+            self._emit({"type": "system", "subtype": "status", "status": None, "compact_result": "failed",
+                        "session_id": SID})
+            self._emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": SID,
+                        "uuid": "compact-result", "result": "", "num_turns": 0, "local_command": "compact"})
+        else:
+            self._emit({"type": "system", "subtype": "status", "status": None, "compact_result": "success",
+                        "session_id": SID})
+            self._emit({"type": "system", "subtype": "compact_boundary", "session_id": SID,
+                        "compact_metadata": {"trigger": "manual", "pre_tokens": 412000, "post_tokens": 9800}})
+            self._emit({**row, "session_id": SID, "isReplay": True})
+            self._emit({
+                "type": "result", "subtype": "success", "is_error": False, "session_id": SID,
+                "uuid": "compact-result", "result": "", "num_turns": 0, "local_command": "compact",
+                "usage": {"input_tokens": 0, "output_tokens": 0},
+                "model_usage_since_last_result": {"fixture-model": {
+                    "inputTokens": 2, "outputTokens": 1900, "cacheReadInputTokens": 410000,
+                    "cacheCreationInputTokens": 0, "contextWindow": 1000000}},
+            })
+        self._emit({"type": "system", "subtype": "session_state_changed", "session_id": SID, "state": "idle"})
+
+    def _handle_handoff(self, text):
+        import json
+        cli_argv = self.argv[1:] if len(self.argv) > 1 and str(self.argv[1]) == str(CLAUDE_JSONL) else list(self.argv)
+        (self.workdir / "handoff-argv.json").write_text(json.dumps(cli_argv))
+        (self.workdir / "handoff-prompt.txt").write_text(text)
+        self._emit({"type": "system", "subtype": "init", "session_id": OTHER, "model": "fixture-model"})
+        if self.scenario == "handoff-hang":
+            return
+        if self.scenario == "handoff-tool":
+            self._awaiting_handoff_tool = True
+            self._emit({"type": "control_request", "request_id": "perm-1", "request": {
+                "subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "rm -rf x"}}})
+            return
+        self._finish_handoff()
+
+    def _finish_handoff(self):
+        if self.scenario == "handoff-error":
+            self._emit({"type": "result", "subtype": "error_during_execution", "is_error": True,
+                        "session_id": OTHER, "result": ""})
+        else:
+            self._emit({"type": "assistant", "session_id": OTHER, "uuid": "summary",
+                        "message": {"id": "summary", "content": [{"type": "text", "text": "目标：修好 X。下一步：跑测试。"}]}})
+            self._emit({"type": "result", "subtype": "success", "is_error": False, "session_id": OTHER,
+                        "result": "目标：修好 X。下一步：跑测试。"})
+
+    def _handle_user(self, row, content, datetime, json, os, re):
+        self.turn += 1
+        if self.turn == 1:
+            self._emit({"type": "system", "subtype": "init", "session_id": SID})
+        if self.scenario != "missing-ack":
+            self._emit({**row, "session_id": SID, "isReplay": True})
+        self._emit({"type": "system", "subtype": "session_state_changed", "session_id": SID, "state": "running"})
+        sc = self.scenario
+        if sc.startswith("policy-"):
+            child = {"parent_tool_use_id": "child-policy"} if "child" in sc else {}
+            if "fallback" in sc:
+                event = {"type": "content_block_start", "index": 0, "content_block": {
+                    "type": "fallback", "from": {"model": "claude-opus-5-5"}, "to": {"model": "claude-opus-5"},
+                    "trigger": {"type": "refusal", "category": "frontier_llm", "explanation": "PRIVATE_POLICY_TEXT"}}}
+            else:
+                event = {"type": "message_delta", "delta": {"stop_reason": "refusal", "stop_details": {
+                    "type": "refusal", "category": "cyber", "explanation": "PRIVATE_POLICY_TEXT"}}}
+            if child:
+                for n, name in ((1, "policy"), (2, "policy-2")):
+                    self._emit({"type": "assistant", "session_id": SID, "uuid": f"spawn-{n}", "message": {
+                        "id": f"spawn-{n}", "content": [{"type": "tool_use", "id": "child-" + name, "name": "Agent",
+                                                         "input": {"description": f"标注第 {n} 块", "prompt": "PRIVATE_PROMPT"}}]}})
+                    self._emit({"type": "assistant", "session_id": SID, "parent_tool_use_id": "child-" + name,
+                                "uuid": f"read-{n}", "message": {"id": f"read-{n}", "content": [
+                                    {"type": "tool_use", "id": f"read-call-{n}", "name": "Read", "input": {
+                                        "file_path": f"/work/chunk0{n}.txt", "offset": 1201, "limit": 400}}]}})
+            self._emit({"type": "stream_event", "session_id": SID, "event": event, **child})
+            if child:
+                self._emit({"type": "assistant", "session_id": SID, "uuid": "refused-1", **child,
+                            "message": {"id": "refused-msg-1", "stop_reason": "refusal", "content": []}})
+            if "once" in sc:
+                self._emit({"type": "user", "session_id": SID, "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "child-policy", "is_error": True, "content": "refused"}]}})
+                self._emit({"type": "user", "session_id": SID, "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "child-policy-2", "content": "chunk 2 done"}]}})
+                self._finish("主任务绕开了被拦的那块")
+            else:
+                if child and "main" in sc:
+                    self._emit({"type": "stream_event", "session_id": SID, "event": event})
+                elif child:
+                    self._emit({"type": "stream_event", "session_id": SID, "event": event,
+                                "parent_tool_use_id": "child-policy-2"})
+                self._finish("THIS LATER SUCCESS MUST NOT BE DELIVERED")
+        elif sc in {"cancel", "timeout"}:
+            self._assistant("working", "progress")
+        elif sc == "question":
+            self._emit({
+                "type": "assistant", "session_id": SID, "uuid": "question-message",
+                "message": {"id": "question-message", "content": [
+                    {"type": "tool_use", "id": "ask-call", "name": "AskUserQuestion", "input": self.QUESTION_INPUT}]},
+            })
+            self._emit({
+                "type": "control_request", "request_id": "question-request",
+                "request": {"subtype": "can_use_tool", "tool_name": "AskUserQuestion",
+                            "tool_use_id": "ask-call", "input": self.QUESTION_INPUT},
+            })
+        elif sc == "steer" and self.turn == 1:
+            self._assistant("First part", "progress")
+            self._finish("First turn")
+        elif sc == "errors":
+            self._emit({"type": "result", "subtype": "error_max_turns", "is_error": True,
+                        "session_id": SID, "uuid": "result-error", "errors": ["PRIVATE_ERROR_SENTINEL"]})
+        elif sc == "aborted":
+            self._finish(terminal_reason="aborted_tools")
+        elif sc == "foreign":
+            self._finish(session_id=OTHER)
+        elif sc == "child":
+            self._assistant("CHILD_ONLY", "child-answer", parent_tool_use_id="agent-call")
+            self._finish()
+        elif sc in ("subagents", "subagent-ends"):
+            usage = {"input_tokens": 2, "cache_read_input_tokens": 100, "cache_creation_input_tokens": 10,
+                     "output_tokens": 1}
+            self._emit({"type": "assistant", "session_id": SID, "uuid": "call", "message": {"id": "root-call", "content": [
+                {"type": "tool_use", "id": "agent-call", "name": "Agent", "input": {"description": "检查"}}]}})
+            child = {"id": "child-1", "content": [{"type": "text", "text": "CHILD_ONLY"}], "stop_reason": None, "usage": usage}
+            for key in ("c1", "c1-again"):
+                self._emit({"type": "assistant", "session_id": SID, "uuid": key, "parent_tool_use_id": "agent-call",
+                            "message": child})
+            cwd = os.path.realpath(str(self.workdir))
+            config_dir = self.env.get("CLAUDE_CONFIG_DIR") or os.environ["CLAUDE_CONFIG_DIR"]
+            store = os.path.join(config_dir, "projects", re.sub(r"[^a-zA-Z0-9]", "-", cwd), SID, "subagents")
+            os.makedirs(store, exist_ok=True)
+            with open(os.path.join(store, "agent-a1.meta.json"), "w") as handle:
+                json.dump({"toolUseId": "agent-call", "spawnDepth": 1}, handle)
+            now = datetime.datetime.now(datetime.timezone.utc).isoformat()
+            final = {**child, "stop_reason": "end_turn", "usage": {**usage, "output_tokens": 40}}
+            old = {"id": "earlier-turn", "stop_reason": "end_turn", "usage": {**usage, "output_tokens": 999}}
+            with open(os.path.join(store, "agent-a1.jsonl"), "w") as handle:
+                for stamp, message in (("2000-01-01T00:00:00.000Z", old), (now, final)):
+                    handle.write(json.dumps({"type": "assistant", "timestamp": stamp, "message": message}) + "\n")
+            if sc == "subagent-ends":
+                self._emit({"type": "user", "session_id": SID, "uuid": "call-result", "message": {
+                    "role": "user", "content": [{"type": "tool_result", "tool_use_id": "agent-call", "content": "done"}]}})
+            self._finish()
+        elif sc == "child-failed":
+            for task, status in (("check-1", "failed"), ("check-2", "completed")):
+                self._task_event("task_started", task)
+                self._task_event("task_notification", task, status=status)
+            self._finish()
+        elif sc == "child-failed-late":
+            self._finish()
+            self._task_event("task_notification", "child-task", status="failed")
+            self.process.finish(0)
+            self._emit_eof()
+        elif sc == "background-late":
+            self._task_event("task_started", "bg-task")
+            self._finish("Waiting for the background task")
+            def resume_bg():
+                self._task_event("task_notification", "bg-task", status="completed")
+                self._emit({"type": "system", "subtype": "session_state_changed", "session_id": SID, "state": "running"})
+                self.turn += 1
+                self._finish("Final after background")
+            self._schedule(0.05, resume_bg)
+        elif sc in {"background-running", "background-chain"}:
+            rounds = 3 if sc == "background-chain" else 1
+            step_delay = float(self.pause or 1.2)
+            def emit_round(n):
+                if n > 1:
+                    self._task_event("task_notification", f"bg-{n - 1}", status="completed")
+                    self._emit({"type": "system", "subtype": "session_state_changed", "session_id": SID, "state": "running"})
+                    self.turn += 1
+                self._emit({"type": "assistant", "session_id": SID, "uuid": f"wait-{n}", "message": {
+                    "id": f"wait-{n}", "content": [{"type": "tool_use", "id": f"bg-{n}-call", "name": "Bash", "input": {}}]}})
+                self._task_event("task_started", f"bg-{n}")
+                self._finish(f"Reply {n}")
+            emit_round(1)
+            for n in range(2, rounds + 1):
+                self._schedule(step_delay * (n - 1), lambda n=n: emit_round(n))
+        elif sc == "max-tokens":
+            self._finish(stop_reason="max_tokens")
+        elif sc == "image":
+            assert any(b.get("type") == "image" and b["source"]["data"] == "aW1hZ2U=" for b in content)
+            self._finish()
+        elif sc == "malformed":
+            self._emit({"type": "bridge_error"})
+        else:
+            self._finish("Final after supplement" if sc == "steer" else "Complete answer")
+
+    def receive(self, timeout=0.1):
+        import time
+        self.check()
+        wait = timeout
+        if self.deadline is not None:
+            wait = min(wait, max(0.0, self.deadline - time.monotonic()))
+        wait = min(wait, 0.05)
+        try:
+            return self.events.get(timeout=wait)
+        except queue.Empty:
+            return None
+
+    def end_input(self):
+        self._input_closed = True
+        if self.scenario == "slow-exit":
+            self._emit_eof()
+            return
+        stays_open = (self.scenario in {"cancel", "timeout", "handoff-hang", "background-running", "background-chain"}
+                      or (self.scenario.startswith("policy-") and "once" not in self.scenario))
+        if not stays_open:
+            self.process.finish(7 if self.scenario == "nonzero" else 0)
+            self._emit_eof()
+
+    def close(self):
+        self.stop.set()
+        for timer in self._timers:
+            timer.cancel()
+        self._timers.clear()
+        if self.process.returncode is None:
+            self.process.finish(-15)
+        self._emit_eof()
+        return True
+
+
+def in_process_claude_process():
+    """Patch ``ClaudeProcess`` in runtime/handoff so ``claude_jsonl.py`` runs in-process."""
+    import contextlib
+    from covey.backends.claude import handoff as claude_handoff, process as claude_process, runtime as claude_runtime
+
+    real_cls = claude_process.ClaudeProcess
+
+    def factory(argv, ctx, env, *, cancel=None, observe=None):
+        if any(str(part) == str(CLAUDE_JSONL) for part in argv):
+            return InProcessClaudeProcess(argv, ctx, env, cancel=cancel, observe=observe)
+        return real_cls(argv, ctx, env, cancel=cancel, observe=observe)
+
+    @contextlib.contextmanager
+    def _ctx():
+        with mock.patch.object(claude_runtime, "ClaudeProcess", factory), \
+                mock.patch.object(claude_handoff, "ClaudeProcess", factory):
+            yield
+
+    return _ctx()
+
+
 # MASO SDK.
 
 class Unreadable:

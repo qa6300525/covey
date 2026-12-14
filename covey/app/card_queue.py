@@ -61,10 +61,22 @@ class CardActionQueue:
             return False
         return True
 
+    def wake(self):
+        """Wake idle workers after ``shutdown`` is set so they exit without waiting for the poll timeout."""
+        with self.start_lock:
+            if not self.started:
+                return
+            count = self.running
+        for _ in range(count):
+            try:
+                self.queue.put_nowait(None)
+            except queue.Full:
+                break
+
     def _work(self):
         while True:
             try:
-                handler, *args = self.queue.get(timeout=.5)
+                item = self.queue.get(timeout=.5)
             except queue.Empty:
                 with self.start_lock:  # Under the lock submit puts with: nothing queued is left without a worker.
                     if self.topics.runtime.shutdown.is_set() and self.queue.empty():
@@ -72,6 +84,15 @@ class CardActionQueue:
                         self.started = self.running > 0
                         return
                 continue
+            if item is None:
+                self.queue.task_done()
+                with self.start_lock:
+                    if self.topics.runtime.shutdown.is_set() and self.queue.empty():
+                        self.running -= 1
+                        self.started = self.running > 0
+                        return
+                continue
+            handler, *args = item
             try:
                 handler(*args)
             except Exception as exc:

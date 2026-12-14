@@ -859,11 +859,13 @@ class BridgeSideTests(UnifiedCase):
     def test_a_runner_marks_its_job_done_before_its_uploads_end(self):
         before = set(threading.enumerate())
         order = []
-        upload = threading.Thread(target=lambda: (time.sleep(0.3), order.append("uploaded")), name="artifact-upload")
-        update = threading.Thread(target=lambda: (time.sleep(0.1), order.append("card")), name="card-updates")
+        done_seen = threading.Event()
+        upload = threading.Thread(target=lambda: (done_seen.wait(2), order.append("uploaded")), name="artifact-upload")
+        update = threading.Thread(target=lambda: order.append("card"), name="card-updates")
         upload.start(), update.start()
         task_runner._wait_background(before, uploads=False)
         order.append("done")
+        done_seen.set()
         task_runner._wait_background(before)
         self.assertEqual(order, ["card", "done", "uploaded"])
 
@@ -1216,7 +1218,7 @@ class RunnerTests(UnifiedCase):
             runner = threading.Thread(target=task_runner.runner_main,
                                       args=(["--run-dir", str(directory), "--await-handoff", "n1"],))
             runner.start()  # The handoff there names no runner (a bridge's own spawn): not taken.
-            time.sleep(0.3)
+            time.sleep(0.08)
             self.assertFalse((directory / rd.RUNNER).exists())
             run_files(directory, handoff={**handoff, "prestart": "n1"})
             runner.join(30)
@@ -1252,7 +1254,7 @@ class RunnerTests(UnifiedCase):
         def client(profile):
             calls.append((threading.current_thread().name, profile))
             if threading.current_thread().name == background.WARMUP:
-                time.sleep(0.3)  # Still building when the job ends: the runner waits for it.
+                time.sleep(0.08)  # Still building when the job ends: the runner waits for it.
             raise ValueError("SDK profile unavailable")
 
         def generate(self, ctx, job, session_id, progress):
@@ -1356,7 +1358,7 @@ class SDKWarmupTests(unittest.TestCase):
 
         class Client:
             def __init__(self, app_id, secret, domain):
-                time.sleep(0.3)  # lark_oapi's import and build: 2.7-3.7 s live (S32).
+                time.sleep(0.08)  # lark_oapi's import and build: 2.7-3.7 s live (S32).
                 builds.append(threading.current_thread().name)
 
             def warm(self):  # Its HTTP stack, a connection and the token (S48).

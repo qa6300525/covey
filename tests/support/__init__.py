@@ -67,19 +67,114 @@ form_transitions.install()
 
 # A record's journal note is appended on a thread of its own (covey/core/store.py note_change): a test's temporary directory
 # removed meanwhile got its journal made again and would not go (Directory not empty). A removal waits for the notes first.
+import atexit as _atexit  # noqa: E402
+import itertools as _itertools  # noqa: E402
 import shutil as _shutil  # noqa: E402
 from covey.core import store as _store  # noqa: E402
 
 _RMTREE, _FLUSH_NOTES = _shutil.rmtree, getattr(_store, "flush_notes", None)  # None: a release before it (prove --base).
+_TRASH_SEQ = _itertools.count(1)
+_TRASH_DIRS: dict[str, Path] = {}
 
 
-def _rmtree_after_the_notes(*args, **kwargs):
+def _drain_trash() -> None:
+    roots = list(_TRASH_DIRS.values())
+    _TRASH_DIRS.clear()
+    for root in roots:
+        # test_map's parent runner removes the entire cv-tm-* / test_map-jobs-* tree at exit;
+        # skipping redundant per-file rmtree here keeps persistent worker shutdown instant.
+        text = str(root)
+        if "/cv-tm-" in text or "/test_map-jobs-" in text:
+            continue
+        if root.exists():
+            _RMTREE(root, ignore_errors=True)
+
+
+_atexit.register(_drain_trash)
+
+
+def _rmtree_after_the_notes(path, ignore_errors=False, onerror=None, *, onexc=None, dir_fd=None):
     if _FLUSH_NOTES is not None:
         _FLUSH_NOTES()
-    return _RMTREE(*args, **kwargs)
+    # Defer TemporaryDirectory removal on macOS via O(1) rename into a per-process trash folder drained in parallel
+    # at exit: path disappears immediately for the test while avoiding synchronous per-file APFS/EDR unlink stalls.
+    if sys.platform == "darwin" and onerror is None and onexc is None and dir_fd is None:
+        try:
+            target = Path(path)
+            tmp_root = Path(tempfile.gettempdir())
+            parent = target.parent
+            if parent == tmp_root or parent.resolve() == tmp_root.resolve():
+                key = str(parent)
+                trash = _TRASH_DIRS.get(key)
+                if trash is None or not trash.is_dir():
+                    trash = parent / f".cv-trash-{os.getpid()}"
+                    trash.mkdir(exist_ok=True)
+                    _TRASH_DIRS[key] = trash
+                if target != trash and target.exists():
+                    os.rename(target, trash / str(next(_TRASH_SEQ)))
+                    return
+        except OSError:
+            pass
+    kwargs = {"ignore_errors": ignore_errors}
+    if onerror is not None:
+        kwargs["onerror"] = onerror
+    if onexc is not None:
+        kwargs["onexc"] = onexc
+    if dir_fd is not None:
+        kwargs["dir_fd"] = dir_fd
+    return _RMTREE(path, **kwargs)
 
 
 _shutil.rmtree = _rmtree_after_the_notes
+
+
+# Prevent unit tests on developer hosts with a real ``lark-cli`` installed on PATH from accidentally spawning it
+# and sending real Feishu RPCs (e.g. via topic_links._read_message). Tests that mock subprocess.run, pass a fake
+# runner, or prepend a fake lark-cli inside a temporary directory on PATH are unaffected.
+import subprocess as _subprocess  # noqa: E402
+from covey.feishu import transport as _feishu_transport  # noqa: E402
+
+_ORIG_SUBPROCESS_RUN = _subprocess.run
+_ORIG_RUN_CLI = _feishu_transport.run_cli
+_ORIG_TRANSPORT_CALL = _feishu_transport._call
+
+
+def _is_temp_cli(binary: str) -> bool:
+    real = os.path.realpath(binary)
+    tmp_real = os.path.realpath(tempfile.gettempdir())
+    for root in (tmp_real, "/tmp", "/private/tmp", "/var/folders", "/private/var/folders", "/dev/shm"):
+        if real.startswith(root + os.sep):
+            return True
+    return False
+
+
+def _host_lark_cli_blocked(argv, runner, env=None) -> bool:
+    effective = runner if runner is not None else _feishu_transport.subprocess.run
+    if effective is _ORIG_SUBPROCESS_RUN and argv and str(argv[0]) == "lark-cli":
+        which = _shutil.which("lark-cli", path=(env or os.environ).get("PATH"))
+        return which is None or not _is_temp_cli(which)
+    return False
+
+
+def _missing_lark_cli(*_args, **_kwargs):
+    raise FileNotFoundError(2, "No such file or directory: 'lark-cli'")
+
+
+def _guarded_run_cli(argv, *, runner=None, **kwargs):
+    if _host_lark_cli_blocked(argv, runner, kwargs.get("env")):
+        raise FileNotFoundError(2, "No such file or directory: 'lark-cli'")
+    return _ORIG_RUN_CLI(argv, runner=runner, **kwargs)
+
+
+def _guarded_transport_call(argv, *, timeout, log, uuid, retry_safe, runner, clock):
+    if _host_lark_cli_blocked(argv, runner):
+        runner = _missing_lark_cli
+    return _ORIG_TRANSPORT_CALL(argv, timeout=timeout, log=log, uuid=uuid, retry_safe=retry_safe,
+                                runner=runner, clock=clock)
+
+
+_feishu_transport.run_cli = _guarded_run_cli
+_feishu_transport._call = _guarded_transport_call
 
 
 # The gateway the tests run on is this stand-in, configured the way a deployment would in harnesses.json

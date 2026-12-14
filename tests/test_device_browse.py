@@ -679,9 +679,9 @@ class SelfCheckTest(DeviceEnv, unittest.TestCase):
                          "gpu1 上的 agy 没有登录：在设备上运行一次 agy，选 Google OAuth 登录（打开它给的链接、把授权码贴回终端），再自检。")
 
     def test_a_probe_that_times_out_is_a_timeout_not_a_hang(self):
-        self.tool("claude", 'case "$1" in --version) echo "2.1.310";; auth) echo \'{"loggedIn": true}\';; *) sleep 30;; esac')
-        self.tool("codex", 'case "$1" in --version) echo "codex-cli 0.1";; login) echo ok;; *) echo ok;; esac')
+        self.good_tools()
         profile = self.check(now=lambda: 1.0).profile
+        self.tool("claude", 'case "$1" in --version) echo "2.1.310";; auth) echo \'{"loggedIn": true}\';; *) sleep 30;; esac')
         answer = device_probe.probe_harness(self.device.transport, self.config.device("gpu1"), "claude", profile, timeout=1)
         self.assertEqual((answer["ok"], answer["reason"]), (False, "timeout"))
 

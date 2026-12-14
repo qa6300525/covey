@@ -9,8 +9,9 @@ from __future__ import annotations
 
 import tempfile
 from pathlib import Path
+from unittest import mock
 
-from covey.core import run_dir as rd
+from covey.core import run_dir as rd, sqlite_cache
 from covey.core.jobs import job_path, read_job_record, upsert_job_record
 from covey.core.state import ensure_private_dir, write_json
 from covey.core.topics import topic_file
@@ -23,6 +24,11 @@ def state_dir(test) -> Path:
     """A fresh state directory, removed by ``test``'s cleanups."""
     temp = tempfile.TemporaryDirectory()
     test.addCleanup(temp.cleanup)
+    noop = lambda *args, **kwargs: None  # noqa: E731
+    test.enterContext(mock.patch.object(sqlite_cache, "put_record", noop))
+    test.enterContext(mock.patch.object(sqlite_cache, "put_many", noop))
+    test.enterContext(mock.patch.object(sqlite_cache, "delete_many", noop))
+    test.enterContext(mock.patch.object(sqlite_cache, "get_many", lambda *args, **kwargs: {}))
     return Path(temp.name)
 
 

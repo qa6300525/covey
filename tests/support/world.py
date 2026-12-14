@@ -12,6 +12,7 @@ Every app logs into ``self.logs`` instead of stdout. Before a fixture's temporar
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import threading
 import time
@@ -50,18 +51,35 @@ def build_claude_app(backend=None):
     return app
 
 
+def _fast_app_storage(test):
+    """App-level fixtures (`TopicFixture`, `UnifiedCase`) write thousands of small JSON state files into a fresh
+    per-test TemporaryDirectory. Skip per-dir SQLite WAL creation while keeping real atomic renames,
+    0o600 permissions, form_transitions checks and directory cache invalidation intact."""
+    if getattr(test, "real_atomic_writes", False):
+        return
+    from covey.core import sqlite_cache
+
+    noop = lambda *args, **kwargs: None
+    test.enterContext(mock.patch.object(sqlite_cache, "put_record", noop))
+    test.enterContext(mock.patch.object(sqlite_cache, "put_many", noop))
+    test.enterContext(mock.patch.object(sqlite_cache, "delete_many", noop))
+    test.enterContext(mock.patch.object(sqlite_cache, "get_many", lambda *args, **kwargs: {}))
+
+
 def stop_background(test, apps, leftovers, timeout=2.0):
     """A fixture's cleanup, run before its temporary directory goes: set each app's shutdown, so its
     polling loops (receipt watchers, held supplements, card action workers) end, and wait for the threads
     the test started. One left running writes into the removed directory while later tests run."""
     from covey.app.card_queue import CardActionQueue
 
+    seen_queues = set()
     for app in apps():
         app.runtime.shutdown.set()
-        for queue in vars(app).values():
-            if isinstance(queue, CardActionQueue) and queue.started:
-                for _ in range(queue.workers):  # An idle worker sees the shutdown now, not after its poll.
-                    queue.submit("", lambda: None)
+        candidates = list(vars(app).values()) + list(getattr(app.runtime, "card_queues", ()))
+        for queue in candidates:
+            if isinstance(queue, CardActionQueue) and id(queue) not in seen_queues:
+                seen_queues.add(id(queue))
+                queue.wake()
     if left := leftovers.threads(timeout):
         test.fail(f"threads still running {timeout} s after the test: {sorted({thread.name for thread in left})}")
 
@@ -89,6 +107,7 @@ def wait_for(test, predicate, timeout=10):
 
 class TopicFixture:
     def setUp(self):
+        _fast_app_storage(self)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.addCleanup(stop_background, self, lambda: [self.app], Leftovers())
@@ -172,6 +191,7 @@ class UnifiedCase(unittest.TestCase):
     def setUp(self):
         from covey.core.state import write_private_text
 
+        _fast_app_storage(self)
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.built = []  # Every UnifiedBridgeApp bridge() made: one per restart.

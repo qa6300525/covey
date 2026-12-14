@@ -19,7 +19,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 
-from covey.backends.agy import accounts as agy_accounts
+from covey.backends.agy import accounts as agy_accounts, bridge as agy_bridge
 from covey.backends.agy.bridge import AntigravityBackend
 from covey.core import extensions
 from covey.core.harness import RunCallbacks, RunInputs, RunRequest
@@ -293,7 +293,129 @@ class RankTests(unittest.TestCase):
             self.assertEqual(agy_accounts.pick(state, accounts, "gemini", now).name, "副号2")
 
 
+def _in_process_agy_probe(command, home, cwd, environ):
+    """In-process equivalent of agy_accounts.probe() against WRAPPER: exercises ScratchHome + FAKE_PROBES + buckets()."""
+    try:
+        scratch = agy_accounts.ScratchHome(cwd, {"HOME": str(home)})
+        path = scratch.__enter__()
+    except OSError:
+        return None
+    try:
+        own = os.path.join(str(path), ".gemini", "antigravity-cli")
+        cli = os.path.dirname(os.path.realpath(os.path.join(own, "antigravity-oauth-token")))
+        probes_path = environ.get("FAKE_PROBES") or os.environ.get("FAKE_PROBES")
+        if probes_path:
+            with open(probes_path, "a") as probes:
+                probes.write(cli + "\n")
+            if os.path.exists(os.path.join(own, "conversations")):
+                with open(probes_path + ".saw", "a") as saw:
+                    saw.write(os.path.realpath(os.path.join(own, "conversations")) + "\n")
+        raw_usage = environ.get("FAKE_USAGE", os.environ.get("FAKE_USAGE", "{}"))
+        found = json.loads(raw_usage).get(cli)
+        if found is None:
+            return None
+        return agy_accounts.buckets(json.dumps(found))
+    finally:
+        scratch.__exit__(None, None, None)
+
+
+def _in_process_agy_stream(argv, *, stdin_text="", timeout=None, on_line=None, env=None, cwd=None,
+                           cancel_event=None, process_observer=None, ctx=None):
+    """In-process equivalent of WRAPPER + agy_stream.py for TurnSetup tests (non-smoke)."""
+    run_env = env if env is not None else os.environ
+    home = run_env.get("HOME", "")
+    own = os.path.join(home, ".gemini", "antigravity-cli")
+    cli = os.path.dirname(os.path.realpath(os.path.join(own, "antigravity-oauth-token")))
+    spent_map = json.loads(run_env.get("FAKE_SPENT", os.environ.get("FAKE_SPENT", "{}")))
+    spent = spent_map.get(cli, run_env.get("FAKE_AGY_SPENT", ""))
+    # Strip leading [python, -I, wrapper] prefix so recorded argv matches what agy_stream.py sees as sys.argv[1:].
+    args = list(argv[3:]) if len(argv) >= 3 and str(argv[2]).endswith("agy_wrapper.py") else list(argv[1:])
+    record = {
+        "argv": args,
+        "stdin": stdin_text or "",
+        "cwd": str(cwd or os.getcwd()),
+        "home": home,
+        "spent": spent,
+        "cli": os.path.realpath(own),
+    }
+    rec_path = run_env.get("FAKE_AGY_RECORD") or os.environ.get("FAKE_AGY_RECORD")
+    if rec_path:
+        Path(rec_path).write_text(json.dumps(record))
+        with open(rec_path + ".all", "a") as runs:
+            runs.write(json.dumps(record) + "\n")
+
+    scenario = run_env.get("FAKE_AGY_SCENARIO", os.environ.get("FAKE_AGY_SCENARIO", "ok"))
+    sid = args[args.index("--conversation") + 1] if "--conversation" in args else SID
+    text = run_env.get("FAKE_AGY_TEXT", os.environ.get("FAKE_AGY_TEXT", "完成"))
+    usage_row = {"input_tokens": 15436, "output_tokens": 132, "thinking_tokens": 65,
+                 "cache_read_tokens": 11130, "total_tokens": 15568}
+
+    def emit(row):
+        if on_line is not None:
+            on_line(json.dumps(row, ensure_ascii=False))
+
+    def step(index, state, kind, **fields):
+        emit({"event": "step_update", "step_update": {"conversation_id": sid, "step_index": index, "state": state,
+                                                      "step_type": kind, **fields}})
+
+    def emit_result(status, response="", **fields):
+        emit({"event": "result", "result": {"conversation_id": sid, "status": status, "response": response,
+                                            "duration_seconds": 7.1, "num_turns": 1, "usage": usage_row, **fields}})
+
+    rc_holder = [0]
+
+    def _done(code, stderr=""):
+        rc_holder[0] = code
+        if process_observer is not None:
+            process_observer(type("_FakeProc", (), {"pid": os.getpid(), "poll": staticmethod(lambda: rc_holder[0])})())
+        return code, stderr
+
+    if spent == "before-init":
+        emit({"event": "result", "result": {"conversation_id": "", "status": "ERROR", "response": "", "error":
+              "RESOURCE_EXHAUSTED (code 429): You have exhausted your capacity on this model. Your quota will reset after "
+              "1h2m3s."}})
+        return _done(1)
+    if scenario == "logged-out" or spent == "logged-out":
+        stderr = ("Authentication required. Please visit the URL to log in:\n"
+                  "  https://accounts.google.com/o/oauth2/auth?x=1\n"
+                  "error: authentication failed or timed out\n")
+        emit({"event": "result", "result": {"conversation_id": "", "status": "ERROR", "response": "",
+                                            "error": "authentication failed or timed out"}})
+        return _done(1, stderr)
+
+    emit({"event": "init", "conversation_id": sid,
+          "init": {"cwd": record["cwd"], "tools": ["run_command", "view_file"], "permission_mode": "always-proceed"}})
+    step(0, "DONE", "user_input")
+    if spent == "after-input":
+        emit_result("ERROR", error="You have exhausted your quota on this model.")
+        return _done(1)
+    step(1, "ACTIVE", "agent_response", text_delta="先看一下")
+    step(1, "ACTIVE", "agent_response", text_delta="目录")
+    step(1, "DONE", "agent_response", duration_seconds=4.0, usage={
+        "input_tokens": 13187, "output_tokens": 91, "thinking_tokens": 40, "cache_read_tokens": 0, "total_tokens": 13278})
+    step(2, "ACTIVE", "tool", tool_name="run_command", tool_info={"name": "run_command", "parameters": {
+        "CommandLine": "ls", "Cwd": "/x"}})
+    step(2, "DONE", "tool", tool_name="run_command", duration_seconds=0.07, tool_info={
+        "name": "run_command", "parameters": {"CommandLine": "ls"}, "output": "PRIVATE_OUTPUT\r\n"})
+    if spent == "after-steps":
+        emit_result("ERROR", error="You have exhausted your quota on this model. PRIVATE_DETAIL")
+        return _done(1)
+    if scenario == "busy":
+        emit_result("ERROR", error="429 RESOURCE_EXHAUSTED: PRIVATE_DETAIL")
+        return _done(3)
+    if scenario == "error":
+        emit_result("ERROR", error="PRIVATE_DETAIL internal")
+        return _done(3)
+    step(3, "ACTIVE", "agent_response", text_delta=text)
+    step(3, "DONE", "agent_response", text_delta="\n", duration_seconds=1.0, usage={
+        "input_tokens": 2249, "output_tokens": 41, "thinking_tokens": 25, "cache_read_tokens": 11130, "total_tokens": 2290})
+    emit_result("SUCCESS", "先看一下目录" + text + "\n")
+    return _done(0)
+
+
 class TurnSetup(unittest.TestCase):
+    real_subprocess = False
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -320,6 +442,30 @@ class TurnSetup(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.ctx = make_context(self.root, model="gemini-4-neon", effort="", backend_cmd=[sys.executable, "-I", str(wrapper)])
         self.state = self.root / "state" / "agy-accounts"
+        if not self.real_subprocess:
+            self._stream_patch = mock.patch.object(agy_bridge, "stream_subprocess_lines", side_effect=_in_process_agy_stream)
+            self._probe_patch = mock.patch.object(agy_accounts, "probe", side_effect=_in_process_agy_probe)
+            self._stream_patch.start()
+            self._probe_patch.start()
+            self.addCleanup(self._stream_patch.stop)
+            self.addCleanup(self._probe_patch.stop)
+        else:
+            self._stream_patch = self._probe_patch = None
+
+    @contextlib.contextmanager
+    def use_real_subprocess(self):
+        """Temporarily disable in-process patches for an end-to-end subprocess smoke test."""
+        if self._stream_patch is not None:
+            self._stream_patch.stop()
+        if self._probe_patch is not None:
+            self._probe_patch.stop()
+        try:
+            yield
+        finally:
+            if self._stream_patch is not None:
+                self._stream_patch.start()
+            if self._probe_patch is not None:
+                self._probe_patch.start()
 
     def accounts(self, spent=None, **usages):
         clis = {"main": str(self.real_cli.resolve()), "b": str(self.own_cli.resolve())}
@@ -345,9 +491,11 @@ class TurnSetup(unittest.TestCase):
 
 class TurnTests(TurnSetup):
     def test_a_spent_account_hands_the_conversation_to_the_next_and_the_next_turns_stay_there(self):
-        reset = time.time() + 2 * 3600
-        self.accounts(spent={"main": "after-steps"}, main=usage(gemini_5h=0, reset_5h=reset), b=usage())
-        result, runs, notes = self.run_turn()
+        # End-to-end real subprocess smoke test (real AccountHome + agy_wrapper.py + agy_stream.py + /usage).
+        with self.use_real_subprocess():
+            reset = time.time() + 2 * 3600
+            self.accounts(spent={"main": "after-steps"}, main=usage(gemini_5h=0, reset_5h=reset), b=usage())
+            result, runs, notes = self.run_turn()
         self.assertFalse(result.is_error, result.text)
         self.assertEqual((result.text, result.session_id), ("完成", SID))
         first, second = runs
@@ -545,10 +693,12 @@ class NearestResetTests(TurnSetup):
 
 class MovedRulesTests(TurnSetup):
     def test_usage_is_read_where_no_conversation_is(self):
+        # End-to-end real subprocess smoke test for ScratchHome + /usage.
         (self.real_cli / "conversations").mkdir()
         (self.real_cli / "conversations" / f"{SID}.db").write_text("a topic's, running")
         self.accounts(spent={"main": "after-steps"}, main=usage(gemini_5h=0, reset_5h=time.time() + 3600), b=usage())
-        result, _runs, _notes = self.run_turn()
+        with self.use_real_subprocess():
+            result, _runs, _notes = self.run_turn()
         self.assertFalse(result.is_error, result.text)
         asked = set(self.probes.read_text().splitlines())
         self.assertTrue(asked and asked <= {str(self.real_cli.resolve()), str(self.own_cli.resolve())}, asked)
@@ -721,14 +871,14 @@ class ProbeAtOnceTest(unittest.TestCase):
         asked = []
 
         def slow(records, command, account, real, environ, run=""):
-            time.sleep(0.5)
+            time.sleep(0.08)
             asked.append(account.name)
         with mock.patch.object(agy_accounts, "load", return_value=accounts), \
                 mock.patch.object(agy_accounts, "signed_in", return_value=True), \
                 mock.patch.object(agy_accounts, "read_usage", slow):
             began = time.monotonic()
             done = agy_accounts.probe_accounts(state, ["agy"], {"HOME": str(state)}, which="all")
-            self.assertLess(time.monotonic() - began, 1.2)
+            self.assertLess(time.monotonic() - began, 0.35)
         self.assertEqual((done, sorted(asked)), (["主号", "副号", "三号"], sorted(["主号", "副号", "三号"])))
 
 

@@ -28,7 +28,8 @@ from unittest import mock
 
 from support import slow
 from support.clock import FakeClock
-from support.fake_backends import CLAUDE_JSONL, OTHER, RUN, SID, ScriptedClaudeProcess, assistant, codex_context, result
+from support.fake_backends import (CLAUDE_JSONL, OTHER, RUN, SID, ScriptedClaudeProcess, assistant, codex_context,
+                                   in_process_claude_process, result)
 from support.worker_seams import leave_out_side_work
 from support.fake_lark import OutboundTransport, install_card_transport
 from support.world import harness_app
@@ -68,7 +69,7 @@ class ClaudeAlignmentTests(unittest.TestCase):
             state.accept(row)
         return state.finish(rc, cleanup=True)
 
-    def run_native(self, scenario="success", event_hook=None, options=None, timeout=20):
+    def run_native(self, scenario="success", event_hook=None, options=None, timeout=20, *, real_process=False):
         ctx = dataclasses.replace(
             self.ctx,
             timeout=timeout,
@@ -81,19 +82,21 @@ class ClaudeAlignmentTests(unittest.TestCase):
             if event_hook:
                 event_hook(k, d, c)
 
-        answer = self.backend.run(
-            RunRequest(
-                ctx,
-                "prompt",
-                callbacks=RunCallbacks(
-                    event=emit,
-                    process=self.processes.append,
-                    verified_reply=self.saved.append,
-                    session=self.sessions.append,
-                ),
-                inputs=RunInputs(self.cancel, run_id=RUN, attachments=tuple(ctx.options.get("attachments", []))),
+        cm = contextlib.nullcontext() if real_process else in_process_claude_process()
+        with cm:
+            answer = self.backend.run(
+                RunRequest(
+                    ctx,
+                    "prompt",
+                    callbacks=RunCallbacks(
+                        event=emit,
+                        process=self.processes.append,
+                        verified_reply=self.saved.append,
+                        session=self.sessions.append,
+                    ),
+                    inputs=RunInputs(self.cancel, run_id=RUN, attachments=tuple(ctx.options.get("attachments", []))),
+                )
             )
-        )
         self.assertTrue(all(p.poll() is not None for p in self.processes))
         return answer
 
@@ -165,6 +168,7 @@ class ClaudeAlignmentTests(unittest.TestCase):
         self.assertIsNone(self.finish_rows(rc=7).public_reply)
 
     def test_native_subprocess_success_and_failure_cleanup(self):
+        # Keep real subprocess smoke coverage on success and nonzero exit; run the remaining scenarios in-process.
         for scenario, code in [
             ("success", ""),
             ("foreign", "identity_mismatch"),
@@ -174,7 +178,7 @@ class ClaudeAlignmentTests(unittest.TestCase):
             ("nonzero", "process_exit"),
         ]:
             with self.subTest(scenario=scenario):
-                answer = self.run_native(scenario)
+                answer = self.run_native(scenario, real_process=(scenario in {"success", "nonzero"}))
                 self.assertEqual(answer.outcome.error_code, code)
                 self.assertEqual(answer.outcome.resume_allowed, not bool(code))
 
@@ -483,7 +487,7 @@ class ClaudeAlignmentTests(unittest.TestCase):
                                    clock, ctx, scenario, stop_at=stop, cancel=cancel)), \
                 mock.patch.object(runtime, "time", clock), mock.patch.object(control, "time", clock), \
                 mock.patch.object(runtime, "CompletionBudget", functools.partial(CompletionBudget, clock=clock.monotonic)):
-            return self.run_native(scenario, event_hook, options=options, timeout=timeout), clock
+            return self.run_native(scenario, event_hook, options=options, timeout=timeout, real_process=True), clock
 
     def test_each_reply_restarts_the_configured_wait_until_the_total_limit(self):
         # The background-chain run below, on a fake clock: replies 1.2 s apart each restart
@@ -941,15 +945,18 @@ class ClaudeSubagentTests(unittest.TestCase):
 
     def spawned(self, **options):
         """(argv, env) of each claude a whole turn of the fixture starts."""
-        seen, real = [], runtime.ClaudeProcess
+        seen = []
+        with in_process_claude_process():
+            real = runtime.ClaudeProcess
 
-        def spawn(argv, ctx, env, **kwargs):
-            seen.append((argv, env))
-            return real(argv, ctx, env, **kwargs)
-        with mock.patch.object(runtime, "ClaudeProcess", spawn), \
-                mock.patch.dict(os.environ, {}, clear=False) as environ:
-            environ.pop(subagents.MODEL_ENV, None)
-            answer = self.run_native(options=options)
+            def spawn(argv, ctx, env, **kwargs):
+                seen.append((argv, env))
+                return real(argv, ctx, env, **kwargs)
+
+            with mock.patch.object(runtime, "ClaudeProcess", spawn), \
+                    mock.patch.dict(os.environ, {}, clear=False) as environ:
+                environ.pop(subagents.MODEL_ENV, None)
+                answer = self.run_native(options=options, real_process=True)
         self.assertFalse(answer.is_error, answer.text)
         self.assertTrue(seen)
         return seen
@@ -1089,7 +1096,7 @@ class ClaudeCompactionTests(unittest.TestCase):
         ctx = dataclasses.replace(codex_context(self.root, "stream-json"), timeout=20,
                                   options={"transport": "stream-json", **options},
                                   backend_cmd=[sys.executable, str(CLAUDE_JSONL), scenario])
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.config)}):
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.config)}), in_process_claude_process():
             answer = ClaudeBackend().run(RunRequest(ctx, "prompt", session, callbacks=RunCallbacks(
                 event=lambda k, d, c: self.events.append((k, dict(d))), process=self.processes.append,
                 verified_reply=self.saved.append), inputs=RunInputs(threading.Event(), run_id=RUN)))
@@ -1217,7 +1224,7 @@ class ClaudeCompactionTests(unittest.TestCase):
                                           options={"transport": "stream-json", "compact_first": True,
                                                    "compact_instructions": "短一点"},
                                           backend_cmd=[sys.executable, str(CLAUDE_JSONL), scenario])
-                with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.config)}):
+                with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.config)}), in_process_claude_process():
                     done = ClaudeBackend().compact_session(RunRequest(ctx, "", SID, callbacks=RunCallbacks(
                         event=lambda k, d, c: self.events.append((k, dict(d))), process=self.processes.append),
                         inputs=RunInputs(threading.Event())))
@@ -1332,7 +1339,7 @@ class ClaudeHandoffSummaryTests(unittest.TestCase):
         return dataclasses.replace(ctx, **fields)
 
     def summarize(self, scenario="handoff", redact=False, run_id="", **fields):
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.config)}):
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.config)}), in_process_claude_process():
             return ClaudeBackend().handoff_summary(self.context(scenario, **fields), SID, "[Bridge 交接请求] 写摘要",
                                                    redact=redact, run_id=run_id)
 
@@ -1362,8 +1369,9 @@ class ClaudeHandoffSummaryTests(unittest.TestCase):
         from covey.backends.claude.handoff import summarize
         started = time.monotonic()
         backend, ctx = ClaudeBackend(), self.context("handoff-hang")
-        self.assertEqual(summarize(backend, ctx, SID, "[Bridge 交接请求]", backend.child_env(ctx), seconds=1),
-                         ("", "超过 1 秒"))
+        with in_process_claude_process():
+            self.assertEqual(summarize(backend, ctx, SID, "[Bridge 交接请求]", backend.child_env(ctx), seconds=0.2),
+                             ("", "超过 0.2 秒"))
         self.assertLess(time.monotonic() - started, 15)
         missing = self.summarize(workdir=self.root / "gone")
         self.assertEqual(missing[0], "")
@@ -1715,6 +1723,7 @@ class ClaudeLiveQuestionDeliveryTests(unittest.TestCase):
         )
         install_card_transport(self.stack, self.tx)
         leave_out_side_work(self.stack, closing=False)
+        self.stack.enter_context(in_process_claude_process())
         self.calls = self.stack.enter_context(mock.patch.object(self.backend, "run", wraps=self.backend.run))
         self.job = BridgeReplyJob(
             job_id=9,

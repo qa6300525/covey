@@ -6,11 +6,14 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import queue
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -71,12 +74,16 @@ d="$FAKE_DIR"; echo "$@" >> "$d/calls"
 case "$*" in
   *"config show"*) [ -f "$d/profile" ] && echo '{"appId": "cli_fake"}' || exit 1 ;;
   *"config init"*) echo "  https://open.feishu.cn/page/cli?user_code=AAAA-BBBB"
-     for i in $(seq 100); do [ -f "$d/clicked-create" ] && break; sleep 0.05; done
+     if [ ! -f "$d/phone" ]; then
+       i=0; while [ $i -lt 100 ] && [ ! -f "$d/clicked-create" ]; do sleep 0.01; i=$((i+1)); done
+     fi
      [ -f "$d/clicked-create" ] || { [ -f "$d/phone" ] || exit 1; }
      touch "$d/profile"; echo "OK: 应用配置成功" ;;
   *"auth status"*) [ -f "$d/authed" ] || exit 1 ;;
   *"auth login"*) echo "  https://accounts.feishu.cn/oauth/v1/device/verify?user_code=CCCC-DDDD"
-     for i in $(seq 100); do [ -f "$d/clicked-auth" ] && break; sleep 0.05; done
+     if [ ! -f "$d/phone" ]; then
+       i=0; while [ $i -lt 100 ] && [ ! -f "$d/clicked-auth" ]; do sleep 0.01; i=$((i+1)); done
+     fi
      [ -f "$d/clicked-auth" ] || { [ -f "$d/phone" ] || exit 1; }
      touch "$d/authed" ;;
   *"profile remove"*) rm -f "$d/profile" "$d/authed" "$d/clicked-create" "$d/clicked-auth" ;;
@@ -172,6 +179,147 @@ class InstallerCase(unittest.TestCase):
         self.lacking = [app_manifest.Need("callback", "card.action.trigger", "卡片按钮")]
         self.app_name = ""  # What the app is really called (the bot's info); "" when unreadable.
         enter_context(self, mock.patch.object(installer.Installer, "open_qr", lambda _ins, _path: None))
+        self._real_lark = False
+        self._install_in_process_lark()
+
+    def use_real_lark(self):
+        self._real_lark = True
+
+    def _install_in_process_lark(self):
+        """Dispatch default ``FAKE_LARK`` commands in-process while delegating customized scripts or
+        ``use_real_lark()`` smoke tests to real subprocesses."""
+        real_run = subprocess.run
+        real_popen = subprocess.Popen
+        default_body = FAKE_LARK
+
+        def is_default_fake_lark(argv, env):
+            if self._real_lark or not argv or str(argv[0]) != "lark-cli":
+                return False
+            fake_dir = (env or {}).get("FAKE_DIR")
+            if not fake_dir or Path(fake_dir) != self.fake:
+                return False
+            cli = self.bin / "lark-cli"
+            return cli.is_file() and cli.read_text() == default_body
+
+        def record_call(fake_dir: Path, args: list[str]):
+            with (fake_dir / "calls").open("a") as f:
+                f.write(" ".join(str(a) for a in args) + "\n")
+
+        def fake_run(argv, *args, **kwargs):
+            env = kwargs.get("env")
+            if not is_default_fake_lark(argv, env):
+                return real_run(argv, *args, **kwargs)
+            d = Path(env["FAKE_DIR"])
+            joined = " ".join(str(a) for a in argv[1:])
+            record_call(d, argv[1:])
+            rc, out = 0, ""
+            if "config show" in joined:
+                if (d / "profile").exists():
+                    out = '{"appId": "cli_fake"}\n'
+                else:
+                    rc = 1
+            elif "auth status" in joined:
+                if not (d / "authed").exists():
+                    rc = 1
+            elif "profile remove" in joined:
+                for name in ("profile", "authed", "clicked-create", "clicked-auth"):
+                    (d / name).unlink(missing_ok=True)
+            else:
+                return real_run(argv, *args, **kwargs)
+            if not kwargs.get("text"):
+                return subprocess.CompletedProcess(argv, rc, out.encode("utf-8"), b"")
+            return subprocess.CompletedProcess(argv, rc, out, "")
+
+        class _LarkStdout:
+            def __init__(self, q: queue.Queue):
+                self._q = q
+
+            def readline(self):
+                return self._q.get()
+
+            def __iter__(self):
+                while True:
+                    line = self._q.get()
+                    if not line:
+                        return
+                    yield line
+
+            def close(self):
+                self._q.put("")
+
+        class _InProcessLarkPopen:
+            def __init__(self, argv, d: Path):
+                self.args = argv
+                self.returncode = None
+                self._q: queue.Queue = queue.Queue()
+                self.stdout = _LarkStdout(self._q)
+                self._done = threading.Event()
+                self._killed = threading.Event()
+                joined = " ".join(str(a) for a in argv[1:])
+                record_call(d, argv[1:])
+                self._thread = threading.Thread(target=self._run, args=(joined, d), daemon=True)
+                self._thread.start()
+
+            def _run(self, joined: str, d: Path):
+                try:
+                    if "config init" in joined:
+                        self._q.put("  https://open.feishu.cn/page/cli?user_code=AAAA-BBBB\n")
+                        if not (d / "phone").exists():
+                            for _ in range(100):
+                                if (d / "clicked-create").exists() or self._killed.is_set():
+                                    break
+                                time.sleep(0.01)
+                        if (d / "clicked-create").exists() or (d / "phone").exists():
+                            (d / "profile").touch()
+                            self._q.put("OK: 应用配置成功\n")
+                            self.returncode = 0
+                        else:
+                            self.returncode = 1
+                    elif "auth login" in joined:
+                        self._q.put("  https://accounts.feishu.cn/oauth/v1/device/verify?user_code=CCCC-DDDD\n")
+                        if not (d / "phone").exists():
+                            for _ in range(100):
+                                if (d / "clicked-auth").exists() or self._killed.is_set():
+                                    break
+                                time.sleep(0.01)
+                        if (d / "clicked-auth").exists() or (d / "phone").exists():
+                            (d / "authed").touch()
+                            self.returncode = 0
+                        else:
+                            self.returncode = 1
+                    else:
+                        self.returncode = 0
+                finally:
+                    if self.returncode is None:
+                        self.returncode = 1
+                    self._q.put("")
+                    self._done.set()
+
+            def poll(self):
+                return self.returncode
+
+            def wait(self, timeout=None):
+                if not self._done.wait(timeout=timeout):
+                    raise subprocess.TimeoutExpired(self.args, timeout)
+                return self.returncode
+
+            def terminate(self):
+                self._killed.set()
+
+            def kill(self):
+                self._killed.set()
+
+        def fake_popen(argv, *args, **kwargs):
+            env = kwargs.get("env")
+            if not is_default_fake_lark(argv, env):
+                return real_popen(argv, *args, **kwargs)
+            joined = " ".join(str(a) for a in argv[1:])
+            if "config init" in joined or "auth login" in joined:
+                return _InProcessLarkPopen(argv, Path(env["FAKE_DIR"]))
+            return real_popen(argv, *args, **kwargs)
+
+        enter_context(self, mock.patch.object(installer.subprocess, "run", fake_run))
+        enter_context(self, mock.patch.object(installer.subprocess, "Popen", fake_popen))
 
     def env(self, **extra):
         return {"PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.root), "FAKE_DIR": str(self.fake),
@@ -209,6 +357,8 @@ class InstallerCase(unittest.TestCase):
 
 class FlowTest(InstallerCase):
     def test_one_run_creates_authorizes_configures_and_leaves_no_login(self):
+        # Keep real bash FAKE_LARK subprocess smoke coverage on the main end-to-end flow.
+        self.use_real_lark()
         self.probes["claude"] = Probe(False, install_probe.NOT_LOGGED_IN, "Not logged in")
         self.lacking = [app_manifest.Need("callback", "card.action.trigger", "卡片按钮")]
         ins = self.make("--no-start")

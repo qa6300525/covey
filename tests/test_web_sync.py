@@ -612,12 +612,12 @@ class StuckTest(WebCase):
             threads.append(threading.current_thread())
             if len(threads) == 1:
                 at["now"] = "posting"
-                time.sleep(0.6)  # The page answers after the quick look's limit, before the request's.
+                time.sleep(0.15)  # The page answers after the quick look's limit, before the request's.
                 at["now"] = ""
             else:
                 self.runtime.shutdown.set()
         with mock.patch.object(app_web, "POST_STUCK_SECONDS", 3.0, create=True):
-            self.sync.loop("push", step, lambda: 0.01, lambda: None, stuck=0.2, where=lambda: at["now"])
+            self.sync.loop("push", step, lambda: 0.01, lambda: None, stuck=0.05, where=lambda: at["now"])
         self.assertFalse([line for line in self.logs if "web sync push stuck" in line])
         self.assertIs(threads[0], threads[1])  # No second thread posting the same batch.
 
@@ -1687,7 +1687,11 @@ class SeenTest(WebCase):
         self.sync.inbox_once()
         self.sync.push_once(time.time())
         self.assertFalse(self.web.items("topic")[-1]["data"]["unseen"])
-        time.sleep(1.1)  # A record's updated_at has a second's resolution.
+        # A record's updated_at has a second's resolution; shift seen back 2s instead of sleeping wall clock.
+        seen_path = self.state / "topic-seen.json"
+        seen_data = json.loads(seen_path.read_text())
+        seen_data[TOPIC] = seen_data[TOPIC] - 2.0
+        seen_path.write_text(json.dumps(seen_data))
         write_job(self.state, "k-later", topic_id=TOPIC, chat_id=CHAT, job_id=70, status="done", card_message_id="om_card2")
         self.sync.collector.touch(TOPIC)
         self.sync.push_once(time.time())
