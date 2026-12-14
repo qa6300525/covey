@@ -58,6 +58,12 @@ HZ = os.sysconf('SC_CLK_TCK')
 
 SEARCH_NAMES = ['rg', 'grep', 'egrep', 'fgrep', 'zgrep', 'find', 'fd', 'fdfind', 'ag', 'ack',
                 'ugrep', 'tree', 'du', 'locate']
+TEST_ORPHAN_MARKERS = (
+    ('scripts/test_map.py', 'child'),
+    ('tests/support/fake_app_server.py', ''),
+    ('tests/fixtures/harness/agy_stream.py', ''),
+)
+PROTECTED_SERVICE_SCRIPTS = ('covey_bridge.py', 'covey_runner.py', 'covey_service.py', 'covey_workspace_reader.py')
 FIND_ACTIONS = {'-exec', '-execdir', '-ok', '-okdir', '-delete', '-fprint', '-fprint0', '-fprintf', '-fls'}
 STATUS_KEYS = {'State', 'PPid', 'Threads', 'VmPeak', 'VmSize', 'VmHWM', 'VmRSS', 'RssAnon', 'RssFile',
                'RssShmem', 'VmSwap', 'voluntary_ctxt_switches', 'nonvoluntary_ctxt_switches'}
@@ -177,8 +183,147 @@ def parse_stat(path, pid):
         return None
 
 
+def _parse_etime_seconds(text):
+    """Parse ps etime ([[dd-]hh:]mm:ss) into elapsed seconds."""
+    text = (text or '').strip()
+    if not text:
+        return 0.0
+    days = 0
+    if '-' in text:
+        day_s, text = text.split('-', 1)
+        try:
+            days = int(day_s)
+        except ValueError:
+            return 0.0
+    parts = text.split(':')
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return 0.0
+    if len(nums) == 3:
+        return float(days * 86400 + nums[0] * 3600 + nums[1] * 60 + nums[2])
+    if len(nums) == 2:
+        return float(days * 86400 + nums[0] * 60 + nums[1])
+    if len(nums) == 1:
+        return float(days * 86400 + nums[0])
+    return 0.0
+
+
+def _parse_size_bytes(text):
+    """Parse macOS footprint size like '8045 MB', '1.2 GB', '512 KB' into bytes."""
+    parts = (text or '').strip().split()
+    if len(parts) < 2:
+        return None
+    try:
+        val = float(parts[0])
+    except ValueError:
+        return None
+    unit = parts[1].upper()
+    scale = {'B': 1, 'KB': 1024, 'K': 1024, 'MB': MIB, 'M': MIB, 'GB': GIB, 'G': GIB}.get(unit)
+    return int(val * scale) if scale else None
+
+
+def darwin_footprint_bytes(pid, timeout=2.0):
+    """Return macOS phys_footprint in bytes for ``pid`` (includes compressed dirty pages), or None."""
+    try:
+        out = subprocess.run(['footprint', str(pid)], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=timeout, text=True).stdout
+    except (OSError, subprocess.SubprocessError):
+        return None
+    for line in out.splitlines():
+        if 'phys_footprint:' in line:
+            return _parse_size_bytes(line.split('phys_footprint:', 1)[1])
+    return None
+
+
+def darwin_memsize():
+    """Return total physical memory in bytes on macOS, or None."""
+    try:
+        out = subprocess.run(['sysctl', '-n', 'hw.memsize'], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, timeout=2.0, text=True).stdout
+        return int_or(out)
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def darwin_procs(timeout=5.0):
+    """Sample live non-zombie processes on macOS via ps (standard library only)."""
+    try:
+        raw = subprocess.run(['ps', '-axo', 'pid=,ppid=,pgid=,state=,etime=,rss=,comm=,args='],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             timeout=timeout).stdout.decode('utf-8', 'replace')
+    except (OSError, subprocess.SubprocessError):
+        return []
+    now_s = time.time()
+    procs = []
+    for line in raw.splitlines():
+        parts = line.split(None, 7)
+        if len(parts) < 7:
+            continue
+        try:
+            pid, ppid, pgrp = int(parts[0]), int(parts[1]), int(parts[2])
+            rss_kib = int(parts[5])
+        except ValueError:
+            continue
+        state = parts[3][:1]
+        if state == 'Z':
+            continue
+        age = round(_parse_etime_seconds(parts[4]), 1)
+        args_str = parts[7] if len(parts) > 7 else parts[6]
+        try:
+            argv = shlex.split(args_str)
+        except ValueError:
+            argv = args_str.split()
+        comm = os.path.basename(argv[0]) if argv and argv[0] else os.path.basename(parts[6])
+        # Quantize approximate start epoch to 5s buckets so (pid, starttime) stays stable across scans.
+        starttime = int((now_s - age) // 5) * 5
+        procs.append({'pid': pid, 'comm': comm, 'state': state, 'ppid': ppid, 'pgrp': pgrp,
+                      'utime': 0, 'stime': 0, 'threads': 1, 'starttime': starttime,
+                      'rss': rss_kib * 1024, 'age': age, '_argv': redact_argv(argv)})
+    return procs
+
+
+def is_test_orphan_argv(argv):
+    """Whether argv unambiguously belongs to an orphaned test worker/fixture (never a live Covey service)."""
+    if not argv:
+        return False
+    joined = ' '.join(argv)
+    if any(svc in joined for svc in PROTECTED_SERVICE_SCRIPTS):
+        return False
+    for needle, extra in TEST_ORPHAN_MARKERS:
+        if needle in joined and (not extra or extra in argv):
+            return True
+    if 'shim.py' in joined and 'spawn' in argv and ('/tmp/' in joined or 'bridge-tests-' in joined):
+        return True
+    return False
+
+
 def proc_stat(pid):
-    return parse_stat(f'/proc/{pid}/stat', pid)
+    if os.path.isdir('/proc'):
+        return parse_stat(f'/proc/{pid}/stat', pid)
+    try:
+        raw = subprocess.run(['ps', '-o', 'ppid=,pgid=,state=,etime=,rss=,comm=,args=', '-p', str(pid)],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                             timeout=2.0).stdout.decode('utf-8', 'replace').strip()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    parts = raw.split(None, 6)
+    if len(parts) < 6:
+        return None
+    try:
+        ppid, pgrp, rss_kib = int(parts[0]), int(parts[1]), int(parts[4])
+    except ValueError:
+        return None
+    age = round(_parse_etime_seconds(parts[3]), 1)
+    args_str = parts[6] if len(parts) > 6 else parts[5]
+    try:
+        argv = shlex.split(args_str)
+    except ValueError:
+        argv = args_str.split()
+    comm = os.path.basename(argv[0]) if argv and argv[0] else os.path.basename(parts[5])
+    return {'pid': pid, 'comm': comm, 'state': parts[2][:1], 'ppid': ppid, 'pgrp': pgrp,
+            'utime': 0, 'stime': 0, 'threads': 1, 'starttime': int((time.time() - age) // 5) * 5,
+            'rss': rss_kib * 1024, 'age': age, '_argv': redact_argv(argv)}
 
 
 def uptime():
@@ -196,10 +341,14 @@ def read_cgroup():
                 'cache': stat.get('total_cache', stat.get('cache')),
                 'failcnt': int_or(read_text(v1 + '/memory.failcnt')), 'oom_kill': oom.get('oom_kill')}
     v2 = '/sys/fs/cgroup'
-    stat = parse_kv(read_text(v2 + '/memory.stat'))
-    events = parse_kv(read_text(v2 + '/memory.events'))
-    return {'usage': int_or(read_text(v2 + '/memory.current')), 'limit': int_or(read_text(v2 + '/memory.max')),
-            'anon': stat.get('anon'), 'cache': stat.get('file'), 'oom_kill': events.get('oom_kill')}
+    if os.path.exists(v2 + '/memory.current') or os.path.exists(v2 + '/memory.max'):
+        stat = parse_kv(read_text(v2 + '/memory.stat'))
+        events = parse_kv(read_text(v2 + '/memory.events'))
+        return {'usage': int_or(read_text(v2 + '/memory.current')), 'limit': int_or(read_text(v2 + '/memory.max')),
+                'anon': stat.get('anon'), 'cache': stat.get('file'), 'oom_kill': events.get('oom_kill')}
+    if sys.platform == 'darwin':
+        return {'usage': None, 'limit': darwin_memsize(), 'anon': None, 'cache': None, 'oom_kill': None}
+    return {'usage': None, 'limit': None, 'anon': None, 'cache': None, 'oom_kill': None}
 
 
 def cg_ratio(cg):
@@ -520,11 +669,16 @@ class Guard:
 
     # --- evidence ---
 
-    def cmdline(self, pid):
-        raw = self.reader.read(f'/proc/{pid}/cmdline')
-        if raw is None:
-            return None
-        return redact_argv([a.decode('utf-8', 'replace') for a in raw.split(b'\0') if a])
+    def cmdline(self, pid, st=None):
+        if st and st.get('_argv') is not None:
+            return st['_argv']
+        if os.path.isdir('/proc'):
+            raw = self.reader.read(f'/proc/{pid}/cmdline')
+            if raw is None:
+                return None
+            return redact_argv([a.decode('utf-8', 'replace') for a in raw.split(b'\0') if a])
+        info = proc_stat(pid)
+        return info.get('_argv') if info else None
 
     def threads(self, pid, limit=64):
         try:
@@ -572,18 +726,23 @@ class Guard:
         pid = st['pid']
         d = f'/proc/{pid}'
         t0 = time.monotonic()
-        status = read_text(d + '/status', 8192) or ''
-        argv = self.cmdline(pid)
+        has_proc = os.path.isdir('/proc')
+        status = (read_text(d + '/status', 8192) or '') if has_proc else ''
+        argv = self.cmdline(pid, st)
+        clean_st = {k: v for k, v in st.items() if not k.startswith('_')}
         cap = {'schema': 1, 'time': now_iso(), 'host': socket.gethostname(), 'rule': rule, 'detail': detail,
-               'process': st, 'exe': readlink(d + '/exe'), 'cwd': readlink(d + '/cwd'),
+               'process': clean_st, 'exe': readlink(d + '/exe') if has_proc else None,
+               'cwd': readlink(d + '/cwd') if has_proc else None,
                'argv': argv, 'cmd': short_cmd(argv, 2000) if argv is not None else None,
                'status': {k: v.strip() for k, _, v in (line.partition(':') for line in status.splitlines())
                           if k in STATUS_KEYS},
-               'io': parse_kv(read_text(d + '/io', 2048)), 'wchan': read_text(d + '/wchan', 128),
-               'oom_score': int_or(read_text(d + '/oom_score', 64)),
-               'threads': self.threads(pid), 'fds': self.fds(pid), 'task_dir': self.task_dir(pid)}
+               'io': parse_kv(read_text(d + '/io', 2048)) if has_proc else {},
+               'wchan': read_text(d + '/wchan', 128) if has_proc else None,
+               'oom_score': int_or(read_text(d + '/oom_score', 64)) if has_proc else None,
+               'threads': self.threads(pid) if has_proc else [], 'fds': self.fds(pid) if has_proc else {'total': None, 'items': []},
+               'task_dir': self.task_dir(pid) if has_proc else None}
         dirs = [item for item in cap['fds']['items'] if item.get('dir')]
-        if resample and dirs:
+        if has_proc and resample and dirs:
             # Directory read positions one second apart show whether a walk is advancing or looping.
             time.sleep(1.0)
             for item in dirs:
@@ -592,7 +751,8 @@ class Guard:
             cap['rss_after_1s'] = (proc_stat(pid) or {}).get('rss')
         cap['ancestors'] = self.ancestors(st['ppid'])
         cap['container'] = read_cgroup()
-        cap['pressure'] = {k: (read_text(f'/proc/pressure/{k}', 512) or '').strip() for k in ('memory', 'io', 'cpu')}
+        cap['pressure'] = ({k: (read_text(f'/proc/pressure/{k}', 512) or '').strip() for k in ('memory', 'io', 'cpu')}
+                           if has_proc else {})
         cap['capture_seconds'] = round(time.monotonic() - t0, 3)
         return cap
 
@@ -653,15 +813,19 @@ class Guard:
 
     def scan(self):
         t0 = time.monotonic()
-        up = uptime()
+        has_proc = os.path.isdir('/proc')
         cg = read_cgroup()
         procs = []
-        for name in os.listdir('/proc'):
-            if name.isdigit():
-                st = proc_stat(int(name))
-                if st and st['state'] != 'Z':
-                    st['age'] = round(up - st['starttime'] / HZ, 1)
-                    procs.append(st)
+        if has_proc:
+            up = uptime()
+            for name in os.listdir('/proc'):
+                if name.isdigit():
+                    st = proc_stat(int(name))
+                    if st and st['state'] != 'Z':
+                        st['age'] = round(up - st['starttime'] / HZ, 1)
+                        procs.append(st)
+        elif sys.platform == 'darwin':
+            procs = darwin_procs()
         live, orphans = set(), []
         for st in procs:
             key = (st['pid'], st['starttime'])
@@ -671,14 +835,17 @@ class Guard:
             memo = self.seen.setdefault(key, {})
             if memo.get('killed'):
                 continue
+            if not has_proc and sys.platform == 'darwin':
+                self._enrich_darwin_footprint(st, memo)
             named = st['comm'] in self.search
             if st['rss'] >= self.kill_bytes and (named or self.search_by_exe(st, memo)):
                 self.kill(st, 'search_rss', {'threshold_mib': self.kill_mib}, memo, cg)
             elif named:
-                if self.orphan_due(st, memo):
+                if has_proc and self.orphan_due(st, memo):
                     orphans.append((st, memo))
                 self.check_long(st, memo)
             else:
+                self.check_test_orphan(st, memo, cg)
                 self.check_big(st, memo)
         if orphans:
             self.reap_orphans(orphans, procs, cg)
@@ -689,10 +856,44 @@ class Guard:
         self.last_scan = {'time': now_iso(), 'procs': len(procs), 'ms': round((time.monotonic() - t0) * 1000, 1),
                           'container_anon_ratio': None if cg_ratio(cg) is None else round(cg_ratio(cg), 4)}
 
+    def _enrich_darwin_footprint(self, st, memo):
+        """Sample macOS phys_footprint periodically for orphan test candidates or heavy processes so compressed leaks are visible."""
+        argv = st.get('_argv') or []
+        candidate = (st['ppid'] in self.reapers and is_test_orphan_argv(argv)) or st['rss'] >= 256 * MIB
+        if not candidate:
+            return
+        now_t = time.monotonic()
+        if now_t - memo.get('fp_checked', -1e9) < 30.0:
+            if memo.get('fp_bytes'):
+                st['rss'] = max(st['rss'], memo['fp_bytes'])
+            return
+        memo['fp_checked'] = now_t
+        fp = darwin_footprint_bytes(st['pid'])
+        if fp is not None:
+            memo['fp_bytes'] = fp
+            st['rss'] = max(st['rss'], fp)
+
+    def check_test_orphan(self, st, memo, cg):
+        """Alert on (or, only if kill_enabled, reap) unambiguous orphaned test processes; never touch live Covey services."""
+        if memo.get('test_orphan') or st['ppid'] not in self.reapers or st['age'] < self.cfg['orphan_min_age_seconds']:
+            return
+        argv = self.cmdline(st['pid'], st)
+        if not is_test_orphan_argv(argv):
+            return
+        memo['test_orphan'] = True
+        if self.cfg['kill_enabled']:
+            self.kill(st, 'test_orphan', {'ppid': st['ppid']}, memo, cg)
+            return
+        cap = self.capture(st, 'test_orphan', {'ppid': st['ppid']}, resample=False)
+        path = self.save_capture(cap, st['comm'])
+        self.record('alert', 'test_orphan', st, {'capture': path, 'cmd': cap['cmd']})
+        self.alert('test_orphan', '【内存看门狗】发现残留孤儿测试进程（默认仅告警不终止）\n'
+                   + self.describe(st, cap, path), st, cap['task_dir'])
+
     def search_by_exe(self, st, memo):
         if 'search_exe' not in memo:
-            exe = os.path.basename(readlink(f'/proc/{st["pid"]}/exe') or '')
-            argv = self.cmdline(st['pid']) or ['']
+            exe = os.path.basename(readlink(f'/proc/{st["pid"]}/exe') or '') if os.path.isdir('/proc') else ''
+            argv = self.cmdline(st['pid'], st) or ['']
             memo['search_exe'] = exe in self.search or os.path.basename(argv[0]) in self.search
         return memo['search_exe']
 

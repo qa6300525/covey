@@ -152,6 +152,19 @@ class SupervisedTests(unittest.TestCase):
         problems = bridge_problems({"alive": True, "bridge": snap})
         self.assertTrue(any("scheduled-topics" in p and "退避 40s" in p for p in problems), problems)
 
+    def test_run_once_worker_exits_cleanly_without_restarting(self):
+        rt, calls = runtime(5), []
+
+        def target(ctx):
+            calls.append(ctx)
+
+        target._run_once = True
+        thread = supervised(rt, "main-search", target, "CTX")
+        thread.join(5)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(calls, ["CTX"])
+        self.assertEqual(rt.shutdown.waits, [])
+
 
 if __name__ == "__main__":
     unittest.main()

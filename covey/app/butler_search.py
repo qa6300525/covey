@@ -23,6 +23,7 @@ order of each topic's best, its turns in their order.
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import dataclasses
 import re
 import time
@@ -58,7 +59,15 @@ KIND_NAMES = {"token": "token", "path": "路径", "keyword": "关键词"}
 NOTHING = ("没有命中：话题的记录（主人的话、结果、检查点）里没有这些线索。wiki 链接可先查出它对应的 docx token 再搜，"
            "也可以读文档，用标题或正文里的词再搜；还找不到就告诉主人没找到来源。")
 
-_checkpoints = {}  # Checkpoint path -> its fields, kept once the job has ended.
+CHECKPOINTS_CACHE_MAX = 256
+_checkpoints: OrderedDict[str, dict] = OrderedDict()  # Bounded LRU of ended checkpoints; full history stays in SQLite FTS5.
+
+
+def _cache_checkpoint(path: str, data: dict) -> None:
+    _checkpoints[path] = data
+    _checkpoints.move_to_end(path)
+    while len(_checkpoints) > CHECKPOINTS_CACHE_MAX:
+        _checkpoints.popitem(last=False)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -124,15 +133,16 @@ def clues_of(args):
 
 
 def checkpoint_of(record) -> dict:
-    """The fields of the turn's checkpoint, {} without one; kept once the job has ended."""
+    """The fields of the turn's checkpoint, {} without one; kept in a bounded LRU once the job has ended."""
     path = str(record.get("checkpoint_path") or "")
     if not path:
         return {}
     if path in _checkpoints:
+        _checkpoints.move_to_end(path)
         return _checkpoints[path]
     data = read_checkpoint(Path(path))
     if record.get("status") in ENDED:
-        _checkpoints[path] = data
+        _cache_checkpoint(path, data)
     return data
 
 
@@ -165,7 +175,7 @@ class Hit:
     score: int = 0
 
 
-def turns_of(env, chat):
+def turns_of(env, chat, narrow=None):
     """Each turn of the owner's topics but the butler's (and a 咨询通道's, no topic of his), oldest first: its KEPT
     fields, taken from the jobs/ cache as the query looks (``where``, which only reads; returning False, so no whole
     record is copied)."""
@@ -177,7 +187,7 @@ def turns_of(env, chat):
                 and not collab.is_channel(topic_id)):
             kept.append({key: record.get(key) for key in KEPT})
         return False
-    directory_store(jobs_dir(env.state_dir)).query(keep, chat_id=chat)
+    directory_store(jobs_dir(env.state_dir)).query(keep, narrow=narrow, chat_id=chat)
     return sorted(kept, key=job_number)
 
 
@@ -191,7 +201,8 @@ def search(env, chat, clues):
         env.state_dir, chat, all_turns, clues, _checkpoints, fields, checkpoint_of, token_prefix_len=PREFIX
     )
     if hydrated:
-        _checkpoints.update(hydrated)
+        for cp_path, cp_data in hydrated.items():
+            _cache_checkpoint(cp_path, cp_data)
     scan_turns = (
         all_turns
         if candidates is None
@@ -284,7 +295,16 @@ class ButlerSearch:
         self.env = env
 
     def threads(self):
-        return (("main-search", self.run),) if butler.available() else ()
+        if not butler.available():
+            return ()
+        runner = self._run_once_wrapper()
+        return (("main-search", runner),)
+
+    def _run_once_wrapper(self):
+        def target(ctx):
+            self.run(ctx)
+        target._run_once = True
+        return target
 
     def run(self, ctx):
         while not butler.enabled():  # The mode 纯话题: nothing to search for yet.
@@ -296,24 +316,39 @@ class ButlerSearch:
             self.env.runtime.log(f"main search warm checkpoints={count} ms={int((time.monotonic() - started) * 1000)}")
         except Exception as exc:  # noqa: BLE001 - topics_search reads what is not kept itself.
             self.env.runtime.log(f"main search warm failed: {type(exc).__name__}: {exc}"[:300])
-        self.env.runtime.shutdown.wait()  # Once: a target that returns is run again (core/loops.py supervised).
 
     def warm(self):
-        """Hydrate ended-turn checkpoints from SQLite WAL + FTS5 index, indexing only new ended turns from disk."""
+        """Sync newly ended turns into SQLite WAL + FTS5 without reading already-indexed jobs or hydrating RAM."""
         chat = self.env.chat()
-        turns = turns_of(self.env, chat) if chat else []
-        if chat and turns:
-            if search_index.sync_ended_turns(
+        if not chat:
+            return 0
+        already = search_index.existing_doc_keys(self.env.state_dir, chat)
+        if already is not None:
+            def needs_index(f):
+                status = f.get("status")
+                if status is not None and status not in ENDED:
+                    return False
+                tid = f.get("topic_id")
+                jid = f.get("job_id")
+                if tid is None or jid is None:
+                    return True
+                return f"{tid}:{jid}" not in already
+
+            turns = turns_of(self.env, chat, narrow=needs_index)
+            if not turns or search_index.sync_ended_turns(
                 self.env.state_dir,
                 chat,
                 turns,
                 _checkpoints,
                 fields,
                 checkpoint_of,
-                load_checkpoints=True,
+                load_checkpoints=False,
                 shutdown=self.env.runtime.shutdown,
             ):
-                return len(_checkpoints)
+                count = search_index.indexed_checkpoint_count(self.env.state_dir, chat)
+                return count if count is not None else len(_checkpoints)
+        else:
+            turns = turns_of(self.env, chat)
         for record in turns:
             if self.env.runtime.shutdown.is_set():
                 break

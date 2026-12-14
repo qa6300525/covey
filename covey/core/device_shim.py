@@ -194,6 +194,22 @@ def text_or_b64(data):
 
 # ---------------------------------------------------------------- processes and the machine
 
+_BOOT_SEC = re.compile(r"\bsec\s*=\s*(\d+)\b")
+
+
+def _boot_key(value):
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    match = _BOOT_SEC.search(text)
+    return "sec=" + match.group(1) if match else text
+
+
+def _same_boot(recorded, current):
+    left, right = _boot_key(recorded), _boot_key(current)
+    return bool(left) and left == right
+
+
 def boot_id():
     try:
         with open("/proc/sys/kernel/random/boot_id") as handle:
@@ -203,7 +219,7 @@ def boot_id():
     try:
         out = subprocess.run(["sysctl", "-n", "kern.boottime"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                              timeout=5).stdout.decode("utf-8", "replace").strip()
-        return out or "unknown"
+        return _boot_key(out) or "unknown"
     except (OSError, subprocess.SubprocessError):
         return "unknown"
 
@@ -544,7 +560,9 @@ class Supervisor:
         self.cp_path = os.path.expanduser(checkpoint["path"]) if checkpoint.get("path") else None
         self.cp_poll = number(checkpoint.get("poll"), 1.0, 0.1, 60.0) if checkpoint else 1.0
         self.cp_sig = self.signature()
-        self.deadline = spec.get("deadline") or 0
+        self.deadline = spec.get("deadline") or (
+            now() + 600 if (os.environ.get("TEST_MAP_RUN") or os.environ.get("TEST_MAP_SCOPE")) else 0
+        )
 
     def on_signal(self, signum, frame):
         self.signalled = signum
@@ -583,6 +601,8 @@ class Supervisor:
         self.signalled = 0
         if self.deadline and now() > self.deadline and not self.stop:
             self.begin_stop("deadline", 5.0)
+        if not self.stop and not os.path.isdir(self.tdir):
+            self.begin_stop("tdir_gone", 1.0)
         self.take_controls()
         if self.stop and self.child.poll() is None and t - self.stop["at"] >= self.stop["grace"]:
             self.kill_group()
@@ -763,8 +783,14 @@ class Supervisor:
         result = {"code": code, "sig": sig, "reason": reason, "left": len(left)}
         if error:
             result["error"] = error
-        self.journal(dict(result, k="exit"))
-        write_json(os.path.join(self.tdir, "exit.json"), dict(result, ended=now()))
+        try:
+            self.journal(dict(result, k="exit"))
+        except OSError:
+            pass
+        try:
+            write_json(os.path.join(self.tdir, "exit.json"), dict(result, ended=now()))
+        except OSError:
+            pass
 
 
 def start_supervisor(tdir, spec, sha, hub, key):
@@ -980,7 +1006,7 @@ def task_status(tdir):
         result["supervisor"].update(pid=state.get("pid"), start=state.get("start"), boot=state.get("boot"))
         result.update(pgid=state.get("pgid"), child=state.get("child"), proto=state.get("proto"),
                       shim=state.get("shim"), spec_sha=state.get("spec_sha"))
-        result["rebooted"] = state.get("boot") != boot_id()
+        result["rebooted"] = not _same_boot(state.get("boot"), boot_id())
         result["group_alive"] = bool(group_members(state["pgid"])) if isinstance(state.get("pgid"), int) else False
     return result
 
@@ -1001,7 +1027,7 @@ def wait_for(predicate, timeout, step=0.1):
 def owns_group(state, tdir, members):
     """Whether the live members of the recorded group are this task's, so a recycled group id is never killed:
     the supervisor or the Agent by pid and start time, or a member whose environment names the task."""
-    if state.get("boot") != boot_id():
+    if not _same_boot(state.get("boot"), boot_id()):
         return False
     if state.get("pid") in members and process_alive(state["pid"], state.get("start")):
         return True

@@ -5,6 +5,8 @@ import importlib
 import inspect
 import json
 import os
+from pathlib import Path
+import tempfile
 import unittest
 from unittest import mock
 
@@ -613,18 +615,28 @@ class TaskRunnerPartsTests(UnifiedCase):
         self.assertEqual(runner._handle_card_action_event(dict(events[0]), ctx),
                          self.app._handle_card_action_event(dict(events[0]), self.ctx))
 
-    def test_a_runner_builds_the_parts_once_the_job_is_under_way_unless_it_ends_first(self):
-        import threading
-        from covey.app.runner import warm_parts
-
-        runner, _ = self.runner_bridge()
-        stopped = threading.Event()
-        stopped.set()
-        warm_parts(runner, stopped, delay=0)  # The runner ends first: nothing is built.
-        self.assertNotIn('features', runner.__dict__)
-        warm_parts(runner, threading.Event(), delay=0)
-        self.assertIn('features', runner.__dict__)
-        warm_parts(object(), threading.Event(), delay=0)  # A failure is only a missed head start.
+    def test_a_single_harness_runner_defers_parts_and_keeps_click_routing(self):
+        from covey.app.unified import UnifiedBridgeApp
+        from support import REPO
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = root / 'harnesses.json'
+            cfg.write_text(json.dumps({'harnesses': {'agy': {'args': []}, 'claude': {'args': []}}}), encoding='utf-8')
+            runner = UnifiedBridgeApp(script_path=REPO / 'bin/covey_bridge.py',
+                                      task_runner=True, only_harness='claude')
+            ctx = runner.build_context(runner.build_parser().parse_args(
+                ['--state-dir', str(root / 'state'), '--workdir', str(root), '--harness-config', str(cfg)]))
+            self.built.append(runner)
+            self.assertEqual(list(runner.harnesses), ['claude'])
+            self.assertEqual(list(runner.apps), ['claude'])
+            self.assertNotIn('features', runner.__dict__)
+            self.assertIn('codex', runner.titles)
+            runner.runtime.owner_open_id = 'owner'
+            event = {'operator_id': 'owner', 'chat_id': 'chat', 'message_id': 'om_card_x', 'event_id': 'ev_1',
+                     'action_value': {'kind': 'old_menu'}}
+            self.assertEqual(runner._handle_card_action_event(dict(event), ctx),
+                             self.app._handle_card_action_event(dict(event), self.ctx))
+            self.assertIn('features', runner.__dict__)
 
 
 if __name__ == '__main__':

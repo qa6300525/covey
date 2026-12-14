@@ -150,14 +150,37 @@ class HealthTests(unittest.TestCase):
                                           'root': tmp, 'mountpoint': '/', 'watchdog_seconds': 0}))
             stop = threading.Event()
             identity = {'pid': 987654321, 'start_ticks': '123', 'boot_id': 'test'}
-            with mock.patch('covey.service.boot.manager_health', side_effect=[{'process': identity, 'lag': 0}, None]), \
-                 mock.patch('covey.service.boot.process_matches', return_value=True), \
-                 mock.patch('covey.service.boot.hosting_job', return_value='test-job'), \
-                 mock.patch('covey.service.boot.os.kill', side_effect=lambda *_: stop.set()) as kill, \
-                 mock.patch('covey.service.boot.subprocess.Popen') as spawn:
-                watch(config, stop=stop, interval=.001)
+            guard = threading.Timer(5.0, stop.set)
+            guard.daemon = True
+            guard.start()
+            try:
+                with mock.patch('covey.service.boot.mounted', return_value=True), \
+                     mock.patch('covey.service.boot.manager_health', side_effect=[{'process': identity, 'lag': 0}, None]), \
+                     mock.patch('covey.service.boot.process_matches', return_value=True), \
+                     mock.patch('covey.service.boot.hosting_job', return_value='test-job'), \
+                     mock.patch('covey.service.boot.os.kill', side_effect=lambda *_: stop.set()) as kill, \
+                     mock.patch('covey.service.boot.subprocess.Popen') as spawn:
+                    watch(config, stop=stop, interval=.001)
+            finally:
+                guard.cancel()
             kill.assert_called_once_with(identity['pid'], signal.SIGTERM)
             spawn.assert_not_called()
+
+    def test_mounted_fallback_without_mountinfo_and_watch_cleans_socket(self):
+        from covey.service.boot import boot_address, mounted
+        with mock.patch('covey.service.boot.Path.exists', return_value=False), \
+             mock.patch('covey.service.boot.sys.platform', 'darwin'), \
+             mock.patch('covey.service.boot.os.path.ismount', side_effect=lambda p: p == '/'):
+            self.assertTrue(mounted('/tmp/sub', '/'))
+            self.assertFalse(mounted('/missing/services', '/missing'))
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / 'boot.json'
+            config.write_text(json.dumps({'enabled': False, 'devbox_id': 'test-job',
+                                          'root': tmp, 'mountpoint': '/'}))
+            addr = boot_address(config)
+            watch(config, stop=threading.Event(), interval=.01)
+            if isinstance(addr, str) and not addr.startswith('\0'):
+                self.assertFalse(Path(addr).exists())
 
     def test_doctor_rejects_process_only_and_wrong_generation(self):
         from covey.service.doctor import diagnose

@@ -985,5 +985,39 @@ class QueueSanityTest(unittest.TestCase):
             frames.close()
 
 
+class OrphanReapRegressionTests(ShimCase):
+    def test_boot_key_ignores_macos_usec_drift_and_matches_legacy_state(self):
+        from covey.core import device_shim
+        a = "{ sec = 1775966828, usec = 980138 } Sun Apr 12 12:07:08 2026"
+        b = "{ sec = 1775966828, usec = 980141 } Sun Apr 12 12:07:08 2026"
+        self.assertEqual(device_shim._boot_key(a), "sec=1775966828")
+        self.assertTrue(device_shim._same_boot(a, b))
+        self.assertTrue(device_shim._same_boot("sec=1775966828", b))
+        self.assertFalse(device_shim._same_boot("{ sec = 1775966829, usec = 1 }", a))
+
+    def test_local_transport_forwards_test_map_markers(self):
+        from unittest import mock
+        from covey.core import device_transport
+        with mock.patch.dict(os.environ, {"TEST_MAP_RUN": "run-xyz", "TEST_MAP_SCOPE": "scope-1"}):
+            tr = device_transport.LocalTransport(self.home)
+        self.assertEqual(tr.env.get("TEST_MAP_RUN"), "run-xyz")
+        self.assertEqual(tr.env.get("TEST_MAP_SCOPE"), "scope-1")
+
+    def test_supervisor_exits_when_task_dir_is_removed(self):
+        self.device.spawn("vanish", self.harness("--count", "100", "--delay", "0.5"))
+        pid = self.state("vanish")["pid"]
+        tdir = self.device.task_dir("vanish")
+        shutil.rmtree(tdir)
+        deadline = time.monotonic() + 8.0
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+
 if __name__ == "__main__":
     unittest.main()

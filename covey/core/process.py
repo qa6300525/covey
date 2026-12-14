@@ -647,6 +647,9 @@ def _reap_process(proc, finished, timer, cancel_thread, stderr_thread, stdout_th
     kill_leftovers(proc)
     with contextlib.suppress(subprocess.TimeoutExpired):
         proc.wait(timeout=3)
+    if proc.poll() is None and callable(getattr(proc, "reap", None)):
+        with contextlib.suppress(Exception):
+            proc.reap(grace=1.0)
     if cancel_thread is not None:
         cancel_thread.join(timeout=0.3 if fast_exit else 1.0)
     # Close our pipe ends; stdout/stderr only once their reader thread is done, never under it.
@@ -660,3 +663,6 @@ def _reap_process(proc, finished, timer, cancel_thread, stderr_thread, stdout_th
         if stream is not None:
             with contextlib.suppress(OSError):
                 stream.close()
+    if callable(getattr(proc, "reap", None)) and callable(getattr(proc, "close", None)):
+        with contextlib.suppress(Exception):
+            proc.close()

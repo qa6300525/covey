@@ -101,6 +101,19 @@ class WorkspaceGistsTests(unittest.TestCase):
             self.assertIn("一件事", runs.bridge_rules(ctx, job, fresh=True))
             self.assertNotIn("一件事", runs.bridge_rules(ctx, job))
 
+    def test_recent_uses_index_carried_workspace_name_without_reading_job_files(self):
+        self.topic("a" * 16, 1, "第一件事")
+        self.topic("b" * 16, 2, "第二件事")
+        from covey.core.jobs import jobs_dir
+        from covey.core.store import directory_store
+        store = directory_store(jobs_dir(self.state))
+        store.query()
+        store.save_index(every=0)
+        store.records.clear()
+        with mock.patch.object(type(store), "_read", side_effect=AssertionError("should not read full job JSON")):
+            recent = workspace_gists.recent(self.state, CHAT, "covey", HERE, 2)
+        self.assertEqual([tid for tid, _ in recent], ["b" * 16, "a" * 16])
+
 
 if __name__ == "__main__":
     unittest.main()

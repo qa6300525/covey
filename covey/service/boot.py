@@ -30,17 +30,25 @@ def eligible(config, pid, argv, env):
 
 
 def mounted(root, mountpoint):
-    # mountinfo is local kernel state, so an unavailable hard NFS cannot block
+    # On Linux, mountinfo is local kernel state so an unavailable hard NFS cannot block
     # this check. An actual stalled NAS is detected by manager control lag.
     if not Path(root).is_relative_to(mountpoint):
         return False
-    try:
-        for line in Path("/proc/self/mountinfo").read_text().splitlines():
-            parts = line.split()
-            if parts[4].replace("\\040", " ") == mountpoint:
-                return True
-    except (OSError, IndexError):
-        pass
+    mountinfo = Path("/proc/self/mountinfo")
+    if mountinfo.exists():
+        try:
+            for line in mountinfo.read_text().splitlines():
+                parts = line.split()
+                if parts[4].replace("\\040", " ") == mountpoint:
+                    return True
+        except (OSError, IndexError):
+            pass
+        return False
+    if sys.platform != "linux":
+        try:
+            return os.path.ismount(mountpoint)
+        except OSError:
+            return False
     return False
 
 
@@ -216,9 +224,13 @@ class _ManagerWatch:
 
 def watch(config_path, *, stop=None, interval=10):
     stop = stop or threading.Event()
+    address = boot_address(config_path)
+    is_path_socket = isinstance(address, str) and not address.startswith('\0')
+    if is_path_socket:
+        os.makedirs(os.path.dirname(address), mode=0o700, exist_ok=True)
     singleton = socket.socket(socket.AF_UNIX)
     try:
-        singleton.bind(boot_address(config_path))
+        singleton.bind(address)
     except OSError:
         singleton.close()
         return
@@ -227,8 +239,9 @@ def watch(config_path, *, stop=None, interval=10):
               'init_identity': init_identity(), 'last_tick': time.monotonic(),
               'state': 'starting', 'recoveries': 0, 'error': None}
     health_stop = threading.Event()
-    threading.Thread(target=serve, args=(singleton, lambda: {**status, 'lag': time.monotonic() - status['last_tick']},
-                                          health_stop), daemon=True).start()
+    server = threading.Thread(target=serve, args=(singleton, lambda: {**status, 'lag': time.monotonic() - status['last_tick']},
+                                                  health_stop), daemon=True)
+    server.start()
     try:
         while not stop.is_set():
             try:
@@ -251,6 +264,12 @@ def watch(config_path, *, stop=None, interval=10):
     finally:
         health_stop.set()
         singleton.close()
+        server.join(1.0)
+        if is_path_socket:
+            try:
+                os.unlink(address)
+            except OSError:
+                pass
 
 
 def hosting_job(name):

@@ -636,8 +636,13 @@ class LocalTransport(Transport):
     def __init__(self, home, *, alias="local", hub="hub1", shim=None, python=None, env=None):
         super().__init__(alias, hub=hub, shim=shim or shim_id(shim_bytes()), python=python or sys.executable)
         self.home = Path(home)
+        test_markers = {}
+        if os.environ.get("TEST_MAP_RUN"):
+            test_markers["TEST_MAP_RUN"] = os.environ["TEST_MAP_RUN"]
+        if os.environ.get("TEST_MAP_SCOPE"):
+            test_markers["TEST_MAP_SCOPE"] = os.environ["TEST_MAP_SCOPE"]
         self.env = {"HOME": str(self.home), "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-                    "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C", **(env or {})}
+                    "PYTHONDONTWRITEBYTECODE": "1", "LANG": "C", **test_markers, **(env or {})}
 
     def _popen(self, remote, *, stdin):
         return subprocess.Popen(["sh", "-c", remote], stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

@@ -1380,5 +1380,48 @@ class AgyNoteWatchTests(unittest.TestCase):
             self.assertFalse([t for t in threading.enumerate() if t.name == agy_transcript.NoteWatch.name])
 
 
+class PicoPluginAutoSkipTests(unittest.TestCase):
+    def _setup_home(self, root: Path) -> Path:
+        home = root / "real_home"
+        plugins = home / ".gemini" / "config" / "plugins"
+        (plugins / "pico-general-agentic-tools").mkdir(parents=True)
+        (plugins / "custom-other-plugin").mkdir(parents=True)
+        return home
+
+    def test_ordinary_workspace_skips_pico_plugins_and_keeps_other_plugins(self):
+        from covey.backends.agy.home import PrivateHome, workspace_needs_pico_plugins
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = self._setup_home(root)
+            workdir = root / "ordinary-repo"
+            workdir.mkdir()
+            (workdir / "README.md").write_text("hello", encoding="utf-8")
+            self.assertFalse(workspace_needs_pico_plugins(workdir))
+            with PrivateHome(root / "state", home, None, {}, workdir=workdir) as private:
+                plugins_dir = private / ".gemini" / "config" / "plugins"
+                self.assertFalse((plugins_dir / "pico-general-agentic-tools").exists())
+                self.assertTrue((plugins_dir / "custom-other-plugin").is_symlink())
+
+    def test_unity_and_pico_workspaces_keep_pico_plugins(self):
+        from covey.backends.agy.home import PrivateHome, workspace_needs_pico_plugins
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            home = self._setup_home(root)
+            for name, setup in (
+                ("unity", lambda d: (d / "ProjectSettings").mkdir() or (d / "ProjectSettings" / "ProjectVersion.txt").write_text("6000.0")),
+                ("vibelab", lambda d: (d / "vibelab.yaml").write_text("app: demo")),
+                ("gradle_pico", lambda d: (d / "build.gradle").write_text("implementation 'com.pico:spatial:1.0'")),
+            ):
+                ws = root / name
+                ws.mkdir()
+                setup(ws)
+                self.assertTrue(workspace_needs_pico_plugins(ws), name)
+                with PrivateHome(root / "state", home, None, {}, workdir=ws) as private:
+                    plugins_dir = private / ".gemini" / "config" / "plugins"
+                    self.assertTrue((plugins_dir / "pico-general-agentic-tools").exists(), name)
+
+
 if __name__ == "__main__":
     unittest.main()

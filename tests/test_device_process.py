@@ -351,7 +351,10 @@ class LinkTest(DeviceCase):
             self.assertTrue(lines.done.wait(5))
             self.assertFalse(process.cleanup_confirmed)
         finally:
-            os.killpg(pgid, signal.SIGKILL)
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass  # Supervisor already self-terminated on tdir_gone.
 
 
 class InputTest(DeviceCase):

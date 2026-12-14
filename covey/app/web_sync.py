@@ -269,7 +269,8 @@ class WebSync:
         self.images_ready()
         self.ops = Ops(env, hear, fetch=self.client.request, login=login, on_touch=self._touch_topic)
         self.sent = {}  # (type, key) -> the rev pushed last.
-        self.topic_items = {}  # topic id -> the topic item last posted (its ``sent`` rev): what ``patch_topic`` changes a field of.
+        self.topic_items = collections.OrderedDict()  # Bounded LRU: topic id -> the topic item last posted (its ``sent`` rev).
+        self._topic_items_max = 256
         # (type, key) -> (item, whose, seq): what a pass read and the page has not got, the newest read of each; sent a batch a quick look.
         self.backlog, self.backlog_lock = {}, threading.Lock()
         # whose (a topic id, "project:<id>", "collab:<id>") -> the seq of its newest read handed to the page: an older read of it is
@@ -452,6 +453,12 @@ class WebSync:
                 self.shared.stuck[old.at] = old.thread
             self.runtime.log(f"web sync {label} leaves topic {old.at[:12]} out while its read is stuck")
 
+    def _keep_topic_item(self, key: str, item: dict) -> None:
+        self.topic_items[key] = item
+        self.topic_items.move_to_end(key)
+        while len(self.topic_items) > self._topic_items_max:
+            self.topic_items.popitem(last=False)
+
     def start_over_hot(self) -> None:
         """After a quick look was left behind: a new collector for the quick looks. The caches stay (``Shared``): nothing is read again
         that has not changed, and no pass starts for it. The left-behind look writes only to the old collector and sends nothing (one
@@ -556,7 +563,7 @@ class WebSync:
                         name = (each["type"], each["key"])
                         sent[name] = each["rev"]
                         if each["type"] == "topic":
-                            self.topic_items[each["key"]] = each
+                            self._keep_topic_item(each["key"], each)
                         if (self.backlog.get(name) or (None,))[0] is each:
                             del self.backlog[name]
                 count += len(batch)
@@ -662,7 +669,7 @@ class WebSync:
                         for each in batch:
                             self.sent[(each["type"], each["key"])] = each["rev"]
                             if each["type"] == "topic":
-                                self.topic_items[each["key"]] = each
+                                self._keep_topic_item(each["key"], each)
                     count += len(batch)
                     self.sent_changed = True
         except Exception:
@@ -1013,7 +1020,7 @@ class WebSync:
             self._post_upsert({"items": [made], "deleted": []})
             with self.backlog_lock:
                 self.sent[("topic", topic)] = made["rev"]
-                self.topic_items[topic] = made
+                self._keep_topic_item(topic, made)
             self.sent_changed = True
             return 1
         except Exception as exc:  # noqa: BLE001 - the ack goes on; the touch builds the topic all the same

@@ -183,7 +183,7 @@ class WarmTest(Fixture, unittest.TestCase):
         self.runtime.shutdown.wait = lambda *a: waited.append(a)
         with mock.patch.object(butler, "enabled", side_effect=lambda: next(modes)):
             butler_search.ButlerSearch(self.env).run(SimpleNamespace())
-        self.assertEqual(waited, [(butler_search.MODE_POLL,), (butler_search.MODE_POLL,), ()])
+        self.assertEqual(waited, [(butler_search.MODE_POLL,), (butler_search.MODE_POLL,)])
         self.assertEqual(list(butler_search._checkpoints), [str(self.state / "checkpoints" / "k1.json")])
 
     def test_a_shutdown_while_it_waits_reads_nothing(self):
@@ -192,7 +192,7 @@ class WarmTest(Fixture, unittest.TestCase):
             butler_search.ButlerSearch(self.env).run(SimpleNamespace())
         self.assertEqual((list(butler_search._checkpoints), self.logs), ([], []))
 
-    def test_it_reads_the_ended_turns_checkpoints_once_then_waits(self):
+    def test_it_reads_the_ended_turns_checkpoints_once_then_exits(self):
         self.topic("a1" * 16, 1, "t", ("x", "y", {"phase": "一"}, "done"), ("x", "y", {"phase": "二"}, "running"))
         waited = []
         self.runtime.shutdown.wait = lambda *a: waited.append(a)
@@ -200,16 +200,28 @@ class WarmTest(Fixture, unittest.TestCase):
             butler_search.ButlerSearch(self.env).run(SimpleNamespace())
         self.assertEqual(list(butler_search._checkpoints), [str(self.state / "checkpoints" / "k1.json")])
         self.assertRegex(self.logs[-1], r"^main search warm checkpoints=1 ms=\d+$")
-        self.assertEqual(waited, [()])
+        self.assertEqual(waited, [])
+        # Second warm on an already-synced SQLite index does not hydrate checkpoints back into RAM.
+        butler_search._checkpoints.clear()
+        with mock.patch.object(butler, "enabled", return_value=True):
+            butler_search.ButlerSearch(self.env).run(SimpleNamespace())
+        self.assertEqual(list(butler_search._checkpoints), [])
+        self.assertTrue(getattr(butler_search.ButlerSearch(self.env).threads()[0][1], "_run_once", False))
 
-    def test_a_failure_is_logged_and_it_still_waits(self):
+    def test_a_failure_is_logged_and_it_exits_cleanly(self):
         waited = []
         self.runtime.shutdown.wait = lambda *a: waited.append(a)
         with mock.patch.object(butler_search, "turns_of", side_effect=OSError("disk")), \
                 mock.patch.object(butler, "enabled", return_value=True):
             butler_search.ButlerSearch(self.env).run(SimpleNamespace())
         self.assertEqual(self.logs[-1], "main search warm failed: OSError: disk")
-        self.assertEqual(waited, [()])
+        self.assertEqual(waited, [])
+
+    def test_checkpoint_cache_stays_bounded_by_lru(self):
+        with mock.patch.object(butler_search, "CHECKPOINTS_CACHE_MAX", 3):
+            for idx in range(5):
+                butler_search._cache_checkpoint(f"/tmp/cp-{idx}.json", {"phase": str(idx)})
+            self.assertEqual(list(butler_search._checkpoints), [f"/tmp/cp-{i}.json" for i in (2, 3, 4)])
 
 
 class TopicReadJobTest(Fixture, unittest.TestCase):

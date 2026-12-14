@@ -325,10 +325,18 @@ class DeviceProcess:
                 self._pipes[name] = write_fd
                 reader = _pipe_reader(read_fd, text)
             setattr(self, name, reader)
+        spawned = False
         try:
             self._spawn(cwd, env, files)
+            spawned = True
             self._connect_first()
         except BaseException:
+            if spawned:
+                try:
+                    if not self.reap(grace=1.0):
+                        self._owe_reap()
+                except Exception as exc:
+                    log.warning("device %s: cleanup reap after connect failure failed: %s", self.alias, exc)
             self._close_pipes()
             raise
         self._thread = threading.Thread(target=self._main, daemon=True, name="device-link")

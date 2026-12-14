@@ -11,6 +11,7 @@ Daily maintenance gzips the file of a task finished long ago (``compress_trace``
 """
 from __future__ import annotations
 
+from collections import OrderedDict
 import gzip
 import json
 import os
@@ -27,8 +28,9 @@ from covey.core.jobs import job_file
 
 COMPACT_RATIO = 4
 COMPACT_MIN_BYTES = 256 * 1024
+WRITTEN_CACHE_MAX = 128
 
-_written: dict[str, dict] = {}
+_written: OrderedDict[str, dict] = OrderedDict()
 _guard = threading.Lock()
 
 
@@ -113,6 +115,8 @@ def save_trace(state_dir: Path, key: str, snapshot: dict) -> None:
         encoded = _encode(flat)
         with _guard:
             previous = _written.get(str(path))
+            if previous is not None:
+                _written.move_to_end(str(path))
         full = previous is None
         if full and path.exists():
             # Another process (an earlier bridge or task runner) wrote it: continue from the file.
@@ -127,6 +131,9 @@ def save_trace(state_dir: Path, key: str, snapshot: dict) -> None:
             append_private_text(path, json.dumps(line, ensure_ascii=False) + "\n")
         with _guard:
             _written[str(path)] = encoded
+            _written.move_to_end(str(path))
+            while len(_written) > WRITTEN_CACHE_MAX:
+                _written.popitem(last=False)
         try:
             size = path.stat().st_size
         except OSError:

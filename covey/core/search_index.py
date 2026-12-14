@@ -117,6 +117,32 @@ def doc_key_of(record: dict[str, Any]) -> str:
     return f"{record.get('topic_id') or ''}:{record.get('job_id') or 0}"
 
 
+def existing_doc_keys(state_dir: Path | str, chat_id: str) -> set[str] | None:
+    """Return all doc_keys already indexed in SQLite for ``chat_id``, or None if SQLite is unavailable."""
+    conn = _connect(state_dir)
+    if conn is None:
+        return None
+    try:
+        return {r[0] for r in conn.execute("SELECT doc_key FROM turn_docs WHERE chat_id = ?", (chat_id,)).fetchall()}
+    except sqlite3.Error:
+        return None
+
+
+def indexed_checkpoint_count(state_dir: Path | str, chat_id: str) -> int | None:
+    """Count indexed ended turns with a checkpoint path in SQLite for ``chat_id``, or None on error."""
+    conn = _connect(state_dir)
+    if conn is None:
+        return None
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM turn_docs WHERE chat_id = ? AND cp_path != ''",
+            (chat_id,),
+        ).fetchone()
+        return int(row[0]) if row else 0
+    except sqlite3.Error:
+        return None
+
+
 def _turn_sig(record: dict[str, Any]) -> str:
     ut = str(record.get("user_text") or record.get("prompt_text") or "")
     ft = str(record.get("final_text") or "")

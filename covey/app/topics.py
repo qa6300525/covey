@@ -71,8 +71,9 @@ class Topics:
         self.apps = {}
         self.runtime = runtime
         self.messenger = messenger
-        self.voice = harnesses[DEFAULT].voice
-        self.default = DEFAULT
+        primary = harnesses.get(DEFAULT) or next(iter(harnesses.values()))
+        self.voice = primary.voice
+        self.default = DEFAULT if DEFAULT in harnesses else next(iter(harnesses))
 
     def refuse_retired(self, ctx, event, topic_id) -> bool:
         """Whether ``topic_id`` is a frozen front-desk topic (core/topics.py retired_topic); then ``event`` (a message

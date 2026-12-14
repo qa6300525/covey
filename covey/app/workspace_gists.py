@@ -20,9 +20,10 @@ from covey.core import env as cenv
 from covey.core import topic_gist
 from covey.core.butler import is_butler_topic
 from covey.core.collab import is_channel
-from covey.core.jobs import select_job_records
+from covey.core.jobs import jobs_dir, select_job_records
 from covey.core.redaction import topic_redaction
 from covey.core.state import epoch_seconds
+from covey.core.store import directory_store
 from covey.core.text import cut
 from covey.core.topics import label_title, proxy_topic
 
@@ -52,17 +53,51 @@ def recent(state_dir, chat, workspace, topic_id, limit, *, redacted=False, now=N
     now = time.time() if now is None else now
     since = now - DAYS * 86400
 
-    def fresh(fields):  # A record whose time cannot be read is read whole.
+    # Fast path: use CARRIED workspace_name + updated_at from .index so new runners never load thousands of full jobs.
+    store = directory_store(jobs_dir(state_dir))
+    indexed = store.indexed_fields(chat_id=chat)
+    ranked_topics: list[tuple[float, int, str]] = []
+    legacy_missing_ws = False
+    for _, fields in indexed:
+        tid = str(fields.get("topic_id") or "")
+        if not tid or tid == topic_id:
+            continue
         at = epoch_seconds(fields.get("updated_at"))
-        return at is None or at >= since
+        if at is not None and at < since:
+            continue
+        if "workspace_name" not in fields:
+            legacy_missing_ws = True
+            continue
+        if fields.get("workspace_name") == workspace:
+            jid = int(fields.get("job_id") or 0) if str(fields.get("job_id") or "").isdigit() else 0
+            ranked_topics.append((at or 0.0, jid, tid))
 
-    records = select_job_records(state_dir, lambda record: (record.get("workspace_name") == workspace
-                                                            and record.get("topic_id") not in ("", None, topic_id)),
-                                 chat_id=chat, narrow=fresh)
+    if legacy_missing_ws:
+        def fresh(fields):
+            ws = fields.get("workspace_name")
+            if ws is not None and ws != workspace:
+                return False
+            if fields.get("topic_id") in ("", None, topic_id):
+                return False
+            at = epoch_seconds(fields.get("updated_at"))
+            return at is None or at >= since
+
+        records = select_job_records(
+            state_dir,
+            lambda record: (record.get("workspace_name") == workspace
+                            and record.get("topic_id") not in ("", None, topic_id)),
+            chat_id=chat,
+            narrow=fresh,
+            columns=("topic_id", "workspace_name", "updated_at", "created_at", "job_id"),
+        )
+        candidate_topics = [str(r.get("topic_id") or "") for r in records]
+    else:
+        ranked_topics.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        candidate_topics = [tid for _, _, tid in ranked_topics]
+
     found, seen = [], set()
-    for record in records:
-        topic = str(record.get("topic_id") or "")
-        if topic in seen:
+    for topic in candidate_topics:
+        if not topic or topic in seen:
             continue
         seen.add(topic)
         if is_butler_topic(topic, chat) or is_channel(topic) or (_redacted(state_dir, topic) and not redacted):

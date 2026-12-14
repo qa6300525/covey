@@ -22,6 +22,7 @@ import re
 import signal
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -43,18 +44,24 @@ MAX_TURNS_SYNCED = 60
 IDLE_WARN_SECONDS = 600  # 10 minutes without new activity
 
 _LOCK = threading.Lock()
+_PERSISTED_FILE_CACHE_MAX = 256
+_TOPIC_SYNC_CACHE_MAX = 64
 # Cached rollout line-0 metadata: path_str -> (inode, meta_dict | None)
 _META_CACHE: dict[str, tuple[int, dict[str, Any] | None]] = {}
-# Cached persisted subagent JSON files: path_str -> ((mtime_ns, size), rec_dict | None)
-_PERSISTED_FILE_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any] | None]] = {}
-# Cached subagents directory snapshot: state_str -> (dir_mtime_ns, all_records, by_topic, active_topics)
-_PERSISTED_DIR_CACHE: dict[str, tuple[int, list[dict[str, Any]], dict[str, list[dict[str, Any]]], set[str]]] = {}
+# Bounded LRU cache for persisted subagent JSON files: path_str -> ((mtime_ns, size), rec_dict | None)
+_PERSISTED_FILE_CACHE: OrderedDict[str, tuple[tuple[int, int], dict[str, Any] | None]] = OrderedDict()
+# Lightweight incremental directory index:
+# state_str -> (dir_mtime_ns, {filename: (mtime_ns, size, topic_id, status, started_at, thread_id)}, by_topic_names, active_topics)
+_PERSISTED_DIR_CACHE: dict[
+    str,
+    tuple[int, dict[str, tuple[int, int, str, str, int, str]], dict[str, list[str]], set[str]],
+] = {}
 # Cached full rollout parse: path_str -> ((mtime_ns, size), parsed_dict)
 _PARSE_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
 # Throttle full sessions directory listing and cache per-day directory snapshots by mtime.
 _INDEX_CACHE: dict[str, Any] = {"at": 0.0, "by_parent": {}, "by_id": {}, "dir_stamps": {}}
-# Per-topic sync result cache: (state_dir, topic_id, seed_tuple) -> (at, cards, turns_by_tid, has_active)
-_TOPIC_SYNC_CACHE: dict[tuple[str, str, tuple[str, ...]], tuple[float, list[dict[str, Any]], dict[str, list[dict[str, Any]]], bool]] = {}
+# Bounded LRU per-topic sync result cache: (state_dir, topic_id, seed_tuple) -> (at, cards, turns_by_tid, has_active)
+_TOPIC_SYNC_CACHE: OrderedDict[tuple[str, str, tuple[str, ...]], tuple[float, list[dict[str, Any]], dict[str, list[dict[str, Any]]], bool]] = OrderedDict()
 # Session ID -> resolved rollout JSONL path cache
 _ROLLOUT_PATH_CACHE: dict[str, Path] = {}
 
@@ -1112,18 +1119,19 @@ def reconcile_orphan_subagents(
     grace_seconds of their last activity. Performs local disk I/O only.
     """
     now_ts = int(time.time() if now is None else now)
-    _records, by_topic, active_topics = _load_persisted_index(state_dir)
+    _meta, _by_topic, active_topics = _load_persisted_meta(state_dir)
     if topic_id is not None:
         if topic_id not in active_topics:
             return []
-        candidates = list(by_topic.get(topic_id, ()))
+        target_topics = [topic_id]
     else:
         if not active_topics:
             return []
-        candidates = [
-            rec for tid in active_topics
-            for rec in by_topic.get(tid, ())
-        ]
+        target_topics = sorted(active_topics)
+    candidates = [
+        rec for tid in target_topics
+        for rec in list_persisted(state_dir, tid)
+    ]
     note = reason or _DEFAULT_ORPHAN_REASON
     closed: list[str] = []
     touched_topics: set[str] = set()
@@ -1290,19 +1298,21 @@ def _read_persisted_record(path: Path, st: os.stat_result | None = None) -> dict
     with _LOCK:
         cached = _PERSISTED_FILE_CACHE.get(key)
         if cached is not None and cached[0] == stamp:
+            _PERSISTED_FILE_CACHE.move_to_end(key)
             return dict(cached[1]) if cached[1] is not None else None
     rec = _read_json(path)
     if not rec or not rec.get("thread_id"):
         rec = None
     with _LOCK:
-        if len(_PERSISTED_FILE_CACHE) > 2048:
-            _PERSISTED_FILE_CACHE.clear()
         _PERSISTED_FILE_CACHE[key] = (stamp, rec)
+        _PERSISTED_FILE_CACHE.move_to_end(key)
+        while len(_PERSISTED_FILE_CACHE) > _PERSISTED_FILE_CACHE_MAX:
+            _PERSISTED_FILE_CACHE.popitem(last=False)
     return dict(rec) if rec is not None else None
 
 
-def _load_persisted_index(state_dir: Path | str) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]], set[str]]:
-    """Directory-mtime-cached index of ``<state_dir>/subagents/*.json``."""
+def _load_persisted_meta(state_dir: Path | str) -> tuple[dict[str, tuple[int, int, str, str, int, str]], dict[str, list[str]], set[str]]:
+    """Lightweight incremental index of ``<state_dir>/subagents/*.json``: only changed files are re-read."""
     s_str = str(state_dir)
     sdir = _subagents_dir(state_dir)
     try:
@@ -1310,16 +1320,17 @@ def _load_persisted_index(state_dir: Path | str) -> tuple[list[dict[str, Any]], 
     except OSError:
         with _LOCK:
             _PERSISTED_DIR_CACHE.pop(s_str, None)
-        return [], {}, set()
+        return {}, {}, set()
     with _LOCK:
         cached = _PERSISTED_DIR_CACHE.get(s_str)
         if cached is not None and cached[0] == dir_mtime_ns:
             return cached[1], cached[2], cached[3]
-    out: list[dict[str, Any]] = []
+        prev_files = dict(cached[1]) if cached is not None else {}
     try:
         entries = list(os.scandir(sdir))
     except OSError:
-        return [], {}, set()
+        return {}, {}, set()
+    files: dict[str, tuple[int, int, str, str, int, str]] = {}
     for entry in entries:
         name = entry.name
         if not name.endswith(".json") or name.endswith(".turns.json") or name.startswith("."):
@@ -1328,30 +1339,50 @@ def _load_persisted_index(state_dir: Path | str) -> tuple[list[dict[str, Any]], 
             st = entry.stat()
         except OSError:
             continue
-        rec = _read_persisted_record(Path(entry.path), st)
-        if not rec:
+        prev = prev_files.get(name)
+        if prev is not None and prev[0] == st.st_mtime_ns and prev[1] == st.st_size:
+            files[name] = prev
             continue
-        out.append(rec)
-    out.sort(key=lambda r: (int(r.get("started_at") or 0), str(r.get("thread_id") or "")))
-    by_topic: dict[str, list[dict[str, Any]]] = {}
+        rec = _read_json(Path(entry.path))
+        if not rec or not rec.get("thread_id"):
+            continue
+        files[name] = (
+            st.st_mtime_ns,
+            st.st_size,
+            str(rec.get("topic_id") or ""),
+            str(rec.get("status") or ""),
+            int(rec.get("started_at") or 0),
+            str(rec.get("thread_id") or ""),
+        )
+    ordered_names = sorted(files, key=lambda n: (files[n][4], files[n][5]))
+    by_topic: dict[str, list[str]] = {}
     active: set[str] = set()
-    for rec in out:
-        tid = str(rec.get("topic_id") or "")
+    for name in ordered_names:
+        _, _, tid, status, _, _ = files[name]
         if tid:
-            by_topic.setdefault(tid, []).append(rec)
-            if rec.get("status") in ACTIVE_STATUSES:
+            by_topic.setdefault(tid, []).append(name)
+            if status in ACTIVE_STATUSES:
                 active.add(tid)
     with _LOCK:
         if len(_PERSISTED_DIR_CACHE) > 64:
             _PERSISTED_DIR_CACHE.clear()
-        _PERSISTED_DIR_CACHE[s_str] = (dir_mtime_ns, out, by_topic, active)
-    return out, by_topic, active
+        _PERSISTED_DIR_CACHE[s_str] = (dir_mtime_ns, files, by_topic, active)
+    return files, by_topic, active
 
 
 def list_persisted(state_dir: Path | str, topic_id: str | None = None) -> list[dict[str, Any]]:
-    all_recs, by_topic, _ = _load_persisted_index(state_dir)
-    rows = all_recs if topic_id is None else by_topic.get(topic_id, ())
-    return [dict(r) for r in rows]
+    files, by_topic, _ = _load_persisted_meta(state_dir)
+    sdir = _subagents_dir(state_dir)
+    if topic_id is not None:
+        names = by_topic.get(topic_id, ())
+    else:
+        names = sorted(files, key=lambda n: (files[n][4], files[n][5]))
+    out: list[dict[str, Any]] = []
+    for name in names:
+        rec = _read_persisted_record(sdir / name)
+        if rec:
+            out.append(rec)
+    return out
 
 
 def topic_session_ids(state_dir: Path | str, topic_id: str, records: list[dict[str, Any]] | None = None) -> set[str]:
@@ -1490,15 +1521,16 @@ def sync_topic_subagents(
         })
     has_active = any(c.get("status") in ACTIVE_STATUSES for c in cards)
     with _LOCK:
-        if len(_TOPIC_SYNC_CACHE) > 256:
-            _TOPIC_SYNC_CACHE.clear()
         _TOPIC_SYNC_CACHE[cache_key] = (time.monotonic(), cards, turns_by_tid, has_active)
+        _TOPIC_SYNC_CACHE.move_to_end(cache_key)
+        while len(_TOPIC_SYNC_CACHE) > _TOPIC_SYNC_CACHE_MAX:
+            _TOPIC_SYNC_CACHE.popitem(last=False)
     return cards, turns_by_tid
 
 
 def active_topic_ids(state_dir: Path | str) -> set[str]:
     """Topics that currently have an active (running/preparing/waiting) persisted subagent."""
-    _, _, active = _load_persisted_index(state_dir)
+    _, _, active = _load_persisted_meta(state_dir)
     return set(active)
 
 

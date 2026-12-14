@@ -140,12 +140,20 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
              'project_loop', 'patrol', 'devices', 'nodes', 'web_sync', 'web_login', 'source_watch', 'extension_features', 'features', 'menu', 'group_menu', 'group_boards',
              'welcome', 'revisits', 'scheduled_topics', 'review', 'collab', 'council_cards', 'council_after')
 
-    def __init__(self, *, script_path, component_factory=components, task_runner=False):
+    def __init__(self, *, script_path, component_factory=components, task_runner=False, only_harness=None):
         self.runtime = Runtime(script_path=script_path)
         self.messenger = Messenger(self.runtime.log)
-        self.harnesses = {name: Harness(*component_factory(name)) for name in NAMES}
-        # The service command line stays Codex-compatible even when a bot enables only another Harness.
-        self.argument_harness = self.harnesses[DEFAULT]
+        self._component_factory = component_factory
+        self._only_harness = only_harness if (task_runner and only_harness in NAMES) else None
+        if self._only_harness:
+            load_names = (self._only_harness,)
+            self.harnesses = {name: Harness(*component_factory(name)) for name in load_names}
+            # Command-line parsing stays Codex-compatible even when running a non-default Harness alone.
+            self.argument_harness = (self.harnesses[DEFAULT] if DEFAULT in self.harnesses
+                                     else Harness(*component_factory(DEFAULT)))
+        else:
+            self.harnesses = {name: Harness(*component_factory(name)) for name in NAMES}
+            self.argument_harness = self.harnesses[DEFAULT]
         self.topics = Topics(self.harnesses, runtime=self.runtime, messenger=self.messenger)
         self.apps = self.topics.apps
         for name, harness in self.harnesses.items():
@@ -157,9 +165,12 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
         self.pairing_file = None
         self.event_procs = {}  # Each event key's running lark-cli consumer (feishu/events.py SUBSCRIPTIONS).
         self.card_lanes = None
-        # As the Harnesses were when the Bridge was built: build_context drops the ones a bot does not enable.
-        self.titles = {name: h.spec.title for name, h in self.harnesses.items()}
-        self.claude = self.harnesses['claude']
+        # Keep display titles for all known Harnesses without instantiating every backend in a single-harness runner.
+        fallback_titles = {'codex': 'Codex', 'claude': 'Claude Code', 'dsh': 'DeepSeek Harness',
+                           'pi': 'Pi', 'agy': 'Antigravity'}
+        self.titles = {name: (self.harnesses[name].spec.title if name in self.harnesses
+                              else fallback_titles.get(name, name)) for name in NAMES}
+        self._claude_harness = self.harnesses.get('claude')
         self.butler_paths = None  # (state directory, profile) for the butler's tools, set by build_context
         self.parts_lock = threading.RLock()
         if task_runner:
@@ -168,6 +179,12 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             self.extension_features = extensions.features(self)
         else:
             self._build_parts()
+
+    @property
+    def claude(self):
+        if self._claude_harness is None:
+            self._claude_harness = self.harnesses.get('claude') or Harness(*self._component_factory('claude'))
+        return self._claude_harness
 
     def __getattr__(self, name):
         """A part not built yet (``PARTS``): built now, with all the others."""
@@ -502,7 +519,7 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
         if ignored:
             self.runtime.log('harness config ignores Harnesses not in the roster: ' + ', '.join(ignored))
         for name in NAMES[1:]:
-            if name not in names:
+            if name not in names or name not in self.harnesses:
                 continue
             harness = self.harnesses[name]
             options = config.get('harnesses', {}).get(name, {}).get('args', [])
@@ -512,6 +529,8 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
                      '--workdir', str(ctx.default_workdir), '--profile', ctx.profile or ''])
             harness.context = harness.build_context(parsed)
         for name in names:
+            if name not in self.harnesses:
+                continue
             first = models_first(config, name)
             if first:
                 self.harnesses[name].context.options['models_first'] = first
@@ -531,7 +550,7 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             self.apps.clear()
             self.apps.update(reordered_apps)
             self.topics.explicit_order = True
-        self.topics.default = names[0]
+        self.topics.default = names[0] if names[0] in self.harnesses else next(iter(self.harnesses))
         return self.harnesses[self.topics.default].context
 
     def init_target(self, ctx):

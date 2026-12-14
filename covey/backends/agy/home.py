@@ -58,6 +58,35 @@ STORES = "covey-agy-topics"  # Under the real ~/.gemini: a topic's antigravity-c
 DB_PARTS = ("-wal", "-shm", "")
 RULES_BYTES = 23000  # Of one rules file: agy 1.5.18 cuts one at 24000 bytes, by lines.
 EAGER_ENV = "COVEY_AGY_EAGER_BYTES"
+PICO_PLUGIN_PREFIX = "pico-"
+_UNITY_MARKERS = ("ProjectSettings/ProjectVersion.txt", "vibelab.yaml", ".pico-cli.json", "pico.json")
+
+
+def workspace_needs_pico_plugins(workdir) -> bool:
+    """Whether ``workdir`` shows PICO/Unity project markers (or explicit workspace plugin config).
+    Ordinary non-PICO workspaces skip inheriting heavy PICO plugins (graphify/unity-mcp) per AGY turn."""
+    if not workdir:
+        return False
+    root = Path(workdir)
+    try:
+        if not root.is_dir():
+            return False
+        if any((root / marker).exists() for marker in _UNITY_MARKERS):
+            return True
+        if (root / "Assets").is_dir() and (root / "Packages" / "manifest.json").is_file():
+            return True
+        if (root / ".gemini" / "config" / "plugins").is_dir():
+            return True
+        for gradle in ("settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"):
+            path = root / gradle
+            if path.is_file():
+                with path.open("r", encoding="utf-8", errors="ignore") as handle:
+                    text = handle.read(8192).lower()
+                if "picoxr" in text or "pico.spatial" in text or "com.pico" in text:
+                    return True
+    except OSError:
+        return False
+    return False
 
 
 def agy_servers(config, env=None, *, timeouts: dict[str, int] | None = None) -> dict:
@@ -187,7 +216,8 @@ class PrivateHome:
     the topic's store when it is not there yet (``adopt``)."""
 
     def __init__(self, state_dir, home, config, env, key="", rules="", budget=None, *, name_home=None,
-                 conversation="", hooks=None, isolated_mcp: bool = False, extra_files=None, server_timeouts=None):
+                 conversation="", hooks=None, isolated_mcp: bool = False, extra_files=None, server_timeouts=None,
+                 workdir=None):
         self.state_dir, self.home, self.config, self.env = Path(state_dir), Path(home), config, env
         self.name_home = Path(name_home) if name_home else self.home
         self.key = str(key or "")
@@ -198,6 +228,7 @@ class PrivateHome:
         self.isolated_mcp = bool(isolated_mcp)
         self.extra_files = extra_files
         self.server_timeouts = dict(server_timeouts) if isinstance(server_timeouts, dict) else None
+        self.workdir = Path(workdir) if workdir else None
         self.path = None
         self.lock = None  # The descriptor that holds the topic's name while the turn runs.
         self.stored = None
@@ -236,7 +267,9 @@ class PrivateHome:
             except OSError:
                 pass  # A home that cannot take it: agy makes it where it can, as before.
             first, rest = rules_parts(self.rules)
-            need_config = bool(self.config or rest or self.hooks or self.extra_files or self.isolated_mcp)
+            skipped_plugins = self._skipped_plugins(real / CONFIG / "plugins")
+            need_config = bool(self.config or rest or self.hooks or self.extra_files
+                               or self.isolated_mcp or skipped_plugins)
             linked(self.home, self.path, GEMINI)
             (self.path / GEMINI).mkdir(mode=0o700)
             self.stored = self.topic_store()
@@ -255,10 +288,14 @@ class PrivateHome:
                     *([MCP_FILE] if (self.config or self.isolated_mcp) else []),
                     *([RULES_FILE] if rest else []),
                     *([HOOKS_FILE] if self.hooks else []),
-                    *(["plugins"] if self.isolated_mcp else []),
+                    *(["plugins"] if (self.isolated_mcp or skipped_plugins) else []),
                     *list(extras.keys()),
                 ]
                 linked(real / CONFIG, cfg_dir, *skip_cfg)
+                if skipped_plugins and not self.isolated_mcp:
+                    plugins_dir = cfg_dir / "plugins"
+                    plugins_dir.mkdir(mode=0o700)
+                    linked(real / CONFIG / "plugins", plugins_dir, *skipped_plugins)
                 for fname, content in extras.items():
                     create(cfg_dir / fname, content)
                 resolved_config = self.config(self.path, cfg_dir) if callable(self.config) else self.config
@@ -281,6 +318,19 @@ class PrivateHome:
             self.__exit__(None, None, None)
             raise
         return self.path
+
+    def _skipped_plugins(self, plugins_root: Path) -> tuple[str, ...]:
+        """Return heavy PICO plugin names to skip when this turn's workspace has no PICO/Unity markers."""
+        if self.isolated_mcp or self.workdir is None or workspace_needs_pico_plugins(self.workdir):
+            return ()
+        try:
+            return tuple(
+                entry.name
+                for entry in os.scandir(plugins_root)
+                if entry.name == "pico-general-agentic-tools" or entry.name.startswith(PICO_PLUGIN_PREFIX)
+            )
+        except OSError:
+            return ()
 
     @staticmethod
     def _read_rules(path: Path) -> str:

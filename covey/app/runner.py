@@ -37,17 +37,18 @@ UPDATE_GRACE = 60
 BACKGROUND = {UPLOAD, CARD_UPDATES, CARD_CLOSE, WARMUP, RELAY}
 
 
+RUNNER_RECORDS_MAX = 64  # Bounded per-runner full-record LRU cap; cold records load from SQLite/disk on demand.
+
+
 def warm_records(state_dir):
     """Bring this process's job and question stores (core/store.py) up to date on a background thread,
-    from its first moment: from the Bridge's .index and the journal since, so later queries read only
-    the records they select. Without .index it reads every record, 2.3 s from NAS for 927 job records
-    (S34), which then slowed the runner's start by 0.3-0.8 s (S41). Building the prompt queried them
-    before the backend started, and so did a 补充 click during the start; a query meanwhile waits for
-    this instead of starting its own; a failed one changes nothing (the next query catches up)."""
+    from its first moment: from the Bridge's .index and the journal since, with a tight per-runner record cap."""
     def warm():
         try:
             for folder in (jobs_dir(state_dir), state_dir / "questions"):
-                directory_store(folder).catch_up()
+                store = directory_store(folder)
+                store.set_max_records(RUNNER_RECORDS_MAX)
+                store.catch_up()
         except Exception as exc:  # A later foreground query can warm the store again.
             logging.getLogger(__name__).warning("runner record warmup failed: %s", type(exc).__name__)
     thread = threading.Thread(target=warm, daemon=True, name=RECORDS)
@@ -56,21 +57,6 @@ def warm_records(state_dir):
     except RuntimeError:
         return None
     return thread
-
-
-PARTS_DELAY = 3.0
-
-
-def warm_parts(gateway, stop, delay=PARTS_DELAY):
-    """Build the Bridge's own parts (UnifiedBridgeApp.PARTS) once the job is under way, so the first forwarded click
-    does not pay for their imports (about 0.1-0.2 s): a click earlier builds them itself, and a runner that ends
-    sooner never does. Not one of ``BACKGROUND``: the exit does not wait for it; a failure only shows at the click."""
-    if stop.wait(delay):
-        return
-    try:
-        gateway.menu  # Any part: the first use builds them all.
-    except Exception as exc:  # A forwarded click can still build the components on demand.
-        logging.getLogger(__name__).warning("runner component warmup failed: %s", type(exc).__name__)
 
 
 def _background(before: set) -> list:
@@ -181,12 +167,10 @@ def _await(args, directory):
     job came. Otherwise the handoff is already in the run directory."""
     if not args.await_handoff:
         return read_steady(directory / HANDOFF), None  # Written by the Bridge just before it started this process.
-    # Started while the bridge writes the job's card and record: this runner's slow start (its
-    # imports, the records, its Bridge) is done by the time the job is handed to it.
+    # Prestart imports and index metadata catch-up run while waiting for handoff; single-harness gateway is built
+    # once handoff names the job's harness so unused backends are never instantiated.
     warm_records(directory.parents[1])  # run_dir: <state>/runs/<job>/
-    script = Path(__file__).resolve().parents[2] / "bin" / "covey_bridge.py"
-    early = (str(script), UnifiedBridgeApp(script_path=script, task_runner=True))
-    return runner_spawn.await_handoff(directory, args.await_handoff), early
+    return runner_spawn.await_handoff(directory, args.await_handoff), None
 
 
 def _build(handoff, early, directory) -> _Setup:
@@ -205,7 +189,11 @@ def _build(handoff, early, directory) -> _Setup:
     if early is not None and early[0] == handoff["script_path"]:
         gateway = early[1]
     else:
-        gateway = UnifiedBridgeApp(script_path=Path(handoff["script_path"]), task_runner=True)
+        gateway = UnifiedBridgeApp(
+            script_path=Path(handoff["script_path"]),
+            task_runner=True,
+            only_harness=handoff.get("harness"),
+        )
     previous_timing = timing.configure(gateway.runtime.log)  # Millisecond timing lines (core/timing.py).
     # This runner's start, from the bridge writing its handoff to its first Feishu call, on any thread.
     started = timing.begin("runner", started=timing.at(handoff["created_at"]) if handoff.get("created_at") else None,
@@ -245,7 +233,6 @@ def _serve(setup, directory) -> _Inbox:
     sdk.warm_sdk(ctx.profile, gateway.runtime.log)  # After ``before``: the exit waits for it too.
     thread = threading.Thread(target=serve, daemon=True, name="runner-inbox")
     thread.start()
-    threading.Thread(target=warm_parts, args=(gateway, stop), daemon=True, name="runner-parts").start()
     gateway.runtime.log(f"task runner job=#{job.job_id} harness={app.spec.name} pid={os.getpid()}")
     return _Inbox(before, stop, thread, woken)
 

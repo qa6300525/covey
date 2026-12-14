@@ -353,6 +353,8 @@ class IndexedStorageTest(unittest.TestCase):
                                   started.count(topic_id='t', status='queued')), (4, 12, 0))
                 self.assertEqual(read, [])
                 started.warm()
+                self.assertEqual(read, [])  # Metadata-only warm does not eagerly read full JSON bodies.
+                self.assertEqual(len(started.query()), 12)
                 self.assertEqual(sorted(read), sorted(f'{n}.json' for n in range(1, 13)))
                 self.assertEqual(len(started.query()), 12)
                 self.assertEqual(len(read), 12)  # The query after it reads none again.
@@ -776,22 +778,25 @@ class StuckDiskTest(unittest.TestCase):
         bridge = store_module.JsonDirectoryStore(self.path)  # Not directory_store: each one is another process.
         bridge.query()
         self.assertTrue(bridge.save_index(every=0))
-        started, warmers = store_module.JsonDirectoryStore(self.path), []
-        held, release, asked, patched = self.held('_read', warmers, '1.json')
+        started, readers = store_module.JsonDirectoryStore(self.path), []
+        started.warm()
+        # Its fields came from .index without reading bodies: a count needs no record and answers immediately.
+        self.assertEqual(self.promptly(lambda: started.count(topic_id='t')), 3)
+        self.assertEqual(self.promptly(lambda: started.max_field('job_id')), 3)
+        held, release, asked, patched = self.held('_read', readers, '1.json')
         with patched:
-            warm, _ = self.background(started.warm, warmers)  # app/unified.py warm_records
+            first, found1 = self.background(lambda: started.query(topic_id='t'), readers)
             self.assertTrue(held.wait(5))
-            # Its fields came from .index: a count needs no record and does not wait.
             self.assertEqual(self.promptly(lambda: started.count(topic_id='t')), 3)
-            self.assertEqual(self.promptly(lambda: started.max_field('job_id')), 3)
-            waiting, found = self.background(lambda: started.query(topic_id='t'))
+            waiting, found2 = self.background(lambda: started.query(topic_id='t'))
             waiting.join(0.3)
-            self.assertTrue(waiting.is_alive())  # The records are being read: it waits for them, as before.
+            self.assertTrue(waiting.is_alive())  # A concurrent query waits for the single reader.
             release.set()
+            first.join(5)
             waiting.join(5)
-            warm.join(5)
-        self.assertEqual(sorted(r['job_id'] for _, r in found[0]), [1, 2, 3])
-        self.assertEqual(sorted(asked), ['1.json', '2.json', '3.json'])  # Each read once, by the start alone.
+        self.assertEqual(sorted(r['job_id'] for _, r in found1[0]), [1, 2, 3])
+        self.assertEqual(sorted(r['job_id'] for _, r in found2[0]), [1, 2, 3])
+        self.assertEqual(sorted(asked), ['1.json', '2.json', '3.json'])  # Each read once across both queries.
 
     def test_a_new_process_waits_for_its_first_catch_up_and_a_bounded_query_gives_up(self):
         for number in (1, 2, 3):
@@ -918,3 +923,57 @@ class AsyncJournalNotesTest(unittest.TestCase):
         store_module.note_change(self.path, 'b.json')  # A thread again for the next one.
         self.assertTrue(store_module.flush_notes())
         self.assertEqual((self.path / store_module.JOURNAL).read_text().splitlines(), ['a.json', 'b.json'])
+
+
+class MemoryBoundsTests(unittest.TestCase):
+    def test_store_lru_keeps_memory_bounded_while_query_stays_complete(self):
+        with tempfile.TemporaryDirectory() as root:
+            path = Path(root)
+            for idx in range(10):
+                write_private_text(
+                    path / f'r{idx}.json',
+                    json.dumps({'chat_id': 'c1', 'topic_id': f't{idx}', 'workspace_name': 'covey', 'job_id': idx}),
+                )
+            store = directory_store(path)
+            store.set_max_records(3)
+            store.warm()
+            self.assertLessEqual(len(store.records), 3)
+            found = store.query(chat_id='c1')
+            self.assertEqual(len(found), 10)
+            self.assertLessEqual(len(store.records), 3)
+            indexed = store.indexed_fields(chat_id='c1')
+            self.assertEqual(len(indexed), 10)
+            self.assertTrue(all(meta.get('workspace_name') == 'covey' for meta in indexed.values()))
+
+    def test_trace_store_written_cache_is_bounded(self):
+        from covey.core import trace_store
+        with tempfile.TemporaryDirectory() as root:
+            state = Path(root)
+            orig_max = trace_store.WRITTEN_CACHE_MAX
+            trace_store._written.clear()
+            try:
+                trace_store.WRITTEN_CACHE_MAX = 3
+                for idx in range(6):
+                    trace_store.save_trace(state, f'k{idx}', {'turn': idx})
+                self.assertLessEqual(len(trace_store._written), 3)
+            finally:
+                trace_store.WRITTEN_CACHE_MAX = orig_max
+                trace_store._written.clear()
+
+    def test_web_room_refreshes_incrementally_by_file_stamp(self):
+        from covey.app import web_room
+        with tempfile.TemporaryDirectory() as root:
+            state = Path(root)
+            opened_dir = state / 'main-thread' / 'opened'
+            opened_dir.mkdir(parents=True)
+            write_private_text(opened_dir / 'a.json', json.dumps({'job_key': 'j1', 'answer': {'ok': True}, 'topic_id': 't1', 'at': 1.0}))
+            room = web_room.Room()
+            room.refresh(state)
+            self.assertEqual(len(room.opened['j1']), 1)
+            write_private_text(opened_dir / 'b.json', json.dumps({'job_key': 'j1', 'answer': {'ok': True}, 'topic_id': 't2', 'at': 2.0}))
+            reads = []
+            real_read = web_room.read_object
+            with mock.patch.object(web_room, 'read_object', side_effect=lambda p: reads.append(p.name) or real_read(p)):
+                room.refresh(state)
+            self.assertEqual(reads, ['b.json'])
+            self.assertEqual(len(room.opened['j1']), 2)

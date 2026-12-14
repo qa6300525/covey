@@ -1270,7 +1270,8 @@ class Homes:
             return with_auto_compact_env(env)
         # The same name at each turn of the topic (even across AccountHome switches), so agy's prompt prefix stays cached.
         home = PrivateHome(self.ctx.state_dir, env.get("HOME") or Path.home(), config, env, key=key,
-                           rules=self.rules, name_home=Path.home(), conversation=self.conversation)
+                           rules=self.rules, name_home=Path.home(), conversation=self.conversation,
+                           workdir=getattr(self.ctx, "workdir", None))
         path = home.__enter__()
         self.home = home
         if home.note:

@@ -46,6 +46,7 @@ def read_jsonl(path):
 
 
 class RuleTests(GuardCase):
+    @unittest.skipUnless(os.path.isdir('/proc'), 'requires Linux /proc for fd/task/environ inspection')
     def test_runaway_and_orphaned_searches_are_ended_and_everything_else_only_reported(self):
         config, data = self.config()
         marked = {**os.environ, memguard.TASK_DIR_ENV: '/state/runs/om_task'}
@@ -92,6 +93,7 @@ class RuleTests(GuardCase):
         self.assertNotIn(memguard.TASK_DIR_ENV, json.dumps(capture))  # The environment is not kept.
         self.assertTrue((data / 'status.json').exists())
 
+    @unittest.skipUnless(os.path.isdir('/proc'), 'requires Linux /proc (macOS Framework Python re-execs as Python)')
     def test_without_kill_enabled_a_runaway_search_is_only_reported(self):
         config, data = self.config(kill_enabled=False, container_alert_ratio=2.0)
         search = self.start([self.prog('mgt-rg'), '-c', HOLD, '120', '60'])
@@ -287,6 +289,55 @@ class CopyTests(unittest.TestCase):
         argv = ['curl', '--token', 'fake-value', 'API_KEY=fake', 'x' * 45, '--password=fake', 'plain']
         self.assertEqual(' '.join(shlex.quote(arg) for arg in memguard.redact_argv(argv)),
                          task_processes.short_command(argv, limit=10_000))
+
+
+class DarwinAndTestOrphanTests(unittest.TestCase):
+    def test_etime_and_footprint_size_parsers(self):
+        self.assertEqual(memguard._parse_etime_seconds('01:02'), 62.0)
+        self.assertEqual(memguard._parse_etime_seconds('02:03:04'), 7384.0)
+        self.assertEqual(memguard._parse_etime_seconds('3-01:00:05'), 3 * 86400 + 3605.0)
+        self.assertEqual(memguard._parse_size_bytes('512 KB'), 512 * 1024)
+        self.assertEqual(memguard._parse_size_bytes('8045 MB'), 8045 * memguard.MIB)
+        self.assertEqual(memguard._parse_size_bytes('1.5 GB'), int(1.5 * memguard.GIB))
+
+    def test_test_orphan_argv_matches_only_test_workers_and_protects_live_services(self):
+        self.assertTrue(memguard.is_test_orphan_argv(['python3', 'scripts/test_map.py', 'child', 'test_health']))
+        self.assertTrue(memguard.is_test_orphan_argv(['python3', '/repo/tests/support/fake_app_server.py']))
+        self.assertTrue(memguard.is_test_orphan_argv(['python3', '/repo/tests/fixtures/harness/agy_stream.py']))
+        self.assertTrue(memguard.is_test_orphan_argv(['python3', '/tmp/bridge-tests-abc/shim.py', 'spawn']))
+        self.assertFalse(memguard.is_test_orphan_argv(['python3', 'bin/covey_bridge.py', '--harness', 'unified']))
+        self.assertFalse(memguard.is_test_orphan_argv(['python3', 'bin/covey_runner.py', '--run-dir', '/tmp/x']))
+        self.assertFalse(memguard.is_test_orphan_argv(['python3', 'bin/covey_service.py', 'manager']))
+        self.assertFalse(memguard.is_test_orphan_argv(['python3', '/home/user/.covey/shim/abc/shim.py', 'spawn']))
+
+    def test_check_test_orphan_alerts_only_when_kill_disabled(self):
+        with tempfile.TemporaryDirectory() as td:
+            cfg = {**memguard.DEFAULTS, 'data_dir': td, 'kill_enabled': False, 'orphan_min_age_seconds': 10}
+            guard = memguard.Guard(cfg)
+            try:
+                st = {'pid': 999999, 'comm': 'python3', 'state': 'S', 'ppid': 1, 'pgrp': 999999,
+                      'starttime': 100, 'rss': 50 * memguard.MIB, 'age': 600.0,
+                      '_argv': ['python3', 'scripts/test_map.py', 'child', 'test_health']}
+                memo = {}
+                with mock.patch('os.kill', side_effect=AssertionError('must not signal when kill_enabled=False')):
+                    guard.check_test_orphan(st, memo, {'limit': None})
+                guard.writer.stop(timeout=5)
+                outbox = list((Path(td) / 'outbox').glob('*.json'))
+                self.assertEqual(len(outbox), 1)
+                alert = json.loads(outbox[0].read_text())
+                self.assertEqual(alert['rule'], 'test_orphan')
+                self.assertIn('默认仅告警不终止', alert['text'])
+            finally:
+                guard.writer.stop(timeout=2)
+
+    @unittest.skipUnless(os.uname().sysname == 'Darwin', 'macOS-only live sampling test')
+    def test_darwin_live_sampling_finds_current_process_and_footprint(self):
+        procs = memguard.darwin_procs()
+        self.assertTrue(any(p['pid'] == os.getpid() for p in procs))
+        fp = memguard.darwin_footprint_bytes(os.getpid())
+        self.assertIsNotNone(fp)
+        self.assertGreater(fp, 0)
+        self.assertGreater(memguard.read_cgroup()['limit'], 0)
 
 
 if __name__ == '__main__':

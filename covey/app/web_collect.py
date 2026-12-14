@@ -43,23 +43,24 @@ FOLDER_SECONDS = 60.0  # A folder the pass reads whole (Collector.folder) is lis
 MENU_SECONDS = 60.0  # How long the model menu a topic's ``config`` reads is kept (Collector.menu).
 COLLAB_SECONDS = 30.0
 SETTLE_SECONDS = 2.0
-META_KEPT = 4096
+META_KEPT = 512
 LATER_SECONDS = 60.0
 HOT_REBUILD_SECONDS = 60.0
 FIRST_SECONDS = 600.0
 PROJECTS_FORCED = 2
-RECEIPT_FILES_KEPT = 8192
+RECEIPT_FILES_KEPT = 512
 TURNS_KEPT = 100  # The newest turns of a topic that are pushed.
 STATE_WORDS = {"done": "做完", "waiting_user": "等你", "cancelled": "已停止", "failed": "失败", "interrupted": "失败"}
 BUTLER_TITLE = "管家"
 LEAD_TITLE = "负责人"
 EXTRA_TURNS = 20  # The newest turns of a topic that get their process and plan; every kept turn gets its figures (each read from its trace file once).
 STEPS_SECONDS = 7 * 86400  # A turn that ended more than this long ago goes without its process (``steps``); its plan, figures and words stay.
-FIGURES_KEPT = 8192  # Ended turns whose figures are remembered (a few numbers each): all kept turns of all topics a full look builds.
-# The caches go oldest first, a quarter at a time, never all at once (``Shared.keep``): a cleared cache read every topic's
-# history and trace files again in the next steps (2026-11-23 T673: 512 ended turns' extras were cleared every 26 topics).
-HISTORY_KEPT = 512  # Topics whose history lines are kept (Collector.rows).
-EXTRA_KEPT = 1024  # Ended turns whose process and plan are kept (Collector.ended_extras): up to 80 steps each, so not every one a pass reads.
+FIGURES_KEPT = 1024  # Ended turns whose figures are remembered (a few numbers each).
+# The caches go oldest first, a quarter at a time, never all at once (``Shared.keep``).
+HISTORY_KEPT = 64  # Topics whose history lines are kept (Collector.rows).
+EXTRA_KEPT = 128  # Ended turns whose process and plan are kept (Collector.ended_extras).
+HOT_PRINTS_KEPT = 64  # Bounded hot-topic payload cache.
+PRINTS_KEPT = 512  # Bounded pass-input fingerprint cache.
 FILES_GOING, FILES_SETTLED = 15.0, 300.0  # Seconds a turn's 产物 are kept before they are read again: while one goes up, and after.
 RECEIPTS_KEPT = 200  # The newest receipts of a project's inbox that are looked at.
 EDIT_PREFIX = "edit-"  # The message id of the owner's edit sent into a running task (app/source_watch.py): edit-<message id>-<stamp>.
@@ -133,6 +134,7 @@ class Shared:
         self.firsts = {}  # member topic id -> (web_pairing.first_came, monotonic time) once it has run (``Collector.first_came``).
         self.labels = {}  # topic id -> (its topic.json's stamp, board_read.topic_label) (``Collector.label_of``).
         self.receipt_files = {}  # path of a project's receipt -> (its stamp, its record) (``Collector.inbox_of``).
+        self.room = web_room.Room()  # Shared incremental opened/relays index across push, pass, touch and stuck restarts.
 
     def next_seq(self) -> int:
         return next(self.seq)
@@ -200,7 +202,7 @@ class Collector:
         self.leads = {}  # lead topic id -> its project's record (COVEY_PROJECTS=1 only), from this look.
         self.projects = {}  # project id -> its record, from this look (a member topic's ``joined_at``).
         self.log = log  # The bridge.log writer (WebSync's runtime.log); None: nothing logged.
-        self.room = web_room.Room()  # Whom the butler's turns handed on to and which topic turns went to the private chat (data contract v23).
+        self.room = self.shared.room  # Shared incremental index (data contract v23); never duplicated or reset on stuck.
         self.origins = None  # web_said.Origins of the owner's chat: who wrote each hand-on, read once.
         self.moved = 0.0  # Monotonic time of the last progress of a look and its push: a topic built, a batch sent (WebSync.loop's stuck check).
         self.collab_cache, self.collab_primed = {}, False  # name -> ((mtime_ns, size), record) of <state>/collab/ (read_collabs).
@@ -311,11 +313,14 @@ class Collector:
         if sent is not None:
             self.keep_inputs(topic, inputs, items, now)
         if not self.retired:
-            with self.shared.lock:  # Any other build of it (acted on, the pass's, a touch's): the quick look's next is a whole one.
-                if waits is None:
+            if waits is None:
+                with self.shared.lock:  # Any other build of it (acted on, the pass's, a touch's): the quick look's next is a whole one.
                     self.shared.hot_prints.pop(topic, None)
-                else:
-                    self.shared.hot_prints[topic] = (waits, seq, items, min(self.due, now + HOT_REBUILD_SECONDS))
+            else:
+                self.shared.keep(
+                    self.shared.hot_prints, topic,
+                    (waits, seq, items, min(self.due, now + HOT_REBUILD_SECONDS)), HOT_PRINTS_KEPT,
+                )
         self.moved = time.monotonic()
         return seq, items
 
@@ -638,12 +643,15 @@ class Collector:
         behind (one that comes back late read what is old)."""
         if self.retired:
             return
-        with self.shared.lock:
-            if inputs is None:
+        if inputs is None:
+            with self.shared.lock:
                 self.shared.prints.pop(topic, None)
-            else:
-                self.shared.prints[topic] = (inputs, tuple(((each["type"], each["key"]), each["rev"]) for each in items),
-                                             min(self.due, now + limit(topic)))
+        else:
+            self.shared.keep(
+                self.shared.prints, topic,
+                (inputs, tuple(((each["type"], each["key"]), each["rev"]) for each in items),
+                 min(self.due, now + limit(topic))), PRINTS_KEPT,
+            )
 
     # -- collaborations (COVEY_COLLAB=1) ---------------------------------------------------------------------------------------
 

@@ -47,7 +47,8 @@ INDEX = ".index"  # JsonDirectoryStore.save_index; not *.json either.
 INDEXED = ('topic_id', 'chat_id', 'job_id', 'status', 'request_id')  # The fields a query can filter on.
 # Fields kept beside INDEXED (in .index too) for ``narrow``, a query's cheap test on them before any record is read;
 # no index entry is made of them. An .index of a release before them has none: ``narrow`` is then told so (None).
-CARRIED = ('updated_at',)
+CARRIED = ('updated_at', 'workspace_name')
+RECORDS_LRU_MAX = 512  # Bounded full-record cache in memory; cold records reload from SQLite/disk on demand.
 # A file two threads read at about the same time, with different results, is read once more, so the later read stays;
 # this many times at most, then the next look reads it (JsonDirectoryStore._fetch).
 ROUNDS = 3
@@ -300,6 +301,7 @@ class JsonDirectoryStore:
         self.signature = None
         self.checked_at = 0.0
         self.cache = ({}, {})  # (fingerprints, records), replaced whole under ``lock``: _read takes it without.
+        self.max_records = RECORDS_LRU_MAX
         self.fields = {}  # name -> its INDEXED fields, for every record known.
         self.inodes = {}  # name -> inode number of the file the fields came from.
         self.seen = {}  # name -> (first, last) marks of the read its entry comes from; a gone file's while needed.
@@ -327,6 +329,32 @@ class JsonDirectoryStore:
     def fingerprints(self):
         return self.cache[0]
 
+    def set_max_records(self, limit: int) -> None:
+        """Adjust this store's in-memory full-record LRU cap and trim excess entries immediately."""
+        cap = max(1, int(limit))
+        with self.lock:
+            self.max_records = cap
+            fingerprints, records = self.cache
+            if len(records) > cap:
+                fingerprints, records = dict(fingerprints), dict(records)
+                self._trim_records_locked(fingerprints, records)
+                self.cache = (fingerprints, records)
+
+    def _trim_records_locked(self, fingerprints: dict, records: dict) -> None:
+        cap = self.max_records
+        if cap is None or len(records) <= cap:
+            return
+        excess = len(records) - cap
+        for old in list(itertools.islice(records, excess)):
+            records.pop(old, None)
+            fingerprints.pop(old, None)
+
+    def indexed_fields(self, **filters):
+        """[(name, dict(fields))] for records matching indexed ``filters``, using .index metadata without reading JSON files."""
+        self._look(time.monotonic())
+        with self._held():
+            return [(name, dict(self.fields[name])) for name in sorted(self._selected(filters))]
+
     def query(self, where=None, *, log=None, narrow=None, columns=None, **filters):
         """(path, a copy of the record) per record matching the indexed ``filters`` and, when given,
         ``where(record)``. A filter's value is one value, or a set (frozenset) of them: any of those
@@ -342,12 +370,30 @@ class JsonDirectoryStore:
         self._look(time.monotonic())
         rows, missing = self._rows(filters, narrow)
         if missing:  # Known only by their fields (from .index): read by one thread at a time.
+            pre_cached = dict(rows)
+            fetched = {}
             with self._leading(wait=True):
                 with self._held():  # Less those another thread read while this one waited.
                     records = self.records
-                    missing = [path for path in missing if path.name not in records and path.name in self.fields]
-                self._fetch(missing)
-            rows, _ = self._rows(filters, narrow)
+                    still_missing = []
+                    for path in missing:
+                        if path.name in records:
+                            pre_cached[path.name] = records[path.name]
+                        elif path.name in self.fields:
+                            still_missing.append(path)
+                fetched = self._fetch(still_missing)
+            cached_rows, remaining = self._rows(filters, narrow)
+            if remaining:
+                by_name = dict(cached_rows)
+                for path in remaining:
+                    rec = fetched.get(path.name)
+                    if rec is None:
+                        rec = pre_cached.get(path.name)
+                    if rec is not None:
+                        by_name[path.name] = rec
+                rows = [(name, by_name[name]) for name in sorted(by_name)]
+            else:
+                rows = cached_rows
         def detached(record):
             # Project before copying: omitted traces and nested step histories never get traversed.
             if columns is not None:
@@ -509,14 +555,9 @@ class JsonDirectoryStore:
             self._check(time.monotonic())
 
     def warm(self):
-        """``catch_up`` and read every record known only by its fields: the head start of a process about to read them
-        all (the Bridge's start, app/unified.py warm_records). A query that needs a record meanwhile waits for it, as
-        for any scan; a count, or a query over records already read, answers from the fields it caught up."""
-        with self._leading(wait=True):
-            self._check(time.monotonic())
-            with self._held():
-                missing = self._missing(self.fields)
-            self._fetch(missing)
+        """``catch_up`` index metadata (from .index and .journal) without eagerly loading all full records into RAM.
+        Cold records are loaded on demand from SQLite/disk and kept under ``self.max_records``."""
+        self.catch_up()
 
     def _check(self, now):
         """Catch up when the directory changed or the last look is over FRESH_SECONDS old: from the
@@ -733,10 +774,17 @@ class JsonDirectoryStore:
         undone, so the catch-up counts as not done (the journal is not taken as read past it)."""
         with self._held():
             self.flying += 1
+        fetched = {}
         try:
             seen = list(made)
             for left in reversed(range(ROUNDS)):
-                seen += self._observe(paths, again)
+                observed = self._observe(paths, again)
+                for name, _, _, _, record, there in observed:
+                    if there and record is not None:
+                        fetched[name] = record
+                    elif not there or record is None:
+                        fetched.pop(name, None)
+                seen += observed
                 with self.lock:  # What was read goes in: not given up for a ``bounded`` wait.
                     changed, doubts = self._merge(seen)
                     if not doubts or not left:
@@ -744,11 +792,12 @@ class JsonDirectoryStore:
                             self._doubt(name)
                         if settle is not None and not doubts:  # Unsettled: the next catch-up reads the same again.
                             settle()
-                        return
+                        return fetched
                 paths, again, seen = [self.directory / name for name in doubts], True, []
         finally:
             with self.lock:
                 self.flying -= 1
+        return fetched
 
     def _observe(self, paths, again=False):
         """What each of ``paths`` holds now, read without ``lock``: (name, first, last, fingerprint, record, there),
@@ -869,6 +918,7 @@ class JsonDirectoryStore:
                 self.fields.pop(name, None)
                 self.invalid.add(name)
             else:
+                records.pop(name, None)
                 records[name] = record
                 self.fields[name] = {field: record[field] for field in INDEXED + CARRIED
                                      if isinstance(record.get(field), (str, int))}
@@ -878,6 +928,7 @@ class JsonDirectoryStore:
                 self._update_index_entry(name, before, after)
                 changed = True
         if copied:
+            self._trim_records_locked(fingerprints, records)
             self.cache = (fingerprints, records)
             if self.refused:
                 self.refused = {item for item in self.refused if fingerprints.get(item[0]) == item[1]}
