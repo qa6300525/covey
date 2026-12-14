@@ -16,7 +16,7 @@ from pathlib import Path
 from covey.app import owner_send, pins, project_lead, project_loop, revisits as revisit_rules, topic_links, web_images, web_live_events, web_pairing, web_room, web_said, web_session, web_switch, web_turns
 from covey.core import board_read, collab, collab_records, fast_json, look, model_council as core_council, project_library, project_memory, projects, queued_inputs as core_queued, revisits, store, subagents as core_subagents, topic_first, turn_source, web_ended, web_sync
 from covey.core import owner_send as owner_send_records
-from covey.core import topic_pins, web_archive as core_web_archive
+from covey.core import topic_pins, triage, web_archive as core_web_archive
 from covey.core import memory as core_memory
 from covey.core import progress as turn_progress
 from covey.core.history_storage import history_lines
@@ -1138,6 +1138,8 @@ class Collector:
         status (one this does not know) is not running: 空闲."""
         if starts or any(board_read.asks(row) for row in questions):
             return "等你"
+        if any(row.get("steward") and triage.held(row) for row in questions):
+            return "在做"
         if subagents or any(record.get("status") in RUNNING for record in records):
             return "在做"
         if council_state == "awaiting_owner":
@@ -1167,6 +1169,8 @@ class Collector:
         (``subagents``, v37)."""
         if starts or any(board_read.asks(row) for row in questions):  # 等我, as ``word``.
             return "waiting"
+        if any(row.get("steward") and triage.held(row) for row in questions):
+            return "running"
         live = next((record for record in reversed(records) if record.get("status") in LIVE), None)
         if live is None:
             live = next((record for record in reversed(records) if record.get("status") in RUNNING), None)
@@ -1650,6 +1654,17 @@ class Collector:
                 body["is_steward"] = True
                 body["coordinating"] = list(record["coordinating"])
                 body["coordinating_count"] = len(record["coordinating"])
+                body["answered_reviews"] = [
+                    {"token": str(item.get("token") or ""), "topic_key": str(item.get("topic") or ""),
+                     "source": dict(item["source"]),
+                     "at": web_pairing.moment(item.get("at")), "text": str(item.get("text") or ""),
+                     "grounds": [
+                         (f"{ref.get('ref')} · {ref.get('text')}" if ref.get("text") else str(ref.get("ref") or ""))
+                         for ref in (item.get("evidence") if isinstance(item.get("evidence"), list) else ())
+                         if isinstance(ref, dict) and ref.get("ref")]}
+                    for item in (record.get("triage") if isinstance(record.get("triage"), list) else ())
+                    if isinstance(item, dict) and item.get("kind") == "answered"
+                    and isinstance(item.get("source"), dict) and item.get("token") and item.get("topic")]
             if record.get("expired"):
                 body["expired"] = True
             pat = projects.pinned_at(record)

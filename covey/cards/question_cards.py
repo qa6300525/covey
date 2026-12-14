@@ -69,6 +69,8 @@ def triage_element(record):
     """The task card's line for a question the project's lead has (held) or handed back (escalated, with its why)."""
     why = str(triage.of(record).get("why") or "")
     text = HELD_NOTE if triage.held(record) else ESCALATED_NOTE + (f"理由：{why}" if why else "")
+    if owner := record.get("steward"):
+        text = f"已交{owner['name']}审阅，三分钟内未处理会转给你。" if triage.held(record) else f"{owner['name']}已转给你确认。"
     return {"tag": "markdown", "element_id": "q_" + record["token"], "content": text}
 
 
@@ -446,11 +448,12 @@ def lead_notes(record):
     """What the project's lead hands the owner with a question it escalated (app/triage.py escalate): its why, then, when it
     wrote them, a line of background in grey and its recommendation with what not taking it costs. Only the why without them."""
     found = triage.of(record)
-    elements = [{"tag": "markdown", "content": f"负责人转给你的理由：{found['why']}"}]
+    name = record.get("steward", {}).get("name", "负责人")
+    elements = [{"tag": "markdown", "content": f"{name}转给你的理由：{literal(found['why'])}"}]
     if found.get("context"):
         elements.append(note("背景：" + literal(compact_text(found["context"], CONTEXT_CHARS))))
     if found.get("recommend"):
-        line = f"**负责人推荐：{literal(compact_text(found['recommend'], 100))}**"
+        line = f"**{name}推荐：{literal(compact_text(found['recommend'], 100))}**"
         if found.get("if_not"):
             line += f"\n不选它的代价：{literal(compact_text(found['if_not'], CONTEXT_CHARS))}"
         elements.append({"tag": "markdown", "content": line})
@@ -736,6 +739,16 @@ def mirror_fit(record, topic="", output="", ask=None, files=None) -> Fit:
     settled = SETTLED_TAGS.get(record.get("status"))
     said = [*reply_shown(reply_body(output), OUTPUT_ID, label=OUTPUT_LABEL), {"tag": "hr"}] if output else []
     words = [part for part in (origin_note(meta), words_fold(meta)) if part] if meta else []  # Scope/deep-link + owner words.
+    if owner := record.get("steward"):
+        source = f"来源：{literal(owner['project_name'])} · {literal(owner['origin'])}"
+        if owner["risk"] and not settled:
+            source = f"**高危确认 · {literal(owner['risk'])} · 仅本人拍板**\n" + source
+        if record.get("scene_url"):
+            source += f"  [查看现场]({record['scene_url']})"
+        if owner["web"]:
+            label = "网页现场" if record.get("scene_url") else "查看现场"
+            source += f"  [{label}]({owner['web']})"
+        words = [{"tag": "markdown", "content": source}]
     if settled and meta and not legacy:
         doing = "member_settled" if meta.get("doing") == "member" else "about"
         meta = {**meta, "doing": doing, "says": says(meta.get("verb") or "你问", doing, meta.get("at") or "").strip()}

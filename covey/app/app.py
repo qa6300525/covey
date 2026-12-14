@@ -287,7 +287,8 @@ class BridgeApp:
         prompt = (access.sender_label(event) + "\n\n" + enriched.text) if group else enriched.text
         # 交办说明给管家看，不进入建委托时复验的主人原话。
         if event.get("steward_note"):
-            prompt += "\n\n交办说明（不改变跟进名单和授权）：" + event["steward_note"]
+            from covey.app.butler_handoff import STEWARD_NOTE
+            prompt += STEWARD_NOTE + event["steward_note"]
         if supplement is not None:
             taken = supplement(ctx, prompt, message_id, content=content, sender=sender)
             if isinstance(taken, type(ctx)):

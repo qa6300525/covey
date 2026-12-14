@@ -164,6 +164,21 @@ def question_words(state_dir, topic_id) -> str:
     return ask_words(rows[0]) if rows else ""
 
 
+def held_note(state_dir, topic_id) -> str:
+    from covey.core import butler_settings, triage
+    from covey.core.store import directory_store
+
+    rows = [row for _, row in directory_store(Path(state_dir) / "questions").query(topic_id=topic_id, status="pending")
+            if triage.held(row)]
+    if not rows:
+        return ""
+    rows.sort(key=lambda row: row.get("created_at") or 0, reverse=True)
+    if isinstance(rows[0].get("steward"), dict):
+        name = butler_settings.load(state_dir).steward_profile.title
+        return f"已交{name}审阅，三分钟内未处理会转给你"
+    return "已交专项负责人审阅"
+
+
 ASK_WORDS = "要你定："  # Before a waiting job's question in the fold (docs/ui.md 5.2: 问题卡的“要你定：xxx”).
 
 
@@ -179,6 +194,10 @@ def status_of(state_dir, record, job, now) -> tuple[str, str]:
         return WAITING, "等你在话题里点启动卡上的开始"
     if status == "waiting_user":
         asked = question_words(state_dir, record.get("topic_id"))
+        if not asked:
+            held = held_note(state_dir, record.get("topic_id"))
+            if held:
+                return RUNNING, held
         return WAITING, ASK_WORDS + asked if asked else message or "有问题要你定"
     if status == "done":
         return DONE, message or "做完了"

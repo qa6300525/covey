@@ -116,6 +116,30 @@ test('UI-A3 看板拆栏：statusGroups 保持 act/running 兼容并同步输出
   assert.deepEqual(groups.error.map((x) => x.key), ['s1', 'p:p1', 'k1']);
 });
 
+test('幕僚长待拍板单卡与 P2-2 护栏停住直链 /steward?id= 并标自定义称呼', () => {
+  const swProj = mkProject({ key: 'sw1', title: '本周联调', is_steward: true, status: '停住', status_reason: '超出预算' });
+  const srcTopic = mkTopic({ key: 't_src', number: 18, title: '原成员话题', project_key: 'p1', tone: 'waiting', state: '等你' });
+  const swQ = {
+    token: 'tok123456789abcd',
+    topic_key: 't_src',
+    turn_key: null,
+    state: 'open',
+    answer: null,
+    asked_at: 1_800_000_010,
+    questions: [{ id: '0', question: '是否发版？', options: [] }],
+    steward: { id: 'sw1', name: '子房', project_key: 'p1', project_name: '迁移账单', lead: false, risk: '部署' },
+  };
+  const snap = { topics: [srcTopic], projects: [swProj], questions: [swQ], steward_name: '子房' };
+  const groups = SG.statusGroups({ waiting: [srcTopic], stopped: [], stuck: [], projects: [swProj] }, snap, []);
+  assert.equal(groups.decide.length, 1);
+  assert.equal(groups.decide[0].title, '子房');
+  assert.equal(groups.decide[0].to, '/steward?id=sw1');
+  assert.match(groups.decide[0].sub, /高危确认.*迁移账单/u);
+  assert.equal(groups.error.length, 1);
+  assert.equal(groups.error[0].to, '/steward?id=sw1');
+  assert.equal(groups.error[0].title, '本周联调 子房');
+});
+
 test('UI-A3 手机按钮收折：foldRecoverButtons 仅留唯一主按钮，其余收进更多弹层', () => {
   assert.equal(typeof SG.foldRecoverButtons, 'function');
   const buttons = [

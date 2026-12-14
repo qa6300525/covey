@@ -30,6 +30,7 @@ import { askNumbers, asks, askSum, projectGroups, haltWords, isEarlierProject, i
 import { ProjectMoveConfirm, TopicDragOn, TopicMoveOn, topicDragProps, useJoinDrop } from './ProjectJoin';
 import { isEndedProject, joinable, movable } from './joinPlan';
 import { openSteward, stewardName } from './room';
+import { stewardPendingQuestions, stewardTakenKeys } from './stewardQuestions';
 import { canDo } from './v34';
 import { RevisitRowBadge } from './V34Bits';
 import { useStaleReload } from './staleReload';
@@ -450,8 +451,9 @@ const ProjectGroup: React.FC<{
     setPref(`grp.${p.key}`, show ? '0' : '1');
     setOpen(!show);
   };
-  // 头像和专项名共用一个入口；状态点仍表示负责人在做或等你。
-  const leadBusy: boolean = !!lead && (isRunning(lead) || isWaiting(lead));
+  const taken: Set<string> = stewardTakenKeys(snap.questions);
+  // 头像和专项名共用一个入口；状态点仍表示负责人在做或等你（已被幕僚长接管的题不重复标在原负责人上）。
+  const leadBusy: boolean = !!lead && (isRunning(lead) || (isWaiting(lead) && !taken.has(lead.key)));
   // 从侧栏拖来的话题放在这一组上就收进这个专项（v38 project_join）；收进了就展开，看得到它（不记成偏好）
   const drop = useJoinDrop(p, snap.projects, () => setOpen(true));
   const pinned: boolean = isPinnedProject(p);
@@ -721,13 +723,22 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
   const ids = new Set<string>(data.projects.map((p: SnapshotProject) => p.key));
   const role = stewardName(data);
   const commissions = data.projects.filter(openSteward).length;
+  const taken: Set<string> = stewardTakenKeys(data.questions);
+  const stewardLeadKeys = new Set<string>(
+    data.projects.filter((p) => p.is_steward && p.lead_topic_key).map((p) => p.lead_topic_key as string),
+  );
+  const stewardWaitTokens = new Set<string>([
+    ...stewardPendingQuestions(data).map((q) => q.token),
+    ...data.questions.filter((q) => q.state === 'open' && stewardLeadKeys.has(q.topic_key)).map((q) => q.token),
+  ]);
+  const stewardWaitCount: number = stewardWaitTokens.size;
   const groups: SideProject[] = data.projects.filter(ordinaryProject).map((p: SnapshotProject): SideProject => {
     const members: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key);
     const own: SnapshotTopic[] = members.filter((t: SnapshotTopic) => !t.archived).sort(byRecent);
     return {
       p,
       topics: own,
-      waiting: own.filter((t: SnapshotTopic) => isWaiting(t) || qKeys.has(t.key)).length,
+      waiting: own.filter((t: SnapshotTopic) => (isWaiting(t) || qKeys.has(t.key)) && !taken.has(t.key)).length,
       stopped: own.filter((t: SnapshotTopic) => stoppedKeys.has(t.key)).length,
       running: own.filter(isRunning).length,
       earlier: isEarlierProject(p, members, qKeys, now),
@@ -890,10 +901,15 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
             )}
           </Link>
           <Link to="/steward" className={`row a-nav ${loc.pathname === '/steward' ? 'on' : ''}`} aria-label={role}
-            title={commissions ? `${role} · ${commissions} 份委托` : role}>
+            title={commissions || stewardWaitCount ? `${role} · ${commissions} 份委托${stewardWaitCount ? ` · ${stewardWaitCount} 待定` : ''}` : role}>
             <Compass className="ic" />
             {mini ? null : <span className="t">{role}</span>}
-            {!mini && commissions > 0 ? <span className="r"><em className="a-badge run">{commissions} 份委托</em></span> : null}
+            {!mini && (stewardWaitCount > 0 || commissions > 0) ? (
+              <span className="r">
+                {stewardWaitCount > 0 ? <em className="a-badge wait">{stewardWaitCount} 待定</em> : null}
+                {commissions > 0 ? <em className="a-badge run">{commissions} 份委托</em> : null}
+              </span>
+            ) : null}
           </Link>
           {mini ? (
             <MiniTopics hotOnes={topics.filter((t: SnapshotTopic) => !t.archived && hot(t)).slice(0, 12)} pins={pins} isOn={isOn} stoppedKeys={stoppedKeys} />

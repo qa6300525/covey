@@ -543,7 +543,11 @@ class Ops:
         waiting = sorted((record for _, record in directory_store(state / "questions").query(chat_id=chat, topic_id=topic, status="pending")
                           if record.get("status", "pending") == "pending" and not record.get("display_pending")),
                          key=lambda record: record.get("created_at") or 0)
-        if any(triage.held(record) for record in waiting):
+        held = next((record for record in waiting if triage.held(record)), None)
+        if held is not None:
+            if isinstance(held.get("steward"), dict):
+                who = butler_settings.load(state).steward_profile.title
+                raise ValueError(f"这个问题还在{who}审阅中，到时间会转给你")
             raise ValueError("这个问题还在专项负责人手上，到时间会转给你")
         if len(waiting) != 1 or len(waiting[0].get("questions") or []) != 1:
             raise ValueError("有几道题在等你，请在题目里逐题回答")
@@ -625,6 +629,9 @@ class Ops:
         if record.get("status", "pending") != "pending":
             return self.settled(state, record, payload, op_id=op_id)
         if triage.held(record):
+            if isinstance(record.get("steward"), dict):
+                who = butler_settings.load(state).steward_profile.title
+                raise ValueError(f"这个问题还在{who}审阅中，到时间会转给你")
             raise ValueError("这个问题还在专项负责人手上，到时间会转给你")
         topic = str(record.get("topic_id") or topic)
         app, ctx = self.question_target(state, chat, topic, row)
@@ -670,6 +677,9 @@ class Ops:
         if not restore and record.get("status", "pending") not in ("pending", SET_ASIDE):
             return self.settled(state, record, {"skip": True})
         if not restore and triage.held(record):
+            if isinstance(record.get("steward"), dict):
+                who = butler_settings.load(state).steward_profile.title
+                raise ValueError(f"这个问题还在{who}审阅中，到时间会转给你")
             raise ValueError("这个问题还在专项负责人手上，到时间会转给你")
         app, ctx = self.question_target(state, chat, topic, row)
         event = PREFIX + str(row.get("op_id"))
@@ -1303,17 +1313,21 @@ class Ops:
         self.check_delegation(record)
         pid, name = str(record["id"]), str(record.get("name") or "专项")[:30]
         ask = record.get("pause_ask") if isinstance(record.get("pause_ask"), dict) else None
+        is_steward = "coordinating" in record
         if record.get("state") == projects.ACTIVE:
             try:
                 projects.set_state(state, pid, projects.PAUSED, projects.OWNER_STOP)
             except ValueError:  # The lead, a guard or a click moved it first.
-                raise ValueError(f"专项「{name}」刚变了状态，没有停：刷新后再看") from None
+                raise ValueError("本次跟进刚变了状态，没有停：刷新后再看" if is_steward
+                                 else f"专项「{name}」刚变了状态，没有停：刷新后再看") from None
         elif record.get("state") == projects.PAUSED and ask is not None and not ask.get("choice"):
             outcome = project_loop.answer_pause(state, pid, "stop")
             if outcome != "ok":
                 raise ValueError(project_clicks.ASK_REFUSED[outcome].format(name=name))
         else:
-            raise ValueError(f"专项「{name}」已经是{'做完' if record.get('state') == projects.DONE else '停住'}的，没有要停的")
+            done_word = "做完" if record.get("state") == projects.DONE else ("暂停" if is_steward else "停住")
+            raise ValueError(f"本次跟进已经是{done_word}的，没有要停的" if is_steward
+                             else f"专项「{name}」已经是{done_word}的，没有要停的")
         lead, stopped = str(record.get("lead_topic_id") or ""), 0
         try:
             app, ctx = self.topic(state, chat, lead)
@@ -1321,6 +1335,8 @@ class Ops:
                                                 PREFIX + str(row.get("op_id") or ""), by="web")
         except ValueError:  # No lead topic to stop from (gone): the project is 停住 all the same.
             pass
+        if "coordinating" in record:
+            return "已暂停本次跟进"
         return f"已停住专项「{name}」，已请 {stopped} 个任务停下（在跑的命令可能要过一会儿才停）。要继续，点「继续」"
 
     def project_finish(self, state, chat, row, payload) -> str:

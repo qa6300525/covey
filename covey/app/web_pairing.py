@@ -201,7 +201,11 @@ def question(row, topic, count, project="", number=0, records=(), rows=()):
     if state == "open" and triage.held(row):
         state = "held"  # The lead has it first (COVEY_PROJECT_TRIAGE): not the owner's to answer, so not 等你 on the page.
     closed_at, closed_by = closed(row, state, records, rows)
-    return {"topic_key": topic, "turn_key": f"{topic}:{count + 1}" if status == "pending" else "", "questions": shown,
+    review = {}
+    if isinstance(row.get("steward"), dict):
+        review = {"steward": {**row["steward"], **{key: triage.of(row)[key] for key in ("why", "context", "recommend", "if_not")
+                                                  if triage.of(row).get(key)}}}
+    return {"topic_key": topic, "turn_key": f"{topic}:{count + 1}" if status == "pending" else "", "questions": shown, **review,
             "state": state, "answer": said, "asked_at": moment(row.get("created_at")),
             "answered_at": closed_at if state == "answered" else None, "closed_at": closed_at, "closed_by": closed_by,
             "project_key": project, "topic_number": number, **lesser(row, state, closed_by)}
@@ -229,14 +233,14 @@ def closed(row, state, records=(), rows=()) -> tuple:
     found = triage.of(row)
     if state == "answered":
         if found.get("state") == triage.ANSWERED:
-            how = "lead"
+            how = "steward" if isinstance(row.get("steward"), dict) else "lead"
         elif row.get("response_kind") == "feedback":
             how = "feedback"
         else:
             how = "skipped" if all(each["choice"] == NOT_ANSWERED for each in answer_rows(row) or [{"choice": ""}]) else "owner"
         follow = next((record for record in records if record.get("message_id") == "answer-" + str(row.get("token") or "")), None)
         at = (moment(row.get("answered_at")) or moment((follow or {}).get("created_at"))
-              or (moment(found.get("at")) if how == "lead" else 0.0))
+              or (moment(found.get("at")) if how in ("lead", "steward") else 0.0))
         return at or None, how
     if row.get("status") == "superseded":
         newer = next((other for other in rows if other.get("token") and other.get("token") == row.get("superseded_by")), None)
@@ -271,6 +275,7 @@ SETTLED_WORDS = {
     "skipped": "这题你已经{where}选了不回答（{at}）。要接着说，在这个话题里直接说一句。",
     "set_aside": "这组题你已经{where}点了先不管（{at}），每题记为不回答。要回答，先点撤销再答；或在这个话题里直接说一句。",
     "lead": "专项负责人已经替你答了（{at}）：{answer}。不对的话，在专项卡的分流记录里点「不对」，或在这个话题里直接说一句改过来。",
+    "steward": "{who}已经按你的既有依据替你答了（{at}）：{answer}。要改主意，在原话题里直接说一句。",
     "superseded": "这组问题已经收起：话题后来又问了新的问题（{at}）。请答新的那组。",
     "stale": "这题放了太久，已被每日维护关掉（{at}）。要继续，在这个话题里直接说一句。",
     "switched": "话题换了配置，这题作废了（{at}）。直接在话题里回复新模型就行。",
@@ -294,4 +299,5 @@ def settled_words(row, records=(), rows=()) -> str:
     when = time.strftime("%m-%d %H:%M", time.localtime(at)) if at else "时间不详"
     answer = "；".join(each["choice"] for each in answer_rows(row) if each["choice"] != NOT_ANSWERED) or "（没有选项）"
     where = "在网页上" if str(row.get("answer_event") or row.get("set_aside_event") or "").startswith(WEB_EVENT) else "在飞书里"
-    return SETTLED_WORDS.get(how, SETTLED_WORDS["cancelled"]).format(at=when, answer=answer[:200], where=where)
+    who = (row.get("steward") or {}).get("name") or "幕僚长" if isinstance(row.get("steward"), dict) else "幕僚长"
+    return SETTLED_WORDS.get(how, SETTLED_WORDS["cancelled"]).format(at=when, answer=answer[:200], where=where, who=who)

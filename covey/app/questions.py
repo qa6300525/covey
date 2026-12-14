@@ -36,7 +36,7 @@ from covey.app.checkpoint_questions import CheckpointQuestions
 from covey.app.held_notes import HeldNotes
 from covey.app.native_questions import NativeQuestions, turn_output
 from covey.app.question_display import QuestionDisplay, question_card_lock
-from covey.app.triage import Triage
+from covey.app.triage import Triage, settled_review
 from covey.core.state import read_object, write_private_text
 from covey.core.history_storage import append_history
 from covey.core.store import directory_store, transition_question, update_question
@@ -143,6 +143,8 @@ class Questions:
                                                                        status="submitting"))
 
     def paint_question_state(self, ctx, record):
+        if isinstance(record, dict) and record.get("steward") and record.get("status", "pending") != "pending":
+            settled_review(ctx.state_dir, record)
         return self.display.paint(ctx, record)
 
     def paint_later(self, ctx, path) -> bool:
@@ -241,6 +243,7 @@ class Questions:
                                                    continuation_job_id=queued.get('job_id'))
                     if answered:
                         self.paint_question_state(ctx, answered)
+                        settled_review(ctx.state_dir, answered)
                         notes = self.notes
                         taken = [n for n in notes.held_notes(ctx, chat, 'attached')
                                  if n.get('answer_token') == token and not n.get('job_id')]
@@ -267,7 +270,12 @@ class Questions:
                 raise ValueError("该问题已取消；如需继续，请在原话题提出新的要求")
             if folded(record):
                 raise QuestionFolded(folded_refusal(record))
-            self.require_delivered_question(ctx, record)
+            if record.get("steward") and (triage.held(record) or str(event_id).startswith("lead-")):
+                if not triage.held(record) or triage.of(record).get("event") != event_id:
+                    raise ValueError("这道题已经转交，不能再代答。")
+                self.require_delivered_question(ctx, {**record, "display_pending": False})
+            else:
+                self.require_delivered_question(ctx, record)
             if record["status"] == "submitting" and token in self.answering:
                 raise ValueError("回答已提交，正在创建后续任务；不会重复发送")
             if record["status"] in {"submitting", "uncertain"}:
@@ -305,7 +313,7 @@ class Questions:
             try:
                 # Persist intent first. Never retry an ambiguous write as another task.
                 record = transition_question(path, {"pending"}, status="submitting", answers=answers, answer_event=event_id,
-                                             **response)
+                                             **({"display_pending": False} if record.get("steward") else {}), **response)
             except BaseException:
                 if not intent.settled and not intent.handed_off:
                     intent.abort()
@@ -494,6 +502,7 @@ class Questions:
             if committed and paint:
                 self.paint_question_state(ctx, committed)
         if committed:
+            settled_review(ctx.state_dir, committed)
             self.reconcile_checkpoint_questions(ctx, chat)
         if record.get("answer_notice_message_id"):
             # The earlier "not submitted yet" card now says the answer went through.
@@ -609,6 +618,8 @@ class Questions:
                 taken.append(record)
         if not taken:
             return []
+        for record in taken:
+            settled_review(scoped.state_dir, record)
         notes = self.notes.claim_held(scoped, chat, taken[-1]["token"], "answer")
         append_history(ctx.history_path, "user", prepared["text"])
         self.runtime.log(f"questions set aside taken by job=#{job.job_id}: {','.join(r['token'][:10] for r in taken)}")

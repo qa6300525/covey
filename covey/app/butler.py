@@ -46,7 +46,7 @@ from covey.core import butler_tracks, role_rules
 from covey.core import board_read, butler_opened, butler_settings, model_health, placement, projects, timing, turn_words
 from covey.core import progress as turn_progress
 from covey.core.board_read import ended_at, topic_label as topic_words
-from covey.core.attachments import message_words
+from covey.app.butler_handoff import supplement_words
 from covey.core.checkpoint import checkpoint_steps
 from covey.core.jobs import job_key, job_path, read_job_record
 from covey.core.locks import LOCK
@@ -370,7 +370,7 @@ class Butler:
             return False
         try:
             requeue = {"text": content or prompt, "prompt": prompt, **({"sender_id": sender} if sender else {})}
-            saved = steering.deliver_steer(ctx, job, prompt, message, asked="" if bare else message_words(prompt),
+            saved = steering.deliver_steer(ctx, job, prompt, message, asked="" if bare else supplement_words(prompt, content),
                                            requeue=requeue)
             if job.start_held_until and (saved or {}).get("merged"):
                 job.start_held_until = time.time() + contract.HOLD_SECONDS if bare else 0

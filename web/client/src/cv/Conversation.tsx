@@ -1185,7 +1185,8 @@ export const Conversation: React.FC<{
               } else if (room && rt?.synth === 'question') {
                 // 负责人自己的题就在这页底下（T952）：去答滚过去
                 const here: boolean = !!asking && rt.topic_key === room.lead?.key;
-                node = <QuestionRow t={rt} topic={nameByKey.get(rt.topic_key)} butler={rt.topic_key === butlerKey} onAnswer={here ? jumpToQuestion : undefined} />;
+                const matchedQ = names?.questions.find((q) => `q-${q.token}` === rt.key);
+                node = <QuestionRow t={rt} topic={nameByKey.get(rt.topic_key)} butler={rt.topic_key === butlerKey} onAnswer={here ? jumpToQuestion : undefined} question={matchedQ} snap={names} />;
               } else if (g.agent && g.agent.role === 'event') {
                 node = (
                   <div className="mem" data-seq={g.agent.seq} style={{ justifyContent: 'center', margin: '8px 0' }}>

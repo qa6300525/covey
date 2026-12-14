@@ -15,13 +15,14 @@ import time
 from pathlib import Path
 
 from covey.app import lane_routing, project_facts
+from covey.app.project_lead import lead_target  # noqa: F401
 from covey.app.butler_env import arg_text, reply
 from covey.core import butler_opened, lanes, project_proposals, projects
 from covey.core.butler_opened import done
 from covey.core.jobs import find_job_record
 from covey.core.state import read_object
 from covey.core.text import cut
-from covey.core.topics import move_topic_message, remember_topic_message, topic_label
+from covey.core.topics import remember_topic_message, topic_label
 
 
 NO_CHAT = "还不知道主人和机器人的私聊（主人还没在私聊里发过消息），没有执行。"
@@ -102,26 +103,6 @@ def find_project(state, chat, ref):
         if len(matches) > 1:
             return f"「{text}」对得上不止一个专项：{'、'.join(record['id'] for record in matches)}，给完整的 id。"
     return f"没有在做或做完的专项「{text}」：用 projects_list 查 id。"
-
-
-def lead_target(env, record):
-    """(app, context) of the project's lead topic, or None when its topic.json cannot be read or its Harness has no app here.
-    ``Topics.target`` gives none for a lead (its Traits row is not a card target), and the lead's topic.json has no root
-    message to address it by: the context comes from an alias of the Bridge's own, ``project-lead-<id>``, never a Feishu
-    message's id, that belongs to the lead (the way app/butler_tracks.py ``enter`` gets a track's)."""
-    from covey.core.topics import load_topic
-
-    state, chat, lead = Path(env.state_dir), str(record.get("chat_id") or ""), str(record.get("lead_topic_id") or "")
-    try:
-        topic = load_topic(state, lead)
-    except (OSError, ValueError):
-        return None
-    app = env.topics.apps.get(topic.get("harness_id"))
-    if app is None or topic.get("chat_id") != chat:
-        return None
-    alias = projects.LEAD_ALIAS_PREFIX + str(record["id"])
-    move_topic_message(state, lead, chat, alias)
-    return app, app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": alias})
 
 
 def lead_prompt(name, text, owner, items=()) -> str:

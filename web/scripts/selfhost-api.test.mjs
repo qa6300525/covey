@@ -173,15 +173,78 @@ test('开放接口：推数据、取发件箱', async () => {
     body: {
       items: [
         { type: 'project', key: 'p1', rev: 'r1', data: { title: '专项一', status: '在做', updated_at: now } },
-        { type: 'project', key: 'ps', rev: 'r1', data: { title: '排期', status: '在做', is_steward: true, coordinating_count: 2, coordinating: ['p1', 'p2'], lead_topic_key: 'ls', updated_at: now } },
-        { type: 'topic', key: 't1', rev: 'r1', data: { title: '话题一', state: '在做', number: 1, project_key: 'p1', updated_at: now } },
+        {
+          type: 'project',
+          key: 'ps',
+          rev: 'r1',
+          data: {
+            title: '排期',
+            status: '在做',
+            is_steward: true,
+            coordinating_count: 2,
+            coordinating: ['p1', 'p2'],
+            lead_topic_key: 'ls',
+            answered_reviews: [
+              {
+                token: 'aaaaaaaaaaaaaaaa',
+                topic_key: 't1',
+                source: { id: 'ps', name: '子房', project_key: 'p1', project_name: '专项一', lead: false, risk: '' },
+                at: now - 30,
+                text: '代答：「专项一」 · 选新版',
+                grounds: ['m1 · 统一用新版'],
+              },
+              { bad: true },
+            ],
+            updated_at: now,
+          },
+        },
+        { type: 'project', key: 'ps_legacy', rev: 'r1', data: { title: '旧委托', status: '做完', is_steward: true, coordinating_count: 2, lead_topic_key: 'ls2', updated_at: now - 100 } },
+        { type: 'topic', key: 't1', rev: 'r1', data: { title: '话题一', state: '等你', number: 1, project_key: 'p1', updated_at: now } },
+        { type: 'topic', key: 't2', rev: 'r1', data: { title: '话题二', state: '等你', number: 2, project_key: 'p1', updated_at: now } },
         { type: 'turn', key: 't1:1', rev: 'r1', data: { topic_key: 't1', seq: 1, role: 'owner', status: 'done', body: '你好' } },
+        {
+          type: 'question',
+          key: 'qsteward00000001',
+          rev: 'r1',
+          data: {
+            topic_key: 't1',
+            turn_key: 't1:2',
+            state: 'open',
+            questions: [{ id: '0', question: '是否上线？', options: [{ label: '是' }, { label: '否' }] }],
+            steward: {
+              id: 'ps',
+              name: '子房',
+              project_key: 'p1',
+              project_name: '专项一',
+              lead: false,
+              risk: '部署',
+              why: '涉及线上发布',
+              context: '跨专项窗口一致',
+              recommend: '是',
+              if_not: '延期一周',
+            },
+            asked_at: now - 10,
+          },
+        },
+        {
+          type: 'question',
+          key: 'qlegacy000000002',
+          rev: 'r1',
+          data: {
+            topic_key: 't2',
+            turn_key: 't2:1',
+            state: 'open',
+            questions: [{ id: '0', question: '旧问题', options: [{ label: 'A' }] }],
+            steward: { broken: true },
+            asked_at: now - 5,
+          },
+        },
       ],
     },
   });
   assert.equal(res.status < 300, true);
   const body = await res.json();
-  assert.equal(body.upserted, 4);
+  assert.equal(body.upserted, 8);
   assert.equal(body.skipped, 0);
 });
 
@@ -265,10 +328,24 @@ test('登录后：读看板、话题、发一句', async () => {
   const steward = snap.projects.find((p) => p.key === 'ps');
   assert.deepEqual([steward.is_steward, steward.coordinating_count, steward.lead_topic_key], [true, 2, 'ls']);
   assert.deepEqual(steward.coordinating, ['p1', 'p2']);
+  assert.equal(steward.answered_reviews.length, 1);
+  assert.equal(steward.answered_reviews[0].token, 'aaaaaaaaaaaaaaaa');
+  assert.deepEqual(steward.answered_reviews[0].grounds, ['m1 · 统一用新版']);
+  const legacySteward = snap.projects.find((p) => p.key === 'ps_legacy');
+  assert.equal(legacySteward.answered_reviews, undefined);
+  // 幕僚长问题透传 steward 字段，畸形 steward 静默省略，原专项 counts.waiting 扣除已接管题不双计
+  const swQ = snap.questions.find((q) => q.token === 'qsteward00000001');
+  assert.deepEqual([swQ.steward.id, swQ.steward.risk, swQ.steward.recommend], ['ps', '部署', '是']);
+  const legQ = snap.questions.find((q) => q.token === 'qlegacy000000002');
+  assert.equal(legQ.steward, undefined);
+  const p1 = snap.projects.find((p) => p.key === 'p1');
+  assert.equal(p1.counts.waiting, 1, 't1 已被幕僚长接管，p1.counts.waiting 仅计未接管的 t2');
   assert.ok(snap.topics.some((t) => t.key === 't1'));
   const turns = await api('/api/topics/t1/turns', { cookie });
   assert.equal(turns.status, 200);
-  assert.equal((await turns.json()).turns.length, 1);
+  const turnsBody = await turns.json();
+  assert.equal(turnsBody.turns.length, 1);
+  assert.equal(turnsBody.question.steward.id, 'ps');
   const say = await api('/api/outbox', { method: 'POST', cookie, body: { op_id: 'say-1', kind: 'say', topic_key: 't1', payload: { text: '继续' } } });
   assert.equal(say.status < 300, true, await say.clone().text());
   const inbox = await (await open('inbox', { key: SECOND_KEY })).json();

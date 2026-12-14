@@ -26,7 +26,7 @@ from covey.core.locks import resource_lock
 from covey.cards.pages import fits
 from covey.cards.question_cards import (OTHERS, SET_ASIDE, answer_notice_card, mirror_fit, output_pages, question_card,
                                         question_element, triage_element)
-from covey.core import app_manifest, butler, placement, triage
+from covey.core import app_manifest, butler, butler_settings, placement, projects, triage, web_sync
 from covey.core.jobs import find_job_record
 from covey.core.state import read_object, write_private_text
 from covey.core.store import update_question
@@ -54,6 +54,13 @@ def top_card(ctx, record, files=None):
 
 def top_fit(ctx, record, files=None):
     """``top_card`` as cards/question_cards.py mirror_fit draws it: the card, and whether it holds all of it."""
+    if owner := record.get("steward"):
+        title = butler_settings.load(ctx.state_dir).steward_profile.title
+        topic = record["topic_id"]
+        origin = "负责人" if owner["lead"] else topic_label(ctx.state_dir, topic) or topic[:8]
+        web = web_sync.project_url(owner["project_key"]) if owner["lead"] else web_sync.topic_url(topic)
+        display = {**owner, "name": title, "origin": origin, "web": web}
+        return mirror_fit({**record, "steward": display}, title + "来问")
     ask = record.get("mirror_ask")
     if isinstance(ask, dict) and isinstance(ask.get("_ask"), dict) and not ask["_ask"].get("web_url") and record.get("topic_id"):
         from covey.app.answer_cards import topic_origin_meta
@@ -153,6 +160,11 @@ class QuestionDisplay:
         record = self.with_others(ctx, record)
         if record.get("display_pending") or (record.get("body_delivery_required")
                 and not self.questions.checkpoints.result_delivered(ctx, record)):
+            if record.get("steward") and record.get("status", "pending") != "pending":
+                try:
+                    self._paint_task_element(ctx, record, question_element(record))
+                except Exception as exc:  # noqa: BLE001 - answer delivery is independent from UI
+                    self.runtime.log(f"Answer state display failed: {exc}")
             return
         # The card clicked first (an answer on the top-level copy): the owner sees it change a CardKit write (~0.3 s) sooner.
         mirror_first = bool(record.get("mirror_message_id")) and clicked_message() == record["mirror_message_id"]
@@ -161,6 +173,8 @@ class QuestionDisplay:
                 self.paint_mirror(ctx, record)
             if record.get("question_message_id"):
                 self.questions.paint_standalone_question(ctx, record)
+                if record.get("steward") and record.get("status", "pending") != "pending":
+                    self._paint_task_element(ctx, record, question_element(record))
                 if not mirror_first:
                     self.paint_mirror(ctx, record)
                 return
@@ -268,6 +282,8 @@ class QuestionDisplay:
         from covey.app import lane_routing
         from covey.app.relay_targets import area_target, ask_for
 
+        if record.get("steward"):
+            return record.get("question_message_id") or ""
         chat, token = record.get("chat_id") or "", record.get("token") or ""
         place = placement.plan(ctx.state_dir, {"topic_id": record.get("topic_id"), "chat_id": chat})
         if (not place.row.question_copy or record.get("status") != "pending" or record.get("display_pending")):
@@ -504,9 +520,10 @@ class QuestionDisplay:
 
     # The standalone question card: its address survives task completion and restart.
     def publish(self, ctx, record, *, visible=None):
-        top = None if record.get("at_top") else self.ask_block_for(ctx, record, self.runtime.log)
+        owner = record.get("steward")
+        top = {} if owner else None if record.get("at_top") else self.ask_block_for(ctx, record, self.runtime.log)
         will_be_top = bool(record.get("at_top") or top is not None or not str(getattr(ctx, "reply_to_message_id", "") or ""))
-        if self._suppressed_top_publish(ctx, record, will_be_top):
+        if not owner and self._suppressed_top_publish(ctx, record, will_be_top):
             token = str(record.get("token") or "")
             path = ctx.state_dir / "questions" / (token + ".json")
             suppressed = {"dm_suppressed": True, "mirror_state": "suppressed"}
@@ -521,6 +538,16 @@ class QuestionDisplay:
         moved = {}
         if top is not None:
             moved = {"at_top": True, "mirror_state": "at_top", **({"mirror_ask": top} if top else {})}
+            if owner:
+                from covey.app import topic_links
+                try:
+                    if owner["lead"]:
+                        card = projects.card_message(projects.read_record(ctx.state_dir, owner["project_key"]))
+                        moved["scene_url"] = topic_links.link_for(ctx.state_dir, record["topic_id"], card=card, profile=ctx.profile)
+                    else:
+                        moved["scene_url"], _ = topic_links.topic_thread_link(ctx.state_dir, record["topic_id"], profile=ctx.profile)
+                except (OSError, ValueError):
+                    moved["scene_url"] = ""
             record.update(moved)
             visible = {**visible, **moved} if visible else None
         if record.get("at_top"):

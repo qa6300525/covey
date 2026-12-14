@@ -569,6 +569,8 @@ def question_answer(env, request):
     if not asked:
         return reply(False, f"{label(env, topic_id)} 没有等主人回答的问题。")
     record = asked[-1]  # The newest: an older one still pending is folded under it once its card shows.
+    if record.get("steward"):
+        return reply(False, "这张问题卡已交给主人本人，不能代答。")
     fields = answer_fields(record, request.args.get("answers"), PROXY_NOTE)
     try:
         app.questions.submit_answer(ctx, chat, record["token"], fields, f"main-{request.id}")

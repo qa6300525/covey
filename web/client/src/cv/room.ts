@@ -66,8 +66,8 @@ const GONE_PROJECT: Record<string, string> = { 做完: '做完了', 已取消: '
 
 /** 负责人在界面上的名字：“<专项名> 负责人” */
 export const STEWARD_ENTRY = 'steward:new';
-export const stewardName = (snap?: SnapshotResponse): string => snap?.steward_name || '幕僚长';
-export function leadName(title: string, steward = false, snap?: SnapshotResponse): string {
+export const stewardName = (snap?: Pick<SnapshotResponse, 'steward_name'>): string => snap?.steward_name || '幕僚长';
+export function leadName(title: string, steward = false, snap?: Pick<SnapshotResponse, 'steward_name'>): string {
   if (!steward) return `${title || '专项'} 负责人`;
   const role = stewardName(snap);
   const label = title.replace('幕僚长', role);
@@ -234,7 +234,8 @@ export function buildRoom({ turns, outbox, snap, butler }: Build): RoomTurn[] {
     if (!t) continue;
     const head: string = q.questions[0].question || q.questions[0].header || '';
     const more: string = q.questions.length > 1 ? `（共 ${q.questions.length} 题）` : '';
-    const row: RoomTurn = synth(`q-${q.token}`, q.topic_key, q.asked_at ?? t.updated_at, 'question', `${head}${more}`);
+    const prefix: string = q.steward?.risk ? '高危确认 · ' : '';
+    const row: RoomTurn = synth(`q-${q.token}`, q.topic_key, q.asked_at ?? t.updated_at, 'question', `${prefix}${head}${more}`);
     row.ref = q.topic_key;
     out.push(row);
   }
@@ -330,7 +331,10 @@ export function namesSig(snap: SnapshotResponse | undefined): string {
 /** 专项页（T624）：大厅里和这位负责人有关的那部分——它说的、你对它说的（直接说或经管家转来）、专项里话题发到私聊的结论和问题、专项的进出 */
 export function onlyLead(rows: RoomTurn[], lead: string, project: string, snap: SnapshotResponse | undefined, butler: string | null): RoomTurn[] {
   const mine = new Set<string>((snap?.topics ?? []).filter((t: SnapshotTopic) => t.project_key === project && t.kind === 'topic').map((t: SnapshotTopic) => t.key));
+  const current = (snap?.projects ?? []).find((p: SnapshotProject) => p.key === project);
+  const stewardTaken = new Set<string>((snap?.questions ?? []).filter((q) => q.state === 'open' && !!q.steward).map((q) => `q-${q.token}`));
   return rows.filter((t: RoomTurn) => {
+    if (!current?.is_steward && t.synth === 'question' && stewardTaken.has(t.key)) return false;
     if (t.synth === 'collab') return !!t.targets?.includes(lead) || mine.has(t.topic_key);
     if (t.topic_key === lead) return true;
     if (t.topic_key === butler) return t.role === 'owner' && !!t.targets?.includes(lead);

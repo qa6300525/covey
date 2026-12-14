@@ -10,6 +10,7 @@ import { STATES, TONE_KEYS } from './look.gen';
 import { byRecent, fmtDur, isRunningTone, isWaiting, pref, setPref, shortWhen, toneOf, TONE_RANK, type ToneKey } from './lib';
 import { isStopped, listTone } from './topicText';
 import { projectGroups, isHalted, isMainLaneProject, isPinnedProject, leadOf, ordinaryProject, projectNote, projectPill, toneCounts, withProjectLaneIntents, withProjectPinIntents } from './projectData';
+import { stewardTakenKeys } from './stewardQuestions';
 import { ProjectExpiry, ProjectLaneButton, ProjectPinButton, useCanPinProject, useCanSwitchProjectLane, useProjectLaneIntents, useProjectPinIntents } from './PinBits';
 import { movable } from './joinPlan';
 import { topicDragProps, useJoinDrop } from './ProjectJoin';
@@ -48,6 +49,7 @@ interface View {
   tones: Map<string, ToneKey>;
   hot: SnapshotTopic[];
   lead: SnapshotTopic | undefined;
+  leadWaits: boolean;
   last: number;
   rank: number;
 }
@@ -64,10 +66,10 @@ const ProjectCard: React.FC<{
   const { p, lead } = x;
   const base: string = `/projects/${encodeURIComponent(p.key)}`;
   const tones: ToneKey[] = x.topics.map((t: SnapshotTopic) => x.tones.get(t.key) ?? listTone(t));
-  const pill = projectPill(p, tones, lead);
+  const pill = projectPill(p, tones, x.leadWaits ? lead : (lead && isWaiting(lead) ? undefined : lead));
   const counts: [ToneKey, number][] = toneCounts(tones);
   const goal: string = projectNote(p);
-  const leadWaits: boolean = !!lead && isWaiting(lead);
+  const leadWaits: boolean = !!lead && x.leadWaits;
   const shown: SnapshotTopic[] = p.expired ? x.topics : x.hot.slice(0, HOT_SHOWN);
   const more: number = p.expired ? 0 : x.hot.length - shown.length;
   const pinned: boolean = isPinnedProject(p);
@@ -177,8 +179,13 @@ const ProjectsPage: React.FC = () => {
   );
   const topics: SnapshotTopic[] = snap.topics.filter((t: SnapshotTopic) => t.kind === 'topic');
   const qKeys = new Set<string>(snap.questions.map((q) => q.topic_key));
-  // 和侧栏一样读一个话题的状态：有题在等是等你；停住了跟看板走（点过“不管了”的不算）；其余按列表的颜色
-  const toneFor = (t: SnapshotTopic): ToneKey => (qKeys.has(t.key) || isWaiting(t) ? 'waiting' : isStopped(t, now) ? 'stopped' : listTone(t));
+  const taken: Set<string> = stewardTakenKeys(snap.questions);
+  // 和侧栏一样读一个话题的状态：有题在等是等你（已由幕僚长接管的题不重复计入原专项）；停住了跟看板走；其余按列表的颜色
+  const toneFor = (t: SnapshotTopic): ToneKey => {
+    if ((qKeys.has(t.key) || isWaiting(t)) && !taken.has(t.key)) return 'waiting';
+    if (taken.has(t.key)) return isStopped(t, now) ? 'stopped' : 'running';
+    return isStopped(t, now) ? 'stopped' : listTone(t);
+  };
   const views: View[] = projects.map((p: SnapshotProject): View => {
     const action = selection && !p.expired ? (
       <button type="button" className="pl-laneb" aria-pressed={selection.includes(p.key)}
@@ -194,8 +201,9 @@ const ProjectsPage: React.FC = () => {
     const k = (t: SnapshotTopic): ToneKey => tones.get(t.key) as ToneKey;
     const hot: SnapshotTopic[] = own.filter((t: SnapshotTopic) => HOT.includes(k(t))).sort((a: SnapshotTopic, b: SnapshotTopic) => TONE_RANK[k(a)] - TONE_RANK[k(b)] || byRecent(a, b));
     const lead: SnapshotTopic | undefined = leadOf(snap, p);
-    const leadHot: boolean = !!lead && (isWaiting(lead) || isRunningTone(toneOf(lead)));
-    const waitN: number = hot.filter((t: SnapshotTopic) => ['waiting', 'stopped', 'stuck'].includes(k(t))).length + (lead && isWaiting(lead) ? 1 : 0);
+    const leadWaits: boolean = !!lead && isWaiting(lead) && !taken.has(lead.key);
+    const leadHot: boolean = !!lead && (leadWaits || isRunningTone(toneOf(lead)));
+    const waitN: number = hot.filter((t: SnapshotTopic) => ['waiting', 'stopped', 'stuck'].includes(k(t))).length + (leadWaits ? 1 : 0);
     return {
       action,
       p,
@@ -203,6 +211,7 @@ const ProjectsPage: React.FC = () => {
       tones,
       hot,
       lead,
+      leadWaits,
       last: Math.max(p.updated_at, ...own.map((t: SnapshotTopic) => t.updated_at)),
       // 护栏停住的专项自己就是一件停住了（要你处理）；只用来数“N 个要你处理”和判断安不安静，不参与排序
       rank: waitN || isHalted(p) ? 0 : hot.length || leadHot ? 1 : 2,

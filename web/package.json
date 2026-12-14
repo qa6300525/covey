@@ -66,6 +66,7 @@
     "test:memory": "node --import ./scripts/alias.mjs --test scripts/memory.test.mjs",
     "test:mention": "node --import ./scripts/alias.mjs --test scripts/mention.test.mjs",
     "test:asks": "node --import ./scripts/alias.mjs --test scripts/asks.test.mjs",
+    "test:steward-questions": "node --import ./scripts/alias.mjs --test scripts/steward-questions.test.mjs",
     "test:recover": "node --import ./scripts/alias.mjs --test scripts/recover.test.mjs",
     "test:words": "node --import ./scripts/alias.mjs --test scripts/words.test.mjs",
     "test:v34": "node --import ./scripts/alias.mjs --test scripts/v34.test.mjs",

@@ -205,7 +205,7 @@ class CheckpointQuestions:
                             continue
                         intent.mark_io_started()
                         on_result_card = False
-                        if use_result_card:
+                        if use_result_card and not record.get("steward"):
                             set_failure(None)
                             on_result_card = bool(self.cards.set_task_element(ctx, job, question_element(visible)))
                             if not on_result_card and is_ambiguous_failure(last_failure()):

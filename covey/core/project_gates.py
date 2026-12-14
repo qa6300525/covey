@@ -60,4 +60,59 @@ def hit(questions) -> str:
 def choice_only(questions) -> bool:
     """Whether every question has options to pick from (a free-text question is the owner's, always)."""
     return (isinstance(questions, (list, tuple)) and bool(questions) and all(
-        isinstance(q, dict) and isinstance(q.get("options"), list) and q["options"] for q in questions))
+        isinstance(q, dict) and isinstance(q.get("options"), list) and q["options"]
+        and all((isinstance(o, dict) and str(o.get("label") or "").strip())
+                or (isinstance(o, str) and o.strip()) for o in q["options"])
+        for q in questions))
+
+
+_PERSONAL = re.compile(
+    r"亲自|本人|我来定|我自己定|我拍板|由我决定|你亲自|你本人|需你拍板|"
+    r"主人(?:明确|要求|指定|亲手|来|自己|必须|要|需要){0,3}(?:定|选择|决定|拍板|操作|确认)|"
+    r"手动操作|人工(?:操作|点击|确认|介入|处理)|扫(?:一下)?(?:码|二维码)|"
+    r"输入(?:验证码|密码|口令|OTP|MFA|2FA)|权限不足|申请(?:配额|大卡|权限)|"
+    r"(?:走|提交|发起|需要|等|请你)审批|批一下|批一份|"
+    r"需要(?:你|主人|本人|人工)(?:登录|登陆|授权|扫码|验证|审批|操作)|"
+    r"\b(?:captcha|otp|mfa|2fa)\b|"
+    r"\b(?:manual|human)\s+(?:click|approval|action|sign[\s-]?in|login)\b|"
+    r"\b(?:please|need\s+you\s+to|require[sd]?\s+(?:your|owner|manual))\s+(?:login|sign[\s-]?in|authorize|approve|confirm)\b",
+    re.I,
+)
+_CREDENTIALS = re.compile(
+    r"(?:填|填写|写进|写入|提供|粘贴|传给|提交|硬编码|明文|暴露|导出|泄露|放进)[^，。\n]{0,12}"
+    r"(?:cookies?|tokens?|密钥|私钥|密码|口令|凭据|secrets?|api[_ -]?keys?)|"
+    r"(?:cookies?|tokens?|密钥|私钥|密码|口令|凭据|secrets?|api[_ -]?keys?)[^，。\n]{0,12}"
+    r"(?:写进|写入|放进|硬编码|明文|提交|发给|传给)",
+    re.I,
+)
+_OPS_EXTRA = re.compile(
+    r"\bsudo\b|排空|(?:停用|强制)(?!\s*(?:状态|字段|标记|开关|按钮|文案|选项|样式|枚举|单测|测试|逻辑|策略))",
+    re.I,
+)
+
+
+def owner_risk(questions) -> str:
+    """委托只增加限制，不改变未交办专项的分流规则。整张卡按风险最高的一题处理。"""
+    from covey.core import ask_kinds
+
+    if not choice_only(questions):
+        return "自由回答"
+    for q in questions:
+        kind = ask_kinds.question_kind(q)
+        if kind in ask_kinds.MUST_OWNER:
+            return "主人点名亲定" if kind == "owner_asked" else ask_kinds.BY_KEY[kind].short
+        if kind == ask_kinds.BLOCKED or ask_kinds.has_approval_metadata(q):
+            return "需本人确认"
+        combined = "\n".join([*texts([q]), str(q.get("context") or "")])
+        if _CREDENTIALS.search(combined):
+            return "涉凭据安全"
+        if _OPS_EXTRA.search(combined):
+            return "高危操作"
+        if _PERSONAL.search(combined):
+            return "需本人操作或确认"
+    return ""
+
+
+def tradeoff(questions) -> bool:
+    return any(re.search("方向|承诺|优先级|取舍|优先做|先做哪|优先哪|先保|改期", text)
+               for text in [*texts(questions), *(str(q.get("context") or "") for q in questions)])

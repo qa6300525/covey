@@ -19,17 +19,22 @@ RULES = f"""你是用户的幕僚长，负责跟进用户点名的专项，直�
 - 先查事实。能保住所有承诺、已有授权足够且可逆的，直接用 project_coordinate 给对应负责人协调顺序、补证据或解除依赖。
   只传必要事实和下一步，不传附件、会话原文或其他专项的授权。不要开、接管或停止话题，不得代表用户授权。
 - 需要改变承诺、取舍方向或新增成本才用 project_ask，合并同一取舍，写清推荐、代价、最晚决策时间和不答的影响。
-  需要本人操作、用户明说要亲自定的事和{ASK_SHORT}，留给原专项按原规则问。已经问过的不重问。沉默不是同意。
-- 用户回答后把结论按适用范围交回负责人，继续核对结果。用 project_goal 记跟进目标，project_note 只记实质变化。
+  需要本人操作、用户明说要亲自定的事和{ASK_SHORT}，系统直接以你的名义问，严禁代答。已经问过的不重问。沉默不是同意。
+- 交给你审阅的问题只处理状态包列出的原题编号，不另开问题。仅当来源专项的主人有效依据直接确定选项时，用 project_answer，逐题给选项原文和依据编号。
+  没有明确依据、涉及方向、承诺或优先级取舍，一律用 project_escalate，写明跨专项判断、推荐选项原文和不选的代价。三分钟未处理自动转给主人。
+- 答案直接回到原现场，收到回执后继续核对结果。用 project_goal 记跟进目标，project_note 只记实质变化。
   没有新动作就等待进展回执，不催问、不重复发指令。排队、已交办、等待或暂停都不算完成。取消的单独说明，核对各项交付后用 project_finish 收尾。"""
 
 
 ENTRY = "steward:new"
 MORE = "请再 @ 至少 2 个在做的专项负责人（或写明「专项A」「专项B」）来交办"
+KEEP = r"(?:(?:保留|维持|沿用|保持|不改变|不调整)(?:原有|原定|原)?|按原)(?:验收标准|标准|目标|计划|承诺|期限|优先级|预算)"
 ROOM_PROGRESS = (
     r"(?:(?:正常|按计划|如期|稳步|持续)推进|(?:本周内?|这周内?|本月内?|今天|周五前)(?:收口|完成|交付)|"
     r"盯紧进度|及时反馈进展|有风险及时提醒)")
 ROOM_NOTE = re.compile(rf"请?{ROOM_PROGRESS}(?:[、，,]\s*{ROOM_PROGRESS})?(?=[。.]?\s*$)")
+ROOM_NOTE_HEAD = re.compile(rf"^请?{ROOM_PROGRESS}(?:[、，,]\s*{ROOM_PROGRESS})?(?=[，,；;、\s]+{KEEP}[。.]?\s*$)")
+NON_DIRECTIVE = re.compile(r"[?？吗]|先别|不要|别跟进|不跟进|暂缓|暂停|试试|能否|可以|考虑|问问")
 
 
 def rules(state):
@@ -56,8 +61,7 @@ def named_targets(state, chat, words, ids):
     # The whole message must be a directive. Do not turn a discussion after the list into authority.
     profile = butler_settings.load(state).steward_profile
     match = re.fullmatch(rf"\s*(?:请)?(?:让)?(?P<role>{role_pattern(profile.name)})跟进[：: ]*(?P<targets>(?:「[^「」\n?？吗]+」[ 、]*)+)"
-                         r"(?:[，,；;]\s*(?:(?:保留|维持|沿用|保持|不改变|不调整)(?:原有|原定|原)?|按原)"
-                         r"(?:验收标准|标准|目标|计划|承诺|期限|优先级|预算))?[。.]?\s*", words)
+                         rf"(?:[，,；;]\s*{KEEP})?[。.]?\s*", words)
     if not match:
         raise ValueError(f"请明确交办，例如：{profile.title}跟进「评测」「看板」。讨论、询问或暂缓不算交办。")
     names = re.findall(r"「([^」]+)」", match["targets"])
@@ -113,6 +117,9 @@ def room_instruction(state, chat, topics, text):
         if note:
             rest = rest[:note.start()]
         rest = rest.strip(" ，,：:；;、。.")
+        head_note = ROOM_NOTE_HEAD.match(rest)
+        if head_note:
+            rest = rest[head_note.end():].strip(" ，,：:；;、。.")
         selected = "".join(f"「{pid}」" for pid in ids)
         if "「" in rest:
             rest = re.sub(r"」\s*(?:和|与|及)\s*「", "」「", rest)
@@ -120,6 +127,10 @@ def room_instruction(state, chat, topics, text):
             named_targets(state, chat, role + "跟进" + rest, ids)
             return role + "跟进" + selected + rest.rpartition("」")[2]
         rest = rest.lstrip("和与及、 ，,")
+        if rest and not re.fullmatch(KEEP, rest):
+            if NON_DIRECTIVE.search(text):
+                named_targets(state, chat, text, ids)
+            raise ValueError("交办说明仅支持进度短语，例如「正常推进」「本周内收口」，最多两条；也可以留空。")
         text = role + "跟进" + selected + ("，" + rest if rest else "")
     elif "「" not in text:
         raise ValueError(MORE)
@@ -137,6 +148,31 @@ def target_of(state, record, pid):
     target = projects.read_record(state, pid)
     if target.get("chat_id") == record["chat_id"] and "coordinating" not in target:
         return target
+    return None
+
+
+def review_scope(state, question):
+    """由原话题反查当前委托。已分流的题不能随转组或新委托转移答题权。"""
+    topic, chat = question["topic_id"], question["chat_id"]
+    found = projects.topic_project(state, topic)
+    if not found or found.chat_id != chat:
+        return None
+    source = projects.read_record(state, found.id)
+    if (source.get("state") != projects.ACTIVE or source.get("expired") or "coordinating" in source
+            or source.get("chat_id") != chat or not source.get("lead_topic_id")):
+        return None
+    lead = found.role == projects.LEAD
+    if not (topic == source["lead_topic_id"] if lead else topic in source["threads"]):
+        return None
+    saved = question.get("steward")
+    if saved and (saved["project_key"] != found.id or saved["lead"] != lead):
+        return None
+    candidates = [projects.read_record(state, saved["id"])] if saved else projects.records(state, chat)
+    for reviewer in candidates:
+        if (reviewer.get("state") == projects.ACTIVE and not reviewer.get("expired") and not reviewer.get("lead_wakes_paused")
+                and reviewer.get("chat_id") == chat and found.id in reviewer.get("coordinating", ())
+                and reviewer.get("lead_topic_id")):
+            return reviewer, source, lead
     return None
 
 

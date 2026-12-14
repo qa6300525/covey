@@ -34,20 +34,37 @@ import { LaterPanel, ProjectOps } from './V34Bits';
 import { BoardStuckLook } from './StuckBanner';
 import { OP_WAIT_MS, opWords } from './opWords';
 import { liveSubagents, liveSubagentsText, onlySubagents } from './subagentWords';
+import { leadName, stewardName } from './room';
+import { stewardPath, stewardRole, stewardSceneHref, stewardSourceLabel, stewardTakenKeys } from './stewardQuestions';
 import { useJoinDrop } from './ProjectJoin';
 import './recover.css';
 
 const topicPath = (t: SnapshotTopic): string => `/topics/${encodeURIComponent(t.key)}`;
 const tno = (t: SnapshotTopic): string => (t.number ? `T${t.number}` : '');
-/** 卡上写谁：话题是 T 号头像加标题，负责人是专项头像加“专项名 · 负责人”，管家是管家头像（和侧栏、大厅一套） */
-const whoName = (t: SnapshotTopic, p: SnapshotProject | undefined): string =>
-  t.kind === 'butler' ? '管家' : t.kind === 'lead' ? `${p?.title ?? '专项'} · 负责人` : t.title;
-const Who: React.FC<{ t: SnapshotTopic; p: SnapshotProject | undefined }> = ({ t, p }) => (
-  <>
-    {t.kind === 'butler' ? <RoleAvatar name="butler" size={20} /> : t.kind === 'lead' ? <RoleAvatar name={p?.avatar} size={20} /> : <TopicBadge number={t.number} />}
-    <span className="nb-who">{whoName(t, p)}</span>
-  </>
-);
+/** 卡上写谁：话题是 T 号头像加标题，负责人是专项头像加“专项名 · 负责人”，管家是管家头像（和侧栏、大厅一套）；幕僚长接管的题统一标自定义称呼 */
+const whoName = (t: SnapshotTopic, p: SnapshotProject | undefined, snap?: SnapshotResponse, q?: QuestionView): string => {
+  if (q?.steward) return stewardRole(q, snap);
+  if (t.kind === 'butler') return '管家';
+  if (t.kind === 'lead') return p?.is_steward ? leadName(p.title, true, snap) : `${p?.title ?? '专项'} · 负责人`;
+  return t.title;
+};
+const Who: React.FC<{ t: SnapshotTopic; p: SnapshotProject | undefined; snap?: SnapshotResponse; q?: QuestionView }> = ({ t, p, snap, q }) => {
+  const swProj = q?.steward ? snap?.projects.find((x: SnapshotProject) => x.key === q.steward?.id) : undefined;
+  return (
+    <>
+      {q?.steward ? (
+        <RoleAvatar name={swProj?.avatar} size={20} />
+      ) : t.kind === 'butler' ? (
+        <RoleAvatar name="butler" size={20} />
+      ) : t.kind === 'lead' ? (
+        <RoleAvatar name={p?.avatar} size={20} />
+      ) : (
+        <TopicBadge number={t.number} />
+      )}
+      <span className="nb-who">{whoName(t, p, snap, q)}</span>
+    </>
+  );
+};
 
 /** 话题、管家、负责人的“要你处理”卡：等你、停住了、可能卡住。一张卡最多一个主按钮。
  * 等你：话题、管家、负责人都支持在卡片上点快捷选项或点「不处理」直接收掉；停住了：按钮照 v33 的 failure 画，点了发 recover；
@@ -87,7 +104,15 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
     line = <>{t.progress?.last_activity ? `${t.progress.last_activity}，` : ''}{quiet}</>;
     meta = t.progress?.plan_total ? `${t.progress.plan_done ?? 0}/${t.progress.plan_total} 步` : '';
   }
-  const where: string = butler ? '/butler' : topicPath(t);
+  const sw = tone === 'waiting' ? q?.steward : undefined;
+  const swRole: string = sw ? stewardRole(q!, snap) : '';
+  const where: string = sw
+    ? stewardPath(sw.id)
+    : butler
+      ? '/butler'
+      : t.kind === 'lead' && p?.is_steward
+        ? stewardPath(p.key)
+        : topicPath(t);
   const open = (): void => { void nav(where); };
   // 不管了：告诉 Covey 把话题从看板拿掉（同飞书看板卡），推回来 board 为空就不算要你处理了；不再在本机另记（P1-C3）
   const dismissBtn: React.ReactNode =
@@ -109,8 +134,15 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
           {(tone === 'stopped' || tone === 'stuck') && dismissBtn ? <span className="nb-end-slot">{dismissBtn}</span> : null}
         </span>
       </div>
-      <Link to={where} className="nb-actt" title={t.kind === 'topic' && t.number ? `${tno(t)} ${t.title}` : undefined}><Who t={t} p={p} /></Link>
+      <Link to={where} className="nb-actt" title={!sw && t.kind === 'topic' && t.number ? `${tno(t)} ${t.title}` : undefined}><Who t={t} p={p} snap={snap} q={sw ? q : undefined} /></Link>
+      {sw?.risk ? <div className="q-sw-risk nb-sw-risk" role="alert">高危确认 · {sw.risk} · 仅本人拍板</div> : null}
       <p className="nb-clamp2">{line}</p>
+      {sw && (sw.recommend || sw.why) ? (
+        <p className="nb-meta nb-sw-advice">
+          {sw.recommend ? `${swRole}推荐：${sw.recommend}` : `${swRole}理由：${sw.why}`}
+          {sw.if_not ? `（不选代价：${sw.if_not}）` : ''}
+        </p>
+      ) : null}
       {tone === 'stopped' && fSummary?.errorId ? (
         <div className="nb-errid" data-testid="board-failure-error-id">
           报错号 <code>{fSummary.errorId}</code>
@@ -168,13 +200,22 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
                     停止
                   </ConfirmButton>
                 )}
-                {quick ? <button type="button" className="btn sm" onClick={open}>{butler ? '打开大厅' : '打开话题'}</button> : null}
+                {quick ? <button type="button" className="btn sm" onClick={open}>{sw ? `打开${swRole}` : butler ? '打开大厅' : '打开话题'}</button> : null}
+                {sw && q ? <Link className="btn sm" to={stewardSceneHref(q.topic_key, sw)}>查看现场</Link> : null}
               </>
             )
           ) : (
             <button type="button" className="btn sm pri" onClick={open}>打开话题</button>
           )}
-          <span className="nb-meta nb-proj">{p && t.kind === 'topic' ? p.title : isPeerTopic(t.key) ? (t.workspace ?? '') : ''}</span>
+          <span className="nb-meta nb-proj">
+            {sw && q
+              ? `来源：${stewardSourceLabel(q.topic_key, sw, snap.topics)}`
+              : p && t.kind === 'topic'
+                ? p.title
+                : isPeerTopic(t.key)
+                  ? (t.workspace ?? '')
+                  : ''}
+          </span>
         </div>
       )}
       {waitOp.line ? <div role={waitOp.phase === 'failed' || waitOp.phase === 'unsent' ? 'alert' : 'status'} className={`nb-meta${waitOp.phase === 'failed' || waitOp.phase === 'unsent' ? ' a-errt' : ''}`}>{waitOp.line}</div> : null}
@@ -182,12 +223,16 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
   );
 };
 
-/** 护栏停住的专项（T647 P0-3，docs/ui.md 2.2）：红色“停住了 · 原因”和「继续」（发 reopen，同飞书停住卡的继续），算进报错停住 */
-const HaltCard: React.FC<{ p: SnapshotProject; desktop: boolean }> = ({ p, desktop }) => {
+/** 护栏停住的专项或幕僚长（T647 P0-3 + T324 P2-2）：红色“停住了 · 原因”和「继续」（发 reopen），算进报错停住 */
+const HaltCard: React.FC<{ p: SnapshotProject; snap: SnapshotResponse; desktop: boolean }> = ({ p, snap, desktop }) => {
   const nav = useNavigate();
   const op = useOutboxOp(`reopen:${p.key}`);
   const [more, setMore] = useState<boolean>(false);
-  const base: string = `/projects/${encodeURIComponent(p.key)}`;
+  const isSteward: boolean = !!p.is_steward;
+  const role: string = stewardName(snap);
+  const base: string = isSteward ? stewardPath(p.key) : `/projects/${encodeURIComponent(p.key)}`;
+  const cardTitle: string = isSteward ? leadName(p.title, true, snap) : p.title;
+  const openLabel: string = isSteward ? `打开${role}` : '打开专项';
   const reopen = (): void => {
     void op.run({ op_id: newOpId(), kind: 'reopen', project_key: p.key, payload: {} });
   };
@@ -197,7 +242,7 @@ const HaltCard: React.FC<{ p: SnapshotProject; desktop: boolean }> = ({ p, deskt
         <Pill tone="stopped" />
         <span className="nb-meta">{hhmm(p.updated_at)} 停住</span>
       </div>
-      <Link to={base} className="nb-actt"><RoleAvatar name={p.avatar} size={20} /><span className="nb-who">{p.title}</span></Link>
+      <Link to={base} className="nb-actt"><RoleAvatar name={p.avatar} size={20} /><span className="nb-who">{cardTitle}</span></Link>
       <p className="nb-clamp2">原因：{p.status_reason || '护栏停住了'}；点「继续」接着做</p>
       {!desktop ? (
         <div className="rc-acts rc-fold nb-btns">
@@ -215,7 +260,7 @@ const HaltCard: React.FC<{ p: SnapshotProject; desktop: boolean }> = ({ p, deskt
             <Sheet title="还能怎么处理" onClose={() => setMore(false)}>
               <div className="rc-sheet">
                 {op.phase === 'done' ? null : <ProjectOps p={p} finishOnly toastDone />}
-                <button type="button" className="btn rc-srow" onClick={() => { setMore(false); void nav(base); }}>打开专项</button>
+                <button type="button" className="btn rc-srow" onClick={() => { setMore(false); void nav(base); }}>{openLabel}</button>
               </div>
             </Sheet>,
             document.querySelector('.cv') ?? document.body,
@@ -229,8 +274,8 @@ const HaltCard: React.FC<{ p: SnapshotProject; desktop: boolean }> = ({ p, deskt
             </button>
           )}
           {op.phase === 'done' ? null : <ProjectOps p={p} finishOnly toastDone />}
-          <button type="button" className="btn sm" onClick={() => void nav(base)}>打开专项</button>
-          <span className="nb-meta nb-proj">专项</span>
+          <button type="button" className="btn sm" onClick={() => void nav(base)}>{openLabel}</button>
+          <span className="nb-meta nb-proj">{isSteward ? role : '专项'}</span>
         </div>
       )}
       {op.line ? <div className={`nb-meta${op.phase === 'failed' || op.phase === 'unsent' ? ' a-errt' : ''}`}>{op.line}</div> : null}
@@ -475,10 +520,13 @@ const Updated: React.FC<{ at: string | null | undefined }> = ({ at }) => {
 /** 结论带下面那条“要你做”：最急的那一件是谁、什么事 */
 function firstAsk(a: Asks, qBy: Map<string, QuestionView>, snap: SnapshotResponse): string {
   const proj = (t: SnapshotTopic): SnapshotProject | undefined => snap.projects.find((x: SnapshotProject) => x.key === t.project_key);
-  const name = (t: SnapshotTopic): string => (t.kind === 'topic' ? tno(t) || t.title : whoName(t, proj(t)));
-  if (a.waiting[0]) return `${name(a.waiting[0])}：${qBy.get(a.waiting[0].key)?.questions[0]?.question ?? a.waiting[0].title}`;
+  const name = (t: SnapshotTopic, q?: QuestionView): string => (q?.steward ? stewardRole(q, snap) : t.kind === 'topic' ? tno(t) || t.title : whoName(t, proj(t), snap));
+  if (a.waiting[0]) {
+    const q = qBy.get(a.waiting[0].key);
+    return `${name(a.waiting[0], q)}：${q?.questions[0]?.question ?? a.waiting[0].title}`;
+  }
   if (a.stopped[0]) return `${name(a.stopped[0])}：${a.stopped[0].latest_failure ? splitTitle(a.stopped[0].latest_failure.title)[0] : '上一轮没做完'}`;
-  if (a.projects[0]) return `${a.projects[0].title}：${haltWords(a.projects[0])}`;
+  if (a.projects[0]) return `${a.projects[0].is_steward ? leadName(a.projects[0].title, true, snap) : a.projects[0].title}：${haltWords(a.projects[0])}`;
   if (a.stuck[0]) return `${name(a.stuck[0])}：可能卡住了`;
   return '';
 }
@@ -501,10 +549,15 @@ const Board: React.FC = () => {
   const split = partitionBoardAsks(a, c);
   const running: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => toneOf(t) === 'running' && !qBy.has(t.key)).sort(byNumberDesc);
   const unseen: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => toneOf(t) === 'result').sort(byRecent);
+  const taken: Set<string> = stewardTakenKeys(snap.questions);
   const projectList: SnapshotProject[] = withProjectPinIntents(snap.projects.filter(ordinaryProject), projectIntents, Date.now());
   const views: ProjectView[] = projectList.filter((p) => !p.expired).map((p: SnapshotProject): ProjectView => {
     const own: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key);
-    return { p, tones: own.map(listTone), last: Math.max(p.updated_at, ...own.map((t: SnapshotTopic) => t.updated_at)) };
+    const tones: ToneKey[] = own.map((t: SnapshotTopic): ToneKey => {
+      const tone = listTone(t);
+      return taken.has(t.key) && tone === 'waiting' ? 'running' : tone;
+    });
+    return { p, tones, last: Math.max(p.updated_at, ...own.map((t: SnapshotTopic) => t.updated_at)) };
   });
   // 专项按置顶优先、再按开的时间固定排（同侧栏、专项页，byProjectStart），话题有进展不挪位置；未置顶的做完、收起、取消放到后面
   const ended = (x: ProjectView): number => (!isPinnedProject(x.p) && ['做完', '收起', '已取消'].includes(x.p.status) ? 1 : 0);
@@ -618,7 +671,7 @@ const Board: React.FC = () => {
               </h2>
               <div className="nb-actgrid nb-actgrid-error">
                 {split.errorStopped.map((t: SnapshotTopic) => <ActCard key={t.key} t={t} tone="stopped" snap={snap} desktop={desktop} />)}
-                {split.errorHalted.map((p: SnapshotProject) => <HaltCard key={p.key} p={p} desktop={desktop} />)}
+                {split.errorHalted.map((p: SnapshotProject) => <HaltCard key={p.key} p={p} snap={snap} desktop={desktop} />)}
                 {split.errorStuck.map((t: SnapshotTopic) => <ActCard key={t.key} t={t} tone="stuck" snap={snap} desktop={desktop} />)}
               </div>
             </section>

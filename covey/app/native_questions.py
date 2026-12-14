@@ -86,8 +86,8 @@ class NativeQuestions:
         above it (app/question_display.py mirror); never fails the question."""
         try:
             record = json.loads(Path(path).read_text())
-            if triage_state.held(record):
-                return  # With the project's lead: copied once it is the owner's (app/triage.py show_here).
+            if triage_state.held(record) or record.get("steward") or record.get("native_paused_question"):
+                return  # With the project's lead / steward / deferred pause: never fall back to a plain top-level relay.
             if self.questions.display.mirror(ctx, record, turn_output(job), job=job):
                 return
             if record.get("status") == "pending" and not json.loads(Path(path).read_text()).get("mirror_state"):
@@ -179,7 +179,7 @@ class NativeQuestions:
             cp = read_checkpoint(Path(job.checkpoint_path))
             cp.update(requires_user=True, question="\n".join(q["question"] for q in record["questions"]))
             write_private_text(Path(job.checkpoint_path), json.dumps(cp, ensure_ascii=False))
-        if live_question and self.questions.triage.route(ctx, job, record) == LEAD:
+        if (live_question or (not pause_question and record["blocking"] and rpc is None)) and self.questions.triage.route(ctx, job, record) == LEAD:
             self.hold(ctx, job, record)
             return
         if live_question:
@@ -239,7 +239,7 @@ class NativeQuestions:
                     return
                 intent.mark_io_started()
                 set_failure(None)
-                on_task = bool(self.cards.set_task_element(ctx, job, question_element(record)))
+                on_task = not record.get("steward") and bool(self.cards.set_task_element(ctx, job, question_element(record)))
                 if on_task:
                     intent.commit()
                 elif is_ambiguous_failure(last_failure()):
@@ -248,7 +248,12 @@ class NativeQuestions:
                     set_failure(Failure("reconciliation_required"))
                 else:
                     set_failure(None)
-                    shown = bool(self.questions.publish_question_card(ctx, record))
+                    if record.get("steward"):
+                        with question_card_lock(path):
+                            shown = bool(self.questions.publish_question_card(ctx, record, visible={**record, "display_pending": False}))
+                            self.questions.display.commit_display(ctx, path, shown)
+                    else:
+                        shown = bool(self.questions.publish_question_card(ctx, record))
                     if shown:
                         intent.commit()
                     elif is_ambiguous_failure(last_failure()):

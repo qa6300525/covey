@@ -61,7 +61,7 @@ import { WAKE_FALLBACK_MS } from './workbench.wake.logic';
 import { collabOf, turnCollabOf } from '@shared/collab';
 import { arr, asRows, missingTable, nodeName, nodeStateName, num, obj, oneLine, str, unescapeHtml } from './workbench.util';
 import {
-  answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectLaneShape, projectMoveShape, projectOpShape, projectPinShape, recoverShape, revisitCancelShape, revisitNowShape, revisitOf, sessionOf, stuckLookShape, topicArchiveShape, topicPinShape,
+  answeredReviewsOf, answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectLaneShape, projectMoveShape, projectOpShape, projectPinShape, recoverShape, revisitCancelShape, revisitNowShape, revisitOf, sessionOf, stewardOf, stuckLookShape, topicArchiveShape, topicPinShape,
 } from './workbench.v4';
 
 interface ProjectRow {
@@ -465,6 +465,7 @@ export class WorkbenchQueryService {
 
   private questionView(q: QuestionRow): QuestionView {
     const d: Record<string, unknown> = obj(q.data);
+    const steward = stewardOf(d.steward);
     return {
       token: q.key,
       topic_key: q.topic_key,
@@ -472,6 +473,7 @@ export class WorkbenchQueryService {
       questions: arr(d.questions),
       state: q.state,
       answer: d.answer ?? null,
+      ...(steward ? { steward } : {}),
       extras: d.extras === true,
       restorable: d.restorable === true,
       closed_at: typeof d.closed_at === 'number' ? d.closed_at : null,
@@ -815,9 +817,12 @@ export class WorkbenchQueryService {
     const topics: SnapshotTopic[] = node
       ? all.filter((t: SnapshotTopic) => t.kind !== 'butler' && t.kind !== 'lead')
       : all.filter((t: SnapshotTopic) => t.kind !== 'butler' || t === butler);
+    const questions: QuestionView[] = asRows<QuestionRow>(questionRes).map((q: QuestionRow) => this.questionView(q));
+    const stewardTaken = new Set<string>(questions.filter((q: QuestionView) => !!q.steward).map((q: QuestionView) => q.topic_key));
     const projects: SnapshotProject[] = asRows<ProjectRow>(projectRes).map((p: ProjectRow): SnapshotProject => {
       const d: Record<string, unknown> = obj(p.data);
       const own: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key && t.kind !== 'lead');
+      const reviews = d.is_steward === true ? answeredReviewsOf(d.answered_reviews) : undefined;
       return {
         key: p.key,
         avatar: str(d.avatar),
@@ -828,6 +833,7 @@ export class WorkbenchQueryService {
         lead_topic_key: str(d.lead_topic_key) || null,
         ...(d.is_steward === true ? { is_steward: true, coordinating_count: num(d.coordinating_count) } : {}),
         ...(d.is_steward === true && Array.isArray(d.coordinating) ? { coordinating: d.coordinating.filter(isId) } : {}),
+        ...(reviews ? { answered_reviews: reviews } : {}),
         started_at: typeof d.started_at === 'number' ? d.started_at : null,
         topic_keys: arr<string>(d.topic_keys),
         memory: arr<MemoryItem>(d.memory),
@@ -839,7 +845,7 @@ export class WorkbenchQueryService {
         ...(d.expired === true ? { expired: true } : {}),
         counts: {
           topics: own.length,
-          waiting: own.filter((t: SnapshotTopic) => t.state === '等你').length,
+          waiting: own.filter((t: SnapshotTopic) => t.state === '等你' && (d.is_steward === true || !stewardTaken.has(t.key))).length,
           running: own.filter((t: SnapshotTopic) => t.state === '在做').length,
         },
       };
@@ -852,7 +858,7 @@ export class WorkbenchQueryService {
       ...(stewardName ? { steward_name: stewardName } : {}),
       projects,
       topics,
-      questions: asRows<QuestionRow>(questionRes).map((q: QuestionRow) => this.questionView(q)),
+      questions,
       // v34：Covey 算好的要你处理，和话题同一步推来；旧 Covey 没推过就不带，网页自己数
       ...(counted ? { asks: counted } : {}),
     };

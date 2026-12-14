@@ -72,8 +72,49 @@
 .cv .sw-picks label:has(:checked) { background: var(--sel); color: var(--accent-t); }
 .cv .sw-picks label:has(:disabled) { color: var(--t3); cursor: not-allowed; }
 .cv .sw-picks small { max-width: 50%; text-align: right; }
-.cv .sw-note { display: grid; gap: 6px; margin-bottom: 16px; font-size: 13px; }
-.cv .sw-note input { padding: 10px; min-width: 0; border: 1px solid var(--line2); border-radius: 8px; background: var(--bg); color: var(--t1); }
+.cv .sw-note { display: grid; gap: 8px; margin-bottom: 16px; font-size: 13px; }
+.cv .sw-note-hint { margin: 0; font-size: 12px; color: var(--t3); }
+.cv .sw-note-chips { display: flex; flex-wrap: wrap; gap: 8px; }
+.cv .sw-note-chip {
+  min-height: 36px;
+  padding: 6px 12px;
+  border: 1px solid var(--line2);
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--t1);
+  font-size: 13px;
+  cursor: pointer;
+}
+.cv .sw-note-chip:hover:not(:disabled) { border-color: var(--a1); background: var(--hover); }
+.cv .sw-note-chip.is-selected { border-color: var(--a1); background: var(--sel); color: var(--accent-t); font-weight: 600; }
+.cv .sw-note-chip:disabled { opacity: 0.45; cursor: not-allowed; }
+.cv .sw-asks { display: grid; gap: 12px; }
+.cv .sw-ask-list { display: grid; gap: 12px; }
+.cv .sw-asks .qc { margin: 0; }
+.cv .sw-reviews { display: grid; gap: 10px; }
+.cv .sw-rev-list { display: grid; gap: 10px; }
+.cv .sw-rev-item {
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--bg);
+  display: grid;
+  gap: 6px;
+}
+.cv .sw-rev-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; }
+.cv .sw-rev-src { font-weight: 600; font-size: 13px; color: var(--t1); }
+.cv .sw-rev-meta { display: inline-flex; align-items: center; gap: 8px; }
+.cv .sw-rev-scene { display: inline-flex; align-items: center; gap: 2px; font-size: 12px; color: var(--accent-t); font-weight: 500; }
+.cv .sw-rev-text { margin: 0; font-size: 13px; color: var(--t1); overflow-wrap: anywhere; }
+.cv .sw-rev-grounds {
+  margin: 0;
+  padding-left: 16px;
+  display: grid;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--t2);
+  overflow-wrap: anywhere;
+}
 .cv .sw-chat {
   grid-area: 1 / 2 / 3 / 3;
   position: sticky;
@@ -98,5 +139,5 @@
   }
   .cv .sw-chat { position: static; grid-area: auto; height: 72dvh; }
   .cv .sw-card { padding: 14px; }
-  .cv .sw-note input { font-size: 16px; }
+  .cv .sw-asks .qc { max-height: none !important; overflow: visible !important; }
 }

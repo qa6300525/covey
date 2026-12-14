@@ -305,3 +305,30 @@ test('在途任务收到主人补充及 ±1s 时间边界时，不误隐藏也�
   const stuckRow = stuckRows.find((r) => r.key === `${L}:43`);
   assert.ok(stuckRow && stuckRow.status === 'running', 'tone=stuck 且带 progress 的在途任务不得被误隐藏');
 });
+
+test('原专项对话流过滤已被幕僚长接管的问题行，不与幕僚长单卡重复呈现', () => {
+  const swSnap = {
+    ...snap,
+    topics: [
+      ...snap.topics,
+      { key: L, number: 0, title: '夜航改版', kind: 'lead', project_key: 'p1', state: '在做', tone: 'running', updated_at: 1000, unseen: false },
+    ],
+    questions: [
+      {
+        token: 'swtok1',
+        topic_key: T,
+        turn_key: null,
+        state: 'open',
+        answer: null,
+        asked_at: 950,
+        questions: [{ id: '0', question: '是否发版？', options: [] }],
+        steward: { id: 'p_sw', name: '子房', project_key: 'p1', project_name: '夜航改版', lead: false, risk: '部署' },
+      },
+    ],
+  };
+  const built = R.buildRoom({ turns: [], outbox: [], snap: swSnap, butler: B });
+  const roomQ = built.find((r) => r.key === 'q-swtok1');
+  assert.ok(roomQ && roomQ.body.startsWith('高危确认 · '), '大厅问题行带高危前缀');
+  const leadRows = R.onlyLead(built, L, 'p1', swSnap, B);
+  assert.equal(leadRows.some((r) => r.key === 'q-swtok1'), false, '原专项对话流不应重复呈现已被幕僚长接管的问题');
+});

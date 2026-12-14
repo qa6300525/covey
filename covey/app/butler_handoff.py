@@ -35,6 +35,13 @@ from covey.core.text import stamp
 START, NEXT, STEER, FORK = "start", "next", "steer", "fork"
 NOTE = "[Bridge 说明]"
 MERGED = "\n\n用户在任务开始前补充：\n"
+STEWARD_NOTE = "\n\n交办说明（不改变跟进名单和授权）："
+
+
+def supplement_words(prompt, content):
+    # 只去掉 Bridge 附加的尾段；主人自己输入的同样文字仍是原话的一部分。
+    before, mark, _ = prompt.partition(STEWARD_NOTE)
+    return message_words(before if mark and before == content else prompt)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -178,10 +185,19 @@ def asked(state_dir, job_key) -> Asked:
         return Asked()
     prompt = str(record.get("prompt_text") or record.get("user_text") or "")
     first, *merged = prompt.split(MERGED)
-    words = [_display_words(record.get("user_text"), first)] + [message_words(part) for part in merged]
     timings = timings_of(record)
     at = epoch_seconds(record.get("created_at")) or next(
         (timings[stage] for stage in ("received", "queued") if isinstance(timings.get(stage), (int, float))), 0)
+    joined = _supplements(state_dir, record, job_key, at, merged=True) if merged else []
+    if len(joined) != len(merged):
+        pool = list(joined)
+        matched = []
+        for part in merged:
+            hit = next((idx for idx, item in enumerate(pool) if str(item.get("text") or "") == part), None)
+            matched.append(pool.pop(hit) if hit is not None else {})
+        joined = matched
+    words = [_display_words(record.get("user_text"), first)] + [
+        supplement_words(part, (delivery.get("requeue") or {}).get("text")) for part, delivery in zip(merged, joined)]
     said, texts = [("\n".join(word for word in words if word), at)], [prompt]
     full = ["\n\n".join(part for part in map(model_words, (first, *merged)) if part)]
     ids = [str(record.get("message_id") or job_key)]
@@ -191,14 +207,12 @@ def asked(state_dir, job_key) -> Asked:
     def listed(text):
         return tuple(item for item in parse_attachment_block(text) if _inside(item.path, roots))
     parts = [Said(ids[0], words[0], at, model_words(first), listed(first))]
-    joined = _supplements(state_dir, record, job_key, at, merged=True) if merged else []
-    joined = joined if len(joined) == len(merged) else [{}] * len(merged)
     for text, delivery, word in zip(merged, joined, words[1:]):
         parts.append(Said(str(delivery.get("mid") or ""), word, float(delivery.get("saved_at") or 0) or at,
                           model_words(text), listed(text)))
     for delivery in _supplements(state_dir, record, job_key, at):
         text = str(delivery.get("text") or "")
-        said.append((message_words(text), float(delivery.get("saved_at") or 0)))
+        said.append((supplement_words(text, (delivery.get("requeue") or {}).get("text")), float(delivery.get("saved_at") or 0)))
         full.append(model_words(text))
         texts.append(text)
         ids.append(str(delivery.get("mid") or ""))

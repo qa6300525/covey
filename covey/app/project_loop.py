@@ -986,6 +986,7 @@ class ProjectLoop:
         self.runtime, self.env, self.stop = runtime, env, stop
         self.waiting = {}
         self.last_sweep = 0.0
+        self._steward_sweep = True
         triage_flow.attach(env)  # The 专项卡's 不对 click reaches the member topic through it (app/triage.py correct).
 
     def threads(self):
@@ -1005,9 +1006,12 @@ class ProjectLoop:
         if now - self.last_sweep >= SWEEP_EVERY:
             self.last_sweep = now
             project_end.sweep(state, getattr(self.env, "topics", None), self.runtime.log)
-        if triage.enabled():  # COVEY_PROJECT_TRIAGE=1: receipts for the held questions, the owner's turn for the late ones.
+        records = projects.records(state)
+        has_steward = any(row.get("coordinating") for row in records)
+        if triage.enabled() or has_steward or self._steward_sweep:
             triage_flow.sweep(self.env, now)
-        for record in projects.records(state):
+            self._steward_sweep = has_steward
+        for record in records:
             if record.get("expired") or record.get("state") != projects.ACTIVE:
                 continue
             try:

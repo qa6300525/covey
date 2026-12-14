@@ -89,6 +89,8 @@ def _resolve_live_question(cards, questions, ctx, job, data):
     for path, _ in directory_store(ctx.state_dir / "questions").query(job_id=job.job_id):
         record = update_question(path, delivered)
         if record:
+            from covey.app.triage import settled_review
+            settled_review(ctx.state_dir, record)
             cards.trace_updates(job).submit("question-" + record["token"],
                 lambda saved=record: questions.paint_question_state(ctx, saved), urgent=True)
 

@@ -5,7 +5,8 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from covey.core import triage
+from covey.core import memory, project_memory, projects, triage, turn_source
+from covey.core.text import cut
 from covey.core.store import directory_store
 from covey.core.topics import topic_label
 
@@ -31,6 +32,31 @@ def question_lines(record) -> list:
         options = " / ".join(str(o.get("label")) for o in question.get("options") or () if isinstance(o, dict))
         lines.append(f"[{question.get('id')}] {question.get('question')}（{'可多选' if question.get('multiple') else '单选'}）选项：{options}")
     return lines
+
+
+def review_block(state_dir, project, owner_words) -> str:
+    lines, seen = [], set()
+    for _, row in held_questions(state_dir):
+        owner = row.get("steward")
+        if not owner or owner["id"] != project["id"] or triage.of(row).get("answering"):
+            continue
+        pid = owner["project_key"]
+        if pid not in project["coordinating"] or triage.expired(row, time.time()):
+            continue
+        label = "负责人" if owner["lead"] else topic_label(Path(state_dir), row["topic_id"])
+        lines.append(f"原题编号 token={row['token']} · 「{owner['project_name']}」{label}")
+        lines.extend(question_lines(row))
+        if pid not in seen:
+            seen.add(pid)
+            source = projects.read_record(state_dir, pid)
+            refs = []
+            for entry in project_memory.live(state_dir, source, style=False):
+                facts = memory.describe(entry)
+                if (facts["level"] == turn_source.LEVEL_OWNER and facts["valid"] == "active"
+                        and facts["applies"] != project_memory.ONCE):
+                    refs.append(f"〔project:{pid}:{entry['id']}〕{cut(entry['text'], 160)}")
+            lines.extend([*refs[-8:], *owner_words(state_dir, source)])
+    return "交给你审阅的原题（只用同一专项仍适用的主人依据，不确定就转问）：\n" + "\n".join(lines) if lines else ""
 
 
 def pack_block(state_dir, project) -> str:

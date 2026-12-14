@@ -12,6 +12,7 @@ import { hhmm } from './lib';
 import { askBand, firstParagraph } from './topicText';
 import type { RoomTurn, RouteView } from './room';
 import { knownKey, memberGroup, mentionInfo, type Candidate, type MentionInfo, type Plan, type QuoteRef } from './collab';
+import { stewardPath, stewardRole, stewardSceneHref, stewardSourceLabel } from './stewardQuestions';
 import './room.css';
 import './collab.css';
 
@@ -255,20 +256,41 @@ export const QuestionRow = React.memo(function QuestionRow({
   topic,
   butler,
   onAnswer,
+  question,
+  snap,
 }: {
   t: RoomTurn;
   topic: SnapshotTopic | undefined;
   butler: boolean;
   onAnswer?: () => void;
+  question?: QuestionView;
+  snap?: SnapshotResponse;
 }) {
+  const sw = question?.steward;
+  const swRole = sw ? stewardRole(question!, snap) : '';
+  const swProj = sw ? snap?.projects.find((p) => p.key === sw.id) : undefined;
   return (
     <div className="rm-ask" data-seq={t.seq} data-room-key={t.key}>
-      {butler ? <RoleAvatar who={{ kind: 'butler' }} /> : <TopicBadge number={topic?.number} />}
-      {butler ? <b>管家</b> : topic?.number ? null : <b>话题</b>}
-      <span className="rm-wait">等你</span>
-      <span className="t2">问你：{t.body}</span>
+      {sw ? (
+        <Picture name={swProj?.avatar} size={20} />
+      ) : butler ? (
+        <RoleAvatar who={{ kind: 'butler' }} />
+      ) : (
+        <TopicBadge number={topic?.number} />
+      )}
+      {sw ? <b>{swRole}</b> : butler ? <b>管家</b> : topic?.number ? null : <b>话题</b>}
+      <span className="rm-wait">{sw?.risk ? '高危确认' : '等你'}</span>
+      <span className="t2">
+        问你：{t.body}
+        {sw ? `（来源：${stewardSourceLabel(question!.topic_key, sw, snap?.topics)}）` : ''}
+      </span>
       <span className="t3 rm-tm">{hhmm(t.room_at)}</span>
-      {butler ? (
+      {sw ? (
+        <>
+          <Link className="rm-act" to={stewardPath(sw.id)}>去答 ›</Link>
+          <Link className="rm-act" to={stewardSceneHref(question!.topic_key, sw)}>查看现场 ›</Link>
+        </>
+      ) : butler ? (
         <span className="t3">去飞书答</span>
       ) : onAnswer ? (
         <button type="button" className="rm-act" onClick={onAnswer}>去答 ›</button>

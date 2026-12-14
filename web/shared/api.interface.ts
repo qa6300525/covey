@@ -143,6 +143,37 @@ export interface QuestionItem {
   context?: string;
 }
 
+export interface QuestionSteward {
+  id: string;
+  name: string;
+  project_key: string;
+  project_name: string;
+  lead: boolean;
+  risk: string;
+  why?: string;
+  context?: string;
+  recommend?: string;
+  if_not?: string;
+}
+
+export interface AnsweredReviewSource {
+  id: string;
+  name: string;
+  project_key: string;
+  project_name: string;
+  lead: boolean;
+  risk?: string;
+}
+
+export interface AnsweredReview {
+  token: string;
+  topic_key: string;
+  source: AnsweredReviewSource;
+  at: number;
+  text: string;
+  grounds: string[];
+}
+
 /** 一个 open 的问题（key 即问题 token） */
 export interface QuestionView {
   token: string;
@@ -151,6 +182,8 @@ export interface QuestionView {
   questions: QuestionItem[];
   state: string;
   answer: unknown;
+  /** 幕僚长接管审阅/出面发卡元信息（旧记录或普通问题不带） */
+  steward?: QuestionSteward;
   /** “不处理”能不能点（Covey v20，同飞书问题卡；v29 去掉了先问一句） */
   extras?: boolean;
   /** 点了“不处理”、话题下一轮还没带走：还能撤销（这时 state 不是 open） */
@@ -476,6 +509,8 @@ export interface SnapshotProject {
   coordinating_count?: number;
   /** 跟进的专项键。旧快照只有数量；空数组表示委托已解除。 */
   coordinating?: string[];
+  /** 幕僚长按据代答留痕（旧快照或普通专项不带） */
+  answered_reviews?: AnsweredReview[];
   started_at: number | null;
   topic_keys: string[];
   /** 当前未完成目标检查表条目关联的主线话题 key 列表 */

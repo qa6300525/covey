@@ -291,11 +291,23 @@ def collect(state, chat, slot, since, now, *, board=False, asked=False):
                             "line": turn_words.START_LINE, "meta": [waited]})
             continue
         ask = turn_words.ask_words(record)
-        waiting.append({**row(topic, f"{turn_words.BOARD['waiting']}：{ask}" if ask else turn_words.BOARD["waiting"], took),
-                        "kind": "question", "card": wait.card,
+        base = row(topic, f"{turn_words.BOARD['waiting']}：{ask}" if ask else turn_words.BOARD["waiting"], took)
+        line = (f"要你定：{phase_of(newest.get(topic))}" if phase_of(newest.get(topic)) else
+                (f"要你定：{ask}" if ask else "有问题要你定"))
+        if isinstance(record.get("steward"), dict):
+            from covey.core import butler_settings
+            owner = record["steward"]
+            origin = "负责人" if owner.get("lead") else (base["label"] or topic[:8])
+            base["title"] = f"{owner.get('project_name') or '原专项'} · {origin}"
+            base["label"] = butler_settings.load(state).steward_profile.title
+            if owner.get("risk"):
+                prefix = "高危确认 · "
+                ask_text = prefix + ask if ask else "高危确认"
+                base["state"] = f"{turn_words.BOARD['waiting']}：{ask_text}"
+                line = f"要你定：{prefix}{ask}" if ask else "要你定：高危确认"
+        waiting.append({**base, "kind": "question", "card": wait.card,
                         # The 看板's words (cards/board.py): what he is asked to decide, then how long it waited.
-                        "line": f"要你定：{phase_of(newest.get(topic))}" if phase_of(newest.get(topic)) else
-                        (f"要你定：{ask}" if ask else "有问题要你定"), "meta": [waited]})
+                        "line": line, "meta": [waited]})
     busy = {wait.topic for wait in found.live}
 
     running = {}

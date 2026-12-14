@@ -31,14 +31,15 @@ from collections import namedtuple
 from pathlib import Path
 from types import SimpleNamespace
 
-from covey.app import project_lead
+from covey.app import project_lead, steward
 from covey.app.triage_view import held_questions, lead_held
 from covey.app.answers import AnswerIncomplete, answer_fields
 from covey.cards.question_cards import triage_element
 from covey.core import memory as core_memory
-from covey.core import project_gates, project_memory, projects, triage, turn_source
+from covey.core import butler_settings, project_gates, project_memory, projects, triage, turn_source
 from covey.core.jobs import find_job_record, saved_job, upsert_job_record
-from covey.core.locks import topic_lock
+from covey.core.locks import resource_lock, topic_lock
+from covey.core.statuses import RUNNING
 from covey.core.state import keyed_json_path, read_object
 from covey.core.store import directory_store, update_question
 from covey.core.text import cut
@@ -69,7 +70,7 @@ class Triage:
     def route(self, ctx, job, record) -> str:
         """``lead`` when the question is kept from the owner for the project's lead, else ``owner``. Never raises: whatever
         goes wrong, the owner is asked as they would have been."""
-        if not triage.enabled():
+        if not projects.enabled():
             return OWNER
         try:
             return self._route(ctx, record)
@@ -80,6 +81,34 @@ class Triage:
     def _route(self, ctx, record) -> str:
         state, path = Path(ctx.state_dir), question_path(ctx.state_dir, record["token"])
         current = read_object(path) or record
+        if current.get("steward"):
+            if triage.held(current):
+                now = time.time()
+                why = review_failure(state, current, now)
+                if why and not _answering_active(current, now):
+                    moved = update_question(path, lambda row: {
+                        **triage.moved(row, triage.ESCALATED, why=cut(why, 120), by="system", at=now), "display_pending": True}
+                        if triage.held(row) and not _answering_active(row, now) else None)
+                    current = moved or read_object(path) or current
+            record.update(current)
+            return LEAD if triage.held(current) else OWNER
+        if not triage.of(current) and current.get("status") == "pending" and current.get("blocking") is True:
+            scope = steward.review_scope(state, current)
+            if scope:
+                reviewer, source, lead = scope
+                now = time.time()
+                risk = project_gates.owner_risk(current["questions"])
+                owner = {"id": reviewer["id"], "name": butler_settings.load(state).steward_profile.title,
+                         "project_key": source["id"], "project_name": source["name"], "lead": lead, "risk": risk}
+                review = {"project": reviewer["id"], "state": triage.ESCALATED if risk else triage.HELD, "at": now}
+                if not risk:
+                    review.update(deadline=now + triage.DEADLINE, receipt=False)
+                saved = update_question(path, lambda row: {**row, "steward": owner, "triage": review, "display_pending": True}
+                                        if not triage.of(row) else None, expected={"pending"})
+                record.update(saved or read_object(path))
+                return LEAD if triage.held(record) else OWNER
+        if not triage.enabled() or not current.get("display_pending"):
+            return OWNER
         if triage.of(current):
             if triage.held(current) and not triage.expired(current, time.time()):
                 return LEAD
@@ -115,19 +144,31 @@ class Triage:
 
     def note(self, ctx, job, record) -> None:
         """The task card says the question is with the lead (the question's element, core/triage.py held). Best effort."""
+        if record.get("steward") and not triage.of(record).get("receipt"):
+            try:
+                receipt(ctx.state_dir, record["steward"], record, time.time())
+            except OSError as exc:
+                self.runtime.log(f"幕僚长收件箱写入失败，下一轮分流补交：{exc}")
         try:
             self.cards.set_task_element(ctx, job, triage_element(read_object(question_path(ctx.state_dir, record["token"])) or record))
         except Exception as exc:  # noqa: BLE001 - the question is held all the same
             self.runtime.log(f"question triage note failed: {type(exc).__name__}")
 
+    @staticmethod
+    def settled(state_dir, record) -> None:
+        settled_review(state_dir, record)
+
 
 # What the Bridge sees: the held questions, their receipts and timeouts, the two tools and the owner's correction.
 
-def log_row(state_dir, project_id, text, *, token="", topic="", kind="", evidence=()) -> None:
+def log_row(state_dir, project_id, text, *, token="", topic="", kind="", evidence=(), source=None) -> None:
     """One row of the project's 分流记录 (its ``triage`` list); never raises (the record may be gone). ``evidence``: the grounds
     of an answer ({ref, kind, level, layer, part}, ``grounds``), kept only when there are some."""
     row = {"at": time.time(), "text": cut(text, 300), **({"token": token} if token else {}), **({"topic": topic} if topic else {}),
            **({"kind": kind} if kind else {}), **({"evidence": list(evidence)} if evidence else {})}
+
+    if source:
+        row["source"] = source
 
     def change(data):
         rows = data.get("triage") if isinstance(data.get("triage"), list) else []
@@ -179,7 +220,11 @@ def _escalate_detail(env, record, why, *, by="lead", context="", recommend="", i
     if moved is None:
         return False, False
     found = triage.of(moved)
-    label = topic_label(state, moved.get("topic_id")) or str(moved.get("topic_id"))[:8]
+    owner = moved.get("steward")
+    if isinstance(owner, dict) and owner.get("lead"):
+        label = f"「{owner.get('project_name') or '原专项'}」负责人"
+    else:
+        label = topic_label(state, moved.get("topic_id")) or str(moved.get("topic_id"))[:8]
     if found.get("project"):
         log_row(state, found["project"], f"转给你：{label} · {summary(moved)}" + (f"（{cut(why, 60)}）" if why else ""),
                 topic=moved.get("topic_id"), kind="escalated")
@@ -210,9 +255,12 @@ def escalate(env, record, why, *, by="lead", context="", recommend="", if_not=""
 
 
 def unshown(record) -> bool:
-    """A live question handed on to the owner whose card never went: pending, ``display_pending``, escalated. Its turn waits on it
-    while nobody sees it (the task runner did not acknowledge ``show_question`` in time, or its card failed)."""
-    return (isinstance(record, dict) and record.get("status", "pending") == "pending" and record.get("native_live_question") is True
+    """A live or standalone steward question handed on to the owner whose card never went: pending, ``display_pending``,
+    escalated. Its turn waits on it while nobody sees it (the task runner did not acknowledge ``show_question`` in time,
+    or its card failed)."""
+    return (isinstance(record, dict) and record.get("status", "pending") == "pending"
+            and (record.get("native_live_question") is True
+                 or (bool(record.get("steward")) and not record.get("body_delivery_required")))
             and record.get("display_pending") is True and triage.state(record) == triage.ESCALATED)
 
 
@@ -243,16 +291,26 @@ def reshow(env, record, now=None) -> bool:
     return ok
 
 
+def question_target(env, record):
+    state, topic = Path(env.state_dir), record["topic_id"]
+    if record.get("steward", {}).get("lead"):
+        project = projects.read_record(state, record["steward"]["project_key"])
+        if project.get("lead_topic_id") == topic and project.get("chat_id") == record["chat_id"]:
+            return project_lead.lead_target(env, project)
+        return None
+    found = env.topics.target(state, topic, record["chat_id"])
+    return (found[0], dataclasses.replace(found[1], topic_id=topic)) if found else None
+
+
 def show(env, record) -> bool:
     """The card of ``record`` (a question that was held and is the owner's now) sent, as its own Harness's app sends one."""
     from covey.app.redelivery import delivery_context
     from covey.app.runner_ipc import show_in_runner  # Here: runner_ipc's inbox reaches back to show_here.
     state, topic, chat = Path(env.state_dir), str(record.get("topic_id")), str(record.get("chat_id"))
-    found = env.topics.target(state, topic, chat)
+    found = question_target(env, record)
     if found is None:
         return False
-    app, ctx, _ = found
-    ctx = dataclasses.replace(ctx, topic_id=topic)
+    app, ctx = found
     if record.get("native_live_question") is True:
         # The turn still runs and waits on it. In a task runner (the usual case) only that process holds the live
         # control the answer goes to, and what the turn has written so far: it shows the card and its top-level copy
@@ -262,6 +320,18 @@ def show(env, record) -> bool:
             return handed
         job = app.questions.runtime.jobs.live_job(topic, chat, record.get("job_id"))
         return bool(job is not None and app.questions.show_handed_on(ctx, job, record))
+    if record.get("steward") and not record.get("body_delivery_required"):
+        path = question_path(state, record["token"])
+        with resource_lock("question-card", str(path.absolute())):
+            sent = app.questions.publish_question_card(ctx, record, visible={**record, "display_pending": False})
+            app.questions.display.commit_display(ctx, path, sent)
+        if sent:
+            current = read_object(path) or record
+            try:
+                app.questions.display.paint_task_card(ctx, current)
+            except Exception as exc:  # noqa: BLE001 - the card is out; the task card keeps its older line
+                env.runtime.log(f"question triage task card not repainted: {type(exc).__name__}")
+        return bool(sent)
     original = find_job_record(state, record.get("job_key")) or {}
     if not original:
         return False
@@ -315,6 +385,20 @@ def show_here(questions, ctx, job, record, written) -> bool:
     return True
 
 
+def review_failure(state, record, now):
+    if not projects.enabled() or not steward.review_scope(state, record):
+        return "跟进已暂停、结束或原现场已变更"
+    if triage.expired(record, now):
+        return "三分钟内未完成审阅"
+    if project_gates.owner_risk(record["questions"]):
+        return "需要主人本人确认"
+    inbox = project_lead.inbox_dir(state, record["steward"]["id"])
+    taken = read_object(inbox / f"review-{record['token']}.json").get("taken_by")
+    if taken and (find_job_record(state, taken) or {}).get("status") in {"done", "failed", "cancelled", "blocked", "interrupted"}:
+        return "审阅任务未能完成"
+    return ""
+
+
 def sweep(env, now=None) -> None:
     """The Bridge's look at the held questions (app/project_loop.py ProjectLoop.tick): a receipt for each one the lead has not been
     told of, and the owner's turn for each one that waited its 180 seconds, whose project stopped, or that was handed back. An
@@ -330,13 +414,29 @@ def sweep(env, now=None) -> None:
             found = triage.of(record)
             answering = float(found.get("answering") or 0)
             if record.get("status", "pending") != "pending":
+                if record.get("steward"):
+                    if record.get("delivery_state") == "awaiting_ack" and answering and now - answering >= triage.ANSWERING:
+                        job = find_job_record(state, record.get("job_key")) or {}
+                        if job.get("status") not in RUNNING:
+                            update_question(path, lambda row: triage.moved(row, triage.ESCALATED, why="原生回答未收到任务确认",
+                                                                           by="error", at=now, answering=0)
+                                            if triage.state(row) == triage.HELD else None)
+                            continue
+                    settled_review(state, record)
+                    continue
                 if answering and triage.state(record) == triage.HELD:  # The lead's answer landed (or something else ended the question).
                     update_question(path, lambda row: triage.moved(row, triage.ANSWERED, by="lead", at=now, answering=0)
                                     if triage.state(row) == triage.HELD and row.get("status", "pending") != "pending" else None)
                 continue
             if answering and now - answering < triage.ANSWERING:
                 continue  # The lead's answer is being sent: neither the pause, nor the time, nor the switch takes the question.
-            if closed:
+            if record.get("steward"):
+                why = "代答未送达" if answering else review_failure(state, record, now)
+                if why:
+                    escalate(env, record, why, by="system", skip_answering=not answering)
+                elif not found.get("receipt"):
+                    receipt(state, record["steward"], record, now)
+            elif closed:
                 escalate(env, record, "问题分流已关闭", by="switch", skip_answering=True)
             elif answering:
                 escalate(env, record, "负责人的回答没有送到", by="error")
@@ -369,14 +469,15 @@ def escalate_moved(env, topic_id, from_pid, from_name="", to_name="") -> MoveEsc
     """Escalate any question of ``topic_id`` still held for ``from_pid``'s lead to the owner after a cross-project move.
     Checks the latest triage project and active ``answering`` claim under the question lock so an in-flight lead claim
     is never overwritten. Returns ``MoveEscalation(sent, pending)`` reflecting actual card delivery."""
-    if not getattr(env, "state_dir", None) or not triage.enabled():
+    if not getattr(env, "state_dir", None):
         return MoveEscalation(0, 0)
     state, sent, pending = Path(env.state_dir), 0, 0
     why = f"话题已从专项「{from_name or '原专项'}」移到「{to_name or '目标专项'}」"
     for _, record in held_questions(state, {topic_id}):
-        if triage.of(record).get("project") != from_pid:
+        reviewer = triage.of(record).get("project")
+        if record.get("steward", {}).get("project_key", reviewer) != from_pid:
             continue
-        moved, ok = _escalate_detail(env, record, why, by="project", project=from_pid, skip_answering=True)
+        moved, ok = _escalate_detail(env, record, why, by="project", project=reviewer, skip_answering=True)
         if not moved:
             continue
         if ok:
@@ -404,10 +505,13 @@ def receipt(state_dir, project, record, now) -> None:
     which wakes the lead no more than once more)."""
     label = topic_label(Path(state_dir), record.get("topic_id")) or str(record.get("topic_id"))[:8]
     first = (record.get("questions") or [{}])[0]
+    if record.get("steward"):
+        label = f"「{record['steward']['project_name']}」{'负责人' if record['steward']['lead'] else label}"
     project_lead.add_receipt(state_dir, project["id"], RECEIPT,
                              f"{label} 的任务 #{record.get('job_id')} 问：{cut(str(first.get('question') or ''), 160)}"
                              "（交给你：能答就 project_answer，不能就 project_escalate；3 分钟没处理会转给主人）",
-                             thread=str(record.get("topic_id") or ""), at=now)
+                             thread=str(record.get("topic_id") or ""), at=now,
+                             receipt_id="review-" + record["token"] if record.get("steward") else "")
     update_question(question_path(state_dir, record["token"]),
                     lambda row: {**row, "triage": {**triage.of(row), "receipt": True}} if triage.held(row) else None)
 
@@ -448,7 +552,7 @@ def owner_message(env, project, message_id) -> dict:
     return record
 
 
-def grounds(env, project, evidence) -> list:
+def grounds(env, project, evidence, *, strict=False) -> list:
     """The grounds the lead gave for answering in the owner's place (project_answer's ``evidence``), each checked here and
     never taken from what the model says of it: [{ref, kind (memory or message), level, layer, part, text}]. An entry id is a
     line of the project's memory (core/project_memory.py entries; its level and layer core/memory.py describe's); msg:<message
@@ -457,6 +561,11 @@ def grounds(env, project, evidence) -> list:
     that once (``ONCE``), or none of the owner's words among them (the lead's notes, 待核对参考, and the owner's older lines
     without an origin are never the ground alone)."""
     given = evidence if isinstance(evidence, list) else SPLIT.split(evidence) if isinstance(evidence, str) else []
+    if strict:
+        for item in given:
+            raw = str(item).strip("〔〕[]【】 ")
+            if not isinstance(item, str) or (raw.startswith("project:") and raw != f"project:{project['id']}:{ground_id(raw)}"):
+                raise ValueError("依据必须来自问题所在专项。")
     given = list(dict.fromkeys(ground_id(item) for item in given if ground_id(item)))
     if not given:
         raise ValueError(NO_GROUNDS)
@@ -468,6 +577,12 @@ def grounds(env, project, evidence) -> list:
         message = ref[len(MSG):] if ref.startswith(MSG) else ref if ref.startswith(project_lead.OWNER_PREFIXES) else ""
         if message:
             record = owner_message(env, project, message)
+            if strict and (not record.get("user_text") or record.get("status") == "cancelled"
+                           or record.get("stop_source") == "recall" or record.get("expired")
+                           or any((row.get("origin") or {}).get("message_id") == message
+                                  and (core_memory.describe(row)["valid"] != "active" or row.get("applies") == project_memory.ONCE)
+                                  for row in rows.values())):
+                record = {}
             if not record:
                 problems.append(f"{ref} 不是主人在这个专项里说的话（消息 id 抄状态包“主人在专项里说过的话”里的）")
                 continue
@@ -487,6 +602,9 @@ def grounds(env, project, evidence) -> list:
             problems.append(f"{ref} 已经做完或被替代，进了历史记录，不再适用")
         elif facts["applies"] == project_memory.ONCE:
             problems.append(f"{ref} 只限当次，不能拿来答别的题")
+        elif strict and (facts["level"] != turn_source.LEVEL_OWNER or facts["valid"] != "active"
+                         or facts["superseded_by"] or facts["layer"] not in {core_memory.DECISION, core_memory.RULE}):
+            problems.append(f"{ref} 不是仍有效的主人决定或约定")
         else:
             found.append({"ref": ref, "kind": "memory", "level": facts["level"], "layer": facts["layer"],
                           "part": facts["part"] or "", "text": cut(row.get("text"), 200), "applies": facts["applies"]})
@@ -521,21 +639,83 @@ def ground_row(found) -> str:
     return f"答了（依据 {'、'.join(tags[:2])}{f' 等 {len(found)} 条' if len(found) > 2 else ''}）："
 
 
-def answer(env, app, ctx, chat, project, answers, event_id, found=()) -> dict:
+def reviewed_question(state, project, token):
+    if not isinstance(token, str) or not re.fullmatch("[0-9a-f]{16}", token):
+        raise ValueError("请用交给你审阅的原题编号。")
+    row = read_object(question_path(state, token))
+    if (not triage.held(row) or row.get("token") != token or row.get("steward", {}).get("id") != project["id"]
+            or triage.of(row).get("project") != project["id"] or row.get("chat_id") != project["chat_id"]
+            or triage.of(row).get("answering") or row["steward"]["risk"] or review_failure(state, row, time.time())):
+        raise ValueError("原题不在你的有效审阅范围内，或已转给主人。")
+    return row
+
+
+def settled_review(state, record):
+    """只在原题确认收到回答或关闭后记账/发回执。原生题交给进程、等待确认时都不是已答。"""
+    owner = record.get("steward")
+    if not isinstance(owner, dict):
+        return
+    status = record.get("status")
+    token = str(record.get("token") or "")
+    if not token:
+        return
+    if status == "answered":
+        if record.get("delivery_state") == "awaiting_ack":
+            return
+        if record.get("response_kind") == "feedback":
+            detail = f"{summary(record)} → 补充说明：{cut(str(record.get('feedback') or ''), ROW)}"
+        else:
+            detail = summary(record, record.get("answers"))
+        line = f"「{owner.get('project_name') or '原专项'}」 · {detail}"
+        if triage.state(record) == triage.HELD and triage.of(record).get("answering"):
+            saved = update_question(question_path(state, token), lambda row:
+                                    triage.moved(row, triage.ANSWERED, by="steward", at=time.time(), answering=0)
+                                    if triage.state(row) == triage.HELD else None, expected={"answered"})
+            if saved:
+                log_row(state, owner["id"], "代答：" + line, token=token, topic=record["topic_id"], kind="answered",
+                        evidence=triage.of(saved).get("evidence") or (), source=owner)
+        elif triage.state(record) == triage.ESCALATED:
+            reviewer = projects.read_record(state, owner["id"])
+            if (reviewer.get("state") == projects.ACTIVE and not reviewer.get("expired")
+                    and owner.get("project_key") in reviewer.get("coordinating", ())):
+                project_lead.add_receipt(state, owner["id"], "owner_said", "主人已在原题回复：" + line,
+                                         thread=record["topic_id"], receipt_id="answer-" + token)
+    elif status in {"cancelled", "superseded", "set_aside"} and triage.state(record) == triage.ESCALATED:
+        reviewer = projects.read_record(state, owner["id"])
+        if (reviewer.get("state") == projects.ACTIVE and not reviewer.get("expired")
+                and owner.get("project_key") in reviewer.get("coordinating", ())):
+            how = {"cancelled": "已取消", "superseded": "已收起（话题提出了新问题）", "set_aside": "主人暂不处理"}[status]
+            line = f"「{owner.get('project_name') or '原专项'}」 · {summary(record)}（{how}）"
+            project_lead.add_receipt(state, owner["id"], "owner_said", "原题状态更新：" + line,
+                                     thread=record["topic_id"], receipt_id="closed-" + token)
+
+
+def answer(env, app, ctx, chat, project, answers, event_id, found=(), *, token="", evidence=None) -> dict:
     """project_answer: the newest held question of the topic ``ctx`` answered as the owner would, with NOTE as its 补充说明
     (``ground_note`` when it stands on grounds, ``found``: ``grounds``'s, also kept on its 分流记录 row). ValueError says what
     does not fit (the answer is not sent then, and the question stays held)."""
     state = Path(env.state_dir)
     lock_ctx = SimpleNamespace(history_path=topic_file(state, ctx.topic_id).parent / "history.jsonl")
     with topic_lock(lock_ctx):
-        cur_proj = projects.topic_project(state, ctx.topic_id)
-        if cur_proj is None or cur_proj.role != projects.MEMBER or cur_proj.id != project["id"]:
-            raise ValueError("这个话题现在已经不在这个专项里了，不能替主人答题。")
-        rows = [item for item in held_questions(state, {ctx.topic_id}) if triage.of(item[1]).get("project") == project["id"]]
-        if not rows:
-            raise ValueError("这个话题现在没有交给你的问题（可能已经转给主人，或超过 3 分钟了）。")
-        path, record = rows[-1]
-        fields = answer_fields(record, answers, ground_note(found))
+        if "coordinating" in project:
+            record = reviewed_question(state, project, token)
+            if record["topic_id"] != ctx.topic_id or project_gates.tradeoff(record["questions"]):
+                raise ValueError("不能代答方向、承诺或优先级取舍，请按原题转给主人。")
+            path = question_path(state, token)
+            source = projects.read_record(state, record["steward"]["project_key"])
+            found = grounds(env, source, evidence, strict=True)
+        else:
+            cur_proj = projects.topic_project(state, ctx.topic_id)
+            if cur_proj is None or cur_proj.role != projects.MEMBER or cur_proj.id != project["id"]:
+                raise ValueError("这个话题现在已经不在这个专项里了，不能替主人答题。")
+            rows = [item for item in held_questions(state, {ctx.topic_id}) if triage.of(item[1]).get("project") == project["id"]]
+            if not rows:
+                raise ValueError("这个话题现在没有交给你的问题（可能已经转给主人，或超过 3 分钟了）。")
+            path, record = rows[-1]
+        note = ground_note(found)
+        if record.get("steward"):
+            note = note.replace("负责人替主人", record["steward"]["name"] + "替主人", 1)
+        fields = answer_fields(record, answers, note)
         now = time.time()
 
         def claim(row):
@@ -545,6 +725,10 @@ def answer(env, app, ctx, chat, project, answers, event_id, found=()) -> dict:
                 return None
             if _answering_active(row, now):
                 return None
+            if row.get("steward"):
+                if not token or row["questions"] != record["questions"] or review_failure(state, row, now):
+                    return None
+                return {**row, "triage": {**triage.of(row), "answering": now, "event": event_id, "evidence": found}}
             return {**row, "display_pending": False, "triage": {**triage.of(row), "answering": now}}
 
         taken = update_question(path, claim)
@@ -553,11 +737,24 @@ def answer(env, app, ctx, chat, project, answers, event_id, found=()) -> dict:
     try:
         app.questions.submit_answer(ctx, chat, record["token"], fields, event_id)
     except Exception as exc:
-        escalate(env, taken, "负责人的回答没有送出：" + cut(str(exc), 80), by="error")
+        if record.get("steward") and isinstance(exc, AnswerIncomplete):
+            update_question(path, lambda row: {**row, "triage": {**triage.of(row), "answering": 0}}
+                            if triage.held(row) and triage.of(row).get("event") == event_id else None)
+            raise ValueError(f"没有提交：{exc}") from exc
+        who = record["steward"]["name"] if isinstance(record.get("steward"), dict) and record["steward"].get("name") else "负责人"
+        escalate(env, taken, f"{who}的回答没有送出：" + cut(str(exc), 80), by="error")
         if isinstance(exc, AnswerIncomplete):
             raise ValueError(f"没有提交：{exc}") from exc
         raise ValueError(f"回答没有送出，问题已转给主人：{cut(str(exc), 80)}") from exc
     saved = read_object(path)
+    if record.get("steward"):
+        settled_review(state, saved)
+        status = saved["status"]
+        if status == "submitting" or saved.get("delivery_state") == "awaiting_ack":
+            status = "pending"
+        if status not in {"answered", "pending", "uncertain"}:
+            raise ValueError("原题已关闭，没有代答。")
+        return {"label": record["steward"]["project_name"], "status": status, "line": summary(saved, saved.get("answers"))}
     if saved.get("status", "pending") == "pending":
         # The task process that asked has the answer in its inbox and has not said it took it: the question stays the lead's
         # (``answering``), and the sweep settles it, or hands it to the owner when it never landed.

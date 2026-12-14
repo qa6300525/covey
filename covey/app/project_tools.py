@@ -476,7 +476,7 @@ def ask_question(raw, index) -> dict:
 def pending_asks(state_dir, topic) -> list:
     """The lead's questions still waiting for the owner in its topic ``topic`` (origin ASK_ORIGIN), oldest first."""
     records = sorted((record for _, record in directory_store(Path(state_dir) / "questions").query(topic_id=topic, status="pending")
-                      if record.get("origin") == ASK_ORIGIN),
+                      if record.get("origin") == ASK_ORIGIN and not triage.held(record)),
                      key=lambda record: (int(record.get("job_id") or 0), record.get("created_at") or 0))
     return [dict(question) for record in records for question in record.get("questions") or () if isinstance(question, dict)]
 
@@ -810,6 +810,12 @@ def project_checklist(env, request):
 def held_topic(env, request, record):
     """(app, context, chat) of the member topic ``thread`` names; ValueError saying why not."""
     chat = env.chat()
+    if "coordinating" in record:
+        row = triage_flow.reviewed_question(env.state_dir, record, request.args.get("token"))
+        target = triage_flow.question_target(env, row)
+        if not target or chat != row["chat_id"]:
+            raise ValueError("原问题现场不可用。")
+        return *target, chat
     found = butler_topics.find_topic(env, chat, request.args.get("thread"))
     if isinstance(found, str):
         raise ValueError(found)
@@ -824,7 +830,8 @@ def project_answer(env, request):
     or ``evidence`` given, its grounds are checked first (app/triage.py grounds): none of the owner's that still holds, and
     nothing is answered (the question stays held; the refusal says to escalate)."""
     pid, record = lead(env, request)
-    if not triage.enabled():
+    reviewing = "coordinating" in record
+    if not reviewing and not triage.enabled():
         return reply(False, TRIAGE_OFF)
     active(record, "替主人答题")
     try:
@@ -832,16 +839,23 @@ def project_answer(env, request):
     except ValueError as exc:
         return reply(False, str(exc))
     found = []
-    if turn_source.enabled() or "evidence" in request.args:
+    if not reviewing and (turn_source.enabled() or "evidence" in request.args):
         try:
             found = triage_flow.grounds(env, record, request.args.get("evidence"))
         except ValueError as exc:
             return reply(False, f"没有替主人答：{exc}", refused="evidence")
     try:
-        done = triage_flow.answer(env, app, ctx, chat, record, request.args.get("answers"), f"lead-{request.id}", found)
+        extra = {"token": request.args["token"], "evidence": request.args.get("evidence")} if reviewing else {}
+        done = triage_flow.answer(env, app, ctx, chat, record, request.args.get("answers"), f"lead-{request.id}", found, **extra)
     except ValueError as exc:
         return reply(False, str(exc))
     acted(env, pid, request, "answer")
+    if reviewing:
+        if done["status"] == "pending":
+            return reply(True, "已提交代答并等待原任务确认送达，请勿重复提交。", status="pending")
+        if done["status"] != "answered":
+            return reply(False, "回答尚未确认送达，请勿重复提交。", status=done["status"])
+        return reply(True, f"已回填原题并记下依据：{done['line']}", status="answered")
     if done["status"] == "uncertain":
         return reply(False, f"{done['label']} 的回答已保存，但送达状态未确认：先用 topic_read 核对，别再答一次。", status="uncertain")
     if done["status"] == "pending":
@@ -853,18 +867,34 @@ def project_answer(env, request):
 def project_escalate(env, request):
     """Hand the member topic's held question to the owner now, with ``why`` on the card (app/triage.py escalate)."""
     pid, record = lead(env, request)
-    if not triage.enabled():
+    reviewing = "coordinating" in record
+    if not reviewing and not triage.enabled():
         return reply(False, TRIAGE_OFF)
     why = text_of(request.args, "why", limit=120)
     # Optional, for the card the owner reads on a phone (cards/question_cards.py ``lead_notes``); absent: the card as before.
     extra = {key: " ".join(str(request.args.get(key) or "").split())[:limit]
              for key, limit in (("context", 120), ("recommend", 100), ("if_not", 120))}
     extra = {key: value for key, value in extra.items() if value}
+    if reviewing:
+        try:
+            row = triage_flow.reviewed_question(env.state_dir, record, request.args.get("token"))
+        except ValueError as exc:
+            return reply(False, str(exc))
+        labels = {" ".join(str(o.get("label") or "").split())[:100]
+                  for q in row.get("questions") or () if isinstance(q, dict)
+                  for o in q.get("options") or () if isinstance(o, dict)}
+        if len(extra) != 3 or extra["recommend"] not in labels:
+            return reply(False, "请写清跨专项判断、推荐选项原文和不选的代价。")
+        sent = triage_flow.escalate(env, row, why, by="steward", project=pid, skip_answering=True, **extra)
+        if sent:
+            acted(env, pid, request, "escalate")
+        return reply(sent, "原题已转给主人。" if sent else "未确认发卡，请核对原题。", sent=sent)
     try:
         app, ctx, chat = held_topic(env, request, record)
     except ValueError as exc:
         return reply(False, str(exc))
-    rows = triage_flow.held_questions(env.state_dir, {ctx.topic_id})
+    rows = [(path, row) for path, row in triage_flow.held_questions(env.state_dir, {ctx.topic_id})
+            if not row.get("steward") and triage.of(row).get("project") == pid]
     if not rows:
         return reply(False, "这个话题现在没有交给你的问题（可能已经转给主人，或超过 3 分钟了）。")
     sent = [triage_flow.escalate(env, row, why, by="lead", **extra) for _, row in rows]

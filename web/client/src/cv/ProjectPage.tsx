@@ -15,6 +15,7 @@ import { Head } from './Head';
 import { setProjectRail, useUi } from './store';
 import { DurValue, Pill, Tile, useTick } from './ui';
 import { haltWords, isHalted, isPinnedProject, leadOf, metrics, ownTopics, projectNote, projectPill, toneCounts, withProjectPinIntents, type ProjectMetrics } from './projectData';
+import { stewardTakenKeys } from './stewardQuestions';
 import { ProjectLaneButton, ProjectPinButton, useCanPinProject, useCanSwitchProjectLane, useProjectPinIntents } from './PinBits';
 import { TopicBadge } from './RoleAvatar';
 import { ProjectOps } from './V34Bits';
@@ -49,8 +50,11 @@ const ProjectTabs: React.FC<{ base: string; view: View; mobile?: boolean; rail?:
 };
 
 /** 手机：标签下面一行——一条按状态排的色条、按状态的话题数（要紧的上色）、token。电脑上的五块磁贴在手机上占一屏的一成、还会折行，开张至今和等你的平均在报告里 */
-const MetricLine: React.FC<{ m: ProjectMetrics; topics: SnapshotTopic[] }> = ({ m, topics }) => {
-  const tones: ToneKey[] = topics.map(listTone);
+const MetricLine: React.FC<{ m: ProjectMetrics; topics: SnapshotTopic[]; taken: Set<string> }> = ({ m, topics, taken }) => {
+  const tones: ToneKey[] = topics.map((t: SnapshotTopic): ToneKey => {
+    const tone = listTone(t);
+    return taken.has(t.key) && tone === 'waiting' ? 'running' : tone;
+  });
   return (
     <div className="pm-line">
       <ToneBar tones={tones} />
@@ -64,10 +68,13 @@ const MetricLine: React.FC<{ m: ProjectMetrics; topics: SnapshotTopic[] }> = ({ 
 };
 
 /** 电脑：紧凑单行指标带（把原 100px 五块大磁贴浓缩为 30px 一行，完整大磁贴保留在「报告」标签页） */
-const MetricBar: React.FC<{ m: ProjectMetrics; topics: SnapshotTopic[] }> = ({ m, topics }) => {
+const MetricBar: React.FC<{ m: ProjectMetrics; topics: SnapshotTopic[]; taken: Set<string> }> = ({ m, topics, taken }) => {
   const now: number = useTick(30000);
-  const tones: ToneKey[] = topics.map(listTone);
-  const waiting: number = topics.filter(isWaiting).length;
+  const tones: ToneKey[] = topics.map((t: SnapshotTopic): ToneKey => {
+    const tone = listTone(t);
+    return taken.has(t.key) && tone === 'waiting' ? 'running' : tone;
+  });
+  const waiting: number = topics.filter((t: SnapshotTopic) => isWaiting(t) && !taken.has(t.key)).length;
   return (
     <div className="pm-bar">
       <ToneBar tones={tones} />
@@ -172,8 +179,14 @@ const ProjectPage: React.FC = () => {
   const view: View = asked === 'rail' && (desktop || !lead) ? 'chat' : asked;
   const railOpen: boolean = ui.projectRail;
   const m: ProjectMetrics = metrics(rep, p, topics);
-  // 专项的胶囊：话题里最急的那件（话题按列表的颜色读，和专项一览、侧栏一致）；都不急时是专项自己的状态，灰色
-  const { tone: pillTone, text: pillText } = projectPill(p, topics.map(listTone), lead);
+  const taken: Set<string> = stewardTakenKeys(snap.questions);
+  const ownTones: ToneKey[] = topics.map((t: SnapshotTopic): ToneKey => {
+    const tone = listTone(t);
+    return taken.has(t.key) && tone === 'waiting' ? 'running' : tone;
+  });
+  const leadForPill: SnapshotTopic | undefined = lead && taken.has(lead.key) ? undefined : lead;
+  // 专项的胶囊：话题里最急的那件（已由幕僚长接管的题不重复标在原专项上）；都不急时是专项自己的状态，灰色
+  const { tone: pillTone, text: pillText } = projectPill(p, ownTones, leadForPill);
   const started: string = m.startedAt ? `${new Date(m.startedAt * 1000).toDateString() === new Date().toDateString() ? '今天' : shortTime(m.startedAt).split(' ')[0]} ${hhmm(m.startedAt)} 起` : '';
   const selTopic: string | undefined = rest.startsWith('/t/') ? decodeURIComponent(rest.slice(3)) : undefined;
   const pinBtn = canPinProject || isPinnedProject(p) ? <ProjectPinButton p={p} className="btn sm a-hpin" label /> : null;
@@ -219,7 +232,7 @@ const ProjectPage: React.FC = () => {
       />
       {isHalted(p) ? <HaltBar key={p.key} p={p} /> : !desktop ? <ProjectOps key={p.key} p={p} wrap /> : null}
       {desktop ? null : <ProjectTabs base={base} view={view} mobile rail={!!lead} />}
-      {view === 'chat' && !lead && !desktop ? null : view === 'report' || view === 'rail' ? null : desktop ? <MetricBar m={m} topics={topics} /> : <MetricLine m={m} topics={topics} />}
+      {view === 'chat' && !lead && !desktop ? null : view === 'report' || view === 'rail' ? null : desktop ? <MetricBar m={m} topics={topics} taken={taken} /> : <MetricLine m={m} topics={topics} taken={taken} />}
       <div style={{ display: 'flex', flex: 1, minHeight: 0, marginTop: desktop || view === 'report' || view === 'rail' ? 0 : 4 }}>
         {view === 'graph' ? (
           <ProjectGraph p={p} topics={topics} lead={lead} m={m} />

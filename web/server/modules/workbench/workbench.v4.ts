@@ -4,8 +4,11 @@ import {
   FAILURE_ACTIONS,
   FAILURE_HOWS,
   RECOVER_ACTIONS,
+  type AnsweredReview,
+  type AnsweredReviewSource,
   type FailureAction,
   type OwnerSendDraft,
+  type QuestionSteward,
   type SessionHealth,
   type SessionNext,
   type SettingsAsks,
@@ -491,4 +494,73 @@ export function asksOf(v: unknown): SettingsAsks | undefined {
   const stuck: number | undefined = n(d.stuck);
   if (waiting === undefined || stopped === undefined || stuck === undefined) return undefined;
   return { waiting, stopped, stuck };
+}
+
+const clipText = (v: unknown, max: number): string => {
+  const s: string = str(v).trim();
+  return s ? Array.from(s).slice(0, max).join('') : '';
+};
+
+const safeKey = (v: unknown): string => {
+  const s: string = str(v).trim();
+  return s && s.length <= 128 && /^[\w:-]+$/u.test(s) ? s : '';
+};
+
+/** 幕僚长接管问题的元信息：缺少关键键或形状不对时当没有（兼容旧记录） */
+export function stewardOf(v: unknown): QuestionSteward | undefined {
+  if (!isObj(v)) return undefined;
+  const d: Record<string, unknown> = obj(v);
+  const id: string = safeKey(d.id);
+  const projectKey: string = safeKey(d.project_key);
+  if (!id || !projectKey) return undefined;
+  const out: QuestionSteward = {
+    id,
+    name: clipText(d.name, 40),
+    project_key: projectKey,
+    project_name: clipText(d.project_name, 120),
+    lead: d.lead === true,
+    risk: clipText(d.risk, 80),
+  };
+  for (const k of ['why', 'context', 'recommend', 'if_not'] as const) {
+    const val: string = clipText(d[k], 300);
+    if (val) out[k] = val;
+  }
+  return out;
+}
+
+/** 幕僚长按据代答留痕列表：旧快照缺字段或形状畸形时静默省略 */
+export function answeredReviewsOf(v: unknown): AnsweredReview[] | undefined {
+  if (!Array.isArray(v)) return undefined;
+  const out: AnsweredReview[] = [];
+  for (const raw of v.slice(0, 50)) {
+    if (!isObj(raw)) continue;
+    const d: Record<string, unknown> = obj(raw);
+    const token: string = safeKey(d.token);
+    const topicKey: string = safeKey(d.topic_key);
+    if (!token || !topicKey || !isObj(d.source)) continue;
+    const srcRaw: Record<string, unknown> = obj(d.source);
+    const srcProj: string = safeKey(srcRaw.project_key);
+    if (!srcProj) continue;
+    const source: AnsweredReviewSource = {
+      id: safeKey(srcRaw.id),
+      name: clipText(srcRaw.name, 40),
+      project_key: srcProj,
+      project_name: clipText(srcRaw.project_name, 120),
+      lead: srcRaw.lead === true,
+      ...(clipText(srcRaw.risk, 80) ? { risk: clipText(srcRaw.risk, 80) } : {}),
+    };
+    const atVal: number | undefined = finite(d.at);
+    const grounds: string[] = Array.isArray(d.grounds)
+      ? d.grounds.map((g: unknown) => clipText(g, 300)).filter(Boolean).slice(0, 20)
+      : [];
+    out.push({
+      token,
+      topic_key: topicKey,
+      source,
+      at: atVal !== undefined && atVal > 0 ? atVal : 0,
+      text: clipText(d.text, 400),
+      grounds,
+    });
+  }
+  return out.length ? out : undefined;
 }

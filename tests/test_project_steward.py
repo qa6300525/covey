@@ -1,4 +1,4 @@
-"""幕僚长：只协调本人交办的专项，不取得代答、派活或重开权限。"""
+"""幕僚长：只协调本人交办的专项，不取得派活或重开权限。"""
 from __future__ import annotations
 
 import json
@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from covey.app import butler_tools, lane_routing, native_questions, project_end, project_sorter, steward, tidy_apply, tidy_facts
-from covey.app import project_lead, project_loop, project_members
+from covey.app import butler_handoff, project_lead, project_loop, project_members, web_ops
 from covey.backends.codex import appserver
 from covey.core import butler, butler_mcp, butler_settings, project_checklist, project_proposals as proposals, projects
 from covey.core.checkpoint import read_checkpoint
@@ -95,12 +95,51 @@ class EnrolTest(UpCase):
             write_topic(self.state, topic_id=topic, chat_id=chat, harness_id="claude",
                         project=projects.project_field(pid, projects.LEAD))
         words = steward.room_instruction(self.state, chat, topics, "来跟进 和 正常推进")
+        with self.assertRaisesRegex(ValueError, "交办说明"):
+            steward.room_instruction(self.state, chat, topics, "尽快在周三前收工")
+        # 疑问/否定/暂缓不能误报为“交办说明格式错”
+        for refused in ("先别跟进，正常推进", "要不要跟进？", "先暂停一下"):
+            with self.assertRaisesRegex(ValueError, "请明确交办"):
+                steward.room_instruction(self.state, chat, topics, refused)
+        # 进度短语在保留原条件前同样被接受，且管理页 8 条预置短语全部通过校验
+        self.assertIn("保留原验收标准", steward.room_instruction(self.state, chat, topics, "来跟进，正常推进，保留原验收标准"))
+        for preset in ("正常推进", "按计划推进", "稳步推进", "本周内收口", "周五前交付", "盯紧进度", "及时反馈进展", "有风险及时提醒"):
+            self.assertTrue(steward.room_instruction(self.state, chat, topics, f"跟进，{preset}").startswith("幕僚长跟进"))
+        self.assertTrue(steward.room_instruction(self.state, chat, topics, "跟进，正常推进、本周内收口").startswith("幕僚长跟进"))
         upsert_job_record(self.state, "main-job", user_text=words, prompt_text=words + "\n\n交办说明：正常推进")
         args = dict(project=True, title="本周收口", prompt="正常推进", coordinate=ids)
         self.assertTrue(self.start("pills", **args)["ok"])
         with self.assertRaises(ValueError):
             steward.room_instruction(self.state, chat, topics, "帮忙跟进、本周内收口")
         self.assertFalse(self.start("again", **args)["ok"])
+
+    def test_busy_butler_checks_the_original_directive_not_the_progress_note(self):
+        chat = self.env.chat()
+        ids = pair(self.state, chat)
+        topics = [projects.lead_topic_id(chat, pid) for pid in ids]
+        for pid, topic in zip(ids, topics):
+            write_topic(self.state, topic_id=topic, chat_id=chat, project=projects.project_field(pid, projects.LEAD))
+        words = steward.room_instruction(self.state, chat, topics, "来跟进和本周内收口")
+        prompt = words + butler_handoff.STEWARD_NOTE + "本周内收口"
+        for merged in (False, True):
+            key = "busy-" + str(merged)
+            upsert_job_record(self.state, key, user_text="在忙", prompt_text="在忙" + (butler_handoff.MERGED + prompt if merged else ""))
+            write_json(self.state / "interaction-deliveries" / (key + ".json"),
+                       {"job_key": key, "status": "sent", "merged": merged, "mid": "web-extra", "text": prompt,
+                        "requeue": {"text": words, "prompt": prompt}})
+            extra = butler_handoff.asked(self.state, key).only(2)
+            self.assertEqual(extra.words, words)
+            self.assertIn("本周内收口", extra.full[0])
+            self.assertEqual(list(steward.assign(self.state, chat, ids, extra.words)), ids)
+        self.assertEqual(butler_handoff.supplement_words(prompt, prompt), prompt)
+        # 异常 requeue=None 与 merged 条数不齐时不崩且正确剥离
+        upsert_job_record(self.state, "busy-null", user_text="在忙", prompt_text="在忙" + butler_handoff.MERGED + prompt)
+        write_json(self.state / "interaction-deliveries" / "busy-null-1.json",
+                   {"job_key": "busy-null", "status": "sent", "merged": True, "mid": "m1", "text": "旧补充", "requeue": None})
+        write_json(self.state / "interaction-deliveries" / "busy-null-2.json",
+                   {"job_key": "busy-null", "status": "sent", "merged": True, "mid": "m2", "text": prompt,
+                    "requeue": {"text": words, "prompt": prompt}})
+        self.assertEqual(butler_handoff.asked(self.state, "busy-null").only(2).words, words)
 
     def test_mention_in_exclusion_is_not_a_grant(self):
         ids = pair(self.state, self.env.chat())
@@ -164,13 +203,25 @@ class CoordinationTest(ToolsCase):
         scope = steward.assign(self.state, CHAT, self.ids_in_scope, WORDS)
         projects.update(self.state, PID, lambda data: data.update(coordinating=scope))
 
+    def test_pause_reports_the_delegation_not_an_ordinary_project(self):
+        self.enrol()
+        ops = mock.Mock()
+        ops.owned_project.return_value = self.reload()
+        ops.topic.side_effect = ValueError
+        self.assertEqual(web_ops.Ops.project_stop(ops, self.state, CHAT, {}, {}), "已暂停本次跟进")
+        self.assertEqual(self.reload()["state"], projects.PAUSED)
+        ops.owned_project.return_value = self.reload()
+        with self.assertRaisesRegex(ValueError, "本次跟进已经是暂停的"):
+            web_ops.Ops.project_stop(ops, self.state, CHAT, {}, {})
+
     def test_only_the_steward_sees_coordination_and_it_cannot_take_over(self):
         self.enrol()
         env = {butler.STATE_ENV: str(self.state), butler.LEAD_ENV: PID, "COVEY_PROJECT_TRIAGE": "1"}
         tools = {tool["name"] for tool in butler_mcp.tool_list(env)}
         self.assertIn("project_coordinate", tools)
         self.assertIn("project_ask", tools)
-        self.assertFalse({"project_topic_start", "topic_read", "project_answer"} & tools)
+        self.assertFalse({"project_topic_start", "topic_read"} & tools)
+        self.assertTrue({"project_answer", "project_escalate"} <= tools)
         env[butler.LEAD_ENV] = self.ids_in_scope[0]
         ordinary = {tool["name"] for tool in butler_mcp.tool_list(env)}
         self.assertNotIn("project_coordinate", ordinary)

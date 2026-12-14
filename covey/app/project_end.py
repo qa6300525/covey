@@ -125,8 +125,10 @@ def lead_asks(state_dir, record) -> list:
     lead_topic, chat = str(record.get("lead_topic_id") or ""), str(record.get("chat_id") or "")
     if not (lead_topic and chat):
         return []
+    from covey.core import triage
+
     rows = directory_store(Path(state_dir) / "questions").query(topic_id=lead_topic, chat_id=chat, status="pending")
-    return sorted((row for _, row in rows),
+    return sorted((row for _, row in rows if not triage.held(row)),
                   key=lambda row: (int(row.get("job_id") or 0), row.get("created_at") or 0))
 
 

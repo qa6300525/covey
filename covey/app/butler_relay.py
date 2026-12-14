@@ -250,7 +250,7 @@ def mirror_questions(delivery, *, quiet=False):
                                                                     topic_id=job_field(job, "topic_id"), status="pending")
     shown = False
     for _, record in rows:
-        if record.get("mirror_message_id") or delivery.questions.display.mirror(ctx, record, output, job=job, quiet=quiet):
+        if record.get("steward") or record.get("mirror_message_id") or delivery.questions.display.mirror(ctx, record, output, job=job, quiet=quiet):
             shown = True
     return shown
 

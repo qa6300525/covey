@@ -59,6 +59,27 @@ test('要你处理：管家和负责人的题算进等你，可能卡住算，�
   assert.deepEqual([...P.stoppedSet(a)], ['T2']);
 });
 
+test('幕僚长接管原题在 asks 总账里只计 1 次、不双计', () => {
+  const swSnap = {
+    ...snap,
+    projects: [
+      project('p_src'),
+      project('p_sw', { is_steward: true, coordinating: ['p_src'], coordinating_count: 1 }),
+    ],
+    topics: [
+      topic('lead-p_sw', { kind: 'lead', number: 0, project_key: 'p_sw', tone: 'running', state: '在做' }),
+      topic('T88', { project_key: 'p_src', tone: 'waiting', board: 'waiting', state: '等你' }),
+    ],
+    questions: [{
+      ...question('T88'),
+      steward: { id: 'p_sw', name: '子房', project_key: 'p_src', project_name: '专项p_src', lead: false, risk: '部署' },
+    }],
+  };
+  const a = P.asks(swSnap, NOW);
+  assert.deepEqual(a.waiting.map((t) => t.key), ['T88']);
+  assert.equal(P.askCounts(a).waiting, 1);
+});
+
 test('看板、侧栏、手机标签栏都用这一个函数，不再各数各的', () => {
   const src = (f) => readFileSync(join(CV, f), 'utf8');
   for (const f of ['Board.tsx', 'Shell.tsx']) assert.match(src(f), /\basks\(/u, `${f} 没用 projectData.ts 的 asks`);
@@ -142,10 +163,10 @@ test('专项顺序固定：按开专项的时间、新开的在前，话题有�
   // 进展变了（updated_at、状态）顺序照旧
   const moved = [{ ...a, updated_at: NOW, status: '等你' }, { ...b, updated_at: NOW - 99999, status: '在做' }, c, old, same];
   assert.deepEqual(keys(moved), ['pb', 'pd', 'pc', 'pa', 'pz']);
-  // 三处排专项只用 byProjectStart，不再按“要紧程度、最近动静”（rank、last）排
+  // 三处排专项只用 byProjectStart（或其封装 projectGroups），不再按“要紧程度、最近动静”（rank、last）排
   for (const f of ['Shell.tsx', 'ProjectsPage.tsx', 'Board.tsx']) {
     const src = readFileSync(join(CV, f), 'utf8');
-    assert.match(src, /byProjectStart\(/u, `${f} 没用 byProjectStart`);
+    assert.match(src, /(?:byProjectStart|projectGroups)\(/u, `${f} 没用 byProjectStart/projectGroups`);
     assert.doesNotMatch(src, /\.sort\([^\n]*\b(?:rank|last)\b[^\n]*\)/u, `${f} 还在按 rank 或 last 排专项`);
   }
 });

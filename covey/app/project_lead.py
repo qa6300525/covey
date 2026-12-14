@@ -33,7 +33,7 @@ from pathlib import Path
 
 from covey.app import project_context, steward
 from covey.app.prompts import project_memory_lines
-from covey.app.triage_view import pack_block
+from covey.app.triage_view import pack_block, review_block
 from covey.core import (board_read, butler, collab, devices, model_health, project_checklist, project_library,
                         project_memory, projects, role_rules, topic_first, triage)
 from covey.core import memory as core_memory
@@ -45,7 +45,7 @@ from covey.core.locks import resource_lock
 from covey.core.state import epoch_seconds, read_for_write, read_object, write_json
 from covey.core.statuses import ENDED, RUNNING
 from covey.core.text import cut, kept_lines, last_line, stamp  # noqa: F401  (last_line: app/project_loop.py)
-from covey.core.topics import topic_file, topic_label, topic_title
+from covey.core.topics import load_topic, move_topic_message, topic_file, topic_label, topic_title
 from covey.core.trace_store import has_compaction_step
 from covey.core.turn_words import RESULTS, UNSET_PHASES
 from covey.core.web_sync import PREFIX as WEB_PREFIX
@@ -728,7 +728,7 @@ def state_pack(state_dir, record, key, *, full, receipts=None, since=None, redac
         library = library_index(state_dir, record["id"])
         if library:
             out.append("资料库：\n" + "\n".join(f"- {line}" for line in library))
-    held = pack_block(state_dir, record)  # COVEY_PROJECT_TRIAGE=1: the questions held for the lead, else nothing.
+    held = review_block(state_dir, record, owner_word_lines) if record.get("coordinating") else pack_block(state_dir, record)
     if held:
         out.append(held)
     asked = asks_block(state_dir, record)
@@ -929,3 +929,21 @@ def read_only_pack(state_dir, record, *, redacted=False) -> str:
     """The lead's state pack (``state_pack``, whole) as a 协作 consult of the lead reads it: its receipts peeked
     (``peek_receipts``), never taken, so the lead's next turn reads them all the same."""
     return state_pack(state_dir, record, "", full=True, receipts=peek_receipts(state_dir, record["id"]), redacted=redacted)
+
+
+def lead_target(env, record):
+    """(app, context) of the project's lead topic, or None when its topic.json cannot be read or its Harness has no app here.
+    ``Topics.target`` gives none for a lead (its Traits row is not a card target), and the lead's topic.json has no root
+    message to address it by: the context comes from an alias of the Bridge's own, ``project-lead-<id>``, never a Feishu
+    message's id, that belongs to the lead (the way app/butler_tracks.py ``enter`` gets a track's)."""
+    state, chat, lead = Path(env.state_dir), str(record.get("chat_id") or ""), str(record.get("lead_topic_id") or "")
+    try:
+        topic = load_topic(state, lead)
+    except (OSError, ValueError):
+        return None
+    app = env.topics.apps.get(topic.get("harness_id"))
+    if app is None or topic.get("chat_id") != chat:
+        return None
+    alias = projects.LEAD_ALIAS_PREFIX + str(record["id"])
+    move_topic_message(state, lead, chat, alias)
+    return app, app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": alias})

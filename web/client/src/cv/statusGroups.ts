@@ -2,6 +2,8 @@
 import type { QuestionView, SnapshotProject, SnapshotResponse, SnapshotTopic, TidyProposal } from '@shared/api.interface';
 import type { Asks } from './projectData';
 import { byNumberDesc } from './lib';
+import { leadName } from './room';
+import { stewardPath, stewardRole } from './stewardQuestions';
 import { splitTitle } from './topicText';
 import { STOPPING_WORD } from './opWords';
 
@@ -88,21 +90,42 @@ export function foldRecoverButtons<T extends { primary: boolean }>(
   };
 }
 
-type Snap = Pick<SnapshotResponse, 'topics' | 'projects' | 'questions'>;
+type Snap = Pick<SnapshotResponse, 'topics' | 'projects' | 'questions'> & Partial<Pick<SnapshotResponse, 'steward_name'>>;
 
-const topicTo = (t: SnapshotTopic): string =>
-  t.kind === 'butler' ? '/butler' : t.kind === 'lead' && t.project_key ? `/projects/${encodeURIComponent(t.project_key)}` : `/topics/${encodeURIComponent(t.key)}`;
+const topicTo = (t: SnapshotTopic, p: SnapshotProject | undefined, q?: QuestionView): string => {
+  if (q?.steward) return stewardPath(q.steward.id);
+  if (t.kind === 'butler') return '/butler';
+  if (t.kind === 'lead' && t.project_key) return p?.is_steward ? stewardPath(p.key) : `/projects/${encodeURIComponent(t.project_key)}`;
+  return `/topics/${encodeURIComponent(t.key)}`;
+};
 
 function row(t: SnapshotTopic, tone: GroupTone, snap: Snap, qBy: Map<string, QuestionView>): StatusRow {
   const p: SnapshotProject | undefined = snap.projects.find((x: SnapshotProject) => x.key === t.project_key);
-  const kind = t.kind === 'butler' ? 'butler' : t.kind === 'lead' ? 'lead' : 'topic';
-  const title: string = kind === 'butler' ? '管家' : kind === 'lead' ? `${p?.title ?? '专项'} · 负责人` : t.title;
   const q: QuestionView | undefined = qBy.get(t.key);
+  const stewardAsk = tone === 'waiting' && q?.steward ? q.steward : undefined;
+  const stewardProj: SnapshotProject | undefined = stewardAsk
+    ? snap.projects.find((x: SnapshotProject) => x.key === stewardAsk.id)
+    : undefined;
+  const kind = t.kind === 'butler' ? 'butler' : t.kind === 'lead' || stewardAsk ? 'lead' : 'topic';
+  const title: string = stewardAsk
+    ? stewardRole(q, snap)
+    : kind === 'butler'
+      ? '管家'
+      : kind === 'lead'
+        ? (p?.is_steward ? leadName(p.title, true, snap) : `${p?.title ?? '专项'} · 负责人`)
+        : t.title;
   const phase: string = t.progress?.phase ?? '';
   let sub: string;
   let since: number | undefined = t.updated_at;
   if (tone === 'waiting') {
-    sub = q?.questions[0]?.question ? `要你定：${q.questions[0].question}` : '在等你';
+    const askText = q?.questions[0]?.question ? `要你定：${q.questions[0].question}` : '在等你';
+    if (stewardAsk) {
+      const riskPrefix = stewardAsk.risk ? '高危确认 · ' : '';
+      const srcSuffix = stewardAsk.project_name ? ` · 来源 ${stewardAsk.project_name}` : '';
+      sub = `${riskPrefix}${askText}${srcSuffix}`;
+    } else {
+      sub = askText;
+    }
     since = q?.asked_at ?? t.updated_at;
   } else if (tone === 'stopped') {
     sub = `停住了：${t.latest_failure ? splitTitle(t.latest_failure.title)[0] : '上一轮没做完'}`;
@@ -115,14 +138,32 @@ function row(t: SnapshotTopic, tone: GroupTone, snap: Snap, qBy: Map<string, Que
     since = undefined;
   }
   const plan: string | undefined = tone === 'running' && t.progress?.plan_total ? `${t.progress.plan_done ?? 0}/${t.progress.plan_total}` : undefined;
-  return { key: t.key, to: topicTo(t), kind, tone, title, sub, number: kind === 'topic' ? t.number ?? null : null, avatar: kind === 'lead' ? p?.avatar : undefined, since, plan };
+  return {
+    key: t.key,
+    to: topicTo(t, p, stewardAsk ? q : undefined),
+    kind,
+    tone,
+    title,
+    sub,
+    number: kind === 'topic' ? t.number ?? null : null,
+    avatar: stewardAsk ? stewardProj?.avatar : kind === 'lead' ? p?.avatar : undefined,
+    since,
+    plan,
+  };
 }
 
 export function statusGroups(a: Asks & { proposals?: TidyProposal[] }, snap: Snap, running: SnapshotTopic[]): StatusGroups {
   const qBy = new Map<string, QuestionView>(snap.questions.filter((q: QuestionView) => q.state === 'open').map((q: QuestionView) => [q.topic_key, q]));
   const halted: StatusRow[] = a.projects.map((p: SnapshotProject): StatusRow => ({
-    key: `p:${p.key}`, to: `/projects/${encodeURIComponent(p.key)}`, kind: 'project', tone: 'stopped', title: p.title,
-    sub: `停住了：${p.status_reason || '已自动暂停'}`, number: null, avatar: p.avatar, since: p.updated_at,
+    key: `p:${p.key}`,
+    to: p.is_steward ? stewardPath(p.key) : `/projects/${encodeURIComponent(p.key)}`,
+    kind: 'project',
+    tone: 'stopped',
+    title: p.is_steward ? leadName(p.title, true, snap) : p.title,
+    sub: `停住了：${p.status_reason || '已自动暂停'}`,
+    number: null,
+    avatar: p.avatar,
+    since: p.updated_at,
   }));
   const proposals: StatusRow[] = (a.proposals ?? []).map((p: TidyProposal): StatusRow => ({
     key: `tidy:${p.id}`, to: '/board', kind: 'tidy', tone: 'waiting', title: '整理专项',

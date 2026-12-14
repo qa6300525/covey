@@ -500,7 +500,7 @@ STEWARD_TOOLS = (
          "text": {"type": "string", "description": "必要事实、可逆的下一步和需核对的结果"}}}},
 )
 STEWARD_NAMES = frozenset({"project_coordinate", "project_goal", "project_note", "project_ask", "project_ask_close",
-                           "project_checklist", "project_finish"})
+                           "project_checklist", "project_finish", "project_answer", "project_escalate"})
 PROJECT_NAMES = tuple(tool["name"] for tool in PROJECT_TOOLS + TRIAGE_TOOLS + CHECKLIST_TOOLS + TOPIC_FIRST_TOOLS + STEWARD_TOOLS)
 LEAD_ASK_TOOL = "project_ask"
 
@@ -513,6 +513,21 @@ def with_evidence(tool) -> dict:
     return {**tool, "description": tool["description"] + EVIDENCE_NOTE,
             "input_schema": {**schema, "required": [*schema["required"], "evidence"],
                              "properties": {**schema["properties"], "evidence": EVIDENCE}}}
+
+
+def review_tool(tool):
+    answering = tool["name"] == "project_answer"
+    fields = with_evidence(tool)["input_schema"]["properties"]
+    params = {"token": {"type": "string", "description": "交给你审阅的原题编号"},
+              **{k: v for k, v in fields.items() if k != "thread"}}
+    if not answering:
+        params["context"] = {"type": "string", "description": "你的跨专项判断"}
+        params["recommend"] = {"type": "string", "description": "推荐选项的原文"}
+        params["if_not"] = {"type": "string", "description": "不选推荐项的代价"}
+    return {"name": tool["name"],
+            "description": ("仅用来源专项有效的主人依据逐题代答，不替主人做取舍或授权。" if answering
+                            else "就原题给主人发一张问题卡，附跨专项判断、推荐选项和不选的代价。"),
+            "input_schema": {"type": "object", "required": list(params), "properties": params}}
 
 
 RENAMED_TOOLS = {"project_thread_start": "project_topic_start", "project_thread_send": "project_topic_send"}
@@ -628,7 +643,7 @@ def lead_tools(environ=None) -> tuple:
         pid = cenv.get(LEAD_ENV, "", environ)
         if state and pid and "coordinating" in projects.read_record(state, pid):
             allowed = PROJECT_TOOLS + (CHECKLIST_TOOLS if collab else ())
-            return STEWARD_TOOLS + tuple(tool for tool in allowed if tool["name"] in STEWARD_NAMES)
+            return STEWARD_TOOLS + tuple(map(review_tool, TRIAGE_TOOLS)) + tuple(tool for tool in allowed if tool["name"] in STEWARD_NAMES)
     tools = PROJECT_TOOLS
     if environ is not None and str(cenv.get(AUTOWAKE_ENV, "", environ)).strip() != "1":
         tools = tuple({**tool, "description": tool["description"].replace(WOKEN, NOT_WOKEN)}

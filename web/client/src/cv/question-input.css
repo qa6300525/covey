@@ -686,3 +686,83 @@
     padding: 6px 10px 0;
   }
 }
+
+/* ---- 幕僚长来问元信息（高危提醒、来源与现场链接、审阅建议） ---- */
+.cv .sw-asks .qh {
+  flex-wrap: wrap;
+}
+.cv .qc .qc-fold {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.cv .q-sw-tag {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  white-space: nowrap;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--fail) 16%, transparent);
+  color: var(--fail);
+  font-size: 11px;
+  font-weight: 600;
+}
+.cv .q-sw-meta {
+  display: grid;
+  gap: 6px;
+  margin: 6px 0 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
+  background: var(--s1);
+  font-size: 12.5px;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.cv .q-sw-risk {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--fail) 35%, transparent);
+  background: color-mix(in srgb, var(--fail) 10%, transparent);
+  color: var(--fail);
+  font-size: 12px;
+  font-weight: 600;
+}
+.cv .nb-sw-risk {
+  margin: 4px 0 2px;
+}
+.cv .nb-sw-advice {
+  margin: 2px 0 0;
+  overflow-wrap: anywhere;
+}
+.cv .q-sw-src {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 10px;
+  color: var(--t2);
+}
+.cv .q-sw-scene {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  color: var(--accent-t);
+  font-weight: 500;
+  text-decoration: none;
+}
+.cv .q-sw-scene:hover {
+  text-decoration: underline;
+}
+.cv .q-sw-advice {
+  display: grid;
+  gap: 3px;
+  padding-top: 6px;
+  border-top: 1px solid var(--line);
+}
+.cv .q-sw-advice p {
+  margin: 0;
+}

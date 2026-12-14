@@ -1,15 +1,17 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { Check, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Paperclip, Plus } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { ArrowUpRight, Check, ChevronDown, ChevronLeft, ChevronRight, CircleHelp, Paperclip, Plus, ShieldAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { UPLOAD_MAX_FILES, type OutboxView, type QuestionItem, type QuestionOption, type QuestionView, type SayFile } from '@shared/api.interface';
 import { peerUrlForTopic } from '@client/src/api/peer';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { newOpId, useSendOutbox } from '@client/src/hooks/use-workbench';
+import { newOpId, useSendOutbox, useSnapshot } from '@client/src/hooks/use-workbench';
 import { errorText } from '@client/src/lib/workbench-format';
 import { useAttachments } from './attachments';
 import { NEWLINE_KEY, SEND_KEY } from './composerText';
 import { opWords } from './opWords';
 import { QuestionAttachmentStrip, QuestionEditor, QuestionMoreMenu } from './QuestionInput';
+import { stewardRole, stewardSceneHref, stewardSourceLabel } from './stewardQuestions';
 import {
   answerDraftSignature,
   attachmentSummaryText,
@@ -394,6 +396,41 @@ const QuestionWaitBadge: React.FC<{ askedAt?: number | null }> = ({ askedAt }) =
   return <span className="t3 qc-wait" data-testid="question-wait-duration">· {label}</span>;
 };
 
+/** 幕僚长来问元信息：高危提醒、来源专项/话题、一键「查看现场」与审阅建议 */
+const StewardQuestionMeta: React.FC<{ question: QuestionView }> = ({ question }) => {
+  const { data: snap } = useSnapshot();
+  const sw = question.steward;
+  if (!sw) return null;
+  const role: string = stewardRole(question, snap);
+  const source: string = stewardSourceLabel(question.topic_key, sw, snap?.topics);
+  const sceneHref: string = stewardSceneHref(question.topic_key, sw);
+  const hasAdvice: boolean = !!(sw.why || sw.context || sw.recommend || sw.if_not);
+  return (
+    <div className="q-sw-meta" data-testid="steward-question-meta">
+      {sw.risk ? (
+        <div className="q-sw-risk" role="alert" data-testid="steward-risk-banner">
+          <ShieldAlert size={14} aria-hidden="true" />
+          <span>高危确认 · {sw.risk} · 仅本人拍板</span>
+        </div>
+      ) : null}
+      <div className="q-sw-src">
+        <span>来源：{source}</span>
+        <Link className="q-sw-scene" to={sceneHref} data-testid="steward-scene-link">
+          查看现场 <ArrowUpRight size={13} aria-hidden="true" />
+        </Link>
+      </div>
+      {hasAdvice ? (
+        <div className="q-sw-advice" data-testid="steward-advice">
+          {sw.why ? <p><b>{role}转给你的理由：</b>{sw.why}</p> : null}
+          {sw.context ? <p className="t3">背景：{sw.context}</p> : null}
+          {sw.recommend ? <p><b>{role}推荐：{sw.recommend}</b></p> : null}
+          {sw.if_not ? <p className="t2">不选它的代价：{sw.if_not}</p> : null}
+        </div>
+      ) : null}
+    </div>
+  );
+};
+
 /** 话题页与大厅里的问题面板（UI-B1）：多题分步标签、180ms 自动跳下题、折叠背景说明、卡内输入与零 SQL 跨节点附图、乐观折叠失败回弹。 */
 export const QuestionPanel: React.FC<{
   form: QuestionForm;
@@ -415,6 +452,7 @@ export const QuestionPanel: React.FC<{
   onExpanded,
 }) => {
   const desktop: boolean = useIsDesktop();
+  const { data: snap } = useSnapshot();
   const [folded, setFolded] = useState<boolean>(false);
   const [peekToken, setPeekToken] = useState<string>('');
   const [noteOpenToken, setNoteOpenToken] = useState<string>('');
@@ -640,6 +678,9 @@ export const QuestionPanel: React.FC<{
     );
   }
 
+  const sw = question.steward;
+  const headLabel: string = sw ? `${stewardRole(question, snap)}来问 · 要你定` : '等你 · 要你定';
+
   if (folded) {
     return (
       <button
@@ -651,7 +692,8 @@ export const QuestionPanel: React.FC<{
         style={{ display: 'flex', alignItems: 'center', gap: 8, width: '100%', cursor: 'pointer', color: 'var(--wait)', fontSize: 12, textAlign: 'left' }}
       >
         <CircleHelp style={{ width: 14, height: 14 }} />
-        <span>等你 · 要你定 · 展开</span>
+        <span>{headLabel} · 展开</span>
+        {sw?.risk ? <span className="q-sw-tag">高危</span> : null}
         {question.asked_at ? <QuestionWaitBadge askedAt={question.asked_at} /> : null}
         <span className="t3" style={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
           {question.questions[0]?.question ?? ''}
@@ -698,7 +740,8 @@ export const QuestionPanel: React.FC<{
 
       <div className="qh">
         <CircleHelp />
-        等你 · 要你定
+        {headLabel}
+        {sw?.risk ? <span className="q-sw-tag">高危</span> : null}
         {multiQ ? <span className="t3">· {stepIdx + 1} / {totalQ} 题</span> : null}
         {question.asked_at ? <QuestionWaitBadge askedAt={question.asked_at} /> : null}
         <span style={{ flex: 1 }} />
@@ -724,6 +767,8 @@ export const QuestionPanel: React.FC<{
           </button>
         )}
       </div>
+
+      <StewardQuestionMeta question={question} />
 
       {multiQ ? (
         <div className="q-steps" role="tablist" aria-label="题目步骤" data-testid="question-stepper">
