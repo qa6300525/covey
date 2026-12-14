@@ -382,6 +382,29 @@ const doneSnap = {
 const leadBox = (key, extra = {}) => ({ room: { lead: { key, project: 'p3' } }, topicKey: key, canPick: false, picks: [], integrator: null, ...extra });
 const ctxOf = (s, extra = {}) => ({ quote: null, snap: s, butler: B, collabs: [], ...extra });
 
+test('活跃幕僚长专项页自引走本话题直达，不转大厅或协作', () => {
+  const quote = { key: 'reply', topic_key: L3, seq: 4, who: '幕僚长', text: '上次进展' };
+  const context = (change = {}) => ctxOf({
+    ...snap, projects: [...snap.projects, { key: 'p3', lead_topic_key: L3, is_steward: true, status: '在做', coordinating_count: 2, ...change }],
+  }, { quote });
+  for (const status of ['在做', '等你']) {
+    const input = C.boxInput(leadBox(L3), context({ status }));
+    const p = C.plan(input);
+    assert.deepEqual([p.blocked, p.route.to, p.topicKey], ['', DIRECT, L3]);
+    assert.deepEqual(C.sayPayload('继续', [], input, p), {
+      text: '> 引用 幕僚长：\n> 上次进展\n\n继续', quote: { topic_key: L3, seq: 4 },
+    });
+  }
+  const input = C.boxInput(leadBox(L3), context());
+  for (const change of [{ where: 'room', here: null }, { here: L1 }, { quote: { ...quote, topic_key: L1 } },
+    { quote: { ...quote, collab: 'c1' } }, { picks: [L3] }, { picks: [L1] }, { integrator: L1 }]) {
+    assert.ok(C.plan({ ...input, ...change }).blocked);
+  }
+  for (const change of [{ expired: true }, { coordinating_count: 0 }, { status: '做完' }, { status: '停住' }]) {
+    assert.ok(C.plan(C.boxInput(leadBox(L3), context(change))).blocked);
+  }
+});
+
 test('做完的专项不在成员栏：原来负责人对话找不到它，没点人就交给了管家（复现 14:59 那句）', () => {
   assert.ok(!R.members(doneSnap).some((m) => m.key === L3));
   // 旧的输入：找不到固定的负责人 → 当成大厅没点人 → route 给 DESK，发件行的 topic_key 是管家

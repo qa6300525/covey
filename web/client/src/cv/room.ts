@@ -71,6 +71,7 @@ export const leadName = (title: string, steward = false): string => steward
   : `${title || '专项'} 负责人`;
 
 export const activeProject = (p: SnapshotProject): boolean => !p.expired && (p.status === '在做' || p.status === '等你');
+export const activeSteward = (p: SnapshotProject): boolean => !!p.is_steward && activeProject(p) && !!p.coordinating_count;
 
 export function members(snap: SnapshotResponse | undefined): Member[] {
   if (!snap) return [];
@@ -78,7 +79,7 @@ export function members(snap: SnapshotResponse | undefined): Member[] {
   if (snap.butler_key) out.push({ key: snap.butler_key, kind: 'butler', name: '管家', project: '', dim: false });
   const projects: SnapshotProject[] = [...snap.projects].sort((a: SnapshotProject, b: SnapshotProject) => (a.started_at ?? 0) - (b.started_at ?? 0));
   for (const p of projects) {
-    if (p.is_steward && p.lead_topic_key && activeProject(p) && p.coordinating_count) {
+    if (p.lead_topic_key && activeSteward(p)) {
       out.push({ key: p.lead_topic_key, kind: 'lead', name: leadName(p.title, true), project: p.key, dim: false,
         stewardHint: `跟进 ${p.coordinating_count} 个专项` });
     }

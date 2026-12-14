@@ -52,6 +52,35 @@ test('胶囊交办走管家，保留否定和疑问原文，不能把普通话�
   assert.ok(C.plan({ ...input, integrator: L1 }).blocked);
 });
 
+test('交办缺名单时不补指令，带附件时在发送前提示，手写名单仍能交办', () => {
+  const entry = R.STEWARD_ENTRY;
+  const file = { id: 'one', name: '清单.txt', mime: 'text/plain' };
+  for (const picks of [[entry], [entry, L1], [entry, L1, L1]]) {
+    const raw = picks.map((key) => M.mentionToken(key, C.nameOf(key, snap, B))).join(' ');
+    const input = base(C.syncPicks(base(), raw));
+    const payload = C.sayPayload(raw, [], input, C.plan(input));
+    assert.equal(payload.text, '');
+    assert.match(C.stewardSendError(input, payload.text, []), /请再 @ 至少 2 个/u);
+  }
+  const full = base({ picks: [entry, L1, L2] });
+  assert.match(C.stewardSendError(full, '跟进', [file]), /不带附件/u);
+  assert.equal(C.stewardSendError(full, '幕僚长跟进', []), '');
+  assert.equal(C.stewardSendError(base({ picks: [entry] }), '幕僚长跟进「甲」「乙」', []), '');
+  assert.equal(C.stewardSendError(base({ picks: [L1] }), '', [file]), '');
+  const invalid = base({ picks: [entry, L1, 'k586'] });
+  assert.equal(C.sayPayload('', [], invalid, C.plan(invalid)).text, '');
+});
+
+test('话题页候选不含交办入口或活跃幕僚长，普通负责人和其他话题仍可见', () => {
+  const active = { key: 's', lead_topic_key: 'ls', title: '排期', status: '在做', is_steward: true, coordinating_count: 2 };
+  for (const data of [snap, { ...snap, projects: [...snap.projects, active] }]) {
+    const list = C.candidates(data, ['k586']);
+    assert.ok(!list.some((c) => [R.STEWARD_ENTRY, 'ls', 'k586'].includes(c.key)));
+    assert.ok(list.some((c) => c.key === L1) && list.some((c) => c.key === 'k505'));
+    assert.ok(C.candidates(data).some((c) => C.memberGroup(c) === '幕僚长'));
+  }
+});
+
 test('已有幕僚长只能单独直达，不参加多人协作或汇总', () => {
   const data = { ...snap, projects: [...snap.projects, { key: 's', lead_topic_key: 'ls', title: '排期', status: '在做', is_steward: true, coordinating_count: 2 }] };
   const list = C.searchCandidates(C.candidates(data), '幕僚长');

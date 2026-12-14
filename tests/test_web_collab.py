@@ -114,11 +114,21 @@ class StewardTest(CollabCase):
         self.assertEqual(json.loads(self.heard[1]["content"])["text"], words)
         self.assertEqual((len(self.heard), self.gateway.calls, self.app.queued), (3, [], []))
 
+    def test_pills_keep_only_whitelisted_instructions(self):
+        for i, words in enumerate(("保留原验收标准", "跟进，保留原验收标准", "幕僚长跟进，保留原验收标准",
+                                   "请让幕僚长跟进：保留原验收标准", "跟进。")):
+            self.assertEqual(self.say(f"keep{i}", BUTLER, room=True, text=words, to=self.picks)[0], "done", words)
+            sent = json.loads(self.heard[-1]["content"])["text"]
+            suffix = "" if words == "跟进。" else "，保留原验收标准"
+            self.assertEqual(sent, f"幕僚长跟进「{PID}」「{self.pid}」{suffix}")
+            self.assertEqual(list(steward.assign(self.state, CHAT, [PID, self.pid], sent)), [PID, self.pid])
+
     def test_entry_is_not_authority_to_infer_or_replace_a_list(self):
         for i, to in enumerate((self.picks[:1], self.picks[:2])):
             self.assertEqual(self.say(f"more{i}", BUTLER, room=True, text="幕僚长跟进", to=to),
                              ("failed", "请再 @ 至少 2 个在做的专项负责人（或写明「专项A」「专项B」）来交办"))
-        for i, text in enumerate(("先别开", "跟进吗", "暂缓", "只是问问方案", "幕僚长跟进「迁移账单」「看板」？",
+        for i, text in enumerate(("先别开", "跟进，先别开", "保留原验收标准但先别开", "可以吗？", "跟进？",
+                                  "跟进吗", "暂缓", "只是问问方案", "幕僚长跟进「迁移账单」「看板」？",
                                   "幕僚长跟进「迁移账单」「看板」，先别做", "幕僚长跟进「迁移账单」「其他」")):
             self.assertEqual(self.say(f"discussion{i}", BUTLER, room=True, text=text, to=self.picks)[0], "failed", text)
         for i, extra in enumerate(({"room": False}, {"quote": {"topic_key": OTHER}}, {"integrator": self.first},
@@ -142,6 +152,20 @@ class StewardTest(CollabCase):
         self.assertEqual(self.say("cancelled", BUTLER, room=True, text="跟进", to=self.picks)[0], "failed")
         self.assertEqual((self.heard, self.gateway.calls), ([], []))
 
+    def test_steward_quote_is_direct_only_on_its_own_page(self):
+        projects.update(self.state, PID, lambda r: r.update(coordinating={self.pid: "sig"}))
+        quote = {"topic_key": self.first, "seq": 1}
+        self.assertEqual(self.say("self", self.first, text="接着说", quote=quote)[0], "done")
+        for i, (topic, extra) in enumerate(((TOPIC, {}), (self.first, {"room": True}),
+                                            (self.first, {"quote": {"topic_key": OTHER}}),
+                                            (self.first, {"quote": {**quote, "collab": "c1"}}),
+                                            (self.first, {"to": [self.first]}), (self.first, {"to": [OTHER]}),
+                                            (self.first, {"integrator": OTHER}), (self.first, {"models": ["test"]}))):
+            state, message = self.say(f"mixed{i}", topic, text="接着说", **{"quote": quote, **extra})
+            self.assertEqual(state, "failed", extra)
+            self.assertIn("幕僚长", message)
+        self.assertEqual((self.heard, self.gateway.calls, self.app.queued), ([], [], [(self.first, "web-self", "接着说")]))
+
     def test_active_steward_is_visible_and_direct_only(self):
         projects.update(self.state, PID, lambda r: r.update(coordinating={self.pid: "sig", "other": "sig"}))
         self.sync.push_once()
@@ -157,6 +181,7 @@ class StewardTest(CollabCase):
                                     {"state": projects.ACTIVE, "expired": True}, {"expired": False, "coordinating": {}})):
             projects.update(self.state, PID, lambda r: r.update(fields))
             self.assertEqual(self.say(f"old{i}", self.first, room=True, text="继续", to=[self.first])[0], "failed")
+            self.assertEqual(self.say(f"old-quote{i}", self.first, text="继续", quote={"topic_key": self.first})[0], "failed")
         self.assertEqual((self.heard, self.gateway.calls, self.app.queued), ([], [], [(self.first, "web-direct", "进展如何？")]))
 
 

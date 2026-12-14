@@ -255,8 +255,10 @@ class Ops:
             return self.tell_butler(chat, row, steward.room_instruction(state, chat, targets, text))
         if not text and not files:
             raise ValueError("话是空的")
-        if integrator or quote:
-            for key in [*picked, integrator, quote.get("topic_key")]:
+        self_quote = (quote.get("topic_key") == topic and topic != steward.ENTRY and payload.get("room") is not True
+                      and not picked and not integrator and not quote.get("collab") and not payload.get("models"))
+        if (integrator or quote) and not self_quote:
+            for key in [topic, *picked, integrator, quote.get("topic_key")]:
                 if key and (key == steward.ENTRY or "coordinating" in projects.lead_record(state, key, chat)):
                     raise ValueError("幕僚长只接受单独点名，不参与话题协作")
         raw_models = payload.get("models")
@@ -268,7 +270,7 @@ class Ops:
         if is_butler_root(topic, chat):
             return self.tell_butler(chat, row, self.attach(state, topic, text, files))
         lead = projects.lead_record(state, topic, chat)
-        if picked and "coordinating" in lead and (
+        if (picked or self_quote) and "coordinating" in lead and (
                 not lead["coordinating"] or lead.get("expired") or lead["state"] != projects.ACTIVE):
             raise ValueError("这位幕僚长已不在跟进，请刷新后重新点名")
         app = self.lead_app(state, lead) if lead else self.topic(state, chat, topic)[0]

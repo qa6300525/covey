@@ -11,7 +11,7 @@ import {
   ASK_LIVE, ASK_WORDS, BUTLER, COLLAB, COLLAB_WORDS, DESK, DIRECT, IN_TOPIC, LEAD, REFUSED, ROOM, ROUTER, TOPIC, route,
   type Participant, type QuoteOf, type Route,
 } from '@shared/collab';
-import { activeProject, leadName, members, STEWARD_ENTRY, type Member, type RoomTurn } from './room';
+import { activeProject, activeSteward, leadName, members, STEWARD_ENTRY, type Member, type RoomTurn } from './room';
 import { mentionKeys, plainMentions, stripMentionsText } from './mention';
 
 /** 点名框里的一位：参与者 + 界面上的名字 */
@@ -87,11 +87,11 @@ export function nameOf(key: string, snap: SnapshotResponse | undefined, butler: 
   return full && t.number ? `T${t.number} ${t.title}` : tNo(t);
 }
 
-/** 能点名的：管家、没结束的专项的负责人（成员栏那几位），再是普通话题（最近动过的在前）；except 里的不列（话题页里的自己） */
-export function candidates(snap: SnapshotResponse | undefined, except: readonly string[] = []): Candidate[] {
+/** 大厅可点名所有成员；话题页传入本页的话题，排除自己和仅限大厅的幕僚长。 */
+export function candidates(snap: SnapshotResponse | undefined, here: readonly string[] = []): Candidate[] {
   if (!snap) return [];
-  const skip = new Set<string>(except);
-  const out: Candidate[] = members(snap).filter((m: Member) => !skip.has(m.key)).map((m: Member): Candidate => {
+  const skip = new Set<string>(here);
+  const out: Candidate[] = members(snap).filter((m: Member) => !skip.has(m.key) && (!here.length || !m.stewardHint)).map((m: Member): Candidate => {
     const avatar: string | undefined = m.kind === 'lead' ? snap.projects.find((p: SnapshotProject) => p.key === m.project)?.avatar : undefined;
     return { key: m.key, role: m.kind === 'butler' ? BUTLER : LEAD, project: m.project, name: m.name, title: '', dim: m.dim, state: '',
       ...(m.stewardHint ? { stewardHint: m.stewardHint } : {}), ...(avatar ? { avatar } : {}) };
@@ -196,6 +196,10 @@ export function boxInput(
   ctx: Pick<PlanInput, 'quote' | 'snap' | 'butler' | 'collabs'>,
 ): PlanInput {
   const lead: string = box.room?.lead?.key || '';
+  // 固定负责人页也传 room.lead；幕僚长页的引用按本话题校验，不凭空多加一次点名。
+  if (lead && ctx.quote && ctx.snap?.projects.some((p) => p.lead_topic_key === lead && p.is_steward)) {
+    return { where: 'topic', here: lead, picks: box.picks, integrator: box.integrator, ...ctx };
+  }
   return {
     where: box.room ? 'room' : 'topic',
     here: box.room ? null : box.topicKey,
@@ -240,6 +244,8 @@ function routeOf(input: PlanInput, integrator: string | null): Route | null {
   }
 }
 
+const MORE_PROJECTS = '请再 @ 至少 2 个在做的专项负责人（或写明「专项A」「专项B」）来交办';
+
 /** 这句话交给谁、谁汇总、输入框上写什么、payload 带不带 integrator */
 export function plan(input: PlanInput): Plan {
   const name = (k: string): string => nameOf(k, input.snap, input.butler);
@@ -253,11 +259,15 @@ export function plan(input: PlanInput): Plan {
     if (input.where !== 'room' || quote || chosen || !input.butler) return refuse('请在大厅单独交办幕僚长，不带引用或汇总方');
     const targets = picks.filter((k: string) => k !== STEWARD_ENTRY).map(lead);
     if (targets.some((p) => !p || p.is_steward || !activeProject(p))) return refuse('只能交办在做的普通专项负责人');
-    const line = targets.length >= 2 ? '交给管家核对名单，创建幕僚长' : '请再 @ 至少 2 个在做的专项负责人（或写明「专项A」「专项B」）来交办';
+    const line = targets.length >= 2 ? '交给管家核对名单，创建幕僚长' : MORE_PROJECTS;
     return { ...empty, route: route({ where: ROOM }), topicKey: input.butler, line, title: line };
   }
   const steward = (k: string | null | undefined): boolean => !!k && (k === STEWARD_ENTRY || !!lead(k)?.is_steward);
-  if (steward(chosen) || steward(quote?.topic_key) || (picks.some(steward) && (picks.length > 1 || chosen || quote || input.where !== 'room'))) {
+  const here = input.here ? lead(input.here) : undefined;
+  const selfQuote = input.where === 'topic' && here && activeSteward(here) && quote && quote.topic_key === input.here
+    && !quote.collab && !picks.length && !chosen;
+  if (steward(chosen) || (picks.some(steward) && (picks.length > 1 || chosen || quote || input.where !== 'room'))
+    || (!selfQuote && (steward(quote?.topic_key) || (here?.is_steward && (quote || chosen || picks.length))))) {
     return refuse('幕僚长只接受单独点名，不参与话题协作');
   }
   const r: Route | null = routeOf(input, input.integrator);
@@ -346,7 +356,8 @@ export function sayPayload(raw: string, files: SayFile[], input: PlanInput, p: P
   const q: QuoteRef | null = input.quote;
   const entry = input.picks.includes(STEWARD_ENTRY);
   const direct = input.picks.length === 1 && input.snap?.projects.some((x) => x.lead_topic_key === input.picks[0] && x.is_steward);
-  const text = entry ? stripMentionsText(raw) || '幕僚长跟进' : direct ? stripMentionsText(raw) : plainMentions(raw);
+  let text = entry || direct ? stripMentionsText(raw) : plainMentions(raw);
+  if (entry && !text && !p.blocked && input.picks.length >= 3) text = '幕僚长跟进';
   return {
     text: quoted(text, q),
     ...(input.where === 'room' ? { room: true } : {}),
@@ -355,6 +366,12 @@ export function sayPayload(raw: string, files: SayFile[], input: PlanInput, p: P
     ...(p.integrator ? { integrator: p.integrator } : {}),
     ...(q ? { quote: { topic_key: q.topic_key, ...(q.seq ? { seq: q.seq } : {}), ...(q.collab && p.collab ? { collab: q.collab } : {}) } } : {}),
   };
+}
+
+export function stewardSendError(input: PlanInput, body: string, files: SayFile[]): string {
+  if (!input.picks.includes(STEWARD_ENTRY)) return '';
+  if (files.length) return '请不带附件交办幕僚长';
+  return !body || input.picks.length === 2 ? MORE_PROJECTS : '';
 }
 
 /** 发出去的话在大厅里写交给了谁：“→ T5 汇总 · 协助 T7、夜航改版 负责人” */

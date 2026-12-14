@@ -78,16 +78,17 @@ def room_instruction(state, chat, topics, text):
         ids.append(lead["id"])
     if len(ids) == 1:
         raise ValueError(MORE)
-    if text in ("", "跟进", "幕僚长跟进", "请跟进", "请幕僚长跟进"):
+    if "「" not in text:
         if not ids:
             raise ValueError(MORE)
+        rest = re.sub(r"^(?:请)?(?:让)?(?:幕僚长)?跟进", "", text.strip()).lstrip(" ，,：:；;、。.")
         text = "幕僚长跟进" + "".join(f"「{pid}」" for pid in ids)
+        if rest:
+            text += "，" + rest
     elif text.startswith("「"):
         text = "幕僚长跟进" + text
     elif text.startswith("跟进"):
         text = "幕僚长" + text
-    elif not ids and "「" not in text:
-        raise ValueError(MORE)
     named_targets(state, chat, text, ids or None)
     return text
 

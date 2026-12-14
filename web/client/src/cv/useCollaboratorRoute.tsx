@@ -26,7 +26,7 @@ import {
 import { clearMentionEnv, onMentionRequest, setMentionEnv } from './MentionNode';
 import type { Trigger } from './RichText';
 import {
-  boxInput, candidates, fixedTo, knownKey, mentionInfo, plan as planSay, quoted, sayPayload, searchCandidates, strayed, syncPicks,
+  boxInput, candidates, fixedTo, knownKey, mentionInfo, plan as planSay, quoted, sayPayload, searchCandidates, stewardSendError, strayed, syncPicks,
   type Candidate, type Group, type MentionInfo, type Plan, type PlanInput, type QuoteRef,
 } from './collab';
 
@@ -168,7 +168,7 @@ export function useCollaboratorRoute({
   const planRef = useRef<PlanInput>(planInput);
   planRef.current = planInput;
   const sayPlan: Plan = planSay(planInput);
-  const cands: Candidate[] = useMemo(() => (canRoomPick ? candidates(snap, here ? [here] : []) : []), [canRoomPick, snap, here]);
+  const cands: Candidate[] = useMemo(() => (canRoomPick ? candidates(snap) : []), [canRoomPick, snap]);
   const found: Candidate[] | null = canRoomPick && trigger ? searchCandidates(cands, trigger.query) : null;
   const infoOf = (k: string): MentionInfo => {
     if (isModelMention(k)) {
@@ -356,6 +356,11 @@ export function useCollaboratorRoute({
     }
     const payload: Record<string, unknown> = sayPayload(raw, files, planInput, sayPlan);
     const body: string = typeof payload.text === 'string' ? payload.text : '';
+    const error = stewardSendError(planInput, body, files);
+    if (error) {
+      toast.error(error);
+      return false;
+    }
     const target: string | null = sayPlan.topicKey;
     if (!target || (!body && !files.length)) return false;
     const id: string = newOpId();
