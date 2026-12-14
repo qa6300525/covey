@@ -99,20 +99,21 @@ def room_instruction(state, chat, topics, text):
         ids.append(lead["id"])
     if len(ids) == 1:
         raise ValueError(MORE)
-    profile = butler_settings.load(state).steward_profile
     if "「" not in text:
         if not ids:
             raise ValueError(MORE)
+        profile = butler_settings.load(state).steward_profile
         prefix = re.match(rf"^(?:请)?(?:让)?(?P<role>{role_pattern(profile.name)})?跟进", text.strip())
         rest = (text.strip()[prefix.end():] if prefix else text).lstrip(" ，,：:；;、。.")
-        role = prefix["role"] if prefix and prefix["role"] else profile.title
+        # 只对手写称呼检查重名，胶囊已明确选中角色。
+        role = prefix["role"] if prefix and prefix["role"] else "幕僚长"
         text = role + "跟进" + "".join(f"「{pid}」" for pid in ids)
         if rest:
             text += "，" + rest
     elif text.startswith("「"):
-        text = profile.title + "跟进" + text
+        text = "幕僚长跟进" + text
     elif text.startswith("跟进"):
-        text = profile.title + text
+        text = "幕僚长" + text
     named_targets(state, chat, text, ids or None)
     return text
 

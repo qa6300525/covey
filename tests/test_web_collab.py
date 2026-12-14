@@ -129,7 +129,14 @@ class StewardTest(CollabCase):
         self.assertEqual(len(self.heard), 4)
         projects.create(self.state, projects.new_record(chat_id=CHAT, name="军师"))
         self.assertEqual(self.say("conflict", BUTLER, room=True, text="军师跟进", to=self.picks)[0], "failed")
+        self.assertEqual(self.say("written", BUTLER, room=True, text="军师跟进「迁移账单」「看板」", to=self.picks)[0], "failed")
         self.assertEqual(self.say("standard", BUTLER, room=True, text="幕僚长跟进", to=self.picks)[0], "done")
+        for i, text in enumerate(("", "跟进", "保留原计划", "「迁移账单」「看板」", "跟进「迁移账单」「看板」")):
+            with self.subTest(text=text):
+                self.assertEqual(self.say(f"implicit{i}", BUTLER, room=True, text=text, to=self.picks)[0], "done")
+                sent = json.loads(self.heard[-1]["content"])["text"]
+                self.assertTrue(sent.startswith("幕僚长跟进"))
+                self.assertEqual(list(steward.assign(self.state, CHAT, [PID, self.pid], sent)), [PID, self.pid])
 
     def test_pills_keep_only_whitelisted_instructions(self):
         for i, words in enumerate(("保留原验收标准", "跟进，保留原验收标准", "幕僚长跟进，保留原验收标准",

@@ -69,7 +69,8 @@ test('大厅改名不改身份，旧称和新称都能搜，旧胶囊仍按同�
   }
   const raw = [entry, L1, L2].map((k) => M.mentionToken(k, C.nameOf(k, snap, B))).join(' ');
   const input = base({ ...C.syncPicks(base(), raw), snap: renamed });
-  assert.deepEqual(C.sayPayload(raw, [], input, C.plan(input)), { text: '子房跟进', room: true, to: [entry, L1, L2] });
+  assert.deepEqual(C.sayPayload(raw, [], input, C.plan(input)), { text: '幕僚长跟进', room: true, to: [entry, L1, L2] });
+  assert.equal(C.sayPayload(raw + '子房跟进', [], input, C.plan(input)).text, '子房跟进');
   assert.match(C.plan(input).line, /子房/u);
   assert.match(C.stewardSendError(base({ snap: renamed, picks: [entry] }), '', []), /子房/u);
   assert.equal(C.plan(base({ snap: active, picks: ['ls'] })).topicKey, 'ls');

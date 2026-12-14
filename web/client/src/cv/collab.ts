@@ -360,7 +360,7 @@ export function sayPayload(raw: string, files: SayFile[], input: PlanInput, p: P
   const entry = input.picks.includes(STEWARD_ENTRY);
   const direct = input.picks.length === 1 && input.snap?.projects.some((x) => x.lead_topic_key === input.picks[0] && x.is_steward);
   let text = entry || direct ? stripMentionsText(raw) : plainMentions(raw);
-  if (entry && !text && !p.blocked && input.picks.length >= 3) text = `${stewardName(input.snap)}跟进`;
+  if (entry && !text && !p.blocked && input.picks.length >= 3) text = '幕僚长跟进';
   return {
     text: quoted(text, q),
     ...(input.where === 'room' ? { room: true } : {}),

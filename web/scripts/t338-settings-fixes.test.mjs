@@ -4,9 +4,36 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const readWeb = (rel) => readFileSync(join(ROOT, rel), 'utf8');
+
+test('幕僚长偏好：同值保存后显示规范称呼，失败或未确认时保留草稿', async () => {
+  const src = readWeb('client/src/cv/Settings.tsx').match(/^const StewardPreferences:[\s\S]*?^\};/mu)[0];
+  const js = ts.transpileModule(src, {
+    fileName: 'Settings.tsx',
+    compilerOptions: { target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React, jsxFactory: 'element' },
+  }).outputText;
+  // 直接驱动表单的输入和点击；回读值始终相同，不触发组件重挂载。
+  let state;
+  const useState = (initial) => [state === undefined ? initial : state, (next) => { state = next; }];
+  const fields = {};
+  const element = (tag, props) => { if (tag === 'input' || tag === 'button') fields[tag] = props; };
+  const form = new Function('useState', 'element', 'Note', 'CustomSelect', 'Receipt', js + '\nreturn StewardPreferences;')(useState, element);
+  const section = { name: '子房', styles: [] };
+  for (const result of ['failed', 'late', 'done']) {
+    const render = () => form({ section, ops: { st: {}, run: async () => result } });
+    render();
+    fields.input.onChange({ target: { value: ' 子房 ' } });
+    render();
+    assert.equal(fields.button.disabled, false);
+    await fields.button.onClick();
+    render();
+    assert.equal(fields.input.value, result === 'done' ? '子房' : ' 子房 ');
+    assert.equal(fields.button.disabled, result === 'done');
+  }
+});
 
 test('T338 #1：TermsEditor 在保存 done（含词表未变化）时清空草稿', () => {
   const src = readWeb('client/src/cv/Settings.tsx');

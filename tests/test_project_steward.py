@@ -36,10 +36,11 @@ def pair(state, chat):
 class EnrolTest(UpCase):
     def test_hand_edited_name_cannot_expand_the_command(self):
         ids = pair(self.state, self.env.chat())
-        for name in ("先别", "不要幕僚长", "如何", "稍后", "如果", ".*", "军师|能否", ""):
+        for name in ("先别", "不要幕僚长", "如何", "稍后", "如果", ".*", "军师|能否", "", "子", "明天再", "无需", "子\n房"):
             write_json(butler_settings.path(self.state), {"steward": {"name": name, "persona": "非法", "model": "原模型"}})
             with self.subTest(name=name), self.assertRaises(ValueError):
-                steward.assign(self.state, self.env.chat(), ids, WORDS.replace("幕僚长", "能否" if "|" in name else name))
+                role = "能否" if "|" in name else name.replace("\n", "")
+                steward.assign(self.state, self.env.chat(), ids, WORDS.replace("幕僚长", role))
             self.assertEqual(butler_settings.load(self.state).steward.model, "原模型")
             self.assertEqual(steward.rules(self.state), steward.RULES)
         self.assertEqual(list(steward.assign(self.state, self.env.chat(), ids, WORDS)), ids)

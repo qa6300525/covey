@@ -67,16 +67,18 @@ def steward_profile(name, persona, traits, *, loading=False) -> StewardProfile:
     """网页拒绝错误字段；读取手改或旧配置时仅还原无效的那一项。"""
     if not loading and not all(isinstance(v, str) for v in (name, persona, traits)):
         raise ValueError("称呼、行事风格和补充特性都应为文字。")
-    name = _text(name).replace("\r", "").replace("\n", "")
+    name = _text(name)
     if name == "幕僚长":
         name = ""
     # 称呼会进入授权口令，不能让“先别跟进”等原本的非指令变成授权。
-    if name and (not re.fullmatch(r"[\u3400-\u4dbf\u4e00-\u9fff]{1,12}", name)
+    if name and (not re.fullmatch(r"[\u3400-\u4dbf\u4e00-\u9fff]{2,12}", name)
                  or re.search(r"管家|负责人|专项|话题|幕僚长|主人|跟进|交办|暂停|暂缓|讨论|取消|停止|"
                               r"[不别勿否吗谁]|可以|如何|怎么|何时|问问|建议|如果|假如|稍后|晚点|回头|"
-                              r"^(?:请|让|先|暂|等|再|想问|莫(?:要|让|再|$))", name)):
+                              r"无需|无须|还没|尚未|没有|禁止|拒绝|放弃|撤销|中止|终止|切莫|"
+                              r"待会|之后|以后|明天|下周|已经|正在|考虑|试试|评估|可能|也许|或许|"
+                              r"你先|想问|咱再|^(?:请|让|先|暂|等|再|莫[要让再])", name)):
         if not loading:
-            raise ValueError("称呼限十二个汉字以内，不能用角色名、指令或疑问、暂缓等措辞。")
+            raise ValueError("称呼请用 2 至 12 个连续汉字，不能用角色名、指令或有歧义的说法（如「明天」「试试」）。")
         name = ""
     persona = _text(persona)
     if persona not in STEWARD_STYLES:

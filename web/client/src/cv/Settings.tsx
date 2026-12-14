@@ -816,36 +816,41 @@ const LaneQuietSection: React.FC<{ cfg: SettingsLaneQuiet; ops: Ops }> = ({ cfg,
 
 const StewardPreferences: React.FC<{ section: NonNullable<SettingsConfigPage['steward']>; ops: Ops }> = ({ section, ops }) => {
   const { name = '', persona = '', traits = '', styles } = section;
-  const [draft, setDraft] = useState({ name, persona, traits });
+  const saved = { name, persona, traits };
+  const [edits, setEdits] = useState<typeof saved | null>(null);
+  const draft = edits ?? saved;
   const receipt = ops.st.steward_profile;
   const saving = receipt?.phase === 'saving';
   const changed = name !== draft.name || persona !== draft.persona || traits !== draft.traits;
+  const save = async (): Promise<void> => {
+    const result = await ops.run('steward_profile', { what: 'steward_profile', ...draft }, true);
+    if (result === 'done') setEdits(null);
+  };
   if (!styles) return <Note text="称呼：幕僚长 · 行事风格：标准幕僚长" />;
   return (
     <div className="st-steward">
       <div className="st-r">
         <label className="st-l" htmlFor="st-steward-name">称呼</label>
-        <input id="st-steward-name" className="st-in-t" placeholder="留空用「幕僚长」，最多十二个汉字" value={draft.name}
-          disabled={saving} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
+        <input id="st-steward-name" className="st-in-t" placeholder="留空用「幕僚长」，2 至 12 个连续汉字" value={draft.name}
+          disabled={saving} onChange={(e) => setEdits({ ...draft, name: e.target.value })} />
       </div>
       <div className="st-r">
         <span className="st-l">行事风格</span>
         <div className="st-c">
           <CustomSelect label="行事风格" options={styles} value={draft.persona} disabled={saving}
-            onPick={(value) => setDraft({ ...draft, persona: value })} />
+            onPick={(value) => setEdits({ ...draft, persona: value })} />
           <Note text={styles.find((s) => s.value === draft.persona)?.hint} />
         </div>
       </div>
       <div className="st-r">
         <label className="st-l" htmlFor="st-steward-traits">补充特性</label>
         <textarea id="st-steward-traits" className="st-ta" rows={3} placeholder="例如：先说最可能延期的专项，再列证据。"
-          value={draft.traits} disabled={saving} onChange={(e) => setDraft({ ...draft, traits: e.target.value })} />
+          value={draft.traits} disabled={saving} onChange={(e) => setEdits({ ...draft, traits: e.target.value })} />
       </div>
       <div className="st-edit">
         <span className="st-usev">偏好从下一轮生效，不改变权限和请示规则。</span>
         <span className="st-cnt st-end">{Array.from(draft.traits).length}/300</span>
-        <button type="button" className="btn sm pri" disabled={saving || !changed}
-          onClick={() => void ops.run('steward_profile', { what: 'steward_profile', ...draft }, true)}>保存偏好</button>
+        <button type="button" className="btn sm pri" disabled={saving || !changed} onClick={save}>保存偏好</button>
       </div>
       <Receipt s={receipt} />
     </div>
