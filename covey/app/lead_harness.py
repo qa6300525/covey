@@ -2,7 +2,7 @@
 
 A new lead (app/projects.py step_lead) takes, in this order, the first of these that can run it: what the butler's call
 named for it (topic_start with ``project`` true and a ``harness`` or ``model``, kept in the record's origin as ``lead``),
-the settings' (core/butler_settings.py LeadModel, the 设置 card's 专项负责人), else the butler's own (its topic.json, else
+the settings' 幕僚长 (only for that role), then 专项负责人, else the butler's own (its topic.json, else
 what its first message would write). A Harness can run a lead when it is enabled here, takes the Bridge's tools
 (core/harness.py bridge_tools: the lead's tools, and the read-only hold app/tool_limits.py puts on its turn) and, where the
 butler redacts, redacts too: the lead's 脱敏 is the butler's, and a turn that would go out unredacted does not start.
@@ -76,13 +76,11 @@ def wanted_of(value) -> dict:
     return found if found["harness"] else {}
 
 
-def binding(apps, root, call=None, settings=None) -> dict:
-    """{harness_id, model, effort, source} a new lead runs with: ``call`` (what the butler's call named for it), else
-    ``settings`` (the settings' LeadModel), each as ``wanted_of`` reads it and taken only while its Harness can run a lead
-    where the butler's topic.json ``root`` redacts or not (``runs_lead``); else ``root``'s own, the butler's. ``source``
-    says which: "call", "settings" or "butler"."""
+def binding(apps, root, call=None, settings=None, *, steward=None) -> dict:
+    """Choose the first usable explicit, steward, lead or butler binding, preserving the butler's redaction."""
     redacting = root.get(REDACTION_KEY) is True
-    for source, choice in (("call", wanted_of(call)), ("settings", wanted_of(settings))):
+    for source, value in (("call", call), ("steward", steward), ("settings", settings)):
+        choice = wanted_of(value)
         if choice and runs_lead(apps.get(choice["harness"]), redacting):
             return {"harness_id": choice["harness"], "model": choice["model"], "effort": choice["effort"], "source": source}
     return {"harness_id": str(root.get("harness_id") or ""), "model": str(root.get("model") or ""),

@@ -7,7 +7,6 @@ import copy
 import logging
 import hashlib
 import itertools
-import json
 import math
 import re
 import threading
@@ -1639,6 +1638,9 @@ class Collector:
                 "lead_topic_key": lead, "topic_keys": members, "checklist_topic_keys": checklist_topics,
                 "memory": memory, "memory_version": version, "library": library,
                 "started_at": web_pairing.moment(record.get("created_at")), "updated_at": web_pairing.moment(record.get("updated_at"))}
+            if "coordinating" in record:
+                body["is_steward"] = True
+                body["coordinating_count"] = len(record["coordinating"])
             if record.get("expired"):
                 body["expired"] = True
             pat = projects.pinned_at(record)

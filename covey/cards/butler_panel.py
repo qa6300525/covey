@@ -63,22 +63,28 @@ LEAD_HARNESS = 'bridge_main_lead_harness'
 LEAD_PROVIDER = 'bridge_main_lead_provider'
 LEAD_MODEL = 'bridge_main_lead_model'
 LEAD_EFFORT = 'bridge_main_lead_effort'
+STEWARD_HARNESS = 'bridge_main_steward_harness'
+STEWARD_PROVIDER = 'bridge_main_steward_provider'
+STEWARD_MODEL = 'bridge_main_steward_model'
+STEWARD_EFFORT = 'bridge_main_steward_effort'
 ROWS = frozenset({HARNESS, MODEL, EFFORT, PROVIDER, REDACTION, SPACE, COMPACT, TOPIC_HARNESS, TOPIC_PROVIDER, TOPIC_MODEL, TOPIC_EFFORT, TOPIC_RUN_MODE,
                   TOPIC_REDACTION, TOPIC_WORKSPACE, SUBAGENTS, MODE, REVIEW_HARNESS, REVIEW_PROVIDER,
                   REVIEW_MODEL, REVIEW_EFFORT, LEAD_HARNESS, LEAD_PROVIDER, LEAD_MODEL,
-                  LEAD_EFFORT})  # Settings-list rows: the value's ``option`` is the choice.
+                  LEAD_EFFORT, STEWARD_HARNESS, STEWARD_PROVIDER, STEWARD_MODEL, STEWARD_EFFORT})
 KINDS = ROWS | RETIRED_KINDS | {ENABLE, NOTES, SECTION}
 # 配置's sections that open one at a time (the card has room for one's options, CardKit's element budget): the view's
 # ``open`` names it, OPEN_FIRST when it names none. A closed one is its heading, 展开 and one grey line of what it holds.
 TOPIC_PART, BUTLER_PART, REVIEW_PART, LEAD_PART = 'topic', 'butler', 'review', 'lead'
-SECTIONS = {TOPIC_PART: '新话题', BUTLER_PART: '管家', REVIEW_PART: '独立复核', LEAD_PART: '专项负责人'}
+STEWARD_PART = 'steward'
+SECTIONS = {TOPIC_PART: '新话题', BUTLER_PART: '管家', REVIEW_PART: '独立复核', LEAD_PART: '专项负责人', STEWARD_PART: '幕僚长'}
 OPEN_FIRST = TOPIC_PART
 # The section a row is in: a click on it opens that section (a card drawn before the sections names any row).
 PART_OF = {**dict.fromkeys((TOPIC_HARNESS, TOPIC_PROVIDER, TOPIC_MODEL, TOPIC_EFFORT, TOPIC_RUN_MODE, TOPIC_REDACTION,
                             TOPIC_WORKSPACE, *RETIRED_KINDS), TOPIC_PART),
            **dict.fromkeys((HARNESS, PROVIDER, MODEL, EFFORT, REDACTION, SPACE, COMPACT, MODE, ENABLE), BUTLER_PART),
            **dict.fromkeys((REVIEW_HARNESS, REVIEW_PROVIDER, REVIEW_MODEL, REVIEW_EFFORT), REVIEW_PART),
-           **dict.fromkeys((LEAD_HARNESS, LEAD_PROVIDER, LEAD_MODEL, LEAD_EFFORT), LEAD_PART)}
+           **dict.fromkeys((LEAD_HARNESS, LEAD_PROVIDER, LEAD_MODEL, LEAD_EFFORT), LEAD_PART),
+           **dict.fromkeys((STEWARD_HARNESS, STEWARD_PROVIDER, STEWARD_MODEL, STEWARD_EFFORT), STEWARD_PART)}
 # The page each button is on: a click on a card drawn before the pages, on one of the retired pages 管家, 新话题 and 模型
 # or on the retired 其他 redraws the page of its row now (配置; 用途 on 工作区).
 PAGE_OF = {**dict.fromkeys(KINDS - {NOTES}, CONFIG), NOTES: WORKSPACE}
@@ -117,6 +123,8 @@ REVIEW_NOTE = ('自动挑：优先另一家厂商、你最近常用的模型。�
 SUBAGENT_NOTE = '子 Agent 对所有 Claude Code 话题和管家都生效；改文件和拿主意仍由主模型做。'
 # 专项负责人's Harness row's empty choice, and the line under its rows (app/lead_harness.py binding).
 LEAD_FOLLOW = '跟管家一样'
+STEWARD_FOLLOW = '跟随专项负责人'
+STEWARD_NOTE = '只对新建的幕僚长生效。默认跟随专项负责人，已有的可在专项卡或网页上点「换配置」。'
 LEAD_NOTE = ('新建的专项，负责人用这里选的；没选就跟管家一样。已有的专项在专项卡上点「换配置」。'
              '只列能接 Bridge 工具的 Harness（负责人用它们派话题，在哪个上都只读）；管家开着脱敏时只列能脱敏的。')
 RETIRED_NOTICE = '直接开工已下线：管家开的话题一律直接开工，这一项不用再设。'
@@ -243,20 +251,22 @@ def review_setting_list(settings, choices, limit):
     return rows
 
 
-def lead_setting_list(settings, choices, limit):
-    """专项负责人's rows (core/butler_settings.py LeadModel): its Harness, LEAD_FOLLOW first (the butler's), then the Harnesses
-    that can run a lead (those that can run the butler, butler_harnesses: they take the Bridge's tools; with the butler's
-    脱敏 on, only those that redact too, as the lead keeps it, app/lead_harness.py; the saved one kept), and with one chosen
-    its 供应商, 模型 and 思考预算 as the butler's (tier_rows without empty choices: each names what it runs)."""
-    lead = settings.lead
+def lead_setting_list(settings, choices, limit, *, steward=False):
+    """Both roles use the same model menu and keep the butler's redaction."""
+    if steward:
+        lead, prefix, follow = settings.steward, 's', STEWARD_FOLLOW
+        harness, kinds = STEWARD_HARNESS, (STEWARD_PROVIDER, STEWARD_MODEL, STEWARD_EFFORT)
+    else:
+        lead, prefix, follow = settings.lead, 'l', LEAD_FOLLOW
+        harness, kinds = LEAD_HARNESS, (LEAD_PROVIDER, LEAD_MODEL, LEAD_EFFORT)
     offered = butler_harnesses(choices, redacting=settings.redaction)
-    rows = [Setting('l_harness', 'Harness', LEAD_HARNESS, lead.harness,
-                    known([('', LEAD_FOLLOW), *offered.items()], lead.harness,
+    rows = [Setting(f'{prefix}_harness', 'Harness', harness, lead.harness,
+                    known([('', follow), *offered.items()], lead.harness,
                           tiers(choices, lead.harness)[0].get(lead.harness) or lead.harness))]
     if lead.harness:
         entry = entry_of(choices, lead.harness, lead.model) if lead.model else default_entry(choices, lead.harness)
         rows += tier_rows(choices, lead.harness, lead.model, lead.effort, entry,
-                          keys=('l_provider', 'l_model', 'l_effort'), kinds=(LEAD_PROVIDER, LEAD_MODEL, LEAD_EFFORT),
+                          keys=(f'{prefix}_provider', f'{prefix}_model', f'{prefix}_effort'), kinds=kinds,
                           limit=limit, empty=False)
     return rows
 
@@ -265,7 +275,8 @@ def lead_setting_list(settings, choices, limit):
 # the rest (新话题: 工作区, 运行方式, 脱敏; 管家: 工作区, 脱敏, 压缩阈值, 私聊顶层的消息). A choice whose words are long
 # (``wide``) takes a line of its own, as wide as the card.
 MODEL_KEYS = frozenset({'harness', 'provider', 'model', 'effort', 't_harness', 't_provider', 't_model', 't_effort',
-                        'r_harness', 'r_provider', 'r_model', 'r_effort', 'l_harness', 'l_provider', 'l_model', 'l_effort'})
+                        'r_harness', 'r_provider', 'r_model', 'r_effort', 'l_harness', 'l_provider', 'l_model', 'l_effort',
+                        's_harness', 's_provider', 's_model', 's_effort'})
 WIDE = 16  # Display width (a CJK character is two) of a choice past which its tile is a line of its own.
 
 
@@ -359,6 +370,7 @@ def config_page(settings, choices, workspaces, limit, follows, models, fallback,
         parts[REVIEW_PART] = review_setting_list(settings, choices, limit)
     if lead_on:
         parts[LEAD_PART] = lead_setting_list(settings, choices, limit)
+        parts[STEWARD_PART] = lead_setting_list(settings, choices, limit, steward=True)
     open_ = BUTLER_PART if confirm and BUTLER_PART in parts else open_ if open_ in parts else OPEN_FIRST
     elements = []
     for part, settings_ in parts.items():
@@ -377,6 +389,8 @@ def config_page(settings, choices, workspaces, limit, follows, models, fallback,
                 elements += mode_confirm(value)
         elif part == LEAD_PART:
             elements.append(note(LEAD_NOTE))
+        elif part == STEWARD_PART:
+            elements.append(note(STEWARD_NOTE))
         else:
             elements.append(note(REVIEW_NOTE))
     elements += [heading('更多'), *rows([subagent_setting(settings)]), note(SUBAGENT_NOTE)]
@@ -497,6 +511,7 @@ def config_subtitle(settings, choices, butler_on, review_on, butler_allowed=True
         parts.append(f"复核 {named(review.harness, review.model, '自动')}")
     if lead_on:
         parts.append(f"负责人 {named(settings.lead.harness, settings.lead.model, '跟管家')}")
+        parts.append(f"幕僚长 {named(settings.steward.harness, settings.steward.model, STEWARD_FOLLOW)}")
     return ' · '.join(parts)
 
 

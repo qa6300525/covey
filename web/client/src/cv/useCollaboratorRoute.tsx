@@ -354,7 +354,7 @@ export function useCollaboratorRoute({
       say(value, maxSeq, files, mode === 'topic' && running && !butler && liveMode === 'queue' ? { queue: true } : undefined);
       return true;
     }
-    const payload: Record<string, unknown> = sayPayload(value, files, planInput, sayPlan);
+    const payload: Record<string, unknown> = sayPayload(raw, files, planInput, sayPlan);
     const body: string = typeof payload.text === 'string' ? payload.text : '';
     const target: string | null = sayPlan.topicKey;
     if (!target || (!body && !files.length)) return false;

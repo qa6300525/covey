@@ -29,7 +29,21 @@ const turn = (topic_key, seq, role, at, extra = {}) => ({
 
 test('成员：管家在前，没结束的专项各一位负责人，收起的灰着，做完的不在', () => {
   const m = R.members(snap);
-  assert.deepEqual(m.map((x) => [x.name, x.dim]), [['管家', false], ['节点 负责人', true], ['夜航改版 负责人', false]]);
+  assert.deepEqual(m.map((x) => [x.name, x.dim]), [['管家', false], ['幕僚长', false], ['节点 负责人', true], ['夜航改版 负责人', false]]);
+  assert.match(m[1].stewardHint, /再 @ 至少 2 个/u);
+});
+
+test('活跃幕僚长替代交办入口，旧名单、已收尾和过期的不会混入普通负责人', () => {
+  const active = { ...snap.projects[0], key: 's1', lead_topic_key: 'ls', title: '交付', is_steward: true, coordinating_count: 3 };
+  const data = { ...snap, projects: [...snap.projects, active, { ...active, key: 's2', lead_topic_key: 'ls2', status: '等你' }] };
+  const list = R.members(data);
+  assert.deepEqual(list.map((m) => m.key), [B, 'ls', 'ls2', 'lead3', L]);
+  assert.deepEqual([list[1].name, list[1].stewardHint], ['交付 幕僚长', '跟进 3 个专项']);
+  assert.equal(R.speaker({ topic_key: 'ls' }, data, B).name, list[1].name);
+  for (const change of [{ expired: true }, { coordinating_count: 0 }, { status: '停住' }, { status: '做完' }, { status: '收起' }]) {
+    const people = R.members({ ...snap, projects: [{ ...active, ...change }] });
+    assert.deepEqual(people.map((m) => m.key), [B, R.STEWARD_ENTRY]);
+  }
 });
 
 test('一条线：按时刻排，管家那句写交给了谁；经管家转给负责人的那句不重画；话题只留发到私聊的结论', () => {

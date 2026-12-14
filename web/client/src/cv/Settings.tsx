@@ -219,7 +219,7 @@ const Choice: React.FC<{ row: SettingsRow; busy: boolean; onPick: (v: string) =>
 };
 
 /** 字长的项：手机上占整行 */
-const WIDE: Set<string> = new Set(['t_model', 'model', 'r_model', 'l_model', 't_space', 'space', 'mode', 'subagent']);
+const WIDE: Set<string> = new Set(['t_model', 'model', 'r_model', 'l_model', 's_model', 't_space', 'space', 'mode', 'subagent']);
 
 const RowView: React.FC<{ row: SettingsRow; ops: Ops; feishu: string; mk?: (row: SettingsRow, option: string) => Record<string, unknown>; cell?: boolean; stale?: boolean }> = ({ row, ops, feishu, mk, cell, stale }) => {
   const s: Phase | undefined = ops.st[row.key];
@@ -318,6 +318,7 @@ const MAIN_LAYOUT: string[][] = [['harness', 'provider', 'model', 'effort'], ['s
 const REVIEW_LAYOUT: string[][] = [['r_harness', 'r_provider', 'r_model', 'r_effort']];
 /** v36 专项负责人：新建的专项，负责人用的 Harness、模型、思考预算（开了专项才有这一段） */
 const LEAD_LAYOUT: string[][] = [['l_harness', 'l_provider', 'l_model', 'l_effort']];
+const STEWARD_LAYOUT: string[][] = [['s_harness', 's_provider', 's_model', 's_effort']];
 const MORE_LAYOUT: string[][] = [['subagent']];
 
 const Note: React.FC<{ text?: string }> = ({ text }) => (text ? <p className="st-note">{text}</p> : null);
@@ -858,6 +859,13 @@ const ConfigTab: React.FC<{
         </div>
         <Grid rows={p.lead.rows} layout={LEAD_LAYOUT} ops={ops} feishu={feishu} />
         <Note text={p.lead.note} />
+      </section>
+    ) : null}
+    {p.steward ? (
+      <section className="st-sec" id="st-sec-steward">
+        <h3 className="st-h">{p.steward.title}</h3>
+        <Grid rows={p.steward.rows} layout={STEWARD_LAYOUT} ops={ops} feishu={feishu} />
+        <Note text={p.steward.note} />
       </section>
     ) : null}
     {p.more.length ? (

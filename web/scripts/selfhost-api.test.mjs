@@ -173,6 +173,7 @@ test('开放接口：推数据、取发件箱', async () => {
     body: {
       items: [
         { type: 'project', key: 'p1', rev: 'r1', data: { title: '专项一', status: '在做', updated_at: now } },
+        { type: 'project', key: 'ps', rev: 'r1', data: { title: '排期', status: '在做', is_steward: true, coordinating_count: 2, lead_topic_key: 'ls', updated_at: now } },
         { type: 'topic', key: 't1', rev: 'r1', data: { title: '话题一', state: '在做', number: 1, project_key: 'p1', updated_at: now } },
         { type: 'turn', key: 't1:1', rev: 'r1', data: { topic_key: 't1', seq: 1, role: 'owner', status: 'done', body: '你好' } },
       ],
@@ -180,7 +181,7 @@ test('开放接口：推数据、取发件箱', async () => {
   });
   assert.equal(res.status < 300, true);
   const body = await res.json();
-  assert.equal(body.upserted, 3);
+  assert.equal(body.upserted, 4);
   assert.equal(body.skipped, 0);
 });
 
@@ -261,6 +262,8 @@ test('登录后：读看板、话题、发一句', async () => {
   assert.equal(me.status, 200);
   const snap = await (await api('/api/snapshot', { cookie })).json();
   assert.ok(snap.projects.some((p) => p.key === 'p1'));
+  const steward = snap.projects.find((p) => p.key === 'ps');
+  assert.deepEqual([steward.is_steward, steward.coordinating_count, steward.lead_topic_key], [true, 2, 'ls']);
   assert.ok(snap.topics.some((t) => t.key === 't1'));
   const turns = await api('/api/topics/t1/turns', { cookie });
   assert.equal(turns.status, 200);

@@ -12,7 +12,7 @@ from unittest import mock
 
 from support.records import write_job, write_topic
 
-from covey.app import collab_checks, web_collect as app_collect
+from covey.app import collab_checks, steward, web_collect as app_collect
 from covey.core import collab, collab_records, memory as core_memory, project_memory, projects, turn_source
 from covey.core.history_storage import append_history
 
@@ -86,6 +86,78 @@ class CollabCase(WebCase):
 
     def acked(self, index=-1):
         return self.web.acks[index]["state"], self.web.acks[index]["message"]
+
+
+@mock.patch.dict(os.environ, {projects.AUTOWAKE_ENV: "1"})
+class StewardTest(CollabCase):
+    def setUp(self):
+        super().setUp()
+        self.butler_topic()
+        self.hearing()
+        self.first = projects.lead_topic_id(CHAT, PID)
+        other = projects.create(self.state, projects.new_record(chat_id=CHAT, name="看板"))[0]
+        self.second, self.pid = other["lead_topic_id"], other["id"]
+        write_topic(self.state, topic_id=self.second, chat_id=CHAT, harness_id="claude",
+                    project=projects.project_field(self.pid, projects.LEAD))
+        self.picks = ["steward:new", self.first, self.second]
+
+    def test_entry_goes_only_to_the_owner_desk_with_verified_scope(self):
+        words = "幕僚长跟进「迁移账单」「看板」，保留验收标准。"
+        for i, (to, text) in enumerate(((self.picks, "幕僚长跟进"), (self.picks[:1], words),
+                                        (self.picks[:1], "「迁移账单」「看板」"))):
+            self.assertEqual(self.say(f"give{i}", BUTLER, room=True, text=text, to=to), ("done", "已交给管家"))
+            event = self.heard[-1]
+            self.assertEqual((event["sender_id"], event["message_id"]), ("ou_owner", f"web-give{i}"))
+            sent = json.loads(event["content"])["text"]
+            self.assertEqual(list(steward.assign(self.state, CHAT, [PID, self.pid], sent)), [PID, self.pid])
+        self.assertEqual(json.loads(self.heard[0]["content"])["text"], f"幕僚长跟进「{PID}」「{self.pid}」")
+        self.assertEqual(json.loads(self.heard[1]["content"])["text"], words)
+        self.assertEqual((len(self.heard), self.gateway.calls, self.app.queued), (3, [], []))
+
+    def test_entry_is_not_authority_to_infer_or_replace_a_list(self):
+        for i, to in enumerate((self.picks[:1], self.picks[:2])):
+            self.assertEqual(self.say(f"more{i}", BUTLER, room=True, text="幕僚长跟进", to=to),
+                             ("failed", "请再 @ 至少 2 个在做的专项负责人（或写明「专项A」「专项B」）来交办"))
+        for i, text in enumerate(("先别开", "跟进吗", "暂缓", "只是问问方案", "幕僚长跟进「迁移账单」「看板」？",
+                                  "幕僚长跟进「迁移账单」「看板」，先别做", "幕僚长跟进「迁移账单」「其他」")):
+            self.assertEqual(self.say(f"discussion{i}", BUTLER, room=True, text=text, to=self.picks)[0], "failed", text)
+        for i, extra in enumerate(({"room": False}, {"quote": {"topic_key": OTHER}}, {"integrator": self.first},
+                                   {"models": ["test"]}, {"to": [*self.picks, TOPIC]}, {"to": [*self.picks, self.first]})):
+            payload = {"room": True, "to": self.picks, "text": "跟进", **extra}
+            self.assertEqual(self.say(f"mix{i}", BUTLER, **payload)[0], "failed", extra)
+        self.runtime.access.is_owner = lambda _: False
+        self.assertEqual(self.say("no-owner", BUTLER, room=True, text="跟进", to=self.picks)[0], "failed")
+        self.assertEqual((self.heard, self.gateway.calls, self.app.queued), ([], [], []))
+
+    def test_unavailable_or_delegated_target_blocks_the_whole_request(self):
+        for i, fields in enumerate(({"expired": True}, {"state": projects.PAUSED}, {"state": projects.DONE})):
+            projects.update(self.state, self.pid, lambda r: r.update({"state": projects.ACTIVE, "expired": False, **fields}))
+            self.assertEqual(self.say(f"gone{i}", BUTLER, room=True, text="跟进", to=self.picks)[0], "failed", fields)
+        projects.update(self.state, self.pid, lambda r: r.update(state=projects.ACTIVE))
+        third = projects.create(self.state, projects.new_record(chat_id=CHAT, name="周报"))[0]
+        projects.update(self.state, third["id"], lambda r: r.update(coordinating={PID: ""}, state=projects.PAUSED))
+        self.assertIn("已有幕僚长", self.say("taken", BUTLER, room=True, text="跟进", to=self.picks)[1])
+        projects.update(self.state, third["id"], lambda r: r.update(coordinating={}))
+        projects.set_state(self.state, self.pid, projects.CANCELLED)
+        self.assertEqual(self.say("cancelled", BUTLER, room=True, text="跟进", to=self.picks)[0], "failed")
+        self.assertEqual((self.heard, self.gateway.calls), ([], []))
+
+    def test_active_steward_is_visible_and_direct_only(self):
+        projects.update(self.state, PID, lambda r: r.update(coordinating={self.pid: "sig", "other": "sig"}))
+        self.sync.push_once()
+        data = next(item["data"] for item in self.web.items("project") if item["key"] == PID)
+        self.assertEqual((data["is_steward"], data["coordinating_count"]), (True, 2))
+        self.assertNotIn("coordinating", data)
+        self.assertEqual(self.say("direct", BUTLER, room=True, text="进展如何？", to=[self.first])[0], "done")
+        self.assertEqual(self.say("nested", BUTLER, room=True, text="跟进", to=self.picks)[0], "failed")
+        for i, args in enumerate(({"to": [self.first, OTHER]}, {"to": [self.first, OTHER], "integrator": self.first},
+                                  {"to": [OTHER], "integrator": self.first}, {"to": [self.first], "quote": {"topic_key": OTHER}})):
+            self.assertEqual(self.say(f"unsafe{i}", BUTLER, room=True, text="协作", **args)[0], "failed")
+        for i, fields in enumerate(({"state": projects.PAUSED}, {"state": projects.DONE},
+                                    {"state": projects.ACTIVE, "expired": True}, {"expired": False, "coordinating": {}})):
+            projects.update(self.state, PID, lambda r: r.update(fields))
+            self.assertEqual(self.say(f"old{i}", self.first, room=True, text="继续", to=[self.first])[0], "failed")
+        self.assertEqual((self.heard, self.gateway.calls, self.app.queued), ([], [], [(self.first, "web-direct", "进展如何？")]))
 
 
 class SayTest(CollabCase):

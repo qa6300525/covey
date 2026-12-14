@@ -284,7 +284,7 @@ class Projects:
 
     def step_lead(self, record) -> bool:
         """The lead's topic: topic.json with ``project`` {id, role lead}; its Harness, model and budget as app/lead_harness.py
-        ``binding`` picks them (what the butler's call named for it, else the settings' 专项负责人, else the butler's own, from
+        ``binding`` picks them (explicit choice, then 幕僚长 for that role, then 专项负责人, else the butler's own, from
         the butler's topic.json or as its first message would write them), the butler's 脱敏; the workspace of the topic the
         project grew from (else the one the direct start chose, else the butler's), locked."""
         state, chat, pid = Path(self.env.state_dir), str(record["chat_id"]), record["id"]
@@ -325,7 +325,9 @@ class Projects:
                 pass
         source = read_object(topic_file(state, origin["topic_id"])) if origin.get("topic_id") else {}
         data = {key: value for key, value in root.items() if key not in LEAD_DROPS}
-        chosen = lead_harness.binding(self.env.topics.apps, root, origin.get("lead"), butler_settings.load(state).lead)
+        settings = butler_settings.load(state)
+        chosen = lead_harness.binding(self.env.topics.apps, root, origin.get("lead"), settings.lead,
+                                      steward=settings.steward if "coordinating" in record else None)
         if (chosen["harness_id"], chosen["model"]) != (root.get("harness_id"), root.get("model")):
             data.pop("work_mode", None)  # The butler's model's own mode, if any: not the lead's model's.
         data.update(harness_id=chosen["harness_id"], model=chosen["model"], effort=chosen["effort"])

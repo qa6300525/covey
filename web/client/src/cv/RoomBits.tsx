@@ -11,7 +11,7 @@ import { ArtifactFold } from './ArtifactFold';
 import { hhmm } from './lib';
 import { askBand, firstParagraph } from './topicText';
 import type { RoomTurn, RouteView } from './room';
-import { knownKey, mentionInfo, type Candidate, type MentionInfo, type Plan, type QuoteRef } from './collab';
+import { knownKey, memberGroup, mentionInfo, type Candidate, type MentionInfo, type Plan, type QuoteRef } from './collab';
 import './room.css';
 import './collab.css';
 
@@ -167,22 +167,24 @@ export const RouteTop: React.FC<{
       {found ? (
         <div className="rm-picks" ref={listRef} role="listbox" aria-label="@ 谁" data-testid="mention-list">
           {found.length ? found.map((c: Candidate, i: number) => (
-            <button
-              type="button"
-              role="option"
-              aria-selected={i === active}
-              key={c.key}
-              className={`rm-pick${i === active ? ' on' : ''}${c.dim ? ' dim' : ''}`}
-              data-key={c.key}
-              onMouseDown={(e: React.MouseEvent) => {
-                e.preventDefault();
-                onPick(c.key);
-              }}
-            >
-              <Who info={info(c.key)} />
-              {c.role === TOPIC ? <span className="rm-ptitle">{c.title}</span> : <span className="rm-ptitle" />}
-              {c.role === TOPIC && c.state ? <span className="rm-pstate">{c.state}</span> : c.dim ? <span className="t3">收起了</span> : null}
-            </button>
+            <React.Fragment key={c.key}>
+              {!i || memberGroup(found[i - 1]) !== memberGroup(c) ? <div className="rm-mgroup" role="presentation">{memberGroup(c)}</div> : null}
+              <button
+                type="button"
+                role="option"
+                aria-selected={i === active}
+                className={`rm-pick${i === active ? ' on' : ''}${c.dim ? ' dim' : ''}`}
+                data-key={c.key}
+                onMouseDown={(e: React.MouseEvent) => {
+                  e.preventDefault();
+                  onPick(c.key);
+                }}
+              >
+                <Who info={info(c.key)} />
+                <span className="rm-ptitle">{c.stewardHint || c.title}</span>
+                {c.role === TOPIC && c.state ? <span className="rm-pstate">{c.state}</span> : c.dim ? <span className="t3">收起了</span> : null}
+              </button>
+            </React.Fragment>
           )) : <span className="t3 rm-none">没找到：管家、负责人按名字，话题按 T 号或标题找</span>}
         </div>
       ) : null}

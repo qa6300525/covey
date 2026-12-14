@@ -52,7 +52,8 @@ EDITABLE = frozenset({cards.TOPIC_HARNESS, cards.TOPIC_PROVIDER, cards.TOPIC_MOD
                       cards.TOPIC_REDACTION, cards.TOPIC_WORKSPACE, cards.SUBAGENTS,
                       cards.HARNESS, cards.PROVIDER, cards.MODEL, cards.EFFORT, cards.COMPACT, cards.REDACTION, cards.SPACE,
                       cards.MODE, cards.REVIEW_HARNESS, cards.REVIEW_PROVIDER, cards.REVIEW_MODEL, cards.REVIEW_EFFORT,
-                      cards.LEAD_HARNESS, cards.LEAD_PROVIDER, cards.LEAD_MODEL, cards.LEAD_EFFORT})
+                      cards.LEAD_HARNESS, cards.LEAD_PROVIDER, cards.LEAD_MODEL, cards.LEAD_EFFORT,
+                      cards.STEWARD_HARNESS, cards.STEWARD_PROVIDER, cards.STEWARD_MODEL, cards.STEWARD_EFFORT})
 BUTLER_KINDS = frozenset({cards.HARNESS, cards.PROVIDER, cards.MODEL, cards.EFFORT, cards.COMPACT, cards.REDACTION,
                           cards.SPACE})
 CHANGES = ("row", "untrust", "note", "redaction", "terms", "group", "free", "workspace_add", "workspace_remove", "workspace_prune",
@@ -296,6 +297,8 @@ class WebSettings:
         if projects.enabled():
             found["lead"] = {"title": cards.SECTIONS[cards.LEAD_PART], "note": cards.LEAD_NOTE,
                              "rows": rows_of(cards.lead_setting_list(settings, choices, LIMIT))}
+            found["steward"] = {"title": cards.SECTIONS[cards.STEWARD_PART], "note": cards.STEWARD_NOTE,
+                                "rows": rows_of(cards.lead_setting_list(settings, choices, LIMIT, steward=True))}
         found["council"] = self.council(settings)
         from covey.core import lanes, placement
         if lanes.enabled():

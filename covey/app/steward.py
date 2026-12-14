@@ -23,12 +23,14 @@ RULES = f"""你是用户的幕僚长，负责跟进用户点名的专项，直�
   没有新动作就等待进展回执，不催问、不重复发指令。排队、已交办、等待或暂停都不算完成。取消的单独说明，核对各项交付后用 project_finish 收尾。"""
 
 
-def assign(state, chat, ids, words):
-    """Only the owner's named projects, never a prefix match or an inferred dependency."""
+ENTRY = "steward:new"
+MORE = "请再 @ 至少 2 个在做的专项负责人（或写明「专项A」「专项B」）来交办"
+
+
+def named_targets(state, chat, words, ids):
+    """Match the entire instruction and resolve its exact scope both at web intake and at creation."""
     if not projects.autowake_enabled():
         raise ValueError("未启用负责人自动唤醒，不能主动跟进专项。")
-    if not isinstance(ids, list) or not all(isinstance(pid, str) for pid in ids) or len(ids) < 2 or len(set(ids)) != len(ids):
-        raise ValueError("请用 projects_list 里至少两个不同专项的完整 id。")
     # The whole message must be a directive. Do not turn a discussion after the list into authority.
     match = re.fullmatch(r"\s*(?:请)?(?:让)?幕僚长跟进[：: ]*((?:「[^「」\n?？吗]+」[ 、]*)+)"
                          r"(?:[，,；;]\s*(?:(?:保留|维持|沿用|保持|不改变|不调整)(?:原有|原定|原)?|按原)"
@@ -36,7 +38,9 @@ def assign(state, chat, ids, words):
     if not match:
         raise ValueError("请明确交办，例如：幕僚长跟进「评测」「看板」。讨论、询问或暂缓不算交办。")
     names = re.findall(r"「([^」]+)」", match[1])
-    if len(names) != len(ids):
+    if len(names) < 2:
+        raise ValueError(MORE)
+    if ids is not None and len(names) != len(ids):
         raise ValueError("请按主人原话的名单交办，重名时用「完整专项 id」。")
     records = [row for row in projects.records(state, chat)
                if projects.state_of(row) in (projects.ACTIVE, projects.PAUSED) and not row.get("expired")]
@@ -48,12 +52,44 @@ def assign(state, chat, ids, words):
             raise ValueError(f"「{name}」没有唯一匹配的专项，请核对完整 id。")
         target, = matches
         pid = target["id"]
-        if target["state"] != projects.ACTIVE or "coordinating" in target or pid not in ids or pid in scope:
+        if target["state"] != projects.ACTIVE or "coordinating" in target or (ids is not None and pid not in ids) or pid in scope:
             raise ValueError("只能按原名单交办当前会话里在做的普通专项。")
         if pid in taken:
             raise ValueError(f"「{name}」已有幕僚长在跟进或暂停中，不重复安排。")
-        scope[pid] = "" if quiet(state, target) else signal(state, target)
+        scope[pid] = target
     return scope
+
+
+def assign(state, chat, ids, words):
+    """Only the owner's named projects, never a prefix match or an inferred dependency."""
+    if not isinstance(ids, list) or not all(isinstance(pid, str) for pid in ids) or len(ids) < 2 or len(set(ids)) != len(ids):
+        raise ValueError("请用 projects_list 里至少两个不同专项的完整 id。")
+    targets = named_targets(state, chat, words, ids)
+    return {pid: "" if quiet(state, target) else signal(state, target) for pid, target in targets.items()}
+
+
+def room_instruction(state, chat, topics, text):
+    """Only the entry plus explicit lead pills can stand in for a written list."""
+    ids = []
+    for topic in topics:
+        lead = projects.lead_record(state, topic, chat)
+        if not lead or "coordinating" in lead:
+            raise ValueError(MORE)
+        ids.append(lead["id"])
+    if len(ids) == 1:
+        raise ValueError(MORE)
+    if text in ("", "跟进", "幕僚长跟进", "请跟进", "请幕僚长跟进"):
+        if not ids:
+            raise ValueError(MORE)
+        text = "幕僚长跟进" + "".join(f"「{pid}」" for pid in ids)
+    elif text.startswith("「"):
+        text = "幕僚长跟进" + text
+    elif text.startswith("跟进"):
+        text = "幕僚长" + text
+    elif not ids and "「" not in text:
+        raise ValueError(MORE)
+    named_targets(state, chat, text, ids or None)
+    return text
 
 
 def target_of(state, record, pid):

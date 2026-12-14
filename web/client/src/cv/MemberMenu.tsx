@@ -2,7 +2,8 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Search, Users } from 'lucide-react';
 import { useSnapshot } from '@client/src/hooks/use-workbench';
 import { TOPIC } from '@shared/collab';
-import { candidates, mentionInfo, searchCandidates, type Candidate } from './collab';
+import { candidates, memberGroup, mentionInfo, searchCandidates, type Candidate } from './collab';
+import { STEWARD_ENTRY } from './room';
 import { requestMention } from './MentionNode';
 import { Who } from './RoomBits';
 import './collab.css';
@@ -11,8 +12,8 @@ import './collab.css';
 const RECENT = 12;
 
 /**
- * 大厅页头右侧的「成员 N」：点开有搜索框，分组列管家、各专项负责人、最近话题（头像、状态）；
- * 点一位就在输入框光标处插入一枚 @ 胶囊（交给 Conversation 的输入框）。N 是管家加没结束的专项的负责人。
+ * 大厅页头右侧的「成员 N」：点开有搜索框，分组列管家、幕僚长、各专项负责人、最近话题（头像、状态）；
+ * 点一位就在输入框光标处插入一枚 @ 胶囊（交给 Conversation 的输入框）。新建委托入口不算人。
  */
 export const MemberMenu: React.FC = () => {
   const { data: snap } = useSnapshot();
@@ -46,11 +47,10 @@ export const MemberMenu: React.FC = () => {
   }, [open, close]);
   const people: Candidate[] = list.filter((c: Candidate) => c.role !== TOPIC);
   const shown: Candidate[] = q.trim() ? searchCandidates(list, q, 40) : [...people, ...list.filter((c: Candidate) => c.role === TOPIC).slice(0, RECENT)];
-  const groups: { name: string; rows: Candidate[] }[] = [
-    { name: '管家', rows: shown.filter((c: Candidate) => c.role === 'butler') },
-    { name: '专项负责人', rows: shown.filter((c: Candidate) => c.role === 'lead') },
-    { name: q.trim() ? '话题' : '最近话题', rows: shown.filter((c: Candidate) => c.role === TOPIC) },
-  ].filter((g: { rows: Candidate[] }) => g.rows.length > 0);
+  const groups = ['管家', '幕僚长', '专项负责人', '话题'].map((name) => ({
+    name: name === '话题' && !q.trim() ? '最近话题' : name,
+    rows: shown.filter((c: Candidate) => memberGroup(c) === name),
+  })).filter((g) => g.rows.length > 0);
   const pick = (c: Candidate): void => {
     const i = mentionInfo(c.key, snap, butler);
     requestMention({ key: c.key, kind: i.kind, label: i.label, ...(i.avatar ? { avatar: i.avatar } : {}), number: i.number ?? null });
@@ -68,7 +68,7 @@ export const MemberMenu: React.FC = () => {
         title="成员：点一位，在输入框里 @ 它"
         data-testid="member-btn"
       >
-        <Users />成员<span className="mm-n">{people.length}</span>
+        <Users />成员<span className="mm-n">{people.filter((c) => c.key !== STEWARD_ENTRY).length}</span>
       </button>
       {open ? (
         <div className="mm-pop" role="dialog" aria-label="成员" data-testid="member-pop">
@@ -83,7 +83,7 @@ export const MemberMenu: React.FC = () => {
                 {g.rows.map((c: Candidate) => (
                   <button type="button" className={`mm-row${c.dim ? ' dim' : ''}`} key={c.key} onClick={() => pick(c)} data-key={c.key}>
                     <Who info={mentionInfo(c.key, snap, butler)} />
-                    <span className="mm-t">{c.role === TOPIC ? c.title : ''}</span>
+                    <span className="mm-t">{c.stewardHint || c.title}</span>
                     <span className="mm-s t3">{c.role === TOPIC ? c.state : c.dim ? '收起了' : ''}</span>
                   </button>
                 ))}

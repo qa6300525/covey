@@ -138,8 +138,9 @@ const base = (extra = {}) => ({ where: 'room', here: null, picks: [], integrator
 
 test('点名候选：管家、负责人在前，再是普通话题；按 T 号、标题都能找', () => {
   const list = C.candidates(snap);
-  assert.deepEqual(list.slice(0, 3).map((c) => c.name), ['管家', '夜航改版 负责人', '习题 负责人']);
-  assert.deepEqual(list.slice(3).map((c) => c.name), ['T586', 'T505', 'T12', 'T7', 'T9']);
+  assert.deepEqual(list.slice(0, 4).map((c) => c.name), ['管家', '幕僚长', '夜航改版 负责人', '习题 负责人']);
+  assert.deepEqual(list.slice(0, 5).map(C.memberGroup), ['管家', '幕僚长', '专项负责人', '专项负责人', '话题']);
+  assert.deepEqual(list.slice(4).map((c) => c.name), ['T586', 'T505', 'T12', 'T7', 'T9']);
   assert.deepEqual(C.searchCandidates(list, 'T505').map((c) => c.key), ['k505']);
   assert.deepEqual(C.searchCandidates(list, '505').map((c) => c.key), ['k505']);
   assert.deepEqual(C.searchCandidates(list, '题').map((c) => c.key), [L2, 'k505']);

@@ -92,7 +92,7 @@ from covey.app.answers import ATTACHMENTS, AnswerIncomplete, answer_fields, skip
 from covey.app.binding import stale_job_card
 from covey.app.runtime import job_stage, supplement_target_of
 from covey.app.web_settings import WebSettings
-from covey.app import web_quota
+from covey.app import steward, web_quota
 from covey.app.web_turns import STOP_AUTO_RETRY
 from covey.core import (board_read, collab, collab_records, failure, look, project_memory, projects, queued_inputs,
                         revisits, topic_pins, triage, turn_source, turn_words, web_archive as core_web_archive, web_sync)
@@ -240,10 +240,25 @@ class Ops:
     def say(self, state, chat, row, payload) -> str:
         topic, text = str(row.get("topic_key") or ""), str(payload.get("text") or "").strip()
         files = web_files.listed(payload.get("files"))
-        if not text and not files:
-            raise ValueError("话是空的")
         if len(text) > SAY_CHARS:
             raise ValueError(f"话太长（超过 {SAY_CHARS} 字）")
+        picked = self.picked(payload)
+        quote = payload.get("quote") if isinstance(payload.get("quote"), dict) else {}
+        integrator = payload.get("integrator")
+        if steward.ENTRY in picked:
+            if not self.runtime.access.is_owner(self.runtime.owner_open_id):
+                raise ValueError("只有主人能交办幕僚长")
+            if (payload.get("room") is not True or not is_butler_root(topic, chat) or files or payload.get("models")
+                    or integrator or quote or picked != payload["to"]):
+                raise ValueError("请在大厅单独交办幕僚长，不带引用、附件或协作汇总方")
+            targets = [key for key in picked if key != steward.ENTRY]
+            return self.tell_butler(chat, row, steward.room_instruction(state, chat, targets, text))
+        if not text and not files:
+            raise ValueError("话是空的")
+        if integrator or quote:
+            for key in [*picked, integrator, quote.get("topic_key")]:
+                if key and (key == steward.ENTRY or "coordinating" in projects.lead_record(state, key, chat)):
+                    raise ValueError("幕僚长只接受单独点名，不参与话题协作")
         raw_models = payload.get("models")
         if isinstance(raw_models, list) and raw_models and not is_butler_root(topic, chat) and payload.get("room") is not True:
             return self.say_model_subagents(state, chat, row, payload, text, files)
@@ -253,6 +268,9 @@ class Ops:
         if is_butler_root(topic, chat):
             return self.tell_butler(chat, row, self.attach(state, topic, text, files))
         lead = projects.lead_record(state, topic, chat)
+        if picked and "coordinating" in lead and (
+                not lead["coordinating"] or lead.get("expired") or lead["state"] != projects.ACTIVE):
+            raise ValueError("这位幕僚长已不在跟进，请刷新后重新点名")
         app = self.lead_app(state, lead) if lead else self.topic(state, chat, topic)[0]
         text = self.attach(state, topic, text, files)
         # A topic's words while its question waits answer it (``answer_with_words``). A lead's are a turn of its own and its question

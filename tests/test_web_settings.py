@@ -111,6 +111,31 @@ class WebSettingsTest(UnifiedCase):
             self.assertEqual(self.op(what="row", kind=cards.REVIEW_HARNESS, option="")[0], "done")
             self.assertEqual(settings.load(self.ctx.state_dir).review, settings.ReviewModel())
 
+    def test_steward_section_edits_the_same_defaults_as_the_card(self):
+        self.assertNotIn("steward", self.snap()["config"])
+        with mock.patch.dict(os.environ, {"COVEY_PROJECTS": "1"}):
+            section = self.snap()["config"]["steward"]
+            self.assertEqual(section["title"], "幕僚长")
+            harness, = section["rows"]
+            self.assertEqual(harness["options"][0], {"value": "", "text": "跟随专项负责人"})
+            self.assertEqual(self.op(what="row", kind=cards.STEWARD_HARNESS, option="codex"),
+                             ("done", butler_panel.SAVED[butler_panel.STEWARD]))
+            rows = self.snap()["config"]["steward"]["rows"]
+            self.assertEqual([r["key"] for r in rows], ["s_harness", "s_provider", "s_model", "s_effort"])
+            self.assertTrue(all(r["editable"] for r in rows))
+            effort = next(o["value"] for o in rows[-1]["options"] if o["value"] != rows[-1]["current"])
+            self.assertEqual(self.op(what="row", kind=cards.STEWARD_EFFORT, option=effort)[0], "done")
+            self.assertEqual(settings.load(self.ctx.state_dir).steward.effort, effort)
+            self.assertEqual(settings.load(self.ctx.state_dir).lead, settings.LeadModel())
+            self.assertEqual(self.op(what="row", kind=cards.STEWARD_HARNESS, option="")[0], "done")
+            self.assertEqual(settings.load(self.ctx.state_dir).steward, settings.LeadModel())
+            from covey.core.harness import HarnessCapabilities
+            settings.update(self.ctx.state_dir, redaction=True)
+            with mock.patch("covey.backends.dsh.bridge.DshBackend.capabilities",
+                            lambda self, ctx: HarnessCapabilities(bridge_tools=True, redaction=False)):
+                self.assertEqual(self.op(what="row", kind=cards.STEWARD_HARNESS, option="dsh"), ("failed", web_settings.GONE))
+            self.assertEqual(settings.load(self.ctx.state_dir).steward, settings.LeadModel())
+
     def test_the_lead_section_is_the_cards_and_its_model_changes_on_the_page(self):
         """T700: with COVEY_PROJECTS=1 配置 has 专项负责人 as the card does (data contract v36 ``lead``), changed on the page
         through the card's code; without it there is none."""

@@ -356,11 +356,13 @@ class ButlerPanelTests(UnifiedCase):
         # rows, the butler's (its Harness and 工作区 too, T614) and the mode, 独立复核's; 子 Agent always.
         current = settings.Settings(model='claude-model', topic_defaults=current.topic_defaults,
                                     review=settings.ReviewModel(harness='claude', model='claude-model'))
-        current = dataclasses.replace(current, lead=settings.LeadModel(harness='codex', model='codex-model'))
+        choice = settings.LeadModel(harness='codex', model='codex-model')
+        current = dataclasses.replace(current, lead=choice, steward=choice)
         keys = {'topic': ('t_harness', 't_provider', 't_model', 't_effort', 't_space', 't_run_mode', 't_redact'),
                 'butler': ('harness', 'provider', 'model', 'effort', 'space', 'redact', 'compact', 'mode'),
                 'review': ('r_harness', 'r_provider', 'r_model', 'r_effort'),
-                'lead': ('l_harness', 'l_provider', 'l_model', 'l_effort')}
+                'lead': ('l_harness', 'l_provider', 'l_model', 'l_effort'),
+                'steward': ('s_harness', 's_provider', 's_model', 's_effort')}
         for page in (panel_card.CONFIG, 'main'):
             for part, shown in keys.items():
                 card = panel_card.butler_panel_card('a' * 24, {'revision': 9999, 'open': part}, current,
@@ -369,6 +371,20 @@ class ButlerPanelTests(UnifiedCase):
                 folds = [p['element_id'] for p in walk_panels(card)]
                 self.assertEqual(folds, [f'set_{key}_r9999' for key in (*shown, 'subagent')])
                 self.assertEqual([f for f in folds if len(f) > 20], [])
+
+    @mock.patch.dict(os.environ, {'COVEY_PROJECTS': '1'})
+    def test_steward_card_changes_only_its_own_defaults(self):
+        self.ask()
+        self.part('steward')
+        self.assertLess(self.text().index('**专项负责人**'), self.text().index('**幕僚长**'))
+        self.assertIn('跟随专项负责人', self.text())
+        for event, option in (('choose', 'codex'), ('follow', '')):
+            self.click(self.option(panel_card.STEWARD_HARNESS, option), event_id=event,
+                       message=f'om_panel{self.app.messenger.create_and_send_card.call_count}')
+            self.assertEqual(self.settings().steward.harness, option)
+            self.assertEqual(self.settings().lead, settings.LeadModel())
+            self.assertIn(panel.SAVED[panel.STEWARD], self.text())
+        self.assertEqual(self.settings().steward, settings.LeadModel())
 
     def test_the_lead_section_with_projects_on_saves_what_a_new_lead_runs_on(self):
         """T700: 专项负责人 is a section of 配置 only with COVEY_PROJECTS=1; its Harness row offers 跟管家一样 and the Harnesses

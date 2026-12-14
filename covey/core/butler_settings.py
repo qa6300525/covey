@@ -110,6 +110,7 @@ class Settings:
     subagents: str = SUBAGENTS[0]  # SUBAGENTS.
     review: ReviewModel = ReviewModel()  # 独立复核's model (ReviewModel); saved as ``review``.
     lead: LeadModel = LeadModel()  # A new project's lead's model (LeadModel); saved as ``lead``.
+    steward: LeadModel = LeadModel()  # Empty: follow the lead's choice at creation.
     council: CouncilDefaults = CouncilDefaults()  # 多模型讨论室 defaults (CouncilDefaults); saved as ``council``.
     auto_fallback: AutoFallbackSettings = AutoFallbackSettings()  # Resource-unavailable auto fallback override.
     # Retired: main-thread.json's desk_topics opened front-desk topics in older releases, frozen since
@@ -178,6 +179,12 @@ def _auto_fallback_from_json(raw) -> AutoFallbackSettings:
     )
 
 
+def _lead_model(value) -> LeadModel:
+    if not isinstance(value, dict):
+        return LeadModel()
+    return LeadModel(harness=_text(value.get("harness")), model=_text(value.get("model")), effort=_text(value.get("effort")))
+
+
 def from_json(data) -> Settings:
     data = data if isinstance(data, dict) else {}
     base, topic = Settings(), data.get("topic_defaults") if isinstance(data.get("topic_defaults"), dict) else {}
@@ -185,7 +192,6 @@ def from_json(data) -> Settings:
     compact = data.get("compact_tokens")
     notes = data.get("workspace_notes")
     review = data.get("review") if isinstance(data.get("review"), dict) else {}
-    lead = data.get("lead") if isinstance(data.get("lead"), dict) else {}
     return Settings(
         enabled=contract.agent_mode(data),
         harness=_text(data.get("harness")),
@@ -201,7 +207,7 @@ def from_json(data) -> Settings:
         subagents=data["subagents"] if data.get("subagents") in SUBAGENTS else base.subagents,
         review=ReviewModel(harness=_text(review.get("harness")), model=_text(review.get("model")),
                            effort=_text(review.get("effort"))),
-        lead=LeadModel(harness=_text(lead.get("harness")), model=_text(lead.get("model")), effort=_text(lead.get("effort"))),
+        lead=_lead_model(data.get("lead")), steward=_lead_model(data.get("steward")),
         council=_council_from_json(data.get("council")),
         auto_fallback=_auto_fallback_from_json(data.get("auto_fallback")))
 

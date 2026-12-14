@@ -354,6 +354,12 @@ python3 -B bin/covey_service.py set --state-dir "$STATE_DIR" \
 - `main-thread.json` 里旧的 `"desk_topics": true` 读到也按 `false` 处理，启动时记一行 warning，见[已下线的功能与旧配置](legacy.md)。
 - 开着专项（`COVEY_PROJECTS=1`）时，话题能把只有管家能办的事转给管家（检查点 `ask_butler`，记录在 `<state>/butler-asks/`），没有单独的开关，见[在话题里说开专项](projects.md#在话题里说开专项)。
 
+### 幕僚长模型
+
+开了专项后，飞书设置卡和网页「设置 → 配置」里，「专项负责人」下方是「幕僚长」。选 Harness 后可改供应商、模型和思考预算。两端读写同一份 `main-thread.json`，`steward` 和 `lead` 一样保存 `harness`、`model`、`effort`。没有 `steward` 或选回「跟随专项负责人」时，沿用专项负责人设置。
+
+新建时先看你点名的模型，再依次看幕僚长、专项负责人和管家。只用能接 Bridge 工具的 Harness，管家开了脱敏时也必须支持脱敏。改默认值不改变已有委托；已有的在专项卡或网页点「换配置」。见[幕僚长](projects.md#幕僚长)。
+
 ### 管家规则
 
 `COVEY_BUTLER_RULES=1`（只认 `1`）：管家的规则里，“只读的、一两分钟能做完的自己做完直接答”和“可能超过一两分钟的交给话题”这两条换成管家规则：几秒能答完的直接答，要查、要跑、要改、预计超过半分钟的用 `topic_start`、`topic_send` 派给话题，对主人只说一句放到哪个 T 号、大概多久。主人明确说“你直接做”时例外。`topic_start` 的工具说明也换成同样的说法（Bridge 把变量交给管家会话里的 MCP 服务，由它列工具）。其余规则一条不动；没设时每轮提示词和工具说明都和原来逐字节相同（`tests/golden/butler_prompt.txt`）。规则全文和旧会话什么时候用上新规则，见[管家 · 管家规则](butler.md#管家规则)。

@@ -9,11 +9,12 @@ from unittest import mock
 from covey.app import butler_tools, lane_routing, native_questions, project_end, project_sorter, steward, tidy_apply, tidy_facts
 from covey.app import project_lead, project_loop, project_members
 from covey.backends.codex import appserver
-from covey.core import butler, butler_mcp, project_checklist, project_proposals as proposals, projects
+from covey.core import butler, butler_mcp, butler_settings, project_checklist, project_proposals as proposals, projects
 from covey.core.checkpoint import read_checkpoint
 from covey.core.butler_requests import Request
 from covey.core.jobs import checkpoint_file, upsert_job_record
 from covey.core.state import write_json
+from covey.core.topics import load_topic
 from covey.core.usage import ActiveGenerationClock
 from support.fake_backends import CodexRunCase, FakeRpc, SID, TURN, finished
 from test_main_side_lane import MON_QUIET
@@ -33,6 +34,20 @@ def pair(state, chat):
 
 @mock.patch.dict(os.environ, {projects.AUTOWAKE_ENV: "1"})
 class EnrolTest(UpCase):
+    def test_steward_model_is_bound_only_for_new_coordinators(self):
+        saved = butler_settings.LeadModel("codex", "codex-model", "high")
+        butler_settings.update(self.state, steward=saved)
+        regular = self.start("normal", project=True, title="普通专项", prompt="核对账单")
+        ids = pair(self.state, self.env.chat())
+        upsert_job_record(self.state, "main-job", user_text=WORDS)
+        result = self.start("follow", project=True, title="幕僚长", prompt="跟进联调", coordinate=ids)
+        self.assertTrue(result["ok"], result)
+        butler_settings.update(self.state, steward=butler_settings.LeadModel())
+        for answer, expected in ((regular, ("claude", "claude-opus-x", "medium")), (result, ("codex", "codex-model", "high"))):
+            row = projects.read_record(self.state, answer["data"]["project_id"])
+            topic = load_topic(self.state, row["lead_topic_id"])
+            self.assertEqual((topic["harness_id"], topic["model"], topic["effort"]), expected)
+
     @mock.patch.object(projects, "MAX_ACTIVE", 2)
     def test_opening_a_steward_does_not_fold_its_targets_to_make_room(self):
         ids = pair(self.state, self.env.chat())

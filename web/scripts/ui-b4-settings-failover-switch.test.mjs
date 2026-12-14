@@ -74,6 +74,7 @@ test('UI-B4′ #2：settingsSearch 支持中英文多词实时过滤并命中讨
     project_memory_health: { scanned: 2, over_waterline_count: 0, needs_archive_count: 0, flagged_count: 0, over_waterline: [], needs_archive: [] },
     config: {
       summary: '配置摘要',
+      steward: { title: '幕僚长', rows: [{ key: 's_model', kind: 's_model', label: '模型', current: 'test', text: 'Test', options: [], editable: true }] },
       topic: { title: '新话题', rows: [{ key: 't_model', kind: 't_model', label: '模型', current: 'claude:opus', text: 'Opus 5.5', options: [], editable: true }] },
       council: { title: '多模型讨论室', preset: 'debate', mode: 'chatroom', models: [] },
       lane_quiet: { enabled: true, start: '09:30', end: '18:30', days: [1, 2, 3, 4, 5], tz: 'Asia/Shanghai' },
@@ -88,6 +89,7 @@ test('UI-B4′ #2：settingsSearch 支持中英文多词实时过滤并命中讨
   const groups = nav.buildSettingsNavGroups(tabs);
   const idx = search.buildSettingsSearchIndex(data, groups);
   assert.equal(search.searchSettings(idx, '').length, 0);
+  assert.ok(search.searchSettings(idx, '幕僚长 模型').some((h) => h.sectionId === 'st-sec-steward'));
 
   const quietHits = search.searchSettings(idx, '静默 副线');
   assert.ok(quietHits.length >= 1 && quietHits[0].tab === 'notifications' && quietHits[0].sectionId === 'st-sec-lane-quiet');

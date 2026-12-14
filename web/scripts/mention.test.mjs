@@ -30,6 +30,40 @@ const snap = {
   questions: [],
 };
 const base = (extra = {}) => ({ where: 'room', here: null, picks: [], integrator: null, quote: null, snap, butler: B, collabs: [], ...extra });
+
+test('胶囊交办走管家，保留否定和疑问原文，不能把普通话题或过期负责人带进去', () => {
+  const entry = R.STEWARD_ENTRY;
+  assert.equal(C.knownKey(entry, snap, B), true);
+  assert.equal(C.mentionInfo(entry, snap, B).label, '幕僚长');
+  const raw = [entry, L1, L2].map((key) => M.mentionToken(key, C.nameOf(key, snap, B))).join(' ');
+  const input = base(C.syncPicks(base(), raw));
+  const plan = C.plan(input);
+  assert.deepEqual([plan.topicKey, plan.route.to, plan.helpers, plan.change, plan.blocked], [B, K.DESK, [], false, '']);
+  assert.deepEqual(C.sayPayload(raw, [], input, plan), { text: '幕僚长跟进', room: true, to: [entry, L1, L2] });
+  for (const text of ['先别开', '可以吗？', '只是问问方案']) {
+    assert.equal(C.sayPayload(raw + text, [], input, plan).text, text);
+  }
+  const only = base({ picks: [entry] });
+  assert.match(C.plan(only).line, /再 @ 至少 2 个/u);
+  const words = '幕僚长跟进「夜航改版」「习题专项」';
+  assert.equal(C.sayPayload(M.mentionToken(entry, '幕僚长') + words, [], only, C.plan(only)).text, words);
+  assert.ok(C.plan({ ...input, picks: [entry, L1, 'k586'] }).blocked);
+  assert.ok(C.plan({ ...input, snap: { ...snap, projects: snap.projects.map((p) => ({ ...p, expired: true })) } }).blocked);
+  assert.ok(C.plan({ ...input, integrator: L1 }).blocked);
+});
+
+test('已有幕僚长只能单独直达，不参加多人协作或汇总', () => {
+  const data = { ...snap, projects: [...snap.projects, { key: 's', lead_topic_key: 'ls', title: '排期', status: '在做', is_steward: true, coordinating_count: 2 }] };
+  const list = C.searchCandidates(C.candidates(data), '幕僚长');
+  assert.deepEqual(list.map((x) => [C.memberGroup(x), x.key, x.stewardHint]), [['幕僚长', 'ls', '跟进 2 个专项']]);
+  const input = base({ snap: data, picks: ['ls'] });
+  const plan = C.plan(input);
+  assert.deepEqual([plan.topicKey, plan.route.to], ['ls', K.DIRECT]);
+  assert.deepEqual(C.sayPayload(M.mentionToken('ls', list[0].name) + ' 进展？', [], input, plan), { text: '进展？', room: true, to: ['ls'] });
+  for (const patch of [{ picks: ['ls', L1] }, { integrator: 'ls' }, { quote: { topic_key: 'ls' } }, { where: 'topic', here: L2 }]) {
+    assert.ok(C.plan({ ...input, ...patch }).blocked);
+  }
+});
 const tok = (key, label) => M.mentionToken(key, label);
 
 /** 旧实现（f48de7c）的发出：点到的人由芯片行管，正文里没有“@谁”；字段构成同 sayPayload */

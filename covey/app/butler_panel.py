@@ -38,6 +38,7 @@ from covey.cards.butler_panel import (COMPACT, EFFORT, ENABLE, HARNESS, KINDS, S
                                                     TOPIC_RUN_MODE, TOPIC_WORKSPACE, CLAUDE, follow_text,
                                                     REVIEW_EFFORT, REVIEW_HARNESS, REVIEW_MODEL, REVIEW_PROVIDER,
                                                     LEAD_EFFORT, LEAD_HARNESS, LEAD_MODEL, LEAD_PROVIDER,
+                                                    STEWARD_EFFORT, STEWARD_HARNESS, STEWARD_MODEL, STEWARD_PROVIDER,
                                                     PART_OF, SECTION, SECTIONS,
                                                     butler_panel_card)
 from covey.cards.launch_config import effort_choices
@@ -59,11 +60,13 @@ MODE_NOTICES = {True: '已改成交给管家：私聊顶层的消息交给管家
                 False: '已改成每条直接开一个话题；已开的话题照常在各自的话题串里继续。'}
 REVIEW = 'review'  # The scope of 独立复核's rows (ROW_CHANGES).
 LEAD = 'lead'  # The scope of 专项负责人's rows (ROW_CHANGES).
+STEWARD = 'steward'
 # Said on the card once another setting was saved (docs/ui.md 5.2: 保存后用一句灰字回执), by the scope of the row
 # (ROW_CHANGES), else its page.
 SAVED = {BUTLER: '已保存：管家下一轮起照这个来。', TOPIC: '已保存：之后新开的话题照这个来。', WORKSPACE: '已保存。',
          REVIEW: '已保存：之后点的独立复核照这个来。',
-         LEAD: '已保存：之后新建的专项，负责人照这个来；已有的专项在专项卡上点「换配置」。'}
+         LEAD: '已保存：之后新建的专项，负责人照这个来；已有的专项在专项卡上点「换配置」。',
+         STEWARD: '已保存：之后新建的幕僚长照这个来；已有的在专项卡上点「换配置」。'}
 # A row whose change waits for the butler to be idle and starts a new session (app/butler.py write_topic).
 SAVED_NEW_SESSION = '已保存：管家手上这一轮做完后换过去，开一个新会话，最近的对话会带上。'
 SAVED_OF = {HARNESS: SAVED_NEW_SESSION, SPACE: SAVED_NEW_SESSION}
@@ -251,6 +254,8 @@ ROW_CHANGES = {
     REVIEW_MODEL: (REVIEW, pick_model), REVIEW_EFFORT: (REVIEW, pick_effort),
     LEAD_HARNESS: (LEAD, pick_lead_harness), LEAD_PROVIDER: (LEAD, pick_provider),
     LEAD_MODEL: (LEAD, pick_model), LEAD_EFFORT: (LEAD, pick_effort),
+    STEWARD_HARNESS: (STEWARD, pick_lead_harness), STEWARD_PROVIDER: (STEWARD, pick_provider),
+    STEWARD_MODEL: (STEWARD, pick_model), STEWARD_EFFORT: (STEWARD, pick_effort),
 }
 
 
@@ -436,16 +441,16 @@ class ButlerPanel:
                                  else default_entry(choices, review.harness)),
                         lambda entry, option: budget_effort(entry, option) if option else '',
                         lambda **fields: {'review': dataclasses.replace(review, **fields)})
-        elif page == LEAD:
+        elif page in (LEAD, STEWARD):
             if not projects.enabled():
                 return None  # A card drawn while projects were on: the section is gone.
             # 专项负责人's: as 独立复核's, a model named once a Harness is chosen.
-            lead = settings.lead
+            lead = getattr(settings, page)
             rows = Rows(lead.harness, lead.model, lead.effort, False,
                         lambda: (entry_of(choices, lead.harness, lead.model) if lead.model
                                  else default_entry(choices, lead.harness)),
                         lambda entry, option: budget_effort(entry, option) if option else '',
-                        lambda **fields: {'lead': dataclasses.replace(lead, **fields)})
+                        lambda **fields: {page: dataclasses.replace(lead, **fields)})
         elif page == BUTLER:
             # The butler's own Harness; no model is its default model (default_entry), whose budgets the 思考预算 row
             # offers and the turn runs with. Its topic.json takes a budget as it is (app/butler.py keep_topic): 推荐 is

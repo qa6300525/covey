@@ -66,6 +66,19 @@ class BindingTest(unittest.TestCase):
         found = lead_harness.binding(self.apps, {**self.root, REDACTION_KEY: True}, {"harness": "codex"}, None)
         self.assertEqual((found["harness_id"], found["source"]), ("claude", "butler"))
 
+    def test_steward_follows_only_compatible_choices_in_order(self):
+        lead = butler_settings.LeadModel("claude", "lead", "low")
+        own = butler_settings.LeadModel("codex", "own", "high")
+        call = {"harness": "claude", "model": "named"}
+        for root, explicit, saved, fallback, model in (
+                (self.root, call, own, lead, "named"), (self.root, None, own, lead, "own"),
+                (self.root, None, butler_settings.LeadModel(), lead, "lead"),
+                (self.root, None, butler_settings.LeadModel("pi"), lead, "lead"),
+                ({**self.root, REDACTION_KEY: True}, None, own, lead, "lead"),
+                ({**self.root, REDACTION_KEY: True}, None, own, None, "opus-x")):
+            with self.subTest(model=model, saved=saved):
+                self.assertEqual(lead_harness.binding(self.apps, root, explicit, fallback, steward=saved)["model"], model)
+
     def test_why_a_harness_cannot_run_a_lead(self):
         self.assertEqual(lead_harness.refusal(self.apps, "codex"), "")
         self.assertEqual(lead_harness.refusal(self.apps, "pi"), lead_harness.CANNOT_LEAD)
@@ -87,6 +100,17 @@ class BindingTest(unittest.TestCase):
 
 
 class SettingsFileTest(unittest.TestCase):
+    def test_steward_defaults_to_follow_and_round_trips_separately(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / butler_settings.FILE
+            write_json(path, {"lead": {"harness": "claude"}})
+            self.assertEqual(butler_settings.load(tmp).steward, butler_settings.LeadModel())
+            saved = butler_settings.LeadModel("codex", "gpt-x", "high")
+            butler_settings.update(tmp, steward=saved)
+            self.assertEqual(butler_settings.load(tmp).steward, saved)
+            self.assertEqual(butler_settings.load(tmp).lead.harness, "claude")
+            self.assertEqual(json.loads(path.read_text())["steward"]["effort"], "high")
+
     def test_the_leads_model_is_saved_and_read_back_and_a_bad_field_reads_as_none(self):
         with tempfile.TemporaryDirectory() as tmp:
             butler_settings.update(tmp, lead=butler_settings.LeadModel(harness="codex", model="gpt-x", effort="high"))

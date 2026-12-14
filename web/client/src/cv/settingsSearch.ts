@@ -124,6 +124,7 @@ export function buildSettingsSearchIndex(
     if (cfg.main) addRows(out, cfg.main.rows, 'config', cfgLabel, cfgGroup, cfg.main.title || '管家', 'st-sec-main');
     if (cfg.review) addRows(out, cfg.review.rows, 'config', cfgLabel, cfgGroup, cfg.review.title || '独立复核', 'st-sec-review');
     if (cfg.lead) addRows(out, cfg.lead.rows, 'config', cfgLabel, cfgGroup, cfg.lead.title || '专项负责人', 'st-sec-lead');
+    if (cfg.steward) addRows(out, cfg.steward.rows, 'config', cfgLabel, cfgGroup, cfg.steward.title || '幕僚长', 'st-sec-steward');
     if (cfg.more?.length) addRows(out, cfg.more, 'config', cfgLabel, cfgGroup, '更多', 'st-sec-more');
     if (cfg.council) {
       out.push({

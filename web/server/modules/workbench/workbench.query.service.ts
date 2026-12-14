@@ -825,6 +825,7 @@ export class WorkbenchQueryService {
         status: p.status,
         status_reason: str(d.status_reason),
         lead_topic_key: str(d.lead_topic_key) || null,
+        ...(d.is_steward === true ? { is_steward: true, coordinating_count: num(d.coordinating_count) } : {}),
         started_at: typeof d.started_at === 'number' ? d.started_at : null,
         topic_keys: arr<string>(d.topic_keys),
         memory: arr<MemoryItem>(d.memory),
