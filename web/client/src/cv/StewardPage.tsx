@@ -136,7 +136,8 @@ function Profile({ role }: { role: string }) {
 
 function StewardQuestionCard({ question, snap }: { question: QuestionView; snap: SnapshotResponse }) {
   const sourceTopic = snap.topics.find((t) => t.key === question.topic_key);
-  const form = useQuestionForm(question.topic_key, question, [], false);
+  const { data } = useTurns(question.topic_key);
+  const form = useQuestionForm(question.topic_key, question, data?.outbox ?? [], false);
   return <QuestionPanel form={form} topicKey={question.topic_key} topicNode={sourceTopic?.node} />;
 }
 

@@ -36,7 +36,7 @@ from covey.app.triage_view import held_questions, lead_held
 from covey.app.answers import AnswerIncomplete, answer_fields
 from covey.cards.question_cards import triage_element
 from covey.core import memory as core_memory
-from covey.core import butler_settings, project_gates, project_memory, projects, triage, turn_source
+from covey.core import butler_settings, project_gates, project_memory, projects, run_dir, triage, turn_source
 from covey.core.jobs import find_job_record, saved_job, upsert_job_record
 from covey.core.locks import resource_lock, topic_lock
 from covey.core.statuses import RUNNING
@@ -46,6 +46,7 @@ from covey.core.text import cut
 from covey.core.topics import topic_file, topic_label
 from covey.core.trace import stage_notes, with_stage_notes
 from covey.core.trace_store import load_trace
+from covey.feishu.transport import is_ambiguous_failure, last_failure, set_failure
 
 LEAD, OWNER = "lead", "owner"
 NOTE = "（负责人按专项记忆替主人答的）"  # The 补充说明 of an answer the lead gave.
@@ -322,9 +323,39 @@ def show(env, record) -> bool:
         return bool(job is not None and app.questions.show_handed_on(ctx, job, record))
     if record.get("steward") and not record.get("body_delivery_required"):
         path = question_path(state, record["token"])
+        sent = False
         with resource_lock("question-card", str(path.absolute())):
-            sent = app.questions.publish_question_card(ctx, record, visible={**record, "display_pending": False})
-            app.questions.display.commit_display(ctx, path, sent)
+            current = read_object(path)
+            if not current or current.get("status", "pending") != "pending" or not current.get("display_pending"):
+                return bool(current and current.get("question_message_id"))
+            if current.get("question_message_id"):
+                app.questions.display.commit_display(ctx, path, True)
+                sent = True
+            else:
+                with run_dir.inflight_intent(
+                    ctx.state_dir,
+                    kind="question_card",
+                    key=str(current.get("token") or path.stem),
+                    detail=f"steward question card {str(current.get('token') or path.stem)[:12]}",
+                    shutdown=getattr(getattr(app.questions, "runtime", None), "shutdown", None),
+                ) as intent:
+                    if intent is None:
+                        return False
+                    intent.mark_io_started()
+                    set_failure(None)
+                    sent = bool(app.questions.publish_question_card(ctx, current, visible={**current, "display_pending": False}))
+                    failure = last_failure()
+                    after = read_object(path) or current
+                    if sent or after.get("question_message_id"):
+                        sent = True
+                        app.questions.display.commit_display(ctx, path, True)
+                    else:
+                        if is_ambiguous_failure(failure):
+                            intent.mark_uncertain(reason=getattr(failure, "category", "") or "ambiguous_question_card")
+                        else:
+                            intent.abort()
+                        if after.get("status", "pending") == "pending" and not after.get("question_message_id"):
+                            app.questions.display.commit_display(ctx, path, False)
         if sent:
             current = read_object(path) or record
             try:
@@ -385,6 +416,119 @@ def show_here(questions, ctx, job, record, written) -> bool:
     return True
 
 
+def _steward_uncertain_needs_card(record, now=None) -> bool:
+    """Whether an uncertain steward question still lacks a top-level owner verification card and has retries left."""
+    if not (isinstance(record, dict) and record.get("status") == "uncertain" and record.get("steward")):
+        return False
+    if record.get("question_message_id"):
+        return False
+    found = triage.of(record)
+    tries = int(found.get("uncertain_reshows") or 0)
+    if tries >= RESHOW_TRIES:
+        return False
+    if now is None or tries == 0:
+        return True
+    last = float(found.get("uncertain_reshown_at") or found.get("at") or 0)
+    return now - last >= RESHOW_EVERY
+
+
+def _show_uncertain_card(env, path, record) -> bool:
+    """Publish a top-level verification card once for an uncertain steward question that never had a card."""
+    state = Path(env.state_dir)
+    found = question_target(env, record)
+    if found is None:
+        return False
+    app, ctx = found
+    sent = False
+    with resource_lock("question-card", str(path.absolute())):
+        current = read_object(path)
+        if not current or current.get("status") != "uncertain":
+            return bool(current and current.get("question_message_id"))
+        if current.get("question_message_id"):
+            return True
+        with run_dir.inflight_intent(
+            ctx.state_dir,
+            kind="question_card",
+            key=f"uncertain-{current.get('token') or path.stem}",
+            detail=f"steward uncertain card {str(current.get('token') or path.stem)[:12]}",
+            shutdown=getattr(getattr(app.questions, "runtime", None), "shutdown", None),
+        ) as intent:
+            if intent is None:
+                return False
+            intent.mark_io_started()
+            set_failure(None)
+            sent = bool(app.questions.publish_question_card(ctx, current, visible={**current, "display_pending": False}))
+            failure = last_failure()
+            after = read_object(path) or current
+            if sent or after.get("question_message_id"):
+                sent = True
+            elif is_ambiguous_failure(failure):
+                intent.mark_uncertain(reason=getattr(failure, "category", "") or "ambiguous_question_card")
+            else:
+                intent.abort()
+    if sent:
+        current = read_object(path) or record
+        try:
+            app.questions.display.paint_task_card(ctx, current)
+        except Exception as exc:  # noqa: BLE001 - the verification card is out
+            env.runtime.log(f"question triage uncertain task card not repainted: {type(exc).__name__}")
+    return bool(sent)
+
+
+def _settle_uncertain_steward(env, path, record, *, who="", detail="", now=None) -> tuple[bool, bool]:
+    """Move an uncertain held question out of HELD and ensure the owner receives a top-level verification card."""
+    state = Path(env.state_dir)
+    now = time.time() if now is None else now
+    label_who = who or (record["steward"].get("name") if isinstance(record.get("steward"), dict) else "") or "负责人"
+    why = f"{label_who}的代答已保存但送达未确认" + (f"：{cut(detail, 80)}" if detail else "")
+
+    def move(row):
+        if row.get("status") != "uncertain" or triage.state(row) != triage.HELD:
+            return None
+        return triage.moved(row, triage.ESCALATED, why=cut(why, 120), by="error", at=now, answering=0)
+
+    moved = update_question(path, move)
+    latest = moved or read_object(path) or record
+    if moved is not None:
+        found = triage.of(moved)
+        owner = moved.get("steward")
+        if isinstance(owner, dict) and owner.get("lead"):
+            label = f"「{owner.get('project_name') or '原专项'}」负责人"
+        else:
+            label = topic_label(state, moved.get("topic_id")) or str(moved.get("topic_id"))[:8]
+        if found.get("project"):
+            log_row(state, found["project"],
+                    f"待主人核查：{label} · {summary(moved)}（代答已保存但送达未确认）",
+                    topic=moved.get("topic_id"), kind="escalated")
+    if not latest.get("steward") or latest.get("question_message_id"):
+        return moved is not None, bool(latest.get("question_message_id"))
+    stamped = update_question(path, lambda row: {
+        **row,
+        "triage": {**triage.of(row), "uncertain_reshown_at": now,
+                   "uncertain_reshows": int(triage.of(row).get("uncertain_reshows") or 0) + 1},
+    } if _steward_uncertain_needs_card(row) else None)
+    if stamped is None:
+        current = read_object(path) or latest
+        return moved is not None, bool(current.get("question_message_id"))
+    sent = False
+    try:
+        sent = _show_uncertain_card(env, path, stamped)
+    except Exception as exc:  # noqa: BLE001 - sweep retries up to RESHOW_TRIES
+        env.runtime.log(f"question triage uncertain card failed token={str(stamped.get('token'))[:8]}: {type(exc).__name__}")
+    return moved is not None, sent
+
+
+def has_pending_work(state_dir) -> bool:
+    """Whether any triage held, unshown escalated, or unnotified uncertain steward question still requires sweeping."""
+    state = Path(state_dir)
+    if lead_held(state):
+        return True
+    store = directory_store(state / "questions")
+    if any(unshown(row) and int(triage.of(row).get("reshows") or 0) < RESHOW_TRIES for _, row in store.query(status="pending")):
+        return True
+    return any(_steward_uncertain_needs_card(row) for _, row in store.query(status="uncertain"))
+
+
 def review_failure(state, record, now):
     if not projects.enabled() or not steward.review_scope(state, record):
         return "跟进已暂停、结束或原现场已变更"
@@ -415,6 +559,9 @@ def sweep(env, now=None) -> None:
             answering = float(found.get("answering") or 0)
             if record.get("status", "pending") != "pending":
                 if record.get("steward"):
+                    if record.get("status") == "uncertain":
+                        _settle_uncertain_steward(env, path, record, now=now)
+                        continue
                     if record.get("delivery_state") == "awaiting_ack" and answering and now - answering >= triage.ANSWERING:
                         job = find_job_record(state, record.get("job_key")) or {}
                         if job.get("status") not in RUNNING:
@@ -456,6 +603,12 @@ def sweep(env, now=None) -> None:
     for _, record in directory_store(state / "questions").query(status="pending"):
         if reshow_due(record, now):
             reshow(env, record, now)
+    for path, record in directory_store(state / "questions").query(status="uncertain"):
+        if _steward_uncertain_needs_card(record, now):
+            try:
+                _settle_uncertain_steward(env, path, record, now=now)
+            except Exception as exc:  # noqa: BLE001 - the others are looked at all the same
+                env.runtime.log(f"question triage uncertain sweep failed token={str(record.get('token'))[:8]}: {type(exc).__name__}")
 
 
 def settle_closed(env) -> None:
@@ -742,10 +895,24 @@ def answer(env, app, ctx, chat, project, answers, event_id, found=(), *, token="
                             if triage.held(row) and triage.of(row).get("event") == event_id else None)
             raise ValueError(f"没有提交：{exc}") from exc
         who = record["steward"]["name"] if isinstance(record.get("steward"), dict) and record["steward"].get("name") else "负责人"
-        escalate(env, taken, f"{who}的回答没有送出：" + cut(str(exc), 80), by="error")
+        detail = cut(str(exc), 80)
+        latest = read_object(path) or taken
+        if latest.get("status") == "uncertain":
+            _, card_sent = _settle_uncertain_steward(env, path, latest, who=who, detail=detail)
+            if latest.get("steward"):
+                if card_sent:
+                    raise ValueError(f"代答已保存但送达未确认，已为主人补发核查卡，请等待主人核查：{detail}") from exc
+                raise ValueError(f"代答已保存但送达未确认，核查卡暂未送达（系统将自动兜底补发），请勿重复代答：{detail}") from exc
+            raise ValueError(f"回答已保存但送达未确认，请等待主人核查：{detail}") from exc
+        if latest.get("status", "pending") == "pending":
+            moved, _ = _escalate_detail(env, taken, f"{who}的回答没有送出：" + detail, by="error")
+            if isinstance(exc, AnswerIncomplete):
+                raise ValueError(f"没有提交：{exc}") from exc
+            if moved:
+                raise ValueError(f"回答没有送出，问题已转给主人：{detail}") from exc
         if isinstance(exc, AnswerIncomplete):
             raise ValueError(f"没有提交：{exc}") from exc
-        raise ValueError(f"回答没有送出，问题已转给主人：{cut(str(exc), 80)}") from exc
+        raise ValueError(f"回答没有送出（原题状态已变为 {latest.get('status', 'unknown')}）：{detail}") from exc
     saved = read_object(path)
     if record.get("steward"):
         settled_review(state, saved)

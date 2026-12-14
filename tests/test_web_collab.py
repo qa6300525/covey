@@ -142,7 +142,10 @@ class StewardTest(CollabCase):
         ids = [PID, self.pid]
         for i, (phrase, note) in enumerate((("来跟进 和 ，正常推进", "正常推进"), ("请跟进 与 本周内收口", "本周内收口"),
                                            ("正常推进、本周内收口", "正常推进、本周内收口"),
-                                           ("帮忙跟进及", ""), ("请幕僚长来跟进、", ""), ("本周内收口", "本周内收口"))):
+                                           ("帮忙跟进及", ""), ("请幕僚长来跟进、", ""), ("本周内收口", "本周内收口"),
+                                           ("正常推进，保留原验收标准", "正常推进"),
+                                           ("跟进，正常推进，保留原验收标准", "正常推进"),
+                                           ("和 正常推进，保留原验收标准", "正常推进"))):
             with self.subTest(phrase=phrase):
                 self.assertEqual(self.say(f"pills{i}", BUTLER, room=True, text=phrase, to=self.picks)[0], "done")
                 event = self.heard[-1]

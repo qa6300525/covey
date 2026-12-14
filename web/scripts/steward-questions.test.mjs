@@ -83,4 +83,13 @@ test('源码契约：/steward 待拍板与代答留痕、预置短语芯片、�
     const src = readFileSync(join(CV, f), 'utf8');
     assert.match(src, /stewardTakenKeys\(/u, `${f} 必须扣除已被幕僚长接管的题防止原专项双计`);
   }
+
+  // P1-1: StewardQuestionCard 必须订阅原话题 outbox，防止异步拒绝后卡死折叠态
+  assert.match(stewardPage, /useTurns\(question\.topic_key\)/u, 'P1-1 StewardQuestionCard 必须订阅原话题 outbox');
+  assert.match(stewardPage, /useQuestionForm\(question\.topic_key,\s*question,\s*data\?\.outbox\s*\?\?\s*\[\],\s*false\)/u);
+
+  // P1-2: 大厅时间线新升级卡必须从实时 snap.questions 查找元数据，不得依赖不含 questions 的 names 缓存
+  const conv = readFileSync(join(CV, 'Conversation.tsx'), 'utf8');
+  assert.match(conv, /const matchedQ = \(snap \?\? names\)\?\.questions\.find\(/u, 'P1-2 matchedQ 必须读实时 snap.questions');
+  assert.match(conv, /<QuestionRow[^>]+question=\{matchedQ\}\s+snap=\{snap \?\? names\}/u);
 });

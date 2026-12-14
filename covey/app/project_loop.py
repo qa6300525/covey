@@ -1010,7 +1010,7 @@ class ProjectLoop:
         has_steward = any(row.get("coordinating") for row in records)
         if triage.enabled() or has_steward or self._steward_sweep:
             triage_flow.sweep(self.env, now)
-            self._steward_sweep = has_steward
+            self._steward_sweep = has_steward or triage_flow.has_pending_work(state)
         for record in records:
             if record.get("expired") or record.get("state") != projects.ACTIVE:
                 continue

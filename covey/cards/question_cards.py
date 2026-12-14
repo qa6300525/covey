@@ -137,13 +137,13 @@ def question_element(record, tags="", *, headed=False, compact=0):
                 "content": f"相同问题已在后续卡片回答 · 后续任务 #{record['continuation_job_id']}。无需重复提交。"}
     if folded(record):
         return settled_element(record)
+    if record.get("status") in {"cancelled", "uncertain", "submitting", "answered", SET_ASIDE}:
+        return settled_element(record)
     if triage.held(record):
         return triage_element(record)
     if record.get("display_pending") or (record.get("body_delivery_required") and not record.get("body_delivery_confirmed")):
         return {"tag": "markdown", "element_id": "q_" + token,
                 "content": "完整结果或问题控件尚未送达，请使用本话题任务卡的重试按钮，重新投递后再回答。"}
-    if record.get("status") in {"cancelled", "uncertain", "submitting", "answered", SET_ASIDE}:
-        return settled_element(record)
     return _question_form(record, token, tags, headed, compact)
 
 

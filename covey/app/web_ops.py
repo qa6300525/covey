@@ -252,9 +252,8 @@ class Ops:
                     or any(payload.get(field) for field in ("models", "integrator", "quote", "collab"))):
                 raise ValueError("请在大厅单独交办幕僚长，不带引用、附件或协作汇总方")
             targets = [key for key in picked if key != steward.ENTRY]
-            command = steward.room_instruction(state, chat, targets, text)
-            note = steward.ROOM_NOTE.search(text) if targets else None
-            return self.tell_butler(chat, row, command, steward_note=note.group() if note else "")
+            command, steward_note = steward.parse_room_instruction(state, chat, targets, text)
+            return self.tell_butler(chat, row, command, steward_note=steward_note)
         if not text and not files:
             raise ValueError("话是空的")
         self_quote = (quote.get("topic_key") == topic and topic != steward.ENTRY and payload.get("room") is not True

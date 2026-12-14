@@ -97,8 +97,8 @@ def assign(state, chat, ids, words):
     return {pid: "" if quiet(state, target) else signal(state, target) for pid, target in targets.items()}
 
 
-def room_instruction(state, chat, topics, text):
-    """Only the entry plus explicit lead pills can stand in for a written list."""
+def parse_room_instruction(state, chat, topics, text) -> tuple[str, str]:
+    """Only the entry plus explicit lead pills can stand in for a written list. Returns ``(command, progress_note)``."""
     ids = []
     for topic in topics:
         lead = projects.lead_record(state, topic, chat)
@@ -107,25 +107,30 @@ def room_instruction(state, chat, topics, text):
         ids.append(lead["id"])
     if len(ids) == 1:
         raise ValueError(MORE)
+    extracted_note = ""
     if ids:
-        # 胶囊已从正文移除。只消化名单间的连词和确定的进度说明，其余文字仍须整句通过原口令。
+        # 胶囊已从正文移除。先剥前导连词，再消化尾部或前置进度短语，其余文字仍须整句通过原口令。
         profile = butler_settings.load(state).steward_profile
         prefix = re.match(rf"^(?:请|麻烦)?(?:让)?(?P<role>{role_pattern(profile.name)})?\s*(?:来|请|帮忙|帮我)?跟进", text)
         role = prefix["role"] if prefix and prefix["role"] else "幕僚长"
         rest = text[prefix.end():] if prefix else text
+        rest = re.sub(r"^(?:[、，,：:；;\s]+|(?:和|与|及(?!时)))+", "", rest)
         note = ROOM_NOTE.search(rest)
         if note:
+            extracted_note = note.group()
             rest = rest[:note.start()]
         rest = rest.strip(" ，,：:；;、。.")
-        head_note = ROOM_NOTE_HEAD.match(rest)
-        if head_note:
-            rest = rest[head_note.end():].strip(" ，,：:；;、。.")
+        if not extracted_note:
+            head_note = ROOM_NOTE_HEAD.match(rest)
+            if head_note:
+                extracted_note = head_note.group()
+                rest = rest[head_note.end():].strip(" ，,：:；;、。.")
         selected = "".join(f"「{pid}」" for pid in ids)
         if "「" in rest:
             rest = re.sub(r"」\s*(?:和|与|及)\s*「", "」「", rest)
             # 手写名单先按原文核对；入队后即使专项改名，也不能把授权转给同名的新专项。
             named_targets(state, chat, role + "跟进" + rest, ids)
-            return role + "跟进" + selected + rest.rpartition("」")[2]
+            return role + "跟进" + selected + rest.rpartition("」")[2], extracted_note
         rest = rest.lstrip("和与及、 ，,")
         if rest and not re.fullmatch(KEEP, rest):
             if NON_DIRECTIVE.search(text):
@@ -139,7 +144,12 @@ def room_instruction(state, chat, topics, text):
     elif text.startswith("跟进"):
         text = "幕僚长" + text
     named_targets(state, chat, text, ids or None)
-    return text
+    return text, extracted_note
+
+
+def room_instruction(state, chat, topics, text):
+    """Only the entry plus explicit lead pills can stand in for a written list."""
+    return parse_room_instruction(state, chat, topics, text)[0]
 
 
 def target_of(state, record, pid):

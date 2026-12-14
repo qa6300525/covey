@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from covey.app import butler_tools, dispatch_cards, interaction, overview, project_facts, project_lead, project_loop, question_display, triage as flow, web_collect, web_pairing
+from covey.cards import question_cards
 from covey.core import ask_kinds, board_read, butler, butler_settings, project_gates, project_memory, projects, triage
 from covey.core.butler_requests import Request
 from covey.core.jobs import upsert_job_record
@@ -360,3 +361,192 @@ class StewardQuestions(HeldFixture):
         self.assertEqual(paired["closed_by"], "steward")
         self.assertIn("子房", web_pairing.settled_words(answered_row))
         self.assertNotIn("专项负责人", web_pairing.settled_words(answered_row))
+
+    def test_p0_1_owner_risk_catches_ramp_quota_and_credential_actions_without_false_positives(self):
+        must_hit = [
+            "是否开始放量？",
+            "灰度阶段结束，直接放量到 50% 吗？",
+            "是否提高 API 调用额度？",
+            "本次压测用哪套 API 密钥？",
+            "是否复用旧的 secret 跑任务？",
+            "是否重置现有令牌？",
+            "切换哪个 api_key 进行调用？",
+            "数据库密码切到新密码还是保持旧密码？",
+            "是否轮换服务私钥？",
+            "疑似令牌泄露怎么处理？",
+            "是否更换线上 cookie？",
+            "是否更新或修改生产 api_key？",
+        ]
+        for q in must_hit:
+            with self.subTest(hit=q):
+                risk = project_gates.owner_risk([{"id": "0", "question": q, "options": [{"label": "A"}, {"label": "B"}]}])
+                self.assertTrue(bool(risk), f"高危题漏拦: {q}")
+        must_pass = [
+            "表单校验里 password 字段最小长度定 8 位还是 12 位？",
+            "修改 password 字段最小长度校验规则用 8 位还是 12 位？",
+            "链表节点的删除逻辑用哨兵节点还是双指针？",
+            "缓存 TTL 设 5 分钟还是 15 分钟？",
+            "分页默认每页 20 条还是 50 条？",
+            "日志级别默认 INFO 还是 WARN？",
+            "额度页面样式按单栏还是双栏排布？",
+            "放量说明文档放 docs 还是 wiki？",
+        ]
+        for q in must_pass:
+            with self.subTest(safe=q):
+                risk = project_gates.owner_risk([{"id": "0", "question": q, "options": [{"label": "A"}, {"label": "B"}]}])
+                self.assertEqual(risk, "", f"普通技术题被误伤({risk}): {q}")
+
+    def test_p0_2_uncertain_answer_never_lies_leaves_held_and_sends_or_retries_verification_card(self):
+        # 1. submit_answer 落入 uncertain 后，triage.answer 迁出 HELD、不谎报已转交，并为主人补发顶层核查卡
+        self.deliver()
+        def fail_to_uncertain(ctx, chat, token, fields, event_id):
+            transition_question(self.path, {"pending"}, status="submitting", answers={"0": {"answers": ["新版"]}},
+                                display_pending=False)
+            transition_question(self.path, {"submitting"}, status="uncertain")
+            raise RuntimeError("disk full during continuation enqueue")
+
+        def send_verify(ctx, record, visible=None):
+            update_question(self.path, lambda row: {**row, "question_message_id": "om_uncertain_1", "card_id": "c_u1"})
+            return True
+
+        with mock.patch.object(self.app.questions, "submit_answer", side_effect=fail_to_uncertain), \
+                mock.patch.object(self.app.questions, "publish_question_card", side_effect=send_verify) as pub:
+            with self.assertRaises(ValueError) as cm:
+                flow.answer(self.env, self.app, self.ctx_topic, CHAT, projects.read_record(self.state, SID),
+                            {"0": "新版"}, "ev_u1", token=self.record["token"], evidence=[self.ref])
+        self.assertIn("送达未确认", str(cm.exception))
+        self.assertIn("补发核查卡", str(cm.exception))
+        self.assertNotIn("问题已转给主人", str(cm.exception))
+        pub.assert_called_once()
+        saved = self.saved()
+        self.assertEqual(saved["status"], "uncertain")
+        self.assertEqual(triage.state(saved), triage.ESCALATED)
+        self.assertEqual(triage.of(saved).get("by"), "error")
+        self.assertEqual(triage.of(saved).get("answering"), 0)
+        self.assertEqual(saved.get("question_message_id"), "om_uncertain_1")
+
+        # 2. 若核查卡首次也发送失败，sweep() 兜底补发并在发成后停止重复发送
+        write_json(self.path, {
+            **self.record, "status": "uncertain", "display_pending": False,
+            "answers": {"0": {"answers": ["新版"]}},
+            "steward": {"id": SID, "name": "子房", "project_key": PID, "project_name": "迁移账单", "lead": False, "risk": ""},
+            "triage": {"state": triage.ESCALATED, "project": SID, "by": "error", "at": 1000.0,
+                       "uncertain_reshows": 1, "uncertain_reshown_at": 1000.0},
+        })
+        self.assertTrue(flow.has_pending_work(self.state))
+        with mock.patch.object(self.app.questions, "publish_question_card", side_effect=send_verify) as pub2:
+            flow.sweep(self.env, now=1065.0)
+            pub2.assert_called_once()
+            self.assertEqual(self.saved().get("question_message_id"), "om_uncertain_1")
+            self.assertFalse(flow.has_pending_work(self.state))
+            flow.sweep(self.env, now=1130.0)
+            pub2.assert_called_once()
+
+    def test_p0_3_show_rereads_under_lock_and_is_idempotent_with_inflight_intent(self):
+        self.deliver()
+        stale = {
+            **self.saved(),
+            "body_delivery_required": False,
+            "display_pending": True,
+            "triage": {**triage.of(self.saved()), "state": triage.ESCALATED},
+        }
+        # 1. 磁盘记录已经发过卡（display_pending=False, question_message_id 已有）时，旧快照调用 show() 不重发不倒退
+        write_json(self.path, {**stale, "display_pending": False, "question_message_id": "om_already"})
+        with mock.patch.object(self.app.questions, "publish_question_card") as pub:
+            self.assertTrue(flow.show(self.env, stale))
+            pub.assert_not_called()
+        self.assertFalse(self.saved().get("display_pending"))
+
+        # 2. 原题已终态（answered/cancelled）时，旧快照调用 show() 不重发
+        write_json(self.path, {**stale, "status": "cancelled", "display_pending": True})
+        with mock.patch.object(self.app.questions, "publish_question_card") as pub:
+            self.assertFalse(flow.show(self.env, stale))
+            pub.assert_not_called()
+
+        # 3. 首次发卡成功落 question_message_id，即使 publish 返回 False 也不倒退回 display_pending=True
+        write_json(self.path, stale)
+        def persist_then_false(ctx, record, visible=None):
+            update_question(self.path, lambda row: {**row, "question_message_id": "om_written"})
+            return False
+        with mock.patch.object(self.app.questions, "publish_question_card", side_effect=persist_then_false):
+            self.assertTrue(flow.show(self.env, stale))
+        self.assertFalse(self.saved().get("display_pending"))
+
+        # 4. 重启门禁（inflight_intent 返回 None）时不发卡
+        write_json(self.path, stale)
+        from covey.core import run_dir
+        with mock.patch.object(run_dir, "inflight_intent") as gate, \
+                mock.patch.object(self.app.questions, "publish_question_card") as pub:
+            gate.return_value.__enter__.return_value = None
+            self.assertFalse(flow.show(self.env, stale))
+            pub.assert_not_called()
+
+    def test_p1_3_settled_status_wins_over_display_pending_on_card_element(self):
+        for status, expected in (("cancelled", "已取消"), ("answered", "已回答"), ("set_aside", "不处理"), ("uncertain", "未确认")):
+            with self.subTest(status=status):
+                row = {
+                    **self.record, "status": status, "display_pending": True,
+                    "answers": {"0": {"answers": ["新版"]}},
+                    "steward": {"id": SID, "name": "子房", "project_key": PID, "project_name": "迁移账单", "lead": False, "risk": ""},
+                }
+                el = question_cards.question_element(row)
+                text = json.dumps(el, ensure_ascii=False)
+                self.assertNotIn("尚未送达", text)
+                self.assertIn(expected, text)
+
+    def test_p1_4_steward_sweep_continues_after_last_steward_clears_until_unshown_reshown(self):
+        from covey.app import project_loop
+        self.deliver()
+        # 模拟 COVEY_PROJECT_TRIAGE=0 且最后一位幕僚长已清权，但留有一道 unshown 需 60s 后补发的题
+        t0 = 2000.0
+        write_json(self.path, {
+            **self.saved(), "status": "pending", "body_delivery_required": False, "display_pending": True,
+            "triage": {"state": triage.ESCALATED, "project": SID, "by": "system", "at": t0, "reshows": 0},
+        })
+        projects.update(self.state, SID, lambda p: p.update(coordinating={}))
+        loop = project_loop.ProjectLoop(self.env.runtime, self.env)
+        loop._steward_sweep = True
+        with mock.patch.dict(os.environ, {"COVEY_PROJECT_TRIAGE": "0"}):
+            # 第一次 tick（间隔不足 60s）：不重发，但因存在待重发 unshown，_steward_sweep 必须保持 True
+            with mock.patch.object(self.app.questions, "publish_question_card", return_value=True) as pub:
+                loop.tick(now=t0 + 10)
+                pub.assert_not_called()
+                self.assertTrue(loop._steward_sweep)
+                # 65s 后第二次 tick：触发 reshow 成功发卡，随后 _steward_sweep 才置 False
+                def mark_sent(ctx, record, visible=None):
+                    update_question(self.path, lambda row: {**row, "question_message_id": "om_reshown"})
+                    return True
+                pub.side_effect = mark_sent
+                loop.tick(now=t0 + 65)
+                pub.assert_called_once()
+                self.assertFalse(loop._steward_sweep)
+
+    def test_p1_6_web_collect_project_state_excludes_steward_taken_waiting_questions(self):
+        # 原普通专项仅有被幕僚长接管的负责人待答题时，project_state 与 project_items 不应残留「等你 / 有问题等你回答」
+        lead_topic = projects.read_record(self.state, PID)["lead_topic_id"]
+        lead_q = {
+            **self.record, "token": "lead_q_token_0001", "topic_id": lead_topic,
+            "status": "pending", "body_delivery_required": False, "display_pending": False,
+            "question_message_id": "om_lead_q_1",
+            "steward": {"id": SID, "name": "子房", "project_key": PID, "project_name": "迁移账单", "lead": True, "risk": ""},
+            "triage": {"state": triage.ESCALATED, "project": SID, "by": "lead", "at": time.time()},
+        }
+        write_json(self.state / "questions" / "lead_q_token_0001.json", lead_q)
+        collector = web_collect.Collector(self.env)
+        collector.states[lead_topic] = "等你"
+        items = collector.project_items(self.state, CHAT, force=True)
+        ordinary = next(item for item in items if item["key"] == PID)
+        self.assertEqual(ordinary["data"]["status"], "在做")
+        self.assertEqual(ordinary["data"]["status_reason"], "")
+        # 若该普通专项另有一道未被幕僚长接管的成员待答题，仍正常显示「等你 / 有问题等你回答」
+        plain_q = {
+            **self.record, "token": "plain_q_token_002", "topic_id": self.job.topic_id,
+            "status": "pending", "body_delivery_required": False, "display_pending": False,
+            "question_message_id": "om_plain_q_2",
+        }
+        write_json(self.state / "questions" / "plain_q_token_002.json", plain_q)
+        collector.states[self.job.topic_id] = "等你"
+        items2 = collector.project_items(self.state, CHAT, force=True)
+        ordinary2 = next(item for item in items2 if item["key"] == PID)
+        self.assertEqual(ordinary2["data"]["status"], "等你")
+        self.assertEqual(ordinary2["data"]["status_reason"], "有问题等你回答")

@@ -78,11 +78,13 @@ _PERSONAL = re.compile(
     r"\b(?:please|need\s+you\s+to|require[sd]?\s+(?:your|owner|manual))\s+(?:login|sign[\s-]?in|authorize|approve|confirm)\b",
     re.I,
 )
+_CRED_NOUN = (
+    r"(?:cookies?|tokens?|密钥|私钥|密码|口令|令牌(?!桶)|凭据|secrets?|api[_ -]?keys?)"
+    r"(?!\s*(?:字段|长度|强度|复杂度|校验|规则|格式|类型|命名|文档|注释|说明|占位|提示|输入框|表单|组件|样式|枚举|单测|测试|用例))"
+)
 _CREDENTIALS = re.compile(
-    r"(?:填|填写|写进|写入|提供|粘贴|传给|提交|硬编码|明文|暴露|导出|泄露|放进)[^，。\n]{0,12}"
-    r"(?:cookies?|tokens?|密钥|私钥|密码|口令|凭据|secrets?|api[_ -]?keys?)|"
-    r"(?:cookies?|tokens?|密钥|私钥|密码|口令|凭据|secrets?|api[_ -]?keys?)[^，。\n]{0,12}"
-    r"(?:写进|写入|放进|硬编码|明文|提交|发给|传给)",
+    rf"(?:填|填写|写进|写入|提供|粘贴|传给|提交|硬编码|明文|暴露|导出|泄露|放进|切换|切到|复用|重置|轮换|选|选择|用哪套|用哪个|更新|修改|更换|换成|替换|吊销)[^，。\n]{{0,12}}{_CRED_NOUN}|"
+    rf"{_CRED_NOUN}[^，。\n]{{0,12}}(?:写进|写入|放进|硬编码|明文|提交|发给|传给|切换|切到|复用|重置|轮换|更新|修改|泄露|更换|换成|替换|吊销|选哪|用哪)",
     re.I,
 )
 _OPS_EXTRA = re.compile(

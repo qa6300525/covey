@@ -117,6 +117,7 @@ class Shared:
         self.project_rows = {}  # project id -> (what it was built from, its item) (Collector.project_items).
         self.job_seqs = {}  # topic id -> {job id: seq of its answer turn}, of a topic in a collaboration (the evidence's seq).
         self.states = {}  # topic id -> its state word, from its last build (a project's 等你 reads it).
+        self.own_waiting = {}  # topic id -> bool: waiting for the ordinary project itself (excluding steward-taken asks).
         self.unpaired = {}  # topic id -> its answer turns with no task record, as last logged (count_unpaired).
         self.unseen = set()
         self.board = None  # topic id -> its group on the board (``board_groups``); None without the board (COVEY_PINNED_TOPICS unset).
@@ -199,6 +200,7 @@ class Collector:
         self.projects_left = set()  # The projects still to be built again since ``projects_due`` (PROJECTS_FORCED a look).
         self.history, self.extra, self.figures, self.files = self.shared.history, self.shared.extra, self.shared.figures, self.shared.files
         self.receipts, self.job_seqs, self.states, self.unpaired = self.shared.receipts, self.shared.job_seqs, self.shared.states, self.shared.unpaired
+        self.own_waiting = self.shared.own_waiting
         self.leads = {}  # lead topic id -> its project's record (COVEY_PROJECTS=1 only), from this look.
         self.projects = {}  # project id -> its record, from this look (a member topic's ``joined_at``).
         self.log = log  # The bridge.log writer (WebSync's runtime.log); None: nothing logged.
@@ -852,6 +854,11 @@ class Collector:
                 council_state = str(raw_councils[-1].get("status") or "")
         word = self.word(records, latest, questions, starts, subagents=subagents_only, council_state=council_state)
         self.states[topic] = word
+        asking = [row for row in questions if board_read.asks(row)]
+        self.own_waiting[topic] = (word == "等你") and (
+            starts or council_state == "awaiting_owner"
+            or any(not row.get("steward") for row in asking)
+            or not asking)
         label, title = ("", BUTLER_TITLE) if butler else ("", LEAD_TITLE) if project else self.label_of(state, topic)
         data, stamp = self.kept_json(topic_file(state, topic))
         found = None if butler else project_of(data)  # projects.topic_project's reading of the same topic.json.
@@ -1623,7 +1630,7 @@ class Collector:
             pid = record["id"]
             members = [topic for topic in record.get("threads") or () if isinstance(topic, str)]
             lead = str(record.get("lead_topic_id") or "")
-            word, why = self.project_state(record, [lead, *members])
+            word, why = self.project_state(record, [lead, *members], state=state)
             basis = (web_sync.rev(record), word, why, project_stamp(state, str(pid)))
             kept = self.shared.project_rows.get(pid)
             if kept is not None and kept[0] == basis and not (force is True or (isinstance(force, (set, frozenset)) and str(pid) in force)):
@@ -1736,17 +1743,31 @@ class Collector:
                 out["topic_number"] = int(label[1:]) if label[1:].isdigit() else 0
         return out
 
-    def project_state(self, record, topics) -> tuple:
-        state = record.get("state")
-        if state == projects.DONE:
+    def project_state(self, record, topics, state=None) -> tuple:
+        proj_state = record.get("state")
+        if proj_state == projects.DONE:
             return "做完", "再说话会重开"
-        if state == projects.CANCELLED:
+        if proj_state == projects.CANCELLED:
             return "已取消", ""
-        if state == projects.PAUSED:
+        if proj_state == projects.PAUSED:
             if record.get("state_reason") == projects.IDLE:
                 return "收起", "没有新的事"
             return "停住", projects.REASON_WORDS.get(record.get("state_reason"), str(record.get("state_reason") or ""))
-        if any(self.states.get(topic) == "等你" for topic in topics):
+        is_steward = "coordinating" in record
+        for topic in topics:
+            if self.states.get(topic) != "等你":
+                continue
+            if is_steward:
+                return "等你", "有问题等你回答"
+            if topic in self.own_waiting:
+                if self.own_waiting[topic]:
+                    return "等你", "有问题等你回答"
+                continue
+            if state is not None:
+                asking = [row for _, row in directory_store(Path(state) / "questions").query(topic_id=topic)
+                          if board_read.asks(row)]
+                if asking and all(row.get("steward") for row in asking):
+                    continue
             return "等你", "有问题等你回答"
         return "在做", ""
 
