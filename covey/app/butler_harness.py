@@ -81,9 +81,11 @@ def drawn(settings, apps):
 
 
 def workspace_of(state_dir, default_workdir, settings) -> tuple:
-    """(name, directory) of the workspace the butler runs in: the settings' when it is saved still, else the default one."""
+    """(name, directory) of the workspace the butler runs in: the settings' when saved and local, else the default one."""
+    from covey.core import devices
     config = load_config(state_dir, default_workdir)
-    name = settings.workspace if settings.workspace in config["workspaces"] else config["default"]
+    raw_val = config["workspaces"].get(settings.workspace, "")
+    name = settings.workspace if (settings.workspace in config["workspaces"] and not devices.device_shaped(str(raw_val))) else config["default"]
     return name, str(Path(config["workspaces"][name]).expanduser().resolve())
 
 

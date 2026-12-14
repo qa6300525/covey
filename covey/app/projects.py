@@ -293,13 +293,36 @@ class Projects:
         path = topic_file(state, lead)
         if read_object(path).get("project") == field:
             return True
-        root = read_object(topic_file(state, butler.butler_topic_id(chat)))
+        butler_topic_path = topic_file(state, butler.butler_topic_id(chat))
+        root = read_object(butler_topic_path)
         if not root.get("harness_id"):
             # The butler has not run in this chat yet (a project 整理专项 or the web page started): what its first message
             # would write, on the Harness it runs on now (app/butler_harness.py unwritten_topic).
             root = butler_harness.unwritten_topic(state, self.env.topics.apps)
             if not root:
                 raise RuntimeError("no enabled Harness can run the lead: none takes the Bridge tools")
+        else:
+            # If the owner updated butler harness/model/effort in main-thread.json after topic.json was written
+            # (before sending another message to the butler), inherit the latest explicit settings instead of stale topic.json.
+            settings_path = butler_settings.path(state)
+            try:
+                if settings_path.is_file() and settings_path.stat().st_mtime_ns > butler_topic_path.stat().st_mtime_ns:
+                    fresh = butler_harness.unwritten_topic(state, self.env.topics.apps)
+                    if fresh:
+                        from covey.core.redaction import TOPIC_KEY as REDACTION_KEY
+                        if fresh["harness_id"] != root.get("harness_id"):
+                            root = {**root, "harness_id": fresh["harness_id"], "model": fresh["model"], "effort": fresh["effort"]}
+                        else:
+                            if fresh["model"]:
+                                root = {**root, "model": fresh["model"]}
+                            if fresh["effort"]:
+                                root = {**root, "effort": fresh["effort"]}
+                        if fresh.get(REDACTION_KEY):
+                            root = {**root, REDACTION_KEY: True}
+                        else:
+                            root = {k: v for k, v in root.items() if k != REDACTION_KEY}
+            except OSError:
+                pass
         source = read_object(topic_file(state, origin["topic_id"])) if origin.get("topic_id") else {}
         data = {key: value for key, value in root.items() if key not in LEAD_DROPS}
         chosen = lead_harness.binding(self.env.topics.apps, root, origin.get("lead"), butler_settings.load(state).lead)

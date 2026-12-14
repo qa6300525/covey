@@ -277,18 +277,23 @@ class Butler:
         model, effort = butler_harness.model_of(settings, app.spec.name)  # A fallback Harness's own default.
 
         def build(saved):
+            same_harness = not saved or saved.get("harness_id") == app.spec.name
             data = {**(saved or {
                 "topic_id": topic_id, "chat_id": chat, "root_id": "", "thread_id": "", "main_thread": True,
                 "harness_id": app.spec.name, "binding_revision": 1, "workspace_locked": True, "harness_locked": True,
-                "model_settings_snapshot": True, "workspace_name": name, "workdir": workdir}),
-                    "model": model, "effort": effort}
+                "model_settings_snapshot": True, "workspace_name": name, "workdir": workdir})}
+            # Keep model/effort consistent with harness_id: when switching harness while a turn is still running,
+            # wait until write_topic swaps harness_id on idle rather than pairing the old harness with the new model.
+            if same_harness:
+                data["model"] = model
+                data["effort"] = effort
             # 脱敏 from the next turn, as 换配置 turns a topic's (app/binding.py set_redaction).
             if settings.redaction:
                 data[REDACTION_KEY] = True
             else:
                 data.pop(REDACTION_KEY, None)
             return data
-        return self.write_topic(ctx, app, topic_id, name, workdir, build)
+        return self.write_topic(ctx, app, topic_id, name, workdir, build, next_model=(model, effort))
 
     def keep_track_topic(self, ctx, app, chat, slot) -> str:
         """The topic.json of track ``slot`` (1..SLOTS, core/butler_tracks.py), created or brought up to date: slot 0's
@@ -315,7 +320,7 @@ class Butler:
         self.write_topic(ctx, app, topic_id, root.get("workspace_name", ""), root.get("workdir", ""), build)
         return topic_id
 
-    def write_topic(self, ctx, app, topic_id, name, workdir, build) -> str:
+    def write_topic(self, ctx, app, topic_id, name, workdir, build, *, next_model=None) -> str:
         """Write the butler's family topic ``topic_id``'s topic.json as ``build(saved)`` says (``saved``: what is
         there, None when nothing is), under LOCK. A workspace or a Harness that changed with nothing running in the
         topic takes its next turn on a new session: ``name``, ``workdir`` and ``app`` are the new ones, and the new
@@ -335,6 +340,8 @@ class Butler:
             if saved and moved and not self.runtime.jobs.in_topic(topic_id):
                 data.update(workspace_name=name, workdir=workdir, harness_id=app.spec.name,
                             binding_revision=int(data.get("binding_revision", 1)) + 1)
+                if next_model is not None:
+                    data["model"], data["effort"] = next_model
                 pointer = path.parent / app.spec.session_filename
                 with self.runtime.session_lock:
                     revision, session = capture_session_state(pointer, app.spec.session_pattern)

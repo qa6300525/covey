@@ -154,6 +154,9 @@ def check_compatibility(gateway, ctx, topic, record, cfg: FallbackConfig):
 
     topic_id = str(record.get("topic_id") or topic.get("topic_id") or "")
     chat_id = str(record.get("chat_id") or topic.get("chat_id") or "")
+    from covey.core import butler
+    if butler.is_butler_topic(topic_id, chat_id):
+        raise ValueError("管家话题不参与自动切备，请在设置里调整管家模型")
     new_caps = backend_capabilities(new_app.backend, new_app.harness.context)
 
     # Never disable redaction to accommodate a fallback model.

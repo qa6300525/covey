@@ -151,7 +151,7 @@ def plan(state_dir, of) -> Placement:
     if role == TOPIC_ROLE and state_dir and projects.enabled() and projects.is_member_topic(state_dir, _topic_of(of)):
         role = MEMBER_ROLE
     row = TABLE[(where, role)]
-    if feishu_quiet():
+    if feishu_quiet(state_dir):
         if role in (TOPIC_ROLE, MEMBER_ROLE):
             # Actionable-only quiet mode: no streaming task cards, no done/stop relay duplicates (TurnDelivery handles terminal failure).
             row = replace(row, task_card=NONE, conclusion=NONE, stop=NONE, quiet=True)
@@ -188,7 +188,7 @@ def feishu_owner_turn(state_dir, job) -> bool:
 
 def quiet_topic(state_dir, job) -> bool:
     """Whether ``job`` belongs to a topic/member suppressed from routine Feishu done/stop replies under COVEY_FEISHU_QUIET=1."""
-    if not feishu_quiet():
+    if not feishu_quiet(state_dir):
         return False
     try:
         return plan(state_dir, job).role in (TOPIC_ROLE, MEMBER_ROLE)

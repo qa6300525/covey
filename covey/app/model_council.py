@@ -3637,7 +3637,12 @@ def after_runner(gateway, job, ctx) -> None:
             _notify_council_skipped(topic_app, state, chat_id, topic_id, council_id, "检查点里的 council 缺少讨论议题（prompt）")
             return
         raw_models = spec.get("models")
-        models_list = raw_models if isinstance(raw_models, list) else []
+        if isinstance(raw_models, list):
+            models_list = raw_models
+        elif isinstance(raw_models, str) and raw_models.strip().lower() == "auto":
+            models_list = ["auto"]
+        else:
+            models_list = []
         topic_title = str(tdata.get("title") or "")
         raw_dir = str(tdata.get("workdir") or getattr(ctx, "workdir", "") or "").strip()
         workdir = Path(raw_dir) if raw_dir else None

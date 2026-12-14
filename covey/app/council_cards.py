@@ -290,6 +290,7 @@ def maybe_handle_topic_message(
                 message_id_override=message_id,
                 council_id_override=cid,
                 tolerate_unavailable=True,
+                default_preset="debate",
             )
             return True
         except ValueError as exc:

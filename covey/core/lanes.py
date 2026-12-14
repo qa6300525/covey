@@ -225,14 +225,16 @@ def feishu_response_only_override(state_dir=None) -> bool | None:
 
 def config_summary(cfg: dict) -> str:
     """Human-readable Chinese summary of when side-lane is quiet vs when it notifies."""
+    fro = bool(cfg.get("feishu_response_only"))
     if not cfg.get("enabled"):
-        base = "已暂停副线静默：主线与副线全天均照常提醒"
-    else:
-        days_text = format_days(cfg.get("days") or ())
-        start = str(cfg.get("start") or "09:30")
-        end = str(cfg.get("end") or "18:30")
-        base = f"{days_text} {start}–{end} 副线静默，其余时段照常提醒"
-    if cfg.get("feishu_response_only"):
+        if fro:
+            return "已暂停副线按时段静默 · 全天仅需回应时弹飞书"
+        return "已暂停副线静默：主线与副线全天均照常提醒"
+    days_text = format_days(cfg.get("days") or ())
+    start = str(cfg.get("start") or "09:30")
+    end = str(cfg.get("end") or "18:30")
+    base = f"{days_text} {start}–{end} 副线静默，其余时段照常提醒"
+    if fro:
         return f"{base} · 飞书仅需回应时提醒"
     return base
 
@@ -287,13 +289,21 @@ def save_config(
         raise ValueError("仅需回应开关必须是布尔值")
     s_m = _parse_hhmm(start)
     e_m = _parse_hhmm(end)
-    if s_m is None or e_m is None:
-        raise ValueError("静默时间格式不对，请填写 HH:MM（如 09:30 和 18:30）")
-    if s_m == e_m:
-        raise ValueError("静默开始时间和结束时间不能相同")
     parsed_days = _parse_days(days)
-    if not parsed_days:
-        raise ValueError("请至少选择一天生效星期")
+    if not enabled:
+        cur = load_config(state_dir)
+        if s_m is None or e_m is None or s_m == e_m:
+            s_m = _parse_hhmm(cur["start"]) or (9 * 60 + 30)
+            e_m = _parse_hhmm(cur["end"]) or (18 * 60 + 30)
+        if not parsed_days:
+            parsed_days = _parse_days(cur["days"]) or DEFAULT_DAYS
+    else:
+        if s_m is None or e_m is None:
+            raise ValueError("静默时间格式不对，请填写 HH:MM（如 09:30 和 18:30）")
+        if s_m == e_m:
+            raise ValueError("静默开始时间和结束时间不能相同")
+        if not parsed_days:
+            raise ValueError("请至少选择一天生效星期")
     tz_name = str(tz or "").strip() or quiet_tz_name()
     try:
         ZoneInfo(tz_name)

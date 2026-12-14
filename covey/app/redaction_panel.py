@@ -125,7 +125,8 @@ def facts(state_dir, key, now=None) -> dict:
             'topics': [{'number': t.get('number'), 'title': t.get('title', ''), 'turns': t.get('turns', 0),
                         'hits': t.get('hits', 0), 'last': stamp(t.get('last'), empty=''), 'at': t.get('last') or None}
                        for t in stats['topics']],
-            'turns': [{'time': stamp(t.get('ts'), empty=''), 'number': t.get('number'), 'model': str(t.get('model') or ''),
+            'turns': [{'time': stamp(t.get('ts'), empty=''), 'at': t.get('ts') or None, 'number': t.get('number'),
+                       'model': str(t.get('model') or ''),
                        'requests': t.get('requests', 0), 'replaced': t.get('replaced', 0)} for t in stats['turns']]}
     try:
         config = load_config(state_dir)

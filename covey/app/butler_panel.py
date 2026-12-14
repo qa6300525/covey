@@ -75,6 +75,15 @@ def workspace_names(state_dir):
     return [str(name) for name in workspaces] if isinstance(workspaces, dict) else []
 
 
+def local_workspace_names(state_dir):
+    """Saved local workspace names (excluding remote device workspaces ``alias:/path`` that the butler cannot run in)."""
+    from covey.core import devices
+    workspaces = read_object(config_path(Path(state_dir))).get('workspaces')
+    if not isinstance(workspaces, dict):
+        return []
+    return [str(name) for name, val in workspaces.items() if not devices.device_shaped(str(val or ''))]
+
+
 def offered(entry, effort, empty=True):
     """Whether the 思考预算 row of ``entry`` (a menu entry, or None) offers ``effort`` (cards/launch_config.py
     effort_choices: '' where ``empty``, the levels by name)."""
@@ -145,10 +154,13 @@ def pick_effort(rows, choices, option, state_dir):
 
 
 def pick_harness(rows, choices, option, state_dir):
-    """新话题默认's Harness: another one empties the model and budget."""
+    """新话题默认's Harness: another one empties the model and budget, and turns off redaction when unsupported."""
     if option and option not in tiers(choices, option)[0]:
         return None
-    return rows.save(**({'harness': option} if option == rows.harness else {'harness': option, 'model': '', 'effort': ''}))
+    if option == rows.harness:
+        return rows.save(harness=option)
+    extra = {'redaction': False} if option and not redacts(choices, option) else {}
+    return rows.save(harness=option, model='', effort='', **extra)
 
 
 def pick_redaction(rows, choices, option, state_dir):
@@ -211,8 +223,8 @@ def saved_notice(kind):
 
 
 def pick_butler_workspace(rows, choices, option, state_dir):
-    """The butler's workspace: '' the default one, else a saved one."""
-    return {'workspace': option} if not option or option in workspace_names(state_dir) else None
+    """The butler's workspace: '' the default one, else a saved local workspace (device workspaces cannot host the butler)."""
+    return {'workspace': option} if not option or option in local_workspace_names(state_dir) else None
 
 
 # A settings row's kind -> (its scope, BUTLER the butler's own, TOPIC a new topic's or bot-wide, REVIEW 独立复核's; what a
@@ -228,7 +240,8 @@ ROW_CHANGES = {
     TOPIC_RUN_MODE: (TOPIC, lambda rows, choices, option, state_dir: (
         rows.save(run_mode=option) if option in RUN_MODES else None)),
     TOPIC_REDACTION: (TOPIC, lambda rows, choices, option, state_dir: (
-        rows.save(redaction=option == 'on') if option in ('on', 'off') else None)),
+        None if option not in ('on', 'off') or (option == 'on' and rows.harness and not redacts(choices, rows.harness))
+        else rows.save(redaction=option == 'on'))),
     TOPIC_WORKSPACE: (TOPIC, lambda rows, choices, option, state_dir: (
         rows.save(workspace=option) if not option or option in workspace_names(state_dir) else None)),
     # 子 Agent: bot-wide (backends/claude/subagents.py), not a new topic's default, though on that page.

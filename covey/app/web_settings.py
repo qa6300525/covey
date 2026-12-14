@@ -144,8 +144,9 @@ class WebSettings:
         except OSError:
             health_stamp = 0
         out.append(health_stamp)
-        from covey.app import web_quota
+        from covey.app import auto_fallback, web_quota
         from covey.core import lanes, loops, model_pricing, project_memory
+        from covey.core.redaction import stats_path as turns_path
         out.append(web_quota.stamp())
         out.append(model_pricing.stamp(state))
         out.append(lanes.stamp(state))
@@ -154,6 +155,42 @@ class WebSettings:
             (row["name"], row["consecutive_failures"], row["backoff_seconds"], row["last_error"])
             for row in loops.degraded_workers(self.env.runtime)
         ))
+        # Monitor groups, nodes, proxy, auto_fallback, and redaction turns so Feishu/runtime changes refresh the page promptly.
+        def _dir_stamp(folder: Path, pattern: str = "*.json") -> tuple:
+            try:
+                if not folder.is_dir():
+                    return (0, 0)
+                files = list(folder.glob(pattern))
+                return (len(files), max((p.stat().st_mtime_ns for p in files), default=0))
+            except OSError:
+                return (0, 0)
+        out.append(_dir_stamp(state / "groups"))
+        nodes_dir = state / "nodes"
+        node_mtimes = []
+        try:
+            if nodes_dir.is_dir():
+                for p in (nodes_dir / "registry.json", *nodes_dir.glob("*/link.json"), *nodes_dir.glob("*/latest.json")):
+                    try:
+                        node_mtimes.append(p.stat().st_mtime_ns)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+        out.append((len(node_mtimes), max(node_mtimes, default=0)))
+        proxy_dir = state / "proxy"
+        try:
+            proxy_cfg_mtime = (proxy_dir / "settings.json").stat().st_mtime_ns
+        except OSError:
+            proxy_cfg_mtime = 0
+        proxy_panel = self.proxy_panel()
+        login_seen = getattr(getattr(getattr(proxy_panel, "proxy", None), "web_login", None), "login_seen", None)
+        out.append((proxy_cfg_mtime, _dir_stamp(proxy_dir / "contacts"), bool(login_seen and login_seen[0])))
+        fb = auto_fallback.settings_status()
+        out.append((fb["enabled"], fb["retries"], fb["harness"], fb["model"], fb["effort"]))
+        try:
+            out.append(turns_path(state).stat().st_mtime_ns)
+        except OSError:
+            out.append(0)
         return tuple(out)
 
     # -- the snapshot ------------------------------------------------------------------------------------------------------------
@@ -311,7 +348,7 @@ class WebSettings:
                                 for each in rows]
         if not settings.enabled:
             return {"on": False, "rows": confirm(rows_of([mode])), "note": cards.MODE_OFF}
-        own = cards.butler_setting_list(settings, choices, LIMIT, panel_rules.workspace_names(ctx.state_dir))
+        own = cards.butler_setting_list(settings, choices, LIMIT, panel_rules.local_workspace_names(ctx.state_dir))
         return {"on": True, **({"note": cards.REDACT_FIRST} if cards.redact_first(settings, choices) else {}),
                 "rows": confirm(rows_of(own + [mode]))}
 
@@ -353,8 +390,9 @@ class WebSettings:
                 "switches": [{"name": name, "label": label, "hint": hint, "on": data["config"].get(name) is True, "editable": True}
                              for name, (label, hint) in SWITCH_ROWS.items()],
                 # 记录: the relays' latest turns as the card's 记录 fold lists them (figures only).
-                "records": [{"time": t.get("time", ""), "number": t.get("number"), "model": t.get("model", ""),
-                             "requests": t.get("requests", 0), "replaced": t.get("replaced", 0)} for t in data.get("turns") or ()],
+                "records": [{"time": t["at"] if t.get("at") is not None else t.get("time", ""), "number": t.get("number"),
+                             "model": t.get("model", ""), "requests": t.get("requests", 0), "replaced": t.get("replaced", 0)}
+                            for t in data.get("turns") or ()],
                 "terms": terms, "ignore_case": data["config"].get("ignore_case") is True, "max_terms": MAX_TERMS,
                 "max_length": MAX_LENGTH}
 
@@ -534,18 +572,41 @@ class WebSettings:
         name, added = add_workspace(ctx.state_dir, ctx.default_workdir, text.strip()[:1000])
         return f"已添加工作区 {name}" if added else f"该目录已在列表中：{name}"
 
+    def _clear_removed_workspace_refs(self, state_dir, removed: list[str]) -> None:
+        """Clear deleted workspace names from main-thread.json so topic_start/butler never stick on removed entries."""
+        if not removed:
+            return
+        import dataclasses
+        gone = set(removed)
+        try:
+            saved = butler_settings.load(state_dir)
+            changes: dict = {}
+            if saved.topic_defaults.workspace in gone:
+                changes["topic_defaults"] = dataclasses.replace(saved.topic_defaults, workspace="")
+            if saved.workspace in gone:
+                changes["workspace"] = ""
+            kept_notes = tuple((k, v) for k, v in saved.workspace_notes if k not in gone)
+            if kept_notes != saved.workspace_notes:
+                changes["workspace_notes"] = kept_notes
+            if changes:
+                _update_settings(state_dir, changes)
+        except (ValueError, OSError):
+            pass
+
     def change_workspace_remove(self, ctx, payload) -> str:
         """移除 of one entry (confirmed on the page first): the list only, the directory and the topics on it stay."""
         name = str(payload.get("workspace") or "")
         removed = remove_workspaces(ctx.state_dir, ctx.default_workdir, [name])
         if not removed:
             raise ValueError("该工作区已不在列表中")
+        self._clear_removed_workspace_refs(ctx.state_dir, removed)
         return f"已从列表移除 {name}，磁盘目录未删除"
 
     def change_workspace_prune(self, ctx, payload) -> str:
         """移除不存在的: every entry whose directory is confirmed gone (never the default, never one that did not answer)."""
         config = load_config(ctx.state_dir, ctx.default_workdir)
         removed = remove_workspaces(ctx.state_dir, ctx.default_workdir, missing_workspaces(config))
+        self._clear_removed_workspace_refs(ctx.state_dir, removed)
         return f"已从列表移除 {len(removed)} 项，磁盘目录未删除" if removed else "没有目录不存在的工作区"
 
     def nodes_panel(self):
@@ -670,11 +731,20 @@ class WebSettings:
             raise ValueError("静默开关必须是布尔值")
         start = payload.get("start")
         end = payload.get("end")
-        if not isinstance(start, str) or not isinstance(end, str):
-            raise ValueError("静默时间格式不对，请填写 HH:MM")
         days = payload.get("days")
-        if not isinstance(days, list) or not days:
-            raise ValueError("请至少选择一天生效星期")
+        if not enabled:
+            # When side-lane quiet window is turned off, fall back to saved/default schedule so toggling
+            # enabled=False or feishu_response_only is never blocked by disabled schedule inputs.
+            current = lanes.load_config(ctx.state_dir, feishu_default=placement.feishu_quiet_env())
+            if not isinstance(start, str) or not isinstance(end, str) or not start.strip() or not end.strip() or start.strip() == end.strip():
+                start, end = current["start"], current["end"]
+            if not isinstance(days, list) or not days:
+                days = list(current["days"])
+        else:
+            if not isinstance(start, str) or not isinstance(end, str):
+                raise ValueError("静默时间格式不对，请填写 HH:MM")
+            if not isinstance(days, list) or not days:
+                raise ValueError("请至少选择一天生效星期")
         tz = payload.get("tz")
         if tz is not None and not isinstance(tz, str):
             raise ValueError("时区格式不正确")

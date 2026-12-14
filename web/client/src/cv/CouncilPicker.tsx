@@ -106,6 +106,7 @@ export const CouncilLauncherModal: React.FC<{
   const [prompt, setPrompt] = useState<string>('');
   const [seededFromInput, setSeededFromInput] = useState<boolean>(false);
   const prevOpenRef = useRef<boolean>(false);
+  const touchedRef = useRef<boolean>(false);
   const taRef = useRef<HTMLTextAreaElement | null>(null);
 
   const effectiveHostKey: string = moderatorKey || currentModelKey || '';
@@ -115,11 +116,19 @@ export const CouncilLauncherModal: React.FC<{
     return hit ? `${hit.item.label} · ${hit.item.harness_title}` : currentModelKey;
   }, [models, currentModelKey]);
 
+  const defaultsSig = `${defaults?.preset ?? ''}|${defaults?.mode ?? ''}|${(defaults?.models ?? []).join(',')}`;
+
   useEffect(() => {
     const justOpened = open && !prevOpenRef.current;
     prevOpenRef.current = open;
-    if (!open) return;
+    if (!open) {
+      touchedRef.current = false;
+      return;
+    }
     if (justOpened) {
+      touchedRef.current = false;
+    }
+    if (justOpened || !touchedRef.current) {
       const defPreset: CouncilPreset = defaults?.preset || 'debate';
       const defMode: 'chatroom' | 'classic' = defaults?.mode || 'chatroom';
       const availableKeys = new Set(models.map((x: SortedCouncilModel) => x.item.key));
@@ -136,6 +145,7 @@ export const CouncilLauncherModal: React.FC<{
         setPrefilledDefaultGuests([]);
       }
     }
+    if (!justOpened) return;
     const cleanSeed = initialPrompt.trim();
     if (cleanSeed && !cleanSeed.includes('covey-mention:')) {
       setPrompt((prev: string) => (prev.trim() ? prev : cleanSeed));
@@ -146,7 +156,7 @@ export const CouncilLauncherModal: React.FC<{
     const timer = window.setTimeout(() => taRef.current?.focus(), 20);
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, topicKey]);
+  }, [open, topicKey, defaultsSig]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -163,6 +173,7 @@ export const CouncilLauncherModal: React.FC<{
   if (!open) return null;
 
   const toggleGuest = (key: string): void => {
+    touchedRef.current = true;
     setAutoGuests(false);
     setGuests((prev: string[]) => {
       if (prev.includes(key)) return prev.filter((k: string) => k !== key);
@@ -283,6 +294,7 @@ export const CouncilLauncherModal: React.FC<{
                     type="button"
                     className={`mc-preset-btn${autoGuests ? '' : ' ghost'}`}
                     onClick={() => {
+                      touchedRef.current = true;
                       setAutoGuests(true);
                       setGuests([]);
                     }}
@@ -294,6 +306,7 @@ export const CouncilLauncherModal: React.FC<{
                     type="button"
                     className="mc-preset-btn ghost"
                     onClick={() => {
+                      touchedRef.current = true;
                       setAutoGuests(false);
                       setGuests(pickDiverseGuests(models, effectiveHostKey, preset === 'quick' ? 2 : 3));
                     }}
@@ -345,7 +358,7 @@ export const CouncilLauncherModal: React.FC<{
                     key={opt.value}
                     className={preset === opt.value ? 'on' : undefined}
                     title={opt.hint}
-                    onClick={() => setPreset(opt.value)}
+                    onClick={() => { touchedRef.current = true; setPreset(opt.value); }}
                   >
                     {opt.label}
                   </button>
@@ -361,7 +374,7 @@ export const CouncilLauncherModal: React.FC<{
                     type="button"
                     key={opt.value}
                     className={mode === opt.value ? 'on' : undefined}
-                    onClick={() => setMode(opt.value)}
+                    onClick={() => { touchedRef.current = true; setMode(opt.value); }}
                   >
                     {opt.label}
                   </button>

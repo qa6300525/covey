@@ -206,14 +206,24 @@ def turn_lane_note(state_dir, topic_id: str, *, chat_id: str = "") -> str:
     if not tid or butler.is_butler_root(tid, str(chat_id or "")):
         return ""
     lane = effective_topic_lane(state_dir, tid)
-    window = lanes.quiet_hours_text(state_dir=state_dir)
+    cfg = lanes.load_config(state_dir=state_dir)
+    window = f"{cfg['start']}–{cfg['end']}"
+    days_label = lanes.format_days(cfg["days"])
+    if not cfg["enabled"]:
+        if lane == lanes.MAIN:
+            return f"\n\n当前话题赛道：主线（{lanes.MAIN}）。当前已暂停副线静默，主线与副线全天均照常推送提醒与问题卡。"
+        return (
+            f"\n\n当前话题赛道：副线（{lanes.SIDE}）。"
+            f"请遵守单步收尾、不主动催促拍板、不自动连续扩跑多轮；当前已暂停副线静默，全天照常提醒。"
+        )
+    prefix = "工作日" if sorted(cfg["days"]) == [1, 2, 3, 4, 5] else days_label
     if lane == lanes.MAIN:
         return (
             f"\n\n当前话题赛道：主线（{lanes.MAIN}）。"
-            f"工作日静默时段（{window}）内主线照常推送提醒与问题卡。"
+            f"{prefix}静默时段（{window}）内主线照常推送提醒与问题卡。"
         )
     return (
         f"\n\n当前话题赛道：副线（{lanes.SIDE}）。"
         f"请遵守单步收尾、不主动催促拍板、不自动连续扩跑多轮；"
-        f"工作日静默时段（{window}）内仅飞书直聊本轮放行，网页操作、负责人派出的子话题及后台完成/提问仅在话题内落盘静默等待，不外推私聊打扰。"
+        f"{prefix}静默时段（{window}）内仅飞书直聊本轮放行，网页操作、负责人派出的子话题及后台完成/提问仅在话题内落盘静默等待，不外推私聊打扰。"
     )

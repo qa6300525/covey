@@ -274,7 +274,8 @@ def hand_on(gateway, job, ctx, record, ask) -> None:
             outcome = "no_butler"
         else:
             from covey.app import lane_routing
-            suppress_dm = lane_routing.should_suppress_dm(state, record, topic_id=topic)
+            from covey.core import placement
+            suppress_dm = lane_routing.should_suppress_dm(state, record, topic_id=topic) or placement.feishu_quiet(state)
             if suppress_dm:
                 stage = "not_queued"
                 message = f"{WEB_PREFIX}handover-{path.stem[:24]}"

@@ -23,6 +23,7 @@ from covey.core.state import read_object, write_json
 
 JOINS = "node-joins.json"  # <state>/web/: {alias: {state: joining|failed|done, at, message}}.
 JOIN_KEPT = 1800  # A join that ended is shown this long.
+JOINING_TTL = 300  # An in-progress SSH join older than this (e.g. after Bridge restart) expires instead of sticking forever.
 DOTS = {"🟢": "ok", "🟠": "tight", "🔴": "down", "⚪": "never"}
 
 
@@ -33,8 +34,17 @@ def joins_path(state_dir) -> Path:
 def read_joins(state_dir, now=None) -> dict:
     now = time.time() if now is None else now
     joins = read_object(joins_path(state_dir))
-    return {alias: row for alias, row in joins.items()
-            if isinstance(row, dict) and (row.get("state") == "joining" or now - float(row.get("at") or 0) < JOIN_KEPT)}
+    out = {}
+    for alias, row in joins.items():
+        if not isinstance(row, dict):
+            continue
+        age = now - float(row.get("at") or 0)
+        if row.get("state") == "joining":
+            if age < JOINING_TTL:
+                out[alias] = row
+        elif age < JOIN_KEPT:
+            out[alias] = row
+    return out
 
 
 _JOIN_LOCK = threading.Lock()
@@ -129,8 +139,14 @@ def proxy_tab(ctx, panel, row, limit) -> dict:
     groups = {}
     for contact in contacts:
         source = records.source_of(contact)
-        if source and contact.get("source_name"):
-            groups[source] = contact["source_name"]
+        source_info = contact.get("source")
+        source_name = (
+            (source_info.get("name") if isinstance(source_info, dict) else "")
+            or contact.get("source_name")
+            or ""
+        )
+        if source and source_name:
+            groups[source] = str(source_name)
     enabled = bool(settings.get("enabled"))
     paused = sum(1 for c in contacts if c.get("paused"))
     return {"summary": " · ".join(["开着" if enabled else "关着", f"白名单 {len(contacts)} 个"] + ([f"暂停 {paused} 个"] if paused else [])),

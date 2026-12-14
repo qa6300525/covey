@@ -122,12 +122,14 @@ def catalog(env, ctx, chat) -> dict:
     workspaces = [{"name": name, "device": titles.get(name, ""), "harnesses": list(harnesses.get(name) or ()),
                    **({"exec_node": remote[name]} if name in remote else {})}
                   for name in found.names]
+    chosen_entry = ranked.get(found.model) or {}
     return {"models": models, "workspaces": workspaces,
             "commands": slash_catalog.items(),
             "run_modes": [{"value": key, "text": text} for key, text in RUN_MODES.items()],
-            "preselect": {"model": found.model, "effort": plain_budget(ranked.get(found.model) or {}, found.effort), "work_mode": found.work_mode,
-                          "redaction": "on" if defaults.redaction else "off", "workspace": found.workspace,
-                          "run_mode": defaults.run_mode if found.workspace not in remote and defaults.run_mode in RUN_MODES else "direct"}}
+            "preselect": {"model": found.model, "effort": plain_budget(chosen_entry, found.effort), "work_mode": found.work_mode,
+                          "redaction": "on" if defaults.redaction and bool(chosen_entry.get("redaction")) else "off",
+                          "workspace": found.workspace,
+                          "run_mode": defaults.run_mode if found.workspace not in remote and found.workspace not in titles and defaults.run_mode in RUN_MODES else "direct"}}
 
 
 def record_path(state_dir, op_id) -> Path:

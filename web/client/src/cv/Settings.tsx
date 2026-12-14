@@ -683,18 +683,17 @@ const LaneQuietSection: React.FC<{ cfg: SettingsLaneQuiet; ops: Ops }> = ({ cfg,
     || days.length !== origDays.length
     || days.some((d: number, idx: number) => d !== origDays[idx]);
 
-  const timeInvalid: boolean = !/^([01]\d|2[0-3]):[0-5]\d$/.test(start) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(end) || start === end;
-  const daysInvalid: boolean = days.length === 0;
+  const timeInvalid: boolean = enabled && (!/^([01]\d|2[0-3]):[0-5]\d$/.test(start) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(end) || start === end);
+  const daysInvalid: boolean = enabled && days.length === 0;
   const invalidMsg: string = timeInvalid
     ? (start === end ? '静默开始时间和结束时间不能相同' : '请填写有效的开始和结束时间')
     : daysInvalid
       ? '请至少选择一天生效星期'
       : '';
 
-  const basePreview: string = !enabled
-    ? '已暂停副线静默：主线与副线全天均照常提醒'
-    : `${days.join(',') === '1,2,3,4,5' ? '周一至周五' : days.length === 7 ? '每天' : days.map((d) => WEEKDAY_OPTS[d - 1]?.label ?? '').join('、')} ${start}–${end} 副线静默，其余时段照常提醒`;
-  const previewText: string = feishuResponseOnly ? `${basePreview} · 飞书仅需回应时提醒` : basePreview;
+  const previewText: string = !enabled
+    ? (feishuResponseOnly ? '已暂停副线按时段静默 · 全天仅需回应时弹飞书' : '已暂停副线静默：主线与副线全天均照常提醒')
+    : `${days.join(',') === '1,2,3,4,5' ? '周一至周五' : days.length === 7 ? '每天' : days.map((d) => WEEKDAY_OPTS[d - 1]?.label ?? '').join('、')} ${start}–${end} 副线静默，其余时段照常提醒${feishuResponseOnly ? ' · 飞书仅需回应时提醒' : ''}`;
 
   const save = (): void => {
     if (invalidMsg) return;
@@ -1021,7 +1020,7 @@ const RedactionTab: React.FC<{ p: SettingsRedactionPage; ops: Ops; feishu: strin
           <div className="st-list">
             {p.records.length ? p.records.map((r, i: number) => (
               <div key={`${r.time}-${i}`} className="st-r st-tr st-tp">
-                <span className="st-when st-rt">{ago(r.time, now)}</span>
+                <span className="st-when st-rt">{typeof r.time === 'number' ? ago(r.time, now) : String(r.time || '')}</span>
                 <span className="st-no">{r.number ? `T${r.number}` : ''}</span>
                 <span className="st-tt">{r.model}</span>
                 <span className="st-when">请求 {r.requests} 次 · 替换 {r.replaced} 处</span>
@@ -1083,13 +1082,16 @@ const TermsEditor: React.FC<{ p: SettingsRedactionPage; ops: Ops }> = ({ p, ops 
   const busy: boolean = s?.phase === 'saving';
   const text: string = draft ?? base;
   const plan: TermPlan = planTerms(text, p.terms, p.ignore_case, p.max_terms, p.max_length);
-  // 保存成功后快照带回新词表，再以它为准（先照草稿画，不闪回旧的）
+  // 保存成功后清空草稿（兼容词表变更与「没有变化」两种 done 路径，避免底栏残留并遮蔽远端更新）
   useEffect(() => {
     if (s?.phase === 'done') setDraft(null);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [base]);
+  }, [base, s?.phase]);
   const edit = (t: string): void => setDraft(t === base ? null : t);
-  const save = (): void => void ops.run('redaction:terms', { what: 'terms', add: plan.add, remove: plan.remove });
+  const save = (): void => {
+    void ops.run('redaction:terms', { what: 'terms', add: plan.add, remove: plan.remove }).then((res: OpEnd) => {
+      if (res === 'done') setDraft(null);
+    });
+  };
   const q: string = find.trim().toLowerCase();
   const shown: TermLine[] = q ? plan.lines.filter((l: TermLine) => l.text.toLowerCase().includes(q)) : plan.lines;
   const problems: TermLine[] = plan.lines.filter((l: TermLine) => l.state === 'bad');
@@ -1174,10 +1176,10 @@ const GroupRow: React.FC<{ g: SettingsGroupItem; ops: Ops }> = ({ g, ops }) => {
   const fid = `free:${g.key}`;
   const fs: Phase | undefined = ops.st[fid];
   const choices = g.free_choices ?? [];
-  // 点了先照选的画，快照回来再以快照为准；没成功回到快照
+  // 仅在保存进行中展示乐观态；失败/超时或保存完成后回到快照值（避免 8 秒后 fade 把 phase 改回 done 导致回跳失败项）
   const [want, setWant] = useState<string | null>(null);
   useEffect(() => setWant(null), [g.free_mode]);
-  const mode: string | null = want !== null && fs?.phase !== 'failed' ? want : (g.free_mode ?? null);
+  const mode: string | null = want !== null && fs?.phase === 'saving' ? want : (g.free_mode ?? null);
   return (
     <div className="st-ws st-gr">
       <div className="st-wh">
@@ -1235,12 +1237,13 @@ const NodeRow: React.FC<{ n: SettingsNodesPage['items'][number]; ops: Ops }> = (
   const [ask, setAsk] = useState<boolean>(false);
   const id = `node:${n.alias}`;
   const s: Phase | undefined = ops.st[id];
+  const offline: boolean = n.dot === 'down' || n.dot === 'never';
   return (
     <div className="st-ws">
       <div className="st-wh">
-        <i className={`st-dot ${DOT[n.dot ?? (n.grey ? 'never' : 'ok')] ?? 'never'}`} aria-hidden="true" />
+        <i className={`st-dot ${DOT[n.dot ?? 'never'] ?? 'never'}`} aria-hidden="true" />
         <b className="st-wn">{n.title}</b>
-        <span className={`st-nl ${n.grey ? 'st-faint' : 'st-usev'}`}>{n.line}</span>
+        <span className={`st-nl ${offline ? 'st-faint' : 'st-usev'}`}>{n.line}</span>
         {!n.local && !ask ? <button type="button" className="st-link danger st-end" disabled={s?.phase === 'saving'} onClick={() => setAsk(true)}>移除</button> : null}
       </div>
       {ask ? (

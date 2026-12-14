@@ -406,8 +406,10 @@ def plan_start(env, args, settings, *, ask=False, probe=None):
     app, base = found["app"], found["base"]
     config = load_config(Path(env.state_dir), base.default_workdir)
     scheduled = args.get("_scheduled") is True
-    workspace = (arg_text(args.get("workspace")) or defaults.workspace) if scheduled else (
-        defaults.workspace or arg_text(args.get("workspace")))
+    # Ignore a stale topic_defaults.workspace that was later removed from workspace-config.json.
+    default_ws = defaults.workspace if defaults.workspace in config["workspaces"] else ""
+    workspace = (arg_text(args.get("workspace")) or default_ws) if scheduled else (
+        default_ws or arg_text(args.get("workspace")))
     if workspace not in config["workspaces"]:
         return f"没有登记工作区「{workspace}」，可选：{'、'.join(config['workspaces'])}。"
     value, binding, device = config["workspaces"][workspace], None, None

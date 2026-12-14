@@ -283,6 +283,8 @@ class WebSync:
         self.sent_since = None  # When ``sent`` last started empty (wall clock).
         self.last_full = 0.0
         self.settings_due, self.settings_stamps = True, None  # The 设置 item: built on a full look, after the page changed one, or when its files did.
+        self._settings_gen = 0  # Monotonic counter bumped on each settings mutation so concurrent pushes never clear a newer dirty flag.
+        self.pricing_stamp = None
         self.settings_lock = threading.Lock()  # push_settings runs in both threads.
         self.tidy_stamps, self.tidy_lock, self.tidy_failed = None, threading.Lock(), 0  # The 整理专项 item (push_tidy).
         self.asks_failed, self.asks_tried, self.asks_full = 0, None, False  # The 要你处理 item (push_asks): failures in a row, the rev tried last, a pass began.
@@ -839,16 +841,21 @@ class WebSync:
         except (OSError, ValueError):
             pass
 
+    def mark_settings_due(self) -> None:
+        """Mark the settings snapshot dirty and advance its generation so an in-flight push cannot clear this update."""
+        self._settings_gen += 1
+        self.settings_due = True
+
     def settings_items(self, chat, now, full) -> list:
         """The ``settings`` item when due: on a full look, after a page change or when the settings files changed."""
         if getattr(self.env, "settings", None) is None:
             return []
         builder = self.ops.web_settings
         try:
+            gen = self._settings_gen
             stamps = builder.stamps()
             if not (full or self.settings_due or stamps != self.settings_stamps):
                 return []
-            self.settings_due, self.settings_stamps = False, stamps
             items = [web_sync.item("settings", web_sync.SETTINGS_KEY, builder.snapshot(chat, now))]
             from covey.app import web_quota
             quota_snapshot = web_quota.read_cached(now)
@@ -856,23 +863,28 @@ class WebSync:
                 items.append(web_sync.item("settings", web_sync.QUOTA_KEY, quota_snapshot))
             from covey.core import model_pricing
             p_stamp = model_pricing.stamp(Path(self.env.state_dir))
-            prev_p = getattr(self, "pricing_stamp", p_stamp)
+            prev_p = self.pricing_stamp
             self.pricing_stamp = p_stamp
-            if full or p_stamp != prev_p:  # 本周用量: once a full look, or immediately when model pricing changed.
+            pricing_changed = (prev_p is not None and p_stamp != prev_p) or (prev_p is None and p_stamp > 0 and not full and self.settings_stamps is not None)
+            if full or pricing_changed:  # 本周用量: once a full look, or immediately when model pricing changed.
                 items.append(web_sync.item("settings", web_sync.USAGE_KEY, builder.usage(now)))
                 if quota_snapshot is not None:
                     web_quota.maybe_start_auto_refresh(now=now, log=self.runtime.log)
+            self.settings_stamps = stamps
+            if self._settings_gen == gen:
+                self.settings_due = False
             return items
         except Exception as exc:  # noqa: BLE001 - logged; the next look tries again
             self.runtime.log(f"web settings not built: {type(exc).__name__}")
             return []
 
-    def push_settings(self, chat, now, full=False) -> int:
+    def push_settings(self, chat, now, full=False, *, wait: bool = False) -> int:
         """The ``settings`` item posted on its own when it is due and changed (``settings_items``): from the pass thread each step (a few
         stats of its files: a change on the card is on the page a second later, however long the quick looks take) and on a full pass;
         and from the inbox thread right after the page changed a setting, so it is on the page before the operation's ack. One at a
         time (``settings_lock``). How many went (0 or 1); a failed post is logged and tried on the next look."""
-        if not self.settings_lock.acquire(blocking=False):
+        acquired = self.settings_lock.acquire(timeout=15.0) if wait else self.settings_lock.acquire(blocking=False)
+        if not acquired:
             return 0  # The other thread posts it, or a look left behind still holds it (a read on the network disk that hangs).
         try:
             due = [each for each in self.settings_items(chat, now, full)
@@ -882,11 +894,12 @@ class WebSync:
             try:
                 self._post_upsert({"items": due, "deleted": []})
             except Exception as exc:  # noqa: BLE001 - the inbox goes on; the settings are due again
-                self.settings_due = True
+                self.mark_settings_due()
                 self.runtime.log(f"web settings not pushed: {type(exc).__name__}: {self.why(exc)}")
                 return 0
             for each in due:
                 self.sent[(each["type"], each["key"])] = each["rev"]
+            self.sent_changed = True
             return len(due)
         finally:
             self.settings_lock.release()
@@ -1186,9 +1199,9 @@ class WebSync:
             began = time.monotonic()
             chat = self.runtime.access.owner_chat()
             if kind_name in ("settings", "quota_refresh", "quota_config"):  # sync updated settings/quota
-                self.settings_due = True
+                self.mark_settings_due()
                 if chat:
-                    self.push_settings(chat, time.time())
+                    self.push_settings(chat, time.time(), wait=True)
             elif kind_name in ("tidy", "tidy_decide"):
                 self.tidy_stamps = None
                 if chat:
@@ -1256,7 +1269,7 @@ class WebSync:
             if wanted:  # Only after an operation that changed them: an empty poll reads no file (T673).
                 chat = self.runtime.access.owner_chat()
                 if chat:
-                    self.push_settings(chat, time.time())
+                    self.push_settings(chat, time.time(), wait=True)
                     self.push_tidy(time.time())
                 wanted = False
             pushed = time.monotonic()
@@ -1334,9 +1347,10 @@ class WebSync:
                     self.collector.touch(opened)
                 self.wake.set()  # The quick look builds what the operation touched now, not at its next tick.
                 if kind_name in ("settings", "quota_refresh", "quota_config"):  # sync updated settings/quota
-                    self.settings_due = wanted = True  # Pushed below, before the ack: the page reads the new settings when it sees done.
+                    self.mark_settings_due()
+                    wanted = True  # Pushed below, before the ack: the page reads the new settings when it sees done.
                 elif kind_name == "launch":
-                    self.settings_due = True  # Preselect refresh runs asynchronously so launch ack is not blocked.
+                    self.mark_settings_due()  # Preselect refresh runs asynchronously so launch ack is not blocked.
                 if kind_name == "tidy_decide":
                     self.tidy_stamps, wanted = None, True  # Pushed below, before the ack, as the settings are.
                 if kind_name in ("project_pin", "project_lane", "project_expire") and state == "done" and row.get("project_key"):
