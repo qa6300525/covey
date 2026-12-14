@@ -374,14 +374,19 @@ class ButlerPanelTests(UnifiedCase):
 
     @mock.patch.dict(os.environ, {'COVEY_PROJECTS': '1'})
     def test_steward_card_changes_only_its_own_defaults(self):
+        settings.update(self.ctx.state_dir, steward_profile=settings.StewardProfile("文若", "荀彧", "不展示补充全文"))
         self.ask()
         self.part('steward')
+        self.assertIn("称呼：文若", self.text())
+        self.assertIn("荀彧 · 中枢守界", self.text())
+        self.assertNotIn("不展示补充全文", self.text())
         self.assertLess(self.text().index('**专项负责人**'), self.text().index('**幕僚长**'))
         self.assertIn('跟随专项负责人', self.text())
         for event, option in (('choose', 'codex'), ('follow', '')):
             self.click(self.option(panel_card.STEWARD_HARNESS, option), event_id=event,
                        message=f'om_panel{self.app.messenger.create_and_send_card.call_count}')
             self.assertEqual(self.settings().steward.harness, option)
+            self.assertEqual(self.settings().steward_profile.name, "文若")
             self.assertEqual(self.settings().lead, settings.LeadModel())
             self.assertIn(panel.SAVED[panel.STEWARD], self.text())
         self.assertEqual(self.settings().steward, settings.LeadModel())

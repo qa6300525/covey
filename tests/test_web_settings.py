@@ -16,7 +16,7 @@ from covey.app.butler_env import ButlerEnv
 from covey.app.web_ops import Ops
 from covey.app.web_sync import WebSync
 from covey.cards import butler_panel as cards
-from covey.core import butler_settings as settings, groups as group_records, redaction, web_sync
+from covey.core import butler_settings as settings, groups as group_records, projects, redaction, web_sync
 from covey.core.state import write_json
 from covey.core.workspaces import config_path
 from covey.core.defaults import RECOMMENDED
@@ -110,6 +110,46 @@ class WebSettingsTest(UnifiedCase):
             self.assertIn("复核 ", self.snap()["config"]["summary"])
             self.assertEqual(self.op(what="row", kind=cards.REVIEW_HARNESS, option="")[0], "done")
             self.assertEqual(settings.load(self.ctx.state_dir).review, settings.ReviewModel())
+
+    @mock.patch.dict(os.environ, {"COVEY_PROJECTS": "1"})
+    def test_steward_profile_round_trip_and_model_are_independent(self):
+        state = self.ctx.state_dir
+        section = self.snap()["config"]["steward"]
+        self.assertEqual([section[k] for k in ("name", "persona", "traits")], ["", "", ""])
+        self.assertEqual([s["value"] for s in section["styles"]], ["", "库克", "肖特韦尔", "格鲁夫", "贝索斯", "芒格", "荀彧", "张良"])
+        for style in section["styles"]:
+            self.assertNotRegex(style["text"] + style["hint"], r"[A-Za-z\n]")
+            self.assertTrue(style["hint"])
+        self.assertEqual(self.op(what="row", kind=cards.STEWARD_HARNESS, option="codex")[0], "done")
+        model = settings.load(state).steward
+        values = dict(what="steward_profile", name=" \n子房\n", persona="张良", traits=" 先报\x00证据\n再说\u202e建议 ")
+        self.assertEqual(self.op(**values)[0], "done")
+        self.assertEqual(settings.load(state).steward, model)
+        saved = json.loads(settings.path(state).read_text())
+        self.assertNotIn("steward_profile", saved)
+        self.assertNotIn("name", saved["lead"])
+        self.assertEqual(saved["steward"]["name"], "子房")
+        self.assertEqual(self.op(what="row", kind=cards.STEWARD_HARNESS, option="")[0], "done")
+        current = self.snap()["config"]["steward"]
+        self.assertEqual([current[k] for k in ("name", "persona", "traits")], ["子房", "张良", "先报证据 再说建议"])
+        self.assertEqual(self.op(what="steward_profile", name="", persona="", traits="")[0], "done")
+        self.assertEqual(settings.load(state).steward_profile.title, "幕僚长")
+
+    @mock.patch.dict(os.environ, {"COVEY_PROJECTS": "1"})
+    def test_bad_or_conflicting_names_and_untrusted_edits_do_not_change_settings(self):
+        state = self.ctx.state_dir
+        projects.create(state, projects.new_record(chat_id="oc_dm", name="看板"))
+        good = dict(what="steward_profile", name="莫愁", persona="荀彧", traits="查" * 300)
+        self.assertEqual(self.op(**good)[0], "done")
+        saved = settings.path(state).read_bytes()
+        for name in ("管家", "负责人", "专项负责人", "话题", "看板", "先别", "能否", "不要幕僚长", "跟进", "暂缓",
+                     "莫", "莫要", "如何", "怎么", "问问", "稍后", "晚点", "如果", "建议", "何时", "谁来",
+                     "「荀彧」", "@张良", "军师.*", ".*|管家", "Cook", "长" * 13, ["文若"]):
+            with self.subTest(name=name):
+                self.assertEqual(self.op(**{**good, "name": name})[0], "failed")
+        for patch in ({"traits": "查" * 301}, {"persona": "不存在"}, {"persona": None}, {"operator": "other", "name": ""}):
+            self.assertEqual(self.op(**{**good, **patch})[0], "failed")
+        self.assertEqual(settings.path(state).read_bytes(), saved)
 
     def test_steward_section_edits_the_same_defaults_as_the_card(self):
         self.assertNotIn("steward", self.snap()["config"])

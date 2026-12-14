@@ -125,6 +125,14 @@ export function buildSettingsSearchIndex(
     if (cfg.review) addRows(out, cfg.review.rows, 'config', cfgLabel, cfgGroup, cfg.review.title || '独立复核', 'st-sec-review');
     if (cfg.lead) addRows(out, cfg.lead.rows, 'config', cfgLabel, cfgGroup, cfg.lead.title || '专项负责人', 'st-sec-lead');
     if (cfg.steward) addRows(out, cfg.steward.rows, 'config', cfgLabel, cfgGroup, cfg.steward.title || '幕僚长', 'st-sec-steward');
+    if (cfg.steward?.styles) {
+      const { name, persona, styles } = cfg.steward;
+      out.push({
+        id: 'config:steward', tab: 'config', tabLabel: cfgLabel, groupLabel: cfgGroup, sectionId: 'st-sec-steward',
+        title: '幕僚长 · 称呼与行事风格', sub: `${name || '幕僚长'} · ${styles.find((s) => s.value === persona)?.text || '标准幕僚长'}`,
+        keywords: `幕僚长 称呼 行事风格 补充特性 ${name || ''} ${styles.map((s) => s.text).join(' ')}`,
+      });
+    }
     if (cfg.more?.length) addRows(out, cfg.more, 'config', cfgLabel, cfgGroup, '更多', 'st-sec-more');
     if (cfg.council) {
       out.push({

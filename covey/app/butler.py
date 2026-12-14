@@ -448,6 +448,10 @@ def own_rules(ctx, *, resumed: bool = False) -> str:
     """The butler's rules (compact reminder when ``resumed``), then what the owner added to them (core/role_rules.py)."""
     base = butler_resume_rules() if resumed else butler_rules()
     state = ctx if isinstance(ctx, (str, Path)) else getattr(ctx, "state_dir", None)
+    if state and projects.enabled():
+        name = butler_settings.load(state).steward_profile.name
+        if name:
+            base += f"\n- 「{name}」是幕僚长的称呼。「{name}跟进」与「幕僚长跟进」按同一完整口令核对名单，单独提及不算授权。"
     return role_rules.with_addition(base, state, "butler")
 
 

@@ -894,7 +894,7 @@ def lead_turn(ctx, job, prompt, session_id, log, release, now=None):
         log(f"lead state pack unavailable job=#{job.job_id}: {type(exc).__name__}")
         pack = "[专项状态暂时读不到：先用 topic_read 看话题]"
     if "coordinating" in record:
-        rules = steward.RULES
+        rules = steward.rules(ctx.state_dir)
     else:
         rules = (lead_rules(record.get("style"), state_dir=ctx.state_dir) if full
                  else lead_resume_rules(record.get("style"), state_dir=ctx.state_dir))

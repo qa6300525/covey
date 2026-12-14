@@ -844,6 +844,7 @@ export interface RunningNow {
 
 export interface SnapshotResponse {
   synced_at: string | null;
+  steward_name?: string;
   /** 多节点快照合并后保留的主节点自身同步时间（不借用副节点心跳） */
   local_synced_at?: string | null;
   butler_key: string | null;
@@ -1306,6 +1307,11 @@ export interface SettingsLaneQuiet {
   feishu_response_only?: boolean;
   summary: string;
 }
+export interface StewardStyle {
+  value: string;
+  text: string;
+  hint: string;
+}
 export interface SettingsConfigPage {
   summary: string;
   topic: SettingsConfigTopic;
@@ -1315,7 +1321,12 @@ export interface SettingsConfigPage {
    * 改行同独立复核（settings 的 row）。已有专项的负责人在它自己的配置栏换（话题条目 kind=lead 的 config） */
   lead?: SettingsConfigSection;
   /** 新建幕僚长的独立配置。旧版 Bridge 不推送。 */
-  steward?: SettingsConfigSection;
+  steward?: SettingsConfigSection & {
+    name?: string;
+    persona?: string;
+    traits?: string;
+    styles?: StewardStyle[];
+  };
   /** 多模型讨论室默认配置（main-thread.json council）：默认讨论形式、模式与默认加入模型列表 */
   council?: SettingsConfigCouncil;
   /** 主副线静默免打扰配置（开了 COVEY_SIDE_QUIET 才有）：静默开关、开始/结束时间、生效星期与时区 */
@@ -1679,7 +1690,7 @@ export interface SettingsResponse {
 }
 /** outbox kind=settings 的 payload（v7；terms 是 v14：{add: string[], remove: string[]}） */
 export const SETTINGS_WHATS = [
-  'row', 'untrust', 'note', 'redaction', 'terms', 'group',
+  'row', 'untrust', 'note', 'redaction', 'terms', 'group', 'steward_profile',
   'free', 'workspace_add', 'workspace_remove', 'workspace_prune', 'node_add', 'node_remove', 'refresh', 'proxy', 'probe_model', 'model_pricing', 'council', 'lane_quiet', 'auto_fallback',
 ] as const;
 export type SettingsWhat = (typeof SETTINGS_WHATS)[number];

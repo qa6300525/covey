@@ -114,6 +114,23 @@ class StewardTest(CollabCase):
         self.assertEqual(json.loads(self.heard[1]["content"])["text"], words)
         self.assertEqual((len(self.heard), self.gateway.calls, self.app.queued), (3, [], []))
 
+    def test_custom_and_standard_names_share_the_same_owner_and_scope_checks(self):
+        from covey.core import butler_settings
+        butler_settings.update(self.state, steward_profile=butler_settings.StewardProfile("军师"))
+        for i, role in enumerate(("军师", "幕僚长")):
+            for j, (text, to) in enumerate(((f"请让{role}跟进，保持原计划", self.picks),
+                                             (f"{role}跟进「迁移账单」「看板」", self.picks[:1]))):
+                self.assertEqual(self.say(f"yes{i}{j}", BUTLER, room=True, text=text, to=to)[0], "done")
+                sent = json.loads(self.heard[-1]["content"])["text"]
+                self.assertEqual(list(steward.assign(self.state, CHAT, [PID, self.pid], sent)), [PID, self.pid])
+        for i, text in enumerate(("能否让军师跟进", "军师跟进？", "先别让军师跟进", "军师跟进，保留原目标但暂缓",
+                                  "讨论军师跟进", "军师跟进「看板」「看板」", "军师跟进「看板」「替换」")):
+            self.assertEqual(self.say(f"no{i}", BUTLER, room=True, text=text, to=self.picks)[0], "failed", text)
+        self.assertEqual(len(self.heard), 4)
+        projects.create(self.state, projects.new_record(chat_id=CHAT, name="军师"))
+        self.assertEqual(self.say("conflict", BUTLER, room=True, text="军师跟进", to=self.picks)[0], "failed")
+        self.assertEqual(self.say("standard", BUTLER, room=True, text="幕僚长跟进", to=self.picks)[0], "done")
+
     def test_pills_keep_only_whitelisted_instructions(self):
         for i, words in enumerate(("保留原验收标准", "跟进，保留原验收标准", "幕僚长跟进，保留原验收标准",
                                    "请让幕僚长跟进：保留原验收标准", "跟进。")):

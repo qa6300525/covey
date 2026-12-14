@@ -3,7 +3,7 @@ import { Search, Users } from 'lucide-react';
 import { useSnapshot } from '@client/src/hooks/use-workbench';
 import { TOPIC } from '@shared/collab';
 import { candidates, memberGroup, mentionInfo, searchCandidates, type Candidate } from './collab';
-import { STEWARD_ENTRY } from './room';
+import { STEWARD_ENTRY, stewardName } from './room';
 import { requestMention } from './MentionNode';
 import { Who } from './RoomBits';
 import './collab.css';
@@ -47,7 +47,7 @@ export const MemberMenu: React.FC = () => {
   }, [open, close]);
   const people: Candidate[] = list.filter((c: Candidate) => c.role !== TOPIC);
   const shown: Candidate[] = q.trim() ? searchCandidates(list, q, 40) : [...people, ...list.filter((c: Candidate) => c.role === TOPIC).slice(0, RECENT)];
-  const groups = ['管家', '幕僚长', '专项负责人', '话题'].map((name) => ({
+  const groups = ['管家', stewardName(snap), '专项负责人', '话题'].map((name) => ({
     name: name === '话题' && !q.trim() ? '最近话题' : name,
     rows: shown.filter((c: Candidate) => memberGroup(c) === name),
   })).filter((g) => g.rows.length > 0);

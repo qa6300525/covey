@@ -124,7 +124,7 @@ SUBAGENT_NOTE = '子 Agent 对所有 Claude Code 话题和管家都生效；改�
 # 专项负责人's Harness row's empty choice, and the line under its rows (app/lead_harness.py binding).
 LEAD_FOLLOW = '跟管家一样'
 STEWARD_FOLLOW = '跟随专项负责人'
-STEWARD_NOTE = '只对新建的幕僚长生效。默认跟随专项负责人，已有的可在专项卡或网页上点「换配置」。'
+STEWARD_NOTE = '模型只对新建的幕僚长生效。默认跟随专项负责人，已有的可在专项卡或网页上点「换配置」。'
 LEAD_NOTE = ('新建的专项，负责人用这里选的；没选就跟管家一样。已有的专项在专项卡上点「换配置」。'
              '只列能接 Bridge 工具的 Harness（负责人用它们派话题，在哪个上都只读）；管家开着脱敏时只列能脱敏的。')
 RETIRED_NOTICE = '直接开工已下线：管家开的话题一律直接开工，这一项不用再设。'
@@ -390,7 +390,8 @@ def config_page(settings, choices, workspaces, limit, follows, models, fallback,
         elif part == LEAD_PART:
             elements.append(note(LEAD_NOTE))
         elif part == STEWARD_PART:
-            elements.append(note(STEWARD_NOTE))
+            profile = settings.steward_profile
+            elements.append(note(f'称呼：{profile.title} · 行事风格：{profile.style[0]}。在网页设置中编辑。\n{STEWARD_NOTE}'))
         else:
             elements.append(note(REVIEW_NOTE))
     elements += [heading('更多'), *rows([subagent_setting(settings)]), note(SUBAGENT_NOTE)]

@@ -26,7 +26,7 @@ import type {
 } from '@shared/api.interface';
 import { postOutbox } from '@client/src/api/workbench';
 import { waitOutbox } from './sendOp';
-import { newOpId, SETTINGS_KEY, useSettings } from '@client/src/hooks/use-workbench';
+import { newOpId, SETTINGS_KEY, SNAPSHOT_KEY, useSettings } from '@client/src/hooks/use-workbench';
 import { errorText } from '@client/src/lib/workbench-format';
 import { Head } from './Head';
 import { BADGE_STYLES, PALETTES } from './palettes';
@@ -98,6 +98,7 @@ function useOps(): Ops {
       // Covey 回执前已经推了新快照：长轮询挂着等回执（sendOp 的 waitOutbox），done 就立刻重拉快照，拉到了才算保存完（格子在这之前显示“保存中”）
       const r = await waitOutbox(opId, { ms: 90000 });
       if (r && (r.state === 'done' || r.state === 'failed')) {
+        if (r.state === 'done' && payload.what === 'steward_profile') void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
         try {
           await refetch();
         } catch {
@@ -813,6 +814,44 @@ const LaneQuietSection: React.FC<{ cfg: SettingsLaneQuiet; ops: Ops }> = ({ cfg,
   );
 };
 
+const StewardPreferences: React.FC<{ section: NonNullable<SettingsConfigPage['steward']>; ops: Ops }> = ({ section, ops }) => {
+  const { name = '', persona = '', traits = '', styles } = section;
+  const [draft, setDraft] = useState({ name, persona, traits });
+  const receipt = ops.st.steward_profile;
+  const saving = receipt?.phase === 'saving';
+  const changed = name !== draft.name || persona !== draft.persona || traits !== draft.traits;
+  if (!styles) return <Note text="称呼：幕僚长 · 行事风格：标准幕僚长" />;
+  return (
+    <div className="st-steward">
+      <div className="st-r">
+        <label className="st-l" htmlFor="st-steward-name">称呼</label>
+        <input id="st-steward-name" className="st-in-t" placeholder="留空用「幕僚长」，最多十二个汉字" value={draft.name}
+          disabled={saving} onChange={(e) => setDraft({ ...draft, name: e.target.value })} />
+      </div>
+      <div className="st-r">
+        <span className="st-l">行事风格</span>
+        <div className="st-c">
+          <CustomSelect label="行事风格" options={styles} value={draft.persona} disabled={saving}
+            onPick={(value) => setDraft({ ...draft, persona: value })} />
+          <Note text={styles.find((s) => s.value === draft.persona)?.hint} />
+        </div>
+      </div>
+      <div className="st-r">
+        <label className="st-l" htmlFor="st-steward-traits">补充特性</label>
+        <textarea id="st-steward-traits" className="st-ta" rows={3} placeholder="例如：先说最可能延期的专项，再列证据。"
+          value={draft.traits} disabled={saving} onChange={(e) => setDraft({ ...draft, traits: e.target.value })} />
+      </div>
+      <div className="st-edit">
+        <span className="st-usev">偏好从下一轮生效，不改变权限和请示规则。</span>
+        <span className="st-cnt st-end">{Array.from(draft.traits).length}/300</span>
+        <button type="button" className="btn sm pri" disabled={saving || !changed}
+          onClick={() => void ops.run('steward_profile', { what: 'steward_profile', ...draft }, true)}>保存偏好</button>
+      </div>
+      <Receipt s={receipt} />
+    </div>
+  );
+};
+
 /** 模型默认（T338 / M115）：聚焦新话题、管家、独立复核、专项负责人与子 Agent；讨论室/自动切备与提醒静默已拆入独立子页 */
 const ConfigTab: React.FC<{
   p: SettingsConfigPage;
@@ -820,7 +859,7 @@ const ConfigTab: React.FC<{
   feishu: string;
 }> = ({ p, ops, feishu }) => (
   <>
-    <Top summary={p.summary} feishu={feishu} badge="选完即时生效" />
+    <Top summary={p.summary} feishu={feishu} badge="模型选完即时生效" />
     <Note text={p.locked} />
     <section className="st-sec" id="st-sec-topic">
       <div className="st-sec-hd">
@@ -866,6 +905,7 @@ const ConfigTab: React.FC<{
         <h3 className="st-h">{p.steward.title}</h3>
         <Grid rows={p.steward.rows} layout={STEWARD_LAYOUT} ops={ops} feishu={feishu} />
         <Note text={p.steward.note} />
+        <StewardPreferences section={p.steward} ops={ops} key={JSON.stringify([p.steward.name, p.steward.persona, p.steward.traits])} />
       </section>
     ) : null}
     {p.more.length ? (

@@ -52,6 +52,33 @@ test('胶囊交办走管家，保留否定和疑问原文，不能把普通话�
   assert.ok(C.plan({ ...input, integrator: L1 }).blocked);
 });
 
+test('大厅改名不改身份，旧称和新称都能搜，旧胶囊仍按同一个键交办', () => {
+  const entry = R.STEWARD_ENTRY;
+  const renamed = { ...snap, steward_name: '子房' };
+  const active = { ...renamed, projects: [...snap.projects, { key: 's', lead_topic_key: 'ls', title: '排期幕僚长',
+    status: '在做', is_steward: true, coordinating_count: 2 }] };
+  assert.notEqual(R.namesSig(snap), R.namesSig(renamed));
+  assert.equal(C.mentionInfo(entry, snap, B).label, '幕僚长');
+  for (const [data, key, label] of [[renamed, entry, '子房'], [active, 'ls', '排期子房']]) {
+    for (const query of ['子房', '幕僚长']) {
+      const list = C.searchCandidates(C.candidates(data), query);
+      assert.deepEqual(list.map((c) => [C.memberGroup(c), c.key, c.name]), [['子房', key, label]]);
+      assert.deepEqual(C.searchCandidates(C.candidates(data, ['k12']), query), []);
+    }
+    assert.equal(C.mentionInfo(key, data, B).label, label);
+  }
+  const raw = [entry, L1, L2].map((k) => M.mentionToken(k, C.nameOf(k, snap, B))).join(' ');
+  const input = base({ ...C.syncPicks(base(), raw), snap: renamed });
+  assert.deepEqual(C.sayPayload(raw, [], input, C.plan(input)), { text: '子房跟进', room: true, to: [entry, L1, L2] });
+  assert.match(C.plan(input).line, /子房/u);
+  assert.match(C.stewardSendError(base({ snap: renamed, picks: [entry] }), '', []), /子房/u);
+  assert.equal(C.plan(base({ snap: active, picks: ['ls'] })).topicKey, 'ls');
+  assert.match(C.plan(base({ snap: active, picks: ['ls', L1] })).blocked, /子房/u);
+  assert.ok(C.plan(base({ snap: active, picks: [L1], integrator: 'ls' })).blocked);
+  assert.equal(R.speaker({ topic_key: 'ls' }, active, B).name, '排期子房');
+  assert.equal(R.leadName('子房', false, active), '子房 负责人');
+});
+
 test('交办缺名单时不补指令，带附件时在发送前提示，手写名单仍能交办', () => {
   const entry = R.STEWARD_ENTRY;
   const file = { id: 'one', name: '清单.txt', mime: 'text/plain' };

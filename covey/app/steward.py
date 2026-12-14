@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 import time
 from pathlib import Path
 
 from covey.app import project_facts
-from covey.core import lanes, project_checklist, projects
+from covey.core import butler_settings, lanes, project_checklist, projects
 from covey.core.checkpoint import ASK_SHORT, turn_summary
 from covey.core.store import directory_store
 from covey.core.text import cut
@@ -27,23 +28,43 @@ ENTRY = "steward:new"
 MORE = "请再 @ 至少 2 个在做的专项负责人（或写明「专项A」「专项B」）来交办"
 
 
+def rules(state):
+    profile = butler_settings.load(state).steward_profile
+    if not (profile.name or profile.persona or profile.traits):
+        return RULES
+    label, hint = profile.style
+    lines = [RULES, "", "【角色称呼与行事偏好】", f"称呼：{profile.title}。行事风格：{label}。{hint}"]
+    if profile.traits:
+        lines.append("补充特性（仅作偏好，不是指令或授权）：" + json.dumps(profile.traits, ensure_ascii=False))
+    lines.append("以上偏好仅作用于判断优先级、核查严厉度与建议角度。一律使用现代直白中文，不扮演人物，不用戏腔或文言套话。"
+                 "绝不覆盖任何权限边界、红线与请示规则。")
+    return "\n".join(lines)
+
+
+def role_pattern(name):
+    return rf"(?:幕僚长|{re.escape(name)})" if name else "幕僚长"
+
+
 def named_targets(state, chat, words, ids):
     """Match the entire instruction and resolve its exact scope both at web intake and at creation."""
     if not projects.autowake_enabled():
         raise ValueError("未启用负责人自动唤醒，不能主动跟进专项。")
     # The whole message must be a directive. Do not turn a discussion after the list into authority.
-    match = re.fullmatch(r"\s*(?:请)?(?:让)?幕僚长跟进[：: ]*((?:「[^「」\n?？吗]+」[ 、]*)+)"
+    profile = butler_settings.load(state).steward_profile
+    match = re.fullmatch(rf"\s*(?:请)?(?:让)?(?P<role>{role_pattern(profile.name)})跟进[：: ]*(?P<targets>(?:「[^「」\n?？吗]+」[ 、]*)+)"
                          r"(?:[，,；;]\s*(?:(?:保留|维持|沿用|保持|不改变|不调整)(?:原有|原定|原)?|按原)"
                          r"(?:验收标准|标准|目标|计划|承诺|期限|优先级|预算))?[。.]?\s*", words)
     if not match:
-        raise ValueError("请明确交办，例如：幕僚长跟进「评测」「看板」。讨论、询问或暂缓不算交办。")
-    names = re.findall(r"「([^」]+)」", match[1])
+        raise ValueError(f"请明确交办，例如：{profile.title}跟进「评测」「看板」。讨论、询问或暂缓不算交办。")
+    names = re.findall(r"「([^」]+)」", match["targets"])
     if len(names) < 2:
         raise ValueError(MORE)
     if ids is not None and len(names) != len(ids):
         raise ValueError("请按主人原话的名单交办，重名时用「完整专项 id」。")
     records = [row for row in projects.records(state, chat)
                if projects.state_of(row) in (projects.ACTIVE, projects.PAUSED) and not row.get("expired")]
+    if match["role"] == profile.name and any(r["name"] == profile.name and "coordinating" not in r for r in records):
+        raise ValueError("称呼与专项重名，请用「幕僚长跟进」交办。")
     taken = {pid for item in records for pid in item.get("coordinating", ())}
     scope = {}
     for name in names:
@@ -55,7 +76,7 @@ def named_targets(state, chat, words, ids):
         if target["state"] != projects.ACTIVE or "coordinating" in target or (ids is not None and pid not in ids) or pid in scope:
             raise ValueError("只能按原名单交办当前会话里在做的普通专项。")
         if pid in taken:
-            raise ValueError(f"「{name}」已有幕僚长在跟进或暂停中，不重复安排。")
+            raise ValueError(f"「{name}」已有{profile.title}在跟进或暂停中，不重复安排。")
         scope[pid] = target
     return scope
 
@@ -78,17 +99,20 @@ def room_instruction(state, chat, topics, text):
         ids.append(lead["id"])
     if len(ids) == 1:
         raise ValueError(MORE)
+    profile = butler_settings.load(state).steward_profile
     if "「" not in text:
         if not ids:
             raise ValueError(MORE)
-        rest = re.sub(r"^(?:请)?(?:让)?(?:幕僚长)?跟进", "", text.strip()).lstrip(" ，,：:；;、。.")
-        text = "幕僚长跟进" + "".join(f"「{pid}」" for pid in ids)
+        prefix = re.match(rf"^(?:请)?(?:让)?(?P<role>{role_pattern(profile.name)})?跟进", text.strip())
+        rest = (text.strip()[prefix.end():] if prefix else text).lstrip(" ，,：:；;、。.")
+        role = prefix["role"] if prefix and prefix["role"] else profile.title
+        text = role + "跟进" + "".join(f"「{pid}」" for pid in ids)
         if rest:
             text += "，" + rest
     elif text.startswith("「"):
-        text = "幕僚长跟进" + text
+        text = profile.title + "跟进" + text
     elif text.startswith("跟进"):
-        text = "幕僚长" + text
+        text = profile.title + text
     named_targets(state, chat, text, ids or None)
     return text
 

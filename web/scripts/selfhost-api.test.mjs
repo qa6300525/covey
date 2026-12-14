@@ -1101,6 +1101,26 @@ test('停止状态与话题置顶（v58 stopping + v59 topic_pin / pinned_at）�
   assert.ok(peerInbox.includes('pin-peer-op') && !mainInbox.includes('pin-peer-op'));
 });
 
+test('行事偏好走设置发件，主快照只带称呼，旧设置没有称呼也可读', async () => {
+  const cookie = approved.session;
+  const profile = { name: '文若', persona: '荀彧', traits: '只写在偏好里的补充' };
+  const save = (values) => api('/api/outbox', { method: 'POST', cookie,
+    body: { op_id: 'save-steward', kind: 'settings', payload: { what: 'steward_profile', ...values } } });
+  assert.equal((await save({ ...profile, traits: [] })).status, 400);
+  assert.ok((await save(profile)).ok);
+  const items = (await (await open('inbox', { key: SECOND_KEY })).json()).items;
+  assert.deepEqual(items.find((row) => row.op_id === 'save-steward').payload, { what: 'steward_profile', ...profile });
+  for (const [rev, steward] of [['named', profile], ['old', { rows: [] }]]) {
+    const up = await open('upsert', { method: 'POST', key: SECOND_KEY, body: {
+      items: [{ type: 'settings', key: 'settings', rev, data: { config: { steward } } }],
+    } });
+    assert.ok(up.ok);
+    const snap = await (await api('/api/snapshot', { cookie })).json();
+    assert.equal(snap.steward_name, steward.name);
+    assert.ok(!JSON.stringify(snap).includes(profile.traits));
+  }
+});
+
 test('登录后：已登录的浏览器列表标出当前这个', async () => {
   const res = await api('/api/auth/sessions', { cookie: approved.session });
   const { sessions } = await res.json();

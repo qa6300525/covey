@@ -843,9 +843,11 @@ export class WorkbenchQueryService {
       };
     });
     const counted: SettingsAsks | undefined = asksOf(asks);
+    const stewardName = str(obj(obj(settingsSnap?.config).steward).name);
     return {
       synced_at: syncedAt,
       butler_key: butler?.key ?? null,
+      ...(stewardName ? { steward_name: stewardName } : {}),
       projects,
       topics,
       questions: asRows<QuestionRow>(questionRes).map((q: QuestionRow) => this.questionView(q)),
@@ -1615,6 +1617,10 @@ export class WorkbenchQueryService {
       if (!str(payload.kind)) throw new BadRequestException('row 要 kind');
       if (typeof payload.option !== 'string') throw new BadRequestException('row 要 option（可为空串）');
       if (payload.confirm !== undefined && typeof payload.confirm !== 'boolean') throw new BadRequestException('row 的 confirm 要是布尔');
+    } else if (what === 'steward_profile') {
+      if (!['name', 'persona', 'traits'].every((key) => typeof payload[key] === 'string')) {
+        throw new BadRequestException('称呼、行事风格和补充特性都应为文字');
+      }
     } else if (what === 'untrust') {
       if (!str(payload.key)) throw new BadRequestException('untrust 要 key');
     } else if (what === 'note') {

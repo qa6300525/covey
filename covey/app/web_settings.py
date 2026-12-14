@@ -58,7 +58,7 @@ BUTLER_KINDS = frozenset({cards.HARNESS, cards.PROVIDER, cards.MODEL, cards.EFFO
                           cards.SPACE})
 CHANGES = ("row", "untrust", "note", "redaction", "terms", "group", "free", "workspace_add", "workspace_remove", "workspace_prune",
            "node_add", "node_remove", "refresh", "proxy", "probe_model", "model_pricing", "council", "lane_quiet",
-           "auto_fallback")  # payload["what"].
+           "auto_fallback", "steward_profile")  # payload["what"].
 PROXY_TAB, PROXY_LABEL = "proxy", "代答"  # The bot menu's own 代答 card, a tab of the page's 设置 (not of the card's).
 FREE_ON_PAGE = ("", "owner")  # 免@ the page may set: only ever tighter; 你和选中的人 and 群里所有人 stay on the card.
 MODE_TOPICS = "topics"  # cards/butler_panel.py MODE_CHOICES: 每条直接开一个话题, saved only with ``confirm`` (the card's 确定改).
@@ -297,8 +297,14 @@ class WebSettings:
         if projects.enabled():
             found["lead"] = {"title": cards.SECTIONS[cards.LEAD_PART], "note": cards.LEAD_NOTE,
                              "rows": rows_of(cards.lead_setting_list(settings, choices, LIMIT))}
-            found["steward"] = {"title": cards.SECTIONS[cards.STEWARD_PART], "note": cards.STEWARD_NOTE,
-                                "rows": rows_of(cards.lead_setting_list(settings, choices, LIMIT, steward=True))}
+            profile = settings.steward_profile
+            found["steward"] = {
+                "title": cards.SECTIONS[cards.STEWARD_PART], "note": cards.STEWARD_NOTE,
+                "rows": rows_of(cards.lead_setting_list(settings, choices, LIMIT, steward=True)),
+                "name": profile.name, "persona": profile.persona, "traits": profile.traits,
+                "styles": [{"value": key, "text": label, "hint": hint}
+                           for key, (label, hint) in butler_settings.STEWARD_STYLES.items()],
+            }
         found["council"] = self.council(settings)
         from covey.core import lanes, placement
         if lanes.enabled():
@@ -473,6 +479,17 @@ class WebSettings:
             if option == MODE_TOPICS and settings.enabled and payload.get("confirm") is not True:
                 raise ValueError("改成每条直接开一个话题要先确认")
         return self.apply(ctx, kind, {"option": option})
+
+    def change_steward_profile(self, ctx, payload) -> str:
+        if not projects.enabled():
+            raise ValueError(GONE)
+        profile = butler_settings.steward_profile(payload.get("name"), payload.get("persona"), payload.get("traits"))
+        if profile.name and any(p["name"] == profile.name and "coordinating" not in p and not p.get("expired")
+                                and projects.state_of(p) in (projects.ACTIVE, projects.PAUSED)
+                                for p in projects.records(ctx.state_dir, self.env.chat())):
+            raise ValueError("称呼与已有专项重名，请换一个称呼。")
+        _update_settings(ctx.state_dir, {"steward_profile": profile})
+        return "已保存，幕僚长从下一轮起使用新偏好。"
 
     def change_untrust(self, ctx, payload) -> str:
         raise ValueError("记住的工作区已下线：管家开的话题一律直接开工")

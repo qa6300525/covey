@@ -10,6 +10,8 @@ loads, they are not read and not written back.
 from __future__ import annotations
 
 import dataclasses
+import re
+import unicodedata
 from pathlib import Path
 
 from covey.core import butler as contract
@@ -32,6 +34,61 @@ COUNCIL_TIMEOUT_MAX = 600
 COUNCIL_TIMEOUT_DEFAULT = 180
 COUNCIL_TIMEOUT_PRESETS = (180, 240, 300, 420, 600)
 AUTO_FALLBACK_MAX_RETRIES = 10
+
+STEWARD_STYLES = {
+    "": ("标准幕僚长", "守住承诺，查实证据；可逆的事自主协调，触及红线先请示。"),
+    "库克": ("库克 · 严核交付", "盯跨线瓶颈和终态证据，只问卡点、证据和解决时间，不干预单线实现。"),
+    "肖特韦尔": ("肖特韦尔 · 多线护航", "多条高风险研发线并行时守住各自承诺，稳妥收尾，冲突前摆清利害。"),
+    "格鲁夫": ("格鲁夫 · 抓瓶颈提效", "优先解决对全局影响最大的瓶颈，尽早报坏消息，不粉饰进度，不做形式工作。"),
+    "贝索斯": ("贝索斯 · 双向门决策", "区分可逆和不可逆决策，前者直接协调，后者请示，用书面事实和终态指标说话。"),
+    "芒格": ("芒格 · 反向挑刺", "从失败路径和反面代价倒推，找盲区，拦下伪需求和不必要的扩张。"),
+    "荀彧": ("荀彧 · 中枢守界", "统筹跨线衔接和现有资源，不抢一线指挥权，触及原则红线直言请示。"),
+    "张良": ("张良 · 极简决断", "平时静默，只在关键拐点直说症结和最优解。"),
+}
+
+
+@dataclasses.dataclass(frozen=True)
+class StewardProfile:
+    """与模型选择分开更新，落盘时共用 steward 段。"""
+    name: str = ""
+    persona: str = ""
+    traits: str = ""
+
+    @property
+    def title(self) -> str:
+        return self.name or "幕僚长"
+
+    @property
+    def style(self) -> tuple[str, str]:
+        return STEWARD_STYLES[self.persona]
+
+
+def steward_profile(name, persona, traits, *, loading=False) -> StewardProfile:
+    """网页拒绝错误字段；读取手改或旧配置时仅还原无效的那一项。"""
+    if not loading and not all(isinstance(v, str) for v in (name, persona, traits)):
+        raise ValueError("称呼、行事风格和补充特性都应为文字。")
+    name = _text(name).replace("\r", "").replace("\n", "")
+    if name == "幕僚长":
+        name = ""
+    # 称呼会进入授权口令，不能让“先别跟进”等原本的非指令变成授权。
+    if name and (not re.fullmatch(r"[\u3400-\u4dbf\u4e00-\u9fff]{1,12}", name)
+                 or re.search(r"管家|负责人|专项|话题|幕僚长|主人|跟进|交办|暂停|暂缓|讨论|取消|停止|"
+                              r"[不别勿否吗谁]|可以|如何|怎么|何时|问问|建议|如果|假如|稍后|晚点|回头|"
+                              r"^(?:请|让|先|暂|等|再|想问|莫(?:要|让|再|$))", name)):
+        if not loading:
+            raise ValueError("称呼限十二个汉字以内，不能用角色名、指令或疑问、暂缓等措辞。")
+        name = ""
+    persona = _text(persona)
+    if persona not in STEWARD_STYLES:
+        if not loading:
+            raise ValueError("请选择列表中的行事风格。")
+        persona = ""
+    traits = "".join(c for c in " ".join(_text(traits).splitlines()) if not unicodedata.category(c).startswith("C")).strip()
+    if len(traits) > 300:
+        if not loading:
+            raise ValueError("补充特性最多三百字。")
+        traits = ""
+    return StewardProfile(name, persona, traits)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -111,6 +168,7 @@ class Settings:
     review: ReviewModel = ReviewModel()  # 独立复核's model (ReviewModel); saved as ``review``.
     lead: LeadModel = LeadModel()  # A new project's lead's model (LeadModel); saved as ``lead``.
     steward: LeadModel = LeadModel()  # Empty: follow the lead's choice at creation.
+    steward_profile: StewardProfile = StewardProfile()
     council: CouncilDefaults = CouncilDefaults()  # 多模型讨论室 defaults (CouncilDefaults); saved as ``council``.
     auto_fallback: AutoFallbackSettings = AutoFallbackSettings()  # Resource-unavailable auto fallback override.
     # Retired: main-thread.json's desk_topics opened front-desk topics in older releases, frozen since
@@ -192,6 +250,7 @@ def from_json(data) -> Settings:
     compact = data.get("compact_tokens")
     notes = data.get("workspace_notes")
     review = data.get("review") if isinstance(data.get("review"), dict) else {}
+    steward = data.get("steward") if isinstance(data.get("steward"), dict) else {}
     return Settings(
         enabled=contract.agent_mode(data),
         harness=_text(data.get("harness")),
@@ -207,13 +266,15 @@ def from_json(data) -> Settings:
         subagents=data["subagents"] if data.get("subagents") in SUBAGENTS else base.subagents,
         review=ReviewModel(harness=_text(review.get("harness")), model=_text(review.get("model")),
                            effort=_text(review.get("effort"))),
-        lead=_lead_model(data.get("lead")), steward=_lead_model(data.get("steward")),
+        lead=_lead_model(data.get("lead")), steward=_lead_model(steward),
+        steward_profile=steward_profile(steward.get("name"), steward.get("persona"), steward.get("traits"), loading=True),
         council=_council_from_json(data.get("council")),
         auto_fallback=_auto_fallback_from_json(data.get("auto_fallback")))
 
 
 def to_json(settings: Settings) -> dict:
     data = dataclasses.asdict(settings)
+    data["steward"].update({k: v for k, v in data.pop("steward_profile").items() if v})
     data.update(schema_version=SCHEMA, mode=contract.AGENT if settings.enabled else contract.TOPICS,
                 workspace_notes=dict(settings.workspace_notes),
                 council={

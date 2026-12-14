@@ -66,9 +66,13 @@ const GONE_PROJECT: Record<string, string> = { 做完: '做完了', 已取消: '
 
 /** 负责人在界面上的名字：“<专项名> 负责人” */
 export const STEWARD_ENTRY = 'steward:new';
-export const leadName = (title: string, steward = false): string => steward
-  ? (title.includes('幕僚长') ? title : `${title} 幕僚长`.trim())
-  : `${title || '专项'} 负责人`;
+export const stewardName = (snap?: SnapshotResponse): string => snap?.steward_name || '幕僚长';
+export function leadName(title: string, steward = false, snap?: SnapshotResponse): string {
+  if (!steward) return `${title || '专项'} 负责人`;
+  const role = stewardName(snap);
+  const label = title.replace('幕僚长', role);
+  return label.includes(role) ? label : `${label} ${role}`.trim();
+}
 
 export const activeProject = (p: SnapshotProject): boolean => !p.expired && (p.status === '在做' || p.status === '等你');
 export const activeSteward = (p: SnapshotProject): boolean => !!p.is_steward && activeProject(p) && !!p.coordinating_count;
@@ -80,12 +84,12 @@ export function members(snap: SnapshotResponse | undefined): Member[] {
   const projects: SnapshotProject[] = [...snap.projects].sort((a: SnapshotProject, b: SnapshotProject) => (a.started_at ?? 0) - (b.started_at ?? 0));
   for (const p of projects) {
     if (p.lead_topic_key && activeSteward(p)) {
-      out.push({ key: p.lead_topic_key, kind: 'lead', name: leadName(p.title, true), project: p.key, dim: false,
+      out.push({ key: p.lead_topic_key, kind: 'lead', name: leadName(p.title, true, snap), project: p.key, dim: false,
         stewardHint: `跟进 ${p.coordinating_count} 个专项` });
     }
   }
   if (snap.butler_key && out.length === 1) {
-    out.push({ key: STEWARD_ENTRY, kind: 'lead', name: '幕僚长', project: '', dim: false, stewardHint: '再 @ 至少 2 个专项负责人交办' });
+    out.push({ key: STEWARD_ENTRY, kind: 'lead', name: stewardName(snap), project: '', dim: false, stewardHint: '再 @ 至少 2 个专项负责人交办' });
   }
   for (const p of projects) {
     if (p.is_steward || p.expired || !p.lead_topic_key || !LIVE_PROJECT.has(p.status)) continue;
@@ -189,7 +193,7 @@ export function buildRoom({ turns, outbox, snap, butler }: Build): RoomTurn[] {
         if (t.role === 'event') return;
         if (t.role === 'owner') {
           if (t.via === 'butler' || (t.by && t.by !== 'owner')) return;
-          row.route = `→ ${leadName(lead.title, lead.is_steward)}`;
+          row.route = `→ ${leadName(lead.title, lead.is_steward, snap)}`;
           row.targets = [key];
           row.routeView = { to: [key] };
         }
@@ -201,10 +205,10 @@ export function buildRoom({ turns, outbox, snap, butler }: Build): RoomTurn[] {
   }
   for (const p of snap?.projects ?? []) {
     if (!p.lead_topic_key || !p.started_at) continue;
-    out.push(synth(`pj-in-${p.key}`, p.lead_topic_key, p.started_at, 'project', `专项「${p.title}」建好了，${leadName(p.title, p.is_steward)}加入`));
+    out.push(synth(`pj-in-${p.key}`, p.lead_topic_key, p.started_at, 'project', `专项「${p.title}」建好了，${leadName(p.title, p.is_steward, snap)}加入`));
     const gone: string | undefined = GONE_PROJECT[p.status];
     if (gone && p.updated_at > p.started_at) {
-      out.push(synth(`pj-out-${p.key}`, p.lead_topic_key, p.updated_at, 'project', `专项「${p.title}」${gone}，${leadName(p.title, p.is_steward)}离开`));
+      out.push(synth(`pj-out-${p.key}`, p.lead_topic_key, p.updated_at, 'project', `专项「${p.title}」${gone}，${leadName(p.title, p.is_steward, snap)}离开`));
     }
   }
   for (const q of snap?.questions ?? []) {
@@ -221,7 +225,7 @@ export function buildRoom({ turns, outbox, snap, butler }: Build): RoomTurn[] {
   const who = (k: string): string => {
     if (k === butler) return '管家';
     const p: SnapshotProject | undefined = leads.get(k);
-    if (p) return leadName(p.title, p.is_steward);
+    if (p) return leadName(p.title, p.is_steward, snap);
     const t: SnapshotTopic | undefined = topics.get(k);
     return t?.number ? `T${t.number}` : t?.title ?? '话题';
   };
@@ -299,7 +303,7 @@ export function roomQuestion<Q>(lead: boolean, own: { question?: Q | null; outbo
  */
 export function namesSig(snap: SnapshotResponse | undefined): string {
   if (!snap) return '';
-  const parts: string[] = [snap.butler_key ?? ''];
+  const parts: string[] = [snap.butler_key ?? '', stewardName(snap)];
   for (const p of snap.projects) parts.push(`${p.key}\u0001${p.lead_topic_key ?? ''}\u0001${p.title}\u0001${p.avatar ?? ''}\u0001${!!p.is_steward}`);
   parts.push('\u0002');
   for (const t of snap.topics) parts.push(`${t.key}\u0001${t.number ?? ''}\u0001${t.title}\u0001${t.kind}\u0001${t.project_key ?? ''}`);
@@ -341,7 +345,7 @@ export interface Speaker {
 export function speaker(t: RoomTurn, snap: SnapshotResponse | undefined, butler: string | null): Speaker {
   if (t.topic_key === butler) return { name: '管家', kind: 'butler' };
   const p: SnapshotProject | undefined = snap?.projects.find((x: SnapshotProject) => x.lead_topic_key === t.topic_key);
-  if (p) return { name: leadName(p.title, p.is_steward), kind: 'lead', ...(p.avatar ? { avatar: p.avatar } : {}) };
+  if (p) return { name: leadName(p.title, p.is_steward, snap), kind: 'lead', ...(p.avatar ? { avatar: p.avatar } : {}) };
   const topic: SnapshotTopic | undefined = snap?.topics.find((x: SnapshotTopic) => x.key === t.topic_key);
   return topic
     ? { name: `${topic.number ? `T${topic.number} ` : ''}${topic.title}`, kind: 'topic', number: topic.number, title: topic.title }
