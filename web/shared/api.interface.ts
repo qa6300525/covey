@@ -1641,6 +1641,9 @@ export interface SettingsAutoFallback {
   model: string;
   effort: string;
   target_label: string;
+  /** M901：支持网页直接修改并写入 main-thread.json（高于环境变量默认） */
+  editable?: boolean;
+  source?: 'settings' | 'env';
 }
 
 export interface SettingsData {
@@ -1673,7 +1676,7 @@ export interface SettingsResponse {
 /** outbox kind=settings 的 payload（v7；terms 是 v14：{add: string[], remove: string[]}） */
 export const SETTINGS_WHATS = [
   'row', 'untrust', 'note', 'redaction', 'terms', 'group',
-  'free', 'workspace_add', 'workspace_remove', 'workspace_prune', 'node_add', 'node_remove', 'refresh', 'proxy', 'probe_model', 'model_pricing', 'council', 'lane_quiet',
+  'free', 'workspace_add', 'workspace_remove', 'workspace_prune', 'node_add', 'node_remove', 'refresh', 'proxy', 'probe_model', 'model_pricing', 'council', 'lane_quiet', 'auto_fallback',
 ] as const;
 export type SettingsWhat = (typeof SETTINGS_WHATS)[number];
 /** v15：proxy 的 op */

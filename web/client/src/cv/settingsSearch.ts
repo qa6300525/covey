@@ -1,7 +1,6 @@
 /**
- * 设置页站内搜索索引与匹配（UI-B4′）：
- * 基于当前 settings 快照 + 固定本地设置项（6 套主题、T 号风格、讨论室、主副线静默、自动切备只读卡、记忆水位）
- * 即时构建内存索引，支持中文/英文多词检索并直接跳转到对应分页与锚点。
+ * 设置页站内搜索索引与匹配（T338 / M115）：
+ * 基于当前 settings 快照与 4 组导航实时构建内存索引，支持中文/英文多词检索并精确跳转到对应分页与锚点。
  * 纯函数，不碰 DOM，供 node:test 直接测。
  */
 import type {
@@ -54,7 +53,7 @@ const addRows = (
   }
 };
 
-/** 从当前设置快照和三组导航构建全量可检索条目。 */
+/** 从当前设置快照和四组导航构建全量可检索条目。 */
 export function buildSettingsSearchIndex(
   data: SettingsData | null | undefined,
   groups: readonly SettingsNavGroup[],
@@ -80,7 +79,7 @@ export function buildSettingsSearchIndex(
   }
 
   // 外观与配色固定项（6 套主题 + T 号风格）
-  const appGroup = groupByTab.get('appearance') ?? '常规与偏好';
+  const appGroup = groupByTab.get('appearance') ?? '提醒与外观';
   const appLabel = labelByTab.get('appearance') ?? '外观与配色';
   out.push(
     {
@@ -90,8 +89,8 @@ export function buildSettingsSearchIndex(
       groupLabel: appGroup,
       sectionId: 'st-sec-appearance',
       title: '主题配色（6 套主题）',
-      sub: '薄雾 Mist、纸墨 Paper、青瓷 Sage、玫瑰 Rose、黑曜 Obsidian、北欧 Nord',
-      keywords: '主题 配色 浅色 深色 暗色 mist paper sage rose obsidian nord palette theme 外观',
+      sub: '晨雾微光、宣纸暖陶、竹青松石、烟粉石英、曜石深空、极夜冰川',
+      keywords: '主题 配色 浅色 深色 暗色 晨雾 宣纸 竹青 烟粉 曜石 极夜 薄雾 纸墨 青瓷 玫瑰 黑曜 北欧 mist paper sage rose obsidian nord palette theme 外观',
     },
     {
       id: 'appearance:badge',
@@ -100,14 +99,21 @@ export function buildSettingsSearchIndex(
       groupLabel: appGroup,
       sectionId: 'st-sec-appearance',
       title: 'T 号风格',
-      sub: '切换话题编号徽标显示样式',
-      keywords: 't号 编号 样式 徽标 badge',
+      sub: '低饱和微彩、极简单色、经典醒目',
+      keywords: 't号 编号 样式 徽标 微彩 单色 醒目 badge',
     },
   );
 
-  // 配置页动态分段与本地定制区
-  const cfgGroup = groupByTab.get('config') ?? '常规与偏好';
-  const cfgLabel = labelByTab.get('config') ?? '配置';
+  // 模型默认页与拆分出的讨论室/提醒页动态分段
+  const cfgGroup = groupByTab.get('config') ?? '模型与对话';
+  const cfgLabel = labelByTab.get('config') ?? '模型默认';
+  const councilGroup = groupByTab.get('council') ?? '模型与对话';
+  const councilLabel = labelByTab.get('council') ?? '讨论室与容灾';
+  const notifyGroup = groupByTab.get('notifications') ?? '提醒与外观';
+  const notifyLabel = labelByTab.get('notifications') ?? '提醒与静默';
+  const diagGroup = groupByTab.get('diag') ?? '连接与诊断';
+  const diagLabel = labelByTab.get('diag') ?? '运行诊断';
+
   const cfg = data?.config && !isErr(data.config) ? (data.config as SettingsConfigPage) : null;
   if (cfg) {
     if (cfg.topic) addRows(out, cfg.topic.rows, 'config', cfgLabel, cfgGroup, cfg.topic.title || '新话题', 'st-sec-topic');
@@ -118,9 +124,9 @@ export function buildSettingsSearchIndex(
     if (cfg.council) {
       out.push({
         id: 'config:council',
-        tab: 'config',
-        tabLabel: cfgLabel,
-        groupLabel: cfgGroup,
+        tab: 'council',
+        tabLabel: councilLabel,
+        groupLabel: councilGroup,
         sectionId: 'st-sec-council',
         title: cfg.council.title || '多模型讨论室默认配置',
         sub: '默认讨论形式、模式、单轮超时与优先加入模型',
@@ -130,9 +136,9 @@ export function buildSettingsSearchIndex(
     if (cfg.lane_quiet) {
       out.push({
         id: 'config:lane_quiet',
-        tab: 'config',
-        tabLabel: cfgLabel,
-        groupLabel: cfgGroup,
+        tab: 'notifications',
+        tabLabel: notifyLabel,
+        groupLabel: notifyGroup,
         sectionId: 'st-sec-lane-quiet',
         title: '主副线静默免打扰',
         sub: '仅需我回应才弹飞书、副线静默时段与生效星期',
@@ -143,22 +149,22 @@ export function buildSettingsSearchIndex(
   if (data?.auto_fallback) {
     out.push({
       id: 'config:auto_fallback',
-      tab: 'config',
-      tabLabel: cfgLabel,
-      groupLabel: cfgGroup,
+      tab: 'council',
+      tabLabel: councilLabel,
+      groupLabel: councilGroup,
       sectionId: 'st-sec-failover',
-      title: '自动切备（只读）',
+      title: '资源不可用自动切备',
       sub: data.auto_fallback.enabled
         ? `已启用 · 目标 ${data.auto_fallback.target_label || '未配置'}（重试 ${data.auto_fallback.retries} 次后切备）`
-        : '当前未启用（只读展示本地 auto_fallback 配置）',
-      keywords: '自动切备 备用 回退 兜底 限流 额度 auto_fallback failover',
+        : '当前未启用 · 可配置资源不可用时的自动切备模型与重试次数',
+      keywords: '自动切备 备用 回退 兜底 容灾 限流 额度 auto_fallback failover',
     });
   }
 
   // 工作区 / 群聊 / 设备动态项
   const ws = data?.workspace && !isErr(data.workspace) ? (data.workspace as SettingsWorkspacePage) : null;
   if (ws) {
-    const gLabel = groupByTab.get('workspace') ?? '环境与记忆';
+    const gLabel = groupByTab.get('workspace') ?? '工作环境';
     const tLabel = labelByTab.get('workspace') ?? '工作区';
     for (const it of ws.items ?? []) {
       out.push({
@@ -175,7 +181,7 @@ export function buildSettingsSearchIndex(
 
   const grp = data?.groups && !isErr(data.groups) ? (data.groups as SettingsGroupsPage) : null;
   if (grp) {
-    const gLabel = groupByTab.get('groups') ?? '运行与系统';
+    const gLabel = groupByTab.get('groups') ?? '连接与诊断';
     const tLabel = labelByTab.get('groups') ?? '群聊';
     for (const g of grp.items ?? []) {
       out.push({
@@ -192,7 +198,7 @@ export function buildSettingsSearchIndex(
 
   const nodes = data?.nodes && !isErr(data.nodes) ? (data.nodes as SettingsNodesPage) : null;
   if (nodes) {
-    const gLabel = groupByTab.get('nodes') ?? '运行与系统';
+    const gLabel = groupByTab.get('nodes') ?? '连接与诊断';
     const tLabel = labelByTab.get('nodes') ?? '设备';
     for (const n of nodes.items ?? []) {
       out.push({
@@ -207,19 +213,53 @@ export function buildSettingsSearchIndex(
     }
   }
 
-  // 专项记忆水位与运行诊断（顶部诊断区）
+  // 运行诊断独立页（桌面与手机均可直达）
+  if (data?.worker_health?.length) {
+    out.push({
+      id: 'diag:worker_health',
+      tab: 'diag',
+      tabLabel: diagLabel,
+      groupLabel: diagGroup,
+      sectionId: 'st-sec-diag-worker',
+      title: '后台部件退避状态',
+      sub: `${data.worker_health.length} 个后台部件退避重试中`,
+      keywords: '后台 部件 worker 退避 诊断 异常 health',
+    });
+  }
   if (data?.project_memory_health) {
     out.push({
       id: 'diag:memory_health',
-      tab: 'config',
-      tabLabel: cfgLabel,
-      groupLabel: cfgGroup,
-      sectionId: 'st-sec-diag',
+      tab: 'diag',
+      tabLabel: diagLabel,
+      groupLabel: diagGroup,
+      sectionId: 'st-sec-diag-memory',
       title: '专项记忆水位诊断',
       sub: `已查 ${data.project_memory_health.scanned} 个专项的只读水位健康状态`,
       keywords: '记忆 水位 专项 诊断 归档 memory health',
     });
   }
+  out.push(
+    {
+      id: 'diag:running',
+      tab: 'diag',
+      tabLabel: diagLabel,
+      groupLabel: diagGroup,
+      sectionId: 'st-sec-diag-running',
+      title: '运行中任务只读诊断',
+      sub: '实时排查卡住或超时的运行中任务',
+      keywords: '运行中 任务 卡住 诊断 排查 stuck running',
+    },
+    {
+      id: 'diag:sessions',
+      tab: 'diag',
+      tabLabel: diagLabel,
+      groupLabel: diagGroup,
+      sectionId: 'st-sec-sessions',
+      title: '已登录的浏览器',
+      sub: '查看自托管网页登录会话或全部登出',
+      keywords: '登录 浏览器 会话 登出 session logout',
+    },
+  );
 
   return out;
 }
@@ -249,7 +289,6 @@ export function searchSettings(
       else if (subLow.includes(t)) score += 10;
       else score += 5;
     }
-    if (item.id.startsWith('tab:')) score += 8;
     hits.push({ ...item, score });
   }
   hits.sort((a, b) => b.score - a.score || a.title.localeCompare(b.title, 'zh-CN'));

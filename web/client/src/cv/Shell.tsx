@@ -1317,17 +1317,18 @@ const QuickThemePicker: React.FC<{ active?: boolean }> = ({ active = true }) => 
               ))}
             </div>
             <div className="sf-theme-hd" style={{ marginTop: 2 }}>T 号风格</div>
-            <div className="mc-seg" role="group" aria-label="T 号风格" style={{ width: '100%' }}>
+            <div className="sf-seg" role="radiogroup" aria-label="T 号风格">
               {BADGE_STYLES.map((b) => (
                 <button
                   key={b.key}
                   type="button"
-                  style={{ flex: 1 }}
+                  role="radio"
+                  aria-checked={ui.badgeStyle === b.key}
                   className={ui.badgeStyle === b.key ? 'on' : undefined}
                   title={b.desc}
                   onClick={() => setBadgeStyle(b.key)}
                 >
-                  {b.name === '低饱和微彩' ? '微彩' : b.name === '极简单色' ? '单色' : '醒目'}
+                  {b.name}
                 </button>
               ))}
             </div>

@@ -99,7 +99,7 @@ test('B5：超水位与待归档告警准确映射条数、体积、原因与专
 
 test('B5：类型定义与设置页/专项页接线完整，且仅作只读展示', () => {
   assert.match(readWeb('shared/api.interface.ts'), /project_memory_health\?: SettingsProjectMemoryHealth;/u);
-  assert.match(readWeb('client/src/cv/Settings.tsx'), /<ProjectMemoryHealthCard health=\{snap\?\.data\.project_memory_health\} showWhenOk \/>/u);
+  assert.match(readWeb('client/src/cv/Settings.tsx'), /<ProjectMemoryHealthCard health=\{data\.project_memory_health\} showWhenOk \/>/u);
   assert.match(readWeb('client/src/cv/ProjectsPage.tsx'), /<ProjectMemoryHealthCard health=\{memoryHealth\} showWhenOk=\{false\}/u);
   const cardSrc = readWeb('client/src/cv/ProjectMemoryHealthCard.tsx');
   assert.doesNotMatch(cardSrc, /postOutbox|useOutboxOp|kind:\s*['"](stop|forget|memory_)/u);

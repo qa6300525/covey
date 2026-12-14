@@ -143,13 +143,13 @@ def jitter() -> float:
     return random.uniform(0, JITTER) if long_ladder() else 0.0
 
 
-def count_words(kind, attempt):
+def count_words(kind, attempt, state_dir=None):
     """"（第 1/3 次）" for a kind that counts, else ""."""
     spec = KINDS[kind]
     if kind == AUTO_FALLBACK:
         return ""
-    if kind in (RATE_LIMITED, RESOURCE_UNAVAILABLE) and auto_fallback.enabled():
-        total = auto_fallback.config().retries
+    if kind in (RATE_LIMITED, RESOURCE_UNAVAILABLE) and auto_fallback.enabled(state_dir):
+        total = auto_fallback.config(state_dir).retries
         return f"（第 {attempt}/{total} 次）" if total > 0 else ""
     return f"（第 {attempt}/{len(delays_of(kind))} 次）" if spec.counted or not long_ladder() else ""
 
@@ -176,7 +176,7 @@ def kind_of(record):
 def applies(app, ctx, kind):
     """Whether ``kind`` retries the tasks of ``app``'s Harness (in ``ctx``)."""
     if kind in (RESOURCE_UNAVAILABLE, AUTO_FALLBACK):
-        return auto_fallback.enabled()
+        return auto_fallback.enabled(getattr(ctx, "state_dir", None))
     if kind == SERVER_FAULT and not long_ladder():
         return False
     flag = KINDS[kind].capability
@@ -187,21 +187,21 @@ def clock(at):
     return _dt.datetime.fromtimestamp(at).astimezone().strftime("%H:%M")
 
 
-def status_line(due_at, attempt, kind=RATE_LIMITED, reset_at=0.0, *_):
+def status_line(due_at, attempt, kind=RATE_LIMITED, reset_at=0.0, *_, state_dir=None):
     """The record's status line while a retry is pending; the topic notice says it too. ``reset_at``: the limit's
     reset, when it is known. (More arguments are Planned's other fields.)"""
     spec = KINDS[kind]
     if kind == AUTO_FALLBACK:
-        target = auto_fallback.config().target_label
+        target = auto_fallback.config(state_dir).target_label
         where = f"（{target}）" if target else ""
         return f"{spec.reason}，重试后仍失败，即将{spec.action}{where}"
     when = f"，预计 {clock(reset_at)} 恢复" if reset_at else ""
-    return f"{spec.reason}{when}，将于 {clock(due_at)} {spec.action}{count_words(kind, attempt)}"
+    return f"{spec.reason}{when}，将于 {clock(due_at)} {spec.action}{count_words(kind, attempt, state_dir=state_dir)}"
 
 
-def queued_line(kind, attempt):
+def queued_line(kind, attempt, state_dir=None):
     """The retry's own task card while it is queued."""
-    return f"{KINDS[kind].action}已入队{count_words(kind, attempt)}"
+    return f"{KINDS[kind].action}已入队{count_words(kind, attempt, state_dir=state_dir)}"
 
 
 def plan(harness, ctx, job, turn, now=None):
@@ -222,7 +222,7 @@ def plan(harness, ctx, job, turn, now=None):
     # A turn already started by automatic fallback stops explicitly on resource failure: never loop.
     if getattr(job, "auto_fallback", None) and is_resource:
         return None
-    cfg = auto_fallback.config()
+    cfg = auto_fallback.config(getattr(ctx, "state_dir", None))
     if cfg.enabled and is_resource:
         record = find_job_record(ctx.state_dir, job_key(job.message_id, job.job_id)) or {}
         if (has_saved_reply(ctx, record) or record.get("result_retry_policy") == "native_answer_once"
@@ -441,7 +441,7 @@ def result_elements(topic_id, job_id, record, other=False):
     elements = [actions(topic_id, job_id, bool(kind), record, other), button_note(label, follow, kind)]
     if kind:
         elements.insert(0, retry_status(
-            f"⏳ {status_line(record['auto_retry_at'], record['auto_retry_attempt'], kind, record.get('auto_retry_reset_at') or 0)}"))
+            f"⏳ {status_line(record['auto_retry_at'], record['auto_retry_attempt'], kind, record.get('auto_retry_reset_at') or 0, state_dir=ctx.state_dir)}"))
     return elements
 
 
@@ -622,7 +622,7 @@ def fire(app, ctx, target, record):
             queued = bool(current.get("retried_by"))
             current = advance(ctx.state_dir, key, "submitting", "queued" if queued else "cancelled",
                               auto_retry_note="" if queued else "refused",
-                              status_message=(f"{spec.reason}，已{spec.action}{count_words(kind_of(record), attempt)}"
+                              status_message=(f"{spec.reason}，已{spec.action}{count_words(kind_of(record), attempt, state_dir=ctx.state_dir)}"
                                               if queued else spec.failed_status))
             app.runtime.log(f"auto retry of job #{record['job_id']} {'queued' if queued else 'refused'} (attempt {attempt})")
             if not queued and current is not None:
@@ -640,7 +640,7 @@ def fire_fallback(gateway, owner, ctx, target, record):
     from covey.core import run_dir
     key = record["key"]
     chat_id = str(record["chat_id"])
-    cfg = auto_fallback.config()
+    cfg = auto_fallback.config(ctx.state_dir)
     topic = record_topic(owner, record)
     try:
         new_app, model, effort, label = auto_fallback.check_compatibility(gateway, ctx, topic, record, cfg)

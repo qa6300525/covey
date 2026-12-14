@@ -478,6 +478,74 @@ class T338SettingsFixesTest(UnifiedCase):
         lead = read_object(topic_file(self.ctx.state_dir, rec["lead_topic_id"]))
         self.assertEqual((lead["harness_id"], lead["model"], lead["effort"]), ("codex", "codex-fresh", "high"))
 
+    def test_auto_fallback_web_settings_override_env_and_validate(self):
+        with mock.patch.dict(
+            os.environ,
+            {
+                "COVEY_AUTO_FALLBACK": "0",
+                "COVEY_AUTO_FALLBACK_RETRIES": "3",
+                "COVEY_AUTO_FALLBACK_HARNESS": "",
+            },
+        ):
+            # Initially reads env defaults with source='env' and editable=True.
+            snap0 = self.web.snapshot("dm")
+            self.assertEqual(snap0["auto_fallback"]["enabled"], False)
+            self.assertEqual(snap0["auto_fallback"]["source"], "env")
+            self.assertTrue(snap0["auto_fallback"]["editable"])
+
+            # Enabling without target harness is rejected.
+            state, msg = self.op(what="auto_fallback", enabled=True, retries=2, harness="", model="", effort="")
+            self.assertEqual(state, "failed")
+            self.assertIn("备用模型", msg)
+
+            # Saving valid fallback overrides env defaults in main-thread.json and auto_fallback.config(state_dir).
+            choices = self.web.choices(self.ctx)
+            codex_entry = next((v for v in choices.values() if v.get("harness") == "codex"), None)
+            target_model = codex_entry["model"] if codex_entry else ""
+            target_effort = (codex_entry.get("levels") or [""])[0] if codex_entry else ""
+            state, msg = self.op(
+                what="auto_fallback",
+                enabled=True,
+                retries=2,
+                harness="codex",
+                model=target_model,
+                effort=target_effort,
+            )
+            self.assertEqual(state, "done", msg)
+            self.assertIn("已启用自动切备", msg)
+            cfg = auto_fallback.config(self.ctx.state_dir)
+            self.assertTrue(cfg.enabled)
+            self.assertEqual((cfg.retries, cfg.harness, cfg.model, cfg.effort), (2, "codex", target_model, target_effort))
+            self.assertTrue(auto_fallback.enabled(self.ctx.state_dir))
+            snap1 = self.web.snapshot("dm")
+            self.assertEqual(snap1["auto_fallback"]["source"], "settings")
+            self.assertTrue(snap1["auto_fallback"]["enabled"])
+
+            # Turning off explicitly via web overrides even when env COVEY_AUTO_FALLBACK=1.
+            with mock.patch.dict(os.environ, {"COVEY_AUTO_FALLBACK": "1", "COVEY_AUTO_FALLBACK_HARNESS": "codex"}):
+                state, msg = self.op(
+                    what="auto_fallback",
+                    enabled=False,
+                    retries=2,
+                    harness="codex",
+                    model=target_model,
+                    effort=target_effort,
+                )
+                self.assertEqual(state, "done", msg)
+                self.assertFalse(auto_fallback.enabled(self.ctx.state_dir))
+
+    def test_non_claude_butler_exposes_rollover_threshold_and_edits_compact_tokens(self):
+        butler_settings.update(self.ctx.state_dir, harness="codex", model="codex-gpt", effort="high")
+        snap = self.web.snapshot("dm")
+        main_rows = {r["key"]: r for r in snap["config"]["main"]["rows"]}
+        self.assertIn("compact", main_rows)
+        self.assertEqual(main_rows["compact"]["label"], "会话滚动阈值")
+        self.assertTrue(main_rows["compact"]["editable"])
+
+        state, msg = self.op(what="row", kind=cards.COMPACT, option="300000")
+        self.assertEqual(state, "done", msg)
+        self.assertEqual(butler_settings.load(self.ctx.state_dir).compact_tokens, 300_000)
+
 
 if __name__ == "__main__":
     unittest.main()

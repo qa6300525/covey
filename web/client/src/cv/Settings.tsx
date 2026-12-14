@@ -39,7 +39,7 @@ import { ProjectMemoryHealthCard } from './ProjectMemoryHealthCard';
 import { RunningDiagCard } from './StuckBanner';
 import { SettingsHome } from './SettingsHome';
 import { WorkerFailoverCard } from './WorkerFailoverCard';
-import { buildSettingsNavGroups, findNavGroupLabel, resolveSettingsTabs } from './settingsNav';
+import { buildSettingsNavGroups, diagAlertCount, findNavGroupLabel, resolveSettingsTabs } from './settingsNav';
 import { buildSettingsSearchIndex, searchSettings } from './settingsSearch';
 import './council.css';
 import { sortModels } from './modelSort';
@@ -152,11 +152,12 @@ const FeishuBtn: React.FC<{ feishu: string; link?: boolean }> = ({ feishu, link 
   );
 };
 
-const Top: React.FC<{ summary: string; feishu: string; extra?: React.ReactNode }> = ({ summary, feishu, extra }) => (
+const Top: React.FC<{ summary: string; feishu: string; badge?: string; extra?: React.ReactNode }> = ({ summary, feishu, badge, extra }) => (
   <div className="st-top">
     <div className="st-sum">{summary}</div>
+    {badge ? <span className="st-mode-badge live">{badge}</span> : null}
     {extra}
-    <FeishuBtn feishu={feishu} />
+    <FeishuBtn feishu={feishu} link />
   </div>
 );
 
@@ -330,25 +331,6 @@ const ErrorPage: React.FC<{ error: string; feishu: string }> = ({ error, feishu 
 const isErr = (p: unknown): p is SettingsError => !!p && typeof p === 'object' && typeof (p as SettingsError).error === 'string';
 
 /* ---------- 各页 ---------- */
-/** 记住的工作区：管家问过“以后这类直接开工吗”、主人同意过的，每项可移除 */
-const Trusted: React.FC<{ items: { key: string; text: string }[]; ops: Ops }> = ({ items, ops }) => (
-  <>
-    <h4 className="st-h4">记住的工作区</h4>
-    <div className="st-list">
-      {items.length ? items.map((t) => (
-        <div key={t.key} className="st-r st-tr">
-          <div className="st-c">
-            <div className="st-ro"><span className="st-val">{t.text}</span>
-              <ConfirmButton className="st-link" confirm="确认移除" disabled={ops.st[`untrust:${t.key}`]?.phase === 'saving'} onConfirm={() => void ops.run(`untrust:${t.key}`, { what: 'untrust', key: t.key })}>移除</ConfirmButton>
-            </div>
-            <Receipt s={ops.st[`untrust:${t.key}`]} />
-          </div>
-        </div>
-      )) : <div className="st-r st-tr"><span className="st-faint">还没有记住的工作区</span></div>}
-    </div>
-  </>
-);
-
 const CouncilDefaultsSection: React.FC<{
   cfg: SettingsConfigCouncil;
   launchModels: LaunchModel[];
@@ -436,207 +418,214 @@ const CouncilDefaultsSection: React.FC<{
 
   return (
     <section className="st-sec" id="st-sec-council" data-testid="settings-council-section">
-      <h3 className="st-h">{cfg.title}</h3>
-      <div className="mc-opts-row">
-        <span className="mc-opts-label">默认形式</span>
-        <div className="mc-seg" role="group" aria-label="默认讨论形式">
-          {presetOpts.map((opt) => (
-            <button
-              type="button"
-              key={opt.value || 'default'}
-              className={preset === opt.value ? 'on' : undefined}
-              disabled={busy}
-              onClick={() => setPreset(opt.value as '' | CouncilPreset)}
-            >
-              {opt.label}
-            </button>
-          ))}
-        </div>
+      <div className="st-sec-hd">
+        <h3 className="st-h">{cfg.title}</h3>
+        <span className="st-mode-badge">改完点保存生效</span>
       </div>
-      <div className="mc-opts-row" style={{ marginTop: 8 }}>
-        <span className="mc-opts-label">默认模式</span>
-        <div className="mc-seg" role="group" aria-label="默认讨论模式">
-          {modeOpts.map((opt) => (
-            <button
-              type="button"
-              key={opt.value || 'default'}
-              className={mode === opt.value ? 'on' : undefined}
-              disabled={busy}
-              onClick={() => setMode(opt.value as '' | 'chatroom' | 'classic')}
-            >
-              {opt.label}
-            </button>
-          ))}
-        </div>
-      </div>
-      <div className="mc-opts-row" style={{ marginTop: 8, flexWrap: 'wrap', gap: 6 }}>
-        <span className="mc-opts-label">单轮超时</span>
-        <div className="mc-seg" role="group" aria-label="单轮发言超时快捷档位" data-testid="settings-council-timeout-presets">
-          <button
-            type="button"
-            className={trimmedTimeout === '' ? 'on' : undefined}
-            disabled={busy}
-            onClick={() => setTimeoutInput('')}
-          >
-            默认（{defaultTimeout}s）
-          </button>
-          {timeoutPresets.map((sec: number) => (
-            <button
-              type="button"
-              key={sec}
-              className={timeoutValid && parsedTimeout === sec ? 'on' : undefined}
-              disabled={busy}
-              onClick={() => setTimeoutInput(String(sec))}
-            >
-              {sec}s
-            </button>
-          ))}
-        </div>
-        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
-          <input
-            type="number"
-            min={minTimeout}
-            max={maxTimeout}
-            step={10}
-            value={timeoutInput}
-            placeholder={String(defaultTimeout)}
-            disabled={busy}
-            aria-label="单轮发言超时（秒）"
-            data-testid="settings-council-timeout-input"
-            onChange={(e: React.ChangeEvent<HTMLInputElement>) => setTimeoutInput(e.target.value)}
-            style={{
-              width: 74,
-              padding: '3px 6px',
-              borderRadius: 6,
-              border: '1px solid var(--border)',
-              background: 'var(--bg-subtle, transparent)',
-              color: 'inherit',
-              fontSize: 12,
-            }}
-          />
-          <span>秒（{minTimeout}–{maxTimeout}）</span>
-        </label>
-        {!timeoutValid ? (
-          <span style={{ fontSize: 12, color: 'var(--danger, #d9534f)' }} data-testid="settings-council-timeout-error">
-            请输入 {minTimeout}–{maxTimeout} 之间的整数秒，或留空使用默认
-          </span>
-        ) : null}
-      </div>
-      <div className="mc-field" style={{ marginTop: 10 }}>
-        <div className="mc-field-lbl">
-          <span>
-            {models.length === 0
-              ? '默认加入模型（留空：每次按实时健康状态自动挑选异构模型）'
-              : `默认加入模型（已选 ${models.length} / ${maxModels} 个，按顺序优先邀请）`}
-          </span>
-          <span className="mc-field-actions">
-            {models.length > 0 ? (
-              <button
-                type="button"
-                className="mc-preset-btn ghost"
-                disabled={busy}
-                onClick={() => setModels([])}
-              >
-                <Sparkles /> 清空回退自动选模
-              </button>
-            ) : null}
-          </span>
-        </div>
-        {models.length > 0 ? (
-          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 8 }}>
-            {models.map((k: string, idx: number) => (
-              <span
-                key={k}
-                style={{
-                  display: 'inline-flex',
-                  alignItems: 'center',
-                  gap: 4,
-                  padding: '3px 8px',
-                  borderRadius: 6,
-                  border: '1px solid var(--border)',
-                  background: 'var(--bg-subtle, transparent)',
-                  fontSize: 12,
-                }}
-              >
-                <span>{idx + 1}. {labelMap.get(k) ?? k}</span>
+      <div className="st-list">
+        <div className="st-r">
+          <div className="st-l">默认形式</div>
+          <div className="st-c">
+            <div className="st-opts" role="radiogroup" aria-label="默认讨论形式">
+              {presetOpts.map((opt) => (
                 <button
                   type="button"
-                  className="mc-preset-btn ghost"
-                  disabled={busy || idx === 0}
-                  aria-label="上移"
-                  title="上移"
-                  onClick={() => moveModel(idx, -1)}
-                >
-                  <ArrowUp size={12} />
-                </button>
-                <button
-                  type="button"
-                  className="mc-preset-btn ghost"
-                  disabled={busy || idx === models.length - 1}
-                  aria-label="下移"
-                  title="下移"
-                  onClick={() => moveModel(idx, 1)}
-                >
-                  <ArrowDown size={12} />
-                </button>
-                <button
-                  type="button"
-                  className="mc-preset-btn ghost"
+                  role="radio"
+                  aria-checked={preset === opt.value}
+                  key={opt.value || 'default'}
+                  className={`st-opt sm${preset === opt.value ? ' on' : ''}`}
                   disabled={busy}
-                  aria-label="移除"
-                  title="移除"
-                  onClick={() => toggleModel(k)}
+                  onClick={() => setPreset(opt.value as '' | CouncilPreset)}
                 >
-                  <X size={12} />
+                  {opt.label}
                 </button>
-              </span>
-            ))}
+              ))}
+            </div>
           </div>
-        ) : null}
-        {sorted.length > 0 ? (
-          <div className="mc-list" role="listbox" aria-multiselectable="true" data-testid="settings-council-models">
-            {(() => {
-              let lastGroup = '';
-              return sorted.map(({ item: m, family }) => {
-                const checked = models.includes(m.key);
-                const atMax = !checked && models.length >= maxModels;
-                const needHead = family.label !== lastGroup;
-                lastGroup = family.label;
-                return (
-                  <React.Fragment key={m.key}>
-                    {needHead ? <div className="mc-group" role="presentation">{family.label}</div> : null}
+        </div>
+
+        <div className="st-r">
+          <div className="st-l">默认模式</div>
+          <div className="st-c">
+            <div className="st-opts" role="radiogroup" aria-label="默认讨论模式">
+              {modeOpts.map((opt) => (
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={mode === opt.value}
+                  key={opt.value || 'default'}
+                  className={`st-opt sm${mode === opt.value ? ' on' : ''}`}
+                  disabled={busy}
+                  onClick={() => setMode(opt.value as '' | 'chatroom' | 'classic')}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+
+        <div className="st-r">
+          <div className="st-l">单轮超时</div>
+          <div className="st-c st-ctrl-col">
+            <div className="st-ctrl-inline">
+              <div className="st-opts" role="radiogroup" aria-label="单轮发言超时快捷档位" data-testid="settings-council-timeout-presets">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={trimmedTimeout === ''}
+                  className={`st-opt sm${trimmedTimeout === '' ? ' on' : ''}`}
+                  disabled={busy}
+                  onClick={() => setTimeoutInput('')}
+                >
+                  默认（{defaultTimeout}s）
+                </button>
+                {timeoutPresets.map((sec: number) => (
+                  <button
+                    type="button"
+                    role="radio"
+                    aria-checked={timeoutValid && parsedTimeout === sec}
+                    key={sec}
+                    className={`st-opt sm${timeoutValid && parsedTimeout === sec ? ' on' : ''}`}
+                    disabled={busy}
+                    onClick={() => setTimeoutInput(String(sec))}
+                  >
+                    {sec}s
+                  </button>
+                ))}
+              </div>
+              <label className="st-num-wrap">
+                <input
+                  type="number"
+                  min={minTimeout}
+                  max={maxTimeout}
+                  step={10}
+                  value={timeoutInput}
+                  placeholder={String(defaultTimeout)}
+                  disabled={busy}
+                  aria-label="单轮发言超时（秒）"
+                  data-testid="settings-council-timeout-input"
+                  onChange={(e: React.ChangeEvent<HTMLInputElement>) => setTimeoutInput(e.target.value)}
+                  className="st-in-t st-num-inp"
+                />
+                <span className="st-faint">秒（{minTimeout}–{maxTimeout}）</span>
+              </label>
+            </div>
+            {!timeoutValid ? (
+              <span className="st-fail" data-testid="settings-council-timeout-error">
+                请输入 {minTimeout}–{maxTimeout} 之间的整数秒，或留空使用默认
+              </span>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="st-r">
+          <div className="st-l">默认加入模型</div>
+          <div className="st-c st-ctrl-col">
+            <div className="st-ctrl-head">
+              <span className="st-hint2">
+                {models.length === 0
+                  ? '留空时按实时健康状态自动挑选异构模型'
+                  : `已选 ${models.length} / ${maxModels} 个，按顺序优先邀请`}
+              </span>
+              {models.length > 0 ? (
+                <button
+                  type="button"
+                  className="st-link"
+                  disabled={busy}
+                  onClick={() => setModels([])}
+                >
+                  <Sparkles size={13} /> 清空回退自动选模
+                </button>
+              ) : null}
+            </div>
+            {models.length > 0 ? (
+              <div className="st-picked-list">
+                {models.map((k: string, idx: number) => (
+                  <span key={k} className="st-picked-chip">
+                    <span>{idx + 1}. {labelMap.get(k) ?? k}</span>
                     <button
                       type="button"
-                      role="option"
-                      aria-selected={checked}
-                      className={`mc-opt${checked ? ' on' : ''}`}
-                      disabled={busy || atMax}
-                      onClick={() => toggleModel(m.key)}
+                      className="st-chip-btn"
+                      disabled={busy || idx === 0}
+                      aria-label="上移"
+                      title="上移"
+                      onClick={() => moveModel(idx, -1)}
                     >
-                      <span className="mc-chk">{checked ? <Check /> : null}</span>
-                      <HealthDot health={m.health} />
-                      <span className="mc-mname" title={`${m.harness_title} · ${m.label}`}>{m.label}</span>
-                      <span className="mc-mmeta">{m.harness_title}</span>
+                      <ArrowUp size={12} />
                     </button>
-                  </React.Fragment>
-                );
-              });
-            })()}
+                    <button
+                      type="button"
+                      className="st-chip-btn"
+                      disabled={busy || idx === models.length - 1}
+                      aria-label="下移"
+                      title="下移"
+                      onClick={() => moveModel(idx, 1)}
+                    >
+                      <ArrowDown size={12} />
+                    </button>
+                    <button
+                      type="button"
+                      className="st-chip-btn"
+                      disabled={busy}
+                      aria-label="移除"
+                      title="移除"
+                      onClick={() => toggleModel(k)}
+                    >
+                      <X size={12} />
+                    </button>
+                  </span>
+                ))}
+              </div>
+            ) : null}
+            {sorted.length > 0 ? (
+              <div className="mc-list" role="listbox" aria-multiselectable="true" data-testid="settings-council-models">
+                {(() => {
+                  let lastGroup = '';
+                  return sorted.map(({ item: m, family }) => {
+                    const checked = models.includes(m.key);
+                    const atMax = !checked && models.length >= maxModels;
+                    const needHead = family.label !== lastGroup;
+                    lastGroup = family.label;
+                    return (
+                      <React.Fragment key={m.key}>
+                        {needHead ? <div className="mc-group" role="presentation">{family.label}</div> : null}
+                        <button
+                          type="button"
+                          role="option"
+                          aria-selected={checked}
+                          className={`mc-opt${checked ? ' on' : ''}`}
+                          disabled={busy || atMax}
+                          onClick={() => toggleModel(m.key)}
+                        >
+                          <span className="mc-chk">{checked ? <Check /> : null}</span>
+                          <HealthDot health={m.health} />
+                          <span className="mc-mname" title={`${m.harness_title} · ${m.label}`}>{m.label}</span>
+                          <span className="mc-mmeta">{m.harness_title}</span>
+                        </button>
+                      </React.Fragment>
+                    );
+                  });
+                })()}
+              </div>
+            ) : null}
           </div>
-        ) : null}
+        </div>
+
+        <div className="st-bar">
+          <span className="st-why">网页发起、飞书 /discuss 与检查点拉起讨论室均沿用此默认配置。</span>
+          <button
+            type="button"
+            className="btn sm pri"
+            disabled={busy || !dirty || !timeoutValid}
+            onClick={save}
+            data-testid="settings-council-save"
+          >
+            {busy ? '保存中…' : '保存讨论室默认配置'}
+          </button>
+        </div>
       </div>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 10 }}>
-        <button
-          type="button"
-          className="btn sm pri"
-          disabled={busy || !dirty || !timeoutValid}
-          onClick={save}
-          data-testid="settings-council-save"
-        >
-          {busy ? '保存中…' : '保存讨论室默认配置'}
-        </button>
-        <Receipt s={s} />
-      </div>
+      <Receipt s={s} />
       <Note text={cfg.note} />
     </section>
   );
@@ -706,182 +695,280 @@ const LaneQuietSection: React.FC<{ cfg: SettingsLaneQuiet; ops: Ops }> = ({ cfg,
 
   return (
     <section className="st-sec" id="st-sec-lane-quiet" data-testid="settings-lane-quiet-section">
-      <h3 className="st-h">主副线静默免打扰</h3>
-      <div className="mc-opts-row" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
-        <span className="mc-opts-label">仅需我回应才弹飞书</span>
-        <Switch
-          on={feishuResponseOnly}
-          busy={busy}
-          label="仅需我回应才弹飞书"
-          onClick={() => setFeishuResponseOnly((v: boolean) => !v)}
-        />
+      <div className="st-sec-hd">
+        <h3 className="st-h">飞书提醒过滤与副线静默</h3>
+        <span className="st-mode-badge">改完点保存生效</span>
       </div>
-      <div style={{ marginTop: 4, marginBottom: 10, fontSize: 12, color: 'var(--t3)' }}>
-        全天生效（主线+副线）：仅待答问题/暂停拍板、含待决定记忆建议的晚间卡、终态失败/被拒与飞书直聊回复弹飞书；普通完成汇报、图片与整理提议仅留网页工作台，纯信息早晚汇总与节点告警静默不发。
-      </div>
-      <div className="mc-opts-row" style={{ alignItems: 'center', justifyContent: 'space-between' }}>
-        <span className="mc-opts-label">启用副线静默</span>
-        <Switch
-          on={enabled}
-          busy={busy}
-          label="启用副线静默"
-          onClick={() => setEnabled((v: boolean) => !v)}
-        />
-      </div>
-      <div className="mc-opts-row" style={{ marginTop: 10, alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-        <span className="mc-opts-label">静默时段</span>
-        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-          <input
-            type="time"
-            aria-label="静默开始时间"
-            data-testid="lane-quiet-start"
-            value={start}
-            disabled={busy || !enabled}
-            onChange={(e: React.ChangeEvent<HTMLInputElement>) => setStart(e.target.value)}
-            style={{
-              height: 30,
-              padding: '0 8px',
-              borderRadius: 7,
-              border: '1px solid var(--line)',
-              background: 'var(--s1)',
-              color: 'var(--t1)',
-              fontSize: 13,
-              fontFamily: 'var(--mono)',
-            }}
-          />
-          <span style={{ color: 'var(--t3)', fontSize: 12.5 }}>至</span>
-          <input
-            type="time"
-            aria-label="静默结束时间"
-            data-testid="lane-quiet-end"
-            value={end}
-            disabled={busy || !enabled}
-            onChange={(e: React.ChangeEvent<HTMLInputElement>) => setEnd(e.target.value)}
-            style={{
-              height: 30,
-              padding: '0 8px',
-              borderRadius: 7,
-              border: '1px solid var(--line)',
-              background: 'var(--s1)',
-              color: 'var(--t1)',
-              fontSize: 13,
-              fontFamily: 'var(--mono)',
-            }}
-          />
-          <span style={{ color: 'var(--t3)', fontSize: 12 }}>（{cfg.tz || 'Asia/Shanghai'}）</span>
-        </div>
-      </div>
-      <div className="mc-opts-row" style={{ marginTop: 10, alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-        <span className="mc-opts-label">生效星期</span>
-        <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
-          <div className="mc-seg" role="group" aria-label="生效星期">
-            {WEEKDAY_OPTS.map((opt) => (
-              <button
-                type="button"
-                key={opt.day}
-                className={days.includes(opt.day) ? 'on' : undefined}
-                disabled={busy || !enabled}
-                aria-pressed={days.includes(opt.day)}
-                onClick={() => toggleDay(opt.day)}
-              >
-                {opt.label}
-              </button>
-            ))}
+      <div className="st-list">
+        <div className="st-r st-sw-r">
+          <div className="st-c">
+            <div className="st-l2">仅需我回应才弹飞书</div>
+            <div className="st-hint2">
+              全天生效（主线+副线）：仅待答问题/暂停拍板、含待决定记忆建议的晚间卡、终态失败/被拒与飞书直聊回复弹飞书；普通完成汇报、图片与整理提议仅留网页工作台，纯信息早晚汇总与节点告警静默不发。
+            </div>
           </div>
+          <Switch
+            on={feishuResponseOnly}
+            busy={busy}
+            label="仅需我回应才弹飞书"
+            onClick={() => setFeishuResponseOnly((v: boolean) => !v)}
+          />
+        </div>
+
+        <div className="st-r st-sw-r">
+          <div className="st-c">
+            <div className="st-l2">启用副线按时段静默</div>
+            <div className="st-hint2">
+              主线专项全天照常提醒；副线专项在静默时段内仅落盘不外推私聊，关闭后不影响上方「仅需我回应才弹飞书」单独保存。
+            </div>
+          </div>
+          <Switch
+            on={enabled}
+            busy={busy}
+            label="启用副线静默"
+            onClick={() => setEnabled((v: boolean) => !v)}
+          />
+        </div>
+
+        <div className={`st-r${!enabled ? ' st-muted-row' : ''}`}>
+          <div className="st-l">静默时段</div>
+          <div className="st-c st-ctrl-inline">
+            <input
+              type="time"
+              aria-label="静默开始时间"
+              data-testid="lane-quiet-start"
+              value={start}
+              disabled={busy || !enabled}
+              onChange={(e: React.ChangeEvent<HTMLInputElement>) => setStart(e.target.value)}
+              className="st-time-inp"
+            />
+            <span className="st-faint">至</span>
+            <input
+              type="time"
+              aria-label="静默结束时间"
+              data-testid="lane-quiet-end"
+              value={end}
+              disabled={busy || !enabled}
+              onChange={(e: React.ChangeEvent<HTMLInputElement>) => setEnd(e.target.value)}
+              className="st-time-inp"
+            />
+            <span className="st-faint">（{cfg.tz || 'Asia/Shanghai'}）</span>
+          </div>
+        </div>
+
+        <div className={`st-r${!enabled ? ' st-muted-row' : ''}`}>
+          <div className="st-l">生效星期</div>
+          <div className="st-c st-ctrl-inline">
+            <div className="st-opts" role="group" aria-label="生效星期">
+              {WEEKDAY_OPTS.map((opt) => (
+                <button
+                  type="button"
+                  key={opt.day}
+                  className={`st-opt sm${days.includes(opt.day) ? ' on' : ''}`}
+                  disabled={busy || !enabled}
+                  aria-pressed={days.includes(opt.day)}
+                  onClick={() => toggleDay(opt.day)}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+            <button
+              type="button"
+              className="st-link"
+              disabled={busy || !enabled}
+              onClick={() => setDays([1, 2, 3, 4, 5])}
+            >
+              工作日
+            </button>
+            <button
+              type="button"
+              className="st-link"
+              disabled={busy || !enabled}
+              onClick={() => setDays([1, 2, 3, 4, 5, 6, 7])}
+            >
+              每天
+            </button>
+          </div>
+        </div>
+
+        <div className="st-bar">
+          <span className={`st-why${invalidMsg ? ' bad' : ''}`}>
+            {invalidMsg || `当前规则：${previewText}`}
+          </span>
           <button
             type="button"
-            className="mc-preset-btn ghost"
-            disabled={busy || !enabled}
-            onClick={() => setDays([1, 2, 3, 4, 5])}
+            className="btn sm pri"
+            disabled={busy || !dirty || !!invalidMsg}
+            onClick={save}
+            data-testid="settings-lane-quiet-save"
           >
-            工作日
-          </button>
-          <button
-            type="button"
-            className="mc-preset-btn ghost"
-            disabled={busy || !enabled}
-            onClick={() => setDays([1, 2, 3, 4, 5, 6, 7])}
-          >
-            每天
+            {busy ? '保存中…' : '保存提醒与静默配置'}
           </button>
         </div>
       </div>
-      <div style={{ marginTop: 8, fontSize: 12.5, color: invalidMsg ? 'var(--c-stop, #d9534f)' : 'var(--t2)' }}>
-        {invalidMsg || `当前规则：${previewText}`}
-      </div>
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 10 }}>
-        <button
-          type="button"
-          className="btn sm pri"
-          disabled={busy || !dirty || !!invalidMsg}
-          onClick={save}
-          data-testid="settings-lane-quiet-save"
-        >
-          {busy ? '保存中…' : '保存静默时段配置'}
-        </button>
-        <Receipt s={s} />
-      </div>
-      <Note text="主线专项全天照常提醒；副线专项在静默时段内仅在话题内落盘，非主人主动发起时不外推私聊；静默时段外（及关闭静默开关时）均照常提醒。" />
+      <Receipt s={s} />
     </section>
   );
 };
 
-/** 配置（v22）：和飞书设置卡的「配置」同一页同几段；卡片一次只展开一段（放不下），网页没有这个限制，各段都展开 */
+/** 模型默认（T338 / M115）：聚焦新话题、管家、独立复核、专项负责人与子 Agent；讨论室/自动切备与提醒静默已拆入独立子页 */
 const ConfigTab: React.FC<{
   p: SettingsConfigPage;
   ops: Ops;
   feishu: string;
-  launchModels: LaunchModel[];
-  autoFallback?: SettingsAutoFallback;
-}> = ({
-  p,
-  ops,
-  feishu,
-  launchModels,
-  autoFallback,
-}) => (
+}> = ({ p, ops, feishu }) => (
   <>
-    <Top summary={p.summary} feishu={feishu} />
+    <Top summary={p.summary} feishu={feishu} badge="选完即时生效" />
     <Note text={p.locked} />
     <section className="st-sec" id="st-sec-topic">
-      <h3 className="st-h">{p.topic.title}</h3>
+      <div className="st-sec-hd">
+        <h3 className="st-h">{p.topic.title}</h3>
+        <span className="st-mode-badge">自己开 / 管家开均沿用</span>
+      </div>
       <Grid rows={p.topic.rows} layout={TOPIC_LAYOUT} ops={ops} feishu={feishu} />
       <Note text={p.topic.note} />
       {p.topic.start_note ? <Note text={p.topic.start_note} /> : null}
-      {p.topic.trusted ? <Trusted items={p.topic.trusted} ops={ops} /> : null}
     </section>
     {p.main ? (
       <section className="st-sec" id="st-sec-main">
-        <h3 className="st-h">{p.main.title}</h3>
+        <div className="st-sec-hd">
+          <h3 className="st-h">{p.main.title}</h3>
+          <span className="st-mode-badge">仅主人可改</span>
+        </div>
         <Grid rows={p.main.rows} layout={MAIN_LAYOUT} ops={ops} feishu={feishu} />
         <Note text={p.main.note} />
       </section>
     ) : null}
     {p.review ? (
       <section className="st-sec" id="st-sec-review">
-        <h3 className="st-h">{p.review.title}</h3>
+        <div className="st-sec-hd">
+          <h3 className="st-h">{p.review.title}</h3>
+          <span className="st-mode-badge">新复核生效</span>
+        </div>
         <Grid rows={p.review.rows} layout={REVIEW_LAYOUT} ops={ops} feishu={feishu} />
         <Note text={p.review.note} />
       </section>
     ) : null}
     {p.lead ? (
       <section className="st-sec" id="st-sec-lead">
-        <h3 className="st-h">{p.lead.title}</h3>
+        <div className="st-sec-hd">
+          <h3 className="st-h">{p.lead.title}</h3>
+          <span className="st-mode-badge">新建专项生效</span>
+        </div>
         <Grid rows={p.lead.rows} layout={LEAD_LAYOUT} ops={ops} feishu={feishu} />
         <Note text={p.lead.note} />
       </section>
     ) : null}
-    {p.council ? <CouncilDefaultsSection cfg={p.council} launchModels={launchModels} ops={ops} /> : null}
-    {p.lane_quiet ? <LaneQuietSection cfg={p.lane_quiet} ops={ops} /> : null}
-    <WorkerFailoverCard status={autoFallback} />
     {p.more.length ? (
       <section className="st-sec" id="st-sec-more">
-        <h3 className="st-h">更多</h3>
+        <div className="st-sec-hd">
+          <h3 className="st-h">更多</h3>
+          <span className="st-mode-badge">仅 Claude Code 生效</span>
+        </div>
         <Grid rows={p.more} layout={MORE_LAYOUT} ops={ops} feishu={feishu} />
         <Note text={p.more_note} />
       </section>
     ) : null}
   </>
+);
+
+/** 讨论室与容灾（T338 / M115 + M901）：多模型讨论室默认配置 + 可编辑的资源不可用自动切备 */
+const CouncilTab: React.FC<{
+  cfg: SettingsConfigPage | null;
+  ops: Ops;
+  feishu: string;
+  launchModels: LaunchModel[];
+  autoFallback?: SettingsAutoFallback;
+}> = ({ cfg, ops, feishu, launchModels, autoFallback }) => {
+  const fbState: Phase | undefined = ops.st['auto_fallback'];
+  return (
+    <>
+      <Top summary="统一配置多模型讨论室默认值与资源受限时的自动切备模型" feishu={feishu} />
+      {cfg?.council ? (
+        <CouncilDefaultsSection cfg={cfg.council} launchModels={launchModels} ops={ops} />
+      ) : (
+        <div className="st-empty">
+          <p>当前 Covey 版本未推送讨论室默认配置</p>
+          <FeishuBtn feishu={feishu} />
+        </div>
+      )}
+      <WorkerFailoverCard
+        status={autoFallback}
+        launchModels={launchModels}
+        saving={fbState?.phase === 'saving'}
+        receipt={<Receipt s={fbState} />}
+        onSave={(payload) => void ops.run('auto_fallback', { what: 'auto_fallback', ...payload }, true)}
+      />
+    </>
+  );
+};
+
+/** 提醒与静默（T338 / M115）：独立承接飞书提醒过滤与副线按时段静默 */
+const NotificationsTab: React.FC<{
+  cfg: SettingsConfigPage | null;
+  ops: Ops;
+  feishu: string;
+}> = ({ cfg, ops, feishu }) => (
+  <>
+    <Top summary="控制飞书私聊打扰范围与副线专项静默时段" feishu={feishu} />
+    {cfg?.lane_quiet ? (
+      <LaneQuietSection cfg={cfg.lane_quiet} ops={ops} />
+    ) : (
+      <div className="st-empty">
+        <p>当前部署未启用主副线静默免打扰（需在服务端配置 COVEY_SIDE_QUIET=1）</p>
+        <FeishuBtn feishu={feishu} />
+      </div>
+    )}
+  </>
+);
+
+/** 运行诊断（T338 / M115）：收纳后台部件状态、专项记忆水位、运行中任务诊断与自托管登录会话 */
+const DiagTab: React.FC<{ data: SettingsData }> = ({ data }) => (
+  <div id="st-sec-diag" data-testid="settings-diag-tab">
+    <div className="st-sec-hd" style={{ marginTop: 0 }}>
+      <h3 className="st-h" style={{ margin: 0 }}>运行诊断</h3>
+      <span className="st-mode-badge ro">只读诊断</span>
+    </div>
+    <p className="st-note" style={{ marginTop: 4, marginBottom: 14 }}>
+      集中展示后台部件健康、专项记忆水位、运行中任务卡住排查与浏览器登录会话，不再占用其他配置页首屏。
+    </p>
+
+    <section className="st-sec" id="st-sec-diag-worker">
+      <div className="st-sec-hd">
+        <h3 className="st-h">后台部件状态</h3>
+        <span className={`wf-card-state short${!data.worker_health?.length ? ' on' : ''}`}>
+          {data.worker_health?.length ? `${data.worker_health.length} 项异常退避` : '全部正常'}
+        </span>
+      </div>
+      {data.worker_health?.length ? (
+        <ul className="st-problems" role="status" aria-label="后台部件退避状态">
+          {data.worker_health.map((w) => (
+            <li key={w.name}>
+              后台部件 {w.name} 连续出错 {w.consecutive_failures} 次（{w.last_error || '异常'}），当前退避 {w.backoff_seconds}s 自动重试中，详情见 bridge.log
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <div className="st-list">
+          <div className="st-r st-tr">
+            <i className="st-dot ok" aria-hidden="true" />
+            <span className="st-usev">所有后台同步与守护部件运行正常，无退避重试记录。</span>
+          </div>
+        </div>
+      )}
+    </section>
+
+    <section className="st-sec" id="st-sec-diag-memory">
+      <ProjectMemoryHealthCard health={data.project_memory_health} showWhenOk />
+    </section>
+
+    <section className="st-sec" id="st-sec-diag-running">
+      <RunningDiagCard ops={data.ops} />
+    </section>
+
+    {SELFHOST ? <Suspense fallback={null}><SessionsPanel /></Suspense> : null}
+  </div>
 );
 
 const WsItem: React.FC<{ it: SettingsWorkspaceItem; page: SettingsWorkspacePage; ops: Ops; now: number }> = ({ it, page, ops, now }) => {
@@ -1246,6 +1333,7 @@ const NodeRow: React.FC<{ n: SettingsNodesPage['items'][number]; ops: Ops }> = (
         <span className={`st-nl ${offline ? 'st-faint' : 'st-usev'}`}>{n.line}</span>
         {!n.local && !ask ? <button type="button" className="st-link danger st-end" disabled={s?.phase === 'saving'} onClick={() => setAsk(true)}>移除</button> : null}
       </div>
+      {n.grey ? <div className="st-path">{n.grey}</div> : null}
       {ask ? (
         <Confirm text={`移除设备 ${n.title}？`} ok="确认移除" busy={s?.phase === 'saving'} onOk={() => { setAsk(false); void ops.run(id, { what: 'node_remove', alias: n.alias }); }} onNo={() => setAsk(false)} />
       ) : null}
@@ -1390,8 +1478,11 @@ const Appearance: React.FC = () => {
   const ui = useUi();
   return (
     <section id="st-sec-appearance">
-      <h3 className="st-h">外观与配色</h3>
-      <div className="st-list">
+      <div className="st-sec-hd" style={{ marginTop: 0 }}>
+        <h3 className="st-h" style={{ margin: 0 }}>外观与配色</h3>
+        <span className="st-mode-badge live">本地浏览器即时生效</span>
+      </div>
+      <div className="st-list" style={{ marginTop: 10 }}>
         <div className="st-pal-grid" role="radiogroup" aria-label="主题配色">
           {PALETTES.map((p) => {
             const on: boolean = ui.palette === p.key;
@@ -1452,12 +1543,21 @@ const Appearance: React.FC = () => {
 };
 
 const Body: React.FC<{ data: SettingsData; tab: string; ops: Ops }> = ({ data, tab, ops }) => {
-  const page = (data as unknown as Record<string, unknown>)[tab];
   const f: string = data.feishu;
+  if (tab === 'diag') return <DiagTab data={data} />;
+  if (tab === 'council') {
+    const cfg = data.config && !isErr(data.config) ? (data.config as SettingsConfigPage) : null;
+    return <CouncilTab cfg={cfg} ops={ops} feishu={f} launchModels={data.launch?.models ?? []} autoFallback={data.auto_fallback} />;
+  }
+  if (tab === 'notifications') {
+    const cfg = data.config && !isErr(data.config) ? (data.config as SettingsConfigPage) : null;
+    return <NotificationsTab cfg={cfg} ops={ops} feishu={f} />;
+  }
+  const page = (data as unknown as Record<string, unknown>)[tab];
   if (isErr(page)) return <ErrorPage error={page.error} feishu={f} />;
   if (!page) return <ErrorPage error="这一页 Covey 还没推过来" feishu={f} />;
   switch (tab) {
-    case 'config': return <ConfigTab p={page as SettingsConfigPage} ops={ops} feishu={f} launchModels={data.launch?.models ?? []} autoFallback={data.auto_fallback} />;
+    case 'config': return <ConfigTab p={page as SettingsConfigPage} ops={ops} feishu={f} />;
     case 'workspace': return <WorkspaceTab p={page as SettingsWorkspacePage} ops={ops} feishu={f} />;
     case 'redaction': return <RedactionTab p={page as SettingsRedactionPage} ops={ops} feishu={f} />;
     case 'groups': return <GroupsTab p={page as SettingsGroupsPage} ops={ops} feishu={f} />;
@@ -1510,21 +1610,7 @@ const SettingsPage: React.FC = () => {
     return <Navigate to="/settings" replace />;
   }
 
-  const diagBlock = (
-    <div id="st-sec-diag">
-      {snap?.data.worker_health?.length ? (
-        <ul className="st-problems" role="status" aria-label="后台部件退避状态">
-          {snap.data.worker_health.map((w) => (
-            <li key={w.name}>
-              后台部件 {w.name} 连续出错 {w.consecutive_failures} 次（{w.last_error || '异常'}），当前退避 {w.backoff_seconds}s 自动重试中，详情见 bridge.log
-            </li>
-          ))}
-        </ul>
-      ) : null}
-      <ProjectMemoryHealthCard health={snap?.data.project_memory_health} showWhenOk />
-      <RunningDiagCard ops={snap?.data.ops} />
-    </div>
-  );
+  const diagCount: number = useMemo(() => diagAlertCount(snap?.data), [snap?.data]);
 
   const tabBody = tab === 'appearance' ? (
     <Appearance />
@@ -1544,7 +1630,7 @@ const SettingsPage: React.FC = () => {
     </div>
   );
 
-  // 手机端：/settings 展示 3 组设置首页，/settings/:tab 展示二级详情页带返回
+  // 手机端：/settings 展示 4 组设置首页，/settings/:tab 展示二级详情页带返回（运行诊断已收归独立子页）
   if (!desktop) {
     if (!tab) {
       return (
@@ -1559,9 +1645,7 @@ const SettingsPage: React.FC = () => {
                 hits={hits}
                 onQueryChange={setQuery}
                 onSelectTab={jumpTo}
-                extra={diagBlock}
               />
-              {SELFHOST ? <Suspense fallback={null}><SessionsPanel /></Suspense> : null}
             </div>
           </div>
         </div>
@@ -1594,7 +1678,7 @@ const SettingsPage: React.FC = () => {
                 type="search"
                 className="st-search-inp"
                 value={query}
-                placeholder="搜索设置项…"
+                placeholder="搜索设置、模型、诊断…"
                 aria-label="搜索设置项"
                 data-testid="settings-search-input"
                 onChange={(e: React.ChangeEvent<HTMLInputElement>) => setQuery(e.target.value)}
@@ -1641,7 +1725,10 @@ const SettingsPage: React.FC = () => {
                         className={({ isActive }) => `st-nav-item${isActive ? ' on' : ''}`}
                         data-testid={`settings-nav-${it.key}`}
                       >
-                        {it.label}
+                        <span className="st-nav-label">{it.label}</span>
+                        {it.key === 'diag' && diagCount > 0 ? (
+                          <span className="st-nav-badge" aria-label={`${diagCount} 项待关注`}>{diagCount}</span>
+                        ) : null}
                       </NavLink>
                     ))}
                   </div>
@@ -1649,10 +1736,8 @@ const SettingsPage: React.FC = () => {
               </nav>
             )}
           </aside>
-          <div className={`st-main${tab === 'config' ? ' wide' : ''}`}>
-            {diagBlock}
+          <div className="st-main">
             {tabBody}
-            {SELFHOST ? <Suspense fallback={null}><SessionsPanel /></Suspense> : null}
           </div>
         </div>
       </div>

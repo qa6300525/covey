@@ -598,3 +598,41 @@
   flex: none;
   box-shadow: inset 0 0 0 1px rgb(0 0 0 / 15%);
 }
+
+.sf-seg {
+  display: flex;
+  width: 100%;
+  box-sizing: border-box;
+  padding: 2px;
+  gap: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: var(--s2);
+}
+
+.sf-seg > button {
+  flex: 1 1 0;
+  min-width: 0;
+  height: 28px;
+  padding: 0 4px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--t2);
+  font-size: 11.5px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background .12s, color .12s;
+}
+
+@media (hover:hover) {
+  .sf-seg > button:hover {
+    color: var(--t1);
+  }
+}
+
+.sf-seg > button.on {
+  background: color-mix(in srgb, var(--a1) 18%, var(--s1));
+  color: var(--t1);
+  font-weight: 600;
+}

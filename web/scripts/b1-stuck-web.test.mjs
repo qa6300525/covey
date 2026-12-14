@@ -120,7 +120,7 @@ test('B1：服务端 OUTBOX_KINDS 与 stuckLookShape 校验单话题/总览与�
 test('B1：网页接线到位、对话流过滤原始 JSON、且卡死提示组件绝不包含杀进程或停止按钮', () => {
   assert.match(readWeb('client/src/cv/TopicPage.tsx'), /<TopicStuckBanner /u);
   assert.match(readWeb('client/src/cv/Board.tsx'), /<BoardStuckLook/u);
-  assert.match(readWeb('client/src/cv/Settings.tsx'), /<RunningDiagCard ops=\{snap\?\.data\.ops\} \/>/u);
+  assert.match(readWeb('client/src/cv/Settings.tsx'), /<RunningDiagCard ops=\{data\.ops\} \/>/u);
   assert.match(readWeb('client/src/cv/Conversation.tsx'), /o\.kind !== 'stuck_look'/u);
   assert.match(readWeb('server/modules/workbench/workbench.query.service.ts'), /if \(kind === 'stuck_look'\)/u);
 

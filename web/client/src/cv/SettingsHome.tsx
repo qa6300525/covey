@@ -1,12 +1,12 @@
 /**
- * 手机端设置首页（UI-B4′）：
- * 顶部搜索框 + 3 组 iOS 风格入口卡片（常规与偏好 / 环境与记忆 / 运行与系统），
- * 点击分组项进入 `/settings/:tab` 二级单页专注操作。
+ * 手机端设置首页（T338 / M115）：
+ * 顶部搜索框 + 4 组入口卡片（模型与对话 / 提醒与外观 / 工作环境 / 连接与诊断），
+ * 诊断类卡片统一收进「运行诊断」子页并通过角标轻提示，点击分组项进入 `/settings/:tab` 二级单页专注操作。
  */
 import React from 'react';
 import { ChevronRight, Search, X } from 'lucide-react';
 import type { SettingsData } from '@shared/api.interface';
-import { tabSummary, type SettingsNavGroup } from './settingsNav';
+import { diagAlertCount, tabSummary, type SettingsNavGroup } from './settingsNav';
 import type { SettingsSearchHit } from './settingsSearch';
 
 export const SettingsHome: React.FC<{
@@ -19,6 +19,7 @@ export const SettingsHome: React.FC<{
   extra?: React.ReactNode;
 }> = ({ groups, data, query, hits, onQueryChange, onSelectTab, extra }) => {
   const hasQuery: boolean = query.trim().length > 0;
+  const diagCount: number = diagAlertCount(data);
   return (
     <div className="st-home" data-testid="settings-home">
       <div className="st-search-box">
@@ -27,7 +28,7 @@ export const SettingsHome: React.FC<{
           type="search"
           className="st-search-inp"
           value={query}
-          placeholder="搜索设置项（模型、静默、配色、脱敏、工作区…）"
+          placeholder="搜索设置项（模型、切备、静默、配色、脱敏、诊断…）"
           aria-label="搜索设置项"
           data-testid="settings-search-input"
           onChange={(e: React.ChangeEvent<HTMLInputElement>) => onQueryChange(e.target.value)}
@@ -72,21 +73,27 @@ export const SettingsHome: React.FC<{
             <section key={g.key} className="st-home-group" data-testid={`settings-group-${g.key}`}>
               <h3 className="st-home-gh">{g.label}</h3>
               <div className="st-list">
-                {g.items.map((it) => (
-                  <button
-                    key={it.key}
-                    type="button"
-                    className="st-home-row"
-                    data-testid={`settings-home-item-${it.key}`}
-                    onClick={() => onSelectTab(it.key)}
-                  >
-                    <div className="st-home-meta">
-                      <span className="st-home-label">{it.label}</span>
-                      <span className="st-home-desc">{tabSummary(data, it.key, it.desc)}</span>
-                    </div>
-                    <ChevronRight className="st-home-chev" aria-hidden="true" />
-                  </button>
-                ))}
+                {g.items.map((it) => {
+                  const badge: number = it.key === 'diag' ? diagCount : 0;
+                  return (
+                    <button
+                      key={it.key}
+                      type="button"
+                      className="st-home-row"
+                      data-testid={`settings-home-item-${it.key}`}
+                      onClick={() => onSelectTab(it.key)}
+                    >
+                      <div className="st-home-meta">
+                        <span className="st-home-label">{it.label}</span>
+                        <span className="st-home-desc">{tabSummary(data, it.key, it.desc)}</span>
+                      </div>
+                      {badge > 0 ? (
+                        <span className="st-nav-badge" aria-label={`${badge} 项待关注`}>{badge}</span>
+                      ) : null}
+                      <ChevronRight className="st-home-chev" aria-hidden="true" />
+                    </button>
+                  );
+                })}
               </div>
             </section>
           ))}

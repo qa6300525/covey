@@ -167,9 +167,9 @@ def butler_setting_list(settings, choices, limit, workspaces=()):
     if settings.redaction or redacts(choices, harness):
         rows.append(redaction_setting('redact', REDACTION, 'on' if settings.redaction else 'off'))
     compact = settings.compact_tokens
-    if compacts(choices, harness):
-        rows.append(Setting('compact', '压缩阈值', COMPACT, str(compact),
-                            known([(str(t), compact_text(t)) for t in COMPACT_CHOICES], str(compact), compact_text(compact))))
+    compact_label = '压缩阈值' if compacts(choices, harness) else '会话滚动阈值'
+    rows.append(Setting('compact', compact_label, COMPACT, str(compact),
+                        known([(str(t), compact_text(t)) for t in COMPACT_CHOICES], str(compact), compact_text(compact))))
     return rows
 
 

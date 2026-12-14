@@ -31,6 +31,7 @@ COUNCIL_TIMEOUT_MIN = 60
 COUNCIL_TIMEOUT_MAX = 600
 COUNCIL_TIMEOUT_DEFAULT = 180
 COUNCIL_TIMEOUT_PRESETS = (180, 240, 300, 420, 600)
+AUTO_FALLBACK_MAX_RETRIES = 10
 
 
 @dataclasses.dataclass(frozen=True)
@@ -76,6 +77,18 @@ class CouncilDefaults:
 
 
 @dataclasses.dataclass(frozen=True)
+class AutoFallbackSettings:
+    """Owner-configured automatic model fallback on resource unavailability (app/auto_fallback.py).
+    ``enabled=None`` means not yet explicitly saved in main-thread.json, so COVEY_AUTO_FALLBACK* env vars apply.
+    When ``enabled`` is a bool, main-thread.json overrides env defaults."""
+    enabled: bool | None = None
+    retries: int | None = None
+    harness: str = ""
+    model: str = ""
+    effort: str = ""
+
+
+@dataclasses.dataclass(frozen=True)
 class Settings:
     # The private chat mode (docs/butler.md 私聊模式): True 管家, False 纯话题, the chat's top level
     # opening topics as before. Saved as ``mode``, and as ``enabled`` for an older release.
@@ -98,6 +111,7 @@ class Settings:
     review: ReviewModel = ReviewModel()  # 独立复核's model (ReviewModel); saved as ``review``.
     lead: LeadModel = LeadModel()  # A new project's lead's model (LeadModel); saved as ``lead``.
     council: CouncilDefaults = CouncilDefaults()  # 多模型讨论室 defaults (CouncilDefaults); saved as ``council``.
+    auto_fallback: AutoFallbackSettings = AutoFallbackSettings()  # Resource-unavailable auto fallback override.
     # Retired: main-thread.json's desk_topics opened front-desk topics in older releases, frozen since
     # (core/migrate.py desk-retire). It is no longer read, so every topic the butler
     #  opens is a 话题区; a file that says true gets one warning line at the Bridge's start
@@ -148,6 +162,22 @@ def _council_from_json(raw) -> CouncilDefaults:
     )
 
 
+def _auto_fallback_from_json(raw) -> AutoFallbackSettings:
+    if not isinstance(raw, dict):
+        return AutoFallbackSettings()
+    raw_enabled = raw.get("enabled")
+    enabled = raw_enabled if isinstance(raw_enabled, bool) else None
+    raw_retries = raw.get("retries")
+    retries = raw_retries if type(raw_retries) is int and 0 <= raw_retries <= AUTO_FALLBACK_MAX_RETRIES else None
+    return AutoFallbackSettings(
+        enabled=enabled,
+        retries=retries,
+        harness=_text(raw.get("harness")).lower(),
+        model=_text(raw.get("model")),
+        effort=_text(raw.get("effort")),
+    )
+
+
 def from_json(data) -> Settings:
     data = data if isinstance(data, dict) else {}
     base, topic = Settings(), data.get("topic_defaults") if isinstance(data.get("topic_defaults"), dict) else {}
@@ -172,7 +202,8 @@ def from_json(data) -> Settings:
         review=ReviewModel(harness=_text(review.get("harness")), model=_text(review.get("model")),
                            effort=_text(review.get("effort"))),
         lead=LeadModel(harness=_text(lead.get("harness")), model=_text(lead.get("model")), effort=_text(lead.get("effort"))),
-        council=_council_from_json(data.get("council")))
+        council=_council_from_json(data.get("council")),
+        auto_fallback=_auto_fallback_from_json(data.get("auto_fallback")))
 
 
 def to_json(settings: Settings) -> dict:
@@ -185,6 +216,17 @@ def to_json(settings: Settings) -> dict:
                     "models": list(settings.council.models),
                     "timeout": settings.council.timeout,
                 })
+    fb = settings.auto_fallback
+    if fb.enabled is None and fb.retries is None and not (fb.harness or fb.model or fb.effort):
+        data.pop("auto_fallback", None)
+    else:
+        data["auto_fallback"] = {
+            "enabled": fb.enabled,
+            "retries": fb.retries,
+            "harness": fb.harness,
+            "model": fb.model,
+            "effort": fb.effort,
+        }
     return data
 
 

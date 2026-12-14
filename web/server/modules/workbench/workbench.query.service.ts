@@ -1728,29 +1728,54 @@ export class WorkbenchQueryService {
       if (typeof payload.enabled !== 'boolean') {
         throw new BadRequestException('lane_quiet 的 enabled 必须是布尔值');
       }
-      const start = str(payload.start).trim();
-      const end = str(payload.end).trim();
-      const hhmm = /^([01]\d|2[0-3]):[0-5]\d$/;
-      if (!hhmm.test(start) || !hhmm.test(end)) {
-        throw new BadRequestException('lane_quiet 的 start/end 格式必须是 HH:MM');
-      }
-      if (start === end) {
-        throw new BadRequestException('lane_quiet 的开始时间和结束时间不能相同');
-      }
-      const days = payload.days;
-      if (
-        !Array.isArray(days) ||
-        !days.length ||
-        days.length > 7 ||
-        !days.every((d: unknown) => typeof d === 'number' && Number.isInteger(d) && d >= 1 && d <= 7)
-      ) {
-        throw new BadRequestException('lane_quiet 的 days 必须是 1–7 的非空整数列表');
+      if (payload.enabled) {
+        const start = str(payload.start).trim();
+        const end = str(payload.end).trim();
+        const hhmm = /^([01]\d|2[0-3]):[0-5]\d$/;
+        if (!hhmm.test(start) || !hhmm.test(end)) {
+          throw new BadRequestException('lane_quiet 的 start/end 格式必须是 HH:MM');
+        }
+        if (start === end) {
+          throw new BadRequestException('lane_quiet 的开始时间和结束时间不能相同');
+        }
+        const days = payload.days;
+        if (
+          !Array.isArray(days) ||
+          !days.length ||
+          days.length > 7 ||
+          !days.every((d: unknown) => typeof d === 'number' && Number.isInteger(d) && d >= 1 && d <= 7)
+        ) {
+          throw new BadRequestException('lane_quiet 的 days 必须是 1–7 的非空整数列表');
+        }
       }
       if (payload.tz !== undefined && (typeof payload.tz !== 'string' || payload.tz.trim().length > 80)) {
         throw new BadRequestException('lane_quiet 的 tz 格式不合法');
       }
       if (payload.feishu_response_only !== undefined && typeof payload.feishu_response_only !== 'boolean') {
         throw new BadRequestException('lane_quiet 的 feishu_response_only 必须是布尔值');
+      }
+    } else if (what === 'auto_fallback') {
+      if (typeof payload.enabled !== 'boolean') {
+        throw new BadRequestException('auto_fallback 的 enabled 必须是布尔值');
+      }
+      const retries = payload.retries;
+      if (typeof retries !== 'number' || !Number.isInteger(retries) || retries < 0 || retries > 10) {
+        throw new BadRequestException('auto_fallback 的 retries 需为 0–10 的整数');
+      }
+      const harness = payload.harness === undefined ? '' : payload.harness;
+      const model = payload.model === undefined ? '' : payload.model;
+      const effort = payload.effort === undefined ? '' : payload.effort;
+      if (typeof harness !== 'string' || harness.trim().length > 64) {
+        throw new BadRequestException('auto_fallback 的 harness 不合法');
+      }
+      if (typeof model !== 'string' || model.trim().length > 200) {
+        throw new BadRequestException('auto_fallback 的 model 不合法');
+      }
+      if (typeof effort !== 'string' || effort.trim().length > 64) {
+        throw new BadRequestException('auto_fallback 的 effort 不合法');
+      }
+      if (payload.enabled && !harness.trim()) {
+        throw new BadRequestException('开启自动切备时请先选择备用模型');
       }
     }
   }

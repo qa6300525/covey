@@ -64,8 +64,8 @@ def _parse_retries(raw) -> int:
     return value if value >= 0 else DEFAULT_RETRIES
 
 
-def config() -> FallbackConfig:
-    """Read the current automatic-fallback configuration from environment variables."""
+def _env_config() -> FallbackConfig:
+    """Read the default automatic-fallback configuration from environment variables."""
     enabled = str(cenv.get(ENABLED_ENV, "0")).strip().lower() in _TRUTHY
     retries = _parse_retries(cenv.get(RETRIES_ENV, str(DEFAULT_RETRIES)))
     harness = str(cenv.get(HARNESS_ENV, "")).strip()
@@ -74,9 +74,31 @@ def config() -> FallbackConfig:
     return FallbackConfig(enabled=enabled, retries=retries, harness=harness, model=model, effort=effort)
 
 
-def enabled() -> bool:
+def config(state_dir=None) -> FallbackConfig:
+    """Read the current automatic-fallback configuration, preferring saved settings in ``state_dir`` over env defaults."""
+    base = _env_config()
+    if state_dir is None:
+        return base
+    try:
+        from covey.core import butler_settings
+        saved = butler_settings.load(state_dir).auto_fallback
+    except Exception:  # noqa: BLE001 - fall back to env defaults on unreadable settings
+        return base
+    if saved.enabled is None:
+        return base
+    retries = saved.retries if saved.retries is not None else base.retries
+    return FallbackConfig(
+        enabled=saved.enabled,
+        retries=retries,
+        harness=saved.harness,
+        model=saved.model,
+        effort=saved.effort,
+    )
+
+
+def enabled(state_dir=None) -> bool:
     """Whether automatic model fallback on resource unavailability is enabled."""
-    return config().enabled
+    return config(state_dir).enabled
 
 
 def same_binding(harness_id: str, model: str, effort: str, cfg: FallbackConfig) -> bool:
@@ -225,9 +247,17 @@ def _side_label(side: dict, choices: dict | None = None) -> tuple[str, str, str]
     return menu_key, menu_effort, label
 
 
-def settings_status() -> dict:
-    """Read-only summary of current local auto-fallback configuration for Settings display."""
-    cfg = config()
+def settings_status(state_dir=None) -> dict:
+    """Summary of current automatic-fallback configuration for Settings display & editing."""
+    source = "env"
+    if state_dir is not None:
+        try:
+            from covey.core import butler_settings
+            if butler_settings.load(state_dir).auto_fallback.enabled is not None:
+                source = "settings"
+        except Exception:  # noqa: BLE001
+            source = "env"
+    cfg = config(state_dir)
     return {
         "enabled": cfg.enabled,
         "retries": cfg.retries,
@@ -235,6 +265,8 @@ def settings_status() -> dict:
         "model": cfg.model,
         "effort": cfg.effort,
         "target_label": cfg.target_label,
+        "editable": True,
+        "source": source,
     }
 
 

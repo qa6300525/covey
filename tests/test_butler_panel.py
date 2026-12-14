@@ -688,7 +688,10 @@ class ButlerPanelTests(UnifiedCase):
         self.assertEqual([o for o, _ in self.rows(panel_card.MODEL)], ['n1'])
         self.click(self.option(panel_card.MODEL, 'n1'), event_id='h2')
         self.assertEqual(self.settings().model, 'n1')
-        self.assertNotIn('压缩阈值', self.text())  # The Bridge does not compact agy's session.
+        self.assertNotIn('压缩阈值', self.text())  # Non-Claude uses session rollover rather than /compact.
+        self.assertIn('会话滚动阈值', self.text())  # M901: rollover threshold remains configurable for non-Claude butler.
+        self.click(self.option(panel_card.COMPACT, '300000'), event_id='h2c')
+        self.assertEqual(self.settings().compact_tokens, 300_000)
         self.assertEqual(self.values(panel_card.REDACTION), [])  # agy cannot redact.
         self.click(self.option(panel_card.HARNESS, 'claude'), event_id='h3')
         self.assertEqual((self.settings().harness, self.settings().butler_harness), ('', 'claude'))

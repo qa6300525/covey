@@ -40,3 +40,30 @@ test('T338 #5：CouncilPicker 弹窗在后台刷新新默认配置且用户未�
   assert.match(src, /const defaultsSig = /u);
   assert.match(src, /if \(justOpened \|\| !touchedRef\.current\)/u);
 });
+
+test('T338 #6：M115/M901/M191 落地护栏（独立运行诊断页、自动切备可编辑、侧栏换肤统一文案、清理 trusted 死代码与修复未定义 CSS 变量）', () => {
+  const settings = readWeb('client/src/cv/Settings.tsx');
+  const wfCard = readWeb('client/src/cv/WorkerFailoverCard.tsx');
+  const wfCss = readWeb('client/src/cv/worker-failover.css');
+  const shell = readWeb('client/src/cv/Shell.tsx');
+  const serverSvc = readWeb('server/modules/workbench/workbench.query.service.ts');
+
+  // M115: 诊断收归独立 DiagTab，不再挂载到全局顶部/底部
+  assert.match(settings, /const DiagTab: React\.FC/u);
+  assert.match(settings, /const CouncilTab: React\.FC/u);
+  assert.match(settings, /const NotificationsTab: React\.FC/u);
+  assert.doesNotMatch(settings, /const diagBlock =/u);
+  // M191: 已下线 trusted 死代码已清理；侧栏换肤浮层使用独立 sf-seg 并直接展示统一 BADGE_STYLES 名称
+  assert.doesNotMatch(settings, /const Trusted:|记住的工作区/u);
+  assert.match(shell, /className="sf-seg"/u);
+  assert.doesNotMatch(shell, /b\.name === '低饱和微彩' \? '微彩'/u);
+  // 样式变量修复与节点副行恢复
+  assert.doesNotMatch(wfCss, /var\(--ok\)/u);
+  assert.match(wfCss, /var\(--done\)/u);
+  assert.doesNotMatch(settings, /var\(--danger|var\(--c-stop|var\(--bg-subtle|var\(--border\)/u);
+  assert.match(settings, /\{n\.grey \? <div className="st-path">\{n\.grey\}<\/div> : null\}/u);
+  // M901: 自动切备可编辑 + 服务端校验
+  assert.match(wfCard, /data-testid="failover-save-btn"/u);
+  assert.match(wfCard, /data-testid="failover-enabled-switch"/u);
+  assert.match(serverSvc, /what === 'auto_fallback'/u);
+});

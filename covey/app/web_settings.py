@@ -56,7 +56,8 @@ EDITABLE = frozenset({cards.TOPIC_HARNESS, cards.TOPIC_PROVIDER, cards.TOPIC_MOD
 BUTLER_KINDS = frozenset({cards.HARNESS, cards.PROVIDER, cards.MODEL, cards.EFFORT, cards.COMPACT, cards.REDACTION,
                           cards.SPACE})
 CHANGES = ("row", "untrust", "note", "redaction", "terms", "group", "free", "workspace_add", "workspace_remove", "workspace_prune",
-           "node_add", "node_remove", "refresh", "proxy", "probe_model", "model_pricing", "council", "lane_quiet")  # payload["what"].
+           "node_add", "node_remove", "refresh", "proxy", "probe_model", "model_pricing", "council", "lane_quiet",
+           "auto_fallback")  # payload["what"].
 PROXY_TAB, PROXY_LABEL = "proxy", "代答"  # The bot menu's own 代答 card, a tab of the page's 设置 (not of the card's).
 FREE_ON_PAGE = ("", "owner")  # 免@ the page may set: only ever tighter; 你和选中的人 and 群里所有人 stay on the card.
 MODE_TOPICS = "topics"  # cards/butler_panel.py MODE_CHOICES: 每条直接开一个话题, saved only with ``confirm`` (the card's 确定改).
@@ -185,8 +186,8 @@ class WebSettings:
         proxy_panel = self.proxy_panel()
         login_seen = getattr(getattr(getattr(proxy_panel, "proxy", None), "web_login", None), "login_seen", None)
         out.append((proxy_cfg_mtime, _dir_stamp(proxy_dir / "contacts"), bool(login_seen and login_seen[0])))
-        fb = auto_fallback.settings_status()
-        out.append((fb["enabled"], fb["retries"], fb["harness"], fb["model"], fb["effort"]))
+        fb = auto_fallback.settings_status(state)
+        out.append((fb["enabled"], fb["retries"], fb["harness"], fb["model"], fb["effort"], fb.get("source")))
         try:
             out.append(turns_path(state).stat().st_mtime_ns)
         except OSError:
@@ -217,7 +218,7 @@ class WebSettings:
                 memory_health = diag
         except Exception as exc:  # noqa: BLE001 - diagnostics never break settings snapshot
             self.env.runtime.log(f"web settings project_memory_health unreadable: {type(exc).__name__}")
-        fallback_status = auto_fallback.settings_status()
+        fallback_status = auto_fallback.settings_status(ctx.state_dir)
         data = {
             "tabs": [{"key": tab, "label": labels[tab]} for tab in tabs],
             "feishu": self.feishu(),
@@ -762,3 +763,48 @@ class WebSettings:
         )
         saved = lanes.load_config(ctx.state_dir, feishu_default=placement.feishu_quiet_env())
         return f"已保存主副线静默配置：{saved['summary']}"
+
+    def change_auto_fallback(self, ctx, payload) -> str:
+        """Save owner-configured automatic model fallback settings into ``main-thread.json``."""
+        from covey.app import auto_fallback
+        enabled = payload.get("enabled")
+        if not isinstance(enabled, bool):
+            raise ValueError("自动切备开关必须是布尔值")
+        raw_retries = payload.get("retries", auto_fallback.DEFAULT_RETRIES)
+        if type(raw_retries) is not int or not (0 <= raw_retries <= butler_settings.AUTO_FALLBACK_MAX_RETRIES):
+            raise ValueError(f"重试次数需为 0–{butler_settings.AUTO_FALLBACK_MAX_RETRIES} 之间的整数")
+        raw_harness = payload.get("harness", "")
+        raw_model = payload.get("model", "")
+        raw_effort = payload.get("effort", "")
+        if not all(isinstance(v, str) for v in (raw_harness, raw_model, raw_effort)):
+            raise ValueError("备用模型参数格式不正确")
+        harness = raw_harness.strip().lower()
+        model = raw_model.strip()
+        effort = raw_effort.strip()
+        # Allow combined model_key form ("agy:gemini-4-neon") when harness is omitted.
+        if not harness and ":" in model:
+            h, _, m = model.partition(":")
+            harness, model = h.strip().lower(), m.strip()
+        label = " · ".join(p for p in (harness, model, effort) if p)
+        if enabled:
+            if not harness:
+                raise ValueError("开启自动切备时请先选择备用模型")
+            apps = self.apps()
+            if apps:
+                new_app = apps.get(harness)
+                if new_app is None:
+                    raise ValueError(f"备用 Harness「{harness}」当前未启用或不可用")
+                cfg = auto_fallback.FallbackConfig(
+                    enabled=True, retries=raw_retries, harness=harness, model=model, effort=effort,
+                )
+                model, effort, label = auto_fallback.resolve_target_model(
+                    self.env.topics, new_app, new_app.harness.context, cfg,
+                )
+        _update_settings(ctx.state_dir, {
+            "auto_fallback": butler_settings.AutoFallbackSettings(
+                enabled=enabled, retries=raw_retries, harness=harness, model=model, effort=effort,
+            ),
+        })
+        if not enabled:
+            return "已关闭自动切备（配置已保存）。"
+        return f"已启用自动切备：连续重试 {raw_retries} 次仍受限后切至 {label or harness}"

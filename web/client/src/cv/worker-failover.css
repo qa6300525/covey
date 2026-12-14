@@ -135,9 +135,51 @@
 }
 
 .cv .wf-card-state.on {
-  color: var(--ok);
-  border-color: color-mix(in srgb, var(--ok) 40%, var(--line));
-  background: color-mix(in srgb, var(--ok) 11%, var(--s1));
+  color: var(--done);
+  border-color: color-mix(in srgb, var(--done) 40%, var(--line));
+  background: color-mix(in srgb, var(--done) 11%, var(--s1));
+}
+
+.cv .wf-ctrl-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cv .wf-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.cv .wf-num-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cv .wf-num {
+  width: 68px;
+  min-width: 68px;
+  flex: none;
+  font-family: var(--mono);
+}
+
+.cv .wf-model-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) minmax(140px, 1fr);
+  gap: 8px;
+  align-items: center;
+}
+
+.cv .wf-model-sel,
+.cv .wf-effort-sel {
+  min-width: 0;
+}
+
+.cv .wf-effort-inp {
+  max-width: 260px;
 }
 
 .cv .wf-card-grid {
@@ -196,7 +238,13 @@
     padding: 0 10px;
   }
 
-  .cv .wf-card-grid {
+  .cv .wf-card-grid,
+  .cv .wf-model-row {
     grid-template-columns: 1fr;
+  }
+
+  .cv .wf-effort-inp {
+    max-width: none;
+    width: 100%;
   }
 }

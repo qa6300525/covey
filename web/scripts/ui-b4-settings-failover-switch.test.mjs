@@ -10,7 +10,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const CV = join(ROOT, 'client', 'src', 'cv');
 const readWeb = (rel) => readFileSync(join(ROOT, rel), 'utf8');
 
-test('UI-B4′ #1：settingsNav 将分页稳定组织为 3 组并生成手机首页摘要', async () => {
+test('UI-B4′ #1：settingsNav 将分页稳定组织为 4 组并生成手机首页摘要与诊断角标计数', async () => {
   const nav = await import('../client/src/cv/settingsNav.ts');
   const data = {
     tabs: [
@@ -22,20 +22,31 @@ test('UI-B4′ #1：settingsNav 将分页稳定组织为 3 组并生成手机首
       { key: 'proxy', label: '代答' },
     ],
     feishu: '',
+    worker_health: [{ name: 'web-pass', consecutive_failures: 2, backoff_seconds: 30, last_error: 'timeout' }],
+    project_memory_health: { scanned: 5, over_waterline_count: 1, needs_archive_count: 2, flagged_count: 3, over_waterline: [], needs_archive: [] },
+    auto_fallback: { enabled: true, retries: 3, harness: 'agy', model: 'gemini-4-neon', effort: 'medium', target_label: 'agy · gemini-4-neon · medium', editable: true, source: 'settings' },
     config: { summary: '新话题：Claude Opus 5.5', topic: { title: '新话题', rows: [] }, more: [] },
   };
   const tabs = nav.resolveSettingsTabs(data);
   assert.ok(tabs.some((t) => t.key === 'appearance'), '应自动补齐本地外观与配色分页');
+  assert.ok(tabs.some((t) => t.key === 'council'), '应拆分出讨论室与容灾分页');
+  assert.ok(tabs.some((t) => t.key === 'notifications'), '应拆分出提醒与静默分页');
+  assert.ok(tabs.some((t) => t.key === 'diag'), '应补齐运行诊断独立分页');
   const groups = nav.buildSettingsNavGroups(tabs);
-  assert.deepEqual(groups.map((g) => g.label), ['常规与偏好', '环境与记忆', '运行与系统']);
-  assert.deepEqual(groups[0].items.map((i) => i.key), ['config', 'appearance']);
-  assert.deepEqual(groups[1].items.map((i) => i.key), ['workspace', 'redaction']);
-  assert.deepEqual(groups[2].items.map((i) => i.key), ['nodes', 'groups', 'proxy']);
+  assert.deepEqual(groups.map((g) => g.label), ['模型与对话', '提醒与外观', '工作环境', '连接与诊断']);
+  assert.deepEqual(groups[0].items.map((i) => i.key), ['config', 'council']);
+  assert.deepEqual(groups[1].items.map((i) => i.key), ['notifications', 'appearance']);
+  assert.deepEqual(groups[2].items.map((i) => i.key), ['workspace', 'redaction']);
+  assert.deepEqual(groups[3].items.map((i) => i.key), ['groups', 'nodes', 'proxy', 'diag']);
   assert.equal(nav.tabSummary(data, 'config', '默认'), '新话题：Claude Opus 5.5');
-  assert.equal(nav.findNavGroupLabel(groups, 'redaction'), '环境与记忆');
+  assert.equal(nav.diagAlertCount(data), 4);
+  assert.match(nav.tabSummary(data, 'diag', '默认'), /4 项待关注提醒/u);
+  assert.match(nav.tabSummary(data, 'council', '默认'), /自动切备已启用/u);
+  assert.equal(nav.findNavGroupLabel(groups, 'redaction'), '工作环境');
+  assert.equal(nav.findNavGroupLabel(groups, 'diag'), '连接与诊断');
 });
 
-test('UI-B4′ #2：settingsSearch 支持中英文多词实时过滤并命中本地定制项与自动切备卡', async () => {
+test('UI-B4′ #2：settingsSearch 支持中英文多词实时过滤并命中讨论室、静默、自动切备与运行诊断页', async () => {
   const nav = await import('../client/src/cv/settingsNav.ts');
   const search = await import('../client/src/cv/settingsSearch.ts');
   const data = {
@@ -47,6 +58,7 @@ test('UI-B4′ #2：settingsSearch 支持中英文多词实时过滤并命中本
     ],
     feishu: '',
     auto_fallback: { enabled: true, retries: 3, harness: 'agy', model: 'gpt-6.3-astra', effort: 'high', target_label: 'agy · gpt-6.3-astra · high' },
+    project_memory_health: { scanned: 2, over_waterline_count: 0, needs_archive_count: 0, flagged_count: 0, over_waterline: [], needs_archive: [] },
     config: {
       summary: '配置摘要',
       topic: { title: '新话题', rows: [{ key: 't_model', kind: 't_model', label: '模型', current: 'claude:opus', text: 'Opus 5.5', options: [], editable: true }] },
@@ -63,13 +75,19 @@ test('UI-B4′ #2：settingsSearch 支持中英文多词实时过滤并命中本
   assert.equal(search.searchSettings(idx, '').length, 0);
 
   const quietHits = search.searchSettings(idx, '静默 副线');
-  assert.ok(quietHits.length >= 1 && quietHits[0].sectionId === 'st-sec-lane-quiet');
+  assert.ok(quietHits.length >= 1 && quietHits[0].tab === 'notifications' && quietHits[0].sectionId === 'st-sec-lane-quiet');
 
   const themeHits = search.searchSettings(idx, 'obsidian');
   assert.ok(themeHits.some((h) => h.tab === 'appearance'));
 
   const fbHits = search.searchSettings(idx, '自动切备');
-  assert.ok(fbHits.some((h) => h.sectionId === 'st-sec-failover'));
+  assert.ok(fbHits.some((h) => h.tab === 'council' && h.sectionId === 'st-sec-failover'));
+
+  const diagHits = search.searchSettings(idx, '水位 诊断');
+  assert.ok(diagHits.some((h) => h.tab === 'diag' && h.sectionId === 'st-sec-diag-memory'));
+
+  const runningHits = search.searchSettings(idx, '运行中 卡住');
+  assert.ok(runningHits.some((h) => h.tab === 'diag' && h.sectionId === 'st-sec-diag-running'));
 
   const wsHits = search.searchSettings(idx, 'covey');
   assert.ok(wsHits.some((h) => h.tab === 'workspace'));
@@ -210,6 +228,6 @@ test('UI-B4′ #6：组件接线与文件护栏（WorkerFailoverBar 仅挂 Topic
   assert.match(pickerCss, /\.cv\s+\.cv-cfg-portal-root\s+\.cfg-pop\.cfg-pop-portal/u);
   assert.match(settings, /<SettingsHome\b/u);
   assert.match(settings, /<WorkerFailoverCard\b/u);
-  assert.match(settings, /<ProjectMemoryHealthCard health=\{snap\?\.data\.project_memory_health\} showWhenOk \/>/u);
+  assert.match(settings, /<ProjectMemoryHealthCard health=\{data\.project_memory_health\} showWhenOk \/>/u);
   assert.match(settings, /useSettings\(true\)/u);
 });

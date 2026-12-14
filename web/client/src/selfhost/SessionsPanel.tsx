@@ -13,7 +13,7 @@ interface Row {
 
 const when = (iso: string): string => new Date(iso).toLocaleString('zh-CN', { hour12: false });
 
-/** 设置页的“已登录的浏览器”：只在自托管构建里出现（Settings.tsx 用 SELFHOST 判断） */
+/** 设置页的“已登录的浏览器”：只在自托管构建里出现（收纳于运行诊断页） */
 const SessionsPanel: React.FC = () => {
   const [rows, setRows] = useState<Row[] | null>(null);
   const [busy, setBusy] = useState<boolean>(false);
@@ -45,28 +45,48 @@ const SessionsPanel: React.FC = () => {
   };
 
   return (
-    <>
-      <h3 className="st-h">已登录的浏览器</h3>
+    <section className="st-sec" id="st-sec-sessions" data-testid="settings-sessions-panel">
+      <div className="st-sec-hd">
+        <h3 className="st-h">已登录的浏览器</h3>
+        <span className="st-mode-badge">自托管会话</span>
+      </div>
       <div className="st-list">
-        {rows === null ? <p className="st-faint">{err || '读取中…'}</p> : rows.map((r) => (
-          <div className="st-r st-cell" key={r.id}>
-            <div className="st-l">{r.browser} · {r.os}{r.current ? '（当前）' : ''}</div>
-            <div className="st-faint">来源 {r.ip || '未知'}，登录于 {when(r.created_at)}，最近使用 {when(r.last_used_at)}</div>
-          </div>
-        ))}
+        {rows === null ? (
+          <div className="st-r st-tr"><span className="st-faint">{err || '读取中…'}</span></div>
+        ) : rows.length ? (
+          rows.map((r) => (
+            <div className="st-ws" key={r.id}>
+              <div className="st-wh">
+                <b className="st-wn">{r.browser} · {r.os}</b>
+                {r.current ? <span className="st-tag">当前</span> : null}
+              </div>
+              <div className="st-usev">
+                来源 {r.ip || '未知'} · 登录于 {when(r.created_at)} · 最近使用 {when(r.last_used_at)}
+              </div>
+            </div>
+          ))
+        ) : (
+          <div className="st-r st-tr"><span className="st-faint">暂无已登录会话</span></div>
+        )}
+        <div className="st-bar">
+          {asking ? (
+            <>
+              <span className="st-why">登出所有浏览器（包括当前这个）？</span>
+              <button type="button" className="btn sm danger" disabled={busy} onClick={() => void logoutAll()}>
+                {busy ? '登出中…' : '确定登出'}
+              </button>
+              <button type="button" className="btn sm st-quiet" disabled={busy} onClick={() => setAsking(false)}>取消</button>
+            </>
+          ) : (
+            <>
+              <span className="st-why">登录 30 天有效；换设备或怀疑异常登录时可全部登出。</span>
+              <button type="button" className="btn sm" disabled={busy} onClick={() => setAsking(true)}>全部登出</button>
+            </>
+          )}
+        </div>
       </div>
       {err && rows !== null ? <p className="st-note">{err}</p> : null}
-      <p className="st-note">登录 30 天有效。换了设备或怀疑别人登录过，就全部登出，再重新用飞书登录。</p>
-      {asking ? (
-        <div className="st-r">
-          <span className="st-l">登出所有浏览器（包括当前这个）？</span>
-          <button type="button" className="st-opt" disabled={busy} onClick={() => void logoutAll()}>确定登出</button>
-          <button type="button" className="st-opt" disabled={busy} onClick={() => setAsking(false)}>取消</button>
-        </div>
-      ) : (
-        <button type="button" className="st-opt" disabled={busy} onClick={() => setAsking(true)}>全部登出</button>
-      )}
-    </>
+    </section>
   );
 };
 export default SessionsPanel;
