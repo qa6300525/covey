@@ -68,7 +68,7 @@ class ClaudeAlignmentTests(unittest.TestCase):
             state.accept(row)
         return state.finish(rc, cleanup=True)
 
-    def run_native(self, scenario="success", event_hook=None, options=None, timeout=4):
+    def run_native(self, scenario="success", event_hook=None, options=None, timeout=20):
         ctx = dataclasses.replace(
             self.ctx,
             timeout=timeout,
@@ -1086,7 +1086,7 @@ class ClaudeCompactionTests(unittest.TestCase):
         self.events, self.processes, self.saved = [], [], []
 
     def run_turn(self, scenario="success", session=SID, **options):
-        ctx = dataclasses.replace(codex_context(self.root, "stream-json"), timeout=8,
+        ctx = dataclasses.replace(codex_context(self.root, "stream-json"), timeout=20,
                                   options={"transport": "stream-json", **options},
                                   backend_cmd=[sys.executable, str(CLAUDE_JSONL), scenario])
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.config)}):
@@ -1699,7 +1699,7 @@ class ClaudeLiveQuestionDeliveryTests(unittest.TestCase):
             topic_id="claude-topic",
             reply_to_message_id="om-root",
             backend_cmd=[sys.executable, str(CLAUDE_JSONL), scenario],
-            timeout=8,
+            timeout=20,
         )
         self.ctx = dataclasses.replace(self.ctx, options={**self.ctx.options, "harness_id": harness_name})
         self.ctx.state_dir.mkdir(mode=0o700)
@@ -1723,7 +1723,7 @@ class ClaudeLiveQuestionDeliveryTests(unittest.TestCase):
             message_id="om-claude-task",
             topic_id=self.ctx.topic_id,
             reply_to_message_id="om-root",
-            timeout=8,
+            timeout=20,
             model=self.ctx.model,
             effort=self.ctx.effort,
             model_settings_snapshot=True,

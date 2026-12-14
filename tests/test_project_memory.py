@@ -164,10 +164,11 @@ class ReviewLimitTest(Case):
         self.assertEqual([row["text"] for row in fitted if not row["deleted"]], ["主人答：甲"])
 
     def test_a_file_that_cannot_be_read_is_not_written_over(self):
+        from covey.core.state import Unreadable
         memory.add(self.state, PID, "窗口在周六", "fact", "lead", now=NOW)
         with mock.patch.object(memory, "read_json", side_effect=PermissionError("denied")):
             self.assertEqual(memory.stored(self.state, PID), [])
-            with self.assertRaises(PermissionError):
+            with self.assertRaises((PermissionError, Unreadable)):
                 memory.add(self.state, PID, "另一条", "fact", "lead", now=NOW + 1)
         self.assertEqual([row["text"] for row in self.stored()], ["窗口在周六"])
 

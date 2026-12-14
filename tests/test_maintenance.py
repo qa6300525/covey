@@ -654,7 +654,7 @@ class StorageMaintenanceTest(unittest.TestCase):
                 folder.chmod(0o755)
 
         def content(path):  # Read without touching its access time, which tmp/ cleanup counts as use.
-            fd = os.open(path, os.O_RDONLY | os.O_NOATIME)
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOATIME", 0))
             with os.fdopen(fd, "rb") as handle:
                 return hashlib.sha256(handle.read()).hexdigest()
 

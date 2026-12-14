@@ -88,6 +88,7 @@ class LeftoverCase(unittest.TestCase):
         return pid
 
 
+@unittest.skipUnless(Path("/proc/self").is_dir(), "Linux /proc only")
 class FindTests(LeftoverCase):
     def test_marked_processes_outside_the_runner_are_found_and_only_search_tools_ended(self):
         root = self.runner([SLEEP, "60"])  # Unmarked.
@@ -166,6 +167,7 @@ class NoteTests(LeftoverCase):
                          "机器人 00:13 检查：本轮命令留下的 7 个进程仍在运行，没有处理："
                          + "；".join(f"sleep（PID {30 + n}，0.0 GiB）sleep 9" for n in range(5)) + "；等共 7 个。")
 
+    @unittest.skipUnless(Path("/proc/self").is_dir(), "Linux /proc only")
     def test_a_runner_ends_its_turns_leftover_search_and_notes_it_on_the_card(self):
         with exec_tempdir() as bin_dir:
             rg = Path(bin_dir) / "rg"

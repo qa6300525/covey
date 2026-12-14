@@ -164,9 +164,13 @@ def in_use():
     if live_id is not None:
         return False
     proc = Path("/proc")
-    if not proc.is_dir():
-        return True  # No /proc to look in (macOS): fast-forward the next time, once the service runs from a release.
     prefix = str(repo) + "/bin/"
+    if not proc.is_dir():
+        try:
+            out = subprocess.check_output(["ps", "-axww", "-o", "args="], text=True, stderr=subprocess.DEVNULL, timeout=5)
+        except (OSError, subprocess.SubprocessError):
+            return True
+        return any(any(a.startswith(prefix) and a.endswith(USERS) for a in line.split()) for line in out.splitlines())
     for item in proc.glob("[0-9]*/cmdline"):
         try:
             argv = item.read_bytes().split(b"\0")

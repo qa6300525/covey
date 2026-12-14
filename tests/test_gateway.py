@@ -296,8 +296,11 @@ class CodexAcmeTests(AcmeTestCase):
                        limited,  # The status only in codexErrorInfo (#2304 read 模型服务暂时不可用).
                        retry("Reconnecting... 3/10 (unexpected status 503 Service Unavailable)"),
                        quota, finished()])  # A spent quota says so, and when it comes back (T272 #2611).
+        from covey.backends.codex import turn as codex_turn
         events = []
-        with codex_server(rpc) as server:
+        with codex_server(rpc) as server, \
+                mock.patch.object(codex_turn, "PRE_PROGRESS_MAX_RETRIES", 10), \
+                mock.patch.object(codex_turn, "FAST_FAIL_IMMEDIATE", frozenset()):
             result = self.codex.backend.run(RunRequest(ctx, "probe", callbacks=RunCallbacks(
                 event=lambda kind, data, control: events.append((kind, data))),
                 inputs=RunInputs(threading.Event(), run_id=RUN)))

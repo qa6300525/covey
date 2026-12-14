@@ -54,7 +54,7 @@ DOC = {"schema": 1, "control_dir": "/dev/shm/covey-ssh-gates",
        "devices": {"gpu1": {"ssh": {"host": "gpu1.example"}, "harnesses": ["claude", "codex"],
                             "spaces": ["owner_private"]}}}
 REMOVED = {"native_fork", "compaction", "turn_export", "redaction", "rewind", "command_stop", "bridge_tools", "collab",
-           "ask_once"}  # ask_once: Codex's and agy's one question runs in a home and a directory of this machine.
+           "ask_once", "resume_interrupted"}  # ask_once: Codex's and agy's one question runs in a home and a directory of this machine.
 
 
 def checkpoint_text(**fields):
@@ -87,8 +87,9 @@ class Capabilities(unittest.TestCase):
     def test_a_context_without_the_device_fields_is_local(self):
         self.assertEqual(backend_capabilities(ClaudeBackend(), object()), HarnessCapabilities(
             questions=True, image_bytes=claude_caps().image_bytes, image_frame=claude_caps().image_frame, steering=True,
-            native_fork=True, rate_limit_retry=True, incomplete_retry=True, fault_retry=True, steer_reads=True, compaction=True,
-            command_stop=True, turn_export=True, redaction=True, rewind=True, bridge_tools=True, read_only=True, collab=True))
+            native_fork=True, system_instructions=True, rate_limit_retry=True, incomplete_retry=True, fault_retry=True,
+            steer_reads=True, compaction=True, command_stop=True, turn_export=True, redaction=True, rewind=True,
+            bridge_tools=True, read_only=True, collab=True, resume_interrupted=True))
 
 
 def claude_caps():

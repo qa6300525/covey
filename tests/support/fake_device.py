@@ -15,6 +15,7 @@ Test modules call ``cleanup`` last and assert that nothing was left (``[]``).
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import signal
 import sys
@@ -23,10 +24,13 @@ import time
 from pathlib import Path
 
 from covey.core import devices
-from covey.core.device_transport import Attachment, LocalTransport, Unreachable, shim_bytes
+from covey.core.device_transport import Attachment, LinkTimeout, LocalTransport, Unreachable, parse_answer, shim_bytes, shim_id
 
 from support import REPO
 from support.shim_client import DeviceShim
+from support.shim_runner import FAST_COMMANDS, run_shared
+
+_SHIM_SHA256 = hashlib.sha256(shim_bytes()).hexdigest()
 
 HARNESS = REPO / "tests" / "support" / "fake_harness.py"
 
@@ -78,6 +82,23 @@ class FaultyTransport(LocalTransport):
         self.attachments = []
         self.log = []  # (command, fields) of every ``call``: what the hub asked the device.
 
+    def _shim_file(self) -> Path:
+        return self.home / ".covey" / "shim" / self.shim / "shim.py"
+
+    def _can_use_helper(self, cmd: str, shim_path) -> bool:
+        return shim_path is None and cmd in FAST_COMMANDS and self.python == sys.executable
+
+    def _fast_run(self, cmd: str, payload: bytes, patience: float, shim_path=None):
+        if not self._can_use_helper(cmd, shim_path):
+            return None
+        try:
+            return run_shared(self._shim_file(), self.env, cmd, payload, patience, expected_sha=_SHIM_SHA256)
+        except TimeoutError:
+            raise LinkTimeout("no answer within %s seconds" % patience)
+
+    def close(self):
+        super().close()
+
     def before(self, what):
         if self.faults.latency:
             time.sleep(self.faults.latency)
@@ -86,9 +107,53 @@ class FaultyTransport(LocalTransport):
             self.faults.failed += 1
             raise Unreachable("injected: ssh could not connect (%s)" % what)
 
-    def call(self, cmd, **fields):
+    def call(self, cmd, *, patience=30.0, shim_path=None, **fields):
         self.log.append((cmd, dict(fields)))
-        return super().call(cmd, **fields)
+        if self._can_use_helper(cmd, shim_path):
+            self.before(cmd)
+            from covey.core.device_transport import encode
+            line = encode(self.request(cmd, fields))
+            res = self._fast_run(cmd, line, patience, shim_path=shim_path)
+            if res is not None:
+                code, out, err = res
+                return parse_answer(out, err, code).head
+        return super().call(cmd, patience=patience, shim_path=shim_path, **fields)
+
+    def get(self, path, *, offset=0, limit=None, patience=120.0, shim_path=None):
+        if self._can_use_helper("get", shim_path):
+            self.before("get")
+            from covey.core.device_transport import encode
+            fields = {"path": path, "offset": offset}
+            if limit is not None:
+                fields["limit"] = limit
+            res = self._fast_run("get", encode(self.request("get", fields)), patience, shim_path=shim_path)
+            if res is not None:
+                code, out, err = res
+                answer = parse_answer(out, err, code, body=True)
+                return answer.head, answer.body
+        return super().get(path, offset=offset, limit=limit, patience=patience, shim_path=shim_path)
+
+    def put(self, path, data, *, offset=0, total=None, total_sha256=None, mode=None, patience=120.0, shim_path=None):
+        if self._can_use_helper("put", shim_path):
+            self.before("put")
+            import hashlib
+            from covey.core.device_transport import DATA_MAX, TooLarge, encode
+            if len(data) > DATA_MAX:
+                raise TooLarge("a put segment is at most %d bytes" % DATA_MAX)
+            fields = {"path": path, "len": len(data), "offset": offset, "sha256": hashlib.sha256(data).hexdigest()}
+            if total is not None:
+                fields["total"] = total
+            if total_sha256 is not None:
+                fields["total_sha256"] = total_sha256
+            if mode is not None:
+                fields["mode"] = mode
+            payload = encode(self.request("put", fields)) + data + b"\n"
+            res = self._fast_run("put", payload, patience, shim_path=shim_path)
+            if res is not None:
+                code, out, err = res
+                return parse_answer(out, err, code).head
+        return super().put(path, data, offset=offset, total=total, total_sha256=total_sha256,
+                           mode=mode, patience=patience, shim_path=shim_path)
 
     def attach(self, task, offset=0, **kwargs):
         connection = super().attach(task, offset, **kwargs)
@@ -108,7 +173,13 @@ class FakeDevice:
         self.shim = DeviceShim(self.home, hub)  # Only for the scan of stray processes and the task directories.
         self.tasks = []
         if push:
-            devices.push_file(self.transport, shim_bytes())
+            data = shim_bytes()
+            sid = shim_id(data)
+            target = self.home / ".covey" / "shim" / sid / "shim.py"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(data)
+            target.chmod(0o600)
+            self.transport.pushed[(sid, "shim.py")] = time.monotonic()
 
     @property
     def hub(self):
@@ -147,6 +218,8 @@ class FakeDevice:
                 self.transport.call("reap", task=task, grace=grace, patience=30)
             except Exception:  # A task that never started, or whose directory the test removed.
                 pass
+        self.transport.close()
+        self.shim.close_helper()
         deadline = time.time() + 3
         while self.shim.stray_processes() and time.time() < deadline:
             time.sleep(0.1)

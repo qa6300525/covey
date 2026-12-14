@@ -69,7 +69,7 @@ class Driver:
             run = SimpleNamespace(driver=self, case=case, scenario=scenario, resume=resume, root=root,
                                   stack=stack, tx=OutboundTransport(ok=send_ok), candidates=[], secrets=[])
             run.ctx = dataclasses.replace(self.context(run), topic_id="topic-contract",
-                                          reply_to_message_id="om-root")
+                                          reply_to_message_id="om_root")
             run.ctx.state_dir.mkdir(mode=0o700, exist_ok=True)
             spec, backend, store = components(self.name)
             run.app = app = harness_app(spec, backend, store)

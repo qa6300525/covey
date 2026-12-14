@@ -249,7 +249,7 @@ class ReplyPreservationTest(unittest.TestCase):
         self.assertEqual(c.backend.calls, 1)
 
     def test_invalid_checkpoint_question_does_not_replace_successful_body(self):
-        c = self.case(questions=["not-a-question-object"])
+        c = self.case(questions=[{"id": "invalid-no-words"}])
         self.assertEqual(c.record["status"], "failed")
         self.assertEqual(c.record["execution_status"], "waiting_user")
         self.assertTrue(c.record["delivery_ok"])
@@ -372,8 +372,9 @@ class ReplyPreservationTest(unittest.TestCase):
         original = BODY + "\n\n" + QUESTION
         c = self.case(body=original, with_card=False, question_store_error=True, text_ok=False, file_ok=False)
         c.tx.text_ok = True
-        self.assertIn("问题仍未能登记", c.app.controls.retry_topic(c.ctx, "oc-unit", "retry-registration-fails"))
-        self.assertTrue(any(e[0] == "body_text" and e[1] == original and e[2] for e in c.tx.events))
+        self.assertIn("问题卡还是登记不了", c.app.controls.retry_topic(c.ctx, "oc-unit", "retry-registration-fails"))
+        self.assertTrue(any(e[0] == "body_text" and "问题卡登记不了，问题是：" in e[1] and QUESTION in e[1] and e[2]
+                            for e in c.tx.events))
         self.assertEqual(find_job_record(c.ctx.state_dir, c.job.message_id)["final_text"], original)
         self.assertEqual(c.backend.calls, 1)
 

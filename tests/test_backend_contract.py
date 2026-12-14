@@ -57,11 +57,12 @@ from covey.feishu.transport import Failure, set_failure
 
 # Whether another process could take a lock file now: what a task runner's next candidate would meet.
 LOCK_PROBE = """
-import fcntl, os, sys
-fd = os.open(sys.argv[1], os.O_RDWR)
+import fcntl, sys
+from pathlib import Path
+from covey.core.file_lock import file_lock
 try:
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    print("free")
+    with file_lock(Path(sys.argv[1]), operation=fcntl.LOCK_EX | fcntl.LOCK_NB):
+        print("free")
 except BlockingIOError:
     print("held")
 """
@@ -227,7 +228,10 @@ class BackendContractTests(unittest.TestCase):
             write_topic(run.ctx, {"chat_id": run.job.chat_id, "harness_id": driver.name})
             fresh = harness_app(run.app.spec, run.app.backend, type(run.app.store)())
             run.tx.ok = True
-            lock, seen = run.ctx.state_dir / "verified-results" / ".lock", []
+            from covey.core import locks as core_locks, saved_results
+            from covey.core.jobs import job_key
+            lock = core_locks.shared_file_lock(saved_results._index(run.ctx.state_dir, job_key(run.job.message_id, run.job.job_id))).path
+            seen = []
 
             def probing_send(*args, **kwargs):
                 probe = subprocess.run([sys.executable, "-c", LOCK_PROBE, str(lock)], capture_output=True, text=True,

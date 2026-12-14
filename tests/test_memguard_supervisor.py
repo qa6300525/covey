@@ -32,6 +32,7 @@ def gone(pid, seconds):
         time.sleep(0.1)
     return not alive(pid)
 
+@unittest.skipUnless(Path('/proc/self').is_dir(), 'Linux /proc memguard supervisor only')
 class SupervisorTests(GuardCase):
     def daemon(self, config):
         proc = subprocess.Popen([sys.executable, '-B', GUARD, 'daemon', '--config', str(config)],

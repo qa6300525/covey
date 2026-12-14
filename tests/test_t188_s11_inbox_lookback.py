@@ -140,9 +140,10 @@ class TestS11InboxLookback(unittest.TestCase):
         sync._slow_inbox_pool = None
         sync.inbox_waited = False
         sync.settings_due = False
+        sync._settings_gen = 0
         sync.tidy_stamps = None
         sync.touch_soon = lambda _t: None
-        sync.push_settings = lambda _chat, _now: None
+        sync.push_settings = lambda _chat, _now, **_kw: None
         sync.push_tidy = lambda _now: None
         sync.patch_topic = lambda _tk, _kind: None
         sync.patch_project = lambda _pk: None

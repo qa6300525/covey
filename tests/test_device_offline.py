@@ -265,6 +265,7 @@ class OfflineTest(LinkCase):
         self.back()
 
     def test_a_stop_while_the_device_is_away_is_registered_and_said(self):
+        self.link.patience = 10.0
         process = self.agent("--count", "4000", "--delay", "0.05", ctx=self.topic_ctx())
         self.lose(process)
         process.signal_group(signal.SIGTERM)  # The user's stop: queued, the device cannot be told.
@@ -286,6 +287,7 @@ class OfflineTest(LinkCase):
         self.assertEqual(self.pending(), {})
 
     def test_a_device_that_lost_the_task_fails_the_turn_with_its_own_words(self):
+        self.link.patience = 10.0
         process = self.agent("--count", "4000", "--delay", "0.05", ctx=self.topic_ctx())
         self.addCleanup(lambda: os.killpg(process.pgid, signal.SIGKILL))  # Its task directory is gone: reap cannot find it.
         self.device.faults.fail(3)
@@ -407,7 +409,8 @@ class HooksTest(unittest.TestCase):
     def test_a_runner_that_ended_with_the_agent_still_there_registers_a_reap(self):
         self.device_json()
         self.job_record()
-        gateway = SimpleNamespace(runtime=SimpleNamespace(log=self.logs.append, unregister_reply_job=lambda job: None))
+        gateway = SimpleNamespace(runtime=SimpleNamespace(log=self.logs.append, unregister_reply_job=lambda job: None,
+                                                          shutdown=threading.Event()))
         controls = mock.Mock()
         app = SimpleNamespace(runtime=gateway.runtime, controls=controls, key=lambda *a: "k", steering=mock.Mock())
         job = make_job(message_id=self.key, topic_id="topic-1")
@@ -428,7 +431,8 @@ class HooksTest(unittest.TestCase):
     def test_a_turn_the_device_lost_is_interrupted_by_device_lost_and_not_continued_by_itself(self):
         self.device_json(state="lost", lost=True, limit_seconds=900.0)
         self.job_record(status_message=DEVICE_LOST_STATUS, device_state={"alias": "gpu1", "limit_seconds": 900.0, "lost": True})
-        gateway = SimpleNamespace(runtime=SimpleNamespace(log=self.logs.append, unregister_reply_job=lambda job: None))
+        gateway = SimpleNamespace(runtime=SimpleNamespace(log=self.logs.append, unregister_reply_job=lambda job: None,
+                                                          shutdown=threading.Event()))
         controls = mock.Mock()
         app = SimpleNamespace(runtime=gateway.runtime, controls=controls, key=lambda *a: "k", steering=mock.Mock())
         job = make_job(message_id=self.key, topic_id="topic-1")

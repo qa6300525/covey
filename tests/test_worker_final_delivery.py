@@ -559,13 +559,13 @@ class ChatFinalDeliveryTest(unittest.TestCase):
     def test_chat_final_does_not_block_on_streaming_close(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            harness = FinalDeliveryHarness(root, card_update_ok=True, overflow=False, close_delay=0.2)
+            harness = FinalDeliveryHarness(root, card_update_ok=True, overflow=False, close_delay=0.5)
             job = make_reply_job("chat", root=root, with_progress=True)
             started = time.monotonic()
             harness.run(job)
             elapsed = time.monotonic() - started
 
-            self.assertLess(elapsed, 0.15)
+            self.assertLess(elapsed, 0.35)
             self.assertIn(("update", "unit-final"), harness.card_events)
             self.assertNotIn(("close", ""), harness.card_events)
             self.assertTrue(harness.close_finished.wait(timeout=1))

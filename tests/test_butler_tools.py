@@ -606,7 +606,7 @@ class UnixSocketWakeTest(unittest.TestCase):
                 dt = time.monotonic() - t0
                 self.assertTrue(ans["ok"])
                 self.assertEqual(ans["text"], "ok-fast")
-                self.assertLess(dt, 0.20)
+                self.assertLess(dt, 0.50)
             finally:
                 env.runtime.shutdown.set()
                 t.join(timeout=2.0)

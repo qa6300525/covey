@@ -586,6 +586,7 @@ def leaves(value, prefix=""):
 
 
 class RunDirGoldenTests(unittest.TestCase):
+    @unittest.skipUnless(Path("/proc/self").is_dir(), "Linux /proc golden protocol test")
     def test_the_run_directory_protocol_matches_the_golden_file(self):
         with tempfile.TemporaryDirectory() as root:
             scratch = Path(root).resolve()

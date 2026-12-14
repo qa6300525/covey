@@ -17,6 +17,7 @@ import ast
 import importlib
 import importlib.util
 import inspect
+import json
 import os
 import re
 import subprocess
@@ -24,10 +25,12 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from functools import lru_cache
 from operator import attrgetter
 from pathlib import Path
 
 from support import REPO
+from support import source_cache
 from support.source_imports import imported_modules, imports, load_time_imports, module_name
 from support.world import UnifiedCase
 
@@ -79,7 +82,7 @@ OTHER_ROUTES = {"bridge_directory", "bridge_restarted"}
 class CardActionTableTest(unittest.TestCase):
     def test_every_emitted_kind_is_accepted(self):
         literal = re.compile(r"""["']kind["']\s*:\s*["'](bridge_[a-z_]+)["']""")
-        emitted = {kind for path in PACKAGE.rglob("*.py") for kind in literal.findall(path.read_text())}
+        emitted = {kind for path in source_cache.py_files(PACKAGE) for kind in literal.findall(source_cache.read_text(path))}
         constants = {JOB_STOP_ACTION_KIND, NOTE_KIND, CHECK_KIND, REQUEUE_KIND, WITHDRAW_KIND,
                      *PROXY_PANEL_KINDS, *BUTLER_PANEL_KINDS, *COUNCIL_KINDS}
         self.assertEqual((emitted | constants) - OTHER_ROUTES - set(ACTIONS), set())
@@ -105,7 +108,7 @@ class CardActionTableTest(unittest.TestCase):
         before_routing |= COUNCIL_KINDS  # 讨论聊天室实况卡 (app/council_cards.py).
         before_routing |= {OWNER_SEND, OWNER_SEND_DROP, OWNER_SEND_PICK,
                            OWNER_SEND_ASK}  # The 代发草稿 card (app/owner_send.py).
-        init = next(node for node in ast.walk(ast.parse((PACKAGE / "app" / "app.py").read_text()))
+        init = next(node for node in ast.walk(source_cache.parse_ast(PACKAGE / "app" / "app.py"))
                     if isinstance(node, ast.FunctionDef) and node.name == "__init__")
         components = {node.targets[0].attr: getattr(bridge_app, node.value.func.id) for node in ast.walk(init)
                       if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Attribute)
@@ -159,8 +162,8 @@ class ClickControllerTest(UnifiedCase):
         # literals and an f-string's head, as a *_PREFIX constant or inline. Other names ("submit", "find")
         # carry a kind in their value, which test_every_emitted_kind_is_accepted reads.
         emitted = set()
-        for path in PACKAGE.rglob("*.py"):
-            for node in ast.walk(ast.parse(path.read_text())):
+        for path in source_cache.py_files(PACKAGE):
+            for node in ast.walk(source_cache.parse_ast(path)):
                 head = node.values[0] if isinstance(node, ast.JoinedStr) and node.values else node
                 if isinstance(head, ast.Constant) and isinstance(head.value, str):
                     emitted.add(head.value)
@@ -182,9 +185,9 @@ class ClickControllerTest(UnifiedCase):
 class CardSequenceScanTest(unittest.TestCase):
     def test_every_cardkit_write_takes_its_sequence_from_reserve(self):
         computed = re.compile(r"sequence\s*\+=|sequence['\"]?\]?\s*=\s*max\(|max\(int\(time\.time\(\)\)")
-        found = [f'{path.relative_to(PACKAGE)}:{n}' for path in PACKAGE.rglob('*.py')
+        found = [f'{path.relative_to(PACKAGE)}:{n}' for path in source_cache.py_files(PACKAGE)
                  if 'backends' not in path.parts and path.name != 'card_sequence.py'
-                 for n, line in enumerate(path.read_text().splitlines(), 1) if computed.search(line)]
+                 for n, line in enumerate(source_cache.read_text(path).splitlines(), 1) if computed.search(line)]
         self.assertEqual(found, [])
 
 
@@ -268,7 +271,7 @@ class EntrypointTests(unittest.TestCase):
     def test_every_entry_runs_its_module_as_main(self):
         shims = {}
         for path in BIN.glob("*.py"):
-            calls = [n for n in ast.walk(ast.parse(path.read_text())) if isinstance(n, ast.Call)
+            calls = [n for n in ast.walk(source_cache.parse_ast(path)) if isinstance(n, ast.Call)
                      and getattr(n.func, "attr", "") == "run_module"]
             if calls:
                 self.assertEqual([kw.arg for kw in calls[0].keywords], ["run_name", "alter_sys"], path.name)
@@ -281,7 +284,7 @@ class EntrypointTests(unittest.TestCase):
         # The old entry names stay as forwarders to the new ones (manifests, boot hooks and crontabs name them).
         forwards = {}
         for name in present(OLD_ENTRIES):
-            tree = ast.parse((BIN / name).read_text())
+            tree = source_cache.parse_ast(BIN / name)
             calls = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and hasattr(n.func, "attr")]
             self.assertEqual([n.func.attr for n in calls if n.func.attr == "run_path"], ["run_path"], name)
             forwards[name] = [n.args[0].value for n in calls if n.func.attr == "with_name"][0]
@@ -301,26 +304,74 @@ class EntrypointTests(unittest.TestCase):
         self.assertEqual((result.returncode, result.stdout), (0, "ok\n"), result.stderr[-2000:])
 
     def test_entries_start_from_their_historical_paths(self):
-        for name in sorted(ENTRIES):
-            if name in EXTENSION_ENTRIES and not (BIN / name).exists():
-                continue  # The extension's entry: not in the public export (a release gets it from the extension).
-            with self.subTest(name):
-                result = run_entry(name, "--help")
-                self.assertEqual(result.returncode, 0, result.stderr[-2000:])
-                self.assertTrue(result.stdout.startswith("usage: " + name), result.stdout[:200])
-        result = run_entry("covey_bridge.py", "--harness", "unified", "--help")
-        self.assertEqual(result.returncode, 0, result.stderr[-2000:])
-        self.assertIn("--harness-config", result.stdout)
-        for old, new in sorted(OLD_ENTRIES.items()):  # The old names reach the same entries.
+        entry_jobs = [
+            ("entry", name, ("--help",))
+            for name in sorted(ENTRIES)
+            if not (name in EXTENSION_ENTRIES and not (BIN / name).exists())
+        ]
+        entry_jobs.append(("bridge", "covey_bridge.py", ("--harness", "unified", "--help")))
+        for old, _new in sorted(OLD_ENTRIES.items()):
             args = ("--harness", "unified", "--help") if old == "lark_harness_bridge.py" else ("--help",)
             if old == "lark_task_runner.py":
                 args = ("--help",)
             if old in EXTENSION_ENTRIES and not (BIN / old).exists():
                 continue
-            with self.subTest(old):
-                result = run_entry(old, *args)
-                self.assertEqual(result.returncode, 0, result.stderr[-2000:])
-                self.assertIn("usage:", result.stdout)
+            entry_jobs.append(("old", old, args))
+
+        # Run all entrypoints inside one clean-cwd, no-PYTHONPATH isolated child process so each script still
+        # executes via runpy.run_path from a foreign cwd (resetting sys.path before each script) without paying
+        # 45x cold Python interpreter + OS execve startup overhead. (Real per-script subprocess isolation is still
+        # exercised by test_entries_import_their_own_package_not_the_cwd_one.)
+        runner_code = (
+            "import contextlib, io, json, runpy, sys\n"
+            "from pathlib import Path\n"
+            "bin_dir = Path(sys.argv[1])\n"
+            "jobs = json.loads(sys.argv[2])\n"
+            "base_path = [p for p in sys.path if p and p != str(bin_dir) and p != str(bin_dir.parent)]\n"
+            "out = []\n"
+            "for kind, name, args in jobs:\n"
+            "    buf_out, buf_err = io.StringIO(), io.StringIO()\n"
+            "    sys.path[:] = [str(bin_dir), *base_path]\n"
+            "    sys.argv = [str(bin_dir / name), *args]\n"
+            "    code = 0\n"
+            "    try:\n"
+            "        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):\n"
+            "            runpy.run_path(str(bin_dir / name), run_name='__main__')\n"
+            "    except SystemExit as exc:\n"
+            "        code = 0 if exc.code is None else (exc.code if isinstance(exc.code, int) else 1)\n"
+            "        if isinstance(exc.code, str):\n"
+            "            buf_err.write(exc.code + '\\n')\n"
+            "    except BaseException as exc:\n"
+            "        import traceback\n"
+            "        code = 1\n"
+            "        buf_err.write(traceback.format_exc())\n"
+            "    out.append([kind, name, code, buf_out.getvalue(), buf_err.getvalue()])\n"
+            "sys.__stdout__.write(json.dumps(out))\n"
+        )
+        with tempfile.TemporaryDirectory() as cwd:
+            proc = subprocess.run(
+                [sys.executable, "-B", "-c", runner_code, str(BIN), json.dumps(entry_jobs)],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                env={"PATH": os.environ.get("PATH", ""), "HOME": cwd},
+            )
+        self.assertEqual(proc.returncode, 0, proc.stderr[-2000:])
+        results = json.loads(proc.stdout)
+
+        for kind, name, returncode, stdout, stderr in results:
+            if kind == "entry":
+                with self.subTest(name):
+                    self.assertEqual(returncode, 0, stderr[-2000:])
+                    self.assertTrue(stdout.startswith("usage: " + name), stdout[:200])
+            elif kind == "bridge":
+                self.assertEqual(returncode, 0, stderr[-2000:])
+                self.assertIn("--harness-config", stdout)
+            else:
+                with self.subTest(name):
+                    self.assertEqual(returncode, 0, stderr[-2000:])
+                    self.assertIn("usage:", stdout)
 
     def test_the_maso_entry_forwards_to_the_extension_and_without_it_says_so(self):
         source = BIN / "covey_maso_runtime.py"
@@ -364,8 +415,8 @@ class EntrypointTests(unittest.TestCase):
         # Not even inside a function: the Manager and the maintenance command load core alone, the
         # backends run in task runners (rule 7), cards/ only renders. Nor under TYPE_CHECKING (round 2 D):
         # those do not run, but a type a layer names from above it is a dependency all the same.
-        found = [f"{path.relative_to(PACKAGE)}:{line} {module}" for path in sorted(PACKAGE.rglob("*.py"))
-                 for module, line in above_its_layer(path.read_text(), module_name(path.parent))]
+        found = [f"{path.relative_to(PACKAGE)}:{line} {module}" for path in source_cache.py_files(PACKAGE)
+                 for module, line in above_its_layer(path, module_name(path.parent))]
         self.assertEqual(found, [])
 
     def test_above_its_layer_sees_every_import_form(self):
@@ -384,9 +435,9 @@ class EntrypointTests(unittest.TestCase):
         # One Harness's code does not reach into another's (round 2 B took Pi off Codex's gateway catalog and
         # UUID pattern); what they share is in backends/gateway (the model gateway) or core. Relative imports,
         # imports inside functions and under TYPE_CHECKING count too.
-        found = [f"{path.relative_to(PACKAGE)}:{line} {module}" for path in sorted((PACKAGE / "backends").rglob("*.py"))
+        found = [f"{path.relative_to(PACKAGE)}:{line} {module}" for path in source_cache.py_files(PACKAGE / "backends")
                  if path.parent != PACKAGE / "backends"
-                 for module, line in foreign_backends(path.read_text(), module_name(path.parent))]
+                 for module, line in foreign_backends(path, module_name(path.parent))]
         self.assertEqual(found, [])
 
     def test_foreign_backends_sees_every_import_form(self):
@@ -407,7 +458,7 @@ class EntrypointTests(unittest.TestCase):
         """The groups of modules that import each other, ``prefix`` limiting the graph to a package; inside
         functions too."""
         graph = {}
-        for path in PACKAGE.rglob("*.py"):
+        for path in source_cache.py_files(PACKAGE):
             graph[module_name(path)] = {
                 f"{module}.{name}" if name and (PACKAGE.parent / module.replace(".", "/") / f"{name}.py").exists()
                 else module for module, name, _ in imports(path) if module.startswith("covey.")}
@@ -434,7 +485,7 @@ class EntrypointTests(unittest.TestCase):
 
     def test_no_module_imports_another_ones_private_names(self):
         # Repo review R3: app/ took feishu.media's and launch's underscored helpers; they are public now.
-        found = [f"{path.relative_to(PACKAGE)}:{line} {module}.{name}" for path in sorted(PACKAGE.rglob("*.py"))
+        found = [f"{path.relative_to(PACKAGE)}:{line} {module}.{name}" for path in source_cache.py_files(PACKAGE)
                  for module, name, line in imports(path) if name and name.startswith("_")
                  and module.startswith("covey.") and module != module_name(path)]
         self.assertEqual(found, [])
@@ -443,14 +494,14 @@ class EntrypointTests(unittest.TestCase):
         # Repo review R8: card JSON is drawn in cards/, so a diff outside it does not change a card
         # (rule 9). Reading one (e.get("tag")) is fine.
         found = [f"{path.relative_to(PACKAGE)}:{n}" for path in sorted((PACKAGE / "app").glob("*.py"))
-                 for n, line in enumerate(path.read_text().splitlines(), 1) if re.search(r"""["']tag["']\s*:""", line)]
+                 for n, line in enumerate(source_cache.read_text(path).splitlines(), 1) if re.search(r"""["']tag["']\s*:""", line)]
         self.assertEqual(found, [])
 
     def test_no_object_calls_a_private_method_of_the_questions_facade(self):
         # Repo review R5: its parts call each other (questions.native, .checkpoints, .display) and its
         # public methods; the private forwarding methods are gone.
-        found = [f"{path.relative_to(PACKAGE)}:{n}" for path in sorted(PACKAGE.rglob("*.py"))
-                 for n, line in enumerate(path.read_text().splitlines(), 1) if re.search(r"\bquestions\._[a-z]", line)]
+        found = [f"{path.relative_to(PACKAGE)}:{n}" for path in source_cache.py_files(PACKAGE)
+                 for n, line in enumerate(source_cache.read_text(path).splitlines(), 1) if re.search(r"\bquestions\._[a-z]", line)]
         self.assertEqual(found, [])
 
     def test_the_proxy_parts_import_only_downwards_and_the_web_side_takes_no_record_lock(self):
@@ -491,8 +542,8 @@ class RosterTest(unittest.TestCase):
                  name.upper().replace("-", "_") + "_SPEC").session_pattern is UUID_RE}
         self.assertEqual(uuids, {"claude", "codex", "pi", "agy"})
         self.assertIs(completion.UUID_RE, UUID_RE)
-        self.assertEqual([str(path.relative_to(PACKAGE)) for path in sorted(PACKAGE.rglob("*.py"))
-                          if UUID_RE.pattern in path.read_text()], ["core/harness.py"])
+        self.assertEqual([str(path.relative_to(PACKAGE)) for path in source_cache.py_files(PACKAGE)
+                          if UUID_RE.pattern in source_cache.read_text(path)], ["core/harness.py"])
 
     def test_question_modes_do_not_overlap(self):
         self.assertEqual(LIVE_QUESTIONS & PAUSED_QUESTIONS, set())
@@ -560,6 +611,7 @@ def module_constants(tree):
             for target in node.targets if isinstance(target, ast.Name)}
 
 
+@lru_cache(maxsize=1)
 def read_inventory():
     """({variable: {file}}, {option: {file}}, [unresolved reads]) of covey/ and bin/.
 
@@ -567,8 +619,8 @@ def read_inventory():
     copy named ``env`` or ``environ``; the name a literal, a constant of the module or a unique one of another,
     ``HarnessSpec.env(SUFFIX)`` or Voice's f"{env_prefix}_SUFFIX" (each Harness's prefix). Options: every
     ``--name`` given to add_argument."""
-    trees = {path: ast.parse(path.read_text()) for path in sorted([*PACKAGE.rglob("*.py"), *BIN.glob("*.py")])
-             if path != PACKAGE / "core" / "env.py" and path.name not in EXTENSION_ENTRIES}  # An extension's entry (a release's bin/) is its README's.  # core/env.py is the reader itself: it names no variable.
+    trees = {path: source_cache.parse_ast(path) for path in sorted([*source_cache.py_files(PACKAGE), *BIN.glob("*.py")])
+             if path != PACKAGE / "core" / "env.py" and path.name not in EXTENSION_ENTRIES}
     everywhere = {}
     for tree in trees.values():
         for name, value in module_constants(tree).items():
@@ -846,9 +898,10 @@ class CodeMapTest(unittest.TestCase):
         self.assertTrue(code_map_path.is_file(), "docs/code-map.md is missing")
         text = code_map_path.read_text(encoding="utf-8")
         self.assertIn(code_map.BEGIN, text)
-        self.assertEqual(code_map.current(text), code_map.generate(),
+        generated = code_map.generate()
+        self.assertEqual(code_map.current(text), generated,
                          "docs/code-map.md is stale: python3 -B scripts/code_map.py --write")
-        listed = set(re.findall(r"^\| `([^`]+\.py)` \|", code_map.generate(), re.M))
+        listed = set(re.findall(r"^\| `([^`]+\.py)` \|", generated, re.M))
         modules = {str(p.relative_to(PACKAGE)) for p in PACKAGE.rglob("*.py")
                    if p.name != "__init__.py" and "__pycache__" not in p.parts}
         self.assertEqual(sorted(modules - listed), [])
@@ -868,12 +921,12 @@ class StandardLibraryTest(unittest.TestCase):
     A test module that imported Pillow at its top failed to import on CI, and its one stand-in case made every
     full run refuse a "stale map" (4754 cases there, 4769 here)."""
 
-    OWN = {"covey", "harness_bridge", "support", "__future__"}
+    OWN = {"covey", "harness_bridge", "support", "__future__", "test_host"}
 
     def test_a_package_from_elsewhere_is_imported_where_its_absence_is_handled(self):
         found = []
-        for path in sorted(p for root in (PACKAGE, BIN, REPO / "scripts", REPO / "tests") for p in root.rglob("*.py")):
-            gated = path.parent == REPO / "tests" and re.search(r"^require_extension\(", path.read_text(), re.M)
+        for path in sorted(p for root in (PACKAGE, BIN, REPO / "scripts", REPO / "tests") for p in source_cache.py_files(root)):
+            gated = path.parent == REPO / "tests" and re.search(r"^require_extension\(", source_cache.read_text(path), re.M)
             for module, line in load_time_imports(path):
                 top = module.split(".")[0]
                 if top in self.OWN or top in sys.stdlib_module_names or top.startswith("test_") or gated:
@@ -914,9 +967,11 @@ class OldestPythonTest(unittest.TestCase):
             self.skipTest("this Python's own parser rejects them")
         prefix = "rRbBuUfF"
         found = []
-        for path in sorted(p for root in (PACKAGE, BIN, REPO / "scripts", REPO / "tests") for p in root.rglob("*.py")):
+        for path in sorted(p for root in (PACKAGE, BIN, REPO / "scripts", REPO / "tests") for p in source_cache.py_files(root)):
+            if not source_cache.has_string_inside_fstring_expr(path):
+                continue
             enclosing = []
-            for token in tokenize.generate_tokens(io.StringIO(path.read_text(encoding="utf-8")).readline):
+            for token in tokenize.generate_tokens(io.StringIO(source_cache.read_text(path)).readline):
                 if token.type == tokenize.FSTRING_END:
                     enclosing.pop()
                     continue
@@ -963,7 +1018,7 @@ class TidyPartsTest(unittest.TestCase):
     def test_no_part_inherits_from_another_and_none_is_a_mixin(self):
         import ast
         for name in self.ORDER:
-            tree = ast.parse((PACKAGE / "app" / f"{name}.py").read_text())
+            tree = source_cache.parse_ast(PACKAGE / "app" / f"{name}.py")
             for node in ast.walk(tree):
                 if isinstance(node, ast.ClassDef):
                     self.assertEqual([ast.unparse(base) for base in node.bases if ast.unparse(base) != "Exception"], [],

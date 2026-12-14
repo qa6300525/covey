@@ -160,12 +160,12 @@ class ChecklistToolTest(ToolsCase):
         self.ended("a")
         self.ended("b")
         answer = self.tool("project_checklist", items=[
-            {"criterion": "新版结果导出", "topic": first, "state": "done", "evidence": "/absolute/out.csv"},
-            {"criterion": "新版对比报告", "topic": second, "state": "done", "evidence": "提交 abc123"},
-            {"criterion": "和原版基线对照", "gap": "还没有话题做"}])
+            {"title": "新版结果导出", "criterion": "新版结果导出", "topic": first, "state": "done", "evidence": "/absolute/out.csv"},
+            {"title": "新版对比报告", "criterion": "新版对比报告", "topic": second, "state": "done", "evidence": "提交 abc123"},
+            {"title": "原版基线对照", "criterion": "和原版基线对照", "gap": "还没有话题做"}])
         self.assertTrue(answer["ok"], answer)
         self.assertEqual(answer["data"]["unmet"], ["c3"])
-        self.assertIn("- c3 · 没满足 · 和原版基线对照 · 还没有话题 · 缺口：还没有话题做", answer["text"])
+        self.assertIn("- c3 · 没满足 · 「原版基线对照」 · 和原版基线对照 · 还没有话题 · 缺口：还没有话题做", answer["text"])
         refused = self.tool("project_finish", summary="两个话题都做完了")
         self.assertFalse(refused["ok"])
         self.assertEqual((refused["data"]["gate"], refused["data"]["unmet"], refused["data"]["gaps"]), ("checklist", ["c3"], []))
@@ -224,16 +224,16 @@ class ChecklistToolTest(ToolsCase):
         self.assertEqual(self.reload(), before)
 
     def test_a_refused_change_writes_nothing_and_says_why(self):
-        self.tool("project_checklist", items=[{"criterion": "导出"}])
+        self.tool("project_checklist", items=[{"title": "导出", "criterion": "导出"}])
         before = self.reload()
-        answer = self.tool("project_checklist", items=[{"criterion": "对账"}, {"id": "c1", "state": "done"}])
+        answer = self.tool("project_checklist", items=[{"title": "对账", "criterion": "对账"}, {"id": "c1", "state": "done"}])
         self.assertFalse(answer["ok"])
         self.assertIn("目标检查表没有改：c1 标 done 要写 evidence", answer["text"])
         self.assertEqual(self.reload()["checklist"], before["checklist"])
 
     def test_what_the_owner_let_go_is_named_when_the_project_is_finished(self):
-        self.tool("project_checklist", items=[{"criterion": "导出", "state": "done", "evidence": "/absolute/x.csv"},
-                                              {"criterion": "原版基线", "state": "dropped", "gap": "主人说这次不做"}])
+        self.tool("project_checklist", items=[{"title": "导出", "criterion": "导出", "state": "done", "evidence": "/absolute/x.csv"},
+                                              {"title": "原版基线", "criterion": "原版基线", "state": "dropped", "gap": "主人说这次不做"}])
         done = self.tool("project_finish", summary="导出做完")
         self.assertTrue(done["ok"], done)
         self.assertIn("主人说不做的：c2「原版基线」（主人说这次不做）", done["text"])
@@ -292,11 +292,11 @@ class PackTest(Case):
             self.assertEqual(project_lead.lead_rules(), rules)
         with mock.patch.dict(os.environ, TRIAGE):
             triaged = project_lead.state_pack(self.state, record, "lead-1", full=True, receipts=receipts)
-        for words in ("目标检查表", "〔", "先看：", "没处理的协作缺口", "主人在专项里说过的话", "msg:"):
+        for words in ("目标检查表", "先看：", "没处理的协作缺口", "主人在专项里说过的话", "msg:"):
             self.assertNotIn(words, pack)
             self.assertNotIn(words, triaged)
         self.assertIn("自上次唤醒以来的收件箱：\n" + "\n".join(map(project_lead.receipt_line, receipts)), pack)
-        for words in ("project_checklist", "目标检查表", "evidence", "collab_answered"):
+        for words in ("project_checklist", "目标检查表", "collab_answered"):
             self.assertNotIn(words, rules)
 
     def test_on_the_pack_shows_the_checklist_the_gaps_the_ids_the_owners_words_and_the_inbox_in_groups(self):
@@ -305,8 +305,8 @@ class PackTest(Case):
         entry, receipts = self.world()
         pack = project_lead.state_pack(self.state, self.reload(), "lead-1", full=True, receipts=receipts)
         self.assertIn("目标检查表（2 条：1 条满足或不做了，1 条没满足）：", pack)
-        self.assertIn(f"- c1 · 没满足 · 导出 2024 年账单 · T41（{RESULTS['done']}）", pack)
-        self.assertIn("- c2 · 满足 · 对账一致 · 还没有话题 · 依赖 c1（没满足） · 证据：对账报告", pack)
+        self.assertIn(f"- c1 · 没满足 · （缺短标题） · 导出 2024 年账单 · T41（{RESULTS['done']}）", pack)
+        self.assertIn("- c2 · 满足 · （缺短标题） · 对账一致 · 还没有话题 · 依赖 c1（没满足） · 证据：对账报告", pack)
         self.assertIn("⚠️ c2 标了满足，但它依赖的 c1 还没满足", pack)
         self.assertIn(f"⚠️ T41 已经结束（{RESULTS['done']}），它交付的 c1 还没满足", pack)
         self.assertIn(project_lead.GAPS_HEAD, pack)

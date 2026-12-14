@@ -18,7 +18,7 @@ from covey.app import repo_peers
 class Case(unittest.TestCase):
     def setUp(self):
         repo_peers._cache.clear()
-        self.dir = tempfile.TemporaryDirectory()
+        self.dir = tempfile.TemporaryDirectory(dir="/tmp" if Path("/tmp").is_dir() else None)
         self.addCleanup(self.dir.cleanup)
         self.root = Path(self.dir.name).resolve()
         self.state = self.root / "state"

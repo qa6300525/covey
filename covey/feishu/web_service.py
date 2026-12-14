@@ -99,11 +99,19 @@ def short(path):
     if len(os.fsencode(str(path))) < 100:
         yield str(path)
         return
-    fd = os.open(path.parent, os.O_RDONLY)
-    try:
-        yield f"/proc/self/fd/{fd}/{path.name}"
-    finally:
-        os.close(fd)
+    if os.path.isdir("/proc/self/fd"):
+        fd = os.open(path.parent, os.O_RDONLY)
+        try:
+            yield f"/proc/self/fd/{fd}/{path.name}"
+        finally:
+            os.close(fd)
+        return
+    import tempfile
+    base = "/tmp" if os.path.isdir("/tmp") else None
+    with tempfile.TemporaryDirectory(prefix="cv-", dir=base) as link_dir:
+        alias = Path(link_dir) / "d"
+        alias.symlink_to(path.parent)
+        yield str(alias / path.name)
 
 
 # The client ------------------------------------------------------------------------------------

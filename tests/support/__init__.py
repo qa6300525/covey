@@ -44,6 +44,11 @@ for _name in [name for name in os.environ if (name.startswith("COVEY_") or name.
 # process's no_proxy (feishu/sdk.py lark_cli_direct). The tests of direct turn it on themselves.
 os.environ["COVEY_FEISHU_DIRECT"] = "0"
 os.environ["COVEY_AVATARS"] = "0"  # No test uploads an avatar to Feishu (covey/feishu/avatars.py); the tests of avatars switch it on.
+# Isolate git subprocesses in tests from host user ~/.gitconfig (corporate commit hooks, init.templatedir, trace2).
+if "GIT_CONFIG_NOSYSTEM" not in os.environ:
+    os.environ["GIT_CONFIG_NOSYSTEM"] = "1"
+if "GIT_CONFIG_GLOBAL" not in os.environ:
+    os.environ["GIT_CONFIG_GLOBAL"] = os.devnull
 
 # The enabled extensions' own tests: their tests/support/ files join this package (``from support.x import ...``), and
 # their tests/ directories are where scripts/test_map.py finds their test modules.

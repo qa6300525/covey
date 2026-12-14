@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import time
 import unittest
 from types import SimpleNamespace
@@ -350,8 +351,10 @@ class OneReadTest(ReadCase):
         self.assertRegex(member, r"- M\d+ · 管这个专项 · 当前决定 · 你说的：主人答：第一批迁哪些表？→账单和流水一起（\d\d-\d\d）\n")
         self.assertRegex(member, r"- M\d+ · 管这个专项 · 待核对参考 · 它总结的：对账一致才算完\n")
         for pack in (fresh, resumed):
-            for layer, text in ((core_memory.RULE, "- [constraint] 发布只在周六"), (core_memory.DECISION, "- [decision] 主人答：第一批迁哪些表？"),
-                                (core_memory.REFERENCE, "- [constraint] 对账一致才算完")):
+            for layer, kind, text in ((core_memory.RULE, "constraint", "发布只在周六"),
+                                      (core_memory.DECISION, "decision", "主人答：第一批迁哪些表？"),
+                                      (core_memory.REFERENCE, "constraint", "对账一致才算完")):
+                self.assertRegex(pack, rf"- \[{kind}\] (?:〔[^〕]+〕)?{re.escape(text)}")
                 self.assertLess(pack.index(PROJECT_PART_HEADS[layer]), pack.index(text))
         rows = {row["text"]: row for row in page["memory"]}
         self.assertEqual({text: tuple(row[key] for key in ("asserted_by", "recorded_by", "level", "layer", "part", "valid", "carried",
@@ -383,7 +386,7 @@ class OneReadTest(ReadCase):
     def test_a_line_noted_since_the_previous_turn_is_marked_new(self):
         project_memory.add(self.state, PID, "流水表放到第二个窗口", "decision", "lead", now=NOW + 20)
         self.assertIn("它总结的：流水表放到第二个窗口（新）", self.member())
-        self.assertIn("- [decision] 流水表放到第二个窗口（新）", self.lead(False))
+        self.assertRegex(self.lead(False), r"- \[decision\] (?:〔[^〕]+〕)?流水表放到第二个窗口（新）")
         self.assertNotIn("（新）", self.lead(True))
 
     def test_the_source_is_the_path_that_wrote_a_line_not_what_a_model_says(self):

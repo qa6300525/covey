@@ -144,7 +144,7 @@ Bridge 自己停了、或者和飞书断了，它自己说不了话。所以由�
 │  ├─ .search-fts.sqlite3*         历史搜索的索引（core/search_index.py），从对话和检查点重建
 │  ├─ checkpoints/                 每个任务的检查点（模型写）
 │  ├─ questions/、held-notes/      待答问题；多题待答时暂存的补充
-│  ├─ interaction-deliveries/      补充和回答的送达记录
+│  ├─ interaction-deliveries/、pending-intents/   补充和回答的送达记录；进行中的收件与发送意图
 │  ├─ delivery-receipts/           飞书写操作的幂等回执
 │  ├─ inbound-messages/            收到的消息的去重标记
 │  ├─ event-spool/                 事件长连接走 SDK 时，收下还没处理完的消息和点击（下次启动先补处理）
@@ -167,7 +167,7 @@ Bridge 自己停了、或者和飞书断了，它自己说不了话。所以由�
 ├─ 主人的设置
 │  ├─ workspace-config.json        工作区列表和默认工作区
 │  ├─ groups/                      每个主人 @ 过机器人的群：是否外部群、是否对成员开放、免@
-│  ├─ principles.json              主人的原则（管家的工具写）
+│  ├─ principles.json、rules/      主人的原则（管家的工具写）；主人补充给管家和负责人的规则
 │  ├─ knowledge/                   知识条目（`COVEY_KNOWLEDGE=1` 才有）：`owner.jsonl`/`.md`、`workspaces/<工作区>.jsonl`/`.md`、`owner-brief.md`
 │  ├─ main-thread.json             私聊模式和管家设置，子 Agent 的模型 `subagents`（`COVEY_BUTLER=0` 时设置卡没有它，默认 `light`，要跟主模型手写 `"same"`）
 │  └─ redaction/                   脱敏词表、看板口令、每轮替换数

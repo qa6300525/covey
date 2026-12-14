@@ -843,6 +843,7 @@ class RetiredHarnessTests(unittest.TestCase):
         private |= set(TIDY_KINDS)  # 整理专项's cards, the private chat's or a topic card's 移出 (tests/test_project_tidy.py).
         private |= {OWNER_SEND, OWNER_SEND_DROP, OWNER_SEND_PICK,
                     OWNER_SEND_ASK}  # The 代发草稿 card (tests/test_owner_send.py, test_ask_first.py).
+        private |= {'bridge_digest_archive_undo', 'bridge_council_decide', 'bridge_council_stop'}
         clicks = [{'action_value': {'kind': kind, 'topic_id': self.topic.topic_id, 'job_id': 7, 'token': 'ab' * 8,
                                     'harness_id': GONE, 'binding_revision': 2}}
                   for kind in ACTIONS if kind not in private]
@@ -980,8 +981,25 @@ class RetiredHarnessTests(unittest.TestCase):
 SETUP_SCRIPT = ROOT / "scripts/setup_harness_bridge.sh"
 
 
+def _bash4():
+    for candidate in (shutil.which("bash"), "/opt/homebrew/bin/bash", "/usr/local/bin/bash", "/bin/bash"):
+        if not candidate or not os.access(candidate, os.X_OK):
+            continue
+        try:
+            out = subprocess.run([candidate, "-c", 'echo "${BASH_VERSINFO[0]}"'],
+                                 capture_output=True, text=True, timeout=5)
+            if out.returncode == 0 and int(out.stdout.strip() or "0") >= 4:
+                return candidate
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+    return None
+
+
 class SetupHarnessTests(unittest.TestCase):
     def setUp(self):
+        self.bash4 = _bash4()
+        if not self.bash4:
+            self.skipTest("setup_harness_bridge.sh requires Bash 4+")
         self.temp = exec_tempdir()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
@@ -1038,7 +1056,7 @@ echo '{"ok":true}'
     def run_setup(self, *args, start=False, **env):
         base = {k: v for k, v in os.environ.items() if not k.startswith(("LARK_", "HARNESS_"))}
         return subprocess.run(
-            ["/bin/bash", str(self.root / "scripts" / SETUP_SCRIPT.name),
+            [self.bash4, str(self.root / "scripts" / SETUP_SCRIPT.name),
              "--workdir", str(self.root), "--skip-ext-tools", *([] if start else ["--no-start"]), *args],
             env={**base, "PATH": str(self.bin), "SETUP_TEST_CALLS": str(self.calls),
                  "COVEY_DATA_HOME": str(self.root / "data"), **env},

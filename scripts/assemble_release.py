@@ -84,7 +84,7 @@ def enabled_of(repo: Path, sha: str, packages: list[str]) -> list[str]:
     return names
 
 
-def assemble(core: Path, core_ref: str, exts: list[tuple[Path, str]], out: Path) -> dict:
+def assemble(core: Path, core_ref: str, exts: list[tuple[Path, str]], out: Path, *, write_code_map: bool = True) -> dict:
     out = out.resolve()
     core_sha = resolve(core, core_ref)
     found = []
@@ -118,7 +118,7 @@ def assemble(core: Path, core_ref: str, exts: list[tuple[Path, str]], out: Path)
             manifest.append(f"extension {sha} {' '.join(packages)}")
         # The code map in docs/code-map.md lists the extensions' modules too, as in the single repository.
         code_map = out / "scripts" / "code_map.py"
-        if code_map.exists():
+        if write_code_map and code_map.exists():
             done = subprocess.run([sys.executable, "-B", str(code_map), "--write"], cwd=out, timeout=120,
                                   capture_output=True, text=True)
             if done.returncode:
@@ -153,12 +153,15 @@ def main(argv=None) -> int:
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--precompile", nargs="?", const=sys.executable, metavar="PYTHON",
                     help="afterwards write the release's .pyc files with this interpreter (default: this one)")
+    ap.add_argument("--no-code-map", action="store_true",
+                    help="skip regenerating docs/code-map.md (for temporary deploy-check probe assemblies)")
     args = ap.parse_args(argv)
     if len(args.ext_ref) > len(args.ext):
         ap.error("more --ext-ref than --ext")
     refs = args.ext_ref + ["HEAD"] * (len(args.ext) - len(args.ext_ref))
     try:
-        info = assemble(args.core, args.core_ref, list(zip(args.ext, refs)), args.out)
+        info = assemble(args.core, args.core_ref, list(zip(args.ext, refs)), args.out,
+                        write_code_map=not args.no_code_map)
     except (AssembleError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         print(f"assemble_release: {exc}", file=sys.stderr)
         return 1

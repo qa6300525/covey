@@ -222,7 +222,11 @@ class ServiceTests(unittest.TestCase):
 
     def test_manager_health_answers_only_its_own_user(self):
         import socket
-        address = '\0lark-bridge-test-manager-health-' + str(os.getpid())
+        from covey.core import process
+        address = process.socket_address('test-manager-health-' + str(os.getpid()))
+        if not address.startswith('\0'):
+            Path(address).unlink(missing_ok=True)
+            self.addCleanup(Path(address).unlink, missing_ok=True)
         server = socket.socket(socket.AF_UNIX)
         server.bind(address)
         thread = threading.Thread(target=self.manager.health_server, args=(server,), daemon=True)
@@ -362,12 +366,19 @@ class ServiceTests(unittest.TestCase):
         self.assertFalse(is_owned(identity))
         self.assertNotEqual(self.status()['process'], identity)
 
+    @unittest.skipUnless(Path('/proc/self/mountinfo').is_file(), 'Linux /proc boot watchdog only')
     def test_boot_watchdog_restarts_real_manager_and_adopts_service(self):
         self.register()
         hosting = mock.patch('covey.service.boot.hosting_job', return_value='test-job')  # PID 1 may be another user's
         hosting.start()
         self.addCleanup(hosting.stop)
         config = self.root / 'boot.json'
+        from covey.service.boot import boot_address
+        sock = boot_address(config)
+        if not sock.startswith('\0'):
+            Path(sock).parent.mkdir(parents=True, exist_ok=True)
+            Path(sock).unlink(missing_ok=True)
+            self.addCleanup(Path(sock).unlink, missing_ok=True)
         config.write_text(json.dumps({'enabled': True, 'devbox_id': 'test-job',
             'root': str(self.manager_root), 'mountpoint': '/', 'watchdog_seconds': 30,
             'command': [sys.executable, '-B', str(Path(__file__).parents[1] / 'bin/covey_service.py'),
@@ -387,7 +398,8 @@ class ServiceTests(unittest.TestCase):
             first = wait_for(lambda: manager_health(str(self.manager_root)))['process']
             # Its output goes to its own log on the mount, which the Manager rotates.
             log = self.manager_root / 'manager.log'
-            self.assertEqual(Path(os.readlink(f"/proc/{first['pid']}/fd/2")).resolve(), log.resolve())
+            if Path('/proc/self').is_dir():
+                self.assertEqual(Path(os.readlink(f"/proc/{first['pid']}/fd/2")).resolve(), log.resolve())
             self.assertEqual(log.stat().st_mode & 0o777, 0o600)
             service = wait_for(lambda: self.status().get('process'))
             os.kill(first['pid'], signal.SIGKILL)

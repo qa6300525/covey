@@ -402,10 +402,15 @@ class ResumeRulesTest(TurnCase):
         self.assertTrue(self.whole(self.turn(5)))  # Past 60% of the window: the Harness compacts about here.
 
     def test_the_butler_and_a_lead_get_it_every_turn_and_nothing_is_recorded(self):
+        from covey.core.checkpoint import LEAD_RULE
         for name in ("is_butler_topic", "is_lead"):
             with self.subTest(name=name), mock.patch.object(runs_module, name, return_value=True):
                 base = {"is_butler_topic": 10, "is_lead": 20}[name]
-                self.assertTrue(all(self.whole(self.turn(base + n)) for n in range(1, 4)))
+                if name == "is_lead":
+                    self.assertTrue(all(MEMORY_HEAD in (p := self.turn(base + n)) and LEAD_RULE in p
+                                        and RESUME_RULES_SAME not in p for n in range(1, 4)))
+                else:
+                    self.assertTrue(all(self.whole(self.turn(base + n)) for n in range(1, 4)))
                 self.assertNotIn("rules_whole", find_job_record(self.state, f"om{base + 2}"))
         with mock.patch.object(runs_module, "track_of", return_value=2):
             self.assertTrue(all(self.whole(self.turn(30 + n)) for n in range(1, 4)))

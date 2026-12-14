@@ -1,6 +1,7 @@
 """Products of a turn (app/artifacts.py): finding them, packing a directory, the Drive panel and sending."""
 from __future__ import annotations
 
+import errno
 import io
 import json
 import os
@@ -420,8 +421,13 @@ class ArtifactTest(TopicFixture, unittest.TestCase):
 
     def test_a_file_name_that_is_not_utf8_still_packs(self):
         out = self.directory()
-        with open(os.fsencode(out) + b"/\xb1\xa8\xb8\xe6.txt", "wb") as handle:  # GBK "报告.txt", as unzip leaves it.
-            handle.write(b"x")
+        try:
+            with open(os.fsencode(out) + b"/\xb1\xa8\xb8\xe6.txt", "wb") as handle:  # GBK "报告.txt", as unzip leaves it.
+                handle.write(b"x")
+        except OSError as exc:
+            if exc.errno == errno.EILSEQ:
+                self.skipTest("filesystem rejects non-UTF-8 filenames")
+            raise
         dest = self.root / "odd.zip"
         zip_directory(out, dest)
         with zipfile.ZipFile(dest) as packed:

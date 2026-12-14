@@ -365,7 +365,7 @@ def extension_checks():
         if probe != release:
             shutil.rmtree(probe, ignore_errors=True)
             cmd = ["python3", "-B", "-I", str(Path(sys.argv[1]) / "scripts" / "assemble_release.py"), "--core", str(repo),
-                   "--core-ref", commit, "--out", str(probe)]
+                   "--core-ref", commit, "--out", str(probe), "--no-code-map"]
             for path, sha, _ in exts:
                 cmd += ["--ext", str(path), "--ext-ref", sha]
             built = sh(cmd, timeout=600, log="extension-check-assemble.log")

@@ -26,6 +26,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from support import source_cache
 from covey.app import butler_handoff, butler_projects, butler_tracks, project_lead, project_loop
 from covey.app import prompts
 from covey.core import butler_tool_specs, look, track_ledger
@@ -108,16 +109,18 @@ def tool_texts(tools):
 
 def literals(path: Path):
     """(line, text) of the string literals of a module outside docstrings."""
-    tree = ast.parse(path.read_text(encoding="utf-8"))
-    docstrings = set()
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
-            first = node.body[0]
-            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
-                docstrings.add(id(first.value))
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
-            yield node.lineno, node.value
+    yield from source_cache.non_docstring_literals(path)
+
+
+_GOLDEN_CACHE: dict | None = None
+
+
+def _golden_samples() -> dict:
+    global _GOLDEN_CACHE
+    if _GOLDEN_CACHE is None:
+        text = GOLDEN.read_text(encoding="utf-8") if GOLDEN.exists() else lzma.decompress(PACKED.read_bytes()).decode("utf-8")
+        _GOLDEN_CACHE = json.loads(text)
+    return _GOLDEN_CACHE
 
 
 # What a public doc does not say, outside fenced code blocks and inline code: (name, pattern, what to write instead).
@@ -193,8 +196,7 @@ class RetiredWordsTest(unittest.TestCase):
 
     # (a)
     def test_no_card_of_the_golden_shows_a_retired_word(self):
-        text = GOLDEN.read_text(encoding="utf-8") if GOLDEN.exists() else lzma.decompress(PACKED.read_bytes()).decode("utf-8")
-        samples = json.loads(text)
+        samples = _golden_samples()
         self.assertGreater(len(samples), 100)
         for name, card in samples.items():
             self.assertClean(strings(card), f"golden sample {name}")
@@ -296,8 +298,7 @@ class RetiredWordsTest(unittest.TestCase):
             self.assertIsNotNone(STATUS_RETIRED.search(word), word)
         for word in ("完成标准", "发送失败", "停住了", "已停止", "做完", "等你", "要你定：推哪几个？", "被停止了", "重启打断"):
             self.assertIsNone(STATUS_RETIRED.search(word), word)
-        text = GOLDEN.read_text(encoding="utf-8") if GOLDEN.exists() else lzma.decompress(PACKED.read_bytes()).decode("utf-8")
-        samples = {name: card for name, card in json.loads(text).items() if name.startswith(STATUS_SAMPLES)}
+        samples = {name: card for name, card in _golden_samples().items() if name.startswith(STATUS_SAMPLES)}
         self.assertGreater(len(samples), 250)
         found = [f"{name}: {match.group()!r} in {text[max(0, match.start() - 20):match.end() + 20]!r}"
                  for name, card in samples.items() for text in strings(card) for match in STATUS_RETIRED.finditer(text)]

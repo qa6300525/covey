@@ -73,10 +73,10 @@ def png(path, size=(1200, 800), color=(30, 120, 200)):
 
 
 class ImagesCase(WebCase):
+    _web_class = ImageWeb
+
     def setUp(self):
         super().setUp()
-        self.web = ImageWeb(self)
-        write_json(self.state / "web.json", {"base_url": self.web.server.base_url, "key_file": str(self.state / "key.txt")})
         self.media = self.state / "topics" / TOPIC / "incoming_media"
 
     def said_with(self, *paths, words="看这张图", display=True, time=None):

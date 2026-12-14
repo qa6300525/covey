@@ -5,6 +5,7 @@ with the switch off there is no thread and no request. The butler's conversation
 level of the private chat (the id ``web-<op_id>`` is quoted, replied to and reacted on by nothing); ``seen`` marks a topic's result as read."""
 from __future__ import annotations
 
+import atexit
 import base64
 import dataclasses
 import datetime
@@ -49,14 +50,58 @@ BUTLER = butler_topic_id(CHAT)
 TOKEN = "tok123456789"
 
 
+_SHARED_WEB_SERVER = None
+_SHARED_WEB_ACTIVE = None
+_SHARED_WEB_LOCK = threading.Lock()
+
+
+def _dispatch_shared_web(handler, body):
+    target = _SHARED_WEB_ACTIVE
+    if target is None:
+        handler.send_response(503)
+        handler.send_header("Content-Length", "0")
+        handler.end_headers()
+        return
+    target.handle(handler, body)
+
+
+def _close_shared_web():
+    global _SHARED_WEB_SERVER
+    srv = _SHARED_WEB_SERVER
+    _SHARED_WEB_SERVER = None
+    if srv is not None:
+        srv.__exit__(None, None, None)
+
+
+atexit.register(_close_shared_web)
+
+
 class Web:
     """The page's /openapi: what it was sent, and the outbox rows it hands out."""
 
     def __init__(self, test):
+        global _SHARED_WEB_SERVER, _SHARED_WEB_ACTIVE
         self.upserts, self.acks, self.outbox, self.seen, self.fail = [], [], [], [], 0
         self.uploads = {}  # id -> (meta, [part bytes]): the files the owner uploaded on the page (data contract v21).
-        self.server = LoopbackServer(self.handle, "web-fake").__enter__()
-        test.addCleanup(self.server.__exit__)
+        with _SHARED_WEB_LOCK:
+            if _SHARED_WEB_ACTIVE is None:
+                if _SHARED_WEB_SERVER is None:
+                    _SHARED_WEB_SERVER = LoopbackServer(_dispatch_shared_web, "web-fake").__enter__()
+                _SHARED_WEB_ACTIVE = self
+                self.server = _SHARED_WEB_SERVER
+                self._shared = True
+            else:
+                self._shared = False
+        if self._shared:
+            def release():
+                global _SHARED_WEB_ACTIVE
+                with _SHARED_WEB_LOCK:
+                    if _SHARED_WEB_ACTIVE is self:
+                        _SHARED_WEB_ACTIVE = None
+            test.addCleanup(release)
+        else:
+            self.server = LoopbackServer(self.handle, "web-fake").__enter__()
+            test.addCleanup(self.server.__exit__)
 
     def handle(self, handler, body):
         self.seen.append((handler.command, handler.path, handler.headers.get("Authorization")))
@@ -135,9 +180,11 @@ class FakeApp:
 
 
 class WebCase(Case):
+    _web_class = Web
+
     def setUp(self):
         super().setUp()
-        self.web = Web(self)
+        self.web = self._web_class(self)
         key = self.state / "key.txt"
         key.write_text(KEY + "\n")
         config = self.state / "web.json"

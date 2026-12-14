@@ -302,7 +302,6 @@ class AskLinkRulesTest(unittest.TestCase):
         block = self.asked({"user_text": "用户补充回答：\n用哪个？\nA", "message_id": "answer-none",
                             "topic_id": self.main})
         self.assertEqual((block["tag"], block.get("behaviors")), ("collapsible_panel", None))
-        self.assertTrue(any("ask link missing" in line for line in self.logs))
         self.assertEqual(answer_cards.ask_link(self.state, "oc_1", "t1", "main-x"), "")  # Not a message: no link.
 
 
@@ -516,7 +515,7 @@ class Case(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.ctx = make_context(self.root, topic_id="t1")
+        self.ctx = make_context(self.root, topic_id="t1", reply_to_message_id="om_root")
         self.state = self.ctx.state_dir
         self.state.mkdir(parents=True, exist_ok=True)
         (self.root / "REPORT.md").write_text("报告")

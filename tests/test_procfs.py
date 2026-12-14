@@ -13,6 +13,7 @@ from covey.core import procfs
 from covey.core.process import process_identity
 
 
+@unittest.skipUnless(Path("/proc/self").is_dir(), "Linux /proc only")
 class StatTests(unittest.TestCase):
     def test_this_process(self):
         stat = procfs.stat(os.getpid())

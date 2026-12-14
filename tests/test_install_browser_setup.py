@@ -139,7 +139,7 @@ class SlowDownloadTest(unittest.TestCase):
 
 class SystemBrowserTest(unittest.TestCase):
     def test_a_named_executable_on_path_is_used(self):
-        with exec_tempdir() as tmp:
+        with exec_tempdir() as tmp, mock.patch.object(bs, "MAC_BROWSERS", ()):
             exe = Path(tmp) / "google-chrome"
             exe.write_text("#!/bin/sh\n")
             exe.chmod(0o755)

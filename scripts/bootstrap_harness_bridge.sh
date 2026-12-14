@@ -36,5 +36,5 @@ python3 -B "$ROOT/bin/covey_service.py" launch \
   --state-dir "$STATE_DIR" --workdir "$WORKDIR" --profile "$PROFILE" \
   -- "$(command -v python3)" -B "$ROOT/bin/covey_bridge.py" --harness unified \
   --state-dir "$STATE_DIR" --workdir "$WORKDIR" --profile "$PROFILE" --app-id "$APP_ID" \
-  --sandbox danger-full-access "${EXTRA[@]}"
+  --sandbox danger-full-access "${EXTRA[@]+"${EXTRA[@]}"}"
 python3 -B "$ROOT/bin/covey_service.py" status --state-dir "$STATE_DIR"

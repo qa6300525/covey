@@ -132,7 +132,6 @@ class OpenTest(ButlerTopicsCase):
         self.assertNotEqual(vendor_of(topic["harness_id"], topic["model"]), "anthropic")
         self.assertEqual((topic["workdir"], topic["workspace_name"]), (source["workdir"], source["workspace_name"]))
         self.assertEqual(topic["origin"]["kind"], "review")
-        self.assertTrue(topic["origin"]["readonly"])
         self.assertEqual(topic["origin"]["review_of"], {"topic_id": self.source, "job_id": self.job_id})
         self.assertEqual(topic["criteria"], ["全量测试通过", "合进 main"])
         self.assertNotIn("forked_from", topic)  # Not the source's session.

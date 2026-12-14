@@ -93,24 +93,32 @@ class PolicySourceTests(unittest.TestCase):
             self.assertEqual(read_json(root / 'policy-source-state.json')['cursor'], {'offset': 7})
 
     def test_source_killed_by_signal_or_at_shutdown_is_not_a_failure(self):
+        import signal
         import threading
-        for command, stopping, failed in ((['/bin/sh', '-c', 'kill -TERM $$'], False, False),
-                                          (['/bin/sh', '-c', 'kill -INT $$'], False, False),
-                                          (['/bin/sh', '-c', 'kill -HUP $$'], False, False),
-                                          (['/bin/sh', '-c', 'kill -KILL $$'], False, True),
-                                          (['/bin/sh', '-c', 'kill -SEGV $$'], False, True),
-                                          (['/bin/sh', '-c', 'kill -KILL $$'], True, False),
-                                          (['/bin/sh', '-c', 'exit 1'], True, False),
-                                          (['/bin/sh', '-c', 'exit 1'], False, True)):
-            with tempfile.TemporaryDirectory() as tmp:
-                write_json(Path(tmp) / 'policy-source.json', {'command': command})
-                runtime = SimpleNamespace(shutdown=threading.Event(), log=mock.Mock())
-                if stopping:
-                    runtime.shutdown.set()
-                policy_guard.tick(SimpleNamespace(apps={}, runtime=runtime), SimpleNamespace(state_dir=Path(tmp)))
-                state = Path(tmp) / 'policy-source-state.json'
-                self.assertEqual(state.exists(), failed, command)
-                self.assertEqual(runtime.log.called, failed, command)
+        prev_hup = signal.getsignal(signal.SIGHUP) if hasattr(signal, "SIGHUP") else None
+        if prev_hup is not None:
+            signal.signal(signal.SIGHUP, signal.SIG_DFL)
+        try:
+            for command, stopping, failed in ((['/bin/sh', '-c', 'kill -TERM $$'], False, False),
+                                              (['/bin/sh', '-c', 'kill -INT $$'], False, False),
+                                              (['/bin/sh', '-c', 'kill -HUP $$'], False, False),
+                                              (['/bin/sh', '-c', 'kill -KILL $$'], False, True),
+                                              (['/bin/sh', '-c', 'kill -SEGV $$'], False, True),
+                                              (['/bin/sh', '-c', 'kill -KILL $$'], True, False),
+                                              (['/bin/sh', '-c', 'exit 1'], True, False),
+                                              (['/bin/sh', '-c', 'exit 1'], False, True)):
+                with tempfile.TemporaryDirectory() as tmp:
+                    write_json(Path(tmp) / 'policy-source.json', {'command': command})
+                    runtime = SimpleNamespace(shutdown=threading.Event(), log=mock.Mock())
+                    if stopping:
+                        runtime.shutdown.set()
+                    policy_guard.tick(SimpleNamespace(apps={}, runtime=runtime), SimpleNamespace(state_dir=Path(tmp)))
+                    state = Path(tmp) / 'policy-source-state.json'
+                    self.assertEqual(state.exists(), failed, command)
+                    self.assertEqual(runtime.log.called, failed, command)
+        finally:
+            if prev_hup is not None:
+                signal.signal(signal.SIGHUP, prev_hup)
 
 
 class ToleratedRefusalLineTests(unittest.TestCase):

@@ -3,10 +3,15 @@ and of the company extension (its tests/test_maso_structure.py)."""
 from __future__ import annotations
 
 import ast
+from pathlib import Path
 
 from support import REPO
+from support import source_cache
 
 PACKAGE = REPO / "covey"
+
+_IMPORTS_CACHE: dict[tuple[str, int, int, bool], list[tuple[str, str | None, int]]] = {}
+_LOAD_TIME_CACHE: dict[tuple[str, int, int], list[tuple[str, int]]] = {}
 
 
 def module_name(path):
@@ -17,7 +22,13 @@ def module_name(path):
 def imports(path, *, type_checking=False):
     """(module, imported name or None, line) of each absolute import in ``path``, inside functions too;
     without what ``if TYPE_CHECKING:`` imports unless ``type_checking``."""
-    tree = ast.parse(path.read_text())
+    p = Path(path)
+    st = p.stat()
+    key = (str(p.resolve()), st.st_mtime_ns, st.st_size, bool(type_checking))
+    cached = _IMPORTS_CACHE.get(key)
+    if cached is not None:
+        return list(cached)
+    tree = source_cache.parse_ast(p)
     skipped = set() if type_checking else {id(node) for block in ast.walk(tree) if isinstance(block, ast.If)
                                             and "TYPE_CHECKING" in ast.unparse(block.test) for node in ast.walk(block)}
     found = []
@@ -28,14 +39,16 @@ def imports(path, *, type_checking=False):
             found += [(alias.name, None, node.lineno) for alias in node.names]
         elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
             found += [(node.module, alias.name, node.lineno) for alias in node.names]
-    return found
+    _IMPORTS_CACHE[key] = found
+    return list(found)
 
 
 def imported_modules(source, package):
-    """(module, line) of every import in ``source``, a module of ``package``: relative ones resolved, inside
-    functions and under ``if TYPE_CHECKING:`` too; ``from a.b import c`` is a.b.c below the top two levels."""
+    """(module, line) of every import in ``source`` (str text or Path), a module of ``package``: relative ones resolved,
+    inside functions and under ``if TYPE_CHECKING:`` too; ``from a.b import c`` is a.b.c below the top two levels."""
+    tree = source_cache.parse_ast(source) if isinstance(source, Path) else ast.parse(source)
     found = []
-    for node in ast.walk(ast.parse(source)):
+    for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             found += [(alias.name, node.lineno) for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
@@ -53,6 +66,12 @@ def load_time_imports(path):
     """(module, line) of each absolute import ``path`` runs when it is imported: in its body and the if, with and try
     blocks there, not in functions or classes, not under ``if TYPE_CHECKING:`` and not in a try whose handlers catch
     a failed import (ImportError, ModuleNotFoundError, Exception or a bare except)."""
+    p = Path(path)
+    st = p.stat()
+    key = (str(p.resolve()), st.st_mtime_ns, st.st_size)
+    cached = _LOAD_TIME_CACHE.get(key)
+    if cached is not None:
+        return list(cached)
     found = []
 
     def walk(body, guarded):
@@ -73,5 +92,6 @@ def load_time_imports(path):
             elif isinstance(node, ast.With):
                 walk(node.body, guarded)
 
-    walk(ast.parse(path.read_text(encoding="utf-8")).body, False)
-    return found
+    walk(source_cache.parse_ast(p).body, False)
+    _LOAD_TIME_CACHE[key] = found
+    return list(found)

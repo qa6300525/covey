@@ -28,7 +28,7 @@ class FinalDeliveryHarness:
         self.ctx = make_context(root, profile=None, state_dir=root / ".state")
         self.app = SimpleNamespace(
             # Every backend reports structured events: the worker gives each turn a trace.
-            harness=SimpleNamespace(spec=SimpleNamespace(title="Harness", idempotency_prefix="unit"), voice=None,
+            harness=SimpleNamespace(spec=SimpleNamespace(name="unit", title="Harness", idempotency_prefix="unit"), voice=None,
                                     backend=SimpleNamespace(
                                         capabilities=lambda _ctx: HarnessCapabilities())),
             runtime=SimpleNamespace(log=lambda _message: None),

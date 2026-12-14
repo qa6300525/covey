@@ -210,7 +210,7 @@ class CallSitesTest(Env):
         env = SimpleNamespace(state_dir=str(self.state))
         write_job(self.state, "main-1", chat_id=CHAT, topic_id=butler_topic_id(CHAT), job_id=1, status="running",
                   message_id="om_ask")
-        request = SimpleNamespace(job_key="main-1")
+        request = SimpleNamespace(job_key="main-1", args={})
         with mock.patch.object(butler_topics.butler, "enabled", return_value=True):
             self.assertEqual(butler_topics.place(env, request, CHAT), ("om_ask", False))  # Unknown, or slot 0's.
             remember_topic_message(self.state, track_topic_id(CHAT, 2), CHAT, "om_ask")

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 import unittest
@@ -67,6 +68,9 @@ def alive(pid):
         os.kill(pid, 0)
     except OSError:
         return False
+    if not Path("/proc").is_dir():
+        out = subprocess.run(["ps", "-o", "state=", "-p", str(pid)], capture_output=True, text=True)
+        return out.returncode == 0 and bool(out.stdout.strip()) and not out.stdout.strip().startswith("Z")
     try:  # A zombie is gone for our purpose.
         return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
     except OSError:

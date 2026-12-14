@@ -7,6 +7,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import re
 import time
 from types import SimpleNamespace
 from unittest import mock
@@ -873,7 +874,7 @@ class ToolTest(UpCase):
         sent = steer.call_args.args[2]
         self.assertIn("主人触发的一轮，不是自动唤醒", sent)
         self.assertIn("先别动订单表，只做用户表", sent)
-        self.assertIn("主人原话：\n> " + LONG, sent)
+        self.assertRegex(sent, r"主人原话(?:（\d\d:\d\d）)?：\n> " + re.escape(LONG))
         app.runtime.unregister_reply_job(job)
         answer = self.call("project_send", "send2", pid="迁", text="那就继续")
         self.assertFalse(answer["ok"])  # No project named that.

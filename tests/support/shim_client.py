@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 
 from support import REPO
+from support.shim_runner import FAST_COMMANDS, live_pids, run_shared
 
 SHIM = REPO / "covey" / "core" / "device_shim.py"
 
@@ -118,6 +119,9 @@ class DeviceShim:
             if os.environ.get(key):
                 self.env[key] = os.environ[key]
 
+    def close_helper(self) -> None:
+        pass
+
     @property
     def tasks_root(self) -> Path:
         return self.home / ".covey" / "tasks" / self.hub
@@ -135,9 +139,18 @@ class DeviceShim:
         if cmd in ("spawn", "attach", "send", "status", "stop", "reap") and "pgid" not in fields:
             fields.setdefault("hub", self.hub)
         stdin = json.dumps(fields).encode() + b"\n" + (data + b"\n" if cmd == "put" else b"")
-        done = subprocess.run(self.argv(cmd), input=stdin, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, env=self.env, timeout=client_timeout, start_new_session=True)
-        out = done.stdout
+        out, code, stderr = None, 0, b""
+        if cmd in FAST_COMMANDS:
+            try:
+                res = run_shared(self.shim, self.env, cmd, stdin, client_timeout)
+            except TimeoutError:
+                raise subprocess.TimeoutExpired(self.argv(cmd), client_timeout)
+            if res is not None:
+                code, out, stderr = res
+        if out is None:
+            done = subprocess.run(self.argv(cmd), input=stdin, stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, env=self.env, timeout=client_timeout, start_new_session=True)
+            out, code, stderr = done.stdout, done.returncode, done.stderr
         hi_line, _, rest = out.partition(b"\n")
         head_line, _, body = rest.partition(b"\n")
         head = json.loads(head_line) if head_line else {}
@@ -145,7 +158,7 @@ class DeviceShim:
             body = body[:head["len"]]
         if cmd == "spawn" and fields.get("task"):
             self.tasks.append(fields["task"])
-        return Reply(head, body, json.loads(hi_line), done.returncode, done.stderr)
+        return Reply(head, body, json.loads(hi_line), code, stderr)
 
     def spawn(self, task, argv, **fields) -> Reply:
         fields.setdefault("cwd", str(self.home))
@@ -172,6 +185,7 @@ class DeviceShim:
 
     def stray_processes(self) -> list[int]:
         """Processes of this device still running: any whose command line or environment names its HOME."""
+        ignore = {os.getpid()} | live_pids()
         if not Path("/proc").is_dir():
             mine_str, found = str(self.home), []
             try:
@@ -183,14 +197,14 @@ class DeviceShim:
                 if len(parts) < 3 or not parts[0].isdigit():
                     continue
                 pid, state, cmd = int(parts[0]), parts[1], parts[2]
-                if pid == os.getpid() or state.startswith(("Z", "X")):
+                if pid in ignore or state.startswith(("Z", "X")):
                     continue
                 if mine_str in cmd:
                     found.append(pid)
             return found
         mine, found = str(self.home).encode(), []
         for entry in Path("/proc").iterdir():
-            if not entry.name.isdigit() or int(entry.name) == os.getpid():
+            if not entry.name.isdigit() or int(entry.name) in ignore:
                 continue
             try:
                 state = (entry / "stat").read_text().rsplit(")", 1)[1].split()[0]
@@ -211,6 +225,7 @@ class DeviceShim:
                 self.call("reap", task=task, grace=grace, client_timeout=30)
             except (subprocess.SubprocessError, ValueError):
                 pass
+        self.close_helper()
         deadline = time.time() + 3
         while self.stray_processes() and time.time() < deadline:
             time.sleep(0.1)

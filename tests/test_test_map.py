@@ -345,10 +345,24 @@ class SelectionTest(unittest.TestCase):
         present = {(rev, path): "x = 1\n" for path in paths for rev in (None, "HEAD")}
         picked, full, _ = selected(MAPPED, dict.fromkeys(paths), present)
         self.assertEqual((picked, full), ({"test_a", "test_b", "test_c", "test_test_map"}, []))
-        unknown = ["tests/support/world.py", "covey/new.py", "tests/fixtures/new.json"]
+        unknown = ["tests/support/world.py", "covey/new.py", "tests/fixtures/new.json", "Makefile", "web/new.ts"]
         present = {(rev, path): "x = 1\n" for path in unknown for rev in (None, "HEAD")}
         _, full, _ = selected(MAPPED, dict.fromkeys(unknown), present)
-        self.assertEqual(full, ["covey/new.py", "tests/fixtures/new.json", "tests/support/world.py"])
+        self.assertEqual(full, ["Makefile", "web/new.ts"])
+
+    def test_a_path_the_map_does_not_know_takes_what_ran_files_of_its_nearest_mapped_folder(self):
+        data = a_map({"web/client/src/a.ts": {"": ["test_a"]}, "web/client/b.css": {"": ["test_b"]},
+                      "formal/Model.lean": {"": ["test_c"]}, "covey/app/x.py": {"helper": ["test_c"]}})
+        cases = (("web/client/src/lib/new.ts", {"test_a"}, "web/client/src/"),
+                 ("web/client/other/new.mjs", {"test_a", "test_b"}, "web/client/"),
+                 ("formal/Other.lean", {"test_c"}, "formal/"))
+        for path, wanted, folder in cases:
+            with self.subTest(path=path):
+                present = {(rev, path): "x\n" for rev in (None, "HEAD")}
+                picked, full, err = selected(data, {path: None}, present)
+                self.assertEqual((picked, full), (wanted, []))
+                self.assertIn(f"ran or read files under {folder}", err)
+        self.assertEqual(selected(data, {"README.txt": None}, {(None, "README.txt"): "x\n"})[1], ["README.txt"])
 
     def test_a_support_file_maps_by_function_and_its_whole_file_reaches_through_support(self):
         data = a_map({"tests/support/world.py": {"helper": ["test_a"], "Card.render": ["test_b"]}})
@@ -384,7 +398,7 @@ class SelectionTest(unittest.TestCase):
         added = {(None, path): text}
         self.assertEqual(selected(data, {path: None}, added, tested)[:2], ({"test_c"}, []))  # Through support.
         self.assertEqual(selected(data, {path: None}, added, importer)[:2], ({"test_b"}, []))
-        self.assertEqual(selected(data, {path: None}, added, {path: text})[:2], (set(), [path]))
+        self.assertEqual(selected(data, {path: None}, added, {path: text})[:2], ({"test_b"}, []))  # Its folder's.
         kept = {**added, ("HEAD", path): text}  # Not new (an import-only module): both.
         self.assertEqual(selected(data, {path: None}, kept, tested)[:2], ({"test_b", "test_c"}, []))
 
@@ -1221,6 +1235,112 @@ class ProveTest(unittest.TestCase):
         self.assertEqual(len(outputs[2][1].splitlines()), 4)
         self.assertEqual(outputs[1][0], 2)
         self.assertIn("no test added or changed", outputs[1][1])
+
+
+class PersistentWorkerAndHostTest(unittest.TestCase):
+    """Persistent worker pool reuse, crash recovery, parent-death pipe self-termination, suite cache, and test_host slots."""
+
+    def test_persistent_worker_runs_multiple_modules_and_recovers_from_crash(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            (root / "test_pool_a.py").write_text(textwrap.dedent("""\
+                import os, unittest
+                class A(unittest.TestCase):
+                    def test_ok(self):
+                        self.assertEqual(1 + 1, 2)
+                        os.environ["POOL_BLEED_CHECK"] = "leaked"
+            """))
+            (root / "test_pool_b.py").write_text(textwrap.dedent("""\
+                import os, unittest
+                class B(unittest.TestCase):
+                    def test_clean_env(self):
+                        self.assertNotIn("POOL_BLEED_CHECK", os.environ)
+            """))
+            (root / "test_pool_boom.py").write_text(textwrap.dedent("""\
+                import os, unittest
+                class Boom(unittest.TestCase):
+                    def test_die(self):
+                        os._exit(7)
+            """))
+            env = {"PYTHONPATH": str(root)}
+            with mock.patch.dict(os.environ, env), redirect_stderr(io.StringIO()):
+                result, reports = test_map.run_modules(
+                    ["test_pool_a", "test_pool_boom", "test_pool_b"], 1, {"ledger": None}, None, isolated=False)
+            self.assertEqual(result.testsRun, 3)
+            self.assertEqual(result.failures, [])
+            self.assertEqual(len(result.errors), 1)
+            self.assertIn("test_pool_boom", result.errors[0][0].id())
+            self.assertIsNotNone(reports["test_pool_a"]["seconds"])
+            self.assertIsNotNone(reports["test_pool_b"]["seconds"])
+            self.assertIsNone(reports["test_pool_boom"]["seconds"])
+
+    def test_child_self_terminates_when_parent_pipe_eof(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            pid_file = root / "child.pid"
+            (root / "test_sleep_guard.py").write_text(textwrap.dedent(f"""\
+                import os, time, unittest
+                from pathlib import Path
+                class S(unittest.TestCase):
+                    def test_wait(self):
+                        Path({str(pid_file)!r}).write_text(str(os.getpid()))
+                        time.sleep(60)
+            """))
+            guard_r, guard_w = os.pipe()
+            os.set_inheritable(guard_r, True)
+            env = dict(os.environ, PYTHONPATH=str(root), **{test_map.PARENT_GUARD_ENV: str(guard_r)})
+            proc = subprocess.Popen(
+                [sys.executable, "-B", str(REPO / "scripts" / "test_map.py"), "child", "test_sleep_guard", str(root / "out.jsonl")],
+                cwd=REPO, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                start_new_session=True, pass_fds=(guard_r,))
+            os.close(guard_r)
+            try:
+                deadline = time.monotonic() + 10
+                while not pid_file.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(pid_file.exists(), "child did not reach test body in time")
+                # Closing write end simulates parent crash/SIGKILL.
+                os.close(guard_w)
+                guard_w = -1
+                code = proc.wait(timeout=10)
+                self.assertNotEqual(code, 0)
+            finally:
+                if guard_w >= 0:
+                    os.close(guard_w)
+                if proc.poll() is None:
+                    test_map.kill_group(proc)
+                    proc.wait(timeout=5)
+
+    def test_host_slot_acquires_and_releases_cross_platform(self):
+        test_host = test_map.test_host
+        self.assertGreaterEqual(test_host.cores(), 1)
+        self.assertGreaterEqual(test_host.JOBS, 1)
+        self.assertLessEqual(test_host.JOBS, test_host.MOST_JOBS)
+        with tempfile.TemporaryDirectory() as slot_root:
+            with mock.patch.object(test_host, "slots_dir", return_value=Path(slot_root)), \
+                    mock.patch.object(test_host, "SLOTS", 2), \
+                    mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop(test_host.SLOT_ENV, None)
+                with test_host.slot() as s1:
+                    self.assertIn(s1, (0, 1))
+                    with test_host.slot() as s2:
+                        self.assertIn(s2, (0, 1))
+                        self.assertNotEqual(s1, s2)
+
+    def test_suite_state_cache_matches_exact_discovery(self):
+        with tempfile.TemporaryDirectory() as root:
+            cache = Path(root) / "suite-cache.json"
+            with mock.patch.object(test_map, "_suite_cache_path", return_value=cache), \
+                    mock.patch.object(test_map, "test_modules", return_value=["test_privacy_check", "test_glossary"]), \
+                    mock.patch.dict(os.environ, {"BRIDGE_TESTS_SLOW": ""}):
+                _, exact = test_map.suite_state(exact=True)
+                _, cold = test_map.suite_state(exact=False)
+                _, warm = test_map.suite_state(exact=False)
+            self.assertEqual(cold["modules"], exact["modules"])
+            self.assertEqual(warm["modules"], exact["modules"])
+            self.assertEqual(cold["tests"], exact["tests"])
+            self.assertEqual(warm["tests"], exact["tests"])
+            self.assertTrue(cache.exists())
 
 
 if __name__ == "__main__":
