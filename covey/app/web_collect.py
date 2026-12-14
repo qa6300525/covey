@@ -57,8 +57,8 @@ EXTRA_TURNS = 20  # The newest turns of a topic that get their process and plan;
 STEPS_SECONDS = 7 * 86400  # A turn that ended more than this long ago goes without its process (``steps``); its plan, figures and words stay.
 FIGURES_KEPT = 1024  # Ended turns whose figures are remembered (a few numbers each).
 # The caches go oldest first, a quarter at a time, never all at once (``Shared.keep``).
-HISTORY_KEPT = 64  # Topics whose history lines are kept (Collector.rows).
-EXTRA_KEPT = 128  # Ended turns whose process and plan are kept (Collector.ended_extras).
+HISTORY_KEPT = 512  # Topics whose history lines are kept (Collector.rows): preserves single-pass zero-reread invariant.
+EXTRA_KEPT = 1024  # Ended turns whose process and plan are kept (Collector.ended_extras): preserves single-pass zero-reread.
 HOT_PRINTS_KEPT = 64  # Bounded hot-topic payload cache.
 PRINTS_KEPT = 512  # Bounded pass-input fingerprint cache.
 FILES_GOING, FILES_SETTLED = 15.0, 300.0  # Seconds a turn's 产物 are kept before they are read again: while one goes up, and after.

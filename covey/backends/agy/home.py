@@ -77,7 +77,12 @@ def workspace_needs_pico_plugins(workdir) -> bool:
             return True
         if (root / ".gemini" / "config" / "plugins").is_dir():
             return True
-        for gradle in ("settings.gradle", "settings.gradle.kts", "build.gradle", "build.gradle.kts"):
+        gradle_files = (
+            "settings.gradle", "settings.gradle.kts",
+            "build.gradle", "build.gradle.kts",
+            "app/build.gradle", "app/build.gradle.kts",
+        )
+        for gradle in gradle_files:
             path = root / gradle
             if path.is_file():
                 with path.open("r", encoding="utf-8", errors="ignore") as handle:

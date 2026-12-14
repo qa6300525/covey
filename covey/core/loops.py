@@ -121,10 +121,12 @@ def supervised(runtime, name, target, *args):
                     last_started_at=started_wall,
                 )
                 if getattr(target, "_run_once", False):
+                    thread._run_once_done = True
                     break
             if runtime.shutdown.wait(delay):
                 break
     thread = threading.Thread(target=run, name=name, daemon=True)
+    thread._run_once_done = False
     thread.start()
     return thread
 

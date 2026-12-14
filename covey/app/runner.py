@@ -47,7 +47,9 @@ def warm_records(state_dir):
         try:
             for folder in (jobs_dir(state_dir), state_dir / "questions"):
                 store = directory_store(folder)
-                store.set_max_records(RUNNER_RECORDS_MAX)
+                set_max = getattr(store, "set_max_records", None)
+                if callable(set_max):
+                    set_max(RUNNER_RECORDS_MAX)
                 store.catch_up()
         except Exception as exc:  # A later foreground query can warm the store again.
             logging.getLogger(__name__).warning("runner record warmup failed: %s", type(exc).__name__)
@@ -166,16 +168,16 @@ def _await(args, directory):
     builds its Bridge while the Bridge writes the job's card and record, then waits; the handoff is None when no
     job came. Otherwise the handoff is already in the run directory."""
     if not args.await_handoff:
-        return read_steady(directory / HANDOFF), None  # Written by the Bridge just before it started this process.
+        return read_steady(directory / HANDOFF), False  # Written by the Bridge just before it started this process.
     # Prestart imports and index metadata catch-up run while waiting for handoff; single-harness gateway is built
     # once handoff names the job's harness so unused backends are never instantiated.
     warm_records(directory.parents[1])  # run_dir: <state>/runs/<job>/
-    return runner_spawn.await_handoff(directory, args.await_handoff), None
+    return runner_spawn.await_handoff(directory, args.await_handoff), True
 
 
-def _build(handoff, early, directory) -> _Setup:
-    """The handed-off job ready to run here: this runner registered first, its Bridge (the early one when it runs
-    the same script), timing, the context, the job loaded and registered, SIGTERM interrupting it."""
+def _build(handoff, prestarted, directory) -> _Setup:
+    """The handed-off job ready to run here: this runner registered first, its single-harness Bridge, timing,
+    the context, the job loaded and registered, SIGTERM interrupting it."""
     fields = handoff["job"]["fields"]
     me = (directory, os.getpid(), Path(__file__).resolve().parents[2], fields.get("job_id"), fields.get("message_id", ""),
           handoff["harness"])
@@ -184,21 +186,18 @@ def _build(handoff, early, directory) -> _Setup:
     # Bridge's read of it fail on ByteFuse, and the Bridge took this runner for dead (T740).
     if not runner_spawn.registered(*me):
         runner_spawn.register_runner(*me)
-    if early is None:
+    if not prestarted:
         warm_records(directory.parents[1])
-    if early is not None and early[0] == handoff["script_path"]:
-        gateway = early[1]
-    else:
-        gateway = UnifiedBridgeApp(
-            script_path=Path(handoff["script_path"]),
-            task_runner=True,
-            only_harness=handoff.get("harness"),
-        )
+    gateway = UnifiedBridgeApp(
+        script_path=Path(handoff["script_path"]),
+        task_runner=True,
+        only_harness=handoff.get("harness"),
+    )
     previous_timing = timing.configure(gateway.runtime.log)  # Millisecond timing lines (core/timing.py).
     # This runner's start, from the bridge writing its handoff to its first Feishu call, on any thread.
     started = timing.begin("runner", started=timing.at(handoff["created_at"]) if handoff.get("created_at") else None,
                            process=True, until_call=True, job=f"#{fields.get('job_id')}", harness=handoff["harness"],
-                           **({"prestarted": "yes"} if early is not None else {}))
+                           **({"prestarted": "yes"} if prestarted else {}))
     timing.mark("app")
     gateway.runtime.runner = runner_ipc.RunnerLink(directory)
     ctx = gateway.build_context(gateway.build_parser().parse_args(handoff["argv"]))

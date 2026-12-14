@@ -111,18 +111,20 @@ class SqliteFtsSearchTest(unittest.TestCase):
         self.assertEqual(butler_search.ButlerSearch(self.env).warm(), 1)
         self.assertTrue((self.state / search_index.DB_FILENAME).is_file())
 
-        # Simulate Bridge restart: clear in-memory _checkpoints and verify warm() hydrates from SQLite with 0 checkpoint file reads!
+        # Simulate Bridge restart: clear in-memory _checkpoints and verify warm() stays lazy (0 disk reads, empty LRU),
+        # while FTS5 search hydrates matching checkpoints on demand from SQLite with 0 disk checkpoint reads!
         butler_search._checkpoints.clear()
         with mock.patch.object(butler_search, "read_checkpoint", side_effect=AssertionError("should not read disk checkpoint")):
             self.assertEqual(butler_search.ButlerSearch(self.env).warm(), 1)
-        self.assertIn(str(cp_file), butler_search._checkpoints)
+            self.assertEqual(len(butler_search._checkpoints), 0)
 
-        # Verify FTS5 trigram handles CJK, special FTS syntax tokens ("OR NOT", "*", ":"), and 2-char CJK ("分片")
-        handlers = {**butler_tools.TOOLS, **butler_search.TOOLS}
-        for clue_str in ("账单分片", "分片", "a-b:c*test/report.md", "OR NOT"):
-            res = handlers["topics_search"](self.env, butler_requests.Request("r1", "topics_search", {"clues": [clue_str]}, "m1", 0.0))
-            self.assertTrue(res["ok"], clue_str)
-            self.assertEqual(res["data"]["total"], 1, clue_str)
+            # Verify FTS5 trigram handles CJK, special FTS syntax tokens ("OR NOT", "*", ":"), and 2-char CJK ("分片")
+            handlers = {**butler_tools.TOOLS, **butler_search.TOOLS}
+            for clue_str in ("账单分片", "分片", "a-b:c*test/report.md", "OR NOT"):
+                res = handlers["topics_search"](self.env, butler_requests.Request("r1", "topics_search", {"clues": [clue_str]}, "m1", 0.0))
+                self.assertTrue(res["ok"], clue_str)
+                self.assertEqual(res["data"]["total"], 1, clue_str)
+            self.assertIn(str(cp_file), butler_search._checkpoints)
 
 
 if __name__ == "__main__":

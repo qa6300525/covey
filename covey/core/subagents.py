@@ -44,17 +44,18 @@ MAX_TURNS_SYNCED = 60
 IDLE_WARN_SECONDS = 600  # 10 minutes without new activity
 
 _LOCK = threading.Lock()
+_META_REFRESH_LOCK = threading.Lock()
 _PERSISTED_FILE_CACHE_MAX = 256
 _TOPIC_SYNC_CACHE_MAX = 64
 # Cached rollout line-0 metadata: path_str -> (inode, meta_dict | None)
 _META_CACHE: dict[str, tuple[int, dict[str, Any] | None]] = {}
-# Bounded LRU cache for persisted subagent JSON files: path_str -> ((mtime_ns, size), rec_dict | None)
-_PERSISTED_FILE_CACHE: OrderedDict[str, tuple[tuple[int, int], dict[str, Any] | None]] = OrderedDict()
+# Bounded LRU cache for persisted subagent JSON files: path_str -> ((st_ino, mtime_ns, size), rec_dict | None)
+_PERSISTED_FILE_CACHE: OrderedDict[str, tuple[tuple[int, int, int], dict[str, Any] | None]] = OrderedDict()
 # Lightweight incremental directory index:
-# state_str -> (dir_mtime_ns, {filename: (mtime_ns, size, topic_id, status, started_at, thread_id)}, by_topic_names, active_topics)
+# state_str -> (dir_stamp, {filename: (st_ino, mtime_ns, size, topic_id, status, started_at, thread_id)}, by_topic_names, active_topics)
 _PERSISTED_DIR_CACHE: dict[
     str,
-    tuple[int, dict[str, tuple[int, int, str, str, int, str]], dict[str, list[str]], set[str]],
+    tuple[tuple[int, int], dict[str, tuple[int, int, int, str, str, int, str]], dict[str, list[str]], set[str]],
 ] = {}
 # Cached full rollout parse: path_str -> ((mtime_ns, size), parsed_dict)
 _PARSE_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
@@ -1293,7 +1294,7 @@ def _read_persisted_record(path: Path, st: os.stat_result | None = None) -> dict
         st = st if st is not None else path.stat()
     except OSError:
         return None
-    stamp = (st.st_mtime_ns, st.st_size)
+    stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
     key = str(path)
     with _LOCK:
         cached = _PERSISTED_FILE_CACHE.get(key)
@@ -1311,63 +1312,79 @@ def _read_persisted_record(path: Path, st: os.stat_result | None = None) -> dict
     return dict(rec) if rec is not None else None
 
 
-def _load_persisted_meta(state_dir: Path | str) -> tuple[dict[str, tuple[int, int, str, str, int, str]], dict[str, list[str]], set[str]]:
+def _load_persisted_meta(
+    state_dir: Path | str,
+) -> tuple[dict[str, tuple[int, int, int, str, str, int, str]], dict[str, list[str]], set[str]]:
     """Lightweight incremental index of ``<state_dir>/subagents/*.json``: only changed files are re-read."""
     s_str = str(state_dir)
     sdir = _subagents_dir(state_dir)
     try:
-        dir_mtime_ns = os.stat(sdir).st_mtime_ns
+        dir_st = os.stat(sdir)
+        dir_stamp = (dir_st.st_ino, dir_st.st_mtime_ns)
     except OSError:
         with _LOCK:
             _PERSISTED_DIR_CACHE.pop(s_str, None)
         return {}, {}, set()
     with _LOCK:
         cached = _PERSISTED_DIR_CACHE.get(s_str)
-        if cached is not None and cached[0] == dir_mtime_ns:
+        if cached is not None and cached[0] == dir_stamp:
             return cached[1], cached[2], cached[3]
-        prev_files = dict(cached[1]) if cached is not None else {}
-    try:
-        entries = list(os.scandir(sdir))
-    except OSError:
-        return {}, {}, set()
-    files: dict[str, tuple[int, int, str, str, int, str]] = {}
-    for entry in entries:
-        name = entry.name
-        if not name.endswith(".json") or name.endswith(".turns.json") or name.startswith("."):
-            continue
+    with _META_REFRESH_LOCK:
         try:
-            st = entry.stat()
+            dir_st = os.stat(sdir)
+            dir_stamp = (dir_st.st_ino, dir_st.st_mtime_ns)
         except OSError:
-            continue
-        prev = prev_files.get(name)
-        if prev is not None and prev[0] == st.st_mtime_ns and prev[1] == st.st_size:
-            files[name] = prev
-            continue
-        rec = _read_json(Path(entry.path))
-        if not rec or not rec.get("thread_id"):
-            continue
-        files[name] = (
-            st.st_mtime_ns,
-            st.st_size,
-            str(rec.get("topic_id") or ""),
-            str(rec.get("status") or ""),
-            int(rec.get("started_at") or 0),
-            str(rec.get("thread_id") or ""),
-        )
-    ordered_names = sorted(files, key=lambda n: (files[n][4], files[n][5]))
-    by_topic: dict[str, list[str]] = {}
-    active: set[str] = set()
-    for name in ordered_names:
-        _, _, tid, status, _, _ = files[name]
-        if tid:
-            by_topic.setdefault(tid, []).append(name)
-            if status in ACTIVE_STATUSES:
-                active.add(tid)
-    with _LOCK:
-        if len(_PERSISTED_DIR_CACHE) > 64:
-            _PERSISTED_DIR_CACHE.clear()
-        _PERSISTED_DIR_CACHE[s_str] = (dir_mtime_ns, files, by_topic, active)
-    return files, by_topic, active
+            with _LOCK:
+                _PERSISTED_DIR_CACHE.pop(s_str, None)
+            return {}, {}, set()
+        with _LOCK:
+            cached = _PERSISTED_DIR_CACHE.get(s_str)
+            if cached is not None and cached[0] == dir_stamp:
+                return cached[1], cached[2], cached[3]
+            prev_files = dict(cached[1]) if cached is not None else {}
+        try:
+            entries = list(os.scandir(sdir))
+        except OSError:
+            return {}, {}, set()
+        files: dict[str, tuple[int, int, int, str, str, int, str]] = {}
+        for entry in entries:
+            name = entry.name
+            if not name.endswith(".json") or name.endswith(".turns.json") or name.startswith("."):
+                continue
+            try:
+                st = entry.stat()
+            except OSError:
+                continue
+            prev = prev_files.get(name)
+            if prev is not None and prev[0] == st.st_ino and prev[1] == st.st_mtime_ns and prev[2] == st.st_size:
+                files[name] = prev
+                continue
+            rec = _read_json(Path(entry.path))
+            if not rec or not rec.get("thread_id"):
+                continue
+            files[name] = (
+                st.st_ino,
+                st.st_mtime_ns,
+                st.st_size,
+                str(rec.get("topic_id") or ""),
+                str(rec.get("status") or ""),
+                int(rec.get("started_at") or 0),
+                str(rec.get("thread_id") or ""),
+            )
+        ordered_names = sorted(files, key=lambda n: (files[n][5], files[n][6]))
+        by_topic: dict[str, list[str]] = {}
+        active: set[str] = set()
+        for name in ordered_names:
+            _, _, _, tid, status, _, _ = files[name]
+            if tid:
+                by_topic.setdefault(tid, []).append(name)
+                if status in ACTIVE_STATUSES:
+                    active.add(tid)
+        with _LOCK:
+            if len(_PERSISTED_DIR_CACHE) > 64:
+                _PERSISTED_DIR_CACHE.clear()
+            _PERSISTED_DIR_CACHE[s_str] = (dir_stamp, files, by_topic, active)
+        return files, by_topic, active
 
 
 def list_persisted(state_dir: Path | str, topic_id: str | None = None) -> list[dict[str, Any]]:
@@ -1376,7 +1393,7 @@ def list_persisted(state_dir: Path | str, topic_id: str | None = None) -> list[d
     if topic_id is not None:
         names = by_topic.get(topic_id, ())
     else:
-        names = sorted(files, key=lambda n: (files[n][4], files[n][5]))
+        names = sorted(files, key=lambda n: (files[n][5], files[n][6]))
     out: list[dict[str, Any]] = []
     for name in names:
         rec = _read_persisted_record(sdir / name)

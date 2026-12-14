@@ -289,7 +289,12 @@ class OfflineTest(LinkCase):
     def test_a_device_that_lost_the_task_fails_the_turn_with_its_own_words(self):
         self.link.patience = 10.0
         process = self.agent("--count", "4000", "--delay", "0.05", ctx=self.topic_ctx())
-        self.addCleanup(lambda: os.killpg(process.pgid, signal.SIGKILL))  # Its task directory is gone: reap cannot find it.
+        def cleanup_pgid():
+            try:
+                os.killpg(process.pgid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        self.addCleanup(cleanup_pgid)  # Its task directory is gone: supervisor may self-exit before cleanup.
         self.device.faults.fail(3)
         self.device.kill_attaches()
         shutil_rmtree(self.device.transport.task_dir(process.task))  # What a restart leaves of the task.

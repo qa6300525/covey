@@ -246,19 +246,27 @@ def darwin_memsize():
         return None
 
 
-def darwin_procs(timeout=5.0):
-    """Sample live non-zombie processes on macOS via ps (standard library only)."""
+def _parse_lstart_epoch(tokens):
+    """Parse 5 C-locale ps lstart tokens ('Mon Dec 14 18:21:38 2026') into an immutable integer epoch."""
     try:
-        raw = subprocess.run(['ps', '-axo', 'pid=,ppid=,pgid=,state=,etime=,rss=,comm=,args='],
+        return int(dt.datetime.strptime(' '.join(tokens), '%a %b %d %H:%M:%S %Y').timestamp())
+    except (ValueError, OverflowError):
+        return 0
+
+
+def darwin_procs(timeout=5.0):
+    """Sample live non-zombie processes on macOS via ps using immutable lstart (standard library only)."""
+    env = {**os.environ, 'LC_ALL': 'C'}
+    try:
+        raw = subprocess.run(['ps', '-axww', '-o', 'pid=,ppid=,pgid=,state=,etime=,rss=,lstart=,args='],
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             timeout=timeout).stdout.decode('utf-8', 'replace')
+                             env=env, timeout=timeout).stdout.decode('utf-8', 'replace')
     except (OSError, subprocess.SubprocessError):
         return []
-    now_s = time.time()
     procs = []
     for line in raw.splitlines():
-        parts = line.split(None, 7)
-        if len(parts) < 7:
+        parts = line.split(None, 11)
+        if len(parts) < 12:
             continue
         try:
             pid, ppid, pgrp = int(parts[0]), int(parts[1]), int(parts[2])
@@ -269,14 +277,13 @@ def darwin_procs(timeout=5.0):
         if state == 'Z':
             continue
         age = round(_parse_etime_seconds(parts[4]), 1)
-        args_str = parts[7] if len(parts) > 7 else parts[6]
+        starttime = _parse_lstart_epoch(parts[6:11])
+        args_str = parts[11]
         try:
             argv = shlex.split(args_str)
         except ValueError:
             argv = args_str.split()
-        comm = os.path.basename(argv[0]) if argv and argv[0] else os.path.basename(parts[6])
-        # Quantize approximate start epoch to 5s buckets so (pid, starttime) stays stable across scans.
-        starttime = int((now_s - age) // 5) * 5
+        comm = os.path.basename(argv[0]) if argv and argv[0] else '?'
         procs.append({'pid': pid, 'comm': comm, 'state': state, 'ppid': ppid, 'pgrp': pgrp,
                       'utime': 0, 'stime': 0, 'threads': 1, 'starttime': starttime,
                       'rss': rss_kib * 1024, 'age': age, '_argv': redact_argv(argv)})
@@ -301,28 +308,30 @@ def is_test_orphan_argv(argv):
 def proc_stat(pid):
     if os.path.isdir('/proc'):
         return parse_stat(f'/proc/{pid}/stat', pid)
+    env = {**os.environ, 'LC_ALL': 'C'}
     try:
-        raw = subprocess.run(['ps', '-o', 'ppid=,pgid=,state=,etime=,rss=,comm=,args=', '-p', str(pid)],
+        raw = subprocess.run(['ps', '-ww', '-o', 'ppid=,pgid=,state=,etime=,rss=,lstart=,args=', '-p', str(pid)],
                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                             timeout=2.0).stdout.decode('utf-8', 'replace').strip()
+                             env=env, timeout=2.0).stdout.decode('utf-8', 'replace').strip()
     except (OSError, subprocess.SubprocessError):
         return None
-    parts = raw.split(None, 6)
-    if len(parts) < 6:
+    parts = raw.split(None, 10)
+    if len(parts) < 11:
         return None
     try:
         ppid, pgrp, rss_kib = int(parts[0]), int(parts[1]), int(parts[4])
     except ValueError:
         return None
     age = round(_parse_etime_seconds(parts[3]), 1)
-    args_str = parts[6] if len(parts) > 6 else parts[5]
+    starttime = _parse_lstart_epoch(parts[5:10])
+    args_str = parts[10]
     try:
         argv = shlex.split(args_str)
     except ValueError:
         argv = args_str.split()
-    comm = os.path.basename(argv[0]) if argv and argv[0] else os.path.basename(parts[5])
+    comm = os.path.basename(argv[0]) if argv and argv[0] else '?'
     return {'pid': pid, 'comm': comm, 'state': parts[2][:1], 'ppid': ppid, 'pgrp': pgrp,
-            'utime': 0, 'stime': 0, 'threads': 1, 'starttime': int((time.time() - age) // 5) * 5,
+            'utime': 0, 'stime': 0, 'threads': 1, 'starttime': starttime,
             'rss': rss_kib * 1024, 'age': age, '_argv': redact_argv(argv)}
 
 
@@ -920,11 +929,19 @@ class Guard:
         path = self.save_capture(cap, st['comm'])
         self.record('kill', rule, st, {'result': outcome['result'], 'capture': path, 'cmd': cap['cmd']})
         if outcome['result'] == 'not_enabled':
-            title = ('【内存看门狗】发现失控搜索进程，没有终止（本机没有开启终止）' if rule == 'search_rss'
-                     else '【内存看门狗】发现输出已无人读取的孤儿搜索进程，没有终止（本机没有开启终止）')
+            if rule == 'search_rss':
+                title = '【内存看门狗】发现失控搜索进程，没有终止（本机没有开启终止）'
+            elif rule == 'test_orphan':
+                title = '【内存看门狗】发现残留孤儿测试进程，没有终止（本机没有开启终止）'
+            else:
+                title = '【内存看门狗】发现输出已无人读取的孤儿搜索进程，没有终止（本机没有开启终止）'
         else:
-            title = ('【内存看门狗】已终止失控搜索进程' if rule == 'search_rss'
-                     else '【内存看门狗】已回收孤儿搜索进程（输出管道已无人读取）') + f'（{outcome["result"]}）'
+            if rule == 'search_rss':
+                title = f'【内存看门狗】已终止失控搜索进程（{outcome["result"]}）'
+            elif rule == 'test_orphan':
+                title = f'【内存看门狗】已回收残留孤儿测试进程（{outcome["result"]}）'
+            else:
+                title = f'【内存看门狗】已回收孤儿搜索进程（输出管道已无人读取）（{outcome["result"]}）'
         self.alert(rule, title + '\n' + self.describe(st, cap, path), st, cap['task_dir'])
 
     def orphan_due(self, st, memo):

@@ -299,6 +299,10 @@ class DarwinAndTestOrphanTests(unittest.TestCase):
         self.assertEqual(memguard._parse_size_bytes('512 KB'), 512 * 1024)
         self.assertEqual(memguard._parse_size_bytes('8045 MB'), 8045 * memguard.MIB)
         self.assertEqual(memguard._parse_size_bytes('1.5 GB'), int(1.5 * memguard.GIB))
+        epoch = memguard._parse_lstart_epoch(['Mon', 'Dec', '14', '18:21:38', '2026'])
+        self.assertIsInstance(epoch, int)
+        self.assertGreater(epoch, 1700000000)
+        self.assertEqual(memguard._parse_lstart_epoch(['bad', 'tokens']), 0)
 
     def test_test_orphan_argv_matches_only_test_workers_and_protects_live_services(self):
         self.assertTrue(memguard.is_test_orphan_argv(['python3', 'scripts/test_map.py', 'child', 'test_health']))
@@ -329,6 +333,30 @@ class DarwinAndTestOrphanTests(unittest.TestCase):
                 self.assertIn('默认仅告警不终止', alert['text'])
             finally:
                 guard.writer.stop(timeout=2)
+
+    def test_kill_uses_distinct_title_for_test_orphan_rule(self):
+        for kill_enabled, expected in (
+            (False, '【内存看门狗】发现残留孤儿测试进程，没有终止（本机没有开启终止）'),
+            (True, '【内存看门狗】已回收残留孤儿测试进程（killed）'),
+        ):
+            with tempfile.TemporaryDirectory() as td:
+                cfg = {**memguard.DEFAULTS, 'data_dir': td, 'kill_enabled': kill_enabled}
+                guard = memguard.Guard(cfg)
+                try:
+                    st = {'pid': 999998, 'comm': 'python3', 'state': 'S', 'ppid': 1, 'pgrp': 999998,
+                          'starttime': 1700000100, 'rss': 50 * memguard.MIB, 'age': 600.0,
+                          '_argv': ['python3', 'scripts/test_map.py', 'child', 'test_health']}
+                    with mock.patch.object(memguard, 'proc_stat', return_value=st), \
+                            mock.patch.object(memguard, 'wait_gone', return_value=True), \
+                            mock.patch('os.kill') as fake_kill:
+                        guard.kill(st, 'test_orphan', {'ppid': 1}, {}, {'limit': None})
+                    guard.writer.stop(timeout=5)
+                    [outbox] = list((Path(td) / 'outbox').glob('*.json'))
+                    alert = json.loads(outbox.read_text())
+                    self.assertTrue(alert['text'].startswith(expected), alert['text'])
+                    self.assertEqual(fake_kill.called, kill_enabled)
+                finally:
+                    guard.writer.stop(timeout=2)
 
     @unittest.skipUnless(os.uname().sysname == 'Darwin', 'macOS-only live sampling test')
     def test_darwin_live_sampling_finds_current_process_and_footprint(self):

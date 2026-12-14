@@ -623,12 +623,13 @@ class TaskRunnerPartsTests(UnifiedCase):
             cfg = root / 'harnesses.json'
             cfg.write_text(json.dumps({'harnesses': {'agy': {'args': []}, 'claude': {'args': []}}}), encoding='utf-8')
             runner = UnifiedBridgeApp(script_path=REPO / 'bin/covey_bridge.py',
-                                      task_runner=True, only_harness='claude')
+                                      task_runner=True, only_harness='agy')
             ctx = runner.build_context(runner.build_parser().parse_args(
                 ['--state-dir', str(root / 'state'), '--workdir', str(root), '--harness-config', str(cfg)]))
             self.built.append(runner)
-            self.assertEqual(list(runner.harnesses), ['claude'])
-            self.assertEqual(list(runner.apps), ['claude'])
+            self.assertEqual(list(runner.harnesses), ['agy'])
+            self.assertEqual(list(runner.apps), ['agy'])
+            self.assertIsNone(runner._claude_harness)
             self.assertNotIn('features', runner.__dict__)
             self.assertIn('codex', runner.titles)
             runner.runtime.owner_open_id = 'owner'
@@ -637,6 +638,7 @@ class TaskRunnerPartsTests(UnifiedCase):
             self.assertEqual(runner._handle_card_action_event(dict(event), ctx),
                              self.app._handle_card_action_event(dict(event), self.ctx))
             self.assertIn('features', runner.__dict__)
+            self.assertIsNone(runner._claude_harness)
 
 
 if __name__ == '__main__':

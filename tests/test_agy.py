@@ -1413,6 +1413,7 @@ class PicoPluginAutoSkipTests(unittest.TestCase):
                 ("unity", lambda d: (d / "ProjectSettings").mkdir() or (d / "ProjectSettings" / "ProjectVersion.txt").write_text("6000.0")),
                 ("vibelab", lambda d: (d / "vibelab.yaml").write_text("app: demo")),
                 ("gradle_pico", lambda d: (d / "build.gradle").write_text("implementation 'com.pico:spatial:1.0'")),
+                ("app_gradle_pico", lambda d: (d / "app").mkdir() or (d / "app" / "build.gradle.kts").write_text('implementation("com.pico:spatial:1.0")')),
             ):
                 ws = root / name
                 ws.mkdir()

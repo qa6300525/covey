@@ -252,7 +252,7 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             self.group_manager = GroupManager(self.runtime, self.messenger, self.voice)
             # The 设置 card's 脱敏 tab (app/redaction_panel.py): the term list on the card; 探测 asks the Claude Harness.
             self.redaction_panel = RedactionPanel(self.runtime, self.messenger, self.voice,
-                                                  lambda harness=self.claude: detect_upstream(harness))
+                                                  lambda: detect_upstream(self.claude))
             # The butler's settings card (docs/butler.md 设置卡): the 设置 card's 管家 tab.
             self.butler_panel = ButlerPanel(self.topics)
             # The bot menu's 设置 (app/settings_hub.py): 管家, 工作区, 脱敏, 群聊, 记忆, 设备, 能做什么 on one card, a tab row on top.

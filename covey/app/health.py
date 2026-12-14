@@ -13,7 +13,10 @@ from covey.core.process import process_identity
 def bridge_snapshot(runtime, workers, state_dir=None):
 
     consumers = consumers_snapshot()
-    threads = {name: thread.is_alive() for name, thread in tuple(workers.items())}
+    threads = {
+        name: bool(thread.is_alive() or getattr(thread, '_run_once_done', False))
+        for name, thread in tuple(workers.items())
+    }
     required = ('im.message.receive_v1', 'card.action.trigger')
     healthy = (all(consumers.get(key, {}).get('ready') and consumers[key]['handling_seconds'] < 60
                    for key in required) and all(threads.values()))

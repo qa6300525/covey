@@ -162,8 +162,42 @@ class SupervisedTests(unittest.TestCase):
         thread = supervised(rt, "main-search", target, "CTX")
         thread.join(5)
         self.assertFalse(thread.is_alive())
+        self.assertTrue(getattr(thread, "_run_once_done", False))
         self.assertEqual(calls, ["CTX"])
         self.assertEqual(rt.shutdown.waits, [])
+
+    def test_run_once_completed_worker_stays_healthy_in_bridge_snapshot(self):
+        import queue
+        from covey.app.health import bridge_snapshot
+
+        rt = SimpleNamespace(
+            shutdown=threading.Event(),
+            connection_health={"status": "receiving"},
+            availability_health="not_probed",
+            jobs=SimpleNamespace(queue=queue.Queue()),
+            worker_health={},
+        )
+        def warm_once():
+            return None
+
+        warm_once._run_once = True
+        done_thread = supervised(rt, "main-search", warm_once)
+        done_thread.join(5)
+        self.assertFalse(done_thread.is_alive())
+        alive_thread = SimpleNamespace(is_alive=lambda: True)
+        dead_thread = SimpleNamespace(is_alive=lambda: False)
+        consumers = {
+            "im.message.receive_v1": {"ready": True, "handling_seconds": 0},
+            "card.action.trigger": {"ready": True, "handling_seconds": 0},
+        }
+        with mock.patch("covey.app.health.consumers_snapshot", return_value=consumers):
+            ready_snap = bridge_snapshot(rt, {"main-search": done_thread, "outbox": alive_thread})
+            degraded_snap = bridge_snapshot(rt, {"main-search": done_thread, "outbox": dead_thread})
+        self.assertEqual(ready_snap["status"], "ready")
+        self.assertTrue(ready_snap["workers"]["main-search"])
+        self.assertEqual(degraded_snap["status"], "degraded")
+        self.assertTrue(degraded_snap["workers"]["main-search"])
+        self.assertFalse(degraded_snap["workers"]["outbox"])
 
 
 if __name__ == "__main__":

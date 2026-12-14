@@ -26,6 +26,7 @@ from __future__ import annotations
 from collections import OrderedDict
 import dataclasses
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -60,14 +61,16 @@ NOTHING = ("没有命中：话题的记录（主人的话、结果、检查点�
            "也可以读文档，用标题或正文里的词再搜；还找不到就告诉主人没找到来源。")
 
 CHECKPOINTS_CACHE_MAX = 256
+_CHECKPOINTS_LOCK = threading.Lock()
 _checkpoints: OrderedDict[str, dict] = OrderedDict()  # Bounded LRU of ended checkpoints; full history stays in SQLite FTS5.
 
 
 def _cache_checkpoint(path: str, data: dict) -> None:
-    _checkpoints[path] = data
-    _checkpoints.move_to_end(path)
-    while len(_checkpoints) > CHECKPOINTS_CACHE_MAX:
-        _checkpoints.popitem(last=False)
+    with _CHECKPOINTS_LOCK:
+        _checkpoints[path] = data
+        _checkpoints.move_to_end(path)
+        while len(_checkpoints) > CHECKPOINTS_CACHE_MAX:
+            _checkpoints.popitem(last=False)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -137,9 +140,10 @@ def checkpoint_of(record) -> dict:
     path = str(record.get("checkpoint_path") or "")
     if not path:
         return {}
-    if path in _checkpoints:
-        _checkpoints.move_to_end(path)
-        return _checkpoints[path]
+    with _CHECKPOINTS_LOCK:
+        if path in _checkpoints:
+            _checkpoints.move_to_end(path)
+            return _checkpoints[path]
     data = read_checkpoint(Path(path))
     if record.get("status") in ENDED:
         _cache_checkpoint(path, data)
@@ -197,8 +201,10 @@ def search(env, chat, clues):
     seen, counts, hits = [False] * len(clues), [0] * len(clues), []
     had = [set() for _ in clues]  # Per clue: the topics with a turn that had it in its result or checkpoint.
     all_turns = turns_of(env, chat)
+    with _CHECKPOINTS_LOCK:
+        cp_snapshot = dict(_checkpoints)
     candidates, hydrated = search_index.query_candidate_keys(
-        env.state_dir, chat, all_turns, clues, _checkpoints, fields, checkpoint_of, token_prefix_len=PREFIX
+        env.state_dir, chat, all_turns, clues, cp_snapshot, fields, checkpoint_of, token_prefix_len=PREFIX
     )
     if hydrated:
         for cp_path, cp_data in hydrated.items():
@@ -339,21 +345,25 @@ class ButlerSearch:
                 self.env.state_dir,
                 chat,
                 turns,
-                _checkpoints,
+                {},
                 fields,
                 checkpoint_of,
                 load_checkpoints=False,
                 shutdown=self.env.runtime.shutdown,
             ):
                 count = search_index.indexed_checkpoint_count(self.env.state_dir, chat)
-                return count if count is not None else len(_checkpoints)
+                if count is not None:
+                    return count
+                with _CHECKPOINTS_LOCK:
+                    return len(_checkpoints)
         else:
             turns = turns_of(self.env, chat)
         for record in turns:
             if self.env.runtime.shutdown.is_set():
                 break
             checkpoint_of(record)
-        return len(_checkpoints)
+        with _CHECKPOINTS_LOCK:
+            return len(_checkpoints)
 
 
 TOOLS = {"topics_search": topics_search}

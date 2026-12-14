@@ -25,7 +25,7 @@ def folder_stamp(path) -> tuple:
         stat = Path(path).stat()
     except OSError:
         return ()
-    return (stat.st_mtime_ns, stat.st_size)
+    return (stat.st_ino, stat.st_mtime_ns, stat.st_size)
 
 
 class Room:
@@ -33,37 +33,39 @@ class Room:
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        self._refresh_lock = threading.Lock()
         self.opened_at, self.opened = (), {}  # folder stamp, {butler job key: [records it wrote, in ``at`` order]}
         self.relays_at, self.relays = (), {}  # folder stamp, {job key: sent_at} of the relays that went out
-        self._opened_files: dict[str, tuple[tuple[int, int], str | None, dict | None]] = {}
-        self._relay_files: dict[str, tuple[tuple[int, int], str | None, float]] = {}
+        self._opened_files: dict[str, tuple[tuple[int, int, int], str | None, dict | None]] = {}
+        self._relay_files: dict[str, tuple[tuple[int, int, int], str | None, float]] = {}
 
     def refresh(self, state) -> None:
-        """Incrementally refresh both folders by file (mtime_ns, size) when folder stamps move."""
+        """Incrementally refresh both folders by file (st_ino, mtime_ns, size) serialized across collector threads."""
         state = Path(state)
-        opened_dir = butler_opened.folder(state)
-        opened_stamp = folder_stamp(opened_dir)
-        with self._lock:
-            need_opened = opened_stamp != self.opened_at
-            prev_opened = dict(self._opened_files) if need_opened else None
-        if need_opened:
-            next_files, found = self._scan_opened(opened_dir, prev_opened)
+        with self._refresh_lock:
+            opened_dir = butler_opened.folder(state)
+            opened_stamp = folder_stamp(opened_dir)
             with self._lock:
-                self._opened_files = next_files
-                self.opened = found
-                self.opened_at = opened_stamp
+                need_opened = opened_stamp != self.opened_at
+                prev_opened = dict(self._opened_files) if need_opened else None
+            if need_opened:
+                next_files, found = self._scan_opened(opened_dir, prev_opened)
+                with self._lock:
+                    self._opened_files = next_files
+                    self.opened = found
+                    self.opened_at = opened_stamp
 
-        relays_dir = state / RELAYS
-        relays_stamp = folder_stamp(relays_dir)
-        with self._lock:
-            need_relays = relays_stamp != self.relays_at
-            prev_relays = dict(self._relay_files) if need_relays else None
-        if need_relays:
-            next_relays, found_relays = self._scan_relays(relays_dir, prev_relays)
+            relays_dir = state / RELAYS
+            relays_stamp = folder_stamp(relays_dir)
             with self._lock:
-                self._relay_files = next_relays
-                self.relays = found_relays
-                self.relays_at = relays_stamp
+                need_relays = relays_stamp != self.relays_at
+                prev_relays = dict(self._relay_files) if need_relays else None
+            if need_relays:
+                next_relays, found_relays = self._scan_relays(relays_dir, prev_relays)
+                with self._lock:
+                    self._relay_files = next_relays
+                    self.relays = found_relays
+                    self.relays_at = relays_stamp
 
     @staticmethod
     def _scan_opened(folder: Path, prev: dict) -> tuple[dict, dict]:
@@ -81,7 +83,7 @@ class Room:
                 st = entry.stat()
             except OSError:
                 continue
-            fstamp = (st.st_mtime_ns, st.st_size)
+            fstamp = (st.st_ino, st.st_mtime_ns, st.st_size)
             cached = prev.get(name)
             if cached is not None and cached[0] == fstamp:
                 next_files[name] = cached
@@ -118,7 +120,7 @@ class Room:
                 st = entry.stat()
             except OSError:
                 continue
-            fstamp = (st.st_mtime_ns, st.st_size)
+            fstamp = (st.st_ino, st.st_mtime_ns, st.st_size)
             cached = prev.get(name)
             if cached is not None and cached[0] == fstamp:
                 next_files[name] = cached

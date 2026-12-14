@@ -943,7 +943,7 @@ class MemoryBoundsTests(unittest.TestCase):
             self.assertLessEqual(len(store.records), 3)
             indexed = store.indexed_fields(chat_id='c1')
             self.assertEqual(len(indexed), 10)
-            self.assertTrue(all(meta.get('workspace_name') == 'covey' for meta in indexed.values()))
+            self.assertTrue(all(meta.get('workspace_name') == 'covey' for _, meta in indexed))
 
     def test_trace_store_written_cache_is_bounded(self):
         from covey.core import trace_store
