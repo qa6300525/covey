@@ -377,7 +377,7 @@ class _InProcessHandle:
 
     def __init__(self, *, slow_exit=False):
         self.returncode = None
-        self.pid = 0
+        self.pid = None
         self._slow_exit = slow_exit
         self._done = threading.Event()
 
@@ -385,6 +385,17 @@ class _InProcessHandle:
         if self.returncode is None:
             self.returncode = rc
         self._done.set()
+
+    def signal_group(self, signum):
+        self.finish(-int(signum))
+
+    def terminate(self):
+        import signal
+        self.signal_group(signal.SIGTERM)
+
+    def kill(self):
+        import signal
+        self.signal_group(signal.SIGKILL)
 
     def poll(self):
         return self.returncode
@@ -452,7 +463,6 @@ class InProcessClaudeProcess:
         self._eof_emitted = False
         self._input_closed = False
         self.process = _InProcessHandle(slow_exit=(self.scenario == "slow-exit"))
-        self.process.pid = os.getpid()
         try:
             (observe or (lambda _: None))(self.process)
         except BaseException:

@@ -1361,6 +1361,8 @@ class PersistentWorkerAndHostTest(unittest.TestCase):
                     _, warm = test_map.suite_state(exact=False)
             finally:
                 sys.path.remove(str(root_path))
+                sys.modules.pop("test_cache_a", None)
+                sys.modules.pop("test_cache_b", None)
             self.assertEqual(cold["modules"], exact["modules"])
             self.assertEqual(warm["modules"], exact["modules"])
             self.assertEqual(cold["tests"], exact["tests"])

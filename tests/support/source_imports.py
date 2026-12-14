@@ -15,7 +15,8 @@ _IMPORTS_CACHE: dict[tuple[str, int, int, bool], list[tuple[str, str | None, int
 _IMPORTED_MODULES_CACHE: dict[tuple[str, int, int, str], list[tuple[str, int]]] = {}
 _LOAD_TIME_CACHE: dict[tuple[str, int, int], list[tuple[str, int]]] = {}
 _TOP_DEF_RE = re.compile(r"^(?:async\s+def|def|class)\s+", re.M)
-_TAIL_IMPORT_RE = re.compile(r"^[ \t]{0,8}(?:import|from)\s", re.M)
+_ANY_IMPORT_RE = re.compile(r"\b(?:import|from)\b")
+_TAIL_LOAD_STMT_RE = re.compile(r"^(?:import|from|if|with|try)\b|;[^\n#]*\b(?:import|from)\b", re.M)
 
 
 def _is_type_checking(node: ast.AST) -> bool:
@@ -115,11 +116,13 @@ def _parse_module_header_or_full(path: Path) -> ast.Module:
         return cached
     text = source_cache.read_text(path)
     match = _TOP_DEF_RE.search(text)
-    if match is not None and not _TAIL_IMPORT_RE.search(text, match.start()):
-        try:
-            return ast.parse(text[:match.start()])
-        except SyntaxError:
-            pass
+    if match is not None:
+        tail = text[match.start():]
+        if not _ANY_IMPORT_RE.search(tail) or not _TAIL_LOAD_STMT_RE.search(tail):
+            try:
+                return ast.parse(text[:match.start()])
+            except SyntaxError:
+                pass
     return source_cache.parse_ast(path)
 
 

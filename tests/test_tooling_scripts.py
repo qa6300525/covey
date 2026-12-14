@@ -118,6 +118,22 @@ class DeployScriptTests(DeployFixture):
         self.assertTrue(out["run_dir"].startswith(str(self.root / "bridge-deploy-")))
         self.assertFalse((self.data / "releases").exists())
 
+    def test_helpers_in_process_false_runs_subprocess_status_and_release_dir_never_uses_in_proc(self):
+        seen_cmds = []
+        real_run = subprocess.run
+
+        def spy(cmd, *args, **kwargs):
+            if isinstance(cmd, list):
+                seen_cmds.append(cmd)
+            return real_run(cmd, *args, **kwargs)
+
+        with mock.patch.object(deploy_bridge.subprocess, "run", side_effect=spy):
+            code, out = self.deploy("--check-only", "--workdir", str(self.workdir), "--profile", "bot", "--",
+                                    "--sandbox", "danger-full-access", helpers_in_process=False)
+        self.assertEqual((code, out["ok"]), (0, True), out)
+        self.assertTrue(any("bin/covey_service.py" in cmd for cmd in seen_cmds), seen_cmds)
+        self.assertFalse(deploy_bridge._in_process_helpers_ok(self.root / "other-release", REPO))
+
     def test_the_live_manifests_old_names_for_the_butler_switches_are_no_difference_under_the_new_ones(self):
         # 2026-11-16: COVEY_MAIN_THREAD and the others became COVEY_BUTLER...; a manifest keeps what older releases read.
         live = {"LARK_BRIDGE_MAIN_THREAD": "1", "LARK_BRIDGE_MAIN_TRACKS": "1", "LARK_BRIDGE_MAIN_DISPATCH_CARD": "1",
@@ -523,6 +539,12 @@ class DeployExtensionTests(DeployFixture):
             **CORE_FILES,
             "bin/covey_plugins.py": _MINI_PLUGINS_ENTRY,
         })
+        # Replace working-tree covey/ with a symlink to REPO/covey (git archive HEAD still archives only the
+        # tiny committed CORE_FILES) so subprocess helpers work when --ext-repo disables in-process mode.
+        shutil.rmtree(cls._core / "covey")
+        (cls._core / "covey").symlink_to(REPO / "covey")
+        (cls._core / "bin" / "covey_paths.py").symlink_to(REPO / "bin" / "covey_paths.py")
+        (cls._core / "bin" / "covey_service.py").symlink_to(REPO / "bin" / "covey_service.py")
         cls._ext = cls._shared / "ext"
         cls._ext_sha = make_repo(cls._ext, {**EXT_FILES, "core.lock": f"# c\n{cls._head[:8]}\n"})
 
@@ -535,7 +557,7 @@ class DeployExtensionTests(DeployFixture):
         self.tail = ["--sandbox", "danger-full-access"]
 
     def check(self, *extra, env=None):
-        return self.deploy(*self.base[:-1], *extra, "--", *self.tail, env=env, helpers_in_process=True)
+        return self.deploy(*self.base[:-1], *extra, "--", *self.tail, env=env)
 
     def test_without_an_extension_the_result_has_no_extension_fields(self):
         code, out = self.check()
@@ -609,6 +631,31 @@ class DeployExtensionTests(DeployFixture):
         self.assertIn("not a commit", out["error"])
         code, out = self.check("--ext-commit", "HEAD")
         self.assertEqual(code, 2)
+
+    def test_real_plugins_deploy_check_and_enabled_ext_repo_run_in_subprocess(self):
+        # End-to-end smoke test against real REPO's bin/covey_plugins.py deploy-check AND verifying --ext-repo
+        # with an extension enabled only via COVEY_DATA_HOME/extensions/enabled does not crash in-process @cache.
+        (self.data / "extensions").mkdir(parents=True, exist_ok=True)
+        (self.data / "extensions" / "enabled").write_text("covey_internal\n")
+        checked = self.root / "real_checked"
+        make_repo(checked, {
+            **EXT_FILES,
+            "core.lock": f"{_REPO_HEAD[:8]}\n",
+            "covey_internal/manifest.py": 'HARNESSES = {}\nHOOKS = {"deploy_check": "covey_internal.check"}\n',
+            "covey_internal/check.py": (
+                "def check(config):\n"
+                "    return {'problems': ['real check mismatch'], 'notes': [f'checked {config}']}\n"
+            ),
+        })
+        code, out = self.deploy("--check-only", "--repo", str(REPO), "--ext-repo", str(checked),
+                                "--workdir", str(self.workdir), "--profile", "bot", "--", *self.tail)
+        self.assertEqual((code, out["ok"]), (1, False), out)
+        self.assertEqual(out["pre"]["extension_checks"], ["covey_internal: real check mismatch"])
+        self.assertIn("extension_checks", out["error"])
+        code, out = self.deploy("--check-only", "--repo", str(REPO), "--ext-repo", str(checked),
+                                "--allow-extension-checks", "--workdir", str(self.workdir), "--profile", "bot",
+                                "--", *self.tail)
+        self.assertEqual((code, out["ok"]), (0, True), out)
 
 
 PRECOMPILE = REPO / "scripts" / "precompile_release.py"

@@ -417,7 +417,7 @@ class PiDriver(Driver):
                     open(self._path, "a").close()
                 self._out = _queue.Queue()
                 self.returncode = None
-                self.pid = os.getpid()
+                self.pid = None
                 self.stdin = _PiStdin(self)
                 self.stdout = _PiStdout(self._out)
 
@@ -451,6 +451,19 @@ class PiDriver(Driver):
                 if self.returncode is None:
                     self.returncode = 0
                 self._out.put(b"")
+
+            def signal_group(self, signum):
+                if self.returncode is None:
+                    self.returncode = -int(signum)
+                    self._out.put(b"")
+
+            def terminate(self):
+                import signal
+                self.signal_group(signal.SIGTERM)
+
+            def kill(self):
+                import signal
+                self.signal_group(signal.SIGKILL)
 
             def poll(self):
                 return self.returncode

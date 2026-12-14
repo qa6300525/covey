@@ -367,7 +367,14 @@ def _in_process_agy_stream(argv, *, stdin_text="", timeout=None, on_line=None, e
     def _done(code, stderr=""):
         rc_holder[0] = code
         if process_observer is not None:
-            process_observer(type("_FakeProc", (), {"pid": os.getpid(), "poll": staticmethod(lambda: rc_holder[0])})())
+            fake_proc = type("_FakeProc", (), {
+                "pid": None,
+                "poll": staticmethod(lambda: rc_holder[0]),
+                "signal_group": staticmethod(lambda _sig: None),
+                "terminate": staticmethod(lambda: None),
+                "kill": staticmethod(lambda: None),
+            })()
+            process_observer(fake_proc)
         return code, stderr
 
     if spent == "before-init":

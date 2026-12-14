@@ -70,16 +70,8 @@ def stop_background(test, apps, leftovers, timeout=2.0):
     """A fixture's cleanup, run before its temporary directory goes: set each app's shutdown, so its
     polling loops (receipt watchers, held supplements, card action workers) end, and wait for the threads
     the test started. One left running writes into the removed directory while later tests run."""
-    from covey.app.card_queue import CardActionQueue
-
-    seen_queues = set()
     for app in apps():
         app.runtime.shutdown.set()
-        candidates = list(vars(app).values()) + list(getattr(app.runtime, "card_queues", ()))
-        for queue in candidates:
-            if isinstance(queue, CardActionQueue) and id(queue) not in seen_queues:
-                seen_queues.add(id(queue))
-                queue.wake()
     if left := leftovers.threads(timeout):
         test.fail(f"threads still running {timeout} s after the test: {sorted({thread.name for thread in left})}")
 

@@ -258,21 +258,31 @@ class DeviceTurn:
         super().setUpClass()
         cls._shared_baseline = None
         cls._shared_attachments = None
+        try:
+            cls._shared_baseline = cls._build_baseline()
+            cls._shared_attachments = cls._build_attachments()
+        except BaseException:
+            cls._cleanup_shared()
+            raise
 
     @classmethod
-    def tearDownClass(cls):
+    def _cleanup_shared(cls):
         for attr in ("_shared_baseline", "_shared_attachments"):
             entry = getattr(cls, attr, None)
             setattr(cls, attr, None)
             if entry is not None:
                 entry[0].doCleanups()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls._cleanup_shared()
         super().tearDownClass()
 
     @classmethod
-    def _baseline_fixture(cls):
-        if cls._shared_baseline is None:
-            holder = cls(methodName="test_a_whole_turn_leaves_the_hubs_stand_in_alone_and_asks_the_device_instead")
-            holder.setUp()
+    def _build_baseline(cls):
+        holder = cls(methodName="test_a_whole_turn_leaves_the_hubs_stand_in_alone_and_asks_the_device_instead")
+        holder.setUp()
+        try:
             seen = []
             real = devices.spawn_extras
             with mock.patch.dict(os.environ, {"COVEY_TURN_EXPORT": "1"}), \
@@ -280,17 +290,38 @@ class DeviceTurn:
                                       lambda ctx, path: seen.append(real(ctx, path)) or seen[-1]):
                 job = holder.job(holder.ctx, recovery_context=holder.previous)
                 record = holder.play(job)
-            cls._shared_baseline = (holder, job, record, seen)
+        except BaseException:
+            holder.doCleanups()
+            raise
+        finally:
+            # Unwind holder's global patches immediately before any test's setUp() runs so LIFO never inverts.
+            holder.stack.close()
+        return (holder, job, record, seen)
+
+    @classmethod
+    def _build_attachments(cls):
+        holder = cls(methodName="test_the_attachments_are_put_on_the_device_and_the_prompt_never_names_the_hubs_copy")
+        holder.setUp()
+        try:
+            pic, doc, text = holder.attachments()
+            record = holder.play_with_attachments(text)
+        except BaseException:
+            holder.doCleanups()
+            raise
+        finally:
+            holder.stack.close()
+        return (holder, pic, doc, record)
+
+    @classmethod
+    def _baseline_fixture(cls):
+        if cls._shared_baseline is None:
+            cls._shared_baseline = cls._build_baseline()
         return cls._shared_baseline
 
     @classmethod
     def _attachment_fixture(cls):
         if cls._shared_attachments is None:
-            holder = cls(methodName="test_the_attachments_are_put_on_the_device_and_the_prompt_never_names_the_hubs_copy")
-            holder.setUp()
-            pic, doc, text = holder.attachments()
-            record = holder.play_with_attachments(text)
-            cls._shared_attachments = (holder, pic, doc, record)
+            cls._shared_attachments = cls._build_attachments()
         return cls._shared_attachments
 
     def setUp(self):

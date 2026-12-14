@@ -136,26 +136,29 @@ def main(argv: list[str] | None = None, *, root: Path | str | None = None,
 
         repo = Path(args.repo).absolute()
         in_proc = _in_process_helpers_ok(repo, root_dir) if helpers_in_process is None else bool(helpers_in_process)
-        if in_proc and str(root_dir) not in sys.path:
-            sys.path.insert(0, str(root_dir))
 
         def status(code_dir):
-            if in_proc or _in_process_helpers_ok(Path(code_dir), root_dir):
-                from covey.core import run_dir as core_run_dir
-                from covey.core.state import read_json
-                from covey.service.manager import is_owned, manifest_path, service_key, status_path
-                key = service_key(S)
-                manifest_rec = read_json(manifest_path(service_root, key), None)
-                st_rec = read_json(status_path(service_root, key), {})
-                state_res = S.resolve()
-                return {
-                    "registered": manifest_rec is not None,
-                    "desired_state": (manifest_rec or {}).get("desired_state"),
-                    "state_dir": str(state_res),
-                    "status": st_rec,
-                    "alive": is_owned(st_rec.get("process")),
-                    "restart_blockers": core_run_dir.restart_blockers(state_res, core_run_dir.live_keys(state_res)),
-                }
+            if in_proc and _in_process_helpers_ok(Path(code_dir), root_dir):
+                try:
+                    from covey.core import run_dir as core_run_dir
+                    from covey.core.state import read_json
+                    from covey.service.manager import is_owned, manifest_path, service_key, status_path
+                    key = service_key(S)
+                    manifest_rec = read_json(manifest_path(service_root, key), None)
+                    st_rec = read_json(status_path(service_root, key), {})
+                    state_res = S.resolve()
+                    return {
+                        "registered": manifest_rec is not None,
+                        "desired_state": (manifest_rec or {}).get("desired_state"),
+                        "state_dir": str(state_res),
+                        "status": st_rec,
+                        "alive": is_owned(st_rec.get("process")),
+                        "restart_blockers": core_run_dir.restart_blockers(state_res, core_run_dir.live_keys(state_res)),
+                    }
+                except _Finish:
+                    raise
+                except Exception as exc:
+                    finish(error=f"status failed: {exc}")
             return json_of(["python3", "-B", "bin/covey_service.py", "status", "--state-dir", str(S)], code_dir, "status")
 
         def _pid_alive(pid):
@@ -271,12 +274,26 @@ def main(argv: list[str] | None = None, *, root: Path | str | None = None,
                 ext_paths.extend(p for p in prev.split(os.pathsep) if p and p not in ext_paths)
             packed_env = {**run_env, "COVEY_EXTENSION_PATH": os.pathsep.join(ext_paths)}
 
+        if packed_env is not None:
+            # --ext-repo overrides COVEY_EXTENSION_PATH; avoid in-process @cache pollution in extensions.manifests().
+            in_proc = False
+        if in_proc and str(root_dir) not in sys.path:
+            sys.path.insert(0, str(root_dir))
+
         if in_proc:
-            from covey.core.paths import service_root as _service_root
-            with _with_env(run_env):
-                service_root = Path(_service_root())
+            try:
+                from covey.core.paths import service_root as _service_root
+                with _with_env(run_env):
+                    service_root = Path(_service_root()).expanduser().resolve()
+            except _Finish:
+                raise
+            except Exception as exc:
+                finish(error=f"service-root failed: {exc}")
         else:
-            service_root = Path(sh(["python3", "-B", "bin/covey_paths.py", "service-root"], cwd=repo).stdout.strip())
+            raw_root = sh(["python3", "-B", "bin/covey_paths.py", "service-root"], cwd=repo).stdout.strip()
+            if not raw_root:
+                finish(error="service-root failed: empty output")
+            service_root = Path(raw_root).expanduser().resolve()
 
         def deploy_lock():
             path = service_root / "deploy.lock"
@@ -340,23 +357,22 @@ def main(argv: list[str] | None = None, *, root: Path | str | None = None,
                 finish(pre=pre, error=f"expected one manifest for {S} in {service_root}/services, found {manifests}")
             manifest = json.loads(Path(manifests[0]).read_text())
 
-            if in_proc:
-                from covey.core import env as core_env
-                from covey.core.ignored_env import loosened
-                from covey.service.manager import runtime_environment
-                mine = runtime_environment(run_env)
-                theirs = core_env.canonical(manifest.get("environment") or {})
-                if packed_env is None:
-                    pre["permission_env"] = (
-                        sorted(set(loosened(theirs) + loosened(mine)))
-                        + [f"service {name}: {line}" for name, env_o in sorted(others.items()) for line in loosened(env_o)]
-                    )
-                else:
-                    with _with_env(packed_env):
+            if in_proc and packed_env is None:
+                try:
+                    from covey.core import env as core_env
+                    from covey.core.ignored_env import loosened
+                    from covey.service.manager import runtime_environment
+                    mine = runtime_environment(run_env)
+                    theirs = core_env.canonical(manifest.get("environment") or {})
+                    with _with_env(run_env):
                         pre["permission_env"] = (
                             sorted(set(loosened(theirs) + loosened(mine)))
                             + [f"service {name}: {line}" for name, env_o in sorted(others.items()) for line in loosened(env_o)]
                         )
+                except _Finish:
+                    raise
+                except Exception as exc:
+                    finish(error=f"env pre-check failed: {exc}")
             else:
                 env_code = ("import json; from covey.service.manager import runtime_environment; "
                             "print(json.dumps(runtime_environment()))")
@@ -509,7 +525,9 @@ def main(argv: list[str] | None = None, *, root: Path | str | None = None,
                     except (ValueError, IndexError):
                         result["precompile"] = {"ok": False, "exit": comp.returncode,
                                                 "failed": [(comp.stderr or comp.stdout)[-200:]]}
-            except (OSError, subprocess.TimeoutExpired) as exc:
+            except _Finish:
+                raise
+            except Exception as exc:
                 result["precompile"] = {"ok": False, "failed": [str(exc)]}
             if gate is not None:
                 held_at = time.monotonic()

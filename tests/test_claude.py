@@ -322,10 +322,10 @@ class ClaudeAlignmentTests(unittest.TestCase):
             if k == "answer_snapshot":
                 self.cancel.set()
 
-        answer = self.run_native("cancel", event)
+        answer = self.run_native("cancel", event, real_process=True)
         self.assertEqual(answer.outcome.status, "cancelled")
         self.cancel.clear()
-        answer = self.run_native("timeout", timeout=1)
+        answer = self.run_native("timeout", timeout=1, real_process=True)
         self.assertEqual(answer.outcome.status, "timed_out")
 
     def test_child_failure_handled_before_result_completes(self):
@@ -389,7 +389,7 @@ class ClaudeAlignmentTests(unittest.TestCase):
     def test_a_slow_exit_after_the_output_ends_is_not_reported_as_a_timeout(self):
         # The fixture stays 6 s after closing its output: well past this wait (3 s in the Bridge).
         with mock.patch("covey.backends.claude.runtime.EXIT_AFTER_EOF", 0.2):
-            answer = self.run_native("slow-exit", timeout=0)
+            answer = self.run_native("slow-exit", timeout=0, real_process=True)
         self.assertEqual((answer.outcome.status, answer.outcome.error_code), ("failed", "process_exit"))
 
     def test_an_unwritable_diagnostic_never_loses_the_outcome(self):
@@ -404,7 +404,7 @@ class ClaudeAlignmentTests(unittest.TestCase):
         started = time.monotonic()
         stop.start()
         self.addCleanup(stop.cancel)
-        answer = self.run_native("background-running", timeout=0)
+        answer = self.run_native("background-running", timeout=0, real_process=True)
         self.assertGreaterEqual(time.monotonic() - started, 1.4)  # Nothing ended it before the stop.
         self.assertEqual((answer.outcome.status, answer.outcome.error_code), ("cancelled", "cancelled"))
         # Stopped while only the background task ran: that reply is still the answer.
@@ -414,7 +414,7 @@ class ClaudeAlignmentTests(unittest.TestCase):
 
     @slow('the real CLI and clock; test_a_background_wait_lasts_until_the_stop_or_the_task_timeout covers it')
     def test_the_last_reply_still_goes_out_when_the_task_timeout_ends_a_background_wait(self):
-        answer = self.run_native("background-running", timeout=2)
+        answer = self.run_native("background-running", timeout=2, real_process=True)
         self.assertEqual((answer.outcome.status, answer.outcome.error_code), ("timed_out", "background_timeout"))
         self.assertEqual(answer.public_reply.text, "Reply 1")
         self.assertTrue(answer.outcome.delivery_authorized)
@@ -605,12 +605,14 @@ class ClaudeAlignmentTests(unittest.TestCase):
     def test_a_configured_wait_restarts_at_each_reply_until_the_total_limit(self):
         # Replies about 0.6 s apart (#577 watched a run like this for an hour); each one restarts
         # the configured 1 s wait, so the third reply is the one sent.
-        answer = self.run_native("background-chain:0.6", options={"completion_wait_seconds": 1.0}, timeout=30)
+        answer = self.run_native("background-chain:0.6", options={"completion_wait_seconds": 1.0}, timeout=30,
+                                 real_process=True)
         self.assertEqual(answer.outcome.error_code, "background_timeout")
         self.assertEqual(answer.public_reply.text, "Reply 3")
         # A total limit counted from the first reply ends it earlier, after the second.
         answer = self.run_native("background-chain:0.6", options={"completion_wait_seconds": 1.0,
-                                                                  "completion_total_seconds": 0.9}, timeout=30)
+                                                                  "completion_total_seconds": 0.9}, timeout=30,
+                                 real_process=True)
         self.assertEqual(answer.outcome.error_code, "background_timeout")
         self.assertEqual(answer.public_reply.text, "Reply 2")
 

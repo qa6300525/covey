@@ -7,4 +7,4 @@
 # Implementation lives in scripts/upgrade.py so both CLI invocations and in-process tests share one code path.
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-exec python3 -I "$ROOT/scripts/upgrade.py" "$ROOT" "$@"
+exec python3 -B -I "$ROOT/scripts/upgrade.py" "$ROOT" "$@"

@@ -12,4 +12,4 @@
 set -u
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 unset HTTPS_PROXY
-exec python3 -I "$ROOT/scripts/deploy_bridge.py" "$ROOT" "$@"
+exec python3 -B -I "$ROOT/scripts/deploy_bridge.py" "$ROOT" "$@"

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import inspect
 import re
 import sys
 import tokenize
@@ -56,27 +57,65 @@ def modules(directory: Path):
 
 
 def _module_docstring(path: Path) -> str:
-    """Read only the leading module docstring via tokenize (stops at first non-comment/NL token, ~20x faster than ast.parse)."""
+    """Read only the leading module docstring via single-pass tokenize (falls back to ast.parse on edge cases)."""
     try:
         with tokenize.open(path) as handle:
-            for tok in tokenize.generate_tokens(handle.readline):
+            gen = tokenize.generate_tokens(handle.readline)
+            first = None
+            for tok in gen:
                 if tok.type in (tokenize.ENCODING, tokenize.NL, tokenize.NEWLINE, tokenize.COMMENT):
                     continue
-                if tok.type == tokenize.STRING:
-                    parts = [tok.string]
-                    for nxt in tokenize.generate_tokens(handle.readline):
-                        if nxt.type == tokenize.STRING:
-                            parts.append(nxt.string)
-                        elif nxt.type in (tokenize.NL, tokenize.COMMENT):
-                            continue
-                        else:
-                            break
-                    value = ast.literal_eval(" ".join(parts))
-                    return value if isinstance(value, str) else ""
+                first = tok
+                break
+            if first is None:
                 return ""
+            parts: list[str] = []
+            if first.type == tokenize.STRING:
+                parts.append(first.string)
+                for nxt in gen:
+                    if nxt.type == tokenize.STRING:
+                        parts.append(nxt.string)
+                    elif nxt.type == tokenize.COMMENT:
+                        continue
+                    elif nxt.type in (tokenize.NEWLINE, tokenize.ENDMARKER) or (
+                        nxt.type == tokenize.OP and nxt.string == ";"
+                    ):
+                        break
+                    else:
+                        return ""
+            elif first.type == tokenize.OP and first.string == "(":
+                depth = 1
+                closing = False
+                for nxt in gen:
+                    if nxt.type in (tokenize.NL, tokenize.COMMENT):
+                        continue
+                    if nxt.type == tokenize.OP and nxt.string == "(" and not parts and not closing:
+                        depth += 1
+                    elif nxt.type == tokenize.STRING and not closing:
+                        parts.append(nxt.string)
+                    elif nxt.type == tokenize.OP and nxt.string == ")" and parts:
+                        closing = True
+                        depth -= 1
+                        if depth == 0:
+                            break
+                    else:
+                        return ""
+                if depth != 0 or not parts:
+                    return ""
+                for nxt in gen:
+                    if nxt.type == tokenize.COMMENT:
+                        continue
+                    if nxt.type in (tokenize.NEWLINE, tokenize.ENDMARKER) or (
+                        nxt.type == tokenize.OP and nxt.string == ";"
+                    ):
+                        break
+                    return ""
+            else:
+                return ""
+            value = ast.literal_eval(" ".join(parts))
+            return inspect.cleandoc(value) if isinstance(value, str) else ""
     except (OSError, SyntaxError, ValueError, tokenize.TokenError):
         return ast.get_docstring(ast.parse(path.read_text(), str(path))) or ""
-    return ""
 
 
 def table(paths) -> list[str]:

@@ -100,20 +100,24 @@ def _rmtree_after_the_notes(path, ignore_errors=False, onerror=None, *, onexc=No
     # at exit: path disappears immediately for the test while avoiding synchronous per-file APFS/EDR unlink stalls.
     if sys.platform == "darwin" and onerror is None and onexc is None and dir_fd is None:
         try:
-            target = Path(path)
+            target = Path(os.fsdecode(path))
             tmp_root = Path(tempfile.gettempdir())
             parent = target.parent
-            if parent == tmp_root or parent.resolve() == tmp_root.resolve():
+            if (
+                (parent == tmp_root or parent.resolve() == tmp_root.resolve())
+                and target.is_dir()
+                and not target.is_symlink()
+            ):
                 key = str(parent)
                 trash = _TRASH_DIRS.get(key)
                 if trash is None or not trash.is_dir():
                     trash = parent / f".cv-trash-{os.getpid()}"
                     trash.mkdir(exist_ok=True)
                     _TRASH_DIRS[key] = trash
-                if target != trash and target.exists():
+                if target != trash:
                     os.rename(target, trash / str(next(_TRASH_SEQ)))
                     return
-        except OSError:
+        except (OSError, TypeError):
             pass
     kwargs = {"ignore_errors": ignore_errors}
     if onerror is not None:

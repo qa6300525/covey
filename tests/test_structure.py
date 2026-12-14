@@ -1009,52 +1009,154 @@ class StandardLibraryTest(unittest.TestCase):
             path.write_text(source)
             self.assertEqual(load_time_imports(path), [("json", 1), ("PIL", 2), ("lark_oapi", 3)])
 
+    def test_load_time_imports_catches_tail_inline_and_deeply_nested_imports(self):
+        source = textwrap.dedent("""\
+            import json
+            def draw():
+                import playwright
+            if True: import yaml
+            if True:
+                if True:
+                    if True:
+                        from PIL import Image
+            """)
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "tail_sample.py"
+            path.write_text(source)
+            self.assertEqual(load_time_imports(path), [("json", 1), ("yaml", 4), ("PIL", 8)])
+
+    def test_code_map_module_docstring_matches_ast_on_lexical_edge_cases(self):
+        import ast
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("code_map_test", REPO / "scripts" / "code_map.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cases = [
+            '"hello " "world"\nx = 1\n',
+            '"first"\n"second"\n',
+            '"a" + "b"\n',
+            '("line1 "\n "line2")\nx = 1\n',
+            '("a",)\n',
+            '("a").strip()\n',
+            'b"bytes"\n',
+            'x = 1\n"not doc"\n',
+        ]
+        with tempfile.TemporaryDirectory() as temp:
+            for idx, src in enumerate(cases):
+                path = Path(temp) / f"case_{idx}.py"
+                path.write_text(src)
+                expected = ast.get_docstring(ast.parse(src)) or ""
+                with self.subTest(src=src):
+                    self.assertEqual(mod._module_docstring(path), expected)
+
 
 class OldestPythonTest(unittest.TestCase):
     """pyproject.toml asks for Python 3.10; the tests run on a newer one, which parses more."""
 
+    _F_START_RE = re.compile(r"""(?i)(?<![A-Za-z0-9_])[rbuf]*f[rbuf]*(["'])""")
+    _F_TRIPLE_RE = re.compile(r"""(?i)(?<![A-Za-z0-9_])[rbuf]*f[rbuf]*(\"\"\"|''')""")
+
+    @classmethod
+    def _may_reuse_fstring_quote(cls, text: str) -> bool:
+        """Sound (zero false-negative) prefilter for PEP 701 quote-reusing or multiline single-quoted f-strings."""
+        if "{" not in text:
+            return False
+        if cls._F_TRIPLE_RE.search(text):
+            return True
+        for match in cls._F_START_RE.finditer(text):
+            quote = match.group(1)
+            other = "'" if quote == '"' else '"'
+            end = text.find("\n", match.end())
+            line = text[match.end():len(text) if end == -1 else end]
+            depth = 0
+            escaped = False
+            i = 0
+            n = len(line)
+            while i < n:
+                ch = line[i]
+                if depth == 0:
+                    if escaped:
+                        escaped = False
+                    elif ch == "\\":
+                        escaped = True
+                    elif ch == quote:
+                        break
+                    elif ch == "{":
+                        if i + 1 < n and line[i + 1] == "{":
+                            i += 2
+                            continue
+                        depth = 1
+                else:
+                    if ch == quote:
+                        return True
+                    if ch == other:
+                        # Conservative: an inner other-quoted string might contain '}' before an outer-quote reuse.
+                        if quote in line[i + 1:]:
+                            return True
+                    elif ch == "{":
+                        depth += 1
+                    elif ch == "}":
+                        depth -= 1
+                i += 1
+            if depth > 0:
+                return True
+        return False
+
+    @staticmethod
+    def _find_reused_fstring_quotes(text: str) -> list[int]:
+        import io
+        import tokenize
+
+        prefix = "rRbBuUfF"
+        enclosing = []
+        lines = []
+        for token in tokenize.generate_tokens(io.StringIO(text).readline):
+            if token.type == tokenize.FSTRING_END:
+                enclosing.pop()
+                continue
+            if token.type not in (tokenize.STRING, tokenize.FSTRING_START):
+                continue
+            body = token.string.lstrip(prefix)
+            quote = body[:3] if body[:3] in ('"""', "'''") else body[:1]
+            if any(quote[0] == outer[0] and (len(outer) == 1 or quote == outer) for outer in enclosing):
+                lines.append(token.start[0])
+            if token.type == tokenize.FSTRING_START:
+                enclosing.append(quote)
+        return lines
+
     def test_no_f_string_reuses_an_enclosing_quote(self):
         # T444 A1: f"…{name or "本" + noun}…" parses only from Python 3.12 (PEP 701); on 3.10 and 3.11 importing
         # app/butler_topics.py failed and with it every butler tool.
-        import io
         import tokenize
+
         if not hasattr(tokenize, "FSTRING_START"):
             self.skipTest("this Python's own parser rejects them")
-        prefix = "rRbBuUfF"
-        # Sound prefilter: a PEP 701 quote-reusing f-string must have an f-string start whose enclosing quote
-        # reappears inside a {...} expression (avoiding false triggers on unrelated dict literals like {"k": 1}).
-        fdouble_re = re.compile(r'(?i)(?<![A-Za-z0-9_])[rbuf]*f[rbuf]*"[^"\n]*\{[^}\n]*"')
-        fsingle_re = re.compile(r"(?i)(?<![A-Za-z0-9_])[rbuf]*f[rbuf]*'[^'\n]*\{[^}\n]*'")
-        fmulti_re = re.compile(r"""(?i)(?<![A-Za-z0-9_])[rbuf]*f[rbuf]*(\"\"\"|''')""")
-        # Also catch single-quoted f-strings that contain a newline inside {...} (Python 3.12+ multiline f-expr).
-        fmulti_expr_re = re.compile(r"""(?i)(?<![A-Za-z0-9_])[rbuf]*f[rbuf]*["'][^"'\n]*\{[^}\n]*\n""")
         found = []
         for path in sorted(p for root in (PACKAGE, BIN, REPO / "scripts", REPO / "tests") for p in source_cache.py_files(root)):
             text = source_cache.read_text(path)
-            if "{" not in text:
+            if not self._may_reuse_fstring_quote(text):
                 continue
-            needs_tok = bool(fdouble_re.search(text) or fsingle_re.search(text) or fmulti_expr_re.search(text))
-            if not needs_tok:
-                for m in fmulti_re.finditer(text):
-                    if text.count(m.group(1)) >= 3:
-                        needs_tok = True
-                        break
-            if not needs_tok:
-                continue
-            enclosing = []
-            for token in tokenize.generate_tokens(io.StringIO(text).readline):
-                if token.type == tokenize.FSTRING_END:
-                    enclosing.pop()
-                    continue
-                if token.type not in (tokenize.STRING, tokenize.FSTRING_START):
-                    continue
-                body = token.string.lstrip(prefix)
-                quote = body[:3] if body[:3] in ('"""', "'''") else body[:1]
-                if any(quote[0] == outer[0] and (len(outer) == 1 or quote == outer) for outer in enclosing):
-                    found.append(f"{path.relative_to(REPO)}:{token.start[0]}")
-                if token.type == tokenize.FSTRING_START:
-                    enclosing.append(quote)
+            for lineno in self._find_reused_fstring_quotes(text):
+                found.append(f"{path.relative_to(REPO)}:{lineno}")
         self.assertEqual(found, [])
+
+    def test_f_string_quote_prefilter_catches_nested_braces_and_multiline(self):
+        import tokenize
+
+        if not hasattr(tokenize, "FSTRING_START"):
+            self.skipTest("this Python's own parser rejects them")
+        samples = [
+            'x = f"{ {1: 2}["a"] }"\n',
+            'x = f"{foo({1}) + "x"}"\n',
+            """x = f"{'}' + "x"}"\n""",
+            'x = f"{(\n    "a"\n)}"\n',
+            'x = f"""{ """a""" }"""\n',
+        ]
+        for sample in samples:
+            with self.subTest(sample=sample):
+                self.assertTrue(self._may_reuse_fstring_quote(sample))
+                self.assertTrue(self._find_reused_fstring_quotes(sample))
 
 
 class TidyPartsTest(unittest.TestCase):
