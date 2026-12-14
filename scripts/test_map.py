@@ -1614,7 +1614,7 @@ class _PersistentWorker:
                     proc.stdin.close()
                 if proc.stdout:
                     proc.stdout.close()
-            with contextlib.suppress(OSError):
+            with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                 proc.wait(timeout=5)
             with lock:
                 live.discard(proc)
@@ -1626,7 +1626,7 @@ class _PersistentWorker:
     def close(self) -> None:
         proc = self.proc
         if proc is not None and proc.poll() is None:
-            with contextlib.suppress(OSError, ValueError):
+            with contextlib.suppress(OSError, ValueError, subprocess.TimeoutExpired):
                 assert proc.stdin is not None
                 proc.stdin.write(json.dumps({"cmd": "quit"}) + "\n")
                 proc.stdin.flush()
@@ -1687,7 +1687,10 @@ class _PersistentWorker:
                     problem = f"timed out after {MODULE_TIMEOUT} s"
                     tainted = True
                 elif not reply_box or not reply_box[0]:
-                    code = self.proc.wait(timeout=2) if self.proc.poll() is None else self.proc.returncode
+                    try:
+                        code = self.proc.wait(timeout=2) if self.proc.poll() is None else self.proc.returncode
+                    except subprocess.TimeoutExpired:
+                        code = None
                     problem = (f"exit code {code}" if code and code > 0
                                else f"killed by signal {-code}" if code and code < 0
                                else "worker ended unexpectedly")
