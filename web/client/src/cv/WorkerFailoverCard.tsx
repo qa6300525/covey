@@ -129,7 +129,7 @@ export const WorkerFailoverCard: React.FC<{
           <span className={`wf-card-state short${status.enabled ? ' on' : ''}`}>
             {status.enabled ? '已启用' : '未启用'}
           </span>
-          <span className="st-mode-badge">
+          <span className="st-save-hint">
             {editable ? '改完点保存生效' : '只读'}
           </span>
         </div>

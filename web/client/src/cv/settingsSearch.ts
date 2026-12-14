@@ -1,6 +1,7 @@
 /**
  * 设置页站内搜索索引与匹配（T338 / M115）：
- * 基于当前 settings 快照与 4 组导航实时构建内存索引，支持中文/英文多词检索并精确跳转到对应分页与锚点。
+ * 基于当前 settings 快照与 4 组 8 页导航实时构建内存索引，支持中文/英文多词检索并精确跳转到对应分页与锚点。
+ * 群聊、设备、代答统一归于 channels 页对应分节（st-sec-groups / st-sec-nodes / st-sec-proxy）。
  * 纯函数，不碰 DOM，供 node:test 直接测。
  */
 import type {
@@ -8,6 +9,7 @@ import type {
   SettingsData,
   SettingsGroupsPage,
   SettingsNodesPage,
+  SettingsProxyPage,
   SettingsRow,
   SettingsWorkspacePage,
 } from '@shared/api.interface';
@@ -53,7 +55,7 @@ const addRows = (
   }
 };
 
-/** 从当前设置快照和四组导航构建全量可检索条目。 */
+/** 从当前设置快照和四组八页导航构建全量可检索条目。 */
 export function buildSettingsSearchIndex(
   data: SettingsData | null | undefined,
   groups: readonly SettingsNavGroup[],
@@ -111,6 +113,8 @@ export function buildSettingsSearchIndex(
   const councilLabel = labelByTab.get('council') ?? '讨论室与容灾';
   const notifyGroup = groupByTab.get('notifications') ?? '提醒与外观';
   const notifyLabel = labelByTab.get('notifications') ?? '提醒与静默';
+  const chanGroup = groupByTab.get('channels') ?? '连接与诊断';
+  const chanLabel = labelByTab.get('channels') ?? '群聊 · 设备 · 代答';
   const diagGroup = groupByTab.get('diag') ?? '连接与诊断';
   const diagLabel = labelByTab.get('diag') ?? '运行诊断';
 
@@ -161,7 +165,7 @@ export function buildSettingsSearchIndex(
     });
   }
 
-  // 工作区 / 群聊 / 设备动态项
+  // 工作区动态项
   const ws = data?.workspace && !isErr(data.workspace) ? (data.workspace as SettingsWorkspacePage) : null;
   if (ws) {
     const gLabel = groupByTab.get('workspace') ?? '工作环境';
@@ -179,16 +183,28 @@ export function buildSettingsSearchIndex(
     }
   }
 
+  // 合并页「群聊 · 设备 · 代答」的分节入口与全量动态项
   const grp = data?.groups && !isErr(data.groups) ? (data.groups as SettingsGroupsPage) : null;
+  if (grp || data?.groups) {
+    out.push({
+      id: 'channels:groups',
+      tab: 'channels',
+      tabLabel: chanLabel,
+      groupLabel: chanGroup,
+      sectionId: 'st-sec-groups',
+      title: '群聊管理',
+      sub: grp?.summary || '飞书群启用状态与免@策略',
+      keywords: '群聊 飞书群 免@ 停用 启用 groups group',
+    });
+  }
   if (grp) {
-    const gLabel = groupByTab.get('groups') ?? '连接与诊断';
-    const tLabel = labelByTab.get('groups') ?? '群聊';
     for (const g of grp.items ?? []) {
       out.push({
         id: `group:${g.key}`,
-        tab: 'groups',
-        tabLabel: tLabel,
-        groupLabel: gLabel,
+        tab: 'channels',
+        tabLabel: chanLabel,
+        groupLabel: chanGroup,
+        sectionId: 'st-sec-groups',
         title: `群聊 · ${g.name}`,
         sub: g.free || g.space || '群聊权限与免@',
         keywords: `${g.name} ${g.space ?? ''} ${g.free ?? ''} 群聊 免@ group`,
@@ -197,18 +213,58 @@ export function buildSettingsSearchIndex(
   }
 
   const nodes = data?.nodes && !isErr(data.nodes) ? (data.nodes as SettingsNodesPage) : null;
+  if (nodes || data?.nodes) {
+    out.push({
+      id: 'channels:nodes',
+      tab: 'channels',
+      tabLabel: chanLabel,
+      groupLabel: chanGroup,
+      sectionId: 'st-sec-nodes',
+      title: '设备管理',
+      sub: nodes?.summary || '本机与远端 SSH 设备状态、添加与刷新',
+      keywords: '设备 节点 ssh 远端 机器 刷新 nodes node',
+    });
+  }
   if (nodes) {
-    const gLabel = groupByTab.get('nodes') ?? '连接与诊断';
-    const tLabel = labelByTab.get('nodes') ?? '设备';
     for (const n of nodes.items ?? []) {
       out.push({
         id: `node:${n.alias}`,
-        tab: 'nodes',
-        tabLabel: tLabel,
-        groupLabel: gLabel,
+        tab: 'channels',
+        tabLabel: chanLabel,
+        groupLabel: chanGroup,
+        sectionId: 'st-sec-nodes',
         title: `设备 · ${n.title}`,
         sub: n.line || n.alias,
-        keywords: `${n.title} ${n.alias} ${n.line} 设备 节点 ssh node`,
+        keywords: `${n.title} ${n.alias} ${n.line} ${n.grey ?? ''} 设备 节点 ssh node`,
+      });
+    }
+  }
+
+  const proxy = data?.proxy && !isErr(data.proxy) ? (data.proxy as SettingsProxyPage) : null;
+  if (proxy || data?.proxy) {
+    out.push({
+      id: 'channels:proxy',
+      tab: 'channels',
+      tabLabel: chanLabel,
+      groupLabel: chanGroup,
+      sectionId: 'st-sec-proxy',
+      title: '飞书代答',
+      sub: proxy?.summary || '飞书代答开关、模型配置与联系人白名单',
+      keywords: '代答 飞书代答 自动回复 白名单 联系人 proxy',
+    });
+  }
+  if (proxy) {
+    addRows(out, proxy.rows, 'channels', chanLabel, chanGroup, '代答', 'st-sec-proxy');
+    for (const c of proxy.contacts ?? []) {
+      out.push({
+        id: `proxy-contact:${c.key}`,
+        tab: 'channels',
+        tabLabel: chanLabel,
+        groupLabel: chanGroup,
+        sectionId: 'st-sec-proxy',
+        title: `代答白名单 · ${c.name}`,
+        sub: [c.kind, c.from ? `来自 ${c.from}` : '', c.paused ? '已暂停' : '启用中'].filter(Boolean).join(' · '),
+        keywords: `${c.name} ${c.kind} ${c.from ?? ''} 代答 白名单 联系人 proxy`,
       });
     }
   }

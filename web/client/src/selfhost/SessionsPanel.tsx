@@ -48,7 +48,7 @@ const SessionsPanel: React.FC = () => {
     <section className="st-sec" id="st-sec-sessions" data-testid="settings-sessions-panel">
       <div className="st-sec-hd">
         <h3 className="st-h">已登录的浏览器</h3>
-        <span className="st-mode-badge">自托管会话</span>
+        <span className="st-save-hint">自托管会话</span>
       </div>
       <div className="st-list">
         {rows === null ? (

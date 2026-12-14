@@ -39,7 +39,7 @@ import { ProjectMemoryHealthCard } from './ProjectMemoryHealthCard';
 import { RunningDiagCard } from './StuckBanner';
 import { SettingsHome } from './SettingsHome';
 import { WorkerFailoverCard } from './WorkerFailoverCard';
-import { buildSettingsNavGroups, diagAlertCount, findNavGroupLabel, resolveSettingsTabs } from './settingsNav';
+import { buildSettingsNavGroups, canonicalSettingsTab, diagAlertCount, findNavGroupLabel, resolveSettingsTabs } from './settingsNav';
 import { buildSettingsSearchIndex, searchSettings } from './settingsSearch';
 import './council.css';
 import { sortModels } from './modelSort';
@@ -155,7 +155,7 @@ const FeishuBtn: React.FC<{ feishu: string; link?: boolean }> = ({ feishu, link 
 const Top: React.FC<{ summary: string; feishu: string; badge?: string; extra?: React.ReactNode }> = ({ summary, feishu, badge, extra }) => (
   <div className="st-top">
     <div className="st-sum">{summary}</div>
-    {badge ? <span className="st-mode-badge live">{badge}</span> : null}
+    {badge ? <span className="st-save-hint live">{badge}</span> : null}
     {extra}
     <FeishuBtn feishu={feishu} link />
   </div>
@@ -234,7 +234,7 @@ const RowView: React.FC<{ row: SettingsRow; ops: Ops; feishu: string; mk?: (row:
       ? { ...row, current: want, text: row.options.find((o) => o.value === want)?.text ?? row.text }
       : row;
   return (
-    <div className={cell ? `st-cell${WIDE.has(row.key) ? ' wd' : ''}${row.key === 'subagent' ? ' x2' : ''}${busy ? ' saving' : ''}${stale ? ' upd' : ''}` : 'st-r'}>
+    <div className={cell ? `st-cell${WIDE.has(row.key) ? ' wd' : ''}${row.key === 'subagent' || row.key === 'mode' ? ' x2' : ''}${busy ? ' saving' : ''}${stale ? ' upd' : ''}` : 'st-r'}>
       <div className="st-l">{row.label}</div>
       <div className="st-c">
         {stale ? (
@@ -420,7 +420,7 @@ const CouncilDefaultsSection: React.FC<{
     <section className="st-sec" id="st-sec-council" data-testid="settings-council-section">
       <div className="st-sec-hd">
         <h3 className="st-h">{cfg.title}</h3>
-        <span className="st-mode-badge">改完点保存生效</span>
+        <span className="st-save-hint">改完点保存生效</span>
       </div>
       <div className="st-list">
         <div className="st-r">
@@ -697,7 +697,7 @@ const LaneQuietSection: React.FC<{ cfg: SettingsLaneQuiet; ops: Ops }> = ({ cfg,
     <section className="st-sec" id="st-sec-lane-quiet" data-testid="settings-lane-quiet-section">
       <div className="st-sec-hd">
         <h3 className="st-h">飞书提醒过滤与副线静默</h3>
-        <span className="st-mode-badge">改完点保存生效</span>
+        <span className="st-save-hint">改完点保存生效</span>
       </div>
       <div className="st-list">
         <div className="st-r st-sw-r">
@@ -824,7 +824,7 @@ const ConfigTab: React.FC<{
     <section className="st-sec" id="st-sec-topic">
       <div className="st-sec-hd">
         <h3 className="st-h">{p.topic.title}</h3>
-        <span className="st-mode-badge">自己开 / 管家开均沿用</span>
+        <span className="st-save-hint">自己开 / 管家开均沿用</span>
       </div>
       <Grid rows={p.topic.rows} layout={TOPIC_LAYOUT} ops={ops} feishu={feishu} />
       <Note text={p.topic.note} />
@@ -834,7 +834,7 @@ const ConfigTab: React.FC<{
       <section className="st-sec" id="st-sec-main">
         <div className="st-sec-hd">
           <h3 className="st-h">{p.main.title}</h3>
-          <span className="st-mode-badge">仅主人可改</span>
+          <span className="st-save-hint">仅主人可改</span>
         </div>
         <Grid rows={p.main.rows} layout={MAIN_LAYOUT} ops={ops} feishu={feishu} />
         <Note text={p.main.note} />
@@ -844,7 +844,7 @@ const ConfigTab: React.FC<{
       <section className="st-sec" id="st-sec-review">
         <div className="st-sec-hd">
           <h3 className="st-h">{p.review.title}</h3>
-          <span className="st-mode-badge">新复核生效</span>
+          <span className="st-save-hint">新复核生效</span>
         </div>
         <Grid rows={p.review.rows} layout={REVIEW_LAYOUT} ops={ops} feishu={feishu} />
         <Note text={p.review.note} />
@@ -854,7 +854,7 @@ const ConfigTab: React.FC<{
       <section className="st-sec" id="st-sec-lead">
         <div className="st-sec-hd">
           <h3 className="st-h">{p.lead.title}</h3>
-          <span className="st-mode-badge">新建专项生效</span>
+          <span className="st-save-hint">新建专项生效</span>
         </div>
         <Grid rows={p.lead.rows} layout={LEAD_LAYOUT} ops={ops} feishu={feishu} />
         <Note text={p.lead.note} />
@@ -864,7 +864,7 @@ const ConfigTab: React.FC<{
       <section className="st-sec" id="st-sec-more">
         <div className="st-sec-hd">
           <h3 className="st-h">更多</h3>
-          <span className="st-mode-badge">仅 Claude Code 生效</span>
+          <span className="st-save-hint">仅 Claude Code 生效</span>
         </div>
         <Grid rows={p.more} layout={MORE_LAYOUT} ops={ops} feishu={feishu} />
         <Note text={p.more_note} />
@@ -928,7 +928,7 @@ const DiagTab: React.FC<{ data: SettingsData }> = ({ data }) => (
   <div id="st-sec-diag" data-testid="settings-diag-tab">
     <div className="st-sec-hd" style={{ marginTop: 0 }}>
       <h3 className="st-h" style={{ margin: 0 }}>运行诊断</h3>
-      <span className="st-mode-badge ro">只读诊断</span>
+      <span className="st-save-hint ro">只读诊断</span>
     </div>
     <p className="st-note" style={{ marginTop: 4, marginBottom: 14 }}>
       集中展示后台部件健康、专项记忆水位、运行中任务卡住排查与浏览器登录会话，不再占用其他配置页首屏。
@@ -1480,7 +1480,7 @@ const Appearance: React.FC = () => {
     <section id="st-sec-appearance">
       <div className="st-sec-hd" style={{ marginTop: 0 }}>
         <h3 className="st-h" style={{ margin: 0 }}>外观与配色</h3>
-        <span className="st-mode-badge live">本地浏览器即时生效</span>
+        <span className="st-save-hint live">本地浏览器即时生效</span>
       </div>
       <div className="st-list" style={{ marginTop: 10 }}>
         <div className="st-pal-grid" role="radiogroup" aria-label="主题配色">
@@ -1542,9 +1542,98 @@ const Appearance: React.FC = () => {
   );
 };
 
+/** 群聊 · 设备 · 代答合并页（T338 / M115）：三项收归同一页按分节展示，支持页内锚点跳转与旧路由兼容 */
+const ChannelsTab: React.FC<{ data: SettingsData; ops: Ops; feishu: string }> = ({ data, ops, feishu }) => {
+  const hasGroups = data.groups !== undefined;
+  const hasNodes = data.nodes !== undefined;
+  const hasProxy = data.proxy !== undefined;
+  const sections: { id: string; label: string }[] = [];
+  if (hasGroups) sections.push({ id: 'st-sec-groups', label: '群聊' });
+  if (hasNodes) sections.push({ id: 'st-sec-nodes', label: '设备' });
+  if (hasProxy) sections.push({ id: 'st-sec-proxy', label: '代答' });
+
+  const scrollTo = (id: string): void => {
+    const el = document.getElementById(id);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      el.classList.add('st-jump-flash');
+      window.setTimeout(() => el.classList.remove('st-jump-flash'), 1200);
+    }
+  };
+
+  if (!sections.length) {
+    return <ErrorPage error="当前部署尚未推送群聊、设备或代答配置" feishu={feishu} />;
+  }
+
+  return (
+    <div data-testid="settings-channels-tab">
+      <div className="st-top">
+        <div className="st-sum">统一管理飞书群权限与免@、远端 SSH 设备以及飞书代答白名单</div>
+        {sections.length > 1 ? (
+          <div className="st-jump-strip" role="navigation" aria-label="页内分节跳转">
+            {sections.map((sec) => (
+              <button
+                key={sec.id}
+                type="button"
+                className="st-jump-btn"
+                onClick={() => scrollTo(sec.id)}
+              >
+                {sec.label}
+              </button>
+            ))}
+          </div>
+        ) : null}
+      </div>
+
+      {hasGroups ? (
+        <section className="st-sec st-chan-sec" id="st-sec-groups" data-testid="settings-section-groups">
+          <div className="st-sec-hd">
+            <h3 className="st-h">群聊</h3>
+            <span className="st-save-hint live">选完即时生效</span>
+          </div>
+          {isErr(data.groups) ? (
+            <ErrorPage error={data.groups.error} feishu={feishu} />
+          ) : (
+            <GroupsTab p={data.groups as SettingsGroupsPage} ops={ops} feishu={feishu} />
+          )}
+        </section>
+      ) : null}
+
+      {hasNodes ? (
+        <section className="st-sec st-chan-sec" id="st-sec-nodes" data-testid="settings-section-nodes">
+          <div className="st-sec-hd">
+            <h3 className="st-h">设备</h3>
+            <span className="st-save-hint">本机与远端 SSH 节点</span>
+          </div>
+          {isErr(data.nodes) ? (
+            <ErrorPage error={data.nodes.error} feishu={feishu} />
+          ) : (
+            <NodesTab p={data.nodes as SettingsNodesPage} ops={ops} feishu={feishu} />
+          )}
+        </section>
+      ) : null}
+
+      {hasProxy ? (
+        <section className="st-sec st-chan-sec" id="st-sec-proxy" data-testid="settings-section-proxy">
+          <div className="st-sec-hd">
+            <h3 className="st-h">代答</h3>
+            <span className="st-save-hint">飞书自动代答与白名单</span>
+          </div>
+          {isErr(data.proxy) ? (
+            <ErrorPage error={data.proxy.error} feishu={feishu} />
+          ) : (
+            <ProxyTab p={data.proxy as SettingsProxyPage} ops={ops} feishu={feishu} />
+          )}
+        </section>
+      ) : null}
+    </div>
+  );
+};
+
 const Body: React.FC<{ data: SettingsData; tab: string; ops: Ops }> = ({ data, tab, ops }) => {
   const f: string = data.feishu;
   if (tab === 'diag') return <DiagTab data={data} />;
+  if (tab === 'channels') return <ChannelsTab data={data} ops={ops} feishu={f} />;
   if (tab === 'council') {
     const cfg = data.config && !isErr(data.config) ? (data.config as SettingsConfigPage) : null;
     return <CouncilTab cfg={cfg} ops={ops} feishu={f} launchModels={data.launch?.models ?? []} autoFallback={data.auto_fallback} />;
@@ -1560,9 +1649,6 @@ const Body: React.FC<{ data: SettingsData; tab: string; ops: Ops }> = ({ data, t
     case 'config': return <ConfigTab p={page as SettingsConfigPage} ops={ops} feishu={f} />;
     case 'workspace': return <WorkspaceTab p={page as SettingsWorkspacePage} ops={ops} feishu={f} />;
     case 'redaction': return <RedactionTab p={page as SettingsRedactionPage} ops={ops} feishu={f} />;
-    case 'groups': return <GroupsTab p={page as SettingsGroupsPage} ops={ops} feishu={f} />;
-    case 'nodes': return <NodesTab p={page as SettingsNodesPage} ops={ops} feishu={f} />;
-    case 'proxy': return <ProxyTab p={page as SettingsProxyPage} ops={ops} feishu={f} />;
     default: return <ErrorPage error="这一页网页还不会画" feishu={f} />;
   }
 };
@@ -1603,19 +1689,29 @@ const SettingsPage: React.FC = () => {
     return () => window.clearTimeout(timer);
   }, [pendingSection, tab]);
 
-  if (desktop && snap && !tabs.some((t) => t.key === tab)) {
+  const canonical = canonicalSettingsTab(tab);
+  const activeTab: string | undefined = tab ? canonical.tab : undefined;
+
+  useEffect(() => {
+    if (tab && canonical.sectionId && canonical.tab !== tab) {
+      setPendingSection(canonical.sectionId);
+      void nav(`/settings/${canonical.tab}`, { replace: true });
+    }
+  }, [tab, canonical.tab, canonical.sectionId, nav]);
+
+  if (desktop && snap && (!activeTab || !tabs.some((t) => t.key === activeTab))) {
     return <Navigate to={`/settings/${tabs[0].key}`} replace />;
   }
-  if (!desktop && tab && snap && !tabs.some((t) => t.key === tab)) {
+  if (!desktop && activeTab && snap && !tabs.some((t) => t.key === activeTab)) {
     return <Navigate to="/settings" replace />;
   }
 
   const diagCount: number = useMemo(() => diagAlertCount(snap?.data), [snap?.data]);
 
-  const tabBody = tab === 'appearance' ? (
+  const tabBody = activeTab === 'appearance' ? (
     <Appearance />
   ) : snap ? (
-    <Body data={snap.data} tab={tab ?? ''} ops={ops} />
+    <Body data={snap.data} tab={activeTab ?? ''} ops={ops} />
   ) : q.isError ? (
     <div className="st-empty">
       <p role="alert">设置没读到：{errorText(q.error)}</p>
@@ -1630,9 +1726,9 @@ const SettingsPage: React.FC = () => {
     </div>
   );
 
-  // 手机端：/settings 展示 4 组设置首页，/settings/:tab 展示二级详情页带返回（运行诊断已收归独立子页）
+  // 手机端：/settings 展示 4 组 8 页设置首页，/settings/:tab 展示二级详情页带返回（运行诊断已收归独立子页）
   if (!desktop) {
-    if (!tab) {
+    if (!activeTab) {
       return (
         <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
           <Head title="设置" />
@@ -1651,8 +1747,8 @@ const SettingsPage: React.FC = () => {
         </div>
       );
     }
-    const currentTab = tabs.find((t) => t.key === tab);
-    const groupLabel = findNavGroupLabel(groups, tab);
+    const currentTab = tabs.find((t) => t.key === activeTab);
+    const groupLabel = findNavGroupLabel(groups, activeTab);
     return (
       <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
         <Head title={currentTab?.label ?? '设置'} sub={groupLabel} back="/settings" />
@@ -1727,7 +1823,7 @@ const SettingsPage: React.FC = () => {
                       >
                         <span className="st-nav-label">{it.label}</span>
                         {it.key === 'diag' && diagCount > 0 ? (
-                          <span className="st-nav-badge" aria-label={`${diagCount} 项待关注`}>{diagCount}</span>
+                          <span className="st-nav-num short" aria-label={`${diagCount} 项待关注`}>{diagCount}</span>
                         ) : null}
                       </NavLink>
                     ))}

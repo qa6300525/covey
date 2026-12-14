@@ -323,7 +323,7 @@ def schedule_restart(ctx, record, now=None):
         return record
     current = update_job_record_if(ctx.state_dir, record["key"], lambda r: plan_restart(r, now) is not None,
                                    **schedule_fields(planned),
-                                   status_message=status_line(planned.due_at, planned.attempt, RESTARTED))
+                                   status_message=status_line(planned.due_at, planned.attempt, RESTARTED, state_dir=ctx.state_dir))
     return current or record
 
 
@@ -433,7 +433,7 @@ def button_note(label, follow=(), pending_kind=""):
     return result_note(result_note_text(label, follow, pending_kind), note_gist(label, bool(pending_kind)))
 
 
-def result_elements(topic_id, job_id, record, other=False):
+def result_elements(topic_id, job_id, record, other=False, state_dir=None):
     """What a failed task card shows after its answer when 检查并继续 applies: a pending automatic retry's status (when
     it runs, the rest in the fold), the buttons and what they do (``button_note``)."""
     label, follow = next_steps(record, other)
@@ -441,7 +441,7 @@ def result_elements(topic_id, job_id, record, other=False):
     elements = [actions(topic_id, job_id, bool(kind), record, other), button_note(label, follow, kind)]
     if kind:
         elements.insert(0, retry_status(
-            f"⏳ {status_line(record['auto_retry_at'], record['auto_retry_attempt'], kind, record.get('auto_retry_reset_at') or 0, state_dir=ctx.state_dir)}"))
+            f"⏳ {status_line(record['auto_retry_at'], record['auto_retry_attempt'], kind, record.get('auto_retry_reset_at') or 0, state_dir=state_dir)}"))
     return elements
 
 
@@ -729,7 +729,7 @@ def fire_fallback(gateway, owner, ctx, target, record):
                 show(owner, ctx, current, CANCELLED["uncertain"])
 
 
-def failed_controls(topic_id, job_id, record, other=False) -> list:
+def failed_controls(topic_id, job_id, record, other=False, state_dir=None) -> list:
     """The elements a failed task card gets after its answer (app/cards.py Cards.finish_result_controls inserts
     them): 技术详情, the words its body said before its one-line reason (app/turn_delivery.py card_text); its retry
     button as ``retry_label`` names it, with a pending automatic retry's status and 停止自动重试 when that is
@@ -742,7 +742,7 @@ def failed_controls(topic_id, job_id, record, other=False) -> list:
                and not record.get("policy_stop") and record.get("final_text") else [])
     label = retry_label(record)
     if label == "检查并继续":
-        return details + result_elements(topic_id, job_id, record, other)
+        return details + result_elements(topic_id, job_id, record, other, state_dir=state_dir)
     follow = next_steps(record, other)[1]
     if not label and not follow:
         return details

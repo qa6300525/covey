@@ -111,7 +111,7 @@ def recovery_card(record, *, continued=False, state_dir=None, moved_to=None, aut
     if retry and auto_retry.pending(record):
         # A pending automatic retry (a restart interrupted the task): its time and 停止自动重试 too, with the
         # element IDs auto_retry.show repaints when it is cancelled or refused.
-        actions, retry = auto_retry.result_elements(record["topic_id"], record["job_id"], record), None
+        actions, retry = auto_retry.result_elements(record["topic_id"], record["job_id"], record, state_dir=state_dir), None
     elif not continued and moved_to is None and record.get("topic_id"):
         # 看原因 and 拆小再试 (core/failure.py) after its button, as a failed task card has them, then what they do,
         # folded under them (the body no longer says it, the owner 2026-11-23).

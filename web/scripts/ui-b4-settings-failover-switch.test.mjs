@@ -10,7 +10,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const CV = join(ROOT, 'client', 'src', 'cv');
 const readWeb = (rel) => readFileSync(join(ROOT, rel), 'utf8');
 
-test('UI-B4′ #1：settingsNav 将分页稳定组织为 4 组并生成手机首页摘要与诊断角标计数', async () => {
+test('UI-B4′ #1：settingsNav 将分页稳定组织为 4 组 8 页并生成手机首页摘要与诊断角标计数', async () => {
   const nav = await import('../client/src/cv/settingsNav.ts');
   const data = {
     tabs: [
@@ -26,27 +26,38 @@ test('UI-B4′ #1：settingsNav 将分页稳定组织为 4 组并生成手机首
     project_memory_health: { scanned: 5, over_waterline_count: 1, needs_archive_count: 2, flagged_count: 3, over_waterline: [], needs_archive: [] },
     auto_fallback: { enabled: true, retries: 3, harness: 'agy', model: 'gemini-4-neon', effort: 'medium', target_label: 'agy · gemini-4-neon · medium', editable: true, source: 'settings' },
     config: { summary: '新话题：Claude Opus 5.5', topic: { title: '新话题', rows: [] }, more: [] },
+    groups: { summary: '3 个群 · 已启用 2', items: [] },
+    nodes: { summary: '2 台设备', items: [] },
+    proxy: { summary: '代答未开启', enabled: false, login_ok: true, rows: [], contacts: [] },
   };
   const tabs = nav.resolveSettingsTabs(data);
+  assert.equal(tabs.length, 8, '标准部署应严格保持 8 个设置分页');
   assert.ok(tabs.some((t) => t.key === 'appearance'), '应自动补齐本地外观与配色分页');
   assert.ok(tabs.some((t) => t.key === 'council'), '应拆分出讨论室与容灾分页');
   assert.ok(tabs.some((t) => t.key === 'notifications'), '应拆分出提醒与静默分页');
+  assert.ok(tabs.some((t) => t.key === 'channels'), '群聊/设备/代答应合并为 channels 分页');
   assert.ok(tabs.some((t) => t.key === 'diag'), '应补齐运行诊断独立分页');
   const groups = nav.buildSettingsNavGroups(tabs);
+  assert.equal(groups.length, 4);
   assert.deepEqual(groups.map((g) => g.label), ['模型与对话', '提醒与外观', '工作环境', '连接与诊断']);
   assert.deepEqual(groups[0].items.map((i) => i.key), ['config', 'council']);
   assert.deepEqual(groups[1].items.map((i) => i.key), ['notifications', 'appearance']);
   assert.deepEqual(groups[2].items.map((i) => i.key), ['workspace', 'redaction']);
-  assert.deepEqual(groups[3].items.map((i) => i.key), ['groups', 'nodes', 'proxy', 'diag']);
+  assert.deepEqual(groups[3].items.map((i) => i.key), ['channels', 'diag']);
+  assert.deepEqual(nav.canonicalSettingsTab('groups'), { tab: 'channels', sectionId: 'st-sec-groups' });
+  assert.deepEqual(nav.canonicalSettingsTab('nodes'), { tab: 'channels', sectionId: 'st-sec-nodes' });
+  assert.deepEqual(nav.canonicalSettingsTab('proxy'), { tab: 'channels', sectionId: 'st-sec-proxy' });
   assert.equal(nav.tabSummary(data, 'config', '默认'), '新话题：Claude Opus 5.5');
+  assert.equal(nav.tabSummary(data, 'channels', '默认'), '3 个群 · 已启用 2 · 2 台设备 · 代答未开启');
   assert.equal(nav.diagAlertCount(data), 4);
   assert.match(nav.tabSummary(data, 'diag', '默认'), /4 项待关注提醒/u);
   assert.match(nav.tabSummary(data, 'council', '默认'), /自动切备已启用/u);
   assert.equal(nav.findNavGroupLabel(groups, 'redaction'), '工作环境');
+  assert.equal(nav.findNavGroupLabel(groups, 'groups'), '连接与诊断');
   assert.equal(nav.findNavGroupLabel(groups, 'diag'), '连接与诊断');
 });
 
-test('UI-B4′ #2：settingsSearch 支持中英文多词实时过滤并命中讨论室、静默、自动切备与运行诊断页', async () => {
+test('UI-B4′ #2：settingsSearch 支持中英文多词实时过滤并命中讨论室、静默、自动切备、群聊设备代答与运行诊断页', async () => {
   const nav = await import('../client/src/cv/settingsNav.ts');
   const search = await import('../client/src/cv/settingsSearch.ts');
   const data = {
@@ -54,7 +65,9 @@ test('UI-B4′ #2：settingsSearch 支持中英文多词实时过滤并命中讨
       { key: 'config', label: '配置' },
       { key: 'workspace', label: '工作区' },
       { key: 'redaction', label: '脱敏' },
+      { key: 'groups', label: '群聊' },
       { key: 'nodes', label: '设备' },
+      { key: 'proxy', label: '代答' },
     ],
     feishu: '',
     auto_fallback: { enabled: true, retries: 3, harness: 'agy', model: 'gpt-6.3-astra', effort: 'high', target_label: 'agy · gpt-6.3-astra · high' },
@@ -67,7 +80,9 @@ test('UI-B4′ #2：settingsSearch 支持中英文多词实时过滤并命中讨
       more: [],
     },
     workspace: { summary: '2 个工作区', items: [{ name: 'covey', path: '/repo/covey', tags: [], note: '主仓库', used: 1 }], notes: true, note_length: 100 },
+    groups: { summary: '1 个群', items: [{ key: 'g1', name: '研发协作群', space: '群聊', free: '只有你' }] },
     nodes: { summary: '2 台设备', items: [{ alias: 'rubrics', title: '数据机 rubrics', line: '在线', local: false }] },
+    proxy: { summary: '代答已开启', enabled: true, login_ok: true, rows: [], contacts: [{ key: 'c1', name: '张三', kind: '私聊', from: '项目群', paused: false }] },
   };
   const tabs = nav.resolveSettingsTabs(data);
   const groups = nav.buildSettingsNavGroups(tabs);
@@ -82,6 +97,15 @@ test('UI-B4′ #2：settingsSearch 支持中英文多词实时过滤并命中讨
 
   const fbHits = search.searchSettings(idx, '自动切备');
   assert.ok(fbHits.some((h) => h.tab === 'council' && h.sectionId === 'st-sec-failover'));
+
+  const groupHits = search.searchSettings(idx, '研发协作群');
+  assert.ok(groupHits.some((h) => h.tab === 'channels' && h.sectionId === 'st-sec-groups'));
+
+  const nodeHits = search.searchSettings(idx, 'rubrics');
+  assert.ok(nodeHits.some((h) => h.tab === 'channels' && h.sectionId === 'st-sec-nodes'));
+
+  const proxyHits = search.searchSettings(idx, '张三 代答');
+  assert.ok(proxyHits.some((h) => h.tab === 'channels' && h.sectionId === 'st-sec-proxy'));
 
   const diagHits = search.searchSettings(idx, '水位 诊断');
   assert.ok(diagHits.some((h) => h.tab === 'diag' && h.sectionId === 'st-sec-diag-memory'));

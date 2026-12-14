@@ -1,28 +1,23 @@
 """Regression tests for T338 settings audit & ineffective-option fixes."""
 from __future__ import annotations
 
-import json
 import os
-import tempfile
 import threading
 import time
 import unittest
-from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 from support.world import UnifiedCase
 from covey.app import (
     auto_fallback,
+    auto_retry,
     butler as app_butler,
-    butler_asks,
     butler_harness,
-    butler_panel,
     butler_topics,
     council_cards,
     lane_routing,
     model_council,
-    web_launch,
     web_panels,
     web_settings,
 )
@@ -545,6 +540,36 @@ class T338SettingsFixesTest(UnifiedCase):
         state, msg = self.op(what="row", kind=cards.COMPACT, option="300000")
         self.assertEqual(state, "done", msg)
         self.assertEqual(butler_settings.load(self.ctx.state_dir).compact_tokens, 300_000)
+
+    def test_auto_retry_result_elements_reads_saved_auto_fallback_state_dir(self):
+        choices = self.web.choices(self.ctx)
+        codex_entry = next((v for v in choices.values() if v.get("harness") == "codex"), None)
+        target_model = codex_entry["model"] if codex_entry else ""
+        target_effort = (codex_entry.get("levels") or [""])[0] if codex_entry else ""
+        state, msg = self.op(
+            what="auto_fallback",
+            enabled=True,
+            retries=4,
+            harness="codex",
+            model=target_model,
+            effort=target_effort,
+        )
+        self.assertEqual(state, "done", msg)
+        rec = {
+            "status": "failed",
+            "execution_status": "failed",
+            "auto_retry_state": "pending",
+            "auto_retry_kind": auto_retry.AUTO_FALLBACK,
+            "auto_retry_at": time.time() + 60,
+            "auto_retry_attempt": 5,
+        }
+        # Works both without state_dir (backward-compatible) and with state_dir (reads main-thread.json target).
+        elems_plain = auto_retry.result_elements("topic", 7, rec)
+        self.assertTrue(elems_plain)
+        elems_state = auto_retry.result_elements("topic", 7, rec, state_dir=self.ctx.state_dir)
+        self.assertIn("codex", str(elems_state[0]))
+        ctrls = auto_retry.failed_controls("topic", 7, rec, state_dir=self.ctx.state_dir)
+        self.assertIn("codex", str(ctrls[0]))
 
 
 if __name__ == "__main__":

@@ -48,7 +48,8 @@ test('T338 #6：M115/M901/M191 落地护栏（独立运行诊断页、自动切�
   const shell = readWeb('client/src/cv/Shell.tsx');
   const serverSvc = readWeb('server/modules/workbench/workbench.query.service.ts');
 
-  // M115: 诊断收归独立 DiagTab，不再挂载到全局顶部/底部
+  // M115: 诊断收归独立 DiagTab，群聊/设备/代答合入 ChannelsTab（严格 4 组 8 页），不再挂载全局顶部/底部诊断
+  assert.match(settings, /const ChannelsTab: React\.FC/u);
   assert.match(settings, /const DiagTab: React\.FC/u);
   assert.match(settings, /const CouncilTab: React\.FC/u);
   assert.match(settings, /const NotificationsTab: React\.FC/u);

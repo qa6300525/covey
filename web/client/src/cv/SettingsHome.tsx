@@ -88,7 +88,7 @@ export const SettingsHome: React.FC<{
                         <span className="st-home-desc">{tabSummary(data, it.key, it.desc)}</span>
                       </div>
                       {badge > 0 ? (
-                        <span className="st-nav-badge" aria-label={`${badge} 项待关注`}>{badge}</span>
+                        <span className="st-nav-num short" aria-label={`${badge} 项待关注`}>{badge}</span>
                       ) : null}
                       <ChevronRight className="st-home-chev" aria-hidden="true" />
                     </button>
