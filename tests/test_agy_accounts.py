@@ -369,10 +369,10 @@ def _in_process_agy_stream(argv, *, stdin_text="", timeout=None, on_line=None, e
         if process_observer is not None:
             fake_proc = type("_FakeProc", (), {
                 "pid": None,
-                "poll": staticmethod(lambda: rc_holder[0]),
-                "signal_group": staticmethod(lambda _sig: None),
-                "terminate": staticmethod(lambda: None),
-                "kill": staticmethod(lambda: None),
+                "poll": lambda self: rc_holder[0],
+                "signal_group": lambda self, _sig: None,
+                "terminate": lambda self: None,
+                "kill": lambda self: None,
             })()
             process_observer(fake_proc)
         return code, stderr

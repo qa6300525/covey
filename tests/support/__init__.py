@@ -93,6 +93,16 @@ def _drain_trash() -> None:
 _atexit.register(_drain_trash)
 
 
+def _reset_trash_in_child() -> None:
+    global _TRASH_SEQ
+    _TRASH_DIRS.clear()
+    _TRASH_SEQ = _itertools.count(1)
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_trash_in_child)
+
+
 def _rmtree_after_the_notes(path, ignore_errors=False, onerror=None, *, onexc=None, dir_fd=None):
     if _FLUSH_NOTES is not None:
         _FLUSH_NOTES()

@@ -1078,6 +1078,12 @@ class OldestPythonTest(unittest.TestCase):
                 if depth == 0:
                     if escaped:
                         escaped = False
+                        if ch == "{":
+                            # In Python (both f"..." and rf"..."), '\{' still opens an expression.
+                            if i + 1 < n and line[i + 1] == "{":
+                                i += 2
+                                continue
+                            depth = 1
                     elif ch == "\\":
                         escaped = True
                     elif ch == quote:
@@ -1091,15 +1097,28 @@ class OldestPythonTest(unittest.TestCase):
                     if ch == quote:
                         return True
                     if ch == other:
-                        # Conservative: an inner other-quoted string might contain '}' before an outer-quote reuse.
-                        if quote in line[i + 1:]:
+                        if line[i:i + 3] == other * 3:
+                            return True
+                        # Skip inner other-quoted string so '}' inside it cannot close the outer expression.
+                        i += 1
+                        inner_esc = False
+                        while i < n:
+                            c2 = line[i]
+                            if inner_esc:
+                                inner_esc = False
+                            elif c2 == "\\":
+                                inner_esc = True
+                            elif c2 == other:
+                                break
+                            i += 1
+                        else:
                             return True
                     elif ch == "{":
                         depth += 1
                     elif ch == "}":
                         depth -= 1
                 i += 1
-            if depth > 0:
+            if depth > 0 or escaped:
                 return True
         return False
 
@@ -1152,6 +1171,9 @@ class OldestPythonTest(unittest.TestCase):
             """x = f"{'}' + "x"}"\n""",
             'x = f"{(\n    "a"\n)}"\n',
             'x = f"""{ """a""" }"""\n',
+            'x = f"abc\\\n{d["k"]}"\n',
+            'x = rf"\\{d["k"]}"\n',
+            """x = f"{'}' + (\n    "a"\n)}"\n""",
         ]
         for sample in samples:
             with self.subTest(sample=sample):

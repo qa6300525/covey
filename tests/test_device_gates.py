@@ -281,8 +281,8 @@ class DeviceTurn:
     @classmethod
     def _build_baseline(cls):
         holder = cls(methodName="test_a_whole_turn_leaves_the_hubs_stand_in_alone_and_asks_the_device_instead")
-        holder.setUp()
         try:
+            holder.setUp()
             seen = []
             real = devices.spawn_extras
             with mock.patch.dict(os.environ, {"COVEY_TURN_EXPORT": "1"}), \
@@ -295,21 +295,25 @@ class DeviceTurn:
             raise
         finally:
             # Unwind holder's global patches immediately before any test's setUp() runs so LIFO never inverts.
-            holder.stack.close()
+            stack = getattr(holder, "stack", None)
+            if stack is not None:
+                stack.close()
         return (holder, job, record, seen)
 
     @classmethod
     def _build_attachments(cls):
         holder = cls(methodName="test_the_attachments_are_put_on_the_device_and_the_prompt_never_names_the_hubs_copy")
-        holder.setUp()
         try:
+            holder.setUp()
             pic, doc, text = holder.attachments()
             record = holder.play_with_attachments(text)
         except BaseException:
             holder.doCleanups()
             raise
         finally:
-            holder.stack.close()
+            stack = getattr(holder, "stack", None)
+            if stack is not None:
+                stack.close()
         return (holder, pic, doc, record)
 
     @classmethod
