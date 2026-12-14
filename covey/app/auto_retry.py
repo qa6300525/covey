@@ -143,15 +143,21 @@ def jitter() -> float:
     return random.uniform(0, JITTER) if long_ladder() else 0.0
 
 
-def count_words(kind, attempt, state_dir=None):
-    """"（第 1/3 次）" for a kind that counts, else ""."""
+def retry_total(kind, state_dir=None) -> int | None:
+    """Total retries shown for ``kind`` (None when uncounted or immediate fallback)."""
     spec = KINDS[kind]
     if kind == AUTO_FALLBACK:
-        return ""
+        return None
     if kind in (RATE_LIMITED, RESOURCE_UNAVAILABLE) and auto_fallback.enabled(state_dir):
         total = auto_fallback.config(state_dir).retries
-        return f"（第 {attempt}/{total} 次）" if total > 0 else ""
-    return f"（第 {attempt}/{len(delays_of(kind))} 次）" if spec.counted or not long_ladder() else ""
+        return total if total > 0 else None
+    return len(delays_of(kind)) if spec.counted or not long_ladder() else None
+
+
+def count_words(kind, attempt, state_dir=None):
+    """"（第 1/3 次）" for a kind that counts, else ""."""
+    total = retry_total(kind, state_dir=state_dir)
+    return f"（第 {attempt}/{total} 次）" if total is not None else ""
 
 
 def made_progress(job, now=None) -> bool:

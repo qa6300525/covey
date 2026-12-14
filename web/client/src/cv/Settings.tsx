@@ -1660,44 +1660,72 @@ const SettingsPage: React.FC = () => {
   const q = useSettings(true);
   const ops: Ops = useOps();
   const snap = q.data ?? null;
+  const canonical = canonicalSettingsTab(tab);
+  const activeTab: string | undefined = tab ? canonical.tab : undefined;
   const [query, setQuery] = useState<string>('');
-  const [pendingSection, setPendingSection] = useState<string>('');
+  const [pendingAnchor, setPendingAnchor] = useState<{ tab: string; sectionId: string } | null>(() =>
+    canonical.sectionId ? { tab: canonical.tab, sectionId: canonical.sectionId } : null
+  );
 
   const tabs = useMemo(() => resolveSettingsTabs(snap?.data), [snap?.data]);
   const groups = useMemo(() => buildSettingsNavGroups(tabs), [tabs]);
   const searchIndex = useMemo(() => buildSettingsSearchIndex(snap?.data, groups), [snap?.data, groups]);
   const hits = useMemo(() => searchSettings(searchIndex, query), [searchIndex, query]);
+  const diagCount: number = useMemo(() => diagAlertCount(snap?.data), [snap?.data]);
 
   const jumpTo = useCallback((nextTab: string, sectionId?: string): void => {
     setQuery('');
-    setPendingSection(sectionId ?? '');
-    void nav(`/settings/${nextTab}`);
+    const target = canonicalSettingsTab(nextTab);
+    const resolvedSection = sectionId ?? target.sectionId;
+    setPendingAnchor(resolvedSection ? { tab: target.tab, sectionId: resolvedSection } : null);
+    void nav(`/settings/${target.tab}`);
   }, [nav]);
 
   useEffect(() => {
-    if (!pendingSection) return undefined;
-    const targetId = pendingSection;
-    const timer = window.setTimeout(() => {
-      const el = document.getElementById(targetId);
+    if (tab && canonical.sectionId && canonical.tab !== tab) {
+      setPendingAnchor({ tab: canonical.tab, sectionId: canonical.sectionId });
+      void nav(`/settings/${canonical.tab}`, { replace: true });
+    }
+  }, [tab, canonical.tab, canonical.sectionId, nav]);
+
+  useEffect(() => {
+    if (!pendingAnchor) return undefined;
+    if (activeTab && activeTab !== pendingAnchor.tab) {
+      setPendingAnchor(null);
+      return undefined;
+    }
+    const needsSnap = pendingAnchor.tab !== 'appearance';
+    if (needsSnap && !snap) return undefined;
+
+    let cancelled = false;
+    let rafId = 0;
+    let attempts = 0;
+    const MAX_ATTEMPTS = 8;
+
+    const tryScroll = (): void => {
+      if (cancelled) return;
+      const el = document.getElementById(pendingAnchor.sectionId);
       if (el) {
         el.scrollIntoView({ behavior: 'smooth', block: 'start' });
         el.classList.add('st-jump-flash');
         window.setTimeout(() => el.classList.remove('st-jump-flash'), 1200);
+        setPendingAnchor(null);
+        return;
       }
-      setPendingSection('');
-    }, 60);
-    return () => window.clearTimeout(timer);
-  }, [pendingSection, tab]);
+      attempts += 1;
+      if (attempts < MAX_ATTEMPTS) {
+        rafId = window.requestAnimationFrame(tryScroll);
+      } else {
+        setPendingAnchor(null);
+      }
+    };
 
-  const canonical = canonicalSettingsTab(tab);
-  const activeTab: string | undefined = tab ? canonical.tab : undefined;
-
-  useEffect(() => {
-    if (tab && canonical.sectionId && canonical.tab !== tab) {
-      setPendingSection(canonical.sectionId);
-      void nav(`/settings/${canonical.tab}`, { replace: true });
-    }
-  }, [tab, canonical.tab, canonical.sectionId, nav]);
+    rafId = window.requestAnimationFrame(tryScroll);
+    return () => {
+      cancelled = true;
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [pendingAnchor, activeTab, snap]);
 
   if (desktop && snap && (!activeTab || !tabs.some((t) => t.key === activeTab))) {
     return <Navigate to={`/settings/${tabs[0].key}`} replace />;
@@ -1705,8 +1733,6 @@ const SettingsPage: React.FC = () => {
   if (!desktop && activeTab && snap && !tabs.some((t) => t.key === activeTab)) {
     return <Navigate to="/settings" replace />;
   }
-
-  const diagCount: number = useMemo(() => diagAlertCount(snap?.data), [snap?.data]);
 
   const tabBody = activeTab === 'appearance' ? (
     <Appearance />

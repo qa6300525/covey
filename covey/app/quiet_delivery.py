@@ -47,7 +47,7 @@ class QuietDelivery:
         if saved:
             return f"{UNFINISHED}{saved}"
         if self.retry:
-            return f"{UNFINISHED}{auto_retry.status_line(*self.retry)}。"
+            return f"{UNFINISHED}{auto_retry.status_line(*self.retry, state_dir=self.ctx.state_dir)}。"
         first = (self.turn.final_text or "").strip().splitlines()
         return safe_text(first[0], 300) if first else UNFINISHED
 

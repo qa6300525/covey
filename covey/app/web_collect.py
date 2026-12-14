@@ -1259,7 +1259,7 @@ class Collector:
                 # Why it did not succeed and what next, with what the page's buttons do (web_turns.failure_of). Not of a task
                 # still running: its answer line is written once its result has gone out and before its record says so
                 # (app/worker.py deliver), and a look in between read it as 没发出去.
-                fail = web_turns.failure_of(job) if job.get("status") not in RUNNING else None
+                fail = web_turns.failure_of(job, state_dir=state) if job.get("status") not in RUNNING else None
                 if fail:
                     turn["failure"] = fail
                     if turn.get("role") == "agent":
@@ -1305,7 +1305,7 @@ class Collector:
                      "status": "stopped" if latest.get("status") == "cancelled" else "failed", "job_id": str(latest.get("job_id") or ""),
                      "started_at": board_read.started_at(latest), "ended_at": at, "artifacts": []}
             ended.update(self.ended_extras(state, latest))
-            fail = web_turns.failure_of(latest)
+            fail = web_turns.failure_of(latest, state_dir=state)
             if fail:  # A stop the owner did not make (官方拒绝, a guard) did not succeed either (data contract v10).
                 ended["failure"], ended["status"] = fail, "failed"
             self.mark_collab(ended, latest.get("message_id"))

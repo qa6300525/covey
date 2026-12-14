@@ -183,7 +183,7 @@ class TurnDelivery(AnswerParts, QuietDelivery):
                                                           f"结果发送失败；{retry_hint()} 可重新投递")
             self.retry = None  # An undelivered failure is redelivered, not retried.
         elif self.retry is not None:
-            turn.status_message = auto_retry.status_line(*self.retry)
+            turn.status_message = auto_retry.status_line(*self.retry, state_dir=ctx.state_dir)
         if delivered and execution_status == "waiting_user" and getattr(job, "cancel_requested_at", None) and job.cancel_event.is_set():
             # A stop click moved the record to cancel_requested while the turn finished with a question:
             # cancel_requested -> waiting_user is illegal in JOB_TRANSITIONS, whereas cancel_requested -> done is legal
@@ -517,7 +517,7 @@ class TurnDelivery(AnswerParts, QuietDelivery):
                 and (execution_status == "failed" or refused)):
             try:
                 notice_text = (f"任务 #{job.job_id}：任务失败。已保存的主任务回复见本话题正文或文件。" if standalone_verified
-                               else f"任务 #{job.job_id}：任务失败。{auto_retry.status_line(*self.retry)}。" if self.retry
+                               else f"任务 #{job.job_id}：任务失败。{auto_retry.status_line(*self.retry, state_dir=ctx.state_dir)}。" if self.retry
                                else f"任务 #{job.job_id}：任务失败。请查看本话题的结果卡片。")
                 if refused or placement.quiet(ctx.state_dir, job):
                     # The card is in the owner's message's thread: a failure or a refusal is said at the top level too

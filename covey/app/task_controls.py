@@ -665,7 +665,7 @@ class TaskControls(Redelivery):
             job.auto_fallback = dict(fallback_info)
             queued = f"原模型资源不可用，已自动切换至 {fallback_info.get('label') or '备用模型'} 接着做"
         else:
-            queued = auto_retry.queued_line(kind, automatic) if automatic else "重试已入队"
+            queued = auto_retry.queued_line(kind, automatic, state_dir=ctx.state_dir) if automatic else "重试已入队"
         # A quiet butler turn's (core/placement.py Row.quiet, D1): no card of its own yet (one at the top level
         # is its recovery card), its card held back as the first turn's was, its reactions on the owner's message.
         # A lead's never has a card (Row.task_card), whatever an older release sent for the turn it retries.

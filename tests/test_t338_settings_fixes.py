@@ -571,6 +571,189 @@ class T338SettingsFixesTest(UnifiedCase):
         ctrls = auto_retry.failed_controls("topic", 7, rec, state_dir=self.ctx.state_dir)
         self.assertIn("codex", str(ctrls[0]))
 
+    def test_auto_retry_count_consistent_across_delivery_notice_queue_and_web(self):
+        from support import make_job
+        from covey.app import web_turns
+        from covey.app.turn_delivery import TurnDelivery
+        from covey.core.jobs import job_key, upsert_job_record
+
+        choices = self.web.choices(self.ctx)
+        codex_entry = next((v for v in choices.values() if v.get("harness") == "codex"), None)
+        target_model = codex_entry["model"] if codex_entry else ""
+        target_effort = (codex_entry.get("levels") or [""])[0] if codex_entry else ""
+
+        # Env defaults to retries=3, while web settings configure enabled=True, retries=1.
+        with mock.patch.dict(
+            os.environ,
+            {
+                "COVEY_AUTO_FALLBACK": "0",
+                "COVEY_AUTO_FALLBACK_RETRIES": "3",
+                "COVEY_AUTO_FALLBACK_HARNESS": "",
+            },
+        ):
+            state, msg = self.op(
+                what="auto_fallback",
+                enabled=True,
+                retries=1,
+                harness="codex",
+                model=target_model,
+                effort=target_effort,
+            )
+            self.assertEqual(state, "done", msg)
+
+            tid = "r" * 32
+            due_at = time.time() + 60
+            write_json(
+                topic_file(self.ctx.state_dir, tid),
+                {
+                    "topic_id": tid,
+                    "chat_id": "dm",
+                    "root_id": "om_root_retry",
+                    "thread_id": "omt_retry",
+                    "harness_id": "claude",
+                    "binding_revision": 1,
+                    "workspace_name": "project",
+                    "workdir": str(self.work.resolve()),
+                    "model": "claude-opus",
+                    "effort": "high",
+                },
+            )
+            import dataclasses
+            ctx = dataclasses.replace(
+                self.ctx,
+                topic_id=tid,
+                reply_to_message_id="om_root_retry",
+                workspace_name="project",
+                workdir=str(self.work.resolve()),
+                history_path=self.ctx.state_dir / "history-retry.jsonl",
+                session_path=self.ctx.state_dir / "session-retry.json",
+                sessions_dir=self.ctx.state_dir / "sessions",
+                timeout=300,
+                model="claude-opus",
+                effort="high",
+                options={"binding_revision": 1},
+            )
+
+            # 1. TurnDelivery failure settlement (status_message + terminal notice) & QuietDelivery.notice_words
+            planned = auto_retry.Planned(due_at, 1, auto_retry.RESOURCE_UNAVAILABLE)
+            job = make_job(
+                job_id=42,
+                topic_id=tid,
+                chat_id="dm",
+                message_id="om_fail_42",
+                progress=SimpleNamespace(card_id="card_42", message_id="om_card_42"),
+                checkpoint_path=str(self.ctx.state_dir / "cp-42.json"),
+                sender_id=self.env.runtime.owner_open_id,
+                user_text="测试重试一致性",
+            )
+            turn = SimpleNamespace(
+                status="failed",
+                status_message="quota_exhausted",
+                final_text="额度不足",
+                verified_delivery=None,
+                verified_outcome=SimpleNamespace(status="failed", notice=lambda: "", error_code="quota_exhausted"),
+                outcome=SimpleNamespace(status="failed", error_code="quota_exhausted", policy_event=None),
+                allow_resume=True,
+            )
+            mock_cards = mock.Mock()
+            mock_cards.render_stream_final = lambda j, text, **kw: text
+            mock_cards.exceeds_stream_card_limit = lambda text: False
+            mock_cards.body_cut.return_value = False
+            mock_cards.update_job_streaming_reply.return_value = True
+            record_calls = []
+            send_text = mock.Mock(return_value=True)
+            delivery = TurnDelivery(
+                job,
+                ctx,
+                turn,
+                prefix="p",
+                cards=mock_cards,
+                runtime=mock.Mock(),
+                artifacts=mock.Mock(),
+                questions=mock.Mock(),
+                steering=mock.Mock(),
+                record_job_state=lambda c, j, st, sm, **kw: record_calls.append((st, sm, kw)),
+                send_text=send_text,
+                retry=planned,
+            )
+            with mock.patch.object(TurnDelivery, "texts", return_value=("额度不足", "额度不足", False)), \
+                    mock.patch.object(TurnDelivery, "send", return_value=(True, True)), \
+                    mock.patch("covey.app.turn_delivery.append_history"), \
+                    mock.patch("covey.app.turn_delivery.close_streaming_reply_async"), \
+                    mock.patch("covey.app.turn_delivery.show_outcome"), \
+                    mock.patch("covey.app.turn_delivery.butler_reply.show_dropped", return_value=False), \
+                    mock.patch("covey.app.turn_delivery.butler_reply.say_outcome"):
+                delivery.deliver(None)
+
+            # Settlement status_message written to job record uses 1/1 (not 1/3)
+            self.assertIn("（第 1/1 次）", turn.status_message)
+            self.assertNotIn("1/3", turn.status_message)
+            self.assertTrue(any("（第 1/1 次）" in sm for _, sm, _ in record_calls))
+            self.assertFalse(any("1/3" in sm for _, sm, _ in record_calls))
+
+            # Failure terminal notification uses 1/1 (not 1/3)
+            send_text.assert_called_once()
+            notice_text = send_text.call_args.args[2]
+            self.assertIn("（第 1/1 次）", notice_text)
+            self.assertNotIn("1/3", notice_text)
+
+            # QuietDelivery.notice_words uses 1/1 (not 1/3)
+            quiet_words = delivery.notice_words()
+            self.assertIn("（第 1/1 次）", quiet_words)
+            self.assertNotIn("1/3", quiet_words)
+
+            # 2. Result card (result_elements) & Web workbench (web_turns.failure_of) use 1/1 / total=1
+            jkey = job_key("om_fail_42", 42)
+            rec = {
+                "key": jkey,
+                "job_id": 42,
+                "message_id": "om_fail_42",
+                "topic_id": tid,
+                "chat_id": "dm",
+                "kind": "chat",
+                "backend": "claude",
+                "harness_id": "claude",
+                "model": "claude-opus",
+                "effort": "high",
+                "binding_revision": 1,
+                "status": "failed",
+                "execution_status": "failed",
+                "failure_code": "quota_exhausted",
+                "status_message": turn.status_message,
+                "user_text": "测试重试一致性",
+                "workdir": str(self.work.resolve()),
+                "auto_retry_state": "pending",
+                "auto_retry_kind": auto_retry.RESOURCE_UNAVAILABLE,
+                "auto_retry_at": due_at,
+                "auto_retry_attempt": 1,
+            }
+            upsert_job_record(self.ctx.state_dir, jkey, **{k: v for k, v in rec.items() if k != "key"})
+            elems = auto_retry.result_elements(tid, 42, rec, state_dir=self.ctx.state_dir)
+            self.assertIn("（第 1/1 次）", str(elems[0]))
+            self.assertNotIn("1/3", str(elems[0]))
+
+            web_fail_res = web_turns.failure_of(rec, state_dir=self.ctx.state_dir)
+            self.assertEqual(web_fail_res["auto_retry"]["total"], 1)
+            web_fail_rl = web_turns.failure_of(
+                {**rec, "failure_code": "rate_limited", "auto_retry_kind": auto_retry.RATE_LIMITED},
+                state_dir=self.ctx.state_dir,
+            )
+            self.assertEqual(web_fail_rl["auto_retry"]["total"], 1)
+
+            # 3. TaskControls automatic retry queued line uses 1/1 (not 1/3)
+            claude_app = self.env.topics.apps["claude"]
+            queued_msgs = []
+            with mock.patch.object(claude_app.controls.cards, "create_streaming_reply", return_value=None), \
+                    mock.patch.object(
+                        claude_app.controls,
+                        "record_job_state",
+                        side_effect=lambda c, j, st, sm, **kw: queued_msgs.append((st, sm)),
+                    ), \
+                    mock.patch.object(claude_app.controls.runtime, "enqueue_reply_job", return_value=None):
+                claude_app.controls.retry_topic(ctx, "dm", "auto-retry-42-1", job_id=42, automatic=1)
+            self.assertTrue(any(st == "queued" and "（第 1/1 次）" in sm for st, sm in queued_msgs), queued_msgs)
+            self.assertFalse(any("1/3" in sm for _, sm in queued_msgs), queued_msgs)
+
 
 if __name__ == "__main__":
     unittest.main()

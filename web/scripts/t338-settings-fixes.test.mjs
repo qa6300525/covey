@@ -68,3 +68,17 @@ test('T338 #6：M115/M901/M191 落地护栏（独立运行诊断页、自动切�
   assert.match(wfCard, /data-testid="failover-enabled-switch"/u);
   assert.match(serverSvc, /what === 'auto_fallback'/u);
 });
+
+test('T338 #7：旧链接冷启动（/settings/groups|nodes|proxy）等待 snap 到达与目标分区挂载后再滚动定位', () => {
+  const settings = readWeb('client/src/cv/Settings.tsx');
+  const nav = readWeb('client/src/cv/settingsNav.ts');
+  // 全部三条旧路径都映射到 channels 对应锚点
+  assert.match(nav, /groups:\s*'st-sec-groups'/u);
+  assert.match(nav, /nodes:\s*'st-sec-nodes'/u);
+  assert.match(nav, /proxy:\s*'st-sec-proxy'/u);
+  // 首帧即可捕获初始旧路由锚点，且不得在 snap 未返回时提前 60ms 清空
+  assert.match(settings, /useState<\{ tab: string; sectionId: string \} \| null>\(\(\) =>\s*canonical\.sectionId \?/u);
+  assert.match(settings, /if \(needsSnap && !snap\) return undefined;/u);
+  assert.match(settings, /\}, \[pendingAnchor, activeTab, snap\]\);/u);
+  assert.doesNotMatch(settings, /setPendingSection\(''\);\s*\}, 60\)/u);
+});

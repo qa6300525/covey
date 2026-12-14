@@ -279,7 +279,7 @@ RECOVER, SWITCH, FEISHU = "recover", "switch", "feishu"
 STOP_AUTO_RETRY = "stop_auto_retry"  # 停止自动重试, the ``recover`` action that cancels a pending automatic retry.
 
 
-def failure_of(record) -> dict | None:
+def failure_of(record, state_dir=None) -> dict | None:
     """The ``failure`` of the turn the job ``record`` made (core/failure.py failure_view: ``title``, ``detail``, ``actions``), or None
     when it succeeded, waits, runs or the owner stopped it; with ``labels`` (each action's button as the task card says it: continue is
     检查并继续 or 重新投递结果, retry 现在重试), ``how`` (``RECOVER``, ``SWITCH`` or ``FEISHU`` for each action) and, while an automatic
@@ -298,12 +298,11 @@ def failure_of(record) -> dict | None:
     if auto_retry.pending(record):
         kind = auto_retry.kind_of(record)
         now = failure.RETRY if failure.RETRY in actions else failure.CONTINUE
-        counted = auto_retry.KINDS[kind].counted or not auto_retry.long_ladder()
         at, attempt = record.get("auto_retry_at"), record.get("auto_retry_attempt")
         out["auto_retry"] = {"state": "pending",
                              "at": round(at) if isinstance(at, (int, float)) and not isinstance(at, bool) else None,
                              "attempt": attempt if isinstance(attempt, int) and not isinstance(attempt, bool) else None,
-                             "total": len(auto_retry.delays_of(kind)) if counted else None, "kind": kind, "now": now}
+                             "total": auto_retry.retry_total(kind, state_dir=state_dir), "kind": kind, "now": now}
         labels.setdefault(now, failure.LABELS[failure.RETRY] if now == failure.RETRY else failure.label(record, now))
         labels[STOP_AUTO_RETRY] = "停止自动重试"
         how.setdefault(now, RECOVER)
