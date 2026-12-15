@@ -611,6 +611,8 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
     last_activity_at = int(st.st_mtime)
     ended_at = 0
     last_ordinal = 0
+    task_started_count = 0
+    last_task_started_at = 0
     status = "preparing"
     conclusion = ""
     tokens = {"input": 0, "output": 0, "cache_read": 0, "total": 0}
@@ -690,6 +692,9 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
             if ptype == "task_started":
                 status = "running"
                 ended_at = 0
+                task_started_count += 1
+                if ts:
+                    last_task_started_at = max(last_task_started_at, ts)
             elif ptype == "task_complete":
                 status = "completed"
                 ended_at = ts or last_activity_at
@@ -846,6 +851,8 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
         "last_activity_at": last_activity_at,
         "ended_at": ended_at,
         "ordinal": last_ordinal,
+        "task_started_count": task_started_count,
+        "last_task_started_at": last_task_started_at,
         "file_mtime_ns": st.st_mtime_ns,
         "file_size": st.st_size,
         "tokens": tokens,
@@ -1269,19 +1276,19 @@ def _merge_rollout_record(
         parsed_status = str(parsed.get("status") or cur.get("status") or "preparing")
         parsed_mtime = int(parsed.get("file_mtime_ns") or 0)
         parsed_size = int(parsed.get("file_size") or 0)
-        cur_mtime = int(cur.get("file_mtime_ns") or 0)
-        cur_size = int(cur.get("file_size") or 0)
-        if cur.get("source") == "rollout" and cur_mtime > 0:
-            rollout_unchanged = parsed_mtime == cur_mtime and parsed_size == cur_size
-        elif cur.get("source") == "event":
-            rollout_unchanged = parsed_mtime <= cur_mtime
+        parsed_starts = int(parsed.get("task_started_count") or 0)
+        parsed_last_start = int(parsed.get("last_task_started_at") or 0)
+        if "rollout_task_starts" in cur:
+            has_new_start = parsed_starts > int(cur.get("rollout_task_starts") or 0)
+        elif parsed_last_start > 0:
+            has_new_start = parsed_last_start > int(cur.get("ended_at") or 0)
         else:
-            rollout_unchanged = int(parsed.get("last_activity_at") or 0) <= int(cur.get("ended_at") or 0)
+            has_new_start = False
         keep_stopped = (
             cur.get("status") == "interrupted"
             and cur.get("end_reason") in _FALLBACK_SETTLE_REASONS
             and parsed_status in ACTIVE_STATUSES
-            and rollout_unchanged
+            and not has_new_start
         )
         raw_steps = (
             (cur.get("recent_steps") or parsed.get("recent_steps") or [])
@@ -1310,6 +1317,7 @@ def _merge_rollout_record(
             "last_activity_at": int(cur.get("last_activity_at") or 0) if keep_stopped else int(parsed.get("last_activity_at") or cur.get("last_activity_at") or 0),
             "ended_at": int(cur.get("ended_at") or 0) if keep_stopped else int(parsed.get("ended_at") or cur.get("ended_at") or 0),
             "ordinal": int(parsed.get("ordinal") or cur.get("ordinal") or 0),
+            "rollout_task_starts": parsed_starts,
             "file_mtime_ns": parsed_mtime,
             "file_size": parsed_size,
             "tokens": parsed.get("tokens") or cur.get("tokens") or {"input": 0, "output": 0, "cache_read": 0, "total": 0},

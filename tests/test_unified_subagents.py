@@ -583,6 +583,82 @@ class UnifiedSubagentsTests(unittest.TestCase):
                     self.assertEqual(after_by_id2[ev_id]["status"], "interrupted")
                     self.assertEqual(after_by_id2[ro_id]["status"], "interrupted")
 
+    def test_settled_codex_subagent_ignores_late_non_start_rollout_append_but_reopens_on_new_task_started(self):
+        """After fallback settlement marks a Codex subagent interrupted (normal turn end, cancelled
+        close_turn, or web_stop), late non-start rollout appends such as token_count must keep it
+        interrupted, while a genuine new task_started event in the rollout reopens it to running."""
+        import threading
+        from covey.backends.codex.turn import close_turn
+
+        for mode in ("completed", "cancelled", "web_stop"):
+            with self.subTest(mode=mode):
+                topic = f"topic_late_append_{mode}"
+                parent = f"parent-late-{mode}"
+                child = f"child-late-{mode}"
+                inter, ctx, job = _make_interaction(self.state, "codex", topic)
+                job.session_id = parent
+                if mode == "cancelled":
+                    job.cancel_event.set()
+                rollout = self.state / f"rollout-{child}.jsonl"
+                rows = [
+                    {"type": "session_meta", "payload": {
+                        "id": child, "parent_thread_id": parent, "thread_source": "subagent"}},
+                    {"type": "event_msg", "payload": {"type": "task_started"}},
+                ]
+                rollout.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+                meta = core_subagents._read_session_meta(rollout)
+
+                def _append_token_count():
+                    with rollout.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"type": "event_msg", "payload": {
+                            "type": "token_count", "info": {"total_token_usage": {"input_tokens": 10}}}}) + "\n")
+
+                with patch.object(core_subagents, "_scan_codex_subagents", return_value=({parent: [meta]}, {child: meta})):
+                    before, _ = core_subagents.sync_topic_subagents(self.state, topic, [parent])
+                    self.assertEqual(before[0]["status"], "running")
+
+                    if mode == "web_stop":
+                        closed = core_subagents.reconcile_orphan_subagents(
+                            self.state, topic_id=topic, grace_seconds=0, include_rollout=True, end_reason="web_stop",
+                        )
+                        self.assertEqual(closed, [child])
+                        _append_token_count()
+                    else:
+                        settled_at_close = []
+
+                        def _close():
+                            settled_at_close.append(core_subagents.list_persisted(self.state, topic)[0]["status"])
+                            _append_token_count()
+                            return True
+
+                        def _event(kind, payload, _rpc):
+                            if kind == "trace_finished":
+                                inter.structured_harness_event(ctx, job, kind, payload, None)
+
+                        rpc = SimpleNamespace(
+                            input_lock=threading.Lock(), accepting_input=True,
+                            close=_close, process=SimpleNamespace(poll=lambda: 0),
+                        )
+                        self.assertEqual(close_turn(rpc, lambda _: None, _event, mode, ""), (mode, "", True, True))
+                        self.assertEqual(settled_at_close, ["interrupted"])
+
+                    # Late token_count append must NOT reopen the settled subagent.
+                    core_subagents.invalidate_topic_cache(self.state, topic)
+                    after, _ = core_subagents.sync_topic_subagents(self.state, topic, [parent])
+                    persisted = core_subagents.list_persisted(self.state, topic)[0]
+                    self.assertEqual(after[0]["status"], "interrupted")
+                    self.assertEqual(persisted["status"], "interrupted")
+                    self.assertEqual(persisted["tokens"]["input"], 10)
+
+                    # A genuine new task_started in the rollout reopens it back to running.
+                    with rollout.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"type": "event_msg", "payload": {"type": "task_started"}}) + "\n")
+                    core_subagents.invalidate_topic_cache(self.state, topic)
+                    reopened, _ = core_subagents.sync_topic_subagents(self.state, topic, [parent])
+                    persisted_reopened = core_subagents.list_persisted(self.state, topic)[0]
+                    self.assertEqual(reopened[0]["status"], "running")
+                    self.assertEqual(persisted_reopened["status"], "running")
+
 
 if __name__ == "__main__":
     unittest.main()
