@@ -239,7 +239,7 @@ def switch_topic(topics, ctx, chat, form, name, model, effort, work_mode="", *, 
                 # is made from it (app/switch_handoff.py); the entry kept is noted.
                 outgoing["rewind_keep"] = str(marker.get("keep") or "")
             incoming = {"harness_id": name, "title": new_app.spec.title, "model": model, "effort": effort,
-                        "work_mode": work_mode, **(place or here)}
+                        "work_mode": work_mode, "redaction": bool(redaction), **(place or here)}
             # A pointer the new Harness kept from an earlier binding (or this one) would
             # resume a session that missed the turns in between: it always starts fresh.
             _clear_pointer(new_app, topic_dir / new_app.spec.session_filename)

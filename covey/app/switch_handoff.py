@@ -148,10 +148,16 @@ def workspace_only_switch(switch, *, new_redaction=None) -> bool:
             return False
     if "redaction" not in old:
         return False
-    target_redaction = new["redaction"] if "redaction" in new else new_redaction
-    if target_redaction is None:
+    old_redaction = bool(old["redaction"])
+    if "redaction" in new:
+        if old_redaction != bool(new["redaction"]):
+            return False
+        if new_redaction is not None and old_redaction != bool(new_redaction):
+            return False
+        return True
+    if new_redaction is None:
         return False
-    return bool(old["redaction"]) == bool(target_redaction)
+    return old_redaction == bool(new_redaction)
 
 
 def _say(note, text):

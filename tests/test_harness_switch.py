@@ -1716,6 +1716,99 @@ class HarnessSwitchTests(UnifiedCase):
         summary.assert_called_once()
         self.assertIn('改工作模式摘要', note)
 
+    def test_consecutive_redaction_toggle_after_workspace_switch_still_summarizes(self):
+        """Switching workspace + redaction on, then turning redaction back off before the first turn,
+        must NOT be misclassified as a workspace-only switch because switch['to']['redaction'] preserves
+        the target redaction at switch time (and the symmetric toggle on before first turn also summarizes)."""
+        base_from = {'harness_id': 'claude', 'model': 'claude-model', 'provider': 'native',
+                     'effort': 'high', 'work_mode': '', 'redaction': False, 'workdir': '/a'}
+        base_to = {'harness_id': 'claude', 'model': 'claude-model', 'provider': 'native',
+                   'effort': 'high', 'work_mode': '', 'workdir': '/b'}
+        # Stored to.redaction detects mismatch even if live redaction was later reverted to False.
+        self.assertFalse(switch_handoff.workspace_only_switch(
+            {'from': base_from, 'to': {**base_to, 'redaction': True}}, new_redaction=False))
+        self.assertFalse(switch_handoff.workspace_only_switch(
+            {'from': base_from, 'to': {**base_to, 'redaction': True}}, new_redaction=None))
+        # Symmetric: pure workspace switch (to.redaction=False), then live redaction turned on before first turn.
+        self.assertFalse(switch_handoff.workspace_only_switch(
+            {'from': base_from, 'to': {**base_to, 'redaction': False}}, new_redaction=True))
+        # Matching stored to.redaction with unchanged (or omitted) live redaction stays workspace-only.
+        self.assertTrue(switch_handoff.workspace_only_switch(
+            {'from': base_from, 'to': {**base_to, 'redaction': False}}, new_redaction=False))
+        self.assertTrue(switch_handoff.workspace_only_switch(
+            {'from': base_from, 'to': {**base_to, 'redaction': False}}, new_redaction=None))
+        # Legacy switch record lacking to.redaction falls back to live new_redaction.
+        self.assertTrue(switch_handoff.workspace_only_switch({'from': base_from, 'to': base_to}, new_redaction=False))
+        self.assertFalse(switch_handoff.workspace_only_switch({'from': base_from, 'to': base_to}, new_redaction=True))
+        self.assertFalse(switch_handoff.workspace_only_switch({'from': base_from, 'to': base_to}, new_redaction=None))
+
+        # End-to-end A (exact repro): Claude redaction off -> workspace switch + redaction on -> redaction off before turn 1.
+        redacting(self, 'claude')
+        self.switch_to('claude:claude-model', tag='-to-claude')
+        _, claude_ctx = self.route('src')
+        write_session_id(claude_ctx.session_path, str(uuid.uuid4()))
+        append_history(self.source.history_path, 'user', 'round before switch', {})
+        append_history(self.source.history_path, 'assistant', 'reply before switch', {})
+        upsert_job_record(self.ctx.state_dir, 'job-1', backend='claude', harness_id='claude',
+                          binding_revision=self.topic()['binding_revision'])
+
+        other_a = self.root / 'other-consec-a'
+        other_a.mkdir()
+        resolve_selection(self.ctx.state_dir, self.ctx.default_workdir, str(other_a))
+
+        form, path, _ = self.open(click='click-consec-a1')
+        self.click(form, hs.WORKSPACE, 'other-consec-a', 'ca1')
+        self.click(json.loads(path.read_text()), hs.REDACTION, 'on', 'ca1')
+        self.click(json.loads(path.read_text()), hs.CONFIRM, tag='ca1')
+        after_first = self.topic()
+        rev_a = after_first['binding_revision']
+        self.assertTrue(after_first.get('redaction'))
+        self.assertIs(after_first['switches'][-1]['from']['redaction'], False)
+        self.assertIs(after_first['switches'][-1]['to']['redaction'], True)
+
+        # Before first turn starts, turn redaction off alone (rebind=False).
+        form2, path2, _ = self.open(click='click-consec-a2')
+        self.click(form2, hs.REDACTION, 'off', 'ca2')
+        self.click(json.loads(path2.read_text()), hs.CONFIRM, tag='ca2')
+        after_revert = self.topic()
+        self.assertEqual(after_revert['binding_revision'], rev_a)
+        self.assertFalse(after_revert.get('redaction'))
+        self.assertIs(after_revert['switches'][-1]['to']['redaction'], True)
+
+        app, ctx = self.route('src')
+        with mock.patch.object(self.app.apps['claude'].backend, 'handoff_summary',
+                               return_value=('连续脱敏摘要A', '写好了'), create=True) as summary:
+            _, note = app.switch.switch_handoff(ctx, [])
+        summary.assert_called_once()
+        self.assertIn('连续脱敏摘要A', note)
+
+        # End-to-end B (symmetric): Claude redaction off -> pure workspace switch -> redaction on before turn 1.
+        write_session_id(ctx.session_path, str(uuid.uuid4()))
+        other_b = self.root / 'other-consec-b'
+        other_b.mkdir()
+        resolve_selection(self.ctx.state_dir, self.ctx.default_workdir, str(other_b))
+
+        form3, path3, _ = self.open(click='click-consec-b1')
+        self.click(form3, hs.WORKSPACE, 'other-consec-b', 'cb1')
+        self.click(json.loads(path3.read_text()), hs.CONFIRM, tag='cb1')
+        after_ws = self.topic()
+        rev_b = after_ws['binding_revision']
+        self.assertIs(after_ws['switches'][-1]['to']['redaction'], False)
+
+        form4, path4, _ = self.open(click='click-consec-b2')
+        self.click(form4, hs.REDACTION, 'on', 'cb2')
+        self.click(json.loads(path4.read_text()), hs.CONFIRM, tag='cb2')
+        self.assertEqual(self.topic()['binding_revision'], rev_b)
+        self.assertTrue(self.topic().get('redaction'))
+
+        app, ctx = self.route('src')
+        with mock.patch.object(self.app.apps['claude'].backend, 'handoff_summary',
+                               return_value=('连续脱敏摘要B', '写好了'), create=True) as summary_b:
+            _, note_b = app.switch.switch_handoff(ctx, [])
+        summary_b.assert_called_once()
+        self.assertTrue(summary_b.call_args.kwargs['redact'])
+        self.assertIn('连续脱敏摘要B', note_b)
+
     def handed_over_keeping(self):
         """``handed_over`` without removing a saved summary first."""
         calls = []
