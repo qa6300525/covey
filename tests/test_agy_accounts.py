@@ -928,5 +928,63 @@ class StaleQuotaCacheAndCapacityTests(unittest.TestCase):
         self.assertEqual(agy_bridge.error_code("You have exhausted your capacity on this model."), "quota_exhausted")
 
 
+class UnifiedTokenCompatTests(unittest.TestCase):
+    def test_signed_in_login_mark_and_standalone_list_support_legacy_unified_and_both(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        acc_root = root / "accounts"
+        for name in ("legacy", "unified", "both", "empty"):
+            (acc_root / name / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        (acc_root / "legacy" / ".gemini" / "antigravity-cli" / agy_homes.TOKEN).write_text("fake-legacy")
+        (acc_root / "unified" / ".gemini" / "antigravity-cli" / agy_homes.UNIFIED_TOKEN).write_text("fake-unified")
+        (acc_root / "both" / ".gemini" / "antigravity-cli" / agy_homes.TOKEN).write_text("fake-legacy")
+        (acc_root / "both" / ".gemini" / "antigravity-cli" / agy_homes.UNIFIED_TOKEN).write_text("fake-unified")
+        (acc_root / "empty" / ".gemini" / "antigravity-cli" / "antigravity-oauth-token-unified-session").write_text("s")
+
+        self.assertTrue(agy_accounts.signed_in(acc_root / "legacy"))
+        self.assertTrue(agy_accounts.signed_in(acc_root / "unified"))
+        self.assertTrue(agy_accounts.signed_in(acc_root / "both"))
+        self.assertFalse(agy_accounts.signed_in(acc_root / "empty"))
+
+        legacy_acc = agy_accounts.Account("legacy", acc_root / "legacy")
+        unified_acc = agy_accounts.Account("unified", acc_root / "unified")
+        both_acc = agy_accounts.Account("both", acc_root / "both")
+        empty_acc = agy_accounts.Account("empty", acc_root / "empty")
+
+        legacy_mark = agy_accounts.login_mark(legacy_acc)
+        unified_mark = agy_accounts.login_mark(unified_acc)
+        both_mark = agy_accounts.login_mark(both_acc)
+        self.assertIsInstance(legacy_mark, list)
+        self.assertEqual(len(legacy_mark), 2)
+        self.assertIsNotNone(unified_mark)
+        self.assertIsNotNone(both_mark)
+        self.assertIsNone(agy_accounts.login_mark(empty_acc))
+
+        # Re-logging in with unified token clears the held state.
+        state = {"login": {"unified": {"mark": unified_mark}}}
+        self.assertTrue(agy_accounts.held(state, unified_acc, "gemini", time.time()))
+        (acc_root / "unified" / ".gemini" / "antigravity-cli" / agy_homes.UNIFIED_TOKEN).write_text("fake-unified-new")
+        self.assertFalse(agy_accounts.held(state, unified_acc, "gemini", time.time()))
+
+        # Re-logging in when both exist also changes login_mark.
+        state_both = {"login": {"both": {"mark": both_mark}}}
+        self.assertTrue(agy_accounts.held(state_both, both_acc, "gemini", time.time()))
+        (acc_root / "both" / ".gemini" / "antigravity-cli" / agy_homes.UNIFIED_TOKEN).write_text("fake-unified-updated")
+        self.assertFalse(agy_accounts.held(state_both, both_acc, "gemini", time.time()))
+
+        # Installed standalone agy-as --list sees legacy, unified, and both as signed in, empty as unsigned.
+        bin_dir = root / "bin"
+        tool = agy_accounts.install(bin_dir)
+        out = subprocess.run(
+            [sys.executable, str(tool), "--list"],
+            env={**os.environ, "HOME": str(root / "home"), "AGY_ACCOUNTS_DIR": str(acc_root)},
+            capture_output=True, text=True, check=True,
+        ).stdout
+        by_name = {line.split()[0]: line for line in out.splitlines() if line.strip()}
+        self.assertIn("已登录", by_name["legacy"])
+        self.assertIn("已登录", by_name["unified"])
+        self.assertIn("已登录", by_name["both"])
+        self.assertIn("未登录", by_name["empty"])
+
+
 if __name__ == "__main__":
     unittest.main()

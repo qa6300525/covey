@@ -300,6 +300,18 @@ class AgyJudgeTest(Case):
         self.assertEqual(record["listing"], [".gemini"])  # No config/: none of the owner's MCP servers or rules.
         self.assertTrue((self.home / ".gemini" / "config" / "mcp_config.json").exists())  # The owner's untouched.
 
+    def test_one_question_works_with_unified_token_and_links_session(self):
+        folder = self.home / ".gemini" / "antigravity-cli"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / agy_home.UNIFIED_TOKEN).write_text("fake-unified-token")
+        (folder / agy_home.UNIFIED_SESSION).write_text("fake-unified-session")
+        self.rows(AGY_ROWS)
+        with mock.patch.object(agy_home.sys, "platform", "linux"):
+            self.assertEqual(json.loads(self.ask()), {"route": "new", "target": None, "confidence": 0.8})
+        record = self.recorded()[0]
+        self.assertIn(agy_home.UNIFIED_TOKEN, record["linked"])
+        self.assertIn(agy_home.UNIFIED_SESSION, record["linked"])
+
     def test_a_heavy_question_runs_on_agys_own_default_and_the_variable_names_one(self):
         self.sign_in()
         self.rows(AGY_ROWS)
@@ -442,6 +454,68 @@ class RoutingTest(unittest.TestCase):
         self.assertEqual(track_judge.limit_ms({}, native=True), track_judge.NATIVE_MS)
         self.assertEqual(track_judge.limit_ms({}), track_judge.DEFAULT_MS)
         self.assertEqual(track_judge.limit_ms({"COVEY_TRACK_JUDGE_MS": "6000"}, native=True), 6000)
+
+
+class AgyHomeTokenCompatTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"
+        self.cli = self.home / ".gemini" / "antigravity-cli"
+        self.cli.mkdir(parents=True)
+        (self.cli / "conversations").mkdir()
+        self.env = {"HOME": str(self.home)}
+
+    def test_signed_in_fingerprint_and_scratch_home_support_legacy_unified_and_both(self):
+        with mock.patch.object(agy_home.sys, "platform", "linux"):
+            self.assertFalse(agy_home.signed_in(self.env))
+            # Session metadata alone does not count as signed in.
+            (self.cli / agy_home.UNIFIED_SESSION).write_text("fake-session")
+            self.assertFalse(agy_home.signed_in(self.env))
+            fp_empty = agy_home.auth_fingerprint(self.env)
+
+            # Case 1: unified token (+ session) only.
+            unified = self.cli / agy_home.UNIFIED_TOKEN
+            unified.write_text("fake-unified-1")
+            self.assertTrue(agy_home.signed_in(self.env))
+            fp_unified_1 = agy_home.auth_fingerprint(self.env)
+            self.assertNotEqual(fp_unified_1, fp_empty)
+            with agy_home.ScratchHome(self.root / "scratch", env=self.env) as scratch:
+                scli = scratch / ".gemini" / "antigravity-cli"
+                self.assertTrue((scli / agy_home.UNIFIED_TOKEN).is_symlink())
+                self.assertTrue((scli / agy_home.UNIFIED_SESSION).is_symlink())
+                self.assertFalse((scli / agy_home.TOKEN).exists())
+                self.assertFalse((scli / "conversations").exists())
+
+            unified.write_text("fake-unified-2-renewed")
+            fp_unified_2 = agy_home.auth_fingerprint(self.env)
+            self.assertNotEqual(fp_unified_2, fp_unified_1)
+
+            # Case 2: both legacy and unified tokens coexisting.
+            legacy = self.cli / agy_home.TOKEN
+            legacy.write_text("fake-legacy-1")
+            self.assertTrue(agy_home.signed_in(self.env))
+            fp_both_1 = agy_home.auth_fingerprint(self.env)
+            self.assertNotEqual(fp_both_1, fp_unified_2)
+            with agy_home.ScratchHome(self.root / "scratch", env=self.env) as scratch:
+                scli = scratch / ".gemini" / "antigravity-cli"
+                self.assertTrue((scli / agy_home.TOKEN).is_symlink())
+                self.assertTrue((scli / agy_home.UNIFIED_TOKEN).is_symlink())
+                self.assertTrue((scli / agy_home.UNIFIED_SESSION).is_symlink())
+
+            legacy.write_text("fake-legacy-2-renewed")
+            self.assertNotEqual(agy_home.auth_fingerprint(self.env), fp_both_1)
+
+            # Case 3: legacy token only.
+            unified.unlink()
+            (self.cli / agy_home.UNIFIED_SESSION).unlink()
+            self.assertTrue(agy_home.signed_in(self.env))
+            with agy_home.ScratchHome(self.root / "scratch", env=self.env) as scratch:
+                scli = scratch / ".gemini" / "antigravity-cli"
+                self.assertTrue((scli / agy_home.TOKEN).is_symlink())
+                self.assertFalse((scli / agy_home.UNIFIED_TOKEN).exists())
+                self.assertFalse((scli / agy_home.UNIFIED_SESSION).exists())
 
 
 if __name__ == "__main__":

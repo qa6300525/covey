@@ -142,6 +142,27 @@ class CommandLineTest(ShimCase):
             self.assertEqual((reply["tools"]["agy"]["login"], reply["tools"]["agy"]["login_detail"]), ("ok", ""))
             self.assertNotIn("fake-sign-in-for-the-test", json.dumps(reply.head))
 
+            # Both legacy and unified tokens coexisting.
+            unified = self.home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token-unified"
+            unified.write_text("fake-unified-sign-in-for-the-test")
+            reply = self.device.call("hello", want=["agy"])
+            self.assertEqual((reply["tools"]["agy"]["login"], reply["tools"]["agy"]["login_detail"]), ("ok", ""))
+            self.assertNotIn("fake-unified-sign-in-for-the-test", json.dumps(reply.head))
+
+            # Unified token only (legacy removed).
+            token.unlink()
+            reply = self.device.call("hello", want=["agy"])
+            self.assertEqual((reply["tools"]["agy"]["login"], reply["tools"]["agy"]["login_detail"]), ("ok", ""))
+            self.assertNotIn("fake-unified-sign-in-for-the-test", json.dumps(reply.head))
+
+            # Unified session file alone does not count as signed in.
+            unified.unlink()
+            (self.home / ".gemini" / "antigravity-cli" / "antigravity-oauth-token-unified-session").write_text("s")
+            reply = self.device.call("hello", want=["agy"])
+            self.assertEqual(reply["tools"]["agy"]["login"], "no")
+            self.assertEqual(reply["tools"]["agy"]["login_detail"],
+                             "~/.gemini/antigravity-cli/antigravity-oauth-token not found")
+
     def test_an_old_hub_protocol_and_bad_requests_are_answered_with_codes(self):
         self.assertEqual(self.device.call("hello", proto=0).err, "bad_proto")
         self.assertEqual(self.device.call("nonsense").err, "bad_request")

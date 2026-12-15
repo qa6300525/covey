@@ -33,14 +33,13 @@ import time
 from types import SimpleNamespace
 
 from covey.core import env as cenv
-from covey.core.agy_home import ScratchHome
+from covey.core.agy_home import ScratchHome, TOKEN, TOKENS, UNIFIED_TOKEN
 from covey.core.file_lock import file_lock
 from covey.core.logs import line_log
 from covey.core.paths import data_home
 from covey.core.state import ensure_private_dir, read_json, write_json
 
 GEMINI, CLI, CONFIG_DIR, AGY_CONFIG = ".gemini", "antigravity-cli", ".config", "antigravity"
-TOKEN = "antigravity-oauth-token"
 ACCOUNT_PATHS = ((GEMINI, CLI), (CONFIG_DIR, AGY_CONFIG))
 SHARED = ("conversations", "brain", "implicit", "presence", "persistent_terminals")
 ACCOUNTS_DIR = ".agy-accounts"
@@ -70,7 +69,8 @@ def private_dir(path) -> Path:
 
 
 def signed_in(own: Path) -> bool:
-    return (Path(own) / GEMINI / CLI / TOKEN).is_file()
+    cli = Path(own) / GEMINI / CLI
+    return any((cli / name).is_file() for name in TOKENS)
 
 
 def prepare(own, real) -> list[str]:
@@ -189,6 +189,8 @@ from pathlib import Path
 
 GEMINI, CLI, CONFIG_DIR, AGY_CONFIG = ".gemini", "antigravity-cli", ".config", "antigravity"
 TOKEN = "antigravity-oauth-token"
+UNIFIED_TOKEN = "antigravity-oauth-token-unified"
+TOKENS = (TOKEN, UNIFIED_TOKEN)
 ACCOUNT_PATHS = ((GEMINI, CLI), (CONFIG_DIR, AGY_CONFIG))
 SHARED = ("conversations", "brain", "implicit", "presence", "persistent_terminals")
 ACCOUNTS_DIR, HOMES, PREFIX, LOCK, COMMAND = ".agy-accounts", ".homes", "agy-account-", ".agy-account.lock", "agy-as"
@@ -211,7 +213,8 @@ def private_dir(path) -> Path:
 
 
 def signed_in(own: Path) -> bool:
-    return (Path(own) / GEMINI / CLI / TOKEN).is_file()
+    cli = Path(own) / GEMINI / CLI
+    return any((cli / name).is_file() for name in TOKENS)
 
 
 def prepare(own, real) -> list[str]:
@@ -452,7 +455,7 @@ def main(argv=None) -> int:
 
 
 homes = SimpleNamespace(
-    GEMINI=GEMINI, CLI=CLI, TOKEN=TOKEN, SHARED=SHARED, PREFIX=PREFIX,
+    GEMINI=GEMINI, CLI=CLI, TOKEN=TOKEN, UNIFIED_TOKEN=UNIFIED_TOKEN, TOKENS=TOKENS, SHARED=SHARED, PREFIX=PREFIX,
     AccountHome=AccountHome, prepare=prepare, compose=compose, signed_in=signed_in,
     sweep=sweep, accounts_dir=accounts_dir, install=install, link_problem=link_problem, main=main,
 )
@@ -807,11 +810,19 @@ def group_of(state_dir, model, usage=None) -> str:
 
 def login_mark(account, real=None):
     home = account.home if account.home is not None else Path(real or Path.home())
-    try:
-        info = (Path(home) / GEMINI / CLI / TOKEN).stat()
-    except OSError:
+    cli = Path(home) / GEMINI / CLI
+    marks = []
+    for name in TOKENS:
+        try:
+            info = (cli / name).stat()
+        except OSError:
+            continue
+        marks.append([name, info.st_mtime_ns, info.st_size])
+    if not marks:
         return None
-    return [info.st_mtime_ns, info.st_size]
+    if len(marks) == 1 and marks[0][0] == TOKEN:
+        return marks[0][1:]
+    return marks
 
 
 def active_of(state, group) -> str:

@@ -22,10 +22,14 @@ from covey.core.state import ensure_private_dir
 
 GEMINI, CLI = ".gemini", "antigravity-cli"
 TOKEN = "antigravity-oauth-token"
+UNIFIED_TOKEN = "antigravity-oauth-token-unified"
+UNIFIED_SESSION = "antigravity-oauth-token-unified-session"
+TOKENS = (TOKEN, UNIFIED_TOKEN)
 # Of the real ~/.gemini/antigravity-cli: the login and what the CLI installs and checks for itself. Not linked: the
 # conversations, brain, implicit, conversation_summaries.db*, jetbox_summaries_proto.pb, log, cli.log, crashes, presence,
 # persistent_terminals, daemon and mcp, which a run writes or reads as the owner's.
-KEPT = (TOKEN, "bin", "builtin", "cache", "installation_id", "jetski_state.pbtxt", "updater", "last_check.timestamp")
+KEPT = (*TOKENS, UNIFIED_SESSION, "bin", "builtin", "cache", "installation_id", "jetski_state.pbtxt", "updater",
+        "last_check.timestamp")
 # Ways agy is signed in without the token file: an API key or Application Default Credentials.
 SIGN_IN_ENV = ("GEMINI_API_KEY", "AGY_ADC_AUTH")
 
@@ -36,13 +40,13 @@ def real_home(env=None) -> Path:
 
 
 def signed_in(env=None) -> bool:
-    """Whether agy has a sign-in to run with in ``env`` (default this process's): the token file of its Google login, or
+    """Whether agy has a sign-in to run with in ``env`` (default this process's): one of its Google login token files, or
     one of SIGN_IN_ENV. On macOS, agy keeps its OAuth token in the system Keychain rather than the token file."""
     source = env if env is not None else os.environ
     if any(str(source.get(name) or "").strip() for name in SIGN_IN_ENV):
         return True
     cli_dir = real_home(env) / GEMINI / CLI
-    if (cli_dir / TOKEN).is_file():
+    if any((cli_dir / name).is_file() for name in TOKENS):
         return True
     if sys.platform == "darwin" and (cli_dir / "installation_id").is_file():
         return True
@@ -50,12 +54,12 @@ def signed_in(env=None) -> bool:
 
 
 def auth_fingerprint(env=None):
-    """Stat-only fingerprint of agy's active sign-in state (env vars or token file); changes on re-login."""
+    """Stat-only fingerprint of agy's active sign-in state (env vars or token files); changes on re-login."""
     source = env if env is not None else os.environ
     env_flags = tuple(bool(str(source.get(name) or "").strip()) for name in SIGN_IN_ENV)
     cli_dir = real_home(env) / GEMINI / CLI
     files = []
-    for name in (TOKEN, "installation_id"):
+    for name in (*TOKENS, UNIFIED_SESSION, "installation_id"):
         try:
             st = os.stat(cli_dir / name)
             files.append((name, st.st_mtime_ns, st.st_size))
