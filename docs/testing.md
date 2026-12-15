@@ -33,12 +33,12 @@ python3 -B -m unittest discover -s tests -p test_steer.py        # 不经地图�
 
 ### 上线前复核快车道
 
-上线前独立复核（如对比 `origin/cmy/main` 验收候选提交）默认使用 `scripts/review_preflight.py`，不要每轮手工起 `test_map.py run --full --force`：
+上线前独立复核（如对比 `origin/main` 或指定基线提交验收候选提交）默认使用 `scripts/review_preflight.py`，不要每轮手工起 `test_map.py run --full --force`：
 
 ```bash
-python3 -B scripts/review_preflight.py run --base origin/cmy/main --candidate <候选提交>
-python3 -B scripts/review_preflight.py run --base origin/cmy/main --candidate <候选提交> --full   # 仅最终合流轮跑一次全量
-python3 -B scripts/review_preflight.py record-baseline origin/cmy/main                            # 记录基线全量绿灯缓存
+python3 -B scripts/review_preflight.py run --base origin/main --candidate <候选提交>
+python3 -B scripts/review_preflight.py run --base origin/main --candidate <候选提交> --full   # 仅最终合流轮跑一次全量
+python3 -B scripts/review_preflight.py record-baseline origin/main                            # 记录基线全量绿灯缓存
 ```
 
 - **基线绿灯缓存**：基线全量绿灯结果按 `(base_sha, scope, python_version)` 缓存在 `$COVEY_DATA_HOME/review-baselines/`，命中时候选通过即直接跳过重复跑基线；仅当候选某模块失败时才对该失败模块在基线树上定向对照。

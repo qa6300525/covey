@@ -1505,8 +1505,70 @@ class PersistentWorkerAndHostTest(unittest.TestCase):
             self.assertLessEqual(len(seen_tmpdir[0]), test_map.MAX_MOD_TMPDIR_LEN)
             self.assertIn("/cv-tm-", seen_tmpdir[0])
             self.assertIn("too long", err.getvalue())
+            self.assertFalse(Path(seen_tmpdir[0]).exists(), "short_tmp must be removed after run_modules exits")
+
+        # Linux /dev/shm tmpfs with a 10-digit UID (length ~41) stays on tmpfs instead of relocating to /tmp.
+        with mock.patch.object(test_map, "_can_use_short_tmp", return_value=True), \
+                mock.patch.object(test_map, "_is_under_shm", return_value=True):
+            self.assertFalse(test_map._needs_short_tmp(Path("/dev/shm/bridge-tests-1234567890-abcdef12")))
+        with mock.patch.object(test_map, "_can_use_short_tmp", return_value=False):
+            self.assertFalse(test_map._needs_short_tmp(Path("/a/very/long/non_writable_tmp_path_over_40_chars")))
+
+    def test_ledger_path_security_boundaries_and_data_home_fallback(self):
+        place = test_map.ledger_path
+        clean_env = {"TMPDIR": "/tmp/x"}
+        with mock.patch.dict(os.environ, clean_env, clear=False):
+            for key in ("BRIDGE_TEST_LEDGER", "COVEY_DATA_HOME", "LARK_BRIDGE_DATA_HOME"):
+                os.environ.pop(key, None)
+            self.assertIsNone(place(str(Path.home() / "test-ledger.jsonl")))
+            self.assertIsNone(place("/tmp/test-ledger.jsonl"))
+            self.assertIsNone(place(str(REPO / "test-ledger.jsonl")))
+
+        # Ancestor ("/"), bare $HOME, relative, and blank COVEY_DATA_HOME must be rejected.
+        for bad_home in ("/", str(Path.home()), "relative/data", "   ", "/tmp/data", str(REPO)):
+            with mock.patch.dict(os.environ, {"COVEY_DATA_HOME": bad_home, "TMPDIR": "/tmp/x"}, clear=False):
+                for key in ("BRIDGE_TEST_LEDGER", "LARK_BRIDGE_DATA_HOME"):
+                    os.environ.pop(key, None)
+                self.assertIsNone(place(None), f"bad COVEY_DATA_HOME={bad_home!r} must not yield a ledger")
+                self.assertIsNone(place("/tmp/escape.jsonl"), f"bad COVEY_DATA_HOME={bad_home!r} must not allow /tmp")
+                self.assertIsNone(place(str(Path.home() / "escape.jsonl")),
+                                  f"bad COVEY_DATA_HOME={bad_home!r} must not allow bare $HOME")
+
+        # TMPDIR == COVEY_DATA_HOME: parent falls into $HOME, so ledger_path falls back to COVEY_DATA_HOME/test-ledger.jsonl.
+        sample_dh = Path.home() / "covey-data-fallback-check"
+        with mock.patch.dict(os.environ, {"COVEY_DATA_HOME": str(sample_dh), "TMPDIR": str(sample_dh)}, clear=False):
+            for key in ("BRIDGE_TEST_LEDGER", "LARK_BRIDGE_DATA_HOME"):
+                os.environ.pop(key, None)
+            self.assertEqual(place(None), sample_dh / "test-ledger.jsonl")
+            self.assertIsNone(place("/tmp/blocked.jsonl"))
+
+        # Real filesystem symlink escapes out of COVEY_DATA_HOME (to system temp, $HOME outside data_home, or REPO) fail.
+        with tempfile.TemporaryDirectory() as root:
+            base = Path(root)
+            fake_home = base / "home"
+            fake_data = fake_home / "covey-data"
+            fake_outside = fake_home / "outside"
+            fake_sys_tmp = base / "sys_tmp"
+            for folder in (fake_data, fake_outside, fake_sys_tmp):
+                folder.mkdir(parents=True)
+            (fake_data / "escape_tmp").symlink_to(fake_sys_tmp)
+            (fake_data / "escape_home").symlink_to(fake_outside)
+            (fake_data / "escape_repo").symlink_to(REPO)
+            with mock.patch.object(test_map, "SYSTEM_TEMP_ROOTS", (fake_sys_tmp,)), \
+                    mock.patch.object(test_map, "FORBIDDEN", (fake_home, fake_sys_tmp)), \
+                    mock.patch.object(test_map.Path, "home", return_value=fake_home), \
+                    mock.patch.dict(os.environ, {"COVEY_DATA_HOME": str(fake_data), "TMPDIR": str(fake_data)}, clear=False):
+                for key in ("BRIDGE_TEST_LEDGER", "LARK_BRIDGE_DATA_HOME"):
+                    os.environ.pop(key, None)
+                self.assertEqual(place(None), fake_data / "test-ledger.jsonl")
+                self.assertIsNone(place(str(fake_data / "escape_tmp" / "test-ledger.jsonl")))
+                self.assertIsNone(place(str(fake_data / "escape_home" / "test-ledger.jsonl")))
+                self.assertIsNone(place(str(fake_data / "escape_repo" / "test-ledger.jsonl")))
+                self.assertIsNone(place(str(fake_data / ".." / "outside" / "test-ledger.jsonl")))
 
     def test_cached_exec_script_reuses_vnode_for_identical_content(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import support
         from support import cached_exec_script
 
         p1 = cached_exec_script("sample-cli", "#!/bin/sh\necho hi\n")
@@ -1516,6 +1578,49 @@ class PersistentWorkerAndHostTest(unittest.TestCase):
         self.assertEqual(p1.stat().st_ino, p2.stat().st_ino)
         self.assertNotEqual(p1, p3)
         self.assertTrue(os.access(p1, os.X_OK))
+
+        # 8-thread concurrent stress test (120 calls on a fresh cache key) must succeed with zero races.
+        with tempfile.TemporaryDirectory() as exec_root:
+            stale = Path(exec_root) / "cv-exec-99999999-stale"
+            stale.mkdir()
+            with mock.patch.dict(os.environ, {"BRIDGE_TEST_EXEC_TMPDIR": exec_root}):
+                def worker(idx: int) -> Path:
+                    return cached_exec_script("concurrent-cli", f"#!/bin/sh\necho {idx % 3}\n")
+
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    paths = list(pool.map(worker, range(120)))
+                self.assertEqual(len(paths), 120)
+                self.assertEqual(len({p.stat().st_ino for p in paths}), 3)
+                self.assertFalse(stale.exists(), "dead-PID cv-exec-* directory should be swept on init")
+
+                # Fork safety: child inherits an unlocked cache and does not delete parent's cache dir on exit.
+                if hasattr(os, "fork"):
+                    parent_path = paths[0]
+                    pid = os.fork()
+                    if pid == 0:
+                        try:
+                            child_path = cached_exec_script("concurrent-cli", "#!/bin/sh\necho 0\n")
+                            ok = child_path.is_file() and child_path.parent != parent_path.parent
+                            support._drain_trash()
+                            os._exit(0 if ok else 2)
+                        except BaseException:
+                            os._exit(3)
+                    _, status = os.waitpid(pid, 0)
+                    self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+                    self.assertTrue(parent_path.is_file(), "child exit must not delete parent's cached exec dir")
+
+    def test_host_power_probe_is_lazy_on_import(self):
+        code = (
+            "import subprocess, sys; "
+            "calls = []; "
+            "orig = subprocess.run; "
+            "subprocess.run = lambda *a, **k: (calls.append(a[0]), orig(*a, **k))[1]; "
+            f"sys.path.insert(0, {str(REPO / 'scripts')!r}); "
+            "import test_host, test_map; "
+            "assert not calls, f'unexpected subprocess on import: {calls}'"
+        )
+        proc = subprocess.run([sys.executable, "-B", "-c", code], cwd=REPO, capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 if __name__ == "__main__":

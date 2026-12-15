@@ -10,6 +10,7 @@ import hashlib
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 
@@ -76,8 +77,43 @@ from covey.core import store as _store  # noqa: E402
 _RMTREE, _FLUSH_NOTES = _shutil.rmtree, getattr(_store, "flush_notes", None)  # None: a release before it (prove --base).
 _TRASH_SEQ = _itertools.count(1)
 _TRASH_DIRS: dict[str, Path] = {}
+_EXEC_CACHE_LOCK = threading.Lock()
 _EXEC_CACHE_DIRS: dict[str, Path] = {}
 _EXEC_CACHE_FILES: dict[tuple[str, str], Path] = {}
+
+
+def _pid_alive(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _sweep_stale_exec_dirs(parent: Path) -> None:
+    """Best-effort cleanup of cv-exec-<pid>-* left behind by SIGKILLed workers."""
+    try:
+        entries = list(parent.iterdir())
+    except OSError:
+        return
+    me = os.getpid()
+    for entry in entries:
+        name = entry.name
+        if not name.startswith("cv-exec-") or not entry.is_dir():
+            continue
+        parts = name.split("-", 3)
+        if len(parts) < 4 or not parts[2].isdigit():
+            continue
+        pid = int(parts[2])
+        if pid == me or _pid_alive(pid):
+            continue
+        _RMTREE(entry, ignore_errors=True)
 
 
 def _drain_trash() -> None:
@@ -91,9 +127,10 @@ def _drain_trash() -> None:
             continue
         if root.exists():
             _RMTREE(root, ignore_errors=True)
-    exec_roots = list(_EXEC_CACHE_DIRS.values())
-    _EXEC_CACHE_DIRS.clear()
-    _EXEC_CACHE_FILES.clear()
+    with _EXEC_CACHE_LOCK:
+        exec_roots = list(_EXEC_CACHE_DIRS.values())
+        _EXEC_CACHE_DIRS.clear()
+        _EXEC_CACHE_FILES.clear()
     for root in exec_roots:
         if root.exists():
             _RMTREE(root, ignore_errors=True)
@@ -102,8 +139,17 @@ def _drain_trash() -> None:
 _atexit.register(_drain_trash)
 
 
+def _before_fork() -> None:
+    _EXEC_CACHE_LOCK.acquire()
+
+
+def _after_fork_parent() -> None:
+    _EXEC_CACHE_LOCK.release()
+
+
 def _reset_trash_in_child() -> None:
-    global _TRASH_SEQ
+    global _TRASH_SEQ, _EXEC_CACHE_LOCK
+    _EXEC_CACHE_LOCK = threading.Lock()
     _TRASH_DIRS.clear()
     _TRASH_SEQ = _itertools.count(1)
     _EXEC_CACHE_DIRS.clear()
@@ -111,7 +157,11 @@ def _reset_trash_in_child() -> None:
 
 
 if hasattr(os, "register_at_fork"):
-    os.register_at_fork(after_in_child=_reset_trash_in_child)
+    os.register_at_fork(
+        before=_before_fork,
+        after_in_parent=_after_fork_parent,
+        after_in_child=_reset_trash_in_child,
+    )
 
 
 def _rmtree_after_the_notes(path, ignore_errors=False, onerror=None, *, onexc=None, dir_fd=None):
@@ -281,22 +331,25 @@ def cached_exec_script(name: str, content: str) -> Path:
     base_key = os.environ.get("BRIDGE_TEST_EXEC_TMPDIR") or ""
     digest = hashlib.sha256(f"{name}\0{content}".encode("utf-8")).hexdigest()[:16]
     cache_key = (base_key, digest)
-    cached = _EXEC_CACHE_FILES.get(cache_key)
-    if cached is not None and cached.is_file():
-        return cached
-    folder = _EXEC_CACHE_DIRS.get(base_key)
-    if folder is None or not folder.is_dir():
-        folder = Path(tempfile.mkdtemp(prefix=f"cv-exec-{os.getpid()}-", dir=base_key or None))
-        _EXEC_CACHE_DIRS[base_key] = folder
-    safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in name)
-    target = folder / f"{digest}-{safe}"
-    if not target.is_file():
-        tmp = folder / f".{digest}-{os.getpid()}.tmp"
-        tmp.write_text(content, encoding="utf-8")
-        tmp.chmod(0o755)
-        os.replace(tmp, target)
-    _EXEC_CACHE_FILES[cache_key] = target
-    return target
+    with _EXEC_CACHE_LOCK:
+        cached = _EXEC_CACHE_FILES.get(cache_key)
+        if cached is not None and cached.is_file():
+            return cached
+        folder = _EXEC_CACHE_DIRS.get(base_key)
+        if folder is None or not folder.is_dir():
+            parent = Path(base_key) if base_key else Path(tempfile.gettempdir())
+            _sweep_stale_exec_dirs(parent)
+            folder = Path(tempfile.mkdtemp(prefix=f"cv-exec-{os.getpid()}-", dir=base_key or None))
+            _EXEC_CACHE_DIRS[base_key] = folder
+        safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in name)
+        target = folder / f"{digest}-{safe}"
+        if not target.is_file():
+            tmp = folder / f".{digest}-{os.getpid()}-{threading.get_ident()}.tmp"
+            tmp.write_text(content, encoding="utf-8")
+            tmp.chmod(0o755)
+            os.replace(tmp, target)
+        _EXEC_CACHE_FILES[cache_key] = target
+        return target
 
 
 def make_context(root: Path, profile: str | None = "unit", **overrides):

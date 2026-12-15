@@ -106,7 +106,8 @@ STRUCTURE_LINES = re.compile(
 UNREAD = ("tests/test_map.json",)  # Changes that no test reads.
 # The build machinery runs inside every module, so the map leaves this script out; its tests are:
 SELF, SELF_TESTS = "scripts/test_map.py", "test_test_map"
-FORBIDDEN = (Path.home(), Path("/tmp"), Path("/var/tmp"), Path("/dev/shm"))  # Never the ledger's place.
+SYSTEM_TEMP_ROOTS = (Path("/tmp"), Path("/var/tmp"), Path("/dev/shm"))
+FORBIDDEN = (Path.home(), *SYSTEM_TEMP_ROOTS)  # Never the ledger's place.
 FAILED = 20  # Test ids a ledger line names at most, see failed_ids().
 SHM = Path("/dev/shm")  # Default base for test temp files, see test_temp().
 # Loaded by child Python processes during build (it is first on their PYTHONPATH).
@@ -178,8 +179,8 @@ with open(out, "w") as f:
     json.dump(report, f)
 """
 PROVE_TIMEOUT = 900  # Seconds per test module.
-JOBS = test_host.JOBS
 MAX_MOD_TMPDIR_LEN = 40  # Keep per-module TMPDIR short so AF_UNIX (104B on macOS) and card paths never truncate.
+MAX_SHM_TMPDIR_LEN = 56  # Linux /dev/shm tmpfs tolerates 10-digit UIDs without losing tmpfs speed.
 SHARD_SECONDS, MAX_SHARDS = 25, 6
 # Modules whose cold-start/AST-scan fixture cost dominates: sharding multiplies redundant work across processes.
 NO_SHARD_MODULES = frozenset({"test_structure", "test_upgrade_script"})
@@ -1477,14 +1478,43 @@ def run(args) -> int:
     return finish(args, entry, result, start)
 
 
-def _resolve_jobs(requested: int) -> int:
+def __getattr__(name: str):
+    if name == "JOBS":
+        return test_host.host_limits()[0]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def _resolve_jobs(requested: int | None) -> int:
     """Apply host battery/low-power clamping and log when active."""
-    jobs, reason = test_host.effective_jobs(requested)
+    default_jobs, slots = test_host.host_limits()
+    power = test_host.current_power()
+    jobs, reason = test_host.effective_jobs(default_jobs if requested is None else requested, power=power, slots=slots)
     if reason:
         note(reason)
-    elif test_host.POWER.on_battery or test_host.POWER.low_power_mode:
-        note(f"power-save ({test_host.POWER.describe()}): running with jobs={jobs}, host slots={test_host.SLOTS}")
+    elif power.on_battery or power.low_power_mode:
+        note(f"power-save ({power.describe()}): running with jobs={jobs}, host slots={slots}")
     return jobs
+
+
+def _can_use_short_tmp() -> bool:
+    return Path("/tmp").is_dir() and os.access("/tmp", os.W_OK)
+
+
+def _is_under_shm(path: Path) -> bool:
+    if not tmpfs(SHM):
+        return False
+    try:
+        return path.resolve().is_relative_to(SHM.resolve())
+    except OSError:
+        return False
+
+
+def _needs_short_tmp(base: Path) -> bool:
+    """Whether per-module TMPDIRs under ``base`` should relocate to a short /tmp/cv-tm-* path."""
+    if not _can_use_short_tmp():
+        return False
+    limit = MAX_SHM_TMPDIR_LEN if _is_under_shm(base) else MAX_MOD_TMPDIR_LEN
+    return len(str(base.resolve())) > limit
 
 
 class Ran(NamedTuple):
@@ -1766,62 +1796,63 @@ def run_modules(names, jobs, entry, temp, hooks=None, cache=None, isolated=False
     split = {name: 1 if (jobs <= 1 or name in NO_SHARD_MODULES) else shards(est[name]) for name in names}
     order = sorted(((name, index) for name in names for index in range(split[name])),
                    key=lambda part: (-est[part[0]] / split[part[0]], -est[part[0]], counts.get(part[0], 0), part[1]))
-    work = Path(tempfile.mkdtemp(prefix="test_map-jobs-"))
-    temp_resolved = str(temp.resolve()) if temp is not None else ""
-    need_short = Path("/tmp").is_dir() and (
-        (temp is None and len(str(work)) > MAX_MOD_TMPDIR_LEN)
-        or (temp is not None and len(temp_resolved) > MAX_MOD_TMPDIR_LEN)
-    )
-    short_tmp = Path(tempfile.mkdtemp(prefix="cv-tm-", dir="/tmp")).resolve() if need_short else None
-    if short_tmp is not None and temp is not None:
-        note(f"test-tmpdir {temp} is too long ({len(temp_resolved)} chars > {MAX_MOD_TMPDIR_LEN}); "
-             f"using short {short_tmp} for module TMPDIRs to avoid AF_UNIX 104-byte and card path truncation")
-    effective_temp = short_tmp if short_tmp is not None else temp
+    work: Path | None = None
+    short_tmp: Path | None = None
     run_token = f"test-map-{os.getpid()}-{secrets.token_hex(8)}"
     run_markers = [f"{TEST_RUN_ENV}={run_token}"]
-    for root in (temp, short_tmp):
-        if root:
-            run_markers.extend(dict.fromkeys((str(root), str(root.resolve()))))
+    if temp:
+        run_markers.extend(dict.fromkeys((str(temp), str(temp.resolve()))))
     live, lock, stop, waited = set(), threading.Lock(), threading.Event(), threading.Event()
     control = (live, lock, stop, run_token, waited)
     parts: dict[tuple[str, int], dict] = {}
+    workers: list[_PersistentWorker] = []
+    pool: ThreadPoolExecutor | None = None
     previous = signal.signal(signal.SIGTERM, interrupted) if threading.current_thread() is threading.main_thread() else None
 
-    isolated_tasks = [(name, index) for name, index in order if _should_isolate(name, hooks, isolated)]
-    pooled_tasks = [(name, index) for name, index in order if not _should_isolate(name, hooks, isolated)]
-
-    # Use a unified work queue so threads pick the heaviest next task across both isolated and pooled work,
-    # while reusing a per-thread persistent worker whenever a thread runs pooled tasks.
-    task_q: queue.Queue[tuple[str, int, bool]] = queue.Queue()
-    for name, index in order:
-        task_q.put((name, index, _should_isolate(name, hooks, isolated)))
-
-    n_threads = max(1, min(jobs, len(order) or 1))
-    workers: list[_PersistentWorker] = []
-
-    def thread_loop(worker_id: int):
-        worker = _PersistentWorker(worker_id, work, cache, control) if pooled_tasks else None
-        if worker is not None:
-            with lock:
-                workers.append(worker)
-        try:
-            while not stop.is_set():
-                try:
-                    name, index, is_iso = task_q.get_nowait()
-                except queue.Empty:
-                    break
-                if is_iso or worker is None:
-                    rep = run_module(name, (index, split[name]), work, effective_temp, hooks, cache, control)
-                else:
-                    rep = worker.run_task(name, (index, split[name]), effective_temp)
-                with lock:
-                    parts[(name, index)] = rep
-        finally:
-            if worker is not None:
-                worker.close()
-
-    pool = ThreadPoolExecutor(n_threads)
     try:
+        work = Path(tempfile.mkdtemp(prefix="test_map-jobs-"))
+        need_short = _needs_short_tmp(work) if temp is None else _needs_short_tmp(temp)
+        if need_short:
+            short_tmp = Path(tempfile.mkdtemp(prefix="cv-tm-", dir="/tmp")).resolve()
+            run_markers.extend(dict.fromkeys((str(short_tmp), str(short_tmp.resolve()))))
+            if temp is not None:
+                temp_resolved = str(temp.resolve())
+                note(f"test-tmpdir {temp} is too long ({len(temp_resolved)} chars > {MAX_MOD_TMPDIR_LEN}); "
+                     f"using short {short_tmp} for module TMPDIRs to avoid AF_UNIX 104-byte and card path truncation")
+        effective_temp = short_tmp if short_tmp is not None else temp
+
+        pooled_tasks = [(name, index) for name, index in order if not _should_isolate(name, hooks, isolated)]
+
+        # Use a unified work queue so threads pick the heaviest next task across both isolated and pooled work,
+        # while reusing a per-thread persistent worker whenever a thread runs pooled tasks.
+        task_q: queue.Queue[tuple[str, int, bool]] = queue.Queue()
+        for name, index in order:
+            task_q.put((name, index, _should_isolate(name, hooks, isolated)))
+
+        n_threads = max(1, min(jobs, len(order) or 1))
+
+        def thread_loop(worker_id: int):
+            worker = _PersistentWorker(worker_id, work, cache, control) if pooled_tasks else None
+            if worker is not None:
+                with lock:
+                    workers.append(worker)
+            try:
+                while not stop.is_set():
+                    try:
+                        name, index, is_iso = task_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if is_iso or worker is None:
+                        rep = run_module(name, (index, split[name]), work, effective_temp, hooks, cache, control)
+                    else:
+                        rep = worker.run_task(name, (index, split[name]), effective_temp)
+                    with lock:
+                        parts[(name, index)] = rep
+            finally:
+                if worker is not None:
+                    worker.close()
+
+        pool = ThreadPoolExecutor(n_threads)
         futures = [pool.submit(thread_loop, i) for i in range(n_threads)]
         for future in as_completed(futures):
             future.result()
@@ -1830,10 +1861,12 @@ def run_modules(names, jobs, entry, temp, hooks=None, cache=None, isolated=False
             stop.set()
             for child in list(live):
                 kill_group(child)
-        pool.shutdown(cancel_futures=True)
+        if pool is not None:
+            pool.shutdown(cancel_futures=True)
         raise
     finally:
-        pool.shutdown()
+        if pool is not None:
+            pool.shutdown()
         for w in workers:
             w.close()
         strays = reap_markers(run_markers)
@@ -1841,7 +1874,8 @@ def run_modules(names, jobs, entry, temp, hooks=None, cache=None, isolated=False
             note(f"reaped {len(strays)} detached test process(es): {' '.join(map(str, strays))}")
         if previous is not None:
             signal.signal(signal.SIGTERM, previous)
-        shutil.rmtree(work, ignore_errors=True)
+        if work is not None:
+            shutil.rmtree(work, ignore_errors=True)
         if short_tmp is not None:
             shutil.rmtree(short_tmp, ignore_errors=True)
 
@@ -2341,15 +2375,22 @@ def test_temp(value):
 
 def _configured_data_home() -> Path | None:
     """Explicit COVEY_DATA_HOME / LARK_BRIDGE_DATA_HOME when safe for persistent ledger storage (even under $HOME on macOS)."""
-    raw = os.environ.get("COVEY_DATA_HOME") or os.environ.get("LARK_BRIDGE_DATA_HOME")
+    raw = (os.environ.get("COVEY_DATA_HOME") or os.environ.get("LARK_BRIDGE_DATA_HOME") or "").strip()
     if not raw:
         return None
-    candidate = Path(raw).expanduser().absolute()
+    expanded = Path(raw).expanduser()
+    if not expanded.is_absolute():
+        return None
+    candidate = Path(os.path.abspath(expanded))
     resolved = candidate.resolve()
     home, home_res = Path.home().absolute(), Path.home().resolve()
     if candidate == home or resolved == home_res:
         return None
-    never = (REPO, Path("/tmp"), Path("/var/tmp"), Path("/dev/shm"))
+    never = (REPO, *SYSTEM_TEMP_ROOTS)
+    for root in (home, *never):
+        for base in (root, root.resolve()):
+            if base.is_relative_to(candidate) or base.is_relative_to(resolved):
+                return None
     if any(place.is_relative_to(base) for place in (candidate, resolved)
            for root in never for base in (root, root.resolve())):
         return None
@@ -2361,24 +2402,39 @@ def ledger_path(value) -> Path | None:
 
     Never inside the repo, system temp (/tmp, /var/tmp, /dev/shm), or $HOME outside an explicit COVEY_DATA_HOME."""
     data_home = _configured_data_home()
+    home_roots = {Path.home().absolute(), Path.home().resolve()}
+    non_home_forbidden = tuple(
+        root for root in FORBIDDEN
+        if root.absolute() not in home_roots and root.resolve() not in home_roots
+    )
+    home_forbidden = len(non_home_forbidden) < len(FORBIDDEN)
 
-    def allowed(path):
+    def _in_any(place: Path, roots) -> bool:
+        return any(place.is_relative_to(base) for root in roots for base in (root, root.resolve()))
+
+    def allowed(path: Path) -> bool:
         resolved = path.resolve()
-        if any(place.is_relative_to(base) for place in (path, resolved) for base in (REPO, REPO.resolve())):
+        if _in_any(path, (REPO,)) or _in_any(resolved, (REPO,)):
+            return False
+        if _in_any(path, non_home_forbidden) or _in_any(resolved, non_home_forbidden):
             return False
         if data_home is not None:
-            dh_res = data_home.resolve()
-            if any(place.is_relative_to(base) for place in (path, resolved) for base in (data_home, dh_res)):
+            dh_bases = (data_home, data_home.resolve())
+            if all(any(place.is_relative_to(base) for base in dh_bases) for place in (path, resolved)):
                 return True
-        return not any(place.is_relative_to(base) for place in (path, resolved)
-                       for root in FORBIDDEN for base in (root, root.resolve()))
+        if home_forbidden and (_in_any(path, (Path.home(),)) or _in_any(resolved, (Path.home(),))):
+            return False
+        return True
 
     value = value or os.environ.get("BRIDGE_TEST_LEDGER")
-    if not value and os.environ.get("TMPDIR") and allowed(Path(os.environ["TMPDIR"]).absolute()):
-        value = str(Path(os.environ["TMPDIR"]).absolute().parent / "test-ledger.jsonl")
+    if not value and os.environ.get("TMPDIR"):
+        tmp_dir = Path(os.path.abspath(os.environ["TMPDIR"]))
+        tmp_candidate = tmp_dir.parent / "test-ledger.jsonl"
+        if allowed(tmp_dir) and allowed(tmp_candidate):
+            value = str(tmp_candidate)
     if not value and data_home is not None:
         value = str(data_home / "test-ledger.jsonl")
-    path = Path(value).absolute() if value else None
+    path = Path(os.path.abspath(Path(value).expanduser())) if value else None
     return path if path and allowed(path) else None
 
 
@@ -2772,22 +2828,21 @@ def prove(args) -> int:
     target = Path(tempfile.mkdtemp(prefix="bridge-prove-"))
     run_token = f"test-map-prove-{os.getpid()}-{secrets.token_hex(8)}"
     run_markers = [f"{TEST_RUN_ENV}={run_token}", *dict.fromkeys((str(target), str(target.resolve())))]
+    previous = signal.signal(signal.SIGTERM, interrupted) if threading.current_thread() is threading.main_thread() else None
     try:
         proof_tree(args.base, target)
         print(f"prove: {count} tests added or changed since {base} in {len(picked)} modules, on {base}'s "
               f"covey/ and bin/ in {target}", flush=True)
         with test_temp(args.test_tmpdir) as temp:
-            short_prove = (
-                Path(tempfile.mkdtemp(prefix="cv-tm-", dir="/tmp")).resolve()
-                if temp is not None and Path("/tmp").is_dir() and len(str(temp.resolve())) > MAX_MOD_TMPDIR_LEN
-                else None
-            )
-            eff_temp = short_prove if short_prove is not None else temp
-            for root in (temp, short_prove):
-                if root:
-                    run_markers.extend(dict.fromkeys((str(root), str(root.resolve()))))
-            jobs = _resolve_jobs(args.jobs)
+            short_prove: Path | None = None
             try:
+                if temp is not None:
+                    run_markers.extend(dict.fromkeys((str(temp), str(temp.resolve()))))
+                    if _needs_short_tmp(temp):
+                        short_prove = Path(tempfile.mkdtemp(prefix="cv-tm-", dir="/tmp")).resolve()
+                        run_markers.extend(dict.fromkeys((str(short_prove), str(short_prove.resolve()))))
+                eff_temp = short_prove if short_prove is not None else temp
+                jobs = _resolve_jobs(args.jobs)
                 with ThreadPoolExecutor(max(1, jobs)) as pool:
                     reports = list(pool.map(lambda item: prove_module(target, *item, temp=eff_temp, run_token=run_token),
                                             picked.items()))
@@ -2798,6 +2853,8 @@ def prove(args) -> int:
         strays = reap_markers(run_markers)
         if strays:
             note(f"reaped {len(strays)} detached prove process(es): {' '.join(map(str, strays))}")
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
         if not args.keep:
             shutil.rmtree(target, ignore_errors=True)
     results = {test: outcome for report in reports for test, outcome in report.items()}
@@ -2836,7 +2893,7 @@ def main() -> int:
     worker_parser = commands.add_parser("worker", help="internal: persistent test worker process")
     worker_parser.set_defaults(paths=[])
     for sub in (run_parser, build_parser):
-        sub.add_argument("--jobs", type=int, default=JOBS, help=f"test modules run at once (default: {JOBS})")
+        sub.add_argument("--jobs", type=int, default=None, help="test modules run at once (default: host auto)")
         sub.add_argument("--why", help="what this run checks (goes to the ledger)")
         sub.add_argument("--force", action="store_true", help="run even if the ledger says it is not needed or the map is stale")
     for sub in (run_parser, build_parser, prove_parser):

@@ -137,15 +137,46 @@ def effective_jobs(requested: int, power: PowerState | None = None,
                    slots: int | None = None) -> tuple[int, str | None]:
     """Clamp requested worker count to battery-safe host slots on battery/Low Power Mode; return ``(jobs, note)``."""
     want = max(1, int(requested))
-    p = POWER if power is None else power
-    cap = SLOTS if slots is None else max(1, int(slots))
+    p = current_power() if power is None else power
+    cap = _slots_limit() if slots is None else max(1, int(slots))
     if (p.on_battery or p.low_power_mode) and want > cap:
         return cap, f"power-save ({p.describe()}): capping jobs {want} -> {cap} (host slots={cap})"
     return want, None
 
 
-POWER = power_state()
-JOBS, SLOTS = recommended_limits(cores(), POWER)
+_POWER_CACHE: PowerState | None = None
+_LIMITS_CACHE: tuple[int, int] | None = None
+
+
+def current_power() -> PowerState:
+    """Lazily probe host power state once per process (zero subprocesses on module import)."""
+    global _POWER_CACHE
+    if _POWER_CACHE is None:
+        _POWER_CACHE = power_state()
+    return _POWER_CACHE
+
+
+def host_limits() -> tuple[int, int]:
+    """Lazily compute (jobs, slots) once per process using current_power()."""
+    global _LIMITS_CACHE
+    if _LIMITS_CACHE is None:
+        _LIMITS_CACHE = recommended_limits(cores(), current_power())
+    return _LIMITS_CACHE
+
+
+def _slots_limit() -> int:
+    override = globals().get("SLOTS")
+    return override if isinstance(override, int) else host_limits()[1]
+
+
+def __getattr__(name: str):
+    if name == "POWER":
+        return current_power()
+    if name == "JOBS":
+        return host_limits()[0]
+    if name == "SLOTS":
+        return host_limits()[1]
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def shm_usable() -> bool:
@@ -333,8 +364,9 @@ def slot(waiting=None, cancelled=None):
         yield None
         return
     told = False
+    limit = _slots_limit()
     while True:
-        for number in random.sample(range(SLOTS), SLOTS):
+        for number in random.sample(range(limit), limit):
             try:
                 fd = os.open(folder / f"{number:02d}", os.O_RDWR | os.O_CREAT, 0o600)
             except OSError:
@@ -358,10 +390,11 @@ def slot(waiting=None, cancelled=None):
 
 
 if __name__ == "__main__":
+    jobs, slots = host_limits()
     print(json.dumps({
         "platform": sys.platform,
         "cores": cores(),
-        "jobs": JOBS,
-        "slots": SLOTS,
-        "power": dataclasses.asdict(POWER),
+        "jobs": jobs,
+        "slots": slots,
+        "power": dataclasses.asdict(current_power()),
     }, ensure_ascii=False))
