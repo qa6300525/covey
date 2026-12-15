@@ -613,6 +613,9 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
     ended_at = 0
     last_ordinal = 0
     turn_ids: dict[str, None] = {}
+    started_turn_seq: dict[str, int] = {}
+    ended_turn_seq: dict[str, int] = {}
+    turn_event_seq = 0
     active_turn_id = ""
     active_turn_started_at = 0.0
     last_turn_id = ""
@@ -700,19 +703,22 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
         elif rtype == "event_msg":
             ptype = pl.get("type")
             if ptype == "task_started":
+                turn_event_seq += 1
                 rollout_runs += 1
                 active_turn_id = turn_id
                 active_turn_started_at = ts_exact
                 if turn_id:
                     last_turn_id = turn_id
+                    started_turn_seq.setdefault(turn_id, turn_event_seq)
                 last_turn_started_at = ts_exact
                 status = "running"
                 ended_at = 0
             elif ptype == "task_complete":
-                if turn_id:
-                    last_turn_id = turn_id
-                elif active_turn_id:
-                    last_turn_id = active_turn_id
+                turn_event_seq += 1
+                ended_tid = turn_id or active_turn_id
+                if ended_tid:
+                    last_turn_id = ended_tid
+                    ended_turn_seq[ended_tid] = turn_event_seq
                 active_turn_id = ""
                 active_turn_started_at = 0.0
                 status = "completed"
@@ -721,10 +727,11 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
                 if msg:
                     conclusion = msg
             elif ptype == "turn_aborted":
-                if turn_id:
-                    last_turn_id = turn_id
-                elif active_turn_id:
-                    last_turn_id = active_turn_id
+                turn_event_seq += 1
+                ended_tid = turn_id or active_turn_id
+                if ended_tid:
+                    last_turn_id = ended_tid
+                    ended_turn_seq[ended_tid] = turn_event_seq
                 active_turn_id = ""
                 active_turn_started_at = 0.0
                 status = "interrupted"
@@ -877,6 +884,8 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
         "ended_at": ended_at,
         "ordinal": last_ordinal,
         "turn_ids": list(turn_ids),
+        "started_turn_seq": started_turn_seq,
+        "ended_turn_seq": ended_turn_seq,
         "active_turn_id": active_turn_id,
         "active_turn_started_at": active_turn_started_at,
         "last_turn_id": last_turn_id or (list(turn_ids)[-1] if turn_ids else ""),
@@ -1648,10 +1657,14 @@ def _merge_rollout_record(
 
         min_runs = int(cur.get("rollout_min_runs") or 0)
         cur_runs = int(cur.get("rollout_runs") or 0)
-        cur_rollout_tids = set(cur.get("rollout_task_turn_ids") or ())
         pos_by_tid = {t: idx for idx, t in enumerate(parsed_turn_ids)}
         rollout_tid_pos = pos_by_tid.get(rollout_tid, -1) if rollout_tid else -1
+        parsed_started_seq = parsed.get("started_turn_seq") or {}
+        parsed_ended_seq = parsed.get("ended_turn_seq") or {}
+        rollout_start_seq = int(parsed_started_seq.get(rollout_tid) or 0) if rollout_tid else 0
         cur_epoch_tids = {t for t, ep in turn_epochs.items() if int(ep) == cur_epoch}
+        if cur_active_turn:
+            cur_epoch_tids.add(cur_active_turn)
         after_cur_epoch_turn = (
             bool(cur_epoch_tids)
             and rollout_tid_pos >= 0
@@ -1661,24 +1674,34 @@ def _merge_rollout_record(
         close_cleared = (not is_explicit_close) or (settled_exact > 0.0 and last_started_at > settled_exact)
         rollout_tid_is_fresh = (
             bool(rollout_tid)
+            and rollout_tid != cur_active_turn
             and rollout_tid not in closed_set
             and rollout_tid not in turn_epochs
             and rollout_tid not in known
-            and rollout_tid not in cur_rollout_tids
         )
-        # Distinct from lagging old-turn rollouts: after a normal terminal turn, a rollout proves a
-        # genuine next turn only when it introduces an unseen turn_id strictly after the current
-        # epoch's turn_id (or advances run count past a previously synced unnumbered rollout turn).
-        has_proven_next_turn = (
+        # Distinct from lagging old-turn rollouts: prove a genuine next turn from the rollout itself
+        # either after a persisted normal terminal turn, or when polling crossed from an active turn A
+        # directly past A's explicit terminal event (task_complete/turn_aborted) into B's task_started.
+        terminal_has_next_turn = (
             cur_status in TERMINAL_STATUSES
-            and not is_fallback_settled
-            and close_cleared
-            and rollout_tid_is_fresh
-            and parsed_runs > max(cur_runs, min_runs)
             and (
                 after_cur_epoch_turn
                 or (not cur_epoch_tids and cur.get("source") == "rollout" and cur_runs > 0)
             )
+        )
+        active_crossed_ended_turn = (
+            cur_status in ACTIVE_STATUSES
+            and bool(cur_active_turn)
+            and cur_active_turn in parsed_ended_seq
+            and rollout_start_seq > int(parsed_ended_seq[cur_active_turn])
+        )
+        has_proven_next_turn = (
+            not is_fallback_settled
+            and close_cleared
+            and rollout_tid_is_fresh
+            and rollout_start_seq > 0
+            and parsed_runs > max(cur_runs, min_runs)
+            and (terminal_has_next_turn or active_crossed_ended_turn)
         )
 
         if rollout_tid and rollout_tid in turn_epochs:
@@ -1729,6 +1752,13 @@ def _merge_rollout_record(
         keep_stopped = preserve_cur_view and is_fallback_settled
 
         if not keep_cur and rollout_tid:
+            if has_proven_next_turn:
+                for ended_tid, end_seq in parsed_ended_seq.items():
+                    if ended_tid != rollout_tid and int(end_seq) < rollout_start_seq:
+                        if ended_tid not in closed_set:
+                            closed_turns.append(ended_tid)
+                            closed_set.add(ended_tid)
+                        turn_epochs.setdefault(ended_tid, cur_epoch)
             turn_epochs[rollout_tid] = eff_epoch
             if eff_status in TERMINAL_STATUSES and rollout_tid not in closed_set:
                 closed_turns.append(rollout_tid)
@@ -1784,7 +1814,7 @@ def _merge_rollout_record(
             "active_turn_id": eff_active_turn,
             "started_at": int(cur.get("started_at") or parsed.get("started_at") or meta.get("started_at") or 0) if (keep_cur_active or is_older_epoch_rollout) else int(parsed.get("started_at") or meta.get("started_at") or cur.get("started_at") or 0),
             "last_activity_at": int(cur.get("last_activity_at") or 0) if preserve_cur_view else int(parsed.get("last_activity_at") or cur.get("last_activity_at") or 0),
-            "ended_at": 0 if keep_cur_active else (int(cur.get("ended_at") or 0) if preserve_cur_view else int(parsed.get("ended_at") or cur.get("ended_at") or 0)),
+            "ended_at": 0 if keep_cur_active else (int(cur.get("ended_at") or 0) if preserve_cur_view else (0 if eff_status in ACTIVE_STATUSES else int(parsed.get("ended_at") or cur.get("ended_at") or 0))),
             "ordinal": int(parsed.get("ordinal") or cur.get("ordinal") or 0),
             "rollout_task_turn_ids": list(dict.fromkeys([*cur.get("rollout_task_turn_ids", ()), *parsed_turn_ids])),
             "rollout_runs": max(int(cur.get("rollout_runs") or 0), parsed_runs),
@@ -1819,7 +1849,7 @@ def _merge_rollout_record(
             rec["finished_turn_ids"] = cur["finished_turn_ids"]
         changed = any(
             cur.get(k) != rec.get(k)
-            for k in ("status", "ordinal", "file_mtime_ns", "file_size", "conclusion", "name", "model", "task")
+            for k in ("status", "run_epoch", "active_turn_id", "ordinal", "file_mtime_ns", "file_size", "conclusion", "name", "model", "task")
         )
         if changed or not path.exists():
             try:

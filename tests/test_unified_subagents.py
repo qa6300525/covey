@@ -1387,6 +1387,96 @@ class UnifiedSubagentsTests(unittest.TestCase):
                         if mode in ("sync_each_step", "sync_after_a_and_b_end"):
                             self.assertEqual(end_epoch, 1)
 
+    def test_rollout_cross_turn_poll_advances_without_intermediate_a_terminal_sync(self):
+        """Regression for cross-turn polling (rollout_cross_turn_poll_review):
+        first sync sees turn-A running; rollout then records A terminal, B task_started, and B
+        terminal (completed or interrupted) without an intermediate poll on A's terminal state.
+        Sync must advance to turn-B and converge to B's terminal state, while closing A against
+        late A-terminal events."""
+        from datetime import datetime, timezone
+
+        def _event(at: float, kind: str, turn_id: str):
+            return {
+                "timestamp": datetime.fromtimestamp(at, timezone.utc).isoformat(),
+                "type": "event_msg",
+                "payload": {"type": kind, "turn_id": turn_id},
+            }
+
+        for mode in ("poll_a_end", "skip_a_end_poll", "skip_a_end_and_b_start_poll"):
+            for b_end_kind, expected_end in (("turn_aborted", "interrupted"), ("task_complete", "completed")):
+                with self.subTest(mode=mode, b_end_kind=b_end_kind), tempfile.TemporaryDirectory() as tmp:
+                    state = Path(tmp)
+                    topic, parent, child = "t-ro-cross", "p-ro-cross", "c-ro-cross"
+                    rollout = state / "rollout-child.jsonl"
+
+                    def _append(*rows):
+                        with rollout.open("a", encoding="utf-8") as fh:
+                            for r in rows:
+                                fh.write(json.dumps(r) + "\n")
+
+                    def _sync():
+                        core_subagents.invalidate_topic_cache(state, topic)
+                        cards, _ = core_subagents.sync_topic_subagents(state, topic, [parent])
+                        saved = core_subagents.list_persisted(state, topic)[0]
+                        self.assertEqual(cards[0]["status"], saved["status"])
+                        return saved["status"], saved["run_epoch"], saved.get("active_turn_id")
+
+                    _append(
+                        {"type": "session_meta", "payload": {
+                            "id": child, "parent_thread_id": parent, "thread_source": "subagent"}},
+                        _event(100, "task_started", "A"),
+                    )
+                    meta = core_subagents._read_session_meta(rollout)
+                    with patch.object(core_subagents, "_scan_codex_subagents", return_value=({parent: [meta]}, {child: meta})):
+                        self.assertEqual(_sync(), ("running", 0, "A"))
+                        _append(_event(101, "task_complete", "A"))
+                        if mode == "poll_a_end":
+                            self.assertEqual(_sync(), ("completed", 0, None))
+                        _append(_event(110, "task_started", "B"))
+                        if mode in ("poll_a_end", "skip_a_end_poll"):
+                            self.assertEqual(_sync(), ("running", 1, "B"))
+                            # A late live terminal event for A must not overwrite running turn B.
+                            _, late_ok = core_subagents.apply_event(
+                                state,
+                                topic_id=topic,
+                                parent_thread_id=parent,
+                                agent_id=child,
+                                data={"status": "completed", "turn_id": "A"},
+                                harness="codex",
+                            )
+                            self.assertFalse(late_ok)
+                        _append(_event(111, b_end_kind, "B"))
+                        self.assertEqual(_sync(), (expected_end, 1, None))
+
+        # Guard: if turn A has NOT ended in the rollout, a stray turn_context with another turn_id
+        # must NOT advance epoch or replace active_turn_id="A"; once A actually ends and B starts,
+        # syncing must still advance to B even though B's turn_id was already seen in turn_context.
+        with self.subTest(mode="unended_a_guard_then_real_b"), tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            topic, parent, child = "t-ro-guard", "p-ro-guard", "c-ro-guard"
+            rollout = state / "rollout-child.jsonl"
+            with rollout.open("a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"type": "session_meta", "payload": {
+                    "id": child, "parent_thread_id": parent, "thread_source": "subagent"}}) + "\n")
+                fh.write(json.dumps(_event(100, "task_started", "A")) + "\n")
+            meta = core_subagents._read_session_meta(rollout)
+            with patch.object(core_subagents, "_scan_codex_subagents", return_value=({parent: [meta]}, {child: meta})):
+                core_subagents.sync_topic_subagents(state, topic, [parent])
+                with rollout.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"type": "turn_context", "payload": {"turn_id": "B"}}) + "\n")
+                core_subagents.invalidate_topic_cache(state, topic)
+                core_subagents.sync_topic_subagents(state, topic, [parent])
+                saved = core_subagents.list_persisted(state, topic)[0]
+                self.assertEqual((saved["status"], saved["run_epoch"], saved.get("active_turn_id")), ("running", 0, "A"))
+                with rollout.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(_event(101, "task_complete", "A")) + "\n")
+                    fh.write(json.dumps(_event(110, "task_started", "B")) + "\n")
+                    fh.write(json.dumps(_event(111, "turn_aborted", "B")) + "\n")
+                core_subagents.invalidate_topic_cache(state, topic)
+                core_subagents.sync_topic_subagents(state, topic, [parent])
+                saved = core_subagents.list_persisted(state, topic)[0]
+                self.assertEqual((saved["status"], saved["run_epoch"], saved.get("active_turn_id")), ("interrupted", 1, None))
+
 
 if __name__ == "__main__":
     unittest.main()
