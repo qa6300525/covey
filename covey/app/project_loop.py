@@ -311,20 +311,24 @@ def room_words(room) -> str:
     return f"为腾位置收起了最久没动静的专项「{room.folded}」，有新的事它会自动展开。" if room.folded else ""
 
 
-def reported(state_dir, topic_id, key) -> bool:
+def reported(state_dir, topic_id, key, *, record=None) -> bool:
     """Whether the turn ``key`` of the lead topic ``topic_id`` recorded a report note its project's style lets through, or
     changed something (handed out work, stopped a topic, answered or handed on a question: the record's ``acted``,
     app/project_tools.py): the reply of a wake-up turn is sent then, as an owner's turn's is (有变化才发). A turn whose only
     reports are ``thread`` or ``note`` ones (RETOLD), about member turns whose results the owner was sent already (``told_already``), is not."""
-    found = projects.topic_project(state_dir, str(topic_id or ""))
-    record = projects.read_record(state_dir, found.id) if found is not None else {}
+    if record is None:
+        found = projects.topic_project(state_dir, str(topic_id or ""))
+        project_id = found.id if found is not None else None
+        record = projects.read_record(state_dir, project_id) if project_id is not None else {}
+    else:
+        project_id = record.get("id") if isinstance(record, dict) else None
     if any(isinstance(row, dict) and row.get("job") == key and row.get("what") not in ("ask", "close_ask")
            for row in record.get("acted") or ()):
         return True
     rows = [row for row in record.get("notes") or ()
             if isinstance(row, dict) and row.get("job") == key and row.get("report") is True
             and project_lead.reportable(record.get("style"), row.get("kind"))]
-    if rows and all(row.get("kind") in RETOLD for row in rows) and found is not None and told_already(state_dir, found.id, key):
+    if rows and all(row.get("kind") in RETOLD for row in rows) and project_id and told_already(state_dir, project_id, key):
         return False  # The owner was sent the member's result itself (``told_already``): not the same again.
     return bool(rows)
 

@@ -488,8 +488,15 @@ def tick(gateway, ctx, *, now=None):
     """Settle every scheduled retry: resolve one a stopped Bridge left mid-submit, cancel one whose
     topic moved on, fire one that is due. Runs every few seconds in the Bridge's outbox loop."""
     now = time.time() if now is None else now
+    from covey.core.jobs import jobs_dir
+    from covey.core.store import directory_store
+    narrow = (
+        (lambda f: f.get("auto_retry_state") in ("submitting", "pending"))
+        if directory_store(jobs_dir(ctx.state_dir)).carries("auto_retry_state")
+        else None
+    )
     retries = select_job_records(ctx.state_dir, lambda r: r.get("auto_retry_state") in ("submitting", "pending"),
-                                 log=gateway.runtime.log)
+                                 log=gateway.runtime.log, narrow=narrow)
     # What the checks read of the other records, copied once before any change: the jobs that name a
     # retry (retry_of) and the jobs in a pending retry's topic. Not every record (~0.3 s each tick).
     keys = [r["key"] for r in retries if r.get("auto_retry_state") == "submitting"]

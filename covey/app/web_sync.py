@@ -70,6 +70,7 @@ POST_STUCK_SECONDS = TIMEOUT + 5
 HOT_WAIT = 5.0  # Seconds a quick look waits for a store's lock (core/store.py bounded) before it gives its step up: another thread's scan may be stuck.
 HOT_GAP = 0.25  # The least time between two quick looks, however often this process writes a record.
 HOT_PUSH_SECONDS = 0.5  # Faster quick-look cadence while any topic/subagent is actively running.
+IDLE_PUSH_SECONDS = 5.0  # Relaxed quick-look cadence when completely idle (store.listen still wakes immediately).
 PASS_PAUSE = 1.0  # Seconds between two steps of a pass (each a slice of PASS_SLICE topics), and between two checks whether one is due.
 BUSY_EVERY = 60  # A quick look given up for a busy store is logged the first time, then every this many.
 MAX_LEFT = 3  # Left-behind steps still stuck: with this many no new thread is started until one of them ends, or LEFT_WAIT has passed.
@@ -334,7 +335,11 @@ class WebSync:
         try:
             def cadence() -> float:
                 base = self.client.known("push_seconds", web_sync.PUSH_SECONDS)
-                return min(base, HOT_PUSH_SECONDS) if self.collector.hot else base
+                if self.collector.hot:
+                    return min(base, HOT_PUSH_SECONDS)
+                if self.backlog or self.pass_ended or self.touch_due or self.shared.dirty:
+                    return base
+                return max(base, IDLE_PUSH_SECONDS)
             self.loop("push", self.push_hot, cadence, self.start_over_hot,
                       lambda: self.collector.moved, stuck=HOT_STUCK_SECONDS, wake=self.wake, where=lambda: self.collector.doing)
         finally:

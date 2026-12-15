@@ -90,6 +90,7 @@ def steps_expired(turn, now) -> bool:
 
 
 _find_codex_rollout = core_subagents.find_codex_rollout
+_ORIG_TOPIC_JOBS = board_read.topic_jobs
 _read_agy_live_events = web_live_events.read_agy_live_events
 _read_codex_live_events = web_live_events.read_codex_live_events
 _live_events = web_live_events.live_events
@@ -221,6 +222,7 @@ class Collector:
         self.active_councils = set()  # Topics with an active multi-model council, read once per look.
         self.active_subagents = set()  # Topics with an active persisted subagent, read once per look.
         self._file_cache = {}  # name -> (file_stamp, parsed_value) for chat-level JSON files.
+        self._member_ends_cache = {}  # project_id -> (inbox_stamp, at_mono, settled, [(at, words)])
 
     # What the two collectors share, as attributes of each.
     stuck = property(lambda self: self.shared.stuck, lambda self, value: setattr(self.shared, "stuck", value))
@@ -443,7 +445,8 @@ class Collector:
             self.read_board(state, chat, now)
             backfill, self.backfill = self.backfill, False  # Every topic once, not only the recent ones (images of older turns).
             self.backfilling = backfill
-            jobs = board_read.topic_jobs(state, chat)
+            jobs = (board_read.topic_jobs(state, chat, columns=("topic_id", "job_id", "updated_at"))
+                    if board_read.topic_jobs is _ORIG_TOPIC_JOBS else board_read.topic_jobs(state, chat))
             # A pinned topic stays on the page however long it has been quiet (置顶, core/topic_pins.py): not only the TOPIC_DAYS ones.
             self.pass_left = [topic for topic, records_ in jobs.items()
                               if topic in skip or topic in self.pinned or self.recent(records_, now)]
@@ -465,7 +468,10 @@ class Collector:
             else:
                 slice_.append(topic)
         looked = [topic for topic in family if topic not in out and topic not in skip] if start else []
-        groups, failed, kept = self.build_each(state, chat, [*slice_, *looked], now, sent=sent, always=set(family))
+        active_family = {butler_topic_id(chat)} | {
+            tid for tid, rec in self.leads.items() if projects.state_of(rec) == projects.ACTIVE
+        }
+        groups, failed, kept = self.build_each(state, chat, [*slice_, *looked], now, sent=sent, always=active_family)
         # Built, or left unbuilt as the page has it: the page has them, and this pass has seen them.
         self.shared.built([topic for topic, _, mine in groups if topic in slice_ or mine] + kept)
         with self.shared.lock:  # Left to the quick look, stuck, or its build raised: still on the page, not deleted at the pass's end.
@@ -576,11 +582,18 @@ class Collector:
         council_stamp = [(c.get("id"), c.get("status"), c.get("stage"), len(c.get("messages") or ()), c.get("updated_at"))
                          for c in core_council.list_councils(state, topic)]
         queue_stamp = [(q.get("id"), q.get("updated_at")) for q in core_queued.list_items(state, topic)]
+        lead_project = self.leads.get(topic)
+        lead_extra = (
+            [web_sync.rev(lead_project), file_stamp(project_lead.inbox_dir(state, lead_project["id"])),
+             file_stamp(Path(state) / "main-thread" / "opened")]
+            if lead_project is not None else []
+        )
         return web_sync.rev([records, questions, files, involved, joined, [self.room.relayed_at(record) for record in records],
                              self.board.get(topic, "") if self.board is not None else None, topic in self.unseen,
                              self.later.get(topic), self.drafts.get(topic), self.pinned.get(topic), self.look_rev,
                              ended_entry, sub_stamp, council_stamp, queue_stamp]
-                            + ([archived_entry] if archived_entry else []))
+                            + ([archived_entry] if archived_entry else [])
+                            + lead_extra)
 
     def hot_inputs(self, state, chat, topic, records):
         """What a hot topic that only waits is built from (``inputs``'s reading, and the stamps of its waiting turns' traces and
@@ -624,11 +637,18 @@ class Collector:
         council_stamp = [(c.get("id"), c.get("status"), c.get("stage"), len(c.get("messages") or ()), c.get("updated_at"))
                          for c in core_council.list_councils(state, topic)]
         queue_stamp = [(q.get("id"), q.get("updated_at")) for q in core_queued.list_items(state, topic)]
+        lead_project = self.leads.get(topic)
+        lead_extra = (
+            [web_sync.rev(lead_project), file_stamp(project_lead.inbox_dir(state, lead_project["id"])),
+             file_stamp(Path(state) / "main-thread" / "opened")]
+            if lead_project is not None else []
+        )
         return web_sync.rev([records, questions, files, involved, joined, [self.room.relayed_at(record) for record in records],
                              self.board.get(topic, "") if self.board is not None else None, topic in self.unseen,
                              self.later.get(topic), self.drafts.get(topic), self.pinned.get(topic), self.look_rev,
                              ended_entry, sub_stamp, council_stamp, queue_stamp]
-                            + ([archived_entry] if archived_entry else []))
+                            + ([archived_entry] if archived_entry else [])
+                            + lead_extra)
 
     def unchanged(self, topic, inputs, now, sent) -> bool:
         """Whether the pass leaves ``topic`` unbuilt: its ``inputs`` (not None) are those of its last build, that build is not due again
@@ -1455,7 +1475,7 @@ class Collector:
                     out.append((at, data, None))
                 continue
             key = job_key(job.get("message_id"), job.get("job_id")) if job is not None else ""
-            if waking and (job is None or not project_loop.reported(state, topic, key)):
+            if waking and (job is None or not project_loop.reported(state, topic, key, record=project)):
                 waking = False
                 continue
             waking = False
@@ -1481,12 +1501,19 @@ class Collector:
 
     def member_ends(self, state, project) -> list:
         """[(time, "T34 做完了")] of the project's inbox: only the receipts of a member's end, which the owner reads as they are."""
-        folder = project_lead.inbox_dir(state, project["id"])
+        pid = project["id"]
+        folder = project_lead.inbox_dir(state, pid)
+        stamp = file_stamp(folder)
+        clock = time.monotonic()
+        cached = self._member_ends_cache.get(pid)
+        if cached is not None and cached[0] == stamp and cached[2] and clock - cached[1] < FOLDER_SECONDS:
+            return cached[3]
         try:
             names = sorted(path.name for path in folder.glob("*.json"))[-RECEIPTS_KEPT:]
         except OSError:
+            self._member_ends_cache[pid] = (stamp, clock, settled(stamp), [])
             return []
-        seen = self.receipts.setdefault(project["id"], {})
+        seen = self.receipts.setdefault(pid, {})
         for name in names:
             if name not in seen:
                 row = read_object(folder / name)
@@ -1499,6 +1526,7 @@ class Collector:
             words = web_turns.event_words(row.get("text"))
             if words:
                 found.append((float(row.get("at") or 0), words))
+        self._member_ends_cache[pid] = (stamp, clock, settled(stamp), found)
         return found
 
     # -- a running turn -----------------------------------------------------------------------------------------------------

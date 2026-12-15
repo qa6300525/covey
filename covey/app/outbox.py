@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import time
 
-from covey.core.jobs import context_for_record, find_job_record, select_job_records, upsert_job_record
+from covey.core.jobs import context_for_record, find_job_record, jobs_dir, select_job_records, upsert_job_record
 from covey.core.loops import every
 from covey.core import recovery
 from covey.core.recovery import classify, needs_question
+from covey.core.store import directory_store
 from covey.core.topics import read_topic
+
+_CARRIED_OUTBOX = ('outbox_version', 'outbox_state', 'delivery_ok', 'execution_status', 'question_delivery_ok')
 
 
 RETRY_NOTE = "检查并继续：新开一个任务，带上本轮的检查点和结果，先核查已完成的工作再继续，避免重复提交外部任务。"
@@ -45,9 +48,20 @@ def due(record, now):
                 or record.get('outbox_next_at', 0) > now)
 
 
+def _may_be_due(fields) -> bool:
+    """Cheap index-level filter matching every job ``due`` could accept; avoids reading cold records every 5s."""
+    if fields.get('outbox_version') != 1 or fields.get('outbox_state') in {'paused', 'delivered'}:
+        return False
+    if fields.get('delivery_ok') is True:
+        return fields.get('execution_status') == 'waiting_user' and fields.get('question_delivery_ok') is not True
+    return True
+
+
 def tick(gateway, ctx, *, now=None):
     now = time.time() if now is None else now
-    for record in select_job_records(ctx.state_dir, lambda record: due(record, now), log=gateway.runtime.log):
+    narrow = _may_be_due if directory_store(jobs_dir(ctx.state_dir)).carries(*_CARRIED_OUTBOX) else None
+    for record in select_job_records(ctx.state_dir, lambda record: due(record, now),
+                                     log=gateway.runtime.log, narrow=narrow):
         paused = bool(record.get('paused_question_delivery'))
         if gateway.runtime.jobs.settling(record.get('message_id')):
             continue  # The first sender still owns this result.

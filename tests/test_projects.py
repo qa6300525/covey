@@ -737,6 +737,21 @@ class AuditTest(Case):
             butler_relay.after_runner(gateway, {**job, "topic_id": butler.butler_topic_id(CHAT)}, mock.Mock(state_dir=self.state))
             route.assert_called_once()
 
+    def test_records_caches_by_file_stamp_and_invalidates_on_update(self):
+        projects.create(self.state, {"id": PID, "chat_id": CHAT, "name": "初始名", "state": projects.ACTIVE, "created_at": 1.0})
+        with mock.patch.object(projects, "read_object", wraps=projects.read_object) as read:
+            first = projects.records(self.state, CHAT)
+            second = projects.records(self.state, CHAT)
+        self.assertEqual(len(first), 1)
+        self.assertEqual(first[0]["name"], "初始名")
+        self.assertEqual(second[0]["name"], "初始名")
+        self.assertEqual(read.call_count, 1)
+        # Mutating returned copy does not pollute the cache, and disk update invalidates immediately.
+        first[0]["name"] = "mutated"
+        self.assertEqual(projects.records(self.state, CHAT)[0]["name"], "初始名")
+        projects.update(self.state, PID, lambda r: r.update(name="新名称"))
+        self.assertEqual(projects.records(self.state, CHAT)[0]["name"], "新名称")
+
 
 def make_env(state):
     runtime = mock.Mock(log=lambda line: None, access=mock.Mock(owner_chat=lambda: CHAT))

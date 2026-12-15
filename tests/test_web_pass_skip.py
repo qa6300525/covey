@@ -441,6 +441,31 @@ class GuardTest(SkipCase):
         self.assertEqual(unknown, [], f"read by the build, not by Collector.inputs: {unknown}")
         self.assertIn(f"topics/{TOPIC}/history.jsonl", relative)  # It did read what it should.
 
+    def test_dormant_project_lead_skips_unchanged_rebuild_and_rebuilds_when_project_changes(self):
+        from covey.core import projects as core_projects
+
+        self.lead_job(status="done")
+        append_history(self.state / "topics" / LEAD / "history.jsonl", "user", "收尾了吗", {"message_id": "m-lead-done"})
+        pid = core_projects.records(self.state, CHAT)[0]["id"]
+        core_projects.update(self.state, pid, lambda r: r.update(state=core_projects.DONE))
+        self.full_pass(T0)
+        # Unchanged done project lead is skipped on subsequent pass.
+        built = self.full_pass(T0 + STEP)
+        self.assertEqual(built.count(LEAD), 0)
+        # Changing the project record invalidates inputs and rebuilds the lead immediately.
+        core_projects.update(self.state, pid, lambda r: r.update(name="已重命名专项"))
+        built_after = self.full_pass(T0 + STEP * 2)
+        self.assertEqual(built_after.count(LEAD), 1)
+
+    def test_lead_entries_passes_project_record_without_rereading_project_json(self):
+        from covey.core import projects as core_projects
+
+        self.lead_job(status="done", message_id="lead-wake-1")
+        append_history(self.state / "topics" / LEAD / "history.jsonl", "user", "唤醒", {"message_id": "lead-wake-1"})
+        append_history(self.state / "topics" / LEAD / "history.jsonl", "assistant", "已记录", {"message_id": "lead-wake-1"})
+        with mock.patch.object(core_projects, "read_record", side_effect=AssertionError("lead_entries should reuse project dict")):
+            self.full_pass(T0)
+
 
 if __name__ == "__main__":
     unittest.main()

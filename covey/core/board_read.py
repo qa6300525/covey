@@ -352,8 +352,23 @@ def starts(state, chat, *, summary=False) -> dict:
 def topic_jobs(state, chat, *, columns=None) -> dict:
     """Every job record of ``chat``'s topics by topic id, each topic's oldest first; not the butler's, no 咨询通道's
     (core/collab.py is_channel: no topic of the owner's)."""
+    from covey.core import store as store_mod
+    jstore = directory_store(jobs_dir(state))
+    if columns is not None:
+        col_set = set(columns)
+        all_meta = frozenset(store_mod.INDEXED) | frozenset(store_mod.CARRIED)
+        carried_needed = [c for c in col_set if c in store_mod.CARRIED]
+        if col_set <= all_meta and (not carried_needed or jstore.carries(*carried_needed)):
+            topics = {}
+            for _, fields in jstore.indexed_fields(chat_id=chat):
+                topic_id = fields.get("topic_id")
+                if isinstance(topic_id, str) and topic_id and not is_butler_topic(topic_id, chat) and not is_channel(topic_id):
+                    topics.setdefault(topic_id, []).append({k: fields[k] for k in columns if k in fields})
+            for records in topics.values():
+                records.sort(key=job_number)
+            return topics
     topics = {}
-    for _, record in directory_store(jobs_dir(state)).query(chat_id=chat, columns=columns):
+    for _, record in jstore.query(chat_id=chat, columns=columns):
         topic_id = record.get("topic_id")
         if isinstance(topic_id, str) and topic_id and not is_butler_topic(topic_id, chat) and not is_channel(topic_id):
             topics.setdefault(topic_id, []).append(record)

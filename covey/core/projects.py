@@ -163,19 +163,60 @@ def read_record(state_dir, project_id) -> dict:
     return read_object(record_path(state_dir, project_id))
 
 
+_RECORDS_LOCK = threading.Lock()
+_RECORDS_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, tuple[tuple[int, int, int], dict]]]] = {}
+
+
 def records(state_dir, chat_id=None) -> list:
     """Every record (of ``chat_id`` alone, when given), the oldest first. One that cannot be read is left out."""
-    found = []
+    import os
+    from covey.core.store import copy_json
+
+    root = folder(state_dir)
     try:
-        paths = sorted(folder(state_dir).glob("*.json"))
+        dir_st = os.stat(root)
     except OSError:
-        return found
-    for path in paths:
-        if path.is_symlink() or not valid_id(path.stem):
-            continue
-        record = read_object(path)
-        if record.get("id") == path.stem and (chat_id is None or record.get("chat_id") == chat_id):
-            found.append(record)
+        return []
+    dir_stamp = (dir_st.st_ino, dir_st.st_mtime_ns, dir_st.st_size)
+    cache_key = str(root)
+    with _RECORDS_LOCK:
+        cached = _RECORDS_CACHE.get(cache_key)
+    prev_files = cached[1] if cached is not None else {}
+    # Refresh file list and per-file stamps; only re-read JSON files whose (ino, mtime_ns, size) changed.
+    try:
+        entries = []
+        with os.scandir(root) as it:
+            for entry in it:
+                name = entry.name
+                if not name.endswith(".json") or entry.is_symlink():
+                    continue
+                stem = name[:-5]
+                if not valid_id(stem):
+                    continue
+                try:
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                entries.append((stem, Path(entry.path), (st.st_ino, st.st_mtime_ns, st.st_size)))
+    except OSError:
+        return []
+    new_files: dict[str, tuple[tuple[int, int, int], dict]] = {}
+    for stem, path, fstamp in entries:
+        hit = prev_files.get(stem)
+        if hit is not None and hit[0] == fstamp:
+            record = hit[1]
+        else:
+            record = read_object(path)
+        new_files[stem] = (fstamp, record)
+    with _RECORDS_LOCK:
+        if len(_RECORDS_CACHE) >= 32 and cache_key not in _RECORDS_CACHE:
+            _RECORDS_CACHE.clear()
+        _RECORDS_CACHE[cache_key] = (dir_stamp, new_files)
+    found = [
+        copy_json(record)
+        for stem, (_, record) in new_files.items()
+        if record.get("id") == stem and (chat_id is None or record.get("chat_id") == chat_id)
+    ]
     return sorted(found, key=lambda record: (record.get("created_at") or 0, record["id"]))
 
 

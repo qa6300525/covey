@@ -27,7 +27,8 @@ from pathlib import Path
 from covey.app import auto_retry
 from covey.core import env as cenv
 from covey.core.board_read import ended_at
-from covey.core.jobs import select_job_records
+from covey.core.jobs import jobs_dir, select_job_records
+from covey.core.store import directory_store
 from covey.core.locks import resource_lock
 from covey.core.state import read_object, write_json
 from covey.core.topics import label_title
@@ -53,9 +54,16 @@ def first_stop(record) -> bool:
 
 def stops(state_dir, chat_id):
     """The pending automatic retries of the owner's chat that a notice may tell of, newest stop last."""
-    found = select_job_records(Path(state_dir), lambda r: (
+    state = Path(state_dir)
+    narrow = (
+        (lambda f: f.get("auto_retry_state") == "pending")
+        if directory_store(jobs_dir(state)).carries("auto_retry_state")
+        else None
+    )
+    found = select_job_records(state, lambda r: (
         r.get("auto_retry_state") == "pending" and r.get("chat_id") == chat_id and r.get("topic_id")
-        and auto_retry.kind_of(r) in auto_retry.LONG_KINDS and first_stop(r)))
+        and auto_retry.kind_of(r) in auto_retry.LONG_KINDS and first_stop(r)),
+        chat_id=chat_id, narrow=narrow)
     return sorted(found, key=ended_at)
 
 

@@ -977,3 +977,62 @@ class MemoryBoundsTests(unittest.TestCase):
                 room.refresh(state)
             self.assertEqual(reads, ['b.json'])
             self.assertEqual(len(room.opened['j1']), 2)
+
+    def test_carried_outbox_fields_avoid_cold_scans_and_upgrade_legacy_index(self):
+        from covey.app import auto_retry, limit_notice, outbox, policy_retry
+        from covey.core import board_read
+
+        with tempfile.TemporaryDirectory() as root:
+            state = Path(root)
+            jobs_path = state / 'jobs'
+            jobs_path.mkdir(parents=True)
+            for idx in range(6):
+                write_private_text(
+                    jobs_path / f'j{idx}.json',
+                    json.dumps({
+                        'key': f'j{idx}', 'message_id': f'j{idx}', 'chat_id': 'c1', 'topic_id': f't{idx}',
+                        'job_id': idx + 1, 'status': 'done', 'updated_at': '2026-12-15T10:00:00+08:00',
+                        'outbox_version': 1, 'outbox_state': 'delivered', 'delivery_ok': True,
+                    }),
+                )
+            with mock.patch.dict(store_module._stores, clear=True):
+                bridge = directory_store(jobs_path)
+                bridge.warm()
+                self.assertTrue(bridge.save_index(every=0))
+                saved = json.loads((jobs_path / '.index').read_text())
+                self.assertIn('auto_retry_state', saved['carried'])
+
+            # Fresh process seeded from upgraded .index: outbox/retry/limit_notice & metadata-only topic_jobs do 0 disk reads.
+            with mock.patch.dict(store_module._stores, clear=True):
+                fresh = directory_store(jobs_path)
+                fresh.set_max_records(2)
+                self.assertTrue(fresh.carries('auto_retry_state', 'policy_retry_state', 'outbox_state'))
+                with mock.patch.object(store_module.JsonDirectoryStore, '_read',
+                                       side_effect=AssertionError('should not read cold jobs')) as _:
+                    gw = mock.Mock(runtime=mock.Mock(log=lambda *a: None))
+                    ctx = mock.Mock(state_dir=state)
+                    outbox.tick(gw, ctx)
+                    auto_retry.tick(gw, ctx)
+                    policy_retry.tick(gw, ctx)
+                    self.assertEqual(limit_notice.stops(state, 'c1'), [])
+                    topics_map = board_read.topic_jobs(state, 'c1', columns=('topic_id', 'job_id', 'updated_at'))
+                    self.assertEqual(len(topics_map), 6)
+
+            # Legacy .index without "carried": auto-promotes after one full query and persists upgraded carried list.
+            saved.pop('carried', None)
+            (jobs_path / '.index').write_text(json.dumps(saved))
+            with mock.patch.dict(store_module._stores, clear=True):
+                legacy = directory_store(jobs_path)
+                self.assertFalse(legacy.carries('auto_retry_state'))
+                self.assertEqual(len(legacy.query()), 6)
+                self.assertTrue(legacy.carries('auto_retry_state', 'outbox_state'))
+                self.assertTrue(legacy.save_index(every=0))
+                upgraded = json.loads((jobs_path / '.index').read_text())
+                self.assertIn('auto_retry_state', upgraded['carried'])
+
+    def test_copy_json_isolates_nested_dicts_and_lists(self):
+        original = {'a': 1, 'b': 'x', 'c': [1, {'d': [2, 3]}], 'flag': True, 'none': None}
+        cloned = store_module.copy_json(original)
+        self.assertEqual(cloned, original)
+        cloned['c'][1]['d'].append(99)
+        self.assertEqual(original['c'][1]['d'], [2, 3])

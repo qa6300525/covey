@@ -47,7 +47,31 @@ INDEX = ".index"  # JsonDirectoryStore.save_index; not *.json either.
 INDEXED = ('topic_id', 'chat_id', 'job_id', 'status', 'request_id')  # The fields a query can filter on.
 # Fields kept beside INDEXED (in .index too) for ``narrow``, a query's cheap test on them before any record is read;
 # no index entry is made of them. An .index of a release before them has none: ``narrow`` is then told so (None).
-CARRIED = ('updated_at', 'workspace_name')
+CARRIED = (
+    'updated_at',
+    'workspace_name',
+    'outbox_version',
+    'outbox_state',
+    'delivery_ok',
+    'execution_status',
+    'question_delivery_ok',
+    'auto_retry_state',
+    'policy_retry_state',
+)
+_IMMUTABLE_JSON = (str, int, float, bool, type(None))
+_ORIG_DEEPCOPY = copy.deepcopy
+
+
+def copy_json(value):
+    """Fast structural copy for JSON-decoded records (avoids Python copy.deepcopy memo overhead on primitives)."""
+    value_type = type(value)
+    if value_type is dict:
+        return {k: copy_json(v) for k, v in value.items()}
+    if value_type is list:
+        return [copy_json(v) for v in value]
+    if value_type in _IMMUTABLE_JSON:
+        return value
+    return copy.deepcopy(value)
 RECORDS_LRU_MAX = 512  # Bounded full-record cache in memory; cold records reload from SQLite/disk on demand.
 # A file two threads read at about the same time, with different results, is read once more, so the later read stays;
 # this many times at most, then the next look reads it (JsonDirectoryStore._fetch).
@@ -311,6 +335,8 @@ class JsonDirectoryStore:
         self.seeded = False  # .index tried (_seed).
         self.index_at = 0.0  # ``saved_at`` of the .index taken last (_seed, _swept), or saved last (save_index).
         self.index_file = None  # (inode, mtime_ns) of the .index file read last: _swept reads no other one twice.
+        self.index_carried = frozenset(CARRIED)  # Which CARRIED fields are guaranteed complete in self.fields.
+        self._stale_carried = set()  # Record names seeded from an older .index lacking newer CARRIED fields.
         self.keeps_index = False  # This process saves .index (save_index): it lists the folder itself, never takes one.
         self.version, self.saved, self.saved_at = 0, -1, 0.0
         self.index = {}
@@ -348,6 +374,12 @@ class JsonDirectoryStore:
         for old in list(itertools.islice(records, excess)):
             records.pop(old, None)
             fingerprints.pop(old, None)
+
+    def carries(self, *fields) -> bool:
+        """Whether ``fields`` are guaranteed present (when set on disk) in ``self.fields``."""
+        self._look(time.monotonic())
+        with self._held():
+            return all(field in self.index_carried for field in fields)
 
     def indexed_fields(self, **filters):
         """[(name, dict(fields))] for records matching indexed ``filters``, using .index metadata without reading JSON files."""
@@ -398,7 +430,7 @@ class JsonDirectoryStore:
             # Project before copying: omitted traces and nested step histories never get traversed.
             if columns is not None:
                 record = {key: record[key] for key in columns if key in record}
-            return copy.deepcopy(record)
+            return copy_json(record) if copy.deepcopy is _ORIG_DEEPCOPY else copy.deepcopy(record)
 
         return [(self.directory / name, detached(record)) for name, record in rows
                 if where is None or self._accepts(where, name, record, log)]
@@ -637,6 +669,8 @@ class JsonDirectoryStore:
             saved_at = float(saved["saved_at"])
             age = max(0.0, time.time() - saved_at)
             position = (int(position[0]), int(position[1]))
+            saved_carried = saved.get("carried")
+            carried = frozenset(saved_carried) if isinstance(saved_carried, list) else frozenset()
         except (OSError, ValueError, TypeError, KeyError, AttributeError, IndexError):
             return
         with self.lock:
@@ -645,6 +679,8 @@ class JsonDirectoryStore:
             self.fields = {name: fields for name, (_, fields) in entries.items()}
             self.inodes = {name: inode for name, (inode, _) in entries.items()}
             self.journal, self.listed_at, self.index_at = position, now - age, saved_at
+            self.index_carried = carried
+            self._stale_carried = set(entries) if not frozenset(CARRIED).issubset(carried) else set()
             self._reindex()
 
     def save_index(self, every=INDEX_SECONDS):
@@ -659,6 +695,7 @@ class JsonDirectoryStore:
             # The fields as of self.journal, plus this process's writes not yet read back: those are in
             # the journal after it, read again by whoever starts from this.
             saved = {"saved_at": time.time(), "journal": list(self.journal),
+                     "carried": sorted(self.index_carried),
                      "entries": {name: [self.inodes[name], fields] for name, fields in self.fields.items()
                                  if name in self.inodes}}
             version = self.version
@@ -924,9 +961,16 @@ class JsonDirectoryStore:
                                      if isinstance(record.get(field), (str, int))}
                 self.invalid.discard(name)
             after = self.fields.get(name)
+            if self._stale_carried:
+                self._stale_carried.discard(name)
             if after != before:
                 self._update_index_entry(name, before, after)
                 changed = True
+        if self._stale_carried:
+            self._stale_carried.intersection_update(self.fields)
+        if not self._stale_carried and not frozenset(CARRIED).issubset(self.index_carried):
+            self.index_carried = frozenset(CARRIED)
+            changed = True
         if copied:
             self._trim_records_locked(fingerprints, records)
             self.cache = (fingerprints, records)

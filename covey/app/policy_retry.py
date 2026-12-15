@@ -89,8 +89,15 @@ def settle(app, ctx, record, reason):
 
 def tick(gateway, ctx):
     """Cancel old pending retries and reconcile interrupted submissions without sending a request."""
+    from covey.core.jobs import jobs_dir
+    from covey.core.store import directory_store
+    narrow = (
+        (lambda f: f.get("policy_retry_state") in ("submitting", "pending"))
+        if directory_store(jobs_dir(ctx.state_dir)).carries("policy_retry_state")
+        else None
+    )
     retries = select_job_records(ctx.state_dir, lambda r: r.get("policy_retry_state") in ("submitting", "pending"),
-                                 log=gateway.runtime.log)
+                                 log=gateway.runtime.log, narrow=narrow)
     keys = {r["key"] for r in retries if r["policy_retry_state"] == "submitting"}
     submitted = {r["retry_of"] for r in select_job_records(ctx.state_dir, lambda r: r.get("retry_of") in keys,
                                                            log=gateway.runtime.log)} if keys else set()
