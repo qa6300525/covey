@@ -66,6 +66,7 @@ class CodexEventAdapter:
         self.main_thread = main_thread
         self.steps = Steps(emit)
         self.agent_states = {}  # subtask thread -> its agent_state (apply_agent_event)
+        self.child_turn_ids = {}  # A child notification can precede the parent's spawn result.
         self.child_usage = {}  # child thread -> CodexTurnUsage over its native cumulative counters
         self.reporter = SubtaskReporter(emit)
 
@@ -137,6 +138,14 @@ class CodexEventAdapter:
         self.publish_subtasks(received_at or time.time())
         for sid in touched:
             state = self.agent_states[sid]
+            child = (item.get("agentsStates") or {}).get(sid) or {}
+            turn_id = child.get("turnId") or child.get("turn_id")
+            if sid == item.get("agentThreadId"):
+                turn_id = item.get("agentTurnId") or turn_id
+            if turn_id:
+                self.child_turn_ids.setdefault(sid, {})[turn_id] = None
+            if sid in self.child_turn_ids:
+                state["turn_ids"] = list(self.child_turn_ids[sid])
             # Its parent is the thread it was first seen from (the one that spawned it): a later wait or message
             # from another thread does not move it, as moving it by each message made subtasks parents of each other.
             if parent_id and sid != parent_id and sid not in known:
@@ -184,6 +193,15 @@ class CodexEventAdapter:
         item = params.get("item") or {}
         if not sid:
             return
+        turn_id = params.get("turnId") or (params.get("turn") or {}).get("id")
+        if turn_id and turn_id not in self.child_turn_ids.get(sid, {}):
+            self.child_turn_ids.setdefault(sid, {})[turn_id] = None
+            if sid in self.agent_states:
+                state = self.agent_states[sid]
+                state["turn_ids"] = list(self.child_turn_ids[sid])
+                self.emit("agent_state", {"id": sid, **state})
+        if method == "thread/tokenUsage/updated":
+            self.child_tokens(sid, params.get("tokenUsage"), received_at)
         if method in {"item/started", "item/completed"}:
             self.item(method, item, received_at, sid)
             if item.get("type") in {"collabAgentToolCall", "subAgentActivity"}:

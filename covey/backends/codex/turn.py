@@ -429,9 +429,7 @@ def read_turn(rpc, request, ctx, state, adapter, generation_clock, first_token_s
             on_request_resolved(rpc, p, row, generation_clock, event)
             continue
         if p.get("threadId") != rpc.thread_id:
-            if p.get("threadId") and method == "thread/tokenUsage/updated":
-                adapter.child_tokens(p["threadId"], p.get("tokenUsage"), row.get("_received_at"))
-            elif p.get("threadId"):
+            if p.get("threadId"):
                 adapter.child(method, p, row.get("_received_at"))
             continue
         if method == "error" and p.get("willRetry") is True and p.get("turnId") in {None, rpc.turn_id}:

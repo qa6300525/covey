@@ -611,9 +611,8 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
     last_activity_at = int(st.st_mtime)
     ended_at = 0
     last_ordinal = 0
-    task_started_count = 0
+    turn_ids: dict[str, None] = {}
     task_started_turn_ids: list[str] = []
-    task_started_offsets: list[int] = []
     status = "preparing"
     conclusion = ""
     tokens = {"input": 0, "output": 0, "cache_read": 0, "total": 0}
@@ -649,10 +648,7 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
         current_agent["ended_at"] = max(current_agent["ended_at"], at_ts)
         return current_agent
 
-    offset = 0
-    for raw_line in raw_bytes.splitlines(keepends=True):
-        line_offset = offset
-        offset += len(raw_line)
+    for raw_line in raw_bytes.splitlines():
         line = raw_line.decode("utf-8", errors="replace")
         if not line.strip():
             continue
@@ -670,6 +666,9 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
             last_ordinal = max(last_ordinal, ordinal)
         rtype = row.get("type")
         pl = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+        turn_id = str(pl.get("turn_id") or pl.get("turnId") or "").strip()
+        if turn_id and rtype in {"turn_context", "event_msg"}:
+            turn_ids[turn_id] = None
 
         if rtype == "session_meta":
             src = pl.get("source")
@@ -697,11 +696,8 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
             if ptype == "task_started":
                 status = "running"
                 ended_at = 0
-                task_started_count += 1
-                task_started_offsets.append(line_offset)
-                start_tid = str(pl.get("turn_id") or pl.get("turnId") or "").strip()
-                if start_tid and start_tid not in task_started_turn_ids:
-                    task_started_turn_ids.append(start_tid)
+                if turn_id:
+                    task_started_turn_ids.append(turn_id)
             elif ptype == "task_complete":
                 status = "completed"
                 ended_at = ts or last_activity_at
@@ -858,9 +854,8 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
         "last_activity_at": last_activity_at,
         "ended_at": ended_at,
         "ordinal": last_ordinal,
-        "task_started_count": task_started_count,
+        "turn_ids": list(turn_ids),
         "task_started_turn_ids": task_started_turn_ids,
-        "task_started_offsets": task_started_offsets,
         "file_mtime_ns": st.st_mtime_ns,
         "file_size": st.st_size,
         "tokens": tokens,
@@ -956,6 +951,12 @@ def record_event(
             "reported_to_parent_at": int(cur.get("reported_to_parent_at") or 0),
             "source": cur.get("source") or "event",
         }
+        turn_ids = [*cur.get("rollout_task_turn_ids", ()), *data.get("turn_ids", ())]
+        turn_id = data.get("turn_id") or data.get("turnId")
+        if turn_id:
+            turn_ids.append(turn_id)
+        if turn_ids:
+            rec["rollout_task_turn_ids"] = list(dict.fromkeys(turn_ids))
         if harness or cur.get("harness"):
             rec["harness"] = str(harness or cur.get("harness") or "")
         if cur.get("_step_ids"):
@@ -1119,14 +1120,9 @@ _DEFAULT_ORPHAN_REASON = "父话题已无在跑任务，子 Agent 未收到结�
 _FALLBACK_SETTLE_REASONS = frozenset({"web_stop", "turn_stopped", "turn_finished", "orphan"})
 
 
-def _capture_rollout_settle_snapshots(candidates: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Capture rollout known turn_ids and byte offset before fallback settlement.
-
-    Called outside ``_LOCK`` so ``parse_rollout`` and ``_scan_codex_subagents`` never nest locks.
-    When a Codex/rollout candidate is not found in the cached scan index, bypasses the 6s cache
-    once with ``force=True`` so newly created rollout files are never missed.
-    """
-    snapshots: dict[str, dict[str, Any]] = {}
+def _capture_rollout_settle_snapshots(candidates: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """Read child turns outside _LOCK, refreshing a stale index at most once per batch."""
+    snapshots: dict[str, list[str]] = {}
     by_id: dict[str, dict[str, Any]] | None = None
     forced_scan = False
     for rec in candidates:
@@ -1165,29 +1161,14 @@ def _capture_rollout_settle_snapshots(candidates: list[dict[str, Any]]) -> dict[
         except (OSError, ValueError):
             parsed = None
         if parsed is not None:
-            snapshots[tid] = {
-                "found": True,
-                "turn_ids": list(parsed.get("task_started_turn_ids") or ()),
-                "size": int(parsed.get("file_size") or 0),
-            }
+            snapshots[tid] = parsed["turn_ids"]
     return snapshots
 
 
-def _apply_settle_snapshot(rec: dict[str, Any], snap: dict[str, Any] | None) -> None:
-    if snap is not None and snap.get("found"):
-        rec["settled_rollout_found"] = True
-        rec["settled_rollout_turn_ids"] = list(snap["turn_ids"])
-        rec["settled_rollout_size"] = int(snap["size"])
-    elif rec.get("source") == "rollout" and int(rec.get("file_size") or 0) > 0:
-        rec["settled_rollout_found"] = True
-        rec["settled_rollout_turn_ids"] = list(rec.get("rollout_task_turn_ids") or ())
-        rec["settled_rollout_size"] = int(rec.get("file_size") or 0)
-    else:
-        # Still no rollout file on disk after bypassing cache: record an empty baseline
-        # (offset 0, no known turns) and never guess from cumulative start counts.
-        rec["settled_rollout_found"] = False
-        rec["settled_rollout_turn_ids"] = []
-        rec["settled_rollout_size"] = 0
+def _apply_settle_snapshot(rec: dict[str, Any], snapshot: list[str] | None) -> None:
+    rec["settled_rollout_turn_ids"] = list(dict.fromkeys([
+        *rec.get("rollout_task_turn_ids", ()), *(snapshot or ()),
+    ]))
 
 
 def reconcile_orphan_subagents(
@@ -1377,21 +1358,10 @@ def _merge_rollout_record(
         parsed_status = str(parsed.get("status") or cur.get("status") or "preparing")
         parsed_mtime = int(parsed.get("file_mtime_ns") or 0)
         parsed_size = int(parsed.get("file_size") or 0)
-        parsed_turn_ids = list(parsed.get("task_started_turn_ids") or ())
-        parsed_offsets = list(parsed.get("task_started_offsets") or ())
-        # Never guess from cumulative task_started counts: a settled subagent reopens ONLY when
-        # a recorded rollout snapshot proves a task_started appeared after settlement (new turn_id
-        # not in settled_rollout_turn_ids, or a task_started at byte offset >= settled_rollout_size).
-        # Whenever settlement had no rollout file (settled_rollout_found is False), stay interrupted
-        # and anchor the snapshot to the discovered file so any subsequent start can reopen it.
-        if cur.get("settled_rollout_found"):
-            known_turn_ids = set(cur.get("settled_rollout_turn_ids") or ())
-            settled_size = int(cur.get("settled_rollout_size") or 0)
-            has_new_turn_id = bool(parsed_turn_ids and any(t not in known_turn_ids for t in parsed_turn_ids))
-            has_start_after_pos = settled_size > 0 and any(off >= settled_size for off in parsed_offsets)
-            has_new_start = has_new_turn_id or has_start_after_pos
-        else:
-            has_new_start = False
+        parsed_turn_ids = parsed["turn_ids"]
+        known = cur.get("settled_rollout_turn_ids") or ()
+        # Without a known child turn, the first log could be entirely pre-settlement.
+        has_new_start = bool(known and set(parsed["task_started_turn_ids"]).difference(known))
         keep_stopped = (
             cur.get("status") == "interrupted"
             and cur.get("end_reason") in _FALLBACK_SETTLE_REASONS
@@ -1425,7 +1395,7 @@ def _merge_rollout_record(
             "last_activity_at": int(cur.get("last_activity_at") or 0) if keep_stopped else int(parsed.get("last_activity_at") or cur.get("last_activity_at") or 0),
             "ended_at": int(cur.get("ended_at") or 0) if keep_stopped else int(parsed.get("ended_at") or cur.get("ended_at") or 0),
             "ordinal": int(parsed.get("ordinal") or cur.get("ordinal") or 0),
-            "rollout_task_turn_ids": parsed_turn_ids,
+            "rollout_task_turn_ids": list(dict.fromkeys([*cur.get("rollout_task_turn_ids", ()), *parsed_turn_ids])),
             "file_mtime_ns": parsed_mtime,
             "file_size": parsed_size,
             "tokens": parsed.get("tokens") or cur.get("tokens") or {"input": 0, "output": 0, "cache_read": 0, "total": 0},
@@ -1440,13 +1410,7 @@ def _merge_rollout_record(
             rec["harness"] = str(cur["harness"])
         if keep_stopped and cur.get("end_reason"):
             rec["end_reason"] = str(cur["end_reason"])
-            rec["settled_rollout_found"] = True
-            rec["settled_rollout_turn_ids"] = (
-                list(cur["settled_rollout_turn_ids"]) if cur.get("settled_rollout_found") else parsed_turn_ids
-            )
-            rec["settled_rollout_size"] = (
-                int(cur["settled_rollout_size"]) if cur.get("settled_rollout_found") else parsed_size
-            )
+            rec["settled_rollout_turn_ids"] = list(known or parsed_turn_ids)
         changed = any(
             cur.get(k) != rec.get(k)
             for k in ("status", "ordinal", "file_mtime_ns", "file_size", "conclusion", "name", "model", "task")

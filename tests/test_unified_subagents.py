@@ -14,6 +14,7 @@ from unittest.mock import patch
 from covey.app.interaction import Interaction
 from covey.backends.agy.bridge import AntigravityEventAdapter, CONVERSATIONS
 from covey.backends.claude.events import ClaudeEventAdapter
+from covey.backends.codex.events import CodexEventAdapter
 from covey.core import subagents as core_subagents
 from covey.core.jobs import job_key, upsert_job_record
 
@@ -583,6 +584,42 @@ class UnifiedSubagentsTests(unittest.TestCase):
                     self.assertEqual(after_by_id2[ev_id]["status"], "interrupted")
                     self.assertEqual(after_by_id2[ro_id]["status"], "interrupted")
 
+    def _first_sync_after_settlement(self, turns, expected, known=True):
+        topic, parent, child = "first-sync", "parent", "child"
+        inter, ctx, job = _make_interaction(self.state, "codex", topic)
+        job.session_id = parent
+        adapter = CodexEventAdapter(
+            lambda kind, data: inter.structured_harness_event(ctx, job, kind, data, None), parent)
+        adapter.agents({"agentsStates": {child: {"status": "running"}}, "turnId": "parent-turn"})
+        if known:
+            adapter.child("turn/started", {"threadId": child, "turn": {"id": "old"}})
+        with patch.object(core_subagents, "_scan_codex_subagents", return_value=({}, {})):
+            inter.structured_harness_event(ctx, job, "trace_finished", {}, None)
+        rollout = self.state / "rollout-child.jsonl"
+        rows = [{"type": "session_meta", "payload": {
+            "id": child, "parent_thread_id": parent, "thread_source": "subagent"}}]
+        rows.append({"type": "turn_context", "payload": {"turn_id": "context-only"}})
+        rows.extend({"type": "event_msg", "payload": {"type": "task_started", "turn_id": turn}}
+                    for turn in turns)
+        rows.append({"type": "event_msg", "payload": {
+            "type": "token_count", "info": {"total_token_usage": {"input_tokens": 12}}}})
+        rollout.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+        meta = core_subagents._read_session_meta(rollout)
+        with patch.object(core_subagents, "_scan_codex_subagents", return_value=({parent: [meta]}, {child: meta})):
+            cards, _ = core_subagents.sync_topic_subagents(self.state, topic, [parent])
+        saved = core_subagents.list_persisted(self.state, topic)[0]
+        self.assertEqual((cards[0]["status"], saved["status"], saved["tokens"]["input"]),
+                         (expected, expected, 12))
+
+    def test_new_turn_before_first_rollout_sync_reopens(self):
+        self._first_sync_after_settlement(["old", "new"], "running")
+
+    def test_old_turn_before_first_rollout_sync_stays_interrupted(self):
+        self._first_sync_after_settlement(["old", "old"], "interrupted")
+
+    def test_no_known_child_turn_before_first_sync_stays_interrupted(self):
+        self._first_sync_after_settlement(["old", "new"], "interrupted", known=False)
+
     def test_settled_codex_subagent_ignores_late_non_start_rollout_append_but_reopens_on_new_task_started(self):
         """After fallback settlement marks a Codex subagent interrupted (normal turn end, cancelled
         close_turn, or web_stop), late non-start rollout appends such as token_count must keep it
@@ -603,7 +640,7 @@ class UnifiedSubagentsTests(unittest.TestCase):
                 rows = [
                     {"type": "session_meta", "payload": {
                         "id": child, "parent_thread_id": parent, "thread_source": "subagent"}},
-                    {"type": "event_msg", "payload": {"type": "task_started"}},
+                    {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "old"}},
                 ]
                 rollout.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
                 meta = core_subagents._read_session_meta(rollout)
@@ -652,7 +689,7 @@ class UnifiedSubagentsTests(unittest.TestCase):
 
                     # A genuine new task_started in the rollout reopens it back to running.
                     with rollout.open("a", encoding="utf-8") as fh:
-                        fh.write(json.dumps({"type": "event_msg", "payload": {"type": "task_started"}}) + "\n")
+                        fh.write(json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "new"}}) + "\n")
                     core_subagents.invalidate_topic_cache(self.state, topic)
                     reopened, _ = core_subagents.sync_topic_subagents(self.state, topic, [parent])
                     persisted_reopened = core_subagents.list_persisted(self.state, topic)[0]
@@ -691,7 +728,7 @@ class UnifiedSubagentsTests(unittest.TestCase):
                     def _running_event():
                         inter.structured_harness_event(
                             ctx, job, "agent_state",
-                            {"id": child, "status": "running", "started_at": second}, None,
+                            {"id": child, "status": "running", "started_at": second, "turn_id": "event-turn"}, None,
                         )
 
                     with patch.object(core_subagents, "_scan_codex_subagents",
@@ -706,9 +743,13 @@ class UnifiedSubagentsTests(unittest.TestCase):
                         settled = core_subagents.list_persisted(self.state, topic)[0]
                         self.assertEqual(settled["status"], "interrupted")
                         self.assertEqual(settled["ended_at"], second)
+                        self.assertCountEqual(settled["settled_rollout_turn_ids"], ["event-turn", "old-turn"])
 
                         with rollout.open("a", encoding="utf-8") as fh:
                             if mode == "late_token":
+                                fh.write(json.dumps({
+                                    "type": "event_msg", "payload": {"type": "task_started", "turn_id": "event-turn"},
+                                }) + "\n")
                                 fh.write(json.dumps({
                                     "timestamp": _ts(0.70), "type": "event_msg",
                                     "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 12}}},
@@ -776,7 +817,6 @@ class UnifiedSubagentsTests(unittest.TestCase):
                     inter.structured_harness_event(ctx, job, "trace_finished", {}, None)
                     settled = core_subagents.list_persisted(state, topic)[0]
                     self.assertEqual(settled["status"], "interrupted")
-                    self.assertTrue(settled.get("settled_rollout_found"))
                     self.assertEqual(settled.get("settled_rollout_turn_ids"), ["earlier-turn", "settled-turn"])
 
                     # Late token_count append must stay interrupted (never guessed from cumulative starts=2).
