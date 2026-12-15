@@ -752,6 +752,17 @@ class AuditTest(Case):
         projects.update(self.state, PID, lambda r: r.update(name="新名称"))
         self.assertEqual(projects.records(self.state, CHAT)[0]["name"], "新名称")
 
+    def test_records_does_not_poison_cache_on_transient_read_failure(self):
+        projects.create(self.state, {"id": PID, "chat_id": CHAT, "name": "可恢复专项", "state": projects.ACTIVE, "created_at": 1.0})
+        with projects._RECORDS_LOCK:
+            projects._RECORDS_CACHE.clear()
+        with mock.patch.object(projects, "read_object", return_value={}):
+            self.assertEqual(projects.records(self.state, CHAT), [])
+        # Once disk read succeeds again without file mtime changing, cache was not poisoned and recovers immediately.
+        recovered = projects.records(self.state, CHAT)
+        self.assertEqual([r["id"] for r in recovered], [PID])
+        self.assertEqual(recovered[0]["name"], "可恢复专项")
+
 
 def make_env(state):
     runtime = mock.Mock(log=lambda line: None, access=mock.Mock(owner_chat=lambda: CHAT))

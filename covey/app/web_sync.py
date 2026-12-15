@@ -751,6 +751,8 @@ class WebSync:
                 self.deletions.append((self.shared.next_seq(), deleted))
                 self.pass_ended = True
                 self.last_full = max(self.last_full, now)
+        if put or passer.pass_done:
+            self.wake.set()
         if full:
             self.collector.projects_due, self.asks_full = True, True  # Every project built again, 要你处理 sent again if it was refused.
             self.last_full = now

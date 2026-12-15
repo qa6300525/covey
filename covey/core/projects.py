@@ -207,7 +207,8 @@ def records(state_dir, chat_id=None) -> list:
             record = hit[1]
         else:
             record = read_object(path)
-        new_files[stem] = (fstamp, record)
+        if record.get("id") == stem:
+            new_files[stem] = (fstamp, record)
     with _RECORDS_LOCK:
         if len(_RECORDS_CACHE) >= 32 and cache_key not in _RECORDS_CACHE:
             _RECORDS_CACHE.clear()

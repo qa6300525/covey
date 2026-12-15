@@ -1036,3 +1036,72 @@ class MemoryBoundsTests(unittest.TestCase):
         self.assertEqual(cloned, original)
         cloned['c'][1]['d'].append(99)
         self.assertEqual(original['c'][1]['d'], [2, 3])
+
+    def test_legacy_index_auto_upgrade_recalls_all_positive_outbox_retry_and_limit_samples(self):
+        from covey.app import limit_notice, outbox
+        from covey.core.jobs import select_job_records
+
+        with tempfile.TemporaryDirectory() as root:
+            state = Path(root)
+            jobs_path = state / 'jobs'
+            jobs_path.mkdir(parents=True)
+            rows = [
+                {'key': 'ok', 'message_id': 'ok', 'chat_id': 'c1', 'topic_id': 't_ok', 'job_id': 1, 'status': 'done',
+                 'outbox_version': 1, 'outbox_state': 'delivered', 'delivery_ok': True},
+                {'key': 'ob_pend', 'message_id': 'ob_pend', 'chat_id': 'c1', 'topic_id': 't_ob', 'job_id': 2,
+                 'status': 'done', 'outbox_version': 1, 'outbox_state': 'pending', 'delivery_ok': False,
+                 'verified_reply_authorized': True, 'verified_reply_state': 'authorized', 'outbox_next_at': 0},
+                {'key': 'ob_wait', 'message_id': 'ob_wait', 'chat_id': 'c1', 'topic_id': 't_wu', 'job_id': 3,
+                 'status': 'waiting_user', 'outbox_version': 1, 'outbox_state': 'pending', 'delivery_ok': True,
+                 'execution_status': 'waiting_user', 'question_delivery_ok': False,
+                 'verified_reply_authorized': True, 'verified_reply_state': 'authorized', 'outbox_next_at': 0},
+                {'key': 'ar_pend', 'message_id': 'ar_pend', 'chat_id': 'c1', 'topic_id': 't_ar', 'job_id': 4,
+                 'status': 'failed', 'auto_retry_state': 'pending', 'auto_retry_kind': 'rate_limited',
+                 'auto_retry_at': 100.0},
+                {'key': 'pr_pend', 'message_id': 'pr_pend', 'chat_id': 'c1', 'topic_id': 't_pr', 'job_id': 5,
+                 'status': 'failed', 'policy_retry_state': 'pending'},
+            ]
+            for row in rows:
+                write_private_text(jobs_path / f"{row['key']}.json", json.dumps(row))
+
+            with mock.patch.dict(store_module._stores, clear=True):
+                seed = directory_store(jobs_path)
+                seed.warm()
+                self.assertTrue(seed.save_index(every=0))
+            saved = json.loads((jobs_path / '.index').read_text())
+            saved.pop('carried', None)
+            for _, fields in saved['entries'].values():
+                for k in ('outbox_version', 'outbox_state', 'delivery_ok', 'execution_status',
+                          'question_delivery_ok', 'auto_retry_state', 'policy_retry_state'):
+                    fields.pop(k, None)
+            (jobs_path / '.index').write_text(json.dumps(saved))
+
+            # Cold start from legacy .index: auto-promotes on first full scan and persists upgraded carried list.
+            with mock.patch.dict(store_module._stores, clear=True):
+                upgrading = directory_store(jobs_path)
+                upgrading.set_max_records(2)
+                self.assertFalse(upgrading.carries('auto_retry_state'))
+                self.assertEqual(len(upgrading.query()), len(rows))
+                self.assertTrue(upgrading.carries(*outbox._CARRIED_OUTBOX, 'auto_retry_state', 'policy_retry_state'))
+                self.assertTrue(upgrading.save_index(every=0))
+
+            # Fresh process seeded from upgraded .index with tiny LRU: narrow recalls 100% of positive samples.
+            with mock.patch.dict(store_module._stores, clear=True):
+                fresh = directory_store(jobs_path)
+                fresh.set_max_records(2)
+                self.assertTrue(fresh.carries(*outbox._CARRIED_OUTBOX, 'auto_retry_state', 'policy_retry_state'))
+                ob_due = select_job_records(state, lambda r: outbox.due(r, 1000.0), narrow=outbox._may_be_due)
+                self.assertEqual(sorted(r['key'] for r in ob_due), ['ob_pend', 'ob_wait'])
+                ar_due = select_job_records(
+                    state,
+                    lambda r: r.get('auto_retry_state') in ('submitting', 'pending'),
+                    narrow=lambda f: f.get('auto_retry_state') in ('submitting', 'pending'),
+                )
+                self.assertEqual([r['key'] for r in ar_due], ['ar_pend'])
+                pr_due = select_job_records(
+                    state,
+                    lambda r: r.get('policy_retry_state') in ('submitting', 'pending'),
+                    narrow=lambda f: f.get('policy_retry_state') in ('submitting', 'pending'),
+                )
+                self.assertEqual([r['key'] for r in pr_due], ['pr_pend'])
+                self.assertEqual([r['key'] for r in limit_notice.stops(state, 'c1')], ['ar_pend'])

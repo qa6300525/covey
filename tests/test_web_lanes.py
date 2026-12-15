@@ -421,6 +421,19 @@ class InboxQuietTest(LanesCase):
             self.assertEqual(client.known("push_seconds", 7.0), 2.0)
             self.assertEqual(load.call_count, 2)
 
+    def test_pass_once_sets_wake_when_writing_backlog_or_ending_pass(self):
+        self.topic()
+        self.sync.wake.clear()
+        put = self.sync.pass_once(T0)
+        self.assertGreater(put, 0)
+        self.assertTrue(self.sync.wake.is_set())
+        # Even when a pass produces 0 new backlog items, pass_done wakes push_hot immediately.
+        self.sync.push_hot(T0 + 1)
+        self.sync.wake.clear()
+        put2 = self.sync.pass_once(T0 + web_sync.FULL_SECONDS + 2)
+        self.assertEqual(put2, 0)
+        self.assertTrue(self.sync.wake.is_set())
+
 
 if __name__ == "__main__":
     unittest.main()

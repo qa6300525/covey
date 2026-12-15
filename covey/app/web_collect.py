@@ -584,8 +584,7 @@ class Collector:
         queue_stamp = [(q.get("id"), q.get("updated_at")) for q in core_queued.list_items(state, topic)]
         lead_project = self.leads.get(topic)
         lead_extra = (
-            [web_sync.rev(lead_project), file_stamp(project_lead.inbox_dir(state, lead_project["id"])),
-             file_stamp(Path(state) / "main-thread" / "opened")]
+            [web_sync.rev(lead_project), file_stamp(project_lead.inbox_dir(state, lead_project["id"]))]
             if lead_project is not None else []
         )
         return web_sync.rev([records, questions, files, involved, joined, [self.room.relayed_at(record) for record in records],
@@ -637,18 +636,11 @@ class Collector:
         council_stamp = [(c.get("id"), c.get("status"), c.get("stage"), len(c.get("messages") or ()), c.get("updated_at"))
                          for c in core_council.list_councils(state, topic)]
         queue_stamp = [(q.get("id"), q.get("updated_at")) for q in core_queued.list_items(state, topic)]
-        lead_project = self.leads.get(topic)
-        lead_extra = (
-            [web_sync.rev(lead_project), file_stamp(project_lead.inbox_dir(state, lead_project["id"])),
-             file_stamp(Path(state) / "main-thread" / "opened")]
-            if lead_project is not None else []
-        )
         return web_sync.rev([records, questions, files, involved, joined, [self.room.relayed_at(record) for record in records],
                              self.board.get(topic, "") if self.board is not None else None, topic in self.unseen,
                              self.later.get(topic), self.drafts.get(topic), self.pinned.get(topic), self.look_rev,
                              ended_entry, sub_stamp, council_stamp, queue_stamp]
-                            + ([archived_entry] if archived_entry else [])
-                            + lead_extra)
+                            + ([archived_entry] if archived_entry else []))
 
     def unchanged(self, topic, inputs, now, sent) -> bool:
         """Whether the pass leaves ``topic`` unbuilt: its ``inputs`` (not None) are those of its last build, that build is not due again
@@ -665,7 +657,7 @@ class Collector:
         behind (one that comes back late read what is old)."""
         if self.retired:
             return
-        if inputs is None:
+        if inputs is None or not items:
             with self.shared.lock:
                 self.shared.prints.pop(topic, None)
         else:
@@ -1511,7 +1503,6 @@ class Collector:
         try:
             names = sorted(path.name for path in folder.glob("*.json"))[-RECEIPTS_KEPT:]
         except OSError:
-            self._member_ends_cache[pid] = (stamp, clock, settled(stamp), [])
             return []
         seen = self.receipts.setdefault(pid, {})
         for name in names:

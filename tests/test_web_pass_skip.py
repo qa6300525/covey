@@ -14,6 +14,7 @@ topics had not changed since the pass before.
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import unittest
 from unittest import mock
 
@@ -456,6 +457,41 @@ class GuardTest(SkipCase):
         core_projects.update(self.state, pid, lambda r: r.update(name="已重命名专项"))
         built_after = self.full_pass(T0 + STEP * 2)
         self.assertEqual(built_after.count(LEAD), 1)
+        # Butler opening an unrelated topic must NOT invalidate dormant project lead cache.
+        opened_dir = self.state / "main-thread" / "opened"
+        opened_dir.mkdir(parents=True, exist_ok=True)
+        write_json(opened_dir / "unrelated.json", {"job_key": "j_other", "topic_id": "ff" * 16, "at": T0 + STEP * 2})
+        built_after_open = self.full_pass(T0 + STEP * 3)
+        self.assertEqual(built_after_open.count(LEAD), 0)
+        # Reopening back to ACTIVE immediately rebuilds on next pass (always active_family).
+        core_projects.update(self.state, pid, lambda r: r.update(state=core_projects.ACTIVE))
+        built_reopened = self.full_pass(T0 + STEP * 4)
+        self.assertEqual(built_reopened.count(LEAD), 1)
+
+    def test_empty_dormant_project_is_not_added_to_pushed_topics_and_member_ends_recovers_from_oserror(self):
+        from covey.core import projects as core_projects
+
+        pid = "0123456789ab"
+        empty_lead = core_projects.lead_topic_id(CHAT, pid)
+        core_projects.create(self.state, {"id": pid, "chat_id": CHAT, "name": "空休眠专项",
+                                          "lead_topic_id": empty_lead, "state": core_projects.DONE, "created_at": T0})
+        self.full_pass(T0)
+        self.assertNotIn(("topic", empty_lead), self.sync.shared.pushed_topics)
+        self.full_pass(T0 + STEP)
+        self.assertNotIn(("topic", empty_lead), self.sync.shared.pushed_topics)
+
+        # member_ends must not cache OSError for 60s: next call after recovery reads the inbox receipt immediately.
+        from covey.app import project_lead
+
+        inbox = project_lead.inbox_dir(self.state, pid)
+        inbox.mkdir(parents=True, exist_ok=True)
+        write_json(inbox / "001.json", {"kind": "thread_end", "at": T0, "text": "T99 的任务 #1 完成：通过"})
+        project = core_projects.read_record(self.state, pid)
+        with mock.patch.object(Path, "glob", side_effect=OSError("transient")):
+            self.assertEqual(self.sync.collector.member_ends(self.state, project), [])
+        recovered = self.sync.collector.member_ends(self.state, project)
+        self.assertEqual(len(recovered), 1)
+        self.assertIn("T99", recovered[0][1])
 
     def test_lead_entries_passes_project_record_without_rereading_project_json(self):
         from covey.core import projects as core_projects
