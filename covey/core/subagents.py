@@ -1101,6 +1101,7 @@ def record_usage(
 
 ORPHAN_GRACE_SECONDS = 30
 _DEFAULT_ORPHAN_REASON = "父话题已无在跑任务，子 Agent 未收到结束事件，已自动标记中断"
+_FALLBACK_SETTLE_REASONS = frozenset({"web_stop", "turn_stopped", "turn_finished", "orphan"})
 
 
 def reconcile_orphan_subagents(
@@ -1111,13 +1112,17 @@ def reconcile_orphan_subagents(
     grace_seconds: int = ORPHAN_GRACE_SECONDS,
     now: int | None = None,
     reason: str = "",
+    include_rollout: bool = False,
+    end_reason: str = "orphan",
     log=None,
 ) -> list[str]:
-    """Mark stale event-tracked non-Codex subagents as interrupted when their parent topic has no live job.
+    """Mark stale non-invited subagents as interrupted when their parent topic has no live job.
 
-    Never touches invited subagents (owned by invited_subagents/recover_orphan_invites), rollout/Codex subagents
-    (which may run independently of the parent turn), topics in live_topics, or records within
-    grace_seconds of their last activity. Performs local disk I/O only.
+    By default (``include_rollout=False``, used by cold-start recovery and passive web sync), only
+    non-Codex ``source == "event"`` records are reconciled so native Codex/rollout subagents stay
+    untouched until an explicit parent turn end or Stop fallback (``include_rollout=True``).
+    Never touches invited subagents (owned by invited_subagents/recover_orphan_invites), topics in
+    live_topics, or records within grace_seconds of their last activity. Performs local disk I/O only.
     """
     now_ts = int(time.time() if now is None else now)
     _meta, _by_topic, active_topics = _load_persisted_meta(state_dir)
@@ -1134,12 +1139,13 @@ def reconcile_orphan_subagents(
         for rec in list_persisted(state_dir, tid)
     ]
     note = reason or _DEFAULT_ORPHAN_REASON
+    allowed_sources = ("event", "rollout") if include_rollout else ("event",)
     closed: list[str] = []
     touched_topics: set[str] = set()
     for rec_snap in candidates:
-        if rec_snap.get("source") != "event" or rec_snap.get("status") not in ACTIVE_STATUSES:
+        if rec_snap.get("source") not in allowed_sources or rec_snap.get("status") not in ACTIVE_STATUSES:
             continue
-        if str(rec_snap.get("harness") or "").lower() == "codex":
+        if not include_rollout and str(rec_snap.get("harness") or "").lower() == "codex":
             continue
         rec_topic = str(rec_snap.get("topic_id") or "")
         if live_topics is not None and rec_topic in live_topics:
@@ -1156,9 +1162,9 @@ def reconcile_orphan_subagents(
             cur = _read_json(path)
             if (
                 not cur
-                or cur.get("source") != "event"
+                or cur.get("source") not in allowed_sources
                 or cur.get("status") not in ACTIVE_STATUSES
-                or str(cur.get("harness") or "").lower() == "codex"
+                or (not include_rollout and str(cur.get("harness") or "").lower() == "codex")
             ):
                 continue
             cur_topic = str(cur.get("topic_id") or "")
@@ -1174,14 +1180,15 @@ def reconcile_orphan_subagents(
             rec["status"] = "interrupted"
             rec["ended_at"] = int(rec.get("ended_at") or now_ts)
             rec["last_activity_at"] = max(int(cur.get("last_activity_at") or 0), now_ts)
-            rec["end_reason"] = "orphan"
-            rec["file_mtime_ns"] = time.time_ns()
+            rec["end_reason"] = end_reason or "orphan"
             if not rec.get("conclusion"):
                 rec["conclusion"] = note
             for step in rec.get("recent_steps") or []:
                 if isinstance(step, dict) and step.get("status") == "running":
                     step["status"] = "failed"
-            rec["file_size"] = _sync_event_turns_locked(state_dir, rec)
+            if rec.get("source") == "event":
+                rec["file_mtime_ns"] = time.time_ns()
+                rec["file_size"] = _sync_event_turns_locked(state_dir, rec)
             try:
                 _write_json_atomic(path, rec)
                 closed.append(tid)
@@ -1201,12 +1208,14 @@ def finish_turn_subagents(
     topic_id: str,
     agent_ids: list[str] | tuple[str, ...] | set[str],
     stopped: bool = False,
+    end_reason: str = "",
 ) -> None:
-    """Close still-active event-tracked subagents of a turn when the turn is stopped."""
+    """Close still-active non-invited subagents of a turn when the turn ends or is stopped."""
     if not topic_id or not agent_ids:
         return
     now = int(time.time())
     target_status = "interrupted" if stopped else "completed"
+    eff_end_reason = end_reason or ("turn_stopped" if stopped else "turn_finished")
     touched = False
     for raw_tid in agent_ids:
         tid = str(raw_tid or "").strip()
@@ -1215,17 +1224,25 @@ def finish_turn_subagents(
         path = _subagents_dir(state_dir) / f"{_safe_id(tid)}.json"
         with _LOCK:
             cur = _read_json(path)
-            if not cur or cur.get("source") != "event" or cur.get("status") not in ACTIVE_STATUSES:
+            if (
+                not cur
+                or cur.get("source") == "invited"
+                or str(cur.get("topic_id") or "") != topic_id
+                or cur.get("status") not in ACTIVE_STATUSES
+            ):
                 continue
             rec = dict(cur)
             rec["status"] = target_status
             rec["ended_at"] = int(rec.get("ended_at") or now)
             rec["last_activity_at"] = max(int(cur.get("last_activity_at") or 0), now)
-            rec["file_mtime_ns"] = time.time_ns()
+            if target_status == "interrupted":
+                rec["end_reason"] = eff_end_reason
             for step in rec.get("recent_steps") or []:
                 if isinstance(step, dict) and step.get("status") == "running":
                     step["status"] = "failed" if stopped else "done"
-            rec["file_size"] = _sync_event_turns_locked(state_dir, rec)
+            if rec.get("source") == "event":
+                rec["file_mtime_ns"] = time.time_ns()
+                rec["file_size"] = _sync_event_turns_locked(state_dir, rec)
             try:
                 _write_json_atomic(path, rec)
                 touched = True
@@ -1249,6 +1266,32 @@ def _merge_rollout_record(
         cur = _read_json(path) or {}
         name = meta.get("name") or cur.get("name") or tid[:8]
         conclusion = parsed.get("conclusion") or cur.get("conclusion") or ""
+        parsed_status = str(parsed.get("status") or cur.get("status") or "preparing")
+        parsed_mtime = int(parsed.get("file_mtime_ns") or 0)
+        parsed_size = int(parsed.get("file_size") or 0)
+        cur_mtime = int(cur.get("file_mtime_ns") or 0)
+        cur_size = int(cur.get("file_size") or 0)
+        if cur.get("source") == "rollout" and cur_mtime > 0:
+            rollout_unchanged = parsed_mtime == cur_mtime and parsed_size == cur_size
+        elif cur.get("source") == "event":
+            rollout_unchanged = parsed_mtime <= cur_mtime
+        else:
+            rollout_unchanged = int(parsed.get("last_activity_at") or 0) <= int(cur.get("ended_at") or 0)
+        keep_stopped = (
+            cur.get("status") == "interrupted"
+            and cur.get("end_reason") in _FALLBACK_SETTLE_REASONS
+            and parsed_status in ACTIVE_STATUSES
+            and rollout_unchanged
+        )
+        raw_steps = (
+            (cur.get("recent_steps") or parsed.get("recent_steps") or [])
+            if keep_stopped
+            else (parsed.get("recent_steps") or cur.get("recent_steps") or [])
+        )
+        recent_steps = [
+            ({**s, "status": "failed"} if keep_stopped and isinstance(s, dict) and s.get("status") == "running" else s)
+            for s in raw_steps
+        ]
         rec: dict[str, Any] = {
             "thread_id": tid,
             "topic_id": str(cur.get("topic_id") or topic_id),
@@ -1262,21 +1305,25 @@ def _merge_rollout_record(
             "model_name": str(parsed.get("model_name") or cur.get("model_name") or ""),
             "task": str(parsed.get("task") or cur.get("task") or ""),
             "rollout_path": str(meta.get("rollout_path") or cur.get("rollout_path") or ""),
-            "status": str(parsed.get("status") or cur.get("status") or "preparing"),
+            "status": "interrupted" if keep_stopped else parsed_status,
             "started_at": int(parsed.get("started_at") or meta.get("started_at") or cur.get("started_at") or 0),
-            "last_activity_at": int(parsed.get("last_activity_at") or cur.get("last_activity_at") or 0),
-            "ended_at": int(parsed.get("ended_at") or cur.get("ended_at") or 0),
+            "last_activity_at": int(cur.get("last_activity_at") or 0) if keep_stopped else int(parsed.get("last_activity_at") or cur.get("last_activity_at") or 0),
+            "ended_at": int(cur.get("ended_at") or 0) if keep_stopped else int(parsed.get("ended_at") or cur.get("ended_at") or 0),
             "ordinal": int(parsed.get("ordinal") or cur.get("ordinal") or 0),
-            "file_mtime_ns": int(parsed.get("file_mtime_ns") or 0),
-            "file_size": int(parsed.get("file_size") or 0),
+            "file_mtime_ns": parsed_mtime,
+            "file_size": parsed_size,
             "tokens": parsed.get("tokens") or cur.get("tokens") or {"input": 0, "output": 0, "cache_read": 0, "total": 0},
-            "recent_steps": parsed.get("recent_steps") or cur.get("recent_steps") or [],
+            "recent_steps": recent_steps,
             "step_count": int(parsed.get("step_count") or cur.get("step_count") or 0),
-            "conclusion": conclusion[:CONCLUSION_CARD_MAX],
+            "conclusion": (cur.get("conclusion") or conclusion)[:CONCLUSION_CARD_MAX] if keep_stopped else conclusion[:CONCLUSION_CARD_MAX],
             "artifacts": parsed.get("artifacts") or cur.get("artifacts") or _extract_artifacts(conclusion),
             "reported_to_parent_at": int(cur.get("reported_to_parent_at") or 0),
             "source": "rollout",
         }
+        if cur.get("harness"):
+            rec["harness"] = str(cur["harness"])
+        if keep_stopped and cur.get("end_reason"):
+            rec["end_reason"] = str(cur["end_reason"])
         changed = any(
             cur.get(k) != rec.get(k)
             for k in ("status", "ordinal", "file_mtime_ns", "file_size", "conclusion", "name", "model", "task")

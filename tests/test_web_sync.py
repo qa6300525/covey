@@ -1164,6 +1164,73 @@ class InboxTest(WebCase):
         self.assertIn("自动重试", self.web.acks[-1]["message"])
         self.assertEqual(read_object(job_file(self.state, f"k-{TOPIC[:4]}-retry"))["auto_retry_state"], "cancelled")
 
+    def test_stop_on_idle_topic_clears_stuck_event_and_rollout_subagents(self):
+        from unittest.mock import patch
+        from covey.core import subagents as core_subagents
+
+        now = int(time.time())
+        self.topic()
+        write_job(self.state, f"k-{TOPIC[:4]}-done", topic_id=TOPIC, chat_id=CHAT, job_id=10, status="done", model="opus",
+                  card_message_id="om_card", timings={"execution_finished": float(now - 300)})
+        core_subagents.record_event(
+            self.state, topic_id=TOPIC, harness="codex", parent_thread_id="p-codex",
+            agent_id="stuck-event-sub",
+            data={"id": "stuck-event-sub", "name": "子任务 3", "status": "running", "started_at": now - 300},
+        )
+        rollout_file = self.state / "rollout-stuck-sub.jsonl"
+        rollout_rows = [
+            {"type": "session_meta", "payload": {
+                "id": "stuck-rollout-sub", "parent_thread_id": "p-codex", "thread_source": "subagent"}},
+            {"type": "event_msg", "payload": {"type": "task_started"}},
+        ]
+        rollout_file.write_text("".join(json.dumps(r) + "\n" for r in rollout_rows), encoding="utf-8")
+        meta = core_subagents._read_session_meta(rollout_file)
+        parsed = core_subagents.parse_rollout(rollout_file)
+        sdir = self.state / "subagents"
+        write_json(sdir / "stuck-rollout-sub.json", {
+            "thread_id": "stuck-rollout-sub", "topic_id": TOPIC, "parent_thread_id": "p-codex",
+            "source": "rollout", "harness": "codex", "rollout_path": str(rollout_file),
+            "status": "running", "started_at": now - 300, "last_activity_at": now - 300,
+            "file_mtime_ns": parsed["file_mtime_ns"], "file_size": parsed["file_size"],
+        })
+        # Completed sibling on same topic and running Codex subagent on another topic must stay untouched.
+        write_json(sdir / "done-sibling-sub.json", {
+            "thread_id": "done-sibling-sub", "topic_id": TOPIC, "parent_thread_id": "p-codex",
+            "source": "rollout", "harness": "codex", "status": "completed",
+            "started_at": now - 400, "last_activity_at": now - 350, "ended_at": now - 350,
+            "conclusion": "sibling done", "file_mtime_ns": 123, "file_size": 50,
+        })
+        write_json(sdir / "other-topic-sub.json", {
+            "thread_id": "other-topic-sub", "topic_id": "other-topic-x", "parent_thread_id": "p-other",
+            "source": "rollout", "harness": "codex", "status": "running",
+            "started_at": now - 200, "last_activity_at": now - 200,
+            "file_mtime_ns": 456, "file_size": 60,
+        })
+        core_subagents.invalidate_topic_cache(self.state)
+        self.assertIn(TOPIC, core_subagents.active_topic_ids(self.state))
+
+        self.web.op("stop", 1, "op-clear-sub", TOPIC)
+        self.sync.inbox_once()
+        self.assertEqual(self.web.acks[-1]["state"], "done")
+        self.assertIn("2 个残留子 Agent 状态", self.web.acks[-1]["message"])
+        self.assertNotIn(TOPIC, core_subagents.active_topic_ids(self.state))
+        ev = read_object(sdir / "stuck-event-sub.json")
+        ro = read_object(sdir / "stuck-rollout-sub.json")
+        self.assertEqual((ev["status"], ev["end_reason"]), ("interrupted", "web_stop"))
+        self.assertEqual((ro["status"], ro["end_reason"]), ("interrupted", "web_stop"))
+        # Sibling completed & other topic running remain untouched.
+        sib = read_object(sdir / "done-sibling-sub.json")
+        oth = read_object(sdir / "other-topic-sub.json")
+        self.assertEqual((sib["status"], sib["conclusion"]), ("completed", "sibling done"))
+        self.assertEqual(oth["status"], "running")
+        # Subsequent web rollout sync on the unchanged rollout file must not resurrect stuck-rollout-sub.
+        core_subagents.invalidate_topic_cache(self.state, TOPIC)
+        with patch.object(core_subagents, "_scan_codex_subagents", return_value=({"p-codex": [meta]}, {"stuck-rollout-sub": meta})):
+            cards, _ = core_subagents.sync_topic_subagents(self.state, TOPIC, ["p-codex"])
+        by_id = {c["thread_id"]: c for c in cards}
+        self.assertEqual(by_id["stuck-rollout-sub"]["status"], "interrupted")
+        self.assertNotIn(TOPIC, core_subagents.active_topic_ids(self.state))
+
     def test_live_events_tail_truncation_and_subagent_caches(self):
         from pathlib import Path
         from covey.app import web_live_events

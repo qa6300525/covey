@@ -491,6 +491,98 @@ class UnifiedSubagentsTests(unittest.TestCase):
         self.assertEqual(after_stale["end_reason"], "orphan")
         self.assertTrue(after_stale["conclusion"])
 
+    def test_codex_turn_end_and_stop_settle_event_and_rollout_subagents_without_touching_others(self):
+        """Codex trace_finished (normal end and cancelled stop) settles both event and rollout-synced
+        active subagents under the topic, keeps them interrupted across unchanged rollout re-syncs,
+        and never touches completed siblings, invited subagents, or other topics."""
+        for stopped, expected_reason in ((False, "turn_finished"), (True, "turn_stopped")):
+            with self.subTest(stopped=stopped):
+                topic = f"topic_codex_settle_{int(stopped)}"
+                parent = f"p-codex-{int(stopped)}"
+                ev_id = f"codex-ev-{int(stopped)}"
+                ro_id = f"codex-ro-{int(stopped)}"
+                sib_done_id = f"codex-sib-done-{int(stopped)}"
+                inv_id = f"codex-inv-{int(stopped)}"
+                other_id = f"codex-other-{int(stopped)}"
+
+                inter, ctx, job = _make_interaction(self.state, "codex", topic)
+                job.session_id = parent
+
+                # Prepare real rollout JSONL files that still end in task_started ("running").
+                ro_file = self.state / f"rollout-{ro_id}.jsonl"
+                ro_rows = [
+                    {"type": "session_meta", "payload": {
+                        "id": ro_id, "parent_thread_id": parent, "thread_source": "subagent"}},
+                    {"type": "event_msg", "payload": {"type": "task_started"}},
+                ]
+                ro_file.write_text("".join(json.dumps(r) + "\n" for r in ro_rows), encoding="utf-8")
+                ro_meta = core_subagents._read_session_meta(ro_file)
+
+                ev_file = self.state / f"rollout-{ev_id}.jsonl"
+                ev_rows = [
+                    {"type": "session_meta", "payload": {
+                        "id": ev_id, "parent_thread_id": parent, "thread_source": "subagent"}},
+                    {"type": "event_msg", "payload": {"type": "task_started"}},
+                ]
+                ev_file.write_text("".join(json.dumps(r) + "\n" for r in ev_rows), encoding="utf-8")
+                ev_meta = core_subagents._read_session_meta(ev_file)
+
+                inter.structured_harness_event(ctx, job, "agent_state", {
+                    "id": ev_id, "name": "ev-worker", "status": "running", "started_at": 100,
+                }, None)
+                inter.structured_harness_event(ctx, job, "agent_state", {
+                    "id": ro_id, "name": "ro-worker", "status": "running", "started_at": 101,
+                }, None)
+                # Completed sibling, invited subagent, and another topic's running subagent.
+                inter.structured_harness_event(ctx, job, "agent_state", {
+                    "id": sib_done_id, "name": "sib-done", "status": "completed", "started_at": 90, "ended_at": 95,
+                }, None)
+                (self.state / "subagents" / f"{inv_id}.json").write_text(json.dumps({
+                    "thread_id": inv_id, "topic_id": topic, "source": "invited",
+                    "status": "running", "started_at": 95, "last_activity_at": 95,
+                }), encoding="utf-8")
+                (self.state / "subagents" / f"{other_id}.json").write_text(json.dumps({
+                    "thread_id": other_id, "topic_id": f"other-{topic}", "source": "rollout", "harness": "codex",
+                    "status": "running", "started_at": 95, "last_activity_at": 95,
+                }), encoding="utf-8")
+                core_subagents.invalidate_topic_cache(self.state)
+
+                # Sync ro_id mid-turn so its persisted source becomes "rollout" before trace_finished.
+                with patch.object(core_subagents, "_scan_codex_subagents", return_value=({parent: [ro_meta]}, {ro_id: ro_meta})):
+                    mid_cards, _ = core_subagents.sync_topic_subagents(self.state, topic, [parent])
+                    mid_by_id = {c["thread_id"]: c for c in mid_cards}
+                    self.assertEqual(mid_by_id[ro_id]["status"], "running")
+
+                if stopped:
+                    job.cancel_event.set()
+                inter.structured_harness_event(ctx, job, "trace_finished", {}, None)
+
+                persisted = {r["thread_id"]: r for r in core_subagents.list_persisted(self.state, topic)}
+                self.assertEqual((persisted[ev_id]["status"], persisted[ev_id].get("end_reason")), ("interrupted", expected_reason))
+                self.assertEqual((persisted[ro_id]["status"], persisted[ro_id].get("end_reason")), ("interrupted", expected_reason))
+                self.assertEqual(persisted[sib_done_id]["status"], "completed")
+                self.assertEqual(persisted[inv_id]["status"], "running")
+                other_after = json.loads((self.state / "subagents" / f"{other_id}.json").read_text(encoding="utf-8"))
+                self.assertEqual(other_after["status"], "running")
+
+                # Re-syncing both unchanged rollouts must keep both interrupted (no resurrection).
+                core_subagents.invalidate_topic_cache(self.state, topic)
+                with patch.object(
+                    core_subagents,
+                    "_scan_codex_subagents",
+                    return_value=({parent: [ro_meta, ev_meta]}, {ro_id: ro_meta, ev_id: ev_meta}),
+                ):
+                    after_cards, _ = core_subagents.sync_topic_subagents(self.state, topic, [parent])
+                    after_by_id = {c["thread_id"]: c for c in after_cards}
+                    self.assertEqual(after_by_id[ro_id]["status"], "interrupted")
+                    self.assertEqual(after_by_id[ev_id]["status"], "interrupted")
+                    # A second sync pass must also keep ev_id (now source="rollout") interrupted.
+                    core_subagents.invalidate_topic_cache(self.state, topic)
+                    after_cards2, _ = core_subagents.sync_topic_subagents(self.state, topic, [parent])
+                    after_by_id2 = {c["thread_id"]: c for c in after_cards2}
+                    self.assertEqual(after_by_id2[ev_id]["status"], "interrupted")
+                    self.assertEqual(after_by_id2[ro_id]["status"], "interrupted")
+
 
 if __name__ == "__main__":
     unittest.main()

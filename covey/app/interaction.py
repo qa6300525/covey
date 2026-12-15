@@ -260,22 +260,30 @@ class Interaction:
                 trace.finish(stopped=job.cancel_event.is_set())
                 self.cards.queue_trace(ctx, job, True)
             tid = str(getattr(job, "topic_id", "") or getattr(ctx, "topic_id", "") or "")
-            if getattr(job, "agents", None) and (job.cancel_event.is_set() or getattr(self.harness, "name", "") != "codex"):
+            harness_name = str(getattr(getattr(self, "harness", None), "name", "") or "").lower()
+            stopped_turn = job.cancel_event.is_set()
+            if getattr(job, "agents", None):
                 try:
+                    # Each Codex turn runs in a per-turn app-server that closes on turn end; any subagent still
+                    # active at trace_finished will receive no further events and should be settled as interrupted.
                     core_subagents.finish_turn_subagents(
                         ctx.state_dir,
                         topic_id=tid,
                         agent_ids=list(job.agents),
-                        stopped=job.cancel_event.is_set(),
+                        stopped=stopped_turn or harness_name == "codex",
+                        end_reason="turn_stopped" if stopped_turn else "turn_finished",
                     )
                 except (OSError, ValueError):  # observability never interrupts a turn
                     pass
-            if tid and getattr(self.harness, "name", "") != "codex":
+            if tid:
                 try:
+                    is_codex_or_stopped = harness_name == "codex" or stopped_turn
                     core_subagents.reconcile_orphan_subagents(
                         ctx.state_dir,
                         topic_id=tid,
-                        grace_seconds=core_subagents.ORPHAN_GRACE_SECONDS,
+                        grace_seconds=0 if is_codex_or_stopped else core_subagents.ORPHAN_GRACE_SECONDS,
+                        include_rollout=is_codex_or_stopped,
+                        end_reason="turn_stopped" if stopped_turn else "turn_finished",
                         reason="主轮次已结束，前序子 Agent 未收到结束事件，已自动标记中断",
                     )
                 except (OSError, ValueError):  # observability never interrupts a turn

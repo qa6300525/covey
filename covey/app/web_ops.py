@@ -1052,11 +1052,26 @@ class Ops:
                     cancelled_retries += 1
         from covey.app.launch import close_open_launches
         from covey.app import invited_subagents, model_council as app_council
+        from covey.core import subagents as core_subagents
         touch = (lambda: self.on_touch(topic)) if self.on_touch is not None else None
         stopped_subs = invited_subagents.stop_topic_subagents(state, topic, on_update=touch)
+        stopped_orphans = 0
+        if job is None:
+            closed_orphans = core_subagents.reconcile_orphan_subagents(
+                state,
+                topic_id=topic,
+                grace_seconds=0,
+                include_rollout=True,
+                end_reason="web_stop",
+                reason="你在网页上停了这个话题，已清理未结束的子 Agent 状态",
+            )
+            stopped_orphans = len(closed_orphans)
+            if stopped_orphans > 0 and touch is not None:
+                touch()
         stopped_councils = app_council.stop_topic_councils(state, topic, env=self.env, ctx=ctx, on_update=touch)
         starts = bool(board_read.launch_card(state, topic, chat))
-        if job is None and not waiting and not starts and stopped_subs == 0 and stopped_councils == 0 and cancelled_retries == 0:
+        if (job is None and not waiting and not starts and stopped_subs == 0
+                and stopped_orphans == 0 and stopped_councils == 0 and cancelled_retries == 0):
             if lead and not was_lead_paused:
                 return "已暂停负责人自动开轮；给负责人发消息可继续"
             recent = self._latest_recent_ended(records, time.time())
@@ -1073,6 +1088,8 @@ class Ops:
             said.append("已取消待执行的自动重试")
         if stopped_subs > 0:
             said.append(f"已停止 {stopped_subs} 个受邀子 Agent")
+        if stopped_orphans > 0:
+            said.append(f"已清理 {stopped_orphans} 个残留子 Agent 状态")
         if stopped_councils > 0:
             said.append(f"已停止 {stopped_councils} 场多模型讨论")
         if job is not None:
