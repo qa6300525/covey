@@ -24,7 +24,8 @@ from covey.core.agy_home import ScratchHome
 from covey.core.harness import JobCancelled, UUID_RE
 from covey.core.process import stream_subprocess_lines
 
-SUMMARY_SECONDS = 180  # The new turn waits at most this long for the summary, then starts without it.
+SUMMARY_SECONDS = 45  # The new turn waits at most this long for the summary, then starts without it.
+HEAVY_EFFORTS = frozenset({"high", "xhigh", "max"})
 NOT_REDACTED = "开启了敏感词脱敏，Antigravity 不能脱敏"
 CONVERSATIONS = Path(".gemini") / "antigravity-cli" / "conversations"
 SQLITE_WAIT = 0.5
@@ -117,11 +118,24 @@ def snapshot_db(source: Path, dest: Path) -> None:
                 time.sleep(wait_s)
 
 
+def summary_effort(levels: list[str] | None, effort: str) -> str:
+    """Downgrade heavy reasoning budgets (high/xhigh/max) for handoff summaries when the model offers a lighter level."""
+    if levels == []:
+        return ""
+    if not effort or not levels:
+        return effort
+    if effort in HEAVY_EFFORTS:
+        for light in ("low", "medium"):
+            if light in levels:
+                return light
+    return effort
+
+
 def summary_argv(backend, ctx, session_id: str, settings: dict) -> list[str]:
     """``agy`` command line for one read-only summary turn on the isolated copy of ``session_id``."""
     levels = backend.levels(ctx, ctx.model)
     model = ctx.model
-    effort = "" if levels == [] else ctx.effort
+    effort = summary_effort(levels, ctx.effort)
     if model and effort and levels and effort in levels and not model.endswith(f"-{effort}"):
         model = f"{model}-{effort}"
         effort = ""

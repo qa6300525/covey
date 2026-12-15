@@ -25,7 +25,7 @@ from covey.core.process import stream_subprocess_lines
 from covey.core.process_env import child_process_env
 from covey.core.state import ensure_private_dir
 
-SUMMARY_SECONDS = 180  # The new turn waits at most this long for the summary, then starts without it.
+SUMMARY_SECONDS = 45  # The new turn waits at most this long for the summary, then starts without it.
 # Nothing but the conversation and the request: no tool (built-in, extension or MCP), no skill, template or AGENTS.md.
 QUIET = ("--no-tools", "--no-mcp", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-context-files")
 

@@ -1591,6 +1591,50 @@ class HarnessSwitchTests(UnifiedCase):
         self.assertFalse((tdir / 'compact-next.json').exists())
         self.assertFalse((tdir / 'handoff' / 'rollover.json').exists())
 
+    def test_workspace_only_switch_skips_old_model_summary_and_keeps_workdir_injection(self):
+        """Switching only the workspace/execution location on the same Harness and model skips the blocking
+        old-model summary while still injecting the directory-change note, transcript path and last 3 rounds."""
+        from covey.cards.switch_form import HANDOFF_ID
+        other = self.root / 'other'
+        other.mkdir()
+        resolve_selection(self.ctx.state_dir, self.ctx.default_workdir, str(other))
+        form, path, _ = self.open(click='click-ws-only')
+        self.click(form, hs.WORKSPACE, 'other', 'ws')
+        self.click(json.loads(path.read_text()), hs.CONFIRM, tag='ws')
+        app, ctx = self.route('src')
+        shown, notes = [], []
+        with mock.patch.object(self.app.apps['codex'].backend, 'handoff_summary', create=True) as summary:
+            rows, note = app.switch.switch_handoff(ctx, [], note=notes.append, show=shown.append)
+        summary.assert_not_called()
+        self.assertEqual(notes, [])
+        self.assertIn(f'工作目录从 {self.work} 换成了上面的当前工作目录', note)
+        self.assertIn('完整会话记录：', note)
+        self.assertIn(f'只有最近 {switch_handoff.HANDOFF_ROUNDS} 轮原文', note)
+        self.assertNotIn('交接摘要（', note)
+        self.assertEqual(sum(r['role'] == 'assistant' for r in rows), switch_handoff.HANDOFF_ROUNDS)
+        self.assertEqual(len(shown), 1)
+        self.assertEqual(shown[0]['element_id'], HANDOFF_ID)
+        self.assertIn('没有交接摘要（仅切换了工作区）', shown[0]['content'])
+        self.assertTrue(any('switch summary skipped' in line and 'workspace only' in line for line in self.logs))
+
+    def test_cross_model_switch_with_workdir_change_still_summarizes(self):
+        """Changing both model/Harness and workspace still asks the old model for a handoff summary."""
+        other = self.root / 'other'
+        other.mkdir()
+        resolve_selection(self.ctx.state_dir, self.ctx.default_workdir, str(other))
+        form, path, _ = self.open(click='click-cross-ws')
+        self.click(form, hs.MODEL, 'claude:claude-model', 'cross')
+        self.click(json.loads(path.read_text()), hs.WORKSPACE, 'other', 'cross')
+        self.click(json.loads(path.read_text()), hs.CONFIRM, tag='cross')
+        app, ctx = self.route('src')
+        with mock.patch.object(self.app.apps['codex'].backend, 'handoff_summary',
+                               return_value=('跨引擎摘要', '写好了')) as summary:
+            rows, note = app.switch.switch_handoff(ctx, [])
+        summary.assert_called_once()
+        self.assertIn('跨引擎摘要', note)
+        self.assertIn(f'工作目录从 {self.work} 换成了上面的当前工作目录', note)
+        self.assertEqual(sum(r['role'] == 'assistant' for r in rows), switch_handoff.SUMMARY_ROUNDS)
+
     def handed_over_keeping(self):
         """``handed_over`` without removing a saved summary first."""
         calls = []

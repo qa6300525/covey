@@ -21,7 +21,7 @@ from covey.backends.claude.process import ClaudeProcess
 from covey.backends.claude.sessions import ClaudeSessionStore, claude_projects_root
 from covey.core.harness import UUID_RE, JobCancelled
 
-SUMMARY_SECONDS = 180  # The new turn waits at most this long for the summary, then starts without it.
+SUMMARY_SECONDS = 45  # The new turn waits at most this long for the summary, then starts without it.
 # Options of a turn that have no place in the summary call: a rewind point (a switch with a ↩️ 回退 pending is not
 # summarized, app/switch_handoff.py), a compaction, the butler's tools.
 DROPPED = ("resume_at", "compact_first", "compact_instructions", "mcp_config", "fork_session")

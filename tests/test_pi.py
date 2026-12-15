@@ -328,7 +328,7 @@ class PiTests(unittest.TestCase):
         self.assertEqual(self.backend.handoff_summary(ctx, SID, "写交接摘要", redact=True), ("", NOT_REDACTED))
         self.assertEqual(self.backend.handoff_summary(ctx, "01a1a21e-0000-7000-8000-000000000000", "写交接摘要",
                                                       redact=False), ("", "找不到原会话的文件"))
-        self.write_codex(jwt(int(time.time()) + 120))
+        self.write_codex(jwt(int(time.time()) + handoff.SUMMARY_SECONDS))
         text, outcome = self.backend.handoff_summary(ctx, SID, "写交接摘要", redact=False)
         self.assertEqual(text, "")
         self.assertRegex(outcome, r"^出错（Codex 登录的访问令牌将在 .* 过期）$")

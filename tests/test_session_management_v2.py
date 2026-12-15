@@ -920,6 +920,28 @@ class AntigravityHandoffSummaryTests(unittest.TestCase):
         self.assertIn("transcript-r1.md", note)
         self.assertNotIn("前序会话交接摘要", note)
 
+    def test_handoff_summary_downgrades_heavy_effort_and_caps_timeout(self):
+        from covey.backends.agy import handoff as agy_handoff
+        from covey.backends.claude import handoff as claude_handoff
+        from covey.backends.codex import handoff as codex_handoff
+        from covey.backends.pi import handoff as pi_handoff
+
+        for mod in (agy_handoff, claude_handoff, codex_handoff, pi_handoff):
+            self.assertEqual(mod.SUMMARY_SECONDS, 45)
+        self.assertEqual(agy_handoff.summary_effort(["low", "medium", "high", "xhigh"], "high"), "low")
+        self.assertEqual(agy_handoff.summary_effort(["low", "medium", "high", "xhigh"], "xhigh"), "low")
+        self.assertEqual(agy_handoff.summary_effort(["medium", "high"], "high"), "medium")
+        self.assertEqual(agy_handoff.summary_effort(["low", "medium", "high"], "medium"), "medium")
+        self.assertEqual(agy_handoff.summary_effort([], "high"), "")
+        self.assertEqual(agy_handoff.summary_effort(None, "high"), "high")
+
+        backend = AntigravityBackend()
+        ctx = dataclasses.replace(self._ctx(), model="gemini-4-neon", effort="high")
+        with mock.patch.object(backend, "levels", return_value=["low", "medium", "high", "xhigh"]):
+            argv = agy_handoff.summary_argv(backend, ctx, SID_1, {})
+        self.assertEqual(argv[argv.index("--model") + 1], "gemini-4-neon-low")
+        self.assertNotIn("--effort", argv)
+
     def test_snapshot_wal_zero_source_sidecars_active_wal_deadline_cancel_and_budget_deduction(self):
         import sqlite3
         from covey.backends.agy import handoff

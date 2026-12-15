@@ -22,7 +22,7 @@ from covey.backends.codex.rpc import AppServer, RpcError
 from covey.core.harness import UUID_RE, JobCancelled
 from covey.core.result import is_identifier
 
-SUMMARY_SECONDS = 180  # The new turn waits at most this long for the summary, then starts without it.
+SUMMARY_SECONDS = 45  # The new turn waits at most this long for the summary, then starts without it.
 # On top of a consult's (apps, plugins, memories, hooks, goals, image generation, web search and the question off): both
 # shells (shell_tool and unified_exec, its exec_command and write_stdin), subagents and the other tools a summary has no
 # use for. Every key is one `codex features list` of codex-cli 0.171.0 shows (it ignores a key it does not know).

@@ -44,7 +44,7 @@ SUMMARY_ROUNDS = 1  # With a summary.
 MESSAGE_CHARS = 2000  # Of each message in plain text.
 CUT = "…（完整内容见记录文件）"
 SUMMARY_CHARS = 4000  # Of the summary in the prompt; the file keeps it whole.
-WAITING = "正在请原模型写交接摘要（最多 3 分钟），写好后再开始本轮。"
+WAITING = "正在请原模型写交接摘要（最多 45 秒），写好后再开始本轮。"
 STOPPED = "已停止，没有写交接摘要。"
 # Card lines of a summary not asked for: the old session may not run again.
 # Keyed by refused_session's reason, each line says why.
@@ -60,7 +60,8 @@ WHY_WORDS = {"no session": "原来的配置还没有会话", "not supported": "�
              "policy retry": "原会话是安全拒绝后的重试", "session blocked": "原会话已禁止续接",
              "rewind pending": "更换时还有一步回退没做完", "no redaction record": "这次更换早于交接摘要功能",
              "device": "原会话在设备上", "workdir missing": "原来的工作目录不在了", "redaction unknown": "读不出脱敏设置",
-             "auto fallback": "原模型资源不可用，已跳过原模型摘要"}
+             "auto fallback": "原模型资源不可用，已跳过原模型摘要",
+             "workspace only": "仅切换了工作区"}
 SUMMARY_PROMPT = (
     "[Bridge 交接请求] 本话题马上换到另一个模型接着做，它看不到这段会话。请为它写一份简短的交接摘要："
     "不要调用任何工具，不要继续做任务，只回复摘要本身。用本话题对话所用的语言写，不超过 1500 字，分这几块："
@@ -131,6 +132,16 @@ def moved(switch):
     """The switch changed the topic's directory (another workspace or run mode)."""
     before, after = switch["from"].get("workdir"), switch["to"].get("workdir")
     return bool(before and after and before != after)
+
+
+def workspace_only_switch(switch) -> bool:
+    """Whether the switch only changed the working directory/execution location on the same Harness and model."""
+    if not moved(switch):
+        return False
+    old, new = switch.get("from") or {}, switch.get("to") or {}
+    old_h, new_h = str(old.get("harness_id") or ""), str(new.get("harness_id") or "")
+    old_m, new_m = str(old.get("model") or ""), str(new.get("model") or "")
+    return bool(old_h and old_h == new_h and old_m == new_m)
 
 
 def _say(note, text):
@@ -343,6 +354,8 @@ class SwitchHandoff:
             why = "no session"
         elif switch.get("reason") == "auto_fallback":
             why = "auto fallback"
+        elif workspace_only_switch(switch):
+            why = "workspace only"
         elif not callable(summarize) or app.harness.context is None:
             why = "not supported"
         elif ready is not None and not ready():
