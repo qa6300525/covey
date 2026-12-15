@@ -113,6 +113,7 @@ _STATUS_MAP = {
     "cancelled": "interrupted",
 }
 ACTIVE_STATUSES = frozenset({"preparing", "running", "waiting"})
+TERMINAL_STATUSES = frozenset({"completed", "failed", "interrupted"})
 
 _BOILERPLATE_PREFIXES = (
     "# AGENTS.md instructions",
@@ -613,6 +614,8 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
     last_ordinal = 0
     turn_ids: dict[str, None] = {}
     active_turn_id = ""
+    active_turn_started_at = 0.0
+    rollout_runs = 0
     status = "preparing"
     conclusion = ""
     tokens = {"input": 0, "output": 0, "cache_read": 0, "total": 0}
@@ -658,7 +661,8 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
             continue
         if not isinstance(row, dict):
             continue
-        ts = int(epoch_seconds(row.get("timestamp")) or 0)
+        ts_exact = float(epoch_seconds(row.get("timestamp")) or 0.0)
+        ts = int(ts_exact)
         if ts:
             last_activity_at = max(last_activity_at, ts)
         ordinal = row.get("ordinal")
@@ -694,11 +698,14 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
         elif rtype == "event_msg":
             ptype = pl.get("type")
             if ptype == "task_started":
+                rollout_runs += 1
                 active_turn_id = turn_id
+                active_turn_started_at = ts_exact
                 status = "running"
                 ended_at = 0
             elif ptype == "task_complete":
                 active_turn_id = ""
+                active_turn_started_at = 0.0
                 status = "completed"
                 ended_at = ts or last_activity_at
                 msg = str(pl.get("last_agent_message") or "").strip()
@@ -706,6 +713,7 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
                     conclusion = msg
             elif ptype == "turn_aborted":
                 active_turn_id = ""
+                active_turn_started_at = 0.0
                 status = "interrupted"
                 ended_at = ts or last_activity_at
             elif ptype == "token_count":
@@ -857,6 +865,8 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
         "ordinal": last_ordinal,
         "turn_ids": list(turn_ids),
         "active_turn_id": active_turn_id,
+        "active_turn_started_at": active_turn_started_at,
+        "rollout_runs": rollout_runs,
         "file_mtime_ns": st.st_mtime_ns,
         "file_size": st.st_size,
         "tokens": tokens,
@@ -873,7 +883,87 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
     return result
 
 
-def record_event(
+def evaluate_subagent_transition(
+    cur_status: str | None,
+    incoming_status: str,
+    *,
+    cur_epoch: int = 0,
+    incoming_epoch: int | None = None,
+    is_resumed: bool = False,
+    cur_active_turn: str | None = None,
+    incoming_turn_id: str | None = None,
+    closed_turn_ids: set[str] | frozenset[str] | tuple[str, ...] | list[str] = (),
+    turn_epochs: dict[str, int] | None = None,
+    explicit_close: bool = False,
+    allow_fallback_reopen: bool = False,
+) -> tuple[bool, int, str | None]:
+    """Single source of truth for monotonic subagent state transitions across disk and ToolTrace.
+
+    Returns ``(accepted, next_epoch, next_active_turn)``.
+    """
+    cur_norm = _STATUS_MAP.get(str(cur_status or ""), str(cur_status or "")) if cur_status else ""
+    inc_norm = _STATUS_MAP.get(str(incoming_status or ""), str(incoming_status or "preparing"))
+    cur_is_terminal = cur_norm in TERMINAL_STATUSES
+    inc_is_terminal = inc_norm in TERMINAL_STATUSES
+    inc_is_active = inc_norm in ACTIVE_STATUSES
+    eff_epoch = cur_epoch if incoming_epoch is None else int(incoming_epoch)
+    is_new_epoch = bool(is_resumed) or (incoming_epoch is not None and eff_epoch > cur_epoch)
+    inc_tid = str(incoming_turn_id or "").strip() or None
+    cur_tid = str(cur_active_turn or "").strip() or None
+    closed = set(closed_turn_ids or ())
+    t_epochs = turn_epochs or {}
+
+    if not is_resumed and incoming_epoch is not None and eff_epoch < cur_epoch:
+        return False, cur_epoch, cur_tid
+
+    if inc_tid and not is_new_epoch:
+        if inc_tid in t_epochs and int(t_epochs[inc_tid]) < cur_epoch:
+            return False, cur_epoch, cur_tid
+        if inc_tid in closed and not allow_fallback_reopen:
+            return False, cur_epoch, cur_tid
+
+    if is_new_epoch:
+        if is_resumed:
+            if cur_is_terminal or incoming_epoch is None:
+                next_epoch = max(eff_epoch, cur_epoch + 1)
+            else:
+                next_epoch = max(eff_epoch, cur_epoch)
+        else:
+            next_epoch = eff_epoch
+        next_active = None if inc_is_terminal else inc_tid
+        return True, next_epoch, next_active
+
+    if not cur_norm:
+        next_active = None if inc_is_terminal else inc_tid
+        return True, eff_epoch, next_active
+
+    if cur_is_terminal:
+        if allow_fallback_reopen and inc_is_active:
+            return True, cur_epoch, inc_tid
+        if inc_is_active:
+            return False, cur_epoch, None
+        if inc_norm != cur_norm:
+            return False, cur_epoch, None
+        return True, cur_epoch, None
+
+    # Current status is active in the same epoch.
+    if inc_is_active:
+        if cur_tid and inc_tid and inc_tid != cur_tid:
+            return False, cur_epoch, cur_tid
+        return True, cur_epoch, inc_tid or cur_tid
+
+    if inc_is_terminal:
+        if cur_tid:
+            if explicit_close:
+                return True, cur_epoch, None
+            if not inc_tid or inc_tid != cur_tid:
+                return False, cur_epoch, cur_tid
+        return True, cur_epoch, None
+
+    return True, cur_epoch, cur_tid
+
+
+def apply_event(
     state_dir: Path | str,
     *,
     topic_id: str,
@@ -882,28 +972,74 @@ def record_event(
     data: dict[str, Any],
     model: str = "",
     harness: str = "",
-) -> dict[str, Any] | None:
-    """Persist/update a subagent record immediately when an ``agent_state`` event arrives (R1/R2/R3)."""
+) -> tuple[dict[str, Any] | None, bool]:
+    """Validate and persist a subagent ``agent_state`` event; returns ``(record, accepted)``."""
     tid = str(agent_id or "").strip()
     if not tid or not topic_id:
-        return None
+        return None, False
     path = _subagents_dir(state_dir) / f"{_safe_id(tid)}.json"
-    now = int(time.time())
+    now_exact = float(time.time())
+    now = int(now_exact)
     with _LOCK:
         cur = _read_json(path) or {}
         if cur.get("source") == "invited":
-            return cur
+            return cur, False
         raw_status = str(data.get("status") or "")
         mapped = _STATUS_MAP.get(raw_status, cur.get("status") or "preparing")
-        # Never downgrade a rollout-verified active/completed status to unconfirmed.
-        if cur.get("source") == "rollout" and cur.get("status") == "completed" and mapped in ACTIVE_STATUSES:
-            mapped = "completed"
-        started = int(data.get("started_at") or cur.get("started_at") or now)
-        ended = int(data.get("ended_at") or cur.get("ended_at") or (now if mapped not in ACTIVE_STATUSES else 0))
-        if mapped in ACTIVE_STATUSES:
+        cur_status = str(cur.get("status") or "") or None
+        cur_epoch = int(cur.get("run_epoch") or 0)
+        raw_epoch = data.get("run_epoch")
+        incoming_epoch = int(raw_epoch) if raw_epoch is not None else None
+        is_resumed = bool(data.get("resumed"))
+        explicit_close = bool(data.get("explicit_close")) or raw_status == "shutdown"
+        inc_turn_id = str(data.get("turn_id") or data.get("turnId") or "").strip() or None
+        cur_active_turn = str(cur.get("active_turn_id") or "").strip() or None
+        closed_turns = list(cur.get("_closed_turn_ids") or ())
+        turn_epochs = dict(cur.get("_turn_epochs") or {})
+        allow_fallback_reopen = (
+            incoming_epoch is None
+            and not is_resumed
+            and cur_status == "interrupted"
+            and cur.get("end_reason") in _FALLBACK_SETTLE_REASONS
+        )
+        accepted, next_epoch, next_active_turn = evaluate_subagent_transition(
+            cur_status,
+            mapped,
+            cur_epoch=cur_epoch,
+            incoming_epoch=incoming_epoch,
+            is_resumed=is_resumed,
+            cur_active_turn=cur_active_turn,
+            incoming_turn_id=inc_turn_id,
+            closed_turn_ids=closed_turns,
+            turn_epochs=turn_epochs,
+            explicit_close=explicit_close,
+            allow_fallback_reopen=allow_fallback_reopen,
+        )
+        if not accepted:
+            return (cur or None), False
+        # Never downgrade a rollout-verified completed status within the same epoch.
+        if (
+            cur.get("source") == "rollout"
+            and cur.get("status") == "completed"
+            and mapped in ACTIVE_STATUSES
+            and next_epoch <= cur_epoch
+            and not is_resumed
+        ):
+            return cur, False
+        reopened = next_epoch > cur_epoch or is_resumed or (allow_fallback_reopen and mapped in ACTIVE_STATUSES)
+        if reopened and mapped in ACTIVE_STATUSES:
+            started = int(data.get("started_at") or now)
             ended = 0
+        elif reopened and mapped in TERMINAL_STATUSES:
+            started = int(data.get("started_at") or cur.get("started_at") or now)
+            ended = int(data.get("ended_at") or now)
+        else:
+            started = int(data.get("started_at") or cur.get("started_at") or now)
+            ended = int(data.get("ended_at") or cur.get("ended_at") or (now if mapped not in ACTIVE_STATUSES else 0))
+            if mapped in ACTIVE_STATUSES:
+                ended = 0
         summary = str(data.get("summary") or "").strip()
-        conclusion = cur.get("conclusion") or ""
+        conclusion = "" if reopened else (cur.get("conclusion") or "")
         if summary and (not conclusion or len(summary) > len(conclusion)):
             conclusion = summary[:CONCLUSION_CARD_MAX]
         incoming_name = str(data.get("agent_nickname") or data.get("name") or "").strip()
@@ -938,6 +1074,8 @@ def record_event(
             "task": task[:300],
             "rollout_path": str(data.get("rollout_path") or cur.get("rollout_path") or ""),
             "status": mapped,
+            "run_epoch": next_epoch,
+            "active_turn_id": next_active_turn,
             "started_at": started,
             "last_activity_at": max(int(cur.get("last_activity_at") or 0), now),
             "ended_at": ended,
@@ -952,19 +1090,45 @@ def record_event(
             "reported_to_parent_at": int(cur.get("reported_to_parent_at") or 0),
             "source": cur.get("source") or "event",
         }
+        if inc_turn_id:
+            turn_epochs[inc_turn_id] = next_epoch
+        if mapped in TERMINAL_STATUSES:
+            for finished_tid in (inc_turn_id, cur_active_turn):
+                if finished_tid and finished_tid not in closed_turns:
+                    closed_turns.append(finished_tid)
+            if raw_status == "shutdown" or explicit_close:
+                rec["end_reason"] = "close_agent"
+                rec["settled_at_exact"] = now_exact
+        if turn_epochs:
+            rec["_turn_epochs"] = turn_epochs
+        if closed_turns:
+            rec["_closed_turn_ids"] = closed_turns
+        prev_rollout_runs = int(cur.get("rollout_runs") or 0)
+        if prev_rollout_runs:
+            rec["rollout_runs"] = prev_rollout_runs
+        if reopened and mapped in ACTIVE_STATUSES:
+            min_runs = max(
+                int(cur.get("rollout_min_runs") or 0),
+                prev_rollout_runs,
+                1 if cur_status in TERMINAL_STATUSES else 0,
+            )
+            if min_runs:
+                rec["rollout_min_runs"] = min_runs
+        elif mapped in ACTIVE_STATUSES and cur.get("rollout_min_runs"):
+            rec["rollout_min_runs"] = int(cur["rollout_min_runs"])
         turn_ids = [*cur.get("rollout_task_turn_ids", ()), *data.get("turn_ids", ())]
-        turn_id = data.get("turn_id") or data.get("turnId")
-        if turn_id:
-            turn_ids.append(turn_id)
+        if inc_turn_id:
+            turn_ids.append(inc_turn_id)
         if mapped in ACTIVE_STATUSES:
-            # An unnumbered running notification cannot be identified by a lagging log.
-            rec["event_turn_id"] = turn_id or ""
+            rec["event_turn_id"] = inc_turn_id or ""
         if turn_ids:
             rec["rollout_task_turn_ids"] = list(dict.fromkeys(turn_ids))
             if mapped not in ACTIVE_STATUSES:
                 rec["finished_turn_ids"] = rec["rollout_task_turn_ids"]
             elif cur.get("finished_turn_ids"):
                 rec["finished_turn_ids"] = cur["finished_turn_ids"]
+        elif cur.get("finished_turn_ids"):
+            rec["finished_turn_ids"] = cur["finished_turn_ids"]
         if harness or cur.get("harness"):
             rec["harness"] = str(harness or cur.get("harness") or "")
         if cur.get("_step_ids"):
@@ -976,6 +1140,29 @@ def record_event(
         except OSError:
             pass
     invalidate_topic_cache(state_dir, rec["topic_id"])
+    return rec, True
+
+
+def record_event(
+    state_dir: Path | str,
+    *,
+    topic_id: str,
+    parent_thread_id: str,
+    agent_id: str,
+    data: dict[str, Any],
+    model: str = "",
+    harness: str = "",
+) -> dict[str, Any] | None:
+    """Persist/update a subagent record immediately when an ``agent_state`` event arrives (R1/R2/R3)."""
+    rec, _accepted = apply_event(
+        state_dir,
+        topic_id=topic_id,
+        parent_thread_id=parent_thread_id,
+        agent_id=agent_id,
+        data=data,
+        model=model,
+        harness=harness,
+    )
     return rec
 
 
@@ -1173,16 +1360,33 @@ def _capture_rollout_settle_snapshots(candidates: list[dict[str, Any]]) -> dict[
     return snapshots
 
 
-def _apply_settle_snapshot(rec: dict[str, Any], snapshot: dict[str, Any] | None) -> None:
+def _apply_settle_snapshot(
+    rec: dict[str, Any],
+    snapshot: dict[str, Any] | None,
+    now_exact: float | None = None,
+) -> None:
     snapshot = snapshot or {}
     rec["settled_rollout_turn_ids"] = list(dict.fromkeys([
         *rec.get("rollout_task_turn_ids", ()), *snapshot.get("turn_ids", ()),
     ]))
-    # Only a log-only child can use the log to identify the current turn.
-    current = rec.pop("event_turn_id", snapshot.get("active_turn_id", ""))
-    rec["settled_turn_id"] = "" if current in rec.get("finished_turn_ids", ()) else current
+    # Prefer the live event's turn_id; when absent, fall back to the rollout's active_turn_id
+    # as long as it is not already recorded as a previously finished turn.
+    event_tid = rec.pop("event_turn_id", "")
+    active_tid = str(rec.get("active_turn_id") or "").strip()
+    current = event_tid or active_tid or snapshot.get("active_turn_id", "")
+    finished = set(rec.get("finished_turn_ids") or ()) | set(rec.get("_closed_turn_ids") or ())
+    rec["settled_turn_id"] = "" if current in finished else current
+    rec["settled_at_exact"] = float(time.time() if now_exact is None else now_exact)
     rec["finished_turn_ids"] = rec["settled_rollout_turn_ids"]
     rec["rollout_task_turn_ids"] = rec["settled_rollout_turn_ids"]
+    if active_tid:
+        closed = list(rec.get("_closed_turn_ids") or ())
+        if active_tid not in closed:
+            closed.append(active_tid)
+        rec["_closed_turn_ids"] = closed
+    rec["active_turn_id"] = None
+    if snapshot.get("rollout_runs"):
+        rec["rollout_runs"] = max(int(rec.get("rollout_runs") or 0), int(snapshot["rollout_runs"]))
 
 
 def reconcile_orphan_subagents(
@@ -1205,7 +1409,8 @@ def reconcile_orphan_subagents(
     Never touches invited subagents (owned by invited_subagents/recover_orphan_invites), topics in
     live_topics, or records within grace_seconds of their last activity. Performs local disk I/O only.
     """
-    now_ts = int(time.time() if now is None else now)
+    now_exact = float(time.time() if now is None else now)
+    now_ts = int(now_exact)
     _meta, _by_topic, active_topics = _load_persisted_meta(state_dir)
     if topic_id is not None:
         if topic_id not in active_topics:
@@ -1265,7 +1470,7 @@ def reconcile_orphan_subagents(
             rec["ended_at"] = int(rec.get("ended_at") or now_ts)
             rec["last_activity_at"] = max(int(cur.get("last_activity_at") or 0), now_ts)
             rec["end_reason"] = end_reason or "orphan"
-            _apply_settle_snapshot(rec, rollout_snaps.get(tid))
+            _apply_settle_snapshot(rec, rollout_snaps.get(tid), now_exact)
             if not rec.get("conclusion"):
                 rec["conclusion"] = note
             for step in rec.get("recent_steps") or []:
@@ -1298,7 +1503,8 @@ def finish_turn_subagents(
     """Close still-active non-invited subagents of a turn when the turn ends or is stopped."""
     if not topic_id or not agent_ids:
         return
-    now = int(time.time())
+    now_exact = float(time.time())
+    now = int(now_exact)
     target_status = "interrupted" if stopped else "completed"
     eff_end_reason = end_reason or ("turn_stopped" if stopped else "turn_finished")
     rollout_snaps: dict[str, dict[str, Any]] = {}
@@ -1339,7 +1545,15 @@ def finish_turn_subagents(
             rec["last_activity_at"] = max(int(cur.get("last_activity_at") or 0), now)
             if target_status == "interrupted":
                 rec["end_reason"] = eff_end_reason
-                _apply_settle_snapshot(rec, rollout_snaps.get(tid))
+                _apply_settle_snapshot(rec, rollout_snaps.get(tid), now_exact)
+            else:
+                active_tid = str(rec.get("active_turn_id") or "").strip()
+                if active_tid:
+                    closed = list(rec.get("_closed_turn_ids") or ())
+                    if active_tid not in closed:
+                        closed.append(active_tid)
+                    rec["_closed_turn_ids"] = closed
+                rec["active_turn_id"] = None
             for step in rec.get("recent_steps") or []:
                 if isinstance(step, dict) and step.get("status") == "running":
                     step["status"] = "failed" if stopped else "done"
@@ -1373,19 +1587,42 @@ def _merge_rollout_record(
         parsed_mtime = int(parsed.get("file_mtime_ns") or 0)
         parsed_size = int(parsed.get("file_size") or 0)
         parsed_turn_ids = parsed["turn_ids"]
+        parsed_runs = int(parsed.get("rollout_runs") or 0)
         known = cur.get("settled_rollout_turn_ids") or ()
-        # Historical IDs alone cannot identify the turn interrupted at settlement.
         active = parsed["active_turn_id"]
-        has_new_start = cur.get("settled_turn_id") in known and bool(active) and active not in known
+        settled_tid = str(cur.get("settled_turn_id") or "")
+        settled_exact = float(cur.get("settled_at_exact") or 0.0)
+        active_started_at = float(parsed.get("active_turn_started_at") or 0.0)
+        has_new_start = bool(active) and active not in known and (
+            (bool(settled_tid) and settled_tid in known)
+            or (settled_exact > 0.0 and active_started_at > settled_exact)
+        )
+        cur_status = str(cur.get("status") or "")
         keep_stopped = (
-            cur.get("status") == "interrupted"
+            cur_status == "interrupted"
             and cur.get("end_reason") in _FALLBACK_SETTLE_REASONS
             and parsed_status in ACTIVE_STATUSES
             and not has_new_start
         )
+        keep_terminal = (
+            not keep_stopped
+            and cur_status in TERMINAL_STATUSES
+            and parsed_status in ACTIVE_STATUSES
+            and not has_new_start
+        )
+        keep_resumed_active = (
+            cur_status in ACTIVE_STATUSES
+            and int(cur.get("run_epoch") or 0) > 0
+            and parsed_status in TERMINAL_STATUSES
+            and parsed_runs <= int(cur.get("rollout_min_runs") or 0)
+        )
+        keep_cur = keep_stopped or keep_terminal
+        eff_status = (
+            cur_status if (keep_cur or keep_resumed_active) else parsed_status
+        )
         raw_steps = (
             (cur.get("recent_steps") or parsed.get("recent_steps") or [])
-            if keep_stopped
+            if keep_cur
             else (parsed.get("recent_steps") or cur.get("recent_steps") or [])
         )
         recent_steps = [
@@ -1405,28 +1642,43 @@ def _merge_rollout_record(
             "model_name": str(parsed.get("model_name") or cur.get("model_name") or ""),
             "task": str(parsed.get("task") or cur.get("task") or ""),
             "rollout_path": str(meta.get("rollout_path") or cur.get("rollout_path") or ""),
-            "status": "interrupted" if keep_stopped else parsed_status,
-            "started_at": int(parsed.get("started_at") or meta.get("started_at") or cur.get("started_at") or 0),
-            "last_activity_at": int(cur.get("last_activity_at") or 0) if keep_stopped else int(parsed.get("last_activity_at") or cur.get("last_activity_at") or 0),
-            "ended_at": int(cur.get("ended_at") or 0) if keep_stopped else int(parsed.get("ended_at") or cur.get("ended_at") or 0),
+            "status": eff_status,
+            "run_epoch": int(cur.get("run_epoch") or 0),
+            "active_turn_id": (
+                cur.get("active_turn_id")
+                if keep_resumed_active
+                else (active or cur.get("active_turn_id") or None)
+            ) if (keep_resumed_active or eff_status in ACTIVE_STATUSES) else None,
+            "started_at": int(cur.get("started_at") or parsed.get("started_at") or meta.get("started_at") or 0) if keep_resumed_active else int(parsed.get("started_at") or meta.get("started_at") or cur.get("started_at") or 0),
+            "last_activity_at": int(cur.get("last_activity_at") or 0) if (keep_cur or keep_resumed_active) else int(parsed.get("last_activity_at") or cur.get("last_activity_at") or 0),
+            "ended_at": 0 if keep_resumed_active else (int(cur.get("ended_at") or 0) if keep_cur else int(parsed.get("ended_at") or cur.get("ended_at") or 0)),
             "ordinal": int(parsed.get("ordinal") or cur.get("ordinal") or 0),
             "rollout_task_turn_ids": list(dict.fromkeys([*cur.get("rollout_task_turn_ids", ()), *parsed_turn_ids])),
+            "rollout_runs": max(int(cur.get("rollout_runs") or 0), parsed_runs),
             "file_mtime_ns": parsed_mtime,
             "file_size": parsed_size,
             "tokens": parsed.get("tokens") or cur.get("tokens") or {"input": 0, "output": 0, "cache_read": 0, "total": 0},
             "recent_steps": recent_steps,
             "step_count": int(parsed.get("step_count") or cur.get("step_count") or 0),
-            "conclusion": (cur.get("conclusion") or conclusion)[:CONCLUSION_CARD_MAX] if keep_stopped else conclusion[:CONCLUSION_CARD_MAX],
+            "conclusion": (cur.get("conclusion") or conclusion)[:CONCLUSION_CARD_MAX] if (keep_cur or keep_resumed_active) else conclusion[:CONCLUSION_CARD_MAX],
             "artifacts": parsed.get("artifacts") or cur.get("artifacts") or _extract_artifacts(conclusion),
             "reported_to_parent_at": int(cur.get("reported_to_parent_at") or 0),
             "source": "rollout",
         }
         if cur.get("harness"):
             rec["harness"] = str(cur["harness"])
-        if keep_stopped and cur.get("end_reason"):
+        if cur.get("_turn_epochs"):
+            rec["_turn_epochs"] = dict(cur["_turn_epochs"])
+        if cur.get("_closed_turn_ids"):
+            rec["_closed_turn_ids"] = list(cur["_closed_turn_ids"])
+        if keep_resumed_active and cur.get("rollout_min_runs"):
+            rec["rollout_min_runs"] = int(cur["rollout_min_runs"])
+        if keep_cur and cur.get("end_reason"):
             rec["end_reason"] = str(cur["end_reason"])
             rec["settled_rollout_turn_ids"] = list(known)
             rec["settled_turn_id"] = cur.get("settled_turn_id", "")
+            if settled_exact > 0.0:
+                rec["settled_at_exact"] = settled_exact
         elif parsed_status in ACTIVE_STATUSES and "event_turn_id" in cur:
             rec["event_turn_id"] = cur["event_turn_id"]
         if cur.get("finished_turn_ids"):
@@ -1721,7 +1973,8 @@ def prompt_block(
     """R6: Context block injected into a parent topic's new turn listing active and unread-completed subagents."""
     if not topic_id:
         return ""
-    now_ts = int(time.time() if now is None else now)
+    now_exact = float(time.time() if now is None else now)
+    now_ts = int(now_exact)
     sids = topic_session_ids(state_dir, topic_id) | {str(s).strip() for s in parent_sids if str(s).strip()}
     try:
         cards, _ = sync_topic_subagents(state_dir, topic_id, sids)

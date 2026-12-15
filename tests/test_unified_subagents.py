@@ -890,13 +890,361 @@ class UnifiedSubagentsTests(unittest.TestCase):
                     self.assertEqual((cards[0]["status"], after["status"], after["tokens"]["input"]),
                                      ("interrupted", "interrupted", 12))
 
-                    # The running notification lacked a turn ID, so the snapshot is incomplete.
+                    # Settlement captured the live rollout's settled-turn even though the running event
+                    # omitted turn_id, so a genuine post-settlement task_started reopens back to running.
                     with rollout.open("a", encoding="utf-8") as fh:
                         fh.write(json.dumps(_row(second + 7.2, "task_started", turn_id="fresh-turn")) + "\n")
                     core_subagents.invalidate_topic_cache(state, topic)
                     reopened, _ = core_subagents.sync_topic_subagents(state, topic, [parent])
                     after_reopen = core_subagents.list_persisted(state, topic)[0]
-                    self.assertEqual((reopened[0]["status"], after_reopen["status"]), ("interrupted", "interrupted"))
+                    self.assertEqual((reopened[0]["status"], after_reopen["status"]), ("running", "running"))
+
+    def test_same_second_and_pre_first_sync_unnumbered_running_reopen_on_genuine_new_start(self):
+        """Regression for the four conservative limits left by minimal stop:
+        1-2. Same-second new start after unnumbered running event (with/without pre-settle web sync) reopens.
+        3-4. Post-settle rollout appearing for the first time with a genuine new start before/after first sync
+             reopens to running while usage-only append stays interrupted."""
+        from datetime import datetime, timezone
+
+        second = 1800000000
+
+        def _row(at: float, event: str, **fields):
+            return {
+                "timestamp": datetime.fromtimestamp(at, timezone.utc).isoformat(),
+                "type": "event_msg",
+                "payload": {"type": event, **fields},
+            }
+
+        # Part A: same-second reopen (synced=False/True)
+        for synced in (False, True):
+            with self.subTest(part="same_second", synced=synced), tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp)
+                topic, parent, child = f"ss-{int(synced)}", f"p-ss-{int(synced)}", f"c-ss-{int(synced)}"
+                inter, ctx, job = _make_interaction(state, "codex", topic)
+                job.session_id = parent
+                rollout = state / f"rollout-{child}.jsonl"
+                rows = [
+                    {"type": "session_meta", "payload": {
+                        "id": child, "parent_thread_id": parent, "thread_source": "subagent"}},
+                    _row(second + 0.10, "task_started", turn_id="old-turn"),
+                ]
+                rollout.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+                meta = core_subagents._read_session_meta(rollout)
+                with patch.object(core_subagents, "_scan_codex_subagents", return_value=({parent: [meta]}, {child: meta})):
+                    inter.structured_harness_event(ctx, job, "agent_state",
+                                                   {"id": child, "status": "running", "started_at": second}, None)
+                    if synced:
+                        cards, _ = core_subagents.sync_topic_subagents(state, topic, [parent])
+                        self.assertEqual(cards[0]["status"], "running")
+                        inter.structured_harness_event(ctx, job, "agent_state",
+                                                       {"id": child, "status": "running", "started_at": second}, None)
+                    with patch.object(core_subagents.time, "time", return_value=second + 0.30):
+                        inter.structured_harness_event(ctx, job, "trace_finished", {}, None)
+                    with rollout.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(_row(second + 0.70, "task_started", turn_id="new-turn")) + "\n")
+                    core_subagents.invalidate_topic_cache(state, topic)
+                    cards, _ = core_subagents.sync_topic_subagents(state, topic, [parent])
+                    after = core_subagents.list_persisted(state, topic)[0]
+                    self.assertEqual((cards[0]["status"], after["status"]), ("running", "running"))
+
+        # Part B: rollout missing at settlement, appearing before/after first sync
+        for mode in ("usage_only", "start_before_first_sync", "start_after_first_sync"):
+            with self.subTest(part="pre_first_sync", mode=mode), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state = root / "state"
+                topic, parent, child = f"pfs-{mode}", f"p-{mode}", f"c-{mode}"
+                inter, ctx, job = _make_interaction(state, "codex", topic)
+                job.session_id = parent
+                day = root / ".codex" / "sessions" / datetime.now().strftime("%Y/%m/%d")
+                day.mkdir(parents=True)
+                rollout = day / f"rollout-{child}.jsonl"
+                now = second - 1.0
+
+                def _append(*entries):
+                    with rollout.open("a", encoding="utf-8") as fh:
+                        for entry in entries:
+                            fh.write(json.dumps(entry) + "\n")
+
+                cache = {"at": 0.0, "by_parent": {}, "by_id": {}, "dir_stamps": {}}
+                with patch.object(Path, "home", return_value=root), \
+                     patch.object(core_subagents, "_INDEX_CACHE", cache), \
+                     patch.object(core_subagents.time, "time", side_effect=lambda: now):
+                    inter.structured_harness_event(ctx, job, "agent_state",
+                                                   {"id": child, "status": "running", "started_at": second - 1}, None)
+                    now = second + 0.30
+                    inter.structured_harness_event(ctx, job, "trace_finished", {}, None)
+                    self.assertEqual(core_subagents.list_persisted(state, topic)[0]["status"], "interrupted")
+                    _append(
+                        {"type": "session_meta", "payload": {
+                            "id": child, "parent_thread_id": parent, "thread_source": "subagent"}},
+                        _row(second - 1.0, "task_started", turn_id="old-turn"),
+                        _row(second + 0.70, "token_count", info={"total_token_usage": {"input_tokens": 12}}),
+                    )
+                    if mode == "start_before_first_sync":
+                        _append(_row(second + 1.50, "task_started", turn_id="new-turn"))
+                    now = second + 7.0
+                    cards, _ = core_subagents.sync_topic_subagents(state, topic, [parent])
+                    if mode == "start_after_first_sync":
+                        self.assertEqual(cards[0]["status"], "interrupted")
+                        _append(_row(second + 7.50, "task_started", turn_id="new-turn"))
+                        core_subagents.invalidate_topic_cache(state, topic)
+                        cards, _ = core_subagents.sync_topic_subagents(state, topic, [parent])
+                    after = core_subagents.list_persisted(state, topic)[0]
+                    expected = "interrupted" if mode == "usage_only" else "running"
+                    self.assertEqual((cards[0]["status"], after["status"]), (expected, expected))
+
+    def test_codex_fact_ledger_all_arrival_orders_and_stop_truncations_converge(self):
+        """Exhaustively verify order-independence (all permutations / interleavings) across V1 trigger tools,
+        V1 resumeAgent, V2 subAgentActivity(interacted), and stop-truncation paths including R15."""
+        from itertools import combinations, permutations
+        from covey.backends.codex.turn import JobCancelled, on_item, read_turn
+
+        clock = SimpleNamespace(block=lambda *a: None, unblock=lambda *a: None)
+
+        def _setup_completed_child(state_dir, topic, parent, child):
+            inter, ctx, job = _make_interaction(state_dir, "codex", topic)
+            job.session_id = parent
+            emit = lambda kind, data, rpc=None: inter.structured_harness_event(ctx, job, kind, data, rpc)
+            adapter = CodexEventAdapter(emit, main_thread=parent)
+            on_item(
+                "item/completed",
+                {"item": {"type": "collabAgentToolCall", "id": "spawn-0", "tool": "spawnAgent",
+                          "status": "completed", "receiverThreadIds": [child],
+                          "agentsStates": {child: {"status": "running"}}}},
+                {"_received_at": 100}, adapter, clock, emit, None,
+            )
+            adapter.child("turn/completed", {"threadId": child, "turn": {"id": "run-0", "status": "completed"}}, 101)
+            self.assertEqual(core_subagents.list_persisted(state_dir, topic)[0]["status"], "completed")
+            return inter, ctx, job, emit, adapter
+
+        def _stop_and_finish(job, parent, adapter, emit):
+            job.cancel_event.set()
+            rpc = SimpleNamespace(thread_id=parent, turn_id="main", request=lambda *a, **kw: None)
+            req = SimpleNamespace(inputs=SimpleNamespace(cancel_event=job.cancel_event))
+            with self.assertRaises(JobCancelled):
+                read_turn(rpc, req, None, None, adapter, None, 0, emit, 0, None, "")
+            emit("trace_finished", {})
+
+        # 1. V1 sendInput & followupTask: ALL 24 permutations of 4 events x 3 outcomes converge identically.
+        for tool in ("sendInput", "followupTask"):
+            for outcome, expected in (("completed", "completed"), ("failed", "failed"), ("interrupted", "interrupted")):
+                for perm in permutations(("p_start", "p_end", "c_start", "c_end")):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        state = Path(tmp)
+                        inter, ctx, job, emit, adapter = _setup_completed_child(state, "t", "p", "c")
+                        for idx, ev in enumerate(perm):
+                            at = 110 + idx
+                            if ev == "p_start":
+                                on_item("item/started", {"item": {
+                                    "type": "collabAgentToolCall", "id": "call-1", "tool": tool,
+                                    "status": "inProgress", "receiverThreadIds": ["c"], "agentsStates": {},
+                                }}, {"_received_at": at}, adapter, clock, emit, None)
+                            elif ev == "p_end":
+                                on_item("item/completed", {"item": {
+                                    "type": "collabAgentToolCall", "id": "call-1", "tool": tool,
+                                    "status": "completed", "receiverThreadIds": ["c"],
+                                    "agentsStates": {"c": {"status": "running"}},
+                                }}, {"_received_at": at}, adapter, clock, emit, None)
+                            elif ev == "c_start":
+                                adapter.child("turn/started", {"threadId": "c", "turn": {"id": "run-1", "status": "inProgress"}}, at)
+                            elif ev == "c_end":
+                                adapter.child("turn/completed", {"threadId": "c", "turn": {"id": "run-1", "status": outcome}}, at)
+                        adapter.clear_pending_resumes("turn_ended")
+                        emit("trace_finished", {})
+                        row = core_subagents.list_persisted(state, "t")[0]
+                        self.assertEqual((row["status"], row["run_epoch"]), (expected, 1),
+                                         f"tool={tool} outcome={outcome} perm={perm}")
+
+        # 2. V1 resumeAgent: all 6 channel-preserving interleavings x 3 outcomes converge identically.
+        for outcome, expected in (("completed", "completed"), ("failed", "failed"), ("interrupted", "interrupted")):
+            for p_slots in combinations(range(4), 2):
+                with tempfile.TemporaryDirectory() as tmp:
+                    state = Path(tmp)
+                    inter, ctx, job, emit, adapter = _setup_completed_child(state, "t", "p", "c")
+                    p_evs = iter(("p_start", "p_end"))
+                    c_evs = iter(("c_start", "c_end"))
+                    for pos in range(4):
+                        at = 120 + pos
+                        ev = next(p_evs) if pos in p_slots else next(c_evs)
+                        if ev == "p_start":
+                            on_item("item/started", {"item": {
+                                "type": "collabAgentToolCall", "id": "res-1", "tool": "resumeAgent",
+                                "status": "inProgress", "receiverThreadIds": ["c"], "agentsStates": {},
+                            }}, {"_received_at": at}, adapter, clock, emit, None)
+                        elif ev == "p_end":
+                            on_item("item/completed", {"item": {
+                                "type": "collabAgentToolCall", "id": "res-1", "tool": "resumeAgent",
+                                "status": "completed", "receiverThreadIds": ["c"],
+                                "agentsStates": {"c": {"status": "running"}},
+                            }}, {"_received_at": at}, adapter, clock, emit, None)
+                        elif ev == "c_start":
+                            adapter.child("turn/started", {"threadId": "c", "turn": {"id": "run-1", "status": "inProgress"}}, at)
+                        elif ev == "c_end":
+                            adapter.child("turn/completed", {"threadId": "c", "turn": {"id": "run-1", "status": outcome}}, at)
+                    adapter.clear_pending_resumes("turn_ended")
+                    emit("trace_finished", {})
+                    row = core_subagents.list_persisted(state, "t")[0]
+                    self.assertEqual((row["status"], row["run_epoch"]), (expected, 1),
+                                     f"resumeAgent outcome={outcome} p_slots={p_slots}")
+
+        # 3. V2 subAgentActivity(interacted): ALL 24 permutations x 3 outcomes converge identically without resume_id.
+        for outcome, expected in (("completed", "completed"), ("failed", "failed"), ("interrupted", "interrupted")):
+            for perm in permutations(("a_start", "a_end", "c_start", "c_end")):
+                with tempfile.TemporaryDirectory() as tmp:
+                    state = Path(tmp)
+                    inter, ctx, job, emit, adapter = _setup_completed_child(state, "t", "p", "c")
+                    emitted_resume_ids = []
+                    orig_emit = adapter.emit
+
+                    def _spy(kind, data, *args, **kwargs):
+                        if kind == "agent_state" and data.get("resume_id"):
+                            emitted_resume_ids.append(data["resume_id"])
+                        return orig_emit(kind, data, *args, **kwargs)
+
+                    adapter.emit = _spy
+                    for idx, ev in enumerate(perm):
+                        at = 130 + idx
+                        if ev in ("a_start", "a_end"):
+                            method = "item/started" if ev == "a_start" else "item/completed"
+                            on_item(method, {"item": {
+                                "type": "subAgentActivity", "kind": "interacted", "id": "act-1",
+                                "agentThreadId": "c", "agentPath": "/root/worker",
+                            }}, {"_received_at": at}, adapter, clock, emit, None)
+                        elif ev == "c_start":
+                            adapter.child("turn/started", {"threadId": "c", "turn": {"id": "run-1", "status": "inProgress"}}, at)
+                        elif ev == "c_end":
+                            adapter.child("turn/completed", {"threadId": "c", "turn": {"id": "run-1", "status": outcome}}, at)
+                    adapter.clear_pending_resumes("turn_ended")
+                    emit("trace_finished", {})
+                    row = core_subagents.list_persisted(state, "t")[0]
+                    self.assertEqual((row["status"], row["run_epoch"]), (expected, 1),
+                                     f"interacted outcome={outcome} perm={perm}")
+                    self.assertEqual(emitted_resume_ids, [])
+
+        # 4. Stop-truncation paths (including R15 sendInput child-failed without parent receipt & V2 truncated).
+        stop_cases = [
+            # (tool_or_kind, event_set, expected_status)
+            ("sendInput", ("p_start", "c_start", "c_fail"), "failed"),
+            ("sendInput", ("p_start", "c_start", "c_done"), "completed"),
+            ("sendInput", ("p_start", "c_start"), "interrupted"),
+            ("sendInput", ("p_start",), "completed"),
+            ("followupTask", ("p_start", "c_start", "c_fail"), "failed"),
+            ("interacted", ("a_start", "c_start", "c_fail"), "failed"),
+            ("interacted", ("c_start", "c_fail"), "failed"),
+            ("interacted", ("a_start", "c_start"), "interrupted"),
+            ("interacted", ("a_start", "a_end"), "completed"),
+        ]
+        for kind, evs, expected in stop_cases:
+            for perm in permutations(evs):
+                with tempfile.TemporaryDirectory() as tmp:
+                    state = Path(tmp)
+                    inter, ctx, job, emit, adapter = _setup_completed_child(state, "t", "p", "c")
+                    for idx, ev in enumerate(perm):
+                        at = 140 + idx
+                        if ev == "p_start":
+                            on_item("item/started", {"item": {
+                                "type": "collabAgentToolCall", "id": "call-stop", "tool": kind,
+                                "status": "inProgress", "receiverThreadIds": ["c"], "agentsStates": {},
+                            }}, {"_received_at": at}, adapter, clock, emit, None)
+                        elif ev in ("a_start", "a_end"):
+                            method = "item/started" if ev == "a_start" else "item/completed"
+                            on_item(method, {"item": {
+                                "type": "subAgentActivity", "kind": "interacted", "id": "act-stop",
+                                "agentThreadId": "c", "agentPath": "/root/worker",
+                            }}, {"_received_at": at}, adapter, clock, emit, None)
+                        elif ev == "c_start":
+                            adapter.child("turn/started", {"threadId": "c", "turn": {"id": "run-stop", "status": "inProgress"}}, at)
+                        elif ev == "c_fail":
+                            adapter.child("turn/completed", {"threadId": "c", "turn": {"id": "run-stop", "status": "failed"}}, at)
+                        elif ev == "c_done":
+                            adapter.child("turn/completed", {"threadId": "c", "turn": {"id": "run-stop", "status": "completed"}}, at)
+                    _stop_and_finish(job, "p", adapter, emit)
+                    row = core_subagents.list_persisted(state, "t")[0]
+                    self.assertEqual(row["status"], expected, f"stop kind={kind} perm={perm}")
+                    self.assertFalse(adapter.pending_resumes)
+                    self.assertFalse(adapter.unclaimed_child_turns)
+
+    def test_codex_anti_cross_binding_under_concurrent_send_input_and_resume(self):
+        """Strict single-candidate rule: two concurrent waiting requests never cross-bind a child turn;
+        only once one explicitly fails does the sole surviving request bind it regardless of arrival order."""
+        from covey.backends.codex.turn import on_item
+
+        clock = SimpleNamespace(block=lambda *a: None, unblock=lambda *a: None)
+        for tool in ("resumeAgent", "sendInput"):
+            with self.subTest(tool=tool), tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp)
+                inter, ctx, job = _make_interaction(state, "codex", "t")
+                job.session_id = "p"
+                emit = lambda kind, data, rpc=None: inter.structured_harness_event(ctx, job, kind, data, rpc)
+                adapter = CodexEventAdapter(emit, main_thread="p")
+                on_item("item/completed", {"item": {
+                    "type": "collabAgentToolCall", "id": "spawn", "tool": "spawnAgent",
+                    "status": "completed", "receiverThreadIds": ["c"], "agentsStates": {"c": {"status": "running"}},
+                }}, {"_received_at": 100}, adapter, clock, emit, None)
+                adapter.child("turn/completed", {"threadId": "c", "turn": {"id": "run-0", "status": "completed"}}, 101)
+
+                # Start two concurrent requests; confirm A while B is still waiting.
+                on_item("item/started", {"item": {
+                    "type": "collabAgentToolCall", "id": "req-a", "tool": tool,
+                    "status": "inProgress", "receiverThreadIds": ["c"], "agentsStates": {},
+                }}, {"_received_at": 105}, adapter, clock, emit, None)
+                on_item("item/started", {"item": {
+                    "type": "collabAgentToolCall", "id": "req-b", "tool": tool,
+                    "status": "inProgress", "receiverThreadIds": ["c"], "agentsStates": {},
+                }}, {"_received_at": 106}, adapter, clock, emit, None)
+                on_item("item/completed", {"item": {
+                    "type": "collabAgentToolCall", "id": "req-a", "tool": tool,
+                    "status": "completed", "receiverThreadIds": ["c"], "agentsStates": {"c": {"status": "running"}},
+                }}, {"_received_at": 107}, adapter, clock, emit, None)
+                # Child turn-b arrives and fails while req-b is still waiting: must NOT close req-a!
+                adapter.child("turn/started", {"threadId": "c", "turn": {"id": "turn-b", "status": "inProgress"}}, 108)
+                adapter.child("turn/completed", {"threadId": "c", "turn": {"id": "turn-b", "status": "failed"}}, 109)
+                row = core_subagents.list_persisted(state, "t")[0]
+                self.assertEqual((row["status"], row["run_epoch"]), ("running", 1))
+                self.assertNotIn("turn-b", row.get("_turn_epochs", {}))
+
+    def test_codex_resume_whitelist_rejects_stale_replay_past_32_resumes(self):
+        """Whitelist gating rejects an unannounced resume-1 completion replay even after 33 resumes,
+        both within the same parent turn and across a new parent turn."""
+        from covey.backends.codex.turn import on_item
+
+        clock = SimpleNamespace(block=lambda *a: None, unblock=lambda *a: None)
+        for cross_parent in (False, True):
+            with self.subTest(cross_parent=cross_parent), tempfile.TemporaryDirectory() as tmp:
+                state = Path(tmp)
+                inter, ctx, job = _make_interaction(state, "codex", "t")
+                job.session_id = "p1"
+                emit = lambda kind, data, rpc=None: inter.structured_harness_event(ctx, job, kind, data, rpc)
+                adapter = CodexEventAdapter(emit, main_thread="p1")
+                on_item("item/completed", {"item": {
+                    "type": "collabAgentToolCall", "id": "spawn", "tool": "spawnAgent",
+                    "status": "completed", "receiverThreadIds": ["c"], "agentsStates": {"c": {"status": "running"}},
+                }}, {"_received_at": 100}, adapter, clock, emit, None)
+                adapter.child("turn/completed", {"threadId": "c", "turn": {"id": "run-0", "status": "completed"}}, 101)
+                for n in range(1, 34):
+                    at = 110 + 10 * n
+                    on_item("item/started", {"item": {
+                        "type": "collabAgentToolCall", "id": f"resume-{n}", "tool": "resumeAgent",
+                        "status": "inProgress", "receiverThreadIds": ["c"], "agentsStates": {},
+                    }}, {"_received_at": at}, adapter, clock, emit, None)
+                    on_item("item/completed", {"item": {
+                        "type": "collabAgentToolCall", "id": f"resume-{n}", "tool": "resumeAgent",
+                        "status": "completed", "receiverThreadIds": ["c"], "agentsStates": {"c": {"status": "running"}},
+                    }}, {"_received_at": at + 1}, adapter, clock, emit, None)
+                    adapter.child("turn/started", {"threadId": "c", "turn": {"id": f"run-{n}", "status": "inProgress"}}, at + 2)
+                    adapter.child("turn/completed", {"threadId": "c", "turn": {"id": f"run-{n}", "status": "completed"}}, at + 3)
+                if cross_parent:
+                    adapter.clear_pending_resumes("turn_ended")
+                    inter, ctx, job = _make_interaction(state, "codex", "t")
+                    job.session_id = "p2"
+                    emit = lambda kind, data, rpc=None: inter.structured_harness_event(ctx, job, kind, data, rpc)
+                    adapter = CodexEventAdapter(emit, main_thread="p2")
+                on_item("item/completed", {"item": {
+                    "type": "collabAgentToolCall", "id": "resume-1", "tool": "resumeAgent",
+                    "status": "completed", "receiverThreadIds": ["c"], "agentsStates": {"c": {"status": "running"}},
+                }}, {"_received_at": 600}, adapter, clock, emit, None)
+                row = core_subagents.list_persisted(state, "t")[0]
+                self.assertEqual((row["status"], row["run_epoch"]), ("completed", 33))
 
 
 if __name__ == "__main__":

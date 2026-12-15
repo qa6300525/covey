@@ -281,7 +281,7 @@ def on_item(method, p, row, adapter, generation_clock, event, rpc):
         control_clock("tool-" + item["id"], row.get("_received_at"))
     adapter.item(method, item, row.get("_received_at"))
     if item.get("type") in {"collabAgentToolCall", "subAgentActivity"}:
-        adapter.agents(item, row.get("_received_at"))
+        adapter.agents(item, row.get("_received_at"), method=method)
     elif item.get("type") == "agentMessage" and method == "item/completed":
         body, phase = item.get("text"), item.get("phase")
         if phase in {None, "final_answer"} and isinstance(body, str) and body:
@@ -403,95 +403,101 @@ def read_turn(rpc, request, ctx, state, adapter, generation_clock, first_token_s
     first_token = FirstToken(lambda kind, data: event(kind, data, rpc), "codex_item")
     output_seen = False
     measured = MeasuredOutput()
-    while True:
-        cancel = request.inputs.cancel_event
-        check_stop(rpc, cancel, ctx, started)
-        if retry_started_at is not None:
-            retry_limit = MID_TURN_RETRY_SECONDS if has_progress else PRE_PROGRESS_RETRY_SECONDS
-            if time.monotonic() - retry_started_at >= retry_limit:
-                fail_code = last_retry_code or "server_fault"
-                _record_codex_health(ctx, "failed", fail_code, retries=retries, cooldown=True)
-                _interrupt_stuck_retry(rpc)
-                return "failed", fail_code, text, False, "", False
-        try:
-            row = rpc.events.get(timeout=0.25)
-        except queue.Empty:
-            continue
-        method, p = row.get("method", ""), row.get("params", {})
-        if method == "bridge/closed":
-            raise failed("transport_error")
-        if not isinstance(p, dict):
-            continue
-        if "id" in row:
-            answer_server_request(rpc, row, p, method, generation_clock, event)
-            continue
-        if method == "serverRequest/resolved":
-            on_request_resolved(rpc, p, row, generation_clock, event)
-            continue
-        if p.get("threadId") != rpc.thread_id:
-            if p.get("threadId"):
-                adapter.child(method, p, row.get("_received_at"))
-            continue
-        if method == "error" and p.get("willRetry") is True and p.get("turnId") in {None, rpc.turn_id}:
-            retries += 1
-            message = str((p.get("error") or {}).get("message") or "")
-            # The status is in codexErrorInfo; the message may not say it.
-            code = codex_failure_code(p.get("error"))
-            if code != "quota_exhausted" and "429" in message:
-                code = "rate_limited"
-            if code == "root_failed":
-                code = "server_fault"
-            last_retry_code = code
-            if retry_started_at is None:
-                retry_started_at = time.monotonic()
-            event("progress_note", retry_note(retries, retry_reason(code, message)), rpc)
-            _record_codex_health(ctx, "degraded", code, retries=retries)
-            if code in FAST_FAIL_IMMEDIATE or (not has_progress and retries > PRE_PROGRESS_MAX_RETRIES):
-                _record_codex_health(ctx, "failed", code, retries=retries, cooldown=True)
-                _interrupt_stuck_retry(rpc)
-                return "failed", code, text, False, "", False
-            continue
-        if method == "thread/tokenUsage/updated":
-            counts = turn_usage.update(p.get("tokenUsage") or {}, p.get("turnId") == rpc.turn_id)
-            if counts is not None:
-                event("token_usage", {**counts, **measured.update(
-                    counts["output_tokens"], generation_clock.sample(row.get("_received_at"))),
-                    **context_of(p.get("tokenUsage"))}, rpc)
-            continue
-        if method == "turn/completed":
-            turn = p.get("turn")
-            if not isinstance(turn, dict) or turn.get("id") != rpc.turn_id:
+    try:
+        while True:
+            if adapter is not None and hasattr(adapter, "expire_stale_pending_resumes"):
+                adapter.expire_stale_pending_resumes()
+            cancel = request.inputs.cancel_event
+            check_stop(rpc, cancel, ctx, started)
+            if retry_started_at is not None:
+                retry_limit = MID_TURN_RETRY_SECONDS if has_progress else PRE_PROGRESS_RETRY_SECONDS
+                if time.monotonic() - retry_started_at >= retry_limit:
+                    fail_code = last_retry_code or "server_fault"
+                    _record_codex_health(ctx, "failed", fail_code, retries=retries, cooldown=True)
+                    _interrupt_stuck_retry(rpc)
+                    return "failed", fail_code, text, False, "", False
+            try:
+                row = rpc.events.get(timeout=0.25)
+            except queue.Empty:
                 continue
-            return end_turn(rpc, state, turn, ctx, started, cancel, text, last_retry_code=last_retry_code)
-        # Root message bodies and tool progress both require the current turn.
-        if p.get("turnId") != rpc.turn_id:
-            continue
-        if method == "item/agentMessage/delta":
-            continue  # Deltas lack phase/completeness proof; do not retain or publish.
-        if method == "turn/plan/updated":
-            has_progress = True
-            retry_started_at = None
-            retries = 0
-            last_retry_code = ""
-            event("progress_note", {"id": "plan-" + rpc.turn_id,
-                  "text": "Codex 正在更新任务计划", "title": "任务计划"}, rpc)
-        if method in {"item/started", "item/completed"}:
-            has_progress = True
-            retry_started_at = None
-            retries = 0
-            last_retry_code = ""
-            on_item(method, p, row, adapter, generation_clock, event, rpc)
-        if tool_call_started(method, p):
-            first_token.skip()  # No TTFT for this turn (执行指标口径: 测不到时不写).
-        # After on_item: the status line hears of a reasoning start before the TTFT it gives.
-        if method == "bridge/modelToken" or output_item_started(method, p):
-            has_progress = True
-            retry_started_at = None
-            retries = 0
-            last_retry_code = ""
-            first_token.output(first_token_start, row.get("_received_at"),
-                               "codex_delta" if method == "bridge/modelToken" else "codex_item")
-        if method == "bridge/modelToken" and not output_seen:
-            # Text streams: the status line moves on from 模型思考中 (the TTFT may be the reasoning's start).
-            output_seen = True
-            event("model_output", {}, rpc)
+            method, p = row.get("method", ""), row.get("params", {})
+            if method == "bridge/closed":
+                raise failed("transport_error")
+            if not isinstance(p, dict):
+                continue
+            if "id" in row:
+                answer_server_request(rpc, row, p, method, generation_clock, event)
+                continue
+            if method == "serverRequest/resolved":
+                on_request_resolved(rpc, p, row, generation_clock, event)
+                continue
+            if p.get("threadId") != rpc.thread_id:
+                if p.get("threadId"):
+                    adapter.child(method, p, row.get("_received_at"))
+                continue
+            if method == "error" and p.get("willRetry") is True and p.get("turnId") in {None, rpc.turn_id}:
+                retries += 1
+                message = str((p.get("error") or {}).get("message") or "")
+                # The status is in codexErrorInfo; the message may not say it.
+                code = codex_failure_code(p.get("error"))
+                if code != "quota_exhausted" and "429" in message:
+                    code = "rate_limited"
+                if code == "root_failed":
+                    code = "server_fault"
+                last_retry_code = code
+                if retry_started_at is None:
+                    retry_started_at = time.monotonic()
+                event("progress_note", retry_note(retries, retry_reason(code, message)), rpc)
+                _record_codex_health(ctx, "degraded", code, retries=retries)
+                if code in FAST_FAIL_IMMEDIATE or (not has_progress and retries > PRE_PROGRESS_MAX_RETRIES):
+                    _record_codex_health(ctx, "failed", code, retries=retries, cooldown=True)
+                    _interrupt_stuck_retry(rpc)
+                    return "failed", code, text, False, "", False
+                continue
+            if method == "thread/tokenUsage/updated":
+                counts = turn_usage.update(p.get("tokenUsage") or {}, p.get("turnId") == rpc.turn_id)
+                if counts is not None:
+                    event("token_usage", {**counts, **measured.update(
+                        counts["output_tokens"], generation_clock.sample(row.get("_received_at"))),
+                        **context_of(p.get("tokenUsage"))}, rpc)
+                continue
+            if method == "turn/completed":
+                turn = p.get("turn")
+                if not isinstance(turn, dict) or turn.get("id") != rpc.turn_id:
+                    continue
+                return end_turn(rpc, state, turn, ctx, started, cancel, text, last_retry_code=last_retry_code)
+            # Root message bodies and tool progress both require the current turn.
+            if p.get("turnId") != rpc.turn_id:
+                continue
+            if method == "item/agentMessage/delta":
+                continue  # Deltas lack phase/completeness proof; do not retain or publish.
+            if method == "turn/plan/updated":
+                has_progress = True
+                retry_started_at = None
+                retries = 0
+                last_retry_code = ""
+                event("progress_note", {"id": "plan-" + rpc.turn_id,
+                      "text": "Codex 正在更新任务计划", "title": "任务计划"}, rpc)
+            if method in {"item/started", "item/completed"}:
+                has_progress = True
+                retry_started_at = None
+                retries = 0
+                last_retry_code = ""
+                on_item(method, p, row, adapter, generation_clock, event, rpc)
+            if tool_call_started(method, p):
+                first_token.skip()  # No TTFT for this turn (执行指标口径: 测不到时不写).
+            # After on_item: the status line hears of a reasoning start before the TTFT it gives.
+            if method == "bridge/modelToken" or output_item_started(method, p):
+                has_progress = True
+                retry_started_at = None
+                retries = 0
+                last_retry_code = ""
+                first_token.output(first_token_start, row.get("_received_at"),
+                                   "codex_delta" if method == "bridge/modelToken" else "codex_item")
+            if method == "bridge/modelToken" and not output_seen:
+                # Text streams: the status line moves on from 模型思考中 (the TTFT may be the reasoning's start).
+                output_seen = True
+                event("model_output", {}, rpc)
+    finally:
+        if adapter is not None and hasattr(adapter, "clear_pending_resumes"):
+            adapter.clear_pending_resumes("turn_ended")

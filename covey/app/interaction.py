@@ -201,23 +201,73 @@ class Interaction:
             return
         if kind in {"tool", "progress_note", "agent_state"}:
             trace = job_trace(job)
+            if kind == "agent_state":
+                topic_id = str(getattr(job, "topic_id", "") or getattr(ctx, "topic_id", "") or "")
+                sid = str(data.get("id") or "")
+                eff_data = dict(data)
+                harness_name = str(getattr(self.harness, "name", "") or "")
+                epoch_tracked = (
+                    harness_name.lower() == "codex"
+                    or any(k in eff_data for k in ("run_epoch", "resumed", "turn_id", "explicit_close"))
+                )
+                if not epoch_tracked:
+                    if not trace.accept(kind, eff_data):
+                        return False
+                    stored = {k: v for k, v in eff_data.items() if k not in {"id", "resumed", "resume_id", "explicit_close", "turn_ids"}}
+                    job.agents = {**job.agents, sid: stored}
+                    if topic_id and sid:
+                        try:
+                            core_subagents.record_event(
+                                ctx.state_dir,
+                                topic_id=topic_id,
+                                parent_thread_id=str(getattr(job, "session_id", "") or ""),
+                                agent_id=sid,
+                                data=eff_data,
+                                model=str(getattr(ctx, "model", "") or ""),
+                                harness=harness_name,
+                            )
+                        except (OSError, ValueError):  # observability never interrupts a turn
+                            pass
+                    urgent = eff_data.get("status") in {"failed", "errored", "completed"}
+                    self.cards.queue_trace(ctx, job, urgent)
+                    return True
+                offsets = getattr(job, "_subagent_epoch_offsets", None)
+                if offsets is None:
+                    offsets = {}
+                    job._subagent_epoch_offsets = offsets
+                raw_epoch = eff_data.get("run_epoch")
+                if raw_epoch is not None and sid in offsets:
+                    eff_data["run_epoch"] = int(raw_epoch) + int(offsets[sid])
+                if topic_id and sid:
+                    try:
+                        rec, accepted = core_subagents.apply_event(
+                            ctx.state_dir,
+                            topic_id=topic_id,
+                            parent_thread_id=str(getattr(job, "session_id", "") or ""),
+                            agent_id=sid,
+                            data=eff_data,
+                            model=str(getattr(ctx, "model", "") or ""),
+                            harness=harness_name,
+                        )
+                    except (OSError, ValueError):  # observability never interrupts a turn
+                        rec, accepted = None, True
+                    if not accepted:
+                        return False
+                    if isinstance(rec, dict) and "run_epoch" in rec:
+                        rec_epoch = int(rec["run_epoch"])
+                        if raw_epoch is not None:
+                            offsets[sid] = rec_epoch - int(raw_epoch)
+                        eff_data["run_epoch"] = rec_epoch
+                if not trace.accept(kind, eff_data):
+                    return True
+                stored = {k: v for k, v in eff_data.items() if k not in {"id", "resumed", "resume_id", "explicit_close", "turn_ids"}}
+                job.agents = {**job.agents, sid: stored}
+                urgent = eff_data.get("status") in {"failed", "errored", "completed"}
+                self.cards.queue_trace(ctx, job, urgent)
+                return True
             if not trace.accept(kind, data):
                 return
-            if kind == "agent_state":
-                job.agents = {**job.agents, data["id"]: {k:v for k,v in data.items() if k != "id"}}
-                try:
-                    core_subagents.record_event(
-                        ctx.state_dir,
-                        topic_id=str(getattr(job, "topic_id", "") or getattr(ctx, "topic_id", "") or ""),
-                        parent_thread_id=str(getattr(job, "session_id", "") or ""),
-                        agent_id=str(data.get("id") or ""),
-                        data=data,
-                        model=str(getattr(ctx, "model", "") or ""),
-                        harness=str(getattr(self.harness, "name", "") or ""),
-                    )
-                except (OSError, ValueError):  # observability never interrupts a turn
-                    pass
-            elif kind == "tool" and data.get("child_id"):
+            if kind == "tool" and data.get("child_id"):
                 try:
                     core_subagents.record_step(
                         ctx.state_dir,

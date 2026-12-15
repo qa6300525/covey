@@ -17,9 +17,11 @@ from dataclasses import dataclass, field
 #   progress_note: id, text; optional received_at, child_id, urgent (omitted: the note shows at once),
 #     title (default 进展说明), retry (attempt, reason, next, since, limit: the main task's model request
 #     is being retried, shown on the status line until the main task's next event).
-#   agent_state: id, name, status, started_at; optional parent_id, ended_at, description, summary. A subtask
-#     that ended and runs again (Codex resumeAgent, a sub-agent's next run) comes with a later started_at:
-#     the trace takes a running state no later than the ended one's start for a stale event (cards/trace.py).
+#   agent_state: id, name, status, started_at; optional parent_id, ended_at, description, summary,
+#     run_epoch, resumed, resume_id, turn_id, turn_ids, explicit_close. A subtask that ended and runs again
+#     (Codex resumeAgent / sendInput / followupTask / native interacted) advances run_epoch (or sets resumed=True)
+#     with a later started_at; stale events from older epochs or closed turn_ids are rejected uniformly across
+#     core/subagents.py and core/trace.py.
 #   first_token: ttft_seconds, ttft_source (core/ttft.py SOURCES: one per backend).
 #   token_usage: any of input_tokens, output_tokens, measured_output_tokens, generation_seconds,
 #     context_tokens (the main task's latest request: its input and output), context_window, model (the id of

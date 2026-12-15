@@ -229,8 +229,10 @@ class ToolTrace:
             target = self.children.setdefault(data["child_id"], ToolTrace()) if data.get("child_id") else self
             return target.note(data["id"], data["text"], data.get("title", "进展说明"), data.get("received_at"))
         if kind == "agent_state":
+            from covey.core import subagents as core_subagents
             sid = data["id"]
-            agent = {k: v for k, v in data.items() if k != "id"}
+            transient = {"id", "resumed", "resume_id", "explicit_close", "turn_ids"}
+            agent = {k: v for k, v in data.items() if k not in transient}
             parent_id = data.get("parent_id")
             parent = self.children.setdefault(parent_id, ToolTrace()) if parent_id and parent_id != sid else self
             child = self.children.setdefault(sid, ToolTrace())
@@ -239,9 +241,56 @@ class ToolTrace:
                 # RecursionError (Codex named subtasks parents of each other). It stays where it is.
                 parent = self
             previous = parent.agents.get(sid, {})
+            meta_map = getattr(parent, "_agent_turn_meta", None)
+            if meta_map is None:
+                meta_map = {}
+                parent._agent_turn_meta = meta_map
+            meta = meta_map.get(sid) or {"active_turn_id": None, "turn_epochs": {}, "closed_turn_ids": set()}
+            has_epoch_or_turn = (
+                "run_epoch" in data
+                or "run_epoch" in previous
+                or bool(data.get("resumed"))
+                or bool(data.get("turn_id"))
+                or bool(data.get("explicit_close"))
+                or bool(meta["active_turn_id"])
+                or bool(meta["closed_turn_ids"])
+            )
+            if has_epoch_or_turn:
+                cur_epoch = int(previous.get("run_epoch") or 0)
+                raw_epoch = data.get("run_epoch")
+                incoming_epoch = int(raw_epoch) if raw_epoch is not None else None
+                is_resumed = bool(data.get("resumed"))
+                inc_tid = str(data.get("turn_id") or data.get("turnId") or "").strip() or None
+                explicit_close = bool(data.get("explicit_close")) or data.get("status") == "shutdown"
+                accepted, next_epoch, next_active = core_subagents.evaluate_subagent_transition(
+                    previous.get("status"),
+                    str(agent.get("status") or ""),
+                    cur_epoch=cur_epoch,
+                    incoming_epoch=incoming_epoch,
+                    is_resumed=is_resumed,
+                    cur_active_turn=meta["active_turn_id"],
+                    incoming_turn_id=inc_tid,
+                    closed_turn_ids=meta["closed_turn_ids"],
+                    turn_epochs=meta["turn_epochs"],
+                    explicit_close=explicit_close,
+                )
+                if not accepted:
+                    return False
+                agent["run_epoch"] = next_epoch
+                if inc_tid:
+                    meta["turn_epochs"][inc_tid] = next_epoch
+                if agent.get("status") in AGENT_ENDED:
+                    for finished_tid in (inc_tid, meta["active_turn_id"]):
+                        if finished_tid:
+                            meta["closed_turn_ids"].add(finished_tid)
+                meta["active_turn_id"] = next_active
+                meta_map[sid] = meta
+            else:
+                if previous == agent:
+                    return False
+                if previous.get("status") in AGENT_ENDED and agent.get("status") in AGENT_LIVE and agent.get("started_at", 0) <= previous.get("started_at", 0):
+                    return False
             if previous == agent:
-                return False
-            if previous.get("status") in AGENT_ENDED and agent.get("status") in AGENT_LIVE and agent.get("started_at", 0) <= previous.get("started_at", 0):
                 return False
             parent.sync_agents({sid: agent})
             if parent is not self:
