@@ -615,6 +615,8 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
     turn_ids: dict[str, None] = {}
     active_turn_id = ""
     active_turn_started_at = 0.0
+    last_turn_id = ""
+    last_turn_started_at = 0.0
     rollout_runs = 0
     status = "preparing"
     conclusion = ""
@@ -701,9 +703,16 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
                 rollout_runs += 1
                 active_turn_id = turn_id
                 active_turn_started_at = ts_exact
+                if turn_id:
+                    last_turn_id = turn_id
+                last_turn_started_at = ts_exact
                 status = "running"
                 ended_at = 0
             elif ptype == "task_complete":
+                if turn_id:
+                    last_turn_id = turn_id
+                elif active_turn_id:
+                    last_turn_id = active_turn_id
                 active_turn_id = ""
                 active_turn_started_at = 0.0
                 status = "completed"
@@ -712,6 +721,10 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
                 if msg:
                     conclusion = msg
             elif ptype == "turn_aborted":
+                if turn_id:
+                    last_turn_id = turn_id
+                elif active_turn_id:
+                    last_turn_id = active_turn_id
                 active_turn_id = ""
                 active_turn_started_at = 0.0
                 status = "interrupted"
@@ -866,6 +879,8 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
         "turn_ids": list(turn_ids),
         "active_turn_id": active_turn_id,
         "active_turn_started_at": active_turn_started_at,
+        "last_turn_id": last_turn_id or (list(turn_ids)[-1] if turn_ids else ""),
+        "last_turn_started_at": last_turn_started_at,
         "rollout_runs": rollout_runs,
         "file_mtime_ns": st.st_mtime_ns,
         "file_size": st.st_size,
@@ -1106,7 +1121,7 @@ def apply_event(
         prev_rollout_runs = int(cur.get("rollout_runs") or 0)
         if prev_rollout_runs:
             rec["rollout_runs"] = prev_rollout_runs
-        if reopened and mapped in ACTIVE_STATUSES:
+        if reopened:
             min_runs = max(
                 int(cur.get("rollout_min_runs") or 0),
                 prev_rollout_runs,
@@ -1114,7 +1129,7 @@ def apply_event(
             )
             if min_runs:
                 rec["rollout_min_runs"] = min_runs
-        elif mapped in ACTIVE_STATUSES and cur.get("rollout_min_runs"):
+        elif cur.get("rollout_min_runs"):
             rec["rollout_min_runs"] = int(cur["rollout_min_runs"])
         turn_ids = [*cur.get("rollout_task_turn_ids", ()), *data.get("turn_ids", ())]
         if inc_turn_id:
@@ -1588,47 +1603,133 @@ def _merge_rollout_record(
         parsed_size = int(parsed.get("file_size") or 0)
         parsed_turn_ids = parsed["turn_ids"]
         parsed_runs = int(parsed.get("rollout_runs") or 0)
-        known = cur.get("settled_rollout_turn_ids") or ()
-        active = parsed["active_turn_id"]
+        known = tuple(cur.get("settled_rollout_turn_ids") or ())
+        active = str(parsed.get("active_turn_id") or "").strip()
+        last_tid = str(parsed.get("last_turn_id") or "").strip()
+        rollout_tid = (active or last_tid) or None
         settled_tid = str(cur.get("settled_turn_id") or "")
         settled_exact = float(cur.get("settled_at_exact") or 0.0)
         active_started_at = float(parsed.get("active_turn_started_at") or 0.0)
-        has_new_start = bool(active) and active not in known and (
-            (bool(settled_tid) and settled_tid in known)
-            or (settled_exact > 0.0 and active_started_at > settled_exact)
-        )
-        cur_status = str(cur.get("status") or "")
-        keep_stopped = (
+        last_started_at = float(parsed.get("last_turn_started_at") or active_started_at or 0.0)
+        cur_status = str(cur.get("status") or "") or None
+        cur_epoch = int(cur.get("run_epoch") or 0)
+        cur_active_turn = str(cur.get("active_turn_id") or "").strip() or None
+        turn_epochs = dict(cur.get("_turn_epochs") or {})
+        closed_turns = list(cur.get("_closed_turn_ids") or ())
+        closed_set = set(closed_turns)
+
+        is_fallback_settled = (
             cur_status == "interrupted"
             and cur.get("end_reason") in _FALLBACK_SETTLE_REASONS
-            and parsed_status in ACTIVE_STATUSES
-            and not has_new_start
         )
-        keep_terminal = (
-            not keep_stopped
-            and cur_status in TERMINAL_STATUSES
-            and parsed_status in ACTIVE_STATUSES
-            and not has_new_start
+        has_new_start = (
+            is_fallback_settled
+            and bool(active)
+            and active not in known
+            and active not in closed_set
+            and (
+                (bool(settled_tid) and settled_tid in known)
+                or (settled_exact > 0.0 and active_started_at > settled_exact)
+            )
         )
-        keep_resumed_active = (
-            cur_status in ACTIVE_STATUSES
-            and int(cur.get("run_epoch") or 0) > 0
+        has_new_finished_turn = (
+            is_fallback_settled
+            and not active
             and parsed_status in TERMINAL_STATUSES
-            and parsed_runs <= int(cur.get("rollout_min_runs") or 0)
+            and bool(rollout_tid)
+            and rollout_tid not in known
+            and rollout_tid not in closed_set
+            and rollout_tid not in turn_epochs
+            and (
+                (bool(settled_tid) and settled_tid in known)
+                or (settled_exact > 0.0 and last_started_at > settled_exact)
+            )
         )
-        keep_cur = keep_stopped or keep_terminal
-        eff_status = (
-            cur_status if (keep_cur or keep_resumed_active) else parsed_status
+
+        min_runs = int(cur.get("rollout_min_runs") or 0)
+        if rollout_tid and rollout_tid in turn_epochs:
+            rollout_epoch = int(turn_epochs[rollout_tid])
+        elif has_new_start or has_new_finished_turn:
+            rollout_epoch = cur_epoch
+        elif cur_epoch > 0 and min_runs > 0 and parsed_runs <= min_runs:
+            rollout_epoch = cur_epoch - 1
+        elif cur_epoch > 0 and rollout_tid is None:
+            rollout_epoch = cur_epoch - 1
+        else:
+            rollout_epoch = cur_epoch
+
+        # Single source of truth: rollout sync delegates status/epoch decisions to evaluate_subagent_transition
+        # so lagging rollout files (including an older terminal turn) cannot overwrite a newer epoch or terminal status.
+        accepted, next_epoch, next_active_turn = evaluate_subagent_transition(
+            cur_status,
+            parsed_status,
+            cur_epoch=cur_epoch,
+            incoming_epoch=rollout_epoch,
+            is_resumed=has_new_finished_turn,
+            cur_active_turn=cur_active_turn,
+            incoming_turn_id=rollout_tid,
+            closed_turn_ids=closed_set,
+            turn_epochs=turn_epochs,
+            allow_fallback_reopen=has_new_start,
         )
-        raw_steps = (
-            (cur.get("recent_steps") or parsed.get("recent_steps") or [])
+        keep_cur = not accepted and cur_status is not None
+        eff_status = cur_status if keep_cur else parsed_status
+        eff_epoch = cur_epoch if keep_cur else next_epoch
+        eff_active_turn = (
+            cur_active_turn
             if keep_cur
+            else (next_active_turn or active or None)
+        ) if eff_status in ACTIVE_STATUSES else None
+        # Same-epoch, same-terminal-status rollout sync may still enrich conclusion/steps/timestamps without changing status.
+        enrich_same_terminal = (
+            keep_cur
+            and rollout_epoch == cur_epoch
+            and cur_status in TERMINAL_STATUSES
+            and parsed_status == cur_status
+        )
+        preserve_cur_view = keep_cur and not enrich_same_terminal
+        is_older_epoch_rollout = preserve_cur_view and rollout_epoch < cur_epoch
+        keep_cur_active = preserve_cur_view and cur_status in ACTIVE_STATUSES
+        keep_stopped = preserve_cur_view and is_fallback_settled
+
+        if not keep_cur and rollout_tid:
+            turn_epochs[rollout_tid] = eff_epoch
+            if eff_status in TERMINAL_STATUSES and rollout_tid not in closed_set:
+                closed_turns.append(rollout_tid)
+                closed_set.add(rollout_tid)
+
+        raw_steps = (
+            (cur.get("recent_steps") or [])
+            if is_older_epoch_rollout
+            else (cur.get("recent_steps") or parsed.get("recent_steps") or [])
+            if preserve_cur_view
             else (parsed.get("recent_steps") or cur.get("recent_steps") or [])
         )
         recent_steps = [
             ({**s, "status": "failed"} if keep_stopped and isinstance(s, dict) and s.get("status") == "running" else s)
             for s in raw_steps
         ]
+        eff_conclusion = (
+            str(cur.get("conclusion") or "")[:CONCLUSION_CARD_MAX]
+            if is_older_epoch_rollout
+            else (cur.get("conclusion") or conclusion)[:CONCLUSION_CARD_MAX]
+            if preserve_cur_view
+            else conclusion[:CONCLUSION_CARD_MAX]
+        )
+        eff_artifacts = (
+            list(cur.get("artifacts") or [])
+            if is_older_epoch_rollout
+            else (cur.get("artifacts") or parsed.get("artifacts") or _extract_artifacts(conclusion))
+            if preserve_cur_view
+            else (parsed.get("artifacts") or cur.get("artifacts") or _extract_artifacts(conclusion))
+        )
+        eff_step_count = (
+            int(cur.get("step_count") or 0)
+            if is_older_epoch_rollout
+            else int(cur.get("step_count") or parsed.get("step_count") or 0)
+            if preserve_cur_view
+            else int(parsed.get("step_count") or cur.get("step_count") or 0)
+        )
         rec: dict[str, Any] = {
             "thread_id": tid,
             "topic_id": str(cur.get("topic_id") or topic_id),
@@ -1643,15 +1744,11 @@ def _merge_rollout_record(
             "task": str(parsed.get("task") or cur.get("task") or ""),
             "rollout_path": str(meta.get("rollout_path") or cur.get("rollout_path") or ""),
             "status": eff_status,
-            "run_epoch": int(cur.get("run_epoch") or 0),
-            "active_turn_id": (
-                cur.get("active_turn_id")
-                if keep_resumed_active
-                else (active or cur.get("active_turn_id") or None)
-            ) if (keep_resumed_active or eff_status in ACTIVE_STATUSES) else None,
-            "started_at": int(cur.get("started_at") or parsed.get("started_at") or meta.get("started_at") or 0) if keep_resumed_active else int(parsed.get("started_at") or meta.get("started_at") or cur.get("started_at") or 0),
-            "last_activity_at": int(cur.get("last_activity_at") or 0) if (keep_cur or keep_resumed_active) else int(parsed.get("last_activity_at") or cur.get("last_activity_at") or 0),
-            "ended_at": 0 if keep_resumed_active else (int(cur.get("ended_at") or 0) if keep_cur else int(parsed.get("ended_at") or cur.get("ended_at") or 0)),
+            "run_epoch": eff_epoch,
+            "active_turn_id": eff_active_turn,
+            "started_at": int(cur.get("started_at") or parsed.get("started_at") or meta.get("started_at") or 0) if (keep_cur_active or is_older_epoch_rollout) else int(parsed.get("started_at") or meta.get("started_at") or cur.get("started_at") or 0),
+            "last_activity_at": int(cur.get("last_activity_at") or 0) if preserve_cur_view else int(parsed.get("last_activity_at") or cur.get("last_activity_at") or 0),
+            "ended_at": 0 if keep_cur_active else (int(cur.get("ended_at") or 0) if preserve_cur_view else int(parsed.get("ended_at") or cur.get("ended_at") or 0)),
             "ordinal": int(parsed.get("ordinal") or cur.get("ordinal") or 0),
             "rollout_task_turn_ids": list(dict.fromkeys([*cur.get("rollout_task_turn_ids", ()), *parsed_turn_ids])),
             "rollout_runs": max(int(cur.get("rollout_runs") or 0), parsed_runs),
@@ -1659,20 +1756,20 @@ def _merge_rollout_record(
             "file_size": parsed_size,
             "tokens": parsed.get("tokens") or cur.get("tokens") or {"input": 0, "output": 0, "cache_read": 0, "total": 0},
             "recent_steps": recent_steps,
-            "step_count": int(parsed.get("step_count") or cur.get("step_count") or 0),
-            "conclusion": (cur.get("conclusion") or conclusion)[:CONCLUSION_CARD_MAX] if (keep_cur or keep_resumed_active) else conclusion[:CONCLUSION_CARD_MAX],
-            "artifacts": parsed.get("artifacts") or cur.get("artifacts") or _extract_artifacts(conclusion),
+            "step_count": eff_step_count,
+            "conclusion": eff_conclusion,
+            "artifacts": eff_artifacts,
             "reported_to_parent_at": int(cur.get("reported_to_parent_at") or 0),
             "source": "rollout",
         }
         if cur.get("harness"):
             rec["harness"] = str(cur["harness"])
-        if cur.get("_turn_epochs"):
-            rec["_turn_epochs"] = dict(cur["_turn_epochs"])
-        if cur.get("_closed_turn_ids"):
-            rec["_closed_turn_ids"] = list(cur["_closed_turn_ids"])
-        if keep_resumed_active and cur.get("rollout_min_runs"):
-            rec["rollout_min_runs"] = int(cur["rollout_min_runs"])
+        if turn_epochs:
+            rec["_turn_epochs"] = turn_epochs
+        if closed_turns:
+            rec["_closed_turn_ids"] = closed_turns
+        if min_runs and (preserve_cur_view or eff_epoch > 0):
+            rec["rollout_min_runs"] = min_runs
         if keep_cur and cur.get("end_reason"):
             rec["end_reason"] = str(cur["end_reason"])
             rec["settled_rollout_turn_ids"] = list(known)

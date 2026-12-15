@@ -1246,6 +1246,95 @@ class UnifiedSubagentsTests(unittest.TestCase):
                 row = core_subagents.list_persisted(state, "t")[0]
                 self.assertEqual((row["status"], row["run_epoch"]), ("completed", 33))
 
+    def test_lagging_completed_rollout_never_overwrites_newer_terminal_turn_regardless_of_sync_order(self):
+        """Regression for rollout-vs-live terminal ordering: turn-A completes, sendInput starts turn-B
+        which fails with its turn.id. Regardless of whether turn-A's completed rollout syncs before B,
+        mid-B, only after parent trace_finished, or re-syncs with late token_count, both the web cards
+        and persisted record converge to ('failed', epoch=1) without leaking turn-A's old conclusion."""
+        from datetime import datetime, timezone
+        from covey.backends.codex.turn import on_item
+
+        def _row(at: float, kind: str, **payload):
+            return {
+                "timestamp": datetime.fromtimestamp(at, timezone.utc).isoformat(),
+                "type": "event_msg",
+                "payload": {"type": kind, **payload},
+            }
+
+        for sync_stage in ("before_b", "mid_b", "after_settle", "before_and_after_with_late_usage"):
+            for include_a_turn_id in (True, False):
+                with self.subTest(sync_stage=sync_stage, include_a_turn_id=include_a_turn_id), tempfile.TemporaryDirectory() as tmp:
+                    state = Path(tmp)
+                    topic, parent, child = "t-term-order", "p-term-order", "c-term-order"
+                    inter, ctx, job = _make_interaction(state, "codex", topic)
+                    job.session_id = parent
+                    emit = lambda kind, data, rpc=None: inter.structured_harness_event(ctx, job, kind, data, rpc)
+                    adapter = CodexEventAdapter(emit, main_thread=parent)
+                    clock = SimpleNamespace(block=lambda *a: None, unblock=lambda *a: None)
+
+                    def _parent_call(method, cid, tool, status, at, child_status=None):
+                        states = {child: {"status": child_status}} if child_status else (
+                            {child: {"status": "running"}} if status == "completed" else {}
+                        )
+                        on_item(method, {"item": {
+                            "type": "collabAgentToolCall", "id": cid, "tool": tool,
+                            "status": status, "receiverThreadIds": [child], "agentsStates": states,
+                        }}, {"_received_at": at}, adapter, clock, emit, None)
+
+                    def _sync():
+                        core_subagents.invalidate_topic_cache(state, topic)
+                        cards, _ = core_subagents.sync_topic_subagents(state, topic, [parent])
+                        persisted = core_subagents.list_persisted(state, topic)[0]
+                        self.assertEqual(cards[0]["status"], persisted["status"])
+                        return cards[0], persisted
+
+                    _parent_call("item/completed", "spawn", "spawnAgent", "completed", 100)
+                    if include_a_turn_id:
+                        adapter.child("turn/completed", {"threadId": child, "turn": {"id": "turn-A", "status": "completed"}}, 102)
+                    else:
+                        _parent_call("item/completed", "wait-a", "waitAgent", "completed", 102, child_status="completed")
+
+                    rollout = state / f"rollout-{child}.jsonl"
+                    rows = [
+                        {"type": "session_meta", "payload": {
+                            "id": child, "parent_thread_id": parent, "thread_source": "subagent"}},
+                        _row(101, "task_started", turn_id="turn-A"),
+                        _row(102, "task_complete", turn_id="turn-A", last_agent_message="A的旧结论"),
+                    ]
+                    rollout.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+                    meta = core_subagents._read_session_meta(rollout)
+                    index = ({parent: [meta]}, {child: meta})
+
+                    with patch.object(core_subagents, "_scan_codex_subagents", return_value=index):
+                        if sync_stage in ("before_b", "before_and_after_with_late_usage"):
+                            card_a, rec_a = _sync()
+                            self.assertEqual((card_a["status"], rec_a["conclusion"]), ("completed", "A的旧结论"))
+
+                        _parent_call("item/started", "send", "sendInput", "inProgress", 110)
+                        _parent_call("item/completed", "send", "sendInput", "completed", 111)
+                        if sync_stage == "mid_b":
+                            card_mid, rec_mid = _sync()
+                            self.assertEqual((card_mid["status"], rec_mid["run_epoch"]), ("running", 1))
+
+                        adapter.child("turn/started", {"threadId": child, "turn": {"id": "turn-B", "status": "inProgress"}}, 112)
+                        adapter.child("turn/completed", {"threadId": child, "turn": {"id": "turn-B", "status": "failed"}}, 113)
+                        adapter.clear_pending_resumes("turn_ended")
+                        emit("trace_finished", {})
+
+                        if sync_stage == "before_and_after_with_late_usage":
+                            with rollout.open("a", encoding="utf-8") as fh:
+                                fh.write(json.dumps(_row(114, "token_count", info={
+                                    "total_token_usage": {"input_tokens": 42, "output_tokens": 7, "total_tokens": 49},
+                                })) + "\n")
+
+                        if sync_stage in ("after_settle", "before_and_after_with_late_usage", "mid_b"):
+                            card_end, rec_end = _sync()
+                            self.assertEqual((card_end["status"], rec_end["status"], rec_end["run_epoch"]), ("failed", "failed", 1))
+                            self.assertEqual(rec_end["conclusion"], "")
+                        else:
+                            rec_end = core_subagents.list_persisted(state, topic)[0]
+                            self.assertEqual((rec_end["status"], rec_end["run_epoch"], rec_end["conclusion"]), ("failed", 1, ""))
+
 
 if __name__ == "__main__":
     unittest.main()
