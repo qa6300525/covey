@@ -67,6 +67,7 @@ class CodexEventAdapter:
         self.steps = Steps(emit)
         self.agent_states = {}  # subtask thread -> its agent_state (apply_agent_event)
         self.child_turn_ids = {}  # A child notification can precede the parent's spawn result.
+        self.active_child_turns = {}
         self.child_usage = {}  # child thread -> CodexTurnUsage over its native cumulative counters
         self.reporter = SubtaskReporter(emit)
 
@@ -144,6 +145,13 @@ class CodexEventAdapter:
                 turn_id = item.get("agentTurnId") or turn_id
             if turn_id:
                 self.child_turn_ids.setdefault(sid, {})[turn_id] = None
+                self.active_child_turns[sid] = turn_id
+            if state["status"] in {"completed", "errored", "interrupted", "shutdown"}:
+                self.active_child_turns.pop(sid, None)
+            if sid in self.active_child_turns:
+                state["turn_id"] = self.active_child_turns[sid]
+            else:
+                state.pop("turn_id", None)
             if sid in self.child_turn_ids:
                 state["turn_ids"] = list(self.child_turn_ids[sid])
             # Its parent is the thread it was first seen from (the one that spawned it): a later wait or message
@@ -194,10 +202,14 @@ class CodexEventAdapter:
         if not sid:
             return
         turn_id = params.get("turnId") or (params.get("turn") or {}).get("id")
-        if turn_id and turn_id not in self.child_turn_ids.get(sid, {}):
+        if method == "turn/started" and turn_id:
+            self.active_child_turns[sid] = turn_id
+        if turn_id and (method == "turn/started" or turn_id not in self.child_turn_ids.get(sid, {})):
             self.child_turn_ids.setdefault(sid, {})[turn_id] = None
             if sid in self.agent_states:
                 state = self.agent_states[sid]
+                if method == "turn/started":
+                    state["turn_id"] = turn_id
                 state["turn_ids"] = list(self.child_turn_ids[sid])
                 self.emit("agent_state", {"id": sid, **state})
         if method == "thread/tokenUsage/updated":

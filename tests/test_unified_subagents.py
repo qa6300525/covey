@@ -584,20 +584,31 @@ class UnifiedSubagentsTests(unittest.TestCase):
                     self.assertEqual(after_by_id2[ev_id]["status"], "interrupted")
                     self.assertEqual(after_by_id2[ro_id]["status"], "interrupted")
 
-    def _first_sync_after_settlement(self, turns, expected, known=True):
+    def _first_sync_after_settlement(self, turns, expected, known=True, resumed=False, stale=False):
         topic, parent, child = "first-sync", "parent", "child"
         inter, ctx, job = _make_interaction(self.state, "codex", topic)
         job.session_id = parent
         adapter = CodexEventAdapter(
             lambda kind, data: inter.structured_harness_event(ctx, job, kind, data, None), parent)
         adapter.agents({"agentsStates": {child: {"status": "running"}}, "turnId": "parent-turn"})
+        if resumed:
+            adapter.child("turn/started", {"threadId": child, "turn": {"id": "earlier"}})
+            adapter.child("turn/completed", {"threadId": child, "turn": {"id": "earlier", "status": "completed"}})
+            adapter.agents({"tool": "resumeAgent", "agentsStates": {child: {"status": "running"}}})
         if known:
             adapter.child("turn/started", {"threadId": child, "turn": {"id": "old"}})
-        with patch.object(core_subagents, "_scan_codex_subagents", return_value=({}, {})):
-            inter.structured_harness_event(ctx, job, "trace_finished", {}, None)
         rollout = self.state / "rollout-child.jsonl"
         rows = [{"type": "session_meta", "payload": {
             "id": child, "parent_thread_id": parent, "thread_source": "subagent"}}]
+        index = {}
+        if stale:
+            start = {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "earlier"}}
+            rollout.write_text(json.dumps(rows[0]) + "\n" + json.dumps(start) + "\n")
+            index[child] = core_subagents._read_session_meta(rollout)
+        with patch.object(core_subagents, "_scan_codex_subagents", return_value=({parent: list(index.values())}, index)):
+            if stale:
+                core_subagents.sync_topic_subagents(self.state, topic, [parent])
+            inter.structured_harness_event(ctx, job, "trace_finished", {}, None)
         rows.append({"type": "turn_context", "payload": {"turn_id": "context-only"}})
         rows.extend({"type": "event_msg", "payload": {"type": "task_started", "turn_id": turn}}
                     for turn in turns)
@@ -607,6 +618,13 @@ class UnifiedSubagentsTests(unittest.TestCase):
         meta = core_subagents._read_session_meta(rollout)
         with patch.object(core_subagents, "_scan_codex_subagents", return_value=({parent: [meta]}, {child: meta})):
             cards, _ = core_subagents.sync_topic_subagents(self.state, topic, [parent])
+            if not known:
+                self.assertEqual(cards[0]["status"], "interrupted")
+                with rollout.open("a") as log:
+                    log.write(json.dumps({"type": "event_msg", "payload": {
+                        "type": "task_started", "turn_id": "later"}}) + "\n")
+                core_subagents.invalidate_topic_cache(self.state, topic)
+                cards, _ = core_subagents.sync_topic_subagents(self.state, topic, [parent])
         saved = core_subagents.list_persisted(self.state, topic)[0]
         self.assertEqual((cards[0]["status"], saved["status"], saved["tokens"]["input"]),
                          (expected, expected, 12))
@@ -619,6 +637,15 @@ class UnifiedSubagentsTests(unittest.TestCase):
 
     def test_no_known_child_turn_before_first_sync_stays_interrupted(self):
         self._first_sync_after_settlement(["old", "new"], "interrupted", known=False)
+
+    def test_only_earlier_turn_known_at_settlement_stays_interrupted(self):
+        self._first_sync_after_settlement(["earlier", "old"], "interrupted", known=False, resumed=True)
+
+    def test_finished_turn_in_lagging_log_is_not_the_current_turn(self):
+        self._first_sync_after_settlement(["earlier", "old"], "interrupted", known=False, resumed=True, stale=True)
+
+    def test_lagging_log_does_not_replace_current_child_start(self):
+        self._first_sync_after_settlement(["earlier", "old", "new"], "running", resumed=True, stale=True)
 
     def test_settled_codex_subagent_ignores_late_non_start_rollout_append_but_reopens_on_new_task_started(self):
         """After fallback settlement marks a Codex subagent interrupted (normal turn end, cancelled
