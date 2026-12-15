@@ -338,6 +338,63 @@ class RemoteStartRefusalAndHomesTest(unittest.TestCase):
             finally:
                 homes.close()
 
+    def test_remote_guard_allows_current_topic_handoff_read_only_and_blocks_write_or_other_topics(self) -> None:
+        cfg_file = self.root / "exec_targets.json"
+        cfg_file.write_text(json.dumps({
+            "rubrics": {
+                "workdir": str(self.workdir),
+                "node": "rubrics",
+                "relay_url": "http://127.0.0.1:19999/openapi",
+                "key_file": str(self.key_file),
+                "remote_root": "/workspace/sample-project",
+            }
+        }), encoding="utf-8")
+        cp_path = str(self.state_dir / "checkpoints" / "turn-handoff.json")
+        handoff_dir = self.state_dir / "topics" / "t365" / "handoff"
+        transcript = handoff_dir / "transcript-r2.md"
+        other_transcript = self.state_dir / "topics" / "t999" / "handoff" / "transcript-r2.md"
+        other_host_file = self.root / "host-secret.txt"
+
+        with mock.patch.dict(os.environ, {"COVEY_EXEC_TARGETS": str(cfg_file)}, clear=False), \
+             mock.patch.object(Path, "home", return_value=self.real_home):
+            ctx = _make_ctx(self.state_dir, self.workdir, topic_id="t365")
+            homes = agy_bridge.Homes(ctx, rules="", conversation="", checkpoint_path=cp_path)
+            try:
+                env = homes.env({"HOME": str(self.real_home)})
+                guard_cfg = json.loads((Path(env["HOME"]) / ".gemini" / "config" / "remote-guard.json").read_text(encoding="utf-8"))
+                self.assertIn(str(handoff_dir), guard_cfg["allow_read_dirs"])
+                self.assertEqual(guard_cfg["allow_write_files"], [cp_path])
+
+                # Positive: read_file / view_file on current topic handoff transcript is allowed.
+                self.assertEqual(
+                    remote_guard_hook.decide({"name": "read_file", "arguments": {"Path": str(transcript)}}, guard_cfg)["decision"],
+                    "allow",
+                )
+                self.assertEqual(
+                    remote_guard_hook.decide({"name": "view_file", "arguments": {"AbsolutePath": str(transcript)}}, guard_cfg)["decision"],
+                    "allow",
+                )
+                # Negative: reading other topic handoff or unrelated host file is denied.
+                self.assertEqual(
+                    remote_guard_hook.decide({"name": "read_file", "arguments": {"Path": str(other_transcript)}}, guard_cfg)["decision"],
+                    "deny",
+                )
+                self.assertEqual(
+                    remote_guard_hook.decide({"name": "read_file", "arguments": {"Path": str(other_host_file)}}, guard_cfg)["decision"],
+                    "deny",
+                )
+                # Negative: writing/editing current topic handoff file is denied.
+                self.assertEqual(
+                    remote_guard_hook.decide({"name": "write_file", "arguments": {"Path": str(transcript), "Content": "x"}}, guard_cfg)["decision"],
+                    "deny",
+                )
+                self.assertEqual(
+                    remote_guard_hook.decide({"name": "edit_file", "arguments": {"Path": str(transcript)}}, guard_cfg)["decision"],
+                    "deny",
+                )
+            finally:
+                homes.close()
+
     def test_read_and_lead_turns_propagate_read_only_to_mcp_and_guard(self) -> None:
         cfg_file = self.root / "exec_targets.json"
         cfg_file.write_text(json.dumps({

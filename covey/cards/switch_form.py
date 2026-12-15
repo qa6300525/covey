@@ -207,7 +207,7 @@ def handoff_block(before, after, *, summary="", rounds=0, kept=0, state="done", 
     HANDOFF_ID, replaced in place as the handoff goes on."""
     head = f"**交接** {literal(before)} → {literal(after)}"
     if state == "waiting":
-        return md(head + "\n" + grey("正在请原模型写交接摘要（最多 3 分钟），写好后开始这一轮"), element_id=HANDOFF_ID)
+        return md(head + "\n" + grey("正在请原模型写交接摘要（最多 45 秒），写好后开始这一轮"), element_id=HANDOFF_ID)
     if state == "stopped":
         return md(head + "\n" + grey("已停止，没有写交接摘要"), element_id=HANDOFF_ID)
     record = f"完整记录（共 {rounds} 轮）" if rounds else "完整记录"

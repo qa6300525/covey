@@ -119,7 +119,7 @@ class RemoteTurnFiles:
         )
         allow_servers = ["win_exec", *sorted(base_servers.keys())]
         topic_dir = Path(self.ctx.session_path).parent
-        allow_read_dirs = [str(pull_dir), str(topic_dir / "incoming_media")]
+        allow_read_dirs = [str(pull_dir), str(topic_dir / "incoming_media"), str(topic_dir / "handoff")]
         allow_read_files = [str(topic_dir / CONTEXT_FILE)]
         allow_write_files: list[str] = []
         if self.checkpoint_path:

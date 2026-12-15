@@ -134,14 +134,24 @@ def moved(switch):
     return bool(before and after and before != after)
 
 
-def workspace_only_switch(switch) -> bool:
-    """Whether the switch only changed the working directory/execution location on the same Harness and model."""
+def workspace_only_switch(switch, *, new_redaction=None) -> bool:
+    """Whether the switch only changed directory/workspace/run_mode while keeping Harness, model, provider,
+    effort, work_mode and redaction unchanged."""
     if not moved(switch):
         return False
     old, new = switch.get("from") or {}, switch.get("to") or {}
     old_h, new_h = str(old.get("harness_id") or ""), str(new.get("harness_id") or "")
-    old_m, new_m = str(old.get("model") or ""), str(new.get("model") or "")
-    return bool(old_h and old_h == new_h and old_m == new_m)
+    if not old_h or old_h != new_h:
+        return False
+    for field in ("model", "provider", "effort", "work_mode"):
+        if str(old.get(field) or "") != str(new.get(field) or ""):
+            return False
+    if "redaction" not in old:
+        return False
+    target_redaction = new["redaction"] if "redaction" in new else new_redaction
+    if target_redaction is None:
+        return False
+    return bool(old["redaction"]) == bool(target_redaction)
 
 
 def _say(note, text):
@@ -354,8 +364,6 @@ class SwitchHandoff:
             why = "no session"
         elif switch.get("reason") == "auto_fallback":
             why = "auto fallback"
-        elif workspace_only_switch(switch):
-            why = "workspace only"
         elif not callable(summarize) or app.harness.context is None:
             why = "not supported"
         elif ready is not None and not ready():
@@ -381,9 +389,13 @@ class SwitchHandoff:
             try:
                 # Through the relay when the old turns went through it or the topic has 敏感词脱敏 on now (turned on
                 # in this switch or after it): the fork sends the whole old session again.
-                redact = old["redaction"] is True or topic_redaction(ctx.state_dir, ctx.topic_id)
+                now_redact = topic_redaction(ctx.state_dir, ctx.topic_id)
+                redact = old["redaction"] is True or now_redact
             except ValueError:
                 why = "redaction unknown"
+            else:
+                if workspace_only_switch(switch, new_redaction=now_redact):
+                    why = "workspace only"
         if why:
             self.runtime.log(f"switch summary skipped topic={ctx.topic_id[:12]} from={old.get('harness_id')} {why}")
             if why in REFUSED:

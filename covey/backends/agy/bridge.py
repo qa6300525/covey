@@ -1310,6 +1310,7 @@ class Homes:
             if key:
                 topic_dir = state_dir / "topics" / key
                 allow_read_dirs.append(str(topic_dir / "incoming_media"))
+                allow_read_dirs.append(str(topic_dir / "handoff"))
                 allow_read_files.append(str(topic_dir / CONTEXT_FILE))
             if self.checkpoint_path:
                 allow_read_files.append(self.checkpoint_path)

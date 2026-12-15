@@ -219,6 +219,52 @@ class ClaudeRemoteExecCoreTest(unittest.TestCase):
                 tmp_dir = remote_files.dir
             self.assertFalse(tmp_dir.exists())
 
+    def test_remote_guard_allows_current_topic_handoff_read_only_and_blocks_write_or_other_topics(self) -> None:
+        checkpoint = str(self.state_dir / "checkpoints" / "handoff-rw.json")
+        with mock.patch.dict(os.environ, {"COVEY_EXEC_TARGETS": str(self.cfg_file)}, clear=False):
+            ctx = _make_ctx(self.state_dir, self.workdir, topic_id="topic-a")
+            topic_dir = Path(ctx.session_path).parent
+            handoff_dir = topic_dir / "handoff"
+            handoff_dir.mkdir(parents=True, exist_ok=True)
+            transcript = handoff_dir / "transcript-r2.md"
+            summary = handoff_dir / "summary-r2.md"
+            other_transcript = self.state_dir / "topics" / "topic-b" / "handoff" / "transcript-r2.md"
+            other_host_file = self.root / "secret.txt"
+            with claude_argv.remote_turn_files(ctx, checkpoint_path=checkpoint) as (target, remote_files):
+                self.assertIsNotNone(target)
+                assert remote_files is not None and remote_files.guard_cfg_path is not None
+                guard_cfg = json.loads(remote_files.guard_cfg_path.read_text(encoding="utf-8"))
+                self.assertIn(str(handoff_dir), guard_cfg["allow_read_dirs"])
+                self.assertNotIn(str(transcript), guard_cfg["allow_write_files"])
+                self.assertNotIn(str(handoff_dir), guard_cfg["allow_write_files"])
+
+                # Positive: Read current topic's handoff files is allowed.
+                self.assertEqual(
+                    remote_guard_hook.refusal({"tool_name": "Read", "tool_input": {"file_path": str(transcript)}}, guard_cfg),
+                    "",
+                )
+                self.assertEqual(
+                    remote_guard_hook.refusal({"tool_name": "Read", "tool_input": {"file_path": str(summary)}}, guard_cfg),
+                    "",
+                )
+                # Negative: Reading other topics' handoff or arbitrary host files is refused.
+                self.assertNotEqual(
+                    remote_guard_hook.refusal({"tool_name": "Read", "tool_input": {"file_path": str(other_transcript)}}, guard_cfg),
+                    "",
+                )
+                self.assertNotEqual(
+                    remote_guard_hook.refusal({"tool_name": "Read", "tool_input": {"file_path": str(other_host_file)}}, guard_cfg),
+                    "",
+                )
+                # Negative: Writing into current topic's handoff directory is strictly refused.
+                self.assertNotEqual(
+                    remote_guard_hook.refusal(
+                        {"tool_name": "Write", "tool_input": {"file_path": str(transcript), "content": "x"}},
+                        guard_cfg,
+                    ),
+                    "",
+                )
+
     def test_read_lead_and_look_remote_turns_enforce_read_only_and_consult_skips_remote(self) -> None:
         backend = claude_bridge.ClaudeBackend()
         checkpoint = str(self.state_dir / "checkpoints" / "ro.json")

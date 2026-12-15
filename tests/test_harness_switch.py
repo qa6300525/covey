@@ -1635,6 +1635,87 @@ class HarnessSwitchTests(UnifiedCase):
         self.assertIn(f'工作目录从 {self.work} 换成了上面的当前工作目录', note)
         self.assertEqual(sum(r['role'] == 'assistant' for r in rows), switch_handoff.SUMMARY_ROUNDS)
 
+    def test_mixed_workspace_and_model_behavior_changes_still_summarize(self):
+        """Changing workspace together with effort, work_mode, redaction or provider is NOT a workspace-only switch
+        and still triggers the old model's handoff summary."""
+        base_from = {'harness_id': 'claude', 'model': 'claude-model', 'provider': 'native',
+                     'effort': 'high', 'work_mode': 'fast', 'redaction': False, 'workdir': '/a'}
+        base_to = {'harness_id': 'claude', 'model': 'claude-model', 'provider': 'native',
+                   'effort': 'high', 'work_mode': 'fast', 'workdir': '/b'}
+        self.assertTrue(switch_handoff.workspace_only_switch({'from': base_from, 'to': base_to}, new_redaction=False))
+        self.assertFalse(switch_handoff.workspace_only_switch({'from': base_from, 'to': {**base_to, 'provider': 'acme'}}, new_redaction=False))
+        self.assertFalse(switch_handoff.workspace_only_switch({'from': base_from, 'to': {**base_to, 'effort': 'low'}}, new_redaction=False))
+        self.assertFalse(switch_handoff.workspace_only_switch({'from': base_from, 'to': {**base_to, 'work_mode': 'plan'}}, new_redaction=False))
+        self.assertFalse(switch_handoff.workspace_only_switch({'from': base_from, 'to': base_to}, new_redaction=True))
+        self.assertFalse(switch_handoff.workspace_only_switch({'from': base_from, 'to': base_to}, new_redaction=None))
+
+        other = self.root / 'other-mixed'
+        other.mkdir()
+        resolve_selection(self.ctx.state_dir, self.ctx.default_workdir, str(other))
+        # End-to-end 1: workspace + effort change on the same Harness/model still calls handoff_summary.
+        form, path, _ = self.open(click='click-ws-effort')
+        self.click(form, hs.WORKSPACE, 'other-mixed', 'we')
+        rec = json.loads(path.read_text())
+        other_effort = next(e for e in rec['models']['codex:codex-model']['levels'] if e != rec['selected_effort'])
+        self.click(rec, hs.BUDGET, f"{rec['config_revision']}:{other_effort}", 'we')
+        self.click(json.loads(path.read_text()), hs.CONFIRM, tag='we')
+        self.assertEqual(self.topic()['effort'], other_effort)
+        app, ctx = self.route('src')
+        with mock.patch.object(self.app.apps['codex'].backend, 'handoff_summary',
+                               return_value=('改预算摘要', '写好了')) as summary:
+            _, note = app.switch.switch_handoff(ctx, [])
+        summary.assert_called_once()
+        self.assertIn('改预算摘要', note)
+
+        # End-to-end 2: workspace + redaction change on Claude (supports redaction) still calls handoff_summary.
+        self.leave_claude()
+        other2 = self.root / 'other-redaction'
+        other2.mkdir()
+        resolve_selection(self.ctx.state_dir, self.ctx.default_workdir, str(other2))
+        from covey.core.state import write_json
+        tpath = self.source.history_path.parent / 'topic.json'
+        topic = read_topic(self.source)
+        sid = str(uuid.uuid4())
+        topic.update(harness_id='claude', model='claude-model', effort='xhigh', work_mode='',
+                     workspace_name='other-redaction', workdir=str(other2.resolve()), redaction=True,
+                     binding_revision=topic['binding_revision'] + 1)
+        topic['switches'].append({
+            'at': time.time(),
+            'revision': topic['binding_revision'],
+            'from': {'harness_id': 'claude', 'title': 'Claude Code', 'model': 'claude-model', 'effort': 'xhigh',
+                     'work_mode': '', 'session_id': sid, 'redaction': False, 'workdir': str(self.work), 'workspace': 'project'},
+            'to': {'harness_id': 'claude', 'title': 'Claude Code', 'model': 'claude-model', 'effort': 'xhigh',
+                   'work_mode': '', 'workdir': str(other2.resolve()), 'workspace': 'other-redaction'},
+        })
+        write_json(tpath, topic)
+        app, ctx = self.route('src')
+        with mock.patch.object(self.app.apps['claude'].backend, 'handoff_summary',
+                               return_value=('改脱敏摘要', '写好了'), create=True) as summary:
+            _, note = app.switch.switch_handoff(ctx, [])
+        summary.assert_called_once()
+        self.assertIn('改脱敏摘要', note)
+
+        # End-to-end 3: workspace + work_mode change on the same Harness/model still calls handoff_summary.
+        topic = read_topic(self.source)
+        topic.update(harness_id='claude', model='claude-model', effort='xhigh', work_mode='plan',
+                     workspace_name='project', workdir=str(self.work), redaction=False,
+                     binding_revision=topic['binding_revision'] + 1)
+        topic['switches'].append({
+            'at': time.time(),
+            'revision': topic['binding_revision'],
+            'from': {'harness_id': 'claude', 'title': 'Claude Code', 'model': 'claude-model', 'effort': 'xhigh',
+                     'work_mode': '', 'session_id': sid, 'redaction': False, 'workdir': str(other2.resolve()), 'workspace': 'other-redaction'},
+            'to': {'harness_id': 'claude', 'title': 'Claude Code', 'model': 'claude-model', 'effort': 'xhigh',
+                   'work_mode': 'plan', 'workdir': str(self.work), 'workspace': 'project'},
+        })
+        write_json(tpath, topic)
+        app, ctx = self.route('src')
+        with mock.patch.object(self.app.apps['claude'].backend, 'handoff_summary',
+                               return_value=('改工作模式摘要', '写好了'), create=True) as summary:
+            _, note = app.switch.switch_handoff(ctx, [])
+        summary.assert_called_once()
+        self.assertIn('改工作模式摘要', note)
+
     def handed_over_keeping(self):
         """``handed_over`` without removing a saved summary first."""
         calls = []
