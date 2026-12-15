@@ -602,7 +602,7 @@ def remote_developer_instructions(target: exec_targets.ExecTarget, *, read_only:
     root = target.remote_root or "远端默认根目录"
     lines = [
         f"【远端执行模式：目标机器 {target.node}，远端根目录 {root}】",
-        "你运行在 Mac 主节点上，但当前话题的目标执行环境在远端机器。Mac 本机已通过只读沙箱和工具裁剪锁死，禁止在本机写入或执行命令。",
+        "你运行在主控节点上，但当前话题的目标执行环境在远端机器。主控节点本机已通过只读沙箱和工具裁剪锁死，禁止在本机写入或执行命令。",
         "1. 一切查看目录、读写/编辑文件、搜索、执行命令、拉回大文件或截图，必须通过 MCP 服务器 `win_exec` 的工具完成（`win_info` / `win_list` / `win_read` / `win_grep` / `win_pull_file`"
         + ("" if read_only else " / `win_write` / `win_edit` / `win_exec`")
         + "）。",

@@ -31,7 +31,7 @@ from covey.app.recovery_cards import paint_answered
 from covey.app.switch_handoff import capped
 from covey.cards.trace_view import BRIDGE_NOTE
 from covey.core.attachments import encoded_size, fit_images, native_image_attachments
-from covey.core import criteria, devices, model_health, projects, subagents as core_subagents, topic_first, turn_source, turn_words
+from covey.core import criteria, devices, exec_targets, model_health, projects, subagents as core_subagents, topic_first, turn_source, turn_words
 from covey.core import env as cenv
 from covey.core.checkpoint import (LEAD_RULE, audit_recovery, checkpoint_note, checkpoint_rules, gist_note, images_note,
                                             needs_owner, normalize_questions, question_summary, read_checkpoint,
@@ -1054,6 +1054,8 @@ class Runs:
     @staticmethod
     def _repo_note(ctx: BridgeContext, job: ReplyJob) -> str:
         """One line when other topics work in this topic's git repository (app/repo_peers.py); '' without."""
+        if exec_targets.is_remote_workdir(getattr(ctx, "workdir", None)):
+            return ""
         line = repo_peers.note(ctx, job)
         return "\n\n" + line if line else ""
 

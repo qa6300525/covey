@@ -58,6 +58,7 @@ def _label(app, choices, key, topic) -> str:
 
 def _place(env, ctx, chat, current, workspace, mode, harness, choice):
     """None for where the topic runs now, else {workspace, workdir, run_mode, branch}; ValueError for one the page may not choose."""
+    from covey.app.launch import check_execution_target
     from covey.app.web_launch import workspace_config
     from covey.core import devices
     from covey.core.workspaces import RUN_MODES, resolve_binding
@@ -71,6 +72,7 @@ def _place(env, ctx, chat, current, workspace, mode, harness, choice):
     if workspace not in config["workspaces"]:
         raise ValueError(f"没有登记工作区「{workspace}」，请重新选")
     name, binding = resolve_binding(Path(ctx.state_dir), ctx.default_workdir, workspace)
+    check_execution_target(binding.value, harness, "direct")
     if binding.device:
         if not env.runtime.access.allows_device(chat, binding.device):
             raise ValueError(f"设备 {binding.device} 不允许在这个聊天里使用")
@@ -115,7 +117,10 @@ def switch(env, op_id, chat, topic_id, payload) -> str:
         raise ValueError("这个话题不认识，或不在你的私聊里，或已经结束")
     app, target, topic = found
     _, base = base_app(env)
-    ctx = SimpleNamespace(state_dir=state, profile=env.profile, default_workdir=base.default_workdir)
+    ctx = SimpleNamespace(
+        state_dir=state, profile=env.profile, default_workdir=base.default_workdir,
+        workdir=str(topic.get("workdir") or ""),
+    )
     choices = available_models(env.topics, ctx)
     current = topic_config(topic, choices)
     harness, key, choice, budget, mode, redaction = model_choice(env, ctx, payload)
@@ -140,6 +145,9 @@ def switch(env, op_id, chat, topic_id, payload) -> str:
         model, effort = run_choice(choice, budget)
     work_mode = chosen_work_mode(choice, mode)
     where = place["workdir"] if place else str(topic.get("workdir") or "")
+    if place is None:
+        from covey.app.launch import check_execution_target
+        check_execution_target(where, harness, current["run_mode"])
     if place is None and devices.is_device_value(where):  # A place chosen now was checked in _place.
         refused = devices.undeclared_refusal(where.split(":", 1)[0], harness, choice.get("title") or harness)
         if refused:
@@ -198,7 +206,10 @@ def _prepare_lead_switch(env, op_id, chat: str, topic_id: str, payload: dict, *,
         raise ValueError("这个话题不是专项负责人，不能使用运行中切换")
     app, target, topic, project = lead
     _, base = web_launch.base_app(env)
-    ctx = SimpleNamespace(state_dir=state, profile=env.profile, default_workdir=base.default_workdir)
+    ctx = SimpleNamespace(
+        state_dir=state, profile=env.profile, default_workdir=base.default_workdir,
+        workdir=str(topic.get("workdir") or ""),
+    )
     choices = available_models(env.topics, ctx)
     current = topic_config(topic, choices)
     if current is None:

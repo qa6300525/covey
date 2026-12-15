@@ -114,7 +114,9 @@ class RemoteTurnFiles:
         state_dir = Path(self.ctx.state_dir)
         key = str(getattr(self.ctx, "topic_id", "") or "")
         pull_dir = state_dir / "tmp" / "remote-pull" / (key or "turn")
-        base_servers = dict(((self.ctx.options.get("mcp_config") or {}).get("mcpServers")) or {})
+        base_servers = exec_targets.filter_remote_mcp_servers(
+            ((self.ctx.options.get("mcp_config") or {}).get("mcpServers")) or {}
+        )
         allow_servers = ["win_exec", *sorted(base_servers.keys())]
         topic_dir = Path(self.ctx.session_path).parent
         allow_read_dirs = [str(pull_dir), str(topic_dir / "incoming_media")]
@@ -168,7 +170,9 @@ class RemoteTurnFiles:
     def mcp_config(self) -> dict:
         if self.exec_cfg_path is None:
             raise RuntimeError("远端执行 MCP 配置尚未准备")
-        base_servers = dict(((self.ctx.options.get("mcp_config") or {}).get("mcpServers")) or {})
+        base_servers = exec_targets.filter_remote_mcp_servers(
+            ((self.ctx.options.get("mcp_config") or {}).get("mcpServers")) or {}
+        )
         base_servers["win_exec"] = {
             "command": sys.executable,
             "args": ["-I", "-B", str(REMOTE_MCP_BRIDGE.resolve()), str(self.exec_cfg_path)],

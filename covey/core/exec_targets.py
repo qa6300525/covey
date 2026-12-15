@@ -25,6 +25,9 @@ SUPPORTED_HARNESSES = ("agy", "claude", "codex")
 HARNESS_TITLES = {"agy": "Antigravity", "claude": "Claude Code", "codex": "Codex"}
 _OFF = frozenset({"", "0", "false", "no", "off"})
 _ON = frozenset({"1", "true", "yes", "on"})
+# Host-side browser/plugin MCP servers that must never leak into a remote-execution session.
+BLOCKED_REMOTE_MCP_NAMES = frozenset({"bridge_browser"})
+BLOCKED_REMOTE_MCP_PREFIXES = ("browser_", "plugin_", "plugin:")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -307,6 +310,27 @@ def match(workdir, environ=None) -> ExecTarget | None:
     return target
 
 
+def is_remote_workdir(workdir, environ=None) -> bool:
+    """Fail-closed check: True when ``workdir`` belongs to a remote execution target or remote config is broken."""
+    target, error = resolve(workdir, environ)
+    return target is not None or bool(error)
+
+
+def filter_remote_mcp_servers(servers: dict | None) -> dict:
+    """Drop host-side browser/plugin MCP entries before mounting MCP servers for a remote-execution turn."""
+    if not isinstance(servers, dict):
+        return {}
+    kept: dict = {}
+    for name, cfg in servers.items():
+        key = str(name or "").strip().lower()
+        if not key or key in BLOCKED_REMOTE_MCP_NAMES:
+            continue
+        if any(key.startswith(prefix) for prefix in BLOCKED_REMOTE_MCP_PREFIXES):
+            continue
+        kept[name] = cfg
+    return kept
+
+
 def _should_bypass_proxy(url: str, mode: str) -> bool:
     import urllib.parse
 
@@ -378,9 +402,9 @@ def probe_online(target: ExecTarget, *, timeout: float = PROBE_SECONDS) -> tuple
             age = _age_words(item.get("age_sec"))
             seen = f"（最后在线：{age}）" if age else ""
             return False, (f"远端执行端 {target.node} 当前离线{seen}，这一轮没有开始；"
-                           "请先确认远端 win_agent.py 已启动后点「继续」重试。")
+                           "请先确认远端执行端已启动后点「继续」重试。")
     return False, (f"远端执行端 {target.node} 尚未上线（中转未收到心跳），这一轮没有开始；"
-                   "请先确认远端 win_agent.py 已启动后点「继续」重试。")
+                   "请先确认远端执行端已启动后点「继续」重试。")
 
 
 def format_timestamp() -> str:

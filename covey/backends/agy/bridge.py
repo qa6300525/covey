@@ -1293,7 +1293,9 @@ class Homes:
         template = REMOTE_RULES_READ_ONLY_TEMPLATE if read_only else REMOTE_RULES_TEMPLATE
         remote_rules = template.format(node=target.node, root_hint=root_hint)
         full_rules = (self.rules.rstrip("\n") + "\n\n" + remote_rules) if self.rules else remote_rules
-        base_servers = dict(((self.ctx.options.get("mcp_config") or {}).get("mcpServers")) or {})
+        base_servers = exec_targets.filter_remote_mcp_servers(
+            ((self.ctx.options.get("mcp_config") or {}).get("mcpServers")) or {}
+        )
         allow_servers = ["win_exec", *sorted(base_servers.keys())]
 
         def make_extra_files(home_path: Path, cfg_dir: Path) -> dict[str, str]:

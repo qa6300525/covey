@@ -32,7 +32,7 @@ PARSE_ERROR, INVALID_REQUEST, NO_METHOD, INVALID_PARAMS = -32700, -32600, -32601
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "win_info",
-        "description": "查询远端执行机的环境信息、允许操作的工程根目录、已安装的开发工具（git/python/adb/pico-cli/Unity/dotnet 等），可选检查 ADB 设备。",
+        "description": "查询远端执行机的环境信息、允许操作的工程根目录及别名映射、已安装的开发工具（git/python/node/adb/pico-cli/Unity/dotnet 等），可选检查 ADB 设备。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -113,14 +113,14 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "win_exec",
-        "description": "在远端执行命令（Linux 下为 bash/sh，Windows 下为 PowerShell/CMD），返回退出码、stdout 和 stderr。",
+        "description": "在远端执行命令（macOS 下为 zsh/sh，Linux 下为 bash/sh，Windows 下为 PowerShell/CMD），返回退出码、stdout 和 stderr。",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "command": {"type": "string", "description": "要执行的命令行"},
                 "cwd": {"type": "string", "description": "工作目录（默认根目录）"},
                 "timeout_sec": {"type": "integer", "description": "超时秒数（默认 60，最大 600）"},
-                "shell": {"type": "string", "enum": ["auto", "powershell", "cmd"], "description": "使用的 shell，默认 auto"},
+                "shell": {"type": "string", "enum": ["auto", "zsh", "bash", "sh", "powershell", "cmd"], "description": "使用的 shell，默认 auto"},
             },
             "required": ["command"],
         },
@@ -508,7 +508,7 @@ class RelayBridge:
                         "结果未知且已禁止自动重试；请先只读核查远端状态再决定是否重做。"
                     )
                 raise TimeoutError(
-                    f"等待远端节点 {self.node} 执行 {tool}（call_id={call_id}）超时（{int(total_timeout)}s）；请确认远端 win_agent.py 在线。"
+                    f"等待远端节点 {self.node} 执行 {tool}（call_id={call_id}）超时（{int(total_timeout)}s）；请确认远端执行端在线。"
                 )
             wait_ms = int(min(25.0, rem) * 1000)
             try:
@@ -577,10 +577,13 @@ class RelayBridge:
         local_path.write_bytes(b"".join(chunks))
         return {
             "remote_path": remote_path,
+            "local_path": str(local_path),
             "local_mac_path": str(local_path),
             "bytes": sum(len(c) for c in chunks),
             "note": "文件已拉回本机临时目录，可直接用只读工具（read_file / Read）查看。",
         }
+
+    pull_file_to_local = pull_file_to_mac
 
 
 class McpServer:

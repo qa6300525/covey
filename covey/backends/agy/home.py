@@ -294,6 +294,7 @@ class PrivateHome:
                     *([RULES_FILE] if rest else []),
                     *([HOOKS_FILE] if self.hooks else []),
                     *(["plugins"] if (self.isolated_mcp or skipped_plugins) else []),
+                    *(["skills", "rules"] if self.isolated_mcp else []),
                     *list(extras.keys()),
                 ]
                 linked(real / CONFIG, cfg_dir, *skip_cfg)
