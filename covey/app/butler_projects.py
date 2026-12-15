@@ -205,6 +205,15 @@ def project_send(env, request):
              + (f"没收进：{'；'.join(unjoined)}。把这些告诉主人。" if unjoined else ""))
     shown = butler_handoff.shown(owner, text, items)
     data = {"project_id": record["id"], "lead_topic_id": lead, **({"added": appended_ids} if appended_ids else {})}
+    def _queue_append_wakeup() -> None:
+        if not appended_ids:
+            return
+        names_text = "、".join(f"{pid}「{pname}」" for pid, pname in zip(appended_ids, appended_names))
+        project_lead.add_receipt(
+            state, record["id"], "owner_choice",
+            f"主人追加交办了以下专项：{names_text}。请核对进展并纳入跟进。",
+        )
+
     job = butler_topics.live_turn(app, ctx, chat)
     if job is not None:
         remember_topic_message(state, lead, chat, mid)
@@ -212,9 +221,25 @@ def project_send(env, request):
             saved = app.steering.deliver_steer(ctx, job, sent, mid, shown=shown,
                                                requeue={"text": shown, "prompt": sent})
         except SteerUncertain as exc:
+            if appended_ids:
+                _queue_append_wakeup()
+                return done(path, note, reply(
+                    False,
+                    f"{taken}补充可能已送到专项「{name}」负责人的任务 #{job.job_id}，送达没有确认（{exc}）；"
+                    "已写入收件箱回执，当前轮结束后将自动唤醒处理，不会重发，无需再次传 coordinate 重试。",
+                    **data, uncertain=True, receipt_queued=True,
+                ))
             return done(path, note, reply(False, f"补充可能已送到专项「{name}」负责人的任务 #{job.job_id}，送达没有确认（{exc}）；"
                                         "不会重发，别再转一次。", **data, uncertain=True))
         except SteerRefused as exc:  # Nothing was sent (rule 6).
+            if appended_ids:
+                _queue_append_wakeup()
+                return done(path, note, reply(
+                    True,
+                    f"{taken}专项「{name}」负责人正在跑的任务 #{job.job_id} 暂不接受补充（{exc}）；"
+                    "已写入收件箱回执，当前轮结束后将自动唤醒处理，无需再次传 coordinate 重试。",
+                    **data, steered=False, receipt_queued=True,
+                ))
             return done(path, note, reply(False, f"没有送进专项「{name}」负责人正在跑的任务 #{job.job_id}：{exc}。没有发出；"
                                         "等这一轮结束后再转。", **data))
         return done(path, note, reply(True, f"已转给专项「{name}」的负责人："
@@ -222,6 +247,14 @@ def project_send(env, request):
     if not (find_job_record(state, mid) or app.runtime.jobs.settling(mid)):
         append_history(ctx.history_path, "user", shown, {"message_id": mid})
         if app.submission.enqueue_chat_job(ctx, shown, chat, mid, prompt_content=sent, title=name) is None:
+            if appended_ids:
+                _queue_append_wakeup()
+                return done(path, note, reply(
+                    False,
+                    f"{taken}已写入收件箱回执，待模型配置确认后将自动唤醒处理；"
+                    "当前未能立即提交下一轮（模型配置无法确认），无需再次传 coordinate 重试。",
+                    **data, receipt_queued=True,
+                ))
             return done(path, note, reply(False, f"专项「{name}」负责人的下一轮没有提交：模型配置无法确认。", **data))
     return done(path, note, reply(True, f"已转给专项「{name}」的负责人：它开了新的一轮，结果会由 Bridge 发给主人。{taken}",
                                 **data, steered=False))

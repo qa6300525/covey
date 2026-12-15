@@ -276,6 +276,83 @@ class EnrolTest(UpCase):
         self.assertFalse(res_done["ok"])
         self.assertEqual(projects.read_record(self.state, sw_id)["state"], projects.DONE)
 
+    def test_append_via_project_send_queues_wakeup_receipt_on_steer_failure_and_uses_locked_lane(self):
+        from covey.app import butler_topics
+        from covey.core.steer import SteerRefused, SteerUncertain
+
+        chat = self.env.chat()
+        ids = pair(self.state, chat)
+        extra = projects.create(self.state, projects.new_record(chat_id=chat, name="训练", now=NOW))[0]["id"]
+        fourth = projects.create(self.state, projects.new_record(chat_id=chat, name="联调", now=NOW))[0]["id"]
+        fifth = projects.create(self.state, projects.new_record(chat_id=chat, name="主线验证", now=NOW))[0]["id"]
+
+        upsert_job_record(self.state, "main-job", user_text="幕僚长跟进「评测」")
+        opened = self.start("sw-busy", project=True, title="排期幕僚长", prompt="跟进评测", coordinate=[ids[0]])
+        self.assertTrue(opened["ok"], opened)
+        sw_id = opened["data"]["project_id"]
+
+        # P2-2: apply_append 锁内重读目标赛道，不依赖锁外旧快照
+        stale_snapshot = [projects.read_record(self.state, fifth)]
+        projects.set_lane(self.state, fifth, "main")
+        updated = steward.apply_append(self.state, chat, sw_id, {fifth: "sig"}, stale_snapshot)
+        self.assertEqual(updated["lane"], "main")
+        self.assertIn(fifth, updated["coordinating"])
+
+        # P1-2a: SteerRefused -> 已落盘 + 写收件箱唤醒回执 + 文案如实且不误导重试 coordinate
+        live_job = SimpleNamespace(job_id=77)
+        app, _ = butler_projects.lead_target(self.env, projects.read_record(self.state, sw_id))
+        app.steering = mock.Mock()
+        app.steering.deliver_steer.side_effect = SteerRefused("当前轮次暂不接受补充")
+        upsert_job_record(self.state, "main-job", user_text="幕僚长追加跟进「看板」", message_id="om_owner")
+        with mock.patch.object(butler_topics, "live_turn", return_value=live_job):
+            res_refused = butler_projects.project_send(
+                self.env,
+                Request("app-refused", "project_send", {"pid": sw_id, "text": "追加看板", "coordinate": [ids[1]]}, "main-job", 0.0),
+            )
+        self.assertTrue(res_refused["ok"], res_refused)
+        self.assertEqual(res_refused["data"]["added"], [ids[1]])
+        self.assertTrue(res_refused["data"]["receipt_queued"])
+        self.assertIn("已追加跟进专项：「看板」", res_refused["text"])
+        self.assertIn("自动唤醒", res_refused["text"])
+        self.assertIn("无需再次传 coordinate 重试", res_refused["text"])
+        self.assertNotIn("等这一轮结束后再转", res_refused["text"])
+        self.assertIn(ids[1], projects.read_record(self.state, sw_id)["coordinating"])
+        unread = project_loop.unread(self.state, sw_id)
+        self.assertTrue(any(r["kind"] == "owner_choice" and ids[1] in r["text"] for r in unread), unread)
+
+        # P1-2b: SteerUncertain -> 同样补写收件箱唤醒回执并阻止重复传 coordinate
+        app.steering.deliver_steer.side_effect = SteerUncertain("rpc timeout")
+        upsert_job_record(self.state, "main-job", user_text="幕僚长追加跟进「训练」", message_id="om_owner")
+        with mock.patch.object(butler_topics, "live_turn", return_value=live_job):
+            res_uncertain = butler_projects.project_send(
+                self.env,
+                Request("app-uncertain", "project_send", {"pid": sw_id, "text": "追加训练", "coordinate": [extra]}, "main-job", 0.0),
+            )
+        self.assertFalse(res_uncertain["ok"])
+        self.assertTrue(res_uncertain["data"]["uncertain"])
+        self.assertTrue(res_uncertain["data"]["receipt_queued"])
+        self.assertIn("已追加跟进专项：「训练」", res_uncertain["text"])
+        self.assertIn("无需再次传 coordinate 重试", res_uncertain["text"])
+        self.assertIn(extra, projects.read_record(self.state, sw_id)["coordinating"])
+        unread = project_loop.unread(self.state, sw_id)
+        self.assertTrue(any(r["kind"] == "owner_choice" and extra in r["text"] for r in unread), unread)
+
+        # P1-2c: enqueue_chat_job 返回 None -> 同样补写收件箱回执并阻止重复传 coordinate
+        upsert_job_record(self.state, "main-job", user_text="幕僚长追加跟进「联调」", message_id="om_owner")
+        with mock.patch.object(butler_topics, "live_turn", return_value=None), \
+                mock.patch.object(app.submission, "enqueue_chat_job", return_value=None):
+            res_noq = butler_projects.project_send(
+                self.env,
+                Request("app-noq", "project_send", {"pid": sw_id, "text": "追加联调", "coordinate": [fourth]}, "main-job", 0.0),
+            )
+        self.assertFalse(res_noq["ok"])
+        self.assertTrue(res_noq["data"]["receipt_queued"])
+        self.assertIn("已追加跟进专项：「联调」", res_noq["text"])
+        self.assertIn("无需再次传 coordinate 重试", res_noq["text"])
+        self.assertIn(fourth, projects.read_record(self.state, sw_id)["coordinating"])
+        unread = project_loop.unread(self.state, sw_id)
+        self.assertTrue(any(r["kind"] == "owner_choice" and fourth in r["text"] for r in unread), unread)
+
 
 def deploy_question():
     return {"id": "deploy", "question": "可以部署吗？", "deploy": {"commits": ["不应透出审批参数"]}}

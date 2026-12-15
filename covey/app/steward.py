@@ -203,11 +203,10 @@ def append_scope_ids(state, chat, steward_record, ids) -> tuple[dict[str, str], 
     return scope, targets
 
 
-def apply_append(state, chat, steward_pid, scope_map, target_records) -> dict:
+def apply_append(state, chat, steward_pid, scope_map, target_records=()) -> dict:
     """Atomically append validated projects into an active steward under assign_lock."""
     if not scope_map:
         raise ValueError("请至少选择 1 个在做的普通专项。")
-    promote_main = any(projects.effective_lane(t) == lanes.MAIN for t in target_records)
     profile = butler_settings.load(state).steward_profile
     with assign_lock(state):
         records = [row for row in projects.records(state, chat)
@@ -217,6 +216,7 @@ def apply_append(state, chat, steward_pid, scope_map, target_records) -> dict:
         _check_active_steward(current, chat)
         taken = {pid for item in records for pid in item.get("coordinating", ())}
         existing = set(current.get("coordinating") or ())
+        promote_main = False
         for pid in scope_map:
             target = by_id.get(pid)
             if not target or target["state"] != projects.ACTIVE or "coordinating" in target:
@@ -225,6 +225,8 @@ def apply_append(state, chat, steward_pid, scope_map, target_records) -> dict:
                 raise ValueError(f"「{target['name']}」已在当前{profile.title}的跟进名单中，无需重复追加。")
             if pid in taken:
                 raise ValueError(f"「{target['name']}」已有{profile.title}在跟进或暂停中，不重复安排。")
+            if projects.effective_lane(target) == lanes.MAIN:
+                promote_main = True
 
         def change(data):
             if data.get("expired") or projects.state_of(data) != projects.ACTIVE or not data.get("coordinating"):

@@ -6,7 +6,8 @@ import { newOpId, useSettings, useSnapshot, useTurns } from '@client/src/hooks/u
 import { Conversation } from './Conversation';
 import { Head } from './Head';
 import { QuestionPanel, useQuestionForm } from './Question';
-import { ProjectOps } from './V34Bits';
+import { ProjectOps, useOps } from './V34Bits';
+import { canDo } from './v34';
 import { stewardText } from './collab';
 import { shortWhen } from './lib';
 import { leadOf, projectNote } from './projectData';
@@ -315,6 +316,7 @@ function Review({ topic, role }: { topic: string; role: string }) {
 
 const StewardPage: React.FC = () => {
   const { data: snap } = useSnapshot();
+  const settingsOps = useOps();
   const [params] = useSearchParams();
   if (!snap) return null;
   const role = stewardName(snap);
@@ -358,7 +360,7 @@ const StewardPage: React.FC = () => {
           ) : null}
           {selected && !item ? <p role="alert">未找到这份委托。</p> : null}
           {item && !previous ? <Progress key={item.key} snap={snap} item={item} /> : null}
-          {item && activeSteward(item) ? <AppendAssignment key={`append-${item.key}`} snap={snap} item={item} /> : null}
+          {item && activeSteward(item) && canDo(settingsOps, 'steward_append') ? <AppendAssignment key={`append-${item.key}`} snap={snap} item={item} /> : null}
           {item ? <AnsweredReviews snap={snap} reviews={item.answered_reviews} /> : null}
           {item ? <details className="sw-fold"><summary>新建交办</summary><NewAssignment snap={snap} /></details> : <NewAssignment snap={snap} />}
         </div>

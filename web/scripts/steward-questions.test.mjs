@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as SQ from '../client/src/cv/stewardQuestions.ts';
 import { stewardText } from '../client/src/cv/collab.ts';
+import { OP_NAME } from '../client/src/cv/opWords.ts';
 import { OUTBOX_KINDS } from '../shared/api.interface.ts';
 import { stewardAppendShape } from '../server/modules/workbench/workbench.v4.ts';
 
@@ -95,10 +96,12 @@ test('源码契约：/steward 待拍板与代答留痕、预置短语芯片、�
   assert.match(conv, /const matchedQ = \(snap \?\? names\)\?\.questions\.find\(/u, 'P1-2 matchedQ 必须读实时 snap.questions');
   assert.match(conv, /<QuestionRow[^>]+question=\{matchedQ\}\s+snap=\{snap \?\? names\}/u);
 
-  // T362: 单专项新建与已有幕僚长追加入口
+  // T362: 单专项新建与已有幕僚长追加入口（含 settings.ops 门控与 opWords 映射）
   assert.match(stewardPage, /data-testid="steward-append"/u);
+  assert.match(stewardPage, /canDo\(settingsOps,\s*'steward_append'\)/u, 'P1-1 AppendAssignment 必须受 settings.ops 门控');
   assert.doesNotMatch(stewardPage, /picked\.length < 2/u, '不得再残留至少 2 个专项的前端拦截');
   assert.match(stewardPage, /选 1 至 \{MAX_PROJECTS\} 个专项/u);
+  assert.equal(OP_NAME.steward_append, '追加跟进专项');
 });
 
 test('T362：steward_append 注册在 OUTBOX_KINDS 且长度 <= 16，服务端入参校验覆盖单专项/多专项与非法输入', () => {

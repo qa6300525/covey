@@ -1057,6 +1057,15 @@ class WebSync:
             data.pop("pinned_at", None)
         else:
             data["pinned_at"] = pat
+        if "coordinating" in record:
+            data["is_steward"] = True
+            data["coordinating"] = list(record["coordinating"])
+            data["coordinating_count"] = len(record["coordinating"])
+        proj_lane = core_projects.lane_of(record)
+        if proj_lane:
+            data["lane"] = proj_lane
+        else:
+            data.pop("lane", None)
         made = web_sync.item("project", project_id, data)
         if made["rev"] == item["rev"]:
             return 0
@@ -1367,7 +1376,7 @@ class WebSync:
                     self.mark_settings_due()  # Preselect refresh runs asynchronously so launch ack is not blocked.
                 if kind_name == "tidy_decide":
                     self.tidy_stamps, wanted = None, True  # Pushed below, before the ack, as the settings are.
-                if kind_name in ("project_pin", "project_lane", "project_expire") and state == "done" and row.get("project_key"):
+                if kind_name in ("project_pin", "project_lane", "project_expire", "steward_append") and state == "done" and row.get("project_key"):
                     self.collector.mark("projects")
                     self.patch_project(str(row["project_key"]))
                 if kind_name in ("project_join", "project_move") and state == "done":

@@ -13,7 +13,7 @@ from unittest import mock
 from support.records import write_job, write_topic
 
 from covey.app import collab_checks, steward, web_collect as app_collect
-from covey.core import collab, collab_records, memory as core_memory, project_memory, projects, turn_source
+from covey.core import collab, collab_records, memory as core_memory, project_memory, projects, turn_source, web_sync
 from covey.core.history_storage import append_history
 
 from test_web_sync import BUTLER, CHAT, OTHER, PID, T0, TOPIC, WebCase, Ctx
@@ -207,15 +207,29 @@ class StewardTest(CollabCase):
 
     def test_web_steward_append_updates_scope_lane_and_wakes_steward(self):
         from covey.app import project_loop
+        self.assertIn("steward_append", web_sync.KINDS)
+        self.assertLessEqual(len("steward_append"), 16)
         sw = projects.create(self.state, projects.new_record(chat_id=CHAT, name="排期幕僚长"))[0]
         projects.update(self.state, sw["id"], lambda r: r.update(coordinating={PID: "sig"}, lane="side"))
         projects.set_lane(self.state, self.pid, "main")
 
-        def run_append(project_key, payload):
-            return self.sync.ops.run({"op_id": "ap1", "kind": "steward_append", "project_key": project_key, "payload": payload})
+        # 走真实 web_sync.inbox_once 链路：确认触发 collector.mark("projects") 与 patch_project 即时刷新
+        self.sync.push_once()
+        marked, patched = [], []
+        orig_mark = self.sync.collector.mark
+        orig_patch = self.sync.patch_project
+        self.sync.collector.mark = lambda part: (marked.append(part), orig_mark(part))[1]
+        self.sync.patch_project = lambda key: (patched.append(key), orig_patch(key))[1]
+        self.web.op("steward_append", len(self.web.outbox) + 1, "ap-sync", project=sw["id"], targets=[self.pid], note="正常推进")
+        self.sync.inbox_once()
+        self.assertEqual(self.acked(), ("done", "已追加跟进：「看板」"))
+        self.assertIn("projects", marked)
+        self.assertEqual(patched, [sw["id"]])
+        pushed = [item["data"] for item in self.web.items("project") if item["key"] == sw["id"]][-1]
+        self.assertEqual(set(pushed["coordinating"]), {PID, self.pid})
+        self.assertEqual(pushed["coordinating_count"], 2)
+        self.assertEqual(pushed["lane"], "main")
 
-        # 正常追加单个主线专项：更新名单、升级主线、写入唤醒回执
-        self.assertEqual(run_append(sw["id"], {"targets": [self.pid], "note": "正常推进"}), ("done", "已追加跟进：「看板」"))
         updated = projects.read_record(self.state, sw["id"])
         self.assertEqual(set(updated["coordinating"]), {PID, self.pid})
         self.assertEqual(updated["lane"], "main")
@@ -223,6 +237,9 @@ class StewardTest(CollabCase):
         self.assertEqual(receipt["kind"], "owner_choice")
         self.assertIn(self.pid, receipt["text"])
         self.assertIn("正常推进", receipt["text"])
+
+        def run_append(project_key, payload):
+            return self.sync.ops.run({"op_id": "ap1", "kind": "steward_append", "project_key": project_key, "payload": payload})
 
         # 重复追加、非预置说明、已占用、非在做、非幕僚长、非主人都应拒绝
         extra = projects.create(self.state, projects.new_record(chat_id=CHAT, name="新项"))[0]
