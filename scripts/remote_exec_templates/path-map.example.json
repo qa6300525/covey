@@ -1,0 +1,37 @@
+{
+  "version": 1,
+  "mac": {
+    "data_home": "/Users/user/covey-data",
+    "state_dir": "/Users/user/covey-data/harness-cli_demo",
+    "home_dir": "/Users/user",
+    "node_name": "mac"
+  },
+  "rubrics": {
+    "data_home": "/home/user/covey-data",
+    "state_dir": "/home/user/covey-data/harness-cli_demo",
+    "home_dir": "/home/user",
+    "node_name": "rubrics"
+  },
+  "path_pairs": [
+    {
+      "mac": "/Users/user/Documents/ChatGPT/covey",
+      "rubrics": "/home/user/repos/covey"
+    },
+    {
+      "mac": "/Users/user/Documents/analytics",
+      "rubrics": "/home/user/repos/analytics"
+    },
+    {
+      "mac": "/Users/user/.agents/skills",
+      "rubrics": "/home/user/.agents/skills"
+    },
+    {
+      "mac": "/Users/user/.cache/rlcr",
+      "rubrics": "/home/user/.cache/rlcr"
+    }
+  ],
+  "preserve_keys": [
+    "remote_root",
+    "source_state"
+  ]
+}
