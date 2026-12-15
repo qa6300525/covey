@@ -659,6 +659,74 @@ class UnifiedSubagentsTests(unittest.TestCase):
                     self.assertEqual(reopened[0]["status"], "running")
                     self.assertEqual(persisted_reopened["status"], "running")
 
+    def test_same_second_post_settle_token_append_stays_interrupted_while_same_second_new_start_reopens(self):
+        """Without integer-second timestamp comparisons: even when settlement and the next rollout write
+        fall inside the exact same integer second (and whether or not a web sync happened before
+        settlement), late token_count stays interrupted while a genuine new task_started reopens."""
+        from datetime import datetime, timezone
+
+        second = 1800000000
+
+        def _ts(fraction: float) -> str:
+            return datetime.fromtimestamp(second + fraction, timezone.utc).isoformat()
+
+        for synced_before in (False, True):
+            for mode in ("late_token", "new_start"):
+                with self.subTest(synced_before=synced_before, mode=mode):
+                    topic = f"topic_same_sec_{int(synced_before)}_{mode}"
+                    parent = f"p-same-sec-{int(synced_before)}-{mode}"
+                    child = f"c-same-sec-{int(synced_before)}-{mode}"
+                    inter, ctx, job = _make_interaction(self.state, "codex", topic)
+                    job.session_id = parent
+                    rollout = self.state / f"rollout-{child}.jsonl"
+                    rows = [
+                        {"type": "session_meta", "payload": {
+                            "id": child, "parent_thread_id": parent, "thread_source": "subagent"}},
+                        {"timestamp": _ts(0.10), "type": "event_msg",
+                         "payload": {"type": "task_started", "turn_id": "old-turn"}},
+                    ]
+                    rollout.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+                    meta = core_subagents._read_session_meta(rollout)
+
+                    def _running_event():
+                        inter.structured_harness_event(
+                            ctx, job, "agent_state",
+                            {"id": child, "status": "running", "started_at": second}, None,
+                        )
+
+                    with patch.object(core_subagents, "_scan_codex_subagents",
+                                      return_value=({parent: [meta]}, {child: meta})):
+                        _running_event()
+                        if synced_before:
+                            mid_cards, _ = core_subagents.sync_topic_subagents(self.state, topic, [parent])
+                            self.assertEqual(mid_cards[0]["status"], "running")
+                            _running_event()
+                        with patch.object(core_subagents.time, "time", return_value=second + 0.30):
+                            inter.structured_harness_event(ctx, job, "trace_finished", {}, None)
+                        settled = core_subagents.list_persisted(self.state, topic)[0]
+                        self.assertEqual(settled["status"], "interrupted")
+                        self.assertEqual(settled["ended_at"], second)
+
+                        with rollout.open("a", encoding="utf-8") as fh:
+                            if mode == "late_token":
+                                fh.write(json.dumps({
+                                    "timestamp": _ts(0.70), "type": "event_msg",
+                                    "payload": {"type": "token_count", "info": {"total_token_usage": {"input_tokens": 12}}},
+                                }) + "\n")
+                            else:
+                                fh.write(json.dumps({
+                                    "timestamp": _ts(0.70), "type": "event_msg",
+                                    "payload": {"type": "task_started", "turn_id": "new-turn"},
+                                }) + "\n")
+                        core_subagents.invalidate_topic_cache(self.state, topic)
+                        cards, _ = core_subagents.sync_topic_subagents(self.state, topic, [parent])
+                        after = core_subagents.list_persisted(self.state, topic)[0]
+                        if mode == "late_token":
+                            self.assertEqual((cards[0]["status"], after["status"]), ("interrupted", "interrupted"))
+                            self.assertEqual(after["tokens"]["input"], 12)
+                        else:
+                            self.assertEqual((cards[0]["status"], after["status"]), ("running", "running"))
+
 
 if __name__ == "__main__":
     unittest.main()
