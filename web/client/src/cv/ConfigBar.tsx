@@ -194,6 +194,7 @@ export const ConfigBar: React.FC<{
   const remote = remoteAllowed ? remoteWs?.exec_node : undefined;
   const label: string = [
     remote ? `模型在${nodeInfo.label}` : shownWorkspace ? `工作区 ${shownWorkspace}` : '',
+    remote && shownWorkspace && shownWorkspace !== remote ? `工作区 ${shownWorkspace}` : '',
     model ? `${model.harness_title} · ${model.label}` : engineText(topic),
   ].filter(Boolean).join(' · ');
 

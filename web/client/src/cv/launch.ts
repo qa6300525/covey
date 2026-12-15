@@ -76,6 +76,48 @@ export function remoteHarnessesOf(ws: LaunchWorkspace | undefined): string[] {
   return Array.isArray(ws.harnesses) ? ws.harnesses : ['agy', 'claude', 'codex'];
 }
 
+export interface RemoteExecNodeGroup {
+  /** exec_node 名称（如 'mac'、'win-pc'） */
+  node: string;
+  /** 该远端执行节点下的全部已登记工作区/工作目录 */
+  workspaces: LaunchWorkspace[];
+  /** 切换到该节点时默认选中的工作区：优先取同名工作区（如 name === 'mac'），否则取首个 */
+  defaultWorkspace: LaunchWorkspace;
+  /** 该节点的在线态：任一工作区为 true 视为在线，全为 false 视为离线，否则 undefined */
+  online: boolean | undefined;
+}
+
+/** 按 exec_node 聚合远端工作区：使「执行位置」行每个远端节点只占一个按钮，其下目录交给「工作目录」选择器 */
+export function remoteExecNodes(workspaces: readonly LaunchWorkspace[]): RemoteExecNodeGroup[] {
+  const byNode = new Map<string, LaunchWorkspace[]>();
+  for (const w of workspaces) {
+    if (!w.exec_node) continue;
+    const list = byNode.get(w.exec_node);
+    if (list) list.push(w);
+    else byNode.set(w.exec_node, [w]);
+  }
+  const out: RemoteExecNodeGroup[] = [];
+  for (const [node, list] of byNode.entries()) {
+    const defaultWorkspace = list.find((w) => w.name === node) ?? list[0];
+    const online = list.some((w) => w.exec_online === true)
+      ? true
+      : list.every((w) => w.exec_online === false)
+        ? false
+        : undefined;
+    out.push({ node, workspaces: list, defaultWorkspace, online });
+  }
+  return out;
+}
+
+/** 返回当前执行位置下可选的工作区/工作目录列表：本机取无 exec_node 的目录，远端取同 exec_node 的全部目录 */
+export function workspacesForExecNode(
+  workspaces: readonly LaunchWorkspace[],
+  execNode: string | undefined,
+): LaunchWorkspace[] {
+  if (!execNode) return workspaces.filter((w) => !w.exec_node);
+  return workspaces.filter((w) => w.exec_node === execNode);
+}
+
 /** 规则 4：换工作区 */
 export function pickWorkspace(d: LaunchData, sel: Sel, name: string): Sel {
   const ws: LaunchWorkspace | undefined = workspaceOf(d, name);

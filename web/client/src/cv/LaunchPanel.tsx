@@ -15,8 +15,10 @@ import {
   pickProvider,
   pickWorkspace,
   providerOptions,
+  remoteExecNodes,
   remoteHarnessesOf,
   summaryTags,
+  workspacesForExecNode,
   type LaunchBox,
   type LaunchNodeOption,
 } from './launch';
@@ -103,18 +105,29 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
   const selectedNodeKey: string = box.selectedNodeKey ?? (box.peerUrl ?? 'local');
   const selectedNode: LaunchNodeOption | undefined = nodeChoices.find((n) => n.key === selectedNodeKey);
   const workspaceList: LaunchWorkspace[] = box.activeWorkspaces ?? data.workspaces;
-  const remote = workspaceList.filter((w) => w.exec_node);
+  const remoteGroups = useMemo(() => remoteExecNodes(workspaceList), [workspaceList]);
   const current = workspaceList.find((w) => w.name === sel.workspace);
   const allowedRemote = current?.exec_node ? remoteHarnessesOf(current) : [];
   const unsupportedHarnesses = current?.exec_node
     ? harnesses.filter((h) => !allowedRemote.includes(h.value)).map((h) => h.text)
     : [];
-  const local = workspaceList.filter((w) => !w.exec_node);
+  const local = useMemo(() => workspacesForExecNode(workspaceList, undefined), [workspaceList]);
   const localDefault = local.find((w) => w.name === data.preselect.workspace) ?? local[0];
   const chooseWorkspace = (name: string) => box.edit((d, s) => pickWorkspace(d, s, name));
+  const activePlaceWorkspaces = useMemo(
+    () => workspacesForExecNode(workspaceList, current?.exec_node),
+    [workspaceList, current?.exec_node],
+  );
   const workspaceOptions: CustomSelectOption[] = useMemo(
     () =>
-      workspaceList.filter((w) => !w.exec_node).map((w) => {
+      activePlaceWorkspaces.map((w) => {
+        if (current?.exec_node) {
+          const isDefaultRoot = w.name === current.exec_node && activePlaceWorkspaces.length > 1;
+          return {
+            value: w.name,
+            text: isDefaultRoot ? `${w.name}（默认目录）` : w.name,
+          };
+        }
         const cleanName = selectedNode?.isPeer
           ? displayWorkspaceForNode(w.name, { isPeer: true, label: selectedNode.shortLabel })
           : w.name;
@@ -123,7 +136,7 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
           text: w.device ? `${cleanName}（${w.device}）` : cleanName,
         };
       }),
-    [workspaceList, selectedNode?.isPeer, selectedNode?.shortLabel],
+    [activePlaceWorkspaces, current?.exec_node, selectedNode?.isPeer, selectedNode?.shortLabel],
   );
   const nodeHealthOf = (n: LaunchNodeOption): ModelHealthBadge =>
     n.online
@@ -216,7 +229,7 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
           </div>
         )}
 
-        {place && remote.length > 0 ? (
+        {place && remoteGroups.length > 0 ? (
           <div className="mp-row mp-exec">
             <div className="mp-field grow">
               <span className="mp-label">执行位置</span>
@@ -229,20 +242,24 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
                     {selectedNode?.isPeer ? selectedNode.shortLabel : '本机'}
                   </button>
                 )}
-                {remote.map((w) => (
-                  <button key={w.name} type="button" role="radio" aria-checked={sel.workspace === w.name}
-                    className={`mp-seg-btn${sel.workspace === w.name ? ' on' : ''}`}
-                    disabled={box.phase === 'sending' || !w.exec_online}
-                    onClick={() => chooseWorkspace(w.name)}>
-                    远端 · {w.exec_node}{w.name !== w.exec_node ? ` / ${w.name}` : ''}
-                    {w.exec_online === false ? '（离线）' : !w.exec_online ? '（状态未知）' : ''}
-                  </button>
-                ))}
+                {remoteGroups.map((g) => {
+                  const active = current?.exec_node === g.node;
+                  return (
+                    <button key={g.node} type="button" role="radio" aria-checked={active}
+                      className={`mp-seg-btn${active ? ' on' : ''}`}
+                      disabled={box.phase === 'sending' || !g.online}
+                      onClick={() => { if (!active) chooseWorkspace(g.defaultWorkspace.name); }}>
+                      远端 · {g.node}
+                      {g.online === false ? '（离线）' : !g.online ? '（状态未知）' : ''}
+                    </button>
+                  );
+                })}
               </div>
             </div>
             {current?.exec_node && (
               <div className="mp-exec-note" role="status">
-                模型在{selectedNode?.shortLabel ?? '主节点'}，文件读写和命令在 <strong>{current.exec_node}</strong>。
+                模型在{selectedNode?.shortLabel ?? '主节点'}，文件读写和命令在 <strong>{current.exec_node}</strong>
+                {current.name !== current.exec_node ? `（工作目录：${current.name}）` : ''}。
                 {!allowedRemote.length
                   ? '当前没有可用的 Harness（请检查 exec_targets.json 配置）。'
                   : unsupportedHarnesses.length > 0
@@ -411,14 +428,14 @@ export const LaunchPanel: React.FC<{ box: PanelBox; className?: string; foot?: R
         {/* 附加配置区（普通话题：工作区、运行方式、工作模式、脱敏） */}
         {modes.length || place || m?.redaction ? (
           <div className="mp-extras">
-            {place && !current?.exec_node ? (
+            {place && workspaceOptions.length > 0 ? (
               <div className="mp-extra-item">
-                <span className="mp-label">工作区</span>
+                <span className="mp-label">{current?.exec_node ? '工作目录' : '工作区'}</span>
                 <CustomSelect
-                  label="工作区"
+                  label={current?.exec_node ? '工作目录' : '工作区'}
                   compact
                   searchable
-                  searchPlaceholder="搜索工作区…"
+                  searchPlaceholder={current?.exec_node ? '搜索远端工作目录…' : '搜索工作区…'}
                   options={workspaceOptions}
                   value={sel.workspace}
                   onPick={chooseWorkspace}
