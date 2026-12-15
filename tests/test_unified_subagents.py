@@ -1335,6 +1335,58 @@ class UnifiedSubagentsTests(unittest.TestCase):
                             rec_end = core_subagents.list_persisted(state, topic)[0]
                             self.assertEqual((rec_end["status"], rec_end["run_epoch"], rec_end["conclusion"]), ("failed", 1, ""))
 
+    def test_rollout_only_subagent_advances_on_proven_next_turn_regardless_of_sync_timing(self):
+        """Regression for rollout-only multi-turn progression (rollout_only_next_turn_review):
+        turn-A finishes normally in rollout, then turn-B with a distinct turn_id starts and aborts
+        (or completes). Syncing at each step must advance completed -> running -> interrupted
+        (matching first-sync-after-both), while lagging A-only snapshots still cannot overwrite B."""
+        from datetime import datetime, timezone
+
+        def _event(at: float, kind: str, turn_id: str):
+            return {
+                "timestamp": datetime.fromtimestamp(at, timezone.utc).isoformat(),
+                "type": "event_msg",
+                "payload": {"type": kind, "turn_id": turn_id},
+            }
+
+        for mode in ("sync_each_step", "sync_after_a_and_b_end", "first_sync_after_both"):
+            for b_end_kind, expected_end in (("turn_aborted", "interrupted"), ("task_complete", "completed")):
+                with self.subTest(mode=mode, b_end_kind=b_end_kind), tempfile.TemporaryDirectory() as tmp:
+                    state = Path(tmp)
+                    topic, parent, child = "t-ro-next", "p-ro-next", "c-ro-next"
+                    rollout = state / "rollout-child.jsonl"
+
+                    def _append(*rows):
+                        with rollout.open("a", encoding="utf-8") as fh:
+                            for r in rows:
+                                fh.write(json.dumps(r) + "\n")
+
+                    def _sync():
+                        core_subagents.invalidate_topic_cache(state, topic)
+                        cards, _ = core_subagents.sync_topic_subagents(state, topic, [parent])
+                        saved = core_subagents.list_persisted(state, topic)[0]
+                        self.assertEqual(cards[0]["status"], saved["status"])
+                        return saved["status"], saved["run_epoch"]
+
+                    _append(
+                        {"type": "session_meta", "payload": {
+                            "id": child, "parent_thread_id": parent, "thread_source": "subagent"}},
+                        _event(100, "task_started", "A"),
+                        _event(101, "task_complete", "A"),
+                    )
+                    meta = core_subagents._read_session_meta(rollout)
+                    with patch.object(core_subagents, "_scan_codex_subagents", return_value=({parent: [meta]}, {child: meta})):
+                        if mode in ("sync_each_step", "sync_after_a_and_b_end"):
+                            self.assertEqual(_sync(), ("completed", 0))
+                        _append(_event(110, "task_started", "B"))
+                        if mode == "sync_each_step":
+                            self.assertEqual(_sync(), ("running", 1))
+                        _append(_event(111, b_end_kind, "B"))
+                        end_status, end_epoch = _sync()
+                        self.assertEqual(end_status, expected_end)
+                        if mode in ("sync_each_step", "sync_after_a_and_b_end"):
+                            self.assertEqual(end_epoch, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

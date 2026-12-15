@@ -1647,8 +1647,44 @@ def _merge_rollout_record(
         )
 
         min_runs = int(cur.get("rollout_min_runs") or 0)
+        cur_runs = int(cur.get("rollout_runs") or 0)
+        cur_rollout_tids = set(cur.get("rollout_task_turn_ids") or ())
+        pos_by_tid = {t: idx for idx, t in enumerate(parsed_turn_ids)}
+        rollout_tid_pos = pos_by_tid.get(rollout_tid, -1) if rollout_tid else -1
+        cur_epoch_tids = {t for t, ep in turn_epochs.items() if int(ep) == cur_epoch}
+        after_cur_epoch_turn = (
+            bool(cur_epoch_tids)
+            and rollout_tid_pos >= 0
+            and any(t in pos_by_tid and pos_by_tid[t] < rollout_tid_pos for t in cur_epoch_tids)
+        )
+        is_explicit_close = cur.get("end_reason") == "close_agent"
+        close_cleared = (not is_explicit_close) or (settled_exact > 0.0 and last_started_at > settled_exact)
+        rollout_tid_is_fresh = (
+            bool(rollout_tid)
+            and rollout_tid not in closed_set
+            and rollout_tid not in turn_epochs
+            and rollout_tid not in known
+            and rollout_tid not in cur_rollout_tids
+        )
+        # Distinct from lagging old-turn rollouts: after a normal terminal turn, a rollout proves a
+        # genuine next turn only when it introduces an unseen turn_id strictly after the current
+        # epoch's turn_id (or advances run count past a previously synced unnumbered rollout turn).
+        has_proven_next_turn = (
+            cur_status in TERMINAL_STATUSES
+            and not is_fallback_settled
+            and close_cleared
+            and rollout_tid_is_fresh
+            and parsed_runs > max(cur_runs, min_runs)
+            and (
+                after_cur_epoch_turn
+                or (not cur_epoch_tids and cur.get("source") == "rollout" and cur_runs > 0)
+            )
+        )
+
         if rollout_tid and rollout_tid in turn_epochs:
             rollout_epoch = int(turn_epochs[rollout_tid])
+        elif has_proven_next_turn:
+            rollout_epoch = cur_epoch + 1
         elif has_new_start or has_new_finished_turn:
             rollout_epoch = cur_epoch
         elif cur_epoch > 0 and min_runs > 0 and parsed_runs <= min_runs:
@@ -1665,7 +1701,7 @@ def _merge_rollout_record(
             parsed_status,
             cur_epoch=cur_epoch,
             incoming_epoch=rollout_epoch,
-            is_resumed=has_new_finished_turn,
+            is_resumed=(has_new_finished_turn or has_proven_next_turn),
             cur_active_turn=cur_active_turn,
             incoming_turn_id=rollout_tid,
             closed_turn_ids=closed_set,
@@ -1768,8 +1804,9 @@ def _merge_rollout_record(
             rec["_turn_epochs"] = turn_epochs
         if closed_turns:
             rec["_closed_turn_ids"] = closed_turns
-        if min_runs and (preserve_cur_view or eff_epoch > 0):
-            rec["rollout_min_runs"] = min_runs
+        eff_min_runs = max(min_runs, cur_runs, 1) if (eff_epoch > cur_epoch) else min_runs
+        if eff_min_runs and (preserve_cur_view or eff_epoch > 0):
+            rec["rollout_min_runs"] = eff_min_runs
         if keep_cur and cur.get("end_reason"):
             rec["end_reason"] = str(cur["end_reason"])
             rec["settled_rollout_turn_ids"] = list(known)
