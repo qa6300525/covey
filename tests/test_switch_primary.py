@@ -92,6 +92,21 @@ class BidirectionalPrimarySwitchTest(unittest.TestCase):
             state / "topics" / "topic-covey" / "history.jsonl",
             '{"role":"user","text":"hello from /Users/user/Documents/ChatGPT/covey"}\n',
         )
+        _write_text(state / "topics" / "topic-covey" / "incoming_media" / "shot.png", "PNGDATA")
+        _write_json(state / "topics" / "topic-covey" / "councils" / "c1.json", {"id": "c1", "messages": ["hi"]})
+        _write_text(state / "topics" / "topic-covey" / "handoff" / "transcript-r1.md", "# Transcript\n")
+        # Cross-host native session pointers & sidecars (MUST be excluded/purged, never break resume!)
+        _write_text(state / "topics" / "topic-covey" / "codex_session_id", "019b-mac-codex-sid\n")
+        _write_text(state / "topics" / "topic-covey" / "codex_session_id.revision", "3\n")
+        _write_text(state / "topics" / "topic-covey" / "claude_session_id", "mac-claude-sid\n")
+        _write_text(state / "topics" / "topic-covey" / "agy_session_id", "mac-agy-sid\n")
+        _write_text(state / "topics" / "topic-covey" / "maso_session", "mac-maso-sid\n")
+        _write_json(state / "topics" / "topic-covey" / "rewind-next.json", {"checkpoint": "abc"})
+        _write_json(state / "topics" / "topic-covey" / "compaction-next.json", {"reason": "manual"})
+        _write_json(state / "topics" / "topic-covey" / "handoff" / "rollover.json", {"session_id": "mac-sid"})
+        _write_json(state / "native-session-guards" / "g1.json", {"blocked": True})
+        _write_json(state / "system-rules-sessions" / "s1.json", {"sent": True})
+
         _write_json(state / "topics" / "topic-analytics" / "topic.json", {
             "topic_id": "topic-analytics",
             "workspace_name": "analytics",
@@ -99,6 +114,24 @@ class BidirectionalPrimarySwitchTest(unittest.TestCase):
             "harness_id": "codex",
         })
         _write_text(state / "topics" / "topic-analytics" / "history.jsonl", '{"role":"user","text":"run"}\n')
+
+        # Conversation cards, diffs, butler asks, collab, subagent records (excluding subagents/runs/)
+        _write_json(state / "answer-cards" / "answer-1.json", {"job_key": "j1", "cards": ["c"]})
+        _write_json(state / "fold-cards" / "fold-1.json", {"folded": True})
+        _write_text(state / "job-diffs" / "j1" / "diff.md", "```diff\n+ok\n```\n")
+        _write_json(state / "job-diffs" / "j1" / "diff.json", {"files": 1})
+        _write_json(state / "councils" / "top-c1.json", {"id": "top-c1"})
+        _write_json(state / "butler-asks" / "ask-1.json", {"ask": "confirm"})
+        _write_json(state / "collab" / "col-1.json", {"id": "col-1", "state": "done"})
+        _write_json(state / "artifact-drive" / "art-1.json", {"status": "ok"})
+        _write_json(state / "subagents" / "sub-1.json", {"thread_id": "sub-1", "name": "reviewer"})
+        _write_json(state / "subagents" / "sub-1.turns.json", {"turns": [{"text": "LGTM"}]})
+        _write_text(state / "subagents" / "runs" / "scratch.txt", "scratch-must-not-copy")
+        _write_json(state / "usage-report" / "latest.json", {"v": 1})
+        _write_json(state / "topic-links.json", {"links": []})
+        _write_json(state / "project-slash.json", {"cmds": []})
+        _write_json(state / "avatars.json", {"items": {}})
+        _write_json(state / "assist-state.json", {"ok": True})
 
         # Projects WITH library attachments (backup.py skips library/, switch MUST include it!)
         _write_json(state / "projects" / "proj-1.json", {
@@ -154,9 +187,23 @@ class BidirectionalPrimarySwitchTest(unittest.TestCase):
         _write_text(state / "web" / "inbox.jsonl", '{"op":"op-9"}\n')
         _write_json(state / "web" / "fetched.json", {"files": ["/Users/user/covey-data/harness-cli_demo/web/f1"]})
         _write_json(state / "web" / "logins.json", {"sessions": []})
+        _write_json(state / "web" / "archived.json", {"schema_version": 1, "chats": {}})
+        _write_json(state / "web" / "ended.json", {"c1": {"t1": {"job": 1}}})
+        _write_json(state / "web" / "images.json", {
+            "ids": {"img1": [0, 0, 1]},
+            "files": {
+                "/Users/user/covey-data/harness-cli_demo/topics/topic-covey/incoming_media/shot.png": [7, 1, "img1"]
+            },
+        })
+        _write_json(state / "web" / "launches" / "op-1.json", {
+            "op_id": "op-1",
+            "workdir": "/Users/user/Documents/ChatGPT/covey",
+        })
         _write_text(state / "web" / "web-openapi.key", "secret-never-copy")
         _write_text(state / "web" / "cache-blob-0001.json", '{"cache":true}')
         _write_text(state / "web" / "repo" / "node_modules" / "pkg" / "index.js", "module.exports = 1;")
+        _write_text(state / "topics" / "topic-covey" / "._topic.json", "appledouble")
+        _write_text(state / ".DS_Store", "finder")
 
         # Strictly forbidden runtime/temp/backup/lock entries
         _write_text(state / "tmp" / "huge.bin", "temp")
@@ -203,7 +250,7 @@ class BidirectionalPrimarySwitchTest(unittest.TestCase):
         self.assertGreater(fwd["copied_files"], 15)
         self.assertGreater(fwd["rewrite"]["total_replacements"], 10)
 
-        # Verify backup.py omissions + library + web ledgers arrived on rubrics
+        # Verify backup.py omissions + library + conversation/diff/subagent + web ledgers arrived on rubrics
         for must_exist in (
             "schedules/daily.json",
             "scheduled-topics.json",
@@ -212,20 +259,44 @@ class BidirectionalPrimarySwitchTest(unittest.TestCase):
             "revisits/r1.json",
             "main-thread/req-1.json",
             "projects/proj-1/library/spec.md",
+            "topics/topic-covey/history.jsonl",
+            "topics/topic-covey/incoming_media/shot.png",
+            "topics/topic-covey/councils/c1.json",
+            "topics/topic-covey/handoff/transcript-r1.md",
+            "answer-cards/answer-1.json",
+            "fold-cards/fold-1.json",
+            "job-diffs/j1/diff.md",
+            "job-diffs/j1/diff.json",
+            "councils/top-c1.json",
+            "butler-asks/ask-1.json",
+            "collab/col-1.json",
+            "artifact-drive/art-1.json",
+            "subagents/sub-1.json",
+            "subagents/sub-1.turns.json",
+            "usage-report/latest.json",
+            "topic-links.json",
+            "project-slash.json",
+            "avatars.json",
+            "assist-state.json",
             "web/sent.json",
             "web/inbox.json",
             "web/inbox.jsonl",
             "web/fetched.json",
             "web/logins.json",
+            "web/archived.json",
+            "web/ended.json",
+            "web/images.json",
+            "web/launches/op-1.json",
         ):
             self.assertTrue((self.rubrics_state / must_exist).is_file(), f"missing {must_exist}")
 
-        # Verify forbidden items strictly excluded
+        # Verify forbidden items + cross-host native session pointers strictly excluded
         for must_not_exist in (
             "tmp",
             "backups",
             "worktrees",
             "runs",
+            "subagents/runs",
             ".locks",
             "topics/.locks",
             "bridge.pid",
@@ -236,8 +307,27 @@ class BidirectionalPrimarySwitchTest(unittest.TestCase):
             "web/repo",
             "proxy/web",
             "proxy/send-as-user",
+            ".DS_Store",
+            "topics/topic-covey/._topic.json",
+            "topics/topic-covey/codex_session_id",
+            "topics/topic-covey/codex_session_id.revision",
+            "topics/topic-covey/claude_session_id",
+            "topics/topic-covey/agy_session_id",
+            "topics/topic-covey/maso_session",
+            "topics/topic-covey/rewind-next.json",
+            "topics/topic-covey/compaction-next.json",
+            "topics/topic-covey/handoff/rollover.json",
+            "native-session-guards",
+            "system-rules-sessions",
         ):
-            self.assertFalse((self.rubrics_state / must_not_exist).exists(), f"leaked forbidden {must_not_exist}")
+            self.assertFalse((self.rubrics_state / must_not_exist).exists(), f"leaked forbidden/session {must_not_exist}")
+
+        # Verify web/images.json dict key path rewrite
+        images_rubrics = json.loads((self.rubrics_state / "web" / "images.json").read_text(encoding="utf-8"))
+        self.assertIn(
+            "/home/user/covey-data/harness-cli_demo/topics/topic-covey/incoming_media/shot.png",
+            images_rubrics["files"],
+        )
 
         # Verify forward rewrite accuracy + preserve_keys untouched
         topic_rubrics = json.loads((self.rubrics_state / "topics" / "topic-covey" / "topic.json").read_text(encoding="utf-8"))
@@ -372,6 +462,44 @@ class BidirectionalPrimarySwitchTest(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(res["dirty_count"], 1)
         self.assertEqual(res["dirty"][0]["file"], "revisits/dirty.json")
+
+    def test_incremental_sync_purges_preexisting_session_pointers_and_clears_fork_sid(self) -> None:
+        pmap = sw.load_path_map(self.map_path)
+        # Add a forked topic with Mac session_id + history_path
+        _write_json(self.mac_state / "topics" / "topic-forked" / "topic.json", {
+            "topic_id": "topic-forked",
+            "workdir": "/Users/user/Documents/ChatGPT/covey",
+            "forked_from": {
+                "session_id": "old-mac-fork-sid",
+                "history_path": "/Users/user/covey-data/harness-cli_demo/topics/topic-covey/history.jsonl",
+            },
+        })
+        # Pre-seed stale session pointers in target (simulating incremental cutover without --clean-target)
+        _write_text(self.rubrics_state / "topics" / "topic-covey" / "codex_session_id", "stale-target-sid\n")
+        _write_json(self.rubrics_state / "native-session-guards" / "stale.json", {"blocked": True})
+
+        report = sw.run_sync(self.mac_state, self.rubrics_state, pmap, "mac-to-rubrics", clean_target=False)
+        self.assertGreaterEqual(report["cross_host_sessions_cleared"]["removed_files_count"], 1)
+        self.assertIn("native-session-guards", report["cross_host_sessions_cleared"]["removed_dirs"])
+        self.assertIn("topics/topic-forked/topic.json", report["cross_host_sessions_cleared"]["cleared_fork_sessions"])
+
+        forked = json.loads((self.rubrics_state / "topics" / "topic-forked" / "topic.json").read_text(encoding="utf-8"))
+        self.assertEqual(forked["forked_from"]["session_id"], "")
+        self.assertEqual(
+            forked["forked_from"]["history_path"],
+            "/home/user/covey-data/harness-cli_demo/topics/topic-covey/history.jsonl",
+        )
+
+        # Verify passes cleanly
+        v_ok = sw.check_1_files_and_hashes(self.mac_state, self.rubrics_state)
+        self.assertTrue(v_ok["ok"], json.dumps(v_ok, ensure_ascii=False, indent=2))
+        self.assertEqual(v_ok["stale_session_pointers_found"], [])
+
+        # Injecting a stale session pointer must fail Check 1
+        _write_text(self.rubrics_state / "topics" / "topic-covey" / "agy_session_id", "bad-cross-host-sid\n")
+        v_bad = sw.check_1_files_and_hashes(self.mac_state, self.rubrics_state)
+        self.assertFalse(v_bad["ok"])
+        self.assertIn("topics/topic-covey/agy_session_id", v_bad["stale_session_pointers_found"])
 
 
 if __name__ == "__main__":

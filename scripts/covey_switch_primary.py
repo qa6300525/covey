@@ -38,7 +38,9 @@ DIRECTIONS = ("mac-to-rubrics", "rubrics-to-mac")
 MIN_CODEX_VERSION = (0, 177, 0)
 _CODEX_VER_RE = re.compile(r"(\d+)\.(\d+)\.(\d+)")
 
-# Core state directories + backup.py omissions (schedules, revisits, main-thread) + projects/*/library.
+# Core state directories + backup.py omissions (schedules, revisits, main-thread) + full conversation/card/diff/subagent state.
+# Note: cross-host native CLI session guard dirs (native-session-guards, system-rules-sessions) are intentionally excluded
+# and purged on target so migrated topics/butler/leads cleanly resume via history.jsonl & handoff digests without session_id errors.
 SYNC_DIRS = (
     "topics",
     "jobs",
@@ -51,6 +53,13 @@ SYNC_DIRS = (
     "checkpoints",
     "verified-results",
     "result-files",
+    "answer-cards",
+    "fold-cards",
+    "job-diffs",
+    "councils",
+    "butler-asks",
+    "collab",
+    "artifact-drive",
     "artifact-deliveries",
     "interaction-deliveries",
     "delivery-receipts",
@@ -64,9 +73,10 @@ SYNC_DIRS = (
     "model-settings",
     "workspace-managers",
     "backend-health",
-    "native-session-guards",
-    "system-rules-sessions",
+    "subagents",
+    "usage-report",
     "proxy/contacts",
+    "web/launches",
     # Omitted by core/backup.py but mandatory for lossless primary switch:
     "schedules",
     "revisits",
@@ -88,6 +98,10 @@ SYNC_FILES = (
     "board-priority.json",
     "topic-seen.json",
     "topic-pins.json",
+    "topic-links.json",
+    "project-slash.json",
+    "avatars.json",
+    "assist-state.json",
     "digest.json",
     "welcome.json",
     "top-notices.json",
@@ -112,6 +126,9 @@ SYNC_FILES = (
     "web/inbox.jsonl",
     "web/fetched.json",
     "web/logins.json",
+    "web/archived.json",
+    "web/ended.json",
+    "web/images.json",
 )
 
 SYNC_TOP_LEVEL_GLOBS = ("pinned-*.json", "memory-*.json")
@@ -122,7 +139,6 @@ FORBIDDEN_TOP_DIRS = frozenset({
     "backups",
     "worktrees",
     "runs",
-    "subagents",
     "cards",
     ".locks",
     "event-spool",
@@ -141,6 +157,7 @@ FORBIDDEN_SUBPATHS = frozenset({
     "proxy/send-as-user",
     "scheduler/worker-failover.json",
     "launch/native-models",
+    "subagents/runs",
     "web/repo",
 })
 
@@ -155,6 +172,8 @@ FORBIDDEN_FILE_PATTERNS = (
     "*.pem",
     ".*.tmp",
     "*.tmp",
+    "._*",
+    ".DS_Store",
 )
 
 ALLOWED_WEB_FILES = frozenset({
@@ -163,6 +182,23 @@ ALLOWED_WEB_FILES = frozenset({
     "web/inbox.jsonl",
     "web/fetched.json",
     "web/logins.json",
+    "web/archived.json",
+    "web/ended.json",
+    "web/images.json",
+})
+
+ALLOWED_WEB_DIRS = frozenset({
+    "web/launches",
+})
+
+CROSS_HOST_SESSION_DIRS = frozenset({
+    "native-session-guards",
+    "system-rules-sessions",
+})
+
+CROSS_HOST_TOPIC_DROP_FILES = frozenset({
+    "rewind-next.json",
+    "compaction-next.json",
 })
 
 STATIC_HASH_EXCLUDED_REWRITE_PREFIXES = (
@@ -331,11 +367,50 @@ def rewrite_json_value(
             if k in preserve_keys:
                 out_dict[k] = v
                 continue
+            new_k = k
+            if isinstance(k, str) and ("/" in k or "\\" in k):
+                new_k, kn = rewrite_string(k, rules)
+                total += kn
             new_v, n = rewrite_json_value(v, rules, preserve_keys)
             total += n
-            out_dict[k] = new_v
+            out_dict[new_k] = new_v
         return out_dict, total
     return value, 0
+
+
+def _is_native_session_pointer_name(name: str) -> bool:
+    """Whether a filename is a host-local native CLI session pointer (or its revision/lock sidecar)."""
+    base = name
+    for suffix in (".revision", ".lock"):
+        if base.endswith(suffix):
+            base = base[: -len(suffix)]
+            break
+    return base.endswith("_session_id") or base == "maso_session"
+
+
+def is_cross_host_session_rel(rel: str) -> bool:
+    """Whether relative POSIX path is a host-local native CLI session pointer/guard unsafe across hosts.
+
+    Codex (thread/resume), Claude (--resume), and Antigravity (--conversation) all fail with
+    ``session_untouched=True`` when given a session_id whose native store does not exist on the new host,
+    preventing automatic pointer clearing. Dropping these host-local pointers while preserving 100% of
+    ``history.jsonl``, ``jobs/``, ``checkpoints/``, and ``topic.json`` activates Covey's built-in recovery
+    (recent history injection + transcript/digest handoff + full butler/lead snapshots).
+    """
+    clean = rel.replace("\\", "/").strip("/")
+    if not clean:
+        return False
+    parts = clean.split("/")
+    if parts[0] in CROSS_HOST_SESSION_DIRS:
+        return True
+    if len(parts) == 1 and _is_native_session_pointer_name(parts[0]):
+        return True
+    if parts[0] == "topics" and len(parts) == 3:
+        if _is_native_session_pointer_name(parts[2]) or parts[2] in CROSS_HOST_TOPIC_DROP_FILES:
+            return True
+    if parts[0] == "topics" and len(parts) == 4 and parts[2] == "handoff" and parts[3] == "rollover.json":
+        return True
+    return False
 
 
 def is_forbidden_rel(rel: str) -> bool:
@@ -351,8 +426,10 @@ def is_forbidden_rel(rel: str) -> bool:
     for sub in FORBIDDEN_SUBPATHS:
         if clean == sub or clean.startswith(sub + "/"):
             return True
-    if parts[0] == "web" and len(parts) > 1 and clean not in ALLOWED_WEB_FILES:
-        return True
+    if parts[0] == "web" and len(parts) > 1:
+        in_allowed_dir = any(clean == d or clean.startswith(d + "/") for d in ALLOWED_WEB_DIRS)
+        if clean not in ALLOWED_WEB_FILES and not in_allowed_dir:
+            return True
     name = parts[-1]
     for pat in FORBIDDEN_FILE_PATTERNS:
         if fnmatch.fnmatch(name, pat):
@@ -395,7 +472,7 @@ def collect_sync_files(source: Path) -> tuple[list[str], list[str]]:
     # 1) Explicit files
     for rel in SYNC_FILES:
         fp = source / rel
-        if fp.is_file() and not fp.is_symlink() and not is_forbidden_rel(rel):
+        if fp.is_file() and not fp.is_symlink() and not is_forbidden_rel(rel) and not is_cross_host_session_rel(rel):
             included.add(rel)
 
     # 2) Top-level glob files (pinned-*.json, memory-*.json)
@@ -403,7 +480,11 @@ def collect_sync_files(source: Path) -> tuple[list[str], list[str]]:
         for child in sorted(source.iterdir()):
             rel = child.name
             if child.is_file() and not child.is_symlink():
-                if any(fnmatch.fnmatch(rel, pat) for pat in SYNC_TOP_LEVEL_GLOBS) and not is_forbidden_rel(rel):
+                if (
+                    any(fnmatch.fnmatch(rel, pat) for pat in SYNC_TOP_LEVEL_GLOBS)
+                    and not is_forbidden_rel(rel)
+                    and not is_cross_host_session_rel(rel)
+                ):
                     included.add(rel)
                 elif rel not in included:
                     excluded.add(rel)
@@ -420,7 +501,7 @@ def collect_sync_files(source: Path) -> tuple[list[str], list[str]]:
             kept_dirs = []
             for d in sorted(dirs):
                 cand = f"{rel_folder}/{d}" if rel_folder != "." else d
-                if is_forbidden_rel(cand) or (Path(folder) / d).is_symlink():
+                if is_forbidden_rel(cand) or is_cross_host_session_rel(cand) or (Path(folder) / d).is_symlink():
                     excluded.add(cand + "/")
                 else:
                     kept_dirs.append(d)
@@ -428,7 +509,7 @@ def collect_sync_files(source: Path) -> tuple[list[str], list[str]]:
             for fname in sorted(files):
                 fpath = Path(folder) / fname
                 cand = f"{rel_folder}/{fname}" if rel_folder != "." else fname
-                if fpath.is_symlink() or not fpath.is_file() or is_forbidden_rel(cand):
+                if fpath.is_symlink() or not fpath.is_file() or is_forbidden_rel(cand) or is_cross_host_session_rel(cand):
                     excluded.add(cand)
                 else:
                     included.add(cand)
@@ -437,8 +518,9 @@ def collect_sync_files(source: Path) -> tuple[list[str], list[str]]:
     web_dir = source / "web"
     if web_dir.is_dir() and not web_dir.is_symlink():
         for child in sorted(web_dir.iterdir()):
-            rel = f"web/{child.name}" + ("/" if child.is_dir() else "")
-            if rel.rstrip("/") not in ALLOWED_WEB_FILES:
+            rel_plain = f"web/{child.name}"
+            rel = rel_plain + ("/" if child.is_dir() else "")
+            if rel_plain not in ALLOWED_WEB_FILES and rel_plain not in ALLOWED_WEB_DIRS:
                 excluded.add(rel)
 
     return sorted(included), sorted(excluded)
@@ -562,6 +644,57 @@ def plan_sync(source: Path, target: Path, pmap: PathMap, direction: str) -> dict
     }
 
 
+def sanitize_cross_host_sessions(target: Path, *, dry_run: bool = False) -> dict[str, Any]:
+    """Remove host-local native CLI session pointers/guards on ``target`` without touching history or records."""
+    target = target.resolve()
+    removed_files: list[str] = []
+    removed_dirs: list[str] = []
+    cleared_fork_sessions: list[str] = []
+
+    if target.is_dir():
+        for d_name in sorted(CROSS_HOST_SESSION_DIRS):
+            d_path = target / d_name
+            if d_path.exists():
+                removed_dirs.append(d_name)
+                if not dry_run:
+                    if d_path.is_dir() and not d_path.is_symlink():
+                        shutil.rmtree(d_path)
+                    else:
+                        d_path.unlink(missing_ok=True)
+
+        for folder, dirs, files in os.walk(target):
+            dirs[:] = sorted(d for d in dirs if d != ".locks" and d not in FORBIDDEN_TOP_DIRS)
+            rel_folder = Path(folder).relative_to(target).as_posix()
+            for fname in sorted(files):
+                rel = fname if rel_folder == "." else f"{rel_folder}/{fname}"
+                if is_cross_host_session_rel(rel):
+                    removed_files.append(rel)
+                    if not dry_run:
+                        (Path(folder) / fname).unlink(missing_ok=True)
+
+        topics_dir = target / "topics"
+        if topics_dir.is_dir():
+            for tf in sorted(topics_dir.glob("*/topic.json")):
+                try:
+                    parsed = json.loads(tf.read_text(encoding="utf-8-sig"))
+                except (OSError, ValueError):
+                    continue
+                ff = parsed.get("forked_from") if isinstance(parsed, dict) else None
+                if isinstance(ff, dict) and ff.get("session_id"):
+                    rel = tf.relative_to(target).as_posix()
+                    cleared_fork_sessions.append(rel)
+                    if not dry_run:
+                        ff["session_id"] = ""
+                        serialized = json.dumps(parsed, ensure_ascii=False, indent=2) + "\n"
+                        _atomic_write_bytes(tf, serialized.encode("utf-8"))
+
+    return {
+        "removed_files_count": len(removed_files),
+        "removed_dirs": removed_dirs,
+        "cleared_fork_sessions": cleared_fork_sessions,
+    }
+
+
 def run_sync(
     source: Path,
     target: Path,
@@ -592,6 +725,7 @@ def run_sync(
         copied_bytes += _copy_state_file(source / rel, target / rel)
 
     rewrite_report = rewrite_directory(target, pmap, direction, dry_run=False)
+    session_reset = sanitize_cross_host_sessions(target, dry_run=False)
     return {
         "direction": direction,
         "dry_run": False,
@@ -601,6 +735,7 @@ def run_sync(
         "copied_bytes": copied_bytes,
         "excluded_count": len(excluded),
         "rewrite": rewrite_report,
+        "cross_host_sessions_cleared": session_reset,
     }
 
 
@@ -623,12 +758,17 @@ def _scan_dirty_json_value(
         for k, v in value.items():
             if k in preserve_keys:
                 continue
+            if isinstance(k, str) and ("/" in k or "\\" in k):
+                for prefix, pat in patterns:
+                    if pat.search(k):
+                        hits.append({"pointer": f"{pointer}[key:{k[:80]}]", "prefix": prefix, "sample": k[:160]})
+                        break
             hits.extend(_scan_dirty_json_value(v, patterns, preserve_keys, f"{pointer}.{k}"))
     return hits
 
 
 def check_1_files_and_hashes(source: Path, target: Path) -> dict[str, Any]:
-    """Check 1: verify file counts, SHA-256 of unrewritten files, and zero forbidden leftovers."""
+    """Check 1: verify file counts, SHA-256 of unrewritten files, zero forbidden/session leftovers, and memory hashes."""
     source = source.resolve()
     target = target.resolve()
     expected_rels, _ = collect_sync_files(source)
@@ -653,6 +793,7 @@ def check_1_files_and_hashes(source: Path, target: Path) -> dict[str, Any]:
                 verified_static += 1
 
     forbidden_found: list[str] = []
+    stale_session_pointers: list[str] = []
     if target.is_dir():
         for folder, dirs, files in os.walk(target):
             rel_folder = Path(folder).relative_to(target).as_posix()
@@ -661,22 +802,41 @@ def check_1_files_and_hashes(source: Path, target: Path) -> dict[str, Any]:
                 if is_forbidden_rel(cand):
                     forbidden_found.append(cand + "/")
                     dirs.remove(d)
+                elif is_cross_host_session_rel(cand):
+                    stale_session_pointers.append(cand + "/")
+                    dirs.remove(d)
             for fname in files:
                 cand = fname if rel_folder == "." else f"{rel_folder}/{fname}"
                 if is_forbidden_rel(cand):
                     forbidden_found.append(cand)
+                elif is_cross_host_session_rel(cand):
+                    stale_session_pointers.append(cand)
 
     src_topics = len([p for p in (source / "topics").iterdir() if p.is_dir() and p.name != ".locks"]) if (source / "topics").is_dir() else 0
     dst_topics = len([p for p in (target / "topics").iterdir() if p.is_dir() and p.name != ".locks"]) if (target / "topics").is_dir() else 0
     src_projects = len([p for p in (source / "projects").glob("*.json")]) if (source / "projects").is_dir() else 0
     dst_projects = len([p for p in (target / "projects").glob("*.json")]) if (target / "projects").is_dir() else 0
+    src_histories = len(list((source / "topics").glob("*/history.jsonl"))) if (source / "topics").is_dir() else 0
+    dst_histories = len(list((target / "topics").glob("*/history.jsonl"))) if (target / "topics").is_dir() else 0
+
+    memory_sha256: dict[str, dict[str, Any]] = {}
+    for m_rel in ("memory/global.json", "principles.json"):
+        s_fp = source / m_rel
+        d_fp = target / m_rel
+        if s_fp.is_file():
+            s_h = _sha256_file(s_fp)
+            d_h = _sha256_file(d_fp) if d_fp.is_file() else ""
+            memory_sha256[m_rel] = {"source": s_h, "target": d_h, "match": s_h == d_h}
 
     ok = (
         not missing
         and not hash_mismatches
         and not forbidden_found
+        and not stale_session_pointers
         and src_topics == dst_topics
         and src_projects == dst_projects
+        and src_histories == dst_histories
+        and all(item["match"] for item in memory_sha256.values())
     )
     return {
         "ok": ok,
@@ -684,10 +844,13 @@ def check_1_files_and_hashes(source: Path, target: Path) -> dict[str, Any]:
         "verified_static_sha256": verified_static,
         "verified_rewritable_present": verified_rewritable,
         "topics": {"source": src_topics, "target": dst_topics},
+        "history_jsonl": {"source": src_histories, "target": dst_histories},
         "projects": {"source": src_projects, "target": dst_projects},
+        "memory_sha256": memory_sha256,
         "missing": missing[:30],
         "hash_mismatches": hash_mismatches[:30],
         "forbidden_found": forbidden_found[:30],
+        "stale_session_pointers_found": stale_session_pointers[:30],
     }
 
 
@@ -814,6 +977,7 @@ def check_4_relay_nodes(
 
     base = relay_url.strip().rstrip("/")
     kf = key_file
+    direct = False
     if web_config is not None and web_config.is_file():
         cfg = json.loads(web_config.read_text(encoding="utf-8-sig"))
         if not base:
@@ -821,6 +985,7 @@ def check_4_relay_nodes(
         if kf is None and cfg.get("key_file"):
             raw_kf = Path(str(cfg["key_file"])).expanduser()
             kf = raw_kf if raw_kf.is_absolute() else (web_config.parent / raw_kf)
+        direct = bool(cfg.get("direct"))
     if not base or kf is None:
         return {"ok": False, "skipped": False, "error": "缺少 relay_url 或 key_file（可传 --web-config 或 --skip-relay）"}
 
@@ -832,7 +997,19 @@ def check_4_relay_nodes(
         method="GET",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        if direct:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            resp_ctx = opener.open(req, timeout=timeout)
+        else:
+            try:
+                resp_ctx = urllib.request.urlopen(req, timeout=timeout)
+            except urllib.error.HTTPError as http_exc:
+                if http_exc.code == 407:
+                    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+                    resp_ctx = opener.open(req, timeout=timeout)
+                else:
+                    raise
+        with resp_ctx as resp:
             data = json.loads(resp.read().decode("utf-8") or "{}")
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         return {"ok": False, "skipped": False, "url": url, "error": str(exc)}
