@@ -612,7 +612,6 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
     ended_at = 0
     last_ordinal = 0
     turn_ids: dict[str, None] = {}
-    task_started_turn_ids: list[str] = []
     active_turn_id = ""
     status = "preparing"
     conclusion = ""
@@ -698,8 +697,6 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
                 active_turn_id = turn_id
                 status = "running"
                 ended_at = 0
-                if turn_id:
-                    task_started_turn_ids.append(turn_id)
             elif ptype == "task_complete":
                 active_turn_id = ""
                 status = "completed"
@@ -860,7 +857,6 @@ def parse_rollout(path: Path | str) -> dict[str, Any] | None:
         "ordinal": last_ordinal,
         "turn_ids": list(turn_ids),
         "active_turn_id": active_turn_id,
-        "task_started_turn_ids": task_started_turn_ids,
         "file_mtime_ns": st.st_mtime_ns,
         "file_size": st.st_size,
         "tokens": tokens,
@@ -960,8 +956,9 @@ def record_event(
         turn_id = data.get("turn_id") or data.get("turnId")
         if turn_id:
             turn_ids.append(turn_id)
-            if mapped in ACTIVE_STATUSES:
-                rec["active_turn_id"] = turn_id
+        if mapped in ACTIVE_STATUSES:
+            # An unnumbered running notification cannot be identified by a lagging log.
+            rec["event_turn_id"] = turn_id or ""
         if turn_ids:
             rec["rollout_task_turn_ids"] = list(dict.fromkeys(turn_ids))
             if mapped not in ACTIVE_STATUSES:
@@ -1181,10 +1178,11 @@ def _apply_settle_snapshot(rec: dict[str, Any], snapshot: dict[str, Any] | None)
     rec["settled_rollout_turn_ids"] = list(dict.fromkeys([
         *rec.get("rollout_task_turn_ids", ()), *snapshot.get("turn_ids", ()),
     ]))
-    # The log can still end at a start already closed by a child notification.
-    candidates = (rec.pop("active_turn_id", ""), snapshot.get("active_turn_id", ""))
-    rec["settled_turn_id"] = next(
-        (tid for tid in candidates if tid and tid not in rec.get("finished_turn_ids", ())), "")
+    # Only a log-only child can use the log to identify the current turn.
+    current = rec.pop("event_turn_id", snapshot.get("active_turn_id", ""))
+    rec["settled_turn_id"] = "" if current in rec.get("finished_turn_ids", ()) else current
+    rec["finished_turn_ids"] = rec["settled_rollout_turn_ids"]
+    rec["rollout_task_turn_ids"] = rec["settled_rollout_turn_ids"]
 
 
 def reconcile_orphan_subagents(
@@ -1377,8 +1375,8 @@ def _merge_rollout_record(
         parsed_turn_ids = parsed["turn_ids"]
         known = cur.get("settled_rollout_turn_ids") or ()
         # Historical IDs alone cannot identify the turn interrupted at settlement.
-        has_new_start = (cur.get("settled_turn_id") in known
-                         and bool(set(parsed["task_started_turn_ids"]).difference(known)))
+        active = parsed["active_turn_id"]
+        has_new_start = cur.get("settled_turn_id") in known and bool(active) and active not in known
         keep_stopped = (
             cur.get("status") == "interrupted"
             and cur.get("end_reason") in _FALLBACK_SETTLE_REASONS
@@ -1429,8 +1427,8 @@ def _merge_rollout_record(
             rec["end_reason"] = str(cur["end_reason"])
             rec["settled_rollout_turn_ids"] = list(known)
             rec["settled_turn_id"] = cur.get("settled_turn_id", "")
-        elif parsed_status in ACTIVE_STATUSES:
-            rec["active_turn_id"] = cur.get("active_turn_id") or parsed["active_turn_id"]
+        elif parsed_status in ACTIVE_STATUSES and "event_turn_id" in cur:
+            rec["event_turn_id"] = cur["event_turn_id"]
         if cur.get("finished_turn_ids"):
             rec["finished_turn_ids"] = cur["finished_turn_ids"]
         changed = any(
