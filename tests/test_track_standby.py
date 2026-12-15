@@ -8,13 +8,14 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from support import exec_tempdir
+from support import cached_exec_script
 
 from covey.app import track_judge, track_standby
 from covey.core.track_route import LiveJob, Message, Quote
@@ -79,12 +80,10 @@ def alive(pid):
 
 class Base(unittest.TestCase):
     def setUp(self):
-        self._tmp = exec_tempdir()
+        self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.dir = Path(self._tmp.name)
-        self.script = self.dir / "fake-claude"
-        self.script.write_text(FAKE.format(python=sys.executable))
-        self.script.chmod(0o755)
+        self.script = cached_exec_script("fake-claude-standby", FAKE.format(python=sys.executable))
         self.record, self.pids = self.dir / "record.jsonl", self.dir / "pids"
         patch = mock.patch.dict(os.environ, {"FAKE_RECORD": str(self.record), "FAKE_PIDS": str(self.pids),
                                              "FAKE_REPLY": reply()})

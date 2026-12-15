@@ -179,6 +179,7 @@ with open(out, "w") as f:
 """
 PROVE_TIMEOUT = 900  # Seconds per test module.
 JOBS = test_host.JOBS
+MAX_MOD_TMPDIR_LEN = 40  # Keep per-module TMPDIR short so AF_UNIX (104B on macOS) and card paths never truncate.
 SHARD_SECONDS, MAX_SHARDS = 25, 6
 # Modules whose cold-start/AST-scan fixture cost dominates: sharding multiplies redundant work across processes.
 NO_SHARD_MODULES = frozenset({"test_structure", "test_upgrade_script"})
@@ -586,15 +587,16 @@ def build(args) -> int:
 
     entry = ledger_entry(args, "build", sorted(wanted) or "build", slow=True)
     picked = [name for name in suites if not wanted or name in wanted]
+    jobs = _resolve_jobs(args.jobs)
     opt_lock = bool(os.environ.get(LOCK_ENV, "").strip())
-    lock_info = {"command": "build", "modules": len(picked), "jobs": args.jobs, "why": args.why}
+    lock_info = {"command": "build", "modules": len(picked), "jobs": jobs, "why": args.why}
     with heavy_run_lock(opt_lock, lock_info), test_temp(args.test_tmpdir) as temp:
         hooks = Path(tempfile.mkdtemp(prefix="test_map-"))
         (hooks / "sitecustomize.py").write_text(CHILD_HOOK)
         os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (str(hooks), os.environ.get("PYTHONPATH"))))
         try:
             start = time.time()
-            result, reports = run_retrying(picked, args.jobs, entry, temp, hooks, cache, isolated=True)
+            result, reports = run_retrying(picked, jobs, entry, temp, hooks, cache, isolated=True)
             for name in picked:
                 seen[name]  # A module that runs nothing tracked still gets an entry.
                 for line in reports[name]["coverage"]:  # The child resolved its paths in its working directory.
@@ -1465,13 +1467,24 @@ def run(args) -> int:
         append(entry, {"start": stamp(time.time()), **entry, "result": "skipped", "covered_by": hit["start"]})
         return 0
     selected = list(suites) if picked is None else picked
+    jobs = _resolve_jobs(args.jobs)
     opt_lock = bool(os.environ.get(LOCK_ENV, "").strip())
-    lock_info = {"command": "run", "modules": len(selected), "jobs": args.jobs, "why": args.why}
+    lock_info = {"command": "run", "modules": len(selected), "jobs": jobs, "why": args.why}
     isolated = bool(getattr(args, "isolated", False))
     with heavy_run_lock(opt_lock, lock_info), test_temp(args.test_tmpdir) as temp:
         start = time.time()
-        result, _ = run_retrying(selected, args.jobs, entry, temp, cache=cache, isolated=isolated)
+        result, _ = run_retrying(selected, jobs, entry, temp, cache=cache, isolated=isolated)
     return finish(args, entry, result, start)
+
+
+def _resolve_jobs(requested: int) -> int:
+    """Apply host battery/low-power clamping and log when active."""
+    jobs, reason = test_host.effective_jobs(requested)
+    if reason:
+        note(reason)
+    elif test_host.POWER.on_battery or test_host.POWER.low_power_mode:
+        note(f"power-save ({test_host.POWER.describe()}): running with jobs={jobs}, host slots={test_host.SLOTS}")
+    return jobs
 
 
 class Ran(NamedTuple):
@@ -1754,13 +1767,21 @@ def run_modules(names, jobs, entry, temp, hooks=None, cache=None, isolated=False
     order = sorted(((name, index) for name in names for index in range(split[name])),
                    key=lambda part: (-est[part[0]] / split[part[0]], -est[part[0]], counts.get(part[0], 0), part[1]))
     work = Path(tempfile.mkdtemp(prefix="test_map-jobs-"))
-    short_tmp = (Path(tempfile.mkdtemp(prefix="cv-tm-", dir="/tmp")).resolve()
-                 if temp is None and Path("/tmp").is_dir() and len(str(work)) > 40 else None)
-    effective_temp = temp if temp is not None else short_tmp
+    temp_resolved = str(temp.resolve()) if temp is not None else ""
+    need_short = Path("/tmp").is_dir() and (
+        (temp is None and len(str(work)) > MAX_MOD_TMPDIR_LEN)
+        or (temp is not None and len(temp_resolved) > MAX_MOD_TMPDIR_LEN)
+    )
+    short_tmp = Path(tempfile.mkdtemp(prefix="cv-tm-", dir="/tmp")).resolve() if need_short else None
+    if short_tmp is not None and temp is not None:
+        note(f"test-tmpdir {temp} is too long ({len(temp_resolved)} chars > {MAX_MOD_TMPDIR_LEN}); "
+             f"using short {short_tmp} for module TMPDIRs to avoid AF_UNIX 104-byte and card path truncation")
+    effective_temp = short_tmp if short_tmp is not None else temp
     run_token = f"test-map-{os.getpid()}-{secrets.token_hex(8)}"
     run_markers = [f"{TEST_RUN_ENV}={run_token}"]
-    if temp:
-        run_markers.extend(dict.fromkeys((str(temp), str(temp.resolve()))))
+    for root in (temp, short_tmp):
+        if root:
+            run_markers.extend(dict.fromkeys((str(root), str(root.resolve()))))
     live, lock, stop, waited = set(), threading.Lock(), threading.Event(), threading.Event()
     control = (live, lock, stop, run_token, waited)
     parts: dict[tuple[str, int], dict] = {}
@@ -2318,15 +2339,45 @@ def test_temp(value):
         shutil.rmtree(path, ignore_errors=True)
 
 
+def _configured_data_home() -> Path | None:
+    """Explicit COVEY_DATA_HOME / LARK_BRIDGE_DATA_HOME when safe for persistent ledger storage (even under $HOME on macOS)."""
+    raw = os.environ.get("COVEY_DATA_HOME") or os.environ.get("LARK_BRIDGE_DATA_HOME")
+    if not raw:
+        return None
+    candidate = Path(raw).expanduser().absolute()
+    resolved = candidate.resolve()
+    home, home_res = Path.home().absolute(), Path.home().resolve()
+    if candidate == home or resolved == home_res:
+        return None
+    never = (REPO, Path("/tmp"), Path("/var/tmp"), Path("/dev/shm"))
+    if any(place.is_relative_to(base) for place in (candidate, resolved)
+           for root in never for base in (root, root.resolve())):
+        return None
+    return candidate
+
+
 def ledger_path(value) -> Path | None:
-    """--ledger, $BRIDGE_TEST_LEDGER or test-ledger.jsonl next to $TMPDIR; None in the repo, $HOME or system temp."""
+    """--ledger, $BRIDGE_TEST_LEDGER, test-ledger.jsonl next to $TMPDIR, or $COVEY_DATA_HOME/test-ledger.jsonl.
+
+    Never inside the repo, system temp (/tmp, /var/tmp, /dev/shm), or $HOME outside an explicit COVEY_DATA_HOME."""
+    data_home = _configured_data_home()
+
     def allowed(path):
-        return not any(place.is_relative_to(base) for place in (path, path.resolve())
-                       for root in (REPO, *FORBIDDEN) for base in (root, root.resolve()))
+        resolved = path.resolve()
+        if any(place.is_relative_to(base) for place in (path, resolved) for base in (REPO, REPO.resolve())):
+            return False
+        if data_home is not None:
+            dh_res = data_home.resolve()
+            if any(place.is_relative_to(base) for place in (path, resolved) for base in (data_home, dh_res)):
+                return True
+        return not any(place.is_relative_to(base) for place in (path, resolved)
+                       for root in FORBIDDEN for base in (root, root.resolve()))
 
     value = value or os.environ.get("BRIDGE_TEST_LEDGER")
     if not value and os.environ.get("TMPDIR") and allowed(Path(os.environ["TMPDIR"]).absolute()):
         value = str(Path(os.environ["TMPDIR"]).absolute().parent / "test-ledger.jsonl")
+    if not value and data_home is not None:
+        value = str(data_home / "test-ledger.jsonl")
     path = Path(value).absolute() if value else None
     return path if path and allowed(path) else None
 
@@ -2334,8 +2385,8 @@ def ledger_path(value) -> Path | None:
 def ledger_entry(args, command, scope, slow) -> dict:
     path = ledger_path(args.ledger)
     if path is None:
-        note("no ledger: set BRIDGE_TEST_LEDGER (or a TMPDIR outside the repo, $HOME and /tmp) to log runs "
-             "and skip repeats")
+        note("no ledger: set BRIDGE_TEST_LEDGER, COVEY_DATA_HOME, or a TMPDIR outside the repo, $HOME and /tmp "
+             "to log runs and skip repeats")
     return {"why": args.why, "command": command, "scope": scope, "slow": slow,
             "head": git("rev-parse", "--short", "HEAD").strip(), "tree": fingerprint(), "ledger": path}
 
@@ -2725,10 +2776,24 @@ def prove(args) -> int:
         proof_tree(args.base, target)
         print(f"prove: {count} tests added or changed since {base} in {len(picked)} modules, on {base}'s "
               f"covey/ and bin/ in {target}", flush=True)
-        with test_temp(args.test_tmpdir) as temp, ThreadPoolExecutor(max(1, args.jobs)) as pool:
-            if temp:
-                run_markers.extend(dict.fromkeys((str(temp), str(temp.resolve()))))
-            reports = list(pool.map(lambda item: prove_module(target, *item, temp=temp, run_token=run_token), picked.items()))
+        with test_temp(args.test_tmpdir) as temp:
+            short_prove = (
+                Path(tempfile.mkdtemp(prefix="cv-tm-", dir="/tmp")).resolve()
+                if temp is not None and Path("/tmp").is_dir() and len(str(temp.resolve())) > MAX_MOD_TMPDIR_LEN
+                else None
+            )
+            eff_temp = short_prove if short_prove is not None else temp
+            for root in (temp, short_prove):
+                if root:
+                    run_markers.extend(dict.fromkeys((str(root), str(root.resolve()))))
+            jobs = _resolve_jobs(args.jobs)
+            try:
+                with ThreadPoolExecutor(max(1, jobs)) as pool:
+                    reports = list(pool.map(lambda item: prove_module(target, *item, temp=eff_temp, run_token=run_token),
+                                            picked.items()))
+            finally:
+                if short_prove is not None:
+                    shutil.rmtree(short_prove, ignore_errors=True)
     finally:
         strays = reap_markers(run_markers)
         if strays:

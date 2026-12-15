@@ -20,16 +20,30 @@ python3 -B -m unittest discover -s tests -p test_steer.py        # 不经地图�
 
 | 项 | 规则 |
 | --- | --- |
-| 并行 | `run`、`build` 每个测试模块一个子进程，同时 `--jobs` 个（默认 `min(8, CPU 数)`，`--jobs 1` 逐个）；按上次耗时先起慢的。测试自己的输出不显示，失败和错误按 unittest 格式列出 |
+| 并行 | `run`、`build` 对大多数模块复用常驻 worker 池（进程/信号敏感模块走独立子进程），同时 `--jobs` 个（由 `scripts/test_host.py` 计算：Linux 上限 12，macOS 接电源默认半核上限 8，电池供电自动压低至 3 路，低电量模式或电量 ≤30% 自动压低至 2 路，并同步收紧主机总槽位 `SLOTS` 防并发压爆电池与 EDR；`--jobs 1` 逐个）；按上次耗时先起慢的。测试自己的输出不显示，失败和错误照 unittest 格式列出 |
 | 超时 | 子进程崩溃、起不来或超过 `MODULE_TIMEOUT`（600 秒）算该模块一个错误，写明当时在跑的测试。超时、Ctrl-C、SIGTERM 杀掉子进程的整个进程组；模块跑完也清掉它留下的进程 |
 | 地图过期 | 加了、移动或改名了模块或测试，地图就过期（`select`、`run` 会提示）。这时 `run --full` 拒绝（退出码 2，`--force` 仍跑），改用 `build` 并提交 `tests/test_map.json` |
-| 台账 | 每次 `run`、`build` 追加一行 JSON（原因、范围、计数、失败的测试 ID、HEAD、内容指纹），写到 `--ledger`、`BRIDGE_TEST_LEDGER` 或 `$TMPDIR` 上一级的 `test-ledger.jsonl`。同一内容上已有覆盖本次范围的通过记录时 `run` 跳过，重查偶发失败加 `--force` |
-| 临时文件 | 默认放 `/dev/shm` 下本次运行的新目录，跑完删除，每个模块一个子目录作 `TMPDIR`。仓库所有者同意内存盘只用于测试临时文件。`/dev/shm` 是 noexec：要直接执行自己写出的脚本或假 CLI，用 `support.exec_tempdir()`（建在 `BRIDGE_TEST_EXEC_TMPDIR` 下）。`--test-tmpdir DIR` 或 `BRIDGE_TEST_TMPDIR` 换基目录，`inherit` 保持 `$TMPDIR`；直接 `unittest discover` 和扩展自己的解释器不切换 |
+| 台账 | 每次 `run`、`build` 追加一行 JSON（原因、范围、计数、失败的测试 ID、HEAD、内容指纹），优先写到 `--ledger`、`BRIDGE_TEST_LEDGER`，其次 `$TMPDIR` 上一级，兜底 `$COVEY_DATA_HOME/test-ledger.jsonl`（macOS 下允许位于显式 `COVEY_DATA_HOME` 内，避免出现 `# no ledger` 重复白跑）。同一内容上已有覆盖本次范围的通过记录时 `run` 跳过，重查偶发失败加 `--force` |
+| 临时文件 | Linux 优先放 `/dev/shm` 下本次运行的新目录；macOS 或当 `--test-tmpdir` 解析后超过 40 字符时自动切换为 `/tmp/cv-tm-*` 短路径，避免触发 `AF_UNIX` 104 字节上限及卡片路径截断假红灯。`/dev/shm` 是 noexec：要直接执行自己写出的脚本或假 CLI，用 `support.exec_tempdir()` 或跨用例复用的 `support.cached_exec_script()`（减少重复写入新可执行 inode 触发 EDR 实时扫描）。`--test-tmpdir DIR` 或 `BRIDGE_TEST_TMPDIR` 换基目录，`inherit` 保持 `$TMPDIR`；直接 `unittest discover` 和扩展自己的解释器不切换 |
 
 - 没改代码不重跑全量，不拿全量当修复循环。
 - 新测试要在改动前的代码上失败：`python3 -B scripts/test_map.py prove --base <改动前的提交> [TEST ...]` 把新增或改过的测试方法放到那个提交的 `covey/`、`bin/` 上跑，逐条列 fail/pass（守护旧行为的测试应当 pass，在报告里写明）。
 - 卡片 JSON 能否被 CardKit 接受：`scripts/cardkit_check.py --profile <机器人 profile> <样例名|文件>` 只建卡、不发消息（`--dry-run` 只量大小和节点数）。
 - `tests/` 不是包，只用 `discover -s tests`；测试模块互不导入，共用的在 `tests/support/`；本地测试不调模型、不发飞书、不继承 Bridge 的环境变量。
+
+### 上线前复核快车道
+
+上线前独立复核（如对比 `origin/cmy/main` 验收候选提交）默认使用 `scripts/review_preflight.py`，不要每轮手工起 `test_map.py run --full --force`：
+
+```bash
+python3 -B scripts/review_preflight.py run --base origin/cmy/main --candidate <候选提交>
+python3 -B scripts/review_preflight.py run --base origin/cmy/main --candidate <候选提交> --full   # 仅最终合流轮跑一次全量
+python3 -B scripts/review_preflight.py record-baseline origin/cmy/main                            # 记录基线全量绿灯缓存
+```
+
+- **基线绿灯缓存**：基线全量绿灯结果按 `(base_sha, scope, python_version)` 缓存在 `$COVEY_DATA_HOME/review-baselines/`，命中时候选通过即直接跳过重复跑基线；仅当候选某模块失败时才对该失败模块在基线树上定向对照。
+- **按改动精准选测与条件并发**：默认只跑 diff 选中的 Python 模块，仅在改了 `web/` 时跑网页单测/构建，仅在改了 `runs/` 协议相关文件且位于 Linux 时跑 `scripts/cross_release.py`。
+- **阻断早退**：复核中如通过代码审查、静态门禁或选测已检出阻断缺陷，直接退回修复，**不要在阻断轮启动全量单测**；待全部阻断清零后的最终合流轮再跑一次 `--full`。
 
 ### 按改动范围挑测试
 

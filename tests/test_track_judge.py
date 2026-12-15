@@ -5,14 +5,16 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from support import exec_tempdir
+from support import cached_exec_script
 
 from covey.app import track_judge
 from covey.app.track_judge import Verdict
@@ -33,7 +35,9 @@ else:
     sys.stdin.read()
 if mode == "hang":
     child = subprocess.Popen(["sleep", "30"])
-    open(os.environ["FAKE_PIDS"], "w").write(f"{{os.getpid()}} {{child.pid}}")
+    tmp = os.environ["FAKE_PIDS"] + f".tmp.{{os.getpid()}}"
+    open(tmp, "w").write(f"{{os.getpid()}} {{child.pid}}")
+    os.replace(tmp, os.environ["FAKE_PIDS"])
     time.sleep(30)
 if mode == "exit":
     sys.stderr.write(os.environ.get("FAKE_STDERR", "boom"))
@@ -47,6 +51,31 @@ else:
     print(json.dumps({{"is_error": False, "result": reply}}))
 """
 
+# Fast POSIX /bin/sh hang fixture: avoids Python startup overhead under high load / macOS EDR scanning
+# so FAKE_PIDS is always atomically written well before the hard-limit timeout reaps the process group.
+HANG_SH = """#!/bin/sh
+sleep 30 &
+child=$!
+tmp="${FAKE_PIDS}.tmp.$$"
+printf '%s %s\\n' "$$" "$child" > "$tmp"
+mv "$tmp" "$FAKE_PIDS"
+wait "$child"
+"""
+
+
+def _pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    if Path("/proc").is_dir():
+        try:
+            return Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
+        except OSError:
+            return False
+    out = subprocess.run(["ps", "-o", "state=", "-p", str(pid)], capture_output=True, text=True)
+    return out.returncode == 0 and bool(out.stdout.strip()) and not out.stdout.strip().startswith("Z")
+
 
 def reply(route="merge", target=1, confidence=0.9):
     return json.dumps({"route": route, "target": target, "confidence": confidence})
@@ -54,12 +83,11 @@ def reply(route="merge", target=1, confidence=0.9):
 
 class Base(unittest.TestCase):
     def setUp(self):
-        self._tmp = exec_tempdir()
+        self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.dir = Path(self._tmp.name)
-        self.script = self.dir / "fake-judge"
-        self.script.write_text(FAKE.format(python=sys.executable))
-        self.script.chmod(0o755)
+        self.script = cached_exec_script("fake-judge", FAKE.format(python=sys.executable))
+        self.hang_script = cached_exec_script("fake-hang", HANG_SH)
         self.record = self.dir / "record.jsonl"
         self.pids = self.dir / "pids"
         patch = mock.patch.dict(os.environ, {"FAKE_RECORD": str(self.record), "FAKE_PIDS": str(self.pids)})
@@ -73,11 +101,10 @@ class Base(unittest.TestCase):
         track_judge._refused_flag = False
         self.logs = []
         self.wrapped = []
-        script = str(self.script)
 
         def wrap(argv, ctx):
             self.wrapped.append(list(argv))
-            return [script, *argv[1:]]  # The Harness's own wrapping: here, the fake in place of the command.
+            return [str(self.script), *argv[1:]]  # The Harness's own wrapping: here, the fake in place of the command.
 
         self.backend = SimpleNamespace(wrap_argv=wrap, child_env=lambda ctx: os.environ.copy())
         self.ctx = SimpleNamespace(backend_cmd=["claude"], state_dir=self.dir / "state")
@@ -169,23 +196,20 @@ class ClaudeChannelTest(Base):
         self.assertEqual(self.ask().target, 2)
 
     def test_the_hard_limit_kills_the_whole_process_group(self):
-        self.say(reply(), FAKE_MODE="hang")
-        os.environ["COVEY_TRACK_JUDGE_MS"] = "300"
+        self.script = self.hang_script
+        os.environ["COVEY_TRACK_JUDGE_MS"] = "800"
         started = time.monotonic()
         verdict = self.ask()
         elapsed = time.monotonic() - started
         self.assertEqual((verdict.route, verdict.target, verdict.why), ("new", None, "timeout"))
-        self.assertLess(elapsed, 2.5)
-        self.assertGreaterEqual(verdict.ms, 250)
+        self.assertLess(elapsed, 4.0)
+        self.assertGreaterEqual(verdict.ms, 700)
         pids = [int(pid) for pid in self.pids.read_text().split()]
         deadline = time.monotonic() + 3
-        while time.monotonic() < deadline and any(Path(f"/proc/{pid}").exists() and
-                                                  "Z" not in (Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0])
-                                                  for pid in pids):
+        while time.monotonic() < deadline and any(_pid_alive(pid) for pid in pids):
             time.sleep(0.05)
         for pid in pids:
-            alive = Path(f"/proc/{pid}/stat").exists() and Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z"
-            self.assertFalse(alive, f"process {pid} still runs")
+            self.assertFalse(_pid_alive(pid), f"process {pid} still runs")
 
     def test_a_process_that_does_not_start_is_new(self):
         self.backend.wrap_argv = lambda argv, ctx: [str(self.dir / "missing"), *argv]
@@ -354,18 +378,16 @@ class CommandChannelTest(Base):
         self.assertEqual(self.ask().why, "spawn_failed")
 
     def test_the_hard_limit_applies_and_kills_the_group(self):
-        self.say(reply(), FAKE_MODE="hang")
-        os.environ["COVEY_TRACK_JUDGE_MS"] = "300"
+        os.environ["COVEY_TRACK_JUDGE"] = "cmd:" + str(self.hang_script)
+        os.environ["COVEY_TRACK_JUDGE_MS"] = "800"
         started = time.monotonic()
         self.assertEqual(self.ask().why, "timeout")
-        self.assertLess(time.monotonic() - started, 2.5)
+        self.assertLess(time.monotonic() - started, 4.0)
         pid = int(self.pids.read_text().split()[1])
         deadline = time.monotonic() + 3
-        while time.monotonic() < deadline and Path(f"/proc/{pid}/stat").exists() and \
-                Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] != "Z":
+        while time.monotonic() < deadline and _pid_alive(pid):
             time.sleep(0.05)
-        stat = Path(f"/proc/{pid}/stat")
-        self.assertTrue(not stat.exists() or stat.read_text().rsplit(")", 1)[1].split()[0] == "Z")
+        self.assertFalse(_pid_alive(pid), f"process {pid} still runs")
 
     def test_a_redacted_topic_does_not_reach_the_command_either(self):
         self.say(reply("merge", 1, 0.9), FAKE_RAW="1")

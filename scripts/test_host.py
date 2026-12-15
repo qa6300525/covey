@@ -14,12 +14,16 @@ Standard library only (used by scripts/test_map.py and companion extension runne
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import hashlib
 import importlib.util
+import json
 import marshal
 import os
 import random
+import re
 import shutil
+import subprocess
 import sys
 import sysconfig
 import time
@@ -60,9 +64,88 @@ def cores() -> int:
 
 # On macOS workstations (hybrid P/E cores + Endpoint Security execve scanning), spawning >half-cores heavy
 # subprocess-launching workers simultaneously causes kernel/EDR thrashing and timeout flakes; cap at cores()//2
-# (up to 8) on darwin while keeping up to MOST_JOBS=12 on Linux servers/CI.
-JOBS = min(8, max(2, cores() // 2)) if sys.platform == "darwin" else min(MOST_JOBS, cores())
-SLOTS = max(JOBS, min(SLOTS_MOST, cores() // 2))
+# (up to 8) on AC power, and automatically throttle down on Battery Power / Low Power Mode (zero new env vars)
+# to avoid heavy battery drain and Defender/epsext CPU spikes.
+BATTERY_JOBS = 3
+LOW_BATTERY_JOBS = 2
+LOW_BATTERY_PCT = 30
+_BATT_PCT_RE = re.compile(r"(\d+)%")
+_LOW_POWER_RE = re.compile(r"^\s*(?:lowpowermode|powermode)\s+1\b", re.I | re.M)
+
+
+@dataclasses.dataclass(frozen=True)
+class PowerState:
+    """Host power state used for adaptive throttling (currently macOS via pmset; AC-default elsewhere)."""
+
+    on_battery: bool = False
+    battery_pct: int | None = None
+    low_power_mode: bool = False
+
+    def describe(self) -> str:
+        parts = []
+        if self.on_battery:
+            pct = f" ({self.battery_pct}%)" if self.battery_pct is not None else ""
+            parts.append(f"Battery Power{pct}")
+        else:
+            parts.append("AC Power")
+        if self.low_power_mode:
+            parts.append("Low Power Mode")
+        return ", ".join(parts)
+
+
+def parse_macos_power(batt_text: str, settings_text: str = "") -> PowerState:
+    """Parse ``pmset -g batt`` and ``pmset -g`` output into a ``PowerState``."""
+    on_battery = "battery power" in (batt_text or "").lower()
+    pct_match = _BATT_PCT_RE.search(batt_text or "")
+    battery_pct = int(pct_match.group(1)) if pct_match else None
+    low_power = bool(_LOW_POWER_RE.search(settings_text or ""))
+    return PowerState(on_battery=on_battery, battery_pct=battery_pct, low_power_mode=low_power)
+
+
+def power_state() -> PowerState:
+    """Probe macOS power state via ``pmset``; returns AC default on non-darwin or if pmset is unavailable."""
+    if sys.platform != "darwin":
+        return PowerState()
+    batt_text, settings_text = "", ""
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        batt_text = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=2).stdout
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        settings_text = subprocess.run(["pmset", "-g"], capture_output=True, text=True, timeout=2).stdout
+    return parse_macos_power(batt_text, settings_text)
+
+
+def recommended_limits(cpu_count: int | None = None, power: PowerState | None = None,
+                       platform: str | None = None) -> tuple[int, int]:
+    """Return ``(jobs, slots)`` for the host, throttling automatically on macOS battery / Low Power Mode."""
+    plat = sys.platform if platform is None else platform
+    cpus = cores() if cpu_count is None else max(1, int(cpu_count))
+    if plat != "darwin":
+        jobs = min(MOST_JOBS, cpus)
+        return jobs, max(jobs, min(SLOTS_MOST, cpus // 2))
+    ac_jobs = min(8, max(2, cpus // 2))
+    p = power_state() if power is None else power
+    if p.low_power_mode or (p.on_battery and p.battery_pct is not None and p.battery_pct <= LOW_BATTERY_PCT):
+        cap = min(LOW_BATTERY_JOBS, ac_jobs)
+        return cap, cap
+    if p.on_battery:
+        cap = min(BATTERY_JOBS, ac_jobs)
+        return cap, cap
+    return ac_jobs, max(ac_jobs, min(SLOTS_MOST, cpus // 2))
+
+
+def effective_jobs(requested: int, power: PowerState | None = None,
+                   slots: int | None = None) -> tuple[int, str | None]:
+    """Clamp requested worker count to battery-safe host slots on battery/Low Power Mode; return ``(jobs, note)``."""
+    want = max(1, int(requested))
+    p = POWER if power is None else power
+    cap = SLOTS if slots is None else max(1, int(slots))
+    if (p.on_battery or p.low_power_mode) and want > cap:
+        return cap, f"power-save ({p.describe()}): capping jobs {want} -> {cap} (host slots={cap})"
+    return want, None
+
+
+POWER = power_state()
+JOBS, SLOTS = recommended_limits(cores(), POWER)
 
 
 def shm_usable() -> bool:
@@ -272,3 +355,13 @@ def slot(waiting=None, cancelled=None):
             waiting()
         told = True
         time.sleep(SLOT_POLL * random.uniform(0.5, 1.5))
+
+
+if __name__ == "__main__":
+    print(json.dumps({
+        "platform": sys.platform,
+        "cores": cores(),
+        "jobs": JOBS,
+        "slots": SLOTS,
+        "power": dataclasses.asdict(POWER),
+    }, ensure_ascii=False))

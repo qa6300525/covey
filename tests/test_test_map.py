@@ -626,15 +626,25 @@ class LedgerTest(unittest.TestCase):
     def test_the_ledger_stays_out_of_the_repo_home_and_system_temp(self):
         place = test_map.ledger_path
         with mock.patch.dict(os.environ, {"TMPDIR": "/mnt/data/run/tmp"}, clear=False):
-            os.environ.pop("BRIDGE_TEST_LEDGER", None)
+            for key in ("BRIDGE_TEST_LEDGER", "COVEY_DATA_HOME", "LARK_BRIDGE_DATA_HOME"):
+                os.environ.pop(key, None)
             self.assertEqual(place(None), Path("/mnt/data/run/test-ledger.jsonl"))
             self.assertEqual(place("/mnt/data/l.jsonl"), Path("/mnt/data/l.jsonl"))
             self.assertIsNone(place(str(REPO / "tests" / "l.jsonl")))
             self.assertIsNone(place(str(Path.home() / "l.jsonl")))
         for tmpdir in ("/tmp/x", "/tmp", str(Path.home() / "t")):
             with mock.patch.dict(os.environ, {"TMPDIR": tmpdir}, clear=False):
-                os.environ.pop("BRIDGE_TEST_LEDGER", None)
+                for key in ("BRIDGE_TEST_LEDGER", "COVEY_DATA_HOME", "LARK_BRIDGE_DATA_HOME"):
+                    os.environ.pop(key, None)
                 self.assertIsNone(place(None), tmpdir)
+        # An explicit COVEY_DATA_HOME (even under $HOME on macOS) provides a persistent ledger fallback.
+        data_home = Path.home() / "covey-data-unit-test"
+        with mock.patch.dict(os.environ, {"TMPDIR": "/tmp/x", "COVEY_DATA_HOME": str(data_home)}, clear=False):
+            os.environ.pop("BRIDGE_TEST_LEDGER", None)
+            self.assertEqual(place(None), data_home / "test-ledger.jsonl")
+            self.assertEqual(place(str(data_home / "custom.jsonl")), data_home / "custom.jsonl")
+            self.assertIsNone(place(str(Path.home() / "outside.jsonl")))
+            self.assertIsNone(place(str(REPO / "tests" / "l.jsonl")))
 
 
 class TestTempTest(unittest.TestCase):
@@ -1438,6 +1448,74 @@ class PersistentWorkerAndHostTest(unittest.TestCase):
             self.assertFalse(ack["tainted"])
             self.assertEqual(slot_out.read_text(), "5")
             self.assertIn("RAW_FD1_NOISE", log_path.read_text())
+
+    def test_host_power_throttling_and_clamping(self):
+        import test_host
+
+        ac = test_host.parse_macos_power(
+            "Now drawing from 'AC Power'\n -InternalBattery-0\t100%; charged; 0:00 remaining\n",
+            " powermode            0\n",
+        )
+        self.assertFalse(ac.on_battery)
+        self.assertEqual(ac.battery_pct, 100)
+        self.assertFalse(ac.low_power_mode)
+        self.assertEqual(test_host.recommended_limits(14, ac, platform="darwin"), (7, 7))
+        self.assertEqual(test_host.effective_jobs(6, power=ac, slots=7), (6, None))
+
+        batt_mid = test_host.parse_macos_power(
+            "Now drawing from 'Battery Power'\n -InternalBattery-0\t65%; discharging; 3:10 remaining\n",
+            " powermode            0\n",
+        )
+        self.assertTrue(batt_mid.on_battery)
+        self.assertEqual(test_host.recommended_limits(14, batt_mid, platform="darwin"), (3, 3))
+        jobs, note_msg = test_host.effective_jobs(6, power=batt_mid, slots=3)
+        self.assertEqual(jobs, 3)
+        self.assertIn("capping jobs 6 -> 3", note_msg or "")
+
+        batt_low = test_host.parse_macos_power(
+            "Now drawing from 'Battery Power'\n -InternalBattery-0\t25%; discharging; 0:31 remaining\n",
+            " powermode            0\n",
+        )
+        self.assertEqual(test_host.recommended_limits(14, batt_low, platform="darwin"), (2, 2))
+        jobs_low, note_low = test_host.effective_jobs(6, power=batt_low, slots=2)
+        self.assertEqual(jobs_low, 2)
+        self.assertIn("25%", note_low or "")
+
+        lpm = test_host.parse_macos_power("Now drawing from 'AC Power'\n", " lowpowermode         1\n")
+        self.assertTrue(lpm.low_power_mode)
+        self.assertEqual(test_host.recommended_limits(14, lpm, platform="darwin"), (2, 2))
+        self.assertEqual(test_host.recommended_limits(16, batt_low, platform="linux"), (12, 12))
+
+    def test_long_explicit_test_tmpdir_relocates_module_tmpdir_to_short_path(self):
+        with tempfile.TemporaryDirectory() as root:
+            long_base = Path(root) / "t351-review-bc0a12c" / "full-r14-52d642a9" / "very-long-tmp-base"
+            long_base.mkdir(parents=True)
+            seen_tmpdir: list[str] = []
+
+            def fake_run_module(name, shard, work, effective_temp, hooks, cache, control):
+                seen_tmpdir.append(str(effective_temp))
+                return {"ran": 1, "lists": {k: [] for k in test_map.LIST_KINDS}, "seconds": 0.1, "coverage": []}
+
+            entry = {"ledger": None}
+            with redirect_stderr(io.StringIO()) as err, \
+                    mock.patch.object(test_map, "run_module", side_effect=fake_run_module):
+                res, _ = test_map.run_modules(["test_fake_long_tmp"], 1, entry, long_base, isolated=True)
+            self.assertTrue(res.wasSuccessful())
+            self.assertEqual(len(seen_tmpdir), 1)
+            self.assertLessEqual(len(seen_tmpdir[0]), test_map.MAX_MOD_TMPDIR_LEN)
+            self.assertIn("/cv-tm-", seen_tmpdir[0])
+            self.assertIn("too long", err.getvalue())
+
+    def test_cached_exec_script_reuses_vnode_for_identical_content(self):
+        from support import cached_exec_script
+
+        p1 = cached_exec_script("sample-cli", "#!/bin/sh\necho hi\n")
+        p2 = cached_exec_script("sample-cli", "#!/bin/sh\necho hi\n")
+        p3 = cached_exec_script("sample-cli", "#!/bin/sh\necho bye\n")
+        self.assertEqual(p1, p2)
+        self.assertEqual(p1.stat().st_ino, p2.stat().st_ino)
+        self.assertNotEqual(p1, p3)
+        self.assertTrue(os.access(p1, os.X_OK))
 
 
 if __name__ == "__main__":

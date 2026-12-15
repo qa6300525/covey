@@ -7,13 +7,14 @@ from __future__ import annotations
 import json
 import os
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
-from support import exec_tempdir
+from support import cached_exec_script
 
 from covey.app import track_judge
 from covey.backends.agy import judge as agy_judge
@@ -78,12 +79,10 @@ def alive(pid) -> bool:
 
 class Case(unittest.TestCase):
     def setUp(self):
-        self._tmp = exec_tempdir()
+        self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name)
-        self.script = self.root / "fake-cli"
-        self.script.write_text(FAKE.format(python=sys.executable))
-        self.script.chmod(0o755)
+        self.script = cached_exec_script("fake-native-judge-cli", FAKE.format(python=sys.executable))
         self.record, self.pids = self.root / "record.jsonl", self.root / "pids"
         self.home = self.root / "home"
         self.home.mkdir()

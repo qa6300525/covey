@@ -6,6 +6,7 @@ modules import from here and never from each other.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import os
 import sys
 import tempfile
@@ -75,6 +76,8 @@ from covey.core import store as _store  # noqa: E402
 _RMTREE, _FLUSH_NOTES = _shutil.rmtree, getattr(_store, "flush_notes", None)  # None: a release before it (prove --base).
 _TRASH_SEQ = _itertools.count(1)
 _TRASH_DIRS: dict[str, Path] = {}
+_EXEC_CACHE_DIRS: dict[str, Path] = {}
+_EXEC_CACHE_FILES: dict[tuple[str, str], Path] = {}
 
 
 def _drain_trash() -> None:
@@ -88,6 +91,12 @@ def _drain_trash() -> None:
             continue
         if root.exists():
             _RMTREE(root, ignore_errors=True)
+    exec_roots = list(_EXEC_CACHE_DIRS.values())
+    _EXEC_CACHE_DIRS.clear()
+    _EXEC_CACHE_FILES.clear()
+    for root in exec_roots:
+        if root.exists():
+            _RMTREE(root, ignore_errors=True)
 
 
 _atexit.register(_drain_trash)
@@ -97,6 +106,8 @@ def _reset_trash_in_child() -> None:
     global _TRASH_SEQ
     _TRASH_DIRS.clear()
     _TRASH_SEQ = _itertools.count(1)
+    _EXEC_CACHE_DIRS.clear()
+    _EXEC_CACHE_FILES.clear()
 
 
 if hasattr(os, "register_at_fork"):
@@ -259,6 +270,33 @@ def exec_tempdir() -> tempfile.TemporaryDirectory:
     write fake CLIs and run them directly take their directory from here.
     """
     return tempfile.TemporaryDirectory(dir=os.environ.get("BRIDGE_TEST_EXEC_TMPDIR") or None)
+
+
+def cached_exec_script(name: str, content: str) -> Path:
+    """Write an immutable executable script once per worker process and reuse its vnode across tests.
+
+    Avoids repeatedly creating fresh chmod-0755 scripts inside per-test temp directories (each new
+    inode triggers a fresh macOS Endpoint Security / Defender AUTH_EXEC scan).
+    """
+    base_key = os.environ.get("BRIDGE_TEST_EXEC_TMPDIR") or ""
+    digest = hashlib.sha256(f"{name}\0{content}".encode("utf-8")).hexdigest()[:16]
+    cache_key = (base_key, digest)
+    cached = _EXEC_CACHE_FILES.get(cache_key)
+    if cached is not None and cached.is_file():
+        return cached
+    folder = _EXEC_CACHE_DIRS.get(base_key)
+    if folder is None or not folder.is_dir():
+        folder = Path(tempfile.mkdtemp(prefix=f"cv-exec-{os.getpid()}-", dir=base_key or None))
+        _EXEC_CACHE_DIRS[base_key] = folder
+    safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in name)
+    target = folder / f"{digest}-{safe}"
+    if not target.is_file():
+        tmp = folder / f".{digest}-{os.getpid()}.tmp"
+        tmp.write_text(content, encoding="utf-8")
+        tmp.chmod(0o755)
+        os.replace(tmp, target)
+    _EXEC_CACHE_FILES[cache_key] = target
+    return target
 
 
 def make_context(root: Path, profile: str | None = "unit", **overrides):
