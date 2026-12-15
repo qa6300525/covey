@@ -69,12 +69,17 @@ def projects_list(env, request):
     rows = []
     show_lane = lanes.enabled()
     for record in [*live, *ended]:
-        threads = "、".join(topic_label(state, topic) or topic[:6] for topic in record.get("threads") or ()) or "还没有话题"
         note = project_facts.lead_note(record)
         rec_lane = projects.effective_lane(record) if (show_lane or projects.lane_of(record)) else ""
         lane_part = f" · {lanes.label(rec_lane)}" if rec_lane else ""
+        if "coordinating" in record:
+            followed = list(record.get("coordinating") or ())
+            detail = f"幕僚长（跟进 {len(followed)} 个专项：{'、'.join(followed)}）" if followed else "幕僚长（委托已结束）"
+        else:
+            threads = "、".join(topic_label(state, topic) or topic[:6] for topic in record.get("threads") or ()) or "还没有话题"
+            detail = f"话题 {threads}"
         rows.append(f"{record['id']} · {cut(record.get('name'), 30)} · {FOLDED_WORDS if projects.folded(record) else STATE_WORDS.get(projects.state_of(record), projects.state_of(record))}"
-                    f"{lane_part} · 话题 {threads}" + (f" · 最近：{cut(note, 40)}" if note else ""))
+                    f"{lane_part} · {detail}" + (f" · 最近：{cut(note, 40)}" if note else ""))
     if unlisted:
         rows.append(f"另有 {unlisted} 个更早停住或收起的专项没列出：project_send 的 pid 写它名字里的几个字也能交给它")
     listed_projects = []
@@ -83,6 +88,9 @@ def projects_list(env, request):
         rec_lane = projects.effective_lane(record) if (show_lane or projects.lane_of(record)) else ""
         if rec_lane:
             item["lane"] = rec_lane
+        if "coordinating" in record:
+            item["is_steward"] = True
+            item["coordinating"] = list(record.get("coordinating") or ())
         listed_projects.append(item)
     return reply(True, "\n".join(rows) + (f"\n{pending.lstrip('；')}" if pending else ""), count=len(found), waiting=len(waiting),
                  projects=listed_projects)
@@ -128,7 +136,7 @@ def lead_prompt(name, text, owner, items=()) -> str:
 def project_send(env, request):
     """Hand the owner's words to a project's lead: a supplement to the turn it is in, else its next turn (message id
     "main-<token>": the owner's, not a wake-up). Once a request."""
-    from covey.app import butler_handoff, butler_topics
+    from covey.app import butler_handoff, butler_topics, project_lead, steward
     from covey.core import topic_first
     from covey.core.history_storage import append_history
     from covey.core.steer import SteerRefused, SteerUncertain
@@ -159,6 +167,24 @@ def project_send(env, request):
     if found is None:
         return reply(False, f"专项「{name}」的负责人话题读不到，这次没有转。")
     app, ctx = found
+    owner, picked = butler_handoff.chosen(turn_owner, request.args.get("message"), request.args.get("attachments"))
+    appended_names, appended_ids = [], []
+    if "coordinate" in request.args:
+        job = find_job_record(state, request.job_key)
+        if (not job or job.get("chat_id") != chat or not project_lead.owner_message(job)
+                or not env.runtime.access.owner_turn(chat, job.get("sender_id"))):
+            return reply(False, "只有主人本人可以把专项交给幕僚长。")
+        if request.args.get("topics"):
+            return reply(False, "幕僚长只协调已有专项，不把话题收进来。")
+        if "coordinating" not in record:
+            return reply(False, "只能向幕僚长追加跟进专项，普通专项不支持 coordinate。")
+        try:
+            added_scope, added_targets = steward.append_assign(state, chat, record, request.args["coordinate"], owner.words)
+            steward.apply_append(state, chat, record["id"], added_scope, added_targets)
+        except ValueError as exc:
+            return reply(False, str(exc))
+        appended_ids = list(added_scope)
+        appended_names = [str(item.get("name") or item["id"]) for item in added_targets]
     if projects.state_of(record) == projects.DONE:  # His words through the butler: a finished project opens again (the steer below
         from covey.app import project_loop  # reaches no owner_turn).
         try:
@@ -172,13 +198,13 @@ def project_send(env, request):
     note = {"request": request.id, "job_key": request.job_key, "chat_id": chat, "lead_topic_id": lead, "project_id": record["id"],
             "at": time.time(), **({"message": msg_num} if topic_first.enabled() and msg_num is not None else {})}
     butler_opened.save(path, note)
-    owner, picked = butler_handoff.chosen(turn_owner, request.args.get("message"), request.args.get("attachments"))
     items = butler_handoff.carry(picked, butler_topics.media_dir(ctx), turn_owner.roots) if picked else []
     sent = lead_prompt(name, text, owner, items)
-    taken = (f"收进专项的话题：{'、'.join(joined)}（不打断它们）。" if joined else "") + (
-        f"没收进：{'；'.join(unjoined)}。把这些告诉主人。" if unjoined else "")
+    taken = ((f"已追加跟进专项：{'、'.join(f'「{n}」' for n in appended_names)}。" if appended_names else "")
+             + (f"收进专项的话题：{'、'.join(joined)}（不打断它们）。" if joined else "")
+             + (f"没收进：{'；'.join(unjoined)}。把这些告诉主人。" if unjoined else ""))
     shown = butler_handoff.shown(owner, text, items)
-    data = {"project_id": record["id"], "lead_topic_id": lead}
+    data = {"project_id": record["id"], "lead_topic_id": lead, **({"added": appended_ids} if appended_ids else {})}
     job = butler_topics.live_turn(app, ctx, chat)
     if job is not None:
         remember_topic_message(state, lead, chat, mid)

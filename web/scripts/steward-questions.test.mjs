@@ -6,6 +6,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as SQ from '../client/src/cv/stewardQuestions.ts';
 import { stewardText } from '../client/src/cv/collab.ts';
+import { OUTBOX_KINDS } from '../shared/api.interface.ts';
+import { stewardAppendShape } from '../server/modules/workbench/workbench.v4.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..', '..');
 const CV = join(ROOT, 'web', 'client', 'src', 'cv');
@@ -92,4 +94,23 @@ test('源码契约：/steward 待拍板与代答留痕、预置短语芯片、�
   const conv = readFileSync(join(CV, 'Conversation.tsx'), 'utf8');
   assert.match(conv, /const matchedQ = \(snap \?\? names\)\?\.questions\.find\(/u, 'P1-2 matchedQ 必须读实时 snap.questions');
   assert.match(conv, /<QuestionRow[^>]+question=\{matchedQ\}\s+snap=\{snap \?\? names\}/u);
+
+  // T362: 单专项新建与已有幕僚长追加入口
+  assert.match(stewardPage, /data-testid="steward-append"/u);
+  assert.doesNotMatch(stewardPage, /picked\.length < 2/u, '不得再残留至少 2 个专项的前端拦截');
+  assert.match(stewardPage, /选 1 至 \{MAX_PROJECTS\} 个专项/u);
+});
+
+test('T362：steward_append 注册在 OUTBOX_KINDS 且长度 <= 16，服务端入参校验覆盖单专项/多专项与非法输入', () => {
+  assert.ok(OUTBOX_KINDS.includes('steward_append'));
+  assert.ok('steward_append'.length <= 16);
+  assert.deepEqual(stewardAppendShape({ targets: ['p1'] }, '', 'sw1'), { targets: ['p1'] });
+  assert.deepEqual(stewardAppendShape({ targets: ['p1', 'p2'], note: '正常推进' }, '', 'sw1'), { targets: ['p1', 'p2'], note: '正常推进' });
+  assert.ok('error' in stewardAppendShape({ targets: ['p1'] }, 't1', 'sw1'));
+  assert.ok('error' in stewardAppendShape({ targets: ['p1'] }, '', ''));
+  assert.ok('error' in stewardAppendShape({ targets: [] }, '', 'sw1'));
+  assert.ok('error' in stewardAppendShape({ targets: ['p1', 'p1'] }, '', 'sw1'));
+  assert.ok('error' in stewardAppendShape({ targets: ['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7', 'p8'] }, '', 'sw1'));
+  assert.ok('error' in stewardAppendShape({ targets: ['p1'], extra: 1 }, '', 'sw1'));
+  assert.ok('error' in stewardAppendShape({ targets: ['p1'], note: 'a'.repeat(121) }, '', 'sw1'));
 });

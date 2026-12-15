@@ -41,7 +41,7 @@ function NewAssignment({ snap }: { snap: SnapshotResponse }) {
     });
   };
   const submit = async () => {
-    if (!snap.butler_key || stale || picked.length < 2 || op.busy) return;
+    if (!snap.butler_key || stale || picked.length < 1 || op.busy) return;
     const noteText = formatStewardNotes(notes);
     const result = await op.run({
       op_id: newOpId(), kind: 'say', topic_key: snap.butler_key,
@@ -55,7 +55,7 @@ function NewAssignment({ snap }: { snap: SnapshotResponse }) {
   return (
     <section className="sw-card sw-new">
       <h2>新建交办</h2>
-      <p>选 2 至 {MAX_PROJECTS} 个专项，由{stewardName(snap)}跟进。原负责人继续负责各自的专项。</p>
+      <p>选 1 至 {MAX_PROJECTS} 个专项，由{stewardName(snap)}跟进。原负责人继续负责各自的专项。</p>
       <div className="sw-picks">
         {choices.map(({ project, reason }) => {
           const key = project.lead_topic_key ?? '';
@@ -102,13 +102,99 @@ function NewAssignment({ snap }: { snap: SnapshotResponse }) {
       <div className="sw-line">
         <span>已选 {picked.length} 项</span>
         {stale ? <button className="btn sm" type="button" onClick={() => setPicked([])}>清空重选</button> : null}
-        <button className="btn pri" type="button" disabled={!snap.butler_key || stale || picked.length < 2 || op.busy}
+        <button className="btn pri" type="button" disabled={!snap.butler_key || stale || picked.length < 1 || op.busy}
           onClick={() => void submit()}>开始跟进</button>
       </div>
       {!snap.butler_key ? <p>管家尚未连接，暂时不能交办。</p> : null}
       {stale ? <p role="alert">名单已变化，请重新选择。</p> : null}
       {op.line ? <p role="status">{op.phase === 'done' ? '已交给管家核对，创建后会在这里显示。' : op.line}</p> : null}
     </section>
+  );
+}
+
+function AppendAssignment({ snap, item }: { snap: SnapshotResponse; item: SnapshotProject }) {
+  const choices = stewardChoices(snap.projects);
+  const [picked, setPicked] = useState<string[]>([]);
+  const [notes, setNotes] = useState<string[]>([]);
+  const op = useOutboxOp();
+  const stale = picked.some((key) => !choices.some(({ project, reason }) => project.key === key && !reason));
+  const availableCount = choices.filter(({ reason }) => !reason).length;
+  const toggleNote = (phrase: string) => {
+    op.reset();
+    setNotes((prev) => {
+      if (prev.includes(phrase)) return prev.filter((x) => x !== phrase);
+      if (prev.length >= STEWARD_NOTE_MAX) return prev;
+      return [...prev, phrase];
+    });
+  };
+  const submit = async () => {
+    if (stale || picked.length < 1 || op.busy) return;
+    const noteText = formatStewardNotes(notes);
+    const result = await op.run({
+      op_id: newOpId(), kind: 'steward_append', project_key: item.key,
+      payload: { targets: picked, ...(noteText ? { note: noteText } : {}) },
+    });
+    if (result.phase === 'done') {
+      setPicked([]);
+      setNotes([]);
+    }
+  };
+  return (
+    <details className="sw-fold" data-testid="steward-append">
+      <summary>追加跟进专项{availableCount ? ` · 可选 ${availableCount}` : ''}</summary>
+      <section className="sw-card sw-new">
+        <p>向当前{stewardName(snap)}「{item.title}」追加 1 至 {MAX_PROJECTS} 个在做的普通专项。</p>
+        <div className="sw-picks">
+          {choices.map(({ project, reason }) => {
+            const checked = picked.includes(project.key);
+            return (
+              <label key={project.key}>
+                <input type="checkbox" checked={checked} disabled={op.busy || !!reason || (!checked && picked.length >= MAX_PROJECTS)}
+                  onChange={() => {
+                    op.reset();
+                    setPicked(checked ? picked.filter((k) => k !== project.key) : [...picked, project.key]);
+                  }} />
+                <span>{project.title}</span>
+                <small>{reason || project.status}</small>
+              </label>
+            );
+          })}
+          {!choices.length ? <p>暂无可追加的在做普通专项。</p> : null}
+        </div>
+        <div className="sw-note" role="group" aria-label="追加说明（可选）">
+          <div className="sw-line">
+            <span>交办说明（可选）</span>
+            <small>已选 {notes.length}/{STEWARD_NOTE_MAX}</small>
+          </div>
+          <div className="sw-note-chips">
+            {STEWARD_NOTE_PRESETS.map((phrase) => {
+              const selected = notes.includes(phrase);
+              const disabled = op.busy || (!selected && notes.length >= STEWARD_NOTE_MAX);
+              return (
+                <button
+                  key={phrase}
+                  type="button"
+                  className={`sw-note-chip${selected ? ' is-selected' : ''}`}
+                  aria-pressed={selected}
+                  disabled={disabled}
+                  onClick={() => toggleNote(phrase)}
+                >
+                  {phrase}
+                </button>
+              );
+            })}
+          </div>
+        </div>
+        <div className="sw-line">
+          <span>已选 {picked.length} 项</span>
+          {stale ? <button className="btn sm" type="button" onClick={() => setPicked([])}>清空重选</button> : null}
+          <button className="btn pri" type="button" disabled={stale || picked.length < 1 || op.busy}
+            onClick={() => void submit()}>追加跟进</button>
+        </div>
+        {stale ? <p role="alert">名单已变化，请重新选择。</p> : null}
+        {op.line ? <p role="status">{op.line}</p> : null}
+      </section>
+    </details>
   );
 }
 
@@ -272,6 +358,7 @@ const StewardPage: React.FC = () => {
           ) : null}
           {selected && !item ? <p role="alert">未找到这份委托。</p> : null}
           {item && !previous ? <Progress key={item.key} snap={snap} item={item} /> : null}
+          {item && activeSteward(item) ? <AppendAssignment key={`append-${item.key}`} snap={snap} item={item} /> : null}
           {item ? <AnsweredReviews snap={snap} reviews={item.answered_reviews} /> : null}
           {item ? <details className="sw-fold"><summary>新建交办</summary><NewAssignment snap={snap} /></details> : <NewAssignment snap={snap} />}
         </div>

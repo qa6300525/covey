@@ -168,15 +168,16 @@ class StewardTest(CollabCase):
             self.assertEqual(list(steward.assign(self.state, CHAT, [PID, self.pid], sent)), [PID, self.pid])
 
     def test_entry_is_not_authority_to_infer_or_replace_a_list(self):
-        for i, to in enumerate((self.picks[:1], self.picks[:2])):
-            self.assertEqual(self.say(f"more{i}", BUTLER, room=True, text="幕僚长跟进", to=to),
-                             ("failed", "请再 @ 至少 2 个在做的专项负责人（或写明「专项A」「专项B」）来交办"))
+        self.assertEqual(self.say("more0", BUTLER, room=True, text="幕僚长跟进", to=self.picks[:1]),
+                         ("failed", "请再 @ 至少 1 个在做的专项负责人（或写明「专项A」）来交办"))
         for i, text in enumerate(("先别开", "跟进，先别开", "保留原验收标准但先别开", "可以吗？", "跟进？",
                                   "来跟进和正常推进？", "请跟进与正常推进?", "帮忙跟进吗", "来跟进和暂缓", "先不跟进",
                                   "请跟进和别推进", "不要正常推进", "试试跟进", "和正常推进顺带周报", "来跟进「其他」和正常推进",
                                   "跟进吗", "暂缓", "只是问问方案", "幕僚长跟进「迁移账单」「看板」？",
                                   "幕僚长跟进「迁移账单」「看板」，先别做", "幕僚长跟进「迁移账单」「其他」")):
             self.assertEqual(self.say(f"discussion{i}", BUTLER, room=True, text=text, to=self.picks)[0], "failed", text)
+        for i, text in enumerate(("先别开", "可以吗？", "暂缓", "能否把「迁移账单」交给幕僚长")):
+            self.assertEqual(self.say(f"single-bad{i}", BUTLER, room=True, text=text, to=self.picks[:2])[0], "failed", text)
         for i, extra in enumerate(({"room": False}, {"quote": {"topic_key": OTHER}}, {"integrator": self.first},
                                    {"files": [{"id": "a" * 32}]}, {"collab": "c1"},
                                    {"models": ["test"]}, {"to": [*self.picks, TOPIC]}, {"to": [*self.picks, self.first]})):
@@ -185,6 +186,61 @@ class StewardTest(CollabCase):
         self.runtime.access.is_owner = lambda _: False
         self.assertEqual(self.say("no-owner", BUTLER, room=True, text="来跟进 和 正常推进", to=self.picks)[0], "failed")
         self.assertEqual((self.heard, self.gateway.calls, self.app.queued), ([], [], []))
+
+    def test_single_project_room_entry_and_written_directives(self):
+        cases = (
+            (self.picks[:2], "幕僚长跟进", ""),
+            (self.picks[:2], "接手", ""),
+            (self.picks[:2], "来跟进，正常推进", "正常推进"),
+            (self.picks[:2], "把「迁移账单」交给幕僚长", ""),
+            (self.picks[:1], "幕僚长跟进「迁移账单」", ""),
+            (self.picks[:1], "「迁移账单」", ""),
+            (self.picks[:1], "把「迁移账单」交给幕僚长", ""),
+        )
+        for i, (to, text, note) in enumerate(cases):
+            with self.subTest(to=to, text=text):
+                self.assertEqual(self.say(f"one{i}", BUTLER, room=True, text=text, to=to), ("done", "已交给管家"))
+                event = self.heard[-1]
+                self.assertEqual(event.get("steward_note", ""), note)
+                sent = json.loads(event["content"])["text"]
+                self.assertEqual(list(steward.assign(self.state, CHAT, [PID], sent)), [PID])
+
+    def test_web_steward_append_updates_scope_lane_and_wakes_steward(self):
+        from covey.app import project_loop
+        sw = projects.create(self.state, projects.new_record(chat_id=CHAT, name="排期幕僚长"))[0]
+        projects.update(self.state, sw["id"], lambda r: r.update(coordinating={PID: "sig"}, lane="side"))
+        projects.set_lane(self.state, self.pid, "main")
+
+        def run_append(project_key, payload):
+            return self.sync.ops.run({"op_id": "ap1", "kind": "steward_append", "project_key": project_key, "payload": payload})
+
+        # 正常追加单个主线专项：更新名单、升级主线、写入唤醒回执
+        self.assertEqual(run_append(sw["id"], {"targets": [self.pid], "note": "正常推进"}), ("done", "已追加跟进：「看板」"))
+        updated = projects.read_record(self.state, sw["id"])
+        self.assertEqual(set(updated["coordinating"]), {PID, self.pid})
+        self.assertEqual(updated["lane"], "main")
+        receipt, = project_loop.unread(self.state, sw["id"])
+        self.assertEqual(receipt["kind"], "owner_choice")
+        self.assertIn(self.pid, receipt["text"])
+        self.assertIn("正常推进", receipt["text"])
+
+        # 重复追加、非预置说明、已占用、非在做、非幕僚长、非主人都应拒绝
+        extra = projects.create(self.state, projects.new_record(chat_id=CHAT, name="新项"))[0]
+        self.assertEqual(run_append(sw["id"], {"targets": [self.pid]})[0], "failed")
+        self.assertEqual(run_append(sw["id"], {"targets": [extra["id"]], "note": "顺便部署上线"})[0], "failed")
+        self.assertEqual(run_append(PID, {"targets": [extra["id"]]})[0], "failed")
+        other_sw = projects.create(self.state, projects.new_record(chat_id=CHAT, name="另一幕僚长"))[0]
+        projects.update(self.state, other_sw["id"], lambda r: r.update(coordinating={extra["id"]: "sig"}, state=projects.PAUSED))
+        self.assertEqual(run_append(sw["id"], {"targets": [extra["id"]]})[0], "failed")
+        projects.update(self.state, other_sw["id"], lambda r: r.update(coordinating={}))
+        projects.set_state(self.state, extra["id"], projects.PAUSED)
+        self.assertEqual(run_append(sw["id"], {"targets": [extra["id"]]})[0], "failed")
+        projects.set_state(self.state, extra["id"], projects.ACTIVE)
+        projects.set_state(self.state, sw["id"], projects.PAUSED)
+        self.assertEqual(run_append(sw["id"], {"targets": [extra["id"]]})[0], "failed")
+        projects.set_state(self.state, sw["id"], projects.ACTIVE)
+        self.runtime.access.is_owner = lambda _: False
+        self.assertEqual(run_append(sw["id"], {"targets": [extra["id"]]})[0], "failed")
 
     def test_unavailable_or_delegated_target_blocks_the_whole_request(self):
         phrase = "来跟进「迁移账单」和「看板」，正常推进"

@@ -44,7 +44,13 @@ test('胶囊交办走管家，保留否定和疑问原文，不能把普通话�
     assert.equal(C.sayPayload(raw + text, [], input, plan).text, text);
   }
   const only = base({ picks: [entry] });
-  assert.match(C.plan(only).line, /再 @ 至少 2 个/u);
+  assert.match(C.plan(only).line, /再 @ 至少 1 个/u);
+  const singleRaw = [entry, L1].map((key) => M.mentionToken(key, C.nameOf(key, snap, B))).join(' ');
+  const singleInput = base(C.syncPicks(base(), singleRaw));
+  const singlePlan = C.plan(singleInput);
+  assert.deepEqual([singlePlan.topicKey, singlePlan.blocked], [B, '']);
+  assert.match(singlePlan.line, /创建幕僚长/u);
+  assert.deepEqual(C.sayPayload(singleRaw, [], singleInput, singlePlan), { text: '幕僚长跟进', room: true, to: [entry, L1] });
   const words = '幕僚长跟进「夜航改版」「习题专项」';
   assert.equal(C.sayPayload(M.mentionToken(entry, '幕僚长') + words, [], only, C.plan(only)).text, words);
   assert.ok(C.plan({ ...input, picks: [entry, L1, 'k586'] }).blocked);
@@ -93,20 +99,25 @@ test('大厅改名不改身份，旧称和新称都能搜，旧胶囊仍按同�
   assert.equal(R.leadName('子房', false, active), '子房 负责人');
 });
 
-test('交办缺名单时不补指令，带附件时在发送前提示，手写名单仍能交办', () => {
+test('交办缺名单时不补指令，支持单专项胶囊与手写名单，带附件时在发送前提示', () => {
   const entry = R.STEWARD_ENTRY;
   const file = { id: 'one', name: '清单.txt', mime: 'text/plain' };
-  for (const picks of [[entry], [entry, L1], [entry, L1, L1]]) {
+  const onlyRaw = M.mentionToken(entry, C.nameOf(entry, snap, B));
+  const onlyInput = base(C.syncPicks(base(), onlyRaw));
+  const onlyPayload = C.sayPayload(onlyRaw, [], onlyInput, C.plan(onlyInput));
+  assert.equal(onlyPayload.text, '');
+  assert.match(C.stewardSendError(onlyInput, onlyPayload.text, []), /请再 @ 至少 1 个/u);
+  for (const picks of [[entry, L1], [entry, L1, L1], [entry, L1, L2]]) {
     const raw = picks.map((key) => M.mentionToken(key, C.nameOf(key, snap, B))).join(' ');
     const input = base(C.syncPicks(base(), raw));
     const payload = C.sayPayload(raw, [], input, C.plan(input));
-    assert.equal(payload.text, '');
-    assert.match(C.stewardSendError(input, payload.text, []), /请再 @ 至少 2 个/u);
+    assert.equal(payload.text, '幕僚长跟进');
+    assert.equal(C.stewardSendError(input, payload.text, []), '');
   }
-  const full = base({ picks: [entry, L1, L2] });
-  assert.match(C.stewardSendError(full, '跟进', [file]), /不带附件/u);
-  assert.equal(C.stewardSendError(full, '幕僚长跟进', []), '');
-  assert.equal(C.stewardSendError(base({ picks: [entry] }), '幕僚长跟进「甲」「乙」', []), '');
+  const single = base({ picks: [entry, L1] });
+  assert.match(C.stewardSendError(single, '跟进', [file]), /不带附件/u);
+  assert.equal(C.stewardSendError(base({ picks: [entry] }), '幕僚长跟进「甲」', []), '');
+  assert.equal(C.stewardSendError(base({ picks: [entry] }), '把「甲」交给幕僚长', []), '');
   assert.equal(C.stewardSendError(base({ picks: [L1] }), '', [file]), '');
   const invalid = base({ picks: [entry, L1, 'k586'] });
   assert.equal(C.sayPayload('', [], invalid, C.plan(invalid)).text, '');

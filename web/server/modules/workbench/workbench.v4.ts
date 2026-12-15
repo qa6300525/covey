@@ -4,6 +4,7 @@ import {
   FAILURE_ACTIONS,
   FAILURE_HOWS,
   RECOVER_ACTIONS,
+  SAY_TO_MAX,
   type AnsweredReview,
   type AnsweredReviewSource,
   type FailureAction,
@@ -505,6 +506,38 @@ const safeKey = (v: unknown): string => {
   const s: string = str(v).trim();
   return s && s.length <= 128 && /^[\w:-]+$/u.test(s) ? s : '';
 };
+
+/** 幕僚长动态追加跟进专项 steward_append：带 project_key、不带 topic_key，targets 为 1..(SAY_TO_MAX-1) 个不重复合法 id，可选 note */
+export function stewardAppendShape(
+  payload: Record<string, unknown>,
+  topicKey: string,
+  projectKey: string,
+): { targets: string[]; note?: string } | { error: string } {
+  if (!projectKey || topicKey) return { error: 'steward_append 要 project_key、不带 topic_key' };
+  const extra = Object.keys(payload).filter((k: string) => k !== 'targets' && k !== 'note' && k !== 'project_key');
+  if (extra.length) return { error: `steward_append 不认识 ${extra[0]}` };
+  const rawTargets: unknown = payload.targets;
+  const maxTargets = SAY_TO_MAX - 1;
+  if (!Array.isArray(rawTargets) || !rawTargets.length || rawTargets.length > maxTargets) {
+    return { error: `steward_append 的 targets 要是 1–${maxTargets} 个专项 id` };
+  }
+  const targets: string[] = [];
+  const seen = new Set<string>();
+  for (const item of rawTargets) {
+    const id = safeKey(item);
+    if (!id || seen.has(id)) return { error: 'steward_append 的 targets 不能重复或含非法 id' };
+    seen.add(id);
+    targets.push(id);
+  }
+  if (payload.note !== undefined && payload.note !== '') {
+    if (typeof payload.note !== 'string' || Array.from(payload.note.trim()).length > 120) {
+      return { error: 'steward_append 的 note 最多 120 字' };
+    }
+    const note = payload.note.trim();
+    return note ? { targets, note } : { targets };
+  }
+  return { targets };
+}
 
 /** 幕僚长接管问题的元信息：缺少关键键或形状不对时当没有（兼容旧记录） */
 export function stewardOf(v: unknown): QuestionSteward | undefined {

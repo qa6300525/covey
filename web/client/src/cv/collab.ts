@@ -247,7 +247,7 @@ function routeOf(input: PlanInput, integrator: string | null): Route | null {
 }
 
 const moreProjects = (snap?: SnapshotResponse): string =>
-  `请再 @ 至少 2 个在做的专项负责人（或写明「专项甲」「专项乙」）交给${stewardName(snap)}跟进`;
+  `请再 @ 至少 1 个在做的专项负责人（或写明「专项A」）交给${stewardName(snap)}跟进`;
 
 /** 这句话交给谁、谁汇总、输入框上写什么、payload 带不带 integrator */
 export function plan(input: PlanInput): Plan {
@@ -266,7 +266,7 @@ export function plan(input: PlanInput): Plan {
       if (!target) return refuse('只能交办在做的普通专项负责人');
       if (target.reason) return refuse(`「${target.project.title}」${target.reason}`);
     }
-    const line = targets.length >= 2 ? `交给管家核对名单，创建${stewardName(input.snap)}` : moreProjects(input.snap);
+    const line = targets.length >= 1 ? `交给管家核对名单，创建${stewardName(input.snap)}` : moreProjects(input.snap);
     return { ...empty, route: route({ where: ROOM }), topicKey: input.butler, line, title: line };
   }
   const steward = (k: string | null | undefined): boolean => !!k && (k === STEWARD_ENTRY || !!lead(k)?.is_steward);
@@ -366,7 +366,7 @@ export function sayPayload(raw: string, files: SayFile[], input: PlanInput, p: P
   const entry = input.picks.includes(STEWARD_ENTRY);
   const direct = input.picks.length === 1 && input.snap?.projects.some((x) => x.lead_topic_key === input.picks[0] && x.is_steward);
   let text = entry || direct ? stripMentionsText(raw) : plainMentions(raw);
-  if (entry && !p.blocked && input.picks.length >= 3) text = stewardText(text);
+  if (entry && !p.blocked && input.picks.length >= 2) text = stewardText(text);
   return {
     text: quoted(text, q),
     ...(input.where === 'room' ? { room: true } : {}),
@@ -380,7 +380,7 @@ export function sayPayload(raw: string, files: SayFile[], input: PlanInput, p: P
 export function stewardSendError(input: PlanInput, body: string, files: SayFile[]): string {
   if (!input.picks.includes(STEWARD_ENTRY)) return '';
   if (files.length) return `请不带附件交办${stewardName(input.snap)}`;
-  return !body || input.picks.length === 2 ? moreProjects(input.snap) : '';
+  return !body ? moreProjects(input.snap) : '';
 }
 
 /** 发出去的话在大厅里写交给了谁：“→ T5 汇总 · 协助 T7、夜航改版 负责人” */

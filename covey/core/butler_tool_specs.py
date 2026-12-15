@@ -553,8 +553,11 @@ START_PROJECT = {"type": "boolean", "description": START_WHEN + START_HOW}
 OPEN_WHEN = ("有终点、要拆成几条互相咬合的线、并且占管家规则里开专项那条的五种情形之一，或主人直接说“开个专项”“转成专项”时"
              "填 true：开一个专项，由它的负责人去开专项的话题；只有一条线的、讲措辞口味要主人反复微调的开普通话题，不填。")
 START_PROJECT_FIRST = {"type": "boolean", "description": OPEN_WHEN + START_HOW}
-COORDINATE = {"type": "array", "minItems": 2, "items": {"type": "string"},
-              "description": "仅幕僚长：主人点名的专项完整 id"}
+COORDINATE = {"type": "array", "minItems": 1, "items": {"type": "string"},
+              "description": "仅幕僚长：主人点名的专项完整 id（1 个及以上在做的普通专项）"}
+APPEND_COORDINATE = {"type": "array", "minItems": 1, "items": {"type": "string"},
+                     "description": "仅幕僚长：主人明确要求向这位正在跟进的幕僚长追加的在做普通专项完整 id（1 个及以上）；"
+                                    "不可与 topics 同填，讨论、提问或暂缓不算交办"}
 START_TOPICS = {"type": "array", "items": {"type": "string"},
                 "description": "只在 project 为 true 时用：主人要收进这个专项的已有话题，T 号（如 T531）或话题 id，一个一项。"
                                "它们会直接挂进专项、交给负责人跟进，正在跑的不打断，等主人回答的问题仍归主人；"
@@ -579,7 +582,8 @@ BUTLER_PROJECT_TOOLS = (
          "message": MESSAGE_SHORT,
          "topics": {"type": "array", "items": {"type": "string"},
                     "description": "可选：主人要收进这个专项的已有话题，T 号（如 T531）或话题 id，一个一项。直接挂进专项、交给负责人跟进，"
-                                   "正在跑的不打断，等主人回答的问题仍归主人；挂不上的（没找到、已在别的专项里）回复里会逐个说，要转告主人"}}}},
+                                   "正在跑的不打断，等主人回答的问题仍归主人；挂不上的（没找到、已在别的专项里）回复里会逐个说，要转告主人"},
+         "coordinate": APPEND_COORDINATE}}},
 )
 TIDY_ENV = "COVEY_PROJECT_TIDY"
 TIDY_TOOL = {

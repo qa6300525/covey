@@ -451,7 +451,7 @@ def own_rules(ctx, *, resumed: bool = False) -> str:
     if state and projects.enabled():
         name = butler_settings.load(state).steward_profile.name
         if name:
-            base += f"\n- 「{name}」是幕僚长的称呼。「{name}跟进」与「幕僚长跟进」按同一完整口令核对名单，单独提及不算授权。"
+            base += f"\n- 「{name}」是幕僚长的称呼。「{name}跟进」「{name}追加」与「幕僚长跟进」「幕僚长追加」按同一完整口令核对名单，单独提及不算授权。"
     return role_rules.with_addition(base, state, "butler")
 
 

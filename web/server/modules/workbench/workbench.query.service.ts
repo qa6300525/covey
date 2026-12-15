@@ -61,7 +61,7 @@ import { WAKE_FALLBACK_MS } from './workbench.wake.logic';
 import { collabOf, turnCollabOf } from '@shared/collab';
 import { arr, asRows, missingTable, nodeName, nodeStateName, num, obj, oneLine, str, unescapeHtml } from './workbench.util';
 import {
-  answeredReviewsOf, answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectLaneShape, projectMoveShape, projectOpShape, projectPinShape, recoverShape, revisitCancelShape, revisitNowShape, revisitOf, sessionOf, stewardOf, stuckLookShape, topicArchiveShape, topicPinShape,
+  answeredReviewsOf, answersOf, asksOf, configOf, criteriaOf, deliveryOf, failureOf, gistOf, memoryUndoShape, ownerSendOf, progressOf, projectJoinShape, projectLaneShape, projectMoveShape, projectOpShape, projectPinShape, recoverShape, revisitCancelShape, revisitNowShape, revisitOf, sessionOf, stewardAppendShape, stewardOf, stuckLookShape, topicArchiveShape, topicPinShape,
 } from './workbench.v4';
 
 interface ProjectRow {
@@ -2054,6 +2054,16 @@ export class WorkbenchQueryService {
       if (bad) throw new BadRequestException(bad);
       payload.project_key = str(req.project_key);
       if (typeof payload.from_project === 'string') payload.from_project = payload.from_project.trim();
+      return;
+    }
+    if (kind === 'steward_append') {
+      // 向已有正在跟进的幕僚长追加 1 个及以上在做普通专项
+      const shape = stewardAppendShape(payload, str(req.topic_key), str(req.project_key));
+      if ('error' in shape) throw new BadRequestException(shape.error);
+      payload.project_key = str(req.project_key);
+      payload.targets = shape.targets;
+      if (shape.note !== undefined) payload.note = shape.note;
+      else delete payload.note;
       return;
     }
     if (kind === 'memory_undo') {

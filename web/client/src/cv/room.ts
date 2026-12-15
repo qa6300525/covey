@@ -104,7 +104,7 @@ export function members(snap: SnapshotResponse | undefined): Member[] {
     }
   }
   if (snap.butler_key && out.length === 1) {
-    out.push({ key: STEWARD_ENTRY, kind: 'lead', name: stewardName(snap), project: '', dim: false, stewardHint: '再 @ 至少 2 个专项负责人交办' });
+    out.push({ key: STEWARD_ENTRY, kind: 'lead', name: stewardName(snap), project: '', dim: false, stewardHint: '再 @ 至少 1 个专项负责人交办' });
   }
   for (const p of projects) {
     if (p.is_steward || p.expired || !p.lead_topic_key || !LIVE_PROJECT.has(p.status)) continue;

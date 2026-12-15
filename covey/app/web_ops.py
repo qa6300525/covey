@@ -166,6 +166,7 @@ class Ops:
                        "quota_refresh": self.quota_refresh, "quota_config": self.quota_config, "project_join": self.project_join,
                        "project_move": self.project_move, "project_expire": self.project_expire,
                        "project_pin": self.project_pin, "project_lane": self.project_lane, "topic_pin": self.topic_pin, "topic_archive": self.topic_archive,
+                       "steward_append": self.steward_append,
                        "stuck_look": self.stuck_look}.get(kind)
             if handler is None:
                 raise ValueError(f"不认识的操作：{kind[:20]}")
@@ -1385,6 +1386,24 @@ class Ops:
         if record.get("coordinating"):
             return "已解除幕僚长的委托，请它总结收尾；原专项继续按各自进度执行"
         return f"已请负责人收尾专项「{name}」：它会总结做完了什么、还有什么没做完，再结束这个专项"
+
+    def steward_append(self, state, chat, row, payload) -> str:
+        """主人从网页向已有正在跟进的幕僚长追加 1 个及以上在做的普通专项。"""
+        if not self.runtime.access.is_owner(self.runtime.owner_open_id):
+            raise ValueError("只有主人能交办幕僚长")
+        record = self.owned_project(state, chat, row, "追加跟进专项")
+        targets = payload.get("targets")
+        note = steward.validate_room_note(payload.get("note"))
+        added_scope, added_targets = steward.append_scope_ids(state, chat, record, targets)
+        updated = steward.apply_append(state, chat, record["id"], added_scope, added_targets)
+        names = "、".join(f"{item['id']}「{item['name']}」" for item in added_targets)
+        receipt = f"主人追加交办了以下专项：{names}" + (f"（交办说明：{note}）" if note else "") + "。请核对进展并纳入跟进。"
+        project_lead.add_receipt(state, record["id"], "owner_choice", receipt)
+        lead_topic = str(updated.get("lead_topic_id") or record.get("lead_topic_id") or "")
+        if self.on_touch is not None and lead_topic:
+            self.on_touch(lead_topic)
+        self.runtime.log(f"web steward_append steward={record['id'][:8]} added={','.join(added_scope)}")
+        return "已追加跟进：" + "、".join(f"「{item['name']}」" for item in added_targets)
 
     def project_join(self, state, chat, row, payload) -> str:
         """主人把话题收进专项 from the page (data contract v38): ``topic_key`` an ordinary topic of his private chat taken into the project

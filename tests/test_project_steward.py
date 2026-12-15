@@ -6,7 +6,7 @@ import os
 from types import SimpleNamespace
 from unittest import mock
 
-from covey.app import butler_tools, lane_routing, native_questions, project_end, project_sorter, steward, tidy_apply, tidy_facts
+from covey.app import butler_projects, butler_tools, lane_routing, native_questions, project_end, project_sorter, steward, tidy_apply, tidy_facts
 from covey.app import butler_handoff, project_lead, project_loop, project_members, web_ops
 from covey.backends.codex import appserver
 from covey.core import butler, butler_mcp, butler_settings, project_checklist, project_proposals as proposals, projects
@@ -177,6 +177,104 @@ class EnrolTest(UpCase):
         self.assertTrue(res["ok"], res)
         group = projects.read_record(self.state, res["data"]["project_id"])
         self.assertEqual((group["lane"], group["name_by"]), ("main", "owner"))
+
+    def test_single_project_assignment_and_handover_directives(self):
+        chat = self.env.chat()
+        ids = pair(self.state, chat)
+        for words in (
+            "幕僚长跟进「评测」",
+            "请让幕僚长接手跟进「评测」，保留验收标准。",
+            "把「评测」交给幕僚长",
+            "请把「评测」交由幕僚长跟进，按原计划。",
+        ):
+            with self.subTest(words=words):
+                self.assertEqual(list(steward.assign(self.state, chat, [ids[0]], words)), [ids[0]])
+        for bad in (
+            "幕僚长跟进「评测」？",
+            "能否把「评测」交给幕僚长",
+            "先别把「评测」交给幕僚长",
+            "把「评测」交给幕僚长，暂缓",
+            "把「评测」交给幕僚长不要跟进「看板」",
+            "讨论把「评测」交给幕僚长",
+        ):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                steward.assign(self.state, chat, [ids[0]], bad)
+        with self.assertRaises(ValueError):
+            steward.assign(self.state, chat, [], "幕僚长跟进「评测」")
+        upsert_job_record(self.state, "main-job", user_text="把「评测」交给幕僚长")
+        opened = self.start("single", project=True, title="排期幕僚长", prompt="跟进评测", coordinate=[ids[0]])
+        self.assertTrue(opened["ok"], opened)
+        sw_id = opened["data"]["project_id"]
+        group = projects.read_record(self.state, sw_id)
+        self.assertEqual(list(group["coordinating"]), [ids[0]])
+        self.assertEqual(group["threads"], [])
+        listed = butler_projects.projects_list(self.env, Request("pl", "projects_list", {}, "main-job", 0.0))
+        self.assertTrue(listed["ok"])
+        self.assertIn("幕僚长（跟进 1 个专项：", listed["text"])
+        sw_item = next(p for p in listed["data"]["projects"] if p["id"] == sw_id)
+        self.assertEqual((sw_item["is_steward"], sw_item["coordinating"]), (True, [ids[0]]))
+
+    def test_append_projects_to_existing_steward_via_project_send(self):
+        chat = self.env.chat()
+        ids = pair(self.state, chat)
+        extra = projects.create(self.state, projects.new_record(chat_id=chat, name="训练", now=NOW))[0]["id"]
+        fourth = projects.create(self.state, projects.new_record(chat_id=chat, name="联调", now=NOW))[0]["id"]
+        paused_target = projects.create(self.state, projects.new_record(chat_id=chat, name="停住项", now=NOW))[0]["id"]
+        projects.set_state(self.state, paused_target, projects.PAUSED)
+        other_sw = projects.create(self.state, projects.new_record(chat_id=chat, name="另一幕僚长", now=NOW))[0]["id"]
+        occupied = projects.create(self.state, projects.new_record(chat_id=chat, name="已占用项", now=NOW))[0]["id"]
+        projects.update(self.state, other_sw, lambda r: r.update(coordinating={occupied: "sig"}, state=projects.PAUSED))
+
+        upsert_job_record(self.state, "main-job", user_text="幕僚长跟进「评测」")
+        opened = self.start("single-sw", project=True, title="排期幕僚长", prompt="跟进评测", coordinate=[ids[0]])
+        self.assertTrue(opened["ok"], opened)
+        sw_id = opened["data"]["project_id"]
+        projects.set_lane(self.state, ids[1], "main")
+
+        def send_append(req_id, pid, targets, words, *, message_id="om_owner", extra_args=None):
+            upsert_job_record(self.state, "main-job", user_text=words, message_id=message_id)
+            args = {"pid": pid, "text": "追加跟进", "coordinate": targets, **(extra_args or {})}
+            return butler_projects.project_send(self.env, Request(req_id, "project_send", args, "main-job", 0.0))
+
+        # 正常追加单个主线专项：名单追加 + 赛道升为主线
+        res1 = send_append("app-1", sw_id, [ids[1]], "幕僚长追加跟进「看板」")
+        self.assertTrue(res1["ok"], res1)
+        self.assertEqual(res1["data"]["added"], [ids[1]])
+        self.assertIn("「看板」", res1["text"])
+        sw = projects.read_record(self.state, sw_id)
+        self.assertEqual(set(sw["coordinating"]), {ids[0], ids[1]})
+        self.assertEqual(sw["lane"], "main")
+
+        # 支持「把…加给幕僚长」及带幕僚长名点名追加
+        res2 = send_append("app-2", sw_id, [extra], "把「训练」加给幕僚长")
+        self.assertTrue(res2["ok"], res2)
+        res3 = send_append("app-3", sw_id, [fourth], "把「联调」追加给「排期」幕僚长")
+        self.assertTrue(res3["ok"], res3)
+        self.assertEqual(set(projects.read_record(self.state, sw_id)["coordinating"]), {ids[0], ids[1], extra, fourth})
+
+        # 权限与边界拒绝
+        fresh = projects.create(self.state, projects.new_record(chat_id=chat, name="新项", now=NOW))[0]["id"]
+        self.assertIn("本人", send_append("no-owner", sw_id, [fresh], "把「新项」加给幕僚长", message_id="wake-1")["text"])
+        for i, bad_words in enumerate((
+            "能否把「新项」加给幕僚长",
+            "幕僚长追加「新项」？",
+            "把「新项」加给幕僚长，暂缓",
+            "讨论把「新项」加给幕僚长",
+            "把「新项」追加给「不存在」幕僚长",
+        )):
+            self.assertFalse(send_append(f"bad-w-{i}", sw_id, [fresh], bad_words)["ok"], bad_words)
+        self.assertFalse(send_append("dup-self", sw_id, [ids[0]], "幕僚长追加「评测」")["ok"])
+        self.assertFalse(send_append("dup-other", sw_id, [occupied], "幕僚长追加「已占用项」")["ok"])
+        self.assertFalse(send_append("paused-t", sw_id, [paused_target], "幕僚长追加「停住项」")["ok"])
+        self.assertFalse(send_append("ordinary-p", ids[0], [fresh], "幕僚长追加「新项」")["ok"])
+        self.assertFalse(send_append("mix-topics", sw_id, [fresh], "幕僚长追加「新项」", extra_args={"topics": ["T1"]})["ok"])
+        self.assertFalse(send_append("empty-c", sw_id, [], "幕僚长追加「新项」")["ok"])
+
+        # 已收尾的幕僚长不可追加且不得被重开
+        projects.set_state(self.state, sw_id, projects.DONE)
+        res_done = send_append("done-sw", sw_id, [fresh], "幕僚长追加「新项」")
+        self.assertFalse(res_done["ok"])
+        self.assertEqual(projects.read_record(self.state, sw_id)["state"], projects.DONE)
 
 
 def deploy_question():

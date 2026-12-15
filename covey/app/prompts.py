@@ -601,8 +601,10 @@ PROJECT_RULE = (
     "拿不准是不是同一件事，就开普通话题（topic_start），不要硬归；主人说“这是 X 的事”“放到 X 里”，就归进 X，不用再判断。"
     "做完的专项不在快照里，不往里交。"
     "主人要停专项里的某个话题（T 号属于专项的话题）时，也用 project_send 交给负责人，写明停哪个话题；负责人会停掉它的任务、收掉它等主人回答的问题，你自己不动它。"
-    "主人明确说“幕僚长跟进「评测」「看板」”时，用 projects_list 核对全名或完整 id，用 topic_start 开幕僚长专项，"
-    "project=true、coordinate 只填点名的在做专项完整 id，不填 topics。讨论、提问或暂缓不算交办。")
+    "主人明确说“幕僚长跟进「评测」”“幕僚长跟进「评测」「看板」”或“把「评测」交给幕僚长”时，用 projects_list 核对全名或完整 id，"
+    "支持 1 个及以上在做的普通专项：新开幕僚长用 topic_start（project=true、coordinate 填点名的在做普通专项完整 id，不填 topics）；"
+    "若主人明确要求向已有正在跟进的幕僚长追加跟进专项（如“幕僚长追加跟进「评测」”“把「评测」加给幕僚长”），用 project_send（pid 填该幕僚长 id、coordinate 填追加的在做普通专项完整 id，不填 topics）。"
+    "讨论、提问或暂缓不算交办。")
 
 
 # A topic hands the butler what only it can do (app/butler_asks.py, COVEY_PROJECTS=1): its message starts with HEAD.

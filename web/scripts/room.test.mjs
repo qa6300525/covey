@@ -30,7 +30,7 @@ const turn = (topic_key, seq, role, at, extra = {}) => ({
 test('成员：管家在前，没结束的专项各一位负责人，收起的灰着，做完的不在', () => {
   const m = R.members(snap);
   assert.deepEqual(m.map((x) => [x.name, x.dim]), [['管家', false], ['幕僚长', false], ['节点 负责人', true], ['夜航改版 负责人', false]]);
-  assert.match(m[1].stewardHint, /再 @ 至少 2 个/u);
+  assert.match(m[1].stewardHint, /再 @ 至少 1 个/u);
 });
 
 test('活跃幕僚长替代交办入口，旧名单、已收尾和过期的不会混入普通负责人', () => {
