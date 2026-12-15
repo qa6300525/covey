@@ -727,6 +727,77 @@ class UnifiedSubagentsTests(unittest.TestCase):
                         else:
                             self.assertEqual((cards[0]["status"], after["status"]), ("running", "running"))
 
+    def test_settlement_bypasses_stale_empty_rollout_index_and_never_guesses_from_cumulative_starts(self):
+        """When the 6s rollout scan cache was warmed empty before a rollout with multiple prior
+        task_started entries appeared, settlement forces a fresh scan, records the real snapshot,
+        keeps a post-settle token_count append interrupted, and still reopens on a genuine new start."""
+        from datetime import datetime, timezone
+
+        for warm_empty_index in (False, True):
+            with self.subTest(warm_empty_index=warm_empty_index), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                state = root / "state"
+                topic, parent, child = "topic_stale_idx", "parent-stale-idx", "child-stale-idx"
+                inter, ctx, job = _make_interaction(state, "codex", topic)
+                job.session_id = parent
+                day = root / ".codex" / "sessions" / datetime.now().strftime("%Y/%m/%d")
+                day.mkdir(parents=True)
+                rollout = day / "rollout-stale-idx.jsonl"
+                second = int(time.time())
+                now = second - 2.0
+
+                def _row(at: float, event: str, **fields):
+                    return {
+                        "timestamp": datetime.fromtimestamp(at, timezone.utc).isoformat(),
+                        "type": "event_msg",
+                        "payload": {"type": event, **fields},
+                    }
+
+                cache = {"at": 0.0, "by_parent": {}, "by_id": {}, "dir_stamps": {}}
+                with patch.object(Path, "home", return_value=root), \
+                     patch.object(core_subagents, "_INDEX_CACHE", cache), \
+                     patch.object(core_subagents.time, "time", side_effect=lambda: now):
+                    if warm_empty_index:
+                        self.assertEqual(core_subagents._scan_codex_subagents(), ({}, {}))
+                    rows = [
+                        {"type": "session_meta", "payload": {
+                            "id": child, "parent_thread_id": parent, "thread_source": "subagent"}},
+                        _row(second - 1.8, "task_started", turn_id="earlier-turn"),
+                        _row(second - 1.2, "task_complete", turn_id="earlier-turn"),
+                        _row(second + 0.10, "task_started", turn_id="settled-turn"),
+                    ]
+                    rollout.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+                    now = second + 0.10
+                    inter.structured_harness_event(
+                        ctx, job, "agent_state",
+                        {"id": child, "status": "running", "started_at": second}, None,
+                    )
+                    now = second + 0.30
+                    inter.structured_harness_event(ctx, job, "trace_finished", {}, None)
+                    settled = core_subagents.list_persisted(state, topic)[0]
+                    self.assertEqual(settled["status"], "interrupted")
+                    self.assertTrue(settled.get("settled_rollout_found"))
+                    self.assertEqual(settled.get("settled_rollout_turn_ids"), ["earlier-turn", "settled-turn"])
+
+                    # Late token_count append must stay interrupted (never guessed from cumulative starts=2).
+                    with rollout.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(_row(second + 0.70, "token_count",
+                                                 info={"total_token_usage": {"input_tokens": 12}})) + "\n")
+                    now = second + 7.0
+                    core_subagents.invalidate_topic_cache(state, topic)
+                    cards, _ = core_subagents.sync_topic_subagents(state, topic, [parent])
+                    after = core_subagents.list_persisted(state, topic)[0]
+                    self.assertEqual((cards[0]["status"], after["status"], after["tokens"]["input"]),
+                                     ("interrupted", "interrupted", 12))
+
+                    # A genuine new task_started after settlement reopens to running.
+                    with rollout.open("a", encoding="utf-8") as fh:
+                        fh.write(json.dumps(_row(second + 7.2, "task_started", turn_id="fresh-turn")) + "\n")
+                    core_subagents.invalidate_topic_cache(state, topic)
+                    reopened, _ = core_subagents.sync_topic_subagents(state, topic, [parent])
+                    after_reopen = core_subagents.list_persisted(state, topic)[0]
+                    self.assertEqual((reopened[0]["status"], after_reopen["status"]), ("running", "running"))
+
 
 if __name__ == "__main__":
     unittest.main()

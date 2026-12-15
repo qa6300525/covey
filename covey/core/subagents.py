@@ -1120,13 +1120,15 @@ _FALLBACK_SETTLE_REASONS = frozenset({"web_stop", "turn_stopped", "turn_finished
 
 
 def _capture_rollout_settle_snapshots(candidates: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """Capture rollout task_started count, known turn_ids, and byte offset before fallback settlement.
+    """Capture rollout known turn_ids and byte offset before fallback settlement.
 
     Called outside ``_LOCK`` so ``parse_rollout`` and ``_scan_codex_subagents`` never nest locks.
-    Only probes Codex/rollout candidates; non-Codex event-only subagents do zero extra I/O.
+    When a Codex/rollout candidate is not found in the cached scan index, bypasses the 6s cache
+    once with ``force=True`` so newly created rollout files are never missed.
     """
     snapshots: dict[str, dict[str, Any]] = {}
     by_id: dict[str, dict[str, Any]] | None = None
+    forced_scan = False
     for rec in candidates:
         tid = str(rec.get("thread_id") or "").strip()
         if not tid or tid in snapshots:
@@ -1142,6 +1144,18 @@ def _capture_rollout_settle_snapshots(candidates: list[dict[str, Any]]) -> dict[
                 except OSError:
                     by_id = {}
             meta = by_id.get(tid) if by_id else None
+            if not meta and not forced_scan:
+                forced_scan = True
+                try:
+                    _, by_id = _scan_codex_subagents(force=True)
+                except TypeError:
+                    try:
+                        _, by_id = _scan_codex_subagents()
+                    except OSError:
+                        by_id = {}
+                except OSError:
+                    by_id = {}
+                meta = by_id.get(tid) if by_id else None
             if meta:
                 rpath = str(meta.get("rollout_path") or "").strip()
         if not rpath:
@@ -1152,7 +1166,7 @@ def _capture_rollout_settle_snapshots(candidates: list[dict[str, Any]]) -> dict[
             parsed = None
         if parsed is not None:
             snapshots[tid] = {
-                "starts": int(parsed.get("task_started_count") or 0),
+                "found": True,
                 "turn_ids": list(parsed.get("task_started_turn_ids") or ()),
                 "size": int(parsed.get("file_size") or 0),
             }
@@ -1160,16 +1174,20 @@ def _capture_rollout_settle_snapshots(candidates: list[dict[str, Any]]) -> dict[
 
 
 def _apply_settle_snapshot(rec: dict[str, Any], snap: dict[str, Any] | None) -> None:
-    if snap is not None:
-        rec["settled_rollout_starts"] = int(snap["starts"])
+    if snap is not None and snap.get("found"):
+        rec["settled_rollout_found"] = True
         rec["settled_rollout_turn_ids"] = list(snap["turn_ids"])
         rec["settled_rollout_size"] = int(snap["size"])
-    elif "rollout_task_starts" in rec:
-        rec["settled_rollout_starts"] = int(rec.get("rollout_task_starts") or 0)
-        if "rollout_task_turn_ids" in rec:
-            rec["settled_rollout_turn_ids"] = list(rec.get("rollout_task_turn_ids") or ())
-        if rec.get("source") == "rollout" and int(rec.get("file_size") or 0) > 0:
-            rec["settled_rollout_size"] = int(rec.get("file_size") or 0)
+    elif rec.get("source") == "rollout" and int(rec.get("file_size") or 0) > 0:
+        rec["settled_rollout_found"] = True
+        rec["settled_rollout_turn_ids"] = list(rec.get("rollout_task_turn_ids") or ())
+        rec["settled_rollout_size"] = int(rec.get("file_size") or 0)
+    else:
+        # Still no rollout file on disk after bypassing cache: record an empty baseline
+        # (offset 0, no known turns) and never guess from cumulative start counts.
+        rec["settled_rollout_found"] = False
+        rec["settled_rollout_turn_ids"] = []
+        rec["settled_rollout_size"] = 0
 
 
 def reconcile_orphan_subagents(
@@ -1359,33 +1377,21 @@ def _merge_rollout_record(
         parsed_status = str(parsed.get("status") or cur.get("status") or "preparing")
         parsed_mtime = int(parsed.get("file_mtime_ns") or 0)
         parsed_size = int(parsed.get("file_size") or 0)
-        parsed_starts = int(parsed.get("task_started_count") or 0)
         parsed_turn_ids = list(parsed.get("task_started_turn_ids") or ())
         parsed_offsets = list(parsed.get("task_started_offsets") or ())
-        has_settled_baseline = (
-            "settled_rollout_starts" in cur
-            or "settled_rollout_turn_ids" in cur
-            or "settled_rollout_size" in cur
-            or "rollout_task_starts" in cur
-        )
-        if has_settled_baseline:
-            known_turn_ids = set(cur.get("settled_rollout_turn_ids") or cur.get("rollout_task_turn_ids") or ())
+        # Never guess from cumulative task_started counts: a settled subagent reopens ONLY when
+        # a recorded rollout snapshot proves a task_started appeared after settlement (new turn_id
+        # not in settled_rollout_turn_ids, or a task_started at byte offset >= settled_rollout_size).
+        # Whenever settlement had no rollout file (settled_rollout_found is False), stay interrupted
+        # and anchor the snapshot to the discovered file so any subsequent start can reopen it.
+        if cur.get("settled_rollout_found"):
+            known_turn_ids = set(cur.get("settled_rollout_turn_ids") or ())
             settled_size = int(cur.get("settled_rollout_size") or 0)
-            settled_starts = (
-                int(cur["settled_rollout_starts"])
-                if "settled_rollout_starts" in cur
-                else int(cur.get("rollout_task_starts") or 0)
-            )
-            has_new_turn_id = bool(parsed_turn_ids and any(t not in known_turn_ids for t in parsed_turn_ids)) if (
-                "settled_rollout_turn_ids" in cur or "rollout_task_turn_ids" in cur
-            ) else False
+            has_new_turn_id = bool(parsed_turn_ids and any(t not in known_turn_ids for t in parsed_turn_ids))
             has_start_after_pos = settled_size > 0 and any(off >= settled_size for off in parsed_offsets)
-            has_more_starts = parsed_starts > settled_starts
-            has_new_start = has_new_turn_id or has_start_after_pos or has_more_starts
+            has_new_start = has_new_turn_id or has_start_after_pos
         else:
-            # Rollout file was neither synced before settlement nor present on disk at settlement:
-            # a single initial task_started belongs to the already-settled run; >1 indicates a new run.
-            has_new_start = parsed_starts > 1
+            has_new_start = False
         keep_stopped = (
             cur.get("status") == "interrupted"
             and cur.get("end_reason") in _FALLBACK_SETTLE_REASONS
@@ -1419,7 +1425,6 @@ def _merge_rollout_record(
             "last_activity_at": int(cur.get("last_activity_at") or 0) if keep_stopped else int(parsed.get("last_activity_at") or cur.get("last_activity_at") or 0),
             "ended_at": int(cur.get("ended_at") or 0) if keep_stopped else int(parsed.get("ended_at") or cur.get("ended_at") or 0),
             "ordinal": int(parsed.get("ordinal") or cur.get("ordinal") or 0),
-            "rollout_task_starts": parsed_starts,
             "rollout_task_turn_ids": parsed_turn_ids,
             "file_mtime_ns": parsed_mtime,
             "file_size": parsed_size,
@@ -1435,14 +1440,12 @@ def _merge_rollout_record(
             rec["harness"] = str(cur["harness"])
         if keep_stopped and cur.get("end_reason"):
             rec["end_reason"] = str(cur["end_reason"])
-            rec["settled_rollout_starts"] = (
-                int(cur["settled_rollout_starts"]) if "settled_rollout_starts" in cur else parsed_starts
-            )
+            rec["settled_rollout_found"] = True
             rec["settled_rollout_turn_ids"] = (
-                list(cur["settled_rollout_turn_ids"]) if "settled_rollout_turn_ids" in cur else parsed_turn_ids
+                list(cur["settled_rollout_turn_ids"]) if cur.get("settled_rollout_found") else parsed_turn_ids
             )
             rec["settled_rollout_size"] = (
-                int(cur["settled_rollout_size"]) if "settled_rollout_size" in cur else parsed_size
+                int(cur["settled_rollout_size"]) if cur.get("settled_rollout_found") else parsed_size
             )
         changed = any(
             cur.get(k) != rec.get(k)
