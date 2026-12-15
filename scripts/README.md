@@ -12,6 +12,8 @@
 | `install_console_browser.sh` | 装 Covey 自动补齐飞书应用要用的无头浏览器：数据根下的 Python 虚拟环境加 Playwright 和 Chromium，并真启动一次验证（[飞书应用](../docs/feishu-app.md)） |
 | `install_skills.sh` | 把 `skills/` 同步到 Codex 和 Claude Code 的 Skills 目录；`./install --skills` 也做这件事 |
 | `upgrade.sh` | 日常升级：把 `./install` 装的机器人换到上游的新提交，替 `deploy_bridge.sh` 做前后几步（[部署](../docs/deploy.md)） |
+| `remote_exec_agent.py` | 跨平台单文件远端执行端（macOS / Linux / Windows，支持 `--roots-file` 多目录白名单别名、只读并发池与按 root 互斥锁；启动模板见 `scripts/remote_exec_templates/`） |
+| `covey_switch_primary.py` | 双向无损切主工具集（`plan`/`sync`/`rewrite`/`verify`，支持 `--direction mac-to-rubrics` 与 `rubrics-to-mac`、`--dry-run` 及 5 项割接校验） |
 | `setup_harness_bridge.sh` | **已弃用，用 `./install`。** 旧安装脚本，只在要手工控制每一步时用（[手工安装](../docs/manual-install.md)），运行时会在 stderr 提示 |
 
 ## 维护者用

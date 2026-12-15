@@ -1,0 +1,15 @@
+{
+  "default": "covey",
+  "roots": [
+    {
+      "alias": "covey",
+      "path": "/Users/user/repos/covey",
+      "note": "Primary repository"
+    },
+    {
+      "alias": "docs",
+      "path": "/Users/user/Documents/reports",
+      "note": "Local documents directory"
+    }
+  ]
+}

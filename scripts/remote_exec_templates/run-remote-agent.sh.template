@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Linux / container launcher template for Covey cross-platform remote execution agent.
+# Symmetrically serves Linux hosts (e.g. when macOS runs as primary and Linux acts as executor).
+set -euo pipefail
+
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+AGENT_SCRIPT="${AGENT_SCRIPT:-/home/user/covey/scripts/remote_exec_agent.py}"
+WEB_CONFIG="${WEB_CONFIG:-/home/user/covey-data/web/web.json}"
+ROOTS_FILE="${ROOTS_FILE:-/home/user/covey-data/remote-agent-roots.json}"
+NODE_NAME="${NODE_NAME:-linux-node}"
+READ_WORKERS="${READ_WORKERS:-4}"
+LOG_FILE="${LOG_FILE:-/home/user/covey-data/logs/remote-agent.log}"
+LOCK_FILE="${LOCK_FILE:-/tmp/covey-remote-agent-${NODE_NAME}.lock}"
+
+mkdir -p "$(dirname "$LOG_FILE")"
+export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+export PYTHONIOENCODING="utf-8"
+
+exec 9>"$LOCK_FILE"
+if ! flock -n 9; then
+  echo "remote-agent (${NODE_NAME}) is already running" >&2
+  exit 0
+fi
+
+while true; do
+  "$PYTHON_BIN" -B "$AGENT_SCRIPT" \
+    --config "$WEB_CONFIG" \
+    --node "$NODE_NAME" \
+    --roots-file "$ROOTS_FILE" \
+    --read-workers "$READ_WORKERS" \
+    >>"$LOG_FILE" 2>&1 || true
+  sleep 3
+done

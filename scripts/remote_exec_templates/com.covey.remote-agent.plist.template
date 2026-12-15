@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.covey.remote-agent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/homebrew/bin/python3</string>
+    <string>-B</string>
+    <string>/Users/user/covey-data/scripts/remote_exec_agent.py</string>
+    <string>--config</string>
+    <string>/Users/user/covey-data/web/web.json</string>
+    <string>--node</string>
+    <string>mac</string>
+    <string>--roots-file</string>
+    <string>/Users/user/covey-data/remote-agent-roots.json</string>
+    <string>--read-workers</string>
+    <string>4</string>
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+    <key>PYTHONIOENCODING</key>
+    <string>utf-8</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ThrottleInterval</key>
+  <integer>5</integer>
+  <key>StandardOutPath</key>
+  <string>/Users/user/covey-data/logs/remote-agent.log</string>
+  <key>StandardErrorPath</key>
+  <string>/Users/user/covey-data/logs/remote-agent.log</string>
+</dict>
+</plist>
