@@ -27,7 +27,7 @@ FAILOVER_CODES = frozenset(COOLDOWN_SECONDS)
 DEGRADED_COOLDOWN_RETRIES = 2
 DEGRADED_RECENT_SECONDS = 120
 HEALTHY_RECENT_SECONDS = 900
-MAX_RESET_COOLDOWN = 6 * 3600
+MAX_RESET_COOLDOWN = 7 * 86400  # Honor weekly/multi-day upstream quota resets (up to 7 days).
 
 ERROR_LABELS = {
     "rate_limited": "上游限流",
@@ -141,7 +141,16 @@ def observe(
 
     until = 0.0
     if should_cool and canonical_error in FAILOVER_CODES:
-        until = now + cooldown_duration(canonical_error, reset_at=reset_at, now=now)
+        dur = cooldown_duration(canonical_error, reset_at=reset_at, now=now)
+        # First transient authentication_error right after a healthy response (e.g. proxy OAuth timeout)
+        # uses a short 120s cooldown instead of poisoning the entire backend for 1800s.
+        if (
+            canonical_error == "authentication_error"
+            and existing.get("status") == "responded"
+            and 0 <= (now - float(existing.get("checked_at") or 0)) <= HEALTHY_RECENT_SECONDS
+        ):
+            dur = min(dur, 120.0)
+        until = now + dur
     elif status == "degraded":
         prev_until = float(existing.get("cooldown_until") or 0)
         if prev_until > now:

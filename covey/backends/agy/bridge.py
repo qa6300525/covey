@@ -104,6 +104,15 @@ REGION_RE = re.compile(
     r"eligibility check failed.{0,120}(?:location|region|country)",
     re.I,
 )
+# Transient proxy/network timeout during OAuth/token handshake (must carry explicit transport/network timeout
+# evidence; bare "authentication failed or timed out" stays authentication_error to preserve logged-out & multi-account
+# switching semantics).
+AUTH_TIMEOUT_RE = re.compile(
+    r"(?:authentication\s+failed\s+or\s+timed\s+out|auth\w*\s+timed?\s*out)[^\n]{0,120}"
+    r"(?:i/o timeout|tls handshake timeout|context deadline exceeded|dial tcp|proxy|connection reset|connection refused)"
+    r"|(?:i/o timeout|tls handshake timeout|context deadline exceeded|dial tcp|proxy)[^\n]{0,120}oauth",
+    re.I,
+)
 AUTH_RE = re.compile(r"authenticat|sign(ed)? ?in|log(ged)? ?in|unauthori[sz]ed|\b401\b|credential", re.I)
 LIMIT_RE = re.compile(r"\b429\b|rate.?limit|resource.?exhausted|too many requests|"
                       r"(?:model[_ ])?capacity[_ ]exhausted|no capacity available", re.I)
@@ -1530,11 +1539,16 @@ class StreamRows:
             index = step.get("step_index")
             if type(index) is int:
                 self.kinds[index] = str(step.get("step_type") or "")
-                if self.kinds[index] == "user_input" and self.control is not None:
-                    # Only now has agy taken this process's words into the conversation: a supplement's SIGINT
-                    # between init and user_input aborts the initial send and loses the turn's original message.
-                    with self.control.lock:
-                        self.control.ready = not self.control.closing
+                if self.kinds[index] == "user_input":
+                    if self.control is not None:
+                        # Only now has agy taken this process's words into the conversation: a supplement's SIGINT
+                        # between init and user_input aborts the initial send and loses the turn's original message.
+                        with self.control.lock:
+                            self.control.ready = not self.control.closing
+                    try:
+                        self.adapter.emit("model_request", {})
+                    except Exception:
+                        pass
                 if self.kinds[index] == "agent_response" and isinstance(step.get("text_delta"), str):
                     self.texts[index] = self.texts.get(index, "") + step["text_delta"]
         try:
@@ -1551,6 +1565,8 @@ def error_code(error):
     (``server_fault``); the last two are what app/auto_retry.py retries."""
     if REGION_RE.search(error):
         return "region_blocked"
+    if AUTH_TIMEOUT_RE.search(error):
+        return "server_fault"
     if AUTH_RE.search(error):
         return "authentication_error"
     if POLICY_RE.search(error):
@@ -1614,8 +1630,11 @@ def stderr_lines(stderr):
 
 
 def auth_failure(stderr):
-    """Whether agy stopped for want of a login (it prints its sign-in URL or auth error on stderr)."""
-    return bool(AUTH_RE.search(ERROR_ID_RE.sub("", stderr or "")))
+    """Whether agy stopped for want of a login (excluding transient network/proxy auth timeouts)."""
+    cleaned = ERROR_ID_RE.sub("", stderr or "")
+    if AUTH_TIMEOUT_RE.search(cleaned):
+        return False
+    return bool(AUTH_RE.search(cleaned))
 
 
 def bare_400(words) -> bool:
@@ -1675,6 +1694,8 @@ LOST_NOTE = "Antigravity 服务端对一次模型请求回了 {what}，在同一
 # model request hung.
 STALL_SWITCH = "COVEY_AGY_STALL_MINUTES"
 STALL_MINUTES = 10
+FIRST_EVENT_SWITCH = "COVEY_AGY_FIRST_EVENT_SECONDS"
+FIRST_EVENT_DEFAULT = 0  # 0: disabled by default; set e.g. 90 to fail fast when no CLI/model event arrives.
 MAX_STALLS = 2  # Hung requests of one turn that go on in the same conversation; the next one fails it as server_fault.
 STALL_LOOK = 5.0  # Seconds between two looks of StallWatch.
 MAX_TIMER_SECONDS = 86400  # Longest wait of a timer (schedule) StallWatch allows for.
@@ -1899,33 +1920,53 @@ class AgyControl:
             stop_group(process, STOP_SECONDS)
 
 
+def first_event_seconds() -> float:
+    """COVEY_AGY_FIRST_EVENT_SECONDS (0 when unset or invalid; clamped 0..1800): early stall threshold before any step arrives."""
+    raw = str(cenv.get(FIRST_EVENT_SWITCH, "") or "").strip()
+    try:
+        secs = int(raw) if raw else FIRST_EVENT_DEFAULT
+    except ValueError:
+        secs = FIRST_EVENT_DEFAULT
+    return float(secs if 0 <= secs <= 1800 else FIRST_EVENT_DEFAULT)
+
+
 class StallWatch:
     """One agy process's watch: once it has printed nothing for ``seconds`` (``rows.last``, or the end of a timer it waits
     for, ``rows.quiet_until``) while none of its tool or subagent steps is under way (``rows.under_way``), its model
-    request hung, and ``control.stall`` stops it. Looks every ``look`` seconds until ``stop``; ``seconds`` 0: never."""
+    request hung, and ``control.stall`` stops it. When ``first_event`` > 0 and no step has arrived yet, that shorter
+    threshold applies first. Looks every ``look`` seconds until ``stop``; both 0: never."""
 
-    def __init__(self, control, rows, seconds, look=None):
+    def __init__(self, control, rows, seconds, look=None, *, first_event: float = 0.0):
         self.control, self.rows, self.seconds = control, rows, seconds
+        self.first_event = float(first_event or 0.0)
         self.look = STALL_LOOK if look is None else look
         self.done = threading.Event()
 
     def start(self):
-        if self.seconds > 0:
+        if self.seconds > 0 or self.first_event > 0:
             threading.Thread(target=self.run, name="agy-stall-watch", daemon=True).start()
         return self
 
+    def threshold(self) -> float:
+        if self.first_event > 0 and not self.rows.kinds:
+            return min(self.seconds, self.first_event) if self.seconds > 0 else self.first_event
+        return self.seconds
+
     def hung(self, now):
         rows = self.rows
+        limit = self.threshold()
+        if limit <= 0:
+            return False
         # Once agy said its result the turn is over: a process slow to exit after it is no hung request.
         return (rows.result is None and not rows.under_way
-                and now - max(rows.last, rows.quiet_until) >= self.seconds)
+                and now - max(rows.last, rows.quiet_until) >= limit)
 
     def run(self):
         while not self.done.wait(self.look):
             if self.hung(time.monotonic()) and not self.done.is_set() and self.control.stall(self.rows.process):
                 logging.getLogger(__name__).warning("agy printed nothing for %ss with no step under way: its model "
                                                     "request hung, stopped to go on in the same conversation",
-                                                    round(self.seconds))
+                                                    round(self.threshold()))
                 return
 
     def stop(self):
@@ -2141,7 +2182,7 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model=""):
             # summary is read there (tool_summary); a device's are on the device.
             adapter.home = None if device_of(ctx) else (env or {}).get("HOME") or str(Path.home())
             adapter.fresh = rows.expected_session is None  # Not resuming a conversation: its result.usage is the turn's.
-            watch = StallWatch(control, rows, stall).start()
+            watch = StallWatch(control, rows, stall, first_event=first_event_seconds()).start()
             # What the model says while a background command holds the stream back, read from its transcript.
             notes = NoteWatch(adapter, rows).start()
             try:

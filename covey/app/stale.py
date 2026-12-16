@@ -318,3 +318,50 @@ def apply_zombie_cleanup(
         "skipped": skipped,
         "cleaned_at": stamp,
     }
+
+
+def reap_orphan_running(
+    state_dir: Path,
+    *,
+    active_keys: set[str] | frozenset[str] = frozenset(),
+    min_age_seconds: float = 120.0,
+    now: float | None = None,
+) -> list[str]:
+    """Runtime self-heal for orphaned RUNNING jobs whose runner process exited without watcher settlement.
+    Only touches jobs absent from ``active_keys``, with no live runner, no ``done.json``, and stale beyond
+    ``min_age_seconds``. Safe under per-record locks along legal JOB_TRANSITIONS."""
+    now_ts = time.time() if now is None else float(now)
+    root = Path(state_dir)
+    jdir = jobs_dir(root)
+    if not jdir.is_dir():
+        return []
+    reaped: list[str] = []
+    for path in sorted(jdir.glob("*.json")):
+        record = read_job_record(path)
+        if not isinstance(record, dict):
+            continue
+        status = str(record.get("status") or "")
+        if status not in RUNNING:
+            continue
+        key = str(record.get("key") or path.stem)
+        if not key or key in active_keys:
+            continue
+        rdir = run_dir(root, key)
+        if runner_alive(rdir) or (rdir / "done.json").exists():
+            continue
+        updated = epoch_seconds(record.get("updated_at")) or epoch_seconds(record.get("created_at")) or now_ts
+        if (now_ts - updated) < float(min_age_seconds):
+            continue
+        updated_row = transition_job_record(
+            root,
+            key,
+            {status},
+            status="interrupted",
+            interrupted_at=utc_now_iso(),
+            status_message="任务执行进程已退出且未回写终态，系统已自动收敛为中断，可直接点「检查并继续」。",
+            process_alive=False,
+            command_since=None,
+        )
+        if updated_row is not None:
+            reaped.append(key)
+    return reaped

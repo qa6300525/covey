@@ -127,6 +127,12 @@ def _task_monitor(ctx, job, *, cards, runtime, record_job_state, send_text, pref
     messenger = getattr(cards, "messenger", None)
     images = (TurnImages(ctx, job, messenger=messenger, voice=cards.voice, log=runtime.log)
               if messenger is not None and getattr(cards, "voice", None) is not None else None)
+    live_state_path = None
+    if getattr(ctx, "state_dir", None):
+        rdir = Path(ctx.state_dir) / "runs" / job_key(job.message_id, job.job_id)
+        if rdir.is_dir():
+            live_state_path = rdir / "live-state.json"
+    redacted = bool(getattr(ctx, "options", None) and ctx.options.get("redaction_enabled"))
     return TaskMonitor(job, Path(job.checkpoint_path),
         lambda content: cards.update_card_activity(ctx, job, content),
         lambda **fields: record_job_state(ctx, job, "running", "任务执行中", **fields),
@@ -135,7 +141,8 @@ def _task_monitor(ctx, job, *, cards, runtime, record_job_state, send_text, pref
         starting=STARTING.format(starting) if starting else "",
         state=lambda phase, asking: cards.show_running_summary(ctx, job, phase, asking),
         images=images, history=_earlier_turns(ctx, job, runtime.log),
-        stuck=(lambda on: cards.show_stuck(ctx, job, on)) if callable(getattr(cards, "show_stuck", None)) else None)
+        stuck=(lambda on: cards.show_stuck(ctx, job, on)) if callable(getattr(cards, "show_stuck", None)) else None,
+        live_state_path=live_state_path, harness_name=prefix, redacted=redacted)
 
 
 def _earlier_turns(ctx, job, log):
@@ -363,6 +370,8 @@ def _run_turn(job, ctx, *, harness, runtime, cards, sessions, runs, record_job_s
             raise JobCancelled("任务进程收到 SIGTERM")
         device_turns.verdict(job)  # A device that stayed away or lost the task: interrupted, or failed (DeviceLost, DeviceGone).
         settling = True
+        if activity is not None:
+            activity.mark_settling()
         settle_turn(turn, result, ctx, job, sessions=sessions, session_id=session_id, revision=revision,
                     runtime=runtime, prefix=prefix)
         if job.cancel_event.is_set() and turn.final_text:

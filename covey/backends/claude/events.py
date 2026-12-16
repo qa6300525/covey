@@ -126,13 +126,20 @@ class ClaudeEventAdapter:
                 self.emit("token_usage", {"output_tokens": usage["output_tokens"]})
 
     def stream_delta(self, event):
-        """A root partial-message event: the reply text so far."""
+        """A root partial-message event: reply text or throttled thinking heartbeat."""
         if event.get("type") == "message_start":
             self.partial_text = ""
         delta = event.get("delta") or {}
-        if delta.get("type") == "text_delta" and isinstance(delta.get("text"), str):
+        kind = delta.get("type")
+        if kind == "text_delta" and isinstance(delta.get("text"), str):
             self.partial_text = (self.partial_text + delta["text"])[-4 * 1024 * 1024:]
             self.emit("answer_snapshot", {"text": self.partial_text})
+        elif kind == "thinking_delta" and isinstance(delta.get("thinking"), str):
+            now = time.monotonic()
+            last = getattr(self, "_last_thinking_beat", 0.0)
+            if now - last >= 0.5:
+                self._last_thinking_beat = now
+                self.emit("model_reasoning", {})
 
     def system_task(self, row):
         """A task_started/progress/notification row: a shell command step or a child agent."""

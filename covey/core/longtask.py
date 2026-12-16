@@ -13,9 +13,12 @@ from covey.core.metrics import run_start
 from covey.core import progress as turn_progress
 from covey.core.turn_words import START_PHASE, UNSET_PHASES
 from covey.core import turn_words
-from covey.core.state import utc_now_iso
+from covey.core.state import utc_now_iso, write_json
 from covey.core.status_line import (REASONING, THINKING, WAITING_FOR_MODEL, Facts, status_summary,
                                              status_text, step_text, trace_progress)
+
+LIVE_STATE_MIN_INTERVAL = 0.2  # Minimum interval (seconds) between non-transition live-state.json writes.
+LIVE_REASONING_PREVIEW_CHARS = 240
 
 
 # The phase of the checkpoint a turn starts with (app/worker.py): until the model writes its own, the status line
@@ -43,6 +46,9 @@ class TaskMonitor:
         images=None,
         history=(),
         stuck=None,
+        live_state_path: Path | None = None,
+        harness_name: str = "",
+        redacted: bool = False,
     ):
         """``state``: told (phase, asking) when the checkpoint's phase ("" before one) or a model's question
         waiting for its answer changes, for the card's chat-list preview. ``images``: told the checkpoint each time
@@ -94,19 +100,134 @@ class TaskMonitor:
         self.command, self.command_kept = None, False
         # The background tasks the turn waits on once its reply is out (core/progress.py background_tasks), described.
         self.background = ()
+        self.live_state_path = Path(live_state_path) if live_state_path is not None else None
+        self.harness_name = str(harness_name or "")
+        self.redacted = bool(redacted)
+        self._live_lock = threading.Lock()
+        self._live_seq = 0
+        self._live_stage = "spawning"
+        self._live_stage_since = self.wall()
+        self._live_last_write = float("-inf")
+        self._settling = False
+        self._reasoning_preview = ""
+        self._reasoning_chars = 0
 
     def output(self):
         """Streamed answer text is progress. Lock-free: tick holds the lock across card I/O."""
         self.output_at = self.wall()
+        self._write_live_state(force_stage="streaming")
 
-    def reasoning(self):
+    def reasoning(self, preview: str = "", chars: int = 0):
         """The model began reasoning that streams no text: progress, and no longer waiting. Lock-free too."""
         self.reasoning_at = self.wall()
+        if not self.redacted:
+            if isinstance(preview, str) and preview.strip():
+                self._reasoning_preview = preview.strip()[-LIVE_REASONING_PREVIEW_CHARS:]
+            if isinstance(chars, int) and chars > self._reasoning_chars:
+                self._reasoning_chars = chars
+        self._write_live_state(force_stage="reasoning")
 
     def request(self):
         """The backend's first model call started: no longer starting. Lock-free too."""
         if self.requested_at is None:
             self.requested_at = self.wall()
+            self._write_live_state(force_stage="waiting_ttft")
+
+    def mark_settling(self):
+        """Backend finished; entering verification and card delivery."""
+        self._settling = True
+        self._write_live_state(force_stage="settling", force=True)
+
+    def _derive_live_stage(self, facts=None) -> tuple[str, dict | None]:
+        """Derive T387 v1 live-state stage and active_step from current monitor + trace state."""
+        trace = getattr(self.job, "tool_trace", None)
+        active_step = None
+        if trace is not None and getattr(trace, "steps", None):
+            for step in reversed(trace.steps):
+                if getattr(step, "status", "") == "running":
+                    active_step = {
+                        "id": str(getattr(step, "key", "") or ""),
+                        "title": str(getattr(step, "title", "") or getattr(step, "detail", "") or "")[:80],
+                        "started_at": getattr(step, "started_at", None),
+                    }
+                    break
+        if self._settling:
+            return "settling", active_step
+        retry = getattr(self.job, "backend_retry", None)
+        if retry:
+            return "retrying", active_step
+        if active_step is not None:
+            return "tool_use", active_step
+        if self.output_at is not None and (self.reasoning_at is None or self.output_at >= self.reasoning_at):
+            return "streaming", active_step
+        if self.reasoning_at is not None:
+            return "reasoning", active_step
+        if self.requested_at is not None:
+            return "waiting_ttft", active_step
+        timings = getattr(self.job, "timings", None) or {}
+        if timings.get("backend_started") or timings.get("backend_requested"):
+            return "connecting", active_step
+        return "spawning", active_step
+
+    def _write_live_state(self, facts=None, *, force_stage: str = "", force: bool = False) -> None:
+        """Write optional runs/<key>/live-state.json (T387 v1 schema); stage transitions flush immediately, others throttle 200ms."""
+        path = self.live_state_path
+        if path is None:
+            return
+        now_mono = self.clock()
+        now_wall = self.wall()
+        with self._live_lock:
+            stage, active_step = self._derive_live_stage(facts)
+            if force_stage and stage not in ("retrying", "settling"):
+                stage = force_stage
+            stage_changed = stage != self._live_stage
+            if not force and not stage_changed and (now_mono - self._live_last_write) < LIVE_STATE_MIN_INTERVAL:
+                return
+            if stage_changed:
+                self._live_stage = stage
+                self._live_stage_since = now_wall
+            self._live_seq += 1
+            self._live_last_write = now_mono
+            trace = getattr(self.job, "tool_trace", None)
+            out_tokens = int(getattr(trace, "output_tokens", 0) or 0) if trace is not None else 0
+            gen_secs = float(getattr(trace, "generation_seconds", 0.0) or 0.0) if trace is not None else 0.0
+            tps = round(out_tokens / gen_secs, 1) if out_tokens > 0 and gen_secs > 0 else 0.0
+            ctx_tokens = getattr(trace, "context_tokens", None) if trace is not None else None
+            ctx_window = getattr(trace, "context_window", None) if trace is not None else None
+            ctx_pct = (round(float(ctx_tokens) / float(ctx_window) * 100.0, 1)
+                       if isinstance(ctx_tokens, (int, float)) and isinstance(ctx_window, (int, float)) and ctx_window > 0
+                       else None)
+            ttft_sec = getattr(trace, "ttft_seconds", None) if trace is not None else None
+            ttft_ms = round(float(ttft_sec) * 1000.0, 1) if isinstance(ttft_sec, (int, float)) else None
+            retry_raw = getattr(self.job, "backend_retry", None)
+            retry = dict(retry_raw) if isinstance(retry_raw, dict) and retry_raw else None
+            alive = facts.alive if facts is not None else True
+            payload = {
+                "v": 1,
+                "job_id": str(getattr(self.job, "message_id", "") or getattr(self.job, "job_id", "")),
+                "topic_key": str(getattr(self.job, "topic_id", "") or ""),
+                "turn_seq": int(getattr(self.job, "job_id", 0) or 0),
+                "live_seq": self._live_seq,
+                "stage": self._live_stage,
+                "stage_since": round(self._live_stage_since, 3),
+                "heartbeat_at": round(now_wall, 3),
+                "process_alive": alive if alive is not None else True,
+                "model": str(getattr(self.job, "model", "") or ""),
+                "harness": self.harness_name,
+                "ttft_ms": ttft_ms,
+                "retry": retry,
+                "active_step": active_step,
+                "reasoning_preview": "" if self.redacted else self._reasoning_preview,
+                "reasoning_chars": 0 if self.redacted else self._reasoning_chars,
+                "output_tokens": out_tokens,
+                "tokens_per_sec": tps,
+                "context_pct": ctx_pct,
+                "redacted": self.redacted,
+            }
+            try:
+                write_json(path, payload, ensure_ascii=False)
+            except OSError:
+                pass
 
     def tick(self):
         with self.lock:
@@ -171,6 +292,7 @@ class TaskMonitor:
                 self.last_ui = now
                 self.update(status_text(facts))
                 self.frame += 1
+            self._write_live_state(facts)
 
     def step_fields(self):
         """The record's ``steps``, ``step_times`` and ``delivery``: nothing for a checkpoint that never had them, so

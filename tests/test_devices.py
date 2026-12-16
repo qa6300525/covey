@@ -287,7 +287,7 @@ class SshCommandTest(unittest.TestCase):
         self.assertEqual(devices.ssh_argv(self.device, self.config, remote="python3 ~/.covey/shim/x/shim.py hello"), [
             "ssh", "-T", "-o", "BatchMode=yes", "-o", "ControlMaster=auto", "-o", "ControlPersist=600",
             "-o", "ControlPath=/dev/shm/covey-ssh-test/%C.sock", "-o", "ServerAliveInterval=15",
-            "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR",
+            "-o", "ServerAliveCountMax=2", "-o", "ConnectTimeout=5", "-o", "LogLevel=ERROR",
             "-J", "jump.example", "-p", "2222", "gpu1.example", "--", "python3 ~/.covey/shim/x/shim.py hello"])
 
     def test_the_connect_timeout_comes_from_the_defaults_and_ours_come_before_the_devices_options(self):

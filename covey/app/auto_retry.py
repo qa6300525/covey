@@ -260,6 +260,21 @@ def plan(harness, ctx, job, turn, now=None):
     kind = next((name for name, spec in KINDS.items()
                  if name not in (RESOURCE_UNAVAILABLE, AUTO_FALLBACK)
                  and outcome is not None and (outcome.status, outcome.error_code) == spec.outcome), None)
+    early_exit_retry = False
+    if (
+        kind is None
+        and long_ladder()
+        and (cenv.get("COVEY_EARLY_EXIT_RETRY", "") or "").strip() == "1"
+        and outcome is not None
+        and (outcome.status, outcome.error_code) == ("failed", "process_exit")
+        and getattr(getattr(job, "tool_trace", None), "total", 0) == 0
+        and int(getattr(job, KINDS[SERVER_FAULT].count, 0) or 0) == 0
+    ):
+        started = float(getattr(job, "started_at", 0) or 0)
+        elapsed = (now - started) if started > 0 else 0.0
+        if 0 <= elapsed <= 20.0:
+            kind = SERVER_FAULT
+            early_exit_retry = True
     if kind is None or (kind == INCOMPLETE and (job.timeout or 0) > 0):
         return None
     if not applies(harness, ctx, kind):
@@ -280,7 +295,8 @@ def plan(harness, ctx, job, turn, now=None):
     reset = limit_reset(turn, now) if kind == RATE_LIMITED and long_ladder() else 0.0
     if reset and idle >= MAX_IDLE:
         return None  # MAX_IDLE retries at a reset that went nowhere: the failure card stays.
-    due = (max(reset, now) + RESET_AFTER if reset else now + ladder[done]) + jitter()
+    delay = 5.0 if early_exit_retry else ladder[done]
+    due = (max(reset, now) + RESET_AFTER if reset else now + delay) + jitter()
     return Planned(due, done + 1, kind, reset, progress, idle)
 
 

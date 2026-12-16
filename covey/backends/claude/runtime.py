@@ -27,6 +27,7 @@ from covey.backends.claude.process import (ClaudeProcess, IMAGE_FRAME, failure_e
                                             save_transport_details, transport_error, transport_failure_details)
 from covey.core.attachments import MAX_IMAGE_BYTES, read_images
 from covey.core.completion import CompletionBudget
+from covey.core import env as cenv
 from covey.core.failure import said_of
 from covey.core.harness import JobCancelled, turn_context_note
 from covey.core.state import write_private_text
@@ -110,17 +111,32 @@ def settle_failure(state, control, keep_last_reply):
     return ("timed_out", "settle_timeout"), False
 
 
+CLAUDE_STALL_SWITCH = "COVEY_CLAUDE_STALL_MINUTES"
+
+
+def _claude_stall_seconds() -> float:
+    raw = str(cenv.get(CLAUDE_STALL_SWITCH, "") or "").strip()
+    try:
+        mins = int(raw) if raw else 0
+    except ValueError:
+        mins = 0
+    return float(mins * 60) if 0 < mins <= 1440 else 0.0
+
+
 def read_rows(process, state, control, adapter, waiting, flush_events, keep_last_reply):
     """Read the CLI's rows until its output ends, the settle wait after the root result runs out
     or the completion budget expires: (rc, failure, stopped). Stops, timeouts and stream or
     transport errors raise to run_stream."""
     rc, failure, stopped = None, None, False
     replied = closing_deadline = None
+    stall_sec = _claude_stall_seconds()
+    last_row_at = time.monotonic()
     while True:
         if control.control_error:
             raise transport_error("input_delivery_uncertain")
         row = process.receive()
         if row is not None:
+            last_row_at = time.monotonic()
             kind = row.get("type")
             if kind == "bridge_error":
                 raise ValueError("Invalid Claude JSON stream")
@@ -138,6 +154,12 @@ def read_rows(process, state, control, adapter, waiting, flush_events, keep_last
                 process.policy_stop = True
                 break  # close_stream stops this task's private process group before UI delivery.
             flush_events()
+        elif stall_sec > 0 and closing_deadline is None and state.result is None:
+            has_active_work = bool(getattr(adapter, "foreground_commands", None) or getattr(adapter, "commands", None))
+            if not has_active_work and (time.monotonic() - last_row_at) >= stall_sec:
+                failure = ("failed", "server_fault")
+                stopped = True
+                break
         if closing_deadline is not None and time.monotonic() >= closing_deadline:
             failure, stopped = settle_failure(state, control, keep_last_reply)
             break
@@ -311,6 +333,7 @@ def run_stream(backend, request, env):
         session_touched = True
         control.prompt_id = str(uuid.uuid4())
         control.send_user(content, control.prompt_id)
+        emit("model_request", {})
         stage = "receive_events"
         # Background tasks may run for days: no default limit, only the task timeout or a
         # configured one. Each root reply restarts a configured wait.

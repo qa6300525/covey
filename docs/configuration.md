@@ -610,6 +610,15 @@ python3 -B bin/covey_service.py set --state-dir "$STATE_DIR" \
 | `COVEY_STORE_LRU_MAX` | `core/store.py`（`_default_lru_max`） | `16384`（范围 `64`–`262144`）：单目录 `JsonDirectoryStore` 内存中热缓存记录条数上限（Bridge 主进程防 LRU 抖动；任务进程仍由 `RUNNER_RECORDS_MAX` 收口） | 否 |
 | `COVEY_MAX_WORKERS` | `core/scheduler.py`（`worker_limit`） | `32`（上限 `512`；给管家和负责人留 `2` 个槽位，普通话题任务用完其余槽位时排队） | 否 |
 | `COVEY_AGY_STALL_MINUTES` | `backends/agy/bridge.py`（`stall_seconds`） | `10`：Antigravity 模型请求无输出且无工具步骤在跑时的空闲超时分钟数，触发后在同一会话续接最多 2 次；`0` 关闭 | 否 |
+| `COVEY_AGY_FIRST_EVENT_SECONDS` | `backends/agy/bridge.py`（`first_event_seconds`） | `0`（范围 `0`–`1800`）：Antigravity 启动后在收到首条步骤事件前的独立早检超时秒数（如设 `90` 可快速中断挂死的冷启/出口握手）；`0` 关闭 | 否 |
+| `COVEY_EARLY_EXIT_RETRY` | `app/auto_retry.py`（`plan`） | `0`：设为 `1` 且开启长重试阶梯时，运行 `<=20s` 且零工具进展的 `process_exit` 允许做 1 次 5s 快速 `server_fault` 重试 | 否 |
+| `COVEY_AGY_TRIM_SKILLS` | `backends/agy/home.py`（`_skipped_skills`） | `0`：设为 `1` 时对非 Unity/PICO 工作区裁剪 `.agents/skills` 中无关的 Unity 与音视频生成类技能目录，压缩冷启耗时与首轮提示词 token | 否 |
+| `COVEY_CLAUDE_STALL_MINUTES` | `backends/claude/runtime.py`（`_claude_stall_seconds`） | `0`（范围 `0`–`1440`）：Claude CLI 无活跃工具/命令运行且 stdout 静默超时分钟数，超时按 `server_fault` 中止并进入自动重试；`0` 关闭 | 否 |
+| `COVEY_CODEX_STALL_MINUTES` | `backends/codex/turn.py`（`_codex_stall_seconds`） | `0`（范围 `0`–`1440`）：Codex App Server 无活跃工具运行且无事件到达时的静默超时分钟数，超时中断本轮并按 `server_fault` 处理；`0` 关闭 | 否 |
+| `COVEY_CODEX_STREAM_TEXT` | `backends/codex/turn.py`（`_codex_stream_text_enabled`） | `0`：设为 `1` 时将 Codex `item/agentMessage/delta` 按 200ms 节流实时发射 `answer_snapshot`（终态仍以 `item/completed` 校验为准） | 否 |
+| `COVEY_INLINE_TURN_CONTEXT` | `core/harness.py`（`_inline_turn_enabled`） | `0`：设为 `1` 时在系统规则会话下对瘦身后体积不超上限的本轮上下文直接内联至用户消息头部，跳过首轮强制 `read_file`（系统前缀不变以保护 Prompt Cache） | 否 |
+| `COVEY_INLINE_TURN_CONTEXT_TOPICS` | `core/harness.py`（`_inline_turn_enabled`） | 空：开启 `COVEY_INLINE_TURN_CONTEXT=1` 时的灰度话题 ID 逗号白名单，留空对全部普通话题生效 | 否 |
+| `COVEY_INLINE_TURN_MAX_BYTES` | `core/harness.py`（`_inline_turn_max_bytes`） | `4096`（范围 `512`–`32768`）：`COVEY_INLINE_TURN_CONTEXT=1` 时允许直接内联的瘦身后动态上下文最大 UTF-8 字节数，超出自动回退写上下文文件 | 否 |
 | `COVEY_AGY_AUTO_COMPACT_TOKENS`、`AGY_CLI_AUTO_COMPACT_OVERRIDE` | `backends/agy/bridge.py`（`auto_compact_tokens`、`with_auto_compact_env`、`auto_compact_enabled`；仅对 `agy` 对话子进程生效，不干扰一次性摘要与小模型判断） | `400000`：启动 `agy` 对话子进程（本地与多设备路径一致）时透传为 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（`agy v1.5.15+` 原生自动压缩阈值），同时声明 `auto_compaction=True` 使普通话题不在 30 万抢跑滚动、仅保留 82% 窗口兜底。若调用环境或设备配置已显式设置非空 `AGY_CLI_AUTO_COMPACT_OVERRIDE`，以该显式值为准（优先级高于 `COVEY_AGY_AUTO_COMPACT_TOKENS`）。设为 `0` 或负数关闭透传（且无显式 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 时退回 Bridge 30 万大窗口滚动）；非整数按 `400000` | 否 |
 | `COVEY_AGY_ACCOUNTS` | `backends/agy/accounts.py`（`config_path`：多账号配置文件路径） | 数据根的 `agy-accounts.json`；配置两个及以上账号时开启按最早恢复时间轮换 | 否 |
 | `AGY_ACCOUNTS_DIR` | `backends/agy/accounts.py`（`accounts_dir`：`agy-as` 账号目录根路径） | `~/.agy-accounts` | 否 |

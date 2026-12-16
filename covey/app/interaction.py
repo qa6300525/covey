@@ -212,7 +212,15 @@ class Interaction:
             # Only the status line hears of these: the trace has nothing to show for them.
             monitor = job.activity_monitor
             if monitor is not None:
-                (monitor.reasoning if kind == "model_reasoning" else monitor.output)()
+                if kind == "model_reasoning":
+                    preview = data.get("preview") if isinstance(data, dict) else ""
+                    chars = data.get("chars") if isinstance(data, dict) else 0
+                    try:
+                        monitor.reasoning(preview=preview or "", chars=int(chars or 0))
+                    except TypeError:
+                        monitor.reasoning()
+                else:
+                    monitor.output()
             return
         if kind == 'answer_snapshot':
             _show_answer_snapshot(self.cards, ctx, job, data)

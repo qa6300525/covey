@@ -38,6 +38,7 @@ import shutil
 import sys
 import tempfile
 
+from covey.core import env as cenv
 from covey.core.file_lock import open_lock
 from covey.core.state import ensure_private_dir
 
@@ -58,8 +59,29 @@ STORES = "covey-agy-topics"  # Under the real ~/.gemini: a topic's antigravity-c
 DB_PARTS = ("-wal", "-shm", "")
 RULES_BYTES = 23000  # Of one rules file: agy 1.5.18 cuts one at 24000 bytes, by lines.
 EAGER_ENV = "COVEY_AGY_EAGER_BYTES"
+TRIM_SKILLS_ENV = "COVEY_AGY_TRIM_SKILLS"
+AGENTS_DIR = ".agents"
 PICO_PLUGIN_PREFIX = "pico-"
 _UNITY_MARKERS = ("ProjectSettings/ProjectVersion.txt", "vibelab.yaml", ".pico-cli.json", "pico.json")
+# Domain-specific skills skipped on non-Unity workspaces when COVEY_AGY_TRIM_SKILLS=1 to cut cold-start tokens.
+_UNITY_SKILL_NAMES = frozenset({
+    "build-gtk", "build-live-game", "build-multiplayer-game", "configure-2d-pixel-perfect",
+    "craft-game-floors", "create-2d-physics", "create-tile-palette-or-rule-tiles", "create-ui",
+    "create-xr", "fix-3d-physics-collisions", "generate-editor-search-query",
+    "implement-in-app-purchases", "import-and-optimize-cad-models", "initialize-ai-navigation",
+    "instrument-game-telemetry", "levelplay-unity-integration", "light-scene",
+    "localize-unity-project", "manage-cloud-build", "manage-sprite-atlas", "migrate-birp-to-urp",
+    "new-unity-project", "optimize-audio", "optimize-text-mesh-pro", "optimize-web",
+    "project-auditor-fixes", "route-audio-to-mixer-groups", "setup-vivox-voice-chat",
+    "shader-graph-create-custom-node", "sprite-editor", "sprite-segment-3x3grid",
+    "transform-cli", "unity-cli", "unity-package-management", "unity-pipeline",
+    "urp-postprocessing", "validate-urp-render-graph-renderer-feature",
+})
+_MEDIA_SKILL_NAMES = frozenset({
+    "character-design", "generate-image-by-seedream", "generate-video-by-seedance",
+    "jimeng-skill", "nano-banana-pro", "novel-reader", "novel-to-video",
+    "storyboard-prompt-generator", "storyboard-to-seedance-prompt", "text-storyboard",
+})
 
 
 def workspace_needs_pico_plugins(workdir) -> bool:
@@ -273,9 +295,17 @@ class PrivateHome:
                 pass  # A home that cannot take it: agy makes it where it can, as before.
             first, rest = rules_parts(self.rules)
             skipped_plugins = self._skipped_plugins(real / CONFIG / "plugins")
+            skipped_skills = self._skipped_skills(self.home / AGENTS_DIR / "skills")
             need_config = bool(self.config or rest or self.hooks or self.extra_files
                                or self.isolated_mcp or skipped_plugins)
-            linked(self.home, self.path, GEMINI)
+            linked(self.home, self.path, GEMINI, *([AGENTS_DIR] if skipped_skills else []))
+            if skipped_skills and (self.home / AGENTS_DIR).is_dir():
+                agents_dst = self.path / AGENTS_DIR
+                agents_dst.mkdir(mode=0o700)
+                linked(self.home / AGENTS_DIR, agents_dst, "skills")
+                skills_dst = agents_dst / "skills"
+                skills_dst.mkdir(mode=0o700)
+                linked(self.home / AGENTS_DIR / "skills", skills_dst, *skipped_skills)
             (self.path / GEMINI).mkdir(mode=0o700)
             self.stored = self.topic_store()
             linked(real, self.path / GEMINI,
@@ -324,6 +354,18 @@ class PrivateHome:
             self.__exit__(None, None, None)
             raise
         return self.path
+
+    def _skipped_skills(self, skills_root: Path) -> tuple[str, ...]:
+        """Return non-applicable domain skill directory names to skip when COVEY_AGY_TRIM_SKILLS=1."""
+        if str(cenv.get(TRIM_SKILLS_ENV, "") or "").strip() != "1":
+            return ()
+        if self.isolated_mcp or self.workdir is None or workspace_needs_pico_plugins(self.workdir):
+            return ()
+        skip_set = _UNITY_SKILL_NAMES | _MEDIA_SKILL_NAMES
+        try:
+            return tuple(entry.name for entry in os.scandir(skills_root) if entry.name in skip_set)
+        except OSError:
+            return ()
 
     def _skipped_plugins(self, plugins_root: Path) -> tuple[str, ...]:
         """Return heavy PICO plugin names to skip when this turn's workspace has no PICO/Unity markers."""

@@ -11,7 +11,7 @@ import time
 
 from covey.backends.codex.rpc import RpcError, failed, request_identifier
 from covey.core.harness import JobCancelled
-from covey.core import gateways, model_health
+from covey.core import env as cenv, gateways, model_health
 from covey.core.failure import said_of
 from covey.core.limit_reset import FAULT_STATUSES, account_fault
 from covey.core.protocol import retry_note, retry_reason
@@ -393,6 +393,23 @@ def _interrupt_stuck_retry(rpc):
             pass
 
 
+CODEX_STALL_SWITCH = "COVEY_CODEX_STALL_MINUTES"
+CODEX_STREAM_TEXT_SWITCH = "COVEY_CODEX_STREAM_TEXT"
+
+
+def _codex_stall_seconds() -> float:
+    raw = str(cenv.get(CODEX_STALL_SWITCH, "") or "").strip()
+    try:
+        mins = int(raw) if raw else 0
+    except ValueError:
+        mins = 0
+    return float(mins * 60) if 0 < mins <= 1440 else 0.0
+
+
+def _codex_stream_text_enabled() -> bool:
+    return str(cenv.get(CODEX_STREAM_TEXT_SWITCH, "") or "").strip() == "1"
+
+
 def read_turn(rpc, request, ctx, state, adapter, generation_clock, first_token_start, event, started, turn_usage, text):
     """Read the app server's events until the root turn completes: end_turn's result. Raises
     when stopped, out of time or the transport closes."""
@@ -403,6 +420,12 @@ def read_turn(rpc, request, ctx, state, adapter, generation_clock, first_token_s
     first_token = FirstToken(lambda kind, data: event(kind, data, rpc), "codex_item")
     output_seen = False
     measured = MeasuredOutput()
+    stall_sec = _codex_stall_seconds()
+    stream_text = _codex_stream_text_enabled()
+    last_event_at = time.monotonic()
+    active_tools: set[str] = set()
+    delta_buf = ""
+    last_delta_flush = 0.0
     try:
         while True:
             if adapter is not None and hasattr(adapter, "expire_stale_pending_resumes"):
@@ -419,10 +442,18 @@ def read_turn(rpc, request, ctx, state, adapter, generation_clock, first_token_s
             try:
                 row = rpc.events.get(timeout=0.25)
             except queue.Empty:
+                if stall_sec > 0 and not active_tools and (time.monotonic() - last_event_at) >= stall_sec:
+                    _record_codex_health(ctx, "failed", "server_fault", retries=retries, cooldown=True)
+                    _interrupt_stuck_retry(rpc)
+                    return "failed", "server_fault", text, False, "", False
                 continue
+            last_event_at = time.monotonic()
             method, p = row.get("method", ""), row.get("params", {})
             if method == "bridge/closed":
                 raise failed("transport_error")
+            if method == "bridge/reasoningBeat":
+                event("model_reasoning", {}, rpc)
+                continue
             if not isinstance(p, dict):
                 continue
             if "id" in row:
@@ -470,7 +501,15 @@ def read_turn(rpc, request, ctx, state, adapter, generation_clock, first_token_s
             if p.get("turnId") != rpc.turn_id:
                 continue
             if method == "item/agentMessage/delta":
-                continue  # Deltas lack phase/completeness proof; do not retain or publish.
+                if stream_text:
+                    chunk = p.get("delta") if isinstance(p.get("delta"), str) else ""
+                    if chunk:
+                        delta_buf = (delta_buf + chunk)[-2 * 1024 * 1024:]
+                        now_m = time.monotonic()
+                        if now_m - last_delta_flush >= 0.2:
+                            last_delta_flush = now_m
+                            event("answer_snapshot", {"text": delta_buf}, rpc)
+                continue
             if method == "turn/plan/updated":
                 has_progress = True
                 retry_started_at = None
@@ -483,6 +522,16 @@ def read_turn(rpc, request, ctx, state, adapter, generation_clock, first_token_s
                 retry_started_at = None
                 retries = 0
                 last_retry_code = ""
+                item_obj = p.get("item") if isinstance(p.get("item"), dict) else {}
+                item_type = str(item_obj.get("type") or "")
+                item_id = str(item_obj.get("id") or "")
+                if item_id and item_type not in ("", "agentMessage", "reasoning"):
+                    if method == "item/started":
+                        active_tools.add(item_id)
+                    else:
+                        active_tools.discard(item_id)
+                if method == "item/started" and item_type == "agentMessage":
+                    delta_buf = ""
                 on_item(method, p, row, adapter, generation_clock, event, rpc)
             if tool_call_started(method, p):
                 first_token.skip()  # No TTFT for this turn (执行指标口径: 测不到时不写).

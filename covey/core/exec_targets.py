@@ -375,8 +375,17 @@ def invalidate_probe_cache(target: ExecTarget | None = None) -> None:
             _PROBE_CACHE.pop(key, None)
 
 
-def probe_online(target: ExecTarget, *, timeout: float = PROBE_SECONDS) -> tuple[bool, str]:
-    """Check whether ``target.node`` is online on its relay. Never logs or returns secrets."""
+PROBE_RETRY_DELAYS = (0.5, 1.5)  # Backoff delays (seconds) for transient relay TLS/timeout errors.
+TRANSIENT_PROBE_HTTP = frozenset({502, 503, 504})
+
+
+def probe_online(
+    target: ExecTarget,
+    *,
+    timeout: float = PROBE_SECONDS,
+    retry_delays: tuple[float, ...] = PROBE_RETRY_DELAYS,
+) -> tuple[bool, str]:
+    """Check whether ``target.node`` is online on its relay. Retries transient TLS/read/5xx glitches. Never logs or returns secrets."""
     import urllib.error
     import urllib.request
 
@@ -398,23 +407,35 @@ def probe_online(target: ExecTarget, *, timeout: float = PROBE_SECONDS) -> tuple
         return False, f"远端执行端 {target.node} 的密钥文件为空，这一轮没有开始；请检查 exec_targets.json 配置。"
 
     url = f"{target.relay_url.rstrip('/')}/sync/exec/nodes"
-    req = urllib.request.Request(
-        url,
-        headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
-        method="GET",
-    )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if _should_bypass_proxy(url, target.direct_relay) else None
-    try:
-        ctx = opener.open(req, timeout=timeout) if opener is not None else urllib.request.urlopen(req, timeout=timeout)
-        with ctx as resp:
-            data = json.loads(resp.read().decode("utf-8") or "{}")
-    except urllib.error.HTTPError as exc:
-        invalidate_probe_cache(target)
-        return False, f"远端执行端 {target.node} 的中转服务返回 HTTP {exc.code}，这一轮没有开始；请检查密钥或中转状态后重试。"
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
-        invalidate_probe_cache(target)
-        reason = getattr(exc, "reason", exc)
-        return False, f"无法连上远端执行端 {target.node} 的中转服务（{reason}），这一轮没有开始；请检查网络后重试。"
+    delays = tuple(retry_delays or ())
+    data = None
+    for attempt in range(len(delays) + 1):
+        req = urllib.request.Request(
+            url,
+            headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+            method="GET",
+        )
+        try:
+            ctx = opener.open(req, timeout=timeout) if opener is not None else urllib.request.urlopen(req, timeout=timeout)
+            with ctx as resp:
+                data = json.loads(resp.read().decode("utf-8") or "{}")
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code in TRANSIENT_PROBE_HTTP and attempt < len(delays):
+                if delays[attempt] > 0:
+                    time.sleep(delays[attempt])
+                continue
+            invalidate_probe_cache(target)
+            return False, f"远端执行端 {target.node} 的中转服务返回 HTTP {exc.code}，这一轮没有开始；请检查密钥或中转状态后重试。"
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+            if attempt < len(delays):
+                if delays[attempt] > 0:
+                    time.sleep(delays[attempt])
+                continue
+            invalidate_probe_cache(target)
+            reason = getattr(exc, "reason", exc)
+            return False, f"无法连上远端执行端 {target.node} 的中转服务（{reason}），这一轮没有开始；请检查网络后重试。"
 
     nodes = data.get("nodes") if isinstance(data, dict) else None
     if isinstance(nodes, list):

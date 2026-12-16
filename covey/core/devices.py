@@ -555,7 +555,8 @@ def ssh_argv(device, config, *, remote=None, op=None, ssh="ssh", persist=600, al
     device's shell) follows ``--``; ``op`` (``check`` or ``exit``) is a control-master request instead."""
     argv = [ssh, "-T", "-o", "BatchMode=yes", "-o", "ControlMaster=auto", "-o", "ControlPersist=%d" % persist,
             "-o", "ControlPath=%s/%%C.sock" % config.control_dir, "-o", "ServerAliveInterval=%d" % alive,
-            "-o", "ConnectTimeout=%d" % config.connect_seconds, "-o", "LogLevel=ERROR", *device.options]
+            "-o", "ServerAliveCountMax=2", "-o", "ConnectTimeout=%d" % config.connect_seconds,
+            "-o", "LogLevel=ERROR", *device.options]
     if op:
         if op not in ("check", "exit", "stop"):
             raise ValueError("unknown control operation %r" % op)

@@ -668,8 +668,14 @@ class DeviceProcess:
                     return
                 except (dt.DeviceError, OSError) as exc:
                     log.info("device %s: attach failed (%s)", self.alias, exc)
-                    delay = BACKOFF[min(attempt, len(BACKOFF) - 1)]
                     attempt += 1
+                    # Reset a possibly half-open ControlMaster after consecutive link/timeout failures.
+                    if attempt >= 2 and isinstance(exc, (dt.LinkError, dt.Unreachable, TimeoutError, OSError)):
+                        try:
+                            self.transport.close()
+                        except Exception:
+                            pass
+                    delay = BACKOFF[min(attempt - 1, len(BACKOFF) - 1)]
                     self._rest(delay)
                     continue
                 self._mark_up(attachment)

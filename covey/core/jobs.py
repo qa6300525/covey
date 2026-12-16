@@ -624,6 +624,7 @@ def interrupted_fields(record: dict[str, Any], status_message: str, cause: str =
     ``cause``: "restart" (found unfinished when a Bridge started) or "sigterm" (its runner got one), the
     interruptions app/auto_retry.py continues once by itself; "" for a runner that ended otherwise."""
     fields = {"status": "interrupted", "interrupted_at": utc_now_iso(), "status_message": status_message,
+              "process_alive": False, "command_since": None,
               **({"interrupted_by": cause} if cause else {})}
     if (record.get("execution_status") == "cancelled" and record.get("delivery_ok") is False
             and record.get("verified_reply_authorized") is not True and not record.get("cancel_requested_by")

@@ -225,7 +225,10 @@ def stuck(reader: Reader, config) -> list:
                 topic not in running or order(record) > order(running[topic])):
             running[topic] = record
     for topic, record in running.items():
-        quiet = seen.now - (epoch_seconds(record.get("updated_at")) or seen.now)
+        # Prefer last_activity_at over updated_at so TaskMonitor's 15s heartbeat cannot mask a silently hung run.
+        raw_activity = record.get("last_activity_at")
+        last_ts = float(raw_activity) if isinstance(raw_activity, (int, float)) and not isinstance(raw_activity, bool) and raw_activity > 0 else (epoch_seconds(record.get("updated_at")) or seen.now)
+        quiet = max(0.0, seen.now - last_ts)
         if quiet >= config["stall_minutes"] * 60:
             label, title = reader.label(topic)
             found.append(Candidate("stuck", f"stuck:{topic}", str(record.get("job_id")), seen.chat, title,

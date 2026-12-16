@@ -25,8 +25,8 @@ import time
 
 TRANSCRIPT = Path(".gemini") / "antigravity-cli" / "brain"  # <HOME>/TRANSCRIPT/<conversation>/LOG
 LOG = Path(".system_generated") / "logs" / "transcript.jsonl"
-QUIET = 10.0  # Seconds without a printed line, a step under way, before the transcript is read.
-LOOK = 5.0  # Seconds between two looks.
+QUIET = 3.0  # Seconds without a printed line, a step under way, before the transcript is read.
+LOOK = 1.5  # Seconds between two looks.
 READ_BYTES = 4 << 20  # Of the transcript read at most per look; a longer line (a tool's whole output) is skipped.
 JOIN_SECONDS = 2.0  # How long ``stop`` waits for a look under way.
 
@@ -40,6 +40,14 @@ def note_of(row):
     if type(index) is not int or not isinstance(text, str) or not text.strip() or not isinstance(calls, list) or not calls:
         return None
     return index, text.strip()
+
+
+def thinking_of(row):
+    """Latest thinking preview text from a PLANNER_RESPONSE transcript row, or ''."""
+    if not isinstance(row, dict) or row.get("type") != "PLANNER_RESPONSE":
+        return ""
+    text = row.get("thinking")
+    return text.strip() if isinstance(text, str) and text.strip() else ""
 
 
 class NoteWatch:
@@ -89,7 +97,16 @@ class NoteWatch:
     def look(self):
         if self.path is None:
             self.path = Path(self.adapter.home) / TRANSCRIPT / self.rows.sid / LOG
-        notes = [note for note in map(note_of, self.read()) if note is not None]
+        rows = self.read()
+        notes = [note for note in map(note_of, rows) if note is not None]
+        thinking_texts = [t for t in map(thinking_of, rows) if t]
+        if thinking_texts:
+            latest = thinking_texts[-1]
+            with self.adapter.lock:
+                try:
+                    self.adapter.emit("model_reasoning", {"preview": latest[-240:], "chars": len(latest)})
+                except Exception:
+                    pass
         if not notes:
             return
         with self.adapter.lock:

@@ -92,6 +92,7 @@ class AppServer:
                 self.error_lines.append(text[:ERROR_CHARS])
 
     def _read(self):
+        last_reasoning_beat = 0.0
         try:
             for line in self.process.stdout:
                 try:
@@ -101,7 +102,13 @@ class AppServer:
                 if "method" in row:
                     row = codex_marker(row) or row
                     method = row["method"]
-                    if (method.endswith(("Delta", "/delta")) and method != "item/agentMessage/delta") or "reasoning" in method.lower():
+                    if "reasoning" in method.lower():
+                        now_m = time.monotonic()
+                        if now_m - last_reasoning_beat >= 0.5:
+                            last_reasoning_beat = now_m
+                            self.events.put({"method": "bridge/reasoningBeat", "_received_at": time.time()})
+                        continue
+                    if method.endswith(("Delta", "/delta")) and method != "item/agentMessage/delta":
                         continue
                     row["_received_at"] = time.time()
                     self.events.put(row)

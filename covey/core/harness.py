@@ -20,6 +20,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Protocol
 
+from covey.core import env as cenv
 from covey.core.state import write_private_text
 
 # A session id that is a UUID (Codex's thread ids, pi's session ids): a HarnessSpec's session_pattern.
@@ -263,15 +264,95 @@ def turn_context_note(path) -> str:
             "主人的原话以当前用户消息为准。当前用户消息自己带着 Covey 的规定和检查点文件时，以消息为准，不读这个文件。")
 
 
+INLINE_TURN_SWITCH = "COVEY_INLINE_TURN_CONTEXT"
+INLINE_TURN_TOPICS_ENV = "COVEY_INLINE_TURN_CONTEXT_TOPICS"
+INLINE_TURN_MAX_BYTES_ENV = "COVEY_INLINE_TURN_MAX_BYTES"
+DEFAULT_INLINE_TURN_MAX_BYTES = 4096
+
+
+def _inline_turn_enabled(topic_id: str) -> bool:
+    """Whether lightweight turn-context inlining is enabled for ``topic_id`` (default off; canary-gated)."""
+    if str(cenv.get(INLINE_TURN_SWITCH, "") or "").strip() != "1":
+        return False
+    allow = str(cenv.get(INLINE_TURN_TOPICS_ENV, "") or "").strip()
+    if not allow:
+        return True
+    allowed = {tok.strip() for tok in allow.split(",") if tok.strip()}
+    return bool(topic_id and topic_id in allowed)
+
+
+def _inline_turn_max_bytes() -> int:
+    raw = str(cenv.get(INLINE_TURN_MAX_BYTES_ENV, "") or "").strip()
+    try:
+        val = int(raw) if raw else DEFAULT_INLINE_TURN_MAX_BYTES
+    except ValueError:
+        val = DEFAULT_INLINE_TURN_MAX_BYTES
+    return max(512, min(32768, val))
+
+
+def slim_turn_context(prompt: str, user_message: str) -> str:
+    """Trim redundant sections from ``prompt`` before checking inline budget:
+    drops the duplicated latest-user-message echo and static memory-usage boilerplate."""
+    text = str(prompt or "").strip()
+    if not text:
+        return ""
+    lines = text.splitlines()
+    out: list[str] = []
+    skip_user_echo = False
+    skip_memory_guide = False
+    msg_norm = str(user_message or "").strip()
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        s = line.strip()
+        if s in ("用户最新的消息：", "用户最新的飞书消息："):
+            # Skip echoed user message block until blank line when user_message already carries it.
+            if msg_norm:
+                skip_user_echo = True
+                i += 1
+                continue
+        if skip_user_echo:
+            if not s:
+                skip_user_echo = False
+            i += 1
+            continue
+        if s.startswith("怎么用这些记忆："):
+            skip_memory_guide = True
+            i += 1
+            continue
+        if skip_memory_guide:
+            if not s:
+                skip_memory_guide = False
+            i += 1
+            continue
+        out.append(line)
+        i += 1
+    return "\n".join(out).strip()
+
+
 def split_turn(request: "RunRequest", context_file: str) -> tuple[str, str]:
     """A backend's system-level text and message for this turn. With the rules at system level (``user_message`` set)
     the turn's context (``prompt``) goes in ``context_file`` of the topic, the system level gets the rules and the line
-    naming that file, and the message is the owner's words alone; otherwise (``instructions``, ``prompt``)."""
+    naming that file, and the message is the owner's words alone; otherwise (``instructions``, ``prompt``).
+    When ``COVEY_INLINE_TURN_CONTEXT=1`` (canary-gated) and the trimmed context fits within
+    ``COVEY_INLINE_TURN_MAX_BYTES``, it is inlined into the user message while keeping the pinned system rules
+    unchanged (preserving Prompt Cache and avoiding the extra first-turn read_file RTT)."""
     if request.user_message is None:
         return request.instructions, request.prompt
     path = request.context.session_path.parent / context_file
+    topic_id = str(getattr(request.context, "topic_id", "") or "")
+    user_msg = request.user_message
+    if _inline_turn_enabled(topic_id) and not user_msg.lstrip().startswith("/"):
+        slimmed = slim_turn_context(request.prompt, user_msg)
+        if slimmed and len(slimmed.encode("utf-8")) <= _inline_turn_max_bytes():
+            inlined = (
+                f"[Covey 本轮上下文（已内联，包含检查点文件与最新状态，无需再读 {context_file}）]\n"
+                f"{slimmed}\n\n"
+                f"[主人本轮原话]\n{user_msg}"
+            )
+            return request.instructions + "\n\n" + turn_context_note(path), inlined
     write_private_text(path, request.prompt)
-    return request.instructions + "\n\n" + turn_context_note(path), request.user_message
+    return request.instructions + "\n\n" + turn_context_note(path), user_msg
 
 
 @dataclasses.dataclass(frozen=True)
