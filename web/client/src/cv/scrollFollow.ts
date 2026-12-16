@@ -55,6 +55,12 @@ export interface Step {
 export const distance = (m: Metrics): number => Math.max(0, m.height - m.top - m.client);
 const atBottom = (m: Metrics): boolean => distance(m) <= 1;
 
+/** 慢拖时保留上一次认出方向的触点，累计超过 4px 再换起点。 */
+export function touchDir(origin: number | null, y: number | undefined): 'up' | 'down' | null {
+  if (origin === null || y === undefined || Math.abs(y - origin) <= 4) return null;
+  return y > origin ? 'up' : 'down';
+}
+
 export const start = (follow: boolean, top: number = 0): Follow => ({ follow, lastTop: top, ownTop: null, homing: false, downBy: 0 });
 
 /**

@@ -49,5 +49,9 @@ test('设置不再全站常驻 10 秒拉：默认不定时，只有 live 才带�
   // 看得见可用状态、设置会变的地方开着时才实时
   assert.match(readFileSync(join(SRC, 'cv/Settings.tsx'), 'utf8'), /useSettings\(true\)/u);
   assert.match(readFileSync(join(SRC, 'cv/LaunchPanel.tsx'), 'utf8'), /useSettings\(true\)/u);
-  assert.match(readFileSync(join(SRC, 'cv/CouncilPicker.tsx'), 'utf8'), /useSettings\(open\)/u);
+  // 讨论室和 @ 候选共用话题所属节点的设置，选择器本身只接收候选列表。
+  assert.match(readFileSync(join(SRC, 'cv/useCollaboratorRoute.tsx'), 'utf8'),
+    /useSettingsForTopic\(topicKey, canModelAt && \(trigger !== null \|\| councilOpen\)\)/u);
+  assert.match(body, /useSettings\(live && !peer\)/u);
+  assert.match(body, /usePeerSettings\(live && peer, peerUrl\)/u);
 });

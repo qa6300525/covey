@@ -59,6 +59,8 @@ export function useScrollFollow({
   const navType = useNavigationType();
   const box = useRef<HTMLDivElement>(null);
   const fs = useRef<F.Follow>(F.start(true));
+  // 滑窗在下一帧读取同一次滚动的跟随决定，手动往上看时即使离底很近也不重置。
+  const isFollowing = useCallback(() => fs.current.follow, []);
   const [latest, setLatest] = useState<boolean>(false);
   // 问题卡露在可视区里时不画「回到最新」，避免窄屏下悬浮按钮盖住问题卡上沿
   const [askSeen, setAskSeen] = useState<boolean>(false);
@@ -159,7 +161,8 @@ export function useScrollFollow({
     });
     ro.observe(el);
     const col: Element | null = el.firstElementChild;
-    if (col) ro.observe(col);
+    // scrollHeight 包括列的内边距，跟随时也要感知内容区以外的高度变化。
+    if (col) ro.observe(col, { box: 'border-box' });
     return () => ro.disconnect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loaded, hasFatalError]);
@@ -224,9 +227,10 @@ export function useScrollFollow({
   };
   const onTouchMove = (e: React.TouchEvent): void => {
     const y: number | undefined = e.touches[0]?.clientY;
-    if (touchY.current === null || y === undefined) return touched();
-    if (Math.abs(y - touchY.current) > 4) towards(y > touchY.current ? 'up' : 'down');
+    const dir = F.touchDir(touchY.current, y);
+    if (!dir || y === undefined) return touched();
     touchY.current = y;
+    towards(dir);
   };
   const onKeyDown = (e: React.KeyboardEvent): void => {
     const t = e.target as HTMLElement;
@@ -292,6 +296,7 @@ export function useScrollFollow({
 
   return {
     box,
+    isFollowing,
     latest,
     askSeen,
     hl,

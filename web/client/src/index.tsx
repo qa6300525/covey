@@ -5,6 +5,7 @@ import { ErrorBoundary } from 'react-error-boundary';
 
 import { AppContainer } from '@lark-apaas/client-toolkit/components/AppContainer';
 import { ErrorRender } from '@lark-apaas/client-toolkit/components/ErrorRender';
+import { logger } from '@lark-apaas/client-toolkit/logger';
 
 import RoutesComponent from './app.tsx';
 import './index.css';
@@ -18,7 +19,7 @@ if (typeof Node === 'function' && Node.prototype) {
   const origRemoveChild = Node.prototype.removeChild;
   Node.prototype.removeChild = function <T extends Node>(child: T): T {
     if (child && child.parentNode !== this) {
-      if (console) console.warn('[covey] skipped removeChild on detached node');
+      logger.warn('[covey] skipped removeChild on detached node');
       return child;
     }
     return origRemoveChild.call(this, child) as T;
@@ -26,7 +27,7 @@ if (typeof Node === 'function' && Node.prototype) {
   const origInsertBefore = Node.prototype.insertBefore;
   Node.prototype.insertBefore = function <T extends Node>(newNode: T, referenceNode: Node | null): T {
     if (referenceNode && referenceNode.parentNode !== this) {
-      if (console) console.warn('[covey] fallback insertBefore on detached referenceNode');
+      logger.warn('[covey] fallback insertBefore on detached referenceNode');
       return this.appendChild(newNode);
     }
     return origInsertBefore.call(this, newNode, referenceNode) as T;

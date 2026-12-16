@@ -109,7 +109,11 @@ export function computeFeedWindow(input: FeedWindowInput): FeedWindowResult {
     const lastVis: number = lo;
     start = Math.max(0, firstVis - overscan);
     end = Math.min(len, lastVis + 1 + overscan);
-    if (end - start > maxCount) {
+    // 手机在末屏附近沿用贴底的整窗。越过跟随阈值时若一次拆掉十来组，
+    // 高度稍有偏差就会把滚动位置夹回底部，下一帧又把这批消息挂回来。
+    if (!desktop && end === len && end - start <= maxCount) {
+      start = Math.max(0, end - maxCount);
+    } else if (end - start > maxCount) {
       const center: number = Math.floor((firstVis + lastVis) / 2);
       start = Math.max(0, center - Math.floor(maxCount / 2));
       end = Math.min(len, start + maxCount);
@@ -117,8 +121,8 @@ export function computeFeedWindow(input: FeedWindowInput): FeedWindowResult {
     }
   }
 
-  const topSpacerPx: number = Math.round(offsets[start]);
-  const bottomSpacerPx: number = Math.round(totalHeightPx - offsets[end]);
+  const topSpacerPx: number = offsets[start];
+  const bottomSpacerPx: number = totalHeightPx - offsets[end];
   return { start, end, topSpacerPx, bottomSpacerPx, totalHeightPx, windowed: true };
 }
 

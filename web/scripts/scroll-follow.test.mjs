@@ -6,6 +6,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as F from '../client/src/cv/scrollFollow.ts';
+import { computeFeedWindow, WINDOW_MAX_MOBILE } from '../client/src/cv/feedWindow.ts';
 
 const CV = join(dirname(fileURLToPath(import.meta.url)), '..', 'client', 'src', 'cv');
 
@@ -67,6 +68,54 @@ class Feed {
     }
   }
 }
+
+test('手机长对话：离底 80px 前后反复滑动，末屏不反复卸载和补回消息', () => {
+  const keys = Array.from({ length: 72 }, (_, i) => `turn-${i}`);
+  const heights = new Map(keys.map((key, i) => [key, 115.25 + (i % 5) * 85.5]));
+  const height = [...heights.values()].reduce((sum, h) => sum + h, 0);
+  const client = 543;
+  const windowAt = (d, followBottom) => computeFeedWindow({
+    keys, heights, desktop: false, viewportHeight: client, scrollTop: height - client - d, followBottom,
+  });
+  const bottom = windowAt(0, true);
+  assert.equal(bottom.start, keys.length - WINDOW_MAX_MOBILE);
+  let state = F.start(true, height - client);
+  const latest = [];
+  for (const d of [3, 79, 80, 83, 150, 81, 78, 82, 15, 0]) {
+    const metrics = { top: height - client - d, height, client };
+    state = F.scrolled(state, metrics, true).s;
+    latest.push(F.showLatest(state, metrics));
+    assert.deepEqual(windowAt(d, state.follow), bottom, `距底 ${d}px，切换跟随也应保留同一批消息`);
+  }
+  assert.deepEqual(latest, [true, true, true, true, true, true, false, true, false, false]);
+  const earlier = windowAt(5400, false);
+  assert.ok(earlier.end < keys.length && earlier.start > 0, '回看历史时窗口仍可前移');
+  const mounted = keys.slice(earlier.start, earlier.end).reduce((sum, key) => sum + heights.get(key), 0);
+  assert.equal(earlier.topSpacerPx + mounted + earlier.bottomSpacerPx, height, '换窗后含小数的实测高度守恒');
+});
+
+test('换窗以整组高度占位，滑窗和回到最新使用同一个跟随决定', () => {
+  const css = readFileSync(join(CV, 'covey.css'), 'utf8');
+  const conv = readFileSync(join(CV, 'Conversation.tsx'), 'utf8');
+  assert.match(css, /\.fw-item\s*\{[^}]*display:\s*flow-root/u, '首尾外边距不能折叠到测量盒外');
+  assert.match(conv, /nextFollow: boolean = isFollowing\(\)/u, '不要再单独用距底距离覆盖用户的上翻意图');
+  assert.match(conv, /if \(windowResult\.bottomSpacerPx > 0\) return onFollowOnSend\(\)/u, '不要平滑滚过未挂载的消息');
+});
+
+test('手机慢拖：小于单帧阈值的位移可累计，反向也能识别', () => {
+  let origin = 300;
+  const directions = [];
+  for (const y of [302, 301, 303, 305, 304, 302, 300]) {
+    const dir = F.touchDir(origin, y);
+    if (dir) {
+      directions.push(dir);
+      origin = y;
+    }
+  }
+  assert.deepEqual(directions, ['up', 'down']);
+  assert.equal(F.touchDir(null, 302), null);
+  assert.equal(F.touchDir(300, undefined), null);
+});
 
 test('在做的话题持续刷新时往上滚：位置不被拉回，出现「回到最新」', () => {
   const f = new Feed({ height: 2400, client: 500 });

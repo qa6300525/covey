@@ -926,6 +926,8 @@ a.rtl-nm:hover span:last-child{color:var(--accent-t)}
   .cv .mdans .prose{font-size:15px}
 }
 .cv .feedwrap{flex:1;min-height:0;position:relative;display:flex;flex-direction:column}
+/* 把首尾消息的外边距计入整组实测高度，换成占位块时不丢掉组间距。 */
+.cv .feed .fw-item{display:flow-root}
 /* 对话区底部统一悬浮容器：绝对定位于滚动区底边，不占文档流；内部「回到最新」与运行胶囊垂直排队永不重叠 */
 .cv .feed-dock{position:absolute;left:0;right:0;bottom:8px;z-index:var(--z-float,25);display:flex;flex-direction:column;align-items:center;gap:8px;padding:0 16px;pointer-events:none}
 .cv .feed-dock>.to-latest{position:relative;left:auto;bottom:auto;transform:none;pointer-events:auto}

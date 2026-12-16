@@ -85,7 +85,7 @@ const FeedWindowItem: React.FC<{
     const el: HTMLDivElement | null = ref.current;
     if (!el || outside) return undefined;
     const record = (): void => {
-      const h: number = Math.round(el.getBoundingClientRect().height);
+      const h: number = el.getBoundingClientRect().height;
       if (h > 0) onMeasure(itemKey, h);
     };
     record();
@@ -398,10 +398,7 @@ export const Conversation: React.FC<{
     heightsRef.current = new Map<string, number>();
   }
   const onMeasureItem = useCallback((key: string, height: number): void => {
-    const prev: number | undefined = heightsRef.current.get(key);
-    if (prev === undefined || Math.abs(prev - height) >= 2) {
-      heightsRef.current.set(key, height);
-    }
+    heightsRef.current.set(key, height);
   }, []);
   const [feedViewportH, setFeedViewportH] = useState<number>(0);
   const [feedScrollTop, setFeedScrollTop] = useState<number>(0);
@@ -518,6 +515,7 @@ export const Conversation: React.FC<{
   const signal = `${turns.length}:${turns[turns.length - 1]?.body.length ?? 0}:${turns[turns.length - 1]?.steps?.length ?? 0}:${pending.length}:${outbox[0]?.seq ?? 0}:${question?.token ?? ''}:${question?.state ?? ''}:${running}:${councilSignal}:${subagentSignal}`;
   const {
     box,
+    isFollowing,
     latest,
     askSeen,
     hl,
@@ -635,6 +633,8 @@ export const Conversation: React.FC<{
   // 仅当滚动跨过当前滑窗边界或需释放跳转锚点时才触发 React 更新，窗口内滚动零重渲染
   const winRafRef = useRef<number>(0);
   const clearJumpAnchor = useCallback((): void => {
+    // 普通拖动由滚动帧统一换窗并保留阅读位置，别让每个 touchmove 提前换一次。
+    if (effectiveAnchorRef.current === null) return;
     lastClearedRevealRef.current = revealSeqRef.current;
     anchorLandedRef.current = false;
     anchorScrollTopRef.current = null;
@@ -648,8 +648,7 @@ export const Conversation: React.FC<{
     if (!el) return;
     const top: number = el.scrollTop;
     const client: number = el.clientHeight;
-    const dist: number = Math.max(0, el.scrollHeight - top - client);
-    const nextFollow: boolean = dist < 80;
+    const nextFollow: boolean = isFollowing();
     const cur: FeedWindowResult = windowResultRef.current;
     const candidate: FeedWindowResult = computeFeedWindow({
       keys: groupKeysRef.current,
@@ -686,7 +685,7 @@ export const Conversation: React.FC<{
       setFollowBottom(nextFollow);
       setFeedScrollTop(top);
     }
-  }, [box, holdPlace]);
+  }, [box, holdPlace, isFollowing]);
 
   useEffect(() => {
     const endDrag = (): void => {
@@ -764,19 +763,21 @@ export const Conversation: React.FC<{
     jumpToSeq(seq);
   }, [groups, jumpToSeq]);
 
-  const onToLatest = useCallback((): void => {
-    lastClearedRevealRef.current = revealSeq;
-    setJumpAnchorGroup(null);
-    setFollowBottom(true);
-    toLatest();
-  }, [revealSeq, toLatest]);
-
   const onFollowOnSend = useCallback((): void => {
     lastClearedRevealRef.current = revealSeq;
     setJumpAnchorGroup(null);
     setFollowBottom(true);
     followOnSend();
   }, [revealSeq, followOnSend]);
+
+  const onToLatest = (): void => {
+    // 末条还没挂载时，平滑滚过的会是空白占位块。和发送消息一样，换窗后立即贴底。
+    if (windowResult.bottomSpacerPx > 0) return onFollowOnSend();
+    lastClearedRevealRef.current = revealSeq;
+    setJumpAnchorGroup(null);
+    setFollowBottom(true);
+    toLatest();
+  };
 
   const olderRoom: boolean = !!room && rq.data?.has_more === true;
   const [fetchingOlder, setFetchingOlder] = useState<boolean>(false);
