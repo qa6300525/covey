@@ -333,7 +333,8 @@ def topics_list(env, request):
     with one_scan():
         questions = topic_questions(state, chat)
         records = topic_jobs(state, chat, columns=('topic_id', 'job_id', 'status', 'updated_at', 'created_at',
-                            'workspace_name', 'harness_id', 'phase', 'user_text', 'final_text', 'status_message'))
+                            'workspace_name', 'harness_id', 'phase', 'user_text', 'final_text', 'status_message'),
+                            readonly=True)
         read = board_read.read(state, chat, now, keep=pins.kept(state, chat) if pins.laid() else (), summary=True)
     unseen = pins.board_results(state, chat, now, read)[0]
     rows = []

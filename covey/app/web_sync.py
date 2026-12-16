@@ -307,7 +307,7 @@ class WebSync:
         self.toucher = Collector(env, None, runtime.log, shared=self.shared)  # What the page just acted on (touch_once).
         self.touch_due, self.touch_lock, self.touch_event = set(), threading.Lock(), threading.Event()
         self.post_lock = threading.Lock()  # Kept for compatibility; HTTP posts are no longer serialized under this lock.
-        self._sync_seq = itertools.count(1)  # Monotonic sequence attached to every pushed item for out-of-order protection.
+        self._last_sync_seq = int(time.time() * 1_000_000)  # Cross-restart monotonic microsecond sequence (< 2^53).
         self._sent_seq: dict[tuple[str, str], int] = {}  # (type, key) -> highest sync_seq recorded in self.sent.
         self.images_ready()
         self.ops = Ops(env, hear, fetch=self.client.request, login=login, on_touch=self._touch_topic)
@@ -576,9 +576,17 @@ class WebSync:
         self.save_due(now)
         return count
 
-    def _stamp_sync_seq(self, items: list[dict]) -> list[dict]:
-        """Attach a monotonically increasing ``sync_seq`` to each item copy without mutating caller dicts."""
-        return [{**each, "sync_seq": next(self._sync_seq)} for each in items]
+    def _next_sync_seq_locked(self) -> int:
+        candidate = int(time.time() * 1_000_000)
+        self._last_sync_seq = max(self._last_sync_seq + 1, candidate)
+        return self._last_sync_seq
+
+    def _stamp_sync_seq(self, items: list[dict], *, locked: bool = False) -> list[dict]:
+        """Attach a cross-restart monotonic ``sync_seq`` to each item copy without mutating caller dicts."""
+        if locked:
+            return [{**each, "sync_seq": self._next_sync_seq_locked()} for each in items]
+        with self.backlog_lock:
+            return [{**each, "sync_seq": self._next_sync_seq_locked()} for each in items]
 
     def _record_sent_locked(self, sent: dict, batch: list[dict], *, clear_backlog: bool = False) -> None:
         """Under ``backlog_lock``: record pushed revs only when their ``sync_seq`` is at least the newest recorded."""
@@ -659,7 +667,7 @@ class WebSync:
                 if sent.get(asks_name) != cand["rev"] and (self.asks_tried != cand["rev"] or full):
                     asks_item = cand
                     self.asks_tried = cand["rev"]
-            staged = self._stamp_sync_seq(urgent + ([asks_item] if asks_item is not None else []) + later)
+            staged = self._stamp_sync_seq(urgent + ([asks_item] if asks_item is not None else []) + later, locked=True)
             stamped_asks = staged[len(urgent)] if asks_item is not None else None
             deletions, self.deletions = self.deletions, []
             ended, self.pass_ended = self.pass_ended, False
@@ -784,7 +792,7 @@ class WebSync:
         count = 0
         try:
             with self.backlog_lock:
-                items = self._stamp_sync_seq(self.fresh_items(toucher.groups))
+                items = self._stamp_sync_seq(self.fresh_items(toucher.groups), locked=True)
             for batch in web_sync.batches(items):
                 if toucher is not self.toucher:
                     return count
@@ -850,7 +858,9 @@ class WebSync:
         # emptied (a new day above, a new process) it has nothing, and every topic is built again. One scan of each index a second
         # (core/store.py one_scan), not one per topic: the step queries the jobs and the questions of each of its PASS_SLICE topics.
         with store.one_scan():
-            items, deleted = passer.collect_pass(chat, now, full, skip=self.collector.hot | self.collector.dirty, sent=sent)
+            with self.backlog_lock:
+                sent_snap = dict(sent)
+            items, deleted = passer.collect_pass(chat, now, full, skip=self.collector.hot | self.collector.dirty, sent=sent_snap)
         if passer is not self.passer:
             return 0  # Left behind while it looked: what it read is old, and must not wait in the backlog either.
         put = 0
@@ -938,25 +948,32 @@ class WebSync:
         """What the page took before this process (save_sent), when it was saved for the same page less than SENT_KEEP_SECONDS ago:
         a restart sends only what changed since, not every item again. Anything else (none, another page, too old, unreadable):
         nothing, so everything goes once, as before."""
-        self.sent_loaded = True
         now = time.time() if now is None else now
         try:
             base = self.client.settings().base_url
         except ValueError:
+            self.sent_loaded = True
             return
         data = read_object(self.sent_path())
+        saved_seq = data.get("sync_seq")
+        if isinstance(saved_seq, int) and not isinstance(saved_seq, bool) and saved_seq > 0:
+            with self.backlog_lock:
+                self._last_sync_seq = max(self._last_sync_seq, saved_seq)
         since = data.get("since")
         rows = data.get("sent")
         if data.get("base_url") != base or not isinstance(since, (int, float)) or not 0 <= now - since < SENT_KEEP_SECONDS or not isinstance(rows, list):
+            self.sent_loaded = True
             return
-        self.sent_since = since
-        for row in rows:
-            if isinstance(row, list) and len(row) == 3 and all(isinstance(part, str) for part in row):
-                self.sent.setdefault((row[0], row[1]), row[2])
+        with self.backlog_lock:
+            self.sent_since = since
+            for row in rows:
+                if isinstance(row, list) and len(row) == 3 and all(isinstance(part, str) for part in row):
+                    self.sent.setdefault((row[0], row[1]), row[2])
+            topics = {name for name in self.sent if name[0] == "topic"}
+            self.sent_loaded = True
         # The topics the page has count as pushed (Shared.pushed_topics), so the first pass's end deletes those it no longer takes:
         # one that left the TOPIC_DAYS window while no process ran a pass to its end stayed on the page for good (2026-12-02 T1155:
         # 62 month-old topics, their times put right minutes before a restart).
-        topics = {name for name in self.sent if name[0] == "topic"}
         with self.shared.lock:
             self.shared.pushed_topics |= topics
 
@@ -965,11 +982,23 @@ class WebSync:
         self.sent_saved, self.sent_changed = time.monotonic(), False
         try:
             base = self.client.settings().base_url
-            rows = [[kind, key, rev] for (kind, key), rev in list(self.sent.items())]
+            with self.backlog_lock:
+                rows = [[kind, key, rev] for (kind, key), rev in self.sent.items()]
+                sent_since = self.sent_since
+                last_seq = self._last_sync_seq
             path = self.sent_path()
             path.parent.mkdir(parents=True, exist_ok=True)
-            write_json(path, {"base_url": base, "since": self.sent_since, "saved_at": time.time() if now is None else now, "sent": rows},
-                       ensure_ascii=False)
+            write_json(
+                path,
+                {
+                    "base_url": base,
+                    "since": sent_since,
+                    "saved_at": time.time() if now is None else now,
+                    "sync_seq": last_seq,
+                    "sent": rows,
+                },
+                ensure_ascii=False,
+            )
         except (OSError, ValueError):
             pass
 
@@ -1019,11 +1048,12 @@ class WebSync:
         if not acquired:
             return 0  # The other thread posts it, or a look left behind still holds it (a read on the network disk that hangs).
         try:
-            due = [each for each in self.settings_items(chat, now, full)
-                   if self.sent.get((each["type"], each["key"])) != each["rev"]]
+            candidates = self.settings_items(chat, now, full)
+            with self.backlog_lock:
+                due = [each for each in candidates if self.sent.get((each["type"], each["key"])) != each["rev"]]
+                stamped = self._stamp_sync_seq(due, locked=True) if due else []
             if not due:
                 return 0
-            stamped = self._stamp_sync_seq(due)
             try:
                 self._post_upsert({"items": stamped, "deleted": []})
             except Exception as exc:  # noqa: BLE001 - the inbox goes on; the settings are due again
@@ -1046,10 +1076,11 @@ class WebSync:
             return 0
         each = web_sync.item("settings", web_sync.ASKS_KEY, collector.asks)
         name = (each["type"], each["key"])
-        if self.sent.get(name) == each["rev"] or (self.asks_tried == each["rev"] and not full):
-            return 0
-        self.asks_tried = each["rev"]
-        stamped = self._stamp_sync_seq([each])
+        with self.backlog_lock:
+            if self.sent.get(name) == each["rev"] or (self.asks_tried == each["rev"] and not full):
+                return 0
+            self.asks_tried = each["rev"]
+            stamped = self._stamp_sync_seq([each], locked=True)
         try:
             self._post_upsert({"items": stamped, "deleted": []})
         except Exception as exc:  # noqa: BLE001 - logged; a change or the next full look tries again
@@ -1081,9 +1112,10 @@ class WebSync:
             if data is None:
                 return 0
             each = web_sync.item("settings", web_sync.TIDY_KEY, data)
-            if self.sent.get((each["type"], each["key"])) == each["rev"]:
-                return 0
-            stamped = self._stamp_sync_seq([each])
+            with self.backlog_lock:
+                if self.sent.get((each["type"], each["key"])) == each["rev"]:
+                    return 0
+                stamped = self._stamp_sync_seq([each], locked=True)
             try:
                 self._post_upsert({"items": stamped, "deleted": []})
             except Exception as exc:  # noqa: BLE001 - logged; the next full look or change tries again
@@ -1144,7 +1176,7 @@ class WebSync:
                 return 0
             self.fresh[topic] = seq
             self.backlog.pop(("topic", topic), None)
-            stamped = self._stamp_sync_seq([made])
+            stamped = self._stamp_sync_seq([made], locked=True)
         try:
             self._post_upsert({"items": stamped, "deleted": []})
             with self.backlog_lock:
@@ -1189,7 +1221,7 @@ class WebSync:
         if made["rev"] == item["rev"]:
             return 0
         with self.backlog_lock:
-            stamped = self._stamp_sync_seq([made])
+            stamped = self._stamp_sync_seq([made], locked=True)
         try:
             self._post_upsert({"items": stamped, "deleted": []})
             with self.backlog_lock:
@@ -1486,17 +1518,20 @@ class WebSync:
         except Exception as exc:  # noqa: BLE001 - isolate pool worker; next poll retries saved ack if finished
             self.runtime.log(f"web op {kind_name} seq={seq} failed: {type(exc).__name__}: {self.why(exc)}")
         finally:
-            with self._in_flight_lock:
-                self._in_flight_ops.discard(op_id)
-                if lane is not None and my_done is not None and self._lane_tail.get(lane) is my_done:
-                    del self._lane_tail[lane]
-            if my_done is not None:
-                my_done.set()
-        if touched:
-            self.touch_soon(touched)
-        if kind_name not in self.FAST_INBOX_KINDS:
-            self.drain_event.set()
-        self._dispatch_follow_ups(row, kind_name, seq, ran, later, touched, async_lanes=True)
+            try:
+                if touched:
+                    self.touch_soon(touched)
+                if kind_name not in self.FAST_INBOX_KINDS:
+                    self.drain_event.set()
+                # Register answer_follow_ups BEFORE signaling my_done so any cross-pool follower on the same lane sees it.
+                self._dispatch_follow_ups(row, kind_name, seq, ran, later, touched, async_lanes=True)
+            finally:
+                with self._in_flight_lock:
+                    self._in_flight_ops.discard(op_id)
+                    if lane is not None and my_done is not None and self._lane_tail.get(lane) is my_done:
+                        del self._lane_tail[lane]
+                if my_done is not None:
+                    my_done.set()
 
     def inbox_once(self, *, async_slow: bool = False, concurrent: bool = False, wait_ms: int = 0) -> int:
         """Fetch, do and acknowledge the page's operations; how many were new. Each operation defers its Feishu card/notice
@@ -1705,3 +1740,32 @@ class WebSync:
                 except Exception as exc:  # noqa: BLE001 - never break inbox loop
                     self.runtime.log(f"queued inputs drain failed: {type(exc).__name__}")
         return fresh
+
+    def close(self, *, wait: bool = False) -> None:
+        """Release lazy inbox pools and pooled HTTP keep-alive sockets on Bridge shutdown or test teardown."""
+        self.wake.set()
+        self.touch_event.set()
+        self.drain_event.set()
+        with self._in_flight_lock:
+            pools = (
+                self._slow_inbox_pool,
+                self._probe_inbox_pool,
+                self._io_inbox_pool,
+                self._media_inbox_pool,
+                self._lane_inbox_pool,
+            )
+            self._slow_inbox_pool = None
+            self._probe_inbox_pool = None
+            self._io_inbox_pool = None
+            self._media_inbox_pool = None
+            self._lane_inbox_pool = None
+        for pool in pools:
+            if pool is not None:
+                try:
+                    pool.shutdown(wait=wait)
+                except Exception:  # noqa: BLE001 - best-effort shutdown
+                    pass
+        try:
+            self.client.close()
+        except Exception:  # noqa: BLE001 - best-effort shutdown
+            pass

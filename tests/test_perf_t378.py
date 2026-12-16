@@ -54,6 +54,11 @@ class StoreP0Tests(unittest.TestCase):
                 self.assertEqual(s.query(chat_id="c1", readonly=True)[0][1]["nested"]["v"], 1)
                 self.assertTrue(board_read.has_topics(Path(tmp), "c1"))
                 self.assertFalse(board_read.has_topics(Path(tmp), "c_missing"))
+            # Clamping matches docs/configuration.md (64..262144).
+            with mock.patch.dict(os.environ, {"COVEY_STORE_LRU_MAX": "8"}):
+                self.assertEqual(store._default_lru_max(), 64)
+            with mock.patch.dict(os.environ, {"COVEY_STORE_LRU_MAX": "9999999"}):
+                self.assertEqual(store._default_lru_max(), 262144)
 
     def test_projects_records_dir_stamp_shortcut_and_invalidation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -287,14 +292,42 @@ class LedgerAndConcurrentInboxP0Tests(unittest.TestCase):
             self.assertTrue(t2_started.wait(1.0))
             self.assertTrue(io_started.wait(1.0))
 
-            for pool in (sync._io_inbox_pool, sync._media_inbox_pool, sync._lane_inbox_pool):
-                if pool is not None:
-                    pool.shutdown(wait=True)
+            sync.close(wait=True)
             elapsed = time.monotonic() - t0
             self.assertEqual(t1_order, ["a", "b"])
             self.assertEqual(len(acks), 5)
             # 3 parallel 80ms tasks should finish well under 3 * 80ms = 240ms if truly concurrent.
             self.assertLess(elapsed, 0.22)
+
+    def test_sync_seq_is_monotonic_across_restarts_and_clock_skew(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            runtime = SimpleNamespace(
+                access=SimpleNamespace(owner_chat=lambda: "oc_1"),
+                log=lambda *_: None,
+                shutdown=threading.Event(),
+            )
+            env = SimpleNamespace(state_dir=state, settings=None, tidy=None)
+            s1 = app_web.WebSync(runtime, env)
+            s1.client.settings = lambda: SimpleNamespace(base_url="https://example.invalid")
+            stamped1 = s1._stamp_sync_seq([{"type": "topic", "key": "t1", "rev": "r1"}])
+            seq1 = stamped1[0]["sync_seq"]
+            self.assertGreater(seq1, 10**12)
+            self.assertLess(seq1, 2**53 - 1)
+            s1.sent[("topic", "t1")] = "r1"
+            s1.sent_since = time.time()
+            s1.save_sent()
+            s1.close(wait=True)
+
+            # Simulate restart with clock skewed backwards by 1 hour: persisted sync_seq keeps monotonicity.
+            s2 = app_web.WebSync(runtime, env)
+            s2.client.settings = lambda: SimpleNamespace(base_url="https://example.invalid")
+            with mock.patch("covey.app.web_sync.time.time", return_value=time.time() - 3600):
+                s2.load_sent()
+                stamped2 = s2._stamp_sync_seq([{"type": "topic", "key": "t1", "rev": "r2"}])
+            seq2 = stamped2[0]["sync_seq"]
+            self.assertGreater(seq2, seq1)
+            s2.close(wait=True)
 
 
 class P1StreamingAndWorkerTests(unittest.TestCase):

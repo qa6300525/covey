@@ -135,25 +135,23 @@ def _replay(path: Path) -> dict:
                 _gz_cache.popitem(last=False)
         return flat
 
-    try:
-        st = path.stat()
-    except OSError:
-        return {}
-    ino, size = st.st_ino, st.st_size
+    # Open first and fstat the open descriptor so concurrent atomic compaction (inode swap) cannot
+    # produce a TOCTOU mismatch between cached (ino, offset) and the file actually read.
     base_flat: dict | None = None
     offset = 0
-    with _guard:
-        cached_plain = _read_cache.get(cache_key)
-        if cached_plain is not None and cached_plain[0] == ino:
-            if cached_plain[1] == size:
-                _read_cache.move_to_end(cache_key)
-                return cached_plain[2]
-            if size > cached_plain[1]:
-                offset = cached_plain[1]
-                base_flat = dict(cached_plain[2])
-
     try:
         with open(path, "rb") as handle:
+            st = os.fstat(handle.fileno())
+            ino, size = st.st_ino, st.st_size
+            with _guard:
+                cached_plain = _read_cache.get(cache_key)
+                if cached_plain is not None and cached_plain[0] == ino:
+                    if cached_plain[1] == size:
+                        _read_cache.move_to_end(cache_key)
+                        return cached_plain[2]
+                    if size > cached_plain[1]:
+                        offset = cached_plain[1]
+                        base_flat = dict(cached_plain[2])
             if offset > 0:
                 handle.seek(offset)
             chunk = handle.read()

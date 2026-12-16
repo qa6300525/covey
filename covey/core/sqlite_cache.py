@@ -22,6 +22,7 @@ _DB_PATH_CACHE_MAX = 256
 _REAP_EVERY = 64
 _POOL_LOCK = threading.Lock()
 _POOL: OrderedDict[tuple[int, int, str], sqlite3.Connection] = OrderedDict()
+_POOL_INOS: dict[tuple[int, int, str], int | None] = {}  # key -> inode recorded at open for periodic unlink checks
 _IDLE_KEYS: set[tuple[int, int, str]] = set()
 _CACHE_ROOT_CACHE: tuple[str, Path] | None = None
 _DB_PATH_CACHE: OrderedDict[tuple[str, str], Path] = OrderedDict()
@@ -40,6 +41,7 @@ def close_all() -> None:
     with _POOL_LOCK:
         conns = list(_POOL.values())
         _POOL.clear()
+        _POOL_INOS.clear()
         _IDLE_KEYS.clear()
         _CACHE_ROOT_CACHE = None
         _DB_PATH_CACHE.clear()
@@ -143,11 +145,22 @@ def _open_db(target_db: Path) -> sqlite3.Connection | None:
         return None
 
 
-def _evict_locked(pid: int, tid: int, alive_tids: set[int], to_close: list[sqlite3.Connection], *, limit: int) -> None:
-    """Reap dead-thread/old-PID connections and enforce ``limit`` via LRU over idle or same-thread entries."""
+def _evict_locked(pid: int, tid: int, alive_tids: set[int], to_close: list[sqlite3.Connection], *, limit: int,
+                  check_files: bool = False) -> None:
+    """Reap dead-thread/old-PID (and optionally unlinked/replaced) connections and enforce ``limit``."""
     for k in list(_POOL):
-        if k[0] != pid or k[1] not in alive_tids:
+        stale = k[0] != pid or k[1] not in alive_tids
+        if not stale and check_files and k in _IDLE_KEYS:
+            recorded_ino = _POOL_INOS.get(k)
+            try:
+                cur_ino = os.stat(k[2]).st_ino
+                if recorded_ino is not None and cur_ino != recorded_ino:
+                    stale = True
+            except OSError:
+                stale = True
+        if stale:
             _IDLE_KEYS.discard(k)
+            _POOL_INOS.pop(k, None)
             to_close.append(_POOL.pop(k))
     if len(_POOL) <= limit:
         return
@@ -156,6 +169,7 @@ def _evict_locked(pid: int, tid: int, alive_tids: set[int], to_close: list[sqlit
             break
         if k[1] == tid or k in _IDLE_KEYS:
             _IDLE_KEYS.discard(k)
+            _POOL_INOS.pop(k, None)
             to_close.append(_POOL.pop(k))
 
 
@@ -170,16 +184,19 @@ def _checkout(directory: Path, *, create: bool = True):
     key = (pid, tid, path_str)
 
     conn: sqlite3.Connection | None = None
+    conn_ino: int | None = None
     to_close: list[sqlite3.Connection] = []
     with _POOL_LOCK:
         # Prefer own thread's cached connection, then any idle connection for the same db path.
         if key in _POOL:
             conn = _POOL.pop(key)
+            conn_ino = _POOL_INOS.pop(key, None)
             _IDLE_KEYS.discard(key)
         else:
             for k in list(_IDLE_KEYS):
                 if k[0] == pid and k[2] == path_str and k in _POOL:
                     conn = _POOL.pop(k)
+                    conn_ino = _POOL_INOS.pop(k, None)
                     _IDLE_KEYS.discard(k)
                     break
 
@@ -191,6 +208,11 @@ def _checkout(directory: Path, *, create: bool = True):
             yield None
             return
         conn = _open_db(target_db)
+        if conn is not None:
+            try:
+                conn_ino = target_db.stat().st_ino
+            except OSError:
+                conn_ino = None
     if conn is None:
         yield None
         return
@@ -212,14 +234,16 @@ def _checkout(directory: Path, *, create: bool = True):
                     _IDLE_KEYS.discard(key)
                     to_close.append(prev)
                 _POOL[key] = conn
+                _POOL_INOS[key] = conn_ino
                 _POOL.move_to_end(key)
                 _IDLE_KEYS.add(key)
                 _RELEASE_TICKS += 1
-                need_reap = len(_POOL) > _MAX_CONNS or (_RELEASE_TICKS % _REAP_EVERY == 0)
+                periodic = _RELEASE_TICKS % _REAP_EVERY == 0
+                need_reap = len(_POOL) > _MAX_CONNS or periodic
             if need_reap:
                 alive_tids = {t.ident for t in threading.enumerate() if t.ident is not None}
                 with _POOL_LOCK:
-                    _evict_locked(pid, tid, alive_tids, to_close, limit=_MAX_CONNS)
+                    _evict_locked(pid, tid, alive_tids, to_close, limit=_MAX_CONNS, check_files=periodic)
             for c in to_close:
                 _safe_close(c)
 

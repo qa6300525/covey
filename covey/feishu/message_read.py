@@ -5,8 +5,10 @@ carries (download_resource)."""
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -49,12 +51,32 @@ def download_resource(
     if sdk_res is not None:
         data, err = sdk_res
         if data is not None:
+            tmp_path = None
             try:
-                tmp_path = media_dir / f".{output_name}.tmp"
-                tmp_path.write_bytes(data)
+                fd, tmp_name = tempfile.mkstemp(prefix=f".{output_name}.", suffix=".tmp", dir=str(media_dir))
+                tmp_path = Path(tmp_name)
+                fd_owned = True
+                try:
+                    handle = os.fdopen(fd, "wb")
+                    fd_owned = False
+                    with handle:
+                        handle.write(data)
+                except BaseException:
+                    if fd_owned:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                    raise
                 tmp_path.replace(output_path)
+                tmp_path = None
                 return IncomingMedia(key=file_key, kind=kind, local_path=output_path)
             except OSError as exc:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
                 return IncomingMedia(key=file_key, kind=kind, error=_process_error(exc))
         return IncomingMedia(key=file_key, kind=kind, error=(err or "sdk download failed")[-500:].strip())
     argv = lark_argv(

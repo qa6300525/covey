@@ -185,26 +185,37 @@ class TaskDetails:
             # Separate, so answers, questions and control receipts retain their own low-latency queue.
             job.trace_card_updates = CoalescedUpdates(self.cards.runtime.log)
 
-        def persist_disk(snapshot, trace) -> None:
-            save_trace(ctx.state_dir, job.message_id, snapshot)
-            if job.trace_step_count != trace.total:
-                job.trace_step_count = trace.total
-                upsert_job_record(ctx.state_dir, job.message_id, tool_step_count=trace.total)
-            job.trace_disk_saved_at = time.monotonic()
-            job.trace_disk_dirty = False
+        def persist_latest(*, force: bool = False) -> None:
+            if getattr(ctx, "state_dir", None) is None:
+                return
+            with job.trace_disk_lock:
+                with job.trace_lock:
+                    cur_seq = job.trace_disk_seq
+                    if not force and cur_seq <= job.trace_disk_written_seq:
+                        return
+                    snap_now = copy.deepcopy(job.tool_trace.snapshot())
+                trace_now = ToolTrace.restore(snap_now)
+                if trace_now.ended_at is None and job.tool_trace.ended_at is not None:
+                    return
+                save_trace(ctx.state_dir, job.message_id, snap_now)
+                if job.trace_step_count != trace_now.total:
+                    job.trace_step_count = trace_now.total
+                    upsert_job_record(ctx.state_dir, job.message_id, tool_step_count=trace_now.total)
+                job.trace_disk_written_seq = cur_seq
+                job.trace_disk_saved_at = time.monotonic()
+                with job.trace_lock:
+                    if job.trace_disk_seq == cur_seq:
+                        job.trace_disk_dirty = False
 
-        terminal = job.tool_trace.ended_at is not None
+        with job.trace_lock:
+            job.trace_disk_seq += 1
+            job.trace_disk_dirty = True
+            terminal = job.tool_trace.ended_at is not None
         now = time.monotonic()
         # Persist trace to disk immediately (throttled to 100ms on bursts) BEFORE queuing Feishu CardKit
         # rendering so web/readers never wait behind CardKit network I/O and no extra thread is spawned.
         if getattr(ctx, "state_dir", None) is not None and (terminal or urgent or now - job.trace_disk_saved_at >= 0.1):
-            with job.trace_lock:
-                snap_now = copy.deepcopy(job.tool_trace.snapshot())
-            trace_now = ToolTrace.restore(snap_now)
-            if not (trace_now.ended_at is None and job.tool_trace.ended_at is not None):
-                persist_disk(snap_now, trace_now)
-        elif getattr(ctx, "state_dir", None) is not None:
-            job.trace_disk_dirty = True
+            persist_latest(force=terminal)
 
         def flush_card():
             with job.trace_lock:
@@ -217,7 +228,7 @@ class TaskDetails:
             if stale():
                 return
             if job.trace_disk_dirty or trace.ended_at is not None:
-                persist_disk(snapshot, trace)
+                persist_latest(force=trace.ended_at is not None)
             with card_lock(job.progress):
                 if stale():
                     return

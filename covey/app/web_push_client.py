@@ -318,10 +318,12 @@ class Client:
             rh = {k.lower(): v for k, v in response.headers.items()} if hasattr(response, "headers") and response.headers else {}
             return st, response.read(), rh
 
+        with self._pool_lock:
+            gzip_disabled = config.base_url in self._gzip_disabled
         compressed = (
             raw_data is not None
             and len(raw_data) >= GZIP_REQUEST_MIN_BYTES
-            and config.base_url not in self._gzip_disabled
+            and not gzip_disabled
         )
         try:
             if compressed:
@@ -329,17 +331,21 @@ class Client:
                 try:
                     status, raw, resp_headers = _send(gz_data, {"Content-Encoding": "gzip"})
                 except OSError as gz_exc:
-                    if config.base_url not in self._gzip_supported and type(gz_exc).__name__ == "RemoteDisconnected":
-                        self._gzip_disabled.add(config.base_url)
+                    with self._pool_lock:
+                        known_supported = config.base_url in self._gzip_supported
+                    if not known_supported and type(gz_exc).__name__ == "RemoteDisconnected":
+                        # Retry once as raw JSON without permanently blacklisting gzip (transient idle-socket drop).
                         status, raw, resp_headers = _send(raw_data, {})
                     else:
                         raise
                 else:
                     if status == 415:
-                        self._gzip_disabled.add(config.base_url)
+                        with self._pool_lock:
+                            self._gzip_disabled.add(config.base_url)
                         status, raw, resp_headers = _send(raw_data, {})
                     elif status < 300:
-                        self._gzip_supported.add(config.base_url)
+                        with self._pool_lock:
+                            self._gzip_supported.add(config.base_url)
             else:
                 status, raw, resp_headers = _send(raw_data, {})
         except OSError as exc:

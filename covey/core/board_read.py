@@ -349,7 +349,7 @@ def starts(state, chat, *, summary=False) -> dict:
     return found
 
 
-def topic_jobs(state, chat, *, columns=None) -> dict:
+def topic_jobs(state, chat, *, columns=None, readonly: bool = False) -> dict:
     """Every job record of ``chat``'s topics by topic id, each topic's oldest first; not the butler's, no 咨询通道's
     (core/collab.py is_channel: no topic of the owner's)."""
     from covey.core import store as store_mod
@@ -368,7 +368,7 @@ def topic_jobs(state, chat, *, columns=None) -> dict:
                 records.sort(key=job_number)
             return topics
     topics = {}
-    for _, record in jstore.query(chat_id=chat, columns=columns):
+    for _, record in jstore.query(chat_id=chat, columns=columns, readonly=readonly):
         topic_id = record.get("topic_id")
         if isinstance(topic_id, str) and topic_id and not is_butler_topic(topic_id, chat) and not is_channel(topic_id):
             topics.setdefault(topic_id, []).append(record)

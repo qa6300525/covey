@@ -86,7 +86,7 @@ def _default_lru_max() -> int:
         try:
             val = int(raw)
             if val > 0:
-                return val
+                return max(64, min(262144, val))
         except ValueError:
             pass
     return RECORDS_LRU_MAX

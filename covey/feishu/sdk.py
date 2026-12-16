@@ -102,16 +102,20 @@ def _write_cached_token(path: Path | None, app_id: str, domain: str, token: str,
             pass
         fd, tmp_name = tempfile.mkstemp(prefix=".feishu-token-", dir=str(path.parent))
         tmp = Path(tmp_name)
+        fd_owned = True
         try:
             os.fchmod(fd, 0o600)
             payload = json.dumps({"app_id": app_id, "domain": domain, "token": token, "until": until}).encode("utf-8")
-            with os.fdopen(fd, "wb") as handle:
+            handle = os.fdopen(fd, "wb")
+            fd_owned = False
+            with handle:
                 handle.write(payload)
         except BaseException:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+            if fd_owned:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             raise
         os.replace(tmp, path)
         tmp = None

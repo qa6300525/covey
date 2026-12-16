@@ -783,6 +783,8 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
 
     def stop_children(self) -> None:
         features = (self._butler, *self.extension_features) if self._butler is not None else tuple(self.extension_features)
+        if "web_sync" in self.__dict__ and self.__dict__["web_sync"] is not None:
+            features = (*features, self.__dict__["web_sync"])
         for feature in features:
             if hasattr(feature, 'close'):
                 feature.close()

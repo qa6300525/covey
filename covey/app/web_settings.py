@@ -282,8 +282,10 @@ class WebSettings:
         jstore = directory_store(jobs_dir(state))
         jstore.count()  # Cheap index catch-up so version reflects recent writes.
         ver = jstore.version
+        local_day = time.localtime(now)[:3]
+        cache_key = (ver, quota_on, pricing_stamp, local_day)
         cached = self._usage_cache
-        if (cached is not None and cached[1] == (ver, quota_on, pricing_stamp)
+        if (cached is not None and cached[1] == cache_key
                 and 0.0 <= (now - cached[0]) < 300.0):
             return {**cached[2], "at": now}
         since = now - weekly_usage.WINDOW_DAYS * 86400
@@ -300,8 +302,8 @@ class WebSettings:
         result = {**found, "outcomes": dict(found["outcomes"]), "ended": dict(found["ended"]), "at": now,
                   "history": weekly_usage.history(state, now, titles),
                   **({"resource_quota_enabled": True} if quota_on else {})}
-        self._usage_cache = (now, (ver, quota_on, pricing_stamp), result)
-        return result
+        self._usage_cache = (now, cache_key, result)
+        return {**result}
 
     def config(self, ctx, settings, choices, chat) -> dict:
         """配置 (v22), as the card's page (cards/butler_panel.py config_page) with every section open: ``topic`` (新话题), ``main``

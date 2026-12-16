@@ -310,7 +310,13 @@ class Ledger:
             payload = b"".join(fast_json.dumps_bytes({"op_id": op_id, "row": row}) + b"\n" for op_id, row in updates)
             fd = os.open(self.journal_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC, 0o600)
             try:
-                os.write(fd, payload)
+                view = memoryview(payload)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise OSError("short write to inbox journal")
+                    written += n
             finally:
                 os.close(fd)
             self._journal_lines += len(updates)
