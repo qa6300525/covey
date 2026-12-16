@@ -514,7 +514,10 @@ def workspaces_list(env, request):
     recent = {}
     if chat:
         latest = sorted(((when(records[-1]), topic_id, records[-1])
-                         for topic_id, records in topic_jobs(env.state_dir, chat).items()), reverse=True)
+                         for topic_id, records in topic_jobs(
+                             env.state_dir, chat,
+                             columns=('topic_id', 'job_id', 'updated_at', 'created_at', 'workspace_name'),
+                         ).items()), reverse=True)
         for _, topic_id, record in latest:
             name = str(record.get("workspace_name") or "")
             if name in spaces and len(recent.setdefault(name, [])) < RECENT_TOPICS:

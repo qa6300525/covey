@@ -1,10 +1,13 @@
 """Per-task coalesced UI updates, isolated from backend event handling."""
 import threading
+import time
 
 from covey.core import background
 
 
 class CoalescedUpdates:
+    """Leading-edge immediate first flush + trailing-edge coalescing within ``interval``."""
+
     def __init__(self, log, interval=0.5):
         self.log, self.interval = log, interval
         self.condition = threading.Condition()
@@ -12,6 +15,7 @@ class CoalescedUpdates:
         self.busy = False
         self.closed = False
         self.urgent = False
+        self.last_flush = float("-inf")
         self.thread = background.start(background.CARD_UPDATES, self.run)
 
     def submit(self, key, callback, urgent=False):
@@ -30,10 +34,13 @@ class CoalescedUpdates:
                 if self.closed and not self.pending:
                     return
                 if not self.urgent and not self.closed:
-                    self.condition.wait_for(lambda: self.urgent or self.closed, timeout=self.interval)
+                    remaining = self.interval - (time.monotonic() - self.last_flush)
+                    if remaining > 0:
+                        self.condition.wait_for(lambda: self.urgent or self.closed, timeout=remaining)
                 batch, self.pending = self.pending, {}
                 self.urgent = False
                 self.busy = True
+                self.last_flush = time.monotonic()
             for callback in batch.values():
                 try:
                     callback()

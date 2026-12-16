@@ -109,6 +109,7 @@ class WebSettings:
     def __init__(self, env) -> None:
         self.env = env
         self.names = {}  # chat id -> (name, when asked)
+        self._usage_cache = None  # (cached_now, store_version, quota_flag, result_dict)
 
     @property
     def hub(self):
@@ -270,15 +271,37 @@ class WebSettings:
         page's own 本周用量 (the page summed its pushed turns, 8.41B against the card's 9.43B); ``history`` (v26): the same count by
         local day and the page's ranges, for its 用量 page (weekly_usage.py ``history``)."""
         from covey.app import web_quota, weekly_usage
-        from covey.core.jobs import select_job_records
+        from covey.core import model_pricing
+        from covey.core.jobs import jobs_dir, select_job_records
+        from covey.core.state import epoch_seconds
+        from covey.core.store import directory_store
         now = time.time() if now is None else now
+        state = Path(self.env.state_dir)
+        quota_on = web_quota.config_path().is_file()
+        pricing_stamp = model_pricing.stamp(state)
+        jstore = directory_store(jobs_dir(state))
+        jstore.count()  # Cheap index catch-up so version reflects recent writes.
+        ver = jstore.version
+        cached = self._usage_cache
+        if (cached is not None and cached[1] == (ver, quota_on, pricing_stamp)
+                and 0.0 <= (now - cached[0]) < 300.0):
+            return {**cached[2], "at": now}
         since = now - weekly_usage.WINDOW_DAYS * 86400
         titles = {name: harness.spec.title for name, harness in (getattr(self.env.topics, "harnesses", {}) or {}).items()}
-        records = select_job_records(Path(self.env.state_dir), lambda r: (weekly_usage.created_at(r) or 0) >= since)
-        found = weekly_usage.summarize(records, now, titles, state_dir=Path(self.env.state_dir))
-        return {**found, "outcomes": dict(found["outcomes"]), "ended": dict(found["ended"]), "at": now,
-                "history": weekly_usage.history(Path(self.env.state_dir), now, titles),
-                **({"resource_quota_enabled": True} if web_quota.config_path().is_file() else {})}
+
+        def _recent(fields):
+            at = epoch_seconds(fields.get("updated_at"))
+            return at is None or at >= since
+
+        narrow = _recent if jstore.carries("updated_at") else None
+        records = select_job_records(state, lambda r: (weekly_usage.created_at(r) or 0) >= since,
+                                     narrow=narrow, readonly=True)
+        found = weekly_usage.summarize(records, now, titles, state_dir=state)
+        result = {**found, "outcomes": dict(found["outcomes"]), "ended": dict(found["ended"]), "at": now,
+                  "history": weekly_usage.history(state, now, titles),
+                  **({"resource_quota_enabled": True} if quota_on else {})}
+        self._usage_cache = (now, (ver, quota_on, pricing_stamp), result)
+        return result
 
     def config(self, ctx, settings, choices, chat) -> dict:
         """配置 (v22), as the card's page (cards/butler_panel.py config_page) with every section open: ``topic`` (新话题), ``main``

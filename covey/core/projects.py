@@ -164,7 +164,13 @@ def read_record(state_dir, project_id) -> dict:
 
 
 _RECORDS_LOCK = threading.Lock()
-_RECORDS_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, tuple[tuple[int, int, int], dict]]]] = {}
+_RECORDS_CACHE: dict[str, tuple[tuple[int, int, int], dict[str, tuple[tuple[int, int, int], dict]], bool]] = {}
+
+
+def _invalidate_records_cache(state_dir) -> None:
+    cache_key = str(folder(state_dir))
+    with _RECORDS_LOCK:
+        _RECORDS_CACHE.pop(cache_key, None)
 
 
 def records(state_dir, chat_id=None) -> list:
@@ -181,38 +187,44 @@ def records(state_dir, chat_id=None) -> list:
     cache_key = str(root)
     with _RECORDS_LOCK:
         cached = _RECORDS_CACHE.get(cache_key)
-    prev_files = cached[1] if cached is not None else {}
-    # Refresh file list and per-file stamps; only re-read JSON files whose (ino, mtime_ns, size) changed.
-    try:
-        entries = []
-        with os.scandir(root) as it:
-            for entry in it:
-                name = entry.name
-                if not name.endswith(".json") or entry.is_symlink():
-                    continue
-                stem = name[:-5]
-                if not valid_id(stem):
-                    continue
-                try:
-                    st = entry.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                entries.append((stem, Path(entry.path), (st.st_ino, st.st_mtime_ns, st.st_size)))
-    except OSError:
-        return []
-    new_files: dict[str, tuple[tuple[int, int, int], dict]] = {}
-    for stem, path, fstamp in entries:
-        hit = prev_files.get(stem)
-        if hit is not None and hit[0] == fstamp:
-            record = hit[1]
-        else:
-            record = read_object(path)
-        if record.get("id") == stem:
-            new_files[stem] = (fstamp, record)
-    with _RECORDS_LOCK:
-        if len(_RECORDS_CACHE) >= 32 and cache_key not in _RECORDS_CACHE:
-            _RECORDS_CACHE.clear()
-        _RECORDS_CACHE[cache_key] = (dir_stamp, new_files)
+    if cached is not None and cached[0] == dir_stamp and cached[2]:
+        new_files = cached[1]
+    else:
+        prev_files = cached[1] if cached is not None else {}
+        # Refresh file list and per-file stamps; only re-read JSON files whose (ino, mtime_ns, size) changed.
+        try:
+            entries = []
+            with os.scandir(root) as it:
+                for entry in it:
+                    name = entry.name
+                    if not name.endswith(".json") or entry.is_symlink():
+                        continue
+                    stem = name[:-5]
+                    if not valid_id(stem):
+                        continue
+                    try:
+                        st = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    entries.append((stem, Path(entry.path), (st.st_ino, st.st_mtime_ns, st.st_size)))
+        except OSError:
+            return []
+        new_files: dict[str, tuple[tuple[int, int, int], dict]] = {}
+        had_unreadable = False
+        for stem, path, fstamp in entries:
+            hit = prev_files.get(stem)
+            if hit is not None and hit[0] == fstamp:
+                record = hit[1]
+            else:
+                record = read_object(path)
+            if record.get("id") == stem:
+                new_files[stem] = (fstamp, record)
+            else:
+                had_unreadable = True
+        with _RECORDS_LOCK:
+            if len(_RECORDS_CACHE) >= 32 and cache_key not in _RECORDS_CACHE:
+                _RECORDS_CACHE.clear()
+            _RECORDS_CACHE[cache_key] = (dir_stamp, new_files, not had_unreadable)
     found = [
         copy_json(record)
         for stem, (_, record) in new_files.items()
@@ -244,6 +256,7 @@ def create(state_dir, record) -> tuple:
         if saved.get("id") == record["id"]:
             return saved, False
         write_json(path, record, ensure_ascii=False, indent=2)
+        _invalidate_records_cache(state_dir)
         return record, True
 
 
@@ -272,6 +285,7 @@ def update(state_dir, project_id, change, *, touch=True) -> dict:
         if touch:
             record["updated_at"] = time.time()
         write_json(path, record, ensure_ascii=False, indent=2)
+        _invalidate_records_cache(state_dir)
         return record
 
 

@@ -501,9 +501,17 @@ def tick(gateway, ctx, *, now=None):
     # retry (retry_of) and the jobs in a pending retry's topic. Not every record (~0.3 s each tick).
     keys = [r["key"] for r in retries if r.get("auto_retry_state") == "submitting"]
     topics = [(r.get("topic_id"), r.get("chat_id")) for r in retries if pending(r)]
-    records = select_job_records(ctx.state_dir, lambda r: any(r.get("retry_of") == key for key in keys) or any(
-        r.get("topic_id") == topic and r.get("chat_id") == chat for topic, chat in topics),
-        log=gateway.runtime.log) if retries else []
+    if retries:
+        if not keys:
+            tids = [t for t, _ in topics]
+            topic_filter = {"topic_id": frozenset(tids)} if tids and all(isinstance(t, str) and t for t in tids) else {}
+        else:
+            topic_filter = {}
+        records = select_job_records(ctx.state_dir, lambda r: any(r.get("retry_of") == key for key in keys) or any(
+            r.get("topic_id") == topic and r.get("chat_id") == chat for topic, chat in topics),
+            log=gateway.runtime.log, readonly=True, **topic_filter)
+    else:
+        records = []
     for record in retries:
         if record.get("auto_retry_state") == "submitting":
             # Never fired twice: a job that names this one went out, or it is uncertain.

@@ -100,6 +100,30 @@ def waiting(row: dict[str, Any] | None, now: float | None = None) -> bool:
     return (time.time() if now is None else float(now)) - failed < wait
 
 
+_QUEUED_TOPICS_CACHE: dict[str, tuple[tuple[int, int], float, set[str]]] = {}  # topics_root -> (root_stamp, scanned_at, topic_ids)
+_QUEUED_RESCAN_SECONDS = 30.0
+
+
+def _update_queued_cache(path: Path, has_items: bool) -> None:
+    root = path.parent.parent
+    key = str(root)
+    cached = _QUEUED_TOPICS_CACHE.get(key)
+    if cached is None:
+        return
+    try:
+        st = root.stat()
+        root_stamp = (st.st_ino, st.st_mtime_ns)
+    except OSError:
+        _QUEUED_TOPICS_CACHE.pop(key, None)
+        return
+    topics = set(cached[2])
+    if has_items:
+        topics.add(path.parent.name)
+    else:
+        topics.discard(path.parent.name)
+    _QUEUED_TOPICS_CACHE[key] = (root_stamp, cached[1], topics)
+
+
 def _write_raw(path: Path, items: list[dict[str, Any]]) -> None:
     _READ_CACHE.pop(str(path), None)
     if not items:
@@ -107,9 +131,11 @@ def _write_raw(path: Path, items: list[dict[str, Any]]) -> None:
             path.unlink(missing_ok=True)
         except OSError:
             pass
+        _update_queued_cache(path, False)
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     write_json(path, items, ensure_ascii=False, indent=2)
+    _update_queued_cache(path, True)
 
 
 def list_items(state_dir: Path | str, topic_id: str) -> list[dict[str, Any]]:
@@ -410,7 +436,7 @@ def reconcile_dispatching(
     live = set(live_keys or ())
     changed_topics: list[str] = []
     with _LOCK:
-        paths = sorted(root.glob(f"*/{FILENAME}"))
+        paths = _candidate_queue_paths(root)
     for path in paths:
         topic_id = path.parent.name
         with _LOCK:
@@ -498,13 +524,32 @@ def reconcile_dispatching(
     return changed_topics
 
 
+def _candidate_queue_paths(root: Path) -> list[Path]:
+    key = str(root)
+    try:
+        st = root.stat()
+    except OSError:
+        _QUEUED_TOPICS_CACHE.pop(key, None)
+        return []
+    root_stamp = (st.st_ino, st.st_mtime_ns)
+    now_mono = time.monotonic()
+    cached = _QUEUED_TOPICS_CACHE.get(key)
+    if cached is not None and cached[0] == root_stamp and (now_mono - cached[1]) < _QUEUED_RESCAN_SECONDS:
+        return [root / tid / FILENAME for tid in sorted(cached[2])]
+    paths = sorted(root.glob(f"*/{FILENAME}"))
+    if len(_QUEUED_TOPICS_CACHE) > 32 and key not in _QUEUED_TOPICS_CACHE:
+        _QUEUED_TOPICS_CACHE.clear()
+    _QUEUED_TOPICS_CACHE[key] = (root_stamp, now_mono, {p.parent.name for p in paths})
+    return paths
+
+
 def topics_with_queue(state_dir: Path | str) -> list[str]:
     root = Path(state_dir) / "topics"
     if not root.is_dir():
         return []
     found: list[str] = []
     with _LOCK:
-        for path in root.glob(f"*/{FILENAME}"):
+        for path in _candidate_queue_paths(root):
             if _read_raw(path):
                 found.append(path.parent.name)
     return found

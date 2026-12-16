@@ -6,6 +6,7 @@ keychain compatibility follows larksuite/cli internal/keychain/keychain_other.go
 """
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -14,6 +15,7 @@ import re
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -51,6 +53,77 @@ def _core():
         sys.modules['lark_oapi'] = package
     import lark_oapi.core
     return lark_oapi.core
+
+
+def _token_cache_path(app_id: str, domain: str, app_secret: str = "") -> Path | None:
+    """Private per-app tenant_access_token cache file (mode 0600, never logged)."""
+    data_home = str(cenv.get("COVEY_DATA_HOME", "") or "").strip()
+    lark_dir = str(os.environ.get("LARKSUITE_CLI_DATA_DIR", "") or "")
+    home_dir = str(Path.home())
+    if data_home:
+        root = Path(data_home) / "tmp"
+    elif lark_dir:
+        root = Path(lark_dir)
+    else:
+        return None
+    key_material = f"{domain}\0{app_id}\0{app_secret}\0{home_dir}\0{lark_dir}"
+    digest = hashlib.sha256(key_material.encode("utf-8")).hexdigest()[:16]
+    return root / f"feishu-token-{digest}.json"
+
+
+def _read_cached_token(path: Path | None, app_id: str, domain: str) -> tuple[str, float]:
+    if path is None:
+        return "", 0.0
+    try:
+        raw = _private_read(path)
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            return "", 0.0
+        if payload.get("app_id") != app_id or payload.get("domain") != domain:
+            return "", 0.0
+        token = str(payload.get("token") or "")
+        until = float(payload.get("until") or 0.0)
+        if token and time.time() < until:
+            return token, until
+    except (OSError, ValueError, TypeError):
+        pass
+    return "", 0.0
+
+
+def _write_cached_token(path: Path | None, app_id: str, domain: str, token: str, until: float) -> None:
+    if path is None or not token:
+        return
+    tmp = None
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.chmod(path.parent, 0o700)
+        except OSError:
+            pass
+        fd, tmp_name = tempfile.mkstemp(prefix=".feishu-token-", dir=str(path.parent))
+        tmp = Path(tmp_name)
+        try:
+            os.fchmod(fd, 0o600)
+            payload = json.dumps({"app_id": app_id, "domain": domain, "token": token, "until": until}).encode("utf-8")
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(payload)
+        except BaseException:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        os.replace(tmp, path)
+        tmp = None
+    except OSError:
+        if tmp is not None:
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+    # end token cache helpers
 
 
 class _Client:
@@ -120,6 +193,11 @@ class _Client:
         holds ``token_lock``. Raises ObtainAccessTokenException when Feishu refuses (``authentication``)."""
         if self.token and time.time() < self.token_until:
             return self.token
+        cache_path = _token_cache_path(self.config.app_id, self.config.domain, self.config.app_secret)
+        cached_token, cached_until = _read_cached_token(cache_path, self.config.app_id, self.config.domain)
+        if cached_token:
+            self.token, self.token_until = cached_token, cached_until
+            return self.token
         from lark_oapi.core import JSON
         from lark_oapi.core.const import USER_AGENT, UTF_8
         from lark_oapi.core.exception import ObtainAccessTokenException
@@ -131,7 +209,31 @@ class _Client:
                                              payload.get('msg'))
         self.token = payload['tenant_access_token']
         self.token_until = time.time() + int(payload.get('expire') or 0) - 10 * 60
+        _write_cached_token(cache_path, self.config.app_id, self.config.domain, self.token, self.token_until)
         return self.token
+
+    def download_bytes(self, path: str, params: dict | None = None, *, timeout: float = 60) -> tuple[bytes | None, str]:
+        """Download binary content via this pooled HTTPS session. Returns (bytes, '') on success or (None, error)."""
+        from lark_oapi.core.const import AUTHORIZATION, CONTENT_TYPE, USER_AGENT
+        with self.token_lock:
+            token = self.tenant_token()
+        headers = {USER_AGENT: self.agent, AUTHORIZATION: f'Bearer {token}'}
+        sent = self.send('GET', self.config.domain + path, headers=headers, params=params,
+                         timeout=(CONNECT_SECONDS, timeout))
+        status = sent.status_code
+        content_type = str(sent.headers.get(CONTENT_TYPE) or '').lower()
+        if 200 <= status < 300:
+            if content_type.startswith('application/json'):
+                try:
+                    payload = json.loads(sent.content)
+                except ValueError:
+                    payload = None
+                if isinstance(payload, dict) and payload.get('code') not in (None, 0):
+                    return None, f"API error [{payload.get('code')}]: {str(payload.get('msg') or '')[:200]}"
+            return sent.content, ''
+        err = _cli_error(status, sent.content)
+        msg = (err or {}).get('message') if isinstance(err, dict) else ''
+        return None, (msg or f'http {status}')[:300]
 
     def warm(self):
         """Ready the first request (S48: a task runner's first card write took 330 ms more than its later
@@ -365,6 +467,32 @@ def runner(profile, method, path, data, params=None, *, cli_errors=False):
         return subprocess.CompletedProcess(argv, 1, '', json.dumps(payload))
     execute.via = 'sdk'  # How core/timing.py names this transport.
     return execute
+
+
+_RESOURCE_ID = re.compile(r'^[A-Za-z0-9_.-]{1,128}$')
+
+
+def download_resource_bytes(profile, message_id: str, file_key: str, kind: str, *, timeout: float = 60,
+                            log=lambda _: None) -> tuple[bytes | None, str] | None:
+    """Download a Feishu message resource via the pooled SDK session when enabled.
+    Returns None to fall back to lark-cli when SDK is off or locally unavailable; otherwise (bytes|None, error)."""
+    if not enabled():
+        return None
+    if not (_RESOURCE_ID.fullmatch(str(message_id)) and _RESOURCE_ID.fullmatch(str(file_key))):
+        return None
+    try:
+        sdk_client = client(profile)
+    except (OSError, ValueError, ImportError):
+        log('Resource SDK unavailable locally; using CLI')
+        return None
+    try:
+        return sdk_client.download_bytes(
+            f'/open-apis/im/v1/messages/{message_id}/resources/{file_key}',
+            params={'type': kind},
+            timeout=timeout,
+        )
+    except Exception as exc:  # noqa: BLE001 - never log URLs or tokens
+        return None, f'sdk download failed ({type(exc).__name__})'
 
 
 def warm_sdk(profile, log):

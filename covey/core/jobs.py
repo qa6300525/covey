@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import json
 import re
 import threading
 import dataclasses
@@ -11,6 +10,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from covey.core import fast_json
 from covey.core.state import ensure_private_dir, utc_now_iso, write_private_text
 from covey.core.locks import resource_lock
 from covey.core.metrics import durations
@@ -204,6 +204,8 @@ class BridgeReplyJob:
     tool_trace: Any = _state()
     agents: dict = _state(factory=dict)
     trace_card_updates: Any = _state()
+    trace_disk_saved_at: float = _state(float("-inf"))
+    trace_disk_dirty: bool = _state(False)
     trace_step_count: int | None = _state()
     trace_rendered_card: Any = _state()
     trace_rendered_panel: Any = _state()
@@ -341,8 +343,8 @@ STOP_SOURCES = frozenset({"card", "word", "web", "project", "lead", "guard", "pr
 def parse_job_stop_action_value(raw: Any) -> dict[str, str] | None:
     if isinstance(raw, str):
         try:
-            raw = json.loads(raw)
-        except json.JSONDecodeError:
+            raw = fast_json.loads(raw)
+        except ValueError:
             return None
     if not isinstance(raw, dict) or raw.get("kind") != JOB_STOP_ACTION_KIND:
         return None
@@ -377,7 +379,7 @@ def job_path(state_dir: Path, key: str) -> Path:
 
 def read_job_record(path: Path) -> dict[str, Any] | None:
     try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload = fast_json.loads(path.read_bytes())
     except (OSError, ValueError):  # Not JSON, or not UTF-8 (UnicodeDecodeError).
         return None
     return payload if isinstance(payload, dict) else None
@@ -393,7 +395,7 @@ def upsert_job_record(state_dir: Path, key: str, **fields: Any) -> dict[str, Any
             record['timings'] = {**fields['timings'], **current.get('timings', {})}
             record['latency_ms'] = durations(record['timings'])
         record.setdefault("created_at", now)
-        write_private_text(path, json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        write_private_text(path, fast_json.dumps_str(record, indent=True, sort_keys=True) + "\n")
         return record
 
 
@@ -415,7 +417,7 @@ def slim_finished_job_record(state_dir: Path, key: str) -> bool:
                 or not any(name in current for name in FINISHED_UNREAD_FIELDS)):
             return False
         slim = {name: value for name, value in current.items() if name not in FINISHED_UNREAD_FIELDS}
-        write_private_text(path, json.dumps(slim, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        write_private_text(path, fast_json.dumps_str(slim, indent=True, sort_keys=True) + "\n")
         return True
 
 
@@ -430,7 +432,7 @@ def repoint_job_checkpoint(state_dir: Path, key: str, checkpoint: Path) -> bool:
         if current is None:
             return False
         record = {**current, "checkpoint_path": str(checkpoint), "revision": int(current.get("revision") or 0) + 1}
-        write_private_text(path, json.dumps(record, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
+        write_private_text(path, fast_json.dumps_str(record, indent=True, sort_keys=True) + "\n")
         return True
 
 
@@ -555,15 +557,16 @@ def list_job_records(state_dir: Path, limit: int = 20) -> list[dict[str, Any]]:
     return records[:limit] if limit > 0 else records
 
 
-def select_job_records(state_dir: Path, where, *, log=None, narrow=None, **filters) -> list[dict[str, Any]]:
+def select_job_records(state_dir: Path, where, *, log=None, narrow=None, readonly=False, **filters) -> list[dict[str, Any]]:
     """The job records ``where(record)`` accepts (None: all), newest first as list_job_records orders
     them. ``where`` sees the cached record and must not change it; only the accepted ones are copied,
     so a loop that runs every few seconds does not copy all of them (live 774: ~0.3 s).
     A record ``where`` raises on is left out; ``log`` hears of it once (JsonDirectoryStore.query).
     ``filters`` narrow by indexed fields first (status=RUNNING): only those records are read. ``narrow`` also, by a
-    test of the indexed and carried fields (core/store.py CARRIED: ``updated_at``) that ``where`` implies."""
+    test of the indexed and carried fields (core/store.py CARRIED: ``updated_at``) that ``where`` implies.
+    ``readonly=True`` skips deep-copying returned dicts for read-only callers."""
     records = [record for _, record in directory_store(jobs_dir(state_dir)).query(where, log=log, narrow=narrow,
-                                                                                 **filters)]
+                                                                                 readonly=readonly, **filters)]
     records.sort(key=lambda item: (str(item.get("updated_at") or item.get("created_at") or ""),
                                   int(item.get("job_id") or 0)), reverse=True)
     return records

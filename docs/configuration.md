@@ -466,7 +466,7 @@ python3 -B bin/covey_service.py set --state-dir "$STATE_DIR" \
 
 | 环境变量 | 谁读 | 默认 | 弃用 |
 | --- | --- | --- | --- |
-| `COVEY_DATA_HOME` | `core/paths.py`、`service/doctor.py`（体检里自托管网页的数据根）、`service/web_selfhost.py`（`wanted`：自托管网页的数据放它下面的 `web/`）、`core/devices.py`（找 `devices.json`）、`core/extensions.py`（找本部署启用、停用的扩展 `extensions/enabled`） | 按 [数据目录](operations.md#数据目录) 推算 | 否 |
+| `COVEY_DATA_HOME` | `core/paths.py`、`service/doctor.py`（体检里自托管网页的数据根）、`service/web_selfhost.py`（`wanted`：自托管网页的数据放它下面的 `web/`）、`core/devices.py`（找 `devices.json`）、`core/extensions.py`（找本部署启用、停用的扩展 `extensions/enabled`）、`feishu/sdk.py`（跨进程共享 `tenant_access_token` 原子缓存目录 `tmp/`） | 按 [数据目录](operations.md#数据目录) 推算 | 否 |
 | `COVEY_SERVICE_ROOT` | `core/paths.py` | `<数据根>/bridge-services` | 否 |
 | `COVEY_REVIEW` | `app/review.py`（`enabled`，`buttons` 据此画按钮） | 关（`./install` 新装的服务写 `1`）；`1`：改了代码的答案卡和回带卡多「独立复核」 | 否 |
 | `COVEY_TURN_EXPORT` | `app/turn_export.py`（`enabled`，`attach_export_controls` 据此加按钮） | 关；`1`：结束的任务卡多「下载请求与结果」 | 否 |
@@ -607,6 +607,7 @@ python3 -B bin/covey_service.py set --state-dir "$STATE_DIR" \
 | `COVEY_PLAYWRIGHT_PYTHON` | `feishu/app_config.py`（`playwright_python`：自动补齐用的解释器） | `<数据根>/proxy-web/venv/bin/python` | 否 |
 | `COVEY_CONSOLE_URL` | `app/app_setup.py`（交给 `feishu/app_console.py` 的 `--console`） | `https://open.feishu.cn`（登录后跟着跳到租户的域名） | 否 |
 | `COVEY_LOCK_ROOT` | `core/file_lock.py`、`core/sqlite_cache.py`、`service/install.py`、`backends/codex/appserver.py` | 不设：不用本机运行锁（见[本机运行锁](runtime-locks.md)） | 否 |
+| `COVEY_STORE_LRU_MAX` | `core/store.py`（`_default_lru_max`） | `16384`（范围 `64`–`262144`）：单目录 `JsonDirectoryStore` 内存中热缓存记录条数上限（Bridge 主进程防 LRU 抖动；任务进程仍由 `RUNNER_RECORDS_MAX` 收口） | 否 |
 | `COVEY_MAX_WORKERS` | `core/scheduler.py`（`worker_limit`） | `32`（上限 `512`；给管家和负责人留 `2` 个槽位，普通话题任务用完其余槽位时排队） | 否 |
 | `COVEY_AGY_STALL_MINUTES` | `backends/agy/bridge.py`（`stall_seconds`） | `10`：Antigravity 模型请求无输出且无工具步骤在跑时的空闲超时分钟数，触发后在同一会话续接最多 2 次；`0` 关闭 | 否 |
 | `COVEY_AGY_AUTO_COMPACT_TOKENS`、`AGY_CLI_AUTO_COMPACT_OVERRIDE` | `backends/agy/bridge.py`（`auto_compact_tokens`、`with_auto_compact_env`、`auto_compact_enabled`；仅对 `agy` 对话子进程生效，不干扰一次性摘要与小模型判断） | `400000`：启动 `agy` 对话子进程（本地与多设备路径一致）时透传为 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（`agy v1.5.15+` 原生自动压缩阈值），同时声明 `auto_compaction=True` 使普通话题不在 30 万抢跑滚动、仅保留 82% 窗口兜底。若调用环境或设备配置已显式设置非空 `AGY_CLI_AUTO_COMPACT_OVERRIDE`，以该显式值为准（优先级高于 `COVEY_AGY_AUTO_COMPACT_TOKENS`）。设为 `0` 或负数关闭透传（且无显式 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 时退回 Bridge 30 万大窗口滚动）；非整数按 `400000` | 否 |

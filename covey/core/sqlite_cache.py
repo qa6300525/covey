@@ -18,9 +18,14 @@ from covey.core import fast_json
 DB_FILENAME = ".store.sqlite3"
 _MAX_CONNS = 24
 _CHUNK = 400
+_DB_PATH_CACHE_MAX = 256
+_REAP_EVERY = 64
 _POOL_LOCK = threading.Lock()
 _POOL: OrderedDict[tuple[int, int, str], sqlite3.Connection] = OrderedDict()
 _IDLE_KEYS: set[tuple[int, int, str]] = set()
+_CACHE_ROOT_CACHE: tuple[str, Path] | None = None
+_DB_PATH_CACHE: OrderedDict[tuple[str, str], Path] = OrderedDict()
+_RELEASE_TICKS = 0
 
 
 def _safe_close(conn: sqlite3.Connection) -> None:
@@ -31,10 +36,14 @@ def _safe_close(conn: sqlite3.Connection) -> None:
 
 
 def close_all() -> None:
+    global _CACHE_ROOT_CACHE, _RELEASE_TICKS
     with _POOL_LOCK:
         conns = list(_POOL.values())
         _POOL.clear()
         _IDLE_KEYS.clear()
+        _CACHE_ROOT_CACHE = None
+        _DB_PATH_CACHE.clear()
+        _RELEASE_TICKS = 0
     for conn in conns:
         _safe_close(conn)
 
@@ -76,22 +85,43 @@ def _ensure_private_cache_dir(root: Path) -> Path:
 
 def _cache_root() -> Path:
     """Host-local cache directory for SQLite acceleration files, keeping state_dir pure atomic JSON."""
+    global _CACHE_ROOT_CACHE
     lock_root = str(cenv.get("COVEY_LOCK_ROOT", "") or "").strip()
+    cached = _CACHE_ROOT_CACHE
+    if cached is not None and cached[0] == lock_root:
+        return cached[1]
     if lock_root:
         candidate = Path(lock_root)
         if candidate.is_absolute() and ".." not in candidate.parts and len(candidate.parts) >= 2:
-            return _ensure_private_cache_dir(candidate / "sqlite-cache")
-    return _ensure_private_cache_dir(Path(tempfile.gettempdir()) / f"covey-sqlite-cache-{os.geteuid()}")
+            root = _ensure_private_cache_dir(candidate / "sqlite-cache")
+            _CACHE_ROOT_CACHE = (lock_root, root)
+            return root
+    root = _ensure_private_cache_dir(Path(tempfile.gettempdir()) / f"covey-sqlite-cache-{os.geteuid()}")
+    _CACHE_ROOT_CACHE = (lock_root, root)
+    return root
 
 
 def db_path(directory: Path) -> Path:
     """Host-local SQLite cache file path isolated by hash of ``directory``."""
+    root = _cache_root()
+    cache_key = (str(root), str(directory))
+    with _POOL_LOCK:
+        cached = _DB_PATH_CACHE.get(cache_key)
+        if cached is not None:
+            _DB_PATH_CACHE.move_to_end(cache_key)
+            return cached
     try:
         resolved = Path(directory).resolve()
     except OSError:
         resolved = Path(directory).absolute()
     digest = hashlib.sha256(os.fsencode(resolved)).hexdigest()[:32]
-    return _cache_root() / f"{digest}.sqlite3"
+    target = root / f"{digest}.sqlite3"
+    with _POOL_LOCK:
+        _DB_PATH_CACHE[cache_key] = target
+        _DB_PATH_CACHE.move_to_end(cache_key)
+        while len(_DB_PATH_CACHE) > _DB_PATH_CACHE_MAX:
+            _DB_PATH_CACHE.popitem(last=False)
+    return target
 
 
 def _open_db(target_db: Path) -> sqlite3.Connection | None:
@@ -130,11 +160,9 @@ def _evict_locked(pid: int, tid: int, alive_tids: set[int], to_close: list[sqlit
 
 
 @contextmanager
-def _checkout(directory: Path):
+def _checkout(directory: Path, *, create: bool = True):
     """Borrow a SQLite connection for ``directory`` and return it to the bounded LRU pool on exit."""
-    if not directory.is_dir():
-        yield None
-        return
+    global _RELEASE_TICKS
     target_db = db_path(directory)
     path_str = str(target_db)
     pid = os.getpid()
@@ -146,27 +174,22 @@ def _checkout(directory: Path):
     with _POOL_LOCK:
         # Prefer own thread's cached connection, then any idle connection for the same db path.
         if key in _POOL:
-            candidate = _POOL.pop(key)
+            conn = _POOL.pop(key)
             _IDLE_KEYS.discard(key)
-            if target_db.exists():
-                conn = candidate
-            else:
-                to_close.append(candidate)
         else:
             for k in list(_IDLE_KEYS):
                 if k[0] == pid and k[2] == path_str and k in _POOL:
-                    candidate = _POOL.pop(k)
+                    conn = _POOL.pop(k)
                     _IDLE_KEYS.discard(k)
-                    if target_db.exists():
-                        conn = candidate
-                    else:
-                        to_close.append(candidate)
                     break
-    for c in to_close:
-        _safe_close(c)
-    to_close.clear()
 
     if conn is None:
+        if not directory.is_dir():
+            yield None
+            return
+        if not create and not target_db.exists():
+            yield None
+            return
         conn = _open_db(target_db)
     if conn is None:
         yield None
@@ -179,10 +202,10 @@ def _checkout(directory: Path):
         broken = True
         raise
     finally:
-        if broken or not target_db.exists():
+        if broken:
             _safe_close(conn)
         else:
-            alive_tids = {t.ident for t in threading.enumerate() if t.ident is not None}
+            need_reap = False
             with _POOL_LOCK:
                 prev = _POOL.pop(key, None)
                 if prev is not None and prev is not conn:
@@ -191,7 +214,12 @@ def _checkout(directory: Path):
                 _POOL[key] = conn
                 _POOL.move_to_end(key)
                 _IDLE_KEYS.add(key)
-                _evict_locked(pid, tid, alive_tids, to_close, limit=_MAX_CONNS)
+                _RELEASE_TICKS += 1
+                need_reap = len(_POOL) > _MAX_CONNS or (_RELEASE_TICKS % _REAP_EVERY == 0)
+            if need_reap:
+                alive_tids = {t.ident for t in threading.enumerate() if t.ident is not None}
+                with _POOL_LOCK:
+                    _evict_locked(pid, tid, alive_tids, to_close, limit=_MAX_CONNS)
             for c in to_close:
                 _safe_close(c)
 
@@ -282,10 +310,8 @@ def delete_many(directory: Path, names: list[str]) -> None:
     """Remove deleted record names from the SQLite WAL cache."""
     if not names:
         return
-    if not db_path(directory).exists():
-        return
     try:
-        with _checkout(directory) as conn:
+        with _checkout(directory, create=False) as conn:
             if conn is None:
                 return
             for i in range(0, len(names), _CHUNK):
@@ -300,12 +326,10 @@ def get_many(directory: Path, wanted: dict[str, tuple[int, int, int]]) -> dict[s
     """Batch-fetch and parse cached dict records whose (inode, mtime_ns, size) match ``wanted``."""
     if not wanted:
         return {}
-    if not db_path(directory).exists():
-        return {}
     hits: dict[str, dict[str, Any]] = {}
     names = list(wanted)
     try:
-        with _checkout(directory) as conn:
+        with _checkout(directory, create=False) as conn:
             if conn is None:
                 return {}
             for i in range(0, len(names), _CHUNK):

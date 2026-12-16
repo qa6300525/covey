@@ -47,7 +47,6 @@ from covey.app.forks import Forks
 from covey.app.switch_handoff import SwitchHandoff
 from covey.app.harnesses import Harness
 from covey.app.interaction import Interaction
-from covey.app.butler import compact_butler
 from covey.app.questions import Questions
 from covey.app.rewind import Rewinds
 from covey.app.runs import Runs
@@ -181,6 +180,7 @@ class BridgeApp:
         timing.mark("state_write")
         if status in {'done', 'waiting_user'} and fields.get('delivery_ok') is True:
             # The butler's context past its threshold: its next turn compacts first.
+            from covey.app.butler import compact_butler
             compact_butler(self.compaction, ctx, job)
             try:
                 self.artifacts.attach_artifact_controls(ctx, job)

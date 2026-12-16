@@ -4,6 +4,7 @@ cards), which reaches it as ``Cards.details``; queue_trace, trace_updates and fi
 from __future__ import annotations
 
 import copy
+import time
 
 from covey.core.updates import CoalescedUpdates
 from covey.cards.cardkit_actions import dumps, update
@@ -183,7 +184,29 @@ class TaskDetails:
         if job.trace_card_updates is None:
             # Separate, so answers, questions and control receipts retain their own low-latency queue.
             job.trace_card_updates = CoalescedUpdates(self.cards.runtime.log)
-        def flush():
+
+        def persist_disk(snapshot, trace) -> None:
+            save_trace(ctx.state_dir, job.message_id, snapshot)
+            if job.trace_step_count != trace.total:
+                job.trace_step_count = trace.total
+                upsert_job_record(ctx.state_dir, job.message_id, tool_step_count=trace.total)
+            job.trace_disk_saved_at = time.monotonic()
+            job.trace_disk_dirty = False
+
+        terminal = job.tool_trace.ended_at is not None
+        now = time.monotonic()
+        # Persist trace to disk immediately (throttled to 100ms on bursts) BEFORE queuing Feishu CardKit
+        # rendering so web/readers never wait behind CardKit network I/O and no extra thread is spawned.
+        if getattr(ctx, "state_dir", None) is not None and (terminal or urgent or now - job.trace_disk_saved_at >= 0.1):
+            with job.trace_lock:
+                snap_now = copy.deepcopy(job.tool_trace.snapshot())
+            trace_now = ToolTrace.restore(snap_now)
+            if not (trace_now.ended_at is None and job.tool_trace.ended_at is not None):
+                persist_disk(snap_now, trace_now)
+        elif getattr(ctx, "state_dir", None) is not None:
+            job.trace_disk_dirty = True
+
+        def flush_card():
             with job.trace_lock:
                 snapshot = copy.deepcopy(job.tool_trace.snapshot())
             trace = ToolTrace.restore(snapshot)
@@ -193,10 +216,8 @@ class TaskDetails:
                 return trace.ended_at is None and job.tool_trace.ended_at is not None
             if stale():
                 return
-            save_trace(ctx.state_dir, job.message_id, snapshot)
-            if job.trace_step_count != trace.total:
-                job.trace_step_count = trace.total
-                upsert_job_record(ctx.state_dir, job.message_id, tool_step_count=trace.total)
+            if job.trace_disk_dirty or trace.ended_at is not None:
+                persist_disk(snapshot, trace)
             with card_lock(job.progress):
                 if stale():
                     return
@@ -214,8 +235,7 @@ class TaskDetails:
                 self.set_process_panel(ctx, job, panel, details, self.card_figures(job, snapshot) if running else None)
                 if not running:
                     self.set_task_details(ctx, job, snapshot)
-        terminal = job.tool_trace.ended_at is not None
-        return job.trace_card_updates.submit("trace", flush, terminal or urgent)
+        return job.trace_card_updates.submit("trace", flush_card, terminal or urgent)
 
     def finalize_trace(self, ctx, job, stopped=False):
         """End the job's trace for its final card; ``stopped``: the user stopped the task."""

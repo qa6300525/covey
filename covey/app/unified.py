@@ -24,17 +24,9 @@ from typing import Any
 
 from covey.core import env as cenv
 from covey.app.app import BridgeApp
-from covey.app import auto_retry, limit_notice, policy_retry
-from covey.app.availability import watch as watch_availability
-from covey.app.card_lanes import CardLanes
 from covey.app.card_routing import INBOUND_DIR, CardRouting
 from covey.app.job_dispatch import JobDispatch
-from covey.app.butler import Butler
 from covey.app.harnesses import Harness, components, enabled_names, fallback_models, models_first
-from covey.app.outbox import run as run_outbox
-from covey.app.pins import configure_boards
-from covey.app.policy_guard import run as run_policy_guard
-from covey.app.questions import fold_older_questions, recover_question_delivery
 from covey.app.runtime import Runtime
 from covey.app.topics import DEFAULT, Topics
 from covey.core import extensions
@@ -44,10 +36,6 @@ from covey.core import spaces
 from covey.core.locks import configure_card_locks
 from covey.core.loops import supervised
 from covey.core.process import instance_lock, log_to, service_key, stop_processes
-from covey.core.scheduler import WorkspaceScheduler
-from covey.feishu import ws_intake
-from covey.feishu.events import (CARD_ACTION_EVENT_KEY, MENU_EVENT_KEY, MESSAGE_EVENT_KEY, SUBSCRIPTIONS,
-                                          consume, consumer)
 from covey.feishu.messenger import Messenger
 from covey.feishu.transport import CliFailed, cli_json, configure_receipts, lark_argv
 from covey.core.jobs import max_job_id
@@ -57,7 +45,54 @@ from covey.core import background, butler_settings, timing
 from covey.core.store import directory_store, save_indexes
 
 # A task runner (``task_runner=True``) imports what the Bridge alone uses only when it first needs it: the
-# Bridge's controllers (_build_parts), and below, the startup and maintenance parts of main().
+# Bridge's controllers (_build_parts), and below via PEP 562 lazy module attributes.
+_LAZY_IMPORTS = {
+    "auto_retry": ("covey.app.auto_retry", None),
+    "limit_notice": ("covey.app.limit_notice", None),
+    "policy_retry": ("covey.app.policy_retry", None),
+    "watch_availability": ("covey.app.availability", "watch"),
+    "CardLanes": ("covey.app.card_lanes", "CardLanes"),
+    "Butler": ("covey.app.butler", "Butler"),
+    "run_outbox": ("covey.app.outbox", "run"),
+    "configure_boards": ("covey.app.pins", "configure_boards"),
+    "run_policy_guard": ("covey.app.policy_guard", "run"),
+    "fold_older_questions": ("covey.app.questions", "fold_older_questions"),
+    "recover_question_delivery": ("covey.app.questions", "recover_question_delivery"),
+    "WorkspaceScheduler": ("covey.core.scheduler", "WorkspaceScheduler"),
+    "ws_intake": ("covey.feishu.ws_intake", None),
+    "CARD_ACTION_EVENT_KEY": ("covey.feishu.events", "CARD_ACTION_EVENT_KEY"),
+    "MENU_EVENT_KEY": ("covey.feishu.events", "MENU_EVENT_KEY"),
+    "MESSAGE_EVENT_KEY": ("covey.feishu.events", "MESSAGE_EVENT_KEY"),
+    "SUBSCRIPTIONS": ("covey.feishu.events", "SUBSCRIPTIONS"),
+    "consume": ("covey.feishu.events", "consume"),
+    "consumer": ("covey.feishu.events", "consumer"),
+}
+
+
+def __getattr__(name: str):
+    if name == "OUTBOX_STEPS":
+        value = (
+            _sym("auto_retry").tick,
+            _sym("policy_retry").tick,
+            _sym("limit_notice").tick,
+            fold_questions,
+            save_record_indexes,
+            settle_syntheses,
+        )
+        globals()[name] = value
+        return value
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+    mod = importlib.import_module(spec[0])
+    value = mod if spec[1] is None else getattr(mod, spec[1])
+    globals()[name] = value
+    return value
+
+
+def _sym(name: str):
+    return globals()[name] if name in globals() else __getattr__(name)
 
 CARD_ACTION_RETRY_SECONDS = 300
 INTAKE_WAIT_SECONDS = 3.0  # How long the start waits for the SDK connection before its recovery (start_intake).
@@ -103,16 +138,12 @@ def warm_records(state_dir):
 
 def fold_questions(gateway, ctx):
     """An outbox-loop step: a question card a task runner showed folds its topic's older ones within a poll."""
-    fold_older_questions(ctx, [app.questions for app in gateway.apps.values()])
+    _sym("fold_older_questions")(ctx, [app.questions for app in gateway.apps.values()])
 
 
 def settle_syntheses(gateway, ctx):
     from covey.app.model_council import settle_pending
     settle_pending(gateway, ctx)
-
-
-# What the outbox loop does each round after resuming saved deliveries (app/outbox.py run).
-OUTBOX_STEPS = (auto_retry.tick, policy_retry.tick, limit_notice.tick, fold_questions, save_record_indexes, settle_syntheses)
 
 
 class UnifiedBridgeApp(CardRouting, JobDispatch):
@@ -148,18 +179,17 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
         if self._only_harness:
             load_names = (self._only_harness,)
             self.harnesses = {name: Harness(*component_factory(name)) for name in load_names}
-            # Command-line parsing stays Codex-compatible even when running a non-default Harness alone.
-            self.argument_harness = (self.harnesses[DEFAULT] if DEFAULT in self.harnesses
-                                     else Harness(*component_factory(DEFAULT)))
+            # Defer loading default Harness until argument parsing actually needs it.
+            self._argument_harness = self.harnesses.get(DEFAULT)
         else:
             self.harnesses = {name: Harness(*component_factory(name)) for name in NAMES}
-            self.argument_harness = self.harnesses[DEFAULT]
+            self._argument_harness = self.harnesses[DEFAULT]
         self.topics = Topics(self.harnesses, runtime=self.runtime, messenger=self.messenger)
         self.apps = self.topics.apps
         for name, harness in self.harnesses.items():
             self.apps[name] = BridgeApp(harness, runtime=self.runtime, messenger=self.messenger, topics=self.topics)
         self.voice = self.topics.voice
-        self.butler = Butler(self.topics)  # 管家 (docs/butler.md 私聊模式).
+        self._butler = None if task_runner else _sym("Butler")(self.topics)  # 管家 (docs/butler.md 私聊模式).
         self.owner = ''
         self.expected_app_id = ''
         self.pairing_file = None
@@ -179,6 +209,26 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             self.extension_features = extensions.features(self)
         else:
             self._build_parts()
+
+    @property
+    def argument_harness(self):
+        if self._argument_harness is None:
+            self._argument_harness = self.harnesses.get(DEFAULT) or Harness(*self._component_factory(DEFAULT))
+        return self._argument_harness
+
+    @argument_harness.setter
+    def argument_harness(self, value) -> None:
+        self._argument_harness = value
+
+    @property
+    def butler(self):
+        if self._butler is None:
+            self._butler = _sym("Butler")(self.topics)
+        return self._butler
+
+    @butler.setter
+    def butler(self, value) -> None:
+        self._butler = value
 
     @property
     def claude(self):
@@ -476,6 +526,7 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
                     self.runtime.log(f"reconciled {len(reconciled)} uncertain in-flight intent(s) from prior exit")
             except Exception as exc:  # noqa: BLE001 - startup reconciliation never blocks boot
                 self.runtime.log(f"pending intents not reconciled at start: {type(exc).__name__}")
+            recover_question_delivery = _sym("recover_question_delivery")
             recover_question_delivery(ctx, [app.questions for app in self.apps.values()], self.runtime.log)
             try:  # Questions an earlier run held for a project's lead, with the question triage off now: the owner's (app/triage.py).
                 from covey.app import triage as triage_flow
@@ -510,7 +561,7 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
         self.runtime.access.spaces, notes = spaces.parse(config)  # core/spaces.py: the ``spaces`` section.
         for note in notes:
             self.runtime.log(note)
-        configure_boards(self.runtime.access.board_groups())  # Each keeps a board record of its own (app/pins.py).
+        _sym("configure_boards")(self.runtime.access.board_groups())  # Each keeps a board record of its own (app/pins.py).
         self.butler_paths = ctx.state_dir, ctx.profile or ''
         if 'butler_env' in self.__dict__:  # Built already (the Bridge's); a task runner's is built later, with these.
             self.butler_env.state_dir, self.butler_env.profile = self.butler_paths
@@ -625,9 +676,9 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
         """The Bridge's worker threads: (name, target), each target run as ``target(ctx)``."""
         return [('scheduler', self.reply_worker_loop), ('cards', self.card_action_loop), ('menu', self.menu_loop),
                 ('maintenance', self.maintenance_target), ('connections', self.connections_target),
-                ('availability', lambda ctx: watch_availability(self, ctx)),
-                ('outbox', lambda ctx: run_outbox(self, ctx, *OUTBOX_STEPS)),
-                ('policy', lambda ctx: run_policy_guard(self, ctx)),
+                ('availability', lambda ctx: _sym("watch_availability")(self, ctx)),
+                ('outbox', lambda ctx: _sym("run_outbox")(self, ctx, *_sym("OUTBOX_STEPS"))),
+                ('policy', lambda ctx: _sym("run_policy_guard")(self, ctx)),
                 *(thread for feature in self.features for thread in getattr(feature, 'threads', tuple)()),
                 *self.group_menu.threads(), *self.group_boards.threads()]
 
@@ -687,15 +738,16 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
         model_usage.start(ctx.state_dir, self.runtime.log)  # The model selects' order (app/model_usage.py).
 
     def reply_worker_loop(self, ctx):
-        WorkspaceScheduler(self.runtime.shutdown, self.runtime.jobs.queue, lambda job: self.process_reply_job(job, ctx),
-                           self.runtime.log).run()
+        _sym("WorkspaceScheduler")(self.runtime.shutdown, self.runtime.jobs.queue, lambda job: self.process_reply_job(job, ctx),
+                                   self.runtime.log).run()
 
     def consume_events(self, ctx: BridgeContext, key: str, handle) -> None:
-        if ws_intake.enabled():  # COVEY_EVENT_TRANSPORT=sdk: one SDK WebSocket for all four keys, no lark-cli consumer.
-            return ws_intake.consume(ctx, key, handle=handle, shutdown=self.runtime.shutdown, log=self.runtime.log,
-                                     retry_seconds=CARD_ACTION_RETRY_SECONDS)
-        consume(ctx, key, handle=handle, set_process=lambda proc: self.event_procs.__setitem__(key, proc),
-                shutdown=self.runtime.shutdown, log=self.runtime.log, retry_seconds=CARD_ACTION_RETRY_SECONDS)
+        ws = _sym("ws_intake")
+        if ws.enabled():  # COVEY_EVENT_TRANSPORT=sdk: one SDK WebSocket for all four keys, no lark-cli consumer.
+            return ws.consume(ctx, key, handle=handle, shutdown=self.runtime.shutdown, log=self.runtime.log,
+                              retry_seconds=CARD_ACTION_RETRY_SECONDS)
+        _sym("consume")(ctx, key, handle=handle, set_process=lambda proc: self.event_procs.__setitem__(key, proc),
+                        shutdown=self.runtime.shutdown, log=self.runtime.log, retry_seconds=CARD_ACTION_RETRY_SECONDS)
 
     def start_intake(self, ctx: BridgeContext, *, connect=True) -> None:
         """With COVEY_EVENT_TRANSPORT=sdk, connect as soon as the app's identity is checked (init_target): the clicks
@@ -703,8 +755,9 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
         consumers, a click answered at once (feishu/ws_intake.py HELD_TOAST), where without a connection Feishu refused
         them. ``connect=False`` (before init_target): only its thread, importing what it connects with meanwhile.
         lark-cli's consumers (the default) start with the workers, as before."""
-        if ws_intake.enabled():
-            intake = ws_intake.intake(ctx, self.runtime.shutdown, self.runtime.log, CARD_ACTION_RETRY_SECONDS)
+        ws = _sym("ws_intake")
+        if ws.enabled():
+            intake = ws.intake(ctx, self.runtime.shutdown, self.runtime.log, CARD_ACTION_RETRY_SECONDS)
             if not connect:
                 intake.prepare()
                 return
@@ -714,26 +767,29 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             intake.wait_connected(INTAKE_WAIT_SECONDS)
 
     def consume_loop(self, ctx: BridgeContext) -> None:
-        self.consume_events(ctx, MESSAGE_EVENT_KEY, self.handle_event)
+        self.consume_events(ctx, _sym("MESSAGE_EVENT_KEY"), self.handle_event)
 
     def card_action_loop(self, ctx: BridgeContext) -> None:
+        key = _sym("CARD_ACTION_EVENT_KEY")
         if self.card_lanes is None:
-            health = consumer(CARD_ACTION_EVENT_KEY)
+            health = _sym("consumer")(key)
             health.inline_durations = False  # The lanes report each click's own time.
-            self.card_lanes = CardLanes(self.handle_card_action_event, self.card_lane_key, self.runtime.log,
-                                        self.runtime.shutdown, health)
-        self.consume_events(ctx, CARD_ACTION_EVENT_KEY, self.card_lanes.submit)
+            self.card_lanes = _sym("CardLanes")(self.handle_card_action_event, self.card_lane_key, self.runtime.log,
+                                                self.runtime.shutdown, health)
+        self.consume_events(ctx, key, self.card_lanes.submit)
 
     def menu_loop(self, ctx: BridgeContext) -> None:
-        self.consume_events(ctx, MENU_EVENT_KEY, self.handle_menu_event)
+        self.consume_events(ctx, _sym("MENU_EVENT_KEY"), self.handle_menu_event)
 
     def stop_children(self) -> None:
-        for feature in (self.butler, *self.extension_features):
+        features = (self._butler, *self.extension_features) if self._butler is not None else tuple(self.extension_features)
+        for feature in features:
             if hasattr(feature, 'close'):
                 feature.close()
-        stop_processes([(sub.stop_label, self.event_procs.get(key)) for key, sub in SUBSCRIPTIONS.items()],
+        stop_processes([(sub.stop_label, self.event_procs.get(key)) for key, sub in _sym("SUBSCRIPTIONS").items()],
                        self.runtime.log)
-        ws_intake.stop()  # The SDK connection of COVEY_EVENT_TRANSPORT=sdk; nothing when this process opened none.
+        if "ws_intake" in globals():
+            globals()["ws_intake"].stop()  # The SDK connection of COVEY_EVENT_TRANSPORT=sdk; nothing when this process opened none.
 
     def shutdown_handler(self, signum: int, _frame: Any) -> None:
         self.runtime.log(f"received signal {signum}; shutting down")

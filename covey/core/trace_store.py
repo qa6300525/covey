@@ -20,6 +20,7 @@ import tempfile
 import threading
 from pathlib import Path
 
+from covey.core import fast_json
 from covey.core.locks import resource_lock
 from covey.core.protocol import STEP_TITLES
 from covey.core.state import write_private_text
@@ -29,8 +30,14 @@ from covey.core.jobs import job_file
 COMPACT_RATIO = 4
 COMPACT_MIN_BYTES = 256 * 1024
 WRITTEN_CACHE_MAX = 128
+READ_CACHE_MAX = 256
+GZ_CACHE_MAX = 128
 
 _written: OrderedDict[str, dict] = OrderedDict()
+# Plain trace incremental read cache: path_str -> (st_ino, byte_offset, flat_dict).
+_read_cache: OrderedDict[str, tuple[int, int, dict]] = OrderedDict()
+# Gzipped archived trace cache: path_str -> ((st_ino, st_mtime_ns, st_size), flat_dict).
+_gz_cache: OrderedDict[str, tuple[tuple[int, int, int], dict]] = OrderedDict()
 _guard = threading.Lock()
 
 
@@ -61,9 +68,9 @@ def _unflatten(flat: dict) -> dict:
             node = node.setdefault("children", {}).setdefault(rest[1], {})
             rest = rest[2:]
         if rest[0] == "s":
-            node.setdefault("steps", {})[rest[1]] = value
+            node.setdefault("steps", {})[rest[1]] = dict(value) if isinstance(value, dict) else value
         else:
-            node[rest[1]] = value
+            node[rest[1]] = dict(value) if isinstance(value, dict) else (list(value) if isinstance(value, list) else value)
 
     def finish(node):
         node.setdefault("steps", {})
@@ -75,7 +82,7 @@ def _unflatten(flat: dict) -> dict:
 
 
 def _encode(flat: dict) -> dict:
-    return {json.dumps(path, ensure_ascii=False): json.dumps(value, ensure_ascii=False, sort_keys=True)
+    return {fast_json.dumps_str(path): fast_json.dumps_str(value, sort_keys=True)
             for path, value in flat.items()}
 
 
@@ -83,27 +90,101 @@ def _gzipped(path: Path) -> Path:
     return path.with_name(path.name + ".gz")
 
 
-def _replay(path: Path) -> dict:
-    flat: dict = {}
-    try:
-        if path.suffix == ".gz":
-            with gzip.open(path, "rt", encoding="utf-8") as handle:
-                lines = handle.read().splitlines()
-        else:
-            lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, EOFError):
-        return {}
-    for line in lines:
+def _apply_lines(flat: dict, lines: list[bytes]) -> dict:
+    for raw_line in lines:
+        if not raw_line:
+            continue
         try:
-            entry = json.loads(line)
+            entry = fast_json.loads(raw_line)
         except ValueError:
             continue  # A torn last line from a crash; earlier lines stay valid.
+        if not isinstance(entry, dict):
+            continue
         if entry.get("full"):
             flat = {}
-        for key, value in entry.get("set", []):
+        for key, value in entry.get("set", ()):
             flat[tuple(key)] = value
-        for key in entry.get("del", []):
+        for key in entry.get("del", ()):
             flat.pop(tuple(key), None)
+    return flat
+
+
+def _replay(path: Path) -> dict:
+    cache_key = str(path)
+    if path.suffix == ".gz":
+        try:
+            st = path.stat()
+        except OSError:
+            return {}
+        stamp = (st.st_ino, st.st_mtime_ns, st.st_size)
+        with _guard:
+            cached = _gz_cache.get(cache_key)
+            if cached is not None and cached[0] == stamp:
+                _gz_cache.move_to_end(cache_key)
+                return cached[1]
+        try:
+            with gzip.open(path, "rb") as handle:
+                raw = handle.read()
+        except (OSError, EOFError):
+            return {}
+        flat = _apply_lines({}, raw.splitlines())
+        with _guard:
+            _gz_cache[cache_key] = (stamp, flat)
+            _gz_cache.move_to_end(cache_key)
+            while len(_gz_cache) > GZ_CACHE_MAX:
+                _gz_cache.popitem(last=False)
+        return flat
+
+    try:
+        st = path.stat()
+    except OSError:
+        return {}
+    ino, size = st.st_ino, st.st_size
+    base_flat: dict | None = None
+    offset = 0
+    with _guard:
+        cached_plain = _read_cache.get(cache_key)
+        if cached_plain is not None and cached_plain[0] == ino:
+            if cached_plain[1] == size:
+                _read_cache.move_to_end(cache_key)
+                return cached_plain[2]
+            if size > cached_plain[1]:
+                offset = cached_plain[1]
+                base_flat = dict(cached_plain[2])
+
+    try:
+        with open(path, "rb") as handle:
+            if offset > 0:
+                handle.seek(offset)
+            chunk = handle.read()
+    except OSError:
+        return {}
+
+    if base_flat is None:
+        base_flat = {}
+        offset = 0
+
+    # Only advance cached byte offset through complete newline-terminated lines so a concurrent writer
+    # mid-append never causes us to skip a line on the next incremental read.
+    last_nl = chunk.rfind(b"\n")
+    if last_nl >= 0:
+        complete = chunk[:last_nl + 1]
+        tail = chunk[last_nl + 1:]
+        flat = _apply_lines(base_flat, complete.splitlines())
+        new_offset = offset + len(complete)
+    else:
+        flat = base_flat
+        tail = chunk
+        new_offset = offset
+
+    with _guard:
+        _read_cache[cache_key] = (ino, new_offset, flat)
+        _read_cache.move_to_end(cache_key)
+        while len(_read_cache) > READ_CACHE_MAX:
+            _read_cache.popitem(last=False)
+
+    if tail:
+        return _apply_lines(dict(flat), [tail])
     return flat
 
 
@@ -125,7 +206,7 @@ def save_trace(state_dir: Path, key: str, snapshot: dict) -> None:
         previous = previous or {}
         changed = [[list(item), value] for (item, value), k in zip(flat.items(), encoded)
                    if previous.get(k) != encoded[k]]
-        removed = [json.loads(k) for k in previous if k not in encoded]
+        removed = [fast_json.loads(k) for k in previous if k not in encoded]
         if changed or removed or full:
             line = {"v": 1, "set": changed, **({"del": removed} if removed else {}), **({"full": True} if full else {})}
             append_private_text(path, json.dumps(line, ensure_ascii=False) + "\n")
@@ -201,8 +282,11 @@ def compress_trace(state_dir: Path, key: str, *, older_than: float, finished) ->
 
 def forget(state_dir: Path, key: str) -> None:
     """Drop the in-memory view, e.g. when another process takes over writing."""
+    path = trace_path(state_dir, key)
     with _guard:
-        _written.pop(str(trace_path(state_dir, key)), None)
+        _written.pop(str(path), None)
+        _read_cache.pop(str(path), None)
+        _gz_cache.pop(str(_gzipped(path)), None)
 
 
 COMPACTION_STEP_NAMES = frozenset({"context_compaction", STEP_TITLES.get("context_compaction", "压缩上下文")})

@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from covey.feishu import message_request
+from covey.feishu import message_request, sdk
 from covey.feishu.transport import CliFailed, cli_json, data_of, lark_argv, run_cli
 
 
@@ -44,6 +44,19 @@ def download_resource(
     if re.fullmatch(r"\.[a-z0-9]{1,8}", named):
         suffix = named  # Keep the type visible to the model reading the file.
     output_name = f"{safe_slug(message_id)}-{index}-{safe_slug(file_key)}{suffix}"
+    output_path = media_dir / output_name
+    sdk_res = sdk.download_resource_bytes(profile, message_id, file_key, kind, timeout=60)
+    if sdk_res is not None:
+        data, err = sdk_res
+        if data is not None:
+            try:
+                tmp_path = media_dir / f".{output_name}.tmp"
+                tmp_path.write_bytes(data)
+                tmp_path.replace(output_path)
+                return IncomingMedia(key=file_key, kind=kind, local_path=output_path)
+            except OSError as exc:
+                return IncomingMedia(key=file_key, kind=kind, error=_process_error(exc))
+        return IncomingMedia(key=file_key, kind=kind, error=(err or "sdk download failed")[-500:].strip())
     argv = lark_argv(
         profile,
         "im",
@@ -110,8 +123,11 @@ def list_thread_messages(thread_id: str, profile: str | None = None, page_size: 
               "page_size": page_size}
     argv = lark_argv(profile, "api", "GET", "/open-apis/im/v1/messages", "--as", "bot",
                      "--params", json.dumps(params, separators=(",", ":")), "--format", "json")
+    exec_runner = (sdk.runner_or_none(profile, "GET", "/open-apis/im/v1/messages", None, params,
+                                      label="Message", cli_errors=True)
+                   if sdk.enabled() and thread_id else None)
     try:
-        payload = cli_json(argv, timeout=30)
+        payload = cli_json(argv, timeout=30, runner=exec_runner or subprocess.run)
     except (CliFailed, json.JSONDecodeError, OSError, subprocess.SubprocessError):
         return []
     return list(reversed(message_items(payload))) if isinstance(payload, dict) else []

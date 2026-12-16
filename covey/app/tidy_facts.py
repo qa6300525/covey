@@ -123,7 +123,9 @@ def recent_topics(state, chat, now, *, scope="", records=()) -> list:
     excluded = {topic for project in projects.records(state, chat) if project.get("expired") or "coordinating" in project
                 for topic in (project.get("lead_topic_id"), *(project.get("threads") or ()))}
     latest = {}
-    for _, record in directory_store(jobs_dir(state)).query(chat_id=chat):
+    jstore = directory_store(jobs_dir(state))
+    rows = jstore.indexed_fields(chat_id=chat) if jstore.carries("updated_at") else jstore.query(chat_id=chat, readonly=True)
+    for _, record in rows:
         topic = record.get("topic_id")
         if not isinstance(topic, str) or not projects.TOPIC_RE.fullmatch(topic) or is_butler_topic(topic, chat):
             continue

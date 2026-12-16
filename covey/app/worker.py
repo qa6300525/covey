@@ -10,6 +10,7 @@ import datetime as _dt
 import functools
 import json
 import subprocess
+import threading
 import time
 import traceback
 import uuid
@@ -31,8 +32,28 @@ from covey.core.status_line import STARTING
 from covey.cards.review import stopped_sentence
 from covey.core.state import write_json
 from covey.core.logs import append_private_text
-from covey.core.butler import traits, worded
-from covey.app import auto_retry, butler_reactions, butler_relay, butler_reply, butler_tracks, project_lead, session_recovery, track_digest
+from covey.core.butler import is_lead, traits, worded
+from covey.app import butler_reactions, butler_reply, butler_tracks, session_recovery, track_digest
+
+_LAZY_IMPORTS = {
+    "auto_retry": "covey.app.auto_retry",
+    "butler_relay": "covey.app.butler_relay",
+    "project_lead": "covey.app.project_lead",
+}
+
+
+def __getattr__(name: str):
+    mod_name = _LAZY_IMPORTS.get(name)
+    if mod_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+    mod = importlib.import_module(mod_name)
+    globals()[name] = mod
+    return mod
+
+
+def _sym(name: str):
+    return globals()[name] if name in globals() else __getattr__(name)
 from covey.app.turn_delivery import TurnDelivery, outgoing_markdown, show_outcome
 from covey.app.turn_images import TurnImages
 from covey.app.turn_settle import TurnResult, settle_turn
@@ -79,7 +100,8 @@ def _start_turn(ctx, job, *, sessions, runtime, record_job_state, compaction=Non
     record_job_state(ctx, job, "running", "后台 worker 已开始处理")
     revision, session_id = sessions.capture_session(ctx)
     # A project's lead keeps its session only as a cache (app/project_lead.py): rebuilt when it is old, big or on another model.
-    revision, session_id = project_lead.settle_session(ctx, job, sessions, runtime, revision, session_id)
+    if session_id and is_lead(job.topic_id, job.chat_id):
+        revision, session_id = _sym("project_lead").settle_session(ctx, job, sessions, runtime, revision, session_id)
     revision, session_id = session_recovery.settle_session(
         ctx, job, sessions, runtime, revision, session_id, compaction=compaction, harness_name=harness_name
     )
@@ -296,21 +318,17 @@ def _run_turn(job, ctx, *, harness, runtime, cards, sessions, runs, record_job_s
     progress = TurnProgress(job, ctx, record_job_state=record_job_state)
     turn = TurnResult()
     snapshot = None
+    snapshot_box: list[Any] = [None]
+    snapshot_thread: threading.Thread | None = None
     activity = None
     settling = False  # The backend finished: a SIGTERM no longer interrupts the turn (``finished_before``).
     result = None  # The backend's result, once it returned: a stopped turn's outcome says whether its session is kept.
     try:
         if job.cancel_event.is_set():
             raise JobCancelled("任务已在执行前停止")
-        progress(PROGRESS_START, True)
-        timing.mark("progress")
-        activity = _task_monitor(ctx, job, cards=cards, runtime=runtime, record_job_state=record_job_state,
-                                 send_text=send_text, prefix=prefix,
-                                 starting=harness.spec.prompt_agent_name if capabilities.model_requests else "")
-        job.activity_monitor = activity
-        activity.start()
-        timing.mark("monitor")
-        # After the monitor starts: 执行中 does not wait for git (0.2-0.35 s, S34); the backend does.
+        # Launch git baseline snapshot on a background thread concurrently with progress/monitor startup
+        # (never delays 执行中), and join right before _generate_reply so the workspace baseline is captured
+        # strictly before any backend tool can modify files.
         # Skip git baseline scan for remote devices, butler/project-lead dispatch turns, and read-only consult/diagnose turns.
         skip_diff = (
             bool(getattr(ctx, "device", ""))
@@ -319,7 +337,26 @@ def _run_turn(job, ctx, *, harness, runtime, cards, sessions, runs, record_job_s
             or bool(getattr(job, "read_only", False))
             or bool(turn_source.behavior(job).read_only)
         )
-        snapshot = None if skip_diff else capture_job_diff_snapshot(ctx.workdir)
+        if not skip_diff:
+            def _capture_snapshot() -> None:
+                try:
+                    snapshot_box[0] = capture_job_diff_snapshot(ctx.workdir)
+                except Exception as exc:  # noqa: BLE001 - diff snapshot is best-effort
+                    runtime.log(f"diff snapshot failed: {type(exc).__name__}")
+            snapshot_thread = threading.Thread(target=_capture_snapshot, daemon=True, name="job-diff-snapshot")
+            snapshot_thread.start()
+        progress(PROGRESS_START, True)
+        timing.mark("progress")
+        activity = _task_monitor(ctx, job, cards=cards, runtime=runtime, record_job_state=record_job_state,
+                                 send_text=send_text, prefix=prefix,
+                                 starting=harness.spec.prompt_agent_name if capabilities.model_requests else "")
+        job.activity_monitor = activity
+        activity.start()
+        timing.mark("monitor")
+        if snapshot_thread is not None:
+            snapshot_thread.join(timeout=30.0)
+            snapshot = snapshot_box[0]
+            snapshot_thread = None
         timing.mark("snapshot")
         result = _generate_reply(ctx, job, session_id, progress, runs=runs, record_job_state=record_job_state)
         if job.interrupted and not finished_before(result):
@@ -363,6 +400,9 @@ def _run_turn(job, ctx, *, harness, runtime, cards, sessions, runs, record_job_s
                     sessions.finalize_session_from_worker(ctx, job, session_id, job.session_id, revision, allow_resume=False)
             except Exception as exc:
                 runtime.log("session protection failed: " + type(exc).__name__)
+        if snapshot_thread is not None:
+            snapshot_thread.join(timeout=30.0)
+            snapshot = snapshot_box[0]
         if activity is not None:
             activity.stop()
     return turn, snapshot
@@ -390,11 +430,11 @@ def _deliver_turn(job, ctx, turn, snapshot, *, harness, runtime, messenger, card
         cards.reveal_held(ctx, job, "ended")
     show_outcome(cards, ctx, job, turn.status, runtime)
 
-    retry = auto_retry.plan(harness, ctx, job, turn)
+    retry = _sym("auto_retry").plan(harness, ctx, job, turn)
     delivery = TurnDelivery(job, ctx, turn, prefix=harness.spec.idempotency_prefix, cards=cards, runtime=runtime,
                             artifacts=artifacts, questions=questions, steering=steering,
                             record_job_state=record_job_state, send_text=send_text, retry=retry,
-                            relay=functools.partial(butler_relay.after_turn, messenger=messenger, profile=ctx.profile,
+                            relay=functools.partial(_sym("butler_relay").after_turn, messenger=messenger, profile=ctx.profile,
                                                     voice=harness.voice),
                             react=functools.partial(butler_reactions.finish, messenger, ctx.profile, log=runtime.log),
                             ledger=track_digest.record)

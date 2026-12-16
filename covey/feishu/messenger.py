@@ -238,8 +238,11 @@ class Messenger:
     def reaction_ids(self, profile, message_id, emoji) -> list | None:
         """The ids of the reactions ``emoji`` the bot has put on a message (an app's, not a person's); None when the call
         failed (an empty list: there are none). One page of up to 50, which is all one bot's one emoji can be."""
-        result = self._bot(profile, "im", "reactions", "list", "--params",
-                           json.dumps({"message_id": message_id, "reaction_type": emoji, "page_size": 50}))
+        params = {"reaction_type": emoji, "page_size": 50}
+        result = self._bot_api(profile, ("GET", f"/open-apis/im/v1/messages/{message_id}/reactions", None, params),
+                               "im", "reactions", "list", "--params",
+                               json.dumps({"message_id": message_id, "reaction_type": emoji, "page_size": 50}),
+                               ids=(message_id,))
         if not isinstance(result, dict):
             return None
         data = result.get("data", result)

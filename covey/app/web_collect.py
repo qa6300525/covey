@@ -438,8 +438,6 @@ class Collector:
         skip = set(skip)
         self.mark("indexes")
         records, family = self.read_projects(state, chat)
-        if sent is not None:
-            self.look_inputs(state, chat)
         if start:
             self.mark("board")
             self.read_board(state, chat, now)

@@ -5,8 +5,7 @@ from __future__ import annotations
 import time
 from pathlib import Path
 
-from covey.app import butler_reactions, policy_guard
-from covey.app import triage as triage_flow
+from covey.app import butler_reactions
 from covey.core import timing, triage
 from covey.core import subagents as core_subagents
 from covey.core.checkpoint import release_user_wait
@@ -30,6 +29,25 @@ from covey.cards.trace_updates import panel_json
 from covey.cards.trace_view import BRIDGE_NOTE, TraceView
 from covey.core.metrics import mark_first_output
 from covey.core.trace_store import load_trace
+
+_LAZY_IMPORTS = {
+    "policy_guard": "covey.app.policy_guard",
+    "triage_flow": "covey.app.triage",
+}
+
+
+def __getattr__(name: str):
+    mod_name = _LAZY_IMPORTS.get(name)
+    if mod_name is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+    mod = importlib.import_module(mod_name)
+    globals()[name] = mod
+    return mod
+
+
+def _sym(name: str):
+    return globals()[name] if name in globals() else __getattr__(name)
 
 
 def job_trace(job):
@@ -351,8 +369,8 @@ class Interaction:
         event, text = data.get("event"), str(data.get("text") or "")
         if isinstance(event, dict):
             try:
-                policy_guard.tolerate(ctx.state_dir, job_key(job.message_id, job.job_id), event, "stream",
-                                      where=str(data.get("where") or ""))
+                _sym("policy_guard").tolerate(ctx.state_dir, job_key(job.message_id, job.job_id), event, "stream",
+                                              where=str(data.get("where") or ""))
             except (OSError, ValueError) as exc:
                 self.runtime.log(f"policy tolerated record failed: {type(exc).__name__}")
         if text:
@@ -380,20 +398,21 @@ class Interaction:
         fold_older_questions(ctx, [self.questions], topic=(ctx.topic_id, chat))
         timing.mark("cmd_reconcile")
         rows = directory_store(ctx.state_dir / "questions").query(topic_id=ctx.topic_id, chat_id=chat, status="pending")
+        tf = _sym("triage_flow")
         # Handed on before this message and still not shown: owner_spoke below has not just tried them.
-        unshown = {row.get("token") for _, row in rows if triage_flow.unshown(row)}
-        if triage_flow.ENV is not None and any(triage.held(row) for _, row in rows):
+        unshown = {row.get("token") for _, row in rows if tf.unshown(row)}
+        if tf.ENV is not None and any(triage.held(row) for _, row in rows):
             # The owner speaks in a topic whose question the project's lead holds: it is theirs now (the card goes out first, so
             # their message is its answer or a note, not a refusal for a card that was never shown).
-            triage_flow.owner_spoke(triage_flow.ENV, ctx.topic_id, chat)
+            tf.owner_spoke(tf.ENV, ctx.topic_id, chat)
             rows = directory_store(ctx.state_dir / "questions").query(topic_id=ctx.topic_id, chat_id=chat, status="pending")
         if any(row.get("native_live_question") is True for _, row in rows) and \
                 self.questions.retire_orphaned_live_questions(ctx, chat):
             rows = directory_store(ctx.state_dir / "questions").query(topic_id=ctx.topic_id, chat_id=chat, status="pending")
-        if triage_flow.ENV is not None and unshown:
+        if tf.ENV is not None and unshown:
             # A live question handed on to the owner whose card never went, its task still waiting on it: the card is asked of
             # the task once more, so this message answers it (or is kept as a note) instead of a refusal with nothing to click.
-            again = [triage_flow.reshow(triage_flow.ENV, row) for _, row in rows if row.get("token") in unshown]
+            again = [tf.reshow(tf.ENV, row) for _, row in rows if row.get("token") in unshown]
             if any(again):
                 rows = directory_store(ctx.state_dir / "questions").query(topic_id=ctx.topic_id, chat_id=chat, status="pending")
         timing.mark("cmd_questions")
@@ -402,7 +421,7 @@ class Interaction:
         if undelivered or any(row.get("display_pending") or (row.get("body_delivery_required")
                 and not self.questions.checkpoint_result_delivered(ctx, row)) for _, row in rows):
             text = ("这一轮有一道问题要你答，但问题卡没发出来，刚又试了一次也没成功；本条没有续接或排队。可以先停止这个任务，再在这里接着说。"
-                    if not undelivered and triage_flow.ENV is not None and any(triage_flow.unshown(row) for _, row in rows)
+                    if not undelivered and tf.ENV is not None and any(tf.unshown(row) for _, row in rows)
                     else f"原结果或问题控件尚未送达，请先{retry_hint()} 重新投递；本条没有续接或排队。")
             self.messenger.reply(ctx, chat, text, self.voice.key("answer-awaiting-result", mid), voice=self.voice)
             butler_reactions.top_refused(self.messenger, ctx.profile, top, self.runtime.log)

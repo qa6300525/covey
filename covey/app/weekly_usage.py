@@ -143,11 +143,21 @@ def asked(state_dir, since, now) -> int:
     return len(found)
 
 
+def _updated_since(since: float):
+    def narrow(fields):
+        at = epoch_seconds(fields.get("updated_at"))
+        return at is None or at >= since
+    return narrow
+
+
 def reached(state_dir, now, titles=None, log=None) -> dict:
     """本周找你 now, for the evening digest: {questions, stopped} over the WINDOW_DAYS before ``now``, as the card counts them
     (``titles``: only the routed Harnesses' tasks; None: every one's)."""
     since = now - WINDOW_DAYS * 86400
-    records = select_job_records(state_dir, lambda r: (created_at(r) or 0) >= since, log=log)
+    jstore = directory_store(jobs_dir(Path(state_dir)))
+    narrow = _updated_since(since) if jstore.carries("updated_at") else None
+    records = select_job_records(state_dir, lambda r: (created_at(r) or 0) >= since,
+                                 log=log, narrow=narrow, readonly=True)
     return {"questions": asked(state_dir, since, now),
             "stopped": sum(1 for record in window(records, since, now, titles) if ended(record) == "stopped")}
 
@@ -342,8 +352,11 @@ class WeeklyUsage:
         """The card's figures now; one log line."""
         now = time.time()
         since = now - WINDOW_DAYS * 86400
-        # Only the window's records are copied; an older one, or one without a time, is left in the cache.
-        records = select_job_records(ctx.state_dir, lambda r: (created_at(r) or 0) >= since, log=self.runtime.log)
+        # Only the window's records are read; older ones are narrowed out via CARRIED updated_at.
+        jstore = directory_store(jobs_dir(ctx.state_dir))
+        narrow = _updated_since(since) if jstore.carries("updated_at") else None
+        records = select_job_records(ctx.state_dir, lambda r: (created_at(r) or 0) >= since,
+                                     log=self.runtime.log, narrow=narrow, readonly=True)
         summary = summarize(records, now, self.titles, asked(ctx.state_dir, since, now), state_dir=ctx.state_dir)
         self.runtime.log(f"weekly usage tasks={summary['tasks']} untracked={summary['untracked']} "
                          f"event={source[-10:]}")
@@ -560,7 +573,7 @@ def history(state_dir, now, titles=None, log=None):
                 )
         return False
 
-    directory_store(jobs_dir(Path(state_dir))).query(take, log=log, narrow=recent)
+    directory_store(jobs_dir(Path(state_dir))).query(take, log=log, narrow=recent, readonly=True)
     for d_row in days_list:
         d_row["topics"] = len(d_row["topics"])
     for d_extra in daily_details:

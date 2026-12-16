@@ -13,7 +13,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 
-from covey.core import fast_json, sqlite_cache, timing
+from covey.core import env as cenv, fast_json, sqlite_cache, timing
 from covey.core.locks import resource_lock
 from covey.core.statuses import QUESTION_TRANSITIONS
 from covey.core.state import atomic_write_bytes
@@ -49,6 +49,11 @@ INDEXED = ('topic_id', 'chat_id', 'job_id', 'status', 'request_id')  # The field
 # no index entry is made of them. An .index of a release before them has none: ``narrow`` is then told so (None).
 CARRIED = (
     'updated_at',
+    'created_at',
+    'ended_at',
+    'delivered_at',
+    'harness',
+    'harness_id',
     'workspace_name',
     'outbox_version',
     'outbox_state',
@@ -72,7 +77,19 @@ def copy_json(value):
     if value_type in _IMMUTABLE_JSON:
         return value
     return copy.deepcopy(value)
-RECORDS_LRU_MAX = 512  # Bounded full-record cache in memory; cold records reload from SQLite/disk on demand.
+RECORDS_LRU_MAX = 16384  # Default in-memory full-record LRU cap (COVEY_STORE_LRU_MAX overrides); avoids thrashing on active chats.
+
+
+def _default_lru_max() -> int:
+    raw = str(cenv.get("COVEY_STORE_LRU_MAX", "") or "").strip()
+    if raw:
+        try:
+            val = int(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return RECORDS_LRU_MAX
 # A file two threads read at about the same time, with different results, is read once more, so the later read stays;
 # this many times at most, then the next look reads it (JsonDirectoryStore._fetch).
 ROUNDS = 3
@@ -325,7 +342,7 @@ class JsonDirectoryStore:
         self.signature = None
         self.checked_at = 0.0
         self.cache = ({}, {})  # (fingerprints, records), replaced whole under ``lock``: _read takes it without.
-        self.max_records = RECORDS_LRU_MAX
+        self.max_records = _default_lru_max()
         self.fields = {}  # name -> its INDEXED fields, for every record known.
         self.inodes = {}  # name -> inode number of the file the fields came from.
         self.seen = {}  # name -> (first, last) marks of the read its entry comes from; a gone file's while needed.
@@ -387,7 +404,7 @@ class JsonDirectoryStore:
         with self._held():
             return [(name, dict(self.fields[name])) for name in sorted(self._selected(filters))]
 
-    def query(self, where=None, *, log=None, narrow=None, columns=None, **filters):
+    def query(self, where=None, *, log=None, narrow=None, columns=None, readonly=False, **filters):
         """(path, a copy of the record) per record matching the indexed ``filters`` and, when given,
         ``where(record)``. A filter's value is one value, or a set (frozenset) of them: any of those
         (status=RUNNING). ``where`` sees the cached record (it must not change it), so only the
@@ -429,7 +446,12 @@ class JsonDirectoryStore:
         def detached(record):
             # Project before copying: omitted traces and nested step histories never get traversed.
             if columns is not None:
-                record = {key: record[key] for key in columns if key in record}
+                projected = {key: record[key] for key in columns if key in record}
+                if readonly:
+                    return projected
+                record = projected
+            elif readonly:
+                return record
             return copy_json(record) if copy.deepcopy is _ORIG_DEEPCOPY else copy.deepcopy(record)
 
         return [(self.directory / name, detached(record)) for name, record in rows

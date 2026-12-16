@@ -27,7 +27,7 @@ class TidyState:
         at, count = self.counted
         if now - at < COUNT_KEPT and at:
             return count
-        topics = {record.get("topic_id") for _, record in directory_store(jobs_dir(state)).query(chat_id=chat)}
+        topics = directory_store(jobs_dir(state)).values("topic_id", chat_id=chat)
         count = sum(1 for topic in topics if isinstance(topic, str) and topic and not is_butler_topic(topic, chat))
         self.counted = (now, count)
         return count

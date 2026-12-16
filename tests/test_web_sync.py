@@ -105,6 +105,9 @@ class Web:
 
     def handle(self, handler, body):
         self.seen.append((handler.command, handler.path, handler.headers.get("Authorization")))
+        if body and str(handler.headers.get("Content-Encoding") or "").lower() == "gzip":
+            import gzip
+            body = gzip.decompress(body)
         status, answer = 200, {"ok": True}
         if self.fail:
             status, answer = self.fail, {"ok": False}
@@ -1807,8 +1810,8 @@ class SwitchTest(WebCase):
         self.assertTrue(web_sync.is_web_message("web-x") and not web_sync.is_web_message("om_web-x"))
 
     def test_on_there_are_four_threads(self):
-        """The quick looks, the full pass, the inbox, and the immediate touch thread (T765)."""
-        self.assertEqual([name for name, _ in self.sync.threads()], ["web-push", "web-pass", "web-inbox", "web-touch"])
+        """The quick looks, the full pass, the inbox, the immediate touch thread, and the decoupled drain thread."""
+        self.assertEqual([name for name, _ in self.sync.threads()], ["web-push", "web-pass", "web-inbox", "web-touch", "web-drain"])
 
     def test_the_bridge_lists_the_threads_only_with_the_switch(self):
         from covey.app.unified import UnifiedBridgeApp

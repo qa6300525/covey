@@ -11,6 +11,7 @@ import dataclasses
 import json
 import logging
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -359,6 +360,21 @@ def _age_words(age_sec) -> str:
     return f"{int(round(sec / 86400))} 天前"
 
 
+PROBE_CACHE_SECONDS = 15.0  # Short TTL cache for positive probe_online results; failures/offline invalidate immediately.
+_PROBE_CACHE_LOCK = threading.Lock()
+_PROBE_CACHE: dict[tuple[str, str, str], float] = {}
+
+
+def invalidate_probe_cache(target: ExecTarget | None = None) -> None:
+    """Clear cached online probes (all or for one ExecTarget)."""
+    with _PROBE_CACHE_LOCK:
+        if target is None:
+            _PROBE_CACHE.clear()
+        else:
+            key = (target.relay_url.rstrip("/"), target.node.lower(), str(target.key_file))
+            _PROBE_CACHE.pop(key, None)
+
+
 def probe_online(target: ExecTarget, *, timeout: float = PROBE_SECONDS) -> tuple[bool, str]:
     """Check whether ``target.node`` is online on its relay. Never logs or returns secrets."""
     import urllib.error
@@ -366,11 +382,19 @@ def probe_online(target: ExecTarget, *, timeout: float = PROBE_SECONDS) -> tuple
 
     if target.config_error:
         return False, target.config_error
+    cache_key = (target.relay_url.rstrip("/"), target.node.lower(), str(target.key_file))
+    now_mono = time.monotonic()
+    with _PROBE_CACHE_LOCK:
+        exp = _PROBE_CACHE.get(cache_key)
+        if exp is not None and now_mono < exp:
+            return True, ""
     try:
         key = target.key_file.read_text(encoding="utf-8-sig").strip()
     except OSError as exc:
+        invalidate_probe_cache(target)
         return False, f"远端执行端 {target.node} 的密钥文件无法读取（{type(exc).__name__}），这一轮没有开始；请检查 exec_targets.json 配置。"
     if not key:
+        invalidate_probe_cache(target)
         return False, f"远端执行端 {target.node} 的密钥文件为空，这一轮没有开始；请检查 exec_targets.json 配置。"
 
     url = f"{target.relay_url.rstrip('/')}/sync/exec/nodes"
@@ -385,8 +409,10 @@ def probe_online(target: ExecTarget, *, timeout: float = PROBE_SECONDS) -> tuple
         with ctx as resp:
             data = json.loads(resp.read().decode("utf-8") or "{}")
     except urllib.error.HTTPError as exc:
+        invalidate_probe_cache(target)
         return False, f"远端执行端 {target.node} 的中转服务返回 HTTP {exc.code}，这一轮没有开始；请检查密钥或中转状态后重试。"
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        invalidate_probe_cache(target)
         reason = getattr(exc, "reason", exc)
         return False, f"无法连上远端执行端 {target.node} 的中转服务（{reason}），这一轮没有开始；请检查网络后重试。"
 
@@ -398,11 +424,17 @@ def probe_online(target: ExecTarget, *, timeout: float = PROBE_SECONDS) -> tuple
             if str(item.get("node") or "").strip().lower() != target.node.lower():
                 continue
             if item.get("online") is True:
+                with _PROBE_CACHE_LOCK:
+                    if len(_PROBE_CACHE) > 64:
+                        _PROBE_CACHE.clear()
+                    _PROBE_CACHE[cache_key] = time.monotonic() + PROBE_CACHE_SECONDS
                 return True, ""
+            invalidate_probe_cache(target)
             age = _age_words(item.get("age_sec"))
             seen = f"（最后在线：{age}）" if age else ""
             return False, (f"远端执行端 {target.node} 当前离线{seen}，这一轮没有开始；"
                            "请先确认远端执行端已启动后点「继续」重试。")
+    invalidate_probe_cache(target)
     return False, (f"远端执行端 {target.node} 尚未上线（中转未收到心跳），这一轮没有开始；"
                    "请先确认远端执行端已启动后点「继续」重试。")
 

@@ -264,6 +264,7 @@ class RemoteStartRefusalAndHomesTest(unittest.TestCase):
                 self.assertIsNone(backend.start_refusal(ctx))
 
                 state["payload"] = {"ok": True, "nodes": []}
+                exec_targets.invalidate_probe_cache()
                 refused2 = backend.start_refusal(ctx)
                 self.assertIsNotNone(refused2)
                 assert refused2 is not None

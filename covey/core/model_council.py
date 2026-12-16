@@ -80,7 +80,7 @@ def resolve_decide_policy(
 
 _CACHE_LOCK = threading.Lock()
 _LIST_CACHE: dict[str, tuple[tuple[int, int], tuple[tuple[str, int, int, int], ...], list[dict[str, Any]]]] = {}
-_ACTIVE_RESCAN_SECONDS = 2.0
+_ACTIVE_RESCAN_SECONDS = 30.0
 # state_key -> (root_stamp, scanned_at, council_topics, dir_sig, running_topics, synth_checks)
 _ACTIVE_CACHE: dict[str, tuple[tuple[int, int], float, tuple[str, ...], tuple[tuple[str, int, int], ...], set[str], list[tuple[str, str]]]] = {}
 
@@ -178,8 +178,13 @@ def list_councils(state_dir: Path | str, topic_id: str, *, limit: int = MAX_KEPT
         dir_st = folder.stat()
     except OSError:
         return []
-    dir_stamp = (dir_st.st_ino, dir_st.st_mtime_ns)
+    dir_stamp = (dir_st.st_ino, dir_st.st_mtime_ns, dir_st.st_size)
     cache_key = str(folder)
+    with _CACHE_LOCK:
+        cached = _LIST_CACHE.get(cache_key)
+        if cached is not None and cached[0] == dir_stamp:
+            rows = cached[2]
+            return [dict(r) for r in (rows[-limit:] if len(rows) > limit else rows)]
     try:
         file_entries: list[tuple[str, int, int, int]] = []
         with os.scandir(folder) as it:
@@ -197,7 +202,8 @@ def list_councils(state_dir: Path | str, topic_id: str, *, limit: int = MAX_KEPT
     sig = tuple(file_entries[: max(limit * 2, 16)])
     with _CACHE_LOCK:
         cached = _LIST_CACHE.get(cache_key)
-        if cached is not None and cached[0] == dir_stamp and cached[1] == sig:
+        if cached is not None and cached[1] == sig:
+            _LIST_CACHE[cache_key] = (dir_stamp, sig, cached[2])
             rows = cached[2]
             return [dict(r) for r in (rows[-limit:] if len(rows) > limit else rows)]
     rows = []

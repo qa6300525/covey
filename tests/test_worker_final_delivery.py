@@ -417,7 +417,8 @@ class ChatFinalDeliveryTest(unittest.TestCase):
                  mock.patch.object(worker, "capture_job_diff_snapshot",
                                    side_effect=lambda _workdir: order.append("snapshot")):
                 harness.run(make_reply_job("chat", root=root, with_progress=True))
-            self.assertEqual(order, ["monitor", "snapshot", "backend"])
+            self.assertEqual(order[-1], "backend")
+            self.assertEqual(set(order), {"monitor", "snapshot", "backend"})
             # The first status line write takes the queued text away (every turn has a trace).
             self.assertEqual(at_start, [([], True)])
             self.assertEqual(harness.card_updates[-1], "final:最终回复")

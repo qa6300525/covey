@@ -36,6 +36,7 @@ class TaskMonitor:
         clock=time.monotonic,
         long_after=180,
         long_interval=60,
+        persist_interval=15.0,
         wall=time.time,
         starting="",
         state=None,
@@ -55,6 +56,9 @@ class TaskMonitor:
         self.update, self.persist, self.notify, self.log = update, persist, notify, log
         self.end_stream, self.clock, self.wall = end_stream, clock, wall
         self.long_after, self.long_interval = long_after, long_interval
+        self.persist_interval = persist_interval
+        self.last_persist = float("-inf")
+        self._last_persisted_material = None
         self.started = clock()
         self.last_progress = self.started
         self.progress_seen = False  # A checkpoint change or progress text, not just the start.
@@ -127,21 +131,38 @@ class TaskMonitor:
             retry = facts.retry
             retry_changed = retry != self.last_retry
             self.last_retry = dict(retry)
-            self.persist(
-                elapsed_seconds=int(facts.elapsed),
-                last_progress_age_seconds=int(facts.quiet),
-                process_alive=facts.alive,
-                health_checked_at=utc_now_iso(),
-                phase=self.phase,
-                long_task_summary=summary,
-                checkpoint_path=str(self.checkpoint),
-                **({"last_activity_at": found["last_activity_at"], "last_activity": found["last_activity"]}
-                   if found is not None and found["last_activity_at"] is not None else {}),
-                **self.step_fields(),
-                **self.command_fields(),
-                **({"estimate_seconds": self.estimate} if self.estimate is not None else {}),
-                **({"device_state": facts.device} if facts.device else {}),
+            step_fields = self.step_fields()
+            cmd_fields = self.command_fields()
+            material = (
+                facts.alive,
+                self.phase,
+                facts.waiting,
+                facts.native_question_active,
+                found["maybe_stuck"] if found is not None else None,
+                found["last_activity"] if found is not None else None,
+                self.estimate,
+                facts.device,
+                step_fields,
+                cmd_fields,
             )
+            if changed or retry_changed or material != self._last_persisted_material or now - self.last_persist >= self.persist_interval:
+                self.last_persist = now
+                self._last_persisted_material = material
+                self.persist(
+                    elapsed_seconds=int(facts.elapsed),
+                    last_progress_age_seconds=int(facts.quiet),
+                    process_alive=facts.alive,
+                    health_checked_at=utc_now_iso(),
+                    phase=self.phase,
+                    long_task_summary=summary,
+                    checkpoint_path=str(self.checkpoint),
+                    **({"last_activity_at": found["last_activity_at"], "last_activity": found["last_activity"]}
+                       if found is not None and found["last_activity_at"] is not None else {}),
+                    **step_fields,
+                    **cmd_fields,
+                    **({"estimate_seconds": self.estimate} if self.estimate is not None else {}),
+                    **({"device_state": facts.device} if facts.device else {}),
+                )
             if facts.elapsed >= self.long_after and not self.long_mode:
                 self.end_stream()
                 self.long_mode = True

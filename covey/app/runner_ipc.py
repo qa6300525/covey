@@ -19,18 +19,37 @@ from types import SimpleNamespace
 
 from covey.core import timing
 from covey.core.state import read_json, write_json
-from covey.app.card_actions import BOT_ONLY, click_kind
 from covey.core.jobs import context_for_job
 from covey.core.process import process_identity
 from covey.core.run_dir import (ACKS, INBOX, REPLIES, REQUESTS, WAKE, ack, await_reply, op_time, post, run_dir,
                                          runner_alive as alive, runner_here as here, take)
 from covey.core.steer import SteerNotReady, SteerRefused, SteerUncertain
-from covey.cards.launch_config import SUBMIT_PREFIX
-from covey.app.policy_guard import requested
-from covey.app.topics import topic_target
 from covey.core.store import directory_store
 from covey.core.trace import RESTART_NOTE
-from covey.core.topics import load_topic
+
+# Bridge-side imports deferred via PEP 562 so task runners skip card_actions/launch_config/policy_guard at cold start.
+_LAZY_IMPORTS = {
+    "BOT_ONLY": ("covey.app.card_actions", "BOT_ONLY"),
+    "click_kind": ("covey.app.card_actions", "click_kind"),
+    "SUBMIT_PREFIX": ("covey.cards.launch_config", "SUBMIT_PREFIX"),
+    "requested": ("covey.app.policy_guard", "requested"),
+    "topic_target": ("covey.app.topics", "topic_target"),
+    "load_topic": ("covey.core.topics", "load_topic"),
+}
+
+
+def __getattr__(name: str):
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    import importlib
+    value = getattr(importlib.import_module(spec[0]), spec[1])
+    globals()[name] = value
+    return value
+
+
+def _sym(name: str):
+    return globals()[name] if name in globals() else __getattr__(name)
 
 ACK_TIMEOUT = 8.0
 ANSWER_TIMEOUT = 45.0  # Covers a continuation the runner asks the bridge to enqueue.
@@ -238,7 +257,7 @@ def forward_card_action(runtime, target, event: dict, raw: dict) -> bool:
     """Send a click on a job whose task runner is alive to that runner; True when sent."""
     if runtime.in_runner:
         return False
-    if raw.get("kind") in BOT_ONLY or str(event.get("action_name") or "").startswith(SUBMIT_PREFIX):
+    if raw.get("kind") in _sym("BOT_ONLY") or str(event.get("action_name") or "").startswith(_sym("SUBMIT_PREFIX")):
         return False
     if raw.get("kind") == "bridge_question" and raw.get("mode") in {"feedback", "feedback_submit"}:
         return False  # Interpret feedback here, including for runners from an older release.
@@ -310,7 +329,7 @@ def forward_answer(runtime, ctx, chat, token, fields, event_id) -> bool:
 
 def serve_requests(gateway, app, job, ctx, directory: Path) -> None:
     """Continuations a runner needs: the bridge's queue runs every job."""
-    if requested(ctx.state_dir, job.message_id):
+    if _sym("requested")(ctx.state_dir, job.message_id):
         return  # An external policy stop owns this task; never enqueue its continuations.
     for payload in take(Path(directory) / REQUESTS):
         if payload.get("kind") != "enqueue_answer":
@@ -318,9 +337,9 @@ def serve_requests(gateway, app, job, ctx, directory: Path) -> None:
         if time.time() > payload.get("deadline", 0) - 2:
             continue  # The runner gave up waiting; it reports the answer as unconfirmed.
         try:
-            topic = load_topic(Path(ctx.state_dir), payload["topic_id"])
+            topic = _sym("load_topic")(Path(ctx.state_dir), payload["topic_id"])
             owner = gateway.apps[payload["harness"]]
-            target = topic_target(owner, payload["chat_id"], topic)
+            target = _sym("topic_target")(owner, payload["chat_id"], topic)
             # A runner sends none when its job runs the default mode (RunnerLink.enqueue), as one from before work
             # modes (1bb6a08) always did.
             target = dataclasses.replace(target, model=payload["model"], effort=payload["effort"],
@@ -383,7 +402,7 @@ def _inbox_flow(payload: dict, job):
     if kind not in {"card_event", "steer", "answer"}:
         return None
     event = payload.get("event") if kind == "card_event" and isinstance(payload.get("event"), dict) else {}
-    flow = timing.begin("click" if kind == "card_event" else kind, kind=click_kind(event) if event else None,
+    flow = timing.begin("click" if kind == "card_event" else kind, kind=_sym("click_kind")(event) if event else None,
                         event=str(event.get("event_id") or payload.get("event_id") or "")[-10:],
                         message=str(event.get("message_id") or "")[-10:], runner=f"#{job.job_id}")
     if flow is not None:

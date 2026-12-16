@@ -337,8 +337,8 @@ def tick(gateway, ctx):
         enabled = True
     if not enabled:
         return
-    records = select_job_records(state, lambda r: r.get('backend') == 'claude'
-                                 and r.get('status') in {'running', 'cancel_requested'})
+    records = select_job_records(state, lambda r: r.get('backend') == 'claude',
+                                 status=frozenset({'running', 'cancel_requested'}), readonly=True)
     for path in sorted((Path(state) / 'policy-inbox').glob('*.json')):
         saved = read_json(path, {})
         if saved.get('status') != 'pending':

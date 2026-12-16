@@ -380,8 +380,9 @@ def topic_jobs(state, chat, *, columns=None) -> dict:
 def has_topics(state, chat) -> bool:
     """Whether ``chat`` ever had a topic: a job record of a topic that is not the butler's. The card that has nothing
     to list tells a first use from a clear board with it (cards/ui.py empty_words)."""
-    return any(isinstance(row.get("topic_id"), str) and row["topic_id"] and not is_butler_topic(row["topic_id"], chat)
-               and not is_channel(row["topic_id"]) for _, row in directory_store(jobs_dir(state)).query(chat_id=chat))
+    return any(isinstance(topic_id, str) and topic_id and not is_butler_topic(topic_id, chat)
+               and not is_channel(topic_id)
+               for topic_id in directory_store(jobs_dir(state)).values("topic_id", chat_id=chat))
 
 
 def job_number(record):

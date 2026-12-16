@@ -49,25 +49,30 @@ def build(ctx, job, owner_turn) -> tuple[list, int]:
     return memory.select(gather(ctx, job, owner_turn))
 
 
-def block(ctx, job, *, owner_turn) -> str:
-    """The memory block of ``job``'s turn; '' with COVEY_MEMORY off, for a 代答 topic, or with nothing to say."""
+def block_with_items(ctx, job, *, owner_turn) -> tuple[str, list | None]:
+    """Build the memory block AND return the selected ``kept`` items so ``record()`` avoids a second disk scan."""
     try:
         if not active(ctx):
-            return ""
+            return "", None
         kept, left = build(ctx, job, owner_turn)
         topic_id = getattr(job, "topic_id", "") or ctx.topic_id
-        return memory_block(kept, left, project_context.memory_view(ctx, job, redacted=redacted(ctx, topic_id)))
+        return memory_block(kept, left, project_context.memory_view(ctx, job, redacted=redacted(ctx, topic_id))), kept
     except (OSError, ValueError):  # the turn goes on without it
-        return ""
+        return "", None
 
 
-def record(ctx, job, owner_turn, log=None) -> None:
+def block(ctx, job, *, owner_turn) -> str:
+    """The memory block of ``job``'s turn; '' with COVEY_MEMORY off, for a 代答 topic, or with nothing to say."""
+    return block_with_items(ctx, job, owner_turn=owner_turn)[0]
+
+
+def record(ctx, job, owner_turn, log=None, *, kept: list | None = None) -> None:
     """Write the numbers of the entries the turn's rules carry into its job record (``memory_ids``: [{n, ref, scope, by}])."""
     try:
         if not active(ctx):
             return
-        kept, _ = build(ctx, job, owner_turn)
-        upsert_job_record(ctx.state_dir, job_key(job.message_id, job.job_id), memory_ids=memory.ids_of(kept))
+        items = kept if kept is not None else build(ctx, job, owner_turn)[0]
+        upsert_job_record(ctx.state_dir, job_key(job.message_id, job.job_id), memory_ids=memory.ids_of(items))
     except Exception as exc:  # noqa: BLE001 - the record is a convenience for the correction after the turn
         if log is not None:
             log(f"memory ids not recorded: {type(exc).__name__}")

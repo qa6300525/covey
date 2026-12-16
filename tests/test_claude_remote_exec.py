@@ -357,6 +357,7 @@ class ClaudeRemoteExecCoreTest(unittest.TestCase):
             with mock.patch.dict(os.environ, {"COVEY_EXEC_TARGETS": str(cfg)}, clear=False):
                 self.assertIsNone(backend.start_refusal(ctx))
                 online_flag["online"] = False
+                exec_targets.invalidate_probe_cache()
                 refusal = backend.start_refusal(ctx)
                 self.assertIsNotNone(refusal)
                 assert refusal is not None

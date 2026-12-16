@@ -100,7 +100,7 @@ def tick(gateway, ctx):
                                  log=gateway.runtime.log, narrow=narrow)
     keys = {r["key"] for r in retries if r["policy_retry_state"] == "submitting"}
     submitted = {r["retry_of"] for r in select_job_records(ctx.state_dir, lambda r: r.get("retry_of") in keys,
-                                                           log=gateway.runtime.log)} if keys else set()
+                                                           log=gateway.runtime.log, readonly=True)} if keys else set()
     for record in retries:
         key, old = record["key"], record["policy_retry_state"]
         if old == "pending":

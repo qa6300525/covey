@@ -8,6 +8,7 @@ of what the owner sent. Nothing is kept of the page's copy here but the saved fi
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import mimetypes
 import re
 from pathlib import Path
@@ -16,6 +17,7 @@ from covey.core.attachments import ListedAttachment, attachment_block
 
 MAX_FILES = 9
 MAX_BYTES = 20 * 1024 * 1024
+PART_WORKERS = 6
 UPLOAD_ID = re.compile(r"[0-9a-f]{16,64}")
 UNSAFE = re.compile(r"[^\w.\-（）()一-鿿]+")
 NAME_CHARS = 80
@@ -64,9 +66,16 @@ def fetch(request, media_dir, files) -> list:
                 raise ValueError(f"附件 {name} 还没传完")
             if size > MAX_BYTES:
                 raise ValueError(f"附件 {name} 超过 {MAX_BYTES // 1024 // 1024} MB")
+            if parts <= 1:
+                raw_parts = [request("GET", f"/sync/upload/part?id={each['id']}&n=0")]
+            else:
+                def _get_part(idx: int):
+                    return request("GET", f"/sync/upload/part?id={each['id']}&n={idx}")
+                with ThreadPoolExecutor(max_workers=min(PART_WORKERS, parts), thread_name_prefix="web-file-part") as pool:
+                    raw_parts = list(pool.map(_get_part, range(parts)))
             chunks, total = [], 0
-            for n in range(parts):
-                data = base64.b64decode(str(request("GET", f"/sync/upload/part?id={each['id']}&n={n}").get("data") or ""), validate=True)
+            for part_resp in raw_parts:
+                data = base64.b64decode(str((part_resp or {}).get("data") or ""), validate=True)
                 total += len(data)
                 if total > size:
                     raise ValueError(f"附件 {name} 比它说的大")

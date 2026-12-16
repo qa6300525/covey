@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
-import json
+import os
 import threading
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -215,15 +215,46 @@ def batches(items) -> list:
 
 # -- the ledger -----------------------------------------------------------------------------------------------------------------
 
+LEDGER_JOURNAL = "inbox.jsonl"
+LEDGER_COMPACT_OPS = 200  # Compact journal into inbox.json after this many incremental journal lines.
+
+
 class Ledger:
-    """The inbox and its slow worker share <state>/web/inbox.json: {"ops": {op_id: {seq, state, message, acked}}}.
-    ``state``: received (taken, not done), done, failed."""
+    """The inbox and its workers share <state>/web/inbox.json (snapshot) + inbox.jsonl (append-only delta):
+    {"ops": {op_id: {seq, state, message, acked}}}. ``state``: received (taken, not done), done, failed."""
 
     def __init__(self, state_dir) -> None:
         self.path = Path(state_dir) / FOLDER / LEDGER
+        self.journal_path = Path(state_dir) / FOLDER / LEDGER_JOURNAL
         self.lock = threading.Lock()
+        self._journal_lines = 0
         data = read_object(self.path)
         self.ops = data.get("ops") if isinstance(data.get("ops"), dict) else {}
+        self._replay_journal()
+
+    def _replay_journal(self) -> None:
+        if not self.journal_path.is_file():
+            return
+        try:
+            raw = self.journal_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return
+        lines = 0
+        for line in raw.splitlines():
+            if not line.strip():
+                continue
+            try:
+                entry = fast_json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            op_id = entry.get("op_id")
+            row = entry.get("row")
+            if isinstance(op_id, str) and op_id and isinstance(row, dict):
+                self.ops[op_id] = row
+                lines += 1
+        self._journal_lines = lines
 
     def get(self, op_id) -> dict | None:
         with self.lock:
@@ -236,14 +267,20 @@ class Ledger:
     def finish(self, op_id, state, message) -> None:
         with self.lock:
             row = dict(self.ops.get(op_id) or {})
-        self._set(op_id, {**row, "state": state, "message": str(message)[:500]})
+            updated = {**row, "state": state, "message": str(message)[:500]}
+            self.ops[op_id] = updated
+            self._append_or_compact([(op_id, updated)])
 
     def acked(self, op_ids) -> None:
         with self.lock:
+            changed = []
             for op_id in op_ids:
                 if op_id in self.ops:
-                    self.ops[op_id] = {**self.ops[op_id], "acked": True}
-            self._save()
+                    updated = {**self.ops[op_id], "acked": True}
+                    self.ops[op_id] = updated
+                    changed.append((op_id, updated))
+            if changed:
+                self._append_or_compact(changed)
 
     def poll(self, after, in_flight) -> tuple[int, list[dict]]:
         """Cursor for new work, and finished acks to retry. A worker that died before finish needs its row back.
@@ -262,6 +299,22 @@ class Ledger:
     def _set(self, op_id, row) -> None:
         with self.lock:
             self.ops[op_id] = row
+            self._append_or_compact([(op_id, row)])
+
+    def _append_or_compact(self, updates: list[tuple[str, dict]]) -> None:
+        if len(self.ops) > LEDGER_KEPT + LEDGER_COMPACT_OPS or self._journal_lines + len(updates) >= LEDGER_COMPACT_OPS:
+            self._save()
+            return
+        try:
+            self.journal_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            payload = b"".join(fast_json.dumps_bytes({"op_id": op_id, "row": row}) + b"\n" for op_id, row in updates)
+            fd = os.open(self.journal_path, os.O_CREAT | os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC, 0o600)
+            try:
+                os.write(fd, payload)
+            finally:
+                os.close(fd)
+            self._journal_lines += len(updates)
+        except OSError:
             self._save()
 
     def _save(self) -> None:
@@ -270,3 +323,9 @@ class Ledger:
             for name in old[:len(self.ops) - LEDGER_KEPT]:
                 self.ops.pop(name, None)
         write_json(self.path, {"ops": self.ops}, ensure_ascii=False)
+        try:
+            if self.journal_path.exists():
+                self.journal_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        self._journal_lines = 0

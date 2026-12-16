@@ -3,8 +3,9 @@ is stuck (``Worker``, ``Stuck``). No records are read here."""
 
 from __future__ import annotations
 
+import collections
+import gzip
 import http.client
-import json
 import os
 import queue
 import select
@@ -14,16 +15,55 @@ import urllib.parse
 import urllib.request
 
 from covey.core import env as cenv
-from covey.core import http_upstream, web_sync
+from covey.core import fast_json, http_upstream, web_sync
 
 TIMEOUT = 20
 CHECK_SECONDS = 10  # How often the config file's stat is looked at (Client.settings).
-KEEPALIVE_IDLE_SECONDS = 45.0  # Max idle reuse age for a persistent HTTPS socket before opening a fresh one.
+KEEPALIVE_IDLE_SECONDS = 120.0  # Max idle reuse age for a persistent HTTP/HTTPS socket before opening a fresh one.
+POOL_MAX_PER_KEY = 8  # Shared keep-alive connections cached per (scheme, host, port).
+GZIP_REQUEST_MIN_BYTES = 2048  # Compress outgoing JSON bodies at or above 2 KiB; auto-downgrade on HTTP 415.
+
+
+def _no_proxy_bypass(host: str) -> bool:
+    """Merge both NO_PROXY and no_proxy (urllib only inspects one spelling when both are set)."""
+    host_l = (host or "").strip().lower().strip("[]")
+    if not host_l:
+        return False
+    entries = []
+    for raw in (os.environ.get("NO_PROXY") or "", os.environ.get("no_proxy") or ""):
+        if raw:
+            entries.extend(part.strip().lower() for part in raw.split(",") if part.strip())
+    for pat in entries:
+        if pat == "*":
+            return True
+        if pat.startswith("*."):
+            suffix = pat[1:]  # ".example.com"
+            if host_l.endswith(suffix) or host_l == suffix[1:]:
+                return True
+        elif pat.startswith("."):
+            if host_l.endswith(pat) or host_l == pat[1:]:
+                return True
+        elif host_l == pat or host_l.endswith("." + pat):
+            return True
+    return False
 
 
 def _uses_https_proxy(host: str) -> bool:
     proxies = urllib.request.getproxies()
     if not (proxies.get("https") or proxies.get("all")):
+        return False
+    if _no_proxy_bypass(host):
+        return False
+    return not urllib.request.proxy_bypass(host)
+
+
+def _uses_http_proxy(host: str) -> bool:
+    if (host or "").strip().lower() in ("127.0.0.1", "localhost", "::1"):
+        return False
+    proxies = urllib.request.getproxies()
+    if not (proxies.get("http") or proxies.get("all")):
+        return False
+    if _no_proxy_bypass(host):
         return False
     return not urllib.request.proxy_bypass(host)
 
@@ -113,52 +153,80 @@ class Client:
 
     def __init__(self) -> None:
         self._default_opener = self.opener = http_upstream.opener()
-        self._local = threading.local()
+        self._pool_lock = threading.Lock()
+        self._pool: dict[tuple[str, str, int], collections.deque[tuple[http.client.HTTPConnection, float]]] = {}
+        self._gzip_disabled: set[str] = set()  # base_url values whose server returned HTTP 415 or dropped gzipped requests
+        self._gzip_supported: set[str] = set()  # base_url values proven to accept Content-Encoding: gzip
         self.loaded, self.config, self.stamp = 0.0, None, None
 
     def _https_connection(self, host: str, port: int, timeout: float) -> http.client.HTTPSConnection:
         return http.client.HTTPSConnection(host, port, timeout=timeout)
 
-    def close(self) -> None:
-        """Close persistent HTTPS connections cached on the calling thread."""
-        conns = getattr(self._local, "conns", None)
-        if not conns:
-            return
-        for conn, _ in list(conns.values()):
-            try:
-                conn.close()
-            except OSError:
-                pass
-        conns.clear()
+    def _http_connection(self, host: str, port: int, timeout: float) -> http.client.HTTPConnection:
+        return http.client.HTTPConnection(host, port, timeout=timeout)
 
-    def _request_https_keepalive(
-        self, method: str, url: str, data: bytes | None, headers: dict[str, str], timeout: float,
-    ) -> tuple[int, bytes]:
-        parts = urllib.parse.urlsplit(url)
-        host = parts.hostname or ""
-        port = parts.port or 443
-        target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
-        key = (host, port)
-        conns: dict[tuple[str, int], tuple[http.client.HTTPSConnection, float]] | None = getattr(self._local, "conns", None)
-        if conns is None:
-            conns = {}
-            self._local.conns = conns
-        cached = conns.pop(key, None)
-        conn: http.client.HTTPSConnection | None = None
-        if cached is not None:
-            cand, last_used = cached
-            if cand.sock is not None and (time.monotonic() - last_used) <= KEEPALIVE_IDLE_SECONDS and not _socket_eof(cand.sock):
-                conn = cand
-            else:
+    def close(self) -> None:
+        """Close all pooled persistent HTTP/HTTPS connections."""
+        with self._pool_lock:
+            buckets = list(self._pool.values())
+            self._pool.clear()
+        for dq in buckets:
+            while dq:
+                conn, _ = dq.popleft()
                 try:
-                    cand.close()
+                    conn.close()
                 except OSError:
                     pass
+
+    def _borrow_connection(self, key: tuple[str, str, int]) -> http.client.HTTPConnection | None:
+        now = time.monotonic()
+        stale: list[http.client.HTTPConnection] = []
+        chosen: http.client.HTTPConnection | None = None
+        with self._pool_lock:
+            dq = self._pool.get(key)
+            while dq:
+                cand, last_used = dq.pop()  # LIFO: prefer the freshest warm socket
+                if cand.sock is not None and (now - last_used) <= KEEPALIVE_IDLE_SECONDS and not _socket_eof(cand.sock):
+                    chosen = cand
+                    break
+                stale.append(cand)
+        for cand in stale:
+            try:
+                cand.close()
+            except OSError:
+                pass
+        return chosen
+
+    def _return_connection(self, key: tuple[str, str, int], conn: http.client.HTTPConnection) -> None:
+        dropped: http.client.HTTPConnection | None = None
+        with self._pool_lock:
+            dq = self._pool.setdefault(key, collections.deque())
+            dq.append((conn, time.monotonic()))
+            while len(dq) > POOL_MAX_PER_KEY:
+                dropped, _ = dq.popleft()
+        if dropped is not None:
+            try:
+                dropped.close()
+            except OSError:
+                pass
+
+    def _request_keepalive(
+        self, scheme: str, method: str, url: str, data: bytes | None, headers: dict[str, str], timeout: float,
+    ) -> tuple[int, bytes, dict[str, str]]:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname or ""
+        port = parts.port or (443 if scheme == "https" else 80)
+        target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
+        key = (scheme, host, port)
+        conn = self._borrow_connection(key)
         reused = conn is not None
         req_headers = {**headers, "Connection": "keep-alive"}
         req_body = b"" if data is None and method in ("POST", "PUT", "PATCH") else data
 
-        def _once(active: http.client.HTTPSConnection) -> tuple[int, bytes]:
+        def _make() -> http.client.HTTPConnection:
+            return self._https_connection(host, port, timeout) if scheme == "https" else self._http_connection(host, port, timeout)
+
+        def _once(active: http.client.HTTPConnection) -> tuple[int, bytes, dict[str, str]]:
             if active.timeout != timeout:
                 active.timeout = timeout
                 if active.sock is not None:
@@ -166,15 +234,16 @@ class Client:
             active.request(method, target, body=req_body, headers=req_headers)
             resp = active.getresponse()
             raw_bytes = resp.read()
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()} if hasattr(resp, "getheaders") else {}
             conn_hdr = str(resp.getheader("Connection") or "").lower()
             if resp.will_close or "close" in conn_hdr or resp.status >= 300:
                 active.close()
             else:
-                conns[key] = (active, time.monotonic())
-            return resp.status, raw_bytes
+                self._return_connection(key, active)
+            return resp.status, raw_bytes, resp_headers
 
         if conn is None:
-            conn = self._https_connection(host, port, timeout)
+            conn = _make()
         try:
             return _once(conn)
         except (OSError, http.client.HTTPException) as exc:
@@ -183,7 +252,7 @@ class Client:
             except OSError:
                 pass
             if reused and method == "GET":
-                fresh = self._https_connection(host, port, timeout)
+                fresh = _make()
                 try:
                     return _once(fresh)
                 except (OSError, http.client.HTTPException) as retry_exc:
@@ -197,6 +266,12 @@ class Client:
             if isinstance(exc, OSError):
                 raise
             raise OSError(type(exc).__name__) from exc
+
+    def _request_https_keepalive(
+        self, method: str, url: str, data: bytes | None, headers: dict[str, str], timeout: float,
+    ) -> tuple[int, bytes]:
+        status, raw, _ = self._request_keepalive("https", method, url, data, headers, timeout)
+        return status, raw
 
     def settings(self) -> web_sync.Config:
         now = time.monotonic()
@@ -217,29 +292,68 @@ class Client:
             config = self.settings()
         except ValueError as exc:
             raise WebError(f"config: {exc}") from None
-        data = None if body is None else json.dumps(body, ensure_ascii=False).encode()
-        headers = {"Authorization": "Bearer " + config.key, **({"Content-Type": "application/json"} if data is not None else {})}
+        raw_data = None if body is None else fast_json.dumps_bytes(body)
+        base_headers = {"Authorization": "Bearer " + config.key, "Accept-Encoding": "gzip"}
+        if raw_data is not None:
+            base_headers["Content-Type"] = "application/json"
         full_url = config.base_url + path
-        host = urllib.parse.urlsplit(full_url).hostname or ""
+        parsed = urllib.parse.urlsplit(full_url)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname or ""
+        is_direct = bool(getattr(config, "direct", False))
         use_keepalive = (
             self.opener is self._default_opener
-            and full_url.startswith("https://")
             and bool(host)
-            and not _uses_https_proxy(host)
+            and (
+                (scheme == "https" and (is_direct or not _uses_https_proxy(host)))
+                or (scheme == "http" and (is_direct or not _uses_http_proxy(host)))
+            )
+        )
+
+        def _send(payload: bytes | None, extra_headers: dict[str, str]) -> tuple[int, bytes, dict[str, str]]:
+            hdrs = {**base_headers, **extra_headers}
+            if use_keepalive:
+                return self._request_keepalive(scheme, method, full_url, payload, hdrs, timeout)
+            st, response = http_upstream.send(self.opener, method, full_url, payload, hdrs, timeout)
+            rh = {k.lower(): v for k, v in response.headers.items()} if hasattr(response, "headers") and response.headers else {}
+            return st, response.read(), rh
+
+        compressed = (
+            raw_data is not None
+            and len(raw_data) >= GZIP_REQUEST_MIN_BYTES
+            and config.base_url not in self._gzip_disabled
         )
         try:
-            if use_keepalive:
-                status, raw = self._request_https_keepalive(method, full_url, data, headers, timeout)
+            if compressed:
+                gz_data = gzip.compress(raw_data, compresslevel=6)
+                try:
+                    status, raw, resp_headers = _send(gz_data, {"Content-Encoding": "gzip"})
+                except OSError as gz_exc:
+                    if config.base_url not in self._gzip_supported and type(gz_exc).__name__ == "RemoteDisconnected":
+                        self._gzip_disabled.add(config.base_url)
+                        status, raw, resp_headers = _send(raw_data, {})
+                    else:
+                        raise
+                else:
+                    if status == 415:
+                        self._gzip_disabled.add(config.base_url)
+                        status, raw, resp_headers = _send(raw_data, {})
+                    elif status < 300:
+                        self._gzip_supported.add(config.base_url)
             else:
-                status, response = http_upstream.send(self.opener, method, full_url, data, headers, timeout)
-                raw = response.read()
+                status, raw, resp_headers = _send(raw_data, {})
         except OSError as exc:
             raise WebError(type(exc).__name__) from None
+        if raw and "gzip" in str(resp_headers.get("content-encoding") or "").lower():
+            try:
+                raw = gzip.decompress(raw)
+            except OSError:
+                pass
         if status >= 300:
             self.loaded, self.stamp = 0.0, None  # The config or its key may have been fixed meanwhile: read it again.
             raise WebError(f"http {status}", status)
         try:
-            value = json.loads(raw or b"{}")
+            value = fast_json.loads(raw) if raw else {}
         except ValueError:
             raise WebError("answer is not JSON", status) from None
         return value if isinstance(value, dict) else {}

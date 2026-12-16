@@ -306,11 +306,11 @@ class Runs:
         after the session was pinned (``updated_fixed``), the updated fixed rules travel in the turn's context without
         altering the session's system prompt."""
         owner = lambda: self.owner_turn(ctx, job)  # noqa: E731
-        memory_text = memory_turn.block(ctx, job, owner_turn=owner)
+        memory_text, kept_memory = memory_turn.block_with_items(ctx, job, owner_turn=owner)
         principles = self.principles(ctx, job)
         project = project_context.block(ctx, job, resumed=not fresh)
         # Always record memory_ids (even when whole=False) so memory_void on a short resumed turn resolves its M-ids.
-        memory_turn.record(ctx, job, owner, self.runtime.log)
+        memory_turn.record(ctx, job, owner, self.runtime.log, kept=kept_memory)
         whole = self._rules_whole(ctx, job, (updated_fixed, memory_text, principles, project),
                                   session_id=session_id, compacting=compacting) or fresh
         compacted = not fresh and _session_lost_to_compaction(ctx, job, ordinary_topic(ctx, job),
@@ -940,8 +940,8 @@ class Runs:
             # The rules are at system level (fixed_rules); what changes from turn to turn joins the turn's context.
             return prompt + self._changing_rules(ctx, job, fresh=fresh, updated_fixed=updated_fixed,
                                                  session_id=session_id, compacting=compacting)
-        memory_turn.record(ctx, job, lambda: self.owner_turn(ctx, job), self.runtime.log)  # COVEY_MEMORY=1: the numbers carried.
         if fresh:
+            memory_turn.record(ctx, job, lambda: self.owner_turn(ctx, job), self.runtime.log)  # COVEY_MEMORY=1: the numbers carried.
             prompt = rules + "\n\n" + prompt
         elif not proxy_topic(ctx):
             # A 代答 topic's batch prompts carry its rules each turn (core/proxy.py batch_prompt): nothing appended.
@@ -957,7 +957,8 @@ class Runs:
                                                     session_id=session_id, compacting=compacting)
             knowledge_text = knowledge_turn.block(ctx, job, owner_turn=owner, resumed=not compacted)
             remember = knowledge_turn.remembers(ctx, job, owner_turn=owner)
-            memory_text = memory_turn.block(ctx, job, owner_turn=owner)
+            memory_text, kept_memory = memory_turn.block_with_items(ctx, job, owner_turn=owner)
+            memory_turn.record(ctx, job, owner, self.runtime.log, kept=kept_memory)
             memory_fix = memory_turn.fix_rule(ctx, job, owner)
             workspace = workspace_block(ctx.workspace_name, ctx.workdir, ctx.device, ctx.remote_workdir)
             checkpoint = self.checkpoint_rules(ctx, job, resumed=True)
