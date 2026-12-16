@@ -13,7 +13,7 @@ import threading
 import time
 from pathlib import Path
 
-from covey.app import owner_send, pins, project_lead, project_loop, revisits as revisit_rules, topic_links, web_images, web_live_events, web_pairing, web_room, web_said, web_session, web_switch, web_turns
+from covey.app import owner_send, pins, project_lead, project_loop, revisits as revisit_rules, topic_links, web_images, web_live, web_live_events, web_pairing, web_room, web_said, web_session, web_switch, web_turns
 from covey.core import board_read, collab, collab_records, fast_json, look, model_council as core_council, project_library, project_memory, projects, queued_inputs as core_queued, revisits, store, subagents as core_subagents, topic_first, turn_source, web_ended, web_sync
 from covey.core import owner_send as owner_send_records
 from covey.core import topic_pins, triage, web_archive as core_web_archive
@@ -117,6 +117,7 @@ class Shared:
         self.numbers = {}  # topic id -> its T number once it has one (a number is never changed): a project's rows name it.
         self.project_rows = {}  # project id -> (what it was built from, its item) (Collector.project_items).
         self.job_seqs = {}  # topic id -> {job id: seq of its answer turn}, of a topic in a collaboration (the evidence's seq).
+        self.live_turn_seq = {}  # job_key -> seq of the live turn for web-live fast channel alignment (v63).
         self.states = {}  # topic id -> its state word, from its last build (a project's 等你 reads it).
         self.own_waiting = {}  # topic id -> bool: waiting for the ordinary project itself (excluding steward-taken asks).
         self.unpaired = {}  # topic id -> its answer turns with no task record, as last logged (count_unpaired).
@@ -913,6 +914,17 @@ class Collector:
                 records, exclude=live.get("job_id")))
             if live.get("status") == "cancel_requested":
                 body["progress"]["stopping"] = True  # T1130: asked to stop, not stopped yet; the page says 正在停… where it says 在做.
+            ls = web_live.read_live_state(state, live)
+            ls_obj = web_live.live_stage_object(ls, live)
+            if ls_obj is not None:
+                body["progress"]["live_stage"] = ls_obj
+                if ls_obj.get("heartbeat_at") is not None:
+                    body["progress"]["heartbeat_at"] = ls_obj["heartbeat_at"]
+                body["progress"]["process_alive"] = ls_obj.get("process_alive", True)
+                if ls_obj.get("retry") is not None:
+                    body["progress"]["retry"] = ls_obj["retry"]
+                if ls_obj.get("failover") is not None:
+                    body["progress"]["failover"] = ls_obj["failover"]
         if (butler and butler_on()) or project:  # Data contract v47: 会话体检, how far its session is from a compaction or a new one (app/web_session.py).
             found_session = web_session.health(state, topic, records, butler=butler, model=choice["model"], running=live is not None,
                                                now=now or time.time())
@@ -1324,9 +1336,14 @@ class Collector:
                 out = [*normal, live, *queued_owners]
                 for idx, item in enumerate(out):
                     item["seq"] = base_seq + idx
+                with self.shared.lock:
+                    self.shared.live_turn_seq[job_key(job.get("message_id"), job.get("job_id"))] = int(live["seq"])
             else:
-                out.append(self.live_turn(state, topic, total + 1, job, wakes, now, butler=butler))
+                live = self.live_turn(state, topic, total + 1, job, wakes, now, butler=butler)
+                out.append(live)
                 self.mark_collab(out[-1], job.get("message_id"))
+                with self.shared.lock:
+                    self.shared.live_turn_seq[job_key(job.get("message_id"), job.get("job_id"))] = int(live["seq"])
         elif latest is not None and latest.get("status") in ("failed", "interrupted", "cancelled") and (not rows or rows[-1].get("role") == "user"):
             at = epoch_seconds(latest.get("updated_at")) or 0
             ended = {"topic_key": topic, "seq": total + 1, "role": "agent", "body": web_sync.clip(latest.get("status_message") or ""),
@@ -1627,6 +1644,26 @@ class Collector:
         packed = _pack_live_events(events)
         if packed:
             turn["live_events"] = packed
+        ls = web_live.read_live_state(state, job)
+        ls_obj = web_live.live_stage_object(ls, job)
+        if ls_obj is not None:
+            turn["live_stage"] = ls_obj
+            if isinstance(ls.get("live_seq"), int):
+                turn["live_seq"] = ls["live_seq"]
+            if ls_obj.get("heartbeat_at") is not None:
+                turn["heartbeat_at"] = ls_obj["heartbeat_at"]
+            turn["process_alive"] = ls_obj.get("process_alive", True)
+            if ls_obj.get("ttft_ms") is not None:
+                turn["ttft_ms"] = ls_obj["ttft_ms"]
+            if ls_obj.get("retry") is not None:
+                turn["retry"] = ls_obj["retry"]
+            if ls_obj.get("failover") is not None:
+                turn["failover"] = ls_obj["failover"]
+            if not ls_obj.get("redacted"):
+                if ls_obj.get("reasoning_preview"):
+                    turn["reasoning_preview"] = ls_obj["reasoning_preview"]
+                if ls_obj.get("reasoning_chars"):
+                    turn["reasoning_chars"] = ls_obj["reasoning_chars"]
         web_pairing.put_images(turn, self.images.shown(job, topic, turn["started_at"], now or time.time()) if self.images else [])
         estimate_of(job, turn)
         started = (wakes or {}).get(job_key(job.get("message_id"), job.get("job_id")))

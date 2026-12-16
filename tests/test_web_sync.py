@@ -1811,7 +1811,7 @@ class SwitchTest(WebCase):
 
     def test_on_there_are_four_threads(self):
         """The quick looks, the full pass, the inbox, the immediate touch thread, and the decoupled drain thread."""
-        self.assertEqual([name for name, _ in self.sync.threads()], ["web-push", "web-pass", "web-inbox", "web-touch", "web-drain"])
+        self.assertEqual([name for name, _ in self.sync.threads()], ["web-push", "web-pass", "web-inbox", "web-touch", "web-drain", "web-live"])
 
     def test_the_bridge_lists_the_threads_only_with_the_switch(self):
         from covey.app.unified import UnifiedBridgeApp

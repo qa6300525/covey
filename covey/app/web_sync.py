@@ -47,6 +47,7 @@ from typing import Any
 
 from covey.app import card_lanes, web_images
 from covey.app.web_collect import Collector, Shared
+from covey.app.web_live import WebLive
 from covey.app.web_ops import Ops
 from covey.app.web_push_client import TIMEOUT, Client, Stuck, WebError, Worker
 from covey.core import avatars, fast_json, queued_inputs, store, topic_pins, web_archive as core_web_archive, web_sync
@@ -102,7 +103,7 @@ USER_VISIBLE_FAILURES = 3  # Consecutive push-loop failures before emitting an e
 TRANSIENT_LOG_SECONDS = 300.0  # Aggregation window (s) for transient push retry/failure summary logs.
 # Operations on a topic's tasks that wait for the topic's answer before them to queue its new turn: that turn is
 # queued after the answer's ack, beside the topic's lane, and a stop or a switch is about it too.
-AFTER_ANSWER = ("stop", "switch")
+AFTER_ANSWER = ("stop", "switch", "stop_and_retry", "stop_and_switch")
 ANSWER_WAIT = 120  # Seconds they wait at most (a continuation waited 76 s on the network disk, 2026-12-11), then go on.
 
 
@@ -356,6 +357,10 @@ class WebSync:
         self.down = {}  # thread name -> failures in a row.
         self.down_logged = {}  # thread name -> whether the active failure streak logged an explicit failed line.
         self.images_wait, self.images_down = 0.0, 0  # push_images: no sending before this time; failures in a row.
+        self.live = WebLive(
+            runtime, env, self.client, self.shared, self._next_sync_seq,
+            on_fallback=self.wake.set,
+        )
 
     @property
     def stuck(self) -> dict:
@@ -371,7 +376,8 @@ class WebSync:
                                                     self.inbox_pause, again=True)),
                 ("web-touch", lambda ctx: self.loop("touch", self.touch_once, lambda: 0, self.start_over_touch,
                                                     lambda: self.toucher.moved, stuck=HOT_STUCK_SECONDS, where=lambda: self.toucher.doing)),
-                ("web-drain", lambda ctx: self.run_drain()))
+                ("web-drain", lambda ctx: self.run_drain()),
+                ("web-live", lambda ctx: self.live.run()))
 
     def drain_once(self) -> list[str]:
         """Drain queued_inputs for idle topics outside the inbox long-poll loop."""
@@ -427,6 +433,8 @@ class WebSync:
         """core/store.py listen: this process wrote record ``name`` in ``folder`` (a card's answer, a job's start or end, or a topic switch)."""
         if folder in ("jobs", "questions", "topics"):
             self.wake.set()
+        if folder == "jobs":
+            self.live.wake()
 
     def _touch_topic(self, topic: str) -> None:
         """Mark ``topic`` dirty and wake both the touch thread and the quick push thread immediately."""
@@ -580,6 +588,10 @@ class WebSync:
         candidate = int(time.time() * 1_000_000)
         self._last_sync_seq = max(self._last_sync_seq + 1, candidate)
         return self._last_sync_seq
+
+    def _next_sync_seq(self) -> int:
+        with self.backlog_lock:
+            return self._next_sync_seq_locked()
 
     def _stamp_sync_seq(self, items: list[dict], *, locked: bool = False) -> list[dict]:
         """Attach a cross-restart monotonic ``sync_seq`` to each item copy without mutating caller dicts."""
@@ -1746,6 +1758,7 @@ class WebSync:
         self.wake.set()
         self.touch_event.set()
         self.drain_event.set()
+        self.live.stop()
         with self._in_flight_lock:
             pools = (
                 self._slow_inbox_pool,

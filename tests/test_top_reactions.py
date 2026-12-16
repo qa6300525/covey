@@ -133,7 +133,9 @@ class QuotedTurnTest(QuotedCase):
         self.receive("om_new", "另一件事")  # A topic of its own: its card goes under it.
         job = self.work()
         self.assertEqual((job.message_id, job.top_message), ("om_new", ""))
-        self.assertEqual(self.reactions(), [])
+        # Ordinary follow-up with deferred card gets 0ms OnIt ack and clears OnIt on end (never DONE/Get);
+        # a topic's first message (om_new) gets no reaction at all.
+        self.assertEqual(self.reactions(), [("om_in", ON_IT), ("om_in", ON_IT)])
         self.assertEqual(self.listed(), [])
         self.assertNotIn("top_message", find_job_record(self.ctx.state_dir, "om_in"))
 
@@ -217,6 +219,7 @@ class QuotedTurnTest(QuotedCase):
         self.assertEqual(load_job(dumped).top_message, "om_quote")
         # A release before it handed or recorded none: no reactions anywhere.
         dumped["extras"].pop("top_message")
+        dumped["extras"].pop("card_after", None)
         old = load_job(dumped)
         self.assertEqual(old.top_message, "")
         self.forget()

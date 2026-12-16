@@ -127,11 +127,16 @@ def dry_run_report(state, *, now=None):
     return "\n".join(lines) + "\n"
 
 
-def maintenance_loop(runtime, ctx, close_stale=None, prune_web=None):
+REAP_ORPHAN_SECONDS = 60
+
+
+def maintenance_loop(runtime, ctx, close_stale=None, prune_web=None, reap_orphans=None,
+                     reap_seconds=REAP_ORPHAN_SECONDS):
     """Once a day back up the state directory, jobs running or not: the backup only reads (repo review E6: it
     waited for no job, and a day of long tasks went without one). Once a day while no job is registered,
     archive and clean it too. ``close_stale(plan)`` closes the records that waited longer than STALE_DAYS;
-    ``prune_web()``, each hour, bounds the 代答 web login's caches (app/proxy_send.py, WEB_CACHES)."""
+    ``prune_web()``, each hour, bounds the 代答 web login's caches (app/proxy_send.py, WEB_CACHES);
+    ``reap_orphans()``, every ``reap_seconds`` (60s), reconciles dead-runner running records."""
     def maintain_once():
         try:
             status = read_object(ctx.state_dir / "maintenance-status.json")
@@ -161,7 +166,28 @@ def maintenance_loop(runtime, ctx, close_stale=None, prune_web=None):
             prune_web()
         except Exception as exc:  # noqa: BLE001 - the backup and cleanup do not depend on it
             runtime.log(f"web login cache prune failed: {type(exc).__name__}: {exc}")
-    every(runtime, 3600, maintain_once, *([prune] if prune_web is not None else []))
+
+    if reap_orphans is None:
+        every(runtime, 3600, maintain_once, *([prune] if prune_web is not None else []))
+        return
+
+    def reap():
+        try:
+            reap_orphans()
+        except Exception as exc:  # noqa: BLE001 - isolate orphan reap failure
+            runtime.log(f"orphan running reap failed: {type(exc).__name__}: {exc}")
+
+    last_hourly = -3600.0
+    interval = max(1.0, float(reap_seconds or REAP_ORPHAN_SECONDS))
+    while not runtime.shutdown.is_set():
+        now_m = time.monotonic()
+        if now_m - last_hourly >= 3600.0:
+            last_hourly = now_m
+            maintain_once()
+            if prune_web is not None:
+                prune()
+        reap()
+        runtime.shutdown.wait(interval)
 
 
 def main():

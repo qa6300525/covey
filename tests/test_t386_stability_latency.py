@@ -353,5 +353,323 @@ class EgressFailoverProxyTests(unittest.TestCase):
             self.assertTrue(ctrl.status()["quota"]["exhausted"])
 
 
+class WebLiveFastChannelTests(unittest.TestCase):
+    def test_contract_v63_and_web_live_delta_push_and_terminal_frame(self):
+        from covey.app import web_live
+        from covey.app.web_collect import Shared
+        from covey.core import web_sync as core_web_sync
+        from covey.core.jobs import job_key, upsert_job_record
+
+        self.assertEqual(core_web_sync.CONTRACT_VERSION, 63)
+        self.assertIn("stop_and_retry", core_web_sync.KINDS)
+        self.assertIn("stop_and_switch", core_web_sync.KINDS)
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            jkey = job_key("om_live_1", 101)
+            upsert_job_record(
+                state, jkey, job_id=101, message_id="om_live_1", chat_id="oc_owner",
+                topic_id="t" * 32, status="running", backend="agy",
+            )
+            rdir = state / "runs" / jkey
+            rdir.mkdir(parents=True, exist_ok=True)
+            (rdir / "live-state.json").write_text(json.dumps({
+                "v": 1, "job_id": "101", "topic_key": "t" * 32, "turn_seq": 4, "live_seq": 1,
+                "stage": "waiting_ttft", "stage_since": 1000.0, "heartbeat_at": 1001.0,
+                "process_alive": True, "model": "gemini-4-neon", "harness": "agy",
+                "ttft_ms": None, "retry": None, "active_step": None,
+                "reasoning_preview": "", "reasoning_chars": 0,
+                "output_tokens": 0, "tokens_per_sec": 0.0, "context_pct": None, "redacted": False,
+            }), encoding="utf-8")
+            (rdir / "live-text.txt").write_text("你好🚀", encoding="utf-8")
+
+            sent = []
+            client = mock.MagicMock()
+            client.settings.return_value = types.SimpleNamespace(base_url="https://example.test/openapi")
+            client.request.side_effect = lambda m, p, b, **kw: sent.append((m, p, b)) or {"ok": True}
+            runtime = types.SimpleNamespace(
+                access=types.SimpleNamespace(owner_chat=lambda: "oc_owner"),
+                shutdown=threading.Event(),
+                log=lambda msg: None,
+            )
+            env = types.SimpleNamespace(state_dir=state)
+            shared = Shared()
+            shared.live_turn_seq[jkey] = 4
+            now = [10.0]
+            seq_box = [100]
+            live = web_live.WebLive(
+                runtime, env, client, shared,
+                lambda: (seq_box.__setitem__(0, seq_box[0] + 1) or seq_box[0]),
+                clock=lambda: now[0], wall_clock=lambda: 1001.0,
+            )
+
+            # First push: initial stage + full text
+            self.assertEqual(live.push_once(), 1)
+            self.assertEqual(sent[0][0], "POST")
+            self.assertEqual(sent[0][1], "/sync/turn-live")
+            first_item = sent[0][2]["items"][0]
+            self.assertEqual(first_item["turn_seq"], 4)
+            self.assertEqual(first_item["stage"], "waiting_ttft")
+            self.assertEqual(first_item["full_text"], "你好🚀")
+
+            # No change within heartbeat window -> 0 items pushed
+            now[0] += 0.2
+            self.assertEqual(live.push_once(), 0)
+
+            # Append text + change stage -> leading-edge push with exact UTF-16 offset ("你好🚀" = 2 + 2 = 4)
+            (rdir / "live-text.txt").write_text("你好🚀世界", encoding="utf-8")
+            (rdir / "live-state.json").write_text(json.dumps({
+                "v": 1, "job_id": "101", "topic_key": "t" * 32, "turn_seq": 4, "live_seq": 2,
+                "stage": "streaming", "stage_since": 1002.0, "heartbeat_at": 1002.0,
+                "process_alive": True, "ttft_ms": 850, "redacted": False,
+            }), encoding="utf-8")
+            now[0] += 0.2
+            self.assertEqual(live.push_once(), 1)
+            second_item = sent[1][2]["items"][0]
+            self.assertEqual(second_item["stage"], "streaming")
+            self.assertEqual(second_item["delta_text_offset"], 4)
+            self.assertEqual(second_item["delta_text"], "世界")
+
+            # Job ends -> emits one terminal frame with status="done"
+            upsert_job_record(state, jkey, status="done")
+            now[0] += 0.2
+            self.assertEqual(live.push_once(), 1)
+            term_item = sent[2][2]["items"][0]
+            self.assertEqual(term_item["status"], "done")
+            self.assertFalse(term_item["process_alive"])
+            self.assertEqual(live.push_once(), 0)
+
+    def test_web_live_404_auto_downgrade_wakes_upsert_fallback(self):
+        from covey.app import web_live
+        from covey.app.web_collect import Shared
+        from covey.app.web_push_client import WebError
+        from covey.core.jobs import job_key, upsert_job_record
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            jkey = job_key("om_live_404", 102)
+            upsert_job_record(
+                state, jkey, job_id=102, message_id="om_live_404", chat_id="oc_owner",
+                topic_id="t" * 32, status="running",
+            )
+            client = mock.MagicMock()
+            client.settings.return_value = types.SimpleNamespace(base_url="https://old-bff.test/openapi")
+            client.request.side_effect = WebError("not found", status=404)
+            fallback_called = []
+            logs = []
+            runtime = types.SimpleNamespace(
+                access=types.SimpleNamespace(owner_chat=lambda: "oc_owner"),
+                shutdown=threading.Event(),
+                log=logs.append,
+            )
+            live = web_live.WebLive(
+                runtime, types.SimpleNamespace(state_dir=state), client, Shared(),
+                lambda: 1, on_fallback=lambda: fallback_called.append(True),
+            )
+            self.assertEqual(live.push_once(), 0)
+            self.assertEqual(len(fallback_called), 1)
+            # Subsequent ticks skip HTTP while in unsupported cooldown
+            self.assertEqual(live.push_once(), 0)
+            self.assertEqual(client.request.call_count, 1)
+
+    def test_web_live_redacted_never_reads_native_transcript_and_strips_reasoning(self):
+        from covey.app import web_live, web_live_events
+        from covey.app.web_collect import Shared
+        from covey.core.jobs import job_key, upsert_job_record
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            jkey = job_key("om_live_red", 103)
+            upsert_job_record(
+                state, jkey, job_id=103, message_id="om_live_red", chat_id="oc_owner",
+                topic_id="t" * 32, status="running", redaction_enabled=True,
+            )
+            rdir = state / "runs" / jkey
+            rdir.mkdir(parents=True, exist_ok=True)
+            (rdir / "live-state.json").write_text(json.dumps({
+                "v": 1, "stage": "reasoning", "live_seq": 1, "redacted": True,
+                "reasoning_preview": "LEAK_SECRET", "reasoning_chars": 99,
+            }), encoding="utf-8")
+            sent = []
+            client = mock.MagicMock()
+            client.settings.return_value = types.SimpleNamespace(base_url="https://example.test/openapi")
+            client.request.side_effect = lambda m, p, b, **kw: sent.append(b) or {"ok": True}
+            runtime = types.SimpleNamespace(
+                access=types.SimpleNamespace(owner_chat=lambda: "oc_owner"),
+                shutdown=threading.Event(),
+                log=lambda msg: None,
+            )
+            live = web_live.WebLive(runtime, types.SimpleNamespace(state_dir=state), client, Shared(), lambda: 1)
+            with mock.patch.object(web_live_events, "live_events", side_effect=AssertionError("must not read native")):
+                self.assertEqual(live.push_once(), 1)
+            item = sent[0]["items"][0]
+            self.assertTrue(item["redacted"])
+            self.assertEqual(item["reasoning_preview"], "")
+            self.assertEqual(item["reasoning_chars"], 0)
+            self.assertEqual(item["live_stage"]["reasoning_preview"], "")
+
+
+class AtomicStopAndRescueOpsTests(unittest.TestCase):
+    def _make_ops(self, state: Path):
+        from covey.app.web_ops import Ops
+
+        runtime = types.SimpleNamespace(
+            access=types.SimpleNamespace(is_owner=lambda uid: True, owner_chat=lambda: "oc_owner"),
+            owner_open_id="ou_owner",
+            jobs=types.SimpleNamespace(topic_jobs=lambda topic, chat: []),
+            log=lambda msg: None,
+        )
+        env = types.SimpleNamespace(state_dir=state, runtime=runtime, topics=types.SimpleNamespace(apps={}))
+        touched = []
+        ops = Ops(env, hear=None, on_touch=touched.append)
+        return ops, touched
+
+    def test_stop_and_retry_stops_waits_and_resubmits_owner_prompt(self):
+        from covey.core.jobs import job_key, upsert_job_record
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            topic = "a" * 32
+            upsert_job_record(
+                state, job_key("om_prev", 201), job_id=201, message_id="om_prev",
+                chat_id="oc_owner", topic_id=topic, status="running", user_text="请排查登录接口超时",
+            )
+            ops, touched = self._make_ops(state)
+            calls = []
+            with mock.patch.object(ops, "stop", side_effect=lambda *a, **kw: calls.append("stop") or "已停止"), \
+                 mock.patch.object(ops, "_wait_topic_idle", return_value=True), \
+                 mock.patch.object(ops, "say", side_effect=lambda st, ch, row, pl: calls.append(("say", row["op_id"], pl["text"])) or "已提交"):
+                msg = ops.stop_and_retry(
+                    state, "oc_owner",
+                    {"op_id": "op_r1", "kind": "stop_and_retry", "topic_key": topic},
+                    {"job_id": "201", "resend_prompt": True},
+                )
+            self.assertIn("重新提交", msg)
+            self.assertEqual(calls, ["stop", ("say", "op_r1-retry", "请排查登录接口超时")])
+            self.assertEqual(touched, [topic])
+
+    def test_stop_and_switch_stops_switches_and_resends_prompt(self):
+        from covey.app import web_switch
+        from covey.core.jobs import job_key, upsert_job_record
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            topic = "b" * 32
+            upsert_job_record(
+                state, job_key("om_prev2", 202), job_id=202, message_id="om_prev2",
+                chat_id="oc_owner", topic_id=topic, status="running", user_text="继续完成单测",
+            )
+            ops, touched = self._make_ops(state)
+            calls = []
+            with mock.patch.object(ops, "stop", side_effect=lambda *a, **kw: calls.append("stop") or "已停止"), \
+                 mock.patch.object(ops, "_wait_topic_idle", return_value=True), \
+                 mock.patch.object(web_switch, "switch", side_effect=lambda env, oid, ch, tk, pl: calls.append(("switch", pl.get("model"), pl.get("harness"))) or "已换配置"), \
+                 mock.patch.object(ops, "say", side_effect=lambda st, ch, row, pl: calls.append(("say", row["op_id"], pl["text"])) or "已提交"):
+                msg = ops.stop_and_switch(
+                    state, "oc_owner",
+                    {"op_id": "op_s1", "kind": "stop_and_switch", "topic_key": topic},
+                    {"target_harness": "codex", "target_model": "codex:gpt-5.4", "resend_prompt": True, "force": True},
+                )
+            self.assertIn("已换配置", msg)
+            self.assertIn("重新提交", msg)
+            self.assertEqual(calls, ["stop", ("switch", "codex:gpt-5.4", "codex"), ("say", "op_s1-resend", "继续完成单测")])
+            self.assertEqual(touched, [topic])
+
+    def test_stop_and_retry_refuses_resend_when_not_idle_within_timeout(self):
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            topic = "c" * 32
+            ops, _ = self._make_ops(state)
+            with mock.patch.object(ops, "stop", return_value="已请求停止"), \
+                 mock.patch.object(ops, "_wait_topic_idle", return_value=False):
+                with self.assertRaises(ValueError) as ctx:
+                    ops.stop_and_retry(
+                        state, "oc_owner",
+                        {"op_id": "op_r2", "kind": "stop_and_retry", "topic_key": topic},
+                        {"resend_prompt": True},
+                    )
+            self.assertIn("5 秒内尚未完全退出", str(ctx.exception))
+
+
+class FeishuFollowUpFeedbackTests(unittest.TestCase):
+    def test_quick_seconds_default_is_3_and_env_override_works(self):
+        from covey.app import submission
+
+        self.assertEqual(submission.QUICK_SECONDS, 3)
+        self.assertEqual(submission.quick_seconds({}), 3)
+        self.assertEqual(submission.quick_seconds({submission.QUICK_ENV: "7"}), 7)
+        self.assertEqual(submission.quick_seconds({submission.QUICK_ENV: "0"}), 0)
+
+    def test_ordinary_followup_gets_onit_ack_and_clears_on_end_and_cancel(self):
+        from covey.app import butler_reactions, butler_reply
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            messenger = mock.MagicMock()
+            messenger.react.return_value = "rx_1"
+            messenger.reaction_ids.return_value = ["rx_1"]
+            messenger.unreact.return_value = True
+            job = types.SimpleNamespace(
+                job_id=55, message_id="om_followup_1", chat_id="oc_owner",
+                topic_id="d" * 32, card_after=3, card_deferred=True, top_message="",
+            )
+            # 0ms OnIt on ordinary follow-up with deferred card
+            self.assertTrue(butler_reactions.start(messenger, state, "covey", job, lambda m: None))
+            messenger.react.assert_called_with("covey", "om_followup_1", butler_reactions.ON_IT)
+
+            # Clear OnIt on turn end via butler_reply.react_end (ordinary topic, not quiet butler)
+            react_calls = []
+            delivery = types.SimpleNamespace(
+                job=job, ctx=types.SimpleNamespace(state_dir=state),
+                turn=types.SimpleNamespace(status="done", outcome=None),
+                reacted=False, react=lambda j, emoji: react_calls.append((j.job_id, emoji)),
+                runtime=types.SimpleNamespace(log=lambda m: None),
+            )
+            with mock.patch.object(butler_reply.placement, "marked", return_value=False):
+                butler_reply.react_end(delivery)
+            self.assertTrue(delivery.reacted)
+            self.assertEqual(react_calls, [(55, "")])
+
+            # Clear OnIt on cancel before start via unqueue
+            butler_reactions.unqueue(messenger, state, "covey", job, lambda m: None)
+            messenger.unreact.assert_called_with("covey", "om_followup_1", "rx_1")
+
+    def test_held_steps_reveals_card_early_on_reasoning_stage(self):
+        from covey.app import cards
+
+        job = types.SimpleNamespace(
+            tool_trace=types.SimpleNamespace(steps={}, children={}),
+            activity_monitor=types.SimpleNamespace(_stage="reasoning"),
+        )
+        self.assertTrue(cards.held_steps(job))
+        job.activity_monitor._stage = "waiting_ttft"
+        self.assertFalse(cards.held_steps(job))
+
+
+class MaintenanceOrphanReapLoopTests(unittest.TestCase):
+    def test_maintenance_loop_invokes_reap_orphans_on_60s_cadence(self):
+        from covey.core import maintenance
+
+        with tempfile.TemporaryDirectory() as td:
+            shutdown = threading.Event()
+            runtime = types.SimpleNamespace(
+                shutdown=shutdown,
+                jobs=types.SimpleNamespace(busy=lambda: True),
+                log=lambda msg: None,
+            )
+            ctx = types.SimpleNamespace(state_dir=Path(td))
+            reaped_ticks = []
+
+            def _reap():
+                reaped_ticks.append(time.monotonic())
+                if len(reaped_ticks) >= 2:
+                    shutdown.set()
+
+            with mock.patch.object(maintenance, "back_up", side_effect=AssertionError("should not backup")), \
+                 mock.patch.object(maintenance, "last_backup", return_value=time.time()):
+                maintenance.maintenance_loop(runtime, ctx, reap_orphans=_reap, reap_seconds=0.01)
+            self.assertGreaterEqual(len(reaped_ticks), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

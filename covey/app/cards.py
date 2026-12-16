@@ -63,9 +63,12 @@ CARD_RESEND_EVERY = 60.0
 
 
 def held_steps(job) -> bool:
-    """Whether the turn of ``job`` made a step its process panel shows (a tool call, a note, a sub-task)."""
+    """Whether the turn of ``job`` made a step its process panel shows (a tool call, a note, a sub-task, or active thinking)."""
     trace = getattr(job, "tool_trace", None)
-    return bool(getattr(trace, "steps", None) or getattr(trace, "children", None))
+    if getattr(trace, "steps", None) or getattr(trace, "children", None):
+        return True
+    monitor = getattr(job, "activity_monitor", None)
+    return getattr(monitor, "_stage", "") in ("reasoning", "tool_use")
 
 
 def held_due(job) -> bool:

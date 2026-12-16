@@ -48,11 +48,28 @@ def ending(status, routed, refused=False) -> str:
     return FAILED if status == "failed" or refused else ""
 
 
+def followup_ack_message(job) -> str:
+    """Owner's Feishu message (``om_``) for an ordinary topic follow-up whose task card is deferred (``card_after > 0``):
+    gets an immediate 0 ms OnIt reaction so the user never sees a silent gap before card reveal or answer."""
+    try:
+        after = float(job_field(job, "card_after") or 0)
+    except (TypeError, ValueError):
+        return ""
+    if after <= 0 or top_of(job):
+        return ""
+    msg = str(job_field(job, "message_id") or "")
+    return msg if msg.startswith("om_") else ""
+
+
 def start(messenger, state_dir, profile, job, log, again=False) -> bool:
-    """OnIt on the owner's message of the queued ``job``, when it is a quiet one (core/placement.py ``marked``).
+    """OnIt on the owner's message of the queued ``job``, when it is a quiet one (core/placement.py ``marked``) or an
+    ordinary topic follow-up with a deferred card (``followup_ack_message``).
     ``again``: a retry or resume of an earlier turn (app/task_controls.py requeue), whose CrossMark comes off first."""
     if not placement.marked(state_dir, job):
-        return False
+        msg = followup_ack_message(job)
+        if not msg:
+            return False
+        return put(messenger, profile, msg, ON_IT, f"followup job=#{job.job_id}", log)
     message = placement.owner_message(job)
     if not again and HELD.pop(message, None) is not None:
         return True  # 排队中 is on it: OnIt comes when the turn starts (``begin``).
@@ -175,6 +192,8 @@ def unqueue(messenger, state_dir, profile, job, log) -> None:
         take_off(messenger, profile, placement.owner_message(job), QUEUED, f"cancel job=#{job.job_id}", log)
     elif message := top_of(job):
         clear(messenger, profile, message, (QUEUED, ON_IT), f"cancel job=#{job.job_id}", log)
+    elif message := followup_ack_message(job):
+        clear(messenger, profile, message, (ON_IT,), f"cancel job=#{job.job_id}", log)
 
 
 # -- 引用卡片接着说: a topic's message quoted from outside its thread (docs/usage.md) ----------------------------------

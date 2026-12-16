@@ -202,7 +202,7 @@ def _run_changed(path):
         return None
     try:
         latest = max(finished, path.stat().st_mtime)
-        for name in (RUNNER, HANDOFF, WAKE, RUN_DONE, EXIT, LOG, 'live-text.txt', INBOX, ACKS, REQUESTS, REPLIES):
+        for name in (RUNNER, HANDOFF, WAKE, RUN_DONE, EXIT, LOG, 'live-text.txt', 'live-state.json', INBOX, ACKS, REQUESTS, REPLIES):
             try:
                 latest = max(latest, (path / name).lstat().st_mtime)
             except FileNotFoundError:

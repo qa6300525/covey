@@ -199,6 +199,7 @@
 | `app/web_files.py` | 网页上传的附件 (docs/web.md, COVEY_WEB=1 |
 | `app/web_images.py` | The images of a turn on the web page |
 | `app/web_launch.py` | 网页开新话题 (docs/web.md, COVEY_WEB=1 |
+| `app/web_live.py` | 网页工作台实时流快通道 (v63, COVEY_WEB=1): independent `web-live` thread decoupled from `web-push`'s 1 MiB backlog (S6) |
 | `app/web_live_events.py` | 在跑轮次的实时思考与输出流提取: reads Agy transcript and Codex rollout events for live Web Workbench turns |
 | `app/web_local_ops.py` | 网页本机/跨机文件预览、HTML安全渲染打包、远端打开与历史消息编辑重发 |
 | `app/web_login.py` | 网页登录确认: the page's `login` operation becomes a card in the owner's private chat, and the owner's click on it … |

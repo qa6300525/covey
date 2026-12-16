@@ -685,10 +685,21 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
     def maintenance_target(self, ctx):
         """The maintenance thread. Its modules are imported when the thread starts, not when the targets are listed:
         a task runner never lists them, and a test that patches the loop after listing still reaches it."""
-        from covey.app.stale import close_stale_records
+        from covey.app.stale import close_stale_records, reap_orphan_running
+        from covey.core.jobs import job_key
         from covey.core.maintenance import maintenance_loop
+
+        def reap_orphans():
+            with self.runtime.jobs.lock:
+                active = {job_key(j.message_id, j.job_id) for j in self.runtime.jobs.by_id.values()}
+                active.update(str(k) for k in self.runtime.jobs.finishing if k)
+            reaped = reap_orphan_running(ctx.state_dir, active_keys=active)
+            if reaped:
+                self.runtime.log(f"orphan running records reaped count={len(reaped)} keys={','.join(reaped[:5])}")
+
         return maintenance_loop(self.runtime, ctx, close_stale=lambda plan: close_stale_records(self, ctx, plan),
-                                prune_web=lambda: self.proxy.web_login.prune_web_caches(ctx))
+                                prune_web=lambda: self.proxy.web_login.prune_web_caches(ctx),
+                                reap_orphans=reap_orphans)
 
     def connections_target(self, ctx):
         """The event bus watchdog thread, imported when it starts (as ``maintenance_target``)."""

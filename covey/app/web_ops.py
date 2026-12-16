@@ -167,7 +167,9 @@ class Ops:
                        "project_move": self.project_move, "project_expire": self.project_expire,
                        "project_pin": self.project_pin, "project_lane": self.project_lane, "topic_pin": self.topic_pin, "topic_archive": self.topic_archive,
                        "steward_append": self.steward_append,
-                       "stuck_look": self.stuck_look}.get(kind)
+                       "stuck_look": self.stuck_look,
+                       "stop_and_retry": self.stop_and_retry,
+                       "stop_and_switch": self.stop_and_switch}.get(kind)
             if handler is None:
                 raise ValueError(f"不认识的操作：{kind[:20]}")
             chat = self.runtime.access.owner_chat()
@@ -1132,6 +1134,134 @@ class Ops:
         if self.on_touch is not None:
             self.on_touch(topic)
         return "；".join(said)
+
+    # -- v63 atomic long-wait rescue: stop_and_retry & stop_and_switch -----------------------------------------------------
+
+    STOP_WAIT_SECONDS = 5.0
+    STOP_WAIT_POLL = 0.05
+
+    def _capture_owner_prompt(self, state: Path, chat: str, topic: str, job_id=None) -> str:
+        """Read the latest owner prompt for ``topic`` before stopping so retry/switch can re-submit without retyping."""
+        records = topic_job_records(state, topic, chat_id=chat)
+        picked = None
+        want = str(job_id or "").strip()
+        if want:
+            picked = next((r for r in reversed(records) if str(r.get("job_id") or "") == want), None)
+        if picked is None:
+            picked = next((r for r in reversed(records) if r.get("status") in RUNNING), None)
+        if picked is None and records:
+            picked = records[-1]
+        if isinstance(picked, dict):
+            text = str(picked.get("user_text") or "").strip()
+            if text:
+                return text
+        try:
+            hist = topic_file(state, topic).parent / "history.jsonl"
+            if hist.is_file():
+                for line in reversed(hist.read_text(encoding="utf-8", errors="replace").splitlines()):
+                    if not line.strip():
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(entry, dict) and entry.get("role") == "user":
+                        content = str(entry.get("content") or "").strip()
+                        if content:
+                            return content
+        except OSError:
+            pass
+        return ""
+
+    def _wait_topic_idle(self, state: Path, chat: str, topic: str, *, timeout: float | None = None) -> bool:
+        """Wait up to ``timeout`` seconds (default 5s) for the topic's active task to settle after stop."""
+        from covey.app import binding
+        limit = self.STOP_WAIT_SECONDS if timeout is None else float(timeout)
+        deadline = time.monotonic() + max(0.0, limit)
+        while True:
+            live_in_mem = [j for j in self.runtime.jobs.topic_jobs(topic, chat)
+                           if job_stage(j) != "ended" and not getattr(j, "cancelled_before_start", False)]
+            if not live_in_mem and not binding.active_task(self.env.topics, state, topic):
+                return True
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(self.STOP_WAIT_POLL)
+
+    def stop_and_retry(self, state, chat, row, payload) -> str:
+        """v63 atomic rescue: stop the running turn (through JOB_TRANSITIONS), wait <=5s for exit, and resend the
+        owner's previous prompt in the same ``topic:<key>`` lane."""
+        if not self.runtime.access.is_owner(self.runtime.owner_open_id or ""):
+            raise ValueError("只有主人能执行停并重试")
+        topic = str(row.get("topic_key") or "").strip()
+        if not topic:
+            raise ValueError("缺少话题编号")
+        resend = payload.get("resend_prompt", True) is not False
+        prompt_text = self._capture_owner_prompt(state, chat, topic, payload.get("job_id")) if resend else ""
+        try:
+            self.stop(state, chat, row, {})
+        except ValueError as exc:
+            if not (resend and prompt_text):
+                raise
+            self.runtime.log(f"web stop_and_retry stop note topic={topic[:12]}: {exc}")
+        if not self._wait_topic_idle(state, chat, topic):
+            raise ValueError("已请求停止当前轮，但 5 秒内尚未完全退出，请稍候再重试")
+        if not resend:
+            if self.on_touch is not None:
+                self.on_touch(topic)
+            return "已停止当前轮"
+        if not prompt_text:
+            raise ValueError("已停止当前轮，但未找到上一条原话，请在输入框重新发送")
+        retry_row = {**row, "kind": "say", "op_id": f"{row.get('op_id')}-retry"}
+        self.say(state, chat, retry_row, {"text": prompt_text})
+        if self.on_touch is not None:
+            self.on_touch(topic)
+        return "已停止当前轮并保留原话重新提交"
+
+    def stop_and_switch(self, state, chat, row, payload) -> str:
+        """v63 atomic rescue: stop the running turn (through JOB_TRANSITIONS), wait <=5s for exit, switch the topic's
+        harness/model/effort, and optionally re-submit the owner's previous prompt."""
+        from covey.app import web_switch
+        if not self.runtime.access.is_owner(self.runtime.owner_open_id or ""):
+            raise ValueError("只有主人能换配置")
+        topic = str(row.get("topic_key") or "").strip()
+        if not topic:
+            raise ValueError("缺少话题编号")
+        if is_butler_root(topic, chat):
+            raise ValueError("管家的配置在设置的「配置」里改")
+        resend = payload.get("resend_prompt", True) is not False
+        sw_payload = dict(payload)
+        if not sw_payload.get("model") and sw_payload.get("target_model"):
+            sw_payload["model"] = sw_payload["target_model"]
+        if not sw_payload.get("harness") and sw_payload.get("target_harness"):
+            sw_payload["harness"] = sw_payload["target_harness"]
+
+        # Project lead topics keep their dedicated pending-switch + stop-settle flow.
+        if projects.lead_record(state, topic, chat):
+            msg = web_switch.lead_stop_and_switch(
+                self.env, row.get("op_id"), chat, topic, {**sw_payload, "mode": "stop_and_switch", "force": True},
+                stop_fn=lambda: self.stop(state, chat, row, {}),
+            )
+            if self.on_touch is not None:
+                self.on_touch(topic)
+            return msg
+
+        prompt_text = self._capture_owner_prompt(state, chat, topic, payload.get("job_id")) if resend else ""
+        try:
+            self.stop(state, chat, row, {})
+        except ValueError as exc:
+            self.runtime.log(f"web stop_and_switch stop note topic={topic[:12]}: {exc}")
+        if not self._wait_topic_idle(state, chat, topic):
+            raise ValueError("已请求停止当前轮，但 5 秒内尚未完全退出，请稍候后再切换模型")
+        switch_msg = web_switch.switch(self.env, row.get("op_id"), chat, topic, sw_payload)
+        if resend and prompt_text:
+            resend_row = {**row, "kind": "say", "op_id": f"{row.get('op_id')}-resend"}
+            self.say(state, chat, resend_row, {"text": prompt_text})
+            if self.on_touch is not None:
+                self.on_touch(topic)
+            return f"{switch_msg}；已保留原话重新提交"
+        if self.on_touch is not None:
+            self.on_touch(topic)
+        return switch_msg
 
     def stop_collab(self, state, chat, collab_id) -> str:
         """Only the collaboration ``collab_id`` stopped (``Collaboration.stop``): its asks waiting or running and its continuation turn;

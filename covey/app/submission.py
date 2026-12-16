@@ -51,7 +51,7 @@ def steers_on_arrival(job, ahead) -> bool:
 
 # 追问只发答案卡 (docs/cards.md): a topic's follow-up holds its task card back this many seconds at most (``quick_hold``).
 QUICK_ENV = "COVEY_QUICK_ANSWER_SECONDS"
-QUICK_SECONDS = 10
+QUICK_SECONDS = 3
 QUICK_MAX = 120
 
 
