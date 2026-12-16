@@ -27,7 +27,7 @@ import type { LaunchBox } from './launch';
 import { LaunchLine, LaunchNote, LaunchPanel } from './LaunchPanel';
 import { pref, setPref } from './lib';
 import { ComposerSendButton, LiteComposer, type LiteUpgradeEvent } from './LiteComposer';
-import { RichText, type EditHandle, type Trigger } from './RichText';
+import type { EditHandle, Trigger } from './RichText';
 import { mentionAt } from './room';
 import { mentionToken, plainMentions } from './mention';
 import type { MentionAttrs } from './mention';
@@ -36,6 +36,13 @@ import { ThemeLayer } from './ThemeLayer';
 import './composer.css';
 
 const ImageAnnotator = lazy(() => import('./ImageAnnotator'));
+// T379：按需异步加载 TipTap 富文本编辑器（463KB vendor-tiptap 不再同步打进对话路由首屏）
+let richChunkPromise: Promise<{ default: typeof import('./RichText').RichText }> | null = null;
+function loadRichText() {
+  if (!richChunkPromise) richChunkPromise = import('./RichText').then((m) => ({ default: m.RichText }));
+  return richChunkPromise;
+}
+const RichText = lazy(loadRichText);
 
 /** 对话题说一句（发件箱 say）：先进“刚发出”的气泡，结果跟着发件行走。输入框和「继续」这类按钮共用。v20：可带附件（已传完的） */
 export function useSay(topicKey: string): (text: string, baseSeq: number, files?: SayFile[], opts?: { queue?: boolean }) => void {
@@ -118,6 +125,8 @@ export interface ComposerHandle {
   insert: (s: string) => void;
   /** 插一枚 @ 胶囊：给了 range（正在打的“@查询词”）就换掉它，没给就插在光标处；源码模式写成 [@T586](covey-mention:…) 记号 */
   mention: (attrs: MentionAttrs, range?: Trigger) => void;
+  /** 外部命令式写入草稿（如撤回排队消息/退回气泡/移除胶囊），避免父层 Conversation 托管 draft 导致每键重绘 */
+  setText?: (v: string) => void;
 }
 
 /** 大厅和话题页的输入框：上沿多一块（点到谁、由谁汇总、引用哪条、@ 候选）；按键先给 keys（@ 候选的上下键、回车、Esc），它返回 true 就不再往下走 */
@@ -406,11 +415,17 @@ export const Composer: React.FC<{
     caret.current = { start: from + put.length, end: from + put.length };
     localRef.current?.focus();
   };
-  useImperativeHandle(inputRef, () => ({ focus, insert, mention }));
-  const change = (v: string): void => {
-    if (onValue) onValue(v);
-    else setOwn(v);
+  const isControlled: boolean = value !== undefined;
+  const setTextImperative = (v: string): void => {
+    if (!isControlled) setOwn(v);
     setDraft(topicKey, v);
+    onValue?.(v);
+  };
+  useImperativeHandle(inputRef, () => ({ focus, insert, mention, setText: setTextImperative }));
+  const change = (v: string): void => {
+    if (!isControlled) setOwn(v);
+    setDraft(topicKey, v);
+    onValue?.(v);
   };
   const handleLiteUpgrade = (ev: LiteUpgradeEvent): void => {
     if (ev.text !== undefined && ev.text !== text) {
@@ -425,9 +440,10 @@ export const Composer: React.FC<{
     };
     setUpgraded(true);
   };
-  useLayoutEffect(() => {
-    if (isLite || !pendingUpgradeRef.current) return;
+  const flushPendingUpgrade = useCallback((handle: EditHandle | null): void => {
     const pending = pendingUpgradeRef.current;
+    if (!pending) return;
+    if (!source && !handle) return;
     pendingUpgradeRef.current = null;
     if (pending.insertText) {
       if (source) {
@@ -437,12 +453,13 @@ export const Composer: React.FC<{
         caret.current = { start: v.length, end: v.length };
         localRef.current?.focus();
       } else {
-        rich.current?.insert(pending.insertText);
+        handle?.insert(pending.insertText);
       }
       return;
     }
     if (pending.mentionArgs) {
-      mention(pending.mentionArgs.attrs, pending.mentionArgs.range);
+      if (!source && handle) handle.mention(pending.mentionArgs.attrs, pending.mentionArgs.range);
+      else mention(pending.mentionArgs.attrs, pending.mentionArgs.range);
       return;
     }
     if (pending.afterAction === 'at') {
@@ -456,7 +473,7 @@ export const Composer: React.FC<{
           localRef.current.setSelectionRange(pending.caret.start, pending.caret.end);
         }
       } else {
-        rich.current?.focus();
+        handle?.focus();
         if (text) {
           const pos: number = pending.caret?.end ?? text.length;
           const st: SlashTrigger | null = slashAt(text, pos);
@@ -469,7 +486,19 @@ export const Composer: React.FC<{
         }
       }
     }
-  });
+  }, [source, text, route]);
+  const bindRichRef = useCallback((handle: EditHandle | null): void => {
+    rich.current = handle;
+    if (handle && pendingUpgradeRef.current) {
+      flushPendingUpgrade(handle);
+    }
+  }, [flushPendingUpgrade]);
+  useLayoutEffect(() => {
+    if (isLite || !pendingUpgradeRef.current) return;
+    if (source || rich.current) {
+      flushPendingUpgrade(rich.current);
+    }
+  }, [isLite, source, flushPendingUpgrade]);
   const activeHarness: string = fresh
     ? (box?.data.models.find((m) => m.key === box.sel.model)?.harness ?? '')
     : (harness ?? '');
@@ -758,22 +787,37 @@ export const Composer: React.FC<{
   };
   const area = !source ? (
     <div className="cp-richwrap" onPasteCapture={onRichPasteCapture}>
-      <RichText
-        ref={rich}
-        value={text}
-        onChange={change}
-        placeholder={placeholder}
-        onSubmit={submit}
-        onKey={mergedKeys}
-        onTrigger={route?.onTrigger}
-        onSlashTrigger={(t: SlashTrigger | null) => {
-          setSlashTrig(t);
-          if (t) setSlashIdx(0);
-        }}
-        onLayout={syncHeight}
-        onFiles={addFiles}
-        className={big ? 'big' : undefined}
-      />
+      <Suspense
+        fallback={(
+          <textarea
+            value={text}
+            rows={1}
+            placeholder={placeholder}
+            aria-label={placeholder}
+            className={big ? 'big' : undefined}
+            autoFocus={Boolean(pendingUpgradeRef.current?.focus)}
+            onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => change(e.target.value)}
+            onKeyDown={onKeyDown}
+          />
+        )}
+      >
+        <RichText
+          ref={bindRichRef}
+          value={text}
+          onChange={change}
+          placeholder={placeholder}
+          onSubmit={submit}
+          onKey={mergedKeys}
+          onTrigger={route?.onTrigger}
+          onSlashTrigger={(t: SlashTrigger | null) => {
+            setSlashTrig(t);
+            if (t) setSlashIdx(0);
+          }}
+          onLayout={syncHeight}
+          onFiles={addFiles}
+          className={big ? 'big' : undefined}
+        />
+      </Suspense>
     </div>
   ) : (
     <textarea
@@ -977,30 +1021,35 @@ export const Composer: React.FC<{
   ) : null;
   if (isLite) {
     return (
-      <LiteComposer
-        desktop={desktop}
-        placeholder={placeholder}
-        hint={hint}
-        escHint={escHint}
-        extra={extra}
-        config={config}
-        box={box}
-        fresh={fresh}
-        launchOnly={launchOnly}
-        route={route}
-        queuedSlot={queuedSlot}
-        modeToggle={modeToggle}
-        noFiles={noFiles}
-        sendable={sendable}
-        sendLabel={sendLabel}
-        onStop={onStop}
-        stopping={stopping}
-        stopTitle={stopTitle}
-        onSubmit={submit}
-        onFiles={addFiles}
-        onUpArrowRecall={onUpArrowRecall}
-        onUpgrade={handleLiteUpgrade}
-      />
+      <div onPointerEnter={() => { void loadRichText(); }}>
+        <LiteComposer
+          desktop={desktop}
+          placeholder={placeholder}
+          hint={hint}
+          escHint={escHint}
+          extra={extra}
+          config={config}
+          box={box}
+          fresh={fresh}
+          launchOnly={launchOnly}
+          route={route}
+          queuedSlot={queuedSlot}
+          modeToggle={modeToggle}
+          noFiles={noFiles}
+          sendable={sendable}
+          sendLabel={sendLabel}
+          onStop={onStop}
+          stopping={stopping}
+          stopTitle={stopTitle}
+          onSubmit={submit}
+          onFiles={addFiles}
+          onUpArrowRecall={onUpArrowRecall}
+          onUpgrade={(ev: LiteUpgradeEvent) => {
+            void loadRichText();
+            handleLiteUpgrade(ev);
+          }}
+        />
+      </div>
     );
   }
   if (!desktop) {

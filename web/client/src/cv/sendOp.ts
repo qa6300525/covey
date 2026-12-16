@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
-import type { OutboxRequest, OutboxStatus, RoomResponse, SnapshotResponse, TurnsResponse } from '@shared/api.interface';
+import type { OutboxRequest, OutboxResponse, OutboxStatus, RoomResponse, SnapshotResponse, TurnsResponse } from '@shared/api.interface';
 import { fetchOutboxStatus, postOutbox } from '@client/src/api/workbench';
 import { ROOM_KEY, SETTINGS_KEY, SNAPSHOT_KEY, TIDY_KEY, turnsKey } from '@client/src/hooks/use-workbench';
 import { errorText } from '@client/src/lib/workbench-format';
 import { OP_WAIT_MS, opDelay, opWords, type OpPhase } from './opWords';
 import {
   applyOptimistic, expectation, isMemoryPullKey, patchedPulls, pullId, pullPlan, QUIET_MS, QUIET_WAIT_S, quietGap, settle, settleMs, shouldUndo, trackReceipt, undoOptimistic,
-  type Optimistic, type Pull, type TrackDeps, type View,
+  type Optimistic, type Pull, type TrackDeps, type TrackResult, type View,
 } from './opTrack';
 
 /* 发件箱的操作统一从这里发、在这里等回执和拉数据（T647 P1-C2，T765 F1）：说法在 opWords.ts，等法和拉数据的节奏在 opTrack.ts。 */
@@ -141,7 +141,27 @@ function depsFor(qc: QueryClient, body: Pick<OutboxRequest, 'topic_key'>, peer?:
   };
 }
 
-function putOptimistic(qc: QueryClient, body: OutboxRequest): Optimistic | null {
+/** 短操作直接走 POST /api/outbox?wait_ms=2000，将 3 跳 RTT 压成 1 跳（超 2s 退回长轮询 GET） */
+export const SHORT_OP_WAIT_MS = 2000;
+const SHORT_OP_KINDS: ReadonlySet<string> = new Set([
+  'say',
+  'answer',
+  'stop',
+  'switch',
+  'dismiss',
+  'end',
+  'recover',
+  'reopen',
+  'queue_edit',
+  'queue_remove',
+  'queue_steer',
+  'topic_pin',
+  'topic_archive',
+  'project_pin',
+]);
+export const shortOpWaitMs = (kind: string): number => (SHORT_OP_KINDS.has(kind) ? SHORT_OP_WAIT_MS : 0);
+
+export function putOptimistic(qc: QueryClient, body: OutboxRequest): Optimistic | null {
   const box: { mark: Optimistic | null } = { mark: null };
   qc.setQueryData<SnapshotResponse>(SNAPSHOT_KEY, (prev: SnapshotResponse | undefined) => {
     const got = applyOptimistic(prev, body);
@@ -152,19 +172,25 @@ function putOptimistic(qc: QueryClient, body: OutboxRequest): Optimistic | null 
   return box.mark;
 }
 
-function dropOptimistic(qc: QueryClient, mark: Optimistic): void {
+export function dropOptimistic(qc: QueryClient, mark: Optimistic): void {
   qc.setQueryData<SnapshotResponse>(SNAPSHOT_KEY, (prev: SnapshotResponse | undefined) => undoOptimistic(prev, mark) ?? prev);
+}
+
+function toImmediateResult(res: OutboxResponse | undefined): TrackResult | null {
+  if (!res || (res.state !== 'done' && res.state !== 'failed')) return null;
+  return { phase: res.state, message: res.message ?? '' };
 }
 
 export async function trackOp(
   qc: QueryClient,
   body: OutboxRequest,
-  o: { gone?: () => boolean; ms?: number; quiet?: boolean; peer?: string } = {},
+  o: { gone?: () => boolean; ms?: number; quiet?: boolean; peer?: string; initialResult?: OutboxResponse; mark?: Optimistic | null } = {},
 ): Promise<OpResult> {
   const { deps, before } = depsFor(qc, body, o.peer);
   setTracked({ opId: body.op_id, phase: 'waiting', message: '', settled: false, at: Date.now() });
-  const mark: Optimistic | null = putOptimistic(qc, body);
-  const r = await trackReceipt(deps, body.op_id, o.quiet
+  const mark: Optimistic | null = o.mark !== undefined ? o.mark : putOptimistic(qc, body);
+  const immediate: TrackResult | null = toImmediateResult(o.initialResult);
+  const r: TrackResult = immediate ?? await trackReceipt(deps, body.op_id, o.quiet
     ? { ms: o.ms ?? QUIET_MS, gone: o.gone, waitSec: QUIET_WAIT_S, gap: quietGap }
     : { ms: o.ms, gone: o.gone });
   if (mark && shouldUndo(r.phase, !!o.gone?.())) dropOptimistic(qc, mark);
@@ -185,9 +211,10 @@ export async function trackOp(
 }
 
 export function sendQuiet(qc: QueryClient, body: OutboxRequest): void {
+  const mark: Optimistic | null = putOptimistic(qc, body);
   postOutbox(body).then(
-    () => void trackOp(qc, body, { quiet: true }),
-    () => undefined,
+    () => void trackOp(qc, body, { quiet: true, mark }),
+    () => { if (mark) dropOptimistic(qc, mark); },
   );
 }
 
@@ -195,7 +222,7 @@ function isQueryClient(v: unknown): v is QueryClient {
   return !!v && typeof v === 'object' && 'getQueryCache' in v;
 }
 
-/** 发一条操作并等回执；传入 QueryClient 时交给 trackOp 乐观更新与跟踪，否则走 waitOp 兼容旧调用方 */
+/** 发一条操作并等回执；传入 QueryClient 时先 0ms 乐观更新再经 trackOp 跟踪，短操作走 POST?wait_ms=2000 压成 1 跳 RTT */
 export async function sendOp(body: OutboxRequest, qc: QueryClient, onSent?: () => void, gone?: () => boolean, ms?: number, peer?: string): Promise<OpResult>;
 export async function sendOp(body: OutboxRequest, onSent?: () => void, gone?: () => boolean, ms?: number, peer?: string): Promise<OpResult>;
 export async function sendOp(
@@ -212,24 +239,33 @@ export async function sendOp(
     const gone = goneOrMs as (() => boolean) | undefined;
     const ms = msOrPeer as number | undefined;
     const peer = maybePeer;
+    const mark: Optimistic | null = putOptimistic(qc, body);
+    const waitMs: number = shortOpWaitMs(body.kind);
+    let posted: OutboxResponse;
     try {
-      await postOutbox(body, peer ? { peer } : undefined);
+      posted = await postOutbox(body, waitMs > 0 || peer ? { ...(waitMs > 0 ? { waitMs } : {}), ...(peer ? { peer } : {}) } : undefined);
     } catch (e) {
+      if (mark) dropOptimistic(qc, mark);
       return { phase: 'unsent', message: errorText(e) };
     }
     onSent?.();
-    return trackOp(qc, body, { gone, ms, peer });
+    return trackOp(qc, body, { gone, ms, peer, initialResult: posted, mark });
   }
   const onSent = qcOrOnSent;
   const gone = onSentOrGone as (() => boolean) | undefined;
   const ms = goneOrMs as number | undefined;
   const peer = msOrPeer as string | undefined;
+  const waitMs: number = shortOpWaitMs(body.kind);
+  let posted: OutboxResponse;
   try {
-    await postOutbox(body, peer ? { peer } : undefined);
+    posted = await postOutbox(body, waitMs > 0 || peer ? { ...(waitMs > 0 ? { waitMs } : {}), ...(peer ? { peer } : {}) } : undefined);
   } catch (e) {
     return { phase: 'unsent', message: errorText(e) };
   }
   onSent?.();
+  if (posted.state === 'done' || posted.state === 'failed') {
+    return { phase: posted.state, message: posted.message ?? '' };
+  }
   return waitOp(body.op_id, gone, ms, peer);
 }
 

@@ -79,3 +79,31 @@ const ENTITIES: Record<string, string> = { amp: '&', lt: '<', gt: '>', quot: '"'
 export function unescapeHtml(s: string): string {
   return s.includes('&') ? s.replace(/&(amp|lt|gt|quot|apos|#39|#x27|#x2F|#47);/giu, (m: string, k: string) => ENTITIES[k] ?? ENTITIES[k.toLowerCase()] ?? m) : s;
 }
+
+const BASE64_CLEAN_RE = /^[A-Za-z0-9+/]*={0,2}$/u;
+
+/**
+ * 校验并清洗 base64 文本、精确计算原始字节数（T379）：
+ * 直接把合法 base64 传给 PG `decode(..., 'base64')`，避免 Node 侧 `Buffer.from(raw, 'base64').toString('base64')` 往返拷贝。
+ * 返回 `{ b64, bytes }`；非法或超限时返回 `{ b64: '', bytes: 0 | -1 }`（`-1` 表示超限）。
+ */
+export function validateBase64(raw: string, maxBytes: number): { b64: string; bytes: number } {
+  const cleaned: string = raw.replace(/\s+/gu, '');
+  if (!cleaned) return { b64: '', bytes: 0 };
+  // 兼容未补齐 '=' 或标准 base64：长度取 4 的倍数对齐
+  const rem: number = cleaned.length % 4;
+  if (rem === 1) return { b64: '', bytes: 0 };
+  const padded: string = rem === 0 ? cleaned : `${cleaned}${'='.repeat(4 - rem)}`;
+  if (!BASE64_CLEAN_RE.test(padded)) {
+    // 含非标准字符时回退 Node 宽松解码保持 100% 向后兼容
+    const buf: Buffer = Buffer.from(raw, 'base64');
+    if (!buf.length) return { b64: '', bytes: 0 };
+    if (buf.length > maxBytes) return { b64: '', bytes: -1 };
+    return { b64: buf.toString('base64'), bytes: buf.length };
+  }
+  const pad: number = padded.endsWith('==') ? 2 : padded.endsWith('=') ? 1 : 0;
+  const bytes: number = (padded.length / 4) * 3 - pad;
+  if (bytes <= 0) return { b64: '', bytes: 0 };
+  if (bytes > maxBytes) return { b64: '', bytes: -1 };
+  return { b64: padded, bytes };
+}

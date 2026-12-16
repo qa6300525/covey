@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import type { TurnsResponse, TurnView } from '@shared/api.interface';
-import { postOutbox } from '@client/src/api/workbench';
+import { fetchTurns, postOutbox } from '@client/src/api/workbench';
 import { newOpId, SNAPSHOT_KEY, turnsKey } from '@client/src/hooks/use-workbench';
 import { addPending, patchPending, removePending } from '@client/src/lib/conv-store';
 import { errorText } from '@client/src/lib/workbench-format';
@@ -39,14 +39,26 @@ export function useEditResend(topicKey: string, enabled: boolean): {
     // at 和别处的待发气泡一样是毫秒（以前写成了秒，气泡的“发出多久”算错）
     addPending(topicKey, { id: opId, text: editedText, at: Date.now(), baseSeq: Math.max(0, seq - 1), phase: 'sending' });
     try {
-      await postOutbox({ op_id: opId, kind: 'edit_resend', topic_key: topicKey, payload: { seq, text: editedText } });
+      const posted = await postOutbox(
+        { op_id: opId, kind: 'edit_resend', topic_key: topicKey, payload: { seq, text: editedText } },
+        { waitMs: 2000, signal: ctl.signal },
+      );
       patchPending(topicKey, opId, { phase: 'sent' });
-      // 长轮询挂着等回执（sendOp 的 waitOutbox），不再每 350 毫秒问一次
-      const st = await waitOutbox(opId, { ms: 15000, signal: ctl.signal });
+      const st = posted.state === 'done' || posted.state === 'failed'
+        ? { state: posted.state, message: posted.message ?? '' }
+        : await waitOutbox(opId, { ms: 15000, signal: ctl.signal });
       if (ctl.signal.aborted) return;
+      const replaceTurnsAtomically = async (): Promise<void> => {
+        try {
+          const fresh = await fetchTurns(topicKey, null, null, ctl.signal);
+          if (!ctl.signal.aborted) qc.setQueryData<TurnsResponse>(turnsKey(topicKey), fresh);
+        } catch {
+          void qc.invalidateQueries({ queryKey: turnsKey(topicKey) });
+        }
+      };
       if (st?.state === 'done') {
         removePending(topicKey, [opId]);
-        qc.removeQueries({ queryKey: turnsKey(topicKey) });
+        void replaceTurnsAtomically();
         void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
         toast.message(st.message || '已回退并重新开始执行');
         return;
@@ -59,7 +71,7 @@ export function useEditResend(topicKey: string, enabled: boolean): {
         return;
       }
       removePending(topicKey, [opId]);
-      qc.removeQueries({ queryKey: turnsKey(topicKey) });
+      void replaceTurnsAtomically();
       toast.message('已发出回退重发请求，等待 Covey 同步…');
     } catch (err: unknown) {
       removePending(topicKey, [opId]);

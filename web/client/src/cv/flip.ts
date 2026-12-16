@@ -70,7 +70,6 @@ export function useFlip<T extends HTMLElement>(selector: string, enabled = true)
       raf = 0;
       const els: Element[] = pick();
       if (sameOrder(lastEls, els)) {
-        if (!cancelIdle) cancelIdle = whenIdle(remeasure, 1000);
         animate = false;
         return;
       }
@@ -96,7 +95,7 @@ export function useFlip<T extends HTMLElement>(selector: string, enabled = true)
       if (!raf) raf = window.requestAnimationFrame(settle);
     };
     const mo = new MutationObserver(() => later(true));
-    mo.observe(box, { childList: true, subtree: true, characterData: true });
+    mo.observe(box, { childList: true, subtree: true });
     const ro: ResizeObserver | null = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(() => {
       if (!cancelIdle) cancelIdle = whenIdle(remeasure, 1000);
     });

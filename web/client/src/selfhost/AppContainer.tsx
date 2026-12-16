@@ -5,6 +5,8 @@
 import React, { useEffect, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { axiosForBackend, UNAUTHORIZED_EVENT } from './getAxiosForBackend';
+import { primeMe, type WorkbenchMe } from '@client/src/api/workbench';
+import { ME_KEY } from '@client/src/hooks/use-workbench';
 import LoginPage from './LoginPage';
 import './selfhost.css';
 
@@ -20,7 +22,13 @@ const Gated: React.FC<{ children: React.ReactNode }> = ({ children }) => {
     let live = true;
     axiosForBackend
       .get('/api/me')
-      .then(() => live && setGate('in'))
+      .then((res) => {
+        if (!live) return;
+        const me = res.data as WorkbenchMe;
+        primeMe(me);
+        queryClient.setQueryData(ME_KEY, me);
+        setGate('in');
+      })
       .catch((e: unknown) => live && setGate((e as { response?: { status?: number } })?.response?.status === 401 ? 'out' : 'error'));
     const onOut = (): void => setGate('out');
     window.addEventListener(UNAUTHORIZED_EVENT, onOut);

@@ -5,7 +5,7 @@ import { useQueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import type { QueuedInputView } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { newOpId, SNAPSHOT_KEY, turnsKey } from '@client/src/hooks/use-workbench';
+import { newOpId } from '@client/src/hooks/use-workbench';
 import { mergeQueuedInputs } from './composerText';
 import { sendOp, type OpResult } from './sendOp';
 import { opWords } from './opWords';
@@ -115,11 +115,6 @@ export const QueuedTray: React.FC<QueuedTrayProps> = ({
 
   if (!merged.length && !editingGone) return null;
 
-  const refresh = (): void => {
-    void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
-    void qc.invalidateQueries({ queryKey: turnsKey(topicKey) });
-  };
-
   const startEdit = (it: QueuedInputView, forceFullscreen = !desktop): void => {
     setEditingId(it.id);
     setEditingOrigin(it.text);
@@ -172,7 +167,7 @@ export const QueuedTray: React.FC<QueuedTrayProps> = ({
           kind: 'queue_edit',
           topic_key: topicKey,
           payload: { item_id: it.id, text: next },
-        });
+        }, qc);
         if (r.phase !== 'done') {
           setTextOverrides((prev) => {
             const cp = { ...prev };
@@ -183,7 +178,6 @@ export const QueuedTray: React.FC<QueuedTrayProps> = ({
           return;
         }
         toast.message('已更新排队消息');
-        refresh();
       } finally {
         setBusyId((cur) => (cur === it.id ? null : cur));
       }
@@ -200,7 +194,7 @@ export const QueuedTray: React.FC<QueuedTrayProps> = ({
         kind: 'queue_remove',
         topic_key: topicKey,
         payload: { item_id: it.id },
-      });
+      }, qc);
       if (r.phase !== 'done') {
         setHiddenIds((prev) => {
           const next = new Set(prev);
@@ -210,7 +204,6 @@ export const QueuedTray: React.FC<QueuedTrayProps> = ({
         toast.error(opWords(r.phase, r.message));
         return;
       }
-      refresh();
     })();
   };
 
@@ -225,7 +218,7 @@ export const QueuedTray: React.FC<QueuedTrayProps> = ({
         kind: 'queue_steer',
         topic_key: topicKey,
         payload: { item_id: it.id },
-      });
+      }, qc);
       if (r.phase !== 'done') {
         setHiddenIds((prev) => {
           const next = new Set(prev);
@@ -235,7 +228,6 @@ export const QueuedTray: React.FC<QueuedTrayProps> = ({
         toast.error(opWords(r.phase, r.message));
         return;
       }
-      refresh();
     })();
   };
 

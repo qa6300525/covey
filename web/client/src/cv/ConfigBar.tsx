@@ -21,7 +21,7 @@ import {
   topicNodeInfo,
 } from '@client/src/api/peer';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { newOpId, SNAPSHOT_KEY, turnsKey, usePeers, useSettingsForTopic } from '@client/src/hooks/use-workbench';
+import { newOpId, usePeers, useSettingsForTopic } from '@client/src/hooks/use-workbench';
 import { LaunchPanel, type PanelBox } from './LaunchPanel';
 import { HealthDot } from './CustomSelect';
 import { Sheet } from './Sheet';
@@ -267,7 +267,7 @@ export const ConfigBar: React.FC<{
     if (closeAfter) setOpen(false);
     const tip: string | number = toast.loading(what.replace(/^已切换至 /u, '正在切换至 ').replace(/^已更新/u, '正在更新'));
     void (async (): Promise<void> => {
-      const r: OpResult = await sendOp({ op_id: newOpId(), kind: 'switch', topic_key: topicKey, payload: { ...payload } });
+      const r: OpResult = await sendOp({ op_id: newOpId(), kind: 'switch', topic_key: topicKey, payload: { ...payload } }, qc);
       if (r.phase !== 'done') {
         if (r.phase !== 'timeout' && alive.current) {
           setOptimistic(null);
@@ -277,8 +277,6 @@ export const ConfigBar: React.FC<{
         return;
       }
       toast.success(what, { id: tip });
-      void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
-      void qc.invalidateQueries({ queryKey: turnsKey(topicKey) });
     })();
   };
 
@@ -304,7 +302,7 @@ export const ConfigBar: React.FC<{
         : `正在预约下一轮切换至 ${nextModelLabel}…`,
     );
     void (async (): Promise<void> => {
-      const r: OpResult = await sendOp({ op_id: newOpId(), kind: 'switch', topic_key: topicKey, payload: { ...payload } });
+      const r: OpResult = await sendOp({ op_id: newOpId(), kind: 'switch', topic_key: topicKey, payload: { ...payload } }, qc);
       if (!alive.current) return;
       if (r.phase !== 'done') {
         if (r.phase !== 'timeout') {
@@ -322,8 +320,6 @@ export const ConfigBar: React.FC<{
       setSel(null);
       setOpen(false);
       toast.success(plainReceipt(r.message) || (mode === 'stop_and_switch' ? `已请求停止并切换至 ${nextModelLabel}` : `已预约下一轮切换至 ${nextModelLabel}`), { id: tip });
-      void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
-      void qc.invalidateQueries({ queryKey: turnsKey(topicKey) });
     })();
   };
 

@@ -19,7 +19,8 @@ const SettingsPage = lazyRoute(() => import('./cv/Settings'));
 const SearchPage = lazyRoute(() => import('./cv/Search'));
 const UsagePage = lazyRoute(() => import('./cv/UsagePage'));
 const NotFound = lazyRoute(() => import('./pages/NotFound/NotFound'));
-const PAGES: RoutePage[] = [TopicPage, ButlerPage, StewardPage, ProjectPage, ProjectsPage, NewTopicPage, SubagentPage, SettingsPage, SearchPage, UsagePage, NotFound];
+// T379：取消首屏空闲一次性并发拉取全部 11 个路由 chunk，仅温和错峰预取最高频的 2 页，其余路由点击/悬停按需加载
+const HOT_PRELOAD_PAGES: RoutePage[] = [TopicPage, ButlerPage];
 
 /** 直接打开某一页时，它的块在这里就开始取，和快照请求一起走；不等外壳画完、页面挂上才取（那样是串行的） */
 const LANDING: [RegExp, RoutePage][] = [
@@ -41,18 +42,31 @@ const MachineNewRedirect: React.FC = () => {
 };
 
 const RoutesComponent = () => {
-  // 首屏画完、浏览器空下来以后，把别的页的块都取回来（常去的话题、大厅排前面）
+  // 首屏画完、浏览器空下来以后，仅错峰温和预取最高频的 2 个路由（TopicPage / ButlerPage），避免并发下载 11 个 chunk 抢占带宽
   useEffect(() => {
+    const timers: number[] = [];
     const warm = (): void => {
-      for (const p of PAGES) void p.preload();
+      HOT_PRELOAD_PAGES.forEach((p, idx) => {
+        const tid = window.setTimeout(() => {
+          if (typeof document !== 'undefined' && document.hidden) return;
+          void p.preload();
+        }, idx * 600);
+        timers.push(tid);
+      });
     };
     const w = window as Window & { requestIdleCallback?: (fn: () => void, o?: { timeout: number }) => number; cancelIdleCallback?: (id: number) => void };
     if (w.requestIdleCallback) {
       const id: number = w.requestIdleCallback(warm, { timeout: 4000 });
-      return () => w.cancelIdleCallback?.(id);
+      return () => {
+        w.cancelIdleCallback?.(id);
+        timers.forEach((t) => window.clearTimeout(t));
+      };
     }
-    const id: number = window.setTimeout(warm, 1500);
-    return () => window.clearTimeout(id);
+    const id: number = window.setTimeout(warm, 1800);
+    return () => {
+      window.clearTimeout(id);
+      timers.forEach((t) => window.clearTimeout(t));
+    };
   }, []);
   return (
     <Routes>

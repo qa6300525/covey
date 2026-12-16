@@ -20,6 +20,8 @@ export const SCHEMA: string[] = [
   'CREATE INDEX IF NOT EXISTS idx_topics_state ON topics(state)',
   'CREATE INDEX IF NOT EXISTS idx_topics_updated ON topics(updated_at DESC)',
   'CREATE INDEX IF NOT EXISTS idx_topics_number ON topics(number)',
+  "CREATE INDEX IF NOT EXISTS idx_topics_node_updated ON topics ((coalesce(data->>'node', '')), updated_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_topics_subagents_gin ON topics USING gin ((data->'subagents'))",
   `CREATE TABLE IF NOT EXISTS turns (
     key varchar(160) PRIMARY KEY, topic_key varchar(128) NOT NULL, seq integer NOT NULL DEFAULT 0,
     role varchar(16) NOT NULL DEFAULT 'agent', status varchar(16) NOT NULL DEFAULT 'done', body text NOT NULL DEFAULT '',
@@ -27,6 +29,10 @@ export const SCHEMA: string[] = [
   'CREATE INDEX IF NOT EXISTS idx_turns_topic_key ON turns(topic_key, seq)',
   "CREATE INDEX IF NOT EXISTS idx_turns_running ON turns(topic_key, seq DESC) WHERE status = 'running' AND role <> 'owner'",
   'CREATE INDEX IF NOT EXISTS idx_turns_updated_at ON turns(_updated_at)',
+  "CREATE INDEX IF NOT EXISTS idx_turns_node_updated ON turns ((coalesce(data->>'node', '')), _updated_at DESC)",
+  "CREATE INDEX IF NOT EXISTS idx_turns_ended_at ON turns (((data->>'ended_at')::double precision) DESC) WHERE role <> 'owner' AND status IN ('done', 'failed') AND jsonb_typeof(data->'ended_at') = 'number'",
+  "CREATE INDEX IF NOT EXISTS idx_turns_relayed_at ON turns (((data->>'relayed_at')::double precision) DESC) WHERE jsonb_typeof(data->'relayed_at') = 'number'",
+  "CREATE INDEX IF NOT EXISTS idx_turns_message_id ON turns ((data->>'message_id')) WHERE data->>'message_id' IS NOT NULL",
   `CREATE TABLE IF NOT EXISTS questions (
     key varchar(160) PRIMARY KEY, topic_key varchar(128) NOT NULL, turn_key varchar(160), state varchar(16) NOT NULL DEFAULT 'open',
     rev varchar(64) NOT NULL DEFAULT '', data jsonb NOT NULL DEFAULT '{}'::jsonb, _created_at ${TS}, _updated_at ${TS})`,
@@ -45,6 +51,7 @@ export const SCHEMA: string[] = [
   'CREATE INDEX IF NOT EXISTS idx_outbox_kind_seq ON outbox(kind, seq DESC)',
   `CREATE TABLE IF NOT EXISTS sync_state (
     name varchar(64) PRIMARY KEY, value jsonb NOT NULL DEFAULT '{}'::jsonb, _created_at ${TS}, _updated_at ${TS})`,
+  'CREATE INDEX IF NOT EXISTS idx_sync_state_name_pattern ON sync_state (name varchar_pattern_ops)',
   `CREATE TABLE IF NOT EXISTS images (
     id varchar(64) PRIMARY KEY, mime varchar(32) NOT NULL, w integer NOT NULL DEFAULT 0, h integer NOT NULL DEFAULT 0,
     thumb_data bytea, full_data bytea, expires_at timestamptz(3) NOT NULL, _created_at ${TS}, _updated_at ${TS})`,
@@ -62,6 +69,7 @@ export const SCHEMA: string[] = [
     _created_at ${TS}, _updated_at ${TS})`,
   'CREATE INDEX IF NOT EXISTS idx_collabs_integrator ON collabs(integrator)',
   'CREATE INDEX IF NOT EXISTS idx_collabs_updated ON collabs(updated_at DESC)',
+  "CREATE INDEX IF NOT EXISTS idx_collabs_helpers_gin ON collabs USING gin ((data->'helpers'))",
   // 登录：飞书点“允许”换一个浏览器会话。state：pending、approved、denied、used；库里只存令牌的 sha256
   `CREATE TABLE IF NOT EXISTS login_requests (
     id varchar(32) PRIMARY KEY, code varchar(8) NOT NULL, state varchar(12) NOT NULL DEFAULT 'pending',

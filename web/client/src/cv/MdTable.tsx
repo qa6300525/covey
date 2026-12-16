@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Check, Copy, Maximize2, X } from 'lucide-react';
 import { toast } from 'sonner';
+import { observeResize } from './feedWindow';
 import './table.css';
 
 export interface TableSize {
@@ -123,6 +124,7 @@ export const MdTable: React.FC<{ children?: React.ReactNode }> = React.memo(func
   const [copied, setCopied] = useState<boolean>(false);
   const [open, setOpen] = useState<boolean>(false);
   const copyTimer = useRef<number>(0);
+  const scrollRaf = useRef<number>(0);
 
   const measure = useCallback((): void => {
     const el: HTMLDivElement | null = box.current;
@@ -131,6 +133,14 @@ export const MdTable: React.FC<{ children?: React.ReactNode }> = React.memo(func
     const r: boolean = el.scrollLeft + el.clientWidth < el.scrollWidth - 2;
     setEdge((x) => (x.l === l && x.r === r ? x : { l, r }));
   }, []);
+
+  const onTableScroll = useCallback((): void => {
+    if (scrollRaf.current) return;
+    scrollRaf.current = window.requestAnimationFrame(() => {
+      scrollRaf.current = 0;
+      measure();
+    });
+  }, [measure]);
 
   const syncSize = useCallback((): void => {
     const next: TableSize | null = measureTableSize(tableRef.current);
@@ -144,17 +154,21 @@ export const MdTable: React.FC<{ children?: React.ReactNode }> = React.memo(func
     syncSize();
     const el: HTMLDivElement | null = box.current;
     if (!el || typeof ResizeObserver === 'undefined') return undefined;
-    const ro = new ResizeObserver(() => {
+    const onResize = (): void => {
       measure();
       syncSize();
-    });
-    ro.observe(el);
-    if (el.firstElementChild) ro.observe(el.firstElementChild);
-    return () => ro.disconnect();
+    };
+    const offEl = observeResize(el, onResize);
+    const offChild = el.firstElementChild ? observeResize(el.firstElementChild, onResize) : null;
+    return () => {
+      offEl();
+      offChild?.();
+    };
   }, [measure, syncSize, children]);
 
   useEffect(() => () => {
     if (copyTimer.current) window.clearTimeout(copyTimer.current);
+    if (scrollRaf.current) window.cancelAnimationFrame(scrollRaf.current);
   }, []);
 
   const handleCopy = (e: React.MouseEvent): void => {
@@ -205,7 +219,7 @@ export const MdTable: React.FC<{ children?: React.ReactNode }> = React.memo(func
         </span>
       </div>
       <div className={`mdt-wrap${edge.l ? ' l' : ''}${edge.r ? ' r' : ''}`}>
-        <div className="mdt-scroll" ref={box} onScroll={measure}>
+        <div className="mdt-scroll" ref={box} onScroll={onTableScroll}>
           <table ref={tableRef}>{children}</table>
         </div>
       </div>

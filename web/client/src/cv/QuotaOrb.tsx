@@ -504,25 +504,50 @@ export const QuotaOrb: React.FC = () => {
     const startY = e.clientY;
     const initTop = pos.top;
     movedRef.current = false;
+    let dragStarted = false;
+    let raf = 0;
+    let latestTop = initTop;
+    let latestSide: 'left' | 'right' = pos.side;
+
+    const applyDomPos = (): void => {
+      raf = 0;
+      const el = anchorRef.current;
+      if (!el) return;
+      el.style.top = `${latestTop}px`;
+      if (latestSide === 'left') {
+        el.style.left = `${desktop ? 14 : 10}px`;
+        el.style.right = '';
+      } else {
+        el.style.right = `${desktop ? 16 : 10}px`;
+        el.style.left = '';
+      }
+    };
 
     const onMove = (ev: PointerEvent): void => {
       const dx = ev.clientX - startX;
       const dy = ev.clientY - startY;
       if (!movedRef.current && Math.hypot(dx, dy) < 6) return;
       movedRef.current = true;
-      setDragging(true);
-      setHovered(false);
+      if (!dragStarted) {
+        dragStarted = true;
+        setDragging(true);
+        setHovered(false);
+      }
       const vh = window.innerHeight || 800;
       const vw = window.innerWidth || 1200;
-      const nextTop = Math.max(12, Math.min(vh - 60, initTop + dy));
-      const nextSide: 'left' | 'right' = ev.clientX < vw / 2 ? 'left' : 'right';
-      setPos({ side: nextSide, top: nextTop });
+      latestTop = Math.max(12, Math.min(vh - 60, initTop + dy));
+      latestSide = ev.clientX < vw / 2 ? 'left' : 'right';
+      if (!raf) raf = window.requestAnimationFrame(applyDomPos);
     };
 
     const onUp = (ev: PointerEvent): void => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
+      if (raf) {
+        window.cancelAnimationFrame(raf);
+        raf = 0;
+      }
       if (movedRef.current) {
         const vh = window.innerHeight || 800;
         const vw = window.innerWidth || 1200;

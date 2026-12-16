@@ -120,10 +120,10 @@ test('字体防抖 CLS 与中文引号：font-display:optional、index.html prel
     assert.doesNotMatch(ff, /font-display\s*:\s*swap/u, '不得再使用 font-display: swap');
   }
 
-  assert.match(
+  assert.doesNotMatch(
     html,
-    /<link\s+rel="preload"\s+href="\/client\/src\/cv\/fonts\/inter-latin-wght-normal\.woff2"\s+as="font"\s+type="font\/woff2"\s+crossorigin>/u,
-    'index.html 需预加载 Inter woff2 字体',
+    /<link\s+rel="preload"\s+href="[^"]*inter-latin-wght-normal\.woff2"/u,
+    '系统字体已排在 Inter 之前，index.html 不应白白预加载 47KB Inter woff2（T379）',
   );
   assert.match(html, /<link\s+rel="manifest"\s+href="\{\{publicBase\}\}\/manifest\.webmanifest"\s+crossorigin="use-credentials">/u, '必须保留 manifest 链接');
   assert.match(html, /<title>Covey · 我的 AI 团队<\/title>/u, '必须保留默认标题');

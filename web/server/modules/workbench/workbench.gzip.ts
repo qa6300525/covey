@@ -171,14 +171,15 @@ function requestPath(req: Request): string {
   return q >= 0 ? raw.slice(0, q) : raw;
 }
 
+const OPENAPI_BINARY_RE = /^\/openapi\/(?:selfhost\/backup(?:\/|$)|(?:node\/[^/]+\/)?sync\/(?:upload|image)(?:\/|$))/u;
+
 function matchBypassNormalized(rel: string): boolean {
   return (
     rel === '/api/__platform__' ||
     rel.startsWith('/api/__platform__/') ||
     rel === '/api/uploads' ||
     rel.startsWith('/api/uploads/') ||
-    rel === '/openapi' ||
-    rel.startsWith('/openapi/')
+    OPENAPI_BINARY_RE.test(rel)
   );
 }
 

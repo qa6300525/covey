@@ -26,7 +26,35 @@ interface CacheEntry {
   data: FilePreviewData;
 }
 const PREVIEW_CACHE = new Map<string, CacheEntry>();
-const CACHE_TTL_MS = 30000;
+const CACHE_TTL_MS = 120_000;
+const CACHE_MAX = 20;
+/** 超过此行数的纯文本/源码启用滑窗虚拟滚动与按视口切片高亮，避免 200KB 大文件阻塞主线程 */
+const VIRTUAL_THRESHOLD = 260;
+const EST_LINE_H = 22;
+const VIRTUAL_OVERSCAN = 30;
+
+function readPreviewCache(path: string): FilePreviewData | null {
+  const hit = PREVIEW_CACHE.get(path);
+  if (!hit) return null;
+  if (Date.now() - hit.at >= CACHE_TTL_MS) {
+    PREVIEW_CACHE.delete(path);
+    return null;
+  }
+  // LRU 刷新访问顺序
+  PREVIEW_CACHE.delete(path);
+  PREVIEW_CACHE.set(path, hit);
+  return hit.data;
+}
+
+function writePreviewCache(path: string, data: FilePreviewData): void {
+  PREVIEW_CACHE.delete(path);
+  PREVIEW_CACHE.set(path, { at: Date.now(), data });
+  while (PREVIEW_CACHE.size > CACHE_MAX) {
+    const oldest = PREVIEW_CACHE.keys().next().value;
+    if (oldest !== undefined) PREVIEW_CACHE.delete(oldest);
+    else break;
+  }
+}
 
 function fmtBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -71,10 +99,10 @@ export const FilePreviewDrawer: React.FC = () => {
     abortRef.current = ctrl;
     setErr('');
     setSourceMode(!!t.lineStart);
-    const cached = !bypassCache ? PREVIEW_CACHE.get(t.path) : undefined;
-    if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
-      setData(cached.data);
-      setWide(cached.data.kind === 'html');
+    const cached = !bypassCache ? readPreviewCache(t.path) : null;
+    if (cached) {
+      setData(cached);
+      setWide(cached.kind === 'html');
       setLoading(false);
       return;
     }
@@ -98,7 +126,7 @@ export const FilePreviewDrawer: React.FC = () => {
             content_b64: undefined,
           };
         }
-        PREVIEW_CACHE.set(t.path, { at: Date.now(), data: parsed });
+        writePreviewCache(t.path, parsed);
         setData(parsed);
         setWide(parsed.kind === 'html');
       }
@@ -142,19 +170,77 @@ export const FilePreviewDrawer: React.FC = () => {
     (data?.kind === 'text' && (!canToggleSource || sourceMode)) ||
     (data?.kind === 'html' && sourceMode);
 
-  // 定位并高亮目标行号
+  const lines: string[] = useMemo(
+    () => (showingCode && data?.content !== undefined ? data.content.split('\n') : []),
+    [showingCode, data?.content],
+  );
+  const virtualized: boolean = showingCode && lines.length > VIRTUAL_THRESHOLD;
+  const [winRange, setWinRange] = useState<{ start: number; end: number }>({ start: 0, end: 140 });
+  const scrollRafRef = useRef<number>(0);
+
+  const syncWindow = useCallback((): void => {
+    if (!virtualized) return;
+    const el = bodyRef.current;
+    if (!el) return;
+    const vh = el.clientHeight || 720;
+    const top = Math.max(0, el.scrollTop - 48);
+    const first = Math.max(0, Math.floor(top / EST_LINE_H) - VIRTUAL_OVERSCAN);
+    const visibleCount = Math.ceil(vh / EST_LINE_H) + VIRTUAL_OVERSCAN * 2;
+    const last = Math.min(lines.length, first + Math.max(100, visibleCount));
+    setWinRange((prev) => (prev.start === first && prev.end === last ? prev : { start: first, end: last }));
+  }, [virtualized, lines.length]);
+
+  useEffect(() => {
+    if (!virtualized) return undefined;
+    if (target?.lineStart) {
+      const idx = Math.max(0, Math.min(lines.length - 1, target.lineStart - 1));
+      const start = Math.max(0, idx - VIRTUAL_OVERSCAN);
+      const end = Math.min(lines.length, start + 120);
+      setWinRange({ start, end });
+    } else {
+      setWinRange({ start: 0, end: Math.min(lines.length, 140) });
+    }
+    return () => {
+      if (scrollRafRef.current) {
+        window.cancelAnimationFrame(scrollRafRef.current);
+        scrollRafRef.current = 0;
+      }
+    };
+  }, [virtualized, lines.length, target?.path, target?.lineStart]);
+
+  const onBodyScroll = useCallback((): void => {
+    if (!virtualized) return;
+    if (scrollRafRef.current) return;
+    scrollRafRef.current = window.requestAnimationFrame(() => {
+      scrollRafRef.current = 0;
+      syncWindow();
+    });
+  }, [virtualized, syncWindow]);
+
+  // 定位并高亮目标行号（大文件先滚到估算位置触发视口切片挂载，再精确定位）
   useEffect(() => {
     if (!target?.lineStart || !showingCode) return;
     const lineNum: number = target.lineStart;
+    const bodyEl = bodyRef.current;
+    if (virtualized && bodyEl) {
+      const approxTop = Math.max(0, (lineNum - 1) * EST_LINE_H - (bodyEl.clientHeight || 600) / 2);
+      bodyEl.scrollTop = approxTop;
+    }
     window.requestAnimationFrame(() => {
       const el = bodyRef.current?.querySelector(`[data-fline="${lineNum}"]`);
       if (el instanceof HTMLElement) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
     });
-  }, [target, data, showingCode]);
+  }, [target, data, showingCode, virtualized]);
 
-  const codeText: string = showingCode ? (data?.content ?? '') : '';
+  const sliceStart: number = virtualized ? Math.min(winRange.start, lines.length) : 0;
+  const sliceEnd: number = virtualized ? Math.min(winRange.end, lines.length) : lines.length;
+  const codeText: string = useMemo(() => {
+    if (!showingCode || !lines.length) return '';
+    return virtualized ? lines.slice(sliceStart, sliceEnd).join('\n') : (data?.content ?? '');
+  }, [showingCode, virtualized, lines, sliceStart, sliceEnd, data?.content]);
   const codeLang: string = showingCode && data ? data.ext.replace(/^\./u, '').toLowerCase() : '';
   const hlHtml: string | null = useHighlight(codeText, codeLang);
+  const hlLines: string[] | null = useMemo(() => (hlHtml === null ? null : splitHighlightedLines(hlHtml)), [hlHtml]);
   const sandboxedHtml: string = useMemo(
     () => (isHtml && !sourceMode && data?.content !== undefined ? buildSandboxedHtml(data.content) : ''),
     [isHtml, sourceMode, data?.content],
@@ -202,8 +288,9 @@ export const FilePreviewDrawer: React.FC = () => {
     }
   };
 
-  const lines: string[] = showingCode && data?.content !== undefined ? data.content.split('\n') : [];
-  const hlLines: string[] | null = hlHtml === null ? null : splitHighlightedLines(hlHtml);
+  const visibleLines: string[] = virtualized ? lines.slice(sliceStart, sliceEnd) : lines;
+  const topSpacerPx: number = virtualized ? sliceStart * EST_LINE_H : 0;
+  const bottomSpacerPx: number = virtualized ? Math.max(0, (lines.length - sliceEnd) * EST_LINE_H) : 0;
 
   return (
     <div className="fp-backdrop" role="dialog" aria-modal="true" aria-label={`预览 ${displayName}`} onClick={closeFilePreview}>
@@ -259,7 +346,7 @@ export const FilePreviewDrawer: React.FC = () => {
           </div>
         </div>
 
-        <div className={`fp-body${isHtml && !sourceMode ? ' fp-body-html' : ''}`} ref={bodyRef}>
+        <div className={`fp-body${isHtml && !sourceMode ? ' fp-body-html' : ''}`} ref={bodyRef} onScroll={onBodyScroll}>
           {loading ? (
             <div className="fp-state">
               <RefreshCw className="spin" />
@@ -362,20 +449,23 @@ export const FilePreviewDrawer: React.FC = () => {
                     </button>
                   </div>
                   <div className="fp-lines" role="region" aria-label="文件内容">
-                    {lines.map((line: string, idx: number) => {
+                    {topSpacerPx > 0 ? <div aria-hidden="true" style={{ height: topSpacerPx }} /> : null}
+                    {visibleLines.map((line: string, offset: number) => {
+                      const idx: number = sliceStart + offset;
                       const n: number = idx + 1;
                       const hl: boolean = !!target.lineStart && n >= target.lineStart && n <= (target.lineEnd ?? target.lineStart);
                       return (
                         <div key={n} data-fline={n} className={`fp-line${hl ? ' hl' : ''}`}>
                           <span className="fp-ln">{n}</span>
-                          {hlLines ? (
-                            <span className="fp-tx hljs" dangerouslySetInnerHTML={{ __html: hlLines[idx] || ' ' }} />
+                          {hlLines && hlLines[offset] !== undefined ? (
+                            <span className="fp-tx hljs" dangerouslySetInnerHTML={{ __html: hlLines[offset] || ' ' }} />
                           ) : (
                             <span className="fp-tx">{line || ' '}</span>
                           )}
                         </div>
                       );
                     })}
+                    {bottomSpacerPx > 0 ? <div aria-hidden="true" style={{ height: bottomSpacerPx }} /> : null}
                   </div>
                 </div>
               )}

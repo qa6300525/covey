@@ -1,8 +1,9 @@
-import { BadRequestException, Inject, Injectable } from '@nestjs/common';
+import { BadRequestException, Inject, Injectable, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { DRIZZLE_DATABASE, type PostgresJsDatabase } from '@lark-apaas/fullstack-nestjs-core';
 import { randomBytes } from 'crypto';
 import { sql } from 'drizzle-orm';
 import { asRows, nodeName, num, obj, str } from './workbench.util';
+import { WorkbenchWakeService } from './workbench.wake.service';
 
 /**
  * 远端执行中转（阶段一解耦：大脑在 Mac / 执行环境在 win-pc 等节点）。
@@ -20,6 +21,7 @@ const CALL_TTL_MS = 10 * 60 * 1000;
 const ONLINE_WINDOW_MS = 60 * 1000;
 const SWEEP_INTERVAL_MS = 5 * 60 * 1000;
 const MULTI_POD_POLL_MS = 400;
+const PG_NOTIFY_POLL_MS = 2500;
 const MAX_WAIT_MS = 30_000;
 const MAX_PAYLOAD_BYTES = 700 * 1024;
 
@@ -82,12 +84,33 @@ function assertPayloadSize(payload: unknown): string {
 }
 
 @Injectable()
-export class WorkbenchExecService {
+export class WorkbenchExecService implements OnModuleInit, OnModuleDestroy {
   private lastSweep = 0;
   private readonly nodeWaiters = new Map<string, Set<() => void>>();
   private readonly callWaiters = new Map<string, Set<() => void>>();
+  private offWake: (() => void) | null = null;
 
-  constructor(@Inject(DRIZZLE_DATABASE) private readonly db: PostgresJsDatabase) {}
+  constructor(
+    @Inject(DRIZZLE_DATABASE) private readonly db: PostgresJsDatabase,
+    @Optional() private readonly wake?: WorkbenchWakeService,
+  ) {}
+
+  onModuleInit(): void {
+    if (!this.wake) return;
+    this.offWake = this.wake.onExecWake((ev) => {
+      if (ev.kind === 'node') this.notify(this.nodeWaiters, ev.key);
+      else this.notify(this.callWaiters, ev.key);
+    });
+  }
+
+  onModuleDestroy(): void {
+    this.offWake?.();
+    this.offWake = null;
+  }
+
+  private pollSliceMs(): number {
+    return this.wake?.isCrossPodActive() ? PG_NOTIFY_POLL_MS : MULTI_POD_POLL_MS;
+  }
 
   private notify(map: Map<string, Set<() => void>>, key: string): void {
     const set = map.get(key);
@@ -199,6 +222,7 @@ export class WorkbenchExecService {
     const key = `${CALL_PREFIX}${callId}`;
     await this.db.execute(sql`insert into sync_state(name, value) values (${key}, ${text}::jsonb)`);
     this.notify(this.nodeWaiters, node);
+    this.wake?.notifyExec('node', node);
     await this.maybeSweep(now);
     return { ok: true, call_id: callId };
   }
@@ -258,7 +282,7 @@ export class WorkbenchExecService {
       if (rem <= 0 || signal?.aborted) {
         return { ok: true, call: null };
       }
-      await this.waitOnce(this.nodeWaiters, node, Math.min(rem, MULTI_POD_POLL_MS), signal);
+      await this.waitOnce(this.nodeWaiters, node, Math.min(rem, this.pollSliceMs()), signal);
     }
   }
 
@@ -293,6 +317,7 @@ export class WorkbenchExecService {
     const text: string = assertPayloadSize(updated);
     await this.db.execute(sql`update sync_state set value = ${text}::jsonb, _updated_at = now() where name = ${key}`);
     this.notify(this.callWaiters, callId);
+    this.wake?.notifyExec('call', callId);
     return { ok: true };
   }
 
@@ -327,7 +352,7 @@ export class WorkbenchExecService {
       if (rem <= 0 || signal?.aborted) {
         return { ok: true, call_id: callId, status: rec.status };
       }
-      await this.waitOnce(this.callWaiters, callId, Math.min(rem, MULTI_POD_POLL_MS), signal);
+      await this.waitOnce(this.callWaiters, callId, Math.min(rem, this.pollSliceMs()), signal);
     }
   }
 
@@ -349,6 +374,7 @@ export class WorkbenchExecService {
       const text: string = JSON.stringify(updated);
       await this.db.execute(sql`update sync_state set value = ${text}::jsonb, _updated_at = now() where name = ${key}`);
       this.notify(this.callWaiters, callId);
+      this.wake?.notifyExec('call', callId);
     }
     return { ok: true };
   }

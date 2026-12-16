@@ -1,4 +1,5 @@
 import { Injectable, Inject, NotFoundException, BadRequestException, ConflictException, Optional } from '@nestjs/common';
+import { createHash } from 'crypto';
 import { DRIZZLE_DATABASE, type PostgresJsDatabase } from '@lark-apaas/fullstack-nestjs-core';
 import { sql } from 'drizzle-orm';
 import {
@@ -153,9 +154,15 @@ const OWN_TURN = sql.raw(`coalesce(u.data->'collab'->>'role', '') <> 'helper'`);
 /** 快照用的话题一行：每个话题带最新一轮（lateral + 索引 (topic_key, seq)），正文只取前 600 字。
  * 截正文一律先 `body || ''`：PostgreSQL 17.5 对压缩存放（TOAST）的长中文直接 left()/substring() 只解压一段，
  * 段尾切在汉字中间就报 22021“invalid byte sequence”，整条查询失败（2026-11-18 现网首推后整页 500）。 */
-const SNAP_TOPICS = sql`select t.key, t.number, t.title, t.project_key, t.state, t.unseen, t.updated_at,
+const SNAP_TOPICS_COLS = sql`t.key, t.number, t.title, t.project_key, t.state, t.unseen, t.updated_at,
   coalesce(nullif(t.data->>'kind', ''), 'topic') as kind, t.data->>'node' as node, t.data->>'harness' as harness, t.data->>'model' as model,
-  t.data->>'model_name' as model_name, t.data->>'workspace' as workspace, left(l.body || '', 600) as latest, l.role as latest_role, l.status as latest_status, l.lkey as latest_key, l.ljob as latest_job, l.failure as latest_failure,
+  t.data->>'model_name' as model_name, t.data->>'workspace' as workspace,
+  case when t.data ? '_latest_preview' then t.data->'_latest_preview'->>'body' else left(l.body || '', 600) end as latest,
+  case when t.data ? '_latest_preview' then t.data->'_latest_preview'->>'role' else l.role end as latest_role,
+  case when t.data ? '_latest_preview' then t.data->'_latest_preview'->>'status' else l.status end as latest_status,
+  case when t.data ? '_latest_preview' then t.data->'_latest_preview'->>'key' else l.lkey end as latest_key,
+  case when t.data ? '_latest_preview' then t.data->'_latest_preview'->>'job_id' else l.ljob end as latest_job,
+  case when t.data ? '_latest_preview' then t.data->'_latest_preview'->'failure' else l.failure end as latest_failure,
   t.data->>'round' as round,
   case when jsonb_typeof(t.data->'started_at') = 'number' then (t.data->>'started_at')::float8 end as started_at,
   t.data->'context' as context, t.data->'gist' as gist, t.data->'progress' as progress, t.data->>'tone' as tone, t.data->>'board' as board,
@@ -163,15 +170,18 @@ const SNAP_TOPICS = sql`select t.key, t.number, t.title, t.project_key, t.state,
   case when jsonb_typeof(t.data->'pinned_at') = 'number' then (t.data->>'pinned_at')::float8 end as pinned_at,
   (t.data->>'archived') = 'true' as c_archived,
   case when jsonb_typeof(t.data->'archived_at') = 'number' then (t.data->>'archived_at')::float8 end as archived_at,
-  t.data->'revisit' as revisit, t.data->'owner_send' as owner_send, t.data->'session' as session, t.data->'subagents' as subagents, t.data->'councils' as councils, t.data->'queued_inputs' as queued_inputs, r.data as rdata
-  from topics t left join lateral (
+  t.data->'revisit' as revisit, t.data->'owner_send' as owner_send, t.data->'session' as session, t.data->'subagents' as subagents, t.data->'councils' as councils, t.data->'queued_inputs' as queued_inputs, r.data as rdata`;
+
+const SNAP_TOPICS_FROM = sql`from topics t left join lateral (
     select ${SHOWN} as body, role, status, u.key as lkey, u.data->>'job_id' as ljob, u.data->'failure' as failure from turns u where u.topic_key = t.key and ${OWN_TURN}
       order by u.seq desc limit 1
-  ) l on true
+  ) l on not (t.data ? '_latest_preview')
   left join lateral (
     select data from turns w where w.topic_key = t.key and w.status = 'running' and w.role <> 'owner'
       order by w.seq desc limit 1
   ) r on (t.state = '在做' or t.data->>'tone' in ('running', 'stuck'))`;
+
+const SNAP_TOPICS = sql`select ${SNAP_TOPICS_COLS} ${SNAP_TOPICS_FROM}`;
 
 /** 这一行属于哪台机器（data.node，主节点没有）：alias 是表别名 */
 const onNode = (alias: 't' | 'q' | 'u' | 'a' | 'p', node: string) => sql`coalesce(${sql.raw(alias)}.data->>'node', '') = ${node}`;
@@ -787,20 +797,97 @@ export class WorkbenchQueryService {
     return { ...t, unseen: false, ...(t.tone === 'result' ? { tone: 'done' } : {}) };
   }
 
-  /** 侧栏、看板、专项页的列表都从这里来：几条 SQL 并行，一次返回 */
+  /** 单条 SQL 合并读取 3 条网页哨兵行（归档、重命名、已读水位），替代 3 次独立点查 */
+  private async readWebSentinels(): Promise<{
+    archState: { legacy: Set<string>; overrides: Record<string, { archived: boolean; at: number }> };
+    titleMap: Record<string, string>;
+    seenMap: Record<string, number>;
+  }> {
+    const res = await this.db.execute(
+      sql`select op_id, payload from outbox where op_id in ('web-archived-topics', 'web-topic-titles', 'web-seen-topics')`,
+    );
+    const byId = new Map<string, unknown>();
+    for (const r of asRows<{ op_id: string; payload: unknown }>(res)) byId.set(r.op_id, r.payload);
+    // 1) archiveState
+    const ap = obj(byId.get('web-archived-topics'));
+    const keys = arr<unknown>(ap.keys).filter((k: unknown): k is string => typeof k === 'string' && !!k);
+    const rawOverrides = obj(ap.overrides);
+    const nowSec: number = Date.now() / 1000;
+    const overrides: Record<string, { archived: boolean; at: number }> = {};
+    for (const [k, v] of Object.entries(rawOverrides)) {
+      const d = obj(v);
+      const at = typeof d.at === 'number' && Number.isFinite(d.at) ? d.at : 0;
+      if (typeof d.archived === 'boolean' && at > 0 && nowSec - at < 25) {
+        overrides[k] = { archived: d.archived, at };
+      }
+    }
+    // 2) customTitles
+    const rawTitles = obj(obj(byId.get('web-topic-titles')).titles);
+    const titleMap: Record<string, string> = {};
+    for (const [k, v] of Object.entries(rawTitles)) {
+      if (typeof v === 'string' && v.trim()) titleMap[k] = v.trim();
+    }
+    // 3) seenWatermarks
+    const rawSeen = obj(obj(byId.get('web-seen-topics')).seen);
+    const seenMap: Record<string, number> = {};
+    for (const [k, v] of Object.entries(rawSeen)) {
+      if (typeof v === 'number' && Number.isFinite(v) && v > 0) seenMap[k] = v;
+    }
+    return { archState: { legacy: new Set<string>(keys), overrides }, titleMap, seenMap };
+  }
+
+  /** 单条 SQL 合并读取 snapshot 所需的 sync_state（last_sync / asks / settings），3 SQL -> 1 SQL */
+  private async readSnapshotStates(node: string): Promise<{
+    syncedAt: string | null;
+    asks: Record<string, unknown> | null;
+    settingsSnap: Record<string, unknown> | null;
+  }> {
+    const syncName = nodeStateName('last_sync', node);
+    const asksName = nodeStateName('asks', node);
+    const settingsName = nodeStateName('settings', node);
+    const res = await this.db.execute(
+      sql`select name, value from sync_state where name in (${syncName}, ${asksName}, ${settingsName})`,
+    );
+    const byName = new Map<string, Record<string, unknown>>();
+    for (const r of asRows<{ name: string; value: unknown }>(res)) byName.set(r.name, obj(r.value));
+    const at = str(byName.get(syncName)?.at);
+    const asksVal = byName.get(asksName);
+    const settingsVal = byName.get(settingsName);
+    return {
+      syncedAt: at || null,
+      asks: asksVal?.data ? obj(asksVal.data) : null,
+      settingsSnap: settingsVal?.data ? obj(settingsVal.data) : null,
+    };
+  }
+
+  /** 生成 /api/snapshot 弱 ETag（T379）：仅 1 条轻 SQL，数据未变直接 304 跳过全量查库与序列化 */
+  async snapshotEtag(node = '', buildStamp = ''): Promise<string> {
+    const syncName = nodeStateName('last_sync', node);
+    const asksName = nodeStateName('asks', node);
+    const settingsName = nodeStateName('settings', node);
+    const res = await this.db.execute(sql`select
+      coalesce((select max(_updated_at)::text from sync_state where name in (${syncName}, ${asksName}, ${settingsName})), '') as s_at,
+      coalesce((select max(_updated_at)::text from outbox where op_id in ('web-archived-topics', 'web-topic-titles', 'web-seen-topics')), '') as o_at,
+      coalesce((select extract(epoch from (now() - _updated_at))::float8 from outbox where op_id = 'web-archived-topics'), 999.0) as arch_age`);
+    const row = asRows<{ s_at: string; o_at: string; arch_age: number }>(res)[0];
+    const archBucket = row && num(row.arch_age, 999) < 30 ? String(Math.floor(Date.now() / 5000)) : '0';
+    const raw = `${node}|${buildStamp}|${row?.s_at ?? ''}|${row?.o_at ?? ''}|${archBucket}`;
+    const hash = createHash('sha1').update(raw).digest('base64url').slice(0, 16);
+    return `W/"snap-${hash}"`;
+  }
+
+  /** 侧栏、看板、专项页的列表都从这里来：5 条 SQL 并行，一次返回 */
   /** node：读哪台机器的（页面带 x-covey-node 请求头），主节点 ''。专项只在主节点 */
   async snapshot(node = ''): Promise<SnapshotResponse> {
-    const [topicRes, projectRes, questionRes, syncedAt, asks, archState, titleMap, seenMap, settingsSnap] = await Promise.all([
+    const [topicRes, projectRes, questionRes, states, sentinels] = await Promise.all([
       this.db.execute(sql`${SNAP_TOPICS} where ${onNode('t', node)} order by t.updated_at desc`),
       node ? Promise.resolve([]) : this.db.execute(sql`select key, title, status, updated_at, data from projects order by updated_at desc`),
       this.db.execute(sql`select key, topic_key, turn_key, state, data from questions q where state = 'open' and ${onNode('q', node)}`),
-      this.syncedAt(node),
-      this.snapshotData(nodeStateName('asks', node)),
-      this.archiveState(),
-      this.customTitles(),
-      this.seenWatermarks(),
-      this.snapshotData(nodeStateName('settings', node)),
+      this.readSnapshotStates(node),
+      this.readWebSentinels(),
     ]);
+    const { syncedAt, asks, settingsSnap } = states;
+    const { archState, titleMap, seenMap } = sentinels;
     const coveyArchiveOn: boolean = arr<unknown>(settingsSnap?.ops).includes('topic_archive');
     const all: SnapshotTopic[] = asRows<SnapTopicRow>(topicRes).map((r: SnapTopicRow) => {
       const t: SnapshotTopic = this.applyTopicSeen(this.snapTopic(r), seenMap);
@@ -819,10 +906,27 @@ export class WorkbenchQueryService {
       : all.filter((t: SnapshotTopic) => t.kind !== 'butler' || t === butler);
     const questions: QuestionView[] = asRows<QuestionRow>(questionRes).map((q: QuestionRow) => this.questionView(q));
     const stewardTaken = new Set<string>(questions.filter((q: QuestionView) => !!q.steward).map((q: QuestionView) => q.topic_key));
+    // O(P+T) 按 project_key 预分组，替代 O(P×T) 重复遍历
+    const topicsByProject = new Map<string, SnapshotTopic[]>();
+    for (const t of topics) {
+      if (!t.project_key || t.kind === 'lead') continue;
+      let list = topicsByProject.get(t.project_key);
+      if (!list) {
+        list = [];
+        topicsByProject.set(t.project_key, list);
+      }
+      list.push(t);
+    }
     const projects: SnapshotProject[] = asRows<ProjectRow>(projectRes).map((p: ProjectRow): SnapshotProject => {
       const d: Record<string, unknown> = obj(p.data);
-      const own: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key && t.kind !== 'lead');
+      const own: SnapshotTopic[] = topicsByProject.get(p.key) ?? [];
       const reviews = d.is_steward === true ? answeredReviewsOf(d.answered_reviews) : undefined;
+      let waitingCount = 0;
+      let runningCount = 0;
+      for (const t of own) {
+        if (t.state === '等你' && (d.is_steward === true || !stewardTaken.has(t.key))) waitingCount += 1;
+        else if (t.state === '在做') runningCount += 1;
+      }
       return {
         key: p.key,
         avatar: str(d.avatar),
@@ -845,8 +949,8 @@ export class WorkbenchQueryService {
         ...(d.expired === true ? { expired: true } : {}),
         counts: {
           topics: own.length,
-          waiting: own.filter((t: SnapshotTopic) => t.state === '等你' && (d.is_steward === true || !stewardTaken.has(t.key))).length,
-          running: own.filter((t: SnapshotTopic) => t.state === '在做').length,
+          waiting: waitingCount,
+          running: runningCount,
         },
       };
     });
@@ -864,14 +968,17 @@ export class WorkbenchQueryService {
     };
   }
 
-  /** 子 Agent 完整对话页（R5）：从父话题读卡片元数据，从 turns 表读 topic_key = 'subagent:<tid>' 的全部轮次 */
+  /** 子 Agent 完整对话页（R5）：用 JSONB @> 走 GIN 索引直接命中父话题，替代全表拉取线性扫描 */
   async subagent(threadId: string): Promise<SubagentDetailResponse> {
     const tid: string = str(threadId).trim();
     if (!isId(tid)) throw new BadRequestException('threadId 不合法');
     const [parentRes, turnRes, titleMap] = await Promise.all([
       this.db.execute(sql`select key, number, title, data->>'workspace' as workspace, data->>'node' as node,
           coalesce(nullif(data->>'kind', ''), 'topic') as kind, data->'subagents' as subagents
-        from topics where jsonb_typeof(data->'subagents') = 'array'`),
+        from topics
+        where jsonb_typeof(data->'subagents') = 'array'
+          and data->'subagents' @> jsonb_build_array(jsonb_build_object('thread_id', ${tid}::text))
+        limit 5`),
       this.db.execute(sql`select key, seq, role, status, body, data from turns
         where topic_key = ${`subagent:${tid}`} order by seq asc`),
       this.customTitles(),
@@ -922,14 +1029,18 @@ export class WorkbenchQueryService {
    * after：增量取数的起点（seq），只取它之后的和在跑的。since（上一次响应的 cursor）：另外带上这之后改过的轮次，排在在跑那一轮
    * 前面、后来才补全的那几行（你那一行的图后传上来、编辑并进原消息、答题记上回答）也换成新的，不用刷新页面。每次响应都带 cursor，
    * 和快照一样是数据库的 now() 往前留 5 秒；since 不合法就当没带。
+   * T379：由串行 3 轮 11 条 SQL 压平为 1 轮并发 SQL，削减 2 个串行 DB RTT。
    */
   async turns(key: string, after: number | null, sinceRaw: string | null = null): Promise<TurnsResponse> {
     const sinceMs: number = sinceRaw ? Date.parse(sinceRaw) : NaN;
     const since: string | null = Number.isNaN(sinceMs) ? null : new Date(sinceMs).toISOString();
     const changed = since ? sql` or _updated_at > ${since}::timestamptz` : sql``;
-    const [cursorRes, headRes, turnRes, qRes, outbox] = await Promise.all([
-      this.db.execute(sql`select now() - make_interval(secs => 5) as c`),
-      this.db.execute(sql`${SNAP_TOPICS} where t.key = ${key}`),
+    const [headRes, turnRes, qRes, outbox, collabs, sentinels, settingsRes] = await Promise.all([
+      this.db.execute(sql`select ${SNAP_TOPICS_COLS},
+          now() - make_interval(secs => 5) as cursor_at,
+          t.data->'memory' as topic_memory,
+          (select title from projects p where p.key = t.project_key) as project_title
+        ${SNAP_TOPICS_FROM} where t.key = ${key}`),
       after === null
         ? this.db.execute(sql`select * from (select ${TURN_COLS} from turns where topic_key = ${key}
             order by seq desc limit 200) x order by seq asc`)
@@ -938,27 +1049,22 @@ export class WorkbenchQueryService {
       this.db.execute(sql`select key, topic_key, turn_key, state, data from questions
         where topic_key = ${key} and (state = 'open' or data->>'restorable' = 'true') order by _created_at desc limit 1`),
       this.outboxFor('topic_key', key, 20),
-    ]);
-    const head: SnapTopicRow | undefined = asRows<SnapTopicRow>(headRes)[0];
-    if (!head) throw new NotFoundException('没有这个话题');
-    const [extraRes, collabs] = await Promise.all([
-      this.db.execute(sql`select t.data->>'workspace' as workspace, t.data->'memory' as memory,
-        (select title from projects p where p.key = t.project_key) as project_title from topics t where t.key = ${key}`),
-      // v31：它当汇总方或协助方的协作；增量取时只带还开着的和两小时内动过的（页面按 key 合并，漏一次轮询也补得上）
       collabRows(() => this.db.execute(sql`select key, data from collabs
         where (integrator = ${key} or data->'helpers' @> jsonb_build_array(${key}::text))
           ${after === null ? sql`` : sql`and (state = 'open' or _updated_at > now() - interval '2 hours')`}
         order by updated_at desc limit 20`)),
+      this.readWebSentinels(),
+      this.db.execute(sql`select name, value from sync_state where name = 'settings' or name like 'settings@%'`),
     ]);
-    const extra = asRows<{ workspace: string | null; project_title: string | null; memory: unknown }>(extraRes)[0];
+    type HeadWithExtra = SnapTopicRow & { cursor_at?: string | Date; topic_memory?: unknown; project_title?: string | null };
+    const head: HeadWithExtra | undefined = asRows<HeadWithExtra>(headRes)[0];
+    if (!head) throw new NotFoundException('没有这个话题');
     const q: QuestionRow | undefined = asRows<QuestionRow>(qRes)[0];
-    const memory: MemoryItem[] = arr<MemoryItem>(extra?.memory);
-    const [archState, titleMap, seenMap, settingsSnap] = await Promise.all([
-      this.archiveState(),
-      this.customTitles(),
-      this.seenWatermarks(),
-      this.snapshotData(nodeStateName('settings', str(head.node))),
-    ]);
+    const memory: MemoryItem[] = arr<MemoryItem>(head.topic_memory);
+    const { archState, titleMap, seenMap } = sentinels;
+    const targetSettingsName = nodeStateName('settings', str(head.node));
+    const settingsRow = asRows<{ name: string; value: unknown }>(settingsRes).find((r) => r.name === targetSettingsName);
+    const settingsSnap = settingsRow ? obj(obj(settingsRow.value).data) : null;
     const builtHead: SnapshotTopic = this.applyTopicSeen(this.snapTopic(head), seenMap);
     const customTitle: string | undefined = titleMap[builtHead.key];
     if (customTitle) builtHead.title = customTitle;
@@ -966,9 +1072,9 @@ export class WorkbenchQueryService {
     if (headArchived) builtHead.archived = true;
     else delete builtHead.archived;
     return {
-      topic: { ...builtHead, workspace: extra?.workspace ?? '', project_title: extra?.project_title ?? null },
+      topic: { ...builtHead, workspace: head.workspace ?? '', project_title: head.project_title ?? null },
       turns: asRows<TurnRow>(turnRes).map((r: TurnRow) => this.turnView(r)),
-      cursor: new Date(asRows<{ c: string | Date }>(cursorRes)[0]?.c ?? Date.now()).toISOString(),
+      cursor: new Date(head.cursor_at ?? Date.now()).toISOString(),
       question: q ? this.questionView(q) : null,
       outbox,
       ...(collabs.length ? { collabs } : {}),
@@ -1184,6 +1290,9 @@ export class WorkbenchQueryService {
   /** 看板指标：今天（Asia/Shanghai）的 token、话题共工作时长、平均等你，加最近动态 */
   /** node：只算这台机器的（页面合并各机器的动态） */
   async stats(node = ''): Promise<StatsResponse> {
+    // T379：先查轻量 usageSnapshot（单行主键点查）；命中即跳过 8 天全表 weekRes 聚合
+    const usage: Record<string, unknown> | null = await this.usageSnapshot();
+    const weekFrom = usage ? weekFromUsage(usage) : null;
     const [turnRes, qRes, evRes, qevRes, openRes, feedRes, weekRes] = await Promise.all([
       this.db.execute(sql`select ${NUMF('u.data', 'started_at')} as s, ${NUMF('u.data', 'ended_at')} as e,
           ${NUMF('u.data', 'seconds')} as sec, ${NUMF("u.data->'usage'", 'total')} as tok, u.status as status
@@ -1192,36 +1301,43 @@ export class WorkbenchQueryService {
         from questions q where q._updated_at > now() - interval '36 hours' and ${onNode('q', node)} limit 2000`),
       this.db.execute(sql`select ${NUMF('u.data', 'ended_at')} as at, u.status, t.key as topic_key, t.number, t.title,
           left(u.body || '', 80) as body from turns u join topics t on t.key = u.topic_key
-        where u.role <> 'owner' and u.status in ('done', 'failed') and ${NUMF('u.data', 'ended_at')} is not null
+        where u.role <> 'owner' and u.status in ('done', 'failed') and u._updated_at > now() - interval '30 days'
+          and ${NUMF('u.data', 'ended_at')} is not null
           and coalesce(t.data->>'kind', '') <> 'butler' and ${onNode('t', node)}
         order by ${NUMF('u.data', 'ended_at')} desc limit 12`),
       this.db.execute(sql`select ${NUMF('q.data', 'asked_at')} as a, ${NUMF('q.data', 'answered_at')} as b,
           t.key as topic_key, t.number, t.title from questions q join topics t on t.key = q.topic_key
-        where ${NUMF('q.data', 'asked_at')} is not null and ${onNode('t', node)} order by ${NUMF('q.data', 'asked_at')} desc limit 12`),
+        where q._updated_at > now() - interval '30 days'
+          and ${NUMF('q.data', 'asked_at')} is not null and ${onNode('t', node)} order by ${NUMF('q.data', 'asked_at')} desc limit 12`),
       this.db.execute(sql`select ${NUMF('q.data', 'asked_at')} as a from questions q where q.state = 'open' and ${onNode('q', node)}`),
-      // 近 24 小时按话题合并：做完几轮、没做成几轮、问过几次，取最近一次的时间
+      // 近 24 小时按话题合并：做完几轮、没做成几轮、问过几次，取最近一次的时间（加 _updated_at 索引窗口防全表扫）
       this.db.execute(sql`with ev as (
           select u.topic_key, ${NUMF('u.data', 'ended_at')} as at, case when u.status = 'done' then 1 else 0 end as d,
             case when u.status = 'failed' then 1 else 0 end as f, 0 as q
           from turns u where u.role not in ('owner', 'event') and u.status in ('done', 'failed')
+            and u._updated_at > now() - interval '36 hours'
             and ${NUMF('u.data', 'ended_at')} > extract(epoch from now()) - 86400
           union all
           select q.topic_key, ${NUMF('q.data', 'asked_at')} as at, 0, 0, 1 from questions q
-          where ${NUMF('q.data', 'asked_at')} > extract(epoch from now()) - 86400
+          where q._updated_at > now() - interval '36 hours'
+            and ${NUMF('q.data', 'asked_at')} > extract(epoch from now()) - 86400
         )
         select t.key as topic_key, t.number, t.title, sum(ev.d)::int as done, sum(ev.f)::int as failed, sum(ev.q)::int as asked,
           max(ev.at) as at
         from ev join topics t on t.key = ev.topic_key
         where coalesce(t.data->>'kind', '') not in ('butler', 'lead') and ${onNode('t', node)}
         group by t.key, t.number, t.title order by max(ev.at) desc limit 12`),
-      // 近 7 天每天（北京时间）的 token 和结束的轮数：看板右栏的「本周用量」
-      this.db.execute(sql`select floor((x.e + 28800) / 86400)::int as d, coalesce(sum(x.tok), 0)::float8 as tok, count(*)::int as n,
-          coalesce(sum(x.inp), 0)::float8 as inp, coalesce(sum(x.cr), 0)::float8 as cr
-        from (select ${NUMF('u.data', 'ended_at')} as e, ${NUMF("u.data->'usage'", 'total')} as tok,
-            ${NUMF("u.data->'usage'", 'input')} as inp, ${NUMF("u.data->'usage'", 'cache_read')} as cr from turns u
-          where u.role not in ('owner', 'event') and u.status in ('done', 'failed') and ${onNode('u', node)}
-            and ${NUMF('u.data', 'ended_at')} > extract(epoch from now()) - 8 * 86400) x
-        group by 1`),
+      // 仅在 usageSnapshot 不存在时回退 8 天轮次聚合
+      weekFrom
+        ? Promise.resolve([])
+        : this.db.execute(sql`select floor((x.e + 28800) / 86400)::int as d, coalesce(sum(x.tok), 0)::float8 as tok, count(*)::int as n,
+            coalesce(sum(x.inp), 0)::float8 as inp, coalesce(sum(x.cr), 0)::float8 as cr
+          from (select ${NUMF('u.data', 'ended_at')} as e, ${NUMF("u.data->'usage'", 'total')} as tok,
+              ${NUMF("u.data->'usage'", 'input')} as inp, ${NUMF("u.data->'usage'", 'cache_read')} as cr from turns u
+            where u.role not in ('owner', 'event') and u.status in ('done', 'failed') and ${onNode('u', node)}
+              and u._updated_at > now() - interval '9 days'
+              and ${NUMF('u.data', 'ended_at')} > extract(epoch from now()) - 8 * 86400) x
+          group by 1`),
     ]);
     const now: number = Date.now() / 1000;
     const day0: number = Math.floor((now + 8 * 3600) / 86400) * 86400 - 8 * 3600;
@@ -1279,9 +1395,6 @@ export class WorkbenchQueryService {
       weekIn += num(r.inp);
       weekCache += num(r.cr);
     }
-    // v15：Covey 推了本周用量（和飞书「用量」卡同一个算法）就用它；没有再用上面按轮次算的
-    const usage: Record<string, unknown> | null = await this.usageSnapshot();
-    const weekFrom = usage ? weekFromUsage(usage) : null;
     return {
       week_series: weekFrom?.series ?? week,
       week_tokens: weekFrom?.tokens ?? week.reduce((x: number, y: number) => x + y, 0),
@@ -1536,7 +1649,7 @@ export class WorkbenchQueryService {
   ): Promise<{ state: string; message: string } | null> {
     const deadline: number = Date.now() + waitMs;
     while (Date.now() < deadline && !signal?.aborted) {
-      const slice: number = Math.min(this.wake ? WAKE_FALLBACK_MS : 250, deadline - Date.now());
+      const slice: number = Math.min(this.wake ? this.wake.fallbackMs() : 250, deadline - Date.now());
       if (slice <= 0) break;
       if (this.wake) {
         // 回执到了 waitForAck 立刻返回；没到挂满 WAKE_FALLBACK_MS 才查一次库兜底，不再每 250ms 空查

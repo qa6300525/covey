@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Link, useNavigate } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
@@ -7,8 +7,8 @@ import type {
   ActivityItem, FeedItem, OutboxStatus, QuestionView, SnapshotProject, SnapshotResponse, SnapshotTopic, StatsResponse, UsageDay,
 } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { newOpId, prefetchTurns, useSendOutbox, useSettings, useSnapshot, useStats, useTidy, useUsage } from '@client/src/hooks/use-workbench';
-import { fetchOutboxStatus, postOutbox } from '@client/src/api/workbench';
+import { newOpId, prefetchProjectRoom, prefetchTurns, useSendOutbox, useSettings, useSnapshot, useStats, useTidy, useUsage } from '@client/src/hooks/use-workbench';
+import { fetchOutboxStatus } from '@client/src/api/workbench';
 import { isPeerTopic } from '@client/src/api/peer';
 import { toast } from 'sonner';
 import { errorText, oneLineText } from '@client/src/lib/workbench-format';
@@ -29,7 +29,7 @@ import { partitionBoardAsks } from './statusGroups';
 import { Sheet } from './Sheet';
 import { canDo } from './v34';
 import { RoleAvatar, TopicBadge } from './RoleAvatar';
-import { LONG_WAIT_MS, useOutboxOp } from './sendOp';
+import { LONG_WAIT_MS, sendOp, useOutboxOp } from './sendOp';
 import { LaterPanel, ProjectOps } from './V34Bits';
 import { BoardStuckLook } from './StuckBanner';
 import { OP_WAIT_MS, opWords } from './opWords';
@@ -69,7 +69,7 @@ const Who: React.FC<{ t: SnapshotTopic; p: SnapshotProject | undefined; snap?: S
 /** 话题、管家、负责人的“要你处理”卡：等你、停住了、可能卡住。一张卡最多一个主按钮。
  * 等你：话题、管家、负责人都支持在卡片上点快捷选项或点「不处理」直接收掉；停住了：按钮照 v33 的 failure 画，点了发 recover；
  * 手机端停住卡自动折叠次要按钮到「更多」底弹窗，防单行挤爆。 */
-const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotResponse; q?: QuestionView; desktop: boolean }> = ({ t, tone, snap, q, desktop }) => {
+const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotResponse; q?: QuestionView; desktop: boolean }> = React.memo(({ t, tone, snap, q, desktop }) => {
   const nav = useNavigate();
   const qc = useQueryClient();
   const now: number = useTick(30000);
@@ -221,7 +221,7 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
       {waitOp.line ? <div role={waitOp.phase === 'failed' || waitOp.phase === 'unsent' ? 'alert' : 'status'} className={`nb-meta${waitOp.phase === 'failed' || waitOp.phase === 'unsent' ? ' a-errt' : ''}`}>{waitOp.line}</div> : null}
     </article>
   );
-};
+});
 
 /** 护栏停住的专项或幕僚长（T647 P0-3 + T324 P2-2）：红色“停住了 · 原因”和「继续」（发 reopen），算进报错停住 */
 const HaltCard: React.FC<{ p: SnapshotProject; snap: SnapshotResponse; desktop: boolean }> = ({ p, snap, desktop }) => {
@@ -285,7 +285,7 @@ const HaltCard: React.FC<{ p: SnapshotProject; snap: SnapshotResponse; desktop: 
 
 /** 话题行 topic_row（在做，夜航 v2 的表格行）：状态点、T 号头像、标题和一行“现在”，右边预计、步骤格和步数；只有一条发丝线。
  * “现在”那行后面跟进度说明：在等一条命令跑完、这步比平均慢（slow_step、command，同飞书任务卡） */
-const RunRow: React.FC<{ t: SnapshotTopic }> = ({ t }) => {
+const RunRow: React.FC<{ t: SnapshotTopic }> = React.memo(({ t }) => {
   const nav = useNavigate();
   const qc = useQueryClient();
   const now: number = useTick(30000);
@@ -322,16 +322,25 @@ const RunRow: React.FC<{ t: SnapshotTopic }> = ({ t }) => {
       <span className="nb-frac">{total ? `${done}/${total}` : ''}</span>
     </div>
   );
-};
+});
 
 /** 有结果没看：一行，右边「记为看过」 */
-const ResultRow: React.FC<{ t: SnapshotTopic }> = ({ t }) => {
+const ResultRow: React.FC<{ t: SnapshotTopic }> = React.memo(({ t }) => {
   const nav = useNavigate();
+  const qc = useQueryClient();
   const [seen, setSeen] = useState<boolean>(false);
   const line: string = t.latest_role !== 'owner' ? oneLineText(t.latest, 90) : '';
   const wherePrefix: string = isPeerTopic(t.key) && t.workspace ? `${t.workspace} · ` : '';
   return (
-    <div className="nb-row nb-res" role="link" tabIndex={0} onClick={() => nav(topicPath(t))} onKeyDown={(e: React.KeyboardEvent) => { if (e.key === 'Enter') nav(topicPath(t)); }}>
+    <div
+      className="nb-row nb-res"
+      role="link"
+      tabIndex={0}
+      onClick={() => nav(topicPath(t))}
+      onKeyDown={(e: React.KeyboardEvent) => { if (e.key === 'Enter') nav(topicPath(t)); }}
+      onMouseEnter={() => prefetchTurns(qc, t.key)}
+      onTouchStart={() => prefetchTurns(qc, t.key)}
+    >
       <div className="nb-rowh">
         <Pill tone="result" />
         <TopicBadge number={t.number} />
@@ -347,15 +356,17 @@ const ResultRow: React.FC<{ t: SnapshotTopic }> = ({ t }) => {
               e.stopPropagation();
               setSeen(true);
               const seenAt: number = t.updated_at || 0;
-              // 没记上就改回来并说一声（以前失败了也显示已记为看过）；携带卡片当前显示的 seen_at 防误清新一轮
-              postOutbox({
+              // 经 sendOp(qc) 立即 0ms 乐观更新快照并同步侧栏红点，失败时自动回滚并报错
+              void sendOp({
                 op_id: newOpId(),
                 kind: 'seen',
                 topic_key: t.key,
                 payload: seenAt > 0 ? { seen_at: seenAt } : {},
-              }).catch((err: unknown) => {
-                setSeen(false);
-                toast.error(`没记上：${errorText(err)}`);
+              }, qc).then((r) => {
+                if (r.phase === 'unsent' || r.phase === 'failed') {
+                  setSeen(false);
+                  toast.error(`没记上：${r.message || '请重试'}`);
+                }
               });
             }}
           >
@@ -365,7 +376,7 @@ const ResultRow: React.FC<{ t: SnapshotTopic }> = ({ t }) => {
       </div>
     </div>
   );
-};
+});
 
 interface ProjectView {
   p: SnapshotProject;
@@ -374,13 +385,20 @@ interface ProjectView {
 }
 
 /** 专项（右栏是索引）：名字和一行计数；护栏停住的写红色“停住了 · 原因”（「继续」在上面要你处理的卡上）。描述和进度条在专项页，不在这里重复 */
-const ProjectCard: React.FC<{ x: ProjectView; all: readonly SnapshotProject[] }> = ({ x, all }) => {
+const ProjectCard: React.FC<{ x: ProjectView; all: readonly SnapshotProject[] }> = React.memo(({ x, all }) => {
   const { p } = x;
+  const qc = useQueryClient();
   const parts: [ToneKey, number][] = (['waiting', 'stopped', 'stuck', 'result', 'running', 'done'] as ToneKey[]).map((k: ToneKey): [ToneKey, number] => [k, x.tones.filter((v: ToneKey) => v === k).length]);
   // 从侧栏拖来的话题放在这张卡上就收进这个专项（v38 project_join）
   const drop = useJoinDrop(p, all);
   return (
-    <Link to={`/projects/${encodeURIComponent(p.key)}`} className={`nb-proj-card${drop.cls}`} {...drop.props}>
+    <Link
+      to={`/projects/${encodeURIComponent(p.key)}`}
+      className={`nb-proj-card${drop.cls}`}
+      onMouseEnter={() => prefetchProjectRoom(qc, p.key)}
+      onTouchStart={() => prefetchProjectRoom(qc, p.key)}
+      {...drop.props}
+    >
       <b className="nb-clamp1" title={p.goal || p.title}>{p.title}</b>
       {isHalted(p) ? <span className="nb-pc tone-stopped nb-halt">{haltWords(p)}</span> : null}
       <span className="nb-meta">
@@ -390,7 +408,7 @@ const ProjectCard: React.FC<{ x: ProjectView; all: readonly SnapshotProject[] }>
       {drop.hint}
     </Link>
   );
-};
+});
 
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
@@ -446,13 +464,14 @@ const TidyButton: React.FC = () => {
     }
   });
   const [err, setErr] = useState<string>('');
-  const now: number = useTick(5000);
+  const now: number = useTick(op ? 5000 : 0);
+  const expired: boolean = !!op && now * 1000 - op.at > OP_WAIT_MS;
   const st = useQuery<OutboxStatus>({
     queryKey: ['outbox', op?.id],
-    // 长轮询（T86 体检 S-4）：挂着等回执，到了立刻回来；还没回就接着挂（间隔只是挂下一次前的空档，不会并发）
+    // 长轮询（T86 体检 S-4）：挂着等回执，到了立刻回来；超过 OP_WAIT_MS 停止空转
     queryFn: ({ signal }) => fetchOutboxStatus(op?.id ?? '', { waitMs: LONG_WAIT_MS, signal }),
-    enabled: !!op && !send.isPending,
-    refetchInterval: (q) => (q.state.data && q.state.data.state !== 'new' ? false : 500),
+    enabled: !!op && !send.isPending && !expired,
+    refetchInterval: (q) => ((q.state.data && q.state.data.state !== 'new') || expired ? false : 500),
     retry: 2,
   });
   const go = (): void => {
@@ -533,36 +552,57 @@ function firstAsk(a: Asks, qBy: Map<string, QuestionView>, snap: SnapshotRespons
 
 const Board: React.FC = () => {
   const desktop: boolean = useIsDesktop();
+  const qc = useQueryClient();
   const { data: snap } = useSnapshot();
   const { data: st } = useStats();
   const tidyOn: boolean = !!useTidy().data;
   const now: number = useTick(30000);
   const projectIntents = useProjectPinIntents();
-  if (!snap) return null;
-  const topics: SnapshotTopic[] = snap.topics.filter((t: SnapshotTopic) => t.kind === 'topic');
-  const qBy = new Map<string, QuestionView>(snap.questions.map((q: QuestionView) => [q.topic_key, q]));
+
+  const derived = useMemo(() => {
+    if (!snap) return null;
+    const topics: SnapshotTopic[] = snap.topics.filter((t: SnapshotTopic) => t.kind === 'topic');
+    const qBy = new Map<string, QuestionView>(snap.questions.map((q: QuestionView) => [q.topic_key, q]));
+    const running: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => toneOf(t) === 'running' && !qBy.has(t.key)).sort(byNumberDesc);
+    const unseen: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => toneOf(t) === 'result').sort(byRecent);
+    const taken: Set<string> = stewardTakenKeys(snap.questions);
+    const topicsByProject = new Map<string, SnapshotTopic[]>();
+    for (const t of topics) {
+      if (!t.project_key) continue;
+      let arr = topicsByProject.get(t.project_key);
+      if (!arr) {
+        arr = [];
+        topicsByProject.set(t.project_key, arr);
+      }
+      arr.push(t);
+    }
+    const projectList: SnapshotProject[] = withProjectPinIntents(snap.projects.filter(ordinaryProject), projectIntents, Date.now());
+    const views: ProjectView[] = projectList.filter((p) => !p.expired).map((p: SnapshotProject): ProjectView => {
+      const own: SnapshotTopic[] = topicsByProject.get(p.key) ?? [];
+      let last: number = p.updated_at;
+      const tones: ToneKey[] = own.map((t: SnapshotTopic): ToneKey => {
+        if (t.updated_at > last) last = t.updated_at;
+        const tone = listTone(t);
+        return taken.has(t.key) && tone === 'waiting' ? 'running' : tone;
+      });
+      return { p, tones, last };
+    });
+    const ended = (x: ProjectView): number => (!isPinnedProject(x.p) && ['做完', '收起', '已取消'].includes(x.p.status) ? 1 : 0);
+    views.sort((x: ProjectView, y: ProjectView) => ended(x) - ended(y) || byProjectStart(x.p, y.p));
+    const logoChars: number = topics.reduce((most: number, t: SnapshotTopic) => Math.max(most, t.number ? String(t.number).length + 1 : 0), 4);
+    return { topics, qBy, running, unseen, views, logoChars };
+  }, [snap, projectIntents]);
+
+  const feed: FeedItem[] = useMemo(() => mergedFeed(st), [st]);
+
+  if (!snap || !derived) return null;
+  const { topics, qBy, running, unseen, views, logoChars } = derived;
   // 要你处理：和侧栏角标、手机标签栏同一个算法（projectData.ts asks，口径同 covey board_read）：管家、负责人的题也算，护栏停住的专项算停住了
   const a: Asks = asks(snap, now);
   // 数以 Covey 算好的为准（v34 snap.asks），没有时自己数；拆成「待拍板」与「报错停住」两栏
   const c = askNumbers(a, snap.asks);
   const act: number = askSum(c);
   const split = partitionBoardAsks(a, c);
-  const running: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => toneOf(t) === 'running' && !qBy.has(t.key)).sort(byNumberDesc);
-  const unseen: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => toneOf(t) === 'result').sort(byRecent);
-  const taken: Set<string> = stewardTakenKeys(snap.questions);
-  const projectList: SnapshotProject[] = withProjectPinIntents(snap.projects.filter(ordinaryProject), projectIntents, Date.now());
-  const views: ProjectView[] = projectList.filter((p) => !p.expired).map((p: SnapshotProject): ProjectView => {
-    const own: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key);
-    const tones: ToneKey[] = own.map((t: SnapshotTopic): ToneKey => {
-      const tone = listTone(t);
-      return taken.has(t.key) && tone === 'waiting' ? 'running' : tone;
-    });
-    return { p, tones, last: Math.max(p.updated_at, ...own.map((t: SnapshotTopic) => t.updated_at)) };
-  });
-  // 专项按置顶优先、再按开的时间固定排（同侧栏、专项页，byProjectStart），话题有进展不挪位置；未置顶的做完、收起、取消放到后面
-  const ended = (x: ProjectView): number => (!isPinnedProject(x.p) && ['做完', '收起', '已取消'].includes(x.p.status) ? 1 : 0);
-  views.sort((x: ProjectView, y: ProjectView) => ended(x) - ended(y) || byProjectStart(x.p, y.p));
-  const feed: FeedItem[] = mergedFeed(st);
   // Covey 停推了（超过 3 分钟没同步）：右上和结论带都照实说，不再写“已同步”“都在掌握中”（T647 P1-C1）
   const stale: string = staleWords(snap.synced_at, now * 1000);
   const syncedAt: number | null = snap.synced_at ? Date.parse(snap.synced_at) / 1000 : null;
@@ -628,7 +668,12 @@ const Board: React.FC = () => {
             {feed.slice(0, 8).map((f: FeedItem) => (
               <li key={f.topic_key}>
                 <span className="a-tmc">{hhmm(f.at)}</span>
-                <Link to={`/topics/${encodeURIComponent(f.topic_key)}`} title={f.title}>
+                <Link
+                  to={`/topics/${encodeURIComponent(f.topic_key)}`}
+                  title={f.title}
+                  onMouseEnter={() => prefetchTurns(qc, f.topic_key)}
+                  onTouchStart={() => prefetchTurns(qc, f.topic_key)}
+                >
                   <span className="a-fl1">{f.number ? <TopicBadge number={f.number} /> : <b>话题</b>} {feedText(f)}</span>
                   <span className="a-ft2">{f.title}</span>
                 </Link>
@@ -639,8 +684,6 @@ const Board: React.FC = () => {
       ) : null}
     </>
   );
-  // 卡和行里的 T 号头像一样宽（按最长的号码，至少 T 加三位），标题对成一条线（同侧栏 --tw）
-  const logoChars: number = topics.reduce((most: number, t: SnapshotTopic) => Math.max(most, t.number ? String(t.number).length + 1 : 0), 4);
   return (
     <div className="a-board nb-board" style={{ '--tw': logoChars } as React.CSSProperties}>
       <div className="a-center">

@@ -12,7 +12,7 @@ import {
   type UploadStartRequest,
   type UploadStartResponse,
 } from '@shared/api.interface';
-import { asRows, num, str } from './workbench.util';
+import { asRows, num, str, validateBase64 } from './workbench.util';
 
 /** 输入框的附件（Covey 数据约定 v20，T616）：页面经 /api/uploads 分段传进本应用库（uploads、upload_parts 两张表），
  *  say 里只带编号；Covey 执行 say 时经 /openapi/sync/upload 取回，存进话题的 incoming_media。
@@ -67,10 +67,10 @@ export class WorkbenchUploadsService {
     if (up.done) throw new BadRequestException('这个附件已经传完了');
     const n: number = num(body?.n, -1);
     if (!Number.isInteger(n) || n < 0 || n >= up.parts) throw new BadRequestException('段号不对');
-    const data: Buffer = Buffer.from(str(body?.data), 'base64');
-    if (!data.length) throw new BadRequestException('这一段是空的');
-    if (data.length > UPLOAD_PART_BYTES) throw new BadRequestException('这一段太大');
-    await this.db.execute(sql`insert into upload_parts(upload_id, n, data) values (${id}, ${n}, decode(${data.toString('base64')}, 'base64'))
+    const checked = validateBase64(str(body?.data), UPLOAD_PART_BYTES);
+    if (checked.bytes === 0) throw new BadRequestException('这一段是空的');
+    if (checked.bytes < 0) throw new BadRequestException('这一段太大');
+    await this.db.execute(sql`insert into upload_parts(upload_id, n, data) values (${id}, ${n}, decode(${checked.b64}, 'base64'))
       on conflict (upload_id, n) do update set data = excluded.data, _updated_at = now()`);
     return { ok: true };
   }

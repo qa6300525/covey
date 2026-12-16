@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { observeResize } from './feedWindow';
 import {
   activeIndex,
   activeIndexFromPositions,
@@ -136,13 +137,13 @@ export const JumpRail: React.FC<{
     rebuildPositions();
     el.addEventListener('scroll', onFeedScroll, { passive: true });
     el.addEventListener('wheel', onFeedWheel, { passive: true });
-    const ro: ResizeObserver | null = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(scheduleRebuild);
-    ro?.observe(el);
-    if (el.firstElementChild) ro?.observe(el.firstElementChild);
+    const offEl = observeResize(el, scheduleRebuild);
+    const offCol = el.firstElementChild ? observeResize(el.firstElementChild, scheduleRebuild) : null;
     return () => {
       el.removeEventListener('scroll', onFeedScroll);
       el.removeEventListener('wheel', onFeedWheel);
-      ro?.disconnect();
+      offEl();
+      offCol?.();
       if (scrollRaf) window.cancelAnimationFrame(scrollRaf);
       if (rebuildTimer) window.clearTimeout(rebuildTimer);
     };

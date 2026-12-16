@@ -42,11 +42,12 @@ async function bootstrap(): Promise<void> {
   app.use(healthHandler(health));
   app.use(openapiGuard(keys, cfg.allowRemoteOpenapi, nodeKeys));
   app.use(backupHandler(db, cfg.backupMaxBytes));
-  app.useBodyParser('json', { limit: '2mb' });
-  app.useBodyParser('urlencoded', { extended: true, limit: '2mb' });
+  app.useBodyParser('json', { limit: '2mb', inflate: true });
+  app.useBodyParser('urlencoded', { extended: true, limit: '2mb', inflate: true });
   app.use(apiGuard(app.get(AuthService)));
-  // /api/* 自动 Gzip（跳过 SSE、Range、/api/uploads 与 /openapi）
+  // /api/* 与 /openapi/* 自动 Gzip（跳过 SSE、Range、/api/uploads 与 /openapi 上传/图片/备份二进制链路）
   app.use('/api', apiGzipMiddleware);
+  app.use('/openapi', apiGzipMiddleware);
   // 静态资源优先协商 .br/.gz 伴随文件，缺失时按需压缩，跳过 Range
   app.use(createStaticCompressMiddleware(cfg.staticDir));
   app.useStaticAssets(cfg.staticDir, { index: false, maxAge: '1h', setHeaders: (res, filePath) => {

@@ -24,6 +24,7 @@ CREATE TABLE IF NOT EXISTS projects (
   _updated_by user_profile DEFAULT (CASE WHEN current_setting('app.user_id', TRUE) = '' THEN NULL ELSE concat('(', current_setting('app.user_id', TRUE), ')')::user_profile END)
 );
 COMMENT ON TABLE projects IS 'Covey 推来的专项';
+CREATE INDEX IF NOT EXISTS idx_projects_updated ON projects(updated_at DESC);
 
 CREATE TABLE IF NOT EXISTS topics (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -44,6 +45,10 @@ CREATE TABLE IF NOT EXISTS topics (
 COMMENT ON TABLE topics IS 'Covey 推来的话题（含管家和专项负责人）';
 CREATE INDEX IF NOT EXISTS idx_topics_project_key ON topics(project_key);
 CREATE INDEX IF NOT EXISTS idx_topics_state ON topics(state);
+CREATE INDEX IF NOT EXISTS idx_topics_updated ON topics(updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_topics_number ON topics(number);
+CREATE INDEX IF NOT EXISTS idx_topics_node_updated ON topics ((coalesce(data->>'node', '')), updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_topics_subagents_gin ON topics USING gin ((data->'subagents'));
 
 CREATE TABLE IF NOT EXISTS turns (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -65,6 +70,12 @@ COMMENT ON TABLE turns IS 'Covey 推来的每一轮（你说的和它答的）';
 -- （T86 体检 #19a，PGlite 实测 90 个话题×500 轮：477 ms→24 ms）。自托管版 server/selfhost/schema.ts 一直是这个复合索引。
 -- 已经建好库的应用不会自动补（deploy.py 建过表就跳过这一步），要补单独执行这一句；旧的 idx_turns_topic_key 留着也不碍事
 CREATE INDEX IF NOT EXISTS idx_turns_topic_seq ON turns(topic_key, seq);
+CREATE INDEX IF NOT EXISTS idx_turns_running ON turns(topic_key, seq DESC) WHERE status = 'running' AND role <> 'owner';
+CREATE INDEX IF NOT EXISTS idx_turns_updated_at ON turns(_updated_at);
+CREATE INDEX IF NOT EXISTS idx_turns_node_updated ON turns ((coalesce(data->>'node', '')), _updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_turns_ended_at ON turns (((data->>'ended_at')::double precision) DESC) WHERE role <> 'owner' AND status IN ('done', 'failed') AND jsonb_typeof(data->'ended_at') = 'number';
+CREATE INDEX IF NOT EXISTS idx_turns_relayed_at ON turns (((data->>'relayed_at')::double precision) DESC) WHERE jsonb_typeof(data->'relayed_at') = 'number';
+CREATE INDEX IF NOT EXISTS idx_turns_message_id ON turns ((data->>'message_id')) WHERE data->>'message_id' IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS questions (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -82,6 +93,7 @@ CREATE TABLE IF NOT EXISTS questions (
 COMMENT ON TABLE questions IS 'Covey 推来的等你回答的问题';
 CREATE INDEX IF NOT EXISTS idx_questions_topic_key ON questions(topic_key);
 CREATE INDEX IF NOT EXISTS idx_questions_state ON questions(state);
+CREATE INDEX IF NOT EXISTS idx_questions_updated_at ON questions(_updated_at);
 
 CREATE TABLE IF NOT EXISTS outbox (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -103,6 +115,10 @@ COMMENT ON TABLE outbox IS '网页发出的操作（说一句、答题、停止�
 CREATE INDEX IF NOT EXISTS idx_outbox_seq ON outbox(seq);
 CREATE INDEX IF NOT EXISTS idx_outbox_state ON outbox(state);
 CREATE INDEX IF NOT EXISTS idx_outbox_topic_key ON outbox(topic_key);
+CREATE INDEX IF NOT EXISTS idx_outbox_state_seq ON outbox(state, seq);
+CREATE INDEX IF NOT EXISTS idx_outbox_topic_seq ON outbox(topic_key, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_outbox_project_seq ON outbox(project_key, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_outbox_kind_seq ON outbox(kind, seq DESC);
 
 CREATE TABLE IF NOT EXISTS sync_state (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -114,6 +130,7 @@ CREATE TABLE IF NOT EXISTS sync_state (
   _updated_by user_profile DEFAULT (CASE WHEN current_setting('app.user_id', TRUE) = '' THEN NULL ELSE concat('(', current_setting('app.user_id', TRUE), ')')::user_profile END)
 );
 COMMENT ON TABLE sync_state IS '同步时间、设置页、用量等整块数据';
+CREATE INDEX IF NOT EXISTS idx_sync_state_name_pattern ON sync_state (name varchar_pattern_ops);
 
 CREATE TABLE IF NOT EXISTS images (
   id varchar(64) PRIMARY KEY,
@@ -175,6 +192,7 @@ COMMENT ON TABLE collabs IS 'Covey 推来的协作（一次多参与者的往返
 CREATE INDEX IF NOT EXISTS idx_collabs_integrator ON collabs(integrator);
 CREATE INDEX IF NOT EXISTS idx_collabs_updated ON collabs(updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_collabs_touched ON collabs(_updated_at);
+CREATE INDEX IF NOT EXISTS idx_collabs_helpers_gin ON collabs USING gin ((data->'helpers'));
 
 ALTER TABLE projects ENABLE ROW LEVEL SECURITY;
 ALTER TABLE topics ENABLE ROW LEVEL SECURITY;

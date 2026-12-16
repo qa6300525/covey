@@ -46,7 +46,7 @@ export interface UseCollaboratorRouteParams {
   liveMode: 'queue' | 'steer';
   onQueueEnqueue?: (text: string, files: SayFile[]) => void;
   maxSeq: number;
-  text: string;
+  getText: () => string;
   setText: (v: string) => void;
   inputRef: React.RefObject<ComposerHandle | null>;
   boxRef: React.RefObject<HTMLDivElement | null>;
@@ -73,7 +73,7 @@ export function useCollaboratorRoute({
   liveMode,
   onQueueEnqueue,
   maxSeq,
-  text,
+  getText,
   setText,
   inputRef,
   boxRef,
@@ -100,6 +100,18 @@ export function useCollaboratorRoute({
   const [picks, setPicks] = useState<string[]>(() =>
     participants([], getDraft(topicKey)).filter((k: string) => !isModelMention(k)),
   );
+  const [pickedModels, setPickedModels] = useState<string[]>(() =>
+    canModelAt
+      ? [...new Set<string>(mentionsIn(getDraft(topicKey)).filter((m: MentionRef) => isModelMention(m.key)).map((m: MentionRef) => modelKeyFromMention(m.key)).filter(Boolean))]
+      : [],
+  );
+  useEffect(() => {
+    setPickedModels(
+      canModelAt
+        ? [...new Set<string>(mentionsIn(getText()).filter((m: MentionRef) => isModelMention(m.key)).map((m: MentionRef) => modelKeyFromMention(m.key)).filter(Boolean))]
+        : [],
+    );
+  }, [topicKey, canModelAt, getText]);
   const [chosen, setChosen] = useState<string | null>(null);
   const [quote, setQuote] = useState<QuoteRef | null>(null);
   const [trigger, setTrigger] = useState<Trigger | null>(null);
@@ -181,6 +193,19 @@ export function useCollaboratorRoute({
 
   const onText = (v: string): void => {
     setText(v);
+    if (canModelAt) {
+      const nextModels: string[] = [
+        ...new Set<string>(
+          mentionsIn(v)
+            .filter((m: MentionRef) => isModelMention(m.key))
+            .map((m: MentionRef) => modelKeyFromMention(m.key))
+            .filter(Boolean),
+        ),
+      ];
+      setPickedModels((prev: string[]) =>
+        prev.length === nextModels.length && prev.every((k: string, i: number) => k === nextModels[i]) ? prev : nextModels,
+      );
+    }
     if (!canRoomPick) return;
     const cur: PlanInput = planRef.current;
     const next = syncPicks(cur, v);
@@ -237,29 +262,22 @@ export function useCollaboratorRoute({
   };
 
   const dropKey = (key: string): void => {
-    const v: string = dropMention(text, key);
+    const v: string = dropMention(getText(), key);
     setDraft(topicKey, v);
+    inputRef.current?.setText?.(v);
     onText(v);
   };
 
   const invite = (): void => {
     setActive(0);
-    inputRef.current?.insert(text && !/\s$/u.test(text) ? ' @' : '@');
+    const curText: string = getText();
+    inputRef.current?.insert(curText && !/\s$/u.test(curText) ? ' @' : '@');
   };
 
   useEffect(() => (canRoomPick ? onMentionRequest((a: MentionAttrs) => {
     inputRef.current?.mention(a);
     focusInput();
   }) : undefined), [canRoomPick]);
-
-  const modelMentionsInDraft: MentionRef[] = useMemo(
-    () => (canModelAt ? mentionsIn(text).filter((m: MentionRef) => isModelMention(m.key)) : []),
-    [canModelAt, text],
-  );
-  const pickedModels: string[] = useMemo(
-    () => [...new Set<string>(modelMentionsInDraft.map((m: MentionRef) => modelKeyFromMention(m.key)).filter(Boolean))],
-    [modelMentionsInDraft],
-  );
 
   const activeCouncil = useMemo(
     () =>
@@ -277,15 +295,15 @@ export function useCollaboratorRoute({
       }
     }
     if (canModelAt) {
-      for (const ref of modelMentionsInDraft) {
-        const mk = modelKeyFromMention(ref.key);
+      for (const mk of pickedModels) {
+        const key: string = modelMentionKey(mk);
         const hit = modelByKey.get(mk);
-        m.set(ref.key, { key: ref.key, kind: 'model', label: hit?.label ?? ref.label });
+        m.set(key, { key, kind: 'model', label: hit?.label ?? mk });
       }
     }
     return m;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [canRoomPick, canModelAt, picks.join('\u0000'), modelMentionsInDraft, modelByKey, snap, butlerKey]);
+  }, [canRoomPick, canModelAt, picks.join('\u0000'), pickedModels, modelByKey, snap, butlerKey]);
 
   const summarizer: string | null = canRoomPick && sayPlan.chip === 'collab' ? sayPlan.owner : null;
   const canSet: boolean = canRoomPick && (sayPlan.chip === 'collab' || sayPlan.chip === 'router');
@@ -449,12 +467,13 @@ export function useCollaboratorRoute({
       models={sortedCouncilModels}
       currentModelKey={currentModelKey}
       defaults={councilDefaults}
-      initialPrompt={text}
+      initialPrompt={councilOpen ? getText() : ''}
       busyReason={councilBusyReason}
       onLaunched={(usedInitialPrompt: boolean) => {
         if (usedInitialPrompt) {
           setDraft(topicKey, '');
-          setText('');
+          inputRef.current?.setText?.('');
+          onText('');
         }
         onFollowBottom?.();
       }}

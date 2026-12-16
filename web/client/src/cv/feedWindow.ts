@@ -331,14 +331,15 @@ function ensureSharedRo(): ResizeObserver | null {
  * 订阅元素的尺寸变化：全站共用同一个 ResizeObserver 实例，同帧多次触发合并为单次 rAF 回调。
  * 所有目标退订后自动 disconnect 并释放单例。
  */
-export function observeResize(el: Element, cb: ResizeCallback): () => void {
+export function observeResize(el: Element, cb: ResizeCallback, options?: ResizeObserverOptions): () => void {
   const ro: ResizeObserver | null = ensureSharedRo();
   if (!ro) return () => {};
   let cbs: Set<ResizeCallback> | undefined = callbacksByTarget.get(el);
   if (!cbs) {
     cbs = new Set<ResizeCallback>();
     callbacksByTarget.set(el, cbs);
-    ro.observe(el);
+    if (options) ro.observe(el, options);
+    else ro.observe(el);
   }
   cbs.add(cb);
   let active = true;

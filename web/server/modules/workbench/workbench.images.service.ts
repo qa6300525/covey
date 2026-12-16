@@ -2,7 +2,7 @@ import { Injectable, Inject, BadRequestException } from '@nestjs/common';
 import { DRIZZLE_DATABASE, type PostgresJsDatabase } from '@lark-apaas/fullstack-nestjs-core';
 import { sql } from 'drizzle-orm';
 import type { ImageHaveRequest, ImageHaveResponse, ImageUploadRequest } from '@shared/api.interface';
-import { arr, asRows, num, str } from './workbench.util';
+import { arr, asRows, num, str, validateBase64 } from './workbench.util';
 
 /** 一轮的图片（Covey 数据约定 v19，T582）：Covey 经 /openapi 传上来，存在本应用库的 images 表（缩略图、大图各一份），
  *  页面只经 /api/images/:id 取（要登录、只有主人）。不发签名直链、不放公开存储；过期（消息之后 90 天）的每小时清一次。 */
@@ -32,11 +32,11 @@ export class WorkbenchImagesService {
     if (!ID.test(id)) throw new BadRequestException('id 要是 16–64 位十六进制');
     if (v !== 'thumb' && v !== 'full') throw new BadRequestException('v 只能是 thumb 或 full');
     if (!MIMES.includes(mime)) throw new BadRequestException('只收 webp、png、jpeg、gif');
-    const data: Buffer = Buffer.from(str(body?.data), 'base64');
-    if (!data.length) throw new BadRequestException('data 为空');
-    if (data.length > MAX_IMAGE_BYTES) throw new BadRequestException('图片太大');
-    // 现网的库连接把 Buffer 参数当文字传（bytea 列报 42804），所以按 base64 文字传、在库里 decode
-    const b64: string = data.toString('base64');
+    const checked = validateBase64(str(body?.data), MAX_IMAGE_BYTES);
+    if (checked.bytes === 0) throw new BadRequestException('data 为空');
+    if (checked.bytes < 0) throw new BadRequestException('图片太大');
+    // 现网的库连接把 Buffer 参数当文字传（bytea 列报 42804），直接传校验后的 base64 文字在库里 decode，避免二次 Buffer 拷贝
+    const b64: string = checked.b64;
     const w: number = Math.max(0, Math.floor(num(body?.w)));
     const h: number = Math.max(0, Math.floor(num(body?.h)));
     const expires: number = num(body?.expires_at);

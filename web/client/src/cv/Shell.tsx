@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
+import React, { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { Link, Outlet, useLocation, useNavigate, useMatch } from 'react-router-dom';
 import { useQueryClient } from '@tanstack/react-query';
@@ -7,7 +7,7 @@ import { toast } from 'sonner';
 import { Skeleton } from '@/components/ui/skeleton';
 import type { SnapshotProject, SnapshotResponse, SnapshotTopic } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { newOpId, prefetchRoom, prefetchTurns, useAllPeerSettings, useArchiveTopic, usePeers, useRenameTopic, useSettings, useSnapshot, useWarmup } from '@client/src/hooks/use-workbench';
+import { newOpId, prefetchProjectRoom, prefetchRoom, prefetchTurns, useAllPeerSettings, useArchiveTopic, usePeers, useRenameTopic, useSettings, useSnapshot, useWarmup } from '@client/src/hooks/use-workbench';
 import { sendOp } from './sendOp';
 import { mergeLaunchWorkspacesMulti, peerUrlForTopic } from '@client/src/api/peer';
 import { errorText } from '@client/src/lib/workbench-format';
@@ -15,9 +15,25 @@ import { byRecent, hhmm, isRunning, isWaiting, pref, setPref, staleWords, toneOf
 import { Avatar, Dot, useTick } from './ui';
 import { RoleAvatar, TopicBadge } from './RoleAvatar';
 import { MarqueeTitle } from './MarqueeTitle';
-import { FilePreviewDrawer } from './FilePreviewDrawer';
-import SearchDialog from './SearchDialog';
+import { subscribeFilePreview } from './filePreview';
 import { QuotaOrb } from './QuotaOrb';
+
+// T379：按需懒加载 FilePreviewDrawer（阻断 vendor-markdown / Md 泄漏进首屏）与 SearchDialog（阻断 941 行 searchIndex 泄漏进首屏）
+const LazyFilePreviewDrawer = lazy(() => import('./FilePreviewDrawer').then((m) => ({ default: m.FilePreviewDrawer })));
+const SearchDialog = lazy(() => import('./SearchDialog'));
+
+const FilePreviewHost: React.FC = () => {
+  const [mounted, setMounted] = useState<boolean>(false);
+  useEffect(() => subscribeFilePreview((target) => {
+    if (target) setMounted(true);
+  }), []);
+  if (!mounted) return null;
+  return (
+    <Suspense fallback={null}>
+      <LazyFilePreviewDrawer />
+    </Suspense>
+  );
+};
 // 页面头 Head 在 ./Head（T86 体检 #21a：各页引它不再拖上整个外壳）
 import { SyncDot } from './Head';
 import { ThemeLayer, themeClass } from './ThemeLayer';
@@ -323,7 +339,7 @@ const WorkspaceGroup: React.FC<{
   canPinFor: (t: SnapshotTopic) => boolean;
   onArchive: (t: SnapshotTopic, archived: boolean) => void;
   onRename: (t: SnapshotTopic, title: string) => void;
-}> = ({ x, now, defaultOpen, stoppedKeys, launchOn, canPinFor, onArchive, onRename }) => {
+}> = React.memo(({ x, now, defaultOpen, stoppedKeys, launchOn, canPinFor, onArchive, onRename }) => {
   const loc = useLocation();
   const activeTopic: SnapshotTopic | undefined = x.topics.find((t: SnapshotTopic) => loc.pathname === `/topics/${encodeURIComponent(t.key)}`);
   const attention: boolean = x.waiting > 0 || x.stopped > 0 || x.running > 0;
@@ -393,19 +409,22 @@ const WorkspaceGroup: React.FC<{
       ) : null}
     </div>
   );
-};
+});
 
 const ProjectGroup: React.FC<{
   x: SideProject;
   snap: SnapshotResponse;
   stoppedKeys: ReadonlySet<string>;
+  taken: ReadonlySet<string>;
+  lead?: SnapshotTopic;
   canPinFor: (t: SnapshotTopic) => boolean;
   canPinProject: boolean;
   canSwitchLane: boolean;
   onArchive: (t: SnapshotTopic, archived: boolean) => void;
   onRename: (t: SnapshotTopic, title: string) => void;
-}> = ({ x, snap, stoppedKeys, canPinFor, canPinProject, canSwitchLane, onArchive, onRename }) => {
+}> = React.memo(({ x, snap, stoppedKeys, taken, lead, canPinFor, canPinProject, canSwitchLane, onArchive, onRename }) => {
   const loc = useLocation();
+  const qc = useQueryClient();
   const { p } = x;
   const base: string = `/projects/${encodeURIComponent(p.key)}`;
   const activeTopic: SnapshotTopic | undefined = x.topics.find((t: SnapshotTopic) => loc.pathname === `/topics/${encodeURIComponent(t.key)}`);
@@ -441,7 +460,6 @@ const ProjectGroup: React.FC<{
   const n: number = Math.min(activePool.length, Math.max(SHOW_IN_GROUP, activePool.filter(hot).length));
   let list: SnapshotTopic[] = all ? ordered : ordered.slice(0, n);
   if (activeTopic && !list.includes(activeTopic)) list = [...list, activeTopic];
-  const lead: SnapshotTopic | undefined = snap.topics.find((t: SnapshotTopic) => t.key === p.lead_topic_key);
   // 护栏停住的专项自己也算一件停住了（和看板、飞书一个数），名字后面的数是红的
   const halted: boolean = isHalted(p);
   const cnt: React.ReactNode = x.waiting || x.stopped || halted
@@ -451,7 +469,6 @@ const ProjectGroup: React.FC<{
     setPref(`grp.${p.key}`, show ? '0' : '1');
     setOpen(!show);
   };
-  const taken: Set<string> = stewardTakenKeys(snap.questions);
   // 头像和专项名共用一个入口；状态点仍表示负责人在做或等你（已被幕僚长接管的题不重复标在原负责人上）。
   const leadBusy: boolean = !!lead && (isRunning(lead) || (isWaiting(lead) && !taken.has(lead.key)));
   // 从侧栏拖来的话题放在这一组上就收进这个专项（v38 project_join）；收进了就展开，看得到它（不记成偏好）
@@ -463,7 +480,13 @@ const ProjectGroup: React.FC<{
         <button type="button" className="a-chev" aria-label={show ? `收起 ${p.title}` : `展开 ${p.title}`} aria-expanded={show} onClick={toggle}>
           <ChevronRight />
         </button>
-        <Link to={base} className={`a-gname${onProject ? ' on' : ''}`} title={p.goal ? `${p.title}\n${p.goal}` : p.title}>
+        <Link
+          to={base}
+          className={`a-gname${onProject ? ' on' : ''}`}
+          title={p.goal ? `${p.title}\n${p.goal}` : p.title}
+          onMouseEnter={() => prefetchProjectRoom(qc, p.key)}
+          onTouchStart={() => prefetchProjectRoom(qc, p.key)}
+        >
           <span className="a-project-avatar" title={leadBusy && lead ? `负责人 · ${toneWord(toneOf(lead))}` : '负责人'}>
             <RoleAvatar name={p.avatar} />
             {leadBusy && lead ? <i className={`tone-${toneOf(lead)}`} /> : null}
@@ -491,7 +514,7 @@ const ProjectGroup: React.FC<{
       ) : null}
     </div>
   );
-};
+});
 
 /** 最近话题先画 LOOSE_PAGE 个，滚到离底部不到 LOOSE_AHEAD 像素时再画 LOOSE_PAGE 个（数据都在快照里，只是少画些行） */
 const LOOSE_PAGE = 50;
@@ -553,6 +576,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
     (scroller as React.MutableRefObject<HTMLDivElement | null>).current = el;
     flipRef(el);
   }, [flipRef]);
+  const asideRef = React.useRef<HTMLElement>(null);
   const [sideW, setSideW] = useState<number>(savedSideW);
   const [resizing, setResizing] = useState<boolean>(false);
   const startResize = (e: React.PointerEvent<HTMLDivElement>): void => {
@@ -561,14 +585,25 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
     const startX: number = e.clientX;
     const startW: number = sideW;
     let latestW: number = startW;
+    let raf = 0;
     setResizing(true);
     document.body.style.cursor = 'col-resize';
     document.body.style.userSelect = 'none';
     const onMove = (ev: PointerEvent): void => {
       latestW = clampSide(startW + (ev.clientX - startX));
-      setSideW(latestW);
+      if (!raf) {
+        raf = window.requestAnimationFrame(() => {
+          raf = 0;
+          if (asideRef.current) asideRef.current.style.width = `${latestW}px`;
+        });
+      }
     };
     const onUp = (): void => {
+      if (raf) {
+        window.cancelAnimationFrame(raf);
+        raf = 0;
+      }
+      setSideW(latestW);
       setResizing(false);
       document.body.style.cursor = '';
       document.body.style.userSelect = '';
@@ -709,54 +744,138 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
     }
     if (scroller.current) scroller.current.scrollTop = 0;
   }, [drawer, open, ui.focus]);
-  const topics: SnapshotTopic[] = data.topics.filter((t: SnapshotTopic) => t.kind === 'topic');
-  const pins: SnapshotTopic[] = pinnedTopics(topics.filter((t: SnapshotTopic) => !t.archived));
-  // 话题头像一样宽（按最长的号码，至少 T 加三位）：一列标题对成一条线，T7 和 T645 不会让标题错开
-  const logoChars: number = topics.reduce((most: number, t: SnapshotTopic) => Math.max(most, t.number ? String(t.number).length + 1 : 0), 4);
-  const qKeys = new Set<string>(data.questions.map((q) => q.topic_key));
-  // 要你处理：和看板、手机标签栏同一个数（projectData.ts asks）：管家、负责人的题，可能卡住，护栏停住的专项都算
-  const a: Asks = asks(data, now);
-  const act: number = askSum(askNumbers(a, data.asks));
-  const stoppedKeys: Set<string> = stoppedSet(a);
-  // “N 在做”同看板结论带：可能卡住的算在要你处理里，不再数一遍
-  const running: number = topics.filter((t: SnapshotTopic) => toneOf(t) === 'running').length;
-  const ids = new Set<string>(data.projects.map((p: SnapshotProject) => p.key));
-  const role = stewardName(data);
-  const commissions = data.projects.filter(openSteward).length;
-  const taken: Set<string> = stewardTakenKeys(data.questions);
-  const stewardLeadKeys = new Set<string>(
-    data.projects.filter((p) => p.is_steward && p.lead_topic_key).map((p) => p.lead_topic_key as string),
-  );
-  const stewardWaitTokens = new Set<string>([
-    ...stewardPendingQuestions(data).map((q) => q.token),
-    ...data.questions.filter((q) => q.state === 'open' && stewardLeadKeys.has(q.topic_key)).map((q) => q.token),
-  ]);
-  const stewardWaitCount: number = stewardWaitTokens.size;
-  const groups: SideProject[] = data.projects.filter(ordinaryProject).map((p: SnapshotProject): SideProject => {
-    const members: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key);
-    const own: SnapshotTopic[] = members.filter((t: SnapshotTopic) => !t.archived).sort(byRecent);
+  const derived = useMemo(() => {
+    const topics: SnapshotTopic[] = [];
+    const topicByKey = new Map<string, SnapshotTopic>();
+    const topicsByProject = new Map<string, SnapshotTopic[]>();
+    let logoChars = 4;
+    let running = 0;
+    for (const t of data.topics) {
+      topicByKey.set(t.key, t);
+      if (t.kind !== 'topic') continue;
+      topics.push(t);
+      if (t.number) {
+        const len = String(t.number).length + 1;
+        if (len > logoChars) logoChars = len;
+      }
+      if (toneOf(t) === 'running') running += 1;
+      if (t.project_key) {
+        let arr = topicsByProject.get(t.project_key);
+        if (!arr) {
+          arr = [];
+          topicsByProject.set(t.project_key, arr);
+        }
+        arr.push(t);
+      }
+    }
+    const pins: SnapshotTopic[] = pinnedTopics(topics.filter((t: SnapshotTopic) => !t.archived));
+    const qKeys = new Set<string>(data.questions.map((q) => q.topic_key));
+    const a: Asks = asks(data, now);
+    const act: number = askSum(askNumbers(a, data.asks));
+    const stoppedKeys: Set<string> = stoppedSet(a);
+    const ids = new Set<string>(data.projects.map((p: SnapshotProject) => p.key));
+    const role = stewardName(data);
+    const commissions = data.projects.filter(openSteward).length;
+    const taken: Set<string> = stewardTakenKeys(data.questions);
+    const stewardLeadKeys = new Set<string>(
+      data.projects.filter((p) => p.is_steward && p.lead_topic_key).map((p) => p.lead_topic_key as string),
+    );
+    const stewardWaitTokens = new Set<string>([
+      ...stewardPendingQuestions(data).map((q) => q.token),
+      ...data.questions.filter((q) => q.state === 'open' && stewardLeadKeys.has(q.topic_key)).map((q) => q.token),
+    ]);
+    const stewardWaitCount: number = stewardWaitTokens.size;
+    const groups: SideProject[] = data.projects.filter(ordinaryProject).map((p: SnapshotProject): SideProject => {
+      const members: SnapshotTopic[] = topicsByProject.get(p.key) ?? [];
+      const own: SnapshotTopic[] = members.filter((t: SnapshotTopic) => !t.archived).sort(byRecent);
+      return {
+        p,
+        topics: own,
+        waiting: own.filter((t: SnapshotTopic) => (isWaiting(t) || qKeys.has(t.key)) && !taken.has(t.key)).length,
+        stopped: own.filter((t: SnapshotTopic) => stoppedKeys.has(t.key)).length,
+        running: own.filter(isRunning).length,
+        earlier: isEarlierProject(p, members, qKeys, now),
+      };
+    });
+    const { live, old, expired } = projectGroups(groups, (x) => x.earlier);
+    const liveMain: SideProject[] = [];
+    const liveSide: SideProject[] = [];
+    for (const x of live) {
+      if (isMainLaneProject(x.p)) liveMain.push(x);
+      else liveSide.push(x);
+    }
+    const isHot = (t: SnapshotTopic): boolean => isWaiting(t) || isRunning(t) || qKeys.has(t.key) || stoppedKeys.has(t.key);
+    const loose: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => !t.project_key || !ids.has(t.project_key)).sort(byRecent);
+    const archivedTopics: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => !!t.archived).sort(byRecent);
+    const activeLoose: SnapshotTopic[] = loose.filter((t: SnapshotTopic) => !t.archived);
+    const looseHot: SnapshotTopic[] = activeLoose.filter(isHot);
+    const numbered: SnapshotTopic[] = [...looseHot, ...activeLoose.filter((t: SnapshotTopic) => !isHot(t) && !!t.number)];
+    const unnumbered: SnapshotTopic[] = activeLoose.filter((t: SnapshotTopic) => !isHot(t) && !t.number);
+    const isIdleTopic = (t: SnapshotTopic): boolean => !isHot(t) && !t.unseen && now - t.updated_at > QUIET_DAYS * 86400;
+    const freshNumbered: SnapshotTopic[] = numbered.filter((t: SnapshotTopic) => !isIdleTopic(t));
+    const recentNumbered: SnapshotTopic[] = freshNumbered.length ? freshNumbered : numbered.slice(0, 5);
+    const recentSet = new Set<SnapshotTopic>(recentNumbered);
+    const idleNumbered: SnapshotTopic[] = numbered.filter((t: SnapshotTopic) => !recentSet.has(t));
+    const wsMap = new Map<string, SnapshotTopic[]>();
+    for (const t of numbered) {
+      const key: string = (t.workspace || t.config?.workspace || '').trim() || '未分组';
+      let arr = wsMap.get(key);
+      if (!arr) {
+        arr = [];
+        wsMap.set(key, arr);
+      }
+      arr.push(t);
+    }
+    const wsGroups: SideWorkspace[] = [...wsMap.entries()].map(([name, list]: [string, SnapshotTopic[]]): SideWorkspace => {
+      let last = 0;
+      let w = 0;
+      let st = 0;
+      let rn = 0;
+      for (const t of list) {
+        if (t.updated_at > last) last = t.updated_at;
+        if (isWaiting(t) || qKeys.has(t.key)) w += 1;
+        if (stoppedKeys.has(t.key)) st += 1;
+        if (isRunning(t)) rn += 1;
+      }
+      return { name, topics: [...list].sort(byRecent), waiting: w, stopped: st, running: rn, last };
+    }).sort((x: SideWorkspace, y: SideWorkspace) => {
+      const rx: number = x.waiting || x.stopped ? 0 : x.running ? 1 : 2;
+      const ry: number = y.waiting || y.stopped ? 0 : y.running ? 1 : 2;
+      return rx - ry || y.last - x.last || x.name.localeCompare(y.name);
+    });
+    const miniHotOnes: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => !t.archived && isHot(t)).slice(0, 12);
     return {
-      p,
-      topics: own,
-      waiting: own.filter((t: SnapshotTopic) => (isWaiting(t) || qKeys.has(t.key)) && !taken.has(t.key)).length,
-      stopped: own.filter((t: SnapshotTopic) => stoppedKeys.has(t.key)).length,
-      running: own.filter(isRunning).length,
-      earlier: isEarlierProject(p, members, qKeys, now),
+      topicByKey,
+      pins,
+      logoChars,
+      act,
+      stoppedKeys,
+      running,
+      role,
+      commissions,
+      taken,
+      stewardWaitCount,
+      groups,
+      live,
+      liveMain,
+      liveSide,
+      old,
+      expired,
+      archivedTopics,
+      looseHot,
+      numbered,
+      unnumbered,
+      recentNumbered,
+      idleNumbered,
+      wsMap,
+      wsGroups,
+      miniHotOnes,
     };
-  });
-  // 专项按开的时间固定排，话题有进展不挪位置（byProjectStart）；专项里的话题照旧按动静排（ProjectGroup）
-  const { live, old, expired } = projectGroups(groups, (x) => x.earlier);
-  const hot = (t: SnapshotTopic): boolean => isWaiting(t) || isRunning(t) || qKeys.has(t.key) || stoppedKeys.has(t.key);
-  const loose: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => !t.project_key || !ids.has(t.project_key)).sort(byRecent);
-  const archivedTopics: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => !!t.archived).sort(byRecent);
-  const activeLoose: SnapshotTopic[] = loose.filter((t: SnapshotTopic) => !t.archived);
-  const looseHot: SnapshotTopic[] = activeLoose.filter(hot);
-  const numbered: SnapshotTopic[] = [...looseHot, ...activeLoose.filter((t: SnapshotTopic) => !hot(t) && !!t.number)];
-  const unnumbered: SnapshotTopic[] = activeLoose.filter((t: SnapshotTopic) => !hot(t) && !t.number);
-  const isIdleTopic = (t: SnapshotTopic): boolean => !hot(t) && !t.unseen && now - t.updated_at > QUIET_DAYS * 86400;
-  const freshNumbered: SnapshotTopic[] = numbered.filter((t: SnapshotTopic) => !isIdleTopic(t));
-  const recentNumbered: SnapshotTopic[] = freshNumbered.length ? freshNumbered : numbered.slice(0, 5);
-  const idleNumbered: SnapshotTopic[] = numbered.filter((t: SnapshotTopic) => !recentNumbered.includes(t));
+  }, [data, now]);
+  const {
+    topicByKey, pins, logoChars, act, stoppedKeys, running, role, commissions, taken, stewardWaitCount,
+    groups, live, liveMain, liveSide, old, expired, archivedTopics, looseHot, numbered, unnumbered, recentNumbered, idleNumbered, wsMap, wsGroups, miniHotOnes,
+  } = derived;
   const shownN: number = Math.max(shown, looseHot.length);
   const isOn = (t: SnapshotTopic): boolean => loc.pathname === `/topics/${encodeURIComponent(t.key)}`;
   const idleHere: string = idleNumbered.find(isOn)?.key ?? '';
@@ -783,29 +902,12 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
     setPref('grp.old', oldOpen ? '0' : '1');
     setOldOpen(!oldOpen);
   };
-  // 按工作区把未归入专项的会话分组（类似 Codex 桌面端的「工作区 + 会话」视图）
-  const wsMap = new Map<string, SnapshotTopic[]>();
-  for (const t of numbered) {
-    const key: string = (t.workspace || t.config?.workspace || '').trim() || '未分组';
-    const arr: SnapshotTopic[] = wsMap.get(key) ?? [];
-    arr.push(t);
-    wsMap.set(key, arr);
-  }
-  const wsGroups: SideWorkspace[] = [...wsMap.entries()].map(([name, list]: [string, SnapshotTopic[]]): SideWorkspace => ({
-    name,
-    topics: [...list].sort(byRecent),
-    waiting: list.filter((t: SnapshotTopic) => isWaiting(t) || qKeys.has(t.key)).length,
-    stopped: list.filter((t: SnapshotTopic) => stoppedKeys.has(t.key)).length,
-    running: list.filter(isRunning).length,
-    last: Math.max(0, ...list.map((t: SnapshotTopic) => t.updated_at)),
-  })).sort((x: SideWorkspace, y: SideWorkspace) => {
-    const rx: number = x.waiting || x.stopped ? 0 : x.running ? 1 : 2;
-    const ry: number = y.waiting || y.stopped ? 0 : y.running ? 1 : 2;
-    return rx - ry || y.last - x.last || x.name.localeCompare(y.name);
-  });
-  const configuredWs: string[] = mergeLaunchWorkspacesMulti(launchData, peerLaunchEntries)
-    .map((w) => w.name)
-    .filter((name: string) => !!name && !wsMap.has(name));
+  const configuredWs: string[] = useMemo(
+    () => mergeLaunchWorkspacesMulti(launchData, peerLaunchEntries)
+      .map((w) => w.name)
+      .filter((name: string) => !!name && !wsMap.has(name)),
+    [launchData, peerLaunchEntries, wsMap],
+  );
   // 手机抽屉：点了链接才收起（换页本来也会收）；展开收起专项、点“还有 N 个”、点搜索框都不收
   const go = (e: React.MouseEvent): void => {
     if (drawer && e.target instanceof Element && e.target.closest('a')) setMenu(false);
@@ -848,6 +950,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
     <TopicDragOn.Provider value={dragOn}>
     <TopicMoveOn.Provider value={moveOn}>
     <aside
+      ref={asideRef}
       className={`side a-side${mini ? ' mini' : ''}${drawer ? ` drawer-side${open ? ' open' : ''}` : ''}${resizing ? ' resizing' : ''}`}
       aria-hidden={drawer && !open ? true : undefined}
       onClick={go}
@@ -884,7 +987,13 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
               {mini ? null : <span className="t">新话题</span>}
             </Link>
           ) : null}
-          <Link to="/butler" className={`row a-nav ${loc.pathname === '/butler' ? 'on' : ''}`} title="大厅：你、管家和各专项的负责人">
+          <Link
+            to="/butler"
+            className={`row a-nav ${loc.pathname === '/butler' ? 'on' : ''}`}
+            title="大厅：你、管家和各专项的负责人"
+            onMouseEnter={() => prefetchRoom(qc)}
+            onTouchStart={() => prefetchRoom(qc)}
+          >
             <RoleAvatar name="butler" />
             {mini ? null : <span className="t">大厅</span>}
           </Link>
@@ -912,7 +1021,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
             ) : null}
           </Link>
           {mini ? (
-            <MiniTopics hotOnes={topics.filter((t: SnapshotTopic) => !t.archived && hot(t)).slice(0, 12)} pins={pins} isOn={isOn} stoppedKeys={stoppedKeys} />
+            <MiniTopics hotOnes={miniHotOnes} pins={pins} isOn={isOn} stoppedKeys={stoppedKeys} />
           ) : (
             <>
               {pins.length ? <PinnedGroup pins={pins} isOn={isOn} stoppedKeys={stoppedKeys} canPinFor={canPinFor} endedProjects={endedProjects} /> : null}
@@ -926,22 +1035,22 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
                 <>
                   <div className="a-lane-head is-main" data-testid="side-lane-main">
                     <span>主线</span>
-                    <em>{live.filter((x: SideProject) => isMainLaneProject(x.p)).length}</em>
+                    <em>{liveMain.length}</em>
                   </div>
-                  {live.filter((x: SideProject) => isMainLaneProject(x.p)).length ? (
-                    live.filter((x: SideProject) => isMainLaneProject(x.p)).map((x: SideProject) => (
-                      <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} canPinFor={canPinFor} canPinProject={canPinProject} canSwitchLane={canSwitchProjectLane} onArchive={handleArchive} onRename={handleRename} />
+                  {liveMain.length ? (
+                    liveMain.map((x: SideProject) => (
+                      <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} taken={taken} lead={x.p.lead_topic_key ? topicByKey.get(x.p.lead_topic_key) : undefined} canPinFor={canPinFor} canPinProject={canPinProject} canSwitchLane={canSwitchProjectLane} onArchive={handleArchive} onRename={handleRename} />
                     ))
                   ) : (
                     <div className="a-lane-empty">暂无主线专项</div>
                   )}
                   <div className="a-lane-head is-side" data-testid="side-lane-side">
                     <span>副线</span>
-                    <em>{live.filter((x: SideProject) => !isMainLaneProject(x.p)).length}</em>
+                    <em>{liveSide.length}</em>
                   </div>
-                  {live.filter((x: SideProject) => !isMainLaneProject(x.p)).length ? (
-                    live.filter((x: SideProject) => !isMainLaneProject(x.p)).map((x: SideProject) => (
-                      <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} canPinFor={canPinFor} canPinProject={canPinProject} canSwitchLane={canSwitchProjectLane} onArchive={handleArchive} onRename={handleRename} />
+                  {liveSide.length ? (
+                    liveSide.map((x: SideProject) => (
+                      <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} taken={taken} lead={x.p.lead_topic_key ? topicByKey.get(x.p.lead_topic_key) : undefined} canPinFor={canPinFor} canPinProject={canPinProject} canSwitchLane={canSwitchProjectLane} onArchive={handleArchive} onRename={handleRename} />
                     ))
                   ) : (
                     <div className="a-lane-empty">暂无副线专项</div>
@@ -949,7 +1058,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
                 </>
               ) : (
                 live.map((x: SideProject) => (
-                  <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} canPinFor={canPinFor} canPinProject={canPinProject} canSwitchLane={canSwitchProjectLane} onArchive={handleArchive} onRename={handleRename} />
+                  <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} taken={taken} lead={x.p.lead_topic_key ? topicByKey.get(x.p.lead_topic_key) : undefined} canPinFor={canPinFor} canPinProject={canPinProject} canSwitchLane={canSwitchProjectLane} onArchive={handleArchive} onRename={handleRename} />
                 ))
               )}
               {old.length ? (
@@ -963,7 +1072,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
                   {oldOpen ? (
                     <div className="a-archive-list" id={`${drawer ? 'drawer' : 'side'}-earlier-projects`}>
                       {old.map((x: SideProject) => (
-                        <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} canPinFor={canPinFor} canPinProject={canPinProject} canSwitchLane={canSwitchProjectLane} onArchive={handleArchive} onRename={handleRename} />
+                        <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} taken={taken} lead={x.p.lead_topic_key ? topicByKey.get(x.p.lead_topic_key) : undefined} canPinFor={canPinFor} canPinProject={canPinProject} canSwitchLane={canSwitchProjectLane} onArchive={handleArchive} onRename={handleRename} />
                       ))}
                     </div>
                   ) : null}
@@ -975,7 +1084,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
                     <span>已过期</span><span className="a-archive-count">{expired.length}</span><ChevronRight aria-hidden="true" />
                   </button>
                   {expiredOpen && expired.map((x) => (
-                    <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} canPinFor={canPinFor} canPinProject={canPinProject} canSwitchLane={canSwitchProjectLane} onArchive={handleArchive} onRename={handleRename} />
+                    <ProjectGroup key={x.p.key} x={x} snap={data} stoppedKeys={stoppedKeys} taken={taken} lead={x.p.lead_topic_key ? topicByKey.get(x.p.lead_topic_key) : undefined} canPinFor={canPinFor} canPinProject={canPinProject} canSwitchLane={canSwitchProjectLane} onArchive={handleArchive} onRename={handleRename} />
                   ))}
                 </section>
               ) : null}
@@ -1432,6 +1541,28 @@ const StaleBar: React.FC<{ words: string; onRetry: () => void }> = ({ words, onR
   </div>
 );
 
+const StaleBarHost: React.FC<{
+  syncedAt: string | null | undefined;
+  down: boolean;
+  pathname: string;
+  onRetry: () => void;
+  onActiveChange: (active: boolean) => void;
+}> = React.memo(({ syncedAt, down, pathname, onRetry, onActiveChange }) => {
+  const staleNow: number = useTick(15000);
+  const behind: string = syncedAt ? staleWords(syncedAt, staleNow * 1000) : '';
+  const shownAt: string = syncedAt ? hhmm(Date.parse(syncedAt) / 1000) : '';
+  const words: string = down
+    ? `连不上服务器，显示的是${shownAt ? ` ${shownAt} 的` : '旧'}数据`
+    : behind && pathname !== '/' && pathname !== '/board'
+      ? `Covey ${behind}，显示的是${shownAt ? ` ${shownAt} 的` : '旧'}数据`
+      : '';
+  useEffect(() => {
+    onActiveChange(Boolean(words));
+  }, [words, onActiveChange]);
+  if (!words) return null;
+  return <StaleBar words={words} onRetry={onRetry} />;
+});
+
 const Shell: React.FC = () => {
   const desktop: boolean = useIsDesktop();
   const ui = useUi();
@@ -1441,15 +1572,10 @@ const Shell: React.FC = () => {
   const motionRef = usePageMotion<HTMLElement>(!desktop);
   const { isLoading, isError, error, refetch, data, fetchStatus } = useSnapshot();
   const loc = useLocation();
-  const staleNow: number = useTick(15000);
   // 没网时请求是挂起的（不算出错）；有旧数据就接着显示，顶上说明
   const down: boolean = !!data && (isError || fetchStatus === 'paused');
-  const behind: string = data?.synced_at ? staleWords(data.synced_at, staleNow * 1000) : '';
-  const shownAt: string = data?.synced_at ? hhmm(Date.parse(data.synced_at) / 1000) : '';
-  // 看板页头自己写着“N 分钟没同步”，那一页只在连不上时出这一条
-  const staleWordsLine: string = down
-    ? `连不上服务器，显示的是${shownAt ? ` ${shownAt} 的` : '旧'}数据`
-    : behind && loc.pathname !== '/' && loc.pathname !== '/board' ? `Covey ${behind}，显示的是${shownAt ? ` ${shownAt} 的` : '旧'}数据` : '';
+  const [hasStale, setHasStale] = useState<boolean>(false);
+  const handleRetry = useCallback(() => { void refetch(); }, [refetch]);
   const [drawerReady, setDrawerReady] = useState<boolean>(false);
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
   const openSearch = useCallback(() => setSearchOpen(true), []);
@@ -1476,7 +1602,7 @@ const Shell: React.FC = () => {
     return () => window.clearTimeout(id);
   }, [desktop, ui.menu]);
   useMatch('/');
-  const cls: string = `${themeClass(ui)}${desktop ? '' : ' m'}${inFeishu ? ' in-feishu' : ''}${kbOpen ? ' kb-open' : ''}${staleWordsLine ? ' has-stale' : ''}`;
+  const cls: string = `${themeClass(ui)}${desktop ? '' : ' m'}${inFeishu ? ' in-feishu' : ''}${kbOpen ? ' kb-open' : ''}${hasStale ? ' has-stale' : ''}`;
   // 数据还没到：在取，或没网时请求挂着（这时不算“在载入”，以前会落到各页自己的空白上）
   if (isLoading || (!data && !isError)) {
     return (
@@ -1535,7 +1661,7 @@ const Shell: React.FC = () => {
       >
         {desktop ? <Sidebar mini={ui.collapsed} onSearch={openSearch} /> : null}
         <main className="main" ref={motionRef}>
-          {staleWordsLine ? <StaleBar words={staleWordsLine} onRetry={() => void refetch()} /> : null}
+          <StaleBarHost syncedAt={data.synced_at} down={down} pathname={loc.pathname} onRetry={handleRetry} onActiveChange={setHasStale} />
           <Outlet />
         </main>
         {!desktop && (drawerReady || ui.menu) ? (
@@ -1547,9 +1673,11 @@ const Shell: React.FC = () => {
         {desktop ? null : <TabBar />}
       </div>
       <QuotaOrb />
-      <FilePreviewDrawer />
+      <FilePreviewHost />
       <ProjectMoveConfirm />
-      {searchOpen ? <SearchDialog onClose={() => setSearchOpen(false)} /> : null}
+      <Suspense fallback={null}>
+        {searchOpen ? <SearchDialog onClose={() => setSearchOpen(false)} /> : null}
+      </Suspense>
     </div>
   );
 };

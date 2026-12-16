@@ -1,6 +1,6 @@
 /* 网页发给 Covey 的操作发出去以后怎么等、等到什么再拉什么（T765 F1）：全是纯函数，网络、定时器、缓存都从 deps 传进来，
  * 所以节奏和状态能在单测里用假时钟走一遍（scripts/op-track.test.mjs）。接真请求和 react-query 的在 sendOp.ts。 */
-import type { OutboxRequest, OutboxView, RoomResponse, SnapshotResponse, SnapshotTopic, TurnsResponse } from '@shared/api.interface';
+import type { OutboxRequest, OutboxView, QuestionView, RoomResponse, SnapshotResponse, SnapshotTopic, TurnsResponse } from '@shared/api.interface';
 import { OP_WAIT_MS } from './opWords';
 
 /** 带给服务端的 wait（秒）：新服务端最多挂这么久等回执，旧服务端不认、马上回 */
@@ -188,13 +188,38 @@ export function optimisticTopic(
     }
     return { ...t, archived: true, archived_at: now };
   }
+  if (body.kind === 'end') {
+    if (t.kind !== 'topic') return null;
+    if (!t.board && t.tone === 'cancelled' && t.state === '已停止') return null;
+    return { ...t, board: '', state: '已停止', tone: 'cancelled' };
+  }
+  if (body.kind === 'recover') {
+    const p: Record<string, unknown> = (body.payload ?? {}) as Record<string, unknown>;
+    if (p.action === 'stop_auto_retry') return null;
+    if (!t.board && t.tone === 'running' && t.state === '在做') return null;
+    return { ...t, board: '', state: '在做', tone: 'running' };
+  }
+  if (body.kind === 'stop') {
+    const p: Record<string, unknown> = (body.payload ?? {}) as Record<string, unknown>;
+    if (p.collab) return null;
+    if (t.progress?.stopping) return null;
+    return { ...t, progress: { ...(t.progress ?? {}), stopping: true } };
+  }
+  if (body.kind === 'answer') {
+    const p: Record<string, unknown> = (body.payload ?? {}) as Record<string, unknown>;
+    if (p.restore === true) return null;
+    if (t.tone !== 'waiting' && t.state !== '等你') return null;
+    const aside: boolean = p.aside === true;
+    return { ...t, state: aside ? '空闲' : '在做', tone: aside ? 'done' : 'running' };
+  }
   return null;
 }
 
 export interface Optimistic {
   key: string;
-  placed: SnapshotTopic;
-  was: SnapshotTopic;
+  placed: SnapshotTopic | null;
+  was: SnapshotTopic | null;
+  removedQuestions?: QuestionView[];
 }
 
 export function applyOptimistic(
@@ -203,22 +228,58 @@ export function applyOptimistic(
 ): { snap: SnapshotResponse; mark: Optimistic } | null {
   if (!snap || !body.topic_key) return null;
   const i: number = snap.topics.findIndex((t: SnapshotTopic) => t.key === body.topic_key);
-  if (i < 0) return null;
-  const was: SnapshotTopic = snap.topics[i];
-  const placed: SnapshotTopic | null = optimisticTopic(body, was);
-  if (!placed) return null;
-  const topics: SnapshotTopic[] = snap.topics.slice();
-  topics[i] = placed;
-  return { snap: { ...snap, topics }, mark: { key: body.topic_key, placed, was } };
+  const was: SnapshotTopic | null = i >= 0 ? snap.topics[i] : null;
+  const placed: SnapshotTopic | null = was ? optimisticTopic(body, was) : null;
+
+  let removedQuestions: QuestionView[] | undefined;
+  let nextQuestions: QuestionView[] = snap.questions;
+  const p: Record<string, unknown> = (body.payload ?? {}) as Record<string, unknown>;
+  if (body.kind === 'answer' && p.restore !== true && typeof p.token === 'string' && p.token) {
+    const token: string = p.token;
+    const matched = snap.questions.filter((q: QuestionView) => q.token === token);
+    if (matched.length) {
+      removedQuestions = matched;
+      nextQuestions = snap.questions.filter((q: QuestionView) => q.token !== token);
+    }
+  } else if (body.kind === 'end') {
+    const matched = snap.questions.filter((q: QuestionView) => q.topic_key === body.topic_key);
+    if (matched.length) {
+      removedQuestions = matched;
+      nextQuestions = snap.questions.filter((q: QuestionView) => q.topic_key !== body.topic_key);
+    }
+  }
+
+  if (!placed && !removedQuestions) return null;
+  const topics: SnapshotTopic[] = placed ? snap.topics.slice() : snap.topics;
+  if (placed && i >= 0) topics[i] = placed;
+  return {
+    snap: { ...snap, topics, questions: nextQuestions },
+    mark: { key: body.topic_key, placed, was, ...(removedQuestions ? { removedQuestions } : {}) },
+  };
 }
 
 export function undoOptimistic(snap: SnapshotResponse | undefined, mark: Optimistic): SnapshotResponse | null {
   if (!snap) return null;
-  const i: number = snap.topics.findIndex((t: SnapshotTopic) => t === mark.placed);
-  if (i < 0) return null;
-  const topics: SnapshotTopic[] = snap.topics.slice();
-  topics[i] = mark.was;
-  return { ...snap, topics };
+  let changed = false;
+  let topics: SnapshotTopic[] = snap.topics;
+  if (mark.placed && mark.was) {
+    const i: number = snap.topics.findIndex((t: SnapshotTopic) => t === mark.placed);
+    if (i >= 0) {
+      topics = snap.topics.slice();
+      topics[i] = mark.was;
+      changed = true;
+    }
+  }
+  let questions: QuestionView[] = snap.questions;
+  if (mark.removedQuestions?.length) {
+    const existing = new Set<string>(snap.questions.map((q: QuestionView) => q.token));
+    const restore = mark.removedQuestions.filter((q: QuestionView) => !existing.has(q.token));
+    if (restore.length) {
+      questions = [...restore, ...snap.questions];
+      changed = true;
+    }
+  }
+  return changed ? { ...snap, topics, questions } : null;
 }
 
 export const shouldUndo = (phase: TrackResult['phase'], gone: boolean): boolean => phase === 'failed' || (phase === 'timeout' && !gone);

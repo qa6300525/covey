@@ -26,7 +26,9 @@ import { adaptivePollMs, ASIDE_TURNS_MS, createPollBackoffController, subagentPo
 import { applyPendingJoins } from '@client/src/cv/joinPlan';
 import { askCounts, asks } from '@client/src/cv/projectData';
 import { mergeOlderRoom, mergeRoomResponse, mergeTopicTurns, olderRoomBefore, type RoomWithFloor } from '@client/src/data/roomFloor';
-import { trackOp, waitOutbox } from '@client/src/cv/sendOp';
+import { loadCachedSnapshot, saveCachedSnapshot } from '@client/src/data/snapCache';
+import { dropOptimistic, putOptimistic, shortOpWaitMs, trackOp, waitOutbox } from '@client/src/cv/sendOp';
+import type { Optimistic } from '@client/src/cv/opTrack';
 import { noteSyncFailure, reconcileSnapshotWithSyncMeta } from '@client/src/lib/syncMeta';
 
 /** 空闲时默认轮询间隔；运行中或刚发完指令/刚交互时立刻走最快档，静置/报错自动退避（有上限） */
@@ -98,18 +100,24 @@ function usePollInteractionWatcher(qc: QueryClient): void {
         ctrl?.planInteractionWake(FAST_SNAPSHOT_MS);
         refetchActiveQueries();
       };
+      const onPassiveActivity = (): void => {
+        const ctrl = getPollCtrl();
+        // 空闲态下持续打字/滚轮不反复重置时钟锁死 600ms/1000ms 高频轮询；仅已进入长退避（>=15s）时唤醒一次
+        if (!ctrl || ctrl.getIdleMs() < 15_000) return;
+        onInteract();
+      };
       const passive: AddEventListenerOptions = { passive: true };
       document.addEventListener('pointerdown', onInteract, passive);
-      document.addEventListener('keydown', onInteract, passive);
-      document.addEventListener('wheel', onInteract, passive);
+      document.addEventListener('keydown', onPassiveActivity, passive);
+      document.addEventListener('wheel', onPassiveActivity, passive);
       document.addEventListener('touchstart', onInteract, passive);
       document.addEventListener('visibilitychange', onResume);
       window.addEventListener('online', onResume);
       stopInteractionWatch = () => {
         clearPendingWakeTimer();
         document.removeEventListener('pointerdown', onInteract);
-        document.removeEventListener('keydown', onInteract);
-        document.removeEventListener('wheel', onInteract);
+        document.removeEventListener('keydown', onPassiveActivity);
+        document.removeEventListener('wheel', onPassiveActivity);
         document.removeEventListener('touchstart', onInteract);
         document.removeEventListener('visibilitychange', onResume);
         window.removeEventListener('online', onResume);
@@ -140,12 +148,13 @@ function computeAdaptiveInterval(active: boolean, fastMs: number): number | fals
 }
 
 /** 取快照：刚在网页上收进专项、Covey 新数据还没到的话题先挂到专项下（cv/joinPlan.ts），不闪回原处 */
-const fetchSnapshotJoined = async (): Promise<SnapshotResponse> => {
+const fetchSnapshotJoined = async ({ signal }: { signal?: AbortSignal } = {}): Promise<SnapshotResponse> => {
   try {
     const snap: SnapshotResponse = applyPendingJoins(
-      await fetchSnapshot((peerOnly) => askCounts(asks(peerOnly, Date.now() / 1000))),
+      await fetchSnapshot((peerOnly) => askCounts(asks(peerOnly, Date.now() / 1000)), signal),
     );
     getPollCtrl()?.recordFetchAt();
+    saveCachedSnapshot(snap);
     return snap;
   } catch (err) {
     getPollCtrl()?.recordFailure();
@@ -157,14 +166,16 @@ export const turnsKey = (key: string): readonly unknown[] => ['turns', key];
 
 /** 当前登录的人（头像用）；取不到就是 null，页面画中性图标 */
 export const useMe = () =>
-  useQuery({ queryKey: ME_KEY, queryFn: fetchMe, staleTime: Infinity, gcTime: Infinity, retry: 1 });
+  useQuery({ queryKey: ME_KEY, queryFn: () => fetchMe(), staleTime: Infinity, gcTime: Infinity, retry: 1 });
 
 export const useSnapshot = () => {
   const qc: QueryClient = useQueryClient();
   usePollInteractionWatcher(qc);
   return useQuery<SnapshotResponse>({
     queryKey: SNAPSHOT_KEY,
-    queryFn: fetchSnapshotJoined,
+    queryFn: ({ signal }) => fetchSnapshotJoined({ signal }),
+    initialData: () => loadCachedSnapshot(),
+    initialDataUpdatedAt: 0,
     structuralSharing: (oldData, newData) =>
       typeof reconcileSnapshotWithSyncMeta === 'function'
         ? reconcileSnapshotWithSyncMeta(oldData as SnapshotResponse | undefined, newData as SnapshotResponse)
@@ -245,13 +256,13 @@ function mePeersSig(me: WorkbenchMe | null | undefined): string {
     .join('\n');
 }
 
-export async function fetchMerged(qc: QueryClient, key: string): Promise<TurnsResponse> {
+export async function fetchMerged(qc: QueryClient, key: string, signal?: AbortSignal): Promise<TurnsResponse> {
   const prev: TurnsResponse | undefined = qc.getQueryData<TurnsResponse>(turnsKey(key));
   const after: number | null = afterOf(prev);
   // since：排在在跑那一轮前面、后来才补全的行（你那一行的图后传上来）也要换新的；只按 after 取，它们要刷新页面才看得到（2026-11-28 T932）
   let res: TurnsResponse;
   try {
-    res = await fetchTurns(key, after, prev?.cursor ?? null);
+    res = await fetchTurns(key, after, prev?.cursor ?? null, signal);
     getPollCtrl()?.recordFetchAt();
   } catch (err) {
     getPollCtrl()?.recordFailure();
@@ -267,7 +278,7 @@ export async function fetchMerged(qc: QueryClient, key: string): Promise<TurnsRe
   if (!prev || after === null) return res;
   // 若服务端轮数回退（edit_resend / 回退），整份重拉，不保留已被删掉的旧轮次
   if (res.topic.round < prev.topic.round) {
-    return fetchTurns(key, null);
+    return fetchTurns(key, null, null, signal);
   }
   const turns: TurnView[] = mergeTopicTurns(prev.turns, res.turns, after);
   // v31：协作增量只带还开着的和最近动过的：按 key 合并进上一份
@@ -281,7 +292,7 @@ export function useTurns(key: string, use: TurnsUse = 'full') {
   usePollInteractionWatcher(qc);
   return useQuery<TurnsResponse>({
     queryKey: turnsKey(key),
-    queryFn: () => fetchMerged(qc, key),
+    queryFn: ({ signal }) => fetchMerged(qc, key, signal),
     enabled: use !== 'off',
     refetchInterval: (q) => {
       if (use === 'aside') return isDocHidden() ? false : ASIDE_TURNS_MS;
@@ -321,11 +332,11 @@ export function useRoomTurns(enabled = true, project: string | null = null) {
   const key: readonly unknown[] = roomKey(project);
   return useQuery<RoomWithFloor>({
     queryKey: key,
-    queryFn: async (): Promise<RoomWithFloor> => {
+    queryFn: async ({ signal }): Promise<RoomWithFloor> => {
       const prev: RoomWithFloor | undefined = qc.getQueryData<RoomWithFloor>(key);
       const after: string | null = prev?.cursor ?? null;
       try {
-        const res: RoomResponse = await fetchRoom(after, after ? { project } : { limit: ROOM_FIRST, project });
+        const res: RoomResponse = await fetchRoom(after, after ? { project, signal } : { limit: ROOM_FIRST, project, signal });
         getPollCtrl()?.recordFetchAt();
         return mergeRoomResponse(qc.getQueryData<RoomWithFloor>(key) ?? prev, res);
       } catch (err) {
@@ -385,11 +396,28 @@ export function loadOlderRoom(qc: QueryClient, project: string | null = null): P
 export function prefetchRoom(qc: QueryClient): void {
   void qc.prefetchQuery({
     queryKey: ROOM_KEY,
-    queryFn: async (): Promise<RoomWithFloor> => {
+    queryFn: async ({ signal }): Promise<RoomWithFloor> => {
       const prev: RoomWithFloor | undefined = qc.getQueryData<RoomWithFloor>(ROOM_KEY);
       const after: string | null = prev?.cursor ?? null;
-      const res: RoomResponse = await fetchRoom(after, after ? {} : { limit: ROOM_FIRST });
+      const res: RoomResponse = await fetchRoom(after, after ? { signal } : { limit: ROOM_FIRST, signal });
       return mergeRoomResponse(qc.getQueryData<RoomWithFloor>(ROOM_KEY) ?? prev, res);
+    },
+    staleTime: 5000,
+    gcTime: KEEP_MS,
+  });
+}
+
+/** 预取专项页负责人对话（悬停专项卡片/列表项时静默拉取） */
+export function prefetchProjectRoom(qc: QueryClient, project: string): void {
+  if (!project) return;
+  const key: readonly unknown[] = roomKey(project);
+  void qc.prefetchQuery({
+    queryKey: key,
+    queryFn: async ({ signal }): Promise<RoomWithFloor> => {
+      const prev: RoomWithFloor | undefined = qc.getQueryData<RoomWithFloor>(key);
+      const after: string | null = prev?.cursor ?? null;
+      const res: RoomResponse = await fetchRoom(after, after ? { project, signal } : { limit: ROOM_FIRST, project, signal });
+      return mergeRoomResponse(qc.getQueryData<RoomWithFloor>(key) ?? prev, res);
     },
     staleTime: 5000,
     gcTime: KEEP_MS,
@@ -399,7 +427,7 @@ export function prefetchRoom(qc: QueryClient): void {
 /** 鼠标移上去、手指一按就先取，点进去时已经在缓存里 */
 export function prefetchTurns(qc: QueryClient, key: string): void {
   if (!key) return;
-  void qc.prefetchQuery({ queryKey: turnsKey(key), queryFn: () => fetchMerged(qc, key), staleTime: 5000, gcTime: KEEP_MS });
+  void qc.prefetchQuery({ queryKey: turnsKey(key), queryFn: ({ signal }) => fetchMerged(qc, key, signal), staleTime: 5000, gcTime: KEEP_MS });
 }
 
 const WARMUP_MAX = 3;
@@ -569,15 +597,20 @@ export const useSemanticSearch = (q: string, { enabled = true }: { enabled?: boo
 
 export const useSendOutbox = () => {
   const qc: QueryClient = useQueryClient();
-  return useMutation<OutboxResponse, Error, OutboxRequest>({
-    mutationFn: (body: OutboxRequest) => postOutbox(body),
+  return useMutation<OutboxResponse, Error, OutboxRequest, { mark: Optimistic | null }>({
+    onMutate: (vars: OutboxRequest) => ({ mark: putOptimistic(qc, vars) }),
+    mutationFn: (body: OutboxRequest) => {
+      const waitMs: number = shortOpWaitMs(body.kind);
+      return postOutbox(body, waitMs > 0 ? { waitMs } : undefined);
+    },
     retry: false,
-    onSuccess: (_res: OutboxResponse, vars: OutboxRequest) => {
+    onError: (_err, _vars, ctx) => {
+      if (ctx?.mark) dropOptimistic(qc, ctx.mark);
+    },
+    onSuccess: (res: OutboxResponse, vars: OutboxRequest, ctx) => {
       if (vars.kind !== 'seen') getPollCtrl()?.noteInteraction(FAST_SNAPSHOT_MS);
-      void trackOp(qc, vars);
-      if (vars.topic_key) void qc.invalidateQueries({ queryKey: turnsKey(vars.topic_key) });
-      if (vars.payload?.room === true) void qc.invalidateQueries({ queryKey: ROOM_KEY });
-      if (vars.kind !== 'seen' && vars.kind !== 'topic_pin' && vars.kind !== 'project_pin') void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
+      // 交由 trackOp 统一接管（若 POST?wait_ms 已带回终态回执则免二次 GET 并立即按 pullPlan 拉取，不再与过早 invalidateQueries 撞车双拉）
+      void trackOp(qc, vars, { initialResult: res, mark: ctx?.mark ?? null });
     },
   });
 };
@@ -601,14 +634,14 @@ export const useStats = () =>
 export const useUsage = () =>
   useQuery<UsageResponse | null>({ queryKey: ['usage'], queryFn: fetchUsage, refetchInterval: 60000, staleTime: 30000, gcTime: KEEP_MS, placeholderData: keepPreviousData });
 
-export const useReport = (key: string) =>
+export const useReport = (key: string, opts?: { live?: boolean }) =>
   useQuery<ReportResponse>({
     queryKey: ['report', key],
     queryFn: () => fetchReport(key),
-    refetchInterval: 10000,
+    enabled: !!key,
+    refetchInterval: opts?.live ? 10000 : false,
     staleTime: 5000,
     gcTime: KEEP_MS,
-    placeholderData: keepPreviousData,
   });
 
 export const SETTINGS_KEY = ['settings'] as const;

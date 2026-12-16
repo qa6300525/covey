@@ -20,7 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { prefetchTurns, usePeers, useSearch, useSnapshot } from '@client/src/hooks/use-workbench';
+import { prefetchProjectRoom, prefetchTurns, usePeers, useSearch, useSnapshot } from '@client/src/hooks/use-workbench';
 import { SearchPanel } from './Search';
 import { RoleAvatar, TopicBadge } from './RoleAvatar';
 import { setMenu } from './store';
@@ -480,6 +480,9 @@ const SearchDialog: React.FC<{ onClose: () => void }> = ({ onClose }) => {
                       onMouseEnter={() => {
                         setActiveIdx(idx);
                         if (item.topicKey) prefetchTurns(qc, item.topicKey);
+                        else if (item.kind === 'project' && item.to.startsWith('/projects/')) {
+                          prefetchProjectRoom(qc, decodeURIComponent(item.to.slice('/projects/'.length)));
+                        }
                       }}
                       onClick={() => activateItem(item)}
                     >

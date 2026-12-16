@@ -118,12 +118,31 @@ export class WorkbenchController {
   }
 
   @Get('snapshot')
-  snapshot(@Req() req: Request, @Res({ passthrough: true }) res: Response): Promise<SnapshotResponse> {
+  async snapshot(@Req() req: Request, @Res({ passthrough: true }) res: Response): Promise<SnapshotResponse | undefined> {
     mustBeOwner(req);
     const node: string = nodeOf(req);
     // 这一版网页的构建时刻：页面每几秒取一次快照，拿它认出自己是不是发版前打开、没刷新的旧页面（shared/webBuild.ts）
     stampBuild(res);
-    return timed(res, () => this.svc.snapshot(node));
+    return timed(res, async () => {
+      res.setHeader('Cache-Control', 'private, no-cache');
+      const buildStamp: string = String(servedBuild());
+      const inm: string = typeof req.headers['if-none-match'] === 'string' ? req.headers['if-none-match'] : '';
+      if (inm) {
+        const etag: string = await this.svc.snapshotEtag(node, buildStamp);
+        res.setHeader('ETag', etag);
+        if (inm === etag || inm.split(',').some((t) => t.trim() === etag || t.trim() === '*')) {
+          res.status(304);
+          return undefined;
+        }
+        return this.svc.snapshot(node);
+      }
+      const [etag, snap] = await Promise.all([
+        this.svc.snapshotEtag(node, buildStamp),
+        this.svc.snapshot(node),
+      ]);
+      res.setHeader('ETag', etag);
+      return snap;
+    });
   }
 
   @Get('topics/:key/turns')

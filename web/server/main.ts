@@ -19,10 +19,14 @@ async function bootstrap() {
   await configureApp(app, { 
     disableSwagger: true,
   });
-  // /api/* 自动 Gzip（跳过 SSE、Range、/api/uploads、/api/__platform__ 与 /openapi）
+  // /api/* 与 /openapi/* 自动 Gzip（跳过 SSE、Range、/api/uploads、/api/__platform__ 与 /openapi 上传/图片二进制链路）
   const apiGzip = createApiGzipMiddleware(API_GZIP_THRESHOLD, basePrefix);
   app.use(basePrefix ? `${basePrefix}/api` : '/api', apiGzip);
-  if (basePrefix) app.use('/api', apiGzip);
+  app.use(basePrefix ? `${basePrefix}/openapi` : '/openapi', apiGzip);
+  if (basePrefix) {
+    app.use('/api', apiGzip);
+    app.use('/openapi', apiGzip);
+  }
   const logger = new Logger('Bootstrap');
   const host = process.env.SERVER_HOST || 'localhost';
   const port = Number(process.env.SERVER_PORT || '3000');

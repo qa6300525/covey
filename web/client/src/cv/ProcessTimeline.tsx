@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Bot, ChevronDown, ChevronRight, Circle, FileText, Globe, Lightbulb, Pencil, Search, Terminal } from 'lucide-react';
 import type { LiveProcessEvent, StepView } from '@shared/api.interface';
 import { Md } from './Md';
@@ -260,8 +260,8 @@ const ToolBatch: React.FC<{
   live: boolean;
   open: boolean;
   picked: string;
-  onToggle: () => void;
-  onPick: (key: string) => void;
+  onToggle: (tools: StepView[]) => void;
+  onPick: (tools: StepView[], key: string) => void;
 }> = React.memo(function ToolBatch({ tools, live, open, picked, onToggle, onPick }) {
   // 非运行态传 0（零计时器订阅）
   const now: number = useTick(live ? 1000 : 0);
@@ -276,7 +276,7 @@ const ToolBatch: React.FC<{
 
   return (
     <div className={`pt-tools${runningStep ? ' live' : ''}${open ? ' open' : ''}`}>
-      <button type="button" className="pt-tools-h" onClick={onToggle} aria-expanded={open}>
+      <button type="button" className="pt-tools-h" onClick={() => onToggle(tools)} aria-expanded={open}>
         {open ? <ChevronDown className="pt-chev" /> : <ChevronRight className="pt-chev" />}
         {runningStep ? <i className="pt-dot run" /> : failedCount ? <i className="pt-dot fail" /> : <Terminal className="pt-hic" />}
         {runningStep ? (
@@ -307,7 +307,7 @@ const ToolBatch: React.FC<{
                 <button
                   type="button"
                   className={`pt-trow${isRun ? ' live' : ''}${isFail ? ' fail' : ''}`}
-                  onClick={() => onPick(key)}
+                  onClick={() => onPick(tools, key)}
                   aria-expanded={showDetail}
                 >
                   <span className="pt-tic">{ICON[s.kind] ?? ICON.other}</span>
@@ -433,6 +433,24 @@ const ProcessTimelineInner: React.FC<{
     }, AUTO_FOLD_MS);
   }, [live, turnStatus]);
 
+  const liveRef = useRef<boolean>(live);
+  liveRef.current = live;
+
+  const handleToggleBatch = useCallback((tools: StepView[]): void => {
+    if (!liveRef.current) {
+      userLockedRef.current = true;
+      if (autoFoldTimerRef.current !== null) {
+        window.clearTimeout(autoFoldTimerRef.current);
+        autoFoldTimerRef.current = null;
+      }
+    }
+    setOpened((prev: ReadonlySet<string>) => toggleBatch(prev, tools));
+  }, []);
+
+  const handlePickStep = useCallback((tools: StepView[], key: string): void => {
+    setPicked((prev: ReadonlySet<string>) => togglePick(prev, tools, key));
+  }, []);
+
   const groups = stabilizeNarrativeGroups(steps, liveEvents, fallbackBody, groupCacheRef.current);
   if (!groups.length) return null;
   return (
@@ -454,17 +472,8 @@ const ProcessTimelineInner: React.FC<{
                 live={live}
                 open={batchOpen(opened, g.tools)}
                 picked={pickedIn(picked, g.tools)}
-                onToggle={() => {
-                  if (!live) {
-                    userLockedRef.current = true;
-                    if (autoFoldTimerRef.current !== null) {
-                      window.clearTimeout(autoFoldTimerRef.current);
-                      autoFoldTimerRef.current = null;
-                    }
-                  }
-                  setOpened((prev: ReadonlySet<string>) => toggleBatch(prev, g.tools));
-                }}
-                onPick={(key: string) => setPicked((prev: ReadonlySet<string>) => togglePick(prev, g.tools, key))}
+                onToggle={handleToggleBatch}
+                onPick={handlePickStep}
               />
             ) : null}
           </div>

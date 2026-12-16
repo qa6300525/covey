@@ -185,9 +185,7 @@ html.covey-standalone .cv.m.kb-open {
   min-height: calc(52px + var(--safe-top));
   padding: var(--safe-top) 8px 0;
   gap: 6px;
-  background: var(--craft-hd-bg);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
+  background: var(--bg);
   border-bottom: 1px solid var(--line);
   position: relative;
   z-index: var(--z-sticky, 10);
@@ -342,7 +340,6 @@ html.covey-standalone .cv.m.kb-open {
   padding-bottom: env(safe-area-inset-bottom);
   border-right: 1px solid var(--line2);
   box-shadow: 16px 0 44px rgb(0 0 0 / 28%);
-  will-change: transform;
   transform: translate3d(-100%, 0, 0);
   visibility: hidden;
   pointer-events: none;
@@ -350,6 +347,7 @@ html.covey-standalone .cv.m.kb-open {
 }
 
 .cv.m .side.drawer-side.open {
+  will-change: transform;
   transform: translate3d(0, 0, 0);
   visibility: visible;
   pointer-events: auto;
@@ -357,6 +355,7 @@ html.covey-standalone .cv.m.kb-open {
 }
 
 .cv.m .side.drawer-side.dragging {
+  will-change: transform;
   transition: none;
 }
 
@@ -416,8 +415,6 @@ html.covey-standalone .cv.m.kb-open {
   min-height: 52px;
   padding: 4px 4px calc(4px + var(--tabbar-safe));
   background: color-mix(in srgb, var(--s1) 96%, transparent);
-  backdrop-filter: blur(10px);
-  -webkit-backdrop-filter: blur(10px);
   border-top: 1px solid var(--line);
   box-shadow: 0 -2px 14px -8px rgb(0 0 0 / 12%);
   transition: transform 0.18s var(--ease), opacity 0.14s var(--ease);

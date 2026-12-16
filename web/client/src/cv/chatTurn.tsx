@@ -1,6 +1,6 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, ChevronUp, Pencil, RotateCcw } from 'lucide-react';
-import type { SnapshotTopic, TurnAnswer, TurnView } from '@shared/api.interface';
+import type { SnapshotTopic, StepView, TurnAnswer, TurnView } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { AnswerFoot } from './AnswerFoot';
 import { ArtifactFold } from './ArtifactFold';
@@ -51,6 +51,8 @@ const isAnswer = (o: TurnView): boolean => !!o.answers?.length || isAnswerBody(o
 const JUMP_RING = '0 0 0 2px color-mix(in srgb, var(--a1) 70%, transparent)';
 
 /** 你说的一句（或负责人、管家替你说的）：靠右的气泡。答题的那句画成“问题 → 选择”的表，选项外写的字跟在下面；改过的能看原文；话题空闲时支持编辑并回退重发 */
+const EMPTY_STEPS: StepView[] = [];
+
 const OwnerBubbleInner: React.FC<{
   o: TurnView; answers?: TurnAnswer[] | null; hl?: boolean;
   /** 大厅（T624）：这句交给了谁（“→ 管家 → T12”），写在时间后面 */
@@ -59,7 +61,9 @@ const OwnerBubbleInner: React.FC<{
   onEditResend?: (seq: number, newText: string) => void;
   /** 该条之后还有多少条历史记录（用于提示回退范围） */
   afterCount?: number;
-}> = ({ o, answers, hl, route, onEditResend, afterCount = 0 }) => {
+  /** 动态读取当前最大 seq（避免新轮次到达时破坏所有历史 ChatRound 的 memo） */
+  getMaxSeq?: () => number;
+}> = ({ o, answers, hl, route, onEditResend, afterCount = 0, getMaxSeq }) => {
   const [raw, setRaw] = useState<boolean>(false);
   const [editing, setEditing] = useState<boolean>(false);
   const [draft, setDraft] = useState<string>('');
@@ -91,10 +95,11 @@ const OwnerBubbleInner: React.FC<{
     setArmed(false);
     setEditing(true);
   };
+  const effectiveAfterCount: number = getMaxSeq ? Math.max(0, getMaxSeq() - o.seq) : afterCount;
   const submitEdit = (): void => {
     const clean: string = draft.trim();
     if (!clean) return;
-    if (afterCount > 0 && !armed) {
+    if (effectiveAfterCount > 0 && !armed) {
       setArmed(true);
       return;
     }
@@ -149,12 +154,12 @@ const OwnerBubbleInner: React.FC<{
         />
         <div className="um-edit-foot">
           <span className={`um-edit-note${armed ? ' warn' : ''}`} role={armed ? 'alert' : undefined}>
-            {afterCount > 0 ? `将舍去此条之后的 ${afterCount} 条轨迹并按新内容重跑（不回滚已改文件）` : '将按新内容重新执行本轮'}
+            {effectiveAfterCount > 0 ? `将舍去此条之后的 ${effectiveAfterCount} 条轨迹并按新内容重跑（不回滚已改文件）` : '将按新内容重新执行本轮'}
           </span>
           <div className="um-edit-acts">
             <button type="button" className="btn sm" onClick={() => setEditing(false)}>取消</button>
             <button type="button" className={`btn sm pri${armed ? ' um-confirm' : ''}`} disabled={!draft.trim()} onClick={submitEdit}>
-              <RotateCcw /> {armed ? `确认舍去后面 ${afterCount} 条并重跑` : '修改并重跑'}
+              <RotateCcw /> {armed ? `确认舍去后面 ${effectiveAfterCount} 条并重跑` : '修改并重跑'}
             </button>
           </div>
         </div>
@@ -248,7 +253,14 @@ const AgentTurnInner: React.FC<{
 }> = ({ turn, hl, who, avatar, fail, hideBody, onQuote, roomKey, topicKey, liveTopic }) => {
   const live: boolean = turn.status === 'running';
   const stopped: boolean = turn.status === 'stopped';
-  const now: number = useTick(live ? 1000 : 3600000);
+  const now: number = useTick(live ? 1000 : 0);
+  const handleProcessOpenChange = useCallback((hasOpen: boolean) => {
+    hasOpenProcessRef.current = hasOpen;
+  }, []);
+  const handleProcessAutoFold = useCallback(() => {
+    setAutoFolding(false);
+    setOpen(false);
+  }, []);
   const st = turnStats(turn);
   const elapsed: number | null = live && turn.started_at ? now - turn.started_at : (st?.seconds ?? turn.seconds ?? null);
   const hasFigs: boolean = !!(turn.usage || turn.speed || turn.context);
@@ -335,15 +347,12 @@ const AgentTurnInner: React.FC<{
           </div>
           {procView === 'flow' ? (
             <ProcessTimeline
-              steps={turn.steps ?? []}
+              steps={turn.steps ?? EMPTY_STEPS}
               liveEvents={turn.live_events}
               live={live}
               turnStatus={turn.status}
-              onOpenChange={(hasOpen: boolean) => { hasOpenProcessRef.current = hasOpen; }}
-              onAutoFold={() => {
-                setAutoFolding(false);
-                setOpen(false);
-              }}
+              onOpenChange={handleProcessOpenChange}
+              onAutoFold={handleProcessAutoFold}
               fallbackBody={live && !hideBody ? turn.body : undefined}
             />
           ) : turn.steps?.length ? (
@@ -421,10 +430,11 @@ interface ChatRoundProps {
   topicKey?: string;
   onEditResend?: (seq: number, newText: string) => void;
   maxSeq?: number;
+  getMaxSeq?: () => number;
 }
 
 /** 一轮：你说的几句（气泡）和回答（历史已完成轮次按引用跳过重渲染） */
-const ChatRoundInner: React.FC<ChatRoundProps> = ({ owner, agent, between, after, hl, who, avatar, fail, hideBody, topicKey, onEditResend, maxSeq = 0 }) => (
+const ChatRoundInner: React.FC<ChatRoundProps> = ({ owner, agent, between, after, hl, who, avatar, fail, hideBody, topicKey, onEditResend, maxSeq = 0, getMaxSeq }) => (
   <>
     {owner.map((o: TurnView) => (
       <OwnerBubble
@@ -434,6 +444,7 @@ const ChatRoundInner: React.FC<ChatRoundProps> = ({ owner, agent, between, after
         hl={hl === o.seq}
         onEditResend={onEditResend}
         afterCount={maxSeq > o.seq ? maxSeq - o.seq : 0}
+        getMaxSeq={getMaxSeq}
       />
     ))}
     {between}
@@ -456,6 +467,7 @@ export const ChatRound = React.memo(ChatRoundInner, (prev: ChatRoundProps, next:
   if (hlInRound(prev.hl, prev.owner, prev.agent) !== hlInRound(next.hl, next.owner, next.agent)) return false;
   if (prev.who !== next.who || prev.avatar !== next.avatar || prev.fail !== next.fail) return false;
   if (prev.hideBody !== next.hideBody || prev.topicKey !== next.topicKey || prev.onEditResend !== next.onEditResend) return false;
-  if (next.onEditResend && prev.maxSeq !== next.maxSeq) return false;
+  if (prev.getMaxSeq !== next.getMaxSeq) return false;
+  if (!next.getMaxSeq && next.onEditResend && prev.maxSeq !== next.maxSeq) return false;
   return true;
 });

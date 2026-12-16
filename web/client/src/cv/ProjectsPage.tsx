@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import { ChevronRight, Sparkles } from 'lucide-react';
 import type { SnapshotProject, SnapshotTopic } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { useSettings, useSnapshot, useTidy } from '@client/src/hooks/use-workbench';
+import { prefetchProjectRoom, prefetchTurns, useSettings, useSnapshot, useTidy } from '@client/src/hooks/use-workbench';
 import { Head } from './Head';
 import { Dot, Pill, useTick } from './ui';
 import { STATES, TONE_KEYS } from './look.gen';
@@ -62,7 +63,8 @@ const ProjectCard: React.FC<{
   canPin: boolean;
   canSwitchLane: boolean;
   canMove: boolean;
-}> = ({ x, all, butlerKey, now, canPin, canSwitchLane, canMove }) => {
+}> = React.memo(({ x, all, butlerKey, now, canPin, canSwitchLane, canMove }) => {
+  const qc = useQueryClient();
   const { p, lead } = x;
   const base: string = `/projects/${encodeURIComponent(p.key)}`;
   const tones: ToneKey[] = x.topics.map((t: SnapshotTopic) => x.tones.get(t.key) ?? listTone(t));
@@ -77,7 +79,12 @@ const ProjectCard: React.FC<{
   const drop = useJoinDrop(p, all);
   return (
     <section className={`pl-card${pinned ? ' pinned' : ''}${drop.cls}`} {...drop.props}>
-      <Link to={base} className="pl-head">
+      <Link
+        to={base}
+        className="pl-head"
+        onMouseEnter={() => prefetchProjectRoom(qc, p.key)}
+        onTouchStart={() => prefetchProjectRoom(qc, p.key)}
+      >
         <div className="pl-l1">
           <b className="pl-name">{p.title}</b>
           {x.action}
@@ -113,6 +120,8 @@ const ProjectCard: React.FC<{
                 key={t.key}
                 to={`/topics/${encodeURIComponent(t.key)}`}
                 className="pl-row"
+                onMouseEnter={() => prefetchTurns(qc, t.key)}
+                onTouchStart={() => prefetchTurns(qc, t.key)}
                 {...(canMove && movable(t, butlerKey, all) ? topicDragProps(t) : {})}
               >
                 <Dot tone={k} />
@@ -131,7 +140,7 @@ const ProjectCard: React.FC<{
       ) : null}
     </section>
   );
-};
+});
 
 const OldProjectRow: React.FC<{
   x: View;
@@ -139,10 +148,17 @@ const OldProjectRow: React.FC<{
   now: number;
   canPin: boolean;
   canSwitchLane: boolean;
-}> = ({ x, all, now, canPin, canSwitchLane }) => {
+}> = React.memo(({ x, all, now, canPin, canSwitchLane }) => {
+  const qc = useQueryClient();
   const drop = useJoinDrop(x.p, all);
   return (
-    <Link to={`/projects/${encodeURIComponent(x.p.key)}`} className={`pl-orow${drop.cls}`} {...drop.props}>
+    <Link
+      to={`/projects/${encodeURIComponent(x.p.key)}`}
+      className={`pl-orow${drop.cls}`}
+      onMouseEnter={() => prefetchProjectRoom(qc, x.p.key)}
+      onTouchStart={() => prefetchProjectRoom(qc, x.p.key)}
+      {...drop.props}
+    >
       <span className="pl-orow-main">
         <span className="pl-tt">{x.p.title}</span>
         <span className="pl-om">{x.topics.length} 个话题 · {x.p.status || '安静'} · {shortWhen(x.last, now)}</span>
@@ -153,7 +169,7 @@ const OldProjectRow: React.FC<{
       {canPin ? <ProjectPinButton p={x.p} className="pl-pinb" /> : null}
     </Link>
   );
-};
+});
 
 const ProjectsPage: React.FC = () => {
   const { data: snap } = useSnapshot();
@@ -170,57 +186,86 @@ const ProjectsPage: React.FC = () => {
   const [oldOpen, setOldOpen] = useState<boolean>(() => pref('grp.old', '0') === '1');
   const [expiredOpen, setExpiredOpen] = useState(false);
   const [selection, select] = useState<string[] | null>(null);
-  if (!snap) return null;
-  const nowMs: number = Date.now();
-  const projects: SnapshotProject[] = withProjectLaneIntents(
-    withProjectPinIntents(snap.projects.filter(ordinaryProject), projectIntents, nowMs),
-    projectLaneIntents,
-    nowMs,
-  );
-  const topics: SnapshotTopic[] = snap.topics.filter((t: SnapshotTopic) => t.kind === 'topic');
-  const qKeys = new Set<string>(snap.questions.map((q) => q.topic_key));
-  const taken: Set<string> = stewardTakenKeys(snap.questions);
-  // 和侧栏一样读一个话题的状态：有题在等是等你（已由幕僚长接管的题不重复计入原专项）；停住了跟看板走；其余按列表的颜色
-  const toneFor = (t: SnapshotTopic): ToneKey => {
-    if ((qKeys.has(t.key) || isWaiting(t)) && !taken.has(t.key)) return 'waiting';
-    if (taken.has(t.key)) return isStopped(t, now) ? 'stopped' : 'running';
-    return isStopped(t, now) ? 'stopped' : listTone(t);
-  };
-  const views: View[] = projects.map((p: SnapshotProject): View => {
-    const action = selection && !p.expired ? (
-      <button type="button" className="pl-laneb" aria-pressed={selection.includes(p.key)}
-        onClick={(e) => {
-          e.preventDefault();
-          select(selection.includes(p.key) ? selection.filter((id) => id !== p.key) : [...selection, p.key]);
-        }}>
-        {selection.includes(p.key) ? '已选' : '选择'}
-      </button>
-    ) : <ProjectExpiry items={[p]} />;
-    const own: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => t.project_key === p.key).sort(byRecent);
-    const tones = new Map<string, ToneKey>(own.map((t: SnapshotTopic) => [t.key, toneFor(t)]));
-    const k = (t: SnapshotTopic): ToneKey => tones.get(t.key) as ToneKey;
-    const hot: SnapshotTopic[] = own.filter((t: SnapshotTopic) => HOT.includes(k(t))).sort((a: SnapshotTopic, b: SnapshotTopic) => TONE_RANK[k(a)] - TONE_RANK[k(b)] || byRecent(a, b));
-    const lead: SnapshotTopic | undefined = leadOf(snap, p);
-    const leadWaits: boolean = !!lead && isWaiting(lead) && !taken.has(lead.key);
-    const leadHot: boolean = !!lead && (leadWaits || isRunningTone(toneOf(lead)));
-    const waitN: number = hot.filter((t: SnapshotTopic) => ['waiting', 'stopped', 'stuck'].includes(k(t))).length + (leadWaits ? 1 : 0);
-    return {
-      action,
-      p,
-      topics: own,
-      tones,
-      hot,
-      lead,
-      leadWaits,
-      last: Math.max(p.updated_at, ...own.map((t: SnapshotTopic) => t.updated_at)),
-      // 护栏停住的专项自己就是一件停住了（要你处理）；只用来数“N 个要你处理”和判断安不安静，不参与排序
-      rank: waitN || isHalted(p) ? 0 : hot.length || leadHot ? 1 : 2,
+  const derived = useMemo(() => {
+    if (!snap) return null;
+    const nowMs: number = Date.now();
+    const projects: SnapshotProject[] = withProjectLaneIntents(
+      withProjectPinIntents(snap.projects.filter(ordinaryProject), projectIntents, nowMs),
+      projectLaneIntents,
+      nowMs,
+    );
+    const topics: SnapshotTopic[] = [];
+    const topicsByProject = new Map<string, SnapshotTopic[]>();
+    let logoChars = 4;
+    for (const t of snap.topics) {
+      if (t.kind !== 'topic') continue;
+      topics.push(t);
+      if (t.number) {
+        const len = String(t.number).length + 1;
+        if (len > logoChars) logoChars = len;
+      }
+      if (t.project_key) {
+        let arr = topicsByProject.get(t.project_key);
+        if (!arr) {
+          arr = [];
+          topicsByProject.set(t.project_key, arr);
+        }
+        arr.push(t);
+      }
+    }
+    const qKeys = new Set<string>(snap.questions.map((q) => q.topic_key));
+    const taken: Set<string> = stewardTakenKeys(snap.questions);
+    const toneFor = (t: SnapshotTopic): ToneKey => {
+      if ((qKeys.has(t.key) || isWaiting(t)) && !taken.has(t.key)) return 'waiting';
+      if (taken.has(t.key)) return isStopped(t, now) ? 'stopped' : 'running';
+      return isStopped(t, now) ? 'stopped' : listTone(t);
     };
-  });
-  const quiet = (x: View): boolean => !isPinnedProject(x.p) && x.rank === 2 && (['做完', '收起', '已取消'].includes(x.p.status) || now - x.last > QUIET_DAYS * 86400);
-  const { live, old, expired } = projectGroups(views, quiet);
+    const views: View[] = projects.map((p: SnapshotProject): View => {
+      const action = selection && !p.expired ? (
+        <button type="button" className="pl-laneb" aria-pressed={selection.includes(p.key)}
+          onClick={(e) => {
+            e.preventDefault();
+            select(selection.includes(p.key) ? selection.filter((id) => id !== p.key) : [...selection, p.key]);
+          }}>
+          {selection.includes(p.key) ? '已选' : '选择'}
+        </button>
+      ) : <ProjectExpiry items={[p]} />;
+      const own: SnapshotTopic[] = [...(topicsByProject.get(p.key) ?? [])].sort(byRecent);
+      const tones = new Map<string, ToneKey>(own.map((t: SnapshotTopic) => [t.key, toneFor(t)]));
+      const k = (t: SnapshotTopic): ToneKey => tones.get(t.key) as ToneKey;
+      const hot: SnapshotTopic[] = own.filter((t: SnapshotTopic) => HOT.includes(k(t))).sort((a: SnapshotTopic, b: SnapshotTopic) => TONE_RANK[k(a)] - TONE_RANK[k(b)] || byRecent(a, b));
+      const lead: SnapshotTopic | undefined = leadOf(snap, p);
+      const leadWaits: boolean = !!lead && isWaiting(lead) && !taken.has(lead.key);
+      const leadHot: boolean = !!lead && (leadWaits || isRunningTone(toneOf(lead)));
+      const waitN: number = hot.filter((t: SnapshotTopic) => ['waiting', 'stopped', 'stuck'].includes(k(t))).length + (leadWaits ? 1 : 0);
+      let last: number = p.updated_at;
+      for (const t of own) if (t.updated_at > last) last = t.updated_at;
+      return {
+        action,
+        p,
+        topics: own,
+        tones,
+        hot,
+        lead,
+        leadWaits,
+        last,
+        rank: waitN || isHalted(p) ? 0 : hot.length || leadHot ? 1 : 2,
+      };
+    });
+    const quiet = (x: View): boolean => !isPinnedProject(x.p) && x.rank === 2 && (['做完', '收起', '已取消'].includes(x.p.status) || now - x.last > QUIET_DAYS * 86400);
+    const { live, old, expired } = projectGroups(views, quiet);
+    const liveMain: View[] = [];
+    const liveSide: View[] = [];
+    for (const x of live) {
+      if (isMainLaneProject(x.p)) liveMain.push(x);
+      else liveSide.push(x);
+    }
+    const act: number = live.filter((x: View) => x.rank === 0).length;
+    return { projects, views, live, liveMain, liveSide, old, expired, act, logoChars };
+  }, [snap, projectIntents, projectLaneIntents, now, selection]);
+  if (!snap || !derived) return null;
+  const { projects, views, live, liveMain, liveSide, old, expired, act, logoChars } = derived;
   const selected = (oldOpen ? [...live, ...old] : live).filter((x) => selection?.includes(x.p.key)).map((x) => x.p);
-  const act: number = live.filter((x: View) => x.rank === 0).length;
   const sub: string = views.length ? `${views.length} 个${act ? ` · ${act} 个要你处理` : ''}` : '';
   const toggleOld = (): void => {
     setPref('grp.old', oldOpen ? '0' : '1');
@@ -229,7 +274,7 @@ const ProjectsPage: React.FC = () => {
   return (
     <>
       <Head title="专项" sub={sub || undefined} />
-      <div className="scroll pl-page" style={{ '--tw': topics.reduce((most: number, t: SnapshotTopic) => Math.max(most, t.number ? String(t.number).length + 1 : 0), 4) } as React.CSSProperties}>
+      <div className="scroll pl-page" style={{ '--tw': logoChars } as React.CSSProperties}>
         <div className="pl-col">
           <ProjectMemoryHealthCard health={memoryHealth} showWhenOk={false} className="pmh-in-projects" />
           {(live.length || old.length) && canDo(ops, 'project_expire') ? (
@@ -248,11 +293,11 @@ const ProjectsPage: React.FC = () => {
               <section className="pl-lane-sec" data-testid="projects-lane-main">
                 <div className="pl-lane-head is-main">
                   <span>主线专项</span>
-                  <em>{live.filter((x: View) => isMainLaneProject(x.p)).length}</em>
+                  <em>{liveMain.length}</em>
                   <span className="pl-lane-sub">静默时段照常提醒</span>
                 </div>
-                {live.filter((x: View) => isMainLaneProject(x.p)).length ? (
-                  live.filter((x: View) => isMainLaneProject(x.p)).map((x: View) => (
+                {liveMain.length ? (
+                  liveMain.map((x: View) => (
                     <ProjectCard key={x.p.key} x={x} all={projects} butlerKey={snap.butler_key} now={now} canPin={canPinProject} canSwitchLane={canSwitchLane} canMove={canMove} />
                   ))
                 ) : (
@@ -262,11 +307,11 @@ const ProjectsPage: React.FC = () => {
               <section className="pl-lane-sec" data-testid="projects-lane-side">
                 <div className="pl-lane-head is-side">
                   <span>副线专项</span>
-                  <em>{live.filter((x: View) => !isMainLaneProject(x.p)).length}</em>
+                  <em>{liveSide.length}</em>
                   <span className="pl-lane-sub">静默时段仅话题内落盘，不外推私聊</span>
                 </div>
-                {live.filter((x: View) => !isMainLaneProject(x.p)).length ? (
-                  live.filter((x: View) => !isMainLaneProject(x.p)).map((x: View) => (
+                {liveSide.length ? (
+                  liveSide.map((x: View) => (
                     <ProjectCard key={x.p.key} x={x} all={projects} butlerKey={snap.butler_key} now={now} canPin={canPinProject} canSwitchLane={canSwitchLane} canMove={canMove} />
                   ))
                 ) : (

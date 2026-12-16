@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useLocation, useNavigationType } from 'react-router-dom';
 import type { TurnView } from '@shared/api.interface';
+import { observeResize } from './feedWindow';
 import * as F from './scrollFollow';
 
 /** 离开一个对话时它滚到了哪：最上面那条看得见的消息（seq）和它离滚动区顶边多远。贴着底（在跟随）的不记，回来照样到最新 */
@@ -69,6 +70,8 @@ export function useScrollFollow({
   const clickAt = useRef<number>(0);
   const userAt = useRef<number>(0);
   const touchY = useRef<number | null>(null);
+  const questionElRef = useRef<HTMLElement | null>(null);
+  const scrollRafRef = useRef<number>(0);
 
   const metrics = (el: HTMLElement): F.Metrics => ({ top: el.scrollTop, height: el.scrollHeight, client: el.clientHeight });
 
@@ -76,15 +79,23 @@ export function useScrollFollow({
     const el: HTMLDivElement | null = box.current;
     if (!el || !restored.current || !fs.current.follow) return;
     const before: number = el.scrollTop;
-    el.scrollTop = el.scrollHeight;
-    fs.current = F.pulled(fs.current, before, el.scrollTop);
+    const targetTop: number = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (Math.abs(before - targetTop) > 1) {
+      el.scrollTop = el.scrollHeight;
+    }
+    fs.current = F.pulled(fs.current, before, targetTop);
   };
 
   const syncLatest = (): void => {
     const el: HTMLDivElement | null = box.current;
     if (!el) return;
-    setLatest(F.showLatest(fs.current, metrics(el)));
-    const panel: HTMLElement | null = el.querySelector<HTMLElement>('#a-question');
+    const m = metrics(el);
+    setLatest(F.showLatest(fs.current, m));
+    let panel: HTMLElement | null = questionElRef.current;
+    if (!panel || !panel.isConnected) {
+      panel = el.querySelector<HTMLElement>('#a-question');
+      questionElRef.current = panel;
+    }
     setAskSeen(F.questionInView(panel ? panel.getBoundingClientRect() : null, el.getBoundingClientRect()));
   };
 
@@ -141,11 +152,16 @@ export function useScrollFollow({
   };
   useLayoutEffect(() => () => {
     window.clearTimeout(markTimer.current);
+    if (scrollRafRef.current) {
+      window.cancelAnimationFrame(scrollRafRef.current);
+      scrollRafRef.current = 0;
+    }
     remember();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useLayoutEffect(() => {
+    questionElRef.current = null;
     pull();
     syncLatest();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -153,17 +169,20 @@ export function useScrollFollow({
 
   useEffect(() => {
     const el: HTMLDivElement | null = box.current;
-    if (!el || typeof ResizeObserver === 'undefined') return;
-    const ro = new ResizeObserver(() => {
+    if (!el || typeof ResizeObserver === 'undefined') return undefined;
+    const onResize = (): void => {
       if (Date.now() - clickAt.current < 1000) fs.current = F.clickedResize(fs.current, metrics(el));
       else pull();
       syncLatest();
-    });
-    ro.observe(el);
+    };
+    const offEl = observeResize(el, onResize);
     const col: Element | null = el.firstElementChild;
     // scrollHeight 包括列的内边距，跟随时也要感知内容区以外的高度变化。
-    if (col) ro.observe(col, { box: 'border-box' });
-    return () => ro.disconnect();
+    const offCol = col ? observeResize(col, onResize, { box: 'border-box' }) : null;
+    return () => {
+      offEl();
+      offCol?.();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loaded, hasFatalError]);
 
@@ -247,7 +266,14 @@ export function useScrollFollow({
     const el: HTMLDivElement | null = box.current;
     if (!el) return;
     onScrollSideEffect?.();
-    apply(F.scrolled(fs.current, metrics(el), Date.now() - userAt.current < 800));
+    if (!scrollRafRef.current) {
+      scrollRafRef.current = window.requestAnimationFrame(() => {
+        scrollRafRef.current = 0;
+        const curEl: HTMLDivElement | null = box.current;
+        if (!curEl) return;
+        apply(F.scrolled(fs.current, metrics(curEl), Date.now() - userAt.current < 800));
+      });
+    }
     window.clearTimeout(markTimer.current);
     markTimer.current = window.setTimeout(remember, 200);
   };
@@ -290,9 +316,9 @@ export function useScrollFollow({
     el.scrollTop += node.getBoundingClientRect().top - el.getBoundingClientRect().top - h.offset;
     fs.current = F.pulled(fs.current, before, el.scrollTop);
   }, []);
-  const jumpToSeq = (seq: number): void => {
-    setJump((j) => ({ seq, id: (j?.id ?? 0) + 1, at: location.key }));
-  };
+  const jumpToSeq = useCallback((seq: number): void => {
+    setJump((j) => ({ seq, id: (j?.id ?? 0) + 1, at: locKey.current }));
+  }, []);
 
   return {
     box,

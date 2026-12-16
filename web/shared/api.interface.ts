@@ -1226,6 +1226,8 @@ export interface SyncItem {
   type: SyncType;
   key: string;
   rev?: string;
+  /** 可选单调同步序号（T379）：多通道并发 upsert 时防止旧帧覆盖新帧；缺省回退现行 rev 比对 */
+  sync_seq?: number;
   data: Record<string, unknown>;
 }
 export interface SyncDeleted {
@@ -1272,6 +1274,8 @@ export interface InboxItem {
 }
 export interface InboxResponse {
   items: InboxItem[];
+  /** T379：服务端确实经过长轮询等待后返回，避免 Bridge 在短 wait_ms 下误判空轮询退避 */
+  waited?: boolean;
 }
 export interface AckResult {
   seq?: number;

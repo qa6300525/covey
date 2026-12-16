@@ -59,19 +59,27 @@ let latestMe: WorkbenchMe | null = null;
 const missingNodeRefreshAt = new Map<string, number>();
 const MISSING_NODE_REFRESH_COOLDOWN_MS = 5000;
 const lastPeerSnaps = new Map<string, SnapshotResponse>();
+const snapshotEtags = new Map<string, { etag: string; snap: SnapshotResponse }>();
+const PEER_SNAPSHOT_TIMEOUT_MS = 2500;
 
 export function getLatestMe(): WorkbenchMe | null {
   return latestMe;
 }
 
-export async function fetchMe(): Promise<WorkbenchMe> {
+/** 写入已拉取的 /api/me 结果（供自托管 AppContainer 复用，消除冷启重复请求） */
+export function primeMe(data: WorkbenchMe): void {
+  meLoaded = true;
+  latestMe = data;
+  setPeerInfos(peersOfMe(data));
+}
+
+export async function fetchMe(force = false): Promise<WorkbenchMe> {
+  if (!force && meLoaded && latestMe) return latestMe;
   if (meInflight) return meInflight;
   meInflight = axiosForBackend({ url: '/api/me', method: 'GET' })
     .then((res) => {
       const data = res.data as WorkbenchMe;
-      meLoaded = true;
-      latestMe = data;
-      setPeerInfos(peersOfMe(data));
+      primeMe(data);
       return data;
     })
     .finally(() => {
@@ -99,7 +107,7 @@ async function resolvePeer(targetUrl: string): Promise<PeerInfo> {
   if (!meLoaded || now - lastTry >= MISSING_NODE_REFRESH_COOLDOWN_MS) {
     missingNodeRefreshAt.set(targetUrl, now);
     try {
-      const me = await fetchMe();
+      const me = await fetchMe(true);
       const found = peersOfMe(me).find((p) => p.url === targetUrl);
       if (found) return found;
     } catch {
@@ -127,24 +135,46 @@ function isNotFound(err: unknown): boolean {
   return status === 404;
 }
 
-async function fetchRawSnapshot(peer?: string): Promise<SnapshotResponse> {
-  const res = await axiosForBackend({ ...peerConfig(peer), url: '/api/snapshot', method: 'GET' });
+async function fetchRawSnapshot(peer?: string, signal?: AbortSignal): Promise<SnapshotResponse> {
+  const cacheKey = peer ?? '';
+  const cached = snapshotEtags.get(cacheKey);
+  const pcfg = peerConfig(peer);
+  const headers: Record<string, string> = {
+    ...(pcfg.headers ?? {}),
+    ...(cached?.etag ? { 'If-None-Match': cached.etag } : {}),
+  };
+  const res = await axiosForBackend({
+    url: '/api/snapshot',
+    method: 'GET',
+    headers: Object.keys(headers).length ? headers : undefined,
+    timeout: peer ? PEER_SNAPSHOT_TIMEOUT_MS : undefined,
+    signal,
+    validateStatus: (s: number) => (s >= 200 && s < 300) || s === 304,
+  });
   if (!peer) noteServed(res.headers);
+  if (res.status === 304 && cached) {
+    return cached.snap;
+  }
   if (peer && !Array.isArray(res.data?.topics)) throw new Error('未读到数据机话题，请检查工作台的登录状态');
-  return res.data as SnapshotResponse;
+  const snap = res.data as SnapshotResponse;
+  const rawEtag = res.headers?.etag ?? res.headers?.ETag;
+  const etag = typeof rawEtag === 'string' ? rawEtag.trim() : '';
+  if (etag) snapshotEtags.set(cacheKey, { etag, snap });
+  return snap;
 }
 
 export async function fetchSnapshot(
   countPeerAsks?: (s: Pick<SnapshotResponse, 'topics' | 'projects' | 'questions'>) => SettingsAsks,
+  signal?: AbortSignal,
 ): Promise<SnapshotResponse> {
-  const localPromise = fetchRawSnapshot();
+  const localPromise = fetchRawSnapshot(undefined, signal);
   const peers = await ensurePeers();
   if (!peers.length) return localPromise;
   const [localSnap, peerResults] = await Promise.all([
     localPromise,
     Promise.all(
       peers.map((peer) =>
-        fetchRawSnapshot(peer.url).then(
+        fetchRawSnapshot(peer.url, signal).then(
           (snap) => ({ peer, ok: true as const, snap }),
           () => ({ peer, ok: false as const, snap: null }),
         ),
@@ -161,29 +191,41 @@ export async function fetchSnapshot(
   return mergeSnapshotsMulti(localSnap, entries, countPeerAsks);
 }
 
-async function fetchRawTurns(key: string, after: number | null, since: string | null = null, peer?: string): Promise<TurnsResponse> {
+async function fetchRawTurns(
+  key: string,
+  after: number | null,
+  since: string | null = null,
+  peer?: string,
+  signal?: AbortSignal,
+): Promise<TurnsResponse> {
   const res = await axiosForBackend({
     ...peerConfig(peer),
     url: `/api/topics/${encodeURIComponent(key)}/turns`,
     method: 'GET',
     params: after === null ? undefined : { after, ...(since ? { since } : {}) },
+    signal,
   });
   if (peer && !Array.isArray(res.data?.turns)) throw new Error('未读到数据机的对话，请检查工作台的登录状态');
   return res.data as TurnsResponse;
 }
 
 /** after：增量的起点（seq）；since：上一份响应的 cursor，这之后改过的轮次也一起回来（旧服务端不认，照旧只按 after） */
-export async function fetchTurns(key: string, after: number | null, since: string | null = null): Promise<TurnsResponse> {
+export async function fetchTurns(
+  key: string,
+  after: number | null,
+  since: string | null = null,
+  signal?: AbortSignal,
+): Promise<TurnsResponse> {
   const knownPeerUrl = peerUrlForTopic(key);
   if (knownPeerUrl) {
     const [raw, peer] = await Promise.all([
-      fetchRawTurns(key, after, since, knownPeerUrl),
+      fetchRawTurns(key, after, since, knownPeerUrl, signal),
       resolvePeer(knownPeerUrl),
     ]);
     return registerPeerTurns(raw, peer);
   }
   // 同一个后端：主节点的请求也读得到别的机器的话题，服务端在 topic.node 上标明归属，照它登记，之后的操作带上机器名
-  const res: TurnsResponse = await fetchRawTurns(key, after, since);
+  const res: TurnsResponse = await fetchRawTurns(key, after, since, undefined, signal);
   if (res.topic?.node) {
     const targetUrl = `node:${res.topic.node}`;
     const peer = await resolvePeer(targetUrl);

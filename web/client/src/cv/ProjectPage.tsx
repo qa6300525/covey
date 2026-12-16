@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { lazy, Suspense } from 'react';
 import { Link, Navigate, useLocation, useParams } from 'react-router-dom';
 import { PanelRight, Play } from 'lucide-react';
 import type { SnapshotProject, SnapshotTopic } from '@shared/api.interface';
@@ -7,10 +7,11 @@ import { newOpId, useReport, useSnapshot } from '@client/src/hooks/use-workbench
 import { shortTime } from '@client/src/lib/workbench-format';
 import { Conversation } from './Conversation';
 import { SessionChip } from './SessionChip';
-import ProjectGraph from './ProjectGraph';
 import ProjectRail from './ProjectRail';
-import ProjectReport from './ProjectReport';
 import { ToneBar } from './ProjectsPage';
+
+const ProjectGraph = lazy(() => import('./ProjectGraph'));
+const ProjectReport = lazy(() => import('./ProjectReport'));
 import { Head } from './Head';
 import { setProjectRail, useUi } from './store';
 import { DurValue, Pill, Tile, useTick } from './ui';
@@ -143,7 +144,9 @@ const ProjectPage: React.FC = () => {
   const desktop: boolean = useIsDesktop();
   const ui = useUi();
   const { data: snap } = useSnapshot();
-  const { data: rep } = useReport(key);
+  const restPath: string = loc.pathname.slice(`/projects/${encodeURIComponent(key)}`.length);
+  const inReportView: boolean = restPath.startsWith('/report');
+  const { data: rep } = useReport(key, { live: inReportView });
   const projectIntents = useProjectPinIntents();
   const canPinProject: boolean = useCanPinProject();
   const canSwitchLane: boolean = useCanSwitchProjectLane();
@@ -235,9 +238,13 @@ const ProjectPage: React.FC = () => {
       {view === 'chat' && !lead && !desktop ? null : view === 'report' || view === 'rail' ? null : desktop ? <MetricBar m={m} topics={topics} taken={taken} /> : <MetricLine m={m} topics={topics} taken={taken} />}
       <div style={{ display: 'flex', flex: 1, minHeight: 0, marginTop: desktop || view === 'report' || view === 'rail' ? 0 : 4 }}>
         {view === 'graph' ? (
-          <ProjectGraph p={p} topics={topics} lead={lead} m={m} />
+          <Suspense fallback={null}>
+            <ProjectGraph p={p} topics={topics} lead={lead} m={m} />
+          </Suspense>
         ) : view === 'report' ? (
-          <ProjectReport p={p} topics={topics} lead={lead} m={m} rep={rep} />
+          <Suspense fallback={null}>
+            <ProjectReport p={p} topics={topics} lead={lead} m={m} rep={rep} />
+          </Suspense>
         ) : view === 'rail' ? (
           <ProjectRail p={p} topics={topics} mobile />
         ) : lead ? (

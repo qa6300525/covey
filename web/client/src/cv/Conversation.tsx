@@ -326,9 +326,16 @@ export const Conversation: React.FC<{
   const question = data?.question ?? null;
   const loaded: boolean = !isPlaceholderData;
   const [dismissedOps, setDismissedOps] = useState<string[]>([]);
-  const [draft, setDraftState] = useState<{ key: string; text: string }>(() => ({ key: topicKey, text: getDraft(topicKey) }));
-  const text: string = draft.key === topicKey ? draft.text : getDraft(topicKey);
-  const setText = (v: string): void => setDraftState({ key: topicKey, text: v });
+  // T379：草稿状态完全下沉至 Composer 内部，Conversation 只保留 ref 同步，打字零整树重绘
+  const draftRef = useRef<{ key: string; text: string }>({ key: topicKey, text: getDraft(topicKey) });
+  if (draftRef.current.key !== topicKey) {
+    draftRef.current = { key: topicKey, text: getDraft(topicKey) };
+  }
+  const getText = useCallback((): string => draftRef.current.text, []);
+  const setText = useCallback((v: string): void => {
+    draftRef.current = { key: topicKey, text: v };
+  }, [topicKey]);
+  const getMaxSeq = useCallback((): number => maxSeqRef.current, []);
   const input = useRef<ComposerHandle>(null);
   const form = useQuestionForm(topicKey, question, roomAsk ? roomAsk.ops : outbox, butler);
 
@@ -852,7 +859,7 @@ export const Conversation: React.FC<{
     liveMode,
     onQueueEnqueue: mode === 'topic' && !butler ? onQueueEnqueue : undefined,
     maxSeq,
-    text,
+    getText,
     setText,
     inputRef: input,
     boxRef: box,
@@ -873,20 +880,19 @@ export const Conversation: React.FC<{
   const leadBusy: boolean = (!!topic && (isRunning(topic) || toneOf(topic) === 'queued'))
     || roomTurns.some((t: RoomTurn) => t.topic_key === topicKey && t.status === 'running');
   const { stopping, stop } = useStopController(topicKey, running || Boolean(room?.lead && leadBusy), outbox, topic, turns, room);
-  const textRef = useRef<string>(text);
-  textRef.current = text;
   const onTextRef = useRef(onText);
   onTextRef.current = onText;
 
   const recallToComposer = useCallback(
     (recalled: string): void => {
       if (activeAskToken) setYieldChattingToken(activeAskToken);
-      const next: string = mergeRecallIntoDraft(textRef.current, recalled);
+      const next: string = mergeRecallIntoDraft(getText(), recalled);
       setDraft(topicKey, next);
+      input.current?.setText?.(next);
       onTextRef.current(next);
       window.requestAnimationFrame(() => input.current?.focus());
     },
-    [activeAskToken, topicKey],
+    [activeAskToken, topicKey, getText],
   );
 
   const recallLatestQueued = useCallback((): boolean => {
@@ -902,7 +908,7 @@ export const Conversation: React.FC<{
           kind: 'queue_remove',
           topic_key: topicKey,
           payload: { item_id: target.id },
-        });
+        }, qc);
         if (r.phase !== 'done') {
           setQueueHiddenIds((prev) => {
             const next = new Set(prev);
@@ -915,8 +921,6 @@ export const Conversation: React.FC<{
         setOptQueue((prev) => prev.filter((q) => q.id !== target.id));
         recallToComposer(target.text);
         toast.message('已撤回排队消息并放回输入框');
-        void qc.invalidateQueries({ queryKey: SNAPSHOT_KEY });
-        void qc.invalidateQueries({ queryKey: turnsKey(topicKey) });
       } finally {
         recallingQueueRef.current.delete(target.id);
       }
@@ -927,14 +931,14 @@ export const Conversation: React.FC<{
   const onUpArrowRecall = useCallback((): boolean => {
     if (mode !== 'topic' || butler) return false;
     const ok: boolean = canUpArrowRecall({
-      text: textRef.current,
+      text: getText(),
       hasAttachments: false,
       hasBlockedOverlay: queueEditing || hasRecallBlockingOverlay(),
       unconsumedQueuedCount: unconsumedQueued.length,
     });
     if (!ok) return false;
     return recallLatestQueued();
-  }, [mode, butler, queueEditing, unconsumedQueued.length, recallLatestQueued]);
+  }, [mode, butler, queueEditing, unconsumedQueued.length, recallLatestQueued, getText]);
 
   const stopRef = useRef(stop);
   stopRef.current = stop;
@@ -1087,8 +1091,10 @@ export const Conversation: React.FC<{
   const putBackPending = (p: Pending): void => {
     if (activeAskToken) setYieldChattingToken(activeAskToken);
     const back: string = p.draft ?? p.text;
-    const next: string = text.trim() ? `${text.replace(/\s+$/u, '')}\n\n${back}` : back;
+    const curText: string = getText();
+    const next: string = curText.trim() ? `${curText.replace(/\s+$/u, '')}\n\n${back}` : back;
     setDraft(topicKey, next);
+    input.current?.setText?.(next);
     onText(next);
     removePending(topicKey, [p.id]);
     if (p.files?.length) toast.message('文字放回输入框了，附件要重新添加');
@@ -1239,7 +1245,7 @@ export const Conversation: React.FC<{
                     hideBody={!!g.agent && stopWords(g.agent)}
                     topicKey={topicKey}
                     onEditResend={canEditResend ? onEditTurn : undefined}
-                    maxSeq={maxSeq}
+                    getMaxSeq={getMaxSeq}
                   />
                 ) : room ? (
                   <RoomRound
@@ -1352,7 +1358,6 @@ export const Conversation: React.FC<{
             key={topicKey}
             topicKey={topicKey}
             maxSeq={maxSeq}
-            value={text}
             onValue={onText}
             inputRef={input}
             placeholder={

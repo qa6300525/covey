@@ -1,9 +1,10 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { Link } from 'react-router-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import { Check, ChevronDown, ChevronRight, Copy, FileText, Image as ImageIcon, Loader2, PackageCheck } from 'lucide-react';
 import { toast } from 'sonner';
 import type { LibraryItem, MemoryItem, SnapshotProject, SnapshotTopic } from '@shared/api.interface';
-import { newOpId, useTopicByNumber } from '@client/src/hooks/use-workbench';
+import { newOpId, prefetchTurns, useTopicByNumber } from '@client/src/hooks/use-workbench';
 import { toDate } from '@client/src/lib/workbench-format';
 import { sendAndWait } from './sendOp';
 import { ConfirmButton, useTick } from './ui';
@@ -54,8 +55,9 @@ const Fold: React.FC<{ open: boolean; total: number; unit: string; onToggle: () 
   </button>
 );
 
-const NowBlock: React.FC<{ live: SnapshotTopic[] }> = ({ live }) => {
-  const now: number = useTick(1000);
+const NowBlock: React.FC<{ live: SnapshotTopic[] }> = React.memo(({ live }) => {
+  const qc = useQueryClient();
+  const now: number = useTick(live.length ? 1000 : 0);
   const [all, setAll] = useState<boolean>(false);
   const shown: SnapshotTopic[] = all ? live : live.slice(0, NOW_FIRST);
   const rest: SnapshotTopic[] = live.slice(NOW_FIRST);
@@ -63,7 +65,13 @@ const NowBlock: React.FC<{ live: SnapshotTopic[] }> = ({ live }) => {
     <div className="rps a-rnow">
       {live.length ? (
         shown.map((t: SnapshotTopic) => (
-          <Link key={t.key} to={topicHref(t)} className="nowrow">
+          <Link
+            key={t.key}
+            to={topicHref(t)}
+            className="nowrow"
+            onMouseEnter={() => prefetchTurns(qc, t.key)}
+            onTouchStart={() => prefetchTurns(qc, t.key)}
+          >
             <Loader2 className="sp" />
             <span className="tx"><b>T{t.number} {t.title}</b><small>{t.progress?.stopping ? STOPPING_WORD : t.running?.step_label || '在做…'}</small></span>
             <span className="tm">{t.running?.started_at ? fmtDur(now - t.running.started_at) : ''}</span>
@@ -85,10 +93,16 @@ const NowBlock: React.FC<{ live: SnapshotTopic[] }> = ({ live }) => {
       ) : null}
     </div>
   );
-};
+});
 
-const MemRow: React.FC<{ m: MemoryItem; open: boolean; busy: boolean; onToggle: () => void; onForget: (m: MemoryItem) => void }> = ({ m, open, busy, onToggle, onForget }) => {
-  const byNum = useTopicByNumber();
+const MemRow: React.FC<{
+  m: MemoryItem;
+  byNum: ReadonlyMap<number, SnapshotTopic>;
+  open: boolean;
+  busy: boolean;
+  onToggle: () => void;
+  onForget: (m: MemoryItem) => void;
+}> = React.memo(({ m, byNum, open, busy, onToggle, onForget }) => {
   const n: number | undefined = m.origin?.topic_number;
   const from: SnapshotTopic | undefined = n ? byNum.get(n) : undefined;
   const kind: string | undefined = m.kind ? KIND_WORD[m.kind] : undefined;
@@ -115,15 +129,22 @@ const MemRow: React.FC<{ m: MemoryItem; open: boolean; busy: boolean; onToggle: 
       ) : null}
     </div>
   );
-};
+});
 
 const MemBlock: React.FC<{ p: SnapshotProject }> = ({ p }) => {
+  const byNum = useTopicByNumber();
   const [all, setAll] = useState<boolean>(false);
   const [who, setWho] = useState<Who>('all');
   const [open, setOpen] = useState<string | null>(null);
-  const list: MemoryItem[] = [...p.memory].sort((a: MemoryItem, b: MemoryItem) => secOf(b.at) - secOf(a.at));
-  const you: number = list.filter(isYou).length;
-  const pick: MemoryItem[] = who === 'all' ? list : list.filter((m: MemoryItem) => isYou(m) === (who === 'you'));
+  const list: MemoryItem[] = useMemo(
+    () => [...p.memory].sort((a: MemoryItem, b: MemoryItem) => secOf(b.at) - secOf(a.at)),
+    [p.memory],
+  );
+  const you: number = useMemo(() => list.filter(isYou).length, [list]);
+  const pick: MemoryItem[] = useMemo(
+    () => (who === 'all' ? list : list.filter((m: MemoryItem) => isYou(m) === (who === 'you'))),
+    [list, who],
+  );
   const shown: MemoryItem[] = all ? pick : pick.slice(0, MEM_FIRST);
   // 「不对」：作废这条专项记忆（同飞书专项卡上的删、三层记忆面板的不对），等 Covey 的回执（“已作废：…”）再说结果
   // 发出去到有回执之间这一条不能再点（以前能连点，发出好几条）
@@ -147,7 +168,7 @@ const MemBlock: React.FC<{ p: SnapshotProject }> = ({ p }) => {
       ) : null}
       {list.length ? (
         shown.map((m: MemoryItem, i: number) => (
-          <MemRow key={keyOf(m, i)} m={m} open={open === keyOf(m, i)} busy={forgetting !== null} onToggle={() => setOpen(open === keyOf(m, i) ? null : keyOf(m, i))} onForget={forget} />
+          <MemRow key={keyOf(m, i)} m={m} byNum={byNum} open={open === keyOf(m, i)} busy={forgetting !== null} onToggle={() => setOpen(open === keyOf(m, i) ? null : keyOf(m, i))} onForget={forget} />
         ))
       ) : (
         <p className="t3 a-rempty">还没有记忆。你定下的事、负责人总结的约定会记在这里。</p>
@@ -205,7 +226,10 @@ const FileRow: React.FC<{ f: LibraryItem; open: boolean; onToggle: () => void }>
 const FileBlock: React.FC<{ p: SnapshotProject }> = ({ p }) => {
   const [all, setAll] = useState<boolean>(false);
   const [open, setOpen] = useState<number | null>(null);
-  const list: LibraryItem[] = p.library.map((f: LibraryItem, i: number) => ({ f, i })).sort((a, b) => secOf(b.f.at) - secOf(a.f.at) || b.i - a.i).map((x) => x.f);
+  const list: LibraryItem[] = useMemo(
+    () => p.library.map((f: LibraryItem, i: number) => ({ f, i })).sort((a, b) => secOf(b.f.at) - secOf(a.f.at) || b.i - a.i).map((x) => x.f),
+    [p.library],
+  );
   const shown: LibraryItem[] = all ? list : list.slice(0, FILE_FIRST);
   return (
     <div className="rps a-rblk">
