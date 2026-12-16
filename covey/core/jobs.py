@@ -208,7 +208,6 @@ class BridgeReplyJob:
     trace_disk_seq: int = _state(0)
     trace_disk_written_seq: int = _state(0)
     trace_disk_saved_at: float = _state(float("-inf"))
-    trace_disk_dirty: bool = _state(False)
     trace_step_count: int | None = _state()
     trace_rendered_card: Any = _state()
     trace_rendered_panel: Any = _state()
