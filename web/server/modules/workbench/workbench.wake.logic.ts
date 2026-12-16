@@ -7,6 +7,18 @@ export const WAKE_PG_FALLBACK_MS = 5000;
 export const PG_CHANNEL_INBOX = 'covey_inbox';
 export const PG_CHANNEL_ACK = 'covey_ack';
 export const PG_CHANNEL_EXEC = 'covey_exec';
+export const PG_CHANNEL_LIVE = 'covey_live';
+
+export interface LiveWakeSignal {
+  /** topic_key */
+  t: string;
+  /** turn_seq */
+  seq: number;
+  /** live_seq */
+  lseq: number;
+  /** normalized stage code or done */
+  st: string;
+}
 
 export interface AckSnapshot {
   state: 'done' | 'failed';
@@ -34,6 +46,7 @@ export class WakeHub {
   private readonly ackWaiters = new Map<string, Set<(snap: AckSnapshot | null) => void>>();
   private readonly recentAcks = new Map<string, { snap: AckSnapshot; at: number }>();
   private readonly execListeners = new Set<(ev: ExecWakeEvent) => void>();
+  private readonly liveListeners = new Set<(sig: LiveWakeSignal) => void>();
 
   setExternalPublisher(fn: ExternalWakePublisher | null): void {
     this.publisher = fn;
@@ -203,6 +216,50 @@ export class WakeHub {
       const parsed = JSON.parse(rawPayload) as { kind?: unknown; key?: unknown };
       if ((parsed.kind === 'node' || parsed.kind === 'call') && typeof parsed.key === 'string' && parsed.key) {
         this.wakeExecLocal({ kind: parsed.kind, key: parsed.key });
+      }
+    } catch {
+      // 忽略异常载荷
+    }
+  }
+
+  onLiveWake(fn: (sig: LiveWakeSignal) => void): () => void {
+    this.liveListeners.add(fn);
+    return () => {
+      this.liveListeners.delete(fn);
+    };
+  }
+
+  private wakeLiveLocal(sig: LiveWakeSignal): void {
+    for (const fn of Array.from(this.liveListeners)) fn(sig);
+  }
+
+  /** v63：跨 Pod 广播活跃轮次增量信号，载荷严格控制在 160B 内 */
+  notifyLive(sig: LiveWakeSignal): void {
+    if (!sig.t) return;
+    const compact: LiveWakeSignal = {
+      t: sig.t.slice(0, 96),
+      seq: Math.max(0, Math.floor(sig.seq)),
+      lseq: Math.max(0, Math.floor(sig.lseq)),
+      st: sig.st.slice(0, 24),
+    };
+    this.wakeLiveLocal(compact);
+    if (!this.publisher) return;
+    const payload = JSON.stringify(compact);
+    if (Buffer.byteLength(payload, 'utf8') <= 160) {
+      this.publisher(PG_CHANNEL_LIVE, payload);
+    }
+  }
+
+  handleRemoteLive(rawPayload: string): void {
+    try {
+      const p = JSON.parse(rawPayload) as { t?: unknown; seq?: unknown; lseq?: unknown; st?: unknown };
+      if (typeof p.t === 'string' && p.t && typeof p.seq === 'number' && typeof p.lseq === 'number') {
+        this.wakeLiveLocal({
+          t: p.t,
+          seq: p.seq,
+          lseq: p.lseq,
+          st: typeof p.st === 'string' ? p.st : '',
+        });
       }
     } catch {
       // 忽略异常载荷

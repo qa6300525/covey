@@ -31,11 +31,13 @@ import { sendOp, type OpResult } from './sendOp';
 import { onOpenSwitch } from './switchOpen';
 import {
   canLeadRunningSwitch,
+  canTopicRunningSwitch,
   changedFields,
   fromConfig,
   leadData,
   leadRunningBlock,
   switchBlock,
+  topicRunningBlock,
   type SwitchSel,
 } from './switchConfig';
 import { popPlace, type PopPlace } from './popPlace';
@@ -225,10 +227,14 @@ export const ConfigBar: React.FC<{
 
   const cur: SwitchSel = sel ?? effectiveBase;
   const leadRunning: boolean = lead && busy;
+  const topicRunning: boolean = !lead && busy;
   const blocked: string = leadRunning
     ? leadRunningBlock(all, effectiveBase, cur)
-    : switchBlock(all, effectiveBase, cur, busy, lead);
+    : topicRunning
+      ? topicRunningBlock(all, effectiveBase, cur)
+      : switchBlock(all, effectiveBase, cur, busy, lead);
   const canTwoMode: boolean = canLeadRunningSwitch(all, effectiveBase, cur, busy, lead);
+  const canTopicStopSwitch: boolean = canTopicRunningSwitch(all, effectiveBase, cur, busy, lead);
 
   const makePayload = (nextSel: SwitchSel, mode?: SwitchMode): SwitchPayload => {
     const basePayload: SwitchPayload = peerUrl && peer
@@ -323,14 +329,59 @@ export const ConfigBar: React.FC<{
     })();
   };
 
+  /** v63：普通话题运行中原子「停并换模型」（发 stop_and_switch outbox op，保留原话免重输） */
+  const applyTopicStopAndSwitch = (): void => {
+    if (!topic || !canTopicStopSwitch || phase === 'sending') return;
+    const basePayload = makePayload(cur);
+    const topicKey = topic.key;
+    const nextM = all.models.find((m: LaunchModel) => m.key === basePayload.model);
+    const nextModelLabel = nextM?.label ?? basePayload.model;
+    setPhase('sending');
+    setMessage('');
+    const tip: string | number = toast.loading(`正在停止当前轮并切换至 ${nextModelLabel} 重跑…`);
+    void (async (): Promise<void> => {
+      const r: OpResult = await sendOp(
+        {
+          op_id: newOpId(),
+          kind: 'stop_and_switch',
+          topic_key: topicKey,
+          payload: {
+            ...basePayload,
+            ...(nextM ? { target_harness: nextM.harness, target_model: nextM.key } : { target_model: basePayload.model }),
+            resend_prompt: true,
+            force: true,
+          },
+        },
+        qc,
+      );
+      if (!alive.current) return;
+      if (r.phase !== 'done') {
+        if (r.phase !== 'timeout') {
+          setPhase('failed');
+          setMessage(opWords(r.phase, r.message));
+        } else {
+          setPhase('idle');
+        }
+        if (r.phase === 'timeout') toast.message(opWords(r.phase, r.message), { id: tip });
+        else toast.error(opWords(r.phase, r.message), { id: tip });
+        return;
+      }
+      setOptimistic({ key: topicKey, sel: cur });
+      setPhase('idle');
+      setSel(null);
+      setOpen(false);
+      toast.success(plainReceipt(r.message) || `已停止并切换至 ${nextModelLabel} 重跑`, { id: tip });
+    })();
+  };
+
   const box: PanelBox = {
     data,
     sel: cur,
     peerUrl,
     edit: (f) => {
       const next = f(data, cur);
-      // 负责人运行中：选模型/预算时只更新草稿，交由下方「下一轮生效 / 停止本轮并切换」明确触发
-      if (leadRunning) {
+      // 运行中（负责人或普通话题）：选模型/预算时只更新草稿，交由下方按钮明确触发，防止误中断
+      if (leadRunning || topicRunning) {
         setSel(next);
         setPhase('idle');
         setMessage('');
@@ -342,7 +393,7 @@ export const ConfigBar: React.FC<{
       applyInstant(next, pickedModelDirectly);
     },
     setRedaction: (v: 'on' | 'off') => {
-      if (leadRunning) {
+      if (leadRunning || topicRunning) {
         setSel({ ...cur, redaction: v });
         setPhase('idle');
         setMessage('');
@@ -387,6 +438,14 @@ export const ConfigBar: React.FC<{
           ) : (
             <span>负责人正在运行：点选目标模型或预算后，选择「下一轮生效」或「停止本轮并切换」</span>
           )
+        ) : topicRunning ? (
+          blocked ? (
+            <span className="bad">{blocked}</span>
+          ) : canTopicStopSwitch ? (
+            <span>将中断当前未完成轮次，切换模型并保留原话立即重跑</span>
+          ) : (
+            <span>当前正在运行：点选目标模型后可一键「停并换模型重跑」</span>
+          )
         ) : busy && stopping ? (
           <span className="warn">正在停止当前任务，停止完成后点选即可切换…</span>
         ) : blocked ? (
@@ -416,10 +475,23 @@ export const ConfigBar: React.FC<{
             停止本轮并切换
           </button>
         </div>
-      ) : busy && onStop ? (
-        <button type="button" className="btn sm" onClick={stopping ? undefined : onStop} disabled={stopping}>
-          {stopping ? STOPPING_WORD : '先停止当前任务'}
-        </button>
+      ) : topicRunning ? (
+        <div className="cfg-lead-modes" data-testid="cfg-topic-running-modes">
+          <button
+            type="button"
+            className="btn sm cfg-force-btn"
+            disabled={!canTopicStopSwitch || phase === 'sending'}
+            data-testid="cfg-topic-stop-switch"
+            onClick={applyTopicStopAndSwitch}
+          >
+            停并换模型重跑
+          </button>
+          {onStop ? (
+            <button type="button" className="btn sm" onClick={stopping ? undefined : onStop} disabled={stopping}>
+              {stopping ? STOPPING_WORD : '仅停止'}
+            </button>
+          ) : null}
+        </div>
       ) : null}
     </div>
   );

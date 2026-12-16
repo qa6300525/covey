@@ -6,6 +6,8 @@ import type { CollabView, CouncilView, OutboxView, QueuedInputView, SayFile, Sna
 import { useQueryClient } from '@tanstack/react-query';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { loadOlderRoom, newOpId, postOutboxQuiet, SNAPSHOT_KEY, turnsKey, useRoomTurns, useSendOutbox, useSnapshot, useTurns } from '@client/src/hooks/use-workbench';
+import { useTurnStream } from '@client/src/hooks/use-turn-stream';
+import { useSyncedAt } from '@client/src/lib/syncMeta';
 import { addPending, getDraft, keepLocalImages, localImagesOf, markSeenSent, patchPending, removePending, setDraft, usePending, type LocalImage, type Pending, type PendingFile } from '@client/src/lib/conv-store';
 import { ageMs, errorText } from '@client/src/lib/workbench-format';
 import type { LaunchBox } from './launch';
@@ -33,12 +35,14 @@ import {
 import { Md } from './Md';
 import { QuestionPanel, useQuestionForm } from './Question';
 import { QuestionAsideBanner, QuestionYieldBar } from './QuestionYieldBar';
-import { ctxLimitOk, fmtWindow, harnessName, hhmm, isRunning, isWaiting, pref, setPref, toneOf } from './lib';
+import { ctxLimitOk, fmtWindow, harnessName, hhmm, isRunning, isWaiting, pref, setPref, staleWords, toneOf } from './lib';
 import { FailBox, stopWords } from './Timeline';
-import { opLine, opWords } from './opWords';
-import { sendOp, type OpResult } from './sendOp';
-import { Hx } from './ui';
+import { bubbleWords, opLine, opWords, plainReceipt } from './opWords';
+import { sendOp, useTrackedOp, type OpResult } from './sendOp';
+import { Hx, useTick } from './ui';
 import { ChatRound } from './chatTurn';
+import { LiveStageBar } from './LiveStageBar';
+import { openSwitch } from './switchOpen';
 import { saidLabel, shownText, stopPressing } from './topicText';
 import { JumpRail } from './JumpRail';
 import { oneLine, type Mark } from './jumpMarks';
@@ -117,17 +121,25 @@ const groupTime = (g: Group): number =>
 /** 认回显时容的钟差：Covey 记下你那一行的时刻和本页发出的时刻不是一台机器的钟 */
 const ECHO_SKEW_MS = 120_000;
 
-/** 刚发出的一句话：状态按 outbox 行走（发送中 → 已发出，等 Covey → 已执行 / 没办成：原因，opWords.ts）。
- * 没发出去、没办成的：能照原样重发，能把字放回输入框接着改，也能关掉 */
+/** 刚发出的一句话：订阅 trackOp + outbox 行（v63 S3：超时或等待 ≥15s 露出重试/放回入口，绝不永卡等待态） */
 const PendingBubble: React.FC<{ p: Pending; row: OutboxView | undefined; onClose: () => void; onRetry?: () => void; onPutBack?: () => void }> = ({ p, row, onClose, onRetry, onPutBack }) => {
-  const failed: boolean = p.phase === 'failed' || row?.state === 'failed';
-  const text: string = p.phase === 'failed'
-    ? opWords('unsent', p.error)
-    : row?.state === 'failed' ? opWords('failed', row.message)
-      : row?.state === 'done' ? opWords('done') : p.phase === 'sent' ? opWords('waiting') : opWords('sending');
+  const tracked = useTrackedOp(p.id);
+  const bw = bubbleWords(p, row, tracked);
+  const doneOrFailed: boolean = bw.tone === 'ok' || bw.tone === 'bad';
+  const nowSec: number = useTick(doneOrFailed ? 0 : 1000);
+  const waitSec: number = Math.max(0, Math.floor(nowSec - p.at / 1000));
+  const timedOut: boolean = tracked?.phase === 'timeout';
+  const slowWait: boolean = !doneOrFailed && waitSec >= 15;
+  const failed: boolean = bw.tone === 'bad';
+  const showActions: boolean = failed || timedOut || slowWait;
+  const text: string = timedOut && !doneOrFailed
+    ? opWords('timeout')
+    : slowWait
+      ? `已发出 ${waitSec}s，Bridge 正在处理…`
+      : bw.text;
   const imgs: LocalImage[] = localImagesOf(p.files);
   return (
-    <div className={`um${imgs.length ? ' has-img' : ''}`} style={{ opacity: failed ? 1 : 0.8 }}>
+    <div className={`um${imgs.length ? ' has-img' : ''}`} style={{ opacity: failed || showActions ? 1 : 0.8 }} data-testid="pending-bubble">
       <div className="um-tx">
         {p.text ? <Md body={p.text} said /> : null}
         {p.files?.some((f: PendingFile) => !f.src) ? (
@@ -140,17 +152,52 @@ const PendingBubble: React.FC<{ p: Pending; row: OutboxView | undefined; onClose
           </div>
         ) : null}
       </div>
-      <span className="tm" role={failed ? 'alert' : undefined} style={failed ? { color: 'var(--fail)' } : undefined}>
+      <span
+        className="tm"
+        role={failed ? 'alert' : undefined}
+        title={bw.title || undefined}
+        style={failed ? { color: 'var(--fail)' } : (timedOut || slowWait) ? { color: 'var(--warn)' } : undefined}
+      >
         {text}
       </span>
       {imgs.length ? <SentImages images={imgs} /> : null}
-      {failed ? (
-        <span className="um-acts">
+      {showActions ? (
+        <span className="um-acts" data-testid="pending-bubble-actions">
           {onRetry ? <button type="button" className="btn sm" onClick={onRetry}><RotateCw /> 重发</button> : null}
           {onPutBack ? <button type="button" className="btn sm" onClick={onPutBack}>放回输入框</button> : null}
           <button type="button" className="um-x" aria-label="关闭" title="关闭" onClick={onClose}><X /></button>
         </span>
       ) : null}
+    </div>
+  );
+};
+
+/** v63 0ms 乐观助手占位卡：发话瞬间在后端建轮前立即展示「已送达」阶段进度条与秒表 */
+const OptimisticAssistantCard: React.FC<{
+  who: string;
+  avatar?: React.ReactNode;
+  sinceMs: number;
+  modelName?: string;
+  connectionLost: boolean;
+  onReconnect?: () => void;
+}> = ({ who, avatar, sinceMs, modelName, connectionLost, onReconnect }) => {
+  const nowSec: number = useTick(connectionLost ? 0 : 1000);
+  const elapsedSec: number = Math.max(0, nowSec - sinceMs / 1000);
+  return (
+    <div className="msg" data-testid="optimistic-assistant-card">
+      <div className="who">
+        {avatar ?? <span className="avc">{(who || 'A').slice(0, 1)}</span>}
+        <b>{who || '助手'}</b>
+        <span>{hhmm(sinceMs / 1000)}</span>
+      </div>
+      <LiveStageBar
+        stage={{ code: 'submitted', since: sinceMs / 1000 }}
+        elapsedSec={elapsedSec}
+        nowSec={nowSec}
+        modelName={modelName}
+        connectionLost={connectionLost}
+        onReconnect={onReconnect}
+      />
     </div>
   );
 };
@@ -197,13 +244,34 @@ export const Conversation: React.FC<{
   const desktop: boolean = useIsDesktop();
   const qc = useQueryClient();
   const { data: snap } = useSnapshot();
+  const pending: Pending[] = usePending(topicKey);
+  const liveSyncedAt: string | null = useSyncedAt();
+  const [browserOnline, setBrowserOnline] = useState<boolean>(() => (typeof navigator === 'undefined' ? true : navigator.onLine !== false));
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const onOnline = (): void => setBrowserOnline(true);
+    const onOffline = (): void => setBrowserOnline(false);
+    window.addEventListener('online', onOnline);
+    window.addEventListener('offline', onOffline);
+    return () => {
+      window.removeEventListener('online', onOnline);
+      window.removeEventListener('offline', onOffline);
+    };
+  }, []);
   // AnswerFoot 脱离 useSnapshot 后，由 Conversation 统一同步轻量话题状态索引（渲染期预填 + effect 派发）
   syncTopicStatusIndex(snap?.topics, false);
   useEffect(() => {
     syncTopicStatusIndex(snap?.topics, true);
   }, [snap?.topics]);
+  const turnsUse = turnsUseOf(room, butler);
+  const snapTopicPre: SnapshotTopic | undefined = snap?.topics.find((t: SnapshotTopic) => t.key === topicKey);
+  const streamActive: boolean = !room && turnsUse === 'full' && (
+    Boolean(snapTopicPre && (snapTopicPre.state === '在做' || snapTopicPre.tone === 'running'))
+    || pending.some((p: Pending) => p.phase !== 'failed')
+  );
+  const streamState = useTurnStream(topicKey, streamActive);
   // 大厅、专项页的对话走 /api/room；话题这一路只有管家要（它点了“不处理”的题只在这一路有），负责人的不取（T86 体检第 10 条）
-  const tq = useTurns(topicKey, turnsUseOf(room, butler));
+  const tq = useTurns(topicKey, turnsUse, { sseConnected: streamState.sseConnected, sseDegraded: streamState.sseDegraded });
   // 专项页的负责人对话取这个专项自己的那份（T1144）：以前和大厅共用最近 40 条再筛，专项安静一阵，最近 40 条里没有它的就只剩一行
   const roomProject: string | null = room?.lead?.project ?? null;
   const rq = useRoomTurns(!!room, roomProject);
@@ -243,7 +311,71 @@ export const Conversation: React.FC<{
   const isError: boolean = room ? rq.isError : tq.isError;
   const error: Error | null = room ? rq.error : tq.error;
   const refetch = room ? rq.refetch : tq.refetch;
-  const pending: Pending[] = usePending(topicKey);
+  const effectiveSyncedAt: string | null = liveSyncedAt ?? snap?.synced_at ?? null;
+  const bridgeStale: boolean = Boolean(effectiveSyncedAt && staleWords(effectiveSyncedAt, Date.now()));
+  const connectionLost: boolean = !browserOnline || bridgeStale || (isError && Boolean(data));
+  const [waitActionBusy, setWaitActionBusy] = useState<boolean>(false);
+  const handleReconnect = useCallback((): void => {
+    void refetch();
+    void qc.refetchQueries({ queryKey: SNAPSHOT_KEY, type: 'active' });
+  }, [refetch, qc]);
+  const handleStopAndRetry = useCallback((jobId?: string | null): void => {
+    if (!topicKey || waitActionBusy) return;
+    setWaitActionBusy(true);
+    const tip = toast.loading('正在停止当前轮并保留原话重试…');
+    void (async (): Promise<void> => {
+      try {
+        const r: OpResult = await sendOp(
+          {
+            op_id: newOpId(),
+            kind: 'stop_and_retry',
+            topic_key: topicKey,
+            payload: { ...(jobId ? { job_id: jobId } : {}), resend_prompt: true },
+          },
+          qc,
+        );
+        if (r.phase === 'done') toast.success(plainReceipt(r.message) || '已停止并重新提交本轮', { id: tip });
+        else if (r.phase === 'timeout') toast.message(opWords(r.phase, r.message), { id: tip });
+        else toast.error(opWords(r.phase, r.message), { id: tip });
+      } finally {
+        setWaitActionBusy(false);
+      }
+    })();
+  }, [topicKey, waitActionBusy, qc]);
+  const handleOpenSwitch = useCallback((): void => {
+    if (!openSwitch(topicKey)) {
+      toast.message('当前话题暂不支持在此处切换模型，请在底部配置栏或飞书卡片操作');
+    }
+  }, [topicKey]);
+  const handleDiagnose = useCallback((): void => {
+    if (!topicKey || waitActionBusy) return;
+    setWaitActionBusy(true);
+    const tip = toast.loading('正在做只读运行诊断…');
+    void (async (): Promise<void> => {
+      try {
+        const r: OpResult = await sendOp(
+          { op_id: newOpId(), kind: 'stuck_look', topic_key: topicKey, payload: { mode: 'topic' } },
+          qc,
+        );
+        if (r.phase === 'done') {
+          let verdict = plainReceipt(r.message);
+          try {
+            const parsed = JSON.parse(r.message) as { verdict?: string };
+            if (parsed?.verdict) verdict = parsed.verdict;
+          } catch {
+            // 纯文本回执直接展示
+          }
+          toast.success(verdict || '诊断完成', { id: tip });
+        } else if (r.phase === 'timeout') {
+          toast.message(opWords(r.phase, r.message), { id: tip });
+        } else {
+          toast.error(opWords(r.phase, r.message), { id: tip });
+        }
+      } finally {
+        setWaitActionBusy(false);
+      }
+    })();
+  }, [topicKey, waitActionBusy, qc]);
   const [liveMode, setLiveModeState] = useState<'queue' | 'steer'>(() => (pref('composer.liveMode', 'queue') === 'steer' ? 'steer' : 'queue'));
   const setLiveMode = (m: 'queue' | 'steer'): void => {
     setPref('composer.liveMode', m);
@@ -1118,9 +1250,10 @@ export const Conversation: React.FC<{
     const okEnd: number = t.status !== 'failed' && t.status !== 'stopped' ? Math.max(endMs, startMs) : 0;
     return Math.max(best, okEnd);
   }, 0);
+  const pendingIds = new Set<string>(pending.map((p: Pending) => p.id));
   const seenOpLines = new Set<string>();
   const recentOps: OutboxView[] = outbox
-    .filter((o: OutboxView) => o.kind !== 'say' && o.kind !== 'seen' && o.kind !== 'stuck_look')
+    .filter((o: OutboxView) => o.kind !== 'seen' && o.kind !== 'stuck_look' && (o.kind !== 'say' || (o.state === 'new' && !pendingIds.has(o.op_id))))
     .filter((o: OutboxView) => !dismissedOps.includes(o.op_id))
     .filter((o: OutboxView) => {
       const age: number = ageMs(o.created_at) ?? 0;
@@ -1144,6 +1277,12 @@ export const Conversation: React.FC<{
   return (
     <div className="conv">
       {head}
+      {isError && data ? (
+        <div className="conv-errbar" role="status" data-testid="turns-error-banner">
+          <span>实时刷新暂连不上服务（{errorText(error)}），正在退避重试</span>
+          <button type="button" className="btn sm" onClick={handleReconnect}>立即重试</button>
+        </div>
+      ) : null}
       {room?.lead && asking ? <AskBand q={asking} /> : null}
       <div className="feedwrap">
         <div
@@ -1246,6 +1385,14 @@ export const Conversation: React.FC<{
                     topicKey={topicKey}
                     onEditResend={canEditResend ? onEditTurn : undefined}
                     getMaxSeq={getMaxSeq}
+                    liveTopic={g.agent?.status === 'running' ? topic : undefined}
+                    connectionLost={g.agent?.status === 'running' ? connectionLost : false}
+                    sseMode={g.agent?.status === 'running' ? streamState.mode : undefined}
+                    onReconnect={handleReconnect}
+                    onStopAndRetry={g.agent?.status === 'running' ? () => handleStopAndRetry(g.agent?.job_id) : undefined}
+                    onStopAndSwitch={g.agent?.status === 'running' && canSwitch ? handleOpenSwitch : undefined}
+                    onDiagnose={g.agent?.status === 'running' ? handleDiagnose : undefined}
+                    busyAction={waitActionBusy}
                   />
                 ) : room ? (
                   <RoomRound
@@ -1290,6 +1437,16 @@ export const Conversation: React.FC<{
                 />
               );
             })}
+            {mode === 'topic' && !mainRunning && pending.some((p: Pending) => p.phase !== 'failed') ? (
+              <OptimisticAssistantCard
+                who={topicWho}
+                avatar={topicAvatar}
+                sinceMs={pending.find((p: Pending) => p.phase !== 'failed')?.at ?? Date.now()}
+                modelName={topic?.model_name || topic?.model}
+                connectionLost={connectionLost}
+                onReconnect={handleReconnect}
+              />
+            ) : null}
             {recentOps.map((o: OutboxView) => (
               <div className="mem" key={o.op_id} role={o.state === 'failed' ? 'alert' : undefined} style={{ justifyContent: 'center', color: o.state === 'failed' ? 'var(--fail)' : undefined }}>
                 <span>{opLine(o)}</span>

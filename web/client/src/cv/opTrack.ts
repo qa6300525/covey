@@ -23,7 +23,7 @@ export const SETTLE_BLIND = 2;
  * 回执只说“已转交”、新状态要等后台真做完才推来的操作，回执后跟得久一些（T1130）：stop 的回执是“已转给任务进程停止”，
  * 任务进程停下、记录写成已停止、Covey 推来，实测要回执后 1.5–10 秒；最多跟 15 秒，看到预期的新状态就停。
  */
-export const SETTLE_LONG: Readonly<Record<string, number>> = { stop: 15000 };
+export const SETTLE_LONG: Readonly<Record<string, number>> = { stop: 15000, stop_and_retry: 15000, stop_and_switch: 15000 };
 /** 这种操作回执后最多跟多久 */
 export const settleMs = (kind: string): number => SETTLE_LONG[kind] ?? SETTLE_MS;
 
@@ -211,6 +211,35 @@ export function optimisticTopic(
     if (t.tone !== 'waiting' && t.state !== '等你') return null;
     const aside: boolean = p.aside === true;
     return { ...t, state: aside ? '空闲' : '在做', tone: aside ? 'done' : 'running' };
+  }
+  if (body.kind === 'say') {
+    const p: Record<string, unknown> = (body.payload ?? {}) as Record<string, unknown>;
+    if (p.queue === true || p.room === true) return null;
+    if (t.state === '在做' || t.tone === 'running') return null;
+    return {
+      ...t,
+      board: '',
+      state: '在做',
+      tone: 'running',
+      progress: {
+        ...(t.progress ?? {}),
+        stopping: false,
+        live_stage: { code: 'submitted', since: now },
+      },
+    };
+  }
+  if (body.kind === 'stop_and_retry' || body.kind === 'stop_and_switch') {
+    return {
+      ...t,
+      board: '',
+      state: '在做',
+      tone: 'running',
+      progress: {
+        ...(t.progress ?? {}),
+        stopping: false,
+        live_stage: { code: 'submitted', since: now },
+      },
+    };
   }
   return null;
 }

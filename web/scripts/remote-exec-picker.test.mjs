@@ -342,11 +342,13 @@ test('ConfigBar 选中远端工作目录时保留「远端 · mac」徽标并在
     './switchOpen': { onOpenSwitch: () => () => {} },
     './switchConfig': {
       canLeadRunningSwitch: () => false,
+      canTopicRunningSwitch: () => false,
       changedFields: () => [],
       fromConfig: (_d, c) => c,
       leadData: (d) => d,
       leadRunningBlock: () => '',
       switchBlock: () => '',
+      topicRunningBlock: () => '',
     },
     './popPlace': { popPlace: () => ({ left: 0, width: 400, bottom: 0, room: 500 }) },
     './launch.css': {},

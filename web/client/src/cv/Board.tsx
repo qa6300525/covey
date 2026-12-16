@@ -12,6 +12,7 @@ import { fetchOutboxStatus } from '@client/src/api/workbench';
 import { isPeerTopic } from '@client/src/api/peer';
 import { toast } from 'sonner';
 import { errorText, oneLineText } from '@client/src/lib/workbench-format';
+import { useSyncedAt } from '@client/src/lib/syncMeta';
 import { cleanLabel, isRec, quickAnswerable } from './Question';
 import { Head, SyncDot } from './Head';
 import { ConclusionBand, ConfirmButton, Dot, Pill, RollNum, Spark, StateBar, StepCells, TodoBar, useTick } from './ui';
@@ -594,6 +595,7 @@ const Board: React.FC = () => {
   }, [snap, projectIntents]);
 
   const feed: FeedItem[] = useMemo(() => mergedFeed(st), [st]);
+  const liveSyncedAt: string | null = useSyncedAt();
 
   if (!snap || !derived) return null;
   const { topics, qBy, running, unseen, views, logoChars } = derived;
@@ -603,9 +605,10 @@ const Board: React.FC = () => {
   const c = askNumbers(a, snap.asks);
   const act: number = askSum(c);
   const split = partitionBoardAsks(a, c);
+  const effectiveSyncedAt: string | null = liveSyncedAt ?? snap.synced_at;
   // Covey 停推了（超过 3 分钟没同步）：右上和结论带都照实说，不再写“已同步”“都在掌握中”（T647 P1-C1）
-  const stale: string = staleWords(snap.synced_at, now * 1000);
-  const syncedAt: number | null = snap.synced_at ? Date.parse(snap.synced_at) / 1000 : null;
+  const stale: string = liveSyncedAt ? staleWords(liveSyncedAt, now * 1000) : staleWords(snap.synced_at, now * 1000);
+  const syncedAt: number | null = effectiveSyncedAt ? Date.parse(effectiveSyncedAt) / 1000 : null;
   // 结论带：按 look 的 PRESSING 说最急的；等你、停住了时数字旁的点慢慢呼吸
   const breathe: ToneKey | null = c.waiting ? 'waiting' : c.stopped ? 'stopped' : null;
   const sub: string[] = [];

@@ -7,6 +7,7 @@ import { ArtifactFold } from './ArtifactFold';
 import { Md } from './Md';
 import { QuoteButton } from './RoomBits';
 import { ProcessTimeline } from './ProcessTimeline';
+import { LiveStageBar } from './LiveStageBar';
 import { isAutoFoldEligibleStatus } from './processFold';
 import { expandedReplyStore, replyExpandKey, resolveReplyToggle } from './feedWindow';
 import { Waterfall } from './Waterfall';
@@ -248,12 +249,20 @@ const AgentTurnInner: React.FC<{
   roomKey?: string;
   /** 这一轮所在的话题（记忆的「不对」发给它，v34）；大厅里的轮次自己带 topic_key */
   topicKey?: string;
-  /** 运行中所属话题的实时快照（用于负责人/管家刚开始执行、尚无步骤时补足阶段提示） */
+  /** 运行中所属话题的实时快照（用于负责人/管家与普通话题刚开始执行、尚无步骤时补足阶段提示） */
   liveTopic?: SnapshotTopic;
-}> = ({ turn, hl, who, avatar, fail, hideBody, onQuote, roomKey, topicKey, liveTopic }) => {
+  /** v63 S2/S3：断网、Bridge 停推或 /turns 持续报错时暂停假秒表与跳动动画 */
+  connectionLost?: boolean;
+  sseMode?: 'idle' | 'connecting' | 'sse' | 'degraded';
+  onReconnect?: () => void;
+  onStopAndRetry?: () => void;
+  onStopAndSwitch?: () => void;
+  onDiagnose?: () => void;
+  busyAction?: boolean;
+}> = ({ turn, hl, who, avatar, fail, hideBody, onQuote, roomKey, topicKey, liveTopic, connectionLost, sseMode, onReconnect, onStopAndRetry, onStopAndSwitch, onDiagnose, busyAction }) => {
   const live: boolean = turn.status === 'running';
   const stopped: boolean = turn.status === 'stopped';
-  const now: number = useTick(live ? 1000 : 0);
+  const now: number = useTick(live && !connectionLost ? 1000 : 0);
   const handleProcessOpenChange = useCallback((hasOpen: boolean) => {
     hasOpenProcessRef.current = hasOpen;
   }, []);
@@ -327,11 +336,27 @@ const AgentTurnInner: React.FC<{
         ) : null}
         {onQuote && !live ? <QuoteButton onClick={onQuote} /> : null}
       </div>
+      {live ? (
+        <LiveStageBar
+          turn={turn}
+          liveTopic={liveTopic}
+          elapsedSec={elapsed ?? 0}
+          nowSec={now}
+          modelName={turn.ran_with?.actual_model || liveTopic?.model_name || liveTopic?.model}
+          connectionLost={connectionLost}
+          sseMode={sseMode}
+          onReconnect={onReconnect}
+          onStopAndRetry={onStopAndRetry}
+          onStopAndSwitch={onStopAndSwitch}
+          onDiagnose={onDiagnose}
+          busyAction={busyAction}
+        />
+      ) : null}
       {showFall ? (
         <div className="wfc">
           <div className="wh">
             <b>过程</b>
-            <span className="t3">{live ? `本轮 ${fmtDur(elapsed)}` : stopped ? `已停止${elapsed ? ` · ${fmtDur(elapsed)}` : ''}` : ''}</span>
+            <span className="t3">{live ? (connectionLost ? '已暂停' : `本轮 ${fmtDur(elapsed)}`) : stopped ? `已停止${elapsed ? ` · ${fmtDur(elapsed)}` : ''}` : ''}</span>
             <span className="sp" />
             {st ? <span className="t3">工具 {st.tools}{st.thinks ? ` · 思考 ${st.thinks}` : ''}</span> : null}
             {hasRealTools ? (
@@ -351,6 +376,8 @@ const AgentTurnInner: React.FC<{
               liveEvents={turn.live_events}
               live={live}
               turnStatus={turn.status}
+              turnKey={turn.key}
+              hasStreamingBody={Boolean(turn.body && !hideBody)}
               onOpenChange={handleProcessOpenChange}
               onAutoFold={handleProcessAutoFold}
               fallbackBody={live && !hideBody ? turn.body : undefined}
@@ -358,8 +385,10 @@ const AgentTurnInner: React.FC<{
           ) : turn.steps?.length ? (
             <Waterfall steps={turn.steps} live={live} />
           ) : null}
-          {live ? null : <Figures turn={turn} />}
+          <Figures turn={turn} />
         </div>
+      ) : live && hasFigs ? (
+        <Figures turn={turn} />
       ) : null}
       {turn.body && !live && !hideBody ? (
         foldableBody ? (
@@ -396,7 +425,7 @@ const AgentTurnInner: React.FC<{
         <AnswerFoot turn={turn} copy={{ text: [turn.failure?.title ?? '', turn.failure?.detail ?? turn.body].filter(Boolean).join('\n'), label: '复制停住的原因' }} />
       ) : null}
       {turn.images?.length ? <ShownImages images={turn.images} /> : null}
-      {live ? (
+      {live && !connectionLost ? (
         <div className="typing">
           <span className="dots"><i /><i /><i /></span>
           {turn.stopping
@@ -431,10 +460,18 @@ interface ChatRoundProps {
   onEditResend?: (seq: number, newText: string) => void;
   maxSeq?: number;
   getMaxSeq?: () => number;
+  liveTopic?: SnapshotTopic;
+  connectionLost?: boolean;
+  sseMode?: 'idle' | 'connecting' | 'sse' | 'degraded';
+  onReconnect?: () => void;
+  onStopAndRetry?: () => void;
+  onStopAndSwitch?: () => void;
+  onDiagnose?: () => void;
+  busyAction?: boolean;
 }
 
 /** 一轮：你说的几句（气泡）和回答（历史已完成轮次按引用跳过重渲染） */
-const ChatRoundInner: React.FC<ChatRoundProps> = ({ owner, agent, between, after, hl, who, avatar, fail, hideBody, topicKey, onEditResend, maxSeq = 0, getMaxSeq }) => (
+const ChatRoundInner: React.FC<ChatRoundProps> = ({ owner, agent, between, after, hl, who, avatar, fail, hideBody, topicKey, onEditResend, maxSeq = 0, getMaxSeq, liveTopic, connectionLost, sseMode, onReconnect, onStopAndRetry, onStopAndSwitch, onDiagnose, busyAction }) => (
   <>
     {owner.map((o: TurnView) => (
       <OwnerBubble
@@ -448,7 +485,25 @@ const ChatRoundInner: React.FC<ChatRoundProps> = ({ owner, agent, between, after
       />
     ))}
     {between}
-    {agent ? <AgentTurn turn={agent} hl={hl === agent.seq} who={who} avatar={avatar} fail={fail} hideBody={hideBody} topicKey={topicKey} /> : null}
+    {agent ? (
+      <AgentTurn
+        turn={agent}
+        hl={hl === agent.seq}
+        who={who}
+        avatar={avatar}
+        fail={fail}
+        hideBody={hideBody}
+        topicKey={topicKey}
+        liveTopic={liveTopic}
+        connectionLost={connectionLost}
+        sseMode={sseMode}
+        onReconnect={onReconnect}
+        onStopAndRetry={onStopAndRetry}
+        onStopAndSwitch={onStopAndSwitch}
+        onDiagnose={onDiagnose}
+        busyAction={busyAction}
+      />
+    ) : null}
     {after}
   </>
 );
@@ -468,6 +523,7 @@ export const ChatRound = React.memo(ChatRoundInner, (prev: ChatRoundProps, next:
   if (prev.who !== next.who || prev.avatar !== next.avatar || prev.fail !== next.fail) return false;
   if (prev.hideBody !== next.hideBody || prev.topicKey !== next.topicKey || prev.onEditResend !== next.onEditResend) return false;
   if (prev.getMaxSeq !== next.getMaxSeq) return false;
+  if (prev.liveTopic !== next.liveTopic || prev.connectionLost !== next.connectionLost || prev.sseMode !== next.sseMode || prev.busyAction !== next.busyAction) return false;
   if (!next.getMaxSeq && next.onEditResend && prev.maxSeq !== next.maxSeq) return false;
   return true;
 });

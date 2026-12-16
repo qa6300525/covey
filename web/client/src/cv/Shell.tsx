@@ -11,6 +11,7 @@ import { newOpId, prefetchProjectRoom, prefetchRoom, prefetchTurns, useAllPeerSe
 import { sendOp } from './sendOp';
 import { mergeLaunchWorkspacesMulti, peerUrlForTopic } from '@client/src/api/peer';
 import { errorText } from '@client/src/lib/workbench-format';
+import { useSyncedAt } from '@client/src/lib/syncMeta';
 import { byRecent, hhmm, isRunning, isWaiting, pref, setPref, staleWords, toneOf, toneWord, type ToneKey } from './lib';
 import { Avatar, Dot, useTick } from './ui';
 import { RoleAvatar, TopicBadge } from './RoleAvatar';
@@ -1549,8 +1550,10 @@ const StaleBarHost: React.FC<{
   onActiveChange: (active: boolean) => void;
 }> = React.memo(({ syncedAt, down, pathname, onRetry, onActiveChange }) => {
   const staleNow: number = useTick(15000);
-  const behind: string = syncedAt ? staleWords(syncedAt, staleNow * 1000) : '';
-  const shownAt: string = syncedAt ? hhmm(Date.parse(syncedAt) / 1000) : '';
+  const liveSyncedAt: string | null = useSyncedAt();
+  const effectiveSyncedAt: string | null | undefined = liveSyncedAt ?? syncedAt;
+  const behind: string = effectiveSyncedAt ? staleWords(effectiveSyncedAt, staleNow * 1000) : '';
+  const shownAt: string = effectiveSyncedAt ? hhmm(Date.parse(effectiveSyncedAt) / 1000) : '';
   const words: string = down
     ? `连不上服务器，显示的是${shownAt ? ` ${shownAt} 的` : '旧'}数据`
     : behind && pathname !== '/' && pathname !== '/board'

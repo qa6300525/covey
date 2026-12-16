@@ -1,9 +1,10 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Bot, ChevronDown, ChevronRight, Circle, FileText, Globe, Lightbulb, Pencil, Search, Terminal } from 'lucide-react';
 import type { LiveProcessEvent, StepView } from '@shared/api.interface';
 import { Md } from './Md';
 import { fmtDur, fmtShort, STEP_VERB } from './lib';
 import { AUTO_FOLD_MS, batchOpen, isAutoFoldEligibleStatus, pickedIn, shouldScheduleAutoFold, stepKey, toggleBatch, togglePick } from './processFold';
+import { expandedReasoningStore, reasoningSummaryLines, stableReasoningBlockKey } from './reasoningStore';
 import { stepParts } from './Waterfall';
 import { useTick } from './ui';
 
@@ -336,18 +337,64 @@ const ToolBatch: React.FC<{
   );
 });
 
-const ReasoningFold: React.FC<{ items: string[] }> = ({ items }) => {
-  const [open, setOpen] = useState<boolean>(false);
+const ReasoningFold: React.FC<{
+  items: string[];
+  turnKey?: string;
+  live?: boolean;
+  isLatest?: boolean;
+  hasStreamingBody?: boolean;
+}> = ({ items, turnKey, live = false, isLatest = false, hasStreamingBody = false }) => {
+  const blockKey: string = stableReasoningBlockKey(items);
+  const storeKey: string = turnKey || '__ephemeral__';
+  const [localOpen, setLocalOpen] = useState<boolean>(false);
+  const persistedOpen: boolean = useSyncExternalStore(
+    (cb: () => void) => expandedReasoningStore.subscribe(cb),
+    () => (turnKey ? expandedReasoningStore.isExpanded(storeKey, blockKey) : false),
+    () => false,
+  );
+  const open: boolean = turnKey ? persistedOpen : localOpen;
+  const toggleOpen = (): void => {
+    if (turnKey) {
+      expandedReasoningStore.toggle(storeKey, blockKey);
+    } else {
+      setLocalOpen((v: boolean) => !v);
+    }
+  };
   const merged = items.join('\n\n');
   if (!merged) return null;
-  const label = items.length > 1 ? `模型思考（${items.length} 段，点击展开）` : '模型思考（点击展开）';
+  const summary = reasoningSummaryLines(items, 2, 120);
+  const showRollingPreview: boolean = !open && live && isLatest && !hasStreamingBody && summary.lines.length > 0;
+  const label = items.length > 1
+    ? `模型思考（${items.length} 段 · ${summary.chars} 字）`
+    : `模型思考（${summary.chars} 字）`;
   return (
-    <div className={`pt-think${open ? ' open' : ''}`}>
-      <button type="button" className="pt-think-h" onClick={() => setOpen(!open)} aria-expanded={open}>
+    <div className={`pt-think${open ? ' open' : ''}${showRollingPreview ? ' has-prev' : ''}`} data-testid="reasoning-fold" data-block-key={blockKey}>
+      <button type="button" className="pt-think-h" onClick={toggleOpen} aria-expanded={open}>
         {open ? <ChevronDown /> : <ChevronRight />}
         <Lightbulb />
         <span className="pt-think-t">{open ? '模型思考' : label}</span>
+        <span className="sp" />
+        <span className="pt-think-act">{open ? '收起' : '展开全部'}</span>
       </button>
+      {showRollingPreview ? (
+        <div
+          className="pt-think-prev"
+          data-testid="reasoning-rolling-summary"
+          onClick={toggleOpen}
+          onKeyDown={(e: React.KeyboardEvent<HTMLDivElement>) => {
+            if (e.key === 'Enter' || e.key === ' ') {
+              e.preventDefault();
+              toggleOpen();
+            }
+          }}
+          role="button"
+          tabIndex={0}
+        >
+          {summary.lines.map((line: string, i: number) => (
+            <div key={i} className="pt-think-pline">{line}</div>
+          ))}
+        </div>
+      ) : null}
       {open ? (
         <div className="pt-think-b">
           <Md body={merged} />
@@ -366,9 +413,11 @@ const ProcessTimelineInner: React.FC<{
   live: boolean;
   fallbackBody?: string;
   turnStatus?: string;
+  turnKey?: string;
+  hasStreamingBody?: boolean;
   onOpenChange?: (hasOpen: boolean) => void;
   onAutoFold?: () => void;
-}> = ({ steps, liveEvents, live, fallbackBody, turnStatus, onOpenChange, onAutoFold }) => {
+}> = ({ steps, liveEvents, live, fallbackBody, turnStatus, turnKey, hasStreamingBody, onOpenChange, onAutoFold }) => {
   const [opened, setOpened] = useState<ReadonlySet<string>>(() => new Set<string>());
   const [picked, setPicked] = useState<ReadonlySet<string>>(() => new Set<string>());
   const groupCacheRef = useRef<Map<string, NarrativeGroup>>(new Map());
@@ -459,7 +508,15 @@ const ProcessTimelineInner: React.FC<{
         const isLast = idx === groups.length - 1;
         return (
           <div key={g.id} className={`pt-step${isLast && live ? ' cur' : ''}`}>
-            {g.reasonings.length ? <ReasoningFold items={g.reasonings} /> : null}
+            {g.reasonings.length ? (
+              <ReasoningFold
+                items={g.reasonings}
+                turnKey={turnKey}
+                live={live}
+                isLatest={isLast}
+                hasStreamingBody={Boolean(hasStreamingBody || g.content)}
+              />
+            ) : null}
             {g.content ? (
               <div className="pt-content">
                 {g.ts ? <span className="pt-ts">{clockHM(g.ts)}</span> : null}

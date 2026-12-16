@@ -58,6 +58,7 @@ import {
 } from '@shared/api.interface';
 import { usageFromSnapshot } from '@shared/usage';
 import { WorkbenchWakeService } from './workbench.wake.service';
+import { WorkbenchLiveService } from './workbench.live.service';
 import { WAKE_FALLBACK_MS } from './workbench.wake.logic';
 import { collabOf, turnCollabOf } from '@shared/collab';
 import { arr, asRows, missingTable, nodeName, nodeStateName, num, obj, oneLine, str, unescapeHtml } from './workbench.util';
@@ -471,6 +472,7 @@ export class WorkbenchQueryService {
   constructor(
     @Inject(DRIZZLE_DATABASE) private readonly db: PostgresJsDatabase,
     @Optional() private readonly wake?: WorkbenchWakeService,
+    @Optional() private readonly live?: WorkbenchLiveService,
   ) {}
 
   private questionView(q: QuestionRow): QuestionView {
@@ -539,6 +541,16 @@ export class WorkbenchQueryService {
       ...(Array.isArray(d.images) ? { images: turnImages(d.images) } : {}),
       // v58：在跑的这一轮已请求停止、还没停下
       ...(d.stopping === true ? { stopping: true } : {}),
+      // v63：流式直推实时阶段、序号、心跳与思考预览
+      ...(d.live_stage !== undefined && d.live_stage !== null ? { live_stage: d.live_stage as TurnView['live_stage'] } : {}),
+      ...(typeof d.live_seq === 'number' ? { live_seq: d.live_seq } : {}),
+      ...(typeof d.heartbeat_at === 'number' ? { heartbeat_at: d.heartbeat_at } : {}),
+      ...(typeof d.process_alive === 'boolean' ? { process_alive: d.process_alive } : {}),
+      ...(typeof d.ttft_ms === 'number' ? { ttft_ms: d.ttft_ms } : {}),
+      ...(d.retry && typeof d.retry === 'object' ? { retry: obj(d.retry) as TurnView['retry'] } : {}),
+      ...(d.failover && typeof d.failover === 'object' ? { failover: obj(d.failover) as TurnView['failover'] } : {}),
+      ...(typeof d.reasoning_preview === 'string' && d.reasoning_preview ? { reasoning_preview: d.reasoning_preview } : {}),
+      ...(typeof d.reasoning_chars === 'number' && d.reasoning_chars > 0 ? { reasoning_chars: d.reasoning_chars } : {}),
       ...v4Turn(d),
       ...v31Turn(d),
       ...v34Turn(d),
@@ -1031,10 +1043,43 @@ export class WorkbenchQueryService {
    * 和快照一样是数据库的 now() 往前留 5 秒；since 不合法就当没带。
    * T379：由串行 3 轮 11 条 SQL 压平为 1 轮并发 SQL，削减 2 个串行 DB RTT。
    */
-  async turns(key: string, after: number | null, sinceRaw: string | null = null): Promise<TurnsResponse> {
+  async turns(key: string, after: number | null, sinceRaw: string | null = null, liveOnly = false): Promise<TurnsResponse> {
     const sinceMs: number = sinceRaw ? Date.parse(sinceRaw) : NaN;
     const since: string | null = Number.isNaN(sinceMs) ? null : new Date(sinceMs).toISOString();
     const changed = since ? sql` or _updated_at > ${since}::timestamptz` : sql``;
+    if (liveOnly) {
+      // v63 SSE 降级短轮询快路径：仅拉取话题头、运行中/增量轮次与最新问题，叠加进程内 TurnLiveStore 热缓存
+      const [headRes, turnRes, qRes] = await Promise.all([
+        this.db.execute(sql`select ${SNAP_TOPICS_COLS},
+            now() - make_interval(secs => 5) as cursor_at,
+            (select title from projects p where p.key = t.project_key) as project_title
+          ${SNAP_TOPICS_FROM} where t.key = ${key}`),
+        after === null
+          ? this.db.execute(sql`select ${TURN_COLS} from turns where topic_key = ${key}
+              and (status = 'running' or seq >= coalesce((select max(seq) - 1 from turns where topic_key = ${key}), 0))
+              order by seq asc limit 20`)
+          : this.db.execute(sql`select ${TURN_COLS} from turns where topic_key = ${key}
+              and (seq > ${after} or status = 'running'${changed}) order by seq asc limit 50`),
+        this.db.execute(sql`select key, topic_key, turn_key, state, data from questions
+          where topic_key = ${key} and (state = 'open' or data->>'restorable' = 'true') order by _created_at desc limit 1`),
+      ]);
+      type LiveHead = SnapTopicRow & { cursor_at?: string | Date; project_title?: string | null };
+      const head: LiveHead | undefined = asRows<LiveHead>(headRes)[0];
+      if (!head) throw new NotFoundException('没有这个话题');
+      const q: QuestionRow | undefined = asRows<QuestionRow>(qRes)[0];
+      const builtHead: SnapshotTopic = this.snapTopic(head);
+      const liveTurns: TurnView[] = asRows<TurnRow>(turnRes).map((r: TurnRow) => {
+        const view = this.turnView(r);
+        return this.live ? this.live.applyOverlayToTurn(key, view) : view;
+      });
+      return {
+        topic: { ...builtHead, workspace: head.workspace ?? '', project_title: head.project_title ?? null },
+        turns: liveTurns,
+        cursor: new Date(head.cursor_at ?? Date.now()).toISOString(),
+        question: q ? this.questionView(q) : null,
+        outbox: [],
+      };
+    }
     const [headRes, turnRes, qRes, outbox, collabs, sentinels, settingsRes] = await Promise.all([
       this.db.execute(sql`select ${SNAP_TOPICS_COLS},
           now() - make_interval(secs => 5) as cursor_at,
@@ -1073,7 +1118,10 @@ export class WorkbenchQueryService {
     else delete builtHead.archived;
     return {
       topic: { ...builtHead, workspace: head.workspace ?? '', project_title: head.project_title ?? null },
-      turns: asRows<TurnRow>(turnRes).map((r: TurnRow) => this.turnView(r)),
+      turns: asRows<TurnRow>(turnRes).map((r: TurnRow) => {
+        const view = this.turnView(r);
+        return this.live ? this.live.applyOverlayToTurn(key, view) : view;
+      }),
       cursor: new Date(head.cursor_at ?? Date.now()).toISOString(),
       question: q ? this.questionView(q) : null,
       outbox,

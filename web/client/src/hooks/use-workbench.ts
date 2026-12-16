@@ -34,6 +34,8 @@ import { noteSyncFailure, reconcileSnapshotWithSyncMeta } from '@client/src/lib/
 /** 空闲时默认轮询间隔；运行中或刚发完指令/刚交互时立刻走最快档，静置/报错自动退避（有上限） */
 export const POLL_MS = 2500;
 export const FAST_TURNS_MS = 600;
+export const DEGRADED_LIVE_TURNS_MS = 300;
+export const SSE_RECONCILE_TURNS_MS = 15_000;
 export const FAST_ROOM_MS = 800;
 export const FAST_SNAPSHOT_MS = 1000;
 const KEEP_MS = 30 * 60 * 1000;
@@ -41,13 +43,30 @@ const KEEP_MS = 30 * 60 * 1000;
 export const ME_KEY = ['me'] as const;
 export const SNAPSHOT_KEY = ['snapshot'] as const;
 
-let pollCtrl: PollBackoffController | null = null;
-function getPollCtrl(): PollBackoffController | null {
-  if (pollCtrl) return pollCtrl;
+export type PollChannel = 'snapshot' | 'turns' | 'room';
+const pollCtrls: Partial<Record<PollChannel, PollBackoffController>> = {};
+
+/** v63 S2：拆分为 per-channel 独立退避控制器，避免 /snapshot 200/304 清零 /turns 5xx 的失败退避计数 */
+export function getChannelPollCtrl(channel: PollChannel): PollBackoffController | null {
+  const existing = pollCtrls[channel];
+  if (existing) return existing;
   if (typeof createPollBackoffController === 'function') {
-    pollCtrl = createPollBackoffController();
+    const created = createPollBackoffController();
+    pollCtrls[channel] = created;
+    return created;
   }
-  return pollCtrl;
+  return null;
+}
+
+export function resetChannelPollCtrls(): void {
+  delete pollCtrls.snapshot;
+  delete pollCtrls.turns;
+  delete pollCtrls.room;
+}
+
+function allPollCtrls(): PollBackoffController[] {
+  const channels: PollChannel[] = ['snapshot', 'turns', 'room'];
+  return channels.map((c) => getChannelPollCtrl(c)).filter((c): c is PollBackoffController => !!c);
 }
 
 const isDocHidden = (): boolean => typeof document !== 'undefined' && document.hidden;
@@ -78,30 +97,35 @@ function usePollInteractionWatcher(qc: QueryClient): void {
     interactionWatchers += 1;
     if (!stopInteractionWatch) {
       const onInteract = (): void => {
-        const ctrl = getPollCtrl();
-        if (!ctrl) return;
-        const wakeDelay: number | null = ctrl.planInteractionWake(FAST_SNAPSHOT_MS);
-        if (wakeDelay === null || isDocHidden()) return;
-        if (wakeDelay === 0) {
+        const ctrls = allPollCtrls();
+        if (!ctrls.length) return;
+        let minWake: number | null = null;
+        for (const ctrl of ctrls) {
+          const d: number | null = ctrl.planInteractionWake(FAST_SNAPSHOT_MS);
+          if (d !== null && (minWake === null || d < minWake)) minWake = d;
+        }
+        if (minWake === null || isDocHidden()) return;
+        if (minWake === 0) {
           clearPendingWakeTimer();
           refetchActiveQueries();
         } else if (pendingWakeTimer === null) {
           pendingWakeTimer = window.setTimeout(() => {
             pendingWakeTimer = null;
             refetchActiveQueries();
-          }, wakeDelay);
+          }, minWake);
         }
       };
       const onResume = (): void => {
         if (isDocHidden()) return;
         clearPendingWakeTimer();
-        const ctrl = getPollCtrl();
-        ctrl?.resetFailures();
-        ctrl?.planInteractionWake(FAST_SNAPSHOT_MS);
+        for (const ctrl of allPollCtrls()) {
+          ctrl.resetFailures();
+          ctrl.planInteractionWake(FAST_SNAPSHOT_MS);
+        }
         refetchActiveQueries();
       };
       const onPassiveActivity = (): void => {
-        const ctrl = getPollCtrl();
+        const ctrl = getChannelPollCtrl('snapshot');
         // 空闲态下持续打字/滚轮不反复重置时钟锁死 600ms/1000ms 高频轮询；仅已进入长退避（>=15s）时唤醒一次
         if (!ctrl || ctrl.getIdleMs() < 15_000) return;
         onInteract();
@@ -134,8 +158,8 @@ function usePollInteractionWatcher(qc: QueryClient): void {
   }, [qc]);
 }
 
-function computeAdaptiveInterval(active: boolean, fastMs: number): number | false {
-  const ctrl = getPollCtrl();
+function computeAdaptiveInterval(channel: PollChannel, active: boolean, fastMs: number): number | false {
+  const ctrl = getChannelPollCtrl(channel);
   const hidden: boolean = isDocHidden();
   const actionBurst: boolean = isActionBurstWindow();
   if (ctrl) {
@@ -153,11 +177,11 @@ const fetchSnapshotJoined = async ({ signal }: { signal?: AbortSignal } = {}): P
     const snap: SnapshotResponse = applyPendingJoins(
       await fetchSnapshot((peerOnly) => askCounts(asks(peerOnly, Date.now() / 1000)), signal),
     );
-    getPollCtrl()?.recordFetchAt();
+    getChannelPollCtrl('snapshot')?.recordFetchAt();
     saveCachedSnapshot(snap);
     return snap;
   } catch (err) {
-    getPollCtrl()?.recordFailure();
+    getChannelPollCtrl('snapshot')?.recordFailure();
     if (typeof noteSyncFailure === 'function') noteSyncFailure(err);
     throw err;
   }
@@ -183,7 +207,7 @@ export const useSnapshot = () => {
     refetchInterval: (q) => {
       const d = q.state.data;
       const active = !!d && d.topics.some((t: SnapshotTopic) => t.state === '在做' || t.tone === 'running');
-      return computeAdaptiveInterval(active, FAST_SNAPSHOT_MS);
+      return computeAdaptiveInterval('snapshot', active, FAST_SNAPSHOT_MS);
     },
     staleTime: 500,
     gcTime: KEEP_MS,
@@ -256,16 +280,16 @@ function mePeersSig(me: WorkbenchMe | null | undefined): string {
     .join('\n');
 }
 
-export async function fetchMerged(qc: QueryClient, key: string, signal?: AbortSignal): Promise<TurnsResponse> {
-  const prev: TurnsResponse | undefined = qc.getQueryData<TurnsResponse>(turnsKey(key));
-  const after: number | null = afterOf(prev);
+export async function fetchMerged(qc: QueryClient, key: string, signal?: AbortSignal, liveOnly = false): Promise<TurnsResponse> {
+  const prevBefore: TurnsResponse | undefined = qc.getQueryData<TurnsResponse>(turnsKey(key));
+  const after: number | null = afterOf(prevBefore);
   // since：排在在跑那一轮前面、后来才补全的行（你那一行的图后传上来）也要换新的；只按 after 取，它们要刷新页面才看得到（2026-11-28 T932）
   let res: TurnsResponse;
   try {
-    res = await fetchTurns(key, after, prev?.cursor ?? null, signal);
-    getPollCtrl()?.recordFetchAt();
+    res = await fetchTurns(key, after, prevBefore?.cursor ?? null, signal, liveOnly && after !== null);
+    getChannelPollCtrl('turns')?.recordFetchAt();
   } catch (err) {
-    getPollCtrl()?.recordFailure();
+    getChannelPollCtrl('turns')?.recordFailure();
     throw err;
   }
   // 仅当 /api/me 返回的节点清单内容真正变化时（如新接入节点或配置机名更新），才同步 ME_KEY 并触发一次设置刷新
@@ -275,24 +299,30 @@ export async function fetchMerged(qc: QueryClient, key: string, signal?: AbortSi
     qc.setQueryData<WorkbenchMe>(ME_KEY, latestMe);
     void qc.invalidateQueries({ queryKey: PEER_SETTINGS_KEY });
   }
+  // v63 S5：返回后重读最新缓存（而非使用 await 前的旧闭包 prevBefore），避免并发或 SSE 直推写入被旧快照覆写
+  const prev: TurnsResponse | undefined = qc.getQueryData<TurnsResponse>(turnsKey(key)) ?? prevBefore;
   if (!prev || after === null) return res;
   // 若服务端轮数回退（edit_resend / 回退），整份重拉，不保留已被删掉的旧轮次
   if (res.topic.round < prev.topic.round) {
-    return fetchTurns(key, null, null, signal);
+    return fetchTurns(key, null, null, signal, false);
   }
   const turns: TurnView[] = mergeTopicTurns(prev.turns, res.turns, after);
-  // v31：协作增量只带还开着的和最近动过的：按 key 合并进上一份
+  // v31：协作增量只带还开着的和最近动过的：按 key 合并进上一份；live_only 快路径保留既有 memory/outbox/collabs
   const collabs = prev.collabs || res.collabs ? mergeCollabs(prev.collabs, res.collabs) : undefined;
-  return { ...res, turns, ...(collabs?.length ? { collabs } : {}) };
+  const outbox = liveOnly && !res.outbox.length && prev.outbox.length ? prev.outbox : res.outbox;
+  const memory = liveOnly && !res.memory && prev.memory ? prev.memory : res.memory;
+  return { ...res, turns, outbox, ...(collabs?.length ? { collabs } : {}), ...(memory ? { memory } : {}) };
 }
 
 /** 一个话题的对话：合并进每话题自己的缓存；没有缓存时先拿快照里的头部当占位，不出骨架。use 见 cv/pollPlan.ts 的 TurnsUse */
-export function useTurns(key: string, use: TurnsUse = 'full') {
+export function useTurns(key: string, use: TurnsUse = 'full', opts?: { sseConnected?: boolean; sseDegraded?: boolean }) {
   const qc: QueryClient = useQueryClient();
   usePollInteractionWatcher(qc);
+  const sseConnected: boolean = opts?.sseConnected === true;
+  const sseDegraded: boolean = opts?.sseDegraded === true;
   return useQuery<TurnsResponse>({
     queryKey: turnsKey(key),
-    queryFn: ({ signal }) => fetchMerged(qc, key, signal),
+    queryFn: ({ signal }) => fetchMerged(qc, key, signal, sseDegraded),
     enabled: use !== 'off',
     refetchInterval: (q) => {
       if (use === 'aside') return isDocHidden() ? false : ASIDE_TURNS_MS;
@@ -303,7 +333,11 @@ export function useTurns(key: string, use: TurnsUse = 'full') {
           d.topic.tone === 'running' ||
           d.turns.some((t: TurnView) => t.status === 'running') ||
           d.outbox.some((o) => o.state === 'new'));
-      return computeAdaptiveInterval(active, FAST_TURNS_MS);
+      if (active && sseConnected) {
+        return isDocHidden() ? false : SSE_RECONCILE_TURNS_MS;
+      }
+      const fastMs = active && sseDegraded ? DEGRADED_LIVE_TURNS_MS : FAST_TURNS_MS;
+      return computeAdaptiveInterval('turns', active, fastMs);
     },
     staleTime: 400,
     gcTime: KEEP_MS,
@@ -337,10 +371,10 @@ export function useRoomTurns(enabled = true, project: string | null = null) {
       const after: string | null = prev?.cursor ?? null;
       try {
         const res: RoomResponse = await fetchRoom(after, after ? { project, signal } : { limit: ROOM_FIRST, project, signal });
-        getPollCtrl()?.recordFetchAt();
+        getChannelPollCtrl('room')?.recordFetchAt();
         return mergeRoomResponse(qc.getQueryData<RoomWithFloor>(key) ?? prev, res);
       } catch (err) {
-        getPollCtrl()?.recordFailure();
+        getChannelPollCtrl('room')?.recordFailure();
         throw err;
       }
     },
@@ -360,7 +394,7 @@ export function useRoomTurns(enabled = true, project: string | null = null) {
         (!!d &&
           (d.turns.some((t: TurnView) => t.status === 'running') ||
             d.outbox.some((o) => o.state === 'new')));
-      return computeAdaptiveInterval(active, FAST_ROOM_MS);
+      return computeAdaptiveInterval('room', active, FAST_ROOM_MS);
     },
     staleTime: 2000,
     gcTime: KEEP_MS,
@@ -608,7 +642,9 @@ export const useSendOutbox = () => {
       if (ctx?.mark) dropOptimistic(qc, ctx.mark);
     },
     onSuccess: (res: OutboxResponse, vars: OutboxRequest, ctx) => {
-      if (vars.kind !== 'seen') getPollCtrl()?.noteInteraction(FAST_SNAPSHOT_MS);
+      if (vars.kind !== 'seen') {
+        for (const ctrl of allPollCtrls()) ctrl.noteInteraction(FAST_SNAPSHOT_MS);
+      }
       // 交由 trackOp 统一接管（若 POST?wait_ms 已带回终态回执则免二次 GET 并立即按 pullPlan 拉取，不再与过早 invalidateQueries 撞车双拉）
       void trackOp(qc, vars, { initialResult: res, mark: ctx?.mark ?? null });
     },

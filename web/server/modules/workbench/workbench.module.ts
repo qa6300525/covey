@@ -4,6 +4,7 @@ import { WorkbenchExecOpenApiController, WorkbenchNodeExecOpenApiController } fr
 import { WorkbenchExecService } from './workbench.exec.service';
 import { WorkbenchNodeOpenApiController, WorkbenchOpenApiController } from './workbench.openapi.controller';
 import { WorkbenchImagesService } from './workbench.images.service';
+import { WorkbenchLiveService } from './workbench.live.service';
 import { WorkbenchQueryService } from './workbench.query.service';
 import { WorkbenchSyncService } from './workbench.sync.service';
 import { WorkbenchUploadsService } from './workbench.uploads.service';
@@ -23,6 +24,7 @@ import { WorkbenchWakeService } from './workbench.wake.service';
     WorkbenchImagesService,
     WorkbenchUploadsService,
     WorkbenchWakeService,
+    WorkbenchLiveService,
     WorkbenchExecService,
   ],
 })

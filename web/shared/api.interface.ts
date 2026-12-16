@@ -1,7 +1,7 @@
 /* 前后端共享的类型。字段名照 CONTRACT.md（snake_case 保持不变）。 */
 
 /** 这份网页（服务端和页面同一个构建）实现到的数据约定版本 */
-export const CONTRACT_VERSION = 61;
+export const CONTRACT_VERSION = 63;
 
 /** 大厅分页单次上限（K3，T1082） */
 export const ROOM_LIMIT_MAX = 200;
@@ -14,8 +14,8 @@ export type ProjectStatus = (typeof PROJECT_STATUSES)[number];
 export const TOPIC_STATES = ['等你', '在做', '做完', '已停止', '失败', '空闲'] as const;
 export type TopicState = (typeof TOPIC_STATES)[number];
 
-/** memory_fix（v31）：三层记忆的纠正（改条件、只限当次、确认长期），见 MemoryFixPayload；topic_pin（v59）：置顶或取消置顶普通话题 */
-export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'revisit_now', 'file_preview', 'file_open', 'semantic_search', 'edit_resend', 'end', 'council', 'council_say', 'council_decide', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'quota_config', 'project_join', 'project_move', 'project_pin', 'project_lane', 'project_expire', 'topic_pin', 'topic_archive', 'steward_append', 'stuck_look'] as const;
+/** memory_fix（v31）：三层记忆的纠正（改条件、只限当次、确认长期），见 MemoryFixPayload；topic_pin（v59）：置顶或取消置顶普通话题；stop_and_retry/stop_and_switch（v63）：运行中原子停并重试/停并切模型 */
+export const OUTBOX_KINDS = ['say', 'answer', 'stop', 'reopen', 'seen', 'forget', 'tidy', 'tidy_decide', 'settings', 'dismiss', 'launch', 'switch', 'memory_fix', 'recover', 'project_finish', 'project_stop', 'memory_undo', 'revisit_cancel', 'revisit_now', 'file_preview', 'file_open', 'semantic_search', 'edit_resend', 'end', 'council', 'council_say', 'council_decide', 'council_stop', 'queue_edit', 'queue_remove', 'queue_steer', 'quota_refresh', 'quota_config', 'project_join', 'project_move', 'project_pin', 'project_lane', 'project_expire', 'topic_pin', 'topic_archive', 'steward_append', 'stuck_look', 'stop_and_retry', 'stop_and_switch'] as const;
 export type OutboxKind = (typeof OUTBOX_KINDS)[number];
 export const isOutboxKind = (v: string): v is OutboxKind =>
   (OUTBOX_KINDS as readonly string[]).includes(v);
@@ -216,12 +216,75 @@ export interface StepView {
   status: string;
 }
 
-/** 执行过程中带时间戳的模型中间回复 / 思考摘要，用于在过程流里按时间排在对应工具调用上方 */
+/** 执行过程中带时间戳的模型中间回复 / 思考摘要，用于在过程流里按时间排在对应工具调用上方（v63 补齐可选 id/seq/streaming） */
 export interface LiveProcessEvent {
+  id?: string;
+  seq?: number;
   ts: number;
   kind: 'content' | 'reasoning';
   text: string;
+  streaming?: boolean;
 }
+
+/** v63：统一实时阶段规范码（解析层同时兼容 waiting_model/thinking/tool_running/streaming_text 等字符串别名） */
+export const LIVE_STAGE_CODES = [
+  'submitted',
+  'queued',
+  'spawning',
+  'connecting',
+  'reading_context',
+  'waiting_ttft',
+  'reasoning',
+  'tool_use',
+  'streaming',
+  'settling',
+] as const;
+export type LiveStageCode = (typeof LIVE_STAGE_CODES)[number];
+
+export interface LiveActiveStep {
+  id?: string;
+  kind?: string;
+  title?: string;
+  label?: string;
+  started_at?: number | null;
+}
+
+export interface LiveRetryInfo {
+  attempt?: number;
+  limit?: number | null;
+  next_at?: number | null;
+  since?: number | null;
+  reason?: string;
+  delay_s?: number | null;
+}
+
+export interface LiveFailoverInfo {
+  from_model?: string;
+  to_model?: string;
+  from_harness?: string;
+  to_harness?: string;
+  reason?: string;
+  at?: number | null;
+}
+
+export interface LiveStageObject {
+  code: LiveStageCode | string;
+  label?: string;
+  detail?: string;
+  since?: number | null;
+  heartbeat_at?: number | null;
+  process_alive?: boolean;
+  ttft_ms?: number | null;
+  active_step?: LiveActiveStep | null;
+  retry?: LiveRetryInfo | null;
+  failover?: LiveFailoverInfo | null;
+  reasoning_preview?: string;
+  reasoning_chars?: number;
+  redacted?: boolean;
+}
+
+/** v63：同时兼容字符串（含别名）与结构化对象 */
+export type LiveStage = LiveStageCode | string | LiveStageObject;
 export interface PlanItem {
   title: string;
   state: string;
@@ -285,6 +348,12 @@ export interface TopicProgress {
   command?: TopicCommand;
   /** v58：已请求停止、任务还没停下（记录是 cancel_requested）：网页把“在做”写成“正在停…”；停下后这一轮不再推 progress */
   stopping?: boolean;
+  /** v63：结构化实时阶段（兼容字符串与对象）、心跳与重试/切换叠加态 */
+  live_stage?: LiveStage;
+  heartbeat_at?: number | null;
+  process_alive?: boolean;
+  retry?: LiveRetryInfo | null;
+  failover?: LiveFailoverInfo | null;
 }
 export interface TopicSlowStep {
   number: number;
@@ -469,6 +538,16 @@ export interface TurnView {
   delivery?: TurnDelivery;
   /** 执行过程中带时间戳的模型中间回复与思考摘要（用于过程流按时间与工具分组展示） */
   live_events?: LiveProcessEvent[];
+  /** v63：流式直推实时阶段、序号、心跳、首字耗时与思考预览（均可选，向后兼容旧版 Bridge） */
+  live_stage?: LiveStage;
+  live_seq?: number;
+  heartbeat_at?: number | null;
+  process_alive?: boolean;
+  ttft_ms?: number | null;
+  retry?: LiveRetryInfo | null;
+  failover?: LiveFailoverInfo | null;
+  reasoning_preview?: string;
+  reasoning_chars?: number;
 }
 
 export interface OutboxRequest {
@@ -1557,6 +1636,102 @@ export interface TopicConfig extends LaunchPreselect {
 export interface SwitchPayload extends LaunchPreselect {
   mode?: SwitchMode;
   force?: boolean;
+}
+
+/** v63：outbox kind=stop_and_retry 的 payload（中断当前运行轮并保留原话立即重跑） */
+export interface StopAndRetryPayload {
+  job_id?: string;
+  reason?: string;
+  resend_prompt?: boolean;
+}
+
+/** v63：outbox kind=stop_and_switch 的 payload（中断当前运行轮、切换模型并保留原话重跑） */
+export interface StopAndSwitchPayload extends Partial<LaunchPreselect> {
+  job_id?: string;
+  target_harness?: string;
+  target_model?: string;
+  resend_prompt?: boolean;
+  force?: boolean;
+}
+
+/** v63：POST /openapi/sync/turn-live 单条活跃轮次增量帧 */
+export interface TurnLiveMetrics {
+  elapsed_s?: number;
+  ttft_ms?: number | null;
+  output_tokens?: number;
+  input_tokens?: number;
+  cache_read_tokens?: number;
+  total_tokens?: number;
+  tps?: number;
+  speed?: number;
+  context_used?: number;
+  context_limit?: number;
+  context_pct?: number;
+}
+
+export interface TurnLiveItem {
+  topic_key: string;
+  turn_key?: string;
+  turn_seq: number;
+  job_id?: string | null;
+  live_seq: number;
+  stage?: LiveStage;
+  live_stage?: LiveStage;
+  stage_since?: number | null;
+  heartbeat_at?: number | null;
+  process_alive?: boolean;
+  model?: string;
+  harness?: string;
+  ttft_ms?: number | null;
+  retry?: LiveRetryInfo | null;
+  failover?: LiveFailoverInfo | null;
+  active_step?: LiveActiveStep | null;
+  reasoning_preview?: string;
+  reasoning_chars?: number;
+  redacted?: boolean;
+  delta_text_offset?: number;
+  delta_text?: string;
+  full_text?: string;
+  delta_events?: LiveProcessEvent[];
+  delta_steps?: StepView[];
+  metrics?: TurnLiveMetrics;
+  status?: string;
+}
+
+export interface TurnLiveRequest {
+  node?: string;
+  sync_seq?: number;
+  items: TurnLiveItem[];
+}
+
+export interface TurnLiveResponse {
+  ok: true;
+  accepted: number;
+  capabilities: string[];
+}
+
+export interface TurnLiveSseEvent {
+  topic_key: string;
+  turn_key?: string;
+  turn_seq: number;
+  job_id?: string | null;
+  live_seq: number;
+  live_stage?: LiveStageObject;
+  heartbeat_at?: number | null;
+  process_alive?: boolean;
+  ttft_ms?: number | null;
+  retry?: LiveRetryInfo | null;
+  failover?: LiveFailoverInfo | null;
+  reasoning_preview?: string;
+  reasoning_chars?: number;
+  delta_text_offset?: number;
+  delta_text?: string;
+  full_text?: string;
+  delta_events?: LiveProcessEvent[];
+  delta_steps?: StepView[];
+  metrics?: TurnLiveMetrics;
+  status?: string;
+  resync?: boolean;
 }
 
 /** say 的 payload 里的一个附件（先经 /api/uploads 传完） */

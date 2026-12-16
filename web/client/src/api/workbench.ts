@@ -46,6 +46,7 @@ import {
   type PeerInfo,
 } from './peer';
 import { buildHeader, noteServed } from '@client/src/cv/webBuild';
+import { snapshotOptimisticGuard } from '@client/src/cv/optimisticGuard';
 
 export interface WorkbenchMe {
   name: string | null;
@@ -64,6 +65,11 @@ const PEER_SNAPSHOT_TIMEOUT_MS = 2500;
 
 export function getLatestMe(): WorkbenchMe | null {
   return latestMe;
+}
+
+/** 读取当前主节点或指定节点缓存的快照 ETag（供乐观态版本护栏防 304 踩踏） */
+export function getSnapshotEtag(peer?: string): string {
+  return snapshotEtags.get(peer ?? '')?.etag ?? '';
 }
 
 /** 写入已拉取的 /api/me 结果（供自托管 AppContainer 复用，消除冷启重复请求） */
@@ -153,14 +159,14 @@ async function fetchRawSnapshot(peer?: string, signal?: AbortSignal): Promise<Sn
   });
   if (!peer) noteServed(res.headers);
   if (res.status === 304 && cached) {
-    return cached.snap;
+    return snapshotOptimisticGuard.apply(cached.snap, cached.etag, true);
   }
   if (peer && !Array.isArray(res.data?.topics)) throw new Error('未读到数据机话题，请检查工作台的登录状态');
   const snap = res.data as SnapshotResponse;
   const rawEtag = res.headers?.etag ?? res.headers?.ETag;
   const etag = typeof rawEtag === 'string' ? rawEtag.trim() : '';
   if (etag) snapshotEtags.set(cacheKey, { etag, snap });
-  return snap;
+  return snapshotOptimisticGuard.apply(snap, etag, false);
 }
 
 export async function fetchSnapshot(
@@ -197,12 +203,19 @@ async function fetchRawTurns(
   since: string | null = null,
   peer?: string,
   signal?: AbortSignal,
+  liveOnly = false,
 ): Promise<TurnsResponse> {
+  const params: Record<string, string | number> = {};
+  if (after !== null) {
+    params.after = after;
+    if (since) params.since = since;
+  }
+  if (liveOnly) params.live_only = 1;
   const res = await axiosForBackend({
     ...peerConfig(peer),
     url: `/api/topics/${encodeURIComponent(key)}/turns`,
     method: 'GET',
-    params: after === null ? undefined : { after, ...(since ? { since } : {}) },
+    params: Object.keys(params).length ? params : undefined,
     signal,
   });
   if (peer && !Array.isArray(res.data?.turns)) throw new Error('未读到数据机的对话，请检查工作台的登录状态');
@@ -215,17 +228,18 @@ export async function fetchTurns(
   after: number | null,
   since: string | null = null,
   signal?: AbortSignal,
+  liveOnly = false,
 ): Promise<TurnsResponse> {
   const knownPeerUrl = peerUrlForTopic(key);
   if (knownPeerUrl) {
     const [raw, peer] = await Promise.all([
-      fetchRawTurns(key, after, since, knownPeerUrl, signal),
+      fetchRawTurns(key, after, since, knownPeerUrl, signal, liveOnly),
       resolvePeer(knownPeerUrl),
     ]);
     return registerPeerTurns(raw, peer);
   }
   // 同一个后端：主节点的请求也读得到别的机器的话题，服务端在 topic.node 上标明归属，照它登记，之后的操作带上机器名
-  const res: TurnsResponse = await fetchRawTurns(key, after, since, undefined, signal);
+  const res: TurnsResponse = await fetchRawTurns(key, after, since, undefined, signal, liveOnly);
   if (res.topic?.node) {
     const targetUrl = `node:${res.topic.node}`;
     const peer = await resolvePeer(targetUrl);

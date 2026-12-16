@@ -101,27 +101,101 @@ export function useLocalImages(turnKey: string): LocalImage[] {
 }
 
 const EMPTY: Pending[] = [];
+const PENDING_STORAGE_PREFIX = 'covey.pending.v1.';
+const PENDING_STORAGE_TTL_MS = 5 * 60 * 1000;
 const pending = new Map<string, Pending[]>();
+const hydratedPending = new Set<string>();
 const listeners = new Set<() => void>();
 const emit = (): void => listeners.forEach((l: () => void) => l());
 
+function readPendingStorage(key: string): Pending[] {
+  if (typeof window === 'undefined') return EMPTY;
+  try {
+    const raw: string | null = window.sessionStorage.getItem(PENDING_STORAGE_PREFIX + key);
+    if (!raw) return EMPTY;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return EMPTY;
+    const now: number = Date.now();
+    const list: Pending[] = parsed.filter((x: unknown): x is Pending => {
+      if (!x || typeof x !== 'object') return false;
+      const p = x as Partial<Pending>;
+      return (
+        typeof p.id === 'string' &&
+        !!p.id &&
+        typeof p.text === 'string' &&
+        typeof p.at === 'number' &&
+        now - p.at <= PENDING_STORAGE_TTL_MS &&
+        typeof p.baseSeq === 'number' &&
+        (p.phase === 'sending' || p.phase === 'sent' || p.phase === 'failed')
+      );
+    }).map((p: Pending) => ({
+      ...p,
+      // 刷新后原 POST 连接已断，处于 sending 的项视为已发出/待对账态避免永卡“发送中”
+      phase: p.phase === 'sending' ? 'sent' : p.phase,
+    }));
+    if (list.length !== parsed.length) writePendingStorage(key, list);
+    return list.length ? list : EMPTY;
+  } catch {
+    return EMPTY;
+  }
+}
+
+function writePendingStorage(key: string, list: Pending[]): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!list.length) {
+      window.sessionStorage.removeItem(PENDING_STORAGE_PREFIX + key);
+      return;
+    }
+    const slim: Pending[] = list.map((p: Pending) => ({
+      id: p.id,
+      text: p.text,
+      at: p.at,
+      baseSeq: p.baseSeq,
+      phase: p.phase,
+      ...(p.error ? { error: p.error } : {}),
+      ...(p.draft ? { draft: p.draft } : {}),
+      ...(p.retry ? { retry: p.retry } : {}),
+      ...(p.files?.length ? { files: p.files.map((f: PendingFile) => ({ name: f.name, mime: f.mime })) } : {}),
+    }));
+    window.sessionStorage.setItem(PENDING_STORAGE_PREFIX + key, JSON.stringify(slim));
+  } catch {
+    /* 隐私模式或空间满时退回纯内存 */
+  }
+}
+
+function ensurePendingHydrated(key: string): Pending[] {
+  if (!hydratedPending.has(key)) {
+    hydratedPending.add(key);
+    const stored: Pending[] = readPendingStorage(key);
+    if (stored.length) pending.set(key, stored);
+  }
+  return pending.get(key) ?? EMPTY;
+}
+
+export function getPending(key: string): Pending[] {
+  return ensurePendingHydrated(key);
+}
+
 export function addPending(key: string, p: Pending): void {
-  pending.set(key, [...(pending.get(key) ?? EMPTY), p]);
+  const next: Pending[] = [...ensurePendingHydrated(key), p];
+  pending.set(key, next);
+  writePendingStorage(key, next);
   emit();
 }
 export function patchPending(key: string, id: string, patch: Partial<Pending>): void {
-  const cur: Pending[] = pending.get(key) ?? EMPTY;
-  pending.set(
-    key,
-    cur.map((p: Pending) => (p.id === id ? { ...p, ...patch } : p)),
-  );
+  const cur: Pending[] = ensurePendingHydrated(key);
+  const next: Pending[] = cur.map((p: Pending) => (p.id === id ? { ...p, ...patch } : p));
+  pending.set(key, next);
+  writePendingStorage(key, next);
   emit();
 }
 export function removePending(key: string, ids: string[]): void {
-  const cur: Pending[] = pending.get(key) ?? EMPTY;
+  const cur: Pending[] = ensurePendingHydrated(key);
   const next: Pending[] = cur.filter((p: Pending) => !ids.includes(p.id));
   if (next.length === cur.length) return;
   pending.set(key, next);
+  writePendingStorage(key, next);
   emit();
 }
 
@@ -131,6 +205,6 @@ export function usePending(key: string): Pending[] {
       listeners.add(cb);
       return () => listeners.delete(cb);
     },
-    () => pending.get(key) ?? EMPTY,
+    () => ensurePendingHydrated(key),
   );
 }

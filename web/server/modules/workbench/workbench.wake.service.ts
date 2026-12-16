@@ -1,9 +1,9 @@
 import { Inject, Injectable, Logger, OnModuleDestroy, OnModuleInit, Optional } from '@nestjs/common';
 import { DRIZZLE_DATABASE, type PostgresJsDatabase } from '@lark-apaas/fullstack-nestjs-core';
 import { sql } from 'drizzle-orm';
-import { PG_CHANNEL_ACK, PG_CHANNEL_EXEC, PG_CHANNEL_INBOX, WakeHub } from './workbench.wake.logic';
+import { PG_CHANNEL_ACK, PG_CHANNEL_EXEC, PG_CHANNEL_INBOX, PG_CHANNEL_LIVE, WakeHub } from './workbench.wake.logic';
 
-export type { AckSnapshot, ExecWakeEvent } from './workbench.wake.logic';
+export type { AckSnapshot, ExecWakeEvent, LiveWakeSignal } from './workbench.wake.logic';
 
 interface PostgresListenHandle {
   unlisten(): Promise<void>;
@@ -146,10 +146,11 @@ export class WorkbenchWakeService extends WakeHub implements OnModuleInit, OnMod
       );
       const h2 = await client.listen(PG_CHANNEL_ACK, (payload: string) => this.handleRemoteAck(payload));
       const h3 = await client.listen(PG_CHANNEL_EXEC, (payload: string) => this.handleRemoteExec(payload));
-      this.handles = [h1, h2, h3];
+      const h4 = await client.listen(PG_CHANNEL_LIVE, (payload: string) => this.handleRemoteLive(payload));
+      this.handles = [h1, h2, h3, h4];
       this.retryAttempt = 0;
       this.setCrossPodActive(true);
-      this.logger.log('已开启 PG LISTEN/NOTIFY 跨副本唤醒（covey_inbox / covey_ack / covey_exec）');
+      this.logger.log('已开启 PG LISTEN/NOTIFY 跨副本唤醒（covey_inbox / covey_ack / covey_exec / covey_live）');
     } catch (e) {
       this.setCrossPodActive(false);
       this.logger.warn(`PG LISTEN/NOTIFY 初始化失败，自动降级为轮询兜底：${e instanceof Error ? e.message : String(e)}`);

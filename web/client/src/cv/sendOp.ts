@@ -2,9 +2,10 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { useQueryClient, type QueryClient } from '@tanstack/react-query';
 import { toast } from 'sonner';
 import type { OutboxRequest, OutboxResponse, OutboxStatus, RoomResponse, SnapshotResponse, TurnsResponse } from '@shared/api.interface';
-import { fetchOutboxStatus, postOutbox } from '@client/src/api/workbench';
+import { fetchOutboxStatus, getSnapshotEtag, postOutbox } from '@client/src/api/workbench';
 import { ROOM_KEY, SETTINGS_KEY, SNAPSHOT_KEY, TIDY_KEY, turnsKey } from '@client/src/hooks/use-workbench';
 import { errorText } from '@client/src/lib/workbench-format';
+import { snapshotOptimisticGuard } from './optimisticGuard';
 import { OP_WAIT_MS, opDelay, opWords, type OpPhase } from './opWords';
 import {
   applyOptimistic, expectation, isMemoryPullKey, patchedPulls, pullId, pullPlan, QUIET_MS, QUIET_WAIT_S, quietGap, settle, settleMs, shouldUndo, trackReceipt, undoOptimistic,
@@ -158,6 +159,10 @@ const SHORT_OP_KINDS: ReadonlySet<string> = new Set([
   'topic_pin',
   'topic_archive',
   'project_pin',
+  'stop_and_retry',
+  'stop_and_switch',
+  'council_say',
+  'council_decide',
 ]);
 export const shortOpWaitMs = (kind: string): number => (SHORT_OP_KINDS.has(kind) ? SHORT_OP_WAIT_MS : 0);
 
@@ -169,10 +174,12 @@ export function putOptimistic(qc: QueryClient, body: OutboxRequest): Optimistic 
     box.mark = got.mark;
     return got.snap;
   });
+  if (box.mark) snapshotOptimisticGuard.register(box.mark, getSnapshotEtag());
   return box.mark;
 }
 
 export function dropOptimistic(qc: QueryClient, mark: Optimistic): void {
+  snapshotOptimisticGuard.release(mark);
   qc.setQueryData<SnapshotResponse>(SNAPSHOT_KEY, (prev: SnapshotResponse | undefined) => undoOptimistic(prev, mark) ?? prev);
 }
 
@@ -195,6 +202,7 @@ export async function trackOp(
     : { ms: o.ms, gone: o.gone });
   if (mark && shouldUndo(r.phase, !!o.gone?.())) dropOptimistic(qc, mark);
   if (r.phase === 'timeout') {
+    if (mark) snapshotOptimisticGuard.release(mark);
     patchTracked(body.op_id, { phase: 'timeout', settled: true });
     return { phase: 'timeout', message: '' };
   }
@@ -206,7 +214,10 @@ export async function trackOp(
     for (const p of patchedPulls(r.patchedItems, body.topic_key)) if (!have.has(pullId(p))) plan.all.push(p);
   }
   const settled: Promise<boolean> = settle(deps, plan, r, expectation(body, before, r.message), settleMs(body.kind)).catch(() => false);
-  void settled.then(() => patchTracked(body.op_id, { settled: true }));
+  void settled.then(() => {
+    if (mark) snapshotOptimisticGuard.release(mark);
+    patchTracked(body.op_id, { settled: true });
+  });
   return { phase: r.phase, message: r.message, settled };
 }
 

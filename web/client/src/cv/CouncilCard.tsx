@@ -20,7 +20,7 @@ import { newOpId } from '@client/src/hooks/use-workbench';
 import { Md } from './Md';
 import { fmtDur } from './lib';
 import { ConfirmButton } from './ui';
-import { sendAndWait } from './sendOp';
+import { useSendAndWait } from './sendOp';
 import { ANGLE_LABEL } from './CouncilPicker';
 import './council.css';
 
@@ -130,10 +130,20 @@ export const CouncilCard: React.FC<{
     return m;
   }, [council.participants]);
 
+  const sendAndWait = useSendAndWait();
+  const [optimisticSay, setOptimisticSay] = useState<{ text: string; at: number } | null>(null);
   const onToggle = (): void => {
     userToggled.current = true;
     setOpen(!open);
   };
+
+  useEffect(() => {
+    if (!optimisticSay) return;
+    const echoed = (council.messages ?? []).some(
+      (m: CouncilMessage) => m.role === 'owner' && m.body.trim() === optimisticSay.text.trim(),
+    );
+    if (echoed) setOptimisticSay(null);
+  }, [council.messages, optimisticSay]);
 
   const onStop = async (): Promise<void> => {
     setStopping(true);
@@ -159,19 +169,22 @@ export const CouncilCard: React.FC<{
     const clean = sayText.trim();
     if (!clean || sendingSay) return;
     setSendingSay(true);
+    setOptimisticSay({ text: clean, at: Date.now() });
     const payload: Record<string, unknown> = {
       council_id: council.id,
       text: clean,
       ...(targetKeys.length ? { target_keys: targetKeys } : {}),
     };
-    const ok = await sendAndWait(
+    const status = await sendAndWait(
       { op_id: newOpId(), kind: 'council_say', topic_key: topicKey, payload },
       '已发出讨论室插话',
     );
     setSendingSay(false);
-    if (ok) {
+    if (status === 'done') {
       setSayText('');
       setTargetKeys([]);
+    } else {
+      setOptimisticSay(null);
     }
   };
 
@@ -183,12 +196,12 @@ export const CouncilCard: React.FC<{
       council_id: council.id,
       ...(note ? { text: note } : {}),
     };
-    const ok = await sendAndWait(
+    const status = await sendAndWait(
       { op_id: newOpId(), kind: 'council_decide', topic_key: topicKey, payload },
       '已请主模型汇总决断',
     );
     setDeciding(false);
-    if (ok && note) {
+    if (status === 'done' && note) {
       setSayText('');
     }
   };
@@ -481,6 +494,16 @@ export const CouncilCard: React.FC<{
                   </div>
                 )}
 
+                {optimisticSay ? (
+                  <div className="mc-chat-msg is-owner" style={{ opacity: 0.78 }} data-testid="council-optimistic-say">
+                    <div className="mc-chat-head">
+                      <span className="mc-chat-av"><User /></span>
+                      <b>你</b>
+                      <span className="short">发送中…</span>
+                    </div>
+                    <div className="mc-chat-body"><Md body={optimisticSay.text} dim={false} /></div>
+                  </div>
+                ) : null}
                 {council.error ? <div className="mc-err">{council.error}</div> : null}
                 <div ref={streamEndRef} />
               </div>

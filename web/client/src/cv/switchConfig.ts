@@ -73,3 +73,15 @@ export function canLeadRunningSwitch(d: LaunchData, base: SwitchSel, sel: Switch
   if (!changedFields(base, sel).length) return false;
   return leadRunningBlock(d, base, sel) === '';
 }
+
+/** v63：普通话题运行中原子「停并换模型」（stop_and_switch）的校验：忽略运行态阻塞，仅校模型目录/远端工作区/worktree 限制。 */
+export function topicRunningBlock(d: LaunchData, base: SwitchSel, sel: SwitchSel): string {
+  return switchBlock(d, base, sel, false, false);
+}
+
+/** v63：普通话题运行中是否可直接触发原子「停并换模型」一键切换。 */
+export function canTopicRunningSwitch(d: LaunchData, base: SwitchSel, sel: SwitchSel, busy: boolean, lead: boolean): boolean {
+  if (lead || !busy) return false;
+  if (!changedFields(base, sel).length) return false;
+  return topicRunningBlock(d, base, sel) === '';
+}

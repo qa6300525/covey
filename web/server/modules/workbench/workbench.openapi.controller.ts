@@ -16,8 +16,11 @@ import type {
   SyncAckResponse,
   SyncUpsertRequest,
   SyncUpsertResponse,
+  TurnLiveRequest,
+  TurnLiveResponse,
 } from '@shared/api.interface';
 import { WorkbenchImagesService } from './workbench.images.service';
+import { WorkbenchLiveService } from './workbench.live.service';
 import { WorkbenchQueryService } from './workbench.query.service';
 import { WorkbenchSyncService } from './workbench.sync.service';
 import { WorkbenchUploadsService } from './workbench.uploads.service';
@@ -82,11 +85,18 @@ export class WorkbenchOpenApiController {
     private readonly query: WorkbenchQueryService,
     private readonly images: WorkbenchImagesService,
     private readonly uploads: WorkbenchUploadsService,
+    private readonly live: WorkbenchLiveService,
   ) {}
 
   @Post('upsert')
   upsert(@Body() body: SyncUpsertRequest): Promise<SyncUpsertResponse> {
     return this.svc.upsert(body);
+  }
+
+  /** v63 Wave 3：活跃轮次流式增量直推（支持 gzip，向后兼容旧版 Bridge） */
+  @Post('turn-live')
+  turnLive(@Body() body: TurnLiveRequest): Promise<TurnLiveResponse> {
+    return this.live.ingest(body, '');
   }
 
   /** v19：一张图的一份（缩略图或大图） */
@@ -213,11 +223,17 @@ export class WorkbenchNodeOpenApiController {
     private readonly svc: WorkbenchSyncService,
     private readonly images: WorkbenchImagesService,
     private readonly uploads: WorkbenchUploadsService,
+    private readonly live: WorkbenchLiveService,
   ) {}
 
   @Post('upsert')
   upsert(@Param('node') node: string, @Body() body: SyncUpsertRequest): Promise<SyncUpsertResponse> {
     return this.svc.upsert(body, mustNode(node));
+  }
+
+  @Post('turn-live')
+  turnLive(@Param('node') node: string, @Body() body: TurnLiveRequest): Promise<TurnLiveResponse> {
+    return this.live.ingest(body, mustNode(node));
   }
 
   @Post('image')

@@ -4,6 +4,7 @@ import { useLocation } from 'react-router-dom';
 import { ArrowLeft, ChevronDown, Menu } from 'lucide-react';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { ageMs } from '@client/src/lib/workbench-format';
+import { useSyncedAt } from '@client/src/lib/syncMeta';
 import { useTick } from './ui';
 import { MarqueeTitle } from './MarqueeTitle';
 import { setMenu } from './store';
@@ -11,11 +12,13 @@ import { useBack } from './navBack';
 import { formatDocTitle, APP_FULL_NAME } from '../../../shared/brand';
 import { setCoveyDocTitle } from './brandHead';
 
-export const SyncDot: React.FC<{ at: string | null | undefined }> = ({ at }) => {
+export const SyncDot: React.FC<{ at?: string | null }> = ({ at }) => {
   useTick(15000);
-  const age: number | null = ageMs(at);
+  const liveAt: string | null = useSyncedAt();
+  const effectiveAt: string | null | undefined = liveAt ?? at;
+  const age: number | null = ageMs(effectiveAt);
   const fresh: boolean = age !== null && age <= 180000;
-  return <i className="sync" title={at ? `最后同步 ${at}` : '还没同步'} style={fresh ? undefined : { background: 'var(--stop)', animation: 'none' }} />;
+  return <i className="sync" title={effectiveAt ? `最后同步 ${effectiveAt}` : '还没同步'} style={fresh ? undefined : { background: 'var(--stop)', animation: 'none' }} />;
 };
 
 /**

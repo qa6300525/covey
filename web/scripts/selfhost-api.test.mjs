@@ -9,7 +9,7 @@ import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSyn
 import http from 'node:http';
 import https from 'node:https';
 import { X509Certificate } from 'node:crypto';
-import { gunzipSync } from 'node:zlib';
+import { gunzipSync, gzipSync } from 'node:zlib';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import net from 'node:net';
@@ -1203,6 +1203,161 @@ test('行事偏好走设置发件，主快照只带称呼，旧设置没有称�
     assert.equal(snap.steward_name, steward.name);
     assert.ok(!JSON.stringify(snap).includes(profile.traits));
   }
+});
+
+test('v63 流式直推与 SSE：gzip turn-live → /stream 实时帧 → /turns?live_only=1 热叠加 → stop_and_retry/switch 发件', async () => {
+  const cookie = approved.session;
+  const now = Date.now() / 1000;
+  // 未登录不可订阅 SSE
+  assert.equal((await api('/api/topics/t_sse/stream')).status, 401);
+
+  // 写入话题与运行中轮次
+  const seed = await open('upsert', {
+    method: 'POST',
+    key: SECOND_KEY,
+    body: {
+      items: [
+        { type: 'topic', key: 't_sse', rev: 'r1', data: { title: '流式直推测试', state: '在做', number: 99, updated_at: now } },
+        { type: 'turn', key: 't_sse:1', rev: 'r1', data: { topic_key: 't_sse', seq: 1, role: 'agent', status: 'running', body: '', job_id: 'job-sse-1', started_at: now } },
+      ],
+    },
+  });
+  assert.equal(seed.status < 300, true);
+
+  // 建立真实 HTTP SSE 连接并解析帧
+  const ac = new AbortController();
+  const sseRes = await fetch(`${base}/api/topics/t_sse/stream`, {
+    headers: { 'user-agent': CHROME_MAC, cookie },
+    signal: ac.signal,
+  });
+  assert.equal(sseRes.status, 200);
+  assert.match(sseRes.headers.get('content-type') || '', /text\/event-stream/u);
+  assert.equal(sseRes.headers.get('x-accel-buffering'), 'no');
+  const reader = sseRes.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '';
+  const frames = [];
+  const nextFrame = async (timeoutMs = 5000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (frames.length === 0) {
+      const left = deadline - Date.now();
+      if (left <= 0) throw new Error(`等待 SSE 帧超时，当前缓冲：${buf}`);
+      const chunk = await Promise.race([
+        reader.read(),
+        new Promise((_, rej) => setTimeout(() => rej(new Error('SSE read timeout')), left)),
+      ]);
+      if (chunk.done) break;
+      buf += dec.decode(chunk.value, { stream: true });
+      for (;;) {
+        const idx = buf.indexOf('\n\n');
+        if (idx < 0) break;
+        const raw = buf.slice(0, idx);
+        buf = buf.slice(idx + 2);
+        if (!raw || raw.startsWith(':')) continue;
+        let event = 'message';
+        let data = '';
+        for (const line of raw.split('\n')) {
+          if (line.startsWith('event:')) event = line.slice(6).trim();
+          else if (line.startsWith('data:')) data += line.slice(5).trim();
+        }
+        frames.push({ event, data: data ? JSON.parse(data) : null });
+      }
+    }
+    return frames.shift();
+  };
+
+  try {
+    // 1. 建连立即收到 event: connected
+    const connected = await nextFrame();
+    assert.equal(connected.event, 'connected');
+    assert.equal(connected.data.topic_key, 't_sse');
+
+    // 2. 通过 gzip POST /openapi/sync/turn-live 推送增量思考与文本
+    const gzPayload = gzipSync(Buffer.from(JSON.stringify({
+      items: [{
+        topic_key: 't_sse',
+        turn_seq: 1,
+        job_id: 'job-sse-1',
+        live_seq: 1,
+        live_stage: { code: 'streaming', since: now },
+        delta_text_offset: 0,
+        delta_text: '你好，流式世界',
+        metrics: { tps: 42.5, output_tokens: 18, ttft_ms: 620 },
+      }],
+    })));
+    const pushRes = await fetch(`${base}/openapi/sync/turn-live`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${SECOND_KEY}`,
+        'content-type': 'application/json',
+        'content-encoding': 'gzip',
+      },
+      body: gzPayload,
+    });
+    assert.equal(pushRes.status < 300, true, await pushRes.clone().text());
+    const pushBody = await pushRes.json();
+    assert.equal(pushBody.ok, true);
+    assert.equal(pushBody.accepted, 1);
+    assert.deepEqual(pushBody.capabilities, ['turn_live', 'sse_v1']);
+
+    // 3. SSE 客户端实时收到 event: live
+    const liveFrame = await nextFrame();
+    assert.equal(liveFrame.event, 'live');
+    assert.equal(liveFrame.data.topic_key, 't_sse');
+    assert.equal(liveFrame.data.live_seq, 1);
+    assert.equal(liveFrame.data.delta_text, '你好，流式世界');
+    assert.equal(liveFrame.data.metrics.tps, 42.5);
+
+    // 4. 降级快查接口 /api/topics/t_sse/turns?live_only=1 立即命中内存热态叠加
+    const liveOnlyRes = await api('/api/topics/t_sse/turns?live_only=1', { cookie });
+    assert.equal(liveOnlyRes.status, 200);
+    const liveOnlyBody = await liveOnlyRes.json();
+    assert.equal(liveOnlyBody.turns.length, 1);
+    assert.equal(liveOnlyBody.turns[0].body, '你好，流式世界');
+    assert.equal(liveOnlyBody.turns[0].live_seq, 1);
+    assert.equal(liveOnlyBody.turns[0].live_stage.code, 'streaming');
+
+    // 5. 推送终态 turn-live -> SSE 收到 event: done
+    const doneRes = await open('turn-live', {
+      method: 'POST',
+      key: SECOND_KEY,
+      body: {
+        items: [{
+          topic_key: 't_sse',
+          turn_seq: 1,
+          job_id: 'job-sse-1',
+          live_seq: 2,
+          status: 'done',
+          delta_text_offset: 7,
+          delta_text: '！',
+        }],
+      },
+    });
+    assert.equal(doneRes.status < 300, true);
+    const doneFrame = await nextFrame();
+    assert.equal(doneFrame.event, 'done');
+    assert.equal(doneFrame.data.status, 'done');
+  } finally {
+    ac.abort();
+    await reader.cancel().catch(() => undefined);
+  }
+
+  // 6. 新原子发件：stop_and_retry 与 stop_and_switch 均可正常入箱
+  const sr = await api('/api/outbox', {
+    method: 'POST',
+    cookie,
+    body: { op_id: 'sr-1', kind: 'stop_and_retry', topic_key: 't_sse', payload: { reason: 'slow' } },
+  });
+  assert.equal(sr.status < 300, true, await sr.clone().text());
+  const sw = await api('/api/outbox', {
+    method: 'POST',
+    cookie,
+    body: { op_id: 'sw-1', kind: 'stop_and_switch', topic_key: 't_sse', payload: { harness: 'codex', model: 'o3', resend_prompt: true } },
+  });
+  assert.equal(sw.status < 300, true, await sw.clone().text());
+  const inbox = await (await open('inbox', { key: SECOND_KEY })).json();
+  assert.ok(inbox.items.some((i) => i.op_id === 'sr-1' && i.kind === 'stop_and_retry'));
+  assert.ok(inbox.items.some((i) => i.op_id === 'sw-1' && i.kind === 'stop_and_switch'));
 });
 
 test('登录后：已登录的浏览器列表标出当前这个', async () => {

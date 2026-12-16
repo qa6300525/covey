@@ -13,6 +13,7 @@ import {
 } from '@shared/api.interface';
 import { arr, asRows, clipBody, missingTable, nodeStateName, num, obj, str } from './workbench.util';
 import { WorkbenchWakeService } from './workbench.wake.service';
+import { WorkbenchLiveService } from './workbench.live.service';
 
 const MAX_ITEMS = 500;
 const BATCH_ROWS = 50;
@@ -107,6 +108,7 @@ export class WorkbenchSyncService {
   constructor(
     @Inject(DRIZZLE_DATABASE) private readonly db: PostgresJsDatabase,
     @Optional() private readonly wake?: WorkbenchWakeService,
+    @Optional() private readonly live?: WorkbenchLiveService,
   ) {}
 
   /** 幂等清理 c59f1d3a 之前残留的数据机管家、负责人及不属于数据机普通话题的孤立轮次与问题 */
@@ -179,6 +181,18 @@ export class WorkbenchSyncService {
       }
       const removed: number = await this.deleteBatch(exec, validDeleted, node, inTx);
       await this.touchSynced(exec, node);
+      if (this.live) {
+        for (const it of rest) {
+          if (it.type !== 'turn') continue;
+          const d = obj(it.data);
+          const st = str(d.status, 'done');
+          const tk = str(d.topic_key);
+          const seq = num(d.seq);
+          if (tk && seq > 0 && st !== 'running' && st !== 'waiting') {
+            this.live.markDone(tk, seq, st);
+          }
+        }
+      }
       return { ok: true, upserted, skipped: items.length - upserted, deleted: removed };
     });
   }

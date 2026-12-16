@@ -28,6 +28,7 @@ import {
 } from '@shared/api.interface';
 import { WorkbenchImagesService } from './workbench.images.service';
 import { WorkbenchExecService } from './workbench.exec.service';
+import { WorkbenchLiveService } from './workbench.live.service';
 import { WorkbenchQueryService } from './workbench.query.service';
 import { WorkbenchUploadsService } from './workbench.uploads.service';
 import { servedBuild, stampBuild } from './workbench.webbuild';
@@ -66,6 +67,7 @@ export class WorkbenchController {
     private readonly images: WorkbenchImagesService,
     private readonly uploads: WorkbenchUploadsService,
     private readonly exec: WorkbenchExecService,
+    private readonly live: WorkbenchLiveService,
   ) {}
 
   /** 当前登录的人：页面左下角头像用。没有名字就是 null，页面画中性图标。
@@ -152,10 +154,33 @@ export class WorkbenchController {
     @Param('key') key: string,
     @Query('after') after?: string,
     @Query('since') since?: string,
+    @Query('live_only') liveOnly?: string,
   ): Promise<TurnsResponse> {
     mustBeOwner(req);
     const n: number = after === undefined || after === '' ? NaN : Number(after);
-    return timed(res, () => this.svc.turns(key, Number.isFinite(n) ? n : null, since ? String(since) : null));
+    const isLiveOnly: boolean = liveOnly === '1' || liveOnly === 'true';
+    return timed(res, () => this.svc.turns(key, Number.isFinite(n) ? n : null, since ? String(since) : null, isLiveOnly));
+  }
+
+  /** v63 Wave 3：话题活跃轮次 SSE 直推（15s 心跳 + 55-120s 自动 reconnect + 跨 Pod PG NOTIFY 扇出） */
+  @Get('topics/:key/stream')
+  streamTopic(
+    @Req() req: Request,
+    @Res() res: Response,
+    @Param('key') key: string,
+    @Query('turn_seq') turnSeqRaw?: string,
+    @Query('last_live_seq') lastLiveSeqRaw?: string,
+  ): void {
+    mustBeOwner(req);
+    const headerId = typeof req.headers['last-event-id'] === 'string' ? req.headers['last-event-id'].trim() : '';
+    let turnSeq: number | null = turnSeqRaw !== undefined && turnSeqRaw !== '' && Number.isFinite(Number(turnSeqRaw)) ? Number(turnSeqRaw) : null;
+    let lastLiveSeq: number | null = lastLiveSeqRaw !== undefined && lastLiveSeqRaw !== '' && Number.isFinite(Number(lastLiveSeqRaw)) ? Number(lastLiveSeqRaw) : null;
+    if (headerId && headerId.includes(':')) {
+      const [ts, ls] = headerId.split(':');
+      if (turnSeq === null && Number.isFinite(Number(ts))) turnSeq = Number(ts);
+      if (lastLiveSeq === null && Number.isFinite(Number(ls))) lastLiveSeq = Number(ls);
+    }
+    this.live.subscribe(key, res, { turnSeq, lastLiveSeq });
   }
 
   @Get('subagents/:threadId')
