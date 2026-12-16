@@ -183,7 +183,7 @@ interface MdNode {
 }
 const SKIP: readonly string[] = ['code', 'inlineCode', 'link', 'linkReference', 'definition', 'html'];
 const T_NUMBER = /\bT(\d{1,6})\b/gu;
-const LOCAL_PATH = /(?:\/Users\/|\/tmp\/|\/private\/tmp\/)[^\s"'`<>()[\]{}，。；：、！？]+/gu;
+const LOCAL_PATH = /(?:\/Users\/|\/home\/|\/tmp\/|\/private\/tmp\/)[^\s"'`<>()[\]{}，。；：、！？]+/gu;
 const SCHEME = 'covey-topic:';
 
 /** 把正文里的 T12 和裸本地路径（/Users/...）变成可点击链接（代码块不转） */
@@ -250,6 +250,7 @@ const urlTransform = (url: string): string => {
     url.startsWith(SCHEME) ||
     /^file:\/\//iu.test(url) ||
     url.startsWith('/Users/') ||
+    url.startsWith('/home/') ||
     url.startsWith('/tmp/') ||
     url.startsWith('/private/tmp/') ||
     url.startsWith('~/')

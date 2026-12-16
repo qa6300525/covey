@@ -46,7 +46,61 @@ function safeDecode(s: string): string {
   }
 }
 
-/** 解析 Markdown 链接 href（支持 file:///Users/...#L10-L20、/Users/...:10、~/...） */
+export const HTML_SANDBOX_ATTR = 'allow-scripts';
+export const HTML_PREVIEW_CSP =
+  "default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' data: blob:; style-src 'unsafe-inline' data: blob:; img-src data: blob:; font-src data: blob:; media-src data: blob:; connect-src 'none'; form-action 'none'; object-src 'none'; base-uri 'none';";
+
+export function isPreviewableLocalPrefix(raw: string): boolean {
+  return (
+    raw.startsWith('/Users/') ||
+    raw.startsWith('/home/') ||
+    raw.startsWith('/tmp/') ||
+    raw.startsWith('/private/tmp/') ||
+    raw.startsWith('~/')
+  );
+}
+
+export function isHtmlExt(ext: string | undefined): boolean {
+  const lower: string = (ext || '').trim().toLowerCase();
+  return lower === '.html' || lower === '.htm';
+}
+
+/** 为单文件 HTML 预览注入强隔离 CSP（配合 iframe sandbox="allow-scripts" 且绝无 allow-same-origin） */
+export function buildSandboxedHtml(rawHtml: string): string {
+  const metaTag = `<meta http-equiv="Content-Security-Policy" content="${HTML_PREVIEW_CSP}">`;
+  const headMatch: RegExpExecArray | null = /<head\b[^>]*>/iu.exec(rawHtml);
+  if (headMatch && headMatch.index !== undefined) {
+    const insertAt: number = headMatch.index + headMatch[0].length;
+    return `${rawHtml.slice(0, insertAt)}${metaTag}${rawHtml.slice(insertAt)}`;
+  }
+  const htmlMatch: RegExpExecArray | null = /<html\b[^>]*>/iu.exec(rawHtml);
+  if (htmlMatch && htmlMatch.index !== undefined) {
+    const insertAt: number = htmlMatch.index + htmlMatch[0].length;
+    return `${rawHtml.slice(0, insertAt)}<head>${metaTag}</head>${rawHtml.slice(insertAt)}`;
+  }
+  const docMatch: RegExpExecArray | null = /^\s*<!doctype\b[^>]*>/iu.exec(rawHtml);
+  if (docMatch && docMatch.index !== undefined) {
+    const insertAt: number = docMatch.index + docMatch[0].length;
+    return `${rawHtml.slice(0, insertAt)}${metaTag}${rawHtml.slice(insertAt)}`;
+  }
+  return `${metaTag}${rawHtml}`;
+}
+
+/** 解压后端通过 gzip+base64 传回的大型 HTML 文本（使用原生 DecompressionStream，零外部依赖） */
+export async function decodeGzipBase64Text(b64: string): Promise<string> {
+  if (typeof DecompressionStream !== 'function') {
+    throw new Error('当前浏览器不支持在线解压大型 HTML，请点击「在本机打开」查看');
+  }
+  const bin: string = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'));
+  return new Response(stream).text();
+}
+
+/** 解析 Markdown 链接 href（支持 file:///Users/...#L10-L20、/Users/...:10、Linux /home/user/...、~/...） */
 export function parseLocalHref(rawHref: string | undefined): FileTarget | null {
   if (!rawHref) return null;
   const href: string = rawHref.trim();
@@ -60,7 +114,7 @@ export function parseLocalHref(rawHref: string | undefined): FileTarget | null {
     const main = hashIdx >= 0 ? href.slice(0, hashIdx) : href;
     hashPart = hashIdx >= 0 ? href.slice(hashIdx + 1) : '';
     pathPart = safeDecode(main.replace(/^file:\/\/(?:localhost)?/iu, ''));
-  } else if (href.startsWith('/Users/') || href.startsWith('/tmp/') || href.startsWith('/private/tmp/') || href.startsWith('~/')) {
+  } else if (isPreviewableLocalPrefix(href)) {
     const hashIdx = href.indexOf('#');
     const main = hashIdx >= 0 ? href.slice(0, hashIdx) : href;
     hashPart = hashIdx >= 0 ? href.slice(hashIdx + 1) : '';
@@ -81,12 +135,12 @@ export function parseLocalHref(rawHref: string | undefined): FileTarget | null {
   return { path: pathPart, ...lines };
 }
 
-/** 判断一段行内代码/纯文本是否像本机文件路径（如 /Users/alice/foo/bar.py:12 或 ~/a/b.md） */
+/** 判断一段行内代码/纯文本是否像本机文件路径（如 /Users/alice/foo/bar.py:12、/home/user/a.html 或 ~/a/b.md） */
 export function parseLocalTextPath(raw: string): FileTarget | null {
   const s: string = raw.trim();
   if (!s || s.includes('\n') || s.length > 512) return null;
   if (/^file:\/\//iu.test(s)) return parseLocalHref(s);
-  if (!(s.startsWith('/Users/') || s.startsWith('/tmp/') || s.startsWith('/private/tmp/') || s.startsWith('~/'))) {
+  if (!isPreviewableLocalPrefix(s)) {
     return null;
   }
   // 排除包含空白的命令串（允许路径里偶发空格仅当最后段带扩展名且不含常见 shell 操作符）

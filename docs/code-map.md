@@ -200,7 +200,7 @@
 | `app/web_images.py` | The images of a turn on the web page |
 | `app/web_launch.py` | 网页开新话题 (docs/web.md, COVEY_WEB=1 |
 | `app/web_live_events.py` | 在跑轮次的实时思考与输出流提取: reads Agy transcript and Codex rollout events for live Web Workbench turns |
-| `app/web_local_ops.py` | 网页本机文件预览、打开与历史消息编辑重发: local path sandbox, file preview/open, and history rewind-and-resend |
+| `app/web_local_ops.py` | 网页本机/跨机文件预览、HTML安全渲染打包、远端打开与历史消息编辑重发 |
 | `app/web_login.py` | 网页登录确认: the page's `login` operation becomes a card in the owner's private chat, and the owner's click on it … |
 | `app/web_ops.py` | 网页上发来的操作怎么执行: `Ops.run` does one operation of the page's outbox as the owner's own and says (state, message) … |
 | `app/web_pairing.py` | 网页工作台同步里不碰 Collector 缓存的那部分 |
@@ -310,6 +310,7 @@
 | `core/collab_records.py` | 协作记录: one file a collaboration, <state>/collab/<id>.json, written by the Bridge alone, under its lock and … |
 | `core/completion.py` | One post-root deadline, independent of model-request retry policy |
 | `core/criteria.py` | A topic's completion criteria (完成标准) |
+| `core/cross_paths.py` | Bidirectional cross-host path mapping, remote executor lookup, and shared file-access security checks |
 | `core/defaults.py` | Product defaults, separate from provider-native default metadata |
 | `core/deliveries.py` | Supplements sent into a running task: one delivery record each |
 | `core/device_link.py` | DeviceProcess: a Harness process that runs on a device, dressed as the `subprocess.Popen` the backends use |

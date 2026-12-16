@@ -781,7 +781,7 @@ export interface FilePreviewDirEntry {
 }
 
 export interface FilePreviewData {
-  kind: 'text' | 'image' | 'binary' | 'dir';
+  kind: 'text' | 'image' | 'html' | 'binary' | 'dir';
   path: string;
   name: string;
   ext: string;
@@ -789,8 +789,17 @@ export interface FilePreviewData {
   total_lines?: number;
   truncated?: boolean;
   content?: string;
+  encoding?: 'gzip+base64';
+  content_b64?: string;
   mime?: string;
   data_url?: string;
+  compressed?: boolean;
+  original_size?: number;
+  width?: number;
+  height?: number;
+  source_node?: string;
+  source_path?: string;
+  render_blocked_reason?: string;
   entries?: FilePreviewDirEntry[];
 }
 

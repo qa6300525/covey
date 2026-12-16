@@ -454,17 +454,29 @@ class RelayBridge:
     def close(self) -> None:
         self.pool.close_all()
 
-    def invoke_remote(self, tool: str, args: dict[str, Any], total_timeout: float = 150.0) -> dict[str, Any]:
-        req_timeout = int(args.get("timeout_sec", 60)) + 30 if tool == "win_exec" else 90
-        total_timeout = max(total_timeout, float(req_timeout) + 15.0)
+    def invoke_remote(
+        self,
+        tool: str,
+        args: dict[str, Any],
+        total_timeout: float = 150.0,
+        *,
+        strict_timeout: bool = False,
+    ) -> dict[str, Any]:
+        if strict_timeout:
+            total_timeout = max(3.0, float(total_timeout))
+            req_timeout = max(5, int(total_timeout))
+        else:
+            req_timeout = int(args.get("timeout_sec", 60)) + 30 if tool == "win_exec" else 90
+            total_timeout = max(total_timeout, float(req_timeout) + 15.0)
         read_only = is_read_only_tool(tool)
+        enq_http_timeout = min(20.0, max(5.0, total_timeout)) if strict_timeout else 20.0
         try:
             enq = self.pool.request_json(
                 "POST",
                 f"{self.base_url}/sync/exec/call",
                 self.key,
                 {"node": self.node, "tool": tool, "args": args, "timeout_sec": req_timeout},
-                timeout=20.0,
+                timeout=enq_http_timeout,
                 retries=2 if read_only else 0,
                 idempotent=read_only,
             )

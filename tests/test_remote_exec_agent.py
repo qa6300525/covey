@@ -292,6 +292,139 @@ class RemoteExecAgentTest(unittest.TestCase):
         proc = subprocess.run(["bash", "-n", str(sh_path)], capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
+    def test_hardened_sensitive_paths_and_win_open_security(self) -> None:
+        ex = agent.WorkspaceExecutor([f"alpha={self.root_a}"], open_cache_dir=self.root / "open-cache")
+        for rel in (".env", ".env.prod", "secrets.json", "auth.json", "cert.pem", "priv.key"):
+            fp = self.root_a / rel
+            fp.write_text("secret", encoding="utf-8")
+            with self.assertRaises(PermissionError):
+                ex.dispatch("win_pull_file", {"path": str(fp)})
+            with self.assertRaises(PermissionError):
+                ex.dispatch("win_open", {"path": str(fp)})
+
+        gnupg = self.root_a / ".gnupg" / "secring.gpg"
+        gnupg.parent.mkdir(parents=True)
+        gnupg.write_text("gpg", encoding="utf-8")
+        with self.assertRaises(PermissionError):
+            ex.dispatch("win_open", {"path": str(gnupg)})
+
+        cmd_file = self.root_a / "bad.command"
+        cmd_file.write_text("#!/bin/sh\necho boom\n", encoding="utf-8")
+        with self.assertRaises(PermissionError):
+            ex.dispatch("win_open", {"path": str(cmd_file), "reveal": False})
+
+        with self.assertRaises(ValueError):
+            ex.dispatch("win_open", {"path": str(self.outside / "secret.txt")})
+
+        miss = ex.dispatch("win_open", {"path": str(self.root_a / "nope.html"), "allow_missing": True})
+        self.assertFalse(miss["opened"])
+        self.assertEqual(miss["reason"], "not_found")
+
+        mismatch = ex.dispatch("win_open", {
+            "path": str(self.root_a / "hello.txt"),
+            "require_sha256": "0" * 64,
+        })
+        self.assertFalse(mismatch["opened"])
+        self.assertEqual(mismatch["reason"], "hash_mismatch")
+
+        with (
+            mock.patch("platform.system", return_value="Darwin"),
+            mock.patch("subprocess.Popen") as popen_mock,
+        ):
+            ok = ex.dispatch("win_open", {"path": str(self.root_a / "hello.txt"), "reveal": True})
+            self.assertTrue(ok["opened"])
+            popen_mock.assert_called_once_with(
+                ["open", "-R", str(self.root_a / "hello.txt")],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+    def test_win_push_file_chunked_cache_isolation_and_open(self) -> None:
+        import base64 as _b64
+
+        cache_dir = self.root / "open-cache"
+        ex = agent.WorkspaceExecutor([f"alpha={self.root_a}"], open_cache_dir=cache_dir)
+        payload = b"<!doctype html><html><body>" + (b"x" * 2048) + b"</body></html>"
+        cache_key = "a" * 24
+
+        with self.assertRaises(ValueError):
+            ex.dispatch("win_push_file", {
+                "cache_key": "../escape",
+                "filename": "a.html",
+                "offset": 0,
+                "total_size": 1,
+                "data_b64": "YQ==",
+                "eof": True,
+            })
+        with self.assertRaises(PermissionError):
+            ex.dispatch("win_push_file", {
+                "cache_key": cache_key,
+                "filename": ".env.local",
+                "offset": 0,
+                "total_size": 1,
+                "data_b64": "YQ==",
+                "eof": True,
+            })
+        with self.assertRaises(PermissionError):
+            ex.dispatch("win_push_file", {
+                "cache_key": cache_key,
+                "filename": "evil.command",
+                "offset": 0,
+                "total_size": 1,
+                "data_b64": "YQ==",
+                "eof": True,
+                "open_after": True,
+                "reveal": False,
+            })
+
+        part1 = payload[:1024]
+        part2 = payload[1024:]
+        r1 = ex.dispatch("win_push_file", {
+            "cache_key": cache_key,
+            "filename": "报告_v2.html",
+            "offset": 0,
+            "total_size": len(payload),
+            "data_b64": _b64.b64encode(part1).decode("ascii"),
+            "eof": False,
+        })
+        self.assertFalse(r1["eof"])
+        self.assertEqual(r1["next_offset"], 1024)
+
+        with self.assertRaises(ValueError):
+            ex.dispatch("win_push_file", {
+                "cache_key": cache_key,
+                "filename": "报告_v2.html",
+                "offset": 512,
+                "total_size": len(payload),
+                "data_b64": _b64.b64encode(part2).decode("ascii"),
+                "eof": True,
+            })
+
+        with (
+            mock.patch("platform.system", return_value="Darwin"),
+            mock.patch("subprocess.Popen") as popen_mock,
+        ):
+            r2 = ex.dispatch("win_push_file", {
+                "cache_key": cache_key,
+                "filename": "报告_v2.html",
+                "offset": 1024,
+                "total_size": len(payload),
+                "data_b64": _b64.b64encode(part2).decode("ascii"),
+                "eof": True,
+                "open_after": True,
+                "reveal": False,
+            })
+        self.assertTrue(r2["eof"])
+        self.assertTrue(r2["opened"])
+        dest = Path(r2["cached_path"])
+        self.assertEqual(dest.name, "报告_v2.html")
+        self.assertEqual(dest.read_bytes(), payload)
+        popen_mock.assert_called_once_with(
+            ["open", str(dest)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

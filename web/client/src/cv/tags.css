@@ -11,7 +11,7 @@
   .rt, .elb, .rpt-flag, .rtl-ok, .lbx-n,
   .st-tag, .st-cnt, .st-when, .lx-tag, .rm-tno,
   .cp-slash-tag, .sa-tag, .sa-pill, .sa-cnt, .mh-pill,
-  .mc-b-tag, .mc-target-pill, .pmh-badge, .q-sw-tag, .qo-bar-pill, .sb-pill, .us-badge
+  .mc-b-tag, .mc-target-pill, .pmh-badge, .q-sw-tag, .qo-bar-pill, .sb-pill, .us-badge, .fp-src-tag
 ){white-space:nowrap;flex-shrink:0}
 
 /* 问题卡的选项：序号一列、文字一列、徽标一列。徽标在自己的列里，有没有它，序号和文字的左边都不动 */

@@ -21,6 +21,7 @@ import concurrent.futures
 import dataclasses
 import difflib
 import fnmatch
+import hashlib
 import http.client
 import json
 import os
@@ -41,7 +42,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-AGENT_VERSION = "0.3.0"
+AGENT_VERSION = "0.4.0"
 DEFAULT_POLL_WAIT_MS = 25000
 HEARTBEAT_INTERVAL = 20.0
 DEFAULT_READ_WORKERS = 4
@@ -52,11 +53,14 @@ MAX_READ_LINES = 800
 MAX_LIST_ENTRIES = 500
 MAX_GREP_MATCHES = 200
 MAX_PULL_CHUNK = 384 * 1024  # 384 KiB raw -> ~512 KiB base64.
+MAX_PUSH_TOTAL_BYTES = 20 * 1024 * 1024  # 20 MiB cap for remote-open temporary cache sync.
+MAX_OPEN_CACHE_ENTRIES = 100
+OPEN_CACHE_TTL_SEC = 24 * 3600
 DEFAULT_EXEC_TIMEOUT = 60
 MAX_EXEC_TIMEOUT = 600
 
 READ_ONLY_TOOLS = frozenset({"win_info", "win_list", "win_read", "win_grep", "win_pull_file"})
-WRITE_TOOLS = frozenset({"win_write", "win_edit", "win_exec"})
+WRITE_TOOLS = frozenset({"win_write", "win_edit", "win_exec", "win_open", "win_push_file"})
 
 DEFAULT_IGNORE_DIRS = frozenset({
     ".git", ".svn", ".hg", ".vs", ".idea", ".gradle", ".cxx",
@@ -65,11 +69,20 @@ DEFAULT_IGNORE_DIRS = frozenset({
     ".venv", "venv", "bin", "obj", "target", "dist",
 })
 
+SENSITIVE_DIRS = frozenset({".ssh", ".gnupg", ".aws", ".kube", "keychains"})
 SENSITIVE_BASENAMES = frozenset({
-    "web-openapi.key", "auth.json", "credentials.json",
-    "id_rsa", "id_ed25519", "id_ecdsa",
+    "web-openapi.key", "auth.json", "credentials.json", "secrets.json",
+    "token.json", "key.json", ".netrc", ".npmrc", ".pypirc",
+    "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
 })
 SENSITIVE_PREFIXES = (".env",)
+SENSITIVE_SUFFIXES = frozenset({".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx"})
+DANGEROUS_OPEN_SUFFIXES = frozenset({
+    ".app", ".command", ".pkg", ".dmg", ".workflow", ".scpt", ".applescript", ".terminal",
+    ".sh", ".zsh", ".bash", ".bat", ".cmd", ".exe", ".msi", ".ps1", ".vbs",
+})
+_CACHE_KEY_RE = re.compile(r"^[0-9a-f]{16,64}$")
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _ALIAS_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _POSIX_SHELLS = ("zsh", "bash", "sh")
@@ -557,10 +570,35 @@ def is_sensitive_path(path: Path) -> bool:
         return True
     if any(name == p or name.startswith(p + ".") for p in SENSITIVE_PREFIXES):
         return True
+    if path.suffix.lower() in SENSITIVE_SUFFIXES:
+        return True
     parts_lower = {p.lower() for p in path.parts}
-    if ".ssh" in parts_lower:
+    if parts_lower & SENSITIVE_DIRS:
+        return True
+    norm = str(path).replace("\\", "/").lower()
+    if "/covey-data/secrets/" in norm or norm.endswith("/covey-data/secrets"):
         return True
     return False
+
+
+def _sanitize_cache_filename(raw: str) -> str:
+    base = Path(str(raw or "").replace("\\", "/")).name.strip()
+    if not base or base in (".", "..") or "\0" in base:
+        raise ValueError("非法的缓存文件名")
+    if is_sensitive_path(Path(base)):
+        raise PermissionError(f"拒绝缓存或打开敏感文件名：{base}")
+    cleaned = re.sub(r"[\x00-\x1f/\\<>:\"|?*]+", "_", base).strip(" .")
+    if not cleaned or cleaned in (".", ".."):
+        raise ValueError("非法的缓存文件名")
+    if len(cleaned) > 180:
+        stem, dot, ext = cleaned.rpartition(".")
+        if dot and len(ext) <= 16:
+            cleaned = stem[: 180 - len(ext) - 1] + "." + ext
+        else:
+            cleaned = cleaned[:180]
+    if is_sensitive_path(Path(cleaned)):
+        raise PermissionError(f"拒绝缓存或打开敏感文件名：{cleaned}")
+    return cleaned
 
 
 class WorkspaceExecutor:
@@ -574,6 +612,7 @@ class WorkspaceExecutor:
         allow_outside: bool = False,
         allow_sensitive: bool = False,
         read_workers: int = DEFAULT_READ_WORKERS,
+        open_cache_dir: str | Path | None = None,
     ) -> None:
         if roots and isinstance(roots[0], RootEntry):
             entries = list(roots)  # type: ignore[arg-type]
@@ -586,6 +625,8 @@ class WorkspaceExecutor:
         self.allow_outside = allow_outside
         self.allow_sensitive = allow_sensitive
         self.read_workers = max(1, min(int(read_workers), MAX_READ_WORKERS))
+        cache_base = Path(open_cache_dir).expanduser() if open_cache_dir else (Path(tempfile.gettempdir()) / "covey-remote-open")
+        self.open_cache_dir: Path = cache_base.resolve(strict=False)
         self._locks_guard = threading.Lock()
         self._root_locks: dict[str, threading.Lock] = {
             os.path.normcase(str(r)): threading.Lock() for r in self.roots
@@ -658,6 +699,9 @@ class WorkspaceExecutor:
 
     def root_lock_key(self, tool: str, args: dict[str, Any]) -> str:
         """Return the normalized root key whose write lock serializes ``tool``."""
+        if tool == "win_push_file":
+            ck = str(args.get("cache_key") or "").strip().lower()
+            return f"__open_cache__:{ck or 'default'}"
         raw_target = args.get("cwd") if tool == "win_exec" else args.get("path")
         try:
             target = self.resolve_path(raw_target, must_exist=False)
@@ -752,6 +796,8 @@ class WorkspaceExecutor:
             "win_grep": self.tool_grep,
             "win_exec": self.tool_exec,
             "win_pull_file": self.tool_pull_file,
+            "win_open": self.tool_open,
+            "win_push_file": self.tool_push_file,
         }
         fn = handlers.get(tool)
         if fn is None:
@@ -783,6 +829,7 @@ class WorkspaceExecutor:
                 "read_workers": self.read_workers,
                 "write_lock_granularity": "root",
             },
+            "capabilities": ["win_open", "win_push_file"],
             "tools": self.detect_tools(),
         }
         if args.get("check_adb"):
@@ -1168,6 +1215,179 @@ class WorkspaceExecutor:
             "data_b64": base64.b64encode(chunk).decode("ascii"),
         }
 
+    @staticmethod
+    def _launch_local_open(target: Path, *, reveal: bool) -> None:
+        """Launch the OS default opener without a shell (zero command injection surface)."""
+        sys_name = platform.system()
+        if sys_name == "Darwin":
+            cmd = ["open", "-R", str(target)] if reveal else ["open", str(target)]
+            subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return
+        if sys_name == "Windows":
+            if reveal:
+                subprocess.Popen(["explorer", f"/select,{target}"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            else:
+                os.startfile(str(target))  # type: ignore[attr-defined]
+            return
+        opener = shutil.which("xdg-open")
+        if not opener:
+            raise RuntimeError("当前系统缺少 xdg-open，无法打开文件")
+        dest = target.parent if (reveal and target.is_file()) else target
+        subprocess.Popen([opener, str(dest)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    @staticmethod
+    def _file_sha256(path: Path, *, max_bytes: int = 32 * 1024 * 1024) -> str | None:
+        try:
+            if path.stat().st_size > max_bytes:
+                return None
+            h = hashlib.sha256()
+            with path.open("rb") as fh:
+                for block in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(block)
+            return h.hexdigest()
+        except OSError:
+            return None
+
+    def _prune_open_cache(self) -> None:
+        if not self.open_cache_dir.is_dir():
+            return
+        now = time.time()
+        entries: list[tuple[float, Path]] = []
+        try:
+            for child in self.open_cache_dir.iterdir():
+                try:
+                    mtime = child.stat().st_mtime
+                except OSError:
+                    continue
+                if now - mtime > OPEN_CACHE_TTL_SEC:
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    entries.append((mtime, child))
+            if len(entries) > MAX_OPEN_CACHE_ENTRIES:
+                entries.sort(key=lambda item: item[0])
+                for _, victim in entries[: len(entries) - MAX_OPEN_CACHE_ENTRIES]:
+                    shutil.rmtree(victim, ignore_errors=True)
+        except OSError:
+            pass
+
+    def tool_open(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Safely open or reveal a whitelisted path on this host (no shell, blocks sensitive/dangerous files)."""
+        raw_path = str(args.get("path") or "").strip()
+        if not raw_path:
+            raise ValueError("path 不能为空")
+        reveal = bool(args.get("reveal", False))
+        allow_missing = bool(args.get("allow_missing", False))
+        require_sha = str(args.get("require_sha256") or "").strip().lower()
+        if require_sha and not _SHA256_RE.match(require_sha):
+            raise ValueError("require_sha256 格式不合法")
+
+        resolved = self.resolve_path(raw_path, must_exist=False)
+        self._check_sensitive(resolved)
+        if not resolved.exists():
+            if allow_missing:
+                return {"opened": False, "reason": "not_found", "path": str(resolved), "name": resolved.name}
+            raise FileNotFoundError(f"路径不存在：{resolved}")
+        if not reveal and resolved.is_file() and resolved.suffix.lower() in DANGEROUS_OPEN_SUFFIXES:
+            raise PermissionError(f"出于安全原因，禁止远端直接打开可执行或脚本文件：{resolved.name}（可选择在访达显示）")
+        if require_sha and resolved.is_file():
+            actual = self._file_sha256(resolved)
+            if actual != require_sha:
+                return {
+                    "opened": False,
+                    "reason": "hash_mismatch",
+                    "path": str(resolved),
+                    "name": resolved.name,
+                }
+        self._launch_local_open(resolved, reveal=reveal)
+        return {
+            "opened": True,
+            "path": str(resolved),
+            "name": resolved.name,
+            "reveal": reveal,
+        }
+
+    def tool_push_file(self, args: dict[str, Any]) -> dict[str, Any]:
+        """Receive a chunked file into the isolated remote-open cache directory and optionally open it."""
+        cache_key = str(args.get("cache_key") or "").strip().lower()
+        if not _CACHE_KEY_RE.match(cache_key):
+            raise ValueError("cache_key 格式不合法")
+        safe_name = _sanitize_cache_filename(str(args.get("filename") or ""))
+        total_size = int(args.get("total_size", -1))
+        if total_size < 0 or total_size > MAX_PUSH_TOTAL_BYTES:
+            raise ValueError(f"文件体积超出允许上限（最大 {MAX_PUSH_TOTAL_BYTES // (1024 * 1024)} MB）")
+        offset = int(args.get("offset", 0))
+        if offset < 0 or offset > total_size:
+            raise ValueError("非法的分片偏移量 offset")
+        eof = bool(args.get("eof", False))
+        open_after = bool(args.get("open_after", False))
+        reveal = bool(args.get("reveal", False))
+        if open_after and not reveal and Path(safe_name).suffix.lower() in DANGEROUS_OPEN_SUFFIXES:
+            raise PermissionError(f"出于安全原因，禁止远端缓存并直接运行脚本或安装包：{safe_name}（可选择在访达显示）")
+
+        raw_b64 = args.get("data_b64")
+        if not isinstance(raw_b64, str):
+            raise ValueError("data_b64 必须是字符串")
+        try:
+            chunk = base64.b64decode(raw_b64, validate=True)
+        except Exception as exc:
+            raise ValueError(f"data_b64 解码失败：{exc}") from None
+        if len(chunk) > MAX_PULL_CHUNK:
+            raise ValueError(f"单个分片超过上限（{MAX_PULL_CHUNK} 字节）")
+        if offset + len(chunk) > total_size:
+            raise ValueError("分片写入超出声明的 total_size")
+
+        self.open_cache_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.open_cache_dir, 0o700)
+        except OSError:
+            pass
+        if offset == 0:
+            self._prune_open_cache()
+
+        slot_dir = (self.open_cache_dir / cache_key).resolve(strict=False)
+        if slot_dir.parent != self.open_cache_dir:
+            raise ValueError("非法的缓存目录路径")
+        slot_dir.mkdir(parents=True, exist_ok=True)
+        part_path = slot_dir / f".{safe_name}.part"
+        dest_path = (slot_dir / safe_name).resolve(strict=False)
+        if dest_path.parent != slot_dir:
+            raise ValueError("非法的缓存目标路径")
+
+        if offset == 0:
+            with part_path.open("wb") as fh:
+                fh.write(chunk)
+        else:
+            if not part_path.is_file():
+                raise ValueError("续传分片失败：临时分片文件不存在")
+            cur_size = part_path.stat().st_size
+            if cur_size != offset:
+                raise ValueError(f"分片偏移量不匹配（期望 {cur_size}，收到 {offset}）")
+            with part_path.open("ab") as fh:
+                fh.write(chunk)
+
+        next_offset = offset + len(chunk)
+        opened = False
+        if eof:
+            if next_offset != total_size:
+                raise ValueError(f"分片总字节数不完整（收到 {next_offset}，声明 {total_size}）")
+            os.replace(part_path, dest_path)
+            try:
+                os.utime(slot_dir, None)
+            except OSError:
+                pass
+            if open_after:
+                self._launch_local_open(dest_path, reveal=reveal)
+                opened = True
+
+        return {
+            "cached_path": str(dest_path),
+            "filename": safe_name,
+            "next_offset": next_offset,
+            "eof": eof,
+            "opened": opened,
+            "reveal": reveal,
+        }
+
 
 def run_agent(
     base_url: str,
@@ -1193,6 +1413,7 @@ def run_agent(
         "roots": [str(r) for r in executor.roots],
         "root_aliases": {alias: str(path) for alias, path in executor.root_aliases.items()},
         "tools": [k for k, v in detected.items() if v],
+        "capabilities": ["win_open", "win_push_file"],
         "concurrency": {"read_workers": ro_workers, "write_workers": rw_workers, "write_lock": "per-root"},
     }
 

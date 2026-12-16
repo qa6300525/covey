@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Check, Code2, Copy, ExternalLink, FileText, Folder, FolderOpen, RefreshCw, X } from 'lucide-react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Check, Code2, Copy, ExternalLink, Eye, FileText, Folder, FolderOpen, Maximize2, Minimize2, RefreshCw, ShieldCheck, X } from 'lucide-react';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { toast } from 'sonner';
 import type { FilePreviewData, OutboxStatus } from '@shared/api.interface';
@@ -8,7 +8,16 @@ import { newOpId } from '@client/src/hooks/use-workbench';
 import { errorText } from '@client/src/lib/workbench-format';
 import { Md } from './Md';
 import { MarqueeTitle } from './MarqueeTitle';
-import { closeFilePreview, openFilePreview, subscribeFilePreview, type FileTarget } from './filePreview';
+import {
+  HTML_SANDBOX_ATTR,
+  buildSandboxedHtml,
+  closeFilePreview,
+  decodeGzipBase64Text,
+  isHtmlExt,
+  openFilePreview,
+  subscribeFilePreview,
+  type FileTarget,
+} from './filePreview';
 import { splitHighlightedLines, useHighlight } from './highlight';
 import { waitOutbox } from './sendOp';
 
@@ -27,7 +36,7 @@ function fmtBytes(n: number): string {
 
 async function runBridgeOp(kind: 'file_preview' | 'file_open', payload: Record<string, unknown>, signal?: AbortSignal): Promise<OutboxStatus> {
   const opId: string = newOpId();
-  const deadline: number = Date.now() + 15000;
+  const deadline: number = Date.now() + 35000;
   const first = await postOutbox({ op_id: opId, kind, payload }, { waitMs: 8000, signal });
   if (first.state === 'done' || first.state === 'failed') {
     return { op_id: first.op_id, kind, state: first.state, message: first.message ?? '', created_at: '' };
@@ -36,11 +45,11 @@ async function runBridgeOp(kind: 'file_preview' | 'file_open', payload: Record<s
   const st: OutboxStatus | null = await waitOutbox(opId, { ms: Math.max(0, deadline - Date.now()), signal });
   if (signal?.aborted) throw new Error('aborted');
   if (st) return st;
-  throw new Error('等待本机 Covey 响应超时，请确认本机 Covey Bridge 正在运行');
+  throw new Error('等待 Covey 响应超时，请确认 Covey Bridge 与远端执行端正在运行');
 }
 
 export const FilePreviewDrawer: React.FC = () => {
-  // 文件是在跑 Covey 的那台电脑上打开的：手机上叫“本机”会以为是手机，照实说（下面的 openWord）
+  // 文件是在跑 Covey 或 Mac 远端执行端的电脑上打开的：手机上叫“本机”会以为是手机，照实说（下面的 openWord）
   const desktop: boolean = useIsDesktop();
   const [target, setTarget] = useState<FileTarget | null>(null);
   const [loading, setLoading] = useState<boolean>(false);
@@ -49,7 +58,8 @@ export const FilePreviewDrawer: React.FC = () => {
   const [opening, setOpening] = useState<boolean>(false);
   const [copiedPath, setCopiedPath] = useState<boolean>(false);
   const [copiedBody, setCopiedBody] = useState<boolean>(false);
-  const [mdSource, setMdSource] = useState<boolean>(false);
+  const [sourceMode, setSourceMode] = useState<boolean>(false);
+  const [wide, setWide] = useState<boolean>(false);
   const abortRef = useRef<AbortController | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
 
@@ -60,24 +70,37 @@ export const FilePreviewDrawer: React.FC = () => {
     const ctrl = new AbortController();
     abortRef.current = ctrl;
     setErr('');
-    setMdSource(!!t.lineStart);
+    setSourceMode(!!t.lineStart);
     const cached = !bypassCache ? PREVIEW_CACHE.get(t.path) : undefined;
     if (cached && Date.now() - cached.at < CACHE_TTL_MS) {
       setData(cached.data);
+      setWide(cached.data.kind === 'html');
       setLoading(false);
       return;
     }
     setData(null);
     setLoading(true);
     try {
-      const st = await runBridgeOp('file_preview', { path: t.path }, ctrl.signal);
+      const st = await runBridgeOp('file_preview', { path: t.path, accept_gzip: true }, ctrl.signal);
       if (ctrl.signal.aborted) return;
       if (st.state === 'failed') {
         setErr(st.message || '无法预览此文件');
       } else {
-        const parsed = JSON.parse(st.message) as FilePreviewData;
+        let parsed = JSON.parse(st.message) as FilePreviewData;
+        if (parsed.kind === 'html' && parsed.encoding === 'gzip+base64' && parsed.content_b64) {
+          const decoded: string = await decodeGzipBase64Text(parsed.content_b64);
+          if (ctrl.signal.aborted) return;
+          parsed = {
+            ...parsed,
+            content: decoded,
+            total_lines: decoded ? decoded.split('\n').length : 0,
+            encoding: undefined,
+            content_b64: undefined,
+          };
+        }
         PREVIEW_CACHE.set(t.path, { at: Date.now(), data: parsed });
         setData(parsed);
+        setWide(parsed.kind === 'html');
       }
     } catch (e: unknown) {
       if (ctrl.signal.aborted) return;
@@ -93,6 +116,7 @@ export const FilePreviewDrawer: React.FC = () => {
       setData(null);
       setErr('');
       setLoading(false);
+      setWide(false);
       return;
     }
     void load(target);
@@ -111,27 +135,35 @@ export const FilePreviewDrawer: React.FC = () => {
     return () => window.removeEventListener('keydown', onKey);
   }, [target]);
 
+  const isMd: boolean = data?.kind === 'text' && (data.ext === '.md' || data.ext === '.markdown' || data.ext === '.mdx');
+  const isHtml: boolean = data?.kind === 'html' || (data?.kind === 'text' && isHtmlExt(data.ext) && !data.truncated && !data.render_blocked_reason);
+  const canToggleSource: boolean = isMd || isHtml;
+  const showingCode: boolean =
+    (data?.kind === 'text' && (!canToggleSource || sourceMode)) ||
+    (data?.kind === 'html' && sourceMode);
+
   // 定位并高亮目标行号
   useEffect(() => {
-    if (!target?.lineStart || !data || data.kind !== 'text') return;
-    if (data.ext === '.md' && !mdSource) return;
+    if (!target?.lineStart || !showingCode) return;
     const lineNum: number = target.lineStart;
     window.requestAnimationFrame(() => {
       const el = bodyRef.current?.querySelector(`[data-fline="${lineNum}"]`);
       if (el instanceof HTMLElement) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
     });
-  }, [target, data, mdSource]);
+  }, [target, data, showingCode]);
 
-  const hlHtml: string | null = useHighlight(
-    data?.kind === 'text' ? data.content ?? '' : '',
-    data?.kind === 'text' ? data.ext.replace(/^\./u, '').toLowerCase() : '',
+  const codeText: string = showingCode ? (data?.content ?? '') : '';
+  const codeLang: string = showingCode && data ? data.ext.replace(/^\./u, '').toLowerCase() : '';
+  const hlHtml: string | null = useHighlight(codeText, codeLang);
+  const sandboxedHtml: string = useMemo(
+    () => (isHtml && !sourceMode && data?.content !== undefined ? buildSandboxedHtml(data.content) : ''),
+    [isHtml, sourceMode, data?.content],
   );
 
   if (!target) return null;
 
   const displayName: string = data?.name || target.label || target.path.split('/').pop() || target.path;
   const fullPath: string = data?.path || target.path;
-  const isMd: boolean = data?.kind === 'text' && (data.ext === '.md' || data.ext === '.markdown' || data.ext === '.mdx');
   const lineBadge: string = target.lineStart
     ? target.lineEnd && target.lineEnd > target.lineStart
       ? `L${target.lineStart}–L${target.lineEnd}`
@@ -170,35 +202,47 @@ export const FilePreviewDrawer: React.FC = () => {
     }
   };
 
-  const lines: string[] = data?.kind === 'text' && data.content !== undefined ? data.content.split('\n') : [];
+  const lines: string[] = showingCode && data?.content !== undefined ? data.content.split('\n') : [];
   const hlLines: string[] | null = hlHtml === null ? null : splitHighlightedLines(hlHtml);
 
   return (
     <div className="fp-backdrop" role="dialog" aria-modal="true" aria-label={`预览 ${displayName}`} onClick={closeFilePreview}>
-      <div className="fp-drawer" onClick={(e: React.MouseEvent) => e.stopPropagation()}>
+      <div className={`fp-drawer${wide ? ' wide' : ''}`} onClick={(e: React.MouseEvent) => e.stopPropagation()}>
         <div className="fp-head">
           <div className="fp-titlebox">
             <div className="fp-titleline">
               {data?.kind === 'dir' ? <FolderOpen className="fp-ic" /> : <FileText className="fp-ic" />}
               <MarqueeTitle text={displayName} className="fp-name" />
               {lineBadge ? <span className="fp-ltag">{lineBadge}</span> : null}
+              {data?.source_node ? <span className="fp-src-tag">远端 · {data.source_node}</span> : null}
               {data && data.kind !== 'dir' ? <span className="fp-meta">{fmtBytes(data.size)}</span> : null}
             </div>
             <MarqueeTitle text={fullPath} className="fp-path" />
           </div>
           <div className="fp-acts">
-            {isMd ? (
+            {canToggleSource ? (
               <button
                 type="button"
-                className={`btn sm${mdSource ? ' on' : ''}`}
-                onClick={() => setMdSource(!mdSource)}
-                title={mdSource ? '切换为 Markdown 渲染视图' : '查看带行号的源码'}
+                className={`btn sm${sourceMode ? ' on' : ''}`}
+                onClick={() => setSourceMode(!sourceMode)}
+                title={sourceMode ? (isHtml ? '切换为隔离沙箱渲染视图' : '切换为 Markdown 渲染视图') : '查看带行号的源码'}
               >
-                <Code2 />
-                <span>{mdSource ? '渲染' : '源码'}</span>
+                {sourceMode ? <Eye /> : <Code2 />}
+                <span>{sourceMode ? '渲染' : '源码'}</span>
               </button>
             ) : null}
-            <button type="button" className="btn sm" onClick={() => void onOpenLocal(false)} disabled={opening} title={desktop ? '用 Mac 默认应用在本机打开' : '在跑 Covey 的那台电脑上用默认应用打开，不是在这部手机上'}>
+            {desktop && (isHtml || data?.kind === 'image') ? (
+              <button
+                type="button"
+                className="fp-ib"
+                onClick={() => setWide(!wide)}
+                title={wide ? '恢复常规宽度' : '展开更宽预览'}
+                aria-label={wide ? '恢复常规宽度' : '展开更宽预览'}
+              >
+                {wide ? <Minimize2 /> : <Maximize2 />}
+              </button>
+            ) : null}
+            <button type="button" className="btn sm" onClick={() => void onOpenLocal(false)} disabled={opening} title={desktop ? '在 Mac 上用默认应用打开' : '在电脑上用默认应用打开，不是在这部手机上'}>
               <ExternalLink />
               <span>{openWord}</span>
             </button>
@@ -215,11 +259,11 @@ export const FilePreviewDrawer: React.FC = () => {
           </div>
         </div>
 
-        <div className="fp-body" ref={bodyRef}>
+        <div className={`fp-body${isHtml && !sourceMode ? ' fp-body-html' : ''}`} ref={bodyRef}>
           {loading ? (
             <div className="fp-state">
               <RefreshCw className="spin" />
-              <span>正在从本机读取文件…</span>
+              <span>正在读取文件…</span>
             </div>
           ) : err ? (
             <div className="fp-state fp-err">
@@ -235,6 +279,13 @@ export const FilePreviewDrawer: React.FC = () => {
             </div>
           ) : data?.kind === 'image' && data.data_url ? (
             <div className="fp-imgwrap">
+              {data.compressed ? (
+                <div className="fp-img-note">
+                  原图 {fmtBytes(data.original_size ?? data.size)}
+                  {data.width && data.height ? ` · 自适应压缩预览（${data.width}×${data.height} WebP）` : ' · 已自适应压缩预览'}
+                  ，点击「{openWord}」查看无损原图
+                </div>
+              ) : null}
               <img src={data.data_url} alt={displayName} />
             </div>
           ) : data?.kind === 'dir' ? (
@@ -272,14 +323,32 @@ export const FilePreviewDrawer: React.FC = () => {
                 </button>
               </div>
             </div>
-          ) : data?.kind === 'text' ? (
+          ) : isHtml && !sourceMode ? (
+            <div className="fp-html-wrap">
+              <div className="fp-html-bar">
+                <span className="fp-html-hint">
+                  <ShieldCheck />
+                  <span>隔离沙箱渲染（已禁止同源凭据与外网访问）· 如需外链资源或全屏请点「{openWord}」</span>
+                </span>
+              </div>
+              <iframe
+                className="fp-html-frame"
+                title={`HTML 预览：${displayName}`}
+                sandbox={HTML_SANDBOX_ATTR}
+                referrerPolicy="no-referrer"
+                srcDoc={sandboxedHtml}
+              />
+            </div>
+          ) : data?.kind === 'text' || data?.kind === 'html' ? (
             <>
-              {data.truncated ? (
+              {data.render_blocked_reason ? (
+                <div className="fp-trunc">{data.render_blocked_reason}</div>
+              ) : data.truncated ? (
                 <div className="fp-trunc">
                   文件较大（{fmtBytes(data.size)}），仅预览前 200 KB（约 {data.total_lines} 行）。可点击右上角「{openWord}」查看完整内容。
                 </div>
               ) : null}
-              {isMd && !mdSource ? (
+              {isMd && !sourceMode ? (
                 <div className="fp-md">
                   <Md body={data.content ?? ''} />
                 </div>
