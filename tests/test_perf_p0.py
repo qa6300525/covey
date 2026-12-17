@@ -222,6 +222,14 @@ class P05LiveEventsIncrementalReadTest(unittest.TestCase):
             self.assertEqual(ev2[-1]["text"], "final delta")
             self.assertLess(bytes_read, 1024, f"Expected incremental read (<1KB), but read {bytes_read} bytes")
 
+            # T162: a resumed job must not inherit the old response or reset on a follow-up.
+            job["created_at"] = tpath.stat().st_mtime + 1
+            self.assertEqual(web_live_events.read_agy_live_events(job), [])
+            for kind in ("PLANNER_RESPONSE", "USER_INPUT"):
+                with tpath.open("a") as stream:
+                    print(json.dumps({"type": kind, "created_at": job["created_at"] + 1, "content": "progress"}), file=stream)
+                self.assertEqual([e["text"] for e in web_live_events.read_agy_live_events(job)], ["progress"])
+
 
 class P06DarwinNoPsHotPathTest(unittest.TestCase):
     @unittest.skipUnless(sys.platform == "darwin", "macOS-only libproc hot path check")

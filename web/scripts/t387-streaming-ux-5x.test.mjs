@@ -44,6 +44,23 @@ import { canTopicRunningSwitch, topicRunningBlock } from '../client/src/cv/switc
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const readSrc = (rel) => readFileSync(join(ROOT, rel), 'utf8');
 
+test('T162: polling, SSE reconnect and window rollover show each event once', () => {
+  const store = new TurnLiveStore(() => 10000);
+  const event = { seq: 1, ts: 10, kind: 'content', text: 'first' };
+  const turn = { seq: 5, role: 'agent', status: 'running', body: '', live_events: [event] };
+  let page = { topic: { key: 't' }, turns: [turn] };
+  for (const [i, events] of [[event], [event, { ...event, seq: 2, text: 'next' }],
+    [{ ...event, ts: 11, kind: 'reasoning', text: 'new window' }]].entries()) {
+    const { record, sseEvent } = store.ingest({
+      topic_key: 't', turn_seq: 5, live_seq: i + 1, delta_events: events,
+    }, '', i + 1);
+    page = applyLiveEventToTurns(page, sseEvent).next;
+    page = applyLiveEventToTurns(page, store.snapshotEvent('t')).next;
+    assert.deepEqual(page.turns[0].live_events, events);
+    assert.deepEqual(mergeLiveIntoTurn(turn, record).live_events, events);
+  }
+});
+
 test('v63 契约版本与新增原子操作种类', () => {
   assert.equal(CONTRACT_VERSION, 63);
   assert.equal(isOutboxKind('stop_and_retry'), true);

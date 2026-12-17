@@ -69,6 +69,8 @@ function eventKey(e: LiveProcessEvent): string {
 
 function mergeEvents(prev: LiveProcessEvent[], incoming: LiveProcessEvent[]): LiveProcessEvent[] {
   if (!incoming.length) return prev;
+  // Bridge restarts numbering at 1 when it sends the whole moving window.
+  if (incoming[0].seq === 1) return incoming.slice();
   const out = prev.slice();
   const idx = new Map<string, number>();
   for (let i = 0; i < out.length; i += 1) idx.set(eventKey(out[i]), i);

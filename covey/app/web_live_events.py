@@ -135,7 +135,8 @@ def read_agy_live_events(job: dict) -> list[dict]:
         st = path.stat()
     except OSError:
         return []
-    cache_key = f"agy:{path}"
+    since = _iso_epoch(job.get("created_at"))
+    cache_key = f"agy:{path}:{since}"
     with _LIVE_CACHE_LOCK:
         prev = _LIVE_READ_CACHE.get(cache_key)
         if prev is not None and prev.ino == st.st_ino and prev.mtime_ns == st.st_mtime_ns and prev.size == st.st_size:
@@ -147,7 +148,8 @@ def read_agy_live_events(job: dict) -> list[dict]:
     rows = _parse_json_rows(raw_lines)
     start_idx = 0
     saw_boundary = False
-    for idx, row in enumerate(rows):
+    # A follow-up within one job is not a new turn. Only undated jobs use the last prompt.
+    for idx, row in enumerate(rows if not since else ()):
         if row.get("type") == "USER_INPUT":
             start_idx = idx + 1
             saw_boundary = True
@@ -157,6 +159,8 @@ def read_agy_live_events(job: dict) -> list[dict]:
         if row.get("type") != "PLANNER_RESPONSE":
             continue
         ts = _iso_epoch(row.get("created_at"), fallback_ts)
+        if ts < since:
+            continue
         thinking = str(row.get("thinking") or "").strip()
         if thinking and (not events or events[-1]["text"] != thinking):
             events.append({"ts": ts, "kind": "reasoning", "text": thinking})
@@ -178,7 +182,8 @@ def read_codex_live_events(job: dict) -> list[dict]:
         st = path.stat()
     except OSError:
         return []
-    cache_key = f"codex:{path}"
+    since = _iso_epoch(job.get("created_at"))
+    cache_key = f"codex:{path}:{since}"
     with _LIVE_CACHE_LOCK:
         prev = _LIVE_READ_CACHE.get(cache_key)
         if prev is not None and prev.ino == st.st_ino and prev.mtime_ns == st.st_mtime_ns and prev.size == st.st_size:
@@ -190,7 +195,7 @@ def read_codex_live_events(job: dict) -> list[dict]:
     rows = _parse_json_rows(raw_lines)
     start_idx = 0
     saw_boundary = False
-    for idx, row in enumerate(rows):
+    for idx, row in enumerate(rows if not since else ()):
         rtype = row.get("type")
         payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
         if (rtype == "event_msg" and payload.get("type") == "user_message") or (
@@ -207,6 +212,8 @@ def read_codex_live_events(job: dict) -> list[dict]:
         payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
         ptype = payload.get("type")
         ts = _iso_epoch(row.get("timestamp"), fallback_ts)
+        if ts < since:
+            continue
         if rtype == "response_item" and ptype == "reasoning":
             parts = []
             for s in payload.get("summary") or []:
@@ -258,7 +265,8 @@ def read_claude_live_events(job: dict) -> list[dict]:
         st = path.stat()
     except OSError:
         return []
-    cache_key = f"claude:{path}"
+    since = _iso_epoch(job.get("created_at"))
+    cache_key = f"claude:{path}:{since}"
     with _LIVE_CACHE_LOCK:
         prev = _LIVE_READ_CACHE.get(cache_key)
         if prev is not None and prev.ino == st.st_ino and prev.mtime_ns == st.st_mtime_ns and prev.size == st.st_size:
@@ -270,7 +278,7 @@ def read_claude_live_events(job: dict) -> list[dict]:
     rows = _parse_json_rows(raw_lines)
     start_idx = 0
     saw_boundary = False
-    for idx, row in enumerate(rows):
+    for idx, row in enumerate(rows if not since else ()):
         if _is_claude_user_prompt(row):
             start_idx = idx + 1
             saw_boundary = True
@@ -288,6 +296,8 @@ def read_claude_live_events(job: dict) -> list[dict]:
             continue
         msg = row.get("message") if isinstance(row.get("message"), dict) else {}
         ts = _iso_epoch(row.get("timestamp"), fallback_ts)
+        if ts < since:
+            continue
         for block in msg.get("content") or []:
             if not isinstance(block, dict):
                 continue
@@ -367,6 +377,7 @@ def pack_live_events(events: list[dict]) -> list[dict]:
         if not text:
             continue
         out.append({
+            "seq": len(out) + 1,
             "ts": float(ev.get("ts") or 0.0),
             "kind": "reasoning" if ev.get("kind") == "reasoning" else "content",
             "text": text[:LIVE_CONTENT_DETAIL_CHARS],

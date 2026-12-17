@@ -149,18 +149,21 @@ export function mergeRoomResponse(prev: RoomWithFloor | undefined, res: RoomResp
 const TURNS_INCREMENTAL_LIMIT = 500;
 
 /** 话题页 /api/topics/:key/turns 增量合并：服务端增量查询带 (seq > after or status = 'running' or _updated_at > since)，
- *  完整响应（未触及 500 条上限）中消失的旧 running 行与 seq > after 行已被服务端按 last_seq 清理，必须移除。 */
+ *  话题仍在执行时，增量暂缺最后的实时回答不代表它已被删除。 */
 export function mergeTopicTurns(
   prevTurns: readonly TurnView[], nextTurns: readonly TurnView[], after: number,
   atRequest: readonly TurnView[] = prevTurns,
+  running = false,
 ): TurnView[] {
   const nextKeys = new Set<string>(nextTurns.map((t: TurnView) => t.key));
   const complete: boolean = nextTurns.length < TURNS_INCREMENTAL_LIMIT;
   const byKey = new Map<string, TurnView>();
   for (const t of prevTurns) {
-    // A snapshot cannot delete a live frame received after its request began.
-    if (complete && !nextKeys.has(t.key) && (t.status === 'running' || t.seq > after)
-      && !(t.status === 'running' && t.live_seq != null && atRequest !== prevTurns && !atRequest.includes(t))) continue;
+    if (complete && !nextKeys.has(t.key) && (t.status === 'running' || t.seq > after)) {
+      const arrivedDuringFetch = atRequest !== prevTurns && !atRequest.includes(t);
+      const missingTail = running && t === prevTurns.at(-1) && !nextTurns.some((row) => row.seq >= t.seq);
+      if (t.status !== 'running' || t.live_seq == null || !(arrivedDuringFetch || missingTail)) continue;
+    }
     byKey.set(t.key, t);
   }
   for (const t of nextTurns) {
