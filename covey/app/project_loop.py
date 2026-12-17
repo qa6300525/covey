@@ -818,8 +818,12 @@ def end_receipt(state_dir, project_id, topic, key, record) -> dict:
     label = topic_label(Path(state_dir), topic) or topic[:8]
     head = f"{label} 的任务 #{record.get('job_id')} {RESULTS.get(status, status)}"
     stop_note = _stop_note(record) if status == "cancelled" else ""
-    said = turn_summary(record, read_checkpoint(Path(checkpoint)) if checkpoint else {},
-                        max(40, min(SUMMARY_CHARS, project_lead.RECEIPT_CHARS - len(head) - 1)))
+    cp = read_checkpoint(Path(checkpoint)) if checkpoint else {}
+    try:
+        project_context.collect_progress(state_dir, project_id, topic, record, cp)
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        pass  # An unreadable progress file must not swallow the ordinary receipt.
+    said = turn_summary(record, cp, max(40, min(SUMMARY_CHARS, project_lead.RECEIPT_CHARS - len(head) - 1)))
     detail = f"{stop_note}；{cut(said, 120)}" if stop_note and said else (stop_note or cut(said, 160))
     owner_stop = status == "cancelled" and look.owner_stopped(record) is True
     return project_lead.add_receipt(state_dir, project_id, "thread_end", head + (f"：{detail}" if detail else ""),

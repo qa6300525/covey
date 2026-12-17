@@ -464,6 +464,20 @@ CHECKLIST_ITEM = {"type": "object", "properties": {
     "waiting_on": {"type": "string", "enum": ["owner", "none"], "description": "下一步在主人手上写 owner，不在主人手上写 none"},
     "state": {"type": "string", "enum": ["open", "done", "blocked", "dropped"],
               "description": "open 没满足（新加的默认）/ done 有证据满足了 / blocked 卡住 / dropped 主人说不做了"}}}
+PROGRESS_TOOLS = (
+    {"name": "project_progress",
+     "description": "看本专项新结果。可用 search 查编号或名称，import_job 补录一个已交付的任务。记录取舍需 id、choice、reason。"
+                    "只有核实了证据才采用。parents 省略沿用旧关系，空数组清除。不会改变目标、派活或授予权限。",
+     "input_schema": {"type": "object", "properties": {
+         "search": {"type": "string"}, "import_job": {"type": "integer", "minimum": 1},
+         "id": {"type": "string"}, "choice": {"type": "string", "enum": ["采用", "保留", "停试", "待复核", "撤回"]},
+         "reason": {"type": "string"}, "next": {"type": "string", "description": "谁接下来做什么"},
+         "parents": {"type": "array", "maxItems": 6, "items": {
+             "type": "object", "required": ["id", "kind", "part"], "properties": {
+                 "id": {"type": "string"}, "kind": {"type": "string", "enum": ["演进", "沿用", "回退", "另试"]},
+                 "part": {"type": "string", "description": "从这条来源沿用或改变了什么"}}}}}}},
+)
+
 CHECKLIST_TOOLS = (
     {"name": "project_checklist",
      "description": "维护这个专项的目标检查表：把完成标准拆成几条，每条写清短标题、由哪个话题交付、依赖哪几条、证据在哪、还缺什么。"
@@ -501,7 +515,7 @@ STEWARD_TOOLS = (
 )
 STEWARD_NAMES = frozenset({"project_coordinate", "project_goal", "project_note", "project_ask", "project_ask_close",
                            "project_checklist", "project_finish", "project_answer", "project_escalate"})
-PROJECT_NAMES = tuple(tool["name"] for tool in PROJECT_TOOLS + TRIAGE_TOOLS + CHECKLIST_TOOLS + TOPIC_FIRST_TOOLS + STEWARD_TOOLS)
+PROJECT_NAMES = tuple(tool["name"] for tool in PROJECT_TOOLS + TRIAGE_TOOLS + CHECKLIST_TOOLS + PROGRESS_TOOLS + TOPIC_FIRST_TOOLS + STEWARD_TOOLS)
 LEAD_ASK_TOOL = "project_ask"
 
 
@@ -649,6 +663,8 @@ def lead_tools(environ=None) -> tuple:
             allowed = PROJECT_TOOLS + (CHECKLIST_TOOLS if collab else ())
             return STEWARD_TOOLS + tuple(map(review_tool, TRIAGE_TOOLS)) + tuple(tool for tool in allowed if tool["name"] in STEWARD_NAMES)
     tools = PROJECT_TOOLS
+    if environ is not None and str(cenv.get("COVEY_PROJECT_PROGRESS", "", environ)).strip() == "1":
+        tools += PROGRESS_TOOLS
     if environ is not None and str(cenv.get(AUTOWAKE_ENV, "", environ)).strip() != "1":
         tools = tuple({**tool, "description": tool["description"].replace(WOKEN, NOT_WOKEN)}
                       if tool["name"] == "project_topic_start" else tool for tool in tools)

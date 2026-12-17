@@ -245,6 +245,12 @@ export class WorkbenchController {
     return this.svc.usage();
   }
 
+  @Get('projects/:key/progress')
+  projectProgress(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Param('key') key: string): Promise<import('@shared/projectProgress').ProgressResponse> {
+    mustBeOwner(req);
+    return timed(res, () => this.svc.projectProgress(key));
+  }
+
   @Get('projects/:key/report')
   report(@Req() req: Request, @Res({ passthrough: true }) res: Response, @Param('key') key: string): Promise<ReportResponse> {
     mustBeOwner(req);

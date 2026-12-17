@@ -19,6 +19,7 @@ from covey.core import owner_send as owner_send_records
 from covey.core import topic_pins, triage, web_archive as core_web_archive
 from covey.core import memory as core_memory
 from covey.core import progress as turn_progress
+from covey.core import project_progress
 from covey.core.history_storage import history_lines
 from covey.core.butler import butler_topic_id
 from covey.core.butler import enabled as butler_on
@@ -1728,6 +1729,13 @@ class Collector:
                     for item in (record.get("triage") if isinstance(record.get("triage"), list) else ())
                     if isinstance(item, dict) and item.get("kind") == "answered"
                     and isinstance(item.get("source"), dict) and item.get("token") and item.get("topic")]
+            if project_progress.enabled() and "coordinating" not in record and not record.get("expired"):
+                try:
+                    graph = project_progress.view(state, record)
+                    body["progress_summary"] = project_progress.summary(graph, record)
+                    body["progress_nodes"] = graph["nodes"]
+                except (OSError, ValueError, KeyError, TypeError, OverflowError):
+                    pass  # A damaged optional journal must not suppress the entire project.
             if record.get("expired"):
                 body["expired"] = True
             pat = projects.pinned_at(record)
@@ -1885,7 +1893,10 @@ def project_stamp(state, pid) -> tuple:
     """What a project's memory, its meta and its library are read from, as stats (each written whole and renamed over, so a change
     is a new inode): a quick look builds the project again only when one changed (Collector.project_items)."""
     out = []
-    for path in (project_memory.memory_path(state, pid), project_memory.meta_path(state, pid), project_library.index_path(state, pid)):
+    files = [project_memory.memory_path(state, pid), project_memory.meta_path(state, pid), project_library.index_path(state, pid)]
+    if project_progress.enabled():
+        files.append(project_progress.path(state, pid))
+    for path in files:
         try:
             stat = path.stat()
         except OSError:

@@ -28,7 +28,8 @@ from covey.app.answers import SKIPPED
 from covey.app.prompts import project_block, project_memory_lines
 from covey.core import board_read
 from covey.core import memory as core_memory
-from covey.core import project_library, project_memory, projects, triage
+from covey.core import project_library, project_memory, project_progress, projects, triage, turn_source
+from covey.core.saved_results import withdrawn_unauthorized
 from covey.core.attachments import ATTACHMENTS_HEADER, parse_attachment_block
 from covey.core.checkpoint import checkpoint_delivery, read_checkpoint
 from covey.core.redaction import topic_redaction
@@ -41,10 +42,10 @@ ARTIFACTS_PER_TURN = 8
 FILES_PER_MESSAGE = 5
 
 
-def member_record(ctx, job):
+def member_record(ctx, job, *, progress=False):
     """(project id, its record) of the project ``job``'s topic is an ordinary topic of, that is not cancelled; None otherwise
     (also with COVEY_PROJECTS or COVEY_PROJECT_MEMORY off, and for a 代答 topic)."""
-    if not projects.memory_enabled() or proxy_topic(ctx):
+    if not (progress or projects.memory_enabled()) or proxy_topic(ctx):
         return None
     state = ctx.state_dir
     found = projects.topic_project(state, getattr(job, "topic_id", "") or ctx.topic_id)
@@ -116,21 +117,48 @@ def _member_focus(record, topic_id: str) -> tuple[str, list[str]]:
     return goal, lines
 
 
+PROGRESS_HINT = (
+    "专项进展由话题报事实，负责人定取舍。只有本轮拿到新结果或有更正时，才在原检查点加 progress_facts 数组（最多四条）。"
+    "每条写 title（版本或尝试名）、group（路线）、result（实际结果和局限）、evidence（证据出处，勿写敏感内容）。"
+    "可另写 metrics 数组，每项有 name、value（数字）、unit、basis（数据、样本和比较条件）。没有实测值就留空。"
+    "更正同一话题的旧记录另写 corrects（如 p123.1）。不猜测，不以排队或运行中充当结果，不替负责人选版。"
+)
+
+
+def progress_rows(state, topic, job, checkpoint):
+    """Accept only the source task's own delivery. It may be a normal receipt or an explicit historical import."""
+    if (not project_progress.enabled() or not topic or job.get("topic_id") != topic or withdrawn_unauthorized(job)
+            or not turn_source.behavior(job).own_delivery or topic_redaction(state, topic) or job.get("redacted")):
+        return []
+    return project_progress.observations(topic, dict(job, ended_at=board_read.ended_at(job)), checkpoint)
+
+
+def collect_progress(state, pid, topic, job, checkpoint):
+    rows = progress_rows(state, topic, job, checkpoint)
+    if rows:
+        project_progress.add(state, pid, rows)
+
+
 def block(ctx, job, *, resumed: bool) -> str:
     """The project block for ``job``'s turn in ``ctx``'s topic: '' unless it is a topic of a project that is not cancelled.
     ``resumed``: the memory alone (the session read the library's index when it began). With COVEY_MEMORY=1 the memory is in
     the one memory block (app/memory_turn.py), so only the library's index and focus items are here."""
     try:
-        found = member_record(ctx, job)
+        progress = project_progress.enabled()
+        found = member_record(ctx, job, progress=progress)
         if found is None:
             return ""
         pid, record = found
         state = ctx.state_dir
         topic_id = str(getattr(job, "topic_id", "") or ctx.topic_id or "")
+        hint = PROGRESS_HINT if (progress and "coordinating" not in record and not topic_redaction(state, topic_id)) else ""
+        if not projects.memory_enabled():
+            return hint
         goal, checklist = _member_focus(record, topic_id)
         memory = [] if core_memory.enabled() else project_memory_lines(memory_view(ctx, job))
         library = [] if resumed else ["- " + line for line in project_library.index_lines(state, pid)]
-        return project_block(record.get("name"), memory, library, limit=None, goal=goal, checklist=checklist)
+        context = project_block(record.get("name"), memory, library, limit=None, goal=goal, checklist=checklist)
+        return "\n\n".join(filter(None, (context, hint)))
     except (OSError, ValueError):  # the turn goes on without it
         return ""
 

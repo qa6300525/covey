@@ -230,6 +230,8 @@ export const Conversation: React.FC<{
   placeholder: string;
   butler?: boolean;
   head?: React.ReactNode;
+  feedHeader?: React.ReactNode;
+  feedOverlay?: React.ReactNode;
   /** 输入框下面那行小字；不给就是上下文 */
   extra?: React.ReactNode;
   /** 话题页：输入框下沿的配置栏（换配置，v20） */
@@ -240,7 +242,7 @@ export const Conversation: React.FC<{
   launch?: LaunchBox | null;
   /** 大厅（T624）：管家、负责人和发到私聊的话题结论一条时间线；给 lead 时只看和这位负责人有关的部分，说的话都交给它 */
   room?: { lead?: { key: string; project: string } };
-}> = ({ topicKey, mode, who = '', placeholder, butler = false, head, extra, config, onUserScroll, launch, room }) => {
+}> = ({ topicKey, mode, who = '', placeholder, butler = false, head, feedHeader, feedOverlay, extra, config, onUserScroll, launch, room }) => {
   const desktop: boolean = useIsDesktop();
   const qc = useQueryClient();
   const { data: snap } = useSnapshot();
@@ -1284,7 +1286,8 @@ export const Conversation: React.FC<{
         </div>
       ) : null}
       {room?.lead && asking ? <AskBand q={asking} /> : null}
-      <div className="feedwrap">
+      <div className={feedOverlay ? 'feedwrap pg-covered' : 'feedwrap'}>
+        {feedHeader}
         <div
           className="feed"
           ref={box}
@@ -1494,6 +1497,7 @@ export const Conversation: React.FC<{
             <ArrowDown /> 回到最新
           </button>
         ) : null}
+        {feedOverlay ? <div className="pg-layer">{feedOverlay}</div> : null}
       </div>
       {councilModal}
       {yieldBottom && asking ? (

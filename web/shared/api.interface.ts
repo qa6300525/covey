@@ -576,6 +576,7 @@ export interface OutboxStatus {
 export type TopicKind = 'topic' | 'butler' | 'lead';
 
 export interface SnapshotProject {
+  progress_summary?: import('./projectProgress').ProgressSummary;
   key: string;
   /** Bridge 分配的固定头像名，与飞书卡片相同；旧数据可能没有。 */
   avatar?: string;

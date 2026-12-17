@@ -277,6 +277,7 @@ def mcp_config(release: Path, state_dir: Path, job_key: str, python: str, lead: 
         handed["COVEY_PROJECT_AUTOWAKE"] = cenv.get("COVEY_PROJECT_AUTOWAKE", "").strip()
     if lead and projects.enabled():
         handed[LEAD_ENV] = lead
+        handed["COVEY_PROJECT_PROGRESS"] = cenv.get("COVEY_PROJECT_PROGRESS", "").strip()
     from covey.core import web_sync
     if web_sync.primary_configured():
         handed[web_sync.ENV] = "1"

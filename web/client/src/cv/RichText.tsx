@@ -112,7 +112,7 @@ export const RichText = forwardRef<
   hint.current = placeholder;
   const focused = useRef<boolean>(false);
   const trig = (ed: Editor | null): void => {
-    if (ed) {
+    if (ed && !ed.isDestroyed) {
       cb.current.onTrigger?.(triggerOf(ed));
       cb.current.onSlashTrigger?.(slashTriggerOf(ed));
     }
@@ -128,7 +128,8 @@ export const RichText = forwardRef<
     ],
     content: value,
     contentType: 'markdown',
-    immediatelyRender: true,
+    // 懒加载期间 React 可能延后挂载，提前创建的实例会被编辑器自行释放。
+    immediatelyRender: false,
     shouldRerenderOnTransaction: false,
     editorProps: {
       attributes: { class: 'cp-rich prose max-w-none', 'aria-label': placeholder, 'aria-multiline': 'true', role: 'textbox', spellcheck: 'false' },
@@ -224,11 +225,16 @@ export const RichText = forwardRef<
   edRef.current = editor;
   // 监听编辑区实际像素高度变化（换行、自动折行、粘贴、侧栏拖宽等），零帧延迟撑开输入框
   useEffect(() => {
-    const dom: HTMLElement | undefined = editor?.view?.dom;
-    if (!dom || typeof ResizeObserver === 'undefined') return undefined;
+    if (!editor || typeof ResizeObserver === 'undefined') return undefined;
     const ro = new ResizeObserver(() => cb.current.onLayout?.());
-    ro.observe(dom);
-    return () => ro.disconnect();
+    const observe = () => {
+      ro.disconnect();
+      if (!editor.isDestroyed) ro.observe(editor.view.dom);
+    };
+    // WebKit 软键盘切换布局期间，编辑器对象仍在，视图可能已卸载。
+    editor.on('mount', observe);
+    observe();
+    return () => { editor.off('mount', observe); ro.disconnect(); };
   }, [editor]);
   // 外面换了字（发出后清空、换对话、“先问一句”清掉）：整段换掉，不触发 onChange。
   // 用 useLayoutEffect 早于父组件 Composer 的测高 layout effect 执行，避免发完长消息清空后高度滞留半屏。
@@ -238,11 +244,18 @@ export const RichText = forwardRef<
     editor.commands.setContent(value, { contentType: 'markdown', emitUpdate: false });
   }, [editor, value]);
   useEffect(() => {
-    if (!editor) return;
-    editor.view.dom.setAttribute('aria-label', placeholder);
-    editor.view.dispatch(editor.state.tr); // 让占位字重画
+    if (!editor) return undefined;
+    const refresh = () => {
+      if (editor.isDestroyed) return;
+      editor.view.dom.setAttribute('aria-label', placeholder);
+      editor.view.dispatch(editor.state.tr); // 让占位字重画
+    };
+    editor.on('mount', refresh);
+    refresh();
+    return () => { editor.off('mount', refresh); };
   }, [editor, placeholder]);
-  useImperativeHandle(ref, () => ({
+  // 实例就绪后再通知 Composer 接管焦点，避免提前消耗轻量输入框的待办操作。
+  useImperativeHandle(editor ? ref : null, () => ({
     focus: () => editor?.commands.focus('end'),
     box: () => box.current,
     // 在末尾插几个字，和打字一样走 onUpdate（“请人一起看”打一个 @）

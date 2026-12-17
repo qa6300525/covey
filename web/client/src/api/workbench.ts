@@ -413,6 +413,11 @@ export async function fetchUsage(): Promise<UsageResponse | null> {
   const res = await axiosForBackend({ url: '/api/usage', method: 'GET' });
   return (res.data as UsageResponse | null) ?? null;
 }
+export async function fetchProjectProgress(key: string): Promise<import('@shared/projectProgress').ProgressResponse> {
+  const res = await axiosForBackend({ url: `/api/projects/${encodeURIComponent(key)}/progress`, method: 'GET' });
+  return res.data as import('@shared/projectProgress').ProgressResponse;
+}
+
 export async function fetchReport(key: string): Promise<ReportResponse> {
   const res = await axiosForBackend({ url: `/api/projects/${encodeURIComponent(key)}/report`, method: 'GET' });
   return res.data as ReportResponse;

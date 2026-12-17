@@ -56,6 +56,7 @@ import {
   type TurnView,
   type SettingsAsks,
 } from '@shared/api.interface';
+import { isProgressNode, isProgressSummary, type ProgressResponse } from '@shared/projectProgress';
 import { usageFromSnapshot } from '@shared/usage';
 import { WorkbenchWakeService } from './workbench.wake.service';
 import { WorkbenchLiveService } from './workbench.live.service';
@@ -893,7 +894,7 @@ export class WorkbenchQueryService {
   async snapshot(node = ''): Promise<SnapshotResponse> {
     const [topicRes, projectRes, questionRes, states, sentinels] = await Promise.all([
       this.db.execute(sql`${SNAP_TOPICS} where ${onNode('t', node)} order by t.updated_at desc`),
-      node ? Promise.resolve([]) : this.db.execute(sql`select key, title, status, updated_at, data from projects order by updated_at desc`),
+      node ? Promise.resolve([]) : this.db.execute(sql`select key, title, status, updated_at, data - 'progress_nodes' as data from projects order by updated_at desc`),
       this.db.execute(sql`select key, topic_key, turn_key, state, data from questions q where state = 'open' and ${onNode('q', node)}`),
       this.readSnapshotStates(node),
       this.readWebSentinels(),
@@ -947,6 +948,7 @@ export class WorkbenchQueryService {
         status: p.status,
         status_reason: str(d.status_reason),
         lead_topic_key: str(d.lead_topic_key) || null,
+        ...(isProgressSummary(d.progress_summary) ? { progress_summary: d.progress_summary } : {}),
         ...(d.is_steward === true ? { is_steward: true, coordinating_count: num(d.coordinating_count) } : {}),
         ...(d.is_steward === true && Array.isArray(d.coordinating) ? { coordinating: d.coordinating.filter(isId) } : {}),
         ...(reviews ? { answered_reviews: reviews } : {}),
@@ -1464,6 +1466,31 @@ export class WorkbenchQueryService {
   }
 
   /** 专项报告：这个专项所有话题（含负责人）每一轮的起止、用时、token、预计用时，主人的话（role owner，画成菱形），加问题的提出和回答时间 */
+  async projectProgress(key: string): Promise<ProgressResponse> {
+    const result = await this.db.execute(sql`select data->'progress_summary' as summary, data->'progress_nodes' as nodes
+      from projects where key = ${key}`);
+    const raw = asRows<{ summary: unknown; nodes: unknown }>(result)[0];
+    if (!isProgressSummary(raw?.summary)) return { revision: '', nodes: [] };
+    const nodes = arr<unknown>(raw.nodes).slice(0, 240).filter(isProgressNode);
+    const revision = raw.summary.revision;
+    if (!nodes.length) return { revision, nodes: [] };
+    // A task number alone may match another machine. Bind the turn to this project, topic and primary node.
+    const pairs = JSON.stringify(nodes.map(({ topic_key, job_id }) => ({ topic_key, job_id })));
+    const found = await this.db.execute(sql`
+      select t.key, x.job_id, max(u.seq) as seq
+      from jsonb_to_recordset(${pairs}::jsonb) as x(topic_key text, job_id text)
+      join topics t on t.key = x.topic_key and t.project_key = ${key} and ${onNode('t', '')}
+      left join turns u on u.topic_key = t.key and u.data->>'job_id' = x.job_id and u.role = 'agent'
+        and ${onNode('u', '')} and ${OWN_TURN}
+      group by t.key, x.job_id`);
+    const matches = new Map(asRows<{ key: string; job_id: string; seq: unknown }>(found)
+      .map((r) => [`${r.key}:${r.job_id}`, num(r.seq)]));
+    return { revision, nodes: nodes.flatMap((n) => {
+      const seq = matches.get(`${n.topic_key}:${n.job_id}`);
+      return seq === undefined ? [] : [{ ...n, seq: seq > 0 ? seq : undefined }];
+    }) };
+  }
+
   async report(key: string): Promise<ReportResponse> {
     const [turnRes, qRes] = await Promise.all([
       this.db.execute(sql`select t.key as topic_key, t.number, t.title, coalesce(nullif(t.data->>'kind', ''), 'topic') as kind,

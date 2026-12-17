@@ -34,10 +34,13 @@ import time
 from pathlib import Path
 
 from covey.app import binding, butler_handoff, butler_topics, project_end, project_lead, steward, triage as triage_flow
+from covey.app import project_context
 from covey.app.butler_env import reply
 from covey.core import butler, memory, project_gates, project_memory, projects, topic_first, triage, turn_source
 from covey.core import project_checklist as checklist
+from covey.core import project_progress as progress
 from covey.core import project_proposals as proposals
+from covey.core.redaction import topic_redaction
 from covey.core.butler_tool_specs import ASK_MAX
 from covey.core.checkpoint import read_checkpoint
 from covey.core.jobs import checkpoint_file, find_job_record
@@ -758,6 +761,45 @@ def _member_ref(env, record, ref, where, state, chat) -> tuple[str, str]:
     return found[1].topic_id, ""
 
 
+def project_progress(env, request):
+    """Only a project's own lead may import delivery evidence or attach a decision."""
+    pid, record = lead(env, request)
+    if not progress.enabled() or "coordinating" in record:
+        return reply(False, "未开启专项进展")
+    state, args = Path(env.state_dir), request.args
+    job = find_job_record(state, request.job_key) or {}
+    topic = job.get("topic_id")
+    if not topic or record.get("lead_topic_id") != topic or topic_redaction(state, topic):
+        return reply(False, "当前负责人无法访问专项进展")
+    search = str(args.get("search") or "")[:60]
+    try:
+        if "import_job" in args:
+            active(record, "补录进展")
+            number = args["import_job"]
+            if type(number) is not int or not 0 < number < 10**18 or "choice" in args:
+                return reply(False, "请单独传入要补录的任务号")
+            source = find_job_record(state, str(number)) or {}
+            member = source.get("topic_id")
+            if (member not in record.get("threads", ()) or str(source.get("job_id")) != str(number)
+                    or source.get("chat_id") != job.get("chat_id") or source.get("status") != "done"):
+                return reply(False, "找不到本专项的已交付任务")
+            path = source.get("checkpoint_path")
+            project_context.collect_progress(state, pid, member, source, read_checkpoint(Path(path)) if path else {})
+            search = f"p{number}."
+        elif any(k in args for k in ("choice", "reason", "parents", "next")):
+            active(record, "记录取舍")
+            progress.decide(state, pid, topic, str(job["job_id"]), args, time.time())
+            search = args["id"]
+        graph = progress.view(state, projects.read_record(state, pid))
+        lines = progress.for_lead(graph, search or str(args.get("id") or ""))
+    except ValueError as exc:
+        return reply(False, str(exc))
+    if "import_job" in args and not lines:
+        return reply(False, "没有可补录的本专项证据，请核对归入时间和检查点")
+    return reply(True, "当前采用 " + (graph["current"] or "尚未确定") + "\n" + (lines or "暂无匹配的尝试"),
+                 revision=graph["revision"])
+
+
 def project_checklist(env, request):
     """The project's 目标检查表 (core/project_checklist.py, 协作 on)."""
     pid, record = lead(env, request)
@@ -983,5 +1025,5 @@ TOOLS = {"project_topic_start": project_topic_start, "project_topic_add": projec
          "project_note": project_note, "project_ask": project_ask, "project_ask_close": project_ask_close,
          "project_goal": project_goal, "project_remember": project_remember, "project_memory_revise": project_memory_revise,
          "project_style": project_style, "project_finish": project_finish, "project_answer": project_answer,
-         "project_escalate": project_escalate, "project_checklist": project_checklist,
+         "project_escalate": project_escalate, "project_checklist": project_checklist, "project_progress": project_progress,
          "project_downgrade": project_downgrade, "project_branch": project_branch}

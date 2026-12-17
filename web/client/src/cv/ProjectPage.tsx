@@ -6,6 +6,7 @@ import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { newOpId, useReport, useSnapshot } from '@client/src/hooks/use-workbench';
 import { shortTime } from '@client/src/lib/workbench-format';
 import { Conversation } from './Conversation';
+import { ProgressHome, ProgressBoard } from './ProgressHome';
 import { SessionChip } from './SessionChip';
 import ProjectRail from './ProjectRail';
 import { ToneBar } from './ProjectsPage';
@@ -140,6 +141,7 @@ const Fallback: React.FC<{ topics: SnapshotTopic[]; sel: string | undefined; des
 
 const ProjectPage: React.FC = () => {
   const { key = '' } = useParams();
+  const [progress, setProgress] = React.useState<{ project: string; id: string; view: View } | null>(null);
   const loc = useLocation();
   const desktop: boolean = useIsDesktop();
   const ui = useUi();
@@ -180,6 +182,15 @@ const ProjectPage: React.FC = () => {
   const lead: SnapshotTopic | undefined = leadOf(snap, p);
   // 电脑上右栏可一键收起，“记忆与文件”只是对话；没有负责人那一路时也没有右栏
   const view: View = asked === 'rail' && (desktop || !lead) ? 'chat' : asked;
+  const hasProgress = !!p.progress_summary;
+  const expanded = hasProgress && progress?.project === key && progress.view === view;
+  const open = (id = '') => setProgress({ project: key, id, view });
+  const close = () => setProgress(null);
+  const detail = expanded ? (
+    <Suspense fallback={<p role="status">读取进展…</p>}>
+      <ProgressBoard key={progress.id} initial={progress.id} p={p} topics={topics} close={close} standalone={view === 'graph'} />
+    </Suspense>
+  ) : null;
   const railOpen: boolean = ui.projectRail;
   const m: ProjectMetrics = metrics(rep, p, topics);
   const taken: Set<string> = stewardTakenKeys(snap.questions);
@@ -235,9 +246,11 @@ const ProjectPage: React.FC = () => {
       />
       {isHalted(p) ? <HaltBar key={p.key} p={p} /> : !desktop ? <ProjectOps key={p.key} p={p} wrap /> : null}
       {desktop ? null : <ProjectTabs base={base} view={view} mobile rail={!!lead} />}
-      {view === 'chat' && !lead && !desktop ? null : view === 'report' || view === 'rail' ? null : desktop ? <MetricBar m={m} topics={topics} taken={taken} /> : <MetricLine m={m} topics={topics} taken={taken} />}
+      {view === 'chat' && ((hasProgress && lead) || (!lead && !desktop)) ? null : view === 'report' || view === 'rail' ? null : desktop ? <MetricBar m={m} topics={topics} taken={taken} /> : <MetricLine m={m} topics={topics} taken={taken} />}
+      {view === 'graph' && hasProgress && !expanded ?
+        <button type="button" className="btn sm pg-route" onClick={() => open()}>查看版本进展</button> : null}
       <div style={{ display: 'flex', flex: 1, minHeight: 0, marginTop: desktop || view === 'report' || view === 'rail' ? 0 : 4 }}>
-        {view === 'graph' ? (
+        {view === 'graph' && expanded ? detail : view === 'graph' ? (
           <Suspense fallback={null}>
             <ProjectGraph p={p} topics={topics} lead={lead} m={m} />
           </Suspense>
@@ -255,7 +268,14 @@ const ProjectPage: React.FC = () => {
               mode="chat"
               who="负责人"
               room={{ lead: { key: lead.key, project: p.key } }}
-              head={
+              feedOverlay={detail ? <>
+                <div className="pg-return">完整进展
+                  <button type="button" className="pg-toggle" aria-expanded onClick={close}>收起并返回对话 ↑</button>
+                </div>
+                {detail}
+              </> : null}
+              feedHeader={hasProgress ? <ProgressHome key={key} p={p} topics={topics} lead={lead} taken={taken} expanded={expanded} open={open} /> : null}
+              head={hasProgress ? null : (
                 // 会话体检（v47）的胶囊在这句的右边：负责人的会话离新开还有多远
                 <div className="rm-lead-head">
                   {desktop ? (
@@ -265,7 +285,7 @@ const ProjectPage: React.FC = () => {
                   )}
                   <SessionChip topic={lead} />
                 </div>
-              }
+              )}
               placeholder={desktop ? '对负责人说一句，它会协调这个专项（同在大厅里 @ 它）' : '对负责人说一句'}
             />
             {desktop && railOpen ? <ProjectRail p={p} topics={topics} /> : null}

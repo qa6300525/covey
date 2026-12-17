@@ -379,6 +379,7 @@
 | `core/project_gates.py` | 专项问题分流的硬闸（docs/projects.md 专项的问题分流）: the words that keep a project's topic's question from the lead |
 | `core/project_library.py` | The library of a project |
 | `core/project_memory.py` | The memory of a project |
+| `core/project_progress.py` | 专项进展图的事实与取舍。话题只能追加自己的观察，负责人另记决定，按专项记录锁串行化写入。 |
 | `core/project_proposals.py` | 整理专项's records and switches: what was proposed, what the owner decided and what 整理专项 must not do again |
 | `core/projects.py` | 专项: a long job the butler hands to one lead topic (the 负责人) that dispatches and follows several member topics |
 | `core/protocol.py` | Versioned public Harness events |
