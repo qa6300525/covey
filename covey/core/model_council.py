@@ -423,16 +423,70 @@ _PURE_ID_ONLY_RE = re.compile(rf"^\s*{_COUNCIL_ID_PATTERN}\s*$")
 _QUOTED_SPAN_RE = re.compile(
     r"「([^」]*)」|『([^』]*)』|“([^”]*)”|‘([^’]*)’|\"([^\"]*)\"|`([^`]*)`"
 )
-_RESOLVE_DIRECTIVE_RE = re.compile(
-    r"(?:请|麻烦|请你|一并|直接|立刻|立即|完成|执行|进行|核查其状态并完成).{0,48}(?:讨论室.{0,48})?(?:收口|定案|终裁|结案|关闭.{0,8}讨论室)"
-    r"|(?:讨论室|多模型讨论).{0,48}(?:收口|定案|终裁|结案)"
+_CLAUSE_SPLIT_RE = re.compile(r"[。！？!?\n；;]+")
+_RESOLVE_DELEGATE_PATTERNS = (
+    # Pattern 1a: explicit execution verb ("完成/执行/做完/核查...状态并完成") governing resolution/finalization.
+    re.compile(
+        r"(?:请|请你|麻烦|帮我|帮忙|直接|立即|立刻|一并)?"
+        r"(?:完成|执行|进行|做完|一并完成|核查(?:其|多模型讨论室|多模型讨论|讨论室)?状态并完成)"
+        r"\s*(?:该场|这场|本场|上述)?(?:多模型讨论室|多模型讨论|讨论室)?\s*"
+        rf"(?:{_COUNCIL_ID_PATTERN})?\s*(?:的)?\s*"
+        r"(?:终裁定案|定案收口|终裁|定案|收口|结案)"
+    ),
+    # Pattern 1b: explicit closing verb ("请/直接/一并 + 收口/终裁/关闭") directly governing a council or council ID.
+    re.compile(
+        r"(?:请|请你|麻烦|帮我|帮忙|直接|立即|立刻|一并)"
+        r"(?:收口|终裁|定案|结案|关闭)"
+        r"\s*(?:该场|这场|本场|上述)?(?:(?:多模型讨论室|多模型讨论|讨论室)\s*)?"
+        rf"(?:{_COUNCIL_ID_PATTERN})?"
+    ),
+    # Pattern 2: council subject directly followed by an affirmative delegation imperative (no intervening negation/inspection).
+    re.compile(
+        r"(?:多模型讨论室|多模型讨论|讨论室)\s*"
+        rf"(?:{_COUNCIL_ID_PATTERN})?\s*"
+        r"(?:请你|请|直接|立即|立刻|现在|一并)"
+        r"(?:完成|执行|进行|做完)?\s*"
+        r"(?:终裁定案|定案收口|终裁|定案|收口|结案)"
+    ),
 )
+_RESOLVE_ACTION_END_RE = re.compile(r"(?:终裁定案|定案收口|终裁|定案|收口|结案|关闭(?:该场|这场|本场)?(?:多模型讨论室|多模型讨论|讨论室))")
 _RESOLVE_COUNCIL_NOUN_RE = re.compile(r"(?:多模型讨论|讨论室)")
-_RESOLVE_NON_EXEC_RE = re.compile(
-    r"(?:不要关|别关|不要收口|别收口|不执行|勿执行|暂不执行|仅校对|只校对|仅核对|只核对|只引用|仅引用|保留待决|"
-    r"仍在等你拍板|仍等你拍板|等主人拍板|交由主人拍板|请主人拍板)"
+_RESOLVE_CONFLICT_OR_HOLD_RE = re.compile(
+    r"(?:(?:不|别|勿|莫|未|暂不|先不|先别|暂缓|延后|推迟|不要|无需|不用|不必|无须|暂停|停止|禁止|切勿).{0,8}"
+    r"(?:定案|收口|终裁|结案|关闭|关掉|执行))"
+    r"|(?:(?:等|待|留给|交由|交给|由|请)(?:我|主人|用户).{0,8}(?:确认|拍板|决定|定夺|审批|回复|表态))"
+    r"|(?:(?:仍在|仍)等你拍板|保留待决)"
+    r"|(?:(?:仅|只)(?:校对|核对|查看|查阅|引用|检查|阅读|看))"
+    r"|(?:(?:是否|能否|能不能|要不要|可不可以).{0,16}(?:定案|收口|终裁|结案|关闭))"
 )
 _SYNTH_MSG_PREFIXES = ("council-synth-", "web-council-synth-")
+
+
+def _has_explicit_resolve_delegation(directive: str) -> bool:
+    """Return True only when at least one clause explicitly delegates resolving/finalizing a council
+    (rejects mere co-occurrence of a council ID and '定案', read-only inspection, questions, or conflicts)."""
+    if not directive or _RESOLVE_CONFLICT_OR_HOLD_RE.search(directive):
+        return False
+    for raw_clause in _CLAUSE_SPLIT_RE.split(directive):
+        clause = raw_clause.strip()
+        if not clause:
+            continue
+        # Require the clause to reference a council (by noun or explicit ID) AND contain an explicit delegation structure.
+        if not (_RESOLVE_COUNCIL_NOUN_RE.search(clause) or _COUNCIL_ID_RE.search(clause)):
+            continue
+        if not _RESOLVE_ACTION_END_RE.search(clause):
+            continue
+        for pat in _RESOLVE_DELEGATE_PATTERNS:
+            for m in pat.finditer(clause):
+                matched = m.group(0)
+                if not _RESOLVE_ACTION_END_RE.search(matched):
+                    continue
+                # Ensure the matched delegation is not immediately preceded by a negation/question/read-only prefix.
+                prefix = clause[max(0, m.start() - 6):m.start()]
+                if re.search(r"(?:不|别|勿|莫|未|暂|缓|免|无|非|否|看|查|检|读|问)$", prefix):
+                    continue
+                return True
+    return False
 
 
 def _strip_quoted_text(text: str) -> str:
@@ -529,9 +583,7 @@ def authorized_resolve_councils_for_turn(
     raw_text = "\n".join(part for part in (str(user_text or ""), str(prompt_text or "")) if part.strip()).strip()
     raw_named_ids = list(dict.fromkeys(_COUNCIL_ID_RE.findall(raw_text)))
     directive = _strip_quoted_text(raw_text).strip()
-    if not directive or _RESOLVE_NON_EXEC_RE.search(directive):
-        return []
-    if not _RESOLVE_DIRECTIVE_RE.search(directive):
+    if not _has_explicit_resolve_delegation(directive):
         return []
 
     # If the raw text mentions ANY council ID (even quoted or adjacent to Chinese), NEVER fall back to another council.

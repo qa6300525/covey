@@ -1483,6 +1483,71 @@ class T236CouncilResolveAndUnifiedWaitingTests(unittest.TestCase):
                     self.assertEqual(note, "")
                 self.assertEqual(core_council.load_council(state, topic, cid_ok)["status"], expect_status)
 
+    def test_t159_7540_requires_explicit_delegation_and_rejects_inspection_negation_deferral_conflict(self):
+        """Reproduces T159 #7540: co-occurrence of council ID and '定案' is insufficient; inspection, negation,
+        deferral, awaiting owner confirmation, questions, and conflicting instructions must neither authorize
+        nor allow after_runner to close even if the checkpoint forcibly fills the exact council ID."""
+        from covey.app.runs import Runs
+        from covey.core.jobs import find_job_record, upsert_job_record
+
+        cid_ok = "mc-cp-901a42bba571c107"
+        cases = [
+            # Positive cases: explicit delegation
+            (f"请完成讨论室「{cid_ok}」的定案", True, "done"),
+            (f"讨论室 {cid_ok} 请直接定案收口", True, "done"),
+            # Negative cases: inspection / negation / deferral / wait-owner / question / conflict / co-occurrence
+            (f"请查看讨论室 {cid_ok}，不要定案，等我确认。", False, "awaiting_owner"),
+            (f"讨论室 {cid_ok} 暂不定案，等我拍板。", False, "awaiting_owner"),
+            (f"看看讨论室 {cid_ok} 的定案进展", False, "awaiting_owner"),
+            (f"讨论室 {cid_ok} 的定案文档放哪了", False, "awaiting_owner"),
+            (f"讨论室 {cid_ok} 是否可以定案？", False, "awaiting_owner"),
+            (f"请完成讨论室 {cid_ok} 的定案，先暂缓等我确认。", False, "awaiting_owner"),
+        ]
+        runs_stub = SimpleNamespace(lead_turn=lambda *a: False, slim=lambda *a: False)
+
+        for idx, (text, expect_auth, expect_status) in enumerate(cases, start=1):
+            with self.subTest(case=idx, text=text), tempfile.TemporaryDirectory() as td:
+                state = Path(td)
+                chat = "oc_chat_t159_7540"
+                topic = f"a{idx:01x}" * 32
+                _make_topic_dir(state, topic, chat, title="T159-7540委托校验")
+                rec = _make_active_council(state, topic, council_id=cid_ok, status="awaiting_owner", stage="awaiting_owner")
+                rec["decide_policy"] = "on_consensus"
+                rec["owner_only_decision"] = False
+                core_council.save_council(state, topic, rec)
+
+                key = f"main-7540-{idx}"
+                ctx = SimpleNamespace(options={}, state_dir=state, topic_id=topic, device="", chat_id=chat)
+                job = SimpleNamespace(
+                    topic_id=topic,
+                    chat_id=chat,
+                    message_id=key,
+                    job_id=9300 + idx,
+                    user_text=text,
+                    prompt_text="",
+                    checkpoint_path=str(state / "checkpoints" / f"{key}.json"),
+                )
+                upsert_job_record(
+                    state, key, job_id=job.job_id, topic_id=topic, chat_id=chat, message_id=key, status="running", user_text=text
+                )
+                note = Runs._council_resolve_note(runs_stub, ctx, job)
+                saved_auth = (find_job_record(state, key) or {}).get("authorized_resolve_councils")
+                if expect_auth:
+                    self.assertIn(cid_ok, note)
+                    self.assertEqual(saved_auth, [cid_ok])
+                else:
+                    self.assertEqual(note, "")
+                    self.assertIsNone(saved_auth)
+
+                # Even if the model forcibly writes the exact cid_ok into checkpoint resolved_councils,
+                # after_runner MUST still reject closure when unauthorized.
+                cp = {"requires_user": False, "resolved_councils": [cid_ok]}
+                Path(job.checkpoint_path).parent.mkdir(parents=True, exist_ok=True)
+                write_json(Path(job.checkpoint_path), cp, ensure_ascii=False)
+                upsert_job_record(state, key, status="done", checkpoint_path=job.checkpoint_path)
+                app_council.after_runner(SimpleNamespace(runtime=SimpleNamespace(log=lambda _m: None)), job, ctx)
+                self.assertEqual(core_council.load_council(state, topic, cid_ok)["status"], expect_status)
+
     def test_awaiting_owner_does_not_block_binding_switch_while_running_still_blocks(self):
         with tempfile.TemporaryDirectory() as td:
             state = Path(td)
