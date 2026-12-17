@@ -412,7 +412,10 @@ SERVERS_OPEN, SERVERS_CLOSE = b"<mcp_servers>", b"</mcp_servers>"
 PROMPT_SNAPSHOT_MARKERS = (b"<identity>", b"<user_information>", b"<guidelines>", SERVERS_OPEN)
 GEN_ROWS = 16
 CLI_LOG_TAIL_BYTES = 65536
+CLI_LOG_HEAD_BYTES = 8192
+CLI_LOG_SCAN_LIMIT = 20
 CLI_LOG_MAX_LINES = 8
+CLI_LOG_PID_RE = re.compile(r'Starting language server process with pid\s+(\d+)\b')
 # Covey-injected MCP servers essential to a turn's role (butler/project lead or remote exec): missing mount triggers
 # one side-effect-free retry with a fresh private home.
 CRITICAL_MCP_SERVERS = frozenset({"bridge", "win_exec"})
@@ -621,21 +624,91 @@ def mcp_stderr_lines(stderr) -> list[str]:
     return found[-STDERR_LINES:]
 
 
-def cli_log_mcp_lines(home, started_at: float) -> list[str]:
-    """Best-effort redacted MCP/admin-controls error lines from agy's active ``cli.log`` written during this turn."""
+def _read_cli_log_head_tail(path: Path, size: int) -> tuple[str, str]:
+    with path.open("rb") as handle:
+        head = handle.read(CLI_LOG_HEAD_BYTES).decode("utf-8", "replace")
+        if size <= CLI_LOG_TAIL_BYTES:
+            if size <= CLI_LOG_HEAD_BYTES:
+                return head, head
+            handle.seek(0)
+            tail = handle.read(CLI_LOG_TAIL_BYTES).decode("utf-8", "replace")
+            return head, tail
+        handle.seek(size - CLI_LOG_TAIL_BYTES)
+        tail = handle.read(CLI_LOG_TAIL_BYTES).decode("utf-8", "replace")
+        return head, tail
+
+
+def _select_cli_log(home, started_at: float, *, pid: int | None = None, conversation: str = "") -> tuple[Path, str] | None:
+    """Pick the active agy CLI log for this process: prefer ``log/cli-*.log`` matching ``pid`` / ``conversation`` /
+    private home path (avoiding concurrent agy processes), then latest recent ``log/cli-*.log`` without a conflicting
+    PID, and finally fall back to ``cli.log``."""
+    cli_dir = Path(home) / ".gemini" / "antigravity-cli"
+    floor = float(started_at or 0.0) - 1.0
+    candidates: list[tuple[float, int, Path]] = []
+    log_dir = cli_dir / "log"
+    try:
+        if log_dir.is_dir():
+            with os.scandir(log_dir) as entries:
+                for entry in entries:
+                    if not (entry.name.startswith("cli-") and entry.name.endswith(".log")):
+                        continue
+                    try:
+                        st = entry.stat()
+                    except OSError:
+                        continue
+                    if st.st_mtime >= floor:
+                        candidates.append((st.st_mtime, st.st_size, Path(entry.path)))
+    except OSError:
+        pass
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    candidates = candidates[:CLI_LOG_SCAN_LIMIT]
+
+    fallback_log = cli_dir / "cli.log"
+    try:
+        st_fb = fallback_log.stat()
+        if st_fb.st_mtime >= floor:
+            candidates.append((st_fb.st_mtime, st_fb.st_size, fallback_log))
+    except OSError:
+        pass
+
+    if not candidates:
+        return None
+
+    pid_str = str(int(pid)) if isinstance(pid, int) and pid > 0 else ""
+    conv = str(conversation or "").strip() if isinstance(conversation, str) and UUID_RE.fullmatch(conversation) else ""
+    home_marker = str(Path(home)) if home else ""
+    best_unclaimed: tuple[Path, str] | None = None
+
+    for _mtime, size, path in candidates:
+        try:
+            head, tail = _read_cli_log_head_tail(path, size)
+        except OSError:
+            continue
+        pid_match = CLI_LOG_PID_RE.search(head)
+        log_pid = pid_match.group(1) if pid_match else ""
+        if pid_str and log_pid == pid_str:
+            return path, tail
+        if conv and (conv in head or conv in tail):
+            return path, tail
+        if home_marker and f"CLI app data directory: {home_marker}" in head:
+            return path, tail
+        # Never attribute a log explicitly owned by a different PID to this process.
+        if pid_str and log_pid and log_pid != pid_str:
+            continue
+        if best_unclaimed is None:
+            best_unclaimed = (path, tail)
+    return best_unclaimed
+
+
+def cli_log_mcp_lines(home, started_at: float, *, pid: int | None = None, conversation: str = "") -> list[str]:
+    """Best-effort redacted MCP/admin-controls error lines from agy's active ``log/cli-*.log`` (or ``cli.log``
+    fallback) written during this turn."""
     if not home or not started_at:
         return []
-    log_path = Path(home) / ".gemini" / "antigravity-cli" / "cli.log"
-    try:
-        st = log_path.stat()
-        if st.st_mtime < float(started_at) - 1.0:
-            return []
-        with log_path.open("rb") as handle:
-            if st.st_size > CLI_LOG_TAIL_BYTES:
-                handle.seek(st.st_size - CLI_LOG_TAIL_BYTES)
-            chunk = handle.read(CLI_LOG_TAIL_BYTES).decode("utf-8", "replace")
-    except OSError:
+    picked = _select_cli_log(home, started_at, pid=pid, conversation=conversation)
+    if picked is None:
         return []
+    _path, chunk = picked
     found = []
     for line in chunk.splitlines():
         if not line.strip() or "oauth2" in line or "Not reloading plugin MCP servers" in line:
@@ -1709,7 +1782,9 @@ class Homes:
                 missing.append(srv)
         report["missing"] = missing
         if missing or stderr_errors:
-            report["cli_log_errors"] = cli_log_mcp_lines(home_path, started_at)
+            proc = getattr(rows, "process", None)
+            proc_pid = getattr(proc, "pid", None) if proc is not None else None
+            report["cli_log_errors"] = cli_log_mcp_lines(home_path, started_at, pid=proc_pid, conversation=conversation)
         reasons = []
         if missing:
             if prompt_info["checked"] and prompt_info["has_block"] is False:
@@ -1790,8 +1865,8 @@ class StreamRows:
         index = step.get("step_index")
         if type(index) is int:
             self.root_step_indices.add(index)
-        if kind in ("subagent", "system_message"):
-            self.side_effect_tools.append(str(kind))
+        if kind == "subagent":
+            self.side_effect_tools.append("subagent")
             return
         if kind != "tool":
             return

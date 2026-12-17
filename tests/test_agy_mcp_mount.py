@@ -109,6 +109,22 @@ class PrivateHomeMcpIsolationTests(unittest.TestCase):
             self.assertTrue((own_mcp2 / "owner_srv" / "custom.json").is_file())
             self.assertEqual(home2.required_servers, ("bridge",))
 
+    def test_unlocked_private_home_does_not_clean_topic_mcp_schemas(self):
+        cfg = {"mcpServers": {"bridge": {"command": sys.executable, "args": ["-c", "pass"], "env": {}}}}
+        home1 = agy_home.PrivateHome(self.root / "state", self.root, cfg, {}, key="topic-lock-1", name_home=self.root)
+        with home1 as private1:
+            self.assertIsNotNone(home1.lock)
+            bridge_dir = private1 / ".gemini" / "antigravity-cli" / "mcp" / "bridge"
+            bridge_dir.mkdir(parents=True, exist_ok=True)
+            live_schema = bridge_dir / "topic_read.json"
+            live_schema.write_text('{"name":"topic_read"}', encoding="utf-8")
+
+            # Second concurrent PrivateHome cannot claim the topic lock (lock is None); must NOT wipe live schemas
+            home2 = agy_home.PrivateHome(self.root / "state", self.root, cfg, {}, key="topic-lock-1", name_home=self.root)
+            with home2:
+                self.assertIsNone(home2.lock)
+                self.assertTrue(live_schema.is_file())
+
 
 class LazyMcpDetectionTests(unittest.TestCase):
     def setUp(self):
@@ -196,6 +212,61 @@ class LazyMcpDetectionTests(unittest.TestCase):
             self.assertTrue(any("required MCP server bridge" in line for line in logs.output))
         finally:
             homes.close()
+
+    def test_cli_log_mcp_lines_prefers_pid_in_log_dir_and_falls_back_to_cli_log(self):
+        cli_dir = self.root / ".gemini" / "antigravity-cli"
+        log_dir = cli_dir / "log"
+        log_dir.mkdir(parents=True)
+        now = time.time()
+
+        # 1. Stale log before turn start is ignored
+        stale = log_dir / "cli-20261217_010000.log"
+        stale.write_text(
+            "I1217 01:00:00.000 1 server.go:3502] Starting language server process with pid 4242\n"
+            "W1217 01:00:10.000 1 cache.go:272] Cache(fetchAdminControls): failed: TLS handshake timeout\n",
+            encoding="utf-8",
+        )
+        os.utime(stale, (now - 120, now - 120))
+        self.assertEqual(agy_bridge.cli_log_mcp_lines(self.root, now, pid=4242), [])
+
+        # 2. Current PID log vs newer concurrent PID log: must pick exact PID, never cross-read other PID
+        ours = log_dir / "cli-20261217_120723.log"
+        ours.write_text(
+            "I1217 12:07:23.122 52 server.go:3502] Starting language server process with pid 4158718\n"
+            'W1217 12:07:33.194 260 cache.go:272] Cache(loadCodeAssistResponse): Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": net/http: TLS handshake timeout Bearer sk-secret-9999999\n'
+            "W1217 12:07:33.195 264 cache.go:272] Cache(fetchAdminControls): Singleflight refresh failed: TLS handshake timeout\n",
+            encoding="utf-8",
+        )
+        other = log_dir / "cli-20261217_120724.log"
+        other.write_text(
+            "I1217 12:07:24.000 52 server.go:3502] Starting language server process with pid 9999999\n"
+            "W1217 12:07:25.000 1 mcp_manager.go:3102] MCP server connection closed unexpectedly for other_srv: signal: terminated\n",
+            encoding="utf-8",
+        )
+        os.utime(ours, (now + 0.2, now + 0.2))
+        os.utime(other, (now + 1.0, now + 1.0))  # newer than ours!
+
+        picked = agy_bridge.cli_log_mcp_lines(self.root, now, pid=4158718)
+        self.assertTrue(any("loadCodeAssist" in l and "TLS handshake timeout" in l for l in picked))
+        self.assertTrue(any("fetchAdminControls" in l for l in picked))
+        self.assertFalse(any("other_srv" in l for l in picked))
+        self.assertFalse(any("sk-secret-9999999" in l for l in picked))
+
+        # 3. Unknown PID (no matching PID log) does NOT cross-read a log explicitly owned by another PID
+        self.assertEqual(agy_bridge.cli_log_mcp_lines(self.root, now, pid=7777777), [])
+
+        # 4. Fallback to cli.log when log/ has no matching cli-*.log
+        ours.unlink()
+        other.unlink()
+        fallback = cli_dir / "cli.log"
+        fallback.write_text(
+            "W1217 12:07:33.195 264 cache.go:272] Cache(fetchAdminControls): Singleflight refresh failed: timeout\n",
+            encoding="utf-8",
+        )
+        os.utime(fallback, (now + 0.5, now + 0.5))
+        fb_lines = agy_bridge.cli_log_mcp_lines(self.root, now, pid=4158718)
+        self.assertEqual(len(fb_lines), 1)
+        self.assertIn("fetchAdminControls", fb_lines[0])
 
 
 class SafeMcpAutoRetryAndDiagnosticsTests(unittest.TestCase):
@@ -315,6 +386,83 @@ else:
         # Progress note emitted for retry
         notes = [d["text"] for k, d in events if k == "progress_note"]
         self.assertTrue(any("漏挂必需 MCP" in n and "bridge" in n for n in notes))
+
+    def test_resumed_session_with_system_message_restart_notice_retries_and_recovers(self):
+        """Full reproduction of #7527: resumed conversation receives agy's server-restart system_message after
+        user_input, misses <mcp_servers> (with loadCodeAssist TLS timeout only in log/cli-*.log, stderr empty),
+        must NOT treat system_message as a side effect, retries once in the same conversation and recovers."""
+        # Seed pre-existing turn 1 conversation DB inside the topic store (as #7524 left for #7527)
+        topic_id = "topic-resumed-7527"
+        topic_store = agy_home.store(topic_id, self.root)
+        prev_db = topic_store / "conversations" / f"{SID}.db"
+        prev_snap = b"<identity>agy</identity><mcp_servers>\n# bridge\nLazy:\ntopic_read\n</mcp_servers>"
+        _make_conv_db(prev_db, [(0, prev_snap)], step_rows=[(0, 3, None)])
+
+        counter_file = self.root / "calls_resumed_7527.json"
+        fake_agy = _fake_agy_script(self.root / "fake_agy_7527.py", f"""
+import json, os, sqlite3, sys
+from pathlib import Path
+
+counter_path = Path({str(counter_file)!r})
+calls = json.loads(counter_path.read_text()) if counter_path.exists() else []
+calls.append({{"argv": sys.argv[1:], "stdin": sys.stdin.read(), "pid": os.getpid()}})
+counter_path.write_text(json.dumps(calls))
+attempt = len(calls)
+
+home = Path(os.environ["HOME"])
+cli_dir = home / ".gemini" / "antigravity-cli"
+db = cli_dir / "conversations" / "{SID}.db"
+con = sqlite3.connect(str(db))
+print(json.dumps({{"event": "init", "conversation_id": "{SID}"}}), flush=True)
+if attempt == 1:
+    # Write native log/cli-*.log with PID + loadCodeAssist TLS handshake timeout (stderr stays empty!)
+    log_dir = cli_dir / "log"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    (log_dir / "cli-20261217_120723.log").write_text(
+        f"I1217 12:07:23.122 52 server.go:3502] Starting language server process with pid {{os.getpid()}}\\n"
+        'W1217 12:07:33.194 260 cache.go:272] Cache(loadCodeAssistResponse): Post "https://daily-cloudcode-pa.googleapis.com/v1internal:loadCodeAssist": net/http: TLS handshake timeout\\n'
+        "W1217 12:07:33.195 264 cache.go:272] Cache(fetchAdminControls): Singleflight refresh failed: TLS handshake timeout\\n",
+        encoding="utf-8",
+    )
+    snap = b"<identity>agy</identity><user_information>linux</user_information>"
+    con.execute("INSERT OR REPLACE INTO gen_metadata VALUES (5, ?, ?)", (snap, len(snap)))
+    con.execute("INSERT OR REPLACE INTO steps VALUES (19, 4, ?)", (b'unknown tool: "call_mcp_tool"',))
+    con.execute("INSERT OR REPLACE INTO steps VALUES (22, 7, ?)", (b'server bridge is not allowed in this context',))
+    con.commit()
+    con.close()
+    # Resumed turn emits user_input -> system_message (server restart notice) -> read_file -> failed MCP calls
+    print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 12, "step_type": "user_input", "state": "DONE"}}}}), flush=True)
+    print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 13, "step_type": "system_message", "state": "DONE"}}}}), flush=True)
+    print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 15, "step_type": "tool", "tool_name": "read_file", "state": "DONE", "tool_info": {{"parameters": {{"Path": "/tmp/schema.json"}}}}}}}}), flush=True)
+    print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 19, "step_type": "tool", "tool_name": "call_mcp_tool", "state": "INVALID", "tool_info": {{"error": ""}}}}}}), flush=True)
+    print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 22, "step_type": "tool", "tool_name": "list_resources", "state": "ERROR", "tool_info": {{"error": ""}}}}}}), flush=True)
+    print(json.dumps({{"event": "result", "result": {{"conversation_id": "{SID}", "status": "SUCCESS", "response": "本轮受阻，Bridge MCP 未挂载"}}}}), flush=True)
+else:
+    snap = b"<identity>agy</identity><mcp_servers>\\n# bridge\\nLazy:\\nworkspaces_list\\nproject_topic_start\\n</mcp_servers>"
+    con.execute("INSERT OR REPLACE INTO gen_metadata VALUES (9, ?, ?)", (snap, len(snap)))
+    con.commit()
+    con.close()
+    print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 26, "step_type": "user_input", "state": "DONE"}}}}), flush=True)
+    print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 27, "step_type": "system_message", "state": "DONE"}}}}), flush=True)
+    print(json.dumps({{"event": "step_update", "step_update": {{"step_index": 28, "step_type": "tool", "tool_name": "call_mcp_tool", "state": "DONE", "tool_info": {{"parameters": {{"ServerName": "bridge", "ToolName": "workspaces_list"}}}}}}}}), flush=True)
+    print(json.dumps({{"event": "result", "result": {{"conversation_id": "{SID}", "status": "SUCCESS", "response": "已为你开启 Mac 会话"}}}}), flush=True)
+""")
+        mcp_cfg = {"mcpServers": {"bridge": {"command": sys.executable, "args": ["-c", "pass"], "env": {}}}}
+        result, events, sessions = self._run_backend(fake_agy, options={"mcp_config": mcp_cfg},
+                                                     topic_id=topic_id, session_id=SID)
+        calls = json.loads(counter_file.read_text())
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(result.outcome.status, "completed")
+        self.assertEqual(result.text, "已为你开启 Mac 会话")
+        self.assertEqual(sessions, [SID])
+
+        # Diagnostic captured loadCodeAssist / fetchAdminControls from log/cli-*.log even with empty stderr
+        failures = [d for k, d in events if k == "backend_failure"]
+        self.assertEqual(len(failures), 1)
+        self.assertEqual(failures[0]["code"], "mcp_unmounted")
+        joined = "\n".join(failures[0]["stderr"])
+        self.assertIn("loadCodeAssist", joined)
+        self.assertIn("fetchAdminControls", joined)
 
     def test_retry_respects_cap_of_one(self):
         counter_file = self.root / "calls_cap.json"

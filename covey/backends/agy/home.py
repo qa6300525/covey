@@ -449,12 +449,12 @@ class PrivateHome:
     def _clean_injected_mcp_schemas(self) -> None:
         """Clear stale per-server lazy schema directories in the topic's own ``mcp/`` before launch.
 
-        Only runs when the topic owns ``self.stored`` (protected by ``self.lock``) and only touches
-        Covey-injected servers (e.g. ``bridge``, ``win_exec``), never the owner's shared ``~/.gemini``.
-        This prevents a turn whose MCP server failed to mount from reading stale ``mcp/<server>/*.json``
-        schemas left behind by an earlier turn and mistaking them for live tools.
+        Only runs when the topic owns ``self.stored`` AND holds ``self.lock`` (never if another turn
+        holds the topic lock), and only touches Covey-injected servers (e.g. ``bridge``, ``win_exec``),
+        never the owner's shared ``~/.gemini``. This prevents a turn whose MCP server failed to mount
+        from reading stale ``mcp/<server>/*.json`` schemas left behind by an earlier turn.
         """
-        if self.stored is None or not self.required_servers:
+        if self.stored is None or self.lock is None or not self.required_servers:
             return
         mcp_root = self.stored / "mcp"
         if os.path.islink(mcp_root):
