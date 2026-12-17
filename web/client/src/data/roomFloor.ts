@@ -1,5 +1,6 @@
 import type { CollabView, RoomResponse, TurnView } from '@shared/api.interface';
 import { mergeEvents, mergeSteps } from '../hooks/turnStreamLogic';
+import { mergeRunningUsage } from '@shared/usage';
 
 /**
  * 往上翻的下界（floor）：只由首屏和往上翻取到的连续历史段决定，仅存于前端缓存、不进数据契约。
@@ -171,12 +172,17 @@ export function mergeTopicTurns(
     const old = byKey.get(t.key);
     if (old && t.status === 'running' && old.job_id && old.job_id === t.job_id) {
       if (old.status === 'done' || old.status === 'failed') continue;
-      if (old.status === 'running' && (old.live_seq ?? 0) > (t.live_seq ?? 0)) continue;
-      if (old.status === 'running' && (old.steps?.length || old.live_events?.length)) {
+      if (old.status === 'running') {
+        const usage = mergeRunningUsage(old.usage, t.usage);
+        if ((old.live_seq ?? 0) > (t.live_seq ?? 0)) {
+          if (usage) byKey.set(t.key, { ...old, usage });
+          continue;
+        }
         byKey.set(t.key, {
           ...t,
-          steps: mergeSteps(old.steps, t.steps),
-          live_events: mergeEvents(old.live_events, t.live_events),
+          ...(usage ? { usage } : {}),
+          ...(old.steps?.length ? { steps: mergeSteps(old.steps, t.steps) } : {}),
+          ...(old.live_events?.length ? { live_events: mergeEvents(old.live_events, t.live_events) } : {}),
         });
         continue;
       }

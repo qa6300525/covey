@@ -39,10 +39,28 @@ import {
   SSE_COOLDOWN_MS,
 } from '../client/src/hooks/turnStreamLogic.ts';
 import { createPollBackoffController } from '../client/src/cv/pollPlan.ts';
+import { mergeTopicTurns } from '../client/src/data/roomFloor.ts';
 import { canTopicRunningSwitch, topicRunningBlock } from '../client/src/cv/switchConfig.ts';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const readSrc = (rel) => readFileSync(join(ROOT, rel), 'utf8');
+
+test('output-only stream and late polls preserve usage until final settlement', () => {
+  const turn = { key: 't:1', seq: 1, role: 'agent', job_id: '7641', status: 'running', body: '' };
+  const full = { ...turn, live_seq: 1, usage: { input: 1643744, cache_read: 1596854, output: 4524, total: 1648268 } };
+  const { record, sseEvent } = new TurnLiveStore().ingest({
+    topic_key: 't', turn_seq: 1, job_id: '7641', live_seq: 2, metrics: { output_tokens: 6200 },
+  });
+  const expected = { ...full.usage, output: 6200, total: 1649944 };
+  assert.deepEqual(mergeLiveIntoTurn(full, record).usage, expected);
+  const page = applyLiveEventToTurns({ topic: { key: 't' }, turns: [turn] }, sseEvent).next;
+  assert.deepEqual(page.turns[0].usage, { output: 6200 });
+  const merged = mergeTopicTurns(page.turns, [full], 0);
+  assert.deepEqual(merged[0].usage, expected);
+  const partial = { ...turn, live_seq: 3, usage: { output: 4524 } };
+  assert.deepEqual(mergeTopicTurns(merged, [partial], 0)[0].usage, expected);
+  assert.deepEqual(mergeTopicTurns(merged, [{ ...full, status: 'done' }], 0)[0].usage, full.usage);
+});
 
 test('T162: polling, SSE reconnect and window rollover show each event once', () => {
   const store = new TurnLiveStore(() => 10000);

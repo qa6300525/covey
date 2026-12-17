@@ -275,14 +275,7 @@ export class WorkbenchLiveService implements OnModuleInit, OnModuleDestroy {
     if (typeof m.elapsed_s === 'number') patch.seconds = m.elapsed_s;
     if (typeof m.tps === 'number') patch.speed = m.tps;
     else if (typeof m.speed === 'number') patch.speed = m.speed;
-    if (m.output_tokens !== undefined || m.input_tokens !== undefined || m.total_tokens !== undefined) {
-      patch.usage = {
-        ...(m.input_tokens !== undefined ? { input: m.input_tokens } : {}),
-        ...(m.output_tokens !== undefined ? { output: m.output_tokens } : {}),
-        ...(m.cache_read_tokens !== undefined ? { cache_read: m.cache_read_tokens } : {}),
-        ...(m.total_tokens !== undefined ? { total: m.total_tokens } : {}),
-      };
-    }
+    // JSONB || replaces nested objects. Only full sync persists usage; live metrics may contain output alone.
     if (typeof m.context_used === 'number' && typeof m.context_limit === 'number') {
       patch.context = { used: m.context_used, limit: m.context_limit };
     }

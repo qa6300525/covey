@@ -216,10 +216,11 @@ const Figures: React.FC<{ turn: TurnView }> = ({ turn }) => {
     <div className="a-figs">
       {turn.usage ? (
         <span>
-          token {fmtTok(turn.usage.total)}
-          {turn.usage.input !== undefined ? ` · 输入 ${fmtTok(turn.usage.input)}` : ''}
-          {turn.usage.input !== undefined && turn.usage.cache_read ? `（其中缓存 ${fmtTok(turn.usage.cache_read)}）` : ''}
-          {turn.usage.output !== undefined ? ` · 输出 ${fmtTok(turn.usage.output)}` : ''}
+          {[
+            turn.usage.total !== undefined && `token ${fmtTok(turn.usage.total)}`,
+            turn.usage.input !== undefined && `输入 ${fmtTok(turn.usage.input)}${turn.usage.cache_read ? `（其中缓存 ${fmtTok(turn.usage.cache_read)}）` : ''}`,
+            turn.usage.output !== undefined && `输出 ${fmtTok(turn.usage.output)}`,
+          ].filter(Boolean).join(' · ')}
         </span>
       ) : null}
       {turn.speed ? <span>速度 {Math.round(turn.speed)} token/s</span> : null}

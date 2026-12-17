@@ -1,3 +1,4 @@
+import { mergeLiveUsage } from '@shared/usage';
 /**
  * v63 Wave 3 TurnLive 纯逻辑层（无 Nest 装饰器，可直接被 Node Type Stripping 单测加载）：
  * - TurnLiveStore：进程内热缓存、单调 live_seq/sync_seq 乱序防护、delta_text_offset 增量拼接、
@@ -337,15 +338,7 @@ export function mergeLiveIntoTurn(turn: TurnView, live: LiveTurnRecord | null | 
   const curSeq = typeof turn.live_seq === 'number' ? turn.live_seq : -1;
   if (curSeq > live.live_seq) return turn;
   const m = live.metrics;
-  const usage = (m.output_tokens !== undefined || m.input_tokens !== undefined || m.total_tokens !== undefined)
-    ? {
-        ...(turn.usage ?? {}),
-        ...(m.input_tokens !== undefined ? { input: m.input_tokens } : {}),
-        ...(m.output_tokens !== undefined ? { output: m.output_tokens } : {}),
-        ...(m.cache_read_tokens !== undefined ? { cache_read: m.cache_read_tokens } : {}),
-        ...(m.total_tokens !== undefined ? { total: m.total_tokens } : {}),
-      }
-    : turn.usage;
+  const usage = mergeLiveUsage(turn.usage, m);
   const context = (typeof m.context_used === 'number' && typeof m.context_limit === 'number')
     ? { used: m.context_used, limit: m.context_limit }
     : turn.context;

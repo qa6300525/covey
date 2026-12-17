@@ -1,6 +1,8 @@
 // v26+：Covey 推的用量快照（sync_state name='usage' 的 data）里按天的那部分（history）→ /api/usage 的 UsageResponse。
 // 纯函数，服务端用，scripts/usage.test.mjs 直接测。
 import type {
+  TokenUsage,
+  TurnLiveMetrics,
   UsageBreakdownRow,
   UsageDay,
   UsageFigures,
@@ -12,6 +14,26 @@ import type {
   UsageSliceCell,
   UsageSpan,
 } from './api.interface';
+
+// 同一运行任务的累计值可能经推送和轮询乱序到达。终态直接使用完整同步的结算值。
+export function mergeRunningUsage(prev?: TokenUsage, next?: TokenUsage): TokenUsage | undefined {
+  if (!next) return prev;
+  const usage = { ...prev };
+  for (const key of ['input', 'output', 'cache_read', 'total'] as const) {
+    const value = next[key];
+    if (value !== undefined) usage[key] = Math.max(usage[key] ?? 0, value);
+  }
+  if (usage.input !== undefined && usage.output !== undefined) usage.total = usage.input + usage.output;
+  return usage;
+}
+
+export function mergeLiveUsage(prev?: TokenUsage, metrics?: TurnLiveMetrics): TokenUsage | undefined {
+  if (!metrics || (metrics.input_tokens === undefined && metrics.output_tokens === undefined && metrics.total_tokens === undefined)) return prev;
+  return mergeRunningUsage(prev, {
+    input: metrics.input_tokens, output: metrics.output_tokens,
+    cache_read: metrics.cache_read_tokens, total: metrics.total_tokens,
+  });
+}
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/u;
 type Rec = Record<string, unknown>;

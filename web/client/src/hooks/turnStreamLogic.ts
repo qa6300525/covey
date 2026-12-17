@@ -1,3 +1,4 @@
+import { mergeLiveUsage } from '@shared/usage';
 /**
  * v63 Wave 3 浏览器端 SSE 穿透自检、熔断降级状态机与增量帧合入 TurnsResponse 纯逻辑（可直接被 Node 单测加载）。
  */
@@ -141,15 +142,7 @@ export function applyLiveEventToTurns(
   }
 
   const m = ev.metrics;
-  const nextUsage = m && (m.output_tokens !== undefined || m.input_tokens !== undefined || m.total_tokens !== undefined)
-    ? {
-        ...(existing?.usage ?? {}),
-        ...(m.input_tokens !== undefined ? { input: m.input_tokens } : {}),
-        ...(m.output_tokens !== undefined ? { output: m.output_tokens } : {}),
-        ...(m.cache_read_tokens !== undefined ? { cache_read: m.cache_read_tokens } : {}),
-        ...(m.total_tokens !== undefined ? { total: m.total_tokens } : {}),
-      }
-    : existing?.usage;
+  const nextUsage = mergeLiveUsage(existing?.usage, m);
   const nextContext = m && typeof m.context_used === 'number' && typeof m.context_limit === 'number'
     ? { used: m.context_used, limit: m.context_limit }
     : existing?.context;
