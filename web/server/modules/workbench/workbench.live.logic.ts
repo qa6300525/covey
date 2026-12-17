@@ -25,7 +25,7 @@ export const LIVE_PERSIST_INTERVAL_MS = 1500;
 export const LIVE_STATE_TTL_MS = 10 * 60_000;
 const MAX_BODY_CHARS = 64 * 1024;
 const MAX_LIVE_EVENTS = 64;
-const MAX_LIVE_STEPS = 120;
+const MAX_LIVE_STEPS = 80;
 
 export interface LiveTurnRecord {
   node: string;
@@ -70,7 +70,7 @@ function eventKey(e: LiveProcessEvent): string {
 function mergeEvents(prev: LiveProcessEvent[], incoming: LiveProcessEvent[]): LiveProcessEvent[] {
   if (!incoming.length) return prev;
   // Bridge restarts numbering at 1 when it sends the whole moving window.
-  if (incoming[0].seq === 1) return incoming.slice();
+  if (incoming[0].seq === 1 && !(prev.length > incoming.length && prev[0].ts === incoming[0].ts)) return incoming.slice();
   const out = prev.slice();
   const idx = new Map<string, number>();
   for (let i = 0; i < out.length; i += 1) idx.set(eventKey(out[i]), i);

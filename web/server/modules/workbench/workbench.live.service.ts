@@ -268,8 +268,7 @@ export class WorkbenchLiveService implements OnModuleInit, OnModuleDestroy {
       ...(rec.failover ? { failover: rec.failover } : {}),
       ...(rec.reasoning_preview ? { reasoning_preview: rec.reasoning_preview } : {}),
       ...(rec.reasoning_chars > 0 ? { reasoning_chars: rec.reasoning_chars } : {}),
-      ...(rec.events.length ? { live_events: rec.events } : {}),
-      ...(rec.steps.length ? { steps: rec.steps } : {}),
+      // A pod may only have received the latest deltas. Full sync owns the stored timeline.
       ...(rec.sync_seq > 0 ? { _sync_seq: rec.sync_seq } : {}),
     };
     const m = rec.metrics;

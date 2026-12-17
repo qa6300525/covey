@@ -280,18 +280,11 @@ const ToolBatch: React.FC<{
       <button type="button" className="pt-tools-h" onClick={() => onToggle(tools)} aria-expanded={open}>
         {open ? <ChevronDown className="pt-chev" /> : <ChevronRight className="pt-chev" />}
         {runningStep ? <i className="pt-dot run" /> : failedCount ? <i className="pt-dot fail" /> : <Terminal className="pt-hic" />}
-        {runningStep ? (
-          <span className="pt-htxt">
-            <b>正在执行</b> {runningLabel}
-            {tools.length > 1 ? <span className="t3"> · 共 {tools.length} 个工具</span> : null}
-          </span>
-        ) : (
-          <span className="pt-htxt">
-            <b>{tools.length} 个工具调用</b>
-            <span className="t3">（{summarizeKinds(tools)}）</span>
-            {failedCount ? <span className="pt-bad"> · {failedCount} 个出错</span> : null}
-          </span>
-        )}
+        <span className="pt-htxt">
+          <b>{tools.length} 个工具调用</b>
+          <span className="t3">{runningStep ? ` · 正在执行 ${runningLabel}` : `（${summarizeKinds(tools)}）`}</span>
+          {failedCount ? <span className="pt-bad"> · {failedCount} 个出错</span> : null}
+        </span>
         {totalSec >= 0.5 ? <span className="pt-dur">{fmtDur(totalSec)}</span> : null}
       </button>
       {open ? (

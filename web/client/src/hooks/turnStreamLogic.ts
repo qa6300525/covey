@@ -61,10 +61,10 @@ function eventKey(e: LiveProcessEvent): string {
   return `ts:${e.kind}:${Math.round(e.ts * 10)}:${e.text.slice(0, 24)}`;
 }
 
-function mergeEvents(prev: readonly LiveProcessEvent[] | undefined, incoming: readonly LiveProcessEvent[] | undefined): LiveProcessEvent[] | undefined {
+export function mergeEvents(prev: readonly LiveProcessEvent[] | undefined, incoming: readonly LiveProcessEvent[] | undefined): LiveProcessEvent[] | undefined {
   if (!incoming?.length) return prev ? [...prev] : undefined;
   // Bridge restarts numbering at 1 when it sends the whole moving window.
-  if (incoming[0].seq === 1) return [...incoming];
+  if (incoming[0].seq === 1 && !(prev && prev.length > incoming.length && prev[0].ts === incoming[0].ts)) return [...incoming];
   const out: LiveProcessEvent[] = prev ? [...prev] : [];
   const idx = new Map<string, number>();
   for (let i = 0; i < out.length; i += 1) idx.set(eventKey(out[i]), i);
@@ -85,7 +85,7 @@ function stepKey(s: StepView, fallbackIdx: number): string {
   return `k:${s.kind}:${s.started_at ?? fallbackIdx}:${s.label.slice(0, 32)}`;
 }
 
-function mergeSteps(prev: readonly StepView[] | undefined, incoming: readonly StepView[] | undefined): StepView[] | undefined {
+export function mergeSteps(prev: readonly StepView[] | undefined, incoming: readonly StepView[] | undefined): StepView[] | undefined {
   if (!incoming?.length) return prev ? [...prev] : undefined;
   const out: StepView[] = prev ? [...prev] : [];
   const idx = new Map<string, number>();
@@ -100,7 +100,7 @@ function mergeSteps(prev: readonly StepView[] | undefined, incoming: readonly St
       out.push(s);
     }
   }
-  return out.length > 120 ? out.slice(-120) : out;
+  return out.length > 80 ? out.slice(-80) : out;
 }
 
 export function applyLiveEventToTurns(

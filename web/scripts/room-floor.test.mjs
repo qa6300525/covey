@@ -138,6 +138,18 @@ test('仍在运行中的 running 轮次与已结束的 done 轮次在增量合�
   ]);
 });
 
+test('T287: partial running refresh preserves tool IDs and progress groups until completion', () => {
+  const steps = Array.from({ length: 18 }, (_, i) => ({ id: String(i), status: 'done' }));
+  const live_events = [1, 2, 3].map(seq => ({ seq, ts: seq, kind: 'content', text: String(seq) }));
+  const row = { ...turn('topic:2', 2), job_id: '7632', status: 'running', steps, live_events };
+  const partial = { ...row, live_seq: 2, steps: steps.slice(-2), live_events: live_events.slice(-1) };
+  const [merged] = mergeTopicTurns([row], [partial], 1);
+  assert.deepEqual(merged.steps, steps);
+  assert.deepEqual(merged.live_events, live_events);
+  const done = { ...partial, status: 'done' };
+  assert.deepEqual(mergeTopicTurns([merged], [done], 1), [done]);
+});
+
 test('话题页增量合并 mergeTopicTurns 清理已从服务端消失的幽灵 running 与 seq > after 轮次（T228）', () => {
   const prev = [
     { ...turn('t1:1', 1000, '提问'), seq: 1, status: 'done' },
