@@ -933,7 +933,21 @@ class T236CouncilResolveAndUnifiedWaitingTests(unittest.TestCase):
         tdata["project"] = projects.project_field(pid, projects.MEMBER)
         write_json(tpath, tdata, ensure_ascii=False)
 
-    def _run_after_job(self, state: Path, chat: str, topic: str, job_id: int, message_id: str, checkpoint: dict, *, status: str = "done", source: dict | None = None, final_text: str = "已定案") -> None:
+    def _run_after_job(
+        self,
+        state: Path,
+        chat: str,
+        topic: str,
+        job_id: int,
+        message_id: str,
+        checkpoint: dict,
+        *,
+        status: str = "done",
+        source: dict | None = None,
+        user_text: str = "例行任务",
+        final_text: str = "已定案",
+        authorized_resolve_councils: list[str] | None = None,
+    ) -> None:
         from covey.core.jobs import upsert_job_record
 
         cp_path = state / "checkpoints" / f"{message_id}.json"
@@ -946,13 +960,23 @@ class T236CouncilResolveAndUnifiedWaitingTests(unittest.TestCase):
             "message_id": message_id,
             "status": status,
             "checkpoint_path": str(cp_path),
+            "user_text": user_text,
             "final_text": final_text,
             "reply_summary": final_text,
         }
         if source is not None:
             fields["turn_source"] = source
+        if authorized_resolve_councils is not None:
+            fields["authorized_resolve_councils"] = list(authorized_resolve_councils)
         upsert_job_record(state, message_id, **fields)
-        job = SimpleNamespace(job_id=job_id, message_id=message_id, topic_id=topic, chat_id=chat)
+        job = SimpleNamespace(
+            job_id=job_id,
+            message_id=message_id,
+            topic_id=topic,
+            chat_id=chat,
+            user_text=user_text,
+            prompt_text=user_text,
+        )
         ctx = SimpleNamespace(state_dir=state, topic_id=topic)
         touched: list[str] = []
         gateway = SimpleNamespace(
@@ -975,7 +999,10 @@ class T236CouncilResolveAndUnifiedWaitingTests(unittest.TestCase):
             detached.after_job(gateway, app, job, ctx)
 
     def test_authorized_explicit_resolve_unifies_topic_project_board_and_is_idempotent(self):
+        from covey.app import prompts
+        from covey.app.runs import Runs
         from covey.core import board_read
+        from covey.core.jobs import upsert_job_record
 
         with tempfile.TemporaryDirectory() as td:
             state = Path(td)
@@ -985,14 +1012,61 @@ class T236CouncilResolveAndUnifiedWaitingTests(unittest.TestCase):
             pid = "projt236ok"
             with mock.patch.dict("os.environ", {"COVEY_PROJECTS": "1"}, clear=False):
                 self._setup_project_topic(state, chat, pid, lead_topic, member_topic)
-                _make_active_council(
+                c_ok = _make_active_council(
                     state,
                     member_topic,
                     council_id="mc-cp-t236-ok",
                     status="awaiting_owner",
                     stage="awaiting_owner",
                 )
+                c_ok["decide_policy"] = "on_consensus"
+                c_ok["owner_only_decision"] = False
+                core_council.save_council(state, member_topic, c_ok)
                 now = 1_800_000_000.0
+
+                # 0) Real prompt check: both fresh (resumed=False) and resumed (resumed=True) prompts carry resolved_councils protocol
+                for resumed in (False, True):
+                    fake_runs = SimpleNamespace(
+                        lead_turn=lambda *a: False,
+                        slim=lambda *a: False,
+                        _used=lambda *a: (False, False, False),
+                    )
+                    rules = Runs.checkpoint_rules(fake_runs, SimpleNamespace(options={}), SimpleNamespace(), resumed=resumed)
+                    built = prompts.bridge_rules(
+                        backend_name="Codex",
+                        workspace_name="covey",
+                        workdir=state,
+                        checkpoint=rules,
+                    )
+                    self.assertIn("resolved_councils", built)
+
+                # Real turn note check: authorized turn receives exact council_id in prompt & persists authorized_resolve_councils
+                auth_user_text = "请核查多模型讨论室状态并完成终裁定案落盘，明确下一步边界。"
+                upsert_job_record(
+                    state,
+                    "main-7452",
+                    job_id=7452,
+                    topic_id=member_topic,
+                    chat_id=chat,
+                    message_id="main-7452",
+                    status="running",
+                    user_text=auth_user_text,
+                )
+                runs_stub = SimpleNamespace(lead_turn=lambda *a: False, slim=lambda *a: False)
+                turn_note = Runs._council_resolve_note(
+                    runs_stub,
+                    SimpleNamespace(state_dir=state, topic_id=member_topic, options={}),
+                    SimpleNamespace(
+                        topic_id=member_topic,
+                        message_id="main-7452",
+                        user_text=auth_user_text,
+                        prompt_text=auth_user_text,
+                    ),
+                )
+                self.assertIn("mc-cp-t236-ok", turn_note)
+                self.assertIn("resolved_councils", turn_note)
+                self.assertEqual(read_json(state / "jobs" / "main-7452.json").get("authorized_resolve_councils"), ["mc-cp-t236-ok"])
+
                 # Before resolve: topic, project, and board_read.waits all count 1 waiting
                 waits_before = board_read.waits(state, chat, now)
                 self.assertEqual(waits_before.count(), 1)
@@ -1016,7 +1090,16 @@ class T236CouncilResolveAndUnifiedWaitingTests(unittest.TestCase):
                     "requires_user": False,
                     "resolved_councils": ["mc-cp-t236-ok"],
                 }
-                self._run_after_job(state, chat, member_topic, 7452, "main-7452", cp)
+                self._run_after_job(
+                    state,
+                    chat,
+                    member_topic,
+                    7452,
+                    "main-7452",
+                    cp,
+                    user_text=auth_user_text,
+                    authorized_resolve_councils=["mc-cp-t236-ok"],
+                )
 
                 rec = core_council.load_council(state, member_topic, "mc-cp-t236-ok")
                 self.assertEqual(rec["status"], "done")
@@ -1045,11 +1128,21 @@ class T236CouncilResolveAndUnifiedWaitingTests(unittest.TestCase):
 
                 repeat_msg = app_council.resolve_council(state, member_topic, "mc-cp-t236-ok", resolved_by_job_id="7452")
                 self.assertIn("已经结束", repeat_msg)
-                self._run_after_job(state, chat, member_topic, 7452, "main-7452", cp)
+                self._run_after_job(
+                    state,
+                    chat,
+                    member_topic,
+                    7452,
+                    "main-7452",
+                    cp,
+                    user_text=auth_user_text,
+                    authorized_resolve_councils=["mc-cp-t236-ok"],
+                )
                 ends_2 = [r for r in project_loop.receipts(state, pid) if r.get("kind") == "thread_end"]
                 self.assertEqual(len(ends_2), 1)
 
     def test_counterexamples_keep_awaiting_owner_and_do_not_hold_unrelated_receipts(self):
+        from covey.app.runs import Runs
         from covey.core import board_read
 
         with tempfile.TemporaryDirectory() as td:
@@ -1071,29 +1164,43 @@ class T236CouncilResolveAndUnifiedWaitingTests(unittest.TestCase):
                 )
                 now = 1_800_000_000.0
 
-                # 1) Unrelated done turn (no resolved_councils): keeps awaiting_owner, and emits its own thread_end (not held!)
+                # 1) Unrelated done turn (like #7463): EVEN IF model puts exact council_id into resolved_councils, system denies!
+                unrelated_text = "T230（#7461）已完结 c22 54 侧 Prefix-Replay 快筛，请做独立 0-diff 复核。"
+                runs_stub = SimpleNamespace(lead_turn=lambda *a: False, slim=lambda *a: False)
+                self.assertEqual(
+                    Runs._council_resolve_note(
+                        runs_stub,
+                        SimpleNamespace(state_dir=state, topic_id=member_topic, options={}),
+                        SimpleNamespace(topic_id=member_topic, message_id="main-7463", user_text=unrelated_text, prompt_text=unrelated_text),
+                    ),
+                    "",
+                )
                 self._run_after_job(
-                    state, chat, member_topic, 8001, "main-8001",
-                    {"phase": "例行定时巡检完成", "requires_user": False},
-                    final_text="例行巡检正常",
+                    state, chat, member_topic, 7463, "main-7463",
+                    {"phase": "c22 复核完成", "requires_user": False, "resolved_councils": ["mc-cp-keep-1"]},
+                    user_text=unrelated_text,
+                    final_text="c22 止损复核完成",
                 )
                 self.assertEqual(core_council.load_council(state, member_topic, "mc-cp-keep-1")["status"], "awaiting_owner")
                 self.assertEqual(board_read.waits(state, chat, now).count(), 1)
                 self.assertFalse(projects.read_record(state, pid).get(project_loop.COUNCIL_HELD))
                 self.assertEqual(len([r for r in project_loop.receipts(state, pid) if r.get("kind") == "thread_end"]), 1)
 
-                # 2) Reference-only turn mentioning council_id in text/phase without resolved_councils: keeps awaiting_owner
+                # 2) Reference-only reminder mentioning council_id: keeps awaiting_owner
                 self._run_after_job(
                     state, chat, member_topic, 8002, "main-8002",
-                    {"phase": "提醒：mc-cp-keep-1 仍在等你拍板", "requires_user": False},
+                    {"phase": "提醒：mc-cp-keep-1 仍在等你拍板", "requires_user": False, "resolved_councils": ["mc-cp-keep-1"]},
+                    user_text="提醒主人讨论室 mc-cp-keep-1 仍在等你拍板，不要关。",
                     final_text="讨论室 mc-cp-keep-1 仍等待主人确认路线。",
                 )
                 self.assertEqual(core_council.load_council(state, member_topic, "mc-cp-keep-1")["status"], "awaiting_owner")
 
-                # 3) Turn still requiring owner decision (requires_user=True) even with resolved_councils: keeps awaiting_owner
+                # 3) Turn still requiring owner decision (requires_user=True) even if authorized: keeps awaiting_owner
                 self._run_after_job(
                     state, chat, member_topic, 8003, "main-8003",
                     {"phase": "请主人拍板", "requires_user": True, "resolved_councils": ["mc-cp-keep-1"]},
+                    user_text="请核查讨论室 mc-cp-keep-1 状态并完成终裁定案",
+                    authorized_resolve_councils=["mc-cp-keep-1"],
                 )
                 self.assertEqual(core_council.load_council(state, member_topic, "mc-cp-keep-1")["status"], "awaiting_owner")
 
@@ -1101,6 +1208,7 @@ class T236CouncilResolveAndUnifiedWaitingTests(unittest.TestCase):
                 self._run_after_job(
                     state, chat, member_topic, 8004, "ask-8004",
                     {"phase": "只读咨询完成", "requires_user": False, "resolved_councils": ["mc-cp-keep-1"]},
+                    user_text="请核查讨论室 mc-cp-keep-1 状态并完成终裁定案",
                     source=turn_source.make(turn_source.ASK, asserted_by=turn_source.PARTY_BRIDGE, origin={"topic": member_topic}),
                 )
                 self.assertEqual(core_council.load_council(state, member_topic, "mc-cp-keep-1")["status"], "awaiting_owner")
@@ -1109,14 +1217,117 @@ class T236CouncilResolveAndUnifiedWaitingTests(unittest.TestCase):
                 self._run_after_job(
                     state, chat, other_topic, 8005, "main-8005",
                     {"phase": "其他话题完成", "requires_user": False, "resolved_councils": ["mc-cp-keep-1"]},
+                    user_text="请完成讨论室 mc-cp-keep-1 终裁定案",
                 )
                 self.assertEqual(core_council.load_council(state, member_topic, "mc-cp-keep-1")["status"], "awaiting_owner")
 
-                # 6) Running council refuses resolve_council
+                # 6) Owner-only decision council (owner_only_decision=True or decide_policy='never'): NEVER closed by model turn
+                owner_rec = _make_active_council(
+                    state, member_topic, council_id="mc-cp-owner-only", status="awaiting_owner", stage="awaiting_owner"
+                )
+                owner_rec["owner_only_decision"] = True
+                core_council.save_council(state, member_topic, owner_rec)
+                self.assertEqual(
+                    core_council.authorized_resolve_councils_for_turn(
+                        state,
+                        member_topic,
+                        user_text="请完成讨论室 mc-cp-owner-only 终裁定案收口",
+                    ),
+                    [],
+                )
+                self._run_after_job(
+                    state, chat, member_topic, 8007, "main-8007",
+                    {"phase": "尝试收口主人专决", "requires_user": False, "resolved_councils": ["mc-cp-owner-only"]},
+                    user_text="请完成讨论室 mc-cp-owner-only 终裁定案收口",
+                    authorized_resolve_councils=["mc-cp-owner-only"],
+                )
+                self.assertEqual(core_council.load_council(state, member_topic, "mc-cp-owner-only")["status"], "awaiting_owner")
+
+                # 7) Running council refuses resolve_council
                 _make_active_council(state, member_topic, council_id="mc-cp-run-1", status="running", stage="debate")
                 msg_run = app_council.resolve_council(state, member_topic, "mc-cp-run-1", resolved_by_job_id="8006")
                 self.assertIn("仍在进行中", msg_run)
                 self.assertEqual(core_council.load_council(state, member_topic, "mc-cp-run-1")["status"], "running")
+
+    def test_t159_repro_startup_reconcile_disposition_and_unhandled_preserved(self):
+        """Reproduces T159 #7526: startup reconcile while awaiting_owner never wakes lead; item-by-item disposition
+        records evidence for handled receipts without replay, emits unhandled receipts once, and stays idempotent."""
+        from covey.core.jobs import upsert_job_record
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            chat = "oc_chat_t159_reconcile"
+            lead_topic = "7a" * 32
+            member_topic = "8b" * 32
+            pid = "projt159rec"
+            cid = "mc-cp-901a42bba571c107"
+            with mock.patch.dict("os.environ", {"COVEY_PROJECTS": "1"}, clear=False):
+                self._setup_project_topic(state, chat, pid, lead_topic, member_topic)
+                _make_active_council(state, member_topic, council_id=cid, status="awaiting_owner", stage="awaiting_owner")
+
+                held_entries = []
+                for jid, key in (
+                    (7445, "main-7445"),
+                    (7452, "main-7452"),
+                    (7463, "main-7463"),
+                    (7467, "web-7467"),
+                    (7509, "main-7509"),
+                    (7599, "main-7599-unhandled"),
+                ):
+                    upsert_job_record(
+                        state,
+                        key,
+                        job_id=jid,
+                        topic_id=member_topic,
+                        chat_id=chat,
+                        message_id=key,
+                        status="done",
+                        reply_summary=f"任务 #{jid} 完成",
+                    )
+                    held_entries.append({"key": key, "topic": member_topic, "council_id": cid, "at": 1_800_000_000.0 + jid})
+                projects.update(state, pid, lambda d: d.__setitem__(project_loop.COUNCIL_HELD, list(held_entries)))
+
+                # 1) Startup reconcile BEFORE single-council close: awaiting_owner must NOT release any held receipts!
+                self.assertEqual(project_loop.release_council_ends(state, project_id=pid), 0)
+                self.assertEqual(len(project_loop.unread(state, pid)), 0)
+                self.assertEqual(len(projects.read_record(state, pid).get(project_loop.COUNCIL_HELD) or ()), 6)
+
+                # 2) Item-by-item disposition: 5 verified handled (skip with evidence), 1 unhandled (emit once)
+                handled_map = {
+                    "main-7445": "已由 #7452 终裁定案覆盖",
+                    "main-7452": "负责人已推进 c22 (#7463)",
+                    "main-7463": "主人已于 #7467 拍板路线 1",
+                    "web-7467": "负责人已推进 033636b (#7509)",
+                    "main-7509": "负责人 lead #7514 已核验 033636b 报告并转向 Harbor 外挂",
+                }
+                disp = project_loop.dispose_council_held(
+                    state,
+                    pid,
+                    topic_id=member_topic,
+                    council_id=cid,
+                    handled_keys=handled_map,
+                    emit_keys=["main-7599-unhandled"],
+                )
+                self.assertEqual(len(disp["skipped"]), 5)
+                self.assertEqual(disp["emitted"], ["main-7599-unhandled"])
+                self.assertEqual(disp["unclassified"], [])
+
+                # 3) Close council and run reconcile repeatedly: 0 extra releases, only the 1 unhandled receipt exists
+                res_msg = app_council.resolve_council(
+                    state, member_topic, cid, resolved_by_job_id="7452", resolved_by_key="main-7452", release_receipts=False
+                )
+                self.assertIn("已收口", res_msg)
+                self.assertEqual(project_loop.release_council_ends(state, project_id=pid), 0)
+                self.assertEqual(project_loop.release_council_ends(state, project_id=pid), 0)
+
+                unread_rows = project_loop.unread(state, pid)
+                self.assertEqual(len(unread_rows), 1)
+                self.assertIn("#7599", unread_rows[0]["text"])
+
+                # Evidence persisted in project record for all 5 handled + 1 emitted
+                disposed_rec = projects.read_record(state, pid).get(project_loop.COUNCIL_HELD_DISPOSED) or []
+                self.assertEqual(len(disposed_rec), 6)
+                self.assertEqual(sum(1 for x in disposed_rec if x.get("action") == "handled_skip"), 5)
 
     def test_awaiting_owner_does_not_block_binding_switch_while_running_still_blocks(self):
         with tempfile.TemporaryDirectory() as td:

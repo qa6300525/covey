@@ -2399,6 +2399,7 @@ def _chatroom_step_conclude(
             return False
         cur["status"] = "awaiting_owner"
         cur["stage"] = "awaiting_owner"
+        cur["owner_only_decision"] = bool(policy == "never" or needs_owner)
         store_mc.append_message(
             cur,
             role="moderator",
@@ -2414,7 +2415,6 @@ def _chatroom_step_conclude(
 
     if _mutate_record(state, topic_id, council_id, record, rec_lock, _enter_awaiting)[0]:
         council_shared.notify_sync(on_update)
-        _release_project_council_ends(state, topic_id)
 
 
 def _run_chatroom_council_bg(
@@ -3702,15 +3702,35 @@ def after_runner(gateway, job, ctx) -> None:
         cp = read_checkpoint(cp_path)
         resolved_ids = _extract_resolved_council_ids(cp)
         if resolved_ids and not cp.get("requires_user") and not _topic_has_open_owner_questions(state, topic_id):
+            allowed_ids = set(
+                store_mc.authorized_resolve_councils_for_turn(
+                    state,
+                    topic_id,
+                    message_id=str(record.get("message_id") or job_field(job, "message_id") or ""),
+                    user_text=str(record.get("user_text") or job_field(job, "user_text") or ""),
+                    prompt_text=str(record.get("prompt_text") or job_field(job, "prompt_text") or ""),
+                    turn_source_record=record,
+                    explicit_ids=record.get("authorized_resolve_councils"),
+                )
+            )
             env = getattr(gateway, "butler_env", None)
             touch = getattr(env, "web_touch", None) if env is not None else None
             on_update = (lambda: touch(topic_id)) if callable(touch) else None
             jid_str = str(record.get("job_id") or job_field(job, "job_id") or "")
             resolve_reason = str(cp.get("phase") or "").strip()
             for rcid in resolved_ids:
+                if rcid not in allowed_ids:
+                    gateway.runtime.log(
+                        f"checkpoint council resolve denied (not authorized for turn) topic={topic_id[-8:]} id={rcid} job=#{jid_str}"
+                    )
+                    continue
                 try:
                     existing = store_mc.load_council(state, topic_id, rcid)
-                    if not isinstance(existing, dict) or str(existing.get("topic_key") or topic_id) != topic_id:
+                    if (
+                        not isinstance(existing, dict)
+                        or str(existing.get("topic_key") or topic_id) != topic_id
+                        or store_mc.is_owner_only_decision(existing)
+                    ):
                         continue
                     res_msg = resolve_council(
                         state,

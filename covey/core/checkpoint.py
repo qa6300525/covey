@@ -107,7 +107,9 @@ CHECKPOINT_RULES = "\n".join((
     '- 多模型讨论室：主人要求在当前话题开多模型讨论室（如“开个讨论室聊聊 X”“拉几个模型讨论一下”）时，'
     '直接在本轮检查点写 council：{"prompt":"要讨论的问题（可附背景）","preset":"quick|debate|deep"} '
     '（preset 可选，默认 debate；models 可省略，由桥接器自动挑选健康异构模型；可附 focus_points 数组或 context_file 绝对路径）。'
-    '写完检查点后本轮正常结束，桥接器会自动在本话题原地拉起原生讨论室；不要转交管家（不要写 ask_butler），不要自己扮演多模型。',
+    '写完检查点后本轮正常结束，桥接器会自动在本话题原地拉起原生讨论室；不要转交管家（不要写 ask_butler），不要自己扮演多模型。'
+    '若本轮提示中系统列出了获准定案的待决讨论室编号，且你已完成该场定案、无需主人再拍板，则在检查点写 '
+    'resolved_councils：["<council_id>"] 按编号收口；无关新轮次、仅引用、主人专决或仍需主人决定时严禁填写。',
 ))
 # What only some turns use (``checkpoint_rules``): ``steps`` and ``delivery`` a turn that may run long or change code (a
 # topic's), ``show_images`` one that may have an image to show at once (a topic's; the butler's when its message is about

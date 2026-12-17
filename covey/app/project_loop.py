@@ -852,9 +852,16 @@ def hold_council_end(data, key, topic, now, *, council_id: str = "") -> None:
     data[COUNCIL_HELD] = (held + [entry])[-COUNCIL_HELD_KEPT:]
 
 
-def _council_launched_synthesis(state: Path, topic: str, held_at: float, *, council_id: str = "") -> bool:
+def _council_launched_synthesis(
+    state: Path,
+    topic: str,
+    held_at: float,
+    *,
+    council_id: str = "",
+    held_job_id: int = 0,
+) -> bool:
     """Whether the bound council (or, for legacy entries without ``council_id``, a council from this turn's window)
-    actually enqueued a main-model synthesis job."""
+    actually enqueued a main-model synthesis job, or was explicitly resolved by a closing turn at/after ``held_job_id``."""
     from covey.core import model_council as core_council
     from covey.core.jobs import topic_job_records
 
@@ -864,10 +871,20 @@ def _council_launched_synthesis(state: Path, topic: str, held_at: float, *, coun
         if not isinstance(rec, dict):
             return False
         sjid = str(rec.get("synth_job_id") or "").strip()
-        if not sjid:
+        rjid = str(rec.get("resolved_by_job_id") or "").strip()
+        if not sjid and not rjid:
             return False
         jobs = topic_job_records(state, topic)
-        return any(str(r.get("job_id") or "") == sjid for r in jobs)
+        if sjid and any(str(r.get("job_id") or "") == sjid for r in jobs):
+            return True
+        if rjid and any(str(r.get("job_id") or "") == rjid for r in jobs):
+            try:
+                rnum = int(rjid)
+            except ValueError:
+                rnum = 0
+            if not held_job_id or (rnum > 0 and held_job_id <= rnum):
+                return True
+        return False
 
     councils = core_council.list_councils(state, topic)
     if not councils:
@@ -919,9 +936,9 @@ def release_council_ends(state_dir, *, topic_id: str = "", project_id: str = "",
             continue
         cid = str(item.get("council_id") or "").strip()
         still_active = (
-            core_council.is_council_running(state, topic, cid)
+            core_council.is_council_active(state, topic, cid)
             if cid
-            else core_council.topic_council_running(state, topic)
+            else core_council.topic_council_active(state, topic)
         )
         if not still_active:
             ready_keys.add(key)
@@ -952,13 +969,118 @@ def release_council_ends(state_dir, *, topic_id: str = "", project_id: str = "",
         job = find_job_record(state, key) if key else None
         if not job:
             continue
-        if _council_launched_synthesis(state, topic, held_at, council_id=cid):
+        if _council_launched_synthesis(
+            state,
+            topic,
+            held_at,
+            council_id=cid,
+            held_job_id=int(job.get("job_id") or 0),
+        ):
             continue
         end_receipt(state, pid, topic, key, job)
         emitted += 1
         if callable(log):
             log(f"project receipt released after council ended job=#{job.get('job_id')} topic={topic[-8:]}")
     return emitted
+
+
+COUNCIL_HELD_DISPOSED = "council_held_disposed"
+COUNCIL_HELD_DISPOSED_KEPT = 64
+
+
+def dispose_council_held(
+    state_dir,
+    project_id: str,
+    *,
+    topic_id: str,
+    council_id: str,
+    handled_keys: dict[str, str] | None = None,
+    emit_keys: tuple[str, ...] | list[str] | set[str] = (),
+    log=None,
+) -> dict:
+    """Explicit item-by-item disposition of historical ``council_held`` entries bound to ``(topic_id, council_id)``.
+
+    - Entries in ``handled_keys`` (``key -> verification evidence``) are atomically removed from ``council_held`` and
+      recorded under ``council_held_disposed`` without replaying stale ``thread_end`` receipts.
+    - Entries in ``emit_keys`` are atomically removed and emitted exactly once as ``thread_end`` receipts (unhandled
+      receipts are never dropped).
+    - Any other entry currently in ``council_held`` is left untouched and reported in ``unclassified`` so newly arrived
+      items are never silently discarded.
+    """
+    state = Path(state_dir)
+    pid = str(project_id or "").strip()
+    tid = str(topic_id or "").strip()
+    cid = str(council_id or "").strip()
+    handled = {str(k).strip(): str(v).strip() for k, v in (handled_keys or {}).items() if str(k).strip()}
+    to_emit = {str(k).strip() for k in (emit_keys or ()) if str(k).strip()} - set(handled)
+
+    skipped: list[dict] = []
+    emit_items: list[dict] = []
+    unclassified: list[dict] = []
+    now = time.time()
+
+    def change(data):
+        kept = []
+        disposed = [x for x in (data.get(COUNCIL_HELD_DISPOSED) or ()) if isinstance(x, dict)]
+        disposed_keys = {str(x.get("key") or "") for x in disposed}
+        for item in data.get(COUNCIL_HELD) or ():
+            if not isinstance(item, dict):
+                continue
+            key = str(item.get("key") or "")
+            if str(item.get("topic") or "") != tid or str(item.get("council_id") or "") != cid:
+                kept.append(item)
+                continue
+            if key in handled:
+                entry = {
+                    "key": key,
+                    "topic": tid,
+                    "council_id": cid,
+                    "action": "handled_skip",
+                    "evidence": handled[key],
+                    "at": now,
+                }
+                skipped.append(entry)
+                if key not in disposed_keys:
+                    disposed.append(entry)
+                    disposed_keys.add(key)
+            elif key in to_emit:
+                emit_items.append(item)
+                if key not in disposed_keys:
+                    disposed.append({
+                        "key": key,
+                        "topic": tid,
+                        "council_id": cid,
+                        "action": "emitted",
+                        "evidence": "verified_unhandled",
+                        "at": now,
+                    })
+                    disposed_keys.add(key)
+            else:
+                kept.append(item)
+                unclassified.append(item)
+        if kept:
+            data[COUNCIL_HELD] = kept
+        else:
+            data.pop(COUNCIL_HELD, None)
+        if disposed:
+            data[COUNCIL_HELD_DISPOSED] = disposed[-COUNCIL_HELD_DISPOSED_KEPT:]
+
+    projects.update(state, pid, change)
+    emitted: list[str] = []
+    for item in emit_items:
+        key = str(item.get("key") or "")
+        job = find_job_record(state, key) if key else None
+        if not job:
+            continue
+        end_receipt(state, pid, tid, key, job)
+        emitted.append(key)
+        if callable(log):
+            log(f"project receipt emitted during council_held disposition job=#{job.get('job_id')} topic={tid[-8:]}")
+    return {
+        "skipped": [x["key"] for x in skipped],
+        "emitted": emitted,
+        "unclassified": [str(x.get("key") or "") for x in unclassified],
+    }
 
 
 def relayed_to_owner(state_dir, key) -> bool:

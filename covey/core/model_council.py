@@ -4,7 +4,9 @@ Pure data and atomic JSON persistence; no model invocation or network call lives
 """
 from __future__ import annotations
 
+import json
 import os
+import re
 import threading
 import time
 from pathlib import Path
@@ -411,6 +413,111 @@ def awaiting_owner_councils(state_dir: Path | str, *, chat_id: str = "") -> dict
     except OSError:
         return found
     return found
+
+
+_RESOLVE_INTENT_RE = re.compile(
+    r"(收口|定案|终裁|结案|核查其状态并完成|完成.{0,12}(定案|终裁|收口)|关闭.{0,8}讨论室)"
+)
+_RESOLVE_COUNCIL_NOUN_RE = re.compile(r"(多模型讨论|讨论室)")
+_RESOLVE_DENY_RE = re.compile(
+    r"(不要关|别关|不要收口|别收口|保留待决|仍在等你拍板|仍等你拍板|等主人拍板|交由主人拍板|请主人拍板)"
+)
+_SYNTH_MSG_PREFIXES = ("council-synth-", "web-council-synth-")
+
+
+def is_owner_only_decision(record: dict[str, Any] | None) -> bool:
+    """Whether an ``awaiting_owner`` council requires an explicit owner decision and must never be closed by a model turn."""
+    if not isinstance(record, dict):
+        return False
+    flag = record.get("owner_only_decision")
+    if isinstance(flag, bool):
+        return flag
+    if str(record.get("decide_policy") or "").strip().lower() == "never":
+        return True
+    for msg in reversed(record.get("messages") or ()):
+        if isinstance(msg, dict) and msg.get("role") == "moderator" and msg.get("stage") == "awaiting_owner":
+            if "需你拍板的核心分歧" in str(msg.get("body") or ""):
+                return True
+            break
+    return False
+
+
+def authorized_resolve_councils_for_turn(
+    state_dir: Path | str,
+    topic_id: str,
+    *,
+    message_id: str = "",
+    user_text: str = "",
+    prompt_text: str = "",
+    turn_source_record: dict[str, Any] | None = None,
+    explicit_ids: Any = None,
+) -> list[str]:
+    """System-verified list of ``awaiting_owner`` council IDs that this turn is authorized to resolve.
+
+    Never trusts model-generated checkpoint fields alone; excludes owner-only decisions, read-only turns,
+    reference-only reminders, and unrelated turns."""
+    tid = str(topic_id or "").strip()
+    if not tid:
+        return []
+    if turn_source_record is not None:
+        from covey.core import turn_source
+
+        behavior = turn_source.behavior(turn_source_record)
+        if not behavior.own_delivery or behavior.read_only:
+            return []
+    candidates = [
+        row
+        for row in list_councils(state_dir, tid)
+        if row.get("status") == "awaiting_owner"
+        and str(row.get("id") or "").strip()
+        and not is_owner_only_decision(row)
+    ]
+    if not candidates:
+        return []
+    by_id = {str(row["id"]).strip(): row for row in candidates}
+
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(cid: str) -> None:
+        if cid in by_id and cid not in seen:
+            seen.add(cid)
+            out.append(cid)
+
+    mid = str(message_id or "").strip()
+    for pref in _SYNTH_MSG_PREFIXES:
+        if mid.startswith(pref):
+            _add(mid[len(pref):])
+
+    if isinstance(explicit_ids, (list, tuple, set)):
+        for item in explicit_ids:
+            cid = str(item or "").strip()
+            if cid:
+                _add(cid)
+
+    text = "\n".join(part for part in (str(user_text or ""), str(prompt_text or "")) if part.strip()).strip()
+    if text and _RESOLVE_INTENT_RE.search(text) and not _RESOLVE_DENY_RE.search(text):
+        mentioned = [cid for cid in by_id if cid in text]
+        if mentioned:
+            for cid in mentioned:
+                _add(cid)
+        elif len(by_id) == 1 and _RESOLVE_COUNCIL_NOUN_RE.search(text):
+            _add(next(iter(by_id)))
+    return out
+
+
+def council_resolve_note(authorized_ids: list[str]) -> str:
+    """Turn prompt note listing the exact council IDs authorized for resolution in this turn."""
+    ids = [str(cid or "").strip() for cid in authorized_ids if str(cid or "").strip()]
+    if not ids:
+        return ""
+    joined = "、".join(ids)
+    example = json.dumps(ids, ensure_ascii=False)
+    return (
+        f"本轮系统获准定案的多模型讨论室：{joined}。"
+        f"若你本轮已完成该场定案且无需主人再拍板，在检查点写 \"resolved_councils\": {example} 按编号收口；"
+        "若仅引用讨论内容或仍需主人决定，不要填写 resolved_councils。"
+    )
 
 
 def active_council_ids(state_dir: Path | str, topic_id: str) -> list[str]:

@@ -1028,7 +1028,7 @@ class Runs:
         shown = devices.device_checkpoint_path(ctx, job.checkpoint_path) if ctx.device else ""
         return ("\n\n" + checkpoint_note(Path(job.checkpoint_path), prior, shown=shown) + self._gist_note(ctx, job)
                 + self._revisit_note(ctx, job) + self._ask_note(ctx, job) + self._collab_note(ctx, job)
-                + self._criteria_note(ctx, job) + self._images_note(ctx, job))
+                + self._council_resolve_note(ctx, job) + self._criteria_note(ctx, job) + self._images_note(ctx, job))
 
     def _dead_subagents(self, ctx: BridgeContext, job: ReplyJob) -> dict | None:
         """What the subagents of the topic's last ended task delivered (app/subagent_recovery.py), when that task failed
@@ -1073,6 +1073,38 @@ class Runs:
         except (OSError, ValueError, AttributeError):
             return ""
         return "\n\n" + context_full(last) if context_full(last) else ""
+
+    def _council_resolve_note(self, ctx: BridgeContext, job: ReplyJob) -> str:
+        """System-authorized ``resolved_councils`` prompt note: lists awaiting_owner council IDs this turn is
+        authorized to close, persists ``authorized_resolve_councils`` onto the job record, and stays empty for
+        unrelated, reference-only, read-only, or owner-only-decision turns."""
+        if ctx.options.get(TOOL_LIMIT) == CONSULT or self.lead_turn(ctx, job) or self.slim(ctx, job):
+            return ""
+        topic = str(getattr(job, "topic_id", "") or ctx.topic_id or "").strip()
+        if not topic or not getattr(ctx, "state_dir", None):
+            return ""
+        from covey.core import model_council as core_council
+        from covey.core.jobs import find_job_record
+
+        rec = find_job_record(ctx.state_dir, job.message_id) if getattr(job, "message_id", "") else None
+        allowed = core_council.authorized_resolve_councils_for_turn(
+            ctx.state_dir,
+            topic,
+            message_id=str(getattr(job, "message_id", "") or ""),
+            user_text=str(getattr(job, "user_text", "") or ""),
+            prompt_text=str(getattr(job, "prompt_text", "") or ""),
+            turn_source_record=rec,
+            explicit_ids=(rec or {}).get("authorized_resolve_councils"),
+        )
+        if not allowed:
+            return ""
+        if isinstance(rec, dict) and rec.get("authorized_resolve_councils") != allowed:
+            try:
+                upsert_job_record(ctx.state_dir, job.message_id, authorized_resolve_councils=allowed)
+            except OSError:
+                pass
+        note = core_council.council_resolve_note(allowed)
+        return "\n\n" + note if note else ""
 
     @staticmethod
     def _criteria_note(ctx: BridgeContext, job: ReplyJob) -> str:
