@@ -911,5 +911,229 @@ class U5ActiveCouncilGatesTests(unittest.TestCase):
                 self.assertFalse(projects.read_record(state, pid).get(project_loop.COUNCIL_HELD))
 
 
+class T236CouncilResolveAndUnifiedWaitingTests(unittest.TestCase):
+    def _setup_project_topic(self, state: Path, chat: str, pid: str, lead_topic: str, member_topic: str) -> None:
+        _make_topic_dir(state, lead_topic, chat, title="专项负责人")
+        _make_topic_dir(state, member_topic, chat, title="T236台账归因")
+        projects.create(
+            state,
+            {
+                "id": pid,
+                "name": "测试专项",
+                "chat_id": chat,
+                "lead_topic_id": lead_topic,
+                "lead_root_id": "om_lead_root_t236",
+                "goal": "验证讨论室显式收口与计数统一",
+                "status": projects.ACTIVE,
+                "threads": [member_topic],
+            },
+        )
+        tpath = state / "topics" / member_topic / "topic.json"
+        tdata = read_json(tpath)
+        tdata["project"] = projects.project_field(pid, projects.MEMBER)
+        write_json(tpath, tdata, ensure_ascii=False)
+
+    def _run_after_job(self, state: Path, chat: str, topic: str, job_id: int, message_id: str, checkpoint: dict, *, status: str = "done", source: dict | None = None, final_text: str = "已定案") -> None:
+        from covey.core.jobs import upsert_job_record
+
+        cp_path = state / "checkpoints" / f"{message_id}.json"
+        cp_path.parent.mkdir(parents=True, exist_ok=True)
+        write_json(cp_path, checkpoint, ensure_ascii=False)
+        fields = {
+            "job_id": job_id,
+            "topic_id": topic,
+            "chat_id": chat,
+            "message_id": message_id,
+            "status": status,
+            "checkpoint_path": str(cp_path),
+            "final_text": final_text,
+            "reply_summary": final_text,
+        }
+        if source is not None:
+            fields["turn_source"] = source
+        upsert_job_record(state, message_id, **fields)
+        job = SimpleNamespace(job_id=job_id, message_id=message_id, topic_id=topic, chat_id=chat)
+        ctx = SimpleNamespace(state_dir=state, topic_id=topic)
+        touched: list[str] = []
+        gateway = SimpleNamespace(
+            runtime=SimpleNamespace(in_runner=False, log=lambda m: None),
+            butler_env=SimpleNamespace(web_touch=lambda tid: touched.append(tid)),
+            topics=SimpleNamespace(apps={}, default="codex"),
+            collab=None,
+            council_after=lambda gw, j, c: app_council.after_runner(gw, j, c),
+        )
+        app = SimpleNamespace(messenger=None)
+        with (
+            mock.patch.object(detached.knowledge_collect, "collect"),
+            mock.patch.object(detached.memory_collect, "collect"),
+            mock.patch.object(detached.owner_send, "collect"),
+            mock.patch.object(detached.butler_asks, "collect"),
+            mock.patch.object(detached.butler_asks, "answered"),
+            mock.patch.object(detached.butler_relay, "after_runner"),
+            mock.patch.object(project_loop.project_context, "turn_to_library"),
+        ):
+            detached.after_job(gateway, app, job, ctx)
+
+    def test_authorized_explicit_resolve_unifies_topic_project_board_and_is_idempotent(self):
+        from covey.core import board_read
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            chat = "oc_chat_t236_ok"
+            lead_topic = "a1" * 32
+            member_topic = "b2" * 32
+            pid = "projt236ok"
+            with mock.patch.dict("os.environ", {"COVEY_PROJECTS": "1"}, clear=False):
+                self._setup_project_topic(state, chat, pid, lead_topic, member_topic)
+                _make_active_council(
+                    state,
+                    member_topic,
+                    council_id="mc-cp-t236-ok",
+                    status="awaiting_owner",
+                    stage="awaiting_owner",
+                )
+                now = 1_800_000_000.0
+                # Before resolve: topic, project, and board_read.waits all count 1 waiting
+                waits_before = board_read.waits(state, chat, now)
+                self.assertEqual(waits_before.count(), 1)
+                self.assertEqual(waits_before.all[0].kind, "council")
+                self.assertEqual(waits_before.all[0].topic, member_topic)
+
+                collector = web_collect.Collector(
+                    SimpleNamespace(state_dir=state, topics=SimpleNamespace(apps={}, default="codex"))
+                )
+                collector.look_inputs(state, chat)
+                items_before = collector.topic_items(state, chat, member_topic, [], now=now)
+                t_before = next(it for it in items_before if it.get("type") == "topic" and it.get("key") == member_topic)
+                self.assertEqual(t_before["data"]["state"], "等你")
+                self.assertEqual(t_before["data"]["tone"], "waiting")
+                p_word_before, _ = collector.project_state(projects.read_record(state, pid), [lead_topic, member_topic], state=state)
+                self.assertEqual(p_word_before, "等你")
+
+                # Real entrypoint: authorized done turn explicitly resolves by council_id
+                cp = {
+                    "phase": "讨论室终裁定案已完成",
+                    "requires_user": False,
+                    "resolved_councils": ["mc-cp-t236-ok"],
+                }
+                self._run_after_job(state, chat, member_topic, 7452, "main-7452", cp)
+
+                rec = core_council.load_council(state, member_topic, "mc-cp-t236-ok")
+                self.assertEqual(rec["status"], "done")
+                self.assertEqual(rec["stage"], "done")
+                self.assertEqual(rec.get("resolved_by_job_id"), "7452")
+                self.assertTrue(rec.get("ended_at"))
+
+                # After resolve: topic, project, and board_read.waits all return to 0 waiting
+                self.assertEqual(board_read.waits(state, chat, now).count(), 0)
+                records = [read_json(state / "jobs" / "main-7452.json")]
+                collector2 = web_collect.Collector(
+                    SimpleNamespace(state_dir=state, topics=SimpleNamespace(apps={}, default="codex"))
+                )
+                collector2.look_inputs(state, chat)
+                items_after = collector2.topic_items(state, chat, member_topic, records, now=now)
+                t_after = next(it for it in items_after if it.get("type") == "topic" and it.get("key") == member_topic)
+                self.assertEqual(t_after["data"]["state"], "做完")
+                self.assertEqual(t_after["data"]["tone"], "done")
+                p_word_after, _ = collector2.project_state(projects.read_record(state, pid), [lead_topic, member_topic], state=state)
+                self.assertEqual(p_word_after, "在做")
+
+                # Exactly 1 thread_end receipt, 0 council_held; repeated resolve & after_job stay strictly idempotent
+                ends_1 = [r for r in project_loop.receipts(state, pid) if r.get("kind") == "thread_end"]
+                self.assertEqual(len(ends_1), 1)
+                self.assertFalse(projects.read_record(state, pid).get(project_loop.COUNCIL_HELD))
+
+                repeat_msg = app_council.resolve_council(state, member_topic, "mc-cp-t236-ok", resolved_by_job_id="7452")
+                self.assertIn("已经结束", repeat_msg)
+                self._run_after_job(state, chat, member_topic, 7452, "main-7452", cp)
+                ends_2 = [r for r in project_loop.receipts(state, pid) if r.get("kind") == "thread_end"]
+                self.assertEqual(len(ends_2), 1)
+
+    def test_counterexamples_keep_awaiting_owner_and_do_not_hold_unrelated_receipts(self):
+        from covey.core import board_read
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            chat = "oc_chat_t236_ce"
+            lead_topic = "c3" * 32
+            member_topic = "d4" * 32
+            other_topic = "e5" * 32
+            pid = "projt236ce"
+            with mock.patch.dict("os.environ", {"COVEY_PROJECTS": "1"}, clear=False):
+                self._setup_project_topic(state, chat, pid, lead_topic, member_topic)
+                _make_topic_dir(state, other_topic, chat, title="其他话题")
+                _make_active_council(
+                    state,
+                    member_topic,
+                    council_id="mc-cp-keep-1",
+                    status="awaiting_owner",
+                    stage="awaiting_owner",
+                )
+                now = 1_800_000_000.0
+
+                # 1) Unrelated done turn (no resolved_councils): keeps awaiting_owner, and emits its own thread_end (not held!)
+                self._run_after_job(
+                    state, chat, member_topic, 8001, "main-8001",
+                    {"phase": "例行定时巡检完成", "requires_user": False},
+                    final_text="例行巡检正常",
+                )
+                self.assertEqual(core_council.load_council(state, member_topic, "mc-cp-keep-1")["status"], "awaiting_owner")
+                self.assertEqual(board_read.waits(state, chat, now).count(), 1)
+                self.assertFalse(projects.read_record(state, pid).get(project_loop.COUNCIL_HELD))
+                self.assertEqual(len([r for r in project_loop.receipts(state, pid) if r.get("kind") == "thread_end"]), 1)
+
+                # 2) Reference-only turn mentioning council_id in text/phase without resolved_councils: keeps awaiting_owner
+                self._run_after_job(
+                    state, chat, member_topic, 8002, "main-8002",
+                    {"phase": "提醒：mc-cp-keep-1 仍在等你拍板", "requires_user": False},
+                    final_text="讨论室 mc-cp-keep-1 仍等待主人确认路线。",
+                )
+                self.assertEqual(core_council.load_council(state, member_topic, "mc-cp-keep-1")["status"], "awaiting_owner")
+
+                # 3) Turn still requiring owner decision (requires_user=True) even with resolved_councils: keeps awaiting_owner
+                self._run_after_job(
+                    state, chat, member_topic, 8003, "main-8003",
+                    {"phase": "请主人拍板", "requires_user": True, "resolved_councils": ["mc-cp-keep-1"]},
+                )
+                self.assertEqual(core_council.load_council(state, member_topic, "mc-cp-keep-1")["status"], "awaiting_owner")
+
+                # 4) Unauthorized read-only consult turn with resolved_councils: keeps awaiting_owner
+                self._run_after_job(
+                    state, chat, member_topic, 8004, "ask-8004",
+                    {"phase": "只读咨询完成", "requires_user": False, "resolved_councils": ["mc-cp-keep-1"]},
+                    source=turn_source.make(turn_source.ASK, asserted_by=turn_source.PARTY_BRIDGE, origin={"topic": member_topic}),
+                )
+                self.assertEqual(core_council.load_council(state, member_topic, "mc-cp-keep-1")["status"], "awaiting_owner")
+
+                # 5) Cross-topic resolved_councils targeting another topic's council_id: keeps awaiting_owner
+                self._run_after_job(
+                    state, chat, other_topic, 8005, "main-8005",
+                    {"phase": "其他话题完成", "requires_user": False, "resolved_councils": ["mc-cp-keep-1"]},
+                )
+                self.assertEqual(core_council.load_council(state, member_topic, "mc-cp-keep-1")["status"], "awaiting_owner")
+
+                # 6) Running council refuses resolve_council
+                _make_active_council(state, member_topic, council_id="mc-cp-run-1", status="running", stage="debate")
+                msg_run = app_council.resolve_council(state, member_topic, "mc-cp-run-1", resolved_by_job_id="8006")
+                self.assertIn("仍在进行中", msg_run)
+                self.assertEqual(core_council.load_council(state, member_topic, "mc-cp-run-1")["status"], "running")
+
+    def test_awaiting_owner_does_not_block_binding_switch_while_running_still_blocks(self):
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            chat = "oc_chat_switch_await"
+            topic = "f6" * 32
+            _make_topic_dir(state, topic, chat)
+            _make_active_council(state, topic, council_id="mc-await-sw", status="awaiting_owner", stage="awaiting_owner")
+            ctx = SimpleNamespace(state_dir=state, topic_id=topic, history_path=state / "topics" / topic / "history.jsonl")
+            topics_obj = SimpleNamespace(
+                apps={},
+                runtime=SimpleNamespace(jobs=SimpleNamespace(in_topic=lambda tid: False)),
+            )
+            self.assertEqual(binding.busy_reason(topics_obj, ctx, chat), "")
+            _make_active_council(state, topic, council_id="mc-run-sw", status="running", stage="opening")
+            self.assertIn("多模型讨论", binding.busy_reason(topics_obj, ctx, chat))
+
+
 if __name__ == "__main__":
     unittest.main()

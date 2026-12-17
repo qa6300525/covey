@@ -548,7 +548,11 @@ def snapshot_groups(ctx, chat, now) -> dict:
             label, title = topic_words(state, topic)
         else:  # The butler's own or a lead's question at the top level: its speaker, no T number.
             label, title = board_read.speaker_of(state, topic, chat) or "管家", ""
-        ask = turn_words.ask_words(wait.record) if wait.kind == "question" else turn_words.START_LINE
+        ask = (
+            turn_words.ask_words(wait.record)
+            if wait.kind == "question"
+            else ("讨论室等你插话或决断" if wait.kind == "council" else turn_words.START_LINE)
+        )
         waiting.setdefault(topic, line(label, f"{title}：{ask}" if title else ask))
     jobs = sorted((record for record in read.jobs if record.get("status") in RUNNING),
                   key=lambda record: int(record.get("job_id") or 0))

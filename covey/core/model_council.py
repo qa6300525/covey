@@ -23,6 +23,7 @@ CONTEXT_FILE_CHARS = 48000
 MAX_MESSAGES = 80
 MODES = ("classic", "chatroom")
 ACTIVE_STATUSES = ("running", "awaiting_owner", "synthesizing")
+RUNNING_STATUSES = ("running", "synthesizing")
 ANGLES = ("balanced", "critique", "architecture")
 ANGLE_LABELS = {
     "balanced": "均等评审",
@@ -318,12 +319,12 @@ def active_topic_ids(state_dir: Path | str) -> set[str]:
     return active
 
 
-def _record_is_active(state: Path, topic_id: str, data: dict[str, Any], jobs_holder: list[list[dict[str, Any]] | None]) -> bool:
+def _record_is_running(state: Path, topic_id: str, data: dict[str, Any], jobs_holder: list[list[dict[str, Any]] | None]) -> bool:
     from covey.core.jobs import topic_job_records
     from covey.core.statuses import RUNNING
 
     st = data.get("status")
-    if st in ("running", "awaiting_owner"):
+    if st == "running":
         return True
     if st == "synthesizing":
         sjid = str(data.get("synth_job_id") or "")
@@ -335,6 +336,81 @@ def _record_is_active(state: Path, topic_id: str, data: dict[str, Any], jobs_hol
         if sjob is None or sjob.get("status") in RUNNING:
             return True
     return False
+
+
+def _record_is_active(state: Path, topic_id: str, data: dict[str, Any], jobs_holder: list[list[dict[str, Any]] | None]) -> bool:
+    if data.get("status") == "awaiting_owner":
+        return True
+    return _record_is_running(state, topic_id, data, jobs_holder)
+
+
+def running_council_ids(state_dir: Path | str, topic_id: str) -> list[str]:
+    """Return council IDs for ``topic_id`` that are actively executing or synthesizing (excludes ``awaiting_owner``)."""
+    tid = str(topic_id or "").strip()
+    if not tid:
+        return []
+    rows = list_councils(state_dir, tid)
+    if not rows:
+        return []
+    state = Path(state_dir)
+    jobs_holder: list[list[dict[str, Any]] | None] = [None]
+    out: list[str] = []
+    for data in rows:
+        cid = str(data.get("id") or "").strip()
+        if cid and _record_is_running(state, tid, data, jobs_holder):
+            out.append(cid)
+    return out
+
+
+def is_council_running(state_dir: Path | str, topic_id: str, council_id: str) -> bool:
+    """Whether one specific council ``council_id`` in ``topic_id`` is actively running or synthesizing."""
+    tid = str(topic_id or "").strip()
+    cid = str(council_id or "").strip()
+    if not tid or not cid:
+        return False
+    data = load_council(state_dir, tid, cid)
+    if not isinstance(data, dict):
+        return False
+    jobs_holder: list[list[dict[str, Any]] | None] = [None]
+    return _record_is_running(Path(state_dir), tid, data, jobs_holder)
+
+
+def topic_council_running(state_dir: Path | str, topic_id: str) -> bool:
+    """Whether ``topic_id`` currently has a multi-model council actively executing or synthesizing."""
+    return bool(running_council_ids(state_dir, topic_id))
+
+
+def awaiting_owner_councils(state_dir: Path | str, *, chat_id: str = "") -> dict[str, dict[str, Any]]:
+    """Return ``topic_id -> newest awaiting_owner council record`` for ``chat_id`` (excluding retired topics)."""
+    state = Path(state_dir)
+    topics_root = state / "topics"
+    found: dict[str, dict[str, Any]] = {}
+    try:
+        with os.scandir(topics_root) as it:
+            for entry in it:
+                if not entry.is_dir(follow_symlinks=False):
+                    continue
+                cdir = Path(entry.path) / FOLDER
+                if not cdir.is_dir():
+                    continue
+                topic_id = entry.name
+                rows = list_councils(state, topic_id)
+                waiting = [row for row in rows if row.get("status") == "awaiting_owner"]
+                if not waiting:
+                    continue
+                tdata = read_object(Path(entry.path) / "topic.json")
+                if tdata.get("retired"):
+                    continue
+                if chat_id and tdata.get("chat_id") != chat_id:
+                    continue
+                newest = max(
+                    waiting,
+                    key=lambda row: (float(row.get("updated_at") or 0.0), float(row.get("created_at") or 0.0)),
+                )
+                found[topic_id] = newest
+    except OSError:
+        return found
+    return found
 
 
 def active_council_ids(state_dir: Path | str, topic_id: str) -> list[str]:

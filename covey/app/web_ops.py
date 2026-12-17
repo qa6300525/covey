@@ -2029,8 +2029,8 @@ class Ops:
                 continue
             if self.subagents_hold(topic):
                 continue  # Its @-model subagents run or have not handed over yet: the queue goes after their handover.
-            if core_council.topic_council_active(state, topic):
-                continue  # Hold queued inputs while a multi-model council is active in this topic.
+            if core_council.topic_council_running(state, topic):
+                continue  # Hold queued inputs while a multi-model council is actively running or synthesizing.
             with resource_lock("web-ended-topic", f"{Path(state).resolve()}:{chat}:{topic}"):
                 topic_jobs = self.runtime.jobs.topic_jobs(topic, chat)
                 if any(job_stage(j) != "ended" for j in topic_jobs):

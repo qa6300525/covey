@@ -290,6 +290,10 @@ def collect(state, chat, slot, since, now, *, board=False, asked=False):
             waiting.append({**row(topic, turn_words.DIGEST_START, took), "kind": "start", "card": wait.card,
                             "line": turn_words.START_LINE, "meta": [waited]})
             continue
+        if wait.kind == "council":
+            waiting.append({**row(topic, f"{turn_words.BOARD['waiting']}：多模型讨论等你决断", took), "kind": "council", "card": wait.card,
+                            "line": "讨论室等你插话或决断", "meta": [waited]})
+            continue
         ask = turn_words.ask_words(record)
         base = row(topic, f"{turn_words.BOARD['waiting']}：{ask}" if ask else turn_words.BOARD["waiting"], took)
         line = (f"要你定：{phase_of(newest.get(topic))}" if phase_of(newest.get(topic)) else

@@ -88,7 +88,7 @@ def busy_reason(topics, ctx, chat, action="确认更换"):
         if projects.is_lead_topic(Path(ctx.state_dir), ctx.topic_id, chat or None):
             return "负责人还有一轮在排队或在做，等它做完再" + action
         return "本话题还有任务在排队或执行，请先在任务卡上停止，停止完成后再" + action
-    if core_council.topic_council_active(ctx.state_dir, ctx.topic_id):
+    if core_council.topic_council_running(ctx.state_dir, ctx.topic_id):
         return "本话题有多模型讨论正在进行，请先停止或等待结束后再" + action
     for _, record in directory_store(ctx.state_dir / "questions").query(topic_id=ctx.topic_id):
         if record.get("status") in {"submitting", "uncertain"}:

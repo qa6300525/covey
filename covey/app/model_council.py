@@ -2414,6 +2414,7 @@ def _chatroom_step_conclude(
 
     if _mutate_record(state, topic_id, council_id, record, rec_lock, _enter_awaiting)[0]:
         council_shared.notify_sync(on_update)
+        _release_project_council_ends(state, topic_id)
 
 
 def _run_chatroom_council_bg(
@@ -3523,6 +3524,88 @@ def stop_council(
     return "已停止多模型讨论"
 
 
+def resolve_council(
+    state: Path,
+    topic_id: str,
+    council_id: str,
+    *,
+    resolved_by_job_id: str = "",
+    resolved_by_key: str = "",
+    reason: str = "",
+    env=None,
+    ctx=None,
+    on_update=None,
+    release_receipts: bool = True,
+) -> str:
+    """Explicitly close an ``awaiting_owner`` multi-model council by ID once an authorized main-model turn
+    has concluded its decision. Strictly idempotent and refuses to close actively running/synthesizing councils."""
+    council_id = str(council_id or "").strip()
+    if not council_id:
+        raise ValueError("缺少 council_id")
+
+    def _claim_resolve(cur: dict[str, Any]):
+        st = str(cur.get("status") or "")
+        if st in ("done", "stopped", "failed"):
+            return False, "ended"
+        if st != "awaiting_owner":
+            return False, "running"
+        now = time.time()
+        cur["status"] = "done"
+        cur["stage"] = "done"
+        cur["ended_at"] = now
+        cur["updated_at"] = now
+        if str(resolved_by_job_id or "").strip():
+            cur["resolved_by_job_id"] = str(resolved_by_job_id).strip()
+        if str(resolved_by_key or "").strip():
+            cur["resolved_by_key"] = str(resolved_by_key).strip()
+        cur["resolved_reason"] = str(reason or "").strip() or "主模型已明确完成定案收口"
+        return True, "resolved"
+
+    changed, saved, res = store_mc.mutate_council(state, topic_id, council_id, _claim_resolve)
+    if saved is None:
+        raise ValueError("找不到这场多模型讨论")
+    if res == "ended":
+        return "这场讨论已经结束了"
+    if res == "running" or not changed:
+        return "这场讨论仍在进行中，暂不能直接收口"
+    _notify = _council_notifier(env, ctx, topic_id, council_id, on_update=on_update, refresh_card=True, create_card=False)
+    _notify()
+    if release_receipts:
+        _release_project_council_ends(state, topic_id)
+    return "已收口多模型讨论"
+
+
+def _extract_resolved_council_ids(cp: dict[str, Any]) -> list[str]:
+    """Extract explicit council IDs from checkpoint ``resolved_councils`` (never infers from free-form text)."""
+    raw = cp.get("resolved_councils")
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        if isinstance(item, str):
+            cid = item.strip()
+        elif isinstance(item, dict):
+            cid = str(item.get("council_id") or item.get("id") or "").strip()
+        else:
+            continue
+        if cid and cid not in seen:
+            seen.add(cid)
+            out.append(cid)
+    return out
+
+
+def _topic_has_open_owner_questions(state: Path, topic_id: str) -> bool:
+    """Whether ``topic_id`` still has any pending owner-facing question (core/board_read.py asks)."""
+    from covey.core import board_read
+    from covey.core.store import directory_store
+
+    return any(
+        board_read.asks(row)
+        for _, row in directory_store(state / "questions").query(topic_id=topic_id, status="pending")
+    )
+
+
 def stop_topic_councils(
     state: Path,
     topic_id: str,
@@ -3604,7 +3687,8 @@ def after_runner(gateway, job, ctx) -> None:
         record = find_job_record(state, jkey) or {}
         if record.get("status") != "done":
             return
-        if record and not turn_source.behavior(record).own_delivery:
+        behavior = turn_source.behavior(record) if record else None
+        if behavior is not None and (not behavior.own_delivery or behavior.read_only):
             return
         topic_id = str(record.get("topic_id") or job_field(job, "topic_id") or "").strip()
         chat_id = str(record.get("chat_id") or job_field(job, "chat_id") or "").strip()
@@ -3616,6 +3700,33 @@ def after_runner(gateway, job, ctx) -> None:
         if not cp_path.is_file():
             return
         cp = read_checkpoint(cp_path)
+        resolved_ids = _extract_resolved_council_ids(cp)
+        if resolved_ids and not cp.get("requires_user") and not _topic_has_open_owner_questions(state, topic_id):
+            env = getattr(gateway, "butler_env", None)
+            touch = getattr(env, "web_touch", None) if env is not None else None
+            on_update = (lambda: touch(topic_id)) if callable(touch) else None
+            jid_str = str(record.get("job_id") or job_field(job, "job_id") or "")
+            resolve_reason = str(cp.get("phase") or "").strip()
+            for rcid in resolved_ids:
+                try:
+                    existing = store_mc.load_council(state, topic_id, rcid)
+                    if not isinstance(existing, dict) or str(existing.get("topic_key") or topic_id) != topic_id:
+                        continue
+                    res_msg = resolve_council(
+                        state,
+                        topic_id,
+                        rcid,
+                        resolved_by_job_id=jid_str,
+                        resolved_by_key=jkey,
+                        reason=resolve_reason,
+                        env=env,
+                        ctx=ctx,
+                        on_update=on_update,
+                    )
+                    if "已收口" in res_msg:
+                        gateway.runtime.log(f"checkpoint council resolved topic={topic_id[-8:]} id={rcid} job=#{jid_str}")
+                except ValueError as exc:
+                    gateway.runtime.log(f"checkpoint council resolve skipped topic={topic_id[-8:]} id={rcid}: {exc}")
         spec = cp.get("council")
         if not isinstance(spec, dict):
             return

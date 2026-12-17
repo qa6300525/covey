@@ -339,7 +339,11 @@ class Overview:
         else:
             label, title = self.topic(state, topic)
         # The question itself: most headers are the generic 补充信息.
-        ask = turn_words.ask_words(record) if wait.kind == "question" else turn_words.START_LINE
+        ask = (
+            turn_words.ask_words(record)
+            if wait.kind == "question"
+            else ("讨论室等你插话或决断" if wait.kind == "council" else turn_words.START_LINE)
+        )
         if owner := record.get("steward"):
             origin = "负责人" if owner["lead"] else (label or topic[:8])
             title = owner["project_name"] + " · " + origin

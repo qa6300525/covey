@@ -323,6 +323,12 @@ def waits(state, chat, now, off=()) -> Waits:
     for topic, wait in starts(state, chat).items():
         if topic not in found and topic not in off:
             found[topic] = wait
+    from covey.core import model_council as core_council
+    for topic, rec in core_council.awaiting_owner_councils(state, chat_id=chat).items():
+        if topic not in found and topic not in off and listed(topic, chat):
+            at = float(rec.get("updated_at") or rec.get("created_at") or 0.0)
+            card = str((rec.get("card") or {}).get("message_id") or "")
+            found[topic] = Wait(topic, "council", rec, at, card)
     rows = sorted(found.values(), key=lambda wait: wait.since, reverse=True)
     return Waits([wait for wait in rows if now - wait.since <= QUESTION_AGE],
                  [wait for wait in rows if now - wait.since > QUESTION_AGE])

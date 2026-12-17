@@ -783,7 +783,7 @@ def after_runner(log, state_dir, job) -> None:
         ended = found.role == projects.MEMBER and status in RECEIPT_ENDS
         held = ended and topic_first.enabled() and record.get("auto_retry_state") in RETRY_AHEAD
         quiet = ended and not held and topic_first.enabled() and revisits.quiet_turn(state_dir, record)
-        active_cids = core_council.active_council_ids(state_dir, topic) if (ended and not held and not quiet) else []
+        active_cids = core_council.running_council_ids(state_dir, topic) if (ended and not held and not quiet) else []
         council_id = active_cids[-1] if active_cids else ""
         council_live = bool(council_id)
         also = (
@@ -919,9 +919,9 @@ def release_council_ends(state_dir, *, topic_id: str = "", project_id: str = "",
             continue
         cid = str(item.get("council_id") or "").strip()
         still_active = (
-            core_council.is_council_active(state, topic, cid)
+            core_council.is_council_running(state, topic, cid)
             if cid
-            else core_council.topic_council_active(state, topic)
+            else core_council.topic_council_running(state, topic)
         )
         if not still_active:
             ready_keys.add(key)
