@@ -368,3 +368,101 @@ test('S1/S2/S3/S5 稳定性与普通话题运行中切模型护栏', () => {
   assert.equal(canTopicRunningSwitch(D, base, { ...base, model: 'claude:opus' }, true, false), true);
   assert.equal(canTopicRunningSwitch(D, base, base, true, false), false);
 });
+
+test('零跳动根治护栏：_live_seq 隔离、事务提交后 markDone、空 full_text 不闪空、滑窗稳定键与多 box ResizeObserver', async () => {
+  // 1) persistNow 不再写 _sync_seq，改用 _live_seq 护栏；NOTIFY 在 persistNow 之后发送
+  const liveSvc = readSrc('server/modules/workbench/workbench.live.service.ts');
+  assert.doesNotMatch(liveSvc, /'_sync_seq'/u, 'persistNow 不得覆盖 _sync_seq 导致 web-push 被 PG seqGuardExpr 拒收');
+  assert.match(liveSvc, /_live_seq/u, 'persistNow 须使用独立 _live_seq 护栏');
+  assert.match(liveSvc, /persistNow\(rec\.topic_key\)[\s\S]*?notifyLive/u, '跨 Pod NOTIFY 须在 persistNow 落库后再发送');
+
+  // 2) workbench.sync.service.ts：仅 agent 终态在事务提交后调用 live.markDone，且 INSERT 防跨批僵尸轮
+  const syncSvc = readSrc('server/modules/workbench/workbench.sync.service.ts');
+  assert.match(syncSvc, /terminalMarks/u, 'sync.service 须收集已提交的 agent 终态再调 markDone');
+  assert.match(syncSvc, /row\.role === 'agent' && row\.seq > 0 && \(row\.status === 'done' \|\| row\.status === 'failed' \|\| row\.status === 'stopped'\)/u);
+  assert.match(syncSvc, /where not exists \(/u, 'turns 批量写入须阻止已按 last_seq 裁剪的旧批僵尸轮重新 INSERT');
+
+  // 3) TurnLiveStore：运行中 full_text="" 不清空已有非空正文，且不把空 full_text 广播到前端
+  const store = new TurnLiveStore(() => 10_000);
+  const s1 = store.ingest({ topic_key: 't-empty', turn_seq: 14, job_id: 'j1', live_seq: 1, full_text: '已有流式长文' }, '', 100);
+  assert.equal(s1.record?.body, '已有流式长文');
+  const s2 = store.ingest({ topic_key: 't-empty', turn_seq: 14, job_id: 'j1', live_seq: 2, full_text: '' }, '', 101);
+  assert.equal(s2.record?.body, '已有流式长文', '运行中空 full_text 不得擦除已有非空正文');
+  assert.equal(s2.sseEvent?.full_text, undefined, '运行中空 full_text 不得向下游广播清空');
+
+  // 4) applyLiveEventToTurns：空 full_text 不清正文；同 job_id 小幅 turn_seq 迁移（<=8）原位迁移并标 needResync，巨幅 job_id 幽灵仍拒绝；stopped 终态不复活
+  const basePage = {
+    topic: {
+      key: 't1', number: 1, title: 'T1', kind: 'topic', project_key: null,
+      state: '在做', unseen: false, updated_at: 1, harness: 'agy', model: 'neon',
+      latest: '', latest_role: '', round: 1, started_at: 1, context: null, running: null, workspace: '', project_title: null,
+    },
+    turns: [
+      { key: 't1:14', seq: 14, role: 'agent', status: 'running', body: '已有流式长文', job_id: 'j1', started_at: 10, ended_at: null, artifacts: [] },
+    ],
+    cursor: '2026-12-17T00:00:00Z',
+    question: null,
+    outbox: [],
+  };
+  const emptyRes = applyLiveEventToTurns(basePage, { topic_key: 't1', turn_seq: 14, job_id: 'j1', live_seq: 2, full_text: '' });
+  assert.equal(emptyRes.next?.turns[0].body, '已有流式长文', '前端收到空 full_text 不得清空已有正文');
+
+  const shifted = applyLiveEventToTurns(basePage, { topic_key: 't1', turn_seq: 15, job_id: 'j1', live_seq: 3, delta_text_offset: 6, delta_text: '补充' });
+  assert.equal(shifted.needResync, true, '同 job_id 小幅 turn_seq 偏移应触发 resync');
+  assert.equal(shifted.next?.turns.length, 1, '原位迁移不得造出双运行轮');
+  assert.equal(shifted.next?.turns[0].seq, 15);
+  assert.equal(shifted.next?.turns[0].key, 't1:15');
+
+  const stoppedPage = { ...basePage, turns: [{ ...basePage.turns[0], status: 'stopped' }] };
+  assert.equal(applyLiveEventToTurns(stoppedPage, { topic_key: 't1', turn_seq: 14, job_id: 'j1', live_seq: 4, full_text: '晚到' }).next, stoppedPage, 'stopped 终态不得被晚到 SSE 复活');
+
+  // 5) mergeEvents 拒绝旧时间窗回卷（seq=1 且 incMax < prevMax）
+  const winStore = new TurnLiveStore(() => 20_000);
+  winStore.ingest({
+    topic_key: 't-ev', turn_seq: 5, live_seq: 1,
+    delta_events: [
+      { seq: 1, ts: 100, kind: 'content', text: 'new-1' },
+      { seq: 2, ts: 105, kind: 'content', text: 'new-2' },
+    ],
+  }, '', 1);
+  const rollback = winStore.ingest({
+    topic_key: 't-ev', turn_seq: 5, live_seq: 2,
+    delta_events: [{ seq: 1, ts: 90, kind: 'content', text: 'old-stale' }],
+  }, '', 2);
+  assert.equal(rollback.record?.events.length, 2, '旧时间窗回卷不得覆盖更新事件窗');
+  assert.equal(rollback.record?.events[1].text, 'new-2');
+
+  // 6) ProcessTimeline：不再使用数组下标 ev-${idx} 作为 key
+  const ptSrc = readSrc('client/src/cv/ProcessTimeline.tsx');
+  assert.doesNotMatch(ptSrc, /id:\s*`ev-\$\{idx\}-/u, 'ProcessTimeline 禁止使用数组下标构造 live_events key');
+  assert.doesNotMatch(ptSrc, /id:\s*`r-tail-\$\{groups\.length\}`/u, 'ProcessTimeline 尾思考组禁止依赖 groups.length');
+
+  // 7) observeResize：同一元素分别按 content-box 和 border-box 订阅时各自独立生效
+  const fw = await import('../client/src/cv/feedWindow.ts');
+  const prevRo = globalThis.ResizeObserver;
+  const prevRaf = globalThis.requestAnimationFrame;
+  const prevCaf = globalThis.cancelAnimationFrame;
+  const observedBoxes = [];
+  globalThis.ResizeObserver = class MultiBoxRO {
+    constructor(cb) { this.cb = cb; }
+    observe(el, opts) { observedBoxes.push({ el, box: opts?.box ?? 'content-box' }); }
+    unobserve() {}
+    disconnect() {}
+  };
+  globalThis.requestAnimationFrame = (fn) => { fn(); return 1; };
+  globalThis.cancelAnimationFrame = () => {};
+  try {
+    const colEl = { id: 'col' };
+    const off1 = fw.observeResize(colEl, () => {});
+    const off2 = fw.observeResize(colEl, () => {}, { box: 'border-box' });
+    assert.deepEqual(observedBoxes.map((x) => x.box), ['content-box', 'border-box'], '同元素 border-box 订阅不得被先到的 content-box 吞掉');
+    assert.equal(fw.sharedResizeObserverCount(), 2);
+    off1();
+    off2();
+    assert.equal(fw.sharedResizeObserverCount(), 0);
+  } finally {
+    if (prevRo === undefined) delete globalThis.ResizeObserver; else globalThis.ResizeObserver = prevRo;
+    if (prevRaf === undefined) delete globalThis.requestAnimationFrame; else globalThis.requestAnimationFrame = prevRaf;
+    if (prevCaf === undefined) delete globalThis.cancelAnimationFrame; else globalThis.cancelAnimationFrame = prevCaf;
+  }
+});

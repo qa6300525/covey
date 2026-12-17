@@ -1070,6 +1070,7 @@ export class WorkbenchQueryService {
       if (!head) throw new NotFoundException('没有这个话题');
       const q: QuestionRow | undefined = asRows<QuestionRow>(qRes)[0];
       const builtHead: SnapshotTopic = this.snapTopic(head);
+      const liveLimit = after === null ? 20 : 50;
       const liveTurns: TurnView[] = asRows<TurnRow>(turnRes).map((r: TurnRow) => {
         const view = this.turnView(r);
         return this.live ? this.live.applyOverlayToTurn(key, view) : view;
@@ -1080,6 +1081,7 @@ export class WorkbenchQueryService {
         cursor: new Date(head.cursor_at ?? Date.now()).toISOString(),
         question: q ? this.questionView(q) : null,
         outbox: [],
+        ...(liveTurns.length >= liveLimit ? { truncated: true } : {}),
       };
     }
     const [headRes, turnRes, qRes, outbox, collabs, sentinels, settingsRes] = await Promise.all([
@@ -1118,15 +1120,17 @@ export class WorkbenchQueryService {
     const headArchived: boolean = this.resolveTopicArchived(builtHead, arr<unknown>(settingsSnap?.ops).includes('topic_archive'), archState);
     if (headArchived) builtHead.archived = true;
     else delete builtHead.archived;
+    const allTurns = asRows<TurnRow>(turnRes).map((r: TurnRow) => {
+      const view = this.turnView(r);
+      return this.live ? this.live.applyOverlayToTurn(key, view) : view;
+    });
     return {
       topic: { ...builtHead, workspace: head.workspace ?? '', project_title: head.project_title ?? null },
-      turns: asRows<TurnRow>(turnRes).map((r: TurnRow) => {
-        const view = this.turnView(r);
-        return this.live ? this.live.applyOverlayToTurn(key, view) : view;
-      }),
+      turns: allTurns,
       cursor: new Date(head.cursor_at ?? Date.now()).toISOString(),
       question: q ? this.questionView(q) : null,
       outbox,
+      ...(after !== null && allTurns.length >= 500 ? { truncated: true } : {}),
       ...(collabs.length ? { collabs } : {}),
       ...(memory.length ? { memory } : {}),
     };
@@ -1203,7 +1207,9 @@ export class WorkbenchQueryService {
       if (!cursor || at > cursor) cursor = at;
       if (seen.has(r.key)) continue;
       seen.add(r.key);
-      turns.push({ ...this.turnView(r), topic_key: r.topic_key });
+      const view = this.turnView(r);
+      const overlaid = this.live ? this.live.applyOverlayToTurn(r.topic_key, view) : view;
+      turns.push({ ...overlaid, topic_key: r.topic_key });
     }
     return { turns, cursor };
   }

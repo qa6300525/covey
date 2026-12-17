@@ -56,16 +56,47 @@ export function createSseBreaker(now: () => number = () => Date.now()): SseBreak
   };
 }
 
+function stableTextHash(s: string): string {
+  let h = 2166136261;
+  const n = Math.min(s.length, 64);
+  for (let i = 0; i < n; i += 1) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
 function eventKey(e: LiveProcessEvent): string {
   if (e.id) return `id:${e.id}`;
   if (typeof e.seq === 'number') return `seq:${e.kind}:${e.seq}`;
-  return `ts:${e.kind}:${Math.round(e.ts * 10)}:${e.text.slice(0, 24)}`;
+  return `ts:${e.kind}:${Math.round(e.ts * 10)}:${stableTextHash(e.text)}`;
+}
+
+function maxEventTs(list: readonly LiveProcessEvent[]): number {
+  let best = 0;
+  for (const e of list) {
+    if (typeof e.ts === 'number' && e.ts > best) best = e.ts;
+  }
+  return best;
 }
 
 export function mergeEvents(prev: readonly LiveProcessEvent[] | undefined, incoming: readonly LiveProcessEvent[] | undefined): LiveProcessEvent[] | undefined {
   if (!incoming?.length) return prev ? [...prev] : undefined;
-  // Bridge restarts numbering at 1 when it sends the whole moving window.
-  if (incoming[0].seq === 1 && !(prev && prev.length > incoming.length && prev[0].ts === incoming[0].ts)) return [...incoming];
+  // Bridge 重编 seq=1 发送滑窗时，拒绝时间更老的滞后旧窗回退覆写
+  if (incoming[0].seq === 1) {
+    if (prev && prev.length > 0) {
+      const prevMax = maxEventTs(prev);
+      const incMax = maxEventTs(incoming);
+      if (incMax > 0 && prevMax > 0 && incMax < prevMax - 0.5 && incoming.length <= prev.length) {
+        return [...prev];
+      }
+      if (!(prev.length > incoming.length && prev[0].ts === incoming[0].ts)) {
+        return [...incoming];
+      }
+    } else {
+      return [...incoming];
+    }
+  }
   const out: LiveProcessEvent[] = prev ? [...prev] : [];
   const idx = new Map<string, number>();
   for (let i = 0; i < out.length; i += 1) idx.set(eventKey(out[i]), i);
@@ -91,6 +122,7 @@ export function mergeSteps(prev: readonly StepView[] | undefined, incoming: read
   const out: StepView[] = prev ? [...prev] : [];
   const idx = new Map<string, number>();
   for (let i = 0; i < out.length; i += 1) idx.set(stepKey(out[i], i), i);
+  let appended = false;
   for (let i = 0; i < incoming.length; i += 1) {
     const s = incoming[i];
     const k = stepKey(s, out.length + i);
@@ -99,10 +131,25 @@ export function mergeSteps(prev: readonly StepView[] | undefined, incoming: read
     else {
       idx.set(k, out.length);
       out.push(s);
+      appended = true;
     }
+  }
+  if (appended && out.length > 1) {
+    let outOfOrder = false;
+    for (let i = 1; i < out.length; i += 1) {
+      const a = out[i - 1].started_at ?? 0;
+      const b = out[i].started_at ?? 0;
+      if (a > 0 && b > 0 && a > b) {
+        outOfOrder = true;
+        break;
+      }
+    }
+    if (outOfOrder) out.sort((a, b) => (a.started_at ?? 0) - (b.started_at ?? 0));
   }
   return out.length > 80 ? out.slice(-80) : out;
 }
+
+const isTerminalStatus = (st: string | undefined): boolean => st === 'done' || st === 'failed' || st === 'stopped';
 
 export function applyLiveEventToTurns(
   prev: TurnsResponse | undefined,
@@ -111,14 +158,25 @@ export function applyLiveEventToTurns(
   if (!prev || prev.topic.key !== ev.topic_key) return { next: prev, needResync: false };
 
   let needResync = Boolean(ev.resync);
-  const idx = prev.turns.findIndex((t: TurnView) => t.seq === ev.turn_seq && t.role !== 'owner');
-  const existing: TurnView | undefined = idx >= 0 ? prev.turns[idx] : undefined;
+  let idx = prev.turns.findIndex((t: TurnView) => t.seq === ev.turn_seq && t.role !== 'owner');
+  let existing: TurnView | undefined = idx >= 0 ? prev.turns[idx] : undefined;
 
-  // Older bridges used the job id as a turn number. Never append the same reply twice.
-  if (!existing && ev.job_id && prev.turns.some((t) => t.role === 'agent' && t.job_id === ev.job_id)) {
-    return { next: prev, needResync: false };
+  if (!existing && ev.job_id) {
+    const byJobIdx = prev.turns.findIndex((t: TurnView) => t.role === 'agent' && t.job_id === ev.job_id);
+    if (byJobIdx >= 0) {
+      const byJob = prev.turns[byJobIdx];
+      // 同 job 已终态或 turn_seq 跳变巨大（旧版 Bridge 把 job_id 误当 turn_seq）：拒绝追加幽灵轮
+      const smallShift = ev.turn_seq > byJob.seq && ev.turn_seq <= byJob.seq + 8;
+      if (isTerminalStatus(byJob.status) || !smallShift) {
+        return { next: prev, needResync: false };
+      }
+      // 运行中因 steer/排队补充导致 turn_seq 小幅上移：原地迁移并标记校对，避免静默丢帧
+      idx = byJobIdx;
+      existing = { ...byJob, key: ev.turn_key || `${ev.topic_key}:${ev.turn_seq}`, seq: ev.turn_seq };
+      needResync = true;
+    }
   }
-  if (existing && (existing.status === 'done' || existing.status === 'failed'
+  if (existing && (isTerminalStatus(existing.status)
     || (existing.job_id && ev.job_id && existing.job_id !== ev.job_id))) {
     return { next: prev, needResync: false };
   }
@@ -126,9 +184,13 @@ export function applyLiveEventToTurns(
     return { next: prev, needResync: false };
   }
 
+  const nextStatus = ev.status || existing?.status || 'running';
   let nextBody = existing?.body ?? '';
   if (typeof ev.full_text === 'string') {
-    nextBody = ev.full_text;
+    // 护栏：运行中收到 full_text: ""（如调工具清空 live-text.txt）不擦除已有非空正文，防止闪空骤缩
+    if (ev.full_text !== '' || isTerminalStatus(nextStatus) || nextBody.length === 0) {
+      nextBody = ev.full_text;
+    }
   } else if (typeof ev.delta_text === 'string' && ev.delta_text.length > 0) {
     const offset = typeof ev.delta_text_offset === 'number' ? Math.max(0, ev.delta_text_offset) : nextBody.length;
     if (offset === nextBody.length) {
@@ -181,8 +243,10 @@ export function applyLiveEventToTurns(
   };
 
   const nextTurns = prev.turns.slice();
-  if (idx >= 0) nextTurns[idx] = updatedTurn;
-  else {
+  if (idx >= 0) {
+    nextTurns[idx] = updatedTurn;
+    nextTurns.sort((a: TurnView, b: TurnView) => a.seq - b.seq);
+  } else {
     nextTurns.push(updatedTurn);
     nextTurns.sort((a: TurnView, b: TurnView) => a.seq - b.seq);
   }

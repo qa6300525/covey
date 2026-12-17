@@ -101,20 +101,19 @@ export class WorkbenchLiveService implements OnModuleInit, OnModuleDestroy {
       const rec = result.record;
       const ev = result.sseEvent;
       if (result.terminal) {
+        await this.persistNow(rec.topic_key);
         this.broadcast(rec.topic_key, 'done', { turn_seq: rec.turn_seq, status: rec.status }, `${rec.turn_seq}:${rec.live_seq}`);
         this.wake?.notifyLive({ t: rec.topic_key, seq: rec.turn_seq, lseq: rec.live_seq, st: 'done' });
-        await this.persistNow(rec.topic_key);
         this.store.markDone(rec.topic_key, rec.turn_seq, rec.status);
       } else {
         this.broadcast(rec.topic_key, 'live', ev, `${rec.turn_seq}:${rec.live_seq}`);
-        // 阶段切换立即落盘再发跨 Pod 信号，使其他 Pod 收到信号即能读到最新状态；普通文本增量 1.5s 节流落盘
+        // 阶段切换立即落盘再发跨 Pod 信号；普通增量在 1.5s 节流落盘完成后再发跨 Pod 信号，避免对端读到落盘前旧行
         if (result.stageChanged) {
           void this.persistNow(rec.topic_key).finally(() => {
             this.wake?.notifyLive({ t: rec.topic_key, seq: rec.turn_seq, lseq: rec.live_seq, st: rec.live_stage?.code ?? 'running' });
           });
         } else {
           this.schedulePersist(rec.topic_key);
-          this.wake?.notifyLive({ t: rec.topic_key, seq: rec.turn_seq, lseq: rec.live_seq, st: rec.live_stage?.code ?? 'running' });
         }
       }
     }
@@ -242,24 +241,34 @@ export class WorkbenchLiveService implements OnModuleInit, OnModuleDestroy {
     if (this.destroyed || this.persistTimers.has(topicKey)) return;
     const timer = setTimeout(() => {
       this.persistTimers.delete(topicKey);
-      void this.persistNow(topicKey);
+      void this.persistNow(topicKey).then((persisted) => {
+        if (!persisted) return;
+        this.wake?.notifyLive({
+          t: persisted.topic_key,
+          seq: persisted.turn_seq,
+          lseq: persisted.live_seq,
+          st: persisted.live_stage?.code ?? 'running',
+        });
+      });
     }, LIVE_PERSIST_INTERVAL_MS);
     timer.unref?.();
     this.persistTimers.set(topicKey, timer);
   }
 
-  private async persistNow(topicKey: string): Promise<void> {
-    if (this.destroyed) return;
+  private async persistNow(topicKey: string): Promise<LiveTurnRecord | null> {
+    if (this.destroyed) return null;
     const timer = this.persistTimers.get(topicKey);
     if (timer) {
       clearTimeout(timer);
       this.persistTimers.delete(topicKey);
     }
     const rec = this.store.get(topicKey);
-    if (!rec || !rec.dirty) return;
+    if (!rec || !rec.dirty) return null;
     const liveSeq = rec.live_seq;
+    // 严格隔离 _live_seq 与 web-push 的 _sync_seq：快通道落盘绝不覆写 turns._sync_seq，避免 PG 拒收慢到达的完整步骤与终态 done
     const patch: Record<string, unknown> = {
       live_seq: rec.live_seq,
+      _live_seq: rec.live_seq,
       heartbeat_at: rec.heartbeat_at,
       process_alive: rec.process_alive,
       ...(rec.live_stage ? { live_stage: rec.live_stage } : {}),
@@ -268,8 +277,6 @@ export class WorkbenchLiveService implements OnModuleInit, OnModuleDestroy {
       ...(rec.failover ? { failover: rec.failover } : {}),
       ...(rec.reasoning_preview ? { reasoning_preview: rec.reasoning_preview } : {}),
       ...(rec.reasoning_chars > 0 ? { reasoning_chars: rec.reasoning_chars } : {}),
-      // A pod may only have received the latest deltas. Full sync owns the stored timeline.
-      ...(rec.sync_seq > 0 ? { _sync_seq: rec.sync_seq } : {}),
     };
     const m = rec.metrics;
     if (typeof m.elapsed_s === 'number') patch.seconds = m.elapsed_s;
@@ -281,16 +288,18 @@ export class WorkbenchLiveService implements OnModuleInit, OnModuleDestroy {
     }
     try {
       await this.db.execute(sql`update turns
-        set body = case when length(${rec.body}) >= length(body) then ${rec.body} else body end,
+        set body = case when length(${rec.body}) >= length(body) and length(${rec.body}) > 0 then ${rec.body} else body end,
             data = data || ${JSON.stringify(patch)}::jsonb,
             _updated_at = now()
         where topic_key = ${rec.topic_key}
           and seq = ${rec.turn_seq}
           and status = 'running'
-          and coalesce((data->>'live_seq')::integer, -1) <= ${liveSeq}`);
+          and coalesce((data->>'_live_seq')::integer, coalesce((data->>'live_seq')::integer, -1)) <= ${liveSeq}`);
       this.store.markPersisted(topicKey, liveSeq);
+      return rec;
     } catch (e) {
       this.logger.warn(`turn-live 节流落盘失败（不阻塞直推）：${e instanceof Error ? e.message : String(e)}`);
+      return null;
     }
   }
 
@@ -319,10 +328,15 @@ export class WorkbenchLiveService implements OnModuleInit, OnModuleDestroy {
         turn_key: row.key,
         turn_seq: row.seq,
         job_id: typeof d.job_id === 'string' ? d.job_id : null,
-        live_seq: typeof d.live_seq === 'number' ? d.live_seq : sig.lseq,
+        live_seq: typeof d._live_seq === 'number' ? d._live_seq : (typeof d.live_seq === 'number' ? d.live_seq : sig.lseq),
         ...(d.live_stage && typeof d.live_stage === 'object' ? { live_stage: d.live_stage as TurnLiveSseEvent['live_stage'] } : {}),
         heartbeat_at: typeof d.heartbeat_at === 'number' ? d.heartbeat_at : null,
         process_alive: d.process_alive !== false,
+        ...(typeof d.ttft_ms === 'number' ? { ttft_ms: d.ttft_ms } : {}),
+        ...(d.retry && typeof d.retry === 'object' ? { retry: d.retry as TurnLiveSseEvent['retry'] } : {}),
+        ...(d.failover && typeof d.failover === 'object' ? { failover: d.failover as TurnLiveSseEvent['failover'] } : {}),
+        ...(typeof d.reasoning_preview === 'string' && d.reasoning_preview ? { reasoning_preview: d.reasoning_preview } : {}),
+        ...(typeof d.reasoning_chars === 'number' && d.reasoning_chars > 0 ? { reasoning_chars: d.reasoning_chars } : {}),
         ...(row.body ? { full_text: row.body } : {}),
         ...(Array.isArray(d.live_events) ? { delta_events: d.live_events as TurnLiveSseEvent['delta_events'] } : {}),
         ...(Array.isArray(d.steps) ? { delta_steps: d.steps as TurnLiveSseEvent['delta_steps'] } : {}),

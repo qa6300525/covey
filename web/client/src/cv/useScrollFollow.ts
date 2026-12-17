@@ -24,6 +24,14 @@ function saveMark(key: string, mark: ScrollMark | null): void {
   marks.set(key, mark);
 }
 
+/** 仅点击历史消息的折叠/展开控件时才在 1s 内交由 clickedResize 停止贴底；点击空白/复制/输入或视口变化不误杀 */
+const FOLD_TOGGLE_SELECTOR = '.fold, .pt-tools-h, .pt-trow, .pt-think-h, .pt-think-prev, .rf-toggle, .afiles-h, .wf-row, summary';
+const OWN_SCROLL_TOKEN_MS = 140;
+
+type HeldAnchor =
+  | { kind: 'seq'; seq: number; offset: number }
+  | { kind: 'el'; el: Element; offset: number };
+
 /** 滚动区里最上面那条看得见的消息 */
 function topVisible(el: HTMLElement): { seq: number; offset: number } | null {
   const top: number = el.getBoundingClientRect().top;
@@ -69,40 +77,13 @@ export function useScrollFollow({
   const [hl, setHl] = useState<number | null>(null);
   const clickAt = useRef<number>(0);
   const userAt = useRef<number>(0);
+  const ownUntilRef = useRef<number>(0);
+  const lastHeightRef = useRef<number>(0);
+  const lastClientHRef = useRef<number>(0);
   const touchY = useRef<number | null>(null);
   const questionElRef = useRef<HTMLElement | null>(null);
   const scrollRafRef = useRef<number>(0);
-
-  const metrics = (el: HTMLElement): F.Metrics => ({ top: el.scrollTop, height: el.scrollHeight, client: el.clientHeight });
-
-  const pull = (): void => {
-    const el: HTMLDivElement | null = box.current;
-    if (!el || !restored.current || !fs.current.follow) return;
-    const before: number = el.scrollTop;
-    const targetTop: number = Math.max(0, el.scrollHeight - el.clientHeight);
-    if (Math.abs(before - targetTop) > 1) {
-      el.scrollTop = el.scrollHeight;
-    }
-    fs.current = F.pulled(fs.current, before, targetTop);
-  };
-
-  const syncLatest = (): void => {
-    const el: HTMLDivElement | null = box.current;
-    if (!el) return;
-    const m = metrics(el);
-    setLatest(F.showLatest(fs.current, m));
-    let panel: HTMLElement | null = questionElRef.current;
-    if (!panel || !panel.isConnected) {
-      panel = el.querySelector<HTMLElement>('#a-question');
-      questionElRef.current = panel;
-    }
-    setAskSeen(F.questionInView(panel ? panel.getBoundingClientRect() : null, el.getBoundingClientRect()));
-  };
-
-  const unfollowAndSync = (): void => {
-    fs.current = F.unfollow(fs.current);
-    syncLatest();
-  };
+  const hlTimerRef = useRef<number>(0);
 
   // 后退回来的（POP）：找这一条历史上次离开时记的位置；新点进来的没有
   const [back] = useState<ScrollMark | null>(() => {
@@ -113,8 +94,77 @@ export function useScrollFollow({
   const cameBack = useRef<boolean>(false);
   /** 要回去的那条消息还没画出来（手机上只先画最近十几轮）：先让对话把它展开 */
   const [restoreSeq, setRestoreSeq] = useState<number | null>(null);
+  const [jump, setJump] = useState<{ seq: number; id: number; at: string } | null>(null);
+  const doneFor = useRef<string>('');
 
-  // 进入对话停在最新一轮；后退回来的回到离开时的位置（链接带 turn/seq 的另由下面的跳转处理）
+  // 话题切换时重置恢复态，避免同实例切话题复用旧 restored=true
+  const prevTopicRef = useRef<string>(topicKey);
+  if (prevTopicRef.current !== topicKey) {
+    prevTopicRef.current = topicKey;
+    restored.current = false;
+    cameBack.current = false;
+    doneFor.current = '';
+    clickAt.current = 0;
+    ownUntilRef.current = 0;
+    lastHeightRef.current = 0;
+    lastClientHRef.current = 0;
+  }
+
+  const jumpNow: boolean = !!jump && jump.at === location.key;
+  const wantSeq: number | null = (() => {
+    if (jump && jumpNow) return jump.seq;
+    const params = new URLSearchParams(location.search);
+    const turnKey: string | null = params.get('turn');
+    if (turnKey) {
+      const hit: TurnView | undefined = turns.find((t: TurnView) => t.key === turnKey);
+      if (hit) return hit.seq;
+    }
+    const v: string | null = params.get('seq');
+    return v && Number.isFinite(Number(v)) ? Number(v) : null;
+  })();
+
+  const metrics = (el: HTMLElement): F.Metrics => ({ top: el.scrollTop, height: el.scrollHeight, client: el.clientHeight });
+
+  const pull = useCallback((): void => {
+    const el: HTMLDivElement | null = box.current;
+    if (!el || !restored.current || !fs.current.follow) return;
+    const before: number = el.scrollTop;
+    const targetTop: number = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (Math.abs(before - targetTop) > 1) {
+      el.scrollTop = el.scrollHeight;
+      ownUntilRef.current = Date.now() + OWN_SCROLL_TOKEN_MS;
+    }
+    lastHeightRef.current = el.scrollHeight;
+    lastClientHRef.current = el.clientHeight;
+    fs.current = F.pulled(fs.current, before, el.scrollTop);
+  }, []);
+
+  const syncLatest = useCallback((): void => {
+    const el: HTMLDivElement | null = box.current;
+    if (!el) return;
+    const m = metrics(el);
+    setLatest(F.showLatest(fs.current, m));
+    let panel: HTMLElement | null = questionElRef.current;
+    if (!panel || !panel.isConnected) {
+      panel = el.querySelector<HTMLElement>('#a-question');
+      questionElRef.current = panel;
+    }
+    setAskSeen(F.questionInView(panel ? panel.getBoundingClientRect() : null, el.getBoundingClientRect()));
+  }, []);
+
+  const unfollowAndSync = useCallback((): void => {
+    const el: HTMLDivElement | null = box.current;
+    fs.current = F.unfollow(fs.current);
+    if (el) {
+      fs.current = { ...fs.current, lastTop: el.scrollTop, ownTop: el.scrollTop };
+      ownUntilRef.current = Date.now() + OWN_SCROLL_TOKEN_MS;
+      lastHeightRef.current = el.scrollHeight;
+      lastClientHRef.current = el.clientHeight;
+    }
+    syncLatest();
+  }, [syncLatest]);
+
+  // 进入对话停在最新一轮；后退回来的回到离开时的位置；链接带 ?seq=/?turn= 时跳过首帧拉底，避免先跳底部空白 spacer 再回跳
   useLayoutEffect(() => {
     const el: HTMLDivElement | null = box.current;
     if (!el || !loaded || restored.current) return;
@@ -128,17 +178,31 @@ export function useScrollFollow({
         restored.current = true;
         cameBack.current = true;
         el.scrollTop += target.getBoundingClientRect().top - el.getBoundingClientRect().top - back.offset;
+        ownUntilRef.current = Date.now() + OWN_SCROLL_TOKEN_MS;
+        lastHeightRef.current = el.scrollHeight;
+        lastClientHRef.current = el.clientHeight;
         fs.current = F.restored(el.scrollTop, metrics(el));
         syncLatest();
         return;
       }
     }
+    if (wantSeq !== null) {
+      restored.current = true;
+      lastHeightRef.current = el.scrollHeight;
+      lastClientHRef.current = el.clientHeight;
+      fs.current = F.start(false, el.scrollTop);
+      syncLatest();
+      return;
+    }
     restored.current = true;
     el.scrollTop = el.scrollHeight;
+    ownUntilRef.current = Date.now() + OWN_SCROLL_TOKEN_MS;
+    lastHeightRef.current = el.scrollHeight;
+    lastClientHRef.current = el.clientHeight;
     fs.current = F.start(true, el.scrollTop);
     if (el.scrollTop > 0) fs.current = { ...fs.current, ownTop: el.scrollTop, lastTop: el.scrollTop };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loaded, topicKey, restoreSeq]);
+  }, [loaded, topicKey, restoreSeq, wantSeq]);
 
   // 记下滚到了哪：滚动停下来时记一次，离开这一页时再记一次。记在当时那一条历史上
   const locKey = useRef<string>(location.key);
@@ -152,6 +216,7 @@ export function useScrollFollow({
   };
   useLayoutEffect(() => () => {
     window.clearTimeout(markTimer.current);
+    window.clearTimeout(hlTimerRef.current);
     if (scrollRafRef.current) {
       window.cancelAnimationFrame(scrollRafRef.current);
       scrollRafRef.current = 0;
@@ -170,8 +235,13 @@ export function useScrollFollow({
   useEffect(() => {
     const el: HTMLDivElement | null = box.current;
     if (!el || typeof ResizeObserver === 'undefined') return undefined;
+    lastHeightRef.current = el.scrollHeight;
+    lastClientHRef.current = el.clientHeight;
     const onResize = (): void => {
-      if (Date.now() - clickAt.current < 1000) fs.current = F.clickedResize(fs.current, metrics(el));
+      const clientChanged: boolean = lastClientHRef.current > 0 && Math.abs(el.clientHeight - lastClientHRef.current) > 1;
+      lastClientHRef.current = el.clientHeight;
+      lastHeightRef.current = el.scrollHeight;
+      if (!clientChanged && Date.now() - clickAt.current < 1000) fs.current = F.clickedResize(fs.current, metrics(el));
       else pull();
       syncLatest();
     };
@@ -186,21 +256,8 @@ export function useScrollFollow({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [loaded, hasFatalError]);
 
-  const [jump, setJump] = useState<{ seq: number; id: number; at: string } | null>(null);
-  const jumpNow: boolean = !!jump && jump.at === location.key;
-  const wantSeq: number | null = (() => {
-    if (jump && jumpNow) return jump.seq;
-    const params = new URLSearchParams(location.search);
-    const turnKey: string | null = params.get('turn');
-    if (turnKey) {
-      const hit: TurnView | undefined = turns.find((t: TurnView) => t.key === turnKey);
-      if (hit) return hit.seq;
-    }
-    const v: string | null = params.get('seq');
-    return v && Number.isFinite(Number(v)) ? Number(v) : null;
-  })();
-  const doneFor = useRef<string>('');
-  useEffect(() => {
+  // URL ?seq= / ?turn= 或 JumpRail 跳转：在 useLayoutEffect 同步落位，绘制前到位零白屏过冲
+  useLayoutEffect(() => {
     if (wantSeq === null || !loaded) return;
     const id = `${location.key}:${wantSeq}:${jumpNow ? jump?.id : ''}`;
     if (doneFor.current === id) return;
@@ -217,8 +274,8 @@ export function useScrollFollow({
     el.scrollIntoView({ block: tall ? 'start' : 'center' });
     unfollowAndSync();
     setHl(wantSeq);
-    const t: number = window.setTimeout(() => setHl(null), 3000);
-    return () => window.clearTimeout(t);
+    window.clearTimeout(hlTimerRef.current);
+    hlTimerRef.current = window.setTimeout(() => setHl(null), 3000);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [wantSeq, loaded, turns, location.key, jump]);
 
@@ -232,6 +289,7 @@ export function useScrollFollow({
   };
   const towards = (dir: 'up' | 'down'): void => {
     const el: HTMLDivElement | null = box.current;
+    ownUntilRef.current = 0;
     touched();
     if (el) apply(F.intent(fs.current, dir, metrics(el)));
   };
@@ -258,9 +316,16 @@ export function useScrollFollow({
     if (dir) towards(dir);
     else touched();
   };
-  const onPointerDown = (): void => {
+  const onPointerDown = (e?: React.PointerEvent): void => {
     touched();
-    clickAt.current = Date.now();
+    const target = e?.target instanceof Element ? e.target : null;
+    if (e?.target === box.current) {
+      // 直接点在滚动容器上（常见为拖原生滚动条）：立刻清除程序滚动令牌
+      ownUntilRef.current = 0;
+    }
+    if (target && target.closest(FOLD_TOGGLE_SELECTOR) && !target.closest('[data-live="1"]')) {
+      clickAt.current = Date.now();
+    }
   };
   const onScroll = (): void => {
     const el: HTMLDivElement | null = box.current;
@@ -271,7 +336,17 @@ export function useScrollFollow({
         scrollRafRef.current = 0;
         const curEl: HTMLDivElement | null = box.current;
         if (!curEl) return;
-        apply(F.scrolled(fs.current, metrics(curEl), Date.now() - userAt.current < 800));
+        const m = metrics(curEl);
+        const ownActive: boolean = Date.now() <= ownUntilRef.current;
+        const shrink: number = lastHeightRef.current > 0 ? lastHeightRef.current - m.height : 0;
+        const heightShrunk: boolean =
+          shrink > 1 &&
+          fs.current.follow &&
+          m.top < fs.current.lastTop &&
+          (Math.abs((fs.current.lastTop - m.top) - shrink) <= 4 || F.distance(m) <= 2);
+        lastHeightRef.current = m.height;
+        lastClientHRef.current = m.client;
+        apply(F.scrolled(fs.current, m, Date.now() - userAt.current < 800, { ownActive, heightShrunk }));
       });
     }
     window.clearTimeout(markTimer.current);
@@ -296,26 +371,48 @@ export function useScrollFollow({
       pull();
       syncLatest();
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-  // 往上补更早的轮次（Conversation.tsx）：补之前记下眼前最上面那条，补完把它放回原处。
-  // 这次滚动是程序的（ownTop），不改跟随，也不收起话题页的总览。浏览器自己做了滚动锚定时差值是 0，不会挪两次
-  const held = useRef<{ seq: number; offset: number } | null>(null);
-  const holdPlace = useCallback((): void => {
+  }, [pull, syncLatest]);
+  // 换窗/补更早轮次/过程区自动折叠前记下眼前锚点，提交后把同一视觉行放回原处。
+  // 这次滚动是程序的（ownTop + 短期令牌），不改跟随，也不收起话题页的总览。
+  const held = useRef<HeldAnchor | null>(null);
+  const holdPlace = useCallback((anchor?: Element | { seq: number; offset: number } | null): void => {
     const el: HTMLDivElement | null = box.current;
-    held.current = el ? topVisible(el) : null;
+    if (!el) {
+      held.current = null;
+      return;
+    }
+    if (anchor && typeof anchor === 'object' && 'seq' in anchor && 'offset' in anchor) {
+      held.current = { kind: 'seq', seq: anchor.seq, offset: anchor.offset };
+      return;
+    }
+    if (anchor instanceof Element && anchor.isConnected && el.contains(anchor)) {
+      held.current = { kind: 'el', el: anchor, offset: anchor.getBoundingClientRect().top - el.getBoundingClientRect().top };
+      return;
+    }
+    const top = topVisible(el);
+    held.current = top ? { kind: 'seq', ...top } : null;
   }, []);
-  const restorePlace = useCallback((): void => {
+  const restorePlace = useCallback((): boolean => {
     const el: HTMLDivElement | null = box.current;
     const h = held.current;
     held.current = null;
-    if (!el || !h) return;
-    const node: Element | null = el.querySelector(`[data-seq="${h.seq}"]`);
-    if (!node) return;
+    if (!el || !h) return false;
+    const node: Element | null =
+      h.kind === 'el'
+        ? (h.el.isConnected && el.contains(h.el) ? h.el : null)
+        : el.querySelector(`[data-seq="${h.seq}"]`);
+    if (!node) return false;
     const before: number = el.scrollTop;
-    el.scrollTop += node.getBoundingClientRect().top - el.getBoundingClientRect().top - h.offset;
+    const delta: number = node.getBoundingClientRect().top - el.getBoundingClientRect().top - h.offset;
+    if (Math.abs(delta) < 0.5) return false;
+    el.scrollTop = Math.max(0, before + delta);
+    ownUntilRef.current = Date.now() + OWN_SCROLL_TOKEN_MS;
+    lastHeightRef.current = el.scrollHeight;
+    lastClientHRef.current = el.clientHeight;
     fs.current = F.pulled(fs.current, before, el.scrollTop);
-  }, []);
+    syncLatest();
+    return true;
+  }, [syncLatest]);
   const jumpToSeq = useCallback((seq: number): void => {
     setJump((j) => ({ seq, id: (j?.id ?? 0) + 1, at: locKey.current }));
   }, []);
@@ -340,5 +437,6 @@ export function useScrollFollow({
     unfollowAndSync,
     holdPlace,
     restorePlace,
+    pull,
   };
 }

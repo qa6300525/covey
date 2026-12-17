@@ -330,3 +330,27 @@ test('手机话题页顶部进度栏与对话区不共用同级 key，且按当�
   assert.match(page, /<Conversation\s+key=\{`conv:\$\{key\}`\}/u, 'Conversation 需使用独立前缀 key');
   assert.match(ov, /const latestTurn:\s*TurnView \| undefined = live \?\? last;\s*const plan:\s*PlanItem\[\] = latestTurn\?\.plan \?\? \[\];/u, '进度步骤仅取当前会话最新任务，不跨轮借用旧任务步骤');
 });
+
+test('T387 零跳动：pulled 同步 lastTop、ownActive 短期程序滚动令牌与非用户收缩不断跟', () => {
+  // 1) pulled 同步更新 lastTop，防止后续异步帧计算虚假 delta
+  let s = F.start(true, 100);
+  s = F.pulled(s, 100, 420);
+  assert.equal(s.ownTop, 420);
+  assert.equal(s.lastTop, 420);
+
+  // 2) 程序拉底后、异步 onScroll 到达前内容又增高导致 scrollTop 偏移 >=2px：ownActive=true 仍判为 own，不收总览、不断跟随
+  const stepOwn = F.scrolled(s, { top: 460, height: 1200, client: 500 }, true, { ownActive: true });
+  assert.equal(stepOwn.cause, 'own');
+  assert.equal(stepOwn.overview, null);
+  assert.equal(stepOwn.s.follow, true);
+
+  // 3) 跟随时非用户触发的内容收缩（浏览器夹回 scrollTop），即使 800ms 内刚点过页面也不得误判为用户上翻断跟
+  const beforeShrink = F.start(true, 1500);
+  const stepShrink = F.scrolled(beforeShrink, { top: 1200, height: 1700, client: 500 }, true, { heightShrunk: true });
+  assert.equal(stepShrink.cause, 'other');
+  assert.equal(stepShrink.s.follow, true, '非用户收缩夹回 scrollTop 不得断开自动跟随');
+
+  // 4) covey.css .feed 必须禁浏览器原生 overflow-anchor 避免与 JS holdPlace/restorePlace 互相打架
+  const css = readFileSync(join(CV, 'covey.css'), 'utf8');
+  assert.match(css, /\.cv \.feed\{[^}]*overflow-anchor:\s*none/u, '.feed 须设 overflow-anchor: none');
+});

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, ChevronUp, Pencil, RotateCcw } from 'lucide-react';
 import type { SnapshotTopic, StepView, TurnAnswer, TurnView } from '@shared/api.interface';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
@@ -260,47 +260,55 @@ const AgentTurnInner: React.FC<{
   onStopAndSwitch?: () => void;
   onDiagnose?: () => void;
   busyAction?: boolean;
-}> = ({ turn, hl, who, avatar, fail, hideBody, onQuote, roomKey, topicKey, liveTopic, connectionLost, sseMode, onReconnect, onStopAndRetry, onStopAndSwitch, onDiagnose, busyAction }) => {
+  onDomGrow?: () => void;
+  onBeforeAutoFold?: (anchorEl?: Element | null) => void;
+  onAfterAutoFold?: () => void;
+}> = ({ turn, hl, who, avatar, fail, hideBody, onQuote, roomKey, topicKey, liveTopic, connectionLost, sseMode, onReconnect, onStopAndRetry, onStopAndSwitch, onDiagnose, busyAction, onDomGrow, onBeforeAutoFold, onAfterAutoFold }) => {
   const live: boolean = turn.status === 'running';
   const stopped: boolean = turn.status === 'stopped';
   const now: number = useTick(live && !connectionLost ? 1000 : 0);
+  const replyAnchorRef = useRef<HTMLDivElement | null>(null);
+  const pendingAutoFoldRestoreRef = useRef<boolean>(false);
   const handleProcessOpenChange = useCallback((hasOpen: boolean) => {
     hasOpenProcessRef.current = hasOpen;
   }, []);
   const handleProcessAutoFold = useCallback(() => {
+    onBeforeAutoFold?.(replyAnchorRef.current);
+    pendingAutoFoldRestoreRef.current = true;
     setAutoFolding(false);
     setOpen(false);
-  }, []);
+  }, [onBeforeAutoFold]);
   const st = turnStats(turn);
   const elapsed: number | null = live && turn.started_at ? now - turn.started_at : (st?.seconds ?? turn.seconds ?? null);
   const hasFigs: boolean = !!(turn.usage || turn.speed || turn.context);
   const hasSteps: boolean = !!turn.steps?.length || !!turn.live_events?.length;
   const hasRealTools: boolean = !!turn.steps?.some((s) => s.kind !== 'content' && s.kind !== 'reasoning');
+  const hasFailedStep: boolean = !!turn.steps?.some((s) => s.status === 'failed');
+  const reducedMotion: boolean = typeof window !== 'undefined' && Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
   // 仿 Codex：执行中被取消/停止的轮次默认保留已执行的过程展开展示，不瞬间消失（仍可手动折叠）
   // 正常完成轮若运行中曾展开工具批次，则在 2.6s 自动折叠期间保持挂载不闪烁，到点由 onAutoFold 收起
   const [open, setOpen] = useState<boolean>(() => stopped && hasSteps);
   const [autoFolding, setAutoFolding] = useState<boolean>(false);
   const prevLiveRef = useRef<boolean>(live);
+  const autoExpandedRef = useRef<boolean>(false);
   const hasOpenProcessRef = useRef<boolean>(false);
+  const canAutoFold: boolean = isAutoFoldEligibleStatus(turn.status) && hasOpenProcessRef.current && !hasFailedStep && !reducedMotion;
   const settlingStopped: boolean = prevLiveRef.current && !live && stopped && hasSteps;
-  const settlingDone: boolean =
-    prevLiveRef.current && !live && hasSteps && isAutoFoldEligibleStatus(turn.status) && hasOpenProcessRef.current;
-  useEffect(() => {
-    if (prevLiveRef.current && !live && hasSteps) {
-      if (stopped) {
-        setOpen(true);
-      } else if (isAutoFoldEligibleStatus(turn.status) && hasOpenProcessRef.current) {
-        setAutoFolding(true);
-      }
-    } else if (live) {
-      setAutoFolding(false);
-    }
-    prevLiveRef.current = live;
-  }, [live, stopped, hasSteps, turn.status]);
+  const settlingDone: boolean = prevLiveRef.current && !live && hasSteps && canAutoFold;
   const desktop: boolean = useIsDesktop();
   const storeTopic: string = topicKey || turn.topic_key || '';
   const replyKey: string = replyExpandKey(turn);
   const [bodyExpanded, setBodyExpanded] = useState<boolean>(() => Boolean(storeTopic && replyKey && expandedReplyStore.isExpanded(storeTopic, replyKey)));
+  // 手机端正在流式观看的回复在结束瞬间保持展开，避免 live: true -> false 突然裁切为 320px 触发整屏回弹
+  if (live) {
+    autoExpandedRef.current = false;
+  }
+  if (prevLiveRef.current && !live && !autoExpandedRef.current) {
+    autoExpandedRef.current = true;
+    if (!desktop && !bodyExpanded) {
+      setBodyExpanded(true);
+    }
+  }
   useEffect(() => {
     setBodyExpanded(Boolean(storeTopic && replyKey && expandedReplyStore.isExpanded(storeTopic, replyKey)));
   }, [storeTopic, replyKey]);
@@ -310,9 +318,32 @@ const AgentTurnInner: React.FC<{
   const showFall: boolean = (live && (hasSteps || (!!turn.body && !hideBody))) || (panelOpen && (hasSteps || hasFigs));
   const foldableBody: boolean = shouldFoldMobileReply(turn.body, { desktop, live, hideBody });
   const foldedBody: boolean = foldableBody && !bodyExpanded && !hl;
+  useEffect(() => {
+    if (prevLiveRef.current && !live) {
+      if (!desktop && foldableBody && storeTopic && replyKey) {
+        expandedReplyStore.setExpanded(storeTopic, replyKey, true);
+      }
+      if (hasSteps) {
+        if (stopped) {
+          setOpen(true);
+        } else if (canAutoFold) {
+          setAutoFolding(true);
+        }
+      }
+    } else if (live) {
+      setAutoFolding(false);
+    }
+    prevLiveRef.current = live;
+  }, [live, stopped, hasSteps, turn.status, canAutoFold, desktop, foldableBody, storeTopic, replyKey]);
+  useLayoutEffect(() => {
+    if (!panelOpen && pendingAutoFoldRestoreRef.current) {
+      pendingAutoFoldRestoreRef.current = false;
+      onAfterAutoFold?.();
+    }
+  }, [panelOpen, onAfterAutoFold]);
   const ring: React.CSSProperties = hl ? { boxShadow: JUMP_RING, borderRadius: 10 } : {};
   return (
-    <div className="msg" data-seq={turn.seq} data-room-key={roomKey} style={ring}>
+    <div className="msg" data-seq={turn.seq} data-room-key={roomKey} data-live={live ? '1' : undefined} style={ring}>
       <div className="who">
         {avatar ?? <span className="avc">{who.slice(0, 1)}</span>}
         <b>{who}</b>
@@ -382,6 +413,7 @@ const AgentTurnInner: React.FC<{
               onOpenChange={handleProcessOpenChange}
               onAutoFold={handleProcessAutoFold}
               fallbackBody={live && !hideBody ? turn.body : undefined}
+              onDomGrow={onDomGrow}
             />
           ) : turn.steps?.length ? (
             <Waterfall steps={turn.steps} live={live} />
@@ -393,7 +425,7 @@ const AgentTurnInner: React.FC<{
       ) : null}
       {turn.body && !live && !hideBody ? (
         foldableBody ? (
-          <div className={`rf-wrap${foldedBody ? ' is-folded' : ' is-expanded'}`} data-testid="mobile-reply-fold">
+          <div ref={replyAnchorRef} className={`rf-wrap${foldedBody ? ' is-folded' : ' is-expanded'}`} data-testid="mobile-reply-fold">
             <div className="rf-body" data-folded={foldedBody ? '1' : '0'}>
               <Md body={turn.body} dim={false} />
               {foldedBody ? <div className="rf-fade" aria-hidden="true" /> : null}
@@ -416,7 +448,9 @@ const AgentTurnInner: React.FC<{
             </button>
           </div>
         ) : (
-          <Md body={turn.body} dim={false} />
+          <div ref={replyAnchorRef}>
+            <Md body={turn.body} dim={false} />
+          </div>
         )
       ) : null}
       {live ? null : <ArtifactFold items={turn.artifacts} />}
@@ -469,10 +503,13 @@ interface ChatRoundProps {
   onStopAndSwitch?: () => void;
   onDiagnose?: () => void;
   busyAction?: boolean;
+  onDomGrow?: () => void;
+  onBeforeAutoFold?: (anchorEl?: Element | null) => void;
+  onAfterAutoFold?: () => void;
 }
 
 /** 一轮：你说的几句（气泡）和回答（历史已完成轮次按引用跳过重渲染） */
-const ChatRoundInner: React.FC<ChatRoundProps> = ({ owner, agent, between, after, hl, who, avatar, fail, hideBody, topicKey, onEditResend, maxSeq = 0, getMaxSeq, liveTopic, connectionLost, sseMode, onReconnect, onStopAndRetry, onStopAndSwitch, onDiagnose, busyAction }) => (
+const ChatRoundInner: React.FC<ChatRoundProps> = ({ owner, agent, between, after, hl, who, avatar, fail, hideBody, topicKey, onEditResend, maxSeq = 0, getMaxSeq, liveTopic, connectionLost, sseMode, onReconnect, onStopAndRetry, onStopAndSwitch, onDiagnose, busyAction, onDomGrow, onBeforeAutoFold, onAfterAutoFold }) => (
   <>
     {owner.map((o: TurnView) => (
       <OwnerBubble
@@ -503,6 +540,9 @@ const ChatRoundInner: React.FC<ChatRoundProps> = ({ owner, agent, between, after
         onStopAndSwitch={onStopAndSwitch}
         onDiagnose={onDiagnose}
         busyAction={busyAction}
+        onDomGrow={onDomGrow}
+        onBeforeAutoFold={onBeforeAutoFold}
+        onAfterAutoFold={onAfterAutoFold}
       />
     ) : null}
     {after}
@@ -525,6 +565,7 @@ export const ChatRound = React.memo(ChatRoundInner, (prev: ChatRoundProps, next:
   if (prev.hideBody !== next.hideBody || prev.topicKey !== next.topicKey || prev.onEditResend !== next.onEditResend) return false;
   if (prev.getMaxSeq !== next.getMaxSeq) return false;
   if (prev.liveTopic !== next.liveTopic || prev.connectionLost !== next.connectionLost || prev.sseMode !== next.sseMode || prev.busyAction !== next.busyAction) return false;
+  if (prev.onDomGrow !== next.onDomGrow || prev.onBeforeAutoFold !== next.onBeforeAutoFold || prev.onAfterAutoFold !== next.onAfterAutoFold) return false;
   if (!next.getMaxSeq && next.onEditResend && prev.maxSeq !== next.maxSeq) return false;
   return true;
 });

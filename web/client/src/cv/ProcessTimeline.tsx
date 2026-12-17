@@ -107,19 +107,35 @@ function sameToolList(a: readonly StepView[], b: readonly StepView[]): boolean {
   ));
 }
 
+function fnv32(s: string): string {
+  let h = 0x811c9dc5;
+  for (let i = 0; i < s.length; i += 1) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(36);
+}
+
 function buildGroups(steps: readonly StepView[], liveEvents?: readonly LiveProcessEvent[], fallbackBody?: string): NarrativeGroup[] {
   // 将模型带时间戳的 content/reasoning 事件与工具调用按时间戳稳定混排（同秒时模型说明排在工具前面）
   const combined: StepView[] = [];
   const tagged: { ts: number; pri: number; idx: number; step: StepView }[] = [];
+  const seenEvKeys = new Map<string, number>();
   (liveEvents ?? []).forEach((ev, idx) => {
     const txt = (ev.text || '').trim();
     if (!txt) return;
+    // 使用事件自身稳定 id 或 (kind + ts + 内容摘要哈希) 生成稳态 key，杜绝 32 条滑窗左移时全量重挂
+    const rawId = typeof ev.id === 'string' && ev.id.trim() ? ev.id.trim() : '';
+    const baseKey = rawId || `${ev.kind === 'reasoning' ? 'r' : 'c'}-${Math.round((ev.ts || 0) * 1000)}-${fnv32(txt.slice(0, 96))}`;
+    const dupIdx = seenEvKeys.get(baseKey) ?? 0;
+    seenEvKeys.set(baseKey, dupIdx + 1);
+    const stableId = dupIdx === 0 ? `ev-${baseKey}` : `ev-${baseKey}-${dupIdx}`;
     tagged.push({
       ts: ev.ts || 0,
       pri: 0,
       idx,
       step: {
-        id: `ev-${idx}-${Math.round((ev.ts || 0) * 1000)}`,
+        id: stableId,
         kind: ev.kind === 'reasoning' ? 'reasoning' : 'content',
         label: txt.split('\n')[0].slice(0, 120),
         detail: txt,
@@ -181,7 +197,7 @@ function buildGroups(steps: readonly StepView[], liveEvents?: readonly LiveProce
 
   if (pendingReasonings.length) {
     groups.push({
-      id: `r-tail-${groups.length}`,
+      id: `r-tail-${fnv32(pendingReasonings[0].slice(0, 96))}`,
       ts: combined[combined.length - 1]?.started_at ?? null,
       content: '',
       reasonings: pendingReasonings,
@@ -410,7 +426,8 @@ const ProcessTimelineInner: React.FC<{
   hasStreamingBody?: boolean;
   onOpenChange?: (hasOpen: boolean) => void;
   onAutoFold?: () => void;
-}> = ({ steps, liveEvents, live, fallbackBody, turnStatus, turnKey, hasStreamingBody, onOpenChange, onAutoFold }) => {
+  onDomGrow?: () => void;
+}> = ({ steps, liveEvents, live, fallbackBody, turnStatus, turnKey, hasStreamingBody, onOpenChange, onAutoFold, onDomGrow }) => {
   const [opened, setOpened] = useState<ReadonlySet<string>>(() => new Set<string>());
   const [picked, setPicked] = useState<ReadonlySet<string>>(() => new Set<string>());
   const groupCacheRef = useRef<Map<string, NarrativeGroup>>(new Map());
@@ -513,7 +530,7 @@ const ProcessTimelineInner: React.FC<{
             {g.content ? (
               <div className="pt-content">
                 {g.ts ? <span className="pt-ts">{clockHM(g.ts)}</span> : null}
-                <Md body={g.content} streaming={live && isLast} />
+                <Md body={g.content} streaming={live && isLast} onStreamFlush={live && isLast ? onDomGrow : undefined} />
               </div>
             ) : null}
             {g.tools.length ? (

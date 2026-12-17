@@ -288,19 +288,28 @@ export const expandedReplyStore: ExpandedReplyStore = createExpandedReplyStore()
 
 type ResizeCallback = (el: Element) => void;
 
-let sharedRo: ResizeObserver | null = null;
-const callbacksByTarget = new Map<Element, Set<ResizeCallback>>();
-const pendingTargets = new Set<Element>();
+type ResizeBoxKey = ResizeObserverBoxOptions;
+
+interface SharedRoBucket {
+  ro: ResizeObserver;
+  callbacksByTarget: Map<Element, Set<ResizeCallback>>;
+  pendingTargets: Set<Element>;
+}
+
+const roBuckets = new Map<ResizeBoxKey, SharedRoBucket>();
 let flushRaf = 0;
 
 function flushResizes(): void {
   flushRaf = 0;
-  const batch: Element[] = [...pendingTargets];
-  pendingTargets.clear();
-  for (const el of batch) {
-    const cbs: Set<ResizeCallback> | undefined = callbacksByTarget.get(el);
-    if (!cbs) continue;
-    for (const cb of [...cbs]) cb(el);
+  for (const bucket of roBuckets.values()) {
+    if (bucket.pendingTargets.size === 0) continue;
+    const batch: Element[] = [...bucket.pendingTargets];
+    bucket.pendingTargets.clear();
+    for (const el of batch) {
+      const cbs: Set<ResizeCallback> | undefined = bucket.callbacksByTarget.get(el);
+      if (!cbs) continue;
+      for (const cb of [...cbs]) cb(el);
+    }
   }
 }
 
@@ -313,10 +322,13 @@ function scheduleFlush(): void {
   }
 }
 
-function ensureSharedRo(): ResizeObserver | null {
-  if (sharedRo) return sharedRo;
+function ensureSharedBucket(box: ResizeBoxKey): SharedRoBucket | null {
+  const existing = roBuckets.get(box);
+  if (existing) return existing;
   if (typeof ResizeObserver === 'undefined') return null;
-  sharedRo = new ResizeObserver((entries: ResizeObserverEntry[]) => {
+  const callbacksByTarget = new Map<Element, Set<ResizeCallback>>();
+  const pendingTargets = new Set<Element>();
+  const ro = new ResizeObserver((entries: ResizeObserverEntry[]) => {
     for (const entry of entries) {
       if (entry.target && callbacksByTarget.has(entry.target)) {
         pendingTargets.add(entry.target);
@@ -324,49 +336,55 @@ function ensureSharedRo(): ResizeObserver | null {
     }
     if (pendingTargets.size > 0) scheduleFlush();
   });
-  return sharedRo;
+  const bucket: SharedRoBucket = { ro, callbacksByTarget, pendingTargets };
+  roBuckets.set(box, bucket);
+  return bucket;
 }
 
 /**
- * 订阅元素的尺寸变化：全站共用同一个 ResizeObserver 实例，同帧多次触发合并为单次 rAF 回调。
+ * 订阅元素的尺寸变化：全站按 ResizeObserverBoxOptions（如 content-box / border-box）分桶共享单例，
+ * 避免同一元素先后按不同 box 订阅时后者的 border-box 选项被前者吞掉；同帧多次触发合并为单次 rAF 回调。
  * 所有目标退订后自动 disconnect 并释放单例。
  */
 export function observeResize(el: Element, cb: ResizeCallback, options?: ResizeObserverOptions): () => void {
-  const ro: ResizeObserver | null = ensureSharedRo();
-  if (!ro) return () => {};
-  let cbs: Set<ResizeCallback> | undefined = callbacksByTarget.get(el);
+  const box: ResizeBoxKey = options?.box ?? 'content-box';
+  const bucket: SharedRoBucket | null = ensureSharedBucket(box);
+  if (!bucket) return () => {};
+  let cbs: Set<ResizeCallback> | undefined = bucket.callbacksByTarget.get(el);
   if (!cbs) {
     cbs = new Set<ResizeCallback>();
-    callbacksByTarget.set(el, cbs);
-    if (options) ro.observe(el, options);
-    else ro.observe(el);
+    bucket.callbacksByTarget.set(el, cbs);
+    if (options) bucket.ro.observe(el, options);
+    else bucket.ro.observe(el);
   }
   cbs.add(cb);
   let active = true;
   return () => {
     if (!active) return;
     active = false;
-    const set: Set<ResizeCallback> | undefined = callbacksByTarget.get(el);
+    const curBucket = roBuckets.get(box);
+    if (!curBucket) return;
+    const set: Set<ResizeCallback> | undefined = curBucket.callbacksByTarget.get(el);
     if (!set) return;
     set.delete(cb);
     if (set.size === 0) {
-      callbacksByTarget.delete(el);
-      pendingTargets.delete(el);
-      sharedRo?.unobserve(el);
+      curBucket.callbacksByTarget.delete(el);
+      curBucket.pendingTargets.delete(el);
+      curBucket.ro.unobserve(el);
     }
-    if (callbacksByTarget.size === 0) {
-      if (flushRaf && typeof cancelAnimationFrame === 'function') {
-        cancelAnimationFrame(flushRaf);
-        flushRaf = 0;
-      }
-      pendingTargets.clear();
-      sharedRo?.disconnect();
-      sharedRo = null;
+    if (curBucket.callbacksByTarget.size === 0) {
+      curBucket.pendingTargets.clear();
+      curBucket.ro.disconnect();
+      roBuckets.delete(box);
+    }
+    if (roBuckets.size === 0 && flushRaf && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(flushRaf);
+      flushRaf = 0;
     }
   };
 }
 
-/** 当前活跃的共享 ResizeObserver 实例数（0 或 1），单测用 */
+/** 当前活跃的共享 ResizeObserver 实例数（按 box 分桶，0 / 1 / 2），单测用 */
 export function sharedResizeObserverCount(): number {
-  return sharedRo ? 1 : 0;
+  return roBuckets.size;
 }

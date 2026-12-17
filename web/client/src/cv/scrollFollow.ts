@@ -75,20 +75,30 @@ export function intent(s: Follow, dir: 'up' | 'down', m: Metrics): Step {
   return { s: { ...s, follow: s.follow || atBottom(m), homing: false, ownTop: null }, cause: 'user', overview: null };
 }
 
+export interface ScrollStepOptions {
+  /** 程序刚改完 scrollTop 的短期令牌：期间即使内容继续增高使 ownTop 产生微偏，仍认作程序滚动 */
+  ownActive?: boolean;
+  /** 内容非用户触发收缩（浏览器夹回 scrollTop），不断开自动跟随 */
+  heightShrunk?: boolean;
+}
+
 /**
  * 一次滚动事件。user：最近有你的输入（滚轮、触摸、按键、按下滚动条），由调用方按时间窗判断。
  * 程序自己设的 scrollTop（ownTop）优先认出来，哪怕你刚动过滚轮：这就是 T603 的 bug，
  * 跟随拉到底被当成“你往下滚”，总览收起，滚动区变得滚不动，往上滚就失败了。
  */
-export function scrolled(s: Follow, m: Metrics, user: boolean): Step {
+export function scrolled(s: Follow, m: Metrics, user: boolean, opts?: ScrollStepOptions): Step {
   const delta: number = m.top - s.lastTop;
   const d: number = distance(m);
-  if (s.ownTop !== null && Math.abs(m.top - s.ownTop) < 2) {
+  if (s.ownTop !== null && (Math.abs(m.top - s.ownTop) < 2 || opts?.ownActive)) {
     return { s: { ...s, lastTop: m.top, ownTop: null }, cause: 'own', overview: null };
   }
   if (s.homing) {
     const done: boolean = d < NEAR_BOTTOM;
     return { s: { ...s, lastTop: m.top, follow: true, homing: !done, ownTop: null }, cause: 'own', overview: null };
+  }
+  if (opts?.heightShrunk && delta < 0 && s.follow) {
+    return { s: { ...s, lastTop: m.top, ownTop: null }, cause: 'other', overview: null };
   }
   if (user) {
     let follow: boolean = s.follow;
@@ -109,7 +119,7 @@ export function scrolled(s: Follow, m: Metrics, user: boolean): Step {
 
 /** 程序把 scrollTop 从 before 设成了 after（after 是设完读回来的值）。没变就不会有滚动事件，不记 */
 export const pulled = (s: Follow, before: number, after: number): Follow =>
-  Math.abs(after - before) < 1 ? s : { ...s, ownTop: after };
+  Math.abs(after - before) < 1 ? s : { ...s, lastTop: after, ownTop: after };
 
 /** 点「回到最新」 */
 export const home = (s: Follow): Follow => ({ ...s, follow: true, homing: true, ownTop: null, downBy: 0 });

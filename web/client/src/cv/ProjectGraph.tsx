@@ -50,7 +50,7 @@ const cvar = (k: ToneKey): string => `var(--st-${k})`;
 
 const Drawer: React.FC<{ t: SnapshotTopic; m: ProjectMetrics; onClose: () => void }> = ({ t, m, onClose }) => {
   const nav = useNavigate();
-  const { data } = useTurns(t.key);
+  const { data } = useTurns(t.key, 'aside');
   const now: number = useTick(1000);
   const agent: TurnView[] = (data?.turns ?? []).filter((x: TurnView) => x.role !== 'owner' && x.role !== 'event');
   const last: TurnView | undefined = agent.find((x: TurnView) => x.status === 'running') ?? agent[agent.length - 1];

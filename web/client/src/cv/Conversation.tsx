@@ -504,14 +504,28 @@ export const Conversation: React.FC<{
     });
   }, [butler, detailKind, detailUnseen, detailTone, detailUpdatedAt, topicKey, qc]);
 
+  const findEchoedOwner = useCallback((p: Pending): TurnView | undefined => (
+    turns.find((t: TurnView) => t.role === 'owner'
+      && (t.seq > p.baseSeq || (t.seq === p.baseSeq && (t.started_at ?? 0) * 1000 >= p.at - ECHO_SKEW_MS))
+      && (p.files?.length ? t.body.trim().startsWith(p.text.trim()) : t.body.trim() === p.text.trim()))
+  ), [turns]);
+
+  // 同步过滤已在 turns 中回显的 pending，消除“真实气泡 + 乐观气泡”同屏 1 帧双显跳动
+  const visiblePending: Pending[] = useMemo(() => {
+    if (!pending.length || !loaded) return pending;
+    return pending.filter((p: Pending) => {
+      if (findEchoedOwner(p)) return false;
+      if (room && turns.some((t: TurnView) => t.key === `ob-${p.id}`)) return false;
+      return true;
+    });
+  }, [pending, loaded, findEchoedOwner, room, turns]);
+
   useEffect(() => {
     if (!pending.length || !loaded) return;
     const gone: string[] = [];
     for (const p of pending) {
       // 补充进在跑的任务时，你那一行排在在跑那一轮前面、占了它原来的 seq（它挪到下一个）：同 seq 的，写下的时刻在发出之后（容两分钟钟差）也算回来了
-      const back: TurnView | undefined = turns.find((t: TurnView) => t.role === 'owner'
-        && (t.seq > p.baseSeq || (t.seq === p.baseSeq && (t.started_at ?? 0) * 1000 >= p.at - ECHO_SKEW_MS))
-        && (p.files?.length ? t.body.trim().startsWith(p.text.trim()) : t.body.trim() === p.text.trim()));
+      const back: TurnView | undefined = findEchoedOwner(p);
       const echoed: boolean = !!back;
       // 你那一行回来了、Covey 的图还没到：那一行先接着画这里的本地图（T933），不退回“附件：图片 N 张”
       if (back && !back.images?.length) keepLocalImages(back.key, localImagesOf(p.files));
@@ -520,7 +534,7 @@ export const Conversation: React.FC<{
       if (echoed || landed || (row?.state === 'done' && (ageMs(p.at) ?? 0) > 20000)) gone.push(p.id);
     }
     if (gone.length) removePending(topicKey, gone);
-  }, [pending, turns, outbox, loaded, topicKey, room]);
+  }, [pending, turns, outbox, loaded, topicKey, room, findEchoedOwner]);
 
   const keptRows = useRef<RoomTurn[]>(NO_ROWS);
   const rows: TurnView[] = useMemo(() => {
@@ -653,7 +667,18 @@ export const Conversation: React.FC<{
   const councilSignal: string = councils.map((c: CouncilView) => `${c.id}:${c.status}:${c.stage}:${c.messages?.length ?? 0}:${c.updated_at ?? 0}`).join(',');
   const subagentSignal: string = subagents.map((s) => `${s.thread_id}:${s.status}:${s.step_count}:${s.conclusion.length}`).join(',');
   const clearSelRef = useRef<() => void>(() => {});
-  const signal = `${turns.length}:${turns[turns.length - 1]?.body.length ?? 0}:${turns[turns.length - 1]?.steps?.length ?? 0}:${pending.length}:${outbox[0]?.seq ?? 0}:${question?.token ?? ''}:${question?.state ?? ''}:${running}:${councilSignal}:${subagentSignal}`;
+  const runningTurnsSig: string = turns
+    .filter((t: TurnView) => t.status === 'running')
+    .map((t: TurnView) => {
+      const lastEv = t.live_events?.[t.live_events.length - 1];
+      const lastStep = t.steps?.[t.steps.length - 1];
+      const stageCode: string = typeof t.live_stage === 'string' ? t.live_stage : (t.live_stage?.code ?? '');
+      return `${t.seq}:${t.body.length}:${t.steps?.length ?? 0}:${lastStep?.status ?? ''}:${lastStep?.label?.length ?? 0}:${t.live_events?.length ?? 0}:${lastEv?.text?.length ?? 0}:${stageCode}:${t.reasoning_chars ?? 0}:${t.live_seq ?? 0}`;
+    })
+    .join('|');
+  // 乐观助手卡直挂到真实 running agent turn 现身，不再被 /snapshot 抢先翻红 mainRunning 提前卸掉造成二次闪烁
+  const hasOptimisticCard: boolean = mode === 'topic' && !turnRunning && pending.some((p: Pending) => p.phase !== 'failed');
+  const signal = `${turns.length}:${turns[turns.length - 1]?.seq ?? 0}:${turns[turns.length - 1]?.status ?? ''}:${turns[turns.length - 1]?.body.length ?? 0}:${turns[turns.length - 1]?.steps?.length ?? 0}:${runningTurnsSig}:${visiblePending.length}:${hasOptimisticCard ? 1 : 0}:${outbox[0]?.seq ?? 0}:${question?.token ?? ''}:${question?.state ?? ''}:${running}:${councilSignal}:${subagentSignal}`;
   const {
     box,
     isFollowing,
@@ -673,6 +698,7 @@ export const Conversation: React.FC<{
     unfollowAndSync,
     holdPlace,
     restorePlace,
+    pull,
   } = useScrollFollow({
     topicKey,
     loaded,
@@ -682,13 +708,46 @@ export const Conversation: React.FC<{
     onUserScroll,
     onScrollSideEffect: () => clearSelRef.current(),
   });
+  const lastVisibleRef = useRef<{ seq: number; groupIdx: number; offset: number } | null>(null);
+  const breakpointAnchorRef = useRef<number | null>(null);
+  const prevDesktopRef = useRef<boolean>(desktop);
+  if (prevDesktopRef.current !== desktop) {
+    prevDesktopRef.current = desktop;
+    // 跨 1024px 断点：先锁定阅读锚点并清掉旧断点高度表，再让滑窗以锚点为中心挂载，避免历史消息卸载与大跳位
+    heightsRef.current.clear();
+    if (!isFollowing()) {
+      const el: HTMLDivElement | null = box.current;
+      let vis = lastVisibleRef.current;
+      if (!vis && el) {
+        const feedTop: number = el.getBoundingClientRect().top;
+        for (const node of el.querySelectorAll<HTMLElement>('[data-seq]')) {
+          const seq: number = Number(node.dataset.seq);
+          if (!Number.isFinite(seq) || seq <= 0) continue;
+          const r: DOMRect = node.getBoundingClientRect();
+          if (r.bottom > feedTop + 1) {
+            const gIdx: number = groups.findIndex((g: Group) => g.agent?.seq === seq || g.owner.some((o) => o.seq === seq));
+            if (gIdx >= 0) {
+              vis = { seq, groupIdx: gIdx, offset: r.top - feedTop };
+              break;
+            }
+          }
+        }
+      }
+      if (vis) {
+        holdPlace({ seq: vis.seq, offset: vis.offset });
+        breakpointAnchorRef.current = vis.groupIdx;
+      } else {
+        holdPlace();
+      }
+    }
+  }
   const jumpGroup = useMemo(() => revealSeq === null ? -1 : groups.findIndex(
     (g) => g.agent?.seq === revealSeq || g.owner.some((o) => o.seq === revealSeq),
   ), [groups, revealSeq]);
   const effectiveAnchor: number | null =
     revealSeq !== null && jumpGroup >= 0 && revealSeq !== lastClearedRevealRef.current
       ? jumpGroup
-      : jumpAnchorGroup;
+      : (jumpAnchorGroup ?? breakpointAnchorRef.current);
   const windowResult: FeedWindowResult = useMemo(
     () => computeFeedWindow({
       keys: groupKeys,
@@ -765,24 +824,32 @@ export const Conversation: React.FC<{
     if (!el) return undefined;
     const syncH = (): void => {
       const h: number = el.clientHeight;
-      if (h > 0) setFeedViewportH((cur: number) => (cur === h ? cur : h));
+      if (h > 0) {
+        setFeedViewportH((cur: number) => {
+          if (cur === h) return cur;
+          if (cur > 0 && !isFollowing()) holdPlace();
+          return h;
+        });
+      }
     };
     syncH();
     return observeResize(el, syncH);
-  }, [box, loaded, topicKey]);
+  }, [box, loaded, topicKey, holdPlace, isFollowing]);
 
   // 仅当滚动跨过当前滑窗边界或需释放跳转锚点时才触发 React 更新，窗口内滚动零重渲染
   const winRafRef = useRef<number>(0);
   const clearJumpAnchor = useCallback((): void => {
     // 普通拖动由滚动帧统一换窗并保留阅读位置，别让每个 touchmove 提前换一次。
     if (effectiveAnchorRef.current === null) return;
+    if (!isFollowing()) holdPlace();
     lastClearedRevealRef.current = revealSeqRef.current;
     anchorLandedRef.current = false;
     anchorScrollTopRef.current = null;
+    breakpointAnchorRef.current = null;
     setJumpAnchorGroup(null);
     const el: HTMLDivElement | null = box.current;
     if (el) setFeedScrollTop(el.scrollTop);
-  }, [box]);
+  }, [box, holdPlace, isFollowing]);
   const syncWindowFromScroll = useCallback((): void => {
     winRafRef.current = 0;
     const el: HTMLDivElement | null = box.current;
@@ -790,6 +857,24 @@ export const Conversation: React.FC<{
     const top: number = el.scrollTop;
     const client: number = el.clientHeight;
     const nextFollow: boolean = isFollowing();
+    if (!nextFollow) {
+      const feedTop: number = el.getBoundingClientRect().top;
+      for (const node of el.querySelectorAll<HTMLElement>('[data-seq]')) {
+        const seq: number = Number(node.dataset.seq);
+        if (!Number.isFinite(seq) || seq <= 0) continue;
+        const r: DOMRect = node.getBoundingClientRect();
+        if (r.bottom > feedTop + 1) {
+          const itemKey: string | undefined = node.closest<HTMLElement>('.fw-item')?.dataset.fwKey;
+          const gIdx: number = itemKey ? groupKeysRef.current.indexOf(itemKey) : -1;
+          if (gIdx >= 0) {
+            lastVisibleRef.current = { seq, groupIdx: gIdx, offset: r.top - feedTop };
+            break;
+          }
+        }
+      }
+    } else {
+      lastVisibleRef.current = null;
+    }
     const cur: FeedWindowResult = windowResultRef.current;
     const candidate: FeedWindowResult = computeFeedWindow({
       keys: groupKeysRef.current,
@@ -813,6 +898,7 @@ export const Conversation: React.FC<{
       lastClearedRevealRef.current = revealSeqRef.current;
       anchorLandedRef.current = false;
       anchorScrollTopRef.current = null;
+      breakpointAnchorRef.current = null;
       setJumpAnchorGroup(null);
     }
     if (
@@ -822,7 +908,7 @@ export const Conversation: React.FC<{
       candidate.windowed !== cur.windowed ||
       nextFollow !== followBottomRef.current
     ) {
-      if (!nextFollow && !releaseAnchor && candidate.start < cur.start) holdPlace();
+      if (!nextFollow && !releaseAnchor && (candidate.start !== cur.start || candidate.end !== cur.end)) holdPlace();
       setFollowBottom(nextFollow);
       setFeedScrollTop(top);
     }
@@ -852,7 +938,7 @@ export const Conversation: React.FC<{
   }, [onScroll, syncWindowFromScroll]);
 
   const onFeedPointerDown = useCallback((e: React.PointerEvent<HTMLDivElement>): void => {
-    onPointerDown();
+    onPointerDown(e);
     const el: HTMLDivElement | null = box.current;
     if (!el) return;
     const rect: DOMRect = el.getBoundingClientRect();
@@ -942,9 +1028,35 @@ export const Conversation: React.FC<{
   };
   const loadEarlierRef = useRef(loadEarlier);
   loadEarlierRef.current = loadEarlier;
+  const handleBeforeAutoFold = useCallback((anchorEl?: Element | null): void => {
+    if (!isFollowing()) holdPlace(anchorEl ?? undefined);
+  }, [isFollowing, holdPlace]);
+  const handleAfterAutoFold = useCallback((): void => {
+    if (isFollowing()) {
+      pull();
+      return;
+    }
+    if (restorePlace()) {
+      const el: HTMLDivElement | null = box.current;
+      if (el) setFeedScrollTop(Math.max(0, el.scrollTop));
+    }
+  }, [isFollowing, pull, restorePlace, box]);
+
   useLayoutEffect(() => {
-    restorePlace();
-  }, [windowResult.start, windowResult.end, groups.length, restorePlace]);
+    const adjusted: boolean = restorePlace();
+    const el: HTMLDivElement | null = box.current;
+    if (breakpointAnchorRef.current !== null) {
+      breakpointAnchorRef.current = null;
+      if (el && !isFollowing()) {
+        holdPlace();
+        setFeedScrollTop(Math.max(0, el.scrollTop));
+      } else if (isFollowing()) {
+        pull();
+      }
+    } else if (adjusted && el && !isFollowing()) {
+      setFeedScrollTop(Math.max(0, el.scrollTop));
+    }
+  }, [windowResult.start, windowResult.end, windowResult.topSpacerPx, groups.length, desktop, holdPlace, restorePlace, pull, isFollowing, box]);
   // 滚到顶附近自动补服务端更早分页（大厅/专项页 room 模式）
   const earlier = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -1396,6 +1508,9 @@ export const Conversation: React.FC<{
                     onStopAndSwitch={g.agent?.status === 'running' && canSwitch ? handleOpenSwitch : undefined}
                     onDiagnose={g.agent?.status === 'running' ? handleDiagnose : undefined}
                     busyAction={waitActionBusy}
+                    onDomGrow={pull}
+                    onBeforeAutoFold={handleBeforeAutoFold}
+                    onAfterAutoFold={handleAfterAutoFold}
                   />
                 ) : room ? (
                   <RoomRound
@@ -1427,7 +1542,7 @@ export const Conversation: React.FC<{
             {unmatchedCouncils.map((c: CouncilView) => (
               <CouncilCard key={c.id} council={c} topicKey={topicKey} />
             ))}
-            {pending.map((p: Pending) => {
+            {visiblePending.map((p: Pending) => {
               const row: OutboxView | undefined = outbox.find((o: OutboxView) => o.op_id === p.id);
               return (
                 <PendingBubble
@@ -1440,7 +1555,7 @@ export const Conversation: React.FC<{
                 />
               );
             })}
-            {mode === 'topic' && !mainRunning && pending.some((p: Pending) => p.phase !== 'failed') ? (
+            {hasOptimisticCard ? (
               <OptimisticAssistantCard
                 who={topicWho}
                 avatar={topicAvatar}

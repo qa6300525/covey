@@ -329,3 +329,76 @@ test('满页截断时仅统计 agent 终态且按 seq 判定：owner 补充行�
   assert.ok(retryRow, '更小 seq 失败轮 ended_at=started_at+1 不得误删重试新轮');
   assert.equal(retryRow.status, 'running', '更小 seq 失败轮 ended_at=started_at+1 不得把重试新轮误标为 done');
 });
+
+test('T387 零跳动：排队补充下非末尾运行轮保护、truncated 截断、stopped 终态护栏与高 live_seq 吸收 web-push 全量字段', () => {
+  // 1) R4：running agent(:14) 后紧跟 queued owner(:15)，增量 poll 仅返回 :15 且话题仍 running -> 绝不闪空 :14
+  const runningAgent = {
+    ...turn('t1:14', 1000, '正在流式输出的长内容'),
+    seq: 14,
+    role: 'agent',
+    status: 'running',
+    ended_at: 0,
+    live_seq: 10,
+    job_id: 'j14',
+    steps: [{ id: 's1', kind: 'read', label: '读代码', started_at: 1000, ended_at: 1001, status: 'done' }],
+  };
+  const queuedOwner = {
+    ...turn('t1:15', 1010, '顺便把手机端边界也一起核对下'),
+    seq: 15,
+    role: 'owner',
+    status: 'queued',
+    ended_at: 0,
+  };
+  const prev = [
+    { ...turn('t1:13', 990, '主提问'), seq: 13, role: 'owner', status: 'done' },
+    runningAgent,
+    queuedOwner,
+  ];
+  const mergedR4 = mergeTopicTurns(prev, [queuedOwner], 13, prev, true);
+  assert.ok(mergedR4.some((t) => t.key === 't1:14' && t.status === 'running'), '排队补充位于末尾时，缺席的 running agent(:14) 必须保留');
+
+  // 2) truncated=true（命中 liveLimit=20/50 或增量上限 500）时不得按空缺误删运行轮
+  const mergedTrunc = mergeTopicTurns(prev, [queuedOwner], 13, prev, false, { truncated: true });
+  assert.ok(mergedTrunc.some((t) => t.key === 't1:14'), 'truncated=true 时不得误删未出现在响应里的运行轮');
+
+  // 3) stopped 终态不得被晚到 running 复活
+  const stoppedAgent = { ...runningAgent, status: 'stopped', ended_at: 1020 };
+  const afterStopped = mergeTopicTurns([prev[0], stoppedAgent], [runningAgent], 13);
+  assert.equal(afterStopped.find((t) => t.key === 't1:14')?.status, 'stopped', 'stopped 终态不得被晚到 running 复活');
+
+  // 4) old.live_seq > incoming.live_seq 时保留 SSE 较新阶段/正文，同时吸收 web-push 带来的 steps/usage/context/plan
+  const sseNewer = { ...runningAgent, live_seq: 12, body: '实时更新更长的流式正文', steps: [], usage: { output: 50 } };
+  const webPushFull = {
+    ...runningAgent,
+    live_seq: 9,
+    body: '较旧正文',
+    steps: [{ id: 's1', kind: 'command', label: '跑测试', started_at: 1000, ended_at: 1002, status: 'done' }],
+    usage: { input: 2000, output: 40, total: 2040 },
+    context: { used: 2040, limit: 200000 },
+  };
+  const mergedPair = mergeTopicTurns([prev[0], sseNewer], [webPushFull], 13);
+  const t14 = mergedPair.find((t) => t.key === 't1:14');
+  assert.equal(t14.body, '实时更新更长的流式正文', '高 live_seq 正文不被旧正文回退');
+  assert.equal(t14.steps.length, 1, '高 live_seq 运行轮必须吸收 web-push 完整 steps');
+  assert.equal(t14.usage.input, 2000, '高 live_seq 运行轮必须吸收 web-push 完整 input usage');
+  assert.equal(t14.context.used, 2040, '高 live_seq 运行轮必须吸收 web-push context');
+
+  // 5) mergeRoomResponse 同步应用 running 保护（高 live_seq 不丢 web-push steps 且空 body 不擦除已有正文）
+  const roomFirst = mergeRoomResponse(undefined, {
+    butler_key: 'butler',
+    turns: [{ ...sseNewer, topic_key: 'lead', key: 'lead/14' }],
+    outbox: [],
+    cursor: 'c1',
+    has_more: false,
+  });
+  const roomMerged = mergeRoomResponse(roomFirst, {
+    butler_key: 'butler',
+    turns: [{ ...webPushFull, topic_key: 'lead', key: 'lead/14', body: '' }],
+    outbox: [],
+    cursor: 'c2',
+    has_more: false,
+  });
+  const rt14 = roomMerged.turns.find((t) => t.key === 'lead/14');
+  assert.equal(rt14.body, '实时更新更长的流式正文', '大厅/专项房同样不得被空 body 擦除已有正文');
+  assert.equal(rt14.steps.length, 1, '大厅/专项房同样应合并 steps');
+});

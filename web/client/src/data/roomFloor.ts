@@ -80,6 +80,50 @@ function isFinishedAgentTurn(t: TurnView): boolean {
   return t.role === 'agent' && t.status !== 'running' && t.status !== 'waiting';
 }
 
+const isTerminalStatus = (st: string | undefined): boolean => st === 'done' || st === 'failed' || st === 'stopped';
+
+/** 合并同 key 的运行轮：防止终态（含 stopped）复活、防止 live_seq 更高时丢弃 web-push 完整字段、防止空 body 擦除已有正文 */
+function mergeRunningTurnPair(old: TurnView | undefined, incoming: TurnView): TurnView {
+  if (!old) return incoming;
+  const sameJob = !old.job_id || !incoming.job_id || old.job_id === incoming.job_id;
+  if (incoming.status === 'running' && sameJob) {
+    if (isTerminalStatus(old.status)) return old;
+    if (old.status === 'running') {
+      const usage = mergeRunningUsage(old.usage, incoming.usage);
+      const steps = old.steps?.length || incoming.steps?.length ? mergeSteps(old.steps, incoming.steps) : undefined;
+      const liveEvents = old.live_events?.length || incoming.live_events?.length ? mergeEvents(old.live_events, incoming.live_events) : undefined;
+      const oldIsNewer = (old.live_seq ?? 0) > (incoming.live_seq ?? 0);
+      const body = oldIsNewer
+        ? (incoming.body.length > old.body.length ? incoming.body : old.body)
+        : (incoming.body.length >= old.body.length ? incoming.body : old.body);
+      if (oldIsNewer) {
+        // old 拥有更高 live_seq（来自 SSE）：保留 old 较新的实时阶段/心跳/正文，同时吸收 incoming 的完整 steps/live_events/usage/context/plan/images/stopping
+        return {
+          ...incoming,
+          ...old,
+          body,
+          ...(usage ? { usage } : {}),
+          ...(steps ? { steps } : {}),
+          ...(liveEvents ? { live_events: liveEvents } : {}),
+          ...(incoming.context && !old.context ? { context: incoming.context } : {}),
+          ...(incoming.plan && !old.plan ? { plan: incoming.plan } : {}),
+          ...(incoming.images?.length && !old.images?.length ? { images: incoming.images } : {}),
+          ...(incoming.artifacts?.length && !old.artifacts?.length ? { artifacts: incoming.artifacts } : {}),
+          ...(incoming.stopping !== undefined && old.stopping === undefined ? { stopping: incoming.stopping } : {}),
+        };
+      }
+      return {
+        ...incoming,
+        body,
+        ...(usage ? { usage } : {}),
+        ...(steps ? { steps } : {}),
+        ...(liveEvents ? { live_events: liveEvents } : {}),
+      };
+    }
+  }
+  return incoming;
+}
+
 /** 首次拉取或增量（after）合并：首次记下首屏下界，增量沿用旧下界不被重推的更早旧行拉低；
  *  服务端 /api/room 增量查询在未触及对应桶上限时始终带回仍在库中的 status='running' 及更新过的轮次，
  *  未截断且未出现在本次响应中的旧 running 行已被服务端按 last_seq 清理（如负责人静默唤醒被停止/结束），必须移除；
@@ -131,7 +175,7 @@ export function mergeRoomResponse(prev: RoomWithFloor | undefined, res: RoomResp
     }
     byKey.set(t.key, t);
   }
-  for (const t of res.turns) byKey.set(t.key, t);
+  for (const t of res.turns) byKey.set(t.key, mergeRunningTurnPair(byKey.get(t.key), t));
   for (const key of protectedKeys) {
     if (!byKey.has(key)) protectedKeys.delete(key);
   }
@@ -151,43 +195,34 @@ export function mergeRoomResponse(prev: RoomWithFloor | undefined, res: RoomResp
 const TURNS_INCREMENTAL_LIMIT = 500;
 
 /** 话题页 /api/topics/:key/turns 增量合并：服务端增量查询带 (seq > after or status = 'running' or _updated_at > since)，
- *  话题仍在执行时，增量暂缺最后的实时回答不代表它已被删除。 */
+ *  话题仍在执行时，增量暂缺运行中 agent 回答（含末尾存在 queued 排队补充消息的场景）不代表它已被删除。 */
 export function mergeTopicTurns(
   prevTurns: readonly TurnView[], nextTurns: readonly TurnView[], after: number,
   atRequest: readonly TurnView[] = prevTurns,
   running = false,
+  opts?: { truncated?: boolean },
 ): TurnView[] {
   const nextKeys = new Set<string>(nextTurns.map((t: TurnView) => t.key));
-  const complete: boolean = nextTurns.length < TURNS_INCREMENTAL_LIMIT;
+  const complete: boolean = opts?.truncated === true ? false : nextTurns.length < TURNS_INCREMENTAL_LIMIT;
   const byKey = new Map<string, TurnView>();
   for (const t of prevTurns) {
     if (complete && !nextKeys.has(t.key) && (t.status === 'running' || t.seq > after)) {
       const arrivedDuringFetch = atRequest !== prevTurns && !atRequest.includes(t);
-      const missingTail = running && t === prevTurns.at(-1) && !nextTurns.some((row) => row.seq >= t.seq);
-      if (t.status !== 'running' || t.live_seq == null || !(arrivedDuringFetch || missingTail)) continue;
+      const supersededByAgent = nextTurns.some(
+        (row) => row.role === 'agent' && (
+          (t.job_id && row.job_id === t.job_id && isTerminalStatus(row.status))
+          || (row.seq > t.seq && isTerminalStatus(row.status))
+        ),
+      );
+      // 保护任意仍在运行的 agent 轮次：即使末尾已有 owner(queued) 排队补充消息，也不得误删运行轮
+      const activeRunningAgent = running && t.role === 'agent' && t.status === 'running' && !supersededByAgent;
+      const recentStreamTurn = t.status === 'running' && arrivedDuringFetch && !supersededByAgent;
+      if (!(activeRunningAgent || recentStreamTurn)) continue;
     }
     byKey.set(t.key, t);
   }
   for (const t of nextTurns) {
-    const old = byKey.get(t.key);
-    if (old && t.status === 'running' && old.job_id && old.job_id === t.job_id) {
-      if (old.status === 'done' || old.status === 'failed') continue;
-      if (old.status === 'running') {
-        const usage = mergeRunningUsage(old.usage, t.usage);
-        if ((old.live_seq ?? 0) > (t.live_seq ?? 0)) {
-          if (usage) byKey.set(t.key, { ...old, usage });
-          continue;
-        }
-        byKey.set(t.key, {
-          ...t,
-          ...(usage ? { usage } : {}),
-          ...(old.steps?.length ? { steps: mergeSteps(old.steps, t.steps) } : {}),
-          ...(old.live_events?.length ? { live_events: mergeEvents(old.live_events, t.live_events) } : {}),
-        });
-        continue;
-      }
-    }
-    byKey.set(t.key, t);
+    byKey.set(t.key, mergeRunningTurnPair(byKey.get(t.key), t));
   }
   return [...byKey.values()].sort((a: TurnView, b: TurnView) => a.seq - b.seq);
 }

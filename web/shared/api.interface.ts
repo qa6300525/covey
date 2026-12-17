@@ -994,6 +994,8 @@ export interface TurnsResponse {
   memory?: MemoryItem[];
   /** 下次增量取数带回来的 since：这之后改过的轮次也一起回来（排在在跑那一轮前面、后来补上图的那一行）。旧服务端不带 */
   cursor?: string;
+  /** v63：本次增量/live_only 查询是否命中条数上限被截断（用于前端 roomFloor 准确判定响应完整性） */
+  truncated?: boolean;
 }
 
 /** 大厅：管家、各负责人的对话和发到私聊的话题结论排在一条时间线上（按 room_at 排）；cursor 是增量取数的起点 */

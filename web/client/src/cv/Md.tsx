@@ -339,8 +339,14 @@ const MdBlockInner: React.FC<{
 const MdBlock = React.memo(MdBlockInner);
 
 /** said：你说的话（气泡、时间线里你说的那行、输入框的预览），换行照写的保留，字号和留白收紧。
- * streaming：流式输出时按闭合块拆分（MdBlock memo），仅对未闭合尾块节流解析。 */
-const MdInner: React.FC<{ body: string; dim?: boolean; said?: boolean; streaming?: boolean }> = ({ body, dim, said, streaming = false }) => {
+ * streaming：流式输出时按闭合块拆分（MdBlock memo），仅对未闭合尾块节流解析；统一包裹树避免 0→1 块或结束态重挂。 */
+const MdInner: React.FC<{ body: string; dim?: boolean; said?: boolean; streaming?: boolean; onStreamFlush?: () => void }> = ({
+  body,
+  dim,
+  said,
+  streaming = false,
+  onStreamFlush,
+}) => {
   // 只在话题的编号表变了时才变（不跟整份快照）：正文和它都没变，这一块就不重新解析
   const byNumber = useTopicKeyByNumber();
   const split = useMemo(
@@ -348,31 +354,24 @@ const MdInner: React.FC<{ body: string; dim?: boolean; said?: boolean; streaming
     [body, streaming, said],
   );
   const throttledTail: string = useThrottledStreamText(split ? split.tail : body, Boolean(split), STREAM_THROTTLE_MS);
+  const onStreamFlushRef = useRef(onStreamFlush);
+  onStreamFlushRef.current = onStreamFlush;
+  useEffect(() => {
+    if (streaming && !said) onStreamFlushRef.current?.();
+  }, [streaming, said, throttledTail, split?.stable.length]);
 
-  if (split && split.stable.length > 0) {
-    return (
-      <div className={said ? 'mdans mdsaid' : 'mdans'} style={dim ? { opacity: 0.75 } : undefined}>
-        {split.stable.map((block: string, idx: number) => (
-          <MdBlock key={idx} body={block} byNumber={byNumber} said={said} />
-        ))}
-        {throttledTail ? (
-          <MdStreamingCtx.Provider value={true}>
-            <MdBlock body={throttledTail} byNumber={byNumber} said={said} />
-          </MdStreamingCtx.Provider>
-        ) : null}
-      </div>
-    );
-  }
-
+  const stableBlocks: string[] = split ? split.stable : [];
+  const tailBody: string = split ? throttledTail : body;
   return (
     <div className={said ? 'mdans mdsaid' : 'mdans'} style={dim ? { opacity: 0.75 } : undefined}>
-      {streaming && !said ? (
-        <MdStreamingCtx.Provider value={true}>
-          <MdBlock body={throttledTail} byNumber={byNumber} said={said} />
+      {stableBlocks.map((block: string, idx: number) => (
+        <MdBlock key={`s-${idx}`} body={block} byNumber={byNumber} said={said} />
+      ))}
+      {tailBody ? (
+        <MdStreamingCtx.Provider key="tail" value={Boolean(streaming && !said)}>
+          <MdBlock body={tailBody} byNumber={byNumber} said={said} />
         </MdStreamingCtx.Provider>
-      ) : (
-        <MdBlock body={body} byNumber={byNumber} said={said} />
-      )}
+      ) : null}
     </div>
   );
 };

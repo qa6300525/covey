@@ -251,13 +251,36 @@ const TopicPage: React.FC = () => {
   const [ovState, setOvState] = useState<'auto' | 'open' | 'closed'>('auto');
   useEffect(() => setOvState('auto'), [key]);
   const compact: boolean = ovState === 'open' ? false : ovState === 'closed' ? true : !needsAttention;
+  const centerRef = useRef<HTMLDivElement | null>(null);
+  const ovWrapRef = useRef<HTMLDivElement | null>(null);
+  const prevOvHRef = useRef<number | null>(null);
+  const useOvLayoutEffect = typeof React.useLayoutEffect === 'function' ? React.useLayoutEffect : useEffect;
+  useOvLayoutEffect(() => {
+    const ov = ovWrapRef.current;
+    if (!desktop || !ov) {
+      prevOvHRef.current = null;
+      return;
+    }
+    const nextH: number = ov.getBoundingClientRect().height;
+    const prevH: number | null = prevOvHRef.current;
+    prevOvHRef.current = nextH;
+    if (prevH === null) return;
+    const delta: number = nextH - prevH;
+    if (Math.abs(delta) <= 4) return;
+    const feed = centerRef.current?.querySelector<HTMLElement>('.feed[data-testid="turns"]');
+    if (!feed || feed.scrollTop <= 0) return;
+    const distToBottom: number = feed.scrollHeight - feed.scrollTop - feed.clientHeight;
+    if (distToBottom > 80) {
+      feed.scrollTop = Math.max(0, feed.scrollTop + delta);
+    }
+  }, [desktop, compact, key]);
   const hasRailInfo: boolean = (t?.progress?.plan_total ?? 0) > 0
     || turns.some((x: TurnView) => (x.plan?.length ?? 0) > 0)
     || (data?.memory?.length ?? 0) > 0;
   const railOpen: boolean = ui.topicRail === '1' ? true : ui.topicRail === '0' ? false : hasRailInfo;
   return (
     <div className="a-topic">
-      <div className="a-center">
+      <div className="a-center" ref={centerRef}>
         <TopicHead
           t={t}
           workspace={workspace}
@@ -268,7 +291,7 @@ const TopicPage: React.FC = () => {
           onToggleRail={() => setTopicRail(!railOpen)}
         />
         {desktop ? (
-          <div className="a-ovwrap">
+          <div className="a-ovwrap" ref={ovWrapRef}>
             <TopicOverview
               key={`ov:${key}`}
               topicKey={key}

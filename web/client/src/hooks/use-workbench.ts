@@ -26,6 +26,7 @@ import { adaptivePollMs, ASIDE_TURNS_MS, createPollBackoffController, subagentPo
 import { applyPendingJoins } from '@client/src/cv/joinPlan';
 import { askCounts, asks } from '@client/src/cv/projectData';
 import { mergeOlderRoom, mergeRoomResponse, mergeTopicTurns, olderRoomBefore, type RoomWithFloor } from '@client/src/data/roomFloor';
+import { isTopicSseConnected } from './use-turn-stream';
 import { loadCachedSnapshot, saveCachedSnapshot } from '@client/src/data/snapCache';
 import { dropOptimistic, putOptimistic, shortOpWaitMs, trackOp, waitOutbox } from '@client/src/cv/sendOp';
 import type { Optimistic } from '@client/src/cv/opTrack';
@@ -83,10 +84,18 @@ function clearPendingWakeTimer(): void {
   }
 }
 
-function refetchActiveQueries(): void {
+function refetchActiveQueries(includeSseTurns = false): void {
   if (!watchedQueryClient || isDocHidden()) return;
   void watchedQueryClient.refetchQueries({ queryKey: SNAPSHOT_KEY, type: 'active' });
-  void watchedQueryClient.refetchQueries({ queryKey: ['turns'], type: 'active' });
+  void watchedQueryClient.refetchQueries({
+    queryKey: ['turns'],
+    type: 'active',
+    predicate: (q) => {
+      if (includeSseTurns) return true;
+      const tk = Array.isArray(q.queryKey) && typeof q.queryKey[1] === 'string' ? q.queryKey[1] : '';
+      return !tk || !isTopicSseConnected(tk);
+    },
+  });
   void watchedQueryClient.refetchQueries({ queryKey: ROOM_KEY, type: 'active' });
 }
 
@@ -122,7 +131,7 @@ function usePollInteractionWatcher(qc: QueryClient): void {
           ctrl.resetFailures();
           ctrl.planInteractionWake(FAST_SNAPSHOT_MS);
         }
-        refetchActiveQueries();
+        refetchActiveQueries(true);
       };
       const onPassiveActivity = (): void => {
         const ctrl = getChannelPollCtrl('snapshot');
@@ -301,18 +310,42 @@ export async function fetchMerged(qc: QueryClient, key: string, signal?: AbortSi
   }
   // v63 S5：返回后重读最新缓存（而非使用 await 前的旧闭包 prevBefore），避免并发或 SSE 直推写入被旧快照覆写
   const prev: TurnsResponse | undefined = qc.getQueryData<TurnsResponse>(turnsKey(key)) ?? prevBefore;
-  if (!prev || after === null) return res;
+  const running = res.topic.tone === 'running' || res.topic.state === '在做';
+  if (!prev) return res;
+  if (after === null) {
+    // 首屏全量加载期间若 SSE 已提前写入运行轮，合并保留而非直接覆写丢失
+    const hasFreshLive = prev.turns.some((t: TurnView) => t.status === 'running' && t.live_seq != null);
+    if (!hasFreshLive) return res;
+    const mergedFirst = mergeTopicTurns(prev.turns, res.turns, 0, prevBefore?.turns ?? [], running, { truncated: res.truncated });
+    return { ...res, turns: mergedFirst };
+  }
   // 若服务端轮数回退（edit_resend / 回退），整份重拉，不保留已被删掉的旧轮次
   if (res.topic.round < prev.topic.round) {
     return fetchTurns(key, null, null, signal, false);
   }
-  const running = res.topic.tone === 'running' || res.topic.state === '在做';
-  const turns: TurnView[] = mergeTopicTurns(prev.turns, res.turns, after, prevBefore?.turns, running);
+  const turns: TurnView[] = mergeTopicTurns(prev.turns, res.turns, after, prevBefore?.turns, running, { truncated: res.truncated });
+  // 保留 SSE 已推进的更新 progress.live_stage / heartbeat_at，防止慢通道 topics 表覆盖阶段条倒跳
+  const prevProg = prev.topic.progress;
+  const resProg = res.topic.progress;
+  const keepNewerProgress = running && prevProg?.heartbeat_at && (!resProg?.heartbeat_at || prevProg.heartbeat_at > resProg.heartbeat_at);
+  const topic = keepNewerProgress
+    ? {
+        ...res.topic,
+        progress: {
+          ...(resProg ?? {}),
+          ...(prevProg.live_stage ? { live_stage: prevProg.live_stage } : {}),
+          heartbeat_at: prevProg.heartbeat_at,
+          ...(prevProg.process_alive !== undefined ? { process_alive: prevProg.process_alive } : {}),
+          ...(prevProg.retry !== undefined ? { retry: prevProg.retry } : {}),
+          ...(prevProg.failover !== undefined ? { failover: prevProg.failover } : {}),
+        },
+      }
+    : res.topic;
   // v31：协作增量只带还开着的和最近动过的：按 key 合并进上一份；live_only 快路径保留既有 memory/outbox/collabs
   const collabs = prev.collabs || res.collabs ? mergeCollabs(prev.collabs, res.collabs) : undefined;
   const outbox = liveOnly && !res.outbox.length && prev.outbox.length ? prev.outbox : res.outbox;
   const memory = liveOnly && !res.memory && prev.memory ? prev.memory : res.memory;
-  return { ...res, turns, outbox, ...(collabs?.length ? { collabs } : {}), ...(memory ? { memory } : {}) };
+  return { ...res, topic, turns, outbox, ...(collabs?.length ? { collabs } : {}), ...(memory ? { memory } : {}) };
 }
 
 /** 一个话题的对话：合并进每话题自己的缓存；没有缓存时先拿快照里的头部当占位，不出骨架。use 见 cv/pollPlan.ts 的 TurnsUse */
@@ -334,7 +367,7 @@ export function useTurns(key: string, use: TurnsUse = 'full', opts?: { sseConnec
           d.topic.tone === 'running' ||
           d.turns.some((t: TurnView) => t.status === 'running') ||
           d.outbox.some((o) => o.state === 'new'));
-      if (active && sseConnected) {
+      if (sseConnected) {
         return isDocHidden() ? false : SSE_RECONCILE_TURNS_MS;
       }
       const fastMs = active && sseDegraded ? DEGRADED_LIVE_TURNS_MS : FAST_TURNS_MS;

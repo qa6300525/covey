@@ -167,34 +167,30 @@ export class WorkbenchSyncService {
     const validDeleted = deleted.filter(
       (d) => isSyncType(str(d?.type)) && str(d?.key) && (d.type !== 'settings' || isSettingsKey(d.key)),
     );
-    return this.runTx(async (exec: SqlExecutor, inTx: boolean) => {
+    const terminalMarks: Array<{ topicKey: string; seq: number; status: string }> = [];
+    const result = await this.runTx(async (exec: SqlExecutor, inTx: boolean) => {
       // 同一批里稳定排好：先写 project、topic，再写 turn、question 等，免得新话题和它的第一轮同批到达（或轮次排在话题前面）时找不到所属话题
       const primary: SyncItem[] = items.filter((it: SyncItem) => it.type === 'project' || it.type === 'topic');
       const rest: SyncItem[] = items.filter((it: SyncItem) => it.type !== 'project' && it.type !== 'topic');
       let upserted = 0;
       const previewByTopic = new Map<string, LatestPreviewCache>();
       for (const group of [primary, rest]) {
-        upserted += await this.upsertBatch(exec, group, node, inTx, previewByTopic);
+        upserted += await this.upsertBatch(exec, group, node, inTx, previewByTopic, terminalMarks);
       }
       if (previewByTopic.size > 0) {
         await this.updateTopicPreviews(exec, previewByTopic, node);
       }
       const removed: number = await this.deleteBatch(exec, validDeleted, node, inTx);
       await this.touchSynced(exec, node);
-      if (this.live) {
-        for (const it of rest) {
-          if (it.type !== 'turn') continue;
-          const d = obj(it.data);
-          const st = str(d.status, 'done');
-          const tk = str(d.topic_key);
-          const seq = num(d.seq);
-          if (tk && seq > 0 && st !== 'running' && st !== 'waiting') {
-            this.live.markDone(tk, seq, st);
-          }
-        }
-      }
       return { ok: true, upserted, skipped: items.length - upserted, deleted: removed };
     });
+    // 严格在事务 COMMIT 之后、且仅对实际入库的 agent 终态轮（done/failed/stopped）清理热缓存，绝不被 owner(queued) 误杀
+    if (this.live && terminalMarks.length > 0) {
+      for (const m of terminalMarks) {
+        this.live.markDone(m.topicKey, m.seq, m.status);
+      }
+    }
+    return result;
   }
 
   private async runTx<T>(fn: (exec: SqlExecutor, inTx: boolean) => Promise<T>): Promise<T> {
@@ -251,6 +247,7 @@ export class WorkbenchSyncService {
     node: string,
     inTx: boolean,
     previewByTopic: Map<string, LatestPreviewCache>,
+    terminalMarks: Array<{ topicKey: string; seq: number; status: string }> = [],
   ): Promise<number> {
     if (!group.length) return 0;
     const byType = new Map<string, SyncItem[]>();
@@ -365,15 +362,36 @@ export class WorkbenchSyncService {
               if (!prev || preview.seq >= prev.seq) previewByTopic.set(tk, preview);
             }
             const rest = JSON.stringify({ ...d, body: undefined });
-            return sql`(${it.key}, ${str(d.topic_key)}, ${num(d.seq)}, ${str(d.role, 'agent')}, ${str(d.status, 'done')}, ${body}, ${rev}, ${rest}::jsonb)`;
+            return sql`(${it.key}::text, ${str(d.topic_key)}::text, ${num(d.seq)}::integer, ${str(d.role, 'agent')}::text, ${str(d.status, 'done')}::text, ${body}::text, ${rev}::text, ${rest}::jsonb)`;
           });
-          upserted += await this.write(exec, sql`insert into turns(key, topic_key, seq, role, status, body, rev, data)
-            values ${sql.join(values, sql`, `)}
+          // 跨批乱序护栏：INSERT 路径排除已被更新 topic.last_seq 裁掉的旧批次僵尸轮，避免删后重插
+          const writtenTurns = await exec.execute(sql`with incoming(key, topic_key, seq, role, status, body, rev, data) as (
+              values ${sql.join(values, sql`, `)}
+            )
+            insert into turns(key, topic_key, seq, role, status, body, rev, data)
+            select v.key, v.topic_key, v.seq, v.role, v.status, v.body, v.rev, v.data
+            from incoming v
+            where not exists (
+              select 1 from topics t
+              where t.key = v.topic_key
+                and coalesce(t.data->>'node', '') = ${node}
+                and (t.data->>'last_seq') is not null
+                and (t.data->>'last_seq')::integer < v.seq
+                and (v.data->>'_sync_seq') is not null
+                and coalesce((t.data->>'_sync_seq')::double precision, -1) > (v.data->>'_sync_seq')::double precision
+            )
             on conflict (key) do update set topic_key = excluded.topic_key, seq = excluded.seq,
               role = excluded.role, status = excluded.status, body = excluded.body, rev = excluded.rev,
               data = excluded.data, _updated_at = now()
             where ${nodeFilter('turns')} and ${seqGuardExpr('turns')} and (turns.rev <> excluded.rev or excluded.rev = '')
-            returning 1 as n`);
+            returning topic_key, seq, role, status`);
+          const acceptedTurns = asRows<{ topic_key: string; seq: number; role: string; status: string }>(writtenTurns);
+          upserted += acceptedTurns.length;
+          for (const row of acceptedTurns) {
+            if (row.role === 'agent' && row.seq > 0 && (row.status === 'done' || row.status === 'failed' || row.status === 'stopped')) {
+              terminalMarks.push({ topicKey: row.topic_key, seq: row.seq, status: row.status });
+            }
+          }
         } else if (type === 'question') {
           const values = part.map((it) => {
             const d = withSyncSeq({ ...obj(it.data) }, syncSeqOf(it));

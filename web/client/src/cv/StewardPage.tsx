@@ -223,7 +223,7 @@ function Profile({ role }: { role: string }) {
 
 function StewardQuestionCard({ question, snap }: { question: QuestionView; snap: SnapshotResponse }) {
   const sourceTopic = snap.topics.find((t) => t.key === question.topic_key);
-  const { data } = useTurns(question.topic_key);
+  const { data } = useTurns(question.topic_key, 'aside');
   const form = useQuestionForm(question.topic_key, question, data?.outbox ?? [], false);
   return <QuestionPanel form={form} topicKey={question.topic_key} topicNode={sourceTopic?.node} />;
 }
@@ -301,7 +301,7 @@ function Progress({ snap, item }: { snap: SnapshotResponse; item: SnapshotProjec
 }
 
 function Review({ topic, role }: { topic: string; role: string }) {
-  const { data, isError } = useTurns(topic);
+  const { data, isError } = useTurns(topic, 'aside');
   if (!data) return <p>{isError ? '对话暂时读不到' : '正在读取对话…'}</p>;
   const conclusion = lastDoneAgent(data.turns);
   const turns = data.turns.filter((t) => !t.merged && t.role !== 'event' && shownText(t));

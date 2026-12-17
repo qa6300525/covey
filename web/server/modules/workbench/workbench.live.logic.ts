@@ -62,16 +62,47 @@ export interface IngestResult {
   terminal: boolean;
 }
 
+function stableTextHash(s: string): string {
+  let h = 2166136261;
+  const n = Math.min(s.length, 64);
+  for (let i = 0; i < n; i += 1) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
 function eventKey(e: LiveProcessEvent): string {
   if (e.id) return `id:${e.id}`;
   if (typeof e.seq === 'number') return `seq:${e.kind}:${e.seq}`;
-  return `ts:${e.kind}:${Math.round(e.ts * 10)}:${e.text.slice(0, 24)}`;
+  return `ts:${e.kind}:${Math.round(e.ts * 10)}:${stableTextHash(e.text)}`;
+}
+
+function maxEventTs(list: LiveProcessEvent[]): number {
+  let best = 0;
+  for (const e of list) {
+    if (typeof e.ts === 'number' && e.ts > best) best = e.ts;
+  }
+  return best;
 }
 
 function mergeEvents(prev: LiveProcessEvent[], incoming: LiveProcessEvent[]): LiveProcessEvent[] {
   if (!incoming.length) return prev;
-  // Bridge restarts numbering at 1 when it sends the whole moving window.
-  if (incoming[0].seq === 1 && !(prev.length > incoming.length && prev[0].ts === incoming[0].ts)) return incoming.slice();
+  // 若旧窗口回退到达（整窗重启编号 seq===1，但最新时间戳比现有窗口更旧），拒绝倒退
+  if (incoming[0].seq === 1) {
+    if (prev.length > 0) {
+      const prevMax = maxEventTs(prev);
+      const incMax = maxEventTs(incoming);
+      if (incMax > 0 && prevMax > 0 && incMax < prevMax - 0.5 && incoming.length <= prev.length) {
+        return prev;
+      }
+      if (!(prev.length > incoming.length && prev[0].ts === incoming[0].ts)) {
+        return incoming.slice();
+      }
+    } else {
+      return incoming.slice();
+    }
+  }
   const out = prev.slice();
   const idx = new Map<string, number>();
   for (let i = 0; i < out.length; i += 1) idx.set(eventKey(out[i]), i);
@@ -99,6 +130,7 @@ function mergeSteps(prev: StepView[], incoming: StepView[]): StepView[] {
   const out = prev.slice();
   const idx = new Map<string, number>();
   for (let i = 0; i < out.length; i += 1) idx.set(stepId(out[i], i), i);
+  let appended = false;
   for (let i = 0; i < incoming.length; i += 1) {
     const s = incoming[i];
     if (!s || typeof s.label !== 'string') continue;
@@ -109,6 +141,22 @@ function mergeSteps(prev: StepView[], incoming: StepView[]): StepView[] {
     } else {
       idx.set(k, out.length);
       out.push(s);
+      appended = true;
+    }
+  }
+  // 乱序增量步先于全量步到达时按 started_at 保序，避免 slice(-MAX_LIVE_STEPS) 裁掉排在头部的最新步
+  if (appended && out.length > 1) {
+    let outOfOrder = false;
+    for (let i = 1; i < out.length; i += 1) {
+      const a = out[i - 1].started_at ?? 0;
+      const b = out[i].started_at ?? 0;
+      if (a > 0 && b > 0 && a > b) {
+        outOfOrder = true;
+        break;
+      }
+    }
+    if (outOfOrder) {
+      out.sort((a, b) => (a.started_at ?? 0) - (b.started_at ?? 0));
     }
   }
   return out.length > MAX_LIVE_STEPS ? out.slice(-MAX_LIVE_STEPS) : out;
@@ -156,12 +204,13 @@ export class TurnLiveStore {
     }
 
     const existing = this.records.get(topicKey);
-    // 乱序防护：同轮次忽略旧 live_seq；跨轮次忽略更小 turn_seq；同 live_seq 时按 sync_seq 过滤旧帧
+    const sameJob = Boolean(existing && item.job_id && existing.job_id && item.job_id === existing.job_id);
+    // 乱序防护：同轮次忽略旧 live_seq；跨轮次忽略更小 turn_seq（同 job 因排队撤销改号下移时放行）；同 live_seq 按 sync_seq 过滤旧帧
     if (existing) {
-      if (turnSeq < existing.turn_seq) {
+      if (turnSeq < existing.turn_seq && !sameJob) {
         return { accepted: false, record: existing, sseEvent: null, stageChanged: false, terminal: false };
       }
-      if (turnSeq === existing.turn_seq) {
+      if (turnSeq === existing.turn_seq || sameJob) {
         if (liveSeq < existing.live_seq) {
           return { accepted: false, record: existing, sseEvent: null, stageChanged: false, terminal: false };
         }
@@ -171,7 +220,7 @@ export class TurnLiveStore {
       }
     }
 
-    const sameTurn = Boolean(existing && existing.turn_seq === turnSeq);
+    const sameTurn = Boolean(existing && (existing.turn_seq === turnSeq || sameJob));
     const prevStageCode = sameTurn ? existing?.live_stage?.code : undefined;
 
     const rawStage = item.live_stage ?? item.stage;
@@ -195,8 +244,16 @@ export class TurnLiveStore {
 
     let body = sameTurn && existing ? existing.body : '';
     let resync = false;
+    let suppressedEmptyFullText = false;
+    const incomingStatus = typeof item.status === 'string' && item.status ? item.status : (sameTurn && existing ? existing.status : 'running');
+    const incomingTerminal = incomingStatus !== 'running' && incomingStatus !== 'waiting';
     if (typeof item.full_text === 'string') {
-      body = clipStr(item.full_text);
+      // 护栏：工具调用清零 live-text.txt 下发 full_text: "" 时，不擦除运行中已有的非空正文，防止闪空跳动
+      if (item.full_text === '' && body.length > 0 && !incomingTerminal) {
+        suppressedEmptyFullText = true;
+      } else {
+        body = clipStr(item.full_text);
+      }
     } else if (typeof item.delta_text === 'string' && item.delta_text.length > 0) {
       const offset = typeof item.delta_text_offset === 'number' && Number.isFinite(item.delta_text_offset)
         ? Math.max(0, Math.floor(item.delta_text_offset))
@@ -272,7 +329,7 @@ export class TurnLiveStore {
       failover: record.failover,
       ...(record.reasoning_preview ? { reasoning_preview: record.reasoning_preview } : {}),
       ...(record.reasoning_chars > 0 ? { reasoning_chars: record.reasoning_chars } : {}),
-      ...(typeof item.full_text === 'string'
+      ...(typeof item.full_text === 'string' && !suppressedEmptyFullText
         ? { full_text: record.body }
         : typeof item.delta_text === 'string' && item.delta_text.length > 0
           ? { delta_text_offset: item.delta_text_offset ?? Math.max(0, record.body.length - item.delta_text.length), delta_text: item.delta_text }
@@ -333,7 +390,10 @@ export class TurnLiveStore {
 }
 
 export function mergeLiveIntoTurn(turn: TurnView, live: LiveTurnRecord | null | undefined): TurnView {
-  if (!live || live.turn_seq !== turn.seq) return turn;
+  if (!live) return turn;
+  const seqMatches = live.turn_seq === turn.seq;
+  const jobMatches = Boolean(live.job_id && turn.job_id && live.job_id === turn.job_id && turn.role === 'agent');
+  if (!seqMatches && !jobMatches) return turn;
   if (turn.status !== 'running' && turn.status !== 'waiting') return turn;
   const curSeq = typeof turn.live_seq === 'number' ? turn.live_seq : -1;
   if (curSeq > live.live_seq) return turn;
