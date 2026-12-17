@@ -415,11 +415,14 @@ def awaiting_owner_councils(state_dir: Path | str, *, chat_id: str = "") -> dict
     return found
 
 
+_COUNCIL_ID_PATTERN = r"mc-[A-Za-z0-9][A-Za-z0-9_-]{3,95}"
+_COUNCIL_ID_RE = re.compile(rf"(?<![A-Za-z0-9_-]){_COUNCIL_ID_PATTERN}(?![A-Za-z0-9_-])")
 _FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
 _BLOCKQUOTE_LINE_RE = re.compile(r"(?m)^\s*>.*$")
-_QUOTED_SPAN_RE = re.compile(r"「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|\"[^\"]*\"")
-_INLINE_CODE_NON_ID_RE = re.compile(r"`(?!mc-[A-Za-z0-9][A-Za-z0-9_-]{3,95}`)[^`]*`")
-_COUNCIL_ID_RE = re.compile(r"\bmc-[A-Za-z0-9][A-Za-z0-9_-]{3,95}\b")
+_PURE_ID_ONLY_RE = re.compile(rf"^\s*{_COUNCIL_ID_PATTERN}\s*$")
+_QUOTED_SPAN_RE = re.compile(
+    r"「([^」]*)」|『([^』]*)』|“([^”]*)”|‘([^’]*)’|\"([^\"]*)\"|`([^`]*)`"
+)
 _RESOLVE_DIRECTIVE_RE = re.compile(
     r"(?:请|麻烦|请你|一并|直接|立刻|立即|完成|执行|进行|核查其状态并完成).{0,48}(?:讨论室.{0,48})?(?:收口|定案|终裁|结案|关闭.{0,8}讨论室)"
     r"|(?:讨论室|多模型讨论).{0,48}(?:收口|定案|终裁|结案)"
@@ -433,12 +436,18 @@ _SYNTH_MSG_PREFIXES = ("council-synth-", "web-council-synth-")
 
 
 def _strip_quoted_text(text: str) -> str:
-    """Remove quoted spans, blockquotes, and fenced code blocks so quoted words never authorize council closure."""
+    """Remove quoted sentences, blockquotes, and fenced code blocks so quoted words never authorize council closure,
+    while preserving standalone quoted/backticked council ID tokens so explicit ID targeting works uniformly."""
     cleaned = _FENCED_CODE_RE.sub(" ", text)
     cleaned = _BLOCKQUOTE_LINE_RE.sub(" ", cleaned)
-    cleaned = _QUOTED_SPAN_RE.sub(" ", cleaned)
-    cleaned = _INLINE_CODE_NON_ID_RE.sub(" ", cleaned)
-    return cleaned
+
+    def _replace_quote(match: re.Match[str]) -> str:
+        inner = next((g for g in match.groups() if g is not None), "")
+        if _PURE_ID_ONLY_RE.match(inner):
+            return f" {inner.strip()} "
+        return " "
+
+    return _QUOTED_SPAN_RE.sub(_replace_quote, cleaned)
 
 
 def is_owner_only_decision(record: dict[str, Any] | None) -> bool:
@@ -516,22 +525,24 @@ def authorized_resolve_councils_for_turn(
     if out:
         return out
 
-    # 2. Current-turn directive text (quoted/cited spans stripped so quoted words never authorize).
+    # 2. Current-turn directive text (detect any raw council ID BEFORE quote stripping so we never fall back).
     raw_text = "\n".join(part for part in (str(user_text or ""), str(prompt_text or "")) if part.strip()).strip()
+    raw_named_ids = list(dict.fromkeys(_COUNCIL_ID_RE.findall(raw_text)))
     directive = _strip_quoted_text(raw_text).strip()
     if not directive or _RESOLVE_NON_EXEC_RE.search(directive):
         return []
     if not _RESOLVE_DIRECTIVE_RE.search(directive):
         return []
 
-    # When any council ID is explicitly named, ONLY evaluate those named targets; never fall back to another council.
-    named_ids = list(dict.fromkeys(_COUNCIL_ID_RE.findall(directive)))
-    if named_ids:
-        for cid in named_ids:
+    # If the raw text mentions ANY council ID (even quoted or adjacent to Chinese), NEVER fall back to another council.
+    # Only authorize IDs that survive in the effective directive text and are eligible in ``by_id``.
+    if raw_named_ids:
+        directive_named_ids = list(dict.fromkeys(_COUNCIL_ID_RE.findall(directive)))
+        for cid in directive_named_ids:
             _add(cid)
         return out
 
-    # Without an explicit ID, only allow unambiguous single-awaiting-council topics (no competing awaiting_owner).
+    # Without any ID in the raw text, only allow unambiguous single-awaiting-council topics (no competing awaiting_owner).
     if len(all_awaiting) == 1 and len(by_id) == 1 and _RESOLVE_COUNCIL_NOUN_RE.search(directive):
         _add(next(iter(by_id)))
     return out
