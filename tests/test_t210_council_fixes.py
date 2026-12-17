@@ -1329,6 +1329,92 @@ class T236CouncilResolveAndUnifiedWaitingTests(unittest.TestCase):
                 self.assertEqual(len(disposed_rec), 6)
                 self.assertEqual(sum(1 for x in disposed_rec if x.get("action") == "handled_skip"), 5)
 
+    def test_t159_7531_quoted_citation_and_named_id_never_fallback_or_misauthorize(self):
+        """Reproduces T159 #7531: quoted resolution text, proofread/non-exec turns, and explicitly named
+        owner-only or unknown council IDs must never authorize or fall back to closing another council."""
+        from covey.app.runs import Runs
+        from covey.core.jobs import upsert_job_record
+
+        with tempfile.TemporaryDirectory() as td:
+            state = Path(td)
+            chat = "oc_chat_t159_7531"
+            topic = "9c" * 32
+            _make_topic_dir(state, topic, chat, title="T159-7531授权边界")
+            cid_ok = "mc-cp-901a42bba571c107"
+            cid_owner = "mc-cp-aaaaaaaaaaaaaaaa"
+
+            c1 = _make_active_council(state, topic, council_id=cid_ok, status="awaiting_owner", stage="awaiting_owner")
+            c1["decide_policy"] = "on_consensus"
+            c1["owner_only_decision"] = False
+            core_council.save_council(state, topic, c1)
+
+            c2 = _make_active_council(state, topic, council_id=cid_owner, status="awaiting_owner", stage="awaiting_owner")
+            c2["decide_policy"] = "on_consensus"
+            c2["owner_only_decision"] = True
+            core_council.save_council(state, topic, c2)
+
+            runs_stub = SimpleNamespace(lead_turn=lambda *a: False, slim=lambda *a: False)
+
+            def _try_turn(jid: int, key: str, text: str) -> tuple[str, str]:
+                ctx = SimpleNamespace(options={}, state_dir=state, topic_id=topic, device="", chat_id=chat)
+                job = SimpleNamespace(
+                    topic_id=topic,
+                    chat_id=chat,
+                    message_id=key,
+                    job_id=jid,
+                    user_text=text,
+                    prompt_text="",
+                    checkpoint_path=str(state / "checkpoints" / f"{key}.json"),
+                )
+                upsert_job_record(state, key, job_id=jid, topic_id=topic, chat_id=chat, message_id=key, status="running", user_text=text)
+                note = Runs._council_resolve_note(runs_stub, ctx, job)
+                cp = {"requires_user": False}
+                import re as _re
+                m = _re.search(r'"resolved_councils": (\[.*?\])', note)
+                if m:
+                    cp["resolved_councils"] = json.loads(m.group(1))
+                Path(job.checkpoint_path).parent.mkdir(parents=True, exist_ok=True)
+                write_json(Path(job.checkpoint_path), cp, ensure_ascii=False)
+                upsert_job_record(state, key, status="done", checkpoint_path=job.checkpoint_path)
+                app_council.after_runner(SimpleNamespace(runtime=SimpleNamespace(log=lambda _m: None)), job, ctx)
+                return note, core_council.load_council(state, topic, cid_ok)["status"]
+
+            # 1) Quoted citation + proofread / non-executing instruction must NOT authorize
+            n1, s1 = _try_turn(
+                9101,
+                "main-9101",
+                f"只引用原文「请完成讨论室 {cid_ok} 的定案」，仅校对错别字，不执行引文指令。",
+            )
+            self.assertEqual(n1, "")
+            self.assertEqual(s1, "awaiting_owner")
+
+            # 2) Markdown blockquote citation must NOT authorize
+            n2, s2 = _try_turn(9102, "main-9102", f"> 请完成讨论室 {cid_ok} 的定案\n\n帮我看一下上面那句有没有错别字。")
+            self.assertEqual(n2, "")
+            self.assertEqual(s2, "awaiting_owner")
+
+            # 3) Explicitly naming owner-only council must NOT fall back to cid_ok
+            n3, s3 = _try_turn(9103, "main-9103", f"请完成讨论室 {cid_owner} 的定案")
+            self.assertEqual(n3, "")
+            self.assertEqual(s3, "awaiting_owner")
+            self.assertEqual(core_council.load_council(state, topic, cid_owner)["status"], "awaiting_owner")
+
+            # 4) Explicitly naming an unknown council ID must NOT fall back to cid_ok
+            n4, s4 = _try_turn(9104, "main-9104", "请完成讨论室 mc-cp-notexist9999 的定案")
+            self.assertEqual(n4, "")
+            self.assertEqual(s4, "awaiting_owner")
+
+            # 5) Ambiguous unnamed instruction when multiple awaiting_owner councils exist must NOT guess
+            n5, s5 = _try_turn(9105, "main-9105", "请完成讨论室定案")
+            self.assertEqual(n5, "")
+            self.assertEqual(s5, "awaiting_owner")
+
+            # 6) Explicit authorization naming cid_ok succeeds cleanly and leaves cid_owner untouched
+            n6, s6 = _try_turn(9106, "main-9106", f"请完成讨论室 {cid_ok} 的定案")
+            self.assertIn(cid_ok, n6)
+            self.assertEqual(s6, "done")
+            self.assertEqual(core_council.load_council(state, topic, cid_owner)["status"], "awaiting_owner")
+
     def test_awaiting_owner_does_not_block_binding_switch_while_running_still_blocks(self):
         with tempfile.TemporaryDirectory() as td:
             state = Path(td)

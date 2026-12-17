@@ -415,14 +415,30 @@ def awaiting_owner_councils(state_dir: Path | str, *, chat_id: str = "") -> dict
     return found
 
 
-_RESOLVE_INTENT_RE = re.compile(
-    r"(收口|定案|终裁|结案|核查其状态并完成|完成.{0,12}(定案|终裁|收口)|关闭.{0,8}讨论室)"
+_FENCED_CODE_RE = re.compile(r"```[\s\S]*?```")
+_BLOCKQUOTE_LINE_RE = re.compile(r"(?m)^\s*>.*$")
+_QUOTED_SPAN_RE = re.compile(r"「[^」]*」|『[^』]*』|“[^”]*”|‘[^’]*’|\"[^\"]*\"")
+_INLINE_CODE_NON_ID_RE = re.compile(r"`(?!mc-[A-Za-z0-9][A-Za-z0-9_-]{3,95}`)[^`]*`")
+_COUNCIL_ID_RE = re.compile(r"\bmc-[A-Za-z0-9][A-Za-z0-9_-]{3,95}\b")
+_RESOLVE_DIRECTIVE_RE = re.compile(
+    r"(?:请|麻烦|请你|一并|直接|立刻|立即|完成|执行|进行|核查其状态并完成).{0,48}(?:讨论室.{0,48})?(?:收口|定案|终裁|结案|关闭.{0,8}讨论室)"
+    r"|(?:讨论室|多模型讨论).{0,48}(?:收口|定案|终裁|结案)"
 )
-_RESOLVE_COUNCIL_NOUN_RE = re.compile(r"(多模型讨论|讨论室)")
-_RESOLVE_DENY_RE = re.compile(
-    r"(不要关|别关|不要收口|别收口|保留待决|仍在等你拍板|仍等你拍板|等主人拍板|交由主人拍板|请主人拍板)"
+_RESOLVE_COUNCIL_NOUN_RE = re.compile(r"(?:多模型讨论|讨论室)")
+_RESOLVE_NON_EXEC_RE = re.compile(
+    r"(?:不要关|别关|不要收口|别收口|不执行|勿执行|暂不执行|仅校对|只校对|仅核对|只核对|只引用|仅引用|保留待决|"
+    r"仍在等你拍板|仍等你拍板|等主人拍板|交由主人拍板|请主人拍板)"
 )
 _SYNTH_MSG_PREFIXES = ("council-synth-", "web-council-synth-")
+
+
+def _strip_quoted_text(text: str) -> str:
+    """Remove quoted spans, blockquotes, and fenced code blocks so quoted words never authorize council closure."""
+    cleaned = _FENCED_CODE_RE.sub(" ", text)
+    cleaned = _BLOCKQUOTE_LINE_RE.sub(" ", cleaned)
+    cleaned = _QUOTED_SPAN_RE.sub(" ", cleaned)
+    cleaned = _INLINE_CODE_NON_ID_RE.sub(" ", cleaned)
+    return cleaned
 
 
 def is_owner_only_decision(record: dict[str, Any] | None) -> bool:
@@ -454,8 +470,9 @@ def authorized_resolve_councils_for_turn(
 ) -> list[str]:
     """System-verified list of ``awaiting_owner`` council IDs that this turn is authorized to resolve.
 
-    Never trusts model-generated checkpoint fields alone; excludes owner-only decisions, read-only turns,
-    reference-only reminders, and unrelated turns."""
+    Prefers structured authorization (synthesis turn or system-recorded ``explicit_ids``). For natural-language
+    turn instructions, strips quoted/cited text first, rejects non-executing/proofreading/ambiguous turns, and
+    never falls back to another council when an explicit ``mc-...`` ID is named."""
     tid = str(topic_id or "").strip()
     if not tid:
         return []
@@ -465,13 +482,14 @@ def authorized_resolve_councils_for_turn(
         behavior = turn_source.behavior(turn_source_record)
         if not behavior.own_delivery or behavior.read_only:
             return []
-    candidates = [
+    all_awaiting = [
         row
         for row in list_councils(state_dir, tid)
-        if row.get("status") == "awaiting_owner"
-        and str(row.get("id") or "").strip()
-        and not is_owner_only_decision(row)
+        if row.get("status") == "awaiting_owner" and str(row.get("id") or "").strip()
     ]
+    if not all_awaiting:
+        return []
+    candidates = [row for row in all_awaiting if not is_owner_only_decision(row)]
     if not candidates:
         return []
     by_id = {str(row["id"]).strip(): row for row in candidates}
@@ -484,6 +502,7 @@ def authorized_resolve_councils_for_turn(
             seen.add(cid)
             out.append(cid)
 
+    # 1. Structured authorization: synthesis turn or explicit system-recorded IDs.
     mid = str(message_id or "").strip()
     for pref in _SYNTH_MSG_PREFIXES:
         if mid.startswith(pref):
@@ -494,15 +513,27 @@ def authorized_resolve_councils_for_turn(
             cid = str(item or "").strip()
             if cid:
                 _add(cid)
+    if out:
+        return out
 
-    text = "\n".join(part for part in (str(user_text or ""), str(prompt_text or "")) if part.strip()).strip()
-    if text and _RESOLVE_INTENT_RE.search(text) and not _RESOLVE_DENY_RE.search(text):
-        mentioned = [cid for cid in by_id if cid in text]
-        if mentioned:
-            for cid in mentioned:
-                _add(cid)
-        elif len(by_id) == 1 and _RESOLVE_COUNCIL_NOUN_RE.search(text):
-            _add(next(iter(by_id)))
+    # 2. Current-turn directive text (quoted/cited spans stripped so quoted words never authorize).
+    raw_text = "\n".join(part for part in (str(user_text or ""), str(prompt_text or "")) if part.strip()).strip()
+    directive = _strip_quoted_text(raw_text).strip()
+    if not directive or _RESOLVE_NON_EXEC_RE.search(directive):
+        return []
+    if not _RESOLVE_DIRECTIVE_RE.search(directive):
+        return []
+
+    # When any council ID is explicitly named, ONLY evaluate those named targets; never fall back to another council.
+    named_ids = list(dict.fromkeys(_COUNCIL_ID_RE.findall(directive)))
+    if named_ids:
+        for cid in named_ids:
+            _add(cid)
+        return out
+
+    # Without an explicit ID, only allow unambiguous single-awaiting-council topics (no competing awaiting_owner).
+    if len(all_awaiting) == 1 and len(by_id) == 1 and _RESOLVE_COUNCIL_NOUN_RE.search(directive):
+        _add(next(iter(by_id)))
     return out
 
 
