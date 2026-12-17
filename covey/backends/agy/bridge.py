@@ -263,9 +263,10 @@ CUSTOM_AGENT_WORDS = "自定义 agent「{name}」，按 4 倍扣额度"
 # Where agy keeps a conversation under a HOME: one SQLite database each, ``<id>.db`` (``tool_summary``).
 CONVERSATIONS = Path(".gemini") / "antigravity-cli" / "conversations"
 # agy's states that end a step. Besides DONE, agy 1.5.20 ends a tool that failed ERROR (with tool_info.error, "file does
-# not exist") and one whose command was stopped CANCELED; the others are the ending words its binary has. Only DONE without
-# an error is a success (T1051). Any other state keeps its step under way; a state neither here nor ACTIVE is logged once.
-ENDED = frozenset({"DONE", "ERROR", "CANCELED", "CANCELLED", "FAILED", "INTERRUPTED", "HALTED"})
+# not exist") and one whose command was stopped CANCELED; INVALID ends an unknown/rejected tool call; the others are the
+# ending words its binary has. Only DONE without an error is a success (T1051). Any other state keeps its step under way;
+# a state neither here nor ACTIVE is logged once.
+ENDED = frozenset({"DONE", "ERROR", "INVALID", "CANCELED", "CANCELLED", "FAILED", "INTERRUPTED", "HALTED"})
 _new_states = set()
 
 
@@ -408,7 +409,39 @@ def subagent_message_info(home, conversation, index) -> dict | None:
 
 
 SERVERS_OPEN, SERVERS_CLOSE = b"<mcp_servers>", b"</mcp_servers>"
+PROMPT_SNAPSHOT_MARKERS = (b"<identity>", b"<user_information>", b"<guidelines>", SERVERS_OPEN)
 GEN_ROWS = 16
+CLI_LOG_TAIL_BYTES = 65536
+CLI_LOG_MAX_LINES = 8
+# Covey-injected MCP servers essential to a turn's role (butler/project lead or remote exec): missing mount triggers
+# one side-effect-free retry with a fresh private home.
+CRITICAL_MCP_SERVERS = frozenset({"bridge", "win_exec"})
+# Fail-closed allowlist of strictly read-only tools that never produce external side effects before an MCP retry.
+MCP_RETRY_SAFE_TOOLS = frozenset({
+    "read", "search", "glob", "grep",
+    "read_file", "view_file", "view_file_outline", "view_code_item",
+    "list_dir", "find_by_name", "grep_search",
+    "list_resources", "read_resource",
+})
+MCP_UNKNOWN_CALL_RE = re.compile(r'unknown tool:\s*["\']?call_mcp_tool["\']?', re.I)
+MCP_SERVER_NOT_ALLOWED_RE = re.compile(r'\bserver\s+["\']?([A-Za-z0-9_.-]+)["\']?\s+is not allowed\b', re.I)
+MCP_SERVER_RUNTIME_ERR_RE = re.compile(
+    r'\bmcp\s+server\s+["\']?([A-Za-z0-9_.-]+)["\']?\s+'
+    r'(?:not found|not connected|unavailable|disabled|failed|timed out|closed|terminated|not allowed)\b',
+    re.I,
+)
+MCP_DIRECT_UNKNOWN_RE = re.compile(r'unknown tool:\s*["\']?mcp_+([A-Za-z0-9-]+)_+[A-Za-z0-9_.-]+["\']?', re.I)
+MCP_STDERR_ERR_RE = re.compile(
+    r'(?:'
+    r'\bmcp(?:_manager|\s+server|\s+client|\s+tool|\s+config)\b.*?'
+    r'(?:fail|error|timeout|timed out|refus|closed|terminat|invalid|not allowed|not found|handshake|disconnect|eof|crash|exit)'
+    r'|(?:fail|error|timeout|timed out|refus|closed|terminat|invalid|handshake).*?\bmcp(?:_manager|\s+server|\s+client|\s+config)\b'
+    r'|fetchAdminControls.*?(?:fail|timeout|error)'
+    r'|loadCodeAssist.*?(?:TLS handshake timeout|timeout|deadline exceeded)'
+    r'|\bserver\s+["\']?[A-Za-z0-9_.-]+["\']?\s+is not allowed\b'
+    r')',
+    re.I,
+)
 
 
 def listed_in_prompt(block, server):
@@ -425,32 +458,222 @@ def listed_in_prompt(block, server):
     return names
 
 
-def left_out(home, conversation, listed):
-    """Of ``listed`` ({server: [tool]}), the tools agy did not give its model in ``conversation``'s latest request."""
-    if not home or not listed or not isinstance(conversation, str) or not UUID_RE.fullmatch(conversation):
-        return {}
+def latest_gen_idx(home, conversation) -> int | None:
+    """Highest ``gen_metadata.idx`` recorded for ``conversation`` before a process starts; None if unavailable."""
+    if not home or not isinstance(conversation, str) or not UUID_RE.fullmatch(conversation):
+        return None
     path = Path(home) / CONVERSATIONS / f"{conversation}.db"
-    block = None
     try:
         if not path.is_file():
-            return {}
+            return None
         with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
-            for (data,) in db.execute("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT ?", (GEN_ROWS,)):
-                at = data.rfind(SERVERS_OPEN) if isinstance(data, (bytes, bytearray)) else -1
-                if at >= 0:
-                    end = data.find(SERVERS_CLOSE, at)
-                    block = bytes(data[at:end if end >= 0 else None]).decode("utf-8", "replace")
+            row = db.execute("SELECT MAX(idx) FROM gen_metadata").fetchone()
+            return int(row[0]) if row and row[0] is not None else None
+    except (sqlite3.Error, OSError, ValueError, TypeError):
+        return None
+
+
+def inspect_prompt_mcp(home, conversation, required_servers=(), listed=None, *, min_gen_idx=None) -> dict:
+    """Verify ``required_servers`` (lazy or eager) and optional ``listed`` ({server: [tool]}) against the latest
+    full prompt snapshot in ``conversation``'s ``gen_metadata`` written after ``min_gen_idx``."""
+    out = {"checked": False, "has_block": None, "missing_servers": [], "missing_tools": {}}
+    required = tuple(str(s) for s in (required_servers or ()) if s)
+    listed = dict(listed or {})
+    if not home or (not required and not listed) or not isinstance(conversation, str) or not UUID_RE.fullmatch(conversation):
+        return out
+    path = Path(home) / CONVERSATIONS / f"{conversation}.db"
+    snapshot = None
+    try:
+        if not path.is_file():
+            return out
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+            if min_gen_idx is not None:
+                rows = db.execute(
+                    "SELECT data FROM gen_metadata WHERE idx > ? ORDER BY idx DESC LIMIT ?",
+                    (int(min_gen_idx), GEN_ROWS),
+                ).fetchall()
+            else:
+                rows = db.execute("SELECT data FROM gen_metadata ORDER BY idx DESC LIMIT ?", (GEN_ROWS,)).fetchall()
+            for (data,) in rows:
+                if not isinstance(data, (bytes, bytearray)):
+                    continue
+                if any(marker in data for marker in PROMPT_SNAPSHOT_MARKERS):
+                    snapshot = data
                     break
     except (sqlite3.Error, OSError, ValueError):
-        return {}
-    if block is None:
-        return {}
-    missing = {}
+        return out
+    if snapshot is None:
+        return out
+    out["checked"] = True
+    at = snapshot.rfind(SERVERS_OPEN)
+    if at < 0:
+        out["has_block"] = False
+        out["missing_servers"] = list(required)
+        out["missing_tools"] = {server: list(names) for server, names in listed.items() if names}
+        return out
+    end = snapshot.find(SERVERS_CLOSE, at)
+    block = bytes(snapshot[at:end if end >= 0 else None]).decode("utf-8", "replace")
+    out["has_block"] = True
+    missing_servers = []
+    for server in required:
+        named = listed_in_prompt(block, server)
+        if not named:
+            missing_servers.append(server)
+    out["missing_servers"] = missing_servers
+    missing_tools = {}
     for server, names in listed.items():
         named = listed_in_prompt(block, server)
         gone = [name for name in names if named is None or name not in named]
         if gone:
-            missing[server] = gone
+            missing_tools[server] = gone
+    out["missing_tools"] = missing_tools
+    return out
+
+
+def left_out(home, conversation, listed):
+    """Of ``listed`` ({server: [tool]}), the tools agy did not give its model in ``conversation``'s latest request."""
+    return inspect_prompt_mcp(home, conversation, listed=listed)["missing_tools"]
+
+
+def _extract_mcp_runtime_errors(text: str) -> list[str]:
+    """Pull definitive MCP mount/tool rejection messages out of a step error string or protobuf blob."""
+    if not text:
+        return []
+    found = []
+    for pattern in (MCP_UNKNOWN_CALL_RE, MCP_SERVER_NOT_ALLOWED_RE, MCP_SERVER_RUNTIME_ERR_RE, MCP_DIRECT_UNKNOWN_RE):
+        for match in pattern.finditer(text):
+            snip = cut_middle(redact(" ".join(match.group(0).split())), 200, 60)
+            if snip and snip not in found:
+                found.append(snip)
+    return found
+
+
+def db_mcp_step_errors(home, conversation, step_indices=None, *, resumed: bool = False) -> list[str]:
+    """Read definitive MCP tool rejection errors from ``conversation``'s SQLite ``steps`` table for this turn only."""
+    if not home or not isinstance(conversation, str) or not UUID_RE.fullmatch(conversation):
+        return []
+    if resumed and not step_indices:
+        return []
+    path = Path(home) / CONVERSATIONS / f"{conversation}.db"
+    found = []
+    try:
+        if not path.is_file():
+            return []
+        with contextlib.closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, timeout=0.2)) as db:
+            if step_indices:
+                indices = sorted({int(i) for i in step_indices if type(i) is int})
+                if not indices:
+                    return []
+                placeholders = ",".join("?" for _ in indices)
+                rows = db.execute(
+                    f"SELECT error_details FROM steps WHERE idx IN ({placeholders}) AND error_details IS NOT NULL",
+                    indices,
+                ).fetchall()
+            else:
+                rows = db.execute(
+                    "SELECT error_details FROM steps WHERE error_details IS NOT NULL ORDER BY idx ASC"
+                ).fetchall()
+    except (sqlite3.Error, OSError, ValueError):
+        return []
+    for (raw,) in rows:
+        if not raw:
+            continue
+        text = raw.decode("utf-8", "replace") if isinstance(raw, (bytes, bytearray)) else str(raw)
+        for item in _extract_mcp_runtime_errors(text):
+            if item not in found:
+                found.append(item)
+    return found
+
+
+def schema_dir_fresh(home, server: str, started_at: float) -> bool:
+    """Whether ``<home>/.gemini/antigravity-cli/mcp/<server>/*.json`` has at least one schema written for this turn."""
+    if not home or not server or "/" in server or "\\" in server or server in (".", ".."):
+        return False
+    mcp_dir = Path(home) / ".gemini" / "antigravity-cli" / "mcp" / server
+    try:
+        if not mcp_dir.is_dir():
+            return False
+        floor = float(started_at or 0.0) - 1.0
+        with os.scandir(mcp_dir) as entries:
+            for entry in entries:
+                if not entry.name.endswith(".json"):
+                    continue
+                try:
+                    if entry.stat().st_mtime >= floor:
+                        return True
+                except OSError:
+                    continue
+    except OSError:
+        return False
+    return False
+
+
+def mcp_stderr_lines(stderr) -> list[str]:
+    """Redacted stderr lines naming MCP initialization/handshake/connection failures or admin-controls timeouts."""
+    found = []
+    for line in str(stderr or "").splitlines():
+        if not line.strip() or "oauth2" in line:
+            continue
+        if MCP_STDERR_ERR_RE.search(line):
+            cleaned = cut_middle(redact(line.strip()), LINE_CHARS, LINE_TAIL)
+            if cleaned not in found:
+                found.append(cleaned)
+    return found[-STDERR_LINES:]
+
+
+def cli_log_mcp_lines(home, started_at: float) -> list[str]:
+    """Best-effort redacted MCP/admin-controls error lines from agy's active ``cli.log`` written during this turn."""
+    if not home or not started_at:
+        return []
+    log_path = Path(home) / ".gemini" / "antigravity-cli" / "cli.log"
+    try:
+        st = log_path.stat()
+        if st.st_mtime < float(started_at) - 1.0:
+            return []
+        with log_path.open("rb") as handle:
+            if st.st_size > CLI_LOG_TAIL_BYTES:
+                handle.seek(st.st_size - CLI_LOG_TAIL_BYTES)
+            chunk = handle.read(CLI_LOG_TAIL_BYTES).decode("utf-8", "replace")
+    except OSError:
+        return []
+    found = []
+    for line in chunk.splitlines():
+        if not line.strip() or "oauth2" in line or "Not reloading plugin MCP servers" in line:
+            continue
+        if MCP_STDERR_ERR_RE.search(line):
+            cleaned = cut_middle(redact(line.strip()), LINE_CHARS, LINE_TAIL)
+            if cleaned not in found:
+                found.append(cleaned)
+    return found[-CLI_LOG_MAX_LINES:]
+
+
+def missing_servers_from_errors(required_servers, runtime_errors, stderr_errors=(), schema_fresh=None) -> list[str]:
+    """Infer which ``required_servers`` failed to mount based on runtime tool rejections or explicit stderr failures."""
+    required = tuple(str(s) for s in (required_servers or ()) if s)
+    if not required:
+        return []
+    req_set = set(required)
+    missing = []
+
+    def add(name):
+        if name in req_set and name not in missing:
+            missing.append(name)
+
+    for err in runtime_errors or ():
+        if MCP_UNKNOWN_CALL_RE.search(err):
+            for srv in required:
+                add(srv)
+            continue
+        for pat in (MCP_SERVER_NOT_ALLOWED_RE, MCP_SERVER_RUNTIME_ERR_RE, MCP_DIRECT_UNKNOWN_RE):
+            for match in pat.finditer(err):
+                add(match.group(1))
+    fresh_map = dict(schema_fresh or {})
+    for line in stderr_errors or ():
+        for srv in required:
+            if fresh_map.get(srv) is True:
+                continue
+            if re.search(rf'(?<![A-Za-z0-9_-]){re.escape(srv)}(?![A-Za-z0-9_-])', line):
+                add(srv)
     return missing
 
 
@@ -1118,9 +1341,21 @@ class AntigravityBackend(BackendRuntime):
         homes = Homes(ctx, rules, request.session_id, checkpoint_path=checkpoint_path)
         try:
             with extension_turn(ctx, env, run_id=request.inputs.run_id) as (env, switch):
+                base_env = [env]
+
+                def _switch(failure):
+                    found = switch(failure)
+                    if found is None:
+                        return None
+                    new_env, note = found
+                    base_env[0] = new_env
+                    return homes.env(new_env), note
+
                 result = run_stream(request, argv, stdin, homes.env(env), listed_model=listed_model,
-                                    switch=None if switch is None else lambda failure: homes.switched(switch(failure)))
-                homes.check(result.session_id)
+                                    switch=None if switch is None else _switch,
+                                    homes=homes, refresh_env=lambda: homes.env(base_env[0]))
+                if not homes.verified:
+                    homes.check(result.session_id)
                 settle = getattr(switch, "settle", None)
                 return settle(result) if callable(settle) else result
         finally:
@@ -1251,6 +1486,7 @@ class Homes:
         self.ctx, self.home, self.rules = ctx, None, "" if device_of(ctx) else str(rules or "")
         self.conversation = str(conversation or "")
         self.checkpoint_path = str(checkpoint_path or "")
+        self.verified = False
 
     def env(self, env):
         """``env`` for the next process, the home of the one before removed."""
@@ -1404,17 +1640,114 @@ class Homes:
         env, note = found
         return self.env(env), note
 
-    def check(self, conversation):
-        """Log any Bridge MCP tools agy dropped from ``conversation``'s latest request."""
+    def required_servers(self) -> tuple[str, ...]:
+        """Covey-injected MCP servers configured on the active private home (e.g. ('bridge',), ('win_exec',))."""
         home = self.home
-        if home is None or device_of(self.ctx) or not getattr(home, "listed", None):
+        if home is None or device_of(self.ctx):
+            return ()
+        return tuple(getattr(home, "required_servers", ()) or ())
+
+    def mcp_started_at(self) -> float:
+        home = self.home
+        return float(getattr(home, "mcp_started_at", 0.0) or 0.0) if home is not None else 0.0
+
+    def verify_mcp(self, conversation, rows, stderr="", *, min_gen_idx=None) -> dict:
+        """Verify required Covey-injected MCP servers actually mounted for this turn (lazy or eager),
+        distinguishing stale historical schema files from real mount, and collect redacted diagnostics."""
+        self.verified = True
+        stderr_errors = mcp_stderr_lines(stderr)
+        report = {
+            "required": (),
+            "missing": [],
+            "missing_tools": {},
+            "runtime_errors": [],
+            "stderr_errors": stderr_errors,
+            "cli_log_errors": [],
+            "prompt_checked": False,
+            "prompt_has_block": None,
+            "schema_fresh": {},
+            "reason": "",
+        }
+        home = self.home
+        if home is None or device_of(self.ctx):
+            return report
+        required = self.required_servers()
+        listed = getattr(home, "listed", None) or {}
+        report["required"] = required
+        if not required and not listed:
+            return report
+        home_path = home.path or home.home
+        started_at = self.mcp_started_at()
+        try:
+            prompt_info = inspect_prompt_mcp(home_path, conversation, required, listed, min_gen_idx=min_gen_idx)
+        except Exception:
+            logging.getLogger(__name__).debug("agy prompt MCP check failed", exc_info=True)
+            prompt_info = {"checked": False, "has_block": None, "missing_servers": [], "missing_tools": {}}
+        report["prompt_checked"] = prompt_info["checked"]
+        report["prompt_has_block"] = prompt_info["has_block"]
+        report["missing_tools"] = prompt_info["missing_tools"]
+        schema_fresh = {srv: schema_dir_fresh(home_path, srv, started_at) for srv in required}
+        report["schema_fresh"] = schema_fresh
+        runtime_errors = list(getattr(rows, "mcp_errors", ()) or ())
+        if required and conversation:
+            db_errs = db_mcp_step_errors(
+                home_path, conversation,
+                getattr(rows, "root_step_indices", None),
+                resumed=bool(getattr(rows, "resumed", False)),
+            )
+            for item in db_errs:
+                if item not in runtime_errors:
+                    runtime_errors.append(item)
+        report["runtime_errors"] = runtime_errors
+        called_ok = set(getattr(rows, "mcp_called_ok", ()) or ())
+        missing = []
+        for srv in prompt_info["missing_servers"]:
+            if srv not in called_ok and srv not in missing:
+                missing.append(srv)
+        for srv in missing_servers_from_errors(required, runtime_errors, stderr_errors, schema_fresh):
+            if srv not in called_ok and srv not in missing:
+                missing.append(srv)
+        report["missing"] = missing
+        if missing or stderr_errors:
+            report["cli_log_errors"] = cli_log_mcp_lines(home_path, started_at)
+        reasons = []
+        if missing:
+            if prompt_info["checked"] and prompt_info["has_block"] is False:
+                reasons.append("prompt 缺少 <mcp_servers>")
+            elif prompt_info["missing_servers"]:
+                reasons.append("prompt 缺少 " + ",".join(prompt_info["missing_servers"]))
+            if runtime_errors:
+                reasons.append(runtime_errors[0])
+            if not reasons and stderr_errors:
+                reasons.append(stderr_errors[0])
+            stale_only = [s for s in missing if not schema_fresh.get(s)]
+            if stale_only:
+                reasons.append("无本轮新鲜 schema")
+        elif stderr_errors:
+            reasons.append(stderr_errors[0])
+        report["reason"] = "；".join(reasons)
+        return report
+
+    def check(self, conversation):
+        """Log any required MCP servers or tools agy dropped from ``conversation``'s latest request."""
+        home = self.home
+        if home is None or device_of(self.ctx):
+            return
+        required = self.required_servers()
+        listed = getattr(home, "listed", None) or {}
+        if not required and not listed:
             return
         try:
-            missing = left_out(home.path or home.home, conversation, home.listed)
+            prompt_info = inspect_prompt_mcp(home.path or home.home, conversation, required, listed)
         except Exception:
             logging.getLogger(__name__).debug("agy tools check failed", exc_info=True)
             return
-        for server, tools in missing.items():
+        for server in prompt_info["missing_servers"]:
+            logging.getLogger(__name__).warning(
+                "agy left required MCP server %s out of the turn's prompt (has_block=%s)",
+                server, prompt_info["has_block"],
+            )
+        for server, tools in prompt_info["missing_tools"].items():
             logging.getLogger(__name__).warning("agy left %d tool(s) of %s out of the turn's prompt: %s",
                                                 len(tools), server, ", ".join(tools))
 
@@ -1441,6 +1774,51 @@ class StreamRows:
         self.under_way = set()
         self.quiet_until = 0.0
         self.subagents_out = False
+        # Root-turn MCP mount evidence & fail-closed external side-effect tracking (for safe auto-retry).
+        self.root_step_indices = set()
+        self.mcp_errors = []
+        self.mcp_called_ok = set()
+        self.mcp_in_flight = set()
+        self.side_effect_tools = []
+
+    def has_side_effects(self) -> bool:
+        """Whether this process executed any step that may have caused external side effects (fail-closed)."""
+        return bool(self.side_effect_tools or self.mcp_in_flight)
+
+    def _track_root_mcp_and_effects(self, step) -> None:
+        kind = step.get("step_type")
+        index = step.get("step_index")
+        if type(index) is int:
+            self.root_step_indices.add(index)
+        if kind in ("subagent", "system_message"):
+            self.side_effect_tools.append(str(kind))
+            return
+        if kind != "tool":
+            return
+        info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+        native = str(step.get("tool_name") or info.get("name") or "tool")
+        params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+        state = str(step.get("state") or "")
+        err = str(info.get("error") or step.get("error") or "").strip()
+        for item in _extract_mcp_runtime_errors(err):
+            if item not in self.mcp_errors:
+                self.mcp_errors.append(item)
+        normalized = TOOL_NAMES.get(native, native)
+        if native == "call_mcp_tool" or native.startswith(("mcp__", "mcp_")):
+            step_key = index if type(index) is int else native
+            if not ended(state):
+                self.mcp_in_flight.add(step_key)
+                return
+            self.mcp_in_flight.discard(step_key)
+            if state == "DONE" and not err:
+                srv = str(params.get("ServerName") or params.get("server_name") or "").strip()
+                if srv:
+                    self.mcp_called_ok.add(srv)
+                self.side_effect_tools.append(f"{native}:{srv}" if srv else native)
+            return
+        if normalized in MCP_RETRY_SAFE_TOOLS or native in MCP_RETRY_SAFE_TOOLS:
+            return
+        self.side_effect_tools.append(native)
 
     def reply(self):
         """The turn's answer: what the model wrote after its last step that was not writing (a tool, a subagent, a
@@ -1536,6 +1914,10 @@ class StreamRows:
                 except Exception:
                     pass
                 return
+            try:
+                self._track_root_mcp_and_effects(step)
+            except Exception:
+                pass
             index = step.get("step_index")
             if type(index) is int:
                 self.kinds[index] = str(step.get("step_type") or "")
@@ -1682,6 +2064,13 @@ MAX_MAP_RETRIES = 1
 MAP_RETRY_DELAY = 1.5
 MAP_RESUMED = ("（刚才那次模型请求 Antigravity 偶发没找到模型映射，Bridge 在同一个会话里接着做：已经做完的仍然有效，"
                f"没有命令被打断；上一条回复如果已经写完，把它完整地再写一遍。{WHOLE_REPLY}）")
+# agy started without mounting a required Covey-injected MCP server (bridge / win_exec) and no external side effects
+# happened yet: reconnect in a fresh private home once within the same conversation.
+MAX_MCP_RETRIES = 1
+MCP_RETRY_DELAY = 1.5
+MCP_RESUMED = ("（刚才那次启动因 Antigravity 偶发漏挂必需的 MCP 工具（{servers}），Bridge 已重新拉起进程并在同一个会话里重连 MCP；"
+               f"请直接调用所需 MCP 工具完成上面的用户要求。{WHOLE_REPLY}）")
+MCP_RETRY_NOTE = "Antigravity 启动偶发漏挂必需 MCP（{servers}），正在自动重连并重试一次"
 # One model request of the conversation answered NOT_FOUND (code 404), or INVALID_ARGUMENT (code 400) with no reason, by
 # Antigravity's server (lost_midway, LOST_WHAT says which): the conversation and its steps are whole, so it goes on once
 # in the same conversation.
@@ -2151,7 +2540,42 @@ def _can_startup_retry(rows, adapter, status, code, stderr) -> bool:
     )
 
 
-def run_stream(request, argv, stdin, env, switch=None, *, listed_model=""):
+def _emit_mcp_diagnostic(request, rc, stderr, diag: dict, *, retrying: bool = False) -> None:
+    """Persist redacted stderr and structured warning diagnostics when a completed agy turn hits MCP issues."""
+    missing = list(diag.get("missing") or ())
+    stderr_errs = list(diag.get("stderr_errors") or ())
+    cli_errs = list(diag.get("cli_log_errors") or ())
+    runtime_errs = list(diag.get("runtime_errors") or ())
+    code = "mcp_unmounted" if missing else "mcp_stderr_warning"
+    reason = str(diag.get("reason") or "")
+    lines = []
+    for item in (*stderr_errs, *(stderr_lines(stderr) if missing else ()), *cli_errs):
+        if item and item not in lines:
+            lines.append(item)
+    if missing and not lines and runtime_errs:
+        lines.extend(runtime_errs[:6])
+    log = logging.getLogger(__name__)
+    if missing:
+        log.warning(
+            "agy completed with missing required MCP server(s) %s (retrying=%s, reason=%s, runtime_errors=%s, diag_lines=%d)",
+            ",".join(missing), retrying, reason or "unknown", runtime_errs[:3], len(lines),
+        )
+    elif stderr_errs:
+        log.warning("agy completed with MCP stderr warning (%d line(s)): %s", len(stderr_errs), stderr_errs[0])
+    try:
+        request.emit("backend_failure", {
+            "status": "completed",
+            "code": code,
+            "stage": "mcp_check",
+            "reason": reason[:200] if reason else (",".join(missing) or "mcp_stderr"),
+            **({"exit_code": rc} if type(rc) is int else {}),
+            "stderr": lines[-STDERR_LINES:],
+        }, None)
+    except Exception:
+        pass
+
+
+def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", homes=None, refresh_env=None):
     """One job's turn: agy processes, the first with the prompt, each next one resuming the same conversation with
     the supplements that stopped the one before (AgyControl), or, after one that failed as SWITCHED, in the environment
     ``switch`` gives for the failure (the agy_turn hook's ``(env, note)``; None: the turn fails as it did)."""
@@ -2168,6 +2592,7 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model=""):
     switches = 0
     startup_retries = 0
     map_retries = 0
+    mcp_retries = 0
     lost = 0
     stall, stalls, hung = (0.0 if device_of(ctx) else stall_seconds()), 0, False
     try:
@@ -2182,6 +2607,11 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model=""):
             # summary is read there (tool_summary); a device's are on the device.
             adapter.home = None if device_of(ctx) else (env or {}).get("HOME") or str(Path.home())
             adapter.fresh = rows.expected_session is None  # Not resuming a conversation: its result.usage is the turn's.
+            before_gen_idx = (
+                latest_gen_idx(homes.home.path or homes.home.home, rows.expected_session)
+                if homes is not None and homes.home is not None and rows.expected_session and not device_of(ctx)
+                else None
+            )
             watch = StallWatch(control, rows, stall, first_event=first_event_seconds()).start()
             # What the model says while a background command holds the stream back, read from its transcript.
             notes = NoteWatch(adapter, rows).start()
@@ -2223,6 +2653,49 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model=""):
                     control.emit("steer_read", {"event_id": event_id})
                 continue
             status, code = outcome(rows, rc, stderr, cancel_event, listed_model)
+            if status == "completed":
+                mcp_diag = (
+                    homes.verify_mcp(rows.sid, rows, stderr, min_gen_idx=before_gen_idx)
+                    if homes is not None
+                    else {"missing": [], "missing_tools": {}, "runtime_errors": [],
+                          "stderr_errors": mcp_stderr_lines(stderr), "cli_log_errors": [], "reason": ""}
+                )
+                for srv, tools in (mcp_diag.get("missing_tools") or {}).items():
+                    logging.getLogger(__name__).warning("agy left %d tool(s) of %s out of the turn's prompt: %s",
+                                                        len(tools), srv, ", ".join(tools))
+                missing_mcp = list(mcp_diag.get("missing") or ())
+                critical_missing = [s for s in missing_mcp if s in CRITICAL_MCP_SERVERS]
+                with control.lock:
+                    has_pending_steer = bool(control.pending)
+                can_mcp_retry = (
+                    bool(critical_missing)
+                    and mcp_retries < MAX_MCP_RETRIES
+                    and not rows.has_side_effects()
+                    and not has_pending_steer
+                    and not cancel_event.is_set()
+                    and not control.closing
+                )
+                if missing_mcp or mcp_diag.get("stderr_errors"):
+                    _emit_mcp_diagnostic(request, rc, stderr, mcp_diag, retrying=can_mcp_retry)
+                if can_mcp_retry:
+                    mcp_retries += 1
+                    servers_text = "、".join(critical_missing)
+                    now = time.time()
+                    adapter.stopped(now)
+                    adapter.emit("progress_note", {
+                        "id": f"agy-mcp-retry-{mcp_retries}",
+                        "received_at": now,
+                        "text": MCP_RETRY_NOTE.format(servers=servers_text),
+                    })
+                    if cancel_event.wait(MCP_RETRY_DELAY) or control.closing:
+                        break
+                    if callable(refresh_env):
+                        env = refresh_env()
+                    argv, stdin = next_words(rows, argv, stdin, MCP_RESUMED.format(servers=servers_text))
+                    rows = StreamRows(request, adapter, rows.sid or rows.expected_session, control,
+                                      resumed=rows.resumed or rows.sid is not None)
+                    continue
+                break
             if (status == "failed" and code == "model_unavailable" and map_retries < MAX_MAP_RETRIES
                     and is_transient_model_map(error_words(rows, stderr))
                     and not cancel_event.is_set() and not control.closing):

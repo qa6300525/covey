@@ -37,6 +37,7 @@ import shlex
 import shutil
 import sys
 import tempfile
+import time
 
 from covey.core import env as cenv
 from covey.core.file_lock import open_lock
@@ -50,8 +51,9 @@ CONSULT_NAME = "covey-consult"  # consult_hook.py HOOK_NAME.
 # conversation goes through the link to where the next turn finds it, not into the private home that goes with the turn.
 STATE_DIR = "antigravity-cli"
 # Of STATE_DIR, what a topic keeps for itself (the module's docstring), never a link: its conversations, which processes
-# have them open, the summaries agy lists them from.
-OWN_DIRS = ("conversations", "presence")
+# have them open, its MCP lazy-schema cache (never shared across topics or left stale across turns), and the summaries agy
+# lists them from.
+OWN_DIRS = ("conversations", "presence", "mcp")
 OWN = (*OWN_DIRS, "conversation_summaries.db", "conversation_summaries.db-wal", "conversation_summaries.db-shm",
        "conversation_summaries.db-journal", "jetbox_summaries_proto.pb")
 STORES = "covey-agy-topics"  # Under the real ~/.gemini: a topic's antigravity-cli each (``store``).
@@ -261,6 +263,9 @@ class PrivateHome:
         self.stored = None
         self.note = ""
         self.listed = {}
+        self.required_servers: tuple[str, ...] = ()
+        self.mcp_started_at: float = 0.0
+        self.mcp_isolated_dir: Path | None = None
 
     def claim(self, tmp: Path):
         """The topic's home, made empty, with its lock held; None without a key or when another turn holds it."""
@@ -336,9 +341,14 @@ class PrivateHome:
                     create(cfg_dir / fname, content)
                 resolved_config = self.config(self.path, cfg_dir) if callable(self.config) else self.config
                 if resolved_config or self.isolated_mcp:
+                    injected = agy_servers(resolved_config, self.env, timeouts=self.server_timeouts)
+                    self.required_servers = tuple(sorted(injected.keys()))
                     own = {} if self.isolated_mcp else self.owner_servers(real / CONFIG / MCP_FILE)
-                    data = {"mcpServers": {**own, **agy_servers(resolved_config, self.env, timeouts=self.server_timeouts)}}
+                    data = {"mcpServers": {**own, **injected}}
                     create(cfg_dir / MCP_FILE, json.dumps(data, ensure_ascii=False, indent=2))
+                    if self.required_servers:
+                        self.mcp_started_at = time.time()
+                        self._clean_injected_mcp_schemas()
                 if self.hooks:
                     resolved_hooks = self.hooks(self.path, cfg_dir) if callable(self.hooks) else self.hooks
                     create(cfg_dir / HOOKS_FILE, json.dumps(resolved_hooks, ensure_ascii=False, indent=2))
@@ -396,7 +406,10 @@ class PrivateHome:
         path = store(self.key, self.name_home)
         try:
             for name in OWN_DIRS:
-                private_dirs(path / name, self.name_home)
+                target = path / name
+                if os.path.islink(target):
+                    os.unlink(target)
+                private_dirs(target, self.name_home)
         except OSError as exc:
             self.note = f"the topic's own agy conversations could not be made ({type(exc).__name__}): this turn shares agy's"
             return None
@@ -432,6 +445,32 @@ class PrivateHome:
                 os.symlink(entry.path, target)
             except FileExistsError:
                 pass  # Another turn of the topic made it just now.
+
+    def _clean_injected_mcp_schemas(self) -> None:
+        """Clear stale per-server lazy schema directories in the topic's own ``mcp/`` before launch.
+
+        Only runs when the topic owns ``self.stored`` (protected by ``self.lock``) and only touches
+        Covey-injected servers (e.g. ``bridge``, ``win_exec``), never the owner's shared ``~/.gemini``.
+        This prevents a turn whose MCP server failed to mount from reading stale ``mcp/<server>/*.json``
+        schemas left behind by an earlier turn and mistaking them for live tools.
+        """
+        if self.stored is None or not self.required_servers:
+            return
+        mcp_root = self.stored / "mcp"
+        if os.path.islink(mcp_root):
+            return
+        self.mcp_isolated_dir = mcp_root
+        for server in self.required_servers:
+            if not server or "/" in server or "\\" in server or server in (".", ".."):
+                continue
+            target = mcp_root / server
+            try:
+                if os.path.islink(target) or target.is_file():
+                    os.unlink(target)
+                elif target.is_dir():
+                    shutil.rmtree(target, ignore_errors=True)
+            except OSError:
+                pass
 
     def owner_servers(self, path: Path) -> dict:
         try:
