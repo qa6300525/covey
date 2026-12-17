@@ -67,9 +67,10 @@ def _turn_facts(turn, result, ctx, job, *, session_id, runtime, prefix):
         err_code = outcome.error_code if outcome else ('root_failed' if is_error else '')
         if job.cancel_event.is_set() and not job.interrupted and is_error and not err_code:
             err_code = 'cancelled'
+        reset_at = (result.limit or {}).get('reset_at') if isinstance(getattr(result, 'limit', None), dict) else None
         observe(ctx, harness_of(job, job.result_backend or prefix),
                 job.model, status='failed' if is_error else 'responded',
-                error=err_code,
+                error=err_code, reset_at=reset_at,
                 preserve_cooldown=bool(job.cancel_event.is_set() or err_code == 'cancelled'))
     except OSError:
         runtime.log('backend availability observation could not be saved')

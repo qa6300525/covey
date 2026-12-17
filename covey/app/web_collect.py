@@ -916,7 +916,7 @@ class Collector:
             if live.get("status") == "cancel_requested":
                 body["progress"]["stopping"] = True  # T1130: asked to stop, not stopped yet; the page says 正在停… where it says 在做.
             ls = web_live.read_live_state(state, live)
-            ls_obj = web_live.live_stage_object(ls, live)
+            ls_obj = web_live.live_stage_object(ls, live, state_dir=state)
             if ls_obj is not None:
                 body["progress"]["live_stage"] = ls_obj
                 if ls_obj.get("heartbeat_at") is not None:
@@ -1638,7 +1638,12 @@ class Collector:
         except (OSError, ValueError, KeyError, TypeError):
             notes = []
         events = _live_events(state, job, notes)
-        turn = {"topic_key": topic, "seq": seq, "role": "agent", "body": _events_to_body(events),
+        jkey = job_key(job.get("message_id"), job.get("job_id"))
+        # Single source of truth for running turn.body: live-text.txt first, else Bridge progress notes
+        # (native thinking/reasoning stays strictly in live_events and never enters turn.body).
+        live_text = web_live.clip_tail_utf16(web_live.read_live_text(state, jkey))
+        body = live_text if live_text else web_sync.clip("\n\n".join(text for _, text in notes if str(text or "").strip()))
+        turn = {"topic_key": topic, "seq": seq, "role": "agent", "body": body,
                 "status": "waiting" if job.get("status") == "waiting_user" else "running", "job_id": str(job.get("job_id") or ""),
                 "started_at": board_read.started_at(job), "ended_at": 0, "artifacts": []}
         if job.get("status") == "cancel_requested":
@@ -1648,11 +1653,13 @@ class Collector:
         if packed:
             turn["live_events"] = packed
         ls = web_live.read_live_state(state, job)
-        ls_obj = web_live.live_stage_object(ls, job)
+        ls_obj = web_live.live_stage_object(ls, job, state_dir=state)
+        ls_seq = ls.get("live_seq") if isinstance(ls.get("live_seq"), int) else 0
+        cur_live_seq = web_live.current_live_seq(topic, str(job.get("job_id") or ""), floor=ls_seq)
+        if cur_live_seq > 0:
+            turn["live_seq"] = cur_live_seq
         if ls_obj is not None:
             turn["live_stage"] = ls_obj
-            if isinstance(ls.get("live_seq"), int):
-                turn["live_seq"] = ls["live_seq"]
             if ls_obj.get("heartbeat_at") is not None:
                 turn["heartbeat_at"] = ls_obj["heartbeat_at"]
             turn["process_alive"] = ls_obj.get("process_alive", True)

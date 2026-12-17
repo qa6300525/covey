@@ -149,9 +149,9 @@ class ClaudeBackend(BackendRuntime):
             refused = exec_targets.harness_refusal(target, "claude")
             if refused:
                 return ("workdir_missing", refused, 0.0)
-            ok, reason = exec_targets.probe_online(target)
+            ok, reason, code = exec_targets.probe_online_detail(target)
             if not ok:
-                return ("workdir_missing", reason, 0.0)
+                return (code or "workdir_missing", reason, 0.0)
         return None
 
     def wrap_argv(self, argv: list[str], ctx: BridgeContext) -> list[str]:

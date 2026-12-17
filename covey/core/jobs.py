@@ -90,9 +90,13 @@ class BridgeReplyJob:
     auto_fault: int = _state(0)
     auto_idle: int = _state(0)
     auto_resource: int = _state(0)
+    auto_remote_relay: int = _state(0)
+    auto_timeout: int = _state(0)
     # A continuation queued after automatic fallback on resource unavailability (app/auto_fallback.py):
     # {"of": failed job key, "from": {...}, "to": {...}, "label": ...}; never triggers another fallback.
     auto_fallback: dict = _state(factory=dict)
+    failover: dict = _state(factory=dict)
+    in_turn_failovers: int = _state(0)
     backend_process: Any = field(default=None, repr=False)
     execution_lock: Any = field(default_factory=threading.Lock, repr=False)
     execution_started: bool = False

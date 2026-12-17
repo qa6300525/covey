@@ -122,6 +122,7 @@ class TurnDelivery(AnswerParts, QuietDelivery):
                              checkpoint_question_registration_pending=job.checkpoint_question_registration_pending,
                              # A turn that did not complete but kept its native session (app/sessions.py keeps).
                              **({"session_kept": True} if getattr(turn, "session_kept", False) is True else {}),
+                             **({"in_turn_failovers": job.in_turn_failovers} if getattr(job, "in_turn_failovers", 0) else {}),
                              **({"policy_stop": turn.outcome.policy_event, "auto_retry_state": "cancelled"}
                                 if turn.outcome and turn.outcome.policy_event else {}),
                              **self.failure_fields())

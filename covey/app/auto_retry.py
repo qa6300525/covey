@@ -47,6 +47,7 @@ from covey.core.topics import (context_for_topic, message_topic, move_topic_mess
 
 CANCEL_KIND = "bridge_job_retry_cancel"
 RATE_LIMITED, INCOMPLETE, RESTARTED, SERVER_FAULT = "rate_limited", "incomplete", "restarted", "server_fault"
+REMOTE_RELAY_TRANSIENT, TIMEOUT = "remote_relay_transient", "timeout"
 RESOURCE_UNAVAILABLE, AUTO_FALLBACK = "resource_unavailable", "auto_fallback"
 RESOURCE_COUNTS = ("auto_retry", "auto_resource")
 SWITCH = "COVEY_AUTO_RETRY_LONG"
@@ -94,6 +95,13 @@ KINDS = {
     # Automatic switch to the configured fallback model after resource retries are exhausted.
     AUTO_FALLBACK: Kind(("failed", "auto_fallback"), "", "auto_resource", (0,), "模型资源不可用",
                         "自动切换备用模型", STATUS_MESSAGES["quota_exhausted"], "资源不足后自动换模型", False),
+    # Transient remote-execution relay network/TLS/5xx glitch before the backend starts.
+    REMOTE_RELAY_TRANSIENT: Kind(("failed", "remote_relay_transient"), "", "auto_remote_relay", (15, 45),
+                                 "远端执行中转临时抖动", "自动重试", STATUS_MESSAGES["remote_relay_transient"],
+                                 "中转恢复后自动重试"),
+    # Zero-progress wall-clock timeout: allow one automatic retry when no tool step or reply happened.
+    TIMEOUT: Kind(("timed_out", "timeout"), "", "auto_timeout", (30,), "本轮零进展超时", "自动重试", "任务超时",
+                  "零进展超时后自动重试"),
 }
 CANCELLED = {
     "stopped": "自动重试已停止。需要时点“检查并继续”。",
@@ -276,6 +284,9 @@ def plan(harness, ctx, job, turn, now=None):
             kind = SERVER_FAULT
             early_exit_retry = True
     if kind is None or (kind == INCOMPLETE and (job.timeout or 0) > 0):
+        return None
+    if kind == TIMEOUT and (getattr(getattr(job, "tool_trace", None), "total", 0) > 0
+                            or bool(getattr(job, "verified_result_key", ""))):
         return None
     if not applies(harness, ctx, kind):
         return None

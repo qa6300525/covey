@@ -200,6 +200,14 @@ def daily_lines(view):
     if proxied is not None:
         unsent = int(proxied.get("unsent") or 0)
         lines.append(f"今天代答发出 {int(proxied.get('sent') or 0)} 条" + (f"，{unsent} 条没发出，在菜单「代答」里看" if unsent else ""))
+    stab = view.get("stability") if isinstance(view.get("stability"), dict) else None
+    if stab and int(stab.get("total") or 0) > 0:
+        total = int(stab["total"])
+        ok = int(stab.get("succeeded") or 0)
+        healed = int(stab.get("auto_healed") or 0)
+        rate = float(stab.get("rate") if stab.get("rate") is not None else (ok * 100.0 / total))
+        healed_note = f"（含自动自愈 {healed} 轮）" if healed else ""
+        lines.append(f"近 {int(stab.get('hours') or 24)}h 端到端成功率 {rate:.1f}%（{ok}/{total}）{healed_note}")
     return lines
 
 

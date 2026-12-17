@@ -19,7 +19,8 @@ from typing import Any
 
 from covey.core.diff import capture_job_diff_snapshot
 from covey.core.harness import CONSULT, LEAD, LOOK, READ, TOOL_LIMIT, JobCancelled, backend_capabilities, normalize_run_result
-from covey.core.result import KEPT
+from covey.core.redaction import is_topic_redacted
+from covey.core.result import KEPT, ExecutionOutcome
 from covey.core.saved_results import reruns_after_withdrawal, observe_verified_reply
 from covey.app import devices as device_turns
 from covey.core.jobs import (DEVICE_LOST_STATUS, RECALLED, SIGTERM_STATUS, checkpoint_file, context_for_job, job_key, quick_held,
@@ -33,7 +34,7 @@ from covey.cards.review import stopped_sentence
 from covey.core.state import write_json
 from covey.core.logs import append_private_text
 from covey.core.butler import is_lead, traits, worded
-from covey.app import butler_reactions, butler_reply, butler_tracks, session_recovery, track_digest
+from covey.app import availability, butler_reactions, butler_reply, butler_tracks, session_recovery, track_digest
 
 _LAZY_IMPORTS = {
     "auto_retry": "covey.app.auto_retry",
@@ -132,7 +133,8 @@ def _task_monitor(ctx, job, *, cards, runtime, record_job_state, send_text, pref
         rdir = Path(ctx.state_dir) / "runs" / job_key(job.message_id, job.job_id)
         if rdir.is_dir():
             live_state_path = rdir / "live-state.json"
-    redacted = bool(getattr(ctx, "options", None) and ctx.options.get("redaction_enabled"))
+    redacted = is_topic_redacted(getattr(ctx, "state_dir", None),
+                                 getattr(job, "topic_id", "") or getattr(ctx, "topic_id", ""))
     return TaskMonitor(job, Path(job.checkpoint_path),
         lambda content: cards.update_card_activity(ctx, job, content),
         lambda **fields: record_job_state(ctx, job, "running", "任务执行中", **fields),
@@ -294,7 +296,8 @@ def _turn_from_exception(exc, job, settling) -> dict:
     fails it, its type named."""
     if isinstance(exc, subprocess.TimeoutExpired):
         return {"status": "failed", "status_message": "任务超时",
-                "final_text": worded(f"任务 #{job.job_id} 超时未完成，可在本话题{retry_hint()} 重试。", job)}
+                "final_text": worded(f"任务 #{job.job_id} 超时未完成，可在本话题{retry_hint()} 重试。", job),
+                "outcome": ExecutionOutcome("timed_out", "timeout", cleanup_confirmed=True, protection_confirmed=True)}
     if job.interrupted and not settling:
         return {"status": "interrupted"}
     if isinstance(exc, device_turns.DeviceLost):
@@ -380,6 +383,12 @@ def _run_turn(job, ctx, *, harness, runtime, cards, sessions, runs, record_job_s
         turn.allow_resume = False
         for name, value in _turn_from_exception(exc, job, settling).items():
             setattr(turn, name, value)
+        if turn.status == "failed" and getattr(ctx, "state_dir", None):
+            try:
+                err_code = "timeout" if isinstance(exc, subprocess.TimeoutExpired) else "server_fault"
+                availability.observe(ctx, harness.spec.name, job.model, status="failed", error=err_code)
+            except OSError:
+                runtime.log("backend availability observation could not be saved")
         if not isinstance(exc, (subprocess.TimeoutExpired, JobCancelled)):
             # A backend stopped under a SIGTERM may fail in its own way.
             runtime.log(f"interrupted job #{job.job_id} ended in {type(exc).__name__}" if turn.status == "interrupted"

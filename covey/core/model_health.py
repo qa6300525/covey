@@ -14,6 +14,8 @@ COOLDOWN_SECONDS = {
     "rate_limited": 300,
     "server_fault": 180,
     "workspace_routing_timeout": 180,
+    "timeout": 120,
+    "model_unavailable": 300,
     "quota_exhausted": 1800,
     "model_blocked": 3600,
     "authentication_error": 1800,
@@ -33,17 +35,35 @@ ERROR_LABELS = {
     "rate_limited": "上游限流",
     "server_fault": "服务故障",
     "workspace_routing_timeout": "路由超时",
+    "timeout": "执行超时",
+    "model_unavailable": "模型不可用",
     "quota_exhausted": "额度耗尽",
     "model_blocked": "账号受限",
     "authentication_error": "登录失效",
     "region_blocked": "地区不支持",
 }
 
+_AGY_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+
+
+def normalize_model_key(backend: str, model: str) -> str:
+    """Normalize backend-specific effort suffixes (e.g. agy ``gemini-4-neon-high`` -> ``gemini-4-neon``)."""
+    text = str(model or "").strip()
+    if backend == "agy" and text:
+        base, sep, suffix = text.rpartition("-")
+        if sep and base and suffix.lower() in _AGY_EFFORTS:
+            return base
+    return text
+
+
+def _raw_health_path(state_dir, backend: str, model: str) -> Path:
+    digest = hashlib.sha256(str(model or "").encode("utf-8")).hexdigest()[:16]
+    return Path(state_dir) / "backend-health" / f"{backend}-{digest}.json"
+
 
 def health_path(state_dir, backend: str, model: str) -> Path:
     """Path of the health observation file for ``(backend, model)`` under ``<state>/backend-health/``."""
-    digest = hashlib.sha256(str(model or "").encode("utf-8")).hexdigest()[:16]
-    return Path(state_dir) / "backend-health" / f"{backend}-{digest}.json"
+    return _raw_health_path(state_dir, backend, normalize_model_key(backend, model))
 
 
 def _read_existing(path: Path) -> dict:
@@ -89,7 +109,7 @@ def observe(
       cooldown or recent degraded error is preserved instead of being overwritten by ``cancelled``.
     """
     now = time.time() if now is None else now
-    model_str = str(model or "")
+    model_str = normalize_model_key(backend, str(model or ""))
     canonical_error = error if error in ERROR_CODES else ("process_exit" if error else "")
     path = health_path(state_dir, backend, model_str)
     existing = _read_existing(path)
@@ -227,7 +247,11 @@ _backend_region_cooldown = _backend_wide_cooldown
 def model_state(state_dir, backend: str, model: str, now: float | None = None) -> dict:
     """Current evaluated health state for ``(backend, model)``."""
     now = time.time() if now is None else now
-    row = _read_existing(health_path(state_dir, backend, str(model or "")))
+    raw_model = str(model or "")
+    norm_model = normalize_model_key(backend, raw_model)
+    row = _read_existing(health_path(state_dir, backend, norm_model))
+    if not (row and "checked_at" in row) and norm_model != raw_model:
+        row = _read_existing(_raw_health_path(state_dir, backend, raw_model))
     if row and "checked_at" in row:
         info = evaluate(row, now=now)
         if info.get("health_state") == "cooldown":
@@ -258,6 +282,33 @@ def is_cooling_down(state_dir, backend: str, model: str, now: float | None = Non
     """Return ``(True, state)`` when ``(backend, model)`` is in active circuit-breaker cooldown."""
     info = model_state(state_dir, backend, model, now=now)
     return info.get("health_state") == "cooldown", info
+
+
+def clear_unavailable_if_listed(state_dir, backend: str, listed_models, now: float | None = None) -> int:
+    """Clear active ``model_unavailable`` cooldowns for ``backend`` models that reappeared in the refreshed catalog."""
+    now = time.time() if now is None else now
+    folder = Path(state_dir) / "backend-health"
+    if not folder.is_dir():
+        return 0
+    listed_norm = {normalize_model_key(backend, str(m or "")) for m in (listed_models or ()) if str(m or "").strip()}
+    if not listed_norm:
+        return 0
+    cleared = 0
+    for path in folder.glob(f"{backend}-*.json"):
+        row = _read_existing(path)
+        if not row or row.get("backend") != backend or row.get("error") != "model_unavailable":
+            continue
+        if float(row.get("cooldown_until") or 0) <= now:
+            continue
+        if normalize_model_key(backend, str(row.get("model") or "")) not in listed_norm:
+            continue
+        updated = {**row, "cooldown_until": float(now), "checked_at": float(now), "scope": "catalog_refreshed; cooldown_cleared"}
+        try:
+            write_json(path, updated)
+            cleared += 1
+        except OSError:
+            continue
+    return cleared
 
 
 def snapshot(state_dir, now: float | None = None) -> list[dict]:
@@ -299,7 +350,7 @@ def _compact_duration(seconds: int) -> str:
     return f"{max(1, int(seconds))}秒"
 
 
-HARD_UNAVAILABLE_ERRORS = frozenset({"region_blocked", "authentication_error", "quota_exhausted", "model_blocked"})
+HARD_UNAVAILABLE_ERRORS = frozenset({"region_blocked", "authentication_error", "quota_exhausted", "model_blocked", "model_unavailable"})
 
 
 def badge_from_state(info: dict) -> dict:

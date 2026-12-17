@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 import os
 import re
 import threading
@@ -11,7 +12,8 @@ from pathlib import Path
 
 from covey.backends.claude.sessions import ClaudeSessionStore
 from covey.core import fast_json, subagents as core_subagents, web_sync
-from covey.core.jobs import job_key
+from covey.core.metrics import run_start, timings_of
+from covey.core.redaction import is_topic_redacted
 
 LIVE_PROCESS_MAX_ITEMS = 24
 LIVE_PROCESS_MAX_CHARS = 12000
@@ -95,6 +97,14 @@ def _iso_epoch(ts: object, fallback: float = 0.0) -> float:
     return fallback
 
 
+def _turn_since(job: dict) -> float:
+    """True turn start timestamp with millisecond precision (never truncated to whole seconds)."""
+    started = run_start(timings_of(job))
+    if isinstance(started, (int, float)) and not isinstance(started, bool) and started > 0:
+        return float(started)
+    return _iso_epoch(job.get("created_at"))
+
+
 def _as_blockquote(text: str) -> str:
     cleaned = re.sub(r"\n{3,}", "\n\n", text.strip())
     if not cleaned:
@@ -135,7 +145,7 @@ def read_agy_live_events(job: dict) -> list[dict]:
         st = path.stat()
     except OSError:
         return []
-    since = _iso_epoch(job.get("created_at"))
+    since = _turn_since(job)
     cache_key = f"agy:{path}:{since}"
     with _LIVE_CACHE_LOCK:
         prev = _LIVE_READ_CACHE.get(cache_key)
@@ -154,12 +164,11 @@ def read_agy_live_events(job: dict) -> list[dict]:
             start_idx = idx + 1
             saw_boundary = True
     events = [] if (full_reset or saw_boundary or prev is None) else list(prev.events)
-    fallback_ts = st.st_mtime
     for row in rows[start_idx:]:
         if row.get("type") != "PLANNER_RESPONSE":
             continue
-        ts = _iso_epoch(row.get("created_at"), fallback_ts)
-        if ts < since:
+        ts = _iso_epoch(row.get("created_at"), 0.0)
+        if since > 0 and (ts <= 0.0 or ts < since):
             continue
         thinking = str(row.get("thinking") or "").strip()
         if thinking and (not events or events[-1]["text"] != thinking):
@@ -182,7 +191,7 @@ def read_codex_live_events(job: dict) -> list[dict]:
         st = path.stat()
     except OSError:
         return []
-    since = _iso_epoch(job.get("created_at"))
+    since = _turn_since(job)
     cache_key = f"codex:{path}:{since}"
     with _LIVE_CACHE_LOCK:
         prev = _LIVE_READ_CACHE.get(cache_key)
@@ -206,13 +215,12 @@ def read_codex_live_events(job: dict) -> list[dict]:
     reset = full_reset or saw_boundary or prev is None
     events = [] if reset else list(prev.events)
     seen_plain = set() if reset else set(prev.seen_plain)
-    fallback_ts = st.st_mtime
     for row in rows[start_idx:]:
         rtype = row.get("type")
         payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
         ptype = payload.get("type")
-        ts = _iso_epoch(row.get("timestamp"), fallback_ts)
-        if ts < since:
+        ts = _iso_epoch(row.get("timestamp"), 0.0)
+        if since > 0 and (ts <= 0.0 or ts < since):
             continue
         if rtype == "response_item" and ptype == "reasoning":
             parts = []
@@ -265,7 +273,7 @@ def read_claude_live_events(job: dict) -> list[dict]:
         st = path.stat()
     except OSError:
         return []
-    since = _iso_epoch(job.get("created_at"))
+    since = _turn_since(job)
     cache_key = f"claude:{path}:{since}"
     with _LIVE_CACHE_LOCK:
         prev = _LIVE_READ_CACHE.get(cache_key)
@@ -285,7 +293,6 @@ def read_claude_live_events(job: dict) -> list[dict]:
     reset = full_reset or saw_boundary or prev is None
     events = [] if reset else list(prev.events)
     seen_plain = set() if reset else set(prev.seen_plain)
-    fallback_ts = st.st_mtime
     for row in rows[start_idx:]:
         if (
             row.get("type") != "assistant"
@@ -295,8 +302,8 @@ def read_claude_live_events(job: dict) -> list[dict]:
         ):
             continue
         msg = row.get("message") if isinstance(row.get("message"), dict) else {}
-        ts = _iso_epoch(row.get("timestamp"), fallback_ts)
-        if ts < since:
+        ts = _iso_epoch(row.get("timestamp"), 0.0)
+        if since > 0 and (ts <= 0.0 or ts < since):
             continue
         for block in msg.get("content") or []:
             if not isinstance(block, dict):
@@ -319,7 +326,8 @@ def read_claude_live_events(job: dict) -> list[dict]:
 def live_events(state: Path, job: dict, trace_notes: list[tuple[float, str]]) -> list[dict]:
     events: list[dict] = []
     backend = str(job.get("backend") or job.get("harness_id") or "").strip()
-    if not job.get("redaction_enabled"):
+    redacted = bool(job.get("redaction_enabled")) or is_topic_redacted(state, job.get("topic_id"))
+    if not redacted:
         if backend == "agy":
             events.extend(read_agy_live_events(job))
         elif backend == "codex":
@@ -332,14 +340,6 @@ def live_events(state: Path, job: dict, trace_notes: list[tuple[float, str]]) ->
         if text and text not in seen:
             seen.add(text)
             events.append({"ts": ts, "kind": "content", "text": text})
-    try:
-        live_file = Path(state) / "runs" / job_key(job.get("message_id"), job.get("job_id")) / "live-text.txt"
-        if live_file.is_file():
-            live_text = live_file.read_text(encoding="utf-8", errors="replace").strip()
-            if live_text and live_text not in seen:
-                events.append({"ts": live_file.stat().st_mtime, "kind": "content", "text": live_text})
-    except OSError:
-        pass
     events.sort(key=lambda ev: float(ev.get("ts") or 0.0))
     return events
 
@@ -368,18 +368,29 @@ def events_to_body(events: list[dict]) -> str:
     return web_sync.clip(joined)
 
 
+def _event_id(kind: str, ts: float, text: str) -> str:
+    ts_ms = int(round(float(ts or 0.0) * 1000.0))
+    digest = hashlib.sha1(f"{kind}|{ts_ms}|{text}".encode("utf-8", errors="replace")).hexdigest()[:12]
+    return f"{kind}:{ts_ms}:{digest}"
+
+
 def pack_live_events(events: list[dict]) -> list[dict]:
+    """Pack live events with stable ``id`` and global monotonic ``seq`` before windowing to ``LIVE_CONTENT_STEPS_MAX``."""
     if not events:
         return []
-    out: list[dict] = []
-    for ev in events[-LIVE_CONTENT_STEPS_MAX:]:
+    packed: list[dict] = []
+    for ev in events:
         text = str(ev.get("text") or "").strip()
         if not text:
             continue
-        out.append({
-            "seq": len(out) + 1,
-            "ts": float(ev.get("ts") or 0.0),
-            "kind": "reasoning" if ev.get("kind") == "reasoning" else "content",
-            "text": text[:LIVE_CONTENT_DETAIL_CHARS],
+        ts = float(ev.get("ts") or 0.0)
+        kind = "reasoning" if ev.get("kind") == "reasoning" else "content"
+        clipped = text[:LIVE_CONTENT_DETAIL_CHARS]
+        packed.append({
+            "id": str(ev.get("id") or _event_id(kind, ts, clipped)),
+            "seq": len(packed) + 1,
+            "ts": ts,
+            "kind": kind,
+            "text": clipped,
         })
-    return out
+    return packed[-LIVE_CONTENT_STEPS_MAX:]

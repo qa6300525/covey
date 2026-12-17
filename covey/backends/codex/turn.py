@@ -45,9 +45,19 @@ RATE_RE = re.compile(r"\b429\b|rate.?limit|too many requests|resource.?exhausted
 FAULT_MSG_RE = re.compile(
     r"\b50[0234]\b|\b529\b|service unavailable|temporarily unavailable|overloaded|bad gateway|gateway time-?out|"
     r"internal server error|high demand|upstream.{0,30}(?:unavailable|error|timeout)|connection reset|broken pipe|"
-    r"unexpected eof|stream disconnected|error sending request",
+    r"unexpected eof|stream disconnected|error sending request|reading openai'?s stream failed|closed the stream|"
+    r"\bstream closed\b",
     re.I,
 )
+MAGPIE_STREAM_CUT_RE = re.compile(
+    r"reading openai'?s stream failed|closed the stream|\bstream closed\b|stream disconnected|"
+    r"websocket.{0,30}(?:closed|disconnected|error|reset)|\b502\b|bad gateway",
+    re.I,
+)
+READ_ONLY_CODEX_ITEMS = frozenset({"agentMessage", "reasoning", "webSearch"})
+STREAM_CUT_MAX_RETRIES = 1
+STREAM_CUT_RETRY_DELAY = 2.0
+STREAM_CUT_RESUMED = "（刚才模型流式连接中途中断，尚未产生写入或命令副作用；请在当前会话接着完成上一条要求并给出完整答复。）"
 AUTH_MSG_RE = re.compile(r"\b401\b|unauthorized|invalid api key|authentication[_ ]?(?:error|failed)", re.I)
 
 # Fast-fail bounds for Codex internal willRetry loops so dead/rate-limited routes cannot hang a turn for 10+ minutes.
@@ -69,6 +79,29 @@ def context_of(usage):
     if type(tokens) is not int or tokens <= 0:
         return {}
     return {"context_tokens": tokens, **({"context_window": window} if type(window) is int and window > 0 else {})}
+
+
+def is_magpie_stream_cut(error) -> bool:
+    """Whether a Codex/Magpie turn error represents a mid-stream WebSocket/gateway disconnect."""
+    if not isinstance(error, dict):
+        return False
+    message = str(error.get("message") or "")
+    return bool(MAGPIE_STREAM_CUT_RE.search(message))
+
+
+def can_continue_stream_cut(rpc, status: str, code: str) -> bool:
+    """Whether a mid-stream Codex/Magpie cut is eligible for 1x zero-side-effect continuation (AGENTS rule 6)."""
+    if status != "failed" or code != "server_fault":
+        return False
+    if getattr(rpc, "side_effect_seen", True):
+        return False
+    with rpc.input_lock:
+        if rpc.input_ids or rpc.user_requests or rpc.control_error or rpc.pause_for_question:
+            return False
+    proc = getattr(rpc, "process", None)
+    if proc is not None and callable(getattr(proc, "poll", None)) and proc.poll() is not None:
+        return False
+    return is_magpie_stream_cut(getattr(rpc, "turn_error", None))
 
 
 def codex_failure_code(error, *, last_retry_code=""):
@@ -424,6 +457,8 @@ def read_turn(rpc, request, ctx, state, adapter, generation_clock, first_token_s
     stream_text = _codex_stream_text_enabled()
     last_event_at = time.monotonic()
     active_tools: set[str] = set()
+    side_effect_seen = False
+    rpc.side_effect_seen = False
     delta_buf = ""
     last_delta_flush = 0.0
     try:
@@ -457,6 +492,9 @@ def read_turn(rpc, request, ctx, state, adapter, generation_clock, first_token_s
             if not isinstance(p, dict):
                 continue
             if "id" in row:
+                if method == "item/tool/requestUserInput":
+                    side_effect_seen = True
+                    rpc.side_effect_seen = True
                 answer_server_request(rpc, row, p, method, generation_clock, event)
                 continue
             if method == "serverRequest/resolved":
@@ -525,6 +563,9 @@ def read_turn(rpc, request, ctx, state, adapter, generation_clock, first_token_s
                 item_obj = p.get("item") if isinstance(p.get("item"), dict) else {}
                 item_type = str(item_obj.get("type") or "")
                 item_id = str(item_obj.get("id") or "")
+                if item_type and item_type not in READ_ONLY_CODEX_ITEMS:
+                    side_effect_seen = True
+                    rpc.side_effect_seen = True
                 if item_id and item_type not in ("", "agentMessage", "reasoning"):
                     if method == "item/started":
                         active_tools.add(item_id)
@@ -548,5 +589,6 @@ def read_turn(rpc, request, ctx, state, adapter, generation_clock, first_token_s
                 output_seen = True
                 event("model_output", {}, rpc)
     finally:
+        rpc.side_effect_seen = side_effect_seen
         if adapter is not None and hasattr(adapter, "clear_pending_resumes"):
             adapter.clear_pending_resumes("turn_ended")

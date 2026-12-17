@@ -17,7 +17,17 @@ import time
 
 from covey.backends.codex.events import CodexEventAdapter
 from covey.backends.codex.rpc import AppServer, RpcError, failed
-from covey.backends.codex.turn import close_turn, logged_words, paused_question_end, read_turn, said_words
+from covey.backends.codex.turn import (
+    STREAM_CUT_MAX_RETRIES,
+    STREAM_CUT_RESUMED,
+    STREAM_CUT_RETRY_DELAY,
+    can_continue_stream_cut,
+    close_turn,
+    logged_words,
+    paused_question_end,
+    read_turn,
+    said_words,
+)
 from covey.backends.codex.usage import CodexTurnUsage
 from covey.backends.codex import consult, remote_exec
 from covey.core import env as cenv
@@ -216,14 +226,15 @@ def image_paths(ctx, attachments):
     return [item["path"] for item in attachments]
 
 
-def start_turn(rpc, request, ctx, prompt, session_id, *, remote: bool = False):
+def start_turn(rpc, request, ctx, prompt, session_id, *, remote: bool = False, include_images: bool = True):
     """Start the turn on the thread and check that both identities are the ones asked for."""
     read_only_policy = remote or ctx.options.get(TOOL_LIMIT) in READ_ONLY
+    images = [{"type": "localImage", "path": path} for path in image_paths(ctx, request.inputs.attachments)] if include_images else []
     reply = rpc.request(
         "turn/start",
         {
             "threadId": rpc.thread_id,
-            "input": [{"type": "text", "text": prompt}] + [{"type": "localImage", "path": path} for path in image_paths(ctx, request.inputs.attachments)],
+            "input": [{"type": "text", "text": prompt}] + images,
             **({"model": ctx.model} if ctx.model else {}),
             **({"effort": ctx.effort} if ctx.effort else {}),
             # A read-only or remote-execution turn locks sandboxPolicy=readOnly on every turn, whatever the thread resumed with.
@@ -323,11 +334,40 @@ def run_appserver(request, env, *, remote_files=None):
         generation_clock = ActiveGenerationClock()
         first_token_start = generation_clock.last
         turn_sent = True
-        start_turn(rpc, request, ctx, prompt, session_id, remote=remote_files is not None)
-        identity = True
-        control(rpc)
-        status, code, text, native_question, paused_turn_id, finished = read_turn(
-            rpc, request, ctx, state, adapter, generation_clock, first_token_start, event, started, turn_usage, text)
+        stream_cut_retries = 0
+        turn_prompt = prompt
+        prev_failure = None
+        while True:
+            rpc.turn_error = None
+            rpc.side_effect_seen = False
+            try:
+                start_turn(rpc, request, ctx, turn_prompt, session_id,
+                           remote=remote_files is not None, include_images=(stream_cut_retries == 0))
+                identity = True
+                if stream_cut_retries == 0:
+                    control(rpc)
+                status, code, text, native_question, paused_turn_id, finished = read_turn(
+                    rpc, request, ctx, state, adapter, generation_clock, first_token_start, event, started, turn_usage, text)
+            except RpcError:
+                if prev_failure is not None:
+                    status, code, rpc.turn_error = prev_failure
+                    break
+                raise
+            if (stream_cut_retries < STREAM_CUT_MAX_RETRIES
+                    and not request.inputs.cancel_event.is_set()
+                    and can_continue_stream_cut(rpc, status, code)):
+                prev_failure = (status, code, rpc.turn_error)
+                stream_cut_retries += 1
+                event("progress_note", {
+                    "id": f"codex-stream-cut-{stream_cut_retries}",
+                    "received_at": time.time(),
+                    "text": "模型流式连接中途中断，正在自动无感续接一次…",
+                }, rpc)
+                if request.inputs.cancel_event.wait(STREAM_CUT_RETRY_DELAY):
+                    raise JobCancelled("任务已停止")
+                turn_prompt = STREAM_CUT_RESUMED
+                continue
+            break
         if finished:
             event("turn_finished", {}, rpc)
         if status == "failed" and getattr(rpc, "turn_error", None) is not None:

@@ -188,6 +188,71 @@ def proxy_view(state_dir, now) -> dict:
     return {"sent": sent, "unsent": unsent}
 
 
+_AUTO_HEAL_FIELDS = ("auto_retry", "auto_fault", "auto_continue", "auto_resume",
+                     "auto_resource", "auto_remote_relay", "auto_timeout", "in_turn_failovers")
+
+
+def stability_view(state_dir, now, *, hours: float = 24.0) -> dict:
+    """Lock-free 24h logical-turn end-to-end success rate and auto-healed count from ``<state>/jobs/``.
+
+    Excludes unrun/owner-cancelled/non-chat records and intermediate attempts that were superseded by ``retried_by``.
+    Returns ``{}`` when no logical turns ended in the window.
+    """
+    folder = Path(state_dir) / "jobs"
+    if not folder.is_dir():
+        return {}
+    cutoff = float(now) - float(hours) * 3600.0
+    total = succeeded = failed = auto_healed = 0
+    try:
+        entries = list(folder.iterdir())
+    except OSError:
+        return {}
+    for path in entries:
+        if path.suffix != ".json":
+            continue
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        if st.st_mtime < cutoff:
+            continue
+        rec = read_object(path)
+        if not rec or rec.get("kind") != "chat":
+            continue
+        status = str(rec.get("status") or "")
+        if status not in TERMINAL or status == "cancelled" or unrun(rec):
+            continue
+        if rec.get("cancel_requested_by"):
+            continue
+        if rec.get("retried_by"):
+            continue
+        end_ts = ended_at(rec) or st.st_mtime
+        if end_ts < cutoff or end_ts > float(now) + 60.0:
+            continue
+        total += 1
+        ok = status in ("done", "waiting_user") or rec.get("delivery_ok") is True
+        if ok:
+            succeeded += 1
+            healed = bool(rec.get("auto_fallback")) or any(
+                isinstance(rec.get(k), int) and not isinstance(rec.get(k), bool) and rec.get(k) > 0
+                for k in _AUTO_HEAL_FIELDS
+            )
+            if healed:
+                auto_healed += 1
+        else:
+            failed += 1
+    if not total:
+        return {}
+    return {
+        "hours": int(hours),
+        "total": total,
+        "succeeded": succeeded,
+        "failed": failed,
+        "auto_healed": auto_healed,
+        "rate": round(succeeded * 100.0 / total, 2),
+    }
+
+
 def remember_row(row) -> dict:
     """A candidate (app/memory_candidates.py) as the card's view keeps it."""
     return {"id": row["id"], "text": str(row.get("text") or ""), "labels": list(row.get("labels") or ()),
@@ -914,6 +979,13 @@ class Digest:
             proxied = {}
         if proxied:
             found["proxy"] = proxied
+        try:
+            stab = stability_view(ctx.state_dir, now)
+        except Exception as exc:  # noqa: BLE001
+            self.runtime.log(f"digest stability unreadable: {type(exc).__name__}")
+            stab = {}
+        if stab:
+            found["stability"] = stab
         if self.candidates is not None and memory.enabled():
             try:
                 rows = [remember_row(row) for row in self.candidates.offer(ctx, chat, slot)]

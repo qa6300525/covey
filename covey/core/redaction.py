@@ -339,6 +339,16 @@ def topic_redaction(state_dir, topic_id) -> bool:
     return isinstance(data, dict) and data.get(TOPIC_KEY) is True
 
 
+def is_topic_redacted(state_dir, topic_id) -> bool:
+    """Fail-closed topic redaction check for streaming/display readers (returns True if topic.json is unreadable)."""
+    if not state_dir or not topic_id:
+        return False
+    try:
+        return topic_redaction(state_dir, topic_id)
+    except ValueError:
+        return True
+
+
 def record_turn(state_dir, entry: dict) -> None:
     """One turn's counts, appended to <state>/redaction/turns.jsonl (0600); best effort."""
     path = stats_path(state_dir)

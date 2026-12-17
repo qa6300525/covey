@@ -14,11 +14,11 @@ import time
 from pathlib import Path
 from typing import Any
 
-from covey.core import env as cenv
+from covey.core import env as cenv, model_health
 from covey.core.harness import HARNESS_REGISTRY, BridgeContext, HarnessBackend, HarnessSpec, SessionStore
 from covey.core.paths import component_dir
 from covey.core.roster import HARNESSES, NAMES
-from covey.core.state import canonical_workdir, ensure_private_dir, keyed_json_path
+from covey.core.state import canonical_workdir, ensure_private_dir, keyed_json_path, read_object
 from covey.core.store import directory_store
 from covey.feishu.messenger import Voice
 
@@ -70,6 +70,55 @@ def fallback_models(config, name=None):
         if x not in items:
             items.append(x)
     return tuple(items)
+
+
+def filter_listed_fallbacks(state_dir, harness, models, *, log=None):
+    """Warn and filter fallback models absent from cached ``launch-models/<h>.json``.
+
+    When a target harness has no cached catalog yet (e.g. cold boot), its entries are kept intact.
+    Unlisted models are logged and omitted when a non-empty catalog exists for that harness.
+    """
+    if not models or not state_dir:
+        return tuple(models or ())
+    state = Path(state_dir)
+    catalogs: dict[str, set[str] | None] = {}
+
+    def _listed_set(target_h: str) -> set[str] | None:
+        if target_h in catalogs:
+            return catalogs[target_h]
+        raw = read_object(state / "launch-models" / f"{target_h}.json").get("models")
+        if not isinstance(raw, dict) or not raw:
+            catalogs[target_h] = None
+            return None
+        names = set()
+        for key in raw:
+            key_s = str(key or "").strip()
+            if key_s:
+                names.add(key_s)
+                names.add(model_health.normalize_model_key(target_h, key_s))
+        catalogs[target_h] = names
+        return names
+
+    kept = []
+    for item in models:
+        text = str(item or "").strip()
+        if not text:
+            continue
+        if ":" in text:
+            target_h, _, target_m = text.partition(":")
+            target_h, target_m = target_h.strip(), target_m.strip()
+        else:
+            target_h, target_m = str(harness or "").strip(), text
+        listed = _listed_set(target_h)
+        if listed is None:
+            kept.append(text)
+            continue
+        norm = model_health.normalize_model_key(target_h, target_m)
+        if target_m in listed or norm in listed:
+            kept.append(text)
+        elif callable(log):
+            log(f"fallback_models ignored unlisted model {text!r} for harness={harness}")
+    return tuple(kept)
 
 
 STARTUP_RETRY_SECONDS = 60  # A failed backend startup check is not run again sooner.

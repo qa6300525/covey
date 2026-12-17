@@ -3,6 +3,7 @@ durable milestones, drawn as the status line by core/status_line.py."""
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import threading
 import time
@@ -19,6 +20,16 @@ from covey.core.status_line import (REASONING, THINKING, WAITING_FOR_MODEL, Fact
 
 LIVE_STATE_MIN_INTERVAL = 0.2  # Minimum interval (seconds) between non-transition live-state.json writes.
 LIVE_REASONING_PREVIEW_CHARS = 240
+LIVE_SEQ_EPOCH = 1_767_225_600  # 2026-01-01T00:00:00Z; keeps decisecond live_seq well inside PG int32.
+LIVE_SEQ_MAX = 2_147_000_000
+
+
+def _seed_live_seq(now_wall: float) -> int:
+    if now_wall >= LIVE_SEQ_EPOCH:
+        return min(LIVE_SEQ_MAX, max(1, int((now_wall - LIVE_SEQ_EPOCH) * 10)))
+    if now_wall >= 1_577_836_800:
+        return min(LIVE_SEQ_MAX, max(1, int(now_wall - 1_577_836_800)))
+    return min(LIVE_SEQ_MAX, max(1, int(now_wall)))
 
 
 # The phase of the checkpoint a turn starts with (app/worker.py): until the model writes its own, the status line
@@ -139,23 +150,43 @@ class TaskMonitor:
         self._write_live_state(force_stage="settling", force=True)
 
     def _derive_live_stage(self, facts=None) -> tuple[str, dict | None]:
-        """Derive T387 v1 live-state stage and active_step from current monitor + trace state."""
+        """Derive T387 v1 canonical LiveStageCode and active_step from current monitor + trace state."""
         trace = getattr(self.job, "tool_trace", None)
         active_step = None
         if trace is not None and getattr(trace, "steps", None):
-            for step in reversed(trace.steps):
-                if getattr(step, "status", "") == "running":
-                    active_step = {
-                        "id": str(getattr(step, "key", "") or ""),
-                        "title": str(getattr(step, "title", "") or getattr(step, "detail", "") or "")[:80],
-                        "started_at": getattr(step, "started_at", None),
-                    }
-                    break
+            tlock = getattr(self.job, "trace_lock", None)
+            with tlock if tlock is not None else contextlib.nullcontext():
+                raw_steps = trace.steps
+                if isinstance(raw_steps, dict):
+                    order = list(getattr(trace, "step_order", None) or raw_steps.keys())
+                    for skey in reversed(order):
+                        step = raw_steps.get(skey)
+                        if isinstance(step, dict) and step.get("status") == "running":
+                            active_step = {
+                                "id": str(skey or ""),
+                                "title": str(step.get("title") or step.get("detail") or "")[:80],
+                                "started_at": step.get("started") if step.get("started") is not None else step.get("started_at"),
+                            }
+                            break
+                else:
+                    for step in reversed(list(raw_steps)):
+                        if isinstance(step, dict):
+                            if step.get("status") == "running":
+                                active_step = {
+                                    "id": str(step.get("key") or step.get("id") or ""),
+                                    "title": str(step.get("title") or step.get("detail") or "")[:80],
+                                    "started_at": step.get("started") if step.get("started") is not None else step.get("started_at"),
+                                }
+                                break
+                        elif getattr(step, "status", "") == "running":
+                            active_step = {
+                                "id": str(getattr(step, "key", "") or ""),
+                                "title": str(getattr(step, "title", "") or getattr(step, "detail", "") or "")[:80],
+                                "started_at": getattr(step, "started_at", None),
+                            }
+                            break
         if self._settling:
             return "settling", active_step
-        retry = getattr(self.job, "backend_retry", None)
-        if retry:
-            return "retrying", active_step
         if active_step is not None:
             return "tool_use", active_step
         if self.output_at is not None and (self.reasoning_at is None or self.output_at >= self.reasoning_at):
@@ -169,6 +200,24 @@ class TaskMonitor:
             return "connecting", active_step
         return "spawning", active_step
 
+    def _failover_overlay(self) -> dict | None:
+        raw = getattr(self.job, "failover", None)
+        if isinstance(raw, dict) and raw:
+            return dict(raw)
+        af = getattr(self.job, "auto_fallback", None)
+        if isinstance(af, dict) and af:
+            frm = af.get("from") if isinstance(af.get("from"), dict) else {}
+            to = af.get("to") if isinstance(af.get("to"), dict) else {}
+            return {
+                "from_model": str(frm.get("model") or ""),
+                "to_model": str(to.get("model") or getattr(self.job, "model", "") or ""),
+                "from_harness": str(frm.get("harness") or ""),
+                "to_harness": str(to.get("harness") or self.harness_name),
+                "reason": str(af.get("reason") or "auto_fallback"),
+                "at": af.get("at"),
+            }
+        return None
+
     def _write_live_state(self, facts=None, *, force_stage: str = "", force: bool = False) -> None:
         """Write optional runs/<key>/live-state.json (T387 v1 schema); stage transitions flush immediately, others throttle 200ms."""
         path = self.live_state_path
@@ -178,7 +227,7 @@ class TaskMonitor:
         now_wall = self.wall()
         with self._live_lock:
             stage, active_step = self._derive_live_stage(facts)
-            if force_stage and stage not in ("retrying", "settling"):
+            if force_stage and stage != "settling":
                 stage = force_stage
             stage_changed = stage != self._live_stage
             if not force and not stage_changed and (now_mono - self._live_last_write) < LIVE_STATE_MIN_INTERVAL:
@@ -186,40 +235,57 @@ class TaskMonitor:
             if stage_changed:
                 self._live_stage = stage
                 self._live_stage_since = now_wall
-            self._live_seq += 1
+            self._live_seq = min(LIVE_SEQ_MAX, max(self._live_seq + 1, _seed_live_seq(now_wall)))
             self._live_last_write = now_mono
             trace = getattr(self.job, "tool_trace", None)
-            out_tokens = int(getattr(trace, "output_tokens", 0) or 0) if trace is not None else 0
-            gen_secs = float(getattr(trace, "generation_seconds", 0.0) or 0.0) if trace is not None else 0.0
-            tps = round(out_tokens / gen_secs, 1) if out_tokens > 0 and gen_secs > 0 else 0.0
-            ctx_tokens = getattr(trace, "context_tokens", None) if trace is not None else None
-            ctx_window = getattr(trace, "context_window", None) if trace is not None else None
+            tlock = getattr(self.job, "trace_lock", None)
+            with tlock if tlock is not None else contextlib.nullcontext():
+                in_tokens = int(getattr(trace, "input_tokens", 0) or 0) if trace is not None else 0
+                cache_read = int(getattr(trace, "cache_read_tokens", 0) or 0) if trace is not None else 0
+                out_tokens = int(getattr(trace, "output_tokens", 0) or 0) if trace is not None else 0
+                total_tokens = int(getattr(trace, "total_tokens", 0) or 0) if trace is not None else 0
+                if total_tokens <= 0 and (in_tokens > 0 or out_tokens > 0):
+                    total_tokens = in_tokens + out_tokens
+                gen_secs = float(getattr(trace, "generation_seconds", 0.0) or 0.0) if trace is not None else 0.0
+                tps = round(out_tokens / gen_secs, 1) if out_tokens > 0 and gen_secs > 0 else 0.0
+                ctx_tokens = getattr(trace, "context_tokens", None) if trace is not None else None
+                ctx_window = getattr(trace, "context_window", None) if trace is not None else None
+                ttft_sec = getattr(trace, "ttft_seconds", None) if trace is not None else None
             ctx_pct = (round(float(ctx_tokens) / float(ctx_window) * 100.0, 1)
                        if isinstance(ctx_tokens, (int, float)) and isinstance(ctx_window, (int, float)) and ctx_window > 0
                        else None)
-            ttft_sec = getattr(trace, "ttft_seconds", None) if trace is not None else None
             ttft_ms = round(float(ttft_sec) * 1000.0, 1) if isinstance(ttft_sec, (int, float)) else None
             retry_raw = getattr(self.job, "backend_retry", None)
             retry = dict(retry_raw) if isinstance(retry_raw, dict) and retry_raw else None
+            failover = self._failover_overlay()
             alive = facts.alive if facts is not None else True
+            started_wall = run_start(getattr(self.job, "timings", None))
+            elapsed_s = round(max(0.0, now_wall - started_wall), 2) if isinstance(started_wall, (int, float)) and started_wall > 0 else round(max(0.0, now_mono - self.started), 2)
             payload = {
                 "v": 1,
-                "job_id": str(getattr(self.job, "message_id", "") or getattr(self.job, "job_id", "")),
+                "job_id": str(getattr(self.job, "job_id", "") or getattr(self.job, "message_id", "")),
                 "topic_key": str(getattr(self.job, "topic_id", "") or ""),
                 "live_seq": self._live_seq,
                 "stage": self._live_stage,
                 "stage_since": round(self._live_stage_since, 3),
                 "heartbeat_at": round(now_wall, 3),
+                "elapsed_s": elapsed_s,
                 "process_alive": alive if alive is not None else True,
                 "model": str(getattr(self.job, "model", "") or ""),
                 "harness": self.harness_name,
                 "ttft_ms": ttft_ms,
                 "retry": retry,
+                "failover": failover,
                 "active_step": active_step,
                 "reasoning_preview": "" if self.redacted else self._reasoning_preview,
                 "reasoning_chars": 0 if self.redacted else self._reasoning_chars,
+                "input_tokens": in_tokens,
+                "cache_read_tokens": cache_read,
                 "output_tokens": out_tokens,
+                "total_tokens": total_tokens,
                 "tokens_per_sec": tps,
+                "context_used": ctx_tokens if isinstance(ctx_tokens, (int, float)) and ctx_tokens > 0 else None,
+                "context_limit": ctx_window if isinstance(ctx_window, (int, float)) and ctx_window > 0 else None,
                 "context_pct": ctx_pct,
                 "redacted": self.redacted,
             }

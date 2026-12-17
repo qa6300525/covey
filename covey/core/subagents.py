@@ -63,40 +63,68 @@ _PARSE_CACHE: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
 _INDEX_CACHE: dict[str, Any] = {"at": 0.0, "by_parent": {}, "by_id": {}, "dir_stamps": {}}
 # Bounded LRU per-topic sync result cache: (state_dir, topic_id, seed_tuple) -> (at, cards, turns_by_tid, has_active)
 _TOPIC_SYNC_CACHE: OrderedDict[tuple[str, str, tuple[str, ...]], tuple[float, list[dict[str, Any]], dict[str, list[dict[str, Any]]], bool]] = OrderedDict()
-# Session ID -> resolved rollout JSONL path cache
-_ROLLOUT_PATH_CACHE: dict[str, Path] = {}
+# (root_str, session_id) -> resolved rollout JSONL path cache
+_ROLLOUT_PATH_CACHE: dict[tuple[str, str], Path] = {}
+
+
+def _newest_rollout(paths: list[Path]) -> Path | None:
+    best: Path | None = None
+    best_mtime = -1
+    for p in paths:
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        if p.is_file() and st.st_mtime_ns >= best_mtime:
+            best = p
+            best_mtime = st.st_mtime_ns
+    return best
 
 
 def find_codex_rollout(session_id: str) -> Path | None:
-    """Locate a Codex session rollout JSONL file by ``session_id`` under ``~/.codex/sessions`` with recent-day fast lookup."""
+    """Locate a Codex session rollout JSONL file by ``session_id`` under ``codex_home()/sessions``.
+
+    Checks recent day directories (0..2 days) first so a newer rollout file for the same session supersedes
+    any older cached path instead of pinning a stale rollout file.
+    """
+    from covey.core.paths import codex_home
+
     sid = str(session_id or "").strip()
     if not sid:
         return None
-    with _LOCK:
-        cached = _ROLLOUT_PATH_CACHE.get(sid)
-    if cached is not None and cached.is_file():
-        return cached
-    root = Path.home() / ".codex" / "sessions"
+    root = codex_home() / "sessions"
     if not root.is_dir():
         return None
+    cache_key = (str(root), sid)
     now = datetime.now()
+    recent_matches: list[Path] = []
     for delta_days in (0, 1, 2):
         day = now - timedelta(days=delta_days)
         ddir = root / f"{day.year:04d}" / f"{day.month:02d}" / f"{day.day:02d}"
         if ddir.is_dir():
-            matches = list(ddir.glob(f"*{sid}*.jsonl"))
-            if matches:
-                with _LOCK:
-                    _ROLLOUT_PATH_CACHE[sid] = matches[0]
-                return matches[0]
+            recent_matches.extend(ddir.glob(f"*{sid}*.jsonl"))
+    newest_recent = _newest_rollout(recent_matches)
+    if newest_recent is not None:
+        with _LOCK:
+            if len(_ROLLOUT_PATH_CACHE) > 256:
+                _ROLLOUT_PATH_CACHE.clear()
+            _ROLLOUT_PATH_CACHE[cache_key] = newest_recent
+        return newest_recent
+    with _LOCK:
+        cached = _ROLLOUT_PATH_CACHE.get(cache_key)
+    if cached is not None:
+        if cached.is_file():
+            return cached
+        with _LOCK:
+            _ROLLOUT_PATH_CACHE.pop(cache_key, None)
     try:
-        for match in root.rglob(f"*{sid}*.jsonl"):
-            if match.is_file():
-                with _LOCK:
-                    if len(_ROLLOUT_PATH_CACHE) > 256:
-                        _ROLLOUT_PATH_CACHE.clear()
-                    _ROLLOUT_PATH_CACHE[sid] = match
-                return match
+        found = _newest_rollout(list(root.rglob(f"*{sid}*.jsonl")))
+        if found is not None:
+            with _LOCK:
+                if len(_ROLLOUT_PATH_CACHE) > 256:
+                    _ROLLOUT_PATH_CACHE.clear()
+                _ROLLOUT_PATH_CACHE[cache_key] = found
+            return found
     except OSError:
         return None
     return None

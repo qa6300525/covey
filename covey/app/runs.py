@@ -832,8 +832,9 @@ class Runs:
             if not can_failover:
                 break
             try:
+                reset_at = (result.limit or {}).get("reset_at") if isinstance(getattr(result, "limit", None), dict) else None
                 model_health.observe(ctx.state_dir, self.harness.spec.name, ctx.model,
-                                     status="failed", error=fail_code, cooldown=True)
+                                     status="failed", error=fail_code, cooldown=True, reset_at=reset_at)
             except OSError:
                 pass
             candidates = self._same_harness_fallbacks(ctx, tried)
@@ -843,6 +844,15 @@ class Runs:
             fb_effort = self._compatible_effort(fb_entry, ctx.effort)
             prev_model = ctx.model
             failovers += 1
+            job.in_turn_failovers = failovers
+            job.failover = {
+                "from_model": prev_model,
+                "to_model": fb_model,
+                "from_harness": self.harness.spec.name,
+                "to_harness": self.harness.spec.name,
+                "reason": fail_code,
+                "at": round(time.time(), 3),
+            }
             tried.add(fb_model)
             untouched_prev = getattr(outcome, "session_untouched", False) is True
             ctx, session_id, prompt, system_rules, attachments, keep_session = self._switch_to_fallback(

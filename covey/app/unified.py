@@ -26,7 +26,7 @@ from covey.core import env as cenv
 from covey.app.app import BridgeApp
 from covey.app.card_routing import INBOUND_DIR, CardRouting
 from covey.app.job_dispatch import JobDispatch
-from covey.app.harnesses import Harness, components, enabled_names, fallback_models, models_first
+from covey.app.harnesses import Harness, components, enabled_names, fallback_models, filter_listed_fallbacks, models_first
 from covey.app.runtime import Runtime
 from covey.app.topics import DEFAULT, Topics
 from covey.core import extensions
@@ -586,6 +586,8 @@ class UnifiedBridgeApp(CardRouting, JobDispatch):
             if first:
                 self.harnesses[name].context.options['models_first'] = first
             fallbacks = fallback_models(config, name)
+            if fallbacks:
+                fallbacks = filter_listed_fallbacks(ctx.state_dir, name, fallbacks, log=self.runtime.log)
             if fallbacks:
                 self.harnesses[name].context.options['fallback_models'] = fallbacks
         # Controllers share these dictionaries: pruning them also restricts launch/switch choices,

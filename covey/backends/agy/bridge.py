@@ -113,6 +113,18 @@ AUTH_TIMEOUT_RE = re.compile(
     r"|(?:i/o timeout|tls handshake timeout|context deadline exceeded|dial tcp|proxy)[^\n]{0,120}oauth",
     re.I,
 )
+# Broader transient OAuth/TLS timeout signature: only turns authentication_error -> server_fault when local
+# agy_home.signed_in(env) confirms credentials are present (so genuine sign-outs stay authentication_error).
+AUTH_TRANSIENT_RE = re.compile(
+    r"authentication\s+failed\s+or\s+timed\s+out|tls\s+handshake\s+timeout|"
+    r"oauth2\.googleapis\.com[^\n]{0,160}(?:timeout|timed?\s*out|deadline|eof|reset|refused|unreachable)",
+    re.I,
+)
+# Explicit interactive login prompt from agy: always a genuine sign-out, never a transient network timeout.
+LOGIN_PROMPT_RE = re.compile(
+    r"please visit the url to log in|run ['\"]?agy['\"]? to log in|accounts\.google\.com/o/oauth2/auth",
+    re.I,
+)
 AUTH_RE = re.compile(r"authenticat|sign(ed)? ?in|log(ged)? ?in|unauthori[sz]ed|\b401\b|credential", re.I)
 LIMIT_RE = re.compile(r"\b429\b|rate.?limit|resource.?exhausted|too many requests|"
                       r"(?:model[_ ])?capacity[_ ]exhausted|no capacity available", re.I)
@@ -155,7 +167,10 @@ STARTUP_DELAYS = (1.5, 3.0, 5.0)
 POLICY_RE = re.compile(r"\bsafety\b|prohibited.?content|blocklist|recitation|\bspii\b|violat|usage polic|"
                        r"content polic|acceptable use|flagged", re.I)
 # The model is not the account's, not with this budget, or no longer anyone's (T872).
-MODEL_RE = re.compile(r"invalid model selection|unknown model key|model not found", re.I)
+MODEL_RE = re.compile(r"invalid model selection|unknown model key|model not found|not recognized as a known model", re.I)
+MODEL_NOT_RECOGNIZED_RE = re.compile(r"model\s+([A-Za-z0-9_.:/-]+)\s+is\s+not\s+recognized(?:\s+as\s+a\s+known\s+model)?", re.I)
+CATALOG_TTL_SECONDS = 3600
+REFRESH_HINT_FILE = ".agy-refresh-hint"
 # Transient AGY model-mapping glitches (cold-start or remote catalog race), excluding deterministic effort mismatches.
 TRANSIENT_MODEL_MAP_RE = re.compile(r"unknown model key|MODEL_PLACEHOLDER_\w+|model mapping|failed to resolve model", re.I)
 EFFORT_MISMATCH_RE = re.compile(r"--effort\s+is\s+not\s+supported", re.I)
@@ -1275,9 +1290,9 @@ class AntigravityBackend(BackendRuntime):
             refused = exec_targets.harness_refusal(target, "agy")
             if refused:
                 return ("workdir_missing", refused, 0.0)
-            ok, reason = exec_targets.probe_online(target)
+            ok, reason, code = exec_targets.probe_online_detail(target)
             if not ok:
-                return ("workdir_missing", reason, 0.0)
+                return (code or "workdir_missing", reason, 0.0)
         if not ctx.model:
             return None
         try:
@@ -1299,8 +1314,15 @@ class AntigravityBackend(BackendRuntime):
     def model_catalog(self, ctx):
         path = Path(ctx.state_dir) / "launch-models" / "agy.json"
         try:
-            saved = json.loads(path.read_text()).get("models") or {}
-        except (OSError, ValueError, AttributeError):
+            raw = json.loads(path.read_text())
+            if not isinstance(raw, dict):
+                return {}
+            updated_at = raw.get("updated_at")
+            if isinstance(updated_at, (int, float)) and not isinstance(updated_at, bool):
+                if time.time() - float(updated_at) > CATALOG_TTL_SECONDS:
+                    return {}
+            saved = raw.get("models") or {}
+        except (OSError, ValueError, AttributeError, TypeError):
             return {}
         return {model: {"display_name": row.get("display_name") or model,
                         "supported_reasoning_levels": [{"effort": e} for e in row.get("levels") or ()],
@@ -1308,7 +1330,7 @@ class AntigravityBackend(BackendRuntime):
                 for model, row in saved.items() if isinstance(row, dict)}
 
     def catalog_fingerprint(self, ctx):
-        """Stat-only fingerprint of the active native Antigravity login, account, and CLI binary."""
+        """Stat-only fingerprint of the active native Antigravity login, account, CLI binary, and refresh hint."""
         if device_of(ctx):
             return None
         from covey.core.model_settings import binary_fingerprint
@@ -1327,7 +1349,13 @@ class AntigravityBackend(BackendRuntime):
         except Exception:  # noqa: BLE001 - fingerprint falls back to base env
             pass
         cmd = ctx.backend_cmd[0] if getattr(ctx, "backend_cmd", None) else "agy"
-        return account, agy_home.auth_fingerprint(env), binary_fingerprint(cmd)
+        hint_mtime = 0
+        if getattr(ctx, "state_dir", None):
+            try:
+                hint_mtime = (Path(ctx.state_dir) / "launch-models" / REFRESH_HINT_FILE).stat().st_mtime_ns
+            except OSError:
+                hint_mtime = 0
+        return account, agy_home.auth_fingerprint(env), binary_fingerprint(cmd), hint_mtime
 
     def refresh_model_catalog(self, ctx):
         """The models ``agy models`` lists for the signed-in account; none (not signed in, not installed) raises.
@@ -2039,12 +2067,83 @@ def error_code(error):
     return ""
 
 
-def is_transient_model_map(words) -> bool:
-    """Whether ``words`` indicates a transient AGY model-mapping lookup miss eligible for automatic short retry."""
+def parse_available_models(stderr) -> list[str]:
+    """Parse ``Available models:`` entries emitted by agy on stderr (indented lines or inline comma list)."""
+    lines = str(stderr or "").splitlines()
+    found: list[str] = []
+    collecting = False
+    for raw in lines:
+        m = re.match(r"^\s*Available models:\s*(.*)$", raw, re.I)
+        if m:
+            collecting = True
+            tail = m.group(1).strip()
+            if tail:
+                for part in tail.split(","):
+                    item = part.strip()
+                    if item:
+                        found.append(item)
+            continue
+        if collecting:
+            if not raw.strip():
+                collecting = False
+                continue
+            if raw[0] in (" ", "\t", "-", "*"):
+                item = raw.lstrip(" \t-*").strip()
+                if item:
+                    found.append(item)
+            else:
+                collecting = False
+    return found
+
+
+def available_models_contains(available: list[str], model: str) -> bool:
+    """Whether ``model`` (slug or display name) matches any entry parsed from ``Available models:``."""
+    target = re.sub(r"[^a-z0-9]+", "-", str(model or "").strip().lower()).strip("-")
+    if not target or not available:
+        return False
+    for entry in available:
+        text = str(entry or "").strip()
+        if not text:
+            continue
+        first_tok = text.split()[0].strip().lower()
+        first_slug = re.sub(r"[^a-z0-9]+", "-", first_tok).strip("-")
+        full_slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+        if target in (first_tok, first_slug, full_slug):
+            return True
+    return False
+
+
+def _touch_catalog_refresh_hint(state_dir) -> None:
+    """Bump a stat-only hint file so Bridge's catalog watcher refreshes launch-models/agy.json asynchronously."""
+    if not state_dir:
+        return
+    try:
+        hint = Path(state_dir) / "launch-models" / REFRESH_HINT_FILE
+        hint.parent.mkdir(parents=True, exist_ok=True)
+        hint.write_text(f"{time.time():.3f}\n", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def is_transient_model_map(words, *, stderr: str = "", listed_model: str = "") -> bool:
+    """Whether ``words`` indicates a transient AGY model-mapping lookup miss eligible for 1x short retry.
+
+    When stderr includes a non-empty ``Available models:`` list that omits the requested model, returns False
+    so the turn fails fast as ``model_unavailable`` instead of retrying a removed/unlisted model.
+    """
     text = str(words or "")
     if not text or EFFORT_MISMATCH_RE.search(text):
         return False
-    return bool(TRANSIENT_MODEL_MAP_RE.search(text))
+    avail = parse_available_models(stderr)
+    m = MODEL_NOT_RECOGNIZED_RE.search(f"{text}\n{stderr or ''}")
+    target = listed_model or (m.group(1) if m else "")
+    if avail and target and not available_models_contains(avail, target):
+        return False
+    if TRANSIENT_MODEL_MAP_RE.search(text):
+        return True
+    if listed_model and m is not None and (not avail or available_models_contains(avail, listed_model)):
+        return True
+    return False
 
 
 def stream_outcome(rows, rc, cancel_event, stderr=""):
@@ -2515,11 +2614,12 @@ def error_words(rows, stderr) -> str:
     return "\n".join([str((rows.result or {}).get("error") or ""), *lines[-STDERR_LINES:]]).strip()
 
 
-def outcome(rows, rc, stderr, cancel_event, listed_model=""):
-    """``stream_outcome``, with a process that ended for want of a login said as ``authentication_error``, one that said
+def outcome(rows, rc, stderr, cancel_event, listed_model="", *, signed_in: bool = False):
+    """``stream_outcome``, with a process that ended for want of a login said as ``authentication_error``
+    (or ``server_fault`` when local credentials exist and stderr shows a transient OAuth/TLS timeout), one that said
     nothing of its own whose stderr names a safety block, region block or unusable model said as that, and, its
-    conversation under way, a NOT_FOUND of Google's (LOST_MIDWAY_RE) as a passing server fault. A bare INVALID_ARGUMENT
-    stays as it was said (``lost_midway``)."""
+    conversation under way, a NOT_FOUND of Google's (LOST_MIDWAY_RE) as a passing server fault. A non-empty
+    ``Available models:`` list omitting the target model is NEVER rewritten to ``server_fault``."""
     status, code = stream_outcome(rows, rc, cancel_event, stderr=stderr)
     cancelled = cancel_event is not None and cancel_event.is_set()
     if code in ("process_exit", "root_incomplete", "root_failed") and auth_failure(stderr):
@@ -2532,14 +2632,23 @@ def outcome(rows, rc, stderr, cancel_event, listed_model=""):
         elif not said and rows.sid is not None and LOST_MIDWAY_RE.search(words) and not cancelled:
             code = "server_fault"
     if code == "model_unavailable" and rows.sid is None and listed_model:
-        # agy's startup selector can temporarily omit a slug that its own 'models' command supplied.
+        # Only treat "not recognized" as a transient server_fault when stderr has no Available models list
+        # (online catalog fetch transiently failed) OR Available models actually contains listed_model.
+        avail = parse_available_models(stderr)
         miss = f"model {listed_model} is not recognized as a known model or custom model in settings"
-        if miss in error_words(rows, stderr):
+        if miss in error_words(rows, stderr) and (not avail or available_models_contains(avail, listed_model)):
             if cancelled:
                 return "cancelled", "cancelled"
             code = "server_fault"
-    if code == "authentication_error" and keychain.is_session_broken(stderr):
-        code = "keychain_unavailable"
+    if code == "authentication_error":
+        if keychain.is_session_broken(stderr):
+            code = "keychain_unavailable"
+        elif signed_in:
+            combined = ERROR_ID_RE.sub("", f"{(rows.result or {}).get('error') or ''}\n{stderr or ''}")
+            if AUTH_TRANSIENT_RE.search(combined) and not LOGIN_PROMPT_RE.search(combined):
+                if cancelled:
+                    return "cancelled", "cancelled"
+                code = "server_fault"
     return status, code
 
 
@@ -2727,7 +2836,8 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", homes
                 for event_id in event_ids:
                     control.emit("steer_read", {"event_id": event_id})
                 continue
-            status, code = outcome(rows, rc, stderr, cancel_event, listed_model)
+            signed_in = bool(not device_of(ctx) and agy_home.signed_in(env))
+            status, code = outcome(rows, rc, stderr, cancel_event, listed_model, signed_in=signed_in)
             if status == "completed":
                 mcp_diag = (
                     homes.verify_mcp(rows.sid, rows, stderr, min_gen_idx=before_gen_idx)
@@ -2771,8 +2881,8 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", homes
                                       resumed=rows.resumed or rows.sid is not None)
                     continue
                 break
-            if (status == "failed" and code == "model_unavailable" and map_retries < MAX_MAP_RETRIES
-                    and is_transient_model_map(error_words(rows, stderr))
+            if (status == "failed" and code in ("model_unavailable", "server_fault") and map_retries < MAX_MAP_RETRIES
+                    and is_transient_model_map(error_words(rows, stderr), stderr=stderr, listed_model=listed_model)
                     and not cancel_event.is_set() and not control.closing):
                 map_retries += 1
                 if cancel_event.wait(MAP_RETRY_DELAY) or control.closing:
@@ -2787,6 +2897,8 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", homes
                 adapter.emit("progress_note", {"id": f"agy-model-map-{map_retries}", "received_at": now,
                                                "text": "Antigravity 偶发丢模型映射，正在自动重试一次"})
                 continue
+            if status == "failed" and code == "model_unavailable":
+                _touch_catalog_refresh_hint(getattr(ctx, "state_dir", None))
             what = (lost_midway(rows, stderr) if status == "failed" and (code == "server_fault" or code in UNSAID)
                     and lost < MAX_LOST and not cancel_event.is_set() and not control.closing else "")
             if what:
@@ -2842,7 +2954,10 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", homes
                                   resumed=rows.resumed or rows.sid is not None)
                 continue
             break
-        status, code = outcome(rows, rc, stderr, cancel_event, listed_model)
+        signed_in = bool(not device_of(ctx) and agy_home.signed_in(env))
+        status, code = outcome(rows, rc, stderr, cancel_event, listed_model, signed_in=signed_in)
+        if status == "failed" and code == "model_unavailable":
+            _touch_catalog_refresh_hint(getattr(ctx, "state_dir", None))
         if hung and status != "completed" and not cancel_event.is_set():
             status, code = "failed", "server_fault"  # app/auto_retry.py tries again later.
         if status == "completed":

@@ -100,9 +100,9 @@ class CodexBackend(BackendRuntime):
         cli_err = remote_exec.check_cli_gate(getattr(ctx, "backend_cmd", None))
         if cli_err:
             return ("workdir_missing", cli_err, 0.0)
-        ok, reason = exec_targets.probe_online(target)
+        ok, reason, code = exec_targets.probe_online_detail(target)
         if not ok:
-            return ("workdir_missing", reason, 0.0)
+            return (code or "workdir_missing", reason, 0.0)
         return None
 
     def capabilities(self, ctx):

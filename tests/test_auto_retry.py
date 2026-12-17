@@ -483,10 +483,18 @@ class AutoRetryTest(UnifiedCase):
         self.assertNotIn('auto_retry_state', self.failed_job('kept'))  # Partly done: its reply was sent.
         self.claude.harness.backend = Failing(retry=False, ending=INCOMPLETE)
         self.assertNotIn('auto_retry_state', self.failed_job('undeclared'))
-        for ending in (('failed', 'root_failed'), ('timed_out', 'timeout'), ('failed', 'authentication_error')):
+        for ending in (('failed', 'root_failed'), ('failed', 'authentication_error')):
             with self.subTest(ending=ending):
                 self.claude.harness.backend = Failing(ending=ending)
                 self.assertNotIn('auto_retry_state', self.failed_job('-'.join(ending)))
+        # Zero-progress timeout gets 1 automatic retry; a second timeout (or one after progress) stops.
+        self.claude.harness.backend = Failing(ending=('timed_out', 'timeout'))
+        first_timeout = self.failed_job('timed_out-timeout')
+        self.assertEqual(first_timeout.get('auto_retry_kind'), 'timeout')
+        self.assertEqual(first_timeout.get('auto_retry_attempt'), 1)
+        self.tick(first_timeout)
+        _job2, second_timeout = self.run_queued(('timed_out', 'timeout'))
+        self.assertNotIn('auto_retry_state', second_timeout)
 
 
     def interrupted(self, mid='task', harness='claude', **fields):

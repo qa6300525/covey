@@ -181,6 +181,7 @@ def refresh_catalog(app, ctx):
                         **({'family': family} if family else {})}
     write_json(ctx.state_dir / 'launch-models' / (app.spec.name + '.json'), {'updated_at': time.time(), 'models': clean},
                ensure_ascii=False)
+    model_health.clear_unavailable_if_listed(ctx.state_dir, app.spec.name, clean.keys())
     return clean
 
 

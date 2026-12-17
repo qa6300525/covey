@@ -766,6 +766,8 @@ class WebSync:
         does not hear, so the page got it only at the next quick look (p50 1.3 s, p90 2.3 s): a stop took that much longer to show
         (T1130). Built and pushed by the touch thread at once, while COVEY_WEB=1."""
         if topic and web_sync.enabled():
+            if self.live is not None:
+                self.live.task_ended(topic)
             self.touch_soon([topic])
             self.drain_event.set()
 

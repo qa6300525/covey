@@ -336,9 +336,9 @@ def _should_bypass_proxy(url: str, mode: str) -> bool:
     import urllib.parse
 
     flag = (mode or "auto").strip().lower()
-    if flag in ("1", "true", "yes"):
+    if flag in ("1", "true", "yes", "on"):
         return True
-    if flag in ("0", "false", "no"):
+    if flag in ("0", "false", "no", "off"):
         return False
     host = (urllib.parse.urlsplit(url).hostname or "").lower()
     return host in ("127.0.0.1", "localhost", "::1") or host.endswith(".feishuapp.com")
@@ -379,32 +379,41 @@ PROBE_RETRY_DELAYS = (0.5, 1.5)  # Backoff delays (seconds) for transient relay 
 TRANSIENT_PROBE_HTTP = frozenset({502, 503, 504})
 
 
-def probe_online(
+def _probe_online_impl(
     target: ExecTarget,
     *,
     timeout: float = PROBE_SECONDS,
     retry_delays: tuple[float, ...] = PROBE_RETRY_DELAYS,
-) -> tuple[bool, str]:
-    """Check whether ``target.node`` is online on its relay. Retries transient TLS/read/5xx glitches. Never logs or returns secrets."""
+) -> tuple[bool, str, str]:
+    """Check whether ``target.node`` is online on its relay, returning ``(ok, reason, error_code)``.
+
+    Distinguishes transient relay network/TLS/502-504 glitches (``"remote_relay_transient"``, auto-retryable)
+    from invalid config, missing key, auth errors, or an offline node (``"workdir_missing"``, fail-closed).
+    Never logs or returns secrets.
+    """
     import urllib.error
     import urllib.request
 
     if target.config_error:
-        return False, target.config_error
+        return False, target.config_error, "workdir_missing"
     cache_key = (target.relay_url.rstrip("/"), target.node.lower(), str(target.key_file))
     now_mono = time.monotonic()
     with _PROBE_CACHE_LOCK:
         exp = _PROBE_CACHE.get(cache_key)
         if exp is not None and now_mono < exp:
-            return True, ""
+            return True, "", ""
     try:
         key = target.key_file.read_text(encoding="utf-8-sig").strip()
     except OSError as exc:
         invalidate_probe_cache(target)
-        return False, f"远端执行端 {target.node} 的密钥文件无法读取（{type(exc).__name__}），这一轮没有开始；请检查 exec_targets.json 配置。"
+        return (False,
+                f"远端执行端 {target.node} 的密钥文件无法读取（{type(exc).__name__}），这一轮没有开始；请检查 exec_targets.json 配置。",
+                "workdir_missing")
     if not key:
         invalidate_probe_cache(target)
-        return False, f"远端执行端 {target.node} 的密钥文件为空，这一轮没有开始；请检查 exec_targets.json 配置。"
+        return (False,
+                f"远端执行端 {target.node} 的密钥文件为空，这一轮没有开始；请检查 exec_targets.json 配置。",
+                "workdir_missing")
 
     url = f"{target.relay_url.rstrip('/')}/sync/exec/nodes"
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({})) if _should_bypass_proxy(url, target.direct_relay) else None
@@ -422,12 +431,19 @@ def probe_online(
                 data = json.loads(resp.read().decode("utf-8") or "{}")
             break
         except urllib.error.HTTPError as exc:
-            if exc.code in TRANSIENT_PROBE_HTTP and attempt < len(delays):
-                if delays[attempt] > 0:
-                    time.sleep(delays[attempt])
-                continue
+            if exc.code in TRANSIENT_PROBE_HTTP:
+                if attempt < len(delays):
+                    if delays[attempt] > 0:
+                        time.sleep(delays[attempt])
+                    continue
+                invalidate_probe_cache(target)
+                return (False,
+                        f"远端执行端 {target.node} 的中转服务返回临时错误 HTTP {exc.code}，这一轮没有开始；将自动重试或可稍后手动重试。",
+                        "remote_relay_transient")
             invalidate_probe_cache(target)
-            return False, f"远端执行端 {target.node} 的中转服务返回 HTTP {exc.code}，这一轮没有开始；请检查密钥或中转状态后重试。"
+            return (False,
+                    f"远端执行端 {target.node} 的中转服务返回 HTTP {exc.code}，这一轮没有开始；请检查密钥或中转状态后重试。",
+                    "workdir_missing")
         except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
             if attempt < len(delays):
                 if delays[attempt] > 0:
@@ -435,7 +451,9 @@ def probe_online(
                 continue
             invalidate_probe_cache(target)
             reason = getattr(exc, "reason", exc)
-            return False, f"无法连上远端执行端 {target.node} 的中转服务（{reason}），这一轮没有开始；请检查网络后重试。"
+            return (False,
+                    f"无法连上远端执行端 {target.node} 的中转服务（{reason}），这一轮没有开始；请检查网络后重试。",
+                    "remote_relay_transient")
 
     nodes = data.get("nodes") if isinstance(data, dict) else None
     if isinstance(nodes, list):
@@ -449,15 +467,46 @@ def probe_online(
                     if len(_PROBE_CACHE) > 64:
                         _PROBE_CACHE.clear()
                     _PROBE_CACHE[cache_key] = time.monotonic() + PROBE_CACHE_SECONDS
-                return True, ""
+                return True, "", ""
             invalidate_probe_cache(target)
             age = _age_words(item.get("age_sec"))
             seen = f"（最后在线：{age}）" if age else ""
-            return False, (f"远端执行端 {target.node} 当前离线{seen}，这一轮没有开始；"
-                           "请先确认远端执行端已启动后点「继续」重试。")
+            return (False,
+                    (f"远端执行端 {target.node} 当前离线{seen}，这一轮没有开始；"
+                     "请先确认远端执行端已启动后点「继续」重试。"),
+                    "workdir_missing")
     invalidate_probe_cache(target)
-    return False, (f"远端执行端 {target.node} 尚未上线（中转未收到心跳），这一轮没有开始；"
-                   "请先确认远端执行端已启动后点「继续」重试。")
+    return (False,
+            (f"远端执行端 {target.node} 尚未上线（中转未收到心跳），这一轮没有开始；"
+             "请先确认远端执行端已启动后点「继续」重试。"),
+            "workdir_missing")
+
+
+def probe_online(
+    target: ExecTarget,
+    *,
+    timeout: float = PROBE_SECONDS,
+    retry_delays: tuple[float, ...] = PROBE_RETRY_DELAYS,
+) -> tuple[bool, str]:
+    """Check whether ``target.node`` is online on its relay. Retries transient TLS/read/5xx glitches. Never logs or returns secrets."""
+    ok, reason, _code = _probe_online_impl(target, timeout=timeout, retry_delays=retry_delays)
+    return ok, reason
+
+
+_DEFAULT_PROBE_ONLINE = probe_online
+
+
+def probe_online_detail(
+    target: ExecTarget,
+    *,
+    timeout: float = PROBE_SECONDS,
+    retry_delays: tuple[float, ...] = PROBE_RETRY_DELAYS,
+) -> tuple[bool, str, str]:
+    """Return ``(ok, reason, error_code)``; respects test patches on ``probe_online`` for backwards compatibility."""
+    if probe_online is not _DEFAULT_PROBE_ONLINE:
+        ok, reason = probe_online(target)
+        return ok, reason, "" if ok else "workdir_missing"
+    return _probe_online_impl(target, timeout=timeout, retry_delays=retry_delays)
 
 
 def format_timestamp() -> str:
