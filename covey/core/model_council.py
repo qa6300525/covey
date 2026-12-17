@@ -423,12 +423,14 @@ _PURE_ID_ONLY_RE = re.compile(rf"^\s*{_COUNCIL_ID_PATTERN}\s*$")
 _QUOTED_SPAN_RE = re.compile(
     r"「([^」]*)」|『([^』]*)』|“([^”]*)”|‘([^’]*)’|\"([^\"]*)\"|`([^`]*)`"
 )
-_CLAUSE_SPLIT_RE = re.compile(r"[。！？!?\n；;]+")
+_SENTENCE_SPLIT_RE = re.compile(r"[。！？!?\n；;]+")
+_SUBCLAUSE_SPLIT_RE = re.compile(r"[，,]+")
 _RESOLVE_DELEGATE_PATTERNS = (
     # Pattern 1a: explicit execution verb ("完成/执行/做完/核查...状态并完成") governing resolution/finalization.
     re.compile(
         r"(?:请|请你|麻烦|帮我|帮忙|直接|立即|立刻|一并)?"
-        r"(?:完成|执行|进行|做完|一并完成|核查(?:其|多模型讨论室|多模型讨论|讨论室)?状态并完成)"
+        r"(?:完成|执行|进行|做完|一并完成|"
+        rf"核查\s*(?:其|(?:该场|这场|本场|上述)?(?:多模型讨论室|多模型讨论|讨论室)?\s*(?:{_COUNCIL_ID_PATTERN})?)?\s*状态并完成)"
         r"\s*(?:该场|这场|本场|上述)?(?:多模型讨论室|多模型讨论|讨论室)?\s*"
         rf"(?:{_COUNCIL_ID_PATTERN})?\s*(?:的)?\s*"
         r"(?:终裁定案|定案收口|终裁|定案|收口|结案)"
@@ -442,8 +444,7 @@ _RESOLVE_DELEGATE_PATTERNS = (
     ),
     # Pattern 2: council subject directly followed by an affirmative delegation imperative (no intervening negation/inspection).
     re.compile(
-        r"(?:多模型讨论室|多模型讨论|讨论室)\s*"
-        rf"(?:{_COUNCIL_ID_PATTERN})?\s*"
+        rf"(?:(?:多模型讨论室|多模型讨论|讨论室)\s*(?:{_COUNCIL_ID_PATTERN})?|{_COUNCIL_ID_PATTERN})\s*"
         r"(?:请你|请|直接|立即|立刻|现在|一并)"
         r"(?:完成|执行|进行|做完)?\s*"
         r"(?:终裁定案|定案收口|终裁|定案|收口|结案)"
@@ -453,40 +454,95 @@ _RESOLVE_ACTION_END_RE = re.compile(r"(?:终裁定案|定案收口|终裁|定案
 _RESOLVE_COUNCIL_NOUN_RE = re.compile(r"(?:多模型讨论|讨论室)")
 _RESOLVE_CONFLICT_OR_HOLD_RE = re.compile(
     r"(?:(?:不|别|勿|莫|未|暂不|先不|先别|暂缓|延后|推迟|不要|无需|不用|不必|无须|暂停|停止|禁止|切勿).{0,8}"
-    r"(?:定案|收口|终裁|结案|关闭|关掉|执行))"
-    r"|(?:(?:等|待|留给|交由|交给|由|请)(?:我|主人|用户).{0,8}(?:确认|拍板|决定|定夺|审批|回复|表态))"
-    r"|(?:(?:仍在|仍)等你拍板|保留待决)"
+    r"(?:定案|收口|终裁|结案|关闭|关掉|关了|关$|执行|处理))"
+    r"|(?:(?:等|待|留给|交由|交给|由|请)(?:我|本人|主人|用户).{0,8}(?:确认|拍板|决定|定夺|审批|回复|表态|处理|定案|收口))"
+    r"|(?:(?:留给|交回给|归)(?:我|本人|主人|用户))"
+    r"|(?:(?:我|本人|主人|用户)(?:自己|亲自|来|自行)?(?:拍板|决定|定夺|确认|收口|定案|终裁|处理))"
+    r"|(?:(?:我|本人|主人|用户)(?:自己|亲自|来)定)"
+    r"|(?:(?:仍在|仍)等你拍板|保留待决|保留等待|先留着)"
     r"|(?:(?:仅|只)(?:校对|核对|查看|查阅|引用|检查|阅读|看))"
     r"|(?:(?:是否|能否|能不能|要不要|可不可以).{0,16}(?:定案|收口|终裁|结案|关闭))"
 )
 _SYNTH_MSG_PREFIXES = ("council-synth-", "web-council-synth-")
 
 
-def _has_explicit_resolve_delegation(directive: str) -> bool:
-    """Return True only when at least one clause explicitly delegates resolving/finalizing a council
-    (rejects mere co-occurrence of a council ID and '定案', read-only inspection, questions, or conflicts)."""
-    if not directive or _RESOLVE_CONFLICT_OR_HOLD_RE.search(directive):
-        return False
-    for raw_clause in _CLAUSE_SPLIT_RE.split(directive):
-        clause = raw_clause.strip()
-        if not clause:
+def _parse_resolve_directive(directive: str) -> tuple[list[str], set[str], bool, bool]:
+    """Parse ``directive`` sentence-by-sentence and clause-by-clause into:
+    ``(delegated_ids, blocked_ids, has_unnumbered_delegation, global_hold)``.
+
+    Each explicitly delegated council ID must come strictly from the same delegating clause (never harvested
+    across other sentences/clauses). Owner-reservation, negation, deferral, inspection, or conflict clauses
+    block their named IDs (or set ``global_hold`` when scope is unnumbered/ambiguous)."""
+    delegated_ids: list[str] = []
+    blocked_ids: set[str] = set()
+    has_unnumbered_delegation = False
+    global_hold = False
+    if not directive:
+        return delegated_ids, blocked_ids, has_unnumbered_delegation, global_hold
+
+    for raw_sentence in _SENTENCE_SPLIT_RE.split(directive):
+        sentence = raw_sentence.strip()
+        if not sentence:
             continue
-        # Require the clause to reference a council (by noun or explicit ID) AND contain an explicit delegation structure.
-        if not (_RESOLVE_COUNCIL_NOUN_RE.search(clause) or _COUNCIL_ID_RE.search(clause)):
-            continue
-        if not _RESOLVE_ACTION_END_RE.search(clause):
-            continue
-        for pat in _RESOLVE_DELEGATE_PATTERNS:
-            for m in pat.finditer(clause):
-                matched = m.group(0)
-                if not _RESOLVE_ACTION_END_RE.search(matched):
-                    continue
-                # Ensure the matched delegation is not immediately preceded by a negation/question/read-only prefix.
-                prefix = clause[max(0, m.start() - 6):m.start()]
-                if re.search(r"(?:不|别|勿|莫|未|暂|缓|免|无|非|否|看|查|检|读|问)$", prefix):
-                    continue
-                return True
-    return False
+        subclauses = [s.strip() for s in _SUBCLAUSE_SPLIT_RE.split(sentence) if s.strip()]
+        sentence_has_council_noun = bool(_RESOLVE_COUNCIL_NOUN_RE.search(sentence))
+        sentence_ids = list(dict.fromkeys(_COUNCIL_ID_RE.findall(sentence)))
+
+        # Pass 1: identify hold / owner-reservation / negation / conflict subclauses first.
+        hold_indices: set[int] = set()
+        for idx, sub in enumerate(subclauses):
+            if not _RESOLVE_CONFLICT_OR_HOLD_RE.search(sub):
+                continue
+            hold_indices.add(idx)
+            sub_ids = list(dict.fromkeys(_COUNCIL_ID_RE.findall(sub)))
+            if sub_ids:
+                blocked_ids.update(sub_ids)
+            elif len(sentence_ids) == 1:
+                blocked_ids.update(sentence_ids)
+            else:
+                blocked_ids.update(sentence_ids)
+                global_hold = True
+
+        # Pass 2: collect explicit delegations strictly scoped to each non-hold subclause.
+        for idx, sub in enumerate(subclauses):
+            if idx in hold_indices:
+                continue
+            if not _RESOLVE_ACTION_END_RE.search(sub):
+                continue
+            sub_ids = list(dict.fromkeys(_COUNCIL_ID_RE.findall(sub)))
+            if not (sub_ids or _RESOLVE_COUNCIL_NOUN_RE.search(sub) or sentence_has_council_noun):
+                continue
+
+            matched_spans: list[str] = []
+            for pat in _RESOLVE_DELEGATE_PATTERNS:
+                for m in pat.finditer(sub):
+                    matched = m.group(0)
+                    if not _RESOLVE_ACTION_END_RE.search(matched):
+                        continue
+                    prefix = sub[max(0, m.start() - 6):m.start()]
+                    if re.search(r"(?:不|别|勿|莫|未|暂|缓|免|无|非|否|看|查|检|读|问)$", prefix):
+                        continue
+                    matched_spans.append(matched)
+            if not matched_spans:
+                continue
+
+            if sub_ids:
+                span_ids: list[str] = []
+                for span in matched_spans:
+                    for cid in _COUNCIL_ID_RE.findall(span):
+                        if cid not in span_ids:
+                            span_ids.append(cid)
+                if span_ids:
+                    for cid in span_ids:
+                        if cid not in delegated_ids:
+                            delegated_ids.append(cid)
+                elif len(sub_ids) == 1:
+                    if sub_ids[0] not in delegated_ids:
+                        delegated_ids.append(sub_ids[0])
+            elif sentence_has_council_noun and not sentence_ids:
+                has_unnumbered_delegation = True
+
+    return delegated_ids, blocked_ids, has_unnumbered_delegation, global_hold
 
 
 def _strip_quoted_text(text: str) -> str:
@@ -583,19 +639,20 @@ def authorized_resolve_councils_for_turn(
     raw_text = "\n".join(part for part in (str(user_text or ""), str(prompt_text or "")) if part.strip()).strip()
     raw_named_ids = list(dict.fromkeys(_COUNCIL_ID_RE.findall(raw_text)))
     directive = _strip_quoted_text(raw_text).strip()
-    if not _has_explicit_resolve_delegation(directive):
+    delegated_ids, blocked_ids, has_unnumbered_delegation, global_hold = _parse_resolve_directive(directive)
+    if global_hold:
         return []
 
     # If the raw text mentions ANY council ID (even quoted or adjacent to Chinese), NEVER fall back to another council.
-    # Only authorize IDs that survive in the effective directive text and are eligible in ``by_id``.
+    # Each authorized ID must come strictly from an explicit delegating clause for that ID, and must not be blocked.
     if raw_named_ids:
-        directive_named_ids = list(dict.fromkeys(_COUNCIL_ID_RE.findall(directive)))
-        for cid in directive_named_ids:
-            _add(cid)
+        for cid in delegated_ids:
+            if cid not in blocked_ids:
+                _add(cid)
         return out
 
     # Without any ID in the raw text, only allow unambiguous single-awaiting-council topics (no competing awaiting_owner).
-    if len(all_awaiting) == 1 and len(by_id) == 1 and _RESOLVE_COUNCIL_NOUN_RE.search(directive):
+    if has_unnumbered_delegation and len(all_awaiting) == 1 and len(by_id) == 1:
         _add(next(iter(by_id)))
     return out
 

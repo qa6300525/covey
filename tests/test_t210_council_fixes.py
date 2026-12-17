@@ -1548,6 +1548,157 @@ class T236CouncilResolveAndUnifiedWaitingTests(unittest.TestCase):
                 app_council.after_runner(SimpleNamespace(runtime=SimpleNamespace(log=lambda _m: None)), job, ctx)
                 self.assertEqual(core_council.load_council(state, topic, cid_ok)["status"], expect_status)
 
+    def test_t159_7545_clause_scoped_delegation_and_owner_reservation_precedence(self):
+        """Reproduces T159 #7545: each authorized council ID must come strictly from the same delegating clause;
+        owner reservation or conflict takes precedence over delegation; covers both-exist, A-missing, swapped order,
+        same-council conflict, ambiguous global hold, neutral cross-clause mention, and #7452 positive delegation."""
+        from covey.app.runs import Runs
+        from covey.core.jobs import find_job_record, upsert_job_record
+
+        cid_a = "mc-cp-1111222233334444"
+        cid_b = "mc-cp-901a42bba571c107"
+        cid_missing = "mc-cp-deadbeef00001111"
+        runs_stub = SimpleNamespace(lead_turn=lambda *a: False, slim=lambda *a: False)
+
+        # (name, existing_cids, user_text, forced_cp_ids, expected_auth, expected_statuses)
+        scenarios = [
+            (
+                "both_exist_delegate_a_reserve_b",
+                [cid_a, cid_b],
+                f"请完成讨论室 {cid_a} 的定案。讨论室 {cid_b} 我自己拍板。",
+                [cid_a, cid_b],
+                [cid_a],
+                {cid_a: "done", cid_b: "awaiting_owner"},
+            ),
+            (
+                "both_exist_swapped_order",
+                [cid_a, cid_b],
+                f"讨论室 {cid_b} 我自己拍板。请完成讨论室 {cid_a} 的定案。",
+                [cid_a, cid_b],
+                [cid_a],
+                {cid_a: "done", cid_b: "awaiting_owner"},
+            ),
+            (
+                "both_exist_comma_separated",
+                [cid_a, cid_b],
+                f"请完成讨论室 {cid_a} 的定案，讨论室 {cid_b} 留给我拍板。",
+                [cid_a, cid_b],
+                [cid_a],
+                {cid_a: "done", cid_b: "awaiting_owner"},
+            ),
+            (
+                "a_missing_reserve_b_t159_exact",
+                [cid_b],
+                f"请完成讨论室 {cid_a} 的定案。讨论室 {cid_b} 我自己拍板。",
+                [cid_b],
+                None,
+                {cid_b: "awaiting_owner"},
+            ),
+            (
+                "a_missing_reserve_b_swapped",
+                [cid_b],
+                f"讨论室 {cid_b} 我自己拍板。请完成讨论室 {cid_a} 的定案。",
+                [cid_b],
+                None,
+                {cid_b: "awaiting_owner"},
+            ),
+            (
+                "a_missing_neutral_mention_b",
+                [cid_b],
+                f"请完成讨论室 {cid_missing} 的定案。讨论室 {cid_b} 稍后再看。",
+                [cid_b],
+                None,
+                {cid_b: "awaiting_owner"},
+            ),
+            (
+                "same_council_conflict_delegate_then_reserve",
+                [cid_b],
+                f"请完成讨论室 {cid_b} 的定案。讨论室 {cid_b} 我自己拍板。",
+                [cid_b],
+                None,
+                {cid_b: "awaiting_owner"},
+            ),
+            (
+                "same_council_conflict_reserve_then_delegate",
+                [cid_b],
+                f"讨论室 {cid_b} 我自己拍板。请完成讨论室 {cid_b} 的定案。",
+                [cid_b],
+                None,
+                {cid_b: "awaiting_owner"},
+            ),
+            (
+                "global_unnumbered_owner_reservation_blocks_all",
+                [cid_a, cid_b],
+                f"请完成讨论室 {cid_a} 的定案。我自己拍板。",
+                [cid_a, cid_b],
+                None,
+                {cid_a: "awaiting_owner", cid_b: "awaiting_owner"},
+            ),
+            (
+                "raw_id_present_no_fallback_when_delegating_clause_unnumbered",
+                [cid_b],
+                f"讨论室 {cid_missing} 已记录。请完成讨论室定案。",
+                [cid_b],
+                None,
+                {cid_b: "awaiting_owner"},
+            ),
+            (
+                "7452_style_explicit_unnumbered_single_delegation_preserved",
+                [cid_b],
+                "你 04:14 拉起的讨论室可能受中间服务重启影响，请核查其状态并完成终裁定案落盘。",
+                [cid_b],
+                [cid_b],
+                {cid_b: "done"},
+            ),
+        ]
+
+        for idx, (name, existing_cids, text, forced_cp_ids, expected_auth, expected_statuses) in enumerate(scenarios, start=1):
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as td:
+                state = Path(td)
+                chat = "oc_chat_t159_7545"
+                topic = f"b{idx:01x}" * 32
+                _make_topic_dir(state, topic, chat, title=f"T159-7545-{name}")
+                for cid in existing_cids:
+                    rec = _make_active_council(state, topic, council_id=cid, status="awaiting_owner", stage="awaiting_owner")
+                    rec["decide_policy"] = "on_consensus"
+                    rec["owner_only_decision"] = False
+                    core_council.save_council(state, topic, rec)
+
+                key = f"main-7545-{idx}"
+                ctx = SimpleNamespace(options={}, state_dir=state, topic_id=topic, device="", chat_id=chat)
+                job = SimpleNamespace(
+                    topic_id=topic,
+                    chat_id=chat,
+                    message_id=key,
+                    job_id=9400 + idx,
+                    user_text=text,
+                    prompt_text="",
+                    checkpoint_path=str(state / "checkpoints" / f"{key}.json"),
+                )
+                upsert_job_record(
+                    state, key, job_id=job.job_id, topic_id=topic, chat_id=chat, message_id=key, status="running", user_text=text
+                )
+                note = Runs._council_resolve_note(runs_stub, ctx, job)
+                saved_auth = (find_job_record(state, key) or {}).get("authorized_resolve_councils")
+                self.assertEqual(saved_auth, expected_auth)
+                if expected_auth:
+                    for cid in expected_auth:
+                        self.assertIn(cid, note)
+                    for cid in existing_cids:
+                        if cid not in expected_auth:
+                            self.assertNotIn(cid, note)
+                else:
+                    self.assertEqual(note, "")
+
+                # Even when checkpoint forcibly lists unauthorized/wrong IDs, after_runner only closes authorized ones.
+                cp = {"requires_user": False, "resolved_councils": list(forced_cp_ids)}
+                Path(job.checkpoint_path).parent.mkdir(parents=True, exist_ok=True)
+                write_json(Path(job.checkpoint_path), cp, ensure_ascii=False)
+                upsert_job_record(state, key, status="done", checkpoint_path=job.checkpoint_path)
+                app_council.after_runner(SimpleNamespace(runtime=SimpleNamespace(log=lambda _m: None)), job, ctx)
+                for cid, want_status in expected_statuses.items():
+                    self.assertEqual(core_council.load_council(state, topic, cid)["status"], want_status)
+
     def test_awaiting_owner_does_not_block_binding_switch_while_running_still_blocks(self):
         with tempfile.TemporaryDirectory() as td:
             state = Path(td)
