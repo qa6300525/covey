@@ -15,6 +15,7 @@ import logging
 from pathlib import Path
 
 from covey.app.butler_env import arg_text
+from covey.app.harnesses import filter_listed_fallbacks
 from covey.app.launch import launch_defaults
 from covey.app.launch_models import available_models, run_choice
 from covey.core import model_health
@@ -162,7 +163,12 @@ def resolve(topics, state_dir, chat, defaults, args=None, choices=None, *, probe
                 h: tuple((getattr(a.harness.context, "options", None) or {}).get("models_first") or ())
                 for h, a in topics.apps.items()
             }
-            fb_list = tuple((getattr(app.harness.context, "options", None) or {}).get("fallback_models") or ())
+            fb_list = filter_listed_fallbacks(
+                state_dir,
+                name,
+                tuple((getattr(app.harness.context, "options", None) or {}).get("fallback_models") or ()),
+                log=getattr(getattr(topics, "runtime", None), "log", None),
+            )
             candidates = model_health.ordered_fallbacks(
                 state_dir,
                 name,

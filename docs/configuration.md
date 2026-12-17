@@ -613,6 +613,7 @@ python3 -B bin/covey_service.py set --state-dir "$STATE_DIR" \
 | `COVEY_AGY_STALL_MINUTES` | `backends/agy/bridge.py`（`stall_seconds`） | `10`：Antigravity 模型请求无输出且无工具步骤在跑时的空闲超时分钟数，触发后在同一会话续接最多 2 次；`0` 关闭 | 否 |
 | `COVEY_AGY_FIRST_EVENT_SECONDS` | `backends/agy/bridge.py`（`first_event_seconds`） | `0`（范围 `0`–`1800`）：Antigravity 启动后在收到首条步骤事件前的独立早检超时秒数（如设 `90` 可快速中断挂死的冷启/出口握手）；`0` 关闭 | 否 |
 | `COVEY_EARLY_EXIT_RETRY` | `app/auto_retry.py`（`plan`） | `0`：设为 `1` 且开启长重试阶梯时，运行 `<=20s` 且零工具进展的 `process_exit` 允许做 1 次 5s 快速 `server_fault` 重试 | 否 |
+| `COVEY_EGRESS_QUOTA_FILE` | `app/digest.py`（`egress_quota_view`） | 空：晚间汇总不展示备线出口配额；设为 `scripts/egress_failover_proxy.py` 的 `--quota-file` 路径时，在晚间汇总展示本月备线用量与 60/80 GiB 预警/上限状态 | 否 |
 | `COVEY_AGY_TRIM_SKILLS` | `backends/agy/home.py`（`_skipped_skills`） | `0`：设为 `1` 时对非 Unity/PICO 工作区裁剪 `.agents/skills` 中无关的 Unity 与音视频生成类技能目录，压缩冷启耗时与首轮提示词 token | 否 |
 | `COVEY_CLAUDE_STALL_MINUTES` | `backends/claude/runtime.py`（`_claude_stall_seconds`） | `0`（范围 `0`–`1440`）：Claude CLI 无活跃工具/命令运行且 stdout 静默超时分钟数，超时按 `server_fault` 中止并进入自动重试；`0` 关闭 | 否 |
 | `COVEY_CODEX_STALL_MINUTES` | `backends/codex/turn.py`（`_codex_stall_seconds`） | `0`（范围 `0`–`1440`）：Codex App Server 无活跃工具运行且无事件到达时的静默超时分钟数，超时中断本轮并按 `server_fault` 处理；`0` 关闭 | 否 |

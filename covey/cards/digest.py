@@ -208,6 +208,17 @@ def daily_lines(view):
         rate = float(stab.get("rate") if stab.get("rate") is not None else (ok * 100.0 / total))
         healed_note = f"（含自动自愈 {healed} 轮）" if healed else ""
         lines.append(f"近 {int(stab.get('hours') or 24)}h 端到端成功率 {rate:.1f}%（{ok}/{total}）{healed_note}")
+    eq = view.get("egress_quota") if isinstance(view.get("egress_quota"), dict) else None
+    if eq and float(eq.get("limit_gib") or 0) > 0:
+        used = float(eq.get("backup_gib") or 0.0)
+        limit = float(eq.get("limit_gib") or 80.0)
+        warn = float(eq.get("warn_gib") or 60.0)
+        if eq.get("exhausted"):
+            lines.append(f"备线出口本月配额已达上限：{used:.2f} / {limit:.0f} GiB（已硬熔断回主线）")
+        elif eq.get("warn_reached"):
+            lines.append(f"备线出口本月配额预警：{used:.2f} / {limit:.0f} GiB（已超 {warn:.0f} GiB 预警线）")
+        else:
+            lines.append(f"备线出口本月用量：{used:.2f} / {limit:.0f} GiB")
     return lines
 
 

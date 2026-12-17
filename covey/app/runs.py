@@ -23,6 +23,7 @@ from covey.app import (collab_channel, device_files, knowledge_turn, memory_turn
 from covey.core.statuses import ENDED
 from covey.app.leftovers import stop_task_leftovers
 from covey.app.butler import butler_turn
+from covey.app.harnesses import filter_listed_fallbacks
 from covey.app.prompts import (FULL_SHARE, MEMORY_FIX_RULE, REMEMBER_RULE, RESUME_RULES_SAME, bridge_rules, earlier_history,
                                         first_turn_message, principles_block, context_full, resume_message, resume_reminders,
                                         workspace_block)
@@ -658,7 +659,12 @@ class Runs:
         choices = {f"{harness_name}:{m}": {**row, "harness": harness_name, "model": m}
                    for m, row in models.items() if isinstance(row, dict)}
         first = tuple(ctx.options.get("models_first") or ())
-        fb_list = tuple(ctx.options.get("fallback_models") or ())
+        fb_list = filter_listed_fallbacks(
+            ctx.state_dir,
+            harness_name,
+            tuple(ctx.options.get("fallback_models") or ()),
+            log=getattr(getattr(self, "runtime", None), "log", None),
+        )
         ordered = model_health.ordered_fallbacks(
             ctx.state_dir,
             harness_name,

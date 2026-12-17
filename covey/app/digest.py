@@ -253,6 +253,48 @@ def stability_view(state_dir, now, *, hours: float = 24.0) -> dict:
     }
 
 
+def egress_quota_view(now=None) -> dict:
+    """Optional monthly backup egress quota watermark for the evening digest (default OFF when unset).
+
+    Reads the JSON file written by ``scripts/egress_failover_proxy.py --quota-file`` when
+    ``COVEY_EGRESS_QUOTA_FILE`` is configured. Returns ``{}`` when unset, missing, or invalid.
+    """
+    raw = (cenv.get("COVEY_EGRESS_QUOTA_FILE") or "").strip()
+    if not raw:
+        return {}
+    data = read_object(Path(raw))
+    if not data:
+        return {}
+    limit_bytes = int(data.get("limit_bytes") or 0)
+    limit_gib = float(data.get("limit_gib") or (limit_bytes / (1024 ** 3) if limit_bytes > 0 else 0.0))
+    if limit_gib <= 0.0:
+        return {}
+    warn_bytes = int(data.get("warn_bytes") or 0)
+    warn_gib = float(data.get("warn_gib") or (warn_bytes / (1024 ** 3) if warn_bytes > 0 else 60.0))
+    cur_month = datetime.datetime.fromtimestamp(
+        float(time.time() if now is None else now), datetime.timezone.utc
+    ).strftime("%Y-%m")
+    saved_month = str(data.get("month") or "")
+    if saved_month and saved_month != cur_month:
+        backup_gib = 0.0
+        warn_reached = False
+        exhausted = False
+    else:
+        backup_bytes = max(0, int(data.get("backup_bytes") or 0))
+        backup_gib = round(float(data.get("backup_gib") if data.get("backup_gib") is not None
+                                 else (backup_bytes / (1024 ** 3))), 2)
+        warn_reached = bool(data.get("warn_reached") or (warn_gib > 0 and backup_gib >= warn_gib))
+        exhausted = bool(data.get("exhausted") or backup_gib >= limit_gib)
+    return {
+        "month": cur_month,
+        "backup_gib": backup_gib,
+        "warn_gib": round(warn_gib, 1),
+        "limit_gib": round(limit_gib, 1),
+        "warn_reached": warn_reached,
+        "exhausted": exhausted,
+    }
+
+
 def remember_row(row) -> dict:
     """A candidate (app/memory_candidates.py) as the card's view keeps it."""
     return {"id": row["id"], "text": str(row.get("text") or ""), "labels": list(row.get("labels") or ()),
@@ -986,6 +1028,13 @@ class Digest:
             stab = {}
         if stab:
             found["stability"] = stab
+        try:
+            eq = egress_quota_view(now)
+        except Exception as exc:  # noqa: BLE001
+            self.runtime.log(f"digest egress quota unreadable: {type(exc).__name__}")
+            eq = {}
+        if eq:
+            found["egress_quota"] = eq
         if self.candidates is not None and memory.enabled():
             try:
                 rows = [remember_row(row) for row in self.candidates.offer(ctx, chat, slot)]
