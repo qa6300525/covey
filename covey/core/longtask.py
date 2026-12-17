@@ -206,7 +206,6 @@ class TaskMonitor:
                 "v": 1,
                 "job_id": str(getattr(self.job, "message_id", "") or getattr(self.job, "job_id", "")),
                 "topic_key": str(getattr(self.job, "topic_id", "") or ""),
-                "turn_seq": int(getattr(self.job, "job_id", 0) or 0),
                 "live_seq": self._live_seq,
                 "stage": self._live_stage,
                 "stage_since": round(self._live_stage_since, 3),

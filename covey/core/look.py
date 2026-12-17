@@ -156,6 +156,8 @@ def tone(status, *, seen=False, stuck=False, by_owner=None) -> str:
 def record_tone(record, *, seen=False, stuck=False) -> str:
     """``tone`` of a job record. A lead's explicit end is 已停止, without changing owner-only behavior."""
     record = record or {}
+    if record.get("status") == "done" and record.get("status_message") == "本轮受阻":
+        return "stopped"
     if record.get("status") == "cancelled" and record.get("cancel_requested_by") == "lead":
         return "cancelled"
     return tone(str(record.get("status") or ""), seen=seen, stuck=stuck, by_owner=owner_stopped(record))

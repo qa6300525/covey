@@ -374,7 +374,7 @@ class WebLiveFastChannelTests(unittest.TestCase):
             rdir = state / "runs" / jkey
             rdir.mkdir(parents=True, exist_ok=True)
             (rdir / "live-state.json").write_text(json.dumps({
-                "v": 1, "job_id": "101", "topic_key": "t" * 32, "turn_seq": 4, "live_seq": 1,
+                "v": 1, "job_id": "101", "topic_key": "t" * 32, "turn_seq": 101, "live_seq": 1,
                 "stage": "waiting_ttft", "stage_since": 1000.0, "heartbeat_at": 1001.0,
                 "process_alive": True, "model": "gemini-4-neon", "harness": "agy",
                 "ttft_ms": None, "retry": None, "active_step": None,
@@ -394,7 +394,6 @@ class WebLiveFastChannelTests(unittest.TestCase):
             )
             env = types.SimpleNamespace(state_dir=state)
             shared = Shared()
-            shared.live_turn_seq[jkey] = 4
             now = [10.0]
             seq_box = [100]
             live = web_live.WebLive(
@@ -403,6 +402,10 @@ class WebLiveFastChannelTests(unittest.TestCase):
                 clock=lambda: now[0], wall_clock=lambda: 1001.0,
             )
 
+            # An older runner may still publish its job id before the collector assigns a turn.
+            self.assertEqual(live.push_once(), 0)
+            self.assertEqual(sent, [])
+            shared.live_turn_seq[jkey] = 4
             # First push: initial stage + full text
             self.assertEqual(live.push_once(), 1)
             self.assertEqual(sent[0][0], "POST")
@@ -466,6 +469,7 @@ class WebLiveFastChannelTests(unittest.TestCase):
                 runtime, types.SimpleNamespace(state_dir=state), client, Shared(),
                 lambda: 1, on_fallback=lambda: fallback_called.append(True),
             )
+            live.shared.live_turn_seq[jkey] = 2
             self.assertEqual(live.push_once(), 0)
             self.assertEqual(len(fallback_called), 1)
             # Subsequent ticks skip HTTP while in unsupported cooldown
@@ -500,6 +504,7 @@ class WebLiveFastChannelTests(unittest.TestCase):
                 log=lambda msg: None,
             )
             live = web_live.WebLive(runtime, types.SimpleNamespace(state_dir=state), client, Shared(), lambda: 1)
+            live.shared.live_turn_seq[jkey] = 2
             with mock.patch.object(web_live_events, "live_events", side_effect=AssertionError("must not read native")):
                 self.assertEqual(live.push_once(), 1)
             item = sent[0]["items"][0]

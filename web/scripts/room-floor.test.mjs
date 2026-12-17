@@ -147,6 +147,14 @@ test('话题页增量合并 mergeTopicTurns 清理已从服务端消失的幽灵
   const pruned = mergeTopicTurns(prev, [], 1);
   assert.deepEqual(pruned.map((t) => [t.key, t.status]), [['t1:1', 'done']]);
 
+  const live = { ...prev[1], live_seq: 8, job_id: '7596', body: '新进度' };
+  const current = [prev[0], live];
+  assert.deepEqual(mergeTopicTurns(current, [], 1, prev), current);
+  assert.deepEqual(mergeTopicTurns(current, [{ ...live, live_seq: 7, body: '旧进度' }], 1), current);
+  const done = { ...live, status: 'done', body: '最终答复', live_seq: undefined };
+  assert.deepEqual(mergeTopicTurns(current, [done], 1), [prev[0], done]);
+  assert.deepEqual(mergeTopicTurns([prev[0], done], [live], 1), [prev[0], done]);
+
   // seq=2 仍存在并转为 done 时正常覆盖
   const updated = mergeTopicTurns(prev, [{ ...turn('t1:2', 1010, '最终答复'), seq: 2, status: 'done' }], 1);
   assert.deepEqual(updated.map((t) => [t.key, t.status, t.body]), [

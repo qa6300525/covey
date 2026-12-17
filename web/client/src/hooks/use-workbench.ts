@@ -306,7 +306,7 @@ export async function fetchMerged(qc: QueryClient, key: string, signal?: AbortSi
   if (res.topic.round < prev.topic.round) {
     return fetchTurns(key, null, null, signal, false);
   }
-  const turns: TurnView[] = mergeTopicTurns(prev.turns, res.turns, after);
+  const turns: TurnView[] = mergeTopicTurns(prev.turns, res.turns, after, prevBefore?.turns);
   // v31：协作增量只带还开着的和最近动过的：按 key 合并进上一份；live_only 快路径保留既有 memory/outbox/collabs
   const collabs = prev.collabs || res.collabs ? mergeCollabs(prev.collabs, res.collabs) : undefined;
   const outbox = liveOnly && !res.outbox.length && prev.outbox.length ? prev.outbox : res.outbox;

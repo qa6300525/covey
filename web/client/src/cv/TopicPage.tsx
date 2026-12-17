@@ -232,7 +232,8 @@ const TopicPage: React.FC = () => {
   const desktop: boolean = useIsDesktop();
   const ui = useUi();
   const { data: snap } = useSnapshot();
-  const { data } = useTurns(key);
+  // Conversation owns the fetch interval and SSE connection.
+  const { data } = useTurns(key, 'off');
   const t: SnapshotTopic | undefined =
     snap?.topics.find((x: SnapshotTopic) => x.key === key) ?? (data?.topic as SnapshotTopic | undefined);
   const turns: TurnView[] = data?.turns ?? [];

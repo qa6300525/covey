@@ -24,7 +24,7 @@ class TurnResult:
     """How one turn ended, settled before its result is delivered."""
 
     status: str = "done"
-    status_message: str = "任务完成"
+    status_message: str = "本轮已回复"
     final_text: str = ""
     allow_resume: bool = False
     session_finalized: bool = False
@@ -201,7 +201,7 @@ def _settle_status(turn, result, job, outcome, reply, is_error):
     turn.limit = getattr(result, "limit", None)
     if outcome is not None:
         turn.status = outcome.job_status
-        turn.status_message = "任务完成" if turn.status == "done" else STATUS_MESSAGES.get(
+        turn.status_message = "本轮已回复" if turn.status == "done" else STATUS_MESSAGES.get(
             outcome.error_code, INCOMPLETE_STATUS)
         if outcome.policy_event is not None:
             turn.status_message = outcome.summary(result.failure_detail)
@@ -214,3 +214,5 @@ def _settle_status(turn, result, job, outcome, reply, is_error):
         turn.final_text = reply if not is_error else f"⚠️ {reply}"
     if turn.status == "done" and (turn.allow_resume or job.paused_question_delivery is not None) and needs_owner(read_checkpoint(Path(job.checkpoint_path))):
         turn.status, turn.status_message = "waiting_user", worded("等待你在本话题回答", main)
+    if turn.status == "done" and turn.final_text.lstrip("#* \n").startswith(("本轮受阻", "本次未能")):
+        turn.status_message = "本轮受阻"

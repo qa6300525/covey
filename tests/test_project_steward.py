@@ -50,7 +50,15 @@ class EnrolTest(UpCase):
         butler_settings.update(self.state, steward=saved)
         regular = self.start("normal", project=True, title="普通专项", prompt="核对账单")
         ids = pair(self.state, self.env.chat())
-        upsert_job_record(self.state, "main-job", user_text=WORDS)
+        prompt = WORDS + butler_handoff.STEWARD_NOTE + "正常推进"
+        job = upsert_job_record(self.state, "main-job", user_text=WORDS, prompt_text=prompt)
+        extra = self.state / "interaction-deliveries" / "duplicate.json"
+        delivery = {"job_key": "main-job", "topic_id": job["topic_id"], "status": "sent", "mid": "web-extra"}
+        write_json(extra, {**delivery, "text": "先不要执行"})
+        self.assertFalse(self.start("hold", project=True, title="幕僚长", prompt="跟进联调", coordinate=ids)["ok"])
+        write_json(extra, {**delivery, "text": prompt,
+                           "requeue": {"text": WORDS, "prompt": prompt}})
+        self.assertEqual(len(butler_handoff.asked(self.state, "main-job").parts), 2)
         result = self.start("follow", project=True, title="幕僚长", prompt="跟进联调", coordinate=ids)
         self.assertTrue(result["ok"], result)
         butler_settings.update(self.state, steward=butler_settings.LeadModel())

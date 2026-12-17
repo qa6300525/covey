@@ -292,29 +292,6 @@ export class WorkbenchSyncService {
       for (const it of filtered) dedup.set(it.key, it);
       const list: SyncItem[] = Array.from(dedup.values());
 
-      // topic 批量清理超过 last_seq 的废弃轮次（单条 USING VALUES 替代逐条 DELETE）
-      if (type === 'topic') {
-        const trimPairs: Array<{ key: string; lastSeq: number }> = [];
-        for (const it of list) {
-          const d = obj(it.data);
-          if (typeof d.last_seq === 'number' && Number.isFinite(d.last_seq) && d.last_seq >= 0) {
-            trimPairs.push({ key: it.key, lastSeq: Math.floor(d.last_seq) });
-          }
-        }
-        if (trimPairs.length > 0) {
-          const vals = trimPairs.map((p) => sql`(${p.key}::text, ${p.lastSeq}::integer)`);
-          const deletedTurns = await exec.execute(sql`delete from turns t
-            using (values ${sql.join(vals, sql`, `)}) as v(k, max_seq)
-            where t.topic_key = v.k and t.seq > v.max_seq and coalesce(t.data->>'node', '') = ${node}
-            returning t.topic_key`);
-          const trimmedTopics = Array.from(new Set(asRows<{ topic_key: string }>(deletedTurns).map((r) => r.topic_key)));
-          if (trimmedTopics.length > 0) {
-            const inTrim = sql.join(trimmedTopics.map((k) => sql`${k}`), sql`, `);
-            await exec.execute(sql`update topics set data = data - '_latest_preview' where key in (${inTrim}) and coalesce(data->>'node', '') = ${node}`);
-          }
-        }
-      }
-
       for (let i = 0; i < list.length; i += BATCH_ROWS) {
         const part = list.slice(i, i + BATCH_ROWS);
         if (type === 'project') {
@@ -340,7 +317,7 @@ export class WorkbenchSyncService {
               ${str(d.title)}, ${str(d.state, '空闲')}, ${d.unseen === true}, ${rev}, ${JSON.stringify(d)}::jsonb, ${num(d.updated_at)})`;
           });
           // 保留原行已缓存的 _latest_preview（如有），避免覆盖掉写时预览缓存
-          upserted += await this.write(exec, sql`insert into topics(key, project_key, number, title, state, unseen, rev, data, updated_at)
+          const written = await exec.execute(sql`insert into topics(key, project_key, number, title, state, unseen, rev, data, updated_at)
             values ${sql.join(values, sql`, `)}
             on conflict (key) do update set project_key = excluded.project_key, number = excluded.number,
               title = excluded.title, state = excluded.state, unseen = excluded.unseen, rev = excluded.rev,
@@ -349,7 +326,31 @@ export class WorkbenchSyncService {
                 else excluded.data end,
               updated_at = excluded.updated_at, _updated_at = now()
             where ${nodeFilter('topics')} and ${seqGuardExpr('topics')} and (topics.rev <> excluded.rev or excluded.rev = '')
-            returning 1 as n`);
+            returning key`);
+          // 旧包或其他节点的更新被拒绝时，不能按其 last_seq 裁掉新轮次。
+          const accepted = new Set(asRows<{ key: string }>(written).map((row) => row.key));
+          upserted += accepted.size;
+          const trimPairs: Array<{ key: string; lastSeq: number; seq: number | null }> = [];
+          for (const it of part) {
+            if (!accepted.has(it.key)) continue;
+            const d = obj(it.data);
+            if (typeof d.last_seq === 'number' && Number.isFinite(d.last_seq) && d.last_seq >= 0) {
+              trimPairs.push({ key: it.key, lastSeq: Math.floor(d.last_seq), seq: syncSeqOf(it) });
+            }
+          }
+          if (trimPairs.length > 0) {
+            const vals = trimPairs.map((p) => sql`(${p.key}::text, ${p.lastSeq}::integer, ${p.seq}::double precision)`);
+            const deletedTurns = await exec.execute(sql`delete from turns t
+              using (values ${sql.join(vals, sql`, `)}) as v(k, max_seq, sync_seq)
+              where t.topic_key = v.k and t.seq > v.max_seq and coalesce(t.data->>'node', '') = ${node}
+                and (v.sync_seq is null or coalesce((t.data->>'_sync_seq')::double precision, -1) <= v.sync_seq)
+              returning t.topic_key`);
+            const trimmedTopics = Array.from(new Set(asRows<{ topic_key: string }>(deletedTurns).map((r) => r.topic_key)));
+            if (trimmedTopics.length > 0) {
+              const inTrim = sql.join(trimmedTopics.map((k) => sql`${k}`), sql`, `);
+              await exec.execute(sql`update topics set data = data - '_latest_preview' where key in (${inTrim}) and coalesce(data->>'node', '') = ${node}`);
+            }
+          }
         } else if (type === 'turn') {
           const values = part.map((it) => {
             const d = withSyncSeq({ ...obj(it.data) }, syncSeqOf(it));

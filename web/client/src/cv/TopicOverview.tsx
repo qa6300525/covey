@@ -35,7 +35,7 @@ export interface ProgressView {
 }
 
 export function useProgressView(topicKey: string): ProgressView {
-  const { data } = useTurns(topicKey);
+  const { data } = useTurns(topicKey, 'off');
   const { data: snap } = useSnapshot();
   const topic: SnapshotTopic | undefined = snap?.topics.find((t: SnapshotTopic) => t.key === topicKey) ?? (data?.topic as SnapshotTopic | undefined);
   // v31：协助方答咨询的那几行不算这个话题自己的进度和结论（它自己的“有结果”和最近交付不变）
@@ -97,7 +97,7 @@ export const TopicOverview: React.FC<{
   onAnswer,
 }) => {
   const v: ProgressView = useProgressView(topicKey);
-  const { data } = useTurns(topicKey);
+  const { data } = useTurns(topicKey, 'off');
   const nav = useNavigate();
   const now: number = useTick(30000);
   const board: boolean = useBoardOn();
@@ -346,7 +346,7 @@ export const MobileStatus: React.FC<{ topicKey: string }> = ({ topicKey }) => {
 export const ProgressRail: React.FC<{ topicKey: string }> = ({ topicKey }) => {
   const v: ProgressView = useProgressView(topicKey);
   const { data: snap } = useSnapshot();
-  const { data } = useTurns(topicKey);
+  const { data } = useTurns(topicKey, 'off');
   const now: number = useTick(v.live ? 1000 : 30000);
   const t: SnapshotTopic | undefined = v.topic;
   const p: TopicProgress | undefined = v.progress;

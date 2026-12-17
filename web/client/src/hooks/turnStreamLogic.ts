@@ -111,6 +111,14 @@ export function applyLiveEventToTurns(
   const idx = prev.turns.findIndex((t: TurnView) => t.seq === ev.turn_seq && t.role !== 'owner');
   const existing: TurnView | undefined = idx >= 0 ? prev.turns[idx] : undefined;
 
+  // Older bridges used the job id as a turn number. Never append the same reply twice.
+  if (!existing && ev.job_id && prev.turns.some((t) => t.role === 'agent' && t.job_id === ev.job_id)) {
+    return { next: prev, needResync: false };
+  }
+  if (existing && (existing.status === 'done' || existing.status === 'failed'
+    || (existing.job_id && ev.job_id && existing.job_id !== ev.job_id))) {
+    return { next: prev, needResync: false };
+  }
   if (existing && typeof existing.live_seq === 'number' && ev.live_seq < existing.live_seq) {
     return { next: prev, needResync: false };
   }

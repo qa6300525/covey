@@ -20,7 +20,6 @@ from covey.app.web_push_client import WebError
 from covey.core import store, web_sync
 from covey.core.jobs import find_job_record, job_key
 from covey.core.state import read_object
-from covey.core.topics import topic_file
 from covey.core.trace_store import load_trace
 
 LIVE_POLL_SECONDS = 0.2
@@ -196,23 +195,6 @@ class WebLive:
         if callable(self._on_fallback):
             self._on_fallback()
 
-    def _resolve_turn_seq(self, state: Path, topic: str, jkey: str, live_state: dict) -> int:
-        with self.shared.lock:
-            known = self.shared.live_turn_seq.get(jkey)
-        if isinstance(known, int) and known > 0:
-            return known
-        ls_seq = live_state.get("turn_seq")
-        if isinstance(ls_seq, int) and ls_seq > 0:
-            return ls_seq
-        try:
-            hist = topic_file(state, topic).parent / "history.jsonl"
-            if hist.is_file():
-                count = sum(1 for line in hist.read_text(encoding="utf-8", errors="replace").splitlines() if line.strip())
-                return count + 1
-        except OSError:
-            pass
-        return 1
-
     def _active_records(self, state: Path, chat: str) -> list[dict]:
         job_store = store.directory_store(state / "jobs")
         rows: list[dict] = []
@@ -236,16 +218,18 @@ class WebLive:
         jkey = job_key(rec.get("message_id"), rec.get("job_id"))
         topic = str(rec.get("topic_id") or "")
         jid = str(rec.get("job_id") or "")
+        # Only the collector knows the position after pairing history and inserting queued rows.
+        with self.shared.lock:
+            turn_seq = self.shared.live_turn_seq.get(jkey)
+        if turn_seq is None:
+            return None, False
         live_state = read_live_state(state, rec)
         redacted = bool(live_state.get("redacted") or rec.get("redaction_enabled"))
 
         cur = self._cursors.get(jkey)
-        turn_seq = self._resolve_turn_seq(state, topic, jkey, live_state)
-        if cur is None:
+        if cur is None or cur.turn_seq != turn_seq:
             cur = _JobCursor(topic_key=topic, job_id=jid, turn_seq=turn_seq)
             self._cursors[jkey] = cur
-        elif turn_seq > cur.turn_seq:
-            cur.turn_seq = turn_seq
 
         stage_obj = live_stage_object(live_state, rec)
         stage_code = stage_obj["code"] if stage_obj else ("waiting_ttft" if rec.get("status") == "running" else "")

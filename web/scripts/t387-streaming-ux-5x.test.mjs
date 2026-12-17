@@ -261,6 +261,11 @@ test('SSE 3s 穿透探测熔断降级 & 增量帧合入 TurnsResponse', () => {
   assert.equal(next?.turns[0].live_seq, 4);
   assert.equal(next?.turns[0].speed, 52);
   assert.equal(next?.topic.progress?.live_stage?.code, 'streaming');
+  const late = { topic_key: 't1', turn_seq: 2, job_id: 'j1', live_seq: 5, full_text: 'late' };
+  const finished = { ...prev, turns: [{ ...prev.turns[0], status: 'done' }] };
+  assert.equal(applyLiveEventToTurns(finished, late).next, finished);
+  assert.equal(applyLiveEventToTurns(prev, { ...late, job_id: 'other' }).next, prev);
+  assert.equal(applyLiveEventToTurns(prev, { ...late, turn_seq: 7596 }).next, prev);
 });
 
 test('思考块展开态持久化防 32 窗重置 & 2 行实时滚动摘要', () => {

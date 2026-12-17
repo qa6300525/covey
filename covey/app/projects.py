@@ -747,9 +747,13 @@ class Projects:
             lead = lead_wanted(env, args, plan, settings.redaction)
             if isinstance(lead, str):
                 return reply(False, lead)
-            words = butler_handoff.asked(state, request.job_key).words
+            asked = butler_handoff.asked(state, request.job_key)
+            words = asked.words
             scope = {}
             if "coordinate" in args:
+                # Only identical submissions constitute one directive. Never drop a different supplement.
+                if len(asked.parts) > 1 and len({(p.words, p.full) for p in asked.parts}) == 1:
+                    words = asked.parts[0].words
                 job = find_job_record(state, request.job_key)
                 if (not job or job.get("chat_id") != chat or not project_lead.owner_message(job)
                         or not env.runtime.access.owner_turn(chat, job.get("sender_id"))):

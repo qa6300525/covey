@@ -1187,6 +1187,8 @@ class Collector:
             if council_state == "failed":
                 return "失败"
             return "已停止" if never_started(records) else "空闲"
+        if latest.get("status") == "done" and look.record_tone(latest) == "stopped":
+            return look.STATES["stopped"].word
         return STATE_WORDS.get(latest.get("status"), "空闲")
 
     @staticmethod
