@@ -1054,6 +1054,7 @@ export class WorkbenchQueryService {
       const [headRes, turnRes, qRes] = await Promise.all([
         this.db.execute(sql`select ${SNAP_TOPICS_COLS},
             now() - make_interval(secs => 5) as cursor_at,
+            coalesce((select max(seq) from turns where topic_key = t.key), 0)::int as max_seq,
             (select title from projects p where p.key = t.project_key) as project_title
           ${SNAP_TOPICS_FROM} where t.key = ${key}`),
         after === null
@@ -1065,7 +1066,7 @@ export class WorkbenchQueryService {
         this.db.execute(sql`select key, topic_key, turn_key, state, data from questions
           where topic_key = ${key} and (state = 'open' or data->>'restorable' = 'true') order by _created_at desc limit 1`),
       ]);
-      type LiveHead = SnapTopicRow & { cursor_at?: string | Date; project_title?: string | null };
+      type LiveHead = SnapTopicRow & { cursor_at?: string | Date; max_seq?: number | string | null; project_title?: string | null };
       const head: LiveHead | undefined = asRows<LiveHead>(headRes)[0];
       if (!head) throw new NotFoundException('没有这个话题');
       const q: QuestionRow | undefined = asRows<QuestionRow>(qRes)[0];
@@ -1075,6 +1076,7 @@ export class WorkbenchQueryService {
         const view = this.turnView(r);
         return this.live ? this.live.applyOverlayToTurn(key, view) : view;
       });
+      const liveMaxSeq = head.max_seq !== undefined && head.max_seq !== null ? Number(head.max_seq) : NaN;
       return {
         topic: { ...builtHead, workspace: head.workspace ?? '', project_title: head.project_title ?? null },
         turns: liveTurns,
@@ -1082,11 +1084,13 @@ export class WorkbenchQueryService {
         question: q ? this.questionView(q) : null,
         outbox: [],
         ...(liveTurns.length >= liveLimit ? { truncated: true } : {}),
+        ...(Number.isFinite(liveMaxSeq) ? { max_seq: liveMaxSeq } : {}),
       };
     }
     const [headRes, turnRes, qRes, outbox, collabs, sentinels, settingsRes] = await Promise.all([
       this.db.execute(sql`select ${SNAP_TOPICS_COLS},
           now() - make_interval(secs => 5) as cursor_at,
+          coalesce((select max(seq) from turns where topic_key = t.key), 0)::int as max_seq,
           t.data->'memory' as topic_memory,
           (select title from projects p where p.key = t.project_key) as project_title
         ${SNAP_TOPICS_FROM} where t.key = ${key}`),
@@ -1105,7 +1109,7 @@ export class WorkbenchQueryService {
       this.readWebSentinels(),
       this.db.execute(sql`select name, value from sync_state where name = 'settings' or name like 'settings@%'`),
     ]);
-    type HeadWithExtra = SnapTopicRow & { cursor_at?: string | Date; topic_memory?: unknown; project_title?: string | null };
+    type HeadWithExtra = SnapTopicRow & { cursor_at?: string | Date; max_seq?: number | string | null; topic_memory?: unknown; project_title?: string | null };
     const head: HeadWithExtra | undefined = asRows<HeadWithExtra>(headRes)[0];
     if (!head) throw new NotFoundException('没有这个话题');
     const q: QuestionRow | undefined = asRows<QuestionRow>(qRes)[0];
@@ -1124,6 +1128,7 @@ export class WorkbenchQueryService {
       const view = this.turnView(r);
       return this.live ? this.live.applyOverlayToTurn(key, view) : view;
     });
+    const fullMaxSeq = head.max_seq !== undefined && head.max_seq !== null ? Number(head.max_seq) : NaN;
     return {
       topic: { ...builtHead, workspace: head.workspace ?? '', project_title: head.project_title ?? null },
       turns: allTurns,
@@ -1131,6 +1136,7 @@ export class WorkbenchQueryService {
       question: q ? this.questionView(q) : null,
       outbox,
       ...(after !== null && allTurns.length >= 500 ? { truncated: true } : {}),
+      ...(Number.isFinite(fullMaxSeq) ? { max_seq: fullMaxSeq } : {}),
       ...(collabs.length ? { collabs } : {}),
       ...(memory.length ? { memory } : {}),
     };
@@ -1186,6 +1192,20 @@ export class WorkbenchQueryService {
     ]);
     const rows: RoomRow[] = [...asRows<RoomRow>(mine), ...asRows<RoomRow>(leads), ...asRows<RoomRow>(relayed)];
     const { turns, cursor: turnCursor } = this.roomTurns(rows, since);
+    const maxSeqKeys: string[] = [...new Set<string>([
+      ...rows.map((r: RoomRow) => r.topic_key),
+      ...(scope?.lead ? [scope.lead] : []),
+      ...(!scope && butler ? [butler] : []),
+    ].filter(Boolean))];
+    const topicMaxSeq: Record<string, number> = {};
+    if (maxSeqKeys.length) {
+      const maxRes = await this.db.execute(sql`select u.topic_key, max(u.seq)::int as max_seq
+        from turns u where u.topic_key in (${keyList(maxSeqKeys)}) and ${onNode('u', '')} group by u.topic_key`);
+      for (const r of asRows<{ topic_key: string; max_seq: number | string }>(maxRes)) {
+        const n = Number(r.max_seq);
+        if (r.topic_key && Number.isFinite(n)) topicMaxSeq[r.topic_key] = n;
+      }
+    }
     let cursor: string | null = turnCursor;
     const collabs: CollabView[] = [];
     for (const r of asRows<{ key: string; data: unknown; at: string | Date }>(collabRes)) {
@@ -1194,7 +1214,14 @@ export class WorkbenchQueryService {
       const c: CollabView | null = collabOf(r.key, r.data);
       if (c) collabs.push(c);
     }
-    return { butler_key: butler, turns, outbox: asRows<OutboxView>(outRes), cursor, ...(collabs.length ? { collabs } : {}) };
+    return {
+      butler_key: butler,
+      turns,
+      outbox: asRows<OutboxView>(outRes),
+      cursor,
+      ...(collabs.length ? { collabs } : {}),
+      ...(Object.keys(topicMaxSeq).length ? { topic_max_seq: topicMaxSeq } : {}),
+    };
   }
 
   /** 大厅的行 → TurnView（带 topic_key），按 key 去重；cursor 是这些行里最晚的 _updated_at（没有行就是 start） */

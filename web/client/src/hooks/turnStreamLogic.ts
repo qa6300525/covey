@@ -166,13 +166,16 @@ export function applyLiveEventToTurns(
     if (byJobIdx >= 0) {
       const byJob = prev.turns[byJobIdx];
       // 同 job 已终态或 turn_seq 跳变巨大（旧版 Bridge 把 job_id 误当 turn_seq）：拒绝追加幽灵轮
-      const smallShift = ev.turn_seq > byJob.seq && ev.turn_seq <= byJob.seq + 8;
+      const smallShift = ev.turn_seq !== byJob.seq && Math.abs(ev.turn_seq - byJob.seq) <= 8;
       if (isTerminalStatus(byJob.status) || !smallShift) {
         return { next: prev, needResync: false };
       }
-      // 运行中因 steer/排队补充导致 turn_seq 小幅上移：原地迁移并标记校对，避免静默丢帧
+      // 运行中因 steer/排队补充上移或收件滑窗下移（±8 内）：若目标 seq 尚被 owner 占用则暂保原 seq 防碰撞并立刻触发 resync，否则原地迁移
+      const seqOccupied = prev.turns.some((t: TurnView, i: number) => i !== byJobIdx && t.seq === ev.turn_seq);
       idx = byJobIdx;
-      existing = { ...byJob, key: ev.turn_key || `${ev.topic_key}:${ev.turn_seq}`, seq: ev.turn_seq };
+      existing = seqOccupied
+        ? byJob
+        : { ...byJob, key: ev.turn_key || `${ev.topic_key}:${ev.turn_seq}`, seq: ev.turn_seq };
       needResync = true;
     }
   }

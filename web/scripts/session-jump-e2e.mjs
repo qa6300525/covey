@@ -33,6 +33,9 @@ const MIME = {
 };
 
 const TOPIC_KEY = 't387gate000000000000000000000001';
+const ROOM_PROJECT = '3943c1785c7e';
+const ROOM_LEAD = '31c38d360e59747adab02a2c75bfbdad';
+const ROOM_BUTLER = '25e895fe321a6d6773112538d382ad56';
 const NOW = Math.floor(Date.now() / 1000) - 300;
 
 function makeTableMd(rows = 12) {
@@ -122,6 +125,9 @@ function startServer() {
     topicTone: 'running',
     turns: makeBaseTurns(6),
     nextTurnsOverride: null,
+    roomTurns: [],
+    roomTopicMaxSeq: undefined,
+    roomPollCount: 0,
     sseClients: new Set(),
     pollCount: 0,
   };
@@ -176,10 +182,91 @@ function startServer() {
       res.writeHead(200, { 'content-type': 'application/json', etag: `W/"snap-${Date.now()}"` });
       return res.end(JSON.stringify({
         synced_at: new Date().toISOString(),
-        butler_key: null,
-        projects: [],
+        butler_key: ROOM_BUTLER,
+        projects: [
+          {
+            key: ROOM_PROJECT,
+            title: 'AV效果提升（离线Sol+在线DeepSeek）',
+            goal: '',
+            status: 'active',
+            status_reason: '',
+            updated_at: Math.floor(Date.now() / 1000),
+            started_at: NOW - 1000,
+            lead_topic_key: ROOM_LEAD,
+            topic_keys: [],
+            memory: [],
+            library: [],
+            counts: { topics: 0, waiting: 0, running: 1 },
+          },
+        ],
         questions: [],
-        topics: [makeTopic()],
+        topics: [
+          makeTopic(),
+          {
+            key: ROOM_LEAD,
+            number: 0,
+            title: '负责人',
+            kind: 'lead',
+            project_key: ROOM_PROJECT,
+            state: '在做',
+            tone: 'running',
+            unseen: false,
+            updated_at: Math.floor(Date.now() / 1000),
+            harness: 'codex',
+            model: 'gpt-6.3-astra',
+            model_name: 'GPT-6.3 Astra',
+            latest: '运行中',
+            latest_role: 'agent',
+            round: 277,
+            started_at: NOW - 1000,
+            context: null,
+            running: { job_id: '8201', started_at: NOW + 150 },
+          },
+        ],
+      }));
+    }
+    if (p === '/api/room') {
+      state.roomPollCount += 1;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({
+        butler_key: ROOM_BUTLER,
+        turns: state.roomTurns,
+        outbox: [],
+        cursor: new Date().toISOString(),
+        has_more: false,
+        ...(state.roomTopicMaxSeq ? { topic_max_seq: state.roomTopicMaxSeq } : {}),
+      }));
+    }
+    if (p === `/api/topics/${ROOM_LEAD}/turns`) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({
+        topic: {
+          key: ROOM_LEAD,
+          number: 0,
+          title: '负责人',
+          kind: 'lead',
+          project_key: ROOM_PROJECT,
+          state: '在做',
+          tone: 'running',
+          unseen: false,
+          updated_at: Math.floor(Date.now() / 1000),
+          harness: 'codex',
+          model: 'gpt-6.3-astra',
+          model_name: 'GPT-6.3 Astra',
+          latest: '运行中',
+          latest_role: 'agent',
+          round: 277,
+          started_at: NOW - 1000,
+          context: null,
+          running: { job_id: '8201', started_at: NOW + 150 },
+          workspace: 'URM',
+          project_title: 'AV效果提升（离线Sol+在线DeepSeek）',
+        },
+        turns: state.roomTurns,
+        cursor: new Date().toISOString(),
+        question: null,
+        outbox: [],
+        has_more: false,
       }));
     }
     if (p === `/api/topics/${TOPIC_KEY}/turns`) {
@@ -208,6 +295,14 @@ function startServer() {
       state.sseClients.add(res);
       req.on('close', () => state.sseClients.delete(res));
       return;
+    }
+    if (p === `/api/projects/${ROOM_PROJECT}/report`) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ project_key: ROOM_PROJECT, turns: [], questions: [] }));
+    }
+    if (p.startsWith('/api/')) {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({}));
     }
     const rel = p === '/' ? 'index.html' : p.replace(/^\/+/, '');
     let fp = path.join(DIST_DIR, rel);
@@ -685,6 +780,93 @@ async function run() {
         const replyAnchorShiftPx = replyAfterTop - replyBeforeTop;
         assert.ok(Math.abs(replyAnchorShiftPx) <= 12, `2.6s 自动折叠导致下方阅读正文跳位 ${replyAnchorShiftPx}px (超过 ±12px 红线)`);
         return { beforeWfc, afterWfc, replyBeforeTop, replyAfterTop, replyAnchorShiftPx };
+      } finally {
+        await ctx.close();
+      }
+    })();
+
+    // S10 (2026-12-18 10:17 专项房 seq 前移 -1 回归): 真实 Chromium 渲染专项房，验证严禁双用户气泡且运行轮持续可见
+    await check('S10_room_seq_shift_no_duplicate_owner', async () => {
+      const promptText = '汇报下现状 ，都在干啥， 遇到啥问题了，后续计划怎么办？';
+      const runningText = '目前分级准确率还没法验收，四箱真机补验也没启动。';
+      const prevAns = {
+        key: `${ROOM_LEAD}:276`,
+        topic_key: ROOM_LEAD,
+        seq: 276,
+        role: 'agent',
+        status: 'done',
+        body: 'T236 复现了 4 种错误或空响应被误判为成功的情况，未签发探测回执。',
+        job_id: '8196',
+        started_at: NOW + 10,
+        ended_at: NOW + 20,
+        artifacts: [],
+      };
+      const ownerTurn = {
+        key: `${ROOM_LEAD}:277`,
+        topic_key: ROOM_LEAD,
+        seq: 277,
+        role: 'owner',
+        status: 'done',
+        body: promptText,
+        job_id: null,
+        started_at: NOW + 100,
+        ended_at: NOW + 100,
+        artifacts: [],
+      };
+      const agentTurn = {
+        key: `${ROOM_LEAD}:278`,
+        topic_key: ROOM_LEAD,
+        seq: 278,
+        role: 'agent',
+        status: 'running',
+        body: runningText,
+        job_id: '8201',
+        started_at: NOW + 101,
+        ended_at: 0,
+        artifacts: [],
+      };
+      srv.state.roomTurns = [prevAns, ownerTurn, agentTurn];
+      srv.state.roomTopicMaxSeq = { [ROOM_LEAD]: 278 };
+      srv.state.roomPollCount = 0;
+
+      const ctx = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: 'zh-CN', colorScheme: 'dark', serviceWorkers: 'block' });
+      try {
+        const page = await ctx.newPage();
+        await page.goto(`${srv.base}/projects/${ROOM_PROJECT}`);
+        await page.locator('.feed[data-testid="turns"]').waitFor({ timeout: 5000 });
+        await page.waitForTimeout(700);
+        const beforePolls = srv.state.roomPollCount;
+
+        // 模拟 10:17:52 服务端 seq 整体 -1（:278 被删除，:275/:276/:277 前移）
+        srv.state.roomTurns = [
+          { ...prevAns, key: `${ROOM_LEAD}:275`, seq: 275 },
+          { ...ownerTurn, key: `${ROOM_LEAD}:276`, seq: 276 },
+          { ...agentTurn, key: `${ROOM_LEAD}:277`, seq: 277 },
+        ];
+        srv.state.roomTopicMaxSeq = { [ROOM_LEAD]: 277 };
+
+        // 等待下一次 /api/room 增量轮询落盘并渲染
+        const deadline = Date.now() + 4000;
+        while (Date.now() < deadline && srv.state.roomPollCount <= beforePolls) {
+          await page.waitForTimeout(150);
+        }
+        await page.waitForTimeout(350);
+
+        const domCheck = await page.evaluate((needle) => {
+          const f = document.querySelector('.feed[data-testid="turns"]');
+          if (!f) return null;
+          const allText = f.innerText || '';
+          const ownerMatches = [...f.querySelectorAll('.u-bub, .msg-u, [data-role="owner"], .row-u, .me')]
+            .filter((el) => (el.innerText || '').includes(needle.prompt)).length;
+          const totalPromptOccurrences = allText.split(needle.prompt).length - 1;
+          const hasRunningAgent = allText.includes(needle.running);
+          return { ownerMatches, totalPromptOccurrences, hasRunningAgent };
+        }, { prompt: '汇报下现状', running: '目前分级准确率还没法验收' });
+
+        assert.ok(domCheck, '未找到专项房对话容器');
+        assert.equal(domCheck.totalPromptOccurrences, 1, `专项房 DOM 中用户请求出现了 ${domCheck.totalPromptOccurrences} 次（应严格为 1 次）`);
+        assert.equal(domCheck.hasRunningAgent, true, 'seq 前移 -1 后运行中的负责人答复被吞掉');
+        return { pollsAfterShift: srv.state.roomPollCount - beforePolls, ...domCheck };
       } finally {
         await ctx.close();
       }

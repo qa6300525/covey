@@ -996,6 +996,8 @@ export interface TurnsResponse {
   cursor?: string;
   /** v63：本次增量/live_only 查询是否命中条数上限被截断（用于前端 roomFloor 准确判定响应完整性） */
   truncated?: boolean;
+  /** v63：当前话题在库中最新 max(seq)，用于在 seq 整体前移删除尾部旧行后准确裁剪前端缓存 */
+  max_seq?: number;
 }
 
 /** 大厅：管家、各负责人的对话和发到私聊的话题结论排在一条时间线上（按 room_at 排）；cursor 是增量取数的起点 */
@@ -1009,6 +1011,8 @@ export interface RoomResponse {
   collabs?: CollabView[];
   /** K3（T1082）：不带 after 时才有；大厅更早处还有没有轮次 */
   has_more?: boolean;
+  /** v63：本批次涉及话题在库中最新 max(seq)，用于在 seq 整体前移删除尾部旧行后清理已删轮次 */
+  topic_max_seq?: Record<string, number>;
 }
 
 export type SearchHitSource = 'topic' | 'artifact' | 'gist' | 'message';

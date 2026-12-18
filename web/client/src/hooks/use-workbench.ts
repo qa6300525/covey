@@ -316,14 +316,14 @@ export async function fetchMerged(qc: QueryClient, key: string, signal?: AbortSi
     // 首屏全量加载期间若 SSE 已提前写入运行轮，合并保留而非直接覆写丢失
     const hasFreshLive = prev.turns.some((t: TurnView) => t.status === 'running' && t.live_seq != null);
     if (!hasFreshLive) return res;
-    const mergedFirst = mergeTopicTurns(prev.turns, res.turns, 0, prevBefore?.turns ?? [], running, { truncated: res.truncated });
+    const mergedFirst = mergeTopicTurns(prev.turns, res.turns, 0, prevBefore?.turns ?? [], running, { truncated: res.truncated, maxSeq: res.max_seq });
     return { ...res, turns: mergedFirst };
   }
   // 若服务端轮数回退（edit_resend / 回退），整份重拉，不保留已被删掉的旧轮次
   if (res.topic.round < prev.topic.round) {
     return fetchTurns(key, null, null, signal, false);
   }
-  const turns: TurnView[] = mergeTopicTurns(prev.turns, res.turns, after, prevBefore?.turns, running, { truncated: res.truncated });
+  const turns: TurnView[] = mergeTopicTurns(prev.turns, res.turns, after, prevBefore?.turns, running, { truncated: res.truncated, maxSeq: res.max_seq });
   // 保留 SSE 已推进的更新 progress.live_stage / heartbeat_at，防止慢通道 topics 表覆盖阶段条倒跳
   const prevProg = prev.topic.progress;
   const resProg = res.topic.progress;

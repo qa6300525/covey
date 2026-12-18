@@ -402,3 +402,142 @@ test('T387 零跳动：排队补充下非末尾运行轮保护、truncated 截�
   assert.equal(rt14.body, '实时更新更长的流式正文', '大厅/专项房同样不得被空 body 擦除已有正文');
   assert.equal(rt14.steps.length, 1, '大厅/专项房同样应合并 steps');
 });
+
+test('2026-12-18 10:17 专项房 seq 前移 -1 回归：旧 owner(done) 不得拦截新 agent(running)，彻底消除双用户气泡与吞运行轮', () => {
+  const lead = '31c38d360e59747adab02a2c75bfbdad';
+  const promptText = '汇报下现状 ，都在干啥， 遇到啥问题了，后续计划怎么办？';
+  const prevAnswer = {
+    ...turn(`${lead}:276`, 1797558732, 'T236 复现了 4 种错误或空响应被误判为成功的情况，未签发探测回执。'),
+    topic_key: lead,
+    seq: 276,
+    role: 'agent',
+    status: 'done',
+    job_id: '8196',
+  };
+  const ownerBefore = {
+    ...turn(`${lead}:277`, 1797560229, promptText),
+    topic_key: lead,
+    seq: 277,
+    role: 'owner',
+    status: 'done',
+    job_id: null,
+  };
+  const agentBefore = {
+    ...turn(`${lead}:278`, 1797560230, '目前分级准确率还没法验收，四箱真机补验也没启动。'),
+    topic_key: lead,
+    seq: 278,
+    role: 'agent',
+    status: 'running',
+    job_id: '8201',
+    ended_at: 0,
+  };
+
+  // 10:17:12 首轮同步缓存状态：:277 owner(done) + :278 agent(running)
+  const beforeShift = mergeRoomResponse(undefined, {
+    butler_key: 'b1',
+    turns: [prevAnswer, ownerBefore, agentBefore],
+    outbox: [],
+    cursor: '2026-12-18T02:17:51.000Z',
+    has_more: true,
+  });
+
+  // 10:17:52 负责人 seq 整体 -1（:278 被 DELETE，:275/:276/:277 整体前移），先测无 topic_max_seq 旧服务端兼容路径
+  const shiftedRes = {
+    butler_key: 'b1',
+    turns: [
+      { ...prevAnswer, key: `${lead}:275`, seq: 275 },
+      { ...ownerBefore, key: `${lead}:276`, seq: 276 },
+      { ...agentBefore, key: `${lead}:277`, seq: 277 },
+    ],
+    outbox: [],
+    cursor: '2026-12-18T02:17:52.264Z',
+    has_more: false,
+  };
+  const afterShift = mergeRoomResponse(beforeShift, shiftedRes);
+  const ownerRows = afterShift.turns.filter((t) => t.role === 'owner' && t.body === promptText);
+  assert.equal(ownerRows.length, 1, 'seq 前移 -1 后用户请求气泡必须严格为 1 条，绝不出现双气泡');
+  assert.equal(ownerRows[0].key, `${lead}:276`);
+  const agent277 = afterShift.turns.find((t) => t.key === `${lead}:277`);
+  assert.equal(agent277?.role, 'agent', '新 :277 agent(running) 不得被旧 :277 owner(done) 吞掉');
+  assert.equal(agent277?.status, 'running');
+  assert.equal(agent277?.job_id, '8201');
+  assert.equal(afterShift.turns.some((t) => t.key === `${lead}:278`), false, '已删旧尾部 :278 必须被清理');
+
+  // 场景 2：尾轮已终态 done 时 seq 整体 -1（带/不带 topic_max_seq 都不得残留重复 agent）
+  const beforeDoneShift = mergeRoomResponse(undefined, {
+    butler_key: 'b1',
+    turns: [
+      ownerBefore,
+      { ...agentBefore, status: 'done', ended_at: 1797560318 },
+    ],
+    outbox: [],
+    cursor: 'c1',
+    has_more: true,
+  });
+  const afterDoneShiftNoMax = mergeRoomResponse(beforeDoneShift, {
+    butler_key: 'b1',
+    turns: [
+      { ...ownerBefore, key: `${lead}:276`, seq: 276 },
+      { ...agentBefore, key: `${lead}:277`, seq: 277, status: 'done', ended_at: 1797560318 },
+    ],
+    outbox: [],
+    cursor: 'c2',
+    has_more: false,
+  });
+  assert.deepEqual(
+    afterDoneShiftNoMax.turns.map((t) => [t.key, t.role, t.status]).sort(),
+    [[`${lead}:276`, 'owner', 'done'], [`${lead}:277`, 'agent', 'done']],
+    '即使无 topic_max_seq，同 job_id 前移后旧 :278(done) 也不得残留双气泡',
+  );
+
+  // 场景 3：seq 整体 -2（旧 :277 owner(done) 不在新响应 keys 中）—— 带 topic_max_seq 精准裁剪，不带时也靠重排检测清理
+  const afterShift2WithMax = mergeRoomResponse(beforeShift, {
+    butler_key: 'b1',
+    turns: [
+      { ...ownerBefore, key: `${lead}:275`, seq: 275 },
+      { ...agentBefore, key: `${lead}:276`, seq: 276 },
+    ],
+    outbox: [],
+    cursor: 'c3',
+    has_more: false,
+    topic_max_seq: { [lead]: 276 },
+  });
+  assert.equal(afterShift2WithMax.turns.filter((t) => t.role === 'owner').length, 1, '带 topic_max_seq 时 seq -2 不得残留旧 :277 owner');
+  assert.equal(afterShift2WithMax.turns.some((t) => t.key === `${lead}:277`), false);
+
+  const afterShift2NoMax = mergeRoomResponse(beforeShift, {
+    butler_key: 'b1',
+    turns: [
+      { ...ownerBefore, key: `${lead}:275`, seq: 275 },
+      { ...agentBefore, key: `${lead}:276`, seq: 276 },
+    ],
+    outbox: [],
+    cursor: 'c3',
+    has_more: false,
+  });
+  assert.equal(afterShift2NoMax.turns.filter((t) => t.role === 'owner').length, 1, '无 topic_max_seq 时重排检测同样清理旧 :277 owner');
+
+  // 场景 4：历史无 job_id 的旧 agent(done) 被更晚的新 agent(running) 顶替时不得拦截，但同任务终态仍防复活
+  const legacyDone = { ...turn(`${lead}:10`, 1000, '旧答复'), topic_key: lead, seq: 10, role: 'agent', status: 'done', job_id: null };
+  const freshRun = { ...turn(`${lead}:10`, 2000, '新运行中'), topic_key: lead, seq: 10, role: 'agent', status: 'running', job_id: '9001', ended_at: 0 };
+  const mergedFresh = mergeTopicTurns([legacyDone], [freshRun], 9);
+  assert.equal(mergedFresh[0].status, 'running', '不同时间的旧 agent(done, job_id=null) 不得挡住新 agent(running)');
+  assert.equal(mergedFresh[0].job_id, '9001');
+
+  // 场景 5：话题页 mergeTopicTurns 在 seq -1 且带 maxSeq 时同步替换 owner->agent 并裁剪已删旧尾部
+  const topicAfterShift = mergeTopicTurns(
+    [prevAnswer, ownerBefore, agentBefore],
+    [
+      { ...prevAnswer, key: `${lead}:275`, seq: 275 },
+      { ...ownerBefore, key: `${lead}:276`, seq: 276 },
+      { ...agentBefore, key: `${lead}:277`, seq: 277 },
+    ],
+    278,
+    [prevAnswer, ownerBefore, agentBefore],
+    true,
+    { maxSeq: 277 },
+  );
+  assert.equal(topicAfterShift.filter((t) => t.role === 'owner').length, 1);
+  assert.equal(topicAfterShift.find((t) => t.key === `${lead}:277`)?.role, 'agent');
+  assert.equal(topicAfterShift.some((t) => t.key === `${lead}:278`), false);
+});

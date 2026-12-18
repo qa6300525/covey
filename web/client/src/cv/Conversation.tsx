@@ -506,7 +506,9 @@ export const Conversation: React.FC<{
 
   const findEchoedOwner = useCallback((p: Pending): TurnView | undefined => (
     turns.find((t: TurnView) => t.role === 'owner'
-      && (t.seq > p.baseSeq || (t.seq === p.baseSeq && (t.started_at ?? 0) * 1000 >= p.at - ECHO_SKEW_MS))
+      && (t.seq > p.baseSeq
+        || (t.seq === p.baseSeq && (t.started_at ?? 0) * 1000 >= p.at - ECHO_SKEW_MS)
+        || (t.seq >= p.baseSeq - 8 && (t.started_at ?? 0) * 1000 >= p.at - 5_000))
       && (p.files?.length ? t.body.trim().startsWith(p.text.trim()) : t.body.trim() === p.text.trim()))
   ), [turns]);
 

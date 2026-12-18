@@ -413,6 +413,20 @@ test('零跳动根治护栏：_live_seq 隔离、事务提交后 markDone、空 
   assert.equal(shifted.next?.turns[0].seq, 15);
   assert.equal(shifted.next?.turns[0].key, 't1:15');
 
+  // 4b) 同 job_id 向下小幅 turn_seq 偏移（-1，且目标 seq 尚被 owner 占用）：原位保 seq 更新内容并触发 resync，绝不撞车或静默丢帧
+  const downwardPage = {
+    ...basePage,
+    turns: [
+      { key: 't1:277', seq: 277, role: 'owner', status: 'done', body: '汇报下现状', job_id: null, started_at: 9, ended_at: 9, artifacts: [] },
+      { key: 't1:278', seq: 278, role: 'agent', status: 'running', body: '进度A', job_id: '8201', started_at: 10, ended_at: null, artifacts: [] },
+    ],
+  };
+  const downShifted = applyLiveEventToTurns(downwardPage, { topic_key: 't1', turn_seq: 277, job_id: '8201', live_seq: 5, full_text: '进度A+更新B' });
+  assert.equal(downShifted.needResync, true, '向下小幅 turn_seq 偏移（-1）必须触发 resync');
+  assert.equal(downShifted.next?.turns.length, 2, '不得造出双运行轮或吞掉 owner');
+  assert.equal(downShifted.next?.turns.find((t) => t.role === 'agent')?.body, '进度A+更新B', '向下偏移时不得丢弃实时正文');
+  assert.equal(downShifted.next?.turns.filter((t) => t.seq === 277).length, 1, '目标 seq 被 owner 占用时暂不制造同 seq 碰撞');
+
   const stoppedPage = { ...basePage, turns: [{ ...basePage.turns[0], status: 'stopped' }] };
   assert.equal(applyLiveEventToTurns(stoppedPage, { topic_key: 't1', turn_seq: 14, job_id: 'j1', live_seq: 4, full_text: '晚到' }).next, stoppedPage, 'stopped 终态不得被晚到 SSE 复活');
 
