@@ -182,10 +182,13 @@ test('UI-B4′ #5：workbench.v4 configOf 透传只读 fallback 与 pending_swit
   new Function('exports', 'require', transpile('server/modules/workbench/workbench.util.ts'))(utilMod, req);
   const sharedMod = {};
   new Function('exports', 'require', transpile('shared/api.interface.ts'))(sharedMod, req);
+  const liveStageMod = {};
+  new Function('exports', 'require', transpile('shared/liveStage.ts'))(liveStageMod, req);
   const V4 = {};
   new Function('exports', 'require', transpile('server/modules/workbench/workbench.v4.ts'))(V4, (id) => {
     if (id === './workbench.util') return utilMod;
     if (id === '@shared/api.interface') return sharedMod;
+    if (id === '@shared/liveStage') return liveStageMod;
     return req(id);
   });
   const parsed = V4.configOf({
