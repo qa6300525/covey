@@ -468,6 +468,7 @@ CHECKLIST_ITEM = {"type": "object", "properties": {
     "gap": {"type": "string", "description": "还缺什么、下一步谁做；标 blocked 写卡在哪，标 dropped 写主人为什么不要了"},
     # Not "": Gemini refuses a declaration with an empty enum value (agy's leads failed each turn with 400, T839).
     "waiting_on": {"type": "string", "enum": ["owner", "none"], "description": "下一步在主人手上写 owner，不在主人手上写 none"},
+    "stage": {"type": "string", "enum": ["deployed", "none"], "description": "已上线待线上实测写 deployed，取消标记写 none"},
     "state": {"type": "string", "enum": ["open", "done", "blocked", "dropped"],
               "description": "open 没满足（新加的默认）/ done 有证据满足了 / blocked 卡住 / dropped 主人说不做了"}}}
 PROGRESS_TOOLS = (

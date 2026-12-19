@@ -1148,7 +1148,8 @@ def project_progress(env, request):
 
 
 def project_checklist(env, request):
-    """The project's 目标检查表 (core/project_checklist.py, 协作 on)."""
+    """The project's 目标检查表 (core/project_checklist.py, 协作 on). The old items done that made room past the ceiling go
+    to the archive after the write (``checklist.flush_archive``)."""
     pid, record = lead(env, request)
     if not turn_source.enabled():
         return reply(False, CHECKLIST_OFF)
@@ -1185,6 +1186,10 @@ def project_checklist(env, request):
             record = projects.update(state, pid, change)
         except ValueError as exc:
             return reply(False, f"目标检查表没有改：{exc}")
+        try:
+            checklist.flush_archive(state, pid, record)
+        except OSError as exc:  # The record is written: the items moved out wait in it for the next call.
+            env.runtime.log(f"checklist archive not written project={pid[:8]}: {type(exc).__name__}")
     else:
         changed = []
     text = project_lead.checklist_block(state, record, project_lead.member_rows(state, record), detail=True)

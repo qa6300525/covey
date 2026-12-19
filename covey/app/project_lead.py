@@ -251,7 +251,9 @@ COLLAB_RULES = (
     "- 收到话题的交付（thread_end）或协作缺口（collab_gap）时，对照目标检查表查：交付有没有覆盖那条标准、证据够不够"
     "（读文件、用 topic_read 抽查）、两个结果有没有冲突、后面的条目要的前置结果有没有；有漏项就安排补齐：project_topic_send 让原话题返工，"
     "或 project_topic_start 开新话题，并用 project_checklist 写明缺口和由谁补。协作缺口处理完用 close_gaps 写怎么处理的。",
-    "- 话题说做完只是它的说法：核对过证据才把那一条标 done（evidence 写提交号、产物路径或检查点里的自检）；还有没满足的条目或没处理的协作缺口时 "
+    "- 话题说做完只是它的说法：核对过证据才把那一条标 done（evidence 写提交号、产物路径或检查点里的自检）；"
+    "已上线但还要线上实测的先标 stage=deployed（已上线待验真，仍算没满足），实测通过再标 done；"
+    "还有没满足的条目或没处理的协作缺口时 "
     "project_finish 会拒绝。主人说不要了的才标 dropped，在 gap 里写主人怎么说的；需要主人定范围、顺序或取舍时，合成一个问题用 project_ask 问他。",
     "- 协作咨询的回执（collab_answered）只供你参考，不会叫醒你，汇总方会自己交付结论。向主人汇报只说新的东西，比如“3 条标准只覆盖了 2 条，"
     "缺原版基线对照，还不能收尾”；不要把话题或汇总方的结论换个说法再发一遍。",
@@ -1271,13 +1273,18 @@ def checklist_block(state_dir, record, rows, detail=False) -> str:
         states = {item["id"]: item["state"] for item in entries}
         met = sum(1 for item in entries if item["state"] in project_checklist.MET)
         missing = project_checklist.untitled(entries)
-        out.append(f"目标检查表（{len(entries)} 条：{met} 条满足或不做了，{len(entries) - met} 条没满足）：")
+        gone, moved = project_checklist.archived(record), project_checklist.archived_count(record)
+        out.append(f"目标检查表（{len(entries)} 条：{met} 条满足或不做了，{len(entries) - met} 条没满足"
+                   f"{f'；另有 {moved} 条更早满足的已归档' if moved else ''}）：")
         if missing:
             out.append(UNTITLED_HEAD.format(n=len(missing), ids=_id_list(missing, FOLDED_SHOWN)))
         for item in entries:
             topic = delivering(item)
             row = by_topic.get(topic)
-            parts = [item["id"], project_checklist.STATE_WORDS[item["state"]],
+            state_word = project_checklist.STATE_WORDS[item["state"]]
+            if item["state"] not in project_checklist.MET and item.get("stage") in project_checklist.STAGE_WORDS:
+                state_word = f"{state_word}（{project_checklist.STAGE_WORDS[item['stage']]}）"
+            parts = [item["id"], state_word,
                      f"「{item['title']}」" if item.get("title") else NO_TITLE_MARK, item["criterion"],
                      (f"{row['label'] if row else topic_label(state_dir, topic) or topic[:8]}"
                       f"（{row['status'] if row else '不在专项里了'}）") if topic else "还没有话题"]
@@ -1287,7 +1294,8 @@ def checklist_block(state_dir, record, rows, detail=False) -> str:
                     by_topic[each]["label"] if each in by_topic else topic_label(state_dir, each) or each[:8]
                     for each in others))
             if item["needs"]:
-                parts.append("依赖 " + "、".join(f"{need}（{project_checklist.STATE_WORDS.get(states.get(need), '不在了')}）"
+                gone_word = {need: "已归档" if need in gone else "不在了" for need in item["needs"]}
+                parts.append("依赖 " + "、".join(f"{need}（{project_checklist.STATE_WORDS.get(states.get(need), gone_word[need])}）"
                                                for need in item["needs"]))
             parts += [f"{name}：{item[key]}" for key, name in (("evidence", "证据"), ("gap", "缺口")) if item[key]]
             out.append("- " + " · ".join(parts))
@@ -1298,8 +1306,12 @@ def checklist_block(state_dir, record, rows, detail=False) -> str:
             topic = delivering(item)
             row = by_topic.get(topic)
             if item["state"] not in project_checklist.MET and row and row["ended"]:
-                out.append(f"⚠️ {row['label']} 已经结束（{row['status']}），它交付的 {item['id']} 还没满足："
-                           "对照这条标准核对它的交付和证据，缺什么就让它返工。")
+                if item.get("stage") == project_checklist.STAGE_DEPLOYED:
+                    out.append(f"⚠️ {row['label']} 已经结束（{row['status']}），它交付的 {item['id']} 处于「已上线待验真」："
+                               "安排一次线上实盘抽检，确认没有回退、没有漏触发，再带实测结果标 done。")
+                else:
+                    out.append(f"⚠️ {row['label']} 已经结束（{row['status']}），它交付的 {item['id']} 还没满足："
+                               "对照这条标准核对它的交付和证据，缺什么就让它返工。")
             elif item["state"] not in project_checklist.MET and topic and row is None:
                 lbl = topic_label(state_dir, topic) or topic[:8]
                 out.append(f"⚠️ {lbl} 已不在本专项里，它交付的 {item['id']} 还没满足："
