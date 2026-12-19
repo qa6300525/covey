@@ -1179,6 +1179,146 @@ class DedupConcurrencyRestartAndBoundariesTest(DirectLeadCase):
         self.assertEqual(enq_wid_diff, 2)
         self.assertTrue(ans_wid_diff["ok"])
 
+    def test_length_boundaries_199_200_201_240_400_and_long_dispatch_body(self):
+        # Regression for T159 #9090 (boundary.py):
+        # 1. Requests of 199/200/201/240/400 chars (up to ASK_CHARS=400) with tail constraints must be 100% readable
+        #    verbatim in state_pack alongside provenance, targets and late warning, and dedup to 1 enqueue when repeated.
+        # 2. Short 15-char request paired with identical 240-char or 2000-char dispatch body dedups to 1 enqueue.
+        # 3. Same 240-char or 2000-char prefix with different tail ("末尾ABC" vs "末尾XYZ") dispatches separately (2).
+        tail_ok = "末尾约束：仅处理样本Z999且不外推"
+        filler = "请 T407 核验以下隔离样本并按序返回结果，样本编号为：" + "、".join(f"X{i:04}" for i in range(400))
+
+        def build_text(length: int, suffix: str) -> str:
+            return filler[:length - len(suffix)] + suffix
+
+        def run_case(key_name: str, job_num: int, prior_body: str, ask_text: str, second_body: str, *,
+                     why_text: str = "隔离验证边界长度与末尾约束完整保留"):
+            _, sent, _, run_batch, make_req = self._real_dispatch_harness()
+            self.lead_wakes.clear()
+            j = self.make_turn(key_name, job_id=job_num, checkpoint={
+                "phase": "请 T407 核验以下隔离样本",
+                asks.LEAD_FIELD: {"ask": ask_text, "why": why_text, "targets": ["T407"], "back": True},
+            })
+            project_loop.after_runner(self.logs.append, self.state, j)
+            k1 = f"lead-r6-a-{job_num}"
+            upsert_job_record(self.state, k1, status="running", topic_id=LEAD_A, job_id=job_num + 200,
+                              message_id=k1, chat_id=CHAT)
+            project_lead.state_pack(self.state, projects.read_record(self.state, PID_A), k1, full=True)
+            ans1 = run_batch(make_req(k1, job_num * 10 + 1, prior_body))
+            self.assertTrue(ans1[0]["ok"])
+            upsert_job_record(self.state, k1, status="done")
+
+            asks.collect(self.gateway, j, self.ctx)
+            k2 = self.lead_wakes[0][1]
+            upsert_job_record(self.state, k2, status="running")
+            pack2 = project_lead.state_pack(self.state, projects.read_record(self.state, PID_A), k2, full=True)
+            rid = project_lead.lead_receipt_id(key_name)
+            ans2 = run_batch(make_req(k2, job_num * 10 + 2, second_body, rid))
+            upsert_job_record(self.state, k2, status="done")
+            return len(sent), pack2, ans2[0]
+
+        # 199, 200, 201, 240, 400 chars: full ask + tail constraint readable in state_pack, same dispatch -> 1 enqueue.
+        max_why = "边界原因说明：" + "原" * 110  # near WHY_CHARS=120 to stress full receipt length budget
+        for idx, length in enumerate((199, 200, 201, 240, 400)):
+            body = build_text(length, tail_ok)
+            self.assertEqual(len(body), length)
+            enq, pack, ans2 = run_case(f"om_r6_len_{length}", 9500 + idx, body, body, body, why_text=max_why)
+            self.assertIn(body, pack, f"length={length} ask truncated in state_pack")
+            self.assertIn(tail_ok, pack)
+            self.assertIn("来自 T415", pack)
+            self.assertIn("涉及同专项目标：T407", pack)
+            self.assertIn("已办事项勿重复派活", pack)
+            self.assertEqual(enq, 1, f"length={length} duplicated enqueue")
+            self.assertFalse(ans2["ok"])
+
+        # Short 15-char request paired with identical 240-char and 2000-char dispatch body -> 1 enqueue each.
+        for idx, length in enumerate((240, 2000)):
+            short_ask = f"请 T407 核验样本-{idx}"
+            body = build_text(length, "末尾ABC")
+            enq, pack, ans2 = run_case(f"om_r6_short_{length}", 9510 + idx, body, short_ask, body)
+            self.assertIn(short_ask, pack)
+            self.assertEqual(enq, 1)
+            self.assertFalse(ans2["ok"])
+
+        # Same 240-char and 2000-char prefix with DIFFERENT tail ("末尾ABC" vs "末尾XYZ") -> 2 enqueues each!
+        for idx, length in enumerate((240, 2000)):
+            body_a = build_text(length, "末尾ABC")
+            body_b = build_text(length, "末尾XYZ")
+            ask_b = body_b if length <= 400 else build_text(400, "末尾XYZ")
+            enq, pack, ans2 = run_case(f"om_r6_diff_{length}", 9520 + idx, body_a, ask_b, body_b)
+            self.assertIn("末尾XYZ", pack)
+            self.assertEqual(enq, 2)
+            self.assertTrue(ans2["ok"])
+
+    def test_legacy_dispatched_record_without_work_hash_compatibility(self):
+        # Verify backward compatibility for legacy thread_end dispatched entries lacking work_hash:
+        # 1. Legacy truncated entry (>=199 chars, no work_hash) recovers full user_text from original job record:
+        #    same 240-char body -> deduped (1 enqueue); different tail -> dispatched (2 enqueues).
+        # 2. Legacy truncated entry when original job record is unavailable and prefix matches -> refuses blind resend
+        #    with uncertain=True (stays 1 enqueue); unrelated prefix -> dispatched (2 enqueues).
+        from covey.core.state import write_json
+        from covey.core.jobs import job_path
+
+        filler = "请 T407 核验旧记录样本并按序返回结果，编号为：" + "、".join(f"L{i:03}" for i in range(80))
+        body_a = filler[:235] + "末尾ABC"
+        body_b = filler[:235] + "末尾XYZ"
+
+        def setup_legacy(key_name: str, job_num: int, *, delete_orig_job: bool):
+            _, sent, _, run_batch, make_req = self._real_dispatch_harness()
+            self.lead_wakes.clear()
+            j = self.make_turn(key_name, job_id=job_num, checkpoint={
+                "phase": "请 T407 核验旧记录样本",
+                asks.LEAD_FIELD: {"ask": f"请 T407 核验旧记录样本-{job_num}", "why": "旧记录兼容", "targets": ["T407"], "back": True},
+            })
+            project_loop.after_runner(self.logs.append, self.state, j)
+            k1 = f"lead-leg-a-{job_num}"
+            upsert_job_record(self.state, k1, status="running", topic_id=LEAD_A, job_id=job_num + 300,
+                              message_id=k1, chat_id=CHAT)
+            te_rows = project_lead.take_receipts(self.state, PID_A, k1)
+            te_path = project_lead.inbox_dir(self.state, PID_A) / f"{te_rows[0]['id']}.json"
+            self.assertTrue(run_batch(make_req(k1, job_num * 10 + 1, body_a))[0]["ok"])
+            upsert_job_record(self.state, k1, status="done")
+
+            # Downgrade the persisted thread_end dispatch row to legacy format (no work_hash, 200-char truncated work_key).
+            saved = read_object(te_path)
+            row = saved["dispatched"][0]
+            orig_mid = row["message_id"]
+            row.pop("work_hash", None)
+            row.pop("work_len", None)
+            row["work_key"] = body_a[:200]
+            write_json(te_path, saved, ensure_ascii=False, indent=1)
+            if delete_orig_job:
+                job_path(self.state, orig_mid).unlink(missing_ok=True)
+
+            asks.collect(self.gateway, j, self.ctx)
+            k2 = self.lead_wakes[0][1]
+            upsert_job_record(self.state, k2, status="running")
+            project_lead.state_pack(self.state, projects.read_record(self.state, PID_A), k2, full=True)
+            return sent, run_batch, make_req, k2, project_lead.lead_receipt_id(key_name)
+
+        # 1a. Legacy + original job present + same 240-char body -> deduped (1 enqueue).
+        sent1, rb1, mr1, k2_1, rid1 = setup_legacy("om_r6_leg_same", 9531, delete_orig_job=False)
+        ans1 = rb1(mr1(k2_1, 95312, body_a, rid1))[0]
+        self.assertEqual(len(sent1), 1)
+        self.assertFalse(ans1["ok"])
+        upsert_job_record(self.state, k2_1, status="done")
+
+        # 1b. Legacy + original job present + different tail -> dispatched (2 enqueues).
+        sent2, rb2, mr2, k2_2, rid2 = setup_legacy("om_r6_leg_diff", 9532, delete_orig_job=False)
+        ans2 = rb2(mr2(k2_2, 95322, body_b, rid2))[0]
+        self.assertEqual(len(sent2), 2)
+        self.assertTrue(ans2["ok"])
+        upsert_job_record(self.state, k2_2, status="done")
+
+        # 2. Legacy + original job missing + matching prefix -> refuses blind resend as uncertain (1 enqueue).
+        sent3, rb3, mr3, k2_3, rid3 = setup_legacy("om_r6_leg_miss", 9533, delete_orig_job=True)
+        ans3 = rb3(mr3(k2_3, 95332, body_a, rid3))[0]
+        self.assertEqual(len(sent3), 1)
+        self.assertFalse(ans3["ok"])
+        self.assertTrue(project_lead.answer_uncertain(ans3))
+        self.assertIn("疑似截断", ans3["text"])
+        upsert_job_record(self.state, k2_3, status="done")
+
     def test_crash_after_lead_write_before_merge_recovers_to_single_claimable_receipt(self):
         # Regression for T159 #9017 (test_crash): crash between add_receipt and supersede_thread_ends must leave only
         # one claimable receipt both after restart recovery and even if take_receipts runs before recovery.

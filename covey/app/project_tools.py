@@ -602,10 +602,14 @@ def project_topic_send(env, request):
                 msg = f"未重复派活：该来源任务的相同事项已由前序轮次（{prev_turn}）派给 {target_label} 处理。"
                 return reply(False, butler_topics.joined(msg, back_note) if back_note else msg)
             if prior_src_state == "uncertain":
+                reason_hint = (
+                    "前序派活记录缺少完整摘要且疑似截断，无法判定是否重复"
+                    if (prior_src_entry or {}).get("legacy_truncated")
+                    else f"前序轮次针对该来源任务向 {target_label} 的派活结果不确定"
+                )
                 return reply(
                     False,
-                    f"未重复派活：前序轮次针对该来源任务向 {target_label} 的派活结果不确定，"
-                    "请先用 topic_read 核对目标话题最新任务，勿重复派活。",
+                    f"未重复派活：{reason_hint}，请先用 topic_read 核对目标话题最新任务，勿重复派活。",
                     uncertain=True,
                 )
 

@@ -518,9 +518,9 @@ def lead_receipt_text(label, record, cp, ask_item, words, resolved) -> str:
         parts.append("；".join(ev))
     if targets:
         parts.append(f"涉及同专项目标：{'、'.join(targets)}")
-    parts.append(f"请求：{cut(ask_item['ask'], 200)}")
+    parts.append(f"请求：{cut(ask_item['ask'], ASK_CHARS)}")
     if ask_item.get("why"):
-        parts.append(f"原因：{cut(ask_item['why'], 80)}")
+        parts.append(f"原因：{cut(ask_item['why'], WHY_CHARS)}")
     if status == "done":
         summary = turn_summary(record, cp, min(SUMMARY_CHARS, 100))
         if summary:

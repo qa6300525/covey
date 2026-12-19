@@ -25,6 +25,7 @@ Rules 1 and 6 (AGENTS.md): the records are written under their own lock and noth
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import re
 import secrets
 import sys
@@ -62,6 +63,7 @@ NOTE_TEXT = 600  # 字 of one note or finish summary (project_note, project_fini
 LINE = 120
 INBOX_ROWS = 20
 RECEIPT_CHARS = 500
+LEAD_RECEIPT_CHARS = 1200  # Fits full ASK_CHARS (400) + provenance, owner words, why, summary, back & late warning.
 RECEIPT_TAG_CHARS = 20
 LEAD_REQUEST_KIND = "lead_request"  # Same-project topic coordination request routed directly to this lead.
 LEAD_RECEIPT_PREFIX = "leadreq-"
@@ -342,8 +344,6 @@ def inbox_dir(state_dir, project_id) -> Path:
 
 def lead_receipt_id(job_key_value) -> str:
     """Deterministic inbox receipt id for a member turn's same-project ``lead_request``."""
-    import hashlib
-
     return LEAD_RECEIPT_PREFIX + hashlib.sha256(str(job_key_value).encode()).hexdigest()[:24]
 
 
@@ -404,9 +404,11 @@ def add_receipt(state_dir, project_id, kind, text, thread="", at=None, *, receip
     if receipt_id and not re.fullmatch(r"[A-Za-z0-9_-]+", receipt_id):
         raise ValueError("回执编号只能包含英文字母、数字、下划线或连字符")
     stamp = now_of(at)
+    tag = str(kind)[:RECEIPT_TAG_CHARS]
+    text_limit = LEAD_RECEIPT_CHARS if tag == LEAD_REQUEST_KIND else RECEIPT_CHARS
     item = {"id": receipt_id or f"{int(stamp * 1000):013d}-{secrets.token_hex(2)}",
-            "kind": str(kind)[:RECEIPT_TAG_CHARS], "thread": str(thread or ""),
-            "text": " ".join(str(text or "").split())[:RECEIPT_CHARS], "at": stamp, "taken_by": str(taken_by or ""),
+            "kind": tag, "thread": str(thread or ""),
+            "text": " ".join(str(text or "").split())[:text_limit], "at": stamp, "taken_by": str(taken_by or ""),
             **_receipt_fields(**details)}
     path = inbox_dir(state_dir, project_id) / (item["id"] + ".json")
     if receipt_id:
@@ -516,7 +518,7 @@ def mark_lead_request_late(state_dir, project_id, lead_rid, claimer, *, text: st
         if not fresh.get("late_after_claimed_by"):
             fresh["late_after_claimed_by"] = str(claimer)
             if text:
-                fresh["text"] = cut(text, RECEIPT_CHARS)
+                fresh["text"] = cut(text, LEAD_RECEIPT_CHARS)
             changed = True
         elif fresh.get("late_after_claimed_by") != str(claimer):
             fresh["late_after_claimed_by"] = str(claimer)
@@ -544,6 +546,25 @@ def canonical_work_key(text: str) -> str:
     return " ".join(str(text or "").split()).rstrip("。！？!?;；")
 
 
+def work_digest(text: str) -> str:
+    """Stable SHA-256 digest of the FULL, untruncated canonical dispatch work text (``canonical_work_key``),
+    completely decoupled from the 200-char human preview so arbitrarily long dispatch bodies never collide or miss."""
+    canon = canonical_work_key(text)
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest() if canon else ""
+
+
+def _work_meta(text: str, work_id: str = "") -> dict:
+    """Build decoupled preview (``text``) and full-body dedup fingerprint (``work_hash``, ``work_len``, ``work_id``)."""
+    canon = canonical_work_key(text)
+    wid = str(work_id or "").strip()[:128]
+    return {
+        "text": cut(str(text or ""), 200),
+        "work_hash": hashlib.sha256(canon.encode("utf-8")).hexdigest() if canon else "",
+        "work_len": len(canon),
+        **({"work_id": wid} if wid else {}),
+    }
+
+
 def same_dispatch_work(
     prior_text: str,
     call_text: str,
@@ -551,16 +572,21 @@ def same_dispatch_work(
     *,
     prior_work_id: str = "",
     call_work_id: str = "",
+    prior_work_hash: str = "",
 ) -> bool:
     """Whether a late ``lead_request`` dispatch repeats the EXACT same work already dispatched via ``thread_end``
     for the same ``(source_job_key, topic_id)``.
     1. Prefers explicit traceable ``work_id`` when both carry one (verbatim match, preserving ``-``/punctuation).
-    2. Otherwise requires exact canonical equality (``canonical_work_key``), never using substring inclusion so
-       incremental/review tasks (``批次甲`` vs ``批次甲的独立复审``) and distinct IDs (``A-1`` vs ``A1``) stay separate."""
+    2. Next prefers ``prior_work_hash`` (full untruncated SHA-256 of ``canonical_work_key``).
+    3. Otherwise requires exact canonical equality (``canonical_work_key``), never using substring inclusion."""
     pw = str(prior_work_id or "").strip()
     cw = str(call_work_id or "").strip()
     if pw and cw:
         return pw == cw
+    ph = str(prior_work_hash or "").strip()
+    if ph:
+        ch = work_digest(call_text)
+        return bool(ch) and ph == ch
     p = canonical_work_key(prior_text)
     c = canonical_work_key(call_text)
     if not p or not c:
@@ -569,6 +595,56 @@ def same_dispatch_work(
         return True
     a = canonical_work_key(ask_text)
     return bool(a) and p == a and c == a
+
+
+def _match_prior_dispatch_row(
+    state_dir,
+    row: dict,
+    call_text: str,
+    ask_text: str = "",
+    *,
+    call_work_id: str = "",
+) -> str:
+    """Compare one persisted prior ``thread_end`` dispatch row against the current dispatch call.
+    Returns:
+      - ``'match'``: confirmed identical work item (via ``work_id``, full ``work_hash``, exact short legacy text,
+        or recovered full ``user_text`` from the original job record).
+      - ``'legacy_uncertain'``: legacy row without ``work_hash`` whose stored preview looks truncated (``>=199`` chars
+        or ending with ``…``), original job text could not confirm/deny it, and ``call_text`` shares its prefix
+        (must not blind-resend).
+      - ``''``: provably distinct work item (safe to dispatch)."""
+    pw = str(row.get("work_id") or "").strip()
+    cw = str(call_work_id or "").strip()
+    if pw and cw:
+        return "match" if pw == cw else ""
+
+    ph = str(row.get("work_hash") or "").strip()
+    if ph:
+        ch = work_digest(call_text)
+        return "match" if (ch and ph == ch) else ""
+
+    # Legacy entry written before ``work_hash`` existed.
+    raw_prior = str(row.get("work_key") or row.get("text") or "")
+    prior_canon = canonical_work_key(raw_prior)
+    call_canon = canonical_work_key(call_text)
+    if not prior_canon or not call_canon:
+        return ""
+    suspected_truncated = raw_prior.endswith("…") or len(prior_canon) >= 199
+    if not suspected_truncated:
+        return "match" if same_dispatch_work(prior_canon, call_canon, ask_text) else ""
+
+    prefix = prior_canon[:-1] if prior_canon.endswith("…") else prior_canon
+    if prefix and not call_canon.startswith(prefix):
+        return ""
+    mid = str(row.get("message_id") or "")
+    orig_job = find_job_record(Path(state_dir), mid) if mid else None
+    orig_user = str((orig_job or {}).get("user_text") or "")
+    if orig_user:
+        orig_canon = canonical_work_key(orig_user)
+        if orig_canon == call_canon or (len(call_canon) >= len(prefix) and orig_canon.endswith(call_canon)):
+            return "match"
+        return ""
+    return "legacy_uncertain"
 
 
 def _reconcile_dispatch_entry(state_dir, entry: dict) -> tuple[str, bool]:
@@ -695,9 +771,7 @@ def begin_lead_request_dispatch(
             "job_key": str(lead_job_key or ""),
             "request_call_id": str(request_call_id or ""),
             "message_id": str(message_id or ""),
-            "text": cut(str(text or ""), 200),
-            "work_key": canonical_work_key(text)[:200],
-            **({"work_id": wid} if wid else {}),
+            **_work_meta(text, wid),
             "prior_ended": int(prior_ended or 0),
             "state": "submitting",
             "at": time.time(),
@@ -736,10 +810,9 @@ def record_lead_request_dispatch(
             existing["state"] = "done"
             if message_id:
                 existing["message_id"] = str(message_id)
-            if text and not existing.get("text"):
-                existing["text"] = cut(str(text), 200)
-                existing["work_key"] = canonical_work_key(text)[:200]
-            if wid and not existing.get("work_id"):
+            if text and not existing.get("work_hash"):
+                existing.update(_work_meta(text, wid))
+            elif wid and not existing.get("work_id"):
                 existing["work_id"] = wid
             if back_linked:
                 existing["back_linked"] = True
@@ -750,9 +823,7 @@ def record_lead_request_dispatch(
                 "job_key": str(lead_job_key or ""),
                 "request_call_id": str(request_call_id or ""),
                 "message_id": str(message_id or ""),
-                "text": cut(str(text or ""), 200),
-                "work_key": canonical_work_key(text)[:200],
-                **({"work_id": wid} if wid else {}),
+                **_work_meta(text, wid),
                 "prior_ended": int(prior_ended or 0),
                 "state": "done",
                 **({"back_linked": True} if back_linked else {}),
@@ -831,9 +902,7 @@ def begin_thread_end_dispatch(
                 "job_key": str(lead_job_key or ""),
                 "request_call_id": str(request_call_id or ""),
                 "message_id": str(message_id or ""),
-                "text": cut(str(text or ""), 200),
-                "work_key": canonical_work_key(text)[:200],
-                **({"work_id": wid} if wid else {}),
+                **_work_meta(text, wid),
                 "prior_ended": int(prior_ended or 0),
                 "state": "submitting",
                 "at": time.time(),
@@ -923,12 +992,15 @@ def find_prior_source_dispatch(
                     dirty = True
                     continue
                 kept.append(row)
-                if same_dispatch_work(
-                    str(row.get("work_key") or row.get("text") or ""), call_text, ask_text,
-                    prior_work_id=str(row.get("work_id") or ""), call_work_id=call_work_id,
-                ):
+                verdict = _match_prior_dispatch_row(
+                    state_dir, row, call_text, ask_text, call_work_id=call_work_id,
+                )
+                if verdict == "match":
                     if not matched_state or eff == "done":
                         matched_state, matched_entry = eff, dict(row)
+                elif verdict == "legacy_uncertain":
+                    if not matched_state:
+                        matched_state, matched_entry = "uncertain", {**row, "legacy_truncated": True}
             if dirty:
                 fresh["dispatched"] = kept
                 write_json(path, fresh, ensure_ascii=False, indent=1)
