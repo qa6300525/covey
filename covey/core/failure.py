@@ -87,7 +87,9 @@ OWN = {
                        (SPLIT, SWITCH_MODEL)),
     "model_unavailable": ("所选模型在当前账号里用不了（没有权限、已下线或不支持所选档位），重试不会成功；换个模型接着做",
                           (SWITCH_MODEL,)),
+    "remote_offline": ("远端执行端当前离线，这一轮尚未开始；确认远端在线后再点重试", (RETRY, DIAGNOSE)),
     "remote_relay_transient": ("远端执行中转服务临时抖动，这一轮尚未开始", (RETRY, DIAGNOSE)),
+    "remote_relay_rate_limited": ("远端执行中转服务限流（HTTP 429），这一轮尚未开始", (RETRY, DIAGNOSE)),
 }
 SAID_CHARS = 300  # Of a Harness's own words for a failure (``said_of``), on the card.
 CUT = "…"
@@ -119,7 +121,8 @@ def said_of(text) -> str:
 # Where the backend's own words (the record's failure_detail: its kind of error, what it said in its words of record)
 # go in the detail too: a failure whose title says no more than that the turn did not finish, or one of the two above.
 SAID_TOO = frozenset({"failed", "incomplete", "policy_refusal", "model_unavailable", "authentication_error",
-                      "keychain_unavailable"})
+                      "keychain_unavailable", "workdir_missing", "remote_offline", "remote_relay_transient",
+                      "remote_relay_rate_limited"})
 
 
 def clock(at):
@@ -153,7 +156,8 @@ def failure_code(record):
         return ""
     if record.get("auto_retry_state"):  # app/auto_retry.py KINDS: a retried failure says its kind.
         kind = record.get("auto_retry_kind") or "rate_limited"
-        if kind in ("rate_limited", "incomplete", "server_fault", "remote_relay_transient", "timeout"):
+        if kind in ("rate_limited", "incomplete", "server_fault", "remote_relay_transient",
+                    "remote_relay_rate_limited", "timeout"):
             return {"incomplete": "settle_timeout"}.get(kind, kind)
     line = str(record.get("status_message") or "")
     found = next((name for name, words in STATUS_MESSAGES.items() if words and line.startswith(words)), "")
@@ -217,7 +221,8 @@ def failure_view(record, now=None):
     code = failure_code(record)
     if not code:
         return None
-    total = (3 if code == "server_fault" else 2 if code == "remote_relay_transient"
+    total = (3 if code == "server_fault"
+             else 2 if code in ("remote_relay_transient", "remote_relay_rate_limited")
              else 0 if code == "rate_limited" else 1)
     if code == "policy":
         title, actions = _policy_title(record), (SPLIT, SWITCH_MODEL)
@@ -253,7 +258,7 @@ def failure_view(record, now=None):
         elif code == "server_fault":
             later = _later(record, now, "自动重试", total)
             title += f"；{later}" if later else "；可以稍后重试，着急可以换个模型"
-        elif code == "remote_relay_transient":
+        elif code in ("remote_relay_transient", "remote_relay_rate_limited"):
             later = _later(record, now, "自动重试", total)
             title += f"；{later}" if later else "；可以稍后重试"
     elif code in LIMITS:

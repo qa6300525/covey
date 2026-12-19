@@ -1342,7 +1342,7 @@ class AntigravityBackend(BackendRuntime):
                 return ("workdir_missing", refused, 0.0)
             ok, reason, code = exec_targets.probe_online_detail(target)
             if not ok:
-                return (code or "workdir_missing", reason, 0.0)
+                return (code or exec_targets.classify_probe_error(reason), reason, 0.0)
         if not ctx.model:
             return None
         try:

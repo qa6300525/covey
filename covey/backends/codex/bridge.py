@@ -102,7 +102,7 @@ class CodexBackend(BackendRuntime):
             return ("workdir_missing", cli_err, 0.0)
         ok, reason, code = exec_targets.probe_online_detail(target)
         if not ok:
-            return (code or "workdir_missing", reason, 0.0)
+            return (code or exec_targets.classify_probe_error(reason), reason, 0.0)
         return None
 
     def capabilities(self, ctx):

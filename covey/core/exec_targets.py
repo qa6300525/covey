@@ -375,8 +375,54 @@ def invalidate_probe_cache(target: ExecTarget | None = None) -> None:
             _PROBE_CACHE.pop(key, None)
 
 
-PROBE_RETRY_DELAYS = (0.5, 1.5)  # Backoff delays (seconds) for transient relay TLS/timeout errors.
-TRANSIENT_PROBE_HTTP = frozenset({502, 503, 504})
+PROBE_RETRY_DELAYS = (0.5, 1.5)  # Backoff delays (seconds) for transient relay TLS/timeout/429/5xx errors.
+TRANSIENT_PROBE_HTTP = frozenset({429, 502, 503, 504})
+MAX_PROBE_RETRY_WAIT = 5.0
+
+
+def _is_timeout_error(exc: BaseException) -> bool:
+    """Return True when a probe exception represents a socket/connect/read timeout."""
+    if isinstance(exc, TimeoutError):
+        return True
+    reason = getattr(exc, "reason", None)
+    if isinstance(reason, TimeoutError):
+        return True
+    text = f"{type(exc).__name__} {reason if reason is not None else exc}".lower()
+    return "timed out" in text or "timeout" in text
+
+
+def _retry_after_delay(exc, fallback: float) -> float:
+    """Respect numeric Retry-After headers when backing off, bounded by MAX_PROBE_RETRY_WAIT."""
+    if fallback <= 0:
+        return 0.0
+    headers = getattr(exc, "headers", None)
+    raw = headers.get("Retry-After") if headers is not None else None
+    if raw is None:
+        return fallback
+    try:
+        sec = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return fallback
+    if sec <= 0:
+        return fallback
+    return min(max(fallback, sec), MAX_PROBE_RETRY_WAIT)
+
+
+def classify_probe_error(reason: str) -> str:
+    """Classify a failed probe's reason string into a fine-grained error code when none was provided."""
+    text = str(reason or "")
+    low = text.lower()
+    if "429" in low or "限流" in text or "rate limit" in low or "too many requests" in low:
+        return "remote_relay_rate_limited"
+    if any(tok in low for tok in ("timeout", "timed out", "502", "503", "504", "tls", "ssl", "eof", "connection reset")) or any(
+        tok in text for tok in ("超时", "临时错误", "无法连上", "中转服务", "临时抖动")
+    ):
+        if any(tok in text for tok in ("密钥", "配置", "401", "403")):
+            return "workdir_missing"
+        return "remote_relay_transient"
+    if any(tok in text for tok in ("密钥", "exec_targets.json", "配置", "HTTP 401", "HTTP 403", "HTTP 400", "HTTP 404")):
+        return "workdir_missing"
+    return "remote_offline"
 
 
 def _probe_online_impl(
@@ -387,9 +433,10 @@ def _probe_online_impl(
 ) -> tuple[bool, str, str]:
     """Check whether ``target.node`` is online on its relay, returning ``(ok, reason, error_code)``.
 
-    Distinguishes transient relay network/TLS/502-504 glitches (``"remote_relay_transient"``, auto-retryable)
-    from invalid config, missing key, auth errors, or an offline node (``"workdir_missing"``, fail-closed).
-    Never logs or returns secrets.
+    Distinguishes relay rate-limiting (HTTP 429 -> ``"remote_relay_rate_limited"``), transient relay
+    timeout/network/TLS/502-504 glitches (``"remote_relay_transient"``), an offline/unregistered remote node
+    (``"remote_offline"``, fail-closed without blind auto-retry), and config/key/auth failures
+    (``"workdir_missing"``, fail-closed). Never logs or returns secrets.
     """
     import urllib.error
     import urllib.request
@@ -433,12 +480,17 @@ def _probe_online_impl(
         except urllib.error.HTTPError as exc:
             if exc.code in TRANSIENT_PROBE_HTTP:
                 if attempt < len(delays):
-                    if delays[attempt] > 0:
-                        time.sleep(delays[attempt])
+                    wait = _retry_after_delay(exc, delays[attempt])
+                    if wait > 0:
+                        time.sleep(wait)
                     continue
                 invalidate_probe_cache(target)
+                if exc.code == 429:
+                    return (False,
+                            f"远端执行端 {target.node} 的中转服务触发限流（HTTP 429），这一轮没有开始；系统将自动重试，也可以稍后手动重试。",
+                            "remote_relay_rate_limited")
                 return (False,
-                        f"远端执行端 {target.node} 的中转服务返回临时错误 HTTP {exc.code}，这一轮没有开始；将自动重试或可稍后手动重试。",
+                        f"远端执行端 {target.node} 的中转服务返回临时错误 HTTP {exc.code}，这一轮没有开始；系统将自动重试，也可以稍后手动重试。",
                         "remote_relay_transient")
             invalidate_probe_cache(target)
             return (False,
@@ -451,8 +503,12 @@ def _probe_online_impl(
                 continue
             invalidate_probe_cache(target)
             reason = getattr(exc, "reason", exc)
+            if _is_timeout_error(exc):
+                return (False,
+                        f"连接远端执行端 {target.node} 的中转服务超时（{reason}），这一轮没有开始；系统将自动重试，也可以稍后手动重试。",
+                        "remote_relay_transient")
             return (False,
-                    f"无法连上远端执行端 {target.node} 的中转服务（{reason}），这一轮没有开始；请检查网络后重试。",
+                    f"无法连上远端执行端 {target.node} 的中转服务（{reason}），这一轮没有开始；系统将自动重试，也可以稍后手动重试。",
                     "remote_relay_transient")
 
     nodes = data.get("nodes") if isinstance(data, dict) else None
@@ -473,13 +529,13 @@ def _probe_online_impl(
             seen = f"（最后在线：{age}）" if age else ""
             return (False,
                     (f"远端执行端 {target.node} 当前离线{seen}，这一轮没有开始；"
-                     "请先确认远端执行端已启动后点「继续」重试。"),
-                    "workdir_missing")
+                     "请先确认远端执行端已启动后点「现在重试」或发「继续」。"),
+                    "remote_offline")
     invalidate_probe_cache(target)
     return (False,
             (f"远端执行端 {target.node} 尚未上线（中转未收到心跳），这一轮没有开始；"
-             "请先确认远端执行端已启动后点「继续」重试。"),
-            "workdir_missing")
+             "请先确认远端执行端已启动后点「现在重试」或发「继续」。"),
+            "remote_offline")
 
 
 def probe_online(
@@ -488,7 +544,7 @@ def probe_online(
     timeout: float = PROBE_SECONDS,
     retry_delays: tuple[float, ...] = PROBE_RETRY_DELAYS,
 ) -> tuple[bool, str]:
-    """Check whether ``target.node`` is online on its relay. Retries transient TLS/read/5xx glitches. Never logs or returns secrets."""
+    """Check whether ``target.node`` is online on its relay. Retries transient TLS/read/429/5xx glitches. Never logs or returns secrets."""
     ok, reason, _code = _probe_online_impl(target, timeout=timeout, retry_delays=retry_delays)
     return ok, reason
 
@@ -505,7 +561,7 @@ def probe_online_detail(
     """Return ``(ok, reason, error_code)``; respects test patches on ``probe_online`` for backwards compatibility."""
     if probe_online is not _DEFAULT_PROBE_ONLINE:
         ok, reason = probe_online(target)
-        return ok, reason, "" if ok else "workdir_missing"
+        return ok, reason, "" if ok else classify_probe_error(reason)
     return _probe_online_impl(target, timeout=timeout, retry_delays=retry_delays)
 
 

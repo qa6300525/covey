@@ -164,6 +164,18 @@ class UncertainWriteError(RuntimeError):
     """Raised when a non-idempotent remote write/exec submission outcome is unknown (never auto-retried)."""
 
 
+def _retry_after_seconds(raw: str | None, default_delay: float, *, max_delay: float = 5.0) -> float:
+    if raw is None:
+        return default_delay
+    try:
+        sec = float(str(raw).strip())
+    except (TypeError, ValueError):
+        return default_delay
+    if sec <= 0:
+        return default_delay
+    return min(max(default_delay, sec), max_delay)
+
+
 def is_read_only_tool(tool: str) -> bool:
     return tool in READ_ONLY_TOOLS
 
@@ -349,6 +361,12 @@ class KeepAlivePool:
                 if 200 <= status < 300:
                     return json.loads(raw.decode("utf-8") or "{}")
                 detail = raw.decode("utf-8", errors="replace")[:400]
+                if status == 429:
+                    if idempotent and attempt < effective_retries:
+                        attempt += 1
+                        time.sleep(_retry_after_seconds(resp.getheader("Retry-After"), 0.5 * attempt))
+                        continue
+                    raise RuntimeError(f"Relay 中转限流（HTTP 429），请稍后重试: {detail}") from None
                 if status >= 500:
                     if idempotent and attempt < effective_retries:
                         attempt += 1
@@ -375,7 +393,16 @@ class KeepAlivePool:
                 if not idempotent:
                     raise UncertainWriteError(f"Relay 网络断连（状态不明，已禁止自动重试）: {exc}") from None
                 raise RuntimeError(f"Relay 网络错误: {exc}") from None
-            except (http.client.HTTPException, TimeoutError, OSError) as exc:
+            except TimeoutError as exc:
+                self._safe_close(conn)
+                if idempotent and attempt < effective_retries:
+                    attempt += 1
+                    time.sleep(0.5 * attempt)
+                    continue
+                if not idempotent:
+                    raise UncertainWriteError(f"Relay 中转请求超时（状态不明，已禁止自动重试）: {exc}") from None
+                raise TimeoutError(f"Relay 中转请求超时: {exc}") from None
+            except (http.client.HTTPException, OSError) as exc:
                 self._safe_close(conn)
                 if idempotent and attempt < effective_retries:
                     attempt += 1
@@ -424,6 +451,12 @@ def _urllib_json(
                 detail = exc.read().decode("utf-8", errors="replace")[:400]
             except Exception:
                 pass
+            if exc.code == 429:
+                if idempotent and attempt < effective_retries:
+                    hdr = exc.headers.get("Retry-After") if exc.headers is not None else None
+                    time.sleep(_retry_after_seconds(hdr, 0.5 * (attempt + 1)))
+                    continue
+                raise RuntimeError(f"Relay 中转限流（HTTP 429），请稍后重试: {detail}") from None
             if exc.code >= 500:
                 if idempotent and attempt < effective_retries:
                     time.sleep(0.5 * (attempt + 1))
@@ -437,8 +470,13 @@ def _urllib_json(
                 time.sleep(0.5 * (attempt + 1))
                 continue
             reason = getattr(exc, "reason", exc)
+            is_timeout = isinstance(exc, TimeoutError) or isinstance(reason, TimeoutError) or "timed out" in str(reason).lower()
             if not idempotent:
+                if is_timeout:
+                    raise UncertainWriteError(f"Relay 中转请求超时（状态不明，已禁止自动重试）: {reason}") from None
                 raise UncertainWriteError(f"Relay 网络异常（状态不明，已禁止自动重试）: {reason}") from None
+            if is_timeout:
+                raise TimeoutError(f"Relay 中转请求超时: {reason}") from None
             raise RuntimeError(f"Relay 网络错误: {reason}") from None
     raise RuntimeError(f"Relay 网络错误: {last_err}")
 

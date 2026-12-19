@@ -153,6 +153,58 @@ class ViewTest(unittest.TestCase):
                                                                      failure.SWITCH_MODEL)],
                          ["现在重试", "看原因", "拆小再试", "换个模型"])
 
+    def test_remote_errors_and_workdir_missing_surface_detail_without_incomplete_status(self):
+        from covey.app import web_turns
+        from covey.core.result import INCOMPLETE_STATUS, STATUS_MESSAGES
+
+        cases = [
+            (
+                "remote_offline",
+                "远端执行端 mac 当前离线（最后在线：5 分钟前），这一轮没有开始；请先确认远端执行端已启动后点「现在重试」或发「继续」。",
+                "远端执行端当前离线",
+                ["retry", "diagnose"],
+            ),
+            (
+                "remote_relay_rate_limited",
+                "远端执行端 mac 的中转服务触发限流（HTTP 429），这一轮没有开始；系统将自动重试，也可以稍后手动重试。",
+                "限流（HTTP 429）",
+                ["retry", "diagnose"],
+            ),
+            (
+                "remote_relay_transient",
+                "连接远端执行端 mac 的中转服务超时（timed out），这一轮没有开始；系统将自动重试，也可以稍后手动重试。",
+                "临时抖动",
+                ["retry", "diagnose"],
+            ),
+            (
+                "workdir_missing",
+                "远端执行目标 mac 的中转配置无法读取（FileNotFoundError），这一轮没有开始；不会回退到本机执行。",
+                "工作目录不在了",
+                ["continue"],
+            ),
+        ]
+        for code, detail_text, title_hint, expected_actions in cases:
+            with self.subTest(code=code):
+                self.assertIn(code, STATUS_MESSAGES)
+                self.assertNotEqual(STATUS_MESSAGES[code], INCOMPLETE_STATUS)
+                self.assertNotIn("原生会话不可续接", STATUS_MESSAGES[code])
+                record = failed(
+                    failure_code=code,
+                    status_message=STATUS_MESSAGES[code],
+                    failure_detail=detail_text,
+                )
+                view = failure.failure_view(record)
+                self.assertIsNotNone(view)
+                self.assertIn(title_hint, view["title"])
+                self.assertEqual(view["actions"], expected_actions)
+                self.assertIn(detail_text.rstrip("。"), view["detail"])
+                self.assertNotIn("原生会话不可续接", view["title"])
+                self.assertNotIn("原生会话不可续接", view["detail"])
+                web_fail = web_turns.failure_of(record)
+                self.assertIsNotNone(web_fail)
+                self.assertEqual(web_fail["title"], view["title"])
+                self.assertIn(detail_text.rstrip("。"), web_fail["detail"])
+
     def test_the_follow_ups_say_what_the_owner_asked_for(self):
         record = failed(failure_code="timeout")
         view = failure.failure_view(record)

@@ -361,7 +361,7 @@ class ClaudeRemoteExecCoreTest(unittest.TestCase):
                 refusal = backend.start_refusal(ctx)
                 self.assertIsNotNone(refusal)
                 assert refusal is not None
-                self.assertEqual(refusal[0], "workdir_missing")
+                self.assertEqual(refusal[0], "remote_offline")
                 self.assertIn("离线", refusal[1])
         finally:
             server.shutdown()

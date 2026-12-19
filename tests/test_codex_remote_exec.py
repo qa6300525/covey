@@ -195,12 +195,12 @@ class CodexRemoteExecTest(unittest.TestCase):
             self.assertEqual(ref, ("workdir_missing", "CLI 门禁未通过", 0.0))
             spy_probe.assert_not_called()
 
-        # 4) Offline node -> refuse
+        # 4) Offline node -> refuse as remote_offline (not workdir_missing)
         with mock.patch.dict(os.environ, env_ok, clear=False), \
              mock.patch.object(remote_exec, "check_cli_gate", return_value=""), \
              mock.patch.object(exec_targets, "probe_online", return_value=(False, "节点离线")):
             ref = backend.start_refusal(ctx)
-            self.assertEqual(ref, ("workdir_missing", "节点离线", 0.0))
+            self.assertEqual(ref, ("remote_offline", "节点离线", 0.0))
 
         # 5) All checks pass -> None
         with mock.patch.dict(os.environ, env_ok, clear=False), \

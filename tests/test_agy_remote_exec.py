@@ -256,7 +256,7 @@ class RemoteStartRefusalAndHomesTest(unittest.TestCase):
                 refused = backend.start_refusal(ctx)
                 self.assertIsNotNone(refused)
                 assert refused is not None
-                self.assertEqual(refused[0], "workdir_missing")
+                self.assertEqual(refused[0], "remote_offline")
                 self.assertIn("离线", refused[1])
                 self.assertIn("5 分钟前", refused[1])
 
@@ -268,6 +268,7 @@ class RemoteStartRefusalAndHomesTest(unittest.TestCase):
                 refused2 = backend.start_refusal(ctx)
                 self.assertIsNotNone(refused2)
                 assert refused2 is not None
+                self.assertEqual(refused2[0], "remote_offline")
                 self.assertIn("尚未上线", refused2[1])
         finally:
             srv.shutdown()

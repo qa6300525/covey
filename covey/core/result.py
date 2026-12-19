@@ -21,7 +21,7 @@ ERROR_CODES = frozenset({"", "child_error", "child_aborted", "child_unknown", "s
     "max_turns", "budget_exceeded", "authentication_error", "rate_limited", "workspace_routing_timeout",
     "workdir_missing", "background_timeout", "quota_exhausted", "model_blocked", "redaction_failed",
     "read_only_refused", "server_fault", "region_blocked", "model_unavailable", "keychain_unavailable",
-    "remote_relay_transient"}) | POLICY_CODES
+    "remote_relay_transient", "remote_offline", "remote_relay_rate_limited"}) | POLICY_CODES
 
 
 # What the user can do next, where a failure has a clear way on. The plain words replace
@@ -58,8 +58,16 @@ RECOVERY = {
     "keychain_unavailable": ("本轮没有产出回复。\n\n**怎么继续**\n"
                              "- 本机 macOS 钥匙串会话已失效或处于锁定状态，导致暂时读不到本地登录凭据（并非账号退出登录）。\n"
                              "- 解锁本机桌面后，服务管理器会在空闲时自动重启恢复，届时直接点“现在重试”或发“继续”即可。"),
+    "workdir_missing": ("本轮尚未开始，系统不会自动重试。\n\n**怎么继续**\n"
+                        "- 确认工作目录存在（或远端执行配置/密钥无误）后，点“检查并继续”或在本话题发“继续”。\n"
+                        "- 如目录已迁移或删除，可在主聊天新开话题选择其他工作目录。"),
+    "remote_offline": ("本轮尚未开始，系统不会自动重试。\n\n**怎么继续**\n"
+                       "- 先检查远端执行端（如 Mac 执行端）是否开机、联网且心跳进程正在运行。\n"
+                       "- 确认恢复在线后，直接点“现在重试”或在本话题发“继续”即可。"),
     "remote_relay_transient": ("本轮尚未开始。\n\n**怎么继续**\n"
-                               "- 远端执行中转服务出现瞬时网络或网关抖动，系统会自动重试；也可以直接点“现在重试”。"),
+                               "- 远端执行中转服务出现瞬时网络、超时或网关抖动，系统会自动重试；也可以直接点“现在重试”。"),
+    "remote_relay_rate_limited": ("本轮尚未开始。\n\n**怎么继续**\n"
+                                  "- 远端执行中转服务触发限流（HTTP 429），系统会在短暂退避后自动重试；也可以稍后点“现在重试”。"),
 }
 RECOVERY_DEFAULT = ("这一轮没有可以发出的回复。需要继续时，在本话题再发一条消息（例如“继续”）：会开一个新会话，"
                     "带上本话题最近的对话接着做。")
@@ -100,7 +108,10 @@ STATUS_MESSAGES = {
     "policy_refusal": "模型服务的安全审查拒了这一轮，本轮没有产出回复",
     "model_unavailable": "所选模型在当前账号里用不了，本轮没有产出回复",
     "keychain_unavailable": "本机 macOS 钥匙串会话失效或已锁定，暂时读不到本地凭据，本轮没有产出回复",
+    "workdir_missing": "本话题的工作目录不存在或未就绪，本轮尚未开始",
+    "remote_offline": "远端执行端当前离线，本轮尚未开始",
     "remote_relay_transient": "远端执行中转服务临时抖动，本轮尚未开始",
+    "remote_relay_rate_limited": "远端执行中转服务限流（HTTP 429），本轮尚未开始",
 }
 INCOMPLETE_STATUS = "本轮执行未全部完成，原生会话不可续接"
 # The detail after a failure's label (ExecutionOutcome.summary: Claude Code and the failure card), by error
@@ -139,7 +150,9 @@ DETAILS = {
     "read_only_refused": "这个群的群成员只读，这个 Harness 做不到只读，后端没有启动。",
     "region_blocked": "模型服务拒绝了当前网络出口地区（User location is not supported），请换模型或检查代理出口。",
     "keychain_unavailable": "本机 macOS 钥匙串会话失效或已锁定，暂时读不到本地登录凭据（不是账号过期）。",
-    "remote_relay_transient": "连接远端执行端中转服务发生瞬时网络/TLS/5xx 波动，后端尚未启动，可安全重试。",
+    "remote_offline": "远端执行端当前离线或尚未上线，后端没有启动。请先确认远端执行端在线并恢复心跳后，再点“现在重试”或发“继续”。",
+    "remote_relay_transient": "连接远端执行端中转服务发生瞬时超时/网络/TLS/5xx 波动，后端尚未启动，可安全重试。",
+    "remote_relay_rate_limited": "远端执行中转服务触发限流（HTTP 429），后端尚未启动，可稍后自动或手动重试。",
 }
 # The whole failure text of Codex, Pi and dsh by error code (core/reply_state.failure_text), the Harness that
 # failed named by {label}. The same codes are worded twice for now, in DETAILS and here.
@@ -162,7 +175,10 @@ FAILURES = {
     "cancelled": "{label} 本轮任务已停止，原生会话不可续接。",
     "timeout": "{label} 本轮任务已超时，原生会话不可续接。",
     "keychain_unavailable": "{label} 所在进程的本机钥匙串会话失效，暂时读不到本地登录凭据，请等待自动恢复或重试。",
+    "workdir_missing": "{label} 本话题的工作目录不存在或未就绪，本轮尚未开始。",
+    "remote_offline": "{label} 远端执行端当前离线或尚未上线，本轮尚未开始，请确认远端在线后重试。",
     "remote_relay_transient": "{label} 远端执行中转服务临时抖动，本轮尚未开始，可稍后重试。",
+    "remote_relay_rate_limited": "{label} 远端执行中转服务限流（HTTP 429），本轮尚未开始，可稍后重试。",
 }
 
 
