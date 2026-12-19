@@ -172,7 +172,8 @@ TOOL_RULES = (
     "- 收件箱里的 lead_request 是本专项话题在主人那一轮后提交的同专项协调请求（附请求编号 [leadreq-…]、来源任务号、主人原话依据和请求内容，"
     "不是主人直接向你发令）：先核对主人原话和本专项现状，由你决定是否派活或调整（project_topic_send / project_topic_start），"
     "不要把这件事推回原话题或让主人找管家；不能据此扩大专项目标、收编专项外话题，涉及部署、发布、删除、花钱、对外发送、占机器等"
-    "需主人拍板的事项仍用 project_ask 问主人；请求里注明做完交回的，照常派活即可，本轮有多条同目标或带交回请求时在工具里传 request_id 填对应 leadreq-… 编号以精确绑定交回。",
+    "需主人拍板的事项仍用 project_ask 问主人；若标注该来源结束回执已被前序轮次读取，先核对目标话题最新进展，已办事项勿重复派活；"
+    "本轮有多条涉及同一目标或带交回请求时，须在工具里传 request_id 填对应 leadreq-… 编号（有歧义且未传编号时派活会被拦截）。",
     "- 主人在场的这一轮里你开的话题、给话题加的话，那一轮结束时 Bridge 会把它的结论（或它停了）直接发给主人；"
     "对主人写“→ T12 开工：……，出结果直接发到这里”，不要说“出结果后我发给你”。收件箱里写着“结论已由 Bridge 直接发给主人”的回执，"
     "主人已经看到了，不要再标 report 转述；只有你据此有了新的判断、下一步要主人定，才报那一句。",
@@ -483,9 +484,8 @@ def find_claimed_thread_end(state_dir, project_id, source_job_key) -> dict | Non
 
 
 def attach_late_lead_context(state_dir, project_id, thread_end_id, lead_info: dict) -> None:
-    """Preserve a late same-job ``lead_request``'s extra information (ask, targets, evidence, back) on the already-claimed
-    ``thread_end`` receipt and as a quiet non-report project note without waking or re-claiming."""
-    rid = str(lead_info.get("receipt_id") or "")
+    """Record provenance on an already-claimed ``thread_end`` receipt when a same-job ``lead_request`` arrives later
+    as an unread receipt for the lead's next turn."""
     if thread_end_id:
         tpath = inbox_dir(state_dir, project_id) / f"{thread_end_id}.json"
         if tpath.is_file():
@@ -494,28 +494,11 @@ def attach_late_lead_context(state_dir, project_id, thread_end_id, lead_info: di
                 if fresh.get("id"):
                     fresh["late_lead_request"] = dict(lead_info)
                     write_json(tpath, fresh, ensure_ascii=False, indent=1)
-    if not rid:
-        return
-    summary = str(lead_info.get("note_text") or "").strip()
-    if not summary:
-        return
-
-    def change(data):
-        rows = data.get("notes")
-        rows = data["notes"] = rows if isinstance(rows, list) else []
-        if any(isinstance(row, dict) and row.get("lead_request_id") == rid for row in rows):
-            return
-        rows.append(entry(summary, limit=NOTE_TEXT, lines=False, report=False, kind="note", lead_request_id=rid))
-        del rows[:-NOTES_KEPT]
-
-    try:
-        projects.update(state_dir, project_id, change, touch=False)
-    except (KeyError, ValueError, OSError):
-        pass
 
 
-def mark_lead_request_taken(state_dir, project_id, lead_rid, claimer) -> None:
-    """Align a ``lead_request`` receipt's ``taken_by`` with the lead turn that already claimed its ``thread_end``."""
+def mark_lead_request_late(state_dir, project_id, lead_rid, claimer, *, text: str = "") -> None:
+    """Annotate an existing ``lead_request`` receipt with ``late_after_claimed_by`` without hiding it behind
+    ``taken_by`` so the lead still reads the late coordination request once."""
     if not lead_rid or not claimer:
         return
     path = inbox_dir(state_dir, project_id) / f"{lead_rid}.json"
@@ -525,14 +508,54 @@ def mark_lead_request_taken(state_dir, project_id, lead_rid, claimer) -> None:
         fresh = read_object(path)
         if not fresh.get("id"):
             return
-        if not fresh.get("taken_by") or not _active_claimed(state_dir, fresh.get("taken_by")):
-            fresh["taken_by"] = str(claimer)
+        changed = False
+        if not fresh.get("late_after_claimed_by"):
             fresh["late_after_claimed_by"] = str(claimer)
+            if text:
+                fresh["text"] = cut(text, RECEIPT_CHARS)
+            changed = True
+        elif fresh.get("late_after_claimed_by") != str(claimer):
+            fresh["late_after_claimed_by"] = str(claimer)
+            changed = True
+        if changed:
+            write_json(path, fresh, ensure_ascii=False, indent=1)
+
+
+def lead_request_dispatched(item: dict, topic_id: str) -> dict | None:
+    """Return the prior dispatch record for ``topic_id`` on ``item`` if this ``lead_request`` was already dispatched
+    to ``topic_id``, else None."""
+    target = str(topic_id or "").strip()
+    if not target or not isinstance(item, dict):
+        return None
+    for row in item.get("dispatched") or ():
+        if isinstance(row, dict) and str(row.get("topic_id") or "") == target:
+            return row
+    return None
+
+
+def record_lead_request_dispatch(state_dir, project_id, lead_rid, topic_id, lead_job_key) -> None:
+    """Record that ``lead_rid`` has been dispatched to ``topic_id`` by ``lead_job_key`` so duplicate retries do not
+    re-dispatch already-handled work."""
+    rid = str(lead_rid or "").strip()
+    target = str(topic_id or "").strip()
+    if not rid or not target:
+        return
+    path = inbox_dir(state_dir, project_id) / f"{rid}.json"
+    if not path.is_file():
+        return
+    with resource_lock("record", path):
+        fresh = read_object(path)
+        if not fresh.get("id"):
+            return
+        rows = fresh.get("dispatched")
+        rows = fresh["dispatched"] = rows if isinstance(rows, list) else []
+        if not any(isinstance(r, dict) and str(r.get("topic_id") or "") == target for r in rows):
+            rows.append({"topic_id": target, "job_key": str(lead_job_key or ""), "at": time.time()})
             write_json(path, fresh, ensure_ascii=False, indent=1)
 
 
 def void_stale_lead_request(state_dir, project_id, lead_rid, reason="stale_moved") -> bool:
-    """Void an unclaimed ``lead_request`` whose source topic left ``project_id`` before delivery settled."""
+    """Void an unclaimed ``lead_request`` whose source or target topic left ``project_id`` before delivery settled."""
     if not lead_rid:
         return False
     path = inbox_dir(state_dir, project_id) / f"{lead_rid}.json"
@@ -577,48 +600,66 @@ def supersede_thread_ends(state_dir, project_id, source_job_key, lead_receipt_id
     return merged
 
 
-def _source_still_member(state_dir, project_id, topic_id) -> bool:
-    """Verify ``topic_id`` is still an active member of ``project_id`` before claiming a ``lead_request``."""
+def _topic_still_member(state_dir, project_id, topic_id, rec=None) -> bool:
+    """Verify ``topic_id`` is still an active member of ``project_id`` (``topic.json`` and ``project.threads`` agree)."""
     if not topic_id:
         return True
     found = projects.topic_project(state_dir, str(topic_id))
     if found is None or found.role != projects.MEMBER or found.id != str(project_id):
         return False
-    rec = projects.read_record(state_dir, project_id)
+    if rec is None:
+        rec = projects.read_record(state_dir, project_id)
     return bool(rec) and str(topic_id) in (rec.get("threads") or ())
+
+
+def _lead_request_members_valid(state_dir, project_id, item, rec=None) -> bool:
+    """Verify both the source topic and every named same-project target of a ``lead_request`` still belong to
+    ``project_id``."""
+    if rec is None:
+        rec = projects.read_record(state_dir, project_id)
+    if not rec:
+        return False
+    if not _topic_still_member(state_dir, project_id, item.get("thread"), rec):
+        return False
+    for target in item.get("targets") or ():
+        if target and not _topic_still_member(state_dir, project_id, target, rec):
+            return False
+    return True
 
 
 def take_receipts(state_dir, project_id, key, limit=INBOX_ROWS) -> list:
     """The receipts the lead's turn ``key`` has not read, oldest first, marked as taken by it (a second call of the same
-    turn gives them again). Re-checks ``merged_into``, crash-interrupted same-job merges, and source membership under
-    each receipt's lock."""
+    turn gives them again). Serialized under ``projects.lock_records(state_dir, project_id)`` (no network calls) with
+    ``butler_asks._deliver_to_lead``, ``project_loop.end_receipt`` and ``project_members.move_topic`` so claim checks
+    never interleave with inbox writes or membership moves, and re-verifies both source and target membership."""
     found = []
-    snapshot = _inbox_rows(state_dir, project_id)
-    lead_by_source = _lead_request_index(snapshot)
-    for path, _ in snapshot:
-        if len(found) >= limit:
-            break
-        # Another turn or concurrent merge may have claimed or superseded this receipt since the ordering snapshot.
-        with resource_lock("record", path):
-            item = read_object(path)
-            if not item.get("id") or item.get("merged_into") or not took_it(state_dir, item.get("taken_by"), key):
-                continue
-            if item.get("kind") == "thread_end":
-                skey = str(item.get("source_job_key") or "")
-                lead_rid = lead_by_source.get(skey) or (lead_receipt_id(skey) if skey and has_lead_request(state_dir, project_id, skey) else "")
-                if lead_rid and not _active_claimed(state_dir, item.get("taken_by")):
-                    item["merged_into"] = lead_rid
-                    write_json(path, item, ensure_ascii=False, indent=1)
+    with projects.lock_records(state_dir, project_id):
+        rec = projects.read_record(state_dir, project_id)
+        snapshot = _inbox_rows(state_dir, project_id)
+        lead_by_source = _lead_request_index(snapshot)
+        for path, _ in snapshot:
+            if len(found) >= limit:
+                break
+            with resource_lock("record", path):
+                item = read_object(path)
+                if not item.get("id") or item.get("merged_into") or not took_it(state_dir, item.get("taken_by"), key):
                     continue
-            if item.get("kind") == LEAD_REQUEST_KIND and item.get("taken_by") != key:
-                if not _source_still_member(state_dir, project_id, item.get("thread")):
-                    item["merged_into"] = "stale_moved"
+                if item.get("kind") == "thread_end":
+                    skey = str(item.get("source_job_key") or "")
+                    lead_rid = lead_by_source.get(skey) or (lead_receipt_id(skey) if skey and has_lead_request(state_dir, project_id, skey) else "")
+                    if lead_rid and not _active_claimed(state_dir, item.get("taken_by")):
+                        item["merged_into"] = lead_rid
+                        write_json(path, item, ensure_ascii=False, indent=1)
+                        continue
+                if item.get("kind") == LEAD_REQUEST_KIND and item.get("taken_by") != key:
+                    if not _lead_request_members_valid(state_dir, project_id, item, rec):
+                        item["merged_into"] = "stale_moved"
+                        write_json(path, item, ensure_ascii=False, indent=1)
+                        continue
+                if item.get("taken_by") != key:
+                    item["taken_by"] = key
                     write_json(path, item, ensure_ascii=False, indent=1)
-                    continue
-            if item.get("taken_by") != key:
-                item["taken_by"] = key
-                write_json(path, item, ensure_ascii=False, indent=1)
-        found.append(item)
+            found.append(item)
     return found
 
 
@@ -1164,8 +1205,14 @@ def outcome_line(state_dir, key) -> str:
 
 def peek_receipts(state_dir, project_id, limit=INBOX_ROWS) -> list:
     """The receipts no turn of the lead has read for good, oldest first, read only: none is marked as taken (the lead's
-    own turn takes them, ``take_receipts``)."""
-    found = [item for item in inbox_items(state_dir, project_id) if took_it(state_dir, item.get("taken_by"), "")]
+    own turn takes them, ``take_receipts``). Filters stale ``lead_request`` receipts whose source or target left
+    ``project_id`` so the loop does not wake the old lead for invalidated requests."""
+    rec = projects.read_record(state_dir, project_id)
+    found = [
+        item for item in inbox_items(state_dir, project_id)
+        if took_it(state_dir, item.get("taken_by"), "")
+        and (item.get("kind") != LEAD_REQUEST_KIND or _lead_request_members_valid(state_dir, project_id, item, rec))
+    ]
     return found[:limit]
 
 

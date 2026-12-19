@@ -193,7 +193,80 @@ def _topic_in_project(state: Path, pid: str, topic_id: str) -> bool:
     return bool(rec) and str(topic_id) in (rec.get("threads") or ())
 
 
-def link_lead_back(env, pid, request, topic_id, *, text, after=None) -> str:
+def _resolve_lead_request_for_dispatch(state: Path, pid: str, request, topic_id: str | None) -> tuple[dict | None, str]:
+    """Validate and resolve a taken ``lead_request`` BEFORE dispatching ``project_topic_send`` / ``project_topic_start``.
+    Rejects ambiguous multi-request dispatches, unknown/mismatched ``request_id``, stale source/target membership, and
+    duplicate re-dispatches of the same ``lead_request`` to the same target before any job is enqueued."""
+    job_key = str(getattr(request, "job_key", "") or "")
+    args = getattr(request, "args", None) or {}
+    req_id = str(args.get("request_id") or "").strip()
+    if not job_key:
+        if req_id:
+            return None, f"未派活：本轮未领取协调请求 {req_id}，请核对收件箱中的 leadreq- 编号后重试。"
+        return None, ""
+    all_reqs = [
+        item for item in project_lead.taken_receipts(state, pid, job_key)
+        if item.get("kind") == project_lead.LEAD_REQUEST_KIND and item.get("thread")
+    ]
+    if req_id:
+        chosen = next((item for item in all_reqs if str(item.get("id") or "") == req_id), None)
+        if chosen is None:
+            return None, f"未派活：本轮未领取协调请求 {req_id}，请核对收件箱中的 leadreq- 编号后重试。"
+        integrator = str(chosen.get("thread") or "")
+        if not _topic_in_project(state, pid, integrator):
+            return None, f"未派活：协调请求 {req_id} 的发起话题已不在当前专项内。"
+        targets = [str(t) for t in (chosen.get("targets") or ()) if t]
+        if any(not _topic_in_project(state, pid, t) for t in targets):
+            return None, f"未派活：协调请求 {req_id} 涉及的目标话题归属已变更，请先核对专项成员。"
+        if topic_id:
+            if integrator == topic_id:
+                return None, f"未派活：协调请求 {req_id} 的目标话题与发起话题相同。"
+            if targets and topic_id not in targets:
+                return None, f"未派活：协调请求 {req_id} 指定的目标不包含当前派活话题。"
+            if not _topic_in_project(state, pid, topic_id):
+                return None, "未派活：目标话题已不在当前专项内。"
+            if project_lead.lead_request_dispatched(chosen, topic_id) is not None:
+                return None, f"未重复派活：协调请求 {req_id} 已向该目标派过任务，请勿重复派活。"
+        return chosen, ""
+
+    if not all_reqs:
+        return None, ""
+    if topic_id:
+        candidates = [
+            item for item in all_reqs
+            if str(item.get("thread") or "") != topic_id
+            and (topic_id in (item.get("targets") or ()) or not item.get("targets"))
+        ]
+        if not candidates:
+            return None, ""
+        if len(candidates) > 1:
+            ids = "、".join(str(item.get("id") or "?") for item in candidates)
+            return None, f"未派活：本轮有多条涉及该目标的协调请求（{ids}）存在歧义，请补传 request_id 指定响应哪条请求后重试。"
+        chosen = candidates[0]
+        if project_lead.lead_request_dispatched(chosen, topic_id) is not None:
+            return None, f"未重复派活：协调请求 {chosen.get('id')} 已向该目标派过任务，请勿重复派活。"
+        integrator = str(chosen.get("thread") or "")
+        targets = [str(t) for t in (chosen.get("targets") or ()) if t]
+        if not _topic_in_project(state, pid, integrator) or any(not _topic_in_project(state, pid, t) for t in targets):
+            if topic_id in targets:
+                return None, f"未派活：协调请求 {chosen.get('id')} 涉及的话题归属已变更，请先核对专项成员。"
+            return None, ""
+        return chosen, ""
+
+    # Opening a brand-new topic without request_id: only untargeted requests can match.
+    candidates = [item for item in all_reqs if not item.get("targets")]
+    if len(candidates) > 1 and any(item.get("back") is True for item in candidates):
+        ids = "、".join(str(item.get("id") or "?") for item in candidates)
+        return None, f"未开新话题：本轮有多条未指定目标的协调请求（{ids}）存在歧义，请补传 request_id 指定响应哪条请求后重试。"
+    if len(candidates) == 1:
+        chosen = candidates[0]
+        if not _topic_in_project(state, pid, str(chosen.get("thread") or "")):
+            return None, ""
+        return chosen, ""
+    return None, ""
+
+
+def link_lead_back(env, pid, request, topic_id, *, text, after=None, chosen=None) -> str:
     """交回 for a same-project ``lead_request`` with ``back=True`` (when 协作 is on): binds the member topic opened or
     dispatched by this lead turn back to the requesting member topic ONLY when unambiguously matched (preferring
     explicit ``request_id``, never filtering by ``back`` first or guessing across multiple requests to the same target),
@@ -203,44 +276,47 @@ def link_lead_back(env, pid, request, topic_id, *, text, after=None) -> str:
         return ""
     state = Path(env.state_dir)
     chat = env.chat()
-    all_reqs = [
-        item for item in project_lead.taken_receipts(state, pid, str(request.job_key))
-        if item.get("kind") == project_lead.LEAD_REQUEST_KIND and item.get("thread")
-    ]
-    if not all_reqs:
-        return ""
-    args = getattr(request, "args", None) or {}
-    req_id = str(args.get("request_id") or "").strip()
-    if req_id:
-        chosen = next((item for item in all_reqs if str(item.get("id") or "") == req_id), None)
-        if chosen is None:
-            return f"未自动绑定交回：本轮未领取协调请求 {req_id}，请核对收件箱中的 leadreq- 编号"
-        if chosen.get("back") is not True:
-            return ""
-        if str(chosen.get("thread") or "") == topic_id:
-            return "未自动绑定交回：目标话题与发起话题相同"
-        targets = list(chosen.get("targets") or ())
-        if targets and topic_id not in targets:
-            return f"未自动绑定交回：请求 {req_id} 指定的目标不包含当前派活话题"
-    else:
-        # Match against ALL taken lead_requests (including back=False) so a non-back request to the same target
-        # never misattributes hand_back to an unrelated back=True request, and a targeted request never attaches
-        # to an unrelated newly-started/other topic.
-        candidates = [
-            item for item in all_reqs
-            if str(item.get("thread") or "") != topic_id
-            and (topic_id in (item.get("targets") or ()) or not item.get("targets"))
+    if chosen is None:
+        all_reqs = [
+            item for item in project_lead.taken_receipts(state, pid, str(request.job_key))
+            if item.get("kind") == project_lead.LEAD_REQUEST_KIND and item.get("thread")
         ]
-        if not candidates:
+        if not all_reqs:
             return ""
-        if len(candidates) > 1:
-            if any(item.get("back") is True for item in candidates):
-                ids = "、".join(str(item.get("id") or "?") for item in candidates)
-                return f"未自动绑定交回：本轮有多条涉及该目标的协调请求（{ids}）存在歧义，请在派活时传 request_id 明确指定"
-            return ""
-        chosen = candidates[0]
-        if chosen.get("back") is not True:
-            return ""
+        args = getattr(request, "args", None) or {}
+        req_id = str(args.get("request_id") or "").strip()
+        if req_id:
+            chosen = next((item for item in all_reqs if str(item.get("id") or "") == req_id), None)
+            if chosen is None:
+                return f"未自动绑定交回：本轮未领取协调请求 {req_id}，请核对收件箱中的 leadreq- 编号"
+            if chosen.get("back") is not True:
+                return ""
+            if str(chosen.get("thread") or "") == topic_id:
+                return "未自动绑定交回：目标话题与发起话题相同"
+            targets = list(chosen.get("targets") or ())
+            if targets and topic_id not in targets:
+                return f"未自动绑定交回：请求 {req_id} 指定的目标不包含当前派活话题"
+        else:
+            # Match against ALL taken lead_requests (including back=False) so a non-back request to the same target
+            # never misattributes hand_back to an unrelated back=True request, and a targeted request never attaches
+            # to an unrelated newly-started/other topic.
+            candidates = [
+                item for item in all_reqs
+                if str(item.get("thread") or "") != topic_id
+                and (topic_id in (item.get("targets") or ()) or not item.get("targets"))
+            ]
+            if not candidates:
+                return ""
+            if len(candidates) > 1:
+                if any(item.get("back") is True for item in candidates):
+                    ids = "、".join(str(item.get("id") or "?") for item in candidates)
+                    return f"未自动绑定交回：本轮有多条涉及该目标的协调请求（{ids}）存在歧义，请在派活时传 request_id 明确指定"
+                return ""
+            chosen = candidates[0]
+            if chosen.get("back") is not True:
+                return ""
+    elif chosen.get("back") is not True:
+        return ""
 
     integrator = str(chosen.get("thread") or "")
     root_msg = str(chosen.get("source_message_id") or "")
@@ -283,13 +359,23 @@ def link_lead_back(env, pid, request, topic_id, *, text, after=None) -> str:
 def project_topic_start(env, request):
     pid, record = lead(env, request)
     active(record, "开新话题")
+    state = Path(env.state_dir)
+    chosen_req, req_err = _resolve_lead_request_for_dispatch(state, pid, request, None)
+    if req_err:
+        return reply(False, req_err)
     args = {**request.args, "user_requested": request.args.get("user_requested") is True}
     answer = butler_topics.topic_start(env, dataclasses.replace(request, args=args))
     topic = answer.get("data", {}).get("topic_id")
     if topic:
         projects.add_member(env.state_dir, pid, topic)  # Again for a request that ran before: once only.
         acted(env, pid, request, "start")
-        back_note = link_lead_back(env, pid, request, topic, text=str(request.args.get("prompt") or ""), after=0)
+        if chosen_req is not None:
+            project_lead.record_lead_request_dispatch(
+                state, pid, str(chosen_req.get("id") or ""), topic, str(request.job_key or ""),
+            )
+        back_note = link_lead_back(
+            env, pid, request, topic, text=str(request.args.get("prompt") or ""), after=0, chosen=chosen_req,
+        )
         if back_note:
             answer = {**answer, "text": butler_topics.joined(answer["text"], back_note)}
         answer = files_left(env, request, answer)
@@ -442,6 +528,9 @@ def project_topic_send(env, request):
         )
         if refused:
             return reply(False, refused)
+    chosen_req, req_err = _resolve_lead_request_for_dispatch(state, pid, request, topic)
+    if req_err:
+        return reply(False, req_err)
     args = {"topic": topic, "text": request.args.get("text"), "note": request.args.get("note"),
             "attachments": request.args.get("attachments")}
     from covey.core.jobs import topic_job_records
@@ -454,7 +543,13 @@ def project_topic_send(env, request):
     answer = butler_topics.topic_send(env, dataclasses.replace(request, args=args))
     if answer.get("ok"):
         acted(env, pid, request, "send")
-        back_note = link_lead_back(env, pid, request, topic, text=str(request.args.get("text") or ""), after=prior_ended)
+        if chosen_req is not None:
+            project_lead.record_lead_request_dispatch(
+                state, pid, str(chosen_req.get("id") or ""), topic, str(request.job_key or ""),
+            )
+        back_note = link_lead_back(
+            env, pid, request, topic, text=str(request.args.get("text") or ""), after=prior_ended, chosen=chosen_req,
+        )
         if back_note:
             answer = {**answer, "text": butler_topics.joined(answer["text"], back_note)}
         answer = files_left(env, request, answer)

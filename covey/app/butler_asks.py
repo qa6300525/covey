@@ -589,17 +589,15 @@ def _topic_ctx(state: Path, topic_id: str):
     return SimpleNamespace(history_path=topic_file(state, topic_id).parent / "history.jsonl")
 
 
+def _late_lead_text(rtext: str, claimer: str) -> str:
+    """Append an explicit dedup warning when ``thread_end`` of the same source job was already claimed before this
+    ``lead_request`` arrived, so the lead reads the new request once without re-dispatching already-handled work."""
+    note = (f"注意：该来源结束回执已被前序负责人轮次（{claimer}）读取；本条为迟到的新增协调请求，"
+            "请先核对目标话题进展，已办事项勿重复派活")
+    return f"{rtext}。{note}" if rtext else note
+
+
 def _late_context_payload(rid: str, label: str, job_id: int, said_id: str, chosen: dict, words: str, target_ids: list[str]) -> dict:
-    parts = [f"迟到同专项协调补充（{label} 任务 #{job_id}，原结束回执已领取，仅补充上下文不重复唤醒）"]
-    if said_id:
-        parts.append(f"依据 msg:{said_id}")
-    if words:
-        parts.append(f"原话：「{cut(' '.join(str(words).split()), 100)}」")
-    parts.append(f"请求：{cut(chosen.get('ask') or '', 200)}")
-    if chosen.get("why"):
-        parts.append(f"原因：{cut(chosen.get('why') or '', 80)}")
-    if chosen.get("back") and turn_source.enabled():
-        parts.append(f"要求做完交回 {label}")
     return {
         "receipt_id": rid,
         "source_job_id": job_id,
@@ -610,13 +608,12 @@ def _late_context_payload(rid: str, label: str, job_id: int, said_id: str, chose
         "back": bool(chosen.get("back") and turn_source.enabled()),
         "owner_words": words,
         "at": time.time(),
-        "note_text": "。".join(parts),
     }
 
 
 def _reconcile_lead_delivery(gateway, job, ctx, record, path, existing, lead_ask, ask, words, label) -> None:
     """Crash/restart recovery when ``butler-asks`` stopped at ``route='lead', state='sending'`` with an existing inbox file:
-    re-verify source/target membership and repair ``thread_end`` merge / claimed alignment BEFORE marking ``routed_lead``."""
+    re-verify source/target membership and repair ``thread_end`` merge / late-arrival metadata BEFORE marking ``routed_lead``."""
     state = Path(ctx.state_dir)
     topic = str(record.get("topic_id") or existing.get("topic_id") or "")
     chat = str(record.get("chat_id") or existing.get("chat_id") or "")
@@ -632,6 +629,7 @@ def _reconcile_lead_delivery(gateway, job, ctx, record, path, existing, lead_ask
         return
     moved_out = False
     late_claimer = ""
+    cur_proj = None
     with topic_lock(_topic_ctx(state, topic)), projects.lock_records(state, pid):
         cur_proj = member_project(state, topic, chat)
         if cur_proj is None or str(cur_proj.get("id") or "") != pid or membership_changed(record, topic, cur_proj):
@@ -647,7 +645,10 @@ def _reconcile_lead_delivery(gateway, job, ctx, record, path, existing, lead_ask
                 claimed = project_lead.find_claimed_thread_end(state, pid, key)
                 if claimed is not None:
                     late_claimer = str(claimed.get("taken_by") or "")
-                    project_lead.mark_lead_request_taken(state, pid, rid, late_claimer)
+                    base_text = str(existing.get("text") or "")
+                    project_lead.mark_lead_request_late(
+                        state, pid, rid, late_claimer, text=_late_lead_text(base_text, late_claimer),
+                    )
                     project_lead.attach_late_lead_context(
                         state, pid, str(claimed.get("id") or ""),
                         _late_context_payload(rid, label, job_id, said_id, chosen, words, target_ids),
@@ -658,7 +659,7 @@ def _reconcile_lead_delivery(gateway, job, ctx, record, path, existing, lead_ask
     extra = {"late_after_claimed_by": late_claimer} if late_claimer else {}
     write_json(path, {**existing, **extra, "state": "routed_lead", "recovered_at": time.time()},
                ensure_ascii=False, indent=2)
-    if not late_claimer:
+    if cur_proj and projects.state_of(cur_proj) == projects.ACTIVE:
         loop = getattr(gateway, "project_loop", None)
         if loop is not None and hasattr(loop, "nudge"):
             loop.nudge(pid)
@@ -853,9 +854,13 @@ def _deliver_to_lead(gateway, job, ctx, record, path, mine, proj, chosen, rid, r
                         claimed = project_lead.find_claimed_thread_end(state, pid, key)
                         if claimed is not None:
                             late_claimer = str(claimed.get("taken_by") or "")
+                            # Reading ``thread_end`` did not show this late ``lead_request`` to the lead:
+                            # leave it unread (no ``taken_by``) with an explicit late-arrival dedup note so the lead
+                            # actually reads the new content once (quiet re-wake allowed) without re-dispatching.
                             project_lead.add_receipt(
-                                state, pid, project_lead.LEAD_REQUEST_KIND, rtext, thread=topic, receipt_id=rid,
-                                taken_by=late_claimer, late_after_claimed_by=late_claimer,
+                                state, pid, project_lead.LEAD_REQUEST_KIND, _late_lead_text(rtext, late_claimer),
+                                thread=topic, receipt_id=rid,
+                                late_after_claimed_by=late_claimer,
                                 outcome=status, relayed=relayed, source_job_key=key, source_job_id=job_id,
                                 source_message_id=said_id, targets=target_ids,
                                 back=bool(chosen.get("back") and turn_source.enabled()),
@@ -887,24 +892,19 @@ def _deliver_to_lead(gateway, job, ctx, record, path, mine, proj, chosen, rid, r
                             f"{type(write_failed).__name__}: {str(write_failed)[:160]}")
         return settle(gateway, job, ctx, record, path, mine, "lead_uncertain", label)
 
-    if late_claimer:
-        write_json(path, {**mine, "state": "routed_lead", "late_after_claimed_by": late_claimer,
-                          "routed_at": time.time()}, ensure_ascii=False, indent=2)
-        gateway.runtime.log(f"lead ask attached as late context job=#{job_id} project={pid[:8]} "
-                            f"claimed_by={late_claimer} receipt={rid}")
-        return
-
+    extra = {"late_after_claimed_by": late_claimer} if late_claimer else {}
     st = projects.state_of(fresh_proj)
     if st == projects.PAUSED:
         why = projects.reason_words(fresh_proj) or str(fresh_proj.get("state_reason") or "已暂停")
-        write_json(path, {**mine, "state": "lead_paused", "routed_at": time.time()}, ensure_ascii=False, indent=2)
+        write_json(path, {**mine, **extra, "state": "lead_paused", "routed_at": time.time()}, ensure_ascii=False, indent=2)
         gateway.runtime.log(f"lead ask stored in paused project job=#{job_id} project={pid[:8]} reason={why}")
         tell(gateway, job, ctx, record, "lead_paused", label,
              project=cut(str(fresh_proj.get("name") or "当前专项"), 30), why=why)
         return
 
-    write_json(path, {**mine, "state": "routed_lead", "routed_at": time.time()}, ensure_ascii=False, indent=2)
-    gateway.runtime.log(f"lead ask routed job=#{job_id} topic={topic[-8:]} project={pid[:8]} receipt={rid}")
+    write_json(path, {**mine, **extra, "state": "routed_lead", "routed_at": time.time()}, ensure_ascii=False, indent=2)
+    gateway.runtime.log(f"lead ask routed job=#{job_id} topic={topic[-8:]} project={pid[:8]} receipt={rid}"
+                        + (f" late_after={late_claimer}" if late_claimer else ""))
     loop = getattr(gateway, "project_loop", None)
     if loop is not None and hasattr(loop, "nudge"):
         loop.nudge(pid)

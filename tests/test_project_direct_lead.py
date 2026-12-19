@@ -602,54 +602,205 @@ class DedupConcurrencyRestartAndBoundariesTest(DirectLeadCase):
         self.assertIn("专项归属已变更", note_moved)
         flow.hand_back.assert_not_called()
 
-    def test_late_lead_request_after_claimed_thread_end_preserves_context_without_reclaim_or_rewake(self):
-        # Regression for T159 #9017 (test_taken): thread_end already claimed by a done lead turn -> late same-job
-        # lead_request must not be claimed again or trigger a new wake, yet its extra info must be preserved.
-        j = self.make_turn("om_late1", job_id=9060, checkpoint={
-            asks.LEAD_FIELD: {"ask": "请 T407 补充并行打标", "why": "迟到协调", "targets": ["T407"], "back": True}
+    def test_late_lead_request_after_claimed_thread_end_is_read_once_for_done_and_running_lead(self):
+        # Regression for T159 #9032 (test_done & test_running): reading thread_end does NOT mean the lead saw a late
+        # lead_request. The late lead_request must stay unread so the lead actually reads the new content once
+        # (quiet re-wake allowed), carry explicit dedup warning, and not be re-read after a done turn claims it.
+        j1 = self.make_turn("om_late_done", job_id=9060, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 补充并行打标-done", "why": "迟到协调", "targets": ["T407"], "back": True}
         })
-        te = project_loop.after_runner(self.logs.append, self.state, j)
-        self.assertIsNone(te)
+        self.assertIsNone(project_loop.after_runner(self.logs.append, self.state, j1))
         first_key = "lead-first-done"
-        upsert_job_record(self.state, first_key, status="done", topic_id=LEAD_A, job_id=9061,
+        upsert_job_record(self.state, first_key, status="running", topic_id=LEAD_A, job_id=9061,
                           message_id=first_key, chat_id=CHAT)
-        claimed = project_lead.take_receipts(self.state, PID_A, first_key)
-        self.assertEqual([(x["kind"], x["source_job_key"]) for x in claimed], [("thread_end", "om_late1")])
-        te_id = claimed[0]["id"]
+        pack_first = project_lead.state_pack(self.state, projects.read_record(self.state, PID_A), first_key, full=True)
+        self.assertNotIn("请 T407 补充并行打标-done", pack_first)
+        upsert_job_record(self.state, first_key, status="done")
 
-        asks.collect(self.gateway, j, self.ctx)
-        # No second claim and no extra wake.
-        next_claimed = project_lead.take_receipts(self.state, PID_A, "lead-next-turn")
-        self.assertEqual(next_claimed, [])
-        self.assertEqual(len(self.lead_wakes), 0)
+        asks.collect(self.gateway, j1, self.ctx)
+        self.assertEqual(read_object(asks.record_path(self.state, "om_late_done"))["state"], "routed_lead")
+        self.assertEqual(len(self.lead_wakes), 1)
+        pending = project_loop.unread(self.state, PID_A)
+        self.assertEqual([(x["kind"], x["source_job_key"]) for x in pending],
+                         [(project_lead.LEAD_REQUEST_KIND, "om_late_done")])
+        self.assertEqual(pending[0]["late_after_claimed_by"], first_key)
+        self.assertIn("已办事项勿重复派活", pending[0]["text"])
 
-        # Extra context is preserved on the original thread_end receipt, the lead_request file, and quiet project notes.
-        te_saved = read_object(project_lead.inbox_dir(self.state, PID_A) / f"{te_id}.json")
-        self.assertEqual(te_saved["late_lead_request"]["ask"], "请 T407 补充并行打标")
-        self.assertEqual(te_saved["late_lead_request"]["targets"], [TOPIC_407])
-        self.assertTrue(te_saved["late_lead_request"]["back"])
-        lr_saved = read_object(project_lead.inbox_dir(self.state, PID_A) / f"{asks.lead_receipt_id('om_late1')}.json")
-        self.assertEqual(lr_saved["taken_by"], first_key)
-        self.assertEqual(lr_saved["late_after_claimed_by"], first_key)
-        proj_notes = projects.read_record(self.state, PID_A).get("notes") or []
-        self.assertTrue(any(n.get("lead_request_id") == lr_saved["id"] and n.get("report") is False for n in proj_notes))
+        next_key = self.lead_wakes[0][1]
+        upsert_job_record(self.state, next_key, status="running")
+        pack_next = project_lead.state_pack(self.state, projects.read_record(self.state, PID_A), next_key, full=False)
+        self.assertIn("请 T407 补充并行打标-done", pack_next)
+        self.assertIn("已办事项勿重复派活", pack_next)
+        upsert_job_record(self.state, next_key, status="done")
+        # Once read by a finished turn, a subsequent turn does not receive it again.
+        self.assertEqual(project_lead.take_receipts(self.state, PID_A, "lead-third-after-done"), [])
+        self.assertEqual(project_loop.unread(self.state, PID_A), [])
 
-        # Also verify running -> failed transition: while running, late lead_request is not double-claimed or re-woken;
-        # once that claiming turn fails, the next lead turn recovers ONLY the single lead_request (not thread_end).
-        j2 = self.make_turn("om_late2", job_id=9062, checkpoint={
-            asks.LEAD_FIELD: {"ask": "请 T407 补充并行打标2", "why": "在跑迟到", "targets": ["T407"]}
+        # Running lead case: thread_end claimed while lead-running is active, late lead_request lands before it finishes.
+        self.lead_wakes.clear()
+        j2 = self.make_turn("om_late_run", job_id=9063, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 补充并行打标-running", "why": "在跑迟到", "targets": ["T407"]}
         })
         project_loop.after_runner(self.logs.append, self.state, j2)
-        run_key = "lead-running-then-fail"
-        upsert_job_record(self.state, run_key, status="running", topic_id=LEAD_A, job_id=9063,
+        run_key = "lead-first-running"
+        upsert_job_record(self.state, run_key, status="running", topic_id=LEAD_A, job_id=9064,
                           message_id=run_key, chat_id=CHAT)
-        project_lead.take_receipts(self.state, PID_A, run_key)
+        pack_run = project_lead.state_pack(self.state, projects.read_record(self.state, PID_A), run_key, full=True)
+        self.assertNotIn("请 T407 补充并行打标-running", pack_run)
         asks.collect(self.gateway, j2, self.ctx)
-        self.assertEqual(project_lead.take_receipts(self.state, PID_A, "lead-while-running"), [])
+        # While lead-first-running is still busy, no concurrent wake fires, yet the receipt remains unread.
         self.assertEqual(len(self.lead_wakes), 0)
-        upsert_job_record(self.state, run_key, status="failed")
-        recovered = project_lead.take_receipts(self.state, PID_A, "lead-recover-turn")
-        self.assertEqual([(x["kind"], x["source_job_key"]) for x in recovered], [(project_lead.LEAD_REQUEST_KIND, "om_late2")])
+        self.assertEqual([(x["kind"], x["source_job_key"]) for x in project_loop.unread(self.state, PID_A)],
+                         [(project_lead.LEAD_REQUEST_KIND, "om_late_run")])
+        upsert_job_record(self.state, run_key, status="done")
+        # Once lead-first-running ends, the loop's next look quietly wakes the lead to read the late request once.
+        self.loop.tick()
+        self.assertEqual(len(self.lead_wakes), 1)
+        wake_key = self.lead_wakes[0][1]
+        upsert_job_record(self.state, wake_key, status="running", topic_id=LEAD_A, job_id=9065,
+                          message_id=wake_key, chat_id=CHAT)
+        pack_after_run = project_lead.state_pack(self.state, projects.read_record(self.state, PID_A), wake_key, full=False)
+        self.assertIn("请 T407 补充并行打标-running", pack_after_run)
+        upsert_job_record(self.state, wake_key, status="done")
+        self.assertEqual(project_lead.take_receipts(self.state, PID_A, "lead-after-run-done"), [])
+
+    def test_ambiguous_dispatch_rejected_before_enqueue_and_retry_with_request_id_enqueues_once(self):
+        # Regression for T159 #9032 (test_resend): when multiple lead_requests target the same topic, calling
+        # project_topic_send without request_id must fail BEFORE enqueuing any job; retrying with request_id must
+        # enqueue exactly 1 job and bind hand_back to that exact request; repeating the same request_id is idempotent.
+        from covey.core.butler_requests import Request
+        from covey.app import butler_topics as bt
+
+        j1 = self.make_turn("om_amb_a", job_id=9090, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 隔离任务 A", "why": "歧义验证 A", "targets": ["T407"], "back": True}
+        })
+        j2 = self.make_turn("om_amb_b", job_id=9091, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 隔离任务 B", "why": "歧义验证 B", "targets": ["T407"], "back": True}
+        })
+        asks.collect(self.gateway, j1, self.ctx)
+        asks.collect(self.gateway, j2, self.ctx)
+        wake_key = self.lead_wakes[0][1]
+        rows = project_lead.take_receipts(self.state, PID_A, wake_key)
+        self.assertEqual(len(rows), 2)
+        rid_b = next(r["id"] for r in rows if r["source_job_key"] == "om_amb_b")
+
+        hand_back = mock.Mock(return_value={})
+        self.env.collab = SimpleNamespace(hand_back=hand_back)
+        app = mock.Mock()
+        app.questions.pending_questions.return_value = []
+        app.workspace_command.return_value = False
+        app.runtime.jobs.settling.return_value = False
+        target_ctx = SimpleNamespace(topic_id=TOPIC_407, history_path=self.state / "hist.jsonl")
+        rec = projects.read_record(self.state, PID_A)
+        patches = [
+            (project_tools, "lead", (PID_A, rec)),
+            (project_tools, "acted", None),
+            (bt, "find_topic", (app, target_ctx, {})),
+            (bt, "lead_of", rec),
+            (bt, "live_turn", None),
+            (bt, "workspace_locked", True),
+            (bt, "hand_line", None),
+            (bt, "dispatch_card", None),
+            (bt, "handed", (bt.butler_handoff.Asked(lead="测试"), [])),
+            (bt, "link_back", ""),
+        ]
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            for mod, name, val in patches:
+                stack.enter_context(mock.patch.object(mod, name, return_value=val))
+            # Call 0: ambiguous without request_id -> rejected BEFORE topic_send / enqueue_chat_job.
+            req0 = Request("call-0", "project_topic_send", {"thread": "T407", "text": "隔离任务"}, wake_key, time.time())
+            ans0 = project_tools.project_topic_send(self.env, req0)
+            self.assertFalse(ans0["ok"])
+            self.assertIn("request_id", ans0["text"])
+            self.assertEqual(app.submission.enqueue_chat_job.call_count, 0)
+            hand_back.assert_not_called()
+
+            # Call 1: retry with explicit request_id=rid_b -> enqueues exactly once and binds hand_back to om_amb_b.
+            req1 = Request("call-1", "project_topic_send",
+                           {"thread": "T407", "text": "隔离任务", "request_id": rid_b}, wake_key, time.time())
+            ans1 = project_tools.project_topic_send(self.env, req1)
+            self.assertTrue(ans1["ok"])
+            self.assertEqual(app.submission.enqueue_chat_job.call_count, 1)
+            hand_back.assert_called_once()
+            self.assertEqual(hand_back.call_args.kwargs["root"]["job_key"], "om_amb_b")
+
+            # Call 2: repeating the already-dispatched request_id to the same target must NOT enqueue a second job.
+            req2 = Request("call-2", "project_topic_send",
+                           {"thread": "T407", "text": "隔离任务", "request_id": rid_b}, wake_key, time.time())
+            ans2 = project_tools.project_topic_send(self.env, req2)
+            self.assertFalse(ans2["ok"])
+            self.assertIn("未重复派活", ans2["text"])
+            self.assertEqual(app.submission.enqueue_chat_job.call_count, 1)
+
+    def test_interleaved_claim_serialized_with_lead_request_delivery(self):
+        # Regression for T159 #9032 (test_interleave): take_receipts must be serialized with _deliver_to_lead via
+        # projects.lock_records so a concurrent claim cannot slip between find_claimed_thread_end and add_receipt/merge.
+        j = self.make_turn("om_ilv", job_id=9095, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 并发互斥验证", "why": "交错领取", "targets": ["T407"], "back": True}
+        })
+        project_loop.after_runner(self.logs.append, self.state, j)
+        first_key = "lead-ilv-first"
+        upsert_job_record(self.state, first_key, status="running", topic_id=LEAD_A, job_id=9096,
+                          message_id=first_key, chat_id=CHAT)
+        real_find = project_lead.find_claimed_thread_end
+        got = []
+        blocked = []
+        worker_threads = []
+
+        def interleaved_find(*a):
+            res = real_find(*a)
+            th = threading.Thread(target=lambda: got.extend(project_lead.take_receipts(self.state, PID_A, first_key)))
+            worker_threads.append(th)
+            th.start()
+            th.join(0.3)
+            blocked.append(th.is_alive())
+            return res
+
+        with mock.patch.object(project_lead, "find_claimed_thread_end", side_effect=interleaved_find):
+            asks.collect(self.gateway, j, self.ctx)
+        for th in worker_threads:
+            th.join(5)
+        upsert_job_record(self.state, first_key, status="done")
+        later = project_lead.take_receipts(self.state, PID_A, "lead-ilv-other")
+
+        self.assertEqual(blocked, [True])
+        self.assertEqual([(r["kind"], r["source_job_key"]) for r in got + later],
+                         [(project_lead.LEAD_REQUEST_KIND, "om_ilv")])
+
+    def test_target_moved_before_claim_blocks_old_lead_receipt_and_pre_dispatch(self):
+        # Regression for T159 #9032 (test_target_move): if a named target moves out of the project after lead_request
+        # enters the inbox and before take_receipts, the old lead must neither peek nor claim that stale request.
+        j = self.make_turn("om_tmove1", job_id=9098, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 目标迁出验证", "why": "目标归属重验", "targets": ["T407"], "back": True}
+        })
+        asks.collect(self.gateway, j, self.ctx)
+        self.assertTrue(project_lead.has_lead_request(self.state, PID_A, "om_tmove1"))
+        project_members.move_topic(self.state, PID_A, PID_B, TOPIC_407, why="目标迁去 B")
+
+        # peek_receipts must filter out stale-target lead_request so ProjectLoop does not keep waking the old lead.
+        self.assertFalse(any(r["kind"] == project_lead.LEAD_REQUEST_KIND for r in project_lead.peek_receipts(self.state, PID_A)))
+        # take_receipts must void it and not return it to the old lead.
+        rows = project_lead.take_receipts(self.state, PID_A, self.lead_wakes[0][1])
+        self.assertFalse(any(r["kind"] == project_lead.LEAD_REQUEST_KIND for r in rows))
+        self.assertFalse(project_lead.has_lead_request(self.state, PID_A, "om_tmove1"))
+
+        # Even if claimed BEFORE target moved, pre-dispatch validation rejects using that request_id after target moves.
+        project_members.move_topic(self.state, PID_B, PID_A, TOPIC_407, why="迁回 A 验证派活前校验")
+        j2 = self.make_turn("om_tmove2", job_id=9099, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 派活前目标迁出验证", "why": "派活前归属重验", "targets": ["T407"]}
+        })
+        asks.collect(self.gateway, j2, self.ctx)
+        wake_key = self.lead_wakes[-1][1]
+        taken = [r for r in project_lead.take_receipts(self.state, PID_A, wake_key)
+                 if r.get("kind") == project_lead.LEAD_REQUEST_KIND]
+        self.assertEqual(len(taken), 1)
+        project_members.move_topic(self.state, PID_A, PID_B, TOPIC_407, why="领取后派活前迁去 B")
+        chosen, err = project_tools._resolve_lead_request_for_dispatch(
+            self.state, PID_A, SimpleNamespace(job_key=wake_key, args={"request_id": taken[0]["id"]}), TOPIC_407,
+        )
+        self.assertIsNone(chosen)
+        self.assertIn("归属已变更", err)
 
     def test_crash_after_lead_write_before_merge_recovers_to_single_claimable_receipt(self):
         # Regression for T159 #9017 (test_crash): crash between add_receipt and supersede_thread_ends must leave only
