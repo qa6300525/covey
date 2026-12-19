@@ -30,6 +30,7 @@ import secrets
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from covey.app import project_context, steward
 from covey.app.prompts import project_memory_lines
@@ -38,9 +39,10 @@ from covey.core import (board_read, butler, collab, devices, model_health, proje
                         project_memory, projects, role_rules, topic_first, triage)
 from covey.core import memory as core_memory
 from covey.core import project_progress, turn_source
+from covey.core.butler_opened import record_path as opened_record_path
 from covey.core.checkpoint import ASK_SHORT, read_checkpoint, turn_summary
 from covey.core.harness import CONSULT, LEAD, PROXY, READ, TOOL_LIMIT
-from covey.core.jobs import job_key, job_path, read_job_record, topic_job_records
+from covey.core.jobs import find_job_record, job_key, job_path, read_job_record, topic_job_records
 from covey.core.locks import resource_lock
 from covey.core.state import epoch_seconds, read_for_write, read_object, write_json
 from covey.core.statuses import ENDED, RUNNING
@@ -521,9 +523,58 @@ def mark_lead_request_late(state_dir, project_id, lead_rid, claimer, *, text: st
             write_json(path, fresh, ensure_ascii=False, indent=1)
 
 
+def _norm_work_text(text: str) -> str:
+    return re.sub(r"[\s，。、；：！？,.!?;:\"'「」『』（）()【】\[\]-]+", "", str(text or "")).lower()
+
+
+def same_dispatch_work(prior_text: str, call_text: str, ask_text: str = "") -> bool:
+    """Whether a late ``lead_request`` dispatch repeats the same work already dispatched via ``thread_end``
+    for the same ``source_job_key`` to the same target topic, without swallowing genuinely different work."""
+    p = _norm_work_text(prior_text)
+    c = _norm_work_text(call_text)
+    if not p or not c:
+        return False
+    if p == c or (len(p) >= 6 and len(c) >= 6 and (p in c or c in p)):
+        return True
+    a = _norm_work_text(ask_text)
+    if a and len(a) >= 6 and (a == p or a in p) and (a == c or a in c):
+        return True
+    return False
+
+
+def _reconcile_dispatch_entry(state_dir, entry: dict) -> tuple[str, bool]:
+    """Reconcile one ``dispatched`` entry's persisted state against actual disk state (job record / opened tool record).
+    Returns ``(effective_state, mutated)`` where ``effective_state`` is one of ``''`` (clean refusal, safe to clear),
+    ``'done'`` (confirmed enqueued), or ``'uncertain'`` (never blind-resend)."""
+    st = str(entry.get("state") or "done")
+    if st == "done":
+        return "done", False
+    mid = str(entry.get("message_id") or "")
+    if mid and find_job_record(Path(state_dir), mid):
+        entry["state"] = "done"
+        entry["reconciled_at"] = time.time()
+        return "done", True
+    call_id = str(entry.get("request_call_id") or "")
+    if call_id:
+        opened = read_object(opened_record_path(Path(state_dir), SimpleNamespace(id=call_id)))
+        ans = opened.get("answer") if isinstance(opened.get("answer"), dict) else None
+        if ans is not None:
+            if ans.get("ok") is True:
+                entry["state"] = "done"
+                entry["reconciled_at"] = time.time()
+                return "done", True
+            if ans.get("ok") is False and not ans.get("uncertain"):
+                return "", True
+    if st != "uncertain":
+        entry["state"] = "uncertain"
+        entry["reconciled_at"] = time.time()
+        return "uncertain", True
+    return "uncertain", False
+
+
 def lead_request_dispatched(item: dict, topic_id: str) -> dict | None:
     """Return the prior dispatch record for ``topic_id`` on ``item`` if this ``lead_request`` was already dispatched
-    to ``topic_id``, else None."""
+    (or has an active/uncertain pre-dispatch intent) for ``topic_id``, else None."""
     target = str(topic_id or "").strip()
     if not target or not isinstance(item, dict):
         return None
@@ -533,9 +584,103 @@ def lead_request_dispatched(item: dict, topic_id: str) -> dict | None:
     return None
 
 
-def record_lead_request_dispatch(state_dir, project_id, lead_rid, topic_id, lead_job_key) -> None:
-    """Record that ``lead_rid`` has been dispatched to ``topic_id`` by ``lead_job_key`` so duplicate retries do not
-    re-dispatch already-handled work."""
+def reconcile_lead_request_dispatch(state_dir, project_id, lead_rid, topic_id) -> tuple[str, dict | None]:
+    """Check and reconcile any prior dispatch entry of ``lead_rid`` for ``topic_id`` under the receipt's record lock.
+    Returns ``('', None)`` if safe to dispatch, ``('done', entry)`` if already confirmed enqueued, or
+    ``('uncertain', entry)`` if the previous attempt's outcome is unknown (must not blind-resend)."""
+    rid = str(lead_rid or "").strip()
+    target = str(topic_id or "").strip()
+    if not rid or not target:
+        return "", None
+    path = inbox_dir(state_dir, project_id) / f"{rid}.json"
+    if not path.is_file():
+        return "", None
+    with resource_lock("record", path):
+        fresh = read_object(path)
+        if not fresh.get("id"):
+            return "", None
+        rows = fresh.get("dispatched")
+        if not isinstance(rows, list) or not rows:
+            return "", None
+        kept = []
+        found_state, found_entry, dirty = "", None, False
+        for row in rows:
+            if not isinstance(row, dict) or str(row.get("topic_id") or "") != target:
+                kept.append(row)
+                continue
+            eff, mutated = _reconcile_dispatch_entry(state_dir, row)
+            if mutated:
+                dirty = True
+            if not eff:
+                dirty = True
+                continue
+            kept.append(row)
+            if not found_state or eff == "done":
+                found_state, found_entry = eff, dict(row)
+        if dirty:
+            fresh["dispatched"] = kept
+            write_json(path, fresh, ensure_ascii=False, indent=1)
+        return found_state, found_entry
+
+
+def begin_lead_request_dispatch(
+    state_dir, project_id, lead_rid, topic_id, lead_job_key,
+    *, request_call_id: str = "", message_id: str = "", text: str = "", prior_ended: int = 0,
+) -> tuple[str, dict | None]:
+    """Atomically reconcile and persist a ``submitting`` pre-dispatch intent on ``lead_rid`` for ``topic_id`` BEFORE
+    calling ``topic_send`` (AGENTS rule 1: persist intent under record lock, send outside lock).
+    Returns ``('', None)`` when the intent was registered and the caller may proceed, or ``(state, prior_entry)``
+    when an existing ``done`` or ``uncertain`` entry blocks a duplicate dispatch."""
+    rid = str(lead_rid or "").strip()
+    target = str(topic_id or "").strip()
+    if not rid or not target:
+        return "", None
+    path = inbox_dir(state_dir, project_id) / f"{rid}.json"
+    if not path.is_file():
+        return "", None
+    with resource_lock("record", path):
+        fresh = read_object(path)
+        if not fresh.get("id"):
+            return "", None
+        rows = fresh.get("dispatched")
+        rows = rows if isinstance(rows, list) else []
+        kept = []
+        blocked_state, blocked_entry = "", None
+        for row in rows:
+            if not isinstance(row, dict) or str(row.get("topic_id") or "") != target:
+                kept.append(row)
+                continue
+            eff, _ = _reconcile_dispatch_entry(state_dir, row)
+            if not eff:
+                continue
+            kept.append(row)
+            if not blocked_state or eff == "done":
+                blocked_state, blocked_entry = eff, dict(row)
+        if blocked_state:
+            fresh["dispatched"] = kept
+            write_json(path, fresh, ensure_ascii=False, indent=1)
+            return blocked_state, blocked_entry
+        kept.append({
+            "topic_id": target,
+            "job_key": str(lead_job_key or ""),
+            "request_call_id": str(request_call_id or ""),
+            "message_id": str(message_id or ""),
+            "text": cut(str(text or ""), 200),
+            "prior_ended": int(prior_ended or 0),
+            "state": "submitting",
+            "at": time.time(),
+        })
+        fresh["dispatched"] = kept
+        write_json(path, fresh, ensure_ascii=False, indent=1)
+        return "", None
+
+
+def record_lead_request_dispatch(
+    state_dir, project_id, lead_rid, topic_id, lead_job_key,
+    *, request_call_id: str = "", message_id: str = "", text: str = "", prior_ended: int = 0,
+    back_linked: bool = False,
+) -> None:
+    """Finalize (or record) that ``lead_rid`` has been dispatched to ``topic_id`` by ``lead_job_key``."""
     rid = str(lead_rid or "").strip()
     target = str(topic_id or "").strip()
     if not rid or not target:
@@ -549,9 +694,202 @@ def record_lead_request_dispatch(state_dir, project_id, lead_rid, topic_id, lead
             return
         rows = fresh.get("dispatched")
         rows = fresh["dispatched"] = rows if isinstance(rows, list) else []
-        if not any(isinstance(r, dict) and str(r.get("topic_id") or "") == target for r in rows):
-            rows.append({"topic_id": target, "job_key": str(lead_job_key or ""), "at": time.time()})
+        existing = next(
+            (r for r in rows if isinstance(r, dict) and str(r.get("topic_id") or "") == target
+             and (not request_call_id or str(r.get("request_call_id") or "") in ("", str(request_call_id)))),
+            None,
+        )
+        if existing is not None:
+            existing["state"] = "done"
+            if message_id:
+                existing["message_id"] = str(message_id)
+            if text and not existing.get("text"):
+                existing["text"] = cut(str(text), 200)
+            if back_linked:
+                existing["back_linked"] = True
+            existing["done_at"] = time.time()
+        else:
+            rows.append({
+                "topic_id": target,
+                "job_key": str(lead_job_key or ""),
+                "request_call_id": str(request_call_id or ""),
+                "message_id": str(message_id or ""),
+                "text": cut(str(text or ""), 200),
+                "prior_ended": int(prior_ended or 0),
+                "state": "done",
+                **({"back_linked": True} if back_linked else {}),
+                "at": time.time(),
+            })
+        write_json(path, fresh, ensure_ascii=False, indent=1)
+
+
+def settle_lead_request_dispatch(
+    state_dir, project_id, lead_rid, topic_id, *, request_call_id: str = "", message_id: str = "", uncertain: bool = False,
+) -> None:
+    """Clean up a ``submitting`` entry on clean refusal, or promote it to ``done``/``uncertain`` when the send may have
+    landed."""
+    rid = str(lead_rid or "").strip()
+    target = str(topic_id or "").strip()
+    if not rid or not target:
+        return
+    path = inbox_dir(state_dir, project_id) / f"{rid}.json"
+    if not path.is_file():
+        return
+    with resource_lock("record", path):
+        fresh = read_object(path)
+        if not fresh.get("id"):
+            return
+        rows = fresh.get("dispatched")
+        if not isinstance(rows, list):
+            return
+        kept, dirty = [], False
+        for row in rows:
+            if (isinstance(row, dict) and str(row.get("topic_id") or "") == target
+                    and str(row.get("state") or "") == "submitting"
+                    and (not request_call_id or str(row.get("request_call_id") or "") == str(request_call_id))):
+                mid = str(message_id or row.get("message_id") or "")
+                if mid and find_job_record(Path(state_dir), mid):
+                    row["state"] = "done"
+                    kept.append(row)
+                elif uncertain:
+                    row["state"] = "uncertain"
+                    kept.append(row)
+                # Else: clean refusal before enqueue; drop the submitting entry so legitimate retries work.
+                dirty = True
+            else:
+                kept.append(row)
+        if dirty:
+            fresh["dispatched"] = kept
             write_json(path, fresh, ensure_ascii=False, indent=1)
+
+
+def begin_thread_end_dispatch(
+    state_dir, project_id, receipt_ids: list[str], topic_id, lead_job_key,
+    *, request_call_id: str = "", message_id: str = "", text: str = "", prior_ended: int = 0,
+) -> None:
+    """Persist a ``submitting`` dispatch record on ``thread_end`` receipt(s) claimed by ``lead_job_key`` so a late
+    ``lead_request`` of the same ``source_job_key`` knows what work was already dispatched to ``topic_id``."""
+    target = str(topic_id or "").strip()
+    if not target or not receipt_ids:
+        return
+    for rid in receipt_ids:
+        if not rid:
+            continue
+        path = inbox_dir(state_dir, project_id) / f"{rid}.json"
+        if not path.is_file():
+            continue
+        with resource_lock("record", path):
+            fresh = read_object(path)
+            if not fresh.get("id") or fresh.get("kind") != "thread_end":
+                continue
+            rows = fresh.get("dispatched")
+            rows = fresh["dispatched"] = rows if isinstance(rows, list) else []
+            if any(isinstance(r, dict) and str(r.get("request_call_id") or "") == str(request_call_id)
+                   and str(r.get("topic_id") or "") == target for r in rows if request_call_id):
+                continue
+            rows.append({
+                "topic_id": target,
+                "job_key": str(lead_job_key or ""),
+                "request_call_id": str(request_call_id or ""),
+                "message_id": str(message_id or ""),
+                "text": cut(str(text or ""), 200),
+                "prior_ended": int(prior_ended or 0),
+                "state": "submitting",
+                "at": time.time(),
+            })
+            write_json(path, fresh, ensure_ascii=False, indent=1)
+
+
+def settle_thread_end_dispatch(
+    state_dir, project_id, receipt_ids: list[str], topic_id,
+    *, request_call_id: str = "", message_id: str = "", ok: bool = False, uncertain: bool = False,
+) -> None:
+    """Finalize or clean up ``submitting`` dispatch entries on ``thread_end`` receipt(s) after ``topic_send``."""
+    target = str(topic_id or "").strip()
+    if not target or not receipt_ids:
+        return
+    for rid in receipt_ids:
+        if not rid:
+            continue
+        path = inbox_dir(state_dir, project_id) / f"{rid}.json"
+        if not path.is_file():
+            continue
+        with resource_lock("record", path):
+            fresh = read_object(path)
+            if not fresh.get("id") or fresh.get("kind") != "thread_end":
+                continue
+            rows = fresh.get("dispatched")
+            if not isinstance(rows, list):
+                continue
+            kept, dirty = [], False
+            for row in rows:
+                if (isinstance(row, dict) and str(row.get("topic_id") or "") == target
+                        and (not request_call_id or str(row.get("request_call_id") or "") == str(request_call_id))
+                        and str(row.get("state") or "") == "submitting"):
+                    mid = str(message_id or row.get("message_id") or "")
+                    if ok or (mid and find_job_record(Path(state_dir), mid)):
+                        row["state"] = "done"
+                        row["done_at"] = time.time()
+                        kept.append(row)
+                    elif uncertain:
+                        row["state"] = "uncertain"
+                        kept.append(row)
+                    dirty = True
+                else:
+                    kept.append(row)
+            if dirty:
+                fresh["dispatched"] = kept
+                write_json(path, fresh, ensure_ascii=False, indent=1)
+
+
+def find_prior_source_dispatch(
+    state_dir, project_id, source_job_key: str, topic_id: str, call_text: str, ask_text: str = "",
+) -> tuple[str, dict | None]:
+    """Check whether a claimed ``thread_end`` receipt of ``source_job_key`` already dispatched the SAME work
+    (``same_dispatch_work``) to ``topic_id``, reconciling any ``submitting`` entry against disk state.
+    Returns ``(state, entry)`` if matched (``'done'`` or ``'uncertain'``), else ``('', None)`` so genuinely
+    different work to the same target is still dispatched."""
+    skey = str(source_job_key or "").strip()
+    target = str(topic_id or "").strip()
+    if not skey or not target:
+        return "", None
+    try:
+        paths = list(inbox_dir(state_dir, project_id).glob("*.json"))
+    except OSError:
+        return "", None
+    for path in paths:
+        item = read_object(path)
+        if item.get("kind") != "thread_end" or str(item.get("source_job_key") or "") != skey:
+            continue
+        if not item.get("dispatched"):
+            continue
+        with resource_lock("record", path):
+            fresh = read_object(path)
+            rows = fresh.get("dispatched")
+            if not isinstance(rows, list):
+                continue
+            kept, dirty = [], False
+            matched_state, matched_entry = "", None
+            for row in rows:
+                if not isinstance(row, dict) or str(row.get("topic_id") or "") != target:
+                    kept.append(row)
+                    continue
+                eff, mutated = _reconcile_dispatch_entry(state_dir, row)
+                if mutated:
+                    dirty = True
+                if not eff:
+                    dirty = True
+                    continue
+                kept.append(row)
+                if same_dispatch_work(str(row.get("text") or ""), call_text, ask_text):
+                    if not matched_state or eff == "done":
+                        matched_state, matched_entry = eff, dict(row)
+            if dirty:
+                fresh["dispatched"] = kept
+                write_json(path, fresh, ensure_ascii=False, indent=1)
+            if matched_state:
+                return matched_state, matched_entry
+    return "", None
 
 
 def void_stale_lead_request(state_dir, project_id, lead_rid, reason="stale_moved") -> bool:

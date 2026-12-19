@@ -33,6 +33,7 @@ import dataclasses
 import re
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from covey.app import dispatch_cards, butler_handoff, repo_peers
 from covey.app.forks import FINISHED, fork_token
@@ -887,6 +888,24 @@ def set_criteria(env, ctx, raw):
     return items
 
 
+def _topic_lock_ctx(state: Path, topic_id: str):
+    """Canonical ``topic_lock`` context matching ``project_members.topic_ctx`` regardless of mock ``ctx.history_path``."""
+    return SimpleNamespace(history_path=topic_file(state, topic_id).parent / "history.jsonl")
+
+
+def _lead_member_still_valid(state: Path, expected_pid: str, topic_id: str) -> bool:
+    """Verify under ``projects.lock_records`` (local disk read only, zero network calls) that ``topic_id`` is still an
+    active member of ``expected_pid``."""
+    if not expected_pid or not topic_id:
+        return True
+    with projects.lock_records(state, expected_pid):
+        found = projects.topic_project(state, topic_id)
+        if found is None or found.role != projects.MEMBER or found.id != expected_pid:
+            return False
+        rec = projects.read_record(state, expected_pid)
+        return bool(rec) and topic_id in (rec.get("threads") or ())
+
+
 def topic_send(env, request):
     chat = env.chat()
     if not chat:
@@ -942,24 +961,50 @@ def topic_send(env, request):
                     answer = {**answer, "text": joined(answer["text"], link_back(env, request, ctx, ctx.topic_id, text=text))}
                 return done(path, record, answer)
 
+            expected_pid = str(request.args.get("_expected_project_id") or "").strip()
+            lock_ctx = _topic_lock_ctx(Path(env.state_dir), ctx.topic_id) if expected_pid else None
+            if expected_pid and not _lead_member_still_valid(Path(env.state_dir), expected_pid, ctx.topic_id):
+                send_intent.commit()
+                return end(reply(False, f"{label} 已不在当前专项内，未派活。", **data, membership_changed=True))
+
             if job is not None:
                 shown = butler_handoff.shown(owner, text, items)
                 steer = butler_handoff.handoff_prompt(butler_handoff.STEER, label=label, title=title, task=text, owner=owner,
                                                     items=items, extra=note)
                 next_prompt = butler_handoff.handoff_prompt(butler_handoff.NEXT, label=label, title=title, task=text, owner=owner,
                                                             items=items, extra=note)
-                remember_topic_message(Path(env.state_dir), ctx.topic_id, chat, mid)
-                try:
-                    saved = app.steering.deliver_steer(ctx, job, steer, mid, shown=shown,
-                                                       requeue={"text": shown, "prompt": next_prompt})
-                except SteerUncertain as exc:
-                    send_intent.mark_uncertain(reason=type(exc).__name__)
-                    return end(reply(False, f"补充可能已送到 {label} 的任务 #{job.job_id}，送达没有确认（{exc}）；"
-                                            "不会重发，别再转一次。", **data, job_id=job.job_id, uncertain=True))
-                except SteerRefused as exc:  # Nothing was sent (rule 6).
-                    send_intent.commit()
-                    return end(reply(False, f"没有送进 {label} 正在跑的任务 #{job.job_id}：{exc}。没有发出；"
-                                            "等这一轮结束后再转，或者告诉主人。", **data, job_id=job.job_id))
+                if expected_pid:
+                    # Serialize final membership re-check + local steer against project_members.move_topic via
+                    # topic_lock; projects.lock_records is released BEFORE deliver_steer (zero network under record lock).
+                    with topic_lock(lock_ctx):
+                        if not _lead_member_still_valid(Path(env.state_dir), expected_pid, ctx.topic_id):
+                            send_intent.commit()
+                            return end(reply(False, f"{label} 已不在当前专项内，未派活。", **data, membership_changed=True))
+                        remember_topic_message(Path(env.state_dir), ctx.topic_id, chat, mid)
+                        try:
+                            saved = app.steering.deliver_steer(ctx, job, steer, mid, shown=shown,
+                                                               requeue={"text": shown, "prompt": next_prompt})
+                        except SteerUncertain as exc:
+                            send_intent.mark_uncertain(reason=type(exc).__name__)
+                            return end(reply(False, f"补充可能已送到 {label} 的任务 #{job.job_id}，送达没有确认（{exc}）；"
+                                                    "不会重发，别再转一次。", **data, job_id=job.job_id, uncertain=True))
+                        except SteerRefused as exc:  # Nothing was sent (rule 6).
+                            send_intent.commit()
+                            return end(reply(False, f"没有送进 {label} 正在跑的任务 #{job.job_id}：{exc}。没有发出；"
+                                                    "等这一轮结束后再转，或者告诉主人。", **data, job_id=job.job_id))
+                else:
+                    remember_topic_message(Path(env.state_dir), ctx.topic_id, chat, mid)
+                    try:
+                        saved = app.steering.deliver_steer(ctx, job, steer, mid, shown=shown,
+                                                           requeue={"text": shown, "prompt": next_prompt})
+                    except SteerUncertain as exc:
+                        send_intent.mark_uncertain(reason=type(exc).__name__)
+                        return end(reply(False, f"补充可能已送到 {label} 的任务 #{job.job_id}，送达没有确认（{exc}）；"
+                                                "不会重发，别再转一次。", **data, job_id=job.job_id, uncertain=True))
+                    except SteerRefused as exc:  # Nothing was sent (rule 6).
+                        send_intent.commit()
+                        return end(reply(False, f"没有送进 {label} 正在跑的任务 #{job.job_id}：{exc}。没有发出；"
+                                                "等这一轮结束后再转，或者告诉主人。", **data, job_id=job.job_id))
                 send_intent.mark_io_started()
                 hand_line(env, ctx, chat, request, record, butler_handoff.STEER, owner, text, items, token)
                 dispatch_card(env, request, ctx.topic_id, mid=job.message_id, **project_hint(request))
@@ -970,6 +1015,35 @@ def topic_send(env, request):
             if not workspace_locked(ctx):
                 send_intent.commit()
                 return end(reply(False, f"{label} 还在等主人点启动卡上的开始，没有转；等它开工后再转。", **data))
+            if expected_pid:
+                # Serialize final membership re-check + local enqueue against project_members.move_topic via
+                # topic_lock (exact same lock scope as submit_topic_job); projects.lock_records is released BEFORE
+                # enqueue_chat_job, and hand_line / dispatch_card run outside all locks (AGENTS rules 1 & 2).
+                with topic_lock(lock_ctx):
+                    if not _lead_member_still_valid(Path(env.state_dir), expected_pid, ctx.topic_id):
+                        send_intent.commit()
+                        return end(reply(False, f"{label} 已不在当前专项内，未派活。", **data, membership_changed=True))
+                    waiting = len(app.questions.pending_questions(ctx, chat))
+                    if app.workspace_command(ctx, words, chat, mid, "\n".join(attachment_block(items))):
+                        send_intent.commit()
+                        if waiting:
+                            return end(reply(True, f"已转给 {label}：它在等主人回答问题，这条没有开下一轮，按话题里的消息处理"
+                                                   "（只有一道题时作为回答，否则留给下一次回答），结果看话题。", **data, steered=False))
+                        return end(reply(False, f"{label} 没有开下一轮：它的结果或问题卡还没送达，话题里有说明。", **data))
+                    if not (find_job_record(Path(env.state_dir), mid) or app.runtime.jobs.settling(mid)):
+                        send_intent.mark_io_started()
+                        content = butler_handoff.shown(owner, text, items)
+                        append_history(ctx.history_path, "user", content, {"message_id": mid})
+                        sent = butler_handoff.handoff_prompt(butler_handoff.NEXT, label=label, title=title, task=text, owner=owner,
+                                                           items=items, extra=note)
+                        if app.submission.enqueue_chat_job(ctx, content, chat, mid, prompt_content=sent, title=title) is None:
+                            send_intent.commit()
+                            return end(reply(False, f"{label} 的下一轮没有提交：模型配置无法确认。", **data))
+                hand_line(env, ctx, chat, request, record, butler_handoff.NEXT, owner, text, items, token)
+                dispatch_card(env, request, ctx.topic_id, **project_hint(request))
+                answer = end(reply(True, f"已转给 {label}：它已经停了，开了下一轮。", **data, steered=False))
+                send_intent.commit()
+                return answer
             send_intent.mark_io_started()
             hand_line(env, ctx, chat, request, record, butler_handoff.NEXT, owner, text, items, token)
             # As a message written in the topic: its open question takes it, and a topic whose result or question card

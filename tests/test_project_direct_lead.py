@@ -802,6 +802,251 @@ class DedupConcurrencyRestartAndBoundariesTest(DirectLeadCase):
         self.assertIsNone(chosen)
         self.assertIn("归属已变更", err)
 
+    def _real_dispatch_harness(self):
+        """Build an isolated real ButlerTools + project_topic_send + butler_topics.topic_send harness that counts
+        actual enqueue_chat_job calls and simulates local job completion without network calls."""
+        import contextlib
+        import dataclasses
+        import json
+        from covey.app import butler_topics as bt
+        from covey.app.butler_tools import ButlerTools
+        from covey.core import butler_requests as br
+        from covey.core.butler_requests import Request
+
+        butler.configure_state(self.state)
+        hand_back = mock.Mock(return_value={})
+        self.env.collab = SimpleNamespace(hand_back=hand_back)
+        app = mock.Mock()
+        app.questions.pending_questions.return_value = []
+        app.workspace_command.return_value = False
+        app.runtime.jobs.settling.return_value = False
+        target_ctx = SimpleNamespace(topic_id=TOPIC_407, history_path=self.state / "hist.jsonl")
+        self.env.topics.target = (
+            lambda state, tid, chat: (app, target_ctx, read_object(topic_file(state, tid)))
+            if tid == TOPIC_407 and chat == CHAT else None
+        )
+        self.env.runtime = self.runtime
+        self.env.serving = lambda chat: contextlib.nullcontext()
+        sent: list[str] = []
+
+        def enqueue(ctx, content, chat, mid, **opts):
+            sent.append(mid)
+            upsert_job_record(
+                self.state, mid, topic_id=TOPIC_407, job_id=9200 + len(sent), chat_id=CHAT,
+                status="done", message_id=mid, user_text=content,
+                verified_reply_authorized=True, final_text="隔离任务已完成",
+            )
+            return SimpleNamespace(message_id=mid)
+
+        app.submission.enqueue_chat_job.side_effect = enqueue
+        tools = ButlerTools(self.env, {"project_topic_send": project_tools.project_topic_send})
+
+        def run_batch(*reqs):
+            folder = br.folder(self.state)
+            for r in reqs:
+                br._write(folder / (r.id + ".json"), dataclasses.asdict(r))
+            tools.tick()
+            return [json.loads((folder / (r.id + ".answer.json")).read_text(encoding="utf-8")) for r in reqs]
+
+        def make_req(lead_key: str, seq: int, text: str, rid: str = ""):
+            args = {"thread": "T407", "text": text}
+            if rid:
+                args["request_id"] = rid
+            return Request(str(seq).zfill(32), "project_topic_send", args, lead_key, time.time())
+
+        stack = contextlib.ExitStack()
+        for name, val in [
+            ("live_turn", None), ("workspace_locked", True), ("hand_line", None),
+            ("dispatch_card", None), ("handed", (bt.butler_handoff.Asked(lead="测试"), [])),
+        ]:
+            stack.enter_context(mock.patch.object(bt, name, return_value=val))
+        self.addCleanup(stack.close)
+        return app, sent, hand_back, run_batch, make_req
+
+    def test_late_lead_request_same_work_dedups_enqueue_and_different_work_same_target_still_dispatches(self):
+        # Regression for T159 #9055 (test_late) + same-target different-work check:
+        # 1. Same work already dispatched via thread_end -> late lead_request is still readable in state_pack,
+        #    retrying with request_id keeps total enqueue count at 1 and supplements hand_back without re-enqueuing.
+        # 2. Different work to the SAME target T407 after a thread_end dispatch is NOT swallowed -> total enqueues = 2.
+        _, sent, hand_back, run_batch, make_req = self._real_dispatch_harness()
+        task_a = "请 T407 处理隔离批次甲"
+        j1 = self.make_turn("om_r4_late_same", job_id=9301, checkpoint={
+            "phase": task_a,
+            asks.LEAD_FIELD: {"ask": task_a, "why": "同一批次", "targets": ["T407"], "back": True},
+        })
+        project_loop.after_runner(self.logs.append, self.state, j1)
+        k1 = "lead-r4-first"
+        upsert_job_record(self.state, k1, status="running", topic_id=LEAD_A, job_id=9302, message_id=k1, chat_id=CHAT)
+        pack1 = project_lead.state_pack(self.state, projects.read_record(self.state, PID_A), k1, full=True)
+        self.assertIn(task_a, pack1)
+        ans1 = run_batch(make_req(k1, 1, task_a))
+        self.assertTrue(ans1[0]["ok"])
+        self.assertEqual(len(sent), 1)
+        upsert_job_record(self.state, k1, status="done")
+
+        asks.collect(self.gateway, j1, self.ctx)
+        k2 = self.lead_wakes[0][1]
+        upsert_job_record(self.state, k2, status="running")
+        pack2 = project_lead.state_pack(self.state, projects.read_record(self.state, PID_A), k2, full=True)
+        self.assertIn("已办事项勿重复派活", pack2)
+        self.assertIn(task_a, pack2)
+        ans2 = run_batch(make_req(k2, 2, task_a, project_lead.lead_receipt_id("om_r4_late_same")))
+        self.assertFalse(ans2[0]["ok"])
+        self.assertIn("未重复派活", ans2[0]["text"])
+        self.assertEqual(len(sent), 1)
+        hand_back.assert_called_once()
+        upsert_job_record(self.state, k2, status="done")
+
+        # Now test same target T407 with genuinely DIFFERENT work in a late lead_request: must still enqueue!
+        self.lead_wakes.clear()
+        task_b1 = "请 T407 先跑样本预处理"
+        task_b2 = "请 T407 追加执行隔离批次乙验收"
+        j2 = self.make_turn("om_r4_late_diff", job_id=9303, checkpoint={
+            "phase": task_b1,
+            asks.LEAD_FIELD: {"ask": task_b2, "why": "新增不同批次", "targets": ["T407"], "back": True},
+        })
+        project_loop.after_runner(self.logs.append, self.state, j2)
+        k3 = "lead-r4-diff-first"
+        upsert_job_record(self.state, k3, status="running", topic_id=LEAD_A, job_id=9304, message_id=k3, chat_id=CHAT)
+        project_lead.state_pack(self.state, projects.read_record(self.state, PID_A), k3, full=True)
+        ans3 = run_batch(make_req(k3, 3, task_b1))
+        self.assertTrue(ans3[0]["ok"])
+        self.assertEqual(len(sent), 2)
+        upsert_job_record(self.state, k3, status="done")
+
+        asks.collect(self.gateway, j2, self.ctx)
+        k4 = self.lead_wakes[0][1]
+        upsert_job_record(self.state, k4, status="running")
+        pack4 = project_lead.state_pack(self.state, projects.read_record(self.state, PID_A), k4, full=True)
+        self.assertIn(task_b2, pack4)
+        ans4 = run_batch(make_req(k4, 4, task_b2, project_lead.lead_receipt_id("om_r4_late_diff")))
+        self.assertTrue(ans4[0]["ok"])
+        self.assertEqual(len(sent), 3)
+
+    def test_dispatch_write_failure_and_uncertain_intent_reconcile_without_duplicate_enqueue(self):
+        # Regression for T159 #9055 (test_gap):
+        # 1. Enqueue succeeds then record_lead_request_dispatch raises OSError -> retry with new request call id & same
+        #    request_id reconciles against the persisted pre-dispatch intent + job record -> total enqueues == 1.
+        # 2. Genuinely uncertain outcome without job record on disk -> retry refuses blind resend -> total enqueues == 0.
+        from covey.app import butler_topics as bt
+
+        _, sent, _, run_batch, make_req = self._real_dispatch_harness()
+        j1 = self.make_turn("om_r4_gap1", job_id=9310, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 处理写失败恢复", "why": "持久化验证", "targets": ["T407"], "back": True},
+        })
+        asks.collect(self.gateway, j1, self.ctx)
+        k1 = self.lead_wakes[0][1]
+        upsert_job_record(self.state, k1, status="running")
+        project_lead.state_pack(self.state, projects.read_record(self.state, PID_A), k1, full=True)
+        rid1 = project_lead.lead_receipt_id("om_r4_gap1")
+
+        with mock.patch.object(project_lead, "record_lead_request_dispatch", side_effect=OSError("模拟写失败")):
+            ans1 = run_batch(make_req(k1, 11, "请 T407 处理写失败恢复", rid1))
+        self.assertFalse(ans1[0]["ok"])
+        self.assertEqual(len(sent), 1)
+        ans2 = run_batch(make_req(k1, 12, "请 T407 处理写失败恢复", rid1))
+        self.assertFalse(ans2[0]["ok"])
+        self.assertIn("未重复派活", ans2[0]["text"])
+        self.assertEqual(len(sent), 1)
+        upsert_job_record(self.state, k1, status="done")
+
+        # Uncertain outcome with no job record on disk must NEVER blind-resend on retry.
+        self.lead_wakes.clear()
+        j2 = self.make_turn("om_r4_gap2", job_id=9311, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 处理不确定结果", "why": "不盲重发验证", "targets": ["T407"]},
+        })
+        asks.collect(self.gateway, j2, self.ctx)
+        k2 = self.lead_wakes[0][1]
+        upsert_job_record(self.state, k2, status="running")
+        project_lead.state_pack(self.state, projects.read_record(self.state, PID_A), k2, full=True)
+        rid2 = project_lead.lead_receipt_id("om_r4_gap2")
+
+        with mock.patch.object(bt, "topic_send", return_value={"ok": False, "text": "送达未确认", "uncertain": True}):
+            ans_u1 = run_batch(make_req(k2, 13, "请 T407 处理不确定结果", rid2))
+        self.assertFalse(ans_u1[0]["ok"])
+        self.assertEqual(len(sent), 1)
+        ans_u2 = run_batch(make_req(k2, 14, "请 T407 处理不确定结果", rid2))
+        self.assertFalse(ans_u2[0]["ok"])
+        self.assertIn("结果不确定", ans_u2[0]["text"])
+        self.assertEqual(len(sent), 1)
+
+    def test_target_moved_after_precheck_blocks_enqueue_and_serializes_with_move_topic(self):
+        # Regression for T159 #9055 (test_target_after_check):
+        # 1. Moving T407 from A to B after project_topic_send pre-check and before butler_topics.topic_send must
+        #    result in 0 enqueues for the old lead.
+        # 2. While final enqueue is running inside topic_lock, concurrent move_topic blocks (mutual exclusion) while
+        #    projects.lock_records is NOT held (zero record lock held during enqueue/network calls, AGENTS rule 1).
+        from covey.app import butler_topics as bt
+
+        app, sent, _, run_batch, make_req = self._real_dispatch_harness()
+        j1 = self.make_turn("om_r4_tmove1", job_id=9320, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 校验后迁出验证", "why": "并发迁移", "targets": ["T407"], "back": True},
+        })
+        asks.collect(self.gateway, j1, self.ctx)
+        k1 = self.lead_wakes[0][1]
+        upsert_job_record(self.state, k1, status="running")
+        project_lead.state_pack(self.state, projects.read_record(self.state, PID_A), k1, full=True)
+        rid1 = project_lead.lead_receipt_id("om_r4_tmove1")
+
+        orig_send = bt.topic_send
+
+        def move_before_send(env, req):
+            project_members.move_topic(self.state, PID_A, PID_B, TOPIC_407, why="校验后迁出")
+            return orig_send(env, req)
+
+        with mock.patch.object(bt, "topic_send", side_effect=move_before_send):
+            ans = run_batch(make_req(k1, 21, "请 T407 校验后迁出验证", rid1))
+        self.assertFalse(ans[0]["ok"])
+        self.assertIn("已不在当前专项内", ans[0]["text"])
+        self.assertEqual(sent, [])
+        upsert_job_record(self.state, k1, status="done")
+
+        # Move T407 back to A and verify concurrent move_topic blocks during enqueue while lock_records stays free.
+        project_members.move_topic(self.state, PID_B, PID_A, TOPIC_407, why="迁回 A 测并发互斥")
+        self.lead_wakes.clear()
+        j2 = self.make_turn("om_r4_tmove2", job_id=9321, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 锁互斥验证", "why": "互斥与无锁网络", "targets": ["T407"]},
+        })
+        asks.collect(self.gateway, j2, self.ctx)
+        k2 = self.lead_wakes[0][1]
+        upsert_job_record(self.state, k2, status="running")
+        project_lead.state_pack(self.state, projects.read_record(self.state, PID_A), k2, full=True)
+        rid2 = project_lead.lead_receipt_id("om_r4_tmove2")
+
+        orig_enqueue = app.submission.enqueue_chat_job.side_effect
+        move_blocked: list[bool] = []
+        record_lock_free: list[bool] = []
+        threads: list[threading.Thread] = []
+
+        def enqueue_with_concurrent_move(ctx, content, chat, mid, **opts):
+            # Confirm projects.lock_records is NOT held during enqueue_chat_job (AGENTS rule 1).
+            def check_record_lock():
+                with projects.lock_records(self.state, PID_A):
+                    record_lock_free.append(True)
+
+            t_rec = threading.Thread(target=check_record_lock)
+            t_rec.start()
+            t_rec.join(1.0)
+            # Confirm concurrent move_topic IS serialized behind topic_lock during enqueue.
+            t_move = threading.Thread(
+                target=lambda: project_members.move_topic(self.state, PID_A, PID_B, TOPIC_407, why="并发迁出"),
+            )
+            threads.append(t_move)
+            t_move.start()
+            t_move.join(0.25)
+            move_blocked.append(t_move.is_alive())
+            return orig_enqueue(ctx, content, chat, mid, **opts)
+
+        app.submission.enqueue_chat_job.side_effect = enqueue_with_concurrent_move
+        ans2 = run_batch(make_req(k2, 22, "请 T407 锁互斥验证", rid2))
+        for t in threads:
+            t.join(5.0)
+        self.assertTrue(ans2[0]["ok"])
+        self.assertEqual(len(sent), 1)
+        self.assertEqual(record_lock_free, [True])
+        self.assertEqual(move_blocked, [True])
+        self.assertEqual(projects.topic_project(self.state, TOPIC_407).id, PID_B)
+
     def test_crash_after_lead_write_before_merge_recovers_to_single_claimable_receipt(self):
         # Regression for T159 #9017 (test_crash): crash between add_receipt and supersede_thread_ends must leave only
         # one claimable receipt both after restart recovery and even if take_receipts runs before recovery.

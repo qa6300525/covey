@@ -196,7 +196,7 @@ def _topic_in_project(state: Path, pid: str, topic_id: str) -> bool:
 def _resolve_lead_request_for_dispatch(state: Path, pid: str, request, topic_id: str | None) -> tuple[dict | None, str]:
     """Validate and resolve a taken ``lead_request`` BEFORE dispatching ``project_topic_send`` / ``project_topic_start``.
     Rejects ambiguous multi-request dispatches, unknown/mismatched ``request_id``, stale source/target membership, and
-    duplicate re-dispatches of the same ``lead_request`` to the same target before any job is enqueued."""
+    already-dispatched / uncertain intents before any job is enqueued."""
     job_key = str(getattr(request, "job_key", "") or "")
     args = getattr(request, "args", None) or {}
     req_id = str(args.get("request_id") or "").strip()
@@ -225,8 +225,6 @@ def _resolve_lead_request_for_dispatch(state: Path, pid: str, request, topic_id:
                 return None, f"未派活：协调请求 {req_id} 指定的目标不包含当前派活话题。"
             if not _topic_in_project(state, pid, topic_id):
                 return None, "未派活：目标话题已不在当前专项内。"
-            if project_lead.lead_request_dispatched(chosen, topic_id) is not None:
-                return None, f"未重复派活：协调请求 {req_id} 已向该目标派过任务，请勿重复派活。"
         return chosen, ""
 
     if not all_reqs:
@@ -243,8 +241,6 @@ def _resolve_lead_request_for_dispatch(state: Path, pid: str, request, topic_id:
             ids = "、".join(str(item.get("id") or "?") for item in candidates)
             return None, f"未派活：本轮有多条涉及该目标的协调请求（{ids}）存在歧义，请补传 request_id 指定响应哪条请求后重试。"
         chosen = candidates[0]
-        if project_lead.lead_request_dispatched(chosen, topic_id) is not None:
-            return None, f"未重复派活：协调请求 {chosen.get('id')} 已向该目标派过任务，请勿重复派活。"
         integrator = str(chosen.get("thread") or "")
         targets = [str(t) for t in (chosen.get("targets") or ()) if t]
         if not _topic_in_project(state, pid, integrator) or any(not _topic_in_project(state, pid, t) for t in targets):
@@ -531,8 +527,8 @@ def project_topic_send(env, request):
     chosen_req, req_err = _resolve_lead_request_for_dispatch(state, pid, request, topic)
     if req_err:
         return reply(False, req_err)
-    args = {"topic": topic, "text": request.args.get("text"), "note": request.args.get("note"),
-            "attachments": request.args.get("attachments")}
+    call_text = str(request.args.get("text") or "")
+    target_label = topic_label(state, topic) or topic[:8]
     from covey.core.jobs import topic_job_records
     from covey.core.statuses import ENDED
     prior_ended = max(
@@ -540,19 +536,156 @@ def project_topic_send(env, request):
          if row.get("status") in ENDED),
         default=0,
     )
-    answer = butler_topics.topic_send(env, dataclasses.replace(request, args=args))
+    args = {"topic": topic, "text": request.args.get("text"), "note": request.args.get("note"),
+            "attachments": request.args.get("attachments"), "_expected_project_id": pid}
+    send_req = dataclasses.replace(request, args=args)
+    expected_mid = "main-" + butler_topics.request_token(send_req)
+    lead_job_key = str(request.job_key or "")
+    chosen_rid = str(chosen_req.get("id") or "") if chosen_req is not None else ""
+
+    if chosen_req is not None:
+        # 1. Reconcile any prior intent/dispatch of this exact lead_request to this target (AGENTS rule 1).
+        prev_state, prev_entry = project_lead.reconcile_lead_request_dispatch(state, pid, chosen_rid, topic)
+        if prev_state == "done":
+            back_note = ""
+            if chosen_req.get("back") is True and not (prev_entry or {}).get("back_linked"):
+                back_note = link_lead_back(
+                    env, pid, request, topic, text=call_text,
+                    after=int((prev_entry or {}).get("prior_ended") or 0), chosen=chosen_req,
+                )
+                try:
+                    project_lead.record_lead_request_dispatch(
+                        state, pid, chosen_rid, topic, lead_job_key,
+                        message_id=str((prev_entry or {}).get("message_id") or ""),
+                        text=call_text, prior_ended=int((prev_entry or {}).get("prior_ended") or 0),
+                        back_linked=True,
+                    )
+                except OSError:
+                    pass
+            msg = f"未重复派活：协调请求 {chosen_rid} 已向 {target_label} 派过任务，无需重发。"
+            return reply(False, butler_topics.joined(msg, back_note) if back_note else msg)
+        if prev_state == "uncertain":
+            return reply(
+                False,
+                f"未重复派活：协调请求 {chosen_rid} 上一次向 {target_label} 派活结果不确定，"
+                "请先用 topic_read 核对目标话题最新任务，严禁盲目重发。",
+                uncertain=True,
+            )
+
+        # 2. If this is a late lead_request after a claimed thread_end of the same source job, check whether the
+        #    same work was already dispatched via that thread_end; if so, only supplement hand_back without re-enqueuing.
+        src_job_key = str(chosen_req.get("source_job_key") or "")
+        if src_job_key and chosen_req.get("late_after_claimed_by"):
+            prior_src_state, prior_src_entry = project_lead.find_prior_source_dispatch(
+                state, pid, src_job_key, topic, call_text, str(chosen_req.get("ask") or ""),
+            )
+            if prior_src_state == "done":
+                back_note = ""
+                if chosen_req.get("back") is True:
+                    back_note = link_lead_back(
+                        env, pid, request, topic, text=call_text,
+                        after=int((prior_src_entry or {}).get("prior_ended") or 0), chosen=chosen_req,
+                    )
+                try:
+                    project_lead.record_lead_request_dispatch(
+                        state, pid, chosen_rid, topic, lead_job_key,
+                        request_call_id=str(request.id),
+                        message_id=str((prior_src_entry or {}).get("message_id") or ""),
+                        text=call_text, prior_ended=int((prior_src_entry or {}).get("prior_ended") or 0),
+                        back_linked=bool(back_note),
+                    )
+                except OSError:
+                    pass
+                prev_turn = str((prior_src_entry or {}).get("job_key") or "前序轮次")
+                msg = f"未重复派活：该来源任务的相同事项已由前序轮次（{prev_turn}）派给 {target_label} 处理。"
+                return reply(False, butler_topics.joined(msg, back_note) if back_note else msg)
+            if prior_src_state == "uncertain":
+                return reply(
+                    False,
+                    f"未重复派活：前序轮次针对该来源任务向 {target_label} 的派活结果不确定，"
+                    "请先用 topic_read 核对目标话题最新任务，勿重复派活。",
+                    uncertain=True,
+                )
+
+        # 3. Persist pre-dispatch submitting intent BEFORE calling topic_send (AGENTS rule 1).
+        blk_state, _ = project_lead.begin_lead_request_dispatch(
+            state, pid, chosen_rid, topic, lead_job_key,
+            request_call_id=str(request.id), message_id=expected_mid, text=call_text, prior_ended=prior_ended,
+        )
+        if blk_state == "done":
+            return reply(False, f"未重复派活：协调请求 {chosen_rid} 已向 {target_label} 派过任务，无需重发。")
+        if blk_state == "uncertain":
+            return reply(
+                False,
+                f"未重复派活：协调请求 {chosen_rid} 上一次向 {target_label} 派活结果不确定，请先核对目标话题最新任务。",
+                uncertain=True,
+            )
+
+    # Also record submitting intent on any thread_end receipts taken by this turn so a late lead_request of the same
+    # source job can accurately detect whether the same work was already dispatched via thread_end.
+    taken_te_ids = [
+        str(item.get("id") or "") for item in project_lead.taken_receipts(state, pid, lead_job_key)
+        if item.get("kind") == "thread_end" and item.get("source_job_key") and item.get("id")
+    ] if lead_job_key else []
+    if taken_te_ids:
+        project_lead.begin_thread_end_dispatch(
+            state, pid, taken_te_ids, topic, lead_job_key,
+            request_call_id=str(request.id), message_id=expected_mid, text=call_text, prior_ended=prior_ended,
+        )
+
+    try:
+        answer = butler_topics.topic_send(env, send_req)
+    except Exception:
+        if chosen_req is not None:
+            project_lead.settle_lead_request_dispatch(
+                state, pid, chosen_rid, topic, request_call_id=str(request.id), message_id=expected_mid, uncertain=True,
+            )
+        if taken_te_ids:
+            project_lead.settle_thread_end_dispatch(
+                state, pid, taken_te_ids, topic, request_call_id=str(request.id), message_id=expected_mid, uncertain=True,
+            )
+        raise
+
     if answer.get("ok"):
         acted(env, pid, request, "send")
-        if chosen_req is not None:
-            project_lead.record_lead_request_dispatch(
-                state, pid, str(chosen_req.get("id") or ""), topic, str(request.job_key or ""),
+        if taken_te_ids:
+            project_lead.settle_thread_end_dispatch(
+                state, pid, taken_te_ids, topic, request_call_id=str(request.id), message_id=expected_mid, ok=True,
             )
         back_note = link_lead_back(
-            env, pid, request, topic, text=str(request.args.get("text") or ""), after=prior_ended, chosen=chosen_req,
+            env, pid, request, topic, text=call_text, after=prior_ended, chosen=chosen_req,
         )
+        if chosen_req is not None:
+            try:
+                project_lead.record_lead_request_dispatch(
+                    state, pid, chosen_rid, topic, lead_job_key,
+                    request_call_id=str(request.id), message_id=expected_mid, text=call_text,
+                    prior_ended=prior_ended, back_linked=bool(back_note),
+                )
+            except OSError as exc:
+                # The pre-dispatch submitting intent remains persisted on disk with expected_mid so any retry reconciles
+                # against the actual enqueued job instead of blind-resending.
+                return reply(
+                    False,
+                    f"向 {target_label} 派活后回写登记失败（{type(exc).__name__}），结果未确认；"
+                    "请先用 topic_read 核对目标话题最新任务，勿重复派活。",
+                    uncertain=True,
+                )
         if back_note:
             answer = {**answer, "text": butler_topics.joined(answer["text"], back_note)}
         answer = files_left(env, request, answer)
+    else:
+        is_uncertain = bool(answer.get("uncertain"))
+        if chosen_req is not None:
+            project_lead.settle_lead_request_dispatch(
+                state, pid, chosen_rid, topic, request_call_id=str(request.id), message_id=expected_mid,
+                uncertain=is_uncertain,
+            )
+        if taken_te_ids:
+            project_lead.settle_thread_end_dispatch(
+                state, pid, taken_te_ids, topic, request_call_id=str(request.id), message_id=expected_mid,
+                ok=False, uncertain=is_uncertain,
+            )
     return answer
 
 
