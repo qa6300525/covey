@@ -407,6 +407,7 @@
 | `core/serving.py` | The thread a local HTTP server serves on |
 | `core/session_guard.py` | Block only the affected native identity |
 | `core/session_state.py` | A topic's native session id in its state file, read (read_session_id) and replaced only from the revision it … |
+| `core/shown_images.py` | Which files a checkpoint's `show_images` may name |
 | `core/slash_catalog.py` | Catalog of slash commands and locally installed skills for the Web Workbench composer |
 | `core/source_book.py` | The owner's messages the Bridge still acts on, kept so a recall or an edit of one is noticed |
 | `core/spaces.py` | Spaces: the chats the Bridge works in, and what each is for |
