@@ -182,6 +182,64 @@ def acted(env, pid, request, what) -> None:
     projects.update(env.state_dir, pid, change)
 
 
+def link_lead_back(env, pid, request, topic_id, *, text, after=None) -> str:
+    """交回 for a same-project ``lead_request`` with ``back=True`` (when 协作 is on): links the member topic opened or
+    dispatched by this lead turn back to the requesting member topic so its authorized result returns automatically."""
+    feature = getattr(env, "collab", None)
+    if feature is None or not topic_id or not getattr(request, "job_key", ""):
+        return ""
+    state = Path(env.state_dir)
+    chat = env.chat()
+    taken = [
+        item for item in project_lead.taken_receipts(state, pid, str(request.job_key))
+        if item.get("kind") == project_lead.LEAD_REQUEST_KIND and item.get("back") is True
+        and item.get("thread") and item.get("thread") != topic_id
+    ]
+    if not taken:
+        return ""
+    matched = [item for item in taken if topic_id in (item.get("targets") or ())]
+    if len(matched) == 1:
+        chosen = matched[0]
+    elif not matched and len(taken) == 1 and (after == 0 or not taken[0].get("targets")):
+        chosen = taken[0]
+    else:
+        return ""
+    integrator = str(chosen.get("thread") or "")
+    root_msg = str(chosen.get("source_message_id") or "")
+    root_key = str(chosen.get("source_job_key") or root_msg)
+    root_job_id = int(chosen.get("source_job_id") or 0)
+    if not integrator or not root_msg:
+        return ""
+    if after is None:
+        from covey.core.jobs import topic_job_records
+        from covey.core.statuses import ENDED
+
+        after = max(
+            (int(row.get("job_id") or 0) for row in topic_job_records(state, topic_id, chat_id=chat)
+             if row.get("status") in ENDED),
+            default=0,
+        )
+    root = {
+        "message_id": root_msg,
+        "job_key": root_key,
+        "job_id": root_job_id,
+        "words": str(chosen.get("owner_words") or ""),
+    }
+    from types import SimpleNamespace
+
+    topics_mgr = getattr(env, "topics", None)
+    default_app = getattr(topics_mgr, "apps", {}).get(getattr(topics_mgr, "default", "")) if topics_mgr else None
+    base_ctx = default_app.harness.context if default_app is not None else SimpleNamespace(state_dir=state)
+    found = feature.hand_back(
+        base_ctx, chat, root=root, integrator=integrator, helper=topic_id,
+        text=text or str(chosen.get("ask") or ""), after=after,
+    )
+    label = topic_label(state, integrator) or "发起的话题"
+    if found.get("refused"):
+        return f"没能约好做完交回 {label}（{found['refused']}）：结果需到该话题查看"
+    return f"它做完 Bridge 会把结论交回 {label}，{label} 接着合起来交给主人，你不用转述、不用等"
+
+
 def project_topic_start(env, request):
     pid, record = lead(env, request)
     active(record, "开新话题")
@@ -191,6 +249,9 @@ def project_topic_start(env, request):
     if topic:
         projects.add_member(env.state_dir, pid, topic)  # Again for a request that ran before: once only.
         acted(env, pid, request, "start")
+        back_note = link_lead_back(env, pid, request, topic, text=str(request.args.get("prompt") or ""), after=0)
+        if back_note:
+            answer = {**answer, "text": butler_topics.joined(answer["text"], back_note)}
         answer = files_left(env, request, answer)
     return answer if answer.get("ok") else {**answer, "text": "没有开出话题：" + answer["text"]}
 
@@ -343,9 +404,19 @@ def project_topic_send(env, request):
             return reply(False, refused)
     args = {"topic": topic, "text": request.args.get("text"), "note": request.args.get("note"),
             "attachments": request.args.get("attachments")}
+    from covey.core.jobs import topic_job_records
+    from covey.core.statuses import ENDED
+    prior_ended = max(
+        (int(row.get("job_id") or 0) for row in topic_job_records(state, topic, chat_id=chat)
+         if row.get("status") in ENDED),
+        default=0,
+    )
     answer = butler_topics.topic_send(env, dataclasses.replace(request, args=args))
     if answer.get("ok"):
         acted(env, pid, request, "send")
+        back_note = link_lead_back(env, pid, request, topic, text=str(request.args.get("text") or ""), after=prior_ended)
+        if back_note:
+            answer = {**answer, "text": butler_topics.joined(answer["text"], back_note)}
         answer = files_left(env, request, answer)
     return answer
 

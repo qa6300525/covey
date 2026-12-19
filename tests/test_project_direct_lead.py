@@ -1,0 +1,540 @@
+"""同专项话题直达负责人协调测试 (T419 / T415 #8989 隔离回放):
+- 同专项成员话题的协调请求（ask_lead 与同专项 ask_butler 兜底）经系统核实归属后，静默进入所属专项负责人收件箱并唤醒负责人，
+  无管家轮次、无私聊顶层转交消息、不触发目标真实执行。
+- 跨专项、专项外普通话题、管家专属操作、普通话题仍保留管家路径。
+- 与 thread_end 结束回执去重（正序、反序、council_held 释放、token/progress 保留）。
+- 并发、重启恢复、归属变化、专项暂停/取消、投递不确定、防重复与防循环、不冒充主人/不扩大授权。
+- 保留只读咨询 (collab_ask)、结果交回 (back: true) 与原有开关行为。
+"""
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from support.records import write_topic
+
+from covey.app import butler_asks as asks
+from covey.app import detached, project_lead, project_loop, project_members, project_tools
+from covey.app.runs import Runs
+from covey.core import butler, projects, turn_source
+from covey.core.history_storage import append_history
+from covey.core.jobs import find_job_record, upsert_job_record
+from covey.core.state import read_object
+from covey.core.topics import topic_file
+
+CHAT = "oc_owner"
+OWNER = "ou_owner"
+TOPIC_415 = "a1" * 16
+TOPIC_407 = "b2" * 16
+TOPIC_OTHER_PROJ = "c3" * 16
+TOPIC_ORDINARY = "d4" * 16
+PID_A = "e8ce922084be"
+PID_B = "9a3a14b38f94"
+LEAD_A = projects.lead_topic_id(CHAT, PID_A)
+LEAD_B = projects.lead_topic_id(CHAT, PID_B)
+
+
+class DirectLeadCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name)
+        self.enterContext(mock.patch.dict(os.environ, {
+            projects.ENV: "1",
+            projects.AUTOWAKE_ENV: "1",
+            turn_source.SWITCH: "1",
+        }))
+        self.enterContext(mock.patch.object(butler, "enabled", return_value=True))
+        self.logs: list[str] = []
+
+        # Project A: Coding回流Badcase评测集建设 (members: T415, T407)
+        rec_a = projects.new_record(chat_id=CHAT, name="Coding回流Badcase评测集建设",
+                                    goal="完成Badcase合包与离线打标评测", project_id=PID_A, now=1000.0)
+        projects.create(self.state, rec_a)
+        write_topic(self.state, topic_id=LEAD_A, chat_id=CHAT, title="负责人A",
+                    project=projects.project_field(PID_A, projects.LEAD))
+        write_topic(self.state, topic_id=TOPIC_415, chat_id=CHAT, topic_number=415, title="长尾合包线",
+                    root_id="om_root_415", project=projects.project_field(PID_A, projects.MEMBER))
+        write_topic(self.state, topic_id=TOPIC_407, chat_id=CHAT, topic_number=407, title="离线打标线",
+                    root_id="om_root_407", project=projects.project_field(PID_A, projects.MEMBER))
+        projects.add_member(self.state, PID_A, TOPIC_415, now=1000.0)
+        projects.add_member(self.state, PID_A, TOPIC_407, now=1000.0)
+
+        # Project B: 另一专项 (member: T500)
+        rec_b = projects.new_record(chat_id=CHAT, name="模型训练基础设施", goal="维护训练集群",
+                                    project_id=PID_B, now=1000.0)
+        projects.create(self.state, rec_b)
+        write_topic(self.state, topic_id=LEAD_B, chat_id=CHAT, title="负责人B",
+                    project=projects.project_field(PID_B, projects.LEAD))
+        write_topic(self.state, topic_id=TOPIC_OTHER_PROJ, chat_id=CHAT, topic_number=500, title="训练节点排查",
+                    root_id="om_root_500", project=projects.project_field(PID_B, projects.MEMBER))
+        projects.add_member(self.state, PID_B, TOPIC_OTHER_PROJ, now=1000.0)
+
+        # Ordinary topic outside any project: T600
+        write_topic(self.state, topic_id=TOPIC_ORDINARY, chat_id=CHAT, topic_number=600, title="普通调研话题",
+                    root_id="om_root_600")
+
+        self.access = SimpleNamespace(
+            owner_turn=lambda chat, sender: sender in ("", OWNER) and chat == CHAT,
+            agent_chat=lambda chat, group=None: chat == CHAT,
+            spaces=SimpleNamespace(personal_groups=()),
+        )
+        self.base = SimpleNamespace(profile="prof", state_dir=self.state)
+        self.butler_enqueue = mock.Mock(
+            side_effect=lambda ctx, text, chat, message, **kwargs: SimpleNamespace(message_id=message)
+        )
+        self.lead_wakes: list[tuple[str, str, str]] = []
+
+        def lead_enqueue(ctx, text, chat, message, **kwargs):
+            self.lead_wakes.append((ctx.topic_id, message, text))
+            upsert_job_record(
+                self.state, message, status="queued", job_id=9000 + len(self.lead_wakes),
+                topic_id=ctx.topic_id, chat_id=chat, message_id=message, user_text=text,
+            )
+            return SimpleNamespace(message_id=message)
+
+        root_butler = butler.butler_topic_id(CHAT)
+        self.butler_app = SimpleNamespace(
+            harness=SimpleNamespace(context=self.base),
+            submission=SimpleNamespace(
+                event_context=lambda context, event: SimpleNamespace(
+                    topic_id=root_butler, history_path=self.state / "topics" / root_butler / "history.jsonl"),
+                enqueue_chat_job=self.butler_enqueue,
+            ),
+        )
+        self.lead_app = SimpleNamespace(
+            harness=SimpleNamespace(context=self.base),
+            submission=SimpleNamespace(
+                event_context=lambda context, event: SimpleNamespace(
+                    topic_id=LEAD_A if str(event.get("message_id") or "").startswith(f"lead-{PID_A}-") else LEAD_B,
+                    history_path=self.state / "topics" / (
+                        LEAD_A if str(event.get("message_id") or "").startswith(f"lead-{PID_A}-") else LEAD_B
+                    ) / "history.jsonl",
+                ),
+                enqueue_chat_job=lead_enqueue,
+            ),
+        )
+        self.app_for = mock.Mock(return_value=self.butler_app)
+        self.send_text = mock.Mock(return_value="om_butler_top")
+        self.send_message = mock.Mock(return_value="om_thread_note")
+        self.env = SimpleNamespace(
+            state_dir=self.state,
+            topics=SimpleNamespace(apps={"claude": self.lead_app}, default="claude"),
+            chat=lambda: CHAT,
+        )
+        self.runtime = SimpleNamespace(
+            access=self.access, log=self.logs.append, owner_open_id=OWNER, in_runner=False,
+        )
+        self.loop = project_loop.ProjectLoop(self.runtime, self.env)
+        self.gateway = SimpleNamespace(
+            runtime=self.runtime,
+            topics=self.env.topics,
+            butler=SimpleNamespace(app_for=self.app_for, keep_topic=lambda ctx, app, chat: "claude-butler"),
+            messenger=SimpleNamespace(send_text=self.send_text, send_message=self.send_message),
+            voice=SimpleNamespace(safe_key=lambda key: key, key=lambda *parts: "-".join(map(str, parts))),
+            project_loop=self.loop,
+            collab=None,
+            council_after=None,
+        )
+        self.ctx = SimpleNamespace(state_dir=self.state, profile="prof")
+        self.enterContext(mock.patch.object(asks, "context_for_job", return_value=SimpleNamespace(
+            profile="prof", reply_to_message_id="om_thread_reply")))
+        self.enterContext(mock.patch("covey.app.butler_harness.chosen", return_value=("claude", "")))
+
+    def make_turn(
+        self,
+        key="web-6696ddcc-762c-4df9-8d5f-b1da72d9cafe",
+        *,
+        topic=TOPIC_415,
+        job_id=8989,
+        user_text="打标并行起来吧。",
+        checkpoint=None,
+        input_tokens=1200,
+        output_tokens=300,
+        **fields,
+    ):
+        cp_path = self.state / f"{key}.cp.json"
+        cp_data = {"phase": "已完成阶段交接包", **(checkpoint or {})}
+        cp_path.write_text(json.dumps(cp_data, ensure_ascii=False), encoding="utf-8")
+        history = topic_file(self.state, topic).parent / "history.jsonl"
+        append_history(history, "user", user_text, {"message_id": key})
+        rec = {
+            "status": "done",
+            "verified_reply_authorized": True,
+            "job_id": job_id,
+            "topic_id": topic,
+            "chat_id": CHAT,
+            "message_id": key,
+            "sender_id": OWNER,
+            "user_text": user_text,
+            "checkpoint_path": str(cp_path),
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "created_at": "2026-12-19T15:30:00+08:00",
+            **fields,
+        }
+        upsert_job_record(self.state, key, **rec)
+        return SimpleNamespace(message_id=key, job_id=job_id, topic_id=topic, chat_id=CHAT)
+
+
+class ReplayT415Test(DirectLeadCase):
+    """T415 #8989 隔离样例回放：同专项请求只交负责人一次，无管家轮次、无顶层转交消息、无重复 thread_end、不触发真实打标。"""
+
+    def test_t415_8989_isolated_replay_routes_silently_to_project_lead_once(self):
+        # Exact anonymized shape of T415 #8989, including lowercase path token `t404_handoff_manifest` that must NOT
+        # be misparsed as an external topic T404.
+        ask_payload = {
+            "ask": (
+                "按主人要求立即启动并行行为打标：请通知专项「Coding回流Badcase评测集建设」的离线打标线 T407，"
+                "立即消费 T415 刚原子合并更新的统一交接包（/isolated/t404_doubao_new2/adjudication/t404_handoff_manifest.json）。"
+            ),
+            "why": "离线行为打标由专项内 T407 负责，本话题（T415）已完成阶段合包，需协调 T407 并行起跑。",
+        }
+        # Also verify substring project name ("评测") does not falsely classify this as cross-project.
+        sub_pid = "112233445566"
+        projects.create(self.state, projects.new_record(chat_id=CHAT, name="评测", goal="独立小专项", project_id=sub_pid))
+
+        job = self.make_turn(checkpoint={asks.FIELD: ask_payload})
+        detached.after_job(self.gateway, self.lead_app, job, self.ctx)
+
+        # 1. No butler turn, no top-level Feishu handover message, no thread warning.
+        self.send_text.assert_not_called()
+        self.butler_enqueue.assert_not_called()
+        self.send_message.assert_not_called()
+
+        # 2. Exactly one receipt in Project A's inbox: kind=lead_request (no duplicate thread_end).
+        items = project_lead.inbox_items(self.state, PID_A)
+        self.assertEqual(len(items), 1)
+        receipt = items[0]
+        self.assertEqual(receipt["kind"], project_lead.LEAD_REQUEST_KIND)
+        self.assertEqual(receipt["thread"], TOPIC_415)
+        self.assertEqual(receipt["source_job_key"], job.message_id)
+        self.assertEqual(receipt["source_job_id"], 8989)
+        self.assertEqual(receipt["source_message_id"], job.message_id)
+        self.assertEqual(receipt["targets"], [TOPIC_407])
+        self.assertIn("T415 任务 #8989", receipt["text"])
+        self.assertIn("非主人直接向负责人发令", receipt["text"])
+        self.assertIn(f"msg:{job.message_id}", receipt["text"])
+        self.assertIn("打标并行起来吧。", receipt["text"])
+        self.assertIn("T407", receipt["text"])
+
+        # 3. Tokens counted once; lead woken exactly once (via standard lead-<pid>-1 wake turn).
+        proj_after = projects.read_record(self.state, PID_A)
+        self.assertEqual(proj_after["tokens_used"], 1500)
+        self.assertEqual(len(self.lead_wakes), 1)
+        self.assertEqual(self.lead_wakes[0][0], LEAD_A)
+        self.assertTrue(self.lead_wakes[0][1].startswith(f"lead-{PID_A}-"))
+
+        # 4. Lead's inbox_block places lead_request in the "先看：" section, and T407 itself has no auto-dispatched job.
+        pack = project_lead.inbox_block(self.state, items, proj_after)
+        self.assertIn("先看：", pack)
+        self.assertIn("lead_request（T415）", pack)
+        self.assertEqual(project_loop.topic_job_records(self.state, TOPIC_407), [])
+
+        # 5. Replaying after_job / tick produces no duplicate receipt or second wake.
+        detached.after_job(self.gateway, self.lead_app, job, self.ctx)
+        self.loop.tick()
+        self.assertEqual(len(project_lead.inbox_items(self.state, PID_A)), 1)
+        self.assertEqual(len(self.lead_wakes), 1)
+
+
+class PromptAndRoutingTest(DirectLeadCase):
+    def test_prompt_differentiates_project_member_and_ordinary_topic(self):
+        runs = SimpleNamespace(runtime=self.runtime)
+        ctx_member = SimpleNamespace(state_dir=self.state, topic_id=TOPIC_415)
+        job_member = SimpleNamespace(topic_id=TOPIC_415, chat_id=CHAT, message_id="om_m1", sender_id=OWNER)
+        note_member = Runs._ask_note(runs, ctx_member, job_member)
+        self.assertIn("ask_lead", note_member)
+        self.assertIn("Coding回流Badcase评测集建设", note_member)
+        self.assertIn("collab_ask", note_member)
+        self.assertIn("ask_butler", note_member)
+        self.assertIn('"back":true', note_member)
+        self.assertEqual(find_job_record(self.state, "om_m1")["ask_project_id"], PID_A)
+
+        ctx_ord = SimpleNamespace(state_dir=self.state, topic_id=TOPIC_ORDINARY)
+        job_ord = SimpleNamespace(topic_id=TOPIC_ORDINARY, chat_id=CHAT, message_id="om_o1", sender_id=OWNER)
+        note_ord = Runs._ask_note(runs, ctx_ord, job_ord)
+        self.assertNotIn("ask_lead", note_ord)
+        self.assertIn("要管家办的事", note_ord)
+
+        # Non-owner / lead-dispatched / retry turns get no coordination rule.
+        for bad_mid in ("main-tok1", f"lead-{PID_A}-1", "revisit-a1-1-0", "answer-q1"):
+            self.assertEqual(
+                Runs._ask_note(runs, ctx_member, SimpleNamespace(
+                    topic_id=TOPIC_415, chat_id=CHAT, message_id=bad_mid, sender_id=OWNER)),
+                "",
+            )
+
+    def test_explicit_ask_lead_routes_to_lead_and_cross_project_keeps_butler(self):
+        # 1. Explicit ask_lead targeting T407 -> lead inbox, no butler.
+        j1 = self.make_turn("om_lead1", job_id=9001, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 启动离线打标", "why": "合包就绪", "targets": ["T407"]}
+        })
+        detached.after_job(self.gateway, self.lead_app, j1, self.ctx)
+        self.assertEqual(len(project_lead.inbox_items(self.state, PID_A)), 1)
+        self.butler_enqueue.assert_not_called()
+        self.send_text.assert_not_called()
+
+        # 2. Member asks about cross-project topic T500 (Project B) -> butler route preserved!
+        j2 = self.make_turn("om_cross1", job_id=9002, user_text="让 T500 一起查一下节点", checkpoint={
+            asks.FIELD: {"ask": "请通知 T500 排查训练节点", "why": "跨专项依赖"}
+        })
+        asks.collect(self.gateway, j2, self.ctx)
+        self.assertEqual(self.send_text.call_count, 1)
+        self.assertEqual(self.butler_enqueue.call_count, 1)
+        self.assertEqual(len(project_lead.inbox_items(self.state, PID_A)), 1)
+        self.assertEqual(len(project_lead.inbox_items(self.state, PID_B)), 0)
+
+        # 3. Cross-project topic mistakenly placed in ask_lead -> downgraded to butler route, never sent to Project A lead!
+        j3 = self.make_turn("om_cross2", job_id=9003, user_text="把结果给普通话题 T600", checkpoint={
+            asks.LEAD_FIELD: {"ask": "请通知 T600 参考这份数据", "why": "外部参考", "targets": ["T600"]}
+        })
+        asks.collect(self.gateway, j3, self.ctx)
+        self.assertEqual(self.send_text.call_count, 2)
+        self.assertEqual(self.butler_enqueue.call_count, 2)
+        self.assertEqual(len(project_lead.inbox_items(self.state, PID_A)), 1)
+
+        # 4. Butler-only intent (open new project / move out) -> butler route preserved!
+        j4 = self.make_turn("om_newproj", job_id=9004, user_text="单独开个专项做这件事", checkpoint={
+            asks.FIELD: {"ask": "新开一个专项专门推进评测平台化，把 T415 移出当前专项", "why": "需要独立专项"}
+        })
+        asks.collect(self.gateway, j4, self.ctx)
+        self.assertEqual(self.send_text.call_count, 3)
+        self.assertEqual(self.butler_enqueue.call_count, 3)
+
+        # 5. Ordinary topic keeps butler route.
+        j5 = self.make_turn("om_ord1", topic=TOPIC_ORDINARY, job_id=9005, user_text="帮我转给 T407", checkpoint={
+            asks.FIELD: {"ask": "请转给 T407 处理", "why": "普通话题无法直接协调"}
+        })
+        asks.collect(self.gateway, j5, self.ctx)
+        self.assertEqual(self.send_text.call_count, 4)
+        self.assertEqual(self.butler_enqueue.call_count, 4)
+
+
+class DedupConcurrencyRestartAndBoundariesTest(DirectLeadCase):
+    def test_reverse_order_thread_end_is_superseded_by_lead_request(self):
+        job = self.make_turn("om_rev1", job_id=9010, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 并行打标", "why": "合包完成", "targets": ["T407"]}
+        })
+        # Out-of-order: project_loop.after_runner writes thread_end first.
+        project_loop.after_runner(self.logs.append, self.state, job)
+        before = project_lead.inbox_items(self.state, PID_A)
+        self.assertEqual([item["kind"] for item in before], ["thread_end"])
+        self.assertEqual(before[0]["source_job_key"], "om_rev1")
+
+        # Then butler_asks.collect writes lead_request and supersedes the unread thread_end.
+        asks.collect(self.gateway, job, self.ctx)
+        after = project_lead.inbox_items(self.state, PID_A)
+        self.assertEqual([item["kind"] for item in after], [project_lead.LEAD_REQUEST_KIND])
+
+    def test_concurrent_collect_and_wake_deliver_once(self):
+        job = self.make_turn("om_conc1", job_id=9011, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 并发验证", "why": "就绪", "targets": ["T407"]}
+        })
+        barrier = threading.Barrier(4)
+
+        def worker():
+            barrier.wait()
+            detached.after_job(self.gateway, self.lead_app, job, self.ctx)
+
+        threads = [threading.Thread(target=worker) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(len(project_lead.inbox_items(self.state, PID_A)), 1)
+        self.assertEqual(len(self.lead_wakes), 1)
+        self.butler_enqueue.assert_not_called()
+
+    def test_restart_recovery_for_interrupted_lead_sending_ledger(self):
+        # Case A: process crashed after writing butler-asks state="sending" and BEFORE writing inbox file.
+        j1 = self.make_turn("om_crash_a", job_id=9012, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 恢复补跑", "why": "重启演练", "targets": ["T407"]}
+        })
+        rec_path = asks.record_path(self.state, "om_crash_a")
+        rec_path.parent.mkdir(parents=True, exist_ok=True)
+        rec_path.write_text(json.dumps({
+            "job_key": "om_crash_a", "job_id": 9012, "topic_id": TOPIC_415, "chat_id": CHAT,
+            "route": "lead", "project_id": PID_A, "receipt_id": asks.lead_receipt_id("om_crash_a"),
+            "ask": "请 T407 恢复补跑", "why": "重启演练", "state": "sending", "at": time.time(),
+        }, ensure_ascii=False), encoding="utf-8")
+
+        asks.collect(self.gateway, j1, self.ctx)
+        self.assertEqual(read_object(rec_path)["state"], "routed_lead")
+        self.assertEqual(len(project_lead.inbox_items(self.state, PID_A)), 1)
+
+        # Case B: process crashed AFTER inbox file was written (and even already taken by a lead turn),
+        # before butler-asks ledger updated to routed_lead. Replay must NOT clear taken_by or duplicate.
+        j2 = self.make_turn("om_crash_b", job_id=9013, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 核验二", "why": "重启演练2", "targets": ["T407"]}
+        })
+        rid2 = asks.lead_receipt_id("om_crash_b")
+        project_lead.add_receipt(self.state, PID_A, project_lead.LEAD_REQUEST_KIND, "已有回执",
+                                 thread=TOPIC_415, receipt_id=rid2)
+        project_lead.take_receipts(self.state, PID_A, f"lead-{PID_A}-1")
+        rec_path2 = asks.record_path(self.state, "om_crash_b")
+        rec_path2.write_text(json.dumps({
+            "job_key": "om_crash_b", "job_id": 9013, "topic_id": TOPIC_415, "chat_id": CHAT,
+            "route": "lead", "project_id": PID_A, "receipt_id": rid2,
+            "ask": "请 T407 核验二", "why": "重启演练2", "state": "sending", "at": time.time(),
+        }, ensure_ascii=False), encoding="utf-8")
+
+        asks.collect(self.gateway, j2, self.ctx)
+        self.assertEqual(read_object(rec_path2)["state"], "routed_lead")
+        taken = [x for x in project_lead.inbox_items(self.state, PID_A) if x["id"] == rid2]
+        self.assertEqual(len(taken), 1)
+        self.assertEqual(taken[0]["taken_by"], f"lead-{PID_A}-1")
+
+    def test_uncertain_lead_write_never_falls_back_to_butler_or_retries_same_words(self):
+        j1 = self.make_turn("om_unc1", job_id=9014, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 启动验证", "why": "盘写失败模拟", "targets": ["T407"]}
+        })
+        with mock.patch.object(project_lead, "add_receipt", side_effect=OSError("disk timeout")):
+            asks.collect(self.gateway, j1, self.ctx)
+        self.assertEqual(read_object(asks.record_path(self.state, "om_unc1"))["state"], "lead_uncertain")
+        self.butler_enqueue.assert_not_called()
+        self.send_text.assert_not_called()
+        self.assertIn("状态未确认", self.send_message.call_args.args[2])
+
+        # A later turn copying the same checkpoint words must not double-send either.
+        j2 = self.make_turn("om_unc2", job_id=9015, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 启动验证", "why": "盘写失败模拟", "targets": ["T407"]}
+        })
+        asks.collect(self.gateway, j2, self.ctx)
+        self.assertEqual(len(project_lead.inbox_items(self.state, PID_A)), 0)
+        self.butler_enqueue.assert_not_called()
+
+    def test_membership_changes_and_project_states_are_enforced(self):
+        # 1. Source topic moved from Project A to Project B mid-turn: ask_lead must be rejected, not leaked to B!
+        j_moved = self.make_turn("om_move1", job_id=9020, ask_project_id=PID_A, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请安排下一步", "why": "原专项协调"}
+        })
+        project_members.move_topic(self.state, PID_A, PID_B, TOPIC_415, why="改归 B")
+        asks.collect(self.gateway, j_moved, self.ctx)
+        self.assertEqual(read_object(asks.record_path(self.state, "om_move1"))["state"], "membership_changed")
+        self.assertFalse(any(x["kind"] == project_lead.LEAD_REQUEST_KIND for x in project_lead.inbox_items(self.state, PID_B)))
+        self.assertIn("专项归属在执行期间已变更", self.send_message.call_args.args[2])
+
+        # Move back to Project A for next checks; move target T407 to Project B.
+        project_members.move_topic(self.state, PID_B, PID_A, TOPIC_415, why="迁回 A")
+        project_members.move_topic(self.state, PID_A, PID_B, TOPIC_407, why="T407 移去 B")
+        j_target_moved = self.make_turn("om_tmove", job_id=9021, ask_project_id=PID_A, checkpoint={
+            asks.FIELD: {"ask": "请通知 T407 启动并行打标", "why": "原本同专项"}
+        })
+        asks.collect(self.gateway, j_target_moved, self.ctx)
+        # Target T407 is now in Project B -> cross-project -> routed to butler, NOT Project A lead!
+        self.assertEqual(self.butler_enqueue.call_count, 1)
+        self.assertFalse(any(x["kind"] == project_lead.LEAD_REQUEST_KIND for x in project_lead.inbox_items(self.state, PID_A)))
+
+        # Move T407 back to Project A; pause Project A by owner stop -> stored in inbox, NOT woken, NOT reopened!
+        project_members.move_topic(self.state, PID_B, PID_A, TOPIC_407, why="T407 迁回 A")
+        projects.set_state(self.state, PID_A, projects.PAUSED, projects.OWNER_STOP)
+        j_paused = self.make_turn("om_paused", job_id=9022, ask_project_id=PID_A, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 继续打标", "why": "合包完成", "targets": ["T407"]}
+        })
+        asks.collect(self.gateway, j_paused, self.ctx)
+        self.assertEqual(read_object(asks.record_path(self.state, "om_paused"))["state"], "lead_paused")
+        self.assertEqual(projects.read_record(self.state, PID_A)["state"], projects.PAUSED)
+        self.assertEqual(len(self.lead_wakes), 0)
+        self.assertIn("处于暂停状态", self.send_message.call_args.args[2])
+
+        # IDLE-folded project auto-reopens and wakes normally.
+        projects.update(self.state, PID_A, lambda d: d.update(state=projects.PAUSED, state_reason=projects.IDLE))
+        j_idle = self.make_turn("om_idle", job_id=9023, ask_project_id=PID_A, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 展开执行", "why": "空闲恢复", "targets": ["T407"]}
+        })
+        asks.collect(self.gateway, j_idle, self.ctx)
+        self.assertEqual(read_object(asks.record_path(self.state, "om_idle"))["state"], "routed_lead")
+        self.assertEqual(projects.read_record(self.state, PID_A)["state"], projects.ACTIVE)
+        self.assertEqual(len(self.lead_wakes), 1)
+
+    def test_anti_loop_and_no_privilege_escalation_and_switches(self):
+        # 1. Lead-dispatched member turn (main-...) or retry or collab_ask cannot trigger ask_lead loop.
+        for key, extra in (
+            ("main-lead-dispatch", {}),
+            ("om_retry1", {"auto_retry": 1}),
+            ("om_collab1", {"turn_source": turn_source.make(turn_source.ASK, asserted_by="topic", collab="c1")}),
+            ("om_unauth", {"verified_reply_authorized": False}),
+            ("om_failed", {"status": "failed"}),
+        ):
+            j = self.make_turn(key, job_id=9030, checkpoint={
+                asks.LEAD_FIELD: {"ask": f"尝试循环 {key}", "why": "循环测试", "targets": ["T407"]}
+            }, **extra)
+            asks.collect(self.gateway, j, self.ctx)
+        self.assertEqual(project_lead.inbox_items(self.state, PID_A), [])
+        self.butler_enqueue.assert_not_called()
+
+        # 2. Lead wake turn created by lead_request does NOT impersonate owner and cannot adopt external topics
+        # or rewrite locked project goal without explicit authorization.
+        j_ok = self.make_turn("om_authcheck", job_id=9031, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 执行打标", "why": "正常协调", "targets": ["T407"]}
+        })
+        asks.collect(self.gateway, j_ok, self.ctx)
+        self.assertEqual(len(self.lead_wakes), 1)
+        wake_key = self.lead_wakes[0][1]
+        wake_job = find_job_record(self.state, wake_key)
+        self.assertFalse(project_lead.owner_message(wake_job))
+        projects.update(self.state, PID_A, lambda d: d.update(lead_goal={"text": "已锁定目标", "at": time.time() + 60, "job": "om_0"}))
+        req_adopt = SimpleNamespace(job_key=wake_key, args={"threads": ["T600"]})
+        self.assertFalse(project_tools._adopt_authorized(self.env, self.state, projects.read_record(self.state, PID_A), req_adopt))
+        self.assertFalse(project_tools._goal_change_authorized(
+            self.env, self.state, projects.read_record(self.state, PID_A), req_adopt, time.time() + 60))
+
+        # 3. With COVEY_PROJECTS off or butler off: nothing offered, nothing routed.
+        with mock.patch.dict(os.environ, {projects.ENV: ""}):
+            j_off = self.make_turn("om_off", job_id=9032, checkpoint={
+                asks.LEAD_FIELD: {"ask": "开关关闭不应路由", "why": "off", "targets": ["T407"]}
+            })
+            asks.collect(self.gateway, j_off, self.ctx)
+            self.assertFalse(asks.record_path(self.state, "om_off").exists())
+        with mock.patch.object(butler, "enabled", return_value=False):
+            j_nobutler = self.make_turn("om_nobutler", job_id=9033, checkpoint={
+                asks.LEAD_FIELD: {"ask": "管家关闭不应路由", "why": "off", "targets": ["T407"]}
+            })
+            asks.collect(self.gateway, j_nobutler, self.ctx)
+            self.assertFalse(asks.record_path(self.state, "om_nobutler").exists())
+        # 4. With COVEY_COLLAB off: member prompt omits LEAD_BACK_RULE.
+        with mock.patch.dict(os.environ, {turn_source.SWITCH: ""}):
+            self.assertNotIn('"back":true', asks.rule_for(self.state, TOPIC_415, CHAT))
+
+    def test_lead_request_preserves_hand_back_when_collab_enabled(self):
+        j_back = self.make_turn("om_back1", job_id=9040, user_text="请 T407 跑完把结果交回 T415", checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 跑完并把结论交回 T415", "why": "需汇总", "targets": ["T407"], "back": True}
+        })
+        asks.collect(self.gateway, j_back, self.ctx)
+        items = project_lead.inbox_items(self.state, PID_A)
+        self.assertEqual(len(items), 1)
+        self.assertTrue(items[0].get("back"))
+        self.assertIn("要求做完交回 T415", items[0]["text"])
+
+        # Lead takes the receipt on its wake turn and dispatches to T407 -> hand_back linked automatically.
+        wake_key = self.lead_wakes[0][1]
+        project_lead.take_receipts(self.state, PID_A, wake_key)
+        flow = SimpleNamespace(hand_back=mock.Mock(return_value={"collab": {"id": "cb_1"}}))
+        env_with_collab = SimpleNamespace(
+            state_dir=self.state, topics=self.env.topics, chat=lambda: CHAT, collab=flow,
+        )
+        req = SimpleNamespace(job_key=wake_key, args={"thread": "T407", "text": "消费交接包开始打标"})
+        note = project_tools.link_lead_back(env_with_collab, PID_A, req, TOPIC_407, text="消费交接包开始打标", after=5)
+        self.assertIn("交回 T415", note)
+        _, kwargs = flow.hand_back.call_args
+        self.assertEqual((kwargs["integrator"], kwargs["helper"], kwargs["after"]), (TOPIC_415, TOPIC_407, 5))
+        self.assertEqual((kwargs["root"]["message_id"], kwargs["root"]["job_id"]), ("om_back1", 9040))
+
+        # Self-target is never linked back to itself; with collab off (env.collab is None), nothing linked.
+        flow.hand_back.reset_mock()
+        self.assertEqual(project_tools.link_lead_back(env_with_collab, PID_A, req, TOPIC_415, text="self", after=0), "")
+        self.assertEqual(project_tools.link_lead_back(self.env, PID_A, req, TOPIC_407, text="off", after=0), "")
+        flow.hand_back.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()

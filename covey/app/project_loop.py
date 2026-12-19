@@ -80,7 +80,7 @@ RECEIPT_ENDS = ("done", "failed", "cancelled")  # What a member's receipt says; 
 RECEIPT_JOB = re.compile(r"的任务 #(\d+) ")
 SAID = 300  # Characters of the owner's words in an ``owner_said`` receipt.
 RETOLD = ("thread", "note")  # The report kinds that would tell a result the owner was sent again; a milestone or finish goes on.
-ALWAYS_WAKE = ("start", "owner_choice", "question")  # The receipts that wake the lead without COVEY_PROJECT_AUTOWAKE=1.
+ALWAYS_WAKE = ("start", "owner_choice", "question", project_lead.LEAD_REQUEST_KIND)  # The receipts that wake the lead without COVEY_PROJECT_AUTOWAKE=1.
 ASK_ORIGIN = "project_ask"
 QUIET_ENDS = ("done", "waiting_user")
 CHOICE_RECEIPT = {
@@ -794,7 +794,16 @@ def after_runner(log, state_dir, job) -> None:
             else None
         )
         first = count_tokens(state_dir, found.id, key, record_tokens(record), also=also)
-        if first and ended and (held or quiet or council_live):
+        covered_by_lead = first and ended and project_lead.has_lead_request(state_dir, found.id, key)
+        if first and ended and covered_by_lead:
+            checkpoint = str(record.get("checkpoint_path") or "")
+            cp = read_checkpoint(Path(checkpoint)) if checkpoint else {}
+            try:
+                project_context.collect_progress(state_dir, found.id, topic, record, cp)
+            except (OSError, ValueError, KeyError, TypeError, OverflowError):
+                pass
+            log(f"project receipt deduped job=#{record.get('job_id')}: covered by lead_request")
+        elif first and ended and (held or quiet or council_live):
             why_hold = "its retry is to come" if held else "a quiet look" if quiet else "a multi-model council started"
             log(f"project receipt held job=#{record.get('job_id')}: {why_hold}")
         elif first and ended:
@@ -828,7 +837,7 @@ def end_receipt(state_dir, project_id, topic, key, record) -> dict:
     owner_stop = status == "cancelled" and look.owner_stopped(record) is True
     return project_lead.add_receipt(state_dir, project_id, "thread_end", head + (f"：{detail}" if detail else ""),
                                     thread=topic, relayed=relayed_to_owner(state_dir, key), outcome=status,
-                                    owner_stopped=owner_stop)
+                                    owner_stopped=owner_stop, source_job_key=key)
 
 
 def asked_receipt(state_dir, project_id, topic, record) -> dict:
@@ -980,6 +989,8 @@ def release_council_ends(state_dir, *, topic_id: str = "", project_id: str = "",
             council_id=cid,
             held_job_id=int(job.get("job_id") or 0),
         ):
+            continue
+        if project_lead.has_lead_request(state, pid, key):
             continue
         end_receipt(state, pid, topic, key, job)
         emitted += 1
@@ -1411,6 +1422,9 @@ class ProjectLoop:
                              "recent": [t for t in wakes["recent"] if now - t < HOUR][-projects.MAX_WAKES_HOUR:] + [now]}
             mine.append(data["wakes"]["count"])
         with wake_lock(self.env.state_dir, pid):
+            lead = str(record.get("lead_topic_id") or "")
+            if lead and lead_busy(self.env.state_dir, lead):
+                return
             fresh = projects.update(self.env.state_dir, pid, change)
             if not mine:
                 return
@@ -1419,6 +1433,19 @@ class ProjectLoop:
                 self.runtime.log(f"project woken project={pid[:8]} message={message}")
             else:
                 self.runtime.log(f"project wake not queued project={pid[:8]} message={message}")
+
+    def nudge(self, project_id: str, now=None) -> None:
+        """Immediately inspect one active project (e.g. after a same-project ``lead_request`` lands in its inbox).
+        Serialized against ``wake`` via ``wake_lock`` and never raises."""
+        if not projects.enabled() or not self.env.state_dir or not project_id:
+            return
+        try:
+            record = projects.read_record(self.env.state_dir, project_id)
+            if not record or record.get("expired") or record.get("state") != projects.ACTIVE:
+                return
+            self.look(record, time.time() if now is None else now)
+        except Exception as exc:  # noqa: BLE001 - periodic tick will pick up the inbox receipt
+            self.runtime.log(f"project nudge failed project={str(project_id)[:8]}: {type(exc).__name__}")
 
     def enqueue(self, record, message) -> bool:
         """The wake-up turn queued as a message in the lead's topic (an alias makes the message the topic's)."""

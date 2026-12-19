@@ -1157,13 +1157,21 @@ class Runs:
         return "\n\n" + revisits.REVISIT_RULE
 
     def _ask_note(self, ctx: BridgeContext, job: ReplyJob) -> str:
-        """话题转交管家's rule (app/butler_asks.py: COVEY_PROJECTS=1 with the butler on, the owner's own turn of a topic
-        in a chat with a butler), '' otherwise."""
+        """话题协调与转交规则 (app/butler_asks.py: COVEY_PROJECTS=1 with the butler on, the owner's own turn of a topic
+        in a chat with a butler; same-project members get ``LEAD_RULE`` and record their start project id for
+        membership-change checks), '' otherwise."""
         from covey.app import butler_asks
 
-        if not butler_asks.offered(self.runtime.access, ctx.state_dir, job, job.topic_id or ctx.topic_id):
+        topic = job.topic_id or ctx.topic_id
+        if not butler_asks.offered(self.runtime.access, ctx.state_dir, job, topic):
             return ""
-        return "\n\n" + butler_asks.rule()
+        proj = butler_asks.member_project(ctx.state_dir, topic, job.chat_id)
+        if proj is not None and getattr(job, "message_id", ""):
+            try:
+                upsert_job_record(ctx.state_dir, job.message_id, ask_project_id=str(proj["id"]))
+            except OSError:
+                pass
+        return "\n\n" + butler_asks.rule_for(ctx.state_dir, topic, job.chat_id)
 
     def _collab_note(self, ctx: BridgeContext, job: ReplyJob) -> str:
         """协作 (app/collab_flow.py, COVEY_COLLAB=1): the rule for asking other topics in the owner's own turn of a topic

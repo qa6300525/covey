@@ -33,24 +33,29 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import time
 from pathlib import Path
 
+from covey.app import project_lead
 from covey.app.butler_handoff import asked
 from covey.core import butler, projects, turn_source
 from covey.core.attachments import message_words
-from covey.core.checkpoint import read_checkpoint
+from covey.core.checkpoint import SUMMARY_CHARS, read_checkpoint, turn_summary
 from covey.core.history_storage import append_history, history_lines
 from covey.core.jobs import context_for_job, find_job_record, job_field
 from covey.core.locks import resource_lock
-from covey.core.state import read_object, write_json
+from covey.core.state import epoch_seconds, read_object, write_json
 from covey.core.text import cut
-from covey.core.topics import load_topic, remember_topic_message, topic_file, topic_label
+from covey.core.topics import load_topic, remember_topic_message, topic_file, topic_files, topic_label
 from covey.core.web_sync import PREFIX as WEB_PREFIX
 
 FIELD = "ask_butler"
+LEAD_FIELD = "ask_lead"
 FOLDER = "butler-asks"
+LEAD_RECEIPT_PREFIX = project_lead.LEAD_RECEIPT_PREFIX
 ASK_CHARS, WHY_CHARS, WORDS_CHARS = 400, 120, 200
+TARGETS_MAX = 8
 ENDED_WELL = ("done", "waiting_user")
 DIRECT = ("om_", WEB_PREFIX)  # The message ids of the owner's own words the Bridge took in: Feishu's, the web page's.
 SAME_DAYS = 7
@@ -60,11 +65,28 @@ RULE = ("要管家办的事：主人这一轮要的事只有管家能办（开�
         "要收进的话题（这个话题算一个）\",\"why\":\"一句：为什么要管家办\"}，回复里说这件事交给管家了。"
         "本轮结束后 Bridge 把它连同主人这一轮的原话交给管家；管家看得到全部专项和话题，"
         "开新专项还是归进已有的由它判断，你不用猜有哪些专项。主人只是问要不要开、或这件事你自己能做，就不写。")
+# Put instead of RULE when the topic is a verified member of an open project (``rule_for``): same-project coordination
+# goes silently to this project's lead via ``ask_lead``; cross-project or butler-only actions keep ``ask_butler``.
+LEAD_RULE = (
+    "同专项协调与转交：本话题属于专项「{project}」。\n"
+    "- 同专项协调（写 ask_lead，不要写 ask_butler 转管家）：主人这一轮要求协调本专项内的事（例如通知或派活本专项其他话题、"
+    "在本专项内新开子话题、调整本专项分工/进度/收尾）时，在检查点写 ask_lead："
+    "{{\"ask\":\"要本专项负责人协调什么，写清目标话题、任务上下文与主人要求\",\"why\":\"一句原因\",\"targets\":[\"T407\"]}}"
+    "（targets 可选，填涉及的同专项目标话题 T 号），回复里说明已交给本专项负责人协调。"
+    "本轮结束后 Bridge 核实归属，静默送入本专项负责人收件箱并唤醒，由负责人决定如何派活（不经管家、不发顶层转交消息）。\n"
+    "- 只读咨询：如果只是向别的话题只读查情况或请教意见，且带着“请别的话题帮忙”那条，继续用 collab_ask。\n"
+    "- 跨专项或管家专属（写 ask_butler）：只有当主人要求开新专项、把话题移出或移入其他专项、交给其他专项或专项外普通话题、"
+    "或另开独立普通话题时，才写 ask_butler：{{\"ask\":\"要管家办什么，用主人的说法写清楚\",\"why\":\"一句原因\"}}，"
+    "回复里说这件事交给管家了。同专项协调与跨专项转交二选一，不要同时写；主人只是讨论、或你自己能做的，都不写。"
+)
 # Added to RULE with 协作 on (core/turn_source.py enabled): ``back`` asks that the topics the butler opens or hands it to
 # give their result back here (交回, app/collab_flow.py hand_back), so the topic goes on with it itself (T1142).
 BACK_RULE = ("要别的话题做完把结论交回这里时（换一家模型另开一个话题来做或审、请别的话题查清楚），ask_butler 里再加 "
              "\"back\":true：管家开话题或交给它之后，Bridge 等它做完把结论交回这个话题，你接着做、合起来交给主人；"
              "回复里说做完会交回这里，不用让主人去别处找。")
+LEAD_BACK_RULE = ("要被协调的话题做完把结论交回这里时，在 ask_lead（同专项）或 ask_butler（跨专项/普通话题）里再加 "
+                  "\"back\":true：负责人或管家派活后，Bridge 等目标做完把结论交回这个话题，你接着合起来交给主人；"
+                  "回复里说做完会交回这里，不用让主人去别处找。")
 # What the butler's model reads of an ask with ``back`` (``butler_prompt``), with 协作 on.
 BACK_NOTE = ("{label} 要这件事做完把结论交回它：你照常开话题或交给已有话题，那个话题做完 Bridge 会把结论交回 {label}，"
              "它接着合起来交给主人；你不用转述，也不用等。")
@@ -78,8 +100,23 @@ NOT_HANDED = {
     "failed": "⚠️ 这件事没能交给管家：消息没发出去。请直接在私聊里对管家说。",
     "uncertain": "⚠️ 交给管家的消息可能没发出去：私聊里没看到“↪ {label} 转给管家”的话，请直接对管家说。",
     "not_queued": "⚠️ “↪ {label} 转给管家”那条消息发出去了，但管家的这一轮没排上。请引用那条消息对管家再说一遍。",
-    "retry": "⚠️ 这一轮是自动重试，要管家办的事没有转过去（只有你亲自发的那一轮才转）。请直接在私聊里对管家说。",
+    "retry": "⚠️ 这一轮是自动重试，要转交的协调请求没有发出（只有你亲自发的那一轮才转）。请直接说明。",
+    "lead_uncertain": "⚠️ 交给专项负责人的协调请求状态未确认（未重复发送，也未再转管家）。请到专项里确认负责人是否已收到。",
+    "lead_paused": "⚠️ 专项「{project}」当前处于暂停状态（{why}），协调请求已留在收件箱但不会自动唤醒负责人；恢复专项后负责人会处理。",
+    "lead_unavailable": "⚠️ 这件事没能交给专项负责人：当前专项已结束、过期或不可用。如需继续请直接在私聊里对管家说。",
+    "membership_changed": "⚠️ 本话题的专项归属在执行期间已变更，协调请求未自动转交，请直接对当前负责人或管家说明。",
 }
+# Strict topic-number token in prose: uppercase T<digits> not embedded in paths/identifiers like t404_handoff_manifest.
+PROSE_TOPIC_RE = re.compile(r"(?<![A-Za-z0-9_/\-.])T(\d+)(?![A-Za-z0-9_\-.])")
+TARGET_TOKEN_RE = re.compile(r"^[Tt]?(\d+)$")
+HEX_TOPIC_RE = re.compile(r"^[0-9a-f]{16,128}$")
+BUTLER_ONLY_RE = re.compile(
+    r"(?:(?:新?开|新建|创建|转成|拆成|独立成|合并)[^\n，。；、]{0,6}专项)"
+    r"|(?:(?:移出|移入|移到|移去|收进|归进|放入|放到)[^\n，。；、]{0,12}专项)"
+    r"|不要专项|降为普通话题|退出专项|幕僚长"
+    r"|(?:(?:新?开|另开)[^\n，。；、]{0,8}普通话题)"
+)
+SAME_LEAD_HINT_RE = re.compile(r"(?:本专项|这个专项|该专项|当前专项)[^\n，。；、]{0,8}(?:负责人|内|里)")
 
 
 def enabled() -> bool:
@@ -90,6 +127,39 @@ def enabled() -> bool:
 def rule() -> str:
     """The rule a turn ``offered`` it carries: ``RULE``, and with 协作 on, ``BACK_RULE`` after it (交回)."""
     return RULE + (BACK_RULE if turn_source.enabled() else "")
+
+
+def member_project(state_dir, topic_id, chat_id="") -> dict | None:
+    """Verified project record when ``topic_id`` is a member topic whose ``topic.json`` and project ``threads`` agree
+    (and whose lead topic belongs to that chat). Returns None for ordinary topics or inconsistent membership."""
+    if not projects.enabled() or not state_dir or not topic_id:
+        return None
+    state = Path(state_dir)
+    found = projects.topic_project(state, str(topic_id))
+    if found is None or found.role != projects.MEMBER:
+        return None
+    record = projects.read_record(state, found.id)
+    if not record:
+        return None
+    proj_chat = str(record.get("chat_id") or "")
+    if chat_id and proj_chat and proj_chat != str(chat_id):
+        return None
+    if topic_id not in (record.get("threads") or ()):
+        return None
+    lead = str(record.get("lead_topic_id") or "")
+    if not lead or not projects.is_lead_topic(state, lead, chat_id or proj_chat):
+        return None
+    return record
+
+
+def rule_for(state_dir, topic_id, chat_id="") -> str:
+    """The prompt rule for ``topic_id``: same-project coordination rule (``LEAD_RULE``) when ``topic_id`` is an open
+    member of a project, else the ordinary butler handover ``rule()``."""
+    proj = member_project(state_dir, topic_id, chat_id)
+    if proj is not None and not proj.get("expired") and projects.state_of(proj) != projects.CANCELLED:
+        name = cut(" ".join(str(proj.get("name") or "").split()), 40) or "当前专项"
+        return LEAD_RULE.format(project=name) + (("\n" + LEAD_BACK_RULE) if turn_source.enabled() else "")
+    return rule()
 
 
 def retried(job) -> bool:
@@ -127,10 +197,25 @@ def offered(access, state_dir, job, topic_id="") -> bool:
     return enabled() and direct(job, access) and topic_ok(state_dir, topic_id, str(job_field(job, "chat_id") or ""), access)
 
 
-def wanted(cp) -> dict | None:
-    """The checkpoint's ``ask_butler`` as {ask, why} (a text alone is the ask), cut to what is shown, with ``back`` (交回:
-    BACK_RULE) when it says true; None without one."""
-    raw = cp.get(FIELD) if isinstance(cp, dict) else None
+def _parse_targets(raw) -> list[str]:
+    if isinstance(raw, str):
+        raw = [part.strip() for part in re.split(r"[\s,，、;；]+", raw) if part.strip()]
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out, seen = [], set()
+    for item in raw:
+        token = str(item or "").strip()
+        if not token or token in seen:
+            continue
+        if TARGET_TOKEN_RE.fullmatch(token) or HEX_TOPIC_RE.fullmatch(token):
+            seen.add(token)
+            out.append(token)
+            if len(out) >= TARGETS_MAX:
+                break
+    return out
+
+
+def _wanted_item(raw) -> dict | None:
     if isinstance(raw, str):
         raw = {"ask": raw}
     if not isinstance(raw, dict):
@@ -138,19 +223,59 @@ def wanted(cp) -> dict | None:
     ask = " ".join(str(raw.get("ask") or "").split())
     if not ask:
         return None
-    return {"ask": cut(ask, ASK_CHARS), "why": cut(" ".join(str(raw.get("why") or "").split()), WHY_CHARS),
-            **({"back": True} if raw.get("back") is True else {})}
+    targets = _parse_targets(raw.get("targets") if raw.get("targets") is not None else raw.get("target"))
+    return {
+        "ask": cut(ask, ASK_CHARS),
+        "why": cut(" ".join(str(raw.get("why") or "").split()), WHY_CHARS),
+        **({"back": True} if raw.get("back") is True else {}),
+        **({"targets": targets} if targets else {}),
+    }
+
+
+def wanted(cp) -> dict | None:
+    """The checkpoint's ``ask_butler`` as {ask, why} (a text alone is the ask), cut to what is shown, with ``back`` (交回:
+    BACK_RULE) when it says true; None without one."""
+    raw = cp.get(FIELD) if isinstance(cp, dict) else None
+    item = _wanted_item(raw)
+    if item is None:
+        return None
+    item.pop("targets", None)
+    return item
+
+
+def wanted_lead(cp) -> dict | None:
+    """The checkpoint's ``ask_lead`` (same-project lead coordination request), normalized; None without one."""
+    raw = cp.get(LEAD_FIELD) if isinstance(cp, dict) else None
+    return _wanted_item(raw)
 
 
 def record_path(state_dir, key) -> Path:
     return Path(state_dir) / FOLDER / (hashlib.sha256(str(key).encode()).hexdigest()[:32] + ".json")
 
 
+def lead_receipt_id(key) -> str:
+    return project_lead.lead_receipt_id(key)
+
+
+def lead_routed_to(state_dir, key, project_id) -> bool:
+    """Whether ``key`` was already routed as a same-project ``lead_request`` into ``project_id`` (checked against both
+    the handover ledger and the project's inbox file for crash/restart idempotency)."""
+    if not state_dir or not key or not project_id:
+        return False
+    state = Path(state_dir)
+    if project_lead.has_lead_request(state, project_id, key):
+        return True
+    saved = read_object(record_path(state, key))
+    return (saved.get("route") == "lead" and str(saved.get("project_id") or "") == str(project_id)
+            and saved.get("state") in ("routed_lead", "lead_paused"))
+
+
 def same_words(text) -> str:
     return "".join(str(text or "").split())
 
 
-HANDED = ("sending", "sent", "uncertain", "not_queued")  # Words that reached the butler, or may have: not handed again.
+LEAD_HANDED = ("routed_lead", "lead_paused", "lead_uncertain")
+HANDED = ("sending", "sent", "uncertain", "not_queued", *LEAD_HANDED)  # Reached lead/butler, or may have: not handed again.
 
 
 def handed_before(state_dir, topic_id, ask, now) -> bool:
@@ -213,9 +338,234 @@ def butler_prompt(text, label, whole="", items=(), background="", back=False) ->
     return out
 
 
+def _numbered_topic(state: Path, chat: str, number: int) -> str:
+    """Read-only lookup of T<number> in ``chat`` via topic files without importing butler_topics."""
+    for path in topic_files(state):
+        data = read_object(path)
+        if data.get("topic_number") == number and (not chat or str(data.get("chat_id") or "") == chat):
+            tid = str(data.get("topic_id") or path.parent.name)
+            if tid:
+                return tid
+    return ""
+
+
+def _resolve_target_token(state: Path, chat: str, token: str) -> str:
+    match = TARGET_TOKEN_RE.fullmatch(token)
+    if match:
+        return _numbered_topic(state, chat, int(match.group(1)))
+    if HEX_TOPIC_RE.fullmatch(token):
+        return token if topic_file(state, token).is_file() else ""
+    return ""
+
+
+def resolve_targets(state_dir, chat_id, source_topic, project_record, ask_item) -> dict:
+    """Resolve target topic references from explicit ``targets`` and prose ``T<num>`` tokens against disk state.
+    Returns {same_project: [(label, tid)], cross_project: [(label, tid, pid)], external: [(label, tid)], unknown: [raw]}."""
+    state = Path(state_dir)
+    chat = str(chat_id or "")
+    pid = str(project_record.get("id") or "") if isinstance(project_record, dict) else ""
+    members = set(t for t in (project_record.get("threads") or ()) if isinstance(t, str)) if isinstance(project_record, dict) else set()
+    same, cross, external, unknown = [], [], [], []
+    seen_tids = {str(source_topic or "")}
+
+    explicit = list(ask_item.get("targets") or ())
+    prose_text = f"{ask_item.get('ask') or ''} {ask_item.get('why') or ''}"
+    prose_tokens = [f"T{m.group(1)}" for m in PROSE_TOPIC_RE.finditer(prose_text)]
+
+    def classify(token: str, is_explicit: bool) -> None:
+        tid = _resolve_target_token(state, chat, token)
+        if not tid:
+            if is_explicit:
+                unknown.append(token)
+            return
+        if tid in seen_tids:
+            return
+        seen_tids.add(tid)
+        tdata = load_topic(state, tid)
+        if not tdata or (chat and tdata.get("chat_id") and tdata.get("chat_id") != chat):
+            if is_explicit:
+                unknown.append(token)
+            return
+        lbl = topic_label(state, tid) or token
+        if butler.is_butler_topic(tid, chat) or tdata.get("proxy"):
+            external.append((lbl, tid))
+            return
+        tproj = projects.topic_project(state, tid)
+        if tproj is not None and tproj.role == projects.MEMBER:
+            if pid and tproj.id == pid and tid in members:
+                same.append((lbl, tid))
+            else:
+                cross.append((lbl, tid, tproj.id))
+            return
+        external.append((lbl, tid))
+
+    for token in explicit:
+        classify(token, True)
+    for token in prose_tokens:
+        classify(token, False)
+    return {"same_project": same, "cross_project": cross, "external": external, "unknown": unknown}
+
+
+def is_butler_only(state_dir, chat_id, ask_item, project_record) -> bool:
+    """Whether the request explicitly asks for a butler-only operation (new project, membership change, steward,
+    ordinary topic creation, or another open project by name)."""
+    text = f"{ask_item.get('ask') or ''} {ask_item.get('why') or ''}"
+    if BUTLER_ONLY_RE.search(text):
+        return True
+    cur_pid = str((project_record or {}).get("id") or "")
+    cur_name = str((project_record or {}).get("name") or "").strip()
+    scrubbed = text.replace(cur_name, "") if cur_name else text
+    for rec in projects.records(Path(state_dir), chat_id=str(chat_id or "") or None):
+        other_pid = str(rec.get("id") or "")
+        if not other_pid or other_pid == cur_pid or rec.get("expired"):
+            continue
+        other_name = str(rec.get("name") or "").strip()
+        if not other_name or other_name == cur_name:
+            continue
+        if f"「{other_name}」" in scrubbed or (len(other_name) >= 3 and other_name in scrubbed):
+            return True
+    return False
+
+
+def _same_project_hint(ask_item, project_record) -> bool:
+    """Whether an ``ask_butler`` text explicitly points at this project's own lead or internal coordination."""
+    text = f"{ask_item.get('ask') or ''} {ask_item.get('why') or ''}"
+    if SAME_LEAD_HINT_RE.search(text):
+        return True
+    name = str((project_record or {}).get("name") or "").strip()
+    if len(name) >= 2 and name in text and ("负责人" in text or "专项内" in text):
+        return True
+    return False
+
+
+def membership_changed(record, topic_id, current_proj) -> bool:
+    """Whether ``topic_id``'s project membership changed while ``record`` was running (moved out or moved into a
+    different project since the turn started)."""
+    expected_pid = str(record.get("ask_project_id") or "")
+    if expected_pid:
+        return current_proj is None or str(current_proj.get("id") or "") != expected_pid
+    if current_proj is None:
+        return False
+    job_at = epoch_seconds(record.get("created_at"))
+    if not job_at:
+        return False
+    joined = projects.joined_at(current_proj, topic_id)
+    if joined and joined > job_at + 1.0:
+        return True
+    for row in reversed(current_proj.get("joins") or ()):
+        if isinstance(row, dict) and row.get("topic") == topic_id and not row.get("left_at"):
+            at = row.get("at")
+            if isinstance(at, (int, float)) and float(at) > job_at + 1.0:
+                return True
+            break
+    return False
+
+
+def decide_route(state_dir, chat_id, topic_id, record, lead_ask, butler_ask) -> tuple:
+    """System-verified routing decision for a member or ordinary topic turn.
+    Returns one of:
+      - ("lead", project_record, item, resolved_targets)
+      - ("butler", item)
+      - ("reject", outcome_code, detail_dict)
+    """
+    state = Path(state_dir)
+    proj = member_project(state, topic_id, chat_id)
+    changed = membership_changed(record, topic_id, proj)
+
+    if lead_ask is not None:
+        if proj is None or changed:
+            return ("reject", "membership_changed", {})
+        resolved = resolve_targets(state, chat_id, topic_id, proj, lead_ask)
+        butler_only = is_butler_only(state, chat_id, lead_ask, proj)
+        has_external = bool(resolved["cross_project"] or resolved["external"] or resolved["unknown"])
+        if has_external or butler_only:
+            # Explicit cross-project / external / butler-only ask mistakenly placed in ask_lead: preserve butler route.
+            return ("butler", butler_ask or lead_ask)
+        if proj.get("expired") or projects.state_of(proj) == projects.CANCELLED:
+            return ("reject", "lead_unavailable", {"project": str(proj.get("name") or "")})
+        return ("lead", proj, lead_ask, resolved)
+
+    # Checkpoint only has ask_butler.
+    assert butler_ask is not None
+    if proj is None or changed or proj.get("expired") or projects.state_of(proj) == projects.CANCELLED:
+        return ("butler", butler_ask)
+    if is_butler_only(state, chat_id, butler_ask, proj):
+        return ("butler", butler_ask)
+    resolved = resolve_targets(state, chat_id, topic_id, proj, butler_ask)
+    if resolved["cross_project"] or resolved["external"] or resolved["unknown"]:
+        return ("butler", butler_ask)
+    if resolved["same_project"] or _same_project_hint(butler_ask, proj):
+        return ("lead", proj, butler_ask, resolved)
+    return ("butler", butler_ask)
+
+
+def lead_receipt_text(label, record, cp, ask_item, words, resolved) -> str:
+    """Format the ``lead_request`` inbox receipt with explicit provenance, evidence and non-impersonation boundary."""
+    job_id = record.get("job_id")
+    said_id = str(record.get("message_id") or "")
+    status = str(record.get("status") or "")
+    targets = [lbl for lbl, _ in resolved.get("same_project") or ()]
+    parts = [f"同专项协调请求（来自 {label} 任务 #{job_id}，非主人直接向负责人发令，由你决定是否派活）"]
+    ev = []
+    if said_id:
+        ev.append(f"依据 msg:{said_id}")
+    if words:
+        ev.append(f"主人在 {label} 原话：「{cut(' '.join(str(words).split()), 100)}」")
+    if ev:
+        parts.append("；".join(ev))
+    if targets:
+        parts.append(f"涉及同专项目标：{'、'.join(targets)}")
+    parts.append(f"请求：{cut(ask_item['ask'], 200)}")
+    if ask_item.get("why"):
+        parts.append(f"原因：{cut(ask_item['why'], 80)}")
+    if status == "done":
+        summary = turn_summary(record, cp, min(SUMMARY_CHARS, 100))
+        if summary:
+            parts.append(f"{label} 本轮结果：{cut(summary, 90)}")
+    elif status == "waiting_user":
+        parts.append(f"{label} 本轮状态：等待主人回答")
+    if ask_item.get("back") and turn_source.enabled():
+        parts.append(f"要求做完交回 {label}（你照常派活，Bridge 会自动把结论交回）")
+    return "。".join(parts)
+
+
+def _reopen_if_idle_or_done(state: Path, project_id: str) -> dict:
+    """Reopen only an IDLE-folded or DONE project on an owner-triggered direct same-project request;
+    never bypass OWNER_STOP or GUARD_REASONS (tokens/wakes/stalled) pauses."""
+    now = time.time()
+
+    def change(data):
+        st = projects.state_of(data)
+        if st == projects.DONE:
+            rows = data.get("reopened")
+            rows = data["reopened"] = rows if isinstance(rows, list) else []
+            rows.append({"at": now, "job": str(data.get("state_job") or ""),
+                         "summary": cut(str(data.get("state_reason") or ""), 200)})
+            del rows[:-10]
+            for name in ("state_job", "conclusion_message_id"):
+                data.pop(name, None)
+            data["state"], data["state_reason"] = projects.ACTIVE, ""
+            card = data.get("card")
+            if isinstance(card, dict) and card.get("closed"):
+                card["closed"], card["digest"] = False, ""
+                card.pop("settled_at", None)
+            data.pop("stall", None)
+            wakes = data.get("wakes") if isinstance(data.get("wakes"), dict) else {}
+            data["wakes"] = {**wakes, "streak": 0, "recent": []}
+        elif st == projects.PAUSED and data.get("state_reason") == projects.IDLE:
+            data.pop("idle", None)
+            data["idle_reopened_at"] = now
+            data["state"], data["state_reason"] = projects.ACTIVE, ""
+            data.pop("stall", None)
+            wakes = data.get("wakes") if isinstance(data.get("wakes"), dict) else {}
+            data["wakes"] = {**wakes, "streak": 0, "recent": []}
+
+    return projects.update(state, project_id, change)
+
+
 def collect(gateway, job, ctx) -> None:
-    """After a task's runner exited: its ``ask_butler`` handed on, as the module says. Never raises. Nothing in a task
-    runner (app/detached.py after_job calls none there): a runner queues no job; its Bridge hands it on once it exits."""
+    """After a task's runner exited: its ``ask_lead`` / ``ask_butler`` routed with verified membership, as the module
+    says. Never raises. Nothing in a task runner (app/detached.py after_job calls none there)."""
     if getattr(gateway.runtime, "in_runner", False):
         return
     try:
@@ -223,15 +573,17 @@ def collect(gateway, job, ctx) -> None:
             return
         record = find_job_record(ctx.state_dir, str(getattr(job, "message_id", "") or ""))
         path = str((record or {}).get("checkpoint_path") or "")
-        ask = wanted(read_checkpoint(Path(path))) if path else None
-        if not ask:
+        cp = read_checkpoint(Path(path)) if path else {}
+        lead_ask = wanted_lead(cp)
+        butler_ask = wanted(cp)
+        if not lead_ask and not butler_ask:
             return
-        hand_on(gateway, job, ctx, record, ask)
+        hand_on(gateway, job, ctx, record, butler_ask, lead_ask=lead_ask, cp=cp)
     except Exception as exc:  # noqa: BLE001 - the turn's ending goes on; the checkpoint keeps the ask
         gateway.runtime.log(f"butler ask collect failed job=#{getattr(job, 'job_id', '?')}: {type(exc).__name__}: {str(exc)[:200]}")
 
 
-def hand_on(gateway, job, ctx, record, ask) -> None:
+def hand_on(gateway, job, ctx, record, ask, *, lead_ask=None, cp=None) -> None:
     state, access = Path(ctx.state_dir), gateway.runtime.access
     topic, chat, key = str(record.get("topic_id") or ""), str(record.get("chat_id") or ""), str(record.get("key") or "")
     reason = ("not-finished" if record.get("status") not in ENDED_WELL
@@ -246,19 +598,83 @@ def hand_on(gateway, job, ctx, record, ask) -> None:
         return
     path, now = record_path(state, key), time.time()
     label = topic_label(state, topic) or topic[:8]
+    said_id = str(record.get("message_id") or "")
+    words = owner_words(state, topic, said_id, key)
+    cp = cp if isinstance(cp, dict) else {}
+
+    route_kind, route_payload = "", ()
+    mine = {}
     with resource_lock("butler-ask", str(path)):  # The Bridge's own lock: collect runs in the Bridge alone.
-        if read_object(path):
-            return  # Handed on (or tried) once already: a turn read twice hands on once.
-        if handed_before(state, topic, ask["ask"], now):
-            gateway.runtime.log(f"butler ask skipped job=#{record.get('job_id')}: the same words were handed on")
-            return
-        text = message_text(label, ask["ask"], owner_words(state, topic, str(record.get("message_id") or ""), key))
-        prompt = butler_prompt(text, label, back=bool(ask.get("back")))
-        group = chat in getattr(getattr(access, "spaces", None), "personal_groups", ())
-        mine = {"job_key": key, "job_id": record.get("job_id"), "topic_id": topic, "chat_id": chat, "ask": ask["ask"],
-                "why": ask["why"], **({"back": True} if ask.get("back") else {}), "text": text,
-                "group": group, "state": "sending", "at": now}
-        write_json(path, mine, ensure_ascii=False, indent=2)
+        existing = read_object(path)
+        if existing:
+            # Crash/restart recovery for an interrupted local lead-inbox write (never replay Feishu sends, rule 1).
+            if existing.get("route") == "lead" and existing.get("state") == "sending":
+                existing_pid = str(existing.get("project_id") or "")
+                existing_rid = str(existing.get("receipt_id") or lead_receipt_id(key))
+                if existing_pid and (project_lead.inbox_dir(state, existing_pid) / f"{existing_rid}.json").is_file():
+                    write_json(path, {**existing, "state": "routed_lead"}, ensure_ascii=False, indent=2)
+                    return
+                # Inbox file never landed before crash: re-verify current membership below and attempt once.
+            else:
+                return  # Handed on (or tried) once already: a turn read twice hands on once.
+
+        decision = decide_route(state, chat, topic, record, lead_ask, ask)
+        route_kind = decision[0]
+        if route_kind == "reject":
+            _, outcome, detail = decision
+            chosen = lead_ask or ask or {"ask": "", "why": ""}
+            mine = {"job_key": key, "job_id": record.get("job_id"), "topic_id": topic, "chat_id": chat,
+                    "route": "lead", "ask": chosen["ask"], "why": chosen["why"], "state": outcome, "at": now}
+            write_json(path, mine, ensure_ascii=False, indent=2)
+            route_payload = (outcome, detail)
+        elif route_kind == "lead":
+            _, proj, chosen, resolved = decision
+            if not existing and handed_before(state, topic, chosen["ask"], now):
+                gateway.runtime.log(f"lead ask skipped job=#{record.get('job_id')}: the same words were handed on")
+                return
+            pid = str(proj["id"])
+            rid = lead_receipt_id(key)
+            rtext = lead_receipt_text(label, record, cp, chosen, words, resolved)
+            target_ids = [tid for _, tid in resolved.get("same_project") or ()]
+            mine = {
+                "job_key": key, "job_id": record.get("job_id"), "topic_id": topic, "chat_id": chat,
+                "route": "lead", "project_id": pid, "receipt_id": rid,
+                "ask": chosen["ask"], "why": chosen["why"],
+                **({"targets": target_ids} if target_ids else {}),
+                **({"back": True} if chosen.get("back") else {}),
+                "text": rtext, "state": "sending", "at": now,
+            }
+            write_json(path, mine, ensure_ascii=False, indent=2)
+            route_payload = (proj, chosen, resolved, rid, rtext, target_ids)
+        else:
+            _, chosen = decision
+            if not enabled():
+                return
+            if handed_before(state, topic, chosen["ask"], now):
+                gateway.runtime.log(f"butler ask skipped job=#{record.get('job_id')}: the same words were handed on")
+                return
+            text = message_text(label, chosen["ask"], words)
+            prompt = butler_prompt(text, label, back=bool(chosen.get("back")))
+            group = chat in getattr(getattr(access, "spaces", None), "personal_groups", ())
+            mine = {"job_key": key, "job_id": record.get("job_id"), "topic_id": topic, "chat_id": chat,
+                    "route": "butler", "ask": chosen["ask"], "why": chosen["why"],
+                    **({"back": True} if chosen.get("back") else {}), "text": text,
+                    "group": group, "state": "sending", "at": now}
+            write_json(path, mine, ensure_ascii=False, indent=2)
+            route_payload = (chosen, text, prompt, group)
+
+    if route_kind == "reject":
+        outcome, detail = route_payload
+        gateway.runtime.log(f"lead ask rejected job=#{record.get('job_id')}: {outcome}")
+        tell(gateway, job, ctx, record, outcome, label, **detail)
+        return
+
+    if route_kind == "lead":
+        proj, chosen, resolved, rid, rtext, target_ids = route_payload
+        _deliver_to_lead(gateway, job, ctx, record, path, mine, proj, chosen, rid, rtext, target_ids, words, label)
+        return
+
+    chosen, text, prompt, group = route_payload
     base = gateway.topics.apps[gateway.topics.default].harness.context
     owner = gateway.runtime.owner_open_id or ""
     event = {"chat_id": chat, "chat_type": "group" if group else "p2p", "sender_id": owner, "sender_type": "user",
@@ -308,6 +724,54 @@ def hand_on(gateway, job, ctx, record, ask) -> None:
                         f"message={mine['message_id'][-8:]}")
 
 
+def _deliver_to_lead(gateway, job, ctx, record, path, mine, proj, chosen, rid, rtext, target_ids, words, label) -> None:
+    """Deliver a verified same-project coordination request silently into the project lead's inbox and nudge wake-up."""
+    from covey.app.relay_send import relay_path
+
+    state = Path(ctx.state_dir)
+    pid = str(proj["id"])
+    topic = str(record.get("topic_id") or "")
+    key = str(record.get("key") or "")
+    status = str(record.get("status") or "")
+    said_id = str(record.get("message_id") or "")
+    job_id = int(record.get("job_id") or 0)
+    try:
+        fresh_proj = _reopen_if_idle_or_done(state, pid)
+    except (KeyError, ValueError, OSError):
+        fresh_proj = projects.read_record(state, pid) or proj
+    if not fresh_proj or fresh_proj.get("expired") or projects.state_of(fresh_proj) == projects.CANCELLED:
+        return settle(gateway, job, ctx, record, path, mine, "lead_unavailable", label,
+                      project=str((fresh_proj or proj).get("name") or ""))
+    try:
+        relayed = read_object(relay_path(state, key)).get("state") == "sent"
+        project_lead.add_receipt(
+            state, pid, project_lead.LEAD_REQUEST_KIND, rtext, thread=topic, receipt_id=rid,
+            outcome=status, relayed=relayed, source_job_key=key, source_job_id=job_id,
+            source_message_id=said_id, targets=target_ids,
+            back=bool(chosen.get("back") and turn_source.enabled()),
+            ask=chosen["ask"], owner_words=words,
+        )
+        project_lead.supersede_thread_ends(state, pid, key, rid)
+    except Exception as exc:  # noqa: BLE001 - uncertain local write must not double-deliver to butler
+        gateway.runtime.log(f"lead ask write uncertain job=#{job_id} project={pid[:8]}: {type(exc).__name__}: {str(exc)[:160]}")
+        return settle(gateway, job, ctx, record, path, mine, "lead_uncertain", label)
+
+    st = projects.state_of(fresh_proj)
+    if st == projects.PAUSED:
+        why = projects.reason_words(fresh_proj) or str(fresh_proj.get("state_reason") or "已暂停")
+        write_json(path, {**mine, "state": "lead_paused", "routed_at": time.time()}, ensure_ascii=False, indent=2)
+        gateway.runtime.log(f"lead ask stored in paused project job=#{job_id} project={pid[:8]} reason={why}")
+        tell(gateway, job, ctx, record, "lead_paused", label,
+             project=cut(str(fresh_proj.get("name") or "当前专项"), 30), why=why)
+        return
+
+    write_json(path, {**mine, "state": "routed_lead", "routed_at": time.time()}, ensure_ascii=False, indent=2)
+    gateway.runtime.log(f"lead ask routed job=#{job_id} topic={topic[-8:]} project={pid[:8]} receipt={rid}")
+    loop = getattr(gateway, "project_loop", None)
+    if loop is not None and hasattr(loop, "nudge"):
+        loop.nudge(pid)
+
+
 def queue_turn(gateway, base, app, chat, message, text, owner, topic, said, *, prompt="") -> str | None:
     """The butler's turn on ``message`` (the bot's message at the top level), queued behind whatever of the butler's runs:
     its topic.json as the settings say (app/butler.py keep_topic), the message the butler's, its history line, and the job
@@ -327,16 +791,17 @@ def queue_turn(gateway, base, app, chat, message, text, owner, topic, said, *, p
     return None if job is None else str(getattr(job, "message_id", "") or message)
 
 
-def settle(gateway, job, ctx, record, path, mine, outcome, label) -> None:
-    """Not handed on: the record says why, and a line in the topic's thread tells the owner to say it himself."""
+def settle(gateway, job, ctx, record, path, mine, outcome, label, **extra) -> None:
+    """Not handed on: the record says why, and a line in the topic's thread tells the owner."""
     write_json(path, {**mine, "state": outcome}, ensure_ascii=False, indent=2)
     gateway.runtime.log(f"butler ask not handed on job=#{record.get('job_id')}: {outcome}")
-    tell(gateway, job, ctx, record, outcome, label)
+    tell(gateway, job, ctx, record, outcome, label, **extra)
 
 
-def tell(gateway, job, ctx, record, outcome, label) -> None:
+def tell(gateway, job, ctx, record, outcome, label, **extra) -> None:
     jctx = context_for_job(ctx, job)
-    gateway.messenger.send_message(jctx.profile, str(record.get("chat_id") or ""), NOT_HANDED[outcome].format(label=label),
+    gateway.messenger.send_message(jctx.profile, str(record.get("chat_id") or ""),
+                                   NOT_HANDED[outcome].format(label=label, **extra),
                                    gateway.voice.key("butler-ask-" + outcome, record.get("key") or ""), voice=gateway.voice,
                                    reply_to_message_id=jctx.reply_to_message_id)
 

@@ -61,6 +61,8 @@ LINE = 120
 INBOX_ROWS = 20
 RECEIPT_CHARS = 500
 RECEIPT_TAG_CHARS = 20
+LEAD_REQUEST_KIND = "lead_request"  # Same-project topic coordination request routed directly to this lead.
+LEAD_RECEIPT_PREFIX = "leadreq-"
 GOOD_ENDS = frozenset({"done", "waiting_user", "continued"})  # A turn that took its inbox and answered.
 
 # What the lead may do itself, on any Harness: read and search, and its Bridge tools; it changes nothing and runs no command
@@ -167,6 +169,10 @@ TOOL_RULES = (
     "- 对主人说话要克制：这一轮的回复只有主人在场触发的轮才会发给他；第一行就写结论或去向，不用“收到，已……：”“先给结论，再列明细：”这类话开头。"
     f"只是派活、给话题加话的轮，{RECEIPT_LINE}，不复述任务说明。"
     "叫醒你的轮，回复不发，要主人定的事用 project_ask，要说的话用 project_note 并标 report。",
+    "- 收件箱里的 lead_request 是本专项话题在主人那一轮后提交的同专项协调请求（附来源任务号、主人原话依据和请求内容，"
+    "不是主人直接向你发令）：先核对主人原话和本专项现状，由你决定是否派活或调整（project_topic_send / project_topic_start），"
+    "不要把这件事推回原话题或让主人找管家；不能据此扩大专项目标、收编专项外话题，涉及部署、发布、删除、花钱、对外发送、占机器等"
+    "需主人拍板的事项仍用 project_ask 问主人；请求里注明做完交回的，照常派活即可，Bridge 会把结论交回发起话题。",
     "- 主人在场的这一轮里你开的话题、给话题加的话，那一轮结束时 Bridge 会把它的结论（或它停了）直接发给主人；"
     "对主人写“→ T12 开工：……，出结果直接发到这里”，不要说“出结果后我发给你”。收件箱里写着“结论已由 Bridge 直接发给主人”的回执，"
     "主人已经看到了，不要再标 report 转述；只有你据此有了新的判断、下一步要主人定，才报那一句。",
@@ -331,12 +337,51 @@ def inbox_dir(state_dir, project_id) -> Path:
     return projects.folder(state_dir) / project_id / "inbox"
 
 
-def _receipt_fields(relayed=False, outcome="", owner_stopped=False, checklist_affected=()):
+def lead_receipt_id(job_key_value) -> str:
+    """Deterministic inbox receipt id for a member turn's same-project ``lead_request``."""
+    import hashlib
+
+    return LEAD_RECEIPT_PREFIX + hashlib.sha256(str(job_key_value).encode()).hexdigest()[:24]
+
+
+def has_lead_request(state_dir, project_id, job_key_value) -> bool:
+    """Whether ``project_id``'s inbox already has a ``lead_request`` receipt for ``job_key_value``."""
+    if not state_dir or not project_id or not job_key_value:
+        return False
+    return (inbox_dir(state_dir, project_id) / f"{lead_receipt_id(job_key_value)}.json").is_file()
+
+
+def _receipt_fields(
+    relayed=False,
+    outcome="",
+    owner_stopped=False,
+    checklist_affected=(),
+    source_job_key="",
+    source_job_id=0,
+    source_message_id="",
+    targets=(),
+    back=False,
+    ask="",
+    owner_words="",
+    merged_into="",
+):
     affected = [str(x)[:16] for x in checklist_affected if x]
-    return {**({"relayed": True} if relayed else {}),
-            **({"outcome": str(outcome)[:RECEIPT_TAG_CHARS]} if outcome else {}),
-            **({"owner_stopped": True} if owner_stopped else {}),
-            **({"checklist_affected": affected} if affected else {})}
+    target_ids = [str(x)[:64] for x in targets if isinstance(x, str) and x.strip()]
+    extra = {
+        **({"relayed": True} if relayed else {}),
+        **({"outcome": str(outcome)[:RECEIPT_TAG_CHARS]} if outcome else {}),
+        **({"owner_stopped": True} if owner_stopped else {}),
+        **({"checklist_affected": affected} if affected else {}),
+        **({"source_job_key": str(source_job_key)[:128]} if source_job_key else {}),
+        **({"source_job_id": int(source_job_id)} if isinstance(source_job_id, int) and not isinstance(source_job_id, bool) and source_job_id > 0 else {}),
+        **({"source_message_id": str(source_message_id)[:128]} if source_message_id else {}),
+        **({"targets": target_ids} if target_ids else {}),
+        **({"back": True} if back is True else {}),
+        **({"ask": " ".join(str(ask or "").split())[:400]} if ask else {}),
+        **({"owner_words": " ".join(str(owner_words or "").split())[:200]} if owner_words else {}),
+        **({"merged_into": str(merged_into)[:64]} if merged_into else {}),
+    }
+    return extra
 
 
 def add_receipt(state_dir, project_id, kind, text, thread="", at=None, *, receipt_id="", **details) -> dict:
@@ -379,8 +424,36 @@ def _inbox_rows(state_dir, project_id):
         paths = list(inbox_dir(state_dir, project_id).glob("*.json"))
     except OSError:
         return []
-    rows = [(path, item) for path in paths if (item := read_object(path)).get("id")]
+    rows = [(path, item) for path in paths if (item := read_object(path)).get("id") and not item.get("merged_into")]
     return sorted(rows, key=lambda row: (row[1].get("at", 0), row[0].name))
+
+
+def supersede_thread_ends(state_dir, project_id, source_job_key, lead_receipt_id) -> int:
+    """Mark unread ``thread_end`` receipts of ``source_job_key`` in ``project_id`` as merged into ``lead_receipt_id``
+    so out-of-order or concurrent settlement never surfaces duplicate receipts for the same member turn."""
+    key = str(source_job_key or "").strip()
+    rid = str(lead_receipt_id or "").strip()
+    if not key or not rid:
+        return 0
+    try:
+        paths = list(inbox_dir(state_dir, project_id).glob("*.json"))
+    except OSError:
+        return 0
+    merged = 0
+    for path in paths:
+        item = read_object(path)
+        if (item.get("kind") != "thread_end" or str(item.get("source_job_key") or "") != key
+                or item.get("merged_into") or item.get("taken_by")):
+            continue
+        with resource_lock("record", path):
+            fresh = read_object(path)
+            if (fresh.get("kind") != "thread_end" or str(fresh.get("source_job_key") or "") != key
+                    or fresh.get("merged_into") or fresh.get("taken_by")):
+                continue
+            fresh["merged_into"] = rid
+            write_json(path, fresh, ensure_ascii=False, indent=1)
+            merged += 1
+    return merged
 
 
 def take_receipts(state_dir, project_id, key, limit=INBOX_ROWS) -> list:
@@ -495,7 +568,7 @@ OWNER_WORDS_HEAD = "主人在专项里说过的话（最近几条，替主人答
 OWNER_PREFIXES = ("om_", WEB_PREFIX)  # The message ids of the owner's own words the Bridge took in: Feishu's, the web page's.
 OWNER_WORDS_SHOWN = 5
 OWNER_WORDS_TEXT = 100
-FIRST_KINDS = (collab.RECEIPT_GAP, "question", "owner_choice", "start", "owner_said")  # The receipts the lead looks at first.
+FIRST_KINDS = (collab.RECEIPT_GAP, LEAD_REQUEST_KIND, "question", "owner_choice", "start", "owner_said")  # The receipts the lead looks at first.
 CONSULTS_SHOWN = 3  # The consults' receipts the inbox shows; the others are counted.
 
 
