@@ -364,7 +364,8 @@ python3 -B -m covey.service.web_selfhost --restore-db /absolute/path/to/backups/
 
 **`switch`**（v21）：`topic_key`，`payload` 同 `launch` 去掉 `text`（`model`、`effort`、`work_mode`、`workspace`、`run_mode`、`redaction`）。
 
-- 只认主人；管家回 failed（“管家的配置在设置的「配置」里改”）。模型这几项的校验同 `launch`；工作区或运行方式和现在一样就不动，不一样时同换配置卡的检查（设备、声明的 Harness）。
+- 只认主人；模型这几项的校验同 `launch`；工作区或运行方式和现在一样就不动，不一样时同换配置卡的检查（设备、声明的 Harness）。
+- `topic_key` 是管家时（`app/web_switch.py` 的 `switch_butler`）：模型要能接 Bridge 工具（`bridge_tools`），不换工作区和运行方式；只改 `main-thread.json` 的管家配置节（不动幕僚长 `steward` / 负责人 `lead` 节），并同步空闲管家及其并行支线的 `topic.json`；运行中切换不打断当前轮，同时在回执前与设置页互推快照。
 - `topic_key` 是专项负责人时（v36，`app/web_switch.py`）：模型要能当负责人（`bridge_tools`），否则 failed；工作区和运行方式必须是现在的，否则 failed“负责人的工作区和运行方式不能换”；负责人有一轮在排队或在做时 failed“负责人还有一轮在排队或在做，等它做完再换配置”。换成了：回复专项卡出一条“🔁 已换配置 · 专项「名」的负责人”，回执以“负责人下一轮起由新会话接着做”结尾。
 - 同换配置卡的“确认更换”（`app/binding.py` 的 `switch_topic`）：有任务在排队或在做、什么都没变时回 failed；要新建独立 worktree 的回 failed“新建独立 worktree 要在飞书的换配置卡上做”（建 worktree 要几十秒，收操作的线程不等）。
 - 换成了：飞书话题里出一条和换配置卡一样的“🔁 已换配置”，模型选择记进这个私聊的用量；回执“已换配置：<旧> → <新>；工作区 a → b，下一句话起由新会话接着做”，只改脱敏是“已打开脱敏，会话不变”。

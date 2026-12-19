@@ -45,13 +45,17 @@ import urllib.parse
 from pathlib import Path
 from typing import Any
 
-from covey.app import card_lanes, web_images
+from covey.app import card_lanes, web_images, web_switch
 from covey.app.web_collect import Collector, Shared
 from covey.app.web_live import WebLive
 from covey.app.web_ops import Ops
 from covey.app.web_push_client import TIMEOUT, Client, Stuck, WebError, Worker
+from covey.cards import butler_panel as butler_panel_cards
 from covey.core import avatars, fast_json, queued_inputs, store, topic_pins, web_archive as core_web_archive, web_sync
+from covey.core.butler import butler_topic_id, enabled as butler_on, is_butler_root, is_butler_root_or_track
+from covey.core.model_names import model_name
 from covey.core.state import epoch_seconds, read_object, write_json
+from covey.core.topics import topic_file
 
 FULL_SECONDS = web_sync.FULL_SECONDS  # A full pass starts this long after the last one ended (its own thread reads it a slice a step).
 STEP_BYTES = web_sync.BATCH_BYTES  # What a quick look sends of the pass's items (the backlog) after its own: one batch.
@@ -83,7 +87,14 @@ INBOX_QUEUE_WAIT_MS = 400  # Shorter wait used only in single-thread inbox_once(
 DRAIN_IDLE_SECONDS = 2.0  # Fallback wake interval for the decoupled web-drain thread.
 PACE_SECONDS = 60.0  # A quick look's and a touch's step times are logged once this often (Pace).
 PACED = ("push",)  # The loops whose step times are logged by loop(); a touch logs its own (from its wake, not its wait).
-PATCHES = ("seen", "dismiss", "topic_pin", "topic_archive")
+PATCHES = ("seen", "dismiss", "topic_pin", "topic_archive", "switch")
+BUTLER_MODEL_SETTINGS_KINDS = frozenset({
+    butler_panel_cards.HARNESS,
+    butler_panel_cards.PROVIDER,
+    butler_panel_cards.MODEL,
+    butler_panel_cards.EFFORT,
+    butler_panel_cards.REDACTION,
+})
 PUSH_RETRY_MIN_WAIT = 0.2  # Minimum jittered wait (s) before one fast retry of an idempotent POST /sync/upsert.
 PUSH_RETRY_MAX_WAIT = 0.6  # Maximum jittered wait (s) before one fast retry of an idempotent POST /sync/upsert.
 PUSH_429_MIN_WAIT = 0.8  # Minimum jittered wait (s) before one inline retry of POST /sync/upsert on HTTP 429.
@@ -441,12 +452,21 @@ class WebSync:
         if folder == "jobs":
             self.live.wake()
 
+    def _butler_key(self, topic: str) -> str:
+        """Fold any butler parallel-track topic id back to the butler root topic id; leave project leads,
+        stewards and ordinary topics untouched."""
+        if not topic:
+            return topic
+        chat = self.runtime.access.owner_chat()
+        return butler_topic_id(chat) if chat and is_butler_root_or_track(topic, chat) else topic
+
     def _touch_topic(self, topic: str) -> None:
         """Mark ``topic`` dirty and wake both the touch thread and the quick push thread immediately."""
         if topic:
-            self.collector.touch(topic)
+            folded = self._butler_key(str(topic))
+            self.collector.touch(folded)
             self.wake.set()
-            self.touch_soon([topic])
+            self.touch_soon([folded])
 
     def loop(self, label, step, seconds, reset=None, moved=None, again=False, stuck=None, wake=None, where=None) -> None:
         """``step`` every ``seconds()``, in a Worker; a failure is logged (the first, then every tenth) and waited out 2, 4 ... MAX_BACKOFF
@@ -796,15 +816,18 @@ class WebSync:
         does not hear, so the page got it only at the next quick look (p50 1.3 s, p90 2.3 s): a stop took that much longer to show
         (T1130). Built and pushed by the touch thread at once, while COVEY_WEB=1."""
         if topic and web_sync.enabled():
+            folded = self._butler_key(str(topic))
             if self.live is not None:
                 self.live.task_ended(topic)
-            self.touch_soon([topic])
+                if folded != topic:
+                    self.live.task_ended(folded)
+            self.touch_soon([folded])
             self.drain_event.set()
 
     def touch_soon(self, topics) -> None:
         """The page acted on ``topics``: the touch thread builds and pushes them at once (touch_once)."""
         with self.touch_lock:
-            self.touch_due |= {str(topic) for topic in topics if topic}
+            self.touch_due |= {self._butler_key(str(topic)) for topic in topics if topic}
         self.touch_event.set()
 
     def touch_once(self, now=None) -> int:
@@ -1191,9 +1214,10 @@ class WebSync:
 
     def patch_topic(self, topic, kind) -> int:
         """The topic item the page has, with what a 看过 (``seen``: not unseen, 有结果 now 做完), a 置顶 (``topic_pin``: its ``pinned_at`` as
-        core/topic_pins.py has it now) or a 不管了 (``dismiss``: off the board) changed in it, posted before the ack: the page that sees
-        done shows it at once, not after the touch's whole build, which follows and puts right anything else. Nothing when the item
-        the page has is not the one kept (``topic_items``). How many went (0 or 1); never raises."""
+        core/topic_pins.py has it now), a 不管了 (``dismiss``: off the board) or a 换配置 (``switch``) changed in it, posted before the ack:
+        the page that sees done shows it at once, not after the touch's whole build, which follows and puts right anything else. Nothing when
+        the item the page has is not the one kept (``topic_items``). How many went (0 or 1); never raises."""
+        topic = self._butler_key(str(topic))
         with self.backlog_lock:
             kept = self.topic_items.get(topic)
             if kept is None or self.sent.get(("topic", topic)) != kept["rev"]:
@@ -1221,6 +1245,35 @@ class WebSync:
             else:
                 data.pop("archived", None)
                 data.pop("archived_at", None)
+        elif kind == "switch":
+            disk = read_object(topic_file(self.env.state_dir, topic))
+            kind_val = data.get("kind")
+            apps = getattr(getattr(self.env, "topics", None), "apps", None)
+            menu = self.collector.menu()
+            if kind_val == "butler":
+                source = web_switch.butler_binding(self.env.state_dir, apps, disk, menu)
+                cfg = web_switch.butler_config(self.env.state_dir, apps, disk, menu)
+            else:
+                source = disk
+                cfg = web_switch.topic_config(disk, menu) if disk else None
+            if source:
+                model = str(source.get("model") or "")
+                data["harness"] = str(source.get("harness_id") or data.get("harness") or "")
+                data["model"] = model
+                data["model_name"] = model_name(model)
+                if source.get("workspace_name"):
+                    data["workspace"] = str(source.get("workspace_name") or "")
+            if cfg:
+                if kind_val != "butler":
+                    from covey.app import auto_fallback, binding
+                    fb = auto_fallback.topic_fallback_status(disk, menu)
+                    if fb:
+                        cfg["fallback"] = fb
+                    if kind_val == "lead":
+                        ps = binding.pending_switch_view(disk, now=time.time())
+                        if ps:
+                            cfg["pending_switch"] = ps
+                data["config"] = cfg
         made = web_sync.item("topic", topic, data)
         if made["rev"] == kept["rev"]:
             return 0
@@ -1335,10 +1388,14 @@ class WebSync:
         return None
 
     @staticmethod
-    def lane_of(row) -> str:
-        """The lane of an operation: its topic's, its project's, else the one of the chat-wide ones (settings, launch, tidy, memory)."""
+    def lane_of(row, chat: str = "") -> str:
+        """The lane of an operation: its topic's (folding butler parallel tracks onto the butler root), its project's,
+        else the one of the chat-wide ones (settings, launch, tidy, memory)."""
         if row.get("topic_key"):
-            return "topic:" + str(row["topic_key"])
+            raw = str(row["topic_key"])
+            if chat and is_butler_root_or_track(raw, chat):
+                raw = butler_topic_id(chat)
+            return "topic:" + raw
         if row.get("project_key"):
             return "project:" + str(row["project_key"])
         return "chat"
@@ -1377,7 +1434,7 @@ class WebSync:
         """``work`` in the ``beside:`` lane of operation ``row``'s lane: waiting for none of its operations nor its touch, but in
         operation order with the other work there."""
         try:
-            self.op_lanes.put("beside:" + self.lane_of(row), work)
+            self.op_lanes.put("beside:" + self.lane_of(row, self.runtime.access.owner_chat()), work)
         except RuntimeError:
             work()
 
@@ -1419,8 +1476,9 @@ class WebSync:
             raw_message = self._finish_inbox_result(ledger, op_id, kind_name, state, message)
             run_ms = (time.monotonic() - ran) * 1000
             if row.get("topic_key"):
-                touched.append(str(row["topic_key"]))
-                self.collector.touch(row["topic_key"])
+                tk = self._butler_key(str(row["topic_key"]))
+                touched.append(tk)
+                self.collector.touch(tk)
             self.wake.set()
             began = time.monotonic()
             chat = self.runtime.access.owner_chat()
@@ -1428,6 +1486,13 @@ class WebSync:
                 self.mark_settings_due()
                 if chat:
                     self.push_settings(chat, time.time(), wait=True)
+                payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+                if (kind_name == "settings" and state == "done" and chat and butler_on()
+                        and payload.get("kind") in BUTLER_MODEL_SETTINGS_KINDS):
+                    bkey = butler_topic_id(chat)
+                    touched.append(bkey)
+                    self.collector.touch(bkey)
+                    self.patch_topic(bkey, "switch")
             elif kind_name in ("tidy", "tidy_decide"):
                 self.tidy_stamps = None
                 if chat:
@@ -1471,7 +1536,7 @@ class WebSync:
             # An answer's new turn is queued in the topic's ``beside:`` lane, so the topic's next operation
             # need not wait for it. A stop or a switch still waits for it (AFTER_ANSWER). Its card is
             # repainted after it, in the same lane.
-            lane, queued_turn = self.lane_of(row), threading.Event()
+            lane, queued_turn = self.lane_of(row, self.runtime.access.owner_chat()), threading.Event()
             with self._in_flight_lock:
                 self.answer_follow_ups[lane] = queued_turn
             self.put_beside(
@@ -1490,7 +1555,7 @@ class WebSync:
         if primary:
             if async_lanes:
                 self.op_lanes.put(
-                    self.lane_of(row),
+                    self.lane_of(row, self.runtime.access.owner_chat()),
                     functools.partial(self.follow_up, primary, list(touched), (kind_name, seq, ran)),
                 )
             else:
@@ -1519,7 +1584,7 @@ class WebSync:
                 prev_done.wait()
             if kind_name in AFTER_ANSWER:
                 with self._in_flight_lock:
-                    answering = self.answer_follow_ups.get(self.lane_of(row))
+                    answering = self.answer_follow_ups.get(self.lane_of(row, self.runtime.access.owner_chat()))
                 if answering is not None and not answering.wait(ANSWER_WAIT):
                     self.runtime.log(
                         f"web op {kind_name} seq={seq} goes on: the answer before it has not queued its turn in {ANSWER_WAIT} s"
@@ -1529,8 +1594,9 @@ class WebSync:
                 state, message = self.ops.run(row)
             raw_message = self._finish_inbox_result(ledger, op_id, kind_name, state, message)
             run_ms = (time.monotonic() - ran) * 1000
+            tk = ""
             if row.get("topic_key"):
-                tk = str(row["topic_key"])
+                tk = self._butler_key(str(row["topic_key"]))
                 touched.append(tk)
                 if kind_name == "edit_resend" and state == "done":
                     self.prune_rewound_turns(tk, row.get("payload"))
@@ -1552,8 +1618,13 @@ class WebSync:
                 self.patch_project(str(row["project_key"]))
             if kind_name in ("project_join", "project_move") and state == "done":
                 self.collector.mark("projects")
-            if kind_name in PATCHES and state == "done" and row.get("topic_key"):
-                self.patch_topic(str(row["topic_key"]), kind_name)
+            if kind_name in PATCHES and state == "done" and tk:
+                self.patch_topic(tk, kind_name)
+            if kind_name == "switch" and state == "done" and tk:
+                chat = self.runtime.access.owner_chat()
+                if chat and is_butler_root(tk, chat):
+                    self.mark_settings_due()
+                    self.push_settings(chat, time.time(), wait=True)
             pushed = time.monotonic()
             saved = ledger.get(op_id) or {"state": state, "message": str(message)[:500]}
             self.client.request("POST", "/sync/ack", {"results": [{
@@ -1694,7 +1765,7 @@ class WebSync:
                             ledger, dict(row), op_id, seq, kind_name, fetched, None, None, None,
                         )
                         continue
-                    lane = self.lane_of(row)
+                    lane = self.lane_of(row, self.runtime.access.owner_chat())
                     my_done = threading.Event()
                     with self._in_flight_lock:
                         self._in_flight_ops.add(op_id)
@@ -1721,7 +1792,7 @@ class WebSync:
                     continue
                 if kind_name in AFTER_ANSWER:
                     with self._in_flight_lock:
-                        answering = self.answer_follow_ups.get(self.lane_of(row))
+                        answering = self.answer_follow_ups.get(self.lane_of(row, self.runtime.access.owner_chat()))
                     if answering is not None and not answering.wait(ANSWER_WAIT):
                         self.runtime.log(
                             f"web op {kind_name} seq={seq} goes on: the answer before it has not queued its turn in {ANSWER_WAIT} s"
@@ -1731,8 +1802,9 @@ class WebSync:
                     state, message = self.ops.run(row)
                 raw_message = self._finish_inbox_result(ledger, op_id, kind_name, state, message)
                 timing = (kind_name, seq, (time.monotonic() - ran) * 1000)
+                tk = ""
                 if row.get("topic_key"):
-                    tk = str(row["topic_key"])
+                    tk = self._butler_key(str(row["topic_key"]))
                     touched.append(tk)
                     if kind_name == "edit_resend" and state == "done":
                         self.prune_rewound_turns(tk, row.get("payload"))
@@ -1749,6 +1821,14 @@ class WebSync:
                 if kind_name in ("settings", "quota_refresh", "quota_config"):  # sync updated settings/quota
                     self.mark_settings_due()
                     wanted = True  # Pushed below, before the ack: the page reads the new settings when it sees done.
+                    payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+                    chat = self.runtime.access.owner_chat()
+                    if (kind_name == "settings" and state == "done" and chat and butler_on()
+                            and payload.get("kind") in BUTLER_MODEL_SETTINGS_KINDS):
+                        bkey = butler_topic_id(chat)
+                        touched.append(bkey)
+                        self.collector.touch(bkey)
+                        self.patch_topic(bkey, "switch")
                 elif kind_name == "launch":
                     self.mark_settings_due()  # Preselect refresh runs asynchronously so launch ack is not blocked.
                 if kind_name == "tidy_decide":
@@ -1758,8 +1838,13 @@ class WebSync:
                     self.patch_project(str(row["project_key"]))
                 if kind_name in ("project_join", "project_move") and state == "done":
                     self.collector.mark("projects")
-                if kind_name in PATCHES and state == "done" and row.get("topic_key"):
-                    self.patch_topic(str(row["topic_key"]), kind_name)  # 看过, 不管了, 置顶: the topic's flag on the page with the ack.
+                if kind_name in PATCHES and state == "done" and tk:
+                    self.patch_topic(tk, kind_name)  # 看过, 不管了, 置顶, 换配置: the topic's flag on the page with the ack.
+                if kind_name == "switch" and state == "done" and tk:
+                    chat = self.runtime.access.owner_chat()
+                    if chat and is_butler_root(tk, chat):
+                        self.mark_settings_due()
+                        wanted = True
             elif known.get("state") == "received":
                 ledger.finish(op_id, "failed", "这条执行到一半没有结果（Covey 重启或卡住了），结果不确定，没有重发")
             saved = ledger.get(op_id)

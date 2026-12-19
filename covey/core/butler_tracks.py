@@ -69,20 +69,25 @@ def family_ids(chat_id) -> tuple:
     return ids if enabled() else ids[:1]
 
 
-def track_of(topic_id, chat_id):
-    """The slot of ``topic_id`` in ``chat_id``, 0..SLOTS, or None when it is none of the family's (with the switch off
-    only slot 0 is). Slot 0 is the butler's own topic."""
+def slot_of(topic_id, chat_id):
+    """The slot of ``topic_id`` in ``chat_id``, 0..SLOTS, or None when it is not slot 0 nor any of slots 1..SLOTS,
+    regardless of whether COVEY_BUTLER_TRACKS is currently on. Never matches a project's lead or steward topic."""
     if not topic_id or not isinstance(topic_id, str):
         return None
     ids = _slots(str(chat_id or ""))
-    if topic_id == ids[0]:
-        return 0
-    if not enabled():
-        return None
     try:
         return ids.index(topic_id)
     except ValueError:
         return None
+
+
+def track_of(topic_id, chat_id):
+    """The slot of ``topic_id`` in ``chat_id``, 0..SLOTS, or None when it is none of the family's (with the switch off
+    only slot 0 is). Slot 0 is the butler's own topic."""
+    slot = slot_of(topic_id, chat_id)
+    if slot is None or (slot > 0 and not enabled()):
+        return None
+    return slot
 
 
 def owner_stop_drops_reply(topic_id, chat_id, cancel_requested_by) -> bool:

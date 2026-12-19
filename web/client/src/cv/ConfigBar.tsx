@@ -30,6 +30,7 @@ import { opWords, plainReceipt, STOPPING_WORD } from './opWords';
 import { sendOp, type OpResult } from './sendOp';
 import { onOpenSwitch } from './switchOpen';
 import {
+  butlerData,
   canLeadRunningSwitch,
   canTopicRunningSwitch,
   changedFields,
@@ -38,6 +39,7 @@ import {
   leadRunningBlock,
   switchBlock,
   topicRunningBlock,
+  type SwitchRole,
   type SwitchSel,
 } from './switchConfig';
 import { popPlace, type PopPlace } from './popPlace';
@@ -75,8 +77,12 @@ export const ConfigBar: React.FC<{
     [rawLaunch, peerUrl, peer],
   );
   const lead: boolean = topic?.kind === 'lead';
-  const config = topic?.kind === 'topic' || lead ? topic?.config : undefined;
-  const data: LaunchData | undefined = useMemo(() => (all && lead ? leadData(all) : all), [all, lead]);
+  const butler: boolean = topic?.kind === 'butler';
+  const config = topic?.kind === 'topic' || lead || butler ? topic?.config : undefined;
+  const data: LaunchData | undefined = useMemo(
+    () => (all ? (lead ? leadData(all) : butler ? butlerData(all) : all) : all),
+    [all, lead, butler],
+  );
   const qc = useQueryClient();
   const [open, setOpen] = useState<boolean>(false);
   const [sel, setSel] = useState<SwitchSel | null>(null);
@@ -96,7 +102,10 @@ export const ConfigBar: React.FC<{
     };
   }, []);
 
-  const base: SwitchSel | null = useMemo(() => (all && config ? fromConfig(all, config) : null), [all, config]);
+  const base: SwitchSel | null = useMemo(
+    () => (all && config ? fromConfig(butler && data ? data : all, config) : null),
+    [all, config, butler, data],
+  );
 
   useEffect(() => {
     if (!optimistic) return;
@@ -195,8 +204,8 @@ export const ConfigBar: React.FC<{
   );
   const remote = remoteAllowed ? remoteWs?.exec_node : undefined;
   const label: string = [
-    remote ? `模型在${nodeInfo.label}` : shownWorkspace ? `工作区 ${shownWorkspace}` : '',
-    remote && shownWorkspace && shownWorkspace !== remote ? `工作区 ${shownWorkspace}` : '',
+    butler ? '' : (remote ? `模型在${nodeInfo.label}` : shownWorkspace ? `工作区 ${shownWorkspace}` : ''),
+    butler ? '' : (remote && shownWorkspace && shownWorkspace !== remote ? `工作区 ${shownWorkspace}` : ''),
     model ? `${model.harness_title} · ${model.label}` : engineText(topic),
   ].filter(Boolean).join(' · ');
 
@@ -226,15 +235,16 @@ export const ConfigBar: React.FC<{
   }
 
   const cur: SwitchSel = sel ?? effectiveBase;
+  const switchRole: SwitchRole = butler ? 'butler' : lead;
   const leadRunning: boolean = lead && busy;
-  const topicRunning: boolean = !lead && busy;
+  const topicRunning: boolean = !lead && !butler && busy;
   const blocked: string = leadRunning
     ? leadRunningBlock(all, effectiveBase, cur)
     : topicRunning
       ? topicRunningBlock(all, effectiveBase, cur)
-      : switchBlock(all, effectiveBase, cur, busy, lead);
+      : switchBlock(all, effectiveBase, cur, busy, switchRole);
   const canTwoMode: boolean = canLeadRunningSwitch(all, effectiveBase, cur, busy, lead);
-  const canTopicStopSwitch: boolean = canTopicRunningSwitch(all, effectiveBase, cur, busy, lead);
+  const canTopicStopSwitch: boolean = canTopicRunningSwitch(all, effectiveBase, cur, busy, switchRole);
 
   const makePayload = (nextSel: SwitchSel, mode?: SwitchMode): SwitchPayload => {
     const basePayload: SwitchPayload = peerUrl && peer
@@ -253,7 +263,7 @@ export const ConfigBar: React.FC<{
       setMessage('');
       return;
     }
-    const nextBlocked: string = switchBlock(all, effectiveBase, nextSel, busy, lead);
+    const nextBlocked: string = switchBlock(all, effectiveBase, nextSel, busy, switchRole);
     if (nextBlocked) {
       setSel(nextSel);
       setPhase('idle');
@@ -401,7 +411,7 @@ export const ConfigBar: React.FC<{
       }
       applyInstant({ ...cur, redaction: v }, false);
     },
-    ...(lead ? { fixedPlace: true } : {}),
+    ...(lead || butler ? { fixedPlace: true } : {}),
   };
 
   const toggle = (): void => {
@@ -451,7 +461,15 @@ export const ConfigBar: React.FC<{
         ) : blocked ? (
           <span className={busy ? 'warn' : 'bad'}>{blocked}</span>
         ) : (
-          <span>{lead ? '点击模型或预算即刻生效（下一轮按新配置执行）' : '点击模型或配置项即刻生效（下一轮按新配置执行）'}</span>
+          <span>
+            {butler
+              ? (busy
+                ? '管家运行中切换会同步到设置页，下一轮起生效（不中断当前轮）'
+                : '点击模型或预算即刻同步到设置页（管家下一轮起生效）')
+              : lead
+                ? '点击模型或预算即刻生效（下一轮按新配置执行）'
+                : '点击模型或配置项即刻生效（下一轮按新配置执行）'}
+          </span>
         )}
       </div>
       {leadRunning ? (
@@ -515,7 +533,7 @@ export const ConfigBar: React.FC<{
         className={`cfg-btn${open ? ' on' : ''}`}
         onClick={toggle}
         aria-expanded={open}
-        title={lead ? '换负责人的配置：Harness、模型、思考预算' : '换配置：Harness、模型、思考预算、工作区…'}
+        title={butler ? '换管家的配置：Harness、模型、思考预算（与设置页同步）' : lead ? '换负责人的配置：Harness、模型、思考预算' : '换配置：Harness、模型、思考预算、工作区…'}
         data-testid="config-bar"
       >
         {nodeBadge}
@@ -543,7 +561,7 @@ export const ConfigBar: React.FC<{
                 ref={popRef}
                 className="cfg-pop cfg-pop-portal"
                 role="dialog"
-                aria-label={lead ? '换负责人的配置' : '换配置'}
+                aria-label={butler ? '换管家的配置' : lead ? '换负责人的配置' : '换配置'}
                 style={{
                   position: 'fixed',
                   left: place.left,
@@ -553,8 +571,8 @@ export const ConfigBar: React.FC<{
                 }}
               >
                 <div className="cfg-head">
-                  <b>{lead ? '换负责人的配置' : '换配置'}</b>
-                  <span className="t3">机器节点：{nodeInfo.label} · {lead ? '同飞书专项卡上的「换配置」' : '同飞书话题里的「换配置」'}</span>
+                  <b>{butler ? '换管家的配置' : lead ? '换负责人的配置' : '换配置'}</b>
+                  <span className="t3">机器节点：{nodeInfo.label} · {butler ? '与设置页「管家」共用配置' : lead ? '同飞书专项卡上的「换配置」' : '同飞书话题里的「换配置」'}</span>
                 </div>
                 {panelInner}
               </div>
@@ -564,10 +582,10 @@ export const ConfigBar: React.FC<{
         : null}
 
       {open && !desktop ? (
-        <Sheet title={lead ? '换负责人的配置' : '换配置'} onClose={() => setOpen(false)}>
+        <Sheet title={butler ? '换管家的配置' : lead ? '换负责人的配置' : '换配置'} onClose={() => setOpen(false)}>
           <div className="cfg-sheet-body" data-testid="config-bar-sheet">
             <div className="cfg-sheet-sub">
-              机器节点：{nodeInfo.label} · {lead ? '同飞书专项卡上的「换配置」' : '同飞书话题里的「换配置」'}
+              机器节点：{nodeInfo.label} · {butler ? '与设置页「管家」共用配置' : lead ? '同飞书专项卡上的「换配置」' : '同飞书话题里的「换配置」'}
             </div>
             {panelInner}
           </div>

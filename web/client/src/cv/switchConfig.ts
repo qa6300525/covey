@@ -11,6 +11,10 @@ export const SWITCH_FIELDS = ['model', 'effort', 'work_mode', 'workspace', 'run_
 
 /** 负责人只能用的模型说不过去时的那句（同 Covey app/lead_harness.py 的 CANNOT_LEAD） */
 export const LEAD_ONLY = '负责人只能用能接 Bridge 工具的模型（和管家能选的一样）';
+/** 管家只能用的模型说不过去时的那句（同 Covey app/web_switch.py 的 BUTLER_CANNOT） */
+export const BUTLER_ONLY = '管家只能用能接 Bridge 工具的模型（和负责人能选的一样）';
+
+export type SwitchRole = boolean | 'lead' | 'butler';
 
 /** 面板的初值：话题的配置，补成这个模型能选的（预算不在列表里取 start_budget，工作模式不在取第一个，不能脱敏的模型脱敏视为 off）。
  *  模型不在目录里（目录变了）原样留着：面板上那一行显示原值，要重选模型才能确认 */
@@ -27,20 +31,33 @@ export function leadData(d: LaunchData): LaunchData {
   return { ...d, models: d.models.filter((m: LaunchModel) => m.bridge_tools === true) };
 }
 
+/** 管家的面板用的目录：只留能接 Bridge 工具的模型（bridge_tools），隐藏工作模式与脱敏（与设置页「管家」共用 Harness/模型/思考预算） */
+export function butlerData(d: LaunchData): LaunchData {
+  return {
+    ...d,
+    models: d.models
+      .filter((m: LaunchModel) => m.bridge_tools === true)
+      .map((m: LaunchModel) => ({ ...m, work_modes: [], redaction: false })),
+  };
+}
+
 /** 和话题现在的配置比，哪几项变了（比的是补过的初值，所以只是补齐不算变化） */
 export function changedFields(base: SwitchSel, sel: SwitchSel): string[] {
   return SWITCH_FIELDS.filter((k) => (base[k] ?? '') !== (sel[k] ?? ''));
 }
 
 /** 网页上不能确认的原因；能确认返回 ''。running：话题在做或排队。
- *  lead（v36，专项负责人）：在做时等它做完（它没有任务卡可停）；模型要能当负责人；工作区和运行方式面板上不画，不查 worktree */
-export function switchBlock(d: LaunchData, base: SwitchSel, sel: SwitchSel, running: boolean, lead = false): string {
-  if (running) return lead ? '负责人在做时不能换，请先停止' : '在做时不能换，先停止';
+ *  lead（v36，专项负责人）：在做时等它做完（它没有任务卡可停）；模型要能当负责人；工作区和运行方式面板上不画，不查 worktree。
+ *  lead === 'butler'（管家）：运行中也允许切换（同步到设置页，下一轮生效，不中断当前轮）；仅限 bridge_tools 模型。 */
+export function switchBlock(d: LaunchData, base: SwitchSel, sel: SwitchSel, running: boolean, lead: SwitchRole = false): string {
+  const isButler: boolean = lead === 'butler';
+  const isLead: boolean = lead === true || lead === 'lead';
+  if (running && !isButler) return isLead ? '负责人在做时不能换，请先停止' : '在做时不能换，先停止';
   const m: LaunchModel | undefined = d.models.find((x: LaunchModel) => x.key === sel.model);
   if (!m) return '这个模型已不在可选目录里，请重选模型';
-  if (lead && m.bridge_tools !== true) return LEAD_ONLY;
+  if ((isLead || isButler) && m.bridge_tools !== true) return isButler ? BUTLER_ONLY : LEAD_ONLY;
   if (!changedFields(base, sel).length) return '';
-  if (lead) return '';
+  if (isLead || isButler) return '';
   const ws = d.workspaces.find((w) => w.name === sel.workspace);
   if (ws?.exec_node) {
     const allowed = Array.isArray(ws.harnesses) ? ws.harnesses : ['agy', 'claude', 'codex'];
@@ -80,7 +97,7 @@ export function topicRunningBlock(d: LaunchData, base: SwitchSel, sel: SwitchSel
 }
 
 /** v63：普通话题运行中是否可直接触发原子「停并换模型」一键切换。 */
-export function canTopicRunningSwitch(d: LaunchData, base: SwitchSel, sel: SwitchSel, busy: boolean, lead: boolean): boolean {
+export function canTopicRunningSwitch(d: LaunchData, base: SwitchSel, sel: SwitchSel, busy: boolean, lead: SwitchRole): boolean {
   if (lead || !busy) return false;
   if (!changedFields(base, sel).length) return false;
   return topicRunningBlock(d, base, sel) === '';

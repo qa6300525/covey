@@ -94,18 +94,19 @@ from covey.app.runtime import job_stage, supplement_target_of
 from covey.app.web_settings import WebSettings
 from covey.app import steward, web_quota
 from covey.app.web_turns import STOP_AUTO_RETRY
-from covey.core import (board_read, collab, collab_records, failure, look, project_memory, projects, queued_inputs,
+from covey.app.topics import topic_target
+from covey.core import (board_read, butler_settings, butler_tracks, collab, collab_records, failure, look, project_memory, projects, queued_inputs,
                         revisits, topic_pins, triage, turn_source, turn_words, web_archive as core_web_archive, web_sync)
 from covey.core.metrics import timings_of
 from covey.core.attachments import ListedAttachment, message_words, parse_attachment_block
-from covey.core.butler import is_butler_root, is_butler_topic
+from covey.core.butler import is_butler_root, is_butler_root_or_track, is_butler_topic
 from covey.core.history_storage import append_history
 from covey.core.jobs import JOB_STOP_ACTION_KIND, find_job_record, topic_job_records, upsert_job_record
 from covey.core.locks import resource_lock, topic_lock
 from covey.core.state import read_object
 from covey.core.statuses import RUNNING
 from covey.core.steer import SteerRefused, SteerUncertain
-from covey.core.topics import remember_topic_message, topic_file
+from covey.core.topics import load_topic, remember_topic_message, topic_file
 from covey.cards.question_cards import SET_ASIDE, SUPPLEMENT
 from covey.feishu.events import REPLY_CONTEXT
 
@@ -191,10 +192,47 @@ class Ops:
             raise ValueError("只有机器人主人能改资源额度配置")
         return web_quota.configure(self.fetch, payload)
 
-    def topic(self, state, chat, key):
+    @staticmethod
+    def _butler_family(topic: str, chat: str) -> tuple:
+        """All topic ids of the butler family when ``topic`` is the butler root, else ``(topic,)`` alone."""
+        return butler_tracks.family_ids(chat) if is_butler_root(topic, chat) else (topic,)
+
+    @staticmethod
+    def _target_job_id(payload: dict) -> int | None:
+        raw = payload.get("target_job_id")
+        if raw is None or isinstance(raw, bool):
+            return None
+        if isinstance(raw, int):
+            return raw if raw > 0 else None
+        text = str(raw).strip()
+        return int(text) if text.isdigit() and int(text) > 0 else None
+
+    def butler_line(self, state, chat, key, row=None):
+        """(app, ctx) of the butler's root topic or one of its parallel tracks (slot 0..SLOTS)."""
+        try:
+            data = load_topic(state, key)
+        except (OSError, ValueError):
+            data = {}
+        if not data or data.get("chat_id") != chat or data.get("retired"):
+            raise ValueError("这个话题不认识，或不在你的私聊里，或已经结束")
+        app = (getattr(self.env.topics, "apps", None) or {}).get(data.get("harness_id"))
+        if app is None:
+            raise ValueError("管家的 Harness 现在不可用")
+        if hasattr(app.submission, "rootless_context"):
+            ctx = topic_target(app, chat, {**data, "topic_id": key})
+            return app, (dataclasses.replace(ctx, topic_id=key) if dataclasses.is_dataclass(ctx) else ctx)
+        message = PREFIX + str((row or {}).get("op_id") or "")
+        remember_topic_message(state, key, chat, message)
+        ctx = app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": message})
+        return app, (dataclasses.replace(ctx, topic_id=key) if dataclasses.is_dataclass(ctx) else ctx)
+
+    def topic(self, state, chat, key, *, allow_butler: bool = False):
         """(app, ctx) of the owner's topic ``key``; ValueError when it is not one (unknown, another chat's, retired, the butler's).
+        With ``allow_butler``, the butler's root topic is accepted (never a raw parallel track id).
         A project's lead is one too (``lead_topic``), so its question is answered, set aside and stopped from the page as on its card."""
         key = str(key or "")
+        if allow_butler and is_butler_root(key, chat):
+            return self.butler_line(state, chat, key)
         found = self.env.topics.target(state, key, chat)
         if found is None:
             return self.lead_topic(state, chat, key)
@@ -213,22 +251,11 @@ class Ops:
         return found
 
     def question_target(self, state, chat, key, row):
-        """(app, ctx) for answering, dismissing or stopping a question on an ordinary topic, a project lead or the butler."""
+        """(app, ctx) for answering, dismissing or stopping a question on an ordinary topic, a project lead or the butler
+        (root or parallel track)."""
         topic = str(key or "")
-        if is_butler_root(topic, chat):
-            from covey.core.topics import load_topic
-            try:
-                data = load_topic(state, topic)
-            except (OSError, ValueError):
-                data = {}
-            if not data or data.get("chat_id") != chat or data.get("retired"):
-                raise ValueError("这个话题不认识，或不在你的私聊里，或已经结束")
-            app = (getattr(self.env.topics, "apps", None) or {}).get(data.get("harness_id"))
-            if app is None:
-                raise ValueError("管家的 Harness 现在不可用")
-            message = PREFIX + str(row.get("op_id"))
-            remember_topic_message(state, topic, chat, message)
-            return app, app.submission.event_context(app.harness.context, {"chat_id": chat, "message_id": message})
+        if is_butler_root_or_track(topic, chat):
+            return self.butler_line(state, chat, topic, row)
         lead = projects.lead_record(state, topic, chat)
         if lead:
             from covey.app.butler_projects import lead_target
@@ -476,11 +503,16 @@ class Ops:
 
     def switch(self, state, chat, row, payload) -> str:
         from covey.app import binding, web_switch
-        topic = str(row.get("topic_key") or "")
-        if is_butler_root(topic, chat):
-            raise ValueError("管家的配置在设置的「配置」里改")
         if not self.runtime.access.is_owner(self.runtime.owner_open_id or ""):
             raise ValueError("只有主人能换配置")
+        topic = str(row.get("topic_key") or "")
+        if is_butler_root(topic, chat):
+            msg = web_switch.switch_butler(self.env, row.get("op_id"), chat, payload)
+            if self.on_touch is not None:
+                self.on_touch(topic)
+            return msg
+        if is_butler_root_or_track(topic, chat):
+            raise ValueError("这个话题不认识，或不在你的私聊里，或已经结束")
         mode = str(payload.get("mode") or "").strip()
         if not mode and payload.get("force") is True:
             mode = "stop_and_switch"
@@ -624,7 +656,12 @@ class Ops:
         if not TOKEN.fullmatch(token):
             raise ValueError("没有问题编号")
         record = read_object(state / "questions" / (token + ".json"))
-        if not record or record.get("chat_id") != chat or (topic and record.get("topic_id") != topic):
+        asked = str(record.get("topic_id") or "") if record else ""
+        track_row = bool(topic) and is_butler_root_or_track(topic, chat) and not is_butler_root(topic, chat)
+        mine = (not track_row) and (
+            asked == topic or (is_butler_root(topic, chat) and is_butler_root_or_track(asked, chat))
+        )
+        if not record or record.get("chat_id") != chat or (topic and not mine):
             raise ValueError("这个问题不认识，或不属于你的私聊")
         if payload.get("restore") is True or payload.get("aside") is True:
             return self.aside(state, chat, row, record, restore=payload.get("restore") is True)
@@ -686,14 +723,14 @@ class Ops:
         app, ctx = self.question_target(state, chat, topic, row)
         event = PREFIX + str(row.get("op_id"))
         if restore:
-            if is_butler_root(topic, chat) or projects.lead_record(state, topic, chat):
+            if is_butler_root_or_track(topic, chat) or projects.lead_record(state, topic, chat):
                 raise ValueError("这道题收掉后不能撤销；有话直接再说一句")
             if not app.questions.restore(ctx, chat, token, event):
                 return "这组题已经在等你回答了"
             if self.on_touch is not None:
                 self.on_touch(topic)
             return "已撤销：题目重新等你回答"
-        if is_butler_root(topic, chat) or projects.lead_record(state, topic, chat) or not aside_offered(record):
+        if is_butler_root_or_track(topic, chat) or projects.lead_record(state, topic, chat) or not aside_offered(record):
             from covey.app import binding
             binding.retire_open_questions(self.env.topics, app, ctx, chat, reason="web_stop", job_status="cancelled", by="web",
                                           message=WEB_STOP_NOTE)
@@ -1033,10 +1070,37 @@ class Ops:
             app, ctx = target
             project_loop.pause_lead_wakes(state, lead["id"])
         else:
-            app, ctx = self.question_target(state, chat, topic, row)
+            app, ctx = self.topic(state, chat, topic, allow_butler=True)
+        family = self._butler_family(topic, chat)
+        filed = [(member, each) for member in family for each in self.runtime.jobs.topic_jobs(member, chat)]
+        target_job_id = self._target_job_id(payload)
         # The task at work, as a supplement takes it: not the newest of all, which with a message queued behind it took the queued one
         # out and let the task the owner looked at go on (T1130).
-        job = supplement_target_of(self.runtime.jobs.topic_jobs(topic, chat), job_stage)
+        if target_job_id is not None:
+            matched = [(member, each) for member, each in filed if int(each.job_id) == target_job_id]
+            if matched:
+                actual, job = matched[0]
+            else:
+                other = supplement_target_of([each for _, each in filed], job_stage)
+                if other is not None:
+                    raise ValueError(f"那一轮（#{target_job_id}）已经结束，未停止当前任务 #{other.job_id}")
+                actual, job = topic, None
+        else:
+            job = supplement_target_of([each for _, each in filed], job_stage)
+            actual = next((member for member, each in filed if each is job), topic)
+
+        def _member_waits(member: str) -> bool:
+            return self.asking(state, chat, member) or any(
+                record.get("status") == "waiting_user" for record in topic_job_records(state, member, chat_id=chat)
+            )
+
+        if job is None and len(family) > 1 and not _member_waits(actual):
+            found_waiting = next((member for member in family[1:] if _member_waits(member)), None)
+            if found_waiting is not None:
+                actual = found_waiting
+        if actual != topic:
+            app, ctx = self.butler_line(state, chat, actual, row)
+            topic = actual
         records = topic_job_records(state, topic, chat_id=chat)
         waiting = self.asking(state, chat, topic) or any(
             record.get("status") == "waiting_user" for record in records)
@@ -1224,8 +1288,8 @@ class Ops:
         topic = str(row.get("topic_key") or "").strip()
         if not topic:
             raise ValueError("缺少话题编号")
-        if is_butler_root(topic, chat):
-            raise ValueError("管家的配置在设置的「配置」里改")
+        if is_butler_root_or_track(topic, chat):
+            raise ValueError("管家请直接在配置栏切换模型（无需中断当前轮）")
         resend = payload.get("resend_prompt", True) is not False
         sw_payload = dict(payload)
         if not sw_payload.get("model") and sw_payload.get("target_model"):
@@ -1770,7 +1834,14 @@ class Ops:
                     raise ValueError("这个话题不认识，或不在你的私聊里")
                 if data.get("proxy"):
                     raise ValueError("代答的话题不在网页上")
-        records = topic_job_records(state, topic, chat_id=chat)
+        if is_butler_root(topic, chat):
+            records = [
+                rec for member in self._butler_family(topic, chat)
+                for rec in topic_job_records(state, member, chat_id=chat)
+            ]
+            records.sort(key=board_read.job_number)
+        else:
+            records = topic_job_records(state, topic, chat_id=chat)
         want_job = payload.get("job_id")
         if want_job is not None and str(want_job).strip():
             record = next((each for each in reversed(records) if str(each.get("job_id") or "") == str(want_job).strip()), None)

@@ -330,14 +330,22 @@ class Butler:
         path = topic_file(ctx.state_dir, topic_id)
         saved = read_object(path)
         data = build(saved or None)
+        chat_id = str((saved or data).get("chat_id") or "")
         moved = data.get("workdir") != workdir or data.get("harness_id") != app.spec.name
-        if data == saved and not (moved and not self.runtime.jobs.in_topic(topic_id)):
+        busy = self.runtime.jobs.in_topic(topic_id) or butler_harness.waits(ctx.state_dir, topic_id, chat_id)
+        if data == saved and not (moved and not busy):
             return str(data.get("harness_id") or app.spec.name)
+        if saved and moved and busy:
+            return str(saved.get("harness_id") or app.spec.name)
         with LOCK:
             saved = read_object(path)
             data = build(saved or None)
+            chat_id = str((saved or data).get("chat_id") or "")
             moved = data.get("workdir") != workdir or data.get("harness_id") != app.spec.name
-            if saved and moved and not self.runtime.jobs.in_topic(topic_id):
+            busy = self.runtime.jobs.in_topic(topic_id) or butler_harness.waits(ctx.state_dir, topic_id, chat_id)
+            if saved and moved and busy:
+                return str(saved.get("harness_id") or app.spec.name)
+            if saved and moved and not busy:
                 data.update(workspace_name=name, workdir=workdir, harness_id=app.spec.name,
                             binding_revision=int(data.get("binding_revision", 1)) + 1)
                 if next_model is not None:

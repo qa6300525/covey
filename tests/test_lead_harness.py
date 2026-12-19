@@ -302,10 +302,19 @@ class CardSwitchTest(UpCase):
         (target, text), = replies
         self.assertEqual(target.reply_to_message_id, self.card)  # Said in Feishu as a reply to the 专项卡.
         self.assertIn("专项「迁移订单库」的负责人", text)
-        # The butler's model stays on the 设置 card.
+        # The butler's ConfigBar can switch Harness/model/effort directly, while workspace stays on the settings page.
+        bkey = butler.butler_topic_id(CHAT)
         with mock.patch.object(self.app.runtime.access, "owner_chat", return_value=CHAT):
-            refused = ops.run({"kind": "switch", "op_id": "op-w4", "topic_key": butler.butler_topic_id(CHAT), "payload": config})
-        self.assertEqual(refused, ("failed", "管家的配置在设置的「配置」里改"))
+            refused = ops.run({"kind": "switch", "op_id": "op-w4", "topic_key": bkey,
+                               "payload": {**config, "workspace": "docs"}})
+            switched = ops.run({"kind": "switch", "op_id": "op-w5", "topic_key": bkey,
+                                "payload": {"model": "codex:codex-model",
+                                            "effort": models["codex:codex-model"]["start_budget"]}})
+        self.assertEqual(refused, ("failed", web_switch.BUTLER_PLACE))
+        self.assertEqual(switched[0], "done", switched)
+        self.assertIn("已同步到设置页", switched[1])
+        self.assertEqual(butler_settings.load(self.state).harness, "codex")
+        self.assertEqual(butler_settings.load(self.state).model, "codex-model")
 
     def test_the_web_pages_switch_works_when_project_has_no_feishu_card_message(self):
         from covey.app import web_launch

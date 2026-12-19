@@ -45,6 +45,14 @@ export const isMemoryPullKey = (key: readonly unknown[]): boolean =>
 
 export const pullId = (p: Pull): string => (p.t === 'turns' ? `turns:${p.key}` : p.t);
 
+const BUTLER_MODEL_SETTINGS_KINDS: ReadonlySet<string> = new Set([
+  'bridge_main_harness',
+  'bridge_main_provider',
+  'bridge_main_model',
+  'bridge_main_effort',
+  'bridge_main_redaction',
+]);
+
 /**
  * 这条操作回执以后要取的：先一次取齐 all，之后每 500 毫秒只取 follow。seen、topic_pin 不用取。
  * turnsActive：这个话题的页面开着。没开着（看板上答题、不管了）改取快照看卡片变化。
@@ -61,9 +69,14 @@ export function pullPlan(
   if (body.topic_key) own.push({ t: 'turns', key: body.topic_key });
   if (body.payload?.room === true) own.push({ t: 'room' });
   if (kind === 'settings') {
-    return body.payload?.what === 'model_pricing'
-      ? { all: [{ t: 'settings' }, { t: 'quota' }], follow: [{ t: 'quota' }] }
-      : { all: [{ t: 'settings' }], follow: [] };
+    if (body.payload?.what === 'model_pricing') {
+      return { all: [{ t: 'settings' }, { t: 'quota' }], follow: [{ t: 'quota' }] };
+    }
+    const settingKind = typeof body.payload?.kind === 'string' ? body.payload.kind : '';
+    if (BUTLER_MODEL_SETTINGS_KINDS.has(settingKind)) {
+      return { all: [{ t: 'settings' }, { t: 'snapshot' }], follow: [] };
+    }
+    return { all: [{ t: 'settings' }], follow: [] };
   }
   if (kind === 'memory_edit') return { all: [{ t: 'memory' }], follow: [] };
   if (kind === 'upgrade') return { all: [{ t: 'upgrade' }], follow: [{ t: 'upgrade' }] };
@@ -72,6 +85,13 @@ export function pullPlan(
   if (kind === 'tidy' || kind === 'tidy_decide') return { all: [{ t: 'tidy' }, { t: 'snapshot' }], follow: [{ t: 'tidy' }] };
   if (kind === 'forget' || kind === 'memory_fix') return { all: [{ t: 'snapshot' }], follow: [] };
   if (kind === 'launch') return { all: [{ t: 'snapshot' }], follow: [{ t: 'snapshot' }] };
+  if (kind === 'switch') {
+    return {
+      all: [...own, { t: 'snapshot' }, { t: 'settings' }],
+      follow: turnsActive ? own : [...own, { t: 'snapshot' }],
+      done: [{ t: 'settings' }],
+    };
+  }
   // stop：轮次里看到停下以后再取一次快照（T1130）。页头、停止钮、侧栏读快照，不补这一下停止钮还要“正在停…”好几秒
   if (kind === 'stop' && turnsActive && own.length) return { all: [...own, { t: 'snapshot' }], follow: own, done: [{ t: 'snapshot' }] };
   return { all: [...own, { t: 'snapshot' }], follow: turnsActive ? own : [...own, { t: 'snapshot' }] };

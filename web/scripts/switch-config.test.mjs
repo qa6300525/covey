@@ -122,3 +122,49 @@ test('远端执行工作区换配置按 harnesses 门禁拦截（含空数组 fa
   assert.equal(S.switchBlock(remoteData, base, { ...base, workspace: 'legacy', model: 'codex:gpt' }, false), '');
   assert.match(S.switchBlock(remoteData, base, { ...base, workspace: 'legacy', model: 'pi:gpt' }, false), /暂不支持/u);
 });
+
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const CV_DIR = join(dirname(fileURLToPath(import.meta.url)), '..', 'client', 'src', 'cv');
+
+test('管家目录 butlerData 与 switchBlock("butler")：允许运行中切模、仅限 bridge_tools、隐藏工作模式与脱敏', () => {
+  const L2 = {
+    ...L,
+    models: [
+      m('claude:opus', { bridge_tools: true, work_modes: ['auto', 'fast'], redaction: true }),
+      m('codex:gpt', { bridge_tools: true, work_modes: ['plan'], redaction: false }),
+      m('pi:gpt', { work_modes: ['auto'], redaction: true }),
+    ],
+  };
+  const bData = S.butlerData(L2);
+  assert.deepEqual(bData.models.map((x) => x.key), ['claude:opus', 'codex:gpt']);
+  assert.ok(bData.models.every((x) => x.work_modes.length === 0 && x.redaction === false));
+  // 不原地修改原 LaunchData
+  assert.deepEqual(L2.models[0].work_modes, ['auto', 'fast']);
+  assert.equal(L2.models[0].redaction, true);
+
+  const base = S.fromConfig(bData, C);
+  assert.equal(base.work_mode, '');
+  assert.equal(base.redaction, 'off');
+  // 管家空闲与运行中均可直接切模型（不阻塞、不误入普通话题停并换模型）
+  assert.equal(S.switchBlock(L, base, { ...base, model: 'codex:gpt' }, false, 'butler'), '');
+  assert.equal(S.switchBlock(L, base, { ...base, model: 'codex:gpt' }, true, 'butler'), '');
+  assert.equal(S.canTopicRunningSwitch(L, base, { ...base, model: 'codex:gpt' }, true, 'butler'), false);
+  // 管家不能用非 bridge_tools 模型
+  assert.equal(S.switchBlock(L, base, { ...base, model: 'pi:gpt' }, false, 'butler'), S.BUTLER_ONLY);
+  assert.equal(S.switchBlock(L, base, { ...base, model: 'pi:gpt' }, true, 'butler'), S.BUTLER_ONLY);
+  // 负责人契约保持不变（running=true 仍阻塞，走两态模式）
+  assert.equal(S.switchBlock(L, S.fromConfig(L, C), { ...S.fromConfig(L, C), effort: 'low' }, true, true), '负责人在做时不能换，请先停止');
+
+  // 源码接线核查：Conversation 在纯管家页挂 ConfigBar 且放开底栏 onStop；ConfigBar 区分 butler 角色
+  const convSrc = readFileSync(join(CV_DIR, 'Conversation.tsx'), 'utf8');
+  assert.match(convSrc, /butler && !room\?\.lead && topic\?\.kind === 'butler' && topic\.config/u);
+  assert.match(convSrc, /onStop=\{running \? stop : undefined\}/u);
+  assert.match(convSrc, /stopping=\{running && stopping\}/u);
+  const cfgSrc = readFileSync(join(CV_DIR, 'ConfigBar.tsx'), 'utf8');
+  assert.match(cfgSrc, /const butler: boolean = topic\?\.kind === 'butler'/u);
+  assert.match(cfgSrc, /const topicRunning: boolean = !lead && !butler && busy/u);
+  assert.match(cfgSrc, /与设置页「管家」共用配置/u);
+});

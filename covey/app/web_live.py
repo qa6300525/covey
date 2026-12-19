@@ -19,6 +19,7 @@ from pathlib import Path
 from covey.app import web_live_events, web_turns
 from covey.app.web_push_client import WebError
 from covey.core import store
+from covey.core.butler import butler_topic_id, is_butler_root_or_track
 from covey.core.jobs import find_job_record, job_key
 from covey.core.metrics import run_start, timings_of
 from covey.core.redaction import is_topic_redacted
@@ -426,7 +427,9 @@ class WebLive:
     def _build_item(self, state: Path, rec: dict, now_mono: float) -> tuple[dict | None, bool]:
         """Build a delta ``TurnLiveItem`` for one active job. Returns ``(item_or_None, stage_changed)``."""
         jkey = job_key(rec.get("message_id"), rec.get("job_id"))
-        topic = str(rec.get("topic_id") or "")
+        raw_topic = str(rec.get("topic_id") or "")
+        chat_id = str(rec.get("chat_id") or "")
+        topic = butler_topic_id(chat_id) if (chat_id and is_butler_root_or_track(raw_topic, chat_id)) else raw_topic
         jid = str(rec.get("job_id") or "")
         # Only the collector knows the position after pairing history and inserting queued rows.
         with self.shared.lock:
@@ -434,7 +437,12 @@ class WebLive:
         if turn_seq is None:
             return None, False
         live_state = read_live_state(state, rec)
-        redacted = bool(live_state.get("redacted") or rec.get("redaction_enabled") or is_topic_redacted(state, topic))
+        redacted = bool(
+            live_state.get("redacted")
+            or rec.get("redaction_enabled")
+            or is_topic_redacted(state, raw_topic)
+            or (topic != raw_topic and is_topic_redacted(state, topic))
+        )
 
         cur = self._cursors.get(jkey)
         if cur is None or cur.turn_seq != turn_seq:

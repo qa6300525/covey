@@ -23,6 +23,8 @@ from covey.core.redaction import TOPIC_KEY as REDACTION_KEY
 
 WORKTREE_ON_CARD = "新建独立 worktree 要在飞书的换配置卡上做"
 LEAD_PLACE = "负责人的工作区和运行方式不能换：只能换 Harness、模型、思考预算和脱敏"
+BUTLER_CANNOT = "管家只能用能接 Bridge 工具的模型（和负责人能选的一样）"
+BUTLER_PLACE = "管家的配置在这里只能换 Harness、模型和思考预算（工作区请到设置页改）"
 
 
 def _worktree_prefix() -> str:
@@ -45,10 +47,137 @@ def topic_config(topic, choices=None, prefix=None):
     if not harness:
         return None
     model = str(topic.get("model") or "")
-    key, budget = preset_choice(choices or {}, harness, model) or (f"{harness}:{model}", str(topic.get("effort") or ""))
+    saved_effort = str(topic.get("effort") or "")
+    direct_key = f"{harness}:{model}"
+    if choices and direct_key in choices and saved_effort:
+        key, budget = direct_key, saved_effort
+    else:
+        key, budget = preset_choice(choices or {}, harness, model) or (direct_key, saved_effort)
     return {"model": key, "effort": budget, "work_mode": str(topic.get("work_mode") or ""),
             "workspace": str(topic.get("workspace_name") or ""), "run_mode": run_mode(topic.get("workdir"), prefix),
             "redaction": "on" if topic.get(REDACTION_KEY) is True else "off"}
+
+
+def butler_binding(state_dir, apps, topic=None, choices=None) -> dict:
+    """The butler's topic.json fields overlaid with main-thread.json's effective Harness/model/effort/redaction,
+    so the butler page header and ConfigBar always stay in sync with settings even while a turn is running."""
+    from covey.app import butler_harness
+    from covey.core import butler_settings
+    from covey.core.menu_choice import default_entry, explicit, models_of
+
+    base = dict(topic or {})
+    now = butler_harness.effective(state_dir, apps) if apps else {}
+    if now:
+        harness = str(now.get("harness") or "")
+        model = str(now.get("model") or "")
+        effort = str(now.get("effort") or "")
+        if not model and choices:
+            entry = default_entry(choices, harness)
+            if entry is not None:
+                model = str(entry.get("model") or "")
+            if not model:
+                listed = models_of(explicit(choices), harness)
+                if listed:
+                    model = next(iter(listed))
+        base["harness_id"] = harness
+        base["model"] = model
+        base["effort"] = effort
+        base["work_mode"] = ""
+        if now.get("redaction"):
+            base[REDACTION_KEY] = True
+        else:
+            base.pop(REDACTION_KEY, None)
+        if not base.get("workspace_name"):
+            app = apps.get(harness) if isinstance(apps, dict) else None
+            if app is not None and getattr(app, "harness", None) is not None:
+                try:
+                    space, workdir = butler_harness.workspace_of(
+                        state_dir, app.harness.context.default_workdir, butler_settings.load(state_dir),
+                    )
+                    base["workspace_name"] = space
+                    if not base.get("workdir"):
+                        base["workdir"] = workdir
+                except (OSError, ValueError, KeyError):
+                    pass
+    return base
+
+
+def butler_config(state_dir, apps, topic=None, choices=None, prefix=None):
+    """The butler page's ``config`` object derived from main-thread.json (single source of truth with settings)."""
+    from covey.core.menu_choice import plain_budget
+
+    bound = butler_binding(state_dir, apps, topic=topic, choices=choices)
+    cfg = topic_config(bound, choices, prefix=prefix)
+    if cfg and choices:
+        entry = choices.get(cfg["model"])
+        if entry:
+            cfg["effort"] = plain_budget(entry, cfg.get("effort") or "")
+    return cfg
+
+
+def switch_butler(env, op_id, chat, payload) -> str:
+    """Switch the butler's Harness/model/effort from the web butler page, writing only the butler fields of
+    main-thread.json (never touching steward/lead sections) and syncing idle butler root/track topic.json files."""
+    from covey.app import butler_harness
+    from covey.app.launch_models import available_models, run_choice
+    from covey.app.web_launch import base_app, model_choice
+    from covey.core import butler as contract, butler_settings, butler_tracks
+    from covey.core.menu_choice import plain_budget
+    from covey.core.state import Unreadable
+    from covey.core.topics import load_topic
+
+    state = Path(env.state_dir)
+    apps = getattr(getattr(env, "topics", None), "apps", None) or {}
+    _, base = base_app(env)
+    root = contract.butler_topic_id(chat)
+    try:
+        topic = load_topic(state, root)
+    except (OSError, ValueError):
+        topic = {}
+    ctx = SimpleNamespace(
+        state_dir=state,
+        profile=env.profile,
+        default_workdir=base.default_workdir,
+        workdir=str(topic.get("workdir") or ""),
+    )
+    choices = available_models(env.topics, ctx)
+    current = butler_config(state, apps, topic, choices) or {}
+    harness, key, choice, budget, _mode, _redaction = model_choice(env, ctx, payload)
+    if not choice.get("bridge_tools") or not butler_harness.takes_tools(apps.get(harness)):
+        raise ValueError(BUTLER_CANNOT)
+    req_workspace = str(payload.get("workspace") or "").strip()
+    req_run_mode = str(payload.get("run_mode") or "").strip()
+    if current and (
+        (req_workspace and current.get("workspace") and req_workspace != current["workspace"])
+        or (req_run_mode and current.get("run_mode") and req_run_mode != current["run_mode"])
+    ):
+        raise ValueError(BUTLER_PLACE)
+    old_settings = butler_settings.load(state)
+    if old_settings.redaction and not choice.get("redaction"):
+        raise ValueError("管家当前开着敏感词脱敏，这个模型不支持脱敏，请先到设置页关掉脱敏再切")
+    shown_budget = plain_budget(choice, budget)
+    if current and (key, shown_budget) == (current.get("model"), current.get("effort")):
+        raise ValueError("配置没有变化")
+    model, effort = run_choice(choice, shown_budget)
+    old_harness = butler_harness.name_of(old_settings, apps)
+    saved_harness = "" if harness == contract.HARNESS else harness
+    try:
+        butler_settings.update(state, harness=saved_harness, model=model, effort=effort)
+    except Unreadable:
+        raise ValueError(butler_settings.UNREADABLE) from None
+    butler_harness.sync_topic_binding(state, apps, chat, runtime=env.runtime)
+    label = str(choice.get("label") or f"{harness} · {model or '默认模型'}")
+    budget_note = f" · 思考 {shown_budget}" if shown_budget and shown_budget != "default" else ""
+    jobs = getattr(env.runtime, "jobs", None)
+    busy = any(
+        (jobs is not None and jobs.in_topic(tid)) or butler_harness.waits(state, tid, chat)
+        for tid in butler_tracks.family_ids(chat)
+    )
+    if old_harness != harness:
+        if busy:
+            return f"已换配置：{label}{budget_note}（已同步到设置页，当前轮结束后由新会话接着做）"
+        return f"已换配置：{label}{budget_note}（已同步到设置页，管家下一轮起由新会话接着做）"
+    return f"已换配置：{label}{budget_note}（已同步到设置页，管家下一轮起生效）"
 
 
 def _label(app, choices, key, topic) -> str:

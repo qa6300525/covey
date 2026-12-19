@@ -2102,7 +2102,9 @@ class ExtrasTest(WebCase):
         topics = {item["key"]: item["data"] for item in self.web.items("topic")}
         self.assertEqual(topics[TOPIC]["config"], {"model": "claude:opus", "effort": "high", "work_mode": "", "workspace": "ws1",
                                                    "run_mode": "direct", "redaction": "off"})
-        self.assertNotIn("config", topics[BUTLER])
+        self.assertIn("config", topics[BUTLER])
+        self.assertEqual(topics[BUTLER]["config"]["workspace"], "ws1")
+        self.assertTrue(topics[BUTLER]["config"]["model"].startswith("claude:"))
         from covey.app import web_switch
         # A budget preset is its model with the preset's budget; a Bridge worktree is ``worktree``.
         menu = {"claude:opus-x": {"harness": "claude", "presets": {"max": "opus-max", "high": "opus-x"}}}

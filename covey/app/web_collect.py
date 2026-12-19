@@ -3,6 +3,7 @@ the page is sent. Reading only: it sends nothing and holds no lock (rule 1, AGEN
 
 from __future__ import annotations
 
+import bisect
 import copy
 import logging
 import hashlib
@@ -14,14 +15,14 @@ import time
 from pathlib import Path
 
 from covey.app import owner_send, pins, project_lead, project_loop, revisits as revisit_rules, topic_links, web_images, web_live, web_live_events, web_pairing, web_room, web_said, web_session, web_switch, web_turns
-from covey.core import board_read, collab, collab_records, fast_json, look, model_council as core_council, project_library, project_memory, projects, queued_inputs as core_queued, revisits, store, subagents as core_subagents, topic_first, turn_source, web_ended, web_sync
+from covey.core import board_read, butler_settings, butler_tracks, collab, collab_records, fast_json, look, model_council as core_council, project_library, project_memory, projects, queued_inputs as core_queued, revisits, store, subagents as core_subagents, topic_first, turn_source, web_ended, web_sync
 from covey.core import owner_send as owner_send_records
 from covey.core import topic_pins, triage, web_archive as core_web_archive
 from covey.core import memory as core_memory
 from covey.core import progress as turn_progress
 from covey.core import project_progress
 from covey.core.history_storage import history_lines
-from covey.core.butler import butler_topic_id
+from covey.core.butler import butler_topic_id, is_butler_root_or_track
 from covey.core.butler import enabled as butler_on
 from covey.core.checkpoint import upload_ledger
 from covey.core.jobs import job_key, select_job_records, topic_job_records
@@ -569,6 +570,20 @@ class Collector:
             file_stamp(topic_file(state, topic)),
             file_stamp(state / "topics" / topic / "codex_session_id"),
         ]
+        if topic == butler_topic_id(chat):
+            files.append(file_stamp(butler_settings.path(state)))
+            tracks = butler_tracks.family_ids(chat)[1:]
+            if tracks:
+                wanted = frozenset(tracks)
+                if directory_store(state / "questions").query(chat_id=chat, topic_id=wanted, status=OPEN_QUESTIONS, readonly=True):
+                    return None
+                for track in tracks:
+                    track_records = topic_job_records(state, track, readonly=True, chat_id=chat)
+                    if any(r.get("status") not in ENDED for r in track_records):
+                        return None
+                    files.append(file_stamp(state / "topics" / track / "history.jsonl"))
+                    files.append(file_stamp(topic_file(state, track)))
+                    files.append(len(track_records))
         archived_entry = self.archived.get(topic)
         if project_proposals.enabled() or core_web_archive.enabled() or archived_entry:
             files.append(file_stamp(topic_gist.path(state, topic)))
@@ -802,12 +817,72 @@ class Collector:
     @staticmethod
     def family_live(state, chat, topics) -> set:
         """Which of ``topics`` has a task running or a question waiting: one index query of the running tasks, one of the chat's
-        pending questions (not one a topic: 16 of them each look, T1083)."""
+        pending questions (not one a topic: 16 of them each look, T1083). Parallel tracks of the butler fold back to the
+        butler root when it is among ``topics``."""
         wanted = set(topics)
-        running = select_job_records(state, lambda record: record.get("topic_id") in wanted, chat_id=chat, status=frozenset(RUNNING))
+        root = butler_topic_id(chat)
+        if root in wanted:
+            wanted |= set(butler_tracks.family_ids(chat))
+        running = select_job_records(state, lambda record: record.get("topic_id") in wanted, chat_id=chat, status=frozenset(RUNNING), readonly=True)
         asking = [row for _, row in directory_store(state / "questions").query(
-            lambda record: record.get("topic_id") in wanted, chat_id=chat, status="pending")]
-        return {row.get("topic_id") for row in (*running, *asking)} & wanted
+            lambda record: record.get("topic_id") in wanted, chat_id=chat, status="pending", readonly=True)]
+        live = {row.get("topic_id") for row in (*running, *asking)} & wanted
+        return {root if is_butler_root_or_track(tid, chat) else tid for tid in live}
+
+    @staticmethod
+    def track_reads(state, tracks, chat="") -> dict:
+        """``{track_id: (records, questions)}`` for the butler's parallel tracks (slots 1..SLOTS), using a single
+        readonly question index query."""
+        wanted = frozenset(track for _, track in tracks)
+        if not wanted:
+            return {}
+        chat_filter = {"chat_id": chat} if chat else {}
+        asked_by_track: dict[str, list] = {track: [] for track in wanted}
+        for _, row in directory_store(state / "questions").query(topic_id=wanted, readonly=True, **chat_filter):
+            tid = str(row.get("topic_id") or "")
+            if tid in asked_by_track:
+                asked_by_track[tid].append(row)
+        for rows in asked_by_track.values():
+            rows.sort(key=lambda row: (row.get("created_at") or 0, str(row.get("token") or "")))
+        out = {}
+        for _, track in tracks:
+            track_records = sorted(
+                topic_job_records(state, track, readonly=True, **chat_filter),
+                key=board_read.job_number,
+            )
+            out[track] = (track_records, asked_by_track.get(track, []))
+        return out
+
+    @staticmethod
+    def family_tone(tone: str, reads: dict) -> str:
+        """Fold parallel tracks' waiting/running status into the butler topic's tone."""
+        if any(row.get("status") == "pending" and board_read.asks(row) for _, asked in reads.values() for row in asked):
+            return "waiting"
+        if tone not in ("running", "stuck") and any(
+            rec.get("status") in LIVE for records, _ in reads.values() for rec in records
+        ):
+            return "running"
+        return tone
+
+    @staticmethod
+    def family_word(word: str, reads: dict) -> str:
+        """Fold parallel tracks' 等你/在做 status into the butler topic's state label."""
+        if any(row.get("status") == "pending" and board_read.asks(row) for _, asked in reads.values() for row in asked):
+            return "等你"
+        if word != "在做" and any(
+            rec.get("status") in LIVE for records, _ in reads.values() for rec in records
+        ):
+            return "在做"
+        return word
+
+    @staticmethod
+    def track_live_job(reads: dict) -> tuple[str, dict | None]:
+        """The newest live job on the first parallel track that has one, else ``("", None)``."""
+        for track, (track_records, _) in reads.items():
+            found = next((r for r in reversed(track_records) if r.get("status") in LIVE), None)
+            if found is not None:
+                return track, found
+        return "", None
 
     @staticmethod
     def recent(records, now) -> bool:
@@ -817,6 +892,8 @@ class Collector:
 
     def topic_items(self, state, chat, topic, records, now) -> list:
         butler = topic == butler_topic_id(chat)
+        tracks = tuple((slot, track) for slot, track in enumerate(butler_tracks.family_ids(chat)[1:], 1)) if butler else ()
+        reads = self.track_reads(state, tracks, chat) if tracks else {}
         project = self.leads.get(topic)  # The record of the project this topic leads (COVEY_PROJECTS=1).
         raw_councils = []
         if not butler:
@@ -824,7 +901,9 @@ class Collector:
                 raw_councils = core_council.list_councils(state, topic)
             except (OSError, ValueError):  # never block topic sync
                 raw_councils = []
-        if not records and not raw_councils and not ((butler or project) and self.rows(state, topic)):
+        if (not records and not raw_councils
+                and not any(tr or tq for tr, tq in reads.values())
+                and not ((butler or project) and self.rows(state, topic))):
             return []  # A topic with no task or council has nothing the page shows (and a name the page made up is not looked up).
         asking = sorted(directory_store(state / "questions").query(chat_id=chat, topic_id=topic), key=lambda pair: pair[1].get("created_at") or 0)
         questions = [row for _, row in asking]
@@ -865,19 +944,29 @@ class Collector:
             elif not records:
                 council_state = str(raw_councils[-1].get("status") or "")
         word = self.word(records, latest, questions, starts, subagents=subagents_only, council_state=council_state)
+        if reads:
+            word = self.family_word(word, reads)
         self.states[topic] = word
         asking = [row for row in questions if board_read.asks(row)]
+        track_asking = [row for _, asked in reads.values() for row in asked if board_read.asks(row)]
         self.own_waiting[topic] = (word == "等你") and (
             starts or council_state == "awaiting_owner"
             or any(not row.get("steward") for row in asking)
-            or not asking)
+            or bool(track_asking)
+            or (not asking and not track_asking))
         label, title = ("", BUTLER_TITLE) if butler else ("", LEAD_TITLE) if project else self.label_of(state, topic)
         data, stamp = self.kept_json(topic_file(state, topic))
         found = None if butler else project_of(data)  # projects.topic_project's reading of the same topic.json.
-        turns, count = self.turns(state, topic, records, latest, word, project, now, questions, form=form, butler=butler)
-        self.put_ran_with(turns, records, data)
+        live = next((record for record in reversed(records) if record.get("status") in LIVE), None)
+        _track_live_topic, track_live = self.track_live_job(reads) if reads else ("", None)
+        turns, count = self.turns(
+            state, topic, records, latest, word, project, now, questions,
+            form=form, butler=butler, tracks=tracks, track_reads=reads, track_live=track_live,
+        )
+        all_records = [*records, *(r for tr, _ in reads.values() for r in tr)] if reads else records
+        self.put_ran_with(turns, all_records, data)
         number = int(label[1:]) if label[1:].isdigit() else 0
-        updated = max((epoch_seconds(record.get("updated_at")) or 0 for record in records), default=0)
+        updated = max((epoch_seconds(record.get("updated_at")) or 0 for record in all_records), default=0)
         if raw_councils:
             council_updated = max(
                 (int(float(c.get("updated_at") or c.get("created_at") or 0)) for c in raw_councils),
@@ -892,9 +981,24 @@ class Collector:
         # the old model after a switch (Codex · Gemini 4 Neon). The last turn's only when the binding names none and ran on
         # this same Harness.
         latest_row = latest or {}
-        current_model = data.get("model") or (latest_row.get("model") if latest_row.get("backend") in (None, "", data.get("harness_id")) else "")
-        choice = launch_choice(form) or {"workspace": str(data.get("workspace_name") or ""), "harness": str(data.get("harness_id") or ""),
-                                         "model": str(current_model or ""), "model_name": model_name(current_model)}
+        apps = getattr(getattr(self.env, "topics", None), "apps", None)
+        choices = None
+        if butler:
+            choices = self.menu()
+            butler_data = web_switch.butler_binding(state, apps, data, choices)
+            current_model = butler_data.get("model") or (
+                latest_row.get("model") if latest_row.get("backend") in (None, "", butler_data.get("harness_id")) else ""
+            )
+            choice = {
+                "workspace": str(butler_data.get("workspace_name") or ""),
+                "harness": str(butler_data.get("harness_id") or ""),
+                "model": str(current_model or ""),
+                "model_name": model_name(current_model),
+            }
+        else:
+            current_model = data.get("model") or (latest_row.get("model") if latest_row.get("backend") in (None, "", data.get("harness_id")) else "")
+            choice = launch_choice(form) or {"workspace": str(data.get("workspace_name") or ""), "harness": str(data.get("harness_id") or ""),
+                                             "model": str(current_model or ""), "model_name": model_name(current_model)}
         body = {
             "number": number, "title": title, "project_key": (project["id"] if project else found.id if found else ""), "state": word,
             "workspace": choice["workspace"], "harness": choice["harness"],
@@ -909,19 +1013,19 @@ class Collector:
         context = next((turn["context"] for turn in reversed(turns) if turn.get("context")), None)
         if context:
             body["context"] = context
-        live = next((record for record in reversed(records) if record.get("status") in LIVE), None)
-        if live is not None:  # Its running turn's progress (core/progress.py), from the record the task monitor keeps.
-            body["progress"] = turn_progress.progress(live, now=now or time.time(), history=turn_progress.turn_seconds(
-                records, exclude=live.get("job_id")))
-            live_job_id = live.get("job_id")
+        shown_live = live if live is not None else track_live
+        if shown_live is not None:  # Its running turn's progress (core/progress.py), from the record the task monitor keeps.
+            body["progress"] = turn_progress.progress(shown_live, now=now or time.time(), history=turn_progress.turn_seconds(
+                records, exclude=live.get("job_id") if live is not None else None))
+            live_job_id = shown_live.get("job_id")
             if type(live_job_id) is int and live_job_id > 0:
                 # Which task the progress is of: a stop asked of one task ends with it, though a queued one takes the topic
                 # over at once and the topic never stops being 在做 (the page keeps its 正在停… to the task it asked).
                 body["progress"]["job_id"] = live_job_id
-            if live.get("status") == "cancel_requested":
+            if shown_live.get("status") == "cancel_requested":
                 body["progress"]["stopping"] = True  # T1130: asked to stop, not stopped yet; the page says 正在停… where it says 在做.
-            ls = web_live.read_live_state(state, live)
-            ls_obj = web_live.live_stage_object(ls, live, state_dir=state)
+            ls = web_live.read_live_state(state, shown_live)
+            ls_obj = web_live.live_stage_object(ls, shown_live, state_dir=state)
             if ls_obj is not None:
                 body["progress"]["live_stage"] = ls_obj
                 if ls_obj.get("heartbeat_at") is not None:
@@ -936,8 +1040,10 @@ class Collector:
                                                now=now or time.time())
             if found_session:
                 body["session"] = found_session
-        body["tone"] = self.tone(records, latest, questions, body["unseen"], body.get("progress"), starts,
+        body["tone"] = self.tone(records, latest, questions, body["unseen"], body.get("progress") if live is not None else None, starts,
                                  subagents=subagents_only, council_state=council_state)
+        if reads:
+            body["tone"] = self.family_tone(body["tone"], reads)
         # 终结 on the page (core/web_ended.py): 已停止 until a newer task, whatever the board's switches.
         if not (butler or project) and body["tone"] in web_ended.ENDABLE:
             newest = max(records, key=lambda r: int(r.get("job_id") or 0), default=None)
@@ -954,21 +1060,27 @@ class Collector:
             if core_web_archive.holds(self.archived[topic], newest_job):
                 body["archived"] = True
                 body["archived_at"] = float(self.archived[topic].get("at") or 0)
-        # What it runs with, for 换配置 on the page (data contract v21, app/web_switch.py; a project's lead's too, v36); none while
-        # it waits for 开始, its launch card's to choose (a switch now would bind it to what the card is about to replace).
-        if not (butler or starts):
-            choices = self.menu()
-            config = web_switch.topic_config(data, choices)
-            if config:
-                from covey.app import auto_fallback, binding
-                fb = auto_fallback.topic_fallback_status(data, choices)
-                if fb:
-                    config["fallback"] = fb
-                if project:
-                    ps = binding.pending_switch_view(data, now=now)
-                    if ps:
-                        config["pending_switch"] = ps
-                body["config"] = config
+        # What it runs with, for 换配置 on the page (data contract v21, app/web_switch.py; a project's lead's too, v36;
+        # the butler's too, synced with main-thread.json); none while it waits for 开始.
+        if not starts:
+            if choices is None:
+                choices = self.menu()
+            if butler:
+                config = web_switch.butler_config(state, apps, data, choices)
+                if config:
+                    body["config"] = config
+            else:
+                config = web_switch.topic_config(data, choices)
+                if config:
+                    from covey.app import auto_fallback, binding
+                    fb = auto_fallback.topic_fallback_status(data, choices)
+                    if fb:
+                        config["fallback"] = fb
+                    if project:
+                        ps = binding.pending_switch_view(data, now=now)
+                        if ps:
+                            config["pending_switch"] = ps
+                    body["config"] = config
         gist = self.kept_gist(state, topic) if not (butler or project) else None
         if gist:
             body["gist"] = gist
@@ -1006,7 +1118,14 @@ class Collector:
             except (OSError, ValueError):  # never block topic sync
                 pass
         out = [web_sync.item("topic", topic, body)]
-        out += [web_sync.item("turn", f"{topic}:{turn['seq']}", turn) for turn in turns]
+        out += [
+            web_sync.item(
+                "turn",
+                f"{topic}:t{turn['track']}-{turn['track_seq']}" if turn.get("track") else f"{topic}:{turn['seq']}",
+                turn,
+            )
+            for turn in turns
+        ]
         for card in sub_cards:
             tid = card["thread_id"]
             sturns = sub_turns_map.get(tid) or []
@@ -1031,6 +1150,11 @@ class Collector:
             made = web_pairing.question(row, topic, count, body["project_key"], number, records, questions)
             if made:
                 out.append(web_sync.item("question", row.get("token"), made))
+        for track_records, track_questions in reads.values():
+            for row in track_questions:
+                made = web_pairing.question(row, topic, count, body["project_key"], number, track_records, track_questions)
+                if made:
+                    out.append(web_sync.item("question", row.get("token"), made))
         return out
 
     def put_ran_with(self, turns, records, data) -> None:
@@ -1057,7 +1181,14 @@ class Collector:
             off = {**{topic: {"group": "", "at": value.get("at", 0)} for topic, value in web_ended.active(state, chat).items()},
                    **dict(looked.dismissed)}
             found = board_read.waits(state, chat, now, off=off)
-            return dict(looked.asks(state, chat, found, now, off, proposals=True).counts())
+            asked = looked.asks(state, chat, found, now, off, proposals=True)
+            counts = dict(asked.counts())
+            root = butler_topic_id(chat)
+            waits = [root if is_butler_root_or_track(str(k), chat) else str(k) for k in asked.waiting if k]
+            folded = len(waits) - len(dict.fromkeys(waits))
+            if folded > 0:
+                counts["waiting"] = max(0, counts.get("waiting", 0) - folded)
+            return counts
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
 
@@ -1257,7 +1388,8 @@ class Collector:
         self.shared.keep(self.history, topic, (stamp, rows), HISTORY_KEPT)
         return rows
 
-    def turns(self, state, topic, records, latest, word, project=None, now=0.0, questions=(), form=None, butler=False) -> tuple:
+    def turns(self, state, topic, records, latest, word, project=None, now=0.0, questions=(), form=None, butler=False,
+              tracks=(), track_reads=None, track_live=None) -> tuple:
         """([turn data with seq], number of turns in the history) for ``topic``: the newest TURNS_KEPT, and one more for the task that runs
         (its progress notes as the body), waits (for an answer, or for 开始 on the launch card ``form``: ``start_turn``) or ended without an
         answer. The newest EXTRA_TURNS answers of a task also carry its process, plan and figures (core web_turns.py). A project's lead
@@ -1334,6 +1466,8 @@ class Collector:
                     for _, _, entry_job in entries)
                     or (jid and rows and rows[-1].get("role") != "user" and str(rows[-1].get("job_id") or "") == jid)):
                 job = None  # Its answer is already present, including waiting_user and a later queued owner line.
+        if (job is None or job.get("status") not in LIVE) and track_live is not None:
+            job = track_live
         if job is not None:
             queued_owners = [t for t in out if t.get("role") == "owner" and t.get("status") == "queued"]
             if queued_owners and job.get("status") != "queued":
@@ -1375,7 +1509,58 @@ class Collector:
                         "ended_at": epoch_seconds(unstarted.get("updated_at")) or 0, "artifacts": []})
         elif form and latest is not None and (not rows or rows[-1].get("role") == "user"):
             out.append(self.start_turn(state, topic, total + 1, latest, form))
+        if tracks:
+            anchors = [at for at, _, _ in entries]
+            out.extend(self.track_turns(state, topic, tracks, anchors, track_reads or {}))
         return out, total
+
+    def track_turns(self, state, topic, tracks, anchors, reads) -> list:
+        """Completed turns from the butler's parallel tracks (slots 1..SLOTS), folded under the butler's ``topic_key``
+        with stable anchor ``seq`` and distinct ``track`` / ``track_seq``."""
+        out = []
+        for slot, track in tracks:
+            records, asked = reads.get(track, ([], []))
+            rows = self.rows(state, track)
+            if not rows and not records:
+                continue
+            answered = web_pairing.answered(asked, records)
+            entries = self.entries(rows, records, answered, asked, topic=topic)
+            total = len(entries)
+            before = web_pairing.retried(records, entries)
+            for track_seq, (at, data, job) in enumerate(entries, 1):
+                if track_seq <= total - TURNS_KEPT:
+                    continue
+                seq = max(1, bisect.bisect_right(anchors, at))
+                turn = {"topic_key": topic, "seq": seq, **data, "track": slot, "track_seq": track_seq}
+                if job is not None and data.get("role") == "agent":
+                    turn["job_id"] = str(job.get("job_id") or "")
+                    web_pairing.put_images(turn, self.images.shown(job, track, data.get("started_at"), self.now) if self.images else [])
+                    files = self.artifacts(state, job)
+                    if files:
+                        turn["artifacts"] = files
+                if job is not None:
+                    extra = self.ended_extras(state, job) if track_seq > total - EXTRA_TURNS else self.ended_figures(state, job)
+                    if "steps" in extra and steps_expired(turn, self.now):
+                        extra = {key: value for key, value in extra.items() if key != "steps"}
+                    turn.update(extra)
+                    self.fold_usage(state, turn, before.get(id(job)) or ())
+                    notes = web_turns.notes_of(job)
+                    if notes:
+                        turn["notes"] = notes
+                    else:
+                        turn.pop("notes", None)
+                    fail = web_turns.failure_of(job, state_dir=state) if job.get("status") not in RUNNING else None
+                    if fail:
+                        turn["failure"] = fail
+                        if turn.get("role") == "agent":
+                            turn["status"] = "failed"
+                    else:
+                        turn.pop("failure", None)
+                    estimate_of(job, turn)
+                if job is not None and data.get("role") == "agent":
+                    self.room_fields(state, turn, job, butler=True, lead=False)
+                out.append(turn)
+        return out
 
     @staticmethod
     def start_turn(state, topic, seq, job, form) -> dict:

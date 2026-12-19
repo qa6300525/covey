@@ -13,14 +13,22 @@ picked for another Harness saves that Harness with it, app/butler_panel.py ``cha
 on its own default model instead (``model_of``)."""
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 from pathlib import Path
 
 from covey.core import butler as contract
-from covey.core import butler_settings
+from covey.core import butler_settings, butler_tracks
 from covey.core.harness import backend_capabilities
+from covey.core.jobs import topic_job_records
+from covey.core.locks import LOCK, shared_file_lock
 from covey.core.redaction import TOPIC_KEY as REDACTION_KEY
 from covey.core.roster import NAMES
+from covey.core.session_state import capture_session_state, compare_and_set_session
+from covey.core.state import Unreadable, read_for_write, write_json
+from covey.core.statuses import OPEN_QUESTIONS
+from covey.core.store import directory_store
+from covey.core.topics import topic_file
 from covey.core.workspaces import load_config
 
 
@@ -28,9 +36,10 @@ def takes_tools(app) -> bool:
     """Whether ``app`` (a Harness app of the Bridge, None for one not enabled) can run the butler: it takes the Bridge's
     tools on this machine."""
     harness = getattr(app, "harness", None)
-    if app is None or harness is None:
+    backend = getattr(app, "backend", None)
+    if app is None or harness is None or backend is None or getattr(harness, "context", None) is None:
         return False
-    return bool(backend_capabilities(app.backend, harness.context).bridge_tools)
+    return bool(backend_capabilities(backend, harness.context).bridge_tools)
 
 
 # The Harnesses a butler with none named falls back to after Claude Code, in this order, before the roster's others
@@ -103,3 +112,104 @@ def unwritten_topic(state_dir, apps) -> dict:
     if settings.redaction:
         data[REDACTION_KEY] = True
     return data
+
+
+def effective(state_dir, apps) -> dict:
+    """The butler's effective Harness, model, effort and redaction from main-thread.json (single source of truth for
+    both the settings page and the butler page's ConfigBar). {} when no enabled Harness can run the butler."""
+    name, app = chosen(state_dir, apps)
+    if app is None:
+        return {}
+    settings = butler_settings.load(state_dir)
+    model, effort = model_of(settings, name)
+    return {
+        "harness": name,
+        "model": model,
+        "effort": effort,
+        "redaction": bool(settings.redaction),
+    }
+
+
+def waits(state_dir, topic_id: str, chat_id: str) -> bool:
+    """Whether ``topic_id`` (the butler root or a parallel track) currently has a waiting_user task or an open
+    question card, so its topic.json binding must not be swapped across Harnesses/workdirs until answered or stopped."""
+    if not topic_id:
+        return False
+    state = Path(state_dir)
+    chat = str(chat_id or "")
+    extra = {"chat_id": chat} if chat else {}
+    if topic_job_records(state, topic_id, readonly=True, status="waiting_user", **extra):
+        return True
+    return bool(directory_store(state / "questions").query(
+        topic_id=topic_id, status=OPEN_QUESTIONS, readonly=True, **extra,
+    ))
+
+
+def sync_topic_binding(state_dir, apps, chat_id: str, *, runtime=None) -> bool:
+    """Sync the butler's effective main-thread.json model config onto idle butler root & parallel-track topic.json
+    files (never touches project lead or steward topics). When harness changes while a topic is running or waiting on a
+    question, that topic is skipped and left for Butler.keep_topic once idle. Returns True if any file changed."""
+    if not chat_id or not apps:
+        return False
+    now = effective(state_dir, apps)
+    target_harness = str(now.get("harness") or "")
+    target_app = apps.get(target_harness) if target_harness else None
+    if target_app is None:
+        return False
+    target_model = str(now.get("model") or "")
+    target_effort = str(now.get("effort") or "")
+    target_redaction = bool(now.get("redaction"))
+    jobs = getattr(runtime, "jobs", None) if runtime is not None else None
+    session_lock = getattr(runtime, "session_lock", None) if runtime is not None else None
+
+    def is_busy(tid: str) -> bool:
+        if jobs is not None and jobs.in_topic(tid):
+            return True
+        return waits(state_dir, tid, chat_id)
+
+    def apply_fields(saved: dict) -> tuple[dict, bool]:
+        moved = str(saved.get("harness_id") or "") != target_harness
+        updated = dict(saved)
+        if moved:
+            updated["harness_id"] = target_harness
+            updated["binding_revision"] = int(updated.get("binding_revision", 1)) + 1
+        updated["model"] = target_model
+        updated["effort"] = target_effort
+        if target_redaction:
+            updated[REDACTION_KEY] = True
+        else:
+            updated.pop(REDACTION_KEY, None)
+        return updated, moved
+
+    changed = False
+    for tid in butler_tracks.family_ids(chat_id):
+        path = topic_file(state_dir, tid)
+        try:
+            saved = read_for_write(path)
+        except Unreadable:
+            continue
+        if not saved:
+            continue
+        candidate, moved = apply_fields(saved)
+        if candidate == saved or (moved and is_busy(tid)):
+            continue
+        with shared_file_lock(path), LOCK:
+            try:
+                fresh = read_for_write(path)
+            except Unreadable:
+                continue
+            if not fresh:
+                continue
+            updated, moved = apply_fields(fresh)
+            if updated == fresh or (moved and is_busy(tid)):
+                continue
+            if moved:
+                pointer = path.parent / target_app.spec.session_filename
+                lock_ctx = session_lock if session_lock is not None else contextlib.nullcontext()
+                with lock_ctx:
+                    revision, session = capture_session_state(pointer, target_app.spec.session_pattern)
+                    if session:
+                        compare_and_set_session(pointer, target_app.spec.session_pattern, revision, session, None)
+            write_json(path, updated, ensure_ascii=False, indent=2)
+            changed = True
+    return changed

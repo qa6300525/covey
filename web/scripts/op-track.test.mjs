@@ -248,8 +248,22 @@ test('交过的题等新状态时，题面照话题的发件行锁住', () => {
   const aside = op(258, { token: 'tk', aside: true }, 'done');
   const restore = op(259, { token: 'tk', restore: true }, 'done');
   assert.equal(K.answerAct(aside), 'aside');
+  assert.equal(K.answerAct(restore), 'restore');
   assert.equal(K.priorAnswer([ans, aside], 'tk'), aside);
   assert.equal(K.priorAnswer([restore, aside, ans], 'tk'), null);
+});
+
+test('管家换配置与设置页双向同步：switch 拉 settings，bridge_main_* 设置拉 snapshot', () => {
+  const sw = K.pullPlan({ kind: 'switch', topic_key: 'butler-root', payload: {} }, true);
+  assert.deepEqual(sw.all.map(K.pullId), ['turns:butler-root', 'snapshot', 'settings']);
+  assert.deepEqual((sw.done ?? []).map(K.pullId), ['settings']);
+
+  for (const settingKind of ['bridge_main_harness', 'bridge_main_provider', 'bridge_main_model', 'bridge_main_effort', 'bridge_main_redaction']) {
+    const plan = K.pullPlan({ kind: 'settings', topic_key: null, payload: { what: 'row', kind: settingKind, option: 'x' } }, false);
+    assert.deepEqual(plan.all.map(K.pullId), ['settings', 'snapshot']);
+  }
+  const other = K.pullPlan({ kind: 'settings', topic_key: null, payload: { what: 'row', kind: 'bridge_default_model', option: 'x' } }, false);
+  assert.deepEqual(other.all.map(K.pullId), ['settings']);
 });
 
 test('记忆回执后只重取 memory:index（和旧键 memory），带 rev 的数据键不重取', async () => {

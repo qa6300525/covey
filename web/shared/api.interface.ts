@@ -525,6 +525,9 @@ export interface TurnView {
   relayed_at?: number;
   /** 大厅（/api/room）：这一轮属于哪个话题（管家、负责人或普通话题） */
   topic_key?: string;
+  /** 管家并行支线（1..4）折回主线时的轨号与轨内序号（可选，保持 v63 契约兼容） */
+  track?: number;
+  track_seq?: number;
   key: string;
   seq: number;
   role: string;

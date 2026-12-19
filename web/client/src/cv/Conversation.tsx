@@ -1291,7 +1291,9 @@ export const Conversation: React.FC<{
     ? <ConfigBar topic={topic} workspace={data?.topic.workspace ?? ''} busy={running || toneOf(topic) === 'queued'} onStop={running ? stop : undefined} stopping={stopping} />
     : room?.lead && !butler && topic?.kind === 'lead'
       ? <ConfigBar topic={topic} workspace={tq.data?.topic.workspace ?? ''} busy={leadBusy} onStop={leadBusy ? stop : undefined} stopping={stopping} />
-      : undefined;
+      : butler && !room?.lead && topic?.kind === 'butler' && topic.config
+        ? <ConfigBar topic={topic} workspace={topic.config.workspace ?? ''} busy={running || toneOf(topic) === 'queued'} />
+        : undefined;
 
   const nav = useNavigate();
   const leadSwitch = (key: string): string | undefined => {
@@ -1673,8 +1675,8 @@ export const Conversation: React.FC<{
             harness={topic?.harness}
             config={config ?? ownConfig}
             sendLabel="发送"
-            onStop={running && !butler ? stop : undefined}
-            stopping={running && !butler && stopping}
+            onStop={running ? stop : undefined}
+            stopping={running && stopping}
             stopTitle={subOnly && subLive ? `停止 ${subLive} 个子 Agent` : undefined}
             extra={extra !== undefined ? extra : topic?.context && !topic.session ? (ctxLimitOk(topic.context) ? `上下文 ${Math.round(topic.context.used / 1000)}K / ${fmtWindow(topic.context.limit)}` : `上下文 ${Math.round(topic.context.used / 1000)}K`) : undefined}
           />

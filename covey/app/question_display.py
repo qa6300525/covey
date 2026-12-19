@@ -79,9 +79,8 @@ WEB_ANSWER = "，或到网页工作台答题"
 def answer_where(ctx, record, *, copy=False, link=None) -> str:
     """Where the owner answers ``record``'s questions when a card of them could not be shown (feishu/messenger.py
     CardAbout ``where``): the card in the topic for its top-level copy (``copy``; ``link``, text -> text, makes its T
-    number a link), else a reply in the topic, or at the top level for a question there itself; the web page too, but
-    not for the butler's own questions (docs/web.md 答题: answered in Feishu only)."""
-    web = "" if butler.is_butler_topic(record.get("topic_id"), record.get("chat_id")) else WEB_ANSWER
+    number a link), else a reply in the topic, or at the top level for a question there itself; the web page too."""
+    web = WEB_ANSWER
     if copy:
         words = f"到 {topic_label(ctx.state_dir, record.get('topic_id') or '') or '话题'} 里的问题卡作答{web}"
         return link(words) if link else words

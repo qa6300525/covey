@@ -552,6 +552,8 @@ export class WorkbenchQueryService {
       ...(d.failover && typeof d.failover === 'object' ? { failover: obj(d.failover) as TurnView['failover'] } : {}),
       ...(typeof d.reasoning_preview === 'string' && d.reasoning_preview ? { reasoning_preview: d.reasoning_preview } : {}),
       ...(typeof d.reasoning_chars === 'number' && d.reasoning_chars > 0 ? { reasoning_chars: d.reasoning_chars } : {}),
+      ...(typeof d.track === 'number' && d.track > 0 ? { track: d.track } : {}),
+      ...(typeof d.track_seq === 'number' && d.track_seq > 0 ? { track_seq: d.track_seq } : {}),
       ...v4Turn(d),
       ...v31Turn(d),
       ...v34Turn(d),

@@ -486,6 +486,10 @@ class WebSettings:
         if not changes:
             return "没有变化"
         _update_settings(ctx.state_dir, changes)
+        if kind in (cards.HARNESS, cards.PROVIDER, cards.MODEL, cards.EFFORT, cards.REDACTION):
+            chat = self.env.runtime.access.owner_chat()
+            if chat:
+                butler_harness.sync_topic_binding(ctx.state_dir, self.apps(), chat, runtime=self.env.runtime)
         return panel_rules.MODE_NOTICES.get(changes.get("enabled")) or panel_rules.saved_notice(kind)
 
     def change_row(self, ctx, payload) -> str:

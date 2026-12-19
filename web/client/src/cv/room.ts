@@ -171,7 +171,9 @@ export function buildRoom({ turns, outbox, snap, butler }: Build): RoomTurn[] {
   }
   const out: RoomTurn[] = [];
   for (const [key, list] of byTopic) {
-    list.sort((a: TurnView, b: TurnView) => a.seq - b.seq);
+    list.sort((a: TurnView, b: TurnView) =>
+      a.seq - b.seq || (a.track ?? 0) - (b.track ?? 0) || (a.track_seq ?? 0) - (b.track_seq ?? 0),
+    );
     const lead: SnapshotProject | undefined = leads.get(key);
     const topicSnap: SnapshotTopic | undefined = topics.get(key);
     let maxFinishedAgentSeq = 0;
@@ -198,7 +200,9 @@ export function buildRoom({ turns, outbox, snap, butler }: Build): RoomTurn[] {
       }
       if (key === butler) {
         if (t.role === 'owner') {
-          const answer: TurnView | undefined = list.slice(i + 1).find((x: TurnView) => x.role !== 'owner');
+          const answer: TurnView | undefined = list.slice(i + 1).find(
+            (x: TurnView) => x.role !== 'owner' && (x.track ?? 0) === (t.track ?? 0),
+          );
           row.route = routeWords(answer?.handed);
           row.targets = (answer?.handed ?? []).map((h: HandedTarget) => h.key);
           row.routeView = { via: 'butler', to: row.targets };
