@@ -37,7 +37,7 @@ def takes_tools(app) -> bool:
     tools on this machine."""
     harness = getattr(app, "harness", None)
     backend = getattr(app, "backend", None)
-    if app is None or harness is None or backend is None or getattr(harness, "context", None) is None:
+    if app is None or harness is None or backend is None or not hasattr(harness, "context"):
         return False
     return bool(backend_capabilities(backend, harness.context).bridge_tools)
 

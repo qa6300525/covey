@@ -1183,11 +1183,13 @@ class Collector:
             found = board_read.waits(state, chat, now, off=off)
             asked = looked.asks(state, chat, found, now, off, proposals=True)
             counts = dict(asked.counts())
-            root = butler_topic_id(chat)
-            waits = [root if is_butler_root_or_track(str(k), chat) else str(k) for k in asked.waiting if k]
-            folded = len(waits) - len(dict.fromkeys(waits))
-            if folded > 0:
-                counts["waiting"] = max(0, counts.get("waiting", 0) - folded)
+            raw_waiting = getattr(asked, "waiting", None) or ()
+            if raw_waiting:
+                root = butler_topic_id(chat)
+                waits = [root if is_butler_root_or_track(str(k), chat) else str(k) for k in raw_waiting if k]
+                folded = len(waits) - len(dict.fromkeys(waits))
+                if folded > 0:
+                    counts["waiting"] = max(0, counts.get("waiting", 0) - folded)
             return counts
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
