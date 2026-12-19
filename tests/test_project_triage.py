@@ -1284,5 +1284,53 @@ class UnshownLiveQuestionTest(HeldFixture):
         self.assertEqual(self.app.questions.display.mirror.call_args.args[1], data)
 
 
+class LeadAnsweredNoticeTest(unittest.TestCase):
+    """Lead answers prepend triage.LEAD_ANSWERED for the model alone, without touching shown cards or steward answers."""
+
+    def test_lead_answer_prepends_notice_for_model_only_and_preserves_steward_boundary(self):
+        from covey.app import answers as answers_mod
+        from covey.core import turn_source
+
+        given = {"0": {"answers": ["新版"]}}
+        base = {
+            "token": TOKEN,
+            "questions": CHOICE,
+            "supplement": flow.NOTE,
+        }
+        # 1) Lead answer via answer_event='lead-...' (mid-submit before triage moves to ANSWERED): prepends LEAD_ANSWERED.
+        lead_rec = {**base, "answer_event": "lead-req-1", "triage": {"state": triage.HELD, "project": PID}}
+        shown, text, delivered = answers_mod.answer_message(lead_rec, given, "", [])
+        self.assertNotIn(triage.LEAD_ANSWERED, shown)
+        self.assertTrue(text.startswith(triage.LEAD_ANSWERED + "\n\n用户补充回答："))
+        self.assertEqual(delivered["0"]["answers"][1], triage.LEAD_ANSWERED)
+
+        # 2) Lead answer via answer_by.party == PARTY_LEAD: also prepends LEAD_ANSWERED.
+        by_lead = {**base, "answer_by": {"party": turn_source.PARTY_LEAD}}
+        _, text_by, _ = answers_mod.answer_message(by_lead, given, "", [])
+        self.assertTrue(text_by.startswith(triage.LEAD_ANSWERED + "\n\n"))
+
+        # 3) Steward review answer keeps its own steward wording and MUST NOT receive project-lead LEAD_ANSWERED.
+        steward_note = flow.ground_note([{"ref": "M1", "kind": "message", "text": "用新版"}]).replace("负责人替主人", "幕僚长替主人", 1)
+        steward_rec = {
+            **base,
+            "supplement": steward_note,
+            "answer_event": "lead-steward-1",
+            "steward": {"id": "p_steward", "name": "幕僚长", "project_key": PID, "project_name": "迁移"},
+            "triage": {"state": triage.ANSWERED, "by": "steward", "project": "p_steward"},
+        }
+        s_shown, s_text, s_delivered = answers_mod.answer_message(steward_rec, given, "", [])
+        self.assertNotIn(triage.LEAD_ANSWERED, s_shown)
+        self.assertNotIn(triage.LEAD_ANSWERED, s_text)
+        self.assertNotIn(triage.LEAD_ANSWERED, s_delivered["0"]["answers"])
+        self.assertIn("幕僚长替主人", s_shown)
+        self.assertIn("幕僚长替主人", s_text)
+
+        # 4) Ordinary owner answer never prepends LEAD_ANSWERED.
+        owner_rec = {"token": TOKEN, "questions": CHOICE, "answer_event": "ev_owner"}
+        o_shown, o_text, _ = answers_mod.answer_message(owner_rec, given, "", [])
+        self.assertNotIn(triage.LEAD_ANSWERED, o_shown)
+        self.assertNotIn(triage.LEAD_ANSWERED, o_text)
+
+
 if __name__ == "__main__":
     unittest.main()

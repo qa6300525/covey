@@ -3655,3 +3655,135 @@ class ThrottleAndBackoffTest(WebCase):
         self.assertEqual(len(calls), 3)
         self.assertEqual(live._down, 0)
         self.assertEqual(live._backoff_until, 0.0)
+
+
+class HandedBackAndLeadNoticeTest(Case):
+    """W51 Wave 5: LEAD_ANSWERED stripping/attribution (with steward compatibility) and web TurnView.handed_back."""
+
+    def setUp(self):
+        super().setUp()
+        os.environ[projects.ENV] = "1"
+        self.topic = TOPIC
+        write_topic(self.state, topic_id=self.topic, chat_id=CHAT, title="子话题",
+                    project={"id": PID, "role": projects.MEMBER})
+        projects.update(self.state, PID, lambda d: d.update(name="迁移账单", threads=[self.topic]))
+
+    def test_web_said_strips_lead_answered_only_and_keeps_steward_compatible(self):
+        # Guardrail #2: MODEL_NOTICES strictly holds (triage.LEAD_ANSWERED,) only.
+        self.assertEqual(web_said.MODEL_NOTICES, (triage.LEAD_ANSWERED,))
+        stripped, taken = web_said.without_notices(f"{triage.LEAD_ANSWERED}\n\n{triage.LEAD_ANSWERED}\n\n用户补充回答：\n用哪个？\n新版")
+        self.assertEqual(stripped, "用户补充回答：\n用哪个？\n新版")
+        self.assertEqual(taken, (triage.LEAD_ANSWERED, triage.LEAD_ANSWERED))
+
+        qrec = {
+            "token": "q111111111111111",
+            "created_at": T0 - 10,
+            "questions": [{"id": "0", "question": "用哪个？"}],
+            "answers": {"0": {"answers": ["新版"]}},
+        }
+        row = {
+            "role": "user",
+            "time": datetime.datetime.fromtimestamp(T0, datetime.timezone.utc).isoformat(),
+            "content": f"{triage.LEAD_ANSWERED}\n\n用户补充回答：\n用哪个？\n新版",
+        }
+        matched = web_said.answer_record(row, [qrec])
+        self.assertEqual(matched, qrec)
+        # Even without a matched question record, stripping LEAD_ANSWERED attributes the line to lead and hides notice.
+        view = web_said.said(row, None)
+        self.assertEqual(view["by"], "lead")
+        self.assertNotIn(triage.LEAD_ANSWERED, view.get("display", ""))
+        self.assertIn("新版", view.get("display", ""))
+
+        # Guardrail #4: steward review answer without LEAD_ANSWERED keeps its steward wording intact.
+        steward_row = {
+            "role": "user",
+            "time": datetime.datetime.fromtimestamp(T0, datetime.timezone.utc).isoformat(),
+            "content": "用户补充回答：\n用哪个？\n新版\n\n用户补充说明：\n（幕僚长替主人答的，依据：M1）",
+        }
+        steward_q = {**qrec, "token": "q222222222222222", "answer_event": "lead-steward-1",
+                     "steward": {"id": "p_steward", "name": "幕僚长"},
+                     "triage": {"state": triage.ANSWERED, "by": "steward"}}
+        s_view = web_said.said(steward_row, steward_q)
+        self.assertEqual(s_view["by"], "lead")
+        self.assertIn("幕僚长替主人答的", s_view.get("note", ""))
+
+    def test_handed_back_sources_same_second_race_failure_and_cache(self):
+        from covey.core import revisits as revisits_core
+
+        expected = "已交回「迁移账单」负责人续推，无需你操作"
+        # Prepare a lead job and a lead-handed member job (main-<tok>).
+        write_job(self.state, "lead-wake-1", job_id=10, topic_id=LEAD, chat_id=CHAT, status="done")
+        lead_req = SimpleNamespace(id="r1")
+        lead_tok = butler_opened.request_token(lead_req)
+        lead_mid = f"main-{lead_tok}"
+        butler_opened.save(butler_opened.record_path(self.state, lead_req),
+                           {"request": "r1", "job_key": "lead-wake-1", "chat_id": CHAT, "topic_id": self.topic})
+        write_job(self.state, lead_mid, job_id=11, topic_id=self.topic, chat_id=CHAT, status="done",
+                  updated_at="2026-12-19T12:00:00+08:00")
+        self.assertEqual(web_turns.handed_back(self.state, read_object(job_file(self.state, lead_mid))), expected)
+
+        # Automatic retry of a lead-handed job still traces back via retry_of.
+        write_job(self.state, "retry-12", job_id=12, topic_id=self.topic, chat_id=CHAT, status="done",
+                  retry_of=lead_mid)
+        self.assertEqual(web_turns.handed_back(self.state, read_object(job_file(self.state, "retry-12"))), expected)
+
+        # Lead-answered continuation -> handed_back.
+        qtok_lead = "1111222233334444"
+        write_json(self.state / "questions" / f"{qtok_lead}.json", {
+            "token": qtok_lead, "topic_id": self.topic, "chat_id": CHAT, "job_id": 11,
+            "job_key": lead_mid, "status": "answered", "answer_event": "lead-req-2",
+        })
+        write_job(self.state, f"answer-{qtok_lead}", job_id=13, topic_id=self.topic, chat_id=CHAT, status="done")
+        self.assertEqual(web_turns.handed_back(self.state, read_object(job_file(self.state, f"answer-{qtok_lead}"))), expected)
+
+        # Owner answer to a question asked by a lead-handed turn (one hop back) -> handed_back.
+        qtok_owner = "5555666677778888"
+        write_json(self.state / "questions" / f"{qtok_owner}.json", {
+            "token": qtok_owner, "topic_id": self.topic, "chat_id": CHAT, "job_id": 11,
+            "job_key": lead_mid, "status": "answered", "answer_event": "ev_owner",
+        })
+        write_job(self.state, f"answer-{qtok_owner}", job_id=14, topic_id=self.topic, chat_id=CHAT, status="done")
+        self.assertEqual(web_turns.handed_back(self.state, read_object(job_file(self.state, f"answer-{qtok_owner}"))), expected)
+
+        # Revisit wake-up turn in active member topic -> handed_back.
+        revisit_mid = revisits_core.message_id({"topic_id": self.topic, "set_at": int(T0), "tries": 1})
+        write_job(self.state, revisit_mid, job_id=15, topic_id=self.topic, chat_id=CHAT, status="done")
+        self.assertEqual(web_turns.handed_back(self.state, read_object(job_file(self.state, revisit_mid))), expected)
+
+        # Direct owner turn, waiting_user turn, butler-handed turn -> NOT handed_back.
+        write_job(self.state, "om_owner_direct", job_id=16, topic_id=self.topic, chat_id=CHAT, status="done")
+        self.assertEqual(web_turns.handed_back(self.state, read_object(job_file(self.state, "om_owner_direct"))), "")
+        write_job(self.state, f"{lead_mid}-wait", job_id=17, topic_id=self.topic, chat_id=CHAT, status="waiting_user")
+        self.assertEqual(web_turns.handed_back(self.state, read_object(job_file(self.state, f"{lead_mid}-wait"))), "")
+        write_job(self.state, "butler-job-1", job_id=18, topic_id=BUTLER, chat_id=CHAT, status="done")
+        but_req = SimpleNamespace(id="r2")
+        but_mid = f"main-{butler_opened.request_token(but_req)}"
+        butler_opened.save(butler_opened.record_path(self.state, but_req),
+                           {"request": "r2", "job_key": "butler-job-1", "chat_id": CHAT, "topic_id": self.topic})
+        write_job(self.state, but_mid, job_id=19, topic_id=self.topic, chat_id=CHAT, status="done")
+        self.assertEqual(web_turns.handed_back(self.state, read_object(job_file(self.state, but_mid))), "")
+
+        # Collector: same-second running -> done must NOT poison cache; second done read hits cache; failed turn omits handed_back.
+        collector = app_collect.Collector(self.state)
+        same_ts = "2026-12-19T12:30:00+08:00"
+        running_job = {**read_object(job_file(self.state, lead_mid)), "status": "running", "updated_at": same_ts}
+        done_job = {**running_job, "status": "done"}
+        self.assertEqual(collector.handed_back(self.state, running_job), "")
+        with mock.patch("covey.app.web_turns.handed_back", wraps=web_turns.handed_back) as spy:
+            self.assertEqual(collector.handed_back(self.state, done_job), expected)
+            self.assertEqual(collector.handed_back(self.state, done_job), expected)
+            self.assertEqual(spy.call_count, 1)
+
+        # In Collector.turns, a done job drawn as failed (e.g. failure_of returns a failure) must NOT carry handed_back.
+        hpath = self.state / "topics" / self.topic / "history.jsonl"
+        append_history(hpath, "user", "派活", {"message_id": lead_mid})
+        append_history(hpath, "assistant", "触发拒绝停住", {"job_id": 11})
+        done_rec = read_object(job_file(self.state, lead_mid))
+        with mock.patch("covey.app.web_turns.failure_of", return_value={"kind": "policy_stop", "title": "停住"}):
+            turns, _ = collector.turns(self.state, self.topic, [done_rec], done_rec, "停住", project=None, now=T0)
+        agent_turn = next(t for t in turns if t["role"] == "agent")
+        self.assertEqual(agent_turn["status"], "failed")
+        self.assertNotIn("handed_back", agent_turn)
+        turns_ok, _ = collector.turns(self.state, self.topic, [done_rec], done_rec, "做完", project=None, now=T0)
+        agent_ok = next(t for t in turns_ok if t["role"] == "agent")
+        self.assertEqual(agent_ok.get("handed_back"), expected)

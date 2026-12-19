@@ -1360,6 +1360,32 @@ test('v63 流式直推与 SSE：gzip turn-live → /stream 实时帧 → /turns?
   assert.ok(inbox.items.some((i) => i.op_id === 'sw-1' && i.kind === 'stop_and_switch'));
 });
 
+test('v63 兼容可选字段 handed_back：透传、压单行截断至 120 字、空白剔除', async () => {
+  const cookie = approved.session;
+  const t0 = Math.floor(Date.now() / 1000) - 60;
+  const longLine = `已交回「${'长'.repeat(130)}」\n负责人续推，无需你操作`;
+  const up = await (await open('upsert', {
+    method: 'POST',
+    key: SECOND_KEY,
+    body: {
+      items: [
+        { type: 'topic', key: 'thb', rev: 'r1', data: { title: '交回测试话题', state: '空闲', number: 441, updated_at: t0 } },
+        { type: 'turn', key: 'thb:1', rev: 'r1', data: { topic_key: 'thb', seq: 1, role: 'agent', status: 'done', body: 'ok1', started_at: t0, ended_at: t0 + 1, handed_back: '已交回「专项A」负责人续推，无需你操作' } },
+        { type: 'turn', key: 'thb:2', rev: 'r1', data: { topic_key: 'thb', seq: 2, role: 'agent', status: 'done', body: 'ok2', started_at: t0 + 2, ended_at: t0 + 3, handed_back: longLine } },
+        { type: 'turn', key: 'thb:3', rev: 'r1', data: { topic_key: 'thb', seq: 3, role: 'agent', status: 'done', body: 'ok3', started_at: t0 + 4, ended_at: t0 + 5, handed_back: '   \n\t  ' } },
+      ],
+    },
+  })).json();
+  assert.equal(up.upserted, 4);
+  const got = await (await api('/api/topics/thb/turns', { cookie })).json();
+  const byKey = Object.fromEntries((got.turns || []).map((t) => [t.key, t]));
+  assert.equal(byKey['thb:1']?.handed_back, '已交回「专项A」负责人续推，无需你操作');
+  assert.ok(byKey['thb:2']?.handed_back && !byKey['thb:2'].handed_back.includes('\n'));
+  assert.equal(byKey['thb:2'].handed_back.length, 121);
+  assert.ok(byKey['thb:2'].handed_back.endsWith('…'));
+  assert.equal('handed_back' in (byKey['thb:3'] || {}), false);
+});
+
 test('登录后：已登录的浏览器列表标出当前这个', async () => {
   const res = await api('/api/auth/sessions', { cookie: approved.session });
   const { sessions } = await res.json();

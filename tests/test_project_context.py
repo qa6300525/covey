@@ -21,8 +21,8 @@ from covey.backends.claude.bridge import CLAUDE_SPEC
 from covey.backends.claude.sessions import ClaudeSessionStore
 from covey.core.checkpoint import CHECKPOINT_RULES
 from covey.core.jobs import BridgeReplyJob as ReplyJob
-from covey.app import project_context, project_facts, project_lead, project_loop
-from covey.app.prompts import PROJECT_CHARS, bridge_rules, project_block
+from covey.app import butler_handoff, project_context, project_facts, project_lead, project_loop
+from covey.app.prompts import PROJECT_CHARS, bridge_rules, member_rules, project_block
 from covey.core import backup, project_library as library, project_memory as memory, projects
 from covey.core.maintenance import maintain, plan_maintenance
 from covey.core.state import DAY, read_object, write_json
@@ -149,10 +149,35 @@ class RunsTest(unittest.TestCase):
         self.assertNotIn("/data/out/bill.csv", resumed)
         self.assertTrue(resumed.endswith(CHECKPOINT_RULES))
 
+    def test_a_member_topic_s_rules_say_it_reports_to_the_lead_and_hands_study_choices_back(self):
+        rules = self.runs.bridge_rules(self.ctx, self.job)
+        fixed = self.runs.fixed_rules(self.ctx, self.job)
+        for rule in member_rules("迁移账单"):
+            self.assertIn("- " + rule, rules)
+            self.assertIn("- " + rule, fixed)
+        self.assertIn("提交停在分支，待负责人安排审查", rules)
+        self.assertIn("不对用户写“按你刚才的确认”", rules)
+        self.assertIn("负责人派的调研、诊断、排查、评估这类活", rules)
+        self.assertIn("交回负责人汇总后再问用户，路线和方案怎么选（二档）不写 questions、不出问题卡", rules)
+        self.assertIn("一档的事和缺东西做不下去时照常问", rules)
+        # Ordinary topic, paused project, and expired project do not carry member_rules.
+        plain = dataclasses.replace(self.job, topic_id="cd" * 16)
+        self.assertNotIn(member_rules("迁移账单")[0],
+                         self.runs.bridge_rules(dataclasses.replace(self.ctx, topic_id="cd" * 16), plain))
+        projects.update(self.state, PID, lambda data: data.update(state=projects.PAUSED, state_reason=projects.OWNER_STOP))
+        self.assertNotIn(member_rules("迁移账单")[0], self.runs.bridge_rules(self.ctx, self.job))
+        self.assertNotIn(member_rules("迁移账单")[0], self.runs.fixed_rules(self.ctx, self.job))
+        projects.update(self.state, PID, lambda data: data.update(state=projects.ACTIVE, expired=True))
+        self.assertNotIn(member_rules("迁移账单")[0], self.runs.bridge_rules(self.ctx, self.job))
+        # Lead handoff note explicitly states direct handoff back to lead.
+        note = butler_handoff.lead_note("start", "T12", "迁移账单", "话题")
+        self.assertIn("你直接向负责人交接：回复就是这一轮的结论，由 Bridge 交回负责人续推，用户在飞书只是旁看。", note)
+
     def test_with_the_switch_off_the_rules_have_no_project_block(self):
         os.environ.pop(projects.MEMORY_ENV)
         rules = self.runs.bridge_rules(self.ctx, self.job)
-        self.assertNotIn("专项", rules)
+        self.assertNotIn("专项记忆", rules)
+        self.assertNotIn("专项资料库", rules)
         resumed = self.runs._with_rules(self.ctx, self.job, "MSG", rules, fresh=False, rules_session=False)
         self.assertNotIn("窗口在周六", resumed)
 

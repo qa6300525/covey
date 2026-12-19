@@ -1380,6 +1380,68 @@ class DedupConcurrencyRestartAndBoundariesTest(DirectLeadCase):
         self.assertFalse(any(x["kind"] == project_lead.LEAD_REQUEST_KIND for x in claimed))
         self.assertFalse(project_lead.has_lead_request(self.state, PID_A, "om_move_race2"))
 
+    def test_direct_owner_ask_lead_turn_is_not_marked_handed_back_and_member_project_preserved(self):
+        # W51 Wave 5 guardrails #1 and #3:
+        # 1) Direct owner message in a project member topic triggering T419 ask_lead MUST NOT be marked handed_back,
+        #    and neither may an owner answer to a question asked by that direct turn;
+        # 2) Only a lead-handed turn (main-<token> from lead topic) in the active project gets handed_back;
+        # 3) butler_asks.member_project() keeps bidirectional topic.json <-> project.threads validation and PAUSED routing
+        #    while core.projects.active_member() strictly requires ACTIVE state.
+        from covey.app import web_collect, web_turns
+        from covey.core import butler_opened
+        from covey.core.state import write_json
+
+        # Direct owner turn triggering ask_lead -> finishes done, must NOT be marked handed_back.
+        direct_job = self.make_turn("om_direct_ask_lead_1", job_id=9101, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 协助检查单测", "why": "需要 T407 补充", "targets": ["T407"]}
+        })
+        asks.collect(self.gateway, direct_job, self.ctx)
+        self.assertTrue(project_lead.has_lead_request(self.state, PID_A, "om_direct_ask_lead_1"))
+        direct_rec = find_job_record(self.state, direct_job.message_id)
+        self.assertEqual(direct_rec["status"], "done")
+        self.assertEqual(web_turns.handed_back(self.state, direct_rec), "")
+
+        # Owner answer to a question asked by that direct turn -> still must NOT be marked handed_back.
+        qtok = "a1b2c3d4e5f60708"
+        write_json(self.state / "questions" / f"{qtok}.json", {
+            "token": qtok, "topic_id": TOPIC_415, "chat_id": CHAT,
+            "job_id": 9101, "job_key": direct_job.message_id, "status": "answered",
+            "answer_event": "ev_owner_reply",
+        })
+        ans_mid = f"answer-{qtok}"
+        upsert_job_record(self.state, ans_mid, job_id=9102, topic_id=TOPIC_415, chat_id=CHAT, status="done")
+        self.assertEqual(web_turns.handed_back(self.state, find_job_record(self.state, ans_mid)), "")
+
+        # Lead-handed turn (main-<token> from LEAD_A) -> finished done, MUST get handed_back via web_turns & Collector.
+        lead_job_mid = "lead-wake-9100"
+        upsert_job_record(self.state, lead_job_mid, job_id=9100, topic_id=LEAD_A, chat_id=CHAT, status="done")
+        req = SimpleNamespace(id="r1")
+        tok = butler_opened.request_token(req)
+        butler_opened.save(butler_opened.record_path(self.state, req),
+                           {"request": "r1", "job_key": lead_job_mid, "chat_id": CHAT, "topic_id": TOPIC_415})
+        handed_mid = f"main-{tok}"
+        upsert_job_record(self.state, handed_mid, job_id=9103, topic_id=TOPIC_415, chat_id=CHAT,
+                          status="done", updated_at="2026-12-19T12:00:00+08:00")
+        append_history(topic_file(self.state, TOPIC_415).parent / "history.jsonl", "user", "负责人派活",
+                       {"message_id": handed_mid})
+        append_history(topic_file(self.state, TOPIC_415).parent / "history.jsonl", "assistant", "已完成派活",
+                       {"job_id": 9103})
+        handed_rec = find_job_record(self.state, handed_mid)
+        expected = f"已交回「{projects.read_record(self.state, PID_A)['name']}」负责人续推，无需你操作"
+        self.assertEqual(web_turns.handed_back(self.state, handed_rec), expected)
+        collector = web_collect.Collector(self.state)
+        self.assertEqual(collector.handed_back(self.state, handed_rec), expected)
+        self.assertEqual(collector.handed_back(self.state, direct_rec), "")
+
+        # Guardrail #1: butler_asks.member_project() keeps PAUSED routing and bidirectional threads check,
+        # distinct from core.projects.active_member().
+        projects.update(self.state, PID_A, lambda d: d.update(state=projects.PAUSED, state_reason=projects.IDLE))
+        self.assertIsNotNone(asks.member_project(self.state, TOPIC_415, CHAT))
+        self.assertEqual(projects.active_member(self.state, TOPIC_415, CHAT), {})
+        # Remove TOPIC_415 from threads while topic.json still points to PID_A -> member_project must reject mismatch.
+        projects.update(self.state, PID_A, lambda d: d.update(state=projects.ACTIVE, threads=[TOPIC_407]))
+        self.assertIsNone(asks.member_project(self.state, TOPIC_415, CHAT))
+
 
 if __name__ == "__main__":
     unittest.main()
