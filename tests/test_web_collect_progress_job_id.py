@@ -1,7 +1,7 @@
 """Tests for FEAT-024: web_collect emits optional progress.job_id for running/stopping turns and handover."""
 import unittest
 
-from tests.test_web_sync import CHAT, T0, TOPIC, WebCase, write_job
+from test_web_sync import CHAT, T0, TOPIC, WebCase, write_job
 
 
 class WebCollectProgressJobIdTest(WebCase):

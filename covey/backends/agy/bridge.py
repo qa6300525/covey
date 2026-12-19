@@ -1267,6 +1267,9 @@ class AntigravityBackend(BackendRuntime):
         return BackendConfig(args.model, args.reasoning_effort, args.agy_timeout, shlex.split(args.agy_cmd),
                              args.skip_permissions, {"harness_id": "agy"})
 
+    def resolve_model_effort(self, model: str, effort: str, levels: list[str] | None) -> tuple[str, str]:
+        return resolve_model_effort(model, effort, levels)
+
     def capabilities(self, ctx):
         # A supplement stops agy with SIGINT and looks for what it left in this machine's process tree (AgyControl): on a
         # device, whose program passes on TERM and KILL only, a running turn takes none (the next turn takes the words).

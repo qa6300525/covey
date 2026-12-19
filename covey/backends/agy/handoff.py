@@ -133,10 +133,8 @@ def summary_effort(levels: list[str] | None, effort: str) -> str:
 
 def summary_argv(backend, ctx, session_id: str, settings: dict) -> list[str]:
     """``agy`` command line for one read-only summary turn on the isolated copy of ``session_id``."""
-    from covey.backends.agy.bridge import resolve_model_effort
-
     levels = backend.levels(ctx, ctx.model)
-    model, effort = resolve_model_effort(ctx.model, summary_effort(levels, ctx.effort), levels)
+    model, effort = backend.resolve_model_effort(ctx.model, summary_effort(levels, ctx.effort), levels)
     return [
         *ctx.backend_cmd,
         "--output-format", "stream-json",
