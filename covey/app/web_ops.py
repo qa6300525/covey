@@ -967,14 +967,12 @@ class Ops:
 
     def forget(self, state, chat, row, payload) -> str:
         """One entry of a project's memory voided, as 删 on the project card does it (core/project_memory.py delete: a tombstone the lead's
-        pack keeps for 30 days, so it is not noted again)."""
+        pack keeps for 30 days, so it is not noted again). Owner only (app/access.py is_owner)."""
+        if self.runtime.access.is_owner(self.runtime.owner_open_id or "") is not True:
+            raise ValueError("只有主人能作废专项记忆")
         pid = str(row.get("project_key") or payload.get("project_key") or "")
-        entry = str(payload.get("entry_id") or "")
-        if not projects.valid_id(pid):
-            raise ValueError("没有专项编号")
-        record = projects.read_record(state, pid)
-        if not record or record.get("chat_id") != chat:
-            raise ValueError("这个专项不认识，或不在你的私聊里")
+        record = self.project_in_chat(state, chat, {**row, "project_key": pid})
+        pid, entry = str(record["id"]), str(payload.get("entry_id") or "")
         found = next((each for each in project_memory.live(state, record) if each["id"] == entry), None)
         if found is None or not project_memory.delete(state, pid, entry):
             raise ValueError("这条记忆已经不在了")
@@ -1395,6 +1393,8 @@ class Ops:
         已开始整理，结果发到私聊, or with how far the one running has got (正在整理（12/40））; off, ``failed``."""
         from covey.core import project_proposals
 
+        if self.runtime.access.is_owner(self.runtime.owner_open_id or "") is not True:
+            raise ValueError("只有主人能整理专项")
         tidy = getattr(self.env, "tidy", None)
         if tidy is None or not project_proposals.enabled():
             raise ValueError("整理专项没有开（COVEY_PROJECT_TIDY）")
@@ -1409,6 +1409,8 @@ class Ops:
         failed why nothing was done."""
         from covey.core import project_proposals
 
+        if self.runtime.access.is_owner(self.runtime.owner_open_id or "") is not True:
+            raise ValueError("只有主人能整理专项")
         tidy = getattr(self.env, "tidy", None)
         if tidy is None or not project_proposals.enabled():
             raise ValueError("整理专项没有开（COVEY_PROJECT_TIDY）")
@@ -1716,11 +1718,9 @@ class Ops:
         return "已安排立即回看"
 
     def reopen(self, state, chat, row, payload) -> str:
-        record = self.project_in_chat(state, chat, row)
-        if "coordinating" in record and not self.runtime.access.is_owner(self.runtime.owner_open_id):
-            raise ValueError("只有主人能继续跟进")
+        record = self.owned_project(state, chat, row, "重开")
         self.check_delegation(record)
-        pid = record["id"]
+        pid = str(record["id"])
         if record.get("state") == projects.CANCELLED:
             raise ValueError("这个专项已经取消，不能重开")
         if record.get("state") == projects.ACTIVE:
