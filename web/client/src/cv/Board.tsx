@@ -158,9 +158,9 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
               className={`btn sm${isRec(o) ? ' pri' : ''}`}
               disabled={waitOp.busy}
               onClick={() => void waitOp.run({ op_id: newOpId(), kind: 'answer', topic_key: t.key, payload: { token: q.token, answers: { [item.id]: o.label }, note: '' } })}
-              title="点一下就写入回答"
+              title={`${cleanLabel(o)}（点一下就写入回答）`}
             >
-              {cleanLabel(o)}
+              <span className="nb-opt-tx">{cleanLabel(o)}</span>
             </button>
           ))}
         </div>
@@ -176,7 +176,7 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
           noJob={open}
           // 换个模型：进话题页，输入框下沿的换配置面板直接展开（?switch=1）
           onSwitch={() => { void nav(`${topicPath(t)}?switch=1`); }}
-          extra={<button type="button" className="btn sm" onClick={open}>打开话题</button>}
+          extra={<button type="button" className="btn sm" onClick={open}><span>打开话题</span></button>}
         />
       ) : tone === 'stuck' ? (
         <BoardStuckLook
@@ -190,10 +190,10 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
           {tone === 'waiting' ? (
             waitDone ? null : (
               <>
-                {quick ? null : <button type="button" className="btn sm pri" onClick={open}>{butler ? '打开大厅回答' : '去回答'}</button>}
+                {quick ? null : <button type="button" className="btn sm pri" onClick={open}><span>{butler ? '打开大厅回答' : '去回答'}</span></button>}
                 {q ? (
                   <button type="button" className="btn sm" disabled={waitOp.busy} onClick={dismissWaiting} title="不需要处理这道题：从要你处理里撤下">
-                    不处理
+                    <span>不处理</span>
                   </button>
                 ) : (
                   // 没带题目的“等你”：能做的只有停掉这个话题，照实叫停止，并且要再点一下
@@ -201,12 +201,12 @@ const ActCard: React.FC<{ t: SnapshotTopic; tone: ToneKey; snap: SnapshotRespons
                     停止
                   </ConfirmButton>
                 )}
-                {quick ? <button type="button" className="btn sm" onClick={open}>{sw ? `打开${swRole}` : butler ? '打开大厅' : '打开话题'}</button> : null}
-                {sw && q ? <Link className="btn sm" to={stewardSceneHref(q.topic_key, sw)}>查看现场</Link> : null}
+                {quick ? <button type="button" className="btn sm" onClick={open}><span>{sw ? `打开${swRole}` : butler ? '打开大厅' : '打开话题'}</span></button> : null}
+                {sw && q ? <Link className="btn sm" to={stewardSceneHref(q.topic_key, sw)}><span>查看现场</span></Link> : null}
               </>
             )
           ) : (
-            <button type="button" className="btn sm pri" onClick={open}>打开话题</button>
+            <button type="button" className="btn sm pri" onClick={open}><span>打开话题</span></button>
           )}
           <span className="nb-meta nb-proj">
             {sw && q
@@ -261,7 +261,7 @@ const HaltCard: React.FC<{ p: SnapshotProject; snap: SnapshotResponse; desktop: 
             <Sheet title="还能怎么处理" onClose={() => setMore(false)}>
               <div className="rc-sheet">
                 {op.phase === 'done' ? null : <ProjectOps p={p} finishOnly toastDone />}
-                <button type="button" className="btn rc-srow" onClick={() => { setMore(false); void nav(base); }}>{openLabel}</button>
+                <button type="button" className="btn rc-srow" onClick={() => { setMore(false); void nav(base); }}><span>{openLabel}</span></button>
               </div>
             </Sheet>,
             document.querySelector('.cv') ?? document.body,
@@ -275,7 +275,7 @@ const HaltCard: React.FC<{ p: SnapshotProject; snap: SnapshotResponse; desktop: 
             </button>
           )}
           {op.phase === 'done' ? null : <ProjectOps p={p} finishOnly toastDone />}
-          <button type="button" className="btn sm" onClick={() => void nav(base)}>{openLabel}</button>
+          <button type="button" className="btn sm" onClick={() => void nav(base)}><span>{openLabel}</span></button>
           <span className="nb-meta nb-proj">{isSteward ? role : '专项'}</span>
         </div>
       )}

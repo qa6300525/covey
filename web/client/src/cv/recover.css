@@ -63,5 +63,8 @@
   .cv .nb-actgrid{grid-template-columns:minmax(0,1fr)}
   .cv .nb-act .rc-btns{flex-wrap:wrap}
   .cv .nb-act .rc-fold .rc-btns{flex-wrap:nowrap}
-  .cv .nb-act .nb-opts .btn{max-width:100%;white-space:normal;height:auto;min-height:40px;padding:6px 12px;text-align:left}
+  .cv .nb-act .nb-opts{flex-direction:column;min-width:0;max-width:100%;gap:var(--hit-gap,8px)}
+  .cv .nb-act .nb-opts .btn{width:100%;min-width:0;max-width:100%;box-sizing:border-box;height:var(--hit,44px);min-height:var(--hit,44px);padding:0 12px;justify-content:flex-start;overflow:hidden;white-space:nowrap;text-align:left}
+  .cv .nb-act .nb-opts .btn>.nb-opt-tx{display:block;min-width:0;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+  .cv .nb-act .nb-btns .btn{min-width:0;max-width:100%;box-sizing:border-box;min-height:var(--hit,44px);overflow:hidden}
 }

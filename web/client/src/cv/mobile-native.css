@@ -665,10 +665,74 @@ html.covey-standalone .cv.m.kb-open {
 }
 
 .cv.m .opt {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   min-height: var(--hit);
   height: auto;
   padding: 8px 12px;
   border-radius: 10px;
+}
+
+.cv.m .nb-act {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+}
+
+.cv.m .nb-act .nb-clamp2,
+.cv.m .qc .qt,
+.cv.m .opt .opt-tx,
+.cv.m .opt .opt-desc {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.cv.m .nb-act .nb-opts {
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+  gap: var(--hit-gap);
+}
+
+.cv.m .nb-act .nb-opts .btn {
+  width: 100%;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  height: var(--hit);
+  min-height: var(--hit);
+  padding: 0 12px;
+  justify-content: flex-start;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.cv.m .nb-act .nb-opts .btn > .nb-opt-tx {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.cv.m .nb-act .nb-btns,
+.cv.m .qc .qf {
+  min-width: 0;
+  max-width: 100%;
+  gap: var(--hit-gap);
+}
+
+.cv.m .nb-act .nb-btns .btn,
+.cv.m .qc .qf .btn,
+.cv.m .qc .q-lesser-btn {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  min-height: var(--hit);
+  overflow: hidden;
 }
 
 .cv.m .mseg {

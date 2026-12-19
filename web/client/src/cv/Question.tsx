@@ -383,8 +383,8 @@ const Lesser: React.FC<{ on: boolean; label: string; disabled: boolean; onClick:
     className={`btn sm q-lesser-btn${on ? ' is-on' : ''}`}
     onClick={onClick}
   >
-    {on ? '✓ ' : ''}
-    {label}
+    {on ? <Check size={12} aria-hidden="true" /> : null}
+    <span>{label}</span>
   </button>
 );
 
@@ -889,7 +889,7 @@ export const QuestionPanel: React.FC<{
                       disabled={locked}
                       aria-pressed={on}
                       className={`opt${on ? ' sel' : ''}`}
-                      style={{ height: 'auto', minHeight: 32, padding: '6px 10px' }}
+                      style={desktop ? { height: 'auto', minHeight: 32, padding: '6px 10px' } : undefined}
                       onClick={() => {
                         const willSelect: boolean = q.multiple ? !on : !on;
                         form.pick(q, o);
@@ -897,9 +897,9 @@ export const QuestionPanel: React.FC<{
                       }}
                     >
                       <span className="n">{i + 1}</span>
-                      <span>
+                      <span className="opt-tx">
                         {cleanLabel(o)}
-                        {o.description ? <span className="t3" style={{ display: 'block', fontSize: 12 }}>{o.description}</span> : null}
+                        {o.description ? <span className="t3 opt-desc" style={{ display: 'block', fontSize: 12 }}>{o.description}</span> : null}
                       </span>
                       {isRec(o) ? <span className="tag rec">推荐</span> : null}
                     </button>
@@ -954,7 +954,7 @@ export const QuestionPanel: React.FC<{
               setStepState({ token: activeToken, index: Math.max(0, stepIdx - 1), showAll: false });
             }}
           >
-            <ChevronLeft style={{ width: 13, height: 13 }} /> 上一题
+            <ChevronLeft style={{ width: 13, height: 13 }} /><span>上一题</span>
           </button>
           <span>
             {form.missing > 0 ? `还差 ${form.missing} 题未处理` : '全部题目已处理'}
@@ -969,7 +969,7 @@ export const QuestionPanel: React.FC<{
               setStepState({ token: activeToken, index: Math.min(totalQ - 1, stepIdx + 1), showAll: false });
             }}
           >
-            下一题 <ChevronRight style={{ width: 13, height: 13 }} />
+            <span>下一题</span><ChevronRight style={{ width: 13, height: 13 }} />
           </button>
         </div>
       ) : null}
@@ -1052,7 +1052,7 @@ export const QuestionPanel: React.FC<{
           data-testid="question-submit-btn"
           onClick={doSubmit}
         >
-          {uploadingCount > 0 ? `上传中 (${uploadingCount})…` : '提交回答'}
+          <span>{uploadingCount > 0 ? `上传中 (${uploadingCount})…` : '提交回答'}</span>
         </button>
         {multiQ && (form.note.trim().length > 0 || hasFiles) ? (
           <button
@@ -1063,7 +1063,7 @@ export const QuestionPanel: React.FC<{
             title="上方题目全部记为不回答，只发补充说明与附件"
             onClick={doSkipAll}
           >
-            只发补充
+            <span>只发补充</span>
           </button>
         ) : null}
         {question.extras || butler ? (
@@ -1075,7 +1075,7 @@ export const QuestionPanel: React.FC<{
             onClick={() => form.aside()}
             title={butler ? '不需要处理这道题：从要你处理里撤下' : ASIDE_TIP}
           >
-            不处理
+            <span>不处理</span>
           </button>
         ) : null}
         <span style={{ flex: 1 }} />
@@ -1131,7 +1131,7 @@ const AsidePanel: React.FC<{ form: QuestionForm }> = ({ form }) => {
         {hm(question.closed_at)}不处理 · {question.questions.length} 道题
         <span style={{ flex: 1 }} />
         <button type="button" className="btn" disabled={busy} onClick={() => form.restore()}>
-          撤销
+          <span>撤销</span>
         </button>
       </div>
       <div className="t3" style={{ fontSize: 12, marginTop: 4 }}>
