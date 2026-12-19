@@ -198,7 +198,8 @@ class WebCase(Case):
         self.jobs = {}
         self.app = FakeApp(self)
         self.runtime = SimpleNamespace(log=self.logs.append, shutdown=threading.Event(), owner_open_id="ou_owner",
-                                       access=SimpleNamespace(owner_chat=lambda: CHAT),
+                                       access=SimpleNamespace(owner_chat=lambda: CHAT,
+                                                              is_owner=lambda open_id: open_id == "ou_owner"),
                                        jobs=SimpleNamespace(topic_jobs=lambda topic, chat: self.jobs.get(topic, [])))
         self.env = SimpleNamespace(state_dir=self.state, runtime=self.runtime,
                                    topics=SimpleNamespace(target=self.target, apps={"claude": self.app}))
