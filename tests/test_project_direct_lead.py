@@ -1047,6 +1047,138 @@ class DedupConcurrencyRestartAndBoundariesTest(DirectLeadCase):
         self.assertEqual(move_blocked, [True])
         self.assertEqual(projects.topic_project(self.state, TOPIC_407).id, PID_B)
 
+    def test_steer_uncertain_blocks_retry_idle_and_restart_while_steer_refused_allows_retry(self):
+        # Regression for T159 #9071 (test_uncertain & test_idle) + restart reconciliation + explicit SteerRefused:
+        # 1. SteerUncertain (reply puts uncertain=True in data) -> retry while running, retry after target turns idle,
+        #    and retry after crash/restart reading opened/<call_id>.json ALL keep (steer=1, enqueue=0).
+        # 2. Explicit SteerRefused (not delivered) clears submitting -> retry after target turns idle enqueues once.
+        from covey.app import butler_topics as bt
+        from covey.core.state import write_json
+
+        def run_case(key_name: str, job_num: int, mode: str):
+            app, sent, _, run_batch, make_req = self._real_dispatch_harness()
+            self.lead_wakes.clear()
+            j = self.make_turn(key_name, job_id=job_num, checkpoint={
+                asks.LEAD_FIELD: {"ask": f"请 T407 处理补充-{mode}", "why": mode, "targets": ["T407"], "back": True},
+            })
+            asks.collect(self.gateway, j, self.ctx)
+            k = self.lead_wakes[0][1]
+            upsert_job_record(self.state, k, status="running")
+            project_lead.state_pack(self.state, projects.read_record(self.state, PID_A), k, full=True)
+            rid = project_lead.lead_receipt_id(key_name)
+            running_job = SimpleNamespace(job_id=3000 + job_num, message_id=f"om_run_{mode}")
+            fn = app.steering.deliver_steer
+            if mode == "refused":
+                fn.side_effect = bt.SteerRefused("目标进程明确拒收")
+            else:
+                fn.side_effect = bt.SteerUncertain("送达未确认")
+
+            seq1, seq2 = job_num * 10 + 1, job_num * 10 + 2
+            with mock.patch.object(bt, "live_turn", return_value=running_job):
+                ans1 = run_batch(make_req(k, seq1, f"请 T407 处理补充-{mode}", rid))
+            self.assertFalse(ans1[0]["ok"])
+
+            if mode == "restart":
+                # Simulate crash after butler_topics.topic_send persisted opened/<seq1>.json (with data.uncertain=True)
+                # and before settle_lead_request_dispatch promoted submitting -> uncertain.
+                rpath = project_lead.inbox_dir(self.state, PID_A) / f"{rid}.json"
+                saved = read_object(rpath)
+                saved["dispatched"][0]["state"] = "submitting"
+                write_json(rpath, saved, ensure_ascii=False, indent=1)
+
+            if mode in ("idle", "restart", "refused"):
+                with mock.patch.object(bt, "live_turn", return_value=None):
+                    ans2 = run_batch(make_req(k, seq2, f"请 T407 处理补充-{mode}", rid))
+            else:
+                with mock.patch.object(bt, "live_turn", return_value=running_job):
+                    ans2 = run_batch(make_req(k, seq2, f"请 T407 处理补充-{mode}", rid))
+
+            upsert_job_record(self.state, k, status="done")
+            return fn.call_count, len(sent), ans2[0]
+
+        st_u, enq_u, ans_u = run_case("om_r5_unc", 9401, "uncertain")
+        self.assertEqual((st_u, enq_u), (1, 0))
+        self.assertFalse(ans_u["ok"])
+        self.assertTrue(project_lead.answer_uncertain(ans_u))
+
+        st_i, enq_i, ans_i = run_case("om_r5_idle", 9402, "idle")
+        self.assertEqual((st_i, enq_i), (1, 0))
+        self.assertFalse(ans_i["ok"])
+        self.assertTrue(project_lead.answer_uncertain(ans_i))
+
+        st_r, enq_r, ans_r = run_case("om_r5_rst", 9403, "restart")
+        self.assertEqual((st_r, enq_r), (1, 0))
+        self.assertFalse(ans_r["ok"])
+        self.assertTrue(project_lead.answer_uncertain(ans_r))
+
+        st_ref, enq_ref, ans_ref = run_case("om_r5_ref", 9404, "refused")
+        self.assertEqual((st_ref, enq_ref), (1, 1))
+        self.assertTrue(ans_ref["ok"])
+
+    def test_late_dedup_preserves_ids_punctuation_actions_and_prefers_work_id(self):
+        # Regression for T159 #9071 (test_review & test_id) + traceable work_id priority:
+        # 1. Incremental/action change ("批次甲" -> "批次甲的独立复审") must dispatch separately (2 enqueues).
+        # 2. Identifier punctuation ("批次 A-1" -> "批次 A1") must dispatch separately (2 enqueues).
+        # 3. Prefix numbers ("第1批" -> "第10批") must dispatch separately (2 enqueues).
+        # 4. Explicit traceable work_id: same work_id dedups to 1 enqueue; distinct work_ids ("A-1" vs "A1") enqueue 2.
+        from covey.core.butler_requests import Request
+
+        def run_pair(key_name: str, job_num: int, prior_text: str, new_text: str, *,
+                     prior_wid: str = "", new_wid: str = ""):
+            _, sent, _, run_batch, _ = self._real_dispatch_harness()
+            self.lead_wakes.clear()
+            ask_payload = {"ask": new_text, "why": "边界核对", "targets": ["T407"], "back": True}
+            if new_wid:
+                ask_payload["work_id"] = new_wid
+            j = self.make_turn(key_name, job_id=job_num, checkpoint={"phase": prior_text, asks.LEAD_FIELD: ask_payload})
+            project_loop.after_runner(self.logs.append, self.state, j)
+            k1 = f"lead-r5-a-{job_num}"
+            upsert_job_record(self.state, k1, status="running", topic_id=LEAD_A, job_id=job_num + 100,
+                              message_id=k1, chat_id=CHAT)
+            project_lead.state_pack(self.state, projects.read_record(self.state, PID_A), k1, full=True)
+            args1 = {"thread": "T407", "text": prior_text, **({"work_id": prior_wid} if prior_wid else {})}
+            ans1 = run_batch(Request(str(job_num * 10 + 1).zfill(32), "project_topic_send", args1, k1, time.time()))
+            self.assertTrue(ans1[0]["ok"])
+            upsert_job_record(self.state, k1, status="done")
+
+            asks.collect(self.gateway, j, self.ctx)
+            k2 = self.lead_wakes[0][1]
+            upsert_job_record(self.state, k2, status="running")
+            pack2 = project_lead.state_pack(self.state, projects.read_record(self.state, PID_A), k2, full=True)
+            self.assertIn(new_text, pack2)
+            rid = project_lead.lead_receipt_id(key_name)
+            args2 = {"thread": "T407", "text": new_text, "request_id": rid,
+                     **({"work_id": new_wid} if new_wid else {})}
+            ans2 = run_batch(Request(str(job_num * 10 + 2).zfill(32), "project_topic_send", args2, k2, time.time()))
+            upsert_job_record(self.state, k2, status="done")
+            return len(sent), ans2[0]
+
+        enq_review, ans_review = run_pair("om_r5_rev", 9411, "请 T407 处理批次甲", "请 T407 处理批次甲的独立复审")
+        self.assertEqual(enq_review, 2)
+        self.assertTrue(ans_review["ok"])
+
+        enq_id, ans_id = run_pair("om_r5_id", 9412, "请 T407 处理批次 A-1", "请 T407 处理批次 A1")
+        self.assertEqual(enq_id, 2)
+        self.assertTrue(ans_id["ok"])
+
+        enq_prefix, ans_prefix = run_pair("om_r5_pfx", 9413, "请 T407 处理第1批", "请 T407 处理第10批")
+        self.assertEqual(enq_prefix, 2)
+        self.assertTrue(ans_prefix["ok"])
+
+        enq_wid_same, ans_wid_same = run_pair(
+            "om_r5_widsame", 9414, "先跑 A-1 初轮", "按协调请求执行 A-1 初轮",
+            prior_wid="batch:A-1", new_wid="batch:A-1",
+        )
+        self.assertEqual(enq_wid_same, 1)
+        self.assertFalse(ans_wid_same["ok"])
+
+        enq_wid_diff, ans_wid_diff = run_pair(
+            "om_r5_widdiff", 9415, "处理批次 A-1", "处理批次 A1",
+            prior_wid="batch:A-1", new_wid="batch:A1",
+        )
+        self.assertEqual(enq_wid_diff, 2)
+        self.assertTrue(ans_wid_diff["ok"])
+
     def test_crash_after_lead_write_before_merge_recovers_to_single_claimable_receipt(self):
         # Regression for T159 #9017 (test_crash): crash between add_receipt and supersede_thread_ends must leave only
         # one claimable receipt both after restart recovery and even if take_receipts runs before recovery.

@@ -225,11 +225,13 @@ def _wanted_item(raw) -> dict | None:
     if not ask:
         return None
     targets = _parse_targets(raw.get("targets") if raw.get("targets") is not None else raw.get("target"))
+    work_id = str(raw.get("work_id") or raw.get("item_id") or "").strip()[:128]
     return {
         "ask": cut(ask, ASK_CHARS),
         "why": cut(" ".join(str(raw.get("why") or "").split()), WHY_CHARS),
         **({"back": True} if raw.get("back") is True else {}),
         **({"targets": targets} if targets else {}),
+        **({"work_id": work_id} if work_id else {}),
     }
 
 
@@ -865,6 +867,7 @@ def _deliver_to_lead(gateway, job, ctx, record, path, mine, proj, chosen, rid, r
                                 source_message_id=said_id, targets=target_ids,
                                 back=bool(chosen.get("back") and turn_source.enabled()),
                                 ask=chosen["ask"], owner_words=words,
+                                work_id=str(chosen.get("work_id") or ""),
                             )
                             project_lead.attach_late_lead_context(
                                 state, pid, str(claimed.get("id") or ""),
@@ -877,6 +880,7 @@ def _deliver_to_lead(gateway, job, ctx, record, path, mine, proj, chosen, rid, r
                                 source_message_id=said_id, targets=target_ids,
                                 back=bool(chosen.get("back") and turn_source.enabled()),
                                 ask=chosen["ask"], owner_words=words,
+                                work_id=str(chosen.get("work_id") or ""),
                             )
                         project_lead.supersede_thread_ends(state, pid, key, rid)
                     except Exception as exc:  # noqa: BLE001 - uncertain local write must not double-deliver to butler

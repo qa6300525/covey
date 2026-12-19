@@ -542,6 +542,7 @@ def project_topic_send(env, request):
     expected_mid = "main-" + butler_topics.request_token(send_req)
     lead_job_key = str(request.job_key or "")
     chosen_rid = str(chosen_req.get("id") or "") if chosen_req is not None else ""
+    work_id = str(request.args.get("work_id") or (chosen_req.get("work_id") if chosen_req else "") or "").strip()
 
     if chosen_req is not None:
         # 1. Reconcile any prior intent/dispatch of this exact lead_request to this target (AGENTS rule 1).
@@ -558,7 +559,7 @@ def project_topic_send(env, request):
                         state, pid, chosen_rid, topic, lead_job_key,
                         message_id=str((prev_entry or {}).get("message_id") or ""),
                         text=call_text, prior_ended=int((prev_entry or {}).get("prior_ended") or 0),
-                        back_linked=True,
+                        back_linked=True, work_id=work_id,
                     )
                 except OSError:
                     pass
@@ -573,11 +574,12 @@ def project_topic_send(env, request):
             )
 
         # 2. If this is a late lead_request after a claimed thread_end of the same source job, check whether the
-        #    same work was already dispatched via that thread_end; if so, only supplement hand_back without re-enqueuing.
+        #    exact same work was already dispatched via that thread_end; if so, only supplement hand_back without re-enqueuing.
         src_job_key = str(chosen_req.get("source_job_key") or "")
         if src_job_key and chosen_req.get("late_after_claimed_by"):
             prior_src_state, prior_src_entry = project_lead.find_prior_source_dispatch(
                 state, pid, src_job_key, topic, call_text, str(chosen_req.get("ask") or ""),
+                call_work_id=work_id,
             )
             if prior_src_state == "done":
                 back_note = ""
@@ -592,7 +594,7 @@ def project_topic_send(env, request):
                         request_call_id=str(request.id),
                         message_id=str((prior_src_entry or {}).get("message_id") or ""),
                         text=call_text, prior_ended=int((prior_src_entry or {}).get("prior_ended") or 0),
-                        back_linked=bool(back_note),
+                        back_linked=bool(back_note), work_id=work_id,
                     )
                 except OSError:
                     pass
@@ -611,6 +613,7 @@ def project_topic_send(env, request):
         blk_state, _ = project_lead.begin_lead_request_dispatch(
             state, pid, chosen_rid, topic, lead_job_key,
             request_call_id=str(request.id), message_id=expected_mid, text=call_text, prior_ended=prior_ended,
+            work_id=work_id,
         )
         if blk_state == "done":
             return reply(False, f"未重复派活：协调请求 {chosen_rid} 已向 {target_label} 派过任务，无需重发。")
@@ -622,7 +625,7 @@ def project_topic_send(env, request):
             )
 
     # Also record submitting intent on any thread_end receipts taken by this turn so a late lead_request of the same
-    # source job can accurately detect whether the same work was already dispatched via thread_end.
+    # source job can accurately detect whether the exact same work was already dispatched via thread_end.
     taken_te_ids = [
         str(item.get("id") or "") for item in project_lead.taken_receipts(state, pid, lead_job_key)
         if item.get("kind") == "thread_end" and item.get("source_job_key") and item.get("id")
@@ -631,6 +634,7 @@ def project_topic_send(env, request):
         project_lead.begin_thread_end_dispatch(
             state, pid, taken_te_ids, topic, lead_job_key,
             request_call_id=str(request.id), message_id=expected_mid, text=call_text, prior_ended=prior_ended,
+            work_id=work_id,
         )
 
     try:
@@ -660,7 +664,7 @@ def project_topic_send(env, request):
                 project_lead.record_lead_request_dispatch(
                     state, pid, chosen_rid, topic, lead_job_key,
                     request_call_id=str(request.id), message_id=expected_mid, text=call_text,
-                    prior_ended=prior_ended, back_linked=bool(back_note),
+                    prior_ended=prior_ended, back_linked=bool(back_note), work_id=work_id,
                 )
             except OSError as exc:
                 # The pre-dispatch submitting intent remains persisted on disk with expected_mid so any retry reconciles
@@ -675,7 +679,7 @@ def project_topic_send(env, request):
             answer = {**answer, "text": butler_topics.joined(answer["text"], back_note)}
         answer = files_left(env, request, answer)
     else:
-        is_uncertain = bool(answer.get("uncertain"))
+        is_uncertain = project_lead.answer_uncertain(answer)
         if chosen_req is not None:
             project_lead.settle_lead_request_dispatch(
                 state, pid, chosen_rid, topic, request_call_id=str(request.id), message_id=expected_mid,

@@ -372,6 +372,7 @@ def _receipt_fields(
     owner_words="",
     merged_into="",
     late_after_claimed_by="",
+    work_id="",
 ):
     affected = [str(x)[:16] for x in checklist_affected if x]
     target_ids = [str(x)[:64] for x in targets if isinstance(x, str) and x.strip()]
@@ -389,6 +390,7 @@ def _receipt_fields(
         **({"owner_words": " ".join(str(owner_words or "").split())[:200]} if owner_words else {}),
         **({"merged_into": str(merged_into)[:64]} if merged_into else {}),
         **({"late_after_claimed_by": str(late_after_claimed_by)[:128]} if late_after_claimed_by else {}),
+        **({"work_id": str(work_id).strip()[:128]} if str(work_id or "").strip() else {}),
     }
     return extra
 
@@ -523,29 +525,56 @@ def mark_lead_request_late(state_dir, project_id, lead_rid, claimer, *, text: st
             write_json(path, fresh, ensure_ascii=False, indent=1)
 
 
-def _norm_work_text(text: str) -> str:
-    return re.sub(r"[\s，。、；：！？,.!?;:\"'「」『』（）()【】\[\]-]+", "", str(text or "")).lower()
+def answer_uncertain(answer) -> bool:
+    """Unified check for whether a tool answer (live or persisted in ``opened/<id>.json``) reports an uncertain
+    delivery outcome. Reads both ``butler_env.reply``'s canonical ``answer['data']['uncertain']`` and any legacy or
+    mock top-level ``answer['uncertain']``."""
+    if not isinstance(answer, dict):
+        return False
+    if answer.get("uncertain") is True:
+        return True
+    data = answer.get("data")
+    return isinstance(data, dict) and data.get("uncertain") is True
 
 
-def same_dispatch_work(prior_text: str, call_text: str, ask_text: str = "") -> bool:
-    """Whether a late ``lead_request`` dispatch repeats the same work already dispatched via ``thread_end``
-    for the same ``source_job_key`` to the same target topic, without swallowing genuinely different work."""
-    p = _norm_work_text(prior_text)
-    c = _norm_work_text(call_text)
+def canonical_work_key(text: str) -> str:
+    """Traceable canonical key for a dispatched work item: preserves identifier punctuation (e.g. ``A-1`` vs ``A1``),
+    action words and incremental scope (e.g. ``独立复审``); only collapses whitespace and trims trailing sentence-ending
+    punctuation, never matching by substring inclusion."""
+    return " ".join(str(text or "").split()).rstrip("。！？!?;；")
+
+
+def same_dispatch_work(
+    prior_text: str,
+    call_text: str,
+    ask_text: str = "",
+    *,
+    prior_work_id: str = "",
+    call_work_id: str = "",
+) -> bool:
+    """Whether a late ``lead_request`` dispatch repeats the EXACT same work already dispatched via ``thread_end``
+    for the same ``(source_job_key, topic_id)``.
+    1. Prefers explicit traceable ``work_id`` when both carry one (verbatim match, preserving ``-``/punctuation).
+    2. Otherwise requires exact canonical equality (``canonical_work_key``), never using substring inclusion so
+       incremental/review tasks (``批次甲`` vs ``批次甲的独立复审``) and distinct IDs (``A-1`` vs ``A1``) stay separate."""
+    pw = str(prior_work_id or "").strip()
+    cw = str(call_work_id or "").strip()
+    if pw and cw:
+        return pw == cw
+    p = canonical_work_key(prior_text)
+    c = canonical_work_key(call_text)
     if not p or not c:
         return False
-    if p == c or (len(p) >= 6 and len(c) >= 6 and (p in c or c in p)):
+    if p == c:
         return True
-    a = _norm_work_text(ask_text)
-    if a and len(a) >= 6 and (a == p or a in p) and (a == c or a in c):
-        return True
-    return False
+    a = canonical_work_key(ask_text)
+    return bool(a) and p == a and c == a
 
 
 def _reconcile_dispatch_entry(state_dir, entry: dict) -> tuple[str, bool]:
     """Reconcile one ``dispatched`` entry's persisted state against actual disk state (job record / opened tool record).
     Returns ``(effective_state, mutated)`` where ``effective_state`` is one of ``''`` (clean refusal, safe to clear),
-    ``'done'`` (confirmed enqueued), or ``'uncertain'`` (never blind-resend)."""
+    ``'done'`` (confirmed delivered/enqueued), or ``'uncertain'`` (never blind-resend)."""
     st = str(entry.get("state") or "done")
     if st == "done":
         return "done", False
@@ -563,7 +592,7 @@ def _reconcile_dispatch_entry(state_dir, entry: dict) -> tuple[str, bool]:
                 entry["state"] = "done"
                 entry["reconciled_at"] = time.time()
                 return "done", True
-            if ans.get("ok") is False and not ans.get("uncertain"):
+            if ans.get("ok") is False and not answer_uncertain(ans):
                 return "", True
     if st != "uncertain":
         entry["state"] = "uncertain"
@@ -625,7 +654,7 @@ def reconcile_lead_request_dispatch(state_dir, project_id, lead_rid, topic_id) -
 
 def begin_lead_request_dispatch(
     state_dir, project_id, lead_rid, topic_id, lead_job_key,
-    *, request_call_id: str = "", message_id: str = "", text: str = "", prior_ended: int = 0,
+    *, request_call_id: str = "", message_id: str = "", text: str = "", prior_ended: int = 0, work_id: str = "",
 ) -> tuple[str, dict | None]:
     """Atomically reconcile and persist a ``submitting`` pre-dispatch intent on ``lead_rid`` for ``topic_id`` BEFORE
     calling ``topic_send`` (AGENTS rule 1: persist intent under record lock, send outside lock).
@@ -660,12 +689,15 @@ def begin_lead_request_dispatch(
             fresh["dispatched"] = kept
             write_json(path, fresh, ensure_ascii=False, indent=1)
             return blocked_state, blocked_entry
+        wid = str(work_id or fresh.get("work_id") or "").strip()[:128]
         kept.append({
             "topic_id": target,
             "job_key": str(lead_job_key or ""),
             "request_call_id": str(request_call_id or ""),
             "message_id": str(message_id or ""),
             "text": cut(str(text or ""), 200),
+            "work_key": canonical_work_key(text)[:200],
+            **({"work_id": wid} if wid else {}),
             "prior_ended": int(prior_ended or 0),
             "state": "submitting",
             "at": time.time(),
@@ -678,7 +710,7 @@ def begin_lead_request_dispatch(
 def record_lead_request_dispatch(
     state_dir, project_id, lead_rid, topic_id, lead_job_key,
     *, request_call_id: str = "", message_id: str = "", text: str = "", prior_ended: int = 0,
-    back_linked: bool = False,
+    back_linked: bool = False, work_id: str = "",
 ) -> None:
     """Finalize (or record) that ``lead_rid`` has been dispatched to ``topic_id`` by ``lead_job_key``."""
     rid = str(lead_rid or "").strip()
@@ -694,6 +726,7 @@ def record_lead_request_dispatch(
             return
         rows = fresh.get("dispatched")
         rows = fresh["dispatched"] = rows if isinstance(rows, list) else []
+        wid = str(work_id or fresh.get("work_id") or "").strip()[:128]
         existing = next(
             (r for r in rows if isinstance(r, dict) and str(r.get("topic_id") or "") == target
              and (not request_call_id or str(r.get("request_call_id") or "") in ("", str(request_call_id)))),
@@ -705,6 +738,9 @@ def record_lead_request_dispatch(
                 existing["message_id"] = str(message_id)
             if text and not existing.get("text"):
                 existing["text"] = cut(str(text), 200)
+                existing["work_key"] = canonical_work_key(text)[:200]
+            if wid and not existing.get("work_id"):
+                existing["work_id"] = wid
             if back_linked:
                 existing["back_linked"] = True
             existing["done_at"] = time.time()
@@ -715,6 +751,8 @@ def record_lead_request_dispatch(
                 "request_call_id": str(request_call_id or ""),
                 "message_id": str(message_id or ""),
                 "text": cut(str(text or ""), 200),
+                "work_key": canonical_work_key(text)[:200],
+                **({"work_id": wid} if wid else {}),
                 "prior_ended": int(prior_ended or 0),
                 "state": "done",
                 **({"back_linked": True} if back_linked else {}),
@@ -765,13 +803,14 @@ def settle_lead_request_dispatch(
 
 def begin_thread_end_dispatch(
     state_dir, project_id, receipt_ids: list[str], topic_id, lead_job_key,
-    *, request_call_id: str = "", message_id: str = "", text: str = "", prior_ended: int = 0,
+    *, request_call_id: str = "", message_id: str = "", text: str = "", prior_ended: int = 0, work_id: str = "",
 ) -> None:
     """Persist a ``submitting`` dispatch record on ``thread_end`` receipt(s) claimed by ``lead_job_key`` so a late
     ``lead_request`` of the same ``source_job_key`` knows what work was already dispatched to ``topic_id``."""
     target = str(topic_id or "").strip()
     if not target or not receipt_ids:
         return
+    wid = str(work_id or "").strip()[:128]
     for rid in receipt_ids:
         if not rid:
             continue
@@ -793,6 +832,8 @@ def begin_thread_end_dispatch(
                 "request_call_id": str(request_call_id or ""),
                 "message_id": str(message_id or ""),
                 "text": cut(str(text or ""), 200),
+                "work_key": canonical_work_key(text)[:200],
+                **({"work_id": wid} if wid else {}),
                 "prior_ended": int(prior_ended or 0),
                 "state": "submitting",
                 "at": time.time(),
@@ -844,11 +885,12 @@ def settle_thread_end_dispatch(
 
 def find_prior_source_dispatch(
     state_dir, project_id, source_job_key: str, topic_id: str, call_text: str, ask_text: str = "",
+    *, call_work_id: str = "",
 ) -> tuple[str, dict | None]:
-    """Check whether a claimed ``thread_end`` receipt of ``source_job_key`` already dispatched the SAME work
+    """Check whether a claimed ``thread_end`` receipt of ``source_job_key`` already dispatched the EXACT SAME work
     (``same_dispatch_work``) to ``topic_id``, reconciling any ``submitting`` entry against disk state.
     Returns ``(state, entry)`` if matched (``'done'`` or ``'uncertain'``), else ``('', None)`` so genuinely
-    different work to the same target is still dispatched."""
+    different work (distinct identifiers, actions, or review/incremental requests) is still dispatched."""
     skey = str(source_job_key or "").strip()
     target = str(topic_id or "").strip()
     if not skey or not target:
@@ -881,7 +923,10 @@ def find_prior_source_dispatch(
                     dirty = True
                     continue
                 kept.append(row)
-                if same_dispatch_work(str(row.get("text") or ""), call_text, ask_text):
+                if same_dispatch_work(
+                    str(row.get("work_key") or row.get("text") or ""), call_text, ask_text,
+                    prior_work_id=str(row.get("work_id") or ""), call_work_id=call_work_id,
+                ):
                     if not matched_state or eff == "done":
                         matched_state, matched_entry = eff, dict(row)
             if dirty:
