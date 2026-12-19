@@ -300,7 +300,14 @@ class AutoRetryTest(UnifiedCase):
         cases = (('rateLimitExceeded', 'PRIVATE', 'rate_limited'), ('usageLimitExceeded', 'PRIVATE', 'rate_limited'),
                  ('serverOverloaded', 'PRIVATE', 'server_fault'),
                  ({'responseStreamDisconnected': {'httpStatusCode': None}}, 'PRIVATE', 'server_fault'),
+                 # Codex's own retries of a dropped stream ran out (codex-cli 0.177.3 says "other").
+                 ('other', 'stream disconnected before completion: upstream stream ended early', 'server_fault'),
                  # Never retried: each fails as what it is, not as an error of the Bridge's.
+                 ('other', 'Incomplete response returned, reason: max_output_tokens', 'root_failed'),
+                 ('other', 'stream disconnected before completion: Incomplete response returned, reason: content_filter',
+                  'root_failed'),
+                 ({'other': {'httpStatusCode': 400}},
+                  'stream disconnected before completion: upstream stream ended early', 'root_failed'),
                  ('unauthorized', 'PRIVATE', 'authentication_error'), ('modelNotFound', 'PRIVATE', 'model_unavailable'),
                  ('badRequest', 'PRIVATE', 'root_failed'), ('cyberPolicy', 'PRIVATE', 'policy_refusal'),
                  ('other', 'Invalid prompt: your prompt was flagged as potentially violating our usage policy.',

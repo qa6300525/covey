@@ -36,6 +36,13 @@ SPENT = re.compile(r"quota exceeded|billing details|insufficient_quota|upgrade t
 POLICY = frozenset({"cyberpolicy", "biopolicy", "misalignmentpolicyviolation", "invalidprompt"})
 REFUSED = re.compile(r"\binvalid prompt\b|flagged as potentially violating", re.I)
 MISSING_MODEL = frozenset({"modelnotfound"})  # The model is not this account's (or no longer anyone's).
+# Codex's own retries of a dropped stream ran out: codex-cli 0.177.3 ends the turn with codexErrorInfo "other" (the
+# responseStreamDisconnected variant is only on the willRetry errors before it) and these words before what broke
+# ("… : upstream stream ended early", "… : stream closed before response.completed", "… : Transport error: network
+# error: …"). The same passing fault the variant would have said, unless the words say the answer was cut short or blocked
+# for its content: those come back the same on a retry.
+DISCONNECTED = re.compile(r"^stream disconnected before completion\b", re.I)
+KEPT = re.compile(r"incomplete response|prohibited.?content|content.?filter", re.I)
 LOGGED_CHARS = 400  # Of the error's own words, for the run's log (``backend_failure``) only.
 REGION_RE = re.compile(
     r"location is not supported|region.{0,24}not supported|country.{0,24}not supported|unsupported_country_region",
@@ -45,7 +52,7 @@ RATE_RE = re.compile(r"\b429\b|rate.?limit|too many requests|resource.?exhausted
 FAULT_MSG_RE = re.compile(
     r"\b50[0234]\b|\b529\b|service unavailable|temporarily unavailable|overloaded|bad gateway|gateway time-?out|"
     r"internal server error|high demand|upstream.{0,30}(?:unavailable|error|timeout)|connection reset|broken pipe|"
-    r"unexpected eof|stream disconnected|error sending request|reading openai'?s stream failed|closed the stream|"
+    r"unexpected eof|error sending request|reading openai'?s stream failed|closed the stream|"
     r"\bstream closed\b",
     re.I,
 )
@@ -145,9 +152,14 @@ def codex_failure_code(error, *, last_retry_code=""):
         return "authentication_error"
     if RATE_RE.search(message):
         return "rate_limited"
-    if FAULT_MSG_RE.search(message):
-        return "server_fault"
-    if last_retry_code in model_health.FAILOVER_CODES:
+    if KEPT.search(message):
+        return "root_failed"
+    # Message-based transient fault classification applies only when codexErrorInfo is absent/"other", HTTP status is
+    # absent or 5xx (never 4xx), and the words are not an incomplete/content-filtered response (KEPT).
+    if (name in ("", "other") and (status is None or status in FAULT_STATUSES)
+            and (DISCONNECTED.search(message) or FAULT_MSG_RE.search(message))):
+        return account_fault(message) or "server_fault"
+    if name in ("", "other") and (status is None or status in FAULT_STATUSES) and last_retry_code in model_health.FAILOVER_CODES:
         return last_retry_code
     return "root_failed"
 

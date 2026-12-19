@@ -80,6 +80,39 @@ class CodexVerifiedReplyTests(CodexRunCase):
             ({"message": SECRET, "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 502}}}, "server_fault"),
             ({"message": SECRET, "codexErrorInfo": {"responseTooManyFailedAttempts": {"httpStatusCode": 529}}},
              "server_fault"),
+            # Codex's own retries of a dropped stream ran out: codex-cli 0.177.3 says "other" with these words (replayed
+            # from a loopback upstream that broke off with response.failed, a clean close and a reset).
+            *[({"message": "stream disconnected before completion: " + cause, "codexErrorInfo": "other"}, "server_fault")
+              for cause in ("upstream stream ended early", "stream closed before response.completed",
+                            "Transport error: network error: error decoding response body")],
+            ({"message": "stream disconnected before completion: idle timeout waiting for SSE"}, "server_fault"),
+            ({"message": "stream disconnected before completion: upstream stream ended early",
+              "codexErrorInfo": {"other": {"httpStatusCode": 502}}}, "server_fault"),
+            # But not an answer cut short or blocked for its content, a status that refused the request, another
+            # variant, or the account's words: those are what they were.
+            ({"message": "Incomplete response returned, reason: max_output_tokens", "codexErrorInfo": "other"},
+             "root_failed"),
+            ({"message": "Request blocked due to prohibited content guidelines", "codexErrorInfo": "other"},
+             "root_failed"),
+            ({"message": "stream disconnected before completion: Request blocked due to prohibited content guidelines",
+              "codexErrorInfo": "other"}, "root_failed"),
+            ({"message": "stream disconnected before completion: Incomplete response returned, reason: content_filter",
+              "codexErrorInfo": "other"}, "root_failed"),
+            ({"message": "stream disconnected before completion: upstream stream ended early",
+              "codexErrorInfo": {"other": {"httpStatusCode": 400}}}, "root_failed"),
+            ({"message": "stream disconnected before completion: upstream stream ended early",
+              "codexErrorInfo": "badRequest"}, "root_failed"),
+            ({"message": "stream disconnected before completion: Invalid prompt: your prompt was flagged as potentially "
+                         "violating our usage policy.", "codexErrorInfo": "other"}, "policy_refusal"),
+            ({"message": "stream disconnected before completion: could not authenticate this account; sign in again",
+              "codexErrorInfo": "other"}, "authentication_error"),
+            ({"message": "stream disconnected before completion: insufficient_quota", "codexErrorInfo": "other"},
+             "quota_exhausted"),
+            ({"message": "an answer that says stream disconnected before completion: " + SECRET, "codexErrorInfo": "other"},
+             "root_failed"),
+            # A 5xx whose words are the account's is not a passing fault (T784).
+            ({"message": "502: could not authenticate this account; sign in again",
+              "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 502}}}, "authentication_error"),
             # Any other status is the request refused: never retried.
             ({"message": SECRET, "codexErrorInfo": {"httpConnectionFailed": {"httpStatusCode": 400}}}, "transport_error"),
             ({"message": SECRET, "codexErrorInfo": {"responseStreamConnectionFailed": {"httpStatusCode": 404}}},
