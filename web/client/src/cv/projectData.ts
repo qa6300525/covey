@@ -283,6 +283,64 @@ export function isJumpNextWaitingShortcut(
   return e.key.toLowerCase() === 'j' || e.code === 'KeyJ';
 }
 
+/** 侧栏「等你」区默认展示条数（同置顶区 PIN_SHOWN = 5，绝不只折 1 条） */
+export const WAITING_SHOWN = 5;
+
+/** 侧栏「等你」区画几行：不超过 WAITING_SHOWN + 1 个全画，否则画 WAITING_SHOWN 个、其余折叠 */
+export const waitingShown = (total: number, open: boolean): number =>
+  (open || total <= WAITING_SHOWN + 1 ? total : WAITING_SHOWN);
+
+/**
+ * 汇总电脑侧栏「等你」区条目（W51 FEAT-030）：
+ * 直接复用 orderedWaitingTopics（同源 asks.waiting / snap.asks.waiting_keys），
+ * 与 Ctrl/⌘+Shift+J 顺延顺序严格一致；无等答项时返回空数组（零占位）。
+ */
+export function selectSideWaitingTopics(
+  snap: Pick<SnapshotResponse, 'topics' | 'projects' | 'questions' | 'asks'>,
+  now: number,
+): SnapshotTopic[] {
+  return orderedWaitingTopics(snap, now);
+}
+
+/**
+ * 收起窄轨最上方的活跃话题（最多 limit 个，默认 12）：
+ * 按 等你（waiting，优先按 waitingOrder 即 waiting_keys 顺序）→ 停住/可能卡住 → 在做/其余热话题 分档，
+ * 同档按 T 号倒序，避免低号等待话题被高号在做话题挤出前 12。
+ */
+export function selectMiniHotTopics(
+  topics: readonly SnapshotTopic[],
+  isHot: (t: SnapshotTopic) => boolean,
+  opts: {
+    waitingKeys: ReadonlySet<string>;
+    waitingOrder?: ReadonlyMap<string, number>;
+    stoppedKeys: ReadonlySet<string>;
+    limit?: number;
+  },
+): SnapshotTopic[] {
+  const limit: number = opts.limit ?? 12;
+  const rankOf = (t: SnapshotTopic): number => {
+    if (opts.waitingKeys.has(t.key) || isWaiting(t)) return 0;
+    const tone: ToneKey = toneOf(t);
+    if (opts.stoppedKeys.has(t.key) || tone === 'stopped' || tone === 'stuck') return 1;
+    return 2;
+  };
+  const picked: SnapshotTopic[] = topics.filter(
+    (t: SnapshotTopic) => !t.archived && (opts.waitingKeys.has(t.key) || isHot(t)),
+  );
+  picked.sort((a: SnapshotTopic, b: SnapshotTopic) => {
+    const ra: number = rankOf(a);
+    const rb: number = rankOf(b);
+    if (ra !== rb) return ra - rb;
+    if (ra === 0 && opts.waitingOrder) {
+      const oa: number = opts.waitingOrder.get(a.key) ?? Number.MAX_SAFE_INTEGER;
+      const ob: number = opts.waitingOrder.get(b.key) ?? Number.MAX_SAFE_INTEGER;
+      if (oa !== ob) return oa - ob;
+    }
+    return byNumberDesc(a, b);
+  });
+  return picked.slice(0, limit);
+}
+
 export function leadOf(snap: SnapshotResponse, p: SnapshotProject): SnapshotTopic | undefined {
   return (
     snap.topics.find((t: SnapshotTopic) => t.kind === 'lead' && t.key === p.lead_topic_key) ??

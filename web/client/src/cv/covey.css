@@ -1190,6 +1190,11 @@ a.rtl-nm:hover span:last-child{color:var(--accent-t)}
 .cv .a-side .a-more{display:flex;align-items:center;gap:8px;padding-left:8px}
 .cv .a-side.mini .a-tlogo .a-tbadge{min-width:0;padding:0 3px;font-size:9.5px}
 .cv .a-side .sidelink{font-size:12px;font-weight:500}
+.cv .a-side .a-waiting{padding-bottom:6px;margin-bottom:6px;border-bottom:1px solid var(--line)}
+.cv .a-side .a-wait-hl{display:inline-flex;align-items:center;gap:6px;color:var(--wait)}
+.cv .a-side .a-wait-hl .dot{width:7px;height:7px}
+.cv .a-side .a-tlogo-role{position:relative;display:inline-flex;align-items:center;justify-content:center}
+.cv .a-side .a-tlogo-role .dot{position:absolute;right:-3px;bottom:-3px;width:7px;height:7px;margin:0;box-shadow:0 0 0 2px var(--side)}
 .cv .a-side .a-pins{margin-bottom:6px}
 .cv .a-side .ss-h{text-decoration:none}
 .cv .a-side .ss-h>b{font:600 11px/18px var(--mono);color:var(--t3);letter-spacing:0}

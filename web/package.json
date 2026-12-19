@@ -80,6 +80,7 @@
     "test:b5-memory-health": "node --import ./scripts/alias.mjs --test scripts/b5-memory-health.test.mjs",
     "test:b1-stuck-web": "node --import ./scripts/alias.mjs --test scripts/b1-stuck-web.test.mjs",
     "test:up04-failure-web": "node --import ./scripts/alias.mjs --test scripts/up04-failure-web.test.mjs",
+    "test:w51-w4": "node --import ./scripts/alias.mjs --test scripts/question-keyboard-waiting-w51.test.mjs",
     "test:council": "npm run build:selfhost:server && node --test scripts/council-contract.test.mjs",
     "test:topic-title": "npm run build:selfhost:server && node --test scripts/topic-title-contract.test.mjs",
     "test:inbox-lookback": "npm run build:selfhost:server && node --test scripts/inbox-lookback.test.mjs",

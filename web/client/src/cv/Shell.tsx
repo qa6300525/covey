@@ -43,7 +43,7 @@ import { notePath } from './navBack';
 import { useKeyboardFit, useNoZoom, usePageMotion } from './pageMotion';
 import { BADGE_STYLES, computeThemePopLayout, PALETTES, paletteMeta, type ThemePopLayout } from './palettes';
 import { listTone } from './topicText';
-import { askNumbers, asks, askSum, isJumpNextWaitingShortcut, nextWaitingTopic, projectGroups, haltWords, isEarlierProject, isHalted, isMainLaneProject, isPinnedProject, ordinaryProject, QUIET_DAYS, stoppedSet, waitingTopicHref, withProjectLaneIntents, withProjectPinIntents, type Asks, type ProjectLaneIntent, type ProjectPinIntent } from './projectData';
+import { askNumbers, asks, askSum, isJumpNextWaitingShortcut, nextWaitingTopic, projectGroups, haltWords, isEarlierProject, isHalted, isMainLaneProject, isPinnedProject, ordinaryProject, QUIET_DAYS, selectMiniHotTopics, selectSideWaitingTopics, stoppedSet, waitingShown, waitingTopicHref, withProjectLaneIntents, withProjectPinIntents, type Asks, type ProjectLaneIntent, type ProjectPinIntent } from './projectData';
 import { isEditableTarget, isModalOrPopoverOpen, watchPopDismiss } from './questionForm';
 import { ProjectMoveConfirm, TopicDragOn, TopicMoveOn, topicDragProps, useJoinDrop } from './ProjectJoin';
 import { isEndedProject, joinable, movable } from './joinPlan';
@@ -82,9 +82,9 @@ const LogoSpace: React.FC = () => <span className="a-tlogo a-tspace" aria-hidden
 /** 侧栏里一个话题：一行一条。最近话题能有几百行、快照两秒一刷：没变的话题（快照里同一个对象）不重画 */
 /** pin：行尾悬停（或键盘停到）露出图钉，置顶、取消置顶（v59，PinBits.tsx）；bright：置顶区里的行，静着、做完的也不发灰（长期话题静着是常态） */
 const TopicRow = React.memo(function TopicRow({
-  t, active, stopped, mini, pin, bright, dragMove = true, onArchive, onRename,
+  t, active, stopped, waiting, mini, pin, bright, dragMove = true, onArchive, onRename,
 }: {
-  t: SnapshotTopic; active: boolean; stopped?: boolean; mini?: boolean; pin?: boolean; bright?: boolean; dragMove?: boolean;
+  t: SnapshotTopic; active: boolean; stopped?: boolean; waiting?: boolean; mini?: boolean; pin?: boolean; bright?: boolean; dragMove?: boolean;
   onArchive?: (t: SnapshotTopic, archived: boolean) => void;
   onRename?: (t: SnapshotTopic, title: string) => void;
 }) {
@@ -92,7 +92,7 @@ const TopicRow = React.memo(function TopicRow({
   const loc = useLocation();
   const dragOn: boolean = React.useContext(TopicDragOn);
   const moveOn: boolean = React.useContext(TopicMoveOn);
-  const tn: ToneKey = stopped ? 'stopped' : listTone(t);
+  const tn: ToneKey = waiting ? 'waiting' : stopped ? 'stopped' : listTone(t);
   const name: string = `${t.number ? `T${t.number} ` : ''}${t.title}`;
   const subs = t.subagents ?? [];
   const activeSubId: string = subs.find((s) => loc.pathname === `/subagents/${encodeURIComponent(s.thread_id)}`)?.thread_id ?? '';
@@ -238,6 +238,112 @@ const TopicRow = React.memo(function TopicRow({
   );
 });
 
+/** 侧栏「等你」区里管家或专项负责人的紧凑单行入口：与 TopicRow 同高对齐，点开直达管家或负责人对话 */
+const WaitingRoleRow = React.memo(function WaitingRoleRow({
+  t, project, active,
+}: {
+  t: SnapshotTopic;
+  project?: SnapshotProject;
+  active: boolean;
+}) {
+  const qc = useQueryClient();
+  const isButler: boolean = t.kind === 'butler';
+  const to: string = isButler
+    ? '/butler'
+    : project
+      ? `/projects/${encodeURIComponent(project.key)}`
+      : `/topics/${encodeURIComponent(t.key)}`;
+  const label: string = isButler ? '管家' : project ? `${project.title} · 负责人` : t.title;
+  const warm = (): void => {
+    if (isButler) prefetchRoom(qc);
+    else if (project) prefetchProjectRoom(qc, project.key);
+  };
+  return (
+    <div className="a-tpwrap a-tpw">
+      <div className={`a-tprow${active ? ' on' : ''}`}>
+        <Link
+          to={to}
+          className={`a-tp${active ? ' on' : ''}`}
+          title={`${label}（等你回复）`}
+          onMouseEnter={warm}
+          onTouchStart={warm}
+        >
+          <span className="a-tlogo a-tlogo-role">
+            <RoleAvatar name={isButler ? 'butler' : project?.avatar} />
+            <Dot tone="waiting" />
+          </span>
+          <span className="a-tt">{label}</span>
+        </Link>
+      </div>
+    </div>
+  );
+});
+
+/** 侧栏置顶上方的「等你」专属区（W51 FEAT-030）：复用 FEAT-028 同源 asks.waiting / waiting_keys 顺序；
+ *  无等待项时零占位；超过 WAITING_SHOWN + 1 条时折为“其余 N 个等你”，展开态记在这台浏览器上。 */
+const WaitingGroup: React.FC<{
+  items: readonly SnapshotTopic[];
+  projectByKey: ReadonlyMap<string, SnapshotProject>;
+  isOn: (t: SnapshotTopic) => boolean;
+  pathname: string;
+  canPinFor: (t: SnapshotTopic) => boolean;
+  endedProjects: ReadonlySet<string>;
+}> = ({ items, projectByKey, isOn, pathname, canPinFor, endedProjects }) => {
+  const [open, setOpen] = useState<boolean>(() => pref('grp.waiting', '0') === '1');
+  const n: number = waitingShown(items.length, open);
+  const toggle = (): void => {
+    setPref('grp.waiting', open ? '0' : '1');
+    setOpen(!open);
+  };
+  const previewLabel = (t: SnapshotTopic): string => {
+    if (t.kind === 'butler') return '管家';
+    if (t.kind === 'lead') return projectByKey.get(t.project_key ?? '')?.title ?? t.title;
+    return t.number ? `T${t.number}` : t.title;
+  };
+  return (
+    <div className="a-waiting" aria-label="等你" data-testid="side-waiting-group">
+      <div className="sec ss-h a-wait-h">
+        <span className="a-wait-hl">
+          <Dot tone="waiting" />
+          <span>等你</span>
+        </span>
+        <b>{items.length}</b>
+      </div>
+      {items.slice(0, n).map((t: SnapshotTopic) => {
+        if (t.kind === 'topic') {
+          return (
+            <TopicRow
+              key={t.key}
+              t={t}
+              active={isOn(t)}
+              waiting
+              pin={canPinFor(t) || isPinned(t)}
+              bright
+              dragMove={!t.project_key || !endedProjects.has(t.project_key)}
+            />
+          );
+        }
+        const project: SnapshotProject | undefined = t.project_key ? projectByKey.get(t.project_key) : undefined;
+        const active: boolean = t.kind === 'butler'
+          ? pathname === '/butler'
+          : project
+            ? pathname === `/projects/${encodeURIComponent(project.key)}`
+            : isOn(t);
+        return <WaitingRoleRow key={t.key} t={t} project={project} active={active} />;
+      })}
+      {items.length > n ? (
+        <button type="button" className="ss-more" aria-expanded={false} data-testid="side-waiting-toggle" onClick={toggle}>
+          <span>其余 {items.length - n} 个等你</span>
+          <span className="ss-ids">{items.slice(n).map(previewLabel).join('、')}</span>
+          <ChevronRight aria-hidden="true" />
+        </button>
+      ) : open && waitingShown(items.length, false) < items.length ? (
+        <button type="button" className="ss-more" aria-expanded data-testid="side-waiting-toggle" onClick={toggle}>收起</button>
+      ) : null}
+    </div>
+  );
+};
+
 /** 侧栏最上面的「置顶」（v59，T1173；主人定的：在要你处理/专项上面，一行一条）：按置顶先后，超过 PIN_SHOWN 个时其余折成“其余 N 个置顶”，
  *  展开与否记在这台浏览器上。没有置顶的话题时整块不画 */
 const PinnedGroup: React.FC<{
@@ -275,20 +381,21 @@ const PinnedGroup: React.FC<{
   );
 };
 
-/** 收起的窄条侧栏：先是等你、在做这些（最多 12 个），一条细线，再是其余置顶的话题（置顶区本身最多 10 个，已在上面的不重画） */
+/** 收起的窄条侧栏：先是等你、停住、在做这些（最多 12 个，等你优先），一条细线，再是其余置顶的话题（置顶区本身最多 10 个，已在上面的不重画） */
 const MiniTopics: React.FC<{
   hotOnes: SnapshotTopic[];
   pins: SnapshotTopic[];
   isOn: (t: SnapshotTopic) => boolean;
   stoppedKeys: ReadonlySet<string>;
-}> = ({ hotOnes, pins, isOn, stoppedKeys }) => {
+  waitingKeys: ReadonlySet<string>;
+}> = ({ hotOnes, pins, isOn, stoppedKeys, waitingKeys }) => {
   const hotKeys = new Set<string>(hotOnes.map((t: SnapshotTopic) => t.key));
   const rest: SnapshotTopic[] = pins.filter((t: SnapshotTopic) => !hotKeys.has(t.key));
   return (
     <>
-      {hotOnes.map((t: SnapshotTopic) => <TopicRow key={t.key} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} mini />)}
+      {hotOnes.map((t: SnapshotTopic) => <TopicRow key={t.key} t={t} active={isOn(t)} waiting={waitingKeys.has(t.key)} stopped={stoppedKeys.has(t.key)} mini />)}
       {rest.length && hotOnes.length ? <i className="a-minisep" aria-hidden="true" /> : null}
-      {rest.map((t: SnapshotTopic) => <TopicRow key={`pin-${t.key}`} t={t} active={isOn(t)} stopped={stoppedKeys.has(t.key)} mini />)}
+      {rest.map((t: SnapshotTopic) => <TopicRow key={`pin-${t.key}`} t={t} active={isOn(t)} waiting={waitingKeys.has(t.key)} stopped={stoppedKeys.has(t.key)} mini />)}
     </>
   );
 };
@@ -845,9 +952,20 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
       const ry: number = y.waiting || y.stopped ? 0 : y.running ? 1 : 2;
       return rx - ry || y.last - x.last || x.name.localeCompare(y.name);
     });
-    const miniHotOnes: SnapshotTopic[] = topics.filter((t: SnapshotTopic) => !t.archived && isHot(t)).slice(0, 12);
+    const projectByKey = new Map<string, SnapshotProject>(data.projects.map((p: SnapshotProject) => [p.key, p]));
+    const waitingItems: SnapshotTopic[] = selectSideWaitingTopics(data, now);
+    const waitingKeySet = new Set<string>(waitingItems.map((t: SnapshotTopic) => t.key));
+    const waitingOrder = new Map<string, number>(waitingItems.map((t: SnapshotTopic, i: number) => [t.key, i]));
+    const miniHotOnes: SnapshotTopic[] = selectMiniHotTopics(topics, isHot, {
+      waitingKeys: waitingKeySet,
+      waitingOrder,
+      stoppedKeys,
+    });
     return {
       topicByKey,
+      projectByKey,
+      waitingItems,
+      waitingKeySet,
       pins,
       logoChars,
       act,
@@ -875,7 +993,7 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
     };
   }, [data, now]);
   const {
-    topicByKey, pins, logoChars, act, stoppedKeys, running, role, commissions, taken, stewardWaitCount,
+    topicByKey, projectByKey, waitingItems, waitingKeySet, pins, logoChars, act, stoppedKeys, running, role, commissions, taken, stewardWaitCount,
     groups, live, liveMain, liveSide, old, expired, archivedTopics, looseHot, numbered, unnumbered, recentNumbered, idleNumbered, wsMap, wsGroups, miniHotOnes,
   } = derived;
   const shownN: number = Math.max(shown, looseHot.length);
@@ -1023,9 +1141,19 @@ const SidebarBody = React.memo(function SidebarBody({ data, mini, drawer, open =
             ) : null}
           </Link>
           {mini ? (
-            <MiniTopics hotOnes={miniHotOnes} pins={pins} isOn={isOn} stoppedKeys={stoppedKeys} />
+            <MiniTopics hotOnes={miniHotOnes} pins={pins} isOn={isOn} stoppedKeys={stoppedKeys} waitingKeys={waitingKeySet} />
           ) : (
             <>
+              {waitingItems.length ? (
+                <WaitingGroup
+                  items={waitingItems}
+                  projectByKey={projectByKey}
+                  isOn={isOn}
+                  pathname={loc.pathname}
+                  canPinFor={canPinFor}
+                  endedProjects={endedProjects}
+                />
+              ) : null}
               {pins.length ? <PinnedGroup pins={pins} isOn={isOn} stoppedKeys={stoppedKeys} canPinFor={canPinFor} endedProjects={endedProjects} /> : null}
               {groups.length ? (
                 <div className="sec" id="side-projects">
