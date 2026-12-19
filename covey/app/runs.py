@@ -48,8 +48,9 @@ from covey.core.butler_tracks import track_of
 from covey.core.metrics import mark
 from covey.core.proxy import brief_history, owner_turn_note
 from covey.core.redaction import topic_redaction
+from covey.core.reply_state import START_GENERATION
 from covey.core.result import ERROR_CODES, ExecutionOutcome
-from covey.core.saved_results import consume_paused_question_answer, observe_verified_reply
+from covey.core.saved_results import consume_paused_question_answer, current_generation, observe_verified_reply, run_began
 from covey.core.session_guard import claim_native_session, finish_native_session
 from covey.core.history_storage import recent_history
 from covey.core.state import epoch_seconds, read_json, read_object
@@ -739,7 +740,8 @@ class Runs:
         job.effort = fb_effort
         job.backend_retry = {}
         job.verified_reply = None
-        job.bridge_run_id = str(uuid.uuid4())
+        if not getattr(job, "verified_result_key", "") and not run_began(ctx.state_dir, job_key(job.message_id, job.job_id)):
+            job.bridge_run_id = str(uuid.uuid4())
         job.native_session_claims = set()
         if not keep_session and session_id is not None:
             session_id = None
@@ -763,7 +765,14 @@ class Runs:
 
     def _run(self, ctx: BridgeContext, job: ReplyJob, session_id: str | None, progress_callback, callbacks, prompt: str,
              system_rules: str, attachments, *, live: _Live | None = None) -> RunResult:
-        """The turn on the backend, skipping a cooling-down model or failing over in-turn without mutating ``topic.json``."""
+        """The turn on the backend, skipping a cooling-down model or failing over in-turn without mutating ``topic.json``.
+
+        Each backend invocation starts at the generation the job's saved results are at (``_at_saved_generation``): 1
+        for a job's first run, further on for a second run of the same job under the same ``bridge_run_id`` (in-turn
+        failover after an initial revocation, or a rerun of the same job), whose first run's revocation moved the store
+        on. A second run left at 1 would save its reply a generation behind the store, which refuses it, and the turn
+        would end ``storage_failed``.
+        """
         # The turn's own message alone (as _turn_message takes it: attachments and quotes included; an answer's words
         # without its card), for a session with the rules at system level: the rest of ``prompt`` is the turn's context.
         words = (job.recovery_context or {}).get("submitted_words", job.prompt_text or job.user_text)
@@ -807,10 +816,12 @@ class Runs:
                 job.session_touched = False
             else:
                 job.session_touched = True
+                run_ctx = self._at_saved_generation(ctx, job) or ctx
                 try:
                     user_message = words if live is not None and live.rules_session else None
-                    result = normalize_run_result(self.harness.backend.run(RunRequest(ctx, prompt, session_id, progress_callback,
-                        callbacks, RunInputs(job.cancel_event, job.checkpoint_path, tuple(attachments), job.bridge_run_id),
+                    result = normalize_run_result(self.harness.backend.run(RunRequest(run_ctx, prompt, session_id,
+                        progress_callback, callbacks,
+                        RunInputs(job.cancel_event, job.checkpoint_path, tuple(attachments), job.bridge_run_id),
                         system_rules, user_message=user_message)))
                 finally:
                     # The backend has closed its Harness: what the turn's commands left running (app/leftovers.py).
@@ -822,7 +833,8 @@ class Runs:
             zero_progress = (
                 getattr(job.tool_trace, "total", 0) == 0
                 and result.public_reply is None
-                and not getattr(job, "verified_result_key", "")
+                and getattr(job, "verified_reply", None) is None
+                and not getattr(job, "native_question_deferred", False)
             )
             can_failover = (
                 result.is_error
@@ -846,6 +858,9 @@ class Runs:
             candidates = self._same_harness_fallbacks(ctx, tried)
             if not candidates:
                 break
+            again = self._at_saved_generation(ctx, job)
+            if again is None:
+                break  # The retry could only end storage_failed: the original failure stands.
             fb_model, fb_entry = candidates[0]
             fb_effort = self._compatible_effort(fb_entry, ctx.effort)
             prev_model = ctx.model
@@ -867,7 +882,8 @@ class Runs:
             )
             why = model_health.error_label(fail_code)
             self.runtime.log(f"in-turn model failover job=#{job.job_id} harness={self.harness.spec.name} "
-                             f"from={prev_model} to={fb_model} code={fail_code} keep_session={keep_session}")
+                             f"from={prev_model} to={fb_model} code={fail_code} keep_session={keep_session} "
+                             f"generation={again.options[START_GENERATION]}")
             try:
                 self._bridge_note(ctx, job, f"bridge-failover-{failovers}",
                                   f"模型 {prev_model} {why}，已自动切换到 {fb_model} 重试（第 {failovers}/{MAX_IN_TURN_FAILOVERS} 次）")
@@ -875,6 +891,17 @@ class Runs:
                 logging.getLogger(__name__).warning("failover card update failed: %s", type(exc).__name__)
         self._leave_checkpoint_question(ctx, job, result)
         return result
+
+    def _at_saved_generation(self, ctx: BridgeContext, job: ReplyJob) -> BridgeContext | None:
+        """``ctx`` for a run of ``job`` that starts at the generation its saved results are at now (core/reply_state.py
+        START_GENERATION), or None, logged, when that cannot be read: a run started without it fails its first save as it
+        would have anyway."""
+        try:
+            start = current_generation(ctx, job, self.harness.spec.name)
+        except (OSError, ValueError) as exc:
+            self.runtime.log(f"saved-result generation of job=#{job.job_id} not read: {type(exc).__name__}")
+            return None
+        return dataclasses.replace(ctx, options={**ctx.options, START_GENERATION: start})
 
     def _redaction_refusal(self, ctx: BridgeContext) -> str:
         """Why the turn may not start for redaction, or '' when it may."""

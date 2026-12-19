@@ -125,6 +125,14 @@ def _generation(ctx, scope):
     return generation
 
 
+def current_generation(ctx, job, backend) -> int:
+    """The generation job's saved results are at now (1 before any), for a second run of the job to start at
+    (core/reply_state.py START_GENERATION)."""
+    scope = _scope(ctx, job, backend)
+    with _locked_results(ctx, scope["job_key"], create=True):
+        return _generation(ctx, scope)
+
+
 def observe_verified_reply(ctx, job, backend, reply):
     """None persistently advances the generation, including before any candidate."""
     scope = _scope(ctx, job, backend)
