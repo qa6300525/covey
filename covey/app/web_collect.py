@@ -913,6 +913,11 @@ class Collector:
         if live is not None:  # Its running turn's progress (core/progress.py), from the record the task monitor keeps.
             body["progress"] = turn_progress.progress(live, now=now or time.time(), history=turn_progress.turn_seconds(
                 records, exclude=live.get("job_id")))
+            live_job_id = live.get("job_id")
+            if type(live_job_id) is int and live_job_id > 0:
+                # Which task the progress is of: a stop asked of one task ends with it, though a queued one takes the topic
+                # over at once and the topic never stops being 在做 (the page keeps its 正在停… to the task it asked).
+                body["progress"]["job_id"] = live_job_id
             if live.get("status") == "cancel_requested":
                 body["progress"]["stopping"] = True  # T1130: asked to stop, not stopped yet; the page says 正在停… where it says 在做.
             ls = web_live.read_live_state(state, live)

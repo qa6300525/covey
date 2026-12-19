@@ -2368,7 +2368,7 @@ class ProgressAndAnswersTest(WebCase):
         found = self.by()[("topic", TOPIC)]["progress"]
         self.assertEqual(found, {"phase": "改卡片", "plan_done": 2, "plan_total": 3, "last_activity_at": int(T0 - 120),
                                  "last_activity": "在跑测试", "eta_seconds": 600, "slow_step": None,
-                                 "maybe_stuck": False})
+                                 "maybe_stuck": False, "job_id": 7})
         self.assertEqual(self.sync.push_once(T0 + 1), 0)  # To the minute: not pushed again a second later.
         write_job(self.state, f"k-{TOPIC[:4]}", status="done")
         self.sync.collector.touch(TOPIC)

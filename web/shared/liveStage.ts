@@ -309,3 +309,28 @@ export function evaluateLongWait(input: {
 
   return { severity: 'none', text: '', showActions: false, showDiagnose: false };
 }
+
+const POSITIVE_JOB_ID_RE = /^[1-9]\d{0,11}$/u;
+
+/** 将任务号（1–12 位正整数或对应数字字符串）规范化为字符串；null、undefined 或非法值返回空串 */
+export function normalizeJobId(v: unknown): string {
+  if (typeof v === 'number') {
+    return Number.isInteger(v) && v > 0 && v <= 999_999_999_999 ? String(v) : '';
+  }
+  if (typeof v === 'string') {
+    const s: string = v.trim();
+    return POSITIVE_JOB_ID_RE.test(s) ? s : '';
+  }
+  return '';
+}
+
+/** 解析 LiveStageBar 停止态：显式 stopping 优先；有实时 turn 时严格以 turn.stopping 为准，无 turn 时才回退快照 progress.stopping */
+export function resolveLiveStageStopping(opts: {
+  stopping?: boolean;
+  turn?: { job_id?: string | null; stopping?: boolean } | null;
+  liveTopic?: { progress?: { stopping?: boolean } };
+}): boolean {
+  if (opts.stopping !== undefined) return Boolean(opts.stopping);
+  if (opts.turn) return Boolean(opts.turn.stopping);
+  return Boolean(opts.liveTopic?.progress?.stopping);
+}

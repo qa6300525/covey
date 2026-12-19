@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ChevronDown, ChevronRight, ChevronUp, Pencil, RotateCcw } from 'lucide-react';
 import type { SnapshotTopic, StepView, TurnAnswer, TurnView } from '@shared/api.interface';
+import { normalizeJobId } from '@shared/liveStage';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
 import { AnswerFoot } from './AnswerFoot';
 import { ArtifactFold } from './ArtifactFold';
@@ -15,9 +16,10 @@ import { Pill, useTick } from './ui';
 import { isTouchOnly } from './composerText';
 import { ctxLimitOk, fmtDur, fmtTok, fmtWindow, hhmm, turnStats } from './lib';
 import { replyFoldButtonText, replyStats, shouldFoldMobileReply } from './replyFold';
-import { isAnswerBody, saidLabel, shownText } from './topicText';
+import { isAnswerBody, resolveTurnLiveProgress, saidLabel, shownText } from './topicText';
 import { Notes, StartedChips } from './turnBits';
 import { STOPPING_WORD } from './opWords';
+import { useTurnOptimisticStopping } from './useStopController';
 import { SentImages, ShownImages, withoutImageLine, type DrawnImage } from './TurnImages';
 import { useLocalImages, type LocalImage } from '@client/src/lib/conv-store';
 
@@ -297,6 +299,15 @@ const AgentTurnInner: React.FC<{
   const settlingDone: boolean = prevLiveRef.current && !live && hasSteps && canAutoFold;
   const desktop: boolean = useIsDesktop();
   const storeTopic: string = topicKey || turn.topic_key || '';
+  const effectiveTopicKey: string = turn.topic_key ?? topicKey ?? liveTopic?.key ?? '';
+  const optimisticStopping: boolean = useTurnOptimisticStopping(effectiveTopicKey, turn.job_id, live);
+  const turnStopping: boolean = Boolean(turn.stopping) || (live && optimisticStopping);
+  const turnProgress = live && liveTopic ? resolveTurnLiveProgress(turn, liveTopic.progress, turnStopping) : undefined;
+  const alignedLiveTopic: SnapshotTopic | undefined = live && liveTopic
+    ? (turnProgress === liveTopic.progress ? liveTopic : { ...liveTopic, progress: turnProgress })
+    : liveTopic;
+  const livePhaseHint: string = turnProgress?.phase
+    || (turnProgress || !normalizeJobId(liveTopic?.progress?.job_id) ? (liveTopic?.running?.plan_doing ?? '') : '');
   const replyKey: string = replyExpandKey(turn);
   const [bodyExpanded, setBodyExpanded] = useState<boolean>(() => Boolean(storeTopic && replyKey && expandedReplyStore.isExpanded(storeTopic, replyKey)));
   // 手机端正在流式观看的回复在结束瞬间保持展开，避免 live: true -> false 突然裁切为 320px 触发整屏回弹
@@ -349,7 +360,7 @@ const AgentTurnInner: React.FC<{
         <b>{who}</b>
         <span>{hhmm(turn.ended_at || turn.started_at)}</span>
         {live && turn.ran_with?.actual_model ? <span className="t3">{turn.ran_with.actual_model}</span> : null}
-        {live ? <Pill tone="running" text={turn.stopping ? STOPPING_WORD : undefined} /> : turn.failure?.auto_retry?.state === 'pending' ? <Pill tone="running" text="自动重试" /> : null}
+        {live ? <Pill tone="running" text={turnStopping ? STOPPING_WORD : undefined} /> : turn.failure?.auto_retry?.state === 'pending' ? <Pill tone="running" text="自动重试" /> : null}
         {chip ? (
           <button
             type="button"
@@ -371,7 +382,8 @@ const AgentTurnInner: React.FC<{
       {live ? (
         <LiveStageBar
           turn={turn}
-          liveTopic={liveTopic}
+          liveTopic={alignedLiveTopic}
+          stopping={turnStopping}
           elapsedSec={elapsed ?? 0}
           nowSec={now}
           modelName={turn.ran_with?.actual_model || liveTopic?.model_name || liveTopic?.model}
@@ -463,10 +475,10 @@ const AgentTurnInner: React.FC<{
       {live && !connectionLost ? (
         <div className="typing">
           <span className="dots"><i /><i /><i /></span>
-          {turn.stopping
+          {turnStopping
             ? STOPPING_WORD
-            : liveTopic?.progress?.phase || liveTopic?.running?.plan_doing
-              ? `${turn.steps?.length ? '正在做' : '在做'} · ${liveTopic.progress?.phase || liveTopic.running?.plan_doing}`
+            : livePhaseHint
+              ? `${turn.steps?.length ? '正在做' : '在做'} · ${livePhaseHint}`
               : turn.steps?.length ? '正在做' : '在做…'}
         </div>
       ) : null}

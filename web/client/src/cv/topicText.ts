@@ -1,5 +1,6 @@
 /* 话题页（样张 A）用的纯函数：把轮次分成“你问 → 结论”，取结论第一段、第一句，概括主人那句话。 */
 import type { SnapshotTopic, TopicProgress, TurnFailure, TurnView } from '@shared/api.interface';
+import { normalizeJobId } from '@shared/liveStage';
 import { isRunningTone, toneOf, waitText, type ToneKey } from './lib';
 import { STOPPING_WORD } from './opWords';
 
@@ -129,6 +130,21 @@ export function progressNote(p: TopicProgress | undefined, now: number): { text:
     return { text: `第 ${s.number} 步已做 ${waitText(since(s.since, s.seconds))}${usual}`, stuck: false };
   }
   return { text: '', stuck: false };
+}
+
+/** 对齐实时运行轮次与快照进度：快照 job_id 不匹配当前轮时丢弃过期进度，且停止态以实时 turn.stopping 或命中本轮 job_id 的在途停止意图为准 */
+export function resolveTurnLiveProgress(
+  turn: Pick<TurnView, 'job_id' | 'stopping'>,
+  progress: TopicProgress | undefined,
+  optimisticStopping = false,
+): TopicProgress | undefined {
+  if (!progress) return undefined;
+  const turnJob: string = normalizeJobId(turn.job_id);
+  const progJob: string = normalizeJobId(progress.job_id);
+  if (turnJob && progJob && progJob !== turnJob) return undefined;
+  const stopping: boolean = Boolean(turn.stopping) || optimisticStopping;
+  if (Boolean(progress.stopping) === stopping) return progress;
+  return { ...progress, stopping };
 }
 
 /** “3 分钟前”“2 小时前” */

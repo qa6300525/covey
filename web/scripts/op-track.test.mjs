@@ -221,14 +221,14 @@ test('停止控制器与 UI 约定：独立请求、连点防抖、liveJob 绑�
   assert.match(so, /const no = \{ cancelRefetch: false \} as const/u);
   assert.match(so, /isMemoryPullKey\(q\.queryKey\)/u);
 
-  const conv = read('cv/Conversation.tsx') + read('cv/useStopController.ts');
+  const conv = read('cv/Conversation.tsx') + read('cv/useStopController.ts') + read('cv/opTrack.ts');
   assert.match(conv, /stopping=\{stopping\}/u);
   assert.match(conv, /window\.setTimeout\(\(\) => setStopOp\(/u);
   assert.match(conv, /stopFailed\.current\.has\(id\) \|\| cur\?\.id === id \? cur : \{ id, posted: false, job \}/u);
   assert.match(conv, /if \(stopClicked\.current\) return;/u);
-  assert.match(conv, /\(!stopOp\.job \|\| stopOp\.job === liveJob\)/u);
-  assert.match(conv, /Math\.max\(0, 15000 - \(Date\.now\(\) - stopTr\.at\)\)/u);
-  assert.match(conv, /payload: room\?\.lead \? \{ room: true \} : \{\}/u);
+  assert.match(conv, /\(!stopOpJob \|\| !liveJob \|\| stopOpJob === liveJob\)/u);
+  assert.match(conv, /Math\.max\(0, STOP_HOLD_MS - \(Date\.now\(\) - stopTr\.at\)\)/u);
+  assert.match(conv, /payload: buildStopPayload\(Boolean\(room\?\.lead\), job\)/u);
   assert.deepEqual(K.pullPlan({ kind: 'stop', topic_key: 'lead', payload: { room: true } }).follow.map(K.pullId), ['turns:lead', 'room']);
 
   assert.match(read('cv/Composer.tsx'), /STOPPING_WORD/u);

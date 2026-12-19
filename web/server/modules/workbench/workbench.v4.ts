@@ -28,6 +28,7 @@ import {
   type TurnAutoRetry,
   type TurnFailure,
 } from '@shared/api.interface';
+import { normalizeJobId } from '@shared/liveStage';
 import { obj, str } from './workbench.util';
 
 const isObj = (v: unknown): boolean => !!v && typeof v === 'object' && !Array.isArray(v);
@@ -54,6 +55,10 @@ export function progressOf(v: unknown): TopicProgress | undefined {
   if (!isObj(v)) return undefined;
   const d: Record<string, unknown> = obj(v);
   const p: TopicProgress = {};
+  if ('job_id' in d && d.job_id !== undefined) {
+    const jid: string = normalizeJobId(d.job_id);
+    p.job_id = jid ? Number(jid) : null;
+  }
   const phase: string = str(d.phase).trim();
   if (phase) p.phase = phase;
   const done: number | undefined = finite(d.plan_done);

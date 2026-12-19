@@ -1,4 +1,5 @@
 import { mergeLiveUsage } from '@shared/usage';
+import { normalizeJobId } from '@shared/liveStage';
 /**
  * v63 Wave 3 浏览器端 SSE 穿透自检、熔断降级状态机与增量帧合入 TurnsResponse 纯逻辑（可直接被 Node 单测加载）。
  */
@@ -254,17 +255,48 @@ export function applyLiveEventToTurns(
     nextTurns.sort((a: TurnView, b: TurnView) => a.seq - b.seq);
   }
 
+  const evJobRaw: string = typeof ev.job_id === 'string' ? ev.job_id.trim() : '';
+  const evJobNum: string = normalizeJobId(ev.job_id);
+  const prevProg = prev.topic.progress;
+  const prevProgJob: string = normalizeJobId(prevProg?.job_id);
+  let prevAgentJobRaw = '';
+  for (let i = prev.turns.length - 1; i >= 0; i -= 1) {
+    const t = prev.turns[i];
+    if (t.role === 'owner' || t.role === 'event') continue;
+    const jid = typeof t.job_id === 'string' ? t.job_id.trim() : '';
+    if (jid) {
+      prevAgentJobRaw = jid;
+      break;
+    }
+  }
+  const staleOlderEvent: boolean = Boolean(evJobNum && prevProgJob && Number(evJobNum) < Number(prevProgJob));
+  const switchedJob: boolean = Boolean(
+    evJobRaw
+    && !staleOlderEvent
+    && (
+      (evJobNum && prevProgJob && prevProgJob !== evJobNum)
+      || (!prevProgJob && !existing && prevAgentJobRaw && prevAgentJobRaw !== evJobRaw)
+      || (!prevProgJob && !existing && prevProg?.stopping === true)
+    ),
+  );
+  const baseProgress = switchedJob ? {} : (prevProg ?? {});
+  const nextProgress = staleOlderEvent
+    ? prevProg
+    : {
+        ...baseProgress,
+        ...(evJobNum ? { job_id: Number(evJobNum) } : {}),
+        ...(switchedJob && updatedTurn.stopping ? { stopping: true } : {}),
+        ...(ev.live_stage ? { live_stage: ev.live_stage } : {}),
+        ...(ev.heartbeat_at !== undefined ? { heartbeat_at: ev.heartbeat_at } : {}),
+        ...(ev.process_alive !== undefined ? { process_alive: ev.process_alive } : {}),
+        ...(ev.retry !== undefined ? { retry: ev.retry } : {}),
+        ...(ev.failover !== undefined ? { failover: ev.failover } : {}),
+      };
+
   const nextTopic = {
     ...prev.topic,
     ...(updatedTurn.status === 'running' ? { state: '在做', tone: 'running' } : {}),
-    progress: {
-      ...(prev.topic.progress ?? {}),
-      ...(ev.live_stage ? { live_stage: ev.live_stage } : {}),
-      ...(ev.heartbeat_at !== undefined ? { heartbeat_at: ev.heartbeat_at } : {}),
-      ...(ev.process_alive !== undefined ? { process_alive: ev.process_alive } : {}),
-      ...(ev.retry !== undefined ? { retry: ev.retry } : {}),
-      ...(ev.failover !== undefined ? { failover: ev.failover } : {}),
-    },
+    ...(nextProgress !== undefined ? { progress: nextProgress } : {}),
   };
 
   return { next: { ...prev, topic: nextTopic, turns: nextTurns }, needResync };

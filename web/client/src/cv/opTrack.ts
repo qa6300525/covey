@@ -1,6 +1,7 @@
 /* 网页发给 Covey 的操作发出去以后怎么等、等到什么再拉什么（T765 F1）：全是纯函数，网络、定时器、缓存都从 deps 传进来，
  * 所以节奏和状态能在单测里用假时钟走一遍（scripts/op-track.test.mjs）。接真请求和 react-query 的在 sendOp.ts。 */
-import type { OutboxRequest, OutboxView, QuestionView, RoomResponse, SnapshotResponse, SnapshotTopic, TurnsResponse } from '@shared/api.interface';
+import type { OutboxRequest, OutboxView, QuestionView, RoomResponse, SnapshotResponse, SnapshotTopic, StopPayload, TurnsResponse, TurnView } from '@shared/api.interface';
+import { normalizeJobId } from '@shared/liveStage';
 import { OP_WAIT_MS } from './opWords';
 
 /** 带给服务端的 wait（秒）：新服务端最多挂这么久等回执，旧服务端不认、马上回 */
@@ -89,6 +90,148 @@ const isRunning = (t: TurnsResponse): boolean => t.topic.state === '在做' || t
 /** 快照里还算没停下的话题状态：在做、可能卡住、排队 */
 const LIVE_TONES: ReadonlySet<string> = new Set(['running', 'stuck', 'queued']);
 
+/** 停止回执返回 done 后若轮次仍短暂显示在跑，最多继续保持“正在停…”的毫秒数 */
+export const STOP_HOLD_MS = 15_000;
+
+export interface ActiveStopEntry {
+  opId: string;
+  targetJobId: string;
+  posted: boolean;
+  phase?: 'waiting' | 'done' | 'failed' | 'timeout';
+  at: number;
+}
+
+/** 提取某话题当前正在运行的 agent 轮次任务号（正整数字符串），找不到返回空串 */
+export function runningTargetJobId(
+  turns: readonly Pick<TurnView, 'role' | 'status' | 'job_id' | 'topic_key'>[],
+  topicKey?: string,
+): string {
+  for (let i = turns.length - 1; i >= 0; i -= 1) {
+    const t = turns[i];
+    if (t.role === 'owner' || t.role === 'event' || t.status !== 'running') continue;
+    if (topicKey && t.topic_key && t.topic_key !== topicKey) continue;
+    const id: string = normalizeJobId(t.job_id);
+    if (id) return id;
+  }
+  return '';
+}
+
+/** 构造发往 outbox 的停止 payload：有当前运行任务号时附带 target_job_id，防止排队接棒串号 */
+export function buildStopPayload(roomLead: boolean, targetJobId: string): StopPayload & Record<string, unknown> {
+  const id: string = normalizeJobId(targetJobId);
+  return {
+    ...(roomLead ? { room: true } : {}),
+    ...(id ? { target_job_id: id } : {}),
+  };
+}
+
+/** 判断某条在途停止记录是否精准命中当前运行轮的 job_id（供过程卡立刻展示乐观“正在停…”且不错贴下一轮） */
+export function matchActiveStopForTurn(
+  entry: ActiveStopEntry | undefined,
+  jobId: string | number | null | undefined,
+  nowMs: number = Date.now(),
+): boolean {
+  if (!entry) return false;
+  if (entry.phase === 'failed' || entry.phase === 'timeout') return false;
+  const turnJob: string = normalizeJobId(jobId);
+  const targetJob: string = normalizeJobId(entry.targetJobId);
+  if (!turnJob || !targetJob || targetJob !== turnJob) return false;
+  if (entry.phase === 'done' && nowMs - entry.at >= STOP_HOLD_MS) return false;
+  return true;
+}
+
+/** 计算当前停止按钮是否应处于“正在停…”锁定态：按 target_job_id 与 progress.job_id 单调隔离，切轮绝不锁死新轮 */
+export function computeStoppingState(opts: {
+  running: boolean;
+  topicKey?: string;
+  liveJob: string;
+  outbox: readonly Pick<OutboxView, 'kind' | 'state' | 'payload' | 'topic_key'>[];
+  turnStopping: boolean;
+  topicStopping?: boolean;
+  /** 快照 progress.job_id：与 liveJob 不一致时说明快照滞后于已切轮的新任务，不锁新按钮 */
+  topicProgressJob?: number | string | null;
+  /** 当前会话是否已有实时运行中轮次：有实时轮次且轮次未标 stopping 时，不被无 job_id 的滞后快照反锁 */
+  hasLiveTurn?: boolean;
+  stopOp: { id: string; posted: boolean; job: string } | null;
+  stopPhase?: string;
+  stopAt?: number;
+  nowMs: number;
+}): boolean {
+  const liveJob: string = normalizeJobId(opts.liveJob);
+  const stopPending: boolean = opts.outbox.some((o) => {
+    if (
+      o.kind !== 'stop'
+      || o.state !== 'new'
+      || (opts.topicKey && o.topic_key && o.topic_key !== opts.topicKey)
+      || o.payload?.job_id
+      || o.payload?.collab
+    ) {
+      return false;
+    }
+    const target: string = normalizeJobId(o.payload?.target_job_id);
+    return !liveJob || !target || target === liveJob;
+  });
+  const progJob: string = normalizeJobId(opts.topicProgressJob);
+  const effectiveTopicStopping: boolean = Boolean(
+    opts.topicStopping
+    && (!progJob || !liveJob || progJob === liveJob)
+    && (!opts.hasLiveTurn || opts.turnStopping || (Boolean(progJob) && progJob === liveJob)),
+  );
+  const askedStop: boolean = opts.running && (effectiveTopicStopping || opts.turnStopping);
+  const stopOpJob: string = normalizeJobId(opts.stopOp?.job);
+  const snapHandedOver: boolean = Boolean(stopOpJob && progJob && Number(progJob) > Number(stopOpJob));
+  const opHeld: boolean = Boolean(
+    opts.stopOp
+    && !snapHandedOver
+    && (!stopOpJob || !liveJob || stopOpJob === liveJob)
+    && (
+      !opts.stopOp.posted
+      || opts.stopPhase === 'waiting'
+      || (opts.stopPhase === 'done' && opts.running && opts.stopAt !== undefined && opts.nowMs - opts.stopAt < STOP_HOLD_MS)
+    ),
+  );
+  return stopPending || askedStop || opHeld;
+}
+
+/** 房间轮次是否已证明某条停止操作收敛：对应 targetJobId 已落为非运行态，或同一话题已被新 job_id 接棒运行 */
+export function isStopConvergedInRoom(
+  room: Pick<RoomResponse, 'turns'> | undefined,
+  topicKey: string,
+  targetJobId: unknown,
+): boolean {
+  const target: string = normalizeJobId(targetJobId);
+  if (!room || !topicKey || !target) return false;
+  let sawTargetRunning = false;
+  let sawTargetEnded = false;
+  let sawOtherRunning = false;
+  for (const t of room.turns) {
+    if (t.role === 'owner' || t.role === 'event') continue;
+    if (t.topic_key && t.topic_key !== topicKey) continue;
+    const jid: string = normalizeJobId(t.job_id);
+    if (t.status === 'running') {
+      if (jid === target) sawTargetRunning = true;
+      else if (jid) sawOtherRunning = true;
+    } else if (jid === target) {
+      sawTargetEnded = true;
+    }
+  }
+  if (sawTargetRunning) return false;
+  return sawTargetEnded || sawOtherRunning;
+}
+
+/** 快照是否已证明某条停止操作收敛：仅当 progress.job_id 严格大于 targetJobId 时才判已接棒收敛（防滞后旧快照误清刚对新轮点的停） */
+export function isStopConvergedBySnapshot(
+  topic: Pick<SnapshotTopic, 'state' | 'tone' | 'progress'> | undefined,
+  targetJobId: unknown,
+  hasOpenQuestion = false,
+): boolean {
+  if (!topic) return !hasOpenQuestion;
+  const progJob: string = normalizeJobId(topic.progress?.job_id);
+  const targetJob: string = normalizeJobId(targetJobId);
+  if (targetJob && progJob && Number(progJob) > Number(targetJob)) return true;
+  return !LIVE_TONES.has(topic.tone ?? '') && topic.state !== '在做' && !hasOpenQuestion;
+}
+
 export function expectation(
   body: Pick<OutboxRequest, 'op_id' | 'kind' | 'topic_key' | 'payload'>,
   before: ReadonlySet<string>,
@@ -112,19 +255,47 @@ export function expectation(
     }
     case 'stop': {
       if (p?.collab) return null;
-      // 话题页开着看它的轮次；没开着（看板、专项页上停的）看快照里这个话题还在不在做、排队。
-      // 回执写着停的是哪个任务（“已转给任务进程停止 #4”）：那个任务不在跑了就算停下，后面排着的接着开跑也一样（Neon 评审 #6）。
-      // 还要等它等你回答的题收掉（只在等你时点的停止，Neon 评审 #5）
+      // 话题页开着看它的轮次；房间页看 room 轮次；没开着（看板、专项页上停的）看快照里这个话题还在不在做、排队。
+      // 目标任务号优先取点击时绑定的 target_job_id，兼容回执文本“已转给任务进程停止 #4”：
+      // 那个任务不在跑且被新任务号接棒，或快照 progress.job_id > targetJob 时立即收敛。
       const key: string = body.topic_key ?? '';
-      const job: string = /#(\d+)/u.exec(receipt)?.[1] ?? '';
+      const targetJob: string = normalizeJobId(p?.target_job_id) || normalizeJobId(/#(\d+)/u.exec(receipt)?.[1]);
       return (v: View): boolean => {
         if (v.turns) {
-          const live = v.turns.turns.filter((x) => x.status === 'running');
-          const ended: boolean = job ? !live.some((x) => x.job_id === job) && (live.length > 0 || v.turns.topic.state !== '在做') : !isRunning(v.turns);
+          const live = v.turns.turns.filter((x) => x.role !== 'event' && x.status === 'running');
+          const targetRunning: boolean = Boolean(targetJob && live.some((x) => normalizeJobId(x.job_id) === targetJob));
+          // 目标任务不再运行且已有新任务号接棒时直接收敛（跳过 open question 检查：新轮提出的问题不代表旧 stop 未落地）
+          if (
+            targetJob
+            && !targetRunning
+            && live.some((x) => {
+              const jid: string = normalizeJobId(x.job_id);
+              return Boolean(jid && jid !== targetJob);
+            })
+          ) {
+            return true;
+          }
+          const ended: boolean = targetJob
+            ? !targetRunning && (live.length > 0 || v.turns.topic.state !== '在做')
+            : !isRunning(v.turns);
           return ended && v.turns.question?.state !== 'open';
         }
-        const t = v.snap?.topics.find((x) => x.key === key);
-        return !!v.snap && (!t || !LIVE_TONES.has(t.tone ?? '')) && !v.snap.questions.some((q) => q.topic_key === key);
+        if (v.room && targetJob && key) {
+          const roomTargetRunning: boolean = v.room.turns.some(
+            (x) =>
+              x.role !== 'owner'
+              && x.role !== 'event'
+              && (!x.topic_key || x.topic_key === key)
+              && x.status === 'running'
+              && normalizeJobId(x.job_id) === targetJob,
+          );
+          if (roomTargetRunning) return false;
+          if (isStopConvergedInRoom(v.room, key, targetJob)) return true;
+        }
+        if (!v.snap) return false;
+        const t = v.snap.topics.find((x) => x.key === key);
+        const hasOpenQ: boolean = v.snap.questions.some((q) => q.topic_key === key);
+        return isStopConvergedBySnapshot(t, targetJob, hasOpenQ);
       };
     }
     case 'recover': {
@@ -203,7 +374,17 @@ export function optimisticTopic(
     const p: Record<string, unknown> = (body.payload ?? {}) as Record<string, unknown>;
     if (p.collab) return null;
     if (t.progress?.stopping) return null;
-    return { ...t, progress: { ...(t.progress ?? {}), stopping: true } };
+    const progJob: string = normalizeJobId(t.progress?.job_id);
+    const targetJob: string = normalizeJobId(p.target_job_id);
+    if (targetJob && progJob && progJob !== targetJob) return null;
+    return {
+      ...t,
+      progress: {
+        ...(t.progress ?? {}),
+        ...(targetJob && !progJob ? { job_id: Number(targetJob) } : {}),
+        stopping: true,
+      },
+    };
   }
   if (body.kind === 'answer') {
     const p: Record<string, unknown> = (body.payload ?? {}) as Record<string, unknown>;

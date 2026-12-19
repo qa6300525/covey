@@ -331,6 +331,8 @@ export interface TopicGist {
   updated_at?: number;
 }
 export interface TopicProgress {
+  /** 当前运行任务号（正整数或 null；旧版 Bridge 缺此字段时为 undefined，保持 v63 向后兼容） */
+  job_id?: number | null;
   /** 检查点的阶段那句话 */
   phase?: string;
   plan_done?: number;
@@ -1780,10 +1782,11 @@ export interface AnswerPayload {
   aside?: boolean;
   restore?: boolean;
 }
-/** outbox kind=stop 的 payload（v31）：带 collab 时只停这次协作排队和在跑的咨询轮，不停接收方别的工作；room 表示专项页负责人对话 */
+/** outbox kind=stop 的 payload（v31）：带 collab 时只停这次协作排队和在跑的咨询轮；room 表示专项页负责人对话；target_job_id 绑定点击时在跑任务号 */
 export interface StopPayload {
   collab?: string;
   room?: boolean;
+  target_job_id?: string;
 }
 /** memory_fix 的 what：scope 改适用范围或条件（带 applies）、once 只限当次、confirm 确认长期（只认主人） */
 export const MEMORY_FIXES = ['scope', 'once', 'confirm'] as const;
