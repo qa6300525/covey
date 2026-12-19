@@ -43,7 +43,8 @@ import { notePath } from './navBack';
 import { useKeyboardFit, useNoZoom, usePageMotion } from './pageMotion';
 import { BADGE_STYLES, computeThemePopLayout, PALETTES, paletteMeta, type ThemePopLayout } from './palettes';
 import { listTone } from './topicText';
-import { askNumbers, asks, askSum, projectGroups, haltWords, isEarlierProject, isHalted, isMainLaneProject, isPinnedProject, ordinaryProject, QUIET_DAYS, stoppedSet, withProjectLaneIntents, withProjectPinIntents, type Asks, type ProjectLaneIntent, type ProjectPinIntent } from './projectData';
+import { askNumbers, asks, askSum, isJumpNextWaitingShortcut, nextWaitingTopic, projectGroups, haltWords, isEarlierProject, isHalted, isMainLaneProject, isPinnedProject, ordinaryProject, QUIET_DAYS, stoppedSet, waitingTopicHref, withProjectLaneIntents, withProjectPinIntents, type Asks, type ProjectLaneIntent, type ProjectPinIntent } from './projectData';
+import { isEditableTarget, isModalOrPopoverOpen, watchPopDismiss } from './questionForm';
 import { ProjectMoveConfirm, TopicDragOn, TopicMoveOn, topicDragProps, useJoinDrop } from './ProjectJoin';
 import { isEndedProject, joinable, movable } from './joinPlan';
 import { openSteward, stewardName } from './room';
@@ -1402,21 +1403,11 @@ const QuickThemePicker: React.FC<{ active?: boolean }> = ({ active = true }) => 
 
   useEffect(() => {
     if (!open) return undefined;
-    const onDown = (e: PointerEvent): void => {
-      const target = e.target as Node | null;
-      if (!target) return;
-      if (wrapRef.current?.contains(target) || popRef.current?.contains(target)) return;
-      setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('pointerdown', onDown);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('pointerdown', onDown);
-      document.removeEventListener('keydown', onKey);
-    };
+    return watchPopDismiss({
+      triggerRef: wrapRef,
+      popRef,
+      onClose: () => setOpen(false),
+    });
   }, [open]);
 
   const cur = paletteMeta(ui.palette);
@@ -1575,15 +1566,21 @@ const Shell: React.FC = () => {
   const motionRef = usePageMotion<HTMLElement>(!desktop);
   const { isLoading, isError, error, refetch, data, fetchStatus } = useSnapshot();
   const loc = useLocation();
+  const nav = useNavigate();
+  const snapDataRef = React.useRef<SnapshotResponse | undefined>(data);
+  snapDataRef.current = data;
   // 没网时请求是挂起的（不算出错）；有旧数据就接着显示，顶上说明
   const down: boolean = !!data && (isError || fetchStatus === 'paused');
   const [hasStale, setHasStale] = useState<boolean>(false);
   const handleRetry = useCallback(() => { void refetch(); }, [refetch]);
   const [drawerReady, setDrawerReady] = useState<boolean>(false);
   const [searchOpen, setSearchOpen] = useState<boolean>(false);
+  const searchOpenRef = React.useRef<boolean>(false);
+  searchOpenRef.current = searchOpen;
   const openSearch = useCallback(() => setSearchOpen(true), []);
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
+      if (e.isComposing || e.keyCode === 229) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
         setSearchOpen(true);
@@ -1592,6 +1589,74 @@ const Shell: React.FC = () => {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
+  // W51 FEAT-028：全局快捷键 Ctrl/⌘+Shift+J 按后端 waiting_keys 顺序顺延跳转到下一个等你处理的话题
+  useEffect(() => {
+    let composing = false;
+    const onCompStart = (): void => { composing = true; };
+    const onCompEnd = (): void => { composing = false; };
+    const scrollToQuestion = (): void => {
+      const anchor = document.querySelector('[data-question-anchor="1"]');
+      if (anchor && typeof anchor.scrollIntoView === 'function') {
+        anchor.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (!isJumpNextWaitingShortcut(e, composing)) return;
+      const activeEl: Element | null = typeof document !== 'undefined' ? document.activeElement : null;
+      if (isEditableTarget(e.target) || isEditableTarget(activeEl)) return;
+      if (searchOpenRef.current || isModalOrPopoverOpen(typeof document !== 'undefined' ? document : null, e.target) || isModalOrPopoverOpen(typeof document !== 'undefined' ? document : null, activeEl)) return;
+      e.preventDefault();
+      const snap = snapDataRef.current;
+      if (!snap) {
+        toast.message('正在加载工作台数据');
+        return;
+      }
+      const butlerKey: string = snap.butler_key ?? snap.topics.find((t: SnapshotTopic) => t.kind === 'butler')?.key ?? '';
+      let currentTopicKey = '';
+      const topicMatch = /^\/topics\/([^/?#]+)/u.exec(loc.pathname);
+      const projMatch = /^\/projects\/([^/?#]+)/u.exec(loc.pathname);
+      if (topicMatch) {
+        try {
+          currentTopicKey = decodeURIComponent(topicMatch[1]);
+        } catch {
+          currentTopicKey = topicMatch[1];
+        }
+      } else if (loc.pathname === '/butler') {
+        currentTopicKey = butlerKey;
+      } else if (projMatch) {
+        let pKey: string = projMatch[1];
+        try {
+          pKey = decodeURIComponent(projMatch[1]);
+        } catch {
+          /* keep raw */
+        }
+        const proj = snap.projects.find((p: SnapshotProject) => p.key === pKey);
+        currentTopicKey = proj?.lead_topic_key ?? '';
+      }
+      const result = nextWaitingTopic(snap, Math.floor(Date.now() / 1000), { currentTopicKey });
+      if (result.kind === 'empty') {
+        toast.message('目前没有等你处理的话题');
+        return;
+      }
+      if (result.kind === 'stay') {
+        scrollToQuestion();
+        toast.message('当前已是唯一等你处理的话题');
+        return;
+      }
+      const projectByKey = new Map<string, SnapshotProject>(snap.projects.map((p: SnapshotProject) => [p.key, p]));
+      const href: string = waitingTopicHref(result.topic, projectByKey);
+      nav(href);
+      window.requestAnimationFrame(scrollToQuestion);
+    };
+    window.addEventListener('compositionstart', onCompStart, true);
+    window.addEventListener('compositionend', onCompEnd, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('compositionstart', onCompStart, true);
+      window.removeEventListener('compositionend', onCompEnd, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [loc.pathname, nav]);
   useWarmup();
   useEffect(() => setMenu(false), [loc.pathname]);
   useEffect(() => notePath(loc.pathname), [loc.pathname]);

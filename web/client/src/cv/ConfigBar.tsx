@@ -27,6 +27,7 @@ import { HealthDot } from './CustomSelect';
 import { Sheet } from './Sheet';
 import { engineText } from './lib';
 import { opWords, plainReceipt, STOPPING_WORD } from './opWords';
+import { watchPopDismiss } from './questionForm';
 import { sendOp, type OpResult } from './sendOp';
 import { onOpenSwitch } from './switchOpen';
 import {
@@ -168,25 +169,15 @@ export const ConfigBar: React.FC<{
     };
   }, [open, desktop, measurePop]);
 
-  // 桌面端点弹层外面或按 Esc 收起（手机端由 Sheet 自身处理）
+  // 桌面端点弹层外面或按 Esc 收起（经共享 watchPopDismiss 捕获阶段拦截 Esc，不外泄误触问题卡；手机端由 Sheet 自身处理）
   useEffect(() => {
     if (!open || !desktop) return undefined;
-    const away = (e: PointerEvent): void => {
-      const target = e.target as Element | null;
-      if (target?.closest?.('[data-cv-picker-pop]')) return;
-      if (popRef.current && popRef.current.contains(target as Node)) return;
-      if (wrap.current && wrap.current.contains(target as Node)) return;
-      setOpen(false);
-    };
-    const esc = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') setOpen(false);
-    };
-    document.addEventListener('pointerdown', away);
-    document.addEventListener('keydown', esc);
-    return () => {
-      document.removeEventListener('pointerdown', away);
-      document.removeEventListener('keydown', esc);
-    };
+    return watchPopDismiss({
+      triggerRef: wrap,
+      popRef,
+      ignoreSelector: '[data-cv-picker-pop]',
+      onClose: () => setOpen(false),
+    });
   }, [open, desktop]);
 
   const effectiveBase: SwitchSel | null = optimistic && topic?.key === optimistic.key ? optimistic.sel : base;

@@ -4,6 +4,7 @@ import { Code2, FileText, Maximize2, Minimize2, MoreHorizontal, OctagonX, Paperc
 import { UPLOAD_MAX_FILES } from '@shared/api.interface';
 import { blobOf, type Attachment } from './attachments';
 import { fmtSize, isTouchOnly, listEnter, listIndent, NEWLINE_KEY, SEND_KEY, type TextEdit } from './composerText';
+import { watchPopDismiss } from './questionForm';
 import { questionEditorEnterAction } from './questionWait';
 import './question-input.css';
 
@@ -97,6 +98,7 @@ export const QuestionEditor: React.FC<{
     const native = e.nativeEvent as KeyboardEvent;
     if (e.key === 'Escape' && expanded && !native.isComposing && native.keyCode !== 229) {
       e.preventDefault();
+      e.stopPropagation();
       setExpanded(false);
       return;
     }
@@ -220,10 +222,15 @@ const AttachmentPreviewModal: React.FC<{ att: Attachment; onClose: () => void }>
   }, [att]);
   useEffect(() => {
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') onClose();
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    document.addEventListener('keydown', onKey, true);
+    return () => document.removeEventListener('keydown', onKey, true);
   }, [onClose]);
   if (!url || typeof document === 'undefined') return null;
   return createPortal(
@@ -332,33 +339,25 @@ export const QuestionMoreMenu: React.FC<{
 }> = ({ disabled, stopPending, onStop }) => {
   const [open, setOpen] = useState<boolean>(false);
   const [confirming, setConfirming] = useState<boolean>(false);
-  const wrapRef = useRef<HTMLDivElement | null>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const popRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     if (!open) return undefined;
-    const onDown = (e: PointerEvent): void => {
-      if (wrapRef.current && e.target instanceof Node && !wrapRef.current.contains(e.target)) {
+    return watchPopDismiss({
+      triggerRef,
+      popRef,
+      onClose: () => {
         setOpen(false);
         setConfirming(false);
-      }
-    };
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === 'Escape') {
-        setOpen(false);
-        setConfirming(false);
-      }
-    };
-    document.addEventListener('pointerdown', onDown, true);
-    document.addEventListener('keydown', onKey);
-    return () => {
-      document.removeEventListener('pointerdown', onDown, true);
-      document.removeEventListener('keydown', onKey);
-    };
+      },
+    });
   }, [open]);
 
   return (
-    <div className="q-more-wrap" ref={wrapRef}>
+    <div className="q-more-wrap">
       <button
+        ref={triggerRef}
         type="button"
         className="q-more-btn"
         disabled={disabled}
@@ -375,7 +374,7 @@ export const QuestionMoreMenu: React.FC<{
         <MoreHorizontal aria-hidden="true" />
       </button>
       {open ? (
-        <div className="q-more-pop" role={confirming ? 'alertdialog' : 'menu'} aria-label={confirming ? '确认停止' : '更多操作'}>
+        <div ref={popRef} className="q-more-pop" role={confirming ? 'alertdialog' : 'menu'} aria-label={confirming ? '确认停止' : '更多操作'}>
           {confirming ? (
             <div className="q-more-confirm">
               <div className="q-more-confirm-t">停止这个话题？待答任务会结束。</div>

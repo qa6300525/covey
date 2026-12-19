@@ -138,6 +138,7 @@ html.theme-switching,html.theme-switching *,html.theme-switching *::before,html.
 .cv .mem .wrong{margin-left:4px;padding:0 7px;height:18px;line-height:17px;border-radius:5px;border:1px solid var(--line2);color:var(--t2);font-size:11px}
 @media (hover:hover){.cv .mem .wrong:hover{border-color:var(--fail);color:var(--fail)}}
 .cv .qc{position:relative;margin-top:8px;width:100%;max-width:100%;min-width:0;box-sizing:border-box;border-radius:12px;padding:12px 14px 12px 16px;background:linear-gradient(180deg,color-mix(in srgb,var(--wait) 7%,var(--s2)),var(--s2));border:1px solid color-mix(in srgb,var(--wait) 30%,transparent);box-shadow:var(--hi),0 0 28px -14px var(--wait);overflow:hidden}
+.cv .qc:focus{outline:none}
 .cv .qc::before{content:"";position:absolute;left:0;top:0;bottom:0;width:3px;background:var(--wait);box-shadow:0 0 12px var(--wait)}
 .cv .qc .qh{display:flex;align-items:center;gap:8px;min-width:0;max-width:100%;color:var(--wait);font-size:12px}
 .cv .qc .qh svg{width:14px;height:14px}

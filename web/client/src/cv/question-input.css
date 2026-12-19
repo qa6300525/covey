@@ -766,3 +766,11 @@
 .cv .q-sw-advice p {
   margin: 0;
 }
+
+/* W51 FEAT-028：桌面端问题卡操作栏下方的低调键盘快捷键提示 */
+.cv .q-hotkey-hint {
+  margin-top: 6px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--t3);
+}

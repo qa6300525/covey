@@ -10,6 +10,15 @@ import { errorText } from '@client/src/lib/workbench-format';
 import { useAttachments } from './attachments';
 import { NEWLINE_KEY, SEND_KEY } from './composerText';
 import { opWords } from './opWords';
+import {
+  buildRestRecommendedPayload,
+  createCardPointerFocusTracker,
+  isEditableTarget,
+  isModalOrPopoverOpen,
+  questionHotkeyAction,
+  remainingRecommendState,
+  type CardPointerFocusTracker,
+} from './questionForm';
 import { QuestionAttachmentStrip, QuestionEditor, QuestionMoreMenu } from './QuestionInput';
 import { stewardRole, stewardSceneHref, stewardSourceLabel } from './stewardQuestions';
 import {
@@ -196,6 +205,8 @@ export interface QuestionForm {
   complete: (text?: string, opts?: { hasFiles?: boolean; attsReady?: boolean }) => boolean;
   missing: number;
   submit: (text?: string, files?: SayFile[]) => void;
+  /** 多题场景下，保留已答题目，其余非高危、非幕僚长且带明确推荐项的未答题按推荐填入并提交 */
+  submitRestRecommended: (text?: string, files?: SayFile[]) => void;
   submitSkipAll: (text?: string, files?: SayFile[]) => void;
   aside: () => void;
   restore: () => void;
@@ -244,8 +255,19 @@ export function useQuestionForm(topicKey: string, question: QuestionView | null,
   const items: QuestionItem[] = question?.questions ?? [];
   const single: boolean = items.length === 1 && !standalone;
   const choice = (q: QuestionItem): Choice => cur.choices[q.id] ?? NONE;
-  const set = (q: QuestionItem, c: Choice): void => setState({ ...cur, choices: { ...cur.choices, [q.id]: c } });
-  const setNote = (v: string): void => setState({ ...cur, note: v });
+  const updateState = (
+    fn: (prev: { token: string; choices: Record<string, Choice>; note: string; nudged: boolean }) => {
+      token: string;
+      choices: Record<string, Choice>;
+      note: string;
+      nudged: boolean;
+    },
+  ): void => {
+    setState((raw) => fn(raw.token === token ? raw : { token, choices: {}, note: '', nudged: false }));
+  };
+  const set = (q: QuestionItem, c: Choice): void =>
+    updateState((prev) => ({ ...prev, choices: { ...prev.choices, [q.id]: c } }));
+  const setNote = (v: string): void => updateState((prev) => ({ ...prev, note: v }));
   const answered = (q: QuestionItem, text?: string, hasFiles = false): boolean =>
     isQuestionItemAnswered(q, choice(q), { single: items.length === 1, text: text ?? cur.note, hasFiles });
   const missing: number = items.length <= 1 ? 0 : items.filter((q: QuestionItem) => !isQuestionItemAnswered(q, choice(q))).length;
@@ -257,7 +279,7 @@ export function useQuestionForm(topicKey: string, question: QuestionView | null,
     setAskedFor(token);
     f();
     // 保留 choices 与 note：未发出或被拒时自动回弹原样续改，不丢草稿
-    setState({ ...cur, nudged: false });
+    updateState((prev) => ({ ...prev, nudged: false }));
   };
 
   return {
@@ -268,29 +290,36 @@ export function useQuestionForm(topicKey: string, question: QuestionView | null,
     note: cur.note,
     setNote,
     pick: (q: QuestionItem, o: QuestionOption): void => {
-      const now: string[] = choice(q).picked;
-      const on: boolean = now.includes(o.label);
-      const next: string[] = q.multiple ? (on ? now.filter((x: string) => x !== o.label) : [...now, o.label]) : on ? [] : [o.label];
-      set(q, { ...NONE, picked: next });
+      updateState((prev) => {
+        const now: string[] = (prev.choices[q.id] ?? NONE).picked;
+        const on: boolean = now.includes(o.label);
+        const next: string[] = q.multiple ? (on ? now.filter((x: string) => x !== o.label) : [...now, o.label]) : on ? [] : [o.label];
+        return { ...prev, choices: { ...prev.choices, [q.id]: { ...NONE, picked: next } } };
+      });
     },
     type: (q: QuestionItem, v: string): void => set(q, { ...NONE, other: !free(q), typed: v }),
-    skipOne: (q: QuestionItem): void => set(q, choice(q).skip ? NONE : { ...NONE, skip: true }),
+    skipOne: (q: QuestionItem): void => {
+      updateState((prev) => {
+        const skipped: boolean = (prev.choices[q.id] ?? NONE).skip;
+        return { ...prev, choices: { ...prev.choices, [q.id]: skipped ? NONE : { ...NONE, skip: true } } };
+      });
+    },
     writeOwn: (q: QuestionItem): void => {
-      const c: Choice = choice(q);
-      if (c.other) {
-        set(q, NONE);
-        return;
-      }
-      // 单题切到“都不合适，自己写”时，把已有补充说明无缝迁入回答框，避免草稿隐藏或重复
-      if (items.length === 1 && cur.note.trim()) {
-        setState({
-          ...cur,
-          choices: { ...cur.choices, [q.id]: { ...NONE, other: true, typed: c.typed || cur.note } },
-          note: '',
-        });
-        return;
-      }
-      set(q, { ...NONE, other: true, typed: c.typed });
+      updateState((prev) => {
+        const c: Choice = prev.choices[q.id] ?? NONE;
+        if (c.other) {
+          return { ...prev, choices: { ...prev.choices, [q.id]: NONE } };
+        }
+        // 单题切到“都不合适，自己写”时，把已有补充说明无缝迁入回答框，避免草稿隐藏或重复
+        if (items.length === 1 && prev.note.trim()) {
+          return {
+            ...prev,
+            choices: { ...prev.choices, [q.id]: { ...NONE, other: true, typed: c.typed || prev.note } },
+            note: '',
+          };
+        }
+        return { ...prev, choices: { ...prev.choices, [q.id]: { ...NONE, other: true, typed: c.typed } } };
+      });
     },
     answered,
     complete,
@@ -299,6 +328,13 @@ export function useQuestionForm(topicKey: string, question: QuestionView | null,
       const noteText: string = text ?? cur.note;
       if (!question || !complete(noteText, { hasFiles: files.length > 0, attsReady: true })) return;
       const payload = buildAnswerSubmitPayload(question, choice, noteText, files);
+      fire(() => ans.sendPayload('answer', payload as unknown as Record<string, unknown>));
+    },
+    submitRestRecommended: (text?: string, files: SayFile[] = []): void => {
+      const noteText: string = text ?? cur.note;
+      if (!question || !items.length) return;
+      const payload = buildRestRecommendedPayload(question, choice, noteText, files);
+      if (!payload) return;
       fire(() => ans.sendPayload('answer', payload as unknown as Record<string, unknown>));
     },
     submitSkipAll: (text?: string, files: SayFile[] = []): void => {
@@ -329,7 +365,7 @@ export function useQuestionForm(topicKey: string, question: QuestionView | null,
     locked,
     pending: ans.pending,
     nudged: cur.nudged,
-    nudge: (): void => setState({ ...cur, nudged: true }),
+    nudge: (): void => updateState((prev) => ({ ...prev, nudged: true })),
   };
 }
 
@@ -461,7 +497,11 @@ export const QuestionPanel: React.FC<{
   const [dragOver, setDragOver] = useState<boolean>(false);
 
   const typingRef = useRef<boolean>(false);
+  const composingRef = useRef<boolean>(false);
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const pointerFocusRef = useRef<CardPointerFocusTracker>(createCardPointerFocusTracker());
   const advanceTimerRef = useRef<number | null>(null);
+  const pendingAdvanceRef = useRef<{ token: string; from: number; to: number } | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const noteInputRef = useRef<HTMLTextAreaElement | null>(null);
   const itemInputRef = useRef<HTMLTextAreaElement | null>(null);
@@ -476,11 +516,125 @@ export const QuestionPanel: React.FC<{
       window.clearTimeout(advanceTimerRef.current);
       advanceTimerRef.current = null;
     }
+    pendingAdvanceRef.current = null;
   };
-  useEffect(() => clearAdvanceTimer, []);
+  useEffect(() => () => clearAdvanceTimer(), []);
 
   const question: QuestionView | null = form.question;
   const activeToken: string = question?.token ?? '';
+  const questionState: string = question?.state ?? '';
+  useEffect(() => {
+    clearAdvanceTimer();
+    pointerFocusRef.current.clear();
+  }, [activeToken, questionState, desktop]);
+  const hotkeyRef = useRef<{
+    active: boolean;
+    token: string;
+    totalQ: number;
+    stepIdx: number;
+    showAll: boolean;
+    curQ: QuestionItem | null;
+    curSkipped: boolean;
+    pickOption: (q: QuestionItem, qi: number, o: QuestionOption, immediate?: boolean) => void;
+    setStep: (next: number, focusCard?: boolean) => void;
+    doSubmit: () => void;
+    skipCurrent: (q: QuestionItem, qi: number, advance: boolean) => void;
+  }>({
+    active: false,
+    token: '',
+    totalQ: 0,
+    stepIdx: 0,
+    showAll: false,
+    curQ: null,
+    curSkipped: false,
+    pickOption: () => undefined,
+    setStep: () => undefined,
+    doSubmit: () => undefined,
+    skipCurrent: () => undefined,
+  });
+  useEffect(() => {
+    const onCompStart = (): void => { composingRef.current = true; };
+    const onCompEnd = (): void => { composingRef.current = false; };
+    const onFocusIn = (e: FocusEvent): void => {
+      pointerFocusRef.current.onFocusIn(e.target);
+    };
+    const onFocusOut = (e: FocusEvent): void => {
+      pointerFocusRef.current.onFocusOut(e.target, e.relatedTarget);
+    };
+    const onKeyDown = (e: KeyboardEvent): void => {
+      if (e.key === 'Tab') {
+        pointerFocusRef.current.clear();
+        return;
+      }
+      const cur = hotkeyRef.current;
+      if (!cur.active || !cur.curQ) return;
+      const activeEl: Element | null = typeof document !== 'undefined' ? document.activeElement : null;
+      const editable: boolean = isEditableTarget(e.target) || isEditableTarget(activeEl);
+      const modalOpen: boolean =
+        isModalOrPopoverOpen(typeof document !== 'undefined' ? document : null, e.target)
+        || isModalOrPopoverOpen(typeof document !== 'undefined' ? document : null, activeEl);
+      // 鼠标手点触发的 180ms 自动翻题还在路上时，紧接着按数字直接先完成翻题，防止改掉刚答完的那题
+      const pendingAdv = pendingAdvanceRef.current;
+      if (
+        pendingAdv
+        && !e.defaultPrevented
+        && !composingRef.current
+        && !e.isComposing
+        && e.keyCode !== 229
+        && !e.ctrlKey
+        && !e.metaKey
+        && !e.altKey
+        && !e.shiftKey
+        && e.key >= '1'
+        && e.key <= '9'
+        && !editable
+        && !modalOpen
+        && !cur.showAll
+        && pendingAdv.token === cur.token
+        && pendingAdv.from === cur.stepIdx
+      ) {
+        cur.setStep(pendingAdv.to, true);
+        if (!cur.curQ) return;
+      }
+      const interactiveFocused: boolean = pointerFocusRef.current.isInteractiveKeyboardFocus(activeEl, cardRef.current);
+      const action = questionHotkeyAction(e, {
+        active: cur.active,
+        editable,
+        modalOpen,
+        interactiveFocused,
+        composing: composingRef.current,
+        totalQ: cur.totalQ,
+        stepIdx: cur.stepIdx,
+        showAll: cur.showAll,
+        currentOptionCount: cur.curQ.options.length,
+        currentSkipped: cur.curSkipped,
+      });
+      if (!action) return;
+      e.preventDefault();
+      if (action.kind === 'pick') {
+        const option: QuestionOption | undefined = cur.curQ.options[action.optionIndex];
+        if (option) cur.pickOption(cur.curQ, cur.stepIdx, option, true);
+      } else if (action.kind === 'next') {
+        cur.setStep(cur.stepIdx + 1, true);
+      } else if (action.kind === 'submit') {
+        cur.doSubmit();
+      } else if (action.kind === 'skip') {
+        cur.skipCurrent(cur.curQ, cur.stepIdx, action.advance);
+      }
+    };
+    window.addEventListener('compositionstart', onCompStart, true);
+    window.addEventListener('compositionend', onCompEnd, true);
+    document.addEventListener('focusin', onFocusIn, true);
+    document.addEventListener('focusout', onFocusOut, true);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('compositionstart', onCompStart, true);
+      window.removeEventListener('compositionend', onCompEnd, true);
+      document.removeEventListener('focusin', onFocusIn, true);
+      document.removeEventListener('focusout', onFocusOut, true);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, []);
   const effectiveTopicKey: string = topicKey || question?.topic_key || '';
   const attachEnabled: boolean = Boolean(effectiveTopicKey && activeToken && question?.state === 'open');
   // T246：严格按话题所在节点解析 uploadPeerUrl（Mac 主节点 undefined，远程 Linux 副节点走 node:<id>）
@@ -540,6 +694,10 @@ export const QuestionPanel: React.FC<{
     }
   }, [form.nudged, form, question, items, showAll, stepIdx, activeToken]);
 
+  if (!question || question.state !== 'open') {
+    hotkeyRef.current.active = false;
+    hotkeyRef.current.curQ = null;
+  }
   if (!question) return null;
   if (question.state !== 'open') return <AsidePanel form={form} />;
 
@@ -550,6 +708,7 @@ export const QuestionPanel: React.FC<{
   const attsReady: boolean = !attachEnabled || att.ready;
   const can: boolean = form.complete(form.note, { hasFiles, attsReady }) && !locked;
   const canSkipAll: boolean = canSubmitSkipAll(form.note, { hasFiles, attsReady }) && !locked;
+  const restRec = remainingRecommendState(question.questions, form.choice, { steward: Boolean(question.steward) });
   const singleQ: QuestionItem | null = items.length === 1 ? items[0] : null;
   const singleChoice: Choice | null = singleQ ? form.choice(singleQ) : null;
   const singleEditorOpen: boolean = Boolean(singleQ && singleChoice && !singleChoice.skip && (free(singleQ) || singleChoice.other));
@@ -589,6 +748,20 @@ export const QuestionPanel: React.FC<{
     },
   } : {};
 
+  const setStep = (next: number, focusCard = false): void => {
+    clearAdvanceTimer();
+    const clamped: number = Math.max(0, Math.min(next, totalQ - 1));
+    setStepState({ token: activeToken, index: clamped, showAll: false });
+    const nextItem: QuestionItem | null = items[clamped] ?? null;
+    hotkeyRef.current.stepIdx = clamped;
+    hotkeyRef.current.curQ = nextItem;
+    hotkeyRef.current.curSkipped = nextItem ? form.choice(nextItem).skip : false;
+    if (focusCard) {
+      pointerFocusRef.current.clear();
+      cardRef.current?.focus({ preventScroll: true });
+    }
+  };
+
   const scheduleAutoAdvance = (qi: number, q: QuestionItem, selectedNow: boolean): void => {
     clearAdvanceTimer();
     const nextIdx: number = nextUnansweredStep(items, qi, (item: QuestionItem) =>
@@ -604,11 +777,30 @@ export const QuestionPanel: React.FC<{
     })) {
       return;
     }
+    pendingAdvanceRef.current = { token: activeToken, from: qi, to: nextIdx };
     advanceTimerRef.current = window.setTimeout(() => {
       advanceTimerRef.current = null;
+      pendingAdvanceRef.current = null;
       if (typingRef.current || isInputElementFocused()) return;
       setStepState({ token: activeToken, index: nextIdx, showAll: false });
     }, AUTO_ADVANCE_DELAY_MS);
+  };
+
+  const pickOption = (q: QuestionItem, qi: number, o: QuestionOption, immediate = false): void => {
+    const on: boolean = form.choice(q).picked.includes(o.label);
+    const willSelect: boolean = !on;
+    form.pick(q, o);
+    if (!multiQ || showAll) return;
+    if (immediate) {
+      if (!q.multiple && willSelect) {
+        const nextIdx: number = nextUnansweredStep(items, qi, (item: QuestionItem) =>
+          item.id === q.id ? true : form.answered(item),
+        );
+        if (nextIdx >= 0) setStep(nextIdx, true);
+      }
+      return;
+    }
+    scheduleAutoAdvance(qi, q, willSelect);
   };
 
   const doSubmit = (): void => {
@@ -628,6 +820,16 @@ export const QuestionPanel: React.FC<{
     form.submit(form.note, attachEnabled ? att.files : []);
   };
 
+  const doSubmitRestRecommended = (): void => {
+    clearAdvanceTimer();
+    if (locked || !restRec.eligible) return;
+    if (!attsReady) {
+      toast.message(failedAttCount > 0 ? '有附件没传上，重传或删掉后再提交' : '附件还在上传，传完就能提交');
+      return;
+    }
+    form.submitRestRecommended(form.note, attachEnabled ? att.files : []);
+  };
+
   const doSkipAll = (): void => {
     clearAdvanceTimer();
     if (locked) return;
@@ -642,6 +844,25 @@ export const QuestionPanel: React.FC<{
       return;
     }
     form.submitSkipAll(form.note, attachEnabled ? att.files : []);
+  };
+
+  const activeQuestionItem: QuestionItem | null = items[stepIdx] ?? items[0] ?? null;
+  hotkeyRef.current = {
+    active: Boolean(desktop && !locked && !folded && !optimisticFold),
+    token: activeToken,
+    totalQ,
+    stepIdx,
+    showAll,
+    curQ: activeQuestionItem,
+    curSkipped: activeQuestionItem ? form.choice(activeQuestionItem).skip : false,
+    pickOption,
+    setStep,
+    doSubmit,
+    skipCurrent: (q: QuestionItem, qi: number, advance: boolean): void => {
+      clearAdvanceTimer();
+      form.skipOne(q);
+      if (advance) setStep(qi + 1, true);
+    },
   };
 
   // 提交后乐观收折为单行状态条；若 4xx / 断网 / Bridge 拒绝，form.locked 自动解除并弹回原题卡保留全部草稿与附件
@@ -718,12 +939,17 @@ export const QuestionPanel: React.FC<{
 
   return (
     <div
+      ref={cardRef}
+      tabIndex={-1}
       className="qc"
       aria-label="等你 · 要你定"
       data-testid="question-card"
       data-question-anchor="1"
       data-question-token={question.token}
       style={desktop ? undefined : { maxHeight: '62dvh', overflowY: 'auto' }}
+      onPointerDownCapture={(e: React.PointerEvent<HTMLDivElement>) => {
+        pointerFocusRef.current.markPointerTarget(e.target);
+      }}
       {...dropProps}
     >
       {attachEnabled ? (
@@ -892,11 +1118,7 @@ export const QuestionPanel: React.FC<{
                       aria-pressed={on}
                       className={`opt${on ? ' sel' : ''}`}
                       style={desktop ? { height: 'auto', minHeight: 32, padding: '6px 10px' } : undefined}
-                      onClick={() => {
-                        const willSelect: boolean = q.multiple ? !on : !on;
-                        form.pick(q, o);
-                        scheduleAutoAdvance(qi, q, willSelect);
-                      }}
+                      onClick={() => pickOption(q, qi, o)}
                     >
                       <span className="n">{i + 1}</span>
                       <span className="opt-tx">
@@ -1056,6 +1278,18 @@ export const QuestionPanel: React.FC<{
         >
           <span>{uploadingCount > 0 ? `上传中 (${uploadingCount})…` : '提交回答'}</span>
         </button>
+        {multiQ && restRec.eligible ? (
+          <button
+            type="button"
+            className="btn"
+            disabled={locked || !attsReady}
+            data-testid="question-rest-recommended"
+            title={`将剩余 ${restRec.count} 题按推荐项填入并提交`}
+            onClick={doSubmitRestRecommended}
+          >
+            <span>其余按推荐提交</span>
+          </button>
+        ) : null}
         {multiQ && (form.note.trim().length > 0 || hasFiles) ? (
           <button
             type="button"
@@ -1089,6 +1323,13 @@ export const QuestionPanel: React.FC<{
           />
         )}
       </div>
+      {desktop ? (
+        <div className="q-hotkey-hint" data-testid="question-hotkey-hint">
+          {activeQuestionItem && activeQuestionItem.options.length > 0 ? '1–9 选选项 · ' : ''}
+          {multiQ ? 'Enter 下一题或提交' : 'Enter 提交'}
+          {' · Esc 跳过此题'}
+        </div>
+      ) : null}
       <PhaseLine form={form} />
     </div>
   );
