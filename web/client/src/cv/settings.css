@@ -274,7 +274,7 @@
 @media (hover:hover){.cv .st-nav-item:hover{background:var(--hover);color:var(--t1)}}
 .cv .st-nav-item.on{background:color-mix(in srgb,var(--a1) 14%,transparent);color:var(--t1);font-weight:600}
 .cv .st-sr-list{display:flex;flex-direction:column;border:1px solid var(--line);border-radius:10px;background:var(--s1);overflow:hidden}
-.cv .st-sr-list.compact{max-height:60vh;overflow-y:auto}
+.cv .st-sr-list.compact{max-height:60dvh;overflow-y:auto}
 .cv .st-sr-item{display:flex;align-items:center;gap:8px;width:100%;padding:9px 11px;border:0;border-top:1px solid var(--line);background:transparent;color:var(--t1);text-align:left;cursor:pointer}
 .cv .st-sr-item:first-child{border-top:0}
 @media (hover:hover){.cv .st-sr-item:hover{background:var(--hover)}}

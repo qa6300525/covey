@@ -881,7 +881,7 @@
 
 .mc-modal {
   width: min(520px, calc(100vw - 24px));
-  max-height: min(86vh, 720px);
+  max-height: min(86dvh, 720px);
   display: flex;
   flex-direction: column;
   border: 1px solid var(--line2);

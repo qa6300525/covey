@@ -21,7 +21,7 @@
 }
 
 .cv .search-dialog.qs-dialog {
-  top: min(10vh, 78px);
+  top: min(10dvh, 78px);
   bottom: auto;
   width: min(680px, calc(100vw - 32px));
   height: auto;

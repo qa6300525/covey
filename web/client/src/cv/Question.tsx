@@ -721,7 +721,9 @@ export const QuestionPanel: React.FC<{
       className="qc"
       aria-label="等你 · 要你定"
       data-testid="question-card"
-      style={desktop ? undefined : { maxHeight: '62vh', overflowY: 'auto' }}
+      data-question-anchor="1"
+      data-question-token={question.token}
+      style={desktop ? undefined : { maxHeight: '62dvh', overflowY: 'auto' }}
       {...dropProps}
     >
       {attachEnabled ? (

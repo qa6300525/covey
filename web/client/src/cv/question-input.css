@@ -635,7 +635,7 @@
 }
 .cv-q-lb-img {
   max-width: min(92vw, 960px);
-  max-height: 82vh;
+  max-height: 82dvh;
   border-radius: 10px;
   object-fit: contain;
   background: #111;

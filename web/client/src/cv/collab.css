@@ -105,7 +105,7 @@
 @media (hover:hover){.mm-btn:hover{border-color:var(--accent-t);color:var(--t1)}}
 .mm-btn svg{width:14px;height:14px}
 .mm-n{padding:0 5px;border-radius:8px;background:var(--s3);color:var(--t2);font-size:11px;line-height:16px}
-.mm-pop{position:absolute;right:0;top:calc(100% + 6px);z-index:40;width:340px;max-height:min(70vh,520px);display:flex;flex-direction:column;border:1px solid var(--line2);border-radius:10px;background:var(--s3);box-shadow:0 10px 28px rgba(0,0,0,.3);overflow:hidden}
+.mm-pop{position:absolute;right:0;top:calc(100% + 6px);z-index:40;width:340px;max-height:min(70dvh,520px);display:flex;flex-direction:column;border:1px solid var(--line2);border-radius:10px;background:var(--s3);box-shadow:0 10px 28px rgba(0,0,0,.3);overflow:hidden}
 .mm-search{display:flex;align-items:center;gap:8px;padding:8px 10px;border-bottom:1px solid var(--line)}
 .mm-search svg{width:14px;height:14px;color:var(--t3);flex:none}
 .mm-search input{flex:1;min-width:0;border:0;outline:0;background:none;color:var(--t1);font-size:13px}
@@ -119,9 +119,13 @@
 .mm-s{flex:none;font-size:11.5px}
 .mm-none{padding:10px;font-size:12px}
 .cv.m .mm-btn{height:30px;padding:0 9px}
-.cv.m .mm-pop{position:fixed;left:8px;right:8px;top:58px;width:auto;max-height:70vh}
+.cv.m .mm-pop{position:fixed;left:8px;right:8px;top:58px;width:auto;max-height:70dvh}
 .cv.m .feed .um{flex-wrap:wrap;row-gap:2px}
 .cv.m .feed .um .tm{flex-basis:100%;text-align:right}
 .cv .rt{justify-content:flex-end}
+/* 电脑端用户气泡去向：短名（管家、负责人）保持单行不竖折，超长名称限宽省略（悬停看 title 全称） */
+.cv:not(.m) .um .tm{flex-shrink:0}
+.cv:not(.m) .um .rt{flex-shrink:0}
+.cv:not(.m) .um .rt .who-n{display:inline-block;max-width:240px;white-space:nowrap;overflow-wrap:normal;overflow:hidden;text-overflow:ellipsis;vertical-align:bottom}
 .cb-line{flex-wrap:wrap;row-gap:4px}
 .cb-line .rm-act{white-space:nowrap;flex:none}

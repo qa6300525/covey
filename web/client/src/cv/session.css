@@ -27,5 +27,5 @@
 .rm-lead-head{display:flex;align-items:center;gap:12px;margin:0 0 6px;padding:0 28px}
 .rm-lead-head .rm-lead-note{flex:1;min-width:0;margin:0;padding:0}
 .cv.m .sx-btn{height:30px;padding:0 9px 0 7px}
-.cv.m .sx-pop{position:fixed;left:8px;right:8px;top:58px;width:auto;max-height:70vh;overflow:auto}
+.cv.m .sx-pop{position:fixed;left:8px;right:8px;top:58px;width:auto;max-height:70dvh;overflow:auto}
 @media (max-width:767px){.rm-lead-head{padding:0 12px}}

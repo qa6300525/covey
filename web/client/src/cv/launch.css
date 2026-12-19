@@ -24,7 +24,7 @@
 .cv .lx-newbox .mcomp{margin:0}
 .cv .lx-cfg{margin-top:12px}
 @media (max-width:767px){
-  .cv .lx-panel{width:calc(100% - 20px);margin:0 10px 6px;max-height:52vh;overflow-y:auto}
+  .cv .lx-panel{width:calc(100% - 20px);margin:0 10px 6px;max-height:52dvh;overflow-y:auto}
   .cv .lx-panel.flat{width:100%;margin:0;max-height:none;overflow:visible}
   .cv .lx-line{padding:0 12px 6px}
   .cv .lx-hint{padding:0 14px 6px}

@@ -74,6 +74,8 @@ export function useScrollFollow({
   // 问题卡露在可视区里时不画「回到最新」，避免窄屏下悬浮按钮盖住问题卡上沿
   const [askSeen, setAskSeen] = useState<boolean>(false);
   const restored = useRef<boolean>(false);
+  /** 已对某个待答长问题卡执行过首屏顶对齐的 token，避免用户下滑作答后被再次拉回顶部 */
+  const landedQuestionToken = useRef<string | null>(null);
   const [hl, setHl] = useState<number | null>(null);
   const clickAt = useRef<number>(0);
   const userAt = useRef<number>(0);
@@ -102,6 +104,7 @@ export function useScrollFollow({
   if (prevTopicRef.current !== topicKey) {
     prevTopicRef.current = topicKey;
     restored.current = false;
+    landedQuestionToken.current = null;
     cameBack.current = false;
     doneFor.current = '';
     clickAt.current = 0;
@@ -125,9 +128,35 @@ export function useScrollFollow({
 
   const metrics = (el: HTMLElement): F.Metrics => ({ top: el.scrollTop, height: el.scrollHeight, client: el.clientHeight });
 
+  /** 待答问题卡高度接近或超过滚动视口时首屏对齐问题卡顶部锚点并保留安全顶距；短问题卡返回 false 沿用滚底 */
+  const landOnTallQuestion = useCallback((el: HTMLElement): boolean => {
+    const panel: HTMLElement | null = el.querySelector<HTMLElement>('[data-question-anchor="1"]');
+    if (!panel) return false;
+    const token: string = panel.dataset.questionToken || '__open__';
+    if (landedQuestionToken.current === token) return false;
+    const panelRect: DOMRect = panel.getBoundingClientRect();
+    const elRect: DOMRect = el.getBoundingClientRect();
+    const target: number | null = F.tallQuestionLandingTop({
+      panelTop: panelRect.top - elRect.top + el.scrollTop,
+      panelHeight: panelRect.height,
+      scrollHeight: el.scrollHeight,
+      clientHeight: el.clientHeight,
+    });
+    if (target === null) return false;
+    el.scrollTop = target;
+    ownUntilRef.current = Date.now() + OWN_SCROLL_TOKEN_MS;
+    lastHeightRef.current = el.scrollHeight;
+    lastClientHRef.current = el.clientHeight;
+    fs.current = F.start(false, el.scrollTop);
+    if (el.scrollTop > 0) fs.current = { ...fs.current, ownTop: el.scrollTop, lastTop: el.scrollTop };
+    landedQuestionToken.current = token;
+    return true;
+  }, []);
+
   const pull = useCallback((): void => {
     const el: HTMLDivElement | null = box.current;
     if (!el || !restored.current || !fs.current.follow) return;
+    if (landOnTallQuestion(el)) return;
     const before: number = el.scrollTop;
     const targetTop: number = Math.max(0, el.scrollHeight - el.clientHeight);
     if (Math.abs(before - targetTop) > 1) {
@@ -137,7 +166,7 @@ export function useScrollFollow({
     lastHeightRef.current = el.scrollHeight;
     lastClientHRef.current = el.clientHeight;
     fs.current = F.pulled(fs.current, before, el.scrollTop);
-  }, []);
+  }, [landOnTallQuestion]);
 
   const syncLatest = useCallback((): void => {
     const el: HTMLDivElement | null = box.current;
@@ -195,6 +224,10 @@ export function useScrollFollow({
       return;
     }
     restored.current = true;
+    if (landOnTallQuestion(el)) {
+      syncLatest();
+      return;
+    }
     el.scrollTop = el.scrollHeight;
     ownUntilRef.current = Date.now() + OWN_SCROLL_TOKEN_MS;
     lastHeightRef.current = el.scrollHeight;
