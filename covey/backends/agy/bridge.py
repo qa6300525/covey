@@ -55,6 +55,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 
 from covey.backends.agy import accounts, trajectory
 from covey.backends.agy.custom_agents import BUILTIN_SUBAGENTS, custom_subagent
@@ -75,7 +76,7 @@ from covey.core.result import MAX_REPLY_BYTES
 from covey.core.state import read_object, update_json
 from covey.core.steer import SteerRefused, keeps_running, refuse_steer, steer_text
 from covey.core.steps import AnswerNotes, Steps
-from covey.core.text import cut_middle, redact, tool_detail
+from covey.core.text import cut_middle, error_reason, redact, tool_detail
 from covey.core.usage import TurnTokens
 
 DEFAULT_MODEL = ""  # agy's own default (its saved /model, else the account's).
@@ -157,6 +158,11 @@ BARE_400_RE = re.compile(r"\bINVALID_ARGUMENT \(code 400\): Request contains an 
                          r"(?=[ \t]*(?:\(response may be truncated\))?[ \t]*(?:$|\"))", re.M)
 CODE_400_RE = re.compile(r"\(code 400\)")
 NOT_FOUND, BARE_400 = "not_found", "bare_400"
+# A turn whose last reply was cut off on its way (StreamRows.truncated): agy said SUCCESS and exited 0, but the
+# model's stream closed early and the tool call it was writing never ran. ``stream_outcome``'s code alone (a process
+# that exited otherwise stays what the exit says); ``run_stream`` goes on once in the same conversation, as after a
+# request ``lost_midway`` names, and, cut off again, ends the turn as server_fault. Never a code of the job record.
+STREAM_TRUNCATED = "stream_truncated"
 # agy's AGY_ERROR line names the request that failed ("error_id":"<trajectory>-<step>"): its step number is no status
 # code (e.g. step 401 or 429). Stripped when scanning errors; shown on the failure card as 报错号 (``error_id``).
 ERROR_ID_RE = re.compile(r'"error_id"\s*:\s*"([^"]*)"')
@@ -174,10 +180,17 @@ REFRESH_HINT_FILE = ".agy-refresh-hint"
 # Transient AGY model-mapping glitches (cold-start or remote catalog race), excluding deterministic effort mismatches.
 TRANSIENT_MODEL_MAP_RE = re.compile(r"unknown model key|MODEL_PLACEHOLDER_\w+|model mapping|failed to resolve model", re.I)
 EFFORT_MISMATCH_RE = re.compile(r"--effort\s+is\s+not\s+supported", re.I)
+# agy refusing the model or its effort before its conversation began: the model catalog it fetched at start may lack
+# the model's efforts for a moment. Checked strictly AFTER the 05b80e40c Available models: omission guard so a genuinely
+# absent model fails fast as model_unavailable instead of retrying.
+UNSTARTED_MODEL_MAP_RE = re.compile(r"invalid model selection|--effort\s+is\s+not\s+supported", re.I)
 LONG_RESET = 6 * 3600  # A quota back later than this is a spent one, not a passing limit (app/auto_retry.py MAX_RESET_WAIT).
 RESET_RE = re.compile(r"\b(?:reset|refresh)\w*\s+(?:after|in)\s+((?:\d+\s*[dhms]\s*)+)", re.I)
 UNSAID = ("root_failed", "process_exit", "root_incomplete", "output_missing")  # Codes that say nothing of their own.
 RETRIED = ("rate_limited", "server_fault")  # What app/auto_retry.py retries, of what error_code says.
+# A whole page written in one tool call takes the model minutes to generate and can hit a model stream cut off that
+# agy takes for whole (StreamRows.truncated). Added only to ordinary topic turns on agy.
+WRITE_IN_PARTS = "超过约 300 行或 20 KB 的文件，先写骨架，再分几次追加或编辑，不要在一次工具调用里写完。"
 NOT_LOGGED_IN = ("Antigravity 还没有登录：在运行机器人的账号下执行一次 agy，选 Google OAuth 登录"
                  "（远程机器上打开它给的链接、把授权码贴回终端），再重试本轮。")
 # A project lead's turn (core/harness.py LEAD): agy's own deny rules for this run alone (``--settings`` is never saved): no
@@ -809,6 +822,13 @@ def usage_counts(usage):
     return output, uncached, read
 
 
+def spent_tokens(usage):
+    """Whether agy's ``usage`` counts any token: True, False when every count it has is 0, None when it has none (no
+    usage, or one without counts)."""
+    counts = [value for value in usage.values() if type(value) is int] if isinstance(usage, dict) else []
+    return any(value > 0 for value in counts) if counts else None
+
+
 def _agy_context_window(model, usage=None):
     """Reported or known context window size for ``model`` on Antigravity; None when unknown."""
     if isinstance(usage, dict):
@@ -1208,6 +1228,33 @@ def models_from_listing(text):
     return catalog
 
 
+def resolve_model_effort(model: str, effort: str, levels: list[str] | None) -> tuple[str, str]:
+    """Resolve ``(model, effort)`` CLI arguments for ``agy`` from base ``model``, desired ``effort`` and catalog
+    ``levels``.
+
+    Current production contract preserves native combined ``<base>-<effort>`` slugs (omitting ``--effort``) when the
+    saved catalog confirms ``effort`` is a valid level for ``model``; models listed with ``levels == []`` drop
+    ``effort``; legacy combined slugs already ending with ``-<effort>`` are kept without double-suffixing.
+    Centralized here so ``AntigravityBackend._command`` and ``handoff.summary_argv`` share a single switch point.
+    """
+    resolved_model = str(model or "")
+    resolved_effort = "" if levels == [] else str(effort or "")
+    if (resolved_model and resolved_effort and levels and resolved_effort in levels
+            and not resolved_model.endswith(f"-{resolved_effort}")):
+        return f"{resolved_model}-{resolved_effort}", ""
+    return resolved_model, resolved_effort
+
+
+def _is_ordinary_topic_turn(ctx) -> bool:
+    """Whether ``ctx`` is an ordinary topic turn (eligible for ``WRITE_IN_PARTS``): excludes coordinator turns
+    (butler/lead/steward), tool-limited turns (LEAD/CONSULT/PROXY/READ/LOOK), council guests, and remote read-only."""
+    opts = ctx.options or {}
+    if (opts.get(TOOL_LIMIT) or opts.get("mcp_config") or opts.get("compact_instructions")
+            or opts.get("coordinator") or council_guest(ctx) or remote_read_only(ctx)):
+        return False
+    return True
+
+
 class AntigravityBackend(BackendRuntime):
     def add_cli_args(self, parser):
         parser.add_argument("--agy-cmd", default="agy")
@@ -1397,6 +1444,19 @@ class AntigravityBackend(BackendRuntime):
         row = self.model_catalog(ctx).get(model) if model else None
         return None if row is None else [level["effort"] for level in row["supported_reasoning_levels"]]
 
+    def _listed_model_aliases(self, ctx, effort: str) -> tuple[str, ...]:
+        """Catalog display-name aliases for ``ctx.model`` (with and without ``effort``) for Available models matching."""
+        if not ctx.model:
+            return ()
+        row = self.model_catalog(ctx).get(ctx.model)
+        display = str((row or {}).get("display_name") or "").strip()
+        if not display:
+            return ()
+        aliases = [display]
+        if effort:
+            aliases.insert(0, f"{display} ({effort})")
+        return tuple(aliases)
+
     def argv(self, ctx, session_id, *, allow_slash=False):
         argv, _ = self._command(ctx, session_id, allow_slash=allow_slash)
         return argv
@@ -1404,15 +1464,9 @@ class AntigravityBackend(BackendRuntime):
     def _command(self, ctx, session_id, *, allow_slash):
         """Return the command and the exact native model name verified by the catalog used to build it."""
         # A model the catalog lists without budgets takes no --effort (agy refuses one).
-        # For models whose budgets came from ``agy models``' ``<base>-<effort>`` slugs (e.g. gemini-4-neon-high),
-        # pass the native combined slug directly without ``--effort`` so agy does not reject ``--effort`` when
-        # its online catalog check is degraded.
+        # Model/effort resolution is centralized in ``resolve_model_effort`` (shared with handoff.summary_argv).
         levels = self.levels(ctx, ctx.model)
-        model = ctx.model
-        effort = "" if levels == [] else ctx.effort
-        if model and effort and levels and effort in levels and not model.endswith(f"-{effort}"):
-            model = f"{model}-{effort}"
-            effort = ""
+        model, effort = resolve_model_effort(ctx.model, ctx.effort, levels)
         is_consult = consulting(ctx)
         is_council = council_guest(ctx)
         return [*ctx.backend_cmd, "--output-format", "stream-json", "--input-format", "stream-json",
@@ -1437,6 +1491,7 @@ class AntigravityBackend(BackendRuntime):
         prompt_text, has_slash = _hoist_slash_command(message)
         stdin = json.dumps({"event": "user", "message": {"content": prompt_text}}, ensure_ascii=False) + "\n"
         argv, listed_model = self._command(ctx, request.session_id, allow_slash=has_slash)
+        listed_aliases = self._listed_model_aliases(ctx, ctx.effort) if listed_model else ()
         env = native_env(self.environment(ctx))
         checkpoint_path = request.inputs.checkpoint_path if request.inputs else ""
         homes = Homes(ctx, rules, request.session_id, checkpoint_path=checkpoint_path)
@@ -1453,6 +1508,7 @@ class AntigravityBackend(BackendRuntime):
                     return homes.env(new_env), note
 
                 result = run_stream(request, argv, stdin, homes.env(env), listed_model=listed_model,
+                                    listed_aliases=listed_aliases,
                                     switch=None if switch is None else _switch,
                                     homes=homes, refresh_env=lambda: homes.env(base_env[0]))
                 if not homes.verified:
@@ -1483,8 +1539,9 @@ class AntigravityBackend(BackendRuntime):
             return ()
         if ctx.options.get(TOOL_LIMIT) == LEAD:
             return ("跨轮等待或定时回看只通过检查点或负责人下一轮交接处理，禁止调用原生 schedule 工具。",)
+        parts = (WRITE_IN_PARTS,) if _is_ordinary_topic_turn(ctx) else ()
         return ("调 invoke_subagent 派发只读子代理后，不要循环调 manage_subagents 忙轮询，等系统异步唤醒交回结果；"
-                "跨轮等待只写检查点 revisit，不要调用原生 schedule 工具。",)
+                "跨轮等待只写检查点 revisit，不要调用原生 schedule 工具。", *parts)
 
     def startup_lines(self, ctx):
         return [f"agy_cmd={ctx.backend_cmd} model={ctx.model or '(agy default)'} effort={ctx.effort or '(default)'} "
@@ -1871,6 +1928,7 @@ class StreamRows:
         self.process = None
         self.kinds = {}  # step_index -> step_type, of the root conversation's steps
         self.texts = {}  # step_index -> what an agent_response step wrote
+        self.reply_usage = {}  # step_index -> the usage an agent_response step of the root ended DONE with
         # For StallWatch: when the process last printed a line (time.monotonic), the tool and subagent steps of any
         # conversation under way, until when a timer (schedule) of its waits, and whether a background subagent is out.
         self.last = time.monotonic()
@@ -1932,6 +1990,21 @@ class StreamRows:
         last = max((index for index, kind in self.kinds.items() if kind != "agent_response"), default=-1)
         answer = "".join(self.texts[index] for index in sorted(self.texts) if index > last).strip()
         return answer if answer and response.endswith(answer) else response
+
+    @property
+    def truncated(self) -> bool:
+        """Whether the root conversation's last reply was cut off on its way: its agent_response step ended DONE with
+        no token counted and no tool or subagent step after it. A step with no usage at all counts only when the
+        result's usage says 0 too (an agy that tells its usage on the result alone)."""
+        if self.result is None or not self.reply_usage:
+            return False
+        # ``default``: a malformed row may have said another step_type for the step since (``kinds`` keeps the last).
+        last = max((index for index, kind in self.kinds.items() if kind == "agent_response"), default=None)
+        if last is None or last not in self.reply_usage or any(
+                kind in ("tool", "subagent") and index > last for index, kind in self.kinds.items()):
+            return False
+        spent = spent_tokens(self.reply_usage[last])
+        return spent is False or (spent is None and spent_tokens(self.result.get("usage")) is False)
 
     def observe(self, p):
         self.process = p
@@ -2036,6 +2109,8 @@ class StreamRows:
                         pass
                 if self.kinds[index] == "agent_response" and isinstance(step.get("text_delta"), str):
                     self.texts[index] = self.texts.get(index, "") + step["text_delta"]
+                if self.kinds[index] == "agent_response" and step.get("state") == "DONE":
+                    self.reply_usage[index] = step.get("usage")
         try:
             with self.adapter.lock:
                 self.adapter.accept(row, time.time())
@@ -2096,19 +2171,101 @@ def parse_available_models(stderr) -> list[str]:
     return found
 
 
-def available_models_contains(available: list[str], model: str) -> bool:
-    """Whether ``model`` (slug or display name) matches any entry parsed from ``Available models:``."""
-    target = re.sub(r"[^a-z0-9]+", "-", str(model or "").strip().lower()).strip("-")
-    if not target or not available:
+def _normalize_model_slug(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", str(text or "").strip().lower()).strip("-")
+
+
+def _split_model_effort(slug: str) -> tuple[str, str]:
+    base, _, effort = slug.rpartition("-")
+    if effort in EFFORTS and base:
+        return base, effort
+    return slug, ""
+
+
+def _stem_and_versions(base_slug: str) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    tokens = [tok for tok in base_slug.split("-") if tok]
+    stem = tuple(tok for tok in tokens if not tok.isdigit())
+    versions = tuple(tok for tok in tokens if tok.isdigit())
+    return stem, versions
+
+
+def _model_forms(text: str) -> list[str]:
+    """Normalized slug forms for a model label or ``Available models:`` entry (``slug (Display Name)``,
+    ``slug\\tDisplay Name``, plain slug, or plain display name)."""
+    raw = str(text or "").strip()
+    if not raw:
+        return []
+    forms: list[str] = []
+    if "\t" in raw:
+        left, _, right = raw.partition("\t")
+        for part in (left, right):
+            slug = _normalize_model_slug(part)
+            if slug and slug not in forms:
+                forms.append(slug)
+        return forms
+    idx = raw.find("(")
+    if idx > 0 and raw.endswith(")") and " " not in raw[:idx].strip():
+        prefix = raw[:idx].strip()
+        inner = raw[idx + 1:-1].strip()
+        for part in (prefix, inner):
+            slug = _normalize_model_slug(part)
+            if slug and slug not in forms:
+                forms.append(slug)
+    full = _normalize_model_slug(raw)
+    if full and full not in forms:
+        forms.append(full)
+    return forms
+
+
+def _model_slugs_match(left: str, right: str) -> bool:
+    if not left or not right:
         return False
+    if left == right:
+        return True
+    l_base, l_eff = _split_model_effort(left)
+    r_base, r_eff = _split_model_effort(right)
+    if l_eff and r_eff and l_eff != r_eff:
+        return False
+    if l_base == r_base:
+        return True
+    l_stem, l_ver = _stem_and_versions(l_base)
+    r_stem, r_ver = _stem_and_versions(r_base)
+    # Display names may omit the numeric family version (e.g. "Gemini Neon (High)" vs "gemini-4-neon-high"),
+    # while distinct explicit numeric versions (e.g. "gemini-3-neon" vs "gemini-4-neon") must never match.
+    return bool(l_stem and l_stem == r_stem and (not l_ver or not r_ver))
+
+
+def _explicit_versions(forms: list[str]) -> set[tuple[str, ...]]:
+    versions: set[tuple[str, ...]] = set()
+    for form in forms:
+        base, _ = _split_model_effort(form)
+        _, ver = _stem_and_versions(base)
+        if ver:
+            versions.add(ver)
+    return versions
+
+
+def available_models_contains(available: list[str], model: str, *, aliases: tuple[str, ...] = ()) -> bool:
+    """Whether ``model`` (slug or display name, plus optional catalog ``aliases``) matches any entry parsed from
+    ``Available models:``."""
+    if not available:
+        return False
+    targets: list[str] = []
+    for raw in (model, *aliases):
+        for form in _model_forms(raw):
+            if form not in targets:
+                targets.append(form)
+    if not targets:
+        return False
+    target_versions = _explicit_versions(targets)
     for entry in available:
-        text = str(entry or "").strip()
-        if not text:
+        forms = _model_forms(entry)
+        entry_versions = _explicit_versions(forms)
+        # If both the target and the entry declare explicit numeric versions (e.g. gemini-3-neon vs
+        # "gemini-4-neon-high (Gemini Neon (High))"), they must agree — never bypass via the unversioned display name.
+        if target_versions and entry_versions and target_versions.isdisjoint(entry_versions):
             continue
-        first_tok = text.split()[0].strip().lower()
-        first_slug = re.sub(r"[^a-z0-9]+", "-", first_tok).strip("-")
-        full_slug = re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
-        if target in (first_tok, first_slug, full_slug):
+        if any(_model_slugs_match(target, form) for target in targets for form in forms):
             return True
     return False
 
@@ -2125,30 +2282,40 @@ def _touch_catalog_refresh_hint(state_dir) -> None:
         pass
 
 
-def is_transient_model_map(words, *, stderr: str = "", listed_model: str = "") -> bool:
+def is_transient_model_map(words, began: bool = False, *, stderr: str = "", listed_model: str = "",
+                           listed_aliases: tuple[str, ...] = ()) -> bool:
     """Whether ``words`` indicates a transient AGY model-mapping lookup miss eligible for 1x short retry.
 
-    When stderr includes a non-empty ``Available models:`` list that omits the requested model, returns False
-    so the turn fails fast as ``model_unavailable`` instead of retrying a removed/unlisted model.
+    Guard order (preserving 05b80e40c):
+    1. When stderr includes a non-empty ``Available models:`` list that omits the requested model, returns False
+       immediately so the turn fails fast as ``model_unavailable`` instead of retrying an absent/removed model.
+    2. Before the conversation began (``not began``), ``UNSTARTED_MODEL_MAP_RE`` (``invalid model selection`` or
+       ``--effort is not supported``) qualifies for one short retry.
+    3. Once the conversation began, ``EFFORT_MISMATCH_RE`` is never retried; transient lookup misses
+       (``TRANSIENT_MODEL_MAP_RE`` or listed ``not recognized``) still qualify.
     """
     text = str(words or "")
-    if not text or EFFORT_MISMATCH_RE.search(text):
+    if not text:
         return False
     avail = parse_available_models(stderr)
     m = MODEL_NOT_RECOGNIZED_RE.search(f"{text}\n{stderr or ''}")
     target = listed_model or (m.group(1) if m else "")
-    if avail and target and not available_models_contains(avail, target):
+    if avail and target and not available_models_contains(avail, target, aliases=listed_aliases):
+        return False
+    if not began and UNSTARTED_MODEL_MAP_RE.search(text):
+        return True
+    if EFFORT_MISMATCH_RE.search(text):
         return False
     if TRANSIENT_MODEL_MAP_RE.search(text):
         return True
-    if listed_model and m is not None and (not avail or available_models_contains(avail, listed_model)):
+    if listed_model and m is not None and (not avail or available_models_contains(avail, listed_model, aliases=listed_aliases)):
         return True
     return False
 
 
 def stream_outcome(rows, rc, cancel_event, stderr=""):
     """(status, code) of a run whose output the reader has drained; ("completed", "") when the result's
-    ``response`` is the reply."""
+    ``response`` is the reply, never when its last reply was cut off (STREAM_TRUNCATED)."""
     result = rows.result or {}
     status, error = result.get("status"), str(result.get("error") or "")
     if rows.invalid:
@@ -2172,6 +2339,8 @@ def stream_outcome(rows, rc, cancel_event, stderr=""):
         return "failed", "root_failed"
     if cancel_event is not None and cancel_event.is_set():
         return "cancelled", "cancelled"
+    if getattr(rows, "truncated", False):
+        return "failed", STREAM_TRUNCATED
     text = result.get("response")
     if not isinstance(text, str) or not text.strip() or len(text.encode("utf-8")) > MAX_REPLY_BYTES:
         return "failed", "output_missing"
@@ -2249,10 +2418,19 @@ MCP_RETRY_NOTE = "Antigravity 启动偶发漏挂必需 MCP（{servers}），正�
 # Antigravity's server (lost_midway, LOST_WHAT says which): the conversation and its steps are whole, so it goes on once
 # in the same conversation.
 MAX_LOST = 1
+LOST_RETRY_DELAY = 1.5  # Short backoff before resuming after a bare 400 so transient server/session state settles.
 LOST_WHAT = {"not_found": "NOT_FOUND（404）", "bare_400": "INVALID_ARGUMENT（400，没说原因）"}
 LOST_RESUMED = ("（刚才那次模型请求被 Antigravity 的服务端回了 {what}，只丢了这一次请求，Bridge 在同一个会话里接着做："
                 f"已经做完的仍然有效，没有命令被打断；上一条回复如果已经写完，把它完整地再写一遍。{WHOLE_REPLY}）")
 LOST_NOTE = "Antigravity 服务端对一次模型请求回了 {what}，在同一个会话里接着做"
+# The root conversation's last reply was cut off on its way though agy took it for whole (StreamRows.truncated):
+# the tool call it was writing never ran. Goes on once in the same conversation; cut off again fails as server_fault.
+TRUNCATED_WHAT = "你上一条回复在生成途中被截断了：Bridge 只收到了前面一部分，里面要调的工具一个都没有执行"
+TRUNCATED_RESUMED = (f"（{TRUNCATED_WHAT}。Bridge 在同一个会话里接着做：已经做完的仍然有效，接着把没做完的做完；"
+                     f"要写的大文件分几次写，先写骨架，再分次追加或编辑，每次不超过约 300 行。{WHOLE_REPLY}）")
+TRUNCATED_BEFORE = f"（{TRUNCATED_WHAT}；要写的大文件分几次写，每次不超过约 300 行。）\n\n"
+TRUNCATED_NOTE = "模型回复在生成中被截断，在同一个会话里接着做"
+TRUNCATED_SAID = "Antigravity 的模型回复在生成途中被截断：只收到前面一部分，没有用量，也没有工具调用"
 # StallWatch (T1051): a process that printed nothing this long while none of its steps was under way is stopped, its
 # model request hung.
 STALL_SWITCH = "COVEY_AGY_STALL_MINUTES"
@@ -2614,7 +2792,8 @@ def error_words(rows, stderr) -> str:
     return "\n".join([str((rows.result or {}).get("error") or ""), *lines[-STDERR_LINES:]]).strip()
 
 
-def outcome(rows, rc, stderr, cancel_event, listed_model="", *, signed_in: bool = False):
+def outcome(rows, rc, stderr, cancel_event, listed_model="", *, signed_in: bool = False,
+            listed_aliases: tuple[str, ...] = ()):
     """``stream_outcome``, with a process that ended for want of a login said as ``authentication_error``
     (or ``server_fault`` when local credentials exist and stderr shows a transient OAuth/TLS timeout), one that said
     nothing of its own whose stderr names a safety block, region block or unusable model said as that, and, its
@@ -2636,7 +2815,8 @@ def outcome(rows, rc, stderr, cancel_event, listed_model="", *, signed_in: bool 
         # (online catalog fetch transiently failed) OR Available models actually contains listed_model.
         avail = parse_available_models(stderr)
         miss = f"model {listed_model} is not recognized as a known model or custom model in settings"
-        if miss in error_words(rows, stderr) and (not avail or available_models_contains(avail, listed_model)):
+        if miss in error_words(rows, stderr) and (not avail or available_models_contains(
+                avail, listed_model, aliases=listed_aliases)):
             if cancelled:
                 return "cancelled", "cancelled"
             code = "server_fault"
@@ -2759,7 +2939,16 @@ def _emit_mcp_diagnostic(request, rc, stderr, diag: dict, *, retrying: bool = Fa
         pass
 
 
-def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", homes=None, refresh_env=None):
+def said_cut_off(rows, then) -> None:
+    """Say in runner.log that ``rows``' last reply was cut off (StreamRows.truncated) and what the turn does ``then``."""
+    logging.getLogger(__name__).warning(
+        "agy reply cut off: conversation %s, its step %s ended DONE with no usage and no tool after it; %s",
+        rows.sid, max(rows.reply_usage), then,
+    )
+
+
+def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", listed_aliases=(), homes=None,
+               refresh_env=None):
     """One job's turn: agy processes, the first with the prompt, each next one resuming the same conversation with
     the supplements that stopped the one before (AgyControl), or, after one that failed as SWITCHED, in the environment
     ``switch`` gives for the failure (the agy_turn hook's ``(env, note)``; None: the turn fails as it did)."""
@@ -2772,12 +2961,15 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", homes
     deadline = time.monotonic() + ctx.timeout if ctx.timeout > 0 else None
     rows = StreamRows(request, adapter, expected_session, control)
     rc, stderr, forced_cleanup = None, "", False
+    raised = {}  # The exception that ended the turn, if one did, as the backend_failure event says it.
     status, code, text = "failed", "root_incomplete", ""
+    cut = False  # The turn ended on a reply cut off (STREAM_TRUNCATED), reported as server_fault.
     switches = 0
     startup_retries = 0
     map_retries = 0
     mcp_retries = 0
     lost = 0
+    lost_kinds: list[str] = []
     stall, stalls, hung = (0.0 if device_of(ctx) else stall_seconds()), 0, False
     try:
         request.observers.control(control)
@@ -2786,6 +2978,9 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", homes
     try:
         state.invalidate()
         while True:
+            # This process's own: one that fails to start after a retry has no exit code, and the last one's words are
+            # not its (an OSError with an exit code reads as transport_error).
+            rc, stderr = None, ""
             left = 0 if deadline is None else max(1, int(deadline - time.monotonic()))
             # Where this process keeps its conversations (its HOME, the account the agy_turn hook gave it): a tool step's
             # summary is read there (tool_summary); a device's are on the device.
@@ -2829,7 +3024,13 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", homes
             if message and rows.sid is None:
                 break
             if message:
-                # Stopped for a supplement (or one came as it ended): the same conversation goes on with it.
+                # Stopped for a supplement (or one came as it ended): the same conversation goes on with it. One that
+                # came as a reply cut off ended it (agy had exited, nothing was stopped) goes with what happened.
+                signed_in = bool(not device_of(ctx) and agy_home.signed_in(env))
+                if outcome(rows, rc, stderr, cancel_event, listed_model, signed_in=signed_in,
+                           listed_aliases=listed_aliases)[1] == STREAM_TRUNCATED:
+                    said_cut_off(rows, "going on with the supplement")
+                    message = TRUNCATED_BEFORE + message
                 argv, stdin = resume_argv(argv, rows.sid), user_line(message)
                 rows = StreamRows(request, adapter, rows.sid, control, resumed=True)
                 adapter.stopped(time.time())
@@ -2837,7 +3038,8 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", homes
                     control.emit("steer_read", {"event_id": event_id})
                 continue
             signed_in = bool(not device_of(ctx) and agy_home.signed_in(env))
-            status, code = outcome(rows, rc, stderr, cancel_event, listed_model, signed_in=signed_in)
+            status, code = outcome(rows, rc, stderr, cancel_event, listed_model, signed_in=signed_in,
+                                   listed_aliases=listed_aliases)
             if status == "completed":
                 mcp_diag = (
                     homes.verify_mcp(rows.sid, rows, stderr, min_gen_idx=before_gen_idx)
@@ -2880,9 +3082,21 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", homes
                     rows = StreamRows(request, adapter, rows.sid or rows.expected_session, control,
                                       resumed=rows.resumed or rows.sid is not None)
                     continue
+                if lost > 0:
+                    logging.getLogger(__name__).warning(
+                        "agy lost midway recovered: conversation %s, lost_retries=%d, kinds=%s",
+                        rows.sid, lost, ",".join(lost_kinds),
+                    )
                 break
-            if (status == "failed" and code in ("model_unavailable", "server_fault") and map_retries < MAX_MAP_RETRIES
-                    and is_transient_model_map(error_words(rows, stderr), stderr=stderr, listed_model=listed_model)
+            if code == STREAM_TRUNCATED:
+                said_cut_off(rows, "going on in the same conversation" if lost < MAX_LOST and not control.closing
+                             else "the turn fails as server_fault")
+            map_words = error_words(rows, stderr) or "\n".join(stderr_lines(stderr))
+            if (status == "failed"
+                    and code in ("model_unavailable", "server_fault", "process_exit", "root_failed", "root_incomplete")
+                    and map_retries < MAX_MAP_RETRIES
+                    and is_transient_model_map(map_words, rows.sid is not None, stderr=stderr,
+                                               listed_model=listed_model, listed_aliases=listed_aliases)
                     and not cancel_event.is_set() and not control.closing):
                 map_retries += 1
                 if cancel_event.wait(MAP_RETRY_DELAY) or control.closing:
@@ -2899,15 +3113,30 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", homes
                 continue
             if status == "failed" and code == "model_unavailable":
                 _touch_catalog_refresh_hint(getattr(ctx, "state_dir", None))
-            what = (lost_midway(rows, stderr) if status == "failed" and (code == "server_fault" or code in UNSAID)
-                    and lost < MAX_LOST and not cancel_event.is_set() and not control.closing else "")
+            # A reply cut off is outcome's own (it weighs the exit code); lost_midway names the requests agy said it lost.
+            what = ("" if status != "failed" or lost >= MAX_LOST or cancel_event.is_set() or control.closing
+                    else STREAM_TRUNCATED if code == STREAM_TRUNCATED
+                    else lost_midway(rows, stderr) if code == "server_fault" or code in UNSAID else "")
             if what:
-                lost, said = lost + 1, LOST_WHAT[what]
-                argv, stdin = next_words(rows, argv, stdin, LOST_RESUMED.format(what=said))
+                delay = LOST_RETRY_DELAY if what == BARE_400 else 0.0
+                if delay > 0 and (cancel_event.wait(delay) or control.closing):
+                    break
+                lost += 1
+                lost_kinds.append(what)
+                if what == STREAM_TRUNCATED:
+                    resumed, note = TRUNCATED_RESUMED, TRUNCATED_NOTE
+                else:
+                    said_what = LOST_WHAT[what]
+                    logging.getLogger(__name__).warning(
+                        "agy lost midway (%s): conversation %s, lost_retries=%d/%d, backoff=%.1fs, error_id=%s",
+                        what, rows.sid, lost, MAX_LOST, delay, error_id(stderr) or "-",
+                    )
+                    resumed, note = LOST_RESUMED.format(what=said_what), LOST_NOTE.format(what=said_what)
+                argv, stdin = next_words(rows, argv, stdin, resumed)
                 rows = StreamRows(request, adapter, rows.sid, control, resumed=True)
                 now = time.time()
                 adapter.stopped(now)
-                adapter.emit("progress_note", {"id": f"agy-lost-{lost}", "text": LOST_NOTE.format(what=said),
+                adapter.emit("progress_note", {"id": f"agy-lost-{lost}", "text": note,
                                                "received_at": now})
                 continue
             switched_env = False
@@ -2955,11 +3184,19 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", homes
                 continue
             break
         signed_in = bool(not device_of(ctx) and agy_home.signed_in(env))
-        status, code = outcome(rows, rc, stderr, cancel_event, listed_model, signed_in=signed_in)
+        status, code = outcome(rows, rc, stderr, cancel_event, listed_model, signed_in=signed_in,
+                               listed_aliases=listed_aliases)
+        if code == STREAM_TRUNCATED:
+            cut, code = True, "server_fault"  # Cut off again: app/auto_retry.py tries again later.
         if status == "failed" and code == "model_unavailable":
             _touch_catalog_refresh_hint(getattr(ctx, "state_dir", None))
         if hung and status != "completed" and not cancel_event.is_set():
             status, code = "failed", "server_fault"  # app/auto_retry.py tries again later.
+        if status != "completed" and lost > 0:
+            logging.getLogger(__name__).warning(
+                "agy turn failed after lost_retries=%d (%s): conversation %s, code=%s, error_id=%s",
+                lost, ",".join(lost_kinds), rows.sid, code, error_id(stderr) or "-",
+            )
         if status == "completed":
             text = rows.reply()
             state.preserve(rows.sid, ("antigravity-stream", rows.sid, state.run_id), ("final:" + state.run_id,), text)
@@ -2971,9 +3208,25 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", homes
         if not state.enabled:
             raise subprocess.TimeoutExpired("agy", ctx.timeout) from None
         status, code = "timed_out", "timeout"
-    except OSError:
+    except OSError as exc:
+        logging.getLogger(__name__).warning(
+            "agy turn ended by %s; its stderr: %s\n%s",
+            error_reason(exc, LINE_CHARS),
+            " | ".join(stderr_lines(stderr)) or "(nothing)",
+            "".join(traceback.format_tb(exc.__traceback__)).rstrip(),
+        )
+        raised = {"exception": type(exc).__name__}
+        if type(exc.errno) is int:
+            raised["errno"] = exc.errno
         code = "process_exit" if rc is None else "transport_error"
-    except Exception:
+    except Exception as exc:
+        logging.getLogger(__name__).warning(
+            "agy turn ended by %s; its stderr: %s\n%s",
+            error_reason(exc, LINE_CHARS),
+            " | ".join(stderr_lines(stderr)) or "(nothing)",
+            "".join(traceback.format_tb(exc.__traceback__)).rstrip(),
+        )
+        raised = {"exception": type(exc).__name__}
         code = "storage_failed" if state.storage_failed else "protocol_error"
     finally:
         with control.lock:
@@ -2991,6 +3244,8 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", homes
         try:
             request.emit("backend_failure", {"status": status, "code": code, "stage": "turn",
                                              **({"exit_code": rc} if type(rc) is int else {}),
+                                             **({"lost_retries": lost} if lost else {}),
+                                             **raised,
                                              "stderr": stderr_lines(stderr)}, None)
         except Exception:
             pass
@@ -3012,7 +3267,8 @@ def run_stream(request, argv, stdin, env, switch=None, *, listed_model="", homes
                           identity=bool(rows.sid and rows.result is not None and not rows.invalid),
                           cleanup=not forced_cleanup and type(observed) is int and (rc is None or observed == rc),
                           cancel_event=cancel_event, emit=request.emit, session_untouched=untouched)
-    said = ("" if status != "failed" else said_words(rows, stderr, rc) if not (hung and code == "server_fault")
+    said = ("" if status != "failed" else TRUNCATED_SAID if cut
+            else said_words(rows, stderr, rc) if not (hung and code == "server_fault")
             else STALL_SAID.format(n=stalls + 1, quiet=quiet_words(stall)) if stalls
             else STALL_SAID_ONCE.format(quiet=quiet_words(stall)))
     return failed_turn(result, ctx, code, words, reset, now, said, error_id(stderr) if status == "failed" else "")

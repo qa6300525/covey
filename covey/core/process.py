@@ -500,12 +500,17 @@ def stream_subprocess_lines(
     eof_sentinel = object()
     error_sentinel = object()
     stdout_thread: threading.Thread | None = None
+    stdin_thread: threading.Thread | None = None
+    stdin_error: list[Exception] = []
     stderr_thread, timer, cancel_thread = _watch_process(proc, stderr_parts, timeout, timed_out, cancel_event,
                                                          cancelled, finished, drained)
     try:
         if process_observer is not None:
             process_observer(proc)
-        if stdin_text is not None:
+        if stdin_text is not None and not device_of(ctx):
+            stdin_thread = _feed_stdin(proc, stdin_text, stdin_error)
+        elif stdin_text is not None:
+            # A device's input is frames on its link, never a pipe that fills: written here, its failure raised here.
             assert proc.stdin is not None
             proc.stdin.write(stdin_text)
             proc.stdin.close()
@@ -571,11 +576,15 @@ def stream_subprocess_lines(
         if timed_out.is_set():
             raise subprocess.TimeoutExpired(argv, timeout)
         rc = proc.wait()
+        if stdin_thread is not None:
+            stdin_thread.join(timeout=1)
         stderr_thread.join(timeout=1)
         if cancelled.is_set():
             raise JobCancelled("任务已手动停止")
         if timed_out.is_set():
             raise subprocess.TimeoutExpired(argv, timeout)
+        if stdin_error:
+            raise stdin_error[0]
         return rc, "".join(stderr_parts)
     finally:
         _reap_process(
@@ -585,8 +594,36 @@ def stream_subprocess_lines(
             cancel_thread,
             stderr_thread,
             stdout_thread,
+            stdin_thread=stdin_thread,
             fast_exit=timed_out.is_set() or cancelled.is_set(),
         )
+
+
+def _feed_stdin(proc, text, errors):
+    """Start writing ``text`` to the process's stdin and closing it, in a thread of its own; return the thread. Written
+    while its stdout is read: a pipe holds 8 KB on a machine whose user is over its pipe quota, so a process that says
+    more than that before it reads its input would wait on us as we waited on it. One that exits before reading it all
+    (a CLI refusing its arguments or its login at start) breaks the pipe: why is in its exit code and stderr, as
+    subprocess.communicate has it. Any other failure goes to ``errors`` (raised once the process is reaped) and kills
+    its group, so the read of its stdout ends."""
+    def feed() -> None:
+        try:
+            proc.stdin.write(text)
+            proc.stdin.close()
+        except BrokenPipeError:
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+        except Exception as exc:  # noqa: BLE001 - raised by stream_subprocess_lines
+            errors.append(exc)
+            signal_group(proc, signal.SIGKILL)
+            kill_leftovers(proc)
+            with contextlib.suppress(OSError):
+                proc.stdin.close()
+
+    assert proc.stdin is not None
+    thread = threading.Thread(target=feed, name="stdin-feed", daemon=True)
+    thread.start()
+    return thread
 
 
 def _watch_process(proc, stderr_parts, timeout, timed_out, cancel_event, cancelled, finished, drained=None):
@@ -637,7 +674,8 @@ def _watch_process(proc, stderr_parts, timeout, timed_out, cancel_event, cancell
     return stderr_thread, timer, cancel_thread
 
 
-def _reap_process(proc, finished, timer, cancel_thread, stderr_thread, stdout_thread=None, *, fast_exit: bool = False):
+def _reap_process(proc, finished, timer, cancel_thread, stderr_thread, stdout_thread=None, *,
+                  stdin_thread=None, fast_exit: bool = False):
     """Stop the watchers, kill and reap the command group, and close our pipe ends."""
     finished.set()
     if timer is not None:
@@ -652,14 +690,16 @@ def _reap_process(proc, finished, timer, cancel_thread, stderr_thread, stdout_th
             proc.reap(grace=1.0)
     if cancel_thread is not None:
         cancel_thread.join(timeout=0.3 if fast_exit else 1.0)
-    # Close our pipe ends; stdout/stderr only once their reader thread is done, never under it.
+    # Close our pipe ends; stdin/stdout/stderr only once their threads are done, never under them (stdin's may still
+    # wait on a pipe a command the process started holds).
     join_deadline = time.monotonic() + (0.25 if fast_exit else 1.0)
-    for reader in (stdout_thread, stderr_thread):
-        if reader is not None and reader.is_alive():
-            reader.join(timeout=max(0.0, join_deadline - time.monotonic()))
+    for worker in (stdin_thread, stdout_thread, stderr_thread):
+        if worker is not None and worker.is_alive():
+            worker.join(timeout=max(0.0, join_deadline - time.monotonic()))
+    stdin_stream = None if (stdin_thread is not None and stdin_thread.is_alive()) else proc.stdin
     stdout_stream = None if (stdout_thread is not None and stdout_thread.is_alive()) else proc.stdout
     stderr_stream = None if stderr_thread.is_alive() else proc.stderr
-    for stream in (proc.stdin, stdout_stream, stderr_stream):
+    for stream in (stdin_stream, stdout_stream, stderr_stream):
         if stream is not None:
             with contextlib.suppress(OSError):
                 stream.close()

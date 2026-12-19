@@ -248,6 +248,39 @@ class HarnessSubprocessTest(unittest.TestCase):
                     except (OSError, ValueError):
                         pass
 
+    def test_a_command_that_exits_before_reading_an_input_larger_than_a_pipe_still_says_its_exit_code_and_stderr(self):
+        # agy refusing its arguments at start never read a prompt larger than the pipe holds: writing it broke
+        # the pipe, and the BrokenPipeError lost the exit code and what agy had said on stderr.
+        lines = []
+        code = ("import sys; print('refusing', flush=True); "
+                "sys.stderr.write('error: invalid model selection\\n'); sys.exit(3)")
+        rc, stderr = stream_subprocess_lines([sys.executable, "-c", code], stdin_text="x" * (256 * 1024), timeout=30,
+                                             on_line=lines.append)
+        self.assertEqual((rc, stderr, lines), (3, "error: invalid model selection\n", ["refusing"]))
+
+    def test_a_command_that_says_more_than_a_pipe_holds_before_reading_a_large_input_does_not_deadlock(self):
+        # With 8 KB pipes, writing stdin synchronously before reading stdout deadlocks when a process prints >8 KB
+        # before reading a large prompt; feeding stdin in a background daemon thread prevents the deadlock, while
+        # non-BrokenPipeError write failures (e.g. unencodable text) still raise and stop the command group.
+        lines = []
+        code = ("import sys\nfor n in range(256): print('o' * 1023, flush=True)\n"
+                "print(len(sys.stdin.read()), flush=True); sys.stderr.write('done\\n')")
+        started = time.monotonic()
+        rc, stderr = stream_subprocess_lines([sys.executable, "-c", code], stdin_text="x" * (256 * 1024), timeout=10,
+                                             on_line=lines.append)
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual((rc, stderr, len(lines), lines[-1]), (0, "done\n", 257, str(256 * 1024)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "pid"
+            started = time.monotonic()
+            with self.assertRaises(UnicodeEncodeError):
+                stream_subprocess_lines([sys.executable, "-c", "import time; time.sleep(30)"], stdin_text="\ud800",
+                                        timeout=0, on_line=lambda _line: None,
+                                        process_observer=lambda proc: pid_file.write_text(str(proc.pid)))
+            self.assertLess(time.monotonic() - started, 10)
+            self.assertTrue(wait_gone(pid_file))
+
     def test_open_paths_under_linux_proc_skips_permission_error_and_paths_in_use_keeps_children(self) -> None:
         # UP-02 Linux /proc PermissionError fix: an unreadable /proc/<pid>/fd or readlink must skip that process
         # instead of aborting the scan and returning None; paths_in_use returns direct children when root is also open.

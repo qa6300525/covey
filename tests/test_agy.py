@@ -1,5 +1,6 @@
 """Antigravity (agy) over its headless stream-json: argv, events, verified completion and failure codes."""
 import dataclasses
+import errno
 import json
 import logging
 import os
@@ -13,8 +14,8 @@ from unittest import mock
 
 from support import FIXTURES
 from covey.app.unified import UnifiedBridgeApp
-from covey.backends.agy.bridge import (AntigravityEventAdapter, CONVERSATIONS, NOT_LOGGED_IN, models_from_listing, tool_inputs,
-                                      tool_summary)
+from covey.backends.agy.bridge import (AntigravityEventAdapter, CONVERSATIONS, NOT_LOGGED_IN, models_from_listing,
+                                      tool_inputs)
 from covey.core.harness import RunCallbacks, RunInputs, RunRequest
 from covey.core.steer import SteerNotReady, SteerRefused
 
@@ -45,10 +46,10 @@ class AntigravityTests(unittest.TestCase):
         self.ctx = dataclasses.replace(self.app.harnesses["agy"].context, backend_cmd=[sys.executable, "-I", str(FAKE)],
                                        model="gemini-3.8-pro-high", effort="high")
 
-    def run_agy(self, scenario, session=None, cancel=None, ctx=None, **rules):
+    def run_agy(self, scenario, session=None, cancel=None, ctx=None, prompt="做个任务", **rules):
         os.environ["FAKE_AGY_SCENARIO"] = scenario
         events, replies, sessions = [], [], []
-        result = self.backend.run(RunRequest(ctx or self.ctx, "做个任务", session_id=session, callbacks=RunCallbacks(
+        result = self.backend.run(RunRequest(ctx or self.ctx, prompt, session_id=session, callbacks=RunCallbacks(
             event=lambda kind, data, control: events.append((kind, data)), session=sessions.append,
             verified_reply=replies.append), inputs=RunInputs(cancel or threading.Event(), run_id=RUN), **rules))
         path = self.root / "record.json"
@@ -651,6 +652,416 @@ class AntigravityTests(unittest.TestCase):
             "tool_info": {"parameters": {"Url": "https://example.invalid/doc?token=PRIVATE#part"}}}}, 1.0)
         self.assertEqual(adapter.tools["step-4"]["detail"], "https://example.invalid/doc")
         self.assertEqual(adapter.tools["step-4"]["name"], "webfetch")
+
+    def replay_probe(self, name):
+        """StreamRows fed what agy 1.5.30 printed against a local fake gateway:
+        ``tests/fixtures/harness/agy_probe/<name>.jsonl``."""
+        from covey.backends.agy.bridge import StreamRows
+        rows = StreamRows(None, AntigravityEventAdapter(lambda *a: None), None)
+        for line in (FIXTURES / "harness/agy_probe" / f"{name}.jsonl").read_text(encoding="utf-8").splitlines():
+            rows.on_line(line)
+        self.assertFalse(rows.invalid)
+        return rows
+
+    def test_imp011_resolve_model_effort_shared_by_bridge_and_handoff_and_legacy_records(self):
+        """IMP-011: bridge._command and handoff.summary_argv share resolve_model_effort, keep current combined
+        <base>-<effort> output unchanged, and handle legacy combined slugs without double-suffixing."""
+        from covey.backends.agy import bridge as agy_bridge, handoff as agy_handoff
+        from covey.app.launch_models import refresh_catalog
+
+        self.assertEqual(agy_bridge.resolve_model_effort("gemini-4-neon", "high", ["low", "high"]),
+                         ("gemini-4-neon-high", ""))
+        self.assertEqual(agy_bridge.resolve_model_effort("gemini-4-neon-high", "high", ["low", "high"]),
+                         ("gemini-4-neon-high", "high"))
+        self.assertEqual(agy_bridge.resolve_model_effort("gemini-4-neon-high", "", None),
+                         ("gemini-4-neon-high", ""))
+        self.assertEqual(agy_bridge.resolve_model_effort("gemini-pro-orchestrator", "high", []),
+                         ("gemini-pro-orchestrator", ""))
+        self.assertEqual(agy_bridge.resolve_model_effort("gemini-4-carbon", "medium", None),
+                         ("gemini-4-carbon", "medium"))
+
+        os.environ["FAKE_AGY_SCENARIO"] = "ok"
+        refresh_catalog(self.app.apps["agy"], self.ctx)
+        # Legacy combined slug stored on an old topic binding still normalizes and builds valid argv.
+        legacy_ctx = dataclasses.replace(self.ctx, model="gemini-4-neon-high", effort="")
+        self.assertEqual(self.backend.normalize_model_settings(legacy_ctx, "gemini-4-neon-high", ""),
+                         ("gemini-4-neon-high", ""))
+        argv_legacy, listed_legacy = self.backend._command(legacy_ctx, None, allow_slash=False)
+        self.assertEqual(argv_legacy[argv_legacy.index("--model") + 1], "gemini-4-neon-high")
+        self.assertNotIn("--effort", argv_legacy)
+        self.assertEqual(listed_legacy, "")
+
+        # Base + effort uses resolve_model_effort identically in both bridge and handoff (with summary downgrade).
+        base_ctx = dataclasses.replace(self.ctx, model="gemini-4-neon", effort="high")
+        with mock.patch.object(agy_bridge, "resolve_model_effort", wraps=agy_bridge.resolve_model_effort) as spy:
+            argv_run, listed_run = self.backend._command(base_ctx, None, allow_slash=False)
+            argv_handoff = agy_handoff.summary_argv(self.backend, base_ctx, SID, {})
+        self.assertEqual(spy.call_count, 2)
+        self.assertEqual(argv_run[argv_run.index("--model") + 1], "gemini-4-neon-high")
+        self.assertNotIn("--effort", argv_run)
+        self.assertEqual(listed_run, "gemini-4-neon-high")
+        self.assertEqual(argv_handoff[argv_handoff.index("--model") + 1], "gemini-4-neon-low")
+        self.assertNotIn("--effort", argv_handoff)
+
+    def test_imp011_available_models_contains_matches_display_name_and_slug_while_keeping_omission_guard(self):
+        """IMP-011: available_models_contains reconciles display names without numeric family version
+        (e.g. 'Gemini Neon (High)' vs 'gemini-4-neon-high') while preserving 05b80e40c fast-fail on omitted models."""
+        from covey.backends.agy import bridge as agy_bridge
+
+        avail_display = ["Gemini Neon (High)", "Gemini Carbon (Medium)", "Orchestrator (Carbon)"]
+        self.assertTrue(agy_bridge.available_models_contains(avail_display, "gemini-4-neon-high"))
+        self.assertTrue(agy_bridge.available_models_contains(avail_display, "gemini-4-neon"))
+        self.assertFalse(agy_bridge.available_models_contains(avail_display, "gemini-4-neon-low"))
+        self.assertFalse(agy_bridge.available_models_contains(avail_display, "gemini-4-hydrogen-high"))
+        self.assertTrue(agy_bridge.available_models_contains(
+            avail_display, "gemini-pro-orchestrator", aliases=("Orchestrator (Carbon)",)))
+
+        avail_slug = ["gemini-4-neon-high (Gemini Neon (High))", "gemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)"]
+        self.assertTrue(agy_bridge.available_models_contains(avail_slug, "Gemini Neon"))
+        self.assertTrue(agy_bridge.available_models_contains(avail_slug, "Gemini Neon (High)"))
+        self.assertFalse(agy_bridge.available_models_contains(avail_slug, "gemini-3-neon-high"))
+        self.assertFalse(agy_bridge.available_models_contains(avail_slug, "gemini-4-flash-medium"))
+
+        # 05b80e40c guard MUST precede UNSTARTED_MODEL_MAP_RE: non-empty Available models omitting target fails fast.
+        stderr_absent = (
+            'error: invalid model selection (--model "gemini-4-neon-high"): '
+            "model gemini-4-neon-high is not recognized as a known model or custom model in settings\n"
+            "Available models:\n"
+            "  gemini-4-hydrogen-high (Gemini Hydrogen (High))\n"
+        )
+        self.assertFalse(agy_bridge.is_transient_model_map(
+            'error: invalid model selection (--model "gemini-4-neon-high")',
+            False, stderr=stderr_absent, listed_model="gemini-4-neon-high",
+        ))
+        # When Available models lists display name "Gemini Neon (High)", target "gemini-4-neon-high" IS present.
+        stderr_present_display = (
+            'error: invalid model selection (--model "gemini-4-neon-high"): '
+            "model gemini-4-neon-high is not recognized as a known model or custom model in settings\n"
+            "Available models:\n"
+            "  Gemini Neon (High)\n"
+        )
+        self.assertTrue(agy_bridge.is_transient_model_map(
+            'error: invalid model selection (--model "gemini-4-neon-high")',
+            False, stderr=stderr_present_display, listed_model="gemini-4-neon-high",
+        ))
+
+    def test_imp014_bare_400_logs_lost_retries_applies_1_5s_backoff_and_emits_failure_metric(self):
+        """IMP-014: BARE_400_RE stays strict; midway bare 400 sleeps LOST_RETRY_DELAY (1.5s), logs to runner.log,
+        and emits lost_retries on backend_failure when the second 400 fails (still root_failed, not auto_retry)."""
+        from types import SimpleNamespace
+        from covey.backends.agy import bridge as agy_bridge
+        from covey.core.harness import BridgeContext
+
+        self.assertEqual(agy_bridge.LOST_RETRY_DELAY, 1.5)
+        self.assertFalse(agy_bridge.bare_400("INVALID_ARGUMENT (code 400): Unsupported mime_type video/mp4"))
+        self.assertTrue(agy_bridge.bare_400("INVALID_ARGUMENT (code 400): Request contains an invalid argument."))
+
+        sid = "6105fd4f-a282-440a-954d-0e9139635948"
+        err_id = f"{sid}-4011"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            fake_cli = root / "fake_agy_400_imp014.py"
+            fake_cli.write_text(
+                "import json, os, sys\n"
+                f"conv = {sid!r}\n"
+                "print(json.dumps({'event': 'init', 'conversation_id': conv, 'init': {'cwd': '.', 'tools': []}}), flush=True)\n"
+                "print(json.dumps({'event': 'step_update', 'step_update': {'conversation_id': conv, 'step_index': 0, 'step_type': 'user_input', 'state': 'DONE'}}), flush=True)\n"
+                "err = 'INVALID_ARGUMENT (code 400): Request contains an invalid argument.'\n"
+                "print(json.dumps({'event': 'result', 'result': {'conversation_id': conv, 'status': 'ERROR', 'error': err}}), flush=True)\n"
+                "sys.stderr.write('error: ' + err + '\\n')\n"
+                f"sys.stderr.write('AGY_ERROR {{\"error_id\":\"{err_id}\",\"retryable\":false,\"short_error\":\"INVALID_ARGUMENT (code 400): Request contains an invalid argument.\"}}\\n')\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            ctx = BridgeContext(
+                profile=None, workspace_name="ws", default_workdir=root, workdir=root, state_dir=root,
+                history_path=root / "history.jsonl", session_path=root / "sid", sessions_dir=root / "sessions",
+                model="gemini-4-neon", effort="", timeout=15, backend_cmd=[sys.executable, str(fake_cli)],
+                skip_permissions=True, options={"harness_id": "agy", "harness_label": "Antigravity"},
+            )
+            events, waited = [], []
+            cancel = threading.Event()
+            orig_wait = cancel.wait
+
+            def spy_wait(timeout=None):
+                waited.append(timeout)
+                return orig_wait(0.01)
+
+            request = SimpleNamespace(
+                context=ctx, prompt="hi", session_id=None, instructions="", publish=lambda *a, **kw: None,
+                inputs=SimpleNamespace(run_id="00000000-0000-4000-8000-000000000041", attachments=(),
+                                       cancel_event=cancel, progress=lambda *a, **kw: None),
+                observers=SimpleNamespace(control=lambda c: None, session=lambda s: None, process=lambda p: None,
+                                          verified_reply=lambda r: None),
+                emit=lambda name, data, cb=None: events.append((name, data)),
+            )
+            with mock.patch.object(cancel, "wait", side_effect=spy_wait), \
+                    self.assertLogs("covey.backends.agy.bridge", logging.WARNING) as logged:
+                res = agy_bridge.run_stream(request, [sys.executable, str(fake_cli)], "hi\n", os.environ.copy())
+
+            self.assertTrue(res.is_error)
+            self.assertEqual(res.outcome.error_code, "root_failed")
+            self.assertEqual(waited, [1.5])
+            failure = [d for k, d in events if k == "backend_failure"][-1]
+            self.assertEqual(failure.get("lost_retries"), 1)
+            log_text = "\n".join(logged.output)
+            self.assertIn("agy lost midway (bare_400)", log_text)
+            self.assertIn("lost_retries=1/1", log_text)
+            self.assertIn("backoff=1.5s", log_text)
+            self.assertIn("agy turn failed after lost_retries=1", log_text)
+
+    def test_agy_refusing_its_effort_before_reading_a_prompt_larger_than_a_pipe_says_why_and_is_retried_once(self):
+        """FEAT-026 (e3e9964a0): agy refusing effort before reading >pipe prompt retains exit code & stderr,
+        retries once before conversation starts, and fails as model_unavailable on a second refusal."""
+        from covey.backends.agy import bridge as agy_bridge
+
+        prompt = "长" * 40000  # 120 KB in UTF-8: larger than a pipe buffer.
+        with mock.patch.object(agy_bridge, "MAP_RETRY_DELAY", 0.01):
+            result, events, _replies, _sessions, _record = self.run_agy("model-gone-unread", prompt=prompt)
+        self.assertEqual((result.is_error, result.outcome.error_code), (True, "model_unavailable"))
+        self.assertIn("invalid model selection", result.backend_said)
+        failure = [d for k, d in events if k == "backend_failure"][-1]
+        self.assertEqual((failure["code"], failure["exit_code"]), ("model_unavailable", 1))
+        self.assertIn("--effort is not supported", "\n".join(failure["stderr"]))
+        self.assertNotIn("exception", failure)
+        retries = [d["id"] for k, d in events if k == "progress_note" and d.get("id", "").startswith("agy-model-map")]
+        self.assertEqual(retries, ["agy-model-map-1"])
+
+        with mock.patch.object(agy_bridge, "MAP_RETRY_DELAY", 0.01):
+            result, events, _replies, _sessions, record = self.run_agy("effort-flaky", prompt=prompt)
+        self.assertFalse(result.is_error, result.text)
+        self.assertEqual(json.loads(record["stdin"])["message"]["content"], prompt)
+        self.assertNotIn("backend_failure", [k for k, _d in events])
+
+    def test_an_effort_refused_is_retried_only_before_the_conversation_began(self):
+        """FEAT-026 (e3e9964a0): UNSTARTED_MODEL_MAP_RE retries effort/model refusal only before conversation began."""
+        from covey.backends.agy.bridge import is_transient_model_map
+
+        refused = 'error: invalid model selection (--model "gemini-4-neon" --effort "xhigh"): --effort is not supported'
+        for words, before, after in (
+            (refused, True, False),
+            ("--effort is not supported by this model", True, False),
+            ('invalid model selection (--model "gemini-4-neon")', True, False),
+            ("unknown model key MODEL_PLACEHOLDER_M26", True, True),
+            ("Failed to resolve model flag gemini-4-neon", True, True),
+            ("PRIVATE_DETAIL internal", False, False),
+            ("", False, False),
+        ):
+            with self.subTest(words=words):
+                self.assertEqual((is_transient_model_map(words, False), is_transient_model_map(words, True)),
+                                 (before, after))
+
+    def test_a_turn_an_exception_ended_logs_it_and_its_failure_names_it(self):
+        """FEAT-026 (e3e9964a0 + 99e34657e): exception ending a turn is logged with sanitized reason + traceback
+        and emits exception/errno on backend_failure."""
+        ctx = dataclasses.replace(self.ctx, backend_cmd=[str(self.root / "no-such-agy")])
+        with self.assertLogs("covey.backends.agy.bridge", logging.WARNING) as logged:
+            result, events, *_rest = self.run_agy("ok", ctx=ctx)
+        self.assertEqual(result.outcome.error_code, "process_exit")
+        failure = [d for k, d in events if k == "backend_failure"][-1]
+        self.assertEqual((failure["exception"], failure["errno"]), ("FileNotFoundError", 2))
+        self.assertIn("agy turn ended by FileNotFoundError: [Errno 2] No such file or directory", logged.output[0])
+        self.assertIn("no-such-agy'; its stderr: (nothing)", logged.output[0])
+        self.assertIn("in stream_subprocess_lines", logged.output[0])
+
+    def test_a_retry_that_fails_to_start_says_its_own_failure_not_the_refusal_before_it(self):
+        """FEAT-026 (99e34657e): rc and stderr are reset before each retry launch and secrets are redacted in logs."""
+        from covey.backends.agy import bridge as agy_bridge
+
+        launches, launch = [], agy_bridge.stream_subprocess_lines
+        missing = "/x/agy?token=FAKE_SECRET_123"
+
+        def second_fails(argv, **kwargs):
+            launches.append(argv)
+            if len(launches) == 2:
+                raise FileNotFoundError(errno.ENOENT, "No such file or directory", missing)
+            return launch(argv, **kwargs)
+
+        with mock.patch.object(agy_bridge, "MAP_RETRY_DELAY", 0.01), \
+                mock.patch.object(agy_bridge, "stream_subprocess_lines", side_effect=second_fails), \
+                self.assertLogs("covey.backends.agy.bridge", logging.WARNING) as logged:
+            result, events, *_rest = self.run_agy("model-gone-unread")
+        self.assertEqual(len(launches), 2)
+        self.assertEqual(result.outcome.error_code, "process_exit")
+        failure = [d for k, d in events if k == "backend_failure"][-1]
+        self.assertEqual((failure["code"], failure["exception"], failure["errno"], failure["stderr"]),
+                         ("process_exit", "FileNotFoundError", 2, []))
+        self.assertNotIn("exit_code", failure)
+        self.assertNotIn("invalid model selection", result.backend_said)
+        self.assertIn("its stderr: (nothing)", logged.output[0])
+        self.assertNotIn("FAKE_SECRET_123", logged.output[0])
+
+    def test_a_reply_agy_took_for_whole_though_its_stream_was_cut_off_is_no_completed_turn(self):
+        """FEAT-026 (2ef17dea7 + f2cc79740): replay real agy_probe captures; error_block/eof fail as STREAM_TRUNCATED
+        only when exit code is 0, while rst/finish_safety/idle_comment complete normally."""
+        from covey.backends.agy.bridge import STREAM_TRUNCATED, lost_midway, outcome
+
+        running, stopped = threading.Event(), threading.Event()
+        stopped.set()
+        for name in ("error_block", "eof"):
+            with self.subTest(name=name):
+                rows = self.replay_probe(name)
+                self.assertEqual((rows.result["status"], rows.result["response"]), ("SUCCESS", "接下来开始写文件。\n"))
+                self.assertTrue(rows.truncated)
+                self.assertEqual(outcome(rows, 0, "", running), ("failed", STREAM_TRUNCATED))
+                self.assertEqual(outcome(rows, 0, "", stopped), ("cancelled", "cancelled"))
+                self.assertEqual(outcome(rows, 3, "", running), ("failed", "root_failed"))
+                self.assertEqual(lost_midway(rows, ""), "")
+        for name in ("rst", "finish_safety", "idle_comment"):
+            with self.subTest(name=name):
+                rows = self.replay_probe(name)
+                self.assertFalse(rows.truncated)
+                self.assertEqual(outcome(rows, 0, "", running), ("completed", ""))
+                self.assertEqual(lost_midway(rows, ""), "")
+
+    def test_only_the_roots_last_reply_ended_with_no_tokens_and_no_tool_after_it_is_cut_off(self):
+        """FEAT-026 (2ef17dea7 + f2cc79740): StreamRows.truncated edge cases including malformed step_type overwrite."""
+        from covey.backends.agy.bridge import StreamRows
+
+        nothing = {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 0}
+        spent = {"input_tokens": 10, "output_tokens": 5, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 15}
+        other = "99999999-2222-4333-8444-555555555555"
+
+        def reply(index, usage, state="DONE", **fields):
+            return {"step_index": index, "step_type": "agent_response", "state": state, "text_delta": "好",
+                    **({"usage": usage} if usage is not None else {}), **fields}
+
+        def tool(index, kind="tool"):
+            return {"step_index": index, "step_type": kind, "state": "DONE", "tool_name": "run_command"}
+
+        user = {"step_index": 0, "step_type": "user_input", "state": "DONE"}
+        cases = {
+            "cut off after tool rounds": ([user, reply(1, spent), tool(2), reply(3, spent), tool(4), reply(5, nothing)],
+                                          spent, True),
+            "cut off at its only request": ([user, reply(1, nothing)], nothing, True),
+            "whole": ([user, reply(1, spent)], spent, False),
+            "whole after one cut off": ([user, reply(1, nothing), tool(2), reply(3, spent)], spent, False),
+            "a tool after it": ([user, reply(1, nothing), tool(2)], spent, False),
+            "a subagent sent after it": ([user, reply(1, nothing), tool(2, "subagent")], spent, False),
+            "a subagent's own reply with none": ([user, reply(1, spent), reply(2, nothing, conversation_id=other)],
+                                                 spent, False),
+            "a subagent's own reply with its tokens": ([user, reply(1, nothing), reply(2, spent, conversation_id=other)],
+                                                       spent, True),
+            "ended in an error": ([user, reply(1, nothing, state="ERROR")], nothing, False),
+            "not ended": ([user, reply(1, nothing, state="ACTIVE")], nothing, False),
+            "no usage on its step, none in the result": ([user, reply(1, None)], nothing, True),
+            "no usage on its step, the result's tokens": ([user, reply(1, None)], spent, False),
+            "no usage anywhere": ([user, reply(1, None)], None, False),
+            "its step said again without a type": ([user, reply(1, nothing), {"step_index": 1, "state": "DONE"}],
+                                                   nothing, False),
+        }
+        for why, (steps, usage, cut) in cases.items():
+            with self.subTest(why=why):
+                rows = StreamRows(None, AntigravityEventAdapter(lambda *a: None), None)
+                rows.on_line(json.dumps({"event": "init", "conversation_id": SID, "init": {}}))
+                for step in steps:
+                    rows.on_line(json.dumps({"event": "step_update", "step_update": {"conversation_id": SID, **step}}))
+                self.assertFalse(rows.truncated)
+                rows.on_line(json.dumps({"event": "result", "result": {
+                    "conversation_id": SID, "status": "SUCCESS", "response": "好",
+                    **({"usage": usage} if usage is not None else {})}}))
+                self.assertFalse(rows.invalid)
+                self.assertEqual(rows.truncated, cut)
+
+    def test_a_reply_cut_off_goes_on_once_in_the_same_conversation_then_ends_the_turn_for_a_retry(self):
+        """FEAT-026 (2ef17dea7 + f2cc79740): truncated reply resumes once in same conversation; second cut fails as
+        server_fault with TRUNCATED_SAID; non-zero exit stays root_failed without resuming."""
+        from covey.backends.agy.bridge import TRUNCATED_NOTE, TRUNCATED_RESUMED, TRUNCATED_SAID
+
+        def run_all(scenario):
+            os.environ["FAKE_AGY_SCENARIO"] = scenario
+            all_path = self.root / "record.json.all"
+            if all_path.exists():
+                all_path.unlink()
+            events = []
+            res = self.backend.run(RunRequest(self.ctx, "做个任务", callbacks=RunCallbacks(
+                event=lambda kind, data, control: events.append((kind, data)),
+                verified_reply=lambda _reply: None), inputs=RunInputs(threading.Event(), run_id=RUN)))
+            runs = [json.loads(line) for line in all_path.read_text(encoding="utf-8").splitlines()]
+            return res, events, runs
+
+        with self.assertLogs("covey.backends.agy.bridge", logging.WARNING) as logged:
+            result, events, runs = run_all("truncated")
+        self.assertFalse(result.is_error, result.text)
+        self.assertEqual((result.text, result.session_id), ("完成", SID))
+        self.assertEqual(len(runs), 2)
+        self.assertEqual(runs[1]["argv"][runs[1]["argv"].index("--conversation") + 1], SID)
+        message = json.loads(runs[1]["stdin"])["message"]["content"]
+        self.assertEqual(message, TRUNCATED_RESUMED)
+        for words in ("被截断", "已经做完的仍然有效", "每次不超过约 300 行", "最后的回复要写完整的结论"):
+            self.assertIn(words, message)
+        notes = [(d.get("id"), d["text"]) for k, d in events if k == "progress_note"]
+        self.assertIn(("agy-lost-1", TRUNCATED_NOTE), notes)
+        self.assertTrue(any("先补齐核心交付物" in text for _id, text in notes), notes)
+        self.assertIn(f"conversation {SID}, its step 3 ended DONE with no usage", "\n".join(logged.output))
+
+        result, _events, runs = run_all("truncated-always")
+        self.assertEqual(len(runs), 2)
+        self.assertEqual((result.is_error, result.outcome.error_code), (True, "server_fault"))
+        self.assertEqual(result.backend_said, TRUNCATED_SAID)
+
+        result, _events, runs = run_all("truncated-exit")
+        self.assertEqual(len(runs), 1)
+        self.assertEqual((result.is_error, result.outcome.error_code), (True, "root_failed"))
+
+    def test_a_supplement_that_came_as_a_reply_was_cut_off_goes_on_told_of_the_cut(self):
+        """FEAT-026 (f2cc79740): a supplement arriving right as a truncated reply finishes continues with
+        TRUNCATED_BEFORE prepended and without consuming a lost-request retry."""
+        from covey.backends.agy.bridge import TRUNCATED_BEFORE
+
+        os.environ["FAKE_AGY_SCENARIO"] = "truncated-steer"
+        events, controls, tools = [], [], threading.Event()
+
+        def event(kind, data, control):
+            events.append((kind, data))
+            if kind == "tool" and data.get("status") == "running":
+                tools.set()
+
+        done = {}
+        request = RunRequest(self.ctx, "做个任务", callbacks=RunCallbacks(
+            event=event, control=controls.append, verified_reply=lambda _reply: None),
+            inputs=RunInputs(threading.Event(), run_id=RUN))
+        with self.assertLogs("covey.backends.agy.bridge", logging.WARNING) as logged:
+            worker = threading.Thread(target=lambda: done.update(result=self.backend.run(request)))
+            worker.start()
+            self.assertTrue(tools.wait(20))
+            controls[0].steer("改成 B", "ev-1")
+            (self.root / "record.json.go").write_text("")
+            worker.join(40)
+        result = done["result"]
+        self.assertFalse(result.is_error, result.text)
+        runs = [json.loads(line) for line in (self.root / "record.json.all").read_text(encoding="utf-8").splitlines()]
+        self.assertEqual(len(runs), 2)
+        message = json.loads(runs[1]["stdin"])["message"]["content"]
+        self.assertTrue(message.startswith(TRUNCATED_BEFORE + "用户补充（上一步做完后停下来读这条补充"), message)
+        self.assertTrue(message.endswith("改成 B"), message)
+        self.assertIn("里面要调的工具一个都没有执行", message)
+        self.assertIn("going on with the supplement", "\n".join(logged.output))
+        self.assertNotIn("agy-lost-1", [d.get("id") for k, d in events if k == "progress_note"])
+        self.assertIn(("steer_read", {"event_id": "ev-1"}), events)
+
+    def test_agys_rules_ask_for_a_large_file_in_parts_only_for_ordinary_topic_turns(self):
+        """FEAT-026 (2ef17dea7 + f2cc79740): WRITE_IN_PARTS is injected only on ordinary topic turns, never on
+        butler, lead/steward, consult, proxy, read/look, council guest, or remote read-only turns."""
+        from covey.backends.agy.bridge import WRITE_IN_PARTS
+        from covey.core.harness import CONSULT, LEAD, LOOK, PROXY, READ, TOOL_LIMIT
+
+        self.assertIn(WRITE_IN_PARTS, self.backend.prompt_notes(self.ctx))
+        self.assertIn("超过约 300 行或 20 KB 的文件，先写骨架，再分几次追加或编辑", WRITE_IN_PARTS)
+        for name, extra in (
+            ("lead", {TOOL_LIMIT: LEAD}),
+            ("consult", {TOOL_LIMIT: CONSULT}),
+            ("proxy", {TOOL_LIMIT: PROXY}),
+            ("read", {TOOL_LIMIT: READ}),
+            ("look", {TOOL_LIMIT: LOOK}),
+            ("butler_mcp", {"mcp_config": {"mcpServers": {"bridge": {}}}}),
+            ("butler_compact", {"compact_instructions": "keep"}),
+            ("coordinator_flag", {"coordinator": True}),
+            ("council_guest", {"council_read_only": True}),
+        ):
+            with self.subTest(role=name):
+                ctx = dataclasses.replace(self.ctx, options={**self.ctx.options, **extra})
+                self.assertNotIn(WRITE_IN_PARTS, self.backend.prompt_notes(ctx))
 
 
 class AgyTurnHookTests(unittest.TestCase):

@@ -12,6 +12,15 @@ if args[:1] == ["models"]:
     print("gemini-4-neon-high\tGemini 4 Neon (High)\ngemini-4-neon-low\tGemini 4 Neon (Low)\n"
           "gemini-pro-orchestrator\tOrchestrator (Carbon)\ngemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)")
     sys.exit(0)
+runs_file = os.environ["FAKE_AGY_RECORD"] + ".all"
+if os.environ.get("FAKE_AGY_SCENARIO") == "model-gone-unread" or (
+        os.environ.get("FAKE_AGY_SCENARIO") == "effort-flaky" and not os.path.exists(runs_file)):
+    # agy refusing the effort as it resolved its model, before reading a word of its input: a prompt larger than
+    # the pipe holds is never all written. "effort-flaky": only its first process, the next one goes through.
+    with open(runs_file, "a") as runs:
+        runs.write(json.dumps({"argv": args, "stdin": None}) + "\n")
+    print('error: invalid model selection (--model "gemini-4-neon" --effort "xhigh"): --effort is not supported for '
+          'model "gemini-4-neon"', file=sys.stderr); sys.exit(1)
 record = {"argv": args, "stdin": sys.stdin.read(), "cwd": os.getcwd(), "home": os.environ.get("HOME", ""),
           "spent": os.environ.get("FAKE_AGY_SPENT", ""),
           "cli": os.path.realpath(os.path.join(os.environ.get("HOME", ""), ".gemini", "antigravity-cli"))}
@@ -25,11 +34,11 @@ try:  # The user rules this run's home gives agy's system prompt.
 except OSError:
     pass
 json.dump(record, open(os.environ["FAKE_AGY_RECORD"], "w"))
-with open(os.environ["FAKE_AGY_RECORD"] + ".all", "a") as runs:  # Every process of the turn, in order.
+with open(runs_file, "a") as runs:  # Every process of the turn, in order.
     runs.write(json.dumps(record) + "\n")
 scenario = os.environ.get("FAKE_AGY_SCENARIO", "ok")
-if scenario in ("steer", "steer-early") and "--conversation" in args:
-    scenario = "ok"  # The process after the supplement: the turn goes on and ends.
+if scenario in ("steer", "steer-early", "truncated", "truncated-steer") and "--conversation" in args:
+    scenario = "ok"  # The process after the supplement (or cut reply): the turn goes on and ends.
 if scenario in ("steer", "steer-early"):
     import signal
 
@@ -39,6 +48,10 @@ if scenario in ("steer", "steer-early"):
         result("ERROR", error="interrupted")
         os._exit(1)
     signal.signal(signal.SIGINT, interrupted)
+if scenario == "truncated-steer":
+    # agy that had ended its turn as the supplement's SIGINT came: it reads the stop too late and exits on its own.
+    import signal
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
 SID = "055a398f-db14-4c5f-abbb-1bf03f8120a7"
 sid = args[args.index("--conversation") + 1] if "--conversation" in args else SID
 text = os.environ.get("FAKE_AGY_TEXT", "完成")
@@ -151,6 +164,10 @@ if scenario == "slow":
     time.sleep(30)
 if scenario == "steer":
     time.sleep(30)
+if scenario == "truncated-steer":
+    waited = time.monotonic() + 30
+    while not os.path.exists(os.environ["FAKE_AGY_RECORD"] + ".go") and time.monotonic() < waited:
+        time.sleep(0.05)
 step(2, "DONE", "tool", tool_name="run_command", duration_seconds=0.07, tool_info={
     "name": "run_command", "parameters": {"CommandLine": "ls"}, "output": "PRIVATE_OUTPUT\r\n"})
 # A subagent's own step: never the root's answer.
@@ -179,6 +196,14 @@ if scenario == "waits":
     step(6, "DONE", "agent_response", text_delta="\n")
     result("SUCCESS", "先看一下目录正在等待子 Agent。\n" + text + "\n")
     sys.exit(0)
+if scenario in ("truncated", "truncated-always", "truncated-exit", "truncated-steer"):
+    # agy 1.5.30 on a model stream that closed early: reply ends DONE with usage all 0, no tool after it;
+    # result SUCCESS, exit 0 (truncated-exit: exit 3).
+    nothing = {"input_tokens": 0, "output_tokens": 0, "thinking_tokens": 0, "cache_read_tokens": 0, "total_tokens": 0}
+    step(3, "ACTIVE", "agent_response", text_delta="先补齐核心交付物：直接编写完整")
+    step(3, "DONE", "agent_response", text_delta="\n", duration_seconds=159.8, usage=nothing)
+    result("SUCCESS", "先看一下目录先补齐核心交付物：直接编写完整\n")
+    sys.exit(3 if scenario == "truncated-exit" else 0)
 step(3, "ACTIVE", "agent_response", text_delta=text)
 step(3, "DONE", "agent_response", text_delta="\n", duration_seconds=1.0, usage={
     "input_tokens": 2249, "output_tokens": 41, "thinking_tokens": 25, "cache_read_tokens": 11130, "total_tokens": 2290})
