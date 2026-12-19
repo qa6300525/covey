@@ -27,6 +27,9 @@ LEAD_NOTE = "（负责人按专项记忆替主人答的）"  # app/triage.py NOT
 BUTLER_NOTE = "（管家按主人的话代答）"  # app/butler_tools.py PROXY_NOTE: an answer the butler gave on the owner's words.
 FIX = re.compile(r"^（主人纠正负责人替答的那一条：(.*?)）", re.S)  # app/triage.py correct: the owner corrects the lead's answer.
 CHOICE_CHARS = 60
+# What app/answers.py answer_message puts before an answer's words for the topic's model alone, kept in the history's line:
+# a lead's answer in the owner's place. The page shows the answer without it.
+MODEL_NOTICES = (triage.LEAD_ANSWERED,)
 
 
 class Origins:
@@ -59,16 +62,27 @@ class Origins:
         return ("owner", "butler") if butler_job_owner_message(self.state, key) else ("butler", "")
 
 
+def without_notices(text) -> tuple[str, tuple[str, ...]]:
+    """``text`` without the model's notices at its head (MODEL_NOTICES, however many, in any order) and the notices taken off."""
+    taken = []
+    while head := next((head for head in MODEL_NOTICES if text.startswith(head)), ""):
+        taken.append(head)
+        text = text[len(head):].lstrip("\n")
+    return text, tuple(taken)
+
+
 def said(row, record=None, origins=None) -> dict:
     """The fields the page reads of the owner line ``row`` (a history row): {by, via?, display?, edited?, answers?, note?}.
     ``record``: the question record an answer's line answers (``answer_record``), None when it is not one or none matched;
     ``origins``: an ``Origins`` for the hand-ons (without it, a hand-on is the owner's)."""
     body = str(row.get("display_content") or row.get("content") or "")
     message_id = str(row.get("message_id") or "")
-    text = body.lstrip()
+    text, notices = without_notices(body.lstrip())
     out = {"by": "owner"}
     if text.startswith(ANSWER_START):
         out.update(answer_view(text, record))
+        if triage.LEAD_ANSWERED in notices:  # The lead's in his place, whether or not its record was matched.
+            out["by"] = "lead"
     elif text.startswith(FEEDBACK_START):
         out["display"] = "没答，补充：" + text[len(FEEDBACK_START):].strip()
         out["by"] = answered_by(text, record)
@@ -143,7 +157,7 @@ def answer_record(row, questions, taken=None):
     the tokens matched to earlier lines (a set this adds to), so two answers to the same questions get one record each."""
     from covey.core.state import epoch_seconds
 
-    text = str(row.get("content") or "").lstrip()
+    text = without_notices(str(row.get("content") or "").lstrip())[0]
     if text.startswith(ANSWER_START):
         first = text[len(ANSWER_START):].lstrip("\n").split("\n", 1)[0].strip()
     elif text.startswith(FEEDBACK_START):

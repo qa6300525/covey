@@ -362,7 +362,10 @@ def _spaced(name):
 def lead_note(kind, name, project, noun, *, grant="") -> str:
     """The note when the lead of the project ``project`` (a name) hands the work on."""
     head = f"{NOTE} 你在{noun}{name}，这是专项「{project}」的一个话题。"
-    done = ("你的回复就是这一轮的结论，由 Bridge 处理，不用转述给谁。"
+    # The topic reports to the lead (its receipt, app/project_loop.py end_receipt) while the owner reads its card
+    # too; what its reply then does not ask of "你", and that a study's or a diagnosis's route choices go back to the lead
+    # rather than on a card, are in its rules (app/prompts.py member_rules), every turn: not said again here.
+    done = ("你直接向负责人交接：回复就是这一轮的结论，由 Bridge 交回负责人续推，用户在飞书只是旁看。"
             f"需要主人定的事（选择、{ASK_SHORT}）照常提问。")
     tail = f"{NOTE} {grant}" if grant else ""
     if kind == STEER:

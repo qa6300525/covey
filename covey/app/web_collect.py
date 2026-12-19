@@ -115,6 +115,7 @@ class Shared:
         self.extra = {}  # (job key, updated_at) -> the optional fields of an ended turn (web_turns.extras).
         self.figures = {}  # (job key, updated_at) -> the figures of an ended turn (web_turns.ended_figures).
         self.files = {}  # (job key, updated_at) -> (when read, the turn's 产物) (``artifacts``, data contract v32).
+        self.handed = {}  # (job key, updated_at) -> an answer turn's ``handed_back`` line, '' for none (Collector.handed_back).
         self.receipts = {}  # project id -> {receipt file name: its row} (thread_end only).
         self.numbers = {}  # topic id -> its T number once it has one (a number is never changed): a project's rows name it.
         self.project_rows = {}  # project id -> (what it was built from, its item) (Collector.project_items).
@@ -1462,6 +1463,11 @@ class Collector:
                 turn["started_topics"] = wakes[job_key(job.get("message_id"), job.get("job_id"))]
             if job is not None and data.get("role") == "agent":
                 self.room_fields(state, turn, job, butler=butler, lead=project is not None)
+                # Not on a line drawn as failed (``fail``: a stop written after its done, an answer that did not go out):
+                # the page takes the field for a finished member turn that needs nothing of the owner.
+                handed = self.handed_back(state, job) if not fail and turn.get("status") == "done" else ""
+                if handed:
+                    turn["handed_back"] = handed
             out.append(turn)
         job = (
             next((r for r in reversed(records) if r.get("status") in ("running", "cancel_requested")), None)
@@ -1766,6 +1772,20 @@ class Collector:
         if found is None:
             found = web_turns.ended_figures(state, job)
             self.shared.keep(self.figures, key, found, FIGURES_KEPT)
+        return found
+
+    def handed_back(self, state, job) -> str:
+        """``handed_back`` of the answer turn of ``job`` (web_turns.handed_back), read once a record time: the project's record
+        and, for an answer, its question's and the asking turn's are read for it. Only a ``done`` record is asked and kept:
+        the answer line is written while its record still says running, and record times are whole seconds, so a running record
+        kept as '' could share its key with the done one written in the same second and hide it for good."""
+        if job.get("status") != "done":
+            return ""
+        key = (job_key(job.get("message_id"), job.get("job_id")), str(job.get("updated_at")))
+        found = self.shared.recall(self.shared.handed, key)
+        if found is None:
+            found = web_turns.handed_back(state, job)
+            self.shared.keep(self.shared.handed, key, found, FIGURES_KEPT)
         return found
 
     def artifacts(self, state, job) -> list:

@@ -19,6 +19,10 @@ the checkpoint's plan, the token figures, the time it took and the notes of the 
 - ``failure`` (data contracts v4, v10, v33): why the turn did not succeed and what next (core/failure.py failure_view), with what the
   page needs to act as the task card's buttons do (``failure_of``): each button's words, how the page carries it out, and a pending
   automatic retry.
+- ``handed_back`` (optional, data contract version unchanged): the grey status line for a finished member turn of an active project
+  whose lead takes it on from the receipt, "已交回「专项名」负责人续推，无需你操作" (``handed_back``); turns the owner started
+  directly (including T419 ``ask_lead`` turns), turns that left a question card waiting, failed/stopped turns, ordinary topics,
+  paused/expired projects, and butler/lead turns have none.
 
 A field is left out when nothing is known; the page draws what it gets. Nothing here reads more than the trace file and the checkpoint of
 one turn, and never raises."""
@@ -30,13 +34,16 @@ import time
 from pathlib import Path
 
 from covey.app import auto_retry
+from covey.app.answers import is_lead_answer
 from covey.cards import facts
-from covey.core import criteria, failure
+from covey.core import butler_opened, criteria, failure, projects
+from covey.core import revisits as revisits_core
 from covey.core.butler import LEAD, LEAD_OFF, traits_of
 from covey.core.checkpoint import artifact_key, artifact_paths, checkpoint_delivery, checkpoint_steps, read_checkpoint, shows_change, upload_ledger
+from covey.core.jobs import find_job_record
 from covey.core.look import WAITS
 from covey.core.metrics import run_seconds, timings_of
-from covey.core.state import epoch_seconds
+from covey.core.state import epoch_seconds, read_object
 from covey.core.text import COMMAND_TITLES, command_core, command_purpose
 from covey.core.trace_store import load_trace
 
@@ -390,6 +397,88 @@ def library_kind(row) -> str:
 
 def said_by(source) -> str:
     return SAID_BY.get(str(source or ""), "")
+
+
+def handed_words(project: str) -> str:
+    """The grey status line at the bottom of a project member's finished answer turn on the web page."""
+    name = str(project or "").strip()
+    return f"已交回「{name}」负责人续推，无需你操作" if name else "已交回当前专项负责人续推，无需你操作"
+
+
+def _origin_record(state: Path, record: dict) -> dict:
+    """The job record that started ``record``'s automatic or policy retry chain (up to 8 hops)."""
+    cur = record
+    seen = set()
+    for _ in range(8):
+        key = str(cur.get("retry_of") or "")
+        if not key or key in seen:
+            break
+        seen.add(key)
+        prev = find_job_record(state, key)
+        if not prev:
+            break
+        cur = prev
+    return cur
+
+
+def _is_handed_source(state: Path, record: dict, chat_id: str, *, allow_owner_answer: bool = True) -> bool:
+    """Whether ``record`` (a member topic's turn) is one its project's lead takes on from the receipt without the owner
+    having started it directly: a lead hand-on (``main-`` whose sender is a lead topic), a lead-answered continuation
+    (non-steward ``answer-``), a revisit wake-up, or (one hop back) the owner's answer to a question asked by one of those."""
+    if not isinstance(record, dict):
+        return False
+    origin = _origin_record(state, record)
+    mid = str(origin.get("message_id") or origin.get("key") or "")
+    if not mid:
+        return False
+    if revisits_core.is_revisit(mid):
+        return True
+    if butler_opened.handed_on(mid):
+        token = mid[len(butler_opened.HANDED):]
+        if not token or "/" in token or token.startswith("."):
+            return False
+        opened = butler_opened.by_token(state, token)
+        sender_key = str((opened or {}).get("job_key") or "")
+        sender = find_job_record(state, sender_key) if sender_key else None
+        return bool(sender and projects.is_lead_topic(state, str(sender.get("topic_id") or ""),
+                                                      str(sender.get("chat_id") or chat_id)))
+    if mid.startswith("answer-"):
+        token = mid[len("answer-"):]
+        if not token or "/" in token or token.startswith("."):
+            return False
+        qrec = read_object(state / "questions" / (token + ".json"))
+        if not qrec:
+            return False
+        if is_lead_answer(qrec):
+            return True
+        if allow_owner_answer:
+            asked = find_job_record(state, str(qrec.get("job_key") or ""))
+            if asked:
+                return _is_handed_source(state, asked, chat_id, allow_owner_answer=False)
+        return False
+    return False
+
+
+def handed_to(state, record) -> dict:
+    """The active project record whose lead takes ``record``'s finished member turn on from its receipt; {} otherwise."""
+    if not isinstance(record, dict) or record.get("status") != "done":
+        return {}
+    state_path = Path(state)
+    topic_id = str(record.get("topic_id") or "")
+    chat_id = str(record.get("chat_id") or "")
+    project = projects.active_member(state_path, topic_id, chat_id)
+    if not project:
+        return {}
+    return project if _is_handed_source(state_path, record, chat_id) else {}
+
+
+def handed_back(state, record) -> str:
+    """``handed_back`` of the answer turn the job ``record`` made (``handed_to`` -> ``handed_words``), '' for none."""
+    try:
+        project = handed_to(state, record)
+        return handed_words(project.get("name", "")) if project else ""
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
 
 
 def event_words(text) -> str:

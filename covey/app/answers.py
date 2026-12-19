@@ -14,7 +14,7 @@ import re
 from covey.app.held_notes import note_parts
 from covey.cards.question_cards import GENERIC_HEADER, SKIP_LABEL, SKIP_VALUE, SUBMIT_LABEL, SUPPLEMENT, single_choice
 from covey.cards.review import compact_text
-from covey.core import ask_kinds
+from covey.core import ask_kinds, triage, turn_source
 
 
 class AnswerIncomplete(ValueError):
@@ -290,6 +290,19 @@ def _answer_pairs(block, questions):
     return [(lines[i], lines[i + 1]) for i in range(0, len(lines), 2)]
 
 
+def is_lead_answer(record) -> bool:
+    """Whether ``record`` is an answer given by a project's lead in the owner's place (project_answer, not a steward review
+    answer): steward review answers keep their own steward label (app/triage.py) and never get triage.LEAD_ANSWERED."""
+    if not isinstance(record, Mapping) or record.get("steward"):
+        return False
+    by = record.get("answer_by")
+    if isinstance(by, Mapping) and by.get("party") == turn_source.PARTY_LEAD:
+        return True
+    if triage.state(record) == triage.ANSWERED and triage.of(record).get("by") != "steward":
+        return True
+    return str(record.get("answer_event") or "").startswith("lead-")
+
+
 def answer_message(record, answers, feedback, notes):
     """(shown, text, delivered) for a saved answer and the held notes that go with it: what the
     user wrote, for cards; that plus the attachments' local paths, for the model; and the
@@ -302,6 +315,10 @@ def answer_message(record, answers, feedback, notes):
         shown = "用户补充回答：\n" + "\n".join(
             q["question"] + "\n" + "；".join(answers[q["id"]]["answers"]) for q in record["questions"])
     text = shown + ("\n" + attachments if attachments else "")
+    if is_lead_answer(record) and not feedback:
+        # A lead's answer in the owner's place (project_answer): the model's words alone; ``shown`` stays as the card has it.
+        text = triage.LEAD_ANSWERED + "\n\n" + text
+        riders.insert(0, triage.LEAD_ANSWERED)
     if record.get("supplement") and not feedback:
         # Every question skipped (only a 补充说明 submitted): the note may say the questions do not fit or ask about them,
         # as 问题不合适 / 修改要求 and 先问一句 did in older releases, so the model is told to reconsider them with it.

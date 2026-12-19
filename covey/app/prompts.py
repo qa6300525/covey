@@ -87,6 +87,26 @@ def _now() -> str:
     return _dt.datetime.now().astimezone().strftime("%Y-%m-%d %H:%M:%S %Z")
 
 
+def member_rules(project: str) -> tuple[str, ...]:
+    """A member topic's rules of an active project (app/runs.py adds them to the constraints' notes):
+    each of its turns goes back to the lead as a receipt (app/project_loop.py end_receipt), while the owner reads
+    its cards in Feishu too. The shared rules say 回复用户 and 要用户定的事; without these a member's reply left on a branch
+    asked "你" to review or approve, and the owner took it for a request of his. A study, a diagnosis or an assessment the
+    lead handed on hands its choices to the lead too (one the owner asked for in the topic himself is his to decide): the
+    contract's 二档 and its 待确认项 (core/checkpoint.py ASK_TIERS, PLAN_TIERS) put them in ``questions``, and such a
+    member's card asked the owner to pick a route before the lead had weighed it with the rest."""
+    name = str(project or "").strip() or "当前专项"
+    return (
+        f"这个话题是专项「{name}」的话题：负责人派的活和接着续跑的轮次，你直接向负责人交接，结论由 Bridge 交回负责人续推，"
+        "用户在飞书只是旁看。",
+        "没出问题卡时，正文不对“你”提审查、确认、审批或看报告的请求，客观写停在哪、下一步归谁（如“提交停在分支，待负责人安排审查”）；"
+        "真要用户点头的事照常出问题卡。",
+        "负责人替用户答题或转来决定后续跑的轮次，写明是负责人推进的（如“负责人按专项规矩选了 B”），不对用户写“按你刚才的确认”。",
+        "负责人派的调研、诊断、排查、评估这类活：结论、取舍建议和待定项写进正文和检查点 next_step，交回负责人汇总后再问用户，"
+        "路线和方案怎么选（二档）不写 questions、不出问题卡；一档的事和缺东西做不下去时照常问。",
+    )
+
+
 def constraints(backend_name: str, runtime_note: str = "", notes: tuple[str, ...] = ()) -> str:
     runtime_note = runtime_note or f"{backend_name} 的权限由这个桥接器控制"
     return "\n".join((

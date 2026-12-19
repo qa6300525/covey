@@ -25,8 +25,8 @@ from covey.app.leftovers import stop_task_leftovers
 from covey.app.butler import butler_turn
 from covey.app.harnesses import filter_listed_fallbacks
 from covey.app.prompts import (FULL_SHARE, MEMORY_FIX_RULE, REMEMBER_RULE, RESUME_RULES_SAME, bridge_rules, earlier_history,
-                                        first_turn_message, principles_block, context_full, resume_message, resume_reminders,
-                                        workspace_block)
+                                        first_turn_message, member_rules, principles_block, context_full, resume_message,
+                                        resume_reminders, workspace_block)
 from covey.app.sessions import mark_system_rules, pinned_system_rules, started_with_system_rules
 from covey.app.recovery_cards import paint_answered
 from covey.app.switch_handoff import capped
@@ -267,6 +267,17 @@ class Runs:
         self.rewinds = rewinds
         self.record_job_state = record_job_state
 
+    def _prompt_notes(self, ctx: BridgeContext, job: ReplyJob | None = None) -> tuple[str, ...]:
+        """Backend constraints plus active project member handoff rules (app/prompts.py member_rules)."""
+        notes = tuple(getattr(self.harness.backend, "prompt_notes", lambda ctx: ())(ctx))
+        if proxy_topic(ctx):
+            return notes
+        topic_id = (job.topic_id if job is not None else "") or ctx.topic_id
+        chat_id = job.chat_id if job is not None else ""
+        # A member topic of an active project hands each turn back to its lead: whom it reports to (app/prompts.py member_rules).
+        member = projects.active_member(ctx.state_dir, topic_id, chat_id)
+        return (*notes, *member_rules(member.get("name", ""))) if member else notes
+
     def bridge_rules(self, ctx: BridgeContext, job: ReplyJob | None = None, *, fresh: bool = False) -> str:
         """The rules of ``job``'s turn; ``fresh``: a new session's, which alone carry the workspace's recent topics
         (app/workspace_gists.py, COVEY_WORKSPACE_GISTS)."""
@@ -275,7 +286,7 @@ class Runs:
             workspace_name=ctx.workspace_name,
             workdir=ctx.workdir, device=ctx.device, remote_workdir=ctx.remote_workdir,
             runtime_note=self.harness.backend.prompt_runtime_note(ctx),
-            notes=tuple(getattr(self.harness.backend, "prompt_notes", lambda ctx: ())(ctx)),
+            notes=self._prompt_notes(ctx, job),
             principles=self.principles(ctx, job),
             project=project_context.block(ctx, job, resumed=False),
             knowledge_text=knowledge_turn.block(ctx, job, owner_turn=lambda: self.owner_turn(ctx, job), resumed=False),
@@ -295,7 +306,7 @@ class Runs:
             workspace_name=ctx.workspace_name,
             workdir=ctx.workdir, device=ctx.device, remote_workdir=ctx.remote_workdir,
             runtime_note=self.harness.backend.prompt_runtime_note(ctx),
-            notes=tuple(getattr(self.harness.backend, "prompt_notes", lambda ctx: ())(ctx)),
+            notes=self._prompt_notes(ctx, job),
             checkpoint=self.checkpoint_rules(ctx, job),
         )
 

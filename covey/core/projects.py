@@ -493,6 +493,23 @@ def is_member_topic(state_dir, topic_id) -> bool:
     return found is not None and found.role == MEMBER
 
 
+def active_member(state_dir, topic_id, chat_id="") -> dict:
+    """The active project record when ``topic_id`` is a member topic of an active, non-expired project in ``chat_id``;
+    {} otherwise: the project whose lead takes each turn of the topic on from its receipt (app/project_loop.py end_receipt)."""
+    if not topic_id or not state_dir or not enabled():
+        return {}
+    state = Path(state_dir)
+    found = topic_project(state, str(topic_id))
+    if found is None or found.role != MEMBER:
+        return {}
+    record = read_record(state, found.id)
+    if not record or record.get("state") != ACTIVE or record.get("expired"):
+        return {}
+    if chat_id and str(record.get("chat_id") or "") not in ("", str(chat_id)):
+        return {}
+    return record
+
+
 def active_count(state_dir) -> int:
     """How many projects are on right now (``ACTIVE``; a stopped or folded one, ``PAUSED``, uses no turns and does not
     count): the limit is ``MAX_ACTIVE``. Read-only: a new project asks it, through app/project_loop.py make_room, before

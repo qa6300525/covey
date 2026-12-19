@@ -16,6 +16,11 @@ ENV = "COVEY_PROJECT_TRIAGE"  # ``1`` (and COVEY_PROJECTS=1): on; anything else,
 DEADLINE = 180  # Seconds a question is held for the lead before it goes to the owner.
 ANSWERING = 90  # Seconds an answer the lead is sending is left alone by the timeout.
 HELD, ANSWERED, ESCALATED = "held", "answered_by_lead", "escalated"
+# What the topic's model reads before a lead's answer (app/answers.py answer_message): the answer is headed 用户补充回答 as
+# his own are, and the topic thanked him for a confirmation he never gave; the owner's card and the web page keep the
+# 补充说明 (app/triage.py NOTE) and nothing of this.
+LEAD_ANSWERED = ("这道题是专项负责人按专项记忆替用户答的，用户没有亲自点：这一轮由负责人推进，"
+                 "收尾写明是负责人定的（如“负责人按专项规矩选了 B”），不对用户写“按你刚才的确认”。")
 TRIAGE_TRANSITIONS = {HELD: {ANSWERED, ESCALATED}, ANSWERED: set(), ESCALATED: set()}
 STATES = frozenset(TRIAGE_TRANSITIONS)
 
