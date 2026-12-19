@@ -977,6 +977,10 @@ a.rtl-nm:hover span:last-child{color:var(--accent-t)}
 .cv .afoot-row>.afoot-copy:first-child{margin-left:-6px}
 @media (hover:hover){.cv .afoot-copy:hover{background:var(--hover);color:var(--t1)}}
 .cv .afoot-copy svg{width:13px;height:13px}
+.cv .afoot-handed{display:flex;align-items:flex-start;gap:6px;width:100%;min-width:0;max-width:100%;margin-top:2px;font-size:12px;line-height:18px;font-weight:400;color:var(--t3)}
+.cv .afoot-handed:first-child{margin-top:0}
+.cv .afoot-handed-ic{width:13px;height:13px;margin-top:2.5px;flex:none;color:currentColor}
+.cv .afoot-handed-t{min-width:0;flex:1 1 auto;white-space:normal;overflow-wrap:anywhere;word-break:normal}
 .cv .afiles{margin:8px 0 0}
 .cv .afiles-h{border:0;cursor:pointer;max-width:100%;min-width:0}
 .cv .afiles-h .afiles-ic{width:12px;height:12px;color:var(--t3);flex:none}

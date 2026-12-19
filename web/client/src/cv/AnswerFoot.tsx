@@ -1,5 +1,5 @@
 import React, { useMemo, useState, useSyncExternalStore } from 'react';
-import { Check, Copy } from 'lucide-react';
+import { Check, Copy, CornerDownRight } from 'lucide-react';
 import { toast } from 'sonner';
 import type { SnapshotTopic, TurnRanWith, TurnView } from '@shared/api.interface';
 import { fmtDur, fmtTok, turnStats } from './lib';
@@ -136,6 +136,11 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
+/** 读取回答轮次自带的交回负责人状态原文；缺省或空白字符串返回空串（严格零占位） */
+export function handedBackText(turn: Pick<TurnView, 'handed_back'> | null | undefined): string {
+  return typeof turn?.handed_back === 'string' ? turn.handed_back.trim() : '';
+}
+
 /** 回答下面一行的“输入”：Harness ｜ 供应商 ｜ 模型（含真实模型 ID）｜ 思考 ｜ 脱敏 ｜ 工作区（v27 ran_with，没有的不写） */
 export function inputBits(r: TurnRanWith | undefined): string[] {
   if (!r) return [];
@@ -199,6 +204,8 @@ const AnswerFootInner: React.FC<AnswerFootProps> = ({ turn, copy: what }) => {
   }, [turn]);
   // v34：完成标准一行：几条满足，点开是每一条和它的依据
   const crit = useMemo(() => criteriaSummary(turn.criteria), [turn.criteria]);
+  const handedBack: string = handedBackText(turn);
+  const canCopy: boolean = Boolean(what?.text ?? turn.body);
   const copy = (): void => {
     void copyText(what?.text ?? turn.body).then((ok: boolean) => {
       if (!ok) {
@@ -209,12 +216,13 @@ const AnswerFootInner: React.FC<AnswerFootProps> = ({ turn, copy: what }) => {
       window.setTimeout(() => setDone(false), 1500);
     });
   };
-  const button: React.ReactNode = (
+  const button: React.ReactNode = canCopy ? (
     <button type="button" className="afoot-copy" onClick={copy} title={what?.label ?? '复制这条回答'} aria-label={what?.label ?? '复制这条回答'}>
       {done ? <Check /> : <Copy />}
       <span>{done ? '已复制' : '复制'}</span>
     </button>
-  );
+  ) : null;
+  if (!rows.length && !button && !crit.text && !handedBack) return null;
   return (
     <div className="afoot">
       {rows.map((r, i: number) => (
@@ -226,7 +234,7 @@ const AnswerFootInner: React.FC<AnswerFootProps> = ({ turn, copy: what }) => {
           </span>
         </div>
       ))}
-      {rows.length ? null : <div className="afoot-row">{button}</div>}
+      {rows.length || !button ? null : <div className="afoot-row">{button}</div>}
       {crit.text ? (
         <div className="afoot-row">
           <b>完成标准</b>
@@ -242,6 +250,12 @@ const AnswerFootInner: React.FC<AnswerFootProps> = ({ turn, copy: what }) => {
           {(turn.criteria ?? []).map((c, i: number) => (
             <span key={i}><span className={`st${c.state === '满足' ? '' : ' no'}`}>{c.state}</span>{c.item}{c.evidence ? `（${c.evidence}）` : ''}</span>
           ))}
+        </div>
+      ) : null}
+      {handedBack ? (
+        <div className="afoot-handed" data-testid="turn-handed-back" role="note">
+          <CornerDownRight className="afoot-handed-ic" aria-hidden="true" />
+          <span className="afoot-handed-t">{handedBack}</span>
         </div>
       ) : null}
     </div>

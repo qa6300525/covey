@@ -310,6 +310,9 @@ function v4Topic(r: SnapTopicRow): Partial<SnapshotTopic> {
   return out;
 }
 
+/** “已交回「专项名」负责人续推，无需你操作”的上限：专项名最多 60 字，再留余量 */
+const HANDED_BACK_MAX = 120;
+
 /** v4 的一轮字段：answers（这一轮是回答问题卡）、failure（没做成）；v7：by、via、display、edited、note */
 function v4Turn(d: Record<string, unknown>): Partial<TurnView> {
   const out: Partial<TurnView> = {};
@@ -326,6 +329,8 @@ function v4Turn(d: Record<string, unknown>): Partial<TurnView> {
   const handed: HandedTarget[] = handedOf(d.handed);
   if (handed.length) out.handed = handed;
   if (typeof d.relayed_at === 'number' && d.relayed_at > 0) out.relayed_at = d.relayed_at;
+  // 专项话题由负责人接着推的一轮：可选字段（不升 v63 契约版本），空白不带，压成单行截断至 120 字
+  if (typeof d.handed_back === 'string' && d.handed_back.trim()) out.handed_back = oneLine(d.handed_back, HANDED_BACK_MAX);
   const ran: TurnRanWith = ranWithOf(d.ran_with);
   if (Object.keys(ran).length) out.ran_with = ran;
   return out;

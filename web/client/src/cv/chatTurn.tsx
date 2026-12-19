@@ -3,7 +3,7 @@ import { ChevronDown, ChevronRight, ChevronUp, Pencil, RotateCcw } from 'lucide-
 import type { SnapshotTopic, StepView, TurnAnswer, TurnView } from '@shared/api.interface';
 import { normalizeJobId } from '@shared/liveStage';
 import { useIsDesktop } from '@client/src/hooks/use-breakpoint';
-import { AnswerFoot } from './AnswerFoot';
+import { AnswerFoot, handedBackText } from './AnswerFoot';
 import { ArtifactFold } from './ArtifactFold';
 import { Md } from './Md';
 import { QuoteButton } from './RoomBits';
@@ -467,7 +467,7 @@ const AgentTurnInner: React.FC<{
       ) : null}
       {live ? null : <ArtifactFold items={turn.artifacts} />}
       {/* 停住的那一轮也有底栏（输入、输出两行，T647 P2）：正文是停下时的原话不画时，复制的是原因和技术详情 */}
-      {!live && turn.body && !hideBody ? <AnswerFoot turn={turn} /> : null}
+      {!live && ((Boolean(turn.body) && !hideBody) || Boolean(handedBackText(turn))) ? <AnswerFoot turn={turn} /> : null}
       {!live && hideBody && turn.status === 'failed' ? (
         <AnswerFoot turn={turn} copy={{ text: [turn.failure?.title ?? '', turn.failure?.detail ?? turn.body].filter(Boolean).join('\n'), label: '复制停住的原因' }} />
       ) : null}
