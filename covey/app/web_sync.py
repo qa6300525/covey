@@ -75,7 +75,9 @@ PASS_PAUSE = 1.0  # Seconds between two steps of a pass (each a slice of PASS_SL
 BUSY_EVERY = 60  # A quick look given up for a busy store is logged the first time, then every this many.
 MAX_LEFT = 3  # Left-behind steps still stuck: with this many no new thread is started until one of them ends, or LEFT_WAIT has passed.
 LEFT_WAIT = 300  # Seconds waited at MAX_LEFT; then the next step runs in a new thread anyway (an open stuck for good must not stop the push).
-IMAGES_WAIT = 300  # Seconds images are held back after the page did not take one (push_images).
+IMAGES_WAIT = 300  # Seconds images are held back after a non-transient refusal (e.g. 404 on an older page without /sync/image).
+IMAGES_TRANSIENT_BASE_WAIT = 5.0  # Initial jittered backoff (s) for push_images on transient 5xx/429/network errors (lays groundwork for FEAT-031).
+IMAGES_TRANSIENT_MAX_WAIT = 60.0  # Cap (s) for transient push_images backoff instead of holding back 5 minutes.
 INBOX_WAIT_MS = 8000  # Long-poll window on /sync/inbox when idle so page actions wake in ~0 ms without busy polling.
 INBOX_QUEUE_WAIT_MS = 400  # Shorter wait used only in single-thread inbox_once(concurrent=False) when draining inline.
 DRAIN_IDLE_SECONDS = 2.0  # Fallback wake interval for the decoupled web-drain thread.
@@ -84,6 +86,9 @@ PACED = ("push",)  # The loops whose step times are logged by loop(); a touch lo
 PATCHES = ("seen", "dismiss", "topic_pin", "topic_archive")
 PUSH_RETRY_MIN_WAIT = 0.2  # Minimum jittered wait (s) before one fast retry of an idempotent POST /sync/upsert.
 PUSH_RETRY_MAX_WAIT = 0.6  # Maximum jittered wait (s) before one fast retry of an idempotent POST /sync/upsert.
+PUSH_429_MIN_WAIT = 0.8  # Minimum jittered wait (s) before one inline retry of POST /sync/upsert on HTTP 429.
+PUSH_429_MAX_WAIT = 2.0  # Maximum jittered wait (s) before one inline retry of POST /sync/upsert on HTTP 429 without Retry-After.
+PUSH_429_INLINE_MAX_WAIT = 4.0  # Longer Retry-After defers to the outer loop backoff so Worker never falsely triggers Stuck.
 PUSH_TRANSIENT_STATUSES = frozenset({500, 502, 503, 504})
 PUSH_TRANSIENT_ERRORS = frozenset({
     "TimeoutError",
@@ -300,7 +305,7 @@ class WebSync:
 
     def __init__(self, runtime, env, hear=None, login=None) -> None:
         self.runtime, self.env = runtime, env
-        self.client = Client()
+        self.client = Client(shutdown=runtime.shutdown)
         self.shared = Shared()  # The caches and what the page has, shared by the two collectors and kept by a new one (start_over).
         self.images = None  # web_images.WebImages, made once the state directory is known (images_ready)
         self.collector = Collector(env, None, runtime.log, shared=self.shared)  # The quick looks' (push_hot).
@@ -493,6 +498,11 @@ class WebSync:
                     self.down_logged[label] = True
                     self.runtime.log(f"web sync {label} failed ({failed}): {type(exc).__name__}: {self.why(exc)}")
                 wait, backing = min(MAX_BACKOFF, 2 ** min(failed, 5)), True
+                if isinstance(exc, WebError) and exc.status == 429:
+                    if exc.retry_after is not None:
+                        wait = min(float(MAX_BACKOFF), max(float(wait), float(exc.retry_after)))
+                    else:
+                        wait = min(float(MAX_BACKOFF), max(float(wait), random.uniform(1.0, 2.5)))
             if wake is None or backing:
                 if self.runtime.shutdown.wait(wait):
                     break
@@ -513,15 +523,29 @@ class WebSync:
         """Short jittered wait before one fast retry of an idempotent POST /sync/upsert."""
         return random.uniform(PUSH_RETRY_MIN_WAIT, PUSH_RETRY_MAX_WAIT)
 
+    def _push_429_retry_delay(self, exc: WebError) -> float | None:
+        """Jittered wait before one inline retry on HTTP 429; None when Retry-After exceeds inline budget."""
+        if exc.retry_after is not None:
+            if exc.retry_after > PUSH_429_INLINE_MAX_WAIT:
+                return None
+            return min(PUSH_429_INLINE_MAX_WAIT, max(PUSH_429_MIN_WAIT, float(exc.retry_after)) + random.uniform(0.0, 0.25))
+        return random.uniform(PUSH_429_MIN_WAIT, PUSH_429_MAX_WAIT)
+
     def _post_upsert(self, body: dict, *, on_retry=None) -> dict:
-        """POST /sync/upsert with at most one jittered fast retry on transient network/5xx errors.
+        """POST /sync/upsert with at most one jittered fast retry on transient network/5xx or short 429 errors.
         Strictly for idempotent push upserts; /sync/inbox and non-idempotent write ops never use this (Rule 1)."""
         try:
             return self.client.request("POST", "/sync/upsert", body)
         except WebError as exc:
-            if not is_transient_push_error(exc):
+            if is_transient_push_error(exc):
+                delay = self._push_retry_delay()
+            elif exc.status == 429:
+                delay = self._push_429_retry_delay(exc)
+                if delay is None:
+                    raise
+            else:
                 raise
-            if self.runtime.shutdown.wait(self._push_retry_delay()):
+            if self.runtime.shutdown.wait(delay):
                 raise
             if on_retry is not None:
                 on_retry()
@@ -930,11 +954,21 @@ class WebSync:
         self.collector.images = self.passer.images = self.toucher.images = self.images
         self.passer.backfill = not self.images.backfilled
 
+    def _images_backoff(self, exc: WebError, streak: int) -> float:
+        """Short jittered exponential backoff for transient 5xx/429/network image errors; full IMAGES_WAIT (300s) for non-transient refusals (e.g. 404)."""
+        if exc.status == 429 or is_transient_push_error(exc):
+            base = min(IMAGES_TRANSIENT_MAX_WAIT, IMAGES_TRANSIENT_BASE_WAIT * (2 ** min(max(streak - 1, 0), 4)))
+            jittered = min(IMAGES_TRANSIENT_MAX_WAIT, max(IMAGES_TRANSIENT_BASE_WAIT, random.uniform(base * 0.8, base * 1.2)))
+            if exc.status == 429 and exc.retry_after is not None:
+                return min(float(IMAGES_WAIT), max(jittered, float(exc.retry_after)))
+            return jittered
+        return float(IMAGES_WAIT)
+
     def push_images(self, collector, now, only=None) -> None:
         """Some of the images the turns asked for (web_images.WebImages.upload), from the pass's thread; their topics are built again
         on the next quick look, now with them. ``only`` (from the touch's thread): just the images of the topics the page acted on,
-        and the touch builds and pushes them again. A page that does not take them (an older page without /sync/image, a refusal) only
-        holds the images back IMAGES_WAIT seconds: the items go on as before."""
+        and the touch builds and pushes them again. Non-transient refusals (e.g. an older page without /sync/image) hold back IMAGES_WAIT
+        seconds, while transient 5xx/429/network errors use short exponential backoff so image sync recovers quickly."""
         if self.images is None or now < self.images_wait or only == set():
             return
         try:
@@ -943,7 +977,7 @@ class WebSync:
             self.images_down += 1
             if self.images_down == 1 or self.images_down % 10 == 0:
                 self.runtime.log(f"web sync images failed ({self.images_down}): {self.why(exc)}")
-            self.images_wait = now + IMAGES_WAIT
+            self.images_wait = now + self._images_backoff(exc, self.images_down)
             return
         self.images_down = 0
         if only is not None:

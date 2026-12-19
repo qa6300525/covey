@@ -200,6 +200,56 @@ class WebFilesAndPushClientP0Tests(unittest.TestCase):
         # First call attempted gzip -> 415 -> downgraded to raw JSON; second call skipped gzip directly.
         self.assertEqual(seen_encodings, ["gzip", "", ""])
 
+    def test_web_push_client_bounded_concurrency_preserves_t378_parallel_throughput(self) -> None:
+        """IMP-013: bounded semaphore caps 12+ concurrent pushes at MAX_CONCURRENT_REQUESTS (4)
+        while preserving T378 parallel throughput (never restoring global serial post_lock)."""
+        from concurrent.futures import ThreadPoolExecutor
+
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+
+        def handler(req, _body):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                time.sleep(0.04)
+            finally:
+                with lock:
+                    active -= 1
+            payload = b'{"ok":true}'
+            req.send_response(200)
+            req.send_header("Content-Length", str(len(payload)))
+            req.end_headers()
+            req.wfile.write(payload)
+
+        with LoopbackServer(handler, "t378-imp013-conc") as server, tempfile.TemporaryDirectory() as tmp:
+            key_file = Path(tmp) / "web.key"
+            key_file.write_text("secret-key", encoding="utf-8")
+            cfg_file = Path(tmp) / "web.json"
+            cfg_file.write_text(json.dumps({"base_url": server.base_url, "key_file": str(key_file)}), encoding="utf-8")
+            with mock.patch.dict(os.environ, {web_sync.CONFIG_ENV: str(cfg_file), "NO_PROXY": "127.0.0.1", "no_proxy": "127.0.0.1"}):
+                client = web_push_client.Client()
+                t0 = time.monotonic()
+                with ThreadPoolExecutor(max_workers=12) as pool:
+                    futs = [
+                        pool.submit(client.request, "POST", "/sync/upsert", {"items": [], "deleted": []})
+                        for _ in range(12)
+                    ]
+                    results = [f.result(timeout=5.0) for f in futs]
+                elapsed = time.monotonic() - t0
+                peak_stat = getattr(client, "stats", {}).get("peak_inflight")
+                client.close()
+        self.assertTrue(all(r.get("ok") for r in results))
+        # Strictly capped at MAX_CONCURRENT_REQUESTS (4), preventing 12-20x BFF bursts.
+        self.assertLessEqual(peak, 4)
+        self.assertEqual(peak, web_push_client.MAX_CONCURRENT_REQUESTS)
+        self.assertEqual(peak_stat, web_push_client.MAX_CONCURRENT_REQUESTS)
+        # 12 x 40ms serial would take >= 480ms; 4-way parallel finishes ~120-200ms (must stay < 320ms).
+        self.assertLess(elapsed, 0.32)
+
 
 class LedgerAndConcurrentInboxP0Tests(unittest.TestCase):
     def test_ledger_append_journal_replays_and_compacts(self) -> None:

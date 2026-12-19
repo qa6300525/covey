@@ -4,10 +4,12 @@ is stuck (``Worker``, ``Stuck``). No records are read here."""
 from __future__ import annotations
 
 import collections
+import email.utils
 import gzip
 import http.client
 import os
 import queue
+import random
 import select
 import threading
 import time
@@ -22,6 +24,33 @@ CHECK_SECONDS = 10  # How often the config file's stat is looked at (Client.sett
 KEEPALIVE_IDLE_SECONDS = 120.0  # Max idle reuse age for a persistent HTTP/HTTPS socket before opening a fresh one.
 POOL_MAX_PER_KEY = 8  # Shared keep-alive connections cached per (scheme, host, port).
 GZIP_REQUEST_MIN_BYTES = 2048  # Compress outgoing JSON bodies at or above 2 KiB; auto-downgrade on HTTP 415.
+MAX_CONCURRENT_REQUESTS = 4  # Bounded remote concurrency for push/ack/live/image/file requests (preserves T378 throughput without flooding BFF).
+MAX_LONG_POLL_REQUESTS = 2  # Isolated concurrency slot for GET /sync/inbox long-poll so push bursts and inbox never starve each other.
+LIGHT_RETRY_MIN_WAIT = 0.15  # Jittered backoff (s) before 1 light retry on read-only GET /sync/inbox or idempotent POST /sync/ack.
+LIGHT_RETRY_MAX_WAIT = 0.45
+RATE_LIMIT_BASE_WAIT = 1.0  # Base backoff (s) on HTTP 429 when server omits Retry-After.
+RATE_LIMIT_MAX_WAIT = 15.0  # Cap (s) for HTTP 429 shared pacing / Retry-After.
+LIGHT_RETRY_429_MAX_WAIT = 4.0  # Cap (s) for single inline light retry on HTTP 429 so Worker steps never falsely hit Stuck.
+TRANSIENT_COOLDOWN_BASE = 0.25  # Shared jittered pacing base (s) after consecutive remote 5xx responses on push/regular slots.
+TRANSIENT_COOLDOWN_MAX = 4.0  # Cap (s) for shared 5xx pacing on push/regular slots.
+TRANSIENT_HTTP_STATUSES = frozenset({500, 502, 503, 504})
+AUTH_RESET_STATUSES = frozenset({401, 403})  # Only auth failures invalidate the cached web config.
+LIGHT_RETRY_NETWORK_ERRORS = frozenset({
+    "TimeoutError",
+    "ConnectionResetError",
+    "ConnectionAbortedError",
+    "BrokenPipeError",
+    "ConnectionRefusedError",
+    "RemoteDisconnected",
+    "BadStatusLine",
+    "IncompleteRead",
+    "SSLEOFError",
+    "SSLZeroReturnError",
+    "SSLError",
+    "OSError",
+    "URLError",
+    "gaierror",
+})
 
 
 def _no_proxy_bypass(host: str) -> bool:
@@ -89,12 +118,38 @@ def config_stamp():
     return (stat.st_ino, stat.st_mtime_ns, stat.st_size) if stat else None
 
 
+def parse_retry_after(raw: str | None, *, now_wall: float | None = None) -> float | None:
+    """Parse an HTTP Retry-After header (delta-seconds or HTTP-date) into non-negative seconds; None if absent/invalid."""
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        seconds = float(text)
+    except ValueError:
+        seconds = None
+    if seconds is not None:
+        return max(0.0, seconds) if seconds == seconds else None
+    try:
+        dt = email.utils.parsedate_to_datetime(text)
+    except (TypeError, ValueError, IndexError, OverflowError):
+        return None
+    if dt is None:
+        return None
+    now = time.time() if now_wall is None else float(now_wall)
+    try:
+        ts = dt.timestamp()
+    except (OSError, OverflowError, ValueError):
+        return None
+    return max(0.0, ts - now)
+
+
 class WebError(Exception):
     """A request the page did not take: its HTTP status, or the connection."""
 
-    def __init__(self, text, status=0) -> None:
+    def __init__(self, text, status=0, *, retry_after: float | None = None) -> None:
         super().__init__(text)
         self.status = status
+        self.retry_after = retry_after
 
 
 class Stuck(Exception):
@@ -148,15 +203,42 @@ class Worker:
 
 class Client:
     """The page's /openapi, with the key of the config's key_file. The config is read again when its file changed (a stat at most
-    every CHECK_SECONDS) or the page refused a request (a replaced key, a fixed address), not opened again every 10 seconds:
+    every CHECK_SECONDS) or the page refused auth (401/403: a replaced key), not opened again every 10 seconds:
     an NFS open that hung held the push for minutes (2026-11-23 T673)."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        max_concurrent: int = MAX_CONCURRENT_REQUESTS,
+        max_long_poll: int = MAX_LONG_POLL_REQUESTS,
+        shutdown: threading.Event | None = None,
+    ) -> None:
         self._default_opener = self.opener = http_upstream.opener()
         self._pool_lock = threading.Lock()
+        self._config_lock = threading.Lock()
+        self._throttle_lock = threading.Lock()
         self._pool: dict[tuple[str, str, int], collections.deque[tuple[http.client.HTTPConnection, float]]] = {}
         self._gzip_disabled: set[str] = set()  # base_url values whose server returned HTTP 415 or dropped gzipped requests
         self._gzip_supported: set[str] = set()  # base_url values proven to accept Content-Encoding: gzip
+        self._max_concurrent = max(1, int(max_concurrent))
+        self._max_long_poll = max(1, int(max_long_poll))
+        self._remote_sem = threading.BoundedSemaphore(self._max_concurrent)
+        self._long_poll_sem = threading.BoundedSemaphore(self._max_long_poll)
+        self._cooldown_until = 0.0
+        self._rate_limit_streak = 0
+        self._transient_streak = 0
+        self._closed = threading.Event()
+        self._shutdown = shutdown
+        self.stats: dict[str, int] = {
+            "inflight": 0,
+            "peak_inflight": 0,
+            "long_poll_inflight": 0,
+            "peak_long_poll_inflight": 0,
+            "throttled_waits": 0,
+            "light_retries_ok": 0,
+            "light_retries_failed": 0,
+            "rate_limited": 0,
+        }
         self.loaded, self.config, self.stamp = 0.0, None, None
 
     def _https_connection(self, host: str, port: int, timeout: float) -> http.client.HTTPSConnection:
@@ -166,7 +248,8 @@ class Client:
         return http.client.HTTPConnection(host, port, timeout=timeout)
 
     def close(self) -> None:
-        """Close all pooled persistent HTTP/HTTPS connections."""
+        """Close all pooled persistent HTTP/HTTPS connections and wake any waiting backoff sleepers."""
+        self._closed.set()
         with self._pool_lock:
             buckets = list(self._pool.values())
             self._pool.clear()
@@ -177,6 +260,109 @@ class Client:
                     conn.close()
                 except OSError:
                     pass
+
+    def _is_closed(self) -> bool:
+        return self._closed.is_set() or (self._shutdown is not None and self._shutdown.is_set())
+
+    def _wait(self, seconds: float) -> bool:
+        """Sleep up to ``seconds`` without calling ``shutdown.wait`` (which tests may patch for loop backoff checks).
+        Returns True if the client closed or shutdown was signaled before the delay elapsed."""
+        remaining = max(0.0, float(seconds))
+        if remaining <= 0.0:
+            return self._is_closed()
+        if self._shutdown is None:
+            return self._closed.wait(remaining)
+        deadline = time.monotonic() + remaining
+        while True:
+            if self._is_closed():
+                return True
+            left = deadline - time.monotonic()
+            if left <= 0.0:
+                return self._is_closed()
+            if self._closed.wait(min(0.05, left)):
+                return True
+
+    @staticmethod
+    def _is_long_poll(method: str, path: str) -> bool:
+        return method == "GET" and path.startswith("/sync/inbox")
+
+    @staticmethod
+    def _is_light_retryable_endpoint(method: str, path: str) -> bool:
+        """Only read-only GET /sync/inbox and explicitly idempotent POST /sync/ack retry once inside Client.
+        POST /sync/upsert owns its own retry + TransientLog in WebSync._post_upsert (avoiding double retries).
+        All other non-idempotent writes NEVER auto-retry (AGENTS.md Rule 1)."""
+        if method == "GET" and path.startswith("/sync/inbox"):
+            return True
+        if method == "POST" and path == "/sync/ack":
+            return True
+        return False
+
+    @staticmethod
+    def _is_retryable_error(exc: WebError) -> bool:
+        if exc.status == 429 or exc.status in TRANSIENT_HTTP_STATUSES:
+            return True
+        if exc.status != 0:
+            return False
+        return str(exc).strip() in LIGHT_RETRY_NETWORK_ERRORS
+
+    @staticmethod
+    def _compute_429_delay(retry_after: float | None, streak: int) -> float:
+        if retry_after is not None:
+            base = min(RATE_LIMIT_MAX_WAIT, max(0.2, float(retry_after)))
+            return min(RATE_LIMIT_MAX_WAIT, base + random.uniform(0.0, 0.25))
+        base = min(RATE_LIMIT_MAX_WAIT, RATE_LIMIT_BASE_WAIT * (2 ** min(max(streak - 1, 0), 4)))
+        return min(RATE_LIMIT_MAX_WAIT, random.uniform(base * 0.75, base * 1.25))
+
+    @staticmethod
+    def _compute_5xx_cooldown(streak: int) -> float:
+        base = min(TRANSIENT_COOLDOWN_MAX, TRANSIENT_COOLDOWN_BASE * (2 ** min(max(streak - 2, 0), 4)))
+        return min(TRANSIENT_COOLDOWN_MAX, random.uniform(base * 0.75, base * 1.25))
+
+    @staticmethod
+    def _light_retry_delay(exc: WebError) -> float:
+        if exc.status == 429:
+            if exc.retry_after is not None:
+                return min(LIGHT_RETRY_429_MAX_WAIT, max(LIGHT_RETRY_MIN_WAIT, exc.retry_after) + random.uniform(0.0, 0.2))
+            return random.uniform(0.4, 1.0)
+        return random.uniform(LIGHT_RETRY_MIN_WAIT, LIGHT_RETRY_MAX_WAIT)
+
+    def _wait_for_cooldown(self, max_wait: float) -> None:
+        with self._throttle_lock:
+            remaining = self._cooldown_until - time.monotonic()
+        if remaining <= 0.0:
+            return
+        wait = min(remaining, max(0.0, float(max_wait)))
+        if wait <= 0.0:
+            return
+        with self._throttle_lock:
+            self.stats["throttled_waits"] += 1
+        self._wait(wait)
+
+    def _note_success(self, *, is_long_poll: bool) -> None:
+        with self._throttle_lock:
+            self._rate_limit_streak = 0
+            if not is_long_poll:
+                self._transient_streak = 0
+
+    def _note_http_failure(self, status: int, retry_after: float | None, *, is_long_poll: bool) -> None:
+        if status == 429:
+            with self._throttle_lock:
+                self._rate_limit_streak += 1
+                streak = self._rate_limit_streak
+                self.stats["rate_limited"] += 1
+            delay = self._compute_429_delay(retry_after, streak)
+            if not is_long_poll:
+                with self._throttle_lock:
+                    self._cooldown_until = max(self._cooldown_until, time.monotonic() + delay)
+            return
+        if status in TRANSIENT_HTTP_STATUSES and not is_long_poll:
+            with self._throttle_lock:
+                self._transient_streak += 1
+                streak = self._transient_streak
+            if streak >= 2:
+                delay = self._compute_5xx_cooldown(streak)
+                with self._throttle_lock:
+                    self._cooldown_until = max(self._cooldown_until, time.monotonic() + delay)
 
     def _borrow_connection(self, key: tuple[str, str, int]) -> http.client.HTTPConnection | None:
         now = time.monotonic()
@@ -275,19 +461,37 @@ class Client:
 
     def settings(self) -> web_sync.Config:
         now = time.monotonic()
-        if self.config is None or now - self.loaded > CHECK_SECONDS:
-            stamp = config_stamp()
-            if self.config is None or stamp != self.stamp:
-                self.config, self.stamp = web_sync.load_config(), stamp
-            self.loaded = now
-        return self.config
+        with self._config_lock:
+            cached, loaded, old_stamp = self.config, self.loaded, self.stamp
+        if cached is not None and now - loaded <= CHECK_SECONDS:
+            return cached
+        stamp = config_stamp()
+        if cached is not None and stamp == old_stamp:
+            with self._config_lock:
+                if self.config is cached and self.stamp == old_stamp:
+                    self.loaded = now
+            return cached
+        fresh = web_sync.load_config()
+        with self._config_lock:
+            self.config, self.stamp, self.loaded = fresh, stamp, now
+        return fresh
 
     def known(self, name, default):
         """The config's ``name`` (push_seconds, poll_seconds) as last read, ``default`` before the first read: no file is touched,
         for the loops' own threads, which no stuck check watches (WebSync.loop)."""
-        return getattr(self.config, name, default) if self.config is not None else default
+        with self._config_lock:
+            cached = self.config
+        return getattr(cached, name, default) if cached is not None else default
 
-    def request(self, method, path, body=None, *, timeout=TIMEOUT) -> dict:
+    def _request_once(
+        self,
+        method: str,
+        path: str,
+        body=None,
+        *,
+        timeout: float = TIMEOUT,
+        is_long_poll: bool = False,
+    ) -> dict:
         try:
             config = self.settings()
         except ValueError as exc:
@@ -325,41 +529,105 @@ class Client:
             and len(raw_data) >= GZIP_REQUEST_MIN_BYTES
             and not gzip_disabled
         )
+        sem = self._long_poll_sem if is_long_poll else self._remote_sem
+        acquire_timeout = max(0.5, float(timeout))
+        if not sem.acquire(timeout=acquire_timeout):
+            raise WebError("TimeoutError")
+        inflight_key = "long_poll_inflight" if is_long_poll else "inflight"
+        peak_key = "peak_long_poll_inflight" if is_long_poll else "peak_inflight"
+        with self._throttle_lock:
+            cur = self.stats[inflight_key] + 1
+            self.stats[inflight_key] = cur
+            if cur > self.stats[peak_key]:
+                self.stats[peak_key] = cur
         try:
-            if compressed:
-                gz_data = gzip.compress(raw_data, compresslevel=6)
-                try:
-                    status, raw, resp_headers = _send(gz_data, {"Content-Encoding": "gzip"})
-                except OSError as gz_exc:
-                    with self._pool_lock:
-                        known_supported = config.base_url in self._gzip_supported
-                    if not known_supported and type(gz_exc).__name__ == "RemoteDisconnected":
-                        # Retry once as raw JSON without permanently blacklisting gzip (transient idle-socket drop).
-                        status, raw, resp_headers = _send(raw_data, {})
+            try:
+                if compressed:
+                    gz_data = gzip.compress(raw_data, compresslevel=6)
+                    try:
+                        status, raw, resp_headers = _send(gz_data, {"Content-Encoding": "gzip"})
+                    except OSError as gz_exc:
+                        with self._pool_lock:
+                            known_supported = config.base_url in self._gzip_supported
+                        if not known_supported and type(gz_exc).__name__ == "RemoteDisconnected":
+                            # Retry once as raw JSON without permanently blacklisting gzip (transient idle-socket drop).
+                            status, raw, resp_headers = _send(raw_data, {})
+                        else:
+                            raise
                     else:
-                        raise
+                        if status == 415:
+                            with self._pool_lock:
+                                self._gzip_disabled.add(config.base_url)
+                            status, raw, resp_headers = _send(raw_data, {})
+                        elif status < 300:
+                            with self._pool_lock:
+                                self._gzip_supported.add(config.base_url)
                 else:
-                    if status == 415:
-                        with self._pool_lock:
-                            self._gzip_disabled.add(config.base_url)
-                        status, raw, resp_headers = _send(raw_data, {})
-                    elif status < 300:
-                        with self._pool_lock:
-                            self._gzip_supported.add(config.base_url)
-            else:
-                status, raw, resp_headers = _send(raw_data, {})
-        except OSError as exc:
-            raise WebError(type(exc).__name__) from None
+                    status, raw, resp_headers = _send(raw_data, {})
+            except OSError as exc:
+                raise WebError(type(exc).__name__) from None
+        finally:
+            with self._throttle_lock:
+                self.stats[inflight_key] = max(0, self.stats[inflight_key] - 1)
+            sem.release()
         if raw and "gzip" in str(resp_headers.get("content-encoding") or "").lower():
             try:
                 raw = gzip.decompress(raw)
             except OSError:
                 pass
         if status >= 300:
-            self.loaded, self.stamp = 0.0, None  # The config or its key may have been fixed meanwhile: read it again.
-            raise WebError(f"http {status}", status)
+            retry_after = parse_retry_after(resp_headers.get("retry-after")) if status in (429, 503) else None
+            if status in AUTH_RESET_STATUSES:
+                with self._config_lock:
+                    self.loaded, self.stamp = 0.0, None  # Auth rejected: reload config/key on the next request.
+            self._note_http_failure(status, retry_after, is_long_poll=is_long_poll)
+            raise WebError(f"http {status}", status, retry_after=retry_after)
+        self._note_success(is_long_poll=is_long_poll)
         try:
             value = fast_json.loads(raw) if raw else {}
         except ValueError:
             raise WebError("answer is not JSON", status) from None
         return value if isinstance(value, dict) else {}
+
+    def request(self, method, path, body=None, *, timeout=TIMEOUT, retry: bool | None = None) -> dict:
+        is_long_poll = self._is_long_poll(method, path)
+        allow_retry = self._is_light_retryable_endpoint(method, path) if retry is None else bool(retry)
+        max_attempts = 2 if allow_retry else 1
+        last_exc: WebError | None = None
+        for attempt in range(max_attempts):
+            if attempt > 0 and last_exc is not None:
+                if (
+                    last_exc.status == 429
+                    and last_exc.retry_after is not None
+                    and last_exc.retry_after > LIGHT_RETRY_429_MAX_WAIT
+                ):
+                    with self._throttle_lock:
+                        self.stats["light_retries_failed"] += 1
+                    raise last_exc
+                delay = self._light_retry_delay(last_exc)
+                if self._wait(delay):
+                    raise last_exc
+            if not is_long_poll:
+                self._wait_for_cooldown(max_wait=min(float(timeout) * 0.5, RATE_LIMIT_MAX_WAIT))
+            try:
+                answer = self._request_once(
+                    method,
+                    path,
+                    body=body,
+                    timeout=timeout,
+                    is_long_poll=is_long_poll,
+                )
+            except WebError as exc:
+                last_exc = exc
+                if attempt + 1 < max_attempts and self._is_retryable_error(exc):
+                    continue
+                if attempt > 0:
+                    with self._throttle_lock:
+                        self.stats["light_retries_failed"] += 1
+                raise
+            if attempt > 0:
+                with self._throttle_lock:
+                    self.stats["light_retries_ok"] += 1
+            return answer
+        assert last_exc is not None
+        raise last_exc

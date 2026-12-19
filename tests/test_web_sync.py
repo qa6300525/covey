@@ -3231,3 +3231,424 @@ class AnswerLaneTest(WebCase):
         self.sync.touch_once(T0 + 1)
         self.assertTrue(any(re.fullmatch(r"web op answer seq=1 follow_up=\d+ms next=\d+ms", line) for line in self.logs),
                         [line for line in self.logs if line.startswith("web op")])
+
+
+class ThrottleAndBackoffTest(WebCase):
+    """IMP-013: bounded remote concurrency, long-poll isolation, 401/403-only config reset,
+    429/500 jittered backoff, light retry for read-only inbox / idempotent ack, and shorter images 5xx backoff."""
+
+    def _make_client_for_server(self, server, *, max_concurrent=None, max_long_poll=None):
+        from covey.app import web_push_client
+
+        key_file = self.state / "imp013-key.txt"
+        key_file.write_text(KEY + "\n")
+        cfg_file = self.state / "imp013-web.json"
+        write_json(cfg_file, {"base_url": server.base_url, "key_file": str(key_file)})
+        patch = mock.patch.dict(os.environ, {
+            web_sync.CONFIG_ENV: str(cfg_file),
+            "NO_PROXY": "127.0.0.1",
+            "no_proxy": "127.0.0.1",
+        })
+        patch.start()
+        self.addCleanup(patch.stop)
+        if max_concurrent is None and max_long_poll is None:
+            client = web_push_client.Client()
+        else:
+            client = web_push_client.Client(
+                max_concurrent=max_concurrent or web_push_client.MAX_CONCURRENT_REQUESTS,
+                max_long_poll=max_long_poll or web_push_client.MAX_LONG_POLL_REQUESTS,
+                shutdown=self.runtime.shutdown,
+            )
+        self.addCleanup(client.close)
+        return client
+
+    def test_client_semaphore_caps_push_concurrency_and_isolates_inbox_long_poll(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        lock = threading.Lock()
+        active_push = 0
+        peak_push = 0
+        inbox_entered = threading.Event()
+        inbox_release = threading.Event()
+        push_hold = threading.Event()
+        push_filled = threading.Event()
+        hold_mode = [False]
+        held_push = [0]
+
+        def handler(req, _body):
+            nonlocal active_push, peak_push
+            if req.path.startswith("/sync/inbox"):
+                inbox_entered.set()
+                if not hold_mode[0]:
+                    inbox_release.wait(timeout=3.0)
+                payload = json.dumps({"items": [], "waited": True}).encode()
+            else:
+                with lock:
+                    active_push += 1
+                    peak_push = max(peak_push, active_push)
+                    if hold_mode[0]:
+                        held_push[0] += 1
+                        if held_push[0] >= 4:
+                            push_filled.set()
+                try:
+                    if hold_mode[0]:
+                        push_hold.wait(timeout=3.0)
+                    else:
+                        time.sleep(0.05)
+                finally:
+                    with lock:
+                        active_push -= 1
+                payload = b'{"ok":true}'
+            req.send_response(200)
+            req.send_header("Content-Length", str(len(payload)))
+            req.end_headers()
+            req.wfile.write(payload)
+
+        with LoopbackServer(handler, "imp013-iso") as server:
+            client = self._make_client_for_server(server)
+            # Phase 1: 2 held GET /sync/inbox long-polls must NOT starve 12 concurrent push upserts,
+            # while push concurrency is strictly capped at 4 (and > 1, never serialized).
+            with ThreadPoolExecutor(max_workers=14) as pool:
+                lp_futs = [
+                    pool.submit(client.request, "GET", "/sync/inbox?after=5&limit=100&lookback=1&wait_ms=8000")
+                    for _ in range(2)
+                ]
+                self.assertTrue(inbox_entered.wait(timeout=2.0))
+                push_futs = [
+                    pool.submit(client.request, "POST", "/sync/upsert", {"items": [], "deleted": []})
+                    for _ in range(12)
+                ]
+                for fut in push_futs:
+                    self.assertEqual(fut.result(timeout=5.0), {"ok": True})
+                inbox_release.set()
+                for fut in lp_futs:
+                    self.assertEqual(fut.result(timeout=5.0), {"items": [], "waited": True})
+            self.assertGreaterEqual(peak_push, 2)
+            self.assertLessEqual(peak_push, 4)
+            self.assertLessEqual(client.stats["peak_inflight"], 4)
+
+            # Phase 2: When all 4 push slots are saturated, GET /sync/inbox still completes immediately.
+            hold_mode[0] = True
+            inbox_entered.clear()
+            with ThreadPoolExecutor(max_workers=5) as pool:
+                sat_futs = [
+                    pool.submit(client.request, "POST", "/sync/upsert", {"items": [], "deleted": []})
+                    for _ in range(4)
+                ]
+                self.assertTrue(push_filled.wait(timeout=2.0))
+                t0 = time.monotonic()
+                ans = client.request("GET", "/sync/inbox?after=5&limit=100&lookback=1&wait_ms=8000")
+                elapsed = time.monotonic() - t0
+                push_hold.set()
+                for fut in sat_futs:
+                    fut.result(timeout=5.0)
+            self.assertEqual(ans, {"items": [], "waited": True})
+            self.assertLess(elapsed, 0.5)
+
+    def test_only_401_and_403_invalidate_config_cache_not_500_or_timeout(self):
+        statuses = [200, 500, 503, 429, 404, 200, 401, 200, 403, 200]
+        idx = [0]
+
+        def handler(req, _body):
+            code = statuses[idx[0]]
+            idx[0] += 1
+            payload = b'{"ok":true}' if code == 200 else b'{"ok":false}'
+            req.send_response(code)
+            if code == 429:
+                req.send_header("Retry-After", "0")
+            req.send_header("Content-Length", str(len(payload)))
+            req.end_headers()
+            req.wfile.write(payload)
+
+        with LoopbackServer(handler, "imp013-cfg") as server:
+            client = self._make_client_for_server(server)
+            orig_load = web_sync.load_config
+            load_calls = [0]
+
+            def counting_load(*a, **kw):
+                load_calls[0] += 1
+                return orig_load(*a, **kw)
+
+            with mock.patch.object(web_sync, "load_config", side_effect=counting_load):
+                # 1st request loads config once.
+                self.assertEqual(client.request("POST", "/sync/upsert", {"items": [], "deleted": []}), {"ok": True})
+                self.assertEqual(load_calls[0], 1)
+
+                # 500 / 503 / 429 / 404 must NOT invalidate config cache.
+                for expected_status in (500, 503, 429, 404):
+                    with self.assertRaises(WebError) as ctx:
+                        client.request("POST", "/sync/upsert", {"items": [], "deleted": []})
+                    self.assertEqual(ctx.exception.status, expected_status)
+                    self.assertGreater(client.loaded, 0.0)
+                    self.assertIsNotNone(client.stamp)
+                self.assertEqual(client.request("POST", "/sync/upsert", {"items": [], "deleted": []}), {"ok": True})
+                self.assertEqual(load_calls[0], 1)
+
+                # Transport TimeoutError must NOT invalidate config cache either.
+                with mock.patch.object(client, "_request_keepalive", side_effect=TimeoutError("timed out")):
+                    with self.assertRaises(WebError) as ctx:
+                        client.request("POST", "/sync/upsert", {"items": [], "deleted": []})
+                    self.assertEqual(ctx.exception.status, 0)
+                    self.assertGreater(client.loaded, 0.0)
+                    self.assertIsNotNone(client.stamp)
+
+                # 401 MUST clear config cache and trigger reload on next request.
+                with self.assertRaises(WebError) as ctx:
+                    client.request("POST", "/sync/upsert", {"items": [], "deleted": []})
+                self.assertEqual(ctx.exception.status, 401)
+                self.assertEqual(client.loaded, 0.0)
+                self.assertIsNone(client.stamp)
+                self.assertEqual(client.request("POST", "/sync/upsert", {"items": [], "deleted": []}), {"ok": True})
+                self.assertEqual(load_calls[0], 2)
+
+                # 403 MUST also clear config cache and trigger reload on next request.
+                with self.assertRaises(WebError) as ctx:
+                    client.request("POST", "/sync/upsert", {"items": [], "deleted": []})
+                self.assertEqual(ctx.exception.status, 403)
+                self.assertEqual(client.loaded, 0.0)
+                self.assertIsNone(client.stamp)
+                self.assertEqual(client.request("POST", "/sync/upsert", {"items": [], "deleted": []}), {"ok": True})
+                self.assertEqual(load_calls[0], 3)
+
+    def test_light_retry_covers_readonly_inbox_and_idempotent_ack_only(self):
+        from covey.app import web_push_client
+
+        seen = []
+        counts = {}
+
+        def handler(req, _body):
+            seen.append((req.command, req.path))
+            key = (req.command, req.path.split("?")[0])
+            counts[key] = counts.get(key, 0) + 1
+            n = counts[key]
+            # Fail once with 500/502 on the first request to each endpoint, then succeed.
+            if key == ("GET", "/sync/inbox") and n == 1:
+                status, payload = 500, b'{"ok":false}'
+            elif key == ("POST", "/sync/ack") and n == 1:
+                status, payload = 502, b'{"ok":false}'
+            elif key == ("POST", "/sync/custom_write"):
+                status, payload = 500, b'{"ok":false}'
+            elif key == ("POST", "/sync/upsert"):
+                status, payload = 500, b'{"ok":false}'
+            elif key == ("GET", "/sync/inbox") and "authfail=1" in req.path:
+                status, payload = 403, b'{"ok":false}'
+            else:
+                status, payload = 200, b'{"items":[],"ok":true}'
+            req.send_response(status)
+            req.send_header("Content-Length", str(len(payload)))
+            req.end_headers()
+            req.wfile.write(payload)
+
+        with LoopbackServer(handler, "imp013-retry") as server:
+            client = self._make_client_for_server(server)
+            with mock.patch.object(web_push_client, "LIGHT_RETRY_MIN_WAIT", 0.005, create=True), \
+                    mock.patch.object(web_push_client, "LIGHT_RETRY_MAX_WAIT", 0.01, create=True):
+                # Read-only GET /sync/inbox retries once on 500 and preserves T188 lookback=1.
+                inbox_path = "/sync/inbox?after=12&limit=100&lookback=1&wait_ms=8000"
+                ans = client.request("GET", inbox_path)
+                self.assertEqual(ans, {"items": [], "ok": True})
+                inbox_calls = [p for m, p in seen if m == "GET" and p.startswith("/sync/inbox")]
+                self.assertEqual(inbox_calls, [inbox_path, inbox_path])
+
+                # Explicitly idempotent POST /sync/ack retries once on 502.
+                ack_ans = client.request("POST", "/sync/ack", {"results": [{"seq": 1, "op_id": "o1", "state": "done", "message": "ok"}]})
+                self.assertEqual(ack_ans, {"items": [], "ok": True})
+                self.assertEqual(counts[("POST", "/sync/ack")], 2)
+                self.assertEqual(client.stats["light_retries_ok"], 2)
+
+                # Rule 1 guardrail: arbitrary non-idempotent POST is NEVER auto-retried.
+                with self.assertRaises(WebError) as ctx:
+                    client.request("POST", "/sync/custom_write", {"x": 1})
+                self.assertEqual(ctx.exception.status, 500)
+                self.assertEqual(counts[("POST", "/sync/custom_write")], 1)
+
+                # POST /sync/upsert does NOT retry inside Client (WebSync._post_upsert owns its single retry).
+                with self.assertRaises(WebError) as ctx:
+                    client.request("POST", "/sync/upsert", {"items": [], "deleted": []})
+                self.assertEqual(ctx.exception.status, 500)
+                self.assertEqual(counts[("POST", "/sync/upsert")], 1)
+
+                # Deterministic 403 on GET /sync/inbox is NEVER retried.
+                with self.assertRaises(WebError) as ctx:
+                    client.request("GET", "/sync/inbox?after=1&limit=10&authfail=1")
+                self.assertEqual(ctx.exception.status, 403)
+                auth_calls = [p for _, p in seen if "authfail=1" in p]
+                self.assertEqual(len(auth_calls), 1)
+
+    def test_rate_limit_429_jitter_backoff_and_shared_cooldown(self):
+        from covey.app import web_push_client
+
+        # Preserve W50 contract: is_transient_push_error(429) stays False.
+        self.assertFalse(app_web.is_transient_push_error(WebError("http 429", 429)))
+
+        # Client parses Retry-After, sets push cooldown, and never delays isolated GET /sync/inbox.
+        mode = ["429"]
+
+        def handler(req, _body):
+            if req.path.startswith("/sync/inbox"):
+                req.send_response(200)
+                req.send_header("Content-Length", "12")
+                req.end_headers()
+                req.wfile.write(b'{"items":[]}')
+                return
+            if mode[0] == "429":
+                mode[0] = "ok"
+                req.send_response(429)
+                req.send_header("Retry-After", "0.2")
+                req.send_header("Content-Length", "12")
+                req.end_headers()
+                req.wfile.write(b'{"ok":false}')
+                return
+            req.send_response(200)
+            req.send_header("Content-Length", "11")
+            req.end_headers()
+            req.wfile.write(b'{"ok":true}')
+
+        with LoopbackServer(handler, "imp013-429") as server:
+            client = self._make_client_for_server(server)
+            with self.assertRaises(WebError) as ctx:
+                client.request("POST", "/sync/upsert", {"items": [], "deleted": []})
+            self.assertEqual(ctx.exception.status, 429)
+            self.assertAlmostEqual(getattr(ctx.exception, "retry_after", None), 0.2, places=2)
+            self.assertEqual(client.stats["rate_limited"], 1)
+
+            # Long-poll GET /sync/inbox ignores the push cooldown and returns immediately.
+            t0 = time.monotonic()
+            self.assertEqual(client.request("GET", "/sync/inbox?after=0&limit=100&wait_ms=8000"), {"items": []})
+            self.assertLess(time.monotonic() - t0, 0.15)
+
+            # Next push respects the shared cooldown (throttled_waits increments) and succeeds.
+            self.assertEqual(client.request("POST", "/sync/upsert", {"items": [], "deleted": []}), {"ok": True})
+            self.assertGreaterEqual(client.stats["throttled_waits"], 1)
+
+        self.assertEqual(web_push_client.parse_retry_after("2.5"), 2.5)
+        self.assertGreaterEqual(
+            web_push_client.parse_retry_after("Sat, 19 Dec 2026 14:00:05 GMT", now_wall=1797688800.0),
+            4.5,
+        )
+        self.assertIsNone(web_push_client.parse_retry_after("not-a-date"))
+
+        # WebSync._post_upsert retries once with jitter on short 429, and defers long Retry-After (>4s) to outer loop.
+        waits = []
+        calls = []
+
+        def fake_req(method, path, body=None, **_kw):
+            calls.append((method, path))
+            if len(calls) == 1:
+                raise WebError("http 429", 429, retry_after=1.0)
+            return {"ok": True}
+
+        with mock.patch.object(self.sync.client, "request", side_effect=fake_req), \
+                mock.patch.object(self.sync.runtime.shutdown, "wait", side_effect=lambda s: (waits.append(s), False)[1]):
+            res = self.sync._post_upsert({"items": [], "deleted": []})
+        self.assertEqual(res, {"ok": True})
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(waits), 1)
+        self.assertGreaterEqual(waits[0], 1.0)
+        self.assertLessEqual(waits[0], app_web.PUSH_429_INLINE_MAX_WAIT)
+
+        # Long Retry-After (12s) must NOT sleep inline inside Worker; defer straight to outer loop.
+        waits.clear()
+        calls.clear()
+        with mock.patch.object(self.sync.client, "request", side_effect=WebError("http 429", 429, retry_after=12.0)), \
+                mock.patch.object(self.sync.runtime.shutdown, "wait", side_effect=lambda s: (waits.append(s), False)[1]):
+            with self.assertRaises(WebError) as ctx:
+                self.sync._post_upsert({"items": [], "deleted": []})
+        self.assertEqual(ctx.exception.retry_after, 12.0)
+        self.assertEqual(waits, [])
+
+    def test_push_images_short_backoff_on_5xx_and_keeps_300s_on_404(self):
+        self.sync.images_ready()
+        collector = self.sync.passer
+
+        # Transient 500 uses short backoff (~5s, capped at 60s), NOT 300s.
+        with mock.patch.object(self.sync.images, "upload", side_effect=WebError("http 500", 500)):
+            self.sync.push_images(collector, T0)
+        first_wait = self.sync.images_wait - T0
+        self.assertLessEqual(first_wait, 10.0)
+        self.assertGreaterEqual(first_wait, app_web.IMAGES_TRANSIENT_BASE_WAIT)
+        self.assertEqual(self.sync.images_down, 1)
+
+        # After 7s (< 300s), push_images retries and recovers!
+        with mock.patch.object(self.sync.images, "upload", return_value={TOPIC}) as up:
+            self.sync.push_images(collector, T0 + 7.0)
+        up.assert_called_once()
+        self.assertEqual(self.sync.images_down, 0)
+
+        # Repeated 503 escalates exponentially but stays capped at IMAGES_TRANSIENT_MAX_WAIT (60s).
+        now = T0 + 100.0
+        with mock.patch.object(self.sync.images, "upload", side_effect=WebError("http 503", 503)):
+            for _ in range(6):
+                self.sync.push_images(collector, now)
+                delay = self.sync.images_wait - now
+                self.assertLessEqual(delay, app_web.IMAGES_TRANSIENT_MAX_WAIT)
+                now = self.sync.images_wait + 0.1
+
+        # Non-transient 404 (older page without /sync/image) keeps full 300s IMAGES_WAIT.
+        self.sync.images_wait = 0.0
+        self.sync.images_down = 0
+        with mock.patch.object(self.sync.images, "upload", side_effect=WebError("http 404", 404)):
+            self.sync.push_images(collector, T0 + 500.0)
+        self.assertEqual(self.sync.images_wait - (T0 + 500.0), app_web.IMAGES_WAIT)
+
+    def test_web_live_429_and_500_backoff_blocks_wake_storm(self):
+        from covey.app import web_live
+        from covey.core.jobs import job_key
+
+        jkey = job_key("om_live_backoff", 201)
+        write_job(self.state, jkey, job_id=201, message_id="om_live_backoff", chat_id=CHAT, topic_id=TOPIC, status="running")
+        rdir = self.state / "runs" / jkey
+        rdir.mkdir(parents=True, exist_ok=True)
+        write_json(rdir / "live-state.json", {
+            "v": 1, "job_id": "201", "topic_key": TOPIC, "turn_seq": 2, "live_seq": 1,
+            "stage": "streaming", "stage_since": T0, "heartbeat_at": T0, "process_alive": True, "redacted": False,
+        })
+        (rdir / "live-text.txt").write_text("hello", encoding="utf-8")
+
+        now = [100.0]
+        calls = []
+        fail_with = [WebError("http 500", 500)]
+
+        def fake_req(method, path, body=None, **_kw):
+            calls.append((method, path))
+            if fail_with[0] is not None:
+                raise fail_with[0]
+            return {"ok": True}
+
+        client = SimpleNamespace(
+            settings=lambda: SimpleNamespace(base_url="https://example.invalid/openapi"),
+            request=fake_req,
+        )
+        live = web_live.WebLive(
+            self.runtime,
+            self.env,
+            client,
+            self.sync.shared,
+            lambda: 1,
+            clock=lambda: now[0],
+            wall_clock=lambda: T0,
+        )
+        live.shared.live_turn_seq[jkey] = 2
+
+        # 1st attempt hits 500 -> sets _backoff_until and blocks wake() storms during cooldown.
+        self.assertEqual(live.push_once(), 0)
+        self.assertEqual(len(calls), 1)
+        now[0] = 100.1
+        live.wake()
+        self.assertEqual(live.push_once(), 0)
+        self.assertEqual(len(calls), 1)
+
+        # Next attempt hits 429 (Retry-After: 2s) -> honors Retry-After >= 2.0s.
+        now[0] = live._backoff_until + 0.01
+        fail_with[0] = WebError("http 429", 429, retry_after=2.0)
+        self.assertEqual(live.push_once(), 0)
+        self.assertEqual(len(calls), 2)
+        self.assertGreaterEqual(live._backoff_until, now[0] + 2.0)
+
+        # Once backoff elapses, push resumes and clears _down / _backoff_until.
+        fail_with[0] = None
+        now[0] = live._backoff_until + 0.01
+        self.assertEqual(live.push_once(), 1)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(live._down, 0)
+        self.assertEqual(live._backoff_until, 0.0)

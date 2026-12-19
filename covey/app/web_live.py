@@ -11,6 +11,7 @@ Strictly enforces ``redacted=True``: never bypass-reads native session transcrip
 from __future__ import annotations
 
 import dataclasses
+import random
 import threading
 import time
 from pathlib import Path
@@ -28,6 +29,8 @@ LIVE_POLL_SECONDS = 0.2
 LIVE_IDLE_SECONDS = 1.0
 LIVE_HEARTBEAT_SECONDS = 2.0
 LIVE_TIMEOUT = 8
+LIVE_BASE_BACKOFF = 0.5
+LIVE_MAX_BACKOFF = 15.0
 UNSUPPORTED_RETRY_SECONDS = 300.0
 LIVE_TEXT_MAX_CHUNK = 64 * 1024
 ACTIVE_STATUSES = ("running", "waiting_user", "cancel_requested")
@@ -306,6 +309,7 @@ class WebLive:
         self._unsupported: dict[str, float] = {}  # base_url -> monotonic ts when 404 was seen
         self._unsupported_logged: set[str] = set()
         self._down = 0
+        self._backoff_until = 0.0
 
     def wake(self) -> None:
         """Immediate leading-edge trigger (called on job writes or stage updates)."""
@@ -576,6 +580,16 @@ class WebLive:
             })
         return items
 
+    @staticmethod
+    def _backoff_delay(exc: Exception, streak: int) -> float:
+        """Jittered exponential backoff on 429/5xx/network errors; honors Retry-After on 429."""
+        base = min(LIVE_MAX_BACKOFF, LIVE_BASE_BACKOFF * (2 ** min(max(streak - 1, 0), 4)))
+        delay = min(LIVE_MAX_BACKOFF, random.uniform(base * 0.75, base * 1.25))
+        if isinstance(exc, WebError) and exc.status == 429:
+            floor = float(exc.retry_after) if exc.retry_after is not None else max(1.0, delay)
+            delay = min(LIVE_MAX_BACKOFF, max(delay, floor))
+        return delay
+
     def push_once(self) -> int:
         """One fast-channel tick: read active live files, push deltas to ``POST /sync/turn-live``. Returns items sent."""
         chat = self.runtime.access.owner_chat()
@@ -583,8 +597,10 @@ class WebLive:
             return 0
         if not self._endpoint_supported():
             return 0
-        state = Path(self.env.state_dir)
         now_mono = self._clock()
+        if now_mono < self._backoff_until:
+            return 0
+        state = Path(self.env.state_dir)
         try:
             active = self._active_records(state, chat)
         except Exception as exc:  # noqa: BLE001 - isolate store read error
@@ -614,16 +630,19 @@ class WebLive:
                 self._mark_unsupported()
                 return 0
             self._down += 1
+            self._backoff_until = self._clock() + self._backoff_delay(exc, self._down)
             if self._down == 1 or self._down % 10 == 0:
                 self.runtime.log(f"web live push failed ({self._down}): {type(exc).__name__}: {str(exc)[:80]}")
             return 0
         except Exception as exc:  # noqa: BLE001 - never crash fast-channel thread
             self._down += 1
+            self._backoff_until = self._clock() + self._backoff_delay(exc, self._down)
             if self._down == 1 or self._down % 10 == 0:
                 self.runtime.log(f"web live push error ({self._down}): {type(exc).__name__}")
             return 0
 
         self._down = 0
+        self._backoff_until = 0.0
         if isinstance(resp, dict) and "accepted" in resp:
             try:
                 accepted = int(resp.get("accepted") or 0)
@@ -670,14 +689,21 @@ class WebLive:
         return len(raw_items)
 
     def run(self) -> None:
-        """Main loop of the dedicated ``web-live`` thread (200 ms active cadence, 0 ms leading-edge on wake)."""
+        """Main loop of the dedicated ``web-live`` thread (200 ms active cadence, 0 ms leading-edge on wake).
+        During 429/5xx backoff, ``wake()`` cannot short-circuit the cooldown window."""
         while not self.runtime.shutdown.is_set() and not self._stopped.is_set():
             try:
                 self.push_once()
             except Exception as exc:  # noqa: BLE001 - isolate tick failure
                 self.runtime.log(f"web live loop error: {type(exc).__name__}")
-            wait_s = LIVE_POLL_SECONDS if self._cursors else LIVE_IDLE_SECONDS
             if self._down > 0:
-                wait_s = min(10.0, max(wait_s, 0.5 * (2 ** min(self._down - 1, 4))))
+                while not self.runtime.shutdown.is_set() and not self._stopped.is_set():
+                    remaining = self._backoff_until - self._clock()
+                    if remaining <= 0.0:
+                        break
+                    self._stopped.wait(min(0.1, remaining))
+                self._wake.clear()
+                continue
+            wait_s = LIVE_POLL_SECONDS if self._cursors else LIVE_IDLE_SECONDS
             self._wake.wait(wait_s)
             self._wake.clear()
