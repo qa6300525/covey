@@ -160,6 +160,114 @@ class SendTest(Case):
         self.assertTrue(any("turn image failed" in line for line in self.logs))
 
 
+class DeliveryTest(Case):
+    """Images are claimed in memory and written to shown_images / shown_images_top* only once delivered,
+    so failed sends retry (up to TRIES) and never exhaust top-level urgent quota; shown_image_files keeps
+    the turn's paths even after a later checkpoint drops show_images."""
+
+    def record(self):
+        return find_job_record(self.ctx.state_dir, job_key("om_turn", 3690)) or {}
+
+    def test_an_image_that_reached_nobody_takes_no_place_and_goes_again_at_the_next_reading(self):
+        self.messenger.send_image.side_effect = lambda profile, chat, path, key, **kwargs: ""
+        sender = self.images()
+        checkpoint = {FIELD: [str(self.image)]}
+        sender(checkpoint)
+        self.assertEqual(self.record().get(turn_images.SHOWN, []), [])
+        self.assertTrue(any("turn image not delivered" in line and f"try 1/{turn_images.TRIES}" in line for line in self.logs),
+                        self.logs)
+        self.messenger.send_image.side_effect = lambda profile, chat, path, key, **kwargs: "om_img_ok"
+        sender(checkpoint)  # The same checkpoint read again: sent again, and this time it went.
+        self.assertEqual(self.record()[turn_images.SHOWN], [turn_images.digest(self.image)])
+        sent = len(self.images_sent())
+        sender(checkpoint)
+        self.images()(checkpoint)  # A restarted runner: the record says it went.
+        self.assertEqual(len(self.images_sent()), sent)
+
+    def test_one_that_never_goes_is_sent_tries_times_then_left(self):
+        self.messenger.send_image.side_effect = lambda profile, chat, path, key, **kwargs: ""
+        sender = self.images()
+        for _ in range(turn_images.TRIES + 2):
+            sender({FIELD: [str(self.image)]})
+        in_thread = [what for where, what in self.sent() if where and what == "qr.png"]
+        self.assertEqual(len(in_thread), turn_images.TRIES)
+        self.assertTrue(any(f"try {turn_images.TRIES}/{turn_images.TRIES}: left" in line for line in self.logs), self.logs)
+        self.assertEqual(self.record().get(turn_images.SHOWN, []), [])
+
+    def test_urgent_images_that_never_reached_the_top_level_leave_its_room_to_the_next(self):
+        qrs = []
+        for n in (1, 2, 3):
+            qrs.append(self.root / f"qr{n}.png")
+            qrs[-1].write_bytes(PNG + f" {n}".encode())
+        self.messenger.send_image.side_effect = lambda profile, chat, path, key, **kwargs: (
+            "om_thread" if kwargs.get("reply_to_message_id") else "")  # The top level refuses them.
+        sender = self.images()
+        for qr in qrs[:2]:
+            sender({FIELD: [{"path": str(qr), "note": "登录码", "urgent": True}]})
+        self.assertNotIn(turn_images.SHOWN_TOP_PATHS, self.record())
+        self.assertNotIn(turn_images.SHOWN_TOP, self.record())
+        self.messenger.send_image.side_effect = lambda profile, chat, path, key, **kwargs: "om_img_ok"
+        sender({FIELD: [{"path": str(qrs[2]), "note": "登录码", "urgent": True}]})
+        top = [what for where, what in self.sent() if where == "" and not what.startswith("note: ")]
+        self.assertEqual(top, ["qr1.png", "qr2.png", "qr3.png"])  # Not held back by the two that never got there.
+        self.assertEqual(self.record()[turn_images.SHOWN_TOP_PATHS], [str(qrs[2])])
+        self.assertEqual(self.record()[turn_images.SHOWN_TOP], [turn_images.digest(qrs[2])])
+
+    def test_urgent_top_quota_blocks_third_distinct_path_after_two_succeed(self):
+        qrs = []
+        for n in (1, 2, 3):
+            qrs.append(self.root / f"u{n}.png")
+            qrs[-1].write_bytes(PNG + f" u{n}".encode())
+        sender = self.images()
+        for qr in qrs:
+            sender({FIELD: [{"path": str(qr), "note": "登录码", "urgent": True}]})
+        top = [what for where, what in self.sent() if where == "" and not what.startswith("note: ")]
+        self.assertEqual(top, ["u1.png", "u2.png"])
+        self.assertEqual(self.record()[turn_images.SHOWN_TOP_PATHS], sorted([str(qrs[0]), str(qrs[1])]))
+        # Same-path QR refresh still reaches the top level without consuming a new path slot.
+        qrs[0].write_bytes(PNG + b" u1 refreshed")
+        at = time.time() - 5.0
+        os.utime(qrs[0], (at, at))
+        sender({FIELD: [{"path": str(qrs[0]), "note": "登录码", "urgent": True}]})
+        top_after = [what for where, what in self.sent() if where == "" and not what.startswith("note: ")]
+        self.assertEqual(top_after, ["u1.png", "u2.png", "u1.png"])
+
+    def test_what_a_reading_took_stays_in_the_record_after_the_checkpoint_drops_it(self):
+        """The page's turn draws them from here (app/web_images.py shown) once the checkpoint asks a question instead."""
+        from covey.core import shown_images
+
+        sender = self.images()
+        sender({FIELD: [{"path": str(self.image), "note": "扫码登录"}]})
+        sender({"phase": "等你回答", "requires_user": True})
+        self.assertEqual(self.record()[shown_images.RECORD], [{"path": str(self.image), "note": "扫码登录"}])
+        self.images()({"phase": "等你回答"})  # A restarted runner keeps them too.
+        self.assertEqual(shown_images.remembered(self.record()), [(str(self.image), "扫码登录")])
+
+    def test_feishu_quiet_and_suppress_dm_still_record_web_files_without_retrying_or_using_top_quota(self):
+        """Local feishu_quiet and lane_routing.should_suppress_dm customizations stay intact: suppressed turns do
+        not log delivery failures or burn top-level urgent quota, while keeping shown_image_files for the web page."""
+        from covey.core import shown_images
+
+        with mock.patch("covey.core.placement.feishu_quiet", return_value=True), \
+             mock.patch("covey.core.placement.feishu_owner_turn", return_value=False):
+            sender = self.images(message="web-quiet-1")
+            sender({FIELD: [{"path": str(self.image), "note": "网页二维码", "urgent": True}]})
+            self.assertEqual(self.sent(), [])
+            self.assertFalse(any("turn image not delivered" in line for line in self.logs), self.logs)
+            rec = find_job_record(self.ctx.state_dir, job_key("web-quiet-1", 3690)) or {}
+            self.assertEqual(rec.get(shown_images.RECORD), [{"path": str(self.image), "note": "网页二维码"}])
+            self.assertNotIn(turn_images.SHOWN_TOP_PATHS, rec)
+
+        self.logs.clear()
+        with mock.patch("covey.app.lane_routing.should_suppress_dm", return_value=True):
+            sender = self.images(message="om_side_1")
+            sender({FIELD: [{"path": str(self.image), "note": "副线截图", "urgent": True}]})
+            self.assertEqual([where for where, _ in self.sent()], ["om_topic_root", "om_topic_root"])
+            rec = find_job_record(self.ctx.state_dir, job_key("om_side_1", 3690)) or {}
+            self.assertNotIn(turn_images.SHOWN_TOP_PATHS, rec)
+            self.assertEqual(rec.get(turn_images.SHOWN), [turn_images.digest(self.image)])
+
+
 class MonitorTest(Case):
     def monitor(self, checkpoint, images):
         job = make_job(backend_process=SimpleNamespace(poll=lambda: None))

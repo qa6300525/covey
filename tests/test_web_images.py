@@ -5,9 +5,13 @@ block becomes its "附件：…" line); only received files of this state direct
 from __future__ import annotations
 
 import base64
+import gzip
 import io
 import json
 import struct
+import sys
+import threading
+import time
 import unittest
 import zlib
 from unittest import mock
@@ -41,6 +45,8 @@ class ImageWeb(Web):
     def handle(self, handler, body):
         if handler.path.startswith("/sync/image") and handler.headers.get("Authorization") == "Bearer " + KEY:
             self.seen.append((handler.command, handler.path, None))
+            if body and str(handler.headers.get("Content-Encoding") or "").lower() == "gzip":
+                body = gzip.decompress(body)
             request = json.loads(body)
             status, answer = 200, {"ok": True}
             if self.refuse or (self.refuse_image and handler.path == "/sync/image"):
@@ -235,6 +241,212 @@ class ShownImageTest(ImagesCase):
         self.assertEqual(images.shown({"checkpoint_path": str(checkpoint), "device": "gpu1"}, TOPIC, T0, T0), [])
         self.assertEqual(images.shown({"checkpoint_path": str(checkpoint)}, TOPIC, T0, T0), [])  # Not on the page yet: pending.
         self.assertEqual(list(images.pending), [str(shot)])
+
+    def test_images_from_earlier_checkpoints_stay_on_the_turn_after_a_later_checkpoint_drops_them(self):
+        from covey.core import shown_images
+
+        qr = png(self.state / "runs-out" / "qr.png", size=(60, 60))
+        checkpoint = self.state / "checkpoints" / "answer-3.json"
+        write_json(checkpoint, {"phase": "等你回答", "requires_user": True})
+        write_topic(self.state, topic_id=TOPIC, chat_id=CHAT, harness_id="claude", topic_number=7, origin={"title": "登录"},
+                    workspace_name="ws1")
+        write_job(self.state, "k-kept", topic_id=TOPIC, chat_id=CHAT, job_id=7, status="done", model="opus", message_id="om_1",
+                  checkpoint_path=str(checkpoint), **{shown_images.RECORD: [{"path": str(qr), "note": "扫码登录"}]})
+        history = self.state / "topics" / TOPIC / "history.jsonl"
+        append_history(history, "user", "帮我登录", {"message_id": "om_1"})
+        append_history(history, "assistant", "扫了吗", {"message_id": "om_a", "job_id": 7})
+        self.sync.push_once(T0)
+        self.sync.push_once(T0 + 1)
+        agent = [item for item in self.web.items("turn") if item["data"]["role"] == "agent"][-1]["data"]
+        self.assertEqual([(image["id"], image.get("note")) for image in agent["images"]], [(web_images.file_id(qr), "扫码登录")])
+        self.assertNotIn(str(qr), self.pushed_text())
+
+    def test_the_kept_and_the_listed_images_go_together_the_newest_per_turn(self):
+        from covey.core import shown_images
+
+        kept = [png(self.state / "runs-out" / f"kept-{n}.png", color=(n * 20, 10, 10)) for n in range(web_images.PER_TURN)]
+        listed = png(self.state / "runs-out" / "listed.png", color=(10, 200, 10))
+        checkpoint = self.state / "checkpoints" / "answer-4.json"
+        write_json(checkpoint, {"show_images": [{"path": str(kept[-1]), "note": "新说明"}, {"path": str(listed), "note": "刚发"}]})
+        images = web_images.WebImages(self.state)
+        record = {"checkpoint_path": str(checkpoint), shown_images.RECORD: [{"path": str(path), "note": ""} for path in kept]}
+        images.shown(record, TOPIC, T0, T0)  # None on the page yet: they wait, the newest PER_TURN of them.
+        self.assertEqual(list(images.pending), [str(path) for path in [*kept[1:], listed]])
+        images.pending.clear()
+        self.assertEqual(images.shown({"checkpoint_path": str(self.state / "checkpoints" / "gone.json")}, TOPIC, T0, T0), [])
+        self.assertEqual(images.pending, {})  # A record from before (no RECORD) and no checkpoint there: nothing.
+
+
+class _Recorder:
+    """Minimal in-memory image client for testing WebImages.upload edge cases."""
+
+    def __init__(self):
+        self.sent = []
+
+    def request(self, method, path, body=None):
+        if path == "/sync/images/have":
+            return {"have": []}
+        self.sent.append((body["id"], body["v"], body["mime"]))
+        return {"ok": True}
+
+
+class RunningShownTest(ImagesCase):
+    """A running task showing a QR code (short-lived) must be handed by push_hot to the touch thread immediately
+    (while honoring W1-E's images_wait backoff), and same-path rewrites during upload must not be dropped."""
+
+    def test_a_running_tasks_new_image_goes_up_with_the_touch_the_quick_look_asks_for(self):
+        qr = png(self.state / "runs-out" / "qr.png", size=(600, 600))
+        checkpoint = self.state / "checkpoints" / "main-run.json"
+        write_json(checkpoint, {"phase": "等你扫码", "show_images": [{"path": str(qr), "note": "扫码登录", "urgent": True}]})
+        write_topic(self.state, topic_id=TOPIC, chat_id=CHAT, harness_id="claude", topic_number=7, origin={"title": "登录"},
+                    workspace_name="ws1")
+        write_job(self.state, "k-run", topic_id=TOPIC, chat_id=CHAT, job_id=7, status="running", model="opus", message_id="om_1",
+                  checkpoint_path=str(checkpoint))
+        append_history(self.state / "topics" / TOPIC / "history.jsonl", "user", "帮我登录", {"message_id": "om_1"})
+        self.sync.push_hot(T0)
+        self.assertIn(str(qr), self.sync.images.pending)
+        self.assertEqual(self.web.images, {})  # The quick look sends no image itself: its loop never waits on one.
+        self.assertTrue(self.sync.touch_event.is_set())
+        # First touch uploads the running topic's pending image and re-queues the topic so the next touch pushes it.
+        self.sync.touch_once(T0)
+        ident = web_images.file_id(qr)
+        self.assertEqual({each for each, _ in self.web.images}, {ident})
+        self.assertEqual(self.sync.images.pending, {})
+        self.assertTrue(self.sync.touch_event.is_set())
+        self.assertGreater(self.sync.touch_once(T0), 0)
+        live = [item["data"] for item in self.web.items("turn") if item["data"]["role"] == "agent"][-1]
+        self.assertEqual((live["status"], [image["id"] for image in live["images"]]), ("running", [ident]))
+        self.sync.push_hot(T0 + 1)
+        self.assertFalse(self.sync.touch_event.is_set())  # Up already: no touch for it again.
+
+    def test_push_hot_respects_images_wait_backoff_from_transient_image_errors(self):
+        qr = png(self.state / "runs-out" / "qr-backoff.png", size=(120, 120))
+        checkpoint = self.state / "checkpoints" / "main-backoff.json"
+        write_json(checkpoint, {"phase": "等你扫码", "show_images": [{"path": str(qr), "note": "扫码"}]})
+        write_topic(self.state, topic_id=TOPIC, chat_id=CHAT, harness_id="claude", topic_number=7, origin={"title": "登录"},
+                    workspace_name="ws1")
+        write_job(self.state, "k-backoff", topic_id=TOPIC, chat_id=CHAT, job_id=7, status="running", model="opus", message_id="om_1",
+                  checkpoint_path=str(checkpoint))
+        append_history(self.state / "topics" / TOPIC / "history.jsonl", "user", "帮我登录", {"message_id": "om_1"})
+        # Simulate W1-E short transient backoff active until T0 + 10.
+        self.sync.images_wait = T0 + 10
+        self.sync.push_hot(T0)
+        self.assertIn(str(qr), self.sync.images.pending)
+        self.assertFalse(self.sync.touch_event.is_set())  # Held back during images_wait window.
+        # Once the backoff expires, push_hot wakes the touch thread immediately.
+        self.sync.push_hot(T0 + 10)
+        self.assertTrue(self.sync.touch_event.is_set())
+
+    def test_an_image_the_touch_could_not_send_is_named_again_only_after_a_while(self):
+        qr = png(self.state / "runs-out" / "qr.png")
+        images = web_images.WebImages(self.state)
+        images.want(qr, TOPIC, T0 + 86400)
+        self.assertEqual(images.waiting({TOPIC}), {TOPIC})
+        self.assertEqual(images.waiting({TOPIC}), set())  # Named once: the touch sends it, or the pass does.
+        self.assertEqual(images.waiting({"other-topic"}), set())
+        with mock.patch.object(web_images.time, "monotonic", return_value=time.monotonic() + web_images.HAND_AGAIN + 1):
+            self.assertEqual(images.waiting({TOPIC}), {TOPIC})  # Still waiting a while on: named again.
+        images.pending.clear()
+        self.assertEqual(images.waiting({TOPIC}), set())
+        self.assertEqual(images.handed, {})
+
+    def test_an_image_written_again_under_its_name_while_the_old_one_goes_up_waits_for_its_own_upload(self):
+        qr = png(self.state / "runs-out" / "qr.png", size=(60, 60))
+        images = web_images.WebImages(self.state)
+        images.refs([(qr, "")], "shown", TOPIC, T0, T0)
+        first = web_images.file_id(qr)
+        self.assertEqual(images.waiting({TOPIC}), {TOPIC})
+
+        class Rewritten(_Recorder):  # The task shows a new code under the same name while the first one goes up.
+            def request(inner, method, path, body=None):
+                if path != "/sync/images/have" and not inner.sent:
+                    png(qr, size=(80, 80), color=(200, 30, 30))
+                    images.refs([(qr, "")], "shown", TOPIC, T0, T0)
+                return super().request(method, path, body)
+
+        client = Rewritten()
+        self.assertEqual(images.upload(client, T0, only={TOPIC}), {TOPIC})
+        second = web_images.file_id(qr)
+        self.assertEqual({each for each, _, _ in client.sent}, {first})
+        self.assertIn(str(qr), images.pending)  # Not taken off with the old one's upload.
+        self.assertEqual(images.waiting({TOPIC}), {TOPIC})  # Named at once, not HAND_AGAIN seconds on.
+        images.upload(client, T0, only={TOPIC})
+        self.assertEqual({each for each, _, _ in client.sent}, {first, second})
+        self.assertEqual((images.pending, images.handed), ({}, {}))
+
+    def test_a_new_image_under_a_name_just_sent_is_named_at_once(self):
+        qr = png(self.state / "runs-out" / "qr.png", size=(60, 60))
+        images = web_images.WebImages(self.state)
+        images.refs([(qr, "")], "shown", TOPIC, T0, T0)
+        self.assertEqual(images.waiting({TOPIC}), {TOPIC})
+        self.assertEqual(images.upload(_Recorder(), T0, only={TOPIC}), {TOPIC})
+        png(qr, size=(80, 80), color=(200, 30, 30))  # A few seconds on, a new code under the same name.
+        images.refs([(qr, "")], "shown", TOPIC, T0, T0)
+        self.assertEqual(images.waiting({TOPIC}), {TOPIC})
+
+
+class ImageLockTest(ImagesCase):
+    """The quick look (push_hot), the pass and the touch each run on their own thread and share one WebImages:
+    ``want`` and ``known`` must guard in-memory dicts under ``lock`` while hashing off ``lock``."""
+
+    def test_turns_asking_for_images_while_the_quick_look_names_them_break_nothing(self):
+        images = web_images.WebImages(self.state)
+        for n in range(3000):
+            images.want(f"/runs-out/{n}.png", TOPIC, T0)
+        stop, errors = threading.Event(), []
+
+        def asking():
+            n = 3000
+            while not stop.is_set():
+                images.want(f"/runs-out/{n}.png", TOPIC, T0)
+                n += 1
+
+        switch = sys.getswitchinterval()
+        sys.setswitchinterval(1e-6)
+        worker = threading.Thread(target=asking)
+        try:
+            worker.start()
+            ends = time.monotonic() + 1.0
+            while time.monotonic() < ends and not errors:
+                try:
+                    images.waiting({"other-topic"})
+                except RuntimeError as exc:
+                    errors.append(str(exc))
+        finally:
+            stop.set()
+            worker.join()
+            sys.setswitchinterval(switch)
+        self.assertEqual(errors, [])
+
+    def test_a_file_is_hashed_off_the_lock_and_written_down_under_it(self):
+        path = png(self.state / "runs-out" / "chart.png", size=(60, 60))
+        images = web_images.WebImages(self.state)
+        real, free = web_images.file_id, []
+
+        def take():
+            took = images.lock.acquire(timeout=2)
+            if took:
+                images.lock.release()
+            free.append(took)
+
+        def hashing(each):  # The save or an upload takes the lock meanwhile: never kept waiting on a hash.
+            probe = threading.Thread(target=take)
+            probe.start()
+            probe.join()
+            return real(each)
+
+        with mock.patch.object(web_images, "file_id", side_effect=hashing):
+            self.assertEqual(images.known(path), real(path))
+        self.assertEqual(free, [True])
+        other = png(self.state / "runs-out" / "other.png", size=(70, 70))
+        with images.lock:  # Held elsewhere (the save copying ``files``): the file is written down once it is free.
+            worker = threading.Thread(target=images.known, args=(other,))
+            worker.start()
+            worker.join(0.3)
+            self.assertTrue(worker.is_alive())
+            self.assertNotIn(str(other), images.files)
+        worker.join(5)
+        self.assertEqual(images.files[str(other)][2], real(other))
 
 
 class BackfillTest(ImagesCase):

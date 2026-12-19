@@ -668,6 +668,12 @@ class WebSync:
             self.busy = 0
         if collector is not self.collector:
             return 0  # Left behind while it looked: what it read is old.
+        # The images a running task just showed (its show_images, a QR code that lasts a minute) waited for the pass's next
+        # step: the touch's thread sends them now and builds their topics again with them (touch_once), not this one. Not while
+        # the page refuses images (push_images holds them back until ``images_wait``).
+        waiting = self.images.waiting(collector.hot) if self.images is not None and now >= self.images_wait else set()
+        if waiting:
+            self.touch_soon(waiting)
         collector.mark(POSTING)
         # Keep avatar allocation outside the read-only Collector and finish its lock before any HTTP call.
         # Feishu and the web share this ledger, including collision handling and assignments already made.
