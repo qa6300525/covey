@@ -141,6 +141,8 @@ export interface QuestionItem {
   multiple?: boolean;
   /** 题目下面那行“背景”（Covey v20） */
   context?: string;
+  /** v63 兼容可选字段（W51 FEAT-028）：是否必须由本人确认（一档高危、审批、owner_asked、敏感题或幕僚长题）；仅显式 false 时允许按推荐代填 */
+  must_owner?: boolean;
 }
 
 export interface QuestionSteward {
@@ -2033,13 +2035,17 @@ export interface TurnDelivery {
   deployed?: string;
   verified?: string;
 }
-/** v34：Covey 算好的要你处理（core/board_read.py Asks.counts），网页有它就以它为准 */
+/** v34：Covey 算好的要你处理（core/board_read.py Asks.counts），网页有它就以它为准；v63 兼容可选透传 waiting_keys */
 export interface SettingsAsks {
   waiting: number;
   stopped: number;
   stuck: number;
   /** 算的时刻（秒） */
   at?: number;
+  /** v63 兼容可选字段（W51 FEAT-028/030）：按后端等你顺序排好的话题键，供侧栏等你区与 Ctrl/⌘+Shift+J 复用 */
+  waiting_keys?: string[];
+  /** v63 兼容可选字段：waiting_keys 超过 500 条上限被截断时置 true */
+  waiting_keys_truncated?: boolean;
 }
 /** v34：撤销刚记下的一条记忆（同答案卡上的「不对」）；topic_key 是那一轮所在的话题 */
 export interface MemoryUndoPayload {

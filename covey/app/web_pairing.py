@@ -8,7 +8,7 @@ import time
 
 from covey.app import web_images, web_said
 from covey.app.web_said import NOT_ANSWERED  # turn.data answers' choice of a question the owner chose not to answer (data contract v4).
-from covey.app.answers import SKIPPED
+from covey.app.answers import SKIPPED, question_must_owner
 from covey.cards.question_cards import SET_ASIDE, aside_offered, question_context
 from covey.core import board_read, triage, web_sync
 from covey.core.jobs import job_key, topic_job_records
@@ -187,13 +187,15 @@ def question(row, topic, count, project="", number=0, records=(), rows=()):
     status = row.get("status", "pending")
     if status == "pending" and row.get("display_pending"):
         return None  # Held for a project's lead: not the owner's yet.
+    is_steward = isinstance(row.get("steward"), dict)
     shown = []
     for index, each in enumerate(q for q in row.get("questions") or () if isinstance(q, dict)):
         shown.append({"id": str(each.get("id") or index), "header": str(each.get("header") or ""), "question": str(each.get("question") or ""),
                       "options": [{"label": str(o.get("label") or ""), "description": str(o.get("description") or "")}
                                   for o in each.get("options") or () if isinstance(o, dict)],
                       "multiple": bool(each.get("multiple")),
-                      "context": question_context(each)})  # The card's 背景 line (data contract v20).
+                      "context": question_context(each),  # The card's 背景 line (data contract v20).
+                      "must_owner": question_must_owner(each, steward=is_steward)})
     answers = row.get("answers") if isinstance(row.get("answers"), dict) else {}
     said = web_images.scrub("；".join("、".join(str(a) for a in (value.get("answers") if isinstance(value, dict) else [value]) or ())
                                       for value in answers.values()))

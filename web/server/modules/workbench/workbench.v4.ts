@@ -490,7 +490,7 @@ export function stuckLookShape(
   return {};
 }
 
-/** v34：Covey 算好的要你处理 {waiting, stopped, stuck}（settings 类条目 asks）：三个都是非负整数才认 */
+/** v34：Covey 算好的要你处理 {waiting, stopped, stuck}（settings 类条目 asks）：三个都是非负整数才认；v63 兼容可选透传去重 waiting_keys */
 export function asksOf(v: unknown): SettingsAsks | undefined {
   if (!isObj(v)) return undefined;
   const d: Record<string, unknown> = obj(v);
@@ -499,7 +499,28 @@ export function asksOf(v: unknown): SettingsAsks | undefined {
   const stopped: number | undefined = n(d.stopped);
   const stuck: number | undefined = n(d.stuck);
   if (waiting === undefined || stopped === undefined || stuck === undefined) return undefined;
-  return { waiting, stopped, stuck };
+  const rawKeys: unknown = d.waiting_keys;
+  let waitingKeys: string[] | undefined;
+  let waitingKeysTruncated: boolean = d.waiting_keys_truncated === true;
+  if (Array.isArray(rawKeys)) {
+    const seen = new Set<string>();
+    const kept: string[] = [];
+    for (const item of rawKeys) {
+      if (typeof item !== 'string') continue;
+      const key: string = item.trim();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      if (kept.length >= 500) {
+        waitingKeysTruncated = true;
+        break;
+      }
+      kept.push(key);
+    }
+    waitingKeys = kept;
+  }
+  return waitingKeys !== undefined
+    ? { waiting, stopped, stuck, waiting_keys: waitingKeys, ...(waitingKeysTruncated ? { waiting_keys_truncated: true } : {}) }
+    : { waiting, stopped, stuck };
 }
 
 const clipText = (v: unknown, max: number): string => {

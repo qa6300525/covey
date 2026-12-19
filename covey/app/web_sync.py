@@ -1151,7 +1151,29 @@ class WebSync:
         tried again only on a full look, never holding up the topics, which went in their own request. How many went (0 or 1)."""
         if collector.asks is None:
             return 0
-        each = web_sync.item("settings", web_sync.ASKS_KEY, collector.asks)
+        counts = dict(collector.asks)
+        raw_keys = counts.get("waiting_keys")
+        if isinstance(raw_keys, list):
+            seen: set[str] = set()
+            kept: list[str] = []
+            truncated = bool(counts.get("waiting_keys_truncated"))
+            for item in raw_keys:
+                if not isinstance(item, str):
+                    continue
+                key = item.strip()
+                if not key or key in seen:
+                    continue
+                seen.add(key)
+                if len(kept) >= web_sync.WAITING_KEYS_MAX:
+                    truncated = True
+                    break
+                kept.append(key)
+            counts["waiting_keys"] = kept
+            if truncated:
+                counts["waiting_keys_truncated"] = True
+            else:
+                counts.pop("waiting_keys_truncated", None)
+        each = web_sync.item("settings", web_sync.ASKS_KEY, counts)
         name = (each["type"], each["key"])
         with self.backlog_lock:
             if self.sent.get(name) == each["rev"] or (self.asks_tried == each["rev"] and not full):

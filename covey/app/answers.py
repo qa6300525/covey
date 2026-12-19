@@ -7,12 +7,14 @@ native question returns. Questions (app/questions.py) saves, sends and queues th
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import hashlib
 import re
 
 from covey.app.held_notes import note_parts
 from covey.cards.question_cards import GENERIC_HEADER, SKIP_LABEL, SKIP_VALUE, SUBMIT_LABEL, SUPPLEMENT, single_choice
 from covey.cards.review import compact_text
+from covey.core import ask_kinds
 
 
 class AnswerIncomplete(ValueError):
@@ -28,6 +30,24 @@ TITLE_CHARS = 30  # After the card's "T12 · #34 · ".
 LABEL_CHARS = 12  # A question's short label in the title, when it has no header of its own.
 SUPPLEMENT_JOIN = "；补充："  # Before the 补充说明 in a title after some answers,
 SUPPLEMENT_MIN = 4  # when this many of its characters still fit.
+
+
+def question_must_owner(question, *, steward: bool = False) -> bool:
+    """Whether ``question`` must be decided directly by the owner (steward review, tier-1 high-risk kinds,
+    approval metadata, ``owner_asked``, secret questions, or options carrying ``grants_approval``) and must never
+    be auto-filled by web recommend-all submission."""
+    if steward or not isinstance(question, Mapping):
+        return True
+    if question.get("isSecret"):
+        return True
+    if ask_kinds.has_approval_metadata(question):
+        return True
+    if ask_kinds.question_kind(question) in ask_kinds.MUST_OWNER:
+        return True
+    options = question.get("options")
+    return isinstance(options, (list, tuple)) and any(
+        isinstance(option, Mapping) and "grants_approval" in option for option in options
+    )
 
 
 def question_feedback_fields(questions, text):

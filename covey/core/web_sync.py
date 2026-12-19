@@ -23,9 +23,12 @@ from covey.core import env as cenv, fast_json
 from covey.core.state import read_object, write_json
 
 ENV = "COVEY_WEB"  # ``1``: on; anything else, unset too: off.
-# The data contract this Covey speaks (docs/web.md 数据约定 v59): pushed as ``contract`` in the ``settings`` item (app/web_settings.py);
-# a page's /sync answer may carry its own (``contract_of``), which app/web_sync.py logs when first heard and when it moves.
+# The data contract this Covey speaks (docs/web.md 数据约定 v63; optional backward-compatible fields on v63 include
+# per-item ``must_owner`` on questions and ordered ``waiting_keys`` / ``waiting_keys_truncated`` on ``asks``): pushed
+# as ``contract`` in the ``settings`` item (app/web_settings.py); a page's /sync answer may carry its own
+# (``contract_of``), which app/web_sync.py logs when first heard and when it moves.
 CONTRACT_VERSION = 63
+WAITING_KEYS_MAX = 500  # Max ordered waiting topic keys emitted in ``settings/asks`` (``waiting_keys_truncated`` when exceeded).
 CONFIG_ENV = "COVEY_WEB_CONFIG"  # The JSON file of the config.
 FOLDER = "web"
 LEDGER = "inbox.json"

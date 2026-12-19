@@ -479,11 +479,20 @@ export class WorkbenchQueryService {
   private questionView(q: QuestionRow): QuestionView {
     const d: Record<string, unknown> = obj(q.data);
     const steward = stewardOf(d.steward);
+    const questions = arr<Record<string, unknown>>(d.questions).map((item) => {
+      if (!item || typeof item !== 'object') return item;
+      const mustOwner: boolean | undefined = steward
+        ? true
+        : typeof item.must_owner === 'boolean'
+          ? item.must_owner
+          : undefined;
+      return mustOwner !== undefined ? { ...item, must_owner: mustOwner } : item;
+    });
     return {
       token: q.key,
       topic_key: q.topic_key,
       turn_key: q.turn_key,
-      questions: arr(d.questions),
+      questions: questions as unknown as QuestionView['questions'],
       state: q.state,
       answer: d.answer ?? null,
       ...(steward ? { steward } : {}),
