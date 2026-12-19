@@ -17,6 +17,7 @@ from covey.core.saved_results import display_saved_reply, saved_delivery_kind, p
 from covey.core.jobs import job_key, quick_held
 from covey.core import background, failure, placement, turn_source
 from covey.core.metrics import mark
+from covey.core.trace import changed_nothing
 from covey.feishu.outgoing_images import prepare_outgoing_markdown_images
 from covey.core.topics import proxy_topic
 from covey.cards.review import answer_lead, outcome_line
@@ -267,6 +268,16 @@ class TurnDelivery(AnswerParts, QuietDelivery):
             display_text = topic_links.linkify(display_text, ctx.state_dir, job.chat_id, profile=ctx.profile,
                                                skip=(job.topic_id,))
         display_text = butler_reply.unfollowed(self, display_text)  # #25: put off with no topic to bring it back.
+        # A turn stopped on request (the owner's, a lead's, the guard's: not a policy stop, which may be run again on
+        # another model at once) that ran nothing able to change a file (core/trace.py changed_nothing) has no diff to
+        # show: its git calls, seconds on a network disk, only held up the stop's end and so the topic's next turn.
+        cancel_event = getattr(job, "cancel_event", None)
+        stop_requested = bool((cancel_event is not None and cancel_event.is_set())
+                              or getattr(job, "cancel_requested_by", ""))
+        if (snapshot is not None and turn.status == "cancelled" and stop_requested
+                and getattr(getattr(turn, "outcome", None), "policy_event", None) is None
+                and changed_nothing(getattr(job, "tool_trace", None))):
+            return display_text, delivery_text, question_omitted
         if snapshot is not None:
             try:
                 # Local artifacts only: diffs are never published to Feishu automatically.

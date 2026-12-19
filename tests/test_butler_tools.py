@@ -335,6 +335,110 @@ class HandlerTest(unittest.TestCase):
         self.assertEqual(self.call("topics_list", group="all", query="日志")["text"].split(" · ")[0], "T2")
         self.assertEqual(len(self.call("topics_list", group="all", limit=1)["text"].splitlines()), 2)  # And the count.
 
+    def test_topics_list_reads_the_topic_json_only_of_the_topics_it_lists(self):
+        """It grouped and sorted every topic of the chat with its topic.json read first (2000 topics on a busy machine,
+        6-15 s on the network disk): the group, the order and the count come from the records alone; only the rows
+        shown, or those a query must match by their words, read it, with output identical to building every row first."""
+        self.seed()
+        seen = {}
+        for number in range(5, 12):  # Seven more recent topics, done and seen: listed under recent only.
+            topic = f"{number:02d}" * 16
+            self.topic(topic, number, f"杂事{number}", jobs=[(number, {"status": "done", "final_text": "好了"})])
+            seen[topic] = time.time() + 60
+        write_private_text(self.state / SEEN_FILE, json.dumps(seen))
+        read, titled = [], []
+        real_data, real_title = butler_tools.topic_data, butler_tools.title
+
+        def counted_data(env, topic_id):
+            read.append(topic_id)
+            return real_data(env, topic_id)
+
+        def counted_title(env, topic_id):
+            titled.append(topic_id)
+            return real_title(env, topic_id)
+
+        with mock.patch.object(butler_tools, "topic_data", counted_data), \
+                mock.patch.object(butler_tools, "title", counted_title):
+            listed = self.call("topics_list", limit=3)
+            self.assertEqual(len(listed["text"].splitlines()), 4)  # Three rows and the count.
+            self.assertEqual(listed["data"], {"total": 10, "shown": 3})
+            self.assertEqual(len(read), 3)
+            self.assertEqual(len(titled), 3)
+            self.assertEqual([line.split(" · ")[0] for line in listed["text"].splitlines()[:3]], ["T3", "T2", "T1"])
+            read.clear()
+            titled.clear()
+            self.assertEqual(self.call("topics_list", group="running")["text"].split(" · ")[0], "T1")
+            self.assertEqual(read, ["a1" * 16])
+            self.assertEqual(titled, ["a1" * 16])
+            read.clear()
+            titled.clear()
+            found = self.call("topics_list", group="recent", query="杂事7")
+            self.assertEqual(found["text"].split(" · ")[0], "T7")
+            self.assertEqual(len(read), 10)  # A query reads the words of each topic of its group, not of the rest.
+            self.assertNotIn("d4" * 16, read)
+            read.clear()
+            titled.clear()
+            all_two = self.call("topics_list", group="all", limit=2)
+            self.assertEqual(all_two["data"], {"total": 11, "shown": 2})
+            self.assertEqual(len(read), 2)
+            self.assertEqual(len(titled), 2)
+            self.assertEqual([line.split(" · ")[0] for line in all_two["text"].splitlines()[:2]], ["T3", "T2"])
+
+        # Equivalence check across group/limit/query combinations against eager topic_row materialization.
+        from covey.core import board_read, butler
+        from covey.core.board_read import topic_jobs, topic_questions
+        from covey.app import pins
+        now = time.time()
+        questions = topic_questions(self.state, CHAT)
+        records = topic_jobs(self.state, CHAT, columns=('topic_id', 'job_id', 'status', 'updated_at', 'created_at',
+                             'workspace_name', 'harness_id', 'phase', 'user_text', 'final_text', 'status_message'),
+                             readonly=True)
+        read_board = board_read.read(self.state, CHAT, now, keep=pins.kept(self.state, CHAT) if pins.laid() else (),
+                                     summary=True)
+        unseen = pins.board_results(self.state, CHAT, now, read_board)[0]
+        order = {name: idx for idx, name in enumerate((*butler_tools.GROUPS, ""))}
+        for params in ({"group": "all"}, {"group": "recent", "limit": 5}, {"group": "waiting"}, {"group": "result"},
+                       {"group": "running"}, {"group": "recent", "query": "杂事7"}, {"group": "all", "query": "日志"}):
+            with self.subTest(params=params):
+                wanted = params.get("group", "recent")
+                limit = params.get("limit", butler_tools.LIMIT)
+                query = str(params.get("query") or "").strip().lower()
+                eager = []
+                for tid in (set(records) | set(questions)):
+                    if butler.is_butler_topic(tid, CHAT):
+                        continue
+                    row, groups = butler_tools.topic_row(self.env, tid, records.get(tid, []), questions.get(tid, []),
+                                                         unseen, now)
+                    if wanted != "all" and wanted not in groups:
+                        continue
+                    if query and query not in " ".join((row["label"], row["title"], row["workspace"])).lower():
+                        continue
+                    eager.append(row)
+                eager.sort(key=lambda r: (order[r["group"]], -r["moved"]))
+                got = self.call("topics_list", **params)
+                got_lines = got["text"].splitlines()
+                expected_ids = [r["topic_id"] for r in eager[:limit]]
+                got_ids = [line.rsplit(" · ", 1)[-1] for line in got_lines[:len(expected_ids)]]
+                self.assertEqual(got_ids, expected_ids)
+                self.assertEqual(got["data"]["total"], len(eager))
+                self.assertEqual(got["data"]["shown"], len(expected_ids))
+
+    def test_topic_place_groups_and_orders_from_records_alone(self):
+        """topic_place assigns primary group, membership set, and moved timestamp without touching topic.json."""
+        now = NOW
+        rec_done = [{"status": "done", "updated_at": iso(now - 100)}]
+        rec_run = [{"status": "running", "updated_at": iso(now - 50)}]
+        rec_old = [{"status": "done", "updated_at": iso(now - 10 * 86400)}]
+        q = [{"created_at": now - 30}]
+        group, listed, moved = butler_tools.topic_place("t_wait", rec_done, q, {"t_wait"}, now)
+        self.assertEqual(group, "waiting")
+        self.assertEqual(listed, {"waiting", "result", "recent"})
+        self.assertEqual(moved, now - 30)
+        group, listed, _ = butler_tools.topic_place("t_run", rec_run, [], set(), now)
+        self.assertEqual((group, listed), ("running", {"running", "recent"}))
+        group, listed, _ = butler_tools.topic_place("t_old", rec_old, [], set(), now)
+        self.assertEqual((group, listed), ("", {""}))
+
     def test_a_result_the_owner_has_seen_is_not_unread(self):
         self.seed()
         # T3 also ended unseen, but it asks a question: a topic is in one group.

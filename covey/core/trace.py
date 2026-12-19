@@ -3,7 +3,7 @@ snapshot a task record keeps and restores, and the turn's token usage (turn_usag
 or reasoning bodies. cards/trace_view.py draws it."""
 import copy
 import time
-from covey.core.protocol import AGENT_ENDED, AGENT_LIVE, STEP_ENDED, STEP_TITLES
+from covey.core.protocol import AGENT_ENDED, AGENT_LIVE, COMPACT_STEP, STEP_ENDED, STEP_TITLES
 from covey.core.text import only_names, safe_text
 from covey.core.ttft import SOURCES
 from covey.core.usage import non_negative_int, number, rate
@@ -436,6 +436,21 @@ def finish_record_trace(trace, record):
     ended_at = ended_at or trace.ended_at or trace.started_at + max(0, record.get("elapsed_seconds", 0))
     trace.finish(record.get("status") == "cancelled", ended_at)
     return trace
+
+
+# The steps that change no file (core/protocol.py STEP_TITLES): reading, looking for files and searching them, the web, a
+# question, compacting the context. A tool with no title here (one of an MCP server, a Harness's own) may write anything,
+# and so may a command, CHECKPOINT_STEP's too: that title is a reading of its text for the progress line (core/text.py
+# only_names), which a redirection, a second command or a heredoc can hide in.
+READ_ONLY_TITLES = frozenset({"读取文件", "查找文件", "搜索文件", "读取网页", "搜索网页", "等待回答", COMPACT_STEP})
+
+
+def changed_nothing(trace) -> bool:
+    """Whether the turn of ``trace`` (a ToolTrace) ran nothing that can change a file: only notes and READ_ONLY_TITLES
+    steps, and no subtask (its steps may not all be known here). False with no trace."""
+    if trace is None or trace.children or trace.agents:
+        return False
+    return all(step.get("status") == "note" or step.get("title") in READ_ONLY_TITLES for step in trace.steps.values())
 
 
 def has_subtasks(usage):

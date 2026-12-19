@@ -290,18 +290,29 @@ def harness_title(env, name):
     return getattr(getattr(harness, "spec", None), "title", "") or name or ""
 
 
-def topic_row(env, topic_id, records, questions, unseen, now):
-    """One topic's line in topics_list and what it is filtered and sorted by; ``unseen``: 有结果没看's topics."""
-    data, latest = topic_data(env, topic_id), records[-1] if records else {}
+def topic_place(topic_id, records, questions, unseen, now):
+    """(its group, the groups it is listed under, when it last moved) of one topic in topics_list, from its records and
+    questions alone: no file is read, so the tool reads the topic.json only of the topics it lists (``topic_row``), not of
+    every topic of the chat (2000 of them on a busy machine, 6-15 s on the network disk). ``unseen``: 有结果没看's topics.
+    In one of waiting, result and running; also under result whenever its result is unseen (a topic waiting on a question
+    older than the board's QUESTION_AGE may be), so that group is 有结果没看 whole; recent is every topic that moved."""
     moved = max([when(record) for record in records] + [asked_at(q) for q in questions] + [0.0])
     groups = {"waiting": bool(questions),
               "result": topic_id in unseen,
               "running": any(record.get("status") in RUNNING for record in records),
               "recent": now - moved <= RECENT}
     group = next((name for name in GROUPS if groups[name]), "")
+    return group, {group, *(name for name in ("result", "recent") if groups[name])}, moved
+
+
+def topic_row(env, topic_id, records, questions, unseen, now):
+    """One topic's line in topics_list and what it is filtered and sorted by (``topic_place``); ``unseen``: 有结果没看's
+    topics."""
+    group, listed, moved = topic_place(topic_id, records, questions, unseen, now)
+    data, latest = topic_data(env, topic_id), records[-1] if records else {}
     if questions:
         said = "问：" + turn_words.ask_words(questions[-1], 40)
-    elif groups["running"]:
+    elif any(record.get("status") in RUNNING for record in records):
         phase = str(latest.get("phase") or "")
         doing = phase if phase not in UNSET_PHASES else ""
         said = "在做：" + (doing or str(latest.get("user_text") or "").split("\n", 1)[0])
@@ -312,10 +323,7 @@ def topic_row(env, topic_id, records, questions, unseen, now):
            "workspace": str(latest.get("workspace_name") or data.get("workspace_name") or ""),
            "harness": harness_title(env, str(data.get("harness_id") or latest.get("harness_id") or "")),
            "said": cut(said, ASK_CHARS), "moved": moved, "topic_id": topic_id}
-    # In one of waiting, result and running; also under result whenever its result is unseen (a topic waiting on a
-    # question older than the board's QUESTION_AGE may be), so that group is 有结果没看 whole; recent is every topic
-    # that moved.
-    return row, {group, *(name for name in ("result", "recent") if groups[name])}
+    return row, listed
 
 
 def topics_list(env, request):
@@ -337,19 +345,26 @@ def topics_list(env, request):
                             readonly=True)
         read = board_read.read(state, chat, now, keep=pins.kept(state, chat) if pins.laid() else (), summary=True)
     unseen = pins.board_results(state, chat, now, read)[0]
+    # (group, moved, its row or None, topic id): a row is made (its topic.json read) only when the query needs its words
+    # or it is among those shown.
     rows = []
     for topic_id in (set(records) | set(questions)):
         if butler.is_butler_topic(topic_id, chat):
             continue
-        row, groups = topic_row(env, topic_id, records.get(topic_id, []), questions.get(topic_id, []), unseen, now)
+        mine, asked = records.get(topic_id, []), questions.get(topic_id, [])
+        group, groups, moved = topic_place(topic_id, mine, asked, unseen, now)
         if wanted != "all" and wanted not in groups:
             continue
-        if query and query not in " ".join((row["label"], row["title"], row["workspace"])).lower():
-            continue
-        rows.append(row)
+        row = None
+        if query:
+            row, _ = topic_row(env, topic_id, mine, asked, unseen, now)
+            if query not in " ".join((row["label"], row["title"], row["workspace"])).lower():
+                continue
+        rows.append((group, moved, row, topic_id))
     order = {name: index for index, name in enumerate((*GROUPS, ""))}
-    rows.sort(key=lambda row: (order[row["group"]], -row["moved"]))
-    shown = rows[:limit]
+    rows.sort(key=lambda item: (order[item[0]], -item[1]))
+    shown = [row or topic_row(env, topic_id, records.get(topic_id, []), questions.get(topic_id, []), unseen, now)[0]
+             for _, _, row, topic_id in rows[:limit]]
     if not shown:
         return reply(True, f"没有{GROUP_NAMES.get(wanted, '')}的话题" + (f"（过滤：{query}）" if query else "") + "。",
                      total=0)

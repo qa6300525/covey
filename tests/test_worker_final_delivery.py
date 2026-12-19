@@ -6,6 +6,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 from support import make_job
 from support.fake_lark import FakeCardKit
@@ -583,6 +584,86 @@ class ChatFinalDeliveryTest(unittest.TestCase):
             self.assertIn("unit-result-om_msg", harness.sent[0][0])
 
 
+    def stopped_after(self, events, *, how="asked", checkpoint="", agents=None, clear_trace=False):
+        """A turn stopped while its backend ran, after ``events`` (tool events of core/trace.py ToolTrace.accept): how
+        many times its delivery made a diff (core/diff.py finalize_job_diff). ``how``: "asked" (cancel_event set),
+        "requested_by" (cancel_requested_by set), "unasked" (backend raised JobCancelled without a stop request),
+        "policy" (stopped turn whose outcome carries policy_event), "done" (completed turn)."""
+        from covey.app.turn_delivery import TurnDelivery
+        from covey.core.harness import JobCancelled
+        from covey.core.result import ExecutionOutcome
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            harness = FinalDeliveryHarness(root, card_update_ok=True, overflow=False)
+            statuses = []
+            harness.app.record_job_state = lambda _ctx, _job, status, _message, **_fields: statuses.append(status)
+            job = make_reply_job("chat", root=root, with_progress=True)
+
+            def generate_reply(_ctx, job, _session_id, _progress):
+                if checkpoint:
+                    job.tool_trace.checkpoint = checkpoint
+                for event in events:
+                    job.tool_trace.accept("tool", {"status": "done", "started_at": 1, "ended_at": 2, **event})
+                if agents:
+                    job.tool_trace.agents.update(agents)
+                if clear_trace:
+                    job.tool_trace = None
+                if how == "done":
+                    return RunResult("完成回答", "sess_new")
+                if how == "unasked":
+                    raise JobCancelled("后端自己报了取消")
+                if how == "requested_by":
+                    job.cancel_requested_by = "owner"
+                    raise JobCancelled("任务已停止")
+                job.cancel_event.set()
+                return RunResult("旧答案不应展示", "sess_new")
+
+            real = TurnDelivery.texts
+
+            def texts(delivery, snapshot):
+                if how == "policy":
+                    delivery.turn.outcome = ExecutionOutcome("cancelled", "policy_refusal", policy_event={
+                        "kind": "refusal", "category": "cyber", "source_model": "", "target_model": "", "scope": "main",
+                        "child_id": "", "response_id": "", "evidence": "refusal_stop"})
+                return real(delivery, snapshot)
+
+            harness.app.runs.generate_reply_for_worker = generate_reply
+            with mock.patch("covey.app.turn_delivery.finalize_job_diff") as diffed, \
+                    mock.patch.object(TurnDelivery, "texts", texts):
+                harness.run(job)
+            self.assertEqual(statuses[-1], "done" if how == "done" else "cancelled")
+            return diffed.call_count
+
+    def test_a_stop_skips_diff_only_for_requested_non_policy_read_only_turns(self) -> None:
+        """Stopped on request before its first step or after reading only: skip git diff. Any write, command, unknown
+        MCP tool, checkpoint bash command, subtask, missing trace, completed turn, unasked cancel, or policy stop still
+        runs finalize_job_diff."""
+        reads = [{"id": "r1", "name": "read", "detail": "/absolute/a.py"},
+                 {"id": "g1", "name": "grep", "detail": "TODO"},
+                 {"id": "c1", "name": "context_compaction", "detail": ""}]
+        self.assertEqual(self.stopped_after([]), 0)
+        self.assertEqual(self.stopped_after(reads), 0)
+        self.assertEqual(self.stopped_after(reads, how="requested_by"), 0)
+
+        # Conservative guardrails: any write, command, unknown tool, checkpoint write, subtask, missing trace,
+        # completed turn, unasked cancel, or policy stop must still run diff.
+        self.assertEqual(self.stopped_after([{"id": "e1", "name": "edit", "detail": "/absolute/a.py"}]), 1)
+        self.assertEqual(self.stopped_after([{"id": "w1", "name": "write", "detail": "/absolute/a.py"}]), 1)
+        self.assertEqual(self.stopped_after([{"id": "b1", "name": "bash", "detail": "make", "exit_code": 0}]), 1)
+        self.assertEqual(self.stopped_after([{"id": "m1", "name": "mcp_files_write", "detail": "/absolute/a.py"}]), 1)
+        self.assertEqual(self.stopped_after(
+            [{"id": "cp1", "name": "bash", "detail": "python3 - <<'PY'\nopen('dirty.txt','w').write('x')\nopen('/state/cp.json','w').write('{}')\nPY"}],
+            checkpoint="/state/cp.json"), 1)
+        self.assertEqual(self.stopped_after(reads, agents={"a1": {"status": "running"}}), 1)
+        self.assertEqual(self.stopped_after([], clear_trace=True), 1)
+        self.assertEqual(self.stopped_after(reads, how="done"), 1)
+        self.assertEqual(self.stopped_after(reads, how="unasked"), 1)
+        self.assertEqual(self.stopped_after(reads, how="policy"), 1)
+        self.assertEqual(self.stopped_after([{"id": "e2", "name": "edit", "detail": "/absolute/a.py"}],
+                                            how="requested_by"), 1)
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -609,3 +690,64 @@ class FailureTraceTest(unittest.TestCase):
             long = failure_trace(exc, SimpleNamespace(job_id=1))
         self.assertLess(len(long), TRACE_CHARS + 100)
         self.assertTrue(long.endswith("x"))
+
+
+class ChangedNothingTest(unittest.TestCase):
+    """core/trace.py changed_nothing: a turn of only notes and READ_ONLY_TITLES leaves its workspace as it found it."""
+
+    def trace(self, *events, note=False):
+        from covey.core.trace import task_trace
+        trace = task_trace()
+        for event in events:
+            trace.accept("tool", {"status": "done", "started_at": 1, "ended_at": 2, **event})
+        if note:
+            trace.note("n1", "先看一下现状")
+        return trace
+
+    def test_reads_and_notes_change_nothing(self):
+        from covey.core.trace import READ_ONLY_TITLES, changed_nothing
+        self.assertIn("读取文件", READ_ONLY_TITLES)
+        self.assertTrue(changed_nothing(self.trace()))
+        self.assertTrue(changed_nothing(self.trace(
+            {"id": "r", "name": "read", "detail": "/absolute/a"},
+            {"id": "gl", "name": "glob", "detail": "*.py"},
+            {"id": "gr", "name": "grep", "detail": "foo"},
+            {"id": "wf", "name": "webfetch", "detail": "https://example.invalid"},
+            {"id": "ws", "name": "websearch", "detail": "x"},
+            {"id": "q", "name": "question", "detail": "选哪个"},
+            {"id": "cc", "name": "context_compaction", "detail": ""},
+            note=True,
+        )))
+        self.assertFalse(changed_nothing(None))  # No trace: nothing known.
+
+    def test_a_command_an_edit_a_subtask_or_an_unknown_tool_may(self):
+        from covey.core.trace import changed_nothing
+        for name in ("bash", "edit", "write", "background", "task", "agent", "mcp_something", "custom_tool"):
+            with self.subTest(name):
+                self.assertFalse(changed_nothing(self.trace({"id": "s", "name": name, "detail": "x"})))
+        trace = self.trace()
+        trace.agents["a1"] = {"status": "running"}  # A subtask whose steps are not all known here.
+        self.assertFalse(changed_nothing(trace))
+        nested = self.trace()
+        nested.children["c1"] = self.trace()
+        self.assertFalse(changed_nothing(nested))
+
+    def test_a_command_read_as_writing_the_checkpoint_may_write_too(self):
+        """CHECKPOINT_STEP is excluded from READ_ONLY_TITLES: a command recognized via only_names can still hide a
+        side effect (such as a python heredoc writing another file)."""
+        from covey.core.trace import CHECKPOINT_STEP, READ_ONLY_TITLES, changed_nothing, task_trace
+        self.assertNotIn(CHECKPOINT_STEP, READ_ONLY_TITLES)
+        cp = "/state/checkpoints/cp.json"
+        cases = [
+            ("bash", f"printf '{{}}' > {cp}"),
+            ("bash", f"python3 - <<'PY'\nopen('dirty.txt', 'w').write('x')\nopen('{cp}', 'w').write('{{}}')\nPY"),
+            ("write", cp),
+        ]
+        for name, detail in cases:
+            with self.subTest(name=name, detail=detail):
+                trace = task_trace()
+                trace.checkpoint = cp
+                trace.accept("tool", {"status": "done", "started_at": 1, "ended_at": 2, "id": "s", "name": name,
+                                      "detail": detail})
+                self.assertEqual([step["title"] for step in trace.steps.values()], [CHECKPOINT_STEP])
+                self.assertFalse(changed_nothing(trace))
