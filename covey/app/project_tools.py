@@ -182,34 +182,74 @@ def acted(env, pid, request, what) -> None:
     projects.update(env.state_dir, pid, change)
 
 
+def _topic_in_project(state: Path, pid: str, topic_id: str) -> bool:
+    """Verify ``topic_id`` is currently a member of ``pid`` (both ``topic.json`` and ``project.threads`` agree)."""
+    if not topic_id:
+        return False
+    found = projects.topic_project(state, str(topic_id))
+    if found is None or found.role != projects.MEMBER or found.id != str(pid):
+        return False
+    rec = projects.read_record(state, pid)
+    return bool(rec) and str(topic_id) in (rec.get("threads") or ())
+
+
 def link_lead_back(env, pid, request, topic_id, *, text, after=None) -> str:
-    """交回 for a same-project ``lead_request`` with ``back=True`` (when 协作 is on): links the member topic opened or
-    dispatched by this lead turn back to the requesting member topic so its authorized result returns automatically."""
+    """交回 for a same-project ``lead_request`` with ``back=True`` (when 协作 is on): binds the member topic opened or
+    dispatched by this lead turn back to the requesting member topic ONLY when unambiguously matched (preferring
+    explicit ``request_id``, never filtering by ``back`` first or guessing across multiple requests to the same target),
+    and re-verifies source/target membership in ``pid`` before binding."""
     feature = getattr(env, "collab", None)
     if feature is None or not topic_id or not getattr(request, "job_key", ""):
         return ""
     state = Path(env.state_dir)
     chat = env.chat()
-    taken = [
+    all_reqs = [
         item for item in project_lead.taken_receipts(state, pid, str(request.job_key))
-        if item.get("kind") == project_lead.LEAD_REQUEST_KIND and item.get("back") is True
-        and item.get("thread") and item.get("thread") != topic_id
+        if item.get("kind") == project_lead.LEAD_REQUEST_KIND and item.get("thread")
     ]
-    if not taken:
+    if not all_reqs:
         return ""
-    matched = [item for item in taken if topic_id in (item.get("targets") or ())]
-    if len(matched) == 1:
-        chosen = matched[0]
-    elif not matched and len(taken) == 1 and (after == 0 or not taken[0].get("targets")):
-        chosen = taken[0]
+    args = getattr(request, "args", None) or {}
+    req_id = str(args.get("request_id") or "").strip()
+    if req_id:
+        chosen = next((item for item in all_reqs if str(item.get("id") or "") == req_id), None)
+        if chosen is None:
+            return f"未自动绑定交回：本轮未领取协调请求 {req_id}，请核对收件箱中的 leadreq- 编号"
+        if chosen.get("back") is not True:
+            return ""
+        if str(chosen.get("thread") or "") == topic_id:
+            return "未自动绑定交回：目标话题与发起话题相同"
+        targets = list(chosen.get("targets") or ())
+        if targets and topic_id not in targets:
+            return f"未自动绑定交回：请求 {req_id} 指定的目标不包含当前派活话题"
     else:
-        return ""
+        # Match against ALL taken lead_requests (including back=False) so a non-back request to the same target
+        # never misattributes hand_back to an unrelated back=True request, and a targeted request never attaches
+        # to an unrelated newly-started/other topic.
+        candidates = [
+            item for item in all_reqs
+            if str(item.get("thread") or "") != topic_id
+            and (topic_id in (item.get("targets") or ()) or not item.get("targets"))
+        ]
+        if not candidates:
+            return ""
+        if len(candidates) > 1:
+            if any(item.get("back") is True for item in candidates):
+                ids = "、".join(str(item.get("id") or "?") for item in candidates)
+                return f"未自动绑定交回：本轮有多条涉及该目标的协调请求（{ids}）存在歧义，请在派活时传 request_id 明确指定"
+            return ""
+        chosen = candidates[0]
+        if chosen.get("back") is not True:
+            return ""
+
     integrator = str(chosen.get("thread") or "")
     root_msg = str(chosen.get("source_message_id") or "")
     root_key = str(chosen.get("source_job_key") or root_msg)
     root_job_id = int(chosen.get("source_job_id") or 0)
     if not integrator or not root_msg:
         return ""
+    if not _topic_in_project(state, pid, integrator) or not _topic_in_project(state, pid, topic_id):
+        return "未自动绑定交回：发起或目标话题的专项归属已变更"
     if after is None:
         from covey.core.jobs import topic_job_records
         from covey.core.statuses import ENDED

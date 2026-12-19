@@ -36,6 +36,7 @@ import json
 import re
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 from covey.app import project_lead
 from covey.app.butler_handoff import asked
@@ -44,7 +45,7 @@ from covey.core.attachments import message_words
 from covey.core.checkpoint import SUMMARY_CHARS, read_checkpoint, turn_summary
 from covey.core.history_storage import append_history, history_lines
 from covey.core.jobs import context_for_job, find_job_record, job_field
-from covey.core.locks import resource_lock
+from covey.core.locks import resource_lock, topic_lock
 from covey.core.state import epoch_seconds, read_object, write_json
 from covey.core.text import cut
 from covey.core.topics import load_topic, remember_topic_message, topic_file, topic_files, topic_label
@@ -583,6 +584,86 @@ def collect(gateway, job, ctx) -> None:
         gateway.runtime.log(f"butler ask collect failed job=#{getattr(job, 'job_id', '?')}: {type(exc).__name__}: {str(exc)[:200]}")
 
 
+def _topic_ctx(state: Path, topic_id: str):
+    """Minimal context for ``topic_lock`` matching ``project_clicks.topic_ctx`` without importing app.project_clicks."""
+    return SimpleNamespace(history_path=topic_file(state, topic_id).parent / "history.jsonl")
+
+
+def _late_context_payload(rid: str, label: str, job_id: int, said_id: str, chosen: dict, words: str, target_ids: list[str]) -> dict:
+    parts = [f"迟到同专项协调补充（{label} 任务 #{job_id}，原结束回执已领取，仅补充上下文不重复唤醒）"]
+    if said_id:
+        parts.append(f"依据 msg:{said_id}")
+    if words:
+        parts.append(f"原话：「{cut(' '.join(str(words).split()), 100)}」")
+    parts.append(f"请求：{cut(chosen.get('ask') or '', 200)}")
+    if chosen.get("why"):
+        parts.append(f"原因：{cut(chosen.get('why') or '', 80)}")
+    if chosen.get("back") and turn_source.enabled():
+        parts.append(f"要求做完交回 {label}")
+    return {
+        "receipt_id": rid,
+        "source_job_id": job_id,
+        "source_message_id": said_id,
+        "ask": chosen.get("ask") or "",
+        "why": chosen.get("why") or "",
+        "targets": list(target_ids),
+        "back": bool(chosen.get("back") and turn_source.enabled()),
+        "owner_words": words,
+        "at": time.time(),
+        "note_text": "。".join(parts),
+    }
+
+
+def _reconcile_lead_delivery(gateway, job, ctx, record, path, existing, lead_ask, ask, words, label) -> None:
+    """Crash/restart recovery when ``butler-asks`` stopped at ``route='lead', state='sending'`` with an existing inbox file:
+    re-verify source/target membership and repair ``thread_end`` merge / claimed alignment BEFORE marking ``routed_lead``."""
+    state = Path(ctx.state_dir)
+    topic = str(record.get("topic_id") or existing.get("topic_id") or "")
+    chat = str(record.get("chat_id") or existing.get("chat_id") or "")
+    key = str(record.get("key") or existing.get("job_key") or "")
+    pid = str(existing.get("project_id") or "")
+    rid = str(existing.get("receipt_id") or lead_receipt_id(key))
+    job_id = int(record.get("job_id") or existing.get("job_id") or 0)
+    said_id = str(record.get("message_id") or "")
+    chosen = lead_ask or ask or {"ask": str(existing.get("ask") or ""), "why": str(existing.get("why") or ""),
+                                 **({"back": True} if existing.get("back") else {}),
+                                 **({"targets": list(existing.get("targets") or ())} if existing.get("targets") else {})}
+    if not pid or not topic:
+        return
+    moved_out = False
+    late_claimer = ""
+    with topic_lock(_topic_ctx(state, topic)), projects.lock_records(state, pid):
+        cur_proj = member_project(state, topic, chat)
+        if cur_proj is None or str(cur_proj.get("id") or "") != pid or membership_changed(record, topic, cur_proj):
+            project_lead.void_stale_lead_request(state, pid, rid, "stale_moved")
+            moved_out = True
+        else:
+            fresh_resolved = resolve_targets(state, chat, topic, cur_proj, chosen)
+            if fresh_resolved["cross_project"] or fresh_resolved["external"] or fresh_resolved["unknown"]:
+                project_lead.void_stale_lead_request(state, pid, rid, "stale_moved")
+                moved_out = True
+            else:
+                target_ids = [tid for _, tid in fresh_resolved.get("same_project") or ()]
+                claimed = project_lead.find_claimed_thread_end(state, pid, key)
+                if claimed is not None:
+                    late_claimer = str(claimed.get("taken_by") or "")
+                    project_lead.mark_lead_request_taken(state, pid, rid, late_claimer)
+                    project_lead.attach_late_lead_context(
+                        state, pid, str(claimed.get("id") or ""),
+                        _late_context_payload(rid, label, job_id, said_id, chosen, words, target_ids),
+                    )
+                project_lead.supersede_thread_ends(state, pid, key, rid)
+    if moved_out:
+        return settle(gateway, job, ctx, record, path, existing, "membership_changed", label)
+    extra = {"late_after_claimed_by": late_claimer} if late_claimer else {}
+    write_json(path, {**existing, **extra, "state": "routed_lead", "recovered_at": time.time()},
+               ensure_ascii=False, indent=2)
+    if not late_claimer:
+        loop = getattr(gateway, "project_loop", None)
+        if loop is not None and hasattr(loop, "nudge"):
+            loop.nudge(pid)
+
+
 def hand_on(gateway, job, ctx, record, ask, *, lead_ask=None, cp=None) -> None:
     state, access = Path(ctx.state_dir), gateway.runtime.access
     topic, chat, key = str(record.get("topic_id") or ""), str(record.get("chat_id") or ""), str(record.get("key") or "")
@@ -612,56 +693,62 @@ def hand_on(gateway, job, ctx, record, ask, *, lead_ask=None, cp=None) -> None:
                 existing_pid = str(existing.get("project_id") or "")
                 existing_rid = str(existing.get("receipt_id") or lead_receipt_id(key))
                 if existing_pid and (project_lead.inbox_dir(state, existing_pid) / f"{existing_rid}.json").is_file():
-                    write_json(path, {**existing, "state": "routed_lead"}, ensure_ascii=False, indent=2)
-                    return
+                    route_kind = "recover_lead"
+                    route_payload = (existing,)
                 # Inbox file never landed before crash: re-verify current membership below and attempt once.
             else:
                 return  # Handed on (or tried) once already: a turn read twice hands on once.
 
-        decision = decide_route(state, chat, topic, record, lead_ask, ask)
-        route_kind = decision[0]
-        if route_kind == "reject":
-            _, outcome, detail = decision
-            chosen = lead_ask or ask or {"ask": "", "why": ""}
-            mine = {"job_key": key, "job_id": record.get("job_id"), "topic_id": topic, "chat_id": chat,
-                    "route": "lead", "ask": chosen["ask"], "why": chosen["why"], "state": outcome, "at": now}
-            write_json(path, mine, ensure_ascii=False, indent=2)
-            route_payload = (outcome, detail)
-        elif route_kind == "lead":
-            _, proj, chosen, resolved = decision
-            if not existing and handed_before(state, topic, chosen["ask"], now):
-                gateway.runtime.log(f"lead ask skipped job=#{record.get('job_id')}: the same words were handed on")
-                return
-            pid = str(proj["id"])
-            rid = lead_receipt_id(key)
-            rtext = lead_receipt_text(label, record, cp, chosen, words, resolved)
-            target_ids = [tid for _, tid in resolved.get("same_project") or ()]
-            mine = {
-                "job_key": key, "job_id": record.get("job_id"), "topic_id": topic, "chat_id": chat,
-                "route": "lead", "project_id": pid, "receipt_id": rid,
-                "ask": chosen["ask"], "why": chosen["why"],
-                **({"targets": target_ids} if target_ids else {}),
-                **({"back": True} if chosen.get("back") else {}),
-                "text": rtext, "state": "sending", "at": now,
-            }
-            write_json(path, mine, ensure_ascii=False, indent=2)
-            route_payload = (proj, chosen, resolved, rid, rtext, target_ids)
-        else:
-            _, chosen = decision
-            if not enabled():
-                return
-            if handed_before(state, topic, chosen["ask"], now):
-                gateway.runtime.log(f"butler ask skipped job=#{record.get('job_id')}: the same words were handed on")
-                return
-            text = message_text(label, chosen["ask"], words)
-            prompt = butler_prompt(text, label, back=bool(chosen.get("back")))
-            group = chat in getattr(getattr(access, "spaces", None), "personal_groups", ())
-            mine = {"job_key": key, "job_id": record.get("job_id"), "topic_id": topic, "chat_id": chat,
-                    "route": "butler", "ask": chosen["ask"], "why": chosen["why"],
-                    **({"back": True} if chosen.get("back") else {}), "text": text,
-                    "group": group, "state": "sending", "at": now}
-            write_json(path, mine, ensure_ascii=False, indent=2)
-            route_payload = (chosen, text, prompt, group)
+        if route_kind != "recover_lead":
+            decision = decide_route(state, chat, topic, record, lead_ask, ask)
+            route_kind = decision[0]
+            if route_kind == "reject":
+                _, outcome, detail = decision
+                chosen = lead_ask or ask or {"ask": "", "why": ""}
+                mine = {"job_key": key, "job_id": record.get("job_id"), "topic_id": topic, "chat_id": chat,
+                        "route": "lead", "ask": chosen["ask"], "why": chosen["why"], "state": outcome, "at": now}
+                write_json(path, mine, ensure_ascii=False, indent=2)
+                route_payload = (outcome, detail)
+            elif route_kind == "lead":
+                _, proj, chosen, resolved = decision
+                if not existing and handed_before(state, topic, chosen["ask"], now):
+                    gateway.runtime.log(f"lead ask skipped job=#{record.get('job_id')}: the same words were handed on")
+                    return
+                pid = str(proj["id"])
+                rid = lead_receipt_id(key)
+                rtext = lead_receipt_text(label, record, cp, chosen, words, resolved)
+                target_ids = [tid for _, tid in resolved.get("same_project") or ()]
+                mine = {
+                    "job_key": key, "job_id": record.get("job_id"), "topic_id": topic, "chat_id": chat,
+                    "route": "lead", "project_id": pid, "receipt_id": rid,
+                    "ask": chosen["ask"], "why": chosen["why"],
+                    **({"targets": target_ids} if target_ids else {}),
+                    **({"back": True} if chosen.get("back") else {}),
+                    "text": rtext, "state": "sending", "at": now,
+                }
+                write_json(path, mine, ensure_ascii=False, indent=2)
+                route_payload = (proj, chosen, resolved, rid, rtext, target_ids)
+            else:
+                _, chosen = decision
+                if not enabled():
+                    return
+                if handed_before(state, topic, chosen["ask"], now):
+                    gateway.runtime.log(f"butler ask skipped job=#{record.get('job_id')}: the same words were handed on")
+                    return
+                text = message_text(label, chosen["ask"], words)
+                prompt = butler_prompt(text, label, back=bool(chosen.get("back")))
+                group = chat in getattr(getattr(access, "spaces", None), "personal_groups", ())
+                mine = {"job_key": key, "job_id": record.get("job_id"), "topic_id": topic, "chat_id": chat,
+                        "route": "butler", "ask": chosen["ask"], "why": chosen["why"],
+                        **({"back": True} if chosen.get("back") else {}), "text": text,
+                        "group": group, "state": "sending", "at": now}
+                write_json(path, mine, ensure_ascii=False, indent=2)
+                route_payload = (chosen, text, prompt, group)
+
+    if route_kind == "recover_lead":
+        (existing_rec,) = route_payload
+        _reconcile_lead_delivery(gateway, job, ctx, record, path, existing_rec, lead_ask, ask, words, label)
+        return
 
     if route_kind == "reject":
         outcome, detail = route_payload
@@ -725,36 +812,87 @@ def hand_on(gateway, job, ctx, record, ask, *, lead_ask=None, cp=None) -> None:
 
 
 def _deliver_to_lead(gateway, job, ctx, record, path, mine, proj, chosen, rid, rtext, target_ids, words, label) -> None:
-    """Deliver a verified same-project coordination request silently into the project lead's inbox and nudge wake-up."""
+    """Deliver a verified same-project coordination request silently into the project lead's inbox and nudge wake-up.
+    Serialized with ``project_members.move_topic``/``leave_topic`` and ``project_loop.end_receipt`` via
+    ``topic_lock -> projects.lock_records`` so a concurrent membership change never leaks a request to the old lead,
+    and an already-claimed ``thread_end`` never triggers duplicate processing while preserving the late request context."""
     from covey.app.relay_send import relay_path
 
     state = Path(ctx.state_dir)
     pid = str(proj["id"])
     topic = str(record.get("topic_id") or "")
+    chat = str(record.get("chat_id") or "")
     key = str(record.get("key") or "")
     status = str(record.get("status") or "")
     said_id = str(record.get("message_id") or "")
     job_id = int(record.get("job_id") or 0)
-    try:
-        fresh_proj = _reopen_if_idle_or_done(state, pid)
-    except (KeyError, ValueError, OSError):
-        fresh_proj = projects.read_record(state, pid) or proj
-    if not fresh_proj or fresh_proj.get("expired") or projects.state_of(fresh_proj) == projects.CANCELLED:
+
+    rejected = ""
+    fresh_proj = None
+    late_claimer = ""
+    write_failed = None
+    with topic_lock(_topic_ctx(state, topic)), projects.lock_records(state, pid):
+        cur_proj = member_project(state, topic, chat)
+        if cur_proj is None or str(cur_proj.get("id") or "") != pid or membership_changed(record, topic, cur_proj):
+            rejected = "membership_changed"
+        else:
+            fresh_resolved = resolve_targets(state, chat, topic, cur_proj, chosen)
+            if fresh_resolved["cross_project"] or fresh_resolved["external"] or fresh_resolved["unknown"]:
+                rejected = "membership_changed"
+            else:
+                target_ids = [tid for _, tid in fresh_resolved.get("same_project") or ()]
+                try:
+                    fresh_proj = _reopen_if_idle_or_done(state, pid)
+                except (KeyError, ValueError, OSError):
+                    fresh_proj = projects.read_record(state, pid) or cur_proj
+                if not fresh_proj or fresh_proj.get("expired") or projects.state_of(fresh_proj) == projects.CANCELLED:
+                    rejected = "lead_unavailable"
+                else:
+                    try:
+                        relayed = read_object(relay_path(state, key)).get("state") == "sent"
+                        claimed = project_lead.find_claimed_thread_end(state, pid, key)
+                        if claimed is not None:
+                            late_claimer = str(claimed.get("taken_by") or "")
+                            project_lead.add_receipt(
+                                state, pid, project_lead.LEAD_REQUEST_KIND, rtext, thread=topic, receipt_id=rid,
+                                taken_by=late_claimer, late_after_claimed_by=late_claimer,
+                                outcome=status, relayed=relayed, source_job_key=key, source_job_id=job_id,
+                                source_message_id=said_id, targets=target_ids,
+                                back=bool(chosen.get("back") and turn_source.enabled()),
+                                ask=chosen["ask"], owner_words=words,
+                            )
+                            project_lead.attach_late_lead_context(
+                                state, pid, str(claimed.get("id") or ""),
+                                _late_context_payload(rid, label, job_id, said_id, chosen, words, target_ids),
+                            )
+                        else:
+                            project_lead.add_receipt(
+                                state, pid, project_lead.LEAD_REQUEST_KIND, rtext, thread=topic, receipt_id=rid,
+                                outcome=status, relayed=relayed, source_job_key=key, source_job_id=job_id,
+                                source_message_id=said_id, targets=target_ids,
+                                back=bool(chosen.get("back") and turn_source.enabled()),
+                                ask=chosen["ask"], owner_words=words,
+                            )
+                        project_lead.supersede_thread_ends(state, pid, key, rid)
+                    except Exception as exc:  # noqa: BLE001 - uncertain local write must not double-deliver to butler
+                        write_failed = exc
+
+    if rejected == "membership_changed":
+        return settle(gateway, job, ctx, record, path, mine, "membership_changed", label)
+    if rejected == "lead_unavailable":
         return settle(gateway, job, ctx, record, path, mine, "lead_unavailable", label,
                       project=str((fresh_proj or proj).get("name") or ""))
-    try:
-        relayed = read_object(relay_path(state, key)).get("state") == "sent"
-        project_lead.add_receipt(
-            state, pid, project_lead.LEAD_REQUEST_KIND, rtext, thread=topic, receipt_id=rid,
-            outcome=status, relayed=relayed, source_job_key=key, source_job_id=job_id,
-            source_message_id=said_id, targets=target_ids,
-            back=bool(chosen.get("back") and turn_source.enabled()),
-            ask=chosen["ask"], owner_words=words,
-        )
-        project_lead.supersede_thread_ends(state, pid, key, rid)
-    except Exception as exc:  # noqa: BLE001 - uncertain local write must not double-deliver to butler
-        gateway.runtime.log(f"lead ask write uncertain job=#{job_id} project={pid[:8]}: {type(exc).__name__}: {str(exc)[:160]}")
+    if write_failed is not None:
+        gateway.runtime.log(f"lead ask write uncertain job=#{job_id} project={pid[:8]}: "
+                            f"{type(write_failed).__name__}: {str(write_failed)[:160]}")
         return settle(gateway, job, ctx, record, path, mine, "lead_uncertain", label)
+
+    if late_claimer:
+        write_json(path, {**mine, "state": "routed_lead", "late_after_claimed_by": late_claimer,
+                          "routed_at": time.time()}, ensure_ascii=False, indent=2)
+        gateway.runtime.log(f"lead ask attached as late context job=#{job_id} project={pid[:8]} "
+                            f"claimed_by={late_claimer} receipt={rid}")
+        return
 
     st = projects.state_of(fresh_proj)
     if st == projects.PAUSED:

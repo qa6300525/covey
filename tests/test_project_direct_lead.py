@@ -535,6 +535,183 @@ class DedupConcurrencyRestartAndBoundariesTest(DirectLeadCase):
         self.assertEqual(project_tools.link_lead_back(self.env, PID_A, req, TOPIC_407, text="off", after=0), "")
         flow.hand_back.assert_not_called()
 
+    def test_ambiguous_same_target_hand_back_requires_explicit_request_id_and_blocks_misbind(self):
+        # Regression for T159 #9017 (test_mix / test_same): two sources targeting T407 in the same lead turn must never
+        # misattribute hand_back by filtering back=True first or guessing by order, nor bind unrelated after=0 dispatches.
+        topic_416 = "e5" * 16
+        write_topic(self.state, topic_id=topic_416, chat_id=CHAT, topic_number=416, root_id="om_root_416",
+                    title="另一线", project=projects.project_field(PID_A, projects.MEMBER))
+        projects.add_member(self.state, PID_A, topic_416, now=1000.0)
+
+        j_a = self.make_turn("om_mix_a", topic=TOPIC_415, job_id=9050, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 并行打标 A", "why": "合包 A", "targets": ["T407"], "back": True}
+        })
+        j_b = self.make_turn("om_mix_b", topic=topic_416, job_id=9051, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 并行打标 B", "why": "合包 B", "targets": ["T407"], "back": False}
+        })
+        j_c = self.make_turn("om_mix_c", topic=topic_416, job_id=9052, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 并行打标 C", "why": "合包 C", "targets": ["T407"], "back": True}
+        })
+        for j in (j_a, j_b, j_c):
+            asks.collect(self.gateway, j, self.ctx)
+
+        wake_key = self.lead_wakes[0][1]
+        rows = project_lead.take_receipts(self.state, PID_A, wake_key)
+        self.assertEqual(len(rows), 3)
+        rid_b = asks.lead_receipt_id("om_mix_b")
+        rid_c = asks.lead_receipt_id("om_mix_c")
+
+        flow = SimpleNamespace(hand_back=mock.Mock(return_value={"collab": {"id": "cb_mix"}}))
+        env_collab = SimpleNamespace(state_dir=self.state, topics=self.env.topics, chat=lambda: CHAT, collab=flow)
+
+        # 1. Dispatching to T407 without request_id is ambiguous -> refuses auto hand_back and explains why.
+        note_amb = project_tools.link_lead_back(env_collab, PID_A, SimpleNamespace(job_key=wake_key, args={}),
+                                                TOPIC_407, text="只处理 B", after=5)
+        self.assertIn("存在歧义", note_amb)
+        self.assertIn("request_id", note_amb)
+        flow.hand_back.assert_not_called()
+
+        # 2. Dispatching to unrelated topic (even with after=0) must NOT attach to targeted back=True request A.
+        note_unrel = project_tools.link_lead_back(env_collab, PID_A, SimpleNamespace(job_key=wake_key, args={}),
+                                                  topic_416, text="无关新任务", after=0)
+        self.assertEqual(note_unrel, "")
+        flow.hand_back.assert_not_called()
+
+        # 3. Explicit request_id for non-back request B binds nothing.
+        note_b = project_tools.link_lead_back(env_collab, PID_A,
+                                              SimpleNamespace(job_key=wake_key, args={"request_id": rid_b}),
+                                              TOPIC_407, text="只处理 B", after=5)
+        self.assertEqual(note_b, "")
+        flow.hand_back.assert_not_called()
+
+        # 4. Explicit request_id for second back=True request C binds precisely to C (T416), NOT A (T415).
+        note_c = project_tools.link_lead_back(env_collab, PID_A,
+                                              SimpleNamespace(job_key=wake_key, args={"request_id": rid_c}),
+                                              TOPIC_407, text="只处理 C", after=5)
+        self.assertIn("交回 T416", note_c)
+        flow.hand_back.assert_called_once()
+        _, kw = flow.hand_back.call_args
+        self.assertEqual((kw["integrator"], kw["helper"], kw["root"]["job_key"]), (topic_416, TOPIC_407, "om_mix_c"))
+
+        # 5. If source topic moved away before hand_back binding, explicit request_id is rejected.
+        flow.hand_back.reset_mock()
+        project_members.move_topic(self.state, PID_A, PID_B, topic_416, why="移出测试")
+        note_moved = project_tools.link_lead_back(env_collab, PID_A,
+                                                  SimpleNamespace(job_key=wake_key, args={"request_id": rid_c}),
+                                                  TOPIC_407, text="迁出后尝试交回", after=5)
+        self.assertIn("专项归属已变更", note_moved)
+        flow.hand_back.assert_not_called()
+
+    def test_late_lead_request_after_claimed_thread_end_preserves_context_without_reclaim_or_rewake(self):
+        # Regression for T159 #9017 (test_taken): thread_end already claimed by a done lead turn -> late same-job
+        # lead_request must not be claimed again or trigger a new wake, yet its extra info must be preserved.
+        j = self.make_turn("om_late1", job_id=9060, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 补充并行打标", "why": "迟到协调", "targets": ["T407"], "back": True}
+        })
+        te = project_loop.after_runner(self.logs.append, self.state, j)
+        self.assertIsNone(te)
+        first_key = "lead-first-done"
+        upsert_job_record(self.state, first_key, status="done", topic_id=LEAD_A, job_id=9061,
+                          message_id=first_key, chat_id=CHAT)
+        claimed = project_lead.take_receipts(self.state, PID_A, first_key)
+        self.assertEqual([(x["kind"], x["source_job_key"]) for x in claimed], [("thread_end", "om_late1")])
+        te_id = claimed[0]["id"]
+
+        asks.collect(self.gateway, j, self.ctx)
+        # No second claim and no extra wake.
+        next_claimed = project_lead.take_receipts(self.state, PID_A, "lead-next-turn")
+        self.assertEqual(next_claimed, [])
+        self.assertEqual(len(self.lead_wakes), 0)
+
+        # Extra context is preserved on the original thread_end receipt, the lead_request file, and quiet project notes.
+        te_saved = read_object(project_lead.inbox_dir(self.state, PID_A) / f"{te_id}.json")
+        self.assertEqual(te_saved["late_lead_request"]["ask"], "请 T407 补充并行打标")
+        self.assertEqual(te_saved["late_lead_request"]["targets"], [TOPIC_407])
+        self.assertTrue(te_saved["late_lead_request"]["back"])
+        lr_saved = read_object(project_lead.inbox_dir(self.state, PID_A) / f"{asks.lead_receipt_id('om_late1')}.json")
+        self.assertEqual(lr_saved["taken_by"], first_key)
+        self.assertEqual(lr_saved["late_after_claimed_by"], first_key)
+        proj_notes = projects.read_record(self.state, PID_A).get("notes") or []
+        self.assertTrue(any(n.get("lead_request_id") == lr_saved["id"] and n.get("report") is False for n in proj_notes))
+
+        # Also verify running -> failed transition: while running, late lead_request is not double-claimed or re-woken;
+        # once that claiming turn fails, the next lead turn recovers ONLY the single lead_request (not thread_end).
+        j2 = self.make_turn("om_late2", job_id=9062, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 补充并行打标2", "why": "在跑迟到", "targets": ["T407"]}
+        })
+        project_loop.after_runner(self.logs.append, self.state, j2)
+        run_key = "lead-running-then-fail"
+        upsert_job_record(self.state, run_key, status="running", topic_id=LEAD_A, job_id=9063,
+                          message_id=run_key, chat_id=CHAT)
+        project_lead.take_receipts(self.state, PID_A, run_key)
+        asks.collect(self.gateway, j2, self.ctx)
+        self.assertEqual(project_lead.take_receipts(self.state, PID_A, "lead-while-running"), [])
+        self.assertEqual(len(self.lead_wakes), 0)
+        upsert_job_record(self.state, run_key, status="failed")
+        recovered = project_lead.take_receipts(self.state, PID_A, "lead-recover-turn")
+        self.assertEqual([(x["kind"], x["source_job_key"]) for x in recovered], [(project_lead.LEAD_REQUEST_KIND, "om_late2")])
+
+    def test_crash_after_lead_write_before_merge_recovers_to_single_claimable_receipt(self):
+        # Regression for T159 #9017 (test_crash): crash between add_receipt and supersede_thread_ends must leave only
+        # one claimable receipt both after restart recovery and even if take_receipts runs before recovery.
+        j1 = self.make_turn("om_crash_m1", job_id=9070, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 崩溃恢复验证1", "why": "合并前中断", "targets": ["T407"]}
+        })
+        project_loop.after_runner(self.logs.append, self.state, j1)
+        with mock.patch.object(project_lead, "supersede_thread_ends", side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                asks.collect(self.gateway, j1, self.ctx)
+        # Restart recovery runs collect again: must repair merge BEFORE marking routed_lead.
+        asks.collect(self.gateway, j1, self.ctx)
+        self.assertEqual(read_object(asks.record_path(self.state, "om_crash_m1"))["state"], "routed_lead")
+        self.assertEqual(len(project_lead.inbox_items(self.state, PID_A)), 1)
+        upsert_job_record(self.state, "lead-crash-1", status="done", topic_id=LEAD_A, job_id=9072,
+                          message_id="lead-crash-1", chat_id=CHAT)
+        taken1 = project_lead.take_receipts(self.state, PID_A, "lead-crash-1")
+        self.assertEqual([x["kind"] for x in taken1], [project_lead.LEAD_REQUEST_KIND])
+
+        # Even if take_receipts runs BEFORE collect restarts, lock-checked self-heal claims only the single lead_request.
+        j2 = self.make_turn("om_crash_m2", job_id=9071, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 崩溃恢复验证2", "why": "先领取自愈", "targets": ["T407"]}
+        })
+        project_loop.after_runner(self.logs.append, self.state, j2)
+        with mock.patch.object(project_lead, "supersede_thread_ends", side_effect=SystemExit):
+            with self.assertRaises(SystemExit):
+                asks.collect(self.gateway, j2, self.ctx)
+        taken2 = project_lead.take_receipts(self.state, PID_A, "lead-crash-2")
+        self.assertEqual([(x["kind"], x["source_job_key"]) for x in taken2], [(project_lead.LEAD_REQUEST_KIND, "om_crash_m2")])
+
+    def test_concurrent_move_during_delivery_and_before_claim_blocks_old_lead(self):
+        # Regression for T159 #9017 (test_move): moving source topic out concurrently with _deliver_to_lead must never
+        # deliver a lead_request into the old project, and moving out before take_receipts must void any stale request.
+        j1 = self.make_turn("om_move_race1", job_id=9080, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 并发迁出验证", "why": "并发测试", "targets": ["T407"]}
+        })
+        orig_deliver = asks._deliver_to_lead
+
+        def move_then_deliver(*a, **kw):
+            project_members.move_topic(self.state, PID_A, PID_B, TOPIC_415, why="并发移去 B")
+            return orig_deliver(*a, **kw)
+
+        with mock.patch.object(asks, "_deliver_to_lead", side_effect=move_then_deliver):
+            asks.collect(self.gateway, j1, self.ctx)
+
+        self.assertEqual(read_object(asks.record_path(self.state, "om_move_race1"))["state"], "membership_changed")
+        self.assertFalse(any(x["kind"] == project_lead.LEAD_REQUEST_KIND for x in project_lead.inbox_items(self.state, PID_A)))
+        self.assertEqual(len(self.lead_wakes), 0)
+
+        # Move T415 back to Project A; deliver normally, then move T415 away BEFORE lead claims the receipt.
+        project_members.move_topic(self.state, PID_B, PID_A, TOPIC_415, why="迁回 A")
+        j2 = self.make_turn("om_move_race2", job_id=9081, ask_project_id=PID_A, checkpoint={
+            asks.LEAD_FIELD: {"ask": "请 T407 领取前迁出验证", "why": "消费前复查", "targets": ["T407"]}
+        })
+        asks.collect(self.gateway, j2, self.ctx)
+        self.assertTrue(project_lead.has_lead_request(self.state, PID_A, "om_move_race2"))
+        project_members.move_topic(self.state, PID_A, PID_B, TOPIC_415, why="领取前移去 B")
+        claimed = project_lead.take_receipts(self.state, PID_A, "lead-after-move")
+        self.assertFalse(any(x["kind"] == project_lead.LEAD_REQUEST_KIND for x in claimed))
+        self.assertFalse(project_lead.has_lead_request(self.state, PID_A, "om_move_race2"))
+
 
 if __name__ == "__main__":
     unittest.main()

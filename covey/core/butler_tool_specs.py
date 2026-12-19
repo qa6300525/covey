@@ -111,6 +111,8 @@ TOOLS = (
          "model": {"type": "string", "description": MODEL_ARG},
          "effort": {"type": "string", "description": EFFORT_ARG},
          "redaction": REDACTION_ARG,
+         "request_id": {"type": "string",
+                        "description": "可选：响应收件箱里哪条 lead_request（填其 leadreq-... 编号）；本轮有多条同目标或要求交回的协调请求时显式传入以精确绑定结果交回"},
          "council": {"type": "object",
                      "description": "可选：主人在私聊要求开多模型讨论室时填（如 {\"preset\":\"debate\"} 或 {\"preset\":\"quick\"}）。"
                                     "Bridge 建完新话题后会直接在该话题原地拉起原生讨论室，不再让新话题主模型先空跑一轮；models 可省略由 Bridge 自动挑选健康异构模型",
@@ -327,6 +329,8 @@ PROJECT_TOOLS = (
          "model": {"type": "string", "description": MODEL_ARG},
          "effort": {"type": "string", "description": EFFORT_ARG},
          "redaction": REDACTION_ARG,
+         "request_id": {"type": "string",
+                        "description": "可选：响应收件箱里哪条 lead_request（填其 leadreq-... 编号）；本轮有多条同目标或要求交回的协调请求时显式传入以精确绑定结果交回"},
          "council": {"type": "object",
                      "description": "可选：主人在私聊要求开多模型讨论室时填（如 {\"preset\":\"debate\"} 或 {\"preset\":\"quick\"}）。"
                                     "Bridge 建完新话题后会直接在该话题原地拉起原生讨论室，不再让新话题主模型先空跑一轮；models 可省略由 Bridge 自动挑选健康异构模型",
@@ -357,6 +361,8 @@ PROJECT_TOOLS = (
          "note": {"type": "string", "description": "可选，一句背景（最多 100 字）"},
          "evidence": {"type": "string",
                       "description": "唤醒轮把未入专项的普通话题收进并加话时提供：主人明确要求的消息 msg:<消息 id> 或答复 ask:<问题 token>"},
+         "request_id": {"type": "string",
+                        "description": "可选：响应收件箱里哪条 lead_request（填其 leadreq-... 编号）；本轮有多条同目标或要求交回的协调请求时显式传入以精确绑定结果交回"},
          "attachments": LEAD_ATTACHMENTS}}},
     {"name": "project_topic_stop",
      "description": "主人要停这个专项里的某个话题时用：停掉它排队和在跑的任务，也收掉它还在等主人回答的问题（话题不再等回答），"

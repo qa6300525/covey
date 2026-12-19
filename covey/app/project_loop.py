@@ -835,9 +835,12 @@ def end_receipt(state_dir, project_id, topic, key, record) -> dict:
     said = turn_summary(record, cp, max(40, min(SUMMARY_CHARS, project_lead.RECEIPT_CHARS - len(head) - 1)))
     detail = f"{stop_note}；{cut(said, 120)}" if stop_note and said else (stop_note or cut(said, 160))
     owner_stop = status == "cancelled" and look.owner_stopped(record) is True
-    return project_lead.add_receipt(state_dir, project_id, "thread_end", head + (f"：{detail}" if detail else ""),
-                                    thread=topic, relayed=relayed_to_owner(state_dir, key), outcome=status,
-                                    owner_stopped=owner_stop, source_job_key=key)
+    with projects.lock_records(state_dir, project_id):
+        if project_lead.has_lead_request(state_dir, project_id, key):
+            return read_object(project_lead.inbox_dir(state_dir, project_id) / f"{project_lead.lead_receipt_id(key)}.json")
+        return project_lead.add_receipt(state_dir, project_id, "thread_end", head + (f"：{detail}" if detail else ""),
+                                        thread=topic, relayed=relayed_to_owner(state_dir, key), outcome=status,
+                                        owner_stopped=owner_stop, source_job_key=key)
 
 
 def asked_receipt(state_dir, project_id, topic, record) -> dict:
