@@ -61,7 +61,7 @@ MAX_TRIES = 5  # Turns of one revisit queued (each lost or refused one tried aga
 # The turn's message: what it is and what to do, the look the turn before asked for in it.
 WAKE = ("[Bridge 叫醒] 到了上一轮约定的回看时间，要看的是：{look}\n"
         "先看现在的状态。和上次比没有变化：检查点写 \"unchanged\": true，回复一句话。有变化：照常回复。"
-        "还要接着等，就再写 revisit。")
+        "还要接着等，就在检查点再写 revisit：{{\"minutes\":30,\"look\":\"回来看什么\"}}。")
 # Put after the checkpoint file in an ordinary topic's turns (app/runs.py _revisit_note), only with the switch on.
 REVISIT_RULE = ("到点回来看：要等外部的事（训练、CI、部署）出结果时，不要在这一轮里反复查：在检查点写 "
                 "revisit：{\"minutes\":30,\"look\":\"回来看什么\"}（知道外部任务进度时可顺手写进 revisit.progress，如 \"34/77\" 或 {\"done\":34,\"total\":77,\"label\":\"评测\"}），"
@@ -208,10 +208,11 @@ def settle(log, state, record, now=None) -> None:
         if existing:
             purge(state, existing, log)  # Left from before the topic became a project's.
         return
+    now = time.time() if now is None else now
     revisit_turn = records.is_revisit(message)
     checkpoint = read_checkpoint(Path(record["checkpoint_path"])) if record.get("checkpoint_path") else {}
-    want = records.wanted(checkpoint) if status == "done" else None
-    now = time.time() if now is None else now
+    raw_revisit = checkpoint.get("revisit") if isinstance(checkpoint, dict) else None
+    want = records.wanted(checkpoint, now=now) if status == "done" else None
     said, quiet = [], []
 
     def edit(data):
@@ -223,6 +224,9 @@ def settle(log, state, record, now=None) -> None:
             said.append(f"revisit set topic={topic[-8:]} minutes={want['minutes']:g} round={round_}")
             quiet.extend([True] if mine and records.unchanged(checkpoint) else [])  # The turn ``silent`` kept back.
             return records.armed(topic, chat, want, by=job_key(message, record.get("job_id")), round_=round_, now=now)
+        if status == "done" and raw_revisit is not None and want is None:
+            keys = ",".join(sorted(str(k) for k in raw_revisit)) if isinstance(raw_revisit, dict) else type(raw_revisit).__name__
+            said.append(f"revisit ignored topic={topic[-8:]} job=#{record.get('job_id')}: unrecognized revisit ({keys})")
         if not mine:
             if (data and status == "done" and data.get("state") == records.PENDING and not data.get("triggered_at")
                     and float(data.get("due_at") or 0) <= now

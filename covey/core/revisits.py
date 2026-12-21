@@ -11,6 +11,7 @@ Standard library only.
 """
 from __future__ import annotations
 
+from datetime import datetime
 import math
 import time
 from pathlib import Path
@@ -28,6 +29,11 @@ MAX_ROUND = 24  # Revisit turns in a row that may ask for the next one: past it 
 LOOK_CHARS = 200
 PROGRESS_CHARS = 80
 PROGRESS_LABEL_CHARS = 40
+_MINUTE_KEYS = ("minutes", "after_minutes", "in_minutes", "delay_minutes", "interval_minutes")
+_SECOND_KEYS = ("seconds", "after_seconds", "after_secs", "in_seconds", "delay_seconds")
+_TIME_KEYS = ("at", "after", "due_at")
+_LOOK_KEYS = ("look", "reason", "what", "check", "note")
+_EPOCH_MIN_SECONDS = 1_000_000_000
 
 
 def enabled() -> bool:
@@ -81,20 +87,75 @@ def clean_progress(raw):
     return None
 
 
-def wanted(checkpoint) -> dict | None:
-    """The checkpoint's ``revisit`` as {minutes, look, progress?}: minutes a number (or its digits), kept within MIN_MINUTES and
-    MAX_MINUTES; look its words on one line, at most LOOK_CHARS; optional progress cleaned by ``clean_progress``. None without one, or with no number of minutes."""
-    raw = checkpoint.get("revisit") if isinstance(checkpoint, dict) else None
-    if not isinstance(raw, dict) or isinstance(raw.get("minutes"), bool):
+def _finite_float(value) -> float | None:
+    if isinstance(value, bool) or value is None:
         return None
     try:
-        minutes = float(raw.get("minutes"))
+        num = float(value)
     except (TypeError, ValueError, OverflowError):
         return None
-    if not math.isfinite(minutes):
+    return num if math.isfinite(num) else None
+
+
+def _parse_target_minutes(raw_value, *, now: float, allow_epoch: bool) -> float | None:
+    if isinstance(raw_value, str):
+        text = raw_value.strip()
+        if "-" not in text or ":" not in text or ("T" not in text and "t" not in text and " " not in text):
+            return None
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if dt.tzinfo is None:
+            dt = dt.astimezone()
+        return (dt.timestamp() - now) / 60.0
+    if allow_epoch:
+        ts = _finite_float(raw_value)
+        if ts is not None and ts >= _EPOCH_MIN_SECONDS:
+            return (ts - now) / 60.0
+    return None
+
+
+def _wanted_minutes(raw: dict, now: float | None) -> float | None:
+    for key in _MINUTE_KEYS:
+        if key in raw and raw[key] is not None:
+            return _finite_float(raw[key])
+    for key in _SECOND_KEYS:
+        if key in raw and raw[key] is not None:
+            secs = _finite_float(raw[key])
+            return None if secs is None else secs / 60.0
+    for key in _TIME_KEYS:
+        if key in raw and raw[key] is not None:
+            base = time.time() if now is None else float(now)
+            return _parse_target_minutes(raw[key], now=base, allow_epoch=(key != "after"))
+    return None
+
+
+def _wanted_look(raw: dict) -> str:
+    for key in _LOOK_KEYS:
+        value = raw.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        text = " ".join(str(value).split())[:LOOK_CHARS]
+        if text:
+            return text
+    return ""
+
+
+def wanted(checkpoint, *, now=None) -> dict | None:
+    """The checkpoint's ``revisit`` as {minutes, look, progress?}: minutes from ``minutes`` (or common duration/time
+    aliases such as ``after_seconds``, ``after_minutes``, ISO ``at``/``after``), kept within MIN_MINUTES and
+    MAX_MINUTES; look from ``look`` (or ``reason``/``what``/``check``/``note``) on one line, at most LOOK_CHARS;
+    optional progress cleaned by ``clean_progress``. None without one, or with no valid time."""
+    raw = checkpoint.get("revisit") if isinstance(checkpoint, dict) else None
+    if not isinstance(raw, dict):
         return None
-    look = " ".join(str(raw.get("look") or "").split())[:LOOK_CHARS]
-    out = {"minutes": min(max(minutes, MIN_MINUTES), MAX_MINUTES), "look": look}
+    minutes = _wanted_minutes(raw, now)
+    if minutes is None:
+        return None
+    out = {"minutes": min(max(minutes, MIN_MINUTES), MAX_MINUTES), "look": _wanted_look(raw)}
     progress = clean_progress(raw.get("progress"))
     if progress is not None:
         out["progress"] = progress

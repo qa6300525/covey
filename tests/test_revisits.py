@@ -54,6 +54,53 @@ class RecordTest(unittest.TestCase):
             self.assertNotIn("progress", records.wanted({"revisit": {"minutes": 10, "progress": bad_prog}}), bad_prog)
         self.assertIn("revisit.progress", revisits.REVISIT_RULE)
 
+    def test_common_duration_time_and_look_aliases_are_accepted(self):
+        # T231 job #9723 shape: after_seconds + reason.
+        self.assertEqual(
+            records.wanted({"revisit": {"after_seconds": 900, "reason": " 检查 Sandbox 2.0\n和编码集 "}}),
+            {"minutes": 15.0, "look": "检查 Sandbox 2.0 和编码集"},
+        )
+        self.assertEqual(
+            records.wanted({"revisit": {"after_secs": 360, "what": "补跑收尾", "progress": {"done": 3, "total": 4}}}),
+            {"minutes": 6.0, "look": "补跑收尾", "progress": {"done": 3, "total": 4}},
+        )
+        self.assertEqual(records.wanted({"revisit": {"after_minutes": 20, "check": "核验终态"}}),
+                         {"minutes": 20.0, "look": "核验终态"})
+        self.assertEqual(records.wanted({"revisit": {"in_minutes": 5, "note": "看四箱"}}),
+                         {"minutes": 5.0, "look": "看四箱"})
+        self.assertEqual(records.wanted({"revisit": {"minutes": 10, "look": "优先看这个", "reason": "忽略这个"}}),
+                         {"minutes": 10.0, "look": "优先看这个"})
+        # ISO-8601 absolute timestamps (at / after / due_at) and epoch timestamps.
+        # 2026-12-21T21:00:00+08:00 == 1797858000.0
+        base = 1797858000.0
+        self.assertEqual(
+            records.wanted({"revisit": {"at": "2026-12-21T21:15:00+08:00", "reason": "看聚合"}}, now=base),
+            {"minutes": 15.0, "look": "看聚合"},
+        )
+        self.assertEqual(
+            records.wanted({"revisit": {"after": "2026-12-21T13:12:00Z", "what": "看节点"}}, now=base),
+            {"minutes": 12.0, "look": "看节点"},
+        )
+        self.assertEqual(
+            records.wanted({"revisit": {"at": base + 600, "reason": "epoch秒"}}, now=base),
+            {"minutes": 10.0, "look": "epoch秒"},
+        )
+        # Past ISO time clamps to MIN_MINUTES rather than being silently dropped.
+        self.assertEqual(
+            records.wanted({"revisit": {"at": "2026-12-21T20:59:30+08:00", "reason": "刚过点"}}, now=base)["minutes"],
+            records.MIN_MINUTES,
+        )
+        # Invalid or ambiguous alias values remain None.
+        for bad in (
+            {"revisit": {"after_seconds": True}},
+            {"revisit": {"after_seconds": "soon"}},
+            {"revisit": {"minutes": "soon", "after_seconds": 600}},
+            {"revisit": {"after": 15}},  # Bare number under 'after' is ambiguous (seconds vs minutes).
+            {"revisit": {"at": "tomorrow"}},
+            {"revisit": {"at": 15}},  # Not an epoch timestamp.
+        ):
+            self.assertIsNone(records.wanted(bad, now=base), bad)
+
     def test_trigger_now_pulls_matching_pending_forward_and_guards_set_at_and_state(self):
         state = state_dir(self)
         first = records.change(state, "t1", lambda _: records.armed(
@@ -151,6 +198,7 @@ class FlowTest(RevisitCase):
         self.assertTrue(records.is_revisit(turn.message_id))
         self.assertIn("看训练 loss", turn.user_text)
         self.assertIn('"unchanged": true', turn.user_text)
+        self.assertIn('"minutes":30', turn.user_text)
         self.tick(after=40 * MINUTE)
         self.assertTrue(self.app.runtime.jobs.queue.empty())  # One at a time: its turn is out.
         # Nothing new, look again in 10 minutes: the next round, the topic's result seen as the one before was.
@@ -167,6 +215,22 @@ class FlowTest(RevisitCase):
         self.assertIn("revisit set topic=", logs)
         self.assertIn("revisit queued topic=", logs)
         self.assertIn("revisit ended topic=", logs)
+
+    def test_revisit_turn_with_after_seconds_alias_continues_watch_and_unrecognized_revisit_logs_warning(self):
+        self.end(self.first, revisit={"minutes": 6, "look": "第一轮看进度"})
+        self.tick(after=7 * MINUTE)
+        turn = self.app.runtime.jobs.queue.get_nowait()
+        self.end(turn, revisit={"after_seconds": 900, "reason": "检查 Sandbox 2.0 与编码集进度"})
+        saved = self.record()
+        self.assertEqual((saved["state"], saved["round"], saved["minutes"], saved["look"]),
+                         (records.PENDING, 2, 15.0, "检查 Sandbox 2.0 与编码集进度"))
+        self.tick(after=16 * MINUTE)
+        next_turn = self.app.runtime.jobs.queue.get_nowait()
+        self.end(next_turn, revisit={"foo": "bar"})
+        self.assertEqual(self.record(), {})
+        logs = "\n".join(self.logs)
+        self.assertIn("revisit ignored topic=", logs)
+        self.assertIn("unrecognized revisit (foo)", logs)
 
     def test_a_busy_topic_waits_and_a_stopped_look_ends_the_watch(self):
         self.end(self.first, revisit={"minutes": 5})
@@ -434,6 +498,7 @@ class SilentTest(unittest.TestCase):
 
     def test_only_a_quiet_look_that_goes_on(self):
         self.assertTrue(self.silent(self.job(unchanged=True, revisit={"minutes": 5})))
+        self.assertTrue(self.silent(self.job(unchanged=True, revisit={"after_seconds": 600, "reason": "再看"})))
         self.assertFalse(self.silent(self.job(unchanged=True)))  # The last look reports.
         self.assertFalse(self.silent(self.job(revisit={"minutes": 5})))  # Something changed.
         self.assertFalse(self.silent(self.job(message="om_owner", unchanged=True, revisit={"minutes": 5})))
