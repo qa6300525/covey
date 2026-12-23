@@ -12,12 +12,18 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+from covey.core import ark
 from covey.core.extensions import ExtensionError, manifests
 
-GATEWAY_HARNESSES = ("codex", "pi", "dsh")  # 网关能接的 Harness。
+GATEWAY_HARNESSES = ("codex", "claude", "pi", "dsh")  # 网关能接的 Harness。
+DEFAULT_GATEWAY_HARNESSES = ("codex", "pi", "dsh")  # harnesses.json 省略 harnesses 时的兼容默认值。
 NAME = re.compile(r"[a-z][a-z0-9-]{0,30}")
 FIELDS = {"display", "prefix", "base_url", "base_url_env", "key_env", "key_file", "key_file_env", "headers",
-          "header_envs", "harnesses", "quota_pattern", "busy_hint", "access"}
+          "header_envs", "harnesses", "quota_pattern", "busy_hint", "access",
+          "default_protocol", "codex_wire_api", "claude_auth_env", "models"}
+DEFAULT_PROTOCOLS = frozenset({"", "openai-responses", "anthropic-messages", "anthropic", "both"})
+CODEX_WIRE_APIS = frozenset({"", "responses", "chat"})
+CLAUDE_AUTH_ENVS = frozenset({"", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"})
 
 
 @dataclass(frozen=True)
@@ -26,16 +32,20 @@ class Gateway:
     display: str  # 卡上的名字。
     base_url: str
     key_env: str  # 密钥进子进程用的环境变量名。
-    prefix: str = ""  # Codex、Pi 上模型 id 的前缀；全是 dsh 用的网关可以留空。
+    prefix: str = ""  # Codex、Claude、Pi 上模型 id 的前缀；全是 dsh 用的网关可以留空。
     base_url_env: str = ""  # 设了就覆盖 base_url。
     key_file: str = ""  # 没有环境变量时读的文件；相对路径在 XDG 配置目录下，默认 harness-bridge/<name>-api-key。
     key_file_env: str = ""
     headers: tuple = ()  # ((名, 值), …) 每个请求都带。
     header_envs: tuple = ()  # ((头名, 环境变量), …) 环境变量非空时覆盖头的值。
-    harnesses: tuple = ("codex", "pi", "dsh")
+    harnesses: tuple = DEFAULT_GATEWAY_HARNESSES
     quota_pattern: str = ""  # 403 响应里表示“额度用完”的正则（空则没有这种 403）。
     busy_hint: str = ""  # 繁忙失败卡的末句，例如指向用量页面。
     access: str = ""  # 供应商表里“密钥在哪”。
+    default_protocol: str = ""  # /v1/models 缺少 protocol 字段时的默认协议（空表示严格校验）。
+    codex_wire_api: str = ""  # Codex 端 wire_api：空或 responses，或 chat。
+    claude_auth_env: str = ""  # Claude 端鉴权头类型：空或 ANTHROPIC_AUTH_TOKEN，或 ANTHROPIC_API_KEY。
+    models: tuple = ()  # 可选静态/兜底模型目录声明（字符串模型 id 或字典）。
 
     @property
     def missing_key(self):
@@ -69,6 +79,77 @@ class Gateway:
         return self.display + BUSY_SUFFIX
 
 
+@dataclass(frozen=True)
+class GatewayModel:
+    """Static/fallback model row declared on a gateway in harnesses.json or COVEY_ARK_MODELS."""
+    id: str
+    display_name: str = ""
+    protocol: str = ""
+    supported_reasoning_levels: tuple = ()
+    default_reasoning_level: str = ""
+
+    def as_row(self) -> dict:
+        row = {"id": self.id}
+        if self.display_name:
+            row["display_name"] = self.display_name
+        if self.protocol:
+            row["protocol"] = self.protocol
+        if self.supported_reasoning_levels:
+            row["supported_reasoning_levels"] = list(self.supported_reasoning_levels)
+        if self.default_reasoning_level:
+            row["default_reasoning_level"] = self.default_reasoning_level
+        return row
+
+
+def _parse_models(raw, bad) -> tuple:
+    if raw is None:
+        return ()
+    if not isinstance(raw, (list, tuple)):
+        raise bad("models must be a list of model ids or dicts")
+    found = []
+    seen = set()
+    for item in raw:
+        if isinstance(item, str):
+            mid = item.strip()
+            if not mid:
+                raise bad("models entries must be non-empty strings or dicts with id")
+            if mid not in seen:
+                seen.add(mid)
+                found.append(GatewayModel(id=mid))
+            continue
+        if not isinstance(item, dict):
+            raise bad("models entries must be non-empty strings or dicts with id")
+        mid = str(item.get("id") or "").strip()
+        if not mid:
+            raise bad("models dict entry requires a non-empty string id")
+        display_name = str(item.get("display_name") or "").strip()
+        protocol = str(item.get("protocol") or "").strip()
+        if protocol and protocol not in DEFAULT_PROTOCOLS - {"both"}:
+            raise bad(f"model {mid!r} has invalid protocol {protocol!r}")
+        raw_levels = item.get("supported_reasoning_levels") or []
+        if not isinstance(raw_levels, (list, tuple)):
+            raise bad(f"model {mid!r} supported_reasoning_levels must be a list")
+        levels = []
+        for lv in raw_levels:
+            effort = lv.get("effort") if isinstance(lv, dict) else lv
+            if not isinstance(effort, str) or not effort.strip():
+                raise bad(f"model {mid!r} has invalid reasoning level")
+            effort = effort.strip()
+            if effort not in levels:
+                levels.append(effort)
+        default_level = str(item.get("default_reasoning_level") or "").strip()
+        if mid not in seen:
+            seen.add(mid)
+            found.append(GatewayModel(
+                id=mid,
+                display_name=display_name,
+                protocol=protocol,
+                supported_reasoning_levels=tuple(levels),
+                default_reasoning_level=default_level if default_level in levels else "",
+            ))
+    return tuple(found)
+
+
 def parse(name, fields, where):
     """A Gateway from its manifest or harnesses.json entry, checked for shape; ``where`` names it in errors."""
     def bad(why):
@@ -78,30 +159,38 @@ def parse(name, fields, where):
     if not isinstance(fields, dict) or set(fields) - FIELDS:
         raise bad(f"must be a dict with the fields {sorted(FIELDS)}")
     texts = {k: fields.get(k, "") for k in ("display", "prefix", "base_url", "base_url_env", "key_env", "key_file",
-                                            "key_file_env", "quota_pattern", "busy_hint", "access")}
+                                            "key_file_env", "quota_pattern", "busy_hint", "access",
+                                            "default_protocol", "codex_wire_api", "claude_auth_env")}
     if not all(isinstance(v, str) for v in texts.values()):
-        raise bad("its fields (except headers, header_envs, harnesses) are strings")
+        raise bad("its fields (except headers, header_envs, harnesses, models) are strings")
     if not texts["base_url"].startswith(("http://", "https://")) or not texts["key_env"]:
         raise bad("needs base_url (http or https) and key_env")
+    if texts["default_protocol"] not in DEFAULT_PROTOCOLS:
+        raise bad(f"default_protocol must be one of {sorted(p for p in DEFAULT_PROTOCOLS if p)}")
+    if texts["codex_wire_api"] not in CODEX_WIRE_APIS:
+        raise bad(f"codex_wire_api must be one of {sorted(w for w in CODEX_WIRE_APIS if w)}")
+    if texts["claude_auth_env"] not in CLAUDE_AUTH_ENVS:
+        raise bad(f"claude_auth_env must be one of {sorted(a for a in CLAUDE_AUTH_ENVS if a)}")
     pairs = {}
     for key in ("headers", "header_envs"):
         value = fields.get(key, {})
         if not isinstance(value, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in value.items()):
             raise bad(f"{key} must map strings to strings")
         pairs[key] = tuple(value.items())
-    harnesses = fields.get("harnesses", list(GATEWAY_HARNESSES))
+    harnesses = fields.get("harnesses", list(DEFAULT_GATEWAY_HARNESSES))
     if (not isinstance(harnesses, (list, tuple)) or not harnesses or len(set(harnesses)) != len(harnesses)
             or any(h not in GATEWAY_HARNESSES for h in harnesses)):
         raise bad(f"harnesses must be a non-empty list from {list(GATEWAY_HARNESSES)}")
-    if {"codex", "pi"} & set(harnesses) and not texts["prefix"]:
-        raise bad("a gateway for Codex or Pi needs a model prefix such as 'name/'")
+    if {"codex", "claude", "pi"} & set(harnesses) and not texts["prefix"]:
+        raise bad("a gateway for Codex, Claude or Pi needs a model prefix such as 'name/'")
     if texts["quota_pattern"]:
         try:
             re.compile(texts["quota_pattern"])
         except re.error:
             raise bad("quota_pattern is not a regular expression") from None
+    models = _parse_models(fields.get("models"), bad)
     return Gateway(name=name, display=texts.pop("display") or name, harnesses=tuple(harnesses),
-                   headers=pairs["headers"], header_envs=pairs["header_envs"], **{
+                   headers=pairs["headers"], header_envs=pairs["header_envs"], models=models, **{
                        k: v for k, v in texts.items() if k != "display"})
 
 
@@ -149,17 +238,29 @@ def forget() -> None:
 
 
 def all_gateways() -> tuple:
-    """Every gateway, in order: the enabled extensions', then harnesses.json's."""
-    if not _cached:
-        _cached.append(_load())
-    return _cached[0]
+    """Every gateway, in order: the enabled extensions', harnesses.json's, then optional standalone ark/ provider."""
+    sig = ark.signature()
+    if not _cached or _cached[0][0] != sig:
+        _cached[:] = [(sig, _load())]
+    return _cached[0][1]
 
 
 def _load() -> tuple:
     found = [(extension.package, [(n, parse(n, f, extension.package)) for n, f in extension.gateways.items()])
              for extension in manifests()]
     found.append(("", list(_configured.items())))
-    return tuple(_merge(found).values())
+    merged = _merge(found)
+    ark_fields = ark.gateway_fields()
+    if ark_fields is not None:
+        candidate = parse(ark.NAME, ark_fields, "")
+        conflict = (candidate.name in merged or any(
+            candidate.prefix and candidate.prefix == other.prefix
+            and (set(candidate.harnesses) & set(other.harnesses)) - {"dsh"}
+            for other in merged.values()
+        ))
+        if not conflict:
+            merged[candidate.name] = candidate
+    return tuple(merged.values())
 
 
 def named(name):

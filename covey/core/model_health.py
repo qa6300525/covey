@@ -7,6 +7,7 @@ from pathlib import Path
 
 from covey.core.result import ERROR_CODES
 from covey.core.roster import HARNESSES
+from covey.core import gateways
 from covey.core.state import read_json, write_json
 
 # Cooldown durations (seconds) by canonical failure code.
@@ -224,9 +225,21 @@ def evaluate(row: dict, now: float | None = None) -> dict:
 BACKEND_WIDE_ERRORS = frozenset({"region_blocked", "authentication_error"})
 
 
-def _backend_wide_cooldown(state_dir, backend: str, now: float) -> dict | None:
-    """Latest active backend-wide cooldown (``region_blocked`` / ``authentication_error``) when no newer healthy observation supersedes it."""
-    rows = [r for r in snapshot(state_dir, now=now) if r.get("backend") == backend]
+def _provider_scope(backend: str, model: str) -> str:
+    """Isolate gateway/provider auth & region cooldowns from the Harness's native account."""
+    gw = gateways.for_model(backend, model)
+    if gw is not None:
+        return "gateway:" + gw.name
+    return "native"
+
+
+def _backend_wide_cooldown(state_dir, backend: str, now: float, *, scope: str | None = None) -> dict | None:
+    """Latest active provider-scoped backend-wide cooldown (``region_blocked`` / ``authentication_error``)
+    when no newer healthy observation in the same scope supersedes it."""
+    rows = [
+        r for r in snapshot(state_dir, now=now)
+        if r.get("backend") == backend and (scope is None or _provider_scope(backend, str(r.get("model") or "")) == scope)
+    ]
     if not rows:
         return None
     latest_ok = max((float(r.get("checked_at") or 0) for r in rows if r.get("status") == "responded"), default=0.0)
@@ -249,6 +262,7 @@ def model_state(state_dir, backend: str, model: str, now: float | None = None) -
     now = time.time() if now is None else now
     raw_model = str(model or "")
     norm_model = normalize_model_key(backend, raw_model)
+    scope = _provider_scope(backend, raw_model)
     row = _read_existing(health_path(state_dir, backend, norm_model))
     if not (row and "checked_at" in row) and norm_model != raw_model:
         row = _read_existing(_raw_health_path(state_dir, backend, raw_model))
@@ -256,7 +270,7 @@ def model_state(state_dir, backend: str, model: str, now: float | None = None) -
         info = evaluate(row, now=now)
         if info.get("health_state") == "cooldown":
             if info.get("error") in BACKEND_WIDE_ERRORS:
-                wide = _backend_wide_cooldown(state_dir, backend, now)
+                wide = _backend_wide_cooldown(state_dir, backend, now, scope=scope)
                 if wide is None:
                     return {**info, "cooldown_remaining": 0, "health_state": "half_open"}
                 if float(wide.get("cooldown_until") or 0) > float(info.get("cooldown_until") or 0):
@@ -264,15 +278,15 @@ def model_state(state_dir, backend: str, model: str, now: float | None = None) -
             return info
         # A newer healthy observation on this model itself supersedes an older backend-wide cooldown.
         if info.get("status") == "responded":
-            wide = _backend_wide_cooldown(state_dir, backend, now)
+            wide = _backend_wide_cooldown(state_dir, backend, now, scope=scope)
             if wide and float(wide.get("checked_at") or 0) > float(info.get("checked_at") or 0):
                 return {**wide, "model": str(model or "")}
             return info
-        wide = _backend_wide_cooldown(state_dir, backend, now)
+        wide = _backend_wide_cooldown(state_dir, backend, now, scope=scope)
         if wide is not None:
             return {**wide, "model": str(model or "")}
         return info
-    wide = _backend_wide_cooldown(state_dir, backend, now)
+    wide = _backend_wide_cooldown(state_dir, backend, now, scope=scope)
     if wide is not None:
         return {**wide, "model": str(model or "")}
     return {"backend": backend, "model": str(model or ""), "health_state": "unknown", "cooldown_remaining": 0, "error": ""}

@@ -94,12 +94,16 @@ def fetch_models(gateway, timeout=20):
     return [row for row in rows if isinstance(row, dict)]
 
 
-def parse_catalog(rows, protocol):
+def parse_catalog(rows, protocol, *, default_protocol=""):
     """Manual models served over one wire protocol, in launch-catalog form."""
     catalog = {}
+    fallback = PROTOCOL_ALIASES.get(default_protocol, default_protocol)
     for row in rows:
         model = row.get("id")
-        if (not isinstance(model, str) or not model or model in DISABLED_MODELS or PROTOCOL_ALIASES.get(row.get("protocol"), row.get("protocol")) != protocol
+        raw_proto = row.get("protocol")
+        resolved = PROTOCOL_ALIASES.get(raw_proto, raw_proto) if raw_proto else fallback
+        proto_ok = resolved == protocol or (not raw_proto and fallback == "both")
+        if (not isinstance(model, str) or not model or model in DISABLED_MODELS or not proto_ok
                 or row.get("status") in {"deprecated", "removed"} or row.get("hidden")):
             continue
         levels = []
@@ -114,24 +118,47 @@ def parse_catalog(rows, protocol):
     return catalog
 
 
+def static_catalog(gateway, protocol):
+    """Static/fallback models declared on ``gateway.models`` for ``protocol`` (requires a configured key)."""
+    if not getattr(gateway, "models", ()) or not api_key(gateway):
+        return {}
+    rows = [item.as_row() if hasattr(item, "as_row") else item for item in gateway.models]
+    default = getattr(gateway, "default_protocol", "") or "both"
+    return parse_catalog(rows, protocol, default_protocol=default)
+
+
 def cache_path(gateway, state_dir):
     return Path(state_dir) / "native-models" / (gateway.name + ".json")
 
 
 def cached_catalog(gateway, state_dir, protocol):
+    static = static_catalog(gateway, protocol)
     try:
         saved = read_json(cache_path(gateway, state_dir))
         if 0 <= time.time() - saved["updated_at"] <= CACHE_SECONDS and isinstance(saved["rows"], list):
-            return parse_catalog([row for row in saved["rows"] if isinstance(row, dict)], protocol)
+            dynamic = parse_catalog(
+                [row for row in saved["rows"] if isinstance(row, dict)],
+                protocol,
+                default_protocol=getattr(gateway, "default_protocol", ""),
+            )
+            if dynamic:
+                return {**static, **dynamic}
     except (OSError, ValueError, TypeError, KeyError):
         pass
-    return {}
+    return static
 
 
 def refresh_catalog(gateway, state_dir, protocol):
-    rows = fetch_models(gateway)
+    static = static_catalog(gateway, protocol)
+    try:
+        rows = fetch_models(gateway)
+    except ValueError:
+        if static:
+            return static
+        raise
     write_json(cache_path(gateway, state_dir), {"updated_at": time.time(), "rows": rows}, ensure_ascii=False)
-    return parse_catalog(rows, protocol)
+    dynamic = parse_catalog(rows, protocol, default_protocol=getattr(gateway, "default_protocol", ""))
+    return {**static, **dynamic}
 
 
 def catalog(gateway, state_dir, protocol):
@@ -143,6 +170,7 @@ def check_model(gateway, state_dir, protocol, model, effort):
     models = catalog(gateway, state_dir, protocol)
     if model not in models:
         raise ValueError(f"模型已不在 {gateway.display} 目录中；请在主聊天发送新消息，在启动卡上选择其他模型")
-    if effort and effort not in {row["effort"] for row in models[model]["supported_reasoning_levels"]}:
+    supported = {row["effort"] for row in models[model]["supported_reasoning_levels"]}
+    if effort and supported and effort not in supported:
         raise ValueError(f"此 {gateway.display} 模型不支持所选推理档位")
     return models

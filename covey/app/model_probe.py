@@ -52,8 +52,8 @@ def _classify_text(harness: str, text: str, status_code: int | None = None, gate
     return codex_turn.codex_failure_code({"message": body})
 
 
-def _probe_gateway(gateway, model: str, *, timeout: int = GATEWAY_TIMEOUT) -> tuple[bool, str]:
-    """Direct 1-token Responses API probe against a configured model gateway (1-3s, no subprocess)."""
+def _probe_gateway(gateway, model: str, *, harness: str = "codex", timeout: int = GATEWAY_TIMEOUT) -> tuple[bool, str]:
+    """Direct 1-token API probe against a configured model gateway (1-3s, no subprocess)."""
     try:
         key = gateway_conn.api_key(gateway)
     except ValueError:
@@ -61,35 +61,54 @@ def _probe_gateway(gateway, model: str, *, timeout: int = GATEWAY_TIMEOUT) -> tu
     if not key:
         return False, "authentication_error"
     bare = model[len(gateway.prefix):] if gateway.prefix and model.startswith(gateway.prefix) else model
-    payload = json.dumps({
-        "model": bare,
-        "input": PROMPT,
-        "max_output_tokens": 16,
-    }).encode("utf-8")
-    req = urllib.request.Request(
-        gateway.url() + "/v1/responses",
-        data=payload,
-        method="POST",
-        headers={
-            "Authorization": "Bearer " + key,
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            **gateway.header_dict(),
-        },
-    )
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        **gateway.header_dict(),
+    }
+    if harness == "claude":
+        auth_env = getattr(gateway, "claude_auth_env", "") or "ANTHROPIC_AUTH_TOKEN"
+        if auth_env == "ANTHROPIC_API_KEY":
+            headers["x-api-key"] = key
+        else:
+            headers["Authorization"] = "Bearer " + key
+        headers.setdefault("anthropic-version", "2023-06-01")
+        url = gateway.url() + "/v1/messages"
+        payload = json.dumps({
+            "model": bare,
+            "max_tokens": 16,
+            "messages": [{"role": "user", "content": PROMPT}],
+        }).encode("utf-8")
+    elif getattr(gateway, "codex_wire_api", "") == "chat":
+        headers["Authorization"] = "Bearer " + key
+        url = gateway.url() + "/v1/chat/completions"
+        payload = json.dumps({
+            "model": bare,
+            "messages": [{"role": "user", "content": PROMPT}],
+            "max_tokens": 16,
+        }).encode("utf-8")
+    else:
+        headers["Authorization"] = "Bearer " + key
+        url = gateway.url() + "/v1/responses"
+        payload = json.dumps({
+            "model": bare,
+            "input": PROMPT,
+            "max_output_tokens": 16,
+        }).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, method="POST", headers=headers)
     try:
         with gateway_conn.NO_REDIRECT.open(req, timeout=timeout) as resp:
             status = int(getattr(resp, "status", 200) or 200)
             body = resp.read(64 * 1024).decode("utf-8", "replace")
             if 200 <= status < 300:
                 return True, ""
-            return False, _classify_text("codex", body, status_code=status, gateway=gateway)
+            return False, _classify_text(harness, body, status_code=status, gateway=gateway)
     except urllib.error.HTTPError as exc:
         try:
             body = exc.read(64 * 1024).decode("utf-8", "replace")
         except OSError:
             body = ""
-        code = _classify_text("codex", body, status_code=exc.code, gateway=gateway)
+        code = _classify_text(harness, body, status_code=exc.code, gateway=gateway)
         return False, code if code != "root_failed" else "server_fault"
     except (OSError, TimeoutError, urllib.error.URLError):
         return False, "server_fault"
@@ -141,9 +160,12 @@ def probe_one(topics, state_dir, harness: str, model: str, *, timeout: int = DEF
     ok = False
     error = "root_failed"
 
-    gateway = gateways.for_model(harness, model) if harness in ("codex", "pi") else None
+    gateway = gateways.for_model(harness, model) if harness in ("codex", "claude", "pi") else None
     if gateway is not None:
-        ok, error = _probe_gateway(gateway, model, timeout=min(timeout, GATEWAY_TIMEOUT))
+        if harness == "claude":
+            ok, error = _probe_gateway(gateway, model, harness="claude", timeout=min(timeout, GATEWAY_TIMEOUT))
+        else:
+            ok, error = _probe_gateway(gateway, model, timeout=min(timeout, GATEWAY_TIMEOUT))
     else:
         app = getattr(topics, "apps", {}).get(harness)
         harness_obj = getattr(app, "harness", None)
