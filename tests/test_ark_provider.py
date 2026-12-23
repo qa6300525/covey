@@ -29,7 +29,7 @@ from covey.service import manager
 
 
 ARK_KEY = "sk-ark-local-unit-key"
-HOST_CLAUDE_KEY = "sk-host-claude-secret-never-leak"
+HOST_CLAUDE_KEY = "fake-host-claude-key-never-leak"
 
 
 class _BytesResponse(io.BytesIO):
