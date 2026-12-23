@@ -491,6 +491,32 @@ python3 -B bin/covey_service_install.py --mode auto --uninstall   # 删掉单元
 
 `./install --browser-login-dir DIR`（验收用，不在 `--help` 里）：浏览器会话从 `DIR/profile`（或 `DIR` 本身）这份已登录的用户目录副本开始，跳过二维码；副本由安装器再拷一份到临时目录，用完删掉那份，`DIR` 里的由调用方删。
 
+### Ark Connector 兼容承载（默认关）
+
+在无用户态 systemd 的 Linux 宿主机（如 Debian 12 + `runit` 容器）上，`ark-connector-headless` 官方安装包的三项守护服务（`ark-keyring`、`ark-agentd`、`ark-connector-broker`）可经 `covey/service/ark_hosting.py` 托管；在标准 systemd 用户态宿主机上同一入口自动切回 `systemctl --user`，不把 `systemd` 硬编码成唯一路径。
+
+- **安全与边界**：默认关闭（未显式调用时不启任何后台进程、不改 Manager/Bridge 行为）；直接复用官方 `/usr/lib/ark-connector-headless/runtime/current/` 程序与 `/var/lib/ark-connector/users/<uid>/state` 状态目录，不改动官方 SSO 登录与密钥轮换流程，不读取、不打印也不落盘任何凭据。
+- **配置与日常命令**：
+
+```bash
+# 生成兼容承载目录与无凭据 env.sh（仅写文件，不启动）
+python3 -B -m covey.service.ark_hosting install --backend auto
+
+# 顺序拉起（ark-dbus -> ark-keyring -> ark-agentd -> ark-connector-broker）、重启、停止与健康检查
+python3 -B -m covey.service.ark_hosting start
+python3 -B -m covey.service.ark_hosting restart
+python3 -B -m covey.service.ark_hosting health --probe-cli --json
+python3 -B -m covey.service.ark_hosting stop --stop-supervisor
+
+# 交互终端加载兼容运行环境后调用官方 CLI（不含凭据）
+eval "$(python3 -B -m covey.service.ark_hosting env)"
+ark-connector status
+```
+
+- **可选系统级开机挂载**：加 `--attach-system` 会在 `--system-runit-dir`（默认 `/etc/service`）下写入单个 `chpst -u <user>:<group> runsvdir -P <hosting_dir>/services` 入口，三项守护服务本身仍以普通用户身份运行。
+- **回滚**：执行 `python3 -B -m covey.service.ark_hosting rollback`，停止全部承载服务与用户态 `runsvdir`、移除可选系统挂载及承载目录内的脚本/回执，**原样保留 `/var/lib/ark-connector` 官方状态与系统包**。
+- **已知诊断边界**：官方 `ark-connector doctor` 内部直接调用 `/usr/bin/systemctl --user` 检查 `.service` 单元，因此在 `runit` 宿主机上仍会将三项 `.service` 标为 `unavailable`；以 `python3 -B -m covey.service.ark_hosting health --probe-cli`（覆盖 runit 监督态、D-Bus `org.freedesktop.secrets` 解锁态、`agentd.sock`/`agentd-broker.sock` IPC 与 `ark-connector proxy status`）为准。
+
 ## 开机恢复
 
 开机自启见上一节「服务托管」。扩展提供的托管方式的说明在扩展自己的 README。确认开机自启注册好了：`covey_doctor.py` 的摘要写“开机会自动拉起”（`--json` 报告的 `boot` 段 `status` 为 `ready`）；systemd、launchd、cron 也可以用 `python3 -B bin/covey_service_install.py --mode auto --status` 看注册。

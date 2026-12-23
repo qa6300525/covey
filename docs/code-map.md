@@ -483,6 +483,7 @@
 | 文件 | 管什么 |
 | --- | --- |
 | `service/app_check.py` | The Feishu app check and the console run from a terminal, for the install and deploy scripts and by hand |
+| `service/ark_hosting.py` | Ark Connector 兼容承载层：在无 systemd 用户态的 Linux（如 Debian 12 + runit）或标准 systemd 宿主上统一管理 … |
 | `service/boot.py` | Small standalone boot watchdog |
 | `service/browser_setup.py` | ./install 准备无头浏览器的全部细节（service/installer.py 调用）：用机器上已有的 Chrome/Chromium，没有就下载 Playwright 的 … |
 | `service/device_check.py` | Check the devices of devices.json from the command line |
