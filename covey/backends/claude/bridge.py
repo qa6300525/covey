@@ -20,7 +20,7 @@ import dataclasses
 import shlex
 from typing import Any
 
-from covey.core import exec_targets, extensions
+from covey.core import exec_targets, extensions, gateways
 from covey.core.harness import BackendRuntime, HarnessCapabilities, HARNESS_REGISTRY, for_device
 
 from covey.core.process import device_of
@@ -28,7 +28,7 @@ from covey.core.process_env import child_process_env, process_device
 from covey.core.harness import BackendConfig, BridgeContext, HarnessSpec, RunRequest, RunResult, UUID_RE
 from covey.backends.claude.argv import remote_read_only, remote_resolution, remote_target
 from covey.backends.claude.models import model_catalog
-from covey.backends.claude import redaction, rewind
+from covey.backends.claude import gateway as claude_gateway, redaction, rewind
 from covey.core.providers import retired_provider, retired_provider_notice
 
 STATE_DIR_NAME = "claude-lark-bridge"
@@ -185,10 +185,12 @@ class ClaudeBackend(BackendRuntime):
         return binary_fingerprint(cmd)
 
     def model_catalog(self, ctx):
-        return model_catalog(self, ctx, self.child_env(ctx))
+        native = model_catalog(self, ctx, self.child_env(ctx))
+        return {**native, **claude_gateway.cached(ctx)}
 
     def refresh_model_catalog(self, ctx):
-        return model_catalog(self, ctx, self.child_env(ctx), refresh=True)
+        native = model_catalog(self, ctx, self.child_env(ctx), refresh=True)
+        return {**native, **claude_gateway.refresh(ctx)}
 
     def normalize_model_settings(self, ctx, model, effort):
         if not model:
@@ -197,16 +199,21 @@ class ClaudeBackend(BackendRuntime):
         if model not in catalog:
             raise ValueError("模型已不在 Claude 目录中；请在主聊天发送新消息，在启动卡上选择其他模型")
         levels = {item["effort"] for item in catalog[model]["supported_reasoning_levels"]}
+        if effort and not levels and gateways.for_model("claude", model) is not None:
+            return model, ""
         if effort and effort not in levels:
             raise ValueError("该 Claude 模型不支持此推理档位")
         return model, effort
 
     def retired_gateway(self, ctx):
         """Whether the topic's model is a "<gateway>/<model>" id not on the account's menu (a gateway model removed
-        since the topic chose it), whose id would otherwise go to the account's Claude Code. One the account's
-        gateway lists under a prefixed id (such as claude/claude-opus-5, e8c34ee) runs; when the menu cannot be read, Claude Code says."""
+        since the topic chose it), whose id would otherwise go to the account's Claude Code. One belonging to an
+        active configured Claude gateway or listed under a prefixed id on the account's gateway runs; when the menu
+        cannot be read, Claude Code says."""
         model = str(ctx.model or "")
         if "/" not in model:
+            return False
+        if gateways.for_model("claude", model) is not None:
             return False
         try:
             catalog = self.model_catalog(ctx)
@@ -234,11 +241,12 @@ class ClaudeBackend(BackendRuntime):
         ctx, env = request.context, self.child_env(request.context)
         want_redact = redaction.wanted(ctx)
         with _extension_turn(ctx, env, run_id=request.inputs.run_id) as (ctx, env):
-            request = dataclasses.replace(request, context=ctx)
-            if not want_redact:
-                return compact_only(self, request, env)
-            with redaction.turn(ctx, env, run_id=request.inputs.run_id) as (ctx, env):
-                return compact_only(self, dataclasses.replace(request, context=ctx), env)
+            with claude_gateway.turn(ctx, env, request=request) as (ctx, env):
+                request = dataclasses.replace(request, context=ctx)
+                if not want_redact:
+                    return compact_only(self, request, env)
+                with redaction.turn(ctx, env, run_id=request.inputs.run_id) as (ctx, env):
+                    return compact_only(self, dataclasses.replace(request, context=ctx), env)
 
     def handoff_summary(self, ctx, session_id, prompt, *, redact, cancel=None, run_id=""):
         """(text, outcome) of a handoff summary on a fork of ``session_id`` (backends/claude/handoff.py), for the
@@ -251,12 +259,15 @@ class ClaudeBackend(BackendRuntime):
         try:
             want_redact = redact or redaction.wanted(ctx)
             with _extension_turn(ctx, env, run_id=run_id) as (ctx, env):
-                if not want_redact:
-                    return summarize(self, ctx, session_id, prompt, env, cancel=cancel)
-                with redaction.turn(ctx, env, run_id=run_id) as (ctx, env):
-                    return summarize(self, ctx, session_id, prompt, env, cancel=cancel)
+                with claude_gateway.turn(ctx, env) as (ctx, env):
+                    if not want_redact:
+                        return summarize(self, ctx, session_id, prompt, env, cancel=cancel)
+                    with redaction.turn(ctx, env, run_id=run_id) as (ctx, env):
+                        return summarize(self, ctx, session_id, prompt, env, cancel=cancel)
         except redaction.Unavailable:
             return "", "敏感词中继不可用，没有发送"
+        except ValueError as exc:
+            return "", "出错（" + str(exc).split("；")[0].split("。")[0][:60] + "）"
 
     def export_turn(self, ctx, session_id, since, until):
         """The turn's requests and responses from Claude Code's session records (backends/claude/export.py)."""
@@ -342,11 +353,12 @@ def redacted_stream(backend, request, env):
     try:
         want_redact = redaction.wanted(ctx)
         with _extension_turn(ctx, env, run_id=request.inputs.run_id) as (ctx, env):
-            request = dataclasses.replace(request, context=ctx)
-            if not want_redact:
-                return run_stream(backend, request, env)
-            with redaction.turn(ctx, env, run_id=request.inputs.run_id) as (ctx, env):
-                return run_stream(backend, dataclasses.replace(request, context=ctx), env)
+            with claude_gateway.turn(ctx, env, request=request) as (ctx, env):
+                request = dataclasses.replace(request, context=ctx)
+                if not want_redact:
+                    return run_stream(backend, request, env)
+                with redaction.turn(ctx, env, run_id=request.inputs.run_id) as (ctx, env):
+                    return run_stream(backend, dataclasses.replace(request, context=ctx), env)
     except redaction.Unavailable as exc:
         return redaction.unavailable_result(request, exc)
 

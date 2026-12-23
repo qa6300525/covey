@@ -595,7 +595,7 @@ class RosterTest(unittest.TestCase):
         # The owner (2026-11-03): Acme is where models come from, never a Harness of its own.
         from covey.core.providers import PROVIDERS, RETIRED_PREFIXES, providers
         gateway_harnesses = {p.harness for p in providers()} - {p.harness for p in PROVIDERS}
-        self.assertLessEqual(gateway_harnesses, {"codex", "pi", "dsh"})  # A gateway's providers (core/gateways.py).
+        self.assertLessEqual(gateway_harnesses, {"codex", "claude", "pi", "dsh"})  # A gateway's providers (core/gateways.py).
         self.assertLessEqual({p.harness for p in providers()}, set(NAMES))
         PROVIDERS = providers()
         # A removed provider's prefix is no live provider's.

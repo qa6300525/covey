@@ -623,6 +623,13 @@ python3 -B bin/covey_service.py set --state-dir "$STATE_DIR" \
 | `COVEY_INLINE_TURN_MAX_BYTES` | `core/harness.py`（`_inline_turn_max_bytes`） | `4096`（范围 `512`–`32768`）：`COVEY_INLINE_TURN_CONTEXT=1` 时允许直接内联的瘦身后动态上下文最大 UTF-8 字节数，超出自动回退写上下文文件 | 否 |
 | `COVEY_AGY_AUTO_COMPACT_TOKENS`、`AGY_CLI_AUTO_COMPACT_OVERRIDE` | `backends/agy/bridge.py`（`auto_compact_tokens`、`with_auto_compact_env`、`auto_compact_enabled`；仅对 `agy` 对话子进程生效，不干扰一次性摘要与小模型判断） | `400000`：启动 `agy` 对话子进程（本地与多设备路径一致）时透传为 `AGY_CLI_AUTO_COMPACT_OVERRIDE`（`agy v1.5.15+` 原生自动压缩阈值），同时声明 `auto_compaction=True` 使普通话题不在 30 万抢跑滚动、仅保留 82% 窗口兜底。若调用环境或设备配置已显式设置非空 `AGY_CLI_AUTO_COMPACT_OVERRIDE`，以该显式值为准（优先级高于 `COVEY_AGY_AUTO_COMPACT_TOKENS`）。设为 `0` 或负数关闭透传（且无显式 `AGY_CLI_AUTO_COMPACT_OVERRIDE` 时退回 Bridge 30 万大窗口滚动）；非整数按 `400000` | 否 |
 | `COVEY_AGY_ACCOUNTS` | `backends/agy/accounts.py`（`config_path`：多账号配置文件路径） | 数据根的 `agy-accounts.json`；配置两个及以上账号时开启按最早恢复时间轮换 | 否 |
+| `COVEY_ARK_ENABLED` | `core/ark.py`（`enabled`、`signature`） | `0`（默认关闭）：设为 `1` 且扩展与 `harnesses.json` 未定义同名 `ark` 网关或 `ark/` 前缀时，注册独立 `ark/` Provider（覆盖 `codex` 与 `claude`），按轮走本地中继且不改宿主 `CODEX_HOME`/`settings.json` | 否 |
+| `COVEY_ARK_BASE_URL` | `core/ark.py`（`gateway_fields`、`signature`） | `http://127.0.0.1:18322`：`COVEY_ARK_ENABLED=1` 时 `ark/` 网关上游地址（回环地址自动绕过环境代理） | 否 |
+| `COVEY_ARK_DISPLAY` | `core/ark.py`（`gateway_fields`、`signature`） | `Ark Plan`：启动卡与换配置卡上的供应商显示名 | 否 |
+| `COVEY_ARK_HARNESSES` | `core/ark.py`（`gateway_fields`、`signature`） | `codex,claude`：逗号分隔，限定 `ark/` 生效的 Harness（`codex`/`claude` 子集） | 否 |
+| `COVEY_ARK_MODELS` | `core/ark.py`（`gateway_fields`、`signature`） | 空：逗号分隔的静态/兜底模型 ID 清单（不带 `ark/` 前缀）；留空仅从 `<base_url>/v1/models` 动态拉取 | 否 |
+| `COVEY_ARK_WIRE_API` | `core/ark.py`（`gateway_fields`、`signature`） | `responses`：Codex 端 `ark/` 使用的 `wire_api`（`responses` 或 `chat`） | 否 |
+| `COVEY_ARK_CLAUDE_AUTH` | `core/ark.py`（`gateway_fields`、`signature`） | `ANTHROPIC_AUTH_TOKEN`：Claude Code 端 `ark/` 中继向上游注入的鉴权方式（`ANTHROPIC_AUTH_TOKEN` 发 `Authorization: Bearer`，`ANTHROPIC_API_KEY` 发 `x-api-key`） | 否 |
 | `AGY_ACCOUNTS_DIR` | `backends/agy/accounts.py`（`accounts_dir`：`agy-as` 账号目录根路径） | `~/.agy-accounts` | 否 |
 | `AGY_CMD` | `backends/agy/accounts.py`（`main`：`agy-as` 调用的 `agy` 可执行文件） | `agy`（PATH 上的） | 否 |
 | `COVEY_MANAGED` | `app/unified.py` | Manager 启动 Bridge 时设成 `1`，不要手设 | 否 |

@@ -290,6 +290,7 @@
 | --- | --- |
 | `core/agy_home.py` | A HOME of its own for one Antigravity (`agy`) run that must leave nothing behind |
 | `core/app_manifest.py` | What the Feishu app behind a Bridge must have, and what its online version lacks |
+| `core/ark.py` | Optional standalone `ark/` model provider configuration (disabled by default) |
 | `core/ask_kinds.py` | 幕僚长审阅的五类风险与主人点名；题面、选项和背景只能提高风险等级。 |
 | `core/attachments.py` | Image attachments a Harness hands its model itself (Claude Code's stream-json input, pi's prompt) |
 | `core/avatars.py` | The avatars of the private chat's cards: which picture a speaker has, and the image keys Feishu gave them |
@@ -527,6 +528,7 @@
 | `backends/claude/control.py` | The control side of a running Claude CLI (ClaudeControl) |
 | `backends/claude/events.py` | Claude Code stream-json rows as public Harness events |
 | `backends/claude/export.py` | One turn's model requests and responses, from Claude Code's own session records (the 下载请求与结果 button) |
+| `backends/claude/gateway.py` | A model gateway's Anthropic Messages models inside the Claude Code Harness |
 | `backends/claude/handoff.py` | A handoff summary from a Claude Code session the topic is leaving |
 | `backends/claude/hooks.py` | The SDK hook callbacks a turn's Claude Code is started with (`TurnHooks`) |
 | `backends/claude/models.py` | Public model metadata from the Claude initialization response, never account data |

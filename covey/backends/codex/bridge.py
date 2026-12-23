@@ -276,10 +276,10 @@ class CodexBackend(BackendRuntime):
     def _run(self, request, ctx, env, *, remote_files=None):
         gateway = gateways.for_model("codex", ctx.model)
         if gateway is not None:
-            gateway_models.check(ctx, gateway, self.account_models(ctx))
+            models = gateway_models.check(ctx, gateway, self.account_models(ctx))
             # Lives exactly as long as this turn; its waits show on the card like Codex's own retries.
             with turn_relay(request, gateway, ctx.state_dir) as relay:
-                ctx, env = gateway_models.bind(ctx, gateway, env, relay.base_url)
+                ctx, env = gateway_models.bind(ctx, gateway, env, relay.base_url, models=models)
                 gw_req = dataclasses.replace(request, context=ctx)
                 if remote_files is not None:
                     return run_appserver(gw_req, env, remote_files=remote_files)
@@ -322,9 +322,9 @@ class CodexBackend(BackendRuntime):
                     if extra_flags:
                         return summarize(ctx, session_id, prompt, env, cancel=cancel, extra_flags=extra_flags)
                     return summarize(ctx, session_id, prompt, env, cancel=cancel)
-                gateway_models.check(ctx, gateway, self.account_models(ctx))
+                models = gateway_models.check(ctx, gateway, self.account_models(ctx))
                 with turn_relay(RunRequest(ctx, prompt), gateway, ctx.state_dir) as relay:
-                    ctx, env = gateway_models.bind(ctx, gateway, env, relay.base_url)
+                    ctx, env = gateway_models.bind(ctx, gateway, env, relay.base_url, models=models)
                     if extra_flags:
                         return summarize(ctx, session_id, prompt, env, cancel=cancel, extra_flags=extra_flags)
                     return summarize(ctx, session_id, prompt, env, cancel=cancel)

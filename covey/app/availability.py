@@ -74,7 +74,10 @@ def local_check(name, ctx, *, backend=None):
     executable = _executable(ctx)
     if not executable or not shutil.which(executable):
         return {'status': 'unavailable', 'reason': 'executable_missing', 'scope': 'local_preflight'}
-    if name == 'claude':
+    model = getattr(ctx, 'model', '')
+    gateway = (gateways.for_model(name, model) if name in ('codex', 'claude', 'pi')
+               else gateways.dsh_gateway() if name == 'dsh' else None)
+    if name == 'claude' and gateway is None:
         # The last pass stays reusable while this runs: cleared up front, a task starting during the
         # watch's check ran its own (2 s).
         try:
@@ -88,14 +91,13 @@ def local_check(name, ctx, *, backend=None):
             _logins.pop(executable, None)
             return {'status': 'unknown', 'reason': 'auth_check_unavailable', 'scope': 'local_preflight'}
         _logins[executable] = time.monotonic()
-    if name in PROBED and probe_enabled():
+    if name in PROBED and gateway is None and probe_enabled():
         # Only the cached answer: a task's preflight never waits for a model call (the watch fills the cache).
         known = harness_probe.read_cache(harness_probe.probe_directory(), name, command=_command(ctx),
                                          env=child_process_env(ctx.workdir, device=process_device(ctx)))
         if known and known.get('reason') == 'not_logged_in':
             return {'status': 'unavailable', 'reason': 'authentication', 'scope': 'live_probe'}
-    gateway = gateways.for_model(name, ctx.model) if name == 'pi' else gateways.dsh_gateway() if name == 'dsh' else None
-    # Only for a Pi or dsh check: their modules (urllib and the rest) stay out of a task runner's start.
+    # Only for a gateway / Pi / dsh check: their modules (urllib and the rest) stay out of a task runner's start.
     if name == 'pi' and gateway is None:
         from covey.backends.pi import home as pi_home
         try:
@@ -103,7 +105,7 @@ def local_check(name, ctx, *, backend=None):
             pi_home.access_token(margin=None)
         except ValueError:
             return {'status': 'unavailable', 'reason': 'authentication', 'scope': 'local_preflight'}
-    elif name in ('dsh', 'pi'):
+    elif name == 'dsh' or gateway is not None:
         from covey.backends.gateway.connection import api_key
         try:
             if gateway is None or not api_key(gateway):
@@ -163,7 +165,8 @@ def usable(runtime, state, name, now=None, *, model=None) -> bool:
 
 def check_or_raise(name, ctx, *, backend=None):
     executable = _executable(ctx)
-    passed = _logins.get(executable) if name == 'claude' and not device_of(ctx) else None
+    gateway = gateways.for_model(name, getattr(ctx, 'model', '')) if name == 'claude' else None
+    passed = _logins.get(executable) if name == 'claude' and gateway is None and not device_of(ctx) else None
     if passed is not None and time.monotonic() - passed < LOGIN_REUSE and shutil.which(executable):
         return {'status': 'configured', 'scope': 'local_preflight; login check reused'}
     check = local_check(name, ctx, backend=backend)

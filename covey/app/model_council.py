@@ -523,10 +523,17 @@ def _extract_gateway_text(body: str) -> str:
         msg = choices[0].get("message") if isinstance(choices[0], dict) else None
         if isinstance(msg, dict) and isinstance(msg.get("content"), str):
             return msg["content"].strip()
+    content = data.get("content")
+    if isinstance(content, list):
+        blocks = [b.get("text").strip() for b in content
+                  if isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str) and b.get("text").strip()]
+        if blocks:
+            return "\n\n".join(blocks)
     return ""
 
 
-def _call_gateway(gateway, model: str, system: str, prompt: str, *, timeout: int = GATEWAY_TIMEOUT) -> tuple[bool, str, str]:
+def _call_gateway(gateway, model: str, system: str, prompt: str, *, harness: str = "codex",
+                  timeout: int = GATEWAY_TIMEOUT) -> tuple[bool, str, str]:
     try:
         key = gateway_conn.api_key(gateway)
     except ValueError:
@@ -534,23 +541,43 @@ def _call_gateway(gateway, model: str, system: str, prompt: str, *, timeout: int
     if not key:
         return False, "", "authentication_error"
     bare = model[len(gateway.prefix):] if gateway.prefix and model.startswith(gateway.prefix) else model
-    payload = json.dumps({
-        "model": bare,
-        "instructions": system,
-        "input": prompt,
-        "max_output_tokens": 2048,
-    }, ensure_ascii=False).encode("utf-8")
-    req = urllib.request.Request(
-        gateway.url() + "/v1/responses",
-        data=payload,
-        method="POST",
-        headers={
-            "Authorization": "Bearer " + key,
-            "Content-Type": "application/json",
-            "Accept": "application/json",
-            **gateway.header_dict(),
-        },
-    )
+    headers = {
+        "Content-Type": "application/json",
+        "Accept": "application/json",
+        **gateway.header_dict(),
+    }
+    if harness == "claude":
+        auth_env = getattr(gateway, "claude_auth_env", "") or "ANTHROPIC_AUTH_TOKEN"
+        if auth_env == "ANTHROPIC_API_KEY":
+            headers["x-api-key"] = key
+        else:
+            headers["Authorization"] = "Bearer " + key
+        headers.setdefault("anthropic-version", "2023-06-01")
+        url = gateway.url() + "/v1/messages"
+        payload = json.dumps({
+            "model": bare,
+            "system": system,
+            "messages": [{"role": "user", "content": prompt}],
+            "max_tokens": 2048,
+        }, ensure_ascii=False).encode("utf-8")
+    elif getattr(gateway, "codex_wire_api", "") == "chat":
+        headers["Authorization"] = "Bearer " + key
+        url = gateway.url() + "/v1/chat/completions"
+        payload = json.dumps({
+            "model": bare,
+            "messages": [{"role": "system", "content": system}, {"role": "user", "content": prompt}],
+            "max_tokens": 2048,
+        }, ensure_ascii=False).encode("utf-8")
+    else:
+        headers["Authorization"] = "Bearer " + key
+        url = gateway.url() + "/v1/responses"
+        payload = json.dumps({
+            "model": bare,
+            "instructions": system,
+            "input": prompt,
+            "max_output_tokens": 2048,
+        }, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, method="POST", headers=headers)
     try:
         with gateway_conn.NO_REDIRECT.open(req, timeout=timeout) as resp:
             status = int(getattr(resp, "status", 200) or 200)
@@ -560,13 +587,13 @@ def _call_gateway(gateway, model: str, system: str, prompt: str, *, timeout: int
                 if text:
                     return True, text, ""
                 return False, "", "bad_output"
-            return False, "", model_probe._classify_text("codex", body, status_code=status, gateway=gateway)
+            return False, "", model_probe._classify_text(harness, body, status_code=status, gateway=gateway)
     except urllib.error.HTTPError as exc:
         try:
             body = exc.read(128 * 1024).decode("utf-8", "replace")
         except OSError:
             body = ""
-        code = model_probe._classify_text("codex", body, status_code=exc.code, gateway=gateway)
+        code = model_probe._classify_text(harness, body, status_code=exc.code, gateway=gateway)
         return False, "", code if code != "root_failed" else "server_fault"
     except TimeoutError:
         return False, "", "timeout"
@@ -594,10 +621,13 @@ def ask_council_model(
     model = str(model or "").strip()
     ok, text, code = False, "", "root_failed"
 
-    gateway = gateways.for_model(harness, model) if harness in ("codex", "pi") else None
+    gateway = gateways.for_model(harness, model) if harness in ("codex", "claude", "pi") else None
     if gateway is not None:
         gw_limit = gateway_timeout if (type(gateway_timeout) is int and gateway_timeout > 0) else GATEWAY_TIMEOUT
-        ok, text, code = _call_gateway(gateway, model, system, prompt, timeout=min(timeout, gw_limit))
+        if harness == "claude":
+            ok, text, code = _call_gateway(gateway, model, system, prompt, harness="claude", timeout=min(timeout, gw_limit))
+        else:
+            ok, text, code = _call_gateway(gateway, model, system, prompt, timeout=min(timeout, gw_limit))
     else:
         base_env = child_process_env(Path.cwd())
         exe, default_dir = model_probe._executable(env.topics, harness, base_env)
@@ -710,7 +740,7 @@ def _run_stage0_explorer(
     model = str(tdata.get("model") or getattr(ctx, "model", "") or "").strip()
     if harness not in ("codex", "agy", "claude") or not model:
         return local_facts
-    if harness in ("codex", "pi") and gateways.for_model(harness, model) is not None:
+    if harness in ("codex", "claude", "pi") and gateways.for_model(harness, model) is not None:
         # Pure HTTP gateway has no local file tools; deterministic local facts already cover topic state.
         return local_facts
     sys_prompt = (
@@ -922,7 +952,7 @@ def _run_moderator_framing(
     model = str(mod.get("model") or tdata.get("model") or getattr(ctx, "model", "") or "").strip()
     if harness not in ("codex", "agy", "claude", "maso") or not model:
         return default_agenda, local_facts
-    if harness in ("codex", "pi") and gateways.for_model(harness, model) is not None:
+    if harness in ("codex", "claude", "pi") and gateways.for_model(harness, model) is not None:
         return default_agenda, local_facts
 
     sys_prompt = (
@@ -1005,7 +1035,7 @@ def run_council_guest_turn(
     target_app = (getattr(getattr(env, "topics", None), "apps", None) or {}).get(harness)
     backend = getattr(getattr(target_app, "harness", None), "backend", None)
     base_tctx = getattr(getattr(target_app, "harness", None), "context", None)
-    is_http_gateway = harness in ("codex", "pi") and gateways.for_model(harness, model_id) is not None
+    is_http_gateway = harness in ("codex", "claude", "pi") and gateways.for_model(harness, model_id) is not None
 
     # Use native read-only backend session continuation when a full HarnessBackend is wired and ask_council_model isn't mocked
     use_backend = (

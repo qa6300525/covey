@@ -35,7 +35,7 @@ def codex_names(models):
     out their id ("GPT-6-Luna", which reads oddly next to the same model from another gateway) as "GPT-6 Astra", "GPT-6 Luna"."""
     rows = {}
     for model, row in models.items():
-        gateway = gateways.for_model('codex', model)
+        gateway = gateways.for_model('codex', model) or gateways.for_model('pi', model)
         bare = model.removeprefix(gateway.prefix) if gateway else model
         name = str(row.get('display_name') or bare)
         if gateway:
@@ -52,6 +52,8 @@ def claude_names(models):
     - When multi-route ``modelPicker`` entries (``Model · Route``) are present, hide duplicate built-in tier aliases
       (``default``, ``opus``, ``sonnet``, ``haiku``, ``fable``) and keep full model + route names aligned with Codex/AGY
       (normalizing bare hyphenated model prefixes like ``GPT-6.2-Sol · Codex`` → ``GPT-6.2 Sol · Codex``).
+    - For gateway models (e.g. ``ark/<model>``), strip the trailing `` (<display>)`` suffix since ``model_label``
+      already prefixes ``Harness · provider · ...``.
     - For plain single-gateway catalogs without ``·`` route labels, keep ``Claude Opus 5`` → ``Opus 5`` while never
       truncating compound brand names such as ``Claude Share ...`` or ``Claude Code ...``."""
     has_routed = any(' · ' in str(row.get('display_name') or '') for row in models.values())
@@ -59,9 +61,13 @@ def claude_names(models):
     for model, row in models.items():
         if has_routed and model in CLAUDE_TIER_ALIASES:
             continue
+        gateway = gateways.for_model('claude', model)
         name = str(row.get('display_name') or model)
-        bare = re.sub(r'\[[^\]]*\]$', '', model.rsplit('/', 1)[-1])
-        if ' · ' in name:
+        bare = re.sub(r'\[[^\]]*\]$', '', model.removeprefix(gateway.prefix) if gateway else model.rsplit('/', 1)[-1])
+        if gateway:
+            name = name.removesuffix(f' ({gateway.display})')
+            rows[model] = {**row, 'display_name': readable_name(bare, name)}
+        elif ' · ' in name:
             head, sep, tail = name.partition(' · ')
             rows[model] = {**row, 'display_name': readable_name(bare, head) + sep + tail}
         elif not has_routed and name.startswith('Claude ') and not name.startswith(('Claude Share ', 'Claude Code ')):
