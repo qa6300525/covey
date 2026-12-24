@@ -33,6 +33,8 @@
 
 详见 [测试与验收](docs/testing.md)。
 
+改核心规则时，按[先写不变量，再试事件顺序](docs/testing.md#先写不变量再试事件顺序)准备开发和复核证据。
+
 - 开发中只跑 `python3 -B scripts/test_map.py run --why "<原因>" [路径…]`：按改动的函数选模块，记进台账（`BRIDGE_TEST_LEDGER` 或 `COVEY_DATA_HOME/test-ledger.jsonl`）。
 - 上线前独立复核默认走快车道 `python3 -B scripts/review_preflight.py run --base <基线提交> [--candidate <候选提交>]`（复用基线绿灯缓存、按改动精准选测、条件并发跑网页/跨版本检查）：复核中途已检出阻断项直接退回，**不在阻断轮跑全量**；仅在阻断全部清零后的最终合流轮跑一次 `--full`（或 `record-baseline` 刷新基线缓存）。不手拼超长 `--test-tmpdir`，不无故加 `--force` 绕过台账。
 - `run`、`build` 使用常驻 worker 池与 `--jobs` 并行（见 `scripts/test_host.py`：macOS 接电源默认半核上限 8，电池供电自动压低至 3 路、低电量模式或电量 ≤30% 压低至 2 路防发热掉电与 EDR 飙升）；测试的输出不显示，失败和错误照 unittest 格式列出。
