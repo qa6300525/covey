@@ -677,13 +677,12 @@ def heard(state_dir, topic_id, text) -> None:
         label = topic_label(Path(state_dir), topic_id) or topic_id[:8]
         project_lead.add_receipt(state_dir, found.id, "owner_said", f"主人在 {label} 里说：{cut(text, SAID)}", thread=topic_id)
         def change(data):
-            wakes = wakes_of(data)
             data["owner_at"] = time.time()
             data.pop("lead_wakes_paused", None)
             unfinish(data)  # A project its lead finished: his word opens it again.
             if projects.folded(data):
                 reopen(data)  # A project folded away for being idle: his word opens it again.
-            data["wakes"] = {**wakes, "streak": 0}
+            data["wakes"] = {**wakes_of(data), "streak": 0}
         projects.update(state_dir, found.id, change)
     except (KeyError, ValueError, OSError):
         return
@@ -1500,7 +1499,7 @@ def urgent(item) -> bool:
     """Whether the receipt ``item`` wakes the lead at once, never gathered: a ``start``, the owner's choice on a pause card,
     a held question (it waits only 180 seconds), a 协作 gap (core/collab.py RECEIPT_WAKES)."""
     kind = item.get("kind")
-    return (kind in (*ALWAYS_WAKE, "asked", "blocked", "failed") or collab.RECEIPT_WAKES.get(kind) is True
+    return (kind in (*ALWAYS_WAKE, "owner_said", "asked", "blocked", "failed") or collab.RECEIPT_WAKES.get(kind) is True
             or (kind == "thread_end" and not _routine_done_receipt(item)))
 
 
@@ -1532,7 +1531,8 @@ def sibling_running_hold(state_dir, record, pending, now) -> bool:
     intermediate ``done`` receipts for one quiet interval (at most two intervals) so the lead does not wake after every
     single sub-turn just to say it is still waiting on siblings. Releases immediately when all member topics finish, or when
     any failure/cancellation, question, owner message or gap arrives."""
-    if batch_seconds() <= 0 or any(urgent(item) for item in pending):
+    window = gather_seconds()
+    if window <= 0 or batch_seconds() <= 0 or any(urgent(item) for item in pending):
         return False
     active_items = [item for item in pending if item.get("kind") not in collab.RECEIPT_WAKES]
     if not active_items or not all(_routine_done_receipt(item) for item in active_items):
@@ -1541,7 +1541,6 @@ def sibling_running_hold(state_dir, record, pending, now) -> bool:
     if not members or not running_turns(state_dir, members):
         return False
     times = [float(item.get("at") or 0) for item in active_items]
-    window = gather_seconds()
     return bool(times) and now - max(times) < window and now - min(times) < 2 * window
 
 
@@ -1569,11 +1568,14 @@ def receipt_status(state_dir, item) -> str:
 
 def gathering(state_dir, record, pending, now) -> bool:
     """话题优先: hold purely routine done receipts up to GATHER_SECONDS while sibling member topics still execute."""
+    window = gather_seconds()
+    if window <= 0:
+        return False
     ends = [item for item in pending if collab.RECEIPT_WAKES.get(item.get("kind")) is not False]
     if not ends or any(urgent(item) or item.get("kind") != "thread_end"
                        or receipt_status(state_dir, item) != "done" for item in ends):
         return False
-    if now - min(float(item.get("at") or 0) for item in ends) >= gather_seconds():
+    if now - min(float(item.get("at") or 0) for item in ends) >= window:
         return False
     return others_running(state_dir, record, {str(item.get("thread") or "") for item in ends})
 

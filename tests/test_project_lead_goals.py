@@ -418,6 +418,20 @@ class BatchTest(Loop):
         self.loop.tick(NOW + 20 * 4)  # The newest came 5 s ago; the oldest waited four windows.
         self.assertEqual(len(self.queued), 1)
 
+    def test_owner_said_is_urgent_and_zero_gather_ignores_clock_skew(self):
+        pending = [{"kind": "thread_end", "at": NOW + 5, "outcome": "done"}]
+        owner = {"kind": "owner_said", "at": NOW}
+        self.assertTrue(project_loop.urgent(owner))
+        self.assertFalse(project_loop.settling([*pending, owner], NOW))
+        with (mock.patch.dict(os.environ, {"COVEY_PROJECT_GATHER_SECONDS": "0"}),
+              mock.patch.object(project_loop, "running_turns", return_value=True) as running,
+              mock.patch.object(project_loop, "others_running", return_value=True) as others):
+            record = {"threads": [THREAD]}
+            self.assertFalse(project_loop.sibling_running_hold(self.state, record, pending, NOW))
+            self.assertFalse(project_loop.gathering(self.state, record, pending, NOW))
+            running.assert_not_called()
+            others.assert_not_called()
+
     def test_failed_or_blocked_receipts_bypass_all_gathering(self):
         for outcome in ("failed", "blocked", "waiting_user"):
             item = {"kind": "thread_end", "at": NOW, "outcome": outcome}
