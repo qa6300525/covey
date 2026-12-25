@@ -881,6 +881,7 @@ class AntigravityEventAdapter:
         self.subagents = {}  # confirmed subagent conversation_id -> agent_state dict
         self.pending_subagent_steps = {}  # unconfirmed conversation_id -> [(step, now)] until invoke/system_message confirms it
         self.subagent_texts = {}  # subagent conversation_id -> {step_key: accumulated text}
+        self.subagent_counted = set()  # (conversation, segment, step) terminal events may repeat.
         self.subagent_usage = {}  # subagent conversation_id -> {"input_tokens", "output_tokens", "cache_read_tokens"}
 
     @property
@@ -934,11 +935,14 @@ class AntigravityEventAdapter:
                 cur["summary"] = str(summary).strip()
             if ended_at is not None:
                 cur["ended_at"] = ended_at
+            cur["usage_status"] = "unreported"
             self.subagents[sub_id] = cur
             self.emit("agent_state", cur.copy())
             pending = self.pending_subagent_steps.pop(sub_id, None) or []
             for p_step, p_now in pending:
                 self._apply_subagent_step(sub_id, p_step, p_now)
+            if sub_id not in self.subagent_usage:
+                self._emit_subagent_usage()
             return cur
         changed = False
         if name and cur.get("name") in ("", "子任务", sub_id, sub_id[:8]):
@@ -976,8 +980,8 @@ class AntigravityEventAdapter:
                 "cache_write_tokens": 0,
                 "output_tokens": counts["output_tokens"],
             }
-        if agents:
-            self.emit("subtask_usage", {"agents": agents, "unreported": 0, "pending": 0})
+        if self.subagents:
+            self.emit("subtask_usage", {"agents": agents, "unreported": len(self.subagents) - len(agents), "pending": 0})
 
     def _record_invoke_subagent(self, step, parameters, info, index, now):
         sub_info = step.get("subagent_info") if isinstance(step.get("subagent_info"), dict) else {}
@@ -1020,7 +1024,11 @@ class AntigravityEventAdapter:
                 bucket[skey] = bucket.get(skey, "") + delta
             if step.get("state") == "DONE":
                 counts = usage_counts(step.get("usage"))
-                if counts is not None:
+                key = (sub_id, self.segment, index)
+                if (counts is not None and all(type(v) is int and v >= 0 for v in counts)
+                        and any(counts) and key not in self.subagent_counted):
+                    self.subagent_counted.add(key)
+                    self.subagents[sub_id]["usage_status"] = "reported"
                     out_t, uncached, read_t = counts
                     acc = self.subagent_usage.setdefault(sub_id, {"input_tokens": 0, "output_tokens": 0, "cache_read_tokens": 0})
                     acc["input_tokens"] += (uncached or 0) + (read_t or 0)

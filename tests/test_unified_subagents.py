@@ -165,6 +165,27 @@ class UnifiedSubagentsTests(unittest.TestCase):
         self.assertEqual(len(turns[1]["tool_calls"]), 1)
         self.assertIn("已完成检查", turns[1]["body"])
 
+    def test_agy_missing_usage_then_duplicate_completion_is_not_a_zero_or_double_count(self):
+        from covey.core.jobs import find_job_record
+        topic = "topic-agy-usage"
+        inter, ctx, job = _make_interaction(self.state, "agy", topic)
+        adapter = AntigravityEventAdapter(lambda k, d: inter.structured_harness_event(ctx, job, k, d, None))
+        adapter._upsert_subagent("child1", time.time())
+        step = {"step_index": 7, "state": "DONE", "step_type": "agent_response", "conversation_id": "child1"}
+        adapter.accept_subagent(step, time.time())
+        def report():
+            return find_job_record(self.state, job.message_id).get("subtask_usage") or {}
+        self.assertEqual(report().get("unreported"), 1)
+        cards, _ = core_subagents.sync_topic_subagents(self.state, topic, [])
+        self.assertEqual(cards[0]["tokens"], {"unreported": True})
+        step["usage"] = {"input_tokens": 50, "cache_read_tokens": 10, "output_tokens": 4}
+        adapter.accept_subagent(step, time.time())
+        adapter.accept_subagent(step, time.time())
+        self.assertEqual(report()["unreported"], 0)
+        self.assertEqual(report()["levels"][0]["input_tokens"], 60)
+        cards, _ = core_subagents.sync_topic_subagents(self.state, topic, [])
+        self.assertEqual(cards[0]["tokens"]["total"], 64)
+
     def test_agy_subagent_creates_card_updates_steps_usage_and_completes_from_db(self):
         topic_id = "topic-agy-1"
         root_cid = "28d001da-10e7-414d-ab33-191a20b8dc9d"

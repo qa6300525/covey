@@ -1142,6 +1142,8 @@ def apply_event(
             "reported_to_parent_at": int(cur.get("reported_to_parent_at") or 0),
             "source": cur.get("source") or "event",
         }
+        if data.get("usage_status") == "unreported" and not (cur.get("tokens") or {}).get("total"):
+            rec["tokens"] = {"unreported": True}
         if inc_turn_id:
             turn_epochs[inc_turn_id] = next_epoch
         if mapped in TERMINAL_STATUSES:
